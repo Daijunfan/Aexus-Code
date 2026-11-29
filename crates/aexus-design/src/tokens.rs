@@ -149,6 +149,7 @@ impl ThemeAppearance {
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyntaxPalette {
     pub keyword: ColorRgba,
+    pub keyword_storage: ColorRgba,
     pub string: ColorRgba,
     pub type_name: ColorRgba,
     pub function: ColorRgba,
@@ -161,6 +162,8 @@ pub struct SyntaxPalette {
     pub punctuation: ColorRgba,
     pub tag: ColorRgba,
     pub attribute: ColorRgba,
+    pub escape: ColorRgba,
+    pub invalid: ColorRgba,
 }
 
 /// Diff & multi-diff gutter and inline highlight colors.
@@ -247,6 +250,24 @@ pub struct ThemeTokens {
     pub right_panel_bg: ColorRgba,
     pub status_strip_bg: ColorRgba,
 
+    // --- VS Code Modern Chrome & Lists ---
+    pub activity_bar_bg: ColorRgba,
+    pub activity_bar_fg: ColorRgba,
+    pub activity_bar_inactive_fg: ColorRgba,
+    pub activity_bar_active_border: ColorRgba,
+    pub tab_inactive_bg: ColorRgba,
+    pub tab_active_top_border: ColorRgba,
+    pub list_hover_bg: ColorRgba,
+    pub list_active_selection_bg: ColorRgba,
+    pub list_active_selection_fg: ColorRgba,
+    pub list_inactive_selection_bg: ColorRgba,
+    pub status_bar_bg: ColorRgba,
+    pub status_bar_fg: ColorRgba,
+    pub status_bar_remote_bg: ColorRgba,
+    pub command_center_bg: ColorRgba,
+    pub command_center_hover_bg: ColorRgba,
+    pub command_center_border: ColorRgba,
+
     // --- Elevation Surfaces ---
     pub surface_sunken: ColorRgba,
     pub surface_0: ColorRgba,
@@ -275,6 +296,9 @@ pub struct ThemeTokens {
     pub text_muted: ColorRgba,
     pub line_number: ColorRgba,
     pub line_number_active: ColorRgba,
+    pub line_number_fg: ColorRgba,
+    pub line_number_active_fg: ColorRgba,
+    pub active_line_bg: ColorRgba,
 
     // --- Brand & Interactive Accents ---
     pub accent: ColorRgba,
@@ -322,7 +346,7 @@ impl ThemeTokens {
         Self {
             appearance: ThemeAppearance::Dark,
 
-            // Regions
+            // Regions (VS Code Dark Modern)
             window_bg: ColorRgba::from_rgb(0x181818),
             titlebar_bg: ColorRgba::from_rgb(0x181818),
             left_sidebar_bg: ColorRgba::from_rgb(0x181818),
@@ -331,6 +355,24 @@ impl ThemeTokens {
             bottom_panel_bg: ColorRgba::from_rgb(0x181818),
             right_panel_bg: ColorRgba::from_rgb(0x181818),
             status_strip_bg: ColorRgba::from_rgb(0x181818),
+
+            // VS Code Modern Chrome & Lists
+            activity_bar_bg: ColorRgba::from_rgb(0x181818),
+            activity_bar_fg: ColorRgba::from_rgb(0xD7D7D7),
+            activity_bar_inactive_fg: ColorRgba::from_rgb(0x868686),
+            activity_bar_active_border: ColorRgba::from_rgb(0x0078D4),
+            tab_inactive_bg: ColorRgba::from_rgb(0x181818),
+            tab_active_top_border: ColorRgba::from_rgb(0x0078D4),
+            list_hover_bg: ColorRgba::from_rgb(0x2A2D2E),
+            list_active_selection_bg: ColorRgba::from_rgb(0x04395E),
+            list_active_selection_fg: ColorRgba::from_rgb(0xFFFFFF),
+            list_inactive_selection_bg: ColorRgba::from_rgb(0x37373D),
+            status_bar_bg: ColorRgba::from_rgb(0x181818),
+            status_bar_fg: ColorRgba::from_rgb(0xCCCCCC),
+            status_bar_remote_bg: ColorRgba::from_rgb(0x0078D4),
+            command_center_bg: ColorRgba::from_rgba_u32(0xFFFF_FF0D),
+            command_center_hover_bg: ColorRgba::from_rgba_u32(0xFFFF_FF14),
+            command_center_border: ColorRgba::from_rgba_u32(0xCCCC_CC33),
 
             // Elevation surfaces
             surface_sunken: ColorRgba::from_rgb(0x1B1B1B),
@@ -356,10 +398,13 @@ impl ThemeTokens {
             // Typography / ink
             text_primary: ColorRgba::from_rgb(0xCCCCCC),
             text_strong: ColorRgba::from_rgb(0xFFFFFF),
-            text_secondary: ColorRgba::from_rgb(0xCBD5E1),
+            text_secondary: ColorRgba::from_rgb(0xCCCCCC),
             text_muted: ColorRgba::from_rgb(0x9D9D9D),
             line_number: ColorRgba::from_rgb(0x6E7681),
             line_number_active: ColorRgba::from_rgb(0xCCCCCC),
+            line_number_fg: ColorRgba::from_rgb(0x6E7681),
+            line_number_active_fg: ColorRgba::from_rgb(0xCCCCCC),
+            active_line_bg: ColorRgba::from_rgba_u32(0xFFFF_FF0A),
 
             // Accents
             accent: ColorRgba::from_rgb(0x38BDF8),
@@ -369,8 +414,8 @@ impl ThemeTokens {
             accent_cloud_button_hover: ColorRgba::from_rgb(0x075985),
             accent_deck: ColorRgba::from_rgb(0x60A5FA),
             accent_rework: ColorRgba::from_rgb(0xC084FC),
-            selection_bg: ColorRgba::from_rgba(56, 189, 248, 56), // 22%
-            hover_bg: ColorRgba::from_rgba(255, 255, 255, 15),    // 6%
+            selection_bg: ColorRgba::from_rgb(0x264F78),
+            hover_bg: ColorRgba::from_rgb(0x2A2D2E),
 
             // Titlebar pills
             theme_pill_fg: ColorRgba::from_rgb(0xFCD34D),
@@ -401,9 +446,10 @@ impl ThemeTokens {
                 inline_deleted_bg: ColorRgba::from_rgba(248, 81, 73, 92),
             },
 
-            // Syntax (Dark Modern)
+            // Syntax (VS Code Dark+)
             syntax: SyntaxPalette {
                 keyword: ColorRgba::from_rgb(0xC586C0),
+                keyword_storage: ColorRgba::from_rgb(0x569CD6),
                 string: ColorRgba::from_rgb(0xCE9178),
                 type_name: ColorRgba::from_rgb(0x4EC9B0),
                 function: ColorRgba::from_rgb(0xDCDCAA),
@@ -413,9 +459,11 @@ impl ThemeTokens {
                 property: ColorRgba::from_rgb(0x9CDCFE),
                 constant: ColorRgba::from_rgb(0x4FC1FF),
                 variable: ColorRgba::from_rgb(0x9CDCFE),
-                punctuation: ColorRgba::from_rgb(0xCCCCCC),
+                punctuation: ColorRgba::from_rgb(0xD4D4D4),
                 tag: ColorRgba::from_rgb(0x569CD6),
                 attribute: ColorRgba::from_rgb(0x9CDCFE),
+                escape: ColorRgba::from_rgb(0xD7BA7D),
+                invalid: ColorRgba::from_rgb(0xF44747),
             },
 
             // Terminal 16-color ANSI (Dark Modern)
@@ -449,24 +497,42 @@ impl ThemeTokens {
         Self {
             appearance: ThemeAppearance::Light,
 
-            // Regions
-            window_bg: ColorRgba::from_rgb(0xF4F6F9),
-            titlebar_bg: ColorRgba::from_rgb(0xF8FAFC),
-            left_sidebar_bg: ColorRgba::from_rgb(0xF8FAFC),
+            // Regions (VS Code Light Modern)
+            window_bg: ColorRgba::from_rgb(0xF8F8F8),
+            titlebar_bg: ColorRgba::from_rgb(0xF8F8F8),
+            left_sidebar_bg: ColorRgba::from_rgb(0xF8F8F8),
             editor_bg: ColorRgba::from_rgb(0xFFFFFF),
-            studio_canvas_bg: ColorRgba::from_rgb(0xF4F6F9),
-            bottom_panel_bg: ColorRgba::from_rgb(0xF8FAFC),
-            right_panel_bg: ColorRgba::from_rgb(0xF8FAFC),
-            status_strip_bg: ColorRgba::from_rgb(0xF8FAFC),
+            studio_canvas_bg: ColorRgba::from_rgb(0xFFFFFF),
+            bottom_panel_bg: ColorRgba::from_rgb(0xF8F8F8),
+            right_panel_bg: ColorRgba::from_rgb(0xF8F8F8),
+            status_strip_bg: ColorRgba::from_rgb(0xF8F8F8),
+
+            // VS Code Modern Chrome & Lists
+            activity_bar_bg: ColorRgba::from_rgb(0xF8F8F8),
+            activity_bar_fg: ColorRgba::from_rgb(0x1F1F1F),
+            activity_bar_inactive_fg: ColorRgba::from_rgb(0x616161),
+            activity_bar_active_border: ColorRgba::from_rgb(0x005FB8),
+            tab_inactive_bg: ColorRgba::from_rgb(0xF8F8F8),
+            tab_active_top_border: ColorRgba::from_rgb(0x005FB8),
+            list_hover_bg: ColorRgba::from_rgb(0xF2F2F2),
+            list_active_selection_bg: ColorRgba::from_rgb(0xE8E8E8),
+            list_active_selection_fg: ColorRgba::from_rgb(0x000000),
+            list_inactive_selection_bg: ColorRgba::from_rgb(0xE4E6F1),
+            status_bar_bg: ColorRgba::from_rgb(0xF8F8F8),
+            status_bar_fg: ColorRgba::from_rgb(0x3B3B3B),
+            status_bar_remote_bg: ColorRgba::from_rgb(0x005FB8),
+            command_center_bg: ColorRgba::from_rgba_u32(0x0000_000D),
+            command_center_hover_bg: ColorRgba::from_rgba_u32(0x0000_0014),
+            command_center_border: ColorRgba::from_rgba_u32(0x1E1E_1E33),
 
             // Elevation surfaces
-            surface_sunken: ColorRgba::from_rgb(0xF1F5F9),
-            surface_0: ColorRgba::from_rgb(0xF4F6F9),
-            surface_1: ColorRgba::from_rgb(0xF8FAFC),
-            surface_2: ColorRgba::from_rgb(0xFFFFFF),
+            surface_sunken: ColorRgba::from_rgb(0xF3F3F3),
+            surface_0: ColorRgba::from_rgb(0xFFFFFF),
+            surface_1: ColorRgba::from_rgb(0xF3F3F3),
+            surface_2: ColorRgba::from_rgb(0xF8F8F8),
             surface_3: ColorRgba::from_rgb(0xFFFFFF),
             surface_4: ColorRgba::from_rgb(0xFFFFFF),
-            glass_bg: ColorRgba::from_rgba(255, 255, 255, 219), // rgba(255, 255, 255, 0.86)
+            glass_bg: ColorRgba::from_rgba(248, 248, 248, 219),
 
             // Recessed inputs
             input_bg: ColorRgba::from_rgb(0xFFFFFF),
@@ -475,18 +541,21 @@ impl ThemeTokens {
 
             // Borders
             border_subtle: ColorRgba::from_rgb(0xE5E5E5),
-            border_hairline: ColorRgba::from_rgba(15, 23, 42, 26), // 10%
-            border_active: ColorRgba::from_rgba(15, 23, 42, 41),   // 16%
+            border_hairline: ColorRgba::from_rgba(30, 30, 30, 26), // 10%
+            border_active: ColorRgba::from_rgba(30, 30, 30, 41),   // 16%
             border_focus: ColorRgba::from_rgb(0x005FB8),
             highlight_top: ColorRgba::from_rgba(255, 255, 255, 217), // 85%
 
             // Typography / ink
             text_primary: ColorRgba::from_rgb(0x3B3B3B),
-            text_strong: ColorRgba::from_rgb(0x0F172A),
-            text_secondary: ColorRgba::from_rgb(0x334155),
-            text_muted: ColorRgba::from_rgb(0x475569),
+            text_strong: ColorRgba::from_rgb(0x1E1E1E),
+            text_secondary: ColorRgba::from_rgb(0x3B3B3B),
+            text_muted: ColorRgba::from_rgb(0x616161),
             line_number: ColorRgba::from_rgb(0x6E7681),
             line_number_active: ColorRgba::from_rgb(0x171184),
+            line_number_fg: ColorRgba::from_rgb(0x6E7681),
+            line_number_active_fg: ColorRgba::from_rgb(0x171184),
+            active_line_bg: ColorRgba::from_rgba_u32(0x0000_0006),
 
             // Accents
             accent: ColorRgba::from_rgb(0x0369A1),
@@ -496,8 +565,8 @@ impl ThemeTokens {
             accent_cloud_button_hover: ColorRgba::from_rgb(0x075985),
             accent_deck: ColorRgba::from_rgb(0x1D4ED8),
             accent_rework: ColorRgba::from_rgb(0x5B21B6),
-            selection_bg: ColorRgba::from_rgba(3, 105, 161, 41), // 16%
-            hover_bg: ColorRgba::from_rgba(15, 23, 42, 13),      // 5%
+            selection_bg: ColorRgba::from_rgb(0xADD6FF),
+            hover_bg: ColorRgba::from_rgb(0xF2F2F2),
 
             // Titlebar pills
             theme_pill_fg: ColorRgba::from_rgb(0x4338CA),
@@ -528,9 +597,10 @@ impl ThemeTokens {
                 inline_deleted_bg: ColorRgba::from_rgba(248, 81, 73, 72),
             },
 
-            // Syntax (Light Modern)
+            // Syntax (VS Code Light+)
             syntax: SyntaxPalette {
                 keyword: ColorRgba::from_rgb(0xAF00DB),
+                keyword_storage: ColorRgba::from_rgb(0x0000FF),
                 string: ColorRgba::from_rgb(0xA31515),
                 type_name: ColorRgba::from_rgb(0x267F99),
                 function: ColorRgba::from_rgb(0x795E26),
@@ -540,17 +610,19 @@ impl ThemeTokens {
                 property: ColorRgba::from_rgb(0x001080),
                 constant: ColorRgba::from_rgb(0x0070C1),
                 variable: ColorRgba::from_rgb(0x001080),
-                punctuation: ColorRgba::from_rgb(0x3B3B3B),
+                punctuation: ColorRgba::from_rgb(0x000000),
                 tag: ColorRgba::from_rgb(0x800000),
                 attribute: ColorRgba::from_rgb(0xE50000),
+                escape: ColorRgba::from_rgb(0xEE0000),
+                invalid: ColorRgba::from_rgb(0xCD3131),
             },
 
             // Terminal 16-color ANSI (Light Modern)
             terminal: TerminalAnsiPalette {
-                background: ColorRgba::from_rgb(0xFFFFFF),
+                background: ColorRgba::from_rgb(0xF8F8F8),
                 foreground: ColorRgba::from_rgb(0x3B3B3B),
-                cursor: ColorRgba::from_rgb(0x0369A1),
-                selection: ColorRgba::from_rgba(3, 105, 161, 56),
+                cursor: ColorRgba::from_rgb(0x005FB8),
+                selection: ColorRgba::from_rgba(0, 95, 184, 56),
                 black: ColorRgba::from_rgb(0x000000),
                 red: ColorRgba::from_rgb(0xCD3131),
                 green: ColorRgba::from_rgb(0x00BC00),
@@ -569,5 +641,65 @@ impl ThemeTokens {
                 bright_white: ColorRgba::from_rgb(0xA5A5A5),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vscode_dark_and_light_modern_palettes_match_blueprint() {
+        let dark = ThemeTokens::dark();
+        assert_eq!(dark.window_bg, ColorRgba::from_rgb(0x181818));
+        assert_eq!(dark.editor_bg, ColorRgba::from_rgb(0x1F1F1F));
+        assert_eq!(dark.border_subtle, ColorRgba::from_rgb(0x2B2B2B));
+        assert_eq!(dark.border_focus, ColorRgba::from_rgb(0x0078D4));
+        assert_eq!(dark.activity_bar_bg, ColorRgba::from_rgb(0x181818));
+        assert_eq!(dark.activity_bar_fg, ColorRgba::from_rgb(0xD7D7D7));
+        assert_eq!(dark.activity_bar_inactive_fg, ColorRgba::from_rgb(0x868686));
+        assert_eq!(dark.activity_bar_active_border, ColorRgba::from_rgb(0x0078D4));
+        assert_eq!(dark.tab_inactive_bg, ColorRgba::from_rgb(0x181818));
+        assert_eq!(dark.tab_active_top_border, ColorRgba::from_rgb(0x0078D4));
+        assert_eq!(dark.list_hover_bg, ColorRgba::from_rgb(0x2A2D2E));
+        assert_eq!(dark.list_active_selection_bg, ColorRgba::from_rgb(0x04395E));
+        assert_eq!(dark.list_active_selection_fg, ColorRgba::from_rgb(0xFFFFFF));
+        assert_eq!(dark.list_inactive_selection_bg, ColorRgba::from_rgb(0x37373D));
+        assert_eq!(dark.status_bar_bg, ColorRgba::from_rgb(0x181818));
+        assert_eq!(dark.status_bar_fg, ColorRgba::from_rgb(0xCCCCCC));
+        assert_eq!(dark.status_bar_remote_bg, ColorRgba::from_rgb(0x0078D4));
+        assert_eq!(dark.text_primary, ColorRgba::from_rgb(0xCCCCCC));
+        assert_eq!(dark.text_muted, ColorRgba::from_rgb(0x9D9D9D));
+        assert_eq!(dark.line_number_fg, ColorRgba::from_rgb(0x6E7681));
+        assert_eq!(dark.line_number_active_fg, ColorRgba::from_rgb(0xCCCCCC));
+        assert_eq!(dark.syntax.keyword_storage, ColorRgba::from_rgb(0x569CD6));
+        assert_eq!(dark.syntax.keyword, ColorRgba::from_rgb(0xC586C0));
+        assert_eq!(dark.syntax.string, ColorRgba::from_rgb(0xCE9178));
+
+        let light = ThemeTokens::light();
+        assert_eq!(light.window_bg, ColorRgba::from_rgb(0xF8F8F8));
+        assert_eq!(light.editor_bg, ColorRgba::from_rgb(0xFFFFFF));
+        assert_eq!(light.border_subtle, ColorRgba::from_rgb(0xE5E5E5));
+        assert_eq!(light.border_focus, ColorRgba::from_rgb(0x005FB8));
+        assert_eq!(light.activity_bar_bg, ColorRgba::from_rgb(0xF8F8F8));
+        assert_eq!(light.activity_bar_fg, ColorRgba::from_rgb(0x1F1F1F));
+        assert_eq!(light.activity_bar_inactive_fg, ColorRgba::from_rgb(0x616161));
+        assert_eq!(light.activity_bar_active_border, ColorRgba::from_rgb(0x005FB8));
+        assert_eq!(light.tab_inactive_bg, ColorRgba::from_rgb(0xF8F8F8));
+        assert_eq!(light.tab_active_top_border, ColorRgba::from_rgb(0x005FB8));
+        assert_eq!(light.list_hover_bg, ColorRgba::from_rgb(0xF2F2F2));
+        assert_eq!(light.list_active_selection_bg, ColorRgba::from_rgb(0xE8E8E8));
+        assert_eq!(light.list_active_selection_fg, ColorRgba::from_rgb(0x000000));
+        assert_eq!(light.list_inactive_selection_bg, ColorRgba::from_rgb(0xE4E6F1));
+        assert_eq!(light.status_bar_bg, ColorRgba::from_rgb(0xF8F8F8));
+        assert_eq!(light.status_bar_fg, ColorRgba::from_rgb(0x3B3B3B));
+        assert_eq!(light.status_bar_remote_bg, ColorRgba::from_rgb(0x005FB8));
+        assert_eq!(light.text_primary, ColorRgba::from_rgb(0x3B3B3B));
+        assert_eq!(light.text_muted, ColorRgba::from_rgb(0x616161));
+        assert_eq!(light.line_number_fg, ColorRgba::from_rgb(0x6E7681));
+        assert_eq!(light.line_number_active_fg, ColorRgba::from_rgb(0x171184));
+        assert_eq!(light.syntax.keyword_storage, ColorRgba::from_rgb(0x0000FF));
+        assert_eq!(light.syntax.keyword, ColorRgba::from_rgb(0xAF00DB));
+        assert_eq!(light.syntax.string, ColorRgba::from_rgb(0xA31515));
     }
 }

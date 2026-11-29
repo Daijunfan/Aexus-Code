@@ -1,9 +1,10 @@
 //! Bottom 2D Terminal Grid (`TerminalGridView`) — Structural Fix #4.
 //!
-//! Renders an arbitrary `1..=20 × 1..=20` (max 100 cells) 2D grid of live PTY/SSH
-//! terminals via GPUI `canvas`, completely decoupled from `TerminalRegistry` so
-//! shrinking `4×4 -> 1×1` NEVER kills detached PTYs. Detached/background sessions
-//! remain live and clickable in the session strip for instant cell reattachment.
+//! Renders an authentic 35px VS Code `TERMINAL` panel header with only 4 monochrome
+//! SVG icon buttons (`+`, split/grid popover, trash, close) and an arbitrary
+//! `1..=20 × 1..=20` (max 100 cells) 2D grid of live PTY/SSH terminals via GPUI
+//! `canvas`, completely decoupled from `TerminalRegistry` so shrinking `4×4 -> 1×1`
+//! NEVER kills detached PTYs.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -14,33 +15,38 @@ use aexus_contract::{
     TerminalId, TerminalRouteContext, TerminalSummary,
 };
 use aexus_design::TerminalAnsiPalette;
+use aexus_design::geometry::PANEL_HEADER_HEIGHT_PX;
 use aexus_terminal::{
     SpawnTerminalRequest, TerminalColor, TerminalGridPreset, TerminalRenderSnapshot,
 };
 use gpui::prelude::*;
 use gpui::{
-    App, AsyncApp, Bounds, Context, FocusHandle, Focusable, Hsla, KeyDownEvent, Pixels, Point,
-    Rgba, SharedString, Size, TextRun, UnderlineStyle, Window, canvas, div, fill, point, px, rgb,
-    size,
+    App, AsyncApp, Bounds, Context, FocusHandle, Focusable, FontWeight, Hsla, KeyDownEvent, Pixels,
+    Point, Rgba, SharedString, Size, TextRun, UnderlineStyle, Window, canvas, div, fill, point, px,
+    rgb, size,
 };
 
+use crate::assets::{codicon, icon};
 use crate::context::{UiRefreshEvent, WorkbenchContext};
 use crate::theme::{hsla_color, mono_font, rgba_color, ui_font};
 
-const CELL_FONT_SIZE_PX: f32 = 12.0;
-const CELL_LINE_HEIGHT_PX: f32 = 16.5;
-const CELL_CHAR_WIDTH_PX: f32 = 7.25;
+const CELL_FONT_SIZE_PX: f32 = 12.5;
+const CELL_LINE_HEIGHT_PX: f32 = 17.5;
+const CELL_CHAR_WIDTH_PX: f32 = 7.5;
 const POLL_INTERVAL_MS: u64 = 33;
+const TERMINAL_TABS_SIDEBAR_WIDTH_PX: f32 = 136.0;
 
-/// GPUI 2D Terminal Grid view with broadcast mode, 5-level smart routing,
-/// transactional host switch, and detached live PTY strip.
+/// GPUI 2D Terminal Grid view with authentic 35px VS Code header, on-demand grid
+/// popover, broadcast mode, 5-level smart routing, transactional host switch, and
+/// VS Code right-side terminal tabs sidebar when >1 live PTYs exist.
 pub struct TerminalGridView {
     ctx: WorkbenchContext,
     focus_handle: FocusHandle,
     focused_cell: usize,
     last_generations: HashMap<TerminalId, u64>,
     last_cell_dims: HashMap<TerminalId, (u16, u16)>,
-    host_picker_open: bool,
+    grid_menu_open: bool,
+    auto_spawned: bool,
     status_notice: Option<String>,
 }
 
@@ -92,7 +98,8 @@ impl TerminalGridView {
             focused_cell: 0,
             last_generations: HashMap::new(),
             last_cell_dims: HashMap::new(),
-            host_picker_open: false,
+            grid_menu_open: false,
+            auto_spawned: false,
             status_notice: None,
         }
     }
@@ -201,9 +208,13 @@ impl TerminalGridView {
     }
 
     fn spawn_smart_terminal(&mut self, cx: &mut Context<Self>) {
+        self.spawn_smart_terminal_in_cell(None, cx);
+    }
+
+    fn spawn_smart_terminal_in_cell(&mut self, explicit_cell: Option<usize>, cx: &mut Context<Self>) {
         self.sync_host_specs_into_registry();
         let route_ctx = self.build_route_context();
-        let target_cell = self.first_open_or_focused_cell();
+        let target_cell = explicit_cell.unwrap_or_else(|| self.first_open_or_focused_cell());
         let res = self
             .ctx
             .terminals
@@ -233,6 +244,7 @@ impl TerminalGridView {
     }
 
     fn open_all_cloud_hosts(&mut self, cx: &mut Context<Self>) {
+        self.grid_menu_open = false;
         self.sync_host_specs_into_registry();
         let hosts = self.ctx.remote.list_hosts();
         if hosts.is_empty() {
@@ -360,8 +372,25 @@ impl TerminalGridView {
         cx.notify();
     }
 
+    fn kill_focused_terminal(&mut self, cx: &mut Context<Self>) {
+        if let Some(tid) = self.focused_terminal_id() {
+            self.kill_session(tid, cx);
+        }
+    }
+
+    fn close_bottom_panel(&mut self, cx: &mut Context<Self>) {
+        self.grid_menu_open = false;
+        if let Ok(mut layout) = self.ctx.layout.write() {
+            layout.active_memory_mut().bottom_open = false;
+            layout.bump_epoch();
+        }
+        self.ctx.persist_layout();
+        self.ctx.notify_ui(UiRefreshEvent::LayoutChanged);
+        cx.notify();
+    }
+
     fn switch_focused_host(&mut self, target_host: HostId, cx: &mut Context<Self>) {
-        self.host_picker_open = false;
+        self.grid_menu_open = false;
         let Some(term_id) = self.focused_terminal_id() else {
             self.status_notice = Some("Select or spawn a terminal cell first".to_owned());
             cx.notify();
@@ -429,6 +458,12 @@ impl TerminalGridView {
         let mods = ev.keystroke.modifiers;
         let key = ev.keystroke.key.as_str();
 
+        if key == "escape" && self.grid_menu_open {
+            self.grid_menu_open = false;
+            cx.notify();
+            return;
+        }
+
         // Cmd+V / Ctrl+Shift+V paste from clipboard
         if (mods.platform && key == "v") || (mods.control && mods.shift && key == "v") {
             if let Some(item) = cx.read_from_clipboard()
@@ -494,55 +529,211 @@ impl TerminalGridView {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn render_toolbar(
+    fn render_panel_header(
         &self,
         rows: u8,
         cols: u8,
         broadcast: bool,
-        live_count: usize,
-        total_sessions: usize,
+        has_focused_pty: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = self.ctx.theme();
+        let hover_bg = rgba_color(t.command_center_hover_bg);
+        let icon_color = hsla_color(t.text_primary);
+        let muted_icon = hsla_color(t.text_muted);
+
+        // Left: Single uppercase TERMINAL tab with 1px focus underline + optional subtle grid/broadcast badge
+        let mut left = div().flex().items_center().gap(px(10.0)).h_full();
+        left = left.child(
+            div()
+                .h_full()
+                .flex()
+                .items_center()
+                .border_b_1()
+                .border_color(rgba_color(t.border_focus))
+                .text_size(px(11.0))
+                .text_color(rgba_color(t.text_primary))
+                .child("TERMINAL"),
+        );
+
+        if rows > 1 || cols > 1 {
+            left = left.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(rgba_color(t.text_muted))
+                    .child(format!("{rows}×{cols}")),
+            );
+        }
+
+        if broadcast {
+            left = left.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .px(px(6.0))
+                    .h(px(18.0))
+                    .rounded(px(999.0))
+                    .bg(rgba_color(t.border_focus.with_alpha(0.16)))
+                    .text_size(px(10.0))
+                    .text_color(rgba_color(t.border_focus))
+                    .child(codicon(icon::BROADCAST, 11.0, hsla_color(t.border_focus)))
+                    .child("Broadcast"),
+            );
+        }
+
+        // Right: ONLY 4 crisp 22×22px monochrome SVG icon buttons
+        let right = div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            // 1. New Terminal (+)
+            .child(
+                div()
+                    .id("term-header-new")
+                    .w(px(22.0))
+                    .h(px(22.0))
+                    .rounded(px(4.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.spawn_smart_terminal(cx);
+                        window.focus(&this.focus_handle);
+                    }))
+                    .child(codicon(icon::ADD, 16.0, icon_color)),
+            )
+            // 2. Grid / Split Menu Toggle
+            .child(
+                div()
+                    .id("term-header-grid-menu")
+                    .w(px(22.0))
+                    .h(px(22.0))
+                    .rounded(px(4.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .when(self.grid_menu_open, |el| el.bg(hover_bg))
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_click(cx.listener(|this, _, _w, cx| {
+                        this.grid_menu_open = !this.grid_menu_open;
+                        cx.notify();
+                    }))
+                    .child(codicon(
+                        icon::SPLIT_HORIZONTAL,
+                        16.0,
+                        if self.grid_menu_open || rows > 1 || cols > 1 {
+                            hsla_color(t.border_focus)
+                        } else {
+                            icon_color
+                        },
+                    )),
+            )
+            // 3. Kill Active Terminal
+            .child(
+                div()
+                    .id("term-header-kill")
+                    .w(px(22.0))
+                    .h(px(22.0))
+                    .rounded(px(4.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_click(cx.listener(|this, _, _w, cx| {
+                        this.kill_focused_terminal(cx);
+                    }))
+                    .child(codicon(
+                        icon::TRASH,
+                        16.0,
+                        if has_focused_pty {
+                            icon_color
+                        } else {
+                            muted_icon
+                        },
+                    )),
+            )
+            // 4. Close Bottom Panel
+            .child(
+                div()
+                    .id("term-header-close")
+                    .w(px(22.0))
+                    .h(px(22.0))
+                    .rounded(px(4.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_click(cx.listener(|this, _, _w, cx| {
+                        this.close_bottom_panel(cx);
+                    }))
+                    .child(codicon(icon::CLOSE, 16.0, icon_color)),
+            );
+
+        div()
+            .id("terminal-panel-header")
+            .h(px(PANEL_HEADER_HEIGHT_PX))
+            .w_full()
+            .flex_shrink_0()
+            .pl(px(16.0))
+            .pr(px(8.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .bg(rgba_color(t.bottom_panel_bg))
+            .border_b_1()
+            .border_color(rgba_color(t.border_subtle))
+            .child(left)
+            .child(right)
+    }
+
+    fn render_grid_popover(
+        &self,
+        rows: u8,
+        cols: u8,
+        broadcast: bool,
         focused_host: Option<String>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let t = self.ctx.theme();
+        let popover_bg = if t.appearance.is_dark() {
+            rgb(0x252526)
+        } else {
+            rgb(0xF8F8F8)
+        };
+        let hover_bg = rgba_color(t.list_hover_bg);
         let current_dims = (rows, cols);
+        let hosts = self.ctx.remote.list_hosts();
 
-        let mut bar = div()
-            .id("terminal-grid-toolbar")
-            .h(px(30.0))
-            .w_full()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(6.0))
-            .px(px(8.0))
-            .bg(rgba_color(t.surface_1))
-            .border_b_1()
-            .border_color(rgba_color(t.border_subtle))
-            .text_xs();
-
-        // Left group: Grid presets + custom steppers
-        let mut left = div().flex().items_center().gap(px(4.0));
+        let mut preset_row = div().flex().flex_wrap().items_center().gap(px(4.0));
         for preset in TerminalGridPreset::ALL {
             let active = preset.dims() == current_dims;
             let label = preset.label().replace('x', "×");
-            left = left.child(
+            preset_row = preset_row.child(
                 div()
                     .id(SharedString::from(format!("grid-preset-{}", preset.label())))
-                    .px(px(6.0))
-                    .py(px(2.0))
+                    .px(px(7.0))
+                    .h(px(22.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .rounded(px(4.0))
                     .cursor_pointer()
+                    .text_size(px(11.0))
                     .bg(if active {
                         rgba_color(t.accent_primary_button)
                     } else {
                         rgba_color(t.surface_2)
                     })
                     .text_color(if active {
-                        rgba_color(t.text_strong)
+                        rgb(0xFFFFFF)
                     } else {
-                        rgba_color(t.text_secondary)
+                        rgba_color(t.text_primary)
                     })
                     .on_click(cx.listener(move |this, _, _w, cx| {
                         this.apply_preset(preset, cx);
@@ -552,339 +743,378 @@ impl TerminalGridView {
         }
 
         // Custom rows/cols steppers
-        left = left.child(
+        let steppers = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .text_size(px(11.0))
+            .child(
+                div()
+                    .text_color(rgba_color(t.text_muted))
+                    .child("Custom Grid"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .px(px(6.0))
+                    .h(px(22.0))
+                    .rounded(px(4.0))
+                    .bg(rgba_color(t.surface_sunken))
+                    .border_1()
+                    .border_color(rgba_color(t.border_subtle))
+                    .child(
+                        div()
+                            .id("grid-rows-dec")
+                            .px(px(3.0))
+                            .cursor_pointer()
+                            .text_color(rgba_color(t.text_muted))
+                            .on_click(cx.listener(|this, _, _w, cx| {
+                                this.adjust_grid_dim(-1, 0, cx);
+                            }))
+                            .child("-"),
+                    )
+                    .child(
+                        div()
+                            .text_color(rgba_color(t.text_primary))
+                            .child(format!("R{rows}")),
+                    )
+                    .child(
+                        div()
+                            .id("grid-rows-inc")
+                            .px(px(3.0))
+                            .cursor_pointer()
+                            .text_color(rgba_color(t.text_muted))
+                            .on_click(cx.listener(|this, _, _w, cx| {
+                                this.adjust_grid_dim(1, 0, cx);
+                            }))
+                            .child("+"),
+                    )
+                    .child(div().text_color(rgba_color(t.text_muted)).child("×"))
+                    .child(
+                        div()
+                            .id("grid-cols-dec")
+                            .px(px(3.0))
+                            .cursor_pointer()
+                            .text_color(rgba_color(t.text_muted))
+                            .on_click(cx.listener(|this, _, _w, cx| {
+                                this.adjust_grid_dim(0, -1, cx);
+                            }))
+                            .child("-"),
+                    )
+                    .child(
+                        div()
+                            .text_color(rgba_color(t.text_primary))
+                            .child(format!("C{cols}")),
+                    )
+                    .child(
+                        div()
+                            .id("grid-cols-inc")
+                            .px(px(3.0))
+                            .cursor_pointer()
+                            .text_color(rgba_color(t.text_muted))
+                            .on_click(cx.listener(|this, _, _w, cx| {
+                                this.adjust_grid_dim(0, 1, cx);
+                            }))
+                            .child("+"),
+                    ),
+            );
+
+        // Broadcast toggle & Open All Cloud Hosts
+        let broadcast_row = div()
+            .id("term-popover-broadcast")
+            .h(px(26.0))
+            .px(px(6.0))
+            .rounded(px(4.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg))
+            .on_click(cx.listener(|this, _, _w, cx| this.toggle_broadcast(cx)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .text_size(px(12.0))
+                    .text_color(rgba_color(t.text_primary))
+                    .child(codicon(
+                        icon::BROADCAST,
+                        14.0,
+                        if broadcast {
+                            hsla_color(t.border_focus)
+                        } else {
+                            hsla_color(t.text_muted)
+                        },
+                    ))
+                    .child("Broadcast Input"),
+            )
+            .child(
+                div()
+                    .text_size(px(10.0))
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .rounded(px(3.0))
+                    .bg(if broadcast {
+                        rgba_color(t.border_focus.with_alpha(0.20))
+                    } else {
+                        rgba_color(t.surface_2)
+                    })
+                    .text_color(if broadcast {
+                        rgba_color(t.border_focus)
+                    } else {
+                        rgba_color(t.text_muted)
+                    })
+                    .child(if broadcast { "ON" } else { "OFF" }),
+            );
+
+        let all_hosts_row = div()
+            .id("term-popover-all-hosts")
+            .h(px(26.0))
+            .px(px(6.0))
+            .rounded(px(4.0))
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg))
+            .text_size(px(12.0))
+            .text_color(rgba_color(t.text_primary))
+            .on_click(cx.listener(|this, _, _w, cx| this.open_all_cloud_hosts(cx)))
+            .child(codicon(icon::CLOUD, 14.0, hsla_color(t.accent)))
+            .child("Open All Cloud Hosts");
+
+        // Host switcher list
+        let current_host = focused_host.unwrap_or_else(|| "local".to_owned());
+        let mut host_pills = div().flex().flex_wrap().items_center().gap(px(4.0));
+        host_pills = host_pills.child(
             div()
+                .id("switch-host-local")
+                .h(px(22.0))
+                .px(px(7.0))
+                .rounded(px(4.0))
                 .flex()
                 .items_center()
-                .gap(px(3.0))
-                .ml(px(4.0))
-                .px(px(5.0))
-                .py(px(1.0))
-                .rounded(px(4.0))
-                .bg(rgba_color(t.surface_sunken))
-                .border_1()
-                .border_color(rgba_color(t.border_hairline))
-                .child(
-                    div()
-                        .id("grid-rows-dec")
-                        .px(px(3.0))
-                        .cursor_pointer()
-                        .text_color(rgba_color(t.text_muted))
-                        .on_click(cx.listener(|this, _, _w, cx| this.adjust_grid_dim(-1, 0, cx)))
-                        .child("-"),
-                )
-                .child(
-                    div()
-                        .text_color(rgba_color(t.text_primary))
-                        .child(format!("R{rows}")),
-                )
-                .child(
-                    div()
-                        .id("grid-rows-inc")
-                        .px(px(3.0))
-                        .cursor_pointer()
-                        .text_color(rgba_color(t.text_muted))
-                        .on_click(cx.listener(|this, _, _w, cx| this.adjust_grid_dim(1, 0, cx)))
-                        .child("+"),
-                )
-                .child(div().text_color(rgba_color(t.text_muted)).child("×"))
-                .child(
-                    div()
-                        .id("grid-cols-dec")
-                        .px(px(3.0))
-                        .cursor_pointer()
-                        .text_color(rgba_color(t.text_muted))
-                        .on_click(cx.listener(|this, _, _w, cx| this.adjust_grid_dim(0, -1, cx)))
-                        .child("-"),
-                )
-                .child(
-                    div()
-                        .text_color(rgba_color(t.text_primary))
-                        .child(format!("C{cols}")),
-                )
-                .child(
-                    div()
-                        .id("grid-cols-inc")
-                        .px(px(3.0))
-                        .cursor_pointer()
-                        .text_color(rgba_color(t.text_muted))
-                        .on_click(cx.listener(|this, _, _w, cx| this.adjust_grid_dim(0, 1, cx)))
-                        .child("+"),
-                ),
-        );
-
-        // Right group: + Terminal, Broadcast, All Hosts, Host Switch, Live counter
-        let mut right = div().flex().items_center().gap(px(5.0));
-
-        right = right.child(
-            div()
-                .id("term-spawn-smart")
-                .px(px(7.0))
-                .py(px(2.0))
-                .rounded(px(4.0))
+                .gap(px(4.0))
                 .cursor_pointer()
-                .bg(rgba_color(t.accent_primary_button))
-                .text_color(rgba_color(t.text_strong))
-                .on_click(cx.listener(|this, _, _w, cx| this.spawn_smart_terminal(cx)))
-                .child("+ Terminal"),
-        );
-
-        right = right.child(
-            div()
-                .id("term-broadcast-toggle")
-                .px(px(7.0))
-                .py(px(2.0))
-                .rounded(px(4.0))
-                .cursor_pointer()
-                .border_1()
-                .border_color(if broadcast {
-                    rgba_color(t.accent)
-                } else {
-                    rgba_color(t.border_hairline)
-                })
-                .bg(if broadcast {
-                    rgba_color(t.accent.with_alpha(0.22))
+                .text_size(px(11.0))
+                .bg(if current_host == "local" {
+                    rgba_color(t.list_active_selection_bg)
                 } else {
                     rgba_color(t.surface_2)
                 })
-                .text_color(if broadcast {
-                    rgba_color(t.accent)
+                .text_color(if current_host == "local" {
+                    rgba_color(t.list_active_selection_fg)
                 } else {
-                    rgba_color(t.text_secondary)
+                    rgba_color(t.text_primary)
                 })
-                .on_click(cx.listener(|this, _, _w, cx| this.toggle_broadcast(cx)))
-                .child(if broadcast {
-                    "Broadcast: ON"
-                } else {
-                    "Broadcast"
-                }),
-        );
-
-        right = right.child(
-            div()
-                .id("term-open-all-hosts")
-                .px(px(7.0))
-                .py(px(2.0))
-                .rounded(px(4.0))
-                .cursor_pointer()
-                .bg(rgba_color(t.cloud_pill_bg))
-                .border_1()
-                .border_color(rgba_color(t.cloud_pill_border))
-                .text_color(rgba_color(t.cloud_pill_fg))
-                .on_click(cx.listener(|this, _, _w, cx| this.open_all_cloud_hosts(cx)))
-                .child("All Hosts"),
-        );
-
-        let host_label = focused_host.unwrap_or_else(|| "local".to_owned());
-        right = right.child(
-            div()
-                .id("term-host-switch-btn")
-                .px(px(7.0))
-                .py(px(2.0))
-                .rounded(px(4.0))
-                .cursor_pointer()
-                .bg(rgba_color(t.surface_2))
-                .border_1()
-                .border_color(rgba_color(t.border_hairline))
-                .text_color(rgba_color(t.text_primary))
                 .on_click(cx.listener(|this, _, _w, cx| {
-                    this.host_picker_open = !this.host_picker_open;
-                    cx.notify();
+                    this.switch_focused_host(HostId::local(), cx);
                 }))
-                .child(format!("Host: {host_label} ▾")),
+                .child(codicon(icon::TERMINAL, 12.0, hsla_color(t.text_muted)))
+                .child("local"),
         );
 
-        right = right.child(
-            div()
-                .text_color(rgba_color(t.text_muted))
-                .child(format!("{live_count}/{total_sessions} live")),
-        );
-
-        bar = bar.child(left).child(right);
-        bar
-    }
-
-    fn render_session_strip(
-        &self,
-        sessions: &[TerminalSummary],
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let t = self.ctx.theme();
-        let mut strip = div()
-            .id("terminal-session-strip")
-            .h(px(24.0))
-            .w_full()
-            .flex()
-            .items_center()
-            .gap(px(4.0))
-            .px(px(8.0))
-            .bg(rgba_color(t.surface_sunken))
-            .border_b_1()
-            .border_color(rgba_color(t.border_subtle))
-            .overflow_x_hidden()
-            .text_xs();
-
-        strip = strip.child(
-            div()
-                .text_color(rgba_color(t.text_muted))
-                .mr(px(4.0))
-                .child("PTYs:"),
-        );
-
-        if sessions.is_empty() {
-            strip = strip.child(
+        for host in hosts.into_iter().take(8) {
+            let hid = host.id.clone();
+            let is_cur = current_host == host.id.as_str();
+            host_pills = host_pills.child(
                 div()
-                    .text_color(rgba_color(t.text_muted))
-                    .child("None — click + Terminal to spawn"),
+                    .id(SharedString::from(format!("switch-host-{}", host.id)))
+                    .h(px(22.0))
+                    .px(px(7.0))
+                    .rounded(px(4.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .cursor_pointer()
+                    .text_size(px(11.0))
+                    .bg(if is_cur {
+                        rgba_color(t.list_active_selection_bg)
+                    } else {
+                        rgba_color(t.surface_2)
+                    })
+                    .text_color(if is_cur {
+                        rgba_color(t.list_active_selection_fg)
+                    } else {
+                        rgba_color(t.text_primary)
+                    })
+                    .on_click(cx.listener(move |this, _, _w, cx| {
+                        this.switch_focused_host(hid.clone(), cx);
+                    }))
+                    .child(codicon(icon::SERVER, 12.0, hsla_color(t.accent)))
+                    .child(host.alias),
             );
-        } else {
-            for summary in sessions {
-                let term_id = summary.id.clone();
-                let kill_id = summary.id.clone();
-                let is_attached = summary.attached_cell.is_some();
-                let is_focused = summary.attached_cell == Some(self.focused_cell);
-                let dot_color = if summary.running {
-                    rgba_color(t.success)
-                } else {
-                    rgba_color(t.text_muted)
-                };
-                let cell_tag = match summary.attached_cell {
-                    Some(c) => format!("#{}", c + 1),
-                    None => "bg".to_owned(),
-                };
-
-                strip = strip.child(
-                    div()
-                        .id(SharedString::from(format!("pty-pill-{}", summary.id)))
-                        .flex()
-                        .items_center()
-                        .gap(px(4.0))
-                        .px(px(6.0))
-                        .py(px(1.0))
-                        .rounded(px(4.0))
-                        .cursor_pointer()
-                        .bg(if is_focused {
-                            rgba_color(t.surface_2)
-                        } else if is_attached {
-                            rgba_color(t.surface_1)
-                        } else {
-                            rgba_color(t.surface_0)
-                        })
-                        .border_1()
-                        .border_color(if is_focused {
-                            rgba_color(t.accent)
-                        } else {
-                            rgba_color(t.border_hairline)
-                        })
-                        .on_click(cx.listener(move |this, _, _w, cx| {
-                            this.assign_session_to_focused_cell(term_id.clone(), cx);
-                        }))
-                        .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(dot_color))
-                        .child(
-                            div()
-                                .text_color(rgba_color(t.text_primary))
-                                .child(summary.title.clone()),
-                        )
-                        .child(
-                            div()
-                                .text_color(rgba_color(t.accent))
-                                .child(summary.host.as_str().to_owned()),
-                        )
-                        .child(
-                            div()
-                                .text_color(rgba_color(t.text_muted))
-                                .child(cell_tag),
-                        )
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("pty-kill-{}", summary.id)))
-                                .px(px(2.0))
-                                .text_color(rgba_color(t.text_muted))
-                                .on_click(cx.listener(move |this, _, _w, cx| {
-                                    this.kill_session(kill_id.clone(), cx);
-                                }))
-                                .child("×"),
-                        ),
-                );
-            }
         }
 
-        if let Some(ref notice) = self.status_notice {
-            strip = strip.child(
+        let mut popover = div()
+            .id("terminal-grid-popover")
+            .absolute()
+            .top(px(PANEL_HEADER_HEIGHT_PX + 2.0))
+            .right(px(8.0))
+            .bottom(px(6.0))
+            .w(px(268.0))
+            .overflow_y_scroll()
+            .p(px(10.0))
+            .rounded(px(6.0))
+            .bg(popover_bg)
+            .border_1()
+            .border_color(rgba_color(t.input_border))
+            .shadow_md()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
                 div()
-                    .ml_auto()
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgba_color(t.text_muted))
+                    .child("GRID LAYOUT"),
+            )
+            .child(preset_row)
+            .child(steppers)
+            .child(div().h(px(1.0)).w_full().bg(rgba_color(t.border_subtle)))
+            .child(broadcast_row)
+            .child(all_hosts_row)
+            .child(div().h(px(1.0)).w_full().bg(rgba_color(t.border_subtle)))
+            .child(
+                div()
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgba_color(t.text_muted))
+                    .child("SWITCH ACTIVE HOST"),
+            )
+            .child(host_pills);
+
+        if let Some(ref notice) = self.status_notice {
+            popover = popover.child(
+                div()
+                    .text_size(px(10.0))
                     .text_color(rgba_color(t.text_muted))
                     .child(notice.clone()),
             );
         }
 
-        strip
+        popover
     }
 
-    fn render_host_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_terminal_tabs_sidebar(
+        &self,
+        sessions: &[TerminalSummary],
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let t = self.ctx.theme();
-        let hosts = self.ctx.remote.list_hosts();
+        let hover_bg = rgba_color(t.list_hover_bg);
 
-        let mut bar = div()
-            .id("terminal-host-picker")
-            .w_full()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(4.0))
-            .px(px(8.0))
+        let mut sidebar = div()
+            .id("terminal-tabs-sidebar")
+            .w(px(TERMINAL_TABS_SIDEBAR_WIDTH_PX))
+            .h_full()
+            .flex_shrink_0()
+            .border_l_1()
+            .border_color(rgba_color(t.border_subtle))
+            .bg(rgba_color(t.bottom_panel_bg))
             .py(px(4.0))
-            .bg(rgba_color(t.surface_3))
-            .border_b_1()
-            .border_color(rgba_color(t.border_hairline))
-            .text_xs();
+            .flex()
+            .flex_col()
+            .gap(px(1.0))
+            .overflow_y_scroll();
 
-        bar = bar.child(
-            div()
-                .text_color(rgba_color(t.text_muted))
-                .child("Switch focused cell host:"),
-        );
+        for summary in sessions {
+            let term_id = summary.id.clone();
+            let kill_id = summary.id.clone();
+            let is_focused = summary.attached_cell == Some(self.focused_cell);
+            let label = if summary.host.is_local() {
+                summary.title.clone()
+            } else {
+                format!("{} ({})", summary.title, summary.host.as_str())
+            };
 
-        bar = bar.child(
-            div()
-                .id("switch-host-local")
-                .px(px(6.0))
-                .py(px(2.0))
-                .rounded(px(4.0))
-                .cursor_pointer()
-                .bg(rgba_color(t.surface_2))
-                .text_color(rgba_color(t.text_primary))
-                .on_click(cx.listener(|this, _, _w, cx| {
-                    this.switch_focused_host(HostId::local(), cx);
-                }))
-                .child("local"),
-        );
+            let row_fg = if is_focused {
+                rgba_color(t.list_active_selection_fg)
+            } else {
+                rgba_color(t.text_primary)
+            };
+            let icon_fg = if is_focused {
+                hsla_color(t.list_active_selection_fg)
+            } else if summary.host.is_local() {
+                hsla_color(t.text_muted)
+            } else {
+                hsla_color(t.accent)
+            };
 
-        for host in hosts.into_iter().take(12) {
-            let hid = host.id.clone();
-            let label = host.alias.clone();
-            bar = bar.child(
+            sidebar = sidebar.child(
                 div()
-                    .id(SharedString::from(format!("switch-host-{}", host.id)))
-                    .px(px(6.0))
-                    .py(px(2.0))
-                    .rounded(px(4.0))
+                    .id(SharedString::from(format!("term-tab-row-{}", summary.id)))
+                    .h(px(22.0))
+                    .w_full()
+                    .px(px(8.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(4.0))
                     .cursor_pointer()
-                    .bg(rgba_color(t.cloud_pill_bg))
-                    .text_color(rgba_color(t.cloud_pill_fg))
-                    .on_click(cx.listener(move |this, _, _w, cx| {
-                        this.switch_focused_host(hid.clone(), cx);
+                    .when(is_focused, |el| {
+                        el.bg(rgba_color(t.list_active_selection_bg))
+                    })
+                    .when(!is_focused, |el| el.hover(move |s| s.bg(hover_bg)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.assign_session_to_focused_cell(term_id.clone(), cx);
+                        window.focus(&this.focus_handle);
                     }))
-                    .child(label),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .min_w_0()
+                            .flex_1()
+                            .child(codicon(
+                                if summary.host.is_local() {
+                                    icon::TERMINAL
+                                } else {
+                                    icon::SERVER
+                                },
+                                14.0,
+                                icon_fg,
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(row_fg)
+                                    .truncate()
+                                    .child(label),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("term-tab-kill-{}", summary.id)))
+                            .w(px(18.0))
+                            .h(px(18.0))
+                            .rounded(px(3.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .hover(|s| s.bg(rgba_color(t.command_center_hover_bg)))
+                            .on_click(cx.listener(move |this, _, _w, cx| {
+                                this.kill_session(kill_id.clone(), cx);
+                            }))
+                            .child(codicon(icon::TRASH, 12.0, hsla_color(t.text_muted))),
+                    ),
             );
         }
 
-        bar
+        sidebar
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_cell(
         &self,
         cell_index: usize,
+        is_multi_pane: bool,
         assignment: Option<TerminalId>,
         snapshot: Option<Arc<TerminalRenderSnapshot>>,
         summary: Option<TerminalSummary>,
@@ -893,12 +1123,7 @@ impl TerminalGridView {
     ) -> impl IntoElement {
         let t = self.ctx.theme();
         let is_focused = cell_index == self.focused_cell;
-        let term_bg = rgba_color(palette.background);
-
-        let header_title = summary
-            .as_ref()
-            .map(|s| format!("{} · {}", s.title, s.host.as_str()))
-            .unwrap_or_else(|| format!("Cell #{} (empty)", cell_index + 1));
+        let term_bg = rgba_color(t.bottom_panel_bg);
 
         let mut cell = div()
             .id(SharedString::from(format!("term-cell-{cell_index}")))
@@ -909,46 +1134,68 @@ impl TerminalGridView {
             .flex()
             .flex_col()
             .bg(term_bg)
-            .border_1()
-            .border_color(if is_focused {
-                rgba_color(t.border_focus)
-            } else {
-                rgba_color(t.border_subtle)
+            .when(is_multi_pane, |el| {
+                el.border_1().border_color(if is_focused {
+                    rgba_color(t.border_focus)
+                } else {
+                    rgba_color(t.border_subtle)
+                })
             })
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.focused_cell = cell_index;
+                this.grid_menu_open = false;
                 window.focus(&this.focus_handle);
                 cx.notify();
             }));
 
-        // Slim cell header
-        cell = cell.child(
-            div()
-                .h(px(20.0))
-                .w_full()
-                .px(px(6.0))
-                .flex()
-                .items_center()
-                .justify_between()
-                .bg(rgba_color(t.surface_1))
-                .border_b_1()
-                .border_color(rgba_color(t.border_subtle))
-                .text_xs()
-                .child(
-                    div()
-                        .text_color(if is_focused {
-                            rgba_color(t.text_strong)
-                        } else {
-                            rgba_color(t.text_muted)
-                        })
-                        .child(header_title),
-                )
-                .child(
-                    div()
-                        .text_color(rgba_color(t.text_muted))
-                        .child(format!("#{}", cell_index + 1)),
-                ),
-        );
+        // Multi-pane mode only: slim 22px pane header (hidden completely in 1×1 mode!)
+        if is_multi_pane {
+            let header_title = summary
+                .as_ref()
+                .map(|s| {
+                    if s.host.is_local() {
+                        s.title.clone()
+                    } else {
+                        format!("{} · {}", s.title, s.host.as_str())
+                    }
+                })
+                .unwrap_or_else(|| format!("Pane #{}", cell_index + 1));
+
+            cell = cell.child(
+                div()
+                    .h(px(22.0))
+                    .w_full()
+                    .px(px(8.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .bg(rgba_color(t.bottom_panel_bg))
+                    .border_b_1()
+                    .border_color(rgba_color(t.border_subtle))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .text_size(px(11.0))
+                            .text_color(if is_focused {
+                                rgba_color(t.text_primary)
+                            } else {
+                                rgba_color(t.text_muted)
+                            })
+                            .child(codicon(
+                                icon::TERMINAL,
+                                12.0,
+                                if is_focused {
+                                    hsla_color(t.border_focus)
+                                } else {
+                                    hsla_color(t.text_muted)
+                                },
+                            ))
+                            .child(header_title),
+                    ),
+            );
+        }
 
         // Terminal canvas body
         if let (Some(term_id), Some(snap)) = (assignment, snapshot) {
@@ -956,40 +1203,68 @@ impl TerminalGridView {
             let last_dims = self.last_cell_dims.get(&term_id).copied();
             let term_id_for_resize = term_id.clone();
             let (snap_cols, snap_rows) = (snap.cols, snap.rows);
+            let mut effective_palette = palette;
+            effective_palette.background = t.bottom_panel_bg;
 
             cell = cell.child(
-                div().flex_1().w_full().h_full().p(px(4.0)).child(
-                    canvas(
-                        move |bounds, _window, _cx| {
-                            let w_px: f32 = bounds.size.width.into();
-                            let h_px: f32 = bounds.size.height.into();
-                            let target_cols = ((w_px / CELL_CHAR_WIDTH_PX).floor() as u16).max(20);
-                            let target_rows = ((h_px / CELL_LINE_HEIGHT_PX).floor() as u16).max(4);
-                            if last_dims != Some((target_cols, target_rows))
-                                && (snap_cols != target_cols || snap_rows != target_rows)
-                                && let Ok(mut reg) = terminals_ref.write()
-                            {
-                                let _ = reg.resize(&term_id_for_resize, target_cols, target_rows);
-                            }
-                            bounds
-                        },
-                        move |bounds, _prepaint_bounds, window, cx| {
-                            paint_terminal_snapshot(bounds, &snap, palette, is_focused, window, cx);
-                        },
-                    )
-                    .size_full(),
-                ),
+                div()
+                    .flex_1()
+                    .w_full()
+                    .h_full()
+                    .px(px(12.0))
+                    .py(px(4.0))
+                    .child(
+                        canvas(
+                            move |bounds, _window, _cx| {
+                                let w_px: f32 = bounds.size.width.into();
+                                let h_px: f32 = bounds.size.height.into();
+                                let target_cols =
+                                    ((w_px / CELL_CHAR_WIDTH_PX).floor() as u16).max(20);
+                                let target_rows =
+                                    ((h_px / CELL_LINE_HEIGHT_PX).floor() as u16).max(4);
+                                if last_dims != Some((target_cols, target_rows))
+                                    && (snap_cols != target_cols || snap_rows != target_rows)
+                                    && let Ok(mut reg) = terminals_ref.write()
+                                {
+                                    let _ =
+                                        reg.resize(&term_id_for_resize, target_cols, target_rows);
+                                }
+                                bounds
+                            },
+                            move |bounds, _prepaint_bounds, window, cx| {
+                                paint_terminal_snapshot(
+                                    bounds,
+                                    &snap,
+                                    effective_palette,
+                                    is_focused,
+                                    window,
+                                    cx,
+                                );
+                            },
+                        )
+                        .size_full(),
+                    ),
             );
         } else {
             cell = cell.child(
                 div()
+                    .id(SharedString::from(format!("term-empty-spawn-{cell_index}")))
                     .flex_1()
+                    .w_full()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_xs()
+                    .gap(px(6.0))
+                    .cursor_pointer()
+                    .text_size(px(12.0))
                     .text_color(rgba_color(t.text_muted))
-                    .child("Empty cell — click + Terminal or any PTY pill above"),
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.focused_cell = cell_index;
+                        this.spawn_smart_terminal_in_cell(Some(cell_index), cx);
+                        window.focus(&this.focus_handle);
+                    }))
+                    .child(codicon(icon::TERMINAL, 14.0, hsla_color(t.text_muted)))
+                    .child("Click to start terminal"),
             );
         }
 
@@ -1005,12 +1280,25 @@ impl Focusable for TerminalGridView {
 
 impl Render for TerminalGridView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Auto-spawn a local shell once when the terminal panel first renders with 0 live PTYs.
+        if !self.auto_spawned {
+            let is_empty = self
+                .ctx
+                .terminals
+                .read()
+                .map(|r| r.list().is_empty())
+                .unwrap_or(false);
+            self.auto_spawned = true;
+            if is_empty {
+                self.spawn_smart_terminal(cx);
+            }
+        }
+
         let t = self.ctx.theme();
-        let (rows, cols, broadcast, assignments, sessions, live_count, snapshots) = {
+        let (rows, cols, broadcast, assignments, sessions, snapshots) = {
             if let Ok(reg) = self.ctx.terminals.read() {
                 let grid = reg.grid().clone();
                 let sessions = reg.list();
-                let live_count = reg.live_count();
                 let mut snaps = HashMap::new();
                 for a in &grid.cells {
                     if let Ok(s) = reg.snapshot(&a.terminal_id) {
@@ -1023,11 +1311,10 @@ impl Render for TerminalGridView {
                     grid.broadcast_input,
                     grid.cells,
                     sessions,
-                    live_count,
                     snaps,
                 )
             } else {
-                (1, 1, false, Vec::new(), Vec::new(), 0, HashMap::new())
+                (1, 1, false, Vec::new(), Vec::new(), HashMap::new())
             }
         };
 
@@ -1037,14 +1324,18 @@ impl Render for TerminalGridView {
             .map(|s| (s.id.clone(), s))
             .collect();
 
-        let focused_host = assignments
-            .iter()
-            .find(|a| a.cell_index == self.focused_cell)
+        let focused_assignment = assignments.iter().find(|a| a.cell_index == self.focused_cell);
+        let focused_host = focused_assignment
             .and_then(|a| summary_by_id.get(&a.terminal_id))
             .map(|s| s.host.as_str().to_owned());
+        let has_focused_pty = focused_assignment.is_some();
+
+        let is_multi_pane = rows > 1 || cols > 1;
+        let show_tabs_sidebar = sessions.len() > 1;
 
         let mut root = div()
             .id("terminal-grid-root")
+            .relative()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
             .size_full()
@@ -1052,33 +1343,26 @@ impl Render for TerminalGridView {
             .flex_col()
             .bg(rgba_color(t.bottom_panel_bg))
             .font(ui_font())
-            .child(self.render_toolbar(
-                rows,
-                cols,
-                broadcast,
-                live_count,
-                sessions.len(),
-                focused_host,
-                cx,
-            ))
-            .child(self.render_session_strip(&sessions, cx));
-
-        if self.host_picker_open {
-            root = root.child(self.render_host_picker(cx));
-        }
+            .child(self.render_panel_header(rows, cols, broadcast, has_focused_pty, cx));
 
         // 2D Grid container (rows × cols)
         let mut grid_el = div()
             .id("terminal-grid-matrix")
             .flex_1()
-            .w_full()
+            .h_full()
+            .min_w_0()
             .flex()
             .flex_col()
-            .gap(px(2.0))
-            .p(px(2.0));
+            .when(is_multi_pane, |el| el.gap(px(1.0)));
 
         for r in 0..(rows as usize) {
-            let mut row_el = div().flex_1().w_full().flex().flex_row().gap(px(2.0));
+            let mut row_el = div()
+                .flex_1()
+                .w_full()
+                .min_h_0()
+                .flex()
+                .flex_row()
+                .when(is_multi_pane, |el| el.gap(px(1.0)));
             for c in 0..(cols as usize) {
                 let cell_idx = r * (cols as usize) + c;
                 let assigned = assignments
@@ -1093,6 +1377,7 @@ impl Render for TerminalGridView {
                     .and_then(|id| summary_by_id.get(id).cloned());
                 row_el = row_el.child(self.render_cell(
                     cell_idx,
+                    is_multi_pane,
                     assigned,
                     snap,
                     sum,
@@ -1103,7 +1388,25 @@ impl Render for TerminalGridView {
             grid_el = grid_el.child(row_el);
         }
 
-        root.child(grid_el)
+        let mut body = div()
+            .flex_1()
+            .w_full()
+            .min_h_0()
+            .flex()
+            .flex_row()
+            .child(grid_el);
+
+        if show_tabs_sidebar {
+            body = body.child(self.render_terminal_tabs_sidebar(&sessions, cx));
+        }
+
+        root = root.child(body);
+
+        if self.grid_menu_open {
+            root = root.child(self.render_grid_popover(rows, cols, broadcast, focused_host, cx));
+        }
+
+        root
     }
 }
 
@@ -1155,7 +1458,6 @@ fn paint_terminal_snapshot(
     for (row_idx, row_snap) in snap.rows_data.iter().take(visible_rows).enumerate() {
         let y = bounds.origin.y + px(row_idx as f32 * CELL_LINE_HEIGHT_PX);
 
-        // Build contiguous runs for this row and paint non-default cell backgrounds
         let mut line_text = String::with_capacity(row_snap.cells.len());
         let mut runs: Vec<TextRun> = Vec::new();
         let mut run_fg: Option<Hsla> = None;
@@ -1178,7 +1480,6 @@ fn paint_terminal_snapshot(
                 )
             };
 
-            // Paint explicit cell background when non-default or inverted
             if cell.inverse || cell.bg != TerminalColor::DefaultBg {
                 let cell_x = bounds.origin.x + px(col_idx as f32 * CELL_CHAR_WIDTH_PX);
                 let cell_w = if cell.wide {

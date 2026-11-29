@@ -1,12 +1,15 @@
 //! Cloud Host Studio (`CloudHostsView`).
 //!
-//! Features:
-//! - Compact 26px top telemetry bar (ZERO wasted vertical space on giant KPI cards!)
-//!   showing `Cloud Host Studio` · total · online · avg RTT · OS filters (`All | Linux | macOS | Windows`)
-//!   · inline search filter · `Probe All` · `Import ~/.ssh/config` · `+ Add Host`
-//! - Responsive host card grid with colored `OsIconKind` badges, `ProxyJump` tag,
-//!   live latency pills, `Open SSH Terminal` (auto-opens bottom panel), `Test`,
-//!   inline `Browse` (`remote.ls`), and inline `Edit` / `Delete` persisted to SQLite & `RemoteService`.
+//! Renders an authentic VS Code-styled Cloud Host Studio editor tab on `editor_bg`
+//! (`#1F1F1F` / `#FFFFFF`) with:
+//! - Compact 36px single-line header (`24×24` cloud badge + title + count pill +
+//!   `Test All`, `Import`, `+ New Host` primary `#0078D4` CTA)
+//! - Compact 26px filter strip (search input + `All | Linux | macOS | Windows` +
+//!   `Connected | Failing | Untested` status dot chips)
+//! - Responsive host card grid with crisp `18×18` OS vector SVGs (`icon::OS_MACOS`,
+//!   `icon::OS_WINDOWS`, `icon::OS_LINUX`), monospace endpoint + `icon::COPY`,
+//!   SVG action buttons (`icon::TERMINAL`, `icon::REFRESH`, `icon::FOLDER`,
+//!   `icon::EDIT`, `icon::TRASH`), and SVG `icon::FOLDER`/`icon::FILE` SFTP preview.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -18,12 +21,13 @@ use aexus_design::OsIconKind;
 use aexus_terminal::SpawnTerminalRequest;
 use gpui::prelude::*;
 use gpui::{
-    App, AsyncApp, Context, FocusHandle, Focusable, KeyDownEvent, ScrollHandle, SharedString,
-    Window, div, px,
+    App, AsyncApp, ClipboardItem, Context, FocusHandle, Focusable, FontWeight, KeyDownEvent,
+    ScrollHandle, SharedString, Window, div, px, rgb,
 };
 
+use crate::assets::{codicon, icon};
 use crate::context::{UiRefreshEvent, WorkbenchContext};
-use crate::theme::{mono_font, rgba_color, ui_font};
+use crate::theme::{hsla_color, mono_font, rgba_color, ui_font};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OsFilter {
@@ -56,6 +60,14 @@ impl OsFilter {
             Self::Windows => matches!(os, OsKind::Windows),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StatusFilter {
+    All,
+    Connected,
+    Failing,
+    Untested,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,12 +188,13 @@ enum BrowseState {
     Error(String),
 }
 
-/// GPUI Cloud Host Studio view with compact 26px telemetry bar & interactive host cards.
+/// GPUI Cloud Host Studio tab view with VS Code-styled header, filter strip, and SVG host cards.
 pub struct CloudHostsView {
     ctx: WorkbenchContext,
     focus_handle: FocusHandle,
     scroll_handle: ScrollHandle,
     os_filter: OsFilter,
+    status_filter: StatusFilter,
     filter_query: String,
     active_field: ActiveInputField,
     probes: HashMap<HostId, HostProbeResult>,
@@ -229,6 +242,7 @@ impl CloudHostsView {
             focus_handle,
             scroll_handle,
             os_filter: OsFilter::All,
+            status_filter: StatusFilter::All,
             filter_query: String::new(),
             active_field: ActiveInputField::Filter,
             probes: HashMap::new(),
@@ -293,7 +307,7 @@ impl CloudHostsView {
                     for r in results {
                         view.probes.insert(r.host.clone(), r);
                     }
-                    view.status_notice = Some(format!("Probed {total} hosts ({ok_count} online)"));
+                    view.status_notice = Some(format!("Tested {total} hosts ({ok_count} connected)"));
                     cx.notify();
                 });
             }
@@ -316,7 +330,6 @@ impl CloudHostsView {
     }
 
     fn open_ssh_terminal(&mut self, host: HostSpec, cx: &mut Context<Self>) {
-        // Ensure host spec is registered in TerminalRegistry and spawn SSH PTY
         let spawn_res = self
             .ctx
             .terminals
@@ -340,7 +353,6 @@ impl CloudHostsView {
                 .map_err(|e| e.to_string())
             });
 
-        // Update active host and ensure bottom terminal panel is visible!
         if let Ok(mut active) = self.ctx.active_host.write() {
             *active = host.id.clone();
         }
@@ -364,7 +376,6 @@ impl CloudHostsView {
     }
 
     fn browse_host_dir(&mut self, host: HostSpec, cx: &mut Context<Self>) {
-        // Toggle off if already open
         if self.browse_results.contains_key(&host.id) {
             self.browse_results.remove(&host.id);
             cx.notify();
@@ -522,88 +533,234 @@ impl CloudHostsView {
         }
     }
 
-    fn render_telemetry_bar(&self, hosts: &[HostSpec], cx: &mut Context<Self>) -> impl IntoElement {
+    fn matches_status_filter(&self, host_id: &HostId) -> bool {
+        match self.status_filter {
+            StatusFilter::All => true,
+            StatusFilter::Connected => self.probes.get(host_id).is_some_and(|p| p.reachable),
+            StatusFilter::Failing => self.probes.get(host_id).is_some_and(|p| !p.reachable),
+            StatusFilter::Untested => !self.probes.contains_key(host_id),
+        }
+    }
+
+    fn render_header(&self, hosts: &[HostSpec], cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.ctx.theme();
         let total = hosts.len();
-        let online = hosts
-            .iter()
-            .filter(|h| self.probes.get(&h.id).is_some_and(|p| p.reachable))
-            .count();
-        let latencies: Vec<u64> = hosts
-            .iter()
-            .filter_map(|h| self.probes.get(&h.id).and_then(|p| p.latency_ms))
-            .collect();
-        let avg_rtt = if latencies.is_empty() {
-            "—".to_owned()
-        } else {
-            let avg = latencies.iter().sum::<u64>() / (latencies.len() as u64);
-            format!("{avg}ms")
-        };
+        let hover_bg = rgba_color(t.list_hover_bg);
 
-        let mut bar = div()
-            .id("cloud-hosts-telemetry-bar")
-            .h(px(26.0))
-            .w_full()
-            .px(px(8.0))
+        let left = div()
             .flex()
             .items_center()
-            .justify_between()
-            .gap(px(6.0))
-            .bg(rgba_color(t.surface_1))
-            .border_b_1()
-            .border_color(rgba_color(t.border_subtle))
-            .text_xs();
-
-        // Left: Title + inline KPI counts + OS filter pills
-        let mut left = div().flex().items_center().gap(px(6.0));
-        left = left
+            .gap(px(8.0))
             .child(
                 div()
+                    .w(px(24.0))
+                    .h(px(24.0))
+                    .rounded(px(6.0))
+                    .bg(rgba_color(t.cloud_pill_bg))
+                    .border_1()
+                    .border_color(rgba_color(t.cloud_pill_border))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(codicon(icon::CLOUD, 14.0, hsla_color(t.cloud_pill_fg))),
+            )
+            .child(
+                div()
+                    .text_size(px(15.0))
+                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgba_color(t.text_strong))
                     .child("Cloud Host Studio"),
             )
-            .child(div().text_color(rgba_color(t.text_muted)).child("·"))
             .child(
                 div()
-                    .text_color(rgba_color(t.text_secondary))
-                    .child(format!("{total} hosts")),
-            )
-            .child(div().text_color(rgba_color(t.text_muted)).child("·"))
-            .child(
-                div()
-                    .text_color(rgba_color(t.success))
-                    .child(format!("{online} online")),
-            )
-            .child(div().text_color(rgba_color(t.text_muted)).child("·"))
-            .child(
-                div()
-                    .text_color(rgba_color(t.warn))
-                    .child(format!("avg {avg_rtt}")),
-            )
-            .child(
-                div()
-                    .w(px(1.0))
-                    .h(px(12.0))
-                    .mx(px(2.0))
-                    .bg(rgba_color(t.border_hairline)),
+                    .h(px(18.0))
+                    .px(px(7.0))
+                    .rounded(px(999.0))
+                    .bg(rgba_color(t.cloud_pill_bg))
+                    .border_1()
+                    .border_color(rgba_color(t.cloud_pill_border))
+                    .flex()
+                    .items_center()
+                    .text_size(px(10.0))
+                    .text_color(rgba_color(t.cloud_pill_fg))
+                    .child(format!("{total}")),
             );
 
+        let right = div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .id("cloud-hosts-probe-all")
+                    .h(px(26.0))
+                    .px(px(8.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(rgba_color(t.border_subtle))
+                    .hover(move |s| s.bg(hover_bg))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .cursor_pointer()
+                    .text_size(px(11.0))
+                    .text_color(rgba_color(t.text_primary))
+                    .on_click(cx.listener(|this, _, _w, cx| this.probe_all_hosts(cx)))
+                    .child(codicon(icon::REFRESH, 13.0, hsla_color(t.text_muted)))
+                    .child(if self.probing_all {
+                        "Testing…"
+                    } else {
+                        "Test All"
+                    }),
+            )
+            .child(
+                div()
+                    .id("cloud-hosts-import-ssh")
+                    .h(px(26.0))
+                    .px(px(8.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(rgba_color(t.border_subtle))
+                    .hover(move |s| s.bg(hover_bg))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .text_size(px(11.0))
+                    .text_color(rgba_color(t.text_primary))
+                    .on_click(cx.listener(|this, _, _w, cx| this.import_ssh_config(cx)))
+                    .child("Import"),
+            )
+            .child(
+                div()
+                    .id("cloud-hosts-add-btn")
+                    .h(px(26.0))
+                    .px(px(10.0))
+                    .rounded(px(4.0))
+                    .bg(rgba_color(t.accent_primary_button))
+                    .hover(|s| s.bg(rgba_color(t.accent_primary_button_hover)))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .cursor_pointer()
+                    .text_size(px(11.0))
+                    .text_color(rgb(0xFFFFFF))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.editor_draft = Some(HostEditorDraft::blank());
+                        this.active_field = ActiveInputField::EditAlias;
+                        window.focus(&this.focus_handle);
+                        cx.notify();
+                    }))
+                    .child(codicon(icon::ADD, 13.0, rgb(0xFFFFFF)))
+                    .child("New Host"),
+            );
+
+        div()
+            .id("cloud-hosts-header")
+            .min_h(px(36.0))
+            .w_full()
+            .px(px(16.0))
+            .py(px(6.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .bg(rgba_color(t.editor_bg))
+            .border_b_1()
+            .border_color(rgba_color(t.border_subtle))
+            .child(left)
+            .child(right)
+    }
+
+    fn render_filter_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.ctx.theme();
+        let hover_bg = rgba_color(t.list_hover_bg);
+        let filter_active = self.active_field == ActiveInputField::Filter;
+        let filter_display = if self.filter_query.is_empty() {
+            "Search hosts…".to_owned()
+        } else {
+            self.filter_query.clone()
+        };
+
+        let mut bar = div()
+            .id("cloud-hosts-filter-strip")
+            .w_full()
+            .px(px(16.0))
+            .py(px(6.0))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .bg(rgba_color(t.editor_bg))
+            .border_b_1()
+            .border_color(rgba_color(t.border_subtle));
+
+        // Search input (26px height)
+        bar = bar.child(
+            div()
+                .id("cloud-hosts-filter-input")
+                .w(px(220.0))
+                .h(px(26.0))
+                .px(px(8.0))
+                .rounded(px(6.0))
+                .bg(rgba_color(t.input_bg))
+                .border_1()
+                .border_color(if filter_active {
+                    rgba_color(t.border_focus)
+                } else {
+                    rgba_color(t.input_border)
+                })
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .cursor_text()
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.active_field = ActiveInputField::Filter;
+                    window.focus(&this.focus_handle);
+                    cx.notify();
+                }))
+                .child(codicon(
+                    icon::SEARCH,
+                    12.0,
+                    hsla_color(t.input_placeholder),
+                ))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(if self.filter_query.is_empty() {
+                            rgba_color(t.input_placeholder)
+                        } else {
+                            rgba_color(t.text_primary)
+                        })
+                        .truncate()
+                        .child(filter_display),
+                ),
+        );
+
+        // OS filter chips: All | Linux | macOS | Windows
         for filter in OsFilter::ALL {
             let active = self.os_filter == filter;
-            left = left.child(
+            bar = bar.child(
                 div()
                     .id(SharedString::from(format!("os-filter-{}", filter.label())))
-                    .px(px(5.0))
-                    .py(px(1.0))
-                    .rounded(px(4.0))
+                    .h(px(24.0))
+                    .px(px(8.0))
+                    .rounded(px(6.0))
+                    .flex()
+                    .items_center()
                     .cursor_pointer()
-                    .bg(if active {
-                        rgba_color(t.surface_2)
+                    .text_size(px(11.0))
+                    .border_1()
+                    .border_color(if active {
+                        rgba_color(t.border_focus)
                     } else {
-                        rgba_color(t.surface_sunken)
+                        rgba_color(t.border_subtle)
                     })
+                    .when(active, |el| {
+                        el.bg(rgba_color(t.border_focus.with_alpha(0.14)))
+                    })
+                    .when(!active, |el| el.hover(move |s| s.bg(hover_bg)))
                     .text_color(if active {
-                        rgba_color(t.accent)
+                        rgba_color(t.text_strong)
                     } else {
                         rgba_color(t.text_muted)
                     })
@@ -615,101 +772,73 @@ impl CloudHostsView {
             );
         }
 
-        // Right: Inline search filter + Probe All + Import ~/.ssh/config + Add Host
-        let mut right = div().flex().items_center().gap(px(5.0));
-
-        let filter_active = self.active_field == ActiveInputField::Filter;
-        let filter_display = if self.filter_query.is_empty() {
-            "Filter hosts…".to_owned()
-        } else {
-            self.filter_query.clone()
-        };
-        right = right.child(
+        // Divider
+        bar = bar.child(
             div()
-                .id("cloud-hosts-filter-input")
-                .w(px(128.0))
-                .h(px(20.0))
-                .px(px(6.0))
-                .flex()
-                .items_center()
-                .justify_between()
-                .rounded(px(4.0))
-                .bg(rgba_color(t.input_bg))
-                .border_1()
-                .border_color(if filter_active {
-                    rgba_color(t.border_focus)
-                } else {
-                    rgba_color(t.input_border)
-                })
-                .cursor_text()
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.active_field = ActiveInputField::Filter;
-                    window.focus(&this.focus_handle);
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .text_color(if self.filter_query.is_empty() {
-                            rgba_color(t.input_placeholder)
-                        } else {
-                            rgba_color(t.text_primary)
-                        })
-                        .child(filter_display),
-                ),
+                .w(px(1.0))
+                .h(px(14.0))
+                .mx(px(2.0))
+                .bg(rgba_color(t.border_subtle)),
         );
 
-        right = right
-            .child(
-                div()
-                    .id("cloud-hosts-probe-all")
-                    .px(px(6.0))
-                    .py(px(1.0))
-                    .rounded(px(4.0))
-                    .cursor_pointer()
-                    .bg(rgba_color(t.surface_2))
+        // Status dot chips: Connected, Failing, Untested
+        let status_items = [
+            (StatusFilter::Connected, "Connected", Some(t.success)),
+            (StatusFilter::Failing, "Failing", Some(t.danger)),
+            (StatusFilter::Untested, "Untested", None),
+        ];
+
+        for (kind, label, dot_color) in status_items {
+            let active = self.status_filter == kind;
+            let dot = match dot_color {
+                Some(c) => div().w(px(6.0)).h(px(6.0)).rounded_full().bg(rgba_color(c)),
+                None => div()
+                    .w(px(6.0))
+                    .h(px(6.0))
+                    .rounded_full()
                     .border_1()
-                    .border_color(rgba_color(t.border_hairline))
-                    .text_color(rgba_color(t.text_primary))
-                    .on_click(cx.listener(|this, _, _w, cx| this.probe_all_hosts(cx)))
-                    .child(if self.probing_all {
-                        "Probing…"
+                    .border_color(rgba_color(t.text_muted)),
+            };
+
+            bar = bar.child(
+                div()
+                    .id(SharedString::from(format!("status-filter-{label}")))
+                    .h(px(24.0))
+                    .px(px(8.0))
+                    .rounded(px(6.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .cursor_pointer()
+                    .text_size(px(11.0))
+                    .border_1()
+                    .border_color(if active {
+                        rgba_color(t.border_focus)
                     } else {
-                        "Probe All"
-                    }),
-            )
-            .child(
-                div()
-                    .id("cloud-hosts-import-ssh")
-                    .px(px(6.0))
-                    .py(px(1.0))
-                    .rounded(px(4.0))
-                    .cursor_pointer()
-                    .bg(rgba_color(t.surface_2))
-                    .border_1()
-                    .border_color(rgba_color(t.border_hairline))
-                    .text_color(rgba_color(t.text_secondary))
-                    .on_click(cx.listener(|this, _, _w, cx| this.import_ssh_config(cx)))
-                    .child("Import ~/.ssh/config"),
-            )
-            .child(
-                div()
-                    .id("cloud-hosts-add-btn")
-                    .px(px(7.0))
-                    .py(px(1.0))
-                    .rounded(px(4.0))
-                    .cursor_pointer()
-                    .bg(rgba_color(t.accent_cloud_button))
-                    .text_color(rgba_color(t.text_strong))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.editor_draft = Some(HostEditorDraft::blank());
-                        this.active_field = ActiveInputField::EditAlias;
-                        window.focus(&this.focus_handle);
+                        rgba_color(t.border_subtle)
+                    })
+                    .when(active, |el| {
+                        el.bg(rgba_color(t.border_focus.with_alpha(0.14)))
+                    })
+                    .when(!active, |el| el.hover(move |s| s.bg(hover_bg)))
+                    .text_color(if active {
+                        rgba_color(t.text_strong)
+                    } else {
+                        rgba_color(t.text_muted)
+                    })
+                    .on_click(cx.listener(move |this, _, _w, cx| {
+                        this.status_filter = if this.status_filter == kind {
+                            StatusFilter::All
+                        } else {
+                            kind
+                        };
                         cx.notify();
                     }))
-                    .child("+ Add Host"),
+                    .child(dot)
+                    .child(label),
             );
+        }
 
-        bar = bar.child(left).child(right);
         bar
     }
 
@@ -722,7 +851,7 @@ impl CloudHostsView {
         let title = if draft.editing_id.is_some() {
             "Edit Cloud Host"
         } else {
-            "Add Cloud Host"
+            "New Cloud Host"
         };
 
         let make_field = |id: &'static str,
@@ -734,14 +863,19 @@ impl CloudHostsView {
             div()
                 .flex()
                 .flex_col()
-                .gap(px(2.0))
-                .min_w(px(130.0))
-                .child(div().text_xs().text_color(rgba_color(t.text_muted)).child(label))
+                .gap(px(3.0))
+                .min_w(px(136.0))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(rgba_color(t.text_muted))
+                        .child(label),
+                )
                 .child(
                     div()
                         .id(id)
-                        .h(px(24.0))
-                        .px(px(6.0))
+                        .h(px(26.0))
+                        .px(px(8.0))
                         .flex()
                         .items_center()
                         .rounded(px(4.0))
@@ -753,7 +887,7 @@ impl CloudHostsView {
                             rgba_color(t.input_border)
                         })
                         .font(mono_font())
-                        .text_xs()
+                        .text_size(px(12.0))
                         .text_color(rgba_color(t.text_primary))
                         .cursor_text()
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -771,13 +905,14 @@ impl CloudHostsView {
 
         div()
             .w_full()
-            .p(px(10.0))
-            .bg(rgba_color(t.surface_3))
+            .px(px(16.0))
+            .py(px(12.0))
+            .bg(rgba_color(t.surface_1))
             .border_b_1()
-            .border_color(rgba_color(t.border_active))
+            .border_color(rgba_color(t.border_subtle))
             .flex()
             .flex_col()
-            .gap(px(8.0))
+            .gap(px(10.0))
             .child(
                 div()
                     .flex()
@@ -785,7 +920,8 @@ impl CloudHostsView {
                     .justify_between()
                     .child(
                         div()
-                            .text_sm()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgba_color(t.text_strong))
                             .child(title),
                     )
@@ -794,28 +930,43 @@ impl CloudHostsView {
                             .flex()
                             .items_center()
                             .gap(px(6.0))
-                            .text_xs()
                             .child(
                                 div()
                                     .id("host-draft-os")
-                                    .px(px(7.0))
-                                    .py(px(2.0))
+                                    .h(px(24.0))
+                                    .px(px(8.0))
                                     .rounded(px(4.0))
-                                    .cursor_pointer()
+                                    .border_1()
+                                    .border_color(rgba_color(t.border_subtle))
                                     .bg(rgba_color(t.surface_2))
-                                    .text_color(rgba_color(t.accent))
-                                    .on_click(cx.listener(|this, _, _w, cx| this.cycle_draft_os(cx)))
-                                    .child(format!("OS: {} ▾", draft.os.as_str())),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .cursor_pointer()
+                                    .text_size(px(11.0))
+                                    .text_color(rgba_color(t.text_primary))
+                                    .on_click(cx.listener(|this, _, _w, cx| {
+                                        this.cycle_draft_os(cx);
+                                    }))
+                                    .child(format!("OS: {}", draft.os.as_str()))
+                                    .child(codicon(
+                                        icon::CHEVRON_DOWN,
+                                        11.0,
+                                        hsla_color(t.text_muted),
+                                    )),
                             )
                             .child(
                                 div()
                                     .id("host-draft-save")
-                                    .px(px(9.0))
-                                    .py(px(2.0))
+                                    .h(px(24.0))
+                                    .px(px(10.0))
                                     .rounded(px(4.0))
+                                    .bg(rgba_color(t.accent_primary_button))
+                                    .flex()
+                                    .items_center()
                                     .cursor_pointer()
-                                    .bg(rgba_color(t.accent_cloud_button))
-                                    .text_color(rgba_color(t.text_strong))
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(0xFFFFFF))
                                     .on_click(cx.listener(|this, _, _w, cx| {
                                         this.save_editor_draft(cx);
                                     }))
@@ -824,11 +975,15 @@ impl CloudHostsView {
                             .child(
                                 div()
                                     .id("host-draft-cancel")
-                                    .px(px(7.0))
-                                    .py(px(2.0))
+                                    .h(px(24.0))
+                                    .px(px(8.0))
                                     .rounded(px(4.0))
+                                    .border_1()
+                                    .border_color(rgba_color(t.border_subtle))
+                                    .flex()
+                                    .items_center()
                                     .cursor_pointer()
-                                    .bg(rgba_color(t.surface_2))
+                                    .text_size(px(11.0))
                                     .text_color(rgba_color(t.text_muted))
                                     .on_click(cx.listener(|this, _, _w, cx| {
                                         this.editor_draft = None;
@@ -898,11 +1053,16 @@ impl CloudHostsView {
 
     fn render_host_card(&self, host: &HostSpec, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.ctx.theme();
+        let is_dark = t.appearance.is_dark();
+        let card_bg = if is_dark { rgb(0x242424) } else { rgb(0xF8F8F8) };
+        let hover_bg = rgba_color(t.command_center_hover_bg);
+
         let os_kind = OsIconKind::resolve(host.os.as_str(), Some(&host.name));
         let os_desc = os_kind.descriptor();
         let os_color = os_desc.brand_color(t.appearance);
         let os_bg = os_desc.badge_bg(t.appearance);
         let os_border = os_desc.badge_border(t.appearance);
+        let os_svg_path = os_svg_icon(os_kind);
 
         let user_prefix = host
             .user
@@ -911,27 +1071,28 @@ impl CloudHostsView {
             .map(|u| format!("{u}@"))
             .unwrap_or_default();
         let endpoint = format!("{user_prefix}{}:{}", host.hostname, host.port);
+        let endpoint_copy = endpoint.clone();
 
         let is_probing = self.probing_hosts.contains_key(&host.id);
-        let (status_text, status_color) = if is_probing {
-            ("Probing…".to_owned(), t.info)
+        let (status_text, status_color, hollow_dot) = if is_probing {
+            ("Testing…".to_owned(), t.info, false)
         } else if let Some(probe) = self.probes.get(&host.id) {
             if probe.reachable {
                 let rtt = probe
                     .latency_ms
-                    .map(|ms| format!("Online · {ms}ms"))
+                    .map(|ms| format!("{ms} ms"))
                     .unwrap_or_else(|| "Online".to_owned());
-                (rtt, t.success)
+                (rtt, t.success, false)
             } else {
-                ("Offline".to_owned(), t.danger)
+                ("Failing".to_owned(), t.danger, false)
             }
         } else {
-            ("Untested".to_owned(), t.text_muted)
+            ("Untested".to_owned(), t.text_muted, true)
         };
 
         let source_tag = match host.source {
-            HostSource::User => "USER",
-            HostSource::SshConfig => "SSH-CONFIG",
+            HostSource::User => "AEXUS",
+            HostSource::SshConfig => "SSH_CONFIG",
             HostSource::LegacyImport => "IMPORTED",
         };
 
@@ -941,240 +1102,327 @@ impl CloudHostsView {
         let id_for_test = host.id.clone();
         let id_for_delete = host.id.clone();
 
+        let status_dot = if hollow_dot {
+            div()
+                .w(px(6.0))
+                .h(px(6.0))
+                .rounded_full()
+                .border_1()
+                .border_color(rgba_color(status_color))
+        } else {
+            div()
+                .w(px(6.0))
+                .h(px(6.0))
+                .rounded_full()
+                .bg(rgba_color(status_color))
+        };
+
         let mut card = div()
             .id(SharedString::from(format!("host-card-{}", host.id)))
             .w(px(340.0))
-            .p(px(10.0))
+            .px(px(14.0))
+            .py(px(12.0))
             .rounded(px(10.0))
-            .bg(rgba_color(t.surface_2))
+            .bg(card_bg)
             .border_1()
-            .border_color(rgba_color(t.border_hairline))
+            .border_color(rgba_color(t.border_subtle))
+            .hover(|s| s.border_color(rgba_color(t.accent.with_alpha(0.36))))
             .flex()
             .flex_col()
             .gap(px(8.0));
 
-        // Top row: colored OS badge + alias/endpoint + status pill
-        let mut header = div().flex().items_center().justify_between().gap(px(8.0));
-
-        let mut identity = div().flex().items_center().gap(px(8.0));
-        identity = identity
+        // Row 1: 18×18 OS vector SVG + alias + source badge + status dot & latency
+        let row1 = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
             .child(
                 div()
-                    .w(px(32.0))
-                    .h(px(32.0))
-                    .rounded(px(8.0))
-                    .bg(rgba_color(os_bg))
-                    .border_1()
-                    .border_color(rgba_color(os_border))
                     .flex()
-                    .flex_col()
                     .items_center()
-                    .justify_center()
-                    .text_color(rgba_color(os_color))
-                    .text_xs()
-                    .child(os_desc.short_badge),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(1.0))
+                    .gap(px(8.0))
+                    .min_w_0()
+                    .flex_1()
+                    .child(
+                        div()
+                            .w(px(28.0))
+                            .h(px(28.0))
+                            .rounded(px(7.0))
+                            .flex_shrink_0()
+                            .bg(rgba_color(os_bg))
+                            .border_1()
+                            .border_color(rgba_color(os_border))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(codicon(os_svg_path, 18.0, hsla_color(os_color))),
+                    )
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(5.0))
+                            .gap(px(6.0))
+                            .min_w_0()
                             .child(
                                 div()
-                                    .text_sm()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgba_color(t.text_strong))
+                                    .truncate()
                                     .child(host.alias.clone()),
                             )
                             .child(
                                 div()
-                                    .px(px(4.0))
+                                    .px(px(5.0))
+                                    .py(px(1.0))
                                     .rounded(px(3.0))
+                                    .flex_shrink_0()
                                     .bg(rgba_color(t.surface_sunken))
-                                    .text_xs()
+                                    .text_size(px(10.0))
                                     .text_color(rgba_color(t.text_muted))
                                     .child(source_tag),
                             ),
-                    )
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .flex_shrink_0()
+                    .child(status_dot)
                     .child(
                         div()
-                            .font(mono_font())
-                            .text_xs()
-                            .text_color(rgba_color(t.text_secondary))
-                            .child(endpoint),
+                            .text_size(px(11.0))
+                            .text_color(rgba_color(status_color))
+                            .child(status_text),
                     ),
             );
 
-        header = header.child(identity).child(
-            div()
-                .px(px(6.0))
-                .py(px(2.0))
-                .rounded(px(999.0))
-                .bg(rgba_color(status_color.with_alpha(0.14)))
-                .border_1()
-                .border_color(rgba_color(status_color.with_alpha(0.35)))
-                .text_xs()
-                .text_color(rgba_color(status_color))
-                .child(status_text),
-        );
+        // Row 2: Monospace endpoint + SVG copy button
+        let row2 = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .font(mono_font())
+                    .text_size(px(12.0))
+                    .text_color(rgba_color(t.text_muted))
+                    .truncate()
+                    .child(endpoint),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("host-copy-{}", host.id)))
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .rounded(px(4.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_click(cx.listener(move |_this, _, _w, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(endpoint_copy.clone()));
+                    }))
+                    .child(codicon(icon::COPY, 13.0, hsla_color(t.text_muted))),
+            );
 
-        card = card.child(header);
+        card = card.child(row1).child(row2);
 
-        // Optional ProxyJump badge
+        // Optional ProxyJump pill
         if let Some(ref jump) = host.proxy_jump
             && !jump.trim().is_empty()
         {
             card = card.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .text_xs()
-                    .child(
-                        div()
-                            .px(px(5.0))
-                            .py(px(1.0))
-                            .rounded(px(4.0))
-                            .bg(rgba_color(t.cloud_pill_bg))
-                            .text_color(rgba_color(t.cloud_pill_fg))
-                            .child(format!("ProxyJump: {jump}")),
-                    ),
+                div().flex().items_center().child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .bg(rgba_color(t.cloud_pill_bg))
+                        .text_size(px(10.5))
+                        .text_color(rgba_color(t.cloud_pill_fg))
+                        .child(format!("ProxyJump: {jump}")),
+                ),
             );
         }
 
-        // Action buttons row
+        // Row 3: Clean SVG action row (SSH Terminal, Test, Browse, Edit, Trash)
         card = card.child(
             div()
                 .flex()
-                .flex_wrap()
                 .items_center()
-                .gap(px(5.0))
-                .text_xs()
+                .justify_between()
+                .gap(px(6.0))
                 .child(
                     div()
-                        .id(SharedString::from(format!("host-ssh-{}", host.id)))
-                        .px(px(8.0))
-                        .py(px(3.0))
-                        .rounded(px(4.0))
-                        .cursor_pointer()
-                        .bg(rgba_color(t.accent_cloud_button))
-                        .text_color(rgba_color(t.text_strong))
-                        .on_click(cx.listener(move |this, _, _w, cx| {
-                            this.open_ssh_terminal(host_for_ssh.clone(), cx);
-                        }))
-                        .child("Open SSH Terminal"),
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("host-ssh-{}", host.id)))
+                                .h(px(24.0))
+                                .px(px(8.0))
+                                .rounded(px(4.0))
+                                .bg(rgba_color(t.accent_primary_button))
+                                .hover(|s| s.bg(rgba_color(t.accent_primary_button_hover)))
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .cursor_pointer()
+                                .text_size(px(11.0))
+                                .text_color(rgb(0xFFFFFF))
+                                .on_click(cx.listener(move |this, _, _w, cx| {
+                                    this.open_ssh_terminal(host_for_ssh.clone(), cx);
+                                }))
+                                .child(codicon(icon::TERMINAL, 13.0, rgb(0xFFFFFF)))
+                                .child("SSH Terminal"),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("host-test-{}", host.id)))
+                                .h(px(24.0))
+                                .px(px(7.0))
+                                .rounded(px(4.0))
+                                .border_1()
+                                .border_color(rgba_color(t.border_subtle))
+                                .hover(move |s| s.bg(hover_bg))
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .cursor_pointer()
+                                .text_size(px(11.0))
+                                .text_color(rgba_color(t.text_primary))
+                                .on_click(cx.listener(move |this, _, _w, cx| {
+                                    this.probe_single_host(id_for_test.clone(), cx);
+                                }))
+                                .child(codicon(icon::REFRESH, 12.0, hsla_color(t.text_muted)))
+                                .child("Test"),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("host-browse-{}", host.id)))
+                                .h(px(24.0))
+                                .px(px(7.0))
+                                .rounded(px(4.0))
+                                .border_1()
+                                .border_color(rgba_color(t.border_subtle))
+                                .hover(move |s| s.bg(hover_bg))
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .cursor_pointer()
+                                .text_size(px(11.0))
+                                .text_color(rgba_color(t.text_primary))
+                                .on_click(cx.listener(move |this, _, _w, cx| {
+                                    this.browse_host_dir(host_for_browse.clone(), cx);
+                                }))
+                                .child(codicon(icon::FOLDER, 12.0, hsla_color(t.text_muted)))
+                                .child("Browse"),
+                        ),
                 )
                 .child(
                     div()
-                        .id(SharedString::from(format!("host-test-{}", host.id)))
-                        .px(px(7.0))
-                        .py(px(3.0))
-                        .rounded(px(4.0))
-                        .cursor_pointer()
-                        .bg(rgba_color(t.surface_1))
-                        .border_1()
-                        .border_color(rgba_color(t.border_hairline))
-                        .text_color(rgba_color(t.text_primary))
-                        .on_click(cx.listener(move |this, _, _w, cx| {
-                            this.probe_single_host(id_for_test.clone(), cx);
-                        }))
-                        .child("Test"),
-                )
-                .child(
-                    div()
-                        .id(SharedString::from(format!("host-browse-{}", host.id)))
-                        .px(px(7.0))
-                        .py(px(3.0))
-                        .rounded(px(4.0))
-                        .cursor_pointer()
-                        .bg(rgba_color(t.surface_1))
-                        .border_1()
-                        .border_color(rgba_color(t.border_hairline))
-                        .text_color(rgba_color(t.text_primary))
-                        .on_click(cx.listener(move |this, _, _w, cx| {
-                            this.browse_host_dir(host_for_browse.clone(), cx);
-                        }))
-                        .child("Browse"),
-                )
-                .child(
-                    div()
-                        .id(SharedString::from(format!("host-edit-{}", host.id)))
-                        .px(px(7.0))
-                        .py(px(3.0))
-                        .rounded(px(4.0))
-                        .cursor_pointer()
-                        .bg(rgba_color(t.surface_1))
-                        .border_1()
-                        .border_color(rgba_color(t.border_hairline))
-                        .text_color(rgba_color(t.text_secondary))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.editor_draft = Some(HostEditorDraft::from_spec(&host_for_edit));
-                            this.active_field = ActiveInputField::EditHostname;
-                            window.focus(&this.focus_handle);
-                            cx.notify();
-                        }))
-                        .child("Edit"),
-                )
-                .child(
-                    div()
-                        .id(SharedString::from(format!("host-del-{}", host.id)))
-                        .px(px(6.0))
-                        .py(px(3.0))
-                        .rounded(px(4.0))
-                        .cursor_pointer()
-                        .bg(rgba_color(t.surface_1))
-                        .border_1()
-                        .border_color(rgba_color(t.danger.with_alpha(0.35)))
-                        .text_color(rgba_color(t.danger))
-                        .on_click(cx.listener(move |this, _, _w, cx| {
-                            this.delete_host(id_for_delete.clone(), cx);
-                        }))
-                        .child("Delete"),
+                        .flex()
+                        .items_center()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("host-edit-{}", host.id)))
+                                .w(px(24.0))
+                                .h(px(24.0))
+                                .rounded(px(4.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover_bg))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.editor_draft =
+                                        Some(HostEditorDraft::from_spec(&host_for_edit));
+                                    this.active_field = ActiveInputField::EditHostname;
+                                    window.focus(&this.focus_handle);
+                                    cx.notify();
+                                }))
+                                .child(codicon(icon::EDIT, 13.0, hsla_color(t.text_muted))),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("host-del-{}", host.id)))
+                                .w(px(24.0))
+                                .h(px(24.0))
+                                .rounded(px(4.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover_bg))
+                                .on_click(cx.listener(move |this, _, _w, cx| {
+                                    this.delete_host(id_for_delete.clone(), cx);
+                                }))
+                                .child(codicon(icon::TRASH, 13.0, hsla_color(t.text_muted))),
+                        ),
                 ),
         );
 
-        // Inline remote directory preview if Browse was clicked
+        // Inline remote directory preview using 14×14 SVG icons (ZERO emojis!)
         if let Some(browse) = self.browse_results.get(&host.id) {
             let preview = match browse {
                 BrowseState::Loading => div()
-                    .p(px(6.0))
+                    .p(px(8.0))
                     .rounded(px(6.0))
-                    .bg(rgba_color(t.surface_sunken))
-                    .text_xs()
+                    .bg(rgba_color(t.editor_bg))
+                    .border_1()
+                    .border_color(rgba_color(t.border_subtle))
+                    .text_size(px(11.5))
                     .text_color(rgba_color(t.text_muted))
                     .child("Listing remote directory via SFTP…"),
                 BrowseState::Error(err) => div()
-                    .p(px(6.0))
+                    .p(px(8.0))
                     .rounded(px(6.0))
                     .bg(rgba_color(t.danger.with_alpha(0.12)))
-                    .text_xs()
+                    .border_1()
+                    .border_color(rgba_color(t.danger.with_alpha(0.35)))
+                    .text_size(px(11.5))
                     .text_color(rgba_color(t.danger))
                     .child(format!("Browse error: {err}")),
                 BrowseState::Loaded { path, entries } => {
                     let mut list = div()
-                        .p(px(6.0))
+                        .p(px(8.0))
                         .rounded(px(6.0))
-                        .bg(rgba_color(t.surface_sunken))
+                        .bg(rgba_color(t.editor_bg))
+                        .border_1()
+                        .border_color(rgba_color(t.border_subtle))
                         .flex()
                         .flex_col()
-                        .gap(px(2.0))
+                        .gap(px(3.0))
                         .font(mono_font())
-                        .text_xs()
+                        .text_size(px(11.5))
                         .child(
                             div()
                                 .text_color(rgba_color(t.accent))
                                 .child(format!("{path} ({} entries)", entries.len())),
                         );
                     for entry in entries.iter().take(10) {
-                        let prefix = if entry.is_dir { "📁 " } else { "📄 " };
+                        let (entry_icon, entry_icon_color) = if entry.is_dir {
+                            (icon::FOLDER, hsla_color(t.accent))
+                        } else {
+                            (icon::FILE, hsla_color(t.text_muted))
+                        };
                         list = list.child(
                             div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
                                 .text_color(rgba_color(t.text_primary))
-                                .child(format!("{prefix}{}", entry.name)),
+                                .child(codicon(entry_icon, 14.0, entry_icon_color))
+                                .child(entry.name.clone()),
                         );
                     }
                     if entries.len() > 10 {
@@ -1209,6 +1457,7 @@ impl Render for CloudHostsView {
         let filtered: Vec<HostSpec> = all_hosts
             .iter()
             .filter(|h| self.os_filter.matches(h.os))
+            .filter(|h| self.matches_status_filter(&h.id))
             .filter(|h| {
                 if query.is_empty() {
                     return true;
@@ -1230,9 +1479,10 @@ impl Render for CloudHostsView {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgba_color(t.studio_canvas_bg))
+            .bg(rgba_color(t.editor_bg))
             .font(ui_font())
-            .child(self.render_telemetry_bar(&all_hosts, cx));
+            .child(self.render_header(&all_hosts, cx))
+            .child(self.render_filter_strip(cx));
 
         if let Some(ref draft) = self.editor_draft {
             root = root.child(self.render_editor_panel(draft, cx));
@@ -1242,13 +1492,13 @@ impl Render for CloudHostsView {
             root = root.child(
                 div()
                     .w_full()
-                    .px(px(10.0))
-                    .py(px(3.0))
-                    .bg(rgba_color(t.surface_sunken))
+                    .px(px(16.0))
+                    .py(px(4.0))
+                    .bg(rgba_color(t.surface_1))
                     .border_b_1()
                     .border_color(rgba_color(t.border_subtle))
-                    .text_xs()
-                    .text_color(rgba_color(t.text_secondary))
+                    .text_size(px(11.0))
+                    .text_color(rgba_color(t.text_muted))
                     .child(notice.clone()),
             );
         }
@@ -1259,7 +1509,8 @@ impl Render for CloudHostsView {
             .w_full()
             .overflow_y_scroll()
             .track_scroll(&self.scroll_handle)
-            .p(px(10.0))
+            .px(px(16.0))
+            .py(px(12.0))
             .flex()
             .flex_wrap()
             .items_start()
@@ -1269,15 +1520,28 @@ impl Render for CloudHostsView {
             grid = grid.child(
                 div()
                     .w_full()
-                    .py(px(32.0))
+                    .py(px(40.0))
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap(px(6.0))
-                    .text_sm()
-                    .text_color(rgba_color(t.text_muted))
-                    .child("No matching cloud hosts")
-                    .child("Click 'Import ~/.ssh/config' or '+ Add Host' above"),
+                    .gap(px(8.0))
+                    .child(codicon(
+                        icon::CLOUD,
+                        28.0,
+                        hsla_color(t.text_muted.with_alpha(0.5)),
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .text_color(rgba_color(t.text_primary))
+                            .child("No matching cloud hosts"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(rgba_color(t.text_muted))
+                            .child("Click Import or New Host above to configure SSH targets"),
+                    ),
             );
         } else {
             for host in &filtered {
@@ -1286,5 +1550,15 @@ impl Render for CloudHostsView {
         }
 
         root.child(grid)
+    }
+}
+
+fn os_svg_icon(kind: OsIconKind) -> &'static str {
+    match kind {
+        OsIconKind::MacOs => icon::OS_MACOS,
+        OsIconKind::Windows => icon::OS_WINDOWS,
+        OsIconKind::Linux | OsIconKind::Ubuntu | OsIconKind::Debian | OsIconKind::Kali => {
+            icon::OS_LINUX
+        }
     }
 }

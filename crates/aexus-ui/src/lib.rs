@@ -2,6 +2,8 @@
 //!
 //! Exports `AexusWorkbench`, `WorkbenchContext`, `UiRefreshEvent`, and `register_keybindings`.
 
+pub mod activity_bar;
+pub mod assets;
 pub mod cloud_hosts_view;
 pub mod context;
 pub mod editor_view;
@@ -10,6 +12,7 @@ pub mod multibuffer_view;
 pub mod omni_jump;
 pub mod session_rail;
 pub mod sidebar;
+pub mod status_bar;
 pub mod surface_view;
 pub mod terminal_grid;
 pub mod theme;

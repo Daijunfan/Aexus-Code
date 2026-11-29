@@ -2,10 +2,12 @@
 
 use std::ffi::OsString;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use aexus_cli::{AexusRuntime, IpcServer, IpcServerHandle, RuntimeUiEvent};
 use aexus_contract::{IpcCommand, ResourceId, default_ipc_socket_path};
+use aexus_ui::assets::AexusAssets;
+use aexus_ui::context::{CursorStatus, IdeActivityView};
 use aexus_ui::workbench::QuitApp;
 use aexus_ui::{AexusWorkbench, UiRefreshEvent, WorkbenchContext, register_keybindings};
 use anyhow::{Context as _, Result};
@@ -157,9 +159,13 @@ fn main() -> Result<()> {
         workspaces: Arc::clone(&runtime.workspaces),
         active_workspace: Arc::clone(&runtime.active_workspace),
         active_host: Arc::clone(&runtime.active_host),
+        active_activity: Arc::new(RwLock::new(IdeActivityView::Explorer)),
+        cursor_status: Arc::new(RwLock::new(CursorStatus::default())),
+        open_special_tabs: Arc::new(RwLock::new(Vec::new())),
         ui_events: ui_events_tx.clone(),
         tokio: tokio_handle.clone(),
     };
+    workbench_ctx.refresh_git_branch();
 
     let should_activate = !args.no_activate && !args.hidden;
     let should_show = !args.hidden;
@@ -170,7 +176,9 @@ fn main() -> Result<()> {
     let app_quit_rx = ui_events_tx.subscribe();
     let app_tokio_handle = tokio_handle.clone();
 
-    Application::new().run(move |cx: &mut App| {
+    Application::new()
+        .with_assets(AexusAssets)
+        .run(move |cx: &mut App| {
         register_keybindings(cx);
 
         cx.on_action(|_: &QuitApp, cx| {
@@ -227,7 +235,7 @@ fn main() -> Result<()> {
             titlebar: Some(TitlebarOptions {
                 title: Some("Aexus Code".into()),
                 appears_transparent: true,
-                traffic_light_position: Some(point(px(12.0), px(12.0))),
+                traffic_light_position: Some(point(px(12.0), px(10.0))),
             }),
             focus: should_activate,
             show: should_show,

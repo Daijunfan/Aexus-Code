@@ -4,15 +4,19 @@ use serde::{Deserialize, Serialize};
 
 // --- Workbench Region Geometry (in logical pixels) ---
 
-pub const TITLEBAR_HEIGHT_PX: f32 = 38.0;
-pub const TAB_BAR_HEIGHT_PX: f32 = 32.0;
-pub const STATUS_STRIP_HEIGHT_PX: f32 = 26.0;
+pub const TITLEBAR_HEIGHT_PX: f32 = 35.0;
+pub const TAB_BAR_HEIGHT_PX: f32 = 35.0;
+pub const PANEL_HEADER_HEIGHT_PX: f32 = 35.0;
+pub const STATUS_STRIP_HEIGHT_PX: f32 = 22.0;
+pub const ACTIVITY_BAR_WIDTH_PX: f32 = 48.0;
+pub const BREADCRUMB_HEIGHT_PX: f32 = 22.0;
+pub const TREE_ROW_HEIGHT_PX: f32 = 22.0;
 
-pub const LEFT_SIDEBAR_DEFAULT_PX: f32 = 256.0;
-pub const LEFT_SIDEBAR_MIN_PX: f32 = 180.0;
+pub const LEFT_SIDEBAR_DEFAULT_PX: f32 = 260.0;
+pub const LEFT_SIDEBAR_MIN_PX: f32 = 170.0;
 
-pub const BOTTOM_PANEL_DEFAULT_PX: f32 = 240.0;
-pub const BOTTOM_PANEL_MIN_PX: f32 = 120.0;
+pub const BOTTOM_PANEL_DEFAULT_PX: f32 = 220.0;
+pub const BOTTOM_PANEL_MIN_PX: f32 = 100.0;
 
 pub const RIGHT_PANEL_MIN_PX: f32 = 280.0;
 pub const RIGHT_PANEL_FIRST_OPEN_TARGET_PX: f32 = 420.0;
@@ -20,7 +24,7 @@ pub const RIGHT_PANEL_FIRST_OPEN_THRESHOLD_PX: f32 = 380.0;
 pub const RIGHT_PANEL_FIRST_OPEN_MAX_RATIO: f32 = 0.45;
 
 /// Safe horizontal inset on the left of the fused macOS titlebar for traffic lights.
-pub const MACOS_TRAFFIC_LIGHT_INSET_PX: f32 = 78.0;
+pub const MACOS_TRAFFIC_LIGHT_INSET_PX: f32 = 76.0;
 
 /// Structural Fix #2: computes the width of the Right AI Session / Inspector Panel.
 ///
@@ -197,5 +201,22 @@ impl FontFamilies {
     #[inline]
     pub const fn current() -> Self {
         Self::for_platform(DesktopPlatform::current())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vscode_modern_geometry_constants_match_spec() {
+        assert_eq!(TITLEBAR_HEIGHT_PX, 35.0);
+        assert_eq!(TAB_BAR_HEIGHT_PX, 35.0);
+        assert_eq!(PANEL_HEADER_HEIGHT_PX, 35.0);
+        assert_eq!(STATUS_STRIP_HEIGHT_PX, 22.0);
+        assert_eq!(ACTIVITY_BAR_WIDTH_PX, 48.0);
+        assert_eq!(BREADCRUMB_HEIGHT_PX, 22.0);
+        assert_eq!(TREE_ROW_HEIGHT_PX, 22.0);
+        assert_eq!(MACOS_TRAFFIC_LIGHT_INSET_PX, 76.0);
     }
 }

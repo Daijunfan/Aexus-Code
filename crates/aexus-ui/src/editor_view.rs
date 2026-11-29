@@ -1,41 +1,42 @@
-//! Center Code Editor with real CJK IME (`EntityInputHandler`) and Tree-sitter highlighting.
+//! Center Code Editor (99% VS Code Modern) with real CJK IME (`EntityInputHandler`),
+//! Tree-sitter Dark+/Light+ highlighting, 22px Breadcrumbs bar, and pixel-exact `ShapedLine`
+//! caret/selection/click hit-testing.
 //!
 //! Features:
-//! - 32px tab bar with open tabs from `DocumentStore`, dirty dot, close `×`, and quick view switcher.
-//! - Virtualized canvas viewport painting line-number gutter, syntax-highlighted `TextRun`s
-//!   via `aexus_doc::DocumentStore::highlights_for_line_range` + `SyntaxPalette`, active-line
-//!   highlight, caret, selection, and underlined CJK IME composition preedit text.
-//! - Full 8-method `gpui::EntityInputHandler` with exact UTF-16 <-> UTF-8 byte mapping and
-//!   accurate `bounds_for_range` for the native macOS IME candidate box.
-//! - Keyboard editing (Enter, Backspace, Delete, Tab, Arrows, ⌘S, ⌘Z/⇧⌘Z, ⌘C/⌘V) + mouse click
-//!   caret positioning + bottom status strip.
+//! - Shared 35px Tab Bar lives in `workbench.rs`; this view renders the 22px Breadcrumbs bar
+//!   (when a document is open) + full-bleed `#1F1F1F`/`#FFFFFF` code canvas (or minimal VS Code
+//!   empty state with monochrome watermark & keycap shortcut hints when no document is open).
+//! - Publishes live `(line, col, language, "UTF-8", eol)` to `WorkbenchContext::update_cursor_status`
+//!   for the global 22px VS Code Status Bar.
+//! - Real `ShapedLine::x_for_index` and `ShapedLine::closest_index_for_x` for zero-drift ASCII &
+//!   CJK caret, selection, mouse click, and macOS IME candidate box positioning.
+//! - Full 8-method `gpui::EntityInputHandler` with exact UTF-16 <-> UTF-8 byte mapping.
 
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
-use aexus_contract::{CenterViewKind, DocumentId, SurfaceId};
-use aexus_design::{
-    Radii, STATUS_STRIP_HEIGHT_PX, SyntaxPalette, TAB_BAR_HEIGHT_PX, TypeScale,
-};
+use aexus_contract::{DocumentId, LineEnding};
+use aexus_design::geometry::BREADCRUMB_HEIGHT_PX;
+use aexus_design::{ColorRgba, SyntaxPalette, TypeScale};
 use aexus_doc::{HighlightScope, HighlightSpan};
-use aexus_surface::SURFACE_WELCOME_ID;
 use gpui::prelude::*;
 use gpui::{
     Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, FocusHandle,
-    Focusable, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point, ScrollWheelEvent,
-    SharedString, Size, TextRun, UTF16Selection, UnderlineStyle, Window, canvas, div, fill, point,
-    px, size,
+    Focusable, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point, ScrollWheelEvent,
+    ShapedLine, SharedString, TextRun, UTF16Selection, UnderlineStyle, Window, canvas, div,
+    fill, point, px, rgb, size,
 };
 
+use crate::assets::{codicon, icon};
 use crate::context::{UiRefreshEvent, WorkbenchContext};
 use crate::ime::{EditorImeState, relative_utf16_to_byte};
 use crate::theme::{hsla_color, mono_font, rgba_color, ui_font};
 
 const EDITOR_FONT_SIZE_PX: f32 = 13.0;
 const EDITOR_LINE_HEIGHT_PX: f32 = 20.0;
-const GUTTER_WIDTH_PX: f32 = 54.0;
-const TEXT_LEFT_PAD_PX: f32 = 10.0;
-const CHAR_CELL_ESTIMATE_PX: f32 = 7.8;
+const GUTTER_WIDTH_PX: f32 = 56.0;
+const GUTTER_RIGHT_PAD_PX: f32 = 16.0;
+const TEXT_LEFT_PAD_PX: f32 = 12.0;
 
 #[derive(Clone, Default)]
 struct PaintMetrics {
@@ -50,7 +51,7 @@ pub struct EditorView {
     ime: EditorImeState,
     top_line: usize,
     last_doc_id: Option<DocumentId>,
-    status_notice: Option<String>,
+    last_published_status: Option<(usize, usize, String, String)>,
     metrics: Arc<Mutex<PaintMetrics>>,
 }
 
@@ -68,7 +69,7 @@ impl EditorView {
             ime: EditorImeState::new(),
             top_line: 0,
             last_doc_id: None,
-            status_notice: None,
+            last_published_status: None,
             metrics: Arc::new(Mutex::new(PaintMetrics::default())),
         }
     }
@@ -89,6 +90,32 @@ impl EditorView {
             && let Ok(buf) = buf_lock.read()
         {
             self.ime.clamp_to_buffer(&buf);
+        }
+        self.publish_cursor_status();
+    }
+
+    fn publish_cursor_status(&mut self) {
+        let next = if let Some(doc_id) = self.active_doc_id()
+            && let Some(buf_lock) = self.ctx.docs.get(&doc_id)
+            && let Ok(buf) = buf_lock.read()
+        {
+            let (line, col) = buf.byte_to_line_col(self.ime.caret_byte());
+            let lang = display_language_name(buf.language_id());
+            let eol = match buf.line_ending() {
+                LineEnding::CrLf => "CRLF",
+                LineEnding::Lf => "LF",
+            };
+            Some((line + 1, col + 1, lang, eol.to_owned()))
+        } else {
+            None
+        };
+
+        if let Some((line, col, lang, eol)) = next {
+            let key = (line, col, lang.clone(), eol.clone());
+            if self.last_published_status.as_ref() != Some(&key) {
+                self.last_published_status = Some(key);
+                self.ctx.update_cursor_status(line, col, lang, "UTF-8", eol);
+            }
         }
     }
 
@@ -129,11 +156,17 @@ impl EditorView {
         let Some(doc_id) = self.active_doc_id() else {
             return;
         };
-        if self.ctx.docs.edit(&doc_id, byte_range.clone(), replacement).is_ok() {
+        if self
+            .ctx
+            .docs
+            .edit(&doc_id, byte_range.clone(), replacement)
+            .is_ok()
+        {
             let new_caret = byte_range.start + replacement.len();
             self.ime.set_caret(new_caret);
             self.ime.marked_bytes = None;
             self.ensure_caret_visible();
+            self.publish_cursor_status();
             self.ctx.notify_ui(UiRefreshEvent::EditorChanged);
             cx.notify();
         }
@@ -143,16 +176,7 @@ impl EditorView {
         let Some(doc_id) = self.active_doc_id() else {
             return;
         };
-        let outcome = self.ctx.docs.save_local(&doc_id, false);
-        if outcome.ok {
-            self.status_notice = Some("Saved".to_owned());
-        } else {
-            self.status_notice = Some(
-                outcome
-                    .error
-                    .unwrap_or_else(|| "Save failed".to_owned()),
-            );
-        }
+        let _ = self.ctx.docs.save_local(&doc_id, false);
         self.ctx.notify_ui(UiRefreshEvent::EditorChanged);
         cx.notify();
     }
@@ -186,6 +210,7 @@ impl EditorView {
                         if let Ok(buf) = buf_lock.read() {
                             self.ime.clamp_to_buffer(&buf);
                         }
+                        self.publish_cursor_status();
                         self.ctx.notify_ui(UiRefreshEvent::EditorChanged);
                         cx.notify();
                     }
@@ -196,6 +221,7 @@ impl EditorView {
                         if let Ok(buf) = buf_lock.read() {
                             self.ime.clamp_to_buffer(&buf);
                         }
+                        self.publish_cursor_status();
                         self.ctx.notify_ui(UiRefreshEvent::EditorChanged);
                         cx.notify();
                     }
@@ -291,6 +317,7 @@ impl EditorView {
                 let prev = buf.rope().char_to_byte(ch_idx.saturating_sub(1));
                 self.ime.set_caret(prev);
                 self.ensure_caret_visible();
+                self.publish_cursor_status();
                 cx.notify();
             }
             "right" => {
@@ -304,6 +331,7 @@ impl EditorView {
                     .char_to_byte((ch_idx + 1).min(buf.len_chars()));
                 self.ime.set_caret(next);
                 self.ensure_caret_visible();
+                self.publish_cursor_status();
                 cx.notify();
             }
             "up" => {
@@ -315,6 +343,7 @@ impl EditorView {
                 let target_byte = buf.line_col_to_byte(target_line, col);
                 self.ime.set_caret(target_byte);
                 self.ensure_caret_visible();
+                self.publish_cursor_status();
                 cx.notify();
             }
             "down" => {
@@ -326,6 +355,7 @@ impl EditorView {
                 let target_byte = buf.line_col_to_byte(target_line, col);
                 self.ime.set_caret(target_byte);
                 self.ensure_caret_visible();
+                self.publish_cursor_status();
                 cx.notify();
             }
             "home" => {
@@ -335,6 +365,7 @@ impl EditorView {
                 let (line, _) = buf.byte_to_line_col(self.ime.caret_byte());
                 let target = buf.line_col_to_byte(line, 0);
                 self.ime.set_caret(target);
+                self.publish_cursor_status();
                 cx.notify();
             }
             "end" => {
@@ -344,10 +375,39 @@ impl EditorView {
                 let (line, _) = buf.byte_to_line_col(self.ime.caret_byte());
                 let target = buf.line_col_to_byte(line, usize::MAX);
                 self.ime.set_caret(target);
+                self.publish_cursor_status();
                 cx.notify();
             }
             _ => {}
         }
+    }
+
+    fn hit_test_byte_offset(&self, pos: Point<Pixels>, window: &Window) -> Option<usize> {
+        let doc_id = self.active_doc_id()?;
+        let buf_lock = self.ctx.docs.get(&doc_id)?;
+        let buf = buf_lock.read().ok()?;
+        let metrics = self.metrics.lock().ok()?.clone();
+        let rel_x: f32 = (pos.x - metrics.canvas_bounds.origin.x).into();
+        let rel_y: f32 = (pos.y - metrics.canvas_bounds.origin.y).into();
+
+        let total_lines = buf.len_lines().max(1);
+        let line_offset = (rel_y.max(0.0) / EDITOR_LINE_HEIGHT_PX).floor() as usize;
+        let line = (metrics.top_line + line_offset).min(total_lines.saturating_sub(1));
+        let text_x = (rel_x - GUTTER_WIDTH_PX - TEXT_LEFT_PAD_PX).max(0.0);
+
+        let line_text = buf.line_text(line).unwrap_or_default();
+        let line_byte_start = buf.line_byte_range(line).map(|r| r.start).unwrap_or(0);
+        let rel_byte = if line_text.is_empty() {
+            0
+        } else {
+            let shaped = shape_plain_line(
+                &line_text,
+                window,
+                hsla_color(self.ctx.theme().text_primary),
+            );
+            clamp_char_boundary(&line_text, shaped.closest_index_for_x(px(text_x)))
+        };
+        Some((line_byte_start + rel_byte).min(buf.len_bytes()))
     }
 
     fn handle_mouse_down(
@@ -358,30 +418,12 @@ impl EditorView {
     ) {
         window.focus(&self.focus_handle);
         self.sync_active_doc_state();
-        let Some(doc_id) = self.active_doc_id() else {
-            return;
-        };
-        let Some(buf_lock) = self.ctx.docs.get(&doc_id) else {
-            return;
-        };
-        let metrics = self.metrics.lock().map(|m| m.clone()).unwrap_or_default();
-        let rel_x: f32 = (ev.position.x - metrics.canvas_bounds.origin.x).into();
-        let rel_y: f32 = (ev.position.y - metrics.canvas_bounds.origin.y).into();
-
-        let line_offset = (rel_y.max(0.0) / EDITOR_LINE_HEIGHT_PX).floor() as usize;
-        let line = metrics.top_line + line_offset;
-        let text_x = (rel_x - GUTTER_WIDTH_PX - TEXT_LEFT_PAD_PX).max(0.0);
-        let col = (text_x / CHAR_CELL_ESTIMATE_PX).round() as usize;
-
-        let Some(target_byte) = buf_lock
-            .read()
-            .ok()
-            .map(|buf| buf.line_col_to_byte(line, col))
-        else {
+        let Some(target_byte) = self.hit_test_byte_offset(ev.position, window) else {
             return;
         };
         self.ime.marked_bytes = None;
         self.ime.set_caret(target_byte);
+        self.publish_cursor_status();
         cx.notify();
     }
 
@@ -413,6 +455,29 @@ impl EditorView {
                 self.top_line = next;
                 cx.notify();
             }
+        }
+    }
+
+    fn breadcrumb_segments(&self, full_path: &str) -> Vec<String> {
+        let rel = if let Some(ws) = self.ctx.current_workspace() {
+            let root = ws.root.path.trim_end_matches('/');
+            if let Some(stripped) = full_path.strip_prefix(root) {
+                stripped.trim_start_matches('/')
+            } else {
+                full_path
+            }
+        } else {
+            full_path
+        };
+        let segs: Vec<String> = rel
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_owned())
+            .collect();
+        if segs.is_empty() {
+            vec![full_path.to_owned()]
+        } else {
+            segs
         }
     }
 }
@@ -536,6 +601,7 @@ impl EntityInputHandler for EditorView {
                 }
             }
             self.ensure_caret_visible();
+            self.publish_cursor_status();
             self.ctx.notify_ui(UiRefreshEvent::EditorChanged);
             cx.notify();
         }
@@ -545,45 +611,115 @@ impl EntityInputHandler for EditorView {
         &mut self,
         range_utf16: Range<usize>,
         element_bounds: Bounds<Pixels>,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let doc_id = self.active_doc_id()?;
         let buf_lock = self.ctx.docs.get(&doc_id)?;
         let buf = buf_lock.read().ok()?;
         let start_byte = buf.utf16_to_byte(range_utf16.start);
-        let (line, col) = buf.byte_to_line_col(start_byte);
+        let end_byte = buf.utf16_to_byte(range_utf16.end);
+        let (line, _) = buf.byte_to_line_col(start_byte);
         let vis_row = line.saturating_sub(self.top_line);
-        let x = element_bounds.origin.x
-            + px(GUTTER_WIDTH_PX + TEXT_LEFT_PAD_PX + (col as f32) * CHAR_CELL_ESTIMATE_PX);
+        let line_text = buf.line_text(line).unwrap_or_default();
+        let line_byte_start = buf.line_byte_range(line).map(|r| r.start).unwrap_or(0);
+
+        let rel_start =
+            clamp_char_boundary(&line_text, start_byte.saturating_sub(line_byte_start));
+        let rel_end = clamp_char_boundary(&line_text, end_byte.saturating_sub(line_byte_start));
+
+        let (x_start, width) = if line_text.is_empty() {
+            (px(0.0), px(8.0))
+        } else {
+            let shaped = shape_plain_line(
+                &line_text,
+                window,
+                hsla_color(self.ctx.theme().text_primary),
+            );
+            let xs = shaped.x_for_index(rel_start);
+            let xe = shaped.x_for_index(rel_end.max(rel_start));
+            let w_f32: f32 = (xe - xs).into();
+            (xs, px(w_f32.max(8.0)))
+        };
+
+        let x = element_bounds.origin.x + px(GUTTER_WIDTH_PX + TEXT_LEFT_PAD_PX) + x_start;
         let y = element_bounds.origin.y + px((vis_row as f32) * EDITOR_LINE_HEIGHT_PX);
         Some(Bounds::new(
             point(x, y),
-            size(px(CHAR_CELL_ESTIMATE_PX.max(8.0)), px(EDITOR_LINE_HEIGHT_PX)),
+            size(width, px(EDITOR_LINE_HEIGHT_PX)),
         ))
     }
 
     fn character_index_for_point(
         &mut self,
         point_px: Point<Pixels>,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
         let doc_id = self.active_doc_id()?;
         let buf_lock = self.ctx.docs.get(&doc_id)?;
+        let byte_off = self.hit_test_byte_offset(point_px, window)?;
         let buf = buf_lock.read().ok()?;
-        let metrics = self.metrics.lock().ok()?;
-        let rel_x: f32 = (point_px.x - metrics.canvas_bounds.origin.x).into();
-        let rel_y: f32 = (point_px.y - metrics.canvas_bounds.origin.y).into();
-        let line = metrics.top_line + (rel_y.max(0.0) / EDITOR_LINE_HEIGHT_PX).floor() as usize;
-        let col = ((rel_x - GUTTER_WIDTH_PX - TEXT_LEFT_PAD_PX).max(0.0) / CHAR_CELL_ESTIMATE_PX)
-            .round() as usize;
-        let byte_off = buf.line_col_to_byte(line, col);
         Some(buf.byte_to_utf16(byte_off))
     }
 }
 
-fn scope_color(scope: HighlightScope, palette: &SyntaxPalette, fallback: aexus_design::ColorRgba) -> gpui::Hsla {
+fn shape_plain_line(text: &str, window: &Window, color: Hsla) -> ShapedLine {
+    let run = TextRun {
+        len: text.len(),
+        font: mono_font(),
+        color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let runs: &[TextRun] = if text.is_empty() {
+        &[]
+    } else {
+        std::slice::from_ref(&run)
+    };
+    window.text_system().shape_line(
+        SharedString::from(text.to_owned()),
+        px(EDITOR_FONT_SIZE_PX),
+        runs,
+        None,
+    )
+}
+
+fn clamp_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn display_language_name(lang_id: Option<&str>) -> String {
+    match lang_id.unwrap_or("plain") {
+        "rust" => "Rust",
+        "typescript" => "TypeScript",
+        "tsx" => "TypeScript JSX",
+        "javascript" => "JavaScript",
+        "jsx" => "JavaScript JSX",
+        "python" => "Python",
+        "json" => "JSON",
+        "toml" => "TOML",
+        "markdown" => "Markdown",
+        "yaml" => "YAML",
+        "html" => "HTML",
+        "css" => "CSS",
+        "bash" | "shell" | "sh" => "Shell Script",
+        "c" => "C",
+        "cpp" => "C++",
+        "go" => "Go",
+        "sql" => "SQL",
+        "plain" | "" => "Plain Text",
+        other => other,
+    }
+    .to_owned()
+}
+
+fn scope_color(scope: HighlightScope, palette: &SyntaxPalette) -> Hsla {
     let c = match scope {
         HighlightScope::Keyword => palette.keyword,
         HighlightScope::String => palette.string,
@@ -597,11 +733,10 @@ fn scope_color(scope: HighlightScope, palette: &SyntaxPalette, fallback: aexus_d
         HighlightScope::Punctuation => palette.punctuation,
         HighlightScope::Variable => palette.variable,
         HighlightScope::Attribute => palette.attribute,
-        HighlightScope::Heading | HighlightScope::Strong => palette.keyword,
+        HighlightScope::Heading | HighlightScope::Strong => palette.keyword_storage,
         HighlightScope::Emphasis | HighlightScope::Link => palette.type_name,
         HighlightScope::Code => palette.string,
     };
-    let _ = fallback;
     hsla_color(c)
 }
 
@@ -611,8 +746,8 @@ fn build_line_runs(
     spans: &[HighlightSpan],
     marked_range: Option<Range<usize>>,
     palette: &SyntaxPalette,
-    default_fg: aexus_design::ColorRgba,
-    underline_color: aexus_design::ColorRgba,
+    default_fg: ColorRgba,
+    underline_color: ColorRgba,
 ) -> Vec<TextRun> {
     if line_text.is_empty() {
         return Vec::new();
@@ -664,7 +799,7 @@ fn build_line_runs(
         let color = spans
             .iter()
             .find(|sp| sp.byte_range.start <= abs_s && sp.byte_range.end >= abs_e)
-            .map(|sp| scope_color(sp.scope, palette, default_fg))
+            .map(|sp| scope_color(sp.scope, palette))
             .unwrap_or(default_hsla);
 
         let is_marked = marked_range
@@ -691,134 +826,72 @@ fn build_line_runs(
     runs
 }
 
+fn shortcut_hint_row(
+    label: &'static str,
+    keys: &[&'static str],
+    is_dark: bool,
+    text_muted: ColorRgba,
+    text_primary: ColorRgba,
+) -> impl IntoElement {
+    let keycap_bg = if is_dark {
+        rgba_color(ColorRgba::from_rgb(0x2B2B2B))
+    } else {
+        rgba_color(ColorRgba::from_rgb(0xE5E5E5))
+    };
+    let keycap_border = if is_dark {
+        rgba_color(ColorRgba::from_rgb(0x3C3C3C))
+    } else {
+        rgba_color(ColorRgba::from_rgb(0xCECECE))
+    };
+
+    let mut keycaps = div().w(px(110.0)).flex().items_center().gap(px(4.0));
+    for k in keys {
+        keycaps = keycaps.child(
+            div()
+                .h(px(20.0))
+                .px(px(6.0))
+                .rounded(px(3.0))
+                .bg(keycap_bg)
+                .border_1()
+                .border_color(keycap_border)
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(11.0))
+                .text_color(rgba_color(text_primary))
+                .child(*k),
+        );
+    }
+
+    div()
+        .flex()
+        .items_center()
+        .gap(px(12.0))
+        .child(
+            div()
+                .w(px(148.0))
+                .flex()
+                .justify_end()
+                .text_size(px(TypeScale::TEXT_XS))
+                .text_color(rgba_color(text_muted))
+                .child(label),
+        )
+        .child(keycaps)
+}
+
 impl Render for EditorView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_active_doc_state();
         let theme = self.ctx.theme();
-        let tabs = self.ctx.docs.list_tabs();
         let active_doc_id = self.active_doc_id();
 
-        // Top 32px Tab Bar + Quick Center View Switcher
-        let mut tab_bar = div()
-            .id("editor-tab-bar")
-            .w_full()
-            .h(px(TAB_BAR_HEIGHT_PX))
-            .flex()
-            .items_center()
-            .justify_between()
-            .bg(rgba_color(theme.surface_1))
-            .border_b_1()
-            .border_color(rgba_color(theme.border_subtle));
-
-        let mut tabs_strip = div()
-            .id("editor-tabs-strip")
-            .flex_1()
-            .h_full()
-            .flex()
-            .items_center()
-            .overflow_hidden();
-
-        for (idx, tab) in tabs.iter().enumerate() {
-            let doc_id_select = tab.document_id.clone();
-            let doc_id_close = tab.document_id.clone();
-            let active = tab.active;
-            tabs_strip = tabs_strip.child(
-                div()
-                    .id(SharedString::from(format!("editor-tab-{idx}")))
-                    .cursor_pointer()
-                    .h_full()
-                    .px(px(10.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .bg(if active {
-                        rgba_color(theme.editor_bg)
-                    } else {
-                        rgba_color(theme.surface_1)
-                    })
-                    .border_r_1()
-                    .border_color(rgba_color(theme.border_subtle))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _ev, _window, cx| {
-                            let _ = this.ctx.docs.set_active(&doc_id_select);
-                            this.ctx.set_center_view(CenterViewKind::Editor);
-                            this.ctx.notify_ui(UiRefreshEvent::EditorChanged);
-                            cx.notify();
-                        }),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(TypeScale::TEXT_XS))
-                            .text_color(if active {
-                                rgba_color(theme.text_strong)
-                            } else {
-                                rgba_color(theme.text_muted)
-                            })
-                            .child(SharedString::from(tab.title.clone())),
-                    )
-                    .when(tab.dirty, |el| {
-                        el.child(
-                            div()
-                                .w(px(6.0))
-                                .h(px(6.0))
-                                .rounded(px(Radii::PILL))
-                                .bg(rgba_color(theme.accent)),
-                        )
-                    })
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("editor-tab-close-{idx}")))
-                            .cursor_pointer()
-                            .px(px(3.0))
-                            .rounded(px(Radii::XS))
-                            .hover(|s| s.bg(rgba_color(theme.hover_bg)))
-                            .text_size(px(TypeScale::TEXT_XS))
-                            .text_color(rgba_color(theme.text_muted))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _ev, _window, cx| {
-                                    cx.stop_propagation();
-                                    let _ = this.ctx.docs.close(&doc_id_close);
-                                    this.ctx.notify_ui(UiRefreshEvent::EditorChanged);
-                                    cx.notify();
-                                }),
-                            )
-                            .child("×"),
-                    ),
-            );
-        }
-
-        // Quick view pills on right side of tab bar
-        let view_pills = div()
-            .flex()
-            .items_center()
-            .gap(px(4.0))
-            .px(px(8.0))
-            .child(self.quick_view_pill("qv-diff", "Multibuffer Diff", CenterViewKind::Multibuffer, cx))
-            .child(self.quick_view_pill("qv-cloud", "Cloud Hosts", CenterViewKind::CloudHosts, cx))
-            .child(self.quick_view_pill(
-                "qv-surface",
-                "Surface",
-                CenterViewKind::Surface {
-                    surface_id: SurfaceId::new(SURFACE_WELCOME_ID),
-                },
-                cx,
-            ));
-
-        tab_bar = tab_bar.child(tabs_strip).child(view_pills);
-
-        // Prepare canvas snapshot for active document
-        let (body, status_text) = if let Some(doc_id) = active_doc_id
+        let content = if let Some(doc_id) = active_doc_id
             && let Some(buf_lock) = self.ctx.docs.get(&doc_id)
             && let Some((
+                doc_path,
                 visible_lines_data,
-                total_lines,
                 caret_line,
-                caret_col,
-                revision,
-                dirty,
-                lang_label,
+                caret_byte,
                 marked_bytes,
                 selected_bytes,
             )) = buf_lock.read().ok().map(|buf| {
@@ -836,26 +909,71 @@ impl Render for EditorView {
                     let byte_start = buf.line_byte_range(ln).map(|r| r.start).unwrap_or(0);
                     lines_vec.push((ln, byte_start, text, spans.clone()));
                 }
-                let (cl, cc) = buf.byte_to_line_col(self.ime.caret_byte());
+                let cb = self.ime.caret_byte();
+                let (cl, _) = buf.byte_to_line_col(cb);
                 (
+                    buf.resource().path.clone(),
                     lines_vec,
-                    total,
                     cl,
-                    cc,
-                    buf.revision(),
-                    buf.is_dirty(),
-                    buf.language_id().unwrap_or("plain").to_owned(),
+                    cb,
                     self.ime.marked_bytes.clone(),
                     self.ime.selected_bytes.clone(),
                 )
-            })
-        {
+            }) {
+            // 22px VS Code Breadcrumbs Bar
+            let segments = self.breadcrumb_segments(&doc_path);
+            let last_idx = segments.len().saturating_sub(1);
+            let mut breadcrumbs = div()
+                .id("editor-breadcrumbs")
+                .w_full()
+                .h(px(BREADCRUMB_HEIGHT_PX))
+                .px(px(12.0))
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .bg(rgba_color(theme.editor_bg))
+                .overflow_hidden();
+
+            for (i, seg) in segments.into_iter().enumerate() {
+                if i > 0 {
+                    breadcrumbs = breadcrumbs.child(codicon(
+                        icon::CHEVRON_RIGHT,
+                        12.0,
+                        hsla_color(theme.text_muted),
+                    ));
+                }
+                let is_file = i == last_idx;
+                let mut seg_el = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .text_size(px(TypeScale::TEXT_XS))
+                    .text_color(if is_file {
+                        rgba_color(theme.text_primary)
+                    } else {
+                        rgba_color(theme.text_muted)
+                    });
+                if is_file {
+                    seg_el = seg_el.child(codicon(
+                        icon::FILE_CODE,
+                        14.0,
+                        hsla_color(theme.text_muted),
+                    ));
+                }
+                seg_el = seg_el.child(SharedString::from(seg));
+                breadcrumbs = breadcrumbs.child(seg_el);
+            }
 
             let focus_handle = self.focus_handle.clone();
             let view_entity = cx.entity();
             let metrics_arc = self.metrics.clone();
             let top_line = self.top_line;
             let theme_copy = theme;
+            let caret_color = if theme.appearance.is_dark() {
+                rgb(0xAEAFAD)
+            } else {
+                rgb(0x000000)
+            };
 
             let editor_canvas = canvas(
                 move |bounds, _window, _cx| {
@@ -876,17 +994,13 @@ impl Render for EditorView {
                         cx,
                     );
 
-                    // Paint editor background & gutter background
+                    // Paint unified VS Code editor & gutter surface (#1F1F1F / #FFFFFF)
                     window.paint_quad(fill(bounds, rgba_color(theme_copy.editor_bg)));
-                    let gutter_bounds = Bounds::new(
-                        bounds.origin,
-                        Size::new(px(GUTTER_WIDTH_PX), bounds.size.height),
-                    );
-                    window.paint_quad(fill(gutter_bounds, rgba_color(theme_copy.surface_1)));
 
                     let font_size = px(EDITOR_FONT_SIZE_PX);
                     let line_h = px(EDITOR_LINE_HEIGHT_PX);
                     let max_y: f32 = (bounds.origin.y + bounds.size.height).into();
+                    let text_origin_x = bounds.origin.x + px(GUTTER_WIDTH_PX + TEXT_LEFT_PAD_PX);
 
                     for (idx, (line_no, line_byte_start, text, spans)) in
                         visible_lines_data.iter().enumerate()
@@ -897,21 +1011,21 @@ impl Render for EditorView {
                             break;
                         }
 
-                        // Active line highlight
+                        // Subtle VS Code active line highlight
                         if *line_no == caret_line {
                             let line_bg = Bounds::new(
                                 point(bounds.origin.x + px(GUTTER_WIDTH_PX), y),
                                 size(bounds.size.width - px(GUTTER_WIDTH_PX), line_h),
                             );
-                            window.paint_quad(fill(line_bg, rgba_color(theme_copy.hover_bg)));
+                            window.paint_quad(fill(line_bg, rgba_color(theme_copy.active_line_bg)));
                         }
 
-                        // Line number in gutter
-                        let ln_str = SharedString::from(format!("{:>4}", line_no + 1));
+                        // Right-aligned line number in 56px gutter
+                        let ln_str = SharedString::from(format!("{}", line_no + 1));
                         let ln_color = if *line_no == caret_line {
-                            hsla_color(theme_copy.line_number_active)
+                            hsla_color(theme_copy.line_number_active_fg)
                         } else {
-                            hsla_color(theme_copy.line_number)
+                            hsla_color(theme_copy.line_number_fg)
                         };
                         let ln_run = TextRun {
                             len: ln_str.len(),
@@ -924,37 +1038,12 @@ impl Render for EditorView {
                         let shaped_ln = window
                             .text_system()
                             .shape_line(ln_str, font_size, &[ln_run], None);
-                        let _ = shaped_ln.paint(
-                            point(bounds.origin.x + px(8.0), y + px(2.0)),
-                            line_h,
-                            window,
-                            cx,
-                        );
+                        let ln_x = bounds.origin.x + px(GUTTER_WIDTH_PX - GUTTER_RIGHT_PAD_PX)
+                            - shaped_ln.width;
+                        let _ = shaped_ln.paint(point(ln_x, y + px(2.0)), line_h, window, cx);
 
-                        // Selection highlight on this line
-                        let line_byte_end = line_byte_start + text.len();
-                        if !selected_bytes.is_empty()
-                            && selected_bytes.end > *line_byte_start
-                            && selected_bytes.start < line_byte_end
-                        {
-                            let sel_s = selected_bytes.start.saturating_sub(*line_byte_start);
-                            let sel_e = (selected_bytes.end - line_byte_start).min(text.len());
-                            let col_s = text[..sel_s.min(text.len())].chars().count();
-                            let col_e = text[..sel_e.min(text.len())].chars().count();
-                            let sx = bounds.origin.x
-                                + px(GUTTER_WIDTH_PX
-                                    + TEXT_LEFT_PAD_PX
-                                    + (col_s as f32) * CHAR_CELL_ESTIMATE_PX);
-                            let sw = px(((col_e.saturating_sub(col_s)).max(1) as f32)
-                                * CHAR_CELL_ESTIMATE_PX);
-                            window.paint_quad(fill(
-                                Bounds::new(point(sx, y), size(sw, line_h)),
-                                rgba_color(theme_copy.selection_bg),
-                            ));
-                        }
-
-                        // Syntax-highlighted + IME-underlined line text
-                        if !text.is_empty() {
+                        // Shape syntax-highlighted + IME-underlined line text once for exact metrics
+                        let shaped = if !text.is_empty() {
                             let runs = build_line_runs(
                                 text,
                                 *line_byte_start,
@@ -964,32 +1053,65 @@ impl Render for EditorView {
                                 theme_copy.text_primary,
                                 theme_copy.accent,
                             );
-                            let shaped = window.text_system().shape_line(
+                            Some(window.text_system().shape_line(
                                 SharedString::from(text.clone()),
                                 font_size,
                                 &runs,
                                 None,
+                            ))
+                        } else {
+                            None
+                        };
+
+                        // Selection highlight using real ShapedLine::x_for_index
+                        let line_byte_end = line_byte_start + text.len();
+                        if !selected_bytes.is_empty()
+                            && selected_bytes.end > *line_byte_start
+                            && selected_bytes.start <= line_byte_end
+                        {
+                            let sel_s = clamp_char_boundary(
+                                text,
+                                selected_bytes.start.saturating_sub(*line_byte_start),
                             );
-                            let _ = shaped.paint(
-                                point(
-                                    bounds.origin.x + px(GUTTER_WIDTH_PX + TEXT_LEFT_PAD_PX),
-                                    y + px(2.0),
-                                ),
-                                line_h,
-                                window,
-                                cx,
+                            let sel_e = clamp_char_boundary(
+                                text,
+                                selected_bytes.end.saturating_sub(*line_byte_start),
                             );
+                            let (sx_rel, sw) = if let Some(ref s) = shaped {
+                                let x0 = s.x_for_index(sel_s);
+                                let x1 = s.x_for_index(sel_e);
+                                let diff_f32: f32 = (x1 - x0).into();
+                                (x0, px(diff_f32.max(6.0)))
+                            } else {
+                                (px(0.0), px(6.0))
+                            };
+                            window.paint_quad(fill(
+                                Bounds::new(point(text_origin_x + sx_rel, y), size(sw, line_h)),
+                                rgba_color(theme_copy.selection_bg),
+                            ));
                         }
 
-                        // Caret bar
+                        // Paint shaped syntax-highlighted line text
+                        if let Some(ref s) = shaped {
+                            let _ = s.paint(point(text_origin_x, y + px(2.0)), line_h, window, cx);
+                        }
+
+                        // Caret bar using real ShapedLine::x_for_index (zero CJK/ASCII drift)
                         if *line_no == caret_line {
-                            let cx_px = bounds.origin.x
-                                + px(GUTTER_WIDTH_PX
-                                    + TEXT_LEFT_PAD_PX
-                                    + (caret_col as f32) * CHAR_CELL_ESTIMATE_PX);
+                            let caret_rel = clamp_char_boundary(
+                                text,
+                                caret_byte.saturating_sub(*line_byte_start),
+                            );
+                            let caret_x_rel = shaped
+                                .as_ref()
+                                .map(|s| s.x_for_index(caret_rel))
+                                .unwrap_or(px(0.0));
                             window.paint_quad(fill(
-                                Bounds::new(point(cx_px, y + px(1.0)), size(px(2.0), line_h - px(2.0))),
-                                rgba_color(theme_copy.accent),
+                                Bounds::new(
+                                    point(text_origin_x + caret_x_rel, y + px(1.0)),
+                                    size(px(2.0), line_h - px(2.0)),
+                                ),
+                                caret_color,
                             ));
                         }
                     }
@@ -997,72 +1119,78 @@ impl Render for EditorView {
             )
             .size_full();
 
-            let status = format!(
-                "{lang_label}  ·  Ln {}, Col {}  ·  {total_lines} lines  ·  UTF-8  ·  rev {revision}  ·  {}{}",
-                caret_line + 1,
-                caret_col + 1,
-                if dirty { "Modified" } else { "Saved" },
-                self.status_notice
-                    .as_deref()
-                    .map(|n| format!("  ·  {n}"))
-                    .unwrap_or_default()
-            );
-
-            (
-                div()
-                    .id("editor-canvas-container")
-                    .flex_1()
-                    .size_full()
-                    .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
-                    .on_scroll_wheel(cx.listener(Self::handle_scroll_wheel))
-                    .child(editor_canvas)
-                    .into_any_element(),
-                status,
-            )
+            div()
+                .flex_1()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(breadcrumbs)
+                .child(
+                    div()
+                        .id("editor-canvas-container")
+                        .flex_1()
+                        .size_full()
+                        .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
+                        .on_scroll_wheel(cx.listener(Self::handle_scroll_wheel))
+                        .child(editor_canvas),
+                )
+                .into_any_element()
         } else {
-            (
-                div()
-                    .flex_1()
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(8.0))
-                    .bg(rgba_color(theme.editor_bg))
-                    .child(
-                        div()
-                            .text_size(px(TypeScale::TEXT_LG))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgba_color(theme.text_strong))
-                            .child("Aexus Code"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(TypeScale::TEXT_SM))
-                            .text_color(rgba_color(theme.text_muted))
-                            .child("Select a file from the left Explorer or press ⌥⌘J / ⌘P to open."),
-                    )
-                    .into_any_element(),
-                "No open document  ·  UTF-8".to_owned(),
-            )
-        };
+            // Authentic Minimal VS Code Empty State
+            let is_dark = theme.appearance.is_dark();
+            let watermark_color = if is_dark {
+                ColorRgba::from_rgba_u32(0xFFFF_FF1A)
+            } else {
+                ColorRgba::from_rgba_u32(0x0000_0014)
+            };
 
-        // Bottom status strip
-        let status_strip = div()
-            .w_full()
-            .h(px(STATUS_STRIP_HEIGHT_PX))
-            .px(px(10.0))
-            .flex()
-            .items_center()
-            .justify_between()
-            .bg(rgba_color(theme.status_strip_bg))
-            .border_t_1()
-            .border_color(rgba_color(theme.border_subtle))
-            .text_size(px(TypeScale::TEXT_2XS))
-            .text_color(rgba_color(theme.text_muted))
-            .child(SharedString::from(status_text))
-            .child("IME Ready · ⌘S Save · ⌘Z Undo");
+            div()
+                .id("editor-empty-state")
+                .flex_1()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(22.0))
+                .bg(rgba_color(theme.editor_bg))
+                .child(codicon(icon::FILE_CODE, 56.0, hsla_color(watermark_color)))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .child(shortcut_hint_row(
+                            "Show All Commands",
+                            &["⌥", "⌘", "J"],
+                            is_dark,
+                            theme.text_muted,
+                            theme.text_primary,
+                        ))
+                        .child(shortcut_hint_row(
+                            "Go to File",
+                            &["⌘", "P"],
+                            is_dark,
+                            theme.text_muted,
+                            theme.text_primary,
+                        ))
+                        .child(shortcut_hint_row(
+                            "Toggle Terminal",
+                            &["⌘", "J"],
+                            is_dark,
+                            theme.text_muted,
+                            theme.text_primary,
+                        ))
+                        .child(shortcut_hint_row(
+                            "Toggle AI Chat",
+                            &["⌥", "⌘", "B"],
+                            is_dark,
+                            theme.text_muted,
+                            theme.text_primary,
+                        )),
+                )
+                .into_any_element()
+        };
 
         div()
             .id("aexus-editor-view")
@@ -1073,45 +1201,6 @@ impl Render for EditorView {
             .flex()
             .flex_col()
             .bg(rgba_color(theme.editor_bg))
-            .child(tab_bar)
-            .child(body)
-            .child(status_strip)
-    }
-}
-
-impl EditorView {
-    fn quick_view_pill(
-        &self,
-        id: &'static str,
-        label: &'static str,
-        target: CenterViewKind,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let theme = self.ctx.theme();
-        div()
-            .id(id)
-            .cursor_pointer()
-            .px(px(7.0))
-            .py(px(2.0))
-            .rounded(px(Radii::SM))
-            .bg(rgba_color(theme.surface_sunken))
-            .hover(|s| s.bg(rgba_color(theme.surface_2)))
-            .border_1()
-            .border_color(rgba_color(theme.border_hairline))
-            .text_size(px(TypeScale::TEXT_2XS))
-            .text_color(rgba_color(theme.text_secondary))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _ev, _window, cx| {
-                    if let CenterViewKind::Surface { ref surface_id } = target
-                        && let Ok(mut host) = this.ctx.surfaces.lock()
-                    {
-                        let _ = host.mount(surface_id);
-                    }
-                    this.ctx.set_center_view(target.clone());
-                    cx.notify();
-                }),
-            )
-            .child(label)
+            .child(content)
     }
 }

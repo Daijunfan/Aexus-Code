@@ -1,12 +1,13 @@
-//! OmniJump (`⌥⌘J` / `⌘P`) fuzzy search modal overlay.
+//! Authentic VS Code Quick Open (`⌥⌘J` / `⌘P` / `⇧⌘P`) overlay.
 //!
 //! Powered by `aexus_fs::OmniJumpIndex` across workspace files, open tabs, cloud hosts,
-//! AI sessions, terminals, and built-in app commands.
+//! AI sessions, terminals, and built-in app commands. Uses 16×16 monochrome Codicon SVGs
+//! and excludes unbuilt `Surface` entries.
 
 use std::path::PathBuf;
 
-use aexus_contract::{CenterViewKind, JumpItem, JumpItemKind, PanelId, ResourceId};
-use aexus_design::{Radii, Spacing, TypeScale};
+use aexus_contract::{JumpItem, JumpItemKind, PanelId, ResourceId, ThemeKind};
+use aexus_design::ColorRgba;
 use aexus_fs::{OmniJumpIndex, resource_to_local_path};
 use gpui::prelude::*;
 use gpui::{
@@ -14,8 +15,9 @@ use gpui::{
     div, px,
 };
 
+use crate::assets::{codicon, icon};
 use crate::context::{UiRefreshEvent, WorkbenchContext};
-use crate::theme::{mono_font, rgba_color, ui_font};
+use crate::theme::{hsla_color, rgba_color, ui_font};
 
 #[derive(Clone, Debug)]
 pub enum OmniJumpEvent {
@@ -92,7 +94,7 @@ impl OmniJumpView {
             idx.set_terminals(&reg.list());
         }
 
-        // Add currently open editor tabs as high-priority custom items
+        // Add currently open editor tabs as high-priority items
         for tab in self.ctx.docs.list_tabs() {
             idx.add_item(JumpItem {
                 kind: JumpItemKind::File,
@@ -107,7 +109,13 @@ impl OmniJumpView {
     }
 
     fn update_results(&mut self) {
-        self.results = self.index.query(&self.query, 24);
+        self.results = self
+            .index
+            .query(&self.query, 32)
+            .into_iter()
+            .filter(|item| !matches!(item.kind, JumpItemKind::Surface))
+            .take(24)
+            .collect();
         if self.selected_index >= self.results.len() {
             self.selected_index = 0;
         }
@@ -134,12 +142,11 @@ impl OmniJumpView {
                     if let Ok(mut active) = self.ctx.active_workspace.write() {
                         *active = Some(ws.id.clone());
                     }
-                    self.ctx.notify_ui(UiRefreshEvent::WorkspaceChanged);
+                    self.ctx.refresh_git_branch();
                 }
             }
             JumpItemKind::Host => {
-                self.ctx.set_center_view(CenterViewKind::CloudHosts);
-                self.ctx.notify_ui(UiRefreshEvent::OpenCloudHostsView);
+                self.ctx.open_cloud_hosts_tab();
             }
             JumpItemKind::Terminal => {
                 if let Ok(mut layout) = self.ctx.layout.write() {
@@ -155,18 +162,7 @@ impl OmniJumpView {
                 self.ctx.notify_ui(UiRefreshEvent::LayoutChanged);
                 self.ctx.notify_ui(UiRefreshEvent::SessionChanged);
             }
-            JumpItemKind::Surface => {
-                let sid = aexus_contract::SurfaceId::new(
-                    item.target_uri
-                        .trim_start_matches("aexus-surface://"),
-                );
-                if let Ok(mut host) = self.ctx.surfaces.lock() {
-                    let _ = host.mount(&sid);
-                }
-                self.ctx
-                    .set_center_view(CenterViewKind::Surface { surface_id: sid });
-                self.ctx.notify_ui(UiRefreshEvent::SurfaceChanged);
-            }
+            JumpItemKind::Surface => {}
             JumpItemKind::Command | JumpItemKind::Symbol => {
                 let uri = item.target_uri.as_str();
                 if uri.contains("toggle_mode") || uri.contains("mode") {
@@ -180,10 +176,9 @@ impl OmniJumpView {
                 } else if uri.contains("right") || uri.contains("session") {
                     self.ctx.toggle_panel(PanelId::Right, window_width);
                 } else if uri.contains("cloud") || uri.contains("host") {
-                    self.ctx.set_center_view(CenterViewKind::CloudHosts);
-                    self.ctx.notify_ui(UiRefreshEvent::OpenCloudHostsView);
+                    self.ctx.open_cloud_hosts_tab();
                 } else if uri.contains("multibuffer") || uri.contains("diff") {
-                    self.ctx.set_center_view(CenterViewKind::Multibuffer);
+                    self.ctx.open_diff_tab();
                 }
             }
         }
@@ -242,16 +237,14 @@ impl OmniJumpView {
     }
 }
 
-fn kind_badge(kind: JumpItemKind) -> &'static str {
+fn kind_icon(kind: JumpItemKind) -> &'static str {
     match kind {
-        JumpItemKind::File => "FILE",
-        JumpItemKind::Workspace => "WS",
-        JumpItemKind::Host => "HOST",
-        JumpItemKind::Terminal => "TERM",
-        JumpItemKind::Session => "AI",
-        JumpItemKind::Surface => "SURF",
-        JumpItemKind::Command => "CMD",
-        JumpItemKind::Symbol => "SYM",
+        JumpItemKind::File => icon::FILE_CODE,
+        JumpItemKind::Workspace => icon::FOLDER,
+        JumpItemKind::Host => icon::CLOUD,
+        JumpItemKind::Terminal => icon::TERMINAL,
+        JumpItemKind::Session => icon::SPARK,
+        JumpItemKind::Command | JumpItemKind::Symbol | JumpItemKind::Surface => icon::SEARCH,
     }
 }
 
@@ -262,9 +255,26 @@ impl Render for OmniJumpView {
         }
 
         let theme = self.ctx.theme();
+        let is_dark = self
+            .ctx
+            .layout
+            .read()
+            .map(|l| l.theme == ThemeKind::Dark)
+            .unwrap_or(true);
+
+        let quick_input_bg = if is_dark {
+            ColorRgba::from_rgb(0x222222)
+        } else {
+            ColorRgba::from_rgb(0xF8F8F8)
+        };
+        let quick_input_border = if is_dark {
+            ColorRgba::from_rgb(0x3C3C3C)
+        } else {
+            ColorRgba::from_rgb(0xCECECE)
+        };
 
         let query_display = if self.query.is_empty() {
-            "Jump to file, host, session, or `>` command...".to_owned()
+            "Search files by name (type '>' for commands)".to_owned()
         } else {
             self.query.clone()
         };
@@ -280,28 +290,52 @@ impl Render for OmniJumpView {
         if self.results.is_empty() {
             list = list.child(
                 div()
-                    .px(px(14.0))
-                    .py(px(16.0))
-                    .text_size(px(TypeScale::TEXT_SM))
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .text_size(px(13.0))
                     .text_color(rgba_color(theme.text_muted))
-                    .child("No matching items."),
+                    .child("No matching results"),
             );
         } else {
             for (idx, item) in self.results.iter().enumerate() {
                 let selected = idx == self.selected_index;
                 let item_clone = item.clone();
+                let icon_color = if selected {
+                    hsla_color(theme.list_active_selection_fg)
+                } else {
+                    hsla_color(theme.text_muted)
+                };
+                let title_color = if selected {
+                    rgba_color(theme.list_active_selection_fg)
+                } else {
+                    rgba_color(theme.text_primary)
+                };
+                let subtitle_color = if selected {
+                    rgba_color(theme.list_active_selection_fg)
+                } else {
+                    rgba_color(theme.text_muted)
+                };
+
                 list = list.child(
                     div()
                         .id(SharedString::from(format!("omnijump-row-{idx}")))
                         .cursor_pointer()
-                        .px(px(12.0))
-                        .py(px(7.0))
+                        .h(px(26.0))
+                        .px(px(10.0))
+                        .mx(px(4.0))
+                        .rounded(px(3.0))
                         .bg(if selected {
-                            rgba_color(theme.selection_bg)
+                            rgba_color(theme.list_active_selection_bg)
                         } else {
                             gpui::rgba(0x0000_0000)
                         })
-                        .hover(|s| s.bg(rgba_color(theme.hover_bg)))
+                        .hover(|s| {
+                            if selected {
+                                s.bg(rgba_color(theme.list_active_selection_bg))
+                            } else {
+                                s.bg(rgba_color(theme.list_hover_bg))
+                            }
+                        })
                         .flex()
                         .items_center()
                         .justify_between()
@@ -318,27 +352,19 @@ impl Render for OmniJumpView {
                                 .items_center()
                                 .gap(px(8.0))
                                 .overflow_hidden()
+                                .child(codicon(kind_icon(item.kind), 16.0, icon_color))
                                 .child(
                                     div()
-                                        .px(px(5.0))
-                                        .py(px(1.0))
-                                        .rounded(px(Radii::XS))
-                                        .bg(rgba_color(theme.surface_2))
-                                        .text_size(px(TypeScale::TEXT_2XS))
-                                        .text_color(rgba_color(theme.accent))
-                                        .child(kind_badge(item.kind)),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(TypeScale::TEXT_SM))
-                                        .text_color(rgba_color(theme.text_strong))
+                                        .text_size(px(13.0))
+                                        .text_color(title_color)
+                                        .overflow_hidden()
                                         .child(SharedString::from(item.title.clone())),
                                 ),
                         )
                         .child(
                             div()
-                                .text_size(px(TypeScale::TEXT_XS))
-                                .text_color(rgba_color(theme.text_muted))
+                                .text_size(px(11.0))
+                                .text_color(subtitle_color)
                                 .overflow_hidden()
                                 .child(SharedString::from(
                                     item.subtitle.clone().unwrap_or_default(),
@@ -357,10 +383,10 @@ impl Render for OmniJumpView {
             .top_0()
             .left_0()
             .size_full()
-            .bg(gpui::rgba(0x0000_0077))
             .flex()
             .justify_center()
-            .pt(px(64.0))
+            .items_start()
+            .pt(px(38.0))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _ev, _window, cx| {
@@ -370,14 +396,15 @@ impl Render for OmniJumpView {
             .child(
                 div()
                     .id("omnijump-dialog")
-                    .w(px(580.0))
-                    .max_h(px(440.0))
-                    .rounded(px(Radii::XL))
-                    .bg(rgba_color(theme.surface_4))
+                    .w(px(600.0))
+                    .max_h(px(420.0))
+                    .rounded(px(6.0))
+                    .bg(rgba_color(quick_input_bg))
                     .border_1()
-                    .border_color(rgba_color(theme.border_active))
+                    .border_color(rgba_color(quick_input_border))
                     .flex()
                     .flex_col()
+                    .overflow_hidden()
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|_this, _ev, _window, cx| {
@@ -386,33 +413,37 @@ impl Render for OmniJumpView {
                     )
                     .child(
                         div()
-                            .px(px(14.0))
-                            .py(px(10.0))
+                            .p(px(6.0))
                             .border_b_1()
                             .border_color(rgba_color(theme.border_subtle))
-                            .flex()
-                            .items_center()
-                            .justify_between()
                             .child(
                                 div()
-                                    .font(mono_font())
-                                    .text_size(px(TypeScale::TEXT_MD))
-                                    .text_color(if self.query.is_empty() {
-                                        rgba_color(theme.input_placeholder)
-                                    } else {
-                                        rgba_color(theme.text_strong)
-                                    })
-                                    .child(SharedString::from(query_display)),
-                            )
-                            .child(
-                                div()
-                                    .px(px(Spacing::SM))
-                                    .py(px(2.0))
-                                    .rounded(px(Radii::XS))
-                                    .bg(rgba_color(theme.surface_sunken))
-                                    .text_size(px(TypeScale::TEXT_2XS))
-                                    .text_color(rgba_color(theme.text_muted))
-                                    .child("ESC"),
+                                    .h(px(26.0))
+                                    .px(px(8.0))
+                                    .rounded(px(2.0))
+                                    .bg(rgba_color(theme.input_bg))
+                                    .border_1()
+                                    .border_color(rgba_color(theme.border_focus))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(codicon(
+                                        icon::SEARCH,
+                                        14.0,
+                                        hsla_color(theme.text_muted),
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .text_size(px(13.0))
+                                            .text_color(if self.query.is_empty() {
+                                                rgba_color(theme.input_placeholder)
+                                            } else {
+                                                rgba_color(theme.text_primary)
+                                            })
+                                            .overflow_hidden()
+                                            .child(SharedString::from(query_display)),
+                                    ),
                             ),
                     )
                     .child(list),
