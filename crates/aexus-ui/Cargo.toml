@@ -1,0 +1,22 @@
+[package]
+name = "aexus-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+gpui.workspace = true
+aexus-contract.workspace = true
+aexus-design.workspace = true
+aexus-store.workspace = true
+aexus-fs.workspace = true
+aexus-remote.workspace = true
+aexus-doc.workspace = true
+aexus-review.workspace = true
+aexus-terminal.workspace = true
+aexus-session.workspace = true
+aexus-surface.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
