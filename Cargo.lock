@@ -90,6 +90,8 @@ dependencies = [
  "ropey",
  "serde",
  "thiserror 2.0.21",
+ "tokio",
+ "tracing",
  "tree-sitter",
  "tree-sitter-javascript",
  "tree-sitter-json",
@@ -105,9 +107,11 @@ version = "2.0.0-alpha.1"
 dependencies = [
  "aexus-contract",
  "anyhow",
+ "grep-matcher",
  "grep-regex",
  "grep-searcher",
  "ignore",
+ "libc",
  "notify",
  "serde",
  "serde_json",
@@ -122,11 +126,13 @@ version = "2.0.0-alpha.1"
 dependencies = [
  "aexus-contract",
  "anyhow",
+ "dirs 6.0.0",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -134,7 +140,9 @@ name = "aexus-review"
 version = "2.0.0-alpha.1"
 dependencies = [
  "aexus-contract",
+ "aexus-doc",
  "anyhow",
+ "chrono",
  "imara-diff",
  "serde",
  "serde_json",
@@ -153,6 +161,8 @@ dependencies = [
  "anyhow",
  "chrono",
  "dirs 6.0.0",
+ "libc",
+ "pulldown-cmark",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -195,8 +205,10 @@ dependencies = [
  "aexus-contract",
  "alacritty_terminal",
  "anyhow",
+ "dirs 6.0.0",
  "libc",
  "portable-pty",
+ "serde",
  "thiserror 2.0.21",
  "tokio",
  "tracing",

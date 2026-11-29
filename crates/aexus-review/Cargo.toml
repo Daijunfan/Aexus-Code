@@ -7,8 +7,10 @@ license.workspace = true
 
 [dependencies]
 aexus-contract.workspace = true
+aexus-doc.workspace = true
 imara-diff.workspace = true
 tokio.workspace = true
+chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
