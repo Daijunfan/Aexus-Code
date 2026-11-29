@@ -24,6 +24,7 @@ dependencies = [
 name = "aexus-app"
 version = "2.0.0-alpha.1"
 dependencies = [
+ "aexus-cli",
  "aexus-contract",
  "aexus-design",
  "aexus-doc",
@@ -36,6 +37,7 @@ dependencies = [
  "aexus-terminal",
  "aexus-ui",
  "anyhow",
+ "clap",
  "dirs 6.0.0",
  "gpui",
  "tokio",
@@ -48,17 +50,25 @@ name = "aexus-cli"
 version = "2.0.0-alpha.1"
 dependencies = [
  "aexus-contract",
+ "aexus-design",
+ "aexus-doc",
  "aexus-fs",
  "aexus-remote",
  "aexus-review",
  "aexus-session",
  "aexus-store",
+ "aexus-surface",
+ "aexus-terminal",
  "anyhow",
+ "chrono",
  "clap",
+ "dirs 6.0.0",
+ "serde",
  "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
@@ -229,9 +239,14 @@ dependencies = [
  "aexus-surface",
  "aexus-terminal",
  "anyhow",
+ "chrono",
+ "dirs 6.0.0",
  "gpui",
+ "serde",
+ "serde_json",
  "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
