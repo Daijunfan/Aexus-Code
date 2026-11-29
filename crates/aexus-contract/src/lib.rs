@@ -85,6 +85,21 @@ mod tests {
     }
 
     #[test]
+    fn resource_uri_roundtrip_utf8_ssh_without_mojibake() {
+        let remote = ResourceId::remote("kali-linux1", "/home/kali/Kali 团队");
+        let uri = remote.to_uri();
+        assert_eq!(uri, "aexus-ssh://kali-linux1/home/kali/Kali%20团队");
+        assert!(!uri.contains('å'));
+        assert_eq!(ResourceId::from_uri(&uri).unwrap(), remote);
+
+        // Also decode percent-encoded multi-byte UTF-8 sequences cleanly
+        let pct_uri = "aexus-ssh://kali-linux1/home/kali/Kali%20%E5%9B%A2%E9%98%9F";
+        let decoded = ResourceId::from_uri(pct_uri).unwrap();
+        assert_eq!(decoded, remote);
+        assert_eq!(decoded.to_uri(), "aexus-ssh://kali-linux1/home/kali/Kali%20团队");
+    }
+
+    #[test]
     fn resource_uri_rejects_invalid_inputs() {
         assert!(matches!(
             ResourceId::from_uri("https://example.com/file.rs"),

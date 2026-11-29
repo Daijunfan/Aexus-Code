@@ -73,6 +73,12 @@ impl SurfacePort for WelcomeSurface {
         Ok(())
     }
 
+    fn on_context_updated(&mut self, ctx: &SurfaceContext) {
+        self.workspace_root = ctx.workspace_root.clone();
+        self.active_host = ctx.active_host.to_string();
+        self.ipc_socket_path = ctx.ipc_socket_path.clone();
+    }
+
     fn on_unmount(&mut self) -> SurfaceResult<()> {
         self.mounted = false;
         self.revision = self.revision.saturating_add(1);
@@ -251,6 +257,11 @@ impl SurfacePort for ExternalSlotSurface {
         self.active_host = ctx.active_host.to_string();
         self.revision = self.revision.saturating_add(1);
         Ok(())
+    }
+
+    fn on_context_updated(&mut self, ctx: &SurfaceContext) {
+        self.ipc_socket_path = ctx.ipc_socket_path.clone();
+        self.active_host = ctx.active_host.to_string();
     }
 
     fn on_unmount(&mut self) -> SurfaceResult<()> {

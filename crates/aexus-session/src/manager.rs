@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use aexus_contract::{
@@ -84,13 +85,18 @@ impl SessionEventLog {
     }
 }
 
+struct ActiveTurn {
+    handle: TurnHandle,
+    interrupted: Arc<AtomicBool>,
+}
+
 struct ManagedSession {
     summary: SessionSummary,
     ui_attached: bool,
     ctx_tracker: SingleTurnContextTracker,
     event_log: SessionEventLog,
     markdown: IncrementalMarkdownProjector,
-    active_turn: Option<TurnHandle>,
+    active_turn: Option<ActiveTurn>,
     turn_done_notify: Arc<Notify>,
 }
 
@@ -453,12 +459,16 @@ impl SessionManager {
             }
         };
 
+        let interrupted = Arc::new(AtomicBool::new(false));
         let summary = {
             let mut guard = self.sessions.lock().await;
             let session = guard
                 .get_mut(session_id)
                 .ok_or_else(|| anyhow!("session removed: {session_id}"))?;
-            session.active_turn = Some(handle);
+            session.active_turn = Some(ActiveTurn {
+                handle,
+                interrupted: Arc::clone(&interrupted),
+            });
             session.summary.clone()
         };
 
@@ -468,6 +478,7 @@ impl SessionManager {
         let sid = session_id.clone();
         tokio::spawn(async move {
             let mut terminal_state = SessionState::Idle;
+            let mut done_emitted = false;
             while let Some(adapter_ev) = ev_rx.recv().await {
                 let mut guard = sessions.lock().await;
                 let Some(session) = guard.get_mut(&sid) else {
@@ -488,6 +499,7 @@ impl SessionManager {
                                 session.markdown.push_delta(text);
                             }
                             SessionEventKind::AssistantDone { .. } => {
+                                done_emitted = true;
                                 session.markdown.finalize();
                                 terminal_state = if session.ui_attached {
                                     SessionState::Idle
@@ -497,6 +509,14 @@ impl SessionManager {
                             }
                             SessionEventKind::Error { .. } => {
                                 session.markdown.finalize();
+                                if interrupted.load(Ordering::SeqCst) {
+                                    terminal_state = if session.ui_attached {
+                                        SessionState::Idle
+                                    } else {
+                                        SessionState::Detached
+                                    };
+                                    continue;
+                                }
                                 terminal_state = SessionState::Error;
                             }
                             SessionEventKind::UsageUpdate {
@@ -526,9 +546,31 @@ impl SessionManager {
 
             let mut guard = sessions.lock().await;
             if let Some(session) = guard.get_mut(&sid) {
-                session.active_turn = None;
+                let is_current_turn = session
+                    .active_turn
+                    .as_ref()
+                    .is_some_and(|a| Arc::ptr_eq(&a.interrupted, &interrupted));
+                if is_current_turn {
+                    session.active_turn = None;
+                }
                 session.markdown.finalize();
-                if session.summary.state == SessionState::Running {
+                if is_current_turn && interrupted.load(Ordering::SeqCst) {
+                    if !done_emitted {
+                        session.event_log.push(
+                            SessionEventKind::AssistantDone {
+                                text: String::new(),
+                                stop_reason: Some("interrupted".to_owned()),
+                            },
+                            None,
+                        );
+                    }
+                    terminal_state = if session.ui_attached {
+                        SessionState::Idle
+                    } else {
+                        SessionState::Detached
+                    };
+                }
+                if is_current_turn && session.summary.state == SessionState::Running {
                     session.summary.state = terminal_state;
                     session.event_log.push(
                         SessionEventKind::StateChanged {
@@ -562,9 +604,9 @@ impl SessionManager {
                 .get_mut(session_id)
                 .ok_or_else(|| anyhow!("session not found: {session_id}"))?;
 
-            if let Some(ref handle) = session.active_turn {
-                if handle.supports_native_steer {
-                    handle.steer(text.clone())?;
+            if let Some(ref active) = session.active_turn {
+                if active.handle.supports_native_steer {
+                    active.handle.steer(text.clone())?;
                     session.event_log.push(
                         SessionEventKind::UserMessage {
                             text: text.clone(),
@@ -575,7 +617,8 @@ impl SessionManager {
                     session.summary.updated_at_ms = Utc::now().timestamp_millis();
                     SteerAction::NativeDone(session.summary.clone())
                 } else {
-                    let _ = handle.interrupt();
+                    active.interrupted.store(true, Ordering::SeqCst);
+                    let _ = active.handle.interrupt();
                     SteerAction::FallbackWait(Arc::clone(&session.turn_done_notify))
                 }
             } else {
@@ -606,8 +649,9 @@ impl SessionManager {
         let session = guard
             .get_mut(session_id)
             .ok_or_else(|| anyhow!("session not found: {session_id}"))?;
-        if let Some(ref handle) = session.active_turn {
-            let _ = handle.interrupt();
+        if let Some(ref active) = session.active_turn {
+            active.interrupted.store(true, Ordering::SeqCst);
+            let _ = active.handle.interrupt();
         }
         session.summary.updated_at_ms = Utc::now().timestamp_millis();
         Ok(session.summary.clone())
@@ -619,8 +663,9 @@ impl SessionManager {
         let session = guard
             .get_mut(session_id)
             .ok_or_else(|| anyhow!("session not found: {session_id}"))?;
-        if let Some(handle) = session.active_turn.take() {
-            let _ = handle.kill();
+        if let Some(active) = session.active_turn.take() {
+            active.interrupted.store(true, Ordering::SeqCst);
+            let _ = active.handle.kill();
         }
         let next_state = if session.ui_attached {
             SessionState::Idle
@@ -642,8 +687,9 @@ impl SessionManager {
         let mut session = guard
             .remove(session_id)
             .ok_or_else(|| anyhow!("session not found: {session_id}"))?;
-        if let Some(handle) = session.active_turn.take() {
-            let _ = handle.kill();
+        if let Some(active) = session.active_turn.take() {
+            active.interrupted.store(true, Ordering::SeqCst);
+            let _ = active.handle.kill();
         }
         Ok(())
     }
@@ -653,7 +699,7 @@ impl SessionManager {
 mod tests {
     use std::future::Future;
     use std::pin::Pin;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
 
     use aexus_contract::ContextChipKind;
 
@@ -945,5 +991,88 @@ mod tests {
         // Native steer did NOT spawn a second turn!
         assert_eq!(pi_starts.load(Ordering::SeqCst), 1);
         assert_eq!(pi_steers.lock().await.clone(), vec!["native redirect".to_owned()]);
+    }
+
+    struct KilledProcessErrorRuntime;
+
+    impl EngineRuntime for KilledProcessErrorRuntime {
+        fn start_turn(
+            &self,
+            _req: TurnRequest,
+            event_tx: mpsc::UnboundedSender<AdapterEvent>,
+        ) -> Pin<Box<dyn Future<Output = Result<TurnHandle>> + Send + '_>> {
+            Box::pin(async move {
+                let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<TurnCommand>();
+                let handle = TurnHandle::new(false, cmd_tx);
+
+                tokio::spawn(async move {
+                    let _ = event_tx.send(AdapterEvent::Session(SessionEventKind::AssistantDelta {
+                        text: "Partial output...".to_owned(),
+                        is_thinking: false,
+                    }));
+
+                    if let Some(TurnCommand::Interrupt | TurnCommand::Kill) = cmd_rx.recv().await {
+                        // Simulate real CLI subprocess exiting with signal/non-zero error on interrupt
+                        let _ = event_tx.send(AdapterEvent::Session(SessionEventKind::Error {
+                            message: "process exited with signal 15 (SIGTERM)".to_owned(),
+                        }));
+                    }
+                });
+
+                Ok(handle)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupt_on_killed_process_error_ends_idle_with_zero_error_events() {
+        let runtime = Arc::new(KilledProcessErrorRuntime);
+        let mgr = SessionManager::with_runtime(runtime, Arc::new(EngineProbeCache::new()));
+        let sess = mgr
+            .create(CreateSessionParams {
+                engine: EngineKind::Claude,
+                model: Some("deepseek-flash".to_owned()),
+                effort: Some(ThinkingEffort::Low),
+                host: HostId::local(),
+                cwd: "/tmp".to_owned(),
+                title: Some("Interrupt Test".to_owned()),
+            })
+            .await;
+
+        mgr.send(&sess.id, "Write a long essay".to_owned(), vec![])
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        mgr.interrupt(&sess.id).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let final_sess = mgr.get(&sess.id).await.unwrap();
+        assert_eq!(
+            final_sess.state,
+            SessionState::Idle,
+            "interrupted session must transition cleanly to Idle, not Error"
+        );
+
+        let events = mgr.history(&sess.id, None, None).await.unwrap();
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(&e.kind, SessionEventKind::Error { .. })),
+            "interrupted turn must emit zero SessionEventKind::Error events, got: {events:?}"
+        );
+        assert!(
+            events.iter().any(|e| matches!(
+                &e.kind,
+                SessionEventKind::AssistantDone { stop_reason: Some(r), .. } if r == "interrupted"
+            )),
+            "interrupted turn should emit AssistantDone with stop_reason=\"interrupted\""
+        );
+        assert!(matches!(
+            events.last().map(|e| &e.kind),
+            Some(SessionEventKind::StateChanged {
+                state: SessionState::Idle
+            })
+        ));
     }
 }

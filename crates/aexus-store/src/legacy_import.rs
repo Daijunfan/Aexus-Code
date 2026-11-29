@@ -362,9 +362,18 @@ fn parse_project_entry(
             let ws_name = name
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| basename_for_path(&resource.path));
-            let ws_id = id
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| resource.to_uri());
+            let canonical_uri = resource.to_uri();
+            let ws_id = match id.filter(|s| !s.trim().is_empty()) {
+                Some(raw_id) => {
+                    let trimmed_id = raw_id.trim();
+                    if ResourceId::from_uri(trimmed_id).ok().as_ref() == Some(&resource) {
+                        canonical_uri
+                    } else {
+                        trimmed_id.to_owned()
+                    }
+                }
+                None => canonical_uri,
+            };
 
             Some(WorkspaceRecord {
                 id: WorkspaceId::new(ws_id),

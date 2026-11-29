@@ -114,6 +114,10 @@ pub trait SurfacePort: Send {
     /// Called by [`crate::SurfaceHost`] when the surface is mounted into the central viewport.
     fn on_mount(&mut self, ctx: &SurfaceContext) -> SurfaceResult<()>;
 
+    /// Called by [`crate::SurfaceHost`] when the host environment context changes
+    /// (e.g., active IPC socket path updated via `--socket`).
+    fn on_context_updated(&mut self, _ctx: &SurfaceContext) {}
+
     /// Called by [`crate::SurfaceHost`] when the surface is unmounted or unregistered.
     fn on_unmount(&mut self) -> SurfaceResult<()>;
 

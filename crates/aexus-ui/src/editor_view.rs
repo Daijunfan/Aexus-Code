@@ -99,10 +99,11 @@ impl EditorView {
         let Some(buf_lock) = self.ctx.docs.get(&doc_id) else {
             return;
         };
-        let (caret_line, total_lines) = {
-            let buf = buf_lock.read().unwrap();
+        let Some((caret_line, total_lines)) = buf_lock.read().ok().map(|buf| {
             let (line, _) = buf.byte_to_line_col(self.ime.caret_byte());
             (line, buf.len_lines())
+        }) else {
+            return;
         };
         let visible = self
             .metrics
@@ -201,11 +202,10 @@ impl EditorView {
                     return;
                 }
                 "c" => {
-                    if !self.ime.selected_bytes.is_empty() {
-                        let text = buf_lock
-                            .read()
-                            .unwrap()
-                            .slice_bytes(self.ime.selected_bytes.clone());
+                    if !self.ime.selected_bytes.is_empty()
+                        && let Ok(buf) = buf_lock.read()
+                    {
+                        let text = buf.slice_bytes(self.ime.selected_bytes.clone());
                         cx.write_to_clipboard(ClipboardItem::new_string(text));
                     }
                     return;
@@ -220,10 +220,12 @@ impl EditorView {
                     return;
                 }
                 "a" => {
-                    let len = buf_lock.read().unwrap().len_bytes();
-                    self.ime.selected_bytes = 0..len;
-                    self.ime.selection_reversed = false;
-                    cx.notify();
+                    if let Ok(buf) = buf_lock.read() {
+                        let len = buf.len_bytes();
+                        self.ime.selected_bytes = 0..len;
+                        self.ime.selection_reversed = false;
+                        cx.notify();
+                    }
                     return;
                 }
                 _ => return,
@@ -252,7 +254,9 @@ impl EditorView {
                     if caret == 0 {
                         return;
                     }
-                    let buf = buf_lock.read().unwrap();
+                    let Some(buf) = buf_lock.read().ok() else {
+                        return;
+                    };
                     let ch_idx = buf.rope().byte_to_char(caret);
                     let prev_byte = buf.rope().char_to_byte(ch_idx.saturating_sub(1));
                     prev_byte..caret
@@ -263,7 +267,9 @@ impl EditorView {
                 let range = if !self.ime.selected_bytes.is_empty() {
                     self.ime.selected_bytes.clone()
                 } else {
-                    let buf = buf_lock.read().unwrap();
+                    let Some(buf) = buf_lock.read().ok() else {
+                        return;
+                    };
                     let caret = self.ime.caret_byte();
                     if caret >= buf.len_bytes() {
                         return;
@@ -277,7 +283,9 @@ impl EditorView {
                 self.apply_edit_bytes(range, "", cx);
             }
             "left" => {
-                let buf = buf_lock.read().unwrap();
+                let Some(buf) = buf_lock.read().ok() else {
+                    return;
+                };
                 let caret = self.ime.caret_byte();
                 let ch_idx = buf.rope().byte_to_char(caret);
                 let prev = buf.rope().char_to_byte(ch_idx.saturating_sub(1));
@@ -286,7 +294,9 @@ impl EditorView {
                 cx.notify();
             }
             "right" => {
-                let buf = buf_lock.read().unwrap();
+                let Some(buf) = buf_lock.read().ok() else {
+                    return;
+                };
                 let caret = self.ime.caret_byte();
                 let ch_idx = buf.rope().byte_to_char(caret);
                 let next = buf
@@ -297,7 +307,9 @@ impl EditorView {
                 cx.notify();
             }
             "up" => {
-                let buf = buf_lock.read().unwrap();
+                let Some(buf) = buf_lock.read().ok() else {
+                    return;
+                };
                 let (line, col) = buf.byte_to_line_col(self.ime.caret_byte());
                 let target_line = line.saturating_sub(1);
                 let target_byte = buf.line_col_to_byte(target_line, col);
@@ -306,7 +318,9 @@ impl EditorView {
                 cx.notify();
             }
             "down" => {
-                let buf = buf_lock.read().unwrap();
+                let Some(buf) = buf_lock.read().ok() else {
+                    return;
+                };
                 let (line, col) = buf.byte_to_line_col(self.ime.caret_byte());
                 let target_line = (line + 1).min(buf.len_lines().saturating_sub(1));
                 let target_byte = buf.line_col_to_byte(target_line, col);
@@ -315,14 +329,18 @@ impl EditorView {
                 cx.notify();
             }
             "home" => {
-                let buf = buf_lock.read().unwrap();
+                let Some(buf) = buf_lock.read().ok() else {
+                    return;
+                };
                 let (line, _) = buf.byte_to_line_col(self.ime.caret_byte());
                 let target = buf.line_col_to_byte(line, 0);
                 self.ime.set_caret(target);
                 cx.notify();
             }
             "end" => {
-                let buf = buf_lock.read().unwrap();
+                let Some(buf) = buf_lock.read().ok() else {
+                    return;
+                };
                 let (line, _) = buf.byte_to_line_col(self.ime.caret_byte());
                 let target = buf.line_col_to_byte(line, usize::MAX);
                 self.ime.set_caret(target);
@@ -355,9 +373,12 @@ impl EditorView {
         let text_x = (rel_x - GUTTER_WIDTH_PX - TEXT_LEFT_PAD_PX).max(0.0);
         let col = (text_x / CHAR_CELL_ESTIMATE_PX).round() as usize;
 
-        let target_byte = {
-            let buf = buf_lock.read().unwrap();
-            buf.line_col_to_byte(line, col)
+        let Some(target_byte) = buf_lock
+            .read()
+            .ok()
+            .map(|buf| buf.line_col_to_byte(line, col))
+        else {
+            return;
         };
         self.ime.marked_bytes = None;
         self.ime.set_caret(target_byte);
@@ -376,7 +397,9 @@ impl EditorView {
         let Some(buf_lock) = self.ctx.docs.get(&doc_id) else {
             return;
         };
-        let total_lines = buf_lock.read().unwrap().len_lines();
+        let Some(total_lines) = buf_lock.read().ok().map(|buf| buf.len_lines()) else {
+            return;
+        };
         let delta_px: f32 = ev
             .delta
             .pixel_delta(px(EDITOR_LINE_HEIGHT_PX))
@@ -460,10 +483,11 @@ impl EntityInputHandler for EditorView {
         let Some(buf_lock) = self.ctx.docs.get(&doc_id) else {
             return;
         };
-        let replace_bytes = {
-            let buf = buf_lock.read().unwrap();
+        let Some(replace_bytes) = buf_lock.read().ok().map(|buf| {
             self.ime.clamp_to_buffer(&buf);
             self.ime.resolve_replace_byte_range(&buf, range_utf16)
+        }) else {
+            return;
         };
         self.apply_edit_bytes(replace_bytes, text, cx);
     }
@@ -482,10 +506,11 @@ impl EntityInputHandler for EditorView {
         let Some(buf_lock) = self.ctx.docs.get(&doc_id) else {
             return;
         };
-        let replace_bytes = {
-            let buf = buf_lock.read().unwrap();
+        let Some(replace_bytes) = buf_lock.read().ok().map(|buf| {
             self.ime.clamp_to_buffer(&buf);
             self.ime.resolve_replace_byte_range(&buf, range_utf16)
+        }) else {
+            return;
         };
 
         if self
@@ -786,8 +811,7 @@ impl Render for EditorView {
         // Prepare canvas snapshot for active document
         let (body, status_text) = if let Some(doc_id) = active_doc_id
             && let Some(buf_lock) = self.ctx.docs.get(&doc_id)
-        {
-            let (
+            && let Some((
                 visible_lines_data,
                 total_lines,
                 caret_line,
@@ -797,8 +821,7 @@ impl Render for EditorView {
                 lang_label,
                 marked_bytes,
                 selected_bytes,
-            ) = {
-                let buf = buf_lock.read().unwrap();
+            )) = buf_lock.read().ok().map(|buf| {
                 let total = buf.len_lines().max(1);
                 let start_line = self.top_line.min(total.saturating_sub(1));
                 let end_line = (start_line + 80).min(total);
@@ -825,7 +848,8 @@ impl Render for EditorView {
                     self.ime.marked_bytes.clone(),
                     self.ime.selected_bytes.clone(),
                 )
-            };
+            })
+        {
 
             let focus_handle = self.focus_handle.clone();
             let view_entity = cx.entity();

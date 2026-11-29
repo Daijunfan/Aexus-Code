@@ -70,9 +70,22 @@ impl SurfaceHost {
         let _ = self.register(Box::new(ExternalSlotSurface::new()));
     }
 
-    /// Updates the host context used on subsequent `mount` calls.
+    /// Updates the host context used on subsequent `mount` calls and propagates the updated
+    /// environment to all registered surfaces.
     pub fn set_context(&mut self, context: SurfaceContext) {
         self.context = context;
+        for entry in self.entries.values_mut() {
+            entry.port.on_context_updated(&self.context);
+        }
+    }
+
+    /// Updates the active IPC socket path in the host context and propagates it live to
+    /// all registered surfaces (mounted or unmounted).
+    pub fn set_ipc_socket_path(&mut self, socket_path: impl Into<String>) {
+        self.context.ipc_socket_path = socket_path.into();
+        for entry in self.entries.values_mut() {
+            entry.port.on_context_updated(&self.context);
+        }
     }
 
     /// Returns the base host context.
@@ -81,7 +94,8 @@ impl SurfaceHost {
     }
 
     /// Registers a new surface port. Fails if a surface with the same ID is already registered.
-    pub fn register(&mut self, surface: Box<dyn SurfacePort>) -> SurfaceResult<SurfaceDescriptor> {
+    pub fn register(&mut self, mut surface: Box<dyn SurfacePort>) -> SurfaceResult<SurfaceDescriptor> {
+        surface.on_context_updated(&self.context);
         let mut descriptor = surface.descriptor();
         let id = descriptor.id.clone();
         if self.entries.contains_key(&id) {

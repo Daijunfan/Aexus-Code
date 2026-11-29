@@ -80,6 +80,17 @@ impl AexusRuntime {
         Self::boot_with_store(store, handle)
     }
 
+    /// Boots the default runtime configured with an explicit active IPC socket path so
+    /// status snapshots and surface metadata immediately reflect the live endpoint.
+    pub fn boot_with_socket(
+        socket_path: impl Into<String>,
+        handle: tokio::runtime::Handle,
+    ) -> anyhow::Result<Self> {
+        let runtime = Self::boot_default(handle)?;
+        runtime.set_ipc_socket_path(socket_path);
+        Ok(runtime)
+    }
+
     /// Boots the runtime using a caller-provided `AexusStore`.
     ///
     /// For file-backed stores, runs idempotent legacy import (non-fatal) and merges `~/.ssh/config`.
@@ -225,9 +236,18 @@ impl AexusRuntime {
     }
 
     pub fn set_socket_path(&self, path: impl Into<String>) {
+        let path_str = path.into();
         if let Ok(mut guard) = self.socket_path.write() {
-            *guard = path.into();
+            *guard = path_str.clone();
         }
+        if let Ok(mut surfaces) = self.surfaces.lock() {
+            surfaces.set_ipc_socket_path(path_str);
+        }
+    }
+
+    /// Updates the active IPC socket path on both the runtime and the [`SurfaceHost`].
+    pub fn set_ipc_socket_path(&self, path: impl Into<String>) {
+        self.set_socket_path(path);
     }
 
     pub fn socket_path(&self) -> String {

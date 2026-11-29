@@ -98,8 +98,10 @@ fn main() -> Result<()> {
         .context("failed to build Tokio multi-thread runtime")?;
     let tokio_handle = tokio_rt.handle().clone();
 
+    let socket_path = args.socket.unwrap_or_else(default_ipc_socket_path);
+
     let runtime = Arc::new(
-        AexusRuntime::boot_default(tokio_handle.clone())
+        AexusRuntime::boot_with_socket(socket_path.clone(), tokio_handle.clone())
             .context("failed to boot AexusRuntime")?,
     );
 
@@ -114,7 +116,6 @@ fn main() -> Result<()> {
         }
     }
 
-    let socket_path = args.socket.unwrap_or_else(default_ipc_socket_path);
     let ipc_handle = tokio_rt
         .block_on(IpcServer::bind_and_serve(
             socket_path.clone(),

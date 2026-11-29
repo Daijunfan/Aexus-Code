@@ -250,4 +250,36 @@ mod tests {
             }
         );
     }
+
+    #[test]
+    fn custom_ipc_socket_path_propagates_to_external_slot_snapshot() {
+        let slot_id = SurfaceId::new(SURFACE_EXTERNAL_SLOT_ID);
+
+        // 1. Custom socket path in initial context is reflected even before mount.
+        let ctx = SurfaceContext::new(Some("/tmp/ws".to_owned()), HostId::local())
+            .with_ipc_socket_path("/tmp/custom-initial.sock");
+        let mut host = SurfaceHost::with_builtins_and_context(ctx);
+        let pre_mount = host.snapshot(&slot_id).expect("external slot exists");
+        assert_eq!(
+            pre_mount.metadata["ipc_socket_path"],
+            json!("/tmp/custom-initial.sock")
+        );
+
+        // 2. Updating socket path live via `set_ipc_socket_path` updates snapshot metadata
+        //    both when mounted and unmounted.
+        host.mount(&slot_id).expect("mount external slot");
+        host.set_ipc_socket_path("/tmp/aexus-e2e-live.sock");
+        let live_snap = host.snapshot(&slot_id).expect("external slot snapshot");
+        assert_eq!(
+            live_snap.metadata["ipc_socket_path"],
+            json!("/tmp/aexus-e2e-live.sock")
+        );
+        let check_res = host
+            .dispatch_action(&slot_id, "check_port", Value::Null)
+            .expect("check_port");
+        assert_eq!(
+            check_res["ipc_socket_path"],
+            json!("/tmp/aexus-e2e-live.sock")
+        );
+    }
 }

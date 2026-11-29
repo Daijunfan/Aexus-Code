@@ -1,4 +1,5 @@
-use std::path::Path;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use aexus_contract::{
@@ -257,11 +258,18 @@ pub enum EditorCommand {
     Close { doc_id: String },
     /// Read file content from open buffer or disk/remote.
     Read { target: String },
-    /// Replace buffer content for a file/resource.
+    /// Replace buffer content for a file/resource (`--content`, `--file`, or `--stdin`).
     Write {
         target: String,
-        #[arg(long)]
-        content: String,
+        /// Inline UTF-8 content string.
+        #[arg(long, conflicts_with_all = ["file", "stdin"])]
+        content: Option<String>,
+        /// Path to a local file whose UTF-8 contents will be written (avoids ARG_MAX).
+        #[arg(long, conflicts_with_all = ["content", "stdin"])]
+        file: Option<PathBuf>,
+        /// Read replacement UTF-8 content from standard input (avoids ARG_MAX).
+        #[arg(long, conflicts_with_all = ["content", "file"])]
+        stdin: bool,
     },
     /// Save an open document (or active document if omitted).
     Save {
@@ -772,9 +780,18 @@ pub fn build_ipc_command(cmd: &TopCommand) -> Result<IpcCommand> {
             EditorCommand::Read { target } => Ok(IpcCommand::EditorRead {
                 resource: parse_resource(target, None)?,
             }),
-            EditorCommand::Write { target, content } => Ok(IpcCommand::EditorWrite {
+            EditorCommand::Write {
+                target,
+                content,
+                file,
+                stdin,
+            } => Ok(IpcCommand::EditorWrite {
                 resource: parse_resource(target, None)?,
-                content: content.clone(),
+                content: resolve_editor_write_content(
+                    content.as_deref(),
+                    file.as_deref(),
+                    *stdin,
+                )?,
             }),
             EditorCommand::Save { doc_id, force: _ } => Ok(IpcCommand::EditorSave {
                 document_id: doc_id.clone().map(DocumentId::new),
@@ -1133,12 +1150,26 @@ pub fn build_ipc_command(cmd: &TopCommand) -> Result<IpcCommand> {
 
 /// Top-level CLI runner: tries live IPC socket first unless `--standalone`, otherwise boots
 /// a local headless [`AexusRuntime`] and executes directly.
+///
+/// When `--socket <path>` is explicitly supplied without `--standalone`, fails fast with an
+/// error if the target socket is not listening rather than silently falling back to standalone.
 pub async fn run_cli(cli: Cli) -> Result<()> {
+    let explicit_socket = cli.socket.is_some();
     let socket_path = cli
         .socket
         .clone()
         .unwrap_or_else(default_ipc_socket_path);
-    let use_ipc = !cli.standalone && IpcClient::is_alive(&socket_path).await;
+    let use_ipc = if cli.standalone {
+        false
+    } else if IpcClient::is_alive(&socket_path).await {
+        true
+    } else if explicit_socket {
+        bail!(
+            "IPC socket '{socket_path}' is not listening (pass --standalone to run headless)"
+        );
+    } else {
+        false
+    };
 
     // Special case: `session stream`
     if let TopCommand::Session {
@@ -1285,6 +1316,29 @@ pub fn parse_excerpt_slice(spec: &str) -> Result<ExcerptSliceRequest> {
         .with_context(|| format!("invalid end line '{end_str}' in '{spec}'"))?;
     let resource = parse_resource(file_part, None)?;
     Ok(ExcerptSliceRequest::new(resource, start_line, end_line))
+}
+
+fn resolve_editor_write_content(
+    content: Option<&str>,
+    file: Option<&Path>,
+    stdin: bool,
+) -> Result<String> {
+    match (content, file, stdin) {
+        (Some(text), None, false) => Ok(text.to_owned()),
+        (None, Some(path), false) => std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read content file '{}'", path.display())),
+        (None, None, true) => {
+            let mut buf = String::new();
+            std::io::stdin()
+                .read_to_string(&mut buf)
+                .context("failed to read content from stdin")?;
+            Ok(buf)
+        }
+        (None, None, false) => {
+            bail!("editor write requires one of --content <STR>, --file <PATH>, or --stdin")
+        }
+        _ => bail!("editor write accepts only one of --content, --file, or --stdin"),
+    }
 }
 
 fn current_dir_resource() -> ResourceId {

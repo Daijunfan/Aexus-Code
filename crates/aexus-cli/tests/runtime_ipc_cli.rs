@@ -1,11 +1,13 @@
 use std::fs;
+use std::io::Write as _;
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use aexus_cli::cli::{Cli, build_ipc_command, execute_cli_with_runtime};
+use aexus_cli::cli::{Cli, EditorCommand, TopCommand, build_ipc_command, execute_cli_with_runtime, run_cli};
 use aexus_cli::{AexusRuntime, IpcClient, IpcServer, RuntimeUiEvent};
-use aexus_surface::SURFACE_WELCOME_ID;
+use aexus_surface::{SURFACE_EXTERNAL_SLOT_ID, SURFACE_WELCOME_ID};
 use aexus_contract::{
     AppLayoutState, CenterViewKind, ContextChip, ContextChipKind, DocumentId, EngineKind,
     ExcerptSliceRequest, HostId, HostSource, HostSpec, HunkId, IpcCommand, LayoutPreset, OsKind,
@@ -715,4 +717,215 @@ async fn cli_parses_all_8_families_and_executes_headless() {
             .unwrap_or_else(|e| panic!("failed to execute {argv:?}: {e}"));
         assert!(!res.is_null(), "expected non-null result for {argv:?}");
     }
+}
+
+#[tokio::test]
+async fn explicit_missing_socket_fails_fast_without_standalone_fallback() {
+    let missing_sock = "/tmp/definitely-missing-aexus.sock";
+    let _ = fs::remove_file(missing_sock);
+
+    // 1. Direct `run_cli` call returns an error with actionable message.
+    let cli = Cli::try_parse_from(["aexus-code", "--socket", missing_sock, "app", "ping"])
+        .expect("parse CLI args");
+    let err = run_cli(cli)
+        .await
+        .expect_err("explicit missing --socket must fail fast");
+    let msg = err.to_string();
+    assert!(
+        msg.contains(missing_sock) && msg.contains("--standalone"),
+        "unexpected error message: {msg}"
+    );
+
+    // 2. Binary invocation exits non-zero (plain mode).
+    let bin = env!("CARGO_BIN_EXE_aexus-code");
+    let out_plain = Command::new(bin)
+        .args(["--socket", missing_sock, "app", "ping"])
+        .output()
+        .expect("spawn aexus-code binary");
+    assert!(
+        !out_plain.status.success(),
+        "expected non-zero exit for missing explicit socket"
+    );
+    let stderr_plain = String::from_utf8_lossy(&out_plain.stderr);
+    assert!(
+        stderr_plain.contains(missing_sock) && stderr_plain.contains("--standalone"),
+        "unexpected plain stderr: {stderr_plain}"
+    );
+
+    // 3. Binary invocation with `--json` exits non-zero and emits structured JSON error.
+    let out_json = Command::new(bin)
+        .args(["--socket", missing_sock, "--json", "app", "ping"])
+        .output()
+        .expect("spawn aexus-code binary with --json");
+    assert!(
+        !out_json.status.success(),
+        "expected non-zero exit for missing explicit socket with --json"
+    );
+    let stderr_json = String::from_utf8_lossy(&out_json.stderr);
+    let parsed: Value = serde_json::from_str(stderr_json.trim())
+        .unwrap_or_else(|e| panic!("expected valid JSON error on stderr, got '{stderr_json}': {e}"));
+    assert_eq!(parsed["ok"], json!(false));
+    assert!(
+        parsed["error"]
+            .as_str()
+            .is_some_and(|e| e.contains(missing_sock) && e.contains("--standalone")),
+        "unexpected JSON error payload: {parsed}"
+    );
+}
+
+#[tokio::test]
+async fn editor_write_supports_file_and_stdin_and_rejects_invalid_combinations() {
+    let temp_dir = make_temp_dir("editor-write");
+    let target_file = temp_dir.join("target.rs");
+    let source_file = temp_dir.join("source.rs");
+    fs::write(&target_file, "fn old() {}\n").unwrap();
+    let payload_from_file = "fn from_file() {\n    println!(\"large payload ok\");\n}\n";
+    fs::write(&source_file, payload_from_file).unwrap();
+
+    // 1. Parse check for `--file` and `--stdin`.
+    let parsed_file = Cli::try_parse_from([
+        "aexus-code",
+        "editor",
+        "write",
+        target_file.to_str().unwrap(),
+        "--file",
+        source_file.to_str().unwrap(),
+    ])
+    .expect("parse editor write --file");
+    assert!(matches!(
+        parsed_file.command,
+        TopCommand::Editor {
+            command: EditorCommand::Write {
+                content: None,
+                file: Some(_),
+                stdin: false,
+                ..
+            }
+        }
+    ));
+
+    let parsed_stdin = Cli::try_parse_from([
+        "aexus-code",
+        "editor",
+        "write",
+        target_file.to_str().unwrap(),
+        "--stdin",
+    ])
+    .expect("parse editor write --stdin");
+    assert!(matches!(
+        parsed_stdin.command,
+        TopCommand::Editor {
+            command: EditorCommand::Write {
+                content: None,
+                file: None,
+                stdin: true,
+                ..
+            }
+        }
+    ));
+
+    // Conflicting flags are rejected by clap.
+    assert!(
+        Cli::try_parse_from([
+            "aexus-code",
+            "editor",
+            "write",
+            target_file.to_str().unwrap(),
+            "--content",
+            "abc",
+            "--stdin",
+        ])
+        .is_err()
+    );
+
+    // Missing all content flags fails in `build_ipc_command`.
+    let missing_source = Cli::try_parse_from([
+        "aexus-code",
+        "editor",
+        "write",
+        target_file.to_str().unwrap(),
+    ])
+    .expect("parse without content flags");
+    assert!(build_ipc_command(&missing_source.command).is_err());
+
+    // 2. End-to-end execution of `--file` against in-memory runtime.
+    let runtime = Arc::new(
+        AexusRuntime::boot_in_memory(tokio::runtime::Handle::current())
+            .expect("boot in-memory runtime"),
+    );
+    execute_cli_with_runtime(&parsed_file, &runtime)
+        .await
+        .expect("execute editor write --file");
+    let read_after_file = runtime
+        .execute(IpcCommand::EditorRead {
+            resource: ResourceId::local(target_file.to_string_lossy().into_owned()),
+        })
+        .await
+        .expect("read after --file");
+    assert_eq!(read_after_file["content"], json!(payload_from_file));
+
+    // 3. End-to-end execution of `--stdin` via `aexus-code` binary over live IPC socket.
+    let sock = make_short_socket_path("stdin-write");
+    let server = IpcServer::bind_and_serve(sock.clone(), Arc::clone(&runtime))
+        .await
+        .expect("bind IPC server");
+
+    let payload_from_stdin = "fn from_stdin() {\n    println!(\"piped content\");\n}\n";
+    let bin = env!("CARGO_BIN_EXE_aexus-code").to_owned();
+    let sock_for_child = sock.clone();
+    let target_for_child = target_file.to_string_lossy().into_owned();
+    let stdin_bytes = payload_from_stdin.as_bytes().to_vec();
+    let output = tokio::task::spawn_blocking(move || {
+        let mut child = Command::new(bin)
+            .args([
+                "--socket",
+                &sock_for_child,
+                "--json",
+                "editor",
+                "write",
+                &target_for_child,
+                "--stdin",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn aexus-code editor write --stdin");
+        child
+            .stdin
+            .take()
+            .expect("stdin pipe")
+            .write_all(&stdin_bytes)
+            .expect("write stdin payload");
+        child.wait_with_output().expect("wait for child")
+    })
+    .await
+    .expect("join blocking child task");
+    assert!(
+        output.status.success(),
+        "editor write --stdin failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let read_after_stdin = send_ok(
+        &sock,
+        IpcCommand::EditorRead {
+            resource: ResourceId::local(target_file.to_string_lossy().into_owned()),
+        },
+    )
+    .await;
+    assert_eq!(read_after_stdin["content"], json!(payload_from_stdin));
+
+    // 4. Bonus verification for Bug #4: live IPC socket path propagates to `surface.external-slot`.
+    let slot_snap = send_ok(
+        &sock,
+        IpcCommand::SurfaceSnapshot {
+            surface_id: SurfaceId::new(SURFACE_EXTERNAL_SLOT_ID),
+        },
+    )
+    .await;
+    assert_eq!(slot_snap["metadata"]["ipc_socket_path"], json!(sock));
+
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(&temp_dir);
 }

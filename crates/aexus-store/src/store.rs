@@ -109,6 +109,7 @@ impl AexusStore {
                 let mut writer_conn = Connection::open_with_flags(&path, flags)?;
                 configure_writer_connection(&writer_conn, true)?;
                 migrate(&mut writer_conn)?;
+                repair_mojibake_workspace_ids(&mut writer_conn)?;
 
                 let read_pool = ReadPool::open(&path, config.read_pool_size)?;
                 let writer = StoreWriter::spawn(writer_conn)?;
@@ -125,6 +126,7 @@ impl AexusStore {
                 let mut writer_conn = Connection::open_in_memory()?;
                 configure_writer_connection(&writer_conn, false)?;
                 migrate(&mut writer_conn)?;
+                repair_mojibake_workspace_ids(&mut writer_conn)?;
                 let writer = StoreWriter::spawn(writer_conn)?;
                 Ok(Self {
                     inner: Arc::new(StoreInner {
@@ -1050,4 +1052,64 @@ fn decode_review_note(raw: RawReviewNoteTuple) -> StoreResult<ReviewNote> {
         body,
         created_at,
     })
+}
+
+/// Idempotently repairs persisted workspace rows whose URI-based `id` suffered UTF-8 → Latin-1
+/// mojibake (or non-canonical percent-encoding) relative to `ResourceId::new(host, path).to_uri()`.
+fn repair_mojibake_workspace_ids(conn: &mut Connection) -> StoreResult<()> {
+    let candidates: Vec<(String, String, String)> = {
+        let mut stmt = conn.prepare("SELECT id, host, path FROM workspaces")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        out
+    };
+
+    let mut repairs: Vec<(String, String)> = Vec::new();
+    for (id, host, path) in candidates {
+        if !id.starts_with("aexus-ssh://") && !id.starts_with("file://") {
+            continue;
+        }
+        let resource = ResourceId::new(HostId::new(&host), &path);
+        let canonical = resource.to_uri();
+        if id == canonical {
+            continue;
+        }
+        let latin1_mojibake: String = canonical.bytes().map(|b| b as char).collect();
+        let is_same_uri = ResourceId::from_uri(&id).ok().as_ref() == Some(&resource);
+        let has_latin1_mojibake = id == latin1_mojibake
+            || (id.chars().any(|c| ('\u{0080}'..='\u{00ff}').contains(&c))
+                && !canonical.chars().any(|c| ('\u{0080}'..='\u{00ff}').contains(&c)));
+        if is_same_uri || has_latin1_mojibake {
+            repairs.push((id, canonical));
+        }
+    }
+
+    if repairs.is_empty() {
+        return Ok(());
+    }
+
+    let tx = conn.transaction()?;
+    for (old_id, new_id) in repairs {
+        let target_exists: bool = tx
+            .query_row(
+                "SELECT 1 FROM workspaces WHERE id = ?1",
+                params![&new_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if target_exists {
+            tx.execute("DELETE FROM workspaces WHERE id = ?1", params![&old_id])?;
+        } else {
+            tx.execute(
+                "UPDATE workspaces SET id = ?1 WHERE id = ?2",
+                params![&new_id, &old_id],
+            )?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
 }

@@ -285,14 +285,15 @@ fn normalize_windows_drive_prefix(path: String) -> String {
 
 fn percent_encode_path(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
-    for byte in input.bytes() {
-        match byte {
-            b'%' | b' ' | b'#' | b'?' => {
+    for ch in input.chars() {
+        match ch {
+            '%' | ' ' | '#' | '?' => {
+                let byte = ch as u8;
                 out.push('%');
                 out.push(hex_digit(byte >> 4));
                 out.push(hex_digit(byte & 0x0f));
             }
-            _ => out.push(byte as char),
+            _ => out.push(ch),
         }
     }
     out
@@ -324,7 +325,10 @@ fn percent_decode(input: &str) -> Option<String> {
             i += 1;
         }
     }
-    String::from_utf8(out).ok()
+    Some(
+        String::from_utf8(out)
+            .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned()),
+    )
 }
 
 fn from_hex(b: u8) -> Option<u8> {
