@@ -38,6 +38,10 @@ export interface IAdeEngineeringGraphActionsHost {
  * `IAdeControlCenterService` (`state.db`), plus position Undo/Redo via `EngineeringHistoryStore`.
  */
 export class AdeEngineeringGraphActions {
+	private localLayoutCommitToken = 0;
+	private pendingLocalLayoutCommitCount = 0;
+	private lastLocalLayoutCommitAt = 0;
+
 	constructor(
 		private readonly controlCenter: IAdeControlCenterService | undefined,
 		private readonly missionService: IAdeMissionService | undefined,
@@ -45,6 +49,23 @@ export class AdeEngineeringGraphActions {
 		private readonly historyStore: EngineeringHistoryStore,
 		private readonly host: IAdeEngineeringGraphActionsHost,
 	) { }
+
+	getLocalLayoutCommitToken(): number {
+		return this.localLayoutCommitToken;
+	}
+
+	hasPendingLocalLayoutCommit(): boolean {
+		return this.pendingLocalLayoutCommitCount > 0;
+	}
+
+	/**
+	 * Returns true when an incoming snapshot event is a redundant echo of our own
+	 * optimistic drag position commit (`localLayoutCommitToken`), allowing the pane
+	 * to skip a full graph re-sync flicker.
+	 */
+	shouldSuppressPositionEcho(windowMs = 1200): boolean {
+		return this.pendingLocalLayoutCommitCount > 0 || (Date.now() - this.lastLocalLayoutCommitAt) < windowMs;
+	}
 
 	private requireControlCenter(): IAdeControlCenterService {
 		if (!this.controlCenter) {
@@ -121,8 +142,19 @@ export class AdeEngineeringGraphActions {
 		if (Object.keys(patch).length === 0) {
 			return;
 		}
-		await this.controlCenter.uiUpdateCanvasLayout(projectId, { nodePositions: patch });
-		await this.host.onRefreshSnapshot(true);
+		this.localLayoutCommitToken++;
+		this.pendingLocalLayoutCommitCount++;
+		this.lastLocalLayoutCommitAt = Date.now();
+		try {
+			await this.controlCenter.uiUpdateCanvasLayout(projectId, { nodePositions: patch });
+			this.lastLocalLayoutCommitAt = Date.now();
+		} catch (err) {
+			this.lastLocalLayoutCommitAt = 0;
+			await this.host.onRefreshSnapshot(true);
+			throw err;
+		} finally {
+			this.pendingLocalLayoutCommitCount = Math.max(0, this.pendingLocalLayoutCommitCount - 1);
+		}
 	}
 
 	async undoPositions(): Promise<boolean> {

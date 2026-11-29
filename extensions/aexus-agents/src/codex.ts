@@ -18,11 +18,13 @@ import {
 	normalizeRemoteCwdForCompare,
 	posixQuote,
 	psSingleQuote,
+	readRemoteFileCached,
 	readRemoteTextFile,
 	resolveRemoteRealpath,
 	stageLocalFileToRemote,
 	terminateRemotePersistentSessionsByPrefix,
 } from './cloudTransport';
+import { readCodexModelsCache, sortThinkingLevels } from './capabilities';
 import { hasAdeEmployeeIdentity, isSafeCodexAdeApprovalRequest, mapCodexReasoningEffort, planCodexTurnFallbacks } from './engineAdapterHelpers';
 import { AgentChildIdentity, CodexSandboxMode, resolveCodexSandboxMode, SHARED_PURE_SCOPE_KEY } from './agentEnvIsolation';
 import { agentIdentityScopeKey, createTurnInterimUsageTracker, emitThinkingProgress, EngineRuntime, EngineRuntimeCapabilities, EngineSendOptions, EngineThinkingLevel, EngineTurnTokenUsage, HistoryEntry, identityFromSendOptions, isAutonomousModeEnabled, JsonLineClient, NativeSession, normalizeProviderTokenUsage, prepareAgentChildEnv, prepareRemoteAgentChildEnv, raceWithCancellation, RpcPacket, withTimeout } from './runtime';
@@ -120,8 +122,12 @@ function escapeTableCell(value: string): string {
 	return value.replace(/\|/g, '\\|').replace(/\n/g, ' ');
 }
 
-function mapReasoningEffort(thinking?: EngineThinkingLevel): string | undefined {
-	return mapCodexReasoningEffort(thinking);
+function mapReasoningEffort(
+	thinking?: EngineThinkingLevel,
+	model?: string,
+	thinkingLevelsByModel?: Readonly<Record<string, readonly string[]>>,
+): string | undefined {
+	return mapCodexReasoningEffort(thinking, model, thinkingLevelsByModel);
 }
 
 interface CodexClientSlot {
@@ -144,6 +150,8 @@ export class CodexRuntime implements EngineRuntime {
 	readonly onDidChangeSessions = this.changed.event;
 	private readonly knownSessions = new Map<string, NativeSession>();
 	private readonly supportedModels = new Set<string>();
+	private readonly supportedEffortsByModel = new Map<string, string[]>();
+	private localModelsCacheLoaded = false;
 	private cachedModelList: Array<{ id: string; name: string; description?: string }> = [];
 	private readonly threadModelOverrides = new Map<string, string>();
 	private readonly sessionSettings = new Map<string, SessionRuntimeSettings>();
@@ -155,8 +163,69 @@ export class CodexRuntime implements EngineRuntime {
 
 	constructor(private readonly executable: string, readonly remoteTarget?: CloudHostTarget) { }
 
+	private extractModelEfforts(item: { supportedReasoningEfforts?: unknown; supported_reasoning_levels?: unknown }): string[] | undefined {
+		const rawLevels = Array.isArray(item.supportedReasoningEfforts)
+			? item.supportedReasoningEfforts
+			: (Array.isArray(item.supported_reasoning_levels) ? item.supported_reasoning_levels : undefined);
+		if (!rawLevels) {
+			return undefined;
+		}
+		const levels: string[] = [];
+		for (const entry of rawLevels) {
+			const effort = typeof entry === 'string'
+				? entry
+				: (entry && typeof entry === 'object'
+					? (entry as { effort?: unknown; reasoningEffort?: unknown }).effort ?? (entry as { reasoningEffort?: unknown }).reasoningEffort
+					: undefined);
+			if (typeof effort === 'string' && effort.trim()) {
+				levels.push(effort.trim().toLowerCase());
+			}
+		}
+		return sortThinkingLevels(levels);
+	}
+
+	private async hydrateLocalModelsCacheOnce(): Promise<void> {
+		if (this.remoteTarget || this.localModelsCacheLoaded) {
+			return;
+		}
+		this.localModelsCacheLoaded = true;
+		const homeDir = this.codexHome || process.env.CODEX_HOME?.trim() || path.join(os.homedir(), '.codex');
+		const raw = await fs.readFile(path.join(homeDir, 'models_cache.json'), 'utf8').catch(() => undefined);
+		if (!raw) {
+			return;
+		}
+		const parsed = readCodexModelsCache(raw);
+		if (parsed.thinkingLevelsByModel) {
+			for (const [modelId, levels] of Object.entries(parsed.thinkingLevelsByModel)) {
+				if (!this.supportedEffortsByModel.has(modelId)) {
+					this.supportedEffortsByModel.set(modelId, [...levels]);
+				}
+			}
+		}
+	}
+
+	private getThinkingLevelsByModelRecord(): Record<string, string[]> | undefined {
+		if (this.supportedEffortsByModel.size === 0) {
+			return undefined;
+		}
+		const out: Record<string, string[]> = {};
+		for (const [modelId, levels] of this.supportedEffortsByModel.entries()) {
+			out[modelId] = [...levels];
+		}
+		return out;
+	}
+
 	private async fetchModelList(client: JsonLineClient, timeoutMs = 4500): Promise<Array<{ id: string; name: string; description?: string }>> {
-		type ModelListItem = { id?: string; model?: string; displayName?: string; description?: string; isDefault?: boolean; hidden?: boolean };
+		type ModelListItem = {
+			id?: string;
+			model?: string;
+			displayName?: string;
+			description?: string;
+			isDefault?: boolean;
+			hidden?: boolean;
+			supportedReasoningEfforts?: unknown;
+			supported_reasoning_levels?: unknown;
+		};
 		const models: Array<{ id: string; name: string; description?: string }> = [];
 		const seen = new Set<string>();
 		let cursor: string | undefined;
@@ -180,6 +249,10 @@ export class CodexRuntime implements EngineRuntime {
 				}
 				seen.add(id);
 				this.supportedModels.add(id);
+				const efforts = this.extractModelEfforts(item);
+				if (efforts !== undefined) {
+					this.supportedEffortsByModel.set(id, efforts);
+				}
 				if (item.isDefault) {
 					defaultCandidate = id;
 				}
@@ -942,7 +1015,7 @@ export class CodexRuntime implements EngineRuntime {
 				const res = await execRemoteShell(this.remoteTarget, `zstd -dc -- ${posixQuote(session.file)} 2>/dev/null`, '', { timeoutMs: 20_000, token }).catch(() => undefined);
 				return res && res.code === 0 ? this.parseRolloutHistory(res.stdout.toString('utf8').split(/\r?\n/), session, token) : [];
 			}
-			const raw = await readRemoteTextFile(this.remoteTarget, session.file, { bypassCache: true, timeoutMs: 20_000, token });
+			const raw = await readRemoteFileCached(this.remoteTarget, session.file, { timeoutMs: 20_000, token });
 			return raw ? this.parseRolloutHistory(raw.split(/\r?\n/), session, token) : [];
 		}
 		if (session.provisional || !session.file) { await this.prepareSession(session); }
@@ -1082,7 +1155,10 @@ export class CodexRuntime implements EngineRuntime {
 		this.sessionScopeKeys.set(session.id, scopeKey);
 		let turnId: string | undefined;
 		let turnDispatched = false;
-		const mappedEffort = mapReasoningEffort(options?.thinking);
+		await this.hydrateLocalModelsCacheOnce();
+		const requestedModel = this.requestedModel(options) ?? this.threadModelOverrides.get(session.id);
+		const effectiveModelForEffort = requestedModel ?? this.defaultModel;
+		const mappedEffort = mapReasoningEffort(options?.thinking, effectiveModelForEffort, this.getThinkingLevelsByModelRecord());
 		const approvalPolicy = this.approvalPolicy(options);
 		const sandboxMode = this.sandboxMode(options);
 		this.sessionSettings.set(session.id, { model: this.requestedModel(options), effort: mappedEffort, approvalPolicy, sandbox: sandboxMode, webSearch: options?.webSearch });
@@ -1289,7 +1365,6 @@ export class CodexRuntime implements EngineRuntime {
 			}
 		};
 
-		const requestedModel = this.requestedModel(options) ?? this.threadModelOverrides.get(session.id);
 		try {
 			await runSingleTurn(requestedModel, mappedEffort);
 		} catch (error) {
@@ -1347,19 +1422,28 @@ export class CodexRuntime implements EngineRuntime {
 	}
 
 	async getRuntimeCapabilities(cwd: string, _session?: NativeSession): Promise<EngineRuntimeCapabilities> {
+		const cloneCaps = (caps: EngineRuntimeCapabilities): EngineRuntimeCapabilities => ({
+			defaultModel: caps.defaultModel,
+			models: caps.models?.map(m => ({ ...m })),
+			commands: caps.commands?.map(c => ({ ...c })),
+			...(caps.thinkingLevelsByModel
+				? {
+					thinkingLevelsByModel: Object.fromEntries(
+						Object.entries(caps.thinkingLevelsByModel).map(([id, levels]) => [id, [...levels]]),
+					),
+				}
+				: {}),
+		});
 		const cached = this.capabilitiesCache.get(cwd);
 		if (cached && cached.expiresAt > Date.now()) {
-			return {
-				defaultModel: cached.value.defaultModel,
-				models: cached.value.models?.map(m => ({ ...m })),
-				commands: cached.value.commands?.map(c => ({ ...c })),
-			};
+			return cloneCaps(cached.value);
 		}
 		const pending = this.capabilitiesPending.get(cwd);
 		if (pending) {
 			return pending;
 		}
 		const load = (async (): Promise<EngineRuntimeCapabilities> => {
+			await this.hydrateLocalModelsCacheOnce();
 			let client: JsonLineClient | undefined;
 			try {
 				client = await withTimeout(this.ensureReady(), 6000);
@@ -1368,6 +1452,7 @@ export class CodexRuntime implements EngineRuntime {
 					defaultModel: this.defaultModel,
 					models: this.cachedModelList.length > 0 ? this.cachedModelList.map(m => ({ ...m })) : undefined,
 					commands: undefined,
+					...(this.supportedEffortsByModel.size > 0 ? { thinkingLevelsByModel: this.getThinkingLevelsByModelRecord() } : {}),
 				};
 			}
 			let models: Array<{ id: string; name: string; description?: string }> | undefined;
@@ -1393,18 +1478,16 @@ export class CodexRuntime implements EngineRuntime {
 					}
 				}
 			} catch { /* skills/list is optional; keep undefined on failure. */ }
+			const thinkingLevelsByModel = this.getThinkingLevelsByModelRecord();
 			const value: EngineRuntimeCapabilities = {
 				defaultModel: this.defaultModel,
 				models: models?.map(m => ({ ...m })),
 				commands: commands?.map(c => ({ ...c })),
+				...(thinkingLevelsByModel ? { thinkingLevelsByModel } : {}),
 			};
 			const ttl = (models && models.length > 0) || (commands && commands.length > 0) ? 30_000 : 2_000;
 			this.capabilitiesCache.set(cwd, { value, expiresAt: Date.now() + ttl });
-			return {
-				defaultModel: value.defaultModel,
-				models: value.models?.map(m => ({ ...m })),
-				commands: value.commands?.map(c => ({ ...c })),
-			};
+			return cloneCaps(value);
 		})();
 		this.capabilitiesPending.set(cwd, load);
 		try {

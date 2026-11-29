@@ -66,6 +66,7 @@ export interface IAdeSessionsService {
 	stop?(session: IAdeSession, options?: { readonly hostAlias?: string }): Promise<void>;
 	deleteProjectSessions?(projectUri: URI): Promise<number>;
 	getSessionInfo?(session: IAdeSession): Promise<{ nativeId?: string; provisional?: boolean; unmaterialized?: boolean; engine?: string } | undefined>;
+	prefetch?(session: IAdeSession): Promise<void>;
 }
 
 interface IBuiltinEngine {
@@ -105,6 +106,7 @@ export class AdeSessionsService implements IAdeSessionsService {
 			this.sessions.onDidChangeAvailability,
 			Event.map(this.sessions.onDidChangeItemsProviders, () => { }),
 			Event.map(this.extensions.onDidChangeExtensions, () => { }),
+			Event.map(this.themeService.onDidColorThemeChange, () => { }),
 		);
 	}
 
@@ -328,5 +330,12 @@ export class AdeSessionsService implements IAdeSessionsService {
 			return undefined;
 		}
 		return this.commands.executeCommand<{ nativeId?: string; provisional?: boolean; unmaterialized?: boolean; engine?: string }>('aexus.agentEngines.info', session.resource).catch(() => undefined);
+	}
+
+	async prefetch(session: IAdeSession): Promise<void> {
+		if (!session.engineId.startsWith('aexus-')) {
+			return;
+		}
+		await this.commands.executeCommand('aexus.agentEngines.prefetch', session.resource).catch(() => undefined);
 	}
 }

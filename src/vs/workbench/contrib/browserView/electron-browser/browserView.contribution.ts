@@ -35,6 +35,7 @@ import './features/browserEditorChatFeatures.js';
 import './features/browserEditorErrorFeatures.js';
 import './features/browserEditorZoomFeature.js';
 import './features/browserEditorEmulationFeatures.js';
+import './features/browserEditorLiveInspectContribution.js';
 import './features/browserAutoReloadFeatures.js';
 import './features/browserEditorFindFeature.js';
 import './features/browserSearchFeatures.js';

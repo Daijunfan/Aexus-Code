@@ -25,6 +25,7 @@ import {
 	terminateRemotePersistentSessionsByPrefix,
 } from './cloudTransport';
 import { AgentChildIdentity, SHARED_PURE_SCOPE_KEY } from './agentEnvIsolation';
+import { clampThinkingLevelForModel, resolveSupportedThinkingLevelsForModel, sortThinkingLevels } from './capabilities';
 import { hasAdeEmployeeIdentity, isSafeKiloAdePermissionRequest, sanitizeSensitiveErrorText } from './engineAdapterHelpers';
 import { agentIdentityScopeKey, capture, createTurnInterimUsageTracker, EngineAttachment, EngineRuntime, EngineRuntimeCapabilities, EngineSendOptions, EngineTurnTokenUsage, emitThinkingProgress, getConfiguredEngineTurnTimeoutMs, HistoryEntry, identityFromSendOptions, isAutonomousModeEnabled, NativeSession, prepareAgentChildEnv, prepareRemoteAgentChildEnv, raceWithCancellation, readJsonOutput, spawnEngine, stopEngine, stopEngineWithFallback, withTimeout } from './runtime';
 import { createMultiStepTurnUsageAccumulator, normalizeProviderTokenUsage } from './usageTracker';
@@ -238,8 +239,12 @@ function providerEntries(value: unknown): Array<{ id: string; provider: Record<s
 	return entries;
 }
 
-function extractProviderModels(value: unknown): KiloModelInfo[] {
+function extractProviderCatalog(value: unknown): {
+	readonly models: KiloModelInfo[];
+	readonly thinkingLevelsByModel: Record<string, string[]>;
+} {
 	const models: KiloModelInfo[] = [];
+	const thinkingLevelsByModel: Record<string, string[]> = {};
 	const seen = new Set<string>();
 	for (const { id: providerID, provider } of providerEntries(value)) {
 		const rawModels = provider.models;
@@ -255,6 +260,17 @@ function extractProviderModels(value: unknown): KiloModelInfo[] {
 				name: stringValue(record?.name) ?? modelID,
 				description: stringValue(record?.description),
 			});
+			if (record?.reasoning === false || record?.supportsReasoning === false) {
+				thinkingLevelsByModel[id] = [];
+			} else {
+				const variants = asRecord(record?.variants);
+				if (variants) {
+					const keys = Object.keys(variants).map(k => k.trim().toLowerCase()).filter(Boolean);
+					if (keys.length > 0) {
+						thinkingLevelsByModel[id] = sortThinkingLevels(keys);
+					}
+				}
+			}
 		};
 		if (Array.isArray(rawModels)) {
 			for (const item of rawModels) {
@@ -273,7 +289,7 @@ function extractProviderModels(value: unknown): KiloModelInfo[] {
 			}
 		}
 	}
-	return models;
+	return { models, thinkingLevelsByModel };
 }
 
 function extractModes(value: unknown): KiloModeInfo[] {
@@ -436,6 +452,7 @@ abstract class SharedServerRuntime implements EngineRuntime {
 	protected readonly knownSessions = new Map<string, NativeSession>();
 	private readonly capabilityCache = new Map<string, { expiresAt: number; value: EngineRuntimeCapabilities }>();
 	private readonly capabilityPending = new Map<string, Promise<EngineRuntimeCapabilities>>();
+	private readonly thinkingLevelsByModel: Record<string, string[]> = {};
 	private readonly lastTurnUsageBySession = new Map<string, EngineTurnTokenUsage>();
 
 	consumeLastTurnUsage(sessionId: string): EngineTurnTokenUsage | undefined {
@@ -581,7 +598,13 @@ abstract class SharedServerRuntime implements EngineRuntime {
 				this.tryRequest<unknown>('/agent', cwd, 6000),
 				this.tryRequest<unknown>('/command', cwd, 6000),
 			]);
-			const serverModels = providers !== undefined ? extractProviderModels(providers) : undefined;
+			const providerCatalog = providers !== undefined ? extractProviderCatalog(providers) : undefined;
+			const serverModels = providerCatalog?.models;
+			if (providerCatalog) {
+				for (const [modelId, levels] of Object.entries(providerCatalog.thinkingLevelsByModel)) {
+					this.thinkingLevelsByModel[modelId] = [...levels];
+				}
+			}
 			const mergedModels = (() => {
 				if (!fastModels || fastModels.length === 0) {
 					return serverModels;
@@ -613,11 +636,15 @@ abstract class SharedServerRuntime implements EngineRuntime {
 				}
 			}
 			defaultModel ??= mergedModels?.[0]?.id;
+			const clonedThinkingMap = Object.keys(this.thinkingLevelsByModel).length > 0
+				? Object.fromEntries(Object.entries(this.thinkingLevelsByModel).map(([id, levels]) => [id, [...levels]]))
+				: undefined;
 			const value: EngineRuntimeCapabilities = {
 				defaultModel,
 				models: mergedModels?.map(m => ({ ...m })),
 				modes: modes?.map(m => ({ ...m })),
 				commands: cmds?.map(c => ({ ...c })),
+				...(clonedThinkingMap ? { thinkingLevelsByModel: clonedThinkingMap } : {}),
 			};
 			const hasData = Boolean((mergedModels && mergedModels.length > 0) || (modes && modes.length > 0) || (cmds && cmds.length > 0));
 			const ttl = hasData ? 15_000 : 2_000;
@@ -627,6 +654,13 @@ abstract class SharedServerRuntime implements EngineRuntime {
 				models: value.models?.map(m => ({ ...m })),
 				modes: value.modes?.map(m => ({ ...m })),
 				commands: value.commands?.map(c => ({ ...c })),
+				...(value.thinkingLevelsByModel
+					? {
+						thinkingLevelsByModel: Object.fromEntries(
+							Object.entries(value.thinkingLevelsByModel).map(([id, levels]) => [id, [...levels]]),
+						),
+					}
+					: {}),
 			};
 		})();
 		this.capabilityPending.set(cwd, load);
@@ -701,10 +735,19 @@ abstract class SharedServerRuntime implements EngineRuntime {
 		return value;
 	}
 
-	private resolveVariant(thinking: string | undefined): string | undefined {
-		const value = thinking?.trim();
+	private resolveVariant(thinking: string | undefined, modelId?: string): string | undefined {
+		const value = thinking?.trim().toLowerCase();
 		if (!value || value === 'default') {
 			return undefined;
+		}
+		if (modelId?.trim() && modelId.trim().toLowerCase() !== 'default') {
+			const engineKey = this.id === 'kilo' ? 'aexus-kilo' : 'aexus-opencode';
+			const supported = resolveSupportedThinkingLevelsForModel(engineKey, modelId, this.thinkingLevelsByModel);
+			const clamped = clampThinkingLevelForModel(value, supported);
+			if (!clamped) {
+				return undefined;
+			}
+			return this.id === 'kilo' && clamped === 'off' ? 'none' : clamped;
 		}
 		return this.id === 'kilo' && value === 'off' ? 'none' : value;
 	}
@@ -1403,7 +1446,9 @@ abstract class SharedServerRuntime implements EngineRuntime {
 			if (agent) {
 				payloadBase.agent = agent;
 			}
-			const variant = this.resolveVariant(options?.thinking);
+			const effectiveModelId = formatKiloModelId(model?.providerID, model?.modelID)
+				?? (options?.model && options.model !== 'default' ? options.model.trim() : undefined);
+			const variant = this.resolveVariant(options?.thinking, effectiveModelId);
 			if (variant) {
 				payloadBase.variant = variant;
 			}

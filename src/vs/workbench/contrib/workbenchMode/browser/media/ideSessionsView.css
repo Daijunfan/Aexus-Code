@@ -133,20 +133,21 @@
 	color: #f5f7fa;
 }
 
-.monaco-workbench.vs .aexus-ide-os-icon.ade-os-macos {
-	color: #1d1d1f;
+.monaco-workbench.vs .aexus-ide-os-icon.ade-os-macos,
+.monaco-workbench.hc-light .aexus-ide-os-icon.ade-os-macos {
+	color: var(--vscode-icon-foreground, #1d1d1f);
 }
 
 .monaco-workbench .aexus-ide-os-icon.ade-os-kali {
 	border-radius: 50%;
-	background: linear-gradient(145deg, #38bdf8 0%, #2563eb 52%, #1d4ed8 100%);
-	padding: 1.5px;
+	background: transparent;
+	padding: 0;
 	box-sizing: border-box;
 }
 
 .monaco-workbench .aexus-ide-os-icon.ade-os-kali > svg {
-	width: 13px;
-	height: 13px;
+	width: 15px;
+	height: 15px;
 }
 
 /* Search & Action Toolbar */
@@ -189,6 +190,11 @@
 	background: transparent;
 	color: var(--vscode-input-foreground);
 	font-size: 11.5px;
+}
+
+.monaco-workbench .aexus-ide-search-input::placeholder {
+	color: var(--vscode-input-placeholderForeground, #94a3b8);
+	opacity: 1;
 }
 
 .monaco-workbench .aexus-ide-tool-btn {
@@ -252,11 +258,34 @@
 	gap: 4px;
 	padding: 4px 10px 6px;
 	overflow-x: auto;
+	overflow-y: hidden;
 	flex-shrink: 0;
 	border-bottom: 1px solid color-mix(in srgb, var(--vscode-foreground) 7%, transparent);
+	color-scheme: dark;
+}
+
+.monaco-workbench .aexus-ide-engine-filters::-webkit-scrollbar {
+	height: 4px;
+	background: transparent !important;
+}
+
+.monaco-workbench .aexus-ide-engine-filters::-webkit-scrollbar-track,
+.monaco-workbench .aexus-ide-engine-filters::-webkit-scrollbar-track-piece,
+.monaco-workbench .aexus-ide-engine-filters::-webkit-scrollbar-corner {
+	background: transparent !important;
+}
+
+.monaco-workbench .aexus-ide-engine-filters::-webkit-scrollbar-thumb {
+	background: rgba(148, 163, 184, 0.28);
+	border-radius: 999px;
+}
+
+.monaco-workbench .aexus-ide-engine-filters::-webkit-scrollbar-thumb:hover {
+	background: rgba(148, 163, 184, 0.48);
 }
 
 .monaco-workbench .aexus-ide-filter-chip {
+	position: relative;
 	display: inline-flex;
 	align-items: center;
 	gap: 4px;
@@ -271,7 +300,47 @@
 	white-space: nowrap;
 	cursor: pointer;
 	flex-shrink: 0;
-	transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+	transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, opacity 120ms ease;
+}
+
+.monaco-workbench .aexus-ide-engine-filters.is-reordering {
+	user-select: none;
+	cursor: grabbing;
+}
+
+.monaco-workbench .aexus-ide-filter-chip.is-draggable {
+	user-select: none;
+	touch-action: pan-y;
+	cursor: grab;
+}
+
+.monaco-workbench .aexus-ide-filter-chip.is-drag-sibling {
+	will-change: transform;
+	transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1), background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.monaco-workbench .aexus-ide-filter-chip.is-dragging {
+	position: relative;
+	z-index: 20;
+	cursor: grabbing;
+	transition: none;
+	will-change: transform;
+	background: var(--vscode-sideBar-background);
+	border-color: var(--vscode-focusBorder, rgba(56, 189, 248, 0.65));
+	color: var(--vscode-foreground);
+	box-shadow: 0 6px 16px rgba(0, 0, 0, 0.34), 0 1px 4px rgba(0, 0, 0, 0.22);
+}
+
+.monaco-workbench .aexus-ide-filter-chip.is-dragging.active {
+	background: color-mix(in srgb, rgba(56, 189, 248, 0.22) 100%, var(--vscode-sideBar-background));
+}
+
+.monaco-workbench .aexus-ide-filter-chip.is-settling {
+	position: relative;
+	z-index: 20;
+	will-change: transform;
+	transition: transform 170ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 170ms ease;
+	box-shadow: 0 2px 6px rgba(0, 0, 0, 0.16);
 }
 
 .monaco-workbench .aexus-ide-filter-chip:hover {
@@ -322,6 +391,28 @@
 	display: flex;
 	flex-direction: column;
 	gap: 4px;
+	color-scheme: dark;
+}
+
+.monaco-workbench .aexus-ide-sessions-scroll::-webkit-scrollbar {
+	width: 4px;
+	height: 4px;
+	background: transparent !important;
+}
+
+.monaco-workbench .aexus-ide-sessions-scroll::-webkit-scrollbar-track,
+.monaco-workbench .aexus-ide-sessions-scroll::-webkit-scrollbar-track-piece,
+.monaco-workbench .aexus-ide-sessions-scroll::-webkit-scrollbar-corner {
+	background: transparent !important;
+}
+
+.monaco-workbench .aexus-ide-sessions-scroll::-webkit-scrollbar-thumb {
+	background: rgba(148, 163, 184, 0.28);
+	border-radius: 999px;
+}
+
+.monaco-workbench .aexus-ide-sessions-scroll::-webkit-scrollbar-thumb:hover {
+	background: rgba(148, 163, 184, 0.48);
 }
 
 .monaco-workbench .aexus-ide-session-row {
@@ -333,7 +424,53 @@
 	border: 1px solid transparent;
 	background: color-mix(in srgb, var(--vscode-foreground) 3%, transparent);
 	cursor: pointer;
-	transition: background-color 120ms ease, border-color 120ms ease;
+	user-select: none;
+	touch-action: pan-x;
+	transition: background-color 120ms ease, border-color 120ms ease, box-shadow 140ms ease;
+}
+
+.monaco-workbench .aexus-ide-session-actions {
+	display: inline-flex;
+	align-items: center;
+	gap: 2px;
+	flex-shrink: 0;
+}
+
+.monaco-workbench .aexus-ide-sessions-vlist-host .monaco-list.is-session-reordering {
+	user-select: none;
+	cursor: grabbing;
+}
+
+.monaco-workbench .aexus-ide-sessions-vlist-host .monaco-list-row.is-session-drag-sibling {
+	will-change: transform;
+	transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.monaco-workbench .aexus-ide-sessions-vlist-host .monaco-list-row.is-session-dragging {
+	z-index: 30 !important;
+	transition: none !important;
+	will-change: transform;
+	cursor: grabbing;
+}
+
+.monaco-workbench .aexus-ide-sessions-vlist-host .monaco-list-row.is-session-settling {
+	z-index: 30 !important;
+	will-change: transform;
+	transition: transform 170ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.monaco-workbench .aexus-ide-session-card.is-session-dragging {
+	cursor: grabbing;
+	transition: none;
+	will-change: transform;
+	background: color-mix(in srgb, var(--vscode-sideBar-background) 88%, var(--vscode-foreground) 12%);
+	border-color: var(--vscode-focusBorder, rgba(56, 189, 248, 0.68));
+	box-shadow: 0 10px 24px rgba(0, 0, 0, 0.38), 0 2px 6px rgba(0, 0, 0, 0.24), 0 0 0 1px color-mix(in srgb, var(--vscode-focusBorder, #38bdf8) 45%, transparent);
+}
+
+.monaco-workbench .aexus-ide-session-card.is-session-settling {
+	transition: box-shadow 170ms ease, border-color 170ms ease;
+	box-shadow: 0 2px 8px rgba(0, 0, 0, 0.16);
 }
 
 .monaco-workbench .aexus-ide-session-row:hover,
@@ -359,6 +496,34 @@
 	overflow: hidden;
 	text-overflow: ellipsis;
 	white-space: nowrap;
+}
+
+.monaco-workbench .aexus-ide-session-row.is-renaming {
+	cursor: default;
+	border-color: color-mix(in srgb, var(--vscode-focusBorder, #38bdf8) 55%, transparent);
+	background: color-mix(in srgb, var(--vscode-foreground) 6%, transparent);
+}
+
+.monaco-workbench .aexus-ide-session-row.is-renaming .aexus-ide-session-title {
+	overflow: visible;
+}
+
+.monaco-workbench .aexus-ide-session-title-input {
+	width: 100%;
+	height: 20px;
+	padding: 0 5px;
+	box-sizing: border-box;
+	border-radius: 4px;
+	border: 1px solid var(--vscode-focusBorder, #38bdf8);
+	background: var(--vscode-input-background);
+	color: var(--vscode-input-foreground, var(--vscode-foreground));
+	font: inherit;
+	font-size: 12px;
+	font-weight: 550;
+	line-height: 18px;
+	outline: none;
+	user-select: text;
+	box-shadow: 0 0 0 1px color-mix(in srgb, var(--vscode-focusBorder, #38bdf8) 32%, transparent);
 }
 
 .monaco-workbench .aexus-ide-session-sub {
@@ -551,6 +716,72 @@
 	overflow: hidden;
 }
 
+.monaco-workbench .aexus-ide-sessions-vlist-host {
+	flex: 1 1 auto;
+	min-height: 0;
+	height: 100%;
+	width: 100%;
+	position: relative;
+}
+
+.monaco-workbench .aexus-ide-session-group-header {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	height: 24px;
+	padding: 0 10px;
+	font-size: 10px;
+	font-weight: 600;
+	letter-spacing: 0.05em;
+	text-transform: uppercase;
+	color: var(--vscode-descriptionForeground);
+	user-select: none;
+}
+
+.monaco-workbench .aexus-ide-session-group-count {
+	font-variant-numeric: tabular-nums;
+	opacity: 0.7;
+}
+
+.monaco-workbench .aexus-ide-row-rename,
+.monaco-workbench .aexus-ide-row-pin {
+	width: 22px;
+	height: 22px;
+	border: none;
+	border-radius: 4px;
+	background: transparent;
+	color: var(--vscode-descriptionForeground);
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	cursor: pointer;
+	opacity: 0;
+	flex-shrink: 0;
+	transition: opacity 120ms ease, background-color 120ms ease, color 120ms ease;
+}
+
+.monaco-workbench .aexus-ide-session-row:hover .aexus-ide-row-rename,
+.monaco-workbench .aexus-ide-row-rename:focus-visible,
+.monaco-workbench .aexus-ide-session-row:hover .aexus-ide-row-pin,
+.monaco-workbench .aexus-ide-row-pin:focus-visible,
+.monaco-workbench .aexus-ide-row-pin.active {
+	opacity: 1;
+}
+
+.monaco-workbench .aexus-ide-row-rename:hover,
+.monaco-workbench .aexus-ide-row-pin:hover {
+	background: var(--vscode-toolbar-hoverBackground);
+	color: var(--vscode-foreground);
+}
+
+.monaco-workbench .aexus-ide-row-pin.active {
+	color: var(--vscode-focusBorder, #38bdf8);
+}
+
+.monaco-workbench .aexus-ide-session-row.is-renaming .aexus-ide-session-actions {
+	display: none;
+}
+
 /* Titlebar / AuxiliaryBar Cloud Sessions pill */
 .monaco-workbench .aexus-ide-sessions-trigger {
 	display: inline-flex;
@@ -583,4 +814,312 @@
 .monaco-workbench .aexus-ide-sessions-trigger:hover {
 	background: var(--vscode-toolbar-hoverBackground);
 	border-color: var(--vscode-focusBorder);
+}
+
+.monaco-workbench .aexus-ide-sessions-fusion-ico,
+.monaco-workbench .aexus-ide-fusion-btn-ico,
+.monaco-workbench .aexus-ide-empty-fusion-ico {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	flex-shrink: 0;
+	line-height: 0;
+}
+
+.monaco-workbench .aexus-ide-sessions-trigger:hover .aexus-agent-fusion-icon,
+.monaco-workbench .aexus-ide-tool-btn:hover .aexus-agent-fusion-icon {
+	transform: translateY(-0.5px) scale(1.06);
+	filter: drop-shadow(0 0 4px rgba(99, 102, 241, 0.36));
+}
+
+.monaco-workbench .aexus-ide-empty-fusion-ico {
+	opacity: 0.94;
+}
+
+/* ============================================================================
+ * Light & High-Contrast Light Parity (.monaco-workbench.vs / .hc-light)
+ * ============================================================================ */
+
+.monaco-workbench.vs .aexus-ide-project-pill,
+.monaco-workbench.hc-light .aexus-ide-project-pill {
+	background: #FFFFFF;
+	border-color: rgba(15, 23, 42, 0.11);
+	box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+}
+
+.monaco-workbench.vs .aexus-ide-project-pill.is-remote,
+.monaco-workbench.hc-light .aexus-ide-project-pill.is-remote {
+	background: #F0F9FF;
+	border-color: rgba(2, 132, 199, 0.28);
+	color: #0F172A;
+}
+
+.monaco-workbench.vs .aexus-ide-project-pill:hover,
+.monaco-workbench.hc-light .aexus-ide-project-pill:hover {
+	background: #F8FAFC;
+	border-color: rgba(2, 132, 199, 0.42);
+}
+
+.monaco-workbench.vs .aexus-ide-project-chev,
+.monaco-workbench.vs .aexus-ide-filter-count,
+.monaco-workbench.vs .aexus-ide-empty-ico,
+.monaco-workbench.hc-light .aexus-ide-project-chev,
+.monaco-workbench.hc-light .aexus-ide-filter-count,
+.monaco-workbench.hc-light .aexus-ide-empty-ico {
+	opacity: 1;
+}
+
+.monaco-workbench.vs .aexus-ide-project-path,
+.monaco-workbench.vs .aexus-ide-project-chev,
+.monaco-workbench.vs .aexus-ide-session-sub,
+.monaco-workbench.vs .aexus-ide-session-engine,
+.monaco-workbench.vs .aexus-ide-session-time,
+.monaco-workbench.vs .aexus-ide-filter-count,
+.monaco-workbench.vs .aexus-ide-empty-state {
+	color: #475569;
+	opacity: 1;
+}
+
+.monaco-workbench.hc-light .aexus-ide-project-path,
+.monaco-workbench.hc-light .aexus-ide-project-chev,
+.monaco-workbench.hc-light .aexus-ide-session-sub,
+.monaco-workbench.hc-light .aexus-ide-session-engine,
+.monaco-workbench.hc-light .aexus-ide-session-time,
+.monaco-workbench.hc-light .aexus-ide-filter-count,
+.monaco-workbench.hc-light .aexus-ide-empty-state {
+	color: #334155;
+	opacity: 1;
+}
+
+.monaco-workbench.vs .aexus-ide-search-wrap {
+	background: #FFFFFF;
+	border-color: rgba(15, 23, 42, 0.14);
+}
+
+.monaco-workbench.hc-light .aexus-ide-search-wrap {
+	background: #FFFFFF;
+	border-color: rgba(15, 23, 42, 0.34);
+}
+
+.monaco-workbench.vs .aexus-ide-search-input,
+.monaco-workbench.hc-light .aexus-ide-search-input {
+	color: #0F172A;
+}
+
+.monaco-workbench.vs .aexus-ide-search-ico,
+.monaco-workbench.vs .aexus-ide-search-input::placeholder {
+	color: #475569;
+	opacity: 1;
+}
+
+.monaco-workbench.hc-light .aexus-ide-search-ico,
+.monaco-workbench.hc-light .aexus-ide-search-input::placeholder {
+	color: #334155;
+	opacity: 1;
+}
+
+.monaco-workbench.vs .aexus-ide-native-badge {
+	color: #047857;
+	background: rgba(5, 150, 105, 0.10);
+	border-color: rgba(5, 150, 105, 0.28);
+}
+
+.monaco-workbench.hc-light .aexus-ide-native-badge {
+	color: #064E3B;
+	background: rgba(6, 78, 59, 0.10);
+	border-color: rgba(6, 78, 59, 0.38);
+}
+
+.monaco-workbench.hc-light .aexus-ide-os-icon.ade-os-macos {
+	color: #1d1d1f;
+}
+
+.monaco-workbench.vs .aexus-ide-tool-btn,
+.monaco-workbench.hc-light .aexus-ide-tool-btn {
+	background: #FFFFFF;
+	border-color: rgba(15, 23, 42, 0.14);
+	color: #1E293B;
+	box-shadow: 0 1px 2px rgba(15, 23, 42, 0.035);
+}
+
+.monaco-workbench.vs .aexus-ide-tool-btn:hover,
+.monaco-workbench.hc-light .aexus-ide-tool-btn:hover {
+	background: #F8FAFC;
+	border-color: rgba(15, 23, 42, 0.24);
+}
+
+.monaco-workbench.vs .aexus-ide-tool-btn.primary {
+	background: #0369A1;
+	border-color: #075985;
+	color: #FFFFFF;
+}
+
+.monaco-workbench.hc-light .aexus-ide-tool-btn.primary {
+	background: #075985;
+	border-color: #0C4A6E;
+	color: #FFFFFF;
+}
+
+.monaco-workbench.vs .aexus-ide-tool-btn.primary:hover,
+.monaco-workbench.hc-light .aexus-ide-tool-btn.primary:hover {
+	background: #0C4A6E;
+}
+
+.monaco-workbench.vs .aexus-ide-engine-filters,
+.monaco-workbench.hc-light .aexus-ide-engine-filters,
+.monaco-workbench.vs .aexus-ide-sessions-scroll,
+.monaco-workbench.hc-light .aexus-ide-sessions-scroll {
+	color-scheme: light;
+}
+
+.monaco-workbench.vs .aexus-ide-engine-filters::-webkit-scrollbar-thumb,
+.monaco-workbench.hc-light .aexus-ide-engine-filters::-webkit-scrollbar-thumb,
+.monaco-workbench.vs .aexus-ide-sessions-scroll::-webkit-scrollbar-thumb,
+.monaco-workbench.hc-light .aexus-ide-sessions-scroll::-webkit-scrollbar-thumb {
+	background: rgba(15, 23, 42, 0.22);
+}
+
+.monaco-workbench.vs .aexus-ide-engine-filters::-webkit-scrollbar-thumb:hover,
+.monaco-workbench.hc-light .aexus-ide-engine-filters::-webkit-scrollbar-thumb:hover,
+.monaco-workbench.vs .aexus-ide-sessions-scroll::-webkit-scrollbar-thumb:hover,
+.monaco-workbench.hc-light .aexus-ide-sessions-scroll::-webkit-scrollbar-thumb:hover {
+	background: rgba(15, 23, 42, 0.38);
+}
+
+.monaco-workbench.vs .aexus-ide-filter-chip {
+	color: #475569;
+	border-color: rgba(15, 23, 42, 0.12);
+	background: #FFFFFF;
+}
+
+.monaco-workbench.hc-light .aexus-ide-filter-chip {
+	color: #1E293B;
+	border-color: rgba(15, 23, 42, 0.24);
+	background: #FFFFFF;
+}
+
+.monaco-workbench.vs .aexus-ide-filter-chip.active {
+	color: #0369A1;
+	border-color: rgba(2, 132, 199, 0.34);
+	background: rgba(2, 132, 199, 0.10);
+}
+
+.monaco-workbench.hc-light .aexus-ide-filter-chip.active {
+	color: #0C4A6E;
+	border-color: rgba(12, 74, 110, 0.42);
+	background: rgba(12, 74, 110, 0.10);
+}
+
+.monaco-workbench.vs .aexus-ide-filter-chip.is-dragging,
+.monaco-workbench.hc-light .aexus-ide-filter-chip.is-dragging {
+	background: #FFFFFF;
+	border-color: rgba(2, 132, 199, 0.55);
+	color: #0F172A;
+	box-shadow: 0 6px 16px rgba(15, 23, 42, 0.14), 0 1px 4px rgba(15, 23, 42, 0.08);
+}
+
+.monaco-workbench.vs .aexus-ide-filter-chip.is-dragging.active,
+.monaco-workbench.hc-light .aexus-ide-filter-chip.is-dragging.active {
+	background: #E0F2FE;
+	color: #0369A1;
+}
+
+.monaco-workbench.vs .aexus-ide-filter-chip.is-settling,
+.monaco-workbench.hc-light .aexus-ide-filter-chip.is-settling {
+	box-shadow: 0 2px 6px rgba(15, 23, 42, 0.08);
+}
+
+.monaco-workbench.vs .aexus-ide-session-row,
+.monaco-workbench.hc-light .aexus-ide-session-row {
+	background: #FFFFFF;
+	border-color: rgba(15, 23, 42, 0.08);
+}
+
+.monaco-workbench.vs .aexus-ide-session-row:hover,
+.monaco-workbench.vs .aexus-ide-session-row:focus-visible,
+.monaco-workbench.vs .aexus-ide-session-row.is-renaming,
+.monaco-workbench.hc-light .aexus-ide-session-row:hover,
+.monaco-workbench.hc-light .aexus-ide-session-row:focus-visible,
+.monaco-workbench.hc-light .aexus-ide-session-row.is-renaming {
+	background: #F8FAFC;
+	border-color: rgba(2, 132, 199, 0.34);
+}
+
+.monaco-workbench.vs .aexus-ide-session-title-input,
+.monaco-workbench.hc-light .aexus-ide-session-title-input {
+	background: #FFFFFF;
+	color: #0F172A;
+	border-color: #0284C7;
+	box-shadow: 0 0 0 1px rgba(2, 132, 199, 0.22);
+}
+
+.monaco-workbench.vs .aexus-ide-session-card.is-session-dragging,
+.monaco-workbench.hc-light .aexus-ide-session-card.is-session-dragging {
+	background: #FFFFFF;
+	border-color: rgba(2, 132, 199, 0.55);
+	box-shadow: 0 10px 24px rgba(15, 23, 42, 0.14), 0 2px 6px rgba(15, 23, 42, 0.08), 0 0 0 1px rgba(2, 132, 199, 0.32);
+}
+
+.monaco-workbench.vs .aexus-ide-session-card.is-session-settling,
+.monaco-workbench.hc-light .aexus-ide-session-card.is-session-settling {
+	box-shadow: 0 2px 8px rgba(15, 23, 42, 0.08);
+}
+
+.monaco-workbench.vs .aexus-ide-session-host-tag {
+	background: rgba(2, 132, 199, 0.10);
+	border-color: rgba(2, 132, 199, 0.28);
+	color: #0369A1;
+}
+
+.monaco-workbench.hc-light .aexus-ide-session-host-tag {
+	background: rgba(12, 74, 110, 0.10);
+	border-color: rgba(12, 74, 110, 0.38);
+	color: #0C4A6E;
+}
+
+.monaco-workbench.vs .aexus-ide-chat-error-bar {
+	background: #FEF2F2;
+	border-color: rgba(220, 38, 38, 0.30);
+	color: #991B1B;
+}
+
+.monaco-workbench.hc-light .aexus-ide-chat-error-bar {
+	background: #FEF2F2;
+	border-color: rgba(127, 29, 29, 0.40);
+	color: #7F1D1D;
+}
+
+.monaco-workbench.vs .aexus-ide-sessions-trigger,
+.monaco-workbench.hc-light .aexus-ide-sessions-trigger {
+	background: #FFFFFF;
+	border-color: rgba(15, 23, 42, 0.14);
+	color: #0F172A;
+	box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+}
+
+.monaco-workbench.vs .aexus-ide-sessions-trigger[data-remote="true"] {
+	background: #F0F9FF;
+	border-color: rgba(2, 132, 199, 0.32);
+	color: #0369A1;
+}
+
+.monaco-workbench.hc-light .aexus-ide-sessions-trigger[data-remote="true"] {
+	background: #F0F9FF;
+	border-color: rgba(12, 74, 110, 0.42);
+	color: #0C4A6E;
+}
+
+.monaco-workbench.vs .aexus-ide-sessions-trigger[data-remote="true"] .codicon {
+	color: #0369A1;
+}
+
+.monaco-workbench.hc-light .aexus-ide-sessions-trigger[data-remote="true"] .codicon {
+	color: #0C4A6E;
+}
+
+.monaco-workbench.vs .aexus-ide-sessions-trigger:hover .aexus-agent-fusion-icon,
+.monaco-workbench.vs .aexus-ide-tool-btn:hover .aexus-agent-fusion-icon,
+.monaco-workbench.hc-light .aexus-ide-sessions-trigger:hover .aexus-agent-fusion-icon,
+.monaco-workbench.hc-light .aexus-ide-tool-btn:hover .aexus-agent-fusion-icon {
+	filter: drop-shadow(0 0 3px rgba(79, 70, 229, 0.32));
 }

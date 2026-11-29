@@ -6,13 +6,16 @@
 import { addDisposableListener, EventType } from '../../../../base/browser/dom.js';
 import { mainWindow } from '../../../../base/browser/window.js';
 import { Disposable, DisposableStore } from '../../../../base/common/lifecycle.js';
-import { localize } from '../../../../nls.js';
 import {
 	canonicalEdgePairKey,
 	IAdeTicketTransferAnimationEvent,
 	IAdeTicketTransferHop,
 } from '../../../../platform/ade/common/adeModels.js';
-import { normalizeAdeNodeColor, resolveAdeNodeColorHex } from '../../../../platform/ade/common/adeNodeColors.js';
+import {
+	normalizeAdeNodeColor,
+	resolveAdeAutoCardAccent,
+	resolveAdeNodeColorHex,
+} from '../../../../platform/ade/common/adeNodeColors.js';
 import {
 	computeOrchestrationMultiAnchorRoutes,
 	detourPolylineAroundPillBoxes,
@@ -29,7 +32,6 @@ import {
 	OrchestrationLayoutMode,
 	reanchorOrchestrationRoute,
 } from '../../../../platform/ade/common/adeOrchestrationLayout.js';
-import { adeBi } from '../common/adeLocalization.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
@@ -75,6 +77,81 @@ export function computePolylineLength(points: readonly { readonly x: number; rea
 	return total;
 }
 
+export interface IEdgeArcLengthLut {
+	readonly coords: Float32Array;
+	readonly cumLen: Float32Array;
+	readonly totalLength: number;
+	readonly count: number;
+}
+
+export function buildPolylineArcLengthLut(
+	points: readonly { readonly x: number; readonly y: number }[],
+): IEdgeArcLengthLut {
+	const count = points.length;
+	const coords = new Float32Array(count * 2);
+	const cumLen = new Float32Array(count);
+	let total = 0;
+	for (let i = 0; i < count; i++) {
+		const p = points[i];
+		coords[i * 2] = p.x;
+		coords[i * 2 + 1] = p.y;
+		if (i > 0) {
+			const prev = points[i - 1];
+			total += Math.hypot(p.x - prev.x, p.y - prev.y);
+		}
+		cumLen[i] = total;
+	}
+	return {
+		coords,
+		cumLen,
+		totalLength: Math.max(1, total),
+		count,
+	};
+}
+
+export function sampleArcLengthLut(
+	lut: IEdgeArcLengthLut,
+	arcLen: number,
+): { readonly x: number; readonly y: number } {
+	const n = lut.count;
+	if (n === 0) {
+		return { x: 0, y: 0 };
+	}
+	if (n === 1) {
+		return { x: lut.coords[0], y: lut.coords[1] };
+	}
+	const maxLen = lut.cumLen[n - 1];
+	if (arcLen <= 0 || maxLen <= 0.001) {
+		return { x: lut.coords[0], y: lut.coords[1] };
+	}
+	if (arcLen >= maxLen) {
+		return { x: lut.coords[(n - 1) * 2], y: lut.coords[(n - 1) * 2 + 1] };
+	}
+	// Binary search for segment [lo, lo + 1] containing arcLen
+	let lo = 0;
+	let hi = n - 2;
+	while (lo < hi) {
+		const mid = (lo + hi) >>> 1;
+		if (lut.cumLen[mid + 1] < arcLen) {
+			lo = mid + 1;
+		} else {
+			hi = mid;
+		}
+	}
+	const s0 = lut.cumLen[lo];
+	const s1 = lut.cumLen[lo + 1];
+	const seg = s1 - s0;
+	const t = seg > 0.001 ? Math.max(0, Math.min(1, (arcLen - s0) / seg)) : 0;
+	const x0 = lut.coords[lo * 2];
+	const y0 = lut.coords[lo * 2 + 1];
+	const x1 = lut.coords[(lo + 1) * 2];
+	const y1 = lut.coords[(lo + 1) * 2 + 1];
+	return {
+		x: x0 + (x1 - x0) * t,
+		y: y0 + (y1 - y0) * t,
+	};
+}
+
 export function samplePolylineAtArcLength(
 	points: readonly { readonly x: number; readonly y: number }[],
 	arcLen: number,
@@ -112,11 +189,44 @@ export function measureSvgPillWidth(text: string, padPx: number, minW: number, m
 }
 
 export function resolveArrowMarkerUrlForColor(rawColor: string | undefined, fallbackId: string): string {
-	const norm = normalizeAdeNodeColor(rawColor);
+	const mappedRaw = rawColor === 'tangerine' ? 'orange' : rawColor;
+	const norm = normalizeAdeNodeColor(mappedRaw);
 	if (norm && !norm.startsWith('#')) {
 		return `url(#ade-mission-arrow-preset-${norm})`;
 	}
 	return `url(#${fallbackId})`;
+}
+
+function resolveOrchestrationEdgeAccent(
+	fromNode: IOrchestrationGraphNode,
+	toNode: IOrchestrationGraphNode,
+	isWhiteboardLink: boolean,
+): { readonly hex: string; readonly markerToken: string | undefined } {
+	if (isWhiteboardLink) {
+		const rawToken = toNode.kind === 'whiteboard' ? (toNode.color ?? fromNode.color) : (fromNode.color ?? toNode.color);
+		return {
+			hex: resolveAdeNodeColorHex(rawToken) ?? '#a78bfa',
+			markerToken: rawToken,
+		};
+	}
+	const explicitToken = toNode.color ?? fromNode.color;
+	const explicitHex = resolveAdeNodeColorHex(explicitToken);
+	if (explicitHex) {
+		return { hex: explicitHex, markerToken: explicitToken };
+	}
+	const autoAccent = resolveAdeAutoCardAccent({
+		isTopRole: toNode.isTopRole,
+		level: toNode.tier,
+		agentId: toNode.id,
+		departmentId: toNode.departmentId,
+		department: toNode.department,
+		roleLabel: toNode.label,
+		roleSummary: toNode.roleSummary,
+	});
+	return {
+		hex: autoAccent.hex,
+		markerToken: autoAccent.paletteId,
+	};
 }
 
 // ============================================================================
@@ -189,6 +299,7 @@ export interface IRenderedEdgeHandle {
 	route: IOrchestrationRoutedEdge;
 	bbox: IMissionEdgeObstacle;
 	cachedTotalLength?: number;
+	arcLengthLut?: IEdgeArcLengthLut;
 }
 
 export interface IAdeActiveTicketTransferSnapshot {
@@ -224,48 +335,21 @@ interface IActiveFlowParticleItem {
 	segmentDurationsMs: readonly number[];
 }
 
-function measureSvgPathLength(pathEl: SVGPathElement, fallbackPoints: readonly { readonly x: number; readonly y: number }[]): number {
-	try {
-		if (typeof pathEl.getTotalLength === 'function') {
-			const len = pathEl.getTotalLength();
-			if (Number.isFinite(len) && len > 0.05) {
-				return len;
-			}
-		}
-	} catch {
-		// Fall back to exact polyline length if browser/DOM environment hasn't laid out SVG geometry
+export function getOrBuildEdgeArcLengthLut(handle: IRenderedEdgeHandle): IEdgeArcLengthLut {
+	if (handle.arcLengthLut) {
+		return handle.arcLengthLut;
 	}
-	return Math.max(1, computePolylineLength(fallbackPoints));
+	const lut = buildPolylineArcLengthLut(handle.route.points);
+	handle.arcLengthLut = lut;
+	handle.cachedTotalLength = lut.totalLength;
+	return lut;
 }
 
 export function getOrMeasureEdgeTotalLength(handle: IRenderedEdgeHandle): number {
 	if (typeof handle.cachedTotalLength === 'number' && Number.isFinite(handle.cachedTotalLength) && handle.cachedTotalLength > 0.05) {
 		return handle.cachedTotalLength;
 	}
-	const measured = measureSvgPathLength(handle.path, handle.route.points);
-	handle.cachedTotalLength = measured;
-	return measured;
-}
-
-function sampleSvgPathAtLength(
-	pathEl: SVGPathElement,
-	arcLen: number,
-	totalLen: number,
-	fallbackPoints: readonly { readonly x: number; readonly y: number }[],
-): { readonly x: number; readonly y: number } {
-	const safeTotal = Number.isFinite(totalLen) && totalLen > 0 ? totalLen : 0;
-	const clamped = Math.max(0, Math.min(safeTotal, arcLen));
-	try {
-		if (safeTotal > 0.05 && typeof pathEl.getPointAtLength === 'function') {
-			const pt = pathEl.getPointAtLength(clamped);
-			if (pt && Number.isFinite(pt.x) && Number.isFinite(pt.y)) {
-				return { x: pt.x, y: pt.y };
-			}
-		}
-	} catch {
-		// Fallback below
-	}
-	return samplePolylineAtArcLength(fallbackPoints, clamped);
+	return getOrBuildEdgeArcLengthLut(handle).totalLength;
 }
 
 /**
@@ -576,9 +660,10 @@ export class AdeTicketFlowController extends Disposable {
 			const trail1Arc = Math.max(0, Math.min(activeSeg.length, localArc + wakeSign * 11));
 			const trail2Arc = Math.max(0, Math.min(activeSeg.length, localArc + wakeSign * 22));
 
-			const headPt = sampleSvgPathAtLength(activeSeg.handle.path, localArc, activeSeg.length, activeSeg.handle.route.points);
-			const t1Pt = sampleSvgPathAtLength(activeSeg.handle.path, trail1Arc, activeSeg.length, activeSeg.handle.route.points);
-			const t2Pt = sampleSvgPathAtLength(activeSeg.handle.path, trail2Arc, activeSeg.length, activeSeg.handle.route.points);
+			const activeLut = getOrBuildEdgeArcLengthLut(activeSeg.handle);
+			const headPt = sampleArcLengthLut(activeLut, localArc);
+			const t1Pt = sampleArcLengthLut(activeLut, trail1Arc);
+			const t2Pt = sampleArcLengthLut(activeLut, trail2Arc);
 
 			item.bodyEl.setAttribute('transform', `translate(${headPt.x.toFixed(2)}, ${headPt.y.toFixed(2)})`);
 			item.trail1El.setAttribute('cx', t1Pt.x.toFixed(2));
@@ -665,44 +750,11 @@ export interface IOrchDeptBounds {
 }
 
 export function computeEmptyDeptFallbackPositions(
-	nodes: readonly IOrchestrationGraphNode[],
-	departments: readonly IOrchestrationDepartmentGroup[],
-	positions: ReadonlyMap<string, IMissionNodePosition>,
+	_nodes: readonly IOrchestrationGraphNode[],
+	_departments: readonly IOrchestrationDepartmentGroup[],
+	_positions: ReadonlyMap<string, IMissionNodePosition>,
 ): readonly IMissionNodePosition[] {
-	if (departments.length === 0) {
-		return [];
-	}
-	const nodeById = new Map(nodes.map(n => [n.id, n]));
-	let globalMaxX = 120;
-	let globalMinY = 140;
-	let hasPlacedNode = false;
-	for (const n of nodes) {
-		const p = positions.get(n.id);
-		if (!p) {
-			continue;
-		}
-		const sz = getOrchestrationNodeSize(n);
-		globalMaxX = Math.max(globalMaxX, p.x + sz.width / 2);
-		globalMinY = hasPlacedNode ? Math.min(globalMinY, p.y - sz.height / 2) : (p.y - sz.height / 2);
-		hasPlacedNode = true;
-	}
-	const extras: IMissionNodePosition[] = [];
-	let emptyIndex = 0;
-	for (const dept of departments) {
-		const allIds = [...new Set([...dept.nodeIds, ...dept.whiteboardIds])];
-		const hasMemberPos = allIds.some(nid => nodeById.has(nid) && positions.has(nid));
-		if (hasMemberPos) {
-			continue;
-		}
-		const emptyH = 184;
-		const center = positions.get(dept.id) ?? {
-			x: Math.round(hasPlacedNode ? globalMaxX + 260 : 340),
-			y: Math.round((hasPlacedNode ? globalMinY + 90 : 220) + emptyIndex * (emptyH + 54)),
-		};
-		emptyIndex++;
-		extras.push(center, { x: center.x + 200, y: center.y + 120 });
-	}
-	return extras;
+	return [];
 }
 
 export interface IOrchDeptRenderContext {
@@ -720,58 +772,15 @@ export interface IOrchDeptRenderContext {
 }
 
 export function renderOrchestrationDepartmentRegions(
-	nodes: readonly IOrchestrationGraphNode[],
-	departments: readonly IOrchestrationDepartmentGroup[],
-	positions: ReadonlyMap<string, IMissionNodePosition>,
+	_nodes: readonly IOrchestrationGraphNode[],
+	_departments: readonly IOrchestrationDepartmentGroup[],
+	_positions: ReadonlyMap<string, IMissionNodePosition>,
 	ctx: IOrchDeptRenderContext,
-	forceRebuild = false,
+	_forceRebuild = false,
 ): readonly IOrchDeptBounds[] {
-	if (departments.length === 0) {
-		ctx.deptDisposables.clear();
-		ctx.deptHandles.clear();
-		ctx.deptPillRectById.clear();
-		while (ctx.cloudTerritoriesLayerEl.firstChild) {
-			ctx.cloudTerritoriesLayerEl.removeChild(ctx.cloudTerritoriesLayerEl.firstChild);
-		}
-		return [];
-	}
-
-	// Compute nesting depth (`innermost = 0`, outer parents get extra padding so nested department frames never overlap!)
-	const childDeptsByParent = new Map<string, string[]>();
-	for (const d of departments) {
-		if (d.parentDeptId) {
-			const arr = childDeptsByParent.get(d.parentDeptId) ?? [];
-			arr.push(d.id);
-			childDeptsByParent.set(d.parentDeptId, arr);
-		}
-	}
-	const nestLevelMemo = new Map<string, number>();
-	const computeNestPaddingLevel = (deptId: string, seen = new Set<string>()): number => {
-		if (nestLevelMemo.has(deptId)) {
-			return nestLevelMemo.get(deptId)!;
-		}
-		if (seen.has(deptId)) {
-			return 0;
-		}
-		seen.add(deptId);
-		const children = childDeptsByParent.get(deptId) ?? [];
-		let maxChild = -1;
-		for (const cid of children) {
-			maxChild = Math.max(maxChild, computeNestPaddingLevel(cid, seen));
-		}
-		const lvl = maxChild + 1;
-		nestLevelMemo.set(deptId, lvl);
-		return lvl;
-	};
-	for (const d of departments) {
-		computeNestPaddingLevel(d.id);
-	}
-
-	const canPatchInPlace = !forceRebuild
-		&& ctx.deptHandles.size === departments.length
-		&& departments.every(d => ctx.deptHandles.has(d.id));
-
-	if (!canPatchInPlace) {
+	// Giant department background bounding boxes intentionally disabled:
+	// Department membership is displayed cleanly on each Staff/Whiteboard card badge.
+	if (ctx.deptHandles.size > 0 || ctx.deptPillRectById.size > 0 || ctx.cloudTerritoriesLayerEl.firstChild) {
 		ctx.deptDisposables.clear();
 		ctx.deptHandles.clear();
 		ctx.deptPillRectById.clear();
@@ -779,325 +788,7 @@ export function renderOrchestrationDepartmentRegions(
 			ctx.cloudTerritoriesLayerEl.removeChild(ctx.cloudTerritoriesLayerEl.firstChild);
 		}
 	}
-
-	const nodeById = new Map(nodes.map(n => [n.id, n]));
-	let globalMaxX = 120;
-	let globalMinY = 140;
-	let hasPlacedNode = false;
-	for (const n of nodes) {
-		const p = positions.get(n.id);
-		if (!p) {
-			continue;
-		}
-		const sz = getOrchestrationNodeSize(n);
-		globalMaxX = Math.max(globalMaxX, p.x + sz.width / 2);
-		globalMinY = hasPlacedNode ? Math.min(globalMinY, p.y - sz.height / 2) : (p.y - sz.height / 2);
-		hasPlacedNode = true;
-	}
-
-	const allBounds: IOrchDeptBounds[] = [];
-	const boundsByDeptId = new Map<string, IOrchDeptBounds>();
-	let emptyIndex = 0;
-
-	// Compute bounds inner-to-outer first so outer department frames cleanly wrap inner sub-department frames!
-	const innerFirstOrder = [...departments].sort(
-		(a, b) => (nestLevelMemo.get(a.id) ?? 0) - (nestLevelMemo.get(b.id) ?? 0),
-	);
-	const computedBoxByDept = new Map<string, {
-		readonly boxX: number;
-		readonly boxY: number;
-		readonly boxW: number;
-		readonly boxH: number;
-		readonly isEmptyGroup: boolean;
-		readonly emptyCenter?: IMissionNodePosition;
-		readonly allDeptMemberIds: readonly string[];
-	}>();
-
-	for (const dept of innerFirstOrder) {
-		let minX = Infinity;
-		let maxX = -Infinity;
-		let minY = Infinity;
-		let maxY = -Infinity;
-		let count = 0;
-		const allDeptMemberIds = [...new Set([...dept.nodeIds, ...dept.whiteboardIds])];
-		for (const nid of allDeptMemberIds) {
-			const n = nodeById.get(nid);
-			const p = positions.get(nid);
-			if (!n || !p) {
-				continue;
-			}
-			const sz = getOrchestrationNodeSize(n);
-			minX = Math.min(minX, p.x - sz.width / 2);
-			maxX = Math.max(maxX, p.x + sz.width / 2);
-			minY = Math.min(minY, p.y - sz.height / 2);
-			maxY = Math.max(maxY, p.y + sz.height / 2);
-			count++;
-		}
-		for (const childDeptId of childDeptsByParent.get(dept.id) ?? []) {
-			const childBox = boundsByDeptId.get(childDeptId);
-			if (childBox) {
-				minX = Math.min(minX, childBox.minX);
-				maxX = Math.max(maxX, childBox.maxX);
-				minY = Math.min(minY, childBox.minY);
-				maxY = Math.max(maxY, childBox.maxY);
-				count++;
-			}
-		}
-
-		const isEmptyGroup = count === 0 || !Number.isFinite(minX);
-		let boxX: number;
-		let boxY: number;
-		let boxW: number;
-		let boxH: number;
-		let emptyCenter: IMissionNodePosition | undefined;
-		if (isEmptyGroup) {
-			const emptyW = 368;
-			const emptyH = 184;
-			const explicitPos = positions.get(dept.id);
-			emptyCenter = explicitPos ?? {
-				x: Math.round(hasPlacedNode ? globalMaxX + 260 : 340),
-				y: Math.round((hasPlacedNode ? globalMinY + 90 : 220) + emptyIndex * (emptyH + 54)),
-			};
-			emptyIndex++;
-			boxX = Math.round(emptyCenter.x - emptyW / 2);
-			boxY = Math.round(emptyCenter.y - emptyH / 2);
-			boxW = emptyW;
-			boxH = emptyH;
-		} else {
-			const hasNestedChildren = (childDeptsByParent.get(dept.id)?.length ?? 0) > 0;
-			const padX = hasNestedChildren ? 26 : 36;
-			const padTop = hasNestedChildren ? 38 : 44;
-			const padBottom = hasNestedChildren ? 24 : 30;
-			boxX = Math.round(minX - padX);
-			boxY = Math.round(minY - padTop);
-			boxW = Math.round(maxX - minX + padX * 2);
-			boxH = Math.round(maxY - minY + padTop + padBottom);
-		}
-
-		boundsByDeptId.set(dept.id, {
-			id: dept.id,
-			minX: boxX,
-			minY: boxY,
-			maxX: boxX + boxW,
-			maxY: boxY + boxH,
-		});
-		computedBoxByDept.set(dept.id, {
-			boxX,
-			boxY,
-			boxW,
-			boxH,
-			isEmptyGroup,
-			emptyCenter,
-			allDeptMemberIds,
-		});
-	}
-
-	// Render outer-to-inner (`departments` is already sorted outer-to-inner)
-	for (let idx = 0; idx < departments.length; idx++) {
-		const dept = departments[idx];
-		const geom = computedBoxByDept.get(dept.id)!;
-		const { boxX, boxY, boxW, boxH, isEmptyGroup, emptyCenter, allDeptMemberIds } = geom;
-
-		const colorIdx = idx % 5;
-		const deptColoredStaff = dept.nodeIds
-			.map(nid => nodeById.get(nid))
-			.filter((n): n is IOrchestrationGraphNode => Boolean(n && resolveAdeNodeColorHex(n.color)))
-			.sort((a, b) => (a.tier ?? 99) - (b.tier ?? 99));
-		const deptAccentHex = resolveAdeNodeColorHex(dept.color) ?? resolveAdeNodeColorHex(deptColoredStaff[0]?.color);
-
-		let activeStaffCount = 0;
-		for (const nid of dept.nodeIds) {
-			if (ctx.activeStaffNodeIds?.has(nid)) {
-				activeStaffCount++;
-			}
-		}
-
-		const staffCount = dept.nodeIds.length;
-		const wbPart = dept.whiteboardIds.length > 0 ? ` · ${dept.whiteboardIds.length} WB` : '';
-		const activePart = activeStaffCount > 0
-			? ` · ${adeBi(localize('adeOrchDeptActiveCount', "{0} active", activeStaffCount), '{0} 活跃', activeStaffCount)}`
-			: '';
-		const titleText = `${dept.name} (${staffCount}${wbPart}${activePart})`;
-		const pillW = measureSvgPillWidth(titleText, 40, 124, 340);
-		const pillX = boxX + 16;
-		const pillY = boxY - 12;
-
-		allBounds.push({
-			id: dept.id,
-			minX: boxX,
-			minY: boxY,
-			maxX: boxX + boxW,
-			maxY: boxY + boxH,
-			colorHex: deptAccentHex,
-		});
-
-		const existing = canPatchInPlace ? ctx.deptHandles.get(dept.id) : undefined;
-		if (existing) {
-			existing.dept = dept;
-			existing.memberIds = allDeptMemberIds;
-			existing.emptyCenter = emptyCenter;
-			existing.boxX = boxX;
-			existing.boxY = boxY;
-			existing.boxW = boxW;
-			existing.boxH = boxH;
-			existing.x = pillX;
-			existing.y = boxY;
-			existing.w = pillW;
-			existing.group.setAttribute('data-ade-dept-region', dept.name);
-			existing.group.setAttribute('data-ade-dept-id', dept.id);
-			existing.group.classList.toggle('has-custom-dept-accent', Boolean(deptAccentHex));
-			existing.group.classList.toggle('is-empty-group', isEmptyGroup);
-			existing.group.classList.toggle('has-active-staff', activeStaffCount > 0);
-			if (deptAccentHex) {
-				existing.group.style.setProperty('--ade-dept-accent', deptAccentHex);
-			} else {
-				existing.group.style.removeProperty('--ade-dept-accent');
-			}
-			existing.frameRect.setAttribute('x', String(boxX));
-			existing.frameRect.setAttribute('y', String(boxY));
-			existing.frameRect.setAttribute('width', String(boxW));
-			existing.frameRect.setAttribute('height', String(boxH));
-			existing.pillGroup.setAttribute('data-ade-dept-name', dept.name);
-			existing.pillGroup.setAttribute('data-ade-dept-id', dept.id);
-			existing.pillBg.setAttribute('x', String(pillX));
-			existing.pillBg.setAttribute('y', String(pillY));
-			existing.pillBg.setAttribute('width', String(pillW));
-			let gi = 0;
-			for (let r = 0; r < 3; r++) {
-				for (let c = 0; c < 2; c++) {
-					const dot = existing.grips[gi++];
-					if (dot) {
-						dot.setAttribute('cx', String(pillX + 12 + c * 4));
-						dot.setAttribute('cy', String(pillY + 8 + r * 4));
-					}
-				}
-			}
-			existing.pillText.setAttribute('x', String(pillX + 24));
-			existing.pillText.setAttribute('y', String(boxY + 1));
-			if (existing.pillText.textContent !== titleText) {
-				existing.pillText.textContent = titleText;
-			}
-			if (isEmptyGroup) {
-				if (!existing.emptyHint) {
-					const hintText = svgEl('text', {
-						class: 'ade-orch-dept-empty-hint',
-						x: String(Math.round(boxX + boxW / 2)),
-						y: String(Math.round(boxY + boxH / 2 + 4)),
-					});
-					hintText.textContent = adeBi(localize('adeOrchEmptyGroupHint', "Empty Department"), '空部门');
-					existing.group.insertBefore(hintText, existing.pillGroup);
-					existing.emptyHint = hintText;
-				} else {
-					existing.emptyHint.setAttribute('x', String(Math.round(boxX + boxW / 2)));
-					existing.emptyHint.setAttribute('y', String(Math.round(boxY + boxH / 2 + 4)));
-				}
-			} else if (existing.emptyHint) {
-				existing.emptyHint.remove();
-				existing.emptyHint = undefined;
-			}
-			ctx.deptPillRectById.set(dept.id, { dept, x: pillX, y: boxY, w: pillW });
-			continue;
-		}
-
-		const group = svgEl('g', {
-			class: `ade-orch-dept-region dept-color-${colorIdx}${deptAccentHex ? ' has-custom-dept-accent' : ''}${isEmptyGroup ? ' is-empty-group' : ''}${activeStaffCount > 0 ? ' has-active-staff' : ''}`,
-			'data-ade-dept-region': dept.name,
-			'data-ade-dept-id': dept.id,
-		});
-		if (deptAccentHex) {
-			group.style.setProperty('--ade-dept-accent', deptAccentHex);
-		}
-		const frameRect = svgEl('rect', {
-			class: 'ade-orch-dept-frame',
-			x: String(boxX),
-			y: String(boxY),
-			width: String(boxW),
-			height: String(boxH),
-			rx: '18',
-		});
-		group.appendChild(frameRect);
-
-		let emptyHint: SVGTextElement | undefined;
-		if (isEmptyGroup) {
-			emptyHint = svgEl('text', {
-				class: 'ade-orch-dept-empty-hint',
-				x: String(Math.round(boxX + boxW / 2)),
-				y: String(Math.round(boxY + boxH / 2 + 4)),
-			});
-			emptyHint.textContent = adeBi(localize('adeOrchEmptyGroupHint', "Empty Department"), '空部门');
-			group.appendChild(emptyHint);
-		}
-
-		const pillGroup = svgEl('g', {
-			class: 'ade-orch-dept-pill-group',
-			'data-ade-dept-pill': dept.id,
-			'data-ade-dept-name': dept.name,
-			'data-ade-dept-id': dept.id,
-		});
-		const pillBg = svgEl('rect', {
-			class: 'ade-orch-dept-pill-bg',
-			x: String(pillX),
-			y: String(pillY),
-			width: String(pillW),
-			height: '24',
-			rx: '12',
-		});
-		pillGroup.appendChild(pillBg);
-
-		const grips: SVGCircleElement[] = [];
-		for (let r = 0; r < 3; r++) {
-			for (let c = 0; c < 2; c++) {
-				const dot = svgEl('circle', {
-					class: 'ade-orch-dept-grip',
-					cx: String(pillX + 12 + c * 4),
-					cy: String(pillY + 8 + r * 4),
-					r: '1.1',
-				});
-				pillGroup.appendChild(dot);
-				grips.push(dot);
-			}
-		}
-
-		const pillText = svgEl('text', {
-			class: 'ade-orch-dept-pill-text',
-			x: String(pillX + 24),
-			y: String(boxY + 1),
-		});
-		pillText.textContent = titleText;
-		pillGroup.appendChild(pillText);
-		group.appendChild(pillGroup);
-		ctx.cloudTerritoriesLayerEl.appendChild(group);
-
-		const handle: IOrchDeptHandle = {
-			dept,
-			group,
-			frameRect,
-			pillGroup,
-			pillBg,
-			pillText,
-			grips,
-			emptyHint,
-			memberIds: allDeptMemberIds,
-			emptyCenter,
-			boxX,
-			boxY,
-			boxW,
-			boxH,
-			x: pillX,
-			y: boxY,
-			w: pillW,
-		};
-		ctx.deptHandles.set(dept.id, handle);
-		ctx.deptPillRectById.set(dept.id, { dept, x: pillX, y: boxY, w: pillW });
-		ctx.bindDepartmentPillInteractions(
-			pillGroup,
-			() => handle.dept,
-			() => handle.memberIds,
-			() => handle.emptyCenter,
-		);
-	}
-
-	return allBounds;
+	return [];
 }
 
 export interface IOrchEdgesRenderContext {
@@ -1106,7 +797,10 @@ export interface IOrchEdgesRenderContext {
 	readonly edgeHandles: Map<string, IRenderedEdgeHandle>;
 	readonly edgeHandleByPairKey: Map<string, IRenderedEdgeHandle>;
 	readonly orchAnchorButtons: ReadonlyMap<string, HTMLButtonElement>;
+	readonly occupiedAnchorKeys?: Map<string, { readonly kindCls: 'is-wb-anchor' | 'is-bidir-anchor'; readonly accent: string }>;
 	readonly deptPillRectById: ReadonlyMap<string, { readonly dept: IOrchestrationDepartmentGroup; readonly x: number; readonly y: number; readonly w: number }>;
+	readonly occupiedAnchorPins?: Map<HTMLButtonElement, string>;
+	readonly prevCardObstacles?: Map<string, IMissionEdgeObstacle>;
 	readonly selectedEdgePairKey: string | undefined;
 	readonly layoutMode?: 'TD' | 'LR';
 	readonly onHoverStaffEdge?: (edgePairKey: string, clientX: number, clientY: number) => void;
@@ -1121,7 +815,7 @@ export interface IOrchEdgesRenderContext {
  * - Every staff parent-child edge is STRICTLY bidirectional (`marker-start` AND `marker-end` bound simultaneously).
  * - Every whiteboard attachment edge is dashed with `outset = 0` and ZERO arrowheads.
  * - ZERO `<title>` elements on edges (`plan.md` §8.4.1).
- * - Preserves existing DOM handles in-place during card drag or incremental updates so active 3000ms animations never reset!
+ * - Incremental O(degree) drag updates + occupied-anchor diffing so 120Hz dragging touches zero unrelated DOM/edges.
  */
 export function renderOrchestrationMultiAnchorEdges(
 	nodes: readonly IOrchestrationGraphNode[],
@@ -1133,14 +827,26 @@ export function renderOrchestrationMultiAnchorEdges(
 	options?: {
 		readonly forceRebuild?: boolean;
 		readonly movedNodeId?: string;
+		readonly movedNodeIds?: ReadonlySet<string>;
 	},
 ): { readonly rebuilt: boolean } {
-	for (const pin of ctx.orchAnchorButtons.values()) {
-		pin.classList.remove('is-occupied', 'is-bidir-anchor', 'is-wb-anchor');
-		pin.style.removeProperty('--pin-accent');
-	}
+	const clearAllOccupiedPins = () => {
+		if (ctx.occupiedAnchorPins) {
+			for (const pin of ctx.occupiedAnchorPins.keys()) {
+				pin.classList.remove('is-occupied', 'is-bidir-anchor', 'is-wb-anchor');
+				pin.style.removeProperty('--pin-accent');
+			}
+			ctx.occupiedAnchorPins.clear();
+		} else {
+			for (const pin of ctx.orchAnchorButtons.values()) {
+				pin.classList.remove('is-occupied', 'is-bidir-anchor', 'is-wb-anchor');
+				pin.style.removeProperty('--pin-accent');
+			}
+		}
+	};
 
 	if (edges.length === 0) {
+		clearAllOccupiedPins();
 		ctx.edgeDisposables.clear();
 		ctx.edgeHandles.clear();
 		ctx.edgeHandleByPairKey.clear();
@@ -1155,17 +861,30 @@ export function renderOrchestrationMultiAnchorEdges(
 		&& edges.every(e => ctx.edgeHandles.has(e.id));
 
 	if (!canPatchInPlace) {
+		clearAllOccupiedPins();
 		ctx.edgeDisposables.clear();
 		ctx.edgeHandles.clear();
 		ctx.edgeHandleByPairKey.clear();
 		while (ctx.edgesLayerEl.firstChild) {
 			ctx.edgesLayerEl.removeChild(ctx.edgesLayerEl.firstChild);
 		}
+	} else if (!ctx.occupiedAnchorPins) {
+		for (const pin of ctx.orchAnchorButtons.values()) {
+			pin.classList.remove('is-occupied', 'is-bidir-anchor', 'is-wb-anchor');
+			pin.style.removeProperty('--pin-accent');
+		}
 	}
+
+	const effectiveMovedIds: ReadonlySet<string> | undefined = options?.movedNodeIds && options.movedNodeIds.size > 0
+		? options.movedNodeIds
+		: (options?.movedNodeId ? new Set([options.movedNodeId]) : undefined);
 
 	const nodeById = new Map(nodes.map(n => [n.id, n]));
 	const allObstacles: Array<{ readonly id: string; readonly box: IMissionEdgeObstacle }> = [];
 	const rawCardBoxes: IMissionEdgeObstacle[] = [];
+	const nextCardObstacles = new Map<string, IMissionEdgeObstacle>();
+	const dirtyObstacleZones: IMissionEdgeObstacle[] = [];
+
 	for (const n of nodes) {
 		const p = positions.get(n.id);
 		if (!p) {
@@ -1178,15 +897,38 @@ export function renderOrchestrationMultiAnchorEdges(
 			minY: p.y - sz.height / 2,
 			maxY: p.y + sz.height / 2,
 		});
-		allObstacles.push({
-			id: n.id,
-			box: {
-				minX: p.x - sz.width / 2 - 10,
-				maxX: p.x + sz.width / 2 + 10,
-				minY: p.y - sz.height / 2 - 10,
-				maxY: p.y + sz.height / 2 + 10,
-			},
-		});
+		const obstacleBox: IMissionEdgeObstacle = {
+			minX: p.x - sz.width / 2 - 10,
+			maxX: p.x + sz.width / 2 + 10,
+			minY: p.y - sz.height / 2 - 10,
+			maxY: p.y + sz.height / 2 + 10,
+		};
+		allObstacles.push({ id: n.id, box: obstacleBox });
+		nextCardObstacles.set(n.id, obstacleBox);
+		if (canPatchInPlace && effectiveMovedIds?.has(n.id)) {
+			dirtyObstacleZones.push({
+				minX: obstacleBox.minX - 18,
+				maxX: obstacleBox.maxX + 18,
+				minY: obstacleBox.minY - 18,
+				maxY: obstacleBox.maxY + 18,
+			});
+			const prevBox = ctx.prevCardObstacles?.get(n.id);
+			if (prevBox) {
+				dirtyObstacleZones.push({
+					minX: prevBox.minX - 18,
+					maxX: prevBox.maxX + 18,
+					minY: prevBox.minY - 18,
+					maxY: prevBox.maxY + 18,
+				});
+			}
+		}
+	}
+
+	if (ctx.prevCardObstacles) {
+		ctx.prevCardObstacles.clear();
+		for (const [id, box] of nextCardObstacles) {
+			ctx.prevCardObstacles.set(id, box);
+		}
 	}
 
 	const deptPillBoxes: IMissionEdgeObstacle[] = [];
@@ -1199,15 +941,30 @@ export function renderOrchestrationMultiAnchorEdges(
 		});
 	}
 
-	// During single-node drag, re-anchor existing routes cleanly with `reanchorOrchestrationRoute`;
-	// otherwise compute full multi-anchor slot routing.
-	const rawRoutes = (canPatchInPlace && options?.movedNodeId)
+	const isIncrementalDrag = Boolean(canPatchInPlace && effectiveMovedIds && effectiveMovedIds.size > 0);
+	const rawRoutes = isIncrementalDrag
 		? undefined
 		: computeOrchestrationMultiAnchorRoutes(nodes, edges, positions, {
 			direction,
 			cornerRadius: ORCH_CORNER_RADIUS,
 			layoutMode,
 		});
+
+	const nextOccupiedPins = new Map<HTMLButtonElement, { readonly kindCls: 'is-wb-anchor' | 'is-bidir-anchor'; readonly accent: string; readonly sig: string }>();
+	const nextOccupiedKeys = ctx.occupiedAnchorKeys ? new Map<string, { readonly kindCls: 'is-wb-anchor' | 'is-bidir-anchor'; readonly accent: string }>() : undefined;
+	const recordPin = (anchorKey: string, isWhiteboardLink: boolean, accent: string) => {
+		const kindCls: 'is-wb-anchor' | 'is-bidir-anchor' = isWhiteboardLink ? 'is-wb-anchor' : 'is-bidir-anchor';
+		if (nextOccupiedKeys) {
+			nextOccupiedKeys.set(anchorKey, { kindCls, accent });
+		}
+		const pin = ctx.orchAnchorButtons.get(anchorKey);
+		if (!pin) {
+			return;
+		}
+		nextOccupiedPins.set(pin, { kindCls, accent, sig: `${kindCls}|${accent}` });
+	};
+
+	const reanchorMode: 'TD' | 'LR' = (ctx.layoutMode === 'LR' || layoutMode === 'lr' || direction === 'LR') ? 'LR' : 'TD';
 
 	for (const edge of edges) {
 		const fromNode = nodeById.get(edge.from);
@@ -1218,10 +975,28 @@ export function renderOrchestrationMultiAnchorEdges(
 		const isWhiteboardLink = Boolean(edge.isWhiteboardLink || fromNode.kind === 'whiteboard' || toNode.kind === 'whiteboard');
 		const existing = canPatchInPlace ? ctx.edgeHandles.get(edge.id) : undefined;
 
+		// Fast O(1) skip for completely unaffected edges during interactive card drag
+		if (existing && isIncrementalDrag && effectiveMovedIds) {
+			const touchesMoved = effectiveMovedIds.has(edge.from) || effectiveMovedIds.has(edge.to);
+			if (!touchesMoved) {
+				let intersectsMovedObstacle = false;
+				for (let i = 0; i < dirtyObstacleZones.length; i++) {
+					if (boxesOverlap(dirtyObstacleZones[i], existing.bbox)) {
+						intersectsMovedObstacle = true;
+						break;
+					}
+				}
+				if (!intersectsMovedObstacle) {
+					recordPin(`${edge.from}:${existing.route.fromAnchor.side}:${existing.route.fromAnchor.slot}`, isWhiteboardLink, existing.staticAccentHex);
+					recordPin(`${edge.to}:${existing.route.toAnchor.side}:${existing.route.toAnchor.slot}`, isWhiteboardLink, existing.staticAccentHex);
+					continue;
+				}
+			}
+		}
+
 		let baseRoute: IOrchestrationRoutedEdge | undefined;
-		if (existing && options?.movedNodeId) {
-			if (edge.from === options.movedNodeId || edge.to === options.movedNodeId) {
-				const reanchorMode: 'TD' | 'LR' = (ctx.layoutMode === 'LR' || layoutMode === 'lr' || direction === 'LR') ? 'LR' : 'TD';
+		if (existing && isIncrementalDrag && effectiveMovedIds) {
+			if (effectiveMovedIds.has(edge.from) || effectiveMovedIds.has(edge.to)) {
 				baseRoute = reanchorOrchestrationRoute(edge, existing.route, nodeById, positions, allObstacles, reanchorMode);
 			} else {
 				baseRoute = existing.route;
@@ -1246,22 +1021,11 @@ export function renderOrchestrationMultiAnchorEdges(
 			}
 			: baseRoute;
 
-		const preferredColorToken = isWhiteboardLink
-			? (toNode.kind === 'whiteboard' ? (toNode.color ?? fromNode.color) : (fromNode.color ?? toNode.color))
-			: (toNode.color ?? fromNode.color);
-		const staticAccentHex = resolveAdeNodeColorHex(preferredColorToken) ?? (isWhiteboardLink ? '#a78bfa' : '#38bdf8');
+		const edgeAccent = resolveOrchestrationEdgeAccent(fromNode, toNode, isWhiteboardLink);
+		const staticAccentHex = edgeAccent.hex;
 
-		// Mark occupied perimeter anchor pins
-		const fromPin = ctx.orchAnchorButtons.get(`${edge.from}:${route.fromAnchor.side}:${route.fromAnchor.slot}`);
-		const toPin = ctx.orchAnchorButtons.get(`${edge.to}:${route.toAnchor.side}:${route.toAnchor.slot}`);
-		for (const pin of [fromPin, toPin]) {
-			if (!pin) {
-				continue;
-			}
-			pin.classList.add('is-occupied');
-			pin.style.setProperty('--pin-accent', staticAccentHex);
-			pin.classList.add(isWhiteboardLink ? 'is-wb-anchor' : 'is-bidir-anchor');
-		}
+		recordPin(`${edge.from}:${route.fromAnchor.side}:${route.fromAnchor.slot}`, isWhiteboardLink, staticAccentHex);
+		recordPin(`${edge.to}:${route.toAnchor.side}:${route.toAnchor.slot}`, isWhiteboardLink, staticAccentHex);
 
 		const edgePairKey = isWhiteboardLink
 			? edge.id
@@ -1271,34 +1035,50 @@ export function renderOrchestrationMultiAnchorEdges(
 		// Mandatory dual-arrowheads on ALL staff parent-child edges; ZERO arrowheads on whiteboard links!
 		const baseMarker = isWhiteboardLink
 			? undefined
-			: resolveArrowMarkerUrlForColor(preferredColorToken, 'ade-mission-arrow-bidir');
+			: resolveArrowMarkerUrlForColor(edgeAccent.markerToken, 'ade-mission-arrow-bidir');
 		const activeMarker = isSelected ? 'url(#ade-mission-arrow-active)' : baseMarker;
 
 		if (existing) {
 			existing.route = route;
 			existing.bbox = computeRouteBbox(route.points);
-			existing.staticAccentHex = staticAccentHex;
+			if (existing.staticAccentHex !== staticAccentHex) {
+				existing.staticAccentHex = staticAccentHex;
+				existing.group.style.setProperty('--edge-accent', staticAccentHex);
+			}
 			existing.baseMarkerStart = baseMarker;
 			existing.baseMarkerEnd = baseMarker;
-			existing.group.style.setProperty('--edge-accent', staticAccentHex);
-			existing.group.classList.toggle('is-selected', isSelected);
-			if (isSelected) {
-				existing.group.setAttribute('data-edge-selected', 'true');
-			} else {
-				existing.group.removeAttribute('data-edge-selected');
+			const wasSelected = existing.group.classList.contains('is-selected');
+			if (wasSelected !== isSelected) {
+				existing.group.classList.toggle('is-selected', isSelected);
+				if (isSelected) {
+					existing.group.setAttribute('data-edge-selected', 'true');
+				} else {
+					existing.group.removeAttribute('data-edge-selected');
+				}
 			}
-			existing.group.setAttribute('data-from-anchor', `${route.fromAnchor.side}:${route.fromAnchor.slot}`);
-			existing.group.setAttribute('data-to-anchor', `${route.toAnchor.side}:${route.toAnchor.slot}`);
+			const nextFromAttr = `${route.fromAnchor.side}:${route.fromAnchor.slot}`;
+			const nextToAttr = `${route.toAnchor.side}:${route.toAnchor.slot}`;
+			if (existing.group.getAttribute('data-from-anchor') !== nextFromAttr) {
+				existing.group.setAttribute('data-from-anchor', nextFromAttr);
+			}
+			if (existing.group.getAttribute('data-to-anchor') !== nextToAttr) {
+				existing.group.setAttribute('data-to-anchor', nextToAttr);
+			}
 			if (existing.path.getAttribute('d') !== route.path) {
 				existing.path.setAttribute('d', route.path);
 				existing.hoverStreamPath.setAttribute('d', route.path);
 				existing.hitPath.setAttribute('d', route.path);
 				existing.haloPath.setAttribute('d', route.path);
 				existing.cachedTotalLength = undefined;
+				existing.arcLengthLut = undefined;
 			}
 			if (activeMarker) {
-				existing.path.setAttribute('marker-start', activeMarker);
-				existing.path.setAttribute('marker-end', activeMarker);
+				if (existing.path.getAttribute('marker-start') !== activeMarker) {
+					existing.path.setAttribute('marker-start', activeMarker);
+				}
+				if (existing.path.getAttribute('marker-end') !== activeMarker) {
+					existing.path.setAttribute('marker-end', activeMarker);
+				}
 			} else {
 				existing.path.removeAttribute('marker-start');
 				existing.path.removeAttribute('marker-end');
@@ -1411,6 +1191,42 @@ export function renderOrchestrationMultiAnchorEdges(
 		ctx.edgeHandles.set(edge.id, handle);
 		if (!isWhiteboardLink) {
 			ctx.edgeHandleByPairKey.set(edgePairKey, handle);
+		}
+	}
+
+	// Diff occupied anchor pins in O(occupied) instead of clearing all 20*N pins every frame
+	if (ctx.occupiedAnchorPins) {
+		for (const [pin, prevSig] of [...ctx.occupiedAnchorPins.entries()]) {
+			const next = nextOccupiedPins.get(pin);
+			if (!next) {
+				pin.classList.remove('is-occupied', 'is-bidir-anchor', 'is-wb-anchor');
+				pin.style.removeProperty('--pin-accent');
+				ctx.occupiedAnchorPins.delete(pin);
+			} else if (next.sig !== prevSig) {
+				pin.classList.remove('is-bidir-anchor', 'is-wb-anchor');
+				pin.classList.add('is-occupied', next.kindCls);
+				pin.style.setProperty('--pin-accent', next.accent);
+				ctx.occupiedAnchorPins.set(pin, next.sig);
+			}
+		}
+		for (const [pin, next] of nextOccupiedPins) {
+			if (!ctx.occupiedAnchorPins.has(pin)) {
+				pin.classList.add('is-occupied', next.kindCls);
+				pin.style.setProperty('--pin-accent', next.accent);
+				ctx.occupiedAnchorPins.set(pin, next.sig);
+			}
+		}
+	} else {
+		for (const [pin, next] of nextOccupiedPins) {
+			pin.classList.add('is-occupied', next.kindCls);
+			pin.style.setProperty('--pin-accent', next.accent);
+		}
+	}
+
+	if (ctx.occupiedAnchorKeys && nextOccupiedKeys) {
+		ctx.occupiedAnchorKeys.clear();
+		for (const [k, v] of nextOccupiedKeys) {
+			ctx.occupiedAnchorKeys.set(k, v);
 		}
 	}
 

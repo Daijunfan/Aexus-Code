@@ -21,7 +21,7 @@
 	--ch-border: var(--aexus-hairline);
 	--ch-border-strong: var(--aexus-hairline-strong);
 	--ch-radius: var(--aexus-radius-lg);
-	--ch-pad: 22px;
+	--ch-pad: 16px;
 
 	position: relative;
 	display: grid;
@@ -44,48 +44,55 @@
 	display: flex;
 	align-items: center;
 	justify-content: space-between;
-	gap: 16px;
-	padding: 18px var(--ch-pad) 14px;
+	gap: 10px;
+	min-height: 36px;
+	box-sizing: border-box;
+	padding: 6px var(--ch-pad) 5px;
 }
 
 .monaco-workbench .ade-ch-console .ade-ch-header-title {
 	display: flex;
 	align-items: center;
-	gap: 12px;
+	gap: 8px;
+	flex: 1 1 auto;
 	min-width: 0;
 }
 
 .monaco-workbench .ade-ch-console .ade-ch-header-ico {
+	flex-shrink: 0;
 	display: grid;
 	place-items: center;
-	width: 34px;
-	height: 34px;
-	border-radius: var(--aexus-radius-lg);
-	font-size: 18px;
+	width: 24px;
+	height: 24px;
+	border-radius: var(--aexus-radius-md);
+	font-size: 14px;
 	color: var(--ch-cloud);
 	background: color-mix(in srgb, var(--ch-cloud) 14%, transparent);
 	box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ch-cloud) 30%, transparent), var(--aexus-highlight-top);
 }
 
-.monaco-workbench .ade-ch-console .ade-ch-header-titles {
-	display: flex;
-	flex-direction: column;
-	min-width: 0;
+.monaco-workbench .ade-ch-console .ade-ch-header-count {
+	display: inline-flex;
+	align-items: center;
+	height: 18px;
+	padding: 0 7px;
+	border-radius: var(--aexus-radius-pill);
+	border: 1px solid color-mix(in srgb, var(--ch-cloud) 30%, var(--ch-border));
+	background: color-mix(in srgb, var(--ch-cloud) 11%, transparent);
+	color: var(--ch-cloud);
+	font-size: var(--aexus-text-2xs);
+	font-weight: var(--aexus-weight-semibold);
+	font-variant-numeric: var(--aexus-numeric);
+	white-space: nowrap;
+	flex-shrink: 0;
 }
 
 .monaco-workbench .ade-ch-console .ade-ch-h1 {
 	margin: 0;
-	font-size: var(--aexus-text-xl);
-	line-height: var(--aexus-lh-xl);
+	font-size: var(--aexus-text-lg);
+	line-height: 20px;
 	font-weight: var(--aexus-weight-semibold);
 	letter-spacing: -0.01em;
-	white-space: nowrap;
-}
-
-.monaco-workbench .ade-ch-console .ade-ch-header-sub {
-	font-size: var(--aexus-text-xs);
-	line-height: var(--aexus-lh-xs);
-	color: var(--vscode-descriptionForeground);
 	white-space: nowrap;
 	overflow: hidden;
 	text-overflow: ellipsis;
@@ -94,8 +101,19 @@
 .monaco-workbench .ade-ch-console .ade-ch-header-actions {
 	display: flex;
 	align-items: center;
-	gap: 8px;
+	gap: 6px;
 	flex-shrink: 0;
+}
+
+.monaco-workbench .ade-ch-console .ade-ch-header-actions .ade-ch-btn {
+	height: 26px;
+	padding: 0 9px;
+	gap: 5px;
+	font-size: var(--aexus-text-xs);
+}
+
+.monaco-workbench .ade-ch-console .ade-ch-header-actions .ade-ch-btn-ico {
+	font-size: 13px;
 }
 
 /* ---------- Buttons ---------- */
@@ -131,7 +149,9 @@
 }
 
 .monaco-workbench .ade-ch-console .ade-ch-btn:focus-visible,
+.monaco-workbench .ade-ch-console .ade-ch-kpi:focus-visible,
 .monaco-workbench .ade-ch-console .ade-ch-card-menu:focus-visible,
+.monaco-workbench .ade-ch-console .ade-ch-card-quick-btn:focus-visible,
 .monaco-workbench .ade-ch-console .ade-ch-copy:focus-visible,
 .monaco-workbench .ade-ch-console .ade-ch-os-chip:focus-visible,
 .monaco-workbench .ade-ch-console .ade-ch-status-chip:focus-visible,
@@ -152,7 +172,7 @@
 }
 
 .monaco-workbench .ade-ch-console .ade-ch-btn.primary:hover:not(:disabled) {
-	background: #0284c7;
+	background: #075985;
 	border-color: rgba(125, 211, 252, 0.42);
 }
 
@@ -195,94 +215,124 @@
 	font-size: 13px;
 }
 
-/* ---------- KPI strip ---------- */
+/* ---------- Compact inline telemetry strip ---------- */
 
 .monaco-workbench .ade-ch-console .ade-ch-kpi-strip {
-	display: grid;
-	grid-template-columns: repeat(4, minmax(0, 1fr));
-	gap: 10px;
-	padding: 0 var(--ch-pad);
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 2px 6px;
+	margin: 0 var(--ch-pad);
+	padding: 2px 8px;
+	min-height: 26px;
+	box-sizing: border-box;
+	border-radius: var(--aexus-radius-md);
+	border: 1px solid var(--ch-border);
+	background: var(--ch-surface);
+	box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.03);
 }
 
 .monaco-workbench .ade-ch-console .ade-ch-kpi {
-	display: grid;
-	grid-template-columns: auto minmax(0, 1fr);
-	grid-template-areas:
-		'ico value'
-		'ico label'
-		'ico meta';
-	column-gap: 12px;
+	position: relative;
+	display: inline-flex;
 	align-items: center;
-	padding: 13px 16px;
-	border-radius: 12px;
-	border: 1px solid var(--ch-border);
-	background: var(--ch-surface);
-	box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.04);
+	gap: 4px;
+	height: 20px;
+	margin: 0;
+	padding: 0 5px;
+	box-sizing: border-box;
+	appearance: none;
+	border: none;
+	border-radius: var(--aexus-radius-sm);
+	background: transparent;
+	color: inherit;
+	font: inherit;
+	text-align: left;
 	min-width: 0;
+	white-space: nowrap;
+	transition: background-color var(--aexus-dur-fast) var(--aexus-ease-out), color var(--aexus-dur-fast) var(--aexus-ease-out), box-shadow var(--aexus-dur-fast) var(--aexus-ease-out);
+}
+
+.monaco-workbench .ade-ch-console .ade-ch-kpi + .ade-ch-kpi::before {
+	content: '';
+	position: absolute;
+	left: -3px;
+	top: 50%;
+	width: 1px;
+	height: 11px;
+	transform: translateY(-50%);
+	background: var(--ch-border-strong);
+	pointer-events: none;
+}
+
+.monaco-workbench .ade-ch-console .ade-ch-kpi.is-interactive {
+	cursor: pointer;
+}
+
+.monaco-workbench .ade-ch-console .ade-ch-kpi.is-interactive:hover {
+	background: var(--vscode-toolbar-hoverBackground);
+}
+
+.monaco-workbench .ade-ch-console .ade-ch-kpi.is-active-filter {
+	background: color-mix(in srgb, var(--ch-cloud) 14%, transparent);
+	box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ch-cloud) 34%, transparent);
 }
 
 .monaco-workbench .ade-ch-console .ade-ch-kpi-ico {
-	grid-area: ico;
-	display: grid;
-	place-items: center;
-	width: 32px;
-	height: 32px;
-	border-radius: var(--aexus-radius-md);
-	font-size: 16px;
+	flex-shrink: 0;
+	font-size: 12px;
+	line-height: 1;
 	color: var(--vscode-descriptionForeground);
-	background: color-mix(in srgb, var(--vscode-foreground) 6%, transparent);
 }
 
 .monaco-workbench .ade-ch-console .ade-ch-kpi[data-kpi="connected"] .ade-ch-kpi-ico {
 	color: var(--ch-ok);
-	background: color-mix(in srgb, var(--ch-ok) 14%, transparent);
-}
-
-.monaco-workbench .ade-ch-console .ade-ch-kpi[data-kpi="connected"].has-failures .ade-ch-kpi-meta {
-	color: var(--ch-err);
 }
 
 .monaco-workbench .ade-ch-console .ade-ch-kpi[data-kpi="latency"] .ade-ch-kpi-ico {
 	color: var(--ch-warn);
-	background: color-mix(in srgb, var(--ch-warn) 14%, transparent);
 }
 
 .monaco-workbench .ade-ch-console .ade-ch-kpi[data-kpi="imported"] .ade-ch-kpi-ico {
 	color: var(--ch-cloud);
-	background: color-mix(in srgb, var(--ch-cloud) 14%, transparent);
 }
 
 .monaco-workbench .ade-ch-console .ade-ch-kpi-value {
-	grid-area: value;
-	font-size: var(--aexus-text-xl);
-	line-height: var(--aexus-lh-xl);
-	font-weight: var(--aexus-weight-bold);
-	letter-spacing: -0.01em;
+	font-size: var(--aexus-text-xs);
+	line-height: 16px;
+	font-weight: var(--aexus-weight-semibold);
 	font-variant-numeric: var(--aexus-numeric);
+	color: var(--vscode-foreground);
 	white-space: nowrap;
-	overflow: hidden;
-	text-overflow: ellipsis;
 }
 
 .monaco-workbench .ade-ch-console .ade-ch-kpi-label {
-	grid-area: label;
 	font-size: var(--aexus-text-xs);
-	line-height: var(--aexus-lh-xs);
-	font-weight: var(--aexus-weight-medium);
+	line-height: 16px;
+	font-weight: var(--aexus-weight-regular);
+	color: var(--vscode-descriptionForeground);
 	white-space: nowrap;
-	overflow: hidden;
-	text-overflow: ellipsis;
 }
 
 .monaco-workbench .ade-ch-console .ade-ch-kpi-meta {
-	grid-area: meta;
 	font-size: var(--aexus-text-2xs);
-	line-height: var(--aexus-lh-2xs);
+	line-height: 14px;
 	color: var(--vscode-descriptionForeground);
+	opacity: 0.85;
 	font-variant-numeric: var(--aexus-numeric);
 	white-space: nowrap;
-	overflow: hidden;
-	text-overflow: ellipsis;
+}
+
+.monaco-workbench .ade-ch-console .ade-ch-kpi:not([data-kpi="imported"].has-ssh-config) .ade-ch-kpi-meta::before {
+	content: '\00b7';
+	margin-right: 4px;
+	opacity: 0.65;
+}
+
+.monaco-workbench .ade-ch-console .ade-ch-kpi[data-kpi="connected"].has-failures .ade-ch-kpi-meta {
+	color: var(--ch-err);
+	opacity: 1;
+	font-weight: var(--aexus-weight-medium);
 }
 
 /* ---------- Toolbar ---------- */
@@ -291,32 +341,41 @@
 	display: flex;
 	flex-wrap: wrap;
 	align-items: center;
-	gap: 8px 10px;
-	padding: 14px var(--ch-pad) 10px;
+	gap: 5px 6px;
+	padding: 5px var(--ch-pad) 6px;
 }
 
 .monaco-workbench .ade-ch-console .ade-ch-search {
 	position: relative;
 	display: flex;
 	align-items: center;
-	flex: 1 1 220px;
-	max-width: 340px;
-	min-width: 160px;
+	flex: 1 1 180px;
+	max-width: 280px;
+	min-width: 140px;
 }
 
 .monaco-workbench .ade-ch-console .ade-ch-search-ico {
 	position: absolute;
-	left: 9px;
-	font-size: 14px;
+	left: 8px;
+	font-size: 13px;
 	color: var(--vscode-descriptionForeground);
 	pointer-events: none;
 }
 
 .monaco-workbench .ade-ch-console .ade-ch-search-input {
-	height: 28px;
-	padding: 0 28px 0 30px;
+	width: 100%;
+	box-sizing: border-box;
+	height: 26px;
+	padding: 0 24px 0 26px;
 	border-radius: var(--aexus-radius-md);
-	font-size: var(--aexus-text-sm);
+	font-size: var(--aexus-text-xs);
+}
+
+.monaco-workbench .ade-ch-console .ade-ch-search-input::placeholder,
+.monaco-workbench .ade-ch-console .ade-ch-input::placeholder,
+.monaco-workbench .ade-ch-console .ade-ch-textarea::placeholder {
+	color: var(--vscode-input-placeholderForeground, #94a3b8);
+	opacity: 1;
 }
 
 .monaco-workbench .ade-ch-console .ade-ch-search-input::-webkit-search-cancel-button {
@@ -361,9 +420,10 @@
 .monaco-workbench .ade-ch-console .ade-ch-view-btn {
 	display: inline-flex;
 	align-items: center;
-	gap: 5px;
-	height: 22px;
-	padding: 0 8px;
+	gap: 4px;
+	height: 20px;
+	padding: 0 7px;
+	box-sizing: border-box;
 	border: var(--aexus-hairline-width) solid transparent;
 	border-radius: var(--aexus-radius-sm);
 	background: transparent;
@@ -376,7 +436,7 @@
 }
 
 .monaco-workbench .ade-ch-console .ade-ch-view-btn {
-	width: 26px;
+	width: 24px;
 	padding: 0;
 	justify-content: center;
 }
@@ -436,7 +496,7 @@
 
 .monaco-workbench .ade-ch-console .ade-ch-sort {
 	width: auto;
-	height: 28px;
+	height: 26px;
 	padding: 0 8px;
 	border-radius: var(--aexus-radius-md);
 	font-size: var(--aexus-text-xs);
@@ -516,13 +576,13 @@
 .monaco-workbench .ade-ch-console .ade-ch-main {
 	min-height: 0;
 	overflow: auto;
-	padding: 2px var(--ch-pad) var(--ch-pad);
+	padding: 0 var(--ch-pad) var(--ch-pad);
 }
 
 .monaco-workbench .ade-ch-console .ade-ch-grid {
 	display: grid;
 	grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
-	gap: 14px;
+	gap: 10px;
 	align-content: start;
 }
 
@@ -534,9 +594,9 @@
 	position: relative;
 	display: flex;
 	flex-direction: column;
-	gap: 12px;
+	gap: 8px;
 	min-width: 0;
-	padding: 16px 18px;
+	padding: 12px 14px;
 	border-radius: 12px;
 	border: 1px solid var(--ch-border);
 	background: var(--ch-card);
@@ -614,6 +674,10 @@
 	background: color-mix(in srgb, #1d1d1f 7%, transparent);
 	color: #1d1d1f;
 	box-shadow: inset 0 0 0 1px color-mix(in srgb, #1d1d1f 13%, transparent);
+}
+
+.monaco-workbench.hc-light .ade-ch-console .ade-ch-os-badge.os-kind-macos {
+	color: var(--vscode-foreground, #1d1d1f);
 }
 
 .monaco-workbench .ade-ch-console .ade-ch-os-badge.os-kind-ubuntu {
@@ -747,6 +811,14 @@
 	}
 }
 
+.monaco-workbench .ade-ch-console .ade-ch-card-head-actions {
+	flex-shrink: 0;
+	display: inline-flex;
+	align-items: center;
+	gap: 3px;
+}
+
+.monaco-workbench .ade-ch-console .ade-ch-card-quick-btn,
 .monaco-workbench .ade-ch-console .ade-ch-card-menu,
 .monaco-workbench .ade-ch-console .ade-ch-copy {
 	flex-shrink: 0;
@@ -755,30 +827,84 @@
 	width: 24px;
 	height: 24px;
 	padding: 0;
-	border: none;
+	border: 1px solid transparent;
 	border-radius: var(--aexus-radius-sm);
 	background: transparent;
 	color: var(--vscode-descriptionForeground);
 	cursor: pointer;
-	transition: background-color var(--aexus-dur-fast) var(--aexus-ease-out), color var(--aexus-dur-fast) var(--aexus-ease-out);
+	transition: background-color var(--aexus-dur-fast) var(--aexus-ease-out), border-color var(--aexus-dur-fast) var(--aexus-ease-out), color var(--aexus-dur-fast) var(--aexus-ease-out);
 }
 
+.monaco-workbench .ade-ch-console .ade-ch-card-quick-btn {
+	background: color-mix(in srgb, var(--vscode-foreground) 4%, transparent);
+	border-color: var(--aexus-hairline-subtle);
+}
+
+.monaco-workbench .ade-ch-console .ade-ch-card-quick-btn:hover,
 .monaco-workbench .ade-ch-console .ade-ch-card-menu:hover,
 .monaco-workbench .ade-ch-console .ade-ch-copy:hover {
 	background: var(--vscode-toolbar-hoverBackground);
 	color: var(--vscode-foreground);
 }
 
+.monaco-workbench .ade-ch-console .ade-ch-card-quick-btn.ade-ch-edit-btn:hover {
+	color: var(--ch-cloud);
+	background: color-mix(in srgb, var(--ch-cloud) 14%, transparent);
+	border-color: color-mix(in srgb, var(--ch-cloud) 34%, transparent);
+}
+
+.monaco-workbench .ade-ch-console .ade-ch-card-quick-btn.danger:hover {
+	color: var(--ch-err);
+	background: color-mix(in srgb, var(--ch-err) 13%, transparent);
+	border-color: color-mix(in srgb, var(--ch-err) 34%, transparent);
+}
+
 .monaco-workbench .ade-ch-console .ade-ch-copy.copied {
 	color: var(--ch-ok);
 }
 
-/* Target badge */
+/* Target badge + Auth / Bastion pills */
 .monaco-workbench .ade-ch-console .ade-ch-card-target {
 	display: flex;
+	flex-wrap: wrap;
 	align-items: center;
 	gap: 6px;
 	min-width: 0;
+}
+
+.monaco-workbench .ade-ch-console .ade-ch-meta-pill {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	max-width: 150px;
+	height: 20px;
+	padding: 0 7px;
+	border-radius: var(--aexus-radius-pill);
+	border: 1px solid var(--ch-border);
+	background: color-mix(in srgb, var(--vscode-foreground) 5%, transparent);
+	color: var(--vscode-descriptionForeground);
+	font-size: var(--aexus-text-2xs);
+	line-height: 14px;
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+.monaco-workbench .ade-ch-console .ade-ch-meta-pill > span:last-child {
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+.monaco-workbench .ade-ch-console .ade-ch-meta-pill-ico {
+	flex-shrink: 0;
+	font-size: 11px;
+	opacity: 0.85;
+}
+
+.monaco-workbench .ade-ch-console .ade-ch-bastion-pill {
+	color: var(--ch-cloud);
+	border-color: color-mix(in srgb, var(--ch-cloud) 30%, var(--ch-border));
+	background: color-mix(in srgb, var(--ch-cloud) 10%, transparent);
 }
 
 .monaco-workbench .ade-ch-console .ade-ch-target-badge {
@@ -889,7 +1015,7 @@
 	align-items: center;
 	gap: 6px;
 	margin-top: auto;
-	padding-top: 12px;
+	padding-top: 8px;
 	border-top: 1px solid var(--aexus-hairline-subtle);
 }
 
@@ -1116,8 +1242,9 @@
 	transition: opacity var(--aexus-dur-slow) var(--aexus-ease-out);
 }
 
-.monaco-workbench.vs .ade-ch-console .ade-ch-drawer-scrim {
-	background: rgb(15 23 42 / 0.24);
+.monaco-workbench.vs .ade-ch-console .ade-ch-drawer-scrim,
+.monaco-workbench.hc-light .ade-ch-console .ade-ch-drawer-scrim {
+	background: rgb(15 23 42 / 0.22);
 }
 
 .monaco-workbench .ade-ch-console[data-drawer-open] .ade-ch-drawer-scrim {
@@ -1452,23 +1579,56 @@
 
 /* ---------- Responsive (container queries) ---------- */
 
-@container ade-ch (max-width: 980px) {
-	.monaco-workbench .ade-ch-console .ade-ch-header-sub {
-		display: none;
-	}
-
+@container ade-ch (max-width: 1120px) {
 	.monaco-workbench .ade-ch-console .ade-ch-status-filter .ade-ch-chip-label {
 		display: none;
 	}
 }
 
+@container ade-ch (max-width: 920px) {
+	.monaco-workbench .ade-ch-console .ade-ch-toolbar .ade-ch-search {
+		order: 1;
+		flex: 1 1 calc(100% - 240px);
+		min-width: 120px;
+		max-width: none;
+	}
+
+	.monaco-workbench .ade-ch-console .ade-ch-toolbar .ade-ch-sort {
+		order: 2;
+	}
+
+	.monaco-workbench .ade-ch-console .ade-ch-toolbar .ade-ch-view-toggle {
+		order: 3;
+	}
+
+	.monaco-workbench .ade-ch-console .ade-ch-toolbar .ade-ch-os-filter {
+		order: 4;
+	}
+
+	.monaco-workbench .ade-ch-console .ade-ch-toolbar .ade-ch-status-filter {
+		order: 5;
+	}
+
+	.monaco-workbench .ade-ch-console .ade-ch-toolbar .ade-ch-toolbar-spacer {
+		display: none;
+	}
+}
+
 @container ade-ch (max-width: 760px) {
-	.monaco-workbench .ade-ch-console .ade-ch-kpi-strip {
-		grid-template-columns: repeat(2, minmax(0, 1fr));
+	.monaco-workbench .ade-ch-console .ade-ch-kpi[data-kpi="total"] .ade-ch-kpi-meta,
+	.monaco-workbench .ade-ch-console .ade-ch-kpi[data-kpi="connected"]:not(.has-failures) .ade-ch-kpi-meta,
+	.monaco-workbench .ade-ch-console .ade-ch-kpi[data-kpi="latency"] .ade-ch-kpi-meta,
+	.monaco-workbench .ade-ch-console .ade-ch-kpi[data-kpi="imported"]:not(.has-ssh-config) .ade-ch-kpi-meta {
+		display: none;
 	}
 
 	.monaco-workbench .ade-ch-console .ade-ch-drawer {
 		width: 100%;
+	}
+
+	.monaco-workbench .ade-ch-console .ade-ch-header-actions .ade-ch-btn.ghost {
+		width: 26px;
+		padding: 0;
 	}
 
 	.monaco-workbench .ade-ch-console .ade-ch-header-actions .ade-ch-btn.ghost .ade-ch-btn-label {
@@ -1487,23 +1647,30 @@
 
 @container ade-ch (max-width: 520px) {
 	.monaco-workbench .ade-ch-console .ade-ch-header {
-		padding: 14px 12px 10px;
+		padding: 6px 12px 5px;
 	}
 
 	.monaco-workbench .ade-ch-console .ade-ch-kpi-strip {
-		padding: 0 12px;
+		margin: 0 12px;
+		padding: 2px 6px;
 	}
 
 	.monaco-workbench .ade-ch-console .ade-ch-toolbar {
-		padding: 10px 12px 8px;
+		padding: 5px 12px 6px;
+	}
+
+	.monaco-workbench .ade-ch-console .ade-ch-os-chip,
+	.monaco-workbench .ade-ch-console .ade-ch-status-chip {
+		padding: 0 5px;
+		gap: 3px;
 	}
 
 	.monaco-workbench .ade-ch-console .ade-ch-banner {
-		margin: 0 12px 10px;
+		margin: 0 12px 8px;
 	}
 
 	.monaco-workbench .ade-ch-console .ade-ch-main {
-		padding: 2px 12px 12px;
+		padding: 0 12px 12px;
 	}
 
 	.monaco-workbench .ade-ch-console .ade-ch-form-grid {
@@ -1515,14 +1682,149 @@
 	}
 }
 
+@container ade-ch (max-width: 440px) {
+	.monaco-workbench .ade-ch-console .ade-ch-kpi + .ade-ch-kpi::before {
+		display: none;
+	}
+}
+
 /* ---------- Light theme ---------- */
 
-.monaco-workbench.vs .ade-ch-console .ade-ch-kpi {
+.monaco-workbench.vs .ade-ch-console {
+	--ch-ok: #047857;
+	--ch-warn: #B45309;
+	--ch-err: #B91C1C;
+	--ch-cloud: #0369A1;
+}
+
+.monaco-workbench.hc-light .ade-ch-console {
+	--ch-ok: #064E3B;
+	--ch-warn: #78350F;
+	--ch-err: #7F1D1D;
+	--ch-cloud: #0C4A6E;
+}
+
+.monaco-workbench.vs .ade-ch-console .ade-ch-header-sub,
+.monaco-workbench.vs .ade-ch-console .ade-ch-kpi-label,
+.monaco-workbench.vs .ade-ch-console .ade-ch-kpi-meta,
+.monaco-workbench.vs .ade-ch-console .ade-ch-card-subrow,
+.monaco-workbench.vs .ade-ch-console .ade-ch-card-checked,
+.monaco-workbench.vs .ade-ch-console .ade-ch-hint,
+.monaco-workbench.vs .ade-ch-console .ade-ch-legend,
+.monaco-workbench.vs .ade-ch-console .ade-ch-ssh-preview-label,
+.monaco-workbench.vs .ade-ch-console .ade-ch-empty-sub,
+.monaco-workbench.vs .ade-ch-console .ade-ch-project-more,
+.monaco-workbench.vs .ade-ch-console .ade-ch-project-none {
+	color: #475569;
+	opacity: 1;
+}
+
+.monaco-workbench.hc-light .ade-ch-console .ade-ch-header-sub,
+.monaco-workbench.hc-light .ade-ch-console .ade-ch-kpi-label,
+.monaco-workbench.hc-light .ade-ch-console .ade-ch-kpi-meta,
+.monaco-workbench.hc-light .ade-ch-console .ade-ch-card-subrow,
+.monaco-workbench.hc-light .ade-ch-console .ade-ch-card-checked,
+.monaco-workbench.hc-light .ade-ch-console .ade-ch-hint,
+.monaco-workbench.hc-light .ade-ch-console .ade-ch-legend,
+.monaco-workbench.hc-light .ade-ch-console .ade-ch-ssh-preview-label,
+.monaco-workbench.hc-light .ade-ch-console .ade-ch-empty-sub,
+.monaco-workbench.hc-light .ade-ch-console .ade-ch-project-more,
+.monaco-workbench.hc-light .ade-ch-console .ade-ch-project-none {
+	color: #334155;
+	opacity: 1;
+}
+
+.monaco-workbench.vs .ade-ch-console .ade-ch-os-chip,
+.monaco-workbench.vs .ade-ch-console .ade-ch-status-chip,
+.monaco-workbench.vs .ade-ch-console .ade-ch-view-btn,
+.monaco-workbench.vs .ade-ch-console .ade-ch-jump-chain,
+.monaco-workbench.vs .ade-ch-console .ade-ch-jump-hop.is-target,
+.monaco-workbench.vs .ade-ch-console .ade-ch-latency {
+	color: #475569;
+}
+
+.monaco-workbench.vs .ade-ch-console .ade-ch-latency[data-tier="good"] {
+	color: #047857;
+	background: rgba(5, 150, 105, 0.10);
+}
+
+.monaco-workbench.vs .ade-ch-console .ade-ch-latency[data-tier="warn"] {
+	color: #92400e;
+	background: rgba(217, 119, 6, 0.11);
+}
+
+.monaco-workbench.vs .ade-ch-console .ade-ch-latency[data-tier="bad"] {
+	color: #b91c1c;
+	background: rgba(220, 38, 38, 0.10);
+}
+
+.monaco-workbench.vs .ade-ch-console .ade-ch-os-chip.checked,
+.monaco-workbench.vs .ade-ch-console .ade-ch-status-chip.checked,
+.monaco-workbench.vs .ade-ch-console .ade-ch-view-btn.checked {
+	color: #0F172A;
+}
+
+.monaco-workbench.vs .ade-ch-console .ade-ch-jump-ico,
+.monaco-workbench.vs .ade-ch-console .ade-ch-jump-arrow,
+.monaco-workbench.hc-light .ade-ch-console .ade-ch-jump-ico,
+.monaco-workbench.hc-light .ade-ch-console .ade-ch-jump-arrow {
+	opacity: 1;
+}
+
+.monaco-workbench.hc-light .ade-ch-console .ade-ch-os-chip,
+.monaco-workbench.hc-light .ade-ch-console .ade-ch-status-chip,
+.monaco-workbench.hc-light .ade-ch-console .ade-ch-view-btn,
+.monaco-workbench.hc-light .ade-ch-console .ade-ch-jump-chain,
+.monaco-workbench.hc-light .ade-ch-console .ade-ch-jump-hop.is-target,
+.monaco-workbench.hc-light .ade-ch-console .ade-ch-latency {
+	color: #1E293B;
+}
+
+.monaco-workbench.hc-light .ade-ch-console .ade-ch-latency[data-tier="good"] {
+	color: #064E3B;
+}
+
+.monaco-workbench.hc-light .ade-ch-console .ade-ch-latency[data-tier="warn"] {
+	color: #78350F;
+}
+
+.monaco-workbench.hc-light .ade-ch-console .ade-ch-latency[data-tier="bad"] {
+	color: #7F1D1D;
+}
+
+.monaco-workbench.hc-light .ade-ch-console .ade-ch-os-chip.checked,
+.monaco-workbench.hc-light .ade-ch-console .ade-ch-status-chip.checked,
+.monaco-workbench.hc-light .ade-ch-console .ade-ch-view-btn.checked {
+	color: #0F172A;
+}
+
+.monaco-workbench.vs .ade-ch-console .ade-ch-kpi-strip {
+	background: #FFFFFF;
+	border-color: rgb(15 23 42 / 0.09);
 	box-shadow: 0 1px 2px rgb(15 23 42 / 0.04);
 }
 
+.monaco-workbench.vs .ade-ch-console .ade-ch-kpi-value {
+	color: #0F172A;
+}
+
+.monaco-workbench.vs .ade-ch-console .ade-ch-kpi[data-kpi="connected"].has-failures .ade-ch-kpi-meta {
+	color: var(--ch-err);
+}
+
+.monaco-workbench.vs .ade-ch-console .ade-ch-kpi.is-interactive:hover {
+	background: rgba(15, 23, 42, 0.05);
+}
+
+.monaco-workbench.vs .ade-ch-console .ade-ch-kpi.is-active-filter {
+	background: rgba(3, 105, 161, 0.10);
+	box-shadow: inset 0 0 0 1px rgba(3, 105, 161, 0.28);
+}
+
 .monaco-workbench.vs .ade-ch-console .ade-ch-card {
-	box-shadow: 0 1px 3px rgb(15 23 42 / 0.05), 0 4px 12px -4px rgb(15 23 42 / 0.04);
+	background: #FFFFFF;
+	border-color: rgb(15 23 42 / 0.09);
+	box-shadow: 0 1px 3px rgb(15 23 42 / 0.05), 0 6px 16px -6px rgb(15 23 42 / 0.06);
 }
 
 .monaco-workbench.vs .ade-ch-console .ade-ch-card:hover {
@@ -1548,21 +1850,60 @@
 	border-color: color-mix(in srgb, var(--ch-cloud) 50%, transparent);
 }
 
-.monaco-workbench.vs .ade-ch-console .ade-ch-os-badge.os-kind-linux {
-	background: color-mix(in srgb, #475569 10%, transparent);
-	box-shadow: inset 0 0 0 1px color-mix(in srgb, #475569 20%, transparent);
+.monaco-workbench.vs .ade-ch-console .ade-ch-btn.primary {
+	background: #0369a1;
+	border-color: #075985;
+	color: #ffffff;
 }
 
-.monaco-workbench.vs .ade-ch-console .ade-ch-drawer-scrim {
-	background: rgb(15 23 42 / 0.08);
+.monaco-workbench.hc-light .ade-ch-console .ade-ch-btn.primary {
+	background: #075985;
+	border-color: #0c4a6e;
+	color: #ffffff;
+	box-shadow: none;
+}
+
+.monaco-workbench.vs .ade-ch-console .ade-ch-btn.primary:hover:not(:disabled),
+.monaco-workbench.hc-light .ade-ch-console .ade-ch-btn.primary:hover:not(:disabled) {
+	background: #0c4a6e;
+	border-color: #082f49;
+	color: #ffffff;
+}
+
+.monaco-workbench.vs .ade-ch-console .ade-ch-search-ico,
+.monaco-workbench.vs .ade-ch-console .ade-ch-search-input::placeholder,
+.monaco-workbench.vs .ade-ch-console .ade-ch-input::placeholder,
+.monaco-workbench.vs .ade-ch-console .ade-ch-textarea::placeholder {
+	color: #475569;
+	opacity: 1;
+}
+
+.monaco-workbench.hc-light .ade-ch-console .ade-ch-search-ico,
+.monaco-workbench.hc-light .ade-ch-console .ade-ch-search-input::placeholder,
+.monaco-workbench.hc-light .ade-ch-console .ade-ch-input::placeholder,
+.monaco-workbench.hc-light .ade-ch-console .ade-ch-textarea::placeholder {
+	color: #334155;
+	opacity: 1;
+}
+
+.monaco-workbench.hc-light .ade-ch-console .ade-ch-card-actions .ade-ch-btn.ade-ch-terminal-btn:hover:not(:disabled) {
+	background: rgba(12, 74, 110, 0.12);
+	color: #0c4a6e;
+	border-color: #0c4a6e;
+}
+
+.monaco-workbench.vs .ade-ch-console .ade-ch-os-badge.os-kind-linux,
+.monaco-workbench.hc-light .ade-ch-console .ade-ch-os-badge.os-kind-linux {
+	background: color-mix(in srgb, #475569 10%, transparent);
+	box-shadow: inset 0 0 0 1px color-mix(in srgb, #475569 20%, transparent);
 }
 
 /* ---------- High contrast ---------- */
 
 .monaco-workbench.hc-black .ade-ch-console .ade-ch-card,
 .monaco-workbench.hc-light .ade-ch-console .ade-ch-card,
-.monaco-workbench.hc-black .ade-ch-console .ade-ch-kpi,
-.monaco-workbench.hc-light .ade-ch-console .ade-ch-kpi,
+.monaco-workbench.hc-black .ade-ch-console .ade-ch-kpi-strip,
+.monaco-workbench.hc-light .ade-ch-console .ade-ch-kpi-strip,
 .monaco-workbench.hc-black .ade-ch-console .ade-ch-fieldset,
 .monaco-workbench.hc-light .ade-ch-console .ade-ch-fieldset {
 	border-color: var(--vscode-contrastBorder);
@@ -1577,6 +1918,14 @@
 	border-color: var(--vscode-contrastActiveBorder);
 	outline: 1px dashed var(--vscode-contrastActiveBorder);
 	outline-offset: -3px;
+}
+
+.monaco-workbench.hc-black .ade-ch-console .ade-ch-kpi.is-active-filter,
+.monaco-workbench.hc-light .ade-ch-console .ade-ch-kpi.is-active-filter {
+	background: transparent;
+	box-shadow: none;
+	outline: 1px solid var(--vscode-contrastActiveBorder);
+	outline-offset: -1px;
 }
 
 .monaco-workbench.hc-black .ade-ch-console .ade-ch-os-chip.checked,
@@ -1634,4 +1983,169 @@ html.ade-page-hidden .monaco-workbench .ade-ch-console *,
 html.ade-page-hidden .monaco-workbench .ade-ch-console *::before,
 html.ade-page-hidden .monaco-workbench .ade-ch-console *::after {
 	animation-play-state: paused !important;
+}
+
+/* ---------- P1: Telemetry footer, listening port pills & SSH paste bar ---------- */
+
+.monaco-workbench .ade-ch-console .ade-ch-card-telemetry {
+	font-family: var(--aexus-font-mono, monospace);
+	font-size: 11px;
+	line-height: 16px;
+	color: var(--vscode-descriptionForeground);
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	padding-top: 0;
+}
+
+.monaco-workbench .ade-ch-console .ade-ch-card-ports {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 6px;
+	margin-top: 0;
+}
+
+.monaco-workbench .ade-ch-console .ade-ch-card-ports:empty {
+	display: none;
+}
+
+.monaco-workbench .ade-ch-console .ade-ch-port-pill {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	height: 20px;
+	padding: 0 7px;
+	border-radius: 999px;
+	border: 1px solid var(--ch-border-strong);
+	background: var(--aexus-surface-2);
+	color: var(--vscode-foreground);
+	font-family: var(--aexus-font-mono, monospace);
+	font-size: 11px;
+	cursor: pointer;
+}
+
+.monaco-workbench .ade-ch-console .ade-ch-port-pill.is-forwarded {
+	border-color: var(--ch-ok);
+	color: var(--ch-ok);
+	background: color-mix(in srgb, var(--ch-ok) 12%, transparent);
+}
+
+.monaco-workbench .ade-ch-console .ade-ch-ssh-paste-wrap {
+	display: flex;
+	flex-direction: column;
+	gap: 5px;
+}
+
+.monaco-workbench .ade-ch-console .ade-ch-ssh-paste-bar {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	padding: 10px 12px;
+	border-radius: var(--aexus-radius-md);
+	border: 1px dashed color-mix(in srgb, var(--ch-cloud) 42%, var(--ch-border-strong));
+	background: color-mix(in srgb, var(--ch-cloud) 6%, var(--ch-surface));
+}
+
+.monaco-workbench .ade-ch-console .ade-ch-ssh-paste-input {
+	flex: 1 1 auto;
+	min-width: 0;
+	font-family: var(--aexus-font-mono, monospace);
+	font-size: 12px;
+}
+
+.monaco-workbench .ade-ch-console .ade-ch-ssh-paste-feedback {
+	font-size: var(--aexus-text-2xs);
+	line-height: var(--aexus-lh-2xs);
+	color: var(--vscode-descriptionForeground);
+	padding: 0 2px;
+}
+
+.monaco-workbench .ade-ch-console .ade-ch-ssh-paste-feedback:empty {
+	display: none;
+}
+
+.monaco-workbench .ade-ch-console .ade-ch-ssh-paste-feedback[data-kind="err"] {
+	color: var(--ch-err);
+}
+
+.monaco-workbench .ade-ch-console .ade-ch-input.is-invalid {
+	border-color: var(--ch-err) !important;
+	box-shadow: 0 0 0 1px color-mix(in srgb, var(--ch-err) 35%, transparent);
+}
+
+.monaco-workbench .ade-ch-console .ade-ch-field-error {
+	font-size: var(--aexus-text-2xs);
+	line-height: var(--aexus-lh-2xs);
+	color: var(--ch-err);
+	font-weight: var(--aexus-weight-medium);
+}
+
+.monaco-workbench .ade-ch-console .ade-ch-field-error:empty {
+	display: none;
+}
+
+/* Light mode & High Contrast parity for Drawer, Paste Bar, Telemetry, Pills & Quick Actions */
+.monaco-workbench.vs .ade-ch-console .ade-ch-drawer {
+	background: #FFFFFF;
+	border-left-color: rgb(15 23 42 / 0.12);
+	box-shadow: -8px 0 32px rgb(15 23 42 / 0.12);
+}
+
+.monaco-workbench.vs .ade-ch-console .ade-ch-drawer-foot {
+	background: #F8FAFC;
+	border-top-color: rgb(15 23 42 / 0.09);
+}
+
+.monaco-workbench.vs .ade-ch-console .ade-ch-fieldset {
+	background: #F8FAFC;
+	border-color: rgb(15 23 42 / 0.09);
+}
+
+.monaco-workbench.vs .ade-ch-console .ade-ch-ssh-paste-bar {
+	background: #F0F9FF;
+	border-color: rgba(2, 132, 199, 0.36);
+}
+
+.monaco-workbench.vs .ade-ch-console .ade-ch-card-telemetry {
+	color: #475569;
+}
+
+.monaco-workbench.vs .ade-ch-console .ade-ch-meta-pill {
+	background: #F1F5F9;
+	border-color: rgb(15 23 42 / 0.10);
+	color: #334155;
+}
+
+.monaco-workbench.vs .ade-ch-console .ade-ch-bastion-pill {
+	background: rgba(2, 132, 199, 0.09);
+	border-color: rgba(2, 132, 199, 0.28);
+	color: #0369A1;
+}
+
+.monaco-workbench.vs .ade-ch-console .ade-ch-card-quick-btn {
+	background: #F8FAFC;
+	border-color: rgb(15 23 42 / 0.10);
+	color: #475569;
+}
+
+.monaco-workbench.vs .ade-ch-console .ade-ch-port-pill {
+	background: #F8FAFC;
+	border-color: rgb(15 23 42 / 0.14);
+	color: #0F172A;
+}
+
+.monaco-workbench.hc-light .ade-ch-console .ade-ch-card-telemetry,
+.monaco-workbench.hc-light .ade-ch-console .ade-ch-meta-pill,
+.monaco-workbench.hc-light .ade-ch-console .ade-ch-card-quick-btn {
+	color: #1E293B;
+}
+
+.monaco-workbench.hc-light .ade-ch-console .ade-ch-ssh-paste-bar,
+.monaco-workbench.hc-black .ade-ch-console .ade-ch-ssh-paste-bar,
+.monaco-workbench.hc-light .ade-ch-console .ade-ch-card-quick-btn,
+.monaco-workbench.hc-black .ade-ch-console .ade-ch-card-quick-btn,
+.monaco-workbench.hc-light .ade-ch-console .ade-ch-meta-pill,
+.monaco-workbench.hc-black .ade-ch-console .ade-ch-meta-pill {
+	background: transparent;
+	border-color: var(--vscode-contrastBorder);
 }

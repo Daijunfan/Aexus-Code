@@ -1483,13 +1483,13 @@ suite('Gate 8: Bidirectional 22px Rigid-Stub Edges, Strict 3000ms Relay Flow & H
 		assert.strictEqual(h12.route.fromAnchor.side, 'right');
 		assert.strictEqual(h12.route.toAnchor.side, 'left');
 
-		// Defect #4: Drag L2 left of L1 (inverting horizontally in LR mode), then drag L2 back to the right with vertical offset (dy=210, dx=360 where normDx >= normDy * 0.72 holds in LR, fails in TD!)
+		// Defect #4: Drag L2 left of L1 (inverting horizontally in LR mode), then drag L2 back to the right with vertical offset (dx=410, dy=310 where gapX >= 52 and normDx >= normDy * 0.72 holds in LR, while TD would pick bottom->top!)
 		const l1Pos = lrPositions.get('agent_l1_lead')!;
 		renderer.updateDraggedNodesPositions(new Map([['agent_l2_mgr', { x: l1Pos.x - 420, y: l1Pos.y + 40 }]]), 'agent_l2_mgr');
 		assert.strictEqual(h12.route.fromAnchor.side, 'left');
 		assert.strictEqual(h12.route.toAnchor.side, 'right');
 
-		const dragReleasePos = { x: l1Pos.x + 360, y: l1Pos.y + 210 };
+		const dragReleasePos = { x: l1Pos.x + 410, y: l1Pos.y + 310 };
 		renderer.updateDraggedNodesPositions(new Map([['agent_l2_mgr', dragReleasePos]]), 'agent_l2_mgr');
 		assert.strictEqual(h12.route.fromAnchor.side, 'right', 'LR drag re-anchor must stay horizontal right->left');
 		assert.strictEqual(h12.route.toAnchor.side, 'left', 'LR drag re-anchor must match full LR route on release');
@@ -1504,9 +1504,11 @@ suite('Gate 8: Bidirectional 22px Rigid-Stub Edges, Strict 3000ms Relay Flow & H
 		assert.strictEqual(h12.route.toAnchor.side, fullAfterRelease.toAnchor.side, 'Zero target anchor side jump between LR drag and release');
 		assert.strictEqual(reanchorOrchestrationRoute(graph.edges[0], h12.route, new Map(graph.nodes.map(n => [n.id, n])), new Map([...lrPositions, ['agent_l2_mgr', dragReleasePos]]), [], 'LR').fromAnchor.side, 'right');
 
-		// Defect #5: Spy on SVGPathElement.getTotalLength across 25 frames — cached on handle, ZERO repeat calls while path `d` is unchanged!
+		// Defect #5 + 120Hz LUT: Spy on SVGPathElement.getTotalLength across 25 frames — pure-JS Float32Array LUT makes ZERO DOM getTotalLength() calls!
 		h12.cachedTotalLength = undefined;
 		h23.cachedTotalLength = undefined;
+		h12.arcLengthLut = undefined;
+		h23.arcLengthLut = undefined;
 		let lenCalls12 = 0;
 		let lenCalls23 = 0;
 		const origLen12 = h12.path.getTotalLength.bind(h12.path);
@@ -1529,27 +1531,35 @@ suite('Gate 8: Bidirectional 22px Rigid-Stub Edges, Strict 3000ms Relay Flow & H
 			],
 		}), true);
 
-		// Frame 0 measured each edge path ONCE; sampleSvgPathAtLength made ZERO getTotalLength calls!
-		assert.strictEqual(lenCalls12, 1);
-		assert.strictEqual(lenCalls23, 1);
+		// Frame 0 built pure-JS LUT for each hop ONCE with ZERO SVGPathElement.getTotalLength() DOM syncs!
+		const lut12Before = renderer.getEdgeHandleByPairKey(e12)!.arcLengthLut;
+		const lut23Before = renderer.getEdgeHandleByPairKey(e23)!.arcLengthLut;
+		assert.ok(lut12Before && lut12Before.totalLength > 0, 'Hop 1 must build pure-JS Float32Array LUT');
+		assert.ok(lut23Before && lut23Before.totalLength > 0, 'Hop 2 must build pure-JS Float32Array LUT');
+		assert.strictEqual(lenCalls12, 0);
+		assert.strictEqual(lenCalls23, 0);
 		assert.strictEqual(h12.group.classList.contains('is-orch-live-flow'), true);
 		assert.strictEqual(h23.group.classList.contains('is-orch-live-flow'), false);
 
-		// Advance 25 frames across hop 1 and hop 2 without changing path `d`: ZERO extra getTotalLength calls!
+		// Advance 25 frames across hop 1 and hop 2 without changing path `d`: ZERO getTotalLength calls & cached LUT reused!
 		for (let f = 1; f <= 25; f++) {
 			clock.stepTo(20_000 + f * 100);
 		}
-		assert.strictEqual(lenCalls12, 1, 'Cached totalLength must prevent repeated getTotalLength() across 60fps frames');
-		assert.strictEqual(lenCalls23, 1, 'Hop 2 cached totalLength must also prevent repeated getTotalLength()');
+		assert.strictEqual(lenCalls12, 0, 'Cached Float32Array LUT must prevent DOM getTotalLength() across 60fps frames');
+		assert.strictEqual(lenCalls23, 0, 'Hop 2 cached Float32Array LUT must also prevent DOM getTotalLength()');
+		assert.strictEqual(h12.arcLengthLut, lut12Before, 'Unchanged hop 1 LUT must be reused without rebuild');
+		assert.strictEqual(h23.arcLengthLut, lut23Before, 'Unchanged hop 2 LUT must be reused without rebuild');
 		// At t = 22_500ms (83.3% through 3000ms), particle has transitioned to hop 2: h12 highlight removed, h23 highlight active!
 		assert.strictEqual(h12.group.classList.contains('is-orch-live-flow'), false);
 		assert.strictEqual(h23.group.classList.contains('is-orch-live-flow'), true);
 
-		// Mutate L3 position so h23 path `d` changes -> invalidates ONLY h23.cachedTotalLength (re-measured once)!
+		// Mutate L3 position so h23 path `d` changes -> invalidates ONLY h23 LUT while h12 LUT remains untouched!
 		const l3Pos = lrPositions.get('agent_l3_dev')!;
 		renderer.updateDraggedNodesPositions(new Map([['agent_l3_dev', { x: l3Pos.x + 80, y: l3Pos.y + 40 }]]), 'agent_l3_dev');
-		assert.strictEqual(lenCalls12, 1, 'Unchanged edge h12 must not re-measure');
-		assert.strictEqual(lenCalls23, 2, 'Mutated edge h23 re-measures exactly once after d update');
+		assert.strictEqual(h12.arcLengthLut, lut12Before, 'Unchanged edge h12 LUT must not invalidate');
+		assert.notStrictEqual(h23.arcLengthLut, lut23Before, 'Mutated edge h23 LUT must invalidate on path d update');
+		assert.strictEqual(lenCalls12, 0);
+		assert.strictEqual(lenCalls23, 0);
 
 		// clearAll() removes all residual live-flow highlights immediately
 		renderer.ticketFlow.clearAll();
@@ -2254,20 +2264,22 @@ suite('Gate 8: Bidirectional 22px Rigid-Stub Edges, Strict 3000ms Relay Flow & H
 		});
 
 		// Tight/obstructed 7-subordinate TD repro: all 7 L3 nodes sit inside chooseOptimalAnchorSides's bottom->top cone
-		// (`absDx <= 200`, `dy >= 324`), forcing 2 overflows (`l3_sub_0` -> `left->top` & `l3_sub_6` -> `right->top` behind `wb_mgr`)!
+		// (`absDx <= 200`, `dy >= ORCH_STAFF_CARD_HEIGHT + 136`), forcing 2 overflows (`l3_sub_0` -> `left->top` & `l3_sub_6` -> `right->top` behind `wb_mgr`)!
+		const tdSubStepY = ORCH_STAFF_CARD_HEIGHT + 48;
+		const tdSubBaseY = 200 + ORCH_STAFF_CARD_HEIGHT + 136;
 		const snapTd7 = buildSubordinateSnapshot('TD', 7);
 		const graphTd7 = buildProjectOrchestrationGraph(snapTd7);
 		const obstructedTdPositions = new Map<string, IMissionNodePosition>([
-			['l1_root', { x: 1120, y: -40 }],
+			['l1_root', { x: 1120, y: 200 - ORCH_STAFF_CARD_HEIGHT - 60 }],
 			['l2_mgr', { x: 1300, y: 200 }],
 			['wb_mgr', { x: 1680, y: 200 }],
-			['l3_sub_0', { x: 1100, y: 524 }],
-			['l3_sub_1', { x: 1110, y: 760 }],
-			['l3_sub_2', { x: 1115, y: 996 }],
-			['l3_sub_3', { x: 1300, y: 1232 }],
-			['l3_sub_4', { x: 1485, y: 996 }],
-			['l3_sub_5', { x: 1490, y: 760 }],
-			['l3_sub_6', { x: 1500, y: 524 }],
+			['l3_sub_0', { x: 1100, y: tdSubBaseY }],
+			['l3_sub_1', { x: 1110, y: tdSubBaseY + tdSubStepY }],
+			['l3_sub_2', { x: 1115, y: tdSubBaseY + tdSubStepY * 2 }],
+			['l3_sub_3', { x: 1300, y: tdSubBaseY + tdSubStepY * 3 }],
+			['l3_sub_4', { x: 1485, y: tdSubBaseY + tdSubStepY * 2 }],
+			['l3_sub_5', { x: 1490, y: tdSubBaseY + tdSubStepY }],
+			['l3_sub_6', { x: 1500, y: tdSubBaseY }],
 		]);
 
 		const snapLr7 = buildSubordinateSnapshot('LR', 7);
@@ -2313,13 +2325,13 @@ suite('Gate 8: Bidirectional 22px Rigid-Stub Edges, Strict 3000ms Relay Flow & H
 			['obs_blocker', { x: 1320, y: 200 }],
 			['wb_mid_block', { x: 720, y: 330 }],
 		]);
-		// TD: p_span bottom anchor = 400 + 94 + 6 = 500; c_span top anchor = 676 - 94 - 6 = 576 -> exact 576 - 500 = 76px!
-		// wb_mid_block (276x164) at (516, 590) sits strictly outside both cards while blocking all Z-bend mid-rows [522..554]!
+		// TD: p_span bottom anchor = 400 + H/2 + 6; c_span top anchor = (400 + H + 88) - H/2 - 6 -> exact 76px!
+		// wb_mid_block (276x164) at x=512 sits strictly outside both cards while blocking all Z-bend mid-rows!
 		const tdSpan76Positions = new Map<string, IMissionNodePosition>([
 			['p_span', { x: 200, y: 400 }],
-			['c_span', { x: 832, y: 676 }],
-			['obs_blocker', { x: 200, y: 1120 }],
-			['wb_mid_block', { x: 516, y: 590 }],
+			['c_span', { x: 824, y: 400 + ORCH_STAFF_CARD_HEIGHT + 88 }],
+			['obs_blocker', { x: 200, y: 400 + ORCH_STAFF_CARD_HEIGHT * 2 + 344 }],
+			['wb_mid_block', { x: 512, y: 400 + ORCH_STAFF_CARD_HEIGHT / 2 + 44 }],
 		]);
 
 		const testCases: ReadonlyArray<{
@@ -2963,7 +2975,7 @@ suite('Gate 8: Bidirectional 22px Rigid-Stub Edges, Strict 3000ms Relay Flow & H
 		// Initial far TD route (bottom -> top) before live dragging child into 16~34px slit
 		const farPositions = new Map<string, IMissionNodePosition>([
 			['p_drag', { x: 0, y: 0 }],
-			['c_drag', { x: 0, y: 324 }],
+			['c_drag', { x: 0, y: ORCH_STAFF_CARD_HEIGHT + 136 }],
 		]);
 		const initialFarRoute = computeOrchestrationMultiAnchorRoutes(
 			dragPairGraph.nodes,
@@ -2981,10 +2993,10 @@ suite('Gate 8: Bidirectional 22px Rigid-Stub Edges, Strict 3000ms Relay Flow & H
 			readonly cPos: IMissionNodePosition;
 			readonly expectedGap: number;
 		}> = [
-			{ label: 'TD gap=32px p=(0,0) c=(80,220)', dir: 'TD', pPos: { x: 0, y: 0 }, cPos: { x: 80, y: 220 }, expectedGap: 32 },
-			{ label: 'TD gap=20px p=(0,0) c=(80,208)', dir: 'TD', pPos: { x: 0, y: 0 }, cPos: { x: 80, y: 208 }, expectedGap: 20 },
-			{ label: 'TD gap=16px p=(0,0) c=(80,204)', dir: 'TD', pPos: { x: 0, y: 0 }, cPos: { x: 80, y: 204 }, expectedGap: 16 },
-			{ label: 'TD gap=34px p=(0,0) c=(-80,222)', dir: 'TD', pPos: { x: 0, y: 0 }, cPos: { x: -80, y: 222 }, expectedGap: 34 },
+			{ label: `TD gap=32px p=(0,0) c=(80,${ORCH_STAFF_CARD_HEIGHT + 32})`, dir: 'TD', pPos: { x: 0, y: 0 }, cPos: { x: 80, y: ORCH_STAFF_CARD_HEIGHT + 32 }, expectedGap: 32 },
+			{ label: `TD gap=20px p=(0,0) c=(80,${ORCH_STAFF_CARD_HEIGHT + 20})`, dir: 'TD', pPos: { x: 0, y: 0 }, cPos: { x: 80, y: ORCH_STAFF_CARD_HEIGHT + 20 }, expectedGap: 20 },
+			{ label: `TD gap=16px p=(0,0) c=(80,${ORCH_STAFF_CARD_HEIGHT + 16})`, dir: 'TD', pPos: { x: 0, y: 0 }, cPos: { x: 80, y: ORCH_STAFF_CARD_HEIGHT + 16 }, expectedGap: 16 },
+			{ label: `TD gap=34px p=(0,0) c=(-80,${ORCH_STAFF_CARD_HEIGHT + 34})`, dir: 'TD', pPos: { x: 0, y: 0 }, cPos: { x: -80, y: ORCH_STAFF_CARD_HEIGHT + 34 }, expectedGap: 34 },
 			{ label: 'LR gap=20px p=(0,0) c=(364,80)', dir: 'LR', pPos: { x: 0, y: 0 }, cPos: { x: 364, y: 80 }, expectedGap: 20 },
 			{ label: 'LR gap=32px p=(0,0) c=(376,80)', dir: 'LR', pPos: { x: 0, y: 0 }, cPos: { x: 376, y: 80 }, expectedGap: 32 },
 		];

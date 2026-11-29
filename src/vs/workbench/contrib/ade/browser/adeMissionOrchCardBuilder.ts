@@ -7,15 +7,26 @@ import { $, addDisposableListener, append, clearNode, EventType } from '../../..
 import { DisposableStore } from '../../../../base/common/lifecycle.js';
 import { localize } from '../../../../nls.js';
 import { AdeOsIconKind } from '../../../../platform/ade/common/adeCloudHosts.js';
-import { resolveModelContextWindowTokens } from '../../../../platform/ade/common/adeModelPricing.js';
+import { getAdeAgentBilling } from '../../../../platform/ade/common/adeBillingStore.js';
 import {
+	estimateTokenCostUsd,
+	formatFinOpsCostOrUnrecognized,
+	formatFinOpsUsd,
+	resolveModelContextWindowTokens,
+} from '../../../../platform/ade/common/adeModelPricing.js';
+import {
+	clampEffortForModel,
 	formatLevelLabel,
 	IAdeAgentNode,
 	IAdeTicketSummaryCard,
 	IAdeWhiteboard,
 } from '../../../../platform/ade/common/adeModels.js';
 import {
-	getOrchestrationAnchorFraction,
+	hexToRgbTriplet,
+	resolveAdeAutoCardAccent,
+	resolveAdeNodeColorHex,
+} from '../../../../platform/ade/common/adeNodeColors.js';
+import {
 	getOrchestrationNodeSize,
 	IMissionNodePosition,
 	IOrchestrationGraphEdge,
@@ -24,8 +35,6 @@ import {
 	ORCH_STAFF_CARD_WIDTH,
 	ORCH_WHITEBOARD_CARD_HEIGHT,
 	ORCH_WHITEBOARD_CARD_WIDTH,
-	ORCHESTRATION_ANCHOR_SIDES,
-	ORCHESTRATION_SLOTS_PER_SIDE,
 	OrchestrationAnchorSide,
 	reanchorOrchestrationRoute,
 } from '../../../../platform/ade/common/adeOrchestrationLayout.js';
@@ -36,7 +45,7 @@ import {
 } from '../../../browser/adeLlmIcon.js';
 import { renderAdeOsIcon } from '../../../browser/adeOsIcon.js';
 import { IAdeAgent, normalizeAdeShortEngineId } from '../common/ade.js';
-import { adeBi } from '../common/adeLocalization.js';
+import { adeBi, isAdeChineseLocale } from '../common/adeLocalization.js';
 import {
 	buildContextUsageSnapshot,
 	formatCompactContextTokens,
@@ -48,6 +57,7 @@ import {
 	MISSION_ENGINE_DEFAULT_MODELS,
 	toPrefixedAdeEngineId,
 } from './adeMissionHostCatalog.js';
+import { renderAdeUiGlyph } from './adeUiGlyphs.js';
 
 export {
 	ORCH_STAFF_CARD_WIDTH,
@@ -57,6 +67,21 @@ export {
 	getOrchestrationNodeSize as getRenderedOrchestrationNodeSize,
 	reanchorOrchestrationRoute,
 };
+
+export function applyMissionNodeTransform(
+	el: HTMLElement,
+	x: number,
+	y: number,
+	width: number,
+	height: number,
+): void {
+	const tx = Math.round(x - width / 2);
+	const ty = Math.round(y - height / 2);
+	const transform = `translate3d(${tx}px, ${ty}px, 0px)`;
+	if (el.style.transform !== transform) {
+		el.style.transform = transform;
+	}
+}
 
 export function sanitizeCssSlug(raw: string): string {
 	const cleaned = String(raw || '').trim().replace(/[^a-z0-9_-]/gi, '-').replace(/^-+|-+$/g, '');
@@ -101,7 +126,6 @@ export interface IOrchWhiteboardDomRefs {
 	readonly kind: 'whiteboard';
 	readonly rootEl: HTMLElement;
 	readonly cardEl: HTMLElement;
-	readonly idWrapEl: HTMLElement;
 	readonly colorTriggerWrapEl: HTMLElement;
 	readonly deptChipEl: HTMLElement;
 	readonly inspectBtnEl: HTMLButtonElement;
@@ -111,36 +135,55 @@ export interface IOrchWhiteboardDomRefs {
 	readonly linkCountEl: HTMLElement;
 	readonly metaTagEl: HTMLElement;
 	readonly verTagEl: HTMLElement;
+	readonly nodeDisposables: DisposableStore;
 	readonly dynamicDisposables: DisposableStore;
 	whiteboard: IAdeWhiteboard;
 	lastSignature: string;
+}
+
+export interface IOrchStaffLatestState {
+	oNode: IOrchestrationGraphNode;
+	linkedAgent: IAdeAgent | undefined;
+	engineId: string;
+	rawEngine: string;
+	resolvedModel: string;
+	resolvedThinking: string;
+	rawHost: string;
 }
 
 export interface IOrchStaffDomRefs {
 	readonly kind: 'staff';
 	readonly rootEl: HTMLElement;
 	readonly cardEl: HTMLElement;
-	readonly idWrapEl: HTMLElement;
 	readonly stateDotEl: HTMLElement;
 	readonly rankPillEl: HTMLElement;
 	readonly colorTriggerWrapEl: HTMLElement;
 	readonly topRightEl: HTMLElement;
+	readonly nodeDisposables: DisposableStore;
+	readonly deptDisposables: DisposableStore;
+	readonly colorDisposables: DisposableStore;
 	readonly editBtnEl: HTMLButtonElement;
-	readonly openChatBtnEl: HTMLButtonElement;
+	readonly workingShimmerEl: HTMLElement;
 	readonly coreIconTileEl: HTMLElement;
 	readonly coreLlmGlyphEl: HTMLElement;
 	readonly titleEl: HTMLElement;
-	readonly liveBadgeEl: HTMLElement;
 	readonly modelRowEl: HTMLElement;
 	readonly modelPillEl: HTMLButtonElement;
 	readonly modelNameEl: HTMLElement;
 	readonly thinkingTagEl: HTMLButtonElement;
+	readonly thinkingDotEl: HTMLElement;
 	readonly thinkingLabelEl: HTMLElement;
 	readonly contextSummaryEl: HTMLElement;
+	readonly liveFeedEl: HTMLElement;
 	readonly statusStripEl: HTMLElement;
 	readonly statusIcoEl: HTMLElement;
 	readonly statusPreviewEl: HTMLElement;
 	readonly statusTagEl: HTMLElement;
+	readonly liveOutputEl: HTMLElement;
+	readonly inlineComposerEl: HTMLElement;
+	readonly inlineInputEl: HTMLInputElement;
+	readonly inlineSendBtnEl: HTMLButtonElement;
+	readonly inlineStopBtnEl: HTMLButtonElement;
 	readonly ctxRowEl: HTMLElement;
 	readonly ctxLabelEl: HTMLElement;
 	readonly ctxFillEl: HTMLElement;
@@ -149,13 +192,23 @@ export interface IOrchStaffDomRefs {
 	readonly engineBadgeEl: HTMLButtonElement;
 	readonly engineIconEl: HTMLElement;
 	readonly engineNameEl: HTMLElement;
+	readonly finopsTelemetryEl: HTMLElement;
+	readonly finopsCacheEl: HTMLElement;
+	readonly finopsCostEl: HTMLElement;
+	readonly finopsDollarIcoEl: HTMLElement;
+	readonly finopsCostTextEl: HTMLElement;
 	readonly hostPillEl: HTMLButtonElement;
 	readonly hostOsIconEl: HTMLElement;
 	readonly hostNameEl: HTMLElement;
 	readonly dynamicDisposables: DisposableStore;
+	readonly latestState: IOrchStaffLatestState;
 	agentNode: IAdeAgentNode | undefined;
 	linkedAgent: IAdeAgent | undefined;
+	heldTickets: readonly IAdeTicketSummaryCard[];
 	engineId: string;
+	rawEngine: string;
+	resolvedModel: string;
+	sessionStarted: boolean;
 	canSwitchEngine: boolean;
 	canSwitchModel: boolean;
 	canSwitchHost: boolean;
@@ -166,10 +219,14 @@ export interface IOrchStaffDomRefs {
 	lastOsSlug: string;
 	isRemoteHost: boolean;
 	nodeState: string;
+	optimisticPrompt: string | undefined;
+	optimisticWorkingUntil: number;
 	lastHeaderSig: string;
 	lastModelSig: string;
 	lastRuntimeSig: string;
+	lastLiveFeedSig: string;
 	lastContextSig: string;
+	lastColorSig: string;
 }
 
 export interface IOrchCardBuildContext {
@@ -182,6 +239,7 @@ export interface IOrchCardBuildContext {
 	readonly bindMultiAnchorConnectDrag: (oNode: IOrchestrationGraphNode, anchorEl: HTMLButtonElement, side: OrchestrationAnchorSide, slot: number) => void;
 	readonly startInlineNodeRename: (nodeId: string) => void;
 	readonly onOpenWhiteboardPopover?: (whiteboard: IAdeWhiteboard, anchorEl: HTMLElement, options?: { readonly initialTag?: string }) => void;
+	readonly onOpenDepartmentById?: (deptId: string, anchorEl: HTMLElement) => void;
 	readonly onOpenModelPopover: (
 		nodeId: string,
 		agent: IAdeAgent | undefined,
@@ -194,7 +252,7 @@ export interface IOrchCardBuildContext {
 		agent: IAdeAgent | undefined,
 		engineId: string,
 		anchorEl: HTMLElement,
-		options?: { readonly currentThinking?: string; readonly hostAlias?: string },
+		options?: { readonly currentModel?: string; readonly currentThinking?: string; readonly hostAlias?: string },
 	) => void;
 	readonly onOpenEnginePopover: (
 		nodeId: string,
@@ -212,38 +270,10 @@ export interface IOrchCardBuildContext {
 	) => void;
 	readonly onOpenStaffEditPopover?: (node: IOrchestrationGraphNode, anchorEl: HTMLElement) => void;
 	readonly onOpenAgentSession?: (agentId: string, openToSide: boolean) => void;
+	readonly onSendInlinePrompt?: (agentId: string, prompt: string) => void;
+	readonly onCancelInlinePrompt?: (agentId: string) => void;
+	readonly onInlineInputFocusChange?: (focused: boolean) => void;
 	readonly onRenameNodeAvailable: boolean;
-}
-
-function mountMultiAnchors(
-	oNode: IOrchestrationGraphNode,
-	cardEl: HTMLElement,
-	ctx: IOrchCardBuildContext,
-): void {
-	for (const side of ORCHESTRATION_ANCHOR_SIDES) {
-		for (let slot = 0; slot < ORCHESTRATION_SLOTS_PER_SIDE; slot++) {
-			const pct = Math.round(getOrchestrationAnchorFraction(slot, ORCHESTRATION_SLOTS_PER_SIDE) * 100);
-			const anchorBtn = append(cardEl, $(`button.ade-orch-anchor.side-${side}.slot-${slot}.is-connectable`, {
-				type: 'button',
-				'data-ade-card-interactive': 'true',
-				'data-ade-connect-port': oNode.id,
-				'data-anchor-side': side,
-				'data-anchor-slot': String(slot),
-				title: adeBi(
-					localize('adeOrchAnchorBidirectionalTip', "Drag from this anchor to recruit a subordinate or reparent (<-->)"),
-					'从此锚点拖拽以招募下属或调整上下级汇报关系（<-->）',
-				),
-			})) as HTMLButtonElement;
-			ctx.graphDisposables.add(addDisposableListener(anchorBtn, EventType.DBLCLICK, e => e.stopPropagation()));
-			if (side === 'top' || side === 'bottom') {
-				anchorBtn.style.left = `${pct}%`;
-			} else {
-				anchorBtn.style.top = `${pct}%`;
-			}
-			ctx.orchAnchorButtons.set(`${oNode.id}:${side}:${slot}`, anchorBtn);
-			ctx.bindMultiAnchorConnectDrag(oNode, anchorBtn, side, slot);
-		}
-	}
 }
 
 export interface IOrchWhiteboardPatchInput {
@@ -265,24 +295,32 @@ export function buildOrchWhiteboardCardDom(
 		'data-whiteboard-id': wb.board_id,
 		'data-department': deptLabel,
 	}));
-	nodeEl.style.left = `${pos.x}px`;
-	nodeEl.style.top = `${pos.y}px`;
+	nodeEl.style.left = '0px';
+	nodeEl.style.top = '0px';
+	applyMissionNodeTransform(nodeEl, pos.x, pos.y, ORCH_WHITEBOARD_CARD_WIDTH, ORCH_WHITEBOARD_CARD_HEIGHT);
 	ctx.applyCustomNodeColor(nodeEl, oNode.color);
+	const wbAccentHex = resolveAdeNodeColorHex(oNode.color) ?? '#a855f7';
+	nodeEl.style.setProperty('--ade-card-accent', wbAccentHex);
+	nodeEl.style.setProperty('--ade-card-accent-rgb', hexToRgbTriplet(wbAccentHex));
 
+	const nodeDisposables = new DisposableStore();
 	const cardEl = append(nodeEl, $('.ade-mission-node-card.is-whiteboard-card'));
-	append(cardEl, $('span.ade-mission-clamp.tl', { 'aria-hidden': 'true' }));
-	append(cardEl, $('span.ade-mission-clamp.tr', { 'aria-hidden': 'true' }));
-	append(cardEl, $('span.ade-mission-clamp.bl', { 'aria-hidden': 'true' }));
-	append(cardEl, $('span.ade-mission-clamp.br', { 'aria-hidden': 'true' }));
 
-	const topRow = append(cardEl, $('.ade-mission-node-top'));
-	const idWrapEl = append(topRow, $('span.ade-mission-node-id-wrap'));
-	append(idWrapEl, $('span.codicon.codicon-notebook.ade-orch-wb-ico', { 'aria-hidden': 'true' }));
-	append(idWrapEl, $('span.ade-mission-node-id', { title: wb.board_id }, wb.board_id));
-	const colorTriggerWrapEl = append(idWrapEl, $('span.ade-node-color-trigger-slot'));
+	// Architectural Header: Icon Tile + Prominent Title & Scope Subrow + Ghost Actions
+	const topRow = append(cardEl, $('.ade-mission-node-top.is-wb-top'));
+	const wbIconTile = append(topRow, $('.ade-orch-wb-icon-tile', { title: wb.board_id }));
+	const wbIcoEl = append(wbIconTile, $('span.ade-orch-wb-ico', { 'aria-hidden': 'true' }));
+	renderAdeUiGlyph(wbIcoEl, 'whiteboard', 15);
+
+	const wbMeta = append(topRow, $('.ade-orch-wb-head-meta'));
+	const titleEl = append(wbMeta, $('.ade-mission-node-title.is-wb-title', { title: wb.name }, wb.name));
+	const wbSubRow = append(wbMeta, $('.ade-orch-wb-subrow'));
+	const deptChipEl = append(wbSubRow, $('span.ade-orch-wb-dept-chip', { title: deptLabel }, deptLabel));
+	const metaTagEl = append(wbSubRow, $('span.ade-orch-wb-meta-tag'));
+	metaTagEl.hidden = true;
 
 	const topRightWrap = append(topRow, $('.ade-orch-top-right-wrap'));
-	const deptChipEl = append(topRightWrap, $('span.ade-orch-wb-dept-chip', { title: deptLabel }, deptLabel));
+	const colorTriggerWrapEl = append(topRightWrap, $('span.ade-node-color-trigger-slot'));
 	const inspectBtnEl = append(topRightWrap, $('button.ade-orch-wb-open-btn', {
 		type: 'button',
 		'data-ade-card-interactive': 'true',
@@ -292,14 +330,14 @@ export function buildOrchWhiteboardCardDom(
 			'打开共享白板面板',
 		),
 	})) as HTMLButtonElement;
-	append(inspectBtnEl, $('span.codicon.codicon-eye', { 'aria-hidden': 'true' }));
-	ctx.graphDisposables.add(addDisposableListener(inspectBtnEl, EventType.DBLCLICK, e => {
+	const wbOpenIcoEl = append(inspectBtnEl, $('span.ade-ui-btn-ico', { 'aria-hidden': 'true' }));
+	renderAdeUiGlyph(wbOpenIcoEl, 'external-link', 13);
+	nodeDisposables.add(addDisposableListener(inspectBtnEl, EventType.DBLCLICK, e => {
 		e.preventDefault();
 		e.stopPropagation();
 	}));
 
 	const wbWell = append(cardEl, $('.ade-mission-core-well.wb-well'));
-	const titleEl = append(wbWell, $('.ade-mission-node-title.is-wb-title', { title: wb.name }, wb.name));
 	const bodySlotEl = append(wbWell, $('.ade-orch-wb-body-slot'));
 
 	const foot = append(cardEl, $('.ade-orch-wb-footer'));
@@ -308,18 +346,13 @@ export function buildOrchWhiteboardCardDom(
 	const linkCountEl = append(footLeft, $('span.ade-orch-wb-links-tag'));
 	linkCountEl.hidden = true;
 	const footRight = append(foot, $('.ade-orch-wb-footer-right'));
-	const metaTagEl = append(footRight, $('span.ade-orch-wb-meta-tag'));
-	metaTagEl.hidden = true;
 	const verTagEl = append(footRight, $('span.ade-orch-wb-ver-tag', {}, wb.migration_state === 'transferring' ? 'CAS…' : `${wb.tag_categories.length} tags`));
 
-	mountMultiAnchors(oNode, cardEl, ctx);
-
-	const dynamicDisposables = ctx.graphDisposables.add(new DisposableStore());
+	const dynamicDisposables = nodeDisposables.add(new DisposableStore());
 	const refs: IOrchWhiteboardDomRefs = {
 		kind: 'whiteboard',
 		rootEl: nodeEl,
 		cardEl,
-		idWrapEl,
 		colorTriggerWrapEl,
 		deptChipEl,
 		inspectBtnEl,
@@ -329,10 +362,17 @@ export function buildOrchWhiteboardCardDom(
 		linkCountEl,
 		metaTagEl,
 		verTagEl,
+		nodeDisposables,
 		dynamicDisposables,
 		whiteboard: wb,
 		lastSignature: '',
 	};
+
+	// Permanent listener reading refs.whiteboard — zero listener churn on patch
+	nodeDisposables.add(addDisposableListener(inspectBtnEl, EventType.CLICK, e => {
+		e.stopPropagation();
+		ctx.onOpenWhiteboardPopover?.(refs.whiteboard, refs.cardEl);
+	}));
 
 	patchOrchWhiteboardCardDom(refs, input, ctx);
 	return refs;
@@ -347,21 +387,16 @@ export function patchOrchWhiteboardCardDom(
 	refs.whiteboard = wb;
 
 	if (!refs.rootEl.classList.contains('dragging')) {
-		const leftStr = `${pos.x}px`;
-		const topStr = `${pos.y}px`;
-		if (refs.rootEl.style.left !== leftStr) {
-			refs.rootEl.style.left = leftStr;
-		}
-		if (refs.rootEl.style.top !== topStr) {
-			refs.rootEl.style.top = topStr;
-		}
+		applyMissionNodeTransform(refs.rootEl, pos.x, pos.y, ORCH_WHITEBOARD_CARD_WIDTH, ORCH_WHITEBOARD_CARD_HEIGHT);
 	}
 
 	const deptLabel = oNode.department || adeBi(localize('adeWbPersonalBadge', "Personal"), '个人白板');
 	const linkCount = derived.wbLinkCountById.get(wb.board_id) ?? 0;
 	const hostInfo = ctx.hostCatalog.resolveNodeHostAndOs(wb.storage_host || 'local');
-	const storageDisplay = hostInfo.isRemote ? (hostInfo.displayHost || wb.storage_host) : 'local';
+	const storageDisplay = hostInfo.isRemote ? (hostInfo.displayHost || wb.storage_host) : adeBi('Local', '本机');
+	const isZh = isAdeChineseLocale();
 	const sig = JSON.stringify([
+		isZh,
 		wb.name,
 		deptLabel,
 		wb.storage_host,
@@ -381,37 +416,47 @@ export function patchOrchWhiteboardCardDom(
 	refs.lastSignature = sig;
 
 	ctx.applyCustomNodeColor(refs.rootEl, oNode.color);
+	const wbAccentHex = resolveAdeNodeColorHex(oNode.color) ?? '#a855f7';
+	refs.rootEl.style.setProperty('--ade-card-accent', wbAccentHex);
+	refs.rootEl.style.setProperty('--ade-card-accent-rgb', hexToRgbTriplet(wbAccentHex));
 	refs.rootEl.setAttribute('data-department', deptLabel);
 	refs.deptChipEl.textContent = deptLabel;
 	refs.deptChipEl.title = deptLabel;
 	if (refs.titleEl.firstElementChild?.tagName !== 'INPUT') {
 		refs.titleEl.textContent = wb.name;
-		refs.titleEl.title = wb.name;
+		refs.titleEl.title = `${wb.name} · ${wb.board_id}`;
 	}
-	refs.storageTagEl.textContent = `@${storageDisplay}`;
+	refs.storageTagEl.textContent = storageDisplay;
 	refs.storageTagEl.title = adeBi(
 		localize('adeWbStorageHostTip', "Storage Host: {0} ({1})", storageDisplay, hostInfo.osLabel),
 		'存储主机：{0}（{1}）',
 		storageDisplay,
 		hostInfo.osLabel,
 	);
+	const tagCount = wb.tag_categories.length;
 	refs.verTagEl.textContent = wb.migration_state === 'transferring'
 		? adeBi(localize('adeWbMigratingBadge', "Migrating…"), '搬迁中…')
 		: wb.migration_state === 'failed'
-			? adeBi(localize('adeWbMigFailedBadge', "Mig Err"), '搬迁异常')
-			: `${wb.tag_categories.length} ${adeBi(localize('adeWbTagsUnit', "tags"), '标签')}`;
+			? adeBi(localize('adeWbMigFailedBadge', "Sync Err"), '同步异常')
+			: adeBi(
+				tagCount === 1
+					? localize('adeWbSingleTagCount', "1 tag")
+					: localize('adeWbMultiTagCount', "{0} tags", tagCount),
+				'{0} 标签',
+				tagCount,
+			);
 
 	refs.dynamicDisposables.clear();
 	clearNode(refs.colorTriggerWrapEl);
 	ctx.mountNodeColorTrigger(refs.colorTriggerWrapEl, oNode.id, wb.name, oNode.color, refs.dynamicDisposables);
 
-	refs.dynamicDisposables.add(addDisposableListener(refs.inspectBtnEl, EventType.CLICK, e => {
-		e.stopPropagation();
-		ctx.onOpenWhiteboardPopover?.(refs.whiteboard, refs.cardEl);
-	}));
-
 	clearNode(refs.bodySlotEl);
+	const compactCaption = adeBi(
+		localize('adeWbCardTaggedHint', "Shared entries, file backups & targeted notes"),
+		'共享记录、文件独立备份与定向留言',
+	);
 	if (wb.tag_categories.length > 0) {
+		append(refs.bodySlotEl, $('.ade-orch-wb-excerpt.is-single-line', {}, compactCaption));
 		const tocEl = append(refs.bodySlotEl, $('.ade-orch-wb-toc'));
 		const shown = wb.tag_categories.slice(0, 3);
 		for (const tag of shown) {
@@ -424,7 +469,7 @@ export function patchOrchWhiteboardCardDom(
 					'打开白板并按标签「{0}」筛选',
 					tag,
 				),
-			}, `# ${tag}`)) as HTMLButtonElement;
+			}, `#${tag}`)) as HTMLButtonElement;
 			refs.dynamicDisposables.add(addDisposableListener(chipBtn, EventType.CLICK, e => {
 				e.stopPropagation();
 				ctx.onOpenWhiteboardPopover?.(refs.whiteboard, chipBtn, { initialTag: tag });
@@ -436,27 +481,41 @@ export function patchOrchWhiteboardCardDom(
 		}
 		if (wb.tag_categories.length > 3) {
 			append(tocEl, $('span.ade-orch-wb-toc-more', {
-				title: wb.tag_categories.slice(3).map(t => `# ${t}`).join('\n'),
+				title: wb.tag_categories.slice(3).map(t => `#${t}`).join('\n'),
 			}, `+${wb.tag_categories.length - 3}`));
 		}
 	} else {
-		const excerpt = adeBi(
-			localize('adeWbCardDoubleClickHint', "Shared messages, file backups & targeted notes · Double-click to open"),
-			'共享消息、文件独立备份与定向留言 · 双击打开白板',
-		);
-		append(refs.bodySlotEl, $('.ade-orch-wb-excerpt', {}, excerpt));
+		append(refs.bodySlotEl, $('.ade-orch-wb-excerpt.is-single-line', {}, compactCaption));
+		const emptyStrip = append(refs.bodySlotEl, $('.ade-orch-wb-empty-strip'));
+		const emptyLead = append(emptyStrip, $('span.ade-orch-wb-empty-lead'));
+		const emptyIco = append(emptyLead, $('span.ade-orch-wb-empty-ico', { 'aria-hidden': 'true' }));
+		renderAdeUiGlyph(emptyIco, 'tag', 11);
+		append(emptyLead, $('span.ade-orch-wb-empty-text', {}, adeBi(
+			localize('adeWbDoubleClickHintShort', "Double-click to view or write"),
+			'双击打开查看或写入记录',
+		)));
+		append(emptyStrip, $('span.ade-orch-wb-empty-tag', {}, adeBi(
+			localize('adeWbGeneralScopeTag', "General"),
+			'通用',
+		)));
 	}
 
 	if (linkCount > 0) {
 		refs.linkCountEl.hidden = false;
-		refs.linkCountEl.textContent = `⇄ ${linkCount}`;
+		refs.linkCountEl.textContent = adeBi(
+			linkCount === 1
+				? localize('adeWbSingleLinkCount', "1 link")
+				: localize('adeWbMultiLinkCount', "{0} links", linkCount),
+			'{0} 关联',
+			linkCount,
+		);
 	} else {
 		refs.linkCountEl.hidden = true;
 	}
 
 	if (oNode.ownerName || wb.owner_id) {
 		refs.metaTagEl.hidden = false;
-		refs.metaTagEl.textContent = oNode.ownerName ?? wb.owner_id ?? '';
+		refs.metaTagEl.textContent = `· ${oNode.ownerName ?? wb.owner_id ?? ''}`;
 		refs.metaTagEl.title = adeBi(
 			localize('adeWbOwnerMetaTip', "Owner: {0}", oNode.ownerName ?? wb.owner_id ?? ''),
 			'所有者：{0}',
@@ -464,7 +523,7 @@ export function patchOrchWhiteboardCardDom(
 		);
 	} else {
 		refs.metaTagEl.hidden = false;
-		refs.metaTagEl.textContent = adeBi(localize('adeWbUnclaimedTag', "Custody"), '托管保留');
+		refs.metaTagEl.textContent = `· ${adeBi(localize('adeWbUnclaimedTag', "Custody"), '托管')}`;
 	}
 }
 
@@ -488,25 +547,22 @@ export function buildOrchStaffCardDom(
 		'data-node-kind': 'staff',
 		...(oNode.department ? { 'data-department': oNode.department } : {}),
 	}));
-	nodeEl.style.left = `${pos.x}px`;
-	nodeEl.style.top = `${pos.y}px`;
+	nodeEl.style.left = '0px';
+	nodeEl.style.top = '0px';
+	applyMissionNodeTransform(nodeEl, pos.x, pos.y, ORCH_STAFF_CARD_WIDTH, ORCH_STAFF_CARD_HEIGHT);
 
+	const nodeDisposables = new DisposableStore();
 	const cardEl = append(nodeEl, $('.ade-mission-node-card.is-staff-card'));
-	append(cardEl, $('span.ade-mission-clamp.tl', { 'aria-hidden': 'true' }));
-	append(cardEl, $('span.ade-mission-clamp.tr', { 'aria-hidden': 'true' }));
-	append(cardEl, $('span.ade-mission-clamp.bl', { 'aria-hidden': 'true' }));
-	append(cardEl, $('span.ade-mission-clamp.br', { 'aria-hidden': 'true' }));
 
-	const topRow = append(cardEl, $('.ade-mission-node-top'));
-	const idWrapEl = append(topRow, $('span.ade-mission-node-id-wrap'));
+	// Zone 1: Flagship Chassis Header (State Dot + Tier Pill on left; Dept Pill + Quiet Ghost Actions on right)
+	const topRow = append(cardEl, $('.ade-mission-node-top.is-staff-top'));
+	const idWrapEl = append(topRow, $('.ade-mission-node-id-wrap'));
 	const stateDotEl = append(idWrapEl, $('span.ade-mission-state-dot', { 'aria-hidden': 'true' }));
-	stateDotEl.hidden = true;
-	append(idWrapEl, $('span.ade-mission-node-id', { title: oNode.id }, oNode.id));
 	const rankPillEl = append(idWrapEl, $('span.ade-mission-rank-pill'));
-	const colorTriggerWrapEl = append(idWrapEl, $('span.ade-node-color-trigger-slot'));
 
 	const topRightWrap = append(topRow, $('.ade-orch-top-right-wrap'));
 	const topRightEl = append(topRightWrap, $('.ade-mission-top-pills'));
+	const colorTriggerWrapEl = append(topRightWrap, $('span.ade-node-color-trigger-slot'));
 	const editBtnEl = append(topRightWrap, $('button.ade-orch-card-edit-btn', {
 		type: 'button',
 		'data-ade-card-interactive': 'true',
@@ -516,30 +572,19 @@ export function buildOrchStaffCardDom(
 			'编辑员工姓名、职责与部门配置',
 		),
 	})) as HTMLButtonElement;
-	append(editBtnEl, $('span.codicon.codicon-settings-gear', { 'aria-hidden': 'true' }));
+	const editIcoEl = append(editBtnEl, $('span.ade-ui-btn-ico', { 'aria-hidden': 'true' }));
+	renderAdeUiGlyph(editIcoEl, 'sliders', 12);
 
-	const openChatBtnEl = append(topRightWrap, $('button.ade-orch-open-chat-btn', {
-		type: 'button',
-		'data-ade-card-interactive': 'true',
-		'data-ade-open-chat': oNode.id,
-		title: adeBi(
-			localize('adeStaffOpenChatBtnTip', "Open employee chat session"),
-			'打开员工对话界面',
-		),
-	})) as HTMLButtonElement;
-	append(openChatBtnEl, $('span.codicon.codicon-comment-discussion', { 'aria-hidden': 'true' }));
-
-	// Recessed Core Well (`344×188` frosted-glass staff geometry preserved 1:1;
-	// non-pill areas pass pointer events cleanly to cardEl so single-click = select & double-click = open session)
+	// Zone 2: Dark Recessed Inner Core Well (Shimmer + LLM Badge + Title + Model/Effort + Role + Live Feed + Inline Composer)
 	const coreWellEl = append(cardEl, $('.ade-mission-core-well'));
-	const coreHead = append(coreWellEl, $('.ade-mission-core-head'));
-	const coreIconTileEl = append(coreHead, $('.ade-mission-core-icon-well'));
+	const workingShimmerEl = append(coreWellEl, $('.ade-card-working-shimmer', { 'aria-hidden': 'true' }));
+	const coreHeadEl = append(coreWellEl, $('.ade-mission-core-head'));
+	const coreIconTileEl = append(coreHeadEl, $('.ade-mission-core-icon-well'));
 	const coreLlmGlyphEl = append(coreIconTileEl, $('span.ade-mission-llm-icon', { 'aria-hidden': 'true' }));
 
-	const coreMeta = append(coreHead, $('.ade-mission-core-meta'));
+	const coreMeta = append(coreHeadEl, $('.ade-mission-core-meta'));
 	const coreTitleRow = append(coreMeta, $('.ade-mission-core-title-row'));
 	const titleEl = append(coreTitleRow, $('.ade-mission-node-title', { title: oNode.label }, oNode.label));
-	const liveBadgeEl = append(coreTitleRow, $('span.ade-orch-live-badge'));
 
 	const modelRowEl = append(coreMeta, $('.ade-mission-core-model-row'));
 	const modelPillEl = append(modelRowEl, $('button.ade-mission-model-pill.is-editable', {
@@ -547,37 +592,102 @@ export function buildOrchStaffCardDom(
 		'data-ade-card-interactive': 'true',
 	})) as HTMLButtonElement;
 	const modelNameEl = append(modelPillEl, $('span.ade-mission-model-name'));
-	append(modelPillEl, $('span.codicon.codicon-chevron-down.ade-mission-pill-caret', { 'aria-hidden': 'true' }));
+	const modelCaretEl = append(modelPillEl, $('span.ade-mission-pill-caret', { 'aria-hidden': 'true' }));
+	renderAdeUiGlyph(modelCaretEl, 'chevron-down', 9);
 
 	const thinkingTagEl = append(modelRowEl, $('button.ade-mission-thinking-tag.is-editable', {
 		type: 'button',
 		'data-ade-card-interactive': 'true',
 	})) as HTMLButtonElement;
+	const thinkingDotEl = append(thinkingTagEl, $('span.ade-mission-thinking-dot', { 'aria-hidden': 'true' }));
 	const thinkingLabelEl = append(thinkingTagEl, $('span.ade-mission-thinking-label'));
-	append(thinkingTagEl, $('span.codicon.codicon-chevron-down.ade-mission-pill-caret', { 'aria-hidden': 'true' }));
+	const thinkingCaretEl = append(thinkingTagEl, $('span.ade-mission-pill-caret', { 'aria-hidden': 'true' }));
+	renderAdeUiGlyph(thinkingCaretEl, 'chevron-down', 9);
 
 	const contextSummaryEl = append(coreWellEl, $('.ade-mission-core-context'));
 
-	// Non-button Status / Active-Ticket Telemetry Strip (single-click selects card, double-click opens session!)
-	const statusStripEl = append(coreWellEl, $('.ade-mission-node-status-strip', {
+	// Live Status & Real-Time Output Feed (single-click selects card, double-click opens full session)
+	const liveFeedEl = append(coreWellEl, $('.ade-card-live-feed', {
+		'data-ade-live-feed': oNode.id,
+	}));
+	const statusStripEl = append(liveFeedEl, $('.ade-mission-node-status-strip', {
 		'data-ade-status-strip': oNode.id,
 	}));
-	const statusIcoEl = append(statusStripEl, $('span.codicon.codicon-comment-discussion.ade-mission-node-prompt-ico', { 'aria-hidden': 'true' }));
+	const statusIcoEl = append(statusStripEl, $('span.ade-mission-node-prompt-ico', { 'aria-hidden': 'true' }));
+	renderAdeUiGlyph(statusIcoEl, 'status-standby', 11);
 	const statusPreviewEl = append(statusStripEl, $('span.ade-mission-node-prompt-preview'));
 	const statusTagEl = append(statusStripEl, $('span.ade-mission-node-prompt-tag'));
+	const liveOutputEl = append(liveFeedEl, $('.ade-card-live-output', {
+		'data-ade-live-output': oNode.id,
+	}));
 
-	// Precision Session Context Window Telemetry Row (`CTX | progress bar | used / window | %`)
-	const ctxRowEl = append(coreWellEl, $('.ade-mission-ctx-row', {
+	// Direct In-Card Chat Composer (type & chat right on the canvas without opening a separate session tab)
+	const inlineComposerEl = append(coreWellEl, $('.ade-card-inline-composer', {
+		'data-ade-card-interactive': 'true',
+		'data-ade-inline-composer': oNode.id,
+	}));
+	const inlineInputEl = append(inlineComposerEl, $('input.ade-card-inline-input', {
+		type: 'text',
+		'data-ade-card-interactive': 'true',
+		'data-ade-inline-chat-input': oNode.id,
+		autocomplete: 'off',
+		spellcheck: 'false',
+		'aria-label': adeBi(
+			localize('adeStaffInlineChatInputAria', "Message {0} directly on canvas", oNode.label),
+			'直接在画布上与 {0} 对话',
+			oNode.label,
+		),
+	})) as HTMLInputElement;
+	const inlineSendBtnEl = append(inlineComposerEl, $('button.ade-card-inline-send', {
+		type: 'button',
+		'data-ade-card-interactive': 'true',
+		'data-ade-inline-chat-send': oNode.id,
+		title: adeBi(
+			localize('adeStaffInlineSendTip', "Send message (Enter)"),
+			'发送消息 (Enter)',
+		),
+	})) as HTMLButtonElement;
+	const inlineSendIcoEl = append(inlineSendBtnEl, $('span.ade-ui-btn-ico', { 'aria-hidden': 'true' }));
+	renderAdeUiGlyph(inlineSendIcoEl, 'send', 11);
+
+	const inlineStopBtnEl = append(inlineComposerEl, $('button.ade-card-inline-stop', {
+		type: 'button',
+		'data-ade-card-interactive': 'true',
+		'data-ade-inline-chat-stop': oNode.id,
+		title: adeBi(
+			localize('adeStaffInlineStopTip', "Stop current response"),
+			'停止当前执行',
+		),
+	})) as HTMLButtonElement;
+	const inlineStopIcoEl = append(inlineStopBtnEl, $('span.ade-ui-btn-ico', { 'aria-hidden': 'true' }));
+	renderAdeUiGlyph(inlineStopIcoEl, 'stop', 10);
+	inlineStopBtnEl.hidden = true;
+
+	// Zone 3: Single Sleek Telemetry Strip BELOW Inner Core Well (scaleX bar + compact monospace metrics)
+	const ctxRowEl = append(cardEl, $('.ade-mission-ctx-row', {
 		'data-ade-ctx-meter': oNode.id,
 	}));
-	const ctxLabelEl = append(ctxRowEl, $('span.ade-mission-ctx-label', {}, 'CTX'));
+	const ctxLabelEl = append(ctxRowEl, $('span.ade-mission-ctx-label', {}, adeBi('Context', '上下文')));
 	const ctxTrackEl = append(ctxRowEl, $('.ade-mission-ctx-track'));
 	const ctxFillEl = append(ctxTrackEl, $('.ade-mission-ctx-fill'));
 	const ctxStatsEl = append(ctxRowEl, $('span.ade-mission-ctx-stats'));
 	const ctxTokensEl = append(ctxStatsEl, $('span.ade-mission-ctx-tokens'));
+	const finopsTelemetryEl = append(ctxStatsEl, $('span.ade-mission-finops-telemetry', {
+		'data-ade-finops-telemetry': oNode.id,
+	}));
+	finopsTelemetryEl.hidden = true;
+	const finopsCacheEl = append(finopsTelemetryEl, $('span.ade-finops-cache'));
+	finopsCacheEl.hidden = true;
+	const finopsCostEl = append(finopsTelemetryEl, $('span.ade-finops-cost', {
+		'data-ade-usd-cost-badge': oNode.id,
+	}));
+	const finopsDollarIcoEl = append(finopsCostEl, $('span.ade-finops-dollar-ico', { 'aria-hidden': 'true' }));
+	renderAdeUiGlyph(finopsDollarIcoEl, 'dollar', 10.5);
+	const finopsCostTextEl = append(finopsCostEl, $('span.ade-finops-cost-text'));
+	finopsCostEl.hidden = true;
 	const ctxPctEl = append(ctxStatsEl, $('span.ade-mission-ctx-pct'));
 
-	// Engine + OS Host Footer (both ALWAYS clickable in-place quick popovers)
+	// Zone 4: Clean Footer Row (Engine Pill on left + OS/Host Pill on right)
 	const footer = append(cardEl, $('.ade-mission-node-footer'));
 	const engineBadgeEl = append(footer, $('button.ade-mission-engine-pill.is-editable', {
 		type: 'button',
@@ -585,7 +695,8 @@ export function buildOrchStaffCardDom(
 	})) as HTMLButtonElement;
 	const engineIconEl = append(engineBadgeEl, $('span.ade-mission-engine-icon', { 'aria-hidden': 'true' }));
 	const engineNameEl = append(engineBadgeEl, $('span.ade-mission-engine-name'));
-	append(engineBadgeEl, $('span.codicon.codicon-chevron-down.ade-mission-pill-caret', { 'aria-hidden': 'true' }));
+	const engineCaretEl = append(engineBadgeEl, $('span.ade-mission-pill-caret', { 'aria-hidden': 'true' }));
+	renderAdeUiGlyph(engineCaretEl, 'chevron-down', 9);
 
 	const hostPillEl = append(footer, $('button.ade-mission-host-pill.is-editable', {
 		type: 'button',
@@ -593,53 +704,70 @@ export function buildOrchStaffCardDom(
 	})) as HTMLButtonElement;
 	const hostOsIconEl = append(hostPillEl, $('span.ade-mission-os-icon', { 'aria-hidden': 'true' }));
 	const hostNameEl = append(hostPillEl, $('span.ade-mission-host-name'));
-	append(hostPillEl, $('span.codicon.codicon-chevron-down.ade-mission-pill-caret', { 'aria-hidden': 'true' }));
+	const hostCaretEl = append(hostPillEl, $('span.ade-mission-pill-caret', { 'aria-hidden': 'true' }));
+	renderAdeUiGlyph(hostCaretEl, 'chevron-down', 9);
 
-	// Mount 20 Perimeter Multi-Anchor Connection Ports (4 sides × 5 slots)
-	mountMultiAnchors(oNode, cardEl, ctx);
-
-	// Prevent double-clicking ONLY dedicated interactive buttons from bubbling to cardEl DBLCLICK (openAgentSession)
 	const interactiveButtons: readonly HTMLElement[] = [
 		editBtnEl,
-		openChatBtnEl,
 		modelPillEl,
 		thinkingTagEl,
 		engineBadgeEl,
 		hostPillEl,
+		inlineSendBtnEl,
+		inlineStopBtnEl,
 	];
 	for (const btn of interactiveButtons) {
-		ctx.graphDisposables.add(addDisposableListener(btn, EventType.DBLCLICK, e => {
+		nodeDisposables.add(addDisposableListener(btn, EventType.DBLCLICK, e => {
 			e.preventDefault();
 			e.stopPropagation();
 		}));
 	}
 
-	const dynamicDisposables = ctx.graphDisposables.add(new DisposableStore());
+	const deptDisposables = nodeDisposables.add(new DisposableStore());
+	const colorDisposables = nodeDisposables.add(new DisposableStore());
+	const dynamicDisposables = nodeDisposables.add(new DisposableStore());
+	const latestState: IOrchStaffLatestState = {
+		oNode,
+		linkedAgent: input.linkedAgent,
+		engineId: 'aexus-claude',
+		rawEngine: 'claude',
+		resolvedModel: 'claude-sonnet-4-5',
+		resolvedThinking: 'medium',
+		rawHost: 'local',
+	};
 	const refs: IOrchStaffDomRefs = {
 		kind: 'staff',
 		rootEl: nodeEl,
 		cardEl,
-		idWrapEl,
 		stateDotEl,
 		rankPillEl,
 		colorTriggerWrapEl,
 		topRightEl,
+		nodeDisposables,
+		deptDisposables,
+		colorDisposables,
 		editBtnEl,
-		openChatBtnEl,
+		workingShimmerEl,
 		coreIconTileEl,
 		coreLlmGlyphEl,
 		titleEl,
-		liveBadgeEl,
 		modelRowEl,
 		modelPillEl,
 		modelNameEl,
 		thinkingTagEl,
+		thinkingDotEl,
 		thinkingLabelEl,
 		contextSummaryEl,
+		liveFeedEl,
 		statusStripEl,
 		statusIcoEl,
 		statusPreviewEl,
 		statusTagEl,
+		liveOutputEl,
+		inlineComposerEl,
+		inlineInputEl,
+		inlineSendBtnEl,
+		inlineStopBtnEl,
 		ctxRowEl,
 		ctxLabelEl,
 		ctxFillEl,
@@ -648,13 +776,23 @@ export function buildOrchStaffCardDom(
 		engineBadgeEl,
 		engineIconEl,
 		engineNameEl,
+		finopsTelemetryEl,
+		finopsCacheEl,
+		finopsCostEl,
+		finopsDollarIcoEl,
+		finopsCostTextEl,
 		hostPillEl,
 		hostOsIconEl,
 		hostNameEl,
 		dynamicDisposables,
+		latestState,
 		agentNode: input.agentNode,
 		linkedAgent: input.linkedAgent,
+		heldTickets: [],
 		engineId: 'aexus-claude',
+		rawEngine: 'claude',
+		resolvedModel: 'claude-sonnet-4-5',
+		sessionStarted: false,
 		canSwitchEngine: true,
 		canSwitchModel: true,
 		canSwitchHost: true,
@@ -665,14 +803,169 @@ export function buildOrchStaffCardDom(
 		lastOsSlug: '',
 		isRemoteHost: false,
 		nodeState: 'idle',
+		optimisticPrompt: undefined,
+		optimisticWorkingUntil: 0,
 		lastHeaderSig: '',
 		lastModelSig: '',
 		lastRuntimeSig: '',
+		lastLiveFeedSig: '',
 		lastContextSig: '',
+		lastColorSig: '',
 	};
+
+	const submitInlinePrompt = (): void => {
+		const prompt = refs.inlineInputEl.value.trim();
+		if (!prompt) {
+			refs.inlineInputEl.focus();
+			return;
+		}
+		refs.inlineInputEl.value = '';
+		refs.inlineSendBtnEl.classList.remove('has-draft');
+		refs.optimisticPrompt = prompt;
+		refs.optimisticWorkingUntil = Date.now() + 8_000;
+		renderStaffLiveFeedAndWorkingState(refs, 'working', undefined);
+		ctx.onSendInlinePrompt?.(refs.latestState.oNode.id, prompt);
+	};
+
+	// Isolate inline chat composer events so typing/clicking/double-clicking never drags or opens the card
+	nodeDisposables.add(addDisposableListener(inlineComposerEl, EventType.POINTER_DOWN, e => {
+		e.stopPropagation();
+	}));
+	nodeDisposables.add(addDisposableListener(inlineComposerEl, EventType.MOUSE_DOWN, e => {
+		e.stopPropagation();
+	}));
+	nodeDisposables.add(addDisposableListener(inlineComposerEl, EventType.DBLCLICK, e => {
+		e.stopPropagation();
+	}));
+	nodeDisposables.add(addDisposableListener(inlineComposerEl, EventType.CLICK, (e: MouseEvent) => {
+		e.stopPropagation();
+		const target = e.target instanceof Element ? e.target : null;
+		if (!target?.closest('button')) {
+			refs.inlineInputEl.focus();
+		}
+	}));
+	nodeDisposables.add(addDisposableListener(inlineInputEl, EventType.FOCUS, () => {
+		refs.cardEl.classList.add('is-composer-focused');
+		ctx.onInlineInputFocusChange?.(true);
+	}));
+	nodeDisposables.add(addDisposableListener(inlineInputEl, EventType.BLUR, () => {
+		refs.cardEl.classList.remove('is-composer-focused');
+		ctx.onInlineInputFocusChange?.(false);
+	}));
+	nodeDisposables.add(addDisposableListener(inlineInputEl, EventType.INPUT, () => {
+		refs.inlineSendBtnEl.classList.toggle('has-draft', Boolean(refs.inlineInputEl.value.trim()));
+	}));
+	nodeDisposables.add(addDisposableListener(inlineInputEl, EventType.KEY_DOWN, (e: KeyboardEvent) => {
+		e.stopPropagation();
+		if (e.key === 'Escape') {
+			e.preventDefault();
+			refs.inlineInputEl.blur();
+			return;
+		}
+		if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+			e.preventDefault();
+			submitInlinePrompt();
+		}
+	}));
+	nodeDisposables.add(addDisposableListener(inlineSendBtnEl, EventType.CLICK, (e: MouseEvent) => {
+		e.preventDefault();
+		e.stopPropagation();
+		submitInlinePrompt();
+	}));
+	nodeDisposables.add(addDisposableListener(inlineStopBtnEl, EventType.CLICK, (e: MouseEvent) => {
+		e.preventDefault();
+		e.stopPropagation();
+		refs.optimisticWorkingUntil = 0;
+		ctx.onCancelInlinePrompt?.(refs.latestState.oNode.id);
+	}));
+	nodeDisposables.add(addDisposableListener(liveOutputEl, EventType.WHEEL, (e: WheelEvent) => {
+		if (!e.ctrlKey && !e.metaKey && liveOutputEl.scrollHeight > liveOutputEl.clientHeight + 1) {
+			e.stopPropagation();
+		}
+	}, { passive: true }));
+
+	// Bind permanent button listeners ONCE reading refs.latestState (zero listener churn on idle <-> working)
+	nodeDisposables.add(addDisposableListener(editBtnEl, EventType.CLICK, e => {
+		e.stopPropagation();
+		ctx.onOpenStaffEditPopover?.(refs.latestState.oNode, refs.editBtnEl);
+	}));
+	nodeDisposables.add(addDisposableListener(modelPillEl, EventType.CLICK, e => {
+		e.stopPropagation();
+		const st = refs.latestState;
+		ctx.onOpenModelPopover(st.oNode.id, st.linkedAgent, st.engineId, refs.modelPillEl, {
+			currentModel: st.resolvedModel,
+			currentThinking: st.resolvedThinking,
+			hostAlias: st.rawHost,
+		});
+	}));
+	nodeDisposables.add(addDisposableListener(thinkingTagEl, EventType.CLICK, e => {
+		e.stopPropagation();
+		const st = refs.latestState;
+		if (ctx.onOpenEffortPopover) {
+			ctx.onOpenEffortPopover(st.oNode.id, st.linkedAgent, st.engineId, refs.thinkingTagEl, {
+				currentModel: st.resolvedModel,
+				currentThinking: st.resolvedThinking,
+				hostAlias: st.rawHost,
+			});
+		} else {
+			ctx.onOpenModelPopover(st.oNode.id, st.linkedAgent, st.engineId, refs.thinkingTagEl, {
+				currentModel: st.resolvedModel,
+				currentThinking: st.resolvedThinking,
+				hostAlias: st.rawHost,
+			});
+		}
+	}));
+	nodeDisposables.add(addDisposableListener(engineBadgeEl, EventType.CLICK, e => {
+		e.stopPropagation();
+		const st = refs.latestState;
+		ctx.onOpenEnginePopover(st.oNode.id, st.linkedAgent, st.engineId, refs.engineBadgeEl, {
+			staffLabel: st.oNode.label,
+			hostAlias: st.rawHost,
+			currentModel: st.resolvedModel,
+			currentThinking: st.resolvedThinking,
+		});
+	}));
+	nodeDisposables.add(addDisposableListener(hostPillEl, EventType.CLICK, e => {
+		e.stopPropagation();
+		const st = refs.latestState;
+		ctx.onOpenHostPopover?.(st.oNode.id, st.linkedAgent, st.rawHost, refs.hostPillEl, {
+			staffLabel: st.oNode.label,
+			currentEngine: st.rawEngine,
+			currentModel: st.resolvedModel,
+			currentThinking: st.resolvedThinking,
+		});
+	}));
 
 	patchOrchStaffCardDom(refs, input, ctx);
 	return refs;
+}
+
+export function clearOrchStaffOptimisticWorking(
+	refs: IOrchStaffDomRefs,
+	liveChatState?: 'idle' | 'working' | 'pending',
+	contextUsage?: IAdeAgentContextUsage,
+): void {
+	refs.optimisticWorkingUntil = 0;
+	refs.optimisticPrompt = undefined;
+	renderStaffLiveFeedAndWorkingState(refs, liveChatState, contextUsage);
+}
+
+export function patchOrchStaffContextMeterOnly(
+	refs: IOrchStaffDomRefs,
+	liveChatState: 'idle' | 'working' | 'pending' | undefined,
+	contextUsage: IAdeAgentContextUsage | undefined,
+	ctx: IOrchCardBuildContext,
+): void {
+	renderStaffContextUsageMeter(
+		refs,
+		refs.resolvedModel,
+		refs.rawEngine,
+		refs.sessionStarted,
+		liveChatState,
+		contextUsage,
+		ctx,
+	);
+	renderStaffLiveFeedAndWorkingState(refs, liveChatState, contextUsage);
 }
 
 function renderStaffContextUsageMeter(
@@ -696,7 +989,15 @@ function renderStaffContextUsageMeter(
 		? usage.contextWindowTokens
 		: resolveModelContextWindowTokens(resolvedModel, normalizeAdeShortEngineId(rawEngine), overrides);
 
+	const isZh = isAdeChineseLocale();
+	const reasoningEffort = refs.latestState.resolvedThinking;
+	const projectIdForBilling = refs.agentNode?.project_id ?? refs.linkedAgent?.projectId;
+	const sessionResourceForBilling = refs.agentNode?.session_resource ?? refs.linkedAgent?.session?.resource?.toString();
+	const sessionBilling = getAdeAgentBilling(projectIdForBilling, refs.latestState.oNode.id, sessionResourceForBilling);
 	const contextSig = JSON.stringify([
+		isZh,
+		resolvedModel,
+		reasoningEffort,
 		usage.usedTokens,
 		windowTokens,
 		usage.percent,
@@ -706,6 +1007,10 @@ function renderStaffContextUsageMeter(
 		usage.inputTokens ?? -1,
 		usage.outputTokens ?? -1,
 		usage.cacheReadTokens ?? -1,
+		sessionBilling?.totalCostUsd ?? -1,
+		sessionBilling?.recognized ?? -1,
+		sessionBilling?.isLocalFree ?? -1,
+		sessionBilling?.updatedAt ?? -1,
 		sessionStarted,
 	]);
 	if (refs.lastContextSig === contextSig) {
@@ -714,7 +1019,7 @@ function renderStaffContextUsageMeter(
 	refs.lastContextSig = contextSig;
 
 	const isUnused = !sessionStarted || usage.usedTokens <= 0;
-	const fillPct = isUnused ? 0 : Math.max(2, Math.min(100, usage.ratio * 100));
+	const fillRatio = isUnused ? 0 : Math.max(0.02, Math.min(1, usage.ratio));
 	const usedCompact = usage.isEstimated && usage.usedTokens > 0
 		? `~${formatCompactContextTokens(usage.usedTokens)}`
 		: formatCompactContextTokens(usage.usedTokens);
@@ -726,10 +1031,112 @@ function renderStaffContextUsageMeter(
 	refs.ctxRowEl.setAttribute('data-ctx-pct', String(usage.percent));
 	refs.ctxRowEl.setAttribute('data-ctx-severity', usage.severity);
 
-	refs.ctxLabelEl.textContent = 'CTX';
-	refs.ctxFillEl.style.width = `${fillPct.toFixed(1)}%`;
+	refs.ctxLabelEl.textContent = adeBi('Context', '上下文');
+	refs.ctxFillEl.style.setProperty('--ade-ctx-ratio', fillRatio.toFixed(4));
 	refs.ctxTokensEl.textContent = `${usedCompact}/${winCompact}`;
 	refs.ctxPctEl.textContent = `${isUnused ? 0 : usage.percent}%`;
+
+	// Compact FinOps cache & USD billing telemetry directly beside Context (`[DollarIcon] $0.72` or `无法识别该模型`)
+	const inputTokens = Math.max(0, usage.inputTokens ?? sessionBilling?.totalInputTokens ?? 0);
+	const outputTokens = Math.max(0, usage.outputTokens ?? sessionBilling?.totalOutputTokens ?? 0);
+	const cacheReadTokens = Math.max(0, usage.cacheReadTokens ?? sessionBilling?.totalCacheReadTokens ?? 0);
+	const hasExplicitModel = Boolean(resolvedModel && resolvedModel.trim());
+	if (sessionBilling || !isUnused || (sessionStarted && hasExplicitModel)) {
+		const est = estimateTokenCostUsd({
+			inputTokens: inputTokens > 0 ? inputTokens : usage.usedTokens,
+			outputTokens,
+			cacheReadTokens,
+			totalTokens: usage.usedTokens,
+			model: resolvedModel,
+			engineId: normalizeAdeShortEngineId(rawEngine),
+			reasoningEffort,
+			overrides,
+		});
+		const isUnrecognized = sessionBilling
+			? (!sessionBilling.recognized && hasExplicitModel)
+			: (!est.recognized && hasExplicitModel);
+		const effectiveCostUsd = sessionBilling ? sessionBilling.totalCostUsd : est.costUsd;
+		const isLocalFree = sessionBilling ? sessionBilling.isLocalFree : est.isLocalFree;
+		const cacheDenom = inputTokens + cacheReadTokens;
+		const cachePct = (!isUnused || Boolean(sessionBilling)) && cacheReadTokens > 0 && cacheDenom > 0
+			? Math.min(100, Math.round((cacheReadTokens / cacheDenom) * 100))
+			: 0;
+		const costLabel = isUnrecognized
+			? formatFinOpsCostOrUnrecognized(est, { compact: true })
+			: isLocalFree
+				? 'Free'
+				: (sessionBilling || !isUnused
+					? formatFinOpsUsd(effectiveCostUsd, { compact: true })
+					: '$0.00');
+		const cacheLabel = cachePct > 0 ? `Cache ${cachePct}%` : '';
+		if (costLabel || cacheLabel) {
+			refs.finopsTelemetryEl.hidden = false;
+			refs.finopsTelemetryEl.classList.toggle('is-unrecognized', isUnrecognized);
+			if (cacheLabel) {
+				refs.finopsCacheEl.hidden = false;
+				refs.finopsCacheEl.textContent = cacheLabel;
+			} else {
+				refs.finopsCacheEl.hidden = true;
+				refs.finopsCacheEl.textContent = '';
+			}
+			if (costLabel) {
+				refs.finopsCostEl.hidden = false;
+				refs.finopsCostTextEl.textContent = costLabel;
+				refs.finopsCostEl.classList.toggle('is-unrecognized', isUnrecognized);
+				refs.finopsCostEl.classList.toggle('has-cost', !isUnrecognized && !isLocalFree && effectiveCostUsd > 0);
+				refs.finopsCostEl.style.color = isUnrecognized ? 'var(--vscode-charts-yellow, #d97706)' : '';
+			} else {
+				refs.finopsCostEl.hidden = true;
+				refs.finopsCostTextEl.textContent = '';
+				refs.finopsCostEl.classList.remove('is-unrecognized', 'has-cost');
+				refs.finopsCostEl.style.color = '';
+			}
+			if (isUnrecognized) {
+				const rawModelLabel = sessionBilling?.unrecognizedModel ?? est.unrecognizedModel ?? resolvedModel;
+				refs.finopsTelemetryEl.setAttribute('data-ade-finops-unrecognized', 'true');
+				refs.finopsTelemetryEl.setAttribute('data-ade-finops-model', rawModelLabel);
+				refs.finopsTelemetryEl.removeAttribute('data-ade-finops-cost');
+				refs.finopsTelemetryEl.setAttribute('data-ade-finops-cache-pct', String(cachePct));
+				refs.finopsTelemetryEl.title = adeBi(
+					`Unrecognized model: ${rawModelLabel}\nExtend pricing rules in adeModelPricing.ts or configure aexus.ade.finOps.modelPricingOverrides in settings.`,
+					`无法识别该模型：${rawModelLabel}\n可在 adeModelPricing.ts 中补充正则规则，或在设置中配置 aexus.ade.finOps.modelPricingOverrides。`,
+				);
+			} else {
+				const tipParts = [cacheLabel, `USD ${costLabel}`].filter(Boolean);
+				refs.finopsTelemetryEl.removeAttribute('data-ade-finops-unrecognized');
+				refs.finopsTelemetryEl.removeAttribute('data-ade-finops-model');
+				refs.finopsTelemetryEl.setAttribute('data-ade-finops-cost', effectiveCostUsd.toFixed(4));
+				refs.finopsTelemetryEl.setAttribute('data-ade-finops-cache-pct', String(cachePct));
+				refs.finopsTelemetryEl.title = `${tipParts.join(' · ')} (${resolvedModel})`;
+			}
+		} else {
+			refs.finopsTelemetryEl.hidden = true;
+			refs.finopsTelemetryEl.classList.remove('is-unrecognized');
+			refs.finopsCacheEl.hidden = true;
+			refs.finopsCacheEl.textContent = '';
+			refs.finopsCostEl.hidden = true;
+			refs.finopsCostTextEl.textContent = '';
+			refs.finopsCostEl.classList.remove('is-unrecognized', 'has-cost');
+			refs.finopsCostEl.style.color = '';
+			refs.finopsTelemetryEl.removeAttribute('data-ade-finops-cost');
+			refs.finopsTelemetryEl.removeAttribute('data-ade-finops-cache-pct');
+			refs.finopsTelemetryEl.removeAttribute('data-ade-finops-unrecognized');
+			refs.finopsTelemetryEl.removeAttribute('data-ade-finops-model');
+		}
+	} else {
+		refs.finopsTelemetryEl.hidden = true;
+		refs.finopsTelemetryEl.classList.remove('is-unrecognized');
+		refs.finopsCacheEl.hidden = true;
+		refs.finopsCacheEl.textContent = '';
+		refs.finopsCostEl.hidden = true;
+		refs.finopsCostTextEl.textContent = '';
+		refs.finopsCostEl.classList.remove('is-unrecognized', 'has-cost');
+		refs.finopsCostEl.style.color = '';
+		refs.finopsTelemetryEl.removeAttribute('data-ade-finops-cost');
+		refs.finopsTelemetryEl.removeAttribute('data-ade-finops-cache-pct');
+		refs.finopsTelemetryEl.removeAttribute('data-ade-finops-unrecognized');
+		refs.finopsTelemetryEl.removeAttribute('data-ade-finops-model');
+	}
 
 	const breakdownParts: string[] = [];
 	if (typeof usage.inputTokens === 'number' && usage.inputTokens > 0) {
@@ -774,14 +1181,7 @@ export function patchOrchStaffCardDom(
 	const { oNode, pos, agentNode, linkedAgent, liveChatState, contextUsage, derived } = input;
 
 	if (!refs.rootEl.classList.contains('dragging')) {
-		const leftStr = `${pos.x}px`;
-		const topStr = `${pos.y}px`;
-		if (refs.rootEl.style.left !== leftStr) {
-			refs.rootEl.style.left = leftStr;
-		}
-		if (refs.rootEl.style.top !== topStr) {
-			refs.rootEl.style.top = topStr;
-		}
+		applyMissionNodeTransform(refs.rootEl, pos.x, pos.y, ORCH_STAFF_CARD_WIDTH, ORCH_STAFF_CARD_HEIGHT);
 	}
 
 	const rawHost = agentNode?.host ?? oNode.host ?? 'local';
@@ -792,13 +1192,10 @@ export function patchOrchStaffCardDom(
 	const sessionStarted = Boolean(agentNode?.session_started ?? oNode.sessionStarted);
 	const heldTickets = derived.heldTicketsByAgent.get(oNode.id) ?? [];
 
-	const nodeState = liveChatState === 'working'
-		? 'active'
-		: (heldTickets.length > 0 ? 'active' : 'idle');
-
 	refs.agentNode = agentNode;
 	refs.linkedAgent = linkedAgent;
-	refs.nodeState = nodeState;
+	refs.heldTickets = heldTickets;
+	refs.sessionStarted = sessionStarted;
 	refs.hostAlias = hostInfo.hostKey;
 	refs.displayHost = hostInfo.displayHost;
 	refs.osKind = hostInfo.osKind;
@@ -806,7 +1203,6 @@ export function patchOrchStaffCardDom(
 	refs.isRemoteHost = hostInfo.isRemote;
 
 	const osSlug = sanitizeCssSlug(hostInfo.osKind);
-	refs.rootEl.setAttribute('data-node-state', nodeState);
 	refs.rootEl.setAttribute('data-node-tier', String(levelNum));
 	refs.rootEl.setAttribute('data-node-level', levelLabel);
 	refs.rootEl.setAttribute('data-node-os', hostInfo.osKind);
@@ -819,7 +1215,6 @@ export function patchOrchStaffCardDom(
 	}
 	refs.rootEl.classList.toggle('is-remote-host', hostInfo.isRemote);
 	refs.rootEl.classList.toggle('is-local-host', !hostInfo.isRemote);
-	refs.rootEl.classList.toggle('state-active', nodeState === 'active');
 	if (refs.lastOsSlug !== osSlug) {
 		if (refs.lastOsSlug) {
 			refs.rootEl.classList.remove(`os-${refs.lastOsSlug}`);
@@ -832,14 +1227,10 @@ export function patchOrchStaffCardDom(
 		if (refs.titleEl.textContent !== oNode.label) {
 			refs.titleEl.textContent = oNode.label;
 		}
-		if (refs.titleEl.title !== oNode.label) {
-			refs.titleEl.title = oNode.label;
+		const fullTitleTip = `${oNode.label} (${oNode.id})`;
+		if (refs.titleEl.title !== fullTitleTip) {
+			refs.titleEl.title = fullTitleTip;
 		}
-	}
-
-	refs.stateDotEl.hidden = nodeState === 'idle';
-	if (nodeState !== 'idle') {
-		refs.stateDotEl.title = nodeState;
 	}
 
 	const rawEngine = agentNode?.engine ?? oNode.engineId ?? 'claude';
@@ -849,44 +1240,100 @@ export function patchOrchStaffCardDom(
 	const resolvedModel = agentNode?.model || oNode.model || MISSION_ENGINE_DEFAULT_MODELS[engineId] || 'claude-sonnet-4-5';
 	const llmProvider = resolveEffectiveAdeLlmProvider(resolvedModel, engineId, ctx.hostCatalog.getModelCategoryOverrides());
 	const llmProviderLabel = ADE_LLM_PROVIDER_LABELS[llmProvider];
-	const resolvedThinking = agentNode?.effort || oNode.thinking || 'medium';
+	const rawThinking = (agentNode?.effort || oNode.thinking || 'medium').trim();
+	const supportedEfforts = ctx.hostCatalog.getSupportedEffortsForModel(rawHost, rawEngine, resolvedModel);
+	const isFixedEffortProfile = supportedEfforts.length === 0;
+	const effectiveThinking = isFixedEffortProfile
+		? 'auto'
+		: clampEffortForModel(rawThinking, supportedEfforts);
+	const wasClampedFromUnsupported = !isFixedEffortProfile
+		&& Boolean(rawThinking)
+		&& !supportedEfforts.some(e => e.toLowerCase() === rawThinking.toLowerCase());
 
+	refs.rawEngine = rawEngine;
 	refs.engineId = engineId;
+	refs.resolvedModel = resolvedModel;
 	refs.canSwitchModel = true;
 	refs.canSwitchEngine = true;
 	refs.canSwitchHost = true;
+	refs.latestState.oNode = oNode;
+	refs.latestState.linkedAgent = linkedAgent;
+	refs.latestState.engineId = engineId;
+	refs.latestState.rawEngine = rawEngine;
+	refs.latestState.resolvedModel = resolvedModel;
+	refs.latestState.resolvedThinking = isFixedEffortProfile ? '' : effectiveThinking;
+	refs.latestState.rawHost = rawHost;
 
 	// Update live context window meter independently so streaming deltas stay O(1)
 	renderStaffContextUsageMeter(refs, resolvedModel, rawEngine, sessionStarted, liveChatState, contextUsage, ctx);
 
+	const isZh = isAdeChineseLocale();
 	const clampedTier = Math.max(1, Math.min(4, levelNum));
-	const headerSig = JSON.stringify([levelNum, isTopRole, oNode.department ?? '', oNode.color ?? '', oNode.label]);
+	const roleSummaryForAccent = (agentNode?.role_summary ?? oNode.roleSummary ?? '').trim();
+	const headerSig = JSON.stringify([isZh, levelNum, isTopRole, oNode.department ?? '', oNode.departmentId ?? '', oNode.color ?? '', oNode.label, roleSummaryForAccent]);
 	if (refs.lastHeaderSig !== headerSig) {
 		refs.lastHeaderSig = headerSig;
 		ctx.applyCustomNodeColor(refs.rootEl, oNode.color);
-		refs.rankPillEl.className = `ade-mission-rank-pill tier-${clampedTier}`;
-		refs.rankPillEl.textContent = levelLabel;
-		refs.rankPillEl.title = isTopRole
-			? adeBi(localize('adeTopRoleLevelTip', "{0} · Sole Top-Level Lead", levelLabel), '{0} · 唯一顶层负责人', levelLabel)
+		const cardAccent = resolveAdeAutoCardAccent({
+			customColor: oNode.color,
+			isTopRole,
+			level: levelNum,
+			agentId: oNode.id,
+			departmentId: oNode.departmentId,
+			department: oNode.department,
+			roleLabel: oNode.label,
+			roleSummary: roleSummaryForAccent,
+		});
+		refs.rootEl.style.setProperty('--ade-card-accent', cardAccent.hex);
+		refs.rootEl.style.setProperty('--ade-card-accent-rgb', cardAccent.rgb);
+		refs.rootEl.setAttribute('data-card-palette', cardAccent.paletteId);
+		refs.rankPillEl.className = `ade-mission-rank-pill tier-${clampedTier}${isTopRole ? ' is-top-role' : ''}`;
+		refs.rankPillEl.textContent = isTopRole
+			? `${levelLabel} · ${adeBi('Lead', '主管')}`
 			: levelLabel;
+		refs.rankPillEl.title = isTopRole
+			? `${adeBi(localize('adeTopRoleLevelTip', "{0} · Sole Top-Level Lead", levelLabel), '{0} · 唯一顶层负责人', levelLabel)} · ${oNode.id}`
+			: `${levelLabel} · ${oNode.id}`;
 
+		refs.deptDisposables.clear();
 		clearNode(refs.topRightEl);
 		if (oNode.department) {
-			append(refs.topRightEl, $('span.ade-orch-dept-pill', { title: oNode.department }, oNode.department));
-		}
-		if (isTopRole) {
-			append(refs.topRightEl, $('span.ade-orch-dept-pill.is-top-role', {
-				title: adeBi(localize('adeTopRoleBadgeTip', "Project Root Lead (is_top_role = true)"), '项目唯一顶层负责人'),
-			}, 'TOP'));
+			if (oNode.departmentId && ctx.onOpenDepartmentById) {
+				const deptBtn = append(refs.topRightEl, $('button.ade-orch-dept-pill.is-clickable', {
+					type: 'button',
+					'data-ade-card-interactive': 'true',
+					'data-ade-dept-id': oNode.departmentId,
+					title: adeBi(
+						localize('adeCardEditDeptTip', "Department: {0} — Click to manage department", oNode.department),
+						'所属部门：{0} — 点击管理部门与成员',
+						oNode.department,
+					),
+				}, oNode.department)) as HTMLButtonElement;
+				const deptId = oNode.departmentId;
+				refs.deptDisposables.add(addDisposableListener(deptBtn, EventType.DBLCLICK, e => {
+					e.preventDefault();
+					e.stopPropagation();
+				}));
+				refs.deptDisposables.add(addDisposableListener(deptBtn, EventType.CLICK, e => {
+					e.stopPropagation();
+					ctx.onOpenDepartmentById?.(deptId, deptBtn);
+				}));
+			} else {
+				append(refs.topRightEl, $('span.ade-orch-dept-pill', { title: oNode.department }, oNode.department));
+			}
 		}
 	}
 
 	const modelSig = JSON.stringify([
+		isZh,
 		engineId,
 		engineName,
 		resolvedModel,
 		llmProvider,
-		resolvedThinking,
+		rawThinking,
+		effectiveThinking,
+		isFixedEffortProfile,
+		wasClampedFromUnsupported,
 		sessionStarted,
 		rawHost,
 		hostInfo.displayHost,
@@ -908,7 +1355,7 @@ export function patchOrchStaffCardDom(
 
 		refs.modelRowEl.className = 'ade-mission-core-model-row';
 		refs.modelRowEl.setAttribute('data-node-model', resolvedModel);
-		refs.modelRowEl.setAttribute('data-node-thinking', resolvedThinking);
+		refs.modelRowEl.setAttribute('data-node-thinking', effectiveThinking);
 
 		refs.modelPillEl.className = 'ade-mission-model-pill is-editable';
 		refs.modelPillEl.disabled = false;
@@ -920,19 +1367,50 @@ export function patchOrchStaffCardDom(
 		);
 		refs.modelNameEl.textContent = resolvedModel;
 
-		refs.thinkingTagEl.className = `ade-mission-thinking-tag level-${sanitizeCssSlug(resolvedThinking)} is-editable`;
 		refs.thinkingTagEl.disabled = false;
-		refs.thinkingTagEl.setAttribute('data-node-thinking', resolvedThinking);
-		refs.thinkingTagEl.title = adeBi(
-			localize('adeStaffEffortPillTip', "Thinking Effort: {0} — Click to switch effort", resolvedThinking),
-			'思考程度：{0} — 点击原位切换思考档位',
-			resolvedThinking,
-		);
-		refs.thinkingLabelEl.textContent = resolvedThinking;
+		refs.thinkingTagEl.setAttribute('data-node-thinking', effectiveThinking);
+		if (isFixedEffortProfile) {
+			refs.thinkingTagEl.className = 'ade-mission-thinking-tag level-none is-fixed-profile is-editable';
+			refs.thinkingTagEl.setAttribute('data-effort-fixed', 'true');
+			refs.thinkingTagEl.removeAttribute('data-effort-clamped-from');
+			refs.thinkingTagEl.title = adeBi(
+				localize('adeStaffEffortPillFixedTip', "Thinking Effort: auto — This model uses a fixed reasoning profile"),
+				'思考程度：auto — 该模型使用固定推理档位',
+			);
+			refs.thinkingDotEl.className = 'ade-mission-thinking-dot level-none';
+			refs.thinkingLabelEl.textContent = 'auto';
+		} else {
+			const thinkingSlug = sanitizeCssSlug(effectiveThinking);
+			refs.thinkingTagEl.className = `ade-mission-thinking-tag level-${thinkingSlug} is-editable${wasClampedFromUnsupported ? ' is-clamped' : ''}`;
+			refs.thinkingTagEl.removeAttribute('data-effort-fixed');
+			if (wasClampedFromUnsupported) {
+				refs.thinkingTagEl.setAttribute('data-effort-clamped-from', rawThinking);
+				refs.thinkingTagEl.title = adeBi(
+					localize(
+						'adeStaffEffortPillClampedTip',
+						"Thinking Effort: {0} (clamped from unsupported \"{1}\") — Click to switch effort",
+						effectiveThinking,
+						rawThinking,
+					),
+					'思考程度：{0}（已从不支持的「{1}」自动降级）— 点击原位切换思考档位',
+					effectiveThinking,
+					rawThinking,
+				);
+			} else {
+				refs.thinkingTagEl.removeAttribute('data-effort-clamped-from');
+				refs.thinkingTagEl.title = adeBi(
+					localize('adeStaffEffortPillTip', "Thinking Effort: {0} — Click to switch effort", effectiveThinking),
+					'思考程度：{0} — 点击原位切换思考档位',
+					effectiveThinking,
+				);
+			}
+			refs.thinkingDotEl.className = `ade-mission-thinking-dot level-${thinkingSlug}`;
+			refs.thinkingLabelEl.textContent = effectiveThinking;
+		}
 
 		const hostDisplayLabel = hostInfo.isRemote
 			? (hostInfo.displayHost || rawHost)
-			: `Local · ${hostInfo.osLabel}`;
+			: `${adeBi('Local', '本机')} · ${hostInfo.osLabel}`;
 		refs.engineBadgeEl.className = 'ade-mission-engine-pill is-editable';
 		refs.engineBadgeEl.setAttribute('data-node-engine-id', rawEngine);
 		refs.engineBadgeEl.setAttribute('data-engine-locked', 'false');
@@ -942,7 +1420,7 @@ export function patchOrchStaffCardDom(
 			? adeBi(localize('adeOrchEngineSwitchResetTip', "Engine: {0} — Click to switch engine (starts fresh session)", engineName), '执行引擎：{0} — 点击切换引擎（将开启新会话）', engineName)
 			: adeBi(localize('adeOrchEngineSwitchTip', "Engine: {0} — Click to switch engine", engineName), '执行引擎：{0} — 点击切换引擎', engineName);
 		clearNode(refs.engineIconEl);
-		applyMissionEngineIcon(refs.engineIconEl, engineIcon);
+		applyMissionEngineIcon(refs.engineIconEl, engineIcon, rawEngine);
 		refs.engineNameEl.textContent = engineName;
 
 		refs.hostPillEl.className = `ade-mission-host-pill os-${osSlug}${hostInfo.isRemote ? ' is-remote' : ' is-local'} is-editable`;
@@ -958,129 +1436,213 @@ export function patchOrchStaffCardDom(
 		refs.hostNameEl.textContent = hostDisplayLabel;
 	}
 
+	const colorSig = `${oNode.id}|${oNode.label}|${oNode.color ?? ''}`;
+	if (refs.lastColorSig !== colorSig) {
+		refs.lastColorSig = colorSig;
+		refs.colorDisposables.clear();
+		clearNode(refs.colorTriggerWrapEl);
+		ctx.mountNodeColorTrigger(refs.colorTriggerWrapEl, oNode.id, oNode.label, oNode.color, refs.colorDisposables);
+	}
+
 	const roleSummary = (agentNode?.role_summary ?? oNode.roleSummary ?? '').trim();
+	const runtimeSig = JSON.stringify([isZh, roleSummary]);
+	if (refs.lastRuntimeSig !== runtimeSig) {
+		refs.lastRuntimeSig = runtimeSig;
+		const displayRole = roleSummary || adeBi(localize('adeStaffNoRoleSummary', "No role summary specified"), '未填写职责简述');
+		refs.contextSummaryEl.textContent = displayRole;
+		refs.contextSummaryEl.title = displayRole;
+	}
+
+	renderStaffLiveFeedAndWorkingState(refs, liveChatState, contextUsage);
+}
+
+function renderStaffLiveFeedAndWorkingState(
+	refs: IOrchStaffDomRefs,
+	liveChatState: 'idle' | 'working' | 'pending' | undefined,
+	contextUsage: IAdeAgentContextUsage | undefined,
+): void {
+	const livePreview = contextUsage?.livePreview;
+	const now = Date.now();
+	const realWorking = liveChatState === 'working'
+		|| Boolean(contextUsage?.isStreaming)
+		|| Boolean(livePreview?.isWorking);
+
+	if (realWorking) {
+		// Real backend/model working signal has arrived; release optimistic timer while keeping prompt fallback until response text streams
+		refs.optimisticWorkingUntil = 0;
+		if (livePreview?.previewText && livePreview.lastRole !== 'user') {
+			refs.optimisticPrompt = undefined;
+		}
+	} else if (refs.optimisticWorkingUntil > 0 && now > refs.optimisticWorkingUntil) {
+		refs.optimisticWorkingUntil = 0;
+	}
+	if (!realWorking && livePreview?.lastRole === 'assistant' && livePreview.previewText) {
+		refs.optimisticPrompt = undefined;
+	}
+
+	const isOptimisticWorking = refs.optimisticWorkingUntil > 0 && now <= refs.optimisticWorkingUntil;
+	const isWorking = realWorking || isOptimisticWorking;
+	const isStreaming = Boolean(contextUsage?.isStreaming || livePreview?.isWorking || isOptimisticWorking);
+	const heldTickets = refs.heldTickets;
 	const topHeld = heldTickets[0];
-	const runtimeSig = JSON.stringify([
-		roleSummary,
-		sessionStarted,
-		liveChatState ?? 'idle',
+	const hasSessionActivity = refs.sessionStarted || Boolean(livePreview && livePreview.turnCount > 0) || Boolean(refs.optimisticPrompt);
+
+	const nodeState = (isWorking || heldTickets.length > 0) ? 'active' : 'idle';
+	refs.nodeState = nodeState;
+	refs.rootEl.setAttribute('data-node-state', nodeState);
+	refs.rootEl.setAttribute('data-node-working', String(isWorking));
+	refs.rootEl.classList.toggle('state-active', nodeState === 'active');
+	refs.rootEl.classList.toggle('is-working', isWorking);
+	refs.rootEl.classList.toggle('is-streaming', isStreaming);
+	refs.cardEl.classList.toggle('is-working', isWorking);
+	refs.inlineStopBtnEl.hidden = !isWorking;
+
+	const isZh = isAdeChineseLocale();
+	const feedSig = JSON.stringify([
+		isZh,
+		isWorking,
+		isStreaming,
+		hasSessionActivity,
 		heldTickets.length,
 		topHeld?.ticket_id ?? '',
 		topHeld?.current_task_title ?? '',
-		modelSig,
-		oNode.color ?? '',
-		oNode.label,
+		livePreview?.lastRole ?? 'none',
+		livePreview?.activeToolLabel ?? '',
+		livePreview?.previewText ?? '',
+		refs.optimisticPrompt ?? '',
 	]);
-	if (refs.lastRuntimeSig === runtimeSig) {
+	if (refs.lastLiveFeedSig === feedSig) {
 		return;
 	}
-	refs.lastRuntimeSig = runtimeSig;
+	refs.lastLiveFeedSig = feedSig;
 
-	refs.dynamicDisposables.clear();
-	clearNode(refs.colorTriggerWrapEl);
-	ctx.mountNodeColorTrigger(refs.colorTriggerWrapEl, oNode.id, oNode.label, oNode.color, refs.dynamicDisposables);
+	// State dot
+	const dotVariant = isWorking
+		? 'is-working'
+		: heldTickets.length > 0
+			? 'is-ticket'
+			: hasSessionActivity
+				? 'is-ready'
+				: 'is-standby';
+	refs.stateDotEl.className = `ade-mission-state-dot ${dotVariant}`;
+	refs.stateDotEl.title = isWorking
+		? adeBi('Working on active turn', '正在执行当前任务')
+		: heldTickets.length > 0
+			? adeBi(`Holding ${heldTickets.length} active ticket(s)`, `持有 ${heldTickets.length} 张活跃 Ticket`)
+			: hasSessionActivity
+				? adeBi('Session ready', '会话已就绪')
+				: adeBi('Standby', '待启动');
 
-	if (ctx.onOpenStaffEditPopover) {
-		refs.dynamicDisposables.add(addDisposableListener(refs.editBtnEl, EventType.CLICK, e => {
-			e.stopPropagation();
-			ctx.onOpenStaffEditPopover?.(oNode, refs.editBtnEl);
-		}));
-	}
-	refs.dynamicDisposables.add(addDisposableListener(refs.openChatBtnEl, EventType.CLICK, (e: MouseEvent) => {
-		e.stopPropagation();
-		ctx.onOpenAgentSession?.(oNode.id, Boolean(e.altKey || e.metaKey || e.ctrlKey));
-	}));
-	refs.dynamicDisposables.add(addDisposableListener(refs.modelPillEl, EventType.CLICK, e => {
-		e.stopPropagation();
-		ctx.onOpenModelPopover(oNode.id, linkedAgent, engineId, refs.modelPillEl, {
-			currentModel: resolvedModel,
-			currentThinking: resolvedThinking,
-			hostAlias: rawHost,
-		});
-	}));
-	refs.dynamicDisposables.add(addDisposableListener(refs.thinkingTagEl, EventType.CLICK, e => {
-		e.stopPropagation();
-		if (ctx.onOpenEffortPopover) {
-			ctx.onOpenEffortPopover(oNode.id, linkedAgent, engineId, refs.thinkingTagEl, {
-				currentThinking: resolvedThinking,
-				hostAlias: rawHost,
-			});
-		} else {
-			ctx.onOpenModelPopover(oNode.id, linkedAgent, engineId, refs.thinkingTagEl, {
-				currentModel: resolvedModel,
-				currentThinking: resolvedThinking,
-				hostAlias: rawHost,
-			});
-		}
-	}));
-	refs.dynamicDisposables.add(addDisposableListener(refs.engineBadgeEl, EventType.CLICK, e => {
-		e.stopPropagation();
-		ctx.onOpenEnginePopover(oNode.id, linkedAgent, engineId, refs.engineBadgeEl, {
-			staffLabel: oNode.label,
-			hostAlias: rawHost,
-			currentModel: resolvedModel,
-			currentThinking: resolvedThinking,
-		});
-	}));
-	refs.dynamicDisposables.add(addDisposableListener(refs.hostPillEl, EventType.CLICK, e => {
-		e.stopPropagation();
-		ctx.onOpenHostPopover?.(oNode.id, linkedAgent, rawHost, refs.hostPillEl, {
-			staffLabel: oNode.label,
-			currentEngine: rawEngine,
-			currentModel: resolvedModel,
-			currentThinking: resolvedThinking,
-		});
-	}));
-
-	const displayRole = roleSummary || adeBi(localize('adeStaffNoRoleSummary', "No role summary specified"), '未填写职责简述');
-	refs.contextSummaryEl.textContent = displayRole;
-	refs.contextSummaryEl.title = displayRole;
-
-	if (liveChatState === 'working') {
-		refs.liveBadgeEl.hidden = false;
-		refs.liveBadgeEl.className = 'ade-orch-live-badge is-working';
-		refs.liveBadgeEl.textContent = adeBi(localize('adeStaffWorkingBadge', "Running"), '运行中');
-	} else if (heldTickets.length > 0) {
-		refs.liveBadgeEl.hidden = false;
-		refs.liveBadgeEl.className = 'ade-orch-live-badge is-ticket';
-		refs.liveBadgeEl.textContent = `🎫 ${heldTickets.length}`;
-		refs.liveBadgeEl.title = heldTickets.map(t => `${t.ticket_id}: ${t.current_task_title}`).join('\n');
-	} else if (sessionStarted) {
-		refs.liveBadgeEl.hidden = false;
-		refs.liveBadgeEl.className = 'ade-orch-live-badge is-ready';
-		refs.liveBadgeEl.textContent = adeBi(localize('adeStaffLiveReadyBadge', "Active"), '已激活');
-	} else {
-		refs.liveBadgeEl.hidden = true;
-		refs.liveBadgeEl.textContent = '';
+	// Inline composer placeholder
+	const nextPlaceholder = isWorking
+		? adeBi(
+			localize('adeStaffInlineChatWorkingPh', "Working… send follow-up or click Stop"),
+			'工作中…可继续输入或点击停止',
+		)
+		: adeBi(
+			localize('adeStaffInlineChatIdlePh', "Message directly… (Enter)"),
+			'直接发消息对话… (Enter)',
+		);
+	if (refs.inlineInputEl.placeholder !== nextPlaceholder) {
+		refs.inlineInputEl.placeholder = nextPlaceholder;
 	}
 
-	if (topHeld) {
+	// Live feed container state class
+	refs.liveFeedEl.className = `ade-card-live-feed${isWorking ? ' is-working' : (topHeld ? ' has-ticket' : (hasSessionActivity ? ' is-ready' : ''))}`;
+
+	// Status header strip inside live feed
+	if (isWorking) {
+		refs.statusStripEl.className = 'ade-mission-node-status-strip is-working';
+		refs.statusIcoEl.className = 'ade-mission-node-prompt-ico';
+		renderAdeUiGlyph(refs.statusIcoEl, 'status-working', 12);
+		const workingHeader = livePreview?.activeToolLabel
+			? livePreview.activeToolLabel
+			: topHeld
+				? `${topHeld.ticket_id} · ${topHeld.current_task_title}`
+				: adeBi(
+					localize('adeStaffWorkingHeader', "Working live · Double-click for full chat"),
+					'正在工作中 · 双击展开完整会话',
+				);
+		refs.statusPreviewEl.textContent = workingHeader;
+		refs.statusTagEl.textContent = adeBi(localize('adeStaffWorkingTag', "Working"), '工作中');
+		refs.statusStripEl.title = workingHeader;
+	} else if (topHeld) {
 		refs.statusStripEl.className = 'ade-mission-node-status-strip has-ticket';
-		refs.statusIcoEl.className = 'codicon codicon-ticket ade-mission-node-prompt-ico';
+		refs.statusIcoEl.className = 'ade-mission-node-prompt-ico';
+		renderAdeUiGlyph(refs.statusIcoEl, 'status-ticket', 12);
 		refs.statusPreviewEl.textContent = `${topHeld.ticket_id} · ${topHeld.current_task_title}`;
 		refs.statusTagEl.textContent = heldTickets.length > 1
 			? `+${heldTickets.length - 1}`
-			: adeBi(localize('adeStaffActiveTag', "Held"), '持有中');
+			: adeBi(localize('adeStaffActiveTag', "Active"), '处理中');
 		refs.statusStripEl.title = heldTickets.map(t => `${t.ticket_id} · ${t.current_task_title}`).join('\n');
-	} else if (liveChatState === 'working') {
-		refs.statusStripEl.className = 'ade-mission-node-status-strip is-working';
-		refs.statusIcoEl.className = 'codicon codicon-loading codicon-modifier-spin ade-mission-node-prompt-ico';
+	} else if (hasSessionActivity) {
+		refs.statusStripEl.className = 'ade-mission-node-status-strip is-ready';
+		refs.statusIcoEl.className = 'ade-mission-node-prompt-ico';
+		renderAdeUiGlyph(refs.statusIcoEl, 'status-ready', 12);
 		refs.statusPreviewEl.textContent = adeBi(
-			localize('adeStaffStreamingHint', "Executing active turn · Double-click to inspect"),
-			'正在执行当前会话轮次 · 双击查看实时输出',
+			localize('adeStaffDoubleClickReadyHint', "Session ready · Double-click for full chat"),
+			'会话已就绪 · 双击打开完整会话',
 		);
-		refs.statusTagEl.textContent = adeBi(localize('adeStaffStreamingTag', "Live"), '流式中');
+		refs.statusTagEl.textContent = adeBi(localize('adeStaffReadyTag', "Ready"), '已就绪');
 		refs.statusStripEl.title = refs.statusPreviewEl.textContent;
 	} else {
 		refs.statusStripEl.className = 'ade-mission-node-status-strip';
-		refs.statusIcoEl.className = 'codicon codicon-comment-discussion ade-mission-node-prompt-ico';
+		refs.statusIcoEl.className = 'ade-mission-node-prompt-ico';
+		renderAdeUiGlyph(refs.statusIcoEl, 'status-standby', 12);
 		refs.statusPreviewEl.textContent = adeBi(
-			localize('adeStaffDoubleClickChatHintV2', "Double-click card to enter session"),
-			'双击卡片进入会话',
+			localize('adeStaffDoubleClickChatHintV3', "Chat below or double-click card"),
+			'下方直接对话，或双击进入会话',
 		);
-		refs.statusTagEl.textContent = sessionStarted
-			? adeBi(localize('adeStaffReadyTag', "Ready"), '就绪')
-			: adeBi(localize('adeStaffUnstartedTag', "Standby"), '待启动');
+		refs.statusTagEl.textContent = adeBi(localize('adeStaffUnstartedTag', "Standby"), '待命');
 		refs.statusStripEl.title = refs.statusPreviewEl.textContent;
+	}
+
+	// 2–3 line live output feed body
+	let outputText = '';
+	let outputClass = 'ade-card-live-output';
+	if (livePreview?.previewText) {
+		if (livePreview.lastRole === 'assistant') {
+			outputText = livePreview.previewText;
+			outputClass = `ade-card-live-output is-assistant${isWorking ? ' is-live' : ''}`;
+		} else if (livePreview.lastRole === 'tool') {
+			outputText = `⚙ ${livePreview.previewText}`;
+			outputClass = `ade-card-live-output is-tool${isWorking ? ' is-live' : ''}`;
+		} else if (livePreview.lastRole === 'user') {
+			const youPrefix = adeBi('You', '你');
+			outputText = isWorking
+				? `${youPrefix}: ${livePreview.previewText} · ${adeBi('Thinking…', '思考中…')}`
+				: `${youPrefix}: ${livePreview.previewText}`;
+			outputClass = `ade-card-live-output is-user${isWorking ? ' is-live' : ''}`;
+		}
+	} else if (refs.optimisticPrompt) {
+		const youPrefix = adeBi('You', '你');
+		outputText = isWorking
+			? `${youPrefix}: ${refs.optimisticPrompt} · ${adeBi('Thinking…', '思考中…')}`
+			: `${youPrefix}: ${refs.optimisticPrompt}`;
+		outputClass = `ade-card-live-output is-user${isWorking ? ' is-live' : ''}`;
+	} else if (isWorking) {
+		outputText = topHeld
+			? topHeld.current_task_title
+			: adeBi(
+				localize('adeStaffWorkingLiveBody', "Executing turn in background… output will stream here."),
+				'正在后台执行任务，实时输出将在此展示…',
+			);
+		outputClass = 'ade-card-live-output is-live';
+	} else if (topHeld) {
+		outputText = topHeld.current_task_title;
+		outputClass = 'ade-card-live-output is-ticket';
+	} else {
+		outputText = adeBi(
+			localize('adeStaffInlineIdleHint', "Send a prompt below to work right on the canvas without opening a tab."),
+			'可直接在此发消息驱动卡片工作，无需切出画布打开单独会话。',
+		);
+		outputClass = 'ade-card-live-output is-empty';
+	}
+
+	refs.liveOutputEl.className = outputClass;
+	refs.liveOutputEl.textContent = outputText;
+	refs.liveOutputEl.title = outputText;
+	if (isWorking) {
+		refs.liveOutputEl.scrollTop = refs.liveOutputEl.scrollHeight;
 	}
 }

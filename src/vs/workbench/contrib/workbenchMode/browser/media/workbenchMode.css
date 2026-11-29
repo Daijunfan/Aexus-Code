@@ -138,3 +138,97 @@
 		transition: none;
 	}
 }
+
+/* Core Auxiliary Bar Switcher (Search / SCM / Debug / Outline + Inspector in ADE) */
+.monaco-workbench .aexus-core-aux-switcher {
+	display: inline-flex;
+	align-items: center;
+	gap: 2px;
+	padding: 1px;
+	border-radius: var(--aexus-radius-pill, 999px);
+	border: var(--aexus-hairline-width, 1px) solid var(--aexus-hairline, var(--vscode-widget-border, transparent));
+	background: var(--aexus-surface-1, color-mix(in srgb, var(--vscode-foreground) 4%, transparent));
+}
+
+.monaco-workbench .aexus-core-aux-btn {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 22px;
+	height: 20px;
+	padding: 0;
+	border: none;
+	border-radius: var(--aexus-radius-pill, 999px);
+	background: transparent;
+	color: var(--vscode-descriptionForeground);
+	cursor: pointer;
+	transition: background-color 120ms ease, color 120ms ease;
+}
+
+.monaco-workbench .aexus-core-aux-btn:hover {
+	color: var(--vscode-foreground);
+	background: var(--vscode-toolbar-hoverBackground);
+}
+
+.monaco-workbench .aexus-core-aux-btn.active {
+	color: var(--vscode-foreground);
+	background: var(--aexus-surface-2, color-mix(in srgb, var(--vscode-foreground) 12%, transparent));
+}
+
+/* Iconic Codex + Claude Code + Antigravity Fusion Emblem */
+.monaco-workbench .aexus-agent-fusion-icon {
+	display: block;
+	flex-shrink: 0;
+	transition: transform 140ms ease, filter 140ms ease;
+}
+
+.monaco-workbench.vs .aexus-agent-fusion-icon .aexus-fusion-agy-stop-0,
+.monaco-workbench.hc-light .aexus-agent-fusion-icon .aexus-fusion-agy-stop-0 {
+	stop-color: #0284C7;
+}
+
+.monaco-workbench.vs .aexus-agent-fusion-icon .aexus-fusion-agy-stop-1,
+.monaco-workbench.hc-light .aexus-agent-fusion-icon .aexus-fusion-agy-stop-1 {
+	stop-color: #4F46E5;
+}
+
+.monaco-workbench.vs .aexus-agent-fusion-icon .aexus-fusion-agy-stop-2,
+.monaco-workbench.hc-light .aexus-agent-fusion-icon .aexus-fusion-agy-stop-2 {
+	stop-color: #7C3AED;
+}
+
+.monaco-workbench.vs .aexus-agent-fusion-icon .aexus-fusion-codex-path,
+.monaco-workbench.hc-light .aexus-agent-fusion-icon .aexus-fusion-codex-path {
+	fill: #059669;
+}
+
+.monaco-workbench.vs .aexus-agent-fusion-icon .aexus-fusion-claude-path,
+.monaco-workbench.hc-light .aexus-agent-fusion-icon .aexus-fusion-claude-path {
+	fill: #D96543;
+}
+
+.monaco-workbench.vs .aexus-agent-fusion-icon .aexus-fusion-orb-bg,
+.monaco-workbench.hc-light .aexus-agent-fusion-icon .aexus-fusion-orb-bg {
+	fill: #F1F5F9;
+	fill-opacity: 0.85;
+}
+
+.monaco-workbench.vs .aexus-agent-fusion-icon .aexus-fusion-orb-rim,
+.monaco-workbench.hc-light .aexus-agent-fusion-icon .aexus-fusion-orb-rim {
+	stroke: rgba(15, 23, 42, 0.22);
+}
+
+.monaco-workbench.vs .aexus-agent-fusion-icon .aexus-fusion-agy-arch,
+.monaco-workbench.hc-light .aexus-agent-fusion-icon .aexus-fusion-agy-arch {
+	stroke: #FFFFFF;
+	stroke-opacity: 0.96;
+}
+
+.monaco-workbench.vs .aexus-agent-fusion-icon .aexus-fusion-agy-band,
+.monaco-workbench.hc-light .aexus-agent-fusion-icon .aexus-fusion-agy-band {
+	stroke: #BAE6FD;
+}
+
+.monaco-workbench.monaco-reduce-motion .aexus-agent-fusion-icon {
+	transition: none;
+}

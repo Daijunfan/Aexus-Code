@@ -133,7 +133,7 @@ export const terminalConfiguration: IStringDictionary<IConfigurationPropertySche
 			localize('terminal.integrated.tabs.focusMode.singleClick', "Focus the terminal when clicking a terminal tab"),
 			localize('terminal.integrated.tabs.focusMode.doubleClick', "Focus the terminal when double-clicking a terminal tab")
 		],
-		default: 'doubleClick',
+		default: 'singleClick',
 		description: localize('terminal.integrated.tabs.focusMode', "Controls whether focusing the terminal of a tab happens on double or single click.")
 	},
 	[TerminalSettingId.TabsAllowAgentCliTitle]: {
@@ -330,7 +330,7 @@ export const terminalConfiguration: IStringDictionary<IConfigurationPropertySche
 	[TerminalSettingId.Scrollback]: {
 		description: localize('terminal.integrated.scrollback', "Controls the maximum number of lines the terminal keeps in its buffer. We pre-allocate memory based on this value in order to ensure a smooth experience. As such, as the value increases, so will the amount of memory."),
 		type: 'number',
-		default: 1000
+		default: 10000
 	},
 	[TerminalSettingId.DetectLocale]: {
 		markdownDescription: localize('terminal.integrated.detectLocale', "Controls whether to detect and set the `$LANG` environment variable to a UTF-8 compliant option since VS Code's terminal only supports UTF-8 encoded data coming from the shell."),
@@ -551,6 +551,8 @@ export const terminalConfiguration: IStringDictionary<IConfigurationPropertySche
 			'mailto',
 			'vscode',
 			'vscode-insiders',
+			'aexus-ssh',
+			'ade-project',
 		]
 	},
 	[TerminalSettingId.UnicodeVersion]: {
@@ -671,7 +673,7 @@ export const terminalConfiguration: IStringDictionary<IConfigurationPropertySche
 	[TerminalSettingId.SmoothScrolling]: {
 		markdownDescription: localize('terminal.integrated.smoothScrolling', "Controls whether the terminal will scroll using an animation."),
 		type: 'boolean',
-		default: false
+		default: true
 	},
 	[TerminalSettingId.IgnoreBracketedPasteMode]: {
 		markdownDescription: localize('terminal.integrated.ignoreBracketedPasteMode', "Controls whether the terminal will ignore bracketed paste mode even if the terminal was put into the mode, omitting the {0} and {1} sequences when pasting. This is useful when the shell is not respecting the mode which can happen in sub-shells for example.", '`\\x1b[200~`', '`\\x1b[201~`'),

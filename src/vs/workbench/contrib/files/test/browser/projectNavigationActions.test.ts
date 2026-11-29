@@ -60,7 +60,12 @@ suite('Project Focus and titlebar navigation', () => {
 		store.add({ dispose: () => left.remove() });
 		const element = append(left, $('.project-navigation-toolbar'));
 		const toolbar = store.add(instantiation.createInstance(MenuWorkbenchToolBar, element, MenuId.TitleBarProjectNavigation, {}));
-		const state = () => ({ home: !!element.querySelector('.codicon-home'), forward: !!element.querySelector('.codicon-arrow-right'), project: navigation.focusedProject?.name });
+		const state = () => ({
+			titlebarHome: !!element.querySelector('.codicon-home'),
+			focused: Boolean(context.getContextKeyValue<boolean>('projectFocused')),
+			forward: !!element.querySelector('.codicon-arrow-right'),
+			project: navigation.focusedProject?.name,
+		});
 		const states = [state()];
 		const run = async (id: string, resource?: URI) => {
 			const changed = Event.toPromise(toolbar.onDidChangeMenuItems);
@@ -77,13 +82,13 @@ suite('Project Focus and titlebar navigation', () => {
 		await run('workbench.action.projects.forward');
 		assert.deepStrictEqual({ states, projects: workspace.folders.map(folder => folder.name) }, {
 			states: [
-				{ home: false, forward: false, project: undefined },
-				{ home: true, forward: false, project: 'Beta' },
-				{ home: false, forward: true, project: undefined },
-				{ home: true, forward: false, project: 'Alpha' },
-				{ home: true, forward: false, project: 'Alpha' },
-				{ home: false, forward: true, project: undefined },
-				{ home: true, forward: false, project: 'Alpha' },
+				{ titlebarHome: false, focused: false, forward: false, project: undefined },
+				{ titlebarHome: false, focused: true, forward: false, project: 'Beta' },
+				{ titlebarHome: false, focused: false, forward: true, project: undefined },
+				{ titlebarHome: false, focused: true, forward: false, project: 'Alpha' },
+				{ titlebarHome: false, focused: true, forward: false, project: 'Alpha' },
+				{ titlebarHome: false, focused: false, forward: true, project: undefined },
+				{ titlebarHome: false, focused: true, forward: false, project: 'Alpha' },
 			],
 			projects: ['Alpha', 'Beta'],
 		});

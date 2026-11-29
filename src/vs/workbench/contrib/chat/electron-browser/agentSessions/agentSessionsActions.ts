@@ -220,10 +220,7 @@ export class OpenWorkspaceInAgentsWindowTitleBarAction extends Action2 {
 			menu: {
 				id: MenuId.TitleBarAdjacentCenter,
 				order: -1000,
-				when: ContextKeyExpr.and(
-					OPEN_AGENTS_WINDOW_PRECONDITION,
-					ContextKeyExpr.notEquals(`config.${ChatConfiguration.TitleBarOpenInAgentsWindowEnabled}`, false),
-				),
+				when: ContextKeyExpr.false(),
 			},
 		});
 	}

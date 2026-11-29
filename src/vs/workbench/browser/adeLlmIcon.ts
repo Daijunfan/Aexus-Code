@@ -364,17 +364,17 @@ export function resolveAdeLlmProvider(model: string | undefined, fallbackEngineI
 export function buildAdeLlmIconSvg(doc: Document, kind: AdeLlmProviderKind): SVGElement {
 	if (kind === 'openai') {
 		const svg = createSvgElement(doc, 'svg', { viewBox: '-0.6 -0.6 25.2 25.2', preserveAspectRatio: 'xMidYMid meet', 'aria-hidden': 'true' });
-		svg.appendChild(createSvgElement(doc, 'path', { d: OPENAI_BLOSSOM_D, fill: '#19C37D' }));
+		svg.appendChild(createSvgElement(doc, 'path', { class: 'ade-llm-openai-ink', d: OPENAI_BLOSSOM_D, fill: '#19C37D' }));
 		return svg;
 	}
 	if (kind === 'anthropic') {
 		const svg = createSvgElement(doc, 'svg', { viewBox: '-0.6 -0.6 25.2 25.2', preserveAspectRatio: 'xMidYMid meet', 'aria-hidden': 'true' });
-		svg.appendChild(createSvgElement(doc, 'path', { d: CLAUDE_SUNBURST_D, fill: '#E07A5F' }));
+		svg.appendChild(createSvgElement(doc, 'path', { class: 'ade-llm-anthropic-ink', d: CLAUDE_SUNBURST_D, fill: '#E07A5F' }));
 		return svg;
 	}
 	if (kind === 'deepseek') {
 		const svg = createSvgElement(doc, 'svg', { viewBox: '-1 -0.5 25.8 25', preserveAspectRatio: 'xMidYMid meet', 'aria-hidden': 'true' });
-		svg.appendChild(createSvgElement(doc, 'path', { d: DEEPSEEK_WHALE_D, fill: '#5B7BFF' }));
+		svg.appendChild(createSvgElement(doc, 'path', { class: 'ade-llm-deepseek-ink', d: DEEPSEEK_WHALE_D, fill: '#5B7BFF' }));
 		return svg;
 	}
 	if (kind === 'gemini') {
@@ -382,12 +382,12 @@ export function buildAdeLlmIconSvg(doc: Document, kind: AdeLlmProviderKind): SVG
 		const svg = createSvgElement(doc, 'svg', { viewBox: '0 0 24 24', 'aria-hidden': 'true' });
 		const defs = createSvgElement(doc, 'defs', {});
 		const grad = createSvgElement(doc, 'linearGradient', { id: gradId, x1: '2', y1: '2', x2: '22', y2: '22', gradientUnits: 'userSpaceOnUse' });
-		grad.appendChild(createSvgElement(doc, 'stop', { offset: '0%', 'stop-color': '#38BDF8' }));
-		grad.appendChild(createSvgElement(doc, 'stop', { offset: '52%', 'stop-color': '#4F8BFF' }));
-		grad.appendChild(createSvgElement(doc, 'stop', { offset: '100%', 'stop-color': '#A855F7' }));
+		grad.appendChild(createSvgElement(doc, 'stop', { class: 'ade-llm-gemini-stop-0', offset: '0%', 'stop-color': '#38BDF8' }));
+		grad.appendChild(createSvgElement(doc, 'stop', { class: 'ade-llm-gemini-stop-1', offset: '52%', 'stop-color': '#4F8BFF' }));
+		grad.appendChild(createSvgElement(doc, 'stop', { class: 'ade-llm-gemini-stop-2', offset: '100%', 'stop-color': '#A855F7' }));
 		defs.appendChild(grad);
 		svg.appendChild(defs);
-		svg.appendChild(createSvgElement(doc, 'path', { d: GEMINI_SPARKLE_D, fill: `url(#${gradId})` }));
+		svg.appendChild(createSvgElement(doc, 'path', { class: 'ade-llm-gemini-star', d: GEMINI_SPARKLE_D, fill: `url(#${gradId})` }));
 		return svg;
 	}
 	if (kind === 'qwen') {
@@ -395,38 +395,39 @@ export function buildAdeLlmIconSvg(doc: Document, kind: AdeLlmProviderKind): SVG
 		const svg = createSvgElement(doc, 'svg', { viewBox: '0 0 24 24', 'aria-hidden': 'true' });
 		const defs = createSvgElement(doc, 'defs', {});
 		const grad = createSvgElement(doc, 'linearGradient', { id: gradId, x1: '3', y1: '2', x2: '21', y2: '22', gradientUnits: 'userSpaceOnUse' });
-		grad.appendChild(createSvgElement(doc, 'stop', { offset: '0%', 'stop-color': '#8B5CF6' }));
-		grad.appendChild(createSvgElement(doc, 'stop', { offset: '55%', 'stop-color': '#6366F1' }));
-		grad.appendChild(createSvgElement(doc, 'stop', { offset: '100%', 'stop-color': '#38BDF8' }));
+		grad.appendChild(createSvgElement(doc, 'stop', { class: 'ade-llm-qwen-stop-0', offset: '0%', 'stop-color': '#8B5CF6' }));
+		grad.appendChild(createSvgElement(doc, 'stop', { class: 'ade-llm-qwen-stop-1', offset: '55%', 'stop-color': '#6366F1' }));
+		grad.appendChild(createSvgElement(doc, 'stop', { class: 'ade-llm-qwen-stop-2', offset: '100%', 'stop-color': '#38BDF8' }));
 		defs.appendChild(grad);
 		svg.appendChild(defs);
-		svg.appendChild(createSvgElement(doc, 'path', { d: QWEN_STAR_D, fill: `url(#${gradId})` }));
-		svg.appendChild(createSvgElement(doc, 'circle', { cx: '12', cy: '12', r: '3.2', fill: '#0b1020' }));
-		svg.appendChild(createSvgElement(doc, 'path', { d: 'M13.5 13.5L17.2 17.2', stroke: '#E0E7FF', 'stroke-width': '2', 'stroke-linecap': 'round' }));
+		svg.appendChild(createSvgElement(doc, 'path', { class: 'ade-llm-qwen-star', d: QWEN_STAR_D, fill: `url(#${gradId})` }));
+		svg.appendChild(createSvgElement(doc, 'circle', { class: 'ade-llm-qwen-core', cx: '12', cy: '12', r: '3.2', fill: '#0b1020' }));
+		svg.appendChild(createSvgElement(doc, 'path', { class: 'ade-llm-qwen-ray', d: 'M13.5 13.5L17.2 17.2', stroke: '#E0E7FF', 'stroke-width': '2', 'stroke-linecap': 'round' }));
 		return svg;
 	}
 	if (kind === 'kimi') {
 		const svg = createSvgElement(doc, 'svg', { viewBox: '0 0 24 24', 'aria-hidden': 'true' });
-		svg.appendChild(createSvgElement(doc, 'circle', { cx: '12', cy: '12', r: '9.5', fill: 'none', stroke: '#38BDF8', 'stroke-width': '2' }));
-		svg.appendChild(createSvgElement(doc, 'path', { d: 'M8.5 7.5V16.5M8.5 12L15.2 7.5M11.2 10.6L15.8 16.5', fill: 'none', stroke: '#F8FAFC', 'stroke-width': '2.1', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }));
-		svg.appendChild(createSvgElement(doc, 'circle', { cx: '17.6', cy: '6.2', r: '1.9', fill: '#38BDF8' }));
+		svg.appendChild(createSvgElement(doc, 'circle', { class: 'ade-llm-kimi-ring', cx: '12', cy: '12', r: '9.5', fill: 'none', stroke: '#38BDF8', 'stroke-width': '2' }));
+		svg.appendChild(createSvgElement(doc, 'path', { class: 'ade-llm-mono-ink', d: 'M8.5 7.5V16.5M8.5 12L15.2 7.5M11.2 10.6L15.8 16.5', fill: 'none', stroke: '#F8FAFC', 'stroke-width': '2.1', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }));
+		svg.appendChild(createSvgElement(doc, 'circle', { class: 'ade-llm-kimi-dot', cx: '17.6', cy: '6.2', r: '1.9', fill: '#38BDF8' }));
 		return svg;
 	}
 	if (kind === 'glm') {
 		const svg = createSvgElement(doc, 'svg', { viewBox: '0 0 24 24', 'aria-hidden': 'true' });
-		svg.appendChild(createSvgElement(doc, 'rect', { x: '2.5', y: '2.5', width: '19', height: '19', rx: '5', fill: '#2563EB', 'fill-opacity': '0.24', stroke: '#60A5FA', 'stroke-width': '1.6' }));
-		svg.appendChild(createSvgElement(doc, 'path', { d: 'M7 7.5H17L7 16.5H17', fill: 'none', stroke: '#93C5FD', 'stroke-width': '2.3', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }));
+		svg.appendChild(createSvgElement(doc, 'rect', { class: 'ade-llm-glm-box', x: '2.5', y: '2.5', width: '19', height: '19', rx: '5', fill: '#2563EB', 'fill-opacity': '0.24', stroke: '#60A5FA', 'stroke-width': '1.6' }));
+		svg.appendChild(createSvgElement(doc, 'path', { class: 'ade-llm-glm-mark', d: 'M7 7.5H17L7 16.5H17', fill: 'none', stroke: '#93C5FD', 'stroke-width': '2.3', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }));
 		return svg;
 	}
 	if (kind === 'grok') {
 		const svg = createSvgElement(doc, 'svg', { viewBox: '0 0 24 24', 'aria-hidden': 'true' });
-		svg.appendChild(createSvgElement(doc, 'circle', { cx: '12', cy: '12', r: '8.5', fill: 'none', stroke: '#E2E8F0', 'stroke-width': '2.1' }));
-		svg.appendChild(createSvgElement(doc, 'path', { d: 'M4.5 19.5L19.5 4.5', stroke: '#F8FAFC', 'stroke-width': '2.4', 'stroke-linecap': 'round' }));
+		svg.appendChild(createSvgElement(doc, 'circle', { class: 'ade-llm-mono-ring', cx: '12', cy: '12', r: '8.5', fill: 'none', stroke: '#E2E8F0', 'stroke-width': '2.1' }));
+		svg.appendChild(createSvgElement(doc, 'path', { class: 'ade-llm-mono-ink', d: 'M4.5 19.5L19.5 4.5', stroke: '#F8FAFC', 'stroke-width': '2.4', 'stroke-linecap': 'round' }));
 		return svg;
 	}
 	if (kind === 'meta') {
 		const svg = createSvgElement(doc, 'svg', { viewBox: '0 0 24 24', 'aria-hidden': 'true' });
 		svg.appendChild(createSvgElement(doc, 'path', {
+			class: 'ade-llm-meta-ink',
 			d: `${META_INFINITY_D}M17.2 6.5C19.9 6.5 22 9.1 22 12.2C22 15.1 20.3 17.5 17.9 17.5C15.9 17.5 14.4 16.1 12.6 13.1L11.4 10.9C9.9 8.4 8.6 7.5 7.1 7.5C5.2 7.5 4 9.4 4 12C4 14.5 5.3 16.2 7 16.2`,
 			fill: 'none',
 			stroke: '#38BDF8',
@@ -438,20 +439,20 @@ export function buildAdeLlmIconSvg(doc: Document, kind: AdeLlmProviderKind): SVG
 	}
 	if (kind === 'mistral') {
 		const svg = createSvgElement(doc, 'svg', { viewBox: '0 0 24 24', 'aria-hidden': 'true' });
-		const blocks: readonly [string, string, string, string, string][] = [
-			['3', '4', '4', '3.2', '#FFD800'],
-			['17', '4', '4', '3.2', '#FFD800'],
-			['3', '7.6', '7.5', '3.2', '#FFAF00'],
-			['13.5', '7.6', '7.5', '3.2', '#FFAF00'],
-			['3', '11.2', '18', '3.2', '#FF8205'],
-			['3', '14.8', '4', '3.2', '#FA520F'],
-			['10', '14.8', '4', '3.2', '#FA520F'],
-			['17', '14.8', '4', '3.2', '#FA520F'],
-			['3', '18.4', '4', '2.8', '#E10500'],
-			['17', '18.4', '4', '2.8', '#E10500'],
+		const blocks: readonly [string, string, string, string, string, string?][] = [
+			['3', '4', '4', '3.2', '#FFD800', 'ade-llm-mistral-top'],
+			['17', '4', '4', '3.2', '#FFD800', 'ade-llm-mistral-top'],
+			['3', '7.6', '7.5', '3.2', '#FFAF00', 'ade-llm-mistral-mid'],
+			['13.5', '7.6', '7.5', '3.2', '#FFAF00', 'ade-llm-mistral-mid'],
+			['3', '11.2', '18', '3.2', '#FF8205', 'ade-llm-mistral-center'],
+			['3', '14.8', '4', '3.2', '#FA520F', 'ade-llm-mistral-low'],
+			['10', '14.8', '4', '3.2', '#FA520F', 'ade-llm-mistral-low'],
+			['17', '14.8', '4', '3.2', '#FA520F', 'ade-llm-mistral-low'],
+			['3', '18.4', '4', '2.8', '#E10500', 'ade-llm-mistral-bot'],
+			['17', '18.4', '4', '2.8', '#E10500', 'ade-llm-mistral-bot'],
 		];
-		for (const [x, y, width, height, fill] of blocks) {
-			svg.appendChild(createSvgElement(doc, 'rect', { x, y, width, height, rx: '0.6', fill }));
+		for (const [x, y, width, height, fill, cls] of blocks) {
+			svg.appendChild(createSvgElement(doc, 'rect', cls ? { class: cls, x, y, width, height, rx: '0.6', fill } : { x, y, width, height, rx: '0.6', fill }));
 		}
 		return svg;
 	}
@@ -460,19 +461,19 @@ export function buildAdeLlmIconSvg(doc: Document, kind: AdeLlmProviderKind): SVG
 		const svg = createSvgElement(doc, 'svg', { viewBox: '0 0 24 24', 'aria-hidden': 'true' });
 		const defs = createSvgElement(doc, 'defs', {});
 		const grad = createSvgElement(doc, 'linearGradient', { id: gradId, x1: '2', y1: '18', x2: '22', y2: '6', gradientUnits: 'userSpaceOnUse' });
-		grad.appendChild(createSvgElement(doc, 'stop', { offset: '0%', 'stop-color': '#FB7185' }));
-		grad.appendChild(createSvgElement(doc, 'stop', { offset: '100%', 'stop-color': '#A855F7' }));
+		grad.appendChild(createSvgElement(doc, 'stop', { class: 'ade-llm-minimax-stop-0', offset: '0%', 'stop-color': '#FB7185' }));
+		grad.appendChild(createSvgElement(doc, 'stop', { class: 'ade-llm-minimax-stop-1', offset: '100%', 'stop-color': '#A855F7' }));
 		defs.appendChild(grad);
 		svg.appendChild(defs);
-		svg.appendChild(createSvgElement(doc, 'path', { d: 'M3.5 16.5V7.5L8.2 13L12 8.2L15.8 13L20.5 7.5V16.5', fill: 'none', stroke: `url(#${gradId})`, 'stroke-width': '2.4', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }));
+		svg.appendChild(createSvgElement(doc, 'path', { class: 'ade-llm-minimax-wave', d: 'M3.5 16.5V7.5L8.2 13L12 8.2L15.8 13L20.5 7.5V16.5', fill: 'none', stroke: `url(#${gradId})`, 'stroke-width': '2.4', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }));
 		return svg;
 	}
 
 	const svg = createSvgElement(doc, 'svg', { viewBox: '0 0 24 24', 'aria-hidden': 'true' });
-	svg.appendChild(createSvgElement(doc, 'rect', { x: '3', y: '3', width: '7.5', height: '7.5', rx: '2', fill: '#94A3B8', 'fill-opacity': '0.92' }));
-	svg.appendChild(createSvgElement(doc, 'rect', { x: '13.5', y: '3', width: '7.5', height: '7.5', rx: '2', fill: '#94A3B8', 'fill-opacity': '0.62' }));
-	svg.appendChild(createSvgElement(doc, 'rect', { x: '3', y: '13.5', width: '7.5', height: '7.5', rx: '2', fill: '#94A3B8', 'fill-opacity': '0.62' }));
-	svg.appendChild(createSvgElement(doc, 'rect', { x: '13.5', y: '13.5', width: '7.5', height: '7.5', rx: '2', fill: '#94A3B8', 'fill-opacity': '0.92' }));
+	svg.appendChild(createSvgElement(doc, 'rect', { class: 'ade-llm-generic-tile-strong', x: '3', y: '3', width: '7.5', height: '7.5', rx: '2', fill: '#94A3B8', 'fill-opacity': '0.92' }));
+	svg.appendChild(createSvgElement(doc, 'rect', { class: 'ade-llm-generic-tile-soft', x: '13.5', y: '3', width: '7.5', height: '7.5', rx: '2', fill: '#94A3B8', 'fill-opacity': '0.62' }));
+	svg.appendChild(createSvgElement(doc, 'rect', { class: 'ade-llm-generic-tile-soft', x: '3', y: '13.5', width: '7.5', height: '7.5', rx: '2', fill: '#94A3B8', 'fill-opacity': '0.62' }));
+	svg.appendChild(createSvgElement(doc, 'rect', { class: 'ade-llm-generic-tile-strong', x: '13.5', y: '13.5', width: '7.5', height: '7.5', rx: '2', fill: '#94A3B8', 'fill-opacity': '0.92' }));
 	return svg;
 }
 
@@ -493,6 +494,140 @@ export function renderAdeLlmIcon(
 	el.className = expectedClass;
 	el.style.backgroundImage = '';
 	el.replaceChildren(buildAdeLlmIconSvg(el.ownerDocument, kind));
+}
+
+/**
+ * Creates the iconic Aexus Agent Sessions Magician Single-Emblem Fusion on a 24x24 viewBox:
+ *  - Unified Circular Head/Orb (`cx=12, cy=15.6, r=6.6`):
+ *      - Left Semicircle: Codex (OpenAI) geometric blossom clipped along `x = 12`
+ *      - Right Semicircle: Claude Code (Anthropic) radiant starburst clipped along `x = 12`
+ *  - Top: Antigravity sculpted into a sleek Magician's Hat (tapered 'A' crown + levitation arch + hatband + sweeping curved brim)
+ */
+export function createAexusAgentFusionIconSvg(size = 18, doc: Document = document): SVGSVGElement {
+	const uid = ++svgGradientUid;
+	const hatGradId = `aexus-fusion-agy-${uid}`;
+	const codexClipId = `aexus-fusion-codex-clip-${uid}`;
+	const claudeClipId = `aexus-fusion-claude-clip-${uid}`;
+
+	const svg = createSvgElement(doc, 'svg', {
+		class: 'aexus-agent-fusion-icon',
+		width: String(size),
+		height: String(size),
+		viewBox: '0 0 24 24',
+		fill: 'none',
+		preserveAspectRatio: 'xMidYMid meet',
+		'aria-hidden': 'true',
+	}) as SVGSVGElement;
+
+	const defs = createSvgElement(doc, 'defs', {});
+
+	const grad = createSvgElement(doc, 'linearGradient', {
+		id: hatGradId,
+		x1: '3',
+		y1: '10',
+		x2: '21',
+		y2: '1.5',
+		gradientUnits: 'userSpaceOnUse',
+	});
+	grad.appendChild(createSvgElement(doc, 'stop', { class: 'aexus-fusion-agy-stop-0', offset: '0%', 'stop-color': '#38BDF8' }));
+	grad.appendChild(createSvgElement(doc, 'stop', { class: 'aexus-fusion-agy-stop-1', offset: '52%', 'stop-color': '#6366F1' }));
+	grad.appendChild(createSvgElement(doc, 'stop', { class: 'aexus-fusion-agy-stop-2', offset: '100%', 'stop-color': '#A855F7' }));
+	defs.appendChild(grad);
+
+	const codexClip = createSvgElement(doc, 'clipPath', { id: codexClipId });
+	codexClip.appendChild(createSvgElement(doc, 'rect', { x: '0', y: '8.5', width: '12', height: '15.5' }));
+	defs.appendChild(codexClip);
+
+	const claudeClip = createSvgElement(doc, 'clipPath', { id: claudeClipId });
+	claudeClip.appendChild(createSvgElement(doc, 'rect', { x: '12', y: '8.5', width: '12', height: '15.5' }));
+	defs.appendChild(claudeClip);
+
+	svg.appendChild(defs);
+
+	// Unified circular head/orb backdrop so left Codex & right Claude read as ONE cohesive circle
+	svg.appendChild(createSvgElement(doc, 'circle', {
+		class: 'aexus-fusion-orb-bg',
+		cx: '12',
+		cy: '15.6',
+		r: '6.6',
+		fill: '#0F172A',
+		'fill-opacity': '0.32',
+	}));
+
+	// Left Semicircle: Authentic Codex (OpenAI) circular blossom centered at (12, 15.6), clipped cleanly at x = 12
+	const codexGroup = createSvgElement(doc, 'g', {
+		class: 'aexus-fusion-codex',
+		'data-fusion-part': 'codex',
+		'clip-path': `url(#${codexClipId})`,
+	});
+	codexGroup.appendChild(createSvgElement(doc, 'path', {
+		class: 'aexus-fusion-codex-path',
+		d: OPENAI_BLOSSOM_D,
+		fill: '#10B981',
+		transform: 'translate(5.52, 9.12) scale(0.54)',
+	}));
+	svg.appendChild(codexGroup);
+
+	// Right Semicircle: Authentic Claude Code (Anthropic) circular starburst centered at (12, 15.6), clipped cleanly at x = 12
+	const claudeGroup = createSvgElement(doc, 'g', {
+		class: 'aexus-fusion-claude',
+		'data-fusion-part': 'claude',
+		'clip-path': `url(#${claudeClipId})`,
+	});
+	claudeGroup.appendChild(createSvgElement(doc, 'path', {
+		class: 'aexus-fusion-claude-path',
+		d: CLAUDE_SUNBURST_D,
+		fill: '#E07A5F',
+		transform: 'translate(5.52, 9.12) scale(0.54)',
+	}));
+	svg.appendChild(claudeGroup);
+
+	// Subtle crisp circular rim unifying the split Codex + Claude orb
+	svg.appendChild(createSvgElement(doc, 'circle', {
+		class: 'aexus-fusion-orb-rim',
+		cx: '12',
+		cy: '15.6',
+		r: '6.6',
+		fill: 'none',
+		stroke: 'rgba(148, 163, 184, 0.38)',
+		'stroke-width': '0.7',
+	}));
+
+	// Top: Antigravity sculpted into a sleek Magician's Hat perched gracefully on the unified orb
+	const agyGroup = createSvgElement(doc, 'g', {
+		class: 'aexus-fusion-antigravity',
+		'data-fusion-part': 'antigravity',
+	});
+	agyGroup.appendChild(createSvgElement(doc, 'path', {
+		class: 'aexus-fusion-agy-crown',
+		d: 'M6.5 9.1L9.4 2.6Q12 0.7 14.6 2.6L17.5 9.1Q12 7.8 6.5 9.1Z',
+		fill: `url(#${hatGradId})`,
+	}));
+	agyGroup.appendChild(createSvgElement(doc, 'path', {
+		class: 'aexus-fusion-agy-arch',
+		d: 'M8.8 6.9Q12 4.1 15.2 6.9',
+		fill: 'none',
+		stroke: '#E0F2FE',
+		'stroke-opacity': '0.92',
+		'stroke-width': '1.25',
+		'stroke-linecap': 'round',
+	}));
+	agyGroup.appendChild(createSvgElement(doc, 'path', {
+		class: 'aexus-fusion-agy-band',
+		d: 'M6.8 8.4Q12 7.1 17.2 8.4',
+		fill: 'none',
+		stroke: '#7DD3FC',
+		'stroke-width': '1.05',
+		'stroke-linecap': 'round',
+	}));
+	agyGroup.appendChild(createSvgElement(doc, 'path', {
+		class: 'aexus-fusion-agy-brim',
+		d: 'M2.6 9.8Q12 7.4 21.4 9.8Q12 11.2 2.6 9.8Z',
+		fill: `url(#${hatGradId})`,
+	}));
+	svg.appendChild(agyGroup);
+
+	return svg;
 }
 
 type HTMElementOrSvgTarget = HTMLElement;

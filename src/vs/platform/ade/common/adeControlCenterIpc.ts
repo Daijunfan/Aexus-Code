@@ -18,6 +18,7 @@ import {
 	IAdeCatalogSnapshot,
 	IAdeDepartment,
 	IAdeEdgeTransferRecord,
+	IAdeModelProbeResult,
 	IAdeProjectSnapshot,
 	IAdeTicketTransferAnimationEvent,
 	IAdeUiCanvasLayoutPatch,
@@ -155,7 +156,7 @@ export interface IAdeControlCenterService {
 
 	// Host & Engine Probing
 	probeEngines(host: string): Promise<readonly string[]>;
-	probeModels(host: string, engine: string): Promise<{ readonly models: readonly string[]; readonly efforts: readonly string[] }>;
+	probeModels(host: string, engine: string): Promise<IAdeModelProbeResult>;
 
 	// Human UI Canvas Mutations
 	uiCreateAgent(input: IAdeUiCreateAgentInput): Promise<IAdeAgentNode>;
@@ -434,7 +435,7 @@ export class AdeControlCenterChannelClient implements IAdeControlCenterService {
 
 	probeEngines(host: string) { return this.invoke<readonly string[]>('probeEngines', [host]); }
 	probeModels(host: string, engine: string) {
-		return this.invoke<{ readonly models: readonly string[]; readonly efforts: readonly string[] }>('probeModels', [host, engine]);
+		return this.invoke<IAdeModelProbeResult>('probeModels', [host, engine]);
 	}
 
 	uiCreateAgent(input: IAdeUiCreateAgentInput) { return this.invoke<IAdeAgentNode>('uiCreateAgent', [input]); }

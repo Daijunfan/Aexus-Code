@@ -70,8 +70,14 @@ export class AdeEdgeTicketHistoryPopover extends Disposable {
 	readonly hoverTipEl: HTMLElement;
 	readonly popoverEl: HTMLElement;
 
-	private readonly viewDisposables = this._register(new DisposableStore());
+	private readonly listDisposables = this._register(new DisposableStore());
+	private readonly detailDisposables = this._register(new DisposableStore());
 	private readonly detailLoadDisposables = this._register(new DisposableStore());
+
+	private slideTrackEl: HTMLElement | undefined;
+	private listPaneEl: HTMLElement | undefined;
+	private detailPaneEl: HTMLElement | undefined;
+	private cachedViewportRect: DOMRect | undefined;
 
 	private hoveredEdgePairKey: string | undefined;
 	private hoverRequestSeq = 0;
@@ -130,6 +136,9 @@ export class AdeEdgeTicketHistoryPopover extends Disposable {
 
 		// Outside click on canvas background closes Click popover cleanly (but NEVER on wheel or topology sync!)
 		const win = getWindow(this.bodyEl);
+		this._register(addDisposableListener(win, EventType.RESIZE, () => {
+			this.cachedViewportRect = undefined;
+		}));
 		this._register(addDisposableListener(win.document, EventType.POINTER_DOWN, (e: PointerEvent) => {
 			if (!this.isClickPopoverOpen()) {
 				return;
@@ -184,11 +193,37 @@ export class AdeEdgeTicketHistoryPopover extends Disposable {
 			this.cachedInspection = undefined;
 			this.expandedTaskDetails.clear();
 			this.loadingTaskIds.clear();
-			this.renderListView();
+			if (this.slideTrackEl && this.listPaneEl && this.listPaneEl.childElementCount > 0) {
+				this.slideTrackEl.classList.remove('is-detail-active');
+			} else {
+				this.renderListView();
+			}
 			return true;
 		}
 		this.closeClickPopover();
 		return true;
+	}
+
+	private ensureSlideContainer(): { readonly trackEl: HTMLElement; readonly listPaneEl: HTMLElement; readonly detailPaneEl: HTMLElement } {
+		if (!this.slideTrackEl || !this.listPaneEl || !this.detailPaneEl || !this.popoverEl.contains(this.slideTrackEl)) {
+			clearNode(this.popoverEl);
+			const viewport = append(this.popoverEl, $('.ade-edge-slide-viewport'));
+			this.slideTrackEl = append(viewport, $('.ade-edge-slide-track'));
+			this.listPaneEl = append(this.slideTrackEl, $('.ade-edge-slide-pane.is-list-pane'));
+			this.detailPaneEl = append(this.slideTrackEl, $('.ade-edge-slide-pane.is-detail-pane'));
+		}
+		return {
+			trackEl: this.slideTrackEl,
+			listPaneEl: this.listPaneEl,
+			detailPaneEl: this.detailPaneEl,
+		};
+	}
+
+	private getCachedViewportRect(refresh = false): DOMRect {
+		if (refresh || !this.cachedViewportRect || this.cachedViewportRect.width <= 0 || this.cachedViewportRect.height <= 0) {
+			this.cachedViewportRect = this.bodyEl.getBoundingClientRect();
+		}
+		return this.cachedViewportRect;
 	}
 
 	// =========================================================================
@@ -208,6 +243,7 @@ export class AdeEdgeTicketHistoryPopover extends Disposable {
 		const snap = this.delegate.getProjectSnapshot();
 		const cachedTs = snap?.edge_latest_transfer_at?.[edgePairKey];
 		this.renderHoverTimestampText(cachedTs);
+		this.getCachedViewportRect(true);
 		this.positionHoverTip(clientX, clientY);
 		this.hoverTipEl.hidden = false;
 
@@ -235,6 +271,9 @@ export class AdeEdgeTicketHistoryPopover extends Disposable {
 		this.hoveredEdgePairKey = undefined;
 		this.hoverRequestSeq++;
 		this.hoverTipEl.hidden = true;
+		if (!this.isClickPopoverOpen()) {
+			this.cachedViewportRect = undefined;
+		}
 	}
 
 	private renderHoverTimestampText(latestTs: number | null | undefined): void {
@@ -254,7 +293,7 @@ export class AdeEdgeTicketHistoryPopover extends Disposable {
 	}
 
 	private positionHoverTip(clientX: number, clientY: number): void {
-		const bodyRect = this.bodyEl.getBoundingClientRect();
+		const bodyRect = this.getCachedViewportRect(false);
 		const relX = clientX - bodyRect.left + 12;
 		const relY = clientY - bodyRect.top - 30;
 		const maxLeft = Math.max(8, bodyRect.width - 250);
@@ -304,8 +343,13 @@ export class AdeEdgeTicketHistoryPopover extends Disposable {
 		this.cachedInspection = undefined;
 		this.expandedTaskDetails.clear();
 		this.loadingTaskIds.clear();
-		this.viewDisposables.clear();
+		this.listDisposables.clear();
+		this.detailDisposables.clear();
 		this.detailLoadDisposables.clear();
+		this.slideTrackEl = undefined;
+		this.listPaneEl = undefined;
+		this.detailPaneEl = undefined;
+		this.cachedViewportRect = undefined;
 		clearNode(this.popoverEl);
 		this.popoverEl.hidden = true;
 		if (hadOpen) {
@@ -331,7 +375,7 @@ export class AdeEdgeTicketHistoryPopover extends Disposable {
 	}
 
 	private positionClickPopover(clientX: number, clientY: number): void {
-		const bodyRect = this.bodyEl.getBoundingClientRect();
+		const bodyRect = this.getCachedViewportRect(true);
 		const popW = 480;
 		const popH = 440;
 		const rawLeft = clientX - bodyRect.left + 14;
@@ -427,15 +471,17 @@ export class AdeEdgeTicketHistoryPopover extends Disposable {
 			this.listScrollTop = this.currentListEl.scrollTop;
 		}
 		this.currentListEl = undefined;
-		this.viewDisposables.clear();
-		clearNode(this.popoverEl);
+		this.listDisposables.clear();
+		const { trackEl, listPaneEl } = this.ensureSlideContainer();
+		trackEl.classList.remove('is-detail-active');
+		clearNode(listPaneEl);
 
 		const pairKey = this.openEdgePairKey ?? '';
 		const [idA = '', idB = ''] = pairKey.split('<->');
 		const infoA = this.resolveAgentDisplay(idA);
 		const infoB = this.resolveAgentDisplay(idB);
 
-		const header = append(this.popoverEl, $('.ade-edge-history-head'));
+		const header = append(listPaneEl, $('.ade-edge-history-head'));
 		const titleWrap = append(header, $('.ade-edge-history-title-wrap'));
 		append(titleWrap, $('span.codicon.codicon-arrow-swap'));
 		append(titleWrap, $('span.ade-edge-history-title', {}, `${infoA.name} ↔ ${infoB.name}`));
@@ -447,13 +493,13 @@ export class AdeEdgeTicketHistoryPopover extends Disposable {
 			title: adeBi(localize('adeEdgePopCloseTip', "Close (Esc)"), '关闭 (Esc)'),
 		})) as HTMLButtonElement;
 		append(closeBtn, $('span.codicon.codicon-close'));
-		this.viewDisposables.add(addDisposableListener(closeBtn, EventType.CLICK, () => this.closeClickPopover()));
+		this.listDisposables.add(addDisposableListener(closeBtn, EventType.CLICK, () => this.closeClickPopover()));
 
-		const listEl = append(this.popoverEl, $('.ade-edge-history-list', {
+		const listEl = append(listPaneEl, $('.ade-edge-history-list', {
 			'data-ade-edge-transfer-list': 'true',
 		}));
 		this.currentListEl = listEl;
-		this.viewDisposables.add(addDisposableListener(listEl, EventType.SCROLL, () => {
+		this.listDisposables.add(addDisposableListener(listEl, EventType.SCROLL, () => {
 			this.listScrollTop = listEl.scrollTop;
 		}));
 
@@ -512,7 +558,7 @@ export class AdeEdgeTicketHistoryPopover extends Disposable {
 			append(midLine, $('span.ade-edge-task-title', {}, rec.task_title));
 
 			const summaryWrap = append(row, $('.ade-edge-history-item-summary'));
-			summaryWrap.appendChild(renderUntrustedAdeMarkdown(this.markdownRendererService, rec.summary, this.viewDisposables));
+			summaryWrap.appendChild(renderUntrustedAdeMarkdown(this.markdownRendererService, rec.summary, this.listDisposables));
 
 			const footLine = append(row, $('.ade-edge-history-item-foot'));
 			append(footLine, $('span.ade-edge-transfer-time', {}, formatEdgeTransferTimestamp(rec.transferred_at)));
@@ -526,11 +572,11 @@ export class AdeEdgeTicketHistoryPopover extends Disposable {
 			const openDetail = () => {
 				void this.openTicketDetail(rec.ticket_id, rec.has_detail_ref ? rec.task_id : undefined);
 			};
-			this.viewDisposables.add(addDisposableListener(row, EventType.CLICK, e => {
+			this.listDisposables.add(addDisposableListener(row, EventType.CLICK, e => {
 				e.stopPropagation();
 				openDetail();
 			}));
-			this.viewDisposables.add(addDisposableListener(row, EventType.KEY_DOWN, (e: KeyboardEvent) => {
+			this.listDisposables.add(addDisposableListener(row, EventType.KEY_DOWN, (e: KeyboardEvent) => {
 				if (e.key === 'Enter' || e.key === ' ') {
 					e.preventDefault();
 					e.stopPropagation();
@@ -612,9 +658,10 @@ export class AdeEdgeTicketHistoryPopover extends Disposable {
 			this.detailScrollTop = this.currentDetailScrollEl.scrollTop;
 		}
 		this.currentDetailScrollEl = undefined;
-		this.currentListEl = undefined;
-		this.viewDisposables.clear();
-		clearNode(this.popoverEl);
+		this.detailDisposables.clear();
+		const { trackEl, detailPaneEl } = this.ensureSlideContainer();
+		clearNode(detailPaneEl);
+		trackEl.classList.add('is-detail-active');
 
 		const pub = insp.public_ticket;
 		const stBadge = this.formatLifecycleBadge(insp.status);
@@ -643,7 +690,7 @@ export class AdeEdgeTicketHistoryPopover extends Disposable {
 		const fromInfo = this.resolveAgentDisplay(pub.from_id, fromFallback);
 		const toInfo = this.resolveAgentDisplay(pub.to_id, toFallback);
 
-		const header = append(this.popoverEl, $('.ade-edge-history-head'));
+		const header = append(detailPaneEl, $('.ade-edge-history-head'));
 		const leftWrap = append(header, $('.ade-edge-history-title-wrap'));
 		const backBtn = append(leftWrap, $('button.ade-edge-back-btn', {
 			type: 'button',
@@ -652,7 +699,7 @@ export class AdeEdgeTicketHistoryPopover extends Disposable {
 		})) as HTMLButtonElement;
 		append(backBtn, $('span.codicon.codicon-arrow-left'));
 		append(backBtn, $('span', {}, adeBi(localize('adeEdgeBackBtnLabel', "Back"), '返回')));
-		this.viewDisposables.add(addDisposableListener(backBtn, EventType.CLICK, () => {
+		this.detailDisposables.add(addDisposableListener(backBtn, EventType.CLICK, () => {
 			this.handleEscapeKey();
 		}));
 
@@ -668,13 +715,13 @@ export class AdeEdgeTicketHistoryPopover extends Disposable {
 			title: adeBi(localize('adeEdgeDetailCloseTip', "Close"), '关闭'),
 		})) as HTMLButtonElement;
 		append(closeBtn, $('span.codicon.codicon-close'));
-		this.viewDisposables.add(addDisposableListener(closeBtn, EventType.CLICK, () => this.closeClickPopover()));
+		this.detailDisposables.add(addDisposableListener(closeBtn, EventType.CLICK, () => this.closeClickPopover()));
 
-		const bodyScroll = append(this.popoverEl, $('.ade-edge-detail-scroll', {
+		const bodyScroll = append(detailPaneEl, $('.ade-edge-detail-scroll', {
 			'data-ade-ticket-detail-view': pub.ticket_id,
 		}));
 		this.currentDetailScrollEl = bodyScroll;
-		this.viewDisposables.add(addDisposableListener(bodyScroll, EventType.SCROLL, () => {
+		this.detailDisposables.add(addDisposableListener(bodyScroll, EventType.SCROLL, () => {
 			this.detailScrollTop = bodyScroll.scrollTop;
 		}));
 
@@ -761,7 +808,7 @@ export class AdeEdgeTicketHistoryPopover extends Disposable {
 		append(box, $('.ade-edge-task-card-title', {}, task.task_title));
 
 		const sumEl = append(box, $('.ade-edge-task-card-summary'));
-		sumEl.appendChild(renderUntrustedAdeMarkdown(this.markdownRendererService, task.summary, this.viewDisposables));
+		sumEl.appendChild(renderUntrustedAdeMarkdown(this.markdownRendererService, task.summary, this.detailDisposables));
 
 		if (task.has_detail_ref) {
 			const loadedBody = this.expandedTaskDetails.get(task.task_id);
@@ -776,7 +823,7 @@ export class AdeEdgeTicketHistoryPopover extends Disposable {
 					? adeBi(localize('adeEdgeLoadingDetailBtn', "Loading Detail…"), '正在加载详细正文…')
 					: adeBi(localize('adeEdgeReadDetailBtn', "Read Full Detail (detail)"), '查看完整详细正文 (detail)'))) as HTMLButtonElement;
 			toggleBtn.disabled = isLoading;
-			this.viewDisposables.add(addDisposableListener(toggleBtn, EventType.CLICK, e => {
+			this.detailDisposables.add(addDisposableListener(toggleBtn, EventType.CLICK, e => {
 				e.stopPropagation();
 				if (this.expandedTaskDetails.has(task.task_id)) {
 					this.expandedTaskDetails.delete(task.task_id);
@@ -792,7 +839,7 @@ export class AdeEdgeTicketHistoryPopover extends Disposable {
 				const detailWell = append(box, $('.ade-edge-task-detail-well', {
 					'data-ade-rendered-detail': task.task_id,
 				}));
-				detailWell.appendChild(renderUntrustedAdeMarkdown(this.markdownRendererService, loadedBody, this.viewDisposables));
+				detailWell.appendChild(renderUntrustedAdeMarkdown(this.markdownRendererService, loadedBody, this.detailDisposables));
 			}
 		}
 	}

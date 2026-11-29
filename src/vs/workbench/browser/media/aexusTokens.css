@@ -131,38 +131,43 @@
 /* ---- Light ---- */
 
 .monaco-workbench.vs {
-	--aexus-surface-sunken: color-mix(in srgb, var(--vscode-foreground) 4%, var(--vscode-editor-background));
-	--aexus-surface-1: color-mix(in srgb, var(--vscode-foreground) 2.5%, var(--aexus-surface-0));
-	--aexus-surface-2: var(--vscode-editor-background); /* cards go white, separated by shadow + hairline */
-	--aexus-glass-bg: color-mix(in srgb, var(--aexus-surface-3) 96%, #ffffff);
-	--aexus-hairline: color-mix(in srgb, var(--vscode-foreground) 14%, transparent);
-	--aexus-highlight-top: inset 0 1px 0 rgb(255 255 255 / 0.8);
-	--aexus-shadow-1: 0 1px 2px rgb(15 23 42 / 0.06);
-	--aexus-shadow-2: 0 4px 12px -2px rgb(15 23 42 / 0.10), 0 1px 2px rgb(15 23 42 / 0.06);
-	--aexus-shadow-3: 0 12px 32px -8px rgb(15 23 42 / 0.14), 0 2px 6px rgb(15 23 42 / 0.06);
-	--aexus-shadow-4: 0 24px 64px -12px rgb(15 23 42 / 0.18);
+	--aexus-surface-sunken: #F1F5F9;
+	--aexus-surface-0: #F4F6F9;
+	--aexus-surface-1: #F8FAFC;
+	--aexus-surface-2: #FFFFFF; /* cards & interactive controls float crisp white above cool architectural canvas */
+	--aexus-surface-3: #FFFFFF;
+	--aexus-surface-4: #FFFFFF;
+	--aexus-glass-bg: rgb(255 255 255 / 0.86);
+	--aexus-hairline-subtle: rgb(15 23 42 / 0.06);
+	--aexus-hairline: rgb(15 23 42 / 0.10);
+	--aexus-hairline-strong: rgb(15 23 42 / 0.16);
+	--aexus-highlight-top: inset 0 1px 0 rgb(255 255 255 / 0.85);
+	--aexus-shadow-1: 0 1px 2px rgb(15 23 42 / 0.05), 0 2px 6px rgb(15 23 42 / 0.035);
+	--aexus-shadow-2: 0 8px 24px -4px rgb(15 23 42 / 0.08), 0 2px 6px rgb(15 23 42 / 0.04);
+	--aexus-shadow-3: 0 18px 40px -8px rgb(15 23 42 / 0.12), 0 4px 12px rgb(15 23 42 / 0.055);
+	--aexus-shadow-4: 0 24px 64px -12px rgb(15 23 42 / 0.16), 0 6px 16px rgb(15 23 42 / 0.06);
 
 	/* Light level fallbacks (WCAG AA >= 4.8:1 on white/slate surfaces) */
-	--aexus-tier-l1: #854D0E;
+	--aexus-tier-l1: #92400E;
 	--aexus-tier-l2: #4338CA;
 	--aexus-tier-l3: #6D28D9;
 	--aexus-tier-l4: #047857;
 	--aexus-tier-l1-ink: #FFFFFF;
 	--aexus-mode-ade-accent: var(--vscode-ade-studio-accent, #0369A1);
 
-	/* Light severity, cloud & status fallbacks (WCAG AA >= 4.6:1 on white) */
+	/* Light severity, cloud & status fallbacks (WCAG AA >= 5.4:1 on white & tinted surfaces) */
 	--aexus-severity-critical: var(--vscode-ade-severity-critical, #B91C1C);
 	--aexus-severity-info: var(--vscode-ade-severity-info, #1D4ED8);
 	--aexus-cloud: var(--vscode-ade-cloud, #0369A1);
-	--aexus-status-ok: var(--vscode-testing-iconPassed, #15803D);
-	--aexus-status-warn: var(--vscode-editorWarning-foreground, #B45309);
+	--aexus-status-ok: var(--vscode-testing-iconPassed, #047857);
+	--aexus-status-warn: var(--vscode-editorWarning-foreground, #92400E);
 	--aexus-status-err: var(--vscode-testing-iconFailed, var(--vscode-errorForeground, #B91C1C));
 
-	/* Light Studio & Canvas Inks (WCAG AA >= 4.8:1 on white/slate surfaces) */
+	/* Light Studio & Canvas Inks (WCAG AA >= 5.4:1 on white/slate surfaces) */
 	--aexus-studio-accent: var(--vscode-ade-studio-accent, #0369A1);
 	--aexus-studio-danger: var(--vscode-ade-studio-danger, #B91C1C);
-	--aexus-studio-rework: var(--vscode-ade-studio-rework, #6D28D9);
-	--aexus-studio-muted-ink: var(--vscode-ade-studio-mutedInk, #334155);
+	--aexus-studio-rework: var(--vscode-ade-studio-rework, #5B21B6);
+	--aexus-studio-muted-ink: var(--vscode-ade-studio-mutedInk, #475569);
 	--aexus-studio-warn-ink: #92400E;
 	--aexus-studio-ok-ink: #047857;
 	--aexus-studio-cyan-ink: #0369A1;
@@ -189,6 +194,30 @@
 	--aexus-glass-bg: var(--vscode-editor-background);
 	--aexus-glass-filter: none;
 	--aexus-ring-focus: 0 0 0 2px var(--vscode-contrastActiveBorder, var(--vscode-focusBorder));
+}
+
+.monaco-workbench.hc-light {
+	--aexus-surface-sunken: #F3F4F6;
+	--aexus-tier-l1: #78350F;
+	--aexus-tier-l2: #312E81;
+	--aexus-tier-l3: #4C1D95;
+	--aexus-tier-l4: #064E3B;
+	--aexus-tier-l1-ink: #FFFFFF;
+	--aexus-mode-ade-accent: var(--vscode-ade-studio-accent, #0C4A6E);
+	--aexus-severity-critical: var(--vscode-ade-severity-critical, #7F1D1D);
+	--aexus-severity-info: var(--vscode-ade-severity-info, #1E3A8A);
+	--aexus-cloud: var(--vscode-ade-cloud, #0C4A6E);
+	--aexus-status-ok: var(--vscode-testing-iconPassed, #064E3B);
+	--aexus-status-warn: var(--vscode-editorWarning-foreground, #78350F);
+	--aexus-status-err: var(--vscode-testing-iconFailed, var(--vscode-errorForeground, #7F1D1D));
+	--aexus-studio-accent: var(--vscode-ade-studio-accent, #0C4A6E);
+	--aexus-studio-danger: var(--vscode-ade-studio-danger, #7F1D1D);
+	--aexus-studio-rework: var(--vscode-ade-studio-rework, #4C1D95);
+	--aexus-studio-muted-ink: var(--vscode-ade-studio-mutedInk, #1E293B);
+	--aexus-studio-warn-ink: #78350F;
+	--aexus-studio-ok-ink: #064E3B;
+	--aexus-studio-cyan-ink: #0C4A6E;
+	--aexus-studio-violet-ink: #4C1D95;
 }
 
 /* Tier chips: transparent fill, HC border, glyph + text always shown. */
@@ -312,3 +341,214 @@
 	font-weight: var(--aexus-weight-medium);
 	font-variant-numeric: var(--aexus-numeric);
 }
+
+/* ---- Global Light & HC-Light SVG Contrast Rules for LLM Vendor & Engine Icons ---- */
+
+.monaco-workbench.vs svg .ade-llm-mono-ink,
+.monaco-workbench.hc-light svg .ade-llm-mono-ink {
+	stroke: #0f172a;
+}
+
+.monaco-workbench.vs svg .ade-llm-mono-ring,
+.monaco-workbench.hc-light svg .ade-llm-mono-ring {
+	stroke: #334155;
+}
+
+.monaco-workbench.vs svg .ade-llm-kimi-ring,
+.monaco-workbench.hc-light svg .ade-llm-kimi-ring,
+.monaco-workbench.vs svg .ade-llm-meta-ink,
+.monaco-workbench.hc-light svg .ade-llm-meta-ink {
+	stroke: #0284c7;
+}
+
+.monaco-workbench.vs svg .ade-llm-kimi-dot,
+.monaco-workbench.hc-light svg .ade-llm-kimi-dot {
+	fill: #0284c7;
+}
+
+.monaco-workbench.vs svg .ade-llm-openai-ink,
+.monaco-workbench.hc-light svg .ade-llm-openai-ink {
+	fill: #047857;
+}
+
+.monaco-workbench.vs svg .ade-llm-anthropic-ink,
+.monaco-workbench.hc-light svg .ade-llm-anthropic-ink {
+	fill: #c25133;
+}
+
+.monaco-workbench.vs svg .ade-llm-deepseek-ink,
+.monaco-workbench.hc-light svg .ade-llm-deepseek-ink {
+	fill: #2563eb;
+}
+
+.monaco-workbench.vs svg .ade-llm-glm-box,
+.monaco-workbench.hc-light svg .ade-llm-glm-box {
+	fill: #2563eb;
+	fill-opacity: 0.12;
+	stroke: #2563eb;
+}
+
+.monaco-workbench.vs svg .ade-llm-glm-mark,
+.monaco-workbench.hc-light svg .ade-llm-glm-mark {
+	stroke: #1d4ed8;
+}
+
+.monaco-workbench.vs svg .ade-llm-qwen-core,
+.monaco-workbench.hc-light svg .ade-llm-qwen-core {
+	fill: #ffffff;
+}
+
+.monaco-workbench.vs svg .ade-llm-qwen-ray,
+.monaco-workbench.hc-light svg .ade-llm-qwen-ray {
+	stroke: #312e81;
+}
+
+.monaco-workbench.vs svg .ade-llm-qwen-stop-0 {
+	stop-color: #6d28d9;
+}
+
+.monaco-workbench.vs svg .ade-llm-qwen-stop-1 {
+	stop-color: #4338ca;
+}
+
+.monaco-workbench.vs svg .ade-llm-qwen-stop-2 {
+	stop-color: #0369a1;
+}
+
+.monaco-workbench.hc-light svg .ade-llm-qwen-stop-0 {
+	stop-color: #4c1d95;
+}
+
+.monaco-workbench.hc-light svg .ade-llm-qwen-stop-1 {
+	stop-color: #312e81;
+}
+
+.monaco-workbench.hc-light svg .ade-llm-qwen-stop-2 {
+	stop-color: #0c4a6e;
+}
+
+.monaco-workbench.vs svg .ade-llm-gemini-stop-0 {
+	stop-color: #0369a1;
+}
+
+.monaco-workbench.vs svg .ade-llm-gemini-stop-1 {
+	stop-color: #1d4ed8;
+}
+
+.monaco-workbench.vs svg .ade-llm-gemini-stop-2 {
+	stop-color: #6d28d9;
+}
+
+.monaco-workbench.hc-light svg .ade-llm-gemini-stop-0 {
+	stop-color: #0c4a6e;
+}
+
+.monaco-workbench.hc-light svg .ade-llm-gemini-stop-1 {
+	stop-color: #1e3a8a;
+}
+
+.monaco-workbench.hc-light svg .ade-llm-gemini-stop-2 {
+	stop-color: #4c1d95;
+}
+
+.monaco-workbench.vs svg .ade-llm-minimax-stop-0 {
+	stop-color: #be123c;
+}
+
+.monaco-workbench.vs svg .ade-llm-minimax-stop-1 {
+	stop-color: #6d28d9;
+}
+
+.monaco-workbench.hc-light svg .ade-llm-minimax-stop-0 {
+	stop-color: #881337;
+}
+
+.monaco-workbench.hc-light svg .ade-llm-minimax-stop-1 {
+	stop-color: #4c1d95;
+}
+
+.monaco-workbench.vs svg .ade-llm-mistral-top {
+	fill: #b45309;
+}
+
+.monaco-workbench.vs svg .ade-llm-mistral-mid {
+	fill: #c2410c;
+}
+
+.monaco-workbench.vs svg .ade-llm-mistral-center,
+.monaco-workbench.vs svg .ade-llm-mistral-low {
+	fill: #9a3412;
+}
+
+.monaco-workbench.vs svg .ade-llm-mistral-bot {
+	fill: #b91c1c;
+}
+
+.monaco-workbench.hc-light svg .ade-llm-mistral-top {
+	fill: #78350f;
+}
+
+.monaco-workbench.hc-light svg .ade-llm-mistral-mid,
+.monaco-workbench.hc-light svg .ade-llm-mistral-center {
+	fill: #9a3412;
+}
+
+.monaco-workbench.hc-light svg .ade-llm-mistral-low,
+.monaco-workbench.hc-light svg .ade-llm-mistral-bot {
+	fill: #7f1d1d;
+}
+
+.monaco-workbench.hc-light svg .ade-llm-kimi-ring,
+.monaco-workbench.hc-light svg .ade-llm-meta-ink {
+	stroke: #0c4a6e;
+}
+
+.monaco-workbench.hc-light svg .ade-llm-kimi-dot {
+	fill: #0c4a6e;
+}
+
+.monaco-workbench.hc-light svg .ade-llm-openai-ink {
+	fill: #064e3b;
+}
+
+.monaco-workbench.hc-light svg .ade-llm-anthropic-ink {
+	fill: #7c2d12;
+}
+
+.monaco-workbench.hc-light svg .ade-llm-deepseek-ink {
+	fill: #1e3a8a;
+}
+
+.monaco-workbench.vs svg .ade-llm-generic-tile-strong,
+.monaco-workbench.hc-light svg .ade-llm-generic-tile-strong {
+	fill: #475569;
+	fill-opacity: 0.92;
+}
+
+.monaco-workbench.vs svg .ade-llm-generic-tile-soft,
+.monaco-workbench.hc-light svg .ade-llm-generic-tile-soft {
+	fill: #475569;
+	fill-opacity: 0.68;
+}
+
+.monaco-workbench.vs svg .ade-engine-fb-claude { stroke: #c2410c; }
+.monaco-workbench.vs svg .ade-engine-fb-codex { stroke: #047857; }
+.monaco-workbench.vs svg .ade-engine-fb-pi { stroke: #4338ca; }
+.monaco-workbench.vs svg .ade-engine-fb-antigravity-fill { fill: #0369a1; }
+.monaco-workbench.vs svg .ade-engine-fb-antigravity-stroke { stroke: #0369a1; }
+.monaco-workbench.vs svg .ade-engine-fb-kilo { stroke: #b45309; }
+.monaco-workbench.vs svg .ade-engine-fb-opencode { stroke: #0e7490; }
+.monaco-workbench.vs svg .ade-engine-fb-dsh-stroke { stroke: #1d4ed8; }
+.monaco-workbench.vs svg .ade-engine-fb-dsh-fill { fill: #1d4ed8; }
+.monaco-workbench.vs svg .ade-engine-fb-default { stroke: #6d28d9; }
+
+.monaco-workbench.hc-light svg .ade-engine-fb-claude { stroke: #7c2d12; }
+.monaco-workbench.hc-light svg .ade-engine-fb-codex { stroke: #064e3b; }
+.monaco-workbench.hc-light svg .ade-engine-fb-pi { stroke: #312e81; }
+.monaco-workbench.hc-light svg .ade-engine-fb-antigravity-fill { fill: #0c4a6e; }
+.monaco-workbench.hc-light svg .ade-engine-fb-antigravity-stroke { stroke: #0c4a6e; }
+.monaco-workbench.hc-light svg .ade-engine-fb-kilo { stroke: #78350f; }
+.monaco-workbench.hc-light svg .ade-engine-fb-opencode { stroke: #155e75; }
+.monaco-workbench.hc-light svg .ade-engine-fb-dsh-stroke { stroke: #1e3a8a; }
+.monaco-workbench.hc-light svg .ade-engine-fb-dsh-fill { fill: #1e3a8a; }
+.monaco-workbench.hc-light svg .ade-engine-fb-default { stroke: #4c1d95; }

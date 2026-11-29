@@ -10,7 +10,7 @@ import { DisposableStore } from '../../../../../base/common/lifecycle.js';
 import { Event } from '../../../../../base/common/event.js';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
 import { IAdeCloudHost, IAdeCloudHostBackendService } from '../../../../../platform/ade/common/adeCloudHosts.js';
-import { IAdeControlCenterService, IAdeUiEditAgentInput } from '../../../../../platform/ade/common/adeControlCenterIpc.js';
+import { IAdeControlCenterService, IAdeUiCreateAgentInput, IAdeUiEditAgentInput } from '../../../../../platform/ade/common/adeControlCenterIpc.js';
 import {
 	IAdeAgentNode,
 	IAdeProjectSnapshot,
@@ -299,8 +299,8 @@ suite('ADE Staff & Whiteboard Card Commercial UX, Kali Icon, Hover Flow, Zoom & 
 
 		const worldEl = append(viewportEl, $('.ade-mission-world.ade-eng-world'));
 		worldEl.style.position = 'absolute';
-		worldEl.style.left = '0';
-		worldEl.style.top = '0';
+		worldEl.style.left = '-200px';
+		worldEl.style.top = '-220px';
 
 		const emptyHintEl = append(viewportEl, $('.ade-mission-empty-hint'));
 		emptyHintEl.hidden = true;
@@ -418,6 +418,10 @@ suite('ADE Staff & Whiteboard Card Commercial UX, Kali Icon, Hover Flow, Zoom & 
 			},
 		}));
 
+		const inlineSendCalls: Array<{ readonly agentId: string; readonly prompt: string }> = [];
+		const inlineCancelCalls: string[] = [];
+		const inlineFocusStates: boolean[] = [];
+
 		const renderer = store.add(new AdeMissionCanvasRenderer(worldEl, emptyHintEl, hostCatalog, {
 			onHoverNode: nodeId => renderer.setHoveredNode(nodeId),
 			onSelectNode: (nodeId, additive) => {
@@ -452,6 +456,15 @@ suite('ADE Staff & Whiteboard Card Commercial UX, Kali Icon, Hover Flow, Zoom & 
 			},
 			onOpenAgentSession: (agentId, side) => {
 				openSessionCalls.push({ agentId, side });
+			},
+			onSendInlinePrompt: (agentId, prompt) => {
+				inlineSendCalls.push({ agentId, prompt });
+			},
+			onCancelInlinePrompt: agentId => {
+				inlineCancelCalls.push(agentId);
+			},
+			onInlineInputFocusChange: focused => {
+				inlineFocusStates.push(focused);
 			},
 			onStartNodeDrag: () => {
 				dragStartCount++;
@@ -498,6 +511,9 @@ suite('ADE Staff & Whiteboard Card Commercial UX, Kali Icon, Hover Flow, Zoom & 
 			editCalls,
 			openSessionCalls,
 			openWbCalls,
+			inlineSendCalls,
+			inlineCancelCalls,
+			inlineFocusStates,
 			selectedNodeIds,
 			getDragStartCount: () => dragStartCount,
 			getManageCloudHostsCount: () => manageCloudHostsCount,
@@ -505,7 +521,7 @@ suite('ADE Staff & Whiteboard Card Commercial UX, Kali Icon, Hover Flow, Zoom & 
 		};
 	}
 
-	test('1. Real 344x188 geometry & hitboxes: all 4 config pills + edit gear + open-chat button are distinct enabled native <button>s inside card bounds with zero vertical clipping', () => {
+	test('1. Real 344x276 geometry & hitboxes: redundant open-chat button is removed; all 4 config pills + edit gear + inline chat composer fit cleanly with zero vertical clipping', () => {
 		const { renderer } = mountInteractiveCanvas();
 		const cardEl = renderer.getCardElement('agent_l2');
 		assert.ok(cardEl, 'Started L2 staff card must be mounted');
@@ -513,17 +529,29 @@ suite('ADE Staff & Whiteboard Card Commercial UX, Kali Icon, Hover Flow, Zoom & 
 		const cardRect = cardEl.getBoundingClientRect();
 		assert.strictEqual(Math.round(cardRect.width), ORCH_STAFF_CARD_WIDTH);
 		assert.strictEqual(Math.round(cardRect.height), ORCH_STAFF_CARD_HEIGHT);
+		assert.strictEqual(ORCH_STAFF_CARD_HEIGHT, 276, 'Staff card height must be upgraded to 276px for inline chat & live output feed');
 		const coreWell = cardEl.querySelector<HTMLElement>('.ade-mission-core-well')!;
 		assert.ok(coreWell.scrollHeight <= coreWell.clientHeight + 1, `Core well must not clip vertically (${coreWell.scrollHeight} <= ${coreWell.clientHeight})`);
 		const footer = cardEl.querySelector<HTMLElement>('.ade-mission-node-footer')!;
-		assert.ok(footer.getBoundingClientRect().bottom <= cardRect.bottom, 'Card footer must fit cleanly inside 188px card height');
+		assert.ok(footer.getBoundingClientRect().bottom <= cardRect.bottom, 'Card footer must fit cleanly inside 276px card height');
+
+		// Top-right redundant open-chat button MUST be removed since double-click opens session
+		assert.strictEqual(cardEl.querySelector('button.ade-orch-open-chat-btn'), null, 'Redundant top-right open-chat button must be removed');
 
 		const modelPill = cardEl.querySelector<HTMLButtonElement>('button.ade-mission-model-pill')!;
 		const effortPill = cardEl.querySelector<HTMLButtonElement>('button.ade-mission-thinking-tag')!;
 		const enginePill = cardEl.querySelector<HTMLButtonElement>('button.ade-mission-engine-pill')!;
 		const hostPill = cardEl.querySelector<HTMLButtonElement>('button.ade-mission-host-pill')!;
 		const editBtn = cardEl.querySelector<HTMLButtonElement>('button.ade-orch-card-edit-btn')!;
-		const openChatBtn = cardEl.querySelector<HTMLButtonElement>('button.ade-orch-open-chat-btn')!;
+		const inlineSendBtn = cardEl.querySelector<HTMLButtonElement>('button.ade-card-inline-send')!;
+		const inlineInput = cardEl.querySelector<HTMLInputElement>('input.ade-card-inline-input')!;
+
+		assert.ok(inlineInput, 'Inline chat input must exist inside staff card');
+		assert.strictEqual(inlineInput.getAttribute('data-ade-card-interactive'), 'true');
+		assert.ok(inlineInput.matches(ADE_CARD_INTERACTIVE_SELECTOR));
+		const inputRect = inlineInput.getBoundingClientRect();
+		assert.ok(inputRect.width >= 160 && inputRect.height >= 18, `Inline chat input must have comfortable width & height (${inputRect.width}x${inputRect.height})`);
+		assert.ok(inputRect.top >= cardRect.top && inputRect.bottom <= cardRect.bottom + 1, 'Inline chat input must fit inside card bounds');
 
 		for (const [name, btn] of [
 			['modelPill', modelPill],
@@ -531,7 +559,7 @@ suite('ADE Staff & Whiteboard Card Commercial UX, Kali Icon, Hover Flow, Zoom & 
 			['enginePill', enginePill],
 			['hostPill', hostPill],
 			['editBtn', editBtn],
-			['openChatBtn', openChatBtn],
+			['inlineSendBtn', inlineSendBtn],
 		] as const) {
 			assert.ok(btn, `${name} must exist as a native button`);
 			assert.strictEqual(btn.tagName, 'BUTTON', `${name} must be <button>`);
@@ -550,7 +578,7 @@ suite('ADE Staff & Whiteboard Card Commercial UX, Kali Icon, Hover Flow, Zoom & 
 
 		assert.strictEqual(rectsOverlap(modelPill.getBoundingClientRect(), effortPill.getBoundingClientRect()), false, 'Model pill and Thinking Effort pill must be physically separate');
 		assert.strictEqual(rectsOverlap(enginePill.getBoundingClientRect(), hostPill.getBoundingClientRect()), false, 'Engine pill and Host pill must be physically separate');
-		assert.strictEqual(rectsOverlap(editBtn.getBoundingClientRect(), openChatBtn.getBoundingClientRect()), false, 'Edit button and Open Chat button must be physically separate');
+		assert.strictEqual(rectsOverlap(inlineInput.getBoundingClientRect(), inlineSendBtn.getBoundingClientRect()), false, 'Inline input and Send button must be physically separate');
 	});
 
 	test('2. Real pointer sequence on Model & Thinking Effort pills opens dedicated in-place popovers and triggers 0 session jumps even on rapid double-click', async () => {
@@ -712,7 +740,9 @@ suite('ADE Staff & Whiteboard Card Commercial UX, Kali Icon, Hover Flow, Zoom & 
 			await new Promise(r => setTimeout(r, 230));
 		}
 
-		// Whiteboard card: Click #1 ONLY selects, Click #2 opens whiteboard panel!
+		// Whiteboard card: pan viewport to top band where L1's whiteboard sits, then Click #1 ONLY selects, Click #2 opens whiteboard panel!
+		const worldEl = staffCard.closest<HTMLElement>('.ade-mission-world')!;
+		worldEl.style.top = '0px';
 		const wbTitle = wbCard.querySelector<HTMLElement>('.ade-mission-node-title')!;
 		const wbCenter = centerOf(wbTitle);
 		dispatchRealClickSequenceAt(wbCenter.cx, wbCenter.cy, 1);
@@ -839,5 +869,497 @@ suite('ADE Staff & Whiteboard Card Commercial UX, Kali Icon, Hover Flow, Zoom & 
 		renderSnapshot(usageMap);
 		assert.strictEqual(l2CtxRow.getAttribute('data-ctx-severity'), 'critical');
 		assert.strictEqual(l2CtxRow.querySelector('.ade-mission-ctx-pct')?.textContent, '94%');
+	});
+
+	test('6. Per-model Thinking Effort filtering, fixed-profile hint, legacy stale card clamping, Model switch auto-clamp, and Create/Edit dynamic effort re-filtering', async () => {
+		setAdeDisplayLanguageOverride('zh-cn');
+		store.add({ dispose: () => setAdeDisplayLanguageOverride(undefined) });
+
+		const workbench = append(mainWindow.document.body, $('.monaco-workbench.vs-dark'));
+		workbench.style.position = 'fixed';
+		workbench.style.left = '0';
+		workbench.style.top = '0';
+		workbench.style.width = '1440px';
+		workbench.style.height = '900px';
+		workbench.style.zIndex = '99999';
+		store.add({ dispose: () => workbench.remove() });
+
+		const editorEl = append(workbench, $('.ade-mission-editor.ade-eng-editor'));
+		editorEl.style.position = 'relative';
+		editorEl.style.width = '1440px';
+		editorEl.style.height = '900px';
+
+		const bodyEl = append(editorEl, $('.ade-mission-body.ade-eng-body'));
+		bodyEl.style.position = 'relative';
+		bodyEl.style.width = '1440px';
+		bodyEl.style.height = '900px';
+
+		const viewportEl = append(bodyEl, $('.ade-mission-viewport'));
+		viewportEl.style.position = 'relative';
+		viewportEl.style.width = '1440px';
+		viewportEl.style.height = '900px';
+
+		const worldEl = append(viewportEl, $('.ade-mission-world.ade-eng-world'));
+		worldEl.style.position = 'absolute';
+		worldEl.style.left = '-200px';
+		worldEl.style.top = '-220px';
+
+		const emptyHintEl = append(viewportEl, $('.ade-mission-empty-hint'));
+		emptyHintEl.hidden = true;
+
+		const now = 1_764_100_000_000;
+		const agCarbonStale = makeStaffAgent({
+			agent_id: 'agent_carbon',
+			name: 'Carbon Legacy Stale',
+			level: 1,
+			is_top_role: true,
+			parent_id: null,
+			host: 'local',
+			engine: 'antigravity',
+			model: 'gemini-4-carbon',
+			effort: 'xhigh', // Legacy stale DB row unsupported on gemini-4-carbon!
+		});
+		const agNeon = makeStaffAgent({
+			agent_id: 'agent_neon',
+			name: 'Neon Researcher',
+			level: 2,
+			is_top_role: false,
+			parent_id: 'agent_carbon',
+			host: 'local',
+			engine: 'antigravity',
+			model: 'gemini-4-neon',
+			effort: 'xhigh',
+		});
+		const agGptOss = makeStaffAgent({
+			agent_id: 'agent_gpt_oss',
+			name: 'OSS Runner',
+			level: 2,
+			is_top_role: false,
+			parent_id: 'agent_carbon',
+			host: 'local',
+			engine: 'antigravity',
+			model: 'gpt-oss-120b',
+			effort: 'medium',
+		});
+		const agOrch = makeStaffAgent({
+			agent_id: 'agent_orch',
+			name: 'Fixed Profile Orchestrator',
+			level: 2,
+			is_top_role: false,
+			parent_id: 'agent_carbon',
+			host: 'local',
+			engine: 'antigravity',
+			model: 'gemini-pro-orchestrator',
+			effort: 'high',
+		});
+
+		let snap: IAdeProjectSnapshot = {
+			meta: {
+				project_id: 'proj_efforts',
+				folder_id: 'fld_efforts',
+				folder_uri: 'file:///workspace/efforts',
+				name: 'Per-Model Effort Suite',
+				cross_host_ticket_storage: 'local',
+				ticket_migration_epoch: 0,
+				ticket_migration_state: 'idle',
+				layout_direction: 'TD',
+				created_at: now,
+				updated_at: now,
+			},
+			hosts: [],
+			agents: [agCarbonStale, agNeon, agGptOss, agOrch],
+			deleted_agents: [],
+			departments: [],
+			whiteboards: [],
+			board_grants: [],
+			tickets: [],
+			edge_latest_transfer_at: {},
+		};
+
+		const editCalls: IAdeUiEditAgentInput[] = [];
+		const createCalls: IAdeUiCreateAgentInput[] = [];
+
+		const antigravityEffortsByModel: Readonly<Record<string, readonly string[]>> = {
+			'gemini-4-neon': ['low', 'medium', 'high', 'xhigh'],
+			'gemini-4-carbon': ['low', 'medium', 'high'],
+			'gpt-oss-120b': ['medium'],
+			'gemini-pro-orchestrator': [],
+		};
+
+		const fakeControlCenter = {
+			_serviceBrand: undefined,
+			onDidChangeProjectSnapshot: Event.None,
+			onDidTransferTicket: Event.None,
+			onDidEnqueueOutbox: Event.None,
+			onDidCancelOutboxTickets: Event.None,
+			onDidDisposeAgentRuntime: Event.None,
+			probeEngines: async () => ['antigravity', 'claude', 'codex'],
+			probeModels: async (_host: string, engine: string) => {
+				if (engine === 'antigravity') {
+					return {
+						models: ['gemini-4-neon', 'gemini-4-carbon', 'gpt-oss-120b', 'gemini-pro-orchestrator'],
+						efforts: ['low', 'medium', 'high', 'xhigh'],
+						effortsByModel: antigravityEffortsByModel,
+					};
+				}
+				return {
+					models: ['claude-opus-4-6', 'claude-haiku-4-5'],
+					efforts: ['low', 'medium', 'high', 'max'],
+					effortsByModel: {
+						'claude-opus-4-6': ['low', 'medium', 'high', 'max'],
+						'claude-haiku-4-5': ['low', 'medium', 'high'],
+					},
+				};
+			},
+		} as unknown as IAdeControlCenterService;
+
+		const storage = store.add(new InMemoryStorageService());
+		const hostCatalog = store.add(new AdeMissionHostCatalog(storage, undefined, undefined, undefined, fakeControlCenter));
+		const popovers = store.add(new AdeMissionPopovers(bodyEl, hostCatalog, {
+			getProjectSnapshot: () => snap,
+			onCreateAgent: async input => {
+				createCalls.push(input);
+				return snap.agents[0];
+			},
+			onEditAgent: async input => {
+				editCalls.push(input);
+				snap = {
+					...snap,
+					agents: snap.agents.map(ag => ag.agent_id !== input.agentId ? ag : {
+						...ag,
+						...(input.host !== undefined ? { host: input.host } : {}),
+						...(input.engine !== undefined ? { engine: input.engine } : {}),
+						...(input.model !== undefined ? { model: input.model } : {}),
+						...(input.effort !== undefined ? { effort: input.effort } : {}),
+					}),
+				};
+				return snap.agents.find(a => a.agent_id === input.agentId);
+			},
+		}));
+
+		const renderer = store.add(new AdeMissionCanvasRenderer(worldEl, emptyHintEl, hostCatalog, {
+			onHoverNode: () => { },
+			onOpenModelPopover: (nodeId, agent, eng, anchorEl, opts) => popovers.openModelPopover(nodeId, agent, eng, anchorEl, opts),
+			onOpenEffortPopover: (nodeId, agent, eng, anchorEl, opts) => popovers.openEffortPopover(nodeId, agent, eng, anchorEl, opts),
+			onOpenEnginePopover: (nodeId, agent, eng, anchorEl, opts) => popovers.openEnginePopover(nodeId, agent, eng, anchorEl, opts),
+			onOpenHostPopover: (nodeId, agent, rawHost, anchorEl, opts) => popovers.openHostPopover(nodeId, agent, rawHost, anchorEl, opts),
+			onOpenStaffEditPopover: (node, anchorEl) => {
+				const ag = snap.agents.find(a => a.agent_id === node.id);
+				if (ag) {
+					popovers.openEditAgentPopover(snap, ag, anchorEl);
+				}
+			},
+			onOpenAgentSession: () => { },
+			onStartNodeDrag: () => { },
+			onDragNodeMove: () => { },
+			onEndNodeDrag: () => { },
+			getNodePosition: () => undefined,
+			getZoom: () => 1,
+		}));
+
+		const syncCanvas = () => {
+			const graph = buildProjectOrchestrationGraph(snap);
+			const positions = computeOrchestrationLayoutPositions(graph.nodes, graph.edges, graph.departments, { mode: 'td', direction: 'TD' });
+			renderer.syncGraph({
+				direction: 'TD',
+				layoutMode: 'td',
+				nodes: graph.nodes,
+				edges: graph.edges,
+				departments: graph.departments,
+				positions,
+				agentNodesById: new Map(snap.agents.map(a => [a.agent_id, a])),
+				whiteboardsById: new Map(),
+				tickets: [],
+			});
+		};
+
+		// Warm probe cache & render cards
+		const probedAg = await hostCatalog.probeControlCenterModels('local', 'antigravity');
+		assert.deepStrictEqual(probedAg.effortsByModel?.['gemini-4-carbon'], ['low', 'medium', 'high']);
+		assert.deepStrictEqual(hostCatalog.getSupportedEffortsForModel('local', 'antigravity', 'gemini-4-carbon'), ['low', 'medium', 'high']);
+		assert.deepStrictEqual(hostCatalog.getSupportedEffortsForModel('local', 'antigravity', 'gemini-4-neon'), ['low', 'medium', 'high', 'xhigh']);
+		assert.deepStrictEqual(hostCatalog.getSupportedEffortsForModel('local', 'antigravity', 'gpt-oss-120b'), ['medium']);
+		assert.deepStrictEqual(hostCatalog.getSupportedEffortsForModel('local', 'antigravity', 'gemini-pro-orchestrator'), []);
+		syncCanvas();
+
+		// (a) Card pill display: legacy stale gemini-4-carbon + xhigh MUST display clamped 'high', NEVER 'xhigh';
+		//     gemini-pro-orchestrator (0 configurable efforts) MUST display muted 'auto'.
+		const carbonCard = renderer.getCardElement('agent_carbon')!;
+		const carbonEffortPill = carbonCard.querySelector<HTMLButtonElement>('button.ade-mission-thinking-tag')!;
+		assert.strictEqual(carbonEffortPill.getAttribute('data-node-thinking'), 'high', 'Stale xhigh on gemini-4-carbon must render as clamped high');
+		assert.strictEqual(carbonEffortPill.textContent?.trim(), 'high', 'Card must NEVER falsely present xhigh as active on gemini-4-carbon');
+		assert.strictEqual(carbonEffortPill.getAttribute('data-effort-clamped-from'), 'xhigh');
+		assert.ok(carbonEffortPill.title.includes('xhigh'), 'Clamped tooltip must note downgrade from unsupported xhigh');
+
+		const orchCard = renderer.getCardElement('agent_orch')!;
+		const orchEffortPill = orchCard.querySelector<HTMLButtonElement>('button.ade-mission-thinking-tag')!;
+		assert.strictEqual(orchEffortPill.getAttribute('data-node-thinking'), 'auto');
+		assert.strictEqual(orchEffortPill.getAttribute('data-effort-fixed'), 'true');
+		assert.strictEqual(orchEffortPill.textContent?.trim(), 'auto');
+
+		// (b) Effort popover for gemini-4-carbon: ONLY low/medium/high (ZERO xhigh!)
+		const getEffortOptionValues = () => Array.from(popovers.popoverEl.querySelectorAll<HTMLButtonElement>('[data-ade-effort-option]'))
+			.map(el => el.getAttribute('data-ade-effort-option'));
+
+		carbonEffortPill.click();
+		await new Promise(r => setTimeout(r, 0));
+		assert.deepStrictEqual(getEffortOptionValues(), ['low', 'medium', 'high'], 'gemini-4-carbon Effort popover must list ONLY low/medium/high and ZERO xhigh');
+		assert.strictEqual(popovers.popoverEl.querySelector('[data-ade-effort-option="xhigh"]'), null);
+		// Clicking clamped active 'high' on stale xhigh record must persist effort: 'high' to repair DB
+		popovers.popoverEl.querySelector<HTMLButtonElement>('[data-ade-effort-option="high"]')!.click();
+		await new Promise(r => setTimeout(r, 0));
+		assert.strictEqual(editCalls.length, 1);
+		assert.strictEqual(editCalls[0].agentId, 'agent_carbon');
+		assert.strictEqual(editCalls[0].effort, 'high');
+
+		// (c) Effort popover for gemini-4-neon: DOES list low/medium/high/xhigh
+		const neonCard = renderer.getCardElement('agent_neon')!;
+		const neonEffortPill = neonCard.querySelector<HTMLButtonElement>('button.ade-mission-thinking-tag')!;
+		neonEffortPill.click();
+		await new Promise(r => setTimeout(r, 0));
+		assert.deepStrictEqual(getEffortOptionValues(), ['low', 'medium', 'high', 'xhigh'], 'gemini-4-neon Effort popover must list low/medium/high/xhigh');
+		popovers.close();
+
+		// (d) Effort popover for gpt-oss-120b: ONLY medium
+		const gptOssCard = renderer.getCardElement('agent_gpt_oss')!;
+		const gptOssEffortPill = gptOssCard.querySelector<HTMLButtonElement>('button.ade-mission-thinking-tag')!;
+		gptOssEffortPill.click();
+		await new Promise(r => setTimeout(r, 0));
+		assert.deepStrictEqual(getEffortOptionValues(), ['medium'], 'gpt-oss-120b Effort popover must list ONLY medium');
+		popovers.close();
+
+		// (e) Effort popover for gemini-pro-orchestrator: read-only fixed-profile hint, ZERO options
+		orchEffortPill.click();
+		await new Promise(r => setTimeout(r, 0));
+		assert.deepStrictEqual(getEffortOptionValues(), [], 'gemini-pro-orchestrator must render ZERO selectable effort options');
+		const fixedHint = popovers.popoverEl.querySelector<HTMLElement>('[data-ade-effort-fixed-hint="true"]');
+		assert.ok(fixedHint && fixedHint.textContent?.includes('固定推理档位'), 'Fixed-profile model must show clear read-only hint');
+		popovers.close();
+
+		// (f) Switching gemini-4-neon (xhigh) -> gemini-4-carbon in Model popover auto-submits effort: 'high'
+		const neonModelPill = neonCard.querySelector<HTMLButtonElement>('button.ade-mission-model-pill')!;
+		neonModelPill.click();
+		await new Promise(r => setTimeout(r, 0));
+		const carbonModelBtn = popovers.popoverEl.querySelector<HTMLButtonElement>('[data-ade-model-option="gemini-4-carbon"]')!;
+		assert.ok(carbonModelBtn, 'gemini-4-carbon must appear in Model popover');
+		carbonModelBtn.click();
+		await new Promise(r => setTimeout(r, 0));
+		assert.strictEqual(editCalls.length, 2);
+		assert.strictEqual(editCalls[1].agentId, 'agent_neon');
+		assert.strictEqual(editCalls[1].model, 'gemini-4-carbon');
+		assert.strictEqual(editCalls[1].effort, 'high', 'Switching gemini-4-neon (xhigh) -> gemini-4-carbon MUST auto-clamp and submit effort: high');
+
+		// (g) Edit Agent popover: legacy stale record + dynamic re-filtering on Model switch
+		const staleEditAnchor = append(bodyEl, $('div'));
+		const staleCarbonSnapshotAgent = makeStaffAgent({
+			agent_id: 'agent_carbon_legacy_edit',
+			name: 'Stale Carbon Edit',
+			level: 2,
+			parent_id: 'agent_carbon',
+			host: 'local',
+			engine: 'antigravity',
+			model: 'gemini-4-carbon',
+			effort: 'xhigh',
+		});
+		snap = { ...snap, agents: [...snap.agents, staleCarbonSnapshotAgent] };
+		popovers.openEditAgentPopover(snap, staleCarbonSnapshotAgent, staleEditAnchor);
+		await new Promise(r => setTimeout(r, 10));
+
+		const getEditEfforts = () => Array.from(popovers.popoverEl.querySelectorAll<HTMLButtonElement>('[data-ade-edit-effort]'))
+			.map(el => el.getAttribute('data-ade-edit-effort'));
+		const getActiveEditEffort = () => popovers.popoverEl.querySelector<HTMLButtonElement>('[data-ade-edit-effort].is-active')?.getAttribute('data-ade-edit-effort');
+
+		assert.deepStrictEqual(getEditEfforts(), ['low', 'medium', 'high'], 'Edit form on stale gemini-4-carbon + xhigh must immediately filter out xhigh');
+		assert.strictEqual(getActiveEditEffort(), 'high', 'Edit form must immediately auto-clamp active effort to high');
+
+		// Switch model inside Edit form to gemini-4-neon -> xhigh appears; pick xhigh; switch to gpt-oss-120b -> ONLY medium active!
+		const editModelTrigger = popovers.popoverEl.querySelector<HTMLButtonElement>('[data-ade-edit-model="true"]')!;
+		editModelTrigger.click();
+		bodyEl.querySelector<HTMLButtonElement>('[data-ade-select-portal="true"] [data-ade-select-option="gemini-4-neon"]')!.click();
+		assert.deepStrictEqual(getEditEfforts(), ['low', 'medium', 'high', 'xhigh'], 'Switching Edit form model to gemini-4-neon must expose xhigh');
+		popovers.popoverEl.querySelector<HTMLButtonElement>('[data-ade-edit-effort="xhigh"]')!.click();
+		assert.strictEqual(getActiveEditEffort(), 'xhigh');
+
+		editModelTrigger.click();
+		bodyEl.querySelector<HTMLButtonElement>('[data-ade-select-portal="true"] [data-ade-select-option="gpt-oss-120b"]')!.click();
+		assert.deepStrictEqual(getEditEfforts(), ['medium'], 'Switching Edit form model to gpt-oss-120b must filter to ONLY medium');
+		assert.strictEqual(getActiveEditEffort(), 'medium', 'Switching Edit form model from xhigh to gpt-oss-120b must auto-clamp to medium');
+
+		popovers.popoverEl.querySelector<HTMLButtonElement>('[data-ade-edit-save="true"]')!.click();
+		await new Promise(r => setTimeout(r, 0));
+		assert.strictEqual(editCalls.length, 3);
+		assert.strictEqual(editCalls[2].model, 'gpt-oss-120b');
+		assert.strictEqual(editCalls[2].effort, 'medium');
+
+		// (h) Create Agent popover: dynamically re-filters Effort pills when Model changes
+		popovers.openCreateAgentPopover({ snapshot: snap, defaultParentId: 'agent_carbon' }, { anchorEl: staleEditAnchor });
+		await new Promise(r => setTimeout(r, 10));
+
+		const getCreateEfforts = () => Array.from(popovers.popoverEl.querySelectorAll<HTMLButtonElement>('[data-ade-create-effort]'))
+			.map(el => el.getAttribute('data-ade-create-effort'));
+		const getActiveCreateEffort = () => popovers.popoverEl.querySelector<HTMLButtonElement>('[data-ade-create-effort].is-active')?.getAttribute('data-ade-create-effort');
+
+		// Select antigravity engine -> defaults to gemini-4-neon (low/medium/high/xhigh)
+		const createEngineTrigger = popovers.popoverEl.querySelector<HTMLButtonElement>('[data-ade-create-engine="true"]')!;
+		createEngineTrigger.click();
+		bodyEl.querySelector<HTMLButtonElement>('[data-ade-select-portal="true"] [data-ade-select-option="antigravity"]')!.click();
+		await new Promise(r => setTimeout(r, 10));
+		assert.deepStrictEqual(getCreateEfforts(), ['low', 'medium', 'high', 'xhigh']);
+
+		// Pick xhigh on gemini-4-neon, then switch model to gemini-4-carbon -> must drop xhigh and clamp to high!
+		popovers.popoverEl.querySelector<HTMLButtonElement>('[data-ade-create-effort="xhigh"]')!.click();
+		assert.strictEqual(getActiveCreateEffort(), 'xhigh');
+
+		const createModelTrigger = popovers.popoverEl.querySelector<HTMLButtonElement>('[data-ade-create-model="true"]')!;
+		createModelTrigger.click();
+		bodyEl.querySelector<HTMLButtonElement>('[data-ade-select-portal="true"] [data-ade-select-option="gemini-4-carbon"]')!.click();
+		assert.deepStrictEqual(getCreateEfforts(), ['low', 'medium', 'high'], 'Create form must drop xhigh when model switches to gemini-4-carbon');
+		assert.strictEqual(getActiveCreateEffort(), 'high', 'Create form must auto-clamp xhigh -> high when switching to gemini-4-carbon');
+
+		// Switch to gemini-pro-orchestrator -> fixed-profile hint, zero pills
+		createModelTrigger.click();
+		bodyEl.querySelector<HTMLButtonElement>('[data-ade-select-portal="true"] [data-ade-select-option="gemini-pro-orchestrator"]')!.click();
+		assert.deepStrictEqual(getCreateEfforts(), []);
+		assert.ok(popovers.popoverEl.querySelector('[data-ade-effort-fixed-hint="true"]'));
+
+		// Switch back to gemini-4-carbon and submit -> clamped valid effort sent
+		createModelTrigger.click();
+		bodyEl.querySelector<HTMLButtonElement>('[data-ade-select-portal="true"] [data-ade-select-option="gemini-4-carbon"]')!.click();
+		const createNameInput = popovers.popoverEl.querySelector<HTMLInputElement>('[data-ade-create-name="true"]')!;
+		createNameInput.value = 'Carbon Worker';
+		popovers.popoverEl.querySelector<HTMLButtonElement>('[data-ade-create-submit="true"]')!.click();
+		await new Promise(r => setTimeout(r, 0));
+		assert.strictEqual(createCalls.length, 1);
+		assert.strictEqual(createCalls[0].model, 'gemini-4-carbon');
+		assert.ok(['low', 'medium', 'high'].includes(createCalls[0].effort), `Expected valid carbon effort, got ${createCalls[0].effort}`);
+	});
+
+	test('8. Direct in-card chat composer, IME guard, live working aura, real-time output feed & stop control without opening separate session tab', async () => {
+		const {
+			renderer,
+			inlineSendCalls,
+			inlineCancelCalls,
+			inlineFocusStates,
+			openSessionCalls,
+			getDragStartCount,
+		} = mountInteractiveCanvas();
+
+		const cardEl = renderer.getCardElement('agent_l2')!;
+		const nodeEl = cardEl.closest<HTMLElement>('.ade-mission-node.kind-staff')!;
+		const inlineInput = cardEl.querySelector<HTMLInputElement>('input.ade-card-inline-input')!;
+		const sendBtn = cardEl.querySelector<HTMLButtonElement>('button.ade-card-inline-send')!;
+		const stopBtn = cardEl.querySelector<HTMLButtonElement>('button.ade-card-inline-stop')!;
+		const liveOutput = cardEl.querySelector<HTMLElement>('.ade-card-live-output')!;
+		const statusStrip = cardEl.querySelector<HTMLElement>('.ade-mission-node-status-strip')!;
+
+		assert.strictEqual(stopBtn.hidden, true, 'Stop button must be hidden while agent is idle');
+		assert.strictEqual(nodeEl.classList.contains('is-working'), false, 'Idle card must not carry .is-working');
+
+		// Clicking & double-clicking inline input must NEVER drag card or open full session tab
+		const inputCenter = centerOf(inlineInput);
+		dispatchRealDoubleClickSequenceAt(inputCenter.cx, inputCenter.cy);
+		inlineInput.focus();
+		inlineInput.dispatchEvent(new mainWindow.FocusEvent('focus'));
+		assert.strictEqual(openSessionCalls.length, 0, 'Double-clicking inline chat input must NEVER open full session tab');
+		assert.strictEqual(getDragStartCount(), 0, 'Interacting with inline chat input must NEVER start card drag');
+		assert.strictEqual(inlineFocusStates[inlineFocusStates.length - 1], true, 'Focusing inline input must notify canvas input focus context');
+
+		// IME composition Enter MUST NOT submit prematurely
+		inlineInput.value = '帮我检查一下路由';
+		inlineInput.dispatchEvent(new mainWindow.Event('input', { bubbles: true }));
+		assert.strictEqual(sendBtn.classList.contains('has-draft'), true);
+		inlineInput.dispatchEvent(new mainWindow.KeyboardEvent('keydown', {
+			key: 'Enter',
+			isComposing: true,
+			bubbles: true,
+			cancelable: true,
+		}));
+		assert.strictEqual(inlineSendCalls.length, 0, 'IME composing Enter must NOT submit inline prompt');
+		assert.strictEqual(inlineInput.value, '帮我检查一下路由');
+
+		// Real Enter submits inline prompt cleanly, clears input, and lights up working state immediately
+		inlineInput.dispatchEvent(new mainWindow.KeyboardEvent('keydown', {
+			key: 'Enter',
+			isComposing: false,
+			bubbles: true,
+			cancelable: true,
+		}));
+		assert.strictEqual(inlineSendCalls.length, 1);
+		assert.deepStrictEqual(inlineSendCalls[0], { agentId: 'agent_l2', prompt: '帮我检查一下路由' });
+		assert.strictEqual(inlineInput.value, '', 'Input must clear immediately after submitting');
+		assert.strictEqual(nodeEl.classList.contains('is-working'), true, 'Submitting prompt must immediately mark card .is-working');
+		assert.strictEqual(nodeEl.getAttribute('data-node-working'), 'true');
+		assert.strictEqual(stopBtn.hidden, false, 'Stop button must become visible while working');
+		assert.ok(liveOutput.textContent?.includes('帮我检查一下路由'), 'Live output feed must show submitted prompt immediately');
+
+		// User starts typing a follow-up draft while live streaming tokens arrive -> draft MUST be preserved across patches!
+		inlineInput.value = '顺便跑下单测';
+		renderer.patchStaffContextUsage(
+			new Map([
+				['agent_l2', buildContextUsageSnapshot({
+					usedTokens: 42_000,
+					model: 'anthropic/claude-sonnet-4-5',
+					engine: 'claude',
+					isStreaming: true,
+					livePreview: {
+						isWorking: true,
+						activeToolLabel: 'Running edit_file',
+						previewText: 'Updating edge router obstacle clearance for 276px cards...',
+						lastUserPrompt: '帮我检查一下路由',
+						turnCount: 1,
+						lastRole: 'assistant',
+					},
+				})],
+			]),
+			new Map([['agent_l2', 'working']]),
+		);
+
+		assert.strictEqual(inlineInput.value, '顺便跑下单测', 'Live streaming patches must NEVER wipe user draft text');
+		assert.strictEqual(statusStrip.classList.contains('is-working'), true);
+		assert.ok(statusStrip.textContent?.includes('Running edit_file'), 'Status strip must surface active tool label while working');
+		assert.strictEqual(liveOutput.textContent, 'Updating edge router obstacle clearance for 276px cards...');
+		assert.strictEqual(liveOutput.classList.contains('is-live'), true);
+
+		// Clicking Stop invokes onCancelInlinePrompt without opening session or dragging card
+		const stopCenter = centerOf(stopBtn);
+		dispatchRealClickSequenceAt(stopCenter.cx, stopCenter.cy);
+		assert.deepStrictEqual(inlineCancelCalls, ['agent_l2']);
+		assert.strictEqual(openSessionCalls.length, 0);
+		assert.strictEqual(getDragStartCount(), 0);
+
+		// When turn completes, card returns cleanly to idle while keeping latest assistant reply visible in feed
+		renderer.patchStaffContextUsage(
+			new Map([
+				['agent_l2', buildContextUsageSnapshot({
+					usedTokens: 44_000,
+					model: 'anthropic/claude-sonnet-4-5',
+					engine: 'claude',
+					isStreaming: false,
+					livePreview: {
+						isWorking: false,
+						previewText: 'All routing checks passed with zero collisions.',
+						lastUserPrompt: '帮我检查一下路由',
+						turnCount: 1,
+						lastRole: 'assistant',
+					},
+				})],
+			]),
+			new Map([['agent_l2', 'idle']]),
+		);
+		assert.strictEqual(nodeEl.classList.contains('is-working'), false, 'Completed card must clear .is-working');
+		assert.strictEqual(stopBtn.hidden, true, 'Stop button must hide again once idle');
+		assert.strictEqual(liveOutput.textContent, 'All routing checks passed with zero collisions.');
+
+		// Escape blurs input & resets focus context
+		inlineInput.dispatchEvent(new mainWindow.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+		inlineInput.blur();
+		inlineInput.dispatchEvent(new mainWindow.FocusEvent('blur'));
+		assert.strictEqual(inlineFocusStates[inlineFocusStates.length - 1], false);
+
+		// Double-clicking the live output area STILL opens the full session tab seamlessly
+		const liveOutputCenter = centerOf(liveOutput);
+		dispatchRealDoubleClickSequenceAt(liveOutputCenter.cx, liveOutputCenter.cy);
+		assert.strictEqual(openSessionCalls.length, 1, 'Double-clicking card live output area must open full agent session');
+		assert.strictEqual(openSessionCalls[0].agentId, 'agent_l2');
 	});
 });

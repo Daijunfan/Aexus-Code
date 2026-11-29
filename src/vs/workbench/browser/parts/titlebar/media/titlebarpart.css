@@ -166,6 +166,163 @@
 	background: var(--aexus-surface-2, color-mix(in srgb, var(--vscode-titleBar-activeForeground) 12%, transparent));
 	border-color: var(--aexus-hairline-strong, transparent);
 	box-shadow: var(--aexus-shadow-1, 0 1px 2px rgb(0 0 0 / 0.24)), var(--aexus-highlight-top, inset 0 1px 0 rgb(255 255 255 / 0.08));
+	transition: transform 160ms cubic-bezier(0.2, 0.9, 0.2, 1), background-color 160ms ease, border-color 160ms ease;
+	will-change: transform;
+}
+
+.monaco-workbench .part.titlebar .workbench-mode-switch.segmented {
+	position: relative;
+}
+
+.monaco-workbench .part.titlebar .workbench-mode-switch.segmented > .aexus-mode-pending-dot {
+	position: absolute;
+	top: 3px;
+	right: 4px;
+	width: 6px;
+	height: 6px;
+	border-radius: 50%;
+	background: var(--aexus-mode-ade-accent, #38BDF8);
+	pointer-events: none;
+	animation: aexus-mode-dot-breathe 1.8s ease-in-out infinite;
+}
+
+@keyframes aexus-mode-dot-breathe {
+	0%, 100% { opacity: 0.45; transform: scale(0.9); }
+	50% { opacity: 1; transform: scale(1.15); }
+}
+
+/* 1-click Light <-> Dark Color Theme Toggle Button */
+.monaco-workbench .part.titlebar button.aexus-theme-toggle-btn {
+	appearance: none;
+	-webkit-appearance: none;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 24px;
+	height: 22px;
+	margin-left: 6px;
+	padding: 0;
+	border-radius: var(--aexus-radius-pill, 999px);
+	border: 1px solid color-mix(in srgb, var(--vscode-titleBar-activeForeground) 14%, transparent);
+	background: color-mix(in srgb, var(--vscode-titleBar-activeForeground) 5%, transparent);
+	color: var(--vscode-titleBar-activeForeground);
+	cursor: pointer;
+	flex-shrink: 0;
+	z-index: var(--aexus-z-titlebar-overlay, 2500);
+	-webkit-app-region: no-drag;
+	transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, transform 120ms ease;
+}
+
+.monaco-workbench .part.titlebar button.aexus-theme-toggle-btn[data-theme-mode="dark"] {
+	color: #fcd34d;
+	border-color: rgba(251, 191, 36, 0.30);
+	background: rgba(251, 191, 36, 0.10);
+}
+
+.monaco-workbench .part.titlebar button.aexus-theme-toggle-btn[data-theme-mode="dark"]:hover {
+	color: #fde68a;
+	border-color: rgba(251, 191, 36, 0.54);
+	background: rgba(251, 191, 36, 0.18);
+}
+
+.monaco-workbench .part.titlebar button.aexus-theme-toggle-btn[data-theme-mode="light"] {
+	color: #4338ca;
+	border-color: rgba(79, 70, 229, 0.28);
+	background: rgba(79, 70, 229, 0.08);
+}
+
+.monaco-workbench .part.titlebar button.aexus-theme-toggle-btn[data-theme-mode="light"]:hover {
+	color: #3730a3;
+	border-color: rgba(79, 70, 229, 0.48);
+	background: rgba(79, 70, 229, 0.15);
+}
+
+.monaco-workbench .part.titlebar button.aexus-theme-toggle-btn:active {
+	transform: scale(0.94);
+}
+
+.monaco-workbench .part.titlebar button.aexus-theme-toggle-btn > svg {
+	width: 13px;
+	height: 13px;
+	display: block;
+	pointer-events: none;
+}
+
+.monaco-workbench.hc-black .part.titlebar button.aexus-theme-toggle-btn,
+.monaco-workbench.hc-light .part.titlebar button.aexus-theme-toggle-btn {
+	background: transparent;
+	border-color: var(--vscode-contrastBorder);
+	color: var(--vscode-titleBar-activeForeground);
+}
+
+/* 1-click Cloud Hosts Studio Button (IDE & ADE modes) */
+.monaco-workbench .part.titlebar button.aexus-cloud-hosts-btn {
+	appearance: none;
+	-webkit-appearance: none;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 26px;
+	height: 22px;
+	margin-left: 6px;
+	padding: 0;
+	border-radius: var(--aexus-radius-pill, 999px);
+	border: 1px solid color-mix(in srgb, var(--vscode-titleBar-activeForeground) 14%, transparent);
+	background: color-mix(in srgb, var(--vscode-titleBar-activeForeground) 5%, transparent);
+	color: var(--vscode-titleBar-activeForeground);
+	cursor: pointer;
+	flex-shrink: 0;
+	z-index: var(--aexus-z-titlebar-overlay, 2500);
+	-webkit-app-region: no-drag;
+	transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, transform 120ms ease;
+}
+
+.monaco-workbench .part.titlebar button.aexus-cloud-hosts-btn[data-theme-mode="dark"] {
+	color: #7dd3fc;
+	border-color: rgba(56, 189, 248, 0.30);
+	background: rgba(56, 189, 248, 0.10);
+}
+
+.monaco-workbench .part.titlebar button.aexus-cloud-hosts-btn[data-theme-mode="dark"]:hover {
+	color: #bae6fd;
+	border-color: rgba(56, 189, 248, 0.56);
+	background: rgba(56, 189, 248, 0.20);
+}
+
+.monaco-workbench .part.titlebar button.aexus-cloud-hosts-btn[data-theme-mode="light"] {
+	color: #0284c7;
+	border-color: rgba(2, 132, 199, 0.28);
+	background: rgba(2, 132, 199, 0.08);
+}
+
+.monaco-workbench .part.titlebar button.aexus-cloud-hosts-btn[data-theme-mode="light"]:hover {
+	color: #0369a1;
+	border-color: rgba(2, 132, 199, 0.50);
+	background: rgba(2, 132, 199, 0.16);
+}
+
+.monaco-workbench .part.titlebar button.aexus-cloud-hosts-btn:active {
+	transform: scale(0.94);
+}
+
+.monaco-workbench .part.titlebar button.aexus-cloud-hosts-btn:focus-visible,
+.monaco-workbench .part.titlebar button.aexus-theme-toggle-btn:focus-visible {
+	outline: 1px solid var(--vscode-focusBorder);
+	outline-offset: 1px;
+}
+
+.monaco-workbench .part.titlebar button.aexus-cloud-hosts-btn > svg {
+	width: 15px;
+	height: 15px;
+	display: block;
+	pointer-events: none;
+}
+
+.monaco-workbench.hc-black .part.titlebar button.aexus-cloud-hosts-btn,
+.monaco-workbench.hc-light .part.titlebar button.aexus-cloud-hosts-btn {
+	background: transparent;
+	border-color: var(--vscode-contrastBorder);
+	color: var(--vscode-titleBar-activeForeground);
 }
 
 .monaco-workbench .part.titlebar .workbench-mode-switch.segmented[data-mode="ade"] > .monaco-radio-selection {
@@ -188,6 +345,70 @@
 .monaco-workbench .part.titlebar.inactive .workbench-mode-switch.segmented > .monaco-radio-selection {
 	background: color-mix(in srgb, var(--aexus-surface-2, transparent) 55%, transparent);
 	box-shadow: none;
+}
+
+.monaco-workbench.vs .part.titlebar .workbench-mode-switch.segmented {
+	background: rgb(15 23 42 / 0.055);
+	border-color: rgb(15 23 42 / 0.10);
+}
+
+.monaco-workbench.vs .part.titlebar .workbench-mode-switch.segmented > .monaco-button {
+	color: #475569;
+	font-weight: 600;
+}
+
+.monaco-workbench.vs .part.titlebar .workbench-mode-switch.segmented > .monaco-button:hover:not(.active) {
+	color: #0F172A;
+}
+
+.monaco-workbench.vs .part.titlebar .workbench-mode-switch.segmented > .monaco-button.active,
+.monaco-workbench.vs .part.titlebar .workbench-mode-switch.segmented > .monaco-button.active:hover {
+	color: #0F172A;
+}
+
+.monaco-workbench.vs .part.titlebar .workbench-mode-switch.segmented[data-mode="ade"] > .monaco-button.active,
+.monaco-workbench.vs .part.titlebar .workbench-mode-switch.segmented[data-mode="ade"] > .monaco-button.active:hover {
+	color: #0369A1;
+}
+
+.monaco-workbench.hc-light .part.titlebar .workbench-mode-switch.segmented {
+	background: #F1F5F9;
+	border-color: var(--vscode-contrastBorder, #0F172A);
+}
+
+.monaco-workbench.hc-light .part.titlebar .workbench-mode-switch.segmented > .monaco-button {
+	color: #1E293B;
+	font-weight: 600;
+	opacity: 1;
+}
+
+.monaco-workbench.hc-light .part.titlebar .workbench-mode-switch.segmented > .monaco-button:hover:not(.active),
+.monaco-workbench.hc-light .part.titlebar .workbench-mode-switch.segmented > .monaco-button.active,
+.monaco-workbench.hc-light .part.titlebar .workbench-mode-switch.segmented > .monaco-button.active:hover {
+	color: #0F172A;
+}
+
+.monaco-workbench.hc-light .part.titlebar .workbench-mode-switch.segmented[data-mode="ade"] > .monaco-button.active,
+.monaco-workbench.hc-light .part.titlebar .workbench-mode-switch.segmented[data-mode="ade"] > .monaco-button.active:hover {
+	color: #0C4A6E;
+}
+
+.monaco-workbench.hc-light .part.titlebar .workbench-mode-switch.segmented > .monaco-radio-selection {
+	background: #FFFFFF;
+	border-color: var(--vscode-contrastActiveBorder, #0C4A6E);
+	box-shadow: none;
+}
+
+.monaco-workbench.vs .part.titlebar .workbench-mode-switch.segmented > .monaco-radio-selection {
+	background: #FFFFFF;
+	border-color: rgb(15 23 42 / 0.11);
+	box-shadow: 0 1px 2px rgb(15 23 42 / 0.08), 0 2px 4px rgb(15 23 42 / 0.04);
+}
+
+.monaco-workbench.vs .part.titlebar .workbench-mode-switch.segmented[data-mode="ade"] > .monaco-radio-selection {
+	background: #FFFFFF;
+	border-color: rgb(2 132 199 / 0.30);
+	box-shadow: 0 1px 3px rgb(2 132 199 / 0.12), 0 1px 2px rgb(15 23 42 / 0.05);
 }
 
 .monaco-workbench .part.titlebar.inactive .workbench-mode-switch.segmented[data-mode="ade"] > .monaco-radio-selection::after {
@@ -221,6 +442,15 @@
 	text-overflow: ellipsis;
 	margin-left: auto;
 	margin-right: auto;
+}
+
+.monaco-workbench .part.titlebar > .titlebar-container > .titlebar-center > .window-title:empty {
+	display: none;
+}
+
+/* Hide stock VS Code Chat / Copilot titlebar dropdown controls */
+.monaco-workbench .part.titlebar .chat-controls {
+	display: none !important;
 }
 
 .monaco-workbench.web .part.titlebar > .titlebar-container > .titlebar-center > .window-title,

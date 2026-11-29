@@ -1448,6 +1448,7 @@ have to be updated for changes to the rules above, or to support more deeply nes
 .interactive-session .chat-secondary-toolbar .chat-context-usage-container {
 	display: flex;
 	align-items: center;
+	gap: 4px;
 	flex-shrink: 0;
 	margin-left: auto;
 	order: 1;

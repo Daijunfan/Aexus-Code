@@ -5,6 +5,11 @@
 
 import './media/sidebarpart.css';
 import './sidebarActions.js';
+import { $, addDisposableListener, EventType, prepend } from '../../../../base/browser/dom.js';
+import { Codicon } from '../../../../base/common/codicons.js';
+import { ThemeIcon } from '../../../../base/common/themables.js';
+import { ICommandService } from '../../../../platform/commands/common/commands.js';
+import { localize, localize2 } from '../../../../nls.js';
 import { ActivityBarPosition, IWorkbenchLayoutService, LayoutSettings, Parts, Position as SideBarPosition } from '../../../services/layout/browser/layoutService.js';
 import { SidebarFocusContext, ActiveViewletContext } from '../../../common/contextkeys.js';
 import { IStorageService, StorageScope, StorageTarget } from '../../../../platform/storage/common/storage.js';
@@ -32,8 +37,8 @@ import { IConfigurationService } from '../../../../platform/configuration/common
 import { Action2, IMenuService, MenuId, registerAction2 } from '../../../../platform/actions/common/actions.js';
 import { Separator } from '../../../../base/common/actions.js';
 import { ToggleActivityBarVisibilityActionId } from '../../actions/layoutActions.js';
-import { localize2 } from '../../../../nls.js';
 import { IHoverService } from '../../../../platform/hover/browser/hover.js';
+import { ICompositeTitleLabel } from '../compositePart.js';
 import { VisibleViewContainersTracker } from '../visibleViewContainersTracker.js';
 import { Extensions } from '../../panecomposite.js';
 
@@ -201,6 +206,45 @@ export class SidebarPart extends AbstractPaneCompositePart {
 
 	protected override getTitleAreaDropDownAnchorAlignment(): AnchorAlignment {
 		return this.layoutService.getSideBarPosition() === SideBarPosition.LEFT ? AnchorAlignment.LEFT : AnchorAlignment.RIGHT;
+	}
+
+	protected override createTitleLabel(parent: HTMLElement): ICompositeTitleLabel {
+		const titleLabel = super.createTitleLabel(parent);
+		const titleLabelContainer = this.titleLabelElement?.parentElement;
+		if (titleLabelContainer) {
+			const focusHomeBtn = prepend(titleLabelContainer, $('button.sidebar-focus-home-btn', {
+				type: 'button',
+				'data-aexus-focus-home': 'true',
+				title: localize('sidebarFocusHomeTooltip', "Return to All Projects"),
+				'aria-label': localize('sidebarFocusHomeAria', "Return to All Projects"),
+			})) as HTMLButtonElement;
+			const homeIcon = $('span', { 'aria-hidden': 'true' });
+			homeIcon.classList.add(...ThemeIcon.asClassNameArray(Codicon.home));
+			focusHomeBtn.appendChild(homeIcon);
+
+			const focusKeySet = new Set(['projectFocused']);
+			const syncFocusHomeVisibility = () => {
+				const isFocused = Boolean(this.contextKeyService.getContextKeyValue<boolean>('projectFocused'));
+				focusHomeBtn.hidden = !isFocused;
+				titleLabelContainer.classList.toggle('has-focus-home-btn', isFocused);
+			};
+			syncFocusHomeVisibility();
+
+			this._register(this.contextKeyService.onDidChangeContext(e => {
+				if (e.affectsSome(focusKeySet)) {
+					syncFocusHomeVisibility();
+				}
+			}));
+			this._register(addDisposableListener(focusHomeBtn, EventType.CLICK, e => {
+				e.preventDefault();
+				e.stopPropagation();
+				const commandService = this.instantiationService.invokeFunction(accessor => {
+					try { return accessor.get(ICommandService); } catch { return undefined; }
+				});
+				void commandService?.executeCommand('workbench.action.projects.home');
+			}));
+		}
+		return titleLabel;
 	}
 
 	protected override createCompositeBar(): ActivityBarCompositeBar {

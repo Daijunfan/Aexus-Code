@@ -17,6 +17,7 @@ import {
 import {
 	ADE_REGISTERED_ENGINES,
 	AdeBoardPermission,
+	clampEffortForModel,
 	formatLevelLabel,
 	IAdeAgentNode,
 	IAdeDepartment,
@@ -33,9 +34,11 @@ import { adeBi } from '../common/adeLocalization.js';
 import { AdeGlassSelect, buildModelGlassSelectItem, IAdeGlassSelectItem } from './adeGlassSelect.js';
 import {
 	AdeMissionHostCatalog,
+	IControlCenterProbedModels,
 	MISSION_ENGINE_DEFAULT_MODELS,
 	MISSION_ENGINE_FALLBACK_NAMES,
 	MISSION_THINKING_LEVEL_OPTIONS,
+	toPrefixedAdeEngineId,
 } from './adeMissionHostCatalog.js';
 import { normalizeAdeShortEngineId } from '../common/ade.js';
 
@@ -198,6 +201,15 @@ function collectAvailableHostOptions(
 		}
 	}
 	return out;
+}
+
+function renderFixedEffortHint(container: HTMLElement): void {
+	append(container, $('.ade-glass-select-empty.ade-popover-fixed-effort-hint', {
+		'data-ade-effort-fixed-hint': 'true',
+	}, adeBi(
+		localize('adeFormEffortFixedProfileHint', "This model uses a fixed reasoning profile"),
+		'该模型使用固定推理档位',
+	)));
 }
 
 function renderColorSwatchPicker(
@@ -391,7 +403,8 @@ export function renderCreateAgentCascadePopover(
 		items: ADE_REGISTERED_ENGINES.map(eng => ({
 			value: eng,
 			label: `${MISSION_ENGINE_FALLBACK_NAMES[eng] ?? eng} (${eng})`,
-			icon: 'hubot',
+			engineId: eng,
+			resolveIconUri: () => hostCatalog.getEngineIcon(toPrefixedAdeEngineId(eng)),
 		})),
 		value: selectedEngine,
 	}));
@@ -421,6 +434,7 @@ export function renderCreateAgentCascadePopover(
 
 	// Step 4: Effort
 	let selectedEffort = 'medium';
+	let latestProbed: IControlCenterProbedModels | undefined = hostCatalog.getCachedControlCenterModels(selectedHost, selectedEngine);
 	const step4 = append(form, $('.ade-popover-field', { 'data-ade-create-step': 'effort' }));
 	append(step4, $('label.ade-popover-label', {}, adeBi(
 		localize('adeCreateStep4Effort', "4. Thinking Effort"),
@@ -429,24 +443,38 @@ export function renderCreateAgentCascadePopover(
 	const effortRow = append(step4, $('.ade-popover-effort-pills', {
 		'data-ade-create-effort-group': 'true',
 	}));
+	const effortPillsDisposables = popoverDisposables.add(new DisposableStore());
 
-	const renderEffortPills = (efforts: readonly string[]) => {
-		clearNode(effortRow);
-		const list = efforts.length > 0 ? efforts : MISSION_THINKING_LEVEL_OPTIONS;
-		if (!list.includes(selectedEffort)) {
-			selectedEffort = list.includes('medium') ? 'medium' : list[0];
+	const renderEffortPills = (supported: readonly string[]) => {
+		if (effortPillsDisposables.isDisposed) {
+			return;
 		}
-		for (const eff of list) {
+		effortPillsDisposables.clear();
+		clearNode(effortRow);
+		if (supported.length === 0) {
+			selectedEffort = '';
+			renderFixedEffortHint(effortRow);
+			return;
+		}
+		selectedEffort = clampEffortForModel(selectedEffort || 'medium', supported);
+		for (const eff of supported) {
 			const pill = append(effortRow, $('button.ade-popover-effort-pill', {
 				type: 'button',
 				'data-ade-create-effort': eff,
 			}, eff)) as HTMLButtonElement;
 			pill.classList.toggle('is-active', eff === selectedEffort);
-			popoverDisposables.add(addDisposableListener(pill, EventType.CLICK, () => {
+			effortPillsDisposables.add(addDisposableListener(pill, EventType.CLICK, () => {
 				selectedEffort = eff;
-				renderEffortPills(list);
+				renderEffortPills(supported);
 			}));
 		}
+	};
+
+	const syncEffortsForCurrentModel = () => {
+		const shortEng = normalizeAdeShortEngineId(engineSelect.value || selectedEngine);
+		const effectiveModel = customModelInput.value.trim() || modelSelect.value || selectedModel;
+		const supported = hostCatalog.getSupportedEffortsForModel(selectedHost, shortEng, effectiveModel, latestProbed);
+		renderEffortPills(supported);
 	};
 
 	// Step 5: Name & Role Summary
@@ -488,21 +516,22 @@ export function renderCreateAgentCascadePopover(
 	const refreshModelsForEngine = async (targetHost: string, shortEng: string) => {
 		const myGen = ++probeGen;
 		const probed = await hostCatalog.probeControlCenterModels(targetHost, shortEng);
-		if (myGen !== probeGen || popoverDisposables.isDisposed) {
+		if (myGen !== probeGen || popoverDisposables.isDisposed || effortPillsDisposables.isDisposed) {
 			return;
 		}
+		latestProbed = probed;
 		const fallbackModel = MISSION_ENGINE_DEFAULT_MODELS[shortEng] ?? 'claude-sonnet-4-5';
 		const models = probed.models.length > 0 ? probed.models : [fallbackModel];
 		if (!models.includes(selectedModel)) {
 			selectedModel = models[0];
 		}
 		modelSelect.setItems(models.map(m => buildModelGlassSelectItem(m)), selectedModel);
-		renderEffortPills(probed.efforts);
+		syncEffortsForCurrentModel();
 	};
 
 	const refreshEnginesForHost = async (targetHost: string) => {
 		const probedList = await hostCatalog.probeControlCenterEngines(targetHost);
-		if (popoverDisposables.isDisposed) {
+		if (popoverDisposables.isDisposed || effortPillsDisposables.isDisposed) {
 			return;
 		}
 		const discoveredShorts: string[] = [];
@@ -519,26 +548,35 @@ export function renderCreateAgentCascadePopover(
 		engineSelect.setItems(engines.map(eng => ({
 			value: eng,
 			label: `${MISSION_ENGINE_FALLBACK_NAMES[eng] ?? eng} (${eng})`,
-			icon: 'hubot',
+			engineId: eng,
+			resolveIconUri: () => hostCatalog.getEngineIcon(toPrefixedAdeEngineId(eng)),
 		})), selectedEngine);
 		await refreshModelsForEngine(targetHost, selectedEngine);
 	};
 
 	// Seed synchronous defaults immediately so unit tests and fast interactions never wait on async IPC
-	renderEffortPills(MISSION_THINKING_LEVEL_OPTIONS);
+	syncEffortsForCurrentModel();
 	void refreshEnginesForHost(selectedHost);
 
 	popoverDisposables.add(hostSelect.onDidChange(val => {
 		selectedHost = val;
+		latestProbed = hostCatalog.getCachedControlCenterModels(selectedHost, selectedEngine);
 		void refreshEnginesForHost(selectedHost);
 	}));
 	popoverDisposables.add(engineSelect.onDidChange(val => {
 		selectedEngine = normalizeAdeShortEngineId(val);
-		selectedModel = MISSION_ENGINE_DEFAULT_MODELS[selectedEngine] ?? selectedModel;
+		latestProbed = hostCatalog.getCachedControlCenterModels(selectedHost, selectedEngine);
+		selectedModel = latestProbed?.models[0] ?? MISSION_ENGINE_DEFAULT_MODELS[selectedEngine] ?? selectedModel;
+		modelSelect.setItems([buildModelGlassSelectItem(selectedModel)], selectedModel);
+		syncEffortsForCurrentModel();
 		void refreshModelsForEngine(selectedHost, selectedEngine);
 	}));
 	popoverDisposables.add(modelSelect.onDidChange(val => {
 		selectedModel = val;
+		syncEffortsForCurrentModel();
+	}));
+	popoverDisposables.add(addDisposableListener(customModelInput, EventType.INPUT, () => {
+		syncEffortsForCurrentModel();
 	}));
 
 	const footer = append(form, $('.ade-popover-footer'));
@@ -592,6 +630,12 @@ export function renderCreateAgentCascadePopover(
 			}
 		}
 
+		const finalEngine = normalizeAdeShortEngineId(engineSelect.value || selectedEngine);
+		const supportedEfforts = hostCatalog.getSupportedEffortsForModel(selectedHost, finalEngine, finalModel, latestProbed);
+		const finalEffort = supportedEfforts.length > 0
+			? clampEffortForModel(selectedEffort || 'medium', supportedEfforts)
+			: (clampEffortForModel(selectedEffort || 'medium', latestProbed?.efforts ?? MISSION_THINKING_LEVEL_OPTIONS) || 'medium');
+
 		submitBtn.disabled = true;
 		try {
 			await options.onCreateAgent({
@@ -601,9 +645,9 @@ export function renderCreateAgentCascadePopover(
 				name,
 				roleSummary: roleSummary || name,
 				host: selectedHost,
-				engine: normalizeAdeShortEngineId(engineSelect.value || selectedEngine),
+				engine: finalEngine,
 				model: finalModel,
-				effort: selectedEffort || 'medium',
+				effort: finalEffort,
 				canvasX: options.canvasX,
 				canvasY: options.canvasY,
 				colorToken: selectedColor,
@@ -698,7 +742,8 @@ export function renderEditAgentPopover(
 		const out: IAdeGlassSelectItem[] = shorts.map(eng => ({
 			value: eng,
 			label: `${MISSION_ENGINE_FALLBACK_NAMES[eng] ?? eng} (${eng})`,
-			icon: 'hubot',
+			engineId: eng,
+			resolveIconUri: () => hostCatalog.getEngineIcon(toPrefixedAdeEngineId(eng)),
 		}));
 		return out;
 	};
@@ -755,37 +800,61 @@ export function renderEditAgentPopover(
 	})) as HTMLInputElement;
 
 	let selectedEffort = agent.effort || 'medium';
+	let latestProbed: IControlCenterProbedModels | undefined = hostCatalog.getCachedControlCenterModels(initialHost, initialEngine);
 	const effortField = append(form, $('.ade-popover-field'));
 	append(effortField, $('label.ade-popover-label', {}, adeBi(localize('adeEditEffortLabel', "Thinking Effort"), '思考档位 (Effort)')));
-	const effortRow = append(effortField, $('.ade-popover-effort-pills'));
+	const effortRow = append(effortField, $('.ade-popover-effort-pills', {
+		'data-ade-edit-effort-group': 'true',
+	}));
+	const effortPillsDisposables = popoverDisposables.add(new DisposableStore());
 
-	const renderEfforts = (efforts: readonly string[]) => {
-		clearNode(effortRow);
-		const list = efforts.length > 0 ? efforts : MISSION_THINKING_LEVEL_OPTIONS;
-		if (!list.includes(selectedEffort)) {
-			selectedEffort = list.includes('medium') ? 'medium' : list[0];
+	const renderEfforts = (supported: readonly string[]) => {
+		if (effortPillsDisposables.isDisposed) {
+			return;
 		}
-		for (const eff of list) {
+		effortPillsDisposables.clear();
+		clearNode(effortRow);
+		if (supported.length === 0) {
+			selectedEffort = '';
+			renderFixedEffortHint(effortRow);
+			return;
+		}
+		selectedEffort = clampEffortForModel(selectedEffort || 'medium', supported);
+		for (const eff of supported) {
 			const pill = append(effortRow, $('button.ade-popover-effort-pill', {
 				type: 'button',
 				'data-ade-edit-effort': eff,
 			}, eff)) as HTMLButtonElement;
 			pill.classList.toggle('is-active', eff === selectedEffort);
-			popoverDisposables.add(addDisposableListener(pill, EventType.CLICK, () => {
+			effortPillsDisposables.add(addDisposableListener(pill, EventType.CLICK, () => {
 				selectedEffort = eff;
-				renderEfforts(list);
+				renderEfforts(supported);
 			}));
 		}
 	};
-	renderEfforts(MISSION_THINKING_LEVEL_OPTIONS);
+
+	const getEffectiveEditHost = () => (hostSelect.value || initialHost).trim() || 'local';
+	const getEffectiveEditEngine = () => normalizeAdeShortEngineId(engineSelect.value || initialEngine);
+	const getEffectiveEditModel = () => customModelInput.value.trim() || modelSelect.value || agent.model;
+	const syncEffortsForCurrentModel = () => {
+		const supported = hostCatalog.getSupportedEffortsForModel(
+			getEffectiveEditHost(),
+			getEffectiveEditEngine(),
+			getEffectiveEditModel(),
+			latestProbed,
+		);
+		renderEfforts(supported);
+	};
+	syncEffortsForCurrentModel();
 
 	let probeSeq = 0;
 	const loadModels = async (targetHost: string, shortEng: string, preserveCurrentModel: boolean) => {
 		const seq = ++probeSeq;
 		const probed = await hostCatalog.probeControlCenterModels(targetHost || 'local', shortEng);
-		if (seq !== probeSeq || popoverDisposables.isDisposed) {
+		if (seq !== probeSeq || popoverDisposables.isDisposed || effortPillsDisposables.isDisposed) {
 			return;
 		}
+		latestProbed = probed;
 		const list = [...probed.models];
 		if (preserveCurrentModel && agent.model && !list.includes(agent.model)) {
 			list.unshift(agent.model);
@@ -795,12 +864,12 @@ export function renderEditAgentPopover(
 		}
 		const nextVal = preserveCurrentModel && list.includes(agent.model) ? agent.model : list[0];
 		modelSelect.setItems(list.map(m => buildModelGlassSelectItem(m)), nextVal);
-		renderEfforts(probed.efforts);
+		syncEffortsForCurrentModel();
 	};
 
 	const loadEnginesForHost = async (targetHost: string, preserveCurrentModel: boolean) => {
 		const probedList = await hostCatalog.probeControlCenterEngines(targetHost || 'local');
-		if (popoverDisposables.isDisposed) {
+		if (popoverDisposables.isDisposed || effortPillsDisposables.isDisposed) {
 			return;
 		}
 		const discoveredShorts: string[] = [];
@@ -825,11 +894,23 @@ export function renderEditAgentPopover(
 
 	popoverDisposables.add(hostSelect.onDidChange(nextHost => {
 		syncSessionResetNotice();
+		latestProbed = hostCatalog.getCachedControlCenterModels(nextHost || 'local', getEffectiveEditEngine());
 		void loadEnginesForHost(nextHost, false);
 	}));
 	popoverDisposables.add(engineSelect.onDidChange(val => {
 		syncSessionResetNotice();
-		void loadModels(hostSelect.value || initialHost, normalizeAdeShortEngineId(val), false);
+		const nextEng = normalizeAdeShortEngineId(val);
+		latestProbed = hostCatalog.getCachedControlCenterModels(getEffectiveEditHost(), nextEng);
+		const provisionalModel = latestProbed?.models[0] ?? MISSION_ENGINE_DEFAULT_MODELS[nextEng] ?? agent.model;
+		modelSelect.setItems([buildModelGlassSelectItem(provisionalModel)], provisionalModel);
+		syncEffortsForCurrentModel();
+		void loadModels(hostSelect.value || initialHost, nextEng, false);
+	}));
+	popoverDisposables.add(modelSelect.onDidChange(() => {
+		syncEffortsForCurrentModel();
+	}));
+	popoverDisposables.add(addDisposableListener(customModelInput, EventType.INPUT, () => {
+		syncEffortsForCurrentModel();
 	}));
 
 	// Name & Role Summary
@@ -914,6 +995,12 @@ export function renderEditAgentPopover(
 		const hostChanged = nextHost.toLowerCase() !== initialHost.toLowerCase();
 		const engineChanged = nextEngine !== initialEngine;
 		const needsSessionReset = sessionStarted && (hostChanged || engineChanged);
+		const supportedEfforts = hostCatalog.getSupportedEffortsForModel(nextHost, nextEngine, nextModel, latestProbed);
+		const resolvedEffort = supportedEfforts.length > 0
+			? clampEffortForModel(selectedEffort || agent.effort, supportedEfforts)
+			: ((hostChanged || engineChanged)
+				? (clampEffortForModel(agent.effort || 'medium', latestProbed?.efforts ?? MISSION_THINKING_LEVEL_OPTIONS) || undefined)
+				: undefined);
 		const patch: IAdeUiEditAgentInput = {
 			projectId: snapshot.meta.project_id,
 			agentId: agent.agent_id,
@@ -923,7 +1010,7 @@ export function renderEditAgentPopover(
 			...(engineChanged ? { engine: nextEngine } : {}),
 			...(needsSessionReset ? { allowSessionReset: true } : {}),
 			model: nextModel,
-			effort: selectedEffort,
+			...(resolvedEffort ? { effort: resolvedEffort } : {}),
 			colorToken: selectedColor ?? '',
 		};
 		saveBtn.disabled = true;

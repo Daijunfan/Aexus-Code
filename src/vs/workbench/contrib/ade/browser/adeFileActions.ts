@@ -135,6 +135,44 @@ export class AdeFileActions {
 		await refresh(target);
 	}
 
+	async moveResources(sources: readonly URI[], targetFolder: URI, refresh: (resource?: URI) => Promise<void>): Promise<boolean> {
+		if (sources.length === 0 || this.filesConfiguration.isReadonly(targetFolder)) {
+			return false;
+		}
+		const edits: ResourceFileEdit[] = [];
+		const seen = new Set<string>();
+		for (const source of sources) {
+			const sourceKey = this.uriIdentity.extUri.getComparisonKey(source);
+			if (seen.has(sourceKey)) {
+				continue;
+			}
+			seen.add(sourceKey);
+			// Prevent moving a folder into itself or one of its own descendants
+			if (this.uriIdentity.extUri.isEqualOrParent(targetFolder, source)) {
+				continue;
+			}
+			const target = joinPath(targetFolder, basename(source));
+			if (this.uriIdentity.extUri.isEqual(source, target)) {
+				continue;
+			}
+			const canMove = await this.files.canMove(source, target);
+			if (canMove instanceof Error) {
+				this.notifications.error(canMove);
+				continue;
+			}
+			edits.push(new ResourceFileEdit(source, target));
+		}
+		if (edits.length === 0) {
+			return false;
+		}
+		const label = edits.length === 1
+			? localize('moveSingleLabel', "Move {0} to {1}", basename(edits[0].oldResource!), basename(targetFolder))
+			: localize('moveMultipleLabel', "Move {0} items to {1}", edits.length, basename(targetFolder));
+		await this.edits.apply(edits, { label, undoRedoSource: this.undoRedoSource });
+		await refresh(targetFolder);
+		return true;
+	}
+
 	private async delete(resource: URI, isFolder: boolean, refresh: () => Promise<void>): Promise<void> {
 		const dirty = this.workingCopies.getDirty(resource).length > 0;
 		const useTrash = this.files.hasCapability(resource, FileSystemProviderCapabilities.Trash) && this.configuration.getValue<boolean>('files.enableTrash');

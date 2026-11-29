@@ -605,7 +605,8 @@ export class PtyService extends Disposable implements IPtyService {
 		return {
 			isActive: tab.isActive,
 			activePersistentProcessId: tab.activePersistentProcessId,
-			terminals: filtered
+			terminals: filtered,
+			...(tab.gridDimensions ? { gridDimensions: tab.gridDimensions } : {})
 		};
 	}
 
@@ -670,7 +671,13 @@ export class PtyService extends Disposable implements IPtyService {
 			type: persistentProcess.shellLaunchConfig.type,
 			hasChildProcesses: persistentProcess.hasChildProcesses,
 			shellIntegrationNonce: persistentProcess.processLaunchOptions.options.shellIntegration.nonce,
-			tabActions: persistentProcess.shellLaunchConfig.tabActions
+			tabActions: persistentProcess.shellLaunchConfig.tabActions,
+			hostLabel: persistentProcess.shellLaunchConfig.hostLabel,
+			hostOs: persistentProcess.shellLaunchConfig.hostOs,
+			hostDistribution: persistentProcess.shellLaunchConfig.hostDistribution,
+			isRemotePty: persistentProcess.shellLaunchConfig.isRemotePty,
+			executable: persistentProcess.shellLaunchConfig.executable,
+			args: persistentProcess.shellLaunchConfig.args
 		};
 		performance.mark(`code/didBuildProcessDetails/${id}`);
 		return result;

@@ -18,6 +18,7 @@ import {
 import {
 	ADE_REGISTERED_ENGINES,
 	AdeBoardPermission,
+	clampEffortForModel,
 	IAdeAgentNode,
 	IAdeDepartment,
 	IAdeProjectSnapshot,
@@ -47,11 +48,12 @@ import {
 import {
 	AdeMissionHostCatalog,
 	applyMissionEngineIcon,
+	IControlCenterProbedModels,
 	MISSION_ENGINE_DEFAULT_MODELS,
 	MISSION_ENGINE_FALLBACK_NAMES,
-	MISSION_THINKING_LEVEL_OPTIONS,
 	toPrefixedAdeEngineId,
 } from './adeMissionHostCatalog.js';
+import { renderAdeUiGlyph } from './adeUiGlyphs.js';
 
 export interface ICanvasContextMenuItem {
 	readonly id: string;
@@ -222,6 +224,8 @@ export class AdeMissionPopovers extends Disposable implements IMissionDetailPopo
 
 	private activeKind: 'none' | 'context-menu' | 'form' = 'none';
 	private popGen = 0;
+	private lastAnchorEl: HTMLElement | undefined;
+	private activeScrollListEl: HTMLElement | undefined;
 
 	constructor(
 		private readonly bodyEl: HTMLElement,
@@ -285,6 +289,9 @@ export class AdeMissionPopovers extends Disposable implements IMissionDetailPopo
 		this.popGen++;
 		this.popoverDisposables.clear();
 		this.activeKind = 'none';
+		this.lastAnchorEl = undefined;
+		this.activeScrollListEl = undefined;
+		this.popoverEl.style.maxHeight = '';
 		this.popoverEl.classList.remove(
 			'is-model-popover',
 			'is-effort-popover',
@@ -298,6 +305,7 @@ export class AdeMissionPopovers extends Disposable implements IMissionDetailPopo
 	}
 
 	openAtAnchor(anchorEl: HTMLElement, extraClass?: string): void {
+		this.lastAnchorEl = anchorEl;
 		this.popoverEl.classList.remove(
 			'is-model-popover',
 			'is-effort-popover',
@@ -311,24 +319,64 @@ export class AdeMissionPopovers extends Disposable implements IMissionDetailPopo
 		}
 		this.activeKind = extraClass === 'is-context-menu' ? 'context-menu' : 'form';
 		this.popoverEl.hidden = false;
+		this.repositionAtLastAnchor();
+	}
 
+	private repositionAtLastAnchor(): void {
+		const anchorEl = this.lastAnchorEl;
+		if (!anchorEl || this.popoverEl.hidden) {
+			return;
+		}
 		const bodyRect = this.bodyEl.getBoundingClientRect();
 		const anchorRect = anchorEl.getBoundingClientRect();
 		const bodyW = bodyRect.width || this.bodyEl.clientWidth || 1280;
 		const bodyH = bodyRect.height || this.bodyEl.clientHeight || 800;
+
+		const scrollList = this.activeScrollListEl;
+		if (scrollList && !this.popoverEl.contains(scrollList)) {
+			this.activeScrollListEl = undefined;
+		}
+		const activeList = this.activeScrollListEl;
+		if (activeList) {
+			activeList.style.maxHeight = '';
+		}
+		const maxViewportPopH = Math.max(180, bodyH - 24);
+		this.popoverEl.style.maxHeight = `${Math.round(maxViewportPopH)}px`;
+
+		const anchorTopRel = anchorRect.top - bodyRect.top;
+		const anchorBottomRel = anchorRect.bottom - bodyRect.top;
+		const spaceBelow = bodyH - anchorBottomRel - 14;
+		const spaceAbove = anchorTopRel - 14;
+
+		const naturalPopH = this.popoverEl.offsetHeight || 280;
+		const placeBelow = spaceBelow >= naturalPopH || spaceBelow >= spaceAbove;
+		const sideBudget = Math.max(180, Math.min(maxViewportPopH, placeBelow ? Math.max(spaceBelow, 220) : Math.max(spaceAbove, 220)));
+
+		if (activeList && naturalPopH > sideBudget) {
+			const listCurrentH = activeList.offsetHeight || 220;
+			const nonListChromeH = Math.max(96, naturalPopH - listCurrentH);
+			const clampedListH = Math.max(96, sideBudget - nonListChromeH);
+			activeList.style.maxHeight = `${Math.round(clampedListH)}px`;
+		}
+
 		const popW = this.popoverEl.offsetWidth || 320;
-		const popH = this.popoverEl.offsetHeight || 280;
+		const popH = this.popoverEl.offsetHeight || 260;
 
 		let left = anchorRect.left - bodyRect.left;
-		let top = anchorRect.bottom - bodyRect.top + 8;
 		if (left + popW > bodyW - 12) {
 			left = Math.max(12, bodyW - popW - 12);
 		}
+		let top = placeBelow
+			? anchorBottomRel + 8
+			: anchorTopRel - popH - 8;
 		if (top + popH > bodyH - 12) {
-			top = Math.max(12, anchorRect.top - bodyRect.top - popH - 8);
+			top = bodyH - popH - 12;
+		}
+		if (top < 12) {
+			top = 12;
 		}
 		this.popoverEl.style.left = `${Math.round(Math.max(12, left))}px`;
-		this.popoverEl.style.top = `${Math.round(Math.max(12, top))}px`;
+		this.popoverEl.style.top = `${Math.round(top)}px`;
 	}
 
 	openAtClientPoint(clientX: number, clientY: number, extraClass?: string): void {
@@ -481,6 +529,7 @@ export class AdeMissionPopovers extends Disposable implements IMissionDetailPopo
 			role: 'listbox',
 			'data-ade-host-popover-list': 'true',
 		}));
+		this.activeScrollListEl = listEl;
 		const errorEl = append(this.popoverEl, $('.ade-popover-inline-error'));
 		errorEl.hidden = true;
 
@@ -503,7 +552,8 @@ export class AdeMissionPopovers extends Disposable implements IMissionDetailPopo
 
 			const rightWrap = append(rowBtn, $('.ade-popover-option-right'));
 			if (isCurrent) {
-				append(rightWrap, $('span.codicon.codicon-check.ade-popover-option-check', { 'aria-hidden': 'true' }));
+				const checkIco = append(rightWrap, $('span.ade-popover-option-check', { 'aria-hidden': 'true' }));
+				renderAdeUiGlyph(checkIco, 'check', 12);
 			}
 
 			this.popoverDisposables.add(addDisposableListener(rowBtn, EventType.CLICK, async () => {
@@ -526,9 +576,10 @@ export class AdeMissionPopovers extends Disposable implements IMissionDetailPopo
 					const nextModel = nextEng === curShortEng && probedModels.models.includes(curModel)
 						? curModel
 						: (probedModels.models[0] ?? MISSION_ENGINE_DEFAULT_MODELS[nextEng] ?? curModel);
-					const nextEffort = probedModels.efforts.length === 0 || probedModels.efforts.includes(curEffort)
-						? curEffort
-						: (probedModels.efforts.includes('medium') ? 'medium' : probedModels.efforts[0]);
+					const supportedEfforts = this.hostCatalog.getSupportedEffortsForModel(hostItem.value, nextEng, nextModel, probedModels);
+					const nextEffort = supportedEfforts.length > 0
+						? clampEffortForModel(curEffort, supportedEfforts)
+						: (clampEffortForModel(curEffort, probedModels.efforts) || undefined);
 
 					await this.delegate.onEditAgent({
 						projectId: snap.meta.project_id,
@@ -536,7 +587,7 @@ export class AdeMissionPopovers extends Disposable implements IMissionDetailPopo
 						host: hostItem.value,
 						...(nextEng !== curShortEng ? { engine: nextEng } : {}),
 						model: nextModel,
-						effort: nextEffort,
+						...(nextEffort ? { effort: nextEffort } : {}),
 						...(sessionStarted ? { allowSessionReset: true } : {}),
 					});
 					this.close();
@@ -553,7 +604,8 @@ export class AdeMissionPopovers extends Disposable implements IMissionDetailPopo
 			type: 'button',
 			'data-ade-manage-cloud-hosts': 'true',
 		})) as HTMLButtonElement;
-		append(manageBtn, $('span.codicon.codicon-remote', { 'aria-hidden': 'true' }));
+		const manageIco = append(manageBtn, $('span.ade-ui-btn-ico', { 'aria-hidden': 'true' }));
+		renderAdeUiGlyph(manageIco, 'server', 12);
 		append(manageBtn, $('span', {}, adeBi(
 			localize('adeQuickManageCloudHostsBtn', "Manage Cloud Hosts..."),
 			'管理云主机...',
@@ -611,6 +663,7 @@ export class AdeMissionPopovers extends Disposable implements IMissionDetailPopo
 			role: 'listbox',
 			'data-ade-engine-popover-list': 'true',
 		}));
+		this.activeScrollListEl = listEl;
 		const errorEl = append(this.popoverEl, $('.ade-popover-inline-error'));
 		errorEl.hidden = true;
 
@@ -629,7 +682,7 @@ export class AdeMissionPopovers extends Disposable implements IMissionDetailPopo
 
 				const lead = append(rowBtn, $('.ade-mission-engine-option-lead'));
 				const iconEl = append(lead, $('span.ade-mission-engine-icon'));
-				applyMissionEngineIcon(iconEl, this.hostCatalog.getEngineIcon(toPrefixedAdeEngineId(shortEng)));
+				applyMissionEngineIcon(iconEl, this.hostCatalog.getEngineIcon(toPrefixedAdeEngineId(shortEng)), shortEng);
 				append(lead, $('span', {}, `${MISSION_ENGINE_FALLBACK_NAMES[shortEng] ?? shortEng}`));
 
 				const rightWrap = append(rowBtn, $('.ade-popover-option-right'));
@@ -639,7 +692,8 @@ export class AdeMissionPopovers extends Disposable implements IMissionDetailPopo
 					append(rightWrap, $('span.ade-popover-engine-tag', {}, shortEng));
 				}
 				if (isCurrent) {
-					append(rightWrap, $('span.codicon.codicon-check.ade-popover-option-check', { 'aria-hidden': 'true' }));
+					const checkIco = append(rightWrap, $('span.ade-popover-option-check', { 'aria-hidden': 'true' }));
+					renderAdeUiGlyph(checkIco, 'check', 12);
 				}
 
 				this.popoverDisposables.add(addDisposableListener(rowBtn, EventType.CLICK, async () => {
@@ -656,15 +710,16 @@ export class AdeMissionPopovers extends Disposable implements IMissionDetailPopo
 						const probed = await this.hostCatalog.probeControlCenterModels(hostKey, shortEng);
 						const nextModel = probed.models[0] ?? MISSION_ENGINE_DEFAULT_MODELS[shortEng] ?? 'claude-sonnet-4-5';
 						const curEffort = agentNode?.effort || options?.currentThinking || 'medium';
-						const nextEffort = probed.efforts.length > 0 && !probed.efforts.includes(curEffort)
-							? (probed.efforts.includes('medium') ? 'medium' : probed.efforts[0])
-							: curEffort;
+						const supportedEfforts = this.hostCatalog.getSupportedEffortsForModel(hostKey, shortEng, nextModel, probed);
+						const nextEffort = supportedEfforts.length > 0
+							? clampEffortForModel(curEffort, supportedEfforts)
+							: (clampEffortForModel(curEffort, probed.efforts) || undefined);
 						await this.delegate.onEditAgent({
 							projectId: snap.meta.project_id,
 							agentId: nodeId,
 							engine: shortEng,
 							model: nextModel,
-							effort: nextEffort,
+							...(nextEffort ? { effort: nextEffort } : {}),
 							...(sessionStarted ? { allowSessionReset: true } : {}),
 						});
 						this.close();
@@ -677,13 +732,25 @@ export class AdeMissionPopovers extends Disposable implements IMissionDetailPopo
 			}
 		};
 
+		let latestShorts: ReadonlySet<string> | undefined;
 		renderList(undefined);
+		const wbHost = this.bodyEl.closest('.monaco-workbench');
+		if (wbHost && typeof MutationObserver !== 'undefined') {
+			const obs = new MutationObserver(() => {
+				if (myGen === this.popGen && !this.popoverDisposables.isDisposed) {
+					renderList(latestShorts);
+				}
+			});
+			obs.observe(wbHost, { attributes: true, attributeFilter: ['class'] });
+			this.popoverDisposables.add({ dispose: () => obs.disconnect() });
+		}
 		void this.hostCatalog.probeControlCenterEngines(hostKey).then(list => {
 			if (myGen !== this.popGen || this.popoverDisposables.isDisposed) {
 				return;
 			}
-			const shorts = new Set<string>(list.map(id => normalizeAdeShortEngineId(id)));
-			renderList(shorts);
+			latestShorts = new Set<string>(list.map(id => normalizeAdeShortEngineId(id)));
+			renderList(latestShorts);
+			this.repositionAtLastAnchor();
 		});
 
 		this.openAtAnchor(anchorEl, 'is-cascade-popover');
@@ -724,7 +791,8 @@ export class AdeMissionPopovers extends Disposable implements IMissionDetailPopo
 		const body = append(this.popoverEl, $('.ade-popover-cascade-form'));
 
 		const searchWrap = append(body, $('.ade-glass-select-search-wrap'));
-		append(searchWrap, $('span.ade-glass-select-search-icon.codicon.codicon-search', { 'aria-hidden': 'true' }));
+		const searchIco = append(searchWrap, $('span.ade-glass-select-search-icon', { 'aria-hidden': 'true' }));
+		renderAdeUiGlyph(searchIco, 'search', 12);
 		const searchInput = append(searchWrap, $('input.ade-glass-select-search-input', {
 			type: 'text',
 			placeholder: adeBi(localize('adeQuickModelSearchPh', "Search model or vendor..."), '搜索模型或厂商…'),
@@ -735,12 +803,16 @@ export class AdeMissionPopovers extends Disposable implements IMissionDetailPopo
 			role: 'listbox',
 			'data-ade-model-popover-list': 'true',
 		}));
+		this.activeScrollListEl = listEl;
 
 		const errorEl = append(body, $('.ade-popover-inline-error'));
 		errorEl.hidden = true;
 
 		let probedModelIds: readonly string[] = [activeModel];
+		let latestProbed: IControlCenterProbedModels | undefined = this.hostCatalog.getCachedControlCenterModels(hostKey, shortEng);
 		let filterQuery = '';
+		const currentEffort = (agentNode?.effort ?? options?.currentThinking ?? '').trim();
+		const listDisposables = this.popoverDisposables.add(new DisposableStore());
 
 		const applyModelSelection = async (nextModel: string) => {
 			if (!snap) {
@@ -748,10 +820,17 @@ export class AdeMissionPopovers extends Disposable implements IMissionDetailPopo
 			}
 			errorEl.hidden = true;
 			try {
+				const supported = this.hostCatalog.getSupportedEffortsForModel(hostKey, shortEng, nextModel, latestProbed);
+				const clampedEffort = clampEffortForModel(currentEffort, supported);
+				const isCurrentEffortSupported = supported.length > 0
+					&& Boolean(currentEffort)
+					&& supported.some(e => e.toLowerCase() === currentEffort.toLowerCase());
+				const shouldClampEffort = supported.length > 0 && Boolean(clampedEffort) && !isCurrentEffortSupported;
 				await this.delegate.onEditAgent({
 					projectId: snap.meta.project_id,
 					agentId: nodeId,
 					model: nextModel,
+					...(shouldClampEffort ? { effort: clampedEffort } : {}),
 				});
 				this.close();
 			} catch (err) {
@@ -761,6 +840,10 @@ export class AdeMissionPopovers extends Disposable implements IMissionDetailPopo
 		};
 
 		const renderModelList = () => {
+			if (listDisposables.isDisposed) {
+				return;
+			}
+			listDisposables.clear();
 			clearNode(listEl);
 			const dedupIds: string[] = [];
 			const seen = new Set<string>();
@@ -833,10 +916,11 @@ export class AdeMissionPopovers extends Disposable implements IMissionDetailPopo
 						append(right, $('span.ade-glass-select-option-badge', {}, item.badge));
 					}
 					if (isSelected) {
-						append(right, $('span.ade-glass-select-option-check.codicon.codicon-check', { 'aria-hidden': 'true' }));
+						const optCheckIco = append(right, $('span.ade-glass-select-option-check', { 'aria-hidden': 'true' }));
+						renderAdeUiGlyph(optCheckIco, 'check', 12);
 					}
 
-					this.popoverDisposables.add(addDisposableListener(btn, EventType.CLICK, () => {
+					listDisposables.add(addDisposableListener(btn, EventType.CLICK, () => {
 						activeModel = item.value;
 						void applyModelSelection(activeModel);
 					}));
@@ -847,6 +931,7 @@ export class AdeMissionPopovers extends Disposable implements IMissionDetailPopo
 		this.popoverDisposables.add(addDisposableListener(searchInput, EventType.INPUT, () => {
 			filterQuery = searchInput.value;
 			renderModelList();
+			this.repositionAtLastAnchor();
 		}));
 
 		const customRow = append(body, $('.ade-popover-inline-input-row'));
@@ -871,8 +956,10 @@ export class AdeMissionPopovers extends Disposable implements IMissionDetailPopo
 			if (myGen !== this.popGen || this.popoverDisposables.isDisposed) {
 				return;
 			}
+			latestProbed = probed;
 			probedModelIds = probed.models;
 			renderModelList();
+			this.repositionAtLastAnchor();
 		});
 
 		this.openAtAnchor(anchorEl, 'is-model-popover');
@@ -881,15 +968,15 @@ export class AdeMissionPopovers extends Disposable implements IMissionDetailPopo
 
 	/**
 	 * Dedicated In-place Thinking Effort Quick Selector (`openEffortPopover`):
-	 * - Lists all thinking effort levels genuinely supported by the employee's active engine
-	 *   (e.g. `low / medium / high / xhigh / max`), switching with a single click.
+	 * - Lists ONLY the thinking effort levels genuinely supported by the employee's active model
+	 *   (never the raw engine-wide union), or a read-only fixed-profile hint when `supported.length === 0`.
 	 */
 	openEffortPopover(
 		nodeId: string,
-		_linkedAgent: IAdeAgent | undefined,
+		linkedAgent: IAdeAgent | undefined,
 		rawEngineId: string,
 		anchorEl: HTMLElement,
-		options?: { readonly currentThinking?: string; readonly hostAlias?: string },
+		options?: { readonly currentModel?: string; readonly currentThinking?: string; readonly hostAlias?: string },
 	): void {
 		this.popoverDisposables.clear();
 		clearNode(this.popoverEl);
@@ -899,7 +986,8 @@ export class AdeMissionPopovers extends Disposable implements IMissionDetailPopo
 		const agentNode = snap?.agents.find(a => a.agent_id === nodeId);
 		const shortEng = normalizeAdeShortEngineId(agentNode?.engine ?? rawEngineId);
 		const hostKey = agentNode?.host || options?.hostAlias || 'local';
-		const activeEffort = agentNode?.effort || options?.currentThinking || 'medium';
+		const activeModel = agentNode?.model || options?.currentModel || linkedAgent?.model || MISSION_ENGINE_DEFAULT_MODELS[shortEng] || 'claude-sonnet-4-5';
+		const rawActiveEffort = (agentNode?.effort ?? options?.currentThinking ?? '').trim();
 
 		const header = append(this.popoverEl, $('.ade-mission-popover-header'));
 		const titleRow = append(header, $('.ade-mission-model-title-row'));
@@ -907,7 +995,7 @@ export class AdeMissionPopovers extends Disposable implements IMissionDetailPopo
 			localize('adeEffortQuickPickerTitle', "Thinking Effort"),
 			'思考程度 (Effort)',
 		)));
-		append(titleRow, $('span.ade-mission-model-current-pill', {}, activeEffort));
+		const currentPillEl = append(titleRow, $('span.ade-mission-model-current-pill', {}, rawActiveEffort || 'auto'));
 		const closeBtn = append(header, $('button.ade-mission-popover-close', { type: 'button' }, '×')) as HTMLButtonElement;
 		this.popoverDisposables.add(addDisposableListener(closeBtn, EventType.CLICK, () => this.close()));
 
@@ -915,17 +1003,33 @@ export class AdeMissionPopovers extends Disposable implements IMissionDetailPopo
 			role: 'listbox',
 			'data-ade-effort-popover-list': 'true',
 		}));
+		this.activeScrollListEl = listEl;
 		const errorEl = append(this.popoverEl, $('.ade-popover-inline-error'));
 		errorEl.hidden = true;
+		const listDisposables = this.popoverDisposables.add(new DisposableStore());
 
-		const renderEfforts = (efforts: readonly string[]) => {
-			clearNode(listEl);
-			const baseList = efforts.length > 0 ? [...efforts] : [...MISSION_THINKING_LEVEL_OPTIONS];
-			if (activeEffort && !baseList.includes(activeEffort)) {
-				baseList.unshift(activeEffort);
+		const renderEfforts = (supported: readonly string[]) => {
+			if (listDisposables.isDisposed) {
+				return;
 			}
-			for (const eff of baseList) {
-				const isCurrent = eff === activeEffort;
+			listDisposables.clear();
+			clearNode(listEl);
+			if (supported.length === 0) {
+				currentPillEl.textContent = 'auto';
+				append(listEl, $('.ade-glass-select-empty.ade-popover-fixed-effort-hint', {
+					'data-ade-effort-fixed-hint': 'true',
+				}, adeBi(
+					localize('adeEffortFixedProfileHint', "This model uses a fixed reasoning profile"),
+					'该模型使用固定推理档位',
+				)));
+				return;
+			}
+
+			const effectiveEffort = clampEffortForModel(rawActiveEffort, supported);
+			currentPillEl.textContent = effectiveEffort;
+			for (const eff of supported) {
+				const isCurrent = eff.toLowerCase() === effectiveEffort.toLowerCase();
+				const isPersistedExact = eff.toLowerCase() === rawActiveEffort.toLowerCase();
 				const rowBtn = append(listEl, $(`button.ade-popover-engine-option.ade-popover-effort-option${isCurrent ? '.is-active' : ''}`, {
 					type: 'button',
 					role: 'option',
@@ -934,7 +1038,8 @@ export class AdeMissionPopovers extends Disposable implements IMissionDetailPopo
 				})) as HTMLButtonElement;
 
 				const lead = append(rowBtn, $('.ade-mission-engine-option-lead'));
-				append(lead, $('span.codicon.codicon-sparkle', { 'aria-hidden': 'true' }));
+				const effSparkle = append(lead, $('span.ade-ui-btn-ico', { 'aria-hidden': 'true' }));
+				renderAdeUiGlyph(effSparkle, 'sparkle', 12);
 				const textCol = append(lead, $('.ade-popover-option-texts'));
 				append(textCol, $('span.ade-popover-option-primary', {}, eff));
 				const descMeta = EFFORT_DESCRIPTIONS[eff.toLowerCase()];
@@ -944,14 +1049,15 @@ export class AdeMissionPopovers extends Disposable implements IMissionDetailPopo
 
 				const rightWrap = append(rowBtn, $('.ade-popover-option-right'));
 				if (isCurrent) {
-					append(rightWrap, $('span.codicon.codicon-check.ade-popover-option-check', { 'aria-hidden': 'true' }));
+					const effCheck = append(rightWrap, $('span.ade-popover-option-check', { 'aria-hidden': 'true' }));
+					renderAdeUiGlyph(effCheck, 'check', 12);
 				}
 
-				this.popoverDisposables.add(addDisposableListener(rowBtn, EventType.CLICK, async () => {
+				listDisposables.add(addDisposableListener(rowBtn, EventType.CLICK, async () => {
 					if (!snap) {
 						return;
 					}
-					if (isCurrent) {
+					if (isPersistedExact) {
 						this.close();
 						return;
 					}
@@ -973,12 +1079,13 @@ export class AdeMissionPopovers extends Disposable implements IMissionDetailPopo
 			}
 		};
 
-		renderEfforts(MISSION_THINKING_LEVEL_OPTIONS);
+		renderEfforts(this.hostCatalog.getSupportedEffortsForModel(hostKey, shortEng, activeModel));
 		void this.hostCatalog.probeControlCenterModels(hostKey, shortEng).then(probed => {
 			if (myGen !== this.popGen || this.popoverDisposables.isDisposed) {
 				return;
 			}
-			renderEfforts(probed.efforts);
+			renderEfforts(this.hostCatalog.getSupportedEffortsForModel(hostKey, shortEng, activeModel, probed));
+			this.repositionAtLastAnchor();
 		});
 
 		this.openAtAnchor(anchorEl, 'is-effort-popover');

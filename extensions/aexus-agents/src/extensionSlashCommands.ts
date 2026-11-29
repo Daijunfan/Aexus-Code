@@ -47,6 +47,27 @@ export function createSlashCommandHandlers(deps: SlashCommandHandlerDeps) {
 			return false;
 		}
 		const trimmed = argText.trim();
+		const isFixedThinkingProfile = groupId === 'thinking' && group.items.length === 1 && group.items[0].id === 'default';
+		if (isFixedThinkingProfile) {
+			if (trimmed && trimmed.toLowerCase() !== 'default') {
+				stream.markdown(`The active model uses a fixed reasoning profile and does not support selectable thinking effort levels (\`${trimmed}\` is not available).`);
+			} else {
+				stream.markdown(`### ${groupTitle} (Fixed)\n\nThe active model uses a fixed reasoning profile and does not expose configurable thinking levels.`);
+			}
+			return true;
+		}
+		const prevThinking = groupId === 'model' ? groups.find(g => g.id === 'thinking')?.selected?.id : undefined;
+		const describeThinkingClamp = async (): Promise<string> => {
+			if (groupId !== 'model' || !prevThinking || prevThinking === 'default') {
+				return '';
+			}
+			const afterGroups = await deps.computeOptionGroupsForResource(sessionType, sessionUri);
+			const nextThinking = afterGroups.find(g => g.id === 'thinking')?.selected?.id;
+			if (nextThinking && nextThinking !== prevThinking) {
+				return ` Thinking effort was automatically adjusted from \`${prevThinking}\` to \`${nextThinking}\` for this model.`;
+			}
+			return '';
+		};
 		if (trimmed) {
 			const lower = trimmed.toLowerCase();
 			const matched = group.items.find(i => i.id.toLowerCase() === lower || i.name.toLowerCase() === lower)
@@ -60,7 +81,8 @@ export function createSlashCommandHandlers(deps: SlashCommandHandlerDeps) {
 				return true;
 			}
 			await deps.applyOptionUpdates(sessionType, sessionUri, [{ optionId: groupId, value: chosenId }]);
-			stream.markdown(`Updated **${groupTitle}** to **${matched?.name ?? chosenId}** (\`${chosenId}\`).`);
+			const clampNote = await describeThinkingClamp();
+			stream.markdown(`Updated **${groupTitle}** to **${matched?.name ?? chosenId}** (\`${chosenId}\`).${clampNote}`);
 			return true;
 		}
 
@@ -80,7 +102,8 @@ export function createSlashCommandHandlers(deps: SlashCommandHandlerDeps) {
 		);
 		if (picked) {
 			await deps.applyOptionUpdates(sessionType, sessionUri, [{ optionId: groupId, value: picked.itemId }]);
-			stream.markdown(`Updated **${groupTitle}** to **${picked.itemName}** (\`${picked.itemId}\`).`);
+			const clampNote = await describeThinkingClamp();
+			stream.markdown(`Updated **${groupTitle}** to **${picked.itemName}** (\`${picked.itemId}\`).${clampNote}`);
 		} else {
 			stream.markdown([
 				`### ${groupTitle} (Current: **${group.selected?.name ?? 'Default'}**)`,

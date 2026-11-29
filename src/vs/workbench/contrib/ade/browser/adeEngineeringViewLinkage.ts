@@ -417,6 +417,9 @@ export function buildStaffNodeContextMenuItems(options: {
 	readonly onEditAgent: () => void;
 	readonly onRecruitSubordinate: () => void;
 	readonly onCreateDepartmentHere: () => void;
+	readonly onEditDepartment?: (dept: IAdeDepartment) => void;
+	readonly onCreateDeptWhiteboard?: (dept: IAdeDepartment) => void;
+	readonly onDissolveDepartment?: (dept: IAdeDepartment) => void;
 	readonly onRenameInline: () => void;
 	readonly onPickColor: () => void;
 	readonly onDeleteAgent: () => void;
@@ -424,6 +427,67 @@ export function buildStaffNodeContextMenuItems(options: {
 	const { snapshot, agent } = options;
 	const hasSubs = snapshot.agents.some(a => a.parent_id === agent.agent_id);
 	const isDeptRoot = snapshot.departments.some(d => d.root_agent_id === agent.agent_id);
+	const memberDept = (() => {
+		const excluded = new Set(agent.excluded_dept_ids ?? []);
+		const agentById = new Map(snapshot.agents.map(a => [a.agent_id, a]));
+		const deptByRoot = new Map<string, IAdeDepartment>();
+		for (const d of snapshot.departments) {
+			if (!excluded.has(d.dept_id)) {
+				deptByRoot.set(d.root_agent_id, d);
+			}
+		}
+		const seen = new Set<string>();
+		let cur: IAdeAgentNode | undefined = agent;
+		while (cur && !seen.has(cur.agent_id)) {
+			seen.add(cur.agent_id);
+			const matched = deptByRoot.get(cur.agent_id);
+			if (matched) {
+				return matched;
+			}
+			cur = cur.parent_id ? agentById.get(cur.parent_id) : undefined;
+		}
+		return undefined;
+	})();
+	const deptItems: ICanvasContextMenuItem[] = [];
+
+	if (memberDept && (options.onEditDepartment || options.onCreateDeptWhiteboard || options.onDissolveDepartment)) {
+		const alreadyHasBoard = snapshot.whiteboards.some(w => w.dept_id === memberDept.dept_id);
+		if (options.onEditDepartment) {
+			deptItems.push({
+				id: 'edit-dept',
+				icon: 'organization',
+				separatorBefore: true,
+				label: adeBi(
+					localize('adeStaffMenuEditDept', "Edit Department \"{0}\"...", memberDept.name),
+					`编辑部门「${memberDept.name}」与成员边界…`,
+				),
+				run: () => options.onEditDepartment?.(memberDept),
+			});
+		}
+		if (options.onCreateDeptWhiteboard) {
+			deptItems.push({
+				id: 'create-dept-wb',
+				icon: 'note',
+				disabled: alreadyHasBoard,
+				label: alreadyHasBoard
+					? adeBi(localize('adeDeptMenuWbExists', "Department Whiteboard Already Bound"), '已绑定部门白板（一部门一板）')
+					: adeBi(localize('adeDeptMenuCreateWb', "Create Department Whiteboard..."), '新建本部门共享白板…'),
+				run: () => options.onCreateDeptWhiteboard?.(memberDept),
+			});
+		}
+		if (options.onDissolveDepartment) {
+			deptItems.push({
+				id: 'dissolve-dept',
+				icon: 'close-all',
+				danger: true,
+				label: adeBi(
+					localize('adeStaffMenuDissolveDept', "Dissolve Department \"{0}\"", memberDept.name),
+					`解散部门「${memberDept.name}」（保留白板）`,
+				),
+				run: () => options.onDissolveDepartment?.(memberDept),
+			});
+		}
+	}
 
 	return [
 		{
@@ -458,6 +522,7 @@ export function buildStaffNodeContextMenuItems(options: {
 			disabled: isDeptRoot,
 			run: options.onCreateDepartmentHere,
 		},
+		...deptItems,
 		{
 			id: 'rename-node',
 			icon: 'edit',
@@ -597,13 +662,91 @@ export interface IInstalledCanvasInteractions {
 	endConnectDrag(e: PointerEvent): void;
 }
 
+/**
+ * Leading-edge + `requestAnimationFrame` trailing coalescer:
+ * - Executes the first input event in a frame synchronously (0ms input latency & 100% deterministic unit test behavior).
+ * - Coalesces extra intra-frame high-Hz pointer/wheel events (240Hz-1000Hz) into at most 1 trailing render per display frame.
+ */
+function createLeadingFrameCoalescer<T>(
+	getWin: () => Window,
+	run: (payload: T) => void,
+	disposables: DisposableStore,
+): {
+	readonly push: (payload: T) => void;
+	readonly flush: () => void;
+	readonly cancel: () => void;
+} {
+	let rafId: number | undefined;
+	let pending: T | undefined;
+	let hasPending = false;
+
+	const cancel = () => {
+		if (rafId !== undefined) {
+			getWin().cancelAnimationFrame(rafId);
+			rafId = undefined;
+		}
+		pending = undefined;
+		hasPending = false;
+	};
+
+	const flush = () => {
+		if (rafId !== undefined) {
+			getWin().cancelAnimationFrame(rafId);
+			rafId = undefined;
+		}
+		if (hasPending) {
+			const item = pending!;
+			pending = undefined;
+			hasPending = false;
+			run(item);
+		}
+	};
+
+	const push = (payload: T) => {
+		if (rafId === undefined) {
+			run(payload);
+			rafId = getWin().requestAnimationFrame(() => {
+				rafId = undefined;
+				if (hasPending) {
+					const item = pending!;
+					pending = undefined;
+					hasPending = false;
+					run(item);
+				}
+			});
+		} else {
+			pending = payload;
+			hasPending = true;
+		}
+	};
+
+	disposables.add({ dispose: cancel });
+	return { push, flush, cancel };
+}
+
 export function installEngineeringCanvasInteractions(
 	host: ICanvasInteractionsHost,
 	disposables: DisposableStore,
 	limits: { readonly minZoom: number; readonly maxZoom: number },
 ): IInstalledCanvasInteractions {
+	const getTargetWin = () => getWindow(host.viewportEl);
+
+	let cachedRect: DOMRect | undefined;
+	let cachedRectAt = 0;
+	const getViewportRect = (force = false): DOMRect => {
+		const now = Date.now();
+		if (force || !cachedRect || now - cachedRectAt > 180) {
+			cachedRect = host.viewportEl.getBoundingClientRect();
+			cachedRectAt = now;
+		}
+		return cachedRect;
+	};
+	disposables.add(addDisposableListener(getTargetWin(), EventType.RESIZE, () => {
+		cachedRect = undefined;
+	}));
+
 	const clientToWorld = (clientX: number, clientY: number): IMissionNodePosition => {
-		const rect = host.viewportEl.getBoundingClientRect();
+		const rect = getViewportRect();
 		const { x: panX, y: panY } = host.getPan();
 		const z = host.getZoom();
 		return {
@@ -614,15 +757,18 @@ export function installEngineeringCanvasInteractions(
 
 	// 1. Wheel Zoom / Trackpad Pan — NEVER closes AdeEdgeTicketHistoryPopover or AdeWhiteboardPopover! (`plan.md` §8.4.2)
 	let lastTrackpadPanGestureAt = 0;
-	disposables.add(addDisposableListener(host.viewportEl, EventType.WHEEL, (e: WheelEvent) => {
-		e.preventDefault();
-		host.onDismissTransientContextMenuOnly();
+	let wheelRafId: number | undefined;
+	let pendingWheelPanX = 0;
+	let pendingWheelPanY = 0;
+	let pendingWheelZoom: number | undefined;
+	const applyWheelStep = (e: WheelEvent): { nextPanX: number; nextPanY: number; nextZoom: number } => {
 		const now = Date.now();
-		const rect = host.viewportEl.getBoundingClientRect();
+		const rect = getViewportRect();
 		const cursorX = e.clientX - rect.left;
 		const cursorY = e.clientY - rect.top;
-		const { x: panX, y: panY } = host.getPan();
-		const oldZoom = host.getZoom();
+		const panX = pendingWheelZoom !== undefined ? pendingWheelPanX : host.getPan().x;
+		const panY = pendingWheelZoom !== undefined ? pendingWheelPanY : host.getPan().y;
+		const oldZoom = pendingWheelZoom !== undefined ? pendingWheelZoom : host.getZoom();
 
 		const modeScale = e.deltaMode === 1 ? 28 : (e.deltaMode === 2 ? 240 : 1);
 		const dy = e.deltaY * modeScale;
@@ -649,11 +795,47 @@ export function installEngineeringCanvasInteractions(
 			const nextZoom = Math.max(limits.minZoom, Math.min(limits.maxZoom, oldZoom * factor));
 			const worldX = (cursorX - panX) / oldZoom;
 			const worldY = (cursorY - panY) / oldZoom;
-			const nextPanX = cursorX - worldX * nextZoom;
-			const nextPanY = cursorY - worldY * nextZoom;
-			host.setCamera(nextPanX, nextPanY, nextZoom);
+			return {
+				nextPanX: cursorX - worldX * nextZoom,
+				nextPanY: cursorY - worldY * nextZoom,
+				nextZoom,
+			};
+		}
+		return {
+			nextPanX: panX - dx,
+			nextPanY: panY - dy,
+			nextZoom: oldZoom,
+		};
+	};
+
+	disposables.add({
+		dispose: () => {
+			if (wheelRafId !== undefined) {
+				getTargetWin().cancelAnimationFrame(wheelRafId);
+				wheelRafId = undefined;
+			}
+		},
+	});
+
+	disposables.add(addDisposableListener(host.viewportEl, EventType.WHEEL, (e: WheelEvent) => {
+		e.preventDefault();
+		host.onDismissTransientContextMenuOnly();
+		const step = applyWheelStep(e);
+		if (wheelRafId === undefined) {
+			pendingWheelZoom = undefined;
+			host.setCamera(step.nextPanX, step.nextPanY, step.nextZoom);
+			wheelRafId = getTargetWin().requestAnimationFrame(() => {
+				wheelRafId = undefined;
+				if (pendingWheelZoom !== undefined) {
+					const z = pendingWheelZoom;
+					pendingWheelZoom = undefined;
+					host.setCamera(pendingWheelPanX, pendingWheelPanY, z);
+				}
+			});
 		} else {
-			host.setCamera(panX - dx, panY - dy, oldZoom);
+			pendingWheelPanX = step.nextPanX;
+			pendingWheelPanY = step.nextPanY;
+			pendingWheelZoom = step.nextZoom;
 		}
 	}, { passive: false }));
 
@@ -668,6 +850,48 @@ export function installEngineeringCanvasInteractions(
 		marquee: boolean;
 	} | undefined;
 
+	const panMoveCoalescer = createLeadingFrameCoalescer<{ readonly clientX: number; readonly clientY: number }>(
+		getTargetWin,
+		({ clientX, clientY }) => {
+			if (!panState) {
+				return;
+			}
+			const dx = clientX - panState.startClientX;
+			const dy = clientY - panState.startClientY;
+			if (panState.marquee) {
+				const rect = getViewportRect();
+				const x1 = Math.min(panState.startClientX, clientX) - rect.left;
+				const y1 = Math.min(panState.startClientY, clientY) - rect.top;
+				const w = Math.abs(clientX - panState.startClientX);
+				const h = Math.abs(clientY - panState.startClientY);
+				host.marqueeBoxEl.hidden = false;
+				host.marqueeBoxEl.style.left = `${x1}px`;
+				host.marqueeBoxEl.style.top = `${y1}px`;
+				host.marqueeBoxEl.style.width = `${w}px`;
+				host.marqueeBoxEl.style.height = `${h}px`;
+
+				const pA = clientToWorld(Math.min(panState.startClientX, clientX), Math.min(panState.startClientY, clientY));
+				const pB = clientToWorld(Math.max(panState.startClientX, clientX), Math.max(panState.startClientY, clientY));
+				const selected = new Set<string>();
+				const positions = host.getPositions();
+				for (const n of host.getNodes()) {
+					const pos = positions.get(n.id);
+					if (!pos) {
+						continue;
+					}
+					const sz = getOrchestrationNodeSize(n);
+					if (pos.x + sz.width / 2 >= pA.x && pos.x - sz.width / 2 <= pB.x && pos.y + sz.height / 2 >= pA.y && pos.y - sz.height / 2 <= pB.y) {
+						selected.add(n.id);
+					}
+				}
+				host.setSelectedNodesAndEdge(selected, undefined);
+			} else if (panState.moved) {
+				host.setCamera(panState.startPanX + dx, panState.startPanY + dy, host.getZoom());
+			}
+		},
+		disposables,
+	);
+
 	disposables.add(addDisposableListener(host.viewportEl, EventType.POINTER_DOWN, (e: PointerEvent) => {
 		if (e.button !== 0 && e.button !== 1) {
 			return;
@@ -676,6 +900,7 @@ export function installEngineeringCanvasInteractions(
 		if (target && target.closest('.ade-mission-node, .ade-mission-edge-hit, .ade-orch-dept-pill-group')) {
 			return;
 		}
+		getViewportRect(true);
 		const { x: panX, y: panY } = host.getPan();
 		panState = {
 			pointerId: e.pointerId,
@@ -698,38 +923,11 @@ export function installEngineeringCanvasInteractions(
 		}
 		const dx = e.clientX - panState.startClientX;
 		const dy = e.clientY - panState.startClientY;
-		if (Math.hypot(dx, dy) > 4) {
+		if (!panState.moved && Math.hypot(dx, dy) > 4) {
 			panState.moved = true;
 		}
-		if (panState.marquee) {
-			const rect = host.viewportEl.getBoundingClientRect();
-			const x1 = Math.min(panState.startClientX, e.clientX) - rect.left;
-			const y1 = Math.min(panState.startClientY, e.clientY) - rect.top;
-			const w = Math.abs(e.clientX - panState.startClientX);
-			const h = Math.abs(e.clientY - panState.startClientY);
-			host.marqueeBoxEl.hidden = false;
-			host.marqueeBoxEl.style.left = `${x1}px`;
-			host.marqueeBoxEl.style.top = `${y1}px`;
-			host.marqueeBoxEl.style.width = `${w}px`;
-			host.marqueeBoxEl.style.height = `${h}px`;
-
-			const pA = clientToWorld(Math.min(panState.startClientX, e.clientX), Math.min(panState.startClientY, e.clientY));
-			const pB = clientToWorld(Math.max(panState.startClientX, e.clientX), Math.max(panState.startClientY, e.clientY));
-			const selected = new Set<string>();
-			const positions = host.getPositions();
-			for (const n of host.getNodes()) {
-				const pos = positions.get(n.id);
-				if (!pos) {
-					continue;
-				}
-				const sz = getOrchestrationNodeSize(n);
-				if (pos.x + sz.width / 2 >= pA.x && pos.x - sz.width / 2 <= pB.x && pos.y + sz.height / 2 >= pA.y && pos.y - sz.height / 2 <= pB.y) {
-					selected.add(n.id);
-				}
-			}
-			host.setSelectedNodesAndEdge(selected, undefined);
-		} else if (panState.moved) {
-			host.setCamera(panState.startPanX + dx, panState.startPanY + dy, host.getZoom());
+		if (panState.marquee || panState.moved) {
+			panMoveCoalescer.push({ clientX: e.clientX, clientY: e.clientY });
 		}
 	}));
 
@@ -737,6 +935,7 @@ export function installEngineeringCanvasInteractions(
 		if (!panState || e.pointerId !== panState.pointerId) {
 			return;
 		}
+		panMoveCoalescer.flush();
 		const wasMoved = panState.moved;
 		const wasMarquee = panState.marquee;
 		panState = undefined;
@@ -764,7 +963,7 @@ export function installEngineeringCanvasInteractions(
 		host.onBlankCanvasContextMenu(e.clientX, e.clientY);
 	}));
 
-	// 3. Node Dragging (Single or Multi-Selected Group + Snap Guides)
+	// 3. Node Dragging (Single or Multi-Selected Group + Precomputed Obstacles + rAF Coalesced Snap Guides)
 	let nodeDrag: {
 		primaryId: string;
 		startClientX: number;
@@ -772,6 +971,8 @@ export function installEngineeringCanvasInteractions(
 		moved: boolean;
 		dragIds: readonly string[];
 		beforeAll: Record<string, IMissionNodePosition>;
+		nodesById: ReadonlyMap<string, IOrchestrationGraphNode>;
+		staticOtherRects: readonly IMissionAlignRect[];
 	} | undefined;
 
 	const captureAllPositions = (): Record<string, IMissionNodePosition> => {
@@ -811,9 +1012,84 @@ export function installEngineeringCanvasInteractions(
 		}
 	};
 
+	const nodeDragCoalescer = createLeadingFrameCoalescer<{ readonly clientX: number; readonly clientY: number; readonly altKey: boolean }>(
+		getTargetWin,
+		({ clientX, clientY, altKey }) => {
+			if (!nodeDrag) {
+				return;
+			}
+			const z = host.getZoom();
+			const dx = (clientX - nodeDrag.startClientX) / z;
+			const dy = (clientY - nodeDrag.startClientY) / z;
+			if (!nodeDrag.moved && Math.hypot(dx * z, dy * z) < 3) {
+				return;
+			}
+			nodeDrag.moved = true;
+
+			const updated = new Map<string, IMissionNodePosition>();
+			if (nodeDrag.dragIds.length === 1 && !altKey) {
+				const primary = nodeDrag.nodesById.get(nodeDrag.primaryId);
+				const orig = nodeDrag.beforeAll[nodeDrag.primaryId];
+				if (primary && orig) {
+					const sz = getOrchestrationNodeSize(primary);
+					const candX = Math.max(24 + sz.width / 2, orig.x + dx);
+					const candY = Math.max(24 + sz.height / 2, orig.y + dy);
+					const snapped = computeNodeDragSnapAlignment(
+						{
+							minX: candX - sz.width / 2,
+							maxX: candX + sz.width / 2,
+							minY: candY - sz.height / 2,
+							maxY: candY + sz.height / 2,
+						},
+						nodeDrag.staticOtherRects,
+						7,
+					);
+					updated.set(primary.id, {
+						x: Math.round(Math.max(24 + sz.width / 2, candX + snapped.dx)),
+						y: Math.round(Math.max(24 + sz.height / 2, candY + snapped.dy)),
+					});
+					host.onRenderSnapGuides(snapped.guides);
+				}
+			} else {
+				host.onRenderSnapGuides([]);
+				applyClampedGroupTranslation(nodeDrag.dragIds, nodeDrag.beforeAll, nodeDrag.nodesById, dx, dy, updated);
+			}
+
+			if (updated.size > 0) {
+				host.onUpdateLivePositions(updated, nodeDrag.primaryId);
+			}
+		},
+		disposables,
+	);
+
 	const startNodeDrag = (nodeId: string, e: PointerEvent) => {
+		nodeDragCoalescer.cancel();
+		getViewportRect(true);
 		const selected = host.getSelectedNodeIds();
 		const dragIds = selected.has(nodeId) && selected.size > 1 ? [...selected] : [nodeId];
+		const nodes = host.getNodes();
+		const nodesById = new Map(nodes.map(n => [n.id, n]));
+		const positions = host.getPositions();
+		const staticOtherRects: IMissionAlignRect[] = [];
+		if (dragIds.length === 1) {
+			for (const n of nodes) {
+				if (n.id === nodeId) {
+					continue;
+				}
+				const p = positions.get(n.id);
+				if (!p) {
+					continue;
+				}
+				const nSz = getOrchestrationNodeSize(n);
+				staticOtherRects.push({
+					id: n.id,
+					minX: p.x - nSz.width / 2,
+					maxX: p.x + nSz.width / 2,
+					minY: p.y - nSz.height / 2,
+					maxY: p.y + nSz.height / 2,
+				});
+			}
+		}
 		nodeDrag = {
 			primaryId: nodeId,
 			startClientX: e.clientX,
@@ -821,6 +1097,8 @@ export function installEngineeringCanvasInteractions(
 			moved: false,
 			dragIds,
 			beforeAll: captureAllPositions(),
+			nodesById,
+			staticOtherRects,
 		};
 	};
 
@@ -828,73 +1106,14 @@ export function installEngineeringCanvasInteractions(
 		if (!nodeDrag) {
 			return;
 		}
-		const z = host.getZoom();
-		const dx = (e.clientX - nodeDrag.startClientX) / z;
-		const dy = (e.clientY - nodeDrag.startClientY) / z;
-		if (!nodeDrag.moved && Math.hypot(dx * z, dy * z) < 3) {
-			return;
-		}
-		nodeDrag.moved = true;
-
-		const nodes = host.getNodes();
-		const nodesById = new Map(nodes.map(n => [n.id, n]));
-		const updated = new Map<string, IMissionNodePosition>();
-
-		if (nodeDrag.dragIds.length === 1 && !e.altKey) {
-			const primary = nodesById.get(nodeDrag.primaryId);
-			const orig = nodeDrag.beforeAll[nodeDrag.primaryId];
-			if (primary && orig) {
-				const sz = getOrchestrationNodeSize(primary);
-				const otherRects: IMissionAlignRect[] = [];
-				for (const n of nodes) {
-					if (n.id === primary.id) {
-						continue;
-					}
-					const p = host.getPositions().get(n.id);
-					if (!p) {
-						continue;
-					}
-					const nSz = getOrchestrationNodeSize(n);
-					otherRects.push({
-						id: n.id,
-						minX: p.x - nSz.width / 2,
-						maxX: p.x + nSz.width / 2,
-						minY: p.y - nSz.height / 2,
-						maxY: p.y + nSz.height / 2,
-					});
-				}
-				const candX = Math.max(24 + sz.width / 2, orig.x + dx);
-				const candY = Math.max(24 + sz.height / 2, orig.y + dy);
-				const snapped = computeNodeDragSnapAlignment(
-					{
-						minX: candX - sz.width / 2,
-						maxX: candX + sz.width / 2,
-						minY: candY - sz.height / 2,
-						maxY: candY + sz.height / 2,
-					},
-					otherRects,
-					7,
-				);
-				updated.set(primary.id, {
-					x: Math.round(Math.max(24 + sz.width / 2, candX + snapped.dx)),
-					y: Math.round(Math.max(24 + sz.height / 2, candY + snapped.dy)),
-				});
-				host.onRenderSnapGuides(snapped.guides);
-			}
-		} else {
-			host.onRenderSnapGuides([]);
-			applyClampedGroupTranslation(nodeDrag.dragIds, nodeDrag.beforeAll, nodesById, dx, dy, updated);
-		}
-
-		if (updated.size > 0) {
-			host.onUpdateLivePositions(updated, nodeDrag.primaryId);
-		}
+		nodeDragCoalescer.push({ clientX: e.clientX, clientY: e.clientY, altKey: Boolean(e.altKey) });
 	};
 
 	const endNodeDrag = (_nodeId: string, _e: PointerEvent) => {
 		if (!nodeDrag) {
 			return;
 		}
+		nodeDragCoalescer.flush();
 		const finished = nodeDrag;
 		nodeDrag = undefined;
 		host.onRenderSnapGuides([]);
@@ -905,20 +1124,44 @@ export function installEngineeringCanvasInteractions(
 		host.onCommitPositionsChange(finished.beforeAll, afterAll, 'Move Card');
 	};
 
-	// 4. Department Pill Group Drag
+	// 4. Department Group Drag (API contract preserved for unit tests & group moves)
 	let deptDrag: {
 		memberIds: readonly string[];
 		startClientX: number;
 		startClientY: number;
 		moved: boolean;
 		beforeAll: Record<string, IMissionNodePosition>;
+		nodesById: ReadonlyMap<string, IOrchestrationGraphNode>;
 	} | undefined;
+
+	const deptDragCoalescer = createLeadingFrameCoalescer<{ readonly clientX: number; readonly clientY: number }>(
+		getTargetWin,
+		({ clientX, clientY }) => {
+			if (!deptDrag) {
+				return;
+			}
+			const z = host.getZoom();
+			const dx = (clientX - deptDrag.startClientX) / z;
+			const dy = (clientY - deptDrag.startClientY) / z;
+			if (!deptDrag.moved && Math.hypot(dx * z, dy * z) < 3) {
+				return;
+			}
+			deptDrag.moved = true;
+			const updated = new Map<string, IMissionNodePosition>();
+			applyClampedGroupTranslation(deptDrag.memberIds, deptDrag.beforeAll, deptDrag.nodesById, dx, dy, updated);
+			if (updated.size > 0) {
+				host.onUpdateLivePositions(updated);
+			}
+		},
+		disposables,
+	);
 
 	const startDepartmentDrag = (
 		_dept: IOrchestrationDepartmentGroup,
 		memberNodeIds: readonly string[],
 		e: PointerEvent,
 	) => {
+		deptDragCoalescer.cancel();
 		if (memberNodeIds.length === 0) {
 			return;
 		}
@@ -928,6 +1171,7 @@ export function installEngineeringCanvasInteractions(
 			startClientY: e.clientY,
 			moved: false,
 			beforeAll: captureAllPositions(),
+			nodesById: new Map(host.getNodes().map(n => [n.id, n])),
 		};
 	};
 
@@ -935,25 +1179,14 @@ export function installEngineeringCanvasInteractions(
 		if (!deptDrag) {
 			return;
 		}
-		const z = host.getZoom();
-		const dx = (e.clientX - deptDrag.startClientX) / z;
-		const dy = (e.clientY - deptDrag.startClientY) / z;
-		if (!deptDrag.moved && Math.hypot(dx * z, dy * z) < 3) {
-			return;
-		}
-		deptDrag.moved = true;
-		const nodesById = new Map(host.getNodes().map(n => [n.id, n]));
-		const updated = new Map<string, IMissionNodePosition>();
-		applyClampedGroupTranslation(deptDrag.memberIds, deptDrag.beforeAll, nodesById, dx, dy, updated);
-		if (updated.size > 0) {
-			host.onUpdateLivePositions(updated);
-		}
+		deptDragCoalescer.push({ clientX: e.clientX, clientY: e.clientY });
 	};
 
 	const endDepartmentDrag = (_e: PointerEvent) => {
 		if (!deptDrag) {
 			return;
 		}
+		deptDragCoalescer.flush();
 		const finished = deptDrag;
 		deptDrag = undefined;
 		if (!finished.moved) {
@@ -971,7 +1204,7 @@ export function installEngineeringCanvasInteractions(
 	} | undefined;
 
 	const resolveHoveredCardAtClient = (clientX: number, clientY: number, excludeId: string): IOrchestrationGraphNode | undefined => {
-		const win = getWindow(host.viewportEl);
+		const win = getTargetWin();
 		const hit = win.document.elementFromPoint(clientX, clientY);
 		const nodeEl = hit?.closest?.('[data-node-id]') as HTMLElement | null;
 		const id = nodeEl?.getAttribute('data-node-id');
@@ -981,11 +1214,27 @@ export function installEngineeringCanvasInteractions(
 		return host.getNodes().find(n => n.id === id && n.kind === 'staff');
 	};
 
+	const connectMoveCoalescer = createLeadingFrameCoalescer<{ readonly clientX: number; readonly clientY: number }>(
+		getTargetWin,
+		({ clientX, clientY }) => {
+			if (!connectDrag) {
+				return;
+			}
+			const curWorld = clientToWorld(clientX, clientY);
+			const target = resolveHoveredCardAtClient(clientX, clientY, connectDrag.fromNodeId);
+			const pathD = buildOrthogonalRoundedEdgePath(connectDrag.startWorld.x, connectDrag.startWorld.y, curWorld.x, curWorld.y);
+			host.onSetConnectPreview(pathD, target?.id);
+		},
+		disposables,
+	);
+
 	const startConnectDrag = (
 		fromNodeId: string,
 		e: PointerEvent,
 		anchor?: { readonly side: OrchestrationAnchorSide; readonly slot: number },
 	) => {
+		connectMoveCoalescer.cancel();
+		getViewportRect(true);
 		const fromNode = host.getNodes().find(n => n.id === fromNodeId);
 		const fromPos = host.getPositions().get(fromNodeId);
 		if (!fromNode || !fromPos || fromNode.kind !== 'staff') {
@@ -1009,16 +1258,14 @@ export function installEngineeringCanvasInteractions(
 		if (!connectDrag) {
 			return;
 		}
-		const curWorld = clientToWorld(e.clientX, e.clientY);
-		const target = resolveHoveredCardAtClient(e.clientX, e.clientY, connectDrag.fromNodeId);
-		const pathD = buildOrthogonalRoundedEdgePath(connectDrag.startWorld.x, connectDrag.startWorld.y, curWorld.x, curWorld.y);
-		host.onSetConnectPreview(pathD, target?.id);
+		connectMoveCoalescer.push({ clientX: e.clientX, clientY: e.clientY });
 	};
 
 	const endConnectDrag = (e: PointerEvent) => {
 		if (!connectDrag) {
 			return;
 		}
+		connectMoveCoalescer.flush();
 		const finished = connectDrag;
 		connectDrag = undefined;
 		host.onSetConnectPreview(undefined, undefined);

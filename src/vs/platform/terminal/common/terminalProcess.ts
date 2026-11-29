@@ -60,6 +60,12 @@ export interface IProcessDetails {
 	hasChildProcesses: boolean;
 	shellIntegrationNonce: string;
 	tabActions?: ITerminalTabAction[];
+	hostLabel?: string;
+	hostOs?: 'linux' | 'macos' | 'windows';
+	hostDistribution?: string;
+	isRemotePty?: boolean;
+	executable?: string;
+	args?: string[] | string;
 }
 
 export type ITerminalTabLayoutInfoDto = IRawTerminalTabLayoutInfo<IProcessDetails>;

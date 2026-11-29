@@ -55,30 +55,51 @@
 	overflow: hidden;
 	cursor: grab;
 	background-color: var(--vscode-editor-background);
+}
+
+.monaco-workbench.vs .ade-mission-viewport {
+	background-color: #f4f6fa;
+}
+
+.monaco-workbench.vs .ade-mission-grid-tile {
 	background-image:
-		radial-gradient(circle, var(--ade-grid-major) 1.15px, transparent 1.3px),
-		radial-gradient(circle, var(--ade-grid-minor) 0.85px, transparent 1px);
+		radial-gradient(circle, rgba(15, 23, 42, 0.14) 1.15px, transparent 1.35px),
+		radial-gradient(circle, rgba(15, 23, 42, 0.075) 0.85px, transparent 1.05px);
+}
+
+.monaco-workbench .ade-mission-grid-tile {
+	position: absolute;
+	inset: -300px;
+	pointer-events: none;
+	z-index: 0;
+	will-change: transform;
+	--ade-grid-minor-step: 24px;
+	--ade-grid-major-step: 120px;
+	background-image:
+		radial-gradient(circle, color-mix(in srgb, var(--vscode-foreground) 16%, transparent) 1.15px, transparent 1.35px),
+		radial-gradient(circle, color-mix(in srgb, var(--vscode-foreground) 9%, transparent) 0.85px, transparent 1.05px);
 	background-size:
-		calc(120px * var(--grid-scale, 1)) calc(120px * var(--grid-scale, 1)),
-		calc(24px * var(--grid-scale, 1)) calc(24px * var(--grid-scale, 1));
-	background-position: var(--grid-x, 0px) var(--grid-y, 0px);
+		var(--ade-grid-major-step) var(--ade-grid-major-step),
+		var(--ade-grid-minor-step) var(--ade-grid-minor-step);
+	background-position: 12px 12px, 12px 12px;
+}
+
+.monaco-workbench .ade-mission-viewport.zoom-macro .ade-mission-grid-tile {
+	background-image: radial-gradient(circle, color-mix(in srgb, var(--vscode-foreground) 16%, transparent) 1.15px, transparent 1.35px);
+	background-size: var(--ade-grid-major-step) var(--ade-grid-major-step);
 }
 
 .monaco-workbench .ade-mission-viewport.panning {
 	cursor: grabbing;
 }
 
-.monaco-workbench .ade-mission-viewport.zoom-macro {
-	--ade-grid-minor: transparent;
+.monaco-workbench .ade-mission-viewport.is-interacting .ade-mission-node-card {
+	box-shadow: 0 4px 12px rgba(0, 0, 0, 0.28) !important;
 }
 
-.monaco-workbench .ade-mission-viewport::after {
-	content: '';
-	position: absolute;
-	inset: 0;
-	pointer-events: none;
-	z-index: 1;
-	background: radial-gradient(ellipse at center, transparent 66%, rgba(0, 0, 0, 0.09) 100%);
+.monaco-workbench .ade-mission-viewport.is-interacting .ade-mission-top-bar,
+.monaco-workbench .ade-mission-viewport.is-interacting .ade-mission-minimap {
+	backdrop-filter: none !important;
 }
 
 .monaco-workbench .ade-mission-world {
@@ -130,7 +151,6 @@
 	background: color-mix(in srgb, var(--vscode-editorWidget-background, #1c2028) 88%, transparent);
 	border: 1px solid color-mix(in srgb, var(--vscode-foreground) 14%, transparent);
 	box-shadow: 0 6px 20px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.06);
-	backdrop-filter: blur(12px);
 	transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease, transform 120ms ease;
 }
 
@@ -410,7 +430,6 @@
 	background: color-mix(in srgb, var(--vscode-editorWidget-background, #181c24) 92%, transparent);
 	border: 1px solid color-mix(in srgb, var(--vscode-foreground) 12%, transparent);
 	box-shadow: 0 20px 50px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.05);
-	backdrop-filter: blur(14px);
 	text-align: center;
 	color: var(--vscode-descriptionForeground);
 	opacity: 1;
@@ -457,12 +476,21 @@
 
 .monaco-workbench .ade-mission-node {
 	position: absolute;
-	transform: translate(-50%, -50%);
+	left: 0;
+	top: 0;
 	pointer-events: auto;
 	touch-action: none;
 	cursor: grab;
 	box-sizing: border-box;
-	transition: opacity 150ms ease, transform 140ms ease, border-color 140ms ease, box-shadow 160ms ease;
+	transition: opacity 150ms ease;
+}
+
+.monaco-workbench .ade-mission-world.is-layout-transitioning .ade-mission-node:not(.dragging) {
+	transition: opacity 150ms ease, transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.monaco-workbench .ade-mission-node.is-culled {
+	display: none;
 }
 
 .monaco-workbench .ade-mission-node.dragging {
@@ -496,10 +524,11 @@
 .monaco-workbench .ade-mission-node-card {
 	position: relative;
 	width: 344px;
-	height: 188px;
+	height: 276px;
 	padding: 10px 14px;
 	border-radius: 13px;
 	box-sizing: border-box;
+	contain: layout style;
 	display: flex;
 	flex-direction: column;
 	justify-content: space-between;
@@ -510,11 +539,25 @@
 		rgba(14, 18, 29, 0.98) 100%
 	);
 	border: 1px solid rgba(52, 211, 153, 0.34);
-	box-shadow:
-		0 10px 28px -6px rgba(0, 0, 0, 0.45),
-		0 0 22px -6px rgba(52, 211, 153, 0.18),
-		inset 0 1px 0 rgba(255, 255, 255, 0.09);
-	transition: border-color 140ms ease, box-shadow 160ms ease, transform 140ms ease;
+	box-shadow: 0 8px 22px -6px rgba(0, 0, 0, 0.42);
+	transition: border-color 140ms ease;
+}
+
+.monaco-workbench .ade-mission-node-card::after {
+	content: '';
+	position: absolute;
+	inset: -1px;
+	border-radius: inherit;
+	pointer-events: none;
+	z-index: 1;
+	opacity: 0;
+	box-shadow: 0 0 0 1px color-mix(in srgb, var(--ade-mission-accent, #38bdf8) 55%, transparent), 0 12px 28px -6px rgba(0, 0, 0, 0.5);
+	transition: opacity 140ms ease;
+}
+
+.monaco-workbench .ade-mission-node:hover .ade-mission-node-card::after,
+.monaco-workbench .ade-mission-node.is-hovered .ade-mission-node-card::after {
+	opacity: 1;
 }
 
 .monaco-workbench .ade-mission-node-card::before {
@@ -648,6 +691,7 @@
 	min-height: 0;
 	padding: 8px 10px;
 	box-sizing: border-box;
+	contain: layout style paint;
 	border-radius: 11px;
 	background: linear-gradient(180deg, rgba(11, 15, 26, 0.96), rgba(8, 11, 20, 0.98));
 	border: 1px solid rgba(148, 163, 184, 0.14);
@@ -676,7 +720,6 @@
 
 .monaco-workbench .ade-mission-node.state-active .ade-mission-core-well {
 	border-color: rgba(52, 211, 153, 0.38);
-	animation: adeMissionCoreBreath 2.6s ease-in-out infinite;
 }
 
 .monaco-workbench .ade-mission-core-icon-well {
@@ -998,12 +1041,15 @@
 }
 
 .monaco-workbench .ade-mission-ctx-fill {
+	width: 100%;
 	height: 100%;
 	min-width: 0;
 	border-radius: 999px;
 	background: linear-gradient(90deg, #34d399 0%, #38bdf8 100%);
-	box-shadow: 0 0 8px rgba(56, 189, 248, 0.36);
-	transition: width 240ms cubic-bezier(0.22, 1, 0.36, 1), background 180ms ease;
+	transform-origin: left center;
+	transform: scaleX(var(--ade-ctx-ratio, 0));
+	will-change: transform;
+	transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), background 180ms ease;
 }
 
 .monaco-workbench .ade-mission-ctx-row.severity-warn .ade-mission-ctx-fill {
@@ -1142,7 +1188,6 @@
 	background: color-mix(in srgb, var(--vscode-editorWidget-background, #1c2028) 92%, transparent);
 	border: 1px solid rgba(248, 113, 113, 0.56);
 	box-shadow: 0 10px 28px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.06);
-	backdrop-filter: blur(12px);
 	transition: right 160ms ease;
 }
 
@@ -1582,7 +1627,6 @@
 	background: color-mix(in srgb, var(--vscode-editorWidget-background, #161a24) 90%, transparent);
 	border: 1px solid color-mix(in srgb, var(--vscode-foreground) 14%, transparent);
 	box-shadow: 0 10px 28px rgba(0, 0, 0, 0.38), inset 0 1px 0 rgba(255, 255, 255, 0.06);
-	backdrop-filter: blur(12px);
 	cursor: crosshair;
 	transition: right 160ms ease;
 }
@@ -1679,7 +1723,6 @@
 	background: linear-gradient(135deg, rgba(42, 26, 74, 0.94), rgba(18, 24, 48, 0.94));
 	border: 1px solid rgba(196, 181, 253, 0.72);
 	box-shadow: 0 10px 28px rgba(0, 0, 0, 0.48), 0 0 18px rgba(167, 139, 250, 0.35);
-	backdrop-filter: blur(12px);
 	pointer-events: none;
 }
 
@@ -1740,7 +1783,6 @@
 	font-size: 11.5px;
 	font-weight: 600;
 	box-shadow: 0 8px 24px rgba(0, 0, 0, 0.42);
-	backdrop-filter: blur(12px);
 }
 
 .monaco-workbench .ade-mission-selection-hud[hidden] {
@@ -1787,7 +1829,6 @@
 	background: color-mix(in srgb, var(--vscode-editorWidget-background, #191e28) 95%, transparent);
 	border: 1px solid rgba(56, 189, 248, 0.5);
 	box-shadow: 0 10px 30px rgba(0, 0, 0, 0.48), inset 0 1px 0 rgba(255, 255, 255, 0.06);
-	backdrop-filter: blur(14px);
 }
 
 .monaco-workbench .ade-mission-body.has-sup-legend .ade-mission-search-bar,
@@ -2044,7 +2085,6 @@ html.ade-page-hidden .monaco-workbench .ade-mission-editor .ade-mission-edge-gro
 	border-radius: 14px;
 	border: 1px dashed color-mix(in srgb, var(--vscode-foreground) 16%, transparent);
 	background: color-mix(in srgb, var(--vscode-editorWidget-background, #181c24) 76%, transparent);
-	backdrop-filter: blur(10px);
 	text-align: center;
 }
 
@@ -2095,7 +2135,6 @@ html.ade-page-hidden .monaco-workbench .ade-mission-editor .ade-mission-edge-gro
 	background: color-mix(in srgb, var(--vscode-editorWidget-background, #141923) 95%, transparent);
 	border: 1px solid color-mix(in srgb, var(--vscode-foreground) 16%, transparent);
 	box-shadow: 0 14px 36px rgba(0, 0, 0, 0.5), inset 0 1px 0 rgba(255, 255, 255, 0.06);
-	backdrop-filter: blur(16px);
 }
 
 .monaco-workbench .ade-orch-layout-menu[hidden] {
@@ -2205,7 +2244,6 @@ html.ade-page-hidden .monaco-workbench .ade-mission-editor .ade-mission-edge-gro
 	background: color-mix(in srgb, var(--vscode-editorWidget-background, #161b26) 90%, transparent);
 	border: 1px solid color-mix(in srgb, var(--vscode-foreground) 14%, transparent);
 	box-shadow: 0 10px 28px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.06);
-	backdrop-filter: blur(14px);
 	white-space: nowrap;
 	overflow: hidden;
 }
@@ -2337,11 +2375,16 @@ html.ade-page-hidden .monaco-workbench .ade-mission-editor .ade-mission-edge-gro
 	color: #7dd3fc;
 }
 
-.monaco-workbench.vs .ade-eng-console-btn.is-delivery.is-immediate,
-.monaco-workbench.hc-light .ade-eng-console-btn.is-delivery.is-immediate {
-	background: rgba(2, 132, 199, 0.14);
-	border-color: rgba(2, 132, 199, 0.5);
+.monaco-workbench.vs .ade-eng-console-btn.is-delivery.is-immediate {
+	background: rgba(2, 132, 199, 0.12);
+	border-color: rgba(2, 132, 199, 0.45);
 	color: #0369a1;
+}
+
+.monaco-workbench.hc-light .ade-eng-console-btn.is-delivery.is-immediate {
+	background: rgba(12, 74, 110, 0.09);
+	border-color: rgba(12, 74, 110, 0.44);
+	color: #0c4a6e;
 }
 
 .monaco-workbench .ade-eng-console-btn.is-danger {
@@ -2545,11 +2588,6 @@ html.ade-page-hidden .monaco-workbench .ade-mission-editor .ade-mission-edge-gro
 	color: #bae6fd;
 }
 
-.monaco-workbench.vs .ade-mission-viewport::after,
-.monaco-workbench.hc-light .ade-mission-viewport::after {
-	background: radial-gradient(ellipse at center, transparent 72%, rgba(15, 23, 42, 0.035) 100%);
-}
-
 .monaco-workbench.vs .ade-mission-file-btn,
 .monaco-workbench.vs .ade-eng-console-bar,
 .monaco-workbench.vs .ade-mission-minimap,
@@ -2568,99 +2606,101 @@ html.ade-page-hidden .monaco-workbench .ade-mission-editor .ade-mission-edge-gro
 }
 
 .monaco-workbench.vs .ade-mission-drawer-prompt-pill.has-prompts,
-.monaco-workbench.hc-light .ade-mission-drawer-prompt-pill.has-prompts {
-	background: rgba(2, 132, 199, 0.12);
-	border-color: rgba(2, 132, 199, 0.36);
-	color: #0369a1;
-}
-
 .monaco-workbench.vs .ade-mission-task-desc-id,
-.monaco-workbench.hc-light .ade-mission-task-desc-id {
-	background: rgba(2, 132, 199, 0.12);
+.monaco-workbench.vs .ade-mission-task-desc-status.status-in-progress,
+.monaco-workbench.vs .ade-eng-console-pill.is-tokens.is-active {
+	background: rgba(2, 132, 199, 0.11);
+	border: 1px solid rgba(2, 132, 199, 0.32);
 	color: #0369a1;
 }
 
-.monaco-workbench.vs .ade-mission-task-desc-status.status-in-progress,
-.monaco-workbench.hc-light .ade-mission-task-desc-status.status-in-progress {
-	background: rgba(2, 132, 199, 0.13);
-	color: #0369a1;
+.monaco-workbench.hc-light .ade-mission-drawer-prompt-pill.has-prompts,
+.monaco-workbench.hc-light .ade-mission-task-desc-id,
+.monaco-workbench.hc-light .ade-mission-task-desc-status.status-in-progress,
+.monaco-workbench.hc-light .ade-eng-console-pill.is-tokens.is-active {
+	background: rgba(12, 74, 110, 0.09);
+	border: 1px solid rgba(12, 74, 110, 0.40);
+	color: #0c4a6e;
 }
 
 .monaco-workbench.vs .ade-mission-task-desc-status.status-blocked,
-.monaco-workbench.hc-light .ade-mission-task-desc-status.status-blocked {
-	background: rgba(217, 119, 6, 0.14);
+.monaco-workbench.vs .ade-eng-console-pill.is-tokens.is-paused,
+.monaco-workbench.vs .ade-eng-console-pill.is-spend,
+.monaco-workbench.vs .ade-eng-console-pill.is-spend.is-warn,
+.monaco-workbench.vs .ade-eng-console-btn.is-pause.is-paused {
+	background: rgba(217, 119, 6, 0.12);
+	border: 1px solid rgba(217, 119, 6, 0.38);
 	color: #92400e;
 }
 
-.monaco-workbench.vs .ade-mission-task-desc-status.status-completed,
-.monaco-workbench.hc-light .ade-mission-task-desc-status.status-completed {
-	background: rgba(5, 150, 105, 0.14);
+.monaco-workbench.hc-light .ade-mission-task-desc-status.status-blocked,
+.monaco-workbench.hc-light .ade-eng-console-pill.is-tokens.is-paused,
+.monaco-workbench.hc-light .ade-eng-console-pill.is-spend,
+.monaco-workbench.hc-light .ade-eng-console-pill.is-spend.is-warn,
+.monaco-workbench.hc-light .ade-eng-console-btn.is-pause.is-paused {
+	background: rgba(120, 53, 15, 0.09);
+	border: 1px solid rgba(120, 53, 15, 0.42);
+	color: #78350f;
+}
+
+.monaco-workbench.vs .ade-mission-task-desc-status.status-completed {
+	background: rgba(5, 150, 105, 0.11);
 	color: #047857;
 }
 
-.monaco-workbench.vs .ade-eng-console-pill.is-tokens.is-active,
-.monaco-workbench.hc-light .ade-eng-console-pill.is-tokens.is-active {
-	background: rgba(2, 132, 199, 0.12);
-	border: 1px solid rgba(2, 132, 199, 0.30);
-	color: #0369a1;
-}
-
-.monaco-workbench.vs .ade-eng-console-pill.is-tokens.is-paused,
-.monaco-workbench.hc-light .ade-eng-console-pill.is-tokens.is-paused {
-	background: rgba(217, 119, 6, 0.14);
-	border: 1px solid rgba(217, 119, 6, 0.34);
-	color: #92400e;
-}
-
-.monaco-workbench.vs .ade-eng-console-pill.is-spend,
-.monaco-workbench.hc-light .ade-eng-console-pill.is-spend {
-	background: rgba(217, 119, 6, 0.11);
-	border: 1px solid rgba(217, 119, 6, 0.28);
-	color: #92400e;
-}
-
-.monaco-workbench.vs .ade-eng-console-pill.is-spend.is-warn,
-.monaco-workbench.hc-light .ade-eng-console-pill.is-spend.is-warn {
-	background: rgba(217, 119, 6, 0.16);
-	border-color: rgba(217, 119, 6, 0.44);
-	color: #92400e;
+.monaco-workbench.hc-light .ade-mission-task-desc-status.status-completed {
+	background: rgba(6, 78, 59, 0.09);
+	color: #064e3b;
 }
 
 .monaco-workbench.vs .ade-eng-console-pill.is-spend.is-tripped,
-.monaco-workbench.vs .ade-eng-console-pill.is-spend[data-budget-tripped="true"],
-.monaco-workbench.hc-light .ade-eng-console-pill.is-spend.is-tripped {
-	background: rgba(220, 38, 38, 0.13);
-	border-color: rgba(220, 38, 38, 0.45);
-	color: #b91c1c;
+.monaco-workbench.vs .ade-eng-console-pill.is-spend[data-budget-tripped="true"] {
+	background: rgba(220, 38, 38, 0.11);
+	border-color: rgba(220, 38, 38, 0.42);
+	color: #991b1b;
+}
+
+.monaco-workbench.hc-light .ade-eng-console-pill.is-spend.is-tripped,
+.monaco-workbench.hc-light .ade-eng-console-pill.is-spend[data-budget-tripped="true"] {
+	background: rgba(127, 29, 29, 0.09);
+	border-color: rgba(127, 29, 29, 0.44);
+	color: #7f1d1d;
 }
 
 .monaco-workbench.vs .ade-eng-console-btn.is-minimap.is-active,
-.monaco-workbench.hc-light .ade-eng-console-btn.is-minimap.is-active,
 .monaco-workbench.vs .ade-mission-vp-btn:hover,
 .monaco-workbench.vs .ade-mission-vp-btn.active {
-	background: rgba(2, 132, 199, 0.14);
+	background: rgba(2, 132, 199, 0.12);
 	border-color: rgba(2, 132, 199, 0.42);
 	color: #0369a1;
 }
 
-.monaco-workbench.vs .ade-eng-console-btn.is-pause.is-paused,
-.monaco-workbench.hc-light .ade-eng-console-btn.is-pause.is-paused {
-	background: rgba(217, 119, 6, 0.15);
-	border-color: rgba(217, 119, 6, 0.52);
-	color: #92400e;
+.monaco-workbench.hc-light .ade-eng-console-btn.is-minimap.is-active {
+	background: rgba(12, 74, 110, 0.10);
+	border-color: rgba(12, 74, 110, 0.44);
+	color: #0c4a6e;
 }
 
 .monaco-workbench.vs .ade-eng-console-btn.is-danger,
-.monaco-workbench.hc-light .ade-eng-console-btn.is-danger,
 .monaco-workbench.vs .ade-mission-selection-hud-btn.danger {
 	color: #b91c1c;
 	border-color: rgba(220, 38, 38, 0.36);
 }
 
-.monaco-workbench.vs .ade-eng-console-btn.is-danger.is-confirming,
-.monaco-workbench.hc-light .ade-eng-console-btn.is-danger.is-confirming {
+.monaco-workbench.hc-light .ade-eng-console-btn.is-danger {
+	color: #7f1d1d;
+	border-color: rgba(127, 29, 29, 0.44);
+}
+
+.monaco-workbench.vs .ade-eng-console-btn.is-danger.is-confirming {
 	background: #dc2626;
 	border-color: #991b1b;
+	color: #ffffff;
+}
+
+.monaco-workbench.hc-light .ade-eng-console-btn.is-danger.is-confirming {
+	background: #991b1b;
+	border-color: #7f1d1d;
 	color: #ffffff;
 }
 
@@ -2860,7 +2900,6 @@ html.ade-page-hidden .monaco-workbench .ade-mission-editor .ade-mission-edge-gro
 	color: var(--vscode-foreground);
 	background: color-mix(in srgb, var(--vscode-editorWidget-background, #181d27) 90%, transparent);
 	border: 1px solid color-mix(in srgb, var(--vscode-foreground) 14%, transparent);
-	backdrop-filter: blur(12px);
 	box-shadow: 0 6px 18px rgba(0, 0, 0, 0.22);
 }
 
@@ -2874,7 +2913,6 @@ html.ade-page-hidden .monaco-workbench .ade-mission-editor .ade-mission-edge-gro
 	border-radius: 9px;
 	background: color-mix(in srgb, var(--vscode-editorWidget-background, #181d27) 90%, transparent);
 	border: 1px solid color-mix(in srgb, var(--vscode-foreground) 14%, transparent);
-	backdrop-filter: blur(12px);
 	box-shadow: 0 6px 18px rgba(0, 0, 0, 0.22);
 }
 
@@ -2959,7 +2997,6 @@ html.ade-page-hidden .monaco-workbench .ade-mission-editor .ade-mission-edge-gro
 	background: color-mix(in srgb, var(--vscode-editorWidget-background, #141925) 94%, transparent);
 	border: 1px solid color-mix(in srgb, #38bdf8 34%, color-mix(in srgb, var(--vscode-foreground) 14%, transparent));
 	box-shadow: 0 20px 48px rgba(0, 0, 0, 0.38);
-	backdrop-filter: blur(14px);
 }
 
 .monaco-workbench .ade-empty-l1-icon-wrap {
@@ -3044,4 +3081,568 @@ html.ade-page-hidden .monaco-workbench .ade-mission-editor .ade-mission-edge-gro
 	border-color: rgba(248, 113, 113, 0.65);
 	color: #fecaca;
 	background: rgba(48, 14, 18, 0.96);
+}
+
+/* ============================================================================
+ * Minimap Custom Node Color Variable & Architectural Light Theme Overhaul
+ * (.monaco-workbench.vs & .monaco-workbench.hc-light)
+ * ============================================================================ */
+
+.monaco-workbench .ade-mission-minimap-node.has-custom-color {
+	fill: var(--ade-mission-accent);
+	fill-opacity: 0.68;
+	stroke: var(--ade-mission-accent);
+}
+
+.monaco-workbench .ade-mission-minimap-node.has-custom-color.state-active,
+.monaco-workbench .ade-mission-minimap-node.has-custom-color.state-working {
+	fill-opacity: 0.92;
+}
+
+.monaco-workbench .ade-mission-minimap-node.has-custom-color.is-selected {
+	stroke: #e0f2fe;
+	stroke-width: 1.6;
+}
+
+.monaco-workbench.vs .ade-mission-editor,
+.monaco-workbench.vs .ade-mission-viewport {
+	background-color: #F6F8FB;
+	--ade-mission-accent: #0284C7;
+	--ade-mission-out: #059669;
+	--ade-mission-gate: #D97706;
+}
+
+.monaco-workbench.vs .ade-mission-grid-tile {
+	background-image:
+		radial-gradient(circle, rgba(15, 23, 42, 0.14) 1.15px, transparent 1.35px),
+		radial-gradient(circle, rgba(15, 23, 42, 0.08) 0.85px, transparent 1.05px);
+}
+
+.monaco-workbench.hc-light .ade-mission-editor,
+.monaco-workbench.hc-light .ade-mission-viewport {
+	background-color: #F8FAFC;
+	--ade-mission-accent: #0369A1;
+	--ade-mission-out: #047857;
+	--ade-mission-gate: #B45309;
+}
+
+.monaco-workbench.vs .ade-mission-grid-svg .ade-grid-minor-dots,
+.monaco-workbench.hc-light .ade-mission-grid-svg .ade-grid-minor-dots {
+	fill: rgba(15, 23, 42, 0.13);
+}
+
+.monaco-workbench.vs .ade-mission-grid-svg .ade-grid-major-dot,
+.monaco-workbench.hc-light .ade-mission-grid-svg .ade-grid-major-dot {
+	fill: rgba(15, 23, 42, 0.22);
+}
+
+.monaco-workbench.hc-light .ade-mission-file-btn,
+.monaco-workbench.hc-light .ade-eng-console-bar,
+.monaco-workbench.hc-light .ade-mission-minimap,
+.monaco-workbench.hc-light .ade-mission-selection-hud,
+.monaco-workbench.hc-light .ade-mission-search-bar,
+.monaco-workbench.hc-light .ade-orch-layout-menu,
+.monaco-workbench.hc-light .ade-mission-file-drawer,
+.monaco-workbench.vs .ade-mission-empty-hint,
+.monaco-workbench.hc-light .ade-mission-empty-hint {
+	background: rgba(255, 255, 255, 0.94);
+	border-color: rgba(15, 23, 42, 0.14);
+	box-shadow: 0 12px 30px -6px rgba(15, 23, 42, 0.10), 0 2px 6px rgba(15, 23, 42, 0.05);
+}
+
+.monaco-workbench.vs .ade-mission-file-dot,
+.monaco-workbench.hc-light .ade-mission-file-dot {
+	background: #059669;
+	box-shadow: 0 0 0 2px rgba(5, 150, 105, 0.18);
+}
+
+.monaco-workbench.vs .ade-mission-file-drawer-status.error {
+	color: #B91C1C;
+}
+
+.monaco-workbench.hc-light .ade-mission-file-drawer-status.error,
+.monaco-workbench.hc-light .ade-mission-selection-hud-btn.danger {
+	color: #7F1D1D;
+}
+
+.monaco-workbench.vs .ade-mission-core-context,
+.monaco-workbench.vs .ade-mission-ctx-tokens {
+	color: #475569;
+}
+
+.monaco-workbench.hc-light .ade-mission-core-context,
+.monaco-workbench.hc-light .ade-mission-ctx-tokens {
+	color: #334155;
+}
+
+.monaco-workbench.vs .ade-mission-rank-pill,
+.monaco-workbench.hc-light .ade-mission-rank-pill {
+	color: #334155;
+	background: rgba(15, 23, 42, 0.06);
+	border-color: rgba(15, 23, 42, 0.14);
+}
+
+.monaco-workbench.vs .ade-mission-canvas-alert-action,
+.monaco-workbench.hc-light .ade-mission-canvas-alert-action {
+	background: rgba(255, 255, 255, 0.88);
+	border: 1px solid currentColor;
+	color: inherit;
+	box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
+}
+
+.monaco-workbench.vs .ade-mission-canvas-alert-close:hover,
+.monaco-workbench.hc-light .ade-mission-canvas-alert-close:hover {
+	background: rgba(15, 23, 42, 0.08);
+}
+
+.monaco-workbench.vs .ade-mission-join-dot.is-pending,
+.monaco-workbench.hc-light .ade-mission-join-dot.is-pending {
+	background: #D97706;
+}
+
+.monaco-workbench.vs .ade-mission-gate-meta {
+	color: #92400E;
+}
+
+.monaco-workbench.hc-light .ade-mission-gate-meta {
+	color: #78350F;
+}
+
+.monaco-workbench.vs .ade-mission-blocked-countdown.is-overdue {
+	color: #B91C1C;
+	font-weight: 600;
+}
+
+.monaco-workbench.hc-light .ade-mission-blocked-countdown.is-overdue {
+	color: #7F1D1D;
+	font-weight: 600;
+}
+
+.monaco-workbench.vs .ade-mission-recovery-btn.check-fail {
+	background: #FFFBEB;
+	border-color: rgba(217, 119, 6, 0.42);
+	color: #92400E;
+	box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
+}
+
+.monaco-workbench.hc-light .ade-mission-recovery-btn.check-fail {
+	background: #FFFBEB;
+	border-color: rgba(120, 53, 15, 0.46);
+	color: #78350F;
+	box-shadow: none;
+}
+
+.monaco-workbench.vs .ade-mission-node.is-multi-selected .ade-mission-node-card,
+.monaco-workbench.hc-light .ade-mission-node.is-multi-selected .ade-mission-node-card {
+	border-color: #0284C7;
+	box-shadow: 0 0 0 2px rgba(2, 132, 199, 0.20), 0 10px 24px -6px rgba(15, 23, 42, 0.10);
+}
+
+.monaco-workbench.vs .ade-mission-node.is-search-match .ade-mission-node-card,
+.monaco-workbench.hc-light .ade-mission-node.is-search-match .ade-mission-node-card,
+.monaco-workbench.vs .ade-mission-node.is-search-active .ade-mission-node-card,
+.monaco-workbench.hc-light .ade-mission-node.is-search-active .ade-mission-node-card {
+	border-color: #D97706;
+	box-shadow: 0 0 0 2px rgba(217, 119, 6, 0.24), 0 10px 24px -6px rgba(15, 23, 42, 0.10);
+}
+
+.monaco-workbench.hc-light .ade-mission-vp-btn:hover,
+.monaco-workbench.hc-light .ade-mission-vp-btn.active {
+	background: rgba(12, 74, 110, 0.10);
+	border-color: rgba(12, 74, 110, 0.44);
+	color: #0C4A6E;
+}
+
+.monaco-workbench.vs .ade-mission-minimap-edge.is-fail,
+.monaco-workbench.hc-light .ade-mission-minimap-edge.is-fail {
+	stroke: rgba(220, 38, 38, 0.78);
+}
+
+.monaco-workbench.hc-light .ade-mission-minimap-edge {
+	stroke: rgba(71, 85, 105, 0.58);
+}
+
+.monaco-workbench.hc-light .ade-mission-minimap-node {
+	fill: rgba(148, 163, 184, 0.55);
+	stroke: rgba(15, 23, 42, 0.36);
+}
+
+.monaco-workbench.vs .ade-mission-minimap-node.state-queued,
+.monaco-workbench.hc-light .ade-mission-minimap-node.state-queued {
+	fill: rgba(99, 102, 241, 0.26);
+	stroke: #4F46E5;
+}
+
+.monaco-workbench.vs .ade-mission-minimap-node.state-failed,
+.monaco-workbench.hc-light .ade-mission-minimap-node.state-failed {
+	fill: rgba(220, 38, 38, 0.28);
+	stroke: #B91C1C;
+}
+
+.monaco-workbench.vs .ade-mission-minimap-node.has-custom-color,
+.monaco-workbench.hc-light .ade-mission-minimap-node.has-custom-color {
+	fill: color-mix(in srgb, var(--ade-mission-accent) 78%, #FFFFFF);
+	fill-opacity: 0.88;
+	stroke: color-mix(in srgb, var(--ade-mission-accent) 76%, #0F172A);
+}
+
+.monaco-workbench.vs .ade-mission-minimap-node.is-selected,
+.monaco-workbench.hc-light .ade-mission-minimap-node.is-selected,
+.monaco-workbench.vs .ade-mission-minimap-node.has-custom-color.is-selected,
+.monaco-workbench.hc-light .ade-mission-minimap-node.has-custom-color.is-selected {
+	stroke: #0284C7;
+	stroke-width: 1.65;
+}
+
+.monaco-workbench.vs .ade-mission-minimap-viewport,
+.monaco-workbench.hc-light .ade-mission-minimap-viewport {
+	fill: rgba(2, 132, 199, 0.10);
+	stroke: #0284C7;
+}
+
+/* Project Canvas Top Toolbar, Onboarding, Search & Toast — Light & HC-Light */
+.monaco-workbench.vs .ade-canvas-project-badge,
+.monaco-workbench.vs .ade-canvas-seg-group,
+.monaco-workbench.hc-light .ade-canvas-project-badge,
+.monaco-workbench.hc-light .ade-canvas-seg-group {
+	background: rgba(255, 255, 255, 0.88);
+	backdrop-filter: blur(20px) saturate(1.8);
+	border: 1px solid rgba(15, 23, 42, 0.09);
+	box-shadow: 0 4px 14px -2px rgba(15, 23, 42, 0.07), 0 1px 2px rgba(15, 23, 42, 0.04);
+	color: #0F172A;
+}
+
+.monaco-workbench.vs .ade-canvas-seg-btn,
+.monaco-workbench.vs .ade-canvas-toolbar-btn,
+.monaco-workbench.vs .ade-canvas-icon-btn,
+.monaco-workbench.vs .ade-canvas-zoom-readout {
+	color: #475569;
+}
+
+.monaco-workbench.vs .ade-canvas-zoom-readout {
+	color: #334155;
+}
+
+.monaco-workbench.vs .ade-canvas-seg-btn:hover:not(:disabled),
+.monaco-workbench.vs .ade-canvas-toolbar-btn:hover:not(:disabled),
+.monaco-workbench.vs .ade-canvas-icon-btn:hover:not(:disabled),
+.monaco-workbench.vs .ade-canvas-zoom-readout:hover:not(:disabled),
+.monaco-workbench.hc-light .ade-canvas-seg-btn:hover:not(:disabled),
+.monaco-workbench.hc-light .ade-canvas-toolbar-btn:hover:not(:disabled),
+.monaco-workbench.hc-light .ade-canvas-icon-btn:hover:not(:disabled),
+.monaco-workbench.hc-light .ade-canvas-zoom-readout:hover:not(:disabled) {
+	color: #0F172A;
+	background: rgba(15, 23, 42, 0.055);
+}
+
+.monaco-workbench.hc-light .ade-canvas-seg-btn,
+.monaco-workbench.hc-light .ade-canvas-toolbar-btn,
+.monaco-workbench.hc-light .ade-canvas-icon-btn,
+.monaco-workbench.hc-light .ade-canvas-zoom-readout,
+.monaco-workbench.hc-light .ade-canvas-search-count {
+	color: #1E293B;
+}
+
+.monaco-workbench.vs .ade-canvas-search-count {
+	color: #475569;
+}
+
+.monaco-workbench.vs .ade-canvas-seg-btn.is-active,
+.monaco-workbench.vs .ade-canvas-icon-btn.is-active {
+	color: #0369A1;
+	background: rgba(2, 132, 199, 0.10);
+	border-color: rgba(2, 132, 199, 0.28);
+}
+
+.monaco-workbench.hc-light .ade-canvas-seg-btn.is-active,
+.monaco-workbench.hc-light .ade-canvas-icon-btn.is-active {
+	color: #0C4A6E;
+	background: rgba(12, 74, 110, 0.11);
+	border-color: rgba(12, 74, 110, 0.38);
+}
+
+.monaco-workbench.vs .ade-canvas-toolbar-btn.is-primary {
+	color: #FFFFFF;
+	background: #0369A1;
+	border-color: #075985;
+	box-shadow: 0 1px 2px rgba(3, 105, 161, 0.22);
+}
+
+.monaco-workbench.hc-light .ade-canvas-toolbar-btn.is-primary {
+	color: #FFFFFF;
+	background: #075985;
+	border-color: #0C4A6E;
+	box-shadow: none;
+}
+
+.monaco-workbench.vs .ade-canvas-toolbar-btn.is-primary:hover:not(:disabled),
+.monaco-workbench.hc-light .ade-canvas-toolbar-btn.is-primary:hover:not(:disabled) {
+	color: #FFFFFF;
+	background: #0C4A6E;
+	border-color: #082F49;
+}
+
+.monaco-workbench.vs .ade-empty-l1-onboarding-card,
+.monaco-workbench.hc-light .ade-empty-l1-onboarding-card {
+	background: #FFFFFF;
+	border: 1px solid rgba(15, 23, 42, 0.12);
+	box-shadow: 0 20px 44px -10px rgba(15, 23, 42, 0.10), 0 4px 12px rgba(15, 23, 42, 0.05);
+}
+
+.monaco-workbench.vs .ade-empty-l1-icon-wrap {
+	background: rgba(2, 132, 199, 0.09);
+	border-color: rgba(2, 132, 199, 0.26);
+	color: #0369A1;
+}
+
+.monaco-workbench.hc-light .ade-empty-l1-icon-wrap {
+	background: rgba(12, 74, 110, 0.10);
+	border-color: rgba(12, 74, 110, 0.36);
+	color: #0C4A6E;
+}
+
+.monaco-workbench.vs .ade-empty-l1-desc,
+.monaco-workbench.vs .ade-mission-empty-hint,
+.monaco-workbench.vs .ade-mission-minimap-empty,
+.monaco-workbench.vs .ade-mission-minimap-scale {
+	color: #475569;
+}
+
+.monaco-workbench.hc-light .ade-empty-l1-desc,
+.monaco-workbench.hc-light .ade-mission-empty-hint,
+.monaco-workbench.hc-light .ade-mission-minimap-empty,
+.monaco-workbench.hc-light .ade-mission-minimap-scale {
+	color: #1E293B;
+}
+
+.monaco-workbench.vs .ade-canvas-search-bar,
+.monaco-workbench.hc-light .ade-canvas-search-bar {
+	background: rgba(255, 255, 255, 0.94);
+	backdrop-filter: blur(20px) saturate(1.8);
+	border: 1px solid rgba(15, 23, 42, 0.11);
+	box-shadow: 0 12px 28px -6px rgba(15, 23, 42, 0.11), 0 2px 6px rgba(15, 23, 42, 0.05);
+}
+
+.monaco-workbench.vs .ade-canvas-feedback-toast,
+.monaco-workbench.hc-light .ade-canvas-feedback-toast {
+	background: rgba(255, 255, 255, 0.96);
+	color: #0F172A;
+	border: 1px solid rgba(2, 132, 199, 0.30);
+	box-shadow: 0 12px 28px -6px rgba(15, 23, 42, 0.14), 0 2px 6px rgba(15, 23, 42, 0.06);
+}
+
+.monaco-workbench.vs .ade-canvas-feedback-toast.is-error {
+	background: #FEF2F2;
+	color: #991B1B;
+	border-color: rgba(220, 38, 38, 0.35);
+}
+
+.monaco-workbench.hc-light .ade-canvas-feedback-toast.is-error {
+	background: #FEF2F2;
+	color: #7F1D1D;
+	border-color: rgba(127, 29, 29, 0.44);
+}
+
+.monaco-workbench.vs .ade-canvas-search-bar input,
+.monaco-workbench.hc-light .ade-canvas-search-bar input,
+.monaco-workbench.vs .ade-mission-search-bar input,
+.monaco-workbench.hc-light .ade-mission-search-bar input {
+	background: #FFFFFF;
+	color: #0F172A;
+	border-color: rgba(15, 23, 42, 0.18);
+}
+
+.monaco-workbench.vs .ade-canvas-search-bar input::placeholder,
+.monaco-workbench.vs .ade-mission-search-bar input::placeholder {
+	color: #475569;
+	opacity: 1;
+}
+
+.monaco-workbench.hc-light .ade-canvas-search-bar input::placeholder,
+.monaco-workbench.hc-light .ade-mission-search-bar input::placeholder {
+	color: #334155;
+	opacity: 1;
+}
+
+.monaco-workbench.hc-light .ade-mission-token-puck {
+	background: #f0f9ff;
+	border-color: rgba(12, 74, 110, 0.52);
+	color: #0c4a6e;
+	box-shadow: none;
+}
+
+.monaco-workbench.hc-light .ade-mission-token-puck.status-active,
+.monaco-workbench.hc-light .ade-mission-token-puck.wave-color-0.status-active,
+.monaco-workbench.hc-light .ade-mission-recovery-btn.retry {
+	background: #f0f9ff;
+	border-color: rgba(12, 74, 110, 0.56);
+	color: #0c4a6e;
+}
+
+.monaco-workbench.hc-light .ade-mission-token-puck.wave-color-1.status-active,
+.monaco-workbench.hc-light .ade-mission-recovery-btn.guided-retry {
+	background: #f5f3ff;
+	border-color: rgba(76, 29, 149, 0.52);
+	color: #4c1d95;
+}
+
+.monaco-workbench.hc-light .ade-mission-token-puck.wave-color-2.status-active,
+.monaco-workbench.hc-light .ade-mission-token-puck.status-completed {
+	background: #ecfdf5;
+	border-color: rgba(6, 78, 59, 0.52);
+	color: #064e3b;
+}
+
+.monaco-workbench.hc-light .ade-mission-token-puck.wave-color-3.status-active,
+.monaco-workbench.hc-light .ade-mission-token-puck.status-blocked,
+.monaco-workbench.hc-light .ade-mission-token-puck.status-waiting-join,
+.monaco-workbench.hc-light .ade-mission-token-puck.status-waiting-gate,
+.monaco-workbench.hc-light .ade-mission-join-capsule,
+.monaco-workbench.hc-light .ade-mission-trigger-badge,
+.monaco-workbench.hc-light .ade-mission-blocked-strip {
+	background: #fffbeb;
+	border-color: rgba(120, 53, 15, 0.52);
+	color: #78350f;
+	box-shadow: none;
+}
+
+.monaco-workbench.hc-light .ade-mission-token-puck.wave-color-4.status-active {
+	background: #fdf2f8;
+	border-color: rgba(131, 24, 67, 0.52);
+	color: #831843;
+}
+
+.monaco-workbench.hc-light .ade-mission-token-puck.wave-color-5.status-active {
+	background: #ecfeff;
+	border-color: rgba(19, 78, 74, 0.52);
+	color: #134e4a;
+}
+
+.monaco-workbench.hc-light .ade-orch-puck-chip {
+	border-left-color: rgba(15, 23, 42, 0.28);
+}
+
+.monaco-workbench.hc-light .ade-orch-puck-chip.is-nudge {
+	color: #78350f;
+}
+
+.monaco-workbench.hc-light .ade-mission-token-puck.status-queued {
+	background: #eef2ff;
+	border-color: rgba(49, 46, 129, 0.52);
+	color: #312e81;
+}
+
+.monaco-workbench.hc-light .ade-mission-token-puck.status-frozen-failed,
+.monaco-workbench.hc-light .ade-mission-failed-strip,
+.monaco-workbench.hc-light .ade-mission-recovery-btn.recall {
+	background: #fef2f2;
+	border-color: rgba(127, 29, 29, 0.52);
+	color: #7f1d1d;
+}
+
+.monaco-workbench.hc-light .ade-mission-token-puck.status-recalled {
+	background: #f1f5f9;
+	border-color: rgba(15, 23, 42, 0.36);
+	color: #1e293b;
+}
+
+.monaco-workbench.hc-light .ade-mission-token-puck-extra,
+.monaco-workbench.hc-light .ade-mission-blocked-chip {
+	background: rgba(15, 23, 42, 0.08);
+	color: inherit;
+}
+
+/* Semantic Zoom LOD (0.75 / 0.45) */
+.monaco-workbench .ade-mission-world.zoom-lod-mid .ade-mission-pill-caret,
+.monaco-workbench .ade-mission-world.zoom-lod-mid .ade-mission-finops-telemetry {
+	display: none;
+}
+
+.monaco-workbench .ade-mission-world.zoom-lod-low .ade-mission-core-model-row,
+.monaco-workbench .ade-mission-world.zoom-lod-low .ade-mission-ctx-row,
+.monaco-workbench .ade-mission-world.zoom-lod-low .ade-mission-node-footer,
+.monaco-workbench .ade-mission-world.zoom-lod-low .ade-orch-top-right-wrap {
+	display: none;
+}
+
+/* Minimap Active Status Pulse Dots */
+@keyframes adeMinimapPulse {
+	0%, 100% { opacity: 1; }
+	50% { opacity: 0.35; }
+}
+
+.monaco-workbench .ade-mission-minimap-pulse-dot {
+	fill: #38bdf8;
+	stroke: rgba(15, 23, 42, 0.85);
+	stroke-width: 0.8;
+	animation: adeMinimapPulse 1.6s ease-in-out infinite;
+}
+
+/* Hold-Space X-Ray Overlay & 1..9 Quick Split Badges */
+.monaco-workbench .ade-mission-viewport.is-xray-active .ade-mission-node:not(.kind-staff) {
+	opacity: 0.35;
+}
+
+.monaco-workbench .ade-xray-slot-badge {
+	position: absolute;
+	top: -9px;
+	left: -9px;
+	z-index: 20;
+	min-width: 22px;
+	height: 22px;
+	padding: 0 5px;
+	box-sizing: border-box;
+	border-radius: 7px;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	font-family: var(--vscode-editor-font-family);
+	font-size: 11px;
+	font-weight: 700;
+	color: #0b1120;
+	background: #38bdf8;
+	box-shadow: 0 4px 12px rgba(56, 189, 248, 0.45);
+	pointer-events: none;
+}
+
+.monaco-workbench .ade-xray-hud {
+	position: absolute;
+	bottom: 16px;
+	left: 50%;
+	transform: translateX(-50%);
+	z-index: 38;
+	padding: 6px 14px;
+	border-radius: 999px;
+	font-size: 11.5px;
+	font-weight: 600;
+	color: #e0f2fe;
+	background: rgba(12, 20, 34, 0.92);
+	border: 1px solid rgba(56, 189, 248, 0.48);
+	box-shadow: 0 8px 24px rgba(0, 0, 0, 0.42);
+	pointer-events: none;
+}
+
+.monaco-workbench .ade-xray-hud[hidden] {
+	display: none;
+}
+
+/* Multi-Select Figma Alignment Bar */
+.monaco-workbench .ade-canvas-align-bar {
+	position: absolute;
+	bottom: 18px;
+	left: 50%;
+	transform: translateX(-50%);
+	z-index: 36;
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	padding: 4px 6px;
+	border-radius: 10px;
+	background: color-mix(in srgb, var(--vscode-editorWidget-background, #161c28) 94%, transparent);
+	border: 1px solid color-mix(in srgb, var(--vscode-foreground) 16%, transparent);
+	box-shadow: 0 10px 28px rgba(0, 0, 0, 0.36);
+}
+
+.monaco-workbench .ade-canvas-align-bar[hidden] {
+	display: none;
 }

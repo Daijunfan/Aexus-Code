@@ -28,11 +28,13 @@ import { ICreateTerminalOptions, ITerminalConfigurationService, ITerminalGroupSe
 import { TerminalGridConfiguratorPopover } from '../../browser/terminalGridConfigurator.js';
 import { TerminalGroup } from '../../browser/terminalGroup.js';
 import {
+	buildExistingTerminalTargetUri,
 	clampGridDimensions,
 	computeOptimalGridForCount,
 	ITerminalGridLayoutService,
 	MAX_GRID_CELLS,
 	normalizeGridPreset,
+	parseExistingTerminalInstanceId,
 	resizeGridCells,
 	TerminalGridLayoutService,
 } from '../../browser/terminalGridLayoutService.js';
@@ -114,10 +116,16 @@ function createFakeInstance(id: number, config: IShellLaunchConfig, store: Pick<
 suite('Terminal 2D Grid Layout & Multi-Host Control', () => {
 	const store = ensureNoDisposablesAreLeakedInTestSuite();
 
-	test('pure grid dimension helpers clamp bounds, compute balanced matrices, and preserve cell bindings', () => {
+	test('pure grid dimension helpers allow free-form R×C matrices without artificial 16-cell cap and preserve cell bindings', () => {
 		assert.deepStrictEqual(clampGridDimensions(0, -3), { rows: 1, cols: 1 });
 		assert.deepStrictEqual(clampGridDimensions(2, 3), { rows: 2, cols: 3 });
-		const clampedHuge = clampGridDimensions(6, 6);
+		assert.deepStrictEqual(clampGridDimensions(3, 3), { rows: 3, cols: 3 });
+		assert.deepStrictEqual(clampGridDimensions(4, 4), { rows: 4, cols: 4 });
+		assert.deepStrictEqual(clampGridDimensions(5, 5), { rows: 5, cols: 5 });
+		assert.deepStrictEqual(clampGridDimensions(6, 6), { rows: 6, cols: 6 });
+		assert.deepStrictEqual(clampGridDimensions(8, 3), { rows: 8, cols: 3 });
+		assert.deepStrictEqual(clampGridDimensions(8, 4), { rows: 8, cols: 4 });
+		const clampedHuge = clampGridDimensions(50, 50);
 		assert.ok(clampedHuge.rows * clampedHuge.cols <= MAX_GRID_CELLS);
 
 		assert.deepStrictEqual(computeOptimalGridForCount(1), { rows: 1, cols: 1 });
@@ -127,23 +135,30 @@ suite('Terminal 2D Grid Layout & Multi-Host Control', () => {
 		assert.deepStrictEqual(computeOptimalGridForCount(5), { rows: 2, cols: 3 });
 		assert.deepStrictEqual(computeOptimalGridForCount(6), { rows: 2, cols: 3 });
 		assert.deepStrictEqual(computeOptimalGridForCount(9), { rows: 3, cols: 3 });
+		assert.deepStrictEqual(computeOptimalGridForCount(16), { rows: 4, cols: 4 });
+		assert.deepStrictEqual(computeOptimalGridForCount(25), { rows: 5, cols: 5 });
 
-		const resized = resizeGridCells([{ targetUri: 'aexus-ssh://bupt208/home/dev', label: 'bupt208' }], 2, 2);
-		assert.strictEqual(resized.length, 4);
+		assert.strictEqual(buildExistingTerminalTargetUri(42), 'existing:42');
+		assert.strictEqual(parseExistingTerminalInstanceId('existing:42'), 42);
+		assert.strictEqual(parseExistingTerminalInstanceId('active'), undefined);
+
+		const resized = resizeGridCells([{ targetUri: 'aexus-ssh://bupt208/home/dev', label: 'bupt208' }], 5, 5);
+		assert.strictEqual(resized.length, 25);
 		assert.strictEqual(resized[0].targetUri, 'aexus-ssh://bupt208/home/dev');
 		assert.strictEqual(resized[1].targetUri, 'active');
 
 		const normalized = normalizeGridPreset({
-			name: 'GPU Cluster',
-			rows: 2,
-			cols: 2,
+			name: 'GPU Cluster 5x5',
+			rows: 5,
+			cols: 5,
 			broadcastInput: true,
-			cells: [{ targetUri: 'aexus-ssh://gpu1/work' }, { targetUri: 'aexus-ssh://gpu2/work' }],
+			cells: [{ targetUri: 'aexus-ssh://gpu1/work' }, { targetUri: 'existing:7', instanceId: 7 }],
 		});
 		assert.ok(normalized);
-		assert.strictEqual(normalized.rows, 2);
-		assert.strictEqual(normalized.cols, 2);
-		assert.strictEqual(normalized.cells.length, 4);
+		assert.strictEqual(normalized.rows, 5);
+		assert.strictEqual(normalized.cols, 5);
+		assert.strictEqual(normalized.cells.length, 25);
+		assert.strictEqual(normalized.cells[1].instanceId, 7);
 		assert.strictEqual(normalized.broadcastInput, true);
 		assert.strictEqual(normalizeGridPreset({ rows: 2, cols: 2 }), undefined);
 	});
@@ -371,10 +386,82 @@ suite('Terminal 2D Grid Layout & Multi-Host Control', () => {
 		assert.strictEqual(matrixBtns.length, 16);
 		// Click 2x3 matrix cell (row 2, col 3 -> index 6)
 		matrixBtns[6].click();
-		const cellSelects = document.querySelectorAll<HTMLSelectElement>('.terminal-grid-cell-select');
-		assert.strictEqual(cellSelects.length, 6);
+		assert.strictEqual(document.querySelectorAll('.terminal-grid-cell-select').length, 6);
+		// Type 5 into Rows & Cols numeric stepper inputs -> 25 cells (no 16-cell cap)
+		const stepperInputs = document.querySelectorAll<HTMLInputElement>('.terminal-grid-stepper-input');
+		assert.strictEqual(stepperInputs.length, 2);
+		stepperInputs[0].value = '5';
+		stepperInputs[0].dispatchEvent(new window.Event('change', { bubbles: true }));
+		const updatedStepperInputs = document.querySelectorAll<HTMLInputElement>('.terminal-grid-stepper-input');
+		updatedStepperInputs[1].value = '5';
+		updatedStepperInputs[1].dispatchEvent(new window.Event('change', { bubbles: true }));
+		assert.strictEqual(document.querySelectorAll('.terminal-grid-cell-select').length, 25);
+		const coordLabels = document.querySelectorAll<HTMLElement>('.terminal-grid-cell-index');
+		assert.strictEqual(coordLabels[0].textContent, 'R1·C1');
+		assert.strictEqual(coordLabels[24].textContent, 'R5·C5');
 		popover.close();
 		assert.strictEqual(closed, true);
 		assert.strictEqual(document.querySelector('.terminal-grid-config-overlay'), null);
+	});
+
+	test('TerminalGroup preserves 2x2 and 2x1 gridDimensions while unattached (hidden Panel / ADE mode) and replays matrix upon attachToElement', () => {
+		const services = workbenchInstantiationService(undefined, store);
+		let nextId = 100;
+		const makePersistableFake = (cfg: IShellLaunchConfig) => {
+			const base = createFakeInstance(nextId++, cfg, store);
+			Object.defineProperty(base, 'persistentProcessId', { value: base.instanceId });
+			Object.defineProperty(base, 'shouldPersist', { value: true });
+			return base;
+		};
+		services.stub(ITerminalInstanceService, {
+			createInstance: (cfg: IShellLaunchConfig) => makePersistableFake(cfg),
+		});
+		services.stub(ITerminalConfigurationService, {
+			config: { enableBell: false } as unknown as ITerminalConfigurationService['config'],
+			getFont: () => ({ charWidth: 8, charHeight: 16 } as ReturnType<ITerminalConfigurationService['getFont']>),
+		});
+		services.stub(IWorkbenchLayoutService, {
+			getPanelPosition: () => Position.BOTTOM,
+			getSideBarPosition: () => Position.LEFT,
+			resizePart: () => { },
+		});
+		services.stub(IViewDescriptorService, {
+			getViewLocationById: () => ViewContainerLocation.Panel,
+		});
+		services.stub(IPaneCompositePartService, {
+			getPartId: () => Parts.PANEL_PART,
+		});
+
+		// Unattached group (container === undefined, simulating _recreateTerminalGroup while Panel is hidden or in ADE mode)
+		const p1 = makePersistableFake({ name: 'Mac · Local' });
+		const group = store.add(services.createInstance(TerminalGroup, undefined, p1));
+		group.split({ name: 'bupt208', hostLabel: 'bupt208', isRemotePty: true });
+		group.split({ name: 'kali-Linux1', hostLabel: 'kali-Linux1', isRemotePty: true });
+		group.split({ name: 'bupt-rig', hostLabel: 'bupt-rig', hostOs: 'windows', isRemotePty: true });
+		group.arrangeAsGrid(2, 2);
+
+		// Before attachToElement, gridDimensions & getLayoutInfo must preserve 2x2 instead of collapsing to 1x4
+		assert.deepStrictEqual(group.gridDimensions, { rows: 2, cols: 2 });
+		assert.deepStrictEqual(group.getLayoutInfo(true).gridDimensions, { rows: 2, cols: 2 });
+
+		// Attach to DOM later -> must replay 2x2 matrix automatically
+		const hostEl = document.createElement('div');
+		hostEl.style.width = '800px';
+		hostEl.style.height = '400px';
+		document.body.appendChild(hostEl);
+		store.add({ dispose: () => hostEl.remove() });
+
+		group.attachToElement(hostEl);
+		group.layout(800, 400);
+		assert.deepStrictEqual(group.gridDimensions, { rows: 2, cols: 2 });
+		assert.strictEqual(p1.lastLayout?.width, 400);
+		assert.strictEqual(p1.lastLayout?.height, 176);
+
+		// Also verify 2x1 vertical stack in horizontal panel persists gridDimensions
+		const s1 = makePersistableFake({ name: 'Top' });
+		const stackGroup = store.add(services.createInstance(TerminalGroup, undefined, s1));
+		stackGroup.split({ name: 'Bottom' }, 'down');
+		stackGroup.arrangeAsGrid(2, 1);
+		assert.deepStrictEqual(stackGroup.getLayoutInfo(false).gridDimensions, { rows: 2, cols: 1 });
 	});
 });

@@ -508,7 +508,7 @@ export const ORCHESTRATION_ANCHOR_SIDES: readonly OrchestrationAnchorSide[] = ['
 export const ORCHESTRATION_SLOTS_PER_SIDE = 5;
 
 export const ORCH_STAFF_CARD_WIDTH = 344;
-export const ORCH_STAFF_CARD_HEIGHT = 188;
+export const ORCH_STAFF_CARD_HEIGHT = 276;
 export const ORCH_WHITEBOARD_CARD_WIDTH = 276;
 export const ORCH_WHITEBOARD_CARD_HEIGHT = 164;
 
@@ -517,7 +517,7 @@ export const ORCHESTRATION_STAFF_NODE_HEIGHT = ORCH_STAFF_CARD_HEIGHT;
 export const ORCHESTRATION_WHITEBOARD_NODE_WIDTH = ORCH_WHITEBOARD_CARD_WIDTH;
 export const ORCHESTRATION_WHITEBOARD_NODE_HEIGHT = ORCH_WHITEBOARD_CARD_HEIGHT;
 
-/** Symmetric anchor outset (px) outside 344×188 staff card border so 8.5px userSpaceOnUse arrow tips sit at +5.66px (+1.66px outside +4.0px pin ring). */
+/** Symmetric anchor outset (px) outside 344×276 staff card border so 8.5px userSpaceOnUse arrow tips sit at +5.66px (+1.66px outside +4.0px pin ring). */
 export const ORCH_STAFF_EDGE_OUTSET = 6;
 /** Whiteboard dashed attachment links have zero outset and zero arrowheads. */
 export const ORCH_WHITEBOARD_EDGE_OUTSET = 0;
@@ -1055,9 +1055,10 @@ export function computeOrchestrationLayoutPositions(
 				positions.set(ids[0], { x: centerX, y: centerY });
 				continue;
 			}
-			const minRadialStep = 468;
+			const minRadialStep = Math.max(468, Math.ceil(Math.hypot(ORCH_STAFF_CARD_WIDTH, ORCH_STAFF_CARD_HEIGHT) + 32));
+			const minChordSpan = Math.max(440, Math.ceil(Math.hypot(ORCH_STAFF_CARD_WIDTH, ORCH_STAFF_CARD_HEIGHT) + 28));
 			const minChordRadius = ids.length >= 2
-				? Math.ceil(440 / (2 * Math.sin(Math.PI / ids.length)))
+				? Math.ceil(minChordSpan / (2 * Math.sin(Math.PI / ids.length)))
 				: minRadialStep;
 			const ringRadius = Math.max(minRadialStep, prevRingRadius + minRadialStep, depth * minRadialStep, minChordRadius);
 			prevRingRadius = ringRadius;

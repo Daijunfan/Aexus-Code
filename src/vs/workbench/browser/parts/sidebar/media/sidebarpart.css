@@ -20,6 +20,51 @@
 	background-color: var(--vscode-sideBarTitle-background);
 }
 
+.monaco-workbench .part.sidebar > .title > .title-label {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	min-width: 0;
+}
+
+.monaco-workbench .part.sidebar > .title > .title-label > .sidebar-focus-home-btn {
+	appearance: none;
+	-webkit-appearance: none;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 22px;
+	height: 22px;
+	padding: 0;
+	margin: 0 0 0 -4px;
+	flex: 0 0 22px;
+	border-radius: 6px;
+	border: 1px solid color-mix(in srgb, var(--vscode-sideBarTitle-foreground, var(--vscode-foreground)) 14%, transparent);
+	background: color-mix(in srgb, var(--vscode-sideBarTitle-foreground, var(--vscode-foreground)) 6%, transparent);
+	color: var(--vscode-sideBarTitle-foreground, var(--vscode-foreground));
+	cursor: pointer;
+	transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.monaco-workbench .part.sidebar > .title > .title-label > .sidebar-focus-home-btn[hidden] {
+	display: none !important;
+}
+
+.monaco-workbench .part.sidebar > .title > .title-label > .sidebar-focus-home-btn:hover {
+	background: var(--vscode-toolbar-hoverBackground);
+	border-color: color-mix(in srgb, var(--vscode-focusBorder) 52%, transparent);
+	color: var(--vscode-foreground);
+}
+
+.monaco-workbench .part.sidebar > .title > .title-label > .sidebar-focus-home-btn:focus-visible {
+	outline: 1px solid var(--vscode-focusBorder);
+	outline-offset: -1px;
+}
+
+.monaco-workbench .part.sidebar > .title > .title-label > .sidebar-focus-home-btn .codicon {
+	font-size: 13px;
+}
+
 .monaco-workbench .part.sidebar > .title > .title-label h2 {
 	text-transform: uppercase;
 }

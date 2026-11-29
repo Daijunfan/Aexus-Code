@@ -28,6 +28,7 @@ import { IPathService } from '../../../services/path/common/pathService.js';
 import { IWorkbenchModeService } from '../../../services/workbenchMode/common/workbenchMode.js';
 import { IAdeEditorService, IAdeProjectsService } from '../../ade/common/ade.js';
 import { IProjectNavigationService } from '../../files/browser/projectNavigationService.js';
+import { notifyTerminalCloudHostOsMetadataChanged, registerTerminalCloudHostOsLookup } from './terminalOsIcon.js';
 
 export interface IProjectTerminalTarget {
 	readonly uri: URI;
@@ -66,8 +67,12 @@ export class ProjectTerminalService extends Disposable implements IProjectTermin
 	private _sshEntries: IStoredSSHProject[];
 	private _cachedEffectiveSshConfigPath: string | undefined;
 	private readonly _hostMetaCache = new Map<string, IAdeCloudHost>();
+	private _cloudHostsCache: { readonly hosts: readonly IAdeCloudHost[]; readonly expiresAt: number } | undefined;
+	private _inflightCloudHostRefresh: Promise<readonly IAdeCloudHost[]> | undefined;
 	private readonly _cloudHosts: IAdeCloudHostBackendService | undefined;
 	private readonly _adeEditors: IAdeEditorService | undefined;
+
+	private static readonly CLOUD_HOST_CACHE_TTL_MS = 5000;
 
 	constructor(
 		@IWorkbenchModeService private readonly _modes: IWorkbenchModeService,
@@ -89,10 +94,24 @@ export class ProjectTerminalService extends Disposable implements IProjectTermin
 			try { editors = accessor.get(IAdeEditorService); } catch { editors = undefined; }
 			return [cloud, editors] as const;
 		});
+		this._register(registerTerminalCloudHostOsLookup(hostOrAuthority => {
+			const meta = this._getCachedCloudHost(hostOrAuthority);
+			if (!meta) {
+				return undefined;
+			}
+			return {
+				alias: meta.alias,
+				name: meta.name,
+				os: meta.os,
+				distribution: meta.lastTestStatus?.remoteUname,
+				hint: [meta.name, meta.alias, meta.user, meta.notes, meta.hostName].filter(Boolean).join(' '),
+			};
+		}));
 		if (this._cloudHosts) {
 			void this._refreshCloudHostMetadata();
 			this._register(this._cloudHosts.onDidChangeHosts(() => {
-				void this._refreshCloudHostMetadata();
+				this._cloudHostsCache = undefined;
+				void this._refreshCloudHostMetadata(true);
 			}));
 		}
 	}
@@ -180,24 +199,46 @@ export class ProjectTerminalService extends Disposable implements IProjectTermin
 				put(h.name.toLowerCase(), h, false);
 			}
 		}
+		notifyTerminalCloudHostOsMetadataChanged();
 	}
 
-	private async _refreshCloudHostMetadata(): Promise<void> {
+	private _refreshCloudHostMetadata(force = false): Promise<readonly IAdeCloudHost[]> {
 		if (!this._cloudHosts) {
-			return;
+			return Promise.resolve([]);
 		}
-		try {
-			const [cfgPath, hosts] = await Promise.all([
-				this._cloudHosts.getEffectiveSshConfigPath().catch(() => undefined),
-				this._cloudHosts.listHosts().catch(() => []),
-			]);
-			if (cfgPath) {
-				this._cachedEffectiveSshConfigPath = cfgPath;
+		const now = Date.now();
+		if (!force && this._cloudHostsCache && now < this._cloudHostsCache.expiresAt) {
+			return Promise.resolve(this._cloudHostsCache.hosts);
+		}
+		if (this._inflightCloudHostRefresh) {
+			return this._inflightCloudHostRefresh;
+		}
+		const cloudHosts = this._cloudHosts;
+		const req = Promise.resolve().then(async (): Promise<readonly IAdeCloudHost[]> => {
+			try {
+				const [cfgPath, hosts] = await Promise.all([
+					cloudHosts.getEffectiveSshConfigPath().catch(() => undefined),
+					cloudHosts.listHosts().catch(() => [] as IAdeCloudHost[]),
+				]);
+				if (cfgPath) {
+					this._cachedEffectiveSshConfigPath = cfgPath;
+				}
+				this._populateHostMetaCache(hosts);
+				this._cloudHostsCache = {
+					hosts,
+					expiresAt: Date.now() + ProjectTerminalService.CLOUD_HOST_CACHE_TTL_MS,
+				};
+				return hosts;
+			} catch {
+				return this._cloudHostsCache?.hosts ?? [];
+			} finally {
+				if (this._inflightCloudHostRefresh === req) {
+					this._inflightCloudHostRefresh = undefined;
+				}
 			}
-			this._populateHostMetaCache(hosts);
-		} catch {
-			// Best effort cache prime
-		}
+		});
+		this._inflightCloudHostRefresh = req;
+		return req;
 	}
 
 	getCachedCloudHost(authority: string): IAdeCloudHost | undefined {
@@ -208,8 +249,7 @@ export class ProjectTerminalService extends Disposable implements IProjectTermin
 		if (!this._cloudHosts) {
 			return [];
 		}
-		await this._refreshCloudHostMetadata();
-		const hosts = await this._cloudHosts.listHosts().catch(() => [] as IAdeCloudHost[]);
+		const hosts = await this._refreshCloudHostMetadata();
 		return hosts.map(host => {
 			const defaultDir = host.defaultDirectory?.trim() || (host.os === 'windows' ? '/C:/' : '/');
 			const uri = buildCloudProjectUri(host.alias, defaultDir, host.os);
@@ -278,7 +318,15 @@ export class ProjectTerminalService extends Disposable implements IProjectTermin
 	}
 
 	get sshProjects(): readonly IProjectTerminalTarget[] {
-		return this._sshEntries.map(entry => ({ uri: URI.from({ scheme: SSH_PROJECT_SCHEME, authority: entry.host, path: entry.path }), name: entry.name, host: entry.host }));
+		return this._sshEntries.map(entry => {
+			const cloudMeta = this._getCachedCloudHost(entry.host);
+			return {
+				uri: URI.from({ scheme: SSH_PROJECT_SCHEME, authority: entry.host, path: entry.path }),
+				name: entry.name,
+				host: cloudMeta?.alias ?? entry.host,
+				...(cloudMeta ? { os: cloudMeta.os, hostName: cloudMeta.hostName, isCloudHost: true } : {}),
+			};
+		});
 	}
 
 	addSSHProject(host: string, path: string, name = basename(URI.file(path)) || host): IProjectTerminalTarget {

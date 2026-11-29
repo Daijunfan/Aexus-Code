@@ -189,6 +189,7 @@ import { IAgentHostConnectionsService } from '../../../../../../platform/agentHo
 import { createAgentPickerInAttachContext, IModePickerDelegate, ModePickerActionItem } from './modePickerActionItem.js';
 import { IPermissionPickerDelegate, PermissionPickerActionItem } from './permissionPickerActionItem.js';
 import { SessionTypePickerActionItem } from './sessionTargetPickerActionItem.js';
+import { ChatBillingUsdWidget } from '../../widgetHosts/viewPane/chatBillingUsdWidget.js';
 import { ChatContextUsageWidget } from '../../widgetHosts/viewPane/chatContextUsageWidget.js';
 import { Target } from '../../../common/promptSyntax/promptTypes.js';
 import { getAgentModelPolicyError, IAgentModelPreferences, resolveAgentModelPreference, resolveAgentModelPreferences, resolveAgentReasoningEffort } from '../../../common/promptSyntax/languageProviders/promptModelResolver.js';
@@ -623,6 +624,7 @@ export class ChatInputPart extends Disposable implements IHistoryNavigationWidge
 	readonly onDidDismissGoalBanner: Event<void> = this._onDidDismissGoalBanner.event;
 
 	private contextUsageWidget?: ChatContextUsageWidget;
+	private billingUsdWidget?: ChatBillingUsdWidget;
 	private contextUsageWidgetContainer!: HTMLElement;
 	private contextUsageWidgetHome!: HTMLElement;
 	private inputEditorTrailingSpace = 0;
@@ -3576,6 +3578,7 @@ export class ChatInputPart extends Disposable implements IHistoryNavigationWidge
 
 		const model = this._widget?.viewModel?.model;
 		if (!model || !this.contextUsageWidget) {
+			this.billingUsdWidget?.update(undefined, undefined);
 			return;
 		}
 
@@ -3585,7 +3588,10 @@ export class ChatInputPart extends Disposable implements IHistoryNavigationWidge
 		const previousResponseListeners = store.add(new DisposableMap<string>());
 		const observePreviousResponse = (request: IChatRequestModel | undefined) => {
 			if (request?.response) {
-				previousResponseListeners.set(request.id, request.response.onDidChange(() => this.contextUsageWidget?.updateSessionCost(model.sessionCost)));
+				previousResponseListeners.set(request.id, request.response.onDidChange(() => {
+					this.contextUsageWidget?.updateSessionCost(model.sessionCost);
+					this.billingUsdWidget?.update(model.sessionResource, model.lastRequest);
+				}));
 			}
 		};
 		for (const request of model.getRequests().slice(0, -1)) {
@@ -3605,6 +3611,7 @@ export class ChatInputPart extends Disposable implements IHistoryNavigationWidge
 				}
 				lastRequest = model.lastRequest;
 				this.contextUsageWidget?.update(model.lastRequest);
+				this.billingUsdWidget?.update(model.sessionResource, model.lastRequest);
 			} else if (e.kind === 'removeRequest') {
 				previousResponseListeners.deleteAndDispose(e.requestId);
 				if (lastRequest !== model.lastRequest) {
@@ -3615,10 +3622,13 @@ export class ChatInputPart extends Disposable implements IHistoryNavigationWidge
 					this.contextUsageWidget?.update(lastRequest);
 				}
 				this.contextUsageWidget?.updateSessionCost(model.sessionCost);
+				this.billingUsdWidget?.update(model.sessionResource, model.lastRequest);
 			} else if (e.kind === 'setSessionCost') {
 				this.contextUsageWidget?.updateSessionCost(model.sessionCost);
+				this.billingUsdWidget?.update(model.sessionResource, model.lastRequest);
 			} else if (e.kind === 'completedRequest') {
 				this.contextUsageWidget?.update(model.lastRequest);
+				this.billingUsdWidget?.update(model.sessionResource, model.lastRequest);
 			}
 		}));
 
@@ -3633,6 +3643,7 @@ export class ChatInputPart extends Disposable implements IHistoryNavigationWidge
 
 		// Initial update
 		this.contextUsageWidget.update(model.lastRequest);
+		this.billingUsdWidget?.update(model.sessionResource, model.lastRequest);
 	}
 
 	/** Refreshes controls after the incoming session's context keys have all been applied. */
@@ -3945,6 +3956,8 @@ export class ChatInputPart extends Disposable implements IHistoryNavigationWidge
 			this._modelConfigStore.onDidChange,
 		);
 		this.contextUsageWidgetContainer.appendChild(this.contextUsageWidget.domNode);
+		this.billingUsdWidget = this._register(this.instantiationService.createInstance(ChatBillingUsdWidget));
+		this.contextUsageWidgetContainer.appendChild(this.billingUsdWidget.domNode);
 
 		if (this.options.enableImplicitContext && !this._implicitContext) {
 			this._implicitContext = this._register(

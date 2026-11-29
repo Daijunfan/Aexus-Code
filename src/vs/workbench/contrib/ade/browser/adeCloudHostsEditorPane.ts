@@ -23,12 +23,16 @@ import {
 	AdeCloudHostOs,
 	AdeOsIconKind,
 	buildCloudProjectUri,
+	deriveCloneFolderName,
+	formatCloudHostTelemetryLine,
 	IAdeCloudHost,
 	IAdeCloudHostBackendService,
+	parseSshCommandString,
 	resolveAdeOsIconKind,
 	resolveInitialCloudHostDirectory,
 	sanitizeSshAlias,
 } from '../../../../platform/ade/common/adeCloudHosts.js';
+export { deriveCloneFolderName, formatCloudHostTelemetryLine, parseSshCommandString };
 import { renderAdeOsIcon } from '../../../browser/adeOsIcon.js';
 import { IClipboardService } from '../../../../platform/clipboard/common/clipboardService.js';
 import { ICommandService } from '../../../../platform/commands/common/commands.js';
@@ -38,6 +42,7 @@ import { IEditorOptions } from '../../../../platform/editor/common/editor.js';
 import { IFileService } from '../../../../platform/files/common/files.js';
 import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
 import { INotificationService } from '../../../../platform/notification/common/notification.js';
+import { IQuickInputService } from '../../../../platform/quickinput/common/quickInput.js';
 import { IStorageService, StorageScope, StorageTarget } from '../../../../platform/storage/common/storage.js';
 import { ITelemetryService } from '../../../../platform/telemetry/common/telemetry.js';
 import { IThemeService } from '../../../../platform/theme/common/themeService.js';
@@ -222,6 +227,50 @@ export function parseProxyJumpChain(proxyJump: string | undefined): string[] {
 	return proxyJump.split(',').map(hop => hop.trim()).filter(hop => hop.length > 0);
 }
 
+/** Formats a concise Auth pill label from a host's IdentityFile path. */
+export function formatCloudHostAuthLabel(host: Pick<IAdeCloudHost, 'identityFile'>): string {
+	const identity = host.identityFile?.trim();
+	if (!identity) {
+		return localize('adeChAuthAgent', "SSH Agent");
+	}
+	const parts = identity.split(/[\\/]/).filter(Boolean);
+	return parts.length ? parts[parts.length - 1] : identity;
+}
+
+export interface ICloudHostDraftValidation {
+	readonly valid: boolean;
+	readonly errors: Partial<Record<'hostName' | 'port' | 'alias', string>>;
+}
+
+/** Instant validation for the Add/Edit Cloud Host slide-over drawer. */
+export function validateCloudHostDraft(draft: Pick<IDraftCloudHostForm, 'hostName' | 'port' | 'alias'>): ICloudHostDraftValidation {
+	const errors: Partial<Record<'hostName' | 'port' | 'alias', string>> = {};
+	const hostName = draft.hostName.trim();
+	if (!hostName) {
+		errors.hostName = localize('adeChValidationHostRequired', "HostName or IP address is required.");
+	} else if (/\s/.test(hostName)) {
+		errors.hostName = localize('adeChValidationHostSpaces', "HostName cannot contain spaces.");
+	}
+
+	const rawPort = draft.port.trim();
+	if (rawPort) {
+		const portNum = Number(rawPort);
+		if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+			errors.port = localize('adeChValidationPortRange', "Port must be an integer between 1 and 65535.");
+		}
+	}
+
+	const alias = draft.alias.trim();
+	if (alias && /\s/.test(alias)) {
+		errors.alias = localize('adeChValidationAliasSpaces', "SSH Host Alias cannot contain spaces.");
+	}
+
+	return {
+		valid: Object.keys(errors).length === 0,
+		errors,
+	};
+}
+
 function quoteShellArg(value: string): string {
 	return /^[A-Za-z0-9_@%+=:,./~-]+$/.test(value) ? value : `'${value.replace(/'/g, `'\\''`)}'`;
 }
@@ -352,11 +401,32 @@ export function filterAndSortCloudHosts(hosts: readonly IAdeCloudHost[], query: 
 //#endregion
 
 interface ICardRefs {
-	readonly host: IAdeCloudHost;
+	host: IAdeCloudHost;
+	structureKey: string;
 	readonly el: HTMLElement;
+	readonly disposables: DisposableStore;
 	latencyBadgeEl: HTMLElement;
-	readonly testBtn: HTMLButtonElement;
-	readonly focusRoles: ReadonlyMap<string, HTMLElement>;
+	telemetryEl: HTMLElement;
+	portsEl: HTMLElement;
+	checkedEl: HTMLElement;
+	testBtn: HTMLButtonElement;
+	focusRoles: Map<string, HTMLElement>;
+}
+
+function cardStructureKey(host: IAdeCloudHost): string {
+	return JSON.stringify([
+		host.name,
+		host.alias,
+		host.hostName,
+		host.user ?? '',
+		host.port,
+		host.os,
+		host.source,
+		host.identityFile ?? '',
+		host.proxyJump ?? '',
+		host.recentDirectories,
+		host.lastTestStatus?.remoteUname ?? '',
+	]);
 }
 
 function collectDrawerFocusables(container: HTMLElement, out: HTMLElement[] = []): HTMLElement[] {
@@ -394,9 +464,10 @@ export class AdeCloudHostsEditorPane extends EditorPane {
 	static readonly ID = 'workbench.editor.adeCloudHosts';
 
 	private rootEl!: HTMLElement;
+	private headerCountEl!: HTMLElement;
 	private searchInputEl!: HTMLInputElement;
 	private sortSelect!: AdeGlassSelect;
-	private kpiEls!: Record<'total' | 'connected' | 'latency' | 'imported', { value: HTMLElement; meta: HTMLElement }>;
+	private kpiEls!: Record<'total' | 'connected' | 'latency' | 'imported', { el: HTMLElement; value: HTMLElement; meta: HTMLElement }>;
 	private osChipEls = new Map<AdeCloudHostOsFilter, { el: HTMLElement; count: HTMLElement }>();
 	private statusChipEls = new Map<AdeCloudHostStatusFilter, { el: HTMLElement; count: HTMLElement }>();
 	private viewBtnEls = new Map<AdeCloudHostView, HTMLElement>();
@@ -413,8 +484,13 @@ export class AdeCloudHostsEditorPane extends EditorPane {
 	private sshPreviewEl: HTMLElement | undefined;
 	private dirtyDotEl: HTMLElement | undefined;
 	private drawerTestBtn: HTMLButtonElement | undefined;
+	private drawerSaveBtn: HTMLButtonElement | undefined;
 	private drawerFirstInputEl: HTMLInputElement | undefined;
 	private drawerAliasInputEl: HTMLInputElement | undefined;
+	private drawerFieldInputs = new Map<'hostName' | 'port' | 'alias', HTMLInputElement>();
+	private drawerFieldErrors = new Map<'hostName' | 'port' | 'alias', HTMLElement>();
+	private drawerTouchedFields = new Set<'hostName' | 'port' | 'alias'>();
+	private drawerAttemptedSave = false;
 
 	private readonly renderGridDisposables = this._register(new DisposableStore());
 	private readonly drawerDisposables = this._register(new DisposableStore());
@@ -429,6 +505,8 @@ export class AdeCloudHostsEditorPane extends EditorPane {
 	private view: AdeCloudHostView = 'grid';
 	private readonly testingIds = new Set<string>();
 	private readonly flashStates = new Map<string, 'ok' | 'err'>();
+	private readonly hostListeningPorts = new Map<string, readonly number[]>();
+	private readonly forwardedPorts = new Map<string, number>();
 	private drawer: IDrawerState | undefined;
 	private drawerReturnFocus: HTMLElement | undefined;
 	private statusBanner: { readonly kind: 'ok' | 'err' | 'info'; readonly text: string } | undefined;
@@ -452,8 +530,17 @@ export class AdeCloudHostsEditorPane extends EditorPane {
 		@IInstantiationService private readonly instantiationService: IInstantiationService,
 		@IClipboardService private readonly clipboardService: IClipboardService,
 		@IContextMenuService private readonly contextMenuService: IContextMenuService,
+		@IQuickInputService private readonly quickInputService: IQuickInputService,
 	) {
 		super(AdeCloudHostsEditorPane.ID, group, telemetryService, themeService, chStorage);
+		this._register({
+			dispose: () => {
+				for (const refs of this.cards.values()) {
+					refs.disposables.dispose();
+				}
+				this.cards.clear();
+			},
+		});
 		const storedView = chStorage.get(VIEW_STORAGE_KEY, StorageScope.PROFILE);
 		this.view = storedView === 'list' ? 'list' : 'grid';
 		const storedSort = chStorage.get(SORT_STORAGE_KEY, StorageScope.PROFILE);
@@ -469,7 +556,7 @@ export class AdeCloudHostsEditorPane extends EditorPane {
 		this.rootEl = append(parent, $('.ade-ch-studio.ade-ch-console', { 'data-view': this.view }));
 		this.createHeader(append(this.rootEl, $('header.ade-ch-header')));
 		this.createKpiStrip(append(this.rootEl, $('section.ade-ch-kpi-strip', {
-			role: 'list',
+			role: 'region',
 			'aria-label': localize('adeChKpiAria', "Cloud Host fleet summary"),
 		})));
 		this.createToolbar(append(this.rootEl, $('.ade-ch-toolbar')));
@@ -522,31 +609,79 @@ export class AdeCloudHostsEditorPane extends EditorPane {
 	private createHeader(header: HTMLElement): void {
 		const title = append(header, $('.ade-ch-header-title'));
 		this.createIcon(title, Codicon.remoteExplorer, '.ade-ch-header-ico');
-		const titles = append(title, $('.ade-ch-header-titles'));
-		append(titles, $('h1.ade-ch-h1', {}, localize('adeChStudioTitle', "Cloud Host Studio")));
-		append(titles, $('span.ade-ch-header-sub', {}, localize('adeChStudioSub', "SSH servers, jump hosts and remote projects in one console")));
+		append(title, $('h1.ade-ch-h1', {
+			title: localize('adeChStudioSub', "SSH servers, jump hosts and remote projects in one console"),
+		}, localize('adeChStudioTitle', "Cloud Host Studio")));
+		this.headerCountEl = append(title, $('span.ade-ch-header-count', {
+			'aria-live': 'polite',
+		}, '0'));
 
 		const actions = append(header, $('.ade-ch-header-actions'));
 		this.createButton(actions, '.ade-ch-btn.ghost.ade-ch-test-all', localize('adeChTestAll', "Test All"), Codicon.pulse, () => void this.testAllHosts(), undefined, localize('adeChTestAllTooltip', "Test every visible Cloud Host ({0} at a time)", TEST_ALL_CONCURRENCY));
-		this.createButton(actions, '.ade-ch-btn.ghost.ade-ch-import', localize('adeChImportVsCode', "Import from VS Code"), Codicon.sync, () => void this.handleImportVsCode(), undefined, localize('adeChImportVsCodeTooltip', "Sync / Import Cloud Hosts from VS Code & ~/.ssh/config"));
-		this.createButton(actions, '.ade-ch-btn.primary.ade-ch-new-host', localize('adeChNewShortBtn', "New Host"), Codicon.add, () => this.openDrawer(undefined), undefined, localize('adeChAddHostBtnTooltip', "Create a new SSH Cloud Host"));
+		this.createButton(actions, '.ade-ch-btn.ghost.ade-ch-import', localize('adeChRefreshHosts', "Refresh"), Codicon.sync, () => void this.handleImportVsCode(), undefined, localize('adeChImportVsCodeTooltip', "Sync / Import Cloud Hosts from VS Code & ~/.ssh/config"));
+		this.createButton(actions, '.ade-ch-btn.primary.ade-ch-new-host', localize('adeChAddCloudHostBtn', "Add Cloud Host"), Codicon.add, () => this.openDrawer(undefined), undefined, localize('adeChAddHostBtnTooltip', "Create a new SSH Cloud Host"));
 	}
 
 	private createKpiStrip(strip: HTMLElement): void {
-		const make = (kind: 'total' | 'connected' | 'latency' | 'imported', icon: ThemeIcon, label: string) => {
-			const kpi = append(strip, $('.ade-ch-kpi', { role: 'listitem', 'data-kpi': kind }));
+		const make = (
+			kind: 'total' | 'connected' | 'latency' | 'imported',
+			icon: ThemeIcon,
+			label: string,
+			opts?: { onClick?: () => void; title?: string },
+		) => {
+			const tag = opts?.onClick ? 'button.ade-ch-kpi.is-interactive' : 'div.ade-ch-kpi';
+			const attrs: Record<string, string> = { 'data-kpi': kind };
+			if (opts?.onClick) {
+				attrs.type = 'button';
+			}
+			if (opts?.title) {
+				attrs.title = opts.title;
+			}
+			const kpi = append(strip, $(tag, attrs));
 			this.createIcon(kpi, icon, '.ade-ch-kpi-ico');
 			const value = append(kpi, $('span.ade-ch-kpi-value'));
 			append(kpi, $('span.ade-ch-kpi-label', {}, label));
 			const meta = append(kpi, $('span.ade-ch-kpi-meta'));
-			return { value, meta };
+			if (opts?.onClick) {
+				this._register(addDisposableListener(kpi, EventType.CLICK, () => opts.onClick!()));
+			}
+			return { el: kpi, value, meta };
 		};
-		this.kpiEls = {
-			total: make('total', Codicon.server, localize('adeChKpiTotal', "Total Hosts")),
-			connected: make('connected', Codicon.passFilled, localize('adeChKpiConnected', "Connected")),
-			latency: make('latency', Codicon.pulse, localize('adeChKpiLatency', "Avg Latency")),
-			imported: make('imported', Codicon.cloudDownload, localize('adeChKpiImported', "Imported from VS Code")),
-		};
+
+		const total = make('total', Codicon.server, localize('adeChKpiTotalShort', "Total"), {
+			title: localize('adeChKpiTotalTooltip', "Show all Cloud Hosts (clear filters)"),
+			onClick: () => {
+				const hadChipFilter = this.query.os !== 'all' || this.query.status !== 'all';
+				this.query.os = 'all';
+				this.query.status = 'all';
+				if (!hadChipFilter && this.query.text) {
+					this.query.text = '';
+					this.searchInputEl.value = '';
+				}
+				this.renderGrid();
+			},
+		});
+		const connected = make('connected', Codicon.passFilled, localize('adeChKpiOnlineShort', "Online"), {
+			title: localize('adeChKpiConnectedTooltip', "Toggle filter: Online Cloud Hosts"),
+			onClick: () => {
+				this.query.status = this.query.status === 'ok' ? 'all' : 'ok';
+				this.renderGrid();
+			},
+		});
+		const latency = make('latency', Codicon.pulse, localize('adeChKpiLatencyShort', "avg"), {
+			title: localize('adeChKpiLatencyTooltip', "Average and p95 SSH handshake latency (click to sort by latency)"),
+			onClick: () => {
+				const nextSort: AdeCloudHostSort = this.query.sort === 'latency' ? 'name' : 'latency';
+				this.query.sort = nextSort;
+				this.sortSelect.value = nextSort;
+				this.chStorage.store(SORT_STORAGE_KEY, this.query.sort, StorageScope.PROFILE, StorageTarget.USER);
+				this.renderGrid();
+			},
+		});
+		const imported = make('imported', Codicon.cloudDownload, localize('adeChKpiImportedShort', "VS Code"), {
+			title: localize('adeChKpiImportedTooltip', "Hosts synced from VS Code Remote-SSH & ~/.ssh/config"),
+		});
+		this.kpiEls = { total, connected, latency, imported };
 	}
 
 	private createToolbar(toolbar: HTMLElement): void {
@@ -554,7 +689,7 @@ export class AdeCloudHostsEditorPane extends EditorPane {
 		this.createIcon(search, Codicon.search, '.ade-ch-search-ico');
 		this.searchInputEl = append(search, $('input.ade-ch-search-input', {
 			type: 'search',
-			placeholder: localize('adeChSearchPlaceholder', "Filter hosts by alias, IP, or OS..."),
+			placeholder: localize('adeChSearchPlaceholder', "Filter hosts by alias, IP, user, or OS..."),
 			'aria-label': localize('adeChSearchAriaLabel', "Filter saved Cloud Hosts"),
 		})) as HTMLInputElement;
 		append(search, $('kbd.ade-ch-kbd', { 'aria-hidden': 'true' }, '/'));
@@ -595,14 +730,14 @@ export class AdeCloudHostsEditorPane extends EditorPane {
 		}
 
 		const statusGroup = append(toolbar, $('.ade-ch-status-filter', { role: 'radiogroup', 'aria-label': localize('adeChStatusFilterAria', "Filter by connection status") }));
-		const statusOptions: ReadonlyArray<{ value: AdeCloudHostStatusFilter; label: string }> = [
-			{ value: 'all', label: localize('adeChStatusAll', "Any status") },
-			{ value: 'ok', label: localize('adeChStatusOk', "Connected") },
-			{ value: 'err', label: localize('adeChStatusErr', "Failing") },
-			{ value: 'untested', label: localize('adeChStatusUntested', "Untested") },
+		const statusOptions: ReadonlyArray<{ value: AdeCloudHostStatusFilter; label: string; title: string }> = [
+			{ value: 'all', label: localize('adeChStatusAllShort', "Any"), title: localize('adeChStatusAll', "Any status") },
+			{ value: 'ok', label: localize('adeChStatusOk', "Connected"), title: localize('adeChStatusOk', "Connected") },
+			{ value: 'err', label: localize('adeChStatusErr', "Failing"), title: localize('adeChStatusErr', "Failing") },
+			{ value: 'untested', label: localize('adeChStatusUntested', "Untested"), title: localize('adeChStatusUntested', "Untested") },
 		];
 		for (const option of statusOptions) {
-			const chip = append(statusGroup, $('button.ade-ch-status-chip', { type: 'button', role: 'radio', 'data-status': option.value }));
+			const chip = append(statusGroup, $('button.ade-ch-status-chip', { type: 'button', role: 'radio', 'data-status': option.value, title: option.title }));
 			if (option.value !== 'all') {
 				append(chip, $('i.ade-ch-status-chip-dot', { 'aria-hidden': 'true' }));
 			}
@@ -748,25 +883,40 @@ export class AdeCloudHostsEditorPane extends EditorPane {
 
 	private renderKpis(): void {
 		const kpis = computeCloudHostKpis(this.hosts);
-		this.kpiEls.total.value.textContent = String(kpis.total);
-		this.kpiEls.total.meta.textContent = kpis.untested
+		const totalMeta = kpis.untested
 			? localize('adeChKpiUntestedMeta', "{0} untested", kpis.untested)
 			: localize('adeChKpiAllTestedMeta', "all tested");
-		this.kpiEls.connected.value.textContent = `${kpis.connected}/${kpis.total}`;
-		this.kpiEls.connected.meta.textContent = kpis.failing
+		this.kpiEls.total.value.textContent = String(kpis.total);
+		this.kpiEls.total.meta.textContent = totalMeta;
+		this.kpiEls.total.el.title = localize('adeChKpiTotalTip', "{0} Total Hosts · {1} (click to show all)", kpis.total, totalMeta);
+
+		const connectedValue = `${kpis.connected}/${kpis.total}`;
+		const connectedMeta = kpis.failing
 			? localize('adeChKpiFailingMeta', "{0} failing", kpis.failing)
 			: localize('adeChKpiNoFailuresMeta', "no failures");
-		this.kpiEls.connected.value.parentElement!.classList.toggle('has-failures', kpis.failing > 0);
-		this.kpiEls.latency.value.textContent = kpis.avgLatencyMs === undefined
+		this.kpiEls.connected.value.textContent = connectedValue;
+		this.kpiEls.connected.meta.textContent = connectedMeta;
+		this.kpiEls.connected.el.classList.toggle('has-failures', kpis.failing > 0);
+		this.kpiEls.connected.el.title = localize('adeChKpiConnectedTip', "{0} Online · {1} (click to filter online hosts)", connectedValue, connectedMeta);
+
+		const latencyValue = kpis.avgLatencyMs === undefined
 			? '\u2014'
 			: localize('adeChLatencyMs', "{0} ms", kpis.avgLatencyMs);
-		this.kpiEls.latency.meta.textContent = kpis.p95LatencyMs === undefined
+		const latencyMeta = kpis.p95LatencyMs === undefined
 			? localize('adeChKpiNoLatencyMeta', "test a host to measure")
 			: localize('adeChKpiP95Meta', "p95 {0} ms", kpis.p95LatencyMs);
-		this.kpiEls.imported.value.textContent = String(kpis.importedFromVsCode);
-		this.kpiEls.imported.meta.textContent = kpis.importedFromSshConfig
+		this.kpiEls.latency.value.textContent = latencyValue;
+		this.kpiEls.latency.meta.textContent = latencyMeta;
+		this.kpiEls.latency.el.classList.toggle('no-latency', kpis.avgLatencyMs === undefined);
+		this.kpiEls.latency.el.title = localize('adeChKpiLatencyTip', "Avg Latency: {0} · {1} (click to sort by latency)", latencyValue, latencyMeta);
+
+		const importedMeta = kpis.importedFromSshConfig
 			? localize('adeChKpiSshConfigMeta', "+ssh_config {0}", kpis.importedFromSshConfig)
 			: localize('adeChKpiSyncMeta', "sync anytime");
+		this.kpiEls.imported.value.textContent = String(kpis.importedFromVsCode);
+		this.kpiEls.imported.meta.textContent = importedMeta;
+		this.kpiEls.imported.el.classList.toggle('has-ssh-config', kpis.importedFromSshConfig > 0);
+		this.kpiEls.imported.el.title = localize('adeChKpiImportedTip', "{0} imported from VS Code · {1}", kpis.importedFromVsCode, importedMeta);
 	}
 
 	private updateToolbarState(): void {
@@ -786,12 +936,31 @@ export class AdeCloudHostsEditorPane extends EditorPane {
 			btn.setAttribute('aria-checked', String(this.view === value));
 			btn.classList.toggle('checked', this.view === value);
 		}
+		if (this.kpiEls) {
+			const connectedActive = this.query.status === 'ok';
+			this.kpiEls.connected.el.classList.toggle('is-active-filter', connectedActive);
+			this.kpiEls.connected.el.setAttribute('aria-pressed', String(connectedActive));
+			const latencySortActive = this.query.sort === 'latency';
+			this.kpiEls.latency.el.classList.toggle('is-active-filter', latencySortActive);
+			this.kpiEls.latency.el.setAttribute('aria-pressed', String(latencySortActive));
+			const hasFilters = this.query.os !== 'all' || this.query.status !== 'all' || this.query.text.trim().length > 0;
+			this.kpiEls.total.el.setAttribute('aria-pressed', String(!hasFilters));
+		}
 		this.rootEl.dataset.view = this.view;
 	}
 
 	//#endregion
 
 	//#region Grid & cards
+
+	private clearAllCards(): void {
+		for (const refs of this.cards.values()) {
+			refs.disposables.dispose();
+			refs.el.remove();
+		}
+		this.cards.clear();
+		clearNode(this.gridEl);
+	}
 
 	private renderGrid(): void {
 		const active = getActiveElement();
@@ -801,17 +970,26 @@ export class AdeCloudHostsEditorPane extends EditorPane {
 
 		this.updateToolbarState();
 		this.renderGridDisposables.clear();
-		this.cards.clear();
-		clearNode(this.gridEl);
 		clearNode(this.emptyEl);
 
 		const visible = filterAndSortCloudHosts(this.hosts, this.query);
+		if (this.headerCountEl) {
+			const total = this.hosts.length;
+			const filtered = visible.length !== total;
+			this.headerCountEl.textContent = filtered
+				? localize('adeChHeaderCountFiltered', "{0} / {1} hosts", visible.length, total)
+				: (total === 1
+					? localize('adeChHeaderCountSingle', "1 host")
+					: localize('adeChHeaderCountMany', "{0} hosts", total));
+		}
 		this.rootEl.classList.toggle('is-empty', this.hosts.length === 0);
 		if (this.hosts.length === 0) {
+			this.clearAllCards();
 			this.renderFirstRunEmptyState();
 			return;
 		}
 		if (visible.length === 0) {
+			this.clearAllCards();
 			const empty = append(this.emptyEl, $('.ade-ch-empty-list'));
 			append(empty, $('span', {}, localize('adeChNoHostsMatch', "No Cloud Hosts match your filter.")));
 			this.createButton(empty, '.ade-ch-btn.ghost.sm', localize('adeChClearFilters', "Clear filters"), Codicon.clearAll, () => {
@@ -822,15 +1000,51 @@ export class AdeCloudHostsEditorPane extends EditorPane {
 			return;
 		}
 
+		// Keyed Patch DOM update by host.id: preserve existing card nodes & focus across reloads/polls.
+		const visibleIds = new Set(visible.map(h => h.id));
+		for (const [id, refs] of [...this.cards.entries()]) {
+			if (!visibleIds.has(id)) {
+				refs.disposables.dispose();
+				refs.el.remove();
+				this.cards.delete(id);
+			}
+		}
+
 		const tabStopId = visible.some(h => h.id === this.selectedHostId) ? this.selectedHostId : visible[0].id;
-		for (const host of visible) {
-			this.cards.set(host.id, this.renderCard(host, host.id === tabStopId));
+		for (let i = 0; i < visible.length; i++) {
+			const host = visible[i];
+			const isTabStop = host.id === tabStopId;
+			const nextKey = cardStructureKey(host);
+			let refs = this.cards.get(host.id);
+			if (refs) {
+				refs.host = host;
+				if (refs.structureKey !== nextKey) {
+					refs.disposables.clear();
+					clearNode(refs.el);
+					this.populateCardElement(refs.el, host, isTabStop, refs.disposables, refs);
+					refs.structureKey = nextKey;
+				} else {
+					refs.el.tabIndex = isTabStop ? 0 : -1;
+					refs.el.setAttribute('aria-current', String(host.id === this.selectedHostId));
+					refs.el.classList.toggle('is-stale', isCloudHostCheckStale(host));
+					this.patchCard(host.id);
+				}
+			} else {
+				refs = this.renderCard(host, isTabStop);
+				this.cards.set(host.id, refs);
+			}
+			const currentAtSlot = this.gridEl.children[i];
+			if (currentAtSlot !== refs.el) {
+				this.gridEl.insertBefore(refs.el, currentAtSlot ?? null);
+			}
 		}
 
 		if (focusedHostId) {
 			const cardRefs = this.cards.get(focusedHostId);
 			const target = focusedRole ? cardRefs?.focusRoles.get(focusedRole) : cardRefs?.el;
-			(target ?? cardRefs?.el)?.focus();
+			if (target && getActiveElement() !== target) {
+				target.focus();
+			}
 		}
 	}
 
@@ -845,22 +1059,35 @@ export class AdeCloudHostsEditorPane extends EditorPane {
 	}
 
 	private renderCard(host: IAdeCloudHost, isTabStop: boolean): ICardRefs {
-		const store = this.renderGridDisposables;
+		const card = $('article.ade-ch-card', { role: 'listitem' });
+		const store = new DisposableStore();
+		const refs: ICardRefs = {
+			host,
+			structureKey: cardStructureKey(host),
+			el: card,
+			disposables: store,
+			latencyBadgeEl: card,
+			telemetryEl: card,
+			portsEl: card,
+			checkedEl: card,
+			testBtn: undefined!,
+			focusRoles: new Map<string, HTMLElement>(),
+		};
+		this.populateCardElement(card, host, isTabStop, store, refs);
+		return refs;
+	}
+
+	private populateCardElement(card: HTMLElement, host: IAdeCloudHost, isTabStop: boolean, store: DisposableStore, refs: ICardRefs): void {
 		const status = getCloudHostStatus(host);
 		const testing = this.testingIds.has(host.id);
-		const card = append(this.gridEl, $('article.ade-ch-card', {
-			role: 'listitem',
-			tabindex: isTabStop ? '0' : '-1',
-			'data-host-id': host.id,
-			'data-host-alias': host.alias,
-			'data-os': host.os,
-			'data-status': testing ? 'testing' : (status === 'untested' ? 'unknown' : status),
-			'aria-current': String(host.id === this.selectedHostId),
-			'aria-label': localize('adeChCardAria', "{0}, {1}, {2}", host.name, formatCloudHostTargetBadge(host), this.describeStatus(host)),
-		}));
-		if (isCloudHostCheckStale(host)) {
-			card.classList.add('is-stale');
-		}
+		card.tabIndex = isTabStop ? 0 : -1;
+		card.dataset.hostId = host.id;
+		card.dataset.hostAlias = host.alias;
+		card.dataset.os = host.os;
+		card.dataset.status = testing ? 'testing' : (status === 'untested' ? 'unknown' : status);
+		card.setAttribute('aria-current', String(host.id === this.selectedHostId));
+		card.setAttribute('aria-label', localize('adeChCardAria', "{0}, {1}, {2}", host.name, formatCloudHostTargetBadge(host), this.describeStatus(host)));
+		card.classList.toggle('is-stale', isCloudHostCheckStale(host));
 
 		// Head: OS badge · titles · latency · menu
 		const head = append(card, $('header.ade-ch-card-head'));
@@ -879,14 +1106,31 @@ export class AdeCloudHostsEditorPane extends EditorPane {
 		append(subRow, $('span.ade-ch-card-alias', {}, host.alias));
 		append(subRow, $('span.ade-ch-source-tag', { 'data-source': host.source }, this.describeSource(host)));
 
+		const focusRoles = new Map<string, HTMLElement>();
+
 		const latencyBadgeEl = append(head, this.renderLatencyBadge(host, testing));
 
-		this.createButton(head, '.ade-ch-card-menu', undefined, Codicon.kebabVertical, e => {
+		const headActions = append(head, $('.ade-ch-card-head-actions'));
+		const editBtn = this.createButton(headActions, '.ade-ch-card-quick-btn.ade-ch-edit-btn', undefined, Codicon.edit, e => {
 			e.stopPropagation();
-			this.showCardMenu(host, e.currentTarget as HTMLElement);
+			this.openDrawer(refs.host);
+		}, store, localize('adeChQuickEditTip', "Edit {0} (IP / Port / User / Key / Bastion)", host.name));
+		editBtn.dataset.focusRole = 'edit';
+		focusRoles.set('edit', editBtn);
+
+		const deleteBtn = this.createButton(headActions, '.ade-ch-card-quick-btn.danger.ade-ch-delete-btn', undefined, Codicon.trash, e => {
+			e.stopPropagation();
+			void this.deleteHost(refs.host);
+		}, store, localize('adeChQuickDeleteTip', "Delete {0}", host.name));
+		deleteBtn.dataset.focusRole = 'delete';
+		focusRoles.set('delete', deleteBtn);
+
+		this.createButton(headActions, '.ade-ch-card-menu', undefined, Codicon.kebabVertical, e => {
+			e.stopPropagation();
+			this.showCardMenu(refs.host, e.currentTarget as HTMLElement);
 		}, store, localize('adeChCardMenu', "More actions for {0}", host.name));
 
-		// Target badge
+		// Target badge + Auth / Bastion pills
 		const targetRow = append(card, $('.ade-ch-card-target'));
 		const target = formatCloudHostTargetBadge(host);
 		append(targetRow, $('code.ade-ch-target-badge', { title: target }, target));
@@ -895,9 +1139,24 @@ export class AdeCloudHostsEditorPane extends EditorPane {
 			void this.copyToClipboard(target, copyBtn);
 		}, store, localize('adeChCopyTarget', "Copy {0}", target));
 
+		const authLabel = formatCloudHostAuthLabel(host);
+		const authPill = append(targetRow, $('span.ade-ch-meta-pill.ade-ch-auth-pill', {
+			title: host.identityFile
+				? localize('adeChAuthKeyTooltip', "SSH Private Key: {0}", host.identityFile)
+				: localize('adeChAuthAgentTooltip', "Uses default SSH Agent / ~/.ssh keys"),
+		}));
+		this.createIcon(authPill, Codicon.key, '.ade-ch-meta-pill-ico');
+		append(authPill, $('span', {}, authLabel));
+
 		// ProxyJump chain
 		const hops = parseProxyJumpChain(host.proxyJump);
 		if (hops.length) {
+			const bastionPill = append(targetRow, $('span.ade-ch-meta-pill.ade-ch-bastion-pill', {
+				title: localize('adeChBastionTooltip', "ProxyJump / Bastion: {0}", hops.join(' -> ')),
+			}));
+			this.createIcon(bastionPill, Codicon.debugDisconnect, '.ade-ch-meta-pill-ico');
+			append(bastionPill, $('span', {}, hops.length === 1 ? hops[0] : localize('adeChBastionHops', "{0} hops", hops.length)));
+
 			const chain = append(card, $('.ade-ch-jump-chain', { 'aria-label': localize('adeChJumpChainAria', "Connects via {0}", hops.join(', ')) }));
 			this.createIcon(chain, Codicon.debugDisconnect, '.ade-ch-jump-ico');
 			for (const hop of hops) {
@@ -920,9 +1179,9 @@ export class AdeCloudHostsEditorPane extends EditorPane {
 				store.add(addDisposableListener(chip, EventType.CLICK, (e: MouseEvent) => {
 					e.stopPropagation();
 					if (e.altKey) {
-						void this.openTerminalOnHost(host, folderPath);
+						void this.openTerminalOnHost(refs.host, folderPath);
 					} else {
-						void this.addRemoteFolderAsProject(host, folderPath);
+						void this.addRemoteFolderAsProject(refs.host, folderPath);
 					}
 				}));
 			}
@@ -934,38 +1193,117 @@ export class AdeCloudHostsEditorPane extends EditorPane {
 			append(projects, $('span.ade-ch-project-none', {}, localize('adeChNoRecentProjects', "No recent remote projects")));
 		}
 
+		// Compact single-line telemetry footer (RTT · CPU% · RAM · GPU%)
+		const telemetryEl = append(card, $('.ade-ch-card-telemetry', {}, formatCloudHostTelemetryLine(host)));
+
+		// Listening port forward pills
+		const portsEl = append(card, $('.ade-ch-card-ports'));
+		this.renderPortPills(portsEl, host, store);
+
 		// Actions
-		const focusRoles = new Map<string, HTMLElement>();
 		const actions = append(card, $('footer.ade-ch-card-actions'));
 		const termBtn = this.createButton(actions, '.ade-ch-btn.primary.sm.ade-ch-terminal-btn', localize('adeChOpenSshTerminal', "Open SSH Terminal"), Codicon.terminal, e => {
 			e.stopPropagation();
-			void this.openTerminalOnHost(host);
+			void this.openTerminalOnHost(refs.host);
 		}, store);
 		termBtn.dataset.focusRole = 'terminal';
 		focusRoles.set('terminal', termBtn);
 		const addBtn = this.createButton(actions, '.ade-ch-btn.sm.ade-ch-add-project-btn', localize('adeChAddProject', "Add Project"), Codicon.newFolder, e => {
 			e.stopPropagation();
-			void this.commandService.executeCommand(ADE_ADD_CLOUD_PROJECT_COMMAND_ID, host.alias);
+			void this.commandService.executeCommand(ADE_ADD_CLOUD_PROJECT_COMMAND_ID, refs.host.alias);
 		}, store);
 		addBtn.dataset.focusRole = 'add';
 		focusRoles.set('add', addBtn);
 		const testBtn = this.createButton(actions, '.ade-ch-btn.ghost.sm.ade-ch-test-btn', undefined, undefined, e => {
 			e.stopPropagation();
-			void this.testHost(host);
+			void this.testHost(refs.host);
 		}, store);
 		testBtn.dataset.focusRole = 'test';
 		focusRoles.set('test', testBtn);
 		this.applyTestButtonState(testBtn, host);
-		append(actions, $('span.ade-ch-card-checked', {
+		const checkedEl = append(actions, $('span.ade-ch-card-checked', {
 			title: host.lastTestStatus ? new Date(host.lastTestStatus.checkedAt).toLocaleString() : '',
 		}, host.lastTestStatus
 			? localize('adeChCheckedAgo', "checked {0}", fromNow(host.lastTestStatus.checkedAt, true))
 			: localize('adeChNeverChecked', "never checked")));
 
 		store.add(addDisposableListener(card, EventType.CLICK, () => this.selectCard(host.id)));
-		store.add(addDisposableListener(card, EventType.DBLCLICK, () => this.openDrawer(host)));
+		store.add(addDisposableListener(card, EventType.DBLCLICK, () => this.openDrawer(refs.host)));
 		store.add(addDisposableListener(card, EventType.FOCUS, () => this.setRovingTabStop(host.id)));
-		return { host, el: card, latencyBadgeEl, testBtn, focusRoles };
+
+		refs.latencyBadgeEl = latencyBadgeEl;
+		refs.telemetryEl = telemetryEl;
+		refs.portsEl = portsEl;
+		refs.checkedEl = checkedEl;
+		refs.testBtn = testBtn;
+		refs.focusRoles = focusRoles;
+	}
+
+	private renderPortPills(container: HTMLElement, host: IAdeCloudHost, store: DisposableStore): void {
+		clearNode(container);
+		const ports = this.hostListeningPorts.get(host.id) ?? host.lastTestStatus?.listeningPorts ?? [];
+		if (ports.length === 0) {
+			return;
+		}
+		for (const port of ports.slice(0, 6)) {
+			const fwdKey = `${host.alias.toLowerCase()}:${port}`;
+			const localPort = this.forwardedPorts.get(fwdKey);
+			const pill = append(container, $('button.ade-ch-port-pill', {
+				type: 'button',
+				title: localPort
+					? localize('adeChCancelForwardTooltip', "Forwarded to 127.0.0.1:{0} — click to cancel", localPort)
+					: localize('adeChForwardPortTooltip', "Forward remote port {0} via ControlMaster", port),
+			}, localPort ? `:${port} \u2192 :${localPort}` : `:${port}`)) as HTMLButtonElement;
+			pill.classList.toggle('is-forwarded', localPort !== undefined);
+			store.add(addDisposableListener(pill, EventType.CLICK, (e: MouseEvent) => {
+				e.stopPropagation();
+				void this.togglePortForward(host, port);
+			}));
+		}
+	}
+
+	private async togglePortForward(host: IAdeCloudHost, remotePort: number): Promise<void> {
+		const fwdKey = `${host.alias.toLowerCase()}:${remotePort}`;
+		try {
+			if (this.forwardedPorts.has(fwdKey)) {
+				await this.backend.cancelRemotePortForward?.(host.alias, remotePort);
+				this.forwardedPorts.delete(fwdKey);
+				this.setBanner('info', localize('adeChPortCancelled', "Cancelled port forward for {0}:{1}.", host.alias, remotePort));
+			} else if (this.backend.ensureRemotePortForward) {
+				const res = await this.backend.ensureRemotePortForward(host.alias, remotePort);
+				this.forwardedPorts.set(fwdKey, res.localPort);
+				this.setBanner('ok', localize('adeChPortForwarded', "Forwarded {0}:{1} to http://127.0.0.1:{2}", host.alias, remotePort, res.localPort));
+			}
+			this.patchCard(host.id);
+		} catch (err) {
+			this.setBanner('err', err instanceof Error ? err.message : String(err));
+		}
+	}
+
+	private async cloneRepoOnHost(host: IAdeCloudHost): Promise<void> {
+		if (!this.backend.remoteGitClone) {
+			return;
+		}
+		const repoUrl = await this.quickInputService.input({
+			title: localize('adeChCloneRepoTitle', "Clone Git Repository on {0}", host.name),
+			prompt: localize('adeChCloneRepoPrompt', "Enter Git repository URL (HTTPS or SSH)"),
+			placeHolder: 'https://github.com/org/repo.git',
+			ignoreFocusLost: true,
+		});
+		if (!repoUrl?.trim()) {
+			return;
+		}
+		const baseDir = resolveInitialCloudHostDirectory(host).replace(/\/+$/, '');
+		const folderName = deriveCloneFolderName(repoUrl);
+		const targetDir = `${baseDir}/${folderName}`;
+		try {
+			this.setBanner('info', localize('adeChCloningMsg', "Cloning {0} into {1}:{2}...", folderName, host.alias, targetDir));
+			const clonedPath = await this.backend.remoteGitClone(host.alias, repoUrl.trim(), targetDir);
+			await this.addRemoteFolderAsProject(host, clonedPath);
+			this.setBanner('ok', localize('adeChClonedMsg', "Cloned & mounted {0}:{1}.", host.alias, clonedPath));
+		} catch (err) {
+			this.setBanner('err', err instanceof Error ? err.message : String(err));
+		}
 	}
 
 	private renderLatencyBadge(host: IAdeCloudHost, testing: boolean): HTMLElement {
@@ -1002,19 +1340,26 @@ export class AdeCloudHostsEditorPane extends EditorPane {
 			: localize('adeChTestConnBtn', "Test Connection")));
 	}
 
-	/** Patches one card in place (status, latency and test button) without rebuilding the grid. */
+	/** Patches one card in place (status, latency, telemetry, ports, and test button) without rebuilding the grid. */
 	private patchCard(hostId: string): void {
 		const refs = this.cards.get(hostId);
 		if (!refs) {
 			return;
 		}
 		const host = this.hosts.find(h => h.id === hostId) ?? refs.host;
+		refs.host = host;
 		const testing = this.testingIds.has(hostId);
 		const status = getCloudHostStatus(host);
 		refs.el.dataset.status = testing ? 'testing' : (status === 'untested' ? 'unknown' : status);
 		const nextBadge = this.renderLatencyBadge(host, testing);
 		refs.latencyBadgeEl.replaceWith(nextBadge);
 		refs.latencyBadgeEl = nextBadge;
+		refs.telemetryEl.textContent = formatCloudHostTelemetryLine(host);
+		this.renderPortPills(refs.portsEl, host, refs.disposables);
+		refs.checkedEl.title = host.lastTestStatus ? new Date(host.lastTestStatus.checkedAt).toLocaleString() : '';
+		refs.checkedEl.textContent = host.lastTestStatus
+			? localize('adeChCheckedAgo', "checked {0}", fromNow(host.lastTestStatus.checkedAt, true))
+			: localize('adeChNeverChecked', "never checked");
 		this.applyTestButtonState(refs.testBtn, host);
 	}
 
@@ -1144,6 +1489,7 @@ export class AdeCloudHostsEditorPane extends EditorPane {
 				toAction({ id: 'ade.cloudHosts.edit', label: localize('adeChMenuEdit', "Edit Host..."), run: () => this.openDrawer(host) }),
 				toAction({ id: 'ade.cloudHosts.duplicate', label: localize('adeChMenuDuplicate', "Duplicate"), run: () => this.duplicateHost(host) }),
 				toAction({ id: 'ade.cloudHosts.copySsh', label: localize('adeChMenuCopySsh', "Copy ssh Command"), run: () => this.copyToClipboard(hostToSshCommand(host)) }),
+				toAction({ id: 'ade.cloudHosts.cloneRepo', label: localize('adeChMenuCloneRepo', "Clone Git Repo & Mount..."), enabled: Boolean(this.backend.remoteGitClone), run: () => this.cloneRepoOnHost(host) }),
 				toAction({ id: 'ade.cloudHosts.test', label: localize('adeChMenuTest', "Test Connection"), enabled: !this.testingIds.has(host.id), run: () => this.testHost(host) }),
 				toAction({ id: 'ade.cloudHosts.delete', label: localize('adeChMenuDelete', "Delete Host..."), run: () => this.deleteHost(host) }),
 			],
@@ -1365,6 +1711,8 @@ export class AdeCloudHostsEditorPane extends EditorPane {
 		}
 		const baseline = draftOverride ?? (host ? hostToDraftForm(host) : emptyDraftForm());
 		this.drawer = { hostId: host?.id, baseline: { ...baseline }, draft: { ...baseline }, externalChange: false };
+		this.drawerTouchedFields.clear();
+		this.drawerAttemptedSave = false;
 		if (host) {
 			this.selectCard(host.id);
 		}
@@ -1388,8 +1736,13 @@ export class AdeCloudHostsEditorPane extends EditorPane {
 		this.sshPreviewEl = undefined;
 		this.dirtyDotEl = undefined;
 		this.drawerTestBtn = undefined;
+		this.drawerSaveBtn = undefined;
 		this.drawerFirstInputEl = undefined;
 		this.drawerAliasInputEl = undefined;
+		this.drawerFieldInputs.clear();
+		this.drawerFieldErrors.clear();
+		this.drawerTouchedFields.clear();
+		this.drawerAttemptedSave = false;
 		if (restoreFocus) {
 			const selected = this.selectedHostId ? this.cards.get(this.selectedHostId)?.el : undefined;
 			const target = this.drawerReturnFocus?.isConnected ? this.drawerReturnFocus : selected;
@@ -1469,6 +1822,8 @@ export class AdeCloudHostsEditorPane extends EditorPane {
 			return;
 		}
 		this.drawerDisposables.clear();
+		this.drawerFieldInputs.clear();
+		this.drawerFieldErrors.clear();
 		clearNode(this.drawerBodyEl);
 		clearNode(this.drawerFootEl);
 		const host = this.drawerHost;
@@ -1481,6 +1836,49 @@ export class AdeCloudHostsEditorPane extends EditorPane {
 			? `${formatCloudHostTargetBadge(host)} \u00b7 ${host.source === 'vscode' ? localize('adeChSourceVsCode', "Migrated from VS Code") : (host.source === 'ssh-config' ? localize('adeChSourceSsh', "Imported from ~/.ssh/config") : localize('adeChSourceManaged', "Managed by Aexus Code"))}`
 			: localize('adeChCreateHostSubtitle', "Configure SSH connection, key authentication, jump host, and default workspace folder.");
 		this.renderDrawerNotice();
+
+		// Quick SSH command paste bar: paste `ssh -p -i -J user@host` and auto-fill form in 1s
+		const pasteWrap = append(this.drawerBodyEl, $('.ade-ch-ssh-paste-wrap'));
+		const pasteBar = append(pasteWrap, $('.ade-ch-ssh-paste-bar'));
+		const pasteInput = append(pasteBar, $('input.ade-ch-input.ade-ch-ssh-paste-input', {
+			type: 'text',
+			placeholder: localize('adeChSshPastePh', "Quick fill: paste ssh -p 2222 -i ~/.ssh/id_ed25519 -J bastion user@host"),
+			'aria-label': localize('adeChSshPasteAria', "Paste full SSH command to auto-fill host settings"),
+			spellcheck: 'false',
+			autocomplete: 'off',
+		})) as HTMLInputElement;
+		const pasteFeedback = append(pasteWrap, $('div.ade-ch-ssh-paste-feedback', { role: 'status', 'aria-live': 'polite' }));
+		const applyPastedSsh = () => {
+			const parsed = parseSshCommandString(pasteInput.value);
+			if (!parsed) {
+				pasteFeedback.textContent = pasteInput.value.trim()
+					? localize('adeChSshPasteInvalid', "Could not parse SSH command. Try: ssh -p 2222 -i ~/.ssh/id_ed25519 user@203.0.113.10")
+					: '';
+				pasteFeedback.dataset.kind = pasteFeedback.textContent ? 'err' : '';
+				return;
+			}
+			if (parsed.hostName) { drawer.draft.hostName = parsed.hostName; }
+			if (parsed.user !== undefined) { drawer.draft.user = parsed.user; }
+			if (parsed.port) { drawer.draft.port = parsed.port; }
+			if (parsed.identityFile !== undefined) { drawer.draft.identityFile = parsed.identityFile; }
+			if (parsed.proxyJump !== undefined) { drawer.draft.proxyJump = parsed.proxyJump; }
+			if (parsed.strictHostKeyChecking !== undefined) { drawer.draft.strictHostKeyChecking = parsed.strictHostKeyChecking; }
+			if (parsed.name && !drawer.draft.name) { drawer.draft.name = parsed.name; }
+			if (parsed.alias && !drawer.draft.alias) { drawer.draft.alias = parsed.alias; }
+			this.renderDrawer();
+		};
+		store.add(addDisposableListener(pasteInput, 'paste', () => {
+			setTimeout(applyPastedSsh, 0);
+		}));
+		store.add(addDisposableListener(pasteInput, EventType.KEY_DOWN, (e: KeyboardEvent) => {
+			const evt = new StandardKeyboardEvent(e);
+			if (evt.keyCode === KeyCode.Enter) {
+				evt.preventDefault();
+				evt.stopPropagation();
+				applyPastedSsh();
+			}
+		}));
+		this.createButton(pasteBar, '.ade-ch-btn.sm', localize('adeChSshPasteBtn', "Parse & Fill"), Codicon.sparkle, () => applyPastedSsh(), store);
 
 		const onChange = () => this.onDraftChanged();
 		const makeFieldset = (legend: string, icon: ThemeIcon) => {
@@ -1518,9 +1916,16 @@ export class AdeCloudHostsEditorPane extends EditorPane {
 				input.min = '1';
 				input.max = '65535';
 			}
+			const validatedKey = (key === 'hostName' || key === 'port' || key === 'alias') ? key : undefined;
+			if (validatedKey) {
+				this.drawerFieldInputs.set(validatedKey, input);
+			}
 			store.add(addDisposableListener(input, EventType.INPUT, () => {
 				const previousAutoAlias = sanitizeSshAlias(drawer.draft.name);
 				drawer.draft[key] = input.value;
+				if (validatedKey) {
+					this.drawerTouchedFields.add(validatedKey);
+				}
 				if (key === 'name' && (!drawer.draft.alias || drawer.draft.alias === previousAutoAlias)) {
 					drawer.draft.alias = sanitizeSshAlias(input.value);
 					if (this.drawerAliasInputEl) {
@@ -1539,6 +1944,10 @@ export class AdeCloudHostsEditorPane extends EditorPane {
 						onChange();
 					}
 				}, store);
+			}
+			if (validatedKey) {
+				const errEl = append(field.wrap, $('div.ade-ch-field-error', { role: 'alert' }));
+				this.drawerFieldErrors.set(validatedKey, errEl);
 			}
 			appendHint(field.wrap, field.hint);
 			return input;
@@ -1674,7 +2083,7 @@ export class AdeCloudHostsEditorPane extends EditorPane {
 			this.drawerTestBtn = undefined;
 		}
 		this.createButton(this.drawerFootEl, '.ade-ch-btn.ade-ch-drawer-cancel', localize('adeChCancel', "Cancel"), undefined, () => this.closeDrawer(), store);
-		this.createButton(this.drawerFootEl, '.ade-ch-btn.primary.save-btn', host ? localize('adeChSaveChangesBtn', "Save Cloud Host") : localize('adeChCreateSaveBtn', "Create & Save Cloud Host"), Codicon.save, () => void this.saveDrawer(), store);
+		this.drawerSaveBtn = this.createButton(this.drawerFootEl, '.ade-ch-btn.primary.save-btn', host ? localize('adeChSaveChangesBtn', "Save Cloud Host") : localize('adeChCreateSaveBtn', "Create & Save Cloud Host"), Codicon.save, () => void this.saveDrawer(), store);
 
 		store.add(addDisposableListener(this.drawerBodyEl, EventType.KEY_DOWN, (e: KeyboardEvent) => {
 			const evt = new StandardKeyboardEvent(e);
@@ -1687,6 +2096,35 @@ export class AdeCloudHostsEditorPane extends EditorPane {
 		this.onDraftChanged();
 	}
 
+	private updateDrawerValidation(): ICloudHostDraftValidation {
+		if (!this.drawer) {
+			return { valid: true, errors: {} };
+		}
+		const validation = validateCloudHostDraft(this.drawer.draft);
+		const fields: ReadonlyArray<'hostName' | 'port' | 'alias'> = ['hostName', 'port', 'alias'];
+		for (const field of fields) {
+			const input = this.drawerFieldInputs.get(field);
+			const errEl = this.drawerFieldErrors.get(field);
+			const rawError = validation.errors[field];
+			// Show immediately for non-empty malformed fields, or after field is touched / save attempted
+			const hasValue = this.drawer.draft[field].trim().length > 0;
+			const show = Boolean(rawError) && (this.drawerAttemptedSave || this.drawerTouchedFields.has(field) || hasValue);
+			input?.classList.toggle('is-invalid', show);
+			input?.setAttribute('aria-invalid', String(show));
+			if (errEl) {
+				errEl.textContent = show ? (rawError ?? '') : '';
+			}
+		}
+		if (this.drawerSaveBtn) {
+			const hasBlockingError = Object.keys(validation.errors).some(k => {
+				const field = k as 'hostName' | 'port' | 'alias';
+				return field !== 'hostName' || this.drawerAttemptedSave || this.drawerTouchedFields.has('hostName');
+			});
+			this.drawerSaveBtn.classList.toggle('is-validation-blocked', hasBlockingError);
+		}
+		return validation;
+	}
+
 	private onDraftChanged(): void {
 		if (!this.drawer) {
 			return;
@@ -1694,6 +2132,7 @@ export class AdeCloudHostsEditorPane extends EditorPane {
 		if (this.sshPreviewEl) {
 			this.sshPreviewEl.textContent = buildSshCommandPreview(this.drawer.draft);
 		}
+		this.updateDrawerValidation();
 		this.updateDrawerFooter();
 	}
 
@@ -1716,6 +2155,15 @@ export class AdeCloudHostsEditorPane extends EditorPane {
 	private async saveDrawer(): Promise<void> {
 		const drawer = this.drawer;
 		if (!drawer) {
+			return;
+		}
+		this.drawerAttemptedSave = true;
+		const validation = this.updateDrawerValidation();
+		if (!validation.valid) {
+			const firstInvalidKey = (['hostName', 'port', 'alias'] as const).find(k => Boolean(validation.errors[k]));
+			if (firstInvalidKey) {
+				this.drawerFieldInputs.get(firstInvalidKey)?.focus();
+			}
 			return;
 		}
 		const existingHost = this.drawerHost;

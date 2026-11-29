@@ -99,10 +99,106 @@ function stripUrlQueryAndFragment(url: string): string {
 	return suffix === -1 ? url : url.slice(0, suffix);
 }
 
+export const BROWSER_MODEL_HOT_POOL_TTL_MS = 10_000;
+
+interface IHotPoolEntry {
+	readonly model: IBrowserViewModel;
+	readonly timer: ReturnType<typeof setTimeout>;
+	readonly listeners: readonly IDisposable[];
+}
+
+/**
+ * Short-lived hot-pool for {@link IBrowserViewModel} instances keyed by `input.id`.
+ * Keeps live `WebContentsView` models alive across transient editor input disposals
+ * (such as IDE <-> ADE WorkingSet mode switches) so re-opened inputs reattach
+ * without destroying or reloading the underlying page.
+ */
+export class BrowserViewModelHotPool {
+	private readonly _entries = new Map<string, IHotPoolEntry>();
+
+	constructor(private readonly _defaultTtlMs: number = BROWSER_MODEL_HOT_POOL_TTL_MS) { }
+
+	get size(): number {
+		return this._entries.size;
+	}
+
+	has(id: string): boolean {
+		return this._entries.has(id);
+	}
+
+	park(id: string, model: IBrowserViewModel, ttlMs: number = this._defaultTtlMs): void {
+		const existing = this._entries.get(id);
+		if (existing) {
+			if (existing.model === model) {
+				return;
+			}
+			this.evict(id, true);
+		}
+
+		// Hide the parked WebContentsView while keeping the page alive.
+		if (typeof model.setVisible === 'function') {
+			void Promise.resolve(model.setVisible(false)).catch(() => { });
+		}
+
+		const listeners: IDisposable[] = [];
+		const onClosedOrDisposed = () => {
+			this.evict(id, false);
+		};
+		if (model.onDidClose) {
+			listeners.push(model.onDidClose(onClosedOrDisposed));
+		}
+		if (model.onWillDispose) {
+			listeners.push(model.onWillDispose(onClosedOrDisposed));
+		}
+
+		const timer = setTimeout(() => {
+			this.evict(id, true);
+		}, ttlMs);
+
+		this._entries.set(id, { model, timer, listeners });
+	}
+
+	claim(id: string): IBrowserViewModel | undefined {
+		const entry = this._entries.get(id);
+		if (!entry) {
+			return undefined;
+		}
+		this._entries.delete(id);
+		clearTimeout(entry.timer);
+		for (const listener of entry.listeners) {
+			listener.dispose();
+		}
+		return entry.model;
+	}
+
+	evict(id: string, disposeModel: boolean): boolean {
+		const entry = this._entries.get(id);
+		if (!entry) {
+			return false;
+		}
+		this._entries.delete(id);
+		clearTimeout(entry.timer);
+		for (const listener of entry.listeners) {
+			listener.dispose();
+		}
+		if (disposeModel) {
+			entry.model.dispose();
+		}
+		return true;
+	}
+
+	clear(disposeModels = true): void {
+		for (const id of [...this._entries.keys()]) {
+			this.evict(id, disposeModels);
+		}
+	}
+}
+
 export class BrowserEditorInput extends EditorInput {
 	static readonly ID = 'workbench.editorinputs.browser';
 	static readonly EDITOR_ID = BrowserViewEditorId;
 	static readonly DEFAULT_LABEL = localize('browser.editorLabel', "Browser");
+	static readonly hotPool = new BrowserViewModelHotPool(BROWSER_MODEL_HOT_POOL_TTL_MS);
 
 	private readonly _id: string;
 	private readonly _associatedResource: URI | undefined;
@@ -129,6 +225,12 @@ export class BrowserEditorInput extends EditorInput {
 		this._id = options.id;
 		this._associatedResource = options.associatedResource;
 		this._initialData = options;
+
+		// Reattach a hot-pooled live model immediately if available (e.g. IDE <-> ADE WorkingSet switch).
+		const pooledModel = BrowserEditorInput.hotPool.claim(this._id);
+		if (pooledModel) {
+			this.model = pooledModel;
+		}
 	}
 
 	get model(): IBrowserViewModel | undefined {
@@ -237,6 +339,11 @@ export class BrowserEditorInput extends EditorInput {
 
 	override async resolve(): Promise<IBrowserViewModel> {
 		if (!this._model && !this._modelPromise) {
+			const pooledModel = BrowserEditorInput.hotPool.claim(this._id);
+			if (pooledModel) {
+				this.model = pooledModel;
+				return pooledModel;
+			}
 			this._modelPromise = (async () => {
 				try {
 					this._model = await this._resolveModel();
@@ -437,8 +544,17 @@ export class BrowserEditorInput extends EditorInput {
 				favicon: this._model.favicon,
 				session: this._initialData.session,
 			};
-			this._model.dispose();
+			const model = this._model;
 			this._model = undefined;
+			if (force) {
+				BrowserEditorInput.hotPool.evict(this._id, true);
+				model.dispose();
+			} else {
+				// Park the live model briefly so IDE <-> ADE WorkingSet switches reattach without reload.
+				BrowserEditorInput.hotPool.park(this._id, model);
+			}
+		} else if (force) {
+			BrowserEditorInput.hotPool.evict(this._id, true);
 		}
 	}
 

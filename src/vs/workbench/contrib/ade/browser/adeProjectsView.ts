@@ -82,10 +82,23 @@ import { adeBi, onDidChangeAdeLocale } from '../common/adeLocalization.js';
 import { pickCloudHostProjectFolder, pickProjectFoldersWithCloudOption } from './adeCloudHostFileSystemProvider.js';
 import { deleteProjectsWithModePrompt, reconcileIdeWorkspaceWithCatalog, removeProjectsSynchronized } from './adeProjectManagement.js';
 import { asAdeProjectsSelectionRouting } from './adeProjectsService.js';
+import {
+	formatWorktreeDiskUsage,
+	formatWorktreeDisplayLabel,
+	IAexusWorktreeEntry,
+	IAexusWorktreeService,
+} from './aexusWorktreeService.js';
+
+export const AEXUS_WORKTREE_CREATE_COMMAND_ID = 'aexus.worktree.create';
+export const AEXUS_WORKTREE_CREATE_MULTI_REPO_COMMAND_ID = 'aexus.worktree.createMultiRepo';
+export const AEXUS_WORKTREE_COMPARE_ARENA_COMMAND_ID = 'aexus.worktree.compareArena';
+export const AEXUS_WORKTREE_PRUNE_COMMAND_ID = 'aexus.worktree.prune';
+export const AEXUS_WORKTREE_QUICK_PICK_COMMAND_ID = 'aexus.worktree.quickPick';
 
 export type AdeTreeItem =
 	| { readonly kind: 'folder'; readonly folder: IAdeProject }
-	| { readonly kind: 'projectPage'; readonly page: IAdeProjectPageItem; readonly folder: IAdeProject };
+	| { readonly kind: 'projectPage'; readonly page: IAdeProjectPageItem; readonly folder: IAdeProject }
+	| { readonly kind: 'worktree'; readonly worktree: IAexusWorktreeEntry; readonly folder: IAdeProject };
 
 function tryGetService<T>(accessor: ServicesAccessor, id: ServiceIdentifier<T>): T | undefined {
 	try {
@@ -309,6 +322,9 @@ export class AdeProjectsDragAndDrop implements ITreeDragAndDrop<AdeTreeItem> {
 		if (item.kind === 'folder') {
 			return this.canReorderFolders() ? item.folder.uri.toString() : null;
 		}
+		if (item.kind === 'worktree') {
+			return null;
+		}
 		return `ade-project-page:${item.page.projectId}`;
 	}
 
@@ -317,7 +333,13 @@ export class AdeProjectsDragAndDrop implements ITreeDragAndDrop<AdeTreeItem> {
 		if (!first) {
 			return undefined;
 		}
-		return first.kind === 'folder' ? first.folder.name : first.page.name;
+		if (first.kind === 'folder') {
+			return first.folder.name;
+		}
+		if (first.kind === 'worktree') {
+			return formatWorktreeDisplayLabel(first.worktree);
+		}
+		return first.page.name;
 	}
 
 	private getDraggedItem(data: IDragAndDropData): AdeTreeItem | undefined {
@@ -349,6 +371,10 @@ export class AdeProjectsDragAndDrop implements ITreeDragAndDrop<AdeTreeItem> {
 					position: after ? ListDragOverEffectPosition.After : ListDragOverEffectPosition.Before,
 				},
 			};
+		}
+
+		if (dragged.kind === 'worktree') {
+			return false;
 		}
 
 		// Intra-folder Project Page drag-and-drop reorder only
@@ -385,6 +411,9 @@ export class AdeProjectsDragAndDrop implements ITreeDragAndDrop<AdeTreeItem> {
 			this.projects.moveProjectFolder(dragged.folder.uri, target?.kind === 'folder' ? target.folder.uri : undefined, after);
 			return;
 		}
+		if (dragged.kind === 'worktree') {
+			return;
+		}
 		if (target && target.kind === 'projectPage' && this.uriIdentity.extUri.isEqual(target.folder.uri, dragged.folder.uri)) {
 			const after = sector === ListViewTargetSector.CENTER_BOTTOM || sector === ListViewTargetSector.BOTTOM;
 			void this.projects.reorderProjectPage(dragged.page.projectId, target.page.projectId, after);
@@ -400,10 +429,22 @@ interface IFolderRowTemplate {
 	readonly labelHost: HTMLElement;
 	readonly resourceLabel: IResourceLabel;
 	readonly cloudBadgeEl: HTMLElement;
+	readonly worktreeBadgeEl: HTMLButtonElement;
 	readonly countEl: HTMLElement;
 	readonly addBtn: HTMLButtonElement;
 	readonly rowDisposables: DisposableStore;
 	readonly templateDisposables: DisposableStore;
+}
+
+interface IWorktreeRowTemplate {
+	readonly root: HTMLElement;
+	readonly iconEl: HTMLElement;
+	readonly branchEl: HTMLElement;
+	readonly badgeEl: HTMLElement;
+	readonly actionsEl: HTMLElement;
+	readonly compareBtn: HTMLButtonElement;
+	readonly pruneBtn: HTMLButtonElement;
+	readonly rowDisposables: DisposableStore;
 }
 
 interface IProjectPageRowTemplate {
@@ -427,6 +468,8 @@ class AdeFolderRowRenderer implements ITreeRenderer<AdeTreeItem, FuzzyScore, IFo
 		private readonly projects: IAdeProjectsService,
 		private readonly getCloudHostMeta: (authority: string) => IAdeCloudHost | undefined,
 		private readonly onAddProjectPage: (folderUri: URI) => void,
+		private readonly getLinkedWorktrees: (folderUri: URI) => readonly IAexusWorktreeEntry[],
+		private readonly onQuickWorktreeAction: (folderUri: URI) => void,
 	) { }
 
 	renderTemplate(container: HTMLElement): IFolderRowTemplate {
@@ -437,6 +480,11 @@ class AdeFolderRowRenderer implements ITreeRenderer<AdeTreeItem, FuzzyScore, IFo
 		const labelHost = append(root, $('div.ade-tree-label-host'));
 		const resourceLabel = templateDisposables.add(this.labels.create(labelHost, { supportHighlights: true }));
 		const cloudBadgeEl = append(root, $('span.ade-cloud-host-badge'));
+		const worktreeBadgeEl = append(root, $('button.ade-worktree-badge', {
+			type: 'button',
+			'data-action': 'worktree-quick-actions',
+		})) as HTMLButtonElement;
+		worktreeBadgeEl.hidden = true;
 		const countEl = append(root, $('span.ade-project-count'));
 		const addBtn = append(root, $('button.ade-icon-button.ade-add-page-btn', {
 			type: 'button',
@@ -451,6 +499,7 @@ class AdeFolderRowRenderer implements ITreeRenderer<AdeTreeItem, FuzzyScore, IFo
 			labelHost,
 			resourceLabel,
 			cloudBadgeEl,
+			worktreeBadgeEl,
 			countEl,
 			addBtn,
 			rowDisposables,
@@ -466,9 +515,11 @@ class AdeFolderRowRenderer implements ITreeRenderer<AdeTreeItem, FuzzyScore, IFo
 		const { folder } = node.element;
 		const isCloud = isCloudProjectUri(folder.uri);
 		const pages = this.projects.getProjectPagesForFolder(folder.uri);
+		const linkedWorktrees = this.getLinkedWorktrees(folder.uri);
+		const inlineWorktrees = linkedWorktrees.filter(w => !w.isExternal && !w.detached);
 		template.root.dataset.folderUri = folder.uri.toString();
 		template.root.classList.toggle('is-cloud', isCloud);
-		template.root.classList.toggle('is-empty-folder', pages.length === 0);
+		template.root.classList.toggle('is-empty-folder', pages.length === 0 && inlineWorktrees.length === 0);
 
 		const savedHost = isCloud ? this.getCloudHostMeta(folder.uri.authority) : undefined;
 		const osKind = isCloud
@@ -497,6 +548,29 @@ class AdeFolderRowRenderer implements ITreeRenderer<AdeTreeItem, FuzzyScore, IFo
 		} else {
 			template.cloudBadgeEl.textContent = '';
 			template.cloudBadgeEl.hidden = true;
+		}
+
+		if (linkedWorktrees.length > 0) {
+			const missingCount = linkedWorktrees.filter(w => w.missing || w.prunable).length;
+			template.worktreeBadgeEl.textContent = missingCount > 0
+				? `${linkedWorktrees.length} wt · ${missingCount}!`
+				: `${linkedWorktrees.length} wt`;
+			template.worktreeBadgeEl.hidden = false;
+			template.worktreeBadgeEl.title = adeBi(
+				localize('adeFolderWorktreeBadgeTip', "{0} Git Worktree(s) — Click for Arena actions", linkedWorktrees.length),
+				'{0} 个 Git Worktree — 点击打开竞技场操作',
+				linkedWorktrees.length,
+			);
+			template.rowDisposables.add(addDisposableListener(template.worktreeBadgeEl, EventType.CLICK, e => {
+				EventHelper.stop(e, true);
+				this.onQuickWorktreeAction(folder.uri);
+			}));
+			template.rowDisposables.add(addDisposableListener(template.worktreeBadgeEl, EventType.MOUSE_DOWN, e => {
+				e.stopPropagation();
+			}));
+		} else {
+			template.worktreeBadgeEl.textContent = '';
+			template.worktreeBadgeEl.hidden = true;
 		}
 
 		template.countEl.textContent = String(pages.length);
@@ -665,6 +739,117 @@ class AdeProjectPageRowRenderer implements ITreeRenderer<AdeTreeItem, FuzzyScore
 	}
 }
 
+class AdeWorktreeRowRenderer implements ITreeRenderer<AdeTreeItem, FuzzyScore, IWorktreeRowTemplate> {
+	static readonly TEMPLATE_ID = 'ade-worktree-row';
+	readonly templateId = AdeWorktreeRowRenderer.TEMPLATE_ID;
+
+	constructor(
+		private readonly onCompareWorktree: (worktree: IAexusWorktreeEntry) => void,
+		private readonly onPruneOrRemoveWorktree: (worktree: IAexusWorktreeEntry) => void,
+		private readonly onOpenWorktreeTerminal: (worktree: IAexusWorktreeEntry) => void,
+	) { }
+
+	renderTemplate(container: HTMLElement): IWorktreeRowTemplate {
+		const rowDisposables = new DisposableStore();
+		const root = append(container, $('.ade-tree-row.ade-worktree-row'));
+		const iconEl = append(root, $('span.ade-worktree-icon', { 'aria-hidden': 'true' }));
+		iconEl.classList.add(...ThemeIcon.asClassNameArray(Codicon.gitBranch));
+		const branchEl = append(root, $('span.ade-worktree-branch'));
+		const badgeEl = append(root, $('span.ade-worktree-badge'));
+		const actionsEl = append(root, $('div.ade-project-page-actions.ade-worktree-actions'));
+
+		const compareBtn = append(actionsEl, $('button.ade-icon-button.ade-worktree-compare-btn', {
+			type: 'button',
+			'data-action': 'compare-worktree',
+		})) as HTMLButtonElement;
+		append(compareBtn, $('span', { 'aria-hidden': 'true' })).classList.add(...ThemeIcon.asClassNameArray(Codicon.diffMultiple));
+
+		const pruneBtn = append(actionsEl, $('button.ade-icon-button.ade-worktree-prune-btn', {
+			type: 'button',
+			'data-action': 'prune-worktree',
+		})) as HTMLButtonElement;
+		append(pruneBtn, $('span', { 'aria-hidden': 'true' })).classList.add(...ThemeIcon.asClassNameArray(Codicon.trash));
+
+		return {
+			root,
+			iconEl,
+			branchEl,
+			badgeEl,
+			actionsEl,
+			compareBtn,
+			pruneBtn,
+			rowDisposables,
+		};
+	}
+
+	renderElement(node: ITreeNode<AdeTreeItem, FuzzyScore>, _index: number, template: IWorktreeRowTemplate): void {
+		template.rowDisposables.clear();
+		if (node.element.kind !== 'worktree') {
+			return;
+		}
+		const { worktree } = node.element;
+		template.root.dataset.worktreeUri = worktree.uri.toString();
+		template.root.dataset.mainRepoUri = worktree.mainRepoUri.toString();
+		template.root.classList.toggle('is-missing', worktree.missing || worktree.prunable);
+		template.root.classList.toggle('is-external', worktree.isExternal);
+
+		const displayLabel = formatWorktreeDisplayLabel(worktree);
+		template.branchEl.textContent = displayLabel;
+		template.branchEl.title = `${displayLabel} — ${formatProjectDisplayPath(worktree.uri)}`;
+
+		const badgeParts: string[] = [];
+		if (worktree.missing || worktree.prunable) {
+			badgeParts.push(adeBi(localize('adeWorktreeMissingBadge', "missing"), '缺失'));
+		} else {
+			const primaryPort = worktree.ports?.PORT ?? worktree.ports?.VITE_PORT;
+			if (primaryPort !== undefined) {
+				badgeParts.push(`:${primaryPort}`);
+			} else if (worktree.isExternal) {
+				badgeParts.push('ext');
+			}
+			const diskStr = formatWorktreeDiskUsage(worktree.diskUsageBytes);
+			if (diskStr) {
+				badgeParts.push(diskStr);
+			}
+		}
+		if (badgeParts.length > 0) {
+			template.badgeEl.textContent = badgeParts.join(' · ');
+			template.badgeEl.hidden = false;
+		} else {
+			template.badgeEl.textContent = '';
+			template.badgeEl.hidden = true;
+		}
+
+		const compareLabel = adeBi(localize('adeCompareWorktreeArenaTip', "Compare Worktree in Arena"), '在竞技场对比 Worktree');
+		template.compareBtn.title = compareLabel;
+		template.compareBtn.setAttribute('aria-label', compareLabel);
+		template.rowDisposables.add(addDisposableListener(template.compareBtn, EventType.CLICK, e => {
+			EventHelper.stop(e, true);
+			this.onCompareWorktree(worktree);
+		}));
+		template.rowDisposables.add(addDisposableListener(template.compareBtn, EventType.MOUSE_DOWN, e => e.stopPropagation()));
+
+		const pruneLabel = worktree.missing || worktree.prunable
+			? adeBi(localize('adePruneMissingWorktreeTip', "Prune Missing Worktree"), '清理失效 Worktree')
+			: adeBi(localize('adeRemoveWorktreeTip', "Remove Worktree"), '移除 Worktree');
+		template.pruneBtn.title = pruneLabel;
+		template.pruneBtn.setAttribute('aria-label', pruneLabel);
+		template.rowDisposables.add(addDisposableListener(template.pruneBtn, EventType.CLICK, e => {
+			EventHelper.stop(e, true);
+			this.onPruneOrRemoveWorktree(worktree);
+		}));
+		template.rowDisposables.add(addDisposableListener(template.pruneBtn, EventType.MOUSE_DOWN, e => e.stopPropagation()));
+
+		template.rowDisposables.add(addDisposableListener(template.root, EventType.CLICK, () => {
+			this.onOpenWorktreeTerminal(worktree);
+		}));
+	}
+
+	disposeTemplate(template: IWorktreeRowTemplate): void {
+		template.rowDisposables.dispose();
+	}
+}
+
 export class AdeProjectsView extends ViewPane {
 	private rootContainer: HTMLElement | undefined;
 	private focusBannerEl: HTMLElement | undefined;
@@ -677,6 +862,7 @@ export class AdeProjectsView extends ViewPane {
 	private readonly refreshQueue = new Sequencer();
 	private readonly cloudHostService: IAdeCloudHostBackendService | undefined;
 	private readonly editorService: IEditorService | undefined;
+	private readonly worktreeService: IAexusWorktreeService | undefined;
 
 	private cloudHostsByAlias = new Map<string, IAdeCloudHost>();
 	private editingProjectId: string | undefined;
@@ -708,6 +894,7 @@ export class AdeProjectsView extends ViewPane {
 		const opt = <T>(id: ServiceIdentifier<T>): T | undefined => instantiationService.invokeFunction(acc => tryGetService(acc, id));
 		this.cloudHostService = opt(IAdeCloudHostBackendService);
 		this.editorService = opt(IEditorService);
+		this.worktreeService = opt(IAexusWorktreeService);
 
 		if (this.cloudHostService) {
 			const reloadHosts = () => {
@@ -761,10 +948,22 @@ export class AdeProjectsView extends ViewPane {
 			this.adeProjects.onDidChange,
 			this.projectNavigation.onDidChangeProject ?? Event.None,
 			this.editorService?.onDidActiveEditorChange ?? Event.None,
+			this.worktreeService?.onDidChangeWorktrees ?? Event.None,
 			onDidChangeAdeLocale,
 		)(() => {
 			void this.refresh();
 		}));
+	}
+
+	private getLinkedWorktreesForFolder(folderUri: URI): readonly IAexusWorktreeEntry[] {
+		if (!this.worktreeService) {
+			return [];
+		}
+		return this.worktreeService.getWorktrees(folderUri).filter(w => !w.isMain);
+	}
+
+	private getInlineWorktreesForFolder(folderUri: URI): readonly IAexusWorktreeEntry[] {
+		return this.getLinkedWorktreesForFolder(folderUri).filter(w => !w.isExternal && !w.detached);
 	}
 
 	private getCloudHostMeta(authority: string): IAdeCloudHost | undefined {
@@ -878,6 +1077,8 @@ export class AdeProjectsView extends ViewPane {
 			this.adeProjects,
 			authority => this.getCloudHostMeta(authority),
 			folderUri => { void this.createProjectPageForFolder(folderUri); },
+			folderUri => this.getLinkedWorktreesForFolder(folderUri),
+			folderUri => { void this.commandService.executeCommand(AEXUS_WORKTREE_QUICK_PICK_COMMAND_ID, folderUri); },
 		);
 		let recentOpenKey = '';
 		const openPageDedup = (projectId: string, sideBySide: boolean) => {
@@ -908,22 +1109,45 @@ export class AdeProjectsView extends ViewPane {
 			(projectId, sideBySide) => openPageDedup(projectId, sideBySide),
 		);
 
+		const worktreeRenderer = new AdeWorktreeRowRenderer(
+			wt => { void this.worktreeService?.openArenaCompare(wt.mainRepoUri, wt.uri); },
+			wt => {
+				if (wt.missing || wt.prunable) {
+					void this.worktreeService?.pruneWorktrees(wt.mainRepoUri);
+				} else {
+					void this.worktreeService?.removeWorktree(wt.mainRepoUri, wt.uri);
+				}
+			},
+			wt => {
+				void this.commandService.executeCommand('workbench.action.terminal.new', { cwd: wt.uri });
+			},
+		);
+
 		const tree = this.tree = this._register(this.instantiationService.createInstance(
 			WorkbenchAsyncDataTree<null, AdeTreeItem, FuzzyScore>,
 			'AdeProjectsTree',
 			treeContainer,
 			{
 				getHeight: () => 26,
-				getTemplateId: item => item.kind === 'folder' ? AdeFolderRowRenderer.TEMPLATE_ID : AdeProjectPageRowRenderer.TEMPLATE_ID,
+				getTemplateId: item => {
+					if (item.kind === 'folder') {
+						return AdeFolderRowRenderer.TEMPLATE_ID;
+					}
+					if (item.kind === 'worktree') {
+						return AdeWorktreeRowRenderer.TEMPLATE_ID;
+					}
+					return AdeProjectPageRowRenderer.TEMPLATE_ID;
+				},
 			},
-			[folderRenderer, pageRenderer],
+			[folderRenderer, pageRenderer, worktreeRenderer],
 			{
 				hasChildren: element => {
 					if (element === null) {
 						return true;
 					}
 					if (element.kind === 'folder') {
-						return this.adeProjects.getProjectPagesForFolder(element.folder.uri).length > 0;
+						return this.adeProjects.getProjectPagesForFolder(element.folder.uri).length > 0
+							|| this.getInlineWorktreesForFolder(element.folder.uri).length > 0;
 					}
 					return false;
 				},
@@ -932,25 +1156,40 @@ export class AdeProjectsView extends ViewPane {
 						return this.getVisibleFolders().map((folder): AdeTreeItem => ({ kind: 'folder', folder }));
 					}
 					if (element.kind === 'folder') {
-						return this.adeProjects
+						const pageItems: AdeTreeItem[] = this.adeProjects
 							.getProjectPagesForFolder(element.folder.uri)
 							.map((page): AdeTreeItem => ({ kind: 'projectPage', page, folder: element.folder }));
+						const worktreeItems: AdeTreeItem[] = this.getInlineWorktreesForFolder(element.folder.uri)
+							.map((worktree): AdeTreeItem => ({ kind: 'worktree', worktree, folder: element.folder }));
+						return [...pageItems, ...worktreeItems];
 					}
 					return [];
 				},
 			},
 			{
 				identityProvider: {
-					getId: item => item.kind === 'folder'
-						? `folder:${item.folder.uri.toString()}`
-						: `page:${item.page.projectId}`,
+					getId: item => {
+						if (item.kind === 'folder') {
+							return `folder:${item.folder.uri.toString()}`;
+						}
+						if (item.kind === 'worktree') {
+							return `worktree:${item.worktree.uri.toString()}`;
+						}
+						return `page:${item.page.projectId}`;
+					},
 				},
 				dnd,
 				accessibilityProvider: {
 					getWidgetAriaLabel: () => adeBi(localize('adeProjectsTreeAria', "ADE Workspace Folders and Project Pages"), 'ADE 工作区文件夹与 Project 页面'),
-					getAriaLabel: item => item.kind === 'folder'
-						? `${item.folder.name} (${formatProjectDisplayPath(item.folder.uri)})`
-						: item.page.name,
+					getAriaLabel: item => {
+						if (item.kind === 'folder') {
+							return `${item.folder.name} (${formatProjectDisplayPath(item.folder.uri)})`;
+						}
+						if (item.kind === 'worktree') {
+							return `Worktree ${formatWorktreeDisplayLabel(item.worktree)} (${formatProjectDisplayPath(item.worktree.uri)})`;
+						}
+						return item.page.name;
+					},
 				},
 				renderIndentGuides: RenderIndentGuides.Always,
 				expandOnlyOnTwistieClick: false,
@@ -983,11 +1222,22 @@ export class AdeProjectsView extends ViewPane {
 				this.adeProjects.selectAgent(undefined);
 				this.adeProjects.selectProject(item.folder.uri);
 				routing?.setSelectionSource('sidebar');
+				this.worktreeService?.setActiveRepository(item.folder.uri);
+				void this.worktreeService?.discoverWorktrees(item.folder.uri).catch(() => undefined);
+				return;
+			}
+			if (item.kind === 'worktree') {
+				this.adeProjects.selectProjectPage(undefined);
+				this.adeProjects.selectAgent(undefined);
+				this.adeProjects.selectProject(item.folder.uri);
+				routing?.setSelectionSource('sidebar');
+				this.worktreeService?.setActiveRepository(item.worktree.mainRepoUri);
 				return;
 			}
 			this.adeProjects.selectAgent(undefined);
 			this.adeProjects.selectProjectPage(item.page.projectId);
 			routing?.setSelectionSource('sidebar');
+			this.worktreeService?.setActiveRepository(item.folder.uri);
 		}));
 
 		this._register(tree.onDidOpen(event => {
@@ -1001,6 +1251,12 @@ export class AdeProjectsView extends ViewPane {
 				this.adeProjects.selectAgent(undefined);
 				this.adeProjects.selectProject(item.folder.uri);
 				routing?.setSelectionSource('sidebar');
+				this.worktreeService?.setActiveRepository(item.folder.uri);
+				return;
+			}
+			if (item.kind === 'worktree') {
+				this.worktreeService?.setActiveRepository(item.worktree.mainRepoUri);
+				void this.commandService.executeCommand('workbench.action.terminal.new', { cwd: item.worktree.uri });
 				return;
 			}
 			openPageDedup(item.page.projectId, Boolean(event.sideBySide));
@@ -1064,6 +1320,31 @@ export class AdeProjectsView extends ViewPane {
 					}),
 					new Separator(),
 					toAction({
+						id: 'ade.folder.createWorktree',
+						label: adeBi(localize('adeCtxCreateWorktree', "Create Git Worktree..."), '新建 Git Worktree...'),
+						run: () => this.commandService.executeCommand(AEXUS_WORKTREE_CREATE_COMMAND_ID, item.folder.uri),
+					}),
+					...(this.getVisibleFolders().length > 1 ? [
+						toAction({
+							id: 'ade.folder.createMultiRepoWorktree',
+							label: adeBi(localize('adeCtxCreateMultiRepoWorktree', "Create Multi-Repo Worktree..."), '跨仓同步创建 Worktree...'),
+							run: () => this.commandService.executeCommand(AEXUS_WORKTREE_CREATE_MULTI_REPO_COMMAND_ID),
+						}),
+					] : []),
+					...(this.getLinkedWorktreesForFolder(item.folder.uri).length > 0 ? [
+						toAction({
+							id: 'ade.folder.compareWorktreeArena',
+							label: adeBi(localize('adeCtxCompareWorktreeArena', "Compare Worktrees in Arena..."), '在竞技场对比 Worktree...'),
+							run: () => this.commandService.executeCommand(AEXUS_WORKTREE_COMPARE_ARENA_COMMAND_ID, item.folder.uri),
+						}),
+						toAction({
+							id: 'ade.folder.pruneWorktrees',
+							label: adeBi(localize('adeCtxPruneWorktrees', "Prune Missing Worktrees"), '清理失效 Worktree'),
+							run: () => this.commandService.executeCommand(AEXUS_WORKTREE_PRUNE_COMMAND_ID, item.folder.uri),
+						}),
+					] : []),
+					new Separator(),
+					toAction({
 						id: 'ade.folder.openTerminal',
 						label: localize('openInTerminal', "Open in Integrated Terminal"),
 						run: () => this.commandService.executeCommand('workbench.action.terminal.new', { cwd: item.folder.uri }),
@@ -1090,6 +1371,37 @@ export class AdeProjectsView extends ViewPane {
 				this.contextMenuService.showContextMenu({
 					getAnchor: () => event.anchor,
 					getActions: () => actions,
+				});
+				return;
+			}
+
+			if (item.kind === 'worktree') {
+				const wt = item.worktree;
+				const wtActions: IAction[] = [
+					toAction({
+						id: 'ade.worktree.openTerminal',
+						label: localize('openInTerminal', "Open in Integrated Terminal"),
+						run: () => this.commandService.executeCommand('workbench.action.terminal.new', { cwd: wt.uri }),
+					}),
+					toAction({
+						id: 'ade.worktree.compareArena',
+						label: adeBi(localize('adeCtxCompareWithMain', "Compare with Main Repo in Arena"), '与主仓在竞技场并排对比'),
+						run: () => this.worktreeService?.openArenaCompare(wt.mainRepoUri, wt.uri),
+					}),
+					new Separator(),
+					toAction({
+						id: 'ade.worktree.pruneOrRemove',
+						label: wt.missing || wt.prunable
+							? adeBi(localize('adeCtxPruneWorktree', "Prune Missing Worktree"), '清理失效 Worktree')
+							: adeBi(localize('adeCtxRemoveWorktree', "Remove Worktree"), '移除 Worktree'),
+						run: () => wt.missing || wt.prunable
+							? this.worktreeService?.pruneWorktrees(wt.mainRepoUri)
+							: this.worktreeService?.removeWorktree(wt.mainRepoUri, wt.uri),
+					}),
+				];
+				this.contextMenuService.showContextMenu({
+					getAnchor: () => event.anchor,
+					getActions: () => wtActions,
 				});
 				return;
 			}
@@ -1253,7 +1565,8 @@ export class AdeProjectsView extends ViewPane {
 						continue;
 					}
 					const pages = this.adeProjects.getProjectPagesForFolder(elem.folder.uri);
-					if (pages.length === 0) {
+					const worktrees = this.getInlineWorktreesForFolder(elem.folder.uri);
+					if (pages.length === 0 && worktrees.length === 0) {
 						await this.tree.updateChildren(elem, false, false);
 						continue;
 					}
@@ -1491,4 +1804,165 @@ registerCommandSafe(ADE_IMPORT_VSCODE_CLOUD_HOSTS_COMMAND_ID, async (accessor: S
 		res.updatedCount,
 	));
 	return res;
+});
+
+registerCommandSafe(AEXUS_WORKTREE_CREATE_COMMAND_ID, async (accessor: ServicesAccessor, rawRepoUri?: unknown, rawBranch?: unknown) => {
+	const worktreeService = tryGetService(accessor, IAexusWorktreeService);
+	const projects = tryGetService(accessor, IAdeProjectsService);
+	const quickInput = tryGetService(accessor, IQuickInputService);
+	const notifications = tryGetService(accessor, INotificationService);
+	if (!worktreeService) {
+		return undefined;
+	}
+	const repoUri = URI.isUri(rawRepoUri)
+		? rawRepoUri
+		: (typeof rawRepoUri === 'string' && rawRepoUri.trim() ? URI.parse(rawRepoUri) : projects?.selectedProject?.uri);
+	if (!repoUri) {
+		return undefined;
+	}
+	const branch = typeof rawBranch === 'string' && rawBranch.trim()
+		? rawBranch.trim()
+		: (await quickInput?.input({
+			prompt: adeBi(localize('aexusCreateWorktreePrompt', "Enter branch name for new Git Worktree"), '输入新建 Git Worktree 的分支名'),
+			placeHolder: 'feat/parallel-arena',
+		}))?.trim();
+	if (!branch) {
+		return undefined;
+	}
+	const entry = await worktreeService.createWorktree(repoUri, { branch, waitForSetup: true });
+	const portStr = entry.ports?.PORT ? ` (PORT=${entry.ports.PORT})` : '';
+	notifications?.info(adeBi(
+		localize('aexusCreatedWorktreeToast', "Created worktree '{0}'{1}.", entry.branch, portStr),
+		'已创建 Worktree「{0}」{1}。',
+		entry.branch,
+		portStr,
+	));
+	return entry;
+});
+
+registerCommandSafe(AEXUS_WORKTREE_CREATE_MULTI_REPO_COMMAND_ID, async (accessor: ServicesAccessor, rawRepoUris?: unknown, rawBranch?: unknown) => {
+	const worktreeService = tryGetService(accessor, IAexusWorktreeService);
+	const projects = tryGetService(accessor, IAdeProjectsService);
+	const quickInput = tryGetService(accessor, IQuickInputService);
+	const notifications = tryGetService(accessor, INotificationService);
+	if (!worktreeService) {
+		return undefined;
+	}
+	const repoUris: URI[] = Array.isArray(rawRepoUris)
+		? rawRepoUris.filter((u): u is URI => URI.isUri(u))
+		: (projects?.projects.map(p => p.uri) ?? []);
+	if (repoUris.length === 0) {
+		return undefined;
+	}
+	const branch = typeof rawBranch === 'string' && rawBranch.trim()
+		? rawBranch.trim()
+		: (await quickInput?.input({
+			prompt: adeBi(localize('aexusMultiRepoWorktreePrompt', "Enter shared branch name for {0} repositories", repoUris.length), '输入 {0} 个仓库同步创建的分支名', repoUris.length),
+			placeHolder: 'feat/sync-branch',
+		}))?.trim();
+	if (!branch) {
+		return undefined;
+	}
+	const res = await worktreeService.createMultiRepoWorktrees(repoUris, { branch, waitForSetup: true });
+	notifications?.info(adeBi(
+		localize('aexusMultiRepoWorktreeDone', "Created {0} synchronized worktree(s) on '{1}' ({2} failed).", res.created.length, branch, res.failed.length),
+		'已在分支「{1}」同步创建 {0} 个 Worktree（{2} 个失败）。',
+		res.created.length,
+		branch,
+		res.failed.length,
+	));
+	return res;
+});
+
+registerCommandSafe(AEXUS_WORKTREE_COMPARE_ARENA_COMMAND_ID, async (accessor: ServicesAccessor, rawLeftUri?: unknown, rawRightUri?: unknown) => {
+	const worktreeService = tryGetService(accessor, IAexusWorktreeService);
+	const projects = tryGetService(accessor, IAdeProjectsService);
+	const quickInput = tryGetService(accessor, IQuickInputService);
+	if (!worktreeService) {
+		return undefined;
+	}
+	const leftUri = URI.isUri(rawLeftUri) ? rawLeftUri : projects?.selectedProject?.uri;
+	if (!leftUri) {
+		return undefined;
+	}
+	let rightUri = URI.isUri(rawRightUri) ? rawRightUri : undefined;
+	if (!rightUri) {
+		const linked = (await worktreeService.discoverWorktrees(leftUri)).filter(w => !w.isMain && !w.missing);
+		if (linked.length === 0) {
+			return undefined;
+		}
+		if (linked.length === 1 || !quickInput) {
+			rightUri = linked[0].uri;
+		} else {
+			const picked = await quickInput.pick(
+				linked.map(w => ({
+					label: formatWorktreeDisplayLabel(w),
+					description: formatProjectDisplayPath(w.uri),
+					worktree: w,
+				})),
+				{
+					placeHolder: adeBi(localize('aexusPickWorktreeToCompare', "Select Worktree to compare in Arena"), '选择要在竞技场对比的 Worktree'),
+				},
+			);
+			rightUri = picked?.worktree.uri;
+		}
+	}
+	if (!rightUri) {
+		return undefined;
+	}
+	return worktreeService.openArenaCompare(leftUri, rightUri);
+});
+
+registerCommandSafe(AEXUS_WORKTREE_PRUNE_COMMAND_ID, async (accessor: ServicesAccessor, rawRepoUri?: unknown) => {
+	const worktreeService = tryGetService(accessor, IAexusWorktreeService);
+	const projects = tryGetService(accessor, IAdeProjectsService);
+	const notifications = tryGetService(accessor, INotificationService);
+	if (!worktreeService) {
+		return undefined;
+	}
+	const repoUri = URI.isUri(rawRepoUri) ? rawRepoUri : projects?.selectedProject?.uri;
+	if (!repoUri) {
+		return undefined;
+	}
+	const res = await worktreeService.pruneWorktrees(repoUri);
+	notifications?.info(adeBi(
+		localize('aexusPrunedWorktreesToast', "Pruned {0} missing/orphaned worktree(s).", res.prunedUris.length),
+		'已清理 {0} 个失效/孤立 Worktree。',
+		res.prunedUris.length,
+	));
+	return res;
+});
+
+registerCommandSafe(AEXUS_WORKTREE_QUICK_PICK_COMMAND_ID, async (accessor: ServicesAccessor, rawRepoUri?: unknown) => {
+	const commandService = accessor.get(ICommandService);
+	const quickInput = tryGetService(accessor, IQuickInputService);
+	const projects = tryGetService(accessor, IAdeProjectsService);
+	const repoUri = URI.isUri(rawRepoUri) ? rawRepoUri : projects?.selectedProject?.uri;
+	if (!quickInput || !repoUri) {
+		return undefined;
+	}
+	const picked = await quickInput.pick([
+		{
+			label: adeBi(localize('aexusWtQpCreate', "Create Git Worktree..."), '新建 Git Worktree...'),
+			action: AEXUS_WORKTREE_CREATE_COMMAND_ID,
+		},
+		{
+			label: adeBi(localize('aexusWtQpMulti', "Create Multi-Repo Synchronized Worktree..."), '跨仓同步创建 Worktree...'),
+			action: AEXUS_WORKTREE_CREATE_MULTI_REPO_COMMAND_ID,
+		},
+		{
+			label: adeBi(localize('aexusWtQpCompare', "Compare Worktrees in Arena..."), '在竞技场对比 Worktree...'),
+			action: AEXUS_WORKTREE_COMPARE_ARENA_COMMAND_ID,
+		},
+		{
+			label: adeBi(localize('aexusWtQpPrune', "Prune Missing/Orphaned Worktrees"), '一键清理失效 Worktree'),
+			action: AEXUS_WORKTREE_PRUNE_COMMAND_ID,
+		},
+	], {
+		placeHolder: adeBi(localize('aexusWtQpPlaceholder', "Git Worktree Arena Actions"), 'Git Worktree 竞技场操作'),
+	});
+	if (!picked) {
+		return undefined;
+	}
+	return commandService.executeCommand(picked.action, repoUri);
 });

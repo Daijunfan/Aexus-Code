@@ -4,13 +4,18 @@
  *--------------------------------------------------------------------------------------------*/
 
 import assert from 'assert';
+import { VSBuffer } from '../../../../base/common/buffer.js';
+import { Event } from '../../../../base/common/event.js';
+import { BufferReader, BufferWriter, deserialize, IChannel, serialize } from '../../../../base/parts/ipc/common/ipc.js';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../base/test/common/utils.js';
 import {
 	formatLiveRemoteDirInput,
+	IAdeCloudHostBackendService,
 	parseLiveRemotePathInput,
 	resolveAdeOsIconKind,
 	resolveInitialCloudHostDirectory,
 } from '../../common/adeCloudHosts.js';
+import { AdeCloudHostBackendChannel, AdeCloudHostBackendChannelClient } from '../../common/adeCloudHostsIpc.js';
 
 suite('parseLiveRemotePathInput', () => {
 	ensureNoDisposablesAreLeakedInTestSuite();
@@ -331,5 +336,109 @@ suite('resolveAdeOsIconKind', () => {
 			rhel: 'ubuntu',
 			generic: 'ubuntu',
 		});
+	});
+});
+
+suite('AdeCloudHostBackendChannel IPC binary round-trip', () => {
+	ensureNoDisposablesAreLeakedInTestSuite();
+
+	function createSerializedChannel(server: AdeCloudHostBackendChannel): IChannel {
+		const roundTrip = <T>(value: T): T => {
+			const writer = new BufferWriter();
+			serialize(writer, value);
+			const reader = new BufferReader(writer.buffer);
+			writer.dispose();
+			return deserialize(reader) as T;
+		};
+		return {
+			async call<T>(command: string, arg?: unknown): Promise<T> {
+				const wireArg = roundTrip(arg);
+				const rawResult = await server.call<T>('test-ctx', command, wireArg);
+				return roundTrip(rawResult);
+			},
+			listen<T>(event: string): Event<T> {
+				return server.listen<T>('test-ctx', event);
+			},
+		};
+	}
+
+	test('remoteReadFileChunk preserves UTF-8 Markdown with multi-byte Chinese characters across real IPC serialization', async () => {
+		const markdown = '# 远程项目说明\n\n这是一份包含 **中文字符**、`code`、以及 emoji 🚀 的 Markdown 文件。\n第二行内容：测试分块读取不会触发二进制误判。\n';
+		const fullBytes = VSBuffer.fromString(markdown);
+		let writtenBytes: VSBuffer | undefined;
+
+		const backendStub: IAdeCloudHostBackendService = {
+			_serviceBrand: undefined,
+			onDidChangeHosts: Event.None,
+			listHosts: async () => [],
+			getHost: async () => undefined,
+			upsertHost: async () => { throw new Error('unused'); },
+			deleteHost: async () => false,
+			recordRecentDirectory: async () => undefined,
+			importFromVsCodeAndSshConfig: async () => ({ importedCount: 0, updatedCount: 0, totalHosts: 0, importedRecentFolders: 0, hosts: [] }),
+			testConnection: async () => ({ ok: true, checkedAt: 0, latencyMs: 1 }),
+			getEffectiveSshConfigPath: async () => '/tmp/ssh_config',
+			remoteStat: async () => ({ type: 'file', ctime: 0, mtime: 0, size: fullBytes.byteLength }),
+			remoteReadDir: async () => [],
+			remoteReadFile: async (_authority, remotePath) => remotePath === '/empty.md' ? VSBuffer.alloc(0) : fullBytes,
+			remoteWriteFile: async (_authority, _remotePath, content) => { writtenBytes = content; },
+			remoteMkdir: async () => undefined,
+			remoteDelete: async () => undefined,
+			remoteRename: async () => undefined,
+			remoteCopy: async () => undefined,
+			remoteReadFileChunk: async (_authority, remotePath, offset, length) => {
+				if (remotePath === '/empty.md') {
+					return { data: VSBuffer.alloc(0), eof: true };
+				}
+				const end = Math.min(offset + length, fullBytes.byteLength);
+				return {
+					data: fullBytes.slice(offset, end),
+					eof: end >= fullBytes.byteLength,
+				};
+			},
+			remoteGitStatus: async () => [],
+			remoteGitShowHead: async () => '',
+		};
+
+		const server = new AdeCloudHostBackendChannel(backendStub);
+		const client = new AdeCloudHostBackendChannelClient(createSerializedChannel(server));
+
+		// Read in small 32-byte chunks to exercise both eof=false and eof=true across multi-byte UTF-8 boundaries
+		const chunks: VSBuffer[] = [];
+		let offset = 0;
+		let iterations = 0;
+		while (true) {
+			const chunk = await client.remoteReadFileChunk('prod-host', '/README.md', offset, 32);
+			assert.strictEqual(chunk.data instanceof VSBuffer, true, 'chunk.data must be a VSBuffer');
+			assert.strictEqual(chunk.data.buffer instanceof Uint8Array, true, 'chunk.data.buffer must be a Uint8Array');
+			chunks.push(chunk.data);
+			offset += chunk.data.byteLength;
+			iterations++;
+			if (chunk.eof) {
+				break;
+			}
+			assert.ok(iterations < 20, 'chunk loop should terminate');
+		}
+
+		assert.ok(iterations >= 2, 'should require multiple chunks');
+		assert.strictEqual(VSBuffer.concat(chunks).toString(), markdown);
+
+		// Empty file should return 0-byte VSBuffer with eof=true
+		const emptyChunk = await client.remoteReadFileChunk('prod-host', '/empty.md', 0, 65536);
+		assert.strictEqual(emptyChunk.data instanceof VSBuffer, true);
+		assert.strictEqual(emptyChunk.data.buffer instanceof Uint8Array, true);
+		assert.strictEqual(emptyChunk.data.byteLength, 0);
+		assert.strictEqual(emptyChunk.eof, true);
+
+		// Also verify remoteReadFile and remoteWriteFile binary round-trip
+		const fullRead = await client.remoteReadFile('prod-host', '/README.md');
+		assert.strictEqual(fullRead instanceof VSBuffer, true);
+		assert.strictEqual(fullRead.buffer instanceof Uint8Array, true);
+		assert.strictEqual(fullRead.toString(), markdown);
+
+		await client.remoteWriteFile('prod-host', '/README.md', fullBytes, { create: true, overwrite: true });
+		assert.ok(writtenBytes instanceof VSBuffer);
+		assert.strictEqual(writtenBytes.buffer instanceof Uint8Array, true);
+		assert.strictEqual(writtenBytes.toString(), markdown);
 	});
 });

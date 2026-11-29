@@ -4,12 +4,13 @@
  *--------------------------------------------------------------------------------------------*/
 
 import './media/workbenchMode.css';
-import { $, append, clearNode } from '../../../../base/browser/dom.js';
+import { $, addDisposableListener, append, clearNode, EventType } from '../../../../base/browser/dom.js';
 import { BaseActionViewItem, IBaseActionViewItemOptions } from '../../../../base/browser/ui/actionbar/actionViewItems.js';
+import { Sequencer } from '../../../../base/common/async.js';
 import { IAction } from '../../../../base/common/actions.js';
 import { Codicon } from '../../../../base/common/codicons.js';
 import { Emitter, Event } from '../../../../base/common/event.js';
-import { Disposable, MutableDisposable } from '../../../../base/common/lifecycle.js';
+import { Disposable, DisposableStore, MutableDisposable } from '../../../../base/common/lifecycle.js';
 import { FileAccess } from '../../../../base/common/network.js';
 import { ThemeIcon } from '../../../../base/common/themables.js';
 import { URI } from '../../../../base/common/uri.js';
@@ -31,6 +32,7 @@ import { TitleBarLeadingActionsGroup } from '../../../browser/parts/titlebar/tit
 import { IsSessionsWindowContext } from '../../../common/contextkeys.js';
 import { IWorkbenchContribution, registerWorkbenchContribution2, WorkbenchPhase } from '../../../common/contributions.js';
 import { Extensions, ICustomViewDescriptor, IViewContainersRegistry, IViewDescriptorService, IViewsRegistry, ViewContainer, ViewContainerLocation } from '../../../common/views.js';
+import { IEditorGroupsService, IEditorWorkingSet } from '../../../services/editor/common/editorGroupsService.js';
 import { IWorkbenchEnvironmentService } from '../../../services/environment/common/environmentService.js';
 import { isCodingAgentExtension } from '../../../services/extensions/common/codingAgentExtensions.js';
 import { IExtensionService } from '../../../services/extensions/common/extensions.js';
@@ -38,7 +40,7 @@ import { IWorkbenchLayoutService, Parts } from '../../../services/layout/browser
 import { IPaneCompositePartService } from '../../../services/panecomposite/browser/panecomposite.js';
 import { IViewsService } from '../../../services/views/common/viewsService.js';
 import { IEditorService } from '../../../services/editor/common/editorService.js';
-import { IWorkbenchModeService, WorkbenchModeContext, WorkbenchModeViewContainers } from '../../../services/workbenchMode/common/workbenchMode.js';
+import { IWorkbenchModeService, WorkbenchMode, WorkbenchModeContext, WorkbenchModeViewContainers } from '../../../services/workbenchMode/common/workbenchMode.js';
 import { ADE_INSPECTOR_CONTAINER_ID, IAdeEditorService, IAdeProjectsService } from '../../ade/common/ade.js';
 import { ChatViewId } from '../../chat/browser/chat.js';
 import { ExtensionState, IExtensionsWorkbenchService } from '../../extensions/common/extensions.js';
@@ -55,6 +57,94 @@ import {
 const primaryViews = new Set(['workbench.explorer.fileView', 'workbench.explorer.emptyView', 'workbench.explorer.openEditorsView']);
 const showPluginsCommand = 'workbench.action.aexus.showPlugins';
 const selectPluginProjectCommand = 'workbench.action.aexus.selectPluginProject';
+const coreAuxiliaryViewsCommand = 'workbench.action.aexus.coreAuxiliaryViews';
+
+export const AEXUS_MODE_WORKING_SET_PREFIX = '__aexus.mode.';
+export const IDE_AUXILIARY_BAR_CRAMPED_WIDTH = 380;
+export const IDE_AUXILIARY_BAR_TARGET_WIDTH = 420;
+const IDE_AUXILIARY_BAR_MAX_WINDOW_RATIO = 0.45;
+
+/**
+ * Expands a cramped right AuxiliaryBar (< 380px, e.g. from legacy saved workspace state)
+ * to a comfortable 420px (clamped to <= 45% of window width) while respecting wider widths.
+ */
+export function ensureComfortableIdeAuxiliaryBarWidth(layoutService: IWorkbenchLayoutService): boolean {
+	if (typeof layoutService.getSize !== 'function' || typeof layoutService.resizePart !== 'function') {
+		return false;
+	}
+	if (typeof layoutService.isVisible === 'function' && !layoutService.isVisible(Parts.AUXILIARYBAR_PART)) {
+		return false;
+	}
+	const currentWidth = layoutService.getSize(Parts.AUXILIARYBAR_PART)?.width;
+	if (typeof currentWidth !== 'number' || !Number.isFinite(currentWidth) || currentWidth <= 0 || currentWidth >= IDE_AUXILIARY_BAR_CRAMPED_WIDTH) {
+		return false;
+	}
+	const windowWidth = layoutService.mainContainerDimension?.width;
+	const maxWidth = typeof windowWidth === 'number' && Number.isFinite(windowWidth) && windowWidth > 0
+		? Math.floor(windowWidth * IDE_AUXILIARY_BAR_MAX_WINDOW_RATIO)
+		: IDE_AUXILIARY_BAR_TARGET_WIDTH;
+	const targetWidth = Math.min(IDE_AUXILIARY_BAR_TARGET_WIDTH, maxWidth);
+	const delta = targetWidth - currentWidth;
+	if (delta <= 0) {
+		return false;
+	}
+	layoutService.resizePart(Parts.AUXILIARYBAR_PART, delta, 0);
+	return true;
+}
+
+const CORE_AUXILIARY_CONTAINER_ORDER: readonly string[] = [
+	ADE_INSPECTOR_CONTAINER_ID,
+	'workbench.view.search',
+	'workbench.view.scm',
+	'workbench.view.debug',
+];
+
+export function isCoreAuxiliaryContainerId(containerId: string | undefined, descriptors?: IViewDescriptorService): boolean {
+	if (!containerId) {
+		return false;
+	}
+	if (
+		containerId === ADE_INSPECTOR_CONTAINER_ID
+		|| containerId === 'workbench.view.search'
+		|| containerId === 'workbench.view.scm'
+		|| containerId === 'workbench.view.debug'
+	) {
+		return true;
+	}
+	const lower = containerId.toLowerCase();
+	if (lower.includes('outline') || lower.includes('timeline')) {
+		return true;
+	}
+	if (descriptors) {
+		const container = descriptors.getViewContainerById?.(containerId);
+		if (container && !container.extensionId) {
+			const model = descriptors.getViewContainerModel?.(container);
+			if (model?.allViewDescriptors.some(v => v.id === 'outline' || v.id === 'timeline')) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+/**
+ * Deletes stale duplicate WorkingSet entries matching `slotName` other than `keepId`
+ * so repeated IDE <-> ADE switches never leak unbounded UUID entries.
+ */
+export function cleanupStaleWorkingSets(
+	editorGroupsService: Pick<IEditorGroupsService, 'getWorkingSets' | 'deleteWorkingSet'>,
+	slotName: string,
+	keepId: string,
+): number {
+	let removed = 0;
+	for (const ws of editorGroupsService.getWorkingSets()) {
+		if (ws.name === slotName && ws.id !== keepId) {
+			editorGroupsService.deleteWorkingSet(ws);
+			removed++;
+		}
+	}
+	return removed;
+}
 
 function formatProjectUriLabel(uri: URI): string {
 	return uri.scheme === AEXUS_SSH_SCHEME && uri.authority
@@ -172,7 +262,7 @@ class PluginSwitcherViewItem extends BaseActionViewItem {
 	private resolveActivePluginVisual(): { readonly label: string | undefined; readonly icon: ThemeIcon | URI } {
 		const active = this.panes.getActivePaneComposite?.(ViewContainerLocation.AuxiliaryBar);
 		const activeId = active?.getId();
-		if (!activeId || activeId === ADE_INSPECTOR_CONTAINER_ID || activeId === IDE_SESSIONS_CONTAINER_ID) {
+		if (!activeId || activeId === IDE_SESSIONS_CONTAINER_ID || isCoreAuxiliaryContainerId(activeId, this.descriptors)) {
 			return { label: undefined, icon: Codicon.extensions };
 		}
 		const container = this.descriptors.getViewContainerById?.(activeId);
@@ -287,6 +377,122 @@ class PluginProjectBadgeViewItem extends BaseActionViewItem {
 	}
 }
 
+class CoreAuxiliaryBarSwitcherViewItem extends BaseActionViewItem {
+	private hostEl: HTMLElement | undefined;
+	private readonly itemDisposables = this._register(new DisposableStore());
+
+	constructor(
+		action: IAction,
+		options: IBaseActionViewItemOptions,
+		@IViewDescriptorService private readonly descriptors: IViewDescriptorService,
+		@IPaneCompositePartService private readonly panes: IPaneCompositePartService,
+		@IViewsService private readonly viewsService: IViewsService,
+		@IWorkbenchModeService private readonly modes: IWorkbenchModeService,
+	) {
+		super(undefined, action, options);
+		this._register(Event.any(
+			panes.onDidPaneCompositeOpen ?? Event.None,
+			panes.onDidPaneCompositeClose ?? Event.None,
+			descriptors.onDidChangeViewContainers ?? Event.None,
+			modes.onDidChangeMode ?? Event.None,
+		)(() => this.renderButtons()));
+	}
+
+	override render(container: HTMLElement): void {
+		super.render(container);
+		this.hostEl = append(container, $('div.aexus-core-aux-switcher', {
+			role: 'toolbar',
+			'aria-label': localize('coreAuxiliaryViewsAria', "Core Tools"),
+		}));
+		this.renderButtons();
+	}
+
+	private resolveCoreContainers(): { readonly id: string; readonly label: string; readonly icon: ThemeIcon }[] {
+		const auxContainers = this.descriptors.getViewContainersByLocation?.(ViewContainerLocation.AuxiliaryBar) ?? [];
+		const result: { readonly id: string; readonly label: string; readonly icon: ThemeIcon }[] = [];
+		const seen = new Set<string>();
+
+		const addContainer = (c: ViewContainer) => {
+			if (seen.has(c.id)) {
+				return;
+			}
+			if (c.id === ADE_INSPECTOR_CONTAINER_ID && this.modes.mode !== 'ade') {
+				return;
+			}
+			seen.add(c.id);
+			const model = this.descriptors.getViewContainerModel?.(c);
+			const rawIcon = model?.icon ?? c.icon;
+			const icon = ThemeIcon.isThemeIcon(rawIcon)
+				? rawIcon
+				: c.id === ADE_INSPECTOR_CONTAINER_ID
+					? Codicon.diff
+					: c.id === 'workbench.view.search'
+						? Codicon.search
+						: c.id === 'workbench.view.scm'
+							? Codicon.sourceControl
+							: c.id === 'workbench.view.debug'
+								? Codicon.debugAlt
+								: Codicon.symbolClass;
+			const label = c.id === ADE_INSPECTOR_CONTAINER_ID
+				? localize('coreAuxInspector', "Inspector")
+				: c.id === 'workbench.view.search'
+					? localize('coreAuxSearch', "Search")
+					: c.id === 'workbench.view.scm'
+						? localize('coreAuxScm', "SCM")
+						: c.id === 'workbench.view.debug'
+							? localize('coreAuxDebug', "Debug")
+							: (model?.title || localize('coreAuxOutline', "Outline"));
+			result.push({ id: c.id, label, icon });
+		};
+
+		for (const id of CORE_AUXILIARY_CONTAINER_ORDER) {
+			const match = auxContainers.find(c => c.id === id);
+			if (match) {
+				addContainer(match);
+			}
+		}
+		for (const c of auxContainers) {
+			if (!seen.has(c.id) && isCoreAuxiliaryContainerId(c.id, this.descriptors)) {
+				addContainer(c);
+			}
+		}
+		return result;
+	}
+
+	private renderButtons(): void {
+		if (!this.hostEl) {
+			return;
+		}
+		this.itemDisposables.clear();
+		clearNode(this.hostEl);
+
+		const activeId = this.panes.getActivePaneComposite?.(ViewContainerLocation.AuxiliaryBar)?.getId();
+		const items = this.resolveCoreContainers();
+		for (const item of items) {
+			const isActive = activeId === item.id;
+			const btn = append(this.hostEl, $(`button.aexus-core-aux-btn${isActive ? '.active' : ''}`, {
+				type: 'button',
+				tabindex: '-1',
+				title: item.label,
+				'aria-label': item.label,
+				'aria-pressed': String(isActive),
+				'data-core-aux-id': item.id,
+			})) as HTMLButtonElement;
+			const iconEl = append(btn, $('span.aexus-core-aux-ico', { 'aria-hidden': 'true' }));
+			iconEl.classList.add(...ThemeIcon.asClassNameArray(item.icon));
+			this.itemDisposables.add(addDisposableListener(btn, EventType.CLICK, (e: MouseEvent) => {
+				e.stopPropagation();
+				const currentId = this.panes.getActivePaneComposite?.(ViewContainerLocation.AuxiliaryBar)?.getId();
+				if (currentId === item.id) {
+					this.panes.hideActivePaneComposite(ViewContainerLocation.AuxiliaryBar);
+				} else {
+					void this.viewsService.openViewContainer(item.id, false);
+				}
+			}));
+		}
+	}
+}
+
 class IdeSessionsTriggerViewItem extends BaseActionViewItem {
 	private btnEl: HTMLButtonElement | undefined;
 	private icoEl: HTMLElement | undefined;
@@ -316,7 +522,8 @@ class IdeSessionsTriggerViewItem extends BaseActionViewItem {
 			type: 'button',
 			tabindex: '-1',
 		})) as HTMLButtonElement;
-		this.icoEl = append(this.btnEl, $('span.codicon', { 'aria-hidden': 'true' }));
+		this.icoEl = append(this.btnEl, $('span', { 'aria-hidden': 'true' }));
+		this.icoEl.className = ThemeIcon.asClassName(IDE_AGENT_ENGINE_ICON);
 		this.labelEl = append(this.btnEl, $('span'));
 		this.sync();
 	}
@@ -330,7 +537,6 @@ class IdeSessionsTriggerViewItem extends BaseActionViewItem {
 		const isOpen = this.panes.getActivePaneComposite?.(ViewContainerLocation.AuxiliaryBar)?.getId() === IDE_SESSIONS_CONTAINER_ID;
 		this.btnEl.dataset.remote = String(isRemote);
 		this.btnEl.dataset.active = String(isOpen);
-		this.icoEl.className = ThemeIcon.asClassName(IDE_AGENT_ENGINE_ICON);
 		const label = localize('ideAgentSessionsBtnLabel', "Agent Sessions");
 		this.labelEl.textContent = label;
 		this.btnEl.setAttribute('aria-label', label);
@@ -378,6 +584,12 @@ export class PluginSidebarProjectContribution extends Disposable implements IWor
 		const registered = this._register(new Emitter<void>());
 		this._register(actionViewItemService.register(
 			MenuId.AuxiliaryBarTitle,
+			coreAuxiliaryViewsCommand,
+			(action, options) => instantiationService.createInstance(CoreAuxiliaryBarSwitcherViewItem, action, options),
+			registered.event,
+		));
+		this._register(actionViewItemService.register(
+			MenuId.AuxiliaryBarTitle,
 			showPluginsCommand,
 			(action, options) => instantiationService.createInstance(PluginSwitcherViewItem, action, options),
 			registered.event,
@@ -396,6 +608,16 @@ export class PluginSidebarProjectContribution extends Disposable implements IWor
 		));
 		this.hasCustomViewItems = !!actionViewItemService.lookUp(MenuId.AuxiliaryBarTitle, selectPluginProjectCommand);
 		if (this.hasCustomViewItems) {
+			// Register Core Auxiliary Bar Switcher (Search / SCM / Debug / Outline + Inspector in ADE)
+			this._register(MenuRegistry.appendMenuItem(MenuId.AuxiliaryBarTitle, {
+				command: {
+					id: coreAuxiliaryViewsCommand,
+					title: localize('coreAuxiliaryViewsTitle', "Core Tools"),
+				},
+				group: 'navigation',
+				order: -2,
+				when: IsSessionsWindowContext.negate(),
+			}));
 			// Register the AuxiliaryBarTitle menu item once; PluginProjectBadgeViewItem updates its DOM in-place without MenuRegistry churn.
 			this.projectMenu.value = MenuRegistry.appendMenuItem(MenuId.AuxiliaryBarTitle, {
 				command: this.projectCommand,
@@ -459,6 +681,14 @@ export class WorkbenchModeLayoutContribution extends Disposable implements IWork
 	static readonly ID = 'workbench.contrib.aexusWorkbenchMode';
 	private routing = false;
 	private lastIdeAuxiliaryContainerId: string | undefined;
+	private readonly _modeSwitchSequencer = new Sequencer();
+	private _currentMode: WorkbenchMode;
+	private _isRollingBackMode = false;
+	private _syncingProjectSelection = false;
+	private hasAutoExpandedIdeAuxiliaryBar = false;
+	private readonly adeProjects: IAdeProjectsService | undefined;
+	private readonly adeEditors: IAdeEditorService | undefined;
+	private readonly editorGroupsService: IEditorGroupsService | undefined;
 
 	constructor(
 		@IWorkbenchModeService private readonly modeService: IWorkbenchModeService,
@@ -468,10 +698,21 @@ export class WorkbenchModeLayoutContribution extends Disposable implements IWork
 		@IWorkbenchEnvironmentService environmentService: IWorkbenchEnvironmentService,
 		@IWorkbenchLayoutService private readonly layoutService: IWorkbenchLayoutService,
 		@IPaneCompositePartService private readonly paneCompositeService: IPaneCompositePartService,
-		@IProjectNavigationService projects: IProjectNavigationService,
+		@IProjectNavigationService private readonly projects: IProjectNavigationService,
 		@IStorageService storageService: IStorageService,
+		@IInstantiationService instantiationService: IInstantiationService,
 	) {
 		super();
+		this._currentMode = modeService.mode;
+		[this.adeProjects, this.adeEditors, this.editorGroupsService] = instantiationService.invokeFunction(accessor => {
+			let ap: IAdeProjectsService | undefined;
+			let ae: IAdeEditorService | undefined;
+			let eg: IEditorGroupsService | undefined;
+			try { ap = accessor.get(IAdeProjectsService); } catch { ap = undefined; }
+			try { ae = accessor.get(IAdeEditorService); } catch { ae = undefined; }
+			try { eg = accessor.get(IEditorGroupsService); } catch { eg = undefined; }
+			return [ap, ae, eg] as const;
+		});
 		for (const key of [
 			'chat.tools.global.autoApprove.optIn',
 			'chat.permissions.autoApprove.dontShowWarningAgain',
@@ -487,11 +728,32 @@ export class WorkbenchModeLayoutContribution extends Disposable implements IWork
 		this.routePluginViews();
 		this._register(viewDescriptorService.onDidChangeViewContainers(() => this.routePluginViews()));
 		this._register(Registry.as<IViewsRegistry>(Extensions.ViewsRegistry).onViewsRegistered(() => this.routePluginViews()));
-		this._register(modeService.onDidChangeMode(() => this.showProjectView()));
+		this._register(modeService.onDidChangeMode(nextMode => {
+			if (this._isRollingBackMode) {
+				this._currentMode = nextMode;
+				this.showProjectView();
+				return;
+			}
+			const prevMode = this._currentMode;
+			if (prevMode === nextMode) {
+				this.showProjectView();
+				return;
+			}
+			void this._modeSwitchSequencer.queue(() => this.handleModeTransition(prevMode, nextMode));
+		}));
 		this._register(Event.any(
 			projects.onDidChangeSelectedProject ?? Event.None,
 			projects.onDidChangeProject ?? Event.None,
 		)(folder => {
+			// Bidirectional folder/worktree <-> canvas card focus bridge (IDE -> ADE)
+			if (folder && !this._syncingProjectSelection && this.adeProjects) {
+				this._syncingProjectSelection = true;
+				try {
+					this.adeProjects.selectProject(folder.uri);
+				} finally {
+					this._syncingProjectSelection = false;
+				}
+			}
 			if (this.modeService.mode !== 'ide' || !folder || folder.uri.scheme !== AEXUS_SSH_SCHEME) {
 				return;
 			}
@@ -499,7 +761,7 @@ export class WorkbenchModeLayoutContribution extends Disposable implements IWork
 			// third-party coding agent plugin, seamlessly switch to the pure-native Cloud Sessions panel.
 			const activeAux = this.paneCompositeService.getActivePaneComposite(ViewContainerLocation.AuxiliaryBar);
 			const activeId = activeAux?.getId();
-			if (!activeId || activeId === IDE_SESSIONS_CONTAINER_ID || activeId === ADE_INSPECTOR_CONTAINER_ID) {
+			if (!activeId || activeId === IDE_SESSIONS_CONTAINER_ID || isCoreAuxiliaryContainerId(activeId, this.viewDescriptorService)) {
 				return;
 			}
 			const container = this.viewDescriptorService.getViewContainerById(activeId);
@@ -508,6 +770,27 @@ export class WorkbenchModeLayoutContribution extends Disposable implements IWork
 				void this.viewsService.openViewContainer(IDE_SESSIONS_CONTAINER_ID, false);
 			}
 		}));
+		// Bidirectional bridge (ADE -> IDE): keep IDE selected project synced with ADE project/card selection
+		if (this.adeProjects) {
+			this._register(this.adeProjects.onDidChange(kind => {
+				if (this._syncingProjectSelection || (kind && kind !== 'selection')) {
+					return;
+				}
+				const selected = this.adeProjects?.selectedProject;
+				if (!selected) {
+					return;
+				}
+				const matchingIde = this.projects.orderedProjects.find(p => p.uri.toString() === selected.uri.toString());
+				if (matchingIde && this.projects.selectedProject?.uri.toString() !== matchingIde.uri.toString()) {
+					this._syncingProjectSelection = true;
+					try {
+						this.projects.selectProject(matchingIde.uri);
+					} finally {
+						this._syncingProjectSelection = false;
+					}
+				}
+			}));
+		}
 		this._register(viewsService.onDidChangeViewVisibility(({ id, visible }) => {
 			const owner = (viewDescriptorService.getViewDescriptorById(id) as ICustomViewDescriptor | undefined)?.extensionId;
 			if (!visible || modeService.mode !== 'ide' || !owner || projects.codingAgentProjects.has(ExtensionIdentifier.toKey(owner))) {
@@ -518,9 +801,59 @@ export class WorkbenchModeLayoutContribution extends Disposable implements IWork
 			}
 		}));
 		extensionService.whenInstalledExtensionsRegistered().then(() => this.routePluginViews());
+		if (layoutService.onDidChangePartVisibility) {
+			this._register(layoutService.onDidChangePartVisibility(e => {
+				if (e.partId === Parts.AUXILIARYBAR_PART && e.visible && this.modeService.mode === 'ide') {
+					this.maybeExpandIdeAuxiliaryBarOnce();
+				}
+			}));
+		}
 		this.showProjectView();
 		if (modeService.mode !== 'ade' && !paneCompositeService.getActivePaneComposite(ViewContainerLocation.AuxiliaryBar)) {
 			layoutService.setPartHidden(true, Parts.AUXILIARYBAR_PART);
+		}
+	}
+
+	private maybeExpandIdeAuxiliaryBarOnce(): void {
+		if (this.hasAutoExpandedIdeAuxiliaryBar || this.modeService.mode !== 'ide') {
+			return;
+		}
+		if (ensureComfortableIdeAuxiliaryBarWidth(this.layoutService)) {
+			this.hasAutoExpandedIdeAuxiliaryBar = true;
+		}
+	}
+
+	private async handleModeTransition(prevMode: WorkbenchMode, nextMode: WorkbenchMode): Promise<void> {
+		if (this.editorGroupsService) {
+			const prevSlot = `${AEXUS_MODE_WORKING_SET_PREFIX}${prevMode}`;
+			const nextSlot = `${AEXUS_MODE_WORKING_SET_PREFIX}${nextMode}`;
+			const saved = this.editorGroupsService.saveWorkingSet(prevSlot);
+			cleanupStaleWorkingSets(this.editorGroupsService, prevSlot, saved.id);
+
+			const targetWs: IEditorWorkingSet | undefined = this.editorGroupsService.getWorkingSets().find(ws => ws.name === nextSlot);
+			const applied = await this.editorGroupsService.applyWorkingSet(targetWs ?? 'empty');
+			if (!applied) {
+				this._isRollingBackMode = true;
+				try {
+					this.modeService.setMode(prevMode);
+				} finally {
+					this._isRollingBackMode = false;
+				}
+				return;
+			}
+		}
+
+		this._currentMode = nextMode;
+		this.showProjectView();
+
+		if (nextMode === 'ade' && this.editorGroupsService && this.adeProjects && this.adeEditors) {
+			const hasOpenEditors = this.editorGroupsService.mainPart.groups.some(g => g.count > 0);
+			if (!hasOpenEditors) {
+				const pageId = this.adeProjects.selectedProjectPageId ?? this.adeProjects.projectPages[0]?.projectId;
+				if (pageId) {
+					await this.adeEditors.openProjectPage(pageId, { preferExistingGroup: true });
+				}
+			}
 		}
 	}
 
@@ -571,6 +904,7 @@ export class WorkbenchModeLayoutContribution extends Disposable implements IWork
 					this.paneCompositeService.hideActivePaneComposite(ViewContainerLocation.AuxiliaryBar);
 				}
 			}
+			this.maybeExpandIdeAuxiliaryBarOnce();
 		}
 		this.layoutService.setPartHidden(false, Parts.SIDEBAR_PART);
 		void this.viewsService.openViewContainer(WorkbenchModeViewContainers[this.modeService.mode], false);
@@ -738,7 +1072,7 @@ registerAction2(class OpenIdeSessionsAction extends Action2 {
 			f1: true,
 			precondition: WorkbenchModeContext.isEqualTo('ide'),
 			menu: [
-				{ id: MenuId.TitleBar, group: TitleBarLeadingActionsGroup, order: 1, when: WorkbenchModeContext.isEqualTo('ide') },
+				{ id: MenuId.TitleBar, group: TitleBarLeadingActionsGroup, order: -1, when: WorkbenchModeContext.isEqualTo('ide') },
 				{ id: MenuId.AuxiliaryBarTitle, group: 'navigation', order: 1, when: ContextKeyExpr.and(IsSessionsWindowContext.negate(), WorkbenchModeContext.isEqualTo('ide')) },
 				{ id: MenuId.ExplorerContext, group: 'navigation', order: 15, when: ContextKeyExpr.and(WorkbenchModeContext.isEqualTo('ide'), ExplorerRootContext) },
 			],
@@ -755,6 +1089,7 @@ registerAction2(class OpenIdeSessionsAction extends Action2 {
 		}
 		layoutService.setPartHidden(false, Parts.AUXILIARYBAR_PART);
 		await viewsService.openViewContainer(IDE_SESSIONS_CONTAINER_ID, true);
+		ensureComfortableIdeAuxiliaryBarWidth(layoutService);
 		const view = viewsService.getActiveViewWithId<IdeSessionsViewPane>(IDE_SESSIONS_VIEW_ID);
 		if (view) {
 			await view.focusProject(targetUri, Boolean(targetUri));

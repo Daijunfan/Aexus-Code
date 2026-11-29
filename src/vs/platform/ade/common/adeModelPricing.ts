@@ -24,6 +24,7 @@ export interface IModelTokenPricingRate {
 
 /**
  * User-configurable override entry in `aexus.ade.finOps.modelPricingOverrides`.
+ * Keys may be exact model IDs, glob patterns (`*`), or regex literals (`/pattern/flags`).
  * Partial rates inherit remaining cache rates from the matched built-in rate (or standard ratios).
  */
 export interface IModelPricingOverrideEntry {
@@ -45,14 +46,21 @@ export type ModelPricingResolutionSource =
 	| 'local_free'
 	| 'catalog'
 	| 'engine_default'
+	| 'unrecognized'
 	| 'fallback';
 
 export interface IResolvedModelPricing {
 	readonly rate: IModelTokenPricingRate;
 	readonly isLocalFree: boolean;
+	readonly recognized: boolean;
 	readonly source: ModelPricingResolutionSource;
 	readonly matchedPattern?: string;
+	readonly matchRuleId?: string;
+	readonly unrecognizedModel?: string;
+	readonly appliedLongContextTier?: boolean;
 }
+
+export type IResolvedModelTokenPricing = IResolvedModelPricing;
 
 export interface ITokenCostEstimateInput {
 	readonly inputTokens: number;
@@ -63,6 +71,7 @@ export interface ITokenCostEstimateInput {
 	readonly totalTokens?: number;
 	readonly model?: string;
 	readonly engineId?: string;
+	readonly reasoningEffort?: string;
 	readonly overrides?: AdeModelPricingOverrides;
 }
 
@@ -70,6 +79,22 @@ export interface ITokenCostEstimateResult extends IResolvedModelPricing {
 	readonly costUsd: number;
 	/** True whenever a non-local model cost was computed from the pricing catalog / override rather than a provider bill. */
 	readonly estimated: boolean;
+}
+
+export interface IModelPricingRegexRule {
+	readonly id: string;
+	readonly pattern: RegExp;
+	readonly rate: IModelTokenPricingRate;
+	/** Optional rate applied when reasoning/thinking effort is high/xhigh/max/thinking or inline thinking tag is present. */
+	readonly reasoningRate?: IModelTokenPricingRate;
+	/** Optional rate applied when reasoning/thinking effort is explicitly disabled (`none`/`off`). */
+	readonly nonReasoningRate?: IModelTokenPricingRate;
+	/** Optional prompt token threshold above which `longContextRate` applies (e.g. 200_000 for Claude / Gemini). */
+	readonly longContextThresholdTokens?: number;
+	/** Optional per-million rate applied when prompt tokens exceed `longContextThresholdTokens`. */
+	readonly longContextRate?: IModelTokenPricingRate;
+	/** True maximum context window capacity in tokens for this model family. */
+	readonly contextWindowTokens: number;
 }
 
 export const ADE_MODEL_PRICING_OVERRIDES_JSON_SCHEMA = {
@@ -120,9 +145,17 @@ const ZERO_LOCAL_RATE: IModelTokenPricingRate = Object.freeze({
 	local: true,
 });
 
+const ZERO_UNRECOGNIZED_RATE: IModelTokenPricingRate = Object.freeze({
+	inputPerMillion: 0,
+	outputPerMillion: 0,
+	cacheReadPerMillion: 0,
+	cacheWritePerMillion: 0,
+	local: false,
+});
+
 /**
- * Conservative cloud fallback rate when neither model nor engine matches any known pricing entry.
- * Prevents unknown paid cloud models from silently reporting $0.00 and bypassing budget circuit-breakers.
+ * Legacy conservative cloud fallback rate kept for backwards compatibility when neither
+ * model nor engine is specified. Named unrecognized models NEVER use this rate.
  */
 export const DEFAULT_FALLBACK_CLOUD_RATE: IModelTokenPricingRate = Object.freeze({
 	inputPerMillion: 2.0,
@@ -132,8 +165,8 @@ export const DEFAULT_FALLBACK_CLOUD_RATE: IModelTokenPricingRate = Object.freeze
 });
 
 /**
- * Default representative model per Aexus Agent engine used as fallback when an engine
- * emits token counts without reporting its active model ID.
+ * Default representative model per Aexus Agent engine used ONLY when an engine
+ * emits token counts without reporting any active model ID.
  */
 export const ADE_ENGINE_DEFAULT_PRICING_MODELS: Readonly<Record<string, string>> = Object.freeze({
 	'aexus-claude': 'claude-opus-4-6',
@@ -154,13 +187,6 @@ export const ADE_ENGINE_DEFAULT_PRICING_MODELS: Readonly<Record<string, string>>
 	'pi': 'gpt-5.2',
 });
 
-interface IBuiltInPricingEntry {
-	readonly pattern: string;
-	readonly rate: IModelTokenPricingRate;
-	/** True maximum context window capacity in tokens for this model family. */
-	readonly contextWindowTokens: number;
-}
-
 function r(
 	inputPerMillion: number,
 	outputPerMillion: number,
@@ -170,201 +196,927 @@ function r(
 	return Object.freeze({ inputPerMillion, outputPerMillion, cacheReadPerMillion, cacheWritePerMillion });
 }
 
+const DEEPSEEK_REASONER_RATE = r(0.55, 2.19, 0.14, 0.55);
+const DEEPSEEK_V32_RATE = r(0.28, 0.42, 0.028, 0.28);
+const DEEPSEEK_V3_CHAT_RATE = r(0.27, 1.1, 0.07, 0.27);
+const CLAUDE_SONNET_STD_RATE = r(3.0, 15.0, 0.3, 3.75);
+const CLAUDE_SONNET_LONG_RATE = r(6.0, 22.5, 0.6, 7.5);
+const GEMINI_PRO_STD_RATE = r(1.25, 10.0, 0.3125, 1.25);
+const GEMINI_PRO_LONG_RATE = r(2.5, 15.0, 0.625, 2.5);
+
 /**
- * Built-in multi-vendor model catalog (USD per 1,000,000 tokens + real context window capacity in tokens).
- * Matching sorts patterns by length descending so specific variants (e.g. `gpt-5-mini`,
- * `gemini-2.5-flash-lite`, `claude-opus-4-6`, `llama-3.3`) always win over broader families (`gpt-5`, `llama-3`).
+ * Ordered declarative Regex Rule Table for official real-API per-million-token pricing.
+ * More specific variants MUST appear before broader family rules.
+ * All patterns are case-insensitive and tested against normalized canonical model IDs.
  */
-const BUILTIN_MODEL_PRICING_RAW: readonly IBuiltInPricingEntry[] = [
-	// Anthropic Claude (5.5 / Fable 5.2 / Mythos 5.2 1M frontier; 4.x 200k standard)
-	{ pattern: 'claude-fable-5-2', rate: r(6.0, 30.0, 0.6, 7.5), contextWindowTokens: 1_000_000 },
-	{ pattern: 'claude-fable-5.2', rate: r(6.0, 30.0, 0.6, 7.5), contextWindowTokens: 1_000_000 },
-	{ pattern: 'claude-fable', rate: r(6.0, 30.0, 0.6, 7.5), contextWindowTokens: 1_000_000 },
-	{ pattern: 'claude-mythos-5-2', rate: r(6.0, 30.0, 0.6, 7.5), contextWindowTokens: 1_000_000 },
-	{ pattern: 'claude-mythos-5.2', rate: r(6.0, 30.0, 0.6, 7.5), contextWindowTokens: 1_000_000 },
-	{ pattern: 'claude-mythos', rate: r(6.0, 30.0, 0.6, 7.5), contextWindowTokens: 1_000_000 },
-	{ pattern: 'claude-opus-5-5', rate: r(5.0, 25.0, 0.5, 6.25), contextWindowTokens: 1_000_000 },
-	{ pattern: 'claude-opus-5.5', rate: r(5.0, 25.0, 0.5, 6.25), contextWindowTokens: 1_000_000 },
-	{ pattern: 'claude-opus-5', rate: r(5.0, 25.0, 0.5, 6.25), contextWindowTokens: 1_000_000 },
-	{ pattern: 'claude-sonnet-5-5', rate: r(3.0, 15.0, 0.3, 3.75), contextWindowTokens: 1_000_000 },
-	{ pattern: 'claude-sonnet-5.5', rate: r(3.0, 15.0, 0.3, 3.75), contextWindowTokens: 1_000_000 },
-	{ pattern: 'claude-sonnet-5', rate: r(3.0, 15.0, 0.3, 3.75), contextWindowTokens: 1_000_000 },
-	{ pattern: 'claude-haiku-5-5', rate: r(0.8, 4.0, 0.08, 1.0), contextWindowTokens: 500_000 },
-	{ pattern: 'claude-haiku-5.5', rate: r(0.8, 4.0, 0.08, 1.0), contextWindowTokens: 500_000 },
-	{ pattern: 'claude-haiku-5', rate: r(0.8, 4.0, 0.08, 1.0), contextWindowTokens: 500_000 },
-	{ pattern: 'claude-opus-4-6', rate: r(5.0, 25.0, 0.5, 6.25), contextWindowTokens: 200_000 },
-	{ pattern: 'claude-opus-4.6', rate: r(5.0, 25.0, 0.5, 6.25), contextWindowTokens: 200_000 },
-	{ pattern: 'claude-opus-4-5', rate: r(5.0, 25.0, 0.5, 6.25), contextWindowTokens: 200_000 },
-	{ pattern: 'claude-opus-4.5', rate: r(5.0, 25.0, 0.5, 6.25), contextWindowTokens: 200_000 },
-	{ pattern: 'claude-opus-4-1', rate: r(15.0, 75.0, 1.5, 18.75), contextWindowTokens: 200_000 },
-	{ pattern: 'claude-opus-4.1', rate: r(15.0, 75.0, 1.5, 18.75), contextWindowTokens: 200_000 },
-	{ pattern: 'claude-opus-4', rate: r(15.0, 75.0, 1.5, 18.75), contextWindowTokens: 200_000 },
-	{ pattern: 'claude-sonnet-4-6', rate: r(3.0, 15.0, 0.3, 3.75), contextWindowTokens: 200_000 },
-	{ pattern: 'claude-sonnet-4.6', rate: r(3.0, 15.0, 0.3, 3.75), contextWindowTokens: 200_000 },
-	{ pattern: 'claude-sonnet-4-5', rate: r(3.0, 15.0, 0.3, 3.75), contextWindowTokens: 200_000 },
-	{ pattern: 'claude-sonnet-4.5', rate: r(3.0, 15.0, 0.3, 3.75), contextWindowTokens: 200_000 },
-	{ pattern: 'claude-sonnet-4', rate: r(3.0, 15.0, 0.3, 3.75), contextWindowTokens: 200_000 },
-	{ pattern: 'claude-3-7-sonnet', rate: r(3.0, 15.0, 0.3, 3.75), contextWindowTokens: 200_000 },
-	{ pattern: 'claude-3.7-sonnet', rate: r(3.0, 15.0, 0.3, 3.75), contextWindowTokens: 200_000 },
-	{ pattern: 'claude-3-5-sonnet', rate: r(3.0, 15.0, 0.3, 3.75), contextWindowTokens: 200_000 },
-	{ pattern: 'claude-3.5-sonnet', rate: r(3.0, 15.0, 0.3, 3.75), contextWindowTokens: 200_000 },
-	{ pattern: 'claude-haiku-4-5', rate: r(1.0, 5.0, 0.1, 1.25), contextWindowTokens: 200_000 },
-	{ pattern: 'claude-haiku-4.5', rate: r(1.0, 5.0, 0.1, 1.25), contextWindowTokens: 200_000 },
-	{ pattern: 'claude-3-5-haiku', rate: r(0.8, 4.0, 0.08, 1.0), contextWindowTokens: 200_000 },
-	{ pattern: 'claude-3.5-haiku', rate: r(0.8, 4.0, 0.08, 1.0), contextWindowTokens: 200_000 },
-	{ pattern: 'claude-opus', rate: r(5.0, 25.0, 0.5, 6.25), contextWindowTokens: 200_000 },
-	{ pattern: 'claude-sonnet', rate: r(3.0, 15.0, 0.3, 3.75), contextWindowTokens: 200_000 },
-	{ pattern: 'claude-haiku', rate: r(1.0, 5.0, 0.1, 1.25), contextWindowTokens: 200_000 },
+export const ADE_MODEL_PRICING_REGEX_RULES: readonly IModelPricingRegexRule[] = Object.freeze([
+	// ── DeepSeek (case-insensitive, variant + reasoning/thinking effort aware) ──────────
+	{
+		id: 'deepseek-v4.1-flash',
+		pattern: /(?:^|[-/.])deepseek[-_.\s]?v?4(?:[._-]1)?[-_.\s]?flash(?=$|[-_.\s/:])/i,
+		rate: r(0.14, 0.56, 0.035, 0.14),
+		contextWindowTokens: 1_000_000,
+	},
+	{
+		id: 'deepseek-v4',
+		pattern: /(?:^|[-/.])deepseek[-_.\s]?v?4(?:[-_.\s]?(?:pro|chat))?(?=$|[-_.\s/:])/i,
+		rate: r(0.4, 1.6, 0.08, 0.4),
+		reasoningRate: DEEPSEEK_REASONER_RATE,
+		contextWindowTokens: 1_000_000,
+	},
+	{
+		id: 'deepseek-r1-reasoner',
+		pattern: /(?:^|[-/.])deepseek[-_.\s]?(?:r1|reasoner|r1[-_.\s]?distill|r1[-_.\s]?zero)(?=$|[-_.\s/:])/i,
+		rate: DEEPSEEK_REASONER_RATE,
+		contextWindowTokens: 64_000,
+	},
+	{
+		id: 'deepseek-v3.2',
+		pattern: /(?:^|[-/.])deepseek[-_.\s]?v?3[._-]2(?:[-_.\s]?(?:speciale|exp|chat|reasoner))?(?=$|[-_.\s/:])/i,
+		rate: DEEPSEEK_V32_RATE,
+		contextWindowTokens: 128_000,
+	},
+	{
+		id: 'deepseek-v3.1',
+		pattern: /(?:^|[-/.])deepseek[-_.\s]?v?3[._-]1(?=$|[-_.\s/:])/i,
+		rate: DEEPSEEK_V3_CHAT_RATE,
+		reasoningRate: DEEPSEEK_REASONER_RATE,
+		contextWindowTokens: 128_000,
+	},
+	{
+		id: 'deepseek-v3',
+		pattern: /(?:^|[-/.])deepseek[-_.\s]?v?3(?=$|[-_.\s/:])/i,
+		rate: DEEPSEEK_V3_CHAT_RATE,
+		reasoningRate: DEEPSEEK_REASONER_RATE,
+		contextWindowTokens: 64_000,
+	},
+	{
+		id: 'deepseek-chat',
+		pattern: /(?:^|[-/.])deepseek[-_.\s]?chat(?=$|[-_.\s/:])/i,
+		rate: DEEPSEEK_V3_CHAT_RATE,
+		reasoningRate: DEEPSEEK_REASONER_RATE,
+		contextWindowTokens: 64_000,
+	},
+	{
+		id: 'deepseek-coder-v2',
+		pattern: /(?:^|[-/.])deepseek[-_.\s]?coder[-_.\s]?v?2(?=$|[-_.\s/:])/i,
+		rate: DEEPSEEK_V3_CHAT_RATE,
+		contextWindowTokens: 128_000,
+	},
+	{
+		id: 'deepseek-coder',
+		pattern: /(?:^|[-/.])deepseek[-_.\s]?coder(?=$|[-_.\s/:])/i,
+		rate: DEEPSEEK_V3_CHAT_RATE,
+		contextWindowTokens: 64_000,
+	},
+	{
+		id: 'deepseek-flash',
+		pattern: /(?:^|[-/.])deepseek[-_.\s]?flash(?=$|[-_.\s/:])/i,
+		rate: r(0.14, 0.56, 0.035, 0.14),
+		contextWindowTokens: 128_000,
+	},
+	{
+		id: 'deepseek-generic',
+		pattern: /(?:^|[-/.])deepseek(?=$|[-_.\s/:])/i,
+		rate: DEEPSEEK_V3_CHAT_RATE,
+		reasoningRate: DEEPSEEK_REASONER_RATE,
+		contextWindowTokens: 64_000,
+	},
 
-	// OpenAI / Codex (GPT-6 Astra / Sol / Terra / Luna frontier + GPT-5 / o-series)
-	{ pattern: 'gpt-6.2-astra', rate: r(3.0, 15.0, 0.3, 3.0), contextWindowTokens: 1_000_000 },
-	{ pattern: 'gpt-6-astra', rate: r(3.0, 15.0, 0.3, 3.0), contextWindowTokens: 1_000_000 },
-	{ pattern: 'gpt-6.1-sol', rate: r(2.0, 12.0, 0.2, 2.0), contextWindowTokens: 1_000_000 },
-	{ pattern: 'gpt-6-sol', rate: r(2.0, 12.0, 0.2, 2.0), contextWindowTokens: 1_000_000 },
-	{ pattern: 'gpt-5.6-sol', rate: r(2.0, 12.0, 0.2, 2.0), contextWindowTokens: 1_000_000 },
-	{ pattern: 'gpt-6.1-terra', rate: r(1.25, 8.0, 0.125, 1.25), contextWindowTokens: 1_000_000 },
-	{ pattern: 'gpt-6-terra', rate: r(1.25, 8.0, 0.125, 1.25), contextWindowTokens: 1_000_000 },
-	{ pattern: 'gpt-6-luna', rate: r(0.6, 3.0, 0.06, 0.6), contextWindowTokens: 500_000 },
-	{ pattern: 'gpt-6', rate: r(2.0, 12.0, 0.2, 2.0), contextWindowTokens: 1_000_000 },
-	{ pattern: 'gpt-5.5', rate: r(2.0, 12.0, 0.2, 2.0), contextWindowTokens: 1_000_000 },
-	{ pattern: 'gpt-5.4-pro', rate: r(15.0, 120.0, 1.5, 15.0), contextWindowTokens: 1_000_000 },
-	{ pattern: 'gpt-5-pro', rate: r(15.0, 120.0, 1.5, 15.0), contextWindowTokens: 400_000 },
-	{ pattern: 'gpt-5.4-mini', rate: r(0.75, 4.5, 0.075, 0.75), contextWindowTokens: 400_000 },
-	{ pattern: 'gpt-5.4-nano', rate: r(0.2, 1.25, 0.02, 0.2), contextWindowTokens: 400_000 },
-	{ pattern: 'gpt-5.4', rate: r(2.5, 15.0, 0.25, 2.5), contextWindowTokens: 1_000_000 },
-	{ pattern: 'gpt-5.3-codex-spark', rate: r(0.5, 3.0, 0.05, 0.5), contextWindowTokens: 128_000 },
-	{ pattern: 'gpt-5.3-codex', rate: r(1.75, 14.0, 0.175, 1.75), contextWindowTokens: 400_000 },
-	{ pattern: 'gpt-5.2-codex', rate: r(1.75, 14.0, 0.175, 1.75), contextWindowTokens: 400_000 },
-	{ pattern: 'gpt-5.2-pro', rate: r(15.0, 120.0, 1.5, 15.0), contextWindowTokens: 400_000 },
-	{ pattern: 'gpt-5.2', rate: r(1.75, 14.0, 0.175, 1.75), contextWindowTokens: 400_000 },
-	{ pattern: 'gpt-5.1-codex-mini', rate: r(0.25, 2.0, 0.025, 0.25), contextWindowTokens: 400_000 },
-	{ pattern: 'gpt-5.1-codex', rate: r(1.25, 10.0, 0.125, 1.25), contextWindowTokens: 400_000 },
-	{ pattern: 'gpt-5.1', rate: r(1.25, 10.0, 0.125, 1.25), contextWindowTokens: 400_000 },
-	{ pattern: 'gpt-5-codex', rate: r(1.25, 10.0, 0.125, 1.25), contextWindowTokens: 400_000 },
-	{ pattern: 'gpt-5-mini', rate: r(0.25, 2.0, 0.025, 0.25), contextWindowTokens: 400_000 },
-	{ pattern: 'gpt-5-nano', rate: r(0.05, 0.4, 0.005, 0.05), contextWindowTokens: 400_000 },
-	{ pattern: 'gpt-5', rate: r(1.25, 10.0, 0.125, 1.25), contextWindowTokens: 400_000 },
-	{ pattern: 'codex-mini', rate: r(1.5, 6.0, 0.375, 1.5), contextWindowTokens: 200_000 },
-	{ pattern: 'gpt-4.1-mini', rate: r(0.4, 1.6, 0.1, 0.4), contextWindowTokens: 1_000_000 },
-	{ pattern: 'gpt-4.1-nano', rate: r(0.1, 0.4, 0.025, 0.1), contextWindowTokens: 1_000_000 },
-	{ pattern: 'gpt-4.1', rate: r(2.0, 8.0, 0.5, 2.0), contextWindowTokens: 1_000_000 },
-	{ pattern: 'gpt-4o-mini', rate: r(0.15, 0.6, 0.075, 0.15), contextWindowTokens: 128_000 },
-	{ pattern: 'gpt-4o', rate: r(2.5, 10.0, 1.25, 2.5), contextWindowTokens: 128_000 },
-	{ pattern: 'gpt-4-turbo', rate: r(10.0, 30.0, 5.0, 10.0), contextWindowTokens: 128_000 },
-	{ pattern: 'gpt-4-32k', rate: r(60.0, 120.0, 30.0, 60.0), contextWindowTokens: 32_768 },
-	{ pattern: 'gpt-4', rate: r(30.0, 60.0, 15.0, 30.0), contextWindowTokens: 8_192 },
-	{ pattern: 'gpt-3.5', rate: r(0.5, 1.5, 0.25, 0.5), contextWindowTokens: 16_384 },
-	{ pattern: 'o3-pro', rate: r(20.0, 80.0, 5.0, 20.0), contextWindowTokens: 200_000 },
-	{ pattern: 'o3-mini', rate: r(1.1, 4.4, 0.275, 1.1), contextWindowTokens: 200_000 },
-	{ pattern: 'o4-mini', rate: r(1.1, 4.4, 0.275, 1.1), contextWindowTokens: 200_000 },
-	{ pattern: 'o3', rate: r(2.0, 8.0, 0.5, 2.0), contextWindowTokens: 200_000 },
-	{ pattern: 'o1-mini', rate: r(1.1, 4.4, 0.55, 1.1), contextWindowTokens: 128_000 },
-	{ pattern: 'o1-preview', rate: r(15.0, 60.0, 7.5, 15.0), contextWindowTokens: 128_000 },
-	{ pattern: 'o1', rate: r(15.0, 60.0, 7.5, 15.0), contextWindowTokens: 200_000 },
+	// ── Anthropic Claude (with 0.1x cacheRead, 1.25x cacheWrite & >200k long-context tier) ──
+	{
+		id: 'claude-fable-mythos',
+		pattern: /(?:^|[-/.])claude[-_.\s]?(?:fable|mythos)(?:[-_.\s]?5(?:[._-]2)?)?(?=$|[-_.\s/:])/i,
+		rate: r(6.0, 30.0, 0.6, 7.5),
+		contextWindowTokens: 1_000_000,
+	},
+	{
+		id: 'claude-opus-5',
+		pattern: /(?:^|[-/.])claude[-_.\s]?opus[-_.\s]?5(?:[._-]5)?(?=$|[-_.\s/:])/i,
+		rate: r(5.0, 25.0, 0.5, 6.25),
+		contextWindowTokens: 1_000_000,
+	},
+	{
+		id: 'claude-sonnet-5',
+		pattern: /(?:^|[-/.])claude[-_.\s]?sonnet[-_.\s]?5(?:[._-]5)?(?=$|[-_.\s/:])/i,
+		rate: CLAUDE_SONNET_STD_RATE,
+		longContextThresholdTokens: 200_000,
+		longContextRate: CLAUDE_SONNET_LONG_RATE,
+		contextWindowTokens: 1_000_000,
+	},
+	{
+		id: 'claude-haiku-5',
+		pattern: /(?:^|[-/.])claude[-_.\s]?haiku[-_.\s]?5(?:[._-]5)?(?=$|[-_.\s/:])/i,
+		rate: r(0.8, 4.0, 0.08, 1.0),
+		contextWindowTokens: 500_000,
+	},
+	{
+		id: 'claude-opus-4.5-4.9',
+		pattern: /(?:^|[-/.])claude[-_.\s]?(?:opus[-_.\s]?4[._-][5-9]|4[._-][5-9][-_.\s]?opus)(?=$|[-_.\s/:])/i,
+		rate: r(5.0, 25.0, 0.5, 6.25),
+		contextWindowTokens: 200_000,
+	},
+	{
+		id: 'claude-opus-4-4.1',
+		pattern: /(?:^|[-/.])claude[-_.\s]?(?:opus[-_.\s]?4(?:[._-][0-4])?|4(?:[._-][0-4])?[-_.\s]?opus|3[-_.\s]?opus)(?=$|[-_.\s/:])/i,
+		rate: r(15.0, 75.0, 1.5, 18.75),
+		contextWindowTokens: 200_000,
+	},
+	{
+		id: 'claude-sonnet-4-3.x',
+		pattern: /(?:^|[-/.])claude[-_.\s]?(?:sonnet[-_.\s]?[34](?:[._-][0-9])?|[34](?:[._-][0-9])?[-_.\s]?sonnet)(?=$|[-_.\s/:])/i,
+		rate: CLAUDE_SONNET_STD_RATE,
+		longContextThresholdTokens: 200_000,
+		longContextRate: CLAUDE_SONNET_LONG_RATE,
+		contextWindowTokens: 200_000,
+	},
+	{
+		id: 'claude-haiku-4.5-4.9',
+		pattern: /(?:^|[-/.])claude[-_.\s]?(?:haiku[-_.\s]?4(?:[._-][5-9])?|4(?:[._-][5-9])?[-_.\s]?haiku)(?=$|[-_.\s/:])/i,
+		rate: r(1.0, 5.0, 0.1, 1.25),
+		contextWindowTokens: 200_000,
+	},
+	{
+		id: 'claude-haiku-3.5',
+		pattern: /(?:^|[-/.])claude[-_.\s]?(?:3[._-]5[-_.\s]?haiku|haiku[-_.\s]?3[._-]5)(?=$|[-_.\s/:])/i,
+		rate: r(0.8, 4.0, 0.08, 1.0),
+		contextWindowTokens: 200_000,
+	},
+	{
+		id: 'claude-haiku-3',
+		pattern: /(?:^|[-/.])claude[-_.\s]?(?:3[-_.\s]?haiku|haiku[-_.\s]?3)(?=$|[-_.\s/:])/i,
+		rate: r(0.25, 1.25, 0.025, 0.3125),
+		contextWindowTokens: 200_000,
+	},
+	{
+		id: 'claude-opus-alias',
+		pattern: /(?:^|[-/.])(?:claude[-_.\s]?)?opus(?=$|[-_.\s/:])/i,
+		rate: r(5.0, 25.0, 0.5, 6.25),
+		contextWindowTokens: 200_000,
+	},
+	{
+		id: 'claude-sonnet-alias',
+		pattern: /(?:^|[-/.])(?:claude[-_.\s]?)?sonnet(?=$|[-_.\s/:])/i,
+		rate: CLAUDE_SONNET_STD_RATE,
+		longContextThresholdTokens: 200_000,
+		longContextRate: CLAUDE_SONNET_LONG_RATE,
+		contextWindowTokens: 200_000,
+	},
+	{
+		id: 'claude-haiku-alias',
+		pattern: /(?:^|[-/.])(?:claude[-_.\s]?)?haiku(?=$|[-_.\s/:])/i,
+		rate: r(1.0, 5.0, 0.1, 1.25),
+		contextWindowTokens: 200_000,
+	},
 
-	// Google Gemini / Antigravity (Gemini 4 Argon / Neon / Carbon / Hydrogen + Gemini 3 / 2.5)
-	{ pattern: 'gemini-4-argon', rate: r(2.0, 12.0, 0.2, 2.0), contextWindowTokens: 1_000_000 },
-	{ pattern: 'gemini-4-neon', rate: r(2.0, 12.0, 0.2, 2.0), contextWindowTokens: 1_000_000 },
-	{ pattern: 'gemini-4-carbon', rate: r(1.5, 9.0, 0.15, 1.5), contextWindowTokens: 1_000_000 },
-	{ pattern: 'gemini-4-hydrogen', rate: r(0.5, 2.5, 0.05, 0.5), contextWindowTokens: 1_000_000 },
-	{ pattern: 'gemini-4', rate: r(2.0, 12.0, 0.2, 2.0), contextWindowTokens: 1_000_000 },
-	{ pattern: 'gemini-3.1-pro', rate: r(2.0, 12.0, 0.2, 2.0), contextWindowTokens: 1_000_000 },
-	{ pattern: 'gemini-3-pro', rate: r(2.0, 12.0, 0.2, 2.0), contextWindowTokens: 1_000_000 },
-	{ pattern: 'gemini-3-flash', rate: r(0.5, 3.0, 0.05, 0.5), contextWindowTokens: 1_000_000 },
-	{ pattern: 'gemini-3.0-flash', rate: r(0.5, 3.0, 0.05, 0.5), contextWindowTokens: 1_000_000 },
-	{ pattern: 'gemini-2.5-pro', rate: r(1.25, 10.0, 0.3125, 1.25), contextWindowTokens: 1_000_000 },
-	{ pattern: 'gemini-2.5-flash-lite', rate: r(0.1, 0.4, 0.025, 0.1), contextWindowTokens: 1_000_000 },
-	{ pattern: 'gemini-2.5-flash', rate: r(0.3, 2.5, 0.075, 0.3), contextWindowTokens: 1_000_000 },
-	{ pattern: 'gemini-2.0-flash-lite', rate: r(0.075, 0.3, 0.01875, 0.075), contextWindowTokens: 1_000_000 },
-	{ pattern: 'gemini-2.0-flash', rate: r(0.1, 0.4, 0.025, 0.1), contextWindowTokens: 1_000_000 },
-	{ pattern: 'gemini-1.5-pro', rate: r(1.25, 5.0, 0.3125, 1.25), contextWindowTokens: 2_000_000 },
-	{ pattern: 'gemini-pro', rate: r(1.25, 10.0, 0.3125, 1.25), contextWindowTokens: 1_000_000 },
-	{ pattern: 'gemini-flash', rate: r(0.3, 2.5, 0.075, 0.3), contextWindowTokens: 1_000_000 },
+	// ── OpenAI / Codex ──────────────────────────────────────────────────────────────────
+	{
+		id: 'gpt-6-astra',
+		pattern: /(?:^|[-/.])gpt[-_.\s]?6(?:[._-]2)?[-_.\s]?astra(?=$|[-_.\s/:])/i,
+		rate: r(3.0, 15.0, 0.3, 3.0),
+		contextWindowTokens: 1_000_000,
+	},
+	{
+		id: 'gpt-6-sol',
+		pattern: /(?:^|[-/.])gpt[-_.\s]?(?:6(?:[._-]1)?|5[._-]6)[-_.\s]?sol(?=$|[-_.\s/:])/i,
+		rate: r(2.0, 12.0, 0.2, 2.0),
+		contextWindowTokens: 1_000_000,
+	},
+	{
+		id: 'gpt-6-terra',
+		pattern: /(?:^|[-/.])gpt[-_.\s]?(?:6(?:[._-]1)?|5[._-]6)[-_.\s]?terra(?=$|[-_.\s/:])/i,
+		rate: r(1.25, 8.0, 0.125, 1.25),
+		contextWindowTokens: 1_000_000,
+	},
+	{
+		id: 'gpt-6-luna',
+		pattern: /(?:^|[-/.])gpt[-_.\s]?6[-_.\s]?luna(?=$|[-_.\s/:])/i,
+		rate: r(0.6, 3.0, 0.06, 0.6),
+		contextWindowTokens: 500_000,
+	},
+	{
+		id: 'gpt-6',
+		pattern: /(?:^|[-/.])gpt[-_.\s]?6(?:[._-]\d+)?(?=$|[-_.\s/:])/i,
+		rate: r(2.0, 12.0, 0.2, 2.0),
+		contextWindowTokens: 1_000_000,
+	},
+	{
+		id: 'gpt-5.6',
+		pattern: /(?:^|[-/.])gpt[-_.\s]?5[._-]6(?=$|[-_.\s/:])/i,
+		rate: r(2.0, 12.0, 0.2, 2.0),
+		contextWindowTokens: 1_000_000,
+	},
+	{
+		id: 'gpt-5.5',
+		pattern: /(?:^|[-/.])gpt[-_.\s]?5[._-]5(?=$|[-_.\s/:])/i,
+		rate: r(2.0, 12.0, 0.2, 2.0),
+		contextWindowTokens: 1_000_000,
+	},
+	{
+		id: 'gpt-oss',
+		pattern: /(?:^|[-/.])gpt[-_.\s]?oss(?:[-_.\s]?\d+b)?(?=$|[-_.\s/:])/i,
+		rate: r(0.15, 0.6, 0.0375, 0.15),
+		contextWindowTokens: 128_000,
+	},
+	{
+		id: 'gpt-5.4-pro',
+		pattern: /(?:^|[-/.])gpt[-_.\s]?5[._-]4[-_.\s]?pro(?=$|[-_.\s/:])/i,
+		rate: r(15.0, 120.0, 1.5, 15.0),
+		contextWindowTokens: 1_000_000,
+	},
+	{
+		id: 'gpt-5.4-mini',
+		pattern: /(?:^|[-/.])gpt[-_.\s]?5[._-]4[-_.\s]?mini(?=$|[-_.\s/:])/i,
+		rate: r(0.75, 4.5, 0.075, 0.75),
+		contextWindowTokens: 400_000,
+	},
+	{
+		id: 'gpt-5.4-nano',
+		pattern: /(?:^|[-/.])gpt[-_.\s]?5[._-]4[-_.\s]?nano(?=$|[-_.\s/:])/i,
+		rate: r(0.2, 1.25, 0.02, 0.2),
+		contextWindowTokens: 400_000,
+	},
+	{
+		id: 'gpt-5.4',
+		pattern: /(?:^|[-/.])gpt[-_.\s]?5[._-]4(?=$|[-_.\s/:])/i,
+		rate: r(2.5, 15.0, 0.25, 2.5),
+		contextWindowTokens: 1_000_000,
+	},
+	{
+		id: 'gpt-5.3-codex-spark',
+		pattern: /(?:^|[-/.])gpt[-_.\s]?5[._-]3[-_.\s]?codex[-_.\s]?spark(?=$|[-_.\s/:])/i,
+		rate: r(0.5, 3.0, 0.05, 0.5),
+		contextWindowTokens: 128_000,
+	},
+	{
+		id: 'gpt-5.3-codex',
+		pattern: /(?:^|[-/.])gpt[-_.\s]?5[._-]3(?:[-_.\s]?codex)?(?=$|[-_.\s/:])/i,
+		rate: r(1.75, 14.0, 0.175, 1.75),
+		contextWindowTokens: 400_000,
+	},
+	{
+		id: 'gpt-5.2-pro',
+		pattern: /(?:^|[-/.])gpt[-_.\s]?5[._-]2[-_.\s]?pro(?=$|[-_.\s/:])/i,
+		rate: r(15.0, 120.0, 1.5, 15.0),
+		contextWindowTokens: 400_000,
+	},
+	{
+		id: 'gpt-5.2',
+		pattern: /(?:^|[-/.])gpt[-_.\s]?5[._-]2(?:[-_.\s]?codex)?(?=$|[-_.\s/:])/i,
+		rate: r(1.75, 14.0, 0.175, 1.75),
+		contextWindowTokens: 400_000,
+	},
+	{
+		id: 'gpt-5.1-codex-mini',
+		pattern: /(?:^|[-/.])gpt[-_.\s]?5[._-]1[-_.\s]?(?:codex[-_.\s]?)?mini(?=$|[-_.\s/:])/i,
+		rate: r(0.25, 2.0, 0.025, 0.25),
+		contextWindowTokens: 400_000,
+	},
+	{
+		id: 'gpt-5.1',
+		pattern: /(?:^|[-/.])gpt[-_.\s]?5[._-]1(?:[-_.\s]?codex)?(?=$|[-_.\s/:])/i,
+		rate: r(1.25, 10.0, 0.125, 1.25),
+		contextWindowTokens: 400_000,
+	},
+	{
+		id: 'gpt-5-pro',
+		pattern: /(?:^|[-/.])gpt[-_.\s]?5[-_.\s]?pro(?=$|[-_.\s/:])/i,
+		rate: r(15.0, 120.0, 1.5, 15.0),
+		contextWindowTokens: 400_000,
+	},
+	{
+		id: 'gpt-5-mini',
+		pattern: /(?:^|[-/.])gpt[-_.\s]?5[-_.\s]?mini(?=$|[-_.\s/:])/i,
+		rate: r(0.25, 2.0, 0.025, 0.25),
+		contextWindowTokens: 400_000,
+	},
+	{
+		id: 'gpt-5-nano',
+		pattern: /(?:^|[-/.])gpt[-_.\s]?5[-_.\s]?nano(?=$|[-_.\s/:])/i,
+		rate: r(0.05, 0.4, 0.005, 0.05),
+		contextWindowTokens: 400_000,
+	},
+	{
+		id: 'gpt-5',
+		pattern: /(?:^|[-/.])gpt[-_.\s]?5(?:[-_.\s]?codex)?(?=$|[-_.\s/:])/i,
+		rate: r(1.25, 10.0, 0.125, 1.25),
+		contextWindowTokens: 400_000,
+	},
+	{
+		id: 'codex-mini',
+		pattern: /(?:^|[-/.])codex[-_.\s]?mini(?=$|[-_.\s/:])/i,
+		rate: r(1.5, 6.0, 0.375, 1.5),
+		contextWindowTokens: 200_000,
+	},
+	{
+		id: 'gpt-4.1-mini',
+		pattern: /(?:^|[-/.])gpt[-_.\s]?4[._-]1[-_.\s]?mini(?=$|[-_.\s/:])/i,
+		rate: r(0.4, 1.6, 0.1, 0.4),
+		contextWindowTokens: 1_000_000,
+	},
+	{
+		id: 'gpt-4.1-nano',
+		pattern: /(?:^|[-/.])gpt[-_.\s]?4[._-]1[-_.\s]?nano(?=$|[-_.\s/:])/i,
+		rate: r(0.1, 0.4, 0.025, 0.1),
+		contextWindowTokens: 1_000_000,
+	},
+	{
+		id: 'gpt-4.1',
+		pattern: /(?:^|[-/.])gpt[-_.\s]?4[._-]1(?=$|[-_.\s/:])/i,
+		rate: r(2.0, 8.0, 0.5, 2.0),
+		contextWindowTokens: 1_000_000,
+	},
+	{
+		id: 'gpt-4o-mini',
+		pattern: /(?:^|[-/.])gpt[-_.\s]?4o[-_.\s]?mini(?=$|[-_.\s/:])/i,
+		rate: r(0.15, 0.6, 0.075, 0.15),
+		contextWindowTokens: 128_000,
+	},
+	{
+		id: 'gpt-4o',
+		pattern: /(?:^|[-/.])gpt[-_.\s]?4o(?=$|[-_.\s/:])/i,
+		rate: r(2.5, 10.0, 1.25, 2.5),
+		contextWindowTokens: 128_000,
+	},
+	{
+		id: 'gpt-4-turbo',
+		pattern: /(?:^|[-/.])gpt[-_.\s]?4[-_.\s]?turbo(?=$|[-_.\s/:])/i,
+		rate: r(10.0, 30.0, 5.0, 10.0),
+		contextWindowTokens: 128_000,
+	},
+	{
+		id: 'gpt-4-32k',
+		pattern: /(?:^|[-/.])gpt[-_.\s]?4[-_.\s]?32k(?=$|[-_.\s/:])/i,
+		rate: r(60.0, 120.0, 30.0, 60.0),
+		contextWindowTokens: 32_768,
+	},
+	{
+		id: 'gpt-4',
+		pattern: /(?:^|[-/.])gpt[-_.\s]?4(?=$|[-_.\s/:])/i,
+		rate: r(30.0, 60.0, 15.0, 30.0),
+		contextWindowTokens: 8_192,
+	},
+	{
+		id: 'gpt-3.5',
+		pattern: /(?:^|[-/.])gpt[-_.\s]?3[._-]5(?=$|[-_.\s/:])/i,
+		rate: r(0.5, 1.5, 0.25, 0.5),
+		contextWindowTokens: 16_384,
+	},
+	{
+		id: 'o4-mini',
+		pattern: /(?:^|[-/.])o4[-_.\s]?mini(?=$|[-_.\s/:])/i,
+		rate: r(1.1, 4.4, 0.275, 1.1),
+		contextWindowTokens: 200_000,
+	},
+	{
+		id: 'o3-pro',
+		pattern: /(?:^|[-/.])o3[-_.\s]?pro(?=$|[-_.\s/:])/i,
+		rate: r(20.0, 80.0, 5.0, 20.0),
+		contextWindowTokens: 200_000,
+	},
+	{
+		id: 'o3-mini',
+		pattern: /(?:^|[-/.])o3[-_.\s]?mini(?=$|[-_.\s/:])/i,
+		rate: r(1.1, 4.4, 0.275, 1.1),
+		contextWindowTokens: 200_000,
+	},
+	{
+		id: 'o3',
+		pattern: /(?:^|[-/.])o3(?=$|[-_.\s/:])/i,
+		rate: r(2.0, 8.0, 0.5, 2.0),
+		contextWindowTokens: 200_000,
+	},
+	{
+		id: 'o1-pro',
+		pattern: /(?:^|[-/.])o1[-_.\s]?pro(?=$|[-_.\s/:])/i,
+		rate: r(150.0, 600.0, 75.0, 150.0),
+		contextWindowTokens: 200_000,
+	},
+	{
+		id: 'o1-mini',
+		pattern: /(?:^|[-/.])o1[-_.\s]?mini(?=$|[-_.\s/:])/i,
+		rate: r(1.1, 4.4, 0.55, 1.1),
+		contextWindowTokens: 128_000,
+	},
+	{
+		id: 'o1-preview',
+		pattern: /(?:^|[-/.])o1[-_.\s]?preview(?=$|[-_.\s/:])/i,
+		rate: r(15.0, 60.0, 7.5, 15.0),
+		contextWindowTokens: 128_000,
+	},
+	{
+		id: 'o1',
+		pattern: /(?:^|[-/.])o1(?=$|[-_.\s/:])/i,
+		rate: r(15.0, 60.0, 7.5, 15.0),
+		contextWindowTokens: 200_000,
+	},
 
-	// DeepSeek / DSH (DeepSeek V4 / V4.1 1M frontier + R1 / V3 64k/128k windows)
-	{ pattern: 'deepseek-v4.1-flash', rate: r(0.14, 0.56, 0.035, 0.14), contextWindowTokens: 1_000_000 },
-	{ pattern: 'deepseek-v4-pro', rate: r(0.4, 1.6, 0.08, 0.4), contextWindowTokens: 1_000_000 },
-	{ pattern: 'deepseek-v4', rate: r(0.4, 1.6, 0.08, 0.4), contextWindowTokens: 1_000_000 },
-	{ pattern: 'deepseek-reasoner', rate: r(0.55, 2.19, 0.14, 0.55), contextWindowTokens: 64_000 },
-	{ pattern: 'deepseek-r1', rate: r(0.55, 2.19, 0.14, 0.55), contextWindowTokens: 64_000 },
-	{ pattern: 'deepseek-v3.2', rate: r(0.27, 1.1, 0.07, 0.27), contextWindowTokens: 128_000 },
-	{ pattern: 'deepseek-v3.1', rate: r(0.27, 1.1, 0.07, 0.27), contextWindowTokens: 128_000 },
-	{ pattern: 'deepseek-v3', rate: r(0.27, 1.1, 0.07, 0.27), contextWindowTokens: 64_000 },
-	{ pattern: 'deepseek-chat', rate: r(0.27, 1.1, 0.07, 0.27), contextWindowTokens: 64_000 },
-	{ pattern: 'deepseek-coder-v2', rate: r(0.27, 1.1, 0.07, 0.27), contextWindowTokens: 128_000 },
-	{ pattern: 'deepseek-coder', rate: r(0.27, 1.1, 0.07, 0.27), contextWindowTokens: 64_000 },
-	{ pattern: 'deepseek-flash', rate: r(0.14, 0.56, 0.035, 0.14), contextWindowTokens: 128_000 },
-	{ pattern: 'deepseek', rate: r(0.27, 1.1, 0.07, 0.27), contextWindowTokens: 64_000 },
+	// ── Google Gemini (with >200k long-context tier on Pro models) ───────────────────────
+	{
+		id: 'gemini-pro-orchestrator',
+		pattern: /(?:^|[-/.])gemini[-_.\s]?pro[-_.\s]?orchestrator(?:[-_.\s]?(?:neon|argon|carbon|hydrogen))?(?=$|[-_.\s/:])/i,
+		rate: r(2.0, 12.0, 0.2, 2.0),
+		longContextThresholdTokens: 200_000,
+		longContextRate: r(4.0, 18.0, 0.4, 4.0),
+		contextWindowTokens: 1_000_000,
+	},
+	{
+		id: 'gemini-4-argon-neon',
+		pattern: /(?:^|[-/.])gemini[-_.\s]?4[-_.\s]?(?:argon|neon)(?=$|[-_.\s/:])/i,
+		rate: r(2.0, 12.0, 0.2, 2.0),
+		longContextThresholdTokens: 200_000,
+		longContextRate: r(4.0, 18.0, 0.4, 4.0),
+		contextWindowTokens: 1_000_000,
+	},
+	{
+		id: 'gemini-4-carbon',
+		pattern: /(?:^|[-/.])gemini[-_.\s]?4[-_.\s]?carbon(?=$|[-_.\s/:])/i,
+		rate: r(1.5, 9.0, 0.15, 1.5),
+		contextWindowTokens: 1_000_000,
+	},
+	{
+		id: 'gemini-4-hydrogen',
+		pattern: /(?:^|[-/.])gemini[-_.\s]?4[-_.\s]?hydrogen(?=$|[-_.\s/:])/i,
+		rate: r(0.5, 2.5, 0.05, 0.5),
+		contextWindowTokens: 1_000_000,
+	},
+	{
+		id: 'gemini-4-flash',
+		pattern: /(?:^|[-/.])gemini[-_.\s]?4(?:[._-]\d+)?[-_.\s]?flash(?=$|[-_.\s/:])/i,
+		rate: r(0.5, 2.5, 0.05, 0.5),
+		contextWindowTokens: 1_000_000,
+	},
+	{
+		id: 'gemini-4',
+		pattern: /(?:^|[-/.])gemini[-_.\s]?4(?=$|[-_.\s/:])/i,
+		rate: r(2.0, 12.0, 0.2, 2.0),
+		contextWindowTokens: 1_000_000,
+	},
+	{
+		id: 'gemini-3-pro',
+		pattern: /(?:^|[-/.])gemini[-_.\s]?3(?:[._-]\d+)?[-_.\s]?pro(?=$|[-_.\s/:])/i,
+		rate: GEMINI_PRO_STD_RATE,
+		longContextThresholdTokens: 200_000,
+		longContextRate: GEMINI_PRO_LONG_RATE,
+		contextWindowTokens: 1_000_000,
+	},
+	{
+		id: 'gemini-3-flash',
+		pattern: /(?:^|[-/.])gemini[-_.\s]?3(?:[._-]\d+)?[-_.\s]?flash(?=$|[-_.\s/:])/i,
+		rate: r(0.3, 2.5, 0.075, 0.3),
+		nonReasoningRate: r(0.15, 0.6, 0.0375, 0.15),
+		contextWindowTokens: 1_000_000,
+	},
+	{
+		id: 'gemini-2.5-pro',
+		pattern: /(?:^|[-/.])gemini[-_.\s]?2[._-]5[-_.\s]?pro(?=$|[-_.\s/:])/i,
+		rate: GEMINI_PRO_STD_RATE,
+		longContextThresholdTokens: 200_000,
+		longContextRate: GEMINI_PRO_LONG_RATE,
+		contextWindowTokens: 1_000_000,
+	},
+	{
+		id: 'gemini-2.5-flash-lite',
+		pattern: /(?:^|[-/.])gemini[-_.\s]?2[._-]5[-_.\s]?flash[-_.\s]?lite(?=$|[-_.\s/:])/i,
+		rate: r(0.1, 0.4, 0.025, 0.1),
+		contextWindowTokens: 1_000_000,
+	},
+	{
+		id: 'gemini-2.5-flash',
+		pattern: /(?:^|[-/.])gemini[-_.\s]?2[._-]5[-_.\s]?flash(?=$|[-_.\s/:])/i,
+		rate: r(0.3, 2.5, 0.075, 0.3),
+		nonReasoningRate: r(0.15, 0.6, 0.0375, 0.15),
+		contextWindowTokens: 1_000_000,
+	},
+	{
+		id: 'gemini-2.0-flash-lite',
+		pattern: /(?:^|[-/.])gemini[-_.\s]?2(?:[._-]0)?[-_.\s]?flash[-_.\s]?lite(?=$|[-_.\s/:])/i,
+		rate: r(0.075, 0.3, 0.01875, 0.075),
+		contextWindowTokens: 1_000_000,
+	},
+	{
+		id: 'gemini-2.0-flash',
+		pattern: /(?:^|[-/.])gemini[-_.\s]?2(?:[._-]0)?[-_.\s]?flash(?=$|[-_.\s/:])/i,
+		rate: r(0.1, 0.4, 0.025, 0.1),
+		contextWindowTokens: 1_000_000,
+	},
+	{
+		id: 'gemini-1.5-pro',
+		pattern: /(?:^|[-/.])gemini[-_.\s]?1[._-]5[-_.\s]?pro(?=$|[-_.\s/:])/i,
+		rate: r(1.25, 5.0, 0.3125, 1.25),
+		longContextThresholdTokens: 128_000,
+		longContextRate: r(2.5, 10.0, 0.625, 2.5),
+		contextWindowTokens: 2_000_000,
+	},
+	{
+		id: 'gemini-1.5-flash',
+		pattern: /(?:^|[-/.])gemini[-_.\s]?1[._-]5[-_.\s]?flash(?=$|[-_.\s/:])/i,
+		rate: r(0.075, 0.3, 0.01875, 0.075),
+		longContextThresholdTokens: 128_000,
+		longContextRate: r(0.15, 0.6, 0.0375, 0.15),
+		contextWindowTokens: 1_000_000,
+	},
+	{
+		id: 'gemini-pro',
+		pattern: /(?:^|[-/.])gemini[-_.\s]?pro(?=$|[-_.\s/:])/i,
+		rate: GEMINI_PRO_STD_RATE,
+		longContextThresholdTokens: 200_000,
+		longContextRate: GEMINI_PRO_LONG_RATE,
+		contextWindowTokens: 1_000_000,
+	},
+	{
+		id: 'gemini-flash',
+		pattern: /(?:^|[-/.])gemini[-_.\s]?flash(?=$|[-_.\s/:])/i,
+		rate: r(0.3, 2.5, 0.075, 0.3),
+		contextWindowTokens: 1_000_000,
+	},
 
-	// Qwen / OpenCode (Qwen4 / Qwen3.8 1M frontier + Qwen3 / Qwen2.5)
-	{ pattern: 'qwen4-max', rate: r(0.8, 3.2, 0.16, 0.8), contextWindowTokens: 1_000_000 },
-	{ pattern: 'qwen4-coder', rate: r(0.3, 1.2, 0.06, 0.3), contextWindowTokens: 1_000_000 },
-	{ pattern: 'qwen3.8-max', rate: r(0.8, 3.2, 0.16, 0.8), contextWindowTokens: 1_000_000 },
-	{ pattern: 'qwen4', rate: r(0.5, 2.0, 0.1, 0.5), contextWindowTokens: 1_000_000 },
-	{ pattern: 'qwen-long', rate: r(0.2, 0.8, 0.05, 0.2), contextWindowTokens: 1_000_000 },
-	{ pattern: 'qwen3-coder', rate: r(0.3, 1.2, 0.06, 0.3), contextWindowTokens: 256_000 },
-	{ pattern: 'qwen2.5-coder', rate: r(0.3, 1.2, 0.06, 0.3), contextWindowTokens: 128_000 },
-	{ pattern: 'qwen-coder', rate: r(0.3, 1.2, 0.06, 0.3), contextWindowTokens: 128_000 },
-	{ pattern: 'qwen3-max', rate: r(1.2, 6.0, 0.24, 1.2), contextWindowTokens: 256_000 },
-	{ pattern: 'qwen-max', rate: r(1.2, 6.0, 0.24, 1.2), contextWindowTokens: 128_000 },
-	{ pattern: 'qwen-plus', rate: r(0.4, 1.2, 0.08, 0.4), contextWindowTokens: 128_000 },
-	{ pattern: 'qwen-turbo', rate: r(0.1, 0.3, 0.02, 0.1), contextWindowTokens: 1_000_000 },
-	{ pattern: 'qwq-32b', rate: r(0.2, 0.6, 0.05, 0.2), contextWindowTokens: 128_000 },
-	{ pattern: 'qwen3', rate: r(0.4, 1.2, 0.08, 0.4), contextWindowTokens: 128_000 },
-	{ pattern: 'qwen2.5', rate: r(0.3, 0.9, 0.06, 0.3), contextWindowTokens: 128_000 },
-	{ pattern: 'qwen', rate: r(0.4, 1.2, 0.08, 0.4), contextWindowTokens: 128_000 },
+	// ── Qwen / Alibaba ──────────────────────────────────────────────────────────────────
+	{
+		id: 'qwen4-max',
+		pattern: /(?:^|[-/.])qwen[-_.\s]?4[-_.\s]?max(?=$|[-_.\s/:])/i,
+		rate: r(0.8, 3.2, 0.16, 0.8),
+		contextWindowTokens: 1_000_000,
+	},
+	{
+		id: 'qwen4-coder',
+		pattern: /(?:^|[-/.])qwen[-_.\s]?4[-_.\s]?coder(?=$|[-_.\s/:])/i,
+		rate: r(0.3, 1.2, 0.06, 0.3),
+		contextWindowTokens: 1_000_000,
+	},
+	{
+		id: 'qwen3.8-max',
+		pattern: /(?:^|[-/.])qwen[-_.\s]?3[._-]8[-_.\s]?max(?=$|[-_.\s/:])/i,
+		rate: r(0.8, 3.2, 0.16, 0.8),
+		contextWindowTokens: 1_000_000,
+	},
+	{
+		id: 'qwen4',
+		pattern: /(?:^|[-/.])qwen[-_.\s]?4(?=$|[-_.\s/:])/i,
+		rate: r(0.5, 2.0, 0.1, 0.5),
+		contextWindowTokens: 1_000_000,
+	},
+	{
+		id: 'qwen-long',
+		pattern: /(?:^|[-/.])qwen[-_.\s]?long(?=$|[-_.\s/:])/i,
+		rate: r(0.2, 0.8, 0.05, 0.2),
+		contextWindowTokens: 1_000_000,
+	},
+	{
+		id: 'qwen3-coder',
+		pattern: /(?:^|[-/.])qwen[-_.\s]?3[-_.\s]?coder(?:[-_.\s]?(?:plus|flash|\d+b))?(?=$|[-_.\s/:])/i,
+		rate: r(0.3, 1.2, 0.06, 0.3),
+		contextWindowTokens: 256_000,
+	},
+	{
+		id: 'qwen3-max',
+		pattern: /(?:^|[-/.])qwen[-_.\s]?3[-_.\s]?max(?=$|[-_.\s/:])/i,
+		rate: r(1.2, 6.0, 0.24, 1.2),
+		contextWindowTokens: 256_000,
+	},
+	{
+		id: 'qwen3-235b',
+		pattern: /(?:^|[-/.])qwen[-_.\s]?3[-_.\s]?235b(?:[-_.\s]?a22b)?(?=$|[-_.\s/:])/i,
+		rate: r(0.7, 2.8, 0.14, 0.7),
+		contextWindowTokens: 128_000,
+	},
+	{
+		id: 'qwen3-32b',
+		pattern: /(?:^|[-/.])qwen[-_.\s]?3[-_.\s]?32b(?=$|[-_.\s/:])/i,
+		rate: r(0.2, 0.6, 0.05, 0.2),
+		contextWindowTokens: 128_000,
+	},
+	{
+		id: 'qwen2.5-coder',
+		pattern: /(?:^|[-/.])qwen[-_.\s]?2[._-]5[-_.\s]?coder(?=$|[-_.\s/:])/i,
+		rate: r(0.3, 1.2, 0.06, 0.3),
+		contextWindowTokens: 128_000,
+	},
+	{
+		id: 'qwen-coder',
+		pattern: /(?:^|[-/.])qwen[-_.\s]?coder(?=$|[-_.\s/:])/i,
+		rate: r(0.3, 1.2, 0.06, 0.3),
+		contextWindowTokens: 128_000,
+	},
+	{
+		id: 'qwen-max',
+		pattern: /(?:^|[-/.])qwen[-_.\s]?max(?=$|[-_.\s/:])/i,
+		rate: r(1.2, 6.0, 0.24, 1.2),
+		contextWindowTokens: 128_000,
+	},
+	{
+		id: 'qwen-plus',
+		pattern: /(?:^|[-/.])qwen[-_.\s]?plus(?=$|[-_.\s/:])/i,
+		rate: r(0.4, 1.2, 0.08, 0.4),
+		contextWindowTokens: 128_000,
+	},
+	{
+		id: 'qwen-turbo',
+		pattern: /(?:^|[-/.])qwen[-_.\s]?turbo(?=$|[-_.\s/:])/i,
+		rate: r(0.1, 0.3, 0.02, 0.1),
+		contextWindowTokens: 1_000_000,
+	},
+	{
+		id: 'qwq',
+		pattern: /(?:^|[-/.])qwq(?:[-_.\s]?(?:32b|plus))?(?=$|[-_.\s/:])/i,
+		rate: r(0.2, 0.6, 0.05, 0.2),
+		contextWindowTokens: 128_000,
+	},
+	{
+		id: 'qwen3',
+		pattern: /(?:^|[-/.])qwen[-_.\s]?3(?=$|[-_.\s/:])/i,
+		rate: r(0.4, 1.2, 0.08, 0.4),
+		contextWindowTokens: 128_000,
+	},
+	{
+		id: 'qwen2.5',
+		pattern: /(?:^|[-/.])qwen[-_.\s]?2[._-]5(?=$|[-_.\s/:])/i,
+		rate: r(0.3, 0.9, 0.06, 0.3),
+		contextWindowTokens: 128_000,
+	},
+	{
+		id: 'qwen-generic',
+		pattern: /(?:^|[-/.])qwen(?=$|[-_.\s/:])/i,
+		rate: r(0.4, 1.2, 0.08, 0.4),
+		contextWindowTokens: 128_000,
+	},
 
-	// xAI Grok
-	{ pattern: 'grok-4.5-fast', rate: r(0.2, 0.6, 0.05, 0.2), contextWindowTokens: 2_000_000 },
-	{ pattern: 'grok-4.5', rate: r(2.5, 12.0, 0.5, 2.5), contextWindowTokens: 1_000_000 },
-	{ pattern: 'grok-code', rate: r(0.2, 1.5, 0.02, 0.2), contextWindowTokens: 256_000 },
-	{ pattern: 'grok-4-fast', rate: r(0.2, 0.5, 0.05, 0.2), contextWindowTokens: 2_000_000 },
-	{ pattern: 'grok-3-mini', rate: r(0.3, 0.5, 0.075, 0.3), contextWindowTokens: 128_000 },
-	{ pattern: 'grok-4', rate: r(3.0, 15.0, 0.75, 3.0), contextWindowTokens: 256_000 },
-	{ pattern: 'grok-3', rate: r(3.0, 15.0, 0.75, 3.0), contextWindowTokens: 128_000 },
-	{ pattern: 'grok', rate: r(3.0, 15.0, 0.75, 3.0), contextWindowTokens: 128_000 },
+	// ── Zhipu GLM ───────────────────────────────────────────────────────────────────────
+	{
+		id: 'glm-5',
+		pattern: /(?:^|[-/.])glm[-_.\s]?5(?:[-_.\s]?plus)?(?=$|[-_.\s/:])/i,
+		rate: r(0.5, 2.0, 0.1, 0.5),
+		contextWindowTokens: 500_000,
+	},
+	{
+		id: 'glm-4.7',
+		pattern: /(?:^|[-/.])glm[-_.\s]?4[._-]7(?=$|[-_.\s/:])/i,
+		rate: r(0.6, 2.2, 0.11, 0.6),
+		contextWindowTokens: 200_000,
+	},
+	{
+		id: 'glm-4.6',
+		pattern: /(?:^|[-/.])glm[-_.\s]?4[._-]6(?=$|[-_.\s/:])/i,
+		rate: r(0.6, 2.2, 0.11, 0.6),
+		contextWindowTokens: 200_000,
+	},
+	{
+		id: 'glm-4.5-air',
+		pattern: /(?:^|[-/.])glm[-_.\s]?4[._-]5[-_.\s]?air(?=$|[-_.\s/:])/i,
+		rate: r(0.2, 1.1, 0.03, 0.2),
+		contextWindowTokens: 128_000,
+	},
+	{
+		id: 'glm-4.5',
+		pattern: /(?:^|[-/.])glm[-_.\s]?4[._-]5(?=$|[-_.\s/:])/i,
+		rate: r(0.6, 2.2, 0.11, 0.6),
+		contextWindowTokens: 128_000,
+	},
+	{
+		id: 'glm-4-plus',
+		pattern: /(?:^|[-/.])glm[-_.\s]?4[-_.\s]?plus(?=$|[-_.\s/:])/i,
+		rate: r(0.7, 0.7, 0.14, 0.7),
+		contextWindowTokens: 128_000,
+	},
+	{
+		id: 'glm-4-flash',
+		pattern: /(?:^|[-/.])glm[-_.\s]?4[-_.\s]?flash(?=$|[-_.\s/:])/i,
+		rate: r(0.01, 0.01, 0.002, 0.01),
+		contextWindowTokens: 128_000,
+	},
+	{
+		id: 'glm-4',
+		pattern: /(?:^|[-/.])glm[-_.\s]?4(?=$|[-_.\s/:])/i,
+		rate: r(0.6, 2.2, 0.11, 0.6),
+		contextWindowTokens: 128_000,
+	},
+	{
+		id: 'glm-generic',
+		pattern: /(?:^|[-/.])glm(?=$|[-_.\s/:])/i,
+		rate: r(0.6, 2.2, 0.11, 0.6),
+		contextWindowTokens: 128_000,
+	},
 
-	// Moonshot Kimi / Zhipu GLM / MiniMax / Mistral / Llama / Gemma / Phi
-	{ pattern: 'kimi-k3.1-pro', rate: r(0.6, 2.4, 0.12, 0.6), contextWindowTokens: 1_000_000 },
-	{ pattern: 'kimi-k3', rate: r(0.6, 2.4, 0.12, 0.6), contextWindowTokens: 1_000_000 },
-	{ pattern: 'kimi-k2.5', rate: r(0.6, 2.5, 0.15, 0.6), contextWindowTokens: 256_000 },
-	{ pattern: 'kimi-k2', rate: r(0.6, 2.5, 0.15, 0.6), contextWindowTokens: 128_000 },
-	{ pattern: 'moonshot', rate: r(0.6, 2.5, 0.15, 0.6), contextWindowTokens: 128_000 },
-	{ pattern: 'glm-5-plus', rate: r(0.5, 2.0, 0.1, 0.5), contextWindowTokens: 500_000 },
-	{ pattern: 'glm-5', rate: r(0.5, 2.0, 0.1, 0.5), contextWindowTokens: 500_000 },
-	{ pattern: 'glm-4.5', rate: r(0.6, 2.2, 0.11, 0.6), contextWindowTokens: 128_000 },
-	{ pattern: 'glm-4', rate: r(0.6, 2.2, 0.11, 0.6), contextWindowTokens: 128_000 },
-	{ pattern: 'glm', rate: r(0.6, 2.2, 0.11, 0.6), contextWindowTokens: 128_000 },
-	{ pattern: 'minimax-m2', rate: r(0.3, 1.2, 0.03, 0.375), contextWindowTokens: 200_000 },
-	{ pattern: 'minimax-m1', rate: r(0.4, 2.2, 0.04, 0.5), contextWindowTokens: 1_000_000 },
-	{ pattern: 'minimax', rate: r(0.3, 1.2, 0.03, 0.375), contextWindowTokens: 200_000 },
-	{ pattern: 'codestral', rate: r(0.3, 0.9, 0.075, 0.3), contextWindowTokens: 256_000 },
-	{ pattern: 'devstral', rate: r(0.4, 2.0, 0.1, 0.4), contextWindowTokens: 128_000 },
-	{ pattern: 'mistral-large', rate: r(2.0, 6.0, 0.5, 2.0), contextWindowTokens: 128_000 },
-	{ pattern: 'mistral-small', rate: r(0.1, 0.3, 0.025, 0.1), contextWindowTokens: 128_000 },
-	{ pattern: 'mixtral', rate: r(0.24, 0.24, 0.06, 0.24), contextWindowTokens: 32_768 },
-	{ pattern: 'mistral-7b', rate: r(0.1, 0.1, 0.025, 0.1), contextWindowTokens: 32_768 },
-	{ pattern: 'llama-4', rate: r(0.2, 0.6, 0.05, 0.2), contextWindowTokens: 1_000_000 },
-	{ pattern: 'llama4', rate: r(0.2, 0.6, 0.05, 0.2), contextWindowTokens: 1_000_000 },
-	{ pattern: 'llama-3.3', rate: r(0.2, 0.6, 0.05, 0.2), contextWindowTokens: 128_000 },
-	{ pattern: 'llama3.3', rate: r(0.2, 0.6, 0.05, 0.2), contextWindowTokens: 128_000 },
-	{ pattern: 'llama-3.2', rate: r(0.2, 0.6, 0.05, 0.2), contextWindowTokens: 128_000 },
-	{ pattern: 'llama3.2', rate: r(0.2, 0.6, 0.05, 0.2), contextWindowTokens: 128_000 },
-	{ pattern: 'llama-3.1', rate: r(0.2, 0.6, 0.05, 0.2), contextWindowTokens: 128_000 },
-	{ pattern: 'llama3.1', rate: r(0.2, 0.6, 0.05, 0.2), contextWindowTokens: 128_000 },
-	{ pattern: 'llama-3', rate: r(0.2, 0.6, 0.05, 0.2), contextWindowTokens: 8_192 },
-	{ pattern: 'llama3', rate: r(0.2, 0.6, 0.05, 0.2), contextWindowTokens: 8_192 },
-	{ pattern: 'gemma-3', rate: r(0.1, 0.2, 0.025, 0.1), contextWindowTokens: 128_000 },
-	{ pattern: 'gemma3', rate: r(0.1, 0.2, 0.025, 0.1), contextWindowTokens: 128_000 },
-	{ pattern: 'gemma-2', rate: r(0.1, 0.2, 0.025, 0.1), contextWindowTokens: 8_192 },
-	{ pattern: 'gemma2', rate: r(0.1, 0.2, 0.025, 0.1), contextWindowTokens: 8_192 },
-	{ pattern: 'phi-4', rate: r(0.1, 0.2, 0.025, 0.1), contextWindowTokens: 16_384 },
-	{ pattern: 'phi4', rate: r(0.1, 0.2, 0.025, 0.1), contextWindowTokens: 16_384 },
-	{ pattern: 'phi-3', rate: r(0.1, 0.2, 0.025, 0.1), contextWindowTokens: 128_000 },
-];
+	// ── Kimi / Moonshot ─────────────────────────────────────────────────────────────────
+	{
+		id: 'kimi-k3',
+		pattern: /(?:^|[-/.])kimi[-_.\s]?k3(?:[._-]1)?(?:[-_.\s]?pro)?(?=$|[-_.\s/:])/i,
+		rate: r(0.6, 2.4, 0.12, 0.6),
+		contextWindowTokens: 1_000_000,
+	},
+	{
+		id: 'kimi-k2-thinking',
+		pattern: /(?:^|[-/.])kimi[-_.\s]?k2(?:[._-]5)?[-_.\s]?thinking(?=$|[-_.\s/:])/i,
+		rate: r(0.6, 2.5, 0.15, 0.6),
+		contextWindowTokens: 256_000,
+	},
+	{
+		id: 'kimi-k2.5',
+		pattern: /(?:^|[-/.])kimi[-_.\s]?k2[._-]5(?=$|[-_.\s/:])/i,
+		rate: r(0.6, 2.5, 0.15, 0.6),
+		contextWindowTokens: 256_000,
+	},
+	{
+		id: 'kimi-k2',
+		pattern: /(?:^|[-/.])kimi[-_.\s]?k2(?=$|[-_.\s/:])/i,
+		rate: r(0.6, 2.5, 0.15, 0.6),
+		contextWindowTokens: 128_000,
+	},
+	{
+		id: 'moonshot-v1-128k',
+		pattern: /(?:^|[-/.])moonshot[-_.\s]?v1[-_.\s]?128k(?=$|[-_.\s/:])/i,
+		rate: r(0.84, 0.84, 0.21, 0.84),
+		contextWindowTokens: 128_000,
+	},
+	{
+		id: 'moonshot-v1-32k',
+		pattern: /(?:^|[-/.])moonshot[-_.\s]?v1[-_.\s]?32k(?=$|[-_.\s/:])/i,
+		rate: r(0.34, 0.34, 0.085, 0.34),
+		contextWindowTokens: 32_000,
+	},
+	{
+		id: 'moonshot-v1-8k',
+		pattern: /(?:^|[-/.])moonshot[-_.\s]?v1[-_.\s]?8k(?=$|[-_.\s/:])/i,
+		rate: r(0.17, 0.17, 0.0425, 0.17),
+		contextWindowTokens: 8_000,
+	},
+	{
+		id: 'moonshot-generic',
+		pattern: /(?:^|[-/.])moonshot(?:[-_.\s]?v1)?(?=$|[-_.\s/:])/i,
+		rate: r(0.6, 2.5, 0.15, 0.6),
+		contextWindowTokens: 128_000,
+	},
 
-const BUILTIN_MODEL_PRICING_SORTED: readonly IBuiltInPricingEntry[] = [...BUILTIN_MODEL_PRICING_RAW]
-	.sort((a, b) => b.pattern.length - a.pattern.length);
+	// ── MiniMax ─────────────────────────────────────────────────────────────────────────
+	{
+		id: 'minimax-m2.5',
+		pattern: /(?:^|[-/.])minimax[-_.\s]?m2[._-]5(?=$|[-_.\s/:])/i,
+		rate: r(0.3, 1.2, 0.03, 0.375),
+		contextWindowTokens: 200_000,
+	},
+	{
+		id: 'minimax-m2',
+		pattern: /(?:^|[-/.])minimax[-_.\s]?m2(?=$|[-_.\s/:])/i,
+		rate: r(0.3, 1.2, 0.03, 0.375),
+		contextWindowTokens: 200_000,
+	},
+	{
+		id: 'minimax-m1',
+		pattern: /(?:^|[-/.])minimax[-_.\s]?m1(?=$|[-_.\s/:])/i,
+		rate: r(0.4, 2.2, 0.04, 0.5),
+		contextWindowTokens: 1_000_000,
+	},
+	{
+		id: 'minimax-generic',
+		pattern: /(?:^|[-/.])minimax(?=$|[-_.\s/:])/i,
+		rate: r(0.3, 1.2, 0.03, 0.375),
+		contextWindowTokens: 200_000,
+	},
+
+	// ── xAI Grok ────────────────────────────────────────────────────────────────────────
+	{
+		id: 'grok-4.5-fast',
+		pattern: /(?:^|[-/.])grok[-_.\s]?4[._-]5[-_.\s]?fast(?=$|[-_.\s/:])/i,
+		rate: r(0.2, 0.6, 0.05, 0.2),
+		contextWindowTokens: 2_000_000,
+	},
+	{
+		id: 'grok-4.5',
+		pattern: /(?:^|[-/.])grok[-_.\s]?4[._-]5(?=$|[-_.\s/:])/i,
+		rate: r(2.5, 12.0, 0.5, 2.5),
+		contextWindowTokens: 1_000_000,
+	},
+	{
+		id: 'grok-code-fast',
+		pattern: /(?:^|[-/.])grok[-_.\s]?code(?:[-_.\s]?fast(?:[-_.\s]?1)?)?(?=$|[-_.\s/:])/i,
+		rate: r(0.2, 1.5, 0.02, 0.2),
+		contextWindowTokens: 256_000,
+	},
+	{
+		id: 'grok-4-fast',
+		pattern: /(?:^|[-/.])grok[-_.\s]?4[-_.\s]?fast(?=$|[-_.\s/:])/i,
+		rate: r(0.2, 0.5, 0.05, 0.2),
+		contextWindowTokens: 2_000_000,
+	},
+	{
+		id: 'grok-4',
+		pattern: /(?:^|[-/.])grok[-_.\s]?4(?=$|[-_.\s/:])/i,
+		rate: r(3.0, 15.0, 0.75, 3.0),
+		contextWindowTokens: 256_000,
+	},
+	{
+		id: 'grok-3-mini',
+		pattern: /(?:^|[-/.])grok[-_.\s]?3[-_.\s]?mini(?=$|[-_.\s/:])/i,
+		rate: r(0.3, 0.5, 0.075, 0.3),
+		contextWindowTokens: 128_000,
+	},
+	{
+		id: 'grok-3',
+		pattern: /(?:^|[-/.])grok[-_.\s]?3(?=$|[-_.\s/:])/i,
+		rate: r(3.0, 15.0, 0.75, 3.0),
+		contextWindowTokens: 128_000,
+	},
+	{
+		id: 'grok-generic',
+		pattern: /(?:^|[-/.])grok(?=$|[-_.\s/:])/i,
+		rate: r(3.0, 15.0, 0.75, 3.0),
+		contextWindowTokens: 128_000,
+	},
+
+	// ── Mistral ─────────────────────────────────────────────────────────────────────────
+	{
+		id: 'codestral',
+		pattern: /(?:^|[-/.])codestral(?=$|[-_.\s/:])/i,
+		rate: r(0.3, 0.9, 0.075, 0.3),
+		contextWindowTokens: 256_000,
+	},
+	{
+		id: 'devstral',
+		pattern: /(?:^|[-/.])devstral(?=$|[-_.\s/:])/i,
+		rate: r(0.4, 2.0, 0.1, 0.4),
+		contextWindowTokens: 128_000,
+	},
+	{
+		id: 'mistral-large',
+		pattern: /(?:^|[-/.])mistral[-_.\s]?large(?=$|[-_.\s/:])/i,
+		rate: r(2.0, 6.0, 0.5, 2.0),
+		contextWindowTokens: 128_000,
+	},
+	{
+		id: 'mistral-small',
+		pattern: /(?:^|[-/.])mistral[-_.\s]?small(?=$|[-_.\s/:])/i,
+		rate: r(0.1, 0.3, 0.025, 0.1),
+		contextWindowTokens: 128_000,
+	},
+	{
+		id: 'mixtral',
+		pattern: /(?:^|[-/.])mixtral(?=$|[-_.\s/:])/i,
+		rate: r(0.24, 0.24, 0.06, 0.24),
+		contextWindowTokens: 32_768,
+	},
+	{
+		id: 'mistral-7b',
+		pattern: /(?:^|[-/.])mistral[-_.\s]?7b(?=$|[-_.\s/:])/i,
+		rate: r(0.1, 0.1, 0.025, 0.1),
+		contextWindowTokens: 32_768,
+	},
+
+	// ── Meta Llama / Google Gemma / Microsoft Phi ───────────────────────────────────────
+	{
+		id: 'llama-4',
+		pattern: /(?:^|[-/.])llama[-_.\s]?4(?=$|[-_.\s/:])/i,
+		rate: r(0.2, 0.6, 0.05, 0.2),
+		contextWindowTokens: 1_000_000,
+	},
+	{
+		id: 'llama-3.3',
+		pattern: /(?:^|[-/.])llama[-_.\s]?3[._-]3(?:[-_.\s]?70b)?(?=$|[-_.\s/:])/i,
+		rate: r(0.2, 0.6, 0.05, 0.2),
+		contextWindowTokens: 128_000,
+	},
+	{
+		id: 'llama-3.2',
+		pattern: /(?:^|[-/.])llama[-_.\s]?3[._-]2(?=$|[-_.\s/:])/i,
+		rate: r(0.2, 0.6, 0.05, 0.2),
+		contextWindowTokens: 128_000,
+	},
+	{
+		id: 'llama-3.1',
+		pattern: /(?:^|[-/.])llama[-_.\s]?3[._-]1(?=$|[-_.\s/:])/i,
+		rate: r(0.2, 0.6, 0.05, 0.2),
+		contextWindowTokens: 128_000,
+	},
+	{
+		id: 'llama-3',
+		pattern: /(?:^|[-/.])llama[-_.\s]?3(?=$|[-_.\s/:])/i,
+		rate: r(0.2, 0.6, 0.05, 0.2),
+		contextWindowTokens: 8_192,
+	},
+	{
+		id: 'gemma-3',
+		pattern: /(?:^|[-/.])gemma[-_.\s]?3(?=$|[-_.\s/:])/i,
+		rate: r(0.1, 0.2, 0.025, 0.1),
+		contextWindowTokens: 128_000,
+	},
+	{
+		id: 'gemma-2',
+		pattern: /(?:^|[-/.])gemma[-_.\s]?2(?=$|[-_.\s/:])/i,
+		rate: r(0.1, 0.2, 0.025, 0.1),
+		contextWindowTokens: 8_192,
+	},
+	{
+		id: 'phi-4',
+		pattern: /(?:^|[-/.])phi[-_.\s]?4(?=$|[-_.\s/:])/i,
+		rate: r(0.1, 0.2, 0.025, 0.1),
+		contextWindowTokens: 16_384,
+	},
+	{
+		id: 'phi-3',
+		pattern: /(?:^|[-/.])phi[-_.\s]?3(?=$|[-_.\s/:])/i,
+		rate: r(0.1, 0.2, 0.025, 0.1),
+		contextWindowTokens: 128_000,
+	},
+]);
 
 const LOCAL_ZERO_COST_PREFIXES = [
 	'ollama/',
@@ -382,7 +1134,9 @@ const LOCAL_ZERO_COST_PREFIXES = [
 	'mlx/',
 	'mlx-community/',
 	'localhost/',
+	'localhost:',
 	'127.0.0.1/',
+	'127.0.0.1:',
 	'self-hosted/',
 	'selfhosted/',
 	'sglang/',
@@ -396,6 +1150,8 @@ const LOCAL_ZERO_COST_SUFFIXES = [
 	'[local]',
 ];
 
+const GATEWAY_PREFIX_RE = /^(?:(?:accounts\/fireworks\/models|publishers\/(?:google|anthropic)\/models|models|openrouter|volcengine|siliconflow|bailian|bedrock|vertex(?:_ai|-ai)?|anthropic|openai|google|deepseek|x-ai|xai|moonshot|zhipu(?:ai)?|minimax|qwen|alibaba|aliyun|dashscope|azure|together|fireworks|groq|perplexity|mistralai|meta-llama|nvidia|cloudflare|github|proxy|gateway)\/|(?:us|eu|apac)\.anthropic\.|anthropic\.)/i;
+
 /**
  * Unwraps raw model strings (including DSH JSON tuple IDs like `["deepseek-official","deepseek-r1"]`)
  * into normalized lowercase candidate keys for pricing lookup.
@@ -403,10 +1159,13 @@ const LOCAL_ZERO_COST_SUFFIXES = [
 export function normalizePricingModelCandidates(model: string | undefined): {
 	readonly raw: string;
 	readonly stripped: string;
+	readonly canonical: string;
+	readonly inlineThinking: boolean;
 } {
 	let trimmed = (model ?? '').trim();
-	if (!trimmed || trimmed.toLowerCase() === 'default') {
-		return { raw: '', stripped: '' };
+	const lowTrimmed = trimmed.toLowerCase();
+	if (!trimmed || lowTrimmed === 'default' || lowTrimmed === 'auto') {
+		return { raw: '', stripped: '', canonical: '', inlineThinking: false };
 	}
 	// Handle DSH tuple format `["provider", "model"]`
 	if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
@@ -425,9 +1184,47 @@ export function normalizePricingModelCandidates(model: string | undefined): {
 		}
 	}
 	const raw = trimmed.toLowerCase();
-	const lastSlash = raw.lastIndexOf('/');
-	const stripped = lastSlash >= 0 ? raw.slice(lastSlash + 1) : raw;
-	return { raw, stripped };
+
+	// Strip stacked gateway/provider prefixes (e.g. `openrouter/deepseek/deepseek-r1`, `us.anthropic.claude-sonnet-4-5`)
+	let unprefixed = raw;
+	for (let i = 0; i < 4; i++) {
+		const next = unprefixed.replace(GATEWAY_PREFIX_RE, '');
+		if (next === unprefixed) {
+			break;
+		}
+		unprefixed = next;
+	}
+
+	const lastSlash = unprefixed.lastIndexOf('/');
+	const stripped = lastSlash >= 0 ? unprefixed.slice(lastSlash + 1) : unprefixed;
+
+	const inlineThinking = /(?:^|[:_./\s(\[-])(?:thinking|think|reasoner|reasoning)(?:$|[:_./\s)\]-])/i.test(stripped);
+
+	// Canonical form: normalize whitespace/underscores to hyphens, strip context tags, date stamps, version tags, and trailing effort/thinking tags
+	let canonical = stripped
+		.replace(/[\s_]+/g, '-')
+		.replace(/\[[0-9.]+[km]\]/gi, '')
+		.replace(/:(?:thinking|high|xhigh|medium|low|none|latest|beta|free|local)$/i, '')
+		.replace(/-v\d+(?::\d+)?$/i, '')
+		.replace(/@\d{6,8}$/i, '')
+		.replace(/-20\d{2}-?\d{2}(?:-?\d{2})?(?=$|[-:])/g, '')
+		.replace(/-(?:24|25|26|27)\d{4}(?=$|[-:])/g, '')
+		.replace(/-(?:thinking|high|xhigh|medium|low|none)$/i, '')
+		.replace(/-(?:preview|exp)(?:-\d{2,4}(?:-\d{2})?)?$/i, '')
+		.replace(/-instruct$/i, '')
+		.replace(/-+/g, '-')
+		.replace(/^-+|-+$/g, '');
+
+	// Strip standalone context-size suffixes except for models where it identifies the pricing tier (gpt-4-32k, moonshot-v1-*)
+	if (!/^gpt-4-32k$/i.test(canonical) && !/^moonshot-v1-/i.test(canonical)) {
+		canonical = canonical
+			.replace(/-(?:4|8|16|24|32|48|64|96|128|160|200|256|300|400|512)k$/i, '')
+			.replace(/-(?:1|2)m$/i, '')
+			.replace(/-+/g, '-')
+			.replace(/^-+|-+$/g, '');
+	}
+
+	return { raw, stripped, canonical, inlineThinking };
 }
 
 /**
@@ -469,53 +1266,101 @@ function wildcardMatches(pattern: string, text: string): boolean {
 	}
 }
 
+function parseOverrideRegex(key: string): RegExp | undefined {
+	const trimmed = key.trim();
+	const m = /^\/(.+)\/([gimsuy]*)$/.exec(trimmed);
+	if (!m) {
+		return undefined;
+	}
+	// Strip stateful `g`/`y` flags so repeated `.test()` calls are deterministic
+	const safeFlags = m[2].replace(/[gy]/g, '');
+	try {
+		return new RegExp(m[1], safeFlags);
+	} catch {
+		return undefined;
+	}
+}
+
 function finiteNonNegative(value: unknown): number | undefined {
 	return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
 }
 
-const EXACT_MODEL_ALIASES: Readonly<Record<string, string>> = Object.freeze({
-	'opus': 'claude-opus-4-6',
-	'sonnet': 'claude-sonnet-4-6',
-	'haiku': 'claude-haiku-4-5',
-});
-
-function catalogPatternMatchesCandidate(candidate: string, pattern: string): boolean {
-	if (candidate === pattern) {
+function isHighReasoningEffort(reasoningEffort: string | undefined, inlineThinking: boolean): boolean {
+	if (inlineThinking) {
 		return true;
 	}
-	if (pattern.length <= 3) {
-		// Short identifiers like `o1`, `o3` must match on token boundaries on both sides (avoids `foo1-bar` or `studio3`).
-		const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&');
-		return new RegExp(`(?:^|[/:_.-])${escaped}(?:$|[/:_.-])`, 'i').test(candidate);
-	}
-	if (pattern.length <= 5) {
-		// Family prefixes like `glm`, `qwen`, `grok`, `gpt-4`, `phi-3` require a leading token boundary
-		// while permitting trailing version suffixes (e.g. `glm4`, `qwen2.5`, `grok3`).
-		const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&');
-		return new RegExp(`(?:^|[/:_.-])${escaped}`, 'i').test(candidate);
-	}
-	return candidate.includes(pattern);
+	const norm = (reasoningEffort ?? '').trim().toLowerCase();
+	return norm === 'high'
+		|| norm === 'xhigh'
+		|| norm === 'max'
+		|| norm === 'thinking'
+		|| norm === 'deep'
+		|| norm === 'reason'
+		|| norm === 'reasoning'
+		|| norm === 'enabled';
 }
 
-function matchBuiltInCatalog(model: string | undefined): IBuiltInPricingEntry | undefined {
-	const { raw, stripped } = normalizePricingModelCandidates(model);
+function isDisabledReasoningEffort(reasoningEffort: string | undefined): boolean {
+	const norm = (reasoningEffort ?? '').trim().toLowerCase();
+	return norm === 'none' || norm === 'off' || norm === 'disabled' || norm === 'minimal';
+}
+
+function matchBuiltInRegexRule(model: string | undefined): {
+	readonly rule: IModelPricingRegexRule;
+	readonly inlineThinking: boolean;
+} | undefined {
+	const { raw, stripped, canonical, inlineThinking } = normalizePricingModelCandidates(model);
 	if (!raw) {
 		return undefined;
 	}
-	const normalizedStripped = stripped
-		.replace(/\[1m\]/g, '')
-		.replace(/:thinking$/g, '')
-		.trim();
-	const aliased = EXACT_MODEL_ALIASES[normalizedStripped] ?? EXACT_MODEL_ALIASES[stripped];
-	const candidates = [aliased ?? '', normalizedStripped, stripped, raw].filter(Boolean);
-	for (const entry of BUILTIN_MODEL_PRICING_SORTED) {
+	const candidates = Array.from(new Set([canonical, stripped, raw].filter(Boolean)));
+	for (const rule of ADE_MODEL_PRICING_REGEX_RULES) {
 		for (const candidate of candidates) {
-			if (catalogPatternMatchesCandidate(candidate, entry.pattern)) {
-				return entry;
+			if (rule.pattern.test(candidate)) {
+				return { rule, inlineThinking };
 			}
 		}
 	}
 	return undefined;
+}
+
+function selectEffectiveRuleRate(
+	rule: IModelPricingRegexRule,
+	reasoningEffort: string | undefined,
+	inlineThinking: boolean,
+	promptTokens?: number,
+): { readonly rate: IModelTokenPricingRate; readonly appliedLongContextTier: boolean; readonly ruleId: string } {
+	if (
+		rule.longContextRate
+		&& typeof rule.longContextThresholdTokens === 'number'
+		&& typeof promptTokens === 'number'
+		&& promptTokens > rule.longContextThresholdTokens
+	) {
+		return {
+			rate: rule.longContextRate,
+			appliedLongContextTier: true,
+			ruleId: `${rule.id}:long-context`,
+		};
+	}
+	if (rule.reasoningRate && isHighReasoningEffort(reasoningEffort, inlineThinking)) {
+		return {
+			rate: rule.reasoningRate,
+			appliedLongContextTier: false,
+			ruleId: `${rule.id}:reasoning`,
+		};
+	}
+	if (rule.nonReasoningRate && isDisabledReasoningEffort(reasoningEffort)) {
+		return {
+			rate: rule.nonReasoningRate,
+			appliedLongContextTier: false,
+			ruleId: `${rule.id}:non-reasoning`,
+		};
+	}
+	return {
+		rate: rule.rate,
+		appliedLongContextTier: false,
+		ruleId: rule.id,
+	};
 }
 
 function matchUserOverride(
@@ -526,42 +1371,57 @@ function matchUserOverride(
 	if (!overrides || typeof overrides !== 'object') {
 		return undefined;
 	}
-	const { raw, stripped } = normalizePricingModelCandidates(model);
-	const normalizedStripped = stripped
-		.replace(/\[1m\]/g, '')
-		.replace(/:thinking$/g, '')
-		.trim();
+	const trimmedOriginal = (model ?? '').trim();
+	const { raw, stripped, canonical } = normalizePricingModelCandidates(model);
 	const fallbackModel = !raw && engineId ? ADE_ENGINE_DEFAULT_PRICING_MODELS[engineId.trim().toLowerCase()] : undefined;
-	const candidates = Array.from(new Set([raw, stripped, normalizedStripped, fallbackModel?.toLowerCase() ?? ''].filter(Boolean)));
+	const candidates = Array.from(new Set([raw, stripped, canonical, fallbackModel?.toLowerCase() ?? ''].filter(Boolean)));
+	const regexCandidates = Array.from(new Set([trimmedOriginal, raw, stripped, canonical, fallbackModel ?? ''].filter(Boolean)));
 	if (candidates.length === 0) {
 		return undefined;
 	}
 
-	const entries: Array<{ readonly key: string; readonly normalized: string; readonly entry: IModelPricingOverrideEntry }> = [];
+	const entries: Array<{
+		readonly key: string;
+		readonly normalized: string;
+		readonly regex?: RegExp;
+		readonly entry: IModelPricingOverrideEntry;
+	}> = [];
 	for (const [key, entry] of Object.entries(overrides)) {
 		if (!entry || typeof entry !== 'object') {
 			continue;
 		}
 		const normalized = key.trim().toLowerCase();
 		if (normalized) {
-			entries.push({ key, normalized, entry });
+			entries.push({ key, normalized, regex: parseOverrideRegex(key), entry });
 		}
 	}
 	if (entries.length === 0) {
 		return undefined;
 	}
 
-	// 1. Exact matches first (raw model ID beats stripped ID)
+	// 1. Exact matches first (raw model ID beats stripped/canonical ID)
 	for (const candidate of candidates) {
-		const exact = entries.find(e => !e.normalized.includes('*') && e.normalized === candidate);
+		const exact = entries.find(e => !e.regex && !e.normalized.includes('*') && e.normalized === candidate);
 		if (exact) {
 			return { pattern: exact.key, entry: exact.entry };
 		}
 	}
 
-	// 2. Wildcard / glob matches sorted by literal specificity descending
+	// 2. Custom `/regex/flags` overrides
+	for (const item of entries) {
+		if (!item.regex) {
+			continue;
+		}
+		for (const candidate of regexCandidates) {
+			if (item.regex.test(candidate)) {
+				return { pattern: item.key, entry: item.entry };
+			}
+		}
+	}
+
+	// 3. Wildcard / glob matches sorted by literal specificity descending
 	const wildcardEntries = entries
-		.filter(e => e.normalized.includes('*'))
+		.filter(e => !e.regex && e.normalized.includes('*'))
 		.sort((a, b) => b.normalized.replace(/\*/g, '').length - a.normalized.replace(/\*/g, '').length);
 	for (const item of wildcardEntries) {
 		for (const candidate of candidates) {
@@ -575,17 +1435,20 @@ function matchUserOverride(
 }
 
 /**
- * Resolves effective per-million-token pricing for a given `(model, engineId, overrides)`:
- * 1. User settings overrides (`aexus.ade.finOps.modelPricingOverrides`) — exact or glob, including `local: true`.
- * 2. Built-in local / self-hosted zero-cost detection (`ollama/*`, `local/*`, `vllm/*`, `:local`, `:free`, etc.).
- * 3. Built-in multi-vendor model pricing catalog.
- * 4. Engine default model pricing fallback (when a CLI doesn't report its active model).
- * 5. Conservative generic cloud fallback rate so paid engines never stay blind at $0.00.
+ * Resolves effective per-million-token pricing for a given `(model, engineId, overrides, reasoningEffort, promptTokens)`:
+ * 1. User settings overrides (`aexus.ade.finOps.modelPricingOverrides`) — exact, `/regex/flags`, or glob, including `local: true`.
+ * 2. Built-in local / self-hosted / `:free` zero-cost detection (`ollama/*`, `lmstudio/*`, `vllm/*`, `localhost:*`, `*:free`, etc.).
+ * 3. Built-in declarative Regex Rule Table (`ADE_MODEL_PRICING_REGEX_RULES`) with reasoning-effort & `>200k` long-context tiers.
+ * 4. **Unrecognized Model Honesty**: When a non-empty `model` string does NOT match any override, local-free pattern, or built-in rule,
+ *    returns `recognized: false, source: 'unrecognized', rate: 0, unrecognizedModel: rawModel` instead of fabricating a fake price!
+ * 5. Engine default model pricing fallback (ONLY when `model` is omitted / empty / `'default'`).
  */
 export function resolveModelTokenPricingRate(
 	model?: string,
 	engineId?: string,
 	overrides?: AdeModelPricingOverrides,
+	reasoningEffort?: string,
+	promptTokens?: number,
 ): IResolvedModelPricing {
 	const userMatch = matchUserOverride(model, engineId, overrides);
 	if (userMatch) {
@@ -608,8 +1471,10 @@ export function resolveModelTokenPricingRate(
 			return {
 				rate: ZERO_LOCAL_RATE,
 				isLocalFree: true,
+				recognized: true,
 				source: 'override_local',
 				matchedPattern: userMatch.pattern,
+				matchRuleId: userMatch.pattern,
 			};
 		}
 		if (!hasExplicitRate && entry.local !== false && isBuiltInLocalZeroCostModel(model)) {
@@ -618,11 +1483,16 @@ export function resolveModelTokenPricingRate(
 			return {
 				rate: ZERO_LOCAL_RATE,
 				isLocalFree: true,
+				recognized: true,
 				source: 'local_free',
 				matchedPattern: model?.trim() || userMatch.pattern,
+				matchRuleId: 'local-free',
 			};
 		}
-		const baseCatalog = matchBuiltInCatalog(model)?.rate ?? DEFAULT_FALLBACK_CLOUD_RATE;
+		const builtinMatch = matchBuiltInRegexRule(model);
+		const baseCatalog = builtinMatch
+			? selectEffectiveRuleRate(builtinMatch.rule, reasoningEffort, builtinMatch.inlineThinking, promptTokens).rate
+			: DEFAULT_FALLBACK_CLOUD_RATE;
 		const inputPerMillion = inRate ?? baseCatalog.inputPerMillion;
 		const outputPerMillion = outRate ?? baseCatalog.outputPerMillion;
 		const cacheReadPerMillion = crRate ?? (inRate !== undefined ? Math.round(inRate * 0.1 * 10_000) / 10_000 : baseCatalog.cacheReadPerMillion);
@@ -630,8 +1500,10 @@ export function resolveModelTokenPricingRate(
 		return {
 			rate: { inputPerMillion, outputPerMillion, cacheReadPerMillion, cacheWritePerMillion },
 			isLocalFree: false,
+			recognized: true,
 			source: 'override',
 			matchedPattern: userMatch.pattern,
+			matchRuleId: userMatch.pattern,
 		};
 	}
 
@@ -639,31 +1511,65 @@ export function resolveModelTokenPricingRate(
 		return {
 			rate: ZERO_LOCAL_RATE,
 			isLocalFree: true,
+			recognized: true,
 			source: 'local_free',
 			matchedPattern: model?.trim(),
+			matchRuleId: 'local-free',
 		};
 	}
 
-	const catalogMatch = matchBuiltInCatalog(model);
+	const catalogMatch = matchBuiltInRegexRule(model);
 	if (catalogMatch) {
+		const effective = selectEffectiveRuleRate(
+			catalogMatch.rule,
+			reasoningEffort,
+			catalogMatch.inlineThinking,
+			promptTokens,
+		);
 		return {
-			rate: catalogMatch.rate,
+			rate: effective.rate,
 			isLocalFree: false,
+			recognized: true,
 			source: 'catalog',
-			matchedPattern: catalogMatch.pattern,
+			matchedPattern: catalogMatch.rule.id,
+			matchRuleId: effective.ruleId,
+			appliedLongContextTier: effective.appliedLongContextTier || undefined,
 		};
 	}
 
+	// CRITICAL — Unrecognized Model Honesty: never fabricate a fake fallback price for an explicit unknown model ID!
+	const trimmedModel = (model ?? '').trim();
+	const { raw } = normalizePricingModelCandidates(model);
+	if (raw) {
+		return {
+			rate: ZERO_UNRECOGNIZED_RATE,
+			isLocalFree: false,
+			recognized: false,
+			source: 'unrecognized',
+			unrecognizedModel: trimmedModel,
+		};
+	}
+
+	// Only when no explicit model ID was provided, use the engine's representative default model
 	const normalizedEngine = engineId?.trim().toLowerCase();
 	if (normalizedEngine && ADE_ENGINE_DEFAULT_PRICING_MODELS[normalizedEngine]) {
 		const engineDefaultModel = ADE_ENGINE_DEFAULT_PRICING_MODELS[normalizedEngine];
-		const engineCatalogMatch = matchBuiltInCatalog(engineDefaultModel);
+		const engineCatalogMatch = matchBuiltInRegexRule(engineDefaultModel);
 		if (engineCatalogMatch) {
+			const effective = selectEffectiveRuleRate(
+				engineCatalogMatch.rule,
+				reasoningEffort,
+				engineCatalogMatch.inlineThinking,
+				promptTokens,
+			);
 			return {
-				rate: engineCatalogMatch.rate,
+				rate: effective.rate,
 				isLocalFree: false,
+				recognized: true,
 				source: 'engine_default',
-				matchedPattern: engineCatalogMatch.pattern,
+				matchedPattern: engineCatalogMatch.rule.id,
+				matchRuleId: effective.ruleId,
+				appliedLongContextTier: effective.appliedLongContextTier || undefined,
 			};
 		}
 	}
@@ -671,6 +1577,7 @@ export function resolveModelTokenPricingRate(
 	return {
 		rate: DEFAULT_FALLBACK_CLOUD_RATE,
 		isLocalFree: false,
+		recognized: false,
 		source: 'fallback',
 	};
 }
@@ -731,9 +1638,10 @@ export function normalizeNonCachedInputTokens(params: {
 }
 
 /**
- * Computes estimated USD cost for a token usage delta / turn using the unified pricing catalog
- * and optional user overrides. Automatically avoids double-billing cached input tokens when a
- * provider reports OpenAI-style inclusive `inputTokens` (where `inputTokens` already includes `cacheReadTokens`).
+ * Computes estimated USD cost for a token usage delta / turn using the unified regex pricing engine,
+ * reasoning-effort tier selection, `>200k` long-context tier detection, and optional user overrides.
+ * Automatically avoids double-billing cached input tokens when a provider reports OpenAI-style inclusive `inputTokens`.
+ * For unrecognized explicit models, returns `recognized: false, source: 'unrecognized', costUsd: 0`.
  */
 export function estimateTokenCostUsd(params: ITokenCostEstimateInput): ITokenCostEstimateResult {
 	const inputTokens = Math.max(0, Number.isFinite(params.inputTokens) ? params.inputTokens : 0);
@@ -741,15 +1649,6 @@ export function estimateTokenCostUsd(params: ITokenCostEstimateInput): ITokenCos
 	const cacheReadTokens = Math.max(0, Number.isFinite(params.cacheReadTokens ?? 0) ? (params.cacheReadTokens ?? 0) : 0);
 	const cacheWriteTokens = Math.max(0, Number.isFinite(params.cacheWriteTokens ?? 0) ? (params.cacheWriteTokens ?? 0) : 0);
 	const totalTokens = Math.max(0, Number.isFinite(params.totalTokens ?? 0) ? (params.totalTokens ?? 0) : 0);
-
-	const resolved = resolveModelTokenPricingRate(params.model, params.engineId, params.overrides);
-	if (resolved.isLocalFree) {
-		return {
-			...resolved,
-			costUsd: 0,
-			estimated: false,
-		};
-	}
 
 	const normalized = normalizeNonCachedInputTokens({
 		inputTokens,
@@ -761,6 +1660,22 @@ export function estimateTokenCostUsd(params: ITokenCostEstimateInput): ITokenCos
 		engineId: params.engineId,
 	});
 	const billableNonCachedInput = normalized.inputTokens;
+	const promptTokens = billableNonCachedInput + cacheReadTokens + cacheWriteTokens;
+
+	const resolved = resolveModelTokenPricingRate(
+		params.model,
+		params.engineId,
+		params.overrides,
+		params.reasoningEffort,
+		promptTokens,
+	);
+	if (resolved.isLocalFree || !resolved.recognized) {
+		return {
+			...resolved,
+			costUsd: 0,
+			estimated: false,
+		};
+	}
 
 	const rawCost = (
 		billableNonCachedInput * resolved.rate.inputPerMillion
@@ -817,7 +1732,7 @@ export function parseExplicitModelContextWindowTag(model: string | undefined): n
  * Resolves the real context window capacity (in tokens) for a model across all vendors & engines:
  * 1. User settings override (`aexus.ade.finOps.modelPricingOverrides.<pattern>.contextWindowTokens`).
  * 2. Explicit size tag embedded in model ID (`[1m]`, `-64k`, `-128k`, `-32k`, etc.).
- * 3. Unified multi-vendor model catalog (works for both cloud models and local mirrors like `ollama/deepseek-r1`).
+ * 3. Unified multi-vendor regex model catalog (works for both cloud models and local mirrors like `ollama/deepseek-r1`).
  * 4. Conservative local/self-hosted fallback (`32,768`) when model is local and family is unknown.
  * 5. Engine representative default model catalog lookup (e.g. `dsh` -> 64k, `codex` -> 400k, `antigravity` -> 1M).
  * 6. Realistic cloud fallback (`128,000`) for unrecognized named cloud models, or `200,000` when both model and engine are omitted.
@@ -837,9 +1752,9 @@ export function resolveModelContextWindowTokens(
 		return explicitTag;
 	}
 
-	const catalogMatch = matchBuiltInCatalog(model);
+	const catalogMatch = matchBuiltInRegexRule(model);
 	if (catalogMatch) {
-		return catalogMatch.contextWindowTokens;
+		return catalogMatch.rule.contextWindowTokens;
 	}
 
 	if (isBuiltInLocalZeroCostModel(model)) {
@@ -849,9 +1764,9 @@ export function resolveModelContextWindowTokens(
 	const { raw } = normalizePricingModelCandidates(model);
 	const normalizedEngine = engineId?.trim().toLowerCase();
 	if (!raw && normalizedEngine && ADE_ENGINE_DEFAULT_PRICING_MODELS[normalizedEngine]) {
-		const engineCatalogMatch = matchBuiltInCatalog(ADE_ENGINE_DEFAULT_PRICING_MODELS[normalizedEngine]);
+		const engineCatalogMatch = matchBuiltInRegexRule(ADE_ENGINE_DEFAULT_PRICING_MODELS[normalizedEngine]);
 		if (engineCatalogMatch) {
-			return engineCatalogMatch.contextWindowTokens;
+			return engineCatalogMatch.rule.contextWindowTokens;
 		}
 	}
 	if (raw) {
@@ -870,4 +1785,26 @@ export function formatFinOpsUsd(costUsd: number, options?: { readonly estimated?
 		return `${prefix}${safe.toFixed(3)}`;
 	}
 	return `${prefix}${safe.toFixed(2)}`;
+}
+
+/**
+ * Formats a FinOps estimate result into a user-facing cost label:
+ * - `'无法识别该模型'` (or `'Unrecognized model'` when `locale === 'en'`) when `!est.recognized`
+ * - `'Free'` when `est.isLocalFree`
+ * - `formatFinOpsUsd(est.costUsd, ...)` otherwise.
+ */
+export function formatFinOpsCostOrUnrecognized(
+	est: ITokenCostEstimateResult,
+	options?: { readonly compact?: boolean; readonly locale?: 'zh' | 'en'; readonly estimated?: boolean },
+): string {
+	if (!est.recognized) {
+		return options?.locale === 'en' ? 'Unrecognized model' : '无法识别该模型';
+	}
+	if (est.isLocalFree) {
+		return 'Free';
+	}
+	return formatFinOpsUsd(est.costUsd, {
+		compact: options?.compact,
+		estimated: options?.estimated,
+	});
 }

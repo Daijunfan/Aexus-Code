@@ -8,6 +8,7 @@ import { createReadStream } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import * as readline from 'node:readline';
+import * as zlib from 'node:zlib';
 import { randomUUID } from 'node:crypto';
 import * as vscode from 'vscode';
 import {
@@ -20,6 +21,7 @@ import {
 	joinRemotePath,
 	posixQuote,
 	psSingleQuote,
+	readRemoteFileCached,
 	readRemoteTextFile,
 	readRemoteTextFilesBatch,
 	resolveRemoteRealpath,
@@ -32,6 +34,8 @@ import { LineByteAccumulator } from './lineByteAccumulator';
 import { isPathWithinOrEqual } from './agentEnvIsolation';
 import { capture, emitThinkingProgress, EngineAttachment, EngineRuntime, EngineRuntimeCapabilities, EngineSendOptions, EngineThinkingLevel, EngineTurnTokenUsage, HistoryEntry, identityFromSendOptions, isAutonomousModeEnabled, NativeSession, prepareAgentChildEnv, prepareRemoteAgentChildEnv, raceWithCancellation, REMOTE_REATTACH_BACKOFFS_MS, spawnEngine, stopEngine, stopEngineWithFallback, waitForBackoffOrResume } from './runtime';
 import { createMultiStepTurnUsageAccumulator, normalizeProviderTokenUsage } from './usageTracker';
+
+const claudeRemoteHistoryCache = new Map<string, { readonly sig: string; readonly file: string; readonly entries: HistoryEntry[] }>();
 
 interface ContentPart { type: string; text?: string; source?: { type: 'base64'; media_type: string; data: string } }
 interface ContentBlock { type: string; text?: string; thinking?: string; id?: string; name?: string; input?: unknown; tool_use_id?: string; is_error?: boolean; content?: unknown }
@@ -556,7 +560,7 @@ export class ClaudeRuntime implements EngineRuntime {
 			`                if t_ct or t_an:`,
 			`                    if t_ct: custom_title = t_ct`,
 			`                    if t_an: agent_name = t_an`,
-			`                elif tail_start > head_end:`,
+			`                elif tail_start > head_end and fsize <= 2097152:`,
 			`                    f.seek(head_end)`,
 			`                    pos = head_end; rem = b""`,
 			`                    while pos < tail_start:`,
@@ -826,17 +830,25 @@ export class ClaudeRuntime implements EngineRuntime {
 		if (this.remoteTarget) {
 			const safeId = session.id.replace(/[^A-Za-z0-9._-]/g, '');
 			if (this.remoteTarget.os !== 'windows') {
+				const cacheKey = `${this.remoteTarget.authority}|${session.file || safeId}`;
+				const cached = claudeRemoteHistoryCache.get(cacheKey);
+				const prevSig = cached?.sig ?? '';
 				const pyHistory = [
-					`import glob, json, os, sys`,
+					`import glob, gzip, json, os, sys`,
 					`explicit = sys.argv[1]`,
 					`sid = sys.argv[2]`,
+					`prev_sig = sys.argv[3] if len(sys.argv) > 3 else ""`,
 					`target = explicit if (explicit and os.path.isfile(explicit)) else None`,
 					`if not target and sid:`,
 					`    cfg = os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"), "projects")`,
 					`    hits = glob.glob(os.path.join(cfg, "*", sid + ".jsonl"))`,
 					`    if hits: target = hits[0]`,
 					`if not target: sys.exit(2)`,
-					`print("__AEX_PATH__:" + target)`,
+					`st = os.stat(target)`,
+					`sig = f"{getattr(st, 'st_mtime_ns', int(st.st_mtime * 1e9))}:{st.st_size}"`,
+					`if prev_sig and sig == prev_sig:`,
+					`    sys.stdout.buffer.write(b"__AEX_UNCHANGED__\\n")`,
+					`    sys.exit(0)`,
 					`entries = []`,
 					`with open(target, "rb") as f:`,
 					`    for raw in f:`,
@@ -855,18 +867,43 @@ export class ClaudeRuntime implements EngineRuntime {
 					`            text = "\\n".join(p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text" and isinstance(p.get("text"), str))`,
 					`        if text:`,
 					`            entries.append({"id": ev.get("uuid"), "role": role, "text": text, "isSystemInitiated": bool(ev.get("isMeta"))})`,
-					`for item in entries[-400:]:`,
-					`    print("__AEX_HIST__\\t" + json.dumps(item, ensure_ascii=False))`,
+					`lines = ["__AEX_PATH__:" + target] + ["__AEX_HIST__\\t" + json.dumps(item, ensure_ascii=False) for item in entries[-400:]]`,
+					`payload = ("\\n".join(lines) + "\\n").encode("utf-8")`,
+					`if len(payload) >= 4096:`,
+					`    sys.stdout.buffer.write(f"__AEX_STAT__:{sig}:gz\\n".encode("utf-8"))`,
+					`    sys.stdout.buffer.write(gzip.compress(payload, compresslevel=5))`,
+					`else:`,
+					`    sys.stdout.buffer.write(f"__AEX_STAT__:{sig}:raw\\n".encode("utf-8"))`,
+					`    sys.stdout.buffer.write(payload)`,
 				].join('\n');
 				const pyRes = await execRemoteShell(
 					this.remoteTarget,
-					`if command -v python3 >/dev/null 2>&1; then python3 -c ${posixQuote(pyHistory)} ${posixQuote(session.file ?? '')} ${posixQuote(safeId)}; else exit 127; fi`,
+					`if command -v python3 >/dev/null 2>&1; then python3 -c ${posixQuote(pyHistory)} ${posixQuote(session.file ?? '')} ${posixQuote(safeId)} ${posixQuote(prevSig)}; else exit 127; fi`,
 					'',
 					{ timeoutMs: 25_000, token },
 				).catch(() => undefined);
 				if (pyRes && pyRes.code === 0) {
+					const rawBuf = pyRes.stdout;
+					const nlIdx = rawBuf.indexOf(0x0a);
+					const header = (nlIdx >= 0 ? rawBuf.subarray(0, nlIdx) : rawBuf).toString('utf8').trim();
+					if (header === '__AEX_UNCHANGED__' && cached) {
+						session.file = cached.file || session.file;
+						return cached.entries.map(e => ({ ...e }));
+					}
+					let textOut: string;
+					let nextSig = '';
+					if (header.startsWith('__AEX_STAT__:')) {
+						const rest = header.slice('__AEX_STAT__:'.length);
+						const lastColon = rest.lastIndexOf(':');
+						const mode = lastColon > 0 ? rest.slice(lastColon + 1) : 'raw';
+						nextSig = lastColon > 0 ? rest.slice(0, lastColon) : '';
+						const bodyBuf = nlIdx >= 0 ? rawBuf.subarray(nlIdx + 1) : Buffer.alloc(0);
+						textOut = mode === 'gz' ? zlib.gunzipSync(bodyBuf).toString('utf8') : bodyBuf.toString('utf8');
+					} else {
+						textOut = rawBuf.toString('utf8');
+					}
 					const out: HistoryEntry[] = [];
-					for (const line of pyRes.stdout.toString('utf8').split(/\r?\n/)) {
+					for (const line of textOut.split(/\r?\n/)) {
 						if (line.startsWith('__AEX_PATH__:')) {
 							session.file = line.slice('__AEX_PATH__:'.length).trim() || session.file;
 						} else if (line.startsWith('__AEX_HIST__\t')) {
@@ -878,6 +915,15 @@ export class ClaudeRuntime implements EngineRuntime {
 							} catch { /* ignore */ }
 						}
 					}
+					if (nextSig) {
+						if (claudeRemoteHistoryCache.size >= 64) {
+							const oldest = claudeRemoteHistoryCache.keys().next().value;
+							if (oldest !== undefined) {
+								claudeRemoteHistoryCache.delete(oldest);
+							}
+						}
+						claudeRemoteHistoryCache.set(cacheKey, { sig: nextSig, file: session.file ?? '', entries: out });
+					}
 					return out;
 				}
 				if (pyRes && pyRes.code === 2) {
@@ -885,7 +931,7 @@ export class ClaudeRuntime implements EngineRuntime {
 				}
 			}
 			if (session.file) {
-				const raw = await readRemoteTextFile(this.remoteTarget, session.file, { bypassCache: true, timeoutMs: 20_000, token });
+				const raw = await readRemoteFileCached(this.remoteTarget, session.file, { timeoutMs: 20_000, token });
 				if (raw !== undefined) {
 					return this.parseTranscriptLines(raw.split(/\r?\n/));
 				}
@@ -922,12 +968,20 @@ export class ClaudeRuntime implements EngineRuntime {
 		return history;
 	}
 
-	private mapClaudeThinkingTokens(thinking?: EngineThinkingLevel): string | undefined {
-		return mapClaudeThinkingTokensHelper(thinking);
+	private mapClaudeThinkingTokens(
+		thinking?: EngineThinkingLevel,
+		model?: string,
+		thinkingLevelsByModel?: Readonly<Record<string, readonly string[]>>,
+	): string | undefined {
+		return mapClaudeThinkingTokensHelper(thinking, model, thinkingLevelsByModel);
 	}
 
-	private mapClaudeEffortArg(thinking?: EngineThinkingLevel): string | undefined {
-		return mapClaudeEffortArgHelper(thinking);
+	private mapClaudeEffortArg(
+		thinking?: EngineThinkingLevel,
+		model?: string,
+		thinkingLevelsByModel?: Readonly<Record<string, readonly string[]>>,
+	): string | undefined {
+		return mapClaudeEffortArgHelper(thinking, model, thinkingLevelsByModel);
 	}
 
 	private async resolvePermissionMode(options?: EngineSendOptions): Promise<string | undefined> {
@@ -1015,6 +1069,7 @@ export class ClaudeRuntime implements EngineRuntime {
 		readonly defaultModel?: string;
 		readonly replaceBuiltInOptions: boolean;
 		readonly models: readonly { readonly id: string; readonly label: string; readonly description?: string }[];
+		readonly thinkingLevelsByModel: Readonly<Record<string, readonly string[]>>;
 	}> {
 		try {
 			const texts: string[] = [];
@@ -1080,6 +1135,7 @@ export class ClaudeRuntime implements EngineRuntime {
 			let replaceBuiltInOptions = false;
 			const out: { id: string; label: string; description?: string }[] = [];
 			const byId = new Map<string, { id: string; label: string; description?: string }>();
+			const thinkingLevelsByModel: Record<string, string[]> = {};
 
 			for (const rawText of texts) {
 				const parsed = readClaudeSettings(rawText);
@@ -1088,6 +1144,13 @@ export class ClaudeRuntime implements EngineRuntime {
 				}
 				if (parsed.replaceBuiltInOptions) {
 					replaceBuiltInOptions = true;
+				}
+				if (parsed.thinkingLevelsByModel) {
+					for (const [modelId, levels] of Object.entries(parsed.thinkingLevelsByModel)) {
+						if (!(modelId in thinkingLevelsByModel)) {
+							thinkingLevelsByModel[modelId] = [...levels];
+						}
+					}
 				}
 				for (const item of parsed.models) {
 					const existing = byId.get(item.id);
@@ -1110,9 +1173,9 @@ export class ClaudeRuntime implements EngineRuntime {
 					}
 				}
 			}
-			return { defaultModel, replaceBuiltInOptions, models: out };
+			return { defaultModel, replaceBuiltInOptions, models: out, thinkingLevelsByModel };
 		} catch {
-			return { replaceBuiltInOptions: false, models: [] };
+			return { replaceBuiltInOptions: false, models: [], thinkingLevelsByModel: {} };
 		}
 	}
 
@@ -1129,6 +1192,7 @@ export class ClaudeRuntime implements EngineRuntime {
 		readonly defaultModel?: string;
 		readonly replaceBuiltInOptions: boolean;
 		readonly isUnconfiguredBuiltIn: boolean;
+		readonly thinkingLevelsByModel: Readonly<Record<string, readonly string[]>>;
 	}> {
 		const catalog = await this.readConfiguredClaudeCatalog(cwd);
 		const trimmed = requestedModel?.trim();
@@ -1138,6 +1202,7 @@ export class ClaudeRuntime implements EngineRuntime {
 				defaultModel: catalog.defaultModel,
 				replaceBuiltInOptions: catalog.replaceBuiltInOptions,
 				isUnconfiguredBuiltIn: false,
+				thinkingLevelsByModel: catalog.thinkingLevelsByModel,
 			};
 		}
 		if (catalog.models.length === 0) {
@@ -1146,6 +1211,7 @@ export class ClaudeRuntime implements EngineRuntime {
 				defaultModel: catalog.defaultModel,
 				replaceBuiltInOptions: catalog.replaceBuiltInOptions,
 				isUnconfiguredBuiltIn: false,
+				thinkingLevelsByModel: catalog.thinkingLevelsByModel,
 			};
 		}
 		const exact = catalog.models.find(m => m.id === trimmed || m.id.toLowerCase() === trimmed.toLowerCase());
@@ -1155,6 +1221,7 @@ export class ClaudeRuntime implements EngineRuntime {
 				defaultModel: catalog.defaultModel,
 				replaceBuiltInOptions: catalog.replaceBuiltInOptions,
 				isUnconfiguredBuiltIn: false,
+				thinkingLevelsByModel: catalog.thinkingLevelsByModel,
 			};
 		}
 		const lower = trimmed.toLowerCase();
@@ -1165,6 +1232,7 @@ export class ClaudeRuntime implements EngineRuntime {
 				defaultModel: catalog.defaultModel,
 				replaceBuiltInOptions: catalog.replaceBuiltInOptions,
 				isUnconfiguredBuiltIn: false,
+				thinkingLevelsByModel: catalog.thinkingLevelsByModel,
 			};
 		}
 		return {
@@ -1172,6 +1240,7 @@ export class ClaudeRuntime implements EngineRuntime {
 			defaultModel: catalog.defaultModel,
 			replaceBuiltInOptions: catalog.replaceBuiltInOptions,
 			isUnconfiguredBuiltIn: Boolean(catalog.replaceBuiltInOptions && isBuiltInAnthropicClaudeModelId(trimmed)),
+			thinkingLevelsByModel: catalog.thinkingLevelsByModel,
 		};
 	}
 
@@ -1681,12 +1750,14 @@ export class ClaudeRuntime implements EngineRuntime {
 		const modelResolution = await this.resolveModelIdentifier(requestedModel, session.cwd);
 		const resolvedModel = modelResolution.model;
 		const configuredDefaultModel = modelResolution.defaultModel;
+		const catalogThinkingLevelsByModel = modelResolution.thinkingLevelsByModel;
 		const permissionMode = await this.resolvePermissionMode(options);
 		const userMessage = await this.buildUserMessage(text, options?.attachments);
 		if (token.isCancellationRequested) {
 			return;
 		}
 		const isRemoteSession = Boolean(this.remoteTarget);
+		let lastRunHadEffortFlag = false;
 
 		const runOnce = async (
 			modelOverride: string | undefined,
@@ -1707,7 +1778,9 @@ export class ClaudeRuntime implements EngineRuntime {
 				? false
 				: Boolean(forceResume || (isRemoteSession ? (!session.provisional || hasTranscript) : hasTranscript));
 			const isAutoEng = Boolean(options?.automatedEngineering);
-			const effortArg = includeEffort ? this.mapClaudeEffortArg(options?.thinking) : undefined;
+			const effectiveModel = modelOverride ?? configuredDefaultModel ?? this.initBySession.get(session.id)?.model;
+			const effortArg = includeEffort ? this.mapClaudeEffortArg(options?.thinking, effectiveModel, catalogThinkingLevelsByModel) : undefined;
+			lastRunHadEffortFlag = Boolean(effortArg);
 			const bypassPermissions = permissionMode === 'bypassPermissions';
 			const args = [
 				'--print', '--verbose',
@@ -1721,7 +1794,7 @@ export class ClaudeRuntime implements EngineRuntime {
 				useResume ? '--resume' : '--session-id',
 				session.id,
 			];
-			const thinkingTokens = this.mapClaudeThinkingTokens(options?.thinking);
+			const thinkingTokens = this.mapClaudeThinkingTokens(options?.thinking, effectiveModel, catalogThinkingLevelsByModel);
 			const identity = identityFromSendOptions(session.id, options);
 			const customEnv: NodeJS.ProcessEnv = this.remoteTarget
 				? await prepareRemoteAgentChildEnv(this.remoteTarget, identity)
@@ -1757,7 +1830,6 @@ export class ClaudeRuntime implements EngineRuntime {
 			}
 		};
 
-		const hasEffortFlag = Boolean(this.mapClaudeEffortArg(options?.thinking));
 		let activeModel: string | undefined = resolvedModel;
 		let triedConfiguredDefault = false;
 		let forceResume = false;
@@ -1783,7 +1855,7 @@ export class ClaudeRuntime implements EngineRuntime {
 					session.provisional = false;
 					continue;
 				}
-				if (!attemptWroteText && includeEffort && hasEffortFlag && isClaudeEffortRejectedError(msg)) {
+				if (!attemptWroteText && includeEffort && lastRunHadEffortFlag && isClaudeEffortRejectedError(msg)) {
 					includeEffort = false;
 					continue;
 				}
@@ -1852,6 +1924,7 @@ export class ClaudeRuntime implements EngineRuntime {
 			...(catalog.defaultModel ? { defaultModel: catalog.defaultModel } : {}),
 			commands,
 			models,
+			...(Object.keys(catalog.thinkingLevelsByModel).length > 0 ? { thinkingLevelsByModel: catalog.thinkingLevelsByModel } : {}),
 		};
 	}
 

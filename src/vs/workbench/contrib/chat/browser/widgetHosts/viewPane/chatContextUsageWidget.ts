@@ -18,10 +18,18 @@ import { IInstantiationService } from '../../../../../../platform/instantiation/
 import { IContextKey, IContextKeyService } from '../../../../../../platform/contextkey/common/contextkey.js';
 import { IStorageService, StorageScope, StorageTarget } from '../../../../../../platform/storage/common/storage.js';
 import { IConfigurationService } from '../../../../../../platform/configuration/common/configuration.js';
+import { getAdeSessionBilling, onDidUpdateAdeBilling } from '../../../../../../platform/ade/common/adeBillingStore.js';
+import {
+	ADE_MODEL_PRICING_OVERRIDES_CONFIG_KEY,
+	AdeModelPricingOverrides,
+	formatFinOpsUsd,
+	resolveModelContextWindowTokens,
+} from '../../../../../../platform/ade/common/adeModelPricing.js';
 import { ChatContextKeys } from '../../../common/actions/chatContextKeys.js';
 import { ChatConfiguration } from '../../../common/constants.js';
 import { IChatRequestModel, IChatResponseModel } from '../../../common/model/chatModel.js';
 import { getModelContextWindowTotal, ILanguageModelConfigurationSchema, ILanguageModelsService } from '../../../common/languageModels.js';
+import { extractAexusUsageFromRequest } from './chatBillingUsdWidget.js';
 import { ChatContextUsageDetails, IChatContextUsageData } from './chatContextUsageDetails.js';
 import type { IChatWidget } from '../../chat.js';
 import { StandardKeyboardEvent } from '../../../../../../base/browser/keyboardEvent.js';
@@ -63,6 +71,7 @@ export function isSameContextUsageData(a: IChatContextUsageData | undefined, b: 
 		&& a.percentage === b.percentage
 		&& a.outputBufferPercentage === b.outputBufferPercentage
 		&& a.sessionCost === b.sessionCost
+		&& a.sessionCostLabel === b.sessionCostLabel
 		&& equals(a.promptTokenDetails, b.promptTokenDetails, (x, y) =>
 			x.category === y.category && x.label === y.label && x.percentageOfPrompt === y.percentageOfPrompt);
 }
@@ -217,6 +226,12 @@ export class ChatContextUsageWidget extends Disposable {
 
 		// Set up hover - will be configured when data is available
 		this.setupHover();
+
+		this._register(onDidUpdateAdeBilling(() => {
+			if (this._currentResponse) {
+				this.updateFromResponse(this._currentResponse, this._currentModelId ?? '');
+			}
+		}));
 	}
 
 	setChatWidget(widget: IChatWidget): void {
@@ -307,7 +322,8 @@ export class ChatContextUsageWidget extends Disposable {
 			return;
 		}
 
-		if (!lastRequest.response || !lastRequest.modelId) {
+		const isAexusSession = Boolean(lastRequest.session?.sessionResource?.scheme?.startsWith('aexus-'));
+		if (!lastRequest.response || (!lastRequest.modelId && !isAexusSession)) {
 			// Pending request keep old data visible if available
 			if (!this._currentData.get()) {
 				this.hide();
@@ -316,7 +332,7 @@ export class ChatContextUsageWidget extends Disposable {
 		}
 
 		const response = lastRequest.response;
-		const modelId = lastRequest.modelId;
+		const modelId = lastRequest.modelId ?? '';
 		this._currentResponse = response;
 		this._currentModelId = modelId;
 
@@ -399,10 +415,15 @@ export class ChatContextUsageWidget extends Disposable {
 
 	private updateFromResponse(response: IChatResponseModel, modelId: string): void {
 		const usage = response.usage;
+		const sessionKey = response.session?.sessionResource?.toString();
+		const sessionScheme = response.session?.sessionResource?.scheme;
+		const isAexusSession = Boolean(sessionScheme?.startsWith('aexus-'));
+		const adeBilling = sessionKey ? getAdeSessionBilling(sessionKey) : undefined;
+		const aexusMeta = extractAexusUsageFromRequest(response.request);
 
 		// When a meta-model (e.g. "auto") routes to a concrete model, the
 		// usage reports the actual model that served the request.
-		const effectiveModelId = usage?.actualModelId ?? modelId;
+		const effectiveModelId = usage?.actualModelId ?? aexusMeta?.model ?? adeBilling?.model ?? modelId;
 
 		// The denominator (context window) follows the currently selected model so switching models updates the widget
 		// immediately; the numerator (usage) still comes from the last response. A meta-model such as "auto" has no
@@ -412,38 +433,82 @@ export class ChatContextUsageWidget extends Disposable {
 			&& Number.isFinite(usage.contextUsage.currentTokens) && usage.contextUsage.currentTokens >= 0
 			&& Number.isFinite(usage.contextUsage.tokenLimit) && usage.contextUsage.tokenLimit > 0
 			? usage.contextUsage : undefined;
-		if (!usage || (!contextWindow && !reportedContext)) {
-			if (!this._currentData.get()) {
-				this.hide();
+
+		let sessionCostLabel: string | undefined;
+		if (adeBilling) {
+			if (!adeBilling.recognized) {
+				sessionCostLabel = '无法识别该模型';
+			} else if (adeBilling.isLocalFree) {
+				sessionCostLabel = '$0.00 (Free)';
+			} else {
+				sessionCostLabel = formatFinOpsUsd(adeBilling.totalCostUsd);
 			}
+		}
+
+		if (usage && (contextWindow || reportedContext)) {
+			const maxOutputTokens = contextWindow?.maxOutputTokens;
+			const totalContextWindow = reportedContext?.tokenLimit ?? contextWindow!.totalContextWindow;
+
+			const promptTokens = usage.promptTokens;
+			const completionTokens = usage.completionTokens;
+			const promptTokenDetails = usage.promptTokenDetails;
+			const usedTokens = reportedContext?.currentTokens ?? promptTokens + completionTokens;
+			const percentage = (usedTokens / totalContextWindow) * 100;
+
+			const outputBufferPercentage = maxOutputTokens !== undefined
+				? (Math.max(0, maxOutputTokens - completionTokens) / totalContextWindow) * 100
+				: undefined;
+
+			this.render({
+				usedTokens, completionTokens, totalContextWindow,
+				percentage, outputBufferPercentage,
+				promptTokenDetails, sessionCost: response.session.sessionCost,
+				sessionCostLabel,
+			});
+			this.show();
 			return;
 		}
 
-		const maxOutputTokens = contextWindow?.maxOutputTokens;
-		const totalContextWindow = reportedContext?.tokenLimit ?? contextWindow!.totalContextWindow;
+		// Aexus agent sessions (aexus-claude, aexus-codex, aexus-antigravity, etc.) report usage via adeBillingStore / metadata.aexusUsage
+		if (isAexusSession || adeBilling || aexusMeta) {
+			const overrides = this.configurationService.getValue<AdeModelPricingOverrides>(ADE_MODEL_PRICING_OVERRIDES_CONFIG_KEY);
+			const fallbackEngine = aexusMeta?.engineId ?? adeBilling?.engineId ?? sessionScheme;
+			const totalContextWindow = reportedContext?.tokenLimit
+				?? (adeBilling && adeBilling.contextWindowTokens > 0 ? adeBilling.contextWindowTokens : undefined)
+				?? Math.max(1_024, resolveModelContextWindowTokens(effectiveModelId, fallbackEngine, overrides));
+			const metaTotal = aexusMeta
+				? (Number(aexusMeta.totalTokens ?? 0) || (
+					(Number(aexusMeta.inputTokens ?? 0) || 0)
+					+ (Number(aexusMeta.outputTokens ?? 0) || 0)
+					+ (Number(aexusMeta.cacheReadTokens ?? 0) || 0)
+					+ (Number(aexusMeta.cacheWriteTokens ?? 0) || 0)
+				))
+				: 0;
+			const usedTokens = reportedContext?.currentTokens
+				?? (adeBilling && adeBilling.latestContextTokens > 0 ? adeBilling.latestContextTokens : undefined)
+				?? (metaTotal > 0 ? metaTotal : undefined)
+				?? (usage ? usage.promptTokens + usage.completionTokens : 0);
+			if (usedTokens > 0) {
+				const completionTokens = Number(aexusMeta?.outputTokens ?? usage?.completionTokens ?? 0) || 0;
+				const percentage = (usedTokens / totalContextWindow) * 100;
+				this.render({
+					usedTokens,
+					completionTokens,
+					totalContextWindow,
+					percentage,
+					outputBufferPercentage: undefined,
+					promptTokenDetails: usage?.promptTokenDetails,
+					sessionCost: response.session.sessionCost,
+					sessionCostLabel,
+				});
+				this.show();
+				return;
+			}
+		}
 
-		const promptTokens = usage.promptTokens;
-		const completionTokens = usage.completionTokens;
-		const promptTokenDetails = usage.promptTokenDetails;
-		const usedTokens = reportedContext?.currentTokens ?? promptTokens + completionTokens;
-		const percentage = (usedTokens / totalContextWindow) * 100;
-
-		// The reserve band is a property of the model the user currently has
-		// selected (how much of its window is set aside for output), not of the
-		// past response, so it is derived from the selected model's max output
-		// tokens rather than `usage`. Remaining reserve = that reserve minus what
-		// completions have already consumed; once completions exceed it, it drops
-		// to 0.
-		const outputBufferPercentage = maxOutputTokens !== undefined
-			? (Math.max(0, maxOutputTokens - completionTokens) / totalContextWindow) * 100
-			: undefined;
-
-		this.render({
-			usedTokens, completionTokens, totalContextWindow,
-			percentage, outputBufferPercentage,
-			promptTokenDetails, sessionCost: response.session.sessionCost,
-		});
-		this.show();
+		if (!this._currentData.get()) {
+			this.hide();
+		}
 	}
 
 	private render(data: IChatContextUsageData): void {

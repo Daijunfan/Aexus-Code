@@ -15,12 +15,16 @@ import {
 import { ADE_NODE_COLOR_PRESETS, normalizeAdeNodeColor, resolveAdeNodeColorHex } from '../../../../platform/ade/common/adeNodeColors.js';
 import {
 	computeMissionWorldSize,
+	getOrchestrationAnchorFraction,
 	getOrchestrationNodeSize,
 	IMissionAlignGuide,
+	IMissionEdgeObstacle,
 	IMissionNodePosition,
 	IOrchestrationDepartmentGroup,
 	IOrchestrationGraphEdge,
 	IOrchestrationGraphNode,
+	ORCHESTRATION_ANCHOR_SIDES,
+	ORCHESTRATION_SLOTS_PER_SIDE,
 	OrchestrationAnchorSide,
 	OrchestrationDirection,
 	OrchestrationLayoutMode,
@@ -29,7 +33,6 @@ import { IAdeAgent } from '../common/ade.js';
 import { adeBi } from '../common/adeLocalization.js';
 import {
 	AdeTicketFlowController,
-	computeEmptyDeptFallbackPositions,
 	IAdeTicketFlowClock,
 	IOrchDeptBounds,
 	IOrchDeptHandle,
@@ -42,9 +45,11 @@ import {
 import { IAdeAgentContextUsage } from './adeContextUsageTracker.js';
 import { AdeMissionHostCatalog } from './adeMissionHostCatalog.js';
 import {
+	applyMissionNodeTransform,
 	buildOrchGraphDerivedIndex,
 	buildOrchStaffCardDom,
 	buildOrchWhiteboardCardDom,
+	clearOrchStaffOptimisticWorking,
 	getRenderedOrchestrationNodeSize,
 	IOrchCardBuildContext,
 	IOrchStaffDomRefs,
@@ -54,6 +59,7 @@ import {
 	ORCH_WHITEBOARD_CARD_HEIGHT,
 	ORCH_WHITEBOARD_CARD_WIDTH,
 	patchOrchStaffCardDom,
+	patchOrchStaffContextMeterOnly,
 	patchOrchWhiteboardCardDom,
 } from './adeMissionOrchCardBuilder.js';
 
@@ -79,8 +85,12 @@ export const ADE_CARD_INTERACTIVE_SELECTOR = [
 	'.ade-mission-engine-pill',
 	'.ade-mission-host-pill',
 	'.ade-orch-card-edit-btn',
-	'.ade-orch-open-chat-btn',
+	'.ade-card-inline-composer',
+	'.ade-card-inline-input',
+	'.ade-card-inline-send',
+	'.ade-card-inline-stop',
 	'.ade-orch-wb-open-btn',
+	'.ade-orch-dept-pill.is-clickable',
 	'.ade-orch-anchor',
 	'.ade-node-color-dot-btn',
 	'.ade-glass-select-trigger',
@@ -124,6 +134,9 @@ export interface IMissionCanvasRendererCallbacks {
 	): void;
 	onOpenStaffEditPopover?(node: IOrchestrationGraphNode, anchorEl: HTMLElement): void;
 	onOpenAgentSession(agentId: string, openToSide: boolean): void;
+	onSendInlinePrompt?(agentId: string, prompt: string): void;
+	onCancelInlinePrompt?(agentId: string): void;
+	onInlineInputFocusChange?(focused: boolean): void;
 	onStartNodeDrag(nodeId: string, e: PointerEvent): void;
 	onDragNodeMove(nodeId: string, e: PointerEvent): void;
 	onEndNodeDrag(nodeId: string, e: PointerEvent): void;
@@ -141,6 +154,7 @@ export interface IMissionCanvasRendererCallbacks {
 	onMoveConnectDrag?(e: PointerEvent): void;
 	onEndConnectDrag?(e: PointerEvent): void;
 	onOpenWhiteboardPopover?(whiteboard: IAdeWhiteboard, anchorEl: HTMLElement, options?: { readonly initialTag?: string }): void;
+	onOpenDepartmentById?(deptId: string, anchorEl: HTMLElement): void;
 	onStartDepartmentDrag?(dept: IOrchestrationDepartmentGroup, memberNodeIds: readonly string[], e: PointerEvent, emptyCenter?: IMissionNodePosition): void;
 	onMoveDepartmentDrag?(e: PointerEvent): void;
 	onEndDepartmentDrag?(e: PointerEvent): void;
@@ -178,6 +192,9 @@ export class AdeMissionCanvasRenderer extends Disposable {
 	private readonly alignGuidesLayerEl: SVGGElement;
 	private readonly connectPreviewPathEl: SVGPathElement;
 	private readonly nodesLayerEl: HTMLElement;
+	private readonly anchorRingEl: HTMLElement;
+	private readonly anchorRingButtons = new Map<string, HTMLButtonElement>();
+	private activeAnchorRingNodeId: string | undefined;
 	readonly ticketFlow: AdeTicketFlowController;
 
 	private readonly graphDisposables = this._register(new DisposableStore());
@@ -189,16 +206,22 @@ export class AdeMissionCanvasRenderer extends Disposable {
 	private readonly orchStaffHandles = new Map<string, IOrchStaffDomRefs>();
 	private readonly orchWbHandles = new Map<string, IOrchWhiteboardDomRefs>();
 	private readonly orchAnchorButtons = new Map<string, HTMLButtonElement>();
+	private readonly occupiedAnchorPins = new Map<HTMLButtonElement, string>();
+	private readonly occupiedAnchorKeys = new Map<string, { readonly kindCls: 'is-wb-anchor' | 'is-bidir-anchor'; readonly accent: string }>();
+	private readonly prevCardObstacles = new Map<string, IMissionEdgeObstacle>();
 	private readonly edgeHandles = new Map<string, IRenderedEdgeHandle>();
 	private readonly edgeHandleByPairKey = new Map<string, IRenderedEdgeHandle>();
+	private readonly edgesByNodeId = new Map<string, IRenderedEdgeHandle[]>();
+	private readonly lastHoverAffectedNodes = new Set<string>();
+	private readonly lastHoverAffectedEdges = new Set<IRenderedEdgeHandle>();
 	private readonly deptHandles = new Map<string, IOrchDeptHandle>();
 	private readonly deptPillRectById = new Map<string, { readonly dept: IOrchestrationDepartmentGroup; readonly x: number; readonly y: number; readonly w: number }>();
 
-	private lastStructureKey = '';
+	private lastWorldWidth = 0;
+	private lastWorldHeight = 0;
 	private lastDepartmentBounds: readonly IOrchDeptBounds[] = [];
 	private currentNodes: readonly IOrchestrationGraphNode[] = [];
 	private currentEdges: readonly IOrchestrationGraphEdge[] = [];
-	private currentDepartments: readonly IOrchestrationDepartmentGroup[] = [];
 	private currentDirection: OrchestrationDirection = 'TD';
 	private currentLayoutMode: OrchestrationLayoutMode | undefined;
 	private readonly livePositions = new Map<string, IMissionNodePosition>();
@@ -207,6 +230,9 @@ export class AdeMissionCanvasRenderer extends Disposable {
 	private selectedEdgePairKey: string | undefined;
 	private hoveredNodeId: string | undefined;
 	private connectTargetNodeId: string | undefined;
+	private lastViewportCullArgs: { readonly panX: number; readonly panY: number; readonly zoom: number; readonly viewportWidth: number; readonly viewportHeight: number } | undefined;
+	private lastLodState: 'high' | 'mid' | 'low' = 'high';
+	private readonly xrayBadgeEls = new Map<string, HTMLElement>();
 
 	constructor(
 		private readonly worldEl: HTMLElement,
@@ -251,6 +277,150 @@ export class AdeMissionCanvasRenderer extends Disposable {
 
 		this.worldEl.appendChild(this.edgesSvgEl);
 		this.nodesLayerEl = append(this.worldEl, $('.ade-mission-nodes-layer'));
+		this.anchorRingEl = this.buildSingletonAnchorRing();
+		this.worldEl.appendChild(this.anchorRingEl);
+	}
+
+	override dispose(): void {
+		for (const refs of this.orchStaffHandles.values()) {
+			refs.nodeDisposables.dispose();
+		}
+		for (const refs of this.orchWbHandles.values()) {
+			refs.nodeDisposables.dispose();
+		}
+		this.orchStaffHandles.clear();
+		this.orchWbHandles.clear();
+		super.dispose();
+	}
+
+	private buildSingletonAnchorRing(): HTMLElement {
+		const ring = $('.ade-orch-anchor-ring', {
+			'data-ade-singleton-anchor-ring': 'true',
+		});
+		ring.style.left = '0px';
+		ring.style.top = '0px';
+		ring.hidden = true;
+
+		this._register(addDisposableListener(ring, 'pointerenter', () => {
+			if (this.activeAnchorRingNodeId && this.hoveredNodeId !== this.activeAnchorRingNodeId) {
+				this.callbacks.onHoverNode(this.activeAnchorRingNodeId);
+			}
+		}));
+		this._register(addDisposableListener(ring, 'pointerleave', (e: PointerEvent) => {
+			const related = e.relatedTarget as Node | null;
+			if (related && this.activeAnchorRingNodeId) {
+				const cardRoot = this.orchStaffHandles.get(this.activeAnchorRingNodeId)?.rootEl
+					?? this.orchWbHandles.get(this.activeAnchorRingNodeId)?.rootEl;
+				if (cardRoot?.contains(related)) {
+					return;
+				}
+			}
+			if (this.hoveredNodeId === this.activeAnchorRingNodeId) {
+				this.callbacks.onHoverNode(undefined);
+			}
+		}));
+
+		for (const side of ORCHESTRATION_ANCHOR_SIDES) {
+			for (let slot = 0; slot < ORCHESTRATION_SLOTS_PER_SIDE; slot++) {
+				const pct = Math.round(getOrchestrationAnchorFraction(slot, ORCHESTRATION_SLOTS_PER_SIDE) * 100);
+				const anchorBtn = append(ring, $(`button.ade-orch-anchor.side-${side}.slot-${slot}.is-connectable`, {
+					type: 'button',
+					'data-ade-card-interactive': 'true',
+					'data-anchor-side': side,
+					'data-anchor-slot': String(slot),
+					title: adeBi(
+						localize('adeOrchAnchorBidirectionalTip', "Drag from this anchor to recruit a subordinate or reparent (<-->)"),
+						'从此锚点拖拽以招募下属或调整上下级汇报关系（<-->）',
+					),
+				})) as HTMLButtonElement;
+				if (side === 'top' || side === 'bottom') {
+					anchorBtn.style.left = `${pct}%`;
+				} else {
+					anchorBtn.style.top = `${pct}%`;
+				}
+				this._register(addDisposableListener(anchorBtn, EventType.DBLCLICK, e => e.stopPropagation()));
+				this._register(addDisposableListener(anchorBtn, EventType.POINTER_DOWN, (e: PointerEvent) => {
+					const nodeId = this.activeAnchorRingNodeId;
+					if (e.button !== 0 || !nodeId || !this.callbacks.onStartConnectDrag) {
+						return;
+					}
+					e.preventDefault();
+					e.stopPropagation();
+					try {
+						anchorBtn.setPointerCapture(e.pointerId);
+					} catch { /* synthetic event */ }
+					this.callbacks.onStartConnectDrag(nodeId, e, { side, slot });
+				}));
+				this._register(addDisposableListener(anchorBtn, EventType.POINTER_MOVE, (e: PointerEvent) => {
+					this.callbacks.onMoveConnectDrag?.(e);
+				}));
+				this._register(addDisposableListener(anchorBtn, EventType.POINTER_UP, (e: PointerEvent) => {
+					try {
+						if (anchorBtn.hasPointerCapture?.(e.pointerId)) {
+							anchorBtn.releasePointerCapture(e.pointerId);
+						}
+					} catch { /* ignore */ }
+					this.callbacks.onEndConnectDrag?.(e);
+				}));
+				this.anchorRingButtons.set(`${side}:${slot}`, anchorBtn);
+			}
+		}
+		return ring;
+	}
+
+	private syncSingletonAnchorRing(nodeId: string | undefined): void {
+		if (!nodeId) {
+			this.activeAnchorRingNodeId = undefined;
+			this.anchorRingEl.hidden = true;
+			return;
+		}
+		const pos = this.livePositions.get(nodeId);
+		const isWb = this.orchWbHandles.has(nodeId);
+		const isStaff = !isWb && this.orchStaffHandles.has(nodeId);
+		if (!pos || (!isStaff && !isWb)) {
+			this.activeAnchorRingNodeId = undefined;
+			this.anchorRingEl.hidden = true;
+			return;
+		}
+		const w = isWb ? ORCH_WHITEBOARD_CARD_WIDTH : ORCH_STAFF_CARD_WIDTH;
+		const h = isWb ? ORCH_WHITEBOARD_CARD_HEIGHT : ORCH_STAFF_CARD_HEIGHT;
+		this.activeAnchorRingNodeId = nodeId;
+		this.anchorRingEl.style.width = `${w}px`;
+		this.anchorRingEl.style.height = `${h}px`;
+		applyMissionNodeTransform(this.anchorRingEl, pos.x, pos.y, w, h);
+		for (const [slotKey, btn] of this.anchorRingButtons) {
+			btn.setAttribute('data-ade-connect-port', nodeId);
+			const occ = this.occupiedAnchorKeys.get(`${nodeId}:${slotKey}`);
+			if (occ) {
+				btn.classList.add('is-occupied', occ.kindCls);
+				btn.classList.remove(occ.kindCls === 'is-wb-anchor' ? 'is-bidir-anchor' : 'is-wb-anchor');
+				btn.style.setProperty('--pin-accent', occ.accent);
+			} else {
+				btn.classList.remove('is-occupied', 'is-bidir-anchor', 'is-wb-anchor');
+				btn.style.removeProperty('--pin-accent');
+			}
+		}
+		this.anchorRingEl.hidden = false;
+	}
+
+	private rebuildEdgeAdjacencyIndex(): void {
+		this.edgesByNodeId.clear();
+		for (const handle of this.edgeHandles.values()) {
+			let fromList = this.edgesByNodeId.get(handle.fromId);
+			if (!fromList) {
+				fromList = [];
+				this.edgesByNodeId.set(handle.fromId, fromList);
+			}
+			fromList.push(handle);
+			if (handle.toId !== handle.fromId) {
+				let toList = this.edgesByNodeId.get(handle.toId);
+				if (!toList) {
+					toList = [];
+					this.edgesByNodeId.set(handle.toId, toList);
+				}
+				toList.push(handle);
+			}
+		}
 	}
 
 	/**
@@ -284,6 +454,7 @@ export class AdeMissionCanvasRenderer extends Disposable {
 				orient: 'auto-start-reverse',
 			});
 			marker.appendChild(svgEl('path', {
+				class: `ade-mission-arrow-path is-${spec.id}`,
 				d: 'M 0.6 1.3 L 9.2 5 L 0.6 8.7 L 2.5 5 z',
 				fill: spec.color,
 			}));
@@ -362,40 +533,148 @@ export class AdeMissionCanvasRenderer extends Disposable {
 	setHoveredNode(nodeId: string | undefined): void {
 		this.hoveredNodeId = nodeId;
 		this.worldEl.classList.toggle('has-node-hover', Boolean(nodeId));
-		const neighborNodeIds = new Set<string>();
-		const upstreamNodeIds = new Set<string>();
-		const downstreamNodeIds = new Set<string>();
-		if (nodeId) {
-			for (const e of this.currentEdges) {
-				if (e.from === nodeId) {
-					neighborNodeIds.add(e.to);
-					downstreamNodeIds.add(e.to);
-				} else if (e.to === nodeId) {
-					neighborNodeIds.add(e.from);
-					upstreamNodeIds.add(e.from);
+
+		// Clear only previously affected nodes & edges in O(prevDegree)
+		for (const prevId of this.lastHoverAffectedNodes) {
+			const staff = this.orchStaffHandles.get(prevId);
+			if (staff) {
+				staff.rootEl.classList.remove('is-hovered', 'is-neighbor', 'is-upstream', 'is-downstream');
+			} else {
+				const wb = this.orchWbHandles.get(prevId);
+				if (wb) {
+					wb.rootEl.classList.remove('is-hovered', 'is-wb-neighbor');
 				}
 			}
 		}
+		this.lastHoverAffectedNodes.clear();
+
+		for (const prevEdge of this.lastHoverAffectedEdges) {
+			prevEdge.group.classList.remove('is-hover-path', 'is-hover-flow', 'is-outgoing', 'is-incoming');
+		}
+		this.lastHoverAffectedEdges.clear();
+
+		if (!nodeId) {
+			this.syncSingletonAnchorRing(undefined);
+			return;
+		}
+
+		// Mark hovered node and incident edges in O(degree) — ZERO SVG appendChild DOM reordering!
+		const hoveredRoot = this.orchStaffHandles.get(nodeId)?.rootEl ?? this.orchWbHandles.get(nodeId)?.rootEl;
+		if (hoveredRoot) {
+			hoveredRoot.classList.add('is-hovered');
+			this.lastHoverAffectedNodes.add(nodeId);
+		}
+
+		const incidentEdges = this.edgesByNodeId.get(nodeId);
+		if (incidentEdges) {
+			for (const handle of incidentEdges) {
+				const isOutgoing: boolean = handle.fromId === nodeId;
+				const isIncoming: boolean = handle.toId === nodeId;
+				handle.group.classList.add('is-hover-path', 'is-hover-flow');
+				handle.group.classList.toggle('is-outgoing', isOutgoing);
+				handle.group.classList.toggle('is-incoming', isIncoming && !isOutgoing);
+				this.lastHoverAffectedEdges.add(handle);
+
+				const neighborId: string = isOutgoing ? handle.toId : handle.fromId;
+				if (neighborId !== nodeId) {
+					const neighborStaff = this.orchStaffHandles.get(neighborId);
+					if (neighborStaff) {
+						neighborStaff.rootEl.classList.add('is-neighbor', isOutgoing ? 'is-downstream' : 'is-upstream');
+						this.lastHoverAffectedNodes.add(neighborId);
+					} else {
+						const neighborWb = this.orchWbHandles.get(neighborId);
+						if (neighborWb) {
+							neighborWb.rootEl.classList.add('is-wb-neighbor');
+							this.lastHoverAffectedNodes.add(neighborId);
+						}
+					}
+				}
+			}
+		}
+
+		this.syncSingletonAnchorRing(nodeId);
+	}
+
+	/**
+	 * Viewport AABB frustum culling (+320px margin) + semantic zoom LOD (`0.75` / `0.45`).
+	 * Keeps selected, hovered, and dragging cards always visible.
+	 */
+	updateViewportCullAndLod(
+		panX: number,
+		panY: number,
+		zoom: number,
+		viewportWidth: number,
+		viewportHeight: number,
+	): void {
+		this.lastViewportCullArgs = { panX, panY, zoom, viewportWidth, viewportHeight };
+		const nextLod: 'high' | 'mid' | 'low' = zoom < 0.45 ? 'low' : (zoom < 0.75 ? 'mid' : 'high');
+		if (nextLod !== this.lastLodState) {
+			this.lastLodState = nextLod;
+			this.worldEl.classList.toggle('zoom-lod-mid', nextLod === 'mid');
+			this.worldEl.classList.toggle('zoom-lod-low', nextLod === 'low');
+		}
+
+		if (viewportWidth <= 0 || viewportHeight <= 0 || zoom <= 0) {
+			return;
+		}
+		const marginPx = 320;
+		const minX = (-panX - marginPx) / zoom;
+		const maxX = (-panX + viewportWidth + marginPx) / zoom;
+		const minY = (-panY - marginPx) / zoom;
+		const maxY = (-panY + viewportHeight + marginPx) / zoom;
+
+		const halfStaffW = ORCH_STAFF_CARD_WIDTH / 2;
+		const halfStaffH = ORCH_STAFF_CARD_HEIGHT / 2;
 		for (const [id, refs] of this.orchStaffHandles) {
-			refs.rootEl.classList.toggle('is-hovered', id === nodeId);
-			refs.rootEl.classList.toggle('is-neighbor', neighborNodeIds.has(id));
-			refs.rootEl.classList.toggle('is-upstream', upstreamNodeIds.has(id));
-			refs.rootEl.classList.toggle('is-downstream', downstreamNodeIds.has(id));
+			const pos = this.livePositions.get(id);
+			if (!pos || this.selectedNodeIds.has(id) || this.hoveredNodeId === id || refs.rootEl.classList.contains('dragging')) {
+				refs.rootEl.classList.remove('is-culled');
+				continue;
+			}
+			const visible = (pos.x + halfStaffW >= minX)
+				&& (pos.x - halfStaffW <= maxX)
+				&& (pos.y + halfStaffH >= minY)
+				&& (pos.y - halfStaffH <= maxY);
+			refs.rootEl.classList.toggle('is-culled', !visible);
 		}
+
+		const halfWbW = ORCH_WHITEBOARD_CARD_WIDTH / 2;
+		const halfWbH = ORCH_WHITEBOARD_CARD_HEIGHT / 2;
 		for (const [id, refs] of this.orchWbHandles) {
-			refs.rootEl.classList.toggle('is-hovered', id === nodeId);
-			refs.rootEl.classList.toggle('is-wb-neighbor', neighborNodeIds.has(id));
+			const pos = this.livePositions.get(id);
+			if (!pos || this.selectedNodeIds.has(id) || this.hoveredNodeId === id || refs.rootEl.classList.contains('dragging')) {
+				refs.rootEl.classList.remove('is-culled');
+				continue;
+			}
+			const visible = (pos.x + halfWbW >= minX)
+				&& (pos.x - halfWbW <= maxX)
+				&& (pos.y + halfWbH >= minY)
+				&& (pos.y - halfWbH <= maxY);
+			refs.rootEl.classList.toggle('is-culled', !visible);
 		}
-		for (const handle of this.edgeHandles.values()) {
-			const isOutgoing = Boolean(nodeId && handle.fromId === nodeId);
-			const isIncoming = Boolean(nodeId && handle.toId === nodeId);
-			const connected = isOutgoing || isIncoming;
-			handle.group.classList.toggle('is-hover-path', connected);
-			handle.group.classList.toggle('is-hover-flow', connected);
-			handle.group.classList.toggle('is-outgoing', isOutgoing);
-			handle.group.classList.toggle('is-incoming', isIncoming && !isOutgoing);
-			if (connected && handle.group.parentNode === this.edgesLayerEl && this.edgesLayerEl.lastElementChild !== handle.group) {
-				this.edgesLayerEl.appendChild(handle.group);
+	}
+
+	setXRaySlotBadges(slotByNodeId: ReadonlyMap<string, number>): void {
+		for (const [id, badge] of [...this.xrayBadgeEls.entries()]) {
+			if (!slotByNodeId.has(id)) {
+				badge.remove();
+				this.xrayBadgeEls.delete(id);
+			}
+		}
+		for (const [nodeId, slotNum] of slotByNodeId) {
+			const cardEl = this.orchStaffHandles.get(nodeId)?.cardEl;
+			if (!cardEl) {
+				continue;
+			}
+			let badge = this.xrayBadgeEls.get(nodeId);
+			if (!badge) {
+				badge = append(cardEl, $('span.ade-xray-slot-badge', {
+					'data-xray-slot': String(slotNum),
+				}, String(slotNum)));
+				this.xrayBadgeEls.set(nodeId, badge);
+			} else {
+				badge.setAttribute('data-xray-slot', String(slotNum));
+				badge.textContent = String(slotNum);
 			}
 		}
 	}
@@ -447,34 +726,24 @@ export class AdeMissionCanvasRenderer extends Disposable {
 	 * Active 3000ms Ticket flow particles immediately adhere to the updated path on the exact same frame!
 	 */
 	updateDraggedNodesPositions(updatedPositions: ReadonlyMap<string, IMissionNodePosition>, primaryMovedNodeId?: string): void {
+		const movedIds = new Set<string>();
 		for (const [id, pos] of updatedPositions.entries()) {
+			movedIds.add(id);
 			this.livePositions.set(id, pos);
 			const staff = this.orchStaffHandles.get(id);
 			if (staff) {
-				staff.rootEl.style.left = `${pos.x}px`;
-				staff.rootEl.style.top = `${pos.y}px`;
+				applyMissionNodeTransform(staff.rootEl, pos.x, pos.y, ORCH_STAFF_CARD_WIDTH, ORCH_STAFF_CARD_HEIGHT);
 			}
 			const wb = this.orchWbHandles.get(id);
 			if (wb) {
-				wb.rootEl.style.left = `${pos.x}px`;
-				wb.rootEl.style.top = `${pos.y}px`;
+				applyMissionNodeTransform(wb.rootEl, pos.x, pos.y, ORCH_WHITEBOARD_CARD_WIDTH, ORCH_WHITEBOARD_CARD_HEIGHT);
 			}
 		}
+		if (this.activeAnchorRingNodeId && movedIds.has(this.activeAnchorRingNodeId)) {
+			this.syncSingletonAnchorRing(this.activeAnchorRingNodeId);
+		}
 
-		this.syncWorldCanvasBounds();
-		this.lastDepartmentBounds = renderOrchestrationDepartmentRegions(
-			this.currentNodes,
-			this.currentDepartments,
-			this.livePositions,
-			{
-				cloudTerritoriesLayerEl: this.cloudTerritoriesLayerEl,
-				deptDisposables: this.deptDisposables,
-				deptHandles: this.deptHandles,
-				deptPillRectById: this.deptPillRectById,
-				bindDepartmentPillInteractions: (pg, gd, gm, ge) => this.bindDepartmentPillInteractions(pg, gd, gm, ge),
-			},
-			false,
-		);
+		this.syncWorldCanvasBounds(true);
 		renderOrchestrationMultiAnchorEdges(
 			this.currentNodes,
 			this.currentEdges,
@@ -485,13 +754,43 @@ export class AdeMissionCanvasRenderer extends Disposable {
 			{
 				forceRebuild: false,
 				movedNodeId: updatedPositions.size === 1 ? primaryMovedNodeId : undefined,
+				movedNodeIds: movedIds,
 			},
 		);
-		if (this.hoveredNodeId) {
-			this.setHoveredNode(this.hoveredNodeId);
-		}
 		if (this.ticketFlow.getActiveCount() > 0) {
 			this.ticketFlow.reconcileNow();
+		}
+	}
+
+	/**
+	 * Fast O(staffCount) context window meter & live working output update during LLM streaming — zero layout/edge recompute.
+	 */
+	patchStaffContextUsage(
+		contextUsageByAgentId: ReadonlyMap<string, IAdeAgentContextUsage>,
+		liveChatStateByAgentId?: ReadonlyMap<string, 'idle' | 'working' | 'pending'>,
+	): void {
+		if (this.orchStaffHandles.size === 0) {
+			return;
+		}
+		const cardBuildCtx = this.createCardBuildContext();
+		for (const [agentId, refs] of this.orchStaffHandles) {
+			patchOrchStaffContextMeterOnly(
+				refs,
+				liveChatStateByAgentId?.get(agentId),
+				contextUsageByAgentId.get(agentId),
+				cardBuildCtx,
+			);
+		}
+	}
+
+	clearStaffOptimisticWorking(
+		agentId: string,
+		liveChatState?: 'idle' | 'working' | 'pending',
+		contextUsage?: IAdeAgentContextUsage,
+	): void {
+		const refs = this.orchStaffHandles.get(agentId);
+		if (refs) {
+			clearOrchStaffOptimisticWorking(refs, liveChatState, contextUsage);
 		}
 	}
 
@@ -513,7 +812,6 @@ export class AdeMissionCanvasRenderer extends Disposable {
 
 		this.currentNodes = nodes;
 		this.currentEdges = edges;
-		this.currentDepartments = departments;
 		this.currentDirection = direction;
 		this.currentLayoutMode = layoutMode;
 		this.livePositions.clear();
@@ -538,23 +836,47 @@ export class AdeMissionCanvasRenderer extends Disposable {
 			clearNode(this.emptyHintEl);
 		}
 
-		const nextStructureKey = JSON.stringify({
-			direction,
-			layoutMode: layoutMode ?? '',
-			nodes: nodes.map(n => `${n.id}:${n.kind}`),
-			edges: edges.map(e => `${e.id}:${e.from}->${e.to}:${Boolean(e.isWhiteboardLink)}`),
-			depts: departments.map(d => d.id),
-		});
-		const mustRebuildNodes = forceRebuild || nextStructureKey !== this.lastStructureKey;
-		this.lastStructureKey = nextStructureKey;
-
-		if (mustRebuildNodes) {
+		if (forceRebuild) {
 			this.inlineEditDisposables.clear();
 			this.graphDisposables.clear();
+			for (const refs of this.orchStaffHandles.values()) {
+				refs.nodeDisposables.dispose();
+			}
+			for (const refs of this.orchWbHandles.values()) {
+				refs.nodeDisposables.dispose();
+			}
 			this.orchStaffHandles.clear();
 			this.orchWbHandles.clear();
 			this.orchAnchorButtons.clear();
+			this.occupiedAnchorPins.clear();
+			this.occupiedAnchorKeys.clear();
+			this.prevCardObstacles.clear();
+			this.xrayBadgeEls.clear();
 			clearNode(this.nodesLayerEl);
+		} else {
+			// Keyed node.id DOM diffing: remove ONLY deleted or kind-changed cards (zero clearNode flicker!)
+			const nextKindById = new Map<string, 'staff' | 'whiteboard'>();
+			for (const n of nodes) {
+				nextKindById.set(n.id, n.kind === 'whiteboard' ? 'whiteboard' : 'staff');
+			}
+			for (const [id, refs] of [...this.orchStaffHandles.entries()]) {
+				if (nextKindById.get(id) !== 'staff') {
+					refs.nodeDisposables.dispose();
+					refs.rootEl.remove();
+					this.orchStaffHandles.delete(id);
+					this.xrayBadgeEls.get(id)?.remove();
+					this.xrayBadgeEls.delete(id);
+					this.lastHoverAffectedNodes.delete(id);
+				}
+			}
+			for (const [id, refs] of [...this.orchWbHandles.entries()]) {
+				if (nextKindById.get(id) !== 'whiteboard') {
+					refs.nodeDisposables.dispose();
+					refs.rootEl.remove();
+					this.orchWbHandles.delete(id);
+					this.lastHoverAffectedNodes.delete(id);
+				}
+			}
 		}
 
 		this.syncWorldCanvasBounds();
@@ -583,10 +905,10 @@ export class AdeMissionCanvasRenderer extends Disposable {
 				activeStaffNodeIds,
 				bindDepartmentPillInteractions: (pg, gd, gm, ge) => this.bindDepartmentPillInteractions(pg, gd, gm, ge),
 			},
-			mustRebuildNodes,
+			forceRebuild,
 		);
 
-		// 2. Staff (`344×188`) & Whiteboard (`276×164`) Cards
+		// 2. Staff (`344×188`) & Whiteboard (`276×164`) Cards (keyed in-place diff)
 		const cardBuildCtx = this.createCardBuildContext();
 		for (const oNode of nodes) {
 			const pos = this.livePositions.get(oNode.id) ?? { x: 340, y: 240 };
@@ -604,12 +926,12 @@ export class AdeMissionCanvasRenderer extends Disposable {
 					created_at: 0,
 					updated_at: 0,
 				};
-				const existingWb = !mustRebuildNodes ? this.orchWbHandles.get(oNode.id) : undefined;
+				const existingWb = this.orchWbHandles.get(oNode.id);
 				if (existingWb) {
 					patchOrchWhiteboardCardDom(existingWb, { oNode, pos, wb, derived }, cardBuildCtx);
 				} else {
 					const created = buildOrchWhiteboardCardDom({ oNode, pos, wb, derived }, cardBuildCtx);
-					this.bindCardCommonInteractions(created.rootEl, created.cardEl, oNode);
+					this.bindCardCommonInteractions(created.rootEl, created.cardEl, oNode, created.nodeDisposables);
 					this.orchWbHandles.set(oNode.id, created);
 				}
 			} else {
@@ -617,12 +939,12 @@ export class AdeMissionCanvasRenderer extends Disposable {
 				const linkedAgent = linkedAgentsById?.get(oNode.id);
 				const liveChatState = liveChatStateByAgentId?.get(oNode.id);
 				const contextUsage = contextUsageByAgentId?.get(oNode.id);
-				const existingStaff = !mustRebuildNodes ? this.orchStaffHandles.get(oNode.id) : undefined;
+				const existingStaff = this.orchStaffHandles.get(oNode.id);
 				if (existingStaff) {
 					patchOrchStaffCardDom(existingStaff, { oNode, pos, agentNode, linkedAgent, liveChatState, contextUsage, derived }, cardBuildCtx);
 				} else {
 					const created = buildOrchStaffCardDom({ oNode, pos, agentNode, linkedAgent, liveChatState, contextUsage, derived }, cardBuildCtx);
-					this.bindCardCommonInteractions(created.rootEl, created.cardEl, oNode);
+					this.bindCardCommonInteractions(created.rootEl, created.cardEl, oNode, created.nodeDisposables);
 					this.orchStaffHandles.set(oNode.id, created);
 				}
 			}
@@ -636,12 +958,22 @@ export class AdeMissionCanvasRenderer extends Disposable {
 			direction,
 			layoutMode,
 			this.createEdgesRenderContext(),
-			{ forceRebuild: mustRebuildNodes },
+			{ forceRebuild },
 		);
+		this.rebuildEdgeAdjacencyIndex();
 
 		this.setSelectedState(this.selectedNodeIds, this.selectedEdgePairKey);
 		if (this.hoveredNodeId) {
 			this.setHoveredNode(this.hoveredNodeId);
+		}
+		if (this.lastViewportCullArgs) {
+			this.updateViewportCullAndLod(
+				this.lastViewportCullArgs.panX,
+				this.lastViewportCullArgs.panY,
+				this.lastViewportCullArgs.zoom,
+				this.lastViewportCullArgs.viewportWidth,
+				this.lastViewportCullArgs.viewportHeight,
+			);
 		}
 		if (edgeRenderResult.rebuilt) {
 			this.ticketFlow.invalidateEdgeDomHandles();
@@ -691,17 +1023,32 @@ export class AdeMissionCanvasRenderer extends Disposable {
 	}
 
 	private clearCanvasDom(): void {
-		this.lastStructureKey = '';
+		this.lastWorldWidth = 0;
+		this.lastWorldHeight = 0;
 		this.lastDepartmentBounds = [];
 		this.inlineEditDisposables.clear();
 		this.graphDisposables.clear();
 		this.deptDisposables.clear();
 		this.edgeDisposables.clear();
+		for (const refs of this.orchStaffHandles.values()) {
+			refs.nodeDisposables.dispose();
+		}
+		for (const refs of this.orchWbHandles.values()) {
+			refs.nodeDisposables.dispose();
+		}
 		this.orchStaffHandles.clear();
 		this.orchWbHandles.clear();
 		this.orchAnchorButtons.clear();
+		this.occupiedAnchorPins.clear();
+		this.occupiedAnchorKeys.clear();
+		this.prevCardObstacles.clear();
 		this.edgeHandles.clear();
 		this.edgeHandleByPairKey.clear();
+		this.edgesByNodeId.clear();
+		this.lastHoverAffectedNodes.clear();
+		this.lastHoverAffectedEdges.clear();
+		this.xrayBadgeEls.clear();
+		this.syncSingletonAnchorRing(undefined);
 		this.deptHandles.clear();
 		this.deptPillRectById.clear();
 		this.ticketFlow.clearAll();
@@ -714,15 +1061,19 @@ export class AdeMissionCanvasRenderer extends Disposable {
 		}
 	}
 
-	private syncWorldCanvasBounds(): void {
-		const combined = new Map<string, IMissionNodePosition>(this.livePositions);
-		const emptyExtras = computeEmptyDeptFallbackPositions(this.currentNodes, this.currentDepartments, this.livePositions);
-		emptyExtras.forEach((pt, idx) => combined.set(`__empty_dept_${idx}`, pt));
-		const worldSize = computeMissionWorldSize(combined);
-		this.worldEl.style.width = `${worldSize.width}px`;
-		this.worldEl.style.height = `${worldSize.height}px`;
-		this.edgesSvgEl.setAttribute('width', String(worldSize.width));
-		this.edgesSvgEl.setAttribute('height', String(worldSize.height));
+	private syncWorldCanvasBounds(expandOnly = false): void {
+		const worldSize = computeMissionWorldSize(this.livePositions);
+		const nextW = expandOnly ? Math.max(this.lastWorldWidth, worldSize.width) : worldSize.width;
+		const nextH = expandOnly ? Math.max(this.lastWorldHeight, worldSize.height) : worldSize.height;
+		if (nextW === this.lastWorldWidth && nextH === this.lastWorldHeight) {
+			return;
+		}
+		this.lastWorldWidth = nextW;
+		this.lastWorldHeight = nextH;
+		this.worldEl.style.width = `${nextW}px`;
+		this.worldEl.style.height = `${nextH}px`;
+		this.edgesSvgEl.setAttribute('width', String(nextW));
+		this.edgesSvgEl.setAttribute('height', String(nextH));
 	}
 
 	private applyCustomNodeColor(nodeEl: HTMLElement, rawColor: string | undefined): void {
@@ -835,17 +1186,22 @@ export class AdeMissionCanvasRenderer extends Disposable {
 		nodeEl: HTMLElement,
 		cardEl: HTMLElement,
 		oNode: IOrchestrationGraphNode,
+		cardDisposables: DisposableStore,
 	): void {
-		this.graphDisposables.add(addDisposableListener(nodeEl, 'pointerenter', () => {
+		cardDisposables.add(addDisposableListener(nodeEl, 'pointerenter', () => {
 			this.callbacks.onHoverNode(oNode.id);
 		}));
-		this.graphDisposables.add(addDisposableListener(nodeEl, 'pointerleave', () => {
+		cardDisposables.add(addDisposableListener(nodeEl, 'pointerleave', (e: PointerEvent) => {
+			const related = e.relatedTarget as Node | null;
+			if (related && this.anchorRingEl.contains(related)) {
+				return;
+			}
 			if (this.hoveredNodeId === oNode.id) {
 				this.callbacks.onHoverNode(undefined);
 			}
 		}));
 
-		const gestureDisposables = this.graphDisposables.add(new DisposableStore());
+		const gestureDisposables = cardDisposables.add(new DisposableStore());
 		let downEvent: PointerEvent | undefined;
 		let downClientX = 0;
 		let downClientY = 0;
@@ -874,7 +1230,7 @@ export class AdeMissionCanvasRenderer extends Disposable {
 			}
 		};
 
-		this.graphDisposables.add(addDisposableListener(cardEl, EventType.POINTER_DOWN, (e: PointerEvent) => {
+		cardDisposables.add(addDisposableListener(cardEl, EventType.POINTER_DOWN, (e: PointerEvent) => {
 			if (e.button !== 0) {
 				return;
 			}
@@ -942,7 +1298,7 @@ export class AdeMissionCanvasRenderer extends Disposable {
 			gestureDisposables.add(addDisposableListener(targetWin, 'pointercancel', finishGesture));
 		}));
 
-		this.graphDisposables.add(addDisposableListener(cardEl, EventType.CLICK, (e: MouseEvent) => {
+		cardDisposables.add(addDisposableListener(cardEl, EventType.CLICK, (e: MouseEvent) => {
 			const wasPointerSelected = pointerSelectedThisGesture;
 			pointerSelectedThisGesture = false;
 			if (movedDuringPress) {
@@ -977,7 +1333,7 @@ export class AdeMissionCanvasRenderer extends Disposable {
 			lastPrimaryClickY = e.clientY;
 		}));
 
-		this.graphDisposables.add(addDisposableListener(cardEl, EventType.DBLCLICK, (e: MouseEvent) => {
+		cardDisposables.add(addDisposableListener(cardEl, EventType.DBLCLICK, (e: MouseEvent) => {
 			const target = e.target instanceof Element ? e.target : null;
 			if (target?.closest(ADE_CARD_INTERACTIVE_SELECTOR)) {
 				e.stopPropagation();
@@ -987,7 +1343,7 @@ export class AdeMissionCanvasRenderer extends Disposable {
 			openPrimaryCardTarget(e);
 		}));
 
-		this.graphDisposables.add(addDisposableListener(cardEl, EventType.CONTEXT_MENU, (e: MouseEvent) => {
+		cardDisposables.add(addDisposableListener(cardEl, EventType.CONTEXT_MENU, (e: MouseEvent) => {
 			if (!this.callbacks.onNodeContextMenu) {
 				return;
 			}
@@ -1064,12 +1420,16 @@ export class AdeMissionCanvasRenderer extends Disposable {
 			bindMultiAnchorConnectDrag: (n, a, s, sl) => this.bindMultiAnchorConnectDrag(n, a, s, sl),
 			startInlineNodeRename: id => this.startInlineNodeRename(id),
 			onOpenWhiteboardPopover: this.callbacks.onOpenWhiteboardPopover,
+			onOpenDepartmentById: this.callbacks.onOpenDepartmentById,
 			onOpenModelPopover: (id, ag, eng, anc, opts) => this.callbacks.onOpenModelPopover(id, ag, eng, anc, opts),
 			onOpenEffortPopover: (id, ag, eng, anc, opts) => this.callbacks.onOpenEffortPopover?.(id, ag, eng, anc, opts),
 			onOpenEnginePopover: (id, ag, eng, anc, opts) => this.callbacks.onOpenEnginePopover(id, ag, eng, anc, opts),
 			onOpenHostPopover: (id, ag, host, anc, opts) => this.callbacks.onOpenHostPopover?.(id, ag, host, anc, opts),
 			onOpenStaffEditPopover: this.callbacks.onOpenStaffEditPopover,
 			onOpenAgentSession: (id, side) => this.callbacks.onOpenAgentSession(id, side),
+			onSendInlinePrompt: this.callbacks.onSendInlinePrompt,
+			onCancelInlinePrompt: this.callbacks.onCancelInlinePrompt,
+			onInlineInputFocusChange: this.callbacks.onInlineInputFocusChange,
 			onRenameNodeAvailable: Boolean(this.callbacks.onRenameNode),
 		};
 	}
@@ -1081,7 +1441,10 @@ export class AdeMissionCanvasRenderer extends Disposable {
 			edgeHandles: this.edgeHandles,
 			edgeHandleByPairKey: this.edgeHandleByPairKey,
 			orchAnchorButtons: this.orchAnchorButtons,
+			occupiedAnchorKeys: this.occupiedAnchorKeys,
 			deptPillRectById: this.deptPillRectById,
+			occupiedAnchorPins: this.occupiedAnchorPins,
+			prevCardObstacles: this.prevCardObstacles,
 			selectedEdgePairKey: this.selectedEdgePairKey,
 			layoutMode: (this.currentLayoutMode === 'lr' || this.currentDirection === 'LR') ? 'LR' : 'TD',
 			onHoverStaffEdge: this.callbacks.onHoverStaffEdge,

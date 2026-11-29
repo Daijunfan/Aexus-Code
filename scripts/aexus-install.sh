@@ -182,6 +182,7 @@ else
 fi
 
 rsync -ac --delete "$source_app/" "$target_app/"
+touch "$target_app"
 verify_ade_bin_dir "$target_app/Contents/Resources/app/bin" "target post-install"
 codesign --verify --deep --strict "$target_app"
 

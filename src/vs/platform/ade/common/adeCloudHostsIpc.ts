@@ -12,8 +12,14 @@ import {
 	IAdeCloudHostConnectionCheck,
 	IAdeCloudHostImportResult,
 	IAdeCloudHostUpsertInput,
+	IAdeRemoteBatchProbeResult,
+	IAdeRemoteBatchProbeSpec,
 	IAdeRemoteDirEntry,
+	IAdeRemoteFileChunk,
 	IAdeRemoteFileStat,
+	IAdeRemoteGitWorktree,
+	IAdeRemoteGitWorktreeAddOptions,
+	IAdeRemotePortForwardResult,
 	IAdeRemoteScmStatusEntry,
 } from './adeCloudHosts.js';
 
@@ -79,10 +85,75 @@ export class AdeCloudHostBackendChannel implements IServerChannel<string> {
 			case 'remoteCopy':
 				await this.service.remoteCopy(args[0] as string, args[1] as string, args[2] as string, Boolean(args[3]));
 				return undefined as unknown as T;
+			case 'remoteCrossHostCopy':
+				if (!this.service.remoteCrossHostCopy) {
+					throw new Error('remoteCrossHostCopy is not supported by this backend');
+				}
+				await this.service.remoteCrossHostCopy(args[0] as string, args[1] as string, args[2] as string, args[3] as string, Boolean(args[4]));
+				return undefined as unknown as T;
+			case 'remoteReadFileChunk': {
+				if (!this.service.remoteReadFileChunk) {
+					throw new Error('remoteReadFileChunk is not supported by this backend');
+				}
+				const chunk = await this.service.remoteReadFileChunk(args[0] as string, args[1] as string, Number(args[2]) || 0, Number(args[3]) || 65536);
+				// VS Code IPC only preserves binary VSBuffer at top level (nested VSBuffer inside plain objects gets JSON.stringify'd).
+				// Pack [eofByte, ...dataBytes] into a single top-level VSBuffer.
+				const header = VSBuffer.alloc(1);
+				header.writeUInt8(chunk.eof ? 1 : 0, 0);
+				const payload = chunk.data instanceof VSBuffer
+					? chunk.data
+					: VSBuffer.wrap(chunk.data);
+				return VSBuffer.concat([header, payload]) as unknown as T;
+			}
+			case 'remoteBatchProbe':
+				if (!this.service.remoteBatchProbe) {
+					throw new Error('remoteBatchProbe is not supported by this backend');
+				}
+				return await this.service.remoteBatchProbe(args[0] as string, (args[1] as IAdeRemoteBatchProbeSpec) ?? {}) as unknown as T;
 			case 'remoteGitStatus':
 				return await this.service.remoteGitStatus(args[0] as string, args[1] as string) as unknown as T;
 			case 'remoteGitShowHead':
 				return await this.service.remoteGitShowHead(args[0] as string, args[1] as string, args[2] as string) as unknown as T;
+			case 'remoteGitStage':
+				if (!this.service.remoteGitStage) { throw new Error('remoteGitStage is not supported by this backend'); }
+				await this.service.remoteGitStage(args[0] as string, args[1] as string, (args[2] as readonly string[]) ?? []);
+				return undefined as unknown as T;
+			case 'remoteGitUnstage':
+				if (!this.service.remoteGitUnstage) { throw new Error('remoteGitUnstage is not supported by this backend'); }
+				await this.service.remoteGitUnstage(args[0] as string, args[1] as string, (args[2] as readonly string[]) ?? []);
+				return undefined as unknown as T;
+			case 'remoteGitDiscard':
+				if (!this.service.remoteGitDiscard) { throw new Error('remoteGitDiscard is not supported by this backend'); }
+				await this.service.remoteGitDiscard(args[0] as string, args[1] as string, (args[2] as readonly string[]) ?? []);
+				return undefined as unknown as T;
+			case 'remoteGitCommit':
+				if (!this.service.remoteGitCommit) { throw new Error('remoteGitCommit is not supported by this backend'); }
+				return await this.service.remoteGitCommit(args[0] as string, args[1] as string, args[2] as string) as unknown as T;
+			case 'remoteGitClone':
+				if (!this.service.remoteGitClone) { throw new Error('remoteGitClone is not supported by this backend'); }
+				return await this.service.remoteGitClone(args[0] as string, args[1] as string, args[2] as string) as unknown as T;
+			case 'ensureRemotePortForward':
+				if (!this.service.ensureRemotePortForward) { throw new Error('ensureRemotePortForward is not supported by this backend'); }
+				return await this.service.ensureRemotePortForward(args[0] as string, Number(args[1]), args[2] !== undefined ? Number(args[2]) : undefined) as unknown as T;
+			case 'cancelRemotePortForward':
+				if (!this.service.cancelRemotePortForward) { throw new Error('cancelRemotePortForward is not supported by this backend'); }
+				return await this.service.cancelRemotePortForward(args[0] as string, Number(args[1])) as unknown as T;
+			case 'listRemotePortForwards':
+				if (!this.service.listRemotePortForwards) { return [] as unknown as T; }
+				return await this.service.listRemotePortForwards(args[0] as string | undefined) as unknown as T;
+			case 'remoteGitWorktreeList':
+				if (!this.service.remoteGitWorktreeList) { throw new Error('remoteGitWorktreeList is not supported by this backend'); }
+				return await this.service.remoteGitWorktreeList(args[0] as string, args[1] as string) as unknown as T;
+			case 'remoteGitWorktreeAdd':
+				if (!this.service.remoteGitWorktreeAdd) { throw new Error('remoteGitWorktreeAdd is not supported by this backend'); }
+				return await this.service.remoteGitWorktreeAdd(args[0] as string, args[1] as string, args[2] as IAdeRemoteGitWorktreeAddOptions) as unknown as T;
+			case 'remoteGitWorktreePrune':
+				if (!this.service.remoteGitWorktreePrune) { throw new Error('remoteGitWorktreePrune is not supported by this backend'); }
+				await this.service.remoteGitWorktreePrune(args[0] as string, args[1] as string);
+				return undefined as unknown as T;
+			case 'remoteGitWorktreeDiskUsage':
+				if (!this.service.remoteGitWorktreeDiskUsage) { throw new Error('remoteGitWorktreeDiskUsage is not supported by this backend'); }
+				return await this.service.remoteGitWorktreeDiskUsage(args[0] as string, args[1] as string) as unknown as T;
 			default:
 				throw new Error(`Unsupported AdeCloudHostBackendChannel command: ${command}`);
 		}
@@ -165,11 +236,80 @@ export class AdeCloudHostBackendChannelClient implements IAdeCloudHostBackendSer
 		return this.channel.call('remoteCopy', [authority, fromPath, toPath, overwrite]);
 	}
 
+	remoteCrossHostCopy(fromAuthority: string, fromPath: string, toAuthority: string, toPath: string, overwrite: boolean): Promise<void> {
+		return this.channel.call('remoteCrossHostCopy', [fromAuthority, fromPath, toAuthority, toPath, overwrite]);
+	}
+
+	async remoteReadFileChunk(authority: string, remotePath: string, offset: number, length: number): Promise<IAdeRemoteFileChunk> {
+		const res = await this.channel.call<VSBuffer | Uint8Array>('remoteReadFileChunk', [authority, remotePath, offset, length]);
+		const packed = res instanceof VSBuffer
+			? res
+			: (res instanceof Uint8Array ? VSBuffer.wrap(res) : VSBuffer.alloc(0));
+		if (packed.byteLength === 0) {
+			return { data: VSBuffer.alloc(0), eof: true };
+		}
+		const eof = packed.readUInt8(0) === 1;
+		const data = packed.slice(1);
+		return { data, eof };
+	}
+
+	remoteBatchProbe(authority: string, spec: IAdeRemoteBatchProbeSpec): Promise<IAdeRemoteBatchProbeResult> {
+		return this.channel.call('remoteBatchProbe', [authority, spec]);
+	}
+
 	remoteGitStatus(authority: string, projectPath: string): Promise<readonly IAdeRemoteScmStatusEntry[]> {
 		return this.channel.call('remoteGitStatus', [authority, projectPath]);
 	}
 
 	remoteGitShowHead(authority: string, projectPath: string, relativePath: string): Promise<string> {
 		return this.channel.call('remoteGitShowHead', [authority, projectPath, relativePath]);
+	}
+
+	remoteGitStage(authority: string, projectPath: string, relativePaths: readonly string[]): Promise<void> {
+		return this.channel.call('remoteGitStage', [authority, projectPath, relativePaths]);
+	}
+
+	remoteGitUnstage(authority: string, projectPath: string, relativePaths: readonly string[]): Promise<void> {
+		return this.channel.call('remoteGitUnstage', [authority, projectPath, relativePaths]);
+	}
+
+	remoteGitDiscard(authority: string, projectPath: string, relativePaths: readonly string[]): Promise<void> {
+		return this.channel.call('remoteGitDiscard', [authority, projectPath, relativePaths]);
+	}
+
+	remoteGitCommit(authority: string, projectPath: string, message: string): Promise<string> {
+		return this.channel.call('remoteGitCommit', [authority, projectPath, message]);
+	}
+
+	remoteGitClone(authority: string, repoUrl: string, targetDir: string): Promise<string> {
+		return this.channel.call('remoteGitClone', [authority, repoUrl, targetDir]);
+	}
+
+	ensureRemotePortForward(authority: string, remotePort: number, preferredLocalPort?: number): Promise<IAdeRemotePortForwardResult> {
+		return this.channel.call('ensureRemotePortForward', [authority, remotePort, preferredLocalPort]);
+	}
+
+	cancelRemotePortForward(authority: string, remotePort: number): Promise<boolean> {
+		return this.channel.call('cancelRemotePortForward', [authority, remotePort]);
+	}
+
+	listRemotePortForwards(authority?: string): Promise<readonly IAdeRemotePortForwardResult[]> {
+		return this.channel.call('listRemotePortForwards', [authority]);
+	}
+
+	remoteGitWorktreeList(authority: string, projectPath: string): Promise<readonly IAdeRemoteGitWorktree[]> {
+		return this.channel.call('remoteGitWorktreeList', [authority, projectPath]);
+	}
+
+	remoteGitWorktreeAdd(authority: string, projectPath: string, options: IAdeRemoteGitWorktreeAddOptions): Promise<IAdeRemoteGitWorktree> {
+		return this.channel.call('remoteGitWorktreeAdd', [authority, projectPath, options]);
+	}
+
+	remoteGitWorktreePrune(authority: string, projectPath: string): Promise<void> {
+		return this.channel.call('remoteGitWorktreePrune', [authority, projectPath]);
+	}
+
+	remoteGitWorktreeDiskUsage(authority: string, worktreePath: string): Promise<number> {
+		return this.channel.call('remoteGitWorktreeDiskUsage', [authority, worktreePath]);
 	}
 }

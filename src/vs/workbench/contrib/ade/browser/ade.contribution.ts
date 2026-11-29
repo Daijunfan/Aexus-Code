@@ -6,6 +6,9 @@
 import './ade.css';
 import './adeColors.js';
 import './adeControlHandler.js';
+import './adeDiffReviewBasket.js';
+import './adeOmniJump.js';
+import './aexusWorktreeService.js';
 import { Codicon } from '../../../../base/common/codicons.js';
 import { KeyCode, KeyMod } from '../../../../base/common/keyCodes.js';
 import { Disposable } from '../../../../base/common/lifecycle.js';
@@ -20,12 +23,12 @@ import {
 import { CommandsRegistry } from '../../../../platform/commands/common/commands.js';
 import { ConfigurationTarget, IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
 import { ConfigurationScope, Extensions as ConfigurationExtensions, IConfigurationRegistry } from '../../../../platform/configuration/common/configurationRegistry.js';
-import { ContextKeyExpr } from '../../../../platform/contextkey/common/contextkey.js';
+import { ContextKeyExpr, RawContextKey } from '../../../../platform/contextkey/common/contextkey.js';
 import { IFileService } from '../../../../platform/files/common/files.js';
 import { SyncDescriptor } from '../../../../platform/instantiation/common/descriptors.js';
 import { InstantiationType, registerSingleton } from '../../../../platform/instantiation/common/extensions.js';
 import { IInstantiationService, ServicesAccessor } from '../../../../platform/instantiation/common/instantiation.js';
-import { KeybindingWeight } from '../../../../platform/keybinding/common/keybindingsRegistry.js';
+import { KeybindingsRegistry, KeybindingWeight } from '../../../../platform/keybinding/common/keybindingsRegistry.js';
 import { INotificationService } from '../../../../platform/notification/common/notification.js';
 import { IQuickInputService } from '../../../../platform/quickinput/common/quickInput.js';
 import { Registry } from '../../../../platform/registry/common/platform.js';
@@ -82,7 +85,14 @@ import {
 	AdeCloudHostsEditorPane,
 	AdeCloudHostsEditorSerializer,
 } from './adeCloudHostsEditorPane.js';
-import { AdeEditorService } from './adeEditorService.js';
+import { AdeContextDropService, IAdeContextDropService } from './adeContextDropService.js';
+import {
+	AdeEditorService,
+	AdeLayoutPreset,
+	AdeLineageChatEditorInput,
+	AdeLineageChatEditorInputSerializer,
+} from './adeEditorService.js';
+import { AEXUS_COMPLETION_CHIME_CONFIG_KEY } from './adeOmniJump.js';
 import {
 	AdeEngineeringEditorInput,
 	AdeEngineeringEditorPane,
@@ -109,6 +119,12 @@ import {
 	AdeSessionEditorSerializer,
 } from './adeSessionEditor.js';
 import { AdeSessionsService, IAdeSessionsService } from './adeSessionsService.js';
+import { registerAdeCollisionAndReplayService } from './adeCollisionAndReplayService.js';
+import { registerAdeEditableMultibufferContributions } from './adeEditableMultibuffer.js';
+import { registerAdeInspectorMultiDiffContributions } from './adeProjectMultiDiffSourceResolver.js';
+import { registerAdeTelemetryHudContribution } from './adeTelemetryHudContribution.js';
+import { registerAdeWhiteboardEditorPane } from './adeWhiteboardEditorPane.js';
+import { registerAdeWorkspaceCheckpointContributions } from './adeWorkspaceCheckpointService.js';
 
 function readTrustedApplicationConfigValue<T>(configurationService: IConfigurationService, key: string): T | undefined {
 	const inspected = configurationService.inspect<T>(key);
@@ -123,19 +139,27 @@ function tryGetOptionalService<T>(accessor: ServicesAccessor, identifier: { (...
 	}
 }
 
+// Canonical zero-conflict context keys for ADE Canvas, Multi-Diff Review, and Terminal 2D Grid
+export const AdeCanvasFocusContext = new RawContextKey<boolean>('adeCanvasFocus', false);
+export const AdeCanvasHasSelectionContext = new RawContextKey<boolean>('adeCanvasHasSelection', false);
+export const AdeCanvasInputFocusContext = new RawContextKey<boolean>('adeCanvasInputFocus', false);
+export const AdeCanvasOverlayOpenContext = new RawContextKey<boolean>('adeCanvasOverlayOpen', false);
+export const AdeMultiDiffReviewLockContext = new RawContextKey<boolean>('adeMultiDiffReviewLock', false);
+export const Terminal2DGridActiveContext = new RawContextKey<boolean>('terminal2DGridActive', false);
+
 /**
  * Registers an `Action2` safely even if its command ID was already registered in `CommandsRegistry`
- * by a companion view module (`adeProjectsView.ts`), attaching its menu and Command Palette entries
- * without throwing a duplicate command error.
+ * by a companion view module (`adeProjectsView.ts`), attaching its keybindings, menu, and Command
+ * Palette entries without throwing a duplicate command error or silently dropping keybindings.
  */
-function registerAction2Safe(ctor: { new(): Action2 }): void {
+export function registerAction2Safe(ctor: { new(): Action2 }): void {
 	const probe = new ctor();
 	const desc: IAction2Options = probe.desc;
 	if (!CommandsRegistry.getCommand(desc.id)) {
 		registerAction2(ctor);
 		return;
 	}
-	const { f1, menu, keybinding: _kb, ...command } = desc;
+	const { f1, menu, keybinding, ...command } = desc;
 	const menus = Array.isArray(menu) ? menu : (menu ? [menu] : []);
 	for (const item of menus) {
 		MenuRegistry.appendMenuItem(item.id, {
@@ -149,12 +173,29 @@ function registerAction2Safe(ctor: { new(): Action2 }): void {
 			when: command.precondition,
 		});
 	}
+	if (keybinding) {
+		const keybindings = Array.isArray(keybinding) ? keybinding : [keybinding];
+		for (const kb of keybindings) {
+			KeybindingsRegistry.registerKeybindingRule({
+				id: desc.id,
+				weight: kb.weight,
+				when: ContextKeyExpr.and(command.precondition, kb.when),
+				primary: kb.primary,
+				secondary: kb.secondary,
+				mac: kb.mac,
+				win: kb.win,
+				linux: kb.linux,
+				args: kb.args,
+			});
+		}
+	}
 }
 
 registerSingleton(IAdeProjectsService, AdeProjectsService, InstantiationType.Delayed);
 registerSingleton(IAdeEditorService, AdeEditorService, InstantiationType.Delayed);
 registerSingleton(IAdeSessionsService, AdeSessionsService, InstantiationType.Delayed);
 registerSingleton(IAdeMissionService, AdeMissionStoreService, InstantiationType.Delayed);
+registerSingleton(IAdeContextDropService, AdeContextDropService, InstantiationType.Delayed);
 
 class AdeEditorContribution extends Disposable implements IWorkbenchContribution {
 	static readonly ID = 'workbench.contrib.adeEditor';
@@ -302,6 +343,14 @@ registerWorkbenchContribution2(AdeEditorContribution.ID, AdeEditorContribution, 
 registerWorkbenchContribution2(AdeAutonomousModeStatusContribution.ID, AdeAutonomousModeStatusContribution, WorkbenchPhase.AfterRestored);
 registerWorkbenchContribution2(AdePageVisibilityAnimationGuard.ID, AdePageVisibilityAnimationGuard, WorkbenchPhase.AfterRestored);
 
+// Wire P1/P2 ADE contributions (Multi-Diff, Review Basket, Whiteboard Editor, Shadow-Git Checkpoints, Editable Multibuffer, Collision/Replay, Telemetry HUD)
+registerAdeInspectorMultiDiffContributions();
+registerAdeWhiteboardEditorPane();
+registerAdeWorkspaceCheckpointContributions();
+registerAdeEditableMultibufferContributions();
+registerAdeCollisionAndReplayService();
+registerAdeTelemetryHudContribution();
+
 const viewContainersRegistry = Registry.as<IViewContainersRegistry>(Extensions.ViewContainersRegistry);
 
 const sidebarContainer = viewContainersRegistry.registerViewContainer({
@@ -359,6 +408,7 @@ Registry.as<IEditorPaneRegistry>(EditorExtensions.EditorPane).registerEditorPane
 	[new SyncDescriptor(AdeSessionEditorInput)],
 );
 Registry.as<IEditorFactoryRegistry>(EditorExtensions.EditorFactory).registerEditorSerializer(AdeSessionEditorInput.ID, AdeSessionEditorSerializer);
+Registry.as<IEditorFactoryRegistry>(EditorExtensions.EditorFactory).registerEditorSerializer(AdeLineageChatEditorInput.ID, AdeLineageChatEditorInputSerializer);
 
 Registry.as<IEditorPaneRegistry>(EditorExtensions.EditorPane).registerEditorPane(
 	EditorPaneDescriptor.create(AdeExtensionWebviewEditorPane, AdeExtensionWebviewEditorPane.ID, localize('agentNativeExtensionEditor', "Agent Native Session")),
@@ -402,6 +452,12 @@ Registry.as<IConfigurationRegistry>(ConfigurationExtensions.Configuration).regis
 			scope: ConfigurationScope.APPLICATION,
 			description: localize('adeDisplayLanguageConfigDesc', "Display language for Aexus ADE surfaces."),
 		},
+		[AEXUS_COMPLETION_CHIME_CONFIG_KEY]: {
+			type: 'boolean',
+			default: true,
+			scope: ConfigurationScope.APPLICATION,
+			description: localize('adeCompletionChimeConfigDesc', "Play a subtle Web Audio completion chime when an ADE agent finishes working or needs input."),
+		},
 	},
 });
 
@@ -416,6 +472,7 @@ registerAction2Safe(class ToggleAdeIdeModeAction extends Action2 {
 			f1: true,
 			keybinding: {
 				primary: KeyMod.CtrlCmd | KeyMod.Alt | KeyCode.KeyA,
+				when: ContextKeyExpr.not('inKeybindings'),
 				weight: KeybindingWeight.WorkbenchContrib,
 			},
 		});
@@ -424,6 +481,82 @@ registerAction2Safe(class ToggleAdeIdeModeAction extends Action2 {
 	run(accessor: ServicesAccessor): void {
 		const modes = accessor.get(IWorkbenchModeService);
 		modes.setMode(modes.mode === 'ade' ? 'ide' : 'ade');
+	}
+});
+
+registerAction2Safe(class DetachAdeCanvasAction extends Action2 {
+	constructor() {
+		super({
+			id: 'aexus.ade.detachCanvas',
+			title: localize2('aexusDetachCanvasTitle', "Aexus ADE: Detach Project Canvas to Auxiliary Window"),
+			category: localize2('adeCategory', "Aexus ADE"),
+			icon: Codicon.emptyWindow,
+			f1: true,
+			keybinding: {
+				primary: KeyMod.CtrlCmd | KeyMod.Alt | KeyCode.KeyO,
+				when: ContextKeyExpr.not('inKeybindings'),
+				weight: KeybindingWeight.WorkbenchContrib,
+			},
+		});
+	}
+
+	async run(accessor: ServicesAccessor): Promise<void> {
+		const editors = accessor.get(IAdeEditorService) as AdeEditorService;
+		await editors.detachCanvasToAuxiliaryWindow?.();
+	}
+});
+
+const ADE_LAYOUT_PRESET_CYCLE: readonly AdeLayoutPreset[] = ['fullCanvas', 'splitCanvasCode', 'fullReview', 'livePreview'];
+let currentLayoutPresetIndex = 0;
+
+for (const [preset, id, label] of [
+	['fullCanvas', 'aexus.ade.layoutFullCanvas', localize2('adeLayoutFullCanvas', "Layout Preset: Full Canvas")],
+	['splitCanvasCode', 'aexus.ade.layoutSplitCanvasCode', localize2('adeLayoutSplitCanvasCode', "Layout Preset: Split Canvas + Code")],
+	['fullReview', 'aexus.ade.layoutFullReview', localize2('adeLayoutFullReview', "Layout Preset: Full Review")],
+	['livePreview', 'aexus.ade.layoutLivePreview', localize2('adeLayoutLivePreview', "Layout Preset: Live Preview")],
+] as const) {
+	registerAction2Safe(class AdeLayoutPresetAction extends Action2 {
+		constructor() {
+			super({
+				id,
+				title: label,
+				category: localize2('adeCategory', "Aexus ADE"),
+				f1: true,
+			});
+		}
+
+		async run(accessor: ServicesAccessor): Promise<void> {
+			currentLayoutPresetIndex = ADE_LAYOUT_PRESET_CYCLE.indexOf(preset);
+			const editors = accessor.get(IAdeEditorService) as AdeEditorService;
+			await editors.applyLayoutPreset?.(preset);
+		}
+	});
+}
+
+registerAction2Safe(class CycleAdeLayoutPresetAction extends Action2 {
+	constructor() {
+		super({
+			id: 'aexus.ade.cycleLayoutPreset',
+			title: localize2('adeCycleLayoutPreset', "Cycle Layout Preset (Full Canvas / Split / Review / Live Preview)"),
+			category: localize2('adeCategory', "Aexus ADE"),
+			f1: true,
+			keybinding: {
+				primary: KeyMod.Alt | KeyCode.KeyL,
+				when: ContextKeyExpr.and(
+					AdeCanvasFocusContext,
+					AdeCanvasInputFocusContext.negate(),
+					AdeCanvasOverlayOpenContext.negate(),
+					ContextKeyExpr.not('inQuickOpen'),
+				),
+				weight: KeybindingWeight.WorkbenchContrib,
+			},
+		});
+	}
+
+	async run(accessor: ServicesAccessor): Promise<void> {
+		currentLayoutPresetIndex = (currentLayoutPresetIndex + 1) % ADE_LAYOUT_PRESET_CYCLE.length;
+		const editors = accessor.get(IAdeEditorService) as AdeEditorService;
+		await editors.applyLayoutPreset?.(ADE_LAYOUT_PRESET_CYCLE[currentLayoutPresetIndex]);
 	}
 });
 

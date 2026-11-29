@@ -8,6 +8,11 @@
  * Loaded by contrib/files so titlebarpart.css remains free of contrib specifics.
  */
 
+/* Clear macOS native traffic light buttons on left of custom titlebar */
+.monaco-workbench.mac:not(.fullscreen):not(.web) .part.titlebar .project-navigation-toolbar {
+	margin-left: 74px;
+}
+
 .monaco-workbench .part.titlebar .project-navigation-toolbar .actions-container:not(:empty) {
 	display: inline-flex;
 	align-items: center;

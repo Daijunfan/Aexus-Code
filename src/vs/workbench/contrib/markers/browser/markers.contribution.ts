@@ -20,6 +20,10 @@ import { IWorkbenchContributionsRegistry, Extensions as WorkbenchExtensions, IWo
 import { IMarkersView } from './markers.js';
 import { LifecyclePhase } from '../../../services/lifecycle/common/lifecycle.js';
 import { IClipboardService } from '../../../../platform/clipboard/common/clipboardService.js';
+import { INotificationService } from '../../../../platform/notification/common/notification.js';
+import { ILabelService } from '../../../../platform/label/common/label.js';
+import { MarkerSeverity } from '../../../../platform/markers/common/markers.js';
+import { IChatWidget, IChatWidgetService } from '../../chat/browser/chat.js';
 import { Disposable, IDisposable, MutableDisposable } from '../../../../base/common/lifecycle.js';
 import { IStatusbarEntryAccessor, IStatusbarService, StatusbarAlignment, IStatusbarEntry } from '../../../services/statusbar/browser/statusbar.js';
 import { IMarkerService, MarkerStatistics } from '../../../../platform/markers/common/markers.js';
@@ -416,6 +420,91 @@ registerAction2(class extends MarkersViewAction {
 		if (markers.length) {
 			await clipboardService.writeText(markers.map(m => m.marker.message).join('\n'));
 		}
+	}
+});
+
+export function formatMarkersForChat(markers: readonly Marker[], formatPath: (marker: Marker) => string): string {
+	return markers.map(item => {
+		const m = item.marker;
+		const severity = MarkerSeverity.toString(m.severity);
+		const filePath = formatPath(item);
+		const codeValue = typeof m.code === 'string' ? m.code : m.code?.value;
+		const sourceSuffix = m.source || codeValue
+			? ` [${[m.source, codeValue].filter(Boolean).join(' ')}]`
+			: '';
+		return `- **${severity}** \`${filePath}:${m.startLineNumber}:${m.startColumn}\`${sourceSuffix}: ${m.message}`;
+	}).join('\n');
+}
+
+function isVisibleChatWidget(widget: IChatWidget | undefined): widget is IChatWidget {
+	if (!widget) {
+		return false;
+	}
+	const domNode = (widget as unknown as { readonly domNode?: HTMLElement }).domNode;
+	if (!domNode) {
+		return true;
+	}
+	if (!domNode.isConnected || domNode.hidden || domNode.style.display === 'none' || domNode.style.visibility === 'hidden') {
+		return false;
+	}
+	return domNode.offsetParent !== null || domNode.getBoundingClientRect().width > 0;
+}
+
+registerAction2(class extends MarkersViewAction {
+	constructor() {
+		super({
+			id: 'workbench.action.problems.sendToChat',
+			title: localize2('sendDiagnosticToChat', 'Send Diagnostic to Chat / Copy'),
+			icon: Codicon.commentDiscussion,
+			menu: {
+				id: MenuId.ProblemsPanelContext,
+				when: MarkersContextKeys.MarkersTreeVisibilityContextKey,
+				group: 'navigation',
+				order: 5
+			},
+			viewId: Markers.MARKERS_VIEW_ID
+		});
+	}
+	async runInView(serviceAccessor: ServicesAccessor, markersView: IMarkersView): Promise<void> {
+		const markers = this.getSelectedMarkers(markersView);
+		if (markers.length === 0) {
+			return;
+		}
+		const labelService = serviceAccessor.get(ILabelService);
+		const clipboardService = serviceAccessor.get(IClipboardService);
+		const notificationService = serviceAccessor.get(INotificationService);
+		let chatWidgetService: IChatWidgetService | undefined;
+		try {
+			chatWidgetService = serviceAccessor.get(IChatWidgetService);
+		} catch {
+			chatWidgetService = undefined;
+		}
+
+		const markdown = formatMarkersForChat(markers, item => labelService.getUriLabel(item.resource, { relative: true }));
+		const title = markers.length === 1
+			? localize('singleDiagnosticTitle', "Diagnostic at {0}:{1}", labelService.getUriLabel(markers[0].resource, { relative: true }), markers[0].marker.startLineNumber)
+			: localize('multiDiagnosticTitle', "{0} Diagnostics", markers.length);
+
+		const visibleWidget = chatWidgetService && (
+			isVisibleChatWidget(chatWidgetService.lastFocusedWidget)
+				? chatWidgetService.lastFocusedWidget
+				: chatWidgetService.getAllWidgets().find(isVisibleChatWidget)
+		);
+
+		if (visibleWidget) {
+			visibleWidget.attachmentModel.addContext({
+				kind: 'generic',
+				id: `aexus.diagnostic.${Date.now()}`,
+				name: title,
+				fullName: title,
+				value: markdown,
+			});
+			notificationService.status(`$(paperclip) ${localize('diagnosticAttachedToChat', "Attached to Chat: {0}", title)}`, { hideAfter: 2600 });
+			return;
+		}
+
+		await clipboardService.writeText(markdown);
+		notificationService.status(`$(clippy) ${localize('diagnosticCopiedToClipboard', "Copied diagnostic to clipboard: {0}", title)}`, { hideAfter: 3200 });
 	}
 });
 

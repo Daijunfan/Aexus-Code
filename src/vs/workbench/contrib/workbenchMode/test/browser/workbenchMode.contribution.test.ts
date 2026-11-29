@@ -26,6 +26,7 @@ import { IWorkspaceContextService, toWorkspaceFolder } from '../../../../../plat
 import { Workspace } from '../../../../../platform/workspace/test/common/testWorkspace.js';
 import { IPaneComposite } from '../../../../common/panecomposite.js';
 import { Extensions, ICustomViewDescriptor, IViewContainerModel, IViewContainersRegistry, IViewDescriptor, IViewDescriptorService, ViewContainer, ViewContainerLocation } from '../../../../common/views.js';
+import { IEditorGroupsService } from '../../../../services/editor/common/editorGroupsService.js';
 import { IExtensionService, nullExtensionDescription } from '../../../../services/extensions/common/extensions.js';
 import { IWorkbenchLayoutService, Parts } from '../../../../services/layout/browser/layoutService.js';
 import { IPaneCompositePartService } from '../../../../services/panecomposite/browser/panecomposite.js';
@@ -41,6 +42,8 @@ import { IChatService, IChatModelReference } from '../../../chat/common/chatServ
 import { IChatModel } from '../../../chat/common/model/chatModel.js';
 import { ExtensionState, IExtension, IExtensionsWorkbenchService } from '../../../extensions/common/extensions.js';
 import { IProjectNavigationService, ProjectNavigationService } from '../../../files/browser/projectNavigationService.js';
+import { createAexusAgentFusionIconSvg } from '../../../../browser/adeLlmIcon.js';
+import { TitleBarLeadingActionsGroup } from '../../../../browser/parts/titlebar/titlebarActions.js';
 import {
 	filterPureNativeIdeSessions,
 	IDE_AGENT_ENGINE_ICON,
@@ -353,15 +356,33 @@ suite('Plugin sidebar project context', () => {
 suite('ADE inspector right sidebar routing', () => {
 	const store = ensureNoDisposablesAreLeakedInTestSuite();
 
-	test('opens Project Inspector in ADE mode without startup auto-hide race and restores IDE coding agent sidebar on return', () => {
+	test('opens Project Inspector in ADE mode without startup auto-hide race and restores IDE coding agent sidebar on return', async () => {
 		const instantiation = workbenchInstantiationService(undefined, store);
 		let mode: WorkbenchMode = 'ade';
 		const modeChanges = store.add(new Emitter<WorkbenchMode>());
 		let activeAuxId: string | undefined;
 		let auxHidden = true;
 		const openedContainers: string[] = [];
+		const workingSets: Array<{ id: string; name: string }> = [];
+		let wsSeq = 0;
 
 		instantiation.stub(IWorkbenchModeService, { get mode() { return mode; }, onDidChangeMode: modeChanges.event });
+		instantiation.stub(IEditorGroupsService, {
+			saveWorkingSet: (name: string) => {
+				const ws = { id: `ws-${++wsSeq}`, name };
+				workingSets.push(ws);
+				return ws;
+			},
+			getWorkingSets: () => [...workingSets],
+			deleteWorkingSet: (ws: { id: string }) => {
+				const idx = workingSets.findIndex(item => item.id === ws.id);
+				if (idx >= 0) {
+					workingSets.splice(idx, 1);
+				}
+			},
+			applyWorkingSet: async () => true,
+			mainPart: { groups: [] } as unknown as IEditorGroupsService['mainPart'],
+		});
 		instantiation.stub(IExtensionService, {
 			extensions: [{ ...nullExtensionDescription, identifier: new ExtensionIdentifier('anthropic.claude-code') }],
 			whenInstalledExtensionsRegistered: async () => true,
@@ -394,6 +415,9 @@ suite('ADE inspector right sidebar routing', () => {
 				auxHidden = hidden;
 			}
 		});
+		instantiation.stub(IWorkbenchLayoutService, 'isVisible', (part: Parts) => part === Parts.AUXILIARYBAR_PART ? !auxHidden : true);
+		instantiation.stub(IWorkbenchLayoutService, 'getSize', () => ({ width: 420, height: 800 }));
+		instantiation.stub(IWorkbenchLayoutService, 'resizePart', () => undefined);
 		instantiation.stub(IPaneCompositePartService, {
 			getActivePaneComposite: (loc: ViewContainerLocation) => loc === ViewContainerLocation.AuxiliaryBar && activeAuxId
 				? new class extends mock<IPaneComposite>() { override getId() { return activeAuxId!; } }()
@@ -414,6 +438,7 @@ suite('ADE inspector right sidebar routing', () => {
 		// Return to IDE when no previous IDE container existed -> hides inspector
 		mode = 'ide';
 		modeChanges.fire('ide');
+		await new Promise(resolve => setTimeout(resolve, 10));
 		const backToEmptyIde = { auxHidden, activeAuxId };
 
 		// Open Claude coding agent in IDE, switch to ADE -> swaps to ADE inspector, then switch back to IDE -> restores Claude
@@ -421,10 +446,12 @@ suite('ADE inspector right sidebar routing', () => {
 		auxHidden = false;
 		mode = 'ade';
 		modeChanges.fire('ade');
+		await new Promise(resolve => setTimeout(resolve, 10));
 		const switchedToAde = { auxHidden, activeAuxId };
 
 		mode = 'ide';
 		modeChanges.fire('ide');
+		await new Promise(resolve => setTimeout(resolve, 10));
 		const restoredInIde = { auxHidden, activeAuxId };
 
 		assert.deepStrictEqual({ startupAde, backToEmptyIde, switchedToAde, restoredInIde }, {
@@ -602,7 +629,10 @@ suite('IDE Pure-Native Cloud Sessions panel', () => {
 				};
 			}
 			renderInto(parent: HTMLElement): void {
+				parent.style.width = '340px';
+				parent.style.height = '480px';
 				this.renderBody(parent);
+				this.layoutBody(480, 340);
 			}
 		}
 
@@ -618,6 +648,29 @@ suite('IDE Pure-Native Cloud Sessions panel', () => {
 		assert.deepStrictEqual(renderedResources, [cloudNativeRes1.toString(), cloudNativeRes2.toString()]);
 		assert.strictEqual(host.querySelector('[data-ide-pure-native="true"]')?.textContent, 'Pure Native');
 		assert.strictEqual(host.querySelector('[data-ide-project-os]')?.getAttribute('data-ide-project-os'), 'ubuntu');
+
+		// Hover Pencil rename button sits to the LEFT of Pin and Open-in-Editor, and inline rename persists across refreshes
+		const firstActions = [...renderedRows[0].querySelectorAll<HTMLButtonElement>('.aexus-ide-session-actions > button')];
+		assert.deepStrictEqual(
+			firstActions.map(btn => btn.className),
+			['aexus-ide-row-rename', 'aexus-ide-row-pin', 'aexus-ide-row-popout'],
+			'Rename pencil button must be placed to the left of Pin and Open buttons',
+		);
+		firstActions[0].click();
+		const renameInput = host.querySelector<HTMLInputElement>('input.aexus-ide-session-title-input');
+		assert.ok(renameInput, 'Clicking pencil button opens inline session title input');
+		renameInput.value = 'Renamed Cloud Session';
+		renameInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+		assert.strictEqual(
+			host.querySelector<HTMLElement>('.aexus-ide-session-row .aexus-ide-session-title')?.textContent,
+			'Renamed Cloud Session',
+		);
+		await pane.refreshSessions(true);
+		assert.strictEqual(
+			host.querySelector<HTMLElement>('.aexus-ide-session-row .aexus-ide-session-title')?.textContent,
+			'Renamed Cloud Session',
+			'Custom inline-renamed title persists across forced refresh',
+		);
 
 		// Filter by Codex engine chip -> only Codex session remains
 		const codexChip = host.querySelector<HTMLButtonElement>('[data-ide-engine-filter="aexus-codex"]')!;
@@ -708,6 +761,9 @@ suite('IDE Pure-Native Cloud Sessions panel', () => {
 				auxHidden = hidden;
 			}
 		});
+		instantiation.stub(IWorkbenchLayoutService, 'isVisible', (part: Parts) => part === Parts.AUXILIARYBAR_PART ? !auxHidden : true);
+		instantiation.stub(IWorkbenchLayoutService, 'getSize', () => ({ width: 420, height: 800 }));
+		instantiation.stub(IWorkbenchLayoutService, 'resizePart', () => undefined);
 		instantiation.stub(IPaneCompositePartService, {
 			getActivePaneComposite: (loc: ViewContainerLocation) => loc === ViewContainerLocation.AuxiliaryBar && activeAuxId
 				? new class extends mock<IPaneComposite>() { override getId() { return activeAuxId!; } }()
@@ -729,13 +785,16 @@ suite('IDE Pure-Native Cloud Sessions panel', () => {
 		assert.strictEqual(auxHidden, false);
 		assert.strictEqual(activeAuxId, IDE_SESSIONS_CONTAINER_ID);
 
-		// Right titlebar & view container icon must be Agent Engine icon (Codicon.robot), NOT Codicon.cloud
-		const titleBarEntry = MenuRegistry.getMenuItems(MenuId.TitleBar)
-			.filter(isIMenuItem)
-			.find(entry => entry.command.id === IDE_OPEN_SESSIONS_COMMAND_ID);
+		// Right titlebar & view container icon must be chat-sparkle (Codicon.chatSparkle) positioned left of Plugins (order: -1 < 0)
+		const titleBarItems = MenuRegistry.getMenuItems(MenuId.TitleBar).filter(isIMenuItem);
+		const titleBarEntry = titleBarItems.find(entry => entry.command.id === IDE_OPEN_SESSIONS_COMMAND_ID);
+		const pluginsEntry = titleBarItems.find(entry => entry.command.id === 'workbench.action.aexus.showPlugins');
 		assert.ok(titleBarEntry, 'OpenIdeSessionsAction is registered in TitleBar');
+		assert.strictEqual(titleBarEntry.group, TitleBarLeadingActionsGroup);
+		assert.strictEqual(titleBarEntry.order, -1);
+		assert.ok(pluginsEntry && (titleBarEntry.order ?? 0) < (pluginsEntry.order ?? 0), 'OpenIdeSessionsAction sits strictly to the left of ShowPluginsAction');
 		assert.ok(ThemeIcon.isThemeIcon(titleBarEntry.command.icon) && ThemeIcon.isEqual(titleBarEntry.command.icon, IDE_AGENT_ENGINE_ICON));
-		assert.ok(ThemeIcon.isEqual(IDE_AGENT_ENGINE_ICON, Codicon.robot));
+		assert.ok(ThemeIcon.isEqual(IDE_AGENT_ENGINE_ICON, Codicon.chatSparkle));
 		const viewContainer = Registry.as<IViewContainersRegistry>(Extensions.ViewContainersRegistry).get(IDE_SESSIONS_CONTAINER_ID);
 		assert.ok(viewContainer && ThemeIcon.isThemeIcon(viewContainer.icon) && ThemeIcon.isEqual(viewContainer.icon, IDE_AGENT_ENGINE_ICON));
 	});
@@ -871,7 +930,10 @@ suite('IDE Pure-Native Cloud Sessions panel', () => {
 				};
 			}
 			renderInto(parent: HTMLElement): void {
+				parent.style.width = '340px';
+				parent.style.height = '480px';
 				this.renderBody(parent);
+				this.layoutBody(480, 340);
 			}
 		}
 
@@ -1050,5 +1112,224 @@ suite('IDE Pure-Native Cloud Sessions panel', () => {
 		assert.deepStrictEqual(candidateLabels, ['bupt208-claude-火星计划', 'bupt208-claude-星云调试']);
 		assert.strictEqual(candidateLabels.includes('bupt208-other-不应出现'), false);
 		assert.strictEqual(openedResources.at(-1), expRes1.toString());
+	});
+
+	test('IdeSessionsViewPane: 0ms SWR instant cache hit, parallel probe+discovery, singleflight coalescing, and stale generation drop', async () => {
+		const instantiation = workbenchInstantiationService(undefined, store);
+		const cloudA = URI.parse('aexus-ssh://gpu-fast/srv/proj-a');
+		const cloudB = URI.parse('aexus-ssh://gpu-fast/srv/proj-b');
+		instantiation.stub(IWorkspaceContextService, {
+			getWorkspace: () => new Workspace('ide', [toWorkspaceFolder(cloudA), toWorkspaceFolder(cloudB)]),
+			onDidChangeWorkspaceFolders: Event.None,
+		});
+		const projects = store.add(instantiation.createInstance(ProjectNavigationService));
+		projects.selectProject(cloudA);
+		instantiation.stub(IProjectNavigationService, projects);
+
+		const ade = store.add(instantiation.createInstance(AdeProjectsService));
+		instantiation.stub(IAdeProjectsService, ade);
+
+		const cloudEngines: IAdeEngine[] = [
+			{ id: 'aexus-claude', name: 'Claude Code', description: 'Remote Claude on gpu-fast', remoteHost: 'gpu-fast' },
+		];
+		const resA1 = URI.parse('aexus-claude:///a-session-1');
+		const resA2 = URI.parse('aexus-claude:///a-session-2');
+		const resB1 = URI.parse('aexus-claude:///b-session-1');
+
+		let probeCalls = 0;
+		let listCalls = 0;
+		let probeResolved = false;
+		let listStartedBeforeProbeFinished = false;
+		const probeGate: { resolve?: () => void } = {};
+		let holdNextProbe = false;
+		const listAGate: { resolve?: () => void } = {};
+		let holdNextListA = false;
+		let currentASessions: IAdeEngineSession[] = [
+			{ engineId: 'aexus-claude', resource: resA1, projectUri: cloudA, label: 'Cached Cloud Session A1', updated: 1000 },
+		];
+
+		instantiation.stub(IAdeSessionsService, {
+			onDidChangeEngines: Event.None,
+			getIcon: () => undefined,
+			getEngineName: () => 'Claude Code',
+			getEngines: async () => cloudEngines,
+			probeEnginesForProject: async () => {
+				probeCalls++;
+				probeResolved = false;
+				if (holdNextProbe) {
+					holdNextProbe = false;
+					await new Promise<void>(resolve => { probeGate.resolve = resolve; });
+				}
+				probeResolved = true;
+				return { engines: cloudEngines, remoteHost: 'gpu-fast' };
+			},
+			list: async (_engineId: string, projectUri?: URI): Promise<readonly IAdeEngineSession[]> => {
+				listCalls++;
+				if (!probeResolved) {
+					listStartedBeforeProbeFinished = true;
+				}
+				if (projectUri?.toString() === cloudA.toString()) {
+					if (holdNextListA) {
+						holdNextListA = false;
+						await new Promise<void>(resolve => { listAGate.resolve = resolve; });
+					}
+					return currentASessions;
+				}
+				if (projectUri?.toString() === cloudB.toString()) {
+					return [{ engineId: 'aexus-claude', resource: resB1, projectUri: cloudB, label: 'Cloud Session B1', updated: 2000 }];
+				}
+				return [];
+			},
+			create: async (_engineId: string, projectUri: URI) => ({ engineId: 'aexus-claude', resource: resA1, projectUri, label: 'New', updated: 1 }),
+			rename: async () => undefined,
+			delete: async () => undefined,
+		});
+
+		const dummySwrContainer = new class extends mock<ViewContainer>() { override readonly id = IDE_SESSIONS_CONTAINER_ID; }();
+		instantiation.stub(IViewDescriptorService, {
+			get viewContainers() { return []; },
+			getViewLocationById: () => ViewContainerLocation.AuxiliaryBar,
+			getViewContainerLocation: () => ViewContainerLocation.AuxiliaryBar,
+			onDidChangeLocation: Event.None,
+			getViewDescriptorById: () => null,
+			getViewContainerByViewId: () => dummySwrContainer,
+			getDefaultContainerById: () => dummySwrContainer,
+			getViewContainerModel: () => new class extends mock<IViewContainerModel>() {
+				override readonly title = 'Agent Engines';
+				override readonly allViewDescriptors = [];
+				override readonly activeViewDescriptors = [];
+				override readonly onDidChangeContainerInfo = Event.None;
+			}(),
+		});
+
+		class TestSwrPane extends IdeSessionsViewPane {
+			protected override createChatWidget(): IIdeEmbeddedChatWidget {
+				return { render: () => undefined, setVisible: () => undefined, layout: () => undefined, setModel: () => undefined, focusInput: () => undefined, dispose: () => undefined };
+			}
+			renderInto(parent: HTMLElement): void {
+				this.renderBody(parent);
+				this.layoutBody(480, 340);
+			}
+		}
+
+		const pane = store.add(instantiation.createInstance(TestSwrPane, { id: IDE_SESSIONS_VIEW_ID, title: 'Agent Sessions' }));
+		const host = append(document.body, $('.ide-swr-perf-test-host'));
+		store.add({ dispose: () => host.remove() });
+		pane.renderInto(host);
+		await pane.refreshSessions(false);
+
+		// 1. Initial load populated SWR cache for cloudA
+		assert.deepStrictEqual(
+			[...host.querySelectorAll<HTMLElement>('.aexus-ide-session-row')].map(el => el.getAttribute('data-ide-session-resource')),
+			[resA1.toString()],
+		);
+
+		// 2. Switch to cloudB, then back to cloudA with a gated probe -> cloudA MUST render in 0ms from SWR before probe finishes, AND list() starts in parallel with probe!
+		projects.selectProject(cloudB);
+		await pane.refreshSessions(false);
+		assert.deepStrictEqual(
+			[...host.querySelectorAll<HTMLElement>('.aexus-ide-session-row')].map(el => el.getAttribute('data-ide-session-resource')),
+			[resB1.toString()],
+		);
+
+		currentASessions = [
+			{ engineId: 'aexus-claude', resource: resA2, projectUri: cloudA, label: 'Revalidated Cloud Session A2', updated: 3000 },
+			{ engineId: 'aexus-claude', resource: resA1, projectUri: cloudA, label: 'Cached Cloud Session A1', updated: 1000 },
+		];
+		probeCalls = 0;
+		listCalls = 0;
+		listStartedBeforeProbeFinished = false;
+		holdNextProbe = true;
+		probeGate.resolve = undefined;
+
+		projects.selectProject(cloudA);
+		// Singleflight: calling refreshSessions(false) concurrently for cloudA coalesces into 1 probe + 1 list!
+		const p1 = pane.refreshSessions(false);
+		const p2 = pane.refreshSessions(false);
+
+		// Synchronously (0ms, BEFORE probe finishes!), SWR cache already rendered resA1 with NO loading spinner!
+		assert.strictEqual(host.querySelector('.aexus-ide-empty-state.is-loading'), null, 'SWR hit must NOT show blocking loading spinner');
+		assert.deepStrictEqual(
+			[...host.querySelectorAll<HTMLElement>('.aexus-ide-session-row')].map(el => el.getAttribute('data-ide-session-resource')),
+			[resA1.toString()],
+			'SWR hit must render cached session list in 0ms',
+		);
+		assert.strictEqual(listStartedBeforeProbeFinished, true, 'list() must run in parallel with probeEnginesForProject when SWR/host engines are known');
+		assert.strictEqual(probeCalls, 1, 'Singleflight must coalesce concurrent refreshes for the same project');
+		assert.strictEqual(listCalls, 1, 'Singleflight must not duplicate list() calls');
+
+		// Release probe -> background revalidation updates the list to [resA2, resA1]
+		(probeGate.resolve as (() => void) | undefined)?.();
+		await Promise.all([p1, p2]);
+		assert.deepStrictEqual(
+			[...host.querySelectorAll<HTMLElement>('.aexus-ide-session-row')].map(el => el.getAttribute('data-ide-session-resource')),
+			[resA2.toString(), resA1.toString()],
+		);
+
+		// 3. Stale scanGeneration drop: start slow refresh for cloudA, then switch to cloudB -> stale cloudA result must NOT overwrite cloudB!
+		holdNextListA = true;
+		listAGate.resolve = undefined;
+		const slowRefreshA = pane.refreshSessions(true);
+		await Promise.resolve(); // Let probe resolve so list(cloudA) is in-flight
+		projects.selectProject(cloudB);
+		await pane.refreshSessions(false);
+		(listAGate.resolve as (() => void) | undefined)?.();
+		await slowRefreshA;
+		assert.deepStrictEqual(
+			[...host.querySelectorAll<HTMLElement>('.aexus-ide-session-row')].map(el => el.getAttribute('data-ide-session-resource')),
+			[resB1.toString()],
+			'Stale refresh from previous folder must be dropped by scanGeneration',
+		);
+	});
+
+	test('createAexusAgentFusionIconSvg renders Magician single-emblem fusion with unique defs IDs per instance', () => {
+		const svgA = createAexusAgentFusionIconSvg(20, document);
+		const svgB = createAexusAgentFusionIconSvg(24, document);
+
+		assert.strictEqual(svgA.getAttribute('viewBox'), '0 0 24 24');
+		assert.strictEqual(svgA.getAttribute('width'), '20');
+		assert.strictEqual(svgB.getAttribute('width'), '24');
+
+		// Unified circular orb head
+		const orbBg = svgA.querySelector('circle.aexus-fusion-orb-bg');
+		const orbRim = svgA.querySelector('circle.aexus-fusion-orb-rim');
+		assert.ok(orbBg && orbRim, 'unified orb backdrop and rim exist');
+		assert.strictEqual(orbBg.getAttribute('cx'), '12');
+		assert.strictEqual(orbBg.getAttribute('cy'), '15.6');
+		assert.strictEqual(orbBg.getAttribute('r'), '6.6');
+
+		// Left Codex semicircle & Right Claude semicircle clipped cleanly along x = 12
+		const codexGroup = svgA.querySelector('g[data-fusion-part="codex"]');
+		const claudeGroup = svgA.querySelector('g[data-fusion-part="claude"]');
+		assert.ok(codexGroup && claudeGroup, 'codex and claude split groups exist');
+		const codexClipAttr = codexGroup.getAttribute('clip-path') ?? '';
+		const claudeClipAttr = claudeGroup.getAttribute('clip-path') ?? '';
+		const codexClipMatch = /^url\(#(.+)\)$/.exec(codexClipAttr);
+		const claudeClipMatch = /^url\(#(.+)\)$/.exec(claudeClipAttr);
+		assert.ok(codexClipMatch && claudeClipMatch, 'codex and claude groups reference clipPaths');
+		assert.notStrictEqual(codexClipMatch[1], claudeClipMatch[1]);
+
+		const codexClipRect = svgA.querySelector(`clipPath[id="${codexClipMatch[1]}"] rect`);
+		const claudeClipRect = svgA.querySelector(`clipPath[id="${claudeClipMatch[1]}"] rect`);
+		assert.strictEqual(codexClipRect?.getAttribute('x'), '0');
+		assert.strictEqual(codexClipRect?.getAttribute('width'), '12');
+		assert.strictEqual(claudeClipRect?.getAttribute('x'), '12');
+		assert.strictEqual(claudeClipRect?.getAttribute('width'), '12');
+
+		// Antigravity Magician's Hat perched on top
+		const agyGroup = svgA.querySelector('g[data-fusion-part="antigravity"]');
+		assert.ok(agyGroup, 'antigravity magician hat group exists');
+		assert.ok(agyGroup.querySelector('.aexus-fusion-agy-crown'), 'magician hat crown exists');
+		assert.ok(agyGroup.querySelector('.aexus-fusion-agy-arch'), 'antigravity levitation arch exists');
+		assert.ok(agyGroup.querySelector('.aexus-fusion-agy-band'), 'magician hatband ribbon exists');
+		assert.ok(agyGroup.querySelector('.aexus-fusion-agy-brim'), 'magician sweeping brim exists');
+
+		// Unique defs IDs across separate SVG instances (zero collisions on same page)
+		const idsA = [...svgA.querySelectorAll('defs [id]')].map(el => el.getAttribute('id')!);
+		const idsB = [...svgB.querySelectorAll('defs [id]')].map(el => el.getAttribute('id')!);
+		assert.strictEqual(idsA.length, 3, 'instance A defines 1 gradient + 2 clipPaths');
+		assert.strictEqual(idsB.length, 3, 'instance B defines 1 gradient + 2 clipPaths');
+		const combined = new Set([...idsA, ...idsB]);
+		assert.strictEqual(combined.size, 6, 'all defs IDs across instances are strictly unique');
 	});
 });

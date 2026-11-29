@@ -50,6 +50,10 @@ export interface IAdeCloudHostConnectionCheck {
 	readonly remoteUname?: string;
 	readonly os?: AdeCloudHostOs;
 	readonly latencyMs: number;
+	readonly cpuUtilPct?: number;
+	readonly memUsedPct?: number;
+	readonly gpuUtilPct?: number;
+	readonly listeningPorts?: readonly number[];
 	readonly error?: string;
 }
 
@@ -118,6 +122,57 @@ export interface IAdeRemoteScmStatusEntry {
 	readonly relativePath: string;
 	readonly status: 'M' | 'A' | 'D' | 'U' | 'R';
 	readonly staged: boolean;
+}
+
+export interface IAdeRemoteBatchProbeSpec {
+	readonly pids?: readonly number[];
+	readonly filePaths?: readonly string[];
+	readonly gitPaths?: readonly string[];
+	readonly persistentPrefixes?: readonly string[];
+	readonly checkGpu?: boolean;
+	readonly checkPorts?: boolean;
+}
+
+export interface IAdeRemoteBatchProbeResult {
+	readonly remoteNowMs?: number;
+	readonly pidAlive: Readonly<Record<number, boolean>>;
+	readonly fileMtime: Readonly<Record<string, number | undefined>>;
+	readonly fileSignature?: Readonly<Record<string, string | undefined>>;
+	readonly gitHead: Readonly<Record<string, string | undefined>>;
+	readonly persistentSessions: Readonly<Record<string, { readonly aliveCount: number; readonly exitedCodes: readonly number[] }>>;
+	readonly gpuUtilPct?: number;
+	readonly listeningPorts?: readonly number[];
+}
+
+export interface IAdeRemotePortForwardResult {
+	readonly authority: string;
+	readonly remotePort: number;
+	readonly localPort: number;
+	readonly reused: boolean;
+}
+
+export interface IAdeRemoteGitWorktree {
+	readonly path: string;
+	readonly head?: string;
+	readonly branch?: string;
+	readonly bare?: boolean;
+	readonly detached?: boolean;
+	readonly locked?: boolean;
+	readonly prunable?: boolean;
+}
+
+export interface IAdeRemoteGitWorktreeAddOptions {
+	readonly worktreePath: string;
+	readonly branch: string;
+	readonly baseRef?: string;
+	readonly createBranch?: boolean;
+	readonly linkDependencies?: boolean;
+	readonly copyEnvFiles?: boolean;
+}
+
+export interface IAdeRemoteFileChunk {
+	readonly data: VSBuffer;
+	readonly eof: boolean;
 }
 
 export function sanitizeSshAlias(raw: string): string {
@@ -414,6 +469,168 @@ export function formatCloudHostTargetLabel(host: Pick<IAdeCloudHost, 'user' | 'h
 	return `${userPrefix}${host.hostName}${portSuffix}`;
 }
 
+export interface IParsedSshCommandFields {
+	name?: string;
+	alias?: string;
+	hostName?: string;
+	user?: string;
+	port?: string;
+	identityFile?: string;
+	proxyJump?: string;
+	strictHostKeyChecking?: '' | 'yes' | 'accept-new' | 'no';
+}
+
+/** Parses a pasted `ssh -p 2222 -i ~/.ssh/key -J bastion user@host` command into form fields. */
+export function parseSshCommandString(raw: string): IParsedSshCommandFields | undefined {
+	const trimmed = raw.trim();
+	if (!trimmed) {
+		return undefined;
+	}
+	const tokens: string[] = [];
+	let cur = '';
+	let quote: '\'' | '"' | undefined;
+	for (let i = 0; i < trimmed.length; i++) {
+		const ch = trimmed[i];
+		if (quote) {
+			if (ch === '\\' && quote === '"' && i + 1 < trimmed.length) {
+				cur += trimmed[++i];
+			} else if (ch === quote) {
+				quote = undefined;
+			} else {
+				cur += ch;
+			}
+		} else if (ch === '\'' || ch === '"') {
+			quote = ch;
+		} else if (/\s/.test(ch)) {
+			if (cur) {
+				tokens.push(cur);
+				cur = '';
+			}
+		} else {
+			cur += ch;
+		}
+	}
+	if (cur) {
+		tokens.push(cur);
+	}
+	if (tokens.length === 0) {
+		return undefined;
+	}
+	let idx = 0;
+	if (/^(?:\/.*\/)?ssh(?:\.exe)?$/i.test(tokens[0])) {
+		idx = 1;
+	}
+	const result: IParsedSshCommandFields = {};
+	const skipArgFlags = new Set(['-F', '-L', '-R', '-D', '-W', '-b', '-c', '-e', '-m', '-S', '-w', '-B', '-E', '-I', '-Q']);
+	let destination: string | undefined;
+
+	for (; idx < tokens.length; idx++) {
+		const tok = tokens[idx];
+		if (tok === '--') {
+			destination = tokens[idx + 1];
+			break;
+		}
+		if (tok === '-p' && idx + 1 < tokens.length) {
+			const p = Number.parseInt(tokens[++idx], 10);
+			if (Number.isInteger(p) && p > 0 && p <= 65535) {
+				result.port = String(p);
+			}
+		} else if (/^-p\d+$/.test(tok)) {
+			const p = Number.parseInt(tok.slice(2), 10);
+			if (Number.isInteger(p) && p > 0 && p <= 65535) {
+				result.port = String(p);
+			}
+		} else if (tok === '-i' && idx + 1 < tokens.length) {
+			result.identityFile = tokens[++idx];
+		} else if (tok.startsWith('-i') && tok.length > 2) {
+			result.identityFile = tok.slice(2);
+		} else if (tok === '-J' && idx + 1 < tokens.length) {
+			result.proxyJump = tokens[++idx];
+		} else if (tok.startsWith('-J') && tok.length > 2) {
+			result.proxyJump = tok.slice(2);
+		} else if (tok === '-l' && idx + 1 < tokens.length) {
+			result.user = tokens[++idx];
+		} else if (tok === '-o' && idx + 1 < tokens.length) {
+			const opt = tokens[++idx];
+			const m = /^StrictHostKeyChecking=(yes|accept-new|no)$/i.exec(opt);
+			if (m) {
+				result.strictHostKeyChecking = m[1].toLowerCase() as 'yes' | 'accept-new' | 'no';
+			}
+		} else if (skipArgFlags.has(tok)) {
+			idx++;
+		} else if (tok.startsWith('-')) {
+			continue;
+		} else if (!destination) {
+			destination = tok;
+		}
+	}
+
+	if (!destination) {
+		return Object.keys(result).length > 0 ? result : undefined;
+	}
+	let target = destination.trim();
+	if (target.startsWith('ssh://')) {
+		target = target.slice('ssh://'.length).replace(/\/.*$/, '');
+	}
+	if (target.includes('@')) {
+		const atIdx = target.lastIndexOf('@');
+		const u = target.slice(0, atIdx).trim();
+		if (u && !result.user) {
+			result.user = u;
+		}
+		target = target.slice(atIdx + 1).trim();
+	}
+	const ipv6Match = /^\[([^\]]+)\](?::(\d+))?$/.exec(target);
+	if (ipv6Match) {
+		result.hostName = ipv6Match[1];
+		if (ipv6Match[2] && !result.port) {
+			result.port = ipv6Match[2];
+		}
+	} else {
+		const portMatch = /^([^:]+):(\d+)$/.exec(target);
+		if (portMatch) {
+			result.hostName = portMatch[1];
+			if (!result.port) {
+				result.port = portMatch[2];
+			}
+		} else {
+			result.hostName = target;
+		}
+	}
+	if (result.hostName) {
+		result.name = result.hostName;
+		result.alias = sanitizeSshAlias(result.hostName);
+	}
+	return result;
+}
+
+/** Compact single-line telemetry footer (`RTT · CPU% · RAM · GPU%`). */
+export function formatCloudHostTelemetryLine(host: Pick<IAdeCloudHost, 'lastTestStatus'>): string {
+	const check = host.lastTestStatus;
+	if (!check || !check.ok) {
+		return 'RTT —';
+	}
+	const parts: string[] = [`RTT ${check.latencyMs}ms`];
+	if (typeof check.cpuUtilPct === 'number' && Number.isFinite(check.cpuUtilPct)) {
+		parts.push(`CPU ${Math.round(check.cpuUtilPct)}%`);
+	}
+	if (typeof check.memUsedPct === 'number' && Number.isFinite(check.memUsedPct)) {
+		parts.push(`RAM ${Math.round(check.memUsedPct)}%`);
+	}
+	if (typeof check.gpuUtilPct === 'number' && Number.isFinite(check.gpuUtilPct)) {
+		parts.push(`GPU ${Math.round(check.gpuUtilPct)}%`);
+	}
+	return parts.join(' \u00b7 ');
+}
+
+/** Derives a safe remote folder name from a git repository URL. */
+export function deriveCloneFolderName(repoUrl: string): string {
+	const cleaned = repoUrl.trim().replace(/\/+$/, '').replace(/\.git$/i, '');
+	const segment = cleaned.split(/[/:]/).filter(Boolean).pop() ?? '';
+	const safe = segment.replace(/[^A-Za-z0-9._-]/g, '-').replace(/^-+/, '');
+	return safe || 'repo';
+}
+
 export const IAdeCloudHostBackendService = createDecorator<IAdeCloudHostBackendService>('adeCloudHostBackendService');
 
 export interface IAdeCloudHostBackendService {
@@ -437,6 +654,21 @@ export interface IAdeCloudHostBackendService {
 	remoteDelete(authority: string, remotePath: string, recursive: boolean): Promise<void>;
 	remoteRename(authority: string, fromPath: string, toPath: string, overwrite: boolean): Promise<void>;
 	remoteCopy(authority: string, fromPath: string, toPath: string, overwrite: boolean): Promise<void>;
+	remoteCrossHostCopy?(fromAuthority: string, fromPath: string, toAuthority: string, toPath: string, overwrite: boolean): Promise<void>;
+	remoteReadFileChunk?(authority: string, remotePath: string, offset: number, length: number): Promise<IAdeRemoteFileChunk>;
+	remoteBatchProbe?(authority: string, spec: IAdeRemoteBatchProbeSpec): Promise<IAdeRemoteBatchProbeResult>;
 	remoteGitStatus(authority: string, projectPath: string): Promise<readonly IAdeRemoteScmStatusEntry[]>;
 	remoteGitShowHead(authority: string, projectPath: string, relativePath: string): Promise<string>;
+	remoteGitStage?(authority: string, projectPath: string, relativePaths: readonly string[]): Promise<void>;
+	remoteGitUnstage?(authority: string, projectPath: string, relativePaths: readonly string[]): Promise<void>;
+	remoteGitDiscard?(authority: string, projectPath: string, relativePaths: readonly string[]): Promise<void>;
+	remoteGitCommit?(authority: string, projectPath: string, message: string): Promise<string>;
+	remoteGitClone?(authority: string, repoUrl: string, targetDir: string): Promise<string>;
+	ensureRemotePortForward?(authority: string, remotePort: number, preferredLocalPort?: number): Promise<IAdeRemotePortForwardResult>;
+	cancelRemotePortForward?(authority: string, remotePort: number): Promise<boolean>;
+	listRemotePortForwards?(authority?: string): Promise<readonly IAdeRemotePortForwardResult[]>;
+	remoteGitWorktreeList?(authority: string, projectPath: string): Promise<readonly IAdeRemoteGitWorktree[]>;
+	remoteGitWorktreeAdd?(authority: string, projectPath: string, options: IAdeRemoteGitWorktreeAddOptions): Promise<IAdeRemoteGitWorktree>;
+	remoteGitWorktreePrune?(authority: string, projectPath: string): Promise<void>;
+	remoteGitWorktreeDiskUsage?(authority: string, worktreePath: string): Promise<number>;
 }

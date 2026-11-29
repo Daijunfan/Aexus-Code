@@ -462,7 +462,7 @@ export class CommandDetectionCapability extends Disposable implements ICommandDe
 
 	serialize(): ISerializedCommandDetectionCapability {
 		const commands: ISerializedTerminalCommand[] = this.commands.map(e => e.serialize(this.__isCommandStorageDisabled));
-		const partialCommand = this._currentCommand.serialize(this._cwd);
+		const partialCommand = this._currentCommand.serialize(this._cwd, this.__isCommandStorageDisabled);
 		if (partialCommand) {
 			commands.push(partialCommand);
 		}
@@ -485,14 +485,34 @@ export class CommandDetectionCapability extends Disposable implements ICommandDe
 		for (const e of serialized.commands) {
 			// Partial command
 			if (!e.endLine) {
-				// Check for invalid command
-				const marker = e.startLine !== undefined ? this._terminal.registerMarker(e.startLine - (buffer.baseY + buffer.cursorY)) : undefined;
+				// Check for invalid command; fall back to top-of-buffer line 0 if scrollback overflowed for an already-executed command
+				const isExecutedPartialCommand = e.executedLine !== undefined || Boolean(e.command);
+				let marker = (e.startLine !== undefined && e.startLine >= 0)
+					? this._terminal.registerMarker(e.startLine - (buffer.baseY + buffer.cursorY))
+					: undefined;
+				if (!marker && e.startLine !== undefined && isExecutedPartialCommand) {
+					marker = this._terminal.registerMarker(-(buffer.baseY + buffer.cursorY));
+				}
 				if (!marker) {
 					continue;
 				}
-				this._currentCommand.commandStartMarker = e.startLine !== undefined ? this._terminal.registerMarker(e.startLine - (buffer.baseY + buffer.cursorY)) : undefined;
+				this._currentCommand.commandStartMarker = marker;
 				this._currentCommand.commandStartX = e.startX;
-				this._currentCommand.promptStartMarker = e.promptStartLine !== undefined ? this._terminal.registerMarker(e.promptStartLine - (buffer.baseY + buffer.cursorY)) : undefined;
+				this._currentCommand.promptStartMarker = (e.promptStartLine !== undefined && e.promptStartLine >= 0)
+					? this._terminal.registerMarker(e.promptStartLine - (buffer.baseY + buffer.cursorY))
+					: undefined;
+				if (e.executedLine !== undefined) {
+					const executedMarker = e.executedLine >= 0
+						? this._terminal.registerMarker(e.executedLine - (buffer.baseY + buffer.cursorY))
+						: undefined;
+					this._currentCommand.commandExecutedMarker = executedMarker ?? marker;
+					this._currentCommand.commandExecutedX = e.executedX;
+				}
+				if (e.command && !this.__isCommandStorageDisabled) {
+					this._currentCommand.command = e.command;
+					this._currentCommand.commandLineConfidence = e.commandLineConfidence;
+					this._currentCommand.isTrusted = e.isTrusted;
+				}
 				this._cwd = e.cwd;
 				// eslint-disable-next-line local/code-no-dangerous-type-assertions
 				this._onCommandStarted.fire({ marker } as ITerminalCommand);

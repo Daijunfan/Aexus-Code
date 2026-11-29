@@ -32,7 +32,7 @@ import { disposableTimeout } from '../../../../base/common/async.js';
 import { ElementsDragAndDropData, ListViewTargetSector, NativeDragAndDropData } from '../../../../base/browser/ui/list/listView.js';
 import { URI } from '../../../../base/common/uri.js';
 import { getColorClass, getIconId, getUriClasses } from './terminalIcon.js';
-import { getTerminalOsTooltip, renderTerminalOsIcon, resolveTerminalOsIconKind, shouldShowTerminalOsIcon } from './terminalOsIcon.js';
+import { getTerminalOsTooltip, onDidChangeTerminalOsMetadata, renderTerminalOsIcon, resolveTerminalOsIconKind, shouldShowTerminalOsIcon } from './terminalOsIcon.js';
 import { IEditableData } from '../../../common/views.js';
 import { InlineEditInputBox } from '../../../browser/parts/views/inlineEditInputBox.js';
 import { CodeDataTransfers, containsDragType, getPathForFile } from '../../../../platform/dnd/browser/dnd.js';
@@ -130,6 +130,7 @@ export class TerminalTabList extends WorkbenchList<ITerminalInstance> {
 			this._terminalService.onAnyInstancePrimaryStatusChange(() => this.refresh()),
 			this._terminalService.onDidChangeConnectionState(() => this.refresh()),
 			this._themeService.onDidColorThemeChange(() => this.refresh()),
+			onDidChangeTerminalOsMetadata(() => this.refresh()),
 			this._terminalGroupService.onDidChangeActiveInstance(e => {
 				if (e) {
 					const i = this._terminalGroupService.instances.indexOf(e);

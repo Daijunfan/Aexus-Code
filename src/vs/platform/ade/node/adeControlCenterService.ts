@@ -78,6 +78,7 @@ import {
 	IAdeDeletedAgentArchive,
 	IAdeDepartment,
 	IAdeEdgeTransferRecord,
+	IAdeModelProbeResult,
 	IAdeProjectHostEntry,
 	IAdeProjectSnapshot,
 	IAdeProjectSummaryItem,
@@ -360,6 +361,15 @@ export class AdeControlCenterService extends Disposable implements IAdeShutdownA
 	private readonly deletingProjects = new Set<string>();
 	private readonly deletingWhiteboards = new Set<string>();
 	private readonly healedProjectDbs = new Map<string, Promise<void>>();
+	private readonly healedProjectDbPaths = new Set<string>();
+	private hostCatalogVersion = 1;
+	private readonly projectHostsSyncedVersion = new Map<string, number>();
+	private readonly projectSnapshotCache = new Map<string, {
+		readonly db: AdeSingleSqliteDatabase;
+		readonly dbRev: number;
+		readonly hostCatalogVersion: number;
+		readonly snapshot: IAdeProjectSnapshot;
+	}>();
 	private startupHealPromise: Promise<void> | undefined;
 	private shuttingDown = false;
 	private _isDisposed = false;
@@ -388,6 +398,7 @@ export class AdeControlCenterService extends Disposable implements IAdeShutdownA
 		this.engineProber = new AdeEngineProbeService({
 			cloudHostService: this.cloudHosts,
 			customLocalProber: options?.customLocalEngineProber,
+			swrCachePath: path.join(this.adeHomeDir, 'cache', 'engine-probe-swr.json'),
 		});
 		this.controlServer = new AdeControlServer(
 			(caller, command, args, idempKey) => this.executeCliCommand(caller, command, args, idempKey),
@@ -405,6 +416,8 @@ export class AdeControlCenterService extends Disposable implements IAdeShutdownA
 
 		if (this.cloudHosts) {
 			this._register(this.cloudHosts.onDidChangeHosts(() => {
+				this.hostCatalogVersion++;
+				this.projectSnapshotCache.clear();
 				this.engineProber.invalidateCache();
 				this.storageEngine.invalidateHostMappingCache();
 				this.syspromptSync.invalidateRemoteSyspromptCache();
@@ -484,12 +497,14 @@ export class AdeControlCenterService extends Disposable implements IAdeShutdownA
 	}
 
 	private fireDidChangeCatalog(): void {
+		this.projectSnapshotCache.clear();
 		if (this.canEmitEvents()) {
 			this._onDidChangeCatalog.fire();
 		}
 	}
 
 	private fireDidChangeProject(projectId: string): void {
+		this.projectSnapshotCache.delete(projectId);
 		if (this.canEmitEvents()) {
 			this._onDidChangeProject.fire({ projectId });
 		}
@@ -533,12 +548,22 @@ export class AdeControlCenterService extends Disposable implements IAdeShutdownA
 		if (this.shuttingDown || this._isDisposed || this.isProjectDeletingOrRemoved(projectId)) {
 			return Promise.resolve();
 		}
+		if (this.healedProjectDbPaths.has(pdb.dbPath)) {
+			return Promise.resolve();
+		}
 		let healTask = this.healedProjectDbs.get(projectId);
 		if (!healTask) {
-			healTask = this.healStaleTransferringInDb(projectId, pdb).catch(err => {
-				this.healedProjectDbs.delete(projectId);
-				throw err;
-			});
+			healTask = this.healStaleTransferringInDb(projectId, pdb)
+				.then(() => {
+					if (!this.isProjectDeletingOrRemoved(projectId)) {
+						this.healedProjectDbPaths.add(pdb.dbPath);
+					}
+				})
+				.catch(err => {
+					this.healedProjectDbPaths.delete(pdb.dbPath);
+					this.healedProjectDbs.delete(projectId);
+					throw err;
+				});
 			this.healedProjectDbs.set(projectId, healTask);
 		}
 		return healTask;
@@ -1027,8 +1052,11 @@ export class AdeControlCenterService extends Disposable implements IAdeShutdownA
 						 VALUES (?, ?, ?, ?, ?, 0, 'idle', 'TD', ?, ?)`,
 						[projectId, folder.folder_id, folder.folder_uri, projectName, defaultTicketHost, now, now],
 					);
+					const hostVer = this.hostCatalogVersion;
 					await this.syncProjectHostsTableInTx(tx);
+					this.projectHostsSyncedVersion.set(projectId, hostVer);
 				});
+				this.healedProjectDbPaths.add(pdb.dbPath);
 				this.healedProjectDbs.set(projectId, Promise.resolve());
 
 				this.fireDidChangeCatalog();
@@ -1314,7 +1342,10 @@ export class AdeControlCenterService extends Disposable implements IAdeShutdownA
 
 				await this.storageEngine.enqueueTombstones(tombstones);
 
+				this.healedProjectDbPaths.delete(this.sqliteStore.getProjectDbPath(projectId));
 				this.healedProjectDbs.delete(projectId);
+				this.projectHostsSyncedVersion.delete(projectId);
+				this.projectSnapshotCache.delete(projectId);
 				for (const wbKey of [...this.deletingWhiteboards]) {
 					if (wbKey.startsWith(migPrefix)) {
 						this.deletingWhiteboards.delete(wbKey);
@@ -1361,6 +1392,15 @@ export class AdeControlCenterService extends Disposable implements IAdeShutdownA
 			if (this.isProjectDeletingOrRemoved(projectId)) {
 				return undefined;
 			}
+			const cachedSnap = this.projectSnapshotCache.get(projectId);
+			if (
+				cachedSnap
+				&& cachedSnap.db === pdb
+				&& cachedSnap.dbRev === pdb.mutationRevision
+				&& cachedSnap.hostCatalogVersion === this.hostCatalogVersion
+			) {
+				return cachedSnap.snapshot;
+			}
 			return pdb.withLock(async runner => {
 			const metaRow = await runner.get<{
 				project_id: string;
@@ -1375,9 +1415,14 @@ export class AdeControlCenterService extends Disposable implements IAdeShutdownA
 				updated_at: number;
 			}>(`SELECT * FROM project_meta WHERE project_id = ?`, [projectId]);
 			if (!metaRow) {
+				this.projectSnapshotCache.delete(projectId);
 				return undefined;
 			}
-			await this.syncProjectHostsTableInTx(runner);
+			if (this.cloudHosts && this.projectHostsSyncedVersion.get(projectId) !== this.hostCatalogVersion) {
+				const hostVer = this.hostCatalogVersion;
+				await this.syncProjectHostsTableInTx(runner);
+				this.projectHostsSyncedVersion.set(projectId, hostVer);
+			}
 			const hostRows = await runner.all<{
 				host_id: string;
 				ip: string;
@@ -1508,7 +1553,7 @@ export class AdeControlCenterService extends Disposable implements IAdeShutdownA
 				updated_at: t.updated_at,
 			}));
 
-				return {
+				const snapshot: IAdeProjectSnapshot = {
 					meta: metaRow,
 					hosts,
 					agents,
@@ -1519,6 +1564,13 @@ export class AdeControlCenterService extends Disposable implements IAdeShutdownA
 					tickets,
 					edge_latest_transfer_at: edgeLatest,
 				};
+				this.projectSnapshotCache.set(projectId, {
+					db: pdb,
+					dbRev: pdb.mutationRevision,
+					hostCatalogVersion: this.hostCatalogVersion,
+					snapshot,
+				});
+				return snapshot;
 			});
 		});
 	}
@@ -1572,11 +1624,15 @@ export class AdeControlCenterService extends Disposable implements IAdeShutdownA
 		return this.trackServiceCall(() => this.engineProber.probeEngines(host));
 	}
 
-	async probeModels(host: string, engine: string): Promise<{ readonly models: readonly string[]; readonly efforts: readonly string[] }> {
+	async probeModels(host: string, engine: string): Promise<IAdeModelProbeResult> {
 		this.assertNotShuttingDown();
 		return this.trackServiceCall(async () => {
 			const res = await this.engineProber.probeModels(host, engine);
-			return { models: res.models, efforts: res.efforts };
+			return {
+				models: res.models,
+				efforts: res.efforts,
+				...(res.effortsByModel ? { effortsByModel: res.effortsByModel } : {}),
+			};
 		});
 	}
 

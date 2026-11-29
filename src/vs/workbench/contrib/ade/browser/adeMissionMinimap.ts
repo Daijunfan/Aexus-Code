@@ -44,6 +44,7 @@ export interface IMinimapDepartmentBounds {
 
 export interface IMissionMinimapCallbacks {
 	onNavigateToWorldCenter(worldX: number, worldY: number): void;
+	onZoomByFactor?(factor: number): void;
 }
 
 export interface IMissionMinimapSyncOptions {
@@ -66,17 +67,20 @@ export class AdeMissionMinimap extends Disposable {
 	private readonly deptsLayerEl: SVGGElement;
 	private readonly edgesLayerEl: SVGGElement;
 	private readonly nodesLayerEl: SVGGElement;
+	private readonly pulseLayerEl: SVGGElement;
 	private readonly viewportRectEl: SVGRectElement;
 	private readonly dragDisposables = this._register(new DisposableStore());
 
 	private readonly deptRectById = new Map<string, SVGRectElement>();
 	private readonly edgeLineById = new Map<string, SVGLineElement>();
 	private readonly nodeRectById = new Map<string, SVGRectElement>();
+	private readonly pulseDotById = new Map<string, SVGCircleElement>();
 	private selectedNodeIds = new Set<string>();
 
 	private userVisible = true;
 	private hasGraphNodes = false;
 	private dragging = false;
+	private cachedSvgRect: DOMRect | undefined;
 	private dragGrabOffsetWorldX = 0;
 	private dragGrabOffsetWorldY = 0;
 
@@ -112,6 +116,7 @@ export class AdeMissionMinimap extends Disposable {
 		this.deptsLayerEl = minimapSvgEl('g', { class: 'ade-mission-minimap-depts' });
 		this.edgesLayerEl = minimapSvgEl('g', { class: 'ade-mission-minimap-edges' });
 		this.nodesLayerEl = minimapSvgEl('g', { class: 'ade-mission-minimap-nodes' });
+		this.pulseLayerEl = minimapSvgEl('g', { class: 'ade-mission-minimap-pulses' });
 		this.viewportRectEl = minimapSvgEl('rect', {
 			class: 'ade-mission-minimap-viewport',
 			'data-ade-minimap-viewport': 'true',
@@ -124,11 +129,12 @@ export class AdeMissionMinimap extends Disposable {
 		this.svgEl.appendChild(this.deptsLayerEl);
 		this.svgEl.appendChild(this.edgesLayerEl);
 		this.svgEl.appendChild(this.nodesLayerEl);
+		this.svgEl.appendChild(this.pulseLayerEl);
 		this.svgEl.appendChild(this.viewportRectEl);
 		this.containerEl.appendChild(this.svgEl);
 
 		const clientPointToWorld = (clientX: number, clientY: number): { readonly worldX: number; readonly worldY: number } | undefined => {
-			const rect = this.svgEl.getBoundingClientRect();
+			const rect = this.cachedSvgRect ?? this.svgEl.getBoundingClientRect();
 			if (rect.width <= 0 || rect.height <= 0 || this.boundsScale <= 0) {
 				return undefined;
 			}
@@ -162,6 +168,7 @@ export class AdeMissionMinimap extends Disposable {
 				return;
 			}
 			this.dragging = false;
+			this.cachedSvgRect = undefined;
 			this.dragGrabOffsetWorldX = 0;
 			this.dragGrabOffsetWorldY = 0;
 			this.dragDisposables.clear();
@@ -174,13 +181,25 @@ export class AdeMissionMinimap extends Disposable {
 			}
 		};
 
+		this._register(addDisposableListener(this.containerEl, EventType.WHEEL, (e: WheelEvent) => {
+			e.preventDefault();
+			e.stopPropagation();
+			if (!this.callbacks.onZoomByFactor || e.deltaY === 0) {
+				return;
+			}
+			this.callbacks.onZoomByFactor(e.deltaY < 0 ? 1.15 : 1 / 1.15);
+		}, { passive: false }));
+
 		this._register(addDisposableListener(this.containerEl, EventType.POINTER_DOWN, (e: PointerEvent) => {
 			if (e.button !== 0) {
 				return;
 			}
 			e.stopPropagation();
+			// Cache getBoundingClientRect() once on pointerdown to eliminate per-frame layout reads during drag
+			this.cachedSvgRect = this.svgEl.getBoundingClientRect();
 			const pt = clientPointToWorld(e.clientX, e.clientY);
 			if (!pt) {
+				this.cachedSvgRect = undefined;
 				return;
 			}
 			this.dragging = true;
@@ -286,12 +305,7 @@ export class AdeMissionMinimap extends Disposable {
 			minY = Math.min(minY, pos.y - sz.height / 2);
 			maxY = Math.max(maxY, pos.y + sz.height / 2);
 		}
-		for (const dept of options?.departmentBounds ?? []) {
-			minX = Math.min(minX, dept.minX);
-			maxX = Math.max(maxX, dept.maxX);
-			minY = Math.min(minY, dept.minY);
-			maxY = Math.max(maxY, dept.maxY);
-		}
+		// Department bounding backgrounds intentionally omitted per clean canvas design
 		if (!Number.isFinite(minX)) {
 			this.hasGraphNodes = false;
 			this.containerEl.hidden = true;
@@ -310,35 +324,11 @@ export class AdeMissionMinimap extends Disposable {
 		const toX = (wx: number) => this.boundsOffsetX + (wx - this.boundsMinX) * this.boundsScale;
 		const toY = (wy: number) => this.boundsOffsetY + (wy - this.boundsMinY) * this.boundsScale;
 
-		// 1. Department bounding frames
-		const seenDepts = new Set<string>();
-		for (const dept of options?.departmentBounds ?? []) {
-			seenDepts.add(dept.id);
-			let rect = this.deptRectById.get(dept.id);
-			if (!rect) {
-				rect = minimapSvgEl('rect', { class: 'ade-mission-minimap-dept', 'data-minimap-dept': dept.id, rx: '3', ry: '3' });
-				this.deptsLayerEl.appendChild(rect);
-				this.deptRectById.set(dept.id, rect);
-			}
-			const x = toX(dept.minX);
-			const y = toY(dept.minY);
-			const w = Math.max(4, (dept.maxX - dept.minX) * this.boundsScale);
-			const h = Math.max(4, (dept.maxY - dept.minY) * this.boundsScale);
-			rect.setAttribute('x', x.toFixed(1));
-			rect.setAttribute('y', y.toFixed(1));
-			rect.setAttribute('width', w.toFixed(1));
-			rect.setAttribute('height', h.toFixed(1));
-			if (dept.colorHex) {
-				rect.style.stroke = dept.colorHex;
-			} else {
-				rect.style.removeProperty('stroke');
-			}
-		}
-		for (const [id, el] of [...this.deptRectById.entries()]) {
-			if (!seenDepts.has(id)) {
+		if (this.deptRectById.size > 0) {
+			for (const el of this.deptRectById.values()) {
 				el.remove();
-				this.deptRectById.delete(id);
 			}
+			this.deptRectById.clear();
 		}
 
 		// 2. Edges
@@ -371,8 +361,9 @@ export class AdeMissionMinimap extends Disposable {
 			}
 		}
 
-		// 3. Nodes (`data-minimap-shape="rect"` preserved on all staff & whiteboard cards)
+		// 3. Nodes (`data-minimap-shape="rect"` preserved on all staff & whiteboard cards) + Active status pulse dots
 		const seenNodes = new Set<string>();
+		const seenActivePulses = new Set<string>();
 		for (const node of nodes) {
 			const pos = positions.get(node.id);
 			const sz = sizeById.get(node.id);
@@ -382,15 +373,18 @@ export class AdeMissionMinimap extends Disposable {
 			seenNodes.add(node.id);
 			const isWhiteboard = node.kind === 'whiteboard' || Boolean(options?.whiteboardNodeIds?.has(node.id));
 			const rawState = options?.nodeStates?.[node.id] ?? 'idle';
+			const customHex = resolveAdeNodeColorHex(options?.nodeColors?.[node.id] ?? node.color);
 			const cls = [
 				'ade-mission-minimap-node',
 				isWhiteboard ? 'kind-whiteboard' : `kind-${safeMinimapSlug(node.kind)}`,
 				`state-${safeMinimapSlug(rawState.replace(/_/g, '-'))}`,
+				customHex ? 'has-custom-color' : '',
 				this.selectedNodeIds.has(node.id) ? 'is-selected' : '',
 			].filter(Boolean).join(' ');
 			const w = Math.max(7, sz.width * this.boundsScale);
 			const h = Math.max(4.5, sz.height * this.boundsScale);
-			const customHex = resolveAdeNodeColorHex(options?.nodeColors?.[node.id] ?? node.color);
+			const rx = toX(pos.x) - w / 2;
+			const ry = toY(pos.y) - h / 2;
 
 			let rect = this.nodeRectById.get(node.id);
 			if (!rect) {
@@ -411,24 +405,48 @@ export class AdeMissionMinimap extends Disposable {
 			} else {
 				rect.removeAttribute('data-minimap-kind');
 			}
-			rect.setAttribute('x', (toX(pos.x) - w / 2).toFixed(1));
-			rect.setAttribute('y', (toY(pos.y) - h / 2).toFixed(1));
+			rect.setAttribute('x', rx.toFixed(1));
+			rect.setAttribute('y', ry.toFixed(1));
 			rect.setAttribute('width', w.toFixed(1));
 			rect.setAttribute('height', h.toFixed(1));
 			if (customHex) {
-				rect.style.fill = customHex;
-				rect.style.fillOpacity = rawState === 'active' || rawState === 'working' ? '0.92' : '0.68';
-				rect.style.stroke = customHex;
-			} else {
+				rect.style.setProperty('--ade-mission-accent', customHex);
 				rect.style.removeProperty('fill');
 				rect.style.removeProperty('fill-opacity');
 				rect.style.removeProperty('stroke');
+			} else {
+				rect.style.removeProperty('--ade-mission-accent');
+				rect.style.removeProperty('fill');
+				rect.style.removeProperty('fill-opacity');
+				rect.style.removeProperty('stroke');
+			}
+
+			if (!isWhiteboard && (rawState === 'active' || rawState === 'working')) {
+				seenActivePulses.add(node.id);
+				let dot = this.pulseDotById.get(node.id);
+				if (!dot) {
+					dot = minimapSvgEl('circle', {
+						class: 'ade-mission-minimap-pulse-dot',
+						'data-minimap-pulse': node.id,
+						r: '2.4',
+					});
+					this.pulseLayerEl.appendChild(dot);
+					this.pulseDotById.set(node.id, dot);
+				}
+				dot.setAttribute('cx', (rx + w - 0.5).toFixed(1));
+				dot.setAttribute('cy', (ry + 0.5).toFixed(1));
 			}
 		}
 		for (const [id, el] of [...this.nodeRectById.entries()]) {
 			if (!seenNodes.has(id)) {
 				el.remove();
 				this.nodeRectById.delete(id);
+			}
+		}
+		for (const [id, dot] of [...this.pulseDotById.entries()]) {
+			if (!seenActivePulses.has(id)) {
+				dot.remove();
+				this.pulseDotById.delete(id);
 			}
 		}
 
@@ -439,7 +457,8 @@ export class AdeMissionMinimap extends Disposable {
 		this.deptRectById.clear();
 		this.edgeLineById.clear();
 		this.nodeRectById.clear();
-		for (const layer of [this.deptsLayerEl, this.edgesLayerEl, this.nodesLayerEl]) {
+		this.pulseDotById.clear();
+		for (const layer of [this.deptsLayerEl, this.edgesLayerEl, this.nodesLayerEl, this.pulseLayerEl]) {
 			while (layer.firstChild) {
 				layer.removeChild(layer.firstChild);
 			}

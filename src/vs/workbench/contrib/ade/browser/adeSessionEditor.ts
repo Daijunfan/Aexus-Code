@@ -13,6 +13,7 @@ import { ThemeIcon } from '../../../../base/common/themables.js';
 import { URI } from '../../../../base/common/uri.js';
 import { localize } from '../../../../nls.js';
 import { formatProjectDisplayPath } from '../../../../platform/ade/common/adeCloudHosts.js';
+import { ICommandService } from '../../../../platform/commands/common/commands.js';
 import { IEditorOptions } from '../../../../platform/editor/common/editor.js';
 import { ExtensionIdentifier } from '../../../../platform/extensions/common/extensions.js';
 import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
@@ -209,8 +210,10 @@ export class AdeSessionEditor extends EditorPane {
 	static readonly ID = 'workbench.editor.adeSession';
 	private container!: HTMLElement;
 	private readonly inputDisposables = this._register(new DisposableStore());
+	private readonly headerDisposables = this._register(new DisposableStore());
 	private readonly sessions: IAdeSessionsService | undefined;
 	private readonly adeEditors: IAdeEditorService | undefined;
+	private readonly commandService: ICommandService | undefined;
 	private activeSessionInput: AdeSessionEditorInput | undefined;
 
 	constructor(
@@ -222,12 +225,14 @@ export class AdeSessionEditor extends EditorPane {
 		@IInstantiationService instantiationService: IInstantiationService,
 	) {
 		super(AdeSessionEditor.ID, group, telemetryService, themeService, storageService);
-		[this.sessions, this.adeEditors] = instantiationService.invokeFunction(accessor => {
+		[this.sessions, this.adeEditors, this.commandService] = instantiationService.invokeFunction(accessor => {
 			let sessions: IAdeSessionsService | undefined;
 			let editors: IAdeEditorService | undefined;
+			let commands: ICommandService | undefined;
 			try { sessions = accessor.get(IAdeSessionsService); } catch { sessions = undefined; }
 			try { editors = accessor.get(IAdeEditorService); } catch { editors = undefined; }
-			return [sessions, editors] as const;
+			try { commands = accessor.get(ICommandService); } catch { commands = undefined; }
+			return [sessions, editors, commands] as const;
 		});
 		this._register(onDidChangeAdeLocale(() => {
 			if (this.activeSessionInput && this.container) {
@@ -248,6 +253,7 @@ export class AdeSessionEditor extends EditorPane {
 
 	private renderSessionInput(input: AdeSessionEditorInput): void {
 		this.inputDisposables.clear();
+		this.headerDisposables.clear();
 		clearNode(this.container);
 		this.container.classList.remove('has-header');
 
@@ -288,6 +294,7 @@ export class AdeSessionEditor extends EditorPane {
 	}
 
 	private renderLineageHeader(header: HTMLElement, agentId: string, projectId: string): void {
+		this.headerDisposables.clear();
 		clearNode(header);
 		const agent = this.projects.getAgent(agentId, projectId);
 		if (!agent) {
@@ -296,10 +303,16 @@ export class AdeSessionEditor extends EditorPane {
 		const lineage = resolveAdeAgentLineage(this.projects, agent);
 		const crumbs = append(header, $('nav.ade-session-breadcrumbs', { 'aria-label': adeBi(localize('adeSessionLineageAria', "Session Lineage"), '会话汇报链') }));
 		const addSeparator = () => append(crumbs, $('span.ade-session-crumb-sep', { 'aria-hidden': 'true' }, '\u203A'));
-		const projectCrumb = append(crumbs, $('span.ade-session-crumb.project', { title: formatProjectDisplayPath(agent.projectUri) }));
+		const projectCrumb = append(crumbs, $('button.ade-session-crumb.project', {
+			type: 'button',
+			title: `${formatProjectDisplayPath(agent.projectUri)}\n${adeBi(localize('adeSessionProjectCrumbTip', "Click to focus canvas · Alt+Click to open beside"), '点击定位画布 · Alt+点击 侧边分屏')}`,
+		}));
 		const projectIcon = append(projectCrumb, $('span.ade-session-crumb-icon', { 'aria-hidden': 'true' }));
 		projectIcon.classList.add(...ThemeIcon.asClassNameArray(agent.projectUri.scheme === 'file' ? Codicon.folder : Codicon.remote));
 		append(projectCrumb, $('span', {}, lineage.projectName));
+		this.headerDisposables.add(addDisposableListener(projectCrumb, EventType.CLICK, (e: MouseEvent) => {
+			void this.adeEditors?.openProjectPage(agent.projectId, { side: e.altKey });
+		}));
 
 		const ancestors = lineage.ancestors;
 		const visible: (IAdeAgent | 'ellipsis')[] = ancestors.length > 2
@@ -315,14 +328,30 @@ export class AdeSessionEditor extends EditorPane {
 			const ancestorLevel = formatLevelLabel(entry.level);
 			const crumb = append(crumbs, $('button.ade-session-crumb.ancestor', {
 				type: 'button',
-				title: adeBi(localize('adeSessionOpenAncestor', "Open {0} ({1})", entry.label, ancestorLevel), '打开 {0}（{1}）', entry.label, ancestorLevel),
+				title: adeBi(
+					localize('adeSessionFocusAncestor', "Click to focus {0} ({1}) on Canvas · Alt+Click to open beside", entry.label, ancestorLevel),
+					'点击在画布定位 {0}（{1}） · Alt+点击 侧边打开',
+					entry.label,
+					ancestorLevel,
+				),
 			}, entry.label));
-			this.inputDisposables.add(addDisposableListener(crumb, EventType.CLICK, () => {
-				void this.adeEditors?.openAgent(entry.id, { projectId: entry.projectId });
+			this.headerDisposables.add(addDisposableListener(crumb, EventType.CLICK, (e: MouseEvent) => {
+				if (e.altKey) {
+					void this.adeEditors?.openAgent(entry.id, { projectId: entry.projectId, side: true });
+				} else {
+					void this.adeEditors?.openProjectPage(entry.projectId, { focusNodeId: entry.id });
+				}
 			}));
 		}
 		addSeparator();
-		append(crumbs, $('span.ade-session-crumb.current', { 'aria-current': 'page' }, agent.label));
+		const currentCrumb = append(crumbs, $('button.ade-session-crumb.current', {
+			type: 'button',
+			'aria-current': 'page',
+			title: adeBi(localize('adeSessionFocusCurrent', "Click to focus {0} on Canvas · Alt+Click to open beside", agent.label), '点击在画布定位 {0} · Alt+点击 侧边分屏', agent.label),
+		}, agent.label));
+		this.headerDisposables.add(addDisposableListener(currentCrumb, EventType.CLICK, (e: MouseEvent) => {
+			void this.adeEditors?.openProjectPage(agent.projectId, { focusNodeId: agent.id, side: e.altKey });
+		}));
 
 		const clampedTier = Math.min(4, Math.max(1, agent.level));
 		append(header, $(`span.ade-session-rank-pill.tier-${clampedTier}`, {}, lineage.levelLabel));
@@ -339,15 +368,65 @@ export class AdeSessionEditor extends EditorPane {
 			append(chip, $('span.ade-session-engine-dot', { 'aria-hidden': 'true' }));
 			append(chip, $('span', {}, engineName));
 		}
-		const subordinates = this.projects.agents.filter(a => a.projectId === agent.projectId && a.parentId === agent.id).length;
+		const subordinateAgents = this.projects.agents.filter(a => a.projectId === agent.projectId && a.parentId === agent.id);
+		const subordinates = subordinateAgents.length;
 		if (subordinates > 0) {
-			const subPill = append(trailing, $('span.ade-session-subordinates-pill'));
+			const subPill = append(trailing, $('button.ade-session-subordinates-pill', {
+				type: 'button',
+				title: adeBi(localize('adeSessionSubordinatesTip', "Click to highlight subordinates on Canvas · Alt+Click to open beside"), '点击在画布高亮下级节点 · Alt+点击 侧边分屏'),
+			}));
 			const subIcon = append(subPill, $('span', { 'aria-hidden': 'true' }));
 			subIcon.classList.add(...ThemeIcon.asClassNameArray(Codicon.typeHierarchySub));
 			append(subPill, $('span', {}, subordinates === 1
 				? adeBi(localize('adeSessionOneSubordinate', "1 subordinate"), '1 个下级')
 				: adeBi(localize('adeSessionSubordinates', "{0} subordinates", subordinates), '{0} 个下级', subordinates)));
+			this.headerDisposables.add(addDisposableListener(subPill, EventType.CLICK, (e: MouseEvent) => {
+				void this.adeEditors?.openProjectPage(agent.projectId, {
+					focusNodeId: agent.id,
+					highlightNodeIds: subordinateAgents.map(sub => sub.id),
+					side: e.altKey,
+				});
+			}));
 		}
+
+		// Quick action buttons: Focus Canvas, Multi-Diff, Design Studio, Chat ⇄ PTY
+		const quickActions = append(trailing, $('div.ade-session-quick-actions'));
+		const addQuickBtn = (actionId: string, icon: ThemeIcon, label: string, onClick: (e: MouseEvent) => void) => {
+			const btn = append(quickActions, $('button.ade-session-quick-btn', {
+				type: 'button',
+				title: label,
+				'aria-label': label,
+				'data-ade-session-action': actionId,
+			})) as HTMLButtonElement;
+			const ico = append(btn, $('span', { 'aria-hidden': 'true' }));
+			ico.classList.add(...ThemeIcon.asClassNameArray(icon));
+			this.headerDisposables.add(addDisposableListener(btn, EventType.CLICK, onClick));
+		};
+
+		addQuickBtn(
+			'focus-canvas',
+			Codicon.typeHierarchySub,
+			adeBi(localize('adeSessionQuickFocusCanvas', "Focus Canvas (Alt+Click for side split)"), '定位画布（Alt+点击 侧边分屏）'),
+			e => { void this.adeEditors?.openProjectPage(agent.projectId, { focusNodeId: agent.id, side: e.altKey }); },
+		);
+		addQuickBtn(
+			'multi-diff',
+			Codicon.diffMultiple,
+			adeBi(localize('adeSessionQuickMultiDiff', "Multi-Diff Review"), '多文件 Diff 审查'),
+			() => { void this.commandService?.executeCommand('aexus.ade.openMultiDiff', agent.projectUri).catch(() => this.commandService?.executeCommand('workbench.view.scm')); },
+		);
+		addQuickBtn(
+			'design-studio',
+			Codicon.browser,
+			adeBi(localize('adeSessionQuickDesignStudio', "Design Studio / Browser Preview"), '设计工作室 / 浏览器预览'),
+			() => { void this.commandService?.executeCommand('workbench.action.browser.openOrList').catch(() => this.commandService?.executeCommand('workbench.action.browser.open')); },
+		);
+		addQuickBtn(
+			'chat-pty',
+			Codicon.terminal,
+			adeBi(localize('adeSessionQuickChatPty', "Chat ⇄ PTY Terminal"), '对话 ⇄ 终端 PTY'),
+			() => { void this.commandService?.executeCommand('workbench.action.terminal.focus'); },
+		);
 	}
 
 	private renderWarmup(host: HTMLElement, input: AdeSessionEditorInput): void {
@@ -404,6 +483,7 @@ export class AdeSessionEditor extends EditorPane {
 
 	override clearInput(): void {
 		this.activeSessionInput = undefined;
+		this.headerDisposables.clear();
 		this.inputDisposables.clear();
 		super.clearInput();
 	}
@@ -443,6 +523,9 @@ export class AdeExtensionWebviewEditorInput extends EditorInput {
 		super();
 		this._resource = AdeExtensionWebviewEditorInput.buildResource(undefined, agentId);
 		this._register(projects.onDidChange(() => this._onDidChangeLabel.fire()));
+		if (typeof sessions?.onDidChangeEngines === 'function') {
+			this._register(sessions.onDidChangeEngines(() => this._onDidChangeLabel.fire()));
+		}
 	}
 
 	override get resource(): URI {

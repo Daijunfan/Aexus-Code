@@ -5,6 +5,7 @@
 
 /* =========================================================================
  * AdeGlassSelect — Custom Glassmorphic Portal Dropdown (Zero Native OS Select)
+ * Sequoia Graphite (Dark) & Linear Ceramic (Light / HC-Light)
  * ========================================================================= */
 
 .ade-glass-select-trigger {
@@ -17,10 +18,10 @@
 	box-sizing: border-box;
 	padding: 5px 8px;
 	border-radius: var(--aexus-radius-sm, 6px);
-	border: 1px solid var(--vscode-input-border, color-mix(in srgb, var(--vscode-foreground) 16%, transparent));
-	background: color-mix(in srgb, var(--vscode-input-background, #111520) 86%, rgba(15, 23, 42, 0.72));
+	border: 1px solid rgba(255, 255, 255, 0.11);
+	background: rgba(255, 255, 255, 0.045);
 	backdrop-filter: var(--aexus-glass-filter, blur(14px) saturate(140%));
-	box-shadow: inset 0 1px 0 var(--aexus-highlight-top, rgba(255, 255, 255, 0.05));
+	box-shadow: var(--aexus-highlight-top, inset 0 1px 0 rgba(255, 255, 255, 0.05));
 	color: var(--vscode-input-foreground, var(--vscode-foreground));
 	font: inherit;
 	font-size: 11.5px;
@@ -36,15 +37,15 @@
 }
 
 .ade-glass-select-trigger:hover:not(:disabled):not(.is-disabled) {
-	border-color: var(--aexus-mode-ade-accent-border, rgba(56, 189, 248, 0.48));
-	background: color-mix(in srgb, var(--vscode-input-background, #141b29) 78%, rgba(30, 41, 59, 0.88));
+	border-color: rgba(255, 255, 255, 0.20);
+	background: rgba(255, 255, 255, 0.08);
 }
 
 .ade-glass-select-trigger.is-open {
 	border-color: var(--aexus-mode-ade-accent, #38bdf8);
 	box-shadow:
-		0 0 0 1px color-mix(in srgb, var(--aexus-mode-ade-accent, #38bdf8) 32%, transparent),
-		inset 0 1px 0 var(--aexus-highlight-top, rgba(255, 255, 255, 0.08));
+		0 0 0 1.5px color-mix(in srgb, var(--aexus-mode-ade-accent, #38bdf8) 28%, transparent),
+		var(--aexus-highlight-top, inset 0 1px 0 rgba(255, 255, 255, 0.08));
 }
 
 .ade-glass-select-trigger:focus-visible {
@@ -54,7 +55,7 @@
 
 .ade-glass-select-trigger:disabled,
 .ade-glass-select-trigger.is-disabled {
-	opacity: 0.6;
+	opacity: 0.58;
 	cursor: not-allowed;
 	filter: saturate(0.75);
 }
@@ -106,7 +107,9 @@
 .monaco-workbench.vs .ade-glass-select-trigger-icon.ade-os-macos,
 .monaco-workbench.hc-light .ade-glass-select-trigger-icon.ade-os-macos,
 .monaco-workbench.vs .ade-glass-select-option-icon.ade-os-macos,
-.monaco-workbench.hc-light .ade-glass-select-option-icon.ade-os-macos {
+.monaco-workbench.hc-light .ade-glass-select-option-icon.ade-os-macos,
+.ade-glass-select-portal.is-light-theme .ade-glass-select-option-icon.ade-os-macos,
+.ade-glass-select-portal.is-hc-light .ade-glass-select-option-icon.ade-os-macos {
 	color: #1d1d1f;
 }
 
@@ -180,15 +183,16 @@
 	flex-direction: column;
 	min-width: 168px;
 	max-width: min(440px, calc(100vw - 16px));
-	padding: 5px;
-	border-radius: var(--aexus-radius-md, 9px);
-	border: 1px solid color-mix(in srgb, var(--aexus-mode-ade-accent, #38bdf8) 34%, var(--vscode-widget-border, rgba(148, 163, 184, 0.28)));
-	background: var(--aexus-glass-bg, rgba(11, 16, 28, 0.92));
+	padding: 6px;
+	border-radius: 10px;
+	border: 1px solid rgba(255, 255, 255, 0.11);
+	background: linear-gradient(180deg, rgba(24, 27, 36, 0.96) 0%, rgba(19, 22, 30, 0.98) 100%);
 	backdrop-filter: blur(22px) saturate(165%);
 	box-shadow:
-		var(--aexus-shadow-3, 0 16px 40px rgba(0, 0, 0, 0.52)),
-		inset 0 1px 0 var(--aexus-highlight-top, rgba(255, 255, 255, 0.08));
-	color: var(--vscode-foreground);
+		0 2px 6px rgba(0, 0, 0, 0.36),
+		0 20px 44px -10px rgba(0, 0, 0, 0.68),
+		inset 0 1px 0 rgba(255, 255, 255, 0.06);
+	color: #f1f5f9;
 	font-size: 11.5px;
 	user-select: none;
 }
@@ -201,20 +205,21 @@
 	display: flex;
 	align-items: center;
 	gap: 6px;
-	padding: 4px 7px;
-	margin-bottom: 4px;
-	border-radius: var(--aexus-radius-sm, 6px);
-	border: 1px solid color-mix(in srgb, var(--vscode-foreground) 14%, transparent);
-	background: color-mix(in srgb, var(--vscode-input-background, #0b101b) 88%, rgba(9, 13, 22, 0.85));
+	padding: 5px 8px;
+	margin-bottom: 5px;
+	border-radius: 7px;
+	border: 1px solid rgba(255, 255, 255, 0.09);
+	background: rgba(255, 255, 255, 0.038);
 }
 
 .ade-glass-select-search-wrap:focus-within {
-	border-color: var(--aexus-mode-ade-accent, #38bdf8);
+	border-color: rgba(56, 189, 248, 0.48);
+	background: rgba(255, 255, 255, 0.055);
 }
 
 .ade-glass-select-search-icon {
 	font-size: 12px !important;
-	color: var(--vscode-descriptionForeground);
+	color: #8e9cb2;
 	flex-shrink: 0;
 }
 
@@ -224,7 +229,7 @@
 	border: none;
 	outline: none;
 	background: transparent;
-	color: var(--vscode-input-foreground, var(--vscode-foreground));
+	color: inherit;
 	font: inherit;
 	font-size: 11.5px;
 	line-height: 1.3;
@@ -232,7 +237,7 @@
 }
 
 .ade-glass-select-search-input::placeholder {
-	color: var(--vscode-input-placeholderForeground, var(--vscode-descriptionForeground));
+	color: #7c8798;
 }
 
 .ade-glass-select-search-clear {
@@ -244,7 +249,7 @@
 	display: inline-flex;
 	align-items: center;
 	justify-content: center;
-	color: var(--vscode-descriptionForeground);
+	color: #8e9cb2;
 	cursor: pointer;
 }
 
@@ -253,8 +258,8 @@
 }
 
 .ade-glass-select-search-clear:hover {
-	color: var(--vscode-foreground);
-	background: color-mix(in srgb, var(--vscode-foreground) 10%, transparent);
+	color: #f8fafc;
+	background: rgba(255, 255, 255, 0.08);
 }
 
 .ade-glass-select-list {
@@ -274,12 +279,11 @@
 	gap: 6px;
 	padding: 6px 8px 3px;
 	margin-top: 2px;
-	font-size: 10px;
-	font-weight: 700;
-	letter-spacing: 0.04em;
-	text-transform: uppercase;
-	color: color-mix(in srgb, var(--aexus-mode-ade-accent, #7dd3fc) 72%, var(--vscode-descriptionForeground));
-	border-top: 1px solid color-mix(in srgb, var(--vscode-foreground) 8%, transparent);
+	font-size: 10.5px;
+	font-weight: 600;
+	letter-spacing: 0.01em;
+	color: #8e9cb2;
+	border-top: 1px solid rgba(255, 255, 255, 0.06);
 }
 
 .ade-glass-select-group-header.is-first {
@@ -289,13 +293,13 @@
 }
 
 .ade-glass-select-group-count {
-	font-family: var(--vscode-editor-font-family);
+	font-variant-numeric: tabular-nums;
 	font-size: 9.5px;
 	font-weight: 600;
 	padding: 0 5px;
-	border-radius: var(--aexus-radius-pill, 999px);
-	background: color-mix(in srgb, var(--aexus-mode-ade-accent, #38bdf8) 14%, transparent);
-	color: var(--aexus-mode-ade-accent, #7dd3fc);
+	border-radius: 4px;
+	background: rgba(255, 255, 255, 0.065);
+	color: #cbd5e1;
 }
 
 .ade-glass-select-option {
@@ -306,11 +310,11 @@
 	align-items: center;
 	justify-content: space-between;
 	gap: 8px;
-	padding: 5px 8px;
-	border-radius: var(--aexus-radius-sm, 6px);
+	padding: 6px 8px;
+	border-radius: 7px;
 	border: 1px solid transparent;
 	background: transparent;
-	color: var(--vscode-foreground);
+	color: #e2e8f0;
 	font: inherit;
 	font-size: 11.5px;
 	text-align: left;
@@ -323,13 +327,15 @@
 
 .ade-glass-select-option:hover:not(:disabled):not(.is-disabled),
 .ade-glass-select-option.is-focused:not(:disabled):not(.is-disabled) {
-	background: color-mix(in srgb, var(--aexus-mode-ade-accent, #38bdf8) 14%, rgba(30, 41, 59, 0.7));
-	border-color: color-mix(in srgb, var(--aexus-mode-ade-accent, #38bdf8) 30%, transparent);
+	background: rgba(255, 255, 255, 0.065);
+	border-color: transparent;
+	color: #f8fafc;
 }
 
 .ade-glass-select-option.is-selected {
-	background: color-mix(in srgb, var(--aexus-mode-ade-accent, #38bdf8) 20%, rgba(15, 23, 42, 0.82));
-	border-color: color-mix(in srgb, var(--aexus-mode-ade-accent, #38bdf8) 52%, transparent);
+	background: rgba(56, 189, 248, 0.12);
+	border-color: rgba(56, 189, 248, 0.30);
+	color: #f8fafc;
 }
 
 .ade-glass-select-option:disabled,
@@ -353,7 +359,7 @@
 	width: 15px;
 	height: 15px;
 	flex-shrink: 0;
-	color: var(--vscode-descriptionForeground);
+	color: #94a3b8;
 }
 
 .ade-glass-select-option-icon svg {
@@ -399,7 +405,7 @@
 	white-space: nowrap;
 	font-family: var(--vscode-editor-font-family);
 	font-size: 10px;
-	color: var(--vscode-descriptionForeground);
+	color: #8e9cb2;
 }
 
 .ade-glass-select-option-right {
@@ -413,19 +419,355 @@
 	font-family: var(--vscode-editor-font-family);
 	font-size: 9.5px;
 	padding: 1px 5px;
-	border-radius: var(--aexus-radius-pill, 999px);
-	background: color-mix(in srgb, var(--vscode-foreground) 9%, transparent);
-	color: var(--vscode-descriptionForeground);
+	border-radius: 999px;
+	background: rgba(255, 255, 255, 0.075);
+	color: #94a3b8;
 }
 
 .ade-glass-select-option-check {
 	font-size: 12px !important;
-	color: var(--aexus-mode-ade-accent, #38bdf8);
+	color: #38bdf8;
 }
 
 .ade-glass-select-empty {
 	padding: 12px 10px;
 	text-align: center;
 	font-size: 11px;
-	color: var(--vscode-descriptionForeground);
+	color: #8e9cb2;
 }
+
+/* =========================================================================
+ * Light & High-Contrast Light Theme (.monaco-workbench.vs / .hc-light / Portal)
+ * ========================================================================= */
+
+.monaco-workbench.vs .ade-glass-select-trigger,
+.monaco-workbench.hc-light .ade-glass-select-trigger {
+	background: #ffffff;
+	border-color: rgba(15, 23, 42, 0.13);
+	color: #0f172a;
+	box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+}
+
+.monaco-workbench.vs .ade-glass-select-trigger:hover:not(:disabled):not(.is-disabled),
+.monaco-workbench.hc-light .ade-glass-select-trigger:hover:not(:disabled):not(.is-disabled) {
+	background: #f8fafc;
+	border-color: rgba(15, 23, 42, 0.22);
+}
+
+.monaco-workbench.vs .ade-glass-select-trigger.is-open,
+.monaco-workbench.hc-light .ade-glass-select-trigger.is-open {
+	border-color: #0284c7;
+	box-shadow: 0 0 0 2px rgba(2, 132, 199, 0.16);
+}
+
+.monaco-workbench.vs .ade-glass-select-trigger-trailing,
+.monaco-workbench.vs .ade-glass-select-trigger-icon,
+.monaco-workbench.vs .ade-glass-select-trigger-label.is-placeholder {
+	color: #475569;
+}
+
+.monaco-workbench.hc-light .ade-glass-select-trigger-trailing,
+.monaco-workbench.hc-light .ade-glass-select-trigger-icon,
+.monaco-workbench.hc-light .ade-glass-select-trigger-label.is-placeholder {
+	color: #334155;
+}
+
+.monaco-workbench.vs .ade-glass-select-trigger.is-open .ade-glass-select-trigger-trailing.is-chevron {
+	color: #0369a1;
+}
+
+.monaco-workbench.hc-light .ade-glass-select-trigger.is-open .ade-glass-select-trigger-trailing.is-chevron {
+	color: #0c4a6e;
+}
+
+.monaco-workbench.vs .ade-glass-select-portal,
+.monaco-workbench.hc-light .ade-glass-select-portal,
+.ade-glass-select-portal.is-light-theme,
+.ade-glass-select-portal.is-hc-light {
+	background: rgba(255, 255, 255, 0.96);
+	backdrop-filter: blur(22px) saturate(180%);
+	border-color: rgba(15, 23, 42, 0.11);
+	box-shadow:
+		0 18px 40px -8px rgba(15, 23, 42, 0.14),
+		0 4px 12px rgba(15, 23, 42, 0.06);
+	color: #0f172a;
+}
+
+.monaco-workbench.vs .ade-glass-select-search-wrap,
+.monaco-workbench.hc-light .ade-glass-select-search-wrap,
+.ade-glass-select-portal.is-light-theme .ade-glass-select-search-wrap,
+.ade-glass-select-portal.is-hc-light .ade-glass-select-search-wrap {
+	background: #f8fafc;
+	border-color: rgba(15, 23, 42, 0.10);
+	color: #0f172a;
+}
+
+.monaco-workbench.vs .ade-glass-select-search-wrap:focus-within,
+.monaco-workbench.hc-light .ade-glass-select-search-wrap:focus-within,
+.ade-glass-select-portal.is-light-theme .ade-glass-select-search-wrap:focus-within,
+.ade-glass-select-portal.is-hc-light .ade-glass-select-search-wrap:focus-within {
+	background: #ffffff;
+	border-color: #0284c7;
+}
+
+.monaco-workbench.vs .ade-glass-select-search-icon,
+.monaco-workbench.vs .ade-glass-select-search-clear,
+.ade-glass-select-portal.is-light-theme .ade-glass-select-search-icon,
+.ade-glass-select-portal.is-light-theme .ade-glass-select-search-clear,
+.monaco-workbench.vs .ade-glass-select-search-input::placeholder,
+.ade-glass-select-portal.is-light-theme .ade-glass-select-search-input::placeholder {
+	color: #475569;
+}
+
+.monaco-workbench.hc-light .ade-glass-select-search-icon,
+.monaco-workbench.hc-light .ade-glass-select-search-clear,
+.ade-glass-select-portal.is-hc-light .ade-glass-select-search-icon,
+.ade-glass-select-portal.is-hc-light .ade-glass-select-search-clear,
+.monaco-workbench.hc-light .ade-glass-select-search-input::placeholder,
+.ade-glass-select-portal.is-hc-light .ade-glass-select-search-input::placeholder {
+	color: #334155;
+}
+
+.monaco-workbench.vs .ade-glass-select-search-clear:hover,
+.monaco-workbench.hc-light .ade-glass-select-search-clear:hover,
+.ade-glass-select-portal.is-light-theme .ade-glass-select-search-clear:hover,
+.ade-glass-select-portal.is-hc-light .ade-glass-select-search-clear:hover {
+	color: #0f172a;
+	background: rgba(15, 23, 42, 0.08);
+}
+
+.monaco-workbench.vs .ade-glass-select-group-header,
+.ade-glass-select-portal.is-light-theme .ade-glass-select-group-header {
+	color: #475569;
+	border-top-color: rgba(15, 23, 42, 0.08);
+}
+
+.monaco-workbench.hc-light .ade-glass-select-group-header,
+.ade-glass-select-portal.is-hc-light .ade-glass-select-group-header {
+	color: #334155;
+	border-top-color: rgba(15, 23, 42, 0.14);
+}
+
+.monaco-workbench.vs .ade-glass-select-group-count,
+.ade-glass-select-portal.is-light-theme .ade-glass-select-group-count {
+	background: #f1f5f9;
+	color: #475569;
+}
+
+.monaco-workbench.hc-light .ade-glass-select-group-count,
+.ade-glass-select-portal.is-hc-light .ade-glass-select-group-count {
+	background: #f1f5f9;
+	color: #1e293b;
+}
+
+.monaco-workbench.vs .ade-glass-select-option,
+.monaco-workbench.hc-light .ade-glass-select-option,
+.ade-glass-select-portal.is-light-theme .ade-glass-select-option,
+.ade-glass-select-portal.is-hc-light .ade-glass-select-option {
+	color: #0f172a;
+}
+
+.monaco-workbench.vs .ade-glass-select-option:hover:not(:disabled):not(.is-disabled),
+.monaco-workbench.vs .ade-glass-select-option.is-focused:not(:disabled):not(.is-disabled),
+.monaco-workbench.hc-light .ade-glass-select-option:hover:not(:disabled):not(.is-disabled),
+.monaco-workbench.hc-light .ade-glass-select-option.is-focused:not(:disabled):not(.is-disabled),
+.ade-glass-select-portal.is-light-theme .ade-glass-select-option:hover:not(:disabled):not(.is-disabled),
+.ade-glass-select-portal.is-light-theme .ade-glass-select-option.is-focused:not(:disabled):not(.is-disabled),
+.ade-glass-select-portal.is-hc-light .ade-glass-select-option:hover:not(:disabled):not(.is-disabled),
+.ade-glass-select-portal.is-hc-light .ade-glass-select-option.is-focused:not(:disabled):not(.is-disabled) {
+	background: #f1f5f9;
+	border-color: transparent;
+	color: #0f172a;
+}
+
+.monaco-workbench.vs .ade-glass-select-option.is-selected,
+.ade-glass-select-portal.is-light-theme .ade-glass-select-option.is-selected {
+	background: rgba(2, 132, 199, 0.10);
+	border-color: rgba(2, 132, 199, 0.28);
+	color: #0369a1;
+}
+
+.monaco-workbench.hc-light .ade-glass-select-option.is-selected,
+.ade-glass-select-portal.is-hc-light .ade-glass-select-option.is-selected {
+	background: rgba(12, 74, 110, 0.10);
+	border-color: rgba(12, 74, 110, 0.38);
+	color: #0c4a6e;
+}
+
+.monaco-workbench.vs .ade-glass-select-option-icon,
+.monaco-workbench.vs .ade-glass-select-option-desc,
+.monaco-workbench.vs .ade-glass-select-empty,
+.ade-glass-select-portal.is-light-theme .ade-glass-select-option-icon,
+.ade-glass-select-portal.is-light-theme .ade-glass-select-option-desc,
+.ade-glass-select-portal.is-light-theme .ade-glass-select-empty,
+.monaco-workbench.vs .ade-glass-select-option:hover .ade-glass-select-option-desc,
+.monaco-workbench.vs .ade-glass-select-option.is-focused .ade-glass-select-option-desc,
+.ade-glass-select-portal.is-light-theme .ade-glass-select-option:hover .ade-glass-select-option-desc,
+.ade-glass-select-portal.is-light-theme .ade-glass-select-option.is-focused .ade-glass-select-option-desc {
+	color: #475569;
+}
+
+.monaco-workbench.hc-light .ade-glass-select-option-icon,
+.monaco-workbench.hc-light .ade-glass-select-option-desc,
+.monaco-workbench.hc-light .ade-glass-select-empty,
+.ade-glass-select-portal.is-hc-light .ade-glass-select-option-icon,
+.ade-glass-select-portal.is-hc-light .ade-glass-select-option-desc,
+.ade-glass-select-portal.is-hc-light .ade-glass-select-empty,
+.monaco-workbench.hc-light .ade-glass-select-option:hover .ade-glass-select-option-desc,
+.monaco-workbench.hc-light .ade-glass-select-option.is-focused .ade-glass-select-option-desc,
+.ade-glass-select-portal.is-hc-light .ade-glass-select-option:hover .ade-glass-select-option-desc,
+.ade-glass-select-portal.is-hc-light .ade-glass-select-option.is-focused .ade-glass-select-option-desc {
+	color: #334155;
+}
+
+.monaco-workbench.vs .ade-glass-select-option-badge,
+.ade-glass-select-portal.is-light-theme .ade-glass-select-option-badge {
+	background: #f1f5f9;
+	color: #475569;
+}
+
+.monaco-workbench.hc-light .ade-glass-select-option-badge,
+.ade-glass-select-portal.is-hc-light .ade-glass-select-option-badge {
+	background: #f1f5f9;
+	color: #1e293b;
+}
+
+.monaco-workbench.vs .ade-glass-select-option-check,
+.ade-glass-select-portal.is-light-theme .ade-glass-select-option-check {
+	color: #0369a1;
+}
+
+.monaco-workbench.hc-light .ade-glass-select-option-check,
+.ade-glass-select-portal.is-hc-light .ade-glass-select-option-check {
+	color: #0c4a6e;
+}
+
+.ade-glass-select-trigger-icon.ade-mission-engine-icon-svg,
+.ade-glass-select-option-icon.ade-mission-engine-icon-svg {
+	background-size: contain;
+	background-repeat: no-repeat;
+	background-position: center;
+}
+
+/* All 11 LLM Vendor Icons & All 8 Engine Fallback Icons inside Light & HC-Light Portals */
+.ade-glass-select-portal.is-light-theme svg .ade-llm-mono-ink,
+.ade-glass-select-portal.is-hc-light svg .ade-llm-mono-ink {
+	stroke: #0f172a;
+}
+
+.ade-glass-select-portal.is-light-theme svg .ade-llm-mono-ring,
+.ade-glass-select-portal.is-hc-light svg .ade-llm-mono-ring {
+	stroke: #334155;
+}
+
+.ade-glass-select-portal.is-light-theme svg .ade-llm-kimi-ring,
+.ade-glass-select-portal.is-light-theme svg .ade-llm-meta-ink {
+	stroke: #0369a1;
+}
+
+.ade-glass-select-portal.is-hc-light svg .ade-llm-kimi-ring,
+.ade-glass-select-portal.is-hc-light svg .ade-llm-meta-ink {
+	stroke: #0c4a6e;
+}
+
+.ade-glass-select-portal.is-light-theme svg .ade-llm-kimi-dot {
+	fill: #0369a1;
+}
+
+.ade-glass-select-portal.is-hc-light svg .ade-llm-kimi-dot {
+	fill: #0c4a6e;
+}
+
+.ade-glass-select-portal.is-light-theme svg .ade-llm-glm-box,
+.ade-glass-select-portal.is-hc-light svg .ade-llm-glm-box {
+	fill: #1d4ed8;
+	fill-opacity: 0.12;
+	stroke: #1d4ed8;
+}
+
+.ade-glass-select-portal.is-light-theme svg .ade-llm-glm-mark,
+.ade-glass-select-portal.is-hc-light svg .ade-llm-glm-mark {
+	stroke: #1e3a8a;
+}
+
+.ade-glass-select-portal.is-light-theme svg .ade-llm-qwen-core,
+.ade-glass-select-portal.is-hc-light svg .ade-llm-qwen-core {
+	fill: #ffffff;
+}
+
+.ade-glass-select-portal.is-light-theme svg .ade-llm-qwen-ray,
+.ade-glass-select-portal.is-hc-light svg .ade-llm-qwen-ray {
+	stroke: #312e81;
+}
+
+.ade-glass-select-portal.is-light-theme svg .ade-llm-qwen-stop-0 { stop-color: #6d28d9; }
+.ade-glass-select-portal.is-light-theme svg .ade-llm-qwen-stop-1 { stop-color: #4338ca; }
+.ade-glass-select-portal.is-light-theme svg .ade-llm-qwen-stop-2 { stop-color: #0369a1; }
+.ade-glass-select-portal.is-hc-light svg .ade-llm-qwen-stop-0 { stop-color: #4c1d95; }
+.ade-glass-select-portal.is-hc-light svg .ade-llm-qwen-stop-1 { stop-color: #312e81; }
+.ade-glass-select-portal.is-hc-light svg .ade-llm-qwen-stop-2 { stop-color: #0c4a6e; }
+
+.ade-glass-select-portal.is-light-theme svg .ade-llm-gemini-stop-0 { stop-color: #0369a1; }
+.ade-glass-select-portal.is-light-theme svg .ade-llm-gemini-stop-1 { stop-color: #1d4ed8; }
+.ade-glass-select-portal.is-light-theme svg .ade-llm-gemini-stop-2 { stop-color: #6d28d9; }
+.ade-glass-select-portal.is-hc-light svg .ade-llm-gemini-stop-0 { stop-color: #0c4a6e; }
+.ade-glass-select-portal.is-hc-light svg .ade-llm-gemini-stop-1 { stop-color: #1e3a8a; }
+.ade-glass-select-portal.is-hc-light svg .ade-llm-gemini-stop-2 { stop-color: #4c1d95; }
+
+.ade-glass-select-portal.is-light-theme svg .ade-llm-minimax-stop-0 { stop-color: #be123c; }
+.ade-glass-select-portal.is-light-theme svg .ade-llm-minimax-stop-1 { stop-color: #6d28d9; }
+.ade-glass-select-portal.is-hc-light svg .ade-llm-minimax-stop-0 { stop-color: #881337; }
+.ade-glass-select-portal.is-hc-light svg .ade-llm-minimax-stop-1 { stop-color: #4c1d95; }
+
+.ade-glass-select-portal.is-light-theme svg .ade-llm-openai-ink { fill: #047857; }
+.ade-glass-select-portal.is-hc-light svg .ade-llm-openai-ink { fill: #064e3b; }
+.ade-glass-select-portal.is-light-theme svg .ade-llm-anthropic-ink { fill: #c2410c; }
+.ade-glass-select-portal.is-hc-light svg .ade-llm-anthropic-ink { fill: #7c2d12; }
+.ade-glass-select-portal.is-light-theme svg .ade-llm-deepseek-ink { fill: #1d4ed8; }
+.ade-glass-select-portal.is-hc-light svg .ade-llm-deepseek-ink { fill: #1e3a8a; }
+
+.ade-glass-select-portal.is-light-theme svg .ade-llm-mistral-top { fill: #b45309; }
+.ade-glass-select-portal.is-light-theme svg .ade-llm-mistral-mid { fill: #c2410c; }
+.ade-glass-select-portal.is-light-theme svg .ade-llm-mistral-center,
+.ade-glass-select-portal.is-light-theme svg .ade-llm-mistral-low { fill: #9a3412; }
+.ade-glass-select-portal.is-light-theme svg .ade-llm-mistral-bot { fill: #b91c1c; }
+
+.ade-glass-select-portal.is-hc-light svg .ade-llm-mistral-top { fill: #78350f; }
+.ade-glass-select-portal.is-hc-light svg .ade-llm-mistral-mid,
+.ade-glass-select-portal.is-hc-light svg .ade-llm-mistral-center { fill: #9a3412; }
+.ade-glass-select-portal.is-hc-light svg .ade-llm-mistral-low,
+.ade-glass-select-portal.is-hc-light svg .ade-llm-mistral-bot { fill: #7f1d1d; }
+
+.ade-glass-select-portal.is-light-theme svg .ade-llm-generic-tile-strong,
+.ade-glass-select-portal.is-hc-light svg .ade-llm-generic-tile-strong {
+	fill: #334155;
+	fill-opacity: 0.96;
+}
+
+.ade-glass-select-portal.is-light-theme svg .ade-llm-generic-tile-soft,
+.ade-glass-select-portal.is-hc-light svg .ade-llm-generic-tile-soft {
+	fill: #475569;
+	fill-opacity: 0.85;
+}
+
+.ade-glass-select-portal.is-light-theme svg .ade-engine-fb-claude { stroke: #c2410c; }
+.ade-glass-select-portal.is-light-theme svg .ade-engine-fb-codex { stroke: #047857; }
+.ade-glass-select-portal.is-light-theme svg .ade-engine-fb-pi { stroke: #4338ca; }
+.ade-glass-select-portal.is-light-theme svg .ade-engine-fb-antigravity-fill { fill: #0369a1; }
+.ade-glass-select-portal.is-light-theme svg .ade-engine-fb-antigravity-stroke { stroke: #0369a1; }
+.ade-glass-select-portal.is-light-theme svg .ade-engine-fb-kilo { stroke: #b45309; }
+.ade-glass-select-portal.is-light-theme svg .ade-engine-fb-opencode { stroke: #0e7490; }
+.ade-glass-select-portal.is-light-theme svg .ade-engine-fb-dsh-stroke { stroke: #1d4ed8; }
+.ade-glass-select-portal.is-light-theme svg .ade-engine-fb-dsh-fill { fill: #1d4ed8; }
+.ade-glass-select-portal.is-light-theme svg .ade-engine-fb-default { stroke: #6d28d9; }
+
+.ade-glass-select-portal.is-hc-light svg .ade-engine-fb-claude { stroke: #7c2d12; }
+.ade-glass-select-portal.is-hc-light svg .ade-engine-fb-codex { stroke: #064e3b; }
+.ade-glass-select-portal.is-hc-light svg .ade-engine-fb-pi { stroke: #312e81; }
+.ade-glass-select-portal.is-hc-light svg .ade-engine-fb-antigravity-fill { fill: #0c4a6e; }
+.ade-glass-select-portal.is-hc-light svg .ade-engine-fb-antigravity-stroke { stroke: #0c4a6e; }
+.ade-glass-select-portal.is-hc-light svg .ade-engine-fb-kilo { stroke: #78350f; }
+.ade-glass-select-portal.is-hc-light svg .ade-engine-fb-opencode { stroke: #155e75; }
+.ade-glass-select-portal.is-hc-light svg .ade-engine-fb-dsh-stroke { stroke: #1e3a8a; }
+.ade-glass-select-portal.is-hc-light svg .ade-engine-fb-dsh-fill { fill: #1e3a8a; }
+.ade-glass-select-portal.is-hc-light svg .ade-engine-fb-default { stroke: #4c1d95; }

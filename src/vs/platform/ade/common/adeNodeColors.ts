@@ -96,3 +96,114 @@ export function resolveAdeNodeColorHex(raw: string | null | undefined): string |
 	}
 	return normalized;
 }
+
+export interface IAdeCardAccentPalette {
+	readonly paletteId: string;
+	readonly hex: string;
+	readonly rgb: string;
+	readonly isCustom: boolean;
+}
+
+export const ADE_CARD_TOP_ROLE_ACCENT: Readonly<Omit<IAdeCardAccentPalette, 'isCustom'>> = {
+	paletteId: 'gold',
+	hex: '#f59e0b',
+	rgb: '245, 158, 11',
+};
+
+/**
+ * Curated 7-hue vivid ring for non-L1 staff cards when no explicit custom color is set.
+ * Sibling L2/L3 cards deterministically fan out across distinct hues so no tier looks monochrome.
+ */
+export const ADE_CARD_MULTI_HUE_RING: readonly Readonly<Omit<IAdeCardAccentPalette, 'isCustom'>>[] = [
+	{ paletteId: 'cyan', hex: '#06b6d4', rgb: '6, 182, 212' },
+	{ paletteId: 'indigo', hex: '#6366f1', rgb: '99, 102, 241' },
+	{ paletteId: 'emerald', hex: '#10b981', rgb: '16, 185, 129' },
+	{ paletteId: 'rose', hex: '#f43f5e', rgb: '244, 63, 94' },
+	{ paletteId: 'violet', hex: '#a855f7', rgb: '168, 85, 247' },
+	{ paletteId: 'sky', hex: '#0ea5e9', rgb: '14, 165, 233' },
+	{ paletteId: 'tangerine', hex: '#f97316', rgb: '249, 115, 22' },
+];
+
+const CARD_ROLE_KEYWORD_MATCHERS: readonly { readonly pattern: RegExp; readonly ringIndex: number }[] = [
+	{ pattern: /\b(ai|ml|llm|kernel|model|neural|data|vision|quant|algorithm)\b|算法|模型|内核|数据/i, ringIndex: 0 }, // cyan
+	{ pattern: /\b(be|backend|distributed|api|server|core|runtime|rpc|service|engine)\b|后端|分布式|服务端|核心/i, ringIndex: 1 }, // indigo
+	{ pattern: /\b(sec|secops|security|kali|red[- ]?team|sre|audit|qa|test|testing|verify|guard)\b|安全|审计|测试/i, ringIndex: 2 }, // emerald
+	{ pattern: /\b(fe|frontend|ui|ux|design|web|mobile|ios|android|client|product|visual)\b|前端|设计|交互|产品/i, ringIndex: 3 }, // rose
+	{ pattern: /\b(doc|docs|knowledge|review|research|strategy|governance|pm|planner|writer|spec)\b|文档|研究|评审|策略/i, ringIndex: 4 }, // violet
+	{ pattern: /\b(infra|cloud|network|net|platform|storage|db|database|k8s|docker|cluster)\b|基础设施|云|网络|存储|平台/i, ringIndex: 5 }, // sky
+	{ pattern: /\b(build|release|perf|compiler|gpu|cuda|h100|hardware|ci|cd|deploy|forge)\b|构建|发布|性能|编译|硬件/i, ringIndex: 6 }, // tangerine
+];
+
+/**
+ * Converts a `#rrggbb` hex color into a comma-separated RGB triplet (`r, g, b`) for CSS `rgba(var(--...), alpha)`.
+ */
+export function hexToRgbTriplet(hex: string): string {
+	const m = HEX6_RE.exec(hex.trim());
+	if (!m) {
+		return '6, 182, 212';
+	}
+	const n = parseInt(m[1], 16);
+	return `${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}`;
+}
+
+function stableHash32(seed: string): number {
+	let h = 2166136261;
+	for (let i = 0; i < seed.length; i++) {
+		h ^= seed.charCodeAt(i);
+		h = Math.imul(h, 16777619);
+	}
+	return h >>> 0;
+}
+
+export interface IAdeAutoCardAccentInput {
+	readonly customColor?: string | null;
+	readonly isTopRole?: boolean;
+	readonly level?: number;
+	readonly agentId?: string;
+	readonly departmentId?: string | null;
+	readonly department?: string | null;
+	readonly roleLabel?: string | null;
+	readonly roleSummary?: string | null;
+}
+
+/**
+ * Deterministically assigns a vibrant accent palette to a staff card:
+ * 1. Explicit custom color (`oNode.color`) always wins.
+ * 2. L1 / Top-Role / Lead / CEO / Chief Architect -> Warm Amber/Gold (`#f59e0b`).
+ * 3. Non-L1 agents -> curated 7-hue ring by role/department keywords or stable FNV-1a hash of `(departmentId || agentId)`.
+ */
+export function resolveAdeAutoCardAccent(input: IAdeAutoCardAccentInput): IAdeCardAccentPalette {
+	const customHex = resolveAdeNodeColorHex(input.customColor);
+	if (customHex) {
+		const norm = normalizeAdeNodeColor(input.customColor) ?? 'custom';
+		return {
+			paletteId: norm.startsWith('#') ? 'custom' : norm,
+			hex: customHex,
+			rgb: hexToRgbTriplet(customHex),
+			isCustom: true,
+		};
+	}
+
+	const levelNum = typeof input.level === 'number' && Number.isFinite(input.level) ? Math.floor(input.level) : 2;
+	const labelStr = (input.roleLabel ?? '').trim();
+	const isExecutiveRole = Boolean(input.isTopRole)
+		|| levelNum === 1
+		|| /\b(ceo|cto|chief\s+architect)\b/i.test(labelStr);
+	if (isExecutiveRole) {
+		return { ...ADE_CARD_TOP_ROLE_ACCENT, isCustom: false };
+	}
+
+	const keywordHaystack = [input.department ?? '', labelStr, input.roleSummary ?? ''].join(' ').trim();
+	if (keywordHaystack) {
+		for (const matcher of CARD_ROLE_KEYWORD_MATCHERS) {
+			if (matcher.pattern.test(keywordHaystack)) {
+				const pick = ADE_CARD_MULTI_HUE_RING[matcher.ringIndex];
+				return { ...pick, isCustom: false };
+			}
+		}
+	}
+
+	const hashSeed = (input.departmentId || input.agentId || labelStr || 'agent').trim();
+	const idx = stableHash32(hashSeed) % ADE_CARD_MULTI_HUE_RING.length;
+	return { ...ADE_CARD_MULTI_HUE_RING[idx], isCustom: false };
+}

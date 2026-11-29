@@ -8,7 +8,7 @@ import { Emitter, Event } from '../../../../base/common/event.js';
 import { Disposable } from '../../../../base/common/lifecycle.js';
 import { basename, removeTrailingPathSeparator } from '../../../../base/common/resources.js';
 import { URI } from '../../../../base/common/uri.js';
-import { AEXUS_SSH_SCHEME } from '../../../../platform/ade/common/adeCloudHosts.js';
+import { AEXUS_SSH_SCHEME, IAdeCloudHost, IAdeCloudHostBackendService } from '../../../../platform/ade/common/adeCloudHosts.js';
 import { IAdeControlCenterService } from '../../../../platform/ade/common/adeControlCenterIpc.js';
 import {
 	IAdeAgentNode,
@@ -16,6 +16,7 @@ import {
 	IAdeProjectSnapshot,
 	IAdeWorkspaceFolder,
 } from '../../../../platform/ade/common/adeModels.js';
+import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
 import { IStorageService, StorageScope, StorageTarget } from '../../../../platform/storage/common/storage.js';
 import { IUriIdentityService } from '../../../../platform/uriIdentity/common/uriIdentity.js';
 import { IWorkspaceContextService } from '../../../../platform/workspace/common/workspace.js';
@@ -34,6 +35,7 @@ import {
 
 const SELECTED_FOLDER_STORAGE_KEY = 'aexus.ade.selectedProject';
 const SELECTED_PAGE_STORAGE_KEY = 'aexus.ade.selectedProjectPageId';
+const HOSTS_CACHE_TTL_MS = 5_000;
 
 export type AdeProjectSelectionSource = 'sidebar' | 'editor' | 'cloudHost';
 
@@ -81,7 +83,10 @@ export class AdeProjectsService extends Disposable implements IAdeProjectsServic
 
 	private _folders: IAdeWorkspaceFolder[] = [];
 	private _projectPages: IAdeProjectPageItem[] = [];
+	private readonly _pagesById = new Map<string, IAdeProjectPageItem>();
 	private readonly _snapshotsByProject = new Map<string, IAdeProjectSnapshot>();
+	private _lastPersistedFolderRaw: string | undefined;
+	private _lastPersistedPageId: string | undefined;
 	private readonly _transientByAgentKey = new Map<string, IAgentTransientUiState>();
 	private readonly _extraBoundSessionUris = new Set<string>();
 
@@ -94,6 +99,10 @@ export class AdeProjectsService extends Disposable implements IAdeProjectsServic
 	private _isSyncingSelection = false;
 	private _optimisticSeq = 0;
 	private _snapshotCoordinatorCount = 0;
+	private readonly _inflightSnapshots = new Map<string, Promise<IAdeProjectSnapshot | undefined>>();
+	private _hostsCache: { readonly hosts: readonly IAdeCloudHost[]; readonly expiresAt: number } | undefined;
+	private _inflightListHosts: Promise<readonly IAdeCloudHost[]> | undefined;
+	private readonly cloudHosts: IAdeCloudHostBackendService | undefined;
 	private readonly _inflightSingleProjectRefreshes = new Map<string, {
 		promise: Promise<void>;
 		dispatched: boolean;
@@ -106,8 +115,20 @@ export class AdeProjectsService extends Disposable implements IAdeProjectsServic
 		@IProjectNavigationService private readonly projectNavigation: IProjectNavigationService,
 		@IUriIdentityService private readonly uriIdentity: IUriIdentityService,
 		@IStorageService private readonly storageService: IStorageService,
+		@IInstantiationService instantiationService: IInstantiationService,
 	) {
 		super();
+
+		try {
+			this.cloudHosts = instantiationService.invokeFunction(accessor => accessor.get(IAdeCloudHostBackendService));
+		} catch {
+			this.cloudHosts = undefined;
+		}
+		if (this.cloudHosts && typeof this.cloudHosts.onDidChangeHosts === 'function') {
+			this._register(this.cloudHosts.onDidChangeHosts(() => {
+				this._hostsCache = undefined;
+			}));
+		}
 
 		const savedFolderRaw = this.storageService.get(SELECTED_FOLDER_STORAGE_KEY, StorageScope.PROFILE);
 		if (savedFolderRaw) {
@@ -118,6 +139,8 @@ export class AdeProjectsService extends Disposable implements IAdeProjectsServic
 			}
 		}
 		this._selectedProjectPageId = this.storageService.get(SELECTED_PAGE_STORAGE_KEY, StorageScope.PROFILE) || undefined;
+		this._lastPersistedFolderRaw = this._selectedFolderUri?.toString();
+		this._lastPersistedPageId = this._selectedProjectPageId;
 
 		this.seedInitialWorkspaceFoldersOptimistically();
 
@@ -217,16 +240,30 @@ export class AdeProjectsService extends Disposable implements IAdeProjectsServic
 		});
 	}
 
-	private persistSelectionCursors(): void {
-		if (this._selectedFolderUri) {
-			this.storageService.store(SELECTED_FOLDER_STORAGE_KEY, this._selectedFolderUri.toString(), StorageScope.PROFILE, StorageTarget.MACHINE);
-		} else {
-			this.storageService.remove(SELECTED_FOLDER_STORAGE_KEY, StorageScope.PROFILE);
+	private rebuildPagesIndex(): void {
+		this._pagesById.clear();
+		for (const page of this._projectPages) {
+			this._pagesById.set(page.projectId, page);
 		}
-		if (this._selectedProjectPageId) {
-			this.storageService.store(SELECTED_PAGE_STORAGE_KEY, this._selectedProjectPageId, StorageScope.PROFILE, StorageTarget.MACHINE);
-		} else {
-			this.storageService.remove(SELECTED_PAGE_STORAGE_KEY, StorageScope.PROFILE);
+	}
+
+	private persistSelectionCursors(): void {
+		const nextFolderRaw = this._selectedFolderUri?.toString();
+		if (nextFolderRaw !== this._lastPersistedFolderRaw) {
+			this._lastPersistedFolderRaw = nextFolderRaw;
+			if (nextFolderRaw) {
+				this.storageService.store(SELECTED_FOLDER_STORAGE_KEY, nextFolderRaw, StorageScope.PROFILE, StorageTarget.MACHINE);
+			} else {
+				this.storageService.remove(SELECTED_FOLDER_STORAGE_KEY, StorageScope.PROFILE);
+			}
+		}
+		if (this._selectedProjectPageId !== this._lastPersistedPageId) {
+			this._lastPersistedPageId = this._selectedProjectPageId;
+			if (this._selectedProjectPageId) {
+				this.storageService.store(SELECTED_PAGE_STORAGE_KEY, this._selectedProjectPageId, StorageScope.PROFILE, StorageTarget.MACHINE);
+			} else {
+				this.storageService.remove(SELECTED_PAGE_STORAGE_KEY, StorageScope.PROFILE);
+			}
 		}
 	}
 
@@ -255,11 +292,16 @@ export class AdeProjectsService extends Disposable implements IAdeProjectsServic
 			? URI.parse(node.session_resource)
 			: buildAdeEmployeeSessionUri(shortEng, node.project_id, node.agent_id);
 		const transient = this._transientByAgentKey.get(`${node.project_id}:${node.agent_id}`);
+		const rawNodeRecord: Readonly<Record<string, unknown>> = Object(node);
+		const maybeWorktreePath = typeof rawNodeRecord.worktree_path === 'string'
+			? rawNodeRecord.worktree_path.trim()
+			: '';
 		return {
 			id: node.agent_id,
 			projectId: node.project_id,
 			...(node.parent_id ? { parentId: node.parent_id } : {}),
 			projectUri: folderUri,
+			...(maybeWorktreePath ? { worktreePath: maybeWorktreePath } : {}),
 			label: node.name,
 			level: node.level,
 			isTopRole: node.is_top_role,
@@ -305,7 +347,7 @@ export class AdeProjectsService extends Disposable implements IAdeProjectsServic
 	}
 
 	get selectedProjectPageId(): string | undefined {
-		if (this._selectedProjectPageId && this._projectPages.some(p => p.projectId === this._selectedProjectPageId)) {
+		if (this._selectedProjectPageId && this._pagesById.has(this._selectedProjectPageId)) {
 			return this._selectedProjectPageId;
 		}
 		return undefined;
@@ -344,7 +386,7 @@ export class AdeProjectsService extends Disposable implements IAdeProjectsServic
 	}
 
 	getProjectPage(projectId: string): IAdeProjectPageItem | undefined {
-		return this._projectPages.find(p => p.projectId === projectId);
+		return this._pagesById.get(projectId);
 	}
 
 	getFolderForProjectPage(projectId: string): IAdeProject | undefined {
@@ -453,6 +495,7 @@ export class AdeProjectsService extends Disposable implements IAdeProjectsServic
 			}
 			return page;
 		});
+		this.rebuildPagesIndex();
 		if (this._selectedFolderUri?.scheme === AEXUS_SSH_SCHEME && this._selectedFolderUri.authority.toLowerCase() === oldLower) {
 			this._selectedFolderUri = this._selectedFolderUri.with({ authority: nextLower });
 			this.persistSelectionCursors();
@@ -478,6 +521,7 @@ export class AdeProjectsService extends Disposable implements IAdeProjectsServic
 		const removedProjectIds = removedPages.map(p => p.projectId);
 		this._folders = this._folders.filter(f => !this.isSameFolderUri(URI.parse(f.folder_uri), norm));
 		this._projectPages = this._projectPages.filter(p => !this.isSameFolderUri(p.folderUri, norm));
+		this.rebuildPagesIndex();
 		for (const page of removedPages) {
 			this._snapshotsByProject.delete(page.projectId);
 			if (this._selectedProjectPageId === page.projectId) {
@@ -567,6 +611,7 @@ export class AdeProjectsService extends Disposable implements IAdeProjectsServic
 	async setFolderCollapsed(folderUri: URI, collapsed: boolean): Promise<void> {
 		const norm = normalizeFolderUri(folderUri);
 		const idx = this.findFolderIndex(norm);
+		const wasCollapsed = idx !== -1 ? this._folders[idx].collapsed : false;
 		if (idx !== -1 && this._folders[idx].collapsed !== collapsed) {
 			this._folders[idx] = { ...this._folders[idx], collapsed, updated_at: Date.now() };
 			this._onDidChange.fire();
@@ -574,6 +619,18 @@ export class AdeProjectsService extends Disposable implements IAdeProjectsServic
 		await this.mutationQueue.queue(async () => {
 			await this.controlCenter.setWorkspaceFolderCollapsed(norm.toString(), collapsed);
 		});
+		if (wasCollapsed && !collapsed) {
+			const unhydratedPages = this.getProjectPagesForFolder(norm).filter(p => !this._snapshotsByProject.has(p.projectId));
+			if (unhydratedPages.length > 0) {
+				await Promise.all(unhydratedPages.map(async p => {
+					const snap = await this.fetchProjectSnapshotCoalesced(p.projectId);
+					if (snap) {
+						this._snapshotsByProject.set(p.projectId, snap);
+					}
+				}));
+				this._onDidChange.fire();
+			}
+		}
 	}
 
 	async runWithSuppressedWorkspaceSync<T>(fn: () => Promise<T>): Promise<T> {
@@ -686,6 +743,7 @@ export class AdeProjectsService extends Disposable implements IAdeProjectsServic
 				updatedAt: p.updated_at,
 			}));
 		this._projectPages = sortedPages;
+		this.rebuildPagesIndex();
 
 		const validProjectIds = new Set(sortedPages.map(p => p.projectId));
 		for (const pid of [...this._snapshotsByProject.keys()]) {
@@ -705,6 +763,47 @@ export class AdeProjectsService extends Disposable implements IAdeProjectsServic
 		}
 	}
 
+	fetchProjectSnapshotCoalesced(projectId: string): Promise<IAdeProjectSnapshot | undefined> {
+		const existing = this._inflightSnapshots.get(projectId);
+		if (existing) {
+			return existing;
+		}
+		const task = this.controlCenter.getProjectSnapshot(projectId).catch(() => undefined);
+		this._inflightSnapshots.set(projectId, task);
+		void task.then(() => {
+			if (this._inflightSnapshots.get(projectId) === task) {
+				this._inflightSnapshots.delete(projectId);
+			}
+		});
+		return task;
+	}
+
+	async listHostsCached(force = false): Promise<readonly IAdeCloudHost[]> {
+		if (!this.cloudHosts) {
+			return [];
+		}
+		const now = Date.now();
+		if (!force && this._hostsCache && this._hostsCache.expiresAt > now) {
+			return this._hostsCache.hosts;
+		}
+		if (!force && this._inflightListHosts) {
+			return this._inflightListHosts;
+		}
+		const task = this.cloudHosts.listHosts()
+			.then(hosts => {
+				this._hostsCache = { hosts, expiresAt: Date.now() + HOSTS_CACHE_TTL_MS };
+				return hosts;
+			})
+			.catch(() => this._hostsCache?.hosts ?? [])
+			.finally(() => {
+				if (this._inflightListHosts === task) {
+					this._inflightListHosts = undefined;
+				}
+			});
+		this._inflightListHosts = task;
+		return task;
+	}
+
 	async refreshCatalog(changeKind?: AdeProjectsChangeKind): Promise<void> {
 		const [catalog, boundResources] = await Promise.all([
 			this.controlCenter.getCatalogSnapshot(),
@@ -718,9 +817,18 @@ export class AdeProjectsService extends Disposable implements IAdeProjectsServic
 			}
 		}
 
+		const collapsedFolderIds = new Set(
+			this._folders.filter(f => f.collapsed).map(f => f.folder_id),
+		);
+		const projectsToHydrate = catalog.projects.filter(p =>
+			!collapsedFolderIds.has(p.folder_id)
+			|| p.project_id === this._selectedProjectPageId
+			|| this._snapshotsByProject.has(p.project_id),
+		);
+
 		await Promise.all(
-			catalog.projects.map(async p => {
-				const snap = await this.controlCenter.getProjectSnapshot(p.project_id).catch(() => undefined);
+			projectsToHydrate.map(async p => {
+				const snap = await this.fetchProjectSnapshotCoalesced(p.project_id);
 				if (snap) {
 					this._snapshotsByProject.set(p.project_id, snap);
 				}
@@ -767,7 +875,7 @@ export class AdeProjectsService extends Disposable implements IAdeProjectsServic
 					queueMicrotask(() => {
 						entry.dispatched = true;
 					});
-					snap = await this.controlCenter.getProjectSnapshot(projectId).catch(() => undefined);
+					snap = await this.fetchProjectSnapshotCoalesced(projectId);
 					if (!entry.pendingTrailing) {
 						break;
 					}
@@ -792,11 +900,13 @@ export class AdeProjectsService extends Disposable implements IAdeProjectsServic
 		this._snapshotsByProject.set(projectId, snapshot);
 		const pageIdx = this._projectPages.findIndex(p => p.projectId === projectId);
 		if (pageIdx !== -1 && (this._projectPages[pageIdx].name !== snapshot.meta.name || this._projectPages[pageIdx].updatedAt !== snapshot.meta.updated_at)) {
-			this._projectPages[pageIdx] = {
+			const updatedPage = {
 				...this._projectPages[pageIdx],
 				name: snapshot.meta.name,
 				updatedAt: snapshot.meta.updated_at,
 			};
+			this._projectPages[pageIdx] = updatedPage;
+			this._pagesById.set(projectId, updatedPage);
 		}
 		this._onDidChange.fire();
 	}
@@ -888,6 +998,9 @@ export class AdeProjectsService extends Disposable implements IAdeProjectsServic
 		const page = this.getProjectPage(projectId);
 		const pageChanged = this._selectedProjectPageId !== projectId;
 		this._selectedProjectPageId = projectId;
+		if (page && !this._snapshotsByProject.has(projectId)) {
+			void this.refreshSingleProject(projectId);
+		}
 		if (page) {
 			const folderChanged = !this._selectedFolderUri || !this.isSameFolderUri(this._selectedFolderUri, page.folderUri);
 			if (this._selectedAgentId && !this.getAgent(this._selectedAgentId, projectId)) {

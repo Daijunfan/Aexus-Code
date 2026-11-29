@@ -7,6 +7,9 @@ import { Emitter, Event } from '../../../../base/common/event.js';
 import { Disposable, DisposableStore, IDisposable } from '../../../../base/common/lifecycle.js';
 import { URI } from '../../../../base/common/uri.js';
 import {
+	onDidUpdateAdeBilling,
+} from '../../../../platform/ade/common/adeBillingStore.js';
+import {
 	AdeModelPricingOverrides,
 	resolveModelContextWindowTokens,
 } from '../../../../platform/ade/common/adeModelPricing.js';
@@ -24,6 +27,15 @@ export interface IAdeTurnTokenUsagePayload {
 	readonly totalTokens?: number;
 }
 
+export interface IAdeCardLiveChatPreview {
+	readonly isWorking: boolean;
+	readonly previewText: string;
+	readonly activeToolLabel?: string;
+	readonly lastUserPrompt?: string;
+	readonly turnCount: number;
+	readonly lastRole: 'assistant' | 'user' | 'tool' | 'none';
+}
+
 export interface IAdeAgentContextUsage {
 	readonly usedTokens: number;
 	readonly contextWindowTokens: number;
@@ -37,6 +49,7 @@ export interface IAdeAgentContextUsage {
 	readonly cacheReadTokens?: number;
 	readonly cacheWriteTokens?: number;
 	readonly updatedAt: number;
+	readonly livePreview?: IAdeCardLiveChatPreview;
 }
 
 interface IPersistedAgentUsageEntry {
@@ -171,6 +184,7 @@ export function buildContextUsageSnapshot(params: {
 	readonly cacheReadTokens?: number;
 	readonly cacheWriteTokens?: number;
 	readonly updatedAt?: number;
+	readonly livePreview?: IAdeCardLiveChatPreview;
 }): IAdeAgentContextUsage {
 	const shortEngine = params.engine ? normalizeAdeShortEngineId(params.engine) : undefined;
 	const contextWindowTokens = Math.max(1_024, resolveModelContextWindowTokens(params.model, shortEngine, params.overrides));
@@ -192,7 +206,49 @@ export function buildContextUsageSnapshot(params: {
 		cacheReadTokens: params.cacheReadTokens,
 		cacheWriteTokens: params.cacheWriteTokens,
 		updatedAt: params.updatedAt ?? 0,
+		livePreview: params.livePreview,
 	};
+}
+
+function extractMarkdownStringValue(val: unknown): string {
+	if (typeof val === 'string') {
+		return val;
+	}
+	if (val && typeof val === 'object' && 'value' in val && typeof (val as { readonly value?: unknown }).value === 'string') {
+		return (val as { readonly value: string }).value;
+	}
+	return '';
+}
+
+export function formatLiveCardPreviewText(raw: string, preferTail: boolean, maxChars = 220): string {
+	if (!raw) {
+		return '';
+	}
+	const cleaned = raw
+		.replace(/```[^\n]*\n?/g, ' ')
+		.replace(/`([^`]+)`/g, '$1')
+		.replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+		.replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+		.replace(/^\s{0,3}#{1,6}\s+/gm, '')
+		.replace(/^\s*[-*+]\s+/gm, '· ')
+		.replace(/\*\*([^*]+)\*\*/g, '$1')
+		.replace(/__([^_]+)__/g, '$1')
+		.replace(/\r\n?/g, '\n')
+		.replace(/[ \t]+/g, ' ')
+		.replace(/\n{2,}/g, ' · ')
+		.replace(/\n/g, ' ')
+		.trim();
+	if (!cleaned || cleaned.length <= maxChars) {
+		return cleaned;
+	}
+	if (preferTail) {
+		const slice = cleaned.slice(cleaned.length - maxChars).trimStart();
+		const firstSpace = slice.indexOf(' ');
+		const trimmed = (firstSpace > 0 && firstSpace < 24) ? slice.slice(firstSpace + 1) : slice;
+		return `…${trimmed}`;
+	}
+	const head = cleaned.slice(0, maxChars).trimEnd();
+	return `${head}…`;
 }
 
 /**
@@ -220,6 +276,9 @@ export class AdeProjectContextUsageTracker extends Disposable {
 
 		this._register(onDidUpdateAdeSessionUsage(() => {
 			this.persistToStorage();
+			this.scheduleNotify();
+		}));
+		this._register(onDidUpdateAdeBilling(() => {
 			this.scheduleNotify();
 		}));
 
@@ -288,7 +347,7 @@ export class AdeProjectContextUsageTracker extends Disposable {
 			if (!this._store.isDisposed) {
 				this._onDidChange.fire();
 			}
-		}, 220);
+		}, 180);
 	}
 
 	resolveAgentUsage(params: {
@@ -314,11 +373,18 @@ export class AdeProjectContextUsageTracker extends Disposable {
 			overrides,
 		} = params;
 
-		if (!sessionStarted) {
+		const sessionUri = this.resolveSessionUri(engine, projectId, agentId, sessionResource);
+		const chatModel = sessionUri ? this.chatService?.getSession(sessionUri) : undefined;
+		const hasLiveChatActivity = Boolean(chatModel && chatModel.getRequests().length > 0);
+
+		if (!sessionStarted && !hasLiveChatActivity && liveChatState !== 'working') {
 			const key = makeAgentKey(projectId, agentId);
 			if (memoryUsageStore.has(key)) {
 				memoryUsageStore.delete(key);
 				this.persistToStorage();
+			}
+			if (chatModel && sessionUri) {
+				this.ensureWatchingChatModel(sessionUri.toString(), chatModel);
 			}
 			return buildContextUsageSnapshot({
 				usedTokens: 0,
@@ -331,7 +397,7 @@ export class AdeProjectContextUsageTracker extends Disposable {
 
 		const key = makeAgentKey(projectId, agentId);
 		const currentSessionKey = (nativeSessionId ?? '').trim() || 'started';
-		let stored = memoryUsageStore.get(key);
+		let stored = sessionStarted ? memoryUsageStore.get(key) : undefined;
 		if (stored && stored.sessionKey !== 'started' && nativeSessionId && stored.sessionKey !== nativeSessionId.trim()) {
 			memoryUsageStore.delete(key);
 			stored = undefined;
@@ -340,14 +406,14 @@ export class AdeProjectContextUsageTracker extends Disposable {
 		let usedTokens = stored?.usedTokens ?? 0;
 		let isEstimated = stored?.isEstimated ?? false;
 		let isStreaming = liveChatState === 'working';
+		let livePreview: IAdeCardLiveChatPreview | undefined;
 
-		// Tier 2: Inspect live open ChatModel for real-time streaming growth or metadata usage
-		const sessionUri = this.resolveSessionUri(engine, projectId, agentId, sessionResource);
-		const chatModel = sessionUri ? this.chatService?.getSession(sessionUri) : undefined;
+		// Tier 2: Inspect live open/background ChatModel for real-time streaming output, tools, and token deltas
 		if (chatModel && sessionUri) {
 			this.ensureWatchingChatModel(sessionUri.toString(), chatModel);
 			const fromModel = this.extractUsageFromChatModel(chatModel);
-			if (fromModel.inProgress) {
+			livePreview = this.extractLivePreviewFromChatModel(chatModel);
+			if (fromModel.inProgress || livePreview.isWorking) {
 				isStreaming = true;
 			}
 			if (fromModel.exactTokens > 0) {
@@ -382,6 +448,7 @@ export class AdeProjectContextUsageTracker extends Disposable {
 			cacheReadTokens: stored?.cacheReadTokens,
 			cacheWriteTokens: stored?.cacheWriteTokens,
 			updatedAt: stored?.updatedAt,
+			livePreview,
 		});
 	}
 
@@ -413,6 +480,8 @@ export class AdeProjectContextUsageTracker extends Disposable {
 		this.watchedModels.set(uriKey, { model, sub });
 	}
 
+	private readonly completedReqCache = new WeakMap<object, { readonly charsTokens: number; readonly exactTokens: number }>();
+
 	private extractUsageFromChatModel(model: IChatModel): {
 		readonly exactTokens: number;
 		readonly estimatedTokens: number;
@@ -427,15 +496,28 @@ export class AdeProjectContextUsageTracker extends Disposable {
 		let inProgress = false;
 
 		for (const req of requests) {
-			const promptText = req.message?.text ?? '';
-			totalCharsTokens += estimateTextTokens(promptText) + 18;
 			const resp = req.response;
+			const isReqComplete = Boolean(resp && resp.isComplete);
+			if (isReqComplete) {
+				const cached = this.completedReqCache.get(req);
+				if (cached) {
+					totalCharsTokens += cached.charsTokens;
+					if (cached.exactTokens > 0) {
+						exactTokens = cached.exactTokens;
+					}
+					continue;
+				}
+			}
+
+			const promptText = req.message?.text ?? '';
+			let reqCharsTokens = estimateTextTokens(promptText) + 18;
+			let reqExactTokens = 0;
 			if (resp) {
 				if (!resp.isComplete) {
 					inProgress = true;
 				}
 				const respText = typeof resp.response?.toString === 'function' ? resp.response.toString() : '';
-				totalCharsTokens += estimateTextTokens(respText) + 24;
+				reqCharsTokens += estimateTextTokens(respText) + 24;
 				const meta = resp.result?.metadata as Record<string, unknown> | undefined;
 				const usageObj = (meta?.usage ?? (resp.result as unknown as { usage?: Record<string, unknown> } | undefined)?.usage) as Record<string, unknown> | undefined;
 				if (usageObj && typeof usageObj === 'object') {
@@ -446,15 +528,128 @@ export class AdeProjectContextUsageTracker extends Disposable {
 					const cacheW = Number(usageObj.cacheWriteTokens ?? usageObj.cache_creation_input_tokens ?? 0);
 					const resolved = tot > 0 ? tot : (inp + out + cacheR + cacheW);
 					if (resolved > 0) {
-						exactTokens = resolved;
+						reqExactTokens = resolved;
 					}
 				}
+			}
+
+			totalCharsTokens += reqCharsTokens;
+			if (reqExactTokens > 0) {
+				exactTokens = reqExactTokens;
+			}
+			if (isReqComplete) {
+				this.completedReqCache.set(req, { charsTokens: reqCharsTokens, exactTokens: reqExactTokens });
 			}
 		}
 		return {
 			exactTokens,
 			estimatedTokens: requests.length > 0 ? totalCharsTokens : 0,
 			inProgress,
+		};
+	}
+
+	private extractLivePreviewFromChatModel(model: IChatModel): IAdeCardLiveChatPreview {
+		const requests = model.getRequests();
+		if (requests.length === 0) {
+			return {
+				isWorking: Boolean(model.requestInProgress?.get?.()),
+				previewText: '',
+				turnCount: 0,
+				lastRole: 'none',
+			};
+		}
+
+		const lastReq = requests[requests.length - 1];
+		const lastUserPrompt = formatLiveCardPreviewText(lastReq.message?.text ?? '', false, 120);
+		const resp = lastReq.response;
+		const isWorking = Boolean(
+			(resp && !resp.isComplete && !resp.isCanceled)
+			|| model.requestInProgress?.get?.(),
+		);
+
+		let activeToolLabel: string | undefined;
+		let rawRespText = '';
+
+		if (resp?.response) {
+			const parts = Array.isArray(resp.response.value) ? resp.response.value : [];
+			// Scan backwards to find the most recent active tool invocation or progress indicator
+			for (let i = parts.length - 1; i >= 0; i--) {
+				const part = parts[i] as unknown as Record<string, unknown> | undefined;
+				if (!part || typeof part !== 'object') {
+					continue;
+				}
+				const kind = typeof part.kind === 'string' ? part.kind : '';
+				if (kind === 'toolInvocation' || kind === 'toolInvocationSerialized') {
+					const invocationMsg = extractMarkdownStringValue(part.invocationMessage).trim();
+					const pastMsg = extractMarkdownStringValue(part.pastTenseMessage).trim();
+					const toolId = typeof part.toolId === 'string' ? part.toolId.trim() : '';
+					const label = (isWorking ? (invocationMsg || toolId || pastMsg) : (pastMsg || invocationMsg || toolId));
+					if (label) {
+						activeToolLabel = formatLiveCardPreviewText(label, false, 72);
+						break;
+					}
+				} else if (kind === 'progressMessage' && isWorking) {
+					const content = extractMarkdownStringValue(part.content).trim();
+					if (content) {
+						activeToolLabel = formatLiveCardPreviewText(content, false, 72);
+						break;
+					}
+				}
+			}
+
+			if (typeof resp.response.toString === 'function') {
+				rawRespText = resp.response.toString();
+			}
+			if (!rawRespText && parts.length > 0) {
+				const mdChunks: string[] = [];
+				for (const part of parts) {
+					const rec = part as unknown as Record<string, unknown> | undefined;
+					if (rec && (rec.kind === 'markdownContent' || rec.kind === 'markdownVuln')) {
+						const txt = extractMarkdownStringValue(rec.content);
+						if (txt) {
+							mdChunks.push(txt);
+						}
+					}
+				}
+				rawRespText = mdChunks.join('\n');
+			}
+		}
+
+		const formattedResp = formatLiveCardPreviewText(rawRespText, isWorking, 220);
+		if (formattedResp) {
+			return {
+				isWorking,
+				previewText: formattedResp,
+				activeToolLabel: isWorking ? activeToolLabel : undefined,
+				lastUserPrompt: lastUserPrompt || undefined,
+				turnCount: requests.length,
+				lastRole: 'assistant',
+			};
+		}
+		if (activeToolLabel) {
+			return {
+				isWorking,
+				previewText: activeToolLabel,
+				activeToolLabel,
+				lastUserPrompt: lastUserPrompt || undefined,
+				turnCount: requests.length,
+				lastRole: 'tool',
+			};
+		}
+		if (lastUserPrompt) {
+			return {
+				isWorking,
+				previewText: lastUserPrompt,
+				lastUserPrompt,
+				turnCount: requests.length,
+				lastRole: 'user',
+			};
+		}
+		return {
+			isWorking,
+			previewText: '',
+			turnCount: requests.length,
+			lastRole: 'none',
 		};
 	}
 

@@ -67,6 +67,198 @@ const enum TextBlinkConstants {
 	IntervalDuration = 600
 }
 
+export interface IXtermWebglPoolClient {
+	readonly isVisible: boolean;
+	readonly hasRenderedInlineImages: boolean;
+	releaseWebglForPool(): void;
+}
+
+interface IWebglPoolEntry {
+	readonly client: IXtermWebglPoolClient;
+	visible: boolean;
+	lastActiveAt: number;
+	hiddenSince: number | undefined;
+	hasRenderedInlineImages: boolean;
+	releaseTimer: ReturnType<typeof setTimeout> | undefined;
+}
+
+/**
+ * Visible-first LRU WebGL2 context pool scoped per `Window`:
+ * - Enforces a per-window active WebGL context cap (default 12, within browser 8–16 safe budget)
+ *   so 16-pane terminal grids never hit Chromium's WebGL context limit.
+ * - Evicts hidden terminals without inline Sixel/iTerm2 images first, then least-recently-used visible terminals.
+ * - Releases hidden WebGL contexts only after >30s hidden AND `!hasRenderedInlineImages` so inline images are preserved.
+ */
+export class XtermWebglContextPool {
+	static readonly INSTANCE = new XtermWebglContextPool(12, 30_000);
+
+	private readonly _pools = new WeakMap<Window, Map<IXtermWebglPoolClient, IWebglPoolEntry>>();
+
+	constructor(
+		private readonly _maxContextsPerWindow = 12,
+		private readonly _hiddenReleaseDelayMs = 30_000,
+	) { }
+
+	private _getPool(win: Window): Map<IXtermWebglPoolClient, IWebglPoolEntry> {
+		let pool = this._pools.get(win);
+		if (!pool) {
+			pool = new Map();
+			this._pools.set(win, pool);
+		}
+		return pool;
+	}
+
+	getActiveCount(win: Window): number {
+		return this._pools.get(win)?.size ?? 0;
+	}
+
+	acquire(win: Window, client: IXtermWebglPoolClient, now = Date.now()): void {
+		const pool = this._getPool(win);
+		const existing = pool.get(client);
+		if (existing) {
+			existing.visible = true;
+			existing.lastActiveAt = now;
+			existing.hiddenSince = undefined;
+			existing.hasRenderedInlineImages = existing.hasRenderedInlineImages || client.hasRenderedInlineImages;
+			if (existing.releaseTimer !== undefined) {
+				clearTimeout(existing.releaseTimer);
+				existing.releaseTimer = undefined;
+			}
+			return;
+		}
+
+		// Evict before adding if at or above cap
+		while (pool.size >= this._maxContextsPerWindow) {
+			const victim = this._selectEvictionVictim(pool, client);
+			if (!victim) {
+				break;
+			}
+			this._evictEntry(pool, victim);
+		}
+
+		pool.set(client, {
+			client,
+			visible: client.isVisible,
+			lastActiveAt: now,
+			hiddenSince: client.isVisible ? undefined : now,
+			hasRenderedInlineImages: client.hasRenderedInlineImages,
+			releaseTimer: undefined,
+		});
+	}
+
+	markVisible(win: Window | undefined, client: IXtermWebglPoolClient, visible: boolean, now = Date.now()): void {
+		if (!win) {
+			return;
+		}
+		const pool = this._pools.get(win);
+		const entry = pool?.get(client);
+		if (!entry) {
+			return;
+		}
+		entry.hasRenderedInlineImages = entry.hasRenderedInlineImages || client.hasRenderedInlineImages;
+		if (visible) {
+			entry.visible = true;
+			entry.lastActiveAt = now;
+			entry.hiddenSince = undefined;
+			if (entry.releaseTimer !== undefined) {
+				clearTimeout(entry.releaseTimer);
+				entry.releaseTimer = undefined;
+			}
+		} else {
+			entry.visible = false;
+			if (entry.hiddenSince === undefined) {
+				entry.hiddenSince = now;
+			}
+			if (!entry.hasRenderedInlineImages && entry.releaseTimer === undefined) {
+				entry.releaseTimer = setTimeout(() => {
+					entry.releaseTimer = undefined;
+					this.reclaimHidden(win, Date.now());
+				}, this._hiddenReleaseDelayMs);
+			}
+		}
+	}
+
+	markHasInlineImages(win: Window | undefined, client: IXtermWebglPoolClient): void {
+		if (!win) {
+			return;
+		}
+		const entry = this._pools.get(win)?.get(client);
+		if (!entry) {
+			return;
+		}
+		entry.hasRenderedInlineImages = true;
+		if (entry.releaseTimer !== undefined) {
+			clearTimeout(entry.releaseTimer);
+			entry.releaseTimer = undefined;
+		}
+	}
+
+	reclaimHidden(win: Window, now = Date.now()): number {
+		const pool = this._pools.get(win);
+		if (!pool) {
+			return 0;
+		}
+		let released = 0;
+		for (const entry of [...pool.values()]) {
+			const hasImages = entry.hasRenderedInlineImages || entry.client.hasRenderedInlineImages;
+			if (!entry.visible && entry.hiddenSince !== undefined && (now - entry.hiddenSince) >= this._hiddenReleaseDelayMs && !hasImages) {
+				this._evictEntry(pool, entry);
+				released++;
+			}
+		}
+		return released;
+	}
+
+	release(win: Window | undefined, client: IXtermWebglPoolClient): void {
+		if (!win) {
+			return;
+		}
+		const pool = this._pools.get(win);
+		const entry = pool?.get(client);
+		if (!entry) {
+			return;
+		}
+		if (entry.releaseTimer !== undefined) {
+			clearTimeout(entry.releaseTimer);
+			entry.releaseTimer = undefined;
+		}
+		pool!.delete(client);
+	}
+
+	private _selectEvictionVictim(pool: Map<IXtermWebglPoolClient, IWebglPoolEntry>, exclude: IXtermWebglPoolClient): IWebglPoolEntry | undefined {
+		let bestHidden: IWebglPoolEntry | undefined;
+		let bestVisible: IWebglPoolEntry | undefined;
+		for (const entry of pool.values()) {
+			if (entry.client === exclude) {
+				continue;
+			}
+			if (entry.hasRenderedInlineImages || entry.client.hasRenderedInlineImages) {
+				continue;
+			}
+			if (!entry.visible) {
+				const ts = entry.hiddenSince ?? entry.lastActiveAt;
+				if (!bestHidden || ts < (bestHidden.hiddenSince ?? bestHidden.lastActiveAt)) {
+					bestHidden = entry;
+				}
+			} else {
+				if (!bestVisible || entry.lastActiveAt < bestVisible.lastActiveAt) {
+					bestVisible = entry;
+				}
+			}
+		}
+		return bestHidden ?? bestVisible;
+	}
+
+	private _evictEntry(pool: Map<IXtermWebglPoolClient, IWebglPoolEntry>, entry: IWebglPoolEntry): void {
+		if (entry.releaseTimer !== undefined) {
+			clearTimeout(entry.releaseTimer);
+			entry.releaseTimer = undefined;
+		}
+		pool.delete(entry.client);
+		entry.client.releaseWebglForPool();
+	}
+}
+
 
 function getFullBufferLineAsString(lineIndex: number, buffer: IBuffer): { lineData: string | undefined; lineIndex: number } {
 	let line = buffer.getLine(lineIndex);
@@ -155,6 +347,14 @@ export class XtermTerminal extends Disposable implements IXtermTerminal, IDetach
 	private _webglAddonLoadId = 0;
 	/** The window the WebGL renderer was created in: its canvas loses its context in another window. */
 	private _webglWindow: Window | undefined;
+	private _hasRenderedInlineImages = false;
+	private _isVisible = true;
+	private _writeCoalesceChunks: string[] = [];
+	private _writeCoalesceChars = 0;
+	private _writeCoalesceTimer: ReturnType<typeof setTimeout> | undefined;
+	private _lastImmediateWriteAt = 0;
+	private static readonly WRITE_COALESCE_WINDOW_MS = 16;
+	private static readonly WRITE_COALESCE_MAX_CHARS = 65536;
 	private _serializeAddon?: SerializeAddonType;
 	private _imageAddon?: ImageAddonType;
 	private readonly _ligaturesAddon: MutableDisposable<LigaturesAddonType> = this._register(new MutableDisposable());
@@ -170,6 +370,8 @@ export class XtermTerminal extends Disposable implements IXtermTerminal, IDetach
 	get isStdinDisabled(): boolean { return !!this.raw.options.disableStdin; }
 	get isGpuAccelerated(): boolean { return !!this._webglAddon; }
 	get isImageAddonLoaded(): boolean { return !!this._imageAddon; }
+	get hasRenderedInlineImages(): boolean { return this._hasRenderedInlineImages; }
+	get isVisible(): boolean { return this._isVisible; }
 
 	private readonly _onDidRequestRunCommand = this._register(new Emitter<{ command: ITerminalCommand; noNewLine?: boolean }>());
 	readonly onDidRequestRunCommand = this._onDidRequestRunCommand.event;
@@ -558,7 +760,64 @@ export class XtermTerminal extends Disposable implements IXtermTerminal, IDetach
 	}
 
 	write(data: string | Uint8Array, callback?: () => void): void {
-		this.raw.write(data, callback);
+		if (callback || typeof data !== 'string') {
+			this._flushWriteCoalesceBuffer();
+			this.raw.write(data, callback);
+			this._lastImmediateWriteAt = Date.now();
+			return;
+		}
+		const now = Date.now();
+		if (this._writeCoalesceChunks.length === 0 && this._writeCoalesceTimer === undefined && (now - this._lastImmediateWriteAt) >= XtermTerminal.WRITE_COALESCE_WINDOW_MS) {
+			this._lastImmediateWriteAt = now;
+			this.raw.write(data);
+			return;
+		}
+		this._writeCoalesceChunks.push(data);
+		this._writeCoalesceChars += data.length;
+		if (this._writeCoalesceChars >= XtermTerminal.WRITE_COALESCE_MAX_CHARS) {
+			this._flushWriteCoalesceBuffer();
+			return;
+		}
+		if (this._writeCoalesceTimer === undefined) {
+			this._writeCoalesceTimer = setTimeout(() => {
+				this._writeCoalesceTimer = undefined;
+				this._flushWriteCoalesceBuffer();
+			}, XtermTerminal.WRITE_COALESCE_WINDOW_MS);
+		}
+	}
+
+	private _flushWriteCoalesceBuffer(): void {
+		if (this._writeCoalesceTimer !== undefined) {
+			clearTimeout(this._writeCoalesceTimer);
+			this._writeCoalesceTimer = undefined;
+		}
+		if (this._writeCoalesceChunks.length === 0) {
+			return;
+		}
+		const payload = this._writeCoalesceChunks.length === 1
+			? this._writeCoalesceChunks[0]
+			: this._writeCoalesceChunks.join('');
+		this._writeCoalesceChunks = [];
+		this._writeCoalesceChars = 0;
+		this._lastImmediateWriteAt = Date.now();
+		if (!this._store.isDisposed) {
+			this.raw.write(payload);
+		}
+	}
+
+	setVisible(visible: boolean): void {
+		if (this._isVisible === visible) {
+			return;
+		}
+		this._isVisible = visible;
+		XtermWebglContextPool.INSTANCE.markVisible(this._webglWindow, this, visible);
+		if (visible && this._attached?.options.enableGpu && this._shouldLoadWebgl() && !this._webglAddon && !this._webglAddonLoading) {
+			void this._enableWebglRenderer();
+		}
+	}
+
+	releaseWebglForPool(): void {
+		this._disposeOfWebglRenderer();
 	}
 
 	resize(columns: number, rows: number): void {
@@ -809,6 +1068,7 @@ export class XtermTerminal extends Disposable implements IXtermTerminal, IDetach
 	}
 
 	clearBuffer(): void {
+		this._flushWriteCoalesceBuffer();
 		const isNormalBuffer = this.raw.buffer.active.type === 'normal';
 		// Clearing the alternate buffer leaves the normal buffer's output and markers intact.
 		if (isNormalBuffer) {
@@ -827,6 +1087,7 @@ export class XtermTerminal extends Disposable implements IXtermTerminal, IDetach
 	}
 
 	reset(): void {
+		this._flushWriteCoalesceBuffer();
 		this.raw.reset();
 	}
 
@@ -969,10 +1230,12 @@ export class XtermTerminal extends Disposable implements IXtermTerminal, IDetach
 			return;
 		}
 
+		const targetWindow = dom.getWindow(this.raw.element);
+		XtermWebglContextPool.INSTANCE.acquire(targetWindow, this);
 		this._webglAddon = new Addon({
 			customGlyphs
 		});
-		this._webglWindow = dom.getWindow(this.raw.element);
+		this._webglWindow = targetWindow;
 		try {
 			this.raw.loadAddon(this._webglAddon);
 			this._logService.trace('Webgl was loaded');
@@ -1054,6 +1317,8 @@ export class XtermTerminal extends Disposable implements IXtermTerminal, IDetach
 				};
 				this._telemetryService.publicLog2<{}, TerminalImageAddonActivatedClassification>('terminal/imageAddonActivated');
 				this._register(this._imageAddon.onImageAdded(() => {
+					this._hasRenderedInlineImages = true;
+					XtermWebglContextPool.INSTANCE.markHasInlineImages(this._webglWindow, this);
 					type TerminalImageAddedClassification = {
 						owner: 'anthonykim1';
 						comment: 'Tracks when an image is added to the terminal via the image addon';
@@ -1087,6 +1352,7 @@ export class XtermTerminal extends Disposable implements IXtermTerminal, IDetach
 
 	private _disposeOfWebglRenderer(): void {
 		this._webglAddonLoadId++;
+		XtermWebglContextPool.INSTANCE.release(this._webglWindow, this);
 		this._webglWindow = undefined;
 		this._webglAddonLoading = false;
 		this._webglAddonCustomGlyphs = undefined;
@@ -1215,6 +1481,12 @@ export class XtermTerminal extends Disposable implements IXtermTerminal, IDetach
 	}
 
 	override dispose(): void {
+		if (this._writeCoalesceTimer !== undefined) {
+			clearTimeout(this._writeCoalesceTimer);
+			this._writeCoalesceTimer = undefined;
+		}
+		this._writeCoalesceChunks = [];
+		this._writeCoalesceChars = 0;
 		this._anyTerminalFocusContextKey.reset();
 		this._anyFocusedTerminalHasSelection.reset();
 		this._disposeOfWebglRenderer();

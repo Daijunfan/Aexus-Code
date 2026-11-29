@@ -38,7 +38,7 @@ import { DisposableMap, DisposableStore, dispose, IDisposable, MutableDisposable
 import { URI } from '../../../../base/common/uri.js';
 import { isDark } from '../../../../platform/theme/common/theme.js';
 import { getColorClass, getUriClasses } from './terminalIcon.js';
-import { getTerminalOsTooltip, renderTerminalOsIcon, resolveTerminalOsIconKind, shouldShowTerminalOsIcon } from './terminalOsIcon.js';
+import { getTerminalOsTooltip, onDidChangeTerminalOsMetadata, renderTerminalOsIcon, resolveTerminalOsIconKind, shouldShowTerminalOsIcon } from './terminalOsIcon.js';
 import { getTerminalActionBarArgs } from './terminalMenus.js';
 import { TerminalContextKeys } from '../common/terminalContextKey.js';
 import { getInstanceHoverInfo } from './terminalTooltip.js';
@@ -474,6 +474,8 @@ class SingleTerminalTabActionViewItem extends MenuEntryActionViewItem {
 				this.updateLabel(e);
 			}
 		}));
+
+		this._register(onDidChangeTerminalOsMetadata(() => this.updateLabel()));
 
 		// Clean up on dispose
 		this._register(toDisposable(() => dispose(this._elementDisposables)));

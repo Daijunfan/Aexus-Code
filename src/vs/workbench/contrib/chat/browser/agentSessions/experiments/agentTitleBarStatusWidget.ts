@@ -39,7 +39,6 @@ import { WORKBENCH_MENU_MOTION_CLASS, workbenchMenuCloseAnimation } from '../../
 import { IActionViewItemService } from '../../../../../../platform/actions/browser/actionViewItemService.js';
 import { IConfigurationService } from '../../../../../../platform/configuration/common/configuration.js';
 import { mainWindow } from '../../../../../../base/browser/window.js';
-import { LayoutSettings } from '../../../../../services/layout/browser/layoutService.js';
 import { WindowTitle } from '../../../../../browser/parts/titlebar/windowTitle.js';
 import { ChatAIDisabledSettingId, ChatConfiguration } from '../../../common/constants.js';
 import { IChatEntitlementService } from '../../../../../services/chat/common/chatEntitlementService.js';
@@ -1413,8 +1412,6 @@ export class AgentTitleBarStatusRendering extends Disposable implements IWorkben
 	constructor(
 		@IActionViewItemService actionViewItemService: IActionViewItemService,
 		@IInstantiationService instantiationService: IInstantiationService,
-		@IConfigurationService configurationService: IConfigurationService,
-		@IContextKeyService contextKeyService: IContextKeyService,
 		@ITitleService titleService: ITitleService,
 	) {
 		super();
@@ -1426,39 +1423,8 @@ export class AgentTitleBarStatusRendering extends Disposable implements IWorkben
 			return instantiationService.createInstance(AgentTitleBarStatusWidget, action, titleService.windowTitle, options);
 		}, undefined));
 
-		// Add/remove CSS classes on workbench based on settings.
-		// Only hide the default command center search box (via unified-agents-bar)
-		// when chat is enabled, so the search box remains visible during remote
-		// connection startup before the agent status widget is ready to render.
-		const chatEnabledKey = contextKeyService.getContextKeyValue<boolean>('chatIsEnabled');
-		let chatEnabled = !!chatEnabledKey;
-
-		const updateClass = () => {
-			const commandCenterEnabled = configurationService.getValue<boolean>(LayoutSettings.COMMAND_CENTER) === true;
-			const statusMode = getAgentStatusSettingMode(configurationService, contextKeyService);
-			const enabled = commandCenterEnabled && chatEnabled && statusMode !== 'hidden';
-			const enhanced = enabled && statusMode === 'compact';
-
-			mainWindow.document.body.classList.toggle('agent-status-enabled', enabled);
-			mainWindow.document.body.classList.toggle('unified-agents-bar', enhanced);
-		};
-		updateClass();
-		this._register(configurationService.onDidChangeConfiguration(e => {
-			if (
-				e.affectsConfiguration(ChatConfiguration.AgentStatusEnabled)
-				|| e.affectsConfiguration(LayoutSettings.COMMAND_CENTER)
-				|| e.affectsConfiguration(ChatAIDisabledSettingId)
-				|| e.affectsConfiguration('disableAICustomizations')
-				|| e.affectsConfiguration('workbench.disableAICustomizations')
-			) {
-				updateClass();
-			}
-		}));
-		this._register(contextKeyService.onDidChangeContext(e => {
-			if (e.affectsSome(new Set(['chatIsEnabled', InEditorZenModeContext.key]))) {
-				chatEnabled = !!contextKeyService.getContextKeyValue<boolean>('chatIsEnabled');
-				updateClass();
-			}
-		}));
+		// Suppressed in Aexus Code: never replace the Command Center search box with stock VS Code's
+		// Copilot/Agents titlebar split widget (which duplicated Aexus's native Agent Engines button).
+		mainWindow.document.body.classList.remove('agent-status-enabled', 'unified-agents-bar');
 	}
 }

@@ -3,6 +3,8 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
+import * as fsPromises from 'fs/promises';
+import * as path from 'path';
 import { Model } from '../model';
 import { Repository as BaseRepository, Resource } from '../repository';
 import type { InputBox, Git, API, Repository, Remote, RepositoryState, Branch, Ref, Submodule, Commit, Change, RepositoryUIState, LogOptions, APIState, CommitOptions, CredentialsProvider, BranchQuery, PushErrorHandler, PublishEvent, FetchOptions, RemoteSourceProvider, RemoteSourcePublisher, PostCommitCommandsProvider, RefQuery, BranchProtectionProvider, InitOptions, SourceControlHistoryItemDetailsProvider, CloneOptions, CommitShortStat, DiffChange, Worktree, RepositoryKind, RepositoryAccessDetails } from './git';
@@ -374,7 +376,7 @@ export class ApiRepository implements Repository {
 		return this.#repository.dropStash(index);
 	}
 
-	createWorktree(options?: { path?: string; commitish?: string; branch?: string; noTrack?: boolean }): Promise<string> {
+	createWorktree(options?: { path?: string; commitish?: string; branch?: string; noTrack?: boolean; waitForSetup?: boolean }): Promise<string> {
 		return this.#repository.createWorktree(options);
 	}
 
@@ -581,6 +583,65 @@ function getStatus(status: Status): string {
 	return 'UNKNOWN';
 }
 
+export interface IWorktreeDiskUsage {
+	readonly path: string;
+	readonly bytes: number;
+	readonly fileCount: number;
+	readonly symlinkCount: number;
+}
+
+/**
+ * Computes disk usage of a worktree directory without traversing symlinks,
+ * so symlinked dependency folders (e.g. node_modules) do not inflate size.
+ */
+export async function computeWorktreeDiskUsage(targetPath: string, maxDepth = 32): Promise<IWorktreeDiskUsage> {
+	let bytes = 0;
+	let fileCount = 0;
+	let symlinkCount = 0;
+
+	const walk = async (dirPath: string, depth: number): Promise<void> => {
+		if (depth > maxDepth) {
+			return;
+		}
+		let entries;
+		try {
+			entries = await fsPromises.readdir(dirPath, { withFileTypes: true });
+		} catch {
+			return;
+		}
+		for (const entry of entries) {
+			const fullPath = path.join(dirPath, entry.name);
+			if (entry.isSymbolicLink()) {
+				symlinkCount++;
+				continue;
+			}
+			if (entry.isDirectory()) {
+				await walk(fullPath, depth + 1);
+			} else if (entry.isFile()) {
+				try {
+					const stat = await fsPromises.lstat(fullPath);
+					bytes += stat.size;
+					fileCount++;
+				} catch {
+					// Ignore transient/deleted files during scan
+				}
+			}
+		}
+	};
+
+	const rootStat = await fsPromises.lstat(targetPath);
+	if (rootStat.isSymbolicLink()) {
+		symlinkCount++;
+	} else if (rootStat.isFile()) {
+		bytes += rootStat.size;
+		fileCount++;
+	} else if (rootStat.isDirectory()) {
+		await walk(targetPath, 0);
+	}
+
+	return { path: targetPath, bytes, fileCount, symlinkCount };
+}
+
 export function registerAPICommands(extension: GitExtensionImpl): Disposable {
 	const disposables: Disposable[] = [];
 
@@ -618,6 +679,47 @@ export function registerAPICommands(extension: GitExtensionImpl): Disposable {
 			indexChanges: state.indexChanges.map(change),
 			workingTreeChanges: state.workingTreeChanges.map(change)
 		};
+	}));
+
+	disposables.push(commands.registerCommand('git.api.createWorktree', async (
+		uri: string,
+		options?: { path?: string; commitish?: string; branch?: string; noTrack?: boolean; waitForSetup?: boolean }
+	): Promise<string | null> => {
+		const model = extension.model;
+		if (!model) {
+			return null;
+		}
+
+		const targetUri = Uri.parse(uri);
+		let repository = model.getRepository(targetUri);
+		if (!repository && targetUri.scheme === 'file') {
+			await model.openRepository(targetUri.fsPath, true, true);
+			repository = model.getRepository(targetUri);
+		}
+		if (!repository) {
+			return null;
+		}
+
+		return repository.createWorktree({
+			...options,
+			waitForSetup: options?.waitForSetup ?? true,
+		});
+	}));
+
+	disposables.push(commands.registerCommand('git.api.getWorktreeDiskUsage', async (
+		worktreePathOrUri: string
+	): Promise<IWorktreeDiskUsage | null> => {
+		if (!worktreePathOrUri) {
+			return null;
+		}
+		const fsPath = worktreePathOrUri.startsWith('file://')
+			? Uri.parse(worktreePathOrUri).fsPath
+			: worktreePathOrUri;
+		try {
+			return await computeWorktreeDiskUsage(fsPath);
+		} catch {
+			return null;
+		}
 	}));
 
 	disposables.push(commands.registerCommand('git.api.getRemoteSources', (opts?: PickRemoteSourceOptions) => {

@@ -25,6 +25,7 @@ import { IContextViewService } from '../../../../../platform/contextview/browser
 import { IHoverService, WorkbenchHoverDelegate } from '../../../../../platform/hover/browser/hover.js';
 import { IInstantiationService, ServicesAccessor } from '../../../../../platform/instantiation/common/instantiation.js';
 import { IQuickInputService, IQuickPickItem } from '../../../../../platform/quickinput/common/quickInput.js';
+import { IStorageService, StorageScope, StorageTarget } from '../../../../../platform/storage/common/storage.js';
 import { defaultInputBoxStyles, defaultSelectBoxStyles } from '../../../../../platform/theme/browser/defaultStyles.js';
 import { IEditorService } from '../../../../services/editor/common/editorService.js';
 import { IBrowserViewModel } from '../../common/browserView.js';
@@ -58,13 +59,55 @@ export interface IBrowserDevicePreset {
 	readonly device?: IBrowserDeviceProfile;
 }
 
+export const EMULATION_LAST_SETTINGS_STORAGE_KEY = 'workbench.browser.emulation.lastSettings';
+
+export interface IBrowserEmulationSettings {
+	device?: IBrowserDeviceProfile;
+	scale?: number;
+}
+
+export function serializeEmulationSettings(settings: IBrowserEmulationSettings): string {
+	return JSON.stringify({
+		device: settings.device,
+		scale: settings.scale,
+	});
+}
+
+export function deserializeEmulationSettings(raw: string | undefined): IBrowserEmulationSettings | undefined {
+	if (!raw) {
+		return undefined;
+	}
+	try {
+		const parsed = JSON.parse(raw) as unknown;
+		if (!parsed || typeof parsed !== 'object') {
+			return undefined;
+		}
+		const obj = parsed as { device?: unknown; scale?: unknown };
+		let device: IBrowserDeviceProfile | undefined;
+		if (obj.device && typeof obj.device === 'object') {
+			const rawDevice = obj.device as Record<string, unknown>;
+			device = {
+				...(typeof rawDevice.width === 'number' && Number.isFinite(rawDevice.width) && rawDevice.width > 0 ? { width: rawDevice.width } : {}),
+				...(typeof rawDevice.height === 'number' && Number.isFinite(rawDevice.height) && rawDevice.height > 0 ? { height: rawDevice.height } : {}),
+				...(typeof rawDevice.deviceScaleFactor === 'number' && Number.isFinite(rawDevice.deviceScaleFactor) && rawDevice.deviceScaleFactor > 0 ? { deviceScaleFactor: rawDevice.deviceScaleFactor } : {}),
+				...(typeof rawDevice.mobile === 'boolean' ? { mobile: rawDevice.mobile } : {}),
+				...(typeof rawDevice.userAgent === 'string' && rawDevice.userAgent.length > 0 ? { userAgent: rawDevice.userAgent } : {}),
+			};
+		}
+		const scale = typeof obj.scale === 'number' && Number.isFinite(obj.scale) && obj.scale > 0 ? obj.scale : undefined;
+		return { device, scale };
+	} catch {
+		return undefined;
+	}
+}
+
 /**
  * Keep track of the last used device + scale so we can restore them when the
- * toolbar is reopened. Note this isn't (currently) persisted in storage.
+ * toolbar is reopened. Persisted in workspace storage via {@link IStorageService}.
  */
-const lastSettings = {
-	device: undefined as IBrowserDeviceProfile | undefined,
-	scale: undefined as number | undefined,
+const lastSettings: IBrowserEmulationSettings = {
+	device: undefined,
+	scale: undefined,
 };
 
 /**
@@ -354,8 +397,10 @@ export class BrowserEditorEmulationSupport extends BrowserEditorContribution {
 		editor: BrowserEditor,
 		@IContextKeyService contextKeyService: IContextKeyService,
 		@IInstantiationService instantiationService: IInstantiationService,
+		@IStorageService private readonly storageService: IStorageService,
 	) {
 		super(editor);
+		this._hydrateLastSettings();
 		this._toolbarVisible = CONTEXT_BROWSER_EMULATION_TOOLBAR_VISIBLE.bindTo(contextKeyService);
 		this._isMobile = CONTEXT_BROWSER_EMULATION_IS_MOBILE.bindTo(contextKeyService);
 		this._hasUserAgent = CONTEXT_BROWSER_EMULATION_HAS_USER_AGENT.bindTo(contextKeyService);
@@ -458,6 +503,7 @@ export class BrowserEditorEmulationSupport extends BrowserEditorContribution {
 			}
 			if (device) {
 				lastSettings.device = device;
+				this._persistLastSettings();
 			}
 			this._toolbar.refresh();
 			this._syncContextKeys(device);
@@ -487,8 +533,32 @@ export class BrowserEditorEmulationSupport extends BrowserEditorContribution {
 			return;
 		}
 		lastSettings.scale = scale;
+		this._persistLastSettings();
 		this._scale = scale;
 		this._onDidChangeScale.fire(scale);
+	}
+
+	private _hydrateLastSettings(): void {
+		const stored = deserializeEmulationSettings(
+			this.storageService.get(EMULATION_LAST_SETTINGS_STORAGE_KEY, StorageScope.WORKSPACE)
+		);
+		if (stored) {
+			if (stored.device !== undefined) {
+				lastSettings.device = stored.device;
+			}
+			if (stored.scale !== undefined) {
+				lastSettings.scale = stored.scale;
+			}
+		}
+	}
+
+	private _persistLastSettings(): void {
+		this.storageService.store(
+			EMULATION_LAST_SETTINGS_STORAGE_KEY,
+			serializeEmulationSettings(lastSettings),
+			StorageScope.WORKSPACE,
+			StorageTarget.USER
+		);
 	}
 
 	get isVisible(): boolean {

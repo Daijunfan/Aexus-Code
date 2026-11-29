@@ -5,6 +5,7 @@
 
 import { $, addDisposableListener, append, clearNode, EventType, getWindow } from '../../../../base/browser/dom.js';
 import { Disposable, DisposableStore } from '../../../../base/common/lifecycle.js';
+import { joinPath } from '../../../../base/common/resources.js';
 import { URI } from '../../../../base/common/uri.js';
 import { localize } from '../../../../nls.js';
 import { AdeOsIconKind, resolveAdeOsIconKind } from '../../../../platform/ade/common/adeCloudHosts.js';
@@ -20,12 +21,59 @@ import {
 } from '../../../../platform/ade/common/adeModels.js';
 import { IFileDialogService } from '../../../../platform/dialogs/common/dialogs.js';
 import { IMarkdownRendererService } from '../../../../platform/markdown/browser/markdownRenderer.js';
+import { IEditorService, SIDE_GROUP } from '../../../services/editor/common/editorService.js';
 import { adeBi } from '../common/adeLocalization.js';
 import { formatEdgeTransferTimestamp, renderUntrustedAdeMarkdown } from './adeEdgeTicketHistoryPopover.js';
 import { AdeGlassSelect } from './adeGlassSelect.js';
 import { AdeMissionHostCatalog } from './adeMissionHostCatalog.js';
 
-type WhiteboardPopoverTab = 'items' | 'notes' | 'settings';
+export type WhiteboardPopoverTab = 'items' | 'notes' | 'settings';
+
+export const AEXUS_WB_PREVIEW_DIR_NAME = 'aexus-wb-preview';
+
+export function sanitizeWhiteboardFilename(rawFilename: string | undefined): string {
+	const cleaned = (rawFilename || 'download.bin')
+		.replace(/[\\/]+/g, '_')
+		.replace(/[\0\r\n]+/g, '')
+		.trim();
+	if (!cleaned || /^\.+$/.test(cleaned)) {
+		return 'download.bin';
+	}
+	return cleaned;
+}
+
+/**
+ * Builds the modal-free preview path inside `joinPath(tmpDir, 'aexus-wb-preview', boardId, itemId, safeFilename)`.
+ */
+export function buildWhiteboardPreviewUri(
+	tmpDir: URI,
+	boardId: string,
+	itemId: string,
+	filename: string,
+): URI {
+	const safeBoard = sanitizeWhiteboardFilename(boardId);
+	const safeItem = sanitizeWhiteboardFilename(itemId);
+	const safeFile = sanitizeWhiteboardFilename(filename);
+	return joinPath(tmpDir, AEXUS_WB_PREVIEW_DIR_NAME, safeBoard, safeItem, safeFile);
+}
+
+/**
+ * Resolves a matching workspace file URI for side-by-side Diff against a whiteboard backup file.
+ */
+export function resolveWorkspaceMatchUri(
+	workspaceRoot: URI | undefined,
+	filename: string,
+): URI | undefined {
+	if (!workspaceRoot || !filename.trim()) {
+		return undefined;
+	}
+	const normalized = filename.replace(/\\/g, '/').replace(/^\/+/, '');
+	const segments = normalized.split('/').filter(s => s.length > 0 && s !== '.' && s !== '..');
+	if (segments.length === 0) {
+		return undefined;
+	}
+	return joinPath(workspaceRoot, ...segments);
+}
 
 function formatBytesHuman(bytes: number): string {
 	if (!Number.isFinite(bytes) || bytes < 1024) {
@@ -43,16 +91,32 @@ function formatBytesHuman(bytes: number): string {
 export interface IAdeWhiteboardPopoverDelegate {
 	getProjectId(): string | undefined;
 	getProjectSnapshot(): IAdeProjectSnapshot | undefined;
+	getWorkspaceRootUri?(): URI | undefined;
+	getTmpDirUri?(): URI | undefined;
 	onFeedback?(message: string, kind: 'ok' | 'error'): void;
 	onDidMutateWhiteboard?(): void;
+	onRequestPopOut?(projectId: string, board: IAdeWhiteboard, state: { readonly activeTab: WhiteboardPopoverTab; readonly filterTag: string }): void;
+	onOpenPreviewFile?(previewUri: URI, options?: { readonly workspaceMatchUri?: URI; readonly filename?: string; readonly diff?: boolean }): Promise<void> | void;
+}
+
+export interface IAdeWhiteboardViewControllerOptions {
+	readonly container: HTMLElement;
+	readonly portalContainer: HTMLElement;
+	readonly mode: 'popover' | 'editor';
+	readonly controlCenterService: IAdeControlCenterService;
+	readonly hostCatalog: AdeMissionHostCatalog;
+	readonly markdownRendererService?: IMarkdownRendererService;
+	readonly fileDialogService?: IFileDialogService;
+	readonly editorService?: IEditorService;
+	readonly delegate: IAdeWhiteboardPopoverDelegate;
+	readonly onRequestClose?: () => void;
 }
 
 /**
- * New Whiteboard Multi-Dimensional Inspection, File Backup Download, Targeted Role Notes,
- * and Online Multi-Hop CAS Storage Migration Popover (`plan.md` §2.1, §5.5, §6.3).
+ * Shared Whiteboard View Controller used by both the canvas `AdeWhiteboardPopover`
+ * and the persistent split `AdeWhiteboardEditorPane`.
  */
-export class AdeWhiteboardPopover extends Disposable {
-	readonly popoverEl: HTMLElement;
+export class AdeWhiteboardViewController extends Disposable {
 	private readonly viewDisposables = this._register(new DisposableStore());
 
 	private openProjectId: string | undefined;
@@ -72,78 +136,38 @@ export class AdeWhiteboardPopover extends Disposable {
 	private statusBanner: { readonly text: string; readonly isError: boolean } | undefined;
 	private loadSeq = 0;
 
-	constructor(
-		private readonly bodyEl: HTMLElement,
-		private readonly controlCenterService: IAdeControlCenterService,
-		private readonly hostCatalog: AdeMissionHostCatalog,
-		private readonly markdownRendererService: IMarkdownRendererService | undefined,
-		private readonly fileDialogService: IFileDialogService | undefined,
-		private readonly delegate: IAdeWhiteboardPopoverDelegate,
-	) {
+	constructor(private readonly options: IAdeWhiteboardViewControllerOptions) {
 		super();
-
-		this.popoverEl = append(this.bodyEl, $('.ade-whiteboard-popover', {
-			'data-ade-whiteboard-popover': 'true',
-			role: 'dialog',
-			tabIndex: -1,
-		}));
-		this.popoverEl.hidden = true;
-
-		this._register(addDisposableListener(this.popoverEl, EventType.POINTER_DOWN, e => e.stopPropagation()));
-		this._register(addDisposableListener(this.popoverEl, EventType.WHEEL, e => e.stopPropagation(), { passive: false }));
-		this._register(addDisposableListener(this.popoverEl, EventType.CLICK, e => e.stopPropagation()));
-		this._register(addDisposableListener(this.popoverEl, EventType.KEY_DOWN, (e: KeyboardEvent) => {
-			if (e.key === 'Escape') {
-				e.preventDefault();
-				e.stopPropagation();
-				this.close();
-			}
-		}));
-
-		const win = getWindow(this.bodyEl);
-		this._register(addDisposableListener(win.document, EventType.POINTER_DOWN, (e: PointerEvent) => {
-			if (!this.isOpen()) {
-				return;
-			}
-			const target = e.target as Node | null;
-			if (target && this.popoverEl.contains(target)) {
-				return;
-			}
-			if (target instanceof Element && target.closest('[data-ade-select-portal="true"]')) {
-				return;
-			}
-			if (target instanceof Element && (target.closest('.ade-mission-node.kind-whiteboard') || target.closest('.ade-mission-edge-group.is-whiteboard-link'))) {
-				return;
-			}
-			this.close();
-		}, true));
 	}
 
-	override dispose(): void {
-		this.popoverEl.remove();
-		super.dispose();
+	get projectId(): string | undefined {
+		return this.openProjectId;
 	}
 
-	isOpen(): boolean {
-		return !this.popoverEl.hidden && Boolean(this.openBoardId);
+	get boardId(): string | undefined {
+		return this.openBoardId;
 	}
 
-	getOpenBoardId(): string | undefined {
-		return this.isOpen() ? this.openBoardId : undefined;
+	get currentTab(): WhiteboardPopoverTab {
+		return this.activeTab;
 	}
 
-	async open(
-		whiteboard: IAdeWhiteboard,
-		anchorEl: HTMLElement,
-		options?: { readonly initialTag?: string; readonly initialTab?: WhiteboardPopoverTab },
+	get currentFilterTag(): string {
+		return this.filterTag;
+	}
+
+	get currentInspection(): IAdeUiWhiteboardInspection | undefined {
+		return this.inspection;
+	}
+
+	async loadBoard(
+		projectId: string,
+		boardId: string,
+		options?: { readonly initialTag?: string; readonly initialTab?: WhiteboardPopoverTab; readonly preserveStateIfSame?: boolean },
 	): Promise<void> {
-		const projectId = this.delegate.getProjectId() || whiteboard.project_id;
-		if (!projectId) {
-			return;
-		}
-		const isSameBoard = this.isOpen() && this.openProjectId === projectId && this.openBoardId === whiteboard.board_id;
+		const isSameBoard = Boolean(options?.preserveStateIfSame) && this.openProjectId === projectId && this.openBoardId === boardId;
 		this.openProjectId = projectId;
-		this.openBoardId = whiteboard.board_id;
+		this.openBoardId = boardId;
 		if (!isSameBoard) {
 			this.activeTab = options?.initialTab ?? 'items';
 			this.filterSort = 'time';
@@ -156,20 +180,16 @@ export class AdeWhiteboardPopover extends Disposable {
 			this.expandedNoteDetails.clear();
 			this.loadingIds.clear();
 			this.statusBanner = undefined;
-			this.positionNearAnchor(anchorEl);
 		} else if (options?.initialTag !== undefined) {
 			this.filterTag = options.initialTag;
 			this.activeTab = 'items';
+		} else if (options?.initialTab !== undefined) {
+			this.activeTab = options.initialTab;
 		}
-		this.popoverEl.hidden = false;
 		await this.reloadInspection();
-		this.popoverEl.focus();
 	}
 
-	close(): void {
-		if (this.popoverEl.hidden && !this.openBoardId) {
-			return;
-		}
+	clear(): void {
 		this.openProjectId = undefined;
 		this.openBoardId = undefined;
 		this.inspection = undefined;
@@ -178,38 +198,10 @@ export class AdeWhiteboardPopover extends Disposable {
 		this.loadingIds.clear();
 		this.statusBanner = undefined;
 		this.viewDisposables.clear();
-		clearNode(this.popoverEl);
-		this.popoverEl.hidden = true;
+		clearNode(this.options.container);
 	}
 
-	notifyProjectSnapshotChanged(): void {
-		if (!this.isOpen() || !this.openBoardId) {
-			return;
-		}
-		const snap = this.delegate.getProjectSnapshot();
-		if (snap && !snap.whiteboards.some(w => w.board_id === this.openBoardId)) {
-			this.close();
-			return;
-		}
-		void this.reloadInspection();
-	}
-
-	private positionNearAnchor(anchorEl: HTMLElement): void {
-		const bodyRect = this.bodyEl.getBoundingClientRect();
-		const anchorRect = anchorEl.getBoundingClientRect();
-		const popW = 540;
-		const popH = 480;
-		let left = anchorRect.right - bodyRect.left + 12;
-		if (left + popW > bodyRect.width - 12) {
-			left = anchorRect.left - bodyRect.left - popW - 12;
-		}
-		left = Math.max(12, Math.min(Math.max(12, bodyRect.width - popW - 12), left));
-		const top = Math.max(12, Math.min(Math.max(12, bodyRect.height - popH - 12), anchorRect.top - bodyRect.top));
-		this.popoverEl.style.left = `${Math.round(left)}px`;
-		this.popoverEl.style.top = `${Math.round(top)}px`;
-	}
-
-	private buildCurrentFilter(): IAdeWbItemsFilter {
+	buildCurrentFilter(): IAdeWbItemsFilter {
 		const parsedLimit = this.filterLimit.trim() ? Number.parseInt(this.filterLimit.trim(), 10) : NaN;
 		return {
 			sort: this.filterSort,
@@ -221,7 +213,7 @@ export class AdeWhiteboardPopover extends Disposable {
 		};
 	}
 
-	private async reloadInspection(): Promise<void> {
+	async reloadInspection(): Promise<void> {
 		if (!this.openProjectId || !this.openBoardId) {
 			return;
 		}
@@ -229,21 +221,189 @@ export class AdeWhiteboardPopover extends Disposable {
 		const projectId = this.openProjectId;
 		const boardId = this.openBoardId;
 		try {
-			const res = await this.controlCenterService.uiInspectWhiteboard(projectId, boardId, this.buildCurrentFilter());
-			if (seq !== this.loadSeq || !this.isOpen() || this.openBoardId !== boardId) {
+			const res = await this.options.controlCenterService.uiInspectWhiteboard(projectId, boardId, this.buildCurrentFilter());
+			if (seq !== this.loadSeq || this.openBoardId !== boardId) {
 				return;
 			}
 			if (!res) {
-				this.close();
+				this.options.onRequestClose?.();
 				return;
 			}
 			this.inspection = res;
 			this.render();
 		} catch (err) {
-			if (seq === this.loadSeq && this.isOpen()) {
+			if (seq === this.loadSeq && this.openBoardId === boardId) {
 				this.statusBanner = { text: err instanceof Error ? err.message : String(err), isError: true };
 				this.render();
 			}
+		}
+	}
+
+	/**
+	 * Rates an item 1..5 stars via `uiManageWhiteboardItem`.
+	 */
+	async setItemStars(boardId: string, itemId: string, stars: 1 | 2 | 3 | 4 | 5): Promise<void> {
+		if (!this.openProjectId) {
+			return;
+		}
+		try {
+			await this.options.controlCenterService.uiManageWhiteboardItem({
+				projectId: this.openProjectId,
+				boardId,
+				itemId,
+				stars,
+			});
+			this.options.delegate.onDidMutateWhiteboard?.();
+			await this.reloadInspection();
+		} catch (err) {
+			this.statusBanner = { text: err instanceof Error ? err.message : String(err), isError: true };
+			this.render();
+		}
+	}
+
+	/**
+	 * Adds a tag to an item, automatically expanding the board's `tag_categories` pool
+	 * via `uiConfigureWhiteboard` when the tag is not yet registered on the board.
+	 */
+	async addTagToItem(board: IAdeWhiteboard, item: IAdeBoardItemPublicSummary, rawTag: string): Promise<void> {
+		if (!this.openProjectId) {
+			return;
+		}
+		const tag = rawTag.trim().replace(/^#+/, '').trim();
+		if (!tag) {
+			return;
+		}
+		try {
+			if (!board.tag_categories.includes(tag)) {
+				await this.options.controlCenterService.uiConfigureWhiteboard({
+					projectId: this.openProjectId,
+					boardId: board.board_id,
+					addTags: [tag],
+				});
+			}
+			const nextTags = item.tags.includes(tag) ? item.tags : [...item.tags, tag];
+			await this.options.controlCenterService.uiManageWhiteboardItem({
+				projectId: this.openProjectId,
+				boardId: board.board_id,
+				itemId: item.item_id,
+				tags: nextTags,
+			});
+			this.options.delegate.onDidMutateWhiteboard?.();
+			await this.reloadInspection();
+		} catch (err) {
+			this.statusBanner = { text: err instanceof Error ? err.message : String(err), isError: true };
+			this.render();
+		}
+	}
+
+	/**
+	 * Removes a tag from an item via `uiManageWhiteboardItem`.
+	 */
+	async removeTagFromItem(boardId: string, item: IAdeBoardItemPublicSummary, tagToRemove: string): Promise<void> {
+		if (!this.openProjectId) {
+			return;
+		}
+		try {
+			const nextTags = item.tags.filter(t => t !== tagToRemove);
+			await this.options.controlCenterService.uiManageWhiteboardItem({
+				projectId: this.openProjectId,
+				boardId,
+				itemId: item.item_id,
+				tags: nextTags,
+			});
+			this.options.delegate.onDidMutateWhiteboard?.();
+			await this.reloadInspection();
+		} catch (err) {
+			this.statusBanner = { text: err instanceof Error ? err.message : String(err), isError: true };
+			this.render();
+		}
+	}
+
+	/**
+	 * Deletes an item via `uiManageWhiteboardItem({ deleteItem: true })`.
+	 */
+	async deleteItem(boardId: string, itemId: string): Promise<void> {
+		if (!this.openProjectId) {
+			return;
+		}
+		try {
+			await this.options.controlCenterService.uiManageWhiteboardItem({
+				projectId: this.openProjectId,
+				boardId,
+				itemId,
+				deleteItem: true,
+			});
+			this.expandedMsgDetails.delete(itemId);
+			this.options.delegate.onDidMutateWhiteboard?.();
+			await this.reloadInspection();
+		} catch (err) {
+			this.statusBanner = { text: err instanceof Error ? err.message : String(err), isError: true };
+			this.render();
+		}
+	}
+
+	/**
+	 * Downloads a backup file directly into `joinPath(tmpDir, 'aexus-wb-preview', ...)` for
+	 * modal-free inline preview or side-by-side workspace Diff.
+	 */
+	async previewBackupFile(
+		boardId: string,
+		item: IAdeBoardItemPublicSummary,
+		diffAgainstWorkspace: boolean,
+	): Promise<URI | undefined> {
+		if (!this.openProjectId || !item.file_meta) {
+			return undefined;
+		}
+		const tmpDir = this.options.delegate.getTmpDirUri?.() ?? URI.file('/tmp');
+		const previewUri = buildWhiteboardPreviewUri(tmpDir, boardId, item.item_id, item.file_meta.filename);
+		try {
+			const savedPath = await this.options.controlCenterService.uiDownloadWhiteboardFile(
+				this.openProjectId,
+				boardId,
+				item.item_id,
+				previewUri.fsPath,
+			);
+			const resolvedPreviewUri = savedPath ? URI.file(savedPath) : previewUri;
+			const workspaceMatchUri = diffAgainstWorkspace
+				? resolveWorkspaceMatchUri(this.options.delegate.getWorkspaceRootUri?.(), item.file_meta.filename)
+				: undefined;
+
+			if (this.options.delegate.onOpenPreviewFile) {
+				await this.options.delegate.onOpenPreviewFile(resolvedPreviewUri, {
+					workspaceMatchUri,
+					filename: item.file_meta.filename,
+					diff: diffAgainstWorkspace,
+				});
+			} else if (this.options.editorService) {
+				if (diffAgainstWorkspace && workspaceMatchUri) {
+					await this.options.editorService.openEditor({
+						original: { resource: resolvedPreviewUri },
+						modified: { resource: workspaceMatchUri },
+						label: `${item.file_meta.filename} (Whiteboard ↔ Workspace)`,
+						options: { preserveFocus: false },
+					}, SIDE_GROUP);
+				} else {
+					await this.options.editorService.openEditor({
+						resource: resolvedPreviewUri,
+						options: { preserveFocus: false },
+					}, SIDE_GROUP);
+				}
+			}
+			const okMsg = adeBi(
+				localize('adeWbPreviewReady', "Opened backup preview: {0}", item.file_meta.filename),
+				'已打开备份预览：{0}',
+				item.file_meta.filename,
+			);
+			this.statusBanner = { text: okMsg, isError: false };
+			this.options.delegate.onFeedback?.(okMsg, 'ok');
+			this.render();
+			return resolvedPreviewUri;
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : String(err);
+			this.statusBanner = { text: msg, isError: true };
+			this.options.delegate.onFeedback?.(msg, 'error');
+			this.render();
+			return undefined;
 		}
 	}
 
@@ -251,7 +411,7 @@ export class AdeWhiteboardPopover extends Disposable {
 		if (!agentId) {
 			return adeBi(localize('adeWbCustodyOwner', "Unclaimed Custody"), '无主托管');
 		}
-		const snap = this.delegate.getProjectSnapshot();
+		const snap = this.options.delegate.getProjectSnapshot();
 		const live = snap?.agents.find(a => a.agent_id === agentId);
 		if (live) {
 			return `${live.name} (${agentId})`;
@@ -263,40 +423,73 @@ export class AdeWhiteboardPopover extends Disposable {
 		return agentId;
 	}
 
-	private render(): void {
+	render(): void {
 		this.viewDisposables.clear();
-		clearNode(this.popoverEl);
+		clearNode(this.options.container);
 		const insp = this.inspection;
 		if (!insp) {
-			append(this.popoverEl, $('.ade-wb-pop-loading', {}, adeBi(localize('adeWbLoading', "Loading whiteboard…"), '正在加载白板…')));
+			append(this.options.container, $('.ade-wb-pop-loading', {}, adeBi(localize('adeWbLoading', "Loading whiteboard…"), '正在加载白板…')));
 			return;
 		}
 		const board = insp.board;
-		const snap = this.delegate.getProjectSnapshot();
+		const snap = this.options.delegate.getProjectSnapshot();
 		const deptName = board.dept_id
 			? (snap?.departments.find(d => d.dept_id === board.dept_id)?.name ?? board.dept_id)
 			: adeBi(localize('adeWbPersonalScope', "Personal Whiteboard"), '个人白板');
 
 		// Header
-		const head = append(this.popoverEl, $('.ade-edge-history-head'));
+		const head = append(this.options.container, $('.ade-edge-history-head'));
 		const titleWrap = append(head, $('.ade-edge-history-title-wrap'));
 		append(titleWrap, $('span.codicon.codicon-notebook'));
 		append(titleWrap, $('span.ade-edge-history-title', {}, board.name));
 		append(titleWrap, $('span.ade-orch-wb-dept-chip', {}, deptName));
 		append(titleWrap, $('span.ade-orch-wb-ptr-tag', {}, `@${board.storage_host}`));
 
-		const closeBtn = append(head, $('button.ade-mission-icon-btn', {
-			type: 'button',
-			'data-ade-wb-pop-close': 'true',
-			title: adeBi(localize('adeWbCloseTip', "Close (Esc)"), '关闭 (Esc)'),
-		})) as HTMLButtonElement;
-		append(closeBtn, $('span.codicon.codicon-close'));
-		this.viewDisposables.add(addDisposableListener(closeBtn, EventType.CLICK, () => this.close()));
+		const headActions = append(head, $('.ade-wb-head-actions'));
+		if (this.options.mode === 'popover' && this.options.delegate.onRequestPopOut) {
+			const popOutBtn = append(headActions, $('button.ade-mission-icon-btn', {
+				type: 'button',
+				'data-ade-wb-popout': 'true',
+				title: adeBi(localize('adeWbPopOutTip', "Open in Persistent Editor Split"), '在持久化分屏编辑器中打开'),
+			})) as HTMLButtonElement;
+			append(popOutBtn, $('span.codicon.codicon-open-in-product'));
+			this.viewDisposables.add(addDisposableListener(popOutBtn, EventType.CLICK, () => {
+				if (this.openProjectId) {
+					this.options.delegate.onRequestPopOut?.(this.openProjectId, board, {
+						activeTab: this.activeTab,
+						filterTag: this.filterTag,
+					});
+					this.options.onRequestClose?.();
+				}
+			}));
+		}
+
+		if (this.options.mode === 'editor') {
+			const refreshBtn = append(headActions, $('button.ade-mission-icon-btn', {
+				type: 'button',
+				'data-ade-wb-refresh': 'true',
+				title: adeBi(localize('adeWbRefreshTip', "Refresh Whiteboard"), '刷新白板'),
+			})) as HTMLButtonElement;
+			append(refreshBtn, $('span.codicon.codicon-refresh'));
+			this.viewDisposables.add(addDisposableListener(refreshBtn, EventType.CLICK, () => {
+				void this.reloadInspection();
+			}));
+		}
+
+		if (this.options.mode === 'popover' && this.options.onRequestClose) {
+			const closeBtn = append(headActions, $('button.ade-mission-icon-btn', {
+				type: 'button',
+				'data-ade-wb-pop-close': 'true',
+				title: adeBi(localize('adeWbCloseTip', "Close (Esc)"), '关闭 (Esc)'),
+			})) as HTMLButtonElement;
+			append(closeBtn, $('span.codicon.codicon-close'));
+			this.viewDisposables.add(addDisposableListener(closeBtn, EventType.CLICK, () => this.options.onRequestClose?.()));
+		}
 
 		// Live CAS Migration Banner when `migration_state === 'transferring' | 'failed'`
 		if (board.migration_state === 'transferring' || board.migration_state === 'failed') {
 			const prog = board.migration_progress;
-			const migBar = append(this.popoverEl, $(`.ade-wb-migration-banner.state-${board.migration_state}`, {
+			const migBar = append(this.options.container, $(`.ade-wb-migration-banner.state-${board.migration_state}`, {
 				'data-ade-wb-migration-state': board.migration_state,
 			}));
 			const migText = board.migration_state === 'transferring'
@@ -316,12 +509,12 @@ export class AdeWhiteboardPopover extends Disposable {
 		}
 
 		if (this.statusBanner) {
-			append(this.popoverEl, $(`.ade-wb-status-banner.${this.statusBanner.isError ? 'is-error' : 'is-ok'}`, {}, this.statusBanner.text));
+			append(this.options.container, $(`.ade-wb-status-banner.${this.statusBanner.isError ? 'is-error' : 'is-ok'}`, {}, this.statusBanner.text));
 		}
 
 		// Tabs
 		const unreadNotesCount = insp.notes.filter(n => !n.is_read).length;
-		const tabBar = append(this.popoverEl, $('.ade-wb-pop-tabs'));
+		const tabBar = append(this.options.container, $('.ade-wb-pop-tabs'));
 		const addTab = (tab: WhiteboardPopoverTab, label: string) => {
 			const btn = append(tabBar, $(`button.ade-wb-pop-tab${this.activeTab === tab ? '.is-active' : ''}`, {
 				type: 'button',
@@ -341,7 +534,7 @@ export class AdeWhiteboardPopover extends Disposable {
 		);
 		addTab('settings', adeBi(localize('adeWbTabSettings', "Access & Storage ({0})", insp.members.length), '权限与存储 ({0})', insp.members.length));
 
-		const body = append(this.popoverEl, $('.ade-wb-pop-body'));
+		const body = append(this.options.container, $('.ade-wb-pop-body'));
 		if (this.activeTab === 'items') {
 			this.renderItemsTab(body, insp);
 		} else if (this.activeTab === 'notes') {
@@ -352,14 +545,14 @@ export class AdeWhiteboardPopover extends Disposable {
 	}
 
 	private renderItemsTab(container: HTMLElement, insp: IAdeUiWhiteboardInspection): void {
-		const snap = this.delegate.getProjectSnapshot();
+		const snap = this.options.delegate.getProjectSnapshot();
 
 		// Multi-dimensional filter bar (`sort`, `type`, `stars`, `tag`, `author`, `limit`)
 		const filterBar = append(container, $('.ade-wb-filter-bar', { 'data-ade-wb-filters': 'true' }));
 
 		const sortSel = this.viewDisposables.add(new AdeGlassSelect({
 			container: filterBar,
-			portalContainer: this.bodyEl,
+			portalContainer: this.options.portalContainer,
 			className: 'ade-mission-config-select',
 			attributes: { 'data-ade-wb-filter-sort': 'true' },
 			items: [
@@ -376,7 +569,7 @@ export class AdeWhiteboardPopover extends Disposable {
 
 		const typeSel = this.viewDisposables.add(new AdeGlassSelect({
 			container: filterBar,
-			portalContainer: this.bodyEl,
+			portalContainer: this.options.portalContainer,
 			className: 'ade-mission-config-select',
 			attributes: { 'data-ade-wb-filter-type': 'true' },
 			items: [
@@ -394,7 +587,7 @@ export class AdeWhiteboardPopover extends Disposable {
 
 		const starsSel = this.viewDisposables.add(new AdeGlassSelect({
 			container: filterBar,
-			portalContainer: this.bodyEl,
+			portalContainer: this.options.portalContainer,
 			className: 'ade-mission-config-select',
 			attributes: { 'data-ade-wb-filter-stars': 'true' },
 			items: [
@@ -414,7 +607,7 @@ export class AdeWhiteboardPopover extends Disposable {
 
 		const tagSel = this.viewDisposables.add(new AdeGlassSelect({
 			container: filterBar,
-			portalContainer: this.bodyEl,
+			portalContainer: this.options.portalContainer,
 			className: 'ade-mission-config-select',
 			attributes: { 'data-ade-wb-filter-tag': 'true' },
 			items: [
@@ -430,7 +623,7 @@ export class AdeWhiteboardPopover extends Disposable {
 
 		const authorSel = this.viewDisposables.add(new AdeGlassSelect({
 			container: filterBar,
-			portalContainer: this.bodyEl,
+			portalContainer: this.options.portalContainer,
 			className: 'ade-mission-config-select',
 			attributes: { 'data-ade-wb-filter-author': 'true' },
 			items: [
@@ -482,7 +675,25 @@ export class AdeWhiteboardPopover extends Disposable {
 			append(left, $('span.ade-wb-pin-badge', {}, '📌 PIN'));
 		}
 		append(left, $(`span.ade-wb-type-badge.type-${item.item_type}`, {}, item.item_type === 'file' ? 'FILE' : 'MSG'));
-		append(left, $('span.ade-wb-stars-badge', {}, '★'.repeat(item.stars) + '☆'.repeat(Math.max(0, 5 - item.stars))));
+
+		// Interactive 1..5 star rating bar
+		const starsWrap = append(left, $('span.ade-wb-stars-badge', {
+			role: 'group',
+			'aria-label': adeBi(localize('adeWbStarRatingLabel', "Star rating"), '星级评分'),
+		}));
+		for (const starVal of [1, 2, 3, 4, 5] as const) {
+			const filled = starVal <= item.stars;
+			const starBtn = append(starsWrap, $(`button.ade-wb-star-btn${filled ? '.is-filled' : ''}`, {
+				type: 'button',
+				'data-ade-wb-star-btn': item.item_id,
+				'data-star': String(starVal),
+				title: adeBi(localize('adeWbSetStarsTip', "Rate {0} stars", starVal), '评为 {0} 星', starVal),
+			}, filled ? '★' : '☆')) as HTMLButtonElement;
+			this.viewDisposables.add(addDisposableListener(starBtn, EventType.CLICK, () => {
+				void this.setItemStars(board.board_id, item.item_id, starVal);
+			}));
+		}
+
 		append(left, $('span.ade-wb-author-text', {}, this.resolveAgentName(item.author_id)));
 
 		const right = append(top, $('.ade-wb-item-actions'));
@@ -496,13 +707,13 @@ export class AdeWhiteboardPopover extends Disposable {
 			if (!this.openProjectId) {
 				return;
 			}
-			void this.controlCenterService.uiManageWhiteboardItem({
+			void this.options.controlCenterService.uiManageWhiteboardItem({
 				projectId: this.openProjectId,
 				boardId: board.board_id,
 				itemId: item.item_id,
 				pin: !item.is_pinned,
 			}).then(() => {
-				this.delegate.onDidMutateWhiteboard?.();
+				this.options.delegate.onDidMutateWhiteboard?.();
 				return this.reloadInspection();
 			}).catch(err => {
 				this.statusBanner = { text: err instanceof Error ? err.message : String(err), isError: true };
@@ -510,15 +721,45 @@ export class AdeWhiteboardPopover extends Disposable {
 			});
 		}));
 
-		if (item.tags.length > 0) {
-			const tagsRow = append(card, $('.ade-wb-item-tags'));
-			for (const t of item.tags) {
-				append(tagsRow, $('span.ade-orch-wb-toc-chip', {}, `# ${t}`));
-			}
+		const deleteItemBtn = append(right, $('button.ade-wb-mini-btn.danger', {
+			type: 'button',
+			'data-ade-wb-delete-item': item.item_id,
+			title: adeBi(localize('adeWbDeleteItemTip', "Delete item"), '删除条目'),
+		}, adeBi(localize('adeWbDeleteItemBtn', "Delete"), '删除'))) as HTMLButtonElement;
+		this.viewDisposables.add(addDisposableListener(deleteItemBtn, EventType.CLICK, () => {
+			deleteItemBtn.disabled = true;
+			void this.deleteItem(board.board_id, item.item_id);
+		}));
+
+		// Tags row + inline add/remove tag controls
+		const tagsRow = append(card, $('.ade-wb-item-tags'));
+		for (const t of item.tags) {
+			const chip = append(tagsRow, $('span.ade-orch-wb-toc-chip', {}, `# ${t}`));
+			const rmBtn = append(chip, $('button.ade-wb-tag-remove-btn', {
+				type: 'button',
+				'data-ade-wb-remove-item-tag': `${item.item_id}:${t}`,
+				title: adeBi(localize('adeWbRemoveTagTip', "Remove tag #{0}", t), '移除标签 #{0}', t),
+			}, '×')) as HTMLButtonElement;
+			this.viewDisposables.add(addDisposableListener(rmBtn, EventType.CLICK, () => {
+				void this.removeTagFromItem(board.board_id, item, t);
+			}));
 		}
+		const addTagInput = append(tagsRow, $('input.ade-wb-inline-tag-input', {
+			type: 'text',
+			placeholder: adeBi(localize('adeWbAddTagPh', "+ tag"), '+ 标签'),
+			'data-ade-wb-add-item-tag': item.item_id,
+		})) as HTMLInputElement;
+		this.viewDisposables.add(addDisposableListener(addTagInput, EventType.KEY_DOWN, (e: KeyboardEvent) => {
+			if (e.key === 'Enter' && addTagInput.value.trim()) {
+				e.preventDefault();
+				const nextTag = addTagInput.value.trim();
+				addTagInput.value = '';
+				void this.addTagToItem(board, item, nextTag);
+			}
+		}));
 
 		const summaryEl = append(card, $('.ade-wb-item-summary'));
-		summaryEl.appendChild(renderUntrustedAdeMarkdown(this.markdownRendererService, item.summary, this.viewDisposables));
+		summaryEl.appendChild(renderUntrustedAdeMarkdown(this.options.markdownRendererService, item.summary, this.viewDisposables));
 
 		const foot = append(card, $('.ade-wb-item-foot'));
 		append(foot, $('span.ade-edge-transfer-time', {}, formatEdgeTransferTimestamp(item.created_at)));
@@ -527,6 +768,26 @@ export class AdeWhiteboardPopover extends Disposable {
 			const fileRow = append(foot, $('.ade-wb-file-meta'));
 			append(fileRow, $('span.codicon.codicon-file-binary'));
 			append(fileRow, $('span', {}, `${item.file_meta.filename} (${formatBytesHuman(item.file_meta.size_bytes)})`));
+
+			const previewBtn = append(fileRow, $('button.ade-edge-load-detail-btn', {
+				type: 'button',
+				'data-ade-wb-preview': item.item_id,
+			}, adeBi(localize('adeWbPreviewBtn', "Preview"), '预览'))) as HTMLButtonElement;
+			this.viewDisposables.add(addDisposableListener(previewBtn, EventType.CLICK, () => {
+				void this.previewBackupFile(board.board_id, item, false);
+			}));
+
+			const workspaceMatch = resolveWorkspaceMatchUri(this.options.delegate.getWorkspaceRootUri?.(), item.file_meta.filename);
+			if (workspaceMatch) {
+				const diffBtn = append(fileRow, $('button.ade-edge-load-detail-btn', {
+					type: 'button',
+					'data-ade-wb-diff': item.item_id,
+				}, adeBi(localize('adeWbDiffBtn', "Diff Workspace"), '对比工作区'))) as HTMLButtonElement;
+				this.viewDisposables.add(addDisposableListener(diffBtn, EventType.CLICK, () => {
+					void this.previewBackupFile(board.board_id, item, true);
+				}));
+			}
+
 			const dlBtn = append(fileRow, $('button.ade-edge-load-detail-btn', {
 				type: 'button',
 				'data-ade-wb-download': item.item_id,
@@ -558,7 +819,7 @@ export class AdeWhiteboardPopover extends Disposable {
 				const detailBox = append(card, $('.ade-edge-task-detail-well', {
 					'data-ade-wb-rendered-msg': item.item_id,
 				}));
-				detailBox.appendChild(renderUntrustedAdeMarkdown(this.markdownRendererService, loaded, this.viewDisposables));
+				detailBox.appendChild(renderUntrustedAdeMarkdown(this.options.markdownRendererService, loaded, this.viewDisposables));
 			}
 		}
 	}
@@ -570,9 +831,9 @@ export class AdeWhiteboardPopover extends Disposable {
 		this.loadingIds.add(itemId);
 		this.render();
 		try {
-			const detail = await this.controlCenterService.uiReadWhiteboardItemDetail(this.openProjectId, boardId, itemId);
+			const detail = await this.options.controlCenterService.uiReadWhiteboardItemDetail(this.openProjectId, boardId, itemId);
 			this.loadingIds.delete(itemId);
-			if (!this.isOpen() || this.openBoardId !== boardId) {
+			if (this.openBoardId !== boardId) {
 				return;
 			}
 			this.expandedMsgDetails.set(itemId, detail ?? '');
@@ -589,11 +850,11 @@ export class AdeWhiteboardPopover extends Disposable {
 			return;
 		}
 		let destPath: string | undefined;
-		if (this.fileDialogService) {
-			const defaultDir = await this.fileDialogService.defaultFolderPath();
-			const safeFilename = (item.file_meta.filename || 'download.bin').replace(/[\\/]+/g, '_').replace(/^\.+$/, 'download.bin');
+		if (this.options.fileDialogService) {
+			const defaultDir = await this.options.fileDialogService.defaultFolderPath();
+			const safeFilename = sanitizeWhiteboardFilename(item.file_meta.filename);
 			const defaultUri = URI.joinPath(defaultDir, safeFilename);
-			const picked = await this.fileDialogService.showSaveDialog({
+			const picked = await this.options.fileDialogService.showSaveDialog({
 				title: adeBi(localize('adeWbSaveBackupTitle', "Save Whiteboard Backup File"), '保存白板备份文件'),
 				defaultUri,
 			});
@@ -603,15 +864,15 @@ export class AdeWhiteboardPopover extends Disposable {
 			return;
 		}
 		try {
-			const saved = await this.controlCenterService.uiDownloadWhiteboardFile(this.openProjectId, boardId, item.item_id, destPath);
+			const saved = await this.options.controlCenterService.uiDownloadWhiteboardFile(this.openProjectId, boardId, item.item_id, destPath);
 			const okMsg = adeBi(localize('adeWbSavedFileMsg', "Saved backup to {0}", saved), '备份文件已保存至 {0}', saved);
 			this.statusBanner = { text: okMsg, isError: false };
-			this.delegate.onFeedback?.(okMsg, 'ok');
+			this.options.delegate.onFeedback?.(okMsg, 'ok');
 			this.render();
 		} catch (err) {
 			const msg = err instanceof Error ? err.message : String(err);
 			this.statusBanner = { text: msg, isError: true };
-			this.delegate.onFeedback?.(msg, 'error');
+			this.options.delegate.onFeedback?.(msg, 'error');
 			this.render();
 		}
 	}
@@ -638,7 +899,7 @@ export class AdeWhiteboardPopover extends Disposable {
 			append(top, $('span.ade-edge-transfer-time', {}, formatEdgeTransferTimestamp(note.created_at)));
 
 			const previewEl = append(card, $('.ade-wb-item-summary'));
-			previewEl.appendChild(renderUntrustedAdeMarkdown(this.markdownRendererService, note.content_preview, this.viewDisposables));
+			previewEl.appendChild(renderUntrustedAdeMarkdown(this.options.markdownRendererService, note.content_preview, this.viewDisposables));
 
 			if (note.has_detail) {
 				const loaded = this.expandedNoteDetails.get(note.note_id);
@@ -664,7 +925,7 @@ export class AdeWhiteboardPopover extends Disposable {
 					const fullEl = append(card, $('.ade-edge-task-detail-well', {
 						'data-ade-wb-rendered-note': note.note_id,
 					}));
-					fullEl.appendChild(renderUntrustedAdeMarkdown(this.markdownRendererService, loaded, this.viewDisposables));
+					fullEl.appendChild(renderUntrustedAdeMarkdown(this.options.markdownRendererService, loaded, this.viewDisposables));
 				}
 			}
 		}
@@ -677,9 +938,9 @@ export class AdeWhiteboardPopover extends Disposable {
 		this.loadingIds.add(noteId);
 		this.render();
 		try {
-			const text = await this.controlCenterService.uiReadWhiteboardNoteDetail(this.openProjectId, boardId, noteId);
+			const text = await this.options.controlCenterService.uiReadWhiteboardNoteDetail(this.openProjectId, boardId, noteId);
 			this.loadingIds.delete(noteId);
-			if (!this.isOpen() || this.openBoardId !== boardId) {
+			if (this.openBoardId !== boardId) {
 				return;
 			}
 			this.expandedNoteDetails.set(noteId, text ?? '');
@@ -693,7 +954,7 @@ export class AdeWhiteboardPopover extends Disposable {
 
 	private renderSettingsTab(container: HTMLElement, insp: IAdeUiWhiteboardInspection): void {
 		const board = insp.board;
-		const snap = this.delegate.getProjectSnapshot();
+		const snap = this.options.delegate.getProjectSnapshot();
 
 		// 1. Rename & Storage Host Online CAS Migration Form
 		const formBox = append(container, $('.ade-wb-settings-section'));
@@ -711,13 +972,13 @@ export class AdeWhiteboardPopover extends Disposable {
 
 		const hostRow = append(formBox, $('.ade-wb-form-row'));
 		const hostOptions = new Map<string, { readonly label: string; readonly osIcon: AdeOsIconKind }>();
-		const localInfo = this.hostCatalog.resolveNodeHostAndOs('local');
+		const localInfo = this.options.hostCatalog.resolveNodeHostAndOs('local');
 		hostOptions.set('local', {
 			label: adeBi(localize('adeWbHostLocal', "local (Local Mac)"), 'local（本地 Mac）'),
 			osIcon: localInfo.osKind,
 		});
 		for (const h of snap?.hosts ?? []) {
-			const catalogInfo = this.hostCatalog.resolveNodeHostAndOs(h.ssh_alias || h.ip);
+			const catalogInfo = this.options.hostCatalog.resolveNodeHostAndOs(h.ssh_alias || h.ip);
 			const osIcon = catalogInfo.osKind === 'kali'
 				? 'kali'
 				: resolveAdeOsIconKind({
@@ -730,7 +991,7 @@ export class AdeWhiteboardPopover extends Disposable {
 				osIcon,
 			});
 		}
-		for (const ch of this.hostCatalog.getKnownCloudHosts()) {
+		for (const ch of this.options.hostCatalog.getKnownCloudHosts()) {
 			const key = ch.hostName || ch.alias;
 			if (key && !hostOptions.has(key)) {
 				const osIcon = resolveAdeOsIconKind({
@@ -745,7 +1006,7 @@ export class AdeWhiteboardPopover extends Disposable {
 			}
 		}
 		if (board.storage_host && !hostOptions.has(board.storage_host)) {
-			const fallbackInfo = this.hostCatalog.resolveNodeHostAndOs(board.storage_host);
+			const fallbackInfo = this.options.hostCatalog.resolveNodeHostAndOs(board.storage_host);
 			hostOptions.set(board.storage_host, {
 				label: fallbackInfo.displayHost && fallbackInfo.displayHost !== board.storage_host
 					? `${fallbackInfo.displayHost} (${board.storage_host})`
@@ -755,7 +1016,7 @@ export class AdeWhiteboardPopover extends Disposable {
 		}
 		const hostSel = this.viewDisposables.add(new AdeGlassSelect({
 			container: hostRow,
-			portalContainer: this.bodyEl,
+			portalContainer: this.options.portalContainer,
 			className: 'ade-mission-config-select full',
 			attributes: { 'data-ade-wb-storage-host-select': 'true' },
 			items: [...hostOptions.entries()].map(([val, meta]) => ({
@@ -778,7 +1039,7 @@ export class AdeWhiteboardPopover extends Disposable {
 			const nextName = nameInput.value.trim();
 			const nextHost = hostSel.value;
 			saveBtn.disabled = true;
-			void this.controlCenterService.uiConfigureWhiteboard({
+			void this.options.controlCenterService.uiConfigureWhiteboard({
 				projectId: this.openProjectId,
 				boardId: board.board_id,
 				...(nextName && nextName !== board.name ? { name: nextName } : {}),
@@ -790,7 +1051,7 @@ export class AdeWhiteboardPopover extends Disposable {
 					text: adeBi(localize('adeWbSavedConfigOk', "Whiteboard configuration updated."), '白板配置已更新。'),
 					isError: false,
 				};
-				this.delegate.onDidMutateWhiteboard?.();
+				this.options.delegate.onDidMutateWhiteboard?.();
 				return this.reloadInspection();
 			}).catch(err => {
 				saveBtn.disabled = false;
@@ -799,7 +1060,77 @@ export class AdeWhiteboardPopover extends Disposable {
 			});
 		}));
 
-		// 2. Members & Merged Access Permissions
+		// 2. Tag Pool Management (`uiConfigureWhiteboard` addTags / removeTags)
+		const tagBox = append(container, $('.ade-wb-settings-section'));
+		append(tagBox, $('.ade-edge-section-label', {}, adeBi(
+			localize('adeWbTagPoolTitle', "Tag Categories ({0})", board.tag_categories.length),
+			'白板标签池（{0}）',
+			board.tag_categories.length,
+		)));
+		const tagList = append(tagBox, $('.ade-wb-item-tags'));
+		for (const tag of board.tag_categories) {
+			const chip = append(tagList, $('span.ade-orch-wb-toc-chip', {}, `# ${tag}`));
+			const delTagBtn = append(chip, $('button.ade-wb-tag-remove-btn', {
+				type: 'button',
+				'data-ade-wb-remove-board-tag': tag,
+			}, '×')) as HTMLButtonElement;
+			this.viewDisposables.add(addDisposableListener(delTagBtn, EventType.CLICK, () => {
+				if (!this.openProjectId) {
+					return;
+				}
+				void this.options.controlCenterService.uiConfigureWhiteboard({
+					projectId: this.openProjectId,
+					boardId: board.board_id,
+					removeTags: [tag],
+				}).then(() => {
+					this.options.delegate.onDidMutateWhiteboard?.();
+					return this.reloadInspection();
+				}).catch(err => {
+					this.statusBanner = { text: err instanceof Error ? err.message : String(err), isError: true };
+					this.render();
+				});
+			}));
+		}
+		const addTagRow = append(tagBox, $('.ade-wb-form-row'));
+		const newTagInput = append(addTagRow, $('input.ade-mission-emp-popover-input', {
+			type: 'text',
+			placeholder: adeBi(localize('adeWbNewTagPh', "Add tag category…"), '新增标签分类…'),
+			'data-ade-wb-new-board-tag': 'true',
+		})) as HTMLInputElement;
+		const addTagBtn = append(addTagRow, $('button.ade-wb-mini-btn', {
+			type: 'button',
+			'data-ade-wb-add-board-tag-btn': 'true',
+		}, adeBi(localize('adeWbAddTagBtn', "Add Tag"), '添加标签'))) as HTMLButtonElement;
+		const commitBoardTag = () => {
+			if (!this.openProjectId) {
+				return;
+			}
+			const nextTag = newTagInput.value.trim().replace(/^#+/, '').trim();
+			if (!nextTag) {
+				return;
+			}
+			newTagInput.value = '';
+			void this.options.controlCenterService.uiConfigureWhiteboard({
+				projectId: this.openProjectId,
+				boardId: board.board_id,
+				addTags: [nextTag],
+			}).then(() => {
+				this.options.delegate.onDidMutateWhiteboard?.();
+				return this.reloadInspection();
+			}).catch(err => {
+				this.statusBanner = { text: err instanceof Error ? err.message : String(err), isError: true };
+				this.render();
+			});
+		};
+		this.viewDisposables.add(addDisposableListener(addTagBtn, EventType.CLICK, commitBoardTag));
+		this.viewDisposables.add(addDisposableListener(newTagInput, EventType.KEY_DOWN, (e: KeyboardEvent) => {
+			if (e.key === 'Enter') {
+				e.preventDefault();
+				commitBoardTag();
+			}
+		}));
+
+		// 3. Members & Merged Access Permissions
 		const memBox = append(container, $('.ade-wb-settings-section'));
 		append(memBox, $('.ade-edge-section-label', {}, adeBi(
 			localize('adeWbMembersAccessTitle', "Effective Access Members ({0})", insp.members.length),
@@ -812,7 +1143,7 @@ export class AdeWhiteboardPopover extends Disposable {
 			append(row, $('span.ade-edge-task-type', {}, m.permission));
 		}
 
-		// 3. Danger Zone: Delete Whiteboard
+		// 4. Danger Zone: Delete Whiteboard
 		const dangerBox = append(container, $('.ade-wb-settings-section'));
 		const delBtn = append(dangerBox, $('button.ade-mission-token-action-btn.danger', {
 			type: 'button',
@@ -823,14 +1154,156 @@ export class AdeWhiteboardPopover extends Disposable {
 				return;
 			}
 			delBtn.disabled = true;
-			void this.controlCenterService.uiDeleteWhiteboard(this.openProjectId, board.board_id).then(() => {
-				this.delegate.onDidMutateWhiteboard?.();
-				this.close();
+			void this.options.controlCenterService.uiDeleteWhiteboard(this.openProjectId, board.board_id).then(() => {
+				this.options.delegate.onDidMutateWhiteboard?.();
+				this.options.onRequestClose?.();
 			}).catch(err => {
 				delBtn.disabled = false;
 				this.statusBanner = { text: err instanceof Error ? err.message : String(err), isError: true };
 				this.render();
 			});
 		}));
+	}
+}
+
+/**
+ * New Whiteboard Multi-Dimensional Inspection, File Backup Download, Targeted Role Notes,
+ * and Online Multi-Hop CAS Storage Migration Popover (`plan.md` §2.1, §5.5, §6.3).
+ */
+export class AdeWhiteboardPopover extends Disposable {
+	readonly popoverEl: HTMLElement;
+	readonly controller: AdeWhiteboardViewController;
+
+	constructor(
+		private readonly bodyEl: HTMLElement,
+		controlCenterService: IAdeControlCenterService,
+		hostCatalog: AdeMissionHostCatalog,
+		markdownRendererService: IMarkdownRendererService | undefined,
+		fileDialogService: IFileDialogService | undefined,
+		private readonly delegate: IAdeWhiteboardPopoverDelegate,
+		editorService?: IEditorService,
+	) {
+		super();
+
+		this.popoverEl = append(this.bodyEl, $('.ade-whiteboard-popover', {
+			'data-ade-whiteboard-popover': 'true',
+			role: 'dialog',
+			tabIndex: -1,
+		}));
+		this.popoverEl.hidden = true;
+
+		this.controller = this._register(new AdeWhiteboardViewController({
+			container: this.popoverEl,
+			portalContainer: this.bodyEl,
+			mode: 'popover',
+			controlCenterService,
+			hostCatalog,
+			markdownRendererService,
+			fileDialogService,
+			editorService,
+			delegate,
+			onRequestClose: () => this.close(),
+		}));
+
+		this._register(addDisposableListener(this.popoverEl, EventType.POINTER_DOWN, e => e.stopPropagation()));
+		this._register(addDisposableListener(this.popoverEl, EventType.WHEEL, e => e.stopPropagation(), { passive: false }));
+		this._register(addDisposableListener(this.popoverEl, EventType.CLICK, e => e.stopPropagation()));
+		this._register(addDisposableListener(this.popoverEl, EventType.KEY_DOWN, (e: KeyboardEvent) => {
+			if (e.key === 'Escape') {
+				e.preventDefault();
+				e.stopPropagation();
+				this.close();
+			}
+		}));
+
+		const win = getWindow(this.bodyEl);
+		this._register(addDisposableListener(win.document, EventType.POINTER_DOWN, (e: PointerEvent) => {
+			if (!this.isOpen()) {
+				return;
+			}
+			const target = e.target as Node | null;
+			if (target && this.popoverEl.contains(target)) {
+				return;
+			}
+			if (target instanceof Element && target.closest('[data-ade-select-portal="true"]')) {
+				return;
+			}
+			if (target instanceof Element && (target.closest('.ade-mission-node.kind-whiteboard') || target.closest('.ade-mission-edge-group.is-whiteboard-link'))) {
+				return;
+			}
+			this.close();
+		}, true));
+	}
+
+	override dispose(): void {
+		this.popoverEl.remove();
+		super.dispose();
+	}
+
+	isOpen(): boolean {
+		return !this.popoverEl.hidden && Boolean(this.controller.boardId);
+	}
+
+	getOpenBoardId(): string | undefined {
+		return this.isOpen() ? this.controller.boardId : undefined;
+	}
+
+	async open(
+		whiteboard: IAdeWhiteboard,
+		anchorEl: HTMLElement,
+		options?: { readonly initialTag?: string; readonly initialTab?: WhiteboardPopoverTab },
+	): Promise<void> {
+		const projectId = this.delegate.getProjectId() || whiteboard.project_id;
+		if (!projectId) {
+			return;
+		}
+		const isSameBoard = this.isOpen() && this.controller.projectId === projectId && this.controller.boardId === whiteboard.board_id;
+		if (!isSameBoard) {
+			this.positionNearAnchor(anchorEl);
+		}
+		this.popoverEl.hidden = false;
+		await this.controller.loadBoard(projectId, whiteboard.board_id, {
+			initialTag: options?.initialTag,
+			initialTab: options?.initialTab,
+			preserveStateIfSame: isSameBoard,
+		});
+		if (this.isOpen()) {
+			this.popoverEl.focus();
+		}
+	}
+
+	close(): void {
+		if (this.popoverEl.hidden && !this.controller.boardId) {
+			return;
+		}
+		this.controller.clear();
+		this.popoverEl.hidden = true;
+	}
+
+	notifyProjectSnapshotChanged(): void {
+		if (!this.isOpen() || !this.controller.boardId) {
+			return;
+		}
+		const snap = this.delegate.getProjectSnapshot();
+		if (snap && !snap.whiteboards.some(w => w.board_id === this.controller.boardId)) {
+			this.close();
+			return;
+		}
+		void this.controller.reloadInspection();
+	}
+
+	private positionNearAnchor(anchorEl: HTMLElement): void {
+		const bodyRect = this.bodyEl.getBoundingClientRect();
+		const anchorRect = anchorEl.getBoundingClientRect();
+		const popW = 540;
+		const popH = 480;
+		let left = anchorRect.right - bodyRect.left + 12;
+		if (left + popW > bodyRect.width - 12) {
+			left = anchorRect.left - bodyRect.left - popW - 12;
+		}
+		left = Math.max(12, Math.min(Math.max(12, bodyRect.width - popW - 12), left));
+		const top = Math.max(12, Math.min(Math.max(12, bodyRect.height - popH - 12), anchorRect.top - bodyRect.top));
+		this.popoverEl.style.left = `${Math.round(left)}px`;
+		this.popoverEl.style.top = `${Math.round(top)}px`;
 	}
 }

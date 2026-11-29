@@ -22,10 +22,10 @@ import { EventType, EventHelper, Dimension, append, $, addDisposableListener, pr
 import { CustomMenubarControl } from './menubarControl.js';
 import { IInstantiationService, ServicesAccessor } from '../../../../platform/instantiation/common/instantiation.js';
 import { Emitter, Event } from '../../../../base/common/event.js';
-import { IStorageService, StorageScope } from '../../../../platform/storage/common/storage.js';
+import { IStorageService } from '../../../../platform/storage/common/storage.js';
 import { Parts, IWorkbenchLayoutService, ActivityBarPosition, LayoutSettings, EditorActionsLocation, EditorTabsMode, isCompactMenuInTitlebar } from '../../../services/layout/browser/layoutService.js';
 import { createActionViewItem, fillInActionBarActions } from '../../../../platform/actions/browser/menuEntryActionViewItem.js';
-import { Action2, IMenu, IMenuService, MenuId, registerAction2 } from '../../../../platform/actions/common/actions.js';
+import { Action2, IMenu, IMenuService, MenuId, registerAction2, SubmenuItemAction } from '../../../../platform/actions/common/actions.js';
 import { IContextKey, IContextKeyService } from '../../../../platform/contextkey/common/contextkey.js';
 import { IHostService } from '../../../services/host/browser/host.js';
 import { WindowTitle } from './windowTitle.js';
@@ -33,8 +33,8 @@ import { CommandCenterControl } from './commandCenterControl.js';
 import { Categories } from '../../../../platform/action/common/actionCommonCategories.js';
 import { HiddenItemStrategy, MenuWorkbenchToolBar, WorkbenchToolBar } from '../../../../platform/actions/browser/toolbar.js';
 import { IActionViewItemService } from '../../../../platform/actions/browser/actionViewItemService.js';
-import { ACCOUNTS_ACTIVITY_ID, GLOBAL_ACTIVITY_ID } from '../../../common/activity.js';
-import { AccountsActivityActionViewItem, isAccountsActionVisible, SimpleAccountActivityActionViewItem, SimpleGlobalActivityActionViewItem } from '../globalCompositeBar.js';
+import { GLOBAL_ACTIVITY_ID } from '../../../common/activity.js';
+import { SimpleGlobalActivityActionViewItem } from '../globalCompositeBar.js';
 import { HoverPosition } from '../../../../base/browser/ui/hover/hoverWidget.js';
 import { IEditorGroupsContainer, IEditorGroupsService } from '../../../services/editor/common/editorGroupsService.js';
 import { ActionRunner, IAction, Separator } from '../../../../base/common/actions.js';
@@ -48,18 +48,48 @@ import { ResolvedKeybinding } from '../../../../base/common/keybindings.js';
 import { EditorCommandsContextActionRunner } from '../editor/editorTabsControl.js';
 import { IEditorCommandsContext, IEditorPartOptionsChangeEvent, IToolbarActions } from '../../../common/editor.js';
 import { CodeWindow, mainWindow } from '../../../../base/browser/window.js';
-import { ACCOUNTS_ACTIVITY_TILE_ACTION, GLOBAL_ACTIVITY_TITLE_ACTION, TitleBarLeadingActionsGroup } from './titlebarActions.js';
+import { GLOBAL_ACTIVITY_TITLE_ACTION, TitleBarLeadingActionsGroup } from './titlebarActions.js';
 import { IView } from '../../../../base/browser/ui/grid/grid.js';
 import { createInstantHoverDelegate } from '../../../../base/browser/ui/hover/hoverDelegateFactory.js';
 import { IBaseActionViewItemOptions } from '../../../../base/browser/ui/actionbar/actionViewItems.js';
 import { IHoverDelegate } from '../../../../base/browser/ui/hover/hoverDelegate.js';
-import { CommandsRegistry } from '../../../../platform/commands/common/commands.js';
+import { CommandsRegistry, ICommandService } from '../../../../platform/commands/common/commands.js';
 import { safeIntl } from '../../../../base/common/date.js';
 import { IsCompactTitleBarContext, TitleBarVisibleContext } from '../../../common/contextkeys.js';
 import { ServiceCollection } from '../../../../platform/instantiation/common/serviceCollection.js';
 import { WORKBENCH_MENU_MOTION_CLASS, workbenchMenuCloseAnimation } from '../../actions/menuMotion.js';
 import { Radio } from '../../../../base/browser/ui/radio/radio.js';
 import { IWorkbenchModeService } from '../../../services/workbenchMode/common/workbenchMode.js';
+import { isDark } from '../../../../platform/theme/common/theme.js';
+import {
+	AEXUS_TOGGLE_COLOR_THEME_COMMAND_ID,
+	createAexusThemeToggleIconSvg,
+	toggleAexusColorTheme,
+} from './aexusThemeToggle.js';
+
+const AEXUS_TITLEBAR_SVG_NS = 'http://www.w3.org/2000/svg';
+
+/**
+ * Creates a crisp 16x16 vector Cloud icon for the 1-click Titlebar Cloud Hosts button.
+ */
+export function createAexusCloudHostsIconSvg(): SVGSVGElement {
+	const svg = document.createElementNS(AEXUS_TITLEBAR_SVG_NS, 'svg');
+	svg.setAttribute('viewBox', '0 0 18 18');
+	svg.setAttribute('width', '16');
+	svg.setAttribute('height', '16');
+	svg.setAttribute('fill', 'none');
+	svg.setAttribute('stroke', 'currentColor');
+	svg.setAttribute('stroke-width', '1.45');
+	svg.setAttribute('stroke-linecap', 'round');
+	svg.setAttribute('stroke-linejoin', 'round');
+	svg.setAttribute('aria-hidden', 'true');
+
+	const cloud = document.createElementNS(AEXUS_TITLEBAR_SVG_NS, 'path');
+	cloud.setAttribute('d', 'M5.4 13.75h7.35a3.05 3.05 0 0 0 .45-6.06A4.55 4.55 0 0 0 4.4 6.55a2.95 2.95 0 0 0 1 7.2Z');
+	svg.appendChild(cloud);
+
+	return svg;
+}
 
 export interface ITitleVariable {
 	readonly name: string;
@@ -133,6 +163,25 @@ export class BrowserTitleService extends MultiWindowParts<BrowserTitlebarPart> i
 
 			run(): void {
 				that.getPartByDocument(getActiveDocument())?.focus();
+			}
+		}));
+
+		this._register(registerAction2(class ToggleAexusColorTheme extends Action2 {
+
+			constructor() {
+				super({
+					id: AEXUS_TOGGLE_COLOR_THEME_COMMAND_ID,
+					title: localize2('aexusToggleColorTheme', 'Toggle Light/Dark Color Theme'),
+					category: Categories.Preferences,
+					f1: true,
+				});
+			}
+
+			async run(accessor: ServicesAccessor): Promise<void> {
+				const themeService = accessor.get(IThemeService);
+				const configurationService = accessor.get(IConfigurationService);
+				const storageService = accessor.get(IStorageService);
+				await toggleAexusColorTheme(themeService, configurationService, storageService);
 			}
 		}));
 	}
@@ -235,7 +284,7 @@ export class BrowserTitlebarPart extends Part implements ITitlebarPart {
 
 	get minimumHeight(): number {
 		const wcoEnabled = isWeb && isWCOEnabled();
-		let value = this.isCommandCenterVisible || wcoEnabled ? DEFAULT_CUSTOM_TITLEBAR_HEIGHT : 30;
+		let value = !this.isAuxiliary || this.isCommandCenterVisible || wcoEnabled ? DEFAULT_CUSTOM_TITLEBAR_HEIGHT : 30;
 		if (wcoEnabled) {
 			value = Math.max(value, getWCOTitlebarAreaRect(getWindow(this.element))?.height ?? 0);
 		}
@@ -560,7 +609,51 @@ export class BrowserTitlebarPart extends Part implements ITitlebarPart {
 			}));
 			modeSelector.domNode.classList.add('workbench-mode-switch');
 			modeSelector.domNode.dataset.mode = initialMode;
+			const pendingDot = append(modeSelector.domNode, $('span.aexus-mode-pending-dot', {
+				'aria-hidden': 'true',
+				title: localize('aexusModePendingWork', "Agents active or awaiting input"),
+			}));
+			pendingDot.hidden = true;
 			append(this.centerContent, modeSelector.domNode);
+
+			const commandService = this.instantiationService.invokeFunction(accessor => {
+				try { return accessor.get(ICommandService); } catch { return undefined; }
+			});
+
+			// 1-click Light <-> Dark Color Theme toggle button
+			const themeToggleBtn = append(this.centerContent, $('button.aexus-theme-toggle-btn', {
+				type: 'button',
+			})) as HTMLButtonElement;
+
+			// 1-click Cloud Hosts Studio button (always available in both IDE and ADE modes)
+			const cloudHostsTip = localize('aexusCloudHostsManageTip', "Manage Cloud Hosts (Add / Edit / Delete)");
+			const cloudHostsBtn = append(this.centerContent, $('button.aexus-cloud-hosts-btn', {
+				type: 'button',
+				title: cloudHostsTip,
+				'aria-label': cloudHostsTip,
+			})) as HTMLButtonElement;
+			reset(cloudHostsBtn, createAexusCloudHostsIconSvg());
+
+			const syncThemeToggleBtn = (colorTheme: IColorTheme) => {
+				const currentlyDark = isDark(colorTheme.type);
+				const tip = currentlyDark
+					? localize('aexusSwitchToLightTheme', "Switch to Light Theme")
+					: localize('aexusSwitchToDarkTheme', "Switch to Dark Theme");
+				const mode = currentlyDark ? 'dark' : 'light';
+				themeToggleBtn.dataset.themeMode = mode;
+				themeToggleBtn.title = tip;
+				themeToggleBtn.setAttribute('aria-label', tip);
+				reset(themeToggleBtn, createAexusThemeToggleIconSvg(currentlyDark));
+				cloudHostsBtn.dataset.themeMode = mode;
+			};
+			syncThemeToggleBtn(this.themeService.getColorTheme());
+			this._register(this.themeService.onDidColorThemeChange(syncThemeToggleBtn));
+			this._register(addDisposableListener(themeToggleBtn, EventType.CLICK, () => {
+				void toggleAexusColorTheme(this.themeService, this.configurationService, this.storageService);
+			}));
+			this._register(addDisposableListener(cloudHostsBtn, EventType.CLICK, () => {
+				void commandService?.executeCommand('workbench.action.aexusCloudHosts.manage');
+			}));
 		}
 
 		// Title
@@ -688,7 +781,7 @@ export class BrowserTitlebarPart extends Part implements ITitlebarPart {
 
 		// Text Title
 		if (!this.isCommandCenterVisible) {
-			if (!isShowingTitleInNativeTitlebar) {
+			if (!isShowingTitleInNativeTitlebar && this.isAuxiliary) {
 				this.title.textContent = this.windowTitle.value;
 				this.titleDisposables.add(this.windowTitle.onDidChange(() => {
 					this.title.textContent = this.windowTitle.value;
@@ -727,9 +820,6 @@ export class BrowserTitlebarPart extends Part implements ITitlebarPart {
 			if (action.id === GLOBAL_ACTIVITY_ID) {
 				return this.instantiationService.createInstance(SimpleGlobalActivityActionViewItem, { position: () => HoverPosition.BELOW }, options);
 			}
-			if (action.id === ACCOUNTS_ACTIVITY_ID) {
-				return this.instantiationService.createInstance(SimpleAccountActivityActionViewItem, { position: () => HoverPosition.BELOW }, options);
-			}
 		}
 
 		// --- Editor Actions
@@ -764,7 +854,7 @@ export class BrowserTitlebarPart extends Part implements ITitlebarPart {
 			orientation: ActionsOrientation.HORIZONTAL,
 			ariaLabel: localize('ariaLabelTitleActions', "Title actions"),
 			getKeyBinding: action => this.getKeybinding(action),
-			overflowBehavior: { maxItems: 12, exempted: [ACCOUNTS_ACTIVITY_ID, GLOBAL_ACTIVITY_ID, ...EDITOR_CORE_NAVIGATION_COMMANDS] },
+			overflowBehavior: { maxItems: 12, exempted: [GLOBAL_ACTIVITY_ID, ...EDITOR_CORE_NAVIGATION_COMMANDS] },
 			anchorAlignmentProvider: () => AnchorAlignment.RIGHT,
 			dropdownMenuClassName: WORKBENCH_MENU_MOTION_CLASS,
 			dropdownMenuCloseAnimation: workbenchMenuCloseAnimation,
@@ -817,31 +907,37 @@ export class BrowserTitlebarPart extends Part implements ITitlebarPart {
 				}
 			}
 
-			// --- Layout Actions
+			// --- Layout Actions (keep clean sidebar/panel toggles; exclude stock Customize Layout button)
 			if (this.layoutToolbarMenu) {
+				const filteredLayoutGroups = this.layoutToolbarMenu.getActions().map(([group, groupActions]) => [
+					group,
+					groupActions.filter(action => action.id !== 'workbench.action.customizeLayout')
+				] as [string, typeof groupActions]);
 				fillInActionBarActions(
-					this.layoutToolbarMenu.getActions(),
+					filteredLayoutGroups,
 					actions,
 					(group) => group === 'navigation'
 				);
 			}
 
 			// --- Global Actions (after layout so e.g. notification bell appears to the right of layout controls).
-			// Filter out the leading group up front so it isn't duplicated into the overflow `secondary` bucket.
+			// Filter out the leading group up front so it isn't duplicated into the overflow `secondary` bucket,
+			// and filter out stock VS Code ChatTitleBarMenu dropdown.
 			if (this.globalToolbarMenu) {
-				const trailingGroups = this.globalToolbarMenu.getActions().filter(([group]) => group !== TitleBarLeadingActionsGroup);
+				const trailingGroups = this.globalToolbarMenu.getActions()
+					.filter(([group]) => group !== TitleBarLeadingActionsGroup)
+					.map(([group, groupActions]) => [
+						group,
+						groupActions.filter(action => !(action instanceof SubmenuItemAction && action.item.submenu === MenuId.ChatTitleBarMenu))
+					] as [string, typeof groupActions]);
 				fillInActionBarActions(
 					trailingGroups,
 					actions
 				);
 			}
 
-			// --- Activity Actions (always at the end)
+			// --- Activity Actions (Settings gear only; omit stock VS Code Accounts icon)
 			if (this.activityActionsEnabled) {
-				if (isAccountsActionVisible(this.storageService)) {
-					actions.primary.push(ACCOUNTS_ACTIVITY_TILE_ACTION);
-				}
-
 				actions.primary.push(GLOBAL_ACTIVITY_TITLE_ACTION);
 			}
 
@@ -894,9 +990,6 @@ export class BrowserTitlebarPart extends Part implements ITitlebarPart {
 
 		if (update.activityActions) {
 			this.activityToolbarDisposables.clear();
-			if (this.activityActionsEnabled) {
-				this.activityToolbarDisposables.add(this.storageService.onDidChangeValue(StorageScope.PROFILE, AccountsActivityActionViewItem.ACCOUNTS_VISIBILITY_PREFERENCE_KEY, this._store)(() => updateToolBarActions()));
-			}
 		}
 
 		updateToolBarActions();
@@ -1050,7 +1143,7 @@ export class BrowserTitlebarPart extends Part implements ITitlebarPart {
 			this.customMenubar.value.layout(menubarDimension);
 		}
 
-		const hasCenter = this.isCommandCenterVisible || this.title.textContent !== '';
+		const hasCenter = !this.isAuxiliary || this.isCommandCenterVisible || this.title.textContent !== '';
 		this.rootContainer.classList.toggle('has-center', hasCenter);
 	}
 

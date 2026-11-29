@@ -91,7 +91,6 @@ registerAction2(class GoToProjectHomeAction extends Action2 {
 			icon: Codicon.home,
 			f1: true,
 			precondition: ProjectFocusedContext,
-			menu: { id: MenuId.TitleBarProjectNavigation, group: 'navigation', order: 0, when: ProjectFocusedContext }
 		});
 	}
 	run(accessor: ServicesAccessor): void {

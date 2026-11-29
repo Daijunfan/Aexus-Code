@@ -11,29 +11,32 @@ import { ThemeIcon } from '../../../../base/common/themables.js';
 import { localize } from '../../../../nls.js';
 import { ICommandService } from '../../../../platform/commands/common/commands.js';
 import { IQuickInputService } from '../../../../platform/quickinput/common/quickInput.js';
+import { AexusGlassSelect, IAexusGlassSelectItem } from '../../../browser/aexusGlassSelect.js';
 import { renderAdeOsIcon } from '../../../browser/adeOsIcon.js';
 import { TerminalCommandId } from '../common/terminal.js';
 import { ITerminalGroupService } from './terminal.js';
 import {
+	buildExistingTerminalTargetUri,
 	clampGridDimensions,
 	ITerminalGridCellConfig,
 	ITerminalGridLayoutPreset,
 	ITerminalGridLayoutService,
 	ITerminalGridTargetOption,
-	MAX_GRID_CELLS,
 	MAX_GRID_COLS,
 	MAX_GRID_ROWS,
+	parseExistingTerminalInstanceId,
 	resizeGridCells,
 } from './terminalGridLayoutService.js';
 
 const $ = dom.$;
 
-const QUICK_DIM_PRESETS: ReadonlyArray<{ readonly rows: number; readonly cols: number }> = [
+const QUICK_DIM_PRESETS: ReadonlyArray<{ readonly rows: number; readonly cols: number; readonly title?: string }> = [
 	{ rows: 1, cols: 2 },
-	{ rows: 2, cols: 1 },
-	{ rows: 2, cols: 2 },
+	{ rows: 2, cols: 2, title: '2×2 四宫格' },
 	{ rows: 2, cols: 3 },
-	{ rows: 3, cols: 2 },
+	{ rows: 3, cols: 3, title: '3×3 九宫格' },
+	{ rows: 3, cols: 4 },
+	{ rows: 4, cols: 4, title: '4×4 十六宫格' },
 ];
 
 export class TerminalGridConfiguratorPopover extends Disposable {
@@ -47,9 +50,11 @@ export class TerminalGridConfiguratorPopover extends Disposable {
 	private _broadcastInput = false;
 	private _hoverRows = 0;
 	private _hoverCols = 0;
+	private _draggedCellIndex: number | undefined;
 	private _targets: readonly ITerminalGridTargetOption[] = [];
 	private _presets: readonly ITerminalGridLayoutPreset[] = [];
 	private _isBusy = false;
+	private _cachedAnchorRect: DOMRect | undefined;
 
 	constructor(
 		private readonly _anchorElement: HTMLElement | undefined,
@@ -66,7 +71,16 @@ export class TerminalGridConfiguratorPopover extends Disposable {
 			const captured = this._gridService.captureGroupAsLayout(activeGroup, '');
 			this._rows = captured.rows;
 			this._cols = captured.cols;
-			this._cells = [...captured.cells];
+			// Preserve live terminal bindings for active group panes so re-applying keeps existing processes alive.
+			this._cells = resizeGridCells(
+				activeGroup.terminalInstances.map(inst => ({
+					targetUri: buildExistingTerminalTargetUri(inst.instanceId),
+					instanceId: inst.instanceId,
+					...(inst.shellLaunchConfig.name ? { label: inst.shellLaunchConfig.name } : {}),
+				})),
+				captured.rows,
+				captured.cols,
+			);
 			this._broadcastInput = Boolean(captured.broadcastInput);
 		} else {
 			this._rows = 2;
@@ -103,6 +117,11 @@ export class TerminalGridConfiguratorPopover extends Disposable {
 		}));
 
 		this._presets = this._gridService.getSavedLayouts();
+		this._cachedAnchorRect = this._anchorElement?.getBoundingClientRect();
+		this._register(dom.addDisposableListener(targetWindow, dom.EventType.RESIZE, () => {
+			this._cachedAnchorRect = this._anchorElement?.getBoundingClientRect();
+			this._positionCard(targetWindow);
+		}));
 		this._render();
 		this._positionCard(targetWindow);
 
@@ -138,12 +157,15 @@ export class TerminalGridConfiguratorPopover extends Disposable {
 	}
 
 	private _positionCard(targetWindow: Window): void {
+		// Batch all DOM reads strictly before DOM style writes to avoid forced synchronous reflow.
 		const vw = targetWindow.innerWidth;
 		const vh = targetWindow.innerHeight;
-		const cardWidth = Math.min(460, vw - 24);
-		this._card.style.width = `${cardWidth}px`;
-		const rect = this._anchorElement?.getBoundingClientRect();
-		const cardHeight = this._card.offsetHeight || 420;
+		const rect = this._cachedAnchorRect ?? this._anchorElement?.getBoundingClientRect();
+		this._cachedAnchorRect = rect;
+		const cardWidth = Math.min(this._cols >= 4 ? 560 : 480, vw - 24);
+		const estimatedHeight = Math.min(vh - 32, Math.max(320, 260 + Math.min(this._rows, 5) * 66 + this._presets.length * 32));
+		const cardHeight = this._card.offsetHeight || estimatedHeight;
+
 		let left = rect ? rect.right - cardWidth : Math.round((vw - cardWidth) / 2);
 		left = Math.max(12, Math.min(vw - cardWidth - 12, left));
 		let top = rect ? rect.top - cardHeight - 8 : Math.round((vh - cardHeight) / 2);
@@ -151,6 +173,8 @@ export class TerminalGridConfiguratorPopover extends Disposable {
 			top = rect ? Math.min(vh - cardHeight - 12, rect.bottom + 8) : 16;
 		}
 		top = Math.max(12, Math.min(vh - Math.min(cardHeight, vh - 24) - 12, top));
+
+		this._card.style.width = `${cardWidth}px`;
 		this._card.style.left = `${Math.round(left)}px`;
 		this._card.style.top = `${Math.round(top)}px`;
 	}
@@ -162,6 +186,36 @@ export class TerminalGridConfiguratorPopover extends Disposable {
 		this._cells = resizeGridCells(this._cells, this._rows, this._cols);
 		this._render();
 		this._positionCard(dom.getWindow(this._overlay));
+	}
+
+	private _fillCellsWithOpenTerminals(): void {
+		const openTargets = this._targets.filter(t => t.category === 'existing');
+		if (openTargets.length === 0) {
+			return;
+		}
+		const cloudTargets = this._targets.filter(t => t.category === 'cloud');
+		const total = this._rows * this._cols;
+		const next: ITerminalGridCellConfig[] = [];
+		for (let i = 0; i < total; i++) {
+			const open = openTargets[i];
+			if (open && open.instanceId !== undefined) {
+				next.push({
+					targetUri: open.id,
+					instanceId: open.instanceId,
+					label: open.label,
+				});
+			} else if (cloudTargets.length > 0) {
+				const host = cloudTargets[(i - openTargets.length) % cloudTargets.length];
+				next.push({
+					targetUri: host.uri?.toString() ?? 'active',
+					label: host.host,
+				});
+			} else {
+				next.push({ targetUri: 'active' });
+			}
+		}
+		this._cells = next;
+		this._render();
 	}
 
 	private _fillCellsWithCloudHosts(): void {
@@ -182,11 +236,26 @@ export class TerminalGridConfiguratorPopover extends Disposable {
 		this._render();
 	}
 
+	private _swapCells(sourceIndex: number, targetIndex: number): void {
+		if (
+			sourceIndex === targetIndex ||
+			sourceIndex < 0 || targetIndex < 0 ||
+			sourceIndex >= this._cells.length || targetIndex >= this._cells.length
+		) {
+			return;
+		}
+		const tmp = this._cells[sourceIndex];
+		this._cells[sourceIndex] = this._cells[targetIndex];
+		this._cells[targetIndex] = tmp;
+		this._render();
+	}
+
 	private _render(): void {
 		this._contentDisposables.clear();
 		dom.clearNode(this._card);
 
 		const activeGroup = this._terminalGroupService.activeGroup;
+		const openTargets = this._targets.filter(t => t.category === 'existing');
 		const cloudTargets = this._targets.filter(t => t.category === 'cloud');
 
 		// 1. Header bar
@@ -234,12 +303,12 @@ export class TerminalGridConfiguratorPopover extends Disposable {
 		);
 		broadcastBtn.classList.toggle('is-active', this._broadcastInput);
 
-		// 3. Matrix Dimension Picker (Visual 4x4 hover grid + Steppers + Quick Preset Pills)
+		// 3. Matrix Dimension Picker (Visual 4x4 hover grid + Free Numeric Steppers + Quick Preset Pills)
 		const dimSection = dom.append(this._card, $('.terminal-grid-config-section'));
 		const dimHeader = dom.append(dimSection, $('.terminal-grid-config-section-head'));
 		dom.append(dimHeader, $('span.terminal-grid-config-section-label', undefined, localize('terminalGridDimsLabel', "Rows × Columns")));
 		const dimHint = dom.append(dimHeader, $('span.terminal-grid-config-section-hint', undefined,
-			localize('terminalGridDimsMax', "Up to {0} panes", MAX_GRID_CELLS)));
+			`${this._rows} × ${this._cols} (${this._rows * this._cols})`));
 
 		const dimRow = dom.append(dimSection, $('.terminal-grid-config-dim-row'));
 
@@ -285,7 +354,7 @@ export class TerminalGridConfiguratorPopover extends Disposable {
 		}));
 		updateMatrixHighlight();
 
-		// Right side: numeric steppers + quick presets
+		// Right side: free numeric steppers + quick presets
 		const dimControls = dom.append(dimRow, $('.terminal-grid-dim-controls'));
 		const steppers = dom.append(dimControls, $('.terminal-grid-steppers'));
 		this._renderStepper(steppers, localize('terminalGridRows', "Rows"), this._rows, 1, MAX_GRID_ROWS, next => this._setDimensions(next, this._cols));
@@ -293,7 +362,10 @@ export class TerminalGridConfiguratorPopover extends Disposable {
 
 		const pills = dom.append(dimControls, $('.terminal-grid-preset-pills'));
 		for (const preset of QUICK_DIM_PRESETS) {
-			const pill = dom.append(pills, $('button.terminal-grid-pill', { type: 'button' }, `${preset.rows}×${preset.cols}`)) as HTMLButtonElement;
+			const pill = dom.append(pills, $('button.terminal-grid-pill', {
+				type: 'button',
+				...(preset.title ? { title: preset.title } : {}),
+			}, `${preset.rows}×${preset.cols}`)) as HTMLButtonElement;
 			pill.classList.toggle('is-selected', this._rows === preset.rows && this._cols === preset.cols);
 			this._contentDisposables.add(dom.addDisposableListener(pill, dom.EventType.CLICK, () => {
 				this._setDimensions(preset.rows, preset.cols);
@@ -311,44 +383,116 @@ export class TerminalGridConfiguratorPopover extends Disposable {
 			}));
 		}
 
-		// 4. Per-Cell Cloud Host / Project Assignment Preview Grid
+		// 4. Per-Cell Assignment Preview Grid (Open Terminals + Cloud Hosts + Local Projects + Drag-Swap)
 		const cellsSection = dom.append(this._card, $('.terminal-grid-config-section'));
 		const cellsHeader = dom.append(cellsSection, $('.terminal-grid-config-section-head'));
-		dom.append(cellsHeader, $('span.terminal-grid-config-section-label', undefined, localize('terminalGridCellsLabel', "Pane Host Assignments")));
+		dom.append(cellsHeader, $('span.terminal-grid-config-section-label', undefined, localize('terminalGridCellsLabel', "Pane Assignments")));
+		const cellActions = dom.append(cellsHeader, $('.terminal-grid-section-actions'));
+		if (openTargets.length > 0) {
+			const autoOpenBtn = dom.append(cellActions, $('button.terminal-grid-link-btn', {
+				type: 'button',
+				title: localize('terminalGridAutoAssignOpenTooltip', "Assign all open live terminals to cells without restarting them"),
+			}, localize('terminalGridAutoAssignOpen', "Auto-Assign Open ({0})", openTargets.length))) as HTMLButtonElement;
+			this._contentDisposables.add(dom.addDisposableListener(autoOpenBtn, dom.EventType.CLICK, () => this._fillCellsWithOpenTerminals()));
+		}
 		if (cloudTargets.length > 0) {
-			const autoFillBtn = dom.append(cellsHeader, $('button.terminal-grid-link-btn', { type: 'button' }, localize('terminalGridAutoFillCloud', "Auto-fill Cloud Hosts"))) as HTMLButtonElement;
+			const autoFillBtn = dom.append(cellActions, $('button.terminal-grid-link-btn', { type: 'button' }, localize('terminalGridAutoFillCloud', "Fill Cloud Hosts"))) as HTMLButtonElement;
 			this._contentDisposables.add(dom.addDisposableListener(autoFillBtn, dom.EventType.CLICK, () => this._fillCellsWithCloudHosts()));
 		}
 
 		const cellGrid = dom.append(cellsSection, $('.terminal-grid-cells-editor'));
-		cellGrid.style.gridTemplateColumns = `repeat(${this._cols}, minmax(0, 1fr))`;
+		cellGrid.style.gridTemplateColumns = this._cols > 3
+			? `repeat(${this._cols}, minmax(112px, 1fr))`
+			: `repeat(${this._cols}, minmax(0, 1fr))`;
 
 		const totalCells = this._rows * this._cols;
 		for (let i = 0; i < totalCells; i++) {
+			const rowIdx = Math.floor(i / this._cols);
+			const colIdx = i % this._cols;
 			const cell = this._cells[i] ?? { targetUri: 'active' };
-			const selectedId = cell.targetUri || 'active';
+			const selectedId = cell.instanceId !== undefined
+				? buildExistingTerminalTargetUri(cell.instanceId)
+				: (cell.targetUri || 'active');
 			const matchedTarget = this._targets.find(t => t.id === selectedId) ?? this._targets[0];
+			const isLiveCell = parseExistingTerminalInstanceId(selectedId) !== undefined;
 
 			const cellCard = dom.append(cellGrid, $('.terminal-grid-cell-card'));
+			cellCard.draggable = true;
+			cellCard.dataset.cellIndex = String(i);
+			cellCard.classList.toggle('is-live-cell', isLiveCell);
+			cellCard.title = localize('terminalGridCellDragHint', "Drag to swap with another cell");
+
 			const cellMeta = dom.append(cellCard, $('.terminal-grid-cell-card-head'));
-			dom.append(cellMeta, $('span.terminal-grid-cell-index', undefined, `${i + 1}`));
-			const osSlot = dom.append(cellMeta, $('span.terminal-grid-cell-os'));
+			dom.append(cellMeta, $('span.terminal-grid-cell-index', undefined, `R${rowIdx + 1}·C${colIdx + 1}`));
+			const headRight = dom.append(cellMeta, $('.terminal-grid-cell-head-right'));
+			const liveDot = dom.append(headRight, $('span.terminal-grid-cell-live-dot'));
+			liveDot.hidden = !isLiveCell;
+			const osSlot = dom.append(headRight, $('span.terminal-grid-cell-os'));
 			if (matchedTarget) {
 				renderAdeOsIcon(osSlot, matchedTarget.osKind, { baseClass: 'terminal-os-icon', prefix: 'terminal-os' });
 			}
 
-			const select = dom.append(cellCard, $('select.terminal-grid-cell-select', {
-				'aria-label': localize('terminalGridCellSelectAria', "Host or project for pane {0}", i + 1),
-			})) as HTMLSelectElement;
+			// Drag-and-drop cell swapping inside preview grid
+			this._contentDisposables.add(dom.addDisposableListener(cellCard, dom.EventType.DRAG_START, (e: DragEvent) => {
+				this._draggedCellIndex = i;
+				cellCard.classList.add('is-dragging');
+				try {
+					e.dataTransfer?.setData('text/plain', String(i));
+					if (e.dataTransfer) {
+						e.dataTransfer.effectAllowed = 'move';
+					}
+				} catch {
+					// Ignore synthetic DragEvent without dataTransfer
+				}
+			}));
+			this._contentDisposables.add(dom.addDisposableListener(cellCard, dom.EventType.DRAG_END, () => {
+				this._draggedCellIndex = undefined;
+				cellCard.classList.remove('is-dragging', 'is-drag-over');
+			}));
+			this._contentDisposables.add(dom.addDisposableListener(cellCard, dom.EventType.DRAG_OVER, (e: DragEvent) => {
+				if (this._draggedCellIndex === undefined || this._draggedCellIndex === i) {
+					return;
+				}
+				e.preventDefault();
+				cellCard.classList.add('is-drag-over');
+			}));
+			this._contentDisposables.add(dom.addDisposableListener(cellCard, dom.EventType.DRAG_LEAVE, () => {
+				cellCard.classList.remove('is-drag-over');
+			}));
+			this._contentDisposables.add(dom.addDisposableListener(cellCard, dom.EventType.DROP, (e: DragEvent) => {
+				e.preventDefault();
+				cellCard.classList.remove('is-drag-over');
+				const rawTransfer = e.dataTransfer?.getData('text/plain');
+				const parsedTransfer = rawTransfer ? Number.parseInt(rawTransfer, 10) : NaN;
+				const sourceIndex = this._draggedCellIndex ?? (Number.isFinite(parsedTransfer) ? parsedTransfer : undefined);
+				this._draggedCellIndex = undefined;
+				if (sourceIndex !== undefined && sourceIndex !== i) {
+					this._swapCells(sourceIndex, i);
+				}
+			}));
 
-			this._populateTargetSelect(select, selectedId);
-			this._contentDisposables.add(dom.addDisposableListener(select, dom.EventType.CHANGE, () => {
-				const val = select.value;
+			const selectItems = this._buildTargetSelectItems(selectedId);
+			const glassSelect = this._contentDisposables.add(new AexusGlassSelect({
+				container: cellCard,
+				portalContainer: this._overlay,
+				items: selectItems,
+				value: selectedId,
+				className: 'terminal-grid-cell-select',
+				ariaLabel: localize('terminalGridCellSelectAria', "Terminal, host, or project for cell R{0}·C{1}", rowIdx + 1, colIdx + 1),
+				searchable: selectItems.length >= 6,
+				minMenuWidth: 220,
+			}));
+			this._contentDisposables.add(glassSelect.onDidChange(val => {
 				const chosen = this._targets.find(t => t.id === val);
+				const chosenLiveId = chosen?.instanceId ?? parseExistingTerminalInstanceId(val);
 				this._cells[i] = {
 					targetUri: val,
+					...(chosenLiveId !== undefined ? { instanceId: chosenLiveId } : {}),
 					...(chosen && chosen.category === 'cloud' ? { label: chosen.host } : {}),
 				};
+				const nowLive = chosenLiveId !== undefined;
+				cellCard.classList.toggle('is-live-cell', nowLive);
+				liveDot.hidden = !nowLive;
 				if (chosen) {
 					renderAdeOsIcon(osSlot, chosen.osKind, { baseClass: 'terminal-os-icon', prefix: 'terminal-os' });
 				}
@@ -468,41 +612,71 @@ export class TerminalGridConfiguratorPopover extends Disposable {
 		dom.append(wrap, $('span.terminal-grid-stepper-label', undefined, label));
 		const dec = dom.append(wrap, $('button.terminal-grid-stepper-btn', { type: 'button', 'aria-label': `Decrease ${label}` }, '−')) as HTMLButtonElement;
 		dec.disabled = value <= min;
-		dom.append(wrap, $('span.terminal-grid-stepper-val', undefined, String(value)));
+		const input = dom.append(wrap, $('input.terminal-grid-stepper-input', {
+			type: 'number',
+			min: String(min),
+			max: String(max),
+			value: String(value),
+			'aria-label': label,
+		})) as HTMLInputElement;
 		const inc = dom.append(wrap, $('button.terminal-grid-stepper-btn', { type: 'button', 'aria-label': `Increase ${label}` }, '+')) as HTMLButtonElement;
 		inc.disabled = value >= max;
+		const commitInput = () => {
+			const parsed = Number.parseInt(input.value, 10);
+			if (Number.isFinite(parsed) && parsed !== value) {
+				onChange(Math.max(min, Math.min(max, parsed)));
+			} else {
+				input.value = String(value);
+			}
+		};
+		this._contentDisposables.add(dom.addDisposableListener(input, dom.EventType.CHANGE, commitInput));
+		this._contentDisposables.add(dom.addDisposableListener(input, dom.EventType.KEY_DOWN, (e: KeyboardEvent) => {
+			if (e.key === 'Enter') {
+				e.preventDefault();
+				commitInput();
+			}
+		}));
 		this._contentDisposables.add(dom.addDisposableListener(dec, dom.EventType.CLICK, () => onChange(value - 1)));
 		this._contentDisposables.add(dom.addDisposableListener(inc, dom.EventType.CLICK, () => onChange(value + 1)));
 	}
 
-	private _populateTargetSelect(select: HTMLSelectElement, selectedId: string): void {
+	private _buildTargetSelectItems(selectedId: string): IAexusGlassSelectItem[] {
 		const groups: Array<{ readonly label: string; readonly items: ITerminalGridTargetOption[] }> = [
+			{ label: localize('terminalGridGroupExisting', "Open Terminals (Live)"), items: this._targets.filter(t => t.category === 'existing') },
 			{ label: localize('terminalGridGroupDefault', "Default"), items: this._targets.filter(t => t.category === 'active') },
 			{ label: localize('terminalGridGroupCloud', "Cloud Hosts (SSH)"), items: this._targets.filter(t => t.category === 'cloud') },
-			{ label: localize('terminalGridGroupProjects', "Projects"), items: this._targets.filter(t => t.category === 'project') },
+			{ label: localize('terminalGridGroupProjects', "Local Projects"), items: this._targets.filter(t => t.category === 'project') },
 			{ label: localize('terminalGridGroupSsh', "Saved SSH"), items: this._targets.filter(t => t.category === 'ssh') },
 		];
+		const result: IAexusGlassSelectItem[] = [];
 		let matched = false;
 		for (const group of groups) {
-			if (group.items.length === 0) {
-				continue;
-			}
-			const optgroup = dom.append(select, $('optgroup', { label: group.label }));
 			for (const item of group.items) {
-				const opt = dom.append(optgroup, $('option', { value: item.id }, item.label)) as HTMLOptionElement;
 				if (item.id === selectedId) {
-					opt.selected = true;
 					matched = true;
 				}
+				result.push({
+					value: item.id,
+					label: item.label,
+					description: item.detail,
+					badge: item.badge,
+					group: group.label,
+					osIcon: item.osKind,
+					searchKeywords: `${item.label} ${item.host} ${item.detail ?? ''} ${group.label}`,
+				});
 			}
 		}
 		if (!matched) {
 			const fallbackLabel = selectedId === 'active'
 				? localize('terminalGridActiveDefault', "Active Project / Current")
 				: selectedId;
-			const customOpt = dom.append(select, $('option', { value: selectedId || 'active' }, fallbackLabel)) as HTMLOptionElement;
-			customOpt.selected = true;
+			result.unshift({
+				value: selectedId || 'active',
+				label: fallbackLabel,
+				group: localize('terminalGridGroupDefault', "Default"),
+			});
 		}
+		return result;
 	}
 
 	private async _promptSavePreset(): Promise<void> {

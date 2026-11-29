@@ -22,13 +22,17 @@ import { IDialogService } from '../../../../../platform/dialogs/common/dialogs.j
 import { IStorageService, StorageScope, StorageTarget } from '../../../../../platform/storage/common/storage.js';
 import { ITelemetryService } from '../../../../../platform/telemetry/common/telemetry.js';
 import { IWorkspaceTrustManagementService } from '../../../../../platform/workspace/common/workspaceTrust.js';
+import { IClipboardService } from '../../../../../platform/clipboard/common/clipboardService.js';
+import { INotificationService } from '../../../../../platform/notification/common/notification.js';
+import { IWorkspaceContextService } from '../../../../../platform/workspace/common/workspace.js';
 import { URI } from '../../../../../base/common/uri.js';
 import { IChatWidget, IChatWidgetService } from '../../../chat/browser/chat.js';
 import { IChatService } from '../../../chat/common/chatService/chatService.js';
 import { IChatRequestVariableEntry } from '../../../chat/common/attachments/chatVariableEntries.js';
 import { ChatContextKeys } from '../../../chat/common/actions/chatContextKeys.js';
 import { BrowserElementSelectionMode, IBrowserElementSelectionOptions, IElementData, IElementAncestor, BrowserViewCommandId } from '../../../../../platform/browserView/common/browserView.js';
-import { IBrowserViewModel, BrowserViewSharingState } from '../../../browserView/common/browserView.js';
+import { IBrowserViewCDPService, IBrowserViewModel, BrowserViewSharingState } from '../../../browserView/common/browserView.js';
+import { extractElementSourceViaCDP, IBrowserElementSourceLocation, resolveSourceLocationUri } from './browserEditorLiveInspectContribution.js';
 import { BrowserEditorInput } from '../../common/browserEditorInput.js';
 import { Button } from '../../../../../base/browser/ui/button/button.js';
 import { WorkbenchHoverDelegate } from '../../../../../platform/hover/browser/hover.js';
@@ -76,10 +80,15 @@ function formatElementPath(ancestors: readonly IElementAncestor[] | undefined): 
 		.join(' > ');
 }
 
-function createElementContextValue(elementData: IElementData, displayName: string): string {
+function createElementContextValue(elementData: IElementData, displayName: string, sourceLocation?: IBrowserElementSourceLocation): string {
 	const sections: string[] = [];
 	sections.push('Attached Element Context from Integrated Browser');
 	sections.push(`Element: ${displayName}`);
+
+	if (sourceLocation) {
+		const comp = sourceLocation.componentName ? ` (${sourceLocation.componentName})` : '';
+		sections.push(`Source: ${sourceLocation.filePath}:${sourceLocation.lineNumber}${comp} [${sourceLocation.framework}]`);
+	}
 
 	if (elementData.url) {
 		sections.push(`URL: ${elementData.url}`);
@@ -173,6 +182,8 @@ export class BrowserEditorChatIntegration extends BrowserEditorContribution {
 	private readonly _commentModelListeners = this._register(new DisposableMap<IBrowserViewModel, DisposableStore>());
 	private readonly _disposedCommentModels = new WeakSet<IBrowserViewModel>();
 	private readonly _commentSessionsWithComments = new Set<IBrowserViewModel>();
+	private _jumpToSourcePending = false;
+	private _lastSourceLocation: IBrowserElementSourceLocation | undefined;
 
 	// Share with Agent
 	private readonly _shareButtonContainer: HTMLElement;
@@ -193,6 +204,11 @@ export class BrowserEditorChatIntegration extends BrowserEditorContribution {
 		@IAccessibilityService private readonly accessibilityService: IAccessibilityService,
 		@IAccessibleViewService private readonly accessibleViewService: IAccessibleViewService,
 		@IChatPetService private readonly chatPetService: IChatPetService,
+		@IClipboardService private readonly clipboardService: IClipboardService,
+		@INotificationService private readonly notificationService: INotificationService,
+		@IBrowserViewCDPService private readonly cdpService: IBrowserViewCDPService,
+		@IWorkspaceContextService private readonly workspaceContextService: IWorkspaceContextService,
+		@IEditorService private readonly editorService: IEditorService,
 	) {
 		super(editor);
 		this._elementSelectionModeContext = CONTEXT_BROWSER_ELEMENT_SELECTION_MODE.bindTo(contextKeyService);
@@ -415,6 +431,59 @@ export class BrowserEditorChatIntegration extends BrowserEditorContribution {
 	// -- Chat widget helpers --------------------------------------------
 
 	/**
+	 * Find an already-visible native {@link IChatWidget} without forcing an empty
+	 * sidebar ChatViewId to open when no native chat is focused/visible.
+	 */
+	private _findVisibleNativeChatWidget(): IChatWidget | undefined {
+		const lastFocused = this.chatWidgetService.lastFocusedWidget;
+		if (lastFocused?.domNode && lastFocused.domNode.offsetParent !== null) {
+			return lastFocused;
+		}
+		for (const widget of this.chatWidgetService.getAllWidgets()) {
+			if (widget.domNode && widget.domNode.offsetParent !== null) {
+				return widget;
+			}
+		}
+		return undefined;
+	}
+
+	/**
+	 * Arm one-shot Click-to-Source navigation: the next selected element jumps
+	 * straight to its React/Vue/Svelte/CSS SourceMap source file and line.
+	 */
+	armJumpToElementSource(): void {
+		this._jumpToSourcePending = true;
+		const model = this.editor.model;
+		if (model) {
+			this.editor.ensureBrowserFocus();
+			void model.toggleElementSelection(true, { continuous: false, mode: BrowserElementSelectionMode.Select });
+		}
+	}
+
+	async jumpToSourceLocation(location: IBrowserElementSourceLocation): Promise<boolean> {
+		const folders = this.workspaceContextService.getWorkspace().folders;
+		const uri = resolveSourceLocationUri(location.filePath, folders);
+		if (!uri) {
+			return false;
+		}
+		await this.editorService.openEditor({
+			resource: uri,
+			options: {
+				selection: {
+					startLineNumber: location.lineNumber,
+					startColumn: location.columnNumber ?? 1,
+				},
+				preserveFocus: false,
+			},
+		});
+		return true;
+	}
+
+	get lastSourceLocation(): IBrowserElementSourceLocation | undefined {
+		return this._lastSourceLocation;
+	}
+
+	/**
 	 * Reveal the chat widget and wait for its viewModel to be bound before
 	 * returning. When the chat panel is opened for the first time the session
 	 * model loads asynchronously, and once it loads {@link ChatInputPart}'s
@@ -468,7 +537,26 @@ export class BrowserEditorChatIntegration extends BrowserEditorContribution {
 			displayNameFull = `${last.tagName.toLowerCase()}${last.id ? `#${last.id}` : ''}${last.classNames && last.classNames.length ? `.${last.classNames.join('.')}` : ''}${pseudo}`;
 		}
 
-		const value = createElementContextValue(elementData, displayNameFull);
+		const sourceLocation = await extractElementSourceViaCDP(this.cdpService, model, elementData).catch(() => undefined);
+		this._lastSourceLocation = sourceLocation;
+
+		if (this._jumpToSourcePending) {
+			this._jumpToSourcePending = false;
+			if (sourceLocation && await this.jumpToSourceLocation(sourceLocation)) {
+				this.notificationService.status(
+					localize('browser.jumpedToSource', "$(go-to-file) Opened {0}:{1}", sourceLocation.filePath, sourceLocation.lineNumber),
+					{ hideAfter: 3500 }
+				);
+				return true;
+			}
+			this.notificationService.status(
+				localize('browser.sourceNotFound', "No component or CSS source map location found for {0}", displayNameShort || 'element'),
+				{ hideAfter: 3500 }
+			);
+			return false;
+		}
+
+		const value = createElementContextValue(elementData, displayNameFull, sourceLocation);
 		const attachImages = this.configurationService.getValue<boolean>(BrowserSendElementsToChatAttachImagesSettingId);
 		const screenshotBuffer = attachImages
 			? await model.captureScreenshot({
@@ -499,8 +587,23 @@ export class BrowserEditorChatIntegration extends BrowserEditorContribution {
 		if (!await this._confirmContentAttachmentRisk(elementData.url ?? model.url)) {
 			return false;
 		}
-		const widget = await this._revealChatWidgetForAttachment(elementData.comment !== undefined);
+
+		// Do NOT force-open an empty ChatViewId sidebar when no native chat widget is visible.
+		// Fall back to copying structured Markdown context to clipboard + status bar notification.
+		const widget = this._findVisibleNativeChatWidget();
+		if (widget && !widget.viewModel) {
+			await Event.toPromise(widget.onDidChangeViewModel);
+		}
 		if (!widget?.attachmentModel || this._disposedCommentModels.has(model)) {
+			if (!this._disposedCommentModels.has(model)) {
+				await this.clipboardService.writeText(value);
+				const sourceHint = sourceLocation ? ` (${sourceLocation.filePath}:${sourceLocation.lineNumber})` : '';
+				this.notificationService.status(
+					localize('browser.elementCopiedToClipboard', "$(check) Copied {0}{1} context to clipboard", displayNameShort || 'element', sourceHint),
+					{ hideAfter: 4000 }
+				);
+				return true;
+			}
 			return false;
 		}
 		widget.attachmentModel.addContext(...toAttach);
@@ -1103,8 +1206,40 @@ class AddFullPageScreenshotToChatAction extends Action2 {
 	}
 }
 
+class JumpToElementSourceAction extends Action2 {
+	static readonly ID = 'workbench.action.browser.jumpToElementSource';
+
+	constructor() {
+		super({
+			id: JumpToElementSourceAction.ID,
+			title: localize2('browser.jumpToElementSource', 'Jump to Element Source (Cmd+Click)'),
+			category: BrowserActionCategory,
+			icon: Codicon.goToFile,
+			f1: true,
+			precondition: ContextKeyExpr.and(BROWSER_EDITOR_ACTIVE, CONTEXT_BROWSER_HAS_URL, CONTEXT_BROWSER_HAS_ERROR.negate()),
+			menu: {
+				id: MenuId.BrowserChatActionsMenu,
+				group: '1_element',
+				order: 3,
+			},
+			keybinding: {
+				weight: KeybindingWeight.WorkbenchContrib,
+				primary: KeyMod.CtrlCmd | KeyMod.Shift | KeyMod.Alt | KeyCode.KeyO,
+				when: BROWSER_EDITOR_ACTIVE,
+			},
+		});
+	}
+
+	override run(accessor: ServicesAccessor, browserEditor = accessor.get(IEditorService).activeEditorPane): void {
+		if (browserEditor instanceof BrowserEditor) {
+			browserEditor.getContribution(BrowserEditorChatIntegration)?.armJumpToElementSource();
+		}
+	}
+}
+
 registerAction2(AddElementToChatAction);
 registerAction2(AddElementCommentToChatAction);
+registerAction2(JumpToElementSourceAction);
 registerAction2(StopElementSelectionAction);
 registerAction2(AddConsoleLogsToChatAction);
 registerAction2(AddScreenshotToChatAction);

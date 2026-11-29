@@ -8,7 +8,7 @@ import { Disposable } from '../../../../base/common/lifecycle.js';
 import { Schemas } from '../../../../base/common/network.js';
 import { URI } from '../../../../base/common/uri.js';
 import { localize } from '../../../../nls.js';
-import { AdeCloudHostOs, AdeOsIconKind, buildCloudProjectUri, resolveAdeOsIconKind } from '../../../../platform/ade/common/adeCloudHosts.js';
+import { AdeOsIconKind, buildCloudProjectUri, resolveAdeOsIconKind } from '../../../../platform/ade/common/adeCloudHosts.js';
 import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
 import { createDecorator } from '../../../../platform/instantiation/common/instantiation.js';
 import { IStorageService, StorageScope, StorageTarget } from '../../../../platform/storage/common/storage.js';
@@ -16,16 +16,33 @@ import { IShellLaunchConfig, TerminalLocation, TerminalSettingId } from '../../.
 import { resolveLocalOsIconKind } from '../../../browser/adeOsIcon.js';
 import { IProjectTerminalService, IProjectTerminalTarget, SSH_PROJECT_SCHEME } from './projectTerminalService.js';
 import { ITerminalGroup, ITerminalGroupService, ITerminalInstance, ITerminalService } from './terminal.js';
+import { isAuthoritativeNonKaliDistribution, resolveTerminalOsIconKind } from './terminalOsIcon.js';
 
-export const MAX_GRID_ROWS = 6;
-export const MAX_GRID_COLS = 6;
-export const MAX_GRID_CELLS = 16;
+export const MAX_GRID_ROWS = 20;
+export const MAX_GRID_COLS = 20;
+/** Defensive anti-OOM upper sanity guard only; allows arbitrary grids (2×2, 3×3, 4×4, 5×5, 6×6, 8×4, etc.). */
+export const MAX_GRID_CELLS = 100;
 
 export const TERMINAL_GRID_LAYOUTS_STORAGE_KEY = 'aexus.terminal.gridLayouts';
+export const EXISTING_TERMINAL_TARGET_PREFIX = 'existing:';
+
+export function buildExistingTerminalTargetUri(instanceId: number): string {
+	return `${EXISTING_TERMINAL_TARGET_PREFIX}${instanceId}`;
+}
+
+export function parseExistingTerminalInstanceId(targetUri: string | undefined): number | undefined {
+	if (!targetUri || !targetUri.startsWith(EXISTING_TERMINAL_TARGET_PREFIX)) {
+		return undefined;
+	}
+	const parsed = Number.parseInt(targetUri.slice(EXISTING_TERMINAL_TARGET_PREFIX.length), 10);
+	return Number.isFinite(parsed) ? parsed : undefined;
+}
 
 export interface ITerminalGridCellConfig {
-	/** Target URI (`file://...`, `aexus-ssh://<alias>/<path>`), `'active'`, or undefined for active project. */
+	/** Target URI (`existing:<instanceId>`, `file://...`, `aexus-ssh://<alias>/<path>`), `'active'`, or undefined for active project. */
 	readonly targetUri?: string;
+	/** Optional live terminal instance ID shortcut (equivalent to `targetUri: 'existing:<instanceId>'`). */
+	readonly instanceId?: number;
 	/** Optional display label override for this cell. */
 	readonly label?: string;
 	/** Optional working directory override. */
@@ -45,11 +62,14 @@ export interface ITerminalGridLayoutPreset {
 export interface ITerminalGridTargetOption {
 	readonly id: string;
 	readonly uri?: URI;
+	readonly instanceId?: number;
 	readonly label: string;
 	readonly host: string;
 	readonly detail?: string;
+	readonly badge?: string;
+	readonly latencyMs?: number;
 	readonly osKind: AdeOsIconKind;
-	readonly category: 'active' | 'cloud' | 'project' | 'ssh';
+	readonly category: 'existing' | 'active' | 'cloud' | 'project' | 'ssh';
 }
 
 export interface IApplyTerminalGridOptions {
@@ -78,7 +98,8 @@ export interface ITerminalGridLayoutService {
 }
 
 /**
- * Clamps requested rows and columns to safe visual bounds (`1..6` each, total panes <= `16`).
+ * Clamps requested rows and columns to safe lower/upper sanity bounds (`>= 1`, anti-OOM upper guard).
+ * Allows arbitrary multi-row/multi-column layouts (2×2, 3×3, 4×4, 5×5, 6×6, 8×4, etc.) without an artificial 16-cell cap.
  */
 export function clampGridDimensions(rows: number, cols: number): { rows: number; cols: number } {
 	let r = Number.isFinite(rows) ? Math.floor(rows) : 1;
@@ -98,10 +119,11 @@ export function clampGridDimensions(rows: number, cols: number): { rows: number;
 }
 
 /**
- * Computes a clean, balanced `(rows, cols)` matrix for a given number of host/terminal targets.
+ * Computes a clean, balanced `(rows, cols)` matrix for any number of host/terminal targets.
  */
 export function computeOptimalGridForCount(count: number): { rows: number; cols: number } {
-	const n = Math.max(1, Math.min(MAX_GRID_CELLS, Math.floor(count)));
+	const raw = Number.isFinite(count) ? Math.floor(count) : 1;
+	const n = Math.max(1, Math.min(MAX_GRID_CELLS, raw));
 	if (n <= 1) {
 		return { rows: 1, cols: 1 };
 	}
@@ -111,19 +133,9 @@ export function computeOptimalGridForCount(count: number): { rows: number; cols:
 	if (n === 3) {
 		return { rows: 1, cols: 3 };
 	}
-	if (n === 4) {
-		return { rows: 2, cols: 2 };
-	}
-	if (n <= 6) {
-		return { rows: 2, cols: 3 };
-	}
-	if (n <= 9) {
-		return { rows: 3, cols: 3 };
-	}
-	if (n <= 12) {
-		return { rows: 3, cols: 4 };
-	}
-	return { rows: 4, cols: 4 };
+	const cols = Math.ceil(Math.sqrt(n));
+	const rows = Math.ceil(n / cols);
+	return clampGridDimensions(rows, cols);
 }
 
 /**
@@ -166,10 +178,12 @@ export function normalizeGridPreset(raw: unknown, fallbackIdPrefix = 'layout', s
 		if (entry && typeof entry === 'object') {
 			const c = entry as Record<string, unknown>;
 			const targetUri = typeof c.targetUri === 'string' && c.targetUri.trim() ? c.targetUri.trim() : undefined;
+			const instanceId = typeof c.instanceId === 'number' && Number.isFinite(c.instanceId) ? Math.floor(c.instanceId) : undefined;
 			const label = typeof c.label === 'string' && c.label.trim() ? c.label.trim() : undefined;
 			const cwd = typeof c.cwd === 'string' && c.cwd.trim() ? c.cwd.trim() : undefined;
 			cells.push({
 				...(targetUri ? { targetUri } : {}),
+				...(instanceId !== undefined ? { instanceId } : {}),
 				...(label ? { label } : {}),
 				...(cwd ? { cwd } : {}),
 			});
@@ -190,14 +204,19 @@ export function normalizeGridPreset(raw: unknown, fallbackIdPrefix = 'layout', s
 	};
 }
 
-function resolveTargetOsKind(target: IProjectTerminalTarget): AdeOsIconKind {
+export function resolveTargetOsKind(target: IProjectTerminalTarget, projectTerminals?: IProjectTerminalService): AdeOsIconKind {
 	if (target.uri.scheme === SSH_PROJECT_SCHEME || target.isCloudHost) {
+		const cloudMeta = projectTerminals?.getCachedCloudHost(target.uri.authority || target.host);
+		const distribution = cloudMeta?.lastTestStatus?.remoteUname;
 		return resolveAdeOsIconKind({
-			os: target.os as AdeCloudHostOs | undefined,
-			hint: `${target.host} ${target.name} ${target.hostName ?? ''}`,
+			os: cloudMeta?.os ?? target.os,
+			distribution,
+			hint: isAuthoritativeNonKaliDistribution(distribution)
+				? undefined
+				: `${target.host} ${target.hostName ?? ''} ${cloudMeta?.name ?? ''} ${cloudMeta?.alias ?? ''} ${cloudMeta?.notes ?? ''}`,
 		});
 	}
-	return resolveLocalOsIconKind(target.name);
+	return resolveLocalOsIconKind();
 }
 
 function extractTargetUriFromInstance(instance: ITerminalInstance, projectTerminals: IProjectTerminalService): string | undefined {
@@ -345,10 +364,73 @@ export class TerminalGridLayoutService extends Disposable implements ITerminalGr
 		}
 	}
 
+	private _collectOpenTerminalInstances(): ITerminalInstance[] {
+		const seen = new Set<number>();
+		const result: ITerminalInstance[] = [];
+		const pushIfLive = (inst: ITerminalInstance | undefined) => {
+			if (!inst || inst.isDisposed || seen.has(inst.instanceId)) {
+				return;
+			}
+			seen.add(inst.instanceId);
+			result.push(inst);
+		};
+		for (const inst of this._terminalService.instances ?? []) {
+			pushIfLive(inst);
+		}
+		for (const group of this._terminalGroupService.groups ?? []) {
+			for (const inst of group.terminalInstances) {
+				pushIfLive(inst);
+			}
+		}
+		return result;
+	}
+
+	private _findLiveInstance(instanceId: number): ITerminalInstance | undefined {
+		return this._collectOpenTerminalInstances().find(inst => inst.instanceId === instanceId);
+	}
+
+	private _buildCloneCellFromInstance(instance: ITerminalInstance, cell?: ITerminalGridCellConfig): ITerminalGridCellConfig {
+		const extractedUri = extractTargetUriFromInstance(instance, this._projectTerminals);
+		return {
+			...(extractedUri ? { targetUri: extractedUri } : { targetUri: 'active' }),
+			...(cell?.label ? { label: cell.label } : (instance.shellLaunchConfig.name ? { label: instance.shellLaunchConfig.name } : {})),
+			...(cell?.cwd ? { cwd: cell.cwd } : {}),
+		};
+	}
+
 	async getAvailableTargets(): Promise<readonly ITerminalGridTargetOption[]> {
 		const options: ITerminalGridTargetOption[] = [];
 		const seenUris = new Set<string>();
 
+		// 1. Open live terminals (adopt without restarting running shell/SSH process)
+		const groups = this._terminalGroupService.groups ?? [];
+		const openInstances = this._collectOpenTerminalInstances();
+		for (const inst of openInstances) {
+			const groupIndex = groups.findIndex(g => g.terminalInstances.includes(inst));
+			const paneIndex = groupIndex >= 0 ? groups[groupIndex].terminalInstances.indexOf(inst) : -1;
+			const groupBadge = groupIndex >= 0
+				? (groups[groupIndex].terminalInstances.length > 1 ? `G${groupIndex + 1}·${paneIndex + 1}` : `G${groupIndex + 1}`)
+				: localize('terminalGridLiveBadge', "Live");
+			const hostLabel = inst.shellLaunchConfig.hostLabel ?? inst.shellLaunchConfig.attachPersistentProcess?.hostLabel;
+			const rawTitle = inst.title || inst.shellLaunchConfig.name || localize('terminalGridUntitledPane', "Terminal");
+			const label = hostLabel && !rawTitle.toLowerCase().includes(hostLabel.toLowerCase())
+				? `${hostLabel} · ${rawTitle}`
+				: rawTitle;
+			const rawCwd = inst.cwd
+				|| (typeof inst.shellLaunchConfig.cwd === 'string' ? inst.shellLaunchConfig.cwd : inst.shellLaunchConfig.cwd?.path);
+			options.push({
+				id: buildExistingTerminalTargetUri(inst.instanceId),
+				instanceId: inst.instanceId,
+				label,
+				host: hostLabel ?? localize('localHost', "Local"),
+				...(rawCwd ? { detail: rawCwd } : {}),
+				badge: groupBadge,
+				osKind: resolveTerminalOsIconKind(inst),
+				category: 'existing',
+			});
+		}
+
+		// 2. Default active project / local shell
 		const current = this._projectTerminals.currentProject;
 		options.push({
 			id: 'active',
@@ -358,7 +440,7 @@ export class TerminalGridLayoutService extends Disposable implements ITerminalGr
 				: localize('terminalGridTargetActiveLocal', "Local Shell"),
 			host: current?.host ?? localize('localHost', "Local"),
 			detail: current?.uri.path,
-			osKind: current ? resolveTargetOsKind(current) : resolveLocalOsIconKind(),
+			osKind: current ? resolveTargetOsKind(current, this._projectTerminals) : resolveLocalOsIconKind(),
 			category: 'active',
 		});
 
@@ -369,13 +451,20 @@ export class TerminalGridLayoutService extends Disposable implements ITerminalGr
 				continue;
 			}
 			seenUris.add(key);
+			const cloudMeta = this._projectTerminals.getCachedCloudHost(target.uri.authority || target.host);
+			const latencyMs = cloudMeta?.lastTestStatus?.latencyMs;
+			const badge = typeof latencyMs === 'number' && Number.isFinite(latencyMs)
+				? `${Math.round(latencyMs)}ms`
+				: undefined;
 			options.push({
 				id: key,
 				uri: target.uri,
 				label: target.host,
 				host: target.host,
 				detail: target.hostName ? `${target.hostName} · ${target.uri.path}` : target.uri.path,
-				osKind: resolveTargetOsKind(target),
+				...(badge ? { badge } : {}),
+				...(typeof latencyMs === 'number' ? { latencyMs } : {}),
+				osKind: resolveTargetOsKind(target, this._projectTerminals),
 				category: 'cloud',
 			});
 		}
@@ -392,7 +481,7 @@ export class TerminalGridLayoutService extends Disposable implements ITerminalGr
 				label: `${target.name} · ${target.host}`,
 				host: target.host,
 				detail: target.uri.path,
-				osKind: resolveTargetOsKind(target),
+				osKind: resolveTargetOsKind(target, this._projectTerminals),
 				category: target.uri.scheme === SSH_PROJECT_SCHEME ? 'cloud' : 'project',
 			});
 		}
@@ -409,7 +498,7 @@ export class TerminalGridLayoutService extends Disposable implements ITerminalGr
 				label: `${target.name} · ${target.host}`,
 				host: target.host,
 				detail: target.uri.path,
-				osKind: resolveTargetOsKind(target),
+				osKind: resolveTargetOsKind(target, this._projectTerminals),
 				category: 'ssh',
 			});
 		}
@@ -419,7 +508,7 @@ export class TerminalGridLayoutService extends Disposable implements ITerminalGr
 
 	private async _resolveCellLaunchConfig(cell: ITerminalGridCellConfig | undefined): Promise<{ config: IShellLaunchConfig; cwd?: URI | string }> {
 		const rawTarget = cell?.targetUri?.trim();
-		if (rawTarget && rawTarget !== 'active') {
+		if (rawTarget && rawTarget !== 'active' && !rawTarget.startsWith(EXISTING_TERMINAL_TARGET_PREFIX)) {
 			try {
 				const parsed = rawTarget.includes('://') ? URI.parse(rawTarget) : URI.file(rawTarget);
 				const effectiveUri = cell?.cwd?.trim()
@@ -458,6 +547,41 @@ export class TerminalGridLayoutService extends Disposable implements ITerminalGr
 			: rows * cols;
 		const cells = resizeGridCells(options.cells ?? [], rows, cols);
 
+		// Resolve per-cell plan: adopt live existing terminals (with deduplication) or spawn new ones.
+		type SlotPlan =
+			| { readonly kind: 'adopt'; readonly instance: ITerminalInstance }
+			| { readonly kind: 'spawn'; readonly cell: ITerminalGridCellConfig };
+
+		const claimedInstanceIds = new Set<number>();
+		const slotPlan: SlotPlan[] = [];
+		let hasAnyExplicitAdopt = false;
+		for (let i = 0; i < desiredCount; i++) {
+			const cell = cells[i] ?? { targetUri: 'active' };
+			const requestedId = cell.instanceId ?? parseExistingTerminalInstanceId(cell.targetUri);
+			if (requestedId !== undefined) {
+				const liveInst = this._findLiveInstance(requestedId);
+				if (liveInst && !claimedInstanceIds.has(liveInst.instanceId)) {
+					claimedInstanceIds.add(liveInst.instanceId);
+					hasAnyExplicitAdopt = true;
+					slotPlan.push({ kind: 'adopt', instance: liveInst });
+					continue;
+				}
+				if (liveInst) {
+					// Same live terminal picked twice: first cell adopts it, duplicate cells spawn a matching clone.
+					slotPlan.push({ kind: 'spawn', cell: this._buildCloneCellFromInstance(liveInst, cell) });
+					continue;
+				}
+				// Stale/disposed instanceId: gracefully fall back to spawning a fresh shell.
+				slotPlan.push({ kind: 'spawn', cell: { label: cell.label, cwd: cell.cwd } });
+				continue;
+			}
+			slotPlan.push({ kind: 'spawn', cell });
+		}
+
+		if (hasAnyExplicitAdopt) {
+			return this._applyGridWithLiveAdoptions(rows, cols, slotPlan, options);
+		}
+
 		let group: ITerminalGroup | undefined = options.openInNewGroup ? undefined : this._terminalGroupService.activeGroup;
 		if (!group || group.terminalInstances.length === 0) {
 			const firstLaunch = await this._resolveCellLaunchConfig(cells[0]);
@@ -478,12 +602,13 @@ export class TerminalGridLayoutService extends Disposable implements ITerminalGr
 				this._terminalGroupService.unsplitInstance(excess);
 			}
 
-			// If explicit host bindings were provided for existing cells, switch mismatched cells in place.
+			// If explicit host bindings were provided for existing cells, switch mismatched cells in place (parallelized).
 			const existingCount = Math.min(group.terminalInstances.length, desiredCount);
+			const pendingReplacements: Array<{ readonly existingInstance: ITerminalInstance; readonly cell: ITerminalGridCellConfig }> = [];
 			for (let i = 0; i < existingCount; i++) {
 				const cell = cells[i];
 				const rawTarget = cell?.targetUri?.trim();
-				if (!rawTarget || rawTarget === 'active') {
+				if (!rawTarget || rawTarget === 'active' || rawTarget.startsWith(EXISTING_TERMINAL_TARGET_PREFIX)) {
 					continue;
 				}
 				const existingInstance = group.terminalInstances[i];
@@ -492,27 +617,44 @@ export class TerminalGridLayoutService extends Disposable implements ITerminalGr
 				if (existingCanonical && desiredCanonical && existingCanonical === desiredCanonical) {
 					continue;
 				}
-				const launch = await this._resolveCellLaunchConfig(cell);
-				const replacement = await this._createDetachedReplacement(launch.config);
-				if (replacement && group.replaceInstance) {
-					group.replaceInstance(existingInstance, replacement);
-					existingInstance.dispose();
+				pendingReplacements.push({ existingInstance, cell });
+			}
+			if (pendingReplacements.length > 0 && group.replaceInstance) {
+				const replacements = await Promise.all(pendingReplacements.map(async ({ existingInstance, cell }) => {
+					const launch = await this._resolveCellLaunchConfig(cell);
+					const replacement = await this._createDetachedReplacement(launch.config);
+					return { existingInstance, replacement };
+				}));
+				for (const { existingInstance, replacement } of replacements) {
+					if (replacement && !existingInstance.isDisposed && group.terminalInstances.includes(existingInstance)) {
+						group.replaceInstance(existingInstance, replacement);
+						existingInstance.dispose();
+					}
 				}
 			}
 		}
 
-		// Spawn additional terminals until the group holds all `rows * cols` panes.
-		while (group.terminalInstances.length < desiredCount) {
-			const cellIndex = group.terminalInstances.length;
-			const cell = cells[cellIndex];
-			const launch = await this._resolveCellLaunchConfig(cell);
-			const anchor = group.terminalInstances[group.terminalInstances.length - 1];
-			await this._terminalService.createTerminal({
+		// Spawn additional terminals in parallel until the group holds all `desiredCount` panes.
+		const startCount = group.terminalInstances.length;
+		if (startCount < desiredCount) {
+			const missingCells = cells.slice(startCount, desiredCount);
+			const launches = await Promise.all(missingCells.map(cell => this._resolveCellLaunchConfig(cell)));
+			const anchor = group.terminalInstances[startCount - 1];
+			const createdInstances = await Promise.all(launches.map(launch => this._terminalService.createTerminal({
 				config: launch.config,
 				cwd: launch.cwd,
 				location: { parentTerminal: anchor, splitDirection: 'right' },
 				skipContributedProfileCheck: true,
-			});
+			})));
+			// Normalize cell order in case parallel splits inserted out of row-major order.
+			for (let offset = 0; offset < createdInstances.length; offset++) {
+				const inst = createdInstances[offset];
+				const targetIdx = startCount + offset;
+				const currentIdx = group.terminalInstances.indexOf(inst);
+				if (currentIdx !== -1 && currentIdx !== targetIdx && targetIdx < group.terminalInstances.length) {
+					group.moveInstance(inst, targetIdx, currentIdx < targetIdx ? 'after' : 'before');
+				}
+			}
 		}
 
 		group.arrangeAsGrid?.(rows, cols);
@@ -525,6 +667,121 @@ export class TerminalGridLayoutService extends Disposable implements ITerminalGr
 		}
 		await this._terminalGroupService.showPanel(true);
 		return group;
+	}
+
+	private async _applyGridWithLiveAdoptions(
+		rows: number,
+		cols: number,
+		slotPlan: ReadonlyArray<{ readonly kind: 'adopt'; readonly instance: ITerminalInstance } | { readonly kind: 'spawn'; readonly cell: ITerminalGridCellConfig }>,
+		options: IApplyTerminalGridOptions,
+	): Promise<ITerminalGroup | undefined> {
+		// 1. Spawn all non-adopted cells in parallel as detached live instances.
+		const spawnSlots = slotPlan
+			.map((slot, index) => ({ slot, index }))
+			.filter((entry): entry is { slot: { readonly kind: 'spawn'; readonly cell: ITerminalGridCellConfig }; index: number } => entry.slot.kind === 'spawn');
+		const spawnedByIndex = new Map<number, ITerminalInstance>();
+		if (spawnSlots.length > 0) {
+			const spawned = await Promise.all(spawnSlots.map(async ({ slot, index }) => {
+				const launch = await this._resolveCellLaunchConfig(slot.cell);
+				const inst = await this._createDetachedReplacement(launch.config);
+				return { index, inst };
+			}));
+			for (const { index, inst } of spawned) {
+				if (inst) {
+					spawnedByIndex.set(index, inst);
+				}
+			}
+		}
+
+		const finalInstances: ITerminalInstance[] = [];
+		for (let i = 0; i < slotPlan.length; i++) {
+			const slot = slotPlan[i];
+			const inst = slot.kind === 'adopt' ? slot.instance : spawnedByIndex.get(i);
+			if (inst && !inst.isDisposed) {
+				finalInstances.push(inst);
+			}
+		}
+		if (finalInstances.length === 0) {
+			return undefined;
+		}
+
+		const finalSet = new Set<ITerminalInstance>(finalInstances);
+		let targetGroup: ITerminalGroup | undefined = options.openInNewGroup ? undefined : this._terminalGroupService.activeGroup;
+		if (targetGroup && targetGroup.terminalInstances.length === 0) {
+			targetGroup = undefined;
+		}
+
+		if (!targetGroup) {
+			const first = finalInstances[0];
+			const firstPrevGroup = this._terminalGroupService.getGroupForInstance(first);
+			if (firstPrevGroup) {
+				firstPrevGroup.removeInstance(first);
+			}
+			if (typeof this._terminalGroupService.createGroup === 'function') {
+				targetGroup = this._terminalGroupService.createGroup(first);
+			} else if (firstPrevGroup && firstPrevGroup.terminalInstances.length > 0) {
+				targetGroup = firstPrevGroup;
+				targetGroup.addInstance(first);
+			} else {
+				const fallbackLaunch = await this._resolveCellLaunchConfig({ targetUri: 'active' });
+				const tempInst = await this._terminalService.createTerminal({
+					config: fallbackLaunch.config,
+					cwd: fallbackLaunch.cwd,
+					location: TerminalLocation.Panel,
+					skipContributedProfileCheck: true,
+				});
+				targetGroup = this._terminalGroupService.getGroupForInstance(tempInst);
+				if (targetGroup?.replaceInstance) {
+					targetGroup.replaceInstance(tempInst, first);
+					tempInst.dispose();
+				}
+			}
+		}
+
+		if (!targetGroup) {
+			return undefined;
+		}
+
+		// 2. Move every target instance into targetGroup (detaching cleanly from any other group without killing it).
+		for (const inst of finalInstances) {
+			if (!targetGroup.terminalInstances.includes(inst)) {
+				const prevGroup = this._terminalGroupService.getGroupForInstance(inst);
+				if (prevGroup && prevGroup !== targetGroup) {
+					prevGroup.removeInstance(inst);
+				}
+				targetGroup.addInstance(inst);
+			}
+		}
+
+		// 3. Safely unsplit any leftover instances in targetGroup that are not part of the new grid (zero process killed).
+		const leftovers = targetGroup.terminalInstances.filter(inst => !finalSet.has(inst));
+		for (const leftover of leftovers) {
+			if (typeof this._terminalGroupService.unsplitInstance === 'function') {
+				this._terminalGroupService.unsplitInstance(leftover);
+			} else {
+				targetGroup.removeInstance(leftover);
+			}
+		}
+
+		// 4. Normalize exact row-major order inside targetGroup.
+		for (let targetIdx = 0; targetIdx < finalInstances.length; targetIdx++) {
+			const inst = finalInstances[targetIdx];
+			const currentIdx = targetGroup.terminalInstances.indexOf(inst);
+			if (currentIdx !== -1 && currentIdx !== targetIdx) {
+				targetGroup.moveInstance(inst, targetIdx, currentIdx < targetIdx ? 'after' : 'before');
+			}
+		}
+
+		targetGroup.arrangeAsGrid?.(rows, cols);
+		if (options.broadcastInput !== undefined) {
+			targetGroup.broadcastInput = options.broadcastInput;
+		}
+		this._terminalGroupService.activeGroup = targetGroup;
+		if (targetGroup.terminalInstances[0]) {
+			this._terminalService.setActiveInstance(targetGroup.terminalInstances[0]);
+		}
+		await this._terminalGroupService.showPanel(true);
+		return targetGroup;
 	}
 
 	private async _createDetachedReplacement(launchConfig: IShellLaunchConfig): Promise<ITerminalInstance | undefined> {
@@ -601,6 +858,38 @@ export class TerminalGridLayoutService extends Disposable implements ITerminalGr
 	}
 
 	async switchCellTarget(group: ITerminalGroup, instance: ITerminalInstance, target: ITerminalGridTargetOption): Promise<ITerminalInstance> {
+		if (target.category === 'existing' && target.instanceId !== undefined) {
+			const liveTarget = this._findLiveInstance(target.instanceId);
+			if (!liveTarget || liveTarget === instance) {
+				return instance;
+			}
+			if (group.terminalInstances.includes(liveTarget)) {
+				const swapPanes = (group as { swapPanes?: (sourceInstanceId: number, targetInstance: ITerminalInstance) => boolean }).swapPanes;
+				if (typeof swapPanes === 'function') {
+					swapPanes.call(group, liveTarget.instanceId, instance);
+				} else {
+					const targetIdx = group.terminalInstances.indexOf(instance);
+					if (targetIdx >= 0) {
+						group.moveInstance(liveTarget, targetIdx, 'before');
+					}
+				}
+				this._terminalService.setActiveInstance(liveTarget);
+				await liveTarget.focusWhenReady(true);
+				return liveTarget;
+			}
+			const sourceGroup = this._terminalGroupService.getGroupForInstance(liveTarget);
+			sourceGroup?.removeInstance(liveTarget);
+			if (group.replaceInstance) {
+				group.replaceInstance(instance, liveTarget);
+				if (typeof this._terminalGroupService.createGroup === 'function') {
+					this._terminalGroupService.createGroup(instance);
+				}
+				this._terminalService.setActiveInstance(liveTarget);
+				await liveTarget.focusWhenReady(true);
+				return liveTarget;
+			}
+			return instance;
+		}
 		const launch = await this._resolveCellLaunchConfig({
 			targetUri: target.uri ? target.uri.toString() : 'active',
 			label: target.category === 'cloud' ? target.host : undefined,

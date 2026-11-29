@@ -192,6 +192,7 @@ export class TerminalInstance extends Disposable implements ITerminalInstance {
 	private _containerReadyBarrier: AutoOpenBarrier;
 	private _attachBarrier: AutoOpenBarrier;
 	private _icon: TerminalIcon | undefined;
+	private _hasUserCustomIcon: boolean = false;
 	private readonly _messageTitleDisposable: MutableDisposable<IDisposable> = this._register(new MutableDisposable());
 	private _widgetManager: TerminalWidgetManager;
 	private readonly _dndObserver: MutableDisposable<IDisposable> = this._register(new MutableDisposable());
@@ -200,6 +201,7 @@ export class TerminalInstance extends Disposable implements ITerminalInstance {
 	private _processName: string = '';
 	private _sequence?: string;
 	private _staticTitle?: string;
+	private _wasStaticTitleCleared: boolean = false;
 	private _workspaceFolder?: IWorkspaceFolder;
 	private _labelComputer?: TerminalLabelComputer;
 	private _userHome?: string;
@@ -453,6 +455,30 @@ export class TerminalInstance extends Disposable implements ITerminalInstance {
 			this._shellLaunchConfig.tabActions = this._shellLaunchConfig.attachPersistentProcess.tabActions;
 		}
 
+		if (this._shellLaunchConfig.attachPersistentProcess?.hostLabel && !this._shellLaunchConfig.hostLabel) {
+			this._shellLaunchConfig.hostLabel = this._shellLaunchConfig.attachPersistentProcess.hostLabel;
+		}
+		if (this._shellLaunchConfig.attachPersistentProcess?.hostOs && !this._shellLaunchConfig.hostOs) {
+			this._shellLaunchConfig.hostOs = this._shellLaunchConfig.attachPersistentProcess.hostOs;
+		}
+		if (this._shellLaunchConfig.attachPersistentProcess?.hostDistribution && !this._shellLaunchConfig.hostDistribution) {
+			this._shellLaunchConfig.hostDistribution = this._shellLaunchConfig.attachPersistentProcess.hostDistribution;
+		}
+		if (this._shellLaunchConfig.attachPersistentProcess?.isRemotePty && !this._shellLaunchConfig.isRemotePty) {
+			this._shellLaunchConfig.isRemotePty = true;
+		}
+		if (this._shellLaunchConfig.attachPersistentProcess?.executable && !this._shellLaunchConfig.executable) {
+			this._shellLaunchConfig.executable = this._shellLaunchConfig.attachPersistentProcess.executable;
+		}
+		if (this._shellLaunchConfig.attachPersistentProcess?.args !== undefined && this._shellLaunchConfig.args === undefined) {
+			this._shellLaunchConfig.args = this._shellLaunchConfig.attachPersistentProcess.args;
+		}
+		if (this._shellLaunchConfig.attachPersistentProcess?.titleSource === TitleEventSource.Api && this._shellLaunchConfig.attachPersistentProcess.title) {
+			this._staticTitle = this._shellLaunchConfig.attachPersistentProcess.title;
+			this._title = this._staticTitle;
+			this._titleSource = TitleEventSource.Api;
+		}
+
 		if (this.shellLaunchConfig.cwd) {
 			const cwdUri = isString(this._shellLaunchConfig.cwd) ? URI.from({
 				scheme: Schemas.file,
@@ -507,6 +533,18 @@ export class TerminalInstance extends Disposable implements ITerminalInstance {
 						e.capability.promptInputModel.onDidChangeInput,
 						e.capability.promptInputModel.onDidFinishInput
 					)(refreshInfo));
+					store.add(Event.any(
+						e.capability.onCommandStarted,
+						e.capability.onCommandExecuted,
+						e.capability.onCurrentCommandInvalidated
+					)(() => this._onIconChanged.fire({ instance: this, userInitiated: false })));
+					store.add(e.capability.onCommandFinished(() => {
+						queueMicrotask(() => {
+							if (!this.isDisposed) {
+								this._onIconChanged.fire({ instance: this, userInitiated: false });
+							}
+						});
+					}));
 					store.add(e.capability.onCommandExecuted(async (command) => {
 						// Only generate ID if command doesn't already have one (i.e., it's a manual command, not Copilot-initiated)
 						// The tool terminal sets the command ID before command start, so this won't override it
@@ -535,7 +573,7 @@ export class TerminalInstance extends Disposable implements ITerminalInstance {
 		// which would result in the wrong profile being selected and the wrong icon being
 		// permanently attached to the terminal. This also doesn't work when the default profile
 		// setting is set to null, that's handled after the process is created.
-		if (!this.shellLaunchConfig.executable && !this._workbenchEnvironmentService.remoteAuthority) {
+		if (!this.shellLaunchConfig.executable && !this.shellLaunchConfig.attachPersistentProcess && !this._workbenchEnvironmentService.remoteAuthority) {
 			this._terminalProfileResolverService.resolveIcon(this._shellLaunchConfig, OS);
 		}
 		this._icon = _shellLaunchConfig.attachPersistentProcess?.icon || _shellLaunchConfig.icon;
@@ -557,7 +595,15 @@ export class TerminalInstance extends Disposable implements ITerminalInstance {
 			this._attachBarrier.open();
 		}));
 		this._xtermReadyPromise = this._createXterm();
-		this._xtermReadyPromise.then(async () => {
+		this._xtermReadyPromise.then(async (xterm) => {
+			if (xterm && !this.isDisposed) {
+				this._register(xterm.raw.onTitleChange(title => {
+					if (!this.isTitleSetByProcess && this._sequence !== title) {
+						this._sequence = title;
+						this._onIconChanged.fire({ instance: this, userInitiated: false });
+					}
+				}));
+			}
 			// Wait for a period to allow a container to be ready
 			await this._containerReadyBarrier.wait();
 			if (this.isDisposed) {
@@ -568,7 +614,7 @@ export class TerminalInstance extends Disposable implements ITerminalInstance {
 			// be done for custom PTYs as that would cause extension Pseudoterminal-based terminals
 			// to hang in resolver extensions
 			let os: OperatingSystem | undefined;
-			if (!this.shellLaunchConfig.customPtyImplementation && this._terminalConfigurationService.config.shellIntegration?.enabled && !this.shellLaunchConfig.executable) {
+			if (!this.shellLaunchConfig.customPtyImplementation && !this.shellLaunchConfig.attachPersistentProcess && this._terminalConfigurationService.config.shellIntegration?.enabled && !this.shellLaunchConfig.executable) {
 				os = await this._processManager.getBackendOS();
 				const defaultProfile = (await this._terminalProfileResolverService.getDefaultProfile({ remoteAuthority: this.remoteAuthority, os }));
 				this.shellLaunchConfig.executable = defaultProfile.path;
@@ -593,8 +639,12 @@ export class TerminalInstance extends Disposable implements ITerminalInstance {
 			// Re-establish the title after reconnect
 			if (this.shellLaunchConfig.attachPersistentProcess) {
 				this._cwd = this.shellLaunchConfig.attachPersistentProcess.cwd;
-				this._setTitle(this.shellLaunchConfig.attachPersistentProcess.title, this.shellLaunchConfig.attachPersistentProcess.titleSource);
+				const attachTitleSource = this.shellLaunchConfig.attachPersistentProcess.titleSource;
+				if (attachTitleSource === TitleEventSource.Api || attachTitleSource === TitleEventSource.Sequence || !this._processName) {
+					this._setTitle(this.shellLaunchConfig.attachPersistentProcess.title, attachTitleSource);
+				}
 				this.setShellType(this.shellType);
+				this._onIconChanged.fire({ instance: this, userInitiated: false });
 			}
 
 			if (this._fixedCols) {
@@ -1546,11 +1596,28 @@ export class TerminalInstance extends Disposable implements ITerminalInstance {
 					}
 				}));
 			}
-			if (this._shellLaunchConfig.name && !this._shellLaunchConfig.titleTemplate) {
-				this._setTitle(this._shellLaunchConfig.name, TitleEventSource.Api);
-			} else {
-				// Listen to xterm.js' sequence title change event, trigger this async to ensure
-				// _xtermReadyPromise is ready constructed since this is called from the ctor
+			if (!this._shellLaunchConfig.attachPersistentProcess) {
+				if (this._shellLaunchConfig.name && !this._shellLaunchConfig.titleTemplate) {
+					this._setTitle(this._shellLaunchConfig.name, TitleEventSource.Api);
+				} else {
+					// Listen to xterm.js' sequence title change event, trigger this async to ensure
+					// _xtermReadyPromise is ready constructed since this is called from the ctor
+					setTimeout(() => {
+						this._xtermReadyPromise.then(xterm => {
+							if (xterm) {
+								this._messageTitleDisposable.value = xterm.raw.onTitleChange(e => this._onTitleChange(e));
+							}
+						});
+					});
+					// When a title template is provided, use the name as the initial process name
+					// so it can be referenced via ${process} in the template
+					if (this._shellLaunchConfig.titleTemplate && this._shellLaunchConfig.name) {
+						this._setTitle(this._shellLaunchConfig.name, TitleEventSource.Process);
+					} else {
+						this._setTitle(this._shellLaunchConfig.executable, TitleEventSource.Process);
+					}
+				}
+			} else if (this._shellLaunchConfig.attachPersistentProcess.titleSource !== TitleEventSource.Api) {
 				setTimeout(() => {
 					this._xtermReadyPromise.then(xterm => {
 						if (xterm) {
@@ -1558,13 +1625,6 @@ export class TerminalInstance extends Disposable implements ITerminalInstance {
 						}
 					});
 				});
-				// When a title template is provided, use the name as the initial process name
-				// so it can be referenced via ${process} in the template
-				if (this._shellLaunchConfig.titleTemplate && this._shellLaunchConfig.name) {
-					this._setTitle(this._shellLaunchConfig.name, TitleEventSource.Process);
-				} else {
-					this._setTitle(this._shellLaunchConfig.executable, TitleEventSource.Process);
-				}
 			}
 		}));
 		this._register(processManager.onProcessExit(exitCode => this._onProcessExit(exitCode)));
@@ -1578,7 +1638,9 @@ export class TerminalInstance extends Disposable implements ITerminalInstance {
 					this._initialCwd = value as IProcessPropertyMap[ProcessPropertyType.InitialCwd];
 					this._cwd = this._initialCwd;
 					this._setTitle(this.title, TitleEventSource.Config);
-					this._icon = this._shellLaunchConfig.attachPersistentProcess?.icon || this._shellLaunchConfig.icon;
+					if (!this._hasUserCustomIcon) {
+						this._icon = this._icon || this._shellLaunchConfig.attachPersistentProcess?.icon || this._shellLaunchConfig.icon;
+					}
 					this._onIconChanged.fire({ instance: this, userInitiated: false });
 					break;
 				case ProcessPropertyType.Title:
@@ -1662,7 +1724,9 @@ export class TerminalInstance extends Disposable implements ITerminalInstance {
 			return;
 		}
 		if (originalIcon !== this.shellLaunchConfig.icon || this.shellLaunchConfig.color) {
-			this._icon = this._shellLaunchConfig.attachPersistentProcess?.icon || this._shellLaunchConfig.icon;
+			if (!this._hasUserCustomIcon) {
+				this._icon = this._shellLaunchConfig.attachPersistentProcess?.icon || this._shellLaunchConfig.icon;
+			}
 			this._onIconChanged.fire({ instance: this, userInitiated: false });
 		}
 	}
@@ -1958,7 +2022,19 @@ export class TerminalInstance extends Disposable implements ITerminalInstance {
 	relaunch(): void {
 		// Clear the attachPersistentProcess flag to ensure we create a new process
 		// instead of trying to reattach to the existing one during relaunch.
-		const shellLaunchConfig = { ...this._shellLaunchConfig };
+		const attach = this._shellLaunchConfig.attachPersistentProcess;
+		const shellLaunchConfig: IShellLaunchConfig = {
+			...this._shellLaunchConfig,
+			cwd: this._shellLaunchConfig.cwd ?? attach?.cwd,
+			icon: this._hasUserCustomIcon ? this._icon : (this._icon ?? this._shellLaunchConfig.icon ?? attach?.icon),
+			color: this._shellLaunchConfig.color ?? attach?.color,
+			waitOnExit: this._shellLaunchConfig.waitOnExit ?? attach?.waitOnExit,
+			name: this._staticTitle
+				? this._staticTitle
+				: (this._wasStaticTitleCleared
+					? undefined
+					: (this._shellLaunchConfig.name ?? (attach?.titleSource === TitleEventSource.Api ? attach.title : undefined))),
+		};
 		delete shellLaunchConfig.attachPersistentProcess;
 
 		this.reuseTerminal(shellLaunchConfig, true);
@@ -1967,6 +2043,9 @@ export class TerminalInstance extends Disposable implements ITerminalInstance {
 	private _onTitleChange(title: string): void {
 		if (this.isTitleSetByProcess) {
 			this._setTitle(title, TitleEventSource.Sequence);
+		} else if (this._sequence !== title) {
+			this._sequence = title;
+			this._onIconChanged.fire({ instance: this, userInitiated: false });
 		}
 		// Agent CLIs run as `node`, so the OSC title is our only cross-platform signal.
 		for (const [shellType, pattern] of agentCliTitlePatterns) {
@@ -2183,7 +2262,18 @@ export class TerminalInstance extends Disposable implements ITerminalInstance {
 			if (eventSource === TitleEventSource.Api) {
 				this._staticTitle = undefined;
 				this._titleSource = TitleEventSource.Process;
-				this._messageTitleDisposable.value = this.xterm?.raw.onTitleChange(e => this._onTitleChange(e));
+				if (!this._processName && this._shellLaunchConfig.executable) {
+					this._processName = this._extractProcessName(this._shellLaunchConfig.executable);
+				}
+				if (this.xterm) {
+					this._messageTitleDisposable.value = this.xterm.raw.onTitleChange(e => this._onTitleChange(e));
+				} else {
+					this._xtermReadyPromise.then(xterm => {
+						if (xterm && !this._staticTitle) {
+							this._messageTitleDisposable.value = xterm.raw.onTitleChange(e => this._onTitleChange(e));
+						}
+					});
+				}
 			}
 			return this._processName;
 		}
@@ -2203,8 +2293,6 @@ export class TerminalInstance extends Disposable implements ITerminalInstance {
 				this._processName = title;
 				break;
 			case TitleEventSource.Api:
-				// If the title has not been set by the API or the rename command, unregister the handler that
-				// automatically updates the terminal name
 				this._staticTitle = title;
 				this._messageTitleDisposable.value = undefined;
 				break;
@@ -2219,7 +2307,11 @@ export class TerminalInstance extends Disposable implements ITerminalInstance {
 				}
 				break;
 		}
-		this._titleSource = eventSource;
+		if ((Boolean(this._staticTitle) || this._titleSource === TitleEventSource.Api) && eventSource === TitleEventSource.Config) {
+			this._titleSource = TitleEventSource.Api;
+		} else {
+			this._titleSource = eventSource;
+		}
 		return title;
 	}
 
@@ -2366,6 +2458,7 @@ export class TerminalInstance extends Disposable implements ITerminalInstance {
 		this._shellLaunchConfig.cwd = shellLaunchConfig.cwd;
 		this._shellLaunchConfig.executable = shellLaunchConfig.executable;
 		this._shellLaunchConfig.env = shellLaunchConfig.env;
+		this._onIconChanged.fire({ instance: this, userInitiated: false });
 	}
 
 	private _onEnvironmentVariableInfoChanged(info: IEnvironmentVariableInfo | undefined): void {
@@ -2468,11 +2561,36 @@ export class TerminalInstance extends Disposable implements ITerminalInstance {
 		if (title !== undefined && !title) {
 			title = undefined;
 		}
-		this._setTitle(title, source ?? TitleEventSource.Api);
+		const effectiveSource = source ?? TitleEventSource.Api;
+		if (effectiveSource === TitleEventSource.Api) {
+			this._wasStaticTitleCleared = title === undefined;
+		}
+		this._setTitle(title, effectiveSource);
+	}
+
+	private _extractProcessName(rawTitle: string): string {
+		if (this._processManager.os === OperatingSystem.Windows) {
+			return path.win32.parse(rawTitle).name;
+		}
+		const firstSpaceIndex = rawTitle.indexOf(' ');
+		if (rawTitle.startsWith('/')) {
+			return path.basename(rawTitle);
+		}
+		if (firstSpaceIndex > -1) {
+			return rawTitle.substring(0, firstSpaceIndex);
+		}
+		return rawTitle;
 	}
 
 	private _setTitle(title: string | undefined, eventSource: TitleEventSource): void {
-		if ((this._shellLaunchConfig?.type === 'Task' || this._titleSource === TitleEventSource.Api) && eventSource === TitleEventSource.Process) {
+		if ((this._shellLaunchConfig?.type === 'Task' || Boolean(this._staticTitle) || this._titleSource === TitleEventSource.Api) && eventSource === TitleEventSource.Process) {
+			if (title !== undefined) {
+				const nextProcessName = this._extractProcessName(title);
+				if (nextProcessName !== this._processName) {
+					this._processName = nextProcessName;
+					this._onIconChanged.fire({ instance: this, userInitiated: false });
+				}
+			}
 			return;
 		}
 
@@ -2500,7 +2618,13 @@ export class TerminalInstance extends Disposable implements ITerminalInstance {
 		if (icon === undefined) {
 			return undefined;
 		}
-		this._icon = icon ?? undefined;
+		const nextIcon = icon ?? undefined;
+		this._hasUserCustomIcon = true;
+		this._icon = nextIcon;
+		this._shellLaunchConfig.icon = nextIcon;
+		if (this._shellLaunchConfig.attachPersistentProcess) {
+			this._shellLaunchConfig.attachPersistentProcess = { ...this._shellLaunchConfig.attachPersistentProcess, icon: nextIcon };
+		}
 		this._onIconChanged.fire({ instance: this, userInitiated: true });
 		return icon;
 	}

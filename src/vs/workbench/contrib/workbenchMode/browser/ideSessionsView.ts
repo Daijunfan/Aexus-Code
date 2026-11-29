@@ -6,6 +6,8 @@
 import './media/ideSessionsView.css';
 import { asCSSUrl } from '../../../../base/browser/cssValue.js';
 import { $, addDisposableListener, append, clearNode, EventType } from '../../../../base/browser/dom.js';
+import { IListRenderer, IListVirtualDelegate } from '../../../../base/browser/ui/list/list.js';
+import { Delayer } from '../../../../base/common/async.js';
 import { CancellationTokenSource } from '../../../../base/common/cancellation.js';
 import { Codicon } from '../../../../base/common/codicons.js';
 import { Event } from '../../../../base/common/event.js';
@@ -13,6 +15,7 @@ import { DisposableStore, MutableDisposable } from '../../../../base/common/life
 import { ThemeIcon } from '../../../../base/common/themables.js';
 import { URI } from '../../../../base/common/uri.js';
 import { localize } from '../../../../nls.js';
+import { WorkbenchList } from '../../../../platform/list/browser/listService.js';
 import {
 	ADE_OS_ICON_LABELS,
 	AEXUS_SSH_SCHEME,
@@ -66,9 +69,576 @@ import { IProjectNavigationService } from '../../files/browser/projectNavigation
 export const IDE_SESSIONS_CONTAINER_ID = 'workbench.view.ideSessions';
 export const IDE_SESSIONS_VIEW_ID = 'workbench.view.ideSessions.list';
 export const IDE_OPEN_SESSIONS_COMMAND_ID = 'workbench.action.ide.openSessions';
-export const IDE_AGENT_ENGINE_ICON = Codicon.robot;
+export const IDE_AGENT_ENGINE_ICON = Codicon.chatSparkle;
 
 const IDE_ADDED_SESSIONS_STORAGE_KEY = 'aexus.ide.pureNativeAddedSessions.v1';
+const IDE_PINNED_SESSIONS_STORAGE_KEY = 'aexus.ide.pureNativePinnedSessions.v1';
+export const IDE_ENGINE_ORDER_STORAGE_KEY = 'aexus.ideSessions.engineOrder';
+export const IDE_ENGINE_FILTER_ALL_ID = 'all';
+export const IDE_SESSION_ORDER_STORAGE_KEY = 'aexus.ideSessions.sessionOrder';
+export const IDE_CUSTOM_SESSION_TITLES_STORAGE_KEY = 'aexus.ideSessions.customTitles';
+export const IDE_SESSIONS_SWR_CACHE_STORAGE_KEY = 'aexus.ideSessions.swrCache.v1';
+
+const MAX_ENGINE_ORDER_FOLDERS = 60;
+const MAX_SESSION_ORDER_FOLDERS = 40;
+const MAX_SESSION_ORDER_IDS_PER_FOLDER = 300;
+const MAX_CUSTOM_SESSION_TITLES = 500;
+const MAX_SWR_CACHED_PROJECTS = 24;
+const MAX_SWR_CACHED_SESSIONS_PER_PROJECT = 120;
+const HOVER_PREFETCH_COOLDOWN_MS = 30_000;
+
+export function parseCustomSessionTitles(
+	raw: string | undefined,
+	maxEntries = MAX_CUSTOM_SESSION_TITLES,
+): Map<string, string> {
+	const result = new Map<string, string>();
+	if (!raw) {
+		return result;
+	}
+	try {
+		const parsed = JSON.parse(raw);
+		if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+			return result;
+		}
+		const entries = Object.entries(parsed as Record<string, unknown>).slice(-Math.max(1, maxEntries));
+		for (const [key, value] of entries) {
+			if (key && typeof value === 'string') {
+				const trimmed = value.trim();
+				if (trimmed) {
+					result.set(key, trimmed);
+				}
+			}
+		}
+	} catch {
+		// Ignore malformed storage data
+	}
+	return result;
+}
+
+export function serializeCustomSessionTitles(
+	titles: ReadonlyMap<string, string>,
+	maxEntries = MAX_CUSTOM_SESSION_TITLES,
+): string {
+	const out: Record<string, string> = {};
+	const entries = Array.from(titles.entries()).slice(-Math.max(1, maxEntries));
+	for (const [key, value] of entries) {
+		const trimmed = value.trim();
+		if (key && trimmed) {
+			out[key] = trimmed;
+		}
+	}
+	return JSON.stringify(out);
+}
+
+export function setCustomSessionTitle(
+	titles: Map<string, string>,
+	sessionResourceKey: string,
+	nextTitle: string,
+	maxEntries = MAX_CUSTOM_SESSION_TITLES,
+): string | undefined {
+	const trimmed = nextTitle.trim();
+	if (!sessionResourceKey || !trimmed) {
+		return undefined;
+	}
+	titles.delete(sessionResourceKey);
+	titles.set(sessionResourceKey, trimmed);
+	while (titles.size > Math.max(1, maxEntries)) {
+		const oldest = titles.keys().next().value;
+		if (oldest === undefined) {
+			break;
+		}
+		titles.delete(oldest);
+	}
+	return trimmed;
+}
+
+export function applyCustomSessionTitles<T extends { readonly resource: URI; readonly label: string }>(
+	sessions: readonly T[],
+	customTitles: ReadonlyMap<string, string>,
+): T[] {
+	if (customTitles.size === 0 || sessions.length === 0) {
+		return [...sessions];
+	}
+	return sessions.map(item => {
+		const override = customTitles.get(item.resource.toString());
+		return override && override !== item.label ? { ...item, label: override } : item;
+	});
+}
+
+export interface IIdeEngineOrderStorageState {
+	readonly byProject: Map<string, string[]>;
+	readonly legacyDefault: string[];
+}
+
+export function parseEngineOrderStorage(raw: string | undefined, maxFolders = MAX_ENGINE_ORDER_FOLDERS): IIdeEngineOrderStorageState {
+	const byProject = new Map<string, string[]>();
+	let legacyDefault: string[] = [];
+	if (!raw) {
+		return { byProject, legacyDefault };
+	}
+	try {
+		const parsed = JSON.parse(raw);
+		if (Array.isArray(parsed)) {
+			// Legacy global string[] format: keep as fallback default for folders without an explicit saved order yet.
+			legacyDefault = parsed.filter((s): s is string => typeof s === 'string' && s.length > 0);
+			return { byProject, legacyDefault };
+		}
+		if (!parsed || typeof parsed !== 'object') {
+			return { byProject, legacyDefault };
+		}
+		const obj = parsed as Record<string, unknown>;
+		if (Array.isArray(obj.__default)) {
+			legacyDefault = obj.__default.filter((s): s is string => typeof s === 'string' && s.length > 0);
+		}
+		const entries = Object.entries(obj).filter(([key]) => key !== '__default');
+		const bounded = entries.slice(-Math.max(1, maxFolders));
+		for (const [rawKey, value] of bounded) {
+			if (!rawKey || !Array.isArray(value)) {
+				continue;
+			}
+			const normalizedKey = (() => {
+				try {
+					return rawKey.includes('://') ? normalizeIdeProjectKey(URI.parse(rawKey)) : rawKey;
+				} catch {
+					return rawKey;
+				}
+			})();
+			const ids = value.filter((id): id is string => typeof id === 'string' && id.length > 0);
+			if (ids.length > 0) {
+				byProject.set(normalizedKey, ids);
+			}
+		}
+	} catch {
+		// Ignore malformed storage data
+	}
+	return { byProject, legacyDefault };
+}
+
+export function resolveEngineOrderForProject(
+	state: IIdeEngineOrderStorageState,
+	projectKey: string | undefined,
+): readonly string[] {
+	if (projectKey) {
+		const explicit = state.byProject.get(projectKey);
+		if (explicit && explicit.length > 0) {
+			return explicit;
+		}
+	}
+	return state.legacyDefault;
+}
+
+export function updateEngineOrderForProject(
+	state: IIdeEngineOrderStorageState,
+	projectKey: string | undefined,
+	visibleOrder: readonly string[],
+	maxFolders = MAX_ENGINE_ORDER_FOLDERS,
+): string[] {
+	const cleanVisible = visibleOrder.filter(id => typeof id === 'string' && id.length > 0);
+	const prev = resolveEngineOrderForProject(state, projectKey);
+	const visibleSet = new Set(cleanVisible);
+	const merged = [
+		...cleanVisible,
+		...prev.filter(id => !visibleSet.has(id)),
+	];
+	if (projectKey) {
+		state.byProject.delete(projectKey);
+		if (merged.length > 0) {
+			state.byProject.set(projectKey, merged);
+		}
+		const limit = Math.max(1, maxFolders);
+		while (state.byProject.size > limit) {
+			const oldestKey = state.byProject.keys().next().value;
+			if (oldestKey === undefined) {
+				break;
+			}
+			state.byProject.delete(oldestKey);
+		}
+	} else {
+		state.legacyDefault.splice(0, state.legacyDefault.length, ...merged);
+	}
+	return merged;
+}
+
+export function serializeEngineOrderStorage(
+	state: IIdeEngineOrderStorageState,
+	maxFolders = MAX_ENGINE_ORDER_FOLDERS,
+): string {
+	const payload: Record<string, string[]> = {};
+	if (state.legacyDefault.length > 0) {
+		payload.__default = [...state.legacyDefault];
+	}
+	const entries = [...state.byProject.entries()].slice(-Math.max(1, maxFolders));
+	for (const [folderKey, ids] of entries) {
+		if (ids.length > 0) {
+			payload[folderKey] = [...ids];
+		}
+	}
+	return JSON.stringify(payload);
+}
+
+export function applyEnginePillOrder<T extends { readonly id: string }>(
+	engines: readonly T[],
+	savedOrder: readonly string[],
+): T[] {
+	if (engines.length <= 1 || savedOrder.length === 0) {
+		return [...engines];
+	}
+	const byId = new Map<string, T>();
+	for (const engine of engines) {
+		byId.set(engine.id, engine);
+	}
+	const ordered: T[] = [];
+	const seen = new Set<string>();
+	// Backwards compatibility: if caller includes the 'all' pill and a legacy savedOrder
+	// did not record 'all', keep 'all' at index 0 until explicitly reordered.
+	const allItem = byId.get(IDE_ENGINE_FILTER_ALL_ID);
+	if (allItem && !savedOrder.includes(IDE_ENGINE_FILTER_ALL_ID)) {
+		seen.add(IDE_ENGINE_FILTER_ALL_ID);
+		ordered.push(allItem);
+	}
+	for (const id of savedOrder) {
+		if (seen.has(id)) {
+			continue;
+		}
+		const match = byId.get(id);
+		if (match) {
+			seen.add(id);
+			ordered.push(match);
+		}
+	}
+	for (const engine of engines) {
+		if (!seen.has(engine.id)) {
+			seen.add(engine.id);
+			ordered.push(engine);
+		}
+	}
+	return ordered;
+}
+
+export interface IPillDragMetrics {
+	readonly id: string;
+	readonly left: number;
+	readonly width: number;
+	readonly centerX: number;
+}
+
+export interface IPillDragLayoutResult {
+	readonly toIndex: number;
+	readonly shifts: readonly number[];
+	readonly targetOffsetX: number;
+}
+
+/**
+ * Pure layout solver for 120fps pointer-driven horizontal pill reordering.
+ * Computes the live target slot index, each sibling's horizontal parting shift,
+ * and the exact final offset for the dragged pill to settle into its new slot.
+ */
+export function computePillDragLayout(
+	pills: readonly IPillDragMetrics[],
+	fromIndex: number,
+	draggedCenterX: number,
+	gap: number,
+): IPillDragLayoutResult {
+	if (pills.length === 0 || fromIndex < 0 || fromIndex >= pills.length) {
+		return {
+			toIndex: Math.max(0, Math.min(fromIndex, pills.length - 1)),
+			shifts: pills.map(() => 0),
+			targetOffsetX: 0,
+		};
+	}
+
+	const dragged = pills[fromIndex];
+	let toIndex = fromIndex;
+
+	if (draggedCenterX > dragged.centerX) {
+		for (let i = fromIndex + 1; i < pills.length; i++) {
+			const sibling = pills[i];
+			// When dragging a wider pill over a narrower sibling (e.g., wide engine over 'All'),
+			// its clamped right edge reaches sibling.right while centerX < sibling.centerX.
+			const settledCenterX = sibling.left + sibling.width - dragged.width / 2;
+			const thresholdX = dragged.width > sibling.width
+				? Math.min(sibling.centerX, settledCenterX - Math.min(sibling.width * 0.25, 8))
+				: sibling.centerX;
+			if (draggedCenterX > thresholdX) {
+				toIndex = i;
+			} else {
+				break;
+			}
+		}
+	} else if (draggedCenterX < dragged.centerX) {
+		for (let i = fromIndex - 1; i >= 0; i--) {
+			const sibling = pills[i];
+			// When dragging a wider pill over a narrower leftmost sibling (e.g., 'Google Antigravity' over 'All'),
+			// its clamped left edge reaches sibling.left while centerX > sibling.centerX.
+			const settledCenterX = sibling.left + dragged.width / 2;
+			const thresholdX = dragged.width > sibling.width
+				? Math.max(sibling.centerX, settledCenterX + Math.min(sibling.width * 0.25, 8))
+				: sibling.centerX;
+			if (draggedCenterX < thresholdX) {
+				toIndex = i;
+			} else {
+				break;
+			}
+		}
+	}
+
+	const step = dragged.width + gap;
+	const shifts = pills.map((_, i) => {
+		if (i === fromIndex) {
+			return 0;
+		}
+		if (toIndex > fromIndex && i > fromIndex && i <= toIndex) {
+			return -step;
+		}
+		if (toIndex < fromIndex && i >= toIndex && i < fromIndex) {
+			return step;
+		}
+		return 0;
+	});
+
+	let targetOffsetX = 0;
+	if (toIndex > fromIndex) {
+		targetOffsetX = (pills[toIndex].left + pills[toIndex].width - dragged.width) - dragged.left;
+	} else if (toIndex < fromIndex) {
+		targetOffsetX = pills[toIndex].left - dragged.left;
+	}
+
+	return { toIndex, shifts, targetOffsetX };
+}
+
+export function reorderEnginePillIds(
+	currentOrder: readonly string[],
+	draggedId: string,
+	targetId: string,
+	insertAfter: boolean,
+): string[] {
+	if (!draggedId || !targetId || draggedId === targetId) {
+		return [...currentOrder];
+	}
+	if (!currentOrder.includes(draggedId) || !currentOrder.includes(targetId)) {
+		return [...currentOrder];
+	}
+	const withoutDragged = currentOrder.filter(id => id !== draggedId);
+	const targetIndex = withoutDragged.indexOf(targetId);
+	if (targetIndex < 0) {
+		return [...currentOrder];
+	}
+	const insertIndex = insertAfter ? targetIndex + 1 : targetIndex;
+	withoutDragged.splice(insertIndex, 0, draggedId);
+	return withoutDragged;
+}
+
+export function applySessionCardOrder<T extends { readonly id: string }>(
+	sessions: readonly T[],
+	savedOrder: readonly string[],
+): T[] {
+	if (sessions.length <= 1 || savedOrder.length === 0) {
+		return [...sessions];
+	}
+	const byId = new Map<string, T>();
+	for (const session of sessions) {
+		byId.set(session.id, session);
+	}
+	const ordered: T[] = [];
+	const seen = new Set<string>();
+	for (const id of savedOrder) {
+		if (seen.has(id)) {
+			continue;
+		}
+		const match = byId.get(id);
+		if (match) {
+			seen.add(id);
+			ordered.push(match);
+		}
+	}
+	for (const session of sessions) {
+		if (!seen.has(session.id)) {
+			seen.add(session.id);
+			ordered.push(session);
+		}
+	}
+	return ordered;
+}
+
+export function reorderSessionCardIds(
+	currentOrder: readonly string[],
+	draggedId: string,
+	targetId: string,
+	insertAfter: boolean,
+): string[] {
+	if (!draggedId || !targetId || draggedId === targetId) {
+		return [...currentOrder];
+	}
+	if (!currentOrder.includes(draggedId) || !currentOrder.includes(targetId)) {
+		return [...currentOrder];
+	}
+	const withoutDragged = currentOrder.filter(id => id !== draggedId);
+	const targetIndex = withoutDragged.indexOf(targetId);
+	if (targetIndex < 0) {
+		return [...currentOrder];
+	}
+	const insertIndex = insertAfter ? targetIndex + 1 : targetIndex;
+	withoutDragged.splice(insertIndex, 0, draggedId);
+	return withoutDragged;
+}
+
+export interface IVerticalCardDragMetrics {
+	readonly id: string;
+	readonly top: number;
+	readonly height: number;
+	readonly centerY: number;
+	readonly groupKey?: string;
+}
+
+export interface IVerticalCardDragLayoutResult {
+	readonly toIndex: number;
+	readonly shifts: readonly number[];
+	readonly targetOffsetY: number;
+}
+
+/**
+ * Pure layout solver for 120fps pointer-driven vertical session card reordering.
+ * Computes the live target slot index, each sibling's vertical parting shift,
+ * and the exact final offset for the dragged card to settle into its new slot.
+ */
+export function computeVerticalCardDragLayout(
+	cards: readonly IVerticalCardDragMetrics[],
+	fromIndex: number,
+	draggedCenterY: number,
+): IVerticalCardDragLayoutResult {
+	if (cards.length === 0 || fromIndex < 0 || fromIndex >= cards.length) {
+		return {
+			toIndex: Math.max(0, Math.min(fromIndex, cards.length - 1)),
+			shifts: cards.map(() => 0),
+			targetOffsetY: 0,
+		};
+	}
+
+	const dragged = cards[fromIndex];
+	let toIndex = fromIndex;
+
+	if (draggedCenterY > dragged.centerY) {
+		for (let i = fromIndex + 1; i < cards.length; i++) {
+			if (draggedCenterY > cards[i].centerY) {
+				toIndex = i;
+			} else {
+				break;
+			}
+		}
+	} else if (draggedCenterY < dragged.centerY) {
+		for (let i = fromIndex - 1; i >= 0; i--) {
+			if (draggedCenterY < cards[i].centerY) {
+				toIndex = i;
+			} else {
+				break;
+			}
+		}
+	}
+
+	let gap = 0;
+	if (cards.length >= 2) {
+		let minGap = Number.POSITIVE_INFINITY;
+		for (let i = 0; i < cards.length - 1; i++) {
+			const spacing = cards[i + 1].top - (cards[i].top + cards[i].height);
+			if (spacing >= 0 && spacing < minGap) {
+				minGap = spacing;
+			}
+		}
+		if (Number.isFinite(minGap)) {
+			gap = minGap;
+		}
+	}
+
+	const step = dragged.height + gap;
+	const shifts = cards.map((_, i) => {
+		if (i === fromIndex) {
+			return 0;
+		}
+		if (toIndex > fromIndex && i > fromIndex && i <= toIndex) {
+			return -step;
+		}
+		if (toIndex < fromIndex && i >= toIndex && i < fromIndex) {
+			return step;
+		}
+		return 0;
+	});
+
+	let targetOffsetY = 0;
+	if (toIndex > fromIndex) {
+		targetOffsetY = (cards[toIndex].top + cards[toIndex].height - dragged.height) - dragged.top;
+	} else if (toIndex < fromIndex) {
+		targetOffsetY = cards[toIndex].top - dragged.top;
+	}
+
+	return { toIndex, shifts, targetOffsetY };
+}
+
+type IdeSessionListRow =
+	| { readonly kind: 'group'; readonly key: string; readonly label: string; readonly count: number }
+	| { readonly kind: 'session'; readonly session: IIdeNativeSessionItem; readonly pinned: boolean; readonly groupKey: string };
+
+function classifyTimeBucket(updated: number, now: number): { readonly key: string; readonly label: string; readonly order: number } {
+	if (!updated || !Number.isFinite(updated)) {
+		return { key: 'older', label: localize('ideGroupOlder', "Earlier"), order: 3 };
+	}
+	const diffMs = Math.max(0, now - updated);
+	const dayMs = 24 * 60 * 60 * 1000;
+	if (diffMs < dayMs) {
+		return { key: 'today', label: localize('ideGroupToday', "Today"), order: 1 };
+	}
+	if (diffMs < 7 * dayMs) {
+		return { key: 'week', label: localize('ideGroupWeek', "This Week"), order: 2 };
+	}
+	return { key: 'older', label: localize('ideGroupOlder', "Earlier"), order: 3 };
+}
+
+export function buildGroupedIdeSessionRows(
+	sessions: readonly IIdeNativeSessionItem[],
+	pinnedResources: ReadonlySet<string>,
+	now = Date.now(),
+	savedOrder: readonly string[] = [],
+): IdeSessionListRow[] {
+	const pinned: IIdeNativeSessionItem[] = [];
+	const buckets = new Map<string, { label: string; order: number; items: IIdeNativeSessionItem[] }>();
+	for (const s of sessions) {
+		if (pinnedResources.has(s.resource.toString())) {
+			pinned.push(s);
+			continue;
+		}
+		const bucket = classifyTimeBucket(s.updated, now);
+		let entry = buckets.get(bucket.key);
+		if (!entry) {
+			entry = { label: bucket.label, order: bucket.order, items: [] };
+			buckets.set(bucket.key, entry);
+		}
+		entry.items.push(s);
+	}
+	const orderGroup = (items: readonly IIdeNativeSessionItem[]): IIdeNativeSessionItem[] => {
+		if (savedOrder.length === 0 || items.length <= 1) {
+			return [...items];
+		}
+		return applySessionCardOrder(
+			items.map(item => ({ id: item.resource.toString(), item })),
+			savedOrder,
+		).map(entry => entry.item);
+	};
+	const rows: IdeSessionListRow[] = [];
+	if (pinned.length > 0) {
+		const orderedPinned = orderGroup(pinned);
+		rows.push({ kind: 'group', key: 'pinned', label: localize('ideGroupPinned', "Pinned"), count: orderedPinned.length });
+		for (const s of orderedPinned) {
+			rows.push({ kind: 'session', session: s, pinned: true, groupKey: 'pinned' });
+		}
+	}
+	for (const [key, bucket] of [...buckets.entries()].sort((a, b) => a[1].order - b[1].order)) {
+		const orderedItems = orderGroup(bucket.items);
+		rows.push({ kind: 'group', key, label: bucket.label, count: orderedItems.length });
+		for (const s of orderedItems) {
+			rows.push({ kind: 'session', session: s, pinned: false, groupKey: key });
+		}
+	}
+	return rows;
+}
 
 export const IDE_PANEL_LESS_AGENT_LAUNCH_COMMANDS = new Map<string, string>([
 	['sst-dev.opencode', 'opencode.openNewTerminal'],
@@ -93,6 +663,39 @@ interface IPersistedIdeSessionEntry {
 	readonly label: string;
 	readonly updated: number;
 	readonly remoteHost?: string;
+}
+
+interface IPersistedIdeEngineEntry {
+	readonly id: string;
+	readonly name: string;
+	readonly description: string;
+	readonly remoteHost?: string;
+	readonly remoteOs?: string;
+}
+
+interface IPersistedIdeProjectSwrEntry {
+	readonly engines: readonly IPersistedIdeEngineEntry[];
+	readonly sessions: readonly IPersistedIdeSessionEntry[];
+	readonly updatedAt: number;
+}
+
+interface IIdeProjectSwrEntry {
+	readonly engines: readonly IAdeEngine[];
+	readonly sessions: readonly IIdeNativeSessionItem[];
+	readonly updatedAt: number;
+}
+
+export function computeIdeSessionRowsSignature(rows: readonly IdeSessionListRow[]): string {
+	let sig = String(rows.length);
+	for (const row of rows) {
+		if (row.kind === 'group') {
+			sig += `|g:${row.key}:${row.count}`;
+		} else {
+			const s = row.session;
+			sig += `|s:${s.resource.toString()}:${s.label}:${s.updated}:${row.pinned ? 1 : 0}:${row.groupKey}:${s.remoteHost ?? ''}`;
+		}
+	}
+	return sig;
 }
 
 export interface IIdeInstalledAgentExtensionPick extends IQuickPickItem {
@@ -199,6 +802,11 @@ export class IdeSessionsViewPane extends ViewPane {
 	private agentExtBtnEl: HTMLButtonElement | undefined;
 	private engineFilterEl: HTMLElement | undefined;
 	private listBodyEl: HTMLElement | undefined;
+	private listEmptyEl: HTMLElement | undefined;
+	private listHostEl: HTMLElement | undefined;
+	private sessionList: WorkbenchList<IdeSessionListRow> | undefined;
+	private readonly searchDebouncer = this._register(new Delayer<void>(80));
+	private pinnedSessionResources = new Set<string>();
 
 	private chatShellEl: HTMLElement | undefined;
 	private chatHeaderEl: HTMLElement | undefined;
@@ -208,6 +816,8 @@ export class IdeSessionsViewPane extends ViewPane {
 	private readonly activeLoadCts = this._register(new MutableDisposable<CancellationTokenSource>());
 	private readonly scanCts = this._register(new MutableDisposable<CancellationTokenSource>());
 	private readonly filterDisposables = this._register(new DisposableStore());
+	private readonly dragSessionDisposables = this._register(new MutableDisposable<DisposableStore>());
+	private readonly sessionDragDisposables = this._register(new MutableDisposable<DisposableStore>());
 	private readonly listDisposables = this._register(new DisposableStore());
 	private readonly headerDisposables = this._register(new DisposableStore());
 	private readonly chatHeaderDisposables = this._register(new DisposableStore());
@@ -223,9 +833,24 @@ export class IdeSessionsViewPane extends ViewPane {
 
 	private cloudHostsByAlias = new Map<string, IAdeCloudHost>();
 	private addedSessionsByProject = new Map<string, IIdeNativeSessionItem[]>();
+	private projectSwrCache = new Map<string, IIdeProjectSwrEntry>();
+	private cachedEnginesByCloudAuthority = new Map<string, readonly IAdeEngine[]>();
+	private inFlightRefresh: { readonly gen: number; readonly projectKey: string; readonly forceRefresh: boolean; readonly promise: Promise<void> } | undefined;
+	private lastRenderedListSignature: string | undefined;
+	private lastRenderedFilterSignature: string | undefined;
+	private lastRenderedFilterFolderKey: string | undefined;
+	private readonly prefetchedSessionAt = new Map<string, number>();
+	private readonly hoverPrefetchDelayer = this._register(new Delayer<void>(120));
 	private activeProjectOverride: URI | undefined;
 	private lastScannedProjectKey: string | undefined;
 	private discoveredEngines: readonly IAdeEngine[] = [];
+	private customEngineOrderState: IIdeEngineOrderStorageState = { byProject: new Map(), legacyDefault: [] };
+	private customSessionOrderByFolder = new Map<string, string[]>();
+	private customSessionTitles = new Map<string, string>();
+	private renamingSessionKey: string | undefined;
+	private lastDragEndAt = 0;
+	private lastSessionDragEndAt = 0;
+	private currentListRows: readonly IdeSessionListRow[] = [];
 	private allSessions: readonly IIdeNativeSessionItem[] = [];
 	private activeEngineFilter = 'all';
 	private searchQuery = '';
@@ -275,6 +900,11 @@ export class IdeSessionsViewPane extends ViewPane {
 		this.viewsService = tryGet(IViewsService);
 
 		this.loadAddedSessionsFromStorage();
+		this.loadPinnedSessionsFromStorage();
+		this.loadEngineOrderFromStorage();
+		this.loadSessionOrderFromStorage();
+		this.loadCustomSessionTitlesFromStorage();
+		this.loadProjectSwrCacheFromStorage();
 
 		if (this.cloudHostService) {
 			const loadHosts = () => {
@@ -309,6 +939,7 @@ export class IdeSessionsViewPane extends ViewPane {
 			if (!this.activeSession) {
 				this.activeProjectOverride = undefined;
 				this.activeEngineFilter = 'all';
+				this.renamingSessionKey = undefined;
 				void this.refreshSessions(false);
 			} else if (active) {
 				this.renderProjectBanner();
@@ -327,6 +958,17 @@ export class IdeSessionsViewPane extends ViewPane {
 			this.chatWidget?.setVisible(visible && Boolean(this.activeSession));
 			if (visible && !this.activeSession && this.allSessions.length === 0 && !this.isLoadingList) {
 				void this.refreshSessions(false);
+			}
+		}));
+
+		this._register(this.themeService.onDidColorThemeChange(() => {
+			this.lastRenderedFilterSignature = undefined;
+			this.lastRenderedListSignature = undefined;
+			this.renderProjectBanner();
+			this.renderEngineFilters();
+			this.renderSessionList();
+			if (this.activeSession) {
+				this.renderActiveChatHeader();
 			}
 		}));
 	}
@@ -396,6 +1038,351 @@ export class IdeSessionsViewPane extends ViewPane {
 		this.storageService.store(IDE_ADDED_SESSIONS_STORAGE_KEY, JSON.stringify(payload), StorageScope.WORKSPACE, StorageTarget.USER);
 	}
 
+	private loadPinnedSessionsFromStorage(): void {
+		const raw = this.storageService?.get(IDE_PINNED_SESSIONS_STORAGE_KEY, StorageScope.WORKSPACE);
+		if (!raw) {
+			return;
+		}
+		try {
+			const parsed = JSON.parse(raw);
+			if (Array.isArray(parsed)) {
+				this.pinnedSessionResources = new Set(parsed.filter((s): s is string => typeof s === 'string'));
+			}
+		} catch {
+			// Ignore malformed storage data
+		}
+	}
+
+	private loadEngineOrderFromStorage(): void {
+		const raw = this.storageService?.get(IDE_ENGINE_ORDER_STORAGE_KEY, StorageScope.PROFILE);
+		this.customEngineOrderState = parseEngineOrderStorage(raw, MAX_ENGINE_ORDER_FOLDERS);
+	}
+
+	private saveEngineOrderToStorage(): void {
+		this.storageService?.store(
+			IDE_ENGINE_ORDER_STORAGE_KEY,
+			serializeEngineOrderStorage(this.customEngineOrderState, MAX_ENGINE_ORDER_FOLDERS),
+			StorageScope.PROFILE,
+			StorageTarget.USER,
+		);
+	}
+
+	private loadSessionOrderFromStorage(): void {
+		const raw = this.storageService?.get(IDE_SESSION_ORDER_STORAGE_KEY, StorageScope.PROFILE);
+		if (!raw) {
+			return;
+		}
+		try {
+			const parsed = JSON.parse(raw);
+			if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+				return;
+			}
+			const entries = Object.entries(parsed as Record<string, unknown>);
+			const bounded = entries.slice(-MAX_SESSION_ORDER_FOLDERS);
+			this.customSessionOrderByFolder.clear();
+			for (const [folderKey, value] of bounded) {
+				if (typeof folderKey !== 'string' || !folderKey || !Array.isArray(value)) {
+					continue;
+				}
+				const ids = value
+					.filter((id): id is string => typeof id === 'string' && id.length > 0)
+					.slice(0, MAX_SESSION_ORDER_IDS_PER_FOLDER);
+				if (ids.length > 0) {
+					this.customSessionOrderByFolder.set(folderKey, ids);
+				}
+			}
+		} catch {
+			// Ignore malformed storage data
+		}
+	}
+
+	private saveSessionOrderToStorage(): void {
+		if (!this.storageService) {
+			return;
+		}
+		while (this.customSessionOrderByFolder.size > MAX_SESSION_ORDER_FOLDERS) {
+			const oldestKey = this.customSessionOrderByFolder.keys().next().value;
+			if (oldestKey === undefined) {
+				break;
+			}
+			this.customSessionOrderByFolder.delete(oldestKey);
+		}
+		const payload: Record<string, string[]> = {};
+		for (const [folderKey, ids] of this.customSessionOrderByFolder.entries()) {
+			if (ids.length > 0) {
+				payload[folderKey] = ids.slice(0, MAX_SESSION_ORDER_IDS_PER_FOLDER);
+			}
+		}
+		this.storageService.store(
+			IDE_SESSION_ORDER_STORAGE_KEY,
+			JSON.stringify(payload),
+			StorageScope.PROFILE,
+			StorageTarget.USER,
+		);
+	}
+
+	private loadCustomSessionTitlesFromStorage(): void {
+		const raw = this.storageService?.get(IDE_CUSTOM_SESSION_TITLES_STORAGE_KEY, StorageScope.PROFILE);
+		this.customSessionTitles = parseCustomSessionTitles(raw, MAX_CUSTOM_SESSION_TITLES);
+	}
+
+	private saveCustomSessionTitlesToStorage(): void {
+		this.storageService?.store(
+			IDE_CUSTOM_SESSION_TITLES_STORAGE_KEY,
+			serializeCustomSessionTitles(this.customSessionTitles, MAX_CUSTOM_SESSION_TITLES),
+			StorageScope.PROFILE,
+			StorageTarget.USER,
+		);
+	}
+
+	private startInlineSessionRename(session: IIdeNativeSessionItem): void {
+		const sessionKey = session.resource.toString();
+		if (this.renamingSessionKey === sessionKey) {
+			return;
+		}
+		this.renamingSessionKey = sessionKey;
+		this.lastRenderedListSignature = undefined;
+		this.renderSessionList(this.sessionList?.scrollTop);
+	}
+
+	private cancelInlineSessionRename(): void {
+		if (!this.renamingSessionKey) {
+			return;
+		}
+		this.renamingSessionKey = undefined;
+		this.lastRenderedListSignature = undefined;
+		this.renderSessionList(this.sessionList?.scrollTop);
+	}
+
+	private commitInlineSessionRename(session: IIdeNativeSessionItem, rawNextTitle: string): void {
+		const sessionKey = session.resource.toString();
+		const trimmed = rawNextTitle.trim();
+		this.renamingSessionKey = undefined;
+		if (!trimmed || trimmed === session.label) {
+			this.lastRenderedListSignature = undefined;
+			this.renderSessionList(this.sessionList?.scrollTop);
+			return;
+		}
+		const saved = setCustomSessionTitle(this.customSessionTitles, sessionKey, trimmed, MAX_CUSTOM_SESSION_TITLES);
+		if (saved) {
+			this.saveCustomSessionTitlesToStorage();
+			this.allSessions = applyCustomSessionTitles(this.allSessions, this.customSessionTitles);
+			for (const [projectKey, list] of this.addedSessionsByProject.entries()) {
+				const updated = applyCustomSessionTitles(list, this.customSessionTitles);
+				if (updated.some((item, idx) => item !== list[idx])) {
+					this.addedSessionsByProject.set(projectKey, updated);
+				}
+			}
+			let swrUpdated = false;
+			for (const [projectKey, cached] of this.projectSwrCache.entries()) {
+				const updated = applyCustomSessionTitles(cached.sessions, this.customSessionTitles);
+				if (updated.some((item, idx) => item !== cached.sessions[idx])) {
+					this.projectSwrCache.set(projectKey, { ...cached, sessions: updated });
+					swrUpdated = true;
+				}
+			}
+			if (swrUpdated) {
+				this.saveProjectSwrCacheToStorage();
+			}
+			if (this.activeSession?.resource.toString() === sessionKey) {
+				this.activeSession = { ...this.activeSession, label: saved };
+				this.renderActiveChatHeader();
+			}
+			if (this.sessionsService?.rename) {
+				void this.sessionsService.rename({
+					engineId: session.engineId,
+					resource: session.resource,
+				}, saved).catch(() => undefined);
+			}
+		}
+		this.lastRenderedListSignature = undefined;
+		this.renderSessionList(this.sessionList?.scrollTop);
+	}
+
+	private loadProjectSwrCacheFromStorage(): void {
+		const raw = this.storageService?.get(IDE_SESSIONS_SWR_CACHE_STORAGE_KEY, StorageScope.WORKSPACE);
+		if (!raw) {
+			return;
+		}
+		try {
+			const parsed = JSON.parse(raw);
+			if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+				return;
+			}
+			const entries = Object.entries(parsed as Record<string, IPersistedIdeProjectSwrEntry>).slice(-MAX_SWR_CACHED_PROJECTS);
+			this.projectSwrCache.clear();
+			for (const [rawKey, entry] of entries) {
+				if (!rawKey || !entry || typeof entry !== 'object') {
+					continue;
+				}
+				const normalizedKey = (() => {
+					try {
+						return normalizeIdeProjectKey(URI.parse(rawKey));
+					} catch {
+						return rawKey;
+					}
+				})();
+				const engines: IAdeEngine[] = Array.isArray(entry.engines)
+					? entry.engines
+						.filter((e): e is IPersistedIdeEngineEntry => Boolean(e && typeof e.id === 'string' && e.id.length > 0))
+						.map(e => ({
+							id: e.id,
+							name: e.name || e.id,
+							description: e.description || '',
+							icon: this.sessionsService?.getIcon(e.id),
+							...(e.remoteHost ? { remoteHost: e.remoteHost } : {}),
+							...(e.remoteOs ? { remoteOs: e.remoteOs } : {}),
+						}))
+					: [];
+				const sessions: IIdeNativeSessionItem[] = Array.isArray(entry.sessions)
+					? entry.sessions
+						.slice(0, MAX_SWR_CACHED_SESSIONS_PER_PROJECT)
+						.filter((s): s is IPersistedIdeSessionEntry => Boolean(s && typeof s.resource === 'string' && typeof s.engineId === 'string'))
+						.map(s => ({
+							engineId: s.engineId,
+							engineName: s.engineName || s.engineId,
+							resource: URI.parse(s.resource),
+							projectUri: URI.parse(s.projectUri || normalizedKey),
+							label: s.label || s.engineId,
+							updated: typeof s.updated === 'number' ? s.updated : 0,
+							...(s.remoteHost ? { remoteHost: s.remoteHost } : {}),
+						}))
+					: [];
+				const updatedAt = typeof entry.updatedAt === 'number' ? entry.updatedAt : 0;
+				this.projectSwrCache.set(normalizedKey, { engines, sessions, updatedAt });
+				if (engines.length > 0) {
+					try {
+						const uri = URI.parse(normalizedKey);
+						if (isCloudProjectUri(uri)) {
+							this.cachedEnginesByCloudAuthority.set(uri.authority.toLowerCase(), engines);
+						}
+					} catch {
+						// ignore
+					}
+				}
+			}
+		} catch {
+			// Ignore malformed SWR cache data
+		}
+	}
+
+	private saveProjectSwrCacheToStorage(): void {
+		if (!this.storageService) {
+			return;
+		}
+		while (this.projectSwrCache.size > MAX_SWR_CACHED_PROJECTS) {
+			const oldestKey = this.projectSwrCache.keys().next().value;
+			if (oldestKey === undefined) {
+				break;
+			}
+			this.projectSwrCache.delete(oldestKey);
+		}
+		const payload: Record<string, IPersistedIdeProjectSwrEntry> = {};
+		for (const [projectKey, entry] of this.projectSwrCache.entries()) {
+			payload[projectKey] = {
+				engines: entry.engines.map(e => ({
+					id: e.id,
+					name: e.name,
+					description: e.description,
+					...(e.remoteHost ? { remoteHost: e.remoteHost } : {}),
+					...(e.remoteOs ? { remoteOs: e.remoteOs } : {}),
+				})),
+				sessions: entry.sessions.slice(0, MAX_SWR_CACHED_SESSIONS_PER_PROJECT).map(s => ({
+					engineId: s.engineId,
+					engineName: s.engineName,
+					resource: s.resource.toString(),
+					projectUri: s.projectUri.toString(),
+					label: s.label,
+					updated: s.updated,
+					...(s.remoteHost ? { remoteHost: s.remoteHost } : {}),
+				})),
+				updatedAt: entry.updatedAt,
+			};
+		}
+		this.storageService.store(
+			IDE_SESSIONS_SWR_CACHE_STORAGE_KEY,
+			JSON.stringify(payload),
+			StorageScope.WORKSPACE,
+			StorageTarget.MACHINE,
+		);
+	}
+
+	private updateProjectSwrCache(
+		projectKey: string,
+		projectUri: URI,
+		engines: readonly IAdeEngine[],
+		sessions: readonly IIdeNativeSessionItem[],
+	): void {
+		this.projectSwrCache.delete(projectKey);
+		this.projectSwrCache.set(projectKey, {
+			engines: [...engines],
+			sessions: sessions.slice(0, MAX_SWR_CACHED_SESSIONS_PER_PROJECT),
+			updatedAt: Date.now(),
+		});
+		if (isCloudProjectUri(projectUri) && engines.length > 0) {
+			this.cachedEnginesByCloudAuthority.set(projectUri.authority.toLowerCase(), [...engines]);
+		}
+		this.saveProjectSwrCacheToStorage();
+	}
+
+	private scheduleHoverPrefetch(session: IIdeNativeSessionItem): void {
+		if (!session.remoteHost || !this.sessionsService?.prefetch) {
+			return;
+		}
+		const key = session.resource.toString();
+		const now = Date.now();
+		const lastAt = this.prefetchedSessionAt.get(key) ?? 0;
+		if (now - lastAt < HOVER_PREFETCH_COOLDOWN_MS) {
+			return;
+		}
+		void this.hoverPrefetchDelayer.trigger(() => {
+			if (this.prefetchedSessionAt.size > 100) {
+				this.prefetchedSessionAt.clear();
+			}
+			this.prefetchedSessionAt.set(key, Date.now());
+			void this.sessionsService?.prefetch?.(session).catch(() => undefined);
+		});
+	}
+
+	private getActiveFolderOrderKey(): string | undefined {
+		const project = this.resolveActiveProject();
+		return project ? normalizeIdeProjectKey(project.uri) : undefined;
+	}
+
+	private getSavedEngineOrderForActiveFolder(): readonly string[] {
+		return resolveEngineOrderForProject(this.customEngineOrderState, this.getActiveFolderOrderKey());
+	}
+
+	private saveEngineOrderForActiveFolder(visibleOrder: readonly string[]): void {
+		updateEngineOrderForProject(this.customEngineOrderState, this.getActiveFolderOrderKey(), visibleOrder, MAX_ENGINE_ORDER_FOLDERS);
+		this.saveEngineOrderToStorage();
+	}
+
+	private getSavedSessionOrderForActiveFolder(): readonly string[] {
+		const folderKey = this.getActiveFolderOrderKey();
+		return folderKey ? (this.customSessionOrderByFolder.get(folderKey) ?? []) : [];
+	}
+
+	private persistPinnedSessionsToStorage(): void {
+		this.storageService?.store(
+			IDE_PINNED_SESSIONS_STORAGE_KEY,
+			JSON.stringify([...this.pinnedSessionResources]),
+			StorageScope.WORKSPACE,
+			StorageTarget.USER,
+		);
+	}
+
+	private togglePinSession(session: IIdeNativeSessionItem): void {
+		const key = session.resource.toString();
+		if (this.pinnedSessionResources.has(key)) {
+			this.pinnedSessionResources.delete(key);
+		} else {
+			this.pinnedSessionResources.add(key);
+		}
+		this.persistPinnedSessionsToStorage();
+		this.renderSessionList();
+	}
+
 	private getAddedSessionsForProject(projectUri: URI | undefined): readonly IIdeNativeSessionItem[] {
 		if (!projectUri) {
 			return [];
@@ -459,11 +1446,9 @@ export class IdeSessionsViewPane extends ViewPane {
 	private getMergedSessionsForActiveProject(): readonly IIdeNativeSessionItem[] {
 		const project = this.resolveActiveProject();
 		const added = this.getAddedSessionsForProject(project?.uri);
-		if (added.length === 0) {
-			return this.allSessions;
-		}
-		// Put live discovered sessions first so updated titles/timestamps win over cached storage entries.
-		return [...this.allSessions, ...added];
+		const merged = added.length === 0 ? this.allSessions : [...this.allSessions, ...added];
+		// Put live discovered sessions first so updated timestamps win, then apply persisted user custom titles.
+		return applyCustomSessionTitles(merged, this.customSessionTitles);
 	}
 
 	protected override renderBody(container: HTMLElement): void {
@@ -485,7 +1470,7 @@ export class IdeSessionsViewPane extends ViewPane {
 		})) as HTMLInputElement;
 		this._register(addDisposableListener(this.searchInputEl, EventType.INPUT, () => {
 			this.searchQuery = this.searchInputEl?.value ?? '';
-			this.renderSessionList();
+			void this.searchDebouncer.trigger(() => this.renderSessionList());
 		}));
 
 		this.agentExtBtnEl = append(toolbar, $('button.aexus-ide-tool-btn.icon-only', {
@@ -494,7 +1479,8 @@ export class IdeSessionsViewPane extends ViewPane {
 			'aria-label': localize('ideOpenAgentExtensionsAria', "Open Installed Agent Extension Panel"),
 			'data-ide-agent-extensions': 'true',
 		})) as HTMLButtonElement;
-		append(this.agentExtBtnEl, $('span.codicon.codicon-robot', { 'aria-hidden': 'true' }));
+		const agentExtIco = append(this.agentExtBtnEl, $('span', { 'aria-hidden': 'true' }));
+		agentExtIco.className = ThemeIcon.asClassName(IDE_AGENT_ENGINE_ICON);
 		this._register(addDisposableListener(this.agentExtBtnEl, EventType.CLICK, () => {
 			void this.openInstalledAgentExtension();
 		}));
@@ -536,10 +1522,21 @@ export class IdeSessionsViewPane extends ViewPane {
 		}));
 
 		this.engineFilterEl = append(this.listShellEl, $('.aexus-ide-engine-filters'));
+		this._register(addDisposableListener(this.engineFilterEl, 'wheel', (e: WheelEvent) => {
+			if (!this.engineFilterEl) {
+				return;
+			}
+			if (this.engineFilterEl.scrollWidth > this.engineFilterEl.clientWidth && Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+				e.preventDefault();
+				this.engineFilterEl.scrollLeft += e.deltaY;
+			}
+		}, { passive: false }));
 		this.listBodyEl = append(this.listShellEl, $('.aexus-ide-sessions-scroll', {
-			role: 'list',
 			'data-ide-sessions-list': 'true',
 		}));
+		this.listEmptyEl = append(this.listBodyEl, $('.aexus-ide-sessions-empty-host'));
+		this.listHostEl = append(this.listBodyEl, $('.aexus-ide-sessions-vlist-host'));
+		this.createVirtualizedSessionList(this.listHostEl);
 
 		// 2. Embedded Pure-Native Chat Mode (inside the right sidebar)
 		this.chatShellEl = append(this.rootEl, $('.aexus-ide-chat-shell'));
@@ -557,10 +1554,594 @@ export class IdeSessionsViewPane extends ViewPane {
 		super.layoutBody(height, width);
 		this.lastHeight = height;
 		this.lastWidth = width;
+		if (this.sessionList && this.listHostEl && !this.listHostEl.hidden) {
+			const listHeight = this.listBodyEl?.clientHeight || Math.max(120, height - 150);
+			this.sessionList.layout(listHeight, width);
+		}
 		if (this.chatWidget && this.chatShellEl && !this.chatShellEl.hidden) {
 			const headerH = this.chatHeaderEl?.offsetHeight || 38;
 			this.chatWidget.layout(Math.max(80, height - headerH), Math.max(120, width));
 		}
+	}
+
+	private createVirtualizedSessionList(host: HTMLElement): void {
+		const delegate: IListVirtualDelegate<IdeSessionListRow> = {
+			getHeight: element => element.kind === 'group' ? 24 : 46,
+			getTemplateId: element => element.kind === 'group' ? 'group' : 'session',
+		};
+
+		const groupRenderer: IListRenderer<Extract<IdeSessionListRow, { kind: 'group' }>, { labelEl: HTMLElement; countEl: HTMLElement }> = {
+			templateId: 'group',
+			renderTemplate: container => {
+				const row = append(container, $('.aexus-ide-session-group-header'));
+				const labelEl = append(row, $('span.aexus-ide-session-group-label'));
+				const countEl = append(row, $('span.aexus-ide-session-group-count'));
+				return { labelEl, countEl };
+			},
+			renderElement: (element, _index, templateData) => {
+				templateData.labelEl.textContent = element.label;
+				templateData.countEl.textContent = String(element.count);
+			},
+			disposeTemplate: () => { /* DOM owned by list */ },
+		};
+
+		interface ISessionRowTemplate {
+			readonly row: HTMLElement;
+			readonly iconEl: HTMLElement;
+			readonly titleEl: HTMLElement;
+			readonly subRow: HTMLElement;
+			readonly renameBtn: HTMLButtonElement;
+			readonly pinBtn: HTMLButtonElement;
+			readonly popoutBtn: HTMLButtonElement;
+			readonly rowDisposables: DisposableStore;
+		}
+
+		const sessionRenderer: IListRenderer<Extract<IdeSessionListRow, { kind: 'session' }>, ISessionRowTemplate> = {
+			templateId: 'session',
+			renderTemplate: container => {
+				const row = append(container, $('.aexus-ide-session-row.aexus-ide-session-card'));
+				const iconEl = append(row, $('span.aexus-ide-engine-glyph.is-row', { 'aria-hidden': 'true' }));
+				const content = append(row, $('.aexus-ide-session-content'));
+				const titleEl = append(content, $('.aexus-ide-session-title'));
+				const subRow = append(content, $('.aexus-ide-session-sub'));
+				const actionsEl = append(row, $('.aexus-ide-session-actions'));
+				const renameBtn = append(actionsEl, $('button.aexus-ide-row-rename', {
+					type: 'button',
+					title: localize('ideRenameSessionTip', "Rename Session"),
+					'aria-label': localize('ideRenameSessionAria', "Rename Session"),
+				})) as HTMLButtonElement;
+				append(renameBtn, $('span.codicon.codicon-edit', { 'aria-hidden': 'true' }));
+				const pinBtn = append(actionsEl, $('button.aexus-ide-row-pin', {
+					type: 'button',
+					title: localize('idePinSession', "Pin / Unpin Session"),
+				})) as HTMLButtonElement;
+				append(pinBtn, $('span.codicon.codicon-pin', { 'aria-hidden': 'true' }));
+				const popoutBtn = append(actionsEl, $('button.aexus-ide-row-popout', {
+					type: 'button',
+					title: localize('ideOpenSessionInEditorTab', "Open in Editor Tab (Pure Native)"),
+				})) as HTMLButtonElement;
+				append(popoutBtn, $('span.codicon.codicon-go-to-file', { 'aria-hidden': 'true' }));
+				return { row, iconEl, titleEl, subRow, renameBtn, pinBtn, popoutBtn, rowDisposables: new DisposableStore() };
+			},
+			renderElement: (element, _index, t) => {
+				t.rowDisposables.clear();
+				const { session, pinned, groupKey } = element;
+				const sessionKey = session.resource.toString();
+				const isRenaming = this.renamingSessionKey === sessionKey;
+				t.row.dataset.ideSessionResource = sessionKey;
+				t.row.dataset.ideSessionEngine = session.engineId;
+				t.row.dataset.ideSessionGroup = groupKey;
+				t.row.classList.toggle('is-pinned', pinned);
+				t.row.classList.toggle('is-renaming', isRenaming);
+				t.row.title = `${session.label}\n${session.engineName}${session.remoteHost ? ` · ${session.remoteHost}` : ''}`;
+				applyEngineGlyph(t.iconEl, this.sessionsService?.getIcon(session.engineId));
+				clearNode(t.titleEl);
+				if (isRenaming) {
+					const input = append(t.titleEl, $('input.aexus-ide-session-title-input', {
+						type: 'text',
+						'aria-label': localize('ideRenameSessionInputAria', "Session title"),
+						'data-ide-session-rename-input': sessionKey,
+					})) as HTMLInputElement;
+					input.value = session.label;
+					let finalized = false;
+					const stopBubble = (e: { stopPropagation(): void }) => e.stopPropagation();
+					t.rowDisposables.add(addDisposableListener(input, 'pointerdown', stopBubble));
+					t.rowDisposables.add(addDisposableListener(input, EventType.MOUSE_DOWN, stopBubble));
+					t.rowDisposables.add(addDisposableListener(input, EventType.CLICK, stopBubble));
+					t.rowDisposables.add(addDisposableListener(input, EventType.DBLCLICK, stopBubble));
+					t.rowDisposables.add(addDisposableListener(input, EventType.KEY_DOWN, (e: KeyboardEvent) => {
+						e.stopPropagation();
+						if (e.isComposing || e.keyCode === 229) {
+							return;
+						}
+						if (e.key === 'Enter') {
+							e.preventDefault();
+							if (!finalized) {
+								finalized = true;
+								this.commitInlineSessionRename(session, input.value);
+							}
+						} else if (e.key === 'Escape') {
+							e.preventDefault();
+							if (!finalized) {
+								finalized = true;
+								this.cancelInlineSessionRename();
+							}
+						}
+					}));
+					t.rowDisposables.add(addDisposableListener(input, EventType.BLUR, () => {
+						if (!finalized) {
+							finalized = true;
+							this.commitInlineSessionRename(session, input.value);
+						}
+					}));
+					const focusInput = () => {
+						if (input.isConnected && this.renamingSessionKey === sessionKey) {
+							input.focus({ preventScroll: true });
+							input.select();
+						}
+					};
+					const win = t.row.ownerDocument.defaultView;
+					if (win) {
+						win.requestAnimationFrame(focusInput);
+					} else {
+						focusInput();
+					}
+				} else {
+					t.titleEl.textContent = session.label;
+				}
+				clearNode(t.subRow);
+				append(t.subRow, $('span.aexus-ide-session-engine', {}, session.engineName));
+				const rel = formatRelativeTime(session.updated);
+				if (rel) {
+					append(t.subRow, $('span.aexus-ide-session-sep', { 'aria-hidden': 'true' }, '·'));
+					append(t.subRow, $('span.aexus-ide-session-time', {}, rel));
+				}
+				if (session.remoteHost) {
+					append(t.subRow, $('span.aexus-ide-session-host-tag', {}, session.remoteHost));
+				}
+				t.renameBtn.dataset.ideSessionRename = sessionKey;
+				t.pinBtn.classList.toggle('active', pinned);
+				t.popoutBtn.dataset.ideSessionPopout = sessionKey;
+				t.rowDisposables.add(addDisposableListener(t.renameBtn, 'pointerdown', (e: PointerEvent) => {
+					e.stopPropagation();
+				}));
+				t.rowDisposables.add(addDisposableListener(t.renameBtn, EventType.MOUSE_DOWN, (e: MouseEvent) => {
+					e.stopPropagation();
+				}));
+				t.rowDisposables.add(addDisposableListener(t.renameBtn, EventType.CLICK, (e: MouseEvent) => {
+					e.preventDefault();
+					e.stopPropagation();
+					this.startInlineSessionRename(session);
+				}));
+				t.rowDisposables.add(addDisposableListener(t.pinBtn, 'pointerdown', (e: PointerEvent) => {
+					e.stopPropagation();
+				}));
+				t.rowDisposables.add(addDisposableListener(t.pinBtn, EventType.MOUSE_DOWN, (e: MouseEvent) => {
+					e.stopPropagation();
+				}));
+				t.rowDisposables.add(addDisposableListener(t.pinBtn, EventType.CLICK, (e: MouseEvent) => {
+					e.stopPropagation();
+					this.togglePinSession(session);
+				}));
+				t.rowDisposables.add(addDisposableListener(t.popoutBtn, 'pointerdown', (e: PointerEvent) => {
+					e.stopPropagation();
+				}));
+				t.rowDisposables.add(addDisposableListener(t.popoutBtn, EventType.MOUSE_DOWN, (e: MouseEvent) => {
+					e.stopPropagation();
+				}));
+				t.rowDisposables.add(addDisposableListener(t.popoutBtn, EventType.CLICK, (e: MouseEvent) => {
+					e.stopPropagation();
+					void this.openSessionInEditorTab(session);
+				}));
+				t.rowDisposables.add(addDisposableListener(t.row, 'pointerdown', (downEvent: PointerEvent) => {
+					this.handleSessionCardPointerDown(downEvent, t.row, sessionKey);
+				}));
+				if (session.remoteHost) {
+					t.rowDisposables.add(addDisposableListener(t.row, 'pointerenter', () => {
+						this.scheduleHoverPrefetch(session);
+					}));
+				}
+			},
+			disposeTemplate: t => t.rowDisposables.dispose(),
+		};
+
+		this.sessionList = this._register(this.instantiationService.createInstance(
+			WorkbenchList<IdeSessionListRow>,
+			'IdeSessionsList',
+			host,
+			delegate,
+			[groupRenderer, sessionRenderer],
+			{
+				accessibilityProvider: {
+					getWidgetAriaLabel: () => localize('ideSessionsListAria', "IDE Agent Sessions"),
+					getAriaLabel: element => element.kind === 'group' ? element.label : element.session.label,
+				},
+				multipleSelectionSupport: false,
+				setRowLineHeight: false,
+			},
+		));
+
+		this._register(this.sessionList.onDidOpen(e => {
+			if (this.renamingSessionKey || this.sessionDragDisposables.value || Date.now() - this.lastSessionDragEndAt < 260) {
+				return;
+			}
+			const item = e.element;
+			if (item && item.kind === 'session') {
+				void this.openSessionInSidebar(item.session);
+			}
+		}));
+	}
+
+	private handleSessionCardPointerDown(downEvent: PointerEvent, cardEl: HTMLElement, draggedSessionId: string): void {
+		if (downEvent.button !== 0 || this.renamingSessionKey === draggedSessionId || this.sessionDragDisposables.value || !this.sessionList) {
+			return;
+		}
+		const target = downEvent.target;
+		if (target instanceof HTMLElement && target.closest('button, input, textarea, select, [contenteditable="true"], .aexus-ide-session-actions')) {
+			return;
+		}
+		const sessionCount = this.currentListRows.reduce((acc, r) => acc + (r.kind === 'session' ? 1 : 0), 0);
+		if (sessionCount <= 1) {
+			return;
+		}
+
+		const list = this.sessionList;
+		const listViewport = list.getHTMLElement();
+		const doc = cardEl.ownerDocument;
+		const win = doc.defaultView;
+		const pointerId = downEvent.pointerId;
+		const startClientY = downEvent.clientY;
+		let currentClientY = downEvent.clientY;
+		let activated = false;
+		let settling = false;
+		let rafId: number | undefined;
+		let lastFrameTime = 0;
+
+		interface ISessionDragCardSnapshot extends IVerticalCardDragMetrics {
+			readonly rowEl: HTMLElement;
+			readonly cardEl: HTMLElement;
+			readonly groupKey: string;
+		}
+
+		let viewportTop = 0;
+		let viewportBottom = 0;
+		let initialScrollTop = 0;
+		let maxScrollTop = 0;
+		let fromIndex = -1;
+		let minDy = 0;
+		let maxDy = 0;
+		let cards: ISessionDragCardSnapshot[] = [];
+		let appliedShifts: number[] = [];
+		let lastLayout: IVerticalCardDragLayoutResult = { toIndex: 0, shifts: [], targetOffsetY: 0 };
+
+		const sessionDisposables = new DisposableStore();
+		this.sessionDragDisposables.value = sessionDisposables;
+
+		const cancelFrame = () => {
+			if (rafId !== undefined && win) {
+				win.cancelAnimationFrame(rafId);
+				rafId = undefined;
+			}
+		};
+
+		const releaseCapture = () => {
+			try {
+				if (cardEl.hasPointerCapture(pointerId)) {
+					cardEl.releasePointerCapture(pointerId);
+				}
+			} catch {
+				// Ignore if capture was already released
+			}
+		};
+
+		const clearDragVisuals = () => {
+			listViewport.classList.remove('is-session-reordering');
+			for (const item of cards) {
+				item.rowEl.classList.remove('is-session-dragging', 'is-session-settling', 'is-session-drag-sibling');
+				item.cardEl.classList.remove('is-session-dragging', 'is-session-settling');
+				item.rowEl.style.transform = '';
+			}
+		};
+
+		sessionDisposables.add({
+			dispose: () => {
+				cancelFrame();
+				releaseCapture();
+				clearDragVisuals();
+			},
+		});
+
+		const activateDrag = (): boolean => {
+			const viewportRect = listViewport.getBoundingClientRect();
+			viewportTop = viewportRect.top;
+			viewportBottom = viewportRect.bottom;
+			initialScrollTop = list.scrollTop;
+			maxScrollTop = Math.max(0, list.scrollHeight - list.renderHeight);
+
+			const renderedCards = Array.from(listViewport.querySelectorAll<HTMLElement>('.aexus-ide-session-card[data-ide-session-resource]'));
+			const snapshot: ISessionDragCardSnapshot[] = [];
+			for (const el of renderedCards) {
+				const id = el.dataset.ideSessionResource;
+				const rowEl = el.closest<HTMLElement>('.monaco-list-row');
+				if (!id || !rowEl) {
+					continue;
+				}
+				const rect = rowEl.getBoundingClientRect();
+				const top = rect.top - viewportTop + initialScrollTop;
+				snapshot.push({
+					id,
+					rowEl,
+					cardEl: el,
+					groupKey: el.dataset.ideSessionGroup || 'older',
+					top,
+					height: rect.height,
+					centerY: top + rect.height / 2,
+				});
+			}
+			snapshot.sort((a, b) => a.top - b.top);
+			fromIndex = snapshot.findIndex(c => c.id === draggedSessionId);
+			if (fromIndex < 0 || snapshot.length <= 1) {
+				this.sessionDragDisposables.clear();
+				return false;
+			}
+
+			cards = snapshot;
+			const dragged = cards[fromIndex];
+			const first = cards[0];
+			const last = cards[cards.length - 1];
+			minDy = first.top - dragged.top;
+			maxDy = (last.top + last.height - dragged.height) - dragged.top;
+			appliedShifts = cards.map(() => 0);
+			lastLayout = { toIndex: fromIndex, shifts: appliedShifts, targetOffsetY: 0 };
+
+			activated = true;
+			try {
+				cardEl.setPointerCapture(pointerId);
+			} catch {
+				// Ignore synthetic events without an active pointer
+			}
+
+			listViewport.classList.add('is-session-reordering');
+			dragged.rowEl.classList.add('is-session-dragging');
+			dragged.cardEl.classList.add('is-session-dragging');
+			for (let i = 0; i < cards.length; i++) {
+				if (i !== fromIndex) {
+					cards[i].rowEl.classList.add('is-session-drag-sibling');
+				}
+			}
+
+			// Suppress click misfire on release after an activated drag
+			sessionDisposables.add(addDisposableListener(doc, EventType.CLICK, (clickEvent: MouseEvent) => {
+				clickEvent.preventDefault();
+				clickEvent.stopPropagation();
+			}, true));
+
+			return true;
+		};
+
+		const computeCurrentDy = (): number => {
+			const scrollDelta = list.scrollTop - initialScrollTop;
+			const rawDy = (currentClientY - startClientY) + scrollDelta;
+			return Math.max(minDy, Math.min(maxDy, rawDy));
+		};
+
+		const applyDragPositions = () => {
+			const dragged = cards[fromIndex];
+			const dy = computeCurrentDy();
+			dragged.rowEl.style.transform = `translate3d(0, ${dy}px, 0) scale(1.02)`;
+
+			const draggedCenterY = dragged.centerY + dy;
+			const layout = computeVerticalCardDragLayout(cards, fromIndex, draggedCenterY);
+			lastLayout = layout;
+
+			for (let i = 0; i < cards.length; i++) {
+				if (i === fromIndex) {
+					continue;
+				}
+				const shiftY = layout.shifts[i];
+				if (shiftY !== appliedShifts[i]) {
+					appliedShifts[i] = shiftY;
+					cards[i].rowEl.style.transform = shiftY === 0
+						? 'translate3d(0, 0, 0)'
+						: `translate3d(0, ${shiftY}px, 0)`;
+				}
+			}
+		};
+
+		const EDGE_ZONE_PX = 36;
+		const MAX_SCROLL_SPEED_PX_PER_SEC = 420;
+
+		const runFrame = (now: number) => {
+			rafId = undefined;
+			if (!activated || settling) {
+				return;
+			}
+			const dt = lastFrameTime > 0 ? Math.min(32, Math.max(0, now - lastFrameTime)) : 16.67;
+			lastFrameTime = now;
+
+			let autoScrolled = false;
+			if (maxScrollTop > 0) {
+				if (currentClientY < viewportTop + EDGE_ZONE_PX && list.scrollTop > 0) {
+					const ratio = Math.min(1, Math.max(0, (viewportTop + EDGE_ZONE_PX - currentClientY) / EDGE_ZONE_PX));
+					const delta = Math.max(1, ratio * MAX_SCROLL_SPEED_PX_PER_SEC * (dt / 1000));
+					list.scrollTop = Math.max(0, list.scrollTop - delta);
+					autoScrolled = list.scrollTop > 0;
+				} else if (currentClientY > viewportBottom - EDGE_ZONE_PX && list.scrollTop < maxScrollTop) {
+					const ratio = Math.min(1, Math.max(0, (currentClientY - (viewportBottom - EDGE_ZONE_PX)) / EDGE_ZONE_PX));
+					const delta = Math.max(1, ratio * MAX_SCROLL_SPEED_PX_PER_SEC * (dt / 1000));
+					list.scrollTop = Math.min(maxScrollTop, list.scrollTop + delta);
+					autoScrolled = list.scrollTop < maxScrollTop;
+				}
+			}
+
+			applyDragPositions();
+
+			if (autoScrolled && win) {
+				rafId = win.requestAnimationFrame(runFrame);
+			} else {
+				lastFrameTime = 0;
+			}
+		};
+
+		const scheduleFrame = () => {
+			if (rafId !== undefined) {
+				return;
+			}
+			if (win) {
+				rafId = win.requestAnimationFrame(runFrame);
+			} else {
+				applyDragPositions();
+			}
+		};
+
+		const finishDrag = (commit: boolean) => {
+			if (settling) {
+				return;
+			}
+			if (!activated) {
+				this.sessionDragDisposables.clear();
+				return;
+			}
+			settling = true;
+			cancelFrame();
+			releaseCapture();
+			this.lastSessionDragEndAt = Date.now();
+
+			if (commit) {
+				applyDragPositions();
+			}
+
+			const dragged = cards[fromIndex];
+			const finalToIndex = commit ? lastLayout.toIndex : fromIndex;
+			const targetOffsetY = commit ? lastLayout.targetOffsetY : 0;
+			const targetCard = cards[finalToIndex];
+
+			dragged.rowEl.classList.remove('is-session-dragging');
+			dragged.cardEl.classList.remove('is-session-dragging');
+			dragged.rowEl.classList.add('is-session-settling');
+			dragged.cardEl.classList.add('is-session-settling');
+			dragged.rowEl.style.transform = `translate3d(0, ${targetOffsetY}px, 0) scale(1)`;
+
+			if (!commit) {
+				for (let i = 0; i < cards.length; i++) {
+					if (i !== fromIndex) {
+						cards[i].rowEl.style.transform = 'translate3d(0, 0, 0)';
+					}
+				}
+			}
+
+			let completed = false;
+			const completeSettle = () => {
+				if (completed) {
+					return;
+				}
+				completed = true;
+				const preservedScrollTop = list.scrollTop;
+				const shouldCommit = commit && finalToIndex !== fromIndex && Boolean(targetCard);
+				this.sessionDragDisposables.clear();
+				if (shouldCommit && targetCard) {
+					this.commitSessionCardReorder(
+						dragged.id,
+						dragged.groupKey,
+						targetCard.id,
+						targetCard.groupKey,
+						finalToIndex > fromIndex,
+						preservedScrollTop,
+					);
+				}
+			};
+
+			sessionDisposables.add(addDisposableListener(dragged.rowEl, 'transitionend', (te: TransitionEvent) => {
+				if (te.target === dragged.rowEl && te.propertyName === 'transform') {
+					completeSettle();
+				}
+			}));
+
+			const timeoutHandle = (win ?? globalThis).setTimeout(completeSettle, 185);
+			sessionDisposables.add({
+				dispose: () => (win ?? globalThis).clearTimeout(timeoutHandle),
+			});
+		};
+
+		sessionDisposables.add(addDisposableListener(doc, 'pointermove', (moveEvent: PointerEvent) => {
+			if (moveEvent.pointerId !== pointerId || settling) {
+				return;
+			}
+			currentClientY = moveEvent.clientY;
+			if (!activated) {
+				if (Math.abs(currentClientY - startClientY) < 5) {
+					return;
+				}
+				if (!activateDrag()) {
+					return;
+				}
+			}
+			moveEvent.preventDefault();
+			scheduleFrame();
+		}));
+
+		sessionDisposables.add(addDisposableListener(doc, 'pointerup', (upEvent: PointerEvent) => {
+			if (upEvent.pointerId !== pointerId) {
+				return;
+			}
+			currentClientY = upEvent.clientY;
+			finishDrag(true);
+		}));
+
+		sessionDisposables.add(addDisposableListener(doc, 'pointercancel', (cancelEvent: PointerEvent) => {
+			if (cancelEvent.pointerId !== pointerId) {
+				return;
+			}
+			finishDrag(false);
+		}));
+
+		sessionDisposables.add(addDisposableListener(doc, 'keydown', (keyEvent: KeyboardEvent) => {
+			if (keyEvent.key === 'Escape') {
+				keyEvent.preventDefault();
+				finishDrag(false);
+			}
+		}, true));
+	}
+
+	private commitSessionCardReorder(
+		draggedId: string,
+		fromGroup: string,
+		targetId: string,
+		toGroup: string,
+		insertAfter: boolean,
+		preservedScrollTop: number,
+	): void {
+		let pinChanged = false;
+		if (fromGroup !== 'pinned' && toGroup === 'pinned') {
+			this.pinnedSessionResources.add(draggedId);
+			pinChanged = true;
+		} else if (fromGroup === 'pinned' && toGroup !== 'pinned') {
+			this.pinnedSessionResources.delete(draggedId);
+			pinChanged = true;
+		}
+		if (pinChanged) {
+			this.persistPinnedSessionsToStorage();
+		}
+
+		const displayedIds = this.currentListRows
+			.filter((r): r is Extract<IdeSessionListRow, { kind: 'session' }> => r.kind === 'session')
+			.map(r => r.session.resource.toString());
+		const reorderedVisible = reorderSessionCardIds(displayedIds, draggedId, targetId, insertAfter);
+		const folderKey = this.getActiveFolderOrderKey();
+		if (folderKey) {
+			const prevSaved = this.customSessionOrderByFolder.get(folderKey) ?? [];
+			const visibleSet = new Set(reorderedVisible);
+			const mergedOrder = [
+				...reorderedVisible,
+				...prevSaved.filter(id => !visibleSet.has(id)),
+			].slice(0, MAX_SESSION_ORDER_IDS_PER_FOLDER);
+			// Refresh LRU position for this folder key
+			this.customSessionOrderByFolder.delete(folderKey);
+			this.customSessionOrderByFolder.set(folderKey, mergedOrder);
+			this.saveSessionOrderToStorage();
+		}
+
+		this.renderSessionList(preservedScrollTop);
 	}
 
 	private renderProjectBanner(): void {
@@ -635,14 +2216,21 @@ export class IdeSessionsViewPane extends ViewPane {
 	}
 
 	async refreshSessions(forceRefresh = false): Promise<void> {
+		const project = this.resolveActiveProject();
+		const projectKey = project ? normalizeIdeProjectKey(project.uri) : undefined;
+
+		// Singleflight: coalesce concurrent non-forced refreshes for the exact same project.
+		if (!forceRefresh && projectKey && this.inFlightRefresh && this.inFlightRefresh.projectKey === projectKey) {
+			return this.inFlightRefresh.promise;
+		}
+
 		const gen = ++this.scanGeneration;
 		this.scanCts.value?.cancel();
 		const cts = this.scanCts.value = new CancellationTokenSource();
 
-		const project = this.resolveActiveProject();
 		this.renderProjectBanner();
 
-		if (!project || !this.sessionsService) {
+		if (!project || !this.sessionsService || !projectKey) {
 			this.lastScannedProjectKey = undefined;
 			this.discoveredEngines = [];
 			this.allSessions = [];
@@ -653,62 +2241,114 @@ export class IdeSessionsViewPane extends ViewPane {
 			return;
 		}
 
-		this.isLoadingList = true;
-		this.listError = undefined;
-		this.renderSessionList();
+		const isRemote = isCloudProjectUri(project.uri);
+		const swrHit = !forceRefresh ? this.projectSwrCache.get(projectKey) : undefined;
+		const fallbackHostEngines = isRemote ? this.cachedEnginesByCloudAuthority.get(project.uri.authority.toLowerCase()) : undefined;
 
-		try {
-			const probe: IAdeEngineProbeResult = this.sessionsService.probeEnginesForProject
-				? await this.sessionsService.probeEnginesForProject(project.uri, { forceRefresh })
-				: { engines: await this.sessionsService.getEngines(project.uri, { forceRefresh }) };
-
-			if (cts.token.isCancellationRequested || gen !== this.scanGeneration) {
-				return;
+		if (swrHit) {
+			// 0ms instant SWR render: show cached engines + sessions immediately while revalidating silently in the background.
+			this.discoveredEngines = swrHit.engines;
+			this.allSessions = swrHit.sessions;
+			this.listError = undefined;
+			this.isLoadingList = false;
+			this.renderEngineFilters();
+			this.renderSessionList();
+		} else {
+			if (fallbackHostEngines && fallbackHostEngines.length > 0) {
+				this.discoveredEngines = fallbackHostEngines;
 			}
-			if (probe.error) {
-				this.lastScannedProjectKey = undefined;
-				this.discoveredEngines = [];
-				this.allSessions = [];
-				this.listError = probe.error;
-				return;
-			}
-			this.discoveredEngines = probe.engines;
-			const remoteHost = isCloudProjectUri(project.uri) ? (probe.remoteHost || project.uri.authority) : undefined;
-
-			const batches = await Promise.all(
-				probe.engines.map(async engine => {
-					const items = await this.sessionsService!.list(engine.id, project.uri).catch(() => [] as readonly IAdeEngineSession[]);
-					return items.map((s): IIdeNativeSessionItem => ({
-						engineId: engine.id,
-						engineName: engine.name,
-						resource: s.resource,
-						projectUri: s.projectUri,
-						label: s.label,
-						updated: s.updated ?? 0,
-						remoteHost,
-					}));
-				}),
-			);
-
-			if (cts.token.isCancellationRequested || gen !== this.scanGeneration) {
-				return;
-			}
-			this.lastScannedProjectKey = normalizeIdeProjectKey(project.uri);
-			this.allSessions = batches.flat();
-		} catch (err) {
-			if (cts.token.isCancellationRequested || gen !== this.scanGeneration) {
-				return;
-			}
-			this.lastScannedProjectKey = undefined;
-			this.listError = err instanceof Error ? err.message : String(err);
-			this.allSessions = [];
-		} finally {
-			if (gen === this.scanGeneration) {
-				this.isLoadingList = false;
-				this.renderEngineFilters();
-				this.renderSessionList();
-			}
+			this.isLoadingList = true;
+			this.listError = undefined;
+			this.renderEngineFilters();
+			this.renderSessionList();
 		}
+
+		const listForEngine = async (engine: IAdeEngine, remoteHost: string | undefined): Promise<IIdeNativeSessionItem[]> => {
+			const items = await this.sessionsService!.list(engine.id, project.uri).catch(() => [] as readonly IAdeEngineSession[]);
+			return items.map((s): IIdeNativeSessionItem => ({
+				engineId: engine.id,
+				engineName: engine.name,
+				resource: s.resource,
+				projectUri: s.projectUri,
+				label: s.label,
+				updated: s.updated ?? 0,
+				remoteHost,
+			}));
+		};
+
+		const run = (async () => {
+			try {
+				const initialRemoteHost = isRemote ? project.uri.authority : undefined;
+				const speculativeEngines = !forceRefresh
+					? (swrHit?.engines.length ? swrHit.engines : (fallbackHostEngines ?? []))
+					: [];
+
+				const probePromise: Promise<IAdeEngineProbeResult> = this.sessionsService!.probeEnginesForProject
+					? this.sessionsService!.probeEnginesForProject(project.uri, { forceRefresh })
+					: this.sessionsService!.getEngines(project.uri, { forceRefresh }).then(engines => ({ engines }));
+
+				// Parallelize engine probing and session discovery whenever we have cached/host-known engines!
+				const speculativeLists = new Map<string, Promise<IIdeNativeSessionItem[]>>();
+				for (const engine of speculativeEngines) {
+					speculativeLists.set(engine.id, listForEngine(engine, initialRemoteHost));
+				}
+
+				const probe = await probePromise;
+
+				if (cts.token.isCancellationRequested || gen !== this.scanGeneration) {
+					return;
+				}
+				if (probe.error) {
+					this.lastScannedProjectKey = undefined;
+					this.discoveredEngines = [];
+					this.allSessions = [];
+					this.listError = probe.error;
+					return;
+				}
+				this.discoveredEngines = probe.engines;
+				if (isRemote && probe.engines.length > 0) {
+					this.cachedEnginesByCloudAuthority.set(project.uri.authority.toLowerCase(), probe.engines);
+				}
+				const remoteHost = isRemote ? (probe.remoteHost || project.uri.authority) : undefined;
+
+				const batches = await Promise.all(
+					probe.engines.map(engine => {
+						const existing = speculativeLists.get(engine.id);
+						if (existing && remoteHost === initialRemoteHost) {
+							return existing;
+						}
+						return listForEngine(engine, remoteHost);
+					}),
+				);
+
+				if (cts.token.isCancellationRequested || gen !== this.scanGeneration) {
+					return;
+				}
+				this.lastScannedProjectKey = projectKey;
+				this.allSessions = batches.flat();
+				this.listError = undefined;
+				this.updateProjectSwrCache(projectKey, project.uri, this.discoveredEngines, this.allSessions);
+			} catch (err) {
+				if (cts.token.isCancellationRequested || gen !== this.scanGeneration) {
+					return;
+				}
+				this.lastScannedProjectKey = undefined;
+				this.listError = err instanceof Error ? err.message : String(err);
+				this.allSessions = [];
+			} finally {
+				if (this.inFlightRefresh?.gen === gen) {
+					this.inFlightRefresh = undefined;
+				}
+				if (gen === this.scanGeneration) {
+					this.isLoadingList = false;
+					this.renderEngineFilters();
+					this.renderSessionList();
+				}
+			}
+		})();
+
+		this.inFlightRefresh = { gen, projectKey, forceRefresh, promise: run };
+		return run;
 	}
 
 	private getVisiblePureSessions(): readonly IIdeNativeSessionItem[] {
@@ -730,8 +2370,6 @@ export class IdeSessionsViewPane extends ViewPane {
 		if (!this.engineFilterEl) {
 			return;
 		}
-		this.filterDisposables.clear();
-		clearNode(this.engineFilterEl);
 		const excluded = this.collectAdeExcludedResources();
 		const pureAll = filterPureNativeIdeSessions(this.getMergedSessionsForActiveProject(), excluded);
 
@@ -740,9 +2378,323 @@ export class IdeSessionsViewPane extends ViewPane {
 			countsByEngine.set(item.engineId, (countsByEngine.get(item.engineId) ?? 0) + 1);
 		}
 
-		const addChip = (id: string, label: string, count: number, icon?: URI | ThemeIcon) => {
+		const basePills: Array<{ readonly id: string; readonly label: string; readonly count: number; readonly icon?: URI | ThemeIcon }> = [
+			{ id: IDE_ENGINE_FILTER_ALL_ID, label: localize('ideFilterAll', "All"), count: pureAll.length },
+			...this.discoveredEngines.map(eng => ({
+				id: eng.id,
+				label: eng.name,
+				count: countsByEngine.get(eng.id) ?? 0,
+				icon: this.sessionsService?.getIcon(eng.id) ?? eng.icon,
+			})),
+		];
+		const orderedPills = applyEnginePillOrder(basePills, this.getSavedEngineOrderForActiveFolder());
+		const folderKey = this.getActiveFolderOrderKey() ?? '';
+		let filterSig = `${folderKey}|${this.activeEngineFilter}`;
+		for (const pill of orderedPills) {
+			filterSig += `|${pill.id}:${pill.label}:${pill.count}`;
+		}
+		if (filterSig === this.lastRenderedFilterSignature && this.engineFilterEl.childElementCount > 0) {
+			return;
+		}
+		const folderChanged = folderKey !== this.lastRenderedFilterFolderKey;
+		this.lastRenderedFilterSignature = filterSig;
+		this.lastRenderedFilterFolderKey = folderKey;
+
+		const container = this.engineFilterEl;
+		const prevScrollLeft = folderChanged ? 0 : container.scrollLeft;
+		this.dragSessionDisposables.clear();
+		container.classList.remove('is-reordering');
+		this.filterDisposables.clear();
+		clearNode(container);
+		const draggableChips: Array<{ readonly id: string; readonly el: HTMLButtonElement }> = [];
+
+		const attachPointerReorder = (chip: HTMLButtonElement, fromIndex: number) => {
+			this.filterDisposables.add(addDisposableListener(chip, 'pointerdown', (downEvent: PointerEvent) => {
+				if (downEvent.button !== 0 || orderedPills.length <= 1 || this.dragSessionDisposables.value) {
+					return;
+				}
+				const pointerId = downEvent.pointerId;
+				const startClientX = downEvent.clientX;
+				let currentClientX = downEvent.clientX;
+				let activated = false;
+				let settling = false;
+				let rafId: number | undefined;
+				let lastFrameTime = 0;
+
+				let containerRectLeft = 0;
+				let containerRectRight = 0;
+				let initialScrollLeft = 0;
+				let maxScrollLeft = 0;
+				let gap = 4;
+				let minDx = 0;
+				let maxDx = 0;
+				let pills: IPillDragMetrics[] = [];
+				let appliedShifts: number[] = [];
+				let lastLayout: IPillDragLayoutResult = { toIndex: fromIndex, shifts: [], targetOffsetX: 0 };
+
+				const doc = container.ownerDocument;
+				const win = doc.defaultView;
+				const sessionDisposables = new DisposableStore();
+				this.dragSessionDisposables.value = sessionDisposables;
+
+				const cancelFrame = () => {
+					if (rafId !== undefined && win) {
+						win.cancelAnimationFrame(rafId);
+						rafId = undefined;
+					}
+				};
+
+				const releaseCapture = () => {
+					try {
+						if (chip.hasPointerCapture(pointerId)) {
+							chip.releasePointerCapture(pointerId);
+						}
+					} catch {
+						// Ignore if capture was already released
+					}
+				};
+
+				const clearDragVisuals = () => {
+					container.classList.remove('is-reordering');
+					for (const item of draggableChips) {
+						item.el.classList.remove('is-dragging', 'is-settling', 'is-drag-sibling');
+						item.el.style.transform = '';
+					}
+				};
+
+				sessionDisposables.add({
+					dispose: () => {
+						cancelFrame();
+						releaseCapture();
+						clearDragVisuals();
+					},
+				});
+
+				try {
+					chip.setPointerCapture(pointerId);
+				} catch {
+					// Ignore synthetic events without an active pointer
+				}
+
+				const activateDrag = () => {
+					activated = true;
+					const containerRect = container.getBoundingClientRect();
+					containerRectLeft = containerRect.left;
+					containerRectRight = containerRect.right;
+					initialScrollLeft = container.scrollLeft;
+					maxScrollLeft = Math.max(0, container.scrollWidth - container.clientWidth);
+
+					pills = draggableChips.map(item => {
+						const rect = item.el.getBoundingClientRect();
+						const left = rect.left - containerRectLeft + initialScrollLeft;
+						return {
+							id: item.id,
+							left,
+							width: rect.width,
+							centerX: left + rect.width / 2,
+						};
+					});
+
+					if (pills.length >= 2) {
+						gap = Math.max(0, pills[1].left - (pills[0].left + pills[0].width));
+					} else if (win) {
+						gap = parseFloat(win.getComputedStyle(container).columnGap || '4') || 4;
+					}
+
+					const draggedMetrics = pills[fromIndex];
+					const firstMetrics = pills[0];
+					const lastMetrics = pills[pills.length - 1];
+					minDx = firstMetrics.left - draggedMetrics.left;
+					maxDx = (lastMetrics.left + lastMetrics.width - draggedMetrics.width) - draggedMetrics.left;
+					appliedShifts = pills.map(() => 0);
+					lastLayout = { toIndex: fromIndex, shifts: appliedShifts, targetOffsetX: 0 };
+
+					container.classList.add('is-reordering');
+					chip.classList.add('is-dragging');
+					for (let i = 0; i < draggableChips.length; i++) {
+						if (i !== fromIndex) {
+							draggableChips[i].el.classList.add('is-drag-sibling');
+						}
+					}
+				};
+
+				const computeCurrentDx = (): number => {
+					const scrollDeltaTotal = container.scrollLeft - initialScrollLeft;
+					const rawDx = (currentClientX - startClientX) + scrollDeltaTotal;
+					return Math.max(minDx, Math.min(maxDx, rawDx));
+				};
+
+				const applyDragPositions = () => {
+					const dx = computeCurrentDx();
+					chip.style.transform = `translate3d(${dx}px, 0, 0) scale(1.04)`;
+
+					const draggedCenterX = pills[fromIndex].centerX + dx;
+					const layout = computePillDragLayout(pills, fromIndex, draggedCenterX, gap);
+					lastLayout = layout;
+
+					for (let i = 0; i < draggableChips.length; i++) {
+						if (i === fromIndex) {
+							continue;
+						}
+						const shiftX = layout.shifts[i];
+						if (shiftX !== appliedShifts[i]) {
+							appliedShifts[i] = shiftX;
+							draggableChips[i].el.style.transform = shiftX === 0
+								? 'translate3d(0, 0, 0)'
+								: `translate3d(${shiftX}px, 0, 0)`;
+						}
+					}
+				};
+
+				const EDGE_ZONE_PX = 36;
+				const MAX_SCROLL_SPEED_PX_PER_SEC = 480;
+
+				const runFrame = (now: number) => {
+					rafId = undefined;
+					if (!activated || settling) {
+						return;
+					}
+					const dt = lastFrameTime > 0 ? Math.min(32, Math.max(0, now - lastFrameTime)) : 16.67;
+					lastFrameTime = now;
+
+					let autoScrolled = false;
+					if (maxScrollLeft > 0) {
+						if (currentClientX < containerRectLeft + EDGE_ZONE_PX && container.scrollLeft > 0) {
+							const ratio = Math.min(1, Math.max(0, (containerRectLeft + EDGE_ZONE_PX - currentClientX) / EDGE_ZONE_PX));
+							const delta = Math.max(1, ratio * MAX_SCROLL_SPEED_PX_PER_SEC * (dt / 1000));
+							container.scrollLeft = Math.max(0, container.scrollLeft - delta);
+							autoScrolled = container.scrollLeft > 0;
+						} else if (currentClientX > containerRectRight - EDGE_ZONE_PX && container.scrollLeft < maxScrollLeft) {
+							const ratio = Math.min(1, Math.max(0, (currentClientX - (containerRectRight - EDGE_ZONE_PX)) / EDGE_ZONE_PX));
+							const delta = Math.max(1, ratio * MAX_SCROLL_SPEED_PX_PER_SEC * (dt / 1000));
+							container.scrollLeft = Math.min(maxScrollLeft, container.scrollLeft + delta);
+							autoScrolled = container.scrollLeft < maxScrollLeft;
+						}
+					}
+
+					applyDragPositions();
+
+					if (autoScrolled && win) {
+						rafId = win.requestAnimationFrame(runFrame);
+					} else {
+						lastFrameTime = 0;
+					}
+				};
+
+				const scheduleFrame = () => {
+					if (rafId !== undefined) {
+						return;
+					}
+					if (win) {
+						rafId = win.requestAnimationFrame(runFrame);
+					} else {
+						applyDragPositions();
+					}
+				};
+
+				const finishDrag = (commit: boolean) => {
+					if (settling) {
+						return;
+					}
+					if (!activated) {
+						this.dragSessionDisposables.clear();
+						return;
+					}
+					settling = true;
+					cancelFrame();
+					releaseCapture();
+					this.lastDragEndAt = Date.now();
+
+					if (commit) {
+						applyDragPositions();
+					}
+
+					const finalToIndex = commit ? lastLayout.toIndex : fromIndex;
+					const targetOffsetX = commit ? lastLayout.targetOffsetX : 0;
+
+					chip.classList.remove('is-dragging');
+					chip.classList.add('is-settling');
+					chip.style.transform = `translate3d(${targetOffsetX}px, 0, 0) scale(1)`;
+
+					if (!commit) {
+						for (let i = 0; i < draggableChips.length; i++) {
+							if (i !== fromIndex) {
+								draggableChips[i].el.style.transform = 'translate3d(0, 0, 0)';
+							}
+						}
+					}
+
+					let completed = false;
+					const completeSettle = () => {
+						if (completed) {
+							return;
+						}
+						completed = true;
+						const shouldPersist = commit && finalToIndex !== fromIndex;
+						this.dragSessionDisposables.clear();
+						if (shouldPersist) {
+							const nextIds = orderedPills.map(pill => pill.id);
+							const [moved] = nextIds.splice(fromIndex, 1);
+							nextIds.splice(finalToIndex, 0, moved);
+							this.saveEngineOrderForActiveFolder(nextIds);
+							this.renderEngineFilters();
+						}
+					};
+
+					sessionDisposables.add(addDisposableListener(chip, 'transitionend', (te: TransitionEvent) => {
+						if (te.target === chip && te.propertyName === 'transform') {
+							completeSettle();
+						}
+					}));
+
+					const timeoutHandle = (win ?? globalThis).setTimeout(completeSettle, 180);
+					sessionDisposables.add({
+						dispose: () => (win ?? globalThis).clearTimeout(timeoutHandle),
+					});
+				};
+
+				sessionDisposables.add(addDisposableListener(chip, 'pointermove', (moveEvent: PointerEvent) => {
+					if (moveEvent.pointerId !== pointerId || settling) {
+						return;
+					}
+					currentClientX = moveEvent.clientX;
+					if (!activated) {
+						if (Math.abs(currentClientX - startClientX) <= 4) {
+							return;
+						}
+						activateDrag();
+					}
+					moveEvent.preventDefault();
+					scheduleFrame();
+				}));
+
+				sessionDisposables.add(addDisposableListener(chip, 'pointerup', (upEvent: PointerEvent) => {
+					if (upEvent.pointerId !== pointerId) {
+						return;
+					}
+					currentClientX = upEvent.clientX;
+					finishDrag(true);
+				}));
+
+				sessionDisposables.add(addDisposableListener(chip, 'pointercancel', (cancelEvent: PointerEvent) => {
+					if (cancelEvent.pointerId !== pointerId) {
+						return;
+					}
+					finishDrag(false);
+				}));
+
+				sessionDisposables.add(addDisposableListener(doc, 'keydown', (keyEvent: KeyboardEvent) => {
+					if (keyEvent.key === 'Escape') {
+						keyEvent.preventDefault();
+						finishDrag(false);
+					}
+				}, true));
+			}));
+		};
+
+		const addChip = (id: string, label: string, count: number, icon?: URI | ThemeIcon, isDraggable = false) => {
 			const isActive = this.activeEngineFilter === id;
-			const chip = append(this.engineFilterEl!, $(`button.aexus-ide-filter-chip${isActive ? '.active' : ''}`, {
+			const chip = append(container, $(`button.aexus-ide-filter-chip${isActive ? '.active' : ''}${isDraggable ? '.is-draggable' : ''}`, {
 				type: 'button',
 				'data-ide-engine-filter': id,
 			})) as HTMLButtonElement;
@@ -753,133 +2705,141 @@ export class IdeSessionsViewPane extends ViewPane {
 			append(chip, $('span.aexus-ide-filter-label', {}, label));
 			append(chip, $('span.aexus-ide-filter-count', {}, String(count)));
 			this.filterDisposables.add(addDisposableListener(chip, EventType.CLICK, () => {
+				if (Date.now() - this.lastDragEndAt < 240) {
+					return;
+				}
 				this.activeEngineFilter = id;
 				this.renderEngineFilters();
 				this.renderSessionList();
 			}));
+
+			if (isDraggable) {
+				const draggableIndex = draggableChips.length;
+				draggableChips.push({ id, el: chip });
+				attachPointerReorder(chip, draggableIndex);
+			}
 		};
 
-		addChip('all', localize('ideFilterAll', "All"), pureAll.length);
-		for (const eng of this.discoveredEngines) {
-			const cnt = countsByEngine.get(eng.id) ?? 0;
-			addChip(eng.id, eng.name, cnt, this.sessionsService?.getIcon(eng.id) ?? eng.icon);
+		const canReorder = orderedPills.length > 1;
+		for (const pill of orderedPills) {
+			addChip(pill.id, pill.label, pill.count, pill.icon, canReorder);
 		}
+		container.scrollLeft = prevScrollLeft;
 	}
 
-	private renderSessionList(): void {
-		if (!this.listBodyEl) {
+	private renderSessionList(preserveScrollTop?: number): void {
+		if (!this.listBodyEl || !this.listEmptyEl || !this.listHostEl) {
 			return;
 		}
+		if (this.renamingSessionKey) {
+			const activeEl = this.listHostEl.ownerDocument.activeElement;
+			if (activeEl instanceof HTMLElement && activeEl.classList.contains('aexus-ide-session-title-input') && this.listHostEl.contains(activeEl)) {
+				return;
+			}
+		}
+		this.sessionDragDisposables.clear();
 		this.listDisposables.clear();
-		clearNode(this.listBodyEl);
+		clearNode(this.listEmptyEl);
+
+		const showEmpty = (renderFn: (host: HTMLElement) => void) => {
+			this.lastRenderedListSignature = undefined;
+			this.listEmptyEl!.hidden = false;
+			this.listHostEl!.hidden = true;
+			this.currentListRows = [];
+			this.sessionList?.splice(0, this.sessionList.length, []);
+			renderFn(this.listEmptyEl!);
+		};
 
 		const project = this.resolveActiveProject();
 		const isRemote = Boolean(project && isCloudProjectUri(project.uri));
 
 		if (!project) {
-			const empty = append(this.listBodyEl, $('.aexus-ide-empty-state'));
-			append(empty, $('span.codicon.codicon-folder-opened.aexus-ide-empty-ico', { 'aria-hidden': 'true' }));
-			append(empty, $('.aexus-ide-empty-title', {}, localize('ideNoFolderTitle', "No Folder Selected")));
-			append(empty, $('.aexus-ide-empty-sub', {}, localize('ideNoFolderSub', "Select a local or Cloud Host folder in the left Explorer to browse, add, or create native Agent sessions.")));
+			showEmpty(host => {
+				const empty = append(host, $('.aexus-ide-empty-state'));
+				append(empty, $('span.codicon.codicon-folder-opened.aexus-ide-empty-ico', { 'aria-hidden': 'true' }));
+				append(empty, $('.aexus-ide-empty-title', {}, localize('ideNoFolderTitle', "No Folder Selected")));
+				append(empty, $('.aexus-ide-empty-sub', {}, localize('ideNoFolderSub', "Select a local or Cloud Host folder in the left Explorer to browse, add, or create native Agent sessions.")));
+			});
 			return;
 		}
 
 		if (this.isLoadingList) {
-			const loading = append(this.listBodyEl, $('.aexus-ide-empty-state.is-loading'));
-			append(loading, $('span.codicon.codicon-loading.codicon-modifier-spin.aexus-ide-empty-ico', { 'aria-hidden': 'true' }));
-			append(loading, $('.aexus-ide-empty-title', {}, isRemote
-				? localize('ideScanningCloudSessions', "Scanning Agent sessions on {0}...", project.uri.authority)
-				: localize('ideScanningLocalSessions', "Loading local Agent sessions...")));
-			append(loading, $('.aexus-ide-empty-sub', {}, formatProjectLocation(project.uri)));
+			showEmpty(host => {
+				const loading = append(host, $('.aexus-ide-empty-state.is-loading'));
+				append(loading, $('span.codicon.codicon-loading.codicon-modifier-spin.aexus-ide-empty-ico', { 'aria-hidden': 'true' }));
+				append(loading, $('.aexus-ide-empty-title', {}, isRemote
+					? localize('ideScanningCloudSessions', "Scanning Agent sessions on {0}...", project.uri.authority)
+					: localize('ideScanningLocalSessions', "Loading local Agent sessions...")));
+				append(loading, $('.aexus-ide-empty-sub', {}, formatProjectLocation(project.uri)));
+			});
 			return;
 		}
 
 		if (this.listError) {
-			const errBox = append(this.listBodyEl, $('.aexus-ide-empty-state.is-error'));
-			append(errBox, $('span.codicon.codicon-warning.aexus-ide-empty-ico', { 'aria-hidden': 'true' }));
-			append(errBox, $('.aexus-ide-empty-title', {}, localize('ideCloudScanFailed', "Could not load host sessions")));
-			append(errBox, $('.aexus-ide-empty-sub', {}, this.listError));
-			const actions = append(errBox, $('.aexus-ide-empty-actions'));
-			const retryBtn = append(actions, $('button.aexus-ide-tool-btn.primary', { type: 'button' }, localize('ideRetryScan', "Retry"))) as HTMLButtonElement;
-			this.listDisposables.add(addDisposableListener(retryBtn, EventType.CLICK, () => {
-				void this.refreshSessions(true);
-			}));
-			if (isRemote) {
-				const hostsBtn = append(actions, $('button.aexus-ide-tool-btn', { type: 'button' }, localize('ideManageCloudHosts', "Cloud Hosts"))) as HTMLButtonElement;
-				this.listDisposables.add(addDisposableListener(hostsBtn, EventType.CLICK, () => {
-					void this.commandService.executeCommand(ADE_CLOUD_HOSTS_MANAGE_COMMAND_ID);
+			const errorText = this.listError;
+			showEmpty(host => {
+				const errBox = append(host, $('.aexus-ide-empty-state.is-error'));
+				append(errBox, $('span.codicon.codicon-warning.aexus-ide-empty-ico', { 'aria-hidden': 'true' }));
+				append(errBox, $('.aexus-ide-empty-title', {}, localize('ideCloudScanFailed', "Could not load host sessions")));
+				append(errBox, $('.aexus-ide-empty-sub', {}, errorText));
+				const actions = append(errBox, $('.aexus-ide-empty-actions'));
+				const retryBtn = append(actions, $('button.aexus-ide-tool-btn.primary', { type: 'button' }, localize('ideRetryScan', "Retry"))) as HTMLButtonElement;
+				this.listDisposables.add(addDisposableListener(retryBtn, EventType.CLICK, () => {
+					void this.refreshSessions(true);
 				}));
-			}
+				if (isRemote) {
+					const hostsBtn = append(actions, $('button.aexus-ide-tool-btn', { type: 'button' }, localize('ideManageCloudHosts', "Cloud Hosts"))) as HTMLButtonElement;
+					this.listDisposables.add(addDisposableListener(hostsBtn, EventType.CLICK, () => {
+						void this.commandService.executeCommand(ADE_CLOUD_HOSTS_MANAGE_COMMAND_ID);
+					}));
+				}
+			});
 			return;
 		}
 
 		const visible = this.getVisiblePureSessions();
 		if (visible.length === 0) {
-			const empty = append(this.listBodyEl, $('.aexus-ide-empty-state'));
-			append(empty, $('span.codicon.codicon-robot.aexus-ide-empty-ico', { 'aria-hidden': 'true' }));
-			append(empty, $('.aexus-ide-empty-title', {}, this.searchQuery.trim()
-				? localize('ideNoMatchingSessions', "No matching sessions")
-				: isRemote
-					? localize('ideNoCloudSessionsTitle', "No historical sessions in this cloud folder")
-					: localize('ideNoLocalSessionsTitle', "No historical sessions in this local folder")));
-			append(empty, $('.aexus-ide-empty-sub', {}, localize('ideEmptyStartHint', "Sessions here are pure native (local & cloud) and completely separate from ADE.")));
-			const actions = append(empty, $('.aexus-ide-empty-actions'));
-			const addBtn = append(actions, $('button.aexus-ide-tool-btn', { type: 'button' }, localize('ideEmptyAddSessionBtn', "Add Session"))) as HTMLButtonElement;
-			this.listDisposables.add(addDisposableListener(addBtn, EventType.CLICK, () => {
-				void this.addExistingNativeSession();
-			}));
-			const createBtn = append(actions, $('button.aexus-ide-tool-btn.primary', { type: 'button' }, localize('ideStartNativeSessionBtn', "+ New Session"))) as HTMLButtonElement;
-			this.listDisposables.add(addDisposableListener(createBtn, EventType.CLICK, () => {
-				void this.createNewNativeSession();
-			}));
+			showEmpty(host => {
+				const empty = append(host, $('.aexus-ide-empty-state'));
+				const emptyIco = append(empty, $('span.aexus-ide-empty-ico', { 'aria-hidden': 'true' }));
+				emptyIco.classList.add(...ThemeIcon.asClassNameArray(IDE_AGENT_ENGINE_ICON));
+				append(empty, $('.aexus-ide-empty-title', {}, this.searchQuery.trim()
+					? localize('ideNoMatchingSessions', "No matching sessions")
+					: isRemote
+						? localize('ideNoCloudSessionsTitle', "No historical sessions in this cloud folder")
+						: localize('ideNoLocalSessionsTitle', "No historical sessions in this local folder")));
+				append(empty, $('.aexus-ide-empty-sub', {}, localize('ideEmptyStartHint', "Sessions here are pure native (local & cloud) and completely separate from ADE.")));
+				const actions = append(empty, $('.aexus-ide-empty-actions'));
+				const addBtn = append(actions, $('button.aexus-ide-tool-btn', { type: 'button' }, localize('ideEmptyAddSessionBtn', "Add Session"))) as HTMLButtonElement;
+				this.listDisposables.add(addDisposableListener(addBtn, EventType.CLICK, () => {
+					void this.addExistingNativeSession();
+				}));
+				const createBtn = append(actions, $('button.aexus-ide-tool-btn.primary', { type: 'button' }, localize('ideStartNativeSessionBtn', "+ New Session"))) as HTMLButtonElement;
+				this.listDisposables.add(addDisposableListener(createBtn, EventType.CLICK, () => {
+					void this.createNewNativeSession();
+				}));
+			});
 			return;
 		}
 
-		for (const session of visible) {
-			const row = append(this.listBodyEl, $('.aexus-ide-session-row', {
-				role: 'listitem',
-				tabindex: '0',
-				'data-ide-session-resource': session.resource.toString(),
-				'data-ide-session-engine': session.engineId,
-				title: `${session.label}\n${session.engineName}${session.remoteHost ? ` · ${session.remoteHost}` : ''}`,
-			}));
-
-			const iconEl = append(row, $('span.aexus-ide-engine-glyph.is-row', { 'aria-hidden': 'true' }));
-			applyEngineGlyph(iconEl, this.sessionsService?.getIcon(session.engineId));
-
-			const content = append(row, $('.aexus-ide-session-content'));
-			append(content, $('.aexus-ide-session-title', {}, session.label));
-			const subRow = append(content, $('.aexus-ide-session-sub'));
-			append(subRow, $('span.aexus-ide-session-engine', {}, session.engineName));
-			const rel = formatRelativeTime(session.updated);
-			if (rel) {
-				append(subRow, $('span.aexus-ide-session-sep', { 'aria-hidden': 'true' }, '·'));
-				append(subRow, $('span.aexus-ide-session-time', {}, rel));
-			}
-			if (session.remoteHost) {
-				append(subRow, $('span.aexus-ide-session-host-tag', {}, session.remoteHost));
-			}
-
-			const popoutBtn = append(row, $('button.aexus-ide-row-popout', {
-				type: 'button',
-				title: localize('ideOpenSessionInEditorTab', "Open in Editor Tab (Pure Native)"),
-				'data-ide-session-popout': session.resource.toString(),
-			})) as HTMLButtonElement;
-			append(popoutBtn, $('span.codicon.codicon-go-to-file', { 'aria-hidden': 'true' }));
-			this.listDisposables.add(addDisposableListener(popoutBtn, EventType.CLICK, (e: MouseEvent) => {
-				e.stopPropagation();
-				void this.openSessionInEditorTab(session);
-			}));
-
-			this.listDisposables.add(addDisposableListener(row, EventType.CLICK, () => {
-				void this.openSessionInSidebar(session);
-			}));
-			this.listDisposables.add(addDisposableListener(row, EventType.KEY_DOWN, (e: KeyboardEvent) => {
-				if (e.key === 'Enter' || e.key === ' ') {
-					e.preventDefault();
-					void this.openSessionInSidebar(session);
-				}
-			}));
+		const wasHidden = this.listHostEl.hidden;
+		this.listEmptyEl.hidden = true;
+		this.listHostEl.hidden = false;
+		const savedOrder = this.getSavedSessionOrderForActiveFolder();
+		const rows = buildGroupedIdeSessionRows(visible, this.pinnedSessionResources, Date.now(), savedOrder);
+		const nextSignature = computeIdeSessionRowsSignature(rows);
+		if (preserveScrollTop === undefined && !wasHidden && nextSignature === this.lastRenderedListSignature && this.sessionList && this.sessionList.length === rows.length) {
+			return;
+		}
+		this.lastRenderedListSignature = nextSignature;
+		this.currentListRows = rows;
+		this.sessionList?.splice(0, this.sessionList.length, rows);
+		if (this.sessionList && this.lastWidth > 0) {
+			const listHeight = this.listBodyEl.clientHeight || Math.max(120, this.lastHeight - 150);
+			this.sessionList.layout(listHeight, this.lastWidth);
+		}
+		if (preserveScrollTop !== undefined && this.sessionList) {
+			this.sessionList.scrollTop = preserveScrollTop;
 		}
 	}
 
@@ -953,6 +2913,8 @@ export class IdeSessionsViewPane extends ViewPane {
 		}
 
 		try {
+			// Kick off session history load immediately so remote SSH/IPC overlaps with ChatWidget creation.
+			const loadPromise = this.chatService.acquireOrLoadSession(session.resource, ChatAgentLocation.Chat, cts.token, 'IdeSessionsViewPane#openSessionInSidebar');
 			const widget = this.ensureChatWidget();
 			widget?.setVisible(this.isBodyVisible());
 			if (widget && this.lastWidth > 0 && this.lastHeight > 0) {
@@ -960,7 +2922,7 @@ export class IdeSessionsViewPane extends ViewPane {
 				widget.layout(Math.max(80, this.lastHeight - headerH), Math.max(120, this.lastWidth));
 			}
 
-			const ref = await this.chatService.acquireOrLoadSession(session.resource, ChatAgentLocation.Chat, cts.token, 'IdeSessionsViewPane#openSessionInSidebar');
+			const ref = await loadPromise;
 			if (cts.token.isCancellationRequested || this.activeSession?.resource.toString() !== session.resource.toString()) {
 				ref?.dispose();
 				return;

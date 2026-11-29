@@ -306,21 +306,22 @@ export class PartialTerminalCommand implements ICurrentPartialCommand {
 		this.id = id ?? generateUuid();
 	}
 
-	serialize(cwd: string | undefined): ISerializedTerminalCommand | undefined {
+	serialize(cwd: string | undefined, isCommandStorageDisabled?: boolean): ISerializedTerminalCommand | undefined {
 		if (!this.commandStartMarker) {
 			return undefined;
 		}
 
+		const hasExecuted = Boolean(this.commandExecutedMarker) && !isCommandStorageDisabled;
 		return {
 			promptStartLine: this.promptStartMarker?.line,
 			startLine: this.commandStartMarker.line,
 			startX: this.commandStartX,
 			endLine: undefined,
-			executedLine: undefined,
-			executedX: undefined,
-			command: '',
-			commandLineConfidence: 'low',
-			isTrusted: true,
+			executedLine: this.commandExecutedMarker?.line,
+			executedX: this.commandExecutedX,
+			command: hasExecuted ? (this.command ?? '') : '',
+			commandLineConfidence: hasExecuted ? (this.commandLineConfidence ?? 'low') : 'low',
+			isTrusted: this.isTrusted ?? true,
 			cwd,
 			exitCode: undefined,
 			commandStartLineContent: undefined,

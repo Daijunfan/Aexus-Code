@@ -23,18 +23,22 @@ import { ICommandService } from '../../../../platform/commands/common/commands.j
 import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
 import { Codicon } from '../../../../base/common/codicons.js';
 import { ThemeIcon } from '../../../../base/common/themables.js';
+import { URI } from '../../../../base/common/uri.js';
 import { localize } from '../../../../nls.js';
-import { getTerminalOsTooltip, renderTerminalOsIcon, resolveTerminalOsIconKind } from './terminalOsIcon.js';
+import { IClipboardService } from '../../../../platform/clipboard/common/clipboardService.js';
+import { IOpenerService } from '../../../../platform/opener/common/opener.js';
+import { ITerminalCommand, TerminalCapability } from '../../../../platform/terminal/common/capabilities/capabilities.js';
+import { getTerminalOsTooltip, onDidChangeTerminalOsMetadata, renderTerminalOsIcon, resolveTerminalOsIconKind, shouldShowTerminalOsIcon } from './terminalOsIcon.js';
 
 const enum Constants {
 	/**
 	 * The minimum width in pixels of a split pane.
 	 */
-	SplitPaneMinWidth = 100,
+	SplitPaneMinWidth = 60,
 	/**
 	 * The minimum height in pixels of a split pane.
 	 */
-	SplitPaneMinHeight = 68,
+	SplitPaneMinHeight = 44,
 	/**
 	 * The compact header height in pixels when 2+ panes are displayed in a grid.
 	 */
@@ -67,8 +71,46 @@ interface ISplitPaneCallbacks {
 	readonly onSwitchHost: (instance: ITerminalInstance) => void;
 	readonly onSplit: (instance: ITerminalInstance, direction: TerminalSplitDirection) => void;
 	readonly onToggleMaximize: (instance: ITerminalInstance) => void;
+	readonly onToggleBroadcastMute: (instance: ITerminalInstance) => boolean;
+	readonly onSwapPanes: (sourceInstanceId: number, targetInstance: ITerminalInstance) => void;
+	readonly onDetachToWindow: (instance: ITerminalInstance) => void;
+	readonly onCopyCommandOutput: (instance: ITerminalInstance, command: ITerminalCommand) => void;
+	readonly onRerunCommand: (instance: ITerminalInstance, command: ITerminalCommand) => void;
+	readonly onSendCommandError: (instance: ITerminalInstance, command: ITerminalCommand) => void;
+	readonly onOpenPort: (instance: ITerminalInstance, port: number) => void;
 	readonly onClose: (instance: ITerminalInstance) => void;
 	readonly onFocus: (instance: ITerminalInstance) => void;
+}
+
+const LISTENING_PORT_REGEX = /(?:(?:https?:\/\/)?(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1?\])|listening\s+(?:on\s+)?(?:port\s+)?):?(\d{2,5})\b/i;
+
+let activeDraggedPaneInstanceId: number | undefined;
+
+function formatCommandDuration(durationMs: number | undefined): string {
+	if (typeof durationMs !== 'number' || !Number.isFinite(durationMs) || durationMs < 0) {
+		return '';
+	}
+	if (durationMs < 1000) {
+		return `${Math.round(durationMs)}ms`;
+	}
+	if (durationMs < 60_000) {
+		return `${(durationMs / 1000).toFixed(1)}s`;
+	}
+	const mins = Math.floor(durationMs / 60_000);
+	const secs = Math.round((durationMs % 60_000) / 1000);
+	return `${mins}m${secs > 0 ? ` ${secs}s` : ''}`;
+}
+
+function extractShortCwdLabel(cwd: string | undefined): string {
+	if (!cwd) {
+		return '';
+	}
+	const trimmed = cwd.replace(/[\\/]+$/, '');
+	if (!trimmed) {
+		return '/';
+	}
+	const parts = trimmed.split(/[\\/]/);
+	return parts[parts.length - 1] || trimmed;
 }
 
 class SplitPane extends Disposable implements IGridView {
@@ -85,16 +127,30 @@ class SplitPane extends Disposable implements IGridView {
 	private readonly _hostButton: HTMLButtonElement;
 	private readonly _iconContainer: HTMLElement;
 	private readonly _titleLabel: HTMLElement;
+	private readonly _cwdBadge: HTMLElement;
+	private readonly _cmdPillWrap: HTMLElement;
+	private readonly _cmdStatusPill: HTMLElement;
+	private readonly _cmdCopyBtn: HTMLButtonElement;
+	private readonly _cmdRerunBtn: HTMLButtonElement;
+	private readonly _cmdSendErrBtn: HTMLButtonElement;
+	private readonly _portPillBtn: HTMLButtonElement;
+	private readonly _muteBroadcastButton: HTMLButtonElement;
 	private readonly _maximizeButton: HTMLButtonElement;
 	private readonly _bodyElement: HTMLElement;
+	private readonly _reconnectBanner: HTMLElement;
 
 	private _showHeader = false;
 	private _isActive = false;
 	private _isMaximized = false;
+	private _isBroadcastMuted = false;
+	private _lastCommand: ITerminalCommand | undefined;
+	private _detectedPort: number | undefined;
+	private _reconnectBannerVisible = false;
 	private _lastWidth = 0;
 	private _lastHeight = 0;
 	private _pendingLayout = false;
 	private readonly _instanceDisposables = this._register(new DisposableStore());
+	private readonly _capabilityDisposables = this._register(new DisposableStore());
 
 	constructor(
 		public instance: ITerminalInstance,
@@ -110,14 +166,61 @@ class SplitPane extends Disposable implements IGridView {
 		})) as HTMLButtonElement;
 		this._iconContainer = dom.append(this._hostButton, dom.$('span.terminal-grid-pane-os-icon'));
 		this._titleLabel = dom.append(this._hostButton, dom.$('span.terminal-grid-pane-title'));
+		this._cwdBadge = dom.append(this._hostButton, dom.$('span.terminal-grid-pane-cwd'));
+		this._cwdBadge.hidden = true;
 		dom.append(this._hostButton, dom.$('span.terminal-grid-pane-chevron' + ThemeIcon.asCSSSelector(Codicon.chevronDown)));
 
+		// OSC 133 command status/duration pill + quick actions (Copy Output / Rerun / Send Error)
+		this._cmdPillWrap = dom.append(this._headerElement, dom.$('.terminal-grid-pane-cmd-wrap'));
+		this._cmdPillWrap.hidden = true;
+		this._cmdStatusPill = dom.append(this._cmdPillWrap, dom.$('span.terminal-grid-pane-cmd-pill'));
+		this._cmdCopyBtn = this._createHeaderButton(this._cmdPillWrap, Codicon.copy, localize('terminalGridCopyCmdOutput', "Copy Command Output"), () => {
+			if (this._lastCommand) {
+				this._callbacks.onCopyCommandOutput(this.instance, this._lastCommand);
+			}
+		});
+		this._cmdCopyBtn.classList.add('terminal-grid-pane-cmd-action');
+		this._cmdRerunBtn = this._createHeaderButton(this._cmdPillWrap, Codicon.debugRerun, localize('terminalGridRerunCmd', "Rerun Command"), () => {
+			if (this._lastCommand) {
+				this._callbacks.onRerunCommand(this.instance, this._lastCommand);
+			}
+		});
+		this._cmdRerunBtn.classList.add('terminal-grid-pane-cmd-action');
+		this._cmdSendErrBtn = this._createHeaderButton(this._cmdPillWrap, Codicon.sparkle, localize('terminalGridSendCmdError', "Copy / Send Command Error"), () => {
+			if (this._lastCommand) {
+				this._callbacks.onSendCommandError(this.instance, this._lastCommand);
+			}
+		});
+		this._cmdSendErrBtn.classList.add('terminal-grid-pane-cmd-action', 'is-error-action');
+		this._cmdSendErrBtn.hidden = true;
+
+		// Listening port preview pill
+		this._portPillBtn = dom.append(this._headerElement, dom.$('button.terminal-grid-pane-port-pill', {
+			type: 'button',
+			title: localize('terminalGridOpenDetectedPort', "Open detected listening port"),
+		})) as HTMLButtonElement;
+		this._portPillBtn.hidden = true;
+		this._register(dom.addDisposableListener(this._portPillBtn, dom.EventType.CLICK, e => {
+			e.stopPropagation();
+			if (this._detectedPort !== undefined) {
+				this._callbacks.onOpenPort(this.instance, this._detectedPort);
+			}
+		}));
+
 		const actions = dom.append(this._headerElement, dom.$('.terminal-grid-pane-actions'));
+		this._muteBroadcastButton = this._createHeaderButton(actions, Codicon.broadcast, localize('terminalGridToggleBroadcastMuteBtn', "Mute / Unmute Broadcast for this Pane"), () => {
+			const muted = this._callbacks.onToggleBroadcastMute(this.instance);
+			this.setBroadcastMuted(muted);
+		});
+		this._muteBroadcastButton.classList.add('terminal-grid-pane-mute-btn');
 		const splitRightBtn = this._createHeaderButton(actions, Codicon.splitHorizontal, localize('terminalGridSplitRightBtn', "Split Pane Right"), () => {
 			this._callbacks.onSplit(this.instance, 'right');
 		});
 		const splitDownBtn = this._createHeaderButton(actions, Codicon.splitVertical, localize('terminalGridSplitDownBtn', "Split Pane Down"), () => {
 			this._callbacks.onSplit(this.instance, 'down');
+		});
+		const detachBtn = this._createHeaderButton(actions, Codicon.emptyWindow, localize('terminalGridDetachWindowBtn', "Detach Pane to Auxiliary Window"), () => {
+			this._callbacks.onDetachToWindow(this.instance);
 		});
 		this._maximizeButton = this._createHeaderButton(actions, Codicon.screenFull, localize('terminalGridMaximizeBtn', "Maximize / Restore Pane"), () => {
 			this._callbacks.onToggleMaximize(this.instance);
@@ -127,9 +230,35 @@ class SplitPane extends Disposable implements IGridView {
 		});
 		void splitRightBtn;
 		void splitDownBtn;
+		void detachBtn;
 		void closeBtn;
 
 		this._bodyElement = dom.append(this.element, dom.$('.terminal-grid-pane-body'));
+
+		// Inline SSH exit-255 reconnect banner (with optional tmux -A resume)
+		this._reconnectBanner = dom.append(this.element, dom.$('.terminal-ssh-reconnect-banner', { role: 'status' }));
+		this._reconnectBanner.hidden = true;
+		dom.append(this._reconnectBanner, dom.$('span.terminal-ssh-reconnect-icon' + ThemeIcon.asCSSSelector(Codicon.plug)));
+		dom.append(this._reconnectBanner, dom.$('span.terminal-ssh-reconnect-text', undefined, localize('terminalSshReconnectBannerText', "SSH disconnected (exit 255) — Press Enter to reconnect")));
+		const reconnectActions = dom.append(this._reconnectBanner, dom.$('.terminal-ssh-reconnect-actions'));
+		const reconnectNowBtn = dom.append(reconnectActions, dom.$('button.terminal-ssh-reconnect-btn.primary', { type: 'button' }, localize('terminalSshReconnectNow', "Reconnect"))) as HTMLButtonElement;
+		const reconnectTmuxBtn = dom.append(reconnectActions, dom.$('button.terminal-ssh-reconnect-btn.secondary', { type: 'button' }, localize('terminalSshReconnectTmux', "Resume tmux (-A)"))) as HTMLButtonElement;
+		this._register(dom.addDisposableListener(reconnectNowBtn, dom.EventType.CLICK, e => {
+			e.stopPropagation();
+			this._triggerSshReconnect(false);
+		}));
+		this._register(dom.addDisposableListener(reconnectTmuxBtn, dom.EventType.CLICK, e => {
+			e.stopPropagation();
+			this._triggerSshReconnect(true);
+		}));
+
+		this._register(dom.addDisposableListener(this.element, dom.EventType.KEY_DOWN, (e: KeyboardEvent) => {
+			if (this._reconnectBannerVisible && e.key === 'Enter') {
+				e.preventDefault();
+				e.stopPropagation();
+				this._triggerSshReconnect(false);
+			}
+		}));
 
 		this._register(dom.addDisposableListener(this._hostButton, dom.EventType.CLICK, e => {
 			e.stopPropagation();
@@ -144,6 +273,49 @@ class SplitPane extends Disposable implements IGridView {
 				return;
 			}
 			this._callbacks.onToggleMaximize(this.instance);
+		}));
+
+		// Drag header to swap cells
+		this._register(dom.addDisposableListener(this._headerElement, dom.EventType.DRAG_START, (e: DragEvent) => {
+			if (!this._showHeader) {
+				e.preventDefault();
+				return;
+			}
+			activeDraggedPaneInstanceId = this.instance.instanceId;
+			this.element.classList.add('is-dragging-pane');
+			try {
+				e.dataTransfer?.setData('text/plain', String(this.instance.instanceId));
+				if (e.dataTransfer) {
+					e.dataTransfer.effectAllowed = 'move';
+				}
+			} catch {
+				// Ignore synthetic DragEvent without dataTransfer
+			}
+		}));
+		this._register(dom.addDisposableListener(this._headerElement, dom.EventType.DRAG_END, () => {
+			activeDraggedPaneInstanceId = undefined;
+			this.element.classList.remove('is-dragging-pane', 'is-drag-over');
+		}));
+		this._register(dom.addDisposableListener(this._headerElement, dom.EventType.DRAG_OVER, (e: DragEvent) => {
+			if (activeDraggedPaneInstanceId === undefined || activeDraggedPaneInstanceId === this.instance.instanceId) {
+				return;
+			}
+			e.preventDefault();
+			this.element.classList.add('is-drag-over');
+		}));
+		this._register(dom.addDisposableListener(this._headerElement, dom.EventType.DRAG_LEAVE, () => {
+			this.element.classList.remove('is-drag-over');
+		}));
+		this._register(dom.addDisposableListener(this._headerElement, dom.EventType.DROP, (e: DragEvent) => {
+			e.preventDefault();
+			this.element.classList.remove('is-drag-over');
+			const rawTransfer = e.dataTransfer?.getData('text/plain');
+			const parsedTransfer = rawTransfer ? Number.parseInt(rawTransfer, 10) : NaN;
+			const sourceId = activeDraggedPaneInstanceId ?? (Number.isFinite(parsedTransfer) ? parsedTransfer : undefined);
+			activeDraggedPaneInstanceId = undefined;
+			if (sourceId !== undefined && sourceId !== this.instance.instanceId) {
+				this._callbacks.onSwapPanes(sourceId, this.instance);
+			}
 		}));
 
 		this._bindInstance(instance);
@@ -165,11 +337,144 @@ class SplitPane extends Disposable implements IGridView {
 
 	private _bindInstance(instance: ITerminalInstance): void {
 		this._instanceDisposables.clear();
+		this._capabilityDisposables.clear();
 		this.instance = instance;
+		this._lastCommand = undefined;
+		this._detectedPort = undefined;
+		this._cmdPillWrap.hidden = true;
+		this._portPillBtn.hidden = true;
+		this._setReconnectBannerVisible(false);
+
 		instance.attachToElement(this._bodyElement);
 		this._refreshHeader();
 		this._instanceDisposables.add(instance.onTitleChanged(() => this._refreshHeader()));
 		this._instanceDisposables.add(instance.onIconChanged(() => this._refreshHeader()));
+		this._instanceDisposables.add(onDidChangeTerminalOsMetadata(() => this._refreshHeader()));
+
+		// Bind OSC 133 command detection & CWD detection capabilities (guarded for minimal test mocks)
+		const bindCapabilities = () => {
+			this._capabilityDisposables.clear();
+			const caps = instance.capabilities;
+			if (!caps || typeof caps.get !== 'function') {
+				return;
+			}
+			const cwdCap = caps.get(TerminalCapability.CwdDetection);
+			if (cwdCap) {
+				this._updateCwdBadge(cwdCap.getCwd());
+				this._capabilityDisposables.add(cwdCap.onDidChangeCwd(cwd => this._updateCwdBadge(cwd)));
+			}
+			const cmdCap = caps.get(TerminalCapability.CommandDetection);
+			if (cmdCap) {
+				this._capabilityDisposables.add(cmdCap.onCommandExecuted(() => {
+					this._cmdPillWrap.hidden = false;
+					this._cmdStatusPill.className = 'terminal-grid-pane-cmd-pill is-running';
+					this._cmdStatusPill.textContent = '⋯';
+					this._cmdSendErrBtn.hidden = true;
+				}));
+				this._capabilityDisposables.add(cmdCap.onCommandFinished(cmd => {
+					this._renderCompletedCommand(cmd);
+				}));
+				const recent = cmdCap.commands[cmdCap.commands.length - 1];
+				if (recent) {
+					this._renderCompletedCommand(recent);
+				}
+			}
+		};
+		bindCapabilities();
+		if (instance.capabilities?.onDidChangeCapabilities) {
+			this._instanceDisposables.add(instance.capabilities.onDidChangeCapabilities(() => bindCapabilities()));
+		}
+
+		// Listening port detection from line output
+		if (instance.onLineData) {
+			this._instanceDisposables.add(instance.onLineData(line => {
+				const match = LISTENING_PORT_REGEX.exec(line);
+				if (match) {
+					const port = Number.parseInt(match[1], 10);
+					if (Number.isFinite(port) && port >= 80 && port <= 65535 && port !== this._detectedPort) {
+						this._detectedPort = port;
+						this._portPillBtn.textContent = `:${port}`;
+						this._portPillBtn.title = localize('terminalGridOpenPortTooltip', "Open localhost:{0}", port);
+						this._portPillBtn.hidden = false;
+					}
+				}
+			}));
+		}
+
+		// SSH exit-255 inline reconnect banner
+		if (instance.onExit) {
+			this._instanceDisposables.add(instance.onExit(exitCode => {
+				const code = typeof exitCode === 'number'
+					? exitCode
+					: (exitCode && typeof exitCode === 'object' ? exitCode.code : undefined);
+				if (instance.shellLaunchConfig.isRemotePty && code === 255) {
+					this._setReconnectBannerVisible(true);
+				}
+			}));
+		}
+		if (instance.shellLaunchConfig.isRemotePty && instance.exitCode === 255) {
+			this._setReconnectBannerVisible(true);
+		}
+	}
+
+	private _updateCwdBadge(cwd: string | undefined): void {
+		const shortCwd = extractShortCwdLabel(cwd);
+		const titleText = this._titleLabel.textContent ?? '';
+		if (shortCwd && !titleText.toLowerCase().includes(shortCwd.toLowerCase())) {
+			this._cwdBadge.textContent = shortCwd;
+			this._cwdBadge.title = cwd ?? shortCwd;
+			this._cwdBadge.hidden = false;
+		} else {
+			this._cwdBadge.hidden = true;
+		}
+	}
+
+	private _renderCompletedCommand(cmd: ITerminalCommand): void {
+		this._lastCommand = cmd;
+		const exitCode = cmd.exitCode;
+		const durationText = formatCommandDuration(cmd.duration);
+		this._cmdPillWrap.hidden = false;
+		if (exitCode === undefined || exitCode === 0) {
+			this._cmdStatusPill.className = 'terminal-grid-pane-cmd-pill is-ok';
+			this._cmdStatusPill.textContent = durationText ? `✓ ${durationText}` : '✓';
+			this._cmdStatusPill.title = cmd.command
+				? `${cmd.command}${durationText ? ` (${durationText})` : ''}`
+				: localize('terminalGridCmdOk', "Command succeeded");
+			this._cmdSendErrBtn.hidden = true;
+		} else {
+			this._cmdStatusPill.className = 'terminal-grid-pane-cmd-pill is-err';
+			this._cmdStatusPill.textContent = `✗ Exit ${exitCode}`;
+			this._cmdStatusPill.title = cmd.command
+				? `${cmd.command} — Exit ${exitCode}${durationText ? ` (${durationText})` : ''}`
+				: localize('terminalGridCmdErr', "Command exited with code {0}", exitCode);
+			this._cmdSendErrBtn.hidden = false;
+		}
+	}
+
+	private _setReconnectBannerVisible(visible: boolean): void {
+		this._reconnectBannerVisible = visible;
+		this._reconnectBanner.hidden = !visible;
+		this.element.classList.toggle('has-reconnect-banner', visible);
+	}
+
+	private _triggerSshReconnect(withTmuxResume: boolean): void {
+		this._setReconnectBannerVisible(false);
+		this.instance.relaunch?.();
+		if (withTmuxResume) {
+			const sendTmux = () => {
+				if (!this.instance.isDisposed) {
+					void this.instance.sendText('tmux new-session -A -s main', true).catch(() => undefined);
+				}
+			};
+			if (this.instance.processReady) {
+				void this.instance.processReady.then(() => {
+					setTimeout(sendTmux, 400);
+				}, () => undefined);
+			} else {
+				setTimeout(sendTmux, 400);
+			}
+		}
+		this.instance.focus(true);
 	}
 
 	replaceInstance(newInstance: ITerminalInstance): void {
@@ -181,15 +486,29 @@ class SplitPane extends Disposable implements IGridView {
 	}
 
 	private _refreshHeader(): void {
-		const osKind = resolveTerminalOsIconKind(this.instance);
-		renderTerminalOsIcon(this._iconContainer, osKind, getTerminalOsTooltip(this.instance, osKind));
-		const hostLabel = this.instance.shellLaunchConfig.hostLabel;
+		if (shouldShowTerminalOsIcon(this.instance)) {
+			const osKind = resolveTerminalOsIconKind(this.instance);
+			renderTerminalOsIcon(
+				this._iconContainer,
+				osKind,
+				getTerminalOsTooltip(this.instance, osKind),
+				'terminal-os-icon terminal-grid-pane-os-icon',
+			);
+		} else {
+			delete this._iconContainer.dataset.os;
+			this._iconContainer.replaceChildren();
+			const customIcon = this.instance.icon ?? this.instance.shellLaunchConfig.attachPersistentProcess?.icon;
+			const iconClasses = customIcon && ThemeIcon.isThemeIcon(customIcon) ? ThemeIcon.asClassNameArray(customIcon) : [];
+			this._iconContainer.className = ['terminal-grid-pane-os-icon', ...iconClasses].join(' ');
+		}
+		const hostLabel = this.instance.shellLaunchConfig.hostLabel ?? this.instance.shellLaunchConfig.attachPersistentProcess?.hostLabel;
 		const title = this.instance.title || this.instance.shellLaunchConfig.name || localize('terminalGridUntitledPane', "Terminal");
 		const display = hostLabel && !title.toLowerCase().includes(hostLabel.toLowerCase())
 			? `${hostLabel} · ${title}`
 			: title;
 		this._titleLabel.textContent = display;
 		this._hostButton.title = localize('terminalGridSwitchPaneHostWithCurrent', "{0} — Click to switch Host or Project", display);
+		this._updateCwdBadge(this.instance.cwd);
 	}
 
 	setShowHeader(show: boolean): void {
@@ -197,6 +516,7 @@ class SplitPane extends Disposable implements IGridView {
 			return;
 		}
 		this._showHeader = show;
+		this._headerElement.draggable = show;
 		this.element.classList.toggle('has-grid-header', show);
 		if (this._lastWidth > 0 && this._lastHeight > 0) {
 			this.layout(this._lastWidth, this._lastHeight);
@@ -210,6 +530,21 @@ class SplitPane extends Disposable implements IGridView {
 
 	get isActive(): boolean {
 		return this._isActive;
+	}
+
+	setBroadcastMuted(muted: boolean): void {
+		if (this._isBroadcastMuted === muted) {
+			return;
+		}
+		this._isBroadcastMuted = muted;
+		this.element.classList.toggle('is-broadcast-muted', muted);
+		this._muteBroadcastButton.classList.toggle('is-muted', muted);
+		dom.reset(this._muteBroadcastButton, dom.$(`span${ThemeIcon.asCSSSelector(muted ? Codicon.mute : Codicon.broadcast)}`));
+		const label = muted
+			? localize('terminalGridUnmuteBroadcastBtn', "Unmute Broadcast for this Pane (Currently Muted)")
+			: localize('terminalGridMuteBroadcastBtn', "Mute Broadcast for this Pane");
+		this._muteBroadcastButton.title = label;
+		this._muteBroadcastButton.setAttribute('aria-label', label);
 	}
 
 	setMaximized(maximized: boolean): void {
@@ -298,6 +633,29 @@ class SplitPaneContainer extends Disposable {
 
 	setBroadcastVisual(enabled: boolean): void {
 		this._container.classList.toggle('terminal-group-broadcasting', enabled && this._children.length > 1);
+	}
+
+	setPaneBroadcastMuted(instance: ITerminalInstance, muted: boolean): void {
+		this._terminalToPane.get(instance)?.setBroadcastMuted(muted);
+	}
+
+	swapInstances(a: ITerminalInstance, b: ITerminalInstance): boolean {
+		if (a === b) {
+			return false;
+		}
+		const paneA = this._terminalToPane.get(a);
+		const paneB = this._terminalToPane.get(b);
+		if (!paneA || !paneB) {
+			return false;
+		}
+		a.detachFromElement();
+		b.detachFromElement();
+		this._terminalToPane.set(a, paneB);
+		this._terminalToPane.set(b, paneA);
+		paneA.replaceInstance(b);
+		paneB.replaceInstance(a);
+		this.setActiveInstance(this._activeInstance);
+		return true;
 	}
 
 	private _createGrid(initialPane: SplitPane): void {
@@ -704,11 +1062,15 @@ export class TerminalGroup extends Disposable implements ITerminalGroup {
 	private _activeInstanceIndex: number = -1;
 	private _broadcastInput = false;
 	private readonly _broadcastSuppressedCount = new Map<number, number>();
+	private readonly _broadcastMutedInstanceIds = new Set<number>();
+	private _pendingGridDimensions: { readonly rows: number; readonly cols: number } | undefined;
 
 	get terminalInstances(): ITerminalInstance[] { return this._terminalInstances; }
 
 	get gridDimensions(): { readonly rows: number; readonly cols: number } {
-		return this._splitPaneContainer?.gridDimensions ?? { rows: 1, cols: Math.max(1, this._terminalInstances.length) };
+		return this._splitPaneContainer?.gridDimensions
+			?? this._pendingGridDimensions
+			?? { rows: 1, cols: Math.max(1, this._terminalInstances.length) };
 	}
 
 	get broadcastInput(): boolean {
@@ -839,9 +1201,16 @@ export class TerminalGroup extends Disposable implements ITerminalGroup {
 	}
 
 	arrangeAsGrid(rows: number, cols: number): void {
-		this._splitPaneContainer?.arrangeAsGrid(rows, cols);
-		this._splitPaneContainer?.setActiveInstance(this.activeInstance);
-		this._splitPaneContainer?.setBroadcastVisual(this._broadcastInput);
+		const clampedRows = Math.max(1, Math.floor(rows));
+		const clampedCols = Math.max(1, Math.floor(cols));
+		if (this._splitPaneContainer) {
+			this._pendingGridDimensions = undefined;
+			this._splitPaneContainer.arrangeAsGrid(clampedRows, clampedCols);
+			this._splitPaneContainer.setActiveInstance(this.activeInstance);
+			this._splitPaneContainer.setBroadcastVisual(this._broadcastInput);
+		} else {
+			this._pendingGridDimensions = { rows: clampedRows, cols: clampedCols };
+		}
 		this._onInstancesChanged.fire();
 	}
 
@@ -879,8 +1248,48 @@ export class TerminalGroup extends Disposable implements ITerminalGroup {
 		return true;
 	}
 
+	togglePaneBroadcastMute(instance?: ITerminalInstance): boolean {
+		const target = instance ?? this.activeInstance;
+		if (!target) {
+			return false;
+		}
+		const muted = !this._broadcastMutedInstanceIds.has(target.instanceId);
+		if (muted) {
+			this._broadcastMutedInstanceIds.add(target.instanceId);
+		} else {
+			this._broadcastMutedInstanceIds.delete(target.instanceId);
+		}
+		this._splitPaneContainer?.setPaneBroadcastMuted(target, muted);
+		return muted;
+	}
+
+	isPaneBroadcastMuted(instance: ITerminalInstance): boolean {
+		return this._broadcastMutedInstanceIds.has(instance.instanceId);
+	}
+
+	swapPanes(sourceInstanceId: number, targetInstance: ITerminalInstance): boolean {
+		const srcIdx = this._terminalInstances.findIndex(inst => inst.instanceId === sourceInstanceId);
+		const dstIdx = this._terminalInstances.indexOf(targetInstance);
+		if (srcIdx === -1 || dstIdx === -1 || srcIdx === dstIdx) {
+			return false;
+		}
+		const sourceInstance = this._terminalInstances[srcIdx];
+		this._terminalInstances[srcIdx] = targetInstance;
+		this._terminalInstances[dstIdx] = sourceInstance;
+		if (this._activeInstanceIndex === srcIdx) {
+			this._activeInstanceIndex = dstIdx;
+		} else if (this._activeInstanceIndex === dstIdx) {
+			this._activeInstanceIndex = srcIdx;
+		}
+		this._splitPaneContainer?.swapInstances(sourceInstance, targetInstance);
+		this._splitPaneContainer?.setPaneBroadcastMuted(sourceInstance, this._broadcastMutedInstanceIds.has(sourceInstance.instanceId));
+		this._splitPaneContainer?.setPaneBroadcastMuted(targetInstance, this._broadcastMutedInstanceIds.has(targetInstance.instanceId));
+		this._onInstancesChanged.fire();
+		return true;
+	}
+
 	async broadcastText(text: string, shouldExecute = true): Promise<void> {
-		const targets = this._terminalInstances.filter(inst => !inst.isDisposed);
+		const targets = this._terminalInstances.filter(inst => !inst.isDisposed && !this._broadcastMutedInstanceIds.has(inst.instanceId));
 		await Promise.all(targets.map(inst => {
 			const prev = this._broadcastSuppressedCount.get(inst.instanceId) ?? 0;
 			this._broadcastSuppressedCount.set(inst.instanceId, prev + 1);
@@ -902,6 +1311,7 @@ export class TerminalGroup extends Disposable implements ITerminalGroup {
 		this._instanceDisposables.clear();
 		this._terminalInstances = [];
 		this._broadcastSuppressedCount.clear();
+		this._broadcastMutedInstanceIds.clear();
 		this._onInstancesChanged.fire();
 		this._splitPaneContainer?.dispose();
 		super.dispose();
@@ -917,9 +1327,11 @@ export class TerminalGroup extends Disposable implements ITerminalGroup {
 	getLayoutInfo(isActive: boolean): ITerminalTabLayoutInfoById {
 		const instances = this.terminalInstances.filter(instance => isNumber(instance.persistentProcessId) && instance.shouldPersist);
 		const totalSize = instances.map(t => this._splitPaneContainer?.getPaneSize(t) || 0).reduce((total, size) => total += size, 0);
+		const dims = this.gridDimensions;
 		return {
 			isActive: isActive,
 			activePersistentProcessId: this.activeInstance ? this.activeInstance.persistentProcessId : undefined,
+			...(instances.length > 1 && (dims.rows > 1 || dims.cols > 1) ? { gridDimensions: { rows: dims.rows, cols: dims.cols } } : {}),
 			terminals: instances.map(t => {
 				return {
 					relativeSize: totalSize > 0 ? this._splitPaneContainer!.getPaneSize(t) / totalSize : 0,
@@ -954,7 +1366,7 @@ export class TerminalGroup extends Disposable implements ITerminalGroup {
 			return;
 		}
 		for (const sibling of this._terminalInstances) {
-			if (sibling === source || sibling.isDisposed) {
+			if (sibling === source || sibling.isDisposed || this._broadcastMutedInstanceIds.has(sibling.instanceId)) {
 				continue;
 			}
 			const prev = this._broadcastSuppressedCount.get(sibling.instanceId) ?? 0;
@@ -987,6 +1399,7 @@ export class TerminalGroup extends Disposable implements ITerminalGroup {
 		const wasActiveInstance = instance === this.activeInstance;
 		this._terminalInstances.splice(index, 1);
 		this._broadcastSuppressedCount.delete(instance.instanceId);
+		this._broadcastMutedInstanceIds.delete(instance.instanceId);
 
 		// Adjust focus if the instance was active
 		if (wasActiveInstance && this._terminalInstances.length > 0) {
@@ -1002,8 +1415,11 @@ export class TerminalGroup extends Disposable implements ITerminalGroup {
 		this._splitPaneContainer?.remove(instance);
 		this._splitPaneContainer?.setActiveInstance(this.activeInstance);
 
-		if (this._terminalInstances.length <= 1 && this._broadcastInput) {
-			this.broadcastInput = false;
+		if (this._terminalInstances.length <= 1) {
+			this._pendingGridDimensions = undefined;
+			if (this._broadcastInput) {
+				this.broadcastInput = false;
+			}
 		}
 
 		// Fire events and dispose group if it was the last instance
@@ -1044,7 +1460,7 @@ export class TerminalGroup extends Disposable implements ITerminalGroup {
 				const item = instances[i];
 				this._splitPaneContainer.split(item, index + (position === 'before' ? i : 0));
 			}
-			if (dims.rows > 1 && dims.cols > 1) {
+			if (dims.rows > 1) {
 				this._splitPaneContainer.arrangeAsGrid(dims.rows, dims.cols);
 			}
 		}
@@ -1108,6 +1524,39 @@ export class TerminalGroup extends Disposable implements ITerminalGroup {
 				onToggleMaximize: instance => {
 					this.toggleMaximizePane(instance);
 				},
+				onToggleBroadcastMute: instance => this.togglePaneBroadcastMute(instance),
+				onSwapPanes: (sourceInstanceId, targetInstance) => {
+					this.swapPanes(sourceInstanceId, targetInstance);
+				},
+				onDetachToWindow: instance => {
+					void this._commandService.executeCommand(TerminalCommandId.MoveIntoNewWindow, instance);
+				},
+				onCopyCommandOutput: (_instance, command) => {
+					const output = command.getOutput?.() ?? '';
+					if (output) {
+						this._writeToClipboard(output);
+					} else {
+						void this._commandService.executeCommand(TerminalCommandId.CopyLastCommandOutput);
+					}
+				},
+				onRerunCommand: (instance, command) => {
+					if (command.command) {
+						void instance.sendText(command.command, true);
+					}
+				},
+				onSendCommandError: (instance, command) => {
+					const output = command.getOutput?.() ?? '';
+					const payload = [
+						`### Terminal Command Failed (Exit ${command.exitCode ?? 'non-zero'})`,
+						command.command ? `\`$ ${command.command}\`` : '',
+						output ? `\`\`\`\n${output.slice(-4000)}\n\`\`\`` : '',
+					].filter(Boolean).join('\n\n');
+					this._writeToClipboard(payload);
+					void instance.focus(true);
+				},
+				onOpenPort: (_instance, port) => {
+					this._openDetectedPort(port);
+				},
 				onClose: instance => {
 					instance.dispose();
 				},
@@ -1131,6 +1580,11 @@ export class TerminalGroup extends Disposable implements ITerminalGroup {
 				const prev = i > 0 ? this.terminalInstances[i - 1] : undefined;
 				this._splitPaneContainer!.split(instance, i, prev);
 			});
+			if (this._pendingGridDimensions && this.terminalInstances.length > 1) {
+				const pending = this._pendingGridDimensions;
+				this._pendingGridDimensions = undefined;
+				this._splitPaneContainer.arrangeAsGrid(pending.rows, pending.cols);
+			}
 			this._splitPaneContainer.setActiveInstance(this.activeInstance);
 			this._splitPaneContainer.setBroadcastVisual(this._broadcastInput);
 		}
@@ -1268,5 +1722,24 @@ export class TerminalGroup extends Disposable implements ITerminalGroup {
 		}
 
 		this._splitPaneContainer.resizePanes(relativeSizes);
+	}
+
+	private _writeToClipboard(text: string): void {
+		try {
+			const clipboard = this._instantiationService.invokeFunction(accessor => accessor.get(IClipboardService));
+			void clipboard.writeText(text);
+		} catch {
+			// Best effort in minimal test environments
+		}
+	}
+
+	private _openDetectedPort(port: number): void {
+		const url = URI.parse(`http://127.0.0.1:${port}`);
+		try {
+			const opener = this._instantiationService.invokeFunction(accessor => accessor.get(IOpenerService));
+			void opener.open(url, { openExternal: false });
+		} catch {
+			void this._commandService.executeCommand('vscode.open', url);
+		}
 	}
 }

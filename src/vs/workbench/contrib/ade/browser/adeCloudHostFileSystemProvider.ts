@@ -3,13 +3,16 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
+import { VSBuffer } from '../../../../base/common/buffer.js';
+import { CancellationToken } from '../../../../base/common/cancellation.js';
 import { Codicon } from '../../../../base/common/codicons.js';
 import { Emitter, Event } from '../../../../base/common/event.js';
 import { matchesFuzzy } from '../../../../base/common/filters.js';
-import { Disposable, DisposableStore, IDisposable } from '../../../../base/common/lifecycle.js';
+import { Disposable, DisposableStore, IDisposable, toDisposable } from '../../../../base/common/lifecycle.js';
 import { Schemas } from '../../../../base/common/network.js';
 import { posix } from '../../../../base/common/path.js';
 import { basename, joinPath } from '../../../../base/common/resources.js';
+import { newWriteableStream, ReadableStreamEvents } from '../../../../base/common/stream.js';
 import { ThemeIcon } from '../../../../base/common/themables.js';
 import { URI } from '../../../../base/common/uri.js';
 import { ILanguageService } from '../../../../editor/common/languages/language.js';
@@ -48,8 +51,10 @@ import {
 	IFileChange,
 	IFileDeleteOptions,
 	IFileOverwriteOptions,
+	IFileReadStreamOptions,
 	IFileService,
 	IFileSystemProviderWithFileFolderCopyCapability,
+	IFileSystemProviderWithFileReadStreamCapability,
 	IFileSystemProviderWithFileReadWriteCapability,
 	IFileWriteOptions,
 	IStat,
@@ -60,6 +65,16 @@ import { ILabelService } from '../../../../platform/label/common/label.js';
 import { INotificationService } from '../../../../platform/notification/common/notification.js';
 import { IQuickInputButton, IQuickInputService, IQuickPickItem, IQuickPickSeparator } from '../../../../platform/quickinput/common/quickInput.js';
 import { IWorkbenchContribution } from '../../../common/contributions.js';
+
+function toUint8Array(value: unknown): Uint8Array {
+	if (value instanceof VSBuffer) {
+		return value.buffer instanceof Uint8Array ? value.buffer : new Uint8Array(0);
+	}
+	if (value instanceof Uint8Array) {
+		return value;
+	}
+	return new Uint8Array(0);
+}
 
 function toVsFileType(kind: 'file' | 'directory' | 'symlink' | 'unknown'): FileType {
 	switch (kind) {
@@ -94,12 +109,71 @@ function mapRemoteFsError(err: unknown): Error {
 	return createFileSystemProviderError(msg, FileSystemProviderErrorCode.Unavailable);
 }
 
+export interface IAexusSshFileSystemProviderOptions {
+	readonly cacheFreshTtlMs?: number;
+	readonly cacheStaleTtlMs?: number;
+	readonly activeWatchPollMs?: number;
+	readonly idleWatchPollMs?: number;
+	readonly idleThresholdMs?: number;
+	readonly isFocused?: () => boolean;
+	readonly now?: () => number;
+}
+
+export function computeWatchSignatureChange(
+	prev: string | undefined,
+	next: string | undefined,
+	hasBaseline: boolean,
+): FileChangeType | undefined {
+	if (!hasBaseline || prev === next) {
+		return undefined;
+	}
+	if (prev === undefined && next !== undefined) {
+		return FileChangeType.ADDED;
+	}
+	if (prev !== undefined && next === undefined) {
+		return FileChangeType.DELETED;
+	}
+	return FileChangeType.UPDATED;
+}
+
+interface ICacheEntry<T> {
+	readonly value: T;
+	readonly fetchedAt: number;
+}
+
+interface IWatchEntry {
+	readonly resource: URI;
+	readonly authority: string;
+	readonly path: string;
+	readonly key: string;
+	readonly recursive: boolean;
+}
+
+function normalizeCachePath(rawPath: string | undefined): string {
+	const p = rawPath || '/';
+	return p.length > 1 ? p.replace(/\/+$/, '') : p;
+}
+
+function makeCacheKey(authority: string, rawPath: string | undefined): string {
+	return `${authority.toLowerCase()}\0${normalizeCachePath(rawPath)}`;
+}
+
 export class AexusSshFileSystemProvider extends Disposable implements
 	IFileSystemProviderWithFileReadWriteCapability,
+	IFileSystemProviderWithFileReadStreamCapability,
 	IFileSystemProviderWithFileFolderCopyCapability {
+
+	private static readonly STREAM_CHUNK_SIZE = 64 * 1024;
+	private static readonly DEFAULT_CACHE_FRESH_TTL_MS = 2_000;
+	private static readonly DEFAULT_CACHE_STALE_TTL_MS = 10_000;
+	private static readonly DEFAULT_ACTIVE_WATCH_POLL_MS = 2_500;
+	private static readonly DEFAULT_IDLE_WATCH_POLL_MS = 15_000;
+	private static readonly DEFAULT_IDLE_THRESHOLD_MS = 30_000;
+	private static readonly MAX_CACHE_ENTRIES = 2_000;
 
 	readonly capabilities =
 		FileSystemProviderCapabilities.FileReadWrite
+		| FileSystemProviderCapabilities.FileReadStream
 		| FileSystemProviderCapabilities.FileFolderCopy
 		| FileSystemProviderCapabilities.PathCaseSensitive;
 
@@ -108,41 +182,374 @@ export class AexusSshFileSystemProvider extends Disposable implements
 	private readonly _onDidChangeFile = this._register(new Emitter<readonly IFileChange[]>());
 	readonly onDidChangeFile = this._onDidChangeFile.event;
 
-	constructor(private readonly backend: IAdeCloudHostBackendService) {
+	private readonly cacheFreshTtlMs: number;
+	private readonly cacheStaleTtlMs: number;
+	private readonly activeWatchPollMs: number;
+	private readonly idleWatchPollMs: number;
+	private readonly idleThresholdMs: number;
+	private readonly isFocusedFn: () => boolean;
+	private readonly nowFn: () => number;
+
+	private readonly statCache = new Map<string, ICacheEntry<IStat>>();
+	private readonly readdirCache = new Map<string, ICacheEntry<[string, FileType][]>>();
+	private readonly statInFlight = new Map<string, Promise<IStat>>();
+	private readonly readdirInFlight = new Map<string, Promise<[string, FileType][]>>();
+	private mutationEpoch = 0;
+
+	private nextWatchId = 1;
+	private readonly watches = new Map<number, IWatchEntry>();
+	private readonly watchSignatures = new Map<string, string | undefined>();
+	private readonly initializedWatchKeys = new Set<string>();
+	private watchPollTimer: ReturnType<typeof setTimeout> | undefined;
+	private watchPollInFlight = false;
+	private lastActivityAt: number;
+	private windowFocused = true;
+
+	constructor(
+		private readonly backend: IAdeCloudHostBackendService,
+		options?: IAexusSshFileSystemProviderOptions,
+	) {
 		super();
+		this.cacheFreshTtlMs = options?.cacheFreshTtlMs ?? AexusSshFileSystemProvider.DEFAULT_CACHE_FRESH_TTL_MS;
+		this.cacheStaleTtlMs = Math.max(this.cacheFreshTtlMs, options?.cacheStaleTtlMs ?? AexusSshFileSystemProvider.DEFAULT_CACHE_STALE_TTL_MS);
+		this.activeWatchPollMs = options?.activeWatchPollMs ?? AexusSshFileSystemProvider.DEFAULT_ACTIVE_WATCH_POLL_MS;
+		this.idleWatchPollMs = options?.idleWatchPollMs ?? AexusSshFileSystemProvider.DEFAULT_IDLE_WATCH_POLL_MS;
+		this.idleThresholdMs = options?.idleThresholdMs ?? AexusSshFileSystemProvider.DEFAULT_IDLE_THRESHOLD_MS;
+		this.nowFn = options?.now ?? (() => Date.now());
+		this.lastActivityAt = this.nowFn();
+
+		if (options?.isFocused) {
+			this.isFocusedFn = options.isFocused;
+		} else {
+			this.windowFocused = typeof document !== 'undefined' && typeof document.hasFocus === 'function' ? document.hasFocus() : true;
+			if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+				const onFocus = () => {
+					this.windowFocused = true;
+					this.touchActivity();
+					this.rescheduleWatchPollIfNeeded();
+				};
+				const onBlur = () => {
+					this.windowFocused = false;
+				};
+				window.addEventListener('focus', onFocus);
+				window.addEventListener('blur', onBlur);
+				this._register(toDisposable(() => {
+					window.removeEventListener('focus', onFocus);
+					window.removeEventListener('blur', onBlur);
+				}));
+			}
+			this.isFocusedFn = () => {
+				if (typeof document !== 'undefined' && document.hidden) {
+					return false;
+				}
+				return this.windowFocused;
+			};
+		}
+
+		this._register(toDisposable(() => {
+			this.clearWatchPollTimer();
+			this.watches.clear();
+			this.watchSignatures.clear();
+			this.initializedWatchKeys.clear();
+		}));
 	}
 
-	watch(_resource: URI, _opts: IWatchOptions): IDisposable {
-		return Disposable.None;
+	private touchActivity(): void {
+		this.lastActivityAt = this.nowFn();
+	}
+
+	private getWatchPollIntervalMs(): number {
+		const focused = this.isFocusedFn();
+		const idleMs = this.nowFn() - this.lastActivityAt;
+		if (!focused || idleMs >= this.idleThresholdMs) {
+			return this.idleWatchPollMs;
+		}
+		return this.activeWatchPollMs;
+	}
+
+	private clearWatchPollTimer(): void {
+		if (this.watchPollTimer !== undefined) {
+			clearTimeout(this.watchPollTimer);
+			this.watchPollTimer = undefined;
+		}
+	}
+
+	private scheduleWatchPoll(): void {
+		if (this.watchPollTimer !== undefined || this.watches.size === 0 || !this.backend.remoteBatchProbe) {
+			return;
+		}
+		const delay = this.getWatchPollIntervalMs();
+		this.watchPollTimer = setTimeout(() => {
+			this.watchPollTimer = undefined;
+			void this.pollWatchedResourcesNow().finally(() => {
+				if (this.watches.size > 0) {
+					this.scheduleWatchPoll();
+				}
+			});
+		}, delay);
+	}
+
+	private rescheduleWatchPollIfNeeded(): void {
+		if (this.watches.size === 0 || !this.backend.remoteBatchProbe || this.watchPollTimer === undefined) {
+			return;
+		}
+		this.clearWatchPollTimer();
+		this.scheduleWatchPoll();
+	}
+
+	watch(resource: URI, opts: IWatchOptions): IDisposable {
+		if (!this.backend.remoteBatchProbe) {
+			return Disposable.None;
+		}
+		const id = this.nextWatchId++;
+		const normPath = normalizeCachePath(resource.path);
+		const key = makeCacheKey(resource.authority, normPath);
+		this.watches.set(id, {
+			resource,
+			authority: resource.authority,
+			path: normPath,
+			key,
+			recursive: Boolean(opts.recursive),
+		});
+		this.scheduleWatchPoll();
+		return toDisposable(() => {
+			const removed = this.watches.get(id);
+			this.watches.delete(id);
+			if (removed) {
+				let stillWatched = false;
+				for (const w of this.watches.values()) {
+					if (w.key === removed.key) {
+						stillWatched = true;
+						break;
+					}
+				}
+				if (!stillWatched) {
+					this.watchSignatures.delete(removed.key);
+					this.initializedWatchKeys.delete(removed.key);
+				}
+			}
+			if (this.watches.size === 0) {
+				this.clearWatchPollTimer();
+			}
+		});
+	}
+
+	async pollWatchedResourcesNow(): Promise<void> {
+		if (this.watchPollInFlight || this.watches.size === 0 || !this.backend.remoteBatchProbe) {
+			return;
+		}
+		this.watchPollInFlight = true;
+		try {
+			const byHost = new Map<string, { readonly authority: string; readonly entriesByPath: Map<string, IWatchEntry> }>();
+			for (const entry of this.watches.values()) {
+				const hostKey = entry.authority.toLowerCase();
+				let group = byHost.get(hostKey);
+				if (!group) {
+					group = { authority: entry.authority, entriesByPath: new Map() };
+					byHost.set(hostKey, group);
+				}
+				if (!group.entriesByPath.has(entry.path)) {
+					group.entriesByPath.set(entry.path, entry);
+				}
+			}
+
+			const allChanges: IFileChange[] = [];
+			await Promise.all([...byHost.values()].map(async group => {
+				const filePaths = [...group.entriesByPath.keys()];
+				if (filePaths.length === 0) {
+					return;
+				}
+				try {
+					const probe = await this.backend.remoteBatchProbe!(group.authority, { filePaths });
+					for (const fp of filePaths) {
+						const entry = group.entriesByPath.get(fp);
+						if (!entry) {
+							continue;
+						}
+						const sigFromProbe = probe.fileSignature?.[fp];
+						const mtimeFromProbe = probe.fileMtime[fp];
+						const nextSig = sigFromProbe ?? (mtimeFromProbe !== undefined ? String(mtimeFromProbe) : undefined);
+						const hasBaseline = this.initializedWatchKeys.has(entry.key);
+						const prevSig = this.watchSignatures.get(entry.key);
+						const changeType = computeWatchSignatureChange(prevSig, nextSig, hasBaseline);
+						this.watchSignatures.set(entry.key, nextSig);
+						this.initializedWatchKeys.add(entry.key);
+						if (changeType !== undefined) {
+							this.invalidateCacheFor(entry.resource, changeType === FileChangeType.DELETED);
+							allChanges.push({ type: changeType, resource: entry.resource });
+						}
+					}
+				} catch {
+					// Transient SSH probe failure: keep existing baseline and retry on next heartbeat
+				}
+			}));
+
+			if (allChanges.length > 0) {
+				this._onDidChangeFile.fire(allChanges);
+			}
+		} finally {
+			this.watchPollInFlight = false;
+		}
+	}
+
+	private evictIfNeeded<T>(cache: Map<string, ICacheEntry<T>>): void {
+		if (cache.size <= AexusSshFileSystemProvider.MAX_CACHE_ENTRIES) {
+			return;
+		}
+		const toDelete = cache.size - AexusSshFileSystemProvider.MAX_CACHE_ENTRIES;
+		let count = 0;
+		for (const k of cache.keys()) {
+			cache.delete(k);
+			if (++count >= toDelete) {
+				break;
+			}
+		}
+	}
+
+	private invalidateCacheFor(resource: URI, includeDescendants = false): void {
+		this.mutationEpoch++;
+		const auth = resource.authority.toLowerCase();
+		const normPath = normalizeCachePath(resource.path);
+		const exactKey = `${auth}\0${normPath}`;
+		this.statCache.delete(exactKey);
+		this.readdirCache.delete(exactKey);
+		this.statInFlight.delete(exactKey);
+		this.readdirInFlight.delete(exactKey);
+
+		const parentPath = normPath === '/' ? '/' : normalizeCachePath(posix.dirname(normPath));
+		const parentKey = `${auth}\0${parentPath}`;
+		this.statCache.delete(parentKey);
+		this.readdirCache.delete(parentKey);
+		this.statInFlight.delete(parentKey);
+		this.readdirInFlight.delete(parentKey);
+
+		if (includeDescendants) {
+			const prefix = normPath === '/' ? `${auth}\0/` : `${auth}\0${normPath}/`;
+			for (const k of [...this.statCache.keys()]) {
+				if (k.startsWith(prefix)) {
+					this.statCache.delete(k);
+				}
+			}
+			for (const k of [...this.readdirCache.keys()]) {
+				if (k.startsWith(prefix)) {
+					this.readdirCache.delete(k);
+				}
+			}
+			for (const k of [...this.statInFlight.keys()]) {
+				if (k.startsWith(prefix)) {
+					this.statInFlight.delete(k);
+				}
+			}
+			for (const k of [...this.readdirInFlight.keys()]) {
+				if (k.startsWith(prefix)) {
+					this.readdirInFlight.delete(k);
+				}
+			}
+		}
+	}
+
+	private fetchStatSingleflight(key: string, resource: URI): Promise<IStat> {
+		const existing = this.statInFlight.get(key);
+		if (existing) {
+			return existing;
+		}
+		const epoch = this.mutationEpoch;
+		const promise = (async () => {
+			try {
+				const res = await this.backend.remoteStat(resource.authority, resource.path || '/');
+				const stat: IStat = {
+					type: toVsFileType(res.type),
+					ctime: res.ctime,
+					mtime: res.mtime,
+					size: res.size,
+					permissions: res.readonly ? FilePermission.Readonly : undefined,
+				};
+				if (this.mutationEpoch === epoch) {
+					this.statCache.set(key, { value: stat, fetchedAt: this.nowFn() });
+					this.evictIfNeeded(this.statCache);
+				}
+				return stat;
+			} catch (err) {
+				throw mapRemoteFsError(err);
+			}
+		})();
+		this.statInFlight.set(key, promise);
+		promise.finally(() => {
+			if (this.statInFlight.get(key) === promise) {
+				this.statInFlight.delete(key);
+			}
+		}).catch(() => undefined);
+		return promise;
+	}
+
+	private fetchReaddirSingleflight(key: string, resource: URI): Promise<[string, FileType][]> {
+		const existing = this.readdirInFlight.get(key);
+		if (existing) {
+			return existing;
+		}
+		const epoch = this.mutationEpoch;
+		const promise = (async () => {
+			try {
+				const entries = await this.backend.remoteReadDir(resource.authority, resource.path || '/');
+				const mapped: [string, FileType][] = entries.map(entry => [entry.name, toVsFileType(entry.type)]);
+				if (this.mutationEpoch === epoch) {
+					this.readdirCache.set(key, { value: mapped, fetchedAt: this.nowFn() });
+					this.evictIfNeeded(this.readdirCache);
+				}
+				return mapped;
+			} catch (err) {
+				throw mapRemoteFsError(err);
+			}
+		})();
+		this.readdirInFlight.set(key, promise);
+		promise.finally(() => {
+			if (this.readdirInFlight.get(key) === promise) {
+				this.readdirInFlight.delete(key);
+			}
+		}).catch(() => undefined);
+		return promise;
 	}
 
 	async stat(resource: URI): Promise<IStat> {
-		try {
-			const res = await this.backend.remoteStat(resource.authority, resource.path || '/');
-			return {
-				type: toVsFileType(res.type),
-				ctime: res.ctime,
-				mtime: res.mtime,
-				size: res.size,
-				permissions: res.readonly ? FilePermission.Readonly : undefined,
-			};
-		} catch (err) {
-			throw mapRemoteFsError(err);
+		this.touchActivity();
+		const key = makeCacheKey(resource.authority, resource.path);
+		const cached = this.statCache.get(key);
+		if (cached) {
+			const age = this.nowFn() - cached.fetchedAt;
+			if (age <= this.cacheFreshTtlMs) {
+				return cached.value;
+			}
+			if (age <= this.cacheStaleTtlMs) {
+				void this.fetchStatSingleflight(key, resource).catch(() => undefined);
+				return cached.value;
+			}
 		}
+		return this.fetchStatSingleflight(key, resource);
 	}
 
 	async readdir(resource: URI): Promise<[string, FileType][]> {
-		try {
-			const entries = await this.backend.remoteReadDir(resource.authority, resource.path || '/');
-			return entries.map(entry => [entry.name, toVsFileType(entry.type)]);
-		} catch (err) {
-			throw mapRemoteFsError(err);
+		this.touchActivity();
+		const key = makeCacheKey(resource.authority, resource.path);
+		const cached = this.readdirCache.get(key);
+		if (cached) {
+			const age = this.nowFn() - cached.fetchedAt;
+			if (age <= this.cacheFreshTtlMs) {
+				return cached.value.map(([n, t]) => [n, t]);
+			}
+			if (age <= this.cacheStaleTtlMs) {
+				void this.fetchReaddirSingleflight(key, resource).catch(() => undefined);
+				return cached.value.map(([n, t]) => [n, t]);
+			}
 		}
+		const result = await this.fetchReaddirSingleflight(key, resource);
+		return result.map(([n, t]) => [n, t]);
 	}
 
 	async mkdir(resource: URI): Promise<void> {
+		this.touchActivity();
 		try {
 			await this.backend.remoteMkdir(resource.authority, resource.path);
+			this.invalidateCacheFor(resource, false);
 			this._onDidChangeFile.fire([{ type: FileChangeType.ADDED, resource }]);
 		} catch (err) {
 			throw mapRemoteFsError(err);
@@ -150,21 +557,101 @@ export class AexusSshFileSystemProvider extends Disposable implements
 	}
 
 	async readFile(resource: URI): Promise<Uint8Array> {
+		this.touchActivity();
 		try {
 			const buf = await this.backend.remoteReadFile(resource.authority, resource.path);
-			return buf.buffer;
+			return toUint8Array(buf);
 		} catch (err) {
 			throw mapRemoteFsError(err);
 		}
 	}
 
+	readFileStream(resource: URI, opts: IFileReadStreamOptions, token: CancellationToken): ReadableStreamEvents<Uint8Array> {
+		this.touchActivity();
+		const stream = newWriteableStream<Uint8Array>(data => VSBuffer.concat(data.map(d => VSBuffer.wrap(d))).buffer);
+		const chunkSize = AexusSshFileSystemProvider.STREAM_CHUNK_SIZE;
+
+		void (async () => {
+			try {
+				let offset = Math.max(0, opts.position ?? 0);
+				let remaining = opts.length !== undefined ? Math.max(0, opts.length) : undefined;
+				let totalBytesRead = 0;
+
+				if (this.backend.remoteReadFileChunk) {
+					while (!token.isCancellationRequested) {
+						if (remaining !== undefined && remaining <= 0) {
+							break;
+						}
+						const toRead = remaining !== undefined ? Math.min(chunkSize, remaining) : chunkSize;
+						const { data, eof } = await this.backend.remoteReadFileChunk(resource.authority, resource.path, offset, toRead);
+						if (token.isCancellationRequested) {
+							break;
+						}
+						const bytes = toUint8Array(data);
+						if (bytes.byteLength > 0) {
+							totalBytesRead += bytes.byteLength;
+							if (typeof opts.limits?.size === 'number' && totalBytesRead > opts.limits.size) {
+								stream.error(createFileSystemProviderError(
+									`File exceeds maximum size limit (${opts.limits.size} bytes)`,
+									FileSystemProviderErrorCode.FileTooLarge,
+								));
+								stream.end();
+								return;
+							}
+							await stream.write(bytes);
+							offset += bytes.byteLength;
+							if (remaining !== undefined) {
+								remaining -= bytes.byteLength;
+							}
+						}
+						if (eof || bytes.byteLength === 0) {
+							break;
+						}
+					}
+					stream.end();
+					return;
+				}
+
+				// Fallback when backend stub only implements remoteReadFile: emit in 64KB chunks
+				const full = await this.backend.remoteReadFile(resource.authority, resource.path);
+				if (token.isCancellationRequested) {
+					stream.end();
+					return;
+				}
+				const raw = full.buffer;
+				const start = Math.min(offset, raw.byteLength);
+				const end = remaining !== undefined ? Math.min(start + remaining, raw.byteLength) : raw.byteLength;
+				const totalSliceLen = end - start;
+				if (typeof opts.limits?.size === 'number' && totalSliceLen > opts.limits.size) {
+					stream.error(createFileSystemProviderError(
+						`File exceeds maximum size limit (${opts.limits.size} bytes)`,
+						FileSystemProviderErrorCode.FileTooLarge,
+					));
+					stream.end();
+					return;
+				}
+				for (let pos = start; pos < end && !token.isCancellationRequested; pos += chunkSize) {
+					const sliceEnd = Math.min(pos + chunkSize, end);
+					await stream.write(raw.subarray(pos, sliceEnd));
+				}
+				stream.end();
+			} catch (err) {
+				stream.error(mapRemoteFsError(err));
+				stream.end();
+			}
+		})();
+
+		return stream;
+	}
+
 	async writeFile(resource: URI, content: Uint8Array, opts: IFileWriteOptions): Promise<void> {
+		this.touchActivity();
 		try {
-			const { VSBuffer } = await import('../../../../base/common/buffer.js');
 			await this.backend.remoteWriteFile(resource.authority, resource.path, VSBuffer.wrap(content), {
 				create: opts.create,
 				overwrite: opts.overwrite,
 			});
+			this.invalidateCacheFor(resource, false);
 			this._onDidChangeFile.fire([{ type: FileChangeType.UPDATED, resource }]);
 		} catch (err) {
 			throw mapRemoteFsError(err);
@@ -172,8 +659,10 @@ export class AexusSshFileSystemProvider extends Disposable implements
 	}
 
 	async delete(resource: URI, opts: IFileDeleteOptions): Promise<void> {
+		this.touchActivity();
 		try {
 			await this.backend.remoteDelete(resource.authority, resource.path, opts.recursive);
+			this.invalidateCacheFor(resource, opts.recursive);
 			this._onDidChangeFile.fire([{ type: FileChangeType.DELETED, resource }]);
 		} catch (err) {
 			throw mapRemoteFsError(err);
@@ -181,14 +670,16 @@ export class AexusSshFileSystemProvider extends Disposable implements
 	}
 
 	async rename(from: URI, to: URI, opts: IFileOverwriteOptions): Promise<void> {
+		this.touchActivity();
 		try {
 			if (from.authority !== to.authority) {
-				const bytes = await this.readFile(from);
-				await this.writeFile(to, bytes, { create: true, overwrite: opts.overwrite, unlock: false, atomic: false });
+				await this.copy(from, to, opts);
 				await this.delete(from, { recursive: true, useTrash: false, atomic: false });
 				return;
 			}
 			await this.backend.remoteRename(from.authority, from.path, to.path, opts.overwrite);
+			this.invalidateCacheFor(from, true);
+			this.invalidateCacheFor(to, true);
 			this._onDidChangeFile.fire([
 				{ type: FileChangeType.DELETED, resource: from },
 				{ type: FileChangeType.ADDED, resource: to },
@@ -199,13 +690,24 @@ export class AexusSshFileSystemProvider extends Disposable implements
 	}
 
 	async copy(from: URI, to: URI, opts: IFileOverwriteOptions): Promise<void> {
+		this.touchActivity();
 		try {
 			if (from.authority !== to.authority) {
+				if (this.backend.remoteCrossHostCopy) {
+					const srcStat = await this.stat(from);
+					if (srcStat.type === FileType.Directory) {
+						await this.backend.remoteCrossHostCopy(from.authority, from.path, to.authority, to.path, opts.overwrite);
+						this.invalidateCacheFor(to, true);
+						this._onDidChangeFile.fire([{ type: FileChangeType.ADDED, resource: to }]);
+						return;
+					}
+				}
 				const bytes = await this.readFile(from);
 				await this.writeFile(to, bytes, { create: true, overwrite: opts.overwrite, unlock: false, atomic: false });
 				return;
 			}
 			await this.backend.remoteCopy(from.authority, from.path, to.path, opts.overwrite);
+			this.invalidateCacheFor(to, true);
 			this._onDidChangeFile.fire([{ type: FileChangeType.ADDED, resource: to }]);
 		} catch (err) {
 			throw mapRemoteFsError(err);
@@ -215,6 +717,9 @@ export class AexusSshFileSystemProvider extends Disposable implements
 	notifyExternalChanges(resources: readonly URI[]): void {
 		if (resources.length === 0) {
 			return;
+		}
+		for (const resource of resources) {
+			this.invalidateCacheFor(resource, true);
 		}
 		this._onDidChangeFile.fire(resources.map(resource => ({ type: FileChangeType.UPDATED, resource })));
 	}
@@ -601,28 +1106,44 @@ async function browseRemoteFolderOnCloudHostWithBack(
 				qp.validationMessage = localize('adeCloudPickWinDriveValidation', "Please select a Windows drive (e.g. /C:/) or folder first.");
 				return;
 			}
+			// Avoid duplicate remoteStat when dirCache already confirms the directory (or its parent entry).
+			let knownDirFromCache = dirCache.has(norm);
+			if (!knownDirFromCache && norm !== '/') {
+				const parentDir = posix.dirname(norm);
+				const baseName = posix.basename(norm);
+				const parentEntries = dirCache.get(parentDir);
+				const cachedEntry = parentEntries?.find(e => e.name === baseName);
+				if (cachedEntry?.type === 'directory') {
+					knownDirFromCache = true;
+				} else if (cachedEntry?.type === 'file') {
+					qp.validationMessage = localize('adeCloudTargetIsFileValidation', "'{0}' is a file. Please select a folder.", norm);
+					return;
+				}
+			}
 			qp.busy = true;
-			try {
-				const st = await backend.remoteStat(host.alias, norm);
-				if (st.type === 'file') {
-					qp.busy = false;
-					qp.validationMessage = localize('adeCloudTargetIsFileValidation', "'{0}' is a file. Please select a folder.", norm);
-					return;
+			if (!knownDirFromCache) {
+				try {
+					const st = await backend.remoteStat(host.alias, norm);
+					if (st.type === 'file') {
+						qp.busy = false;
+						qp.validationMessage = localize('adeCloudTargetIsFileValidation', "'{0}' is a file. Please select a folder.", norm);
+						return;
+					}
+				} catch (err) {
+					const msg = err instanceof Error ? err.message : String(err);
+					if (msg.includes('[EISDIR]')) {
+						// Directory confirmed
+					} else if (msg.includes('[ENOTDIR]')) {
+						qp.busy = false;
+						qp.validationMessage = localize('adeCloudTargetIsFileValidation', "'{0}' is a file. Please select a folder.", norm);
+						return;
+					} else if (msg.includes('[ENOENT]')) {
+						qp.busy = false;
+						qp.validationMessage = localize('adeCloudFolderDoesNotExistValidation', "Folder '{0}' does not exist yet — select 'Create & Add as Project' below or edit the path.", norm);
+						return;
+					}
+					// For offline/unimplemented stat stubs, allow confirming the normalized path directly.
 				}
-			} catch (err) {
-				const msg = err instanceof Error ? err.message : String(err);
-				if (msg.includes('[EISDIR]')) {
-					// Directory confirmed
-				} else if (msg.includes('[ENOTDIR]')) {
-					qp.busy = false;
-					qp.validationMessage = localize('adeCloudTargetIsFileValidation', "'{0}' is a file. Please select a folder.", norm);
-					return;
-				} else if (msg.includes('[ENOENT]')) {
-					qp.busy = false;
-					qp.validationMessage = localize('adeCloudFolderDoesNotExistValidation', "Folder '{0}' does not exist yet — select 'Create & Add as Project' below or edit the path.", norm);
-					return;
-				}
-				// For offline/unimplemented stat stubs, allow confirming the normalized path directly.
 			}
 			await backend.recordRecentDirectory(host.id, norm);
 			finish(buildCloudProjectUri(host.alias, norm, hostOs));

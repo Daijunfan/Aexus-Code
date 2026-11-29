@@ -23,13 +23,14 @@
 }
 
 .monaco-workbench.hc-light {
-	--ade-deck-accent: var(--vscode-contrastActiveBorder, #1D4ED8);
-	--ade-deck-cloud: var(--vscode-ade-cloud, #075985);
+	--ade-deck-accent: #0C4A6E;
+	--ade-deck-cloud: #0C4A6E;
 }
 
 .monaco-workbench .ade-focus-banner[hidden],
 .monaco-workbench .ade-focus-banner-host[hidden],
 .monaco-workbench .ade-cloud-host-badge[hidden],
+.monaco-workbench .ade-worktree-badge[hidden],
 .monaco-workbench .ade-project-count[hidden],
 .monaco-workbench .ade-icon-button[hidden],
 .monaco-workbench .ade-project-page-actions[hidden],
@@ -271,6 +272,53 @@
 	flex-shrink: 0;
 }
 
+.monaco-workbench .ade-worktree-badge {
+	appearance: none;
+	-webkit-appearance: none;
+	display: inline-flex;
+	align-items: center;
+	height: 16px;
+	padding: 0 6px;
+	border-radius: 999px;
+	border: 1px solid color-mix(in srgb, var(--ade-deck-accent) 34%, transparent);
+	background: color-mix(in srgb, var(--ade-deck-accent) 12%, transparent);
+	color: var(--ade-deck-accent);
+	font-size: 9.5px;
+	font-weight: 600;
+	font-variant-numeric: tabular-nums;
+	line-height: 1;
+	white-space: nowrap;
+	flex-shrink: 0;
+	cursor: pointer;
+}
+
+.monaco-workbench button.ade-worktree-badge:hover {
+	background: color-mix(in srgb, var(--ade-deck-accent) 22%, transparent);
+	border-color: color-mix(in srgb, var(--ade-deck-accent) 52%, transparent);
+}
+
+.monaco-workbench .ade-worktree-row .ade-worktree-icon {
+	font-size: 13px;
+	color: var(--vscode-descriptionForeground);
+	flex-shrink: 0;
+}
+
+.monaco-workbench .ade-worktree-branch {
+	flex: 1 1 auto;
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	font-size: 11.5px;
+}
+
+.monaco-workbench .ade-worktree-row .ade-worktree-badge {
+	cursor: default;
+	border-color: color-mix(in srgb, var(--vscode-foreground) 14%, transparent);
+	background: color-mix(in srgb, var(--vscode-foreground) 6%, transparent);
+	color: var(--vscode-descriptionForeground);
+}
+
 .monaco-workbench .ade-icon-button {
 	display: inline-flex;
 	align-items: center;
@@ -313,4 +361,98 @@
 .monaco-workbench .monaco-list-row.selected .ade-project-page-row .ade-project-page-actions,
 .monaco-workbench .ade-project-page-row:focus-within .ade-project-page-actions {
 	opacity: 1;
+}
+
+/* ---- Light & High-Contrast Light Craft (.monaco-workbench.vs / .hc-light) ---- */
+
+.monaco-workbench.vs .ade-sidebar-controls,
+.monaco-workbench.hc-light .ade-sidebar-controls {
+	border-bottom-color: var(--aexus-hairline, rgba(15, 23, 42, 0.07));
+}
+
+.monaco-workbench.vs .ade-deck-action-btn,
+.monaco-workbench.hc-light .ade-deck-action-btn {
+	background: #FFFFFF;
+	border-color: rgba(15, 23, 42, 0.11);
+	color: #1E293B;
+	box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+}
+
+.monaco-workbench.vs .ade-deck-action-btn:hover,
+.monaco-workbench.hc-light .ade-deck-action-btn:hover {
+	background: #F8FAFC;
+	border-color: rgba(15, 23, 42, 0.18);
+	color: #0F172A;
+}
+
+.monaco-workbench.vs .ade-deck-action-btn.primary {
+	background: rgba(2, 132, 199, 0.10);
+	border-color: rgba(2, 132, 199, 0.28);
+	color: #0369A1;
+	box-shadow: none;
+}
+
+.monaco-workbench.hc-light .ade-deck-action-btn.primary {
+	background: rgba(12, 74, 110, 0.10);
+	border-color: rgba(12, 74, 110, 0.42);
+	color: #0C4A6E;
+	box-shadow: none;
+}
+
+.monaco-workbench.vs .ade-deck-action-btn.primary:hover,
+.monaco-workbench.hc-light .ade-deck-action-btn.primary:hover {
+	background: rgba(12, 74, 110, 0.16);
+	border-color: rgba(12, 74, 110, 0.50);
+	color: #0C4A6E;
+}
+
+.monaco-workbench.vs .ade-focus-banner {
+	background: rgba(29, 78, 216, 0.06);
+	border-bottom-color: rgba(29, 78, 216, 0.22);
+}
+
+.monaco-workbench.hc-light .ade-focus-banner {
+	background: rgba(12, 74, 110, 0.06);
+	border-bottom-color: rgba(12, 74, 110, 0.34);
+}
+
+.monaco-workbench.vs .ade-focus-banner-host,
+.monaco-workbench.vs .ade-cloud-host-badge {
+	color: #0369A1;
+	background: rgba(3, 105, 161, 0.09);
+	border-color: rgba(3, 105, 161, 0.28);
+}
+
+.monaco-workbench.hc-light .ade-focus-banner-host,
+.monaco-workbench.hc-light .ade-cloud-host-badge {
+	color: #0C4A6E;
+	background: rgba(12, 74, 110, 0.08);
+	border-color: rgba(12, 74, 110, 0.44);
+}
+
+.monaco-workbench.hc-light .ade-project-page-row.is-active .ade-project-page-icon,
+.monaco-workbench.hc-light .ade-project-page-row.is-active .ade-project-page-name {
+	color: #0C4A6E;
+}
+
+.monaco-workbench.vs .ade-focus-banner-sep,
+.monaco-workbench.vs .ade-sidebar-empty,
+.monaco-workbench.vs .ade-project-page-row .ade-project-page-icon {
+	color: #475569;
+}
+
+.monaco-workbench.hc-light .ade-focus-banner-sep,
+.monaco-workbench.hc-light .ade-sidebar-empty,
+.monaco-workbench.hc-light .ade-project-page-row .ade-project-page-icon {
+	color: #334155;
+}
+
+.monaco-workbench.vs .ade-project-count {
+	color: #475569;
+	background: rgba(15, 23, 42, 0.065);
+}
+
+.monaco-workbench.hc-light .ade-project-count {
+	color: #1E293B;
+	background: rgba(15, 23, 42, 0.10);
 }

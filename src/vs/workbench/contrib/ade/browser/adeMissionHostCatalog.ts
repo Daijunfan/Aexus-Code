@@ -4,12 +4,13 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { asCSSUrl } from '../../../../base/browser/cssValue.js';
-import { Codicon } from '../../../../base/common/codicons.js';
+import { clearNode } from '../../../../base/browser/dom.js';
 import { Emitter, Event } from '../../../../base/common/event.js';
 import { Disposable } from '../../../../base/common/lifecycle.js';
 import { ThemeIcon } from '../../../../base/common/themables.js';
 import { URI } from '../../../../base/common/uri.js';
 import { localize } from '../../../../nls.js';
+import { renderAdeEngineFallbackSvg } from './adeUiGlyphs.js';
 import {
 	ADE_OS_ICON_LABELS,
 	AdeOsIconKind,
@@ -20,7 +21,11 @@ import {
 	resolveAdeOsIconKind,
 } from '../../../../platform/ade/common/adeCloudHosts.js';
 import { IAdeControlCenterService } from '../../../../platform/ade/common/adeControlCenterIpc.js';
-import { ADE_REGISTERED_ENGINES } from '../../../../platform/ade/common/adeModels.js';
+import {
+	ADE_REGISTERED_ENGINES,
+	clampEffortForModel,
+	resolveSupportedEffortsForModel,
+} from '../../../../platform/ade/common/adeModels.js';
 import { IOrchestrationGraphNode } from '../../../../platform/ade/common/adeOrchestrationLayout.js';
 import { ICommandService } from '../../../../platform/commands/common/commands.js';
 import { IStorageService, StorageScope, StorageTarget } from '../../../../platform/storage/common/storage.js';
@@ -102,6 +107,12 @@ const CONFIGURED_MODELS_CACHE_TTL_MS = 15_000;
 const HOST_ENGINES_CACHE_TTL_MS = 30_000;
 const MODEL_CATEGORY_OVERRIDES_STORAGE_KEY = 'aexus.ade.mission.modelCategoryOverrides.v1';
 
+export interface IControlCenterProbedModels {
+	readonly models: readonly string[];
+	readonly efforts: readonly string[];
+	readonly effortsByModel?: Readonly<Record<string, readonly string[]>>;
+}
+
 export interface IHostEngineProbeCacheEntry {
 	readonly fetchedAt: number;
 	readonly hostLabel: string;
@@ -131,16 +142,21 @@ export function serializeMissionEngineIconKey(icon: URI | ThemeIcon | undefined)
 	return icon ? `theme:${icon.id}:${icon.color?.id ?? ''}` : 'theme:hubot';
 }
 
-export function applyMissionEngineIcon(iconEl: HTMLElement, icon: URI | ThemeIcon | undefined): void {
+export function applyMissionEngineIcon(
+	iconEl: HTMLElement,
+	icon: URI | ThemeIcon | undefined,
+	rawEngineId?: string,
+): void {
 	const isCore = iconEl.classList.contains('is-core');
 	const coreCls = isCore ? ' is-core' : '';
 	if (URI.isUri(icon)) {
+		clearNode(iconEl);
 		iconEl.className = `ade-mission-engine-icon ade-mission-engine-icon-svg${coreCls}`;
 		iconEl.style.backgroundImage = asCSSUrl(icon);
 	} else {
-		const themeIcon = icon ?? Codicon.hubot;
-		iconEl.className = `ade-mission-engine-icon ${ThemeIcon.asClassName(themeIcon)}${coreCls}`;
+		iconEl.className = `ade-mission-engine-icon is-inline-svg${coreCls}`;
 		iconEl.style.backgroundImage = '';
+		renderAdeEngineFallbackSvg(iconEl, rawEngineId, isCore ? 15 : 13);
 	}
 }
 
@@ -159,8 +175,13 @@ export class AdeMissionHostCatalog extends Disposable {
 	private readonly hostEnginesCache = new Map<string, IHostEngineProbeCacheEntry>();
 	private readonly hostEnginesPending = new Map<string, Promise<IHostEngineProbeCacheEntry | undefined>>();
 	private readonly hostEnginesLatestSeq = new Map<string, number>();
-	private readonly controlProbeModelsCache = new Map<string, { readonly fetchedAt: number; readonly models: readonly string[]; readonly efforts: readonly string[] }>();
-	private readonly controlProbeModelsPending = new Map<string, Promise<{ readonly models: readonly string[]; readonly efforts: readonly string[] }>>();
+	private readonly controlProbeModelsCache = new Map<string, {
+		readonly fetchedAt: number;
+		readonly models: readonly string[];
+		readonly efforts: readonly string[];
+		readonly effortsByModel?: Readonly<Record<string, readonly string[]>>;
+	}>();
+	private readonly controlProbeModelsPending = new Map<string, Promise<IControlCenterProbedModels>>();
 	private hostEnginesCacheEpoch = 0;
 	private hostEnginesProbeSeq = 0;
 	private modelCategoryOverrides: Record<string, Record<string, AdeLlmPickerVendor>> = {};
@@ -443,23 +464,68 @@ export class AdeMissionHostCatalog extends Disposable {
 		return [...ADE_REGISTERED_ENGINES];
 	}
 
+	private controlProbeModelsCacheKey(host: string, engine: string): string {
+		const targetHost = host.trim() || 'local';
+		const shortEngine = normalizeAdeShortEngineId(engine);
+		return `${targetHost.toLowerCase()}::${shortEngine}`;
+	}
+
+	getCachedControlCenterModels(host: string, engine: string): IControlCenterProbedModels | undefined {
+		const cached = this.controlProbeModelsCache.get(this.controlProbeModelsCacheKey(host, engine));
+		if (!cached) {
+			return undefined;
+		}
+		return {
+			models: cached.models,
+			efforts: cached.efforts,
+			...(cached.effortsByModel ? { effortsByModel: cached.effortsByModel } : {}),
+		};
+	}
+
+	getSupportedEffortsForModel(
+		host: string,
+		engine: string,
+		model: string | undefined,
+		probedOverride?: IControlCenterProbedModels,
+	): readonly string[] {
+		const shortEngine = normalizeAdeShortEngineId(engine);
+		const cached = probedOverride ?? this.getCachedControlCenterModels(host, shortEngine);
+		const engineEfforts = cached?.efforts ?? MISSION_ENGINE_FALLBACK_EFFORTS[shortEngine];
+		return resolveSupportedEffortsForModel(shortEngine, model, engineEfforts, cached?.effortsByModel);
+	}
+
+	clampEffortForModel(
+		host: string,
+		engine: string,
+		model: string | undefined,
+		currentEffort: string | undefined,
+		probedOverride?: IControlCenterProbedModels,
+	): string {
+		const supported = this.getSupportedEffortsForModel(host, engine, model, probedOverride);
+		return clampEffortForModel(currentEffort, supported);
+	}
+
 	async probeControlCenterModels(
 		host: string,
 		engine: string,
-	): Promise<{ readonly models: readonly string[]; readonly efforts: readonly string[] }> {
+	): Promise<IControlCenterProbedModels> {
 		const targetHost = host.trim() || 'local';
 		const shortEngine = normalizeAdeShortEngineId(engine);
-		const cacheKey = `${targetHost.toLowerCase()}::${shortEngine}`;
+		const cacheKey = this.controlProbeModelsCacheKey(targetHost, shortEngine);
 		const cached = this.controlProbeModelsCache.get(cacheKey);
 		if (cached && Date.now() - cached.fetchedAt <= CONFIGURED_MODELS_CACHE_TTL_MS) {
-			return { models: cached.models, efforts: cached.efforts };
+			return {
+				models: cached.models,
+				efforts: cached.efforts,
+				...(cached.effortsByModel ? { effortsByModel: cached.effortsByModel } : {}),
+			};
 		}
 		const pending = this.controlProbeModelsPending.get(cacheKey);
 		if (pending) {
 			return pending;
 		}
 
-		const task = (async (): Promise<{ readonly models: readonly string[]; readonly efforts: readonly string[] }> => {
+		const task = (async (): Promise<IControlCenterProbedModels> => {
 			const probeUri = this.resolveEffectiveNodeProbeUri(targetHost, undefined);
 			const [ccRes, extMap] = await Promise.all([
 				this.controlCenterService
@@ -506,14 +572,20 @@ export class AdeMissionHostCatalog extends Disposable {
 
 			const fallbackEfforts = MISSION_ENGINE_FALLBACK_EFFORTS[shortEngine] ?? MISSION_THINKING_LEVEL_OPTIONS;
 			const resolvedEfforts = ccRes && ccRes.efforts.length > 0 ? ccRes.efforts : fallbackEfforts;
+			const resolvedEffortsByModel = ccRes?.effortsByModel;
 
 			if (mergedModels.length > 0) {
-				const result = { models: mergedModels, efforts: resolvedEfforts };
+				const result: IControlCenterProbedModels = {
+					models: mergedModels,
+					efforts: resolvedEfforts,
+					...(resolvedEffortsByModel ? { effortsByModel: resolvedEffortsByModel } : {}),
+				};
 				if (!this.disposed) {
 					this.controlProbeModelsCache.set(cacheKey, {
 						fetchedAt: Date.now(),
 						models: result.models,
 						efforts: result.efforts,
+						...(result.effortsByModel ? { effortsByModel: result.effortsByModel } : {}),
 					});
 				}
 				return result;
@@ -523,6 +595,7 @@ export class AdeMissionHostCatalog extends Disposable {
 			return {
 				models: [fallbackModel],
 				efforts: fallbackEfforts,
+				...(resolvedEffortsByModel ? { effortsByModel: resolvedEffortsByModel } : {}),
 			};
 		})().finally(() => {
 			if (this.controlProbeModelsPending.get(cacheKey) === task) {

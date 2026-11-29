@@ -3,7 +3,7 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import type { Database } from '@vscode/sqlite3';
+import type { Database, Statement } from '@vscode/sqlite3';
 import * as fs from 'fs';
 import * as os from 'os';
 import { Sequencer } from '../../../base/common/async.js';
@@ -337,11 +337,30 @@ export interface IAdeSqlRunner {
 	all<T = Record<string, unknown>>(sql: string, params?: readonly unknown[]): Promise<T[]>;
 }
 
+const DEFAULT_PREPARED_STATEMENT_CACHE_SIZE = 64;
+const UNCACHEABLE_SQL_PREFIX_RE = /^\s*(?:PRAGMA|BEGIN|COMMIT|ROLLBACK|SAVEPOINT|RELEASE|VACUUM|ATTACH|DETACH|CREATE|ALTER|DROP)\b/i;
+const DDL_OR_SCHEMA_MUTATION_RE = /^\s*(?:CREATE|ALTER|DROP|VACUUM|ATTACH|DETACH)\b/i;
+const NON_MUTATING_EXEC_RE = /^\s*(?:BEGIN|COMMIT|ROLLBACK|SAVEPOINT|RELEASE|PRAGMA)\b/i;
+
+export interface IAdePreparedStatementCacheStats {
+	readonly size: number;
+	readonly capacity: number;
+	readonly hits: number;
+	readonly misses: number;
+	readonly evictions: number;
+}
+
 /**
  * Single read/write SQLite connection serialized by a `Sequencer` with `BEGIN IMMEDIATE` transactions.
  */
 export class AdeSingleSqliteDatabase implements IAdeSqlRunner {
 	private readonly sequencer = new Sequencer();
+	private readonly preparedStmtCache = new Map<string, Statement>();
+	private readonly maxPreparedStatements: number;
+	private preparedStmtHits = 0;
+	private preparedStmtMisses = 0;
+	private preparedStmtEvictions = 0;
+	private _mutationRevision = 0;
 	private dbPromise: Promise<Database> | undefined;
 	private rawDb: Database | undefined;
 	private closePromise: Promise<void> | undefined;
@@ -350,7 +369,28 @@ export class AdeSingleSqliteDatabase implements IAdeSqlRunner {
 	constructor(
 		public readonly dbPath: string,
 		private readonly schemaDdl: string,
-	) { }
+		options?: { readonly maxPreparedStatements?: number },
+	) {
+		this.maxPreparedStatements = Math.max(0, options?.maxPreparedStatements ?? DEFAULT_PREPARED_STATEMENT_CACHE_SIZE);
+	}
+
+	get mutationRevision(): number {
+		return this._mutationRevision;
+	}
+
+	get preparedStatementCacheSize(): number {
+		return this.preparedStmtCache.size;
+	}
+
+	get preparedStatementCacheStats(): IAdePreparedStatementCacheStats {
+		return {
+			size: this.preparedStmtCache.size,
+			capacity: this.maxPreparedStatements,
+			hits: this.preparedStmtHits,
+			misses: this.preparedStmtMisses,
+			evictions: this.preparedStmtEvictions,
+		};
+	}
 
 	private ensureOpen(): Promise<Database> {
 		if (this.closed) {
@@ -401,6 +441,9 @@ export class AdeSingleSqliteDatabase implements IAdeSqlRunner {
 			}
 			await this.rawExec(db, 'PRAGMA synchronous = NORMAL;');
 			await this.rawExec(db, 'PRAGMA foreign_keys = ON;');
+			await this.rawExec(db, 'PRAGMA mmap_size = 67108864;').catch(() => undefined);
+			await this.rawExec(db, 'PRAGMA temp_store = MEMORY;');
+			await this.rawExec(db, 'PRAGMA cache_size = -16000;');
 			await this.rawExec(db, this.schemaDdl);
 			const wbItemCols = await this.rawAll<{ name?: string }>(db, 'PRAGMA table_info(whiteboard_items);');
 			if (wbItemCols.length > 0 && !wbItemCols.some(col => col.name === 'detail_size')) {
@@ -412,19 +455,128 @@ export class AdeSingleSqliteDatabase implements IAdeSqlRunner {
 			this.rawDb = db;
 			return db;
 		} catch (err) {
+			await this.clearPreparedStatements();
 			await new Promise<void>(resolve => db.close(() => resolve()));
 			throw err;
 		}
 	}
 
-	private rawExec(db: Database, sql: string): Promise<void> {
-		return new Promise((resolve, reject) => {
-			db.exec(sql, err => (err ? reject(err) : resolve()));
+	private shouldCachePreparedSql(sql: string): boolean {
+		if (this.maxPreparedStatements <= 0) {
+			return false;
+		}
+		const trimmed = sql.trim();
+		if (!trimmed || UNCACHEABLE_SQL_PREFIX_RE.test(trimmed)) {
+			return false;
+		}
+		const semiIdx = trimmed.indexOf(';');
+		if (semiIdx !== -1 && semiIdx < trimmed.length - 1) {
+			return false;
+		}
+		return true;
+	}
+
+	private finalizeStatement(stmt: Statement): Promise<void> {
+		return new Promise(resolve => {
+			try {
+				stmt.finalize(() => resolve());
+			} catch {
+				resolve();
+			}
 		});
 	}
 
-	private rawRun(db: Database, sql: string, params: readonly unknown[] = []): Promise<{ readonly lastID: number; readonly changes: number }> {
-		return new Promise((resolve, reject) => {
+	private async clearPreparedStatements(): Promise<void> {
+		if (this.preparedStmtCache.size === 0) {
+			return;
+		}
+		const stmts = [...this.preparedStmtCache.values()];
+		this.preparedStmtCache.clear();
+		for (const stmt of stmts) {
+			await this.finalizeStatement(stmt);
+		}
+	}
+
+	private async evictPreparedStatement(sql: string): Promise<void> {
+		const stmt = this.preparedStmtCache.get(sql);
+		if (!stmt) {
+			return;
+		}
+		this.preparedStmtCache.delete(sql);
+		await this.finalizeStatement(stmt);
+	}
+
+	private async getOrPrepareStatement(db: Database, sql: string): Promise<Statement> {
+		const existing = this.preparedStmtCache.get(sql);
+		if (existing) {
+			this.preparedStmtCache.delete(sql);
+			this.preparedStmtCache.set(sql, existing);
+			this.preparedStmtHits++;
+			return existing;
+		}
+		this.preparedStmtMisses++;
+		const stmt = await new Promise<Statement>((resolve, reject) => {
+			const prepared = db.prepare(sql, err => (err ? reject(err) : resolve(prepared)));
+		});
+		if (this.preparedStmtCache.size >= this.maxPreparedStatements) {
+			const oldestKey = this.preparedStmtCache.keys().next().value;
+			if (oldestKey !== undefined) {
+				const oldestStmt = this.preparedStmtCache.get(oldestKey);
+				this.preparedStmtCache.delete(oldestKey);
+				this.preparedStmtEvictions++;
+				if (oldestStmt) {
+					await this.finalizeStatement(oldestStmt);
+				}
+			}
+		}
+		this.preparedStmtCache.set(sql, stmt);
+		return stmt;
+	}
+
+	private async rawExec(db: Database, sql: string): Promise<void> {
+		if (DDL_OR_SCHEMA_MUTATION_RE.test(sql)) {
+			await this.clearPreparedStatements();
+		}
+		await new Promise<void>((resolve, reject) => {
+			db.exec(sql, err => (err ? reject(err) : resolve()));
+		});
+		if (!NON_MUTATING_EXEC_RE.test(sql)) {
+			this._mutationRevision++;
+		}
+	}
+
+	private resetStatement(stmt: Statement): Promise<void> {
+		return new Promise(resolve => {
+			try {
+				stmt.reset(() => resolve());
+			} catch {
+				resolve();
+			}
+		});
+	}
+
+	private async rawRun(db: Database, sql: string, params: readonly unknown[] = []): Promise<{ readonly lastID: number; readonly changes: number }> {
+		if (this.shouldCachePreparedSql(sql)) {
+			const stmt = await this.getOrPrepareStatement(db, sql);
+			try {
+				await this.resetStatement(stmt);
+				const res = await new Promise<{ readonly lastID: number; readonly changes: number }>((resolve, reject) => {
+					stmt.run([...params], function (err) {
+						if (err) {
+							reject(err);
+						} else {
+							resolve({ lastID: this.lastID ?? 0, changes: this.changes ?? 0 });
+						}
+					});
+				});
+				this._mutationRevision++;
+				return res;
+			} catch (err) {
+				await this.evictPreparedStatement(sql);
+				throw err;
+			}
+		}
+		const res = await new Promise<{ readonly lastID: number; readonly changes: number }>((resolve, reject) => {
 			db.run(sql, [...params], function (err) {
 				if (err) {
 					reject(err);
@@ -433,15 +585,43 @@ export class AdeSingleSqliteDatabase implements IAdeSqlRunner {
 				}
 			});
 		});
+		this._mutationRevision++;
+		return res;
 	}
 
-	private rawGet<T>(db: Database, sql: string, params: readonly unknown[] = []): Promise<T | undefined> {
+	private async rawGet<T>(db: Database, sql: string, params: readonly unknown[] = []): Promise<T | undefined> {
+		if (this.shouldCachePreparedSql(sql)) {
+			const stmt = await this.getOrPrepareStatement(db, sql);
+			try {
+				await this.resetStatement(stmt);
+				const row = await new Promise<T | undefined>((resolve, reject) => {
+					stmt.get([...params], (err, r) => (err ? reject(err) : resolve(r as T | undefined)));
+				});
+				await this.resetStatement(stmt);
+				return row;
+			} catch (err) {
+				await this.evictPreparedStatement(sql);
+				throw err;
+			}
+		}
 		return new Promise((resolve, reject) => {
 			db.get(sql, [...params], (err, row) => (err ? reject(err) : resolve(row as T | undefined)));
 		});
 	}
 
-	private rawAll<T>(db: Database, sql: string, params: readonly unknown[] = []): Promise<T[]> {
+	private async rawAll<T>(db: Database, sql: string, params: readonly unknown[] = []): Promise<T[]> {
+		if (this.shouldCachePreparedSql(sql)) {
+			const stmt = await this.getOrPrepareStatement(db, sql);
+			try {
+				await this.resetStatement(stmt);
+				return await new Promise<T[]>((resolve, reject) => {
+					stmt.all([...params], (err, rows) => (err ? reject(err) : resolve((rows ?? []) as T[])));
+				});
+			} catch (err) {
+				await this.evictPreparedStatement(sql);
+				throw err;
+			}
+		}
 		return new Promise((resolve, reject) => {
 			db.all(sql, [...params], (err, rows) => (err ? reject(err) : resolve((rows ?? []) as T[])));
 		});
@@ -533,6 +713,7 @@ export class AdeSingleSqliteDatabase implements IAdeSqlRunner {
 				if (!db) {
 					return;
 				}
+				await this.clearPreparedStatements();
 				await this.rawExec(db, 'PRAGMA wal_checkpoint(TRUNCATE);').catch(() => undefined);
 				await new Promise<void>(resolve => db.close(() => resolve()));
 			});

@@ -742,6 +742,12 @@ interface ITerminalEditorInputObject {
 	readonly hideFromUser?: boolean;
 	readonly reconnectionProperties?: IReconnectionProperties;
 	readonly shellIntegrationNonce: string;
+	readonly hostLabel?: string;
+	readonly hostOs?: 'linux' | 'macos' | 'windows';
+	readonly hostDistribution?: string;
+	readonly isRemotePty?: boolean;
+	readonly executable?: string;
+	readonly args?: string[] | string;
 }
 
 export interface ISerializedTerminalEditorInput extends ITerminalEditorInputObject {

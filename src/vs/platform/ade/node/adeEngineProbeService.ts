@@ -13,11 +13,15 @@ import { IAdeCloudHostBackendService } from '../common/adeCloudHosts.js';
 import { normalizeAdeEngineId } from '../common/adeCliManifest.js';
 import { stripAdeControlEnv } from '../common/adeControl.js';
 import {
+	ADE_ANTIGRAVITY_STATIC_EFFORTS_BY_MODEL,
 	ADE_REGISTERED_ENGINES,
 	AdeEffortLevel,
 	AdeEngineId,
 	AdeError,
+	canonicalizeAdeEffortList,
+	IAdeModelProbeResult,
 	isAdeEffortLevel,
+	resolveSupportedEffortsForModel,
 } from '../common/adeModels.js';
 
 interface IEngineStaticMetadata {
@@ -93,10 +97,11 @@ export interface IClaudeRuntimeEnvironmentHint {
 	readonly needsClaudeDirCopy: boolean;
 }
 
-export interface IAdeProbedEngineMetadata {
+export interface IAdeProbedEngineMetadata extends IAdeModelProbeResult {
 	readonly engine: AdeEngineId;
 	readonly models: readonly string[];
 	readonly efforts: readonly string[];
+	readonly effortsByModel?: Readonly<Record<string, readonly string[]>>;
 	readonly defaultEffort: string;
 }
 
@@ -107,6 +112,10 @@ export interface IAdeEngineProbeServiceOptions {
 	readonly modelCacheTtlMs?: number;
 	readonly cliProbeTimeoutMs?: number;
 	readonly homedir?: string;
+	/** Optional local JSON SWR cache path for 0ms cold-start engine/model dropdowns. */
+	readonly swrCachePath?: string;
+	/** Disable persistent disk SWR cache when set to true. */
+	readonly disableSwrCache?: boolean;
 	/** Optional override for deterministic unit tests. */
 	readonly customLocalProber?: () => Promise<readonly AdeEngineId[]>;
 }
@@ -120,6 +129,79 @@ interface ICachedEngineList {
 interface ICachedModelProbe {
 	readonly result: IAdeProbedEngineMetadata;
 	readonly expiresAt: number;
+}
+
+interface ISwrEngineEntry {
+	readonly engines: readonly AdeEngineId[];
+	readonly claudeNeedsSubdirCopy?: boolean;
+	readonly updatedAt: number;
+}
+
+interface ISwrModelEntry {
+	readonly result: IAdeProbedEngineMetadata;
+	readonly updatedAt: number;
+}
+
+interface IEngineProbeSwrDiskFile {
+	readonly version: 1 | 2;
+	readonly engines: Record<string, ISwrEngineEntry>;
+	readonly models: Record<string, ISwrModelEntry>;
+}
+
+const SWR_CACHE_CURRENT_VERSION = 2 as const;
+
+function buildEngineEffortsByModel(
+	engine: AdeEngineId,
+	models: readonly string[],
+	engineEfforts: readonly string[],
+	explicitByLower?: ReadonlyMap<string, readonly string[]>,
+	seedStaticEntries?: Readonly<Record<string, readonly string[]>>,
+): Readonly<Record<string, readonly string[]>> {
+	const out: Record<string, readonly string[]> = {};
+	const seenLower = new Set<string>();
+	if (seedStaticEntries) {
+		for (const [k, v] of Object.entries(seedStaticEntries)) {
+			const low = k.trim().toLowerCase();
+			if (!low) {
+				continue;
+			}
+			out[k] = canonicalizeAdeEffortList(v);
+			seenLower.add(low);
+		}
+	}
+	for (const model of models) {
+		const low = model.trim().toLowerCase();
+		if (!low) {
+			continue;
+		}
+		if (explicitByLower && explicitByLower.has(low)) {
+			out[model] = canonicalizeAdeEffortList(explicitByLower.get(low)!);
+			seenLower.add(low);
+			continue;
+		}
+		if (!seenLower.has(low)) {
+			out[model] = resolveSupportedEffortsForModel(engine, model, engineEfforts);
+			seenLower.add(low);
+		}
+	}
+	return out;
+}
+
+function sanitizeEffortsByModelRecord(raw: unknown): Readonly<Record<string, readonly string[]>> | undefined {
+	const rec = asRecord(raw);
+	if (!rec) {
+		return undefined;
+	}
+	const out: Record<string, readonly string[]> = {};
+	for (const [modelKey, val] of Object.entries(rec)) {
+		const trimmedKey = modelKey.trim();
+		if (!trimmedKey || !Array.isArray(val)) {
+			continue;
+		}
+		const clean = val.filter((e): e is string => typeof e === 'string' && e.trim().length > 0);
+		out[trimmedKey] = canonicalizeAdeEffortList(clean);
+	}
+	return out;
 }
 
 function compareSemver(a: [number, number, number], b: [number, number, number]): number {
@@ -284,10 +366,31 @@ class OrderedModelCollector {
 export function parseClaudeModelsFromSettings(settingsText: string | undefined): {
 	readonly models: readonly string[];
 	readonly replaceBuiltInOptions: boolean;
+	readonly effortsByModel: Readonly<Record<string, readonly string[]>>;
 } {
 	const collector = new OrderedModelCollector();
+	const explicitByLower = new Map<string, readonly string[]>();
 	const parsed = asRecord(parseJsonLoose(settingsText));
 	let replaceBuiltInOptions = false;
+
+	const recordExplicitEfforts = (modelRaw: unknown, container: Record<string, unknown> | undefined) => {
+		const mid = nonEmptyString(modelRaw);
+		if (!mid || !container) {
+			return;
+		}
+		const rawArr = Array.isArray(container.supportedEfforts)
+			? container.supportedEfforts
+			: Array.isArray(container.effortLevels)
+				? container.effortLevels
+				: Array.isArray(container.efforts)
+					? container.efforts
+					: undefined;
+		if (!rawArr) {
+			return;
+		}
+		const clean = rawArr.filter((e): e is string => typeof e === 'string' && e.trim().length > 0);
+		explicitByLower.set(mid.toLowerCase(), canonicalizeAdeEffortList(clean));
+	};
 
 	if (parsed) {
 		const topModelVal = parsed.model;
@@ -297,6 +400,7 @@ export function parseClaudeModelsFromSettings(settingsText: string | undefined):
 		} else {
 			const topRec = asRecord(topModelVal);
 			topModel = nonEmptyString(topRec?.value) ?? nonEmptyString(topRec?.model) ?? nonEmptyString(topRec?.id);
+			recordExplicitEfforts(topModel, topRec);
 		}
 
 		const picker = parsed.modelPicker;
@@ -311,15 +415,18 @@ export function parseClaudeModelsFromSettings(settingsText: string | undefined):
 			} else {
 				const optRec = asRecord(opt);
 				if (optRec) {
-					collector.add(optRec.value ?? optRec.model ?? optRec.id);
+					const optId = optRec.value ?? optRec.model ?? optRec.id;
+					collector.add(optId);
+					recordExplicitEfforts(optId, optRec);
 				}
 			}
 		}
 
 		const modelSettingsRec = asRecord(parsed.modelSettings);
 		if (modelSettingsRec) {
-			for (const key of Object.keys(modelSettingsRec)) {
+			for (const [key, val] of Object.entries(modelSettingsRec)) {
 				collector.add(key);
+				recordExplicitEfforts(key, asRecord(val));
 			}
 		}
 
@@ -346,9 +453,11 @@ export function parseClaudeModelsFromSettings(settingsText: string | undefined):
 		}
 	}
 
+	const models = collector.toArray();
 	return {
-		models: collector.toArray(),
+		models,
 		replaceBuiltInOptions,
+		effortsByModel: buildEngineEffortsByModel('claude', models, ENGINE_METADATA.claude.efforts, explicitByLower),
 	};
 }
 
@@ -401,10 +510,17 @@ export function parseCodexModelsFromSources(input: {
 	readonly configToml?: string;
 	readonly modelsCacheJson?: string;
 	readonly appServerListData?: readonly unknown[];
-}): { readonly models: readonly string[]; readonly efforts: readonly string[]; readonly defaultEffort: string } {
+}): {
+	readonly models: readonly string[];
+	readonly efforts: readonly string[];
+	readonly effortsByModel: Readonly<Record<string, readonly string[]>>;
+	readonly defaultEffort: string;
+} {
 	const collector = new OrderedModelCollector();
 	const parsedToml = parseCodexTomlConfig(input.configToml);
 	const discoveredEfforts = new Set<string>(ENGINE_METADATA.codex.efforts);
+	const rpcEffortsByLower = new Map<string, readonly string[]>();
+	const cacheEffortsByLower = new Map<string, readonly string[]>();
 
 	if (Array.isArray(input.appServerListData)) {
 		for (const item of input.appServerListData) {
@@ -416,17 +532,27 @@ export function parseCodexModelsFromSources(input: {
 			if (rec.hidden === true || vis === 'hide' || vis === 'hidden') {
 				continue;
 			}
-			collector.add(rec.id ?? rec.model ?? rec.slug);
-			const effList = Array.isArray(rec.supportedReasoningEfforts) ? rec.supportedReasoningEfforts : [];
-			for (const effEntry of effList) {
-				if (typeof effEntry === 'string' && effEntry.trim()) {
-					discoveredEfforts.add(effEntry.trim().toLowerCase());
-				} else {
-					const effRec = asRecord(effEntry);
-					const effVal = nonEmptyString(effRec?.reasoningEffort ?? effRec?.effort);
-					if (effVal) {
-						discoveredEfforts.add(effVal.toLowerCase());
+			const modelId = nonEmptyString(rec.id ?? rec.model ?? rec.slug);
+			collector.add(modelId);
+			if (Array.isArray(rec.supportedReasoningEfforts)) {
+				const perModel: string[] = [];
+				for (const effEntry of rec.supportedReasoningEfforts) {
+					if (typeof effEntry === 'string' && effEntry.trim()) {
+						const norm = effEntry.trim().toLowerCase();
+						discoveredEfforts.add(norm);
+						perModel.push(norm);
+					} else {
+						const effRec = asRecord(effEntry);
+						const effVal = nonEmptyString(effRec?.reasoningEffort ?? effRec?.effort);
+						if (effVal) {
+							const norm = effVal.toLowerCase();
+							discoveredEfforts.add(norm);
+							perModel.push(norm);
+						}
 					}
+				}
+				if (modelId) {
+					rpcEffortsByLower.set(modelId.toLowerCase(), canonicalizeAdeEffortList(perModel));
 				}
 			}
 		}
@@ -445,13 +571,27 @@ export function parseCodexModelsFromSources(input: {
 		if (rec.hidden === true || vis === 'hide' || vis === 'hidden') {
 			continue;
 		}
-		collector.add(rec.slug ?? rec.model ?? rec.id);
-		const effList = Array.isArray(rec.supported_reasoning_levels) ? rec.supported_reasoning_levels : [];
-		for (const effEntry of effList) {
-			const effRec = asRecord(effEntry);
-			const effVal = nonEmptyString(effRec?.effort ?? effRec?.reasoningEffort);
-			if (effVal) {
-				discoveredEfforts.add(effVal.toLowerCase());
+		const modelId = nonEmptyString(rec.slug ?? rec.model ?? rec.id);
+		collector.add(modelId);
+		if (Array.isArray(rec.supported_reasoning_levels)) {
+			const perModel: string[] = [];
+			for (const effEntry of rec.supported_reasoning_levels) {
+				if (typeof effEntry === 'string' && effEntry.trim()) {
+					const norm = effEntry.trim().toLowerCase();
+					discoveredEfforts.add(norm);
+					perModel.push(norm);
+				} else {
+					const effRec = asRecord(effEntry);
+					const effVal = nonEmptyString(effRec?.effort ?? effRec?.reasoningEffort);
+					if (effVal) {
+						const norm = effVal.toLowerCase();
+						discoveredEfforts.add(norm);
+						perModel.push(norm);
+					}
+				}
+			}
+			if (modelId) {
+				cacheEffortsByLower.set(modelId.toLowerCase(), canonicalizeAdeEffortList(perModel));
 			}
 		}
 	}
@@ -479,18 +619,57 @@ export function parseCodexModelsFromSources(input: {
 		? parsedToml.defaultEffort
 		: ENGINE_METADATA.codex.defaultEffort;
 
+	const explicitByLower = new Map<string, readonly string[]>(cacheEffortsByLower);
+	for (const [k, v] of rpcEffortsByLower) {
+		explicitByLower.set(k, v);
+	}
+
+	const models = collector.toArray();
 	return {
-		models: collector.toArray(),
+		models,
 		efforts: orderedEfforts,
+		effortsByModel: buildEngineEffortsByModel('codex', models, orderedEfforts, explicitByLower),
 		defaultEffort,
 	};
 }
 
-function collectProviderConfigModels(parsed: Record<string, unknown>, collector: OrderedModelCollector): void {
+function collectProviderConfigModels(
+	parsed: Record<string, unknown>,
+	collector: OrderedModelCollector,
+	explicitEffortsByLower?: Map<string, readonly string[]>,
+): void {
 	const providerMap = asRecord(parsed.provider);
 	if (!providerMap) {
 		return;
 	}
+	const recordModelEfforts = (fullId: string, mRec: Record<string, unknown> | undefined) => {
+		if (!explicitEffortsByLower || !mRec) {
+			return;
+		}
+		const low = fullId.toLowerCase();
+		if (explicitEffortsByLower.has(low)) {
+			return;
+		}
+		if (mRec.reasoning === false) {
+			explicitEffortsByLower.set(low, []);
+			return;
+		}
+		const variants = asRecord(mRec.variants);
+		if (variants) {
+			const keys: string[] = [];
+			for (const [vk, vv] of Object.entries(variants)) {
+				const normKey = vk.trim().toLowerCase();
+				if (!normKey || vv === null || vv === false) {
+					continue;
+				}
+				keys.push(normKey);
+			}
+			if (keys.length > 0) {
+				explicitEffortsByLower.set(low, canonicalizeAdeEffortList(keys));
+			}
+		}
+	};
+
 	for (const [providerId, provVal] of Object.entries(providerMap)) {
 		const provRec = asRecord(provVal);
 		if (!provRec) {
@@ -515,7 +694,9 @@ function collectProviderConfigModels(parsed: Record<string, unknown>, collector:
 					const mRec = asRecord(entry);
 					const mid = nonEmptyString(mRec?.id ?? mRec?.model ?? mRec?.name);
 					if (mid) {
-						collector.add(mid.includes('/') ? mid : `${providerId}/${mid}`);
+						const fullId = mid.includes('/') ? mid : `${providerId}/${mid}`;
+						collector.add(fullId);
+						recordModelEfforts(fullId, mRec);
 					}
 				}
 			}
@@ -526,7 +707,9 @@ function collectProviderConfigModels(parsed: Record<string, unknown>, collector:
 					const mRec = asRecord(modelVal);
 					const mid = nonEmptyString(mRec?.id) ?? modelKey;
 					if (mid) {
-						collector.add(mid.includes('/') ? mid : `${providerId}/${mid}`);
+						const fullId = mid.includes('/') ? mid : `${providerId}/${mid}`;
+						collector.add(fullId);
+						recordModelEfforts(fullId, mRec);
 					}
 				}
 			}
@@ -551,8 +734,12 @@ function collectProviderSlashModelLines(cliOutput: string | undefined, collector
 	}
 }
 
-export function parseKiloModelsFromSources(configTexts: readonly (string | undefined)[], cliOutput?: string): readonly string[] {
+export function parseKiloCatalogFromSources(
+	configTexts: readonly (string | undefined)[],
+	cliOutput?: string,
+): { readonly models: readonly string[]; readonly effortsByModel: Readonly<Record<string, readonly string[]>> } {
 	const collector = new OrderedModelCollector();
+	const explicitByLower = new Map<string, readonly string[]>();
 	let firstDefault: string | undefined;
 	collectProviderSlashModelLines(cliOutput, collector);
 	for (const txt of configTexts) {
@@ -564,7 +751,7 @@ export function parseKiloModelsFromSources(configTexts: readonly (string | undef
 		if (defModel && !firstDefault) {
 			firstDefault = defModel;
 		}
-		collectProviderConfigModels(parsed, collector);
+		collectProviderConfigModels(parsed, collector, explicitByLower);
 		if (defModel) {
 			collector.add(defModel);
 		}
@@ -577,11 +764,23 @@ export function parseKiloModelsFromSources(configTexts: readonly (string | undef
 			collector.add(fb);
 		}
 	}
-	return collector.toArray();
+	const models = collector.toArray();
+	return {
+		models,
+		effortsByModel: buildEngineEffortsByModel('kilo', models, ENGINE_METADATA.kilo.efforts, explicitByLower),
+	};
 }
 
-export function parseOpenCodeModelsFromSources(configTexts: readonly (string | undefined)[], cliOutput?: string): readonly string[] {
+export function parseKiloModelsFromSources(configTexts: readonly (string | undefined)[], cliOutput?: string): readonly string[] {
+	return parseKiloCatalogFromSources(configTexts, cliOutput).models;
+}
+
+export function parseOpenCodeCatalogFromSources(
+	configTexts: readonly (string | undefined)[],
+	cliOutput?: string,
+): { readonly models: readonly string[]; readonly effortsByModel: Readonly<Record<string, readonly string[]>> } {
 	const collector = new OrderedModelCollector();
+	const explicitByLower = new Map<string, readonly string[]>();
 	let firstDefault: string | undefined;
 	collectProviderSlashModelLines(cliOutput, collector);
 	for (const txt of configTexts) {
@@ -594,7 +793,7 @@ export function parseOpenCodeModelsFromSources(configTexts: readonly (string | u
 			firstDefault = defModel;
 		}
 		const smallModel = nonEmptyString(parsed.small_model);
-		collectProviderConfigModels(parsed, collector);
+		collectProviderConfigModels(parsed, collector, explicitByLower);
 		if (defModel) {
 			collector.add(defModel);
 		}
@@ -610,10 +809,24 @@ export function parseOpenCodeModelsFromSources(configTexts: readonly (string | u
 			collector.add(fb);
 		}
 	}
-	return collector.toArray();
+	const models = collector.toArray();
+	return {
+		models,
+		effortsByModel: buildEngineEffortsByModel('opencode', models, ENGINE_METADATA.opencode.efforts, explicitByLower),
+	};
 }
 
-function collectPiProviderJsonModels(jsonText: string | undefined, collector: OrderedModelCollector): void {
+export function parseOpenCodeModelsFromSources(configTexts: readonly (string | undefined)[], cliOutput?: string): readonly string[] {
+	return parseOpenCodeCatalogFromSources(configTexts, cliOutput).models;
+}
+
+const PI_REASONING_BASE_EFFORTS: readonly string[] = ['off', 'minimal', 'low', 'medium', 'high'];
+
+function collectPiProviderJsonModels(
+	jsonText: string | undefined,
+	collector: OrderedModelCollector,
+	explicitEffortsByLower?: Map<string, readonly string[]>,
+): void {
 	const parsed = asRecord(parseJsonLoose(jsonText));
 	if (!parsed) {
 		return;
@@ -638,20 +851,47 @@ function collectPiProviderJsonModels(jsonText: string | undefined, collector: Or
 				const mRec = asRecord(m);
 				const mid = nonEmptyString(mRec?.id ?? mRec?.model);
 				if (mid) {
-					collector.add(mid.includes('/') ? mid : `${providerId}/${mid}`);
+					const fullId = mid.includes('/') ? mid : `${providerId}/${mid}`;
+					collector.add(fullId);
+					if (explicitEffortsByLower && mRec) {
+						const low = fullId.toLowerCase();
+						if (!explicitEffortsByLower.has(low)) {
+							if (mRec.reasoning === false) {
+								explicitEffortsByLower.set(low, []);
+							} else if (mRec.reasoning === true || asRecord(mRec.thinkingLevelMap)) {
+								const levels = new Set<string>(PI_REASONING_BASE_EFFORTS);
+								const mapRec = asRecord(mRec.thinkingLevelMap);
+								if (mapRec) {
+									for (const [k, v] of Object.entries(mapRec)) {
+										const normKey = k.trim().toLowerCase();
+										if (!normKey) {
+											continue;
+										}
+										if (v === null || v === false || (typeof v === 'string' && v.trim() === '')) {
+											levels.delete(normKey);
+										} else if (typeof v === 'string' && v.trim().length > 0) {
+											levels.add(normKey);
+										}
+									}
+								}
+								explicitEffortsByLower.set(low, canonicalizeAdeEffortList(levels));
+							}
+						}
+					}
 				}
 			}
 		}
 	}
 }
 
-export function parsePiModelsFromSources(input: {
+export function parsePiCatalogFromSources(input: {
 	readonly settingsJson?: string;
 	readonly modelsJson?: string;
 	readonly modelsStoreJson?: string;
 	readonly listModelsCliOutput?: string;
-}): readonly string[] {
+}): { readonly models: readonly string[]; readonly effortsByModel: Readonly<Record<string, readonly string[]>> } {
 	const collector = new OrderedModelCollector();
+	const explicitByLower = new Map<string, readonly string[]>();
 	let defaultFullId: string | undefined;
 
 	const settingsRec = asRecord(parseJsonLoose(input.settingsJson));
@@ -665,9 +905,21 @@ export function parsePiModelsFromSources(input: {
 
 	if (input.listModelsCliOutput) {
 		const clean = stripAnsiCodes(input.listModelsCliOutput);
+		let thinkingColIdx = -1;
 		for (const rawLine of clean.split(/\r?\n/)) {
 			const line = rawLine.trim();
-			if (!line || /^provider\s+model\b/i.test(line) || /^[-=]{3,}/.test(line)) {
+			if (!line || /^[-=]{3,}/.test(line)) {
+				continue;
+			}
+			if (/^provider\s+model\b/i.test(line)) {
+				const headerCols = line.toLowerCase().split(/\s+/);
+				thinkingColIdx = headerCols.indexOf('thinking');
+				continue;
+			}
+			if (
+				/^(?:no\s+models\b|error\b|warning\b|usage\b|fetching\b|loading\b|see:)/i.test(line)
+				|| line.startsWith('/')
+			) {
 				continue;
 			}
 			if (/^[A-Za-z0-9._-]+\/[A-Za-z0-9._:/[\]-]+$/.test(line)) {
@@ -675,14 +927,23 @@ export function parsePiModelsFromSources(input: {
 				continue;
 			}
 			const cols = line.split(/\s+/);
-			if (cols.length >= 2 && /^[A-Za-z0-9._-]+$/.test(cols[0]) && /^[A-Za-z0-9._:/[\]-]+$/.test(cols[1])) {
-				collector.add(`${cols[0]}/${cols[1]}`);
+			if (
+				cols.length >= 2
+				&& /^[A-Za-z0-9._-]+$/.test(cols[0])
+				&& /^[A-Za-z0-9._:/[\]-]+$/.test(cols[1])
+				&& !(cols.length >= 3 && /\.$/.test(cols[2]))
+			) {
+				const fullId = `${cols[0]}/${cols[1]}`;
+				collector.add(fullId);
+				if (thinkingColIdx >= 2 && cols[thinkingColIdx]?.toLowerCase() === 'no') {
+					explicitByLower.set(fullId.toLowerCase(), []);
+				}
 			}
 		}
 	}
 
-	collectPiProviderJsonModels(input.modelsJson, collector);
-	collectPiProviderJsonModels(input.modelsStoreJson, collector);
+	collectPiProviderJsonModels(input.modelsJson, collector, explicitByLower);
+	collectPiProviderJsonModels(input.modelsStoreJson, collector, explicitByLower);
 
 	if (defaultFullId) {
 		collector.promoteFirst(defaultFullId);
@@ -692,15 +953,32 @@ export function parsePiModelsFromSources(input: {
 			collector.add(fb);
 		}
 	}
-	return collector.toArray();
+	const models = collector.toArray();
+	return {
+		models,
+		effortsByModel: buildEngineEffortsByModel('pi', models, ENGINE_METADATA.pi.efforts, explicitByLower),
+	};
+}
+
+export function parsePiModelsFromSources(input: {
+	readonly settingsJson?: string;
+	readonly modelsJson?: string;
+	readonly modelsStoreJson?: string;
+	readonly listModelsCliOutput?: string;
+}): readonly string[] {
+	return parsePiCatalogFromSources(input).models;
 }
 
 export function foldAntigravityTierSuffix(rawModelId: string): string {
 	return rawModelId.trim().replace(/-(?:low|medium|high|xhigh)$/i, '');
 }
 
-export function parseAntigravityModelsFromSources(cliOutput?: string, settingsTexts: readonly (string | undefined)[] = []): readonly string[] {
+export function parseAntigravityCatalogFromSources(
+	cliOutput?: string,
+	settingsTexts: readonly (string | undefined)[] = [],
+): { readonly models: readonly string[]; readonly effortsByModel: Readonly<Record<string, readonly string[]>> } {
 	const collector = new OrderedModelCollector();
+	const observedSuffixesByLower = new Map<string, Set<string>>();
 	let configuredDefault: string | undefined;
 
 	for (const txt of settingsTexts) {
@@ -730,7 +1008,19 @@ export function parseAntigravityModelsFromSources(cliOutput?: string, settingsTe
 				rawId = m?.[1]?.trim();
 			}
 			if (rawId && /^[A-Za-z0-9._-]+$/.test(rawId)) {
-				collector.add(foldAntigravityTierSuffix(rawId));
+				const tierMatch = /^(.+)-(low|medium|high|xhigh)$/i.exec(rawId);
+				const baseId = tierMatch ? tierMatch[1] : rawId;
+				const suffix = tierMatch ? tierMatch[2].toLowerCase() : undefined;
+				collector.add(baseId);
+				const baseLower = baseId.toLowerCase();
+				let set = observedSuffixesByLower.get(baseLower);
+				if (!set) {
+					set = new Set<string>();
+					observedSuffixesByLower.set(baseLower, set);
+				}
+				if (suffix) {
+					set.add(suffix);
+				}
 			}
 		}
 	}
@@ -743,7 +1033,27 @@ export function parseAntigravityModelsFromSources(cliOutput?: string, settingsTe
 			collector.add(fb);
 		}
 	}
-	return collector.toArray();
+
+	const explicitByLower = new Map<string, readonly string[]>();
+	for (const [baseLower, suffixSet] of observedSuffixesByLower) {
+		explicitByLower.set(baseLower, canonicalizeAdeEffortList(suffixSet));
+	}
+
+	const models = collector.toArray();
+	return {
+		models,
+		effortsByModel: buildEngineEffortsByModel(
+			'antigravity',
+			models,
+			ENGINE_METADATA.antigravity.efforts,
+			explicitByLower,
+			observedSuffixesByLower.size === 0 ? ADE_ANTIGRAVITY_STATIC_EFFORTS_BY_MODEL : undefined,
+		),
+	};
+}
+
+export function parseAntigravityModelsFromSources(cliOutput?: string, settingsTexts: readonly (string | undefined)[] = []): readonly string[] {
+	return parseAntigravityCatalogFromSources(cliOutput, settingsTexts).models;
 }
 
 function unwrapPossibleProviderTuple(raw: string): string {
@@ -808,11 +1118,48 @@ function extractAcpSessionNewModels(sessionNewResult: unknown, collector: Ordere
 	return currentDefault;
 }
 
-export function parseDshModelsFromSources(input: {
+function extractAcpSessionNewEfforts(sessionNewResult: unknown): readonly string[] | undefined {
+	const resRec = asRecord(sessionNewResult);
+	if (!resRec) {
+		return undefined;
+	}
+	const configOpts = Array.isArray(resRec.configOptions) ? resRec.configOptions : [];
+	for (const opt of configOpts) {
+		const optRec = asRecord(opt);
+		const id = nonEmptyString(optRec?.id)?.toLowerCase();
+		const category = nonEmptyString(optRec?.category)?.toLowerCase();
+		if (id !== 'reasoning_effort' && id !== 'thought_level' && category !== 'thought_level') {
+			continue;
+		}
+		const rawOptions = Array.isArray(optRec?.options) ? optRec.options : [];
+		const values: string[] = [];
+		for (const entry of rawOptions) {
+			const entryRec = asRecord(entry);
+			const nested = Array.isArray(entryRec?.options) ? entryRec.options : [entry];
+			for (const leaf of nested) {
+				const leafRec = asRecord(leaf);
+				const val = nonEmptyString(leafRec?.value ?? leafRec?.id ?? (typeof leaf === 'string' ? leaf : undefined));
+				if (val) {
+					values.push(val.toLowerCase());
+				}
+			}
+		}
+		if (values.length > 0) {
+			return canonicalizeAdeEffortList(values);
+		}
+	}
+	return undefined;
+}
+
+export function parseDshCatalogFromSources(input: {
 	readonly yamlTexts?: readonly (string | undefined)[];
 	readonly jsonTexts?: readonly (string | undefined)[];
 	readonly acpSessionNewResult?: unknown;
-}): readonly string[] {
+}): {
+	readonly models: readonly string[];
+	readonly efforts: readonly string[];
+	readonly effortsByModel: Readonly<Record<string, readonly string[]>>;
+} {
 	const collector = new OrderedModelCollector();
 	let defaultModel: string | undefined;
 
@@ -852,16 +1199,36 @@ export function parseDshModelsFromSources(input: {
 	if (defaultModel) {
 		collector.promoteFirst(defaultModel);
 	}
-	return collector.toArray();
+	const models = collector.toArray();
+	const acpEfforts = extractAcpSessionNewEfforts(input.acpSessionNewResult);
+	const efforts = acpEfforts && acpEfforts.length > 0 ? acpEfforts : [...ENGINE_METADATA.dsh.efforts];
+	return {
+		models,
+		efforts,
+		effortsByModel: buildEngineEffortsByModel('dsh', models, efforts),
+	};
 }
 
-export function parseClineModelsFromSources(input: {
+export function parseDshModelsFromSources(input: {
+	readonly yamlTexts?: readonly (string | undefined)[];
+	readonly jsonTexts?: readonly (string | undefined)[];
+	readonly acpSessionNewResult?: unknown;
+}): readonly string[] {
+	return parseDshCatalogFromSources(input).models;
+}
+
+export function parseClineCatalogFromSources(input: {
 	readonly modelsJson?: string;
 	readonly providersJson?: string;
 	readonly globalStateJsons?: readonly (string | undefined)[];
 	readonly acpSessionNewResult?: unknown;
-}): readonly string[] {
+}): {
+	readonly models: readonly string[];
+	readonly efforts: readonly string[];
+	readonly effortsByModel: Readonly<Record<string, readonly string[]>>;
+} {
 	const collector = new OrderedModelCollector();
+	const explicitByLower = new Map<string, readonly string[]>();
 	let defaultModel: string | undefined;
 
 	for (const gsText of input.globalStateJsons ?? []) {
@@ -918,7 +1285,24 @@ export function parseClineModelsFromSources(input: {
 			if (modelsMap) {
 				for (const [mKey, mVal] of Object.entries(modelsMap)) {
 					const mRec = asRecord(mVal);
-					collector.add(nonEmptyString(mRec?.id) ?? mKey);
+					const id = nonEmptyString(mRec?.id) ?? mKey;
+					collector.add(id);
+					if (id && mRec) {
+						const low = id.toLowerCase();
+						if (mRec.supportsReasoningEffort === false || mRec.reasoning === false) {
+							explicitByLower.set(low, []);
+						} else {
+							const rawArr = Array.isArray(mRec.supportedReasoningEfforts)
+								? mRec.supportedReasoningEfforts
+								: Array.isArray(mRec.reasoningEfforts)
+									? mRec.reasoningEfforts
+									: undefined;
+							if (rawArr) {
+								const clean = rawArr.filter((e): e is string => typeof e === 'string' && e.trim().length > 0);
+								explicitByLower.set(low, canonicalizeAdeEffortList(clean));
+							}
+						}
+					}
 				}
 			}
 		}
@@ -935,7 +1319,23 @@ export function parseClineModelsFromSources(input: {
 			collector.add(fb);
 		}
 	}
-	return collector.toArray();
+	const models = collector.toArray();
+	const acpEfforts = extractAcpSessionNewEfforts(input.acpSessionNewResult);
+	const efforts = acpEfforts && acpEfforts.length > 0 ? acpEfforts : [...ENGINE_METADATA.cline.efforts];
+	return {
+		models,
+		efforts,
+		effortsByModel: buildEngineEffortsByModel('cline', models, efforts, explicitByLower),
+	};
+}
+
+export function parseClineModelsFromSources(input: {
+	readonly modelsJson?: string;
+	readonly providersJson?: string;
+	readonly globalStateJsons?: readonly (string | undefined)[];
+	readonly acpSessionNewResult?: unknown;
+}): readonly string[] {
+	return parseClineCatalogFromSources(input).models;
 }
 
 export class AdeEngineProbeService {
@@ -945,10 +1345,16 @@ export class AdeEngineProbeService {
 	private readonly modelCacheTtlMs: number;
 	private readonly cliProbeTimeoutMs: number;
 	private readonly homeDir: string;
+	private readonly swrCachePath: string | undefined;
 	private readonly customLocalProber?: () => Promise<readonly AdeEngineId[]>;
 	private readonly cache = new Map<string, ICachedEngineList>();
+	private readonly engineInflight = new Map<string, Promise<readonly AdeEngineId[]>>();
 	private readonly modelCache = new Map<string, ICachedModelProbe>();
 	private readonly modelInflight = new Map<string, Promise<IAdeProbedEngineMetadata>>();
+	private readonly swrEngines = new Map<string, ISwrEngineEntry>();
+	private readonly swrModels = new Map<string, ISwrModelEntry>();
+	private swrLoaded = false;
+	private swrPersistChain: Promise<void> = Promise.resolve();
 	private cachedProxyLookup?: { readonly proxyUrl: string | undefined; readonly expiresAt: number };
 
 	constructor(options?: IAdeEngineProbeServiceOptions) {
@@ -958,21 +1364,130 @@ export class AdeEngineProbeService {
 		this.modelCacheTtlMs = Math.max(1_000, options?.modelCacheTtlMs ?? 30_000);
 		this.cliProbeTimeoutMs = Math.max(500, options?.cliProbeTimeoutMs ?? 4_500);
 		this.homeDir = options?.homedir ?? os.homedir();
+		this.swrCachePath = options?.disableSwrCache
+			? undefined
+			: (options?.swrCachePath ?? path.join(this.homeDir, '.aexus-code', 'cache', 'engine-probe-swr.json'));
 		this.customLocalProber = options?.customLocalProber;
+	}
+
+	private ensureSwrLoaded(): void {
+		if (this.swrLoaded) {
+			return;
+		}
+		this.swrLoaded = true;
+		if (!this.swrCachePath) {
+			return;
+		}
+		try {
+			const raw = fs.readFileSync(this.swrCachePath, 'utf8');
+			const parsed = asRecord(JSON.parse(raw));
+			if (!parsed || (parsed.version !== 1 && parsed.version !== SWR_CACHE_CURRENT_VERSION)) {
+				return;
+			}
+			const enginesRec = asRecord(parsed.engines);
+			if (enginesRec) {
+				for (const [k, v] of Object.entries(enginesRec)) {
+					const rec = asRecord(v);
+					if (!rec || !Array.isArray(rec.engines)) {
+						continue;
+					}
+					const validEngines = rec.engines.filter(
+						(e): e is AdeEngineId => typeof e === 'string' && (ADE_REGISTERED_ENGINES as readonly string[]).includes(e),
+					);
+					if (validEngines.length > 0) {
+						this.swrEngines.set(k, {
+							engines: validEngines,
+							claudeNeedsSubdirCopy: rec.claudeNeedsSubdirCopy === true,
+							updatedAt: typeof rec.updatedAt === 'number' ? rec.updatedAt : 0,
+						});
+					}
+				}
+			}
+			const modelsRec = asRecord(parsed.models);
+			if (modelsRec) {
+				for (const [k, v] of Object.entries(modelsRec)) {
+					const rec = asRecord(v);
+					const resRec = asRecord(rec?.result);
+					if (!rec || !resRec) {
+						continue;
+					}
+					const engineStr = nonEmptyString(resRec.engine);
+					if (!engineStr || !(ADE_REGISTERED_ENGINES as readonly string[]).includes(engineStr)) {
+						continue;
+					}
+					const models = Array.isArray(resRec.models) ? resRec.models.filter((m): m is string => typeof m === 'string' && m.trim().length > 0) : [];
+					const efforts = Array.isArray(resRec.efforts) ? resRec.efforts.filter((e): e is string => typeof e === 'string' && e.trim().length > 0) : [];
+					const effortsByModel = sanitizeEffortsByModelRecord(resRec.effortsByModel);
+					const defaultEffort = nonEmptyString(resRec.defaultEffort);
+					// Invalidate legacy v1 SWR entries that lack per-model `effortsByModel` so they immediately revalidate.
+					if (models.length > 0 && efforts.length > 0 && defaultEffort && effortsByModel && Object.keys(effortsByModel).length > 0) {
+						this.swrModels.set(k, {
+							result: {
+								engine: engineStr as AdeEngineId,
+								models,
+								efforts,
+								effortsByModel,
+								defaultEffort,
+							},
+							updatedAt: typeof rec.updatedAt === 'number' ? rec.updatedAt : 0,
+						});
+					}
+				}
+			}
+		} catch {
+			// Ignore missing or corrupt SWR cache file
+		}
+	}
+
+	private scheduleSwrPersist(): void {
+		if (!this.swrCachePath) {
+			return;
+		}
+		const targetPath = this.swrCachePath;
+		const payload: IEngineProbeSwrDiskFile = {
+			version: SWR_CACHE_CURRENT_VERSION,
+			engines: Object.fromEntries(this.swrEngines.entries()),
+			models: Object.fromEntries(this.swrModels.entries()),
+		};
+		const serialized = JSON.stringify(payload);
+		this.swrPersistChain = this.swrPersistChain.then(async () => {
+			try {
+				await fs.promises.mkdir(path.dirname(targetPath), { recursive: true, mode: 0o700 });
+				const tmpPath = `${targetPath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
+				await fs.promises.writeFile(tmpPath, serialized, { encoding: 'utf8', mode: 0o600 });
+				await fs.promises.rename(tmpPath, targetPath);
+			} catch {
+				// Best-effort cache persistence
+			}
+		});
+	}
+
+	/** Wait for any pending disk SWR persistence (useful for deterministic tests). */
+	flushSwrCache(): Promise<void> {
+		return this.swrPersistChain;
 	}
 
 	invalidateCache(host?: string): void {
 		this.cachedProxyLookup = undefined;
+		this.ensureSwrLoaded();
 		if (!host) {
 			this.cache.clear();
 			this.modelCache.clear();
+			this.swrEngines.clear();
+			this.swrModels.clear();
 			return;
 		}
 		const normHost = host.trim().toLowerCase();
 		this.cache.delete(normHost);
+		this.swrEngines.delete(normHost);
 		for (const k of [...this.modelCache.keys()]) {
 			if (k.startsWith(`${normHost}::`)) {
 				this.modelCache.delete(k);
+			}
+		}
+		for (const k of [...this.swrModels.keys()]) {
+			if (k.startsWith(`${normHost}::`)) {
+				this.swrModels.delete(k);
 			}
 		}
 	}
@@ -980,10 +1495,19 @@ export class AdeEngineProbeService {
 	getDefaultMetadata(engineRaw: string): IAdeProbedEngineMetadata {
 		const engine = normalizeAdeEngineId(engineRaw);
 		const meta = ENGINE_METADATA[engine];
+		const models = [...meta.defaultModels];
+		const efforts = [...meta.efforts];
 		return {
 			engine,
-			models: [...meta.defaultModels],
-			efforts: [...meta.efforts],
+			models,
+			efforts,
+			effortsByModel: buildEngineEffortsByModel(
+				engine,
+				models,
+				efforts,
+				undefined,
+				engine === 'antigravity' ? ADE_ANTIGRAVITY_STATIC_EFFORTS_BY_MODEL : undefined,
+			),
 			defaultEffort: meta.defaultEffort,
 		};
 	}
@@ -1017,6 +1541,42 @@ export class AdeEngineProbeService {
 		return { ip: matched.hostName, alias: matched.alias, os: matched.os };
 	}
 
+	private runEngineProbe(cacheKey: string, isLocal: boolean, trimmedHost: string): Promise<readonly AdeEngineId[]> {
+		const inflight = this.engineInflight.get(cacheKey);
+		if (inflight) {
+			return inflight;
+		}
+		const task = (async (): Promise<readonly AdeEngineId[]> => {
+			const res = isLocal
+				? await this.probeLocalEngines()
+				: await (async () => {
+					const { alias, os: hostOs } = await this.resolveCloudAuthority(trimmedHost);
+					return this.probeRemoteEngines(alias, hostOs);
+				})();
+			const updatedAt = Date.now();
+			this.cache.set(cacheKey, {
+				engines: res.engines,
+				claudeNeedsSubdirCopy: res.claudeNeedsSubdirCopy,
+				expiresAt: updatedAt + this.cacheTtlMs,
+			});
+			if (res.engines.length > 0) {
+				this.swrEngines.set(cacheKey, {
+					engines: res.engines,
+					claudeNeedsSubdirCopy: res.claudeNeedsSubdirCopy,
+					updatedAt,
+				});
+				this.scheduleSwrPersist();
+			}
+			return res.engines;
+		})().finally(() => {
+			if (this.engineInflight.get(cacheKey) === task) {
+				this.engineInflight.delete(cacheKey);
+			}
+		});
+		this.engineInflight.set(cacheKey, task);
+		return task;
+	}
+
 	async probeEngines(hostRaw: string): Promise<readonly AdeEngineId[]> {
 		const trimmed = hostRaw.trim();
 		if (!trimmed) {
@@ -1030,24 +1590,19 @@ export class AdeEngineProbeService {
 			return hit.engines;
 		}
 
-		if (isLocal) {
-			const res = await this.probeLocalEngines();
+		this.ensureSwrLoaded();
+		const swrHit = this.swrEngines.get(cacheKey);
+		if (swrHit && swrHit.engines.length > 0) {
 			this.cache.set(cacheKey, {
-				engines: res.engines,
-				claudeNeedsSubdirCopy: res.claudeNeedsSubdirCopy,
+				engines: swrHit.engines,
+				claudeNeedsSubdirCopy: swrHit.claudeNeedsSubdirCopy,
 				expiresAt: now + this.cacheTtlMs,
 			});
-			return res.engines;
+			void this.runEngineProbe(cacheKey, isLocal, trimmed).catch(() => undefined);
+			return swrHit.engines;
 		}
 
-		const { alias, os: hostOs } = await this.resolveCloudAuthority(trimmed);
-		const remoteRes = await this.probeRemoteEngines(alias, hostOs);
-		this.cache.set(cacheKey, {
-			engines: remoteRes.engines,
-			claudeNeedsSubdirCopy: remoteRes.claudeNeedsSubdirCopy,
-			expiresAt: now + this.cacheTtlMs,
-		});
-		return remoteRes.engines;
+		return this.runEngineProbe(cacheKey, isLocal, trimmed);
 	}
 
 	async doesHostClaudeNeedSubdirCopy(hostRaw: string): Promise<boolean> {
@@ -1058,6 +1613,44 @@ export class AdeEngineProbeService {
 			hit = this.cache.get(key);
 		}
 		return hit?.claudeNeedsSubdirCopy ?? false;
+	}
+
+	private runModelProbe(
+		fullKey: string,
+		isLocal: boolean,
+		resolvedRemote: { readonly ip: string; readonly alias: string; readonly os: 'linux' | 'macos' | 'windows' } | undefined,
+		engine: AdeEngineId,
+	): Promise<IAdeProbedEngineMetadata> {
+		const inflight = this.modelInflight.get(fullKey);
+		if (inflight) {
+			return inflight;
+		}
+
+		const task = (async (): Promise<IAdeProbedEngineMetadata> => {
+			const probed = isLocal
+				? await this.probeLocalEngineModels(engine)
+				: await this.probeRemoteEngineModels(resolvedRemote!.alias, resolvedRemote!.os, engine);
+			const updatedAt = Date.now();
+			this.modelCache.set(fullKey, {
+				result: probed,
+				expiresAt: updatedAt + this.modelCacheTtlMs,
+			});
+			if (probed.models.length > 0) {
+				this.swrModels.set(fullKey, {
+					result: probed,
+					updatedAt,
+				});
+				this.scheduleSwrPersist();
+			}
+			return probed;
+		})().finally(() => {
+			if (this.modelInflight.get(fullKey) === task) {
+				this.modelInflight.delete(fullKey);
+			}
+		});
+
+		this.modelInflight.set(fullKey, task);
+		return task;
 	}
 
 	async probeModels(hostRaw: string, engineRaw: string): Promise<IAdeProbedEngineMetadata> {
@@ -1080,28 +1673,18 @@ export class AdeEngineProbeService {
 			return cached.result;
 		}
 
-		const inflight = this.modelInflight.get(fullKey);
-		if (inflight) {
-			return inflight;
+		this.ensureSwrLoaded();
+		const swrHit = this.swrModels.get(fullKey);
+		if (swrHit && swrHit.result.models.length > 0) {
+			this.modelCache.set(fullKey, {
+				result: swrHit.result,
+				expiresAt: now + this.modelCacheTtlMs,
+			});
+			void this.runModelProbe(fullKey, isLocal, resolvedRemote, engine).catch(() => undefined);
+			return swrHit.result;
 		}
 
-		const task = (async (): Promise<IAdeProbedEngineMetadata> => {
-			const probed = isLocal
-				? await this.probeLocalEngineModels(engine)
-				: await this.probeRemoteEngineModels(resolvedRemote!.alias, resolvedRemote!.os, engine);
-			this.modelCache.set(fullKey, {
-				result: probed,
-				expiresAt: Date.now() + this.modelCacheTtlMs,
-			});
-			return probed;
-		})().finally(() => {
-			if (this.modelInflight.get(fullKey) === task) {
-				this.modelInflight.delete(fullKey);
-			}
-		});
-
-		this.modelInflight.set(fullKey, task);
-		return task;
+		return this.runModelProbe(fullKey, isLocal, resolvedRemote, engine);
 	}
 
 	async collectLocalBinSearchDirs(): Promise<string[]> {
@@ -1371,6 +1954,7 @@ export class AdeEngineProbeService {
 					engine,
 					models: parsed.models,
 					efforts: [...staticMeta.efforts],
+					effortsByModel: parsed.effortsByModel,
 					defaultEffort: staticMeta.defaultEffort,
 				};
 			}
@@ -1405,6 +1989,7 @@ export class AdeEngineProbeService {
 					engine,
 					models: parsed.models,
 					efforts: parsed.efforts,
+					effortsByModel: parsed.effortsByModel,
 					defaultEffort: parsed.defaultEffort,
 				};
 			}
@@ -1417,11 +2002,12 @@ export class AdeEngineProbeService {
 					this.findEngineBinary('kilo'),
 				]);
 				const cliOut = kiloBin ? await this.execCapture(kiloBin, ['models'], this.cliProbeTimeoutMs) : undefined;
-				const models = parseKiloModelsFromSources([kiloJsonc, kiloJson, kiloOpencodeJson], cliOut);
+				const parsed = parseKiloCatalogFromSources([kiloJsonc, kiloJson, kiloOpencodeJson], cliOut);
 				return {
 					engine,
-					models,
+					models: parsed.models,
 					efforts: [...staticMeta.efforts],
+					effortsByModel: parsed.effortsByModel,
 					defaultEffort: staticMeta.defaultEffort,
 				};
 			}
@@ -1433,11 +2019,12 @@ export class AdeEngineProbeService {
 					this.findEngineBinary('opencode'),
 				]);
 				const cliOut = ocBin ? await this.execCapture(ocBin, ['models'], this.cliProbeTimeoutMs) : undefined;
-				const models = parseOpenCodeModelsFromSources([ocJsonc, ocJson], cliOut);
+				const parsed = parseOpenCodeCatalogFromSources([ocJsonc, ocJson], cliOut);
 				return {
 					engine,
-					models,
+					models: parsed.models,
 					efforts: [...staticMeta.efforts],
+					effortsByModel: parsed.effortsByModel,
 					defaultEffort: staticMeta.defaultEffort,
 				};
 			}
@@ -1450,7 +2037,7 @@ export class AdeEngineProbeService {
 					this.findEngineBinary('pi'),
 				]);
 				const cliOut = piBin ? await this.execCapture(piBin, ['--list-models'], this.cliProbeTimeoutMs) : undefined;
-				const models = parsePiModelsFromSources({
+				const parsed = parsePiCatalogFromSources({
 					settingsJson,
 					modelsJson,
 					modelsStoreJson,
@@ -1458,8 +2045,9 @@ export class AdeEngineProbeService {
 				});
 				return {
 					engine,
-					models,
+					models: parsed.models,
 					efforts: [...staticMeta.efforts],
+					effortsByModel: parsed.effortsByModel,
 					defaultEffort: staticMeta.defaultEffort,
 				};
 			}
@@ -1472,11 +2060,12 @@ export class AdeEngineProbeService {
 					this.findEngineBinary('antigravity'),
 				]);
 				const cliOut = agyBin ? await this.execCapture(agyBin, ['models'], this.cliProbeTimeoutMs) : undefined;
-				const models = parseAntigravityModelsFromSources(cliOut, [s1, s2, s3]);
+				const parsed = parseAntigravityCatalogFromSources(cliOut, [s1, s2, s3]);
 				return {
 					engine,
-					models,
+					models: parsed.models,
 					efforts: [...staticMeta.efforts],
+					effortsByModel: parsed.effortsByModel,
 					defaultEffort: staticMeta.defaultEffort,
 				};
 			}
@@ -1503,15 +2092,16 @@ export class AdeEngineProbeService {
 					);
 					acpSessionNewResult = asRecord(rpcRes)?.result;
 				}
-				const models = parseDshModelsFromSources({
+				const parsed = parseDshCatalogFromSources({
 					yamlTexts: [patchYml, cordisYml],
 					jsonTexts: [cfgJson, settingsJson],
 					acpSessionNewResult,
 				});
 				return {
 					engine,
-					models,
-					efforts: [...staticMeta.efforts],
+					models: parsed.models,
+					efforts: parsed.efforts,
+					effortsByModel: parsed.effortsByModel,
 					defaultEffort: staticMeta.defaultEffort,
 				};
 			}
@@ -1539,7 +2129,7 @@ export class AdeEngineProbeService {
 					);
 					acpSessionNewResult = asRecord(rpcRes)?.result;
 				}
-				const models = parseClineModelsFromSources({
+				const parsed = parseClineCatalogFromSources({
 					modelsJson,
 					providersJson,
 					globalStateJsons: [gs1, gs2, gs3],
@@ -1547,8 +2137,9 @@ export class AdeEngineProbeService {
 				});
 				return {
 					engine,
-					models,
-					efforts: [...staticMeta.efforts],
+					models: parsed.models,
+					efforts: parsed.efforts,
+					effortsByModel: parsed.effortsByModel,
 					defaultEffort: staticMeta.defaultEffort,
 				};
 			}
@@ -1884,69 +2475,99 @@ export class AdeEngineProbeService {
 		switch (engine) {
 			case 'claude': {
 				const parsed = parseClaudeModelsFromSettings(blobs.get('claude_settings'));
-				return { engine, models: parsed.models, efforts: fallback.efforts, defaultEffort: fallback.defaultEffort };
+				return {
+					engine,
+					models: parsed.models,
+					efforts: fallback.efforts,
+					effortsByModel: parsed.effortsByModel,
+					defaultEffort: fallback.defaultEffort,
+				};
 			}
 			case 'codex': {
 				const parsed = parseCodexModelsFromSources({
 					configToml: blobs.get('codex_toml'),
 					modelsCacheJson: blobs.get('codex_cache'),
 				});
-				return { engine, models: parsed.models, efforts: parsed.efforts, defaultEffort: parsed.defaultEffort };
+				return {
+					engine,
+					models: parsed.models,
+					efforts: parsed.efforts,
+					effortsByModel: parsed.effortsByModel,
+					defaultEffort: parsed.defaultEffort,
+				};
 			}
-			case 'kilo':
+			case 'kilo': {
+				const parsed = parseKiloCatalogFromSources([blobs.get('kilo_jsonc'), blobs.get('kilo_json'), blobs.get('kilo_oc')], blobs.get('cli_out'));
 				return {
 					engine,
-					models: parseKiloModelsFromSources([blobs.get('kilo_jsonc'), blobs.get('kilo_json'), blobs.get('kilo_oc')], blobs.get('cli_out')),
+					models: parsed.models,
 					efforts: fallback.efforts,
+					effortsByModel: parsed.effortsByModel,
 					defaultEffort: fallback.defaultEffort,
 				};
-			case 'opencode':
+			}
+			case 'opencode': {
+				const parsed = parseOpenCodeCatalogFromSources([blobs.get('oc_jsonc'), blobs.get('oc_json')], blobs.get('cli_out'));
 				return {
 					engine,
-					models: parseOpenCodeModelsFromSources([blobs.get('oc_jsonc'), blobs.get('oc_json')], blobs.get('cli_out')),
+					models: parsed.models,
 					efforts: fallback.efforts,
+					effortsByModel: parsed.effortsByModel,
 					defaultEffort: fallback.defaultEffort,
 				};
-			case 'pi':
+			}
+			case 'pi': {
+				const parsed = parsePiCatalogFromSources({
+					settingsJson: blobs.get('pi_settings'),
+					modelsJson: blobs.get('pi_models'),
+					modelsStoreJson: blobs.get('pi_store'),
+					listModelsCliOutput: blobs.get('cli_out'),
+				});
 				return {
 					engine,
-					models: parsePiModelsFromSources({
-						settingsJson: blobs.get('pi_settings'),
-						modelsJson: blobs.get('pi_models'),
-						modelsStoreJson: blobs.get('pi_store'),
-						listModelsCliOutput: blobs.get('cli_out'),
-					}),
+					models: parsed.models,
 					efforts: fallback.efforts,
+					effortsByModel: parsed.effortsByModel,
 					defaultEffort: fallback.defaultEffort,
 				};
-			case 'antigravity':
+			}
+			case 'antigravity': {
+				const parsed = parseAntigravityCatalogFromSources(blobs.get('cli_out'), [blobs.get('agy_s1'), blobs.get('agy_s2'), blobs.get('agy_s3')]);
 				return {
 					engine,
-					models: parseAntigravityModelsFromSources(blobs.get('cli_out'), [blobs.get('agy_s1'), blobs.get('agy_s2'), blobs.get('agy_s3')]),
+					models: parsed.models,
 					efforts: fallback.efforts,
+					effortsByModel: parsed.effortsByModel,
 					defaultEffort: fallback.defaultEffort,
 				};
-			case 'dsh':
+			}
+			case 'dsh': {
+				const parsed = parseDshCatalogFromSources({
+					yamlTexts: [blobs.get('dsh_patch'), blobs.get('dsh_yml')],
+					jsonTexts: [blobs.get('dsh_cfg'), blobs.get('dsh_set')],
+				});
 				return {
 					engine,
-					models: parseDshModelsFromSources({
-						yamlTexts: [blobs.get('dsh_patch'), blobs.get('dsh_yml')],
-						jsonTexts: [blobs.get('dsh_cfg'), blobs.get('dsh_set')],
-					}),
-					efforts: fallback.efforts,
+					models: parsed.models,
+					efforts: parsed.efforts,
+					effortsByModel: parsed.effortsByModel,
 					defaultEffort: fallback.defaultEffort,
 				};
-			case 'cline':
+			}
+			case 'cline': {
+				const parsed = parseClineCatalogFromSources({
+					modelsJson: blobs.get('cline_models'),
+					providersJson: blobs.get('cline_provs'),
+					globalStateJsons: [blobs.get('cline_gs1'), blobs.get('cline_gs2'), blobs.get('cline_gs3')],
+				});
 				return {
 					engine,
-					models: parseClineModelsFromSources({
-						modelsJson: blobs.get('cline_models'),
-						providersJson: blobs.get('cline_provs'),
-						globalStateJsons: [blobs.get('cline_gs1'), blobs.get('cline_gs2'), blobs.get('cline_gs3')],
-					}),
-					efforts: fallback.efforts,
+					models: parsed.models,
+					efforts: parsed.efforts,
+					effortsByModel: parsed.effortsByModel,
 					defaultEffort: fallback.defaultEffort,
 				};
+			}
 		}
 	}
 }

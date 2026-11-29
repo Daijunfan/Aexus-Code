@@ -1014,7 +1014,8 @@ suite('pickProjectFoldersWithCloudOption', () => {
 				{ authority: 'cloud-linux', path: '/srv' },
 				{ authority: 'cloud-linux', path: '/srv/projects/repo-one' },
 			],
-			statCalls: [{ authority: 'cloud-linux', path: '/srv/projects/repo-one' }],
+			// dirCache already holds /srv/projects/repo-one, so confirm avoids a redundant remoteStat RTT
+			statCalls: [],
 			recordedDirectories: [{ id: 'cloud-linux', path: '/srv/projects/repo-one' }],
 		});
 	});
@@ -1069,7 +1070,8 @@ suite('pickProjectFoldersWithCloudOption', () => {
 				],
 			},
 			customResult: ['aexus-ssh://cloud-linux/srv/projects/repo-two'],
-			statCalls: [{ authority: 'cloud-linux', path: '/srv/projects/repo-two' }],
+			// Parent /srv/projects dirCache already lists repo-two as a directory, skipping duplicate remoteStat
+			statCalls: [],
 			recordedDirectories: [{ id: 'cloud-linux', path: '/srv/projects/repo-two' }],
 		});
 	});
@@ -1185,7 +1187,8 @@ suite('pickProjectFoldersWithCloudOption', () => {
 				{ authority: 'cloud-win', path: '/C:' },
 				{ authority: 'cloud-win', path: '/' },
 			],
-			statCalls: [{ authority: 'cloud-win', path: '/C:/Users/djf' }],
+			// dirCache already holds /C:/Users/djf, so confirm avoids a redundant remoteStat RTT
+			statCalls: [],
 			recordedDirectories: [{ id: 'cloud-win', path: '/C:/Users/djf' }],
 		});
 	});
@@ -1284,6 +1287,35 @@ suite('pickProjectFoldersWithCloudOption', () => {
 				'Switch Host...',
 			],
 		});
+	});
+
+	test('rejects cached file targets without remoteStat and validates uncached paths via remoteStat', async () => {
+		const harness = createHarness(async (_authority, path) => {
+			if (path === '/srv/projects') {
+				return [...directories('repo-one'), { name: 'notes.txt', type: 'file' }];
+			}
+			return [];
+		});
+
+		const pickPromise = harness.pick();
+		const step1 = await waitForQuickPick(harness.quickPicks, 1);
+		step1.acceptItemByLabel('cloud-linux');
+
+		const step2 = await waitForQuickPick(harness.quickPicks, 2);
+		await waitForLabels(step2, ['repo-one/']);
+
+		// Cached file entry in /srv/projects should be rejected synchronously without calling remoteStat
+		step2.typeValue('/srv/projects/notes.txt');
+		step2.fireCustomButton();
+		assert.ok(step2.validationMessage?.includes('notes.txt'));
+		assert.deepStrictEqual(harness.statCalls, []);
+
+		// Uncached typed path must still fall back to remoteStat before confirming
+		step2.typeValue('/opt/custom-workspace');
+		step2.fireCustomButton();
+		const result = await pickPromise;
+		assert.deepStrictEqual(result?.map(uri => uri.toString()), ['aexus-ssh://cloud-linux/opt/custom-workspace']);
+		assert.deepStrictEqual(harness.statCalls, [{ authority: 'cloud-linux', path: '/opt/custom-workspace' }]);
 	});
 });
 

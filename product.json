@@ -3,6 +3,15 @@
 	"nameLong": "Aexus Code",
 	"aexusVersion": "1.1.0",
 	"openToWelcomeMainPage": false,
+	"configurationDefaults": {
+		"workbench.experimental.modernUI": true,
+		"window.commandCenter": false,
+		"workbench.navigationControl.enabled": false,
+		"workbench.layoutControl.type": "toggles",
+		"chat.commandCenter.enabled": false,
+		"chat.agentsControl.enabled": "hidden",
+		"chat.titleBar.openInAgentsWindow.enabled": false
+	},
 	"applicationName": "aexus-code",
 	"dataFolderName": ".aexus-code",
 	"sharedDataFolderName": ".aexus-code-shared",

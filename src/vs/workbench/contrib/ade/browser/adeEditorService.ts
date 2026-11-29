@@ -3,7 +3,9 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
+import { CancellationToken } from '../../../../base/common/cancellation.js';
 import { Disposable } from '../../../../base/common/lifecycle.js';
+import { revive } from '../../../../base/common/marshalling.js';
 import { Schemas } from '../../../../base/common/network.js';
 import { dirname } from '../../../../base/common/resources.js';
 import { URI } from '../../../../base/common/uri.js';
@@ -17,20 +19,22 @@ import {
 } from '../../../../platform/ade/common/adeCloudHosts.js';
 import { IAdeControlCenterService } from '../../../../platform/ade/common/adeControlCenterIpc.js';
 import { ADE_REGISTERED_ENGINES } from '../../../../platform/ade/common/adeModels.js';
+import { ICommandService } from '../../../../platform/commands/common/commands.js';
 import { IEditorOptions } from '../../../../platform/editor/common/editor.js';
 import { ExtensionIdentifier } from '../../../../platform/extensions/common/extensions.js';
 import { IInstantiationService, ServiceIdentifier } from '../../../../platform/instantiation/common/instantiation.js';
-import { EditorExtensions, EditorInputCapabilities, IEditorFactoryRegistry, Verbosity } from '../../../common/editor.js';
+import { EditorExtensions, EditorInputCapabilities, IEditorFactoryRegistry, IEditorSerializer, Verbosity } from '../../../common/editor.js';
 import { EditorInput } from '../../../common/editor/editorInput.js';
 import { Registry } from '../../../../platform/registry/common/platform.js';
 import { IUriIdentityService } from '../../../../platform/uriIdentity/common/uriIdentity.js';
 import { GroupDirection, IEditorGroup, IEditorGroupsService } from '../../../services/editor/common/editorGroupsService.js';
-import { IEditorService } from '../../../services/editor/common/editorService.js';
+import { IEditorService, SIDE_GROUP } from '../../../services/editor/common/editorService.js';
 import { IExtensionService } from '../../../services/extensions/common/extensions.js';
 import { ILifecycleService, LifecyclePhase } from '../../../services/lifecycle/common/lifecycle.js';
 import { IWorkbenchModeService } from '../../../services/workbenchMode/common/workbenchMode.js';
 import { ChatEditorInput } from '../../chat/browser/widgetHosts/editor/chatEditorInput.js';
-import { IChatService } from '../../chat/common/chatService/chatService.js';
+import { IChatModelReference, IChatService } from '../../chat/common/chatService/chatService.js';
+import { ChatAgentLocation } from '../../chat/common/constants.js';
 import {
 	ADE_CLOUD_HOSTS_SCHEME,
 	ADE_SESSION_SCHEME,
@@ -165,12 +169,20 @@ export function isLegacyUnsupportedAdeEditor(editor: EditorInput | undefined): b
 	return false;
 }
 
+export type AdeLayoutPreset = 'fullCanvas' | 'splitCanvasCode' | 'fullReview' | 'livePreview';
+
 /**
  * A {@link ChatEditorInput} for an ADE employee session that surfaces the employee's
  * reporting lineage (`Project › Supervisor › LN`) as the editor description and tooltip.
+ * Uses a dedicated {@link typeId} so its lineage metadata survives WorkingSet switches.
  */
 export class AdeLineageChatEditorInput extends ChatEditorInput {
+	static readonly ID = 'workbench.input.adeLineageChatSession';
 	private lineageProvider: (() => string | undefined) | undefined;
+
+	override get typeId(): string {
+		return AdeLineageChatEditorInput.ID;
+	}
 
 	setLineageProvider(provider: (() => string | undefined) | undefined): void {
 		this.lineageProvider = provider;
@@ -192,6 +204,61 @@ export class AdeLineageChatEditorInput extends ChatEditorInput {
 	}
 }
 
+export class AdeLineageChatEditorInputSerializer implements IEditorSerializer {
+	canSerialize(input: EditorInput): boolean {
+		return input instanceof AdeLineageChatEditorInput && Boolean(input.sessionResource || input.resource);
+	}
+
+	serialize(input: EditorInput): string | undefined {
+		if (!(input instanceof AdeLineageChatEditorInput)) {
+			return undefined;
+		}
+		const sessionResource = input.sessionResource ?? input.resource;
+		if (!sessionResource) {
+			return undefined;
+		}
+		return JSON.stringify({
+			v: 1,
+			sessionResource,
+			resource: input.resource,
+			options: input.options,
+		});
+	}
+
+	deserialize(instantiationService: IInstantiationService, raw: string): EditorInput | undefined {
+		try {
+			const parsed = revive(JSON.parse(raw)) as {
+				v?: number;
+				sessionResource?: URI;
+				resource?: URI;
+				options?: Record<string, unknown>;
+			};
+			const sessionResource = parsed.sessionResource ? URI.revive(parsed.sessionResource) : parsed.resource ? URI.revive(parsed.resource) : undefined;
+			if (!sessionResource) {
+				return undefined;
+			}
+			const input = instantiationService.createInstance(AdeLineageChatEditorInput, sessionResource, parsed.options ?? {});
+			instantiationService.invokeFunction(accessor => {
+				try {
+					const projects = accessor.get(IAdeProjectsService);
+					input.setLineageProvider(() => {
+						const parsedSession = parseAdeEmployeeSessionUri(sessionResource);
+						const agent = parsedSession
+							? projects.getAgent(parsedSession.agentId, parsedSession.projectId)
+							: projects.agents.find(item => item.session.resource.toString() === sessionResource.toString());
+						return agent ? formatAdeAgentLineage(projects, agent) : undefined;
+					});
+				} catch {
+					// Projects service not yet available; AdeEditorService will rebind on restore.
+				}
+			});
+			return input;
+		} catch {
+			return undefined;
+		}
+	}
+}
+
 export class AdeEditorService extends Disposable implements IAdeEditorService {
 	declare readonly _serviceBrand: undefined;
 	private readonly editorToAgentRef = new WeakMap<EditorInput, { readonly projectId: string; readonly agentId: string }>();
@@ -206,8 +273,11 @@ export class AdeEditorService extends Disposable implements IAdeEditorService {
 	private readonly chatService: IChatService | undefined;
 	private readonly uriIdentity: IUriIdentityService | undefined;
 	private knownCloudHosts: readonly IAdeCloudHost[] = [];
+	private lastCloudHostsRefreshAt = 0;
+	private inflightCloudHostsRefresh: Promise<readonly IAdeCloudHost[]> | undefined;
 	private readonly resolvedAgentCwdUriByKey = new Map<string, URI>();
 	private readonly inflightAgentCwdProbes = new Set<string>();
+	private readonly inlineSessionRefs = new Map<string, IChatModelReference>();
 	private isSelectingFromEditor = false;
 
 	constructor(
@@ -234,11 +304,7 @@ export class AdeEditorService extends Disposable implements IAdeEditorService {
 
 		if (this.cloudHosts) {
 			const reloadHosts = () => {
-				void this.cloudHosts?.listHosts().then(hosts => {
-					if (!this._store.isDisposed) {
-						this.knownCloudHosts = hosts;
-					}
-				}).catch(() => undefined);
+				void this.refreshKnownCloudHostsThrottled(true);
 			};
 			reloadHosts();
 			if (typeof this.cloudHosts.onDidChangeHosts === 'function') {
@@ -262,10 +328,19 @@ export class AdeEditorService extends Disposable implements IAdeEditorService {
 			this._register(this.controlCenter.onDidDisposeAgentRuntime(evt => {
 				if (evt.projectId && evt.agentId) {
 					this.pendingRuntimeRefreshAgents.add(`${evt.projectId}\0${evt.agentId}`);
+					this.disposeInlineSessionRefsForAgent(evt.projectId, evt.agentId);
 					void this.rebindUnstartedAgentEditors(evt.projectId);
 				}
 			}));
 		}
+		this._register({
+			dispose: () => {
+				for (const ref of this.inlineSessionRefs.values()) {
+					ref.dispose();
+				}
+				this.inlineSessionRefs.clear();
+			},
+		});
 		const maybeWithProjectRemoval = projects as IAdeProjectsService & {
 			readonly onDidRemoveProjects?: (listener: (removedProjectIds: readonly string[]) => void) => { dispose(): void };
 		};
@@ -433,10 +508,38 @@ export class AdeEditorService extends Disposable implements IAdeEditorService {
 		return page?.folderUri;
 	}
 
-	private primeAgentWorkspaceCwdUri(projectId: string, agentId: string): void {
-		if (!this.controlCenter) {
-			return;
+	private refreshKnownCloudHostsThrottled(force = false): Promise<readonly IAdeCloudHost[]> {
+		if (!this.cloudHosts || this._store.isDisposed) {
+			return Promise.resolve(this.knownCloudHosts);
 		}
+		if (!force && (Date.now() - this.lastCloudHostsRefreshAt) < 5_000) {
+			return Promise.resolve(this.knownCloudHosts);
+		}
+		if (this.inflightCloudHostsRefresh) {
+			return this.inflightCloudHostsRefresh;
+		}
+		const promise = this.cloudHosts.listHosts().then(
+			hosts => {
+				this.lastCloudHostsRefreshAt = Date.now();
+				if (!this._store.isDisposed) {
+					this.knownCloudHosts = hosts;
+				}
+				return this.knownCloudHosts;
+			},
+			() => {
+				this.lastCloudHostsRefreshAt = Date.now();
+				return this.knownCloudHosts;
+			},
+		).finally(() => {
+			if (this.inflightCloudHostsRefresh === promise) {
+				this.inflightCloudHostsRefresh = undefined;
+			}
+		});
+		this.inflightCloudHostsRefresh = promise;
+		return promise;
+	}
+
+	private primeAgentWorkspaceCwdUri(projectId: string, agentId: string): void {
 		const key = `${projectId}\0${agentId}`;
 		if (this.inflightAgentCwdProbes.has(key)) {
 			return;
@@ -444,26 +547,53 @@ export class AdeEditorService extends Disposable implements IAdeEditorService {
 		this.inflightAgentCwdProbes.add(key);
 		void (async () => {
 			try {
-				const [snap, bundle] = await Promise.all([
-					this.controlCenter?.getProjectSnapshot(projectId).catch(() => undefined),
-					this.controlCenter?.issueAgentLaunchBundle(projectId, agentId).catch(() => undefined),
-				]);
+				const routing = asAdeProjectsSelectionRouting(this.projects);
+				let snap = routing?.getCachedProjectSnapshot(projectId);
+				let projAgent = this.projects.getAgent(agentId, projectId);
+				if (!snap && !projAgent && this.controlCenter) {
+					snap = await this.controlCenter.getProjectSnapshot(projectId).catch(() => undefined);
+				}
 				if (this._store.isDisposed) {
 					return;
 				}
+				projAgent ??= this.projects.getAgent(agentId, projectId);
 				const snapAgent = snap?.agents.find(a => a.agent_id === agentId);
-				const projAgent = this.projects.getAgent(agentId, projectId);
-				const host = (snapAgent?.host ?? bundle?.host ?? projAgent?.host ?? 'local').trim();
+				const host = (snapAgent?.host ?? projAgent?.host ?? 'local').trim();
 				if (!host || host.toLowerCase() === 'local') {
 					this.resolvedAgentCwdUriByKey.delete(key);
 					return;
 				}
+				const lowerHost = host.toLowerCase();
+				const projHost = snap?.hosts.find(h =>
+					h.ip === host
+					|| h.host_id === host
+					|| h.ssh_alias.toLowerCase() === lowerHost,
+				);
+				const preferredAliasLower = (projHost?.ssh_alias || host).toLowerCase();
+				const hasKnownHost = this.knownCloudHosts.some(h =>
+					h.alias.toLowerCase() === preferredAliasLower
+					|| h.id.toLowerCase() === lowerHost
+					|| `${h.hostName.toLowerCase()}:${h.port || 22}` === lowerHost
+					|| h.hostName.toLowerCase() === lowerHost,
+				);
+				const hosts = hasKnownHost
+					? this.knownCloudHosts
+					: await this.refreshKnownCloudHostsThrottled(false);
+				if (this._store.isDisposed) {
+					return;
+				}
+				const worktreePath = (
+					(projAgent as { readonly worktreePath?: string } | undefined)?.worktreePath
+					|| (snapAgent as { readonly worktree_path?: string } | undefined)?.worktree_path
+					|| (snap as { readonly project?: { readonly workspace_path?: string } } | undefined)?.project?.workspace_path
+					|| ''
+				).trim();
 				const cwdUriStr = await resolveEmployeeWorkspaceCwdUri({
 					host,
 					folderUri: snap?.meta.folder_uri ?? projAgent?.projectUri.toString(),
-					bundle,
+					...(worktreePath ? { workspaceCwd: worktreePath } : {}),
 					projectHosts: snap?.hosts,
-					cloudHosts: this.cloudHosts,
+					cachedCloudHosts: hosts,
 				});
 				if (!this._store.isDisposed && cwdUriStr) {
 					this.resolvedAgentCwdUriByKey.set(key, URI.parse(cwdUriStr));
@@ -775,11 +905,76 @@ export class AdeEditorService extends Disposable implements IAdeEditorService {
 		return Math.max(this.latestUnscopedRebindSeq, this.latestRebindSeqByProject.get(projectId) ?? 0);
 	}
 
+	private hasOpenAgentEditorsForRebind(scopedProjectId?: string, requireMismatchOnCachedUnscoped = false): boolean {
+		const groups = this.editorGroupsService.mainPart?.groups
+			?? (this.editorGroupsService as { readonly groups?: readonly IEditorGroup[] }).groups
+			?? [];
+		for (const group of groups) {
+			for (const editor of group.editors) {
+				if (!editor || editor.isDisposed()) {
+					continue;
+				}
+				if (editor instanceof AdeSessionEditorInput || editor instanceof AdeExtensionWebviewEditorInput) {
+					const mapped = this.ensureEditorAgentBinding(editor);
+					const pid = editor.projectId || mapped?.projectId;
+					if (!scopedProjectId || !pid || pid === scopedProjectId) {
+						return true;
+					}
+					continue;
+				}
+				if (editor instanceof ChatEditorInput) {
+					const oldUri = editor.sessionResource;
+					if (!oldUri || !oldUri.scheme.startsWith('aexus-')) {
+						continue;
+					}
+					const parsed = parseAdeEmployeeSessionUri(oldUri);
+					const agentRef = parsed
+						? { projectId: parsed.projectId, agentId: parsed.agentId }
+						: this.editorToAgentRef.get(editor);
+					if (!agentRef) {
+						continue;
+					}
+					if (scopedProjectId && agentRef.projectId !== scopedProjectId) {
+						continue;
+					}
+					if (this.rebindingEditors.has(editor)) {
+						return true;
+					}
+					if (requireMismatchOnCachedUnscoped) {
+						const agentKey = `${agentRef.projectId}\0${agentRef.agentId}`;
+						if (this.pendingRuntimeRefreshAgents.has(agentKey)) {
+							return true;
+						}
+						const projAgent = this.projects.getAgent(agentRef.agentId, agentRef.projectId);
+						if (!projAgent) {
+							return true;
+						}
+						const prelimShort = normalizeAdeShortEngineId(projAgent.engine);
+						const prevHost = this.editorBoundHost.get(editor);
+						const hostSwitched = prevHost !== undefined
+							&& projAgent.host !== undefined
+							&& prevHost !== projAgent.host
+							&& !projAgent.sessionStarted;
+						if (oldUri.scheme !== `aexus-${prelimShort}` || hostSwitched) {
+							return true;
+						}
+						continue;
+					}
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
 	async rebindUnstartedAgentEditors(projectId?: string, snapshot?: IAdeProjectSnapshot): Promise<number> {
 		if (this._store.isDisposed) {
 			return 0;
 		}
 		const scopedProjectId = projectId?.trim() || undefined;
+		if (!this.hasOpenAgentEditorsForRebind(scopedProjectId, !scopedProjectId && !snapshot)) {
+			return 0;
+		}
 		const opSeq = ++this.rebindOpSeq;
 		if (scopedProjectId) {
 			this.latestRebindSeqByProject.set(scopedProjectId, opSeq);
@@ -1190,6 +1385,7 @@ export class AdeEditorService extends Disposable implements IAdeEditorService {
 		if (!trimmed) {
 			return;
 		}
+		this.disposeInlineSessionRefsForProject(trimmed);
 		await this.closeEditors(editor => {
 			if (extractProjectPageIdFromEditor(editor) === trimmed) {
 				return true;
@@ -1242,45 +1438,46 @@ export class AdeEditorService extends Disposable implements IAdeEditorService {
 		}
 		if (agent) {
 			resolvedProjectId = agent.projectId;
-			this.projects.selectProjectPage(agent.projectId);
+			if (this.projects.selectedProjectPageId !== agent.projectId) {
+				this.projects.selectProjectPage(agent.projectId);
+			}
 			this.projects.selectAgent(agent.id, agent.projectId);
 			this.projects.markRead(agent.id, agent.projectId);
 		}
 
-		let sessionUri = agent?.session.resource;
-		if (resolvedProjectId && this.controlCenter) {
-			const [bundle, snap] = await Promise.all([
-				this.controlCenter.issueAgentLaunchBundle(resolvedProjectId, agentId).catch(() => undefined),
-				agent ? Promise.resolve(undefined) : this.controlCenter.getProjectSnapshot(resolvedProjectId).catch(() => undefined),
-			]);
-			if (snap) {
-				this.projects.notifyProjectSnapshotLoaded(snap);
-				agent = this.projects.getAgent(agentId, resolvedProjectId);
-			}
-			if (bundle) {
-				sessionUri = URI.parse(bundle.sessionResource);
-				const resolvedCwd = await resolveEmployeeWorkspaceCwdUri({
-					host: bundle.host,
-					folderUri: snap?.meta.folder_uri ?? agent?.projectUri.toString(),
-					bundle,
-					projectHosts: snap?.hosts,
-					cloudHosts: this.cloudHosts,
-				}).catch(() => undefined);
-				if (resolvedCwd && bundle.host.trim().toLowerCase() !== 'local') {
-					this.resolvedAgentCwdUriByKey.set(`${resolvedProjectId}\0${agentId}`, URI.parse(resolvedCwd));
-				} else {
-					this.resolvedAgentCwdUriByKey.delete(`${resolvedProjectId}\0${agentId}`);
-				}
-			} else if (agent && !sessionUri) {
-				sessionUri = buildAdeEmployeeSessionUri(agent.engine, agent.projectId, agent.id);
+		const sessionUri = agent
+			? (agent.session.resource ?? buildAdeEmployeeSessionUri(agent.engine, resolvedProjectId ?? agent.projectId, agent.id))
+			: undefined;
+		if (agent && resolvedProjectId) {
+			if (agent.host && agent.host.trim().toLowerCase() !== 'local') {
+				this.primeAgentWorkspaceCwdUri(resolvedProjectId, agent.id);
+			} else {
+				this.resolvedAgentCwdUriByKey.delete(`${resolvedProjectId}\0${agent.id}`);
 			}
 		}
 
-		await this.extensionService.activateById(AEXUS_AGENTS_EXTENSION_ID, {
+		void this.extensionService.activateById(AEXUS_AGENTS_EXTENSION_ID, {
 			startup: false,
 			extensionId: AEXUS_AGENTS_EXTENSION_ID,
 			activationEvent: 'api',
 		}).catch(() => undefined);
+
+		const matchesStaleWebviewEditor = (editor: EditorInput): boolean => {
+			if (editor instanceof ChatEditorInput || editor instanceof AdeSessionEditorInput) {
+				return false;
+			}
+			const mapped = this.ensureEditorAgentBinding(editor);
+			if (editor instanceof AdeExtensionWebviewEditorInput) {
+				const ref = mapped ?? (editor.projectId ? { projectId: editor.projectId, agentId: editor.agentId } : undefined);
+				return ref
+					? ref.projectId === resolvedProjectId && ref.agentId === agentId
+					: editor.agentId === agentId;
+			}
+			if (mapped) {
+				return mapped.agentId === agentId && (!resolvedProjectId || !mapped.projectId || mapped.projectId === resolvedProjectId);
+			}
+			return false;
+		};
 
 		const matchesTransitionalSessionEditor = (editor: EditorInput): boolean => {
 			if (!(editor instanceof AdeSessionEditorInput)) {
@@ -1297,29 +1494,24 @@ export class AdeEditorService extends Disposable implements IAdeEditorService {
 			return !resolvedProjectId || !editorProjectId || editorProjectId === resolvedProjectId;
 		};
 
-		await this.closeEditors(editor => {
-			if (editor instanceof ChatEditorInput || editor instanceof AdeSessionEditorInput) {
-				return false;
-			}
-			const mapped = this.ensureEditorAgentBinding(editor);
-			if (editor instanceof AdeExtensionWebviewEditorInput) {
-				const ref = mapped ?? (editor.projectId ? { projectId: editor.projectId, agentId: editor.agentId } : undefined);
-				return ref
-					? ref.projectId === resolvedProjectId && ref.agentId === agentId
-					: editor.agentId === agentId;
-			}
-			if (mapped) {
-				return mapped.agentId === agentId && (!resolvedProjectId || !mapped.projectId || mapped.projectId === resolvedProjectId);
-			}
-			return false;
-		});
+		const staleWebviewTargets = this.editorGroupsService.mainPart.groups.flatMap(group =>
+			group.editors.filter(matchesStaleWebviewEditor).map(editor => ({ editor, groupId: group.id })),
+		);
+		if (staleWebviewTargets.length > 0) {
+			await this.editorService.closeEditors(staleWebviewTargets);
+		}
 
 		if (sessionUri && !options?.side) {
 			const existing = this.findOpenChatEditor(sessionUri);
 			if (existing) {
 				await this.editorService.openEditor(existing.editor, { pinned: true }, existing.group.id);
 				this.updateTitles();
-				await this.closeEditors(matchesTransitionalSessionEditor);
+				const staleSessionTargets = this.editorGroupsService.mainPart.groups.flatMap(group =>
+					group.editors.filter(matchesTransitionalSessionEditor).map(editor => ({ editor, groupId: group.id })),
+				);
+				if (staleSessionTargets.length > 0) {
+					await this.editorService.closeEditors(staleSessionTargets);
+				}
 				return;
 			}
 		}
@@ -1338,8 +1530,219 @@ export class AdeEditorService extends Disposable implements IAdeEditorService {
 		await this.editorService.openEditor(input, { pinned: true }, targetGroup.id);
 		this.updateTitles();
 		if (agent && sessionUri) {
-			await this.closeEditors(matchesTransitionalSessionEditor);
+			const staleSessionTargets = this.editorGroupsService.mainPart.groups.flatMap(group =>
+				group.editors.filter(matchesTransitionalSessionEditor).map(editor => ({ editor, groupId: group.id })),
+			);
+			if (staleSessionTargets.length > 0) {
+				await this.editorService.closeEditors(staleSessionTargets);
+			}
 		}
+	}
+
+	private disposeInlineSessionRefsForAgent(projectId: string, agentId: string): void {
+		for (const [uriKey, ref] of [...this.inlineSessionRefs.entries()]) {
+			const parsed = parseAdeEmployeeSessionUri(ref.object.sessionResource);
+			if (parsed && parsed.projectId === projectId && parsed.agentId === agentId) {
+				this.inlineSessionRefs.delete(uriKey);
+				ref.dispose();
+			}
+		}
+	}
+
+	private disposeInlineSessionRefsForProject(projectId: string): void {
+		for (const [uriKey, ref] of [...this.inlineSessionRefs.entries()]) {
+			const parsed = parseAdeEmployeeSessionUri(ref.object.sessionResource);
+			if (parsed && parsed.projectId === projectId) {
+				this.inlineSessionRefs.delete(uriKey);
+				ref.dispose();
+			}
+		}
+	}
+
+	private async resolveAgentSessionTarget(
+		projectId: string,
+		agentId: string,
+	): Promise<{ readonly projectId: string; readonly agentId: string; readonly agent?: IAdeAgent; readonly sessionUri?: URI }> {
+		const trimmedAgentId = agentId.trim();
+		let resolvedProjectId = projectId.trim()
+			|| this.getActiveProjectPageId()
+			|| this.projects.selectedProjectPageId
+			|| this.projects.getAgent(trimmedAgentId)?.projectId
+			|| '';
+
+		let agent = this.projects.getAgent(trimmedAgentId, resolvedProjectId || undefined);
+		let snapAgent: { readonly engine: string; readonly host: string; readonly session_resource?: string | null } | undefined;
+		if (!agent && resolvedProjectId && this.controlCenter) {
+			const snap = await this.controlCenter.getProjectSnapshot(resolvedProjectId).catch(() => undefined);
+			if (snap) {
+				this.projects.notifyProjectSnapshotLoaded(snap);
+				agent = this.projects.getAgent(trimmedAgentId, resolvedProjectId);
+				snapAgent = snap.agents.find(a => a.agent_id === trimmedAgentId);
+			}
+		}
+		if (agent) {
+			resolvedProjectId = agent.projectId;
+		}
+
+		let sessionUri: URI | undefined;
+		if (agent?.session.resource) {
+			sessionUri = agent.session.resource;
+		} else if (snapAgent?.session_resource && snapAgent.session_resource.trim()) {
+			try {
+				sessionUri = URI.parse(snapAgent.session_resource.trim());
+			} catch {
+				sessionUri = undefined;
+			}
+		}
+		if (!sessionUri && resolvedProjectId) {
+			const engine = agent?.engine ?? snapAgent?.engine;
+			if (engine) {
+				sessionUri = buildAdeEmployeeSessionUri(engine, resolvedProjectId, trimmedAgentId);
+			}
+		}
+		return {
+			projectId: resolvedProjectId,
+			agentId: trimmedAgentId,
+			agent,
+			sessionUri,
+		};
+	}
+
+	async sendAgentInlinePrompt(
+		projectId: string,
+		agentId: string,
+		text: string,
+	): Promise<{ readonly ok: boolean; readonly error?: string; readonly sessionResource?: URI }> {
+		const trimmedPrompt = text.trim();
+		if (!trimmedPrompt) {
+			return { ok: false, error: 'Prompt is empty' };
+		}
+		if (!this.chatService) {
+			return { ok: false, error: 'Chat service unavailable' };
+		}
+
+		const target = await this.resolveAgentSessionTarget(projectId, agentId);
+		const { projectId: resolvedProjectId, agentId: trimmedAgentId, agent, sessionUri } = target;
+		if (!trimmedAgentId || trimmedAgentId.startsWith('__aexus_') || !resolvedProjectId || !sessionUri) {
+			return { ok: false, error: 'Unable to resolve agent session' };
+		}
+
+		if (agent) {
+			if (agent.host && agent.host.trim().toLowerCase() !== 'local') {
+				this.primeAgentWorkspaceCwdUri(resolvedProjectId, agent.id);
+			} else {
+				this.resolvedAgentCwdUriByKey.delete(`${resolvedProjectId}\0${agent.id}`);
+			}
+		}
+
+		await this.extensionService.activateById(AEXUS_AGENTS_EXTENSION_ID, {
+			startup: false,
+			extensionId: AEXUS_AGENTS_EXTENSION_ID,
+			activationEvent: 'api',
+		}).catch(() => undefined);
+
+		const uriKey = sessionUri.toString();
+		let existingRef = this.inlineSessionRefs.get(uriKey);
+		if (existingRef && !this.chatService.getSession(sessionUri)) {
+			existingRef.dispose();
+			this.inlineSessionRefs.delete(uriKey);
+			existingRef = undefined;
+		}
+		if (!existingRef) {
+			const acquired = await this.chatService.acquireOrLoadSession(
+				sessionUri,
+				ChatAgentLocation.Chat,
+				CancellationToken.None,
+				'adeInlineCardChat',
+			).catch(() => undefined);
+			if (!acquired) {
+				return { ok: false, error: 'Failed to load agent session', sessionResource: sessionUri };
+			}
+			if (this._store.isDisposed) {
+				acquired.dispose();
+				return { ok: false, error: 'Service disposed', sessionResource: sessionUri };
+			}
+			const prev = this.inlineSessionRefs.get(uriKey);
+			if (prev && prev !== acquired) {
+				prev.dispose();
+			}
+			this.inlineSessionRefs.set(uriKey, acquired);
+		}
+
+		if (this.controlCenter) {
+			await this.controlCenter.markAgentSessionStarting(resolvedProjectId, trimmedAgentId, uriKey).catch(() => undefined);
+		}
+		this.projects.setAgentStatus(trimmedAgentId, 'working', false, resolvedProjectId);
+
+		let sendRes: Awaited<ReturnType<IChatService['sendRequest']>>;
+		try {
+			sendRes = await this.chatService.sendRequest(sessionUri, trimmedPrompt, {
+				isSystemInitiated: false,
+				noCommandDetection: true,
+			});
+		} catch (err) {
+			const liveModel = this.chatService.getSession(sessionUri);
+			if (!liveModel?.requestInProgress?.get?.()) {
+				this.projects.setAgentStatus(trimmedAgentId, 'idle', false, resolvedProjectId);
+			}
+			return {
+				ok: false,
+				error: err instanceof Error ? err.message : String(err ?? 'sendRequest failed'),
+				sessionResource: sessionUri,
+			};
+		}
+
+		if (sendRes.kind === 'rejected') {
+			const liveModel = this.chatService.getSession(sessionUri);
+			if (!liveModel?.requestInProgress?.get?.()) {
+				this.projects.setAgentStatus(trimmedAgentId, 'idle', false, resolvedProjectId);
+			}
+			return {
+				ok: false,
+				error: sendRes.reason,
+				sessionResource: sessionUri,
+			};
+		}
+
+		const settleIdle = () => {
+			if (this._store.isDisposed) {
+				return;
+			}
+			const liveModel = this.chatService?.getSession(sessionUri);
+			if (liveModel?.requestInProgress?.get?.()) {
+				return;
+			}
+			this.projects.setAgentStatus(trimmedAgentId, 'idle', !this.isSessionActive(sessionUri), resolvedProjectId);
+		};
+
+		if (sendRes.kind === 'sent') {
+			void sendRes.data.responseCompletePromise.then(settleIdle, settleIdle);
+		} else if (sendRes.kind === 'queued') {
+			void sendRes.deferred.then(settled => {
+				if (settled.kind === 'sent') {
+					return settled.data.responseCompletePromise.then(settleIdle, settleIdle);
+				}
+				settleIdle();
+				return undefined;
+			}, settleIdle);
+		}
+
+		return { ok: true, sessionResource: sessionUri };
+	}
+
+	async cancelAgentInlineRequest(projectId: string, agentId: string): Promise<boolean> {
+		if (!this.chatService) {
+			return false;
+		}
+		const target = await this.resolveAgentSessionTarget(projectId, agentId);
+		if (!target.sessionUri) {
+			return false;
+		}
+		await this.chatService.cancelCurrentRequestForSession(target.sessionUri, 'adeInlineCardCancel').catch(() => undefined);
+		if (target.projectId && target.agentId) {
+			this.projects.setAgentStatus(target.agentId, 'idle', false, target.projectId);
+		}
+		return true;
 	}
 
 	async openCloudHosts(hostIdOrAlias?: string, options?: { readonly side?: boolean }): Promise<void> {
@@ -1372,6 +1775,9 @@ export class AdeEditorService extends Disposable implements IAdeEditorService {
 	async closeAgents(agents: readonly IAdeAgent[]): Promise<void> {
 		if (agents.length === 0) {
 			return;
+		}
+		for (const agent of agents) {
+			this.disposeInlineSessionRefsForAgent(agent.projectId, agent.id);
 		}
 		const toCompositeKey = (projectId: string, agentId: string) => `${projectId}\0${agentId}`;
 		const compositeKeys = new Set(agents.map(agent => toCompositeKey(agent.projectId, agent.id)));
@@ -1414,6 +1820,11 @@ export class AdeEditorService extends Disposable implements IAdeEditorService {
 		});
 	}
 
+	private isActiveGroupShowingMissionCanvas(): boolean {
+		const activeEditor = this.editorGroupsService.mainPart.activeGroup.activeEditor;
+		return extractProjectPageIdFromEditor(activeEditor ?? undefined) !== undefined;
+	}
+
 	async openFile(resource: URI, projectUriOrAgentId?: URI | string, options?: IEditorOptions): Promise<void> {
 		if (URI.isUri(projectUriOrAgentId)) {
 			this.projects.selectProject(projectUriOrAgentId);
@@ -1422,16 +1833,87 @@ export class AdeEditorService extends Disposable implements IAdeEditorService {
 		} else {
 			this.projects.selectProject(resource);
 		}
-		await this.editorService.openEditor({ resource, options: { pinned: true, ...options } }, this.editorGroupsService.mainPart.activeGroup.id);
+		const targetGroup = this.isActiveGroupShowingMissionCanvas()
+			? SIDE_GROUP
+			: this.editorGroupsService.mainPart.activeGroup.id;
+		await this.editorService.openEditor({ resource, options: { pinned: true, ...options } }, targetGroup);
 	}
 
 	async openDiff(original: URI, modified: URI, label?: string, projectUri?: URI, options?: IEditorOptions): Promise<void> {
 		this.projects.selectProject(projectUri ?? modified);
+		const targetGroup = this.isActiveGroupShowingMissionCanvas()
+			? SIDE_GROUP
+			: this.editorGroupsService.mainPart.activeGroup.id;
 		await this.editorService.openEditor({
 			original: { resource: original },
 			modified: { resource: modified },
 			label,
 			options: { pinned: true, ...options },
-		}, this.editorGroupsService.mainPart.activeGroup.id);
+		}, targetGroup);
+	}
+
+	async applyLayoutPreset(preset: AdeLayoutPreset): Promise<void> {
+		const commandService = this.instantiationService.invokeFunction(accessor => {
+			try { return accessor.get(ICommandService); } catch { return undefined; }
+		});
+		const activeProjectId = this.getActiveProjectPageId() ?? this.projects.selectedProjectPageId ?? this.projects.projectPages[0]?.projectId;
+
+		switch (preset) {
+			case 'fullCanvas': {
+				if (activeProjectId) {
+					await this.openProjectPage(activeProjectId, { preferExistingGroup: true });
+				}
+				await commandService?.executeCommand('workbench.action.maximizeEditorHideSidebar').catch(() => undefined);
+				break;
+			}
+			case 'splitCanvasCode': {
+				if (activeProjectId) {
+					await this.openProjectPage(activeProjectId, { preferExistingGroup: true });
+				}
+				const part = this.editorGroupsService.mainPart;
+				const rightGroup = part.findGroup({ direction: GroupDirection.RIGHT }, part.activeGroup)
+					?? part.addGroup(part.activeGroup, GroupDirection.RIGHT);
+				part.activateGroup(rightGroup);
+				break;
+			}
+			case 'fullReview': {
+				const folderUri = this.getActiveFolderUri() ?? this.projects.selectedProject?.uri;
+				await commandService?.executeCommand('aexus.ade.openMultiDiff', folderUri).catch(() =>
+					commandService?.executeCommand('workbench.view.scm'),
+				);
+				break;
+			}
+			case 'livePreview': {
+				if (activeProjectId) {
+					await this.openProjectPage(activeProjectId, { preferExistingGroup: true });
+				}
+				const part = this.editorGroupsService.mainPart;
+				const rightGroup = part.findGroup({ direction: GroupDirection.RIGHT }, part.activeGroup)
+					?? part.addGroup(part.activeGroup, GroupDirection.RIGHT);
+				part.activateGroup(rightGroup);
+				await commandService?.executeCommand('workbench.action.browser.openOrList').catch(() =>
+					commandService?.executeCommand('workbench.action.browser.open'),
+				);
+				break;
+			}
+		}
+	}
+
+	async detachCanvasToAuxiliaryWindow(projectId?: string): Promise<boolean> {
+		const targetProjectId = projectId ?? this.getActiveProjectPageId() ?? this.projects.selectedProjectPageId;
+		if (!targetProjectId) {
+			return false;
+		}
+		let found = this.findOpenProjectPageEditor(targetProjectId);
+		if (!found) {
+			await this.openProjectPage(targetProjectId, { preferExistingGroup: true });
+			found = this.findOpenProjectPageEditor(targetProjectId);
+		}
+		if (!found) {
+			return false;
+		}
+		const auxPart = await this.editorGroupsService.createAuxiliaryEditorPart();
+		found.group.moveEditor(found.editor, auxPart.activeGroup, { preserveFocus: false });
+		return true;
 	}
 }

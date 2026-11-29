@@ -5,18 +5,22 @@
 
 import { asCSSUrl } from '../../../../base/browser/cssValue.js';
 import { $, addDisposableListener, append, clearNode, EventHelper, EventType } from '../../../../base/browser/dom.js';
+import { createStyleSheet } from '../../../../base/browser/domStylesheets.js';
+import { IDragAndDropData } from '../../../../base/browser/dnd.js';
+import { ElementsDragAndDropData } from '../../../../base/browser/ui/list/listView.js';
 import { CountBadge } from '../../../../base/browser/ui/countBadge/countBadge.js';
 import { getDefaultHoverDelegate } from '../../../../base/browser/ui/hover/hoverDelegateFactory.js';
 import { RenderIndentGuides } from '../../../../base/browser/ui/tree/abstractTree.js';
-import { ITreeNode, ITreeRenderer } from '../../../../base/browser/ui/tree/tree.js';
+import { ITreeDragAndDrop, ITreeDragOverReaction, ITreeNode, ITreeRenderer, TreeDragOverReactions } from '../../../../base/browser/ui/tree/tree.js';
 import { Separator, toAction } from '../../../../base/common/actions.js';
 import { Sequencer } from '../../../../base/common/async.js';
+import { CancellationToken } from '../../../../base/common/cancellation.js';
 import { Codicon } from '../../../../base/common/codicons.js';
-import { Event } from '../../../../base/common/event.js';
+import { Emitter, Event } from '../../../../base/common/event.js';
 import { FuzzyScore } from '../../../../base/common/filters.js';
-import { DisposableMap, DisposableStore } from '../../../../base/common/lifecycle.js';
+import { Disposable, DisposableMap, DisposableStore } from '../../../../base/common/lifecycle.js';
 import { Schemas } from '../../../../base/common/network.js';
-import { basename, joinPath, relativePath } from '../../../../base/common/resources.js';
+import { basename, dirname, joinPath, relativePath } from '../../../../base/common/resources.js';
 import { ThemeIcon } from '../../../../base/common/themables.js';
 import { URI, UriComponents } from '../../../../base/common/uri.js';
 import { RedoCommand, UndoCommand } from '../../../../editor/browser/editorExtensions.js';
@@ -40,15 +44,19 @@ import { IInstantiationService } from '../../../../platform/instantiation/common
 import { IKeybindingService } from '../../../../platform/keybinding/common/keybinding.js';
 import { ILabelService } from '../../../../platform/label/common/label.js';
 import { WorkbenchAsyncDataTree } from '../../../../platform/list/browser/listService.js';
+import { INotificationService } from '../../../../platform/notification/common/notification.js';
 import { IOpenerService } from '../../../../platform/opener/common/opener.js';
 import { defaultCountBadgeStyles } from '../../../../platform/theme/browser/defaultStyles.js';
 import { isDark } from '../../../../platform/theme/common/theme.js';
 import { IThemeService } from '../../../../platform/theme/common/themeService.js';
 import { IUriIdentityService } from '../../../../platform/uriIdentity/common/uriIdentity.js';
+import { fillEditorsDragData } from '../../../browser/dnd.js';
 import { createFileIconThemableTreeContainerScope, IResourceLabel, ResourceLabels } from '../../../browser/labels.js';
 import { API_OPEN_DIFF_EDITOR_COMMAND_ID, API_OPEN_EDITOR_COMMAND_ID } from '../../../browser/parts/editor/editorCommands.js';
 import { IViewPaneOptions, ViewPane } from '../../../browser/parts/views/viewPane.js';
+import { IWorkbenchContribution } from '../../../common/contributions.js';
 import { IViewDescriptorService } from '../../../common/views.js';
+import { IDecorationData, IDecorationsProvider, IDecorationsService } from '../../../services/decorations/common/decorations.js';
 import { IEditorService } from '../../../services/editor/common/editorService.js';
 import { IViewsService } from '../../../services/views/common/viewsService.js';
 import { IExtensionService } from '../../../services/extensions/common/extensions.js';
@@ -56,6 +64,7 @@ import { IProjectNavigationService } from '../../files/browser/projectNavigation
 import { ISCMRepository, ISCMResource, ISCMResourceGroup, ISCMService } from '../../scm/common/scm.js';
 import { ADE_CLOUD_HOSTS_MANAGE_COMMAND_ID, ADE_FILES_VIEW_ID, IAdeEditorService, IAdeProject, IAdeProjectsService } from '../common/ade.js';
 import { AdeFileActions } from './adeFileActions.js';
+import { openAdeProjectMultiDiff } from './adeProjectMultiDiffSourceResolver.js';
 
 function resolveInspectorActiveProject(
 	adeEditors: IAdeEditorService,
@@ -185,22 +194,359 @@ export function summarizeAdeChangeLetters(letters: Iterable<AdeChangeLetter>): I
 	return { total, added, modified, deleted };
 }
 
+export const CONVENTIONAL_COMMIT_CHIPS = ['feat:', 'fix:', 'refactor:', 'chore:'] as const;
+
+/**
+ * Inserts or swaps a Conventional Commit prefix chip at the start of a commit message.
+ */
+export function applyConventionalCommitChip(current: string, chip: string): string {
+	const trimmed = current.trimStart();
+	const prefixPattern = /^(?:feat|fix|refactor|chore|docs|style|test|perf|ci|build|revert)(?:\([^)]*\))?:\s*/i;
+	if (prefixPattern.test(trimmed)) {
+		return trimmed.replace(prefixPattern, `${chip} `);
+	}
+	return trimmed.length > 0 ? `${chip} ${trimmed}` : `${chip} `;
+}
+
+export interface IAdeNumstat {
+	readonly added: number;
+	readonly removed: number;
+}
+
+export function formatAdeNumstat(stat: IAdeNumstat | undefined): string {
+	if (!stat) {
+		return '';
+	}
+	const added = Math.max(0, Math.floor(stat.added));
+	const removed = Math.max(0, Math.floor(stat.removed));
+	if (added === 0 && removed === 0) {
+		return '';
+	}
+	const parts: string[] = [];
+	if (added > 0) {
+		parts.push(`+${added}`);
+	}
+	if (removed > 0) {
+		parts.push(`-${removed}`);
+	}
+	return parts.join(' ');
+}
+
+export function isStagedScmGroupId(groupId: string): boolean {
+	const low = groupId.toLowerCase();
+	return low === 'index' || low === 'staged';
+}
+
+const REMOTE_GIT_DECORATION_COLORS: Readonly<Record<AdeChangeLetter, string>> = {
+	A: 'gitDecoration.addedResourceForeground',
+	U: 'gitDecoration.untrackedResourceForeground',
+	M: 'gitDecoration.modifiedResourceForeground',
+	D: 'gitDecoration.deletedResourceForeground',
+	R: 'gitDecoration.renamedResourceForeground',
+	C: 'gitDecoration.conflictingResourceForeground',
+};
+
+const REMOTE_GIT_LETTER_PRIORITY: Readonly<Record<AdeChangeLetter, number>> = {
+	C: 6,
+	D: 5,
+	M: 4,
+	R: 3,
+	A: 2,
+	U: 1,
+};
+
+function remoteDecorationKey(uri: URI): string {
+	const cleanPath = (uri.path || '/').replace(/\/+$/, '') || '/';
+	return `${uri.authority.toLowerCase()}:${cleanPath}`;
+}
+
+/**
+ * Strictly scoped Git file decorations provider for remote `aexus-ssh://` resources.
+ * Never interferes with local `file://` resources.
+ */
+export class AdeRemoteGitDecorationsProvider extends Disposable implements IDecorationsProvider {
+	readonly label = localize('adeRemoteGitDecorationsLabel', "Aexus Remote Git");
+
+	private readonly _onDidChange = this._register(new Emitter<readonly URI[]>());
+	readonly onDidChange: Event<readonly URI[]> = this._onDidChange.event;
+
+	private readonly fileStatusByKey = new Map<string, { readonly uri: URI; readonly letter: AdeChangeLetter }>();
+	private readonly folderStatusByKey = new Map<string, { readonly uri: URI; readonly letter: AdeChangeLetter }>();
+	private readonly projectKeys = new Map<string, Set<string>>();
+
+	updateProjectStatus(projectUri: URI, entries: readonly IAdeRemoteScmStatusEntry[]): void {
+		if (projectUri.scheme !== AEXUS_SSH_SCHEME) {
+			return;
+		}
+		const projectId = remoteDecorationKey(projectUri);
+		const changedUris: URI[] = [];
+
+		// Clear previous entries owned by this project
+		const prevKeys = this.projectKeys.get(projectId);
+		if (prevKeys) {
+			for (const k of prevKeys) {
+				const prevFile = this.fileStatusByKey.get(k);
+				if (prevFile) {
+					changedUris.push(prevFile.uri);
+					this.fileStatusByKey.delete(k);
+				}
+				const prevFolder = this.folderStatusByKey.get(k);
+				if (prevFolder) {
+					changedUris.push(prevFolder.uri);
+					this.folderStatusByKey.delete(k);
+				}
+			}
+		}
+
+		const nextKeys = new Set<string>();
+		const rootKey = remoteDecorationKey(projectUri);
+
+		for (const entry of entries) {
+			const letter = normalizeRemoteLetter(entry.status);
+			const fileUri = joinPath(projectUri, entry.relativePath);
+			const fileKey = remoteDecorationKey(fileUri);
+			const existing = this.fileStatusByKey.get(fileKey);
+			if (!existing || REMOTE_GIT_LETTER_PRIORITY[letter] > REMOTE_GIT_LETTER_PRIORITY[existing.letter]) {
+				this.fileStatusByKey.set(fileKey, { uri: fileUri, letter });
+			}
+			nextKeys.add(fileKey);
+			changedUris.push(fileUri);
+
+			// Bubble modified indicator up to ancestor folders within the project
+			let cursor = dirname(fileUri);
+			let guard = 0;
+			while (guard++ < 32) {
+				const folderKey = remoteDecorationKey(cursor);
+				const prevFolder = this.folderStatusByKey.get(folderKey);
+				if (!prevFolder || REMOTE_GIT_LETTER_PRIORITY[letter] > REMOTE_GIT_LETTER_PRIORITY[prevFolder.letter]) {
+					this.folderStatusByKey.set(folderKey, { uri: cursor, letter });
+				}
+				nextKeys.add(folderKey);
+				changedUris.push(cursor);
+				if (folderKey === rootKey) {
+					break;
+				}
+				const parent = dirname(cursor);
+				if (remoteDecorationKey(parent) === folderKey) {
+					break;
+				}
+				cursor = parent;
+			}
+		}
+
+		if (nextKeys.size > 0) {
+			this.projectKeys.set(projectId, nextKeys);
+		} else {
+			this.projectKeys.delete(projectId);
+		}
+
+		if (changedUris.length > 0) {
+			this._onDidChange.fire(changedUris);
+		}
+	}
+
+	clearProject(projectUri: URI): void {
+		this.updateProjectStatus(projectUri, []);
+	}
+
+	provideDecorations(uri: URI, _token?: CancellationToken): IDecorationData | undefined {
+		if (uri.scheme !== AEXUS_SSH_SCHEME) {
+			return undefined;
+		}
+		const key = remoteDecorationKey(uri);
+		const fileEntry = this.fileStatusByKey.get(key);
+		if (fileEntry) {
+			return {
+				letter: fileEntry.letter,
+				color: REMOTE_GIT_DECORATION_COLORS[fileEntry.letter],
+				tooltip: `Remote Git: ${fileEntry.letter}`,
+				strikethrough: fileEntry.letter === 'D',
+				bubble: true,
+			};
+		}
+		const folderEntry = this.folderStatusByKey.get(key);
+		if (folderEntry) {
+			return {
+				letter: '\u2022',
+				color: REMOTE_GIT_DECORATION_COLORS[folderEntry.letter],
+				tooltip: localize('adeRemoteFolderModifiedTooltip', "Contains remote Git changes"),
+				bubble: false,
+			};
+		}
+		return undefined;
+	}
+}
+
+export const sharedRemoteGitDecorationsProvider = new AdeRemoteGitDecorationsProvider();
+
+export class AdeRemoteGitDecorationsContribution extends Disposable implements IWorkbenchContribution {
+	static readonly ID = 'workbench.contrib.adeRemoteGitDecorations';
+
+	constructor(
+		@IDecorationsService decorationsService: IDecorationsService,
+	) {
+		super();
+		this._register(decorationsService.registerDecorationsProvider(sharedRemoteGitDecorationsProvider));
+	}
+}
+
+let inspectorStylesInjected = false;
+function ensureAdeInspectorExtraStyles(container: HTMLElement): void {
+	if (inspectorStylesInjected) {
+		return;
+	}
+	const ownerDoc = container.ownerDocument;
+	if (!ownerDoc?.head) {
+		return;
+	}
+	inspectorStylesInjected = true;
+	const sheet = createStyleSheet(ownerDoc.head);
+	sheet.textContent = `
+.monaco-workbench .ade-scm-commit-box {
+	display: flex;
+	flex-direction: column;
+	gap: 5px;
+	padding: 6px 8px;
+	border-bottom: 1px solid var(--vscode-sideBarSectionHeader-border, var(--vscode-panel-border));
+	background: var(--vscode-sideBar-background);
+	box-sizing: border-box;
+	flex-shrink: 0;
+}
+.monaco-workbench .ade-scm-commit-chips {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 4px;
+}
+.monaco-workbench .ade-scm-chip {
+	appearance: none;
+	border: 1px solid var(--vscode-button-secondaryBackground, rgba(128,128,128,0.3));
+	background: var(--vscode-badge-background, rgba(128,128,128,0.16));
+	color: var(--vscode-foreground);
+	border-radius: 3px;
+	padding: 1px 5px;
+	font-size: 10px;
+	line-height: 15px;
+	cursor: pointer;
+	font-family: var(--monaco-monospace-font);
+}
+.monaco-workbench .ade-scm-chip:hover {
+	background: var(--vscode-list-hoverBackground);
+}
+.monaco-workbench .ade-scm-commit-input {
+	width: 100%;
+	min-height: 44px;
+	max-height: 92px;
+	resize: vertical;
+	box-sizing: border-box;
+	padding: 4px 6px;
+	border-radius: 3px;
+	border: 1px solid var(--vscode-input-border, rgba(128,128,128,0.35));
+	background: var(--vscode-input-background);
+	color: var(--vscode-input-foreground);
+	font-family: inherit;
+	font-size: 12px;
+	line-height: 16px;
+}
+.monaco-workbench .ade-scm-commit-input:focus {
+	outline: 1px solid var(--vscode-focusBorder);
+	outline-offset: -1px;
+}
+.monaco-workbench .ade-scm-commit-actions {
+	display: flex;
+	align-items: center;
+	gap: 5px;
+}
+.monaco-workbench .ade-scm-commit-btn {
+	flex: 1;
+	appearance: none;
+	border: none;
+	border-radius: 3px;
+	padding: 4px 8px;
+	font-size: 11px;
+	font-weight: 600;
+	cursor: pointer;
+	background: var(--vscode-button-background);
+	color: var(--vscode-button-foreground);
+}
+.monaco-workbench .ade-scm-commit-btn:hover {
+	background: var(--vscode-button-hoverBackground);
+}
+.monaco-workbench .ade-scm-commit-btn:disabled {
+	opacity: 0.5;
+	cursor: default;
+}
+.monaco-workbench .ade-scm-multidiff-btn {
+	appearance: none;
+	border: 1px solid var(--vscode-button-secondaryBackground, rgba(128,128,128,0.3));
+	border-radius: 3px;
+	padding: 3px 6px;
+	font-size: 11px;
+	cursor: pointer;
+	background: var(--vscode-button-secondaryBackground);
+	color: var(--vscode-button-secondaryForeground, var(--vscode-foreground));
+	display: inline-flex;
+	align-items: center;
+	gap: 3px;
+}
+.monaco-workbench .ade-scm-group-actions {
+	display: inline-flex;
+	align-items: center;
+	gap: 2px;
+	margin-left: auto;
+	margin-right: 4px;
+	opacity: 0;
+}
+.monaco-workbench .ade-scm-group-row:hover .ade-scm-group-actions,
+.monaco-workbench .ade-scm-group-actions:focus-within {
+	opacity: 1;
+}
+.monaco-workbench .ade-scm-inline-action {
+	width: 18px;
+	height: 18px;
+	font-size: 13px;
+	opacity: 0;
+}
+.monaco-workbench .ade-scm-resource-row:hover .ade-scm-inline-action,
+.monaco-workbench .ade-scm-inline-action:focus-visible {
+	opacity: 1;
+}
+.monaco-workbench .ade-scm-numstat {
+	font-size: 10px;
+	font-family: var(--monaco-monospace-font);
+	font-variant-numeric: tabular-nums;
+	opacity: 0.82;
+	flex-shrink: 0;
+	padding: 0 2px;
+}
+`;
+}
+
 type AdeChangeTreeItem =
-	| { readonly kind: 'group'; readonly group: ISCMResourceGroup; readonly resources: readonly ISCMResource[] }
-	| { readonly kind: 'resource'; readonly resource: ISCMResource; readonly projectUri: URI }
-	| { readonly kind: 'remote-group'; readonly groupId: string; readonly label: string; readonly entries: readonly IAdeRemoteScmStatusEntry[]; readonly projectUri: URI }
+	| { readonly kind: 'group'; readonly group: ISCMResourceGroup; readonly resources: readonly ISCMResource[]; readonly projectUri: URI }
+	| { readonly kind: 'resource'; readonly resource: ISCMResource; readonly projectUri: URI; readonly staged: boolean }
+	| { readonly kind: 'remote-group'; readonly groupId: string; readonly label: string; readonly entries: readonly IAdeRemoteScmStatusEntry[]; readonly projectUri: URI; readonly staged: boolean }
 	| { readonly kind: 'remote-resource'; readonly entry: IAdeRemoteScmStatusEntry; readonly projectUri: URI };
 
 interface IChangeGroupTemplate {
 	readonly label: HTMLElement;
+	readonly actionsContainer: HTMLElement;
+	readonly stageAllButton: HTMLElement;
+	readonly unstageAllButton: HTMLElement;
+	readonly discardAllButton: HTMLElement;
 	readonly badge: CountBadge;
+	readonly elementDisposables: DisposableStore;
+	readonly templateDisposables: DisposableStore;
 }
 
 interface IChangeResourceTemplate {
 	readonly row: HTMLElement;
 	readonly fileLabel: IResourceLabel;
+	readonly stageButton: HTMLElement;
+	readonly unstageButton: HTMLElement;
+	readonly discardButton: HTMLElement;
 	readonly openDiffButton: HTMLElement;
 	readonly openFileButton: HTMLElement;
+	readonly numstatBadge: HTMLElement;
 	readonly letterPill: HTMLElement;
 	readonly decorationIcon: HTMLElement;
 	readonly elementDisposables: DisposableStore;
@@ -210,27 +556,97 @@ interface IChangeResourceTemplate {
 class AdeChangeGroupRenderer implements ITreeRenderer<AdeChangeTreeItem, FuzzyScore, IChangeGroupTemplate> {
 	readonly templateId = 'ade-change-group';
 
+	constructor(
+		private readonly hoverService: IHoverService,
+		private readonly onStageGroup: (item: Extract<AdeChangeTreeItem, { kind: 'group' | 'remote-group' }>) => void,
+		private readonly onUnstageGroup: (item: Extract<AdeChangeTreeItem, { kind: 'group' | 'remote-group' }>) => void,
+		private readonly onDiscardGroup: (item: Extract<AdeChangeTreeItem, { kind: 'group' | 'remote-group' }>) => void,
+	) { }
+
 	renderTemplate(container: HTMLElement): IChangeGroupTemplate {
+		const templateDisposables = new DisposableStore();
 		const row = append(container, $('.ade-scm-group-row'));
 		const label = append(row, $('span.ade-scm-group-name'));
+		const actionsContainer = append(row, $('span.ade-scm-group-actions'));
+
+		const stageAllButton = append(actionsContainer, $('button.ade-icon-button.ade-scm-group-stage', {
+			type: 'button',
+			'aria-label': localize('adeStageAllChanges', "Stage All Changes"),
+		}));
+		stageAllButton.classList.add(...ThemeIcon.asClassNameArray(Codicon.add));
+		templateDisposables.add(this.hoverService.setupManagedHover(getDefaultHoverDelegate('mouse'), stageAllButton, localize('adeStageAllChanges', "Stage All Changes")));
+
+		const unstageAllButton = append(actionsContainer, $('button.ade-icon-button.ade-scm-group-unstage', {
+			type: 'button',
+			'aria-label': localize('adeUnstageAllChanges', "Unstage All Changes"),
+		}));
+		unstageAllButton.classList.add(...ThemeIcon.asClassNameArray(Codicon.remove));
+		templateDisposables.add(this.hoverService.setupManagedHover(getDefaultHoverDelegate('mouse'), unstageAllButton, localize('adeUnstageAllChanges', "Unstage All Changes")));
+
+		const discardAllButton = append(actionsContainer, $('button.ade-icon-button.ade-scm-group-discard', {
+			type: 'button',
+			'aria-label': localize('adeDiscardAllChanges', "Discard All Changes"),
+		}));
+		discardAllButton.classList.add(...ThemeIcon.asClassNameArray(Codicon.discard));
+		templateDisposables.add(this.hoverService.setupManagedHover(getDefaultHoverDelegate('mouse'), discardAllButton, localize('adeDiscardAllChanges', "Discard All Changes")));
+
 		const badgeHost = append(row, $('span.ade-scm-group-count'));
 		const badge = new CountBadge(badgeHost, {}, defaultCountBadgeStyles);
-		return { label, badge };
+		return {
+			label,
+			actionsContainer,
+			stageAllButton,
+			unstageAllButton,
+			discardAllButton,
+			badge,
+			elementDisposables: new DisposableStore(),
+			templateDisposables,
+		};
 	}
 
 	renderElement(node: ITreeNode<AdeChangeTreeItem, FuzzyScore>, _index: number, template: IChangeGroupTemplate): void {
-		if (node.element.kind === 'group') {
-			template.label.textContent = node.element.group.label;
-			template.badge.setCount(node.element.resources.length);
+		template.elementDisposables.clear();
+		if (node.element.kind !== 'group' && node.element.kind !== 'remote-group') {
 			return;
 		}
-		if (node.element.kind === 'remote-group') {
-			template.label.textContent = node.element.label;
-			template.badge.setCount(node.element.entries.length);
+		const groupItem = node.element;
+		const isStaged = groupItem.kind === 'remote-group'
+			? groupItem.staged
+			: isStagedScmGroupId(groupItem.group.id);
+
+		if (groupItem.kind === 'group') {
+			template.label.textContent = groupItem.group.label;
+			template.badge.setCount(groupItem.resources.length);
+		} else {
+			template.label.textContent = groupItem.label;
+			template.badge.setCount(groupItem.entries.length);
 		}
+
+		template.stageAllButton.hidden = isStaged;
+		template.discardAllButton.hidden = isStaged;
+		template.unstageAllButton.hidden = !isStaged;
+
+		template.elementDisposables.add(addDisposableListener(template.stageAllButton, EventType.CLICK, event => {
+			EventHelper.stop(event, true);
+			this.onStageGroup(groupItem);
+		}));
+		template.elementDisposables.add(addDisposableListener(template.unstageAllButton, EventType.CLICK, event => {
+			EventHelper.stop(event, true);
+			this.onUnstageGroup(groupItem);
+		}));
+		template.elementDisposables.add(addDisposableListener(template.discardAllButton, EventType.CLICK, event => {
+			EventHelper.stop(event, true);
+			this.onDiscardGroup(groupItem);
+		}));
+	}
+
+	disposeElement(_node: ITreeNode<AdeChangeTreeItem, FuzzyScore>, _index: number, template: IChangeGroupTemplate): void {
+		template.elementDisposables.clear();
 	}
 
 	disposeTemplate(template: IChangeGroupTemplate): void {
+		template.elementDisposables.dispose();
+		template.templateDisposables.dispose();
 		template.badge.dispose();
 	}
 }
@@ -246,6 +662,10 @@ class AdeChangeResourceRenderer implements ITreeRenderer<AdeChangeTreeItem, Fuzz
 		private readonly onOpenRemoteEntry: (entry: IAdeRemoteScmStatusEntry, projectUri: URI) => void,
 		private readonly onOpenDiff: (resource: ISCMResource, projectUri: URI) => void,
 		private readonly onOpenRemoteDiff: (entry: IAdeRemoteScmStatusEntry, projectUri: URI) => void,
+		private readonly onStageItem: (item: Extract<AdeChangeTreeItem, { kind: 'resource' | 'remote-resource' }>) => void,
+		private readonly onUnstageItem: (item: Extract<AdeChangeTreeItem, { kind: 'resource' | 'remote-resource' }>) => void,
+		private readonly onDiscardItem: (item: Extract<AdeChangeTreeItem, { kind: 'resource' | 'remote-resource' }>) => void,
+		private readonly getNumstat?: (uri: URI) => IAdeNumstat | undefined,
 	) { }
 
 	private applyLetter(pill: HTMLElement, letter: AdeChangeLetter, tooltip: string): void {
@@ -259,25 +679,54 @@ class AdeChangeResourceRenderer implements ITreeRenderer<AdeChangeTreeItem, Fuzz
 		const row = append(container, $('.ade-scm-resource-row'));
 		const labelHost = append(row, $('.ade-scm-resource-label'));
 		const fileLabel = templateDisposables.add(this.labels.create(labelHost, { supportHighlights: true, supportDescriptionHighlights: true }));
+
 		const openDiffButton = append(row, $('button.ade-icon-button.ade-scm-open-diff', {
 			type: 'button',
 			'aria-label': localize('adeOpenChangedDiff', "Open Changes"),
 		}));
 		openDiffButton.classList.add(...ThemeIcon.asClassNameArray(Codicon.diff));
 		templateDisposables.add(this.hoverService.setupManagedHover(getDefaultHoverDelegate('mouse'), openDiffButton, localize('adeOpenChangedDiff', "Open Changes")));
+
 		const openFileButton = append(row, $('button.ade-icon-button.ade-scm-open-file', {
 			type: 'button',
 			'aria-label': localize('adeOpenChangedFile', "Open File"),
 		}));
 		openFileButton.classList.add(...ThemeIcon.asClassNameArray(Codicon.goToFile));
 		templateDisposables.add(this.hoverService.setupManagedHover(getDefaultHoverDelegate('mouse'), openFileButton, localize('adeOpenChangedFile', "Open File")));
+
+		const discardButton = append(row, $('button.ade-icon-button.ade-scm-inline-action.ade-scm-discard', {
+			type: 'button',
+			'aria-label': localize('adeDiscardChanges', "Discard Changes"),
+		}));
+		discardButton.classList.add(...ThemeIcon.asClassNameArray(Codicon.discard));
+		templateDisposables.add(this.hoverService.setupManagedHover(getDefaultHoverDelegate('mouse'), discardButton, localize('adeDiscardChanges', "Discard Changes")));
+
+		const stageButton = append(row, $('button.ade-icon-button.ade-scm-inline-action.ade-scm-stage', {
+			type: 'button',
+			'aria-label': localize('adeStageChanges', "Stage Changes"),
+		}));
+		stageButton.classList.add(...ThemeIcon.asClassNameArray(Codicon.add));
+		templateDisposables.add(this.hoverService.setupManagedHover(getDefaultHoverDelegate('mouse'), stageButton, localize('adeStageChanges', "Stage Changes")));
+
+		const unstageButton = append(row, $('button.ade-icon-button.ade-scm-inline-action.ade-scm-unstage', {
+			type: 'button',
+			'aria-label': localize('adeUnstageChanges', "Unstage Changes"),
+		}));
+		unstageButton.classList.add(...ThemeIcon.asClassNameArray(Codicon.remove));
+		templateDisposables.add(this.hoverService.setupManagedHover(getDefaultHoverDelegate('mouse'), unstageButton, localize('adeUnstageChanges', "Unstage Changes")));
+
+		const numstatBadge = append(row, $('span.ade-scm-numstat'));
 		const decorationIcon = append(row, $('span.ade-scm-decoration-icon'));
 		const letterPill = append(row, $('span.ade-scm-letter'));
 		return {
 			row,
 			fileLabel,
+			stageButton,
+			unstageButton,
+			discardButton,
 			openDiffButton,
 			openFileButton,
+			numstatBadge,
 			letterPill,
 			decorationIcon,
 			elementDisposables: new DisposableStore(),
@@ -288,7 +737,8 @@ class AdeChangeResourceRenderer implements ITreeRenderer<AdeChangeTreeItem, Fuzz
 	renderElement(node: ITreeNode<AdeChangeTreeItem, FuzzyScore>, _index: number, template: IChangeResourceTemplate): void {
 		template.elementDisposables.clear();
 		if (node.element.kind === 'remote-resource') {
-			const { entry, projectUri } = node.element;
+			const item = node.element;
+			const { entry, projectUri } = item;
 			const uri = joinPath(projectUri, entry.relativePath);
 			const relDir = entry.relativePath.includes('/') ? entry.relativePath.slice(0, entry.relativePath.lastIndexOf('/')) : undefined;
 			const statusTooltip = entry.status === 'A'
@@ -311,6 +761,19 @@ class AdeChangeResourceRenderer implements ITreeRenderer<AdeChangeTreeItem, Fuzz
 				title: `${formatProjectDisplayPath(uri)} • ${statusTooltip}`,
 				fileDecorations: { colors: false, badges: false },
 			});
+			template.stageButton.hidden = entry.staged;
+			template.discardButton.hidden = entry.staged;
+			template.unstageButton.hidden = !entry.staged;
+
+			const rawStat = entry as unknown as Partial<IAdeNumstat>;
+			const statText = formatAdeNumstat(
+				typeof rawStat.added === 'number' || typeof rawStat.removed === 'number'
+					? { added: rawStat.added ?? 0, removed: rawStat.removed ?? 0 }
+					: this.getNumstat?.(uri),
+			);
+			template.numstatBadge.textContent = statText;
+			template.numstatBadge.hidden = !statText;
+
 			template.elementDisposables.add(addDisposableListener(template.openFileButton, EventType.CLICK, event => {
 				EventHelper.stop(event, true);
 				this.onOpenRemoteEntry(entry, projectUri);
@@ -318,6 +781,18 @@ class AdeChangeResourceRenderer implements ITreeRenderer<AdeChangeTreeItem, Fuzz
 			template.elementDisposables.add(addDisposableListener(template.openDiffButton, EventType.CLICK, event => {
 				EventHelper.stop(event, true);
 				this.onOpenRemoteDiff(entry, projectUri);
+			}));
+			template.elementDisposables.add(addDisposableListener(template.stageButton, EventType.CLICK, event => {
+				EventHelper.stop(event, true);
+				this.onStageItem(item);
+			}));
+			template.elementDisposables.add(addDisposableListener(template.unstageButton, EventType.CLICK, event => {
+				EventHelper.stop(event, true);
+				this.onUnstageItem(item);
+			}));
+			template.elementDisposables.add(addDisposableListener(template.discardButton, EventType.CLICK, event => {
+				EventHelper.stop(event, true);
+				this.onDiscardItem(item);
 			}));
 			this.applyLetter(template.letterPill, normalizeRemoteLetter(entry.status), statusTooltip);
 			template.elementDisposables.add(this.hoverService.setupManagedHover(getDefaultHoverDelegate('mouse'), template.letterPill, statusTooltip));
@@ -336,7 +811,8 @@ class AdeChangeResourceRenderer implements ITreeRenderer<AdeChangeTreeItem, Fuzz
 		if (node.element.kind !== 'resource') {
 			return;
 		}
-		const { resource, projectUri } = node.element;
+		const item = node.element;
+		const { resource, projectUri, staged } = item;
 		const uri = resource.sourceUri;
 		const rel = relativePath(projectUri, uri);
 		const relDir = rel && rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : undefined;
@@ -357,6 +833,14 @@ class AdeChangeResourceRenderer implements ITreeRenderer<AdeChangeTreeItem, Fuzz
 			fileDecorations: { colors: false, badges: !icon },
 		});
 
+		template.stageButton.hidden = staged;
+		template.discardButton.hidden = staged;
+		template.unstageButton.hidden = !staged;
+
+		const statText = formatAdeNumstat(this.getNumstat?.(uri));
+		template.numstatBadge.textContent = statText;
+		template.numstatBadge.hidden = !statText;
+
 		template.elementDisposables.add(addDisposableListener(template.openFileButton, EventType.CLICK, event => {
 			EventHelper.stop(event, true);
 			this.onOpenFile(resource, projectUri);
@@ -364,6 +848,18 @@ class AdeChangeResourceRenderer implements ITreeRenderer<AdeChangeTreeItem, Fuzz
 		template.elementDisposables.add(addDisposableListener(template.openDiffButton, EventType.CLICK, event => {
 			EventHelper.stop(event, true);
 			this.onOpenDiff(resource, projectUri);
+		}));
+		template.elementDisposables.add(addDisposableListener(template.stageButton, EventType.CLICK, event => {
+			EventHelper.stop(event, true);
+			this.onStageItem(item);
+		}));
+		template.elementDisposables.add(addDisposableListener(template.unstageButton, EventType.CLICK, event => {
+			EventHelper.stop(event, true);
+			this.onUnstageItem(item);
+		}));
+		template.elementDisposables.add(addDisposableListener(template.discardButton, EventType.CLICK, event => {
+			EventHelper.stop(event, true);
+			this.onDiscardItem(item);
 		}));
 		this.applyLetter(template.letterPill, resolveAdeChangeLetter(resource), tooltip);
 
@@ -402,17 +898,22 @@ export class AdeChangesView extends ViewPane {
 	private treeContainer: HTMLElement | undefined;
 	private emptyContainer: HTMLElement | undefined;
 	private emptyActions: HTMLElement | undefined;
+	private commitBoxContainer: HTMLElement | undefined;
+	private commitInput: HTMLTextAreaElement | undefined;
+	private commitButton: HTMLButtonElement | undefined;
 	private summaryContainer: HTMLElement | undefined;
 	private lastBodyHeight = 0;
 	private lastBodyWidth = 0;
 	private readonly repoDisposables = this._register(new DisposableStore());
 	private readonly triedGitOpen = new Set<string>();
 	private readonly refreshQueue = new Sequencer();
+	private readonly numstatCache = new Map<string, IAdeNumstat>();
 	private currentRepository: ISCMRepository | undefined;
 	private currentProjectKey: string | undefined;
 	private readonly cloudHosts: IAdeCloudHostBackendService | undefined;
 	private readonly viewsService: IViewsService | undefined;
 	private readonly editorService: IEditorService | undefined;
+	private readonly notificationService: INotificationService | undefined;
 
 	constructor(
 		options: IViewPaneOptions,
@@ -437,14 +938,16 @@ export class AdeChangesView extends ViewPane {
 		@ILabelService private readonly labelService: ILabelService,
 	) {
 		super(options, keybindingService, contextMenuService, configurationService, contextKeyService, viewDescriptorService, instantiationService, openerService, themeService, hoverService);
-		[this.cloudHosts, this.viewsService, this.editorService] = instantiationService.invokeFunction(accessor => {
+		[this.cloudHosts, this.viewsService, this.editorService, this.notificationService] = instantiationService.invokeFunction(accessor => {
 			let cloud: IAdeCloudHostBackendService | undefined;
 			let views: IViewsService | undefined;
 			let editors: IEditorService | undefined;
+			let notifications: INotificationService | undefined;
 			try { cloud = accessor.get(IAdeCloudHostBackendService); } catch { cloud = undefined; }
 			try { views = accessor.get(IViewsService); } catch { views = undefined; }
 			try { editors = accessor.get(IEditorService); } catch { editors = undefined; }
-			return [cloud, views, editors] as const;
+			try { notifications = accessor.get(INotificationService); } catch { notifications = undefined; }
+			return [cloud, views, editors, notifications] as const;
 		});
 		const syncActiveProjectIfChanged = () => {
 			const next = this.getActiveProject();
@@ -539,16 +1042,283 @@ export class AdeChangesView extends ViewPane {
 		await this.adeEditors.openFile(joinPath(projectUri, entry.relativePath), projectUri);
 	}
 
+	private async stageItems(items: readonly Extract<AdeChangeTreeItem, { kind: 'resource' | 'remote-resource' }>[]): Promise<void> {
+		if (items.length === 0) {
+			return;
+		}
+		const first = items[0];
+		if (first.kind === 'remote-resource') {
+			const relPaths = items
+				.filter((i): i is Extract<AdeChangeTreeItem, { kind: 'remote-resource' }> => i.kind === 'remote-resource')
+				.map(i => i.entry.relativePath);
+			if (this.cloudHosts?.remoteGitStage && relPaths.length > 0) {
+				try {
+					await this.cloudHosts.remoteGitStage(first.projectUri.authority, first.projectUri.path || '/', relPaths);
+					await this.refresh();
+				} catch (error) {
+					this.notificationService?.error(error);
+				}
+			}
+			return;
+		}
+		const resources = items
+			.filter((i): i is Extract<AdeChangeTreeItem, { kind: 'resource' }> => i.kind === 'resource')
+			.map(i => i.resource);
+		if (resources.length > 0) {
+			try {
+				await this.commandService.executeCommand('git.stage', ...resources);
+				await this.refresh();
+			} catch (error) {
+				this.notificationService?.error(error);
+			}
+		}
+	}
+
+	private async unstageItems(items: readonly Extract<AdeChangeTreeItem, { kind: 'resource' | 'remote-resource' }>[]): Promise<void> {
+		if (items.length === 0) {
+			return;
+		}
+		const first = items[0];
+		if (first.kind === 'remote-resource') {
+			const relPaths = items
+				.filter((i): i is Extract<AdeChangeTreeItem, { kind: 'remote-resource' }> => i.kind === 'remote-resource')
+				.map(i => i.entry.relativePath);
+			if (this.cloudHosts?.remoteGitUnstage && relPaths.length > 0) {
+				try {
+					await this.cloudHosts.remoteGitUnstage(first.projectUri.authority, first.projectUri.path || '/', relPaths);
+					await this.refresh();
+				} catch (error) {
+					this.notificationService?.error(error);
+				}
+			}
+			return;
+		}
+		const resources = items
+			.filter((i): i is Extract<AdeChangeTreeItem, { kind: 'resource' }> => i.kind === 'resource')
+			.map(i => i.resource);
+		if (resources.length > 0) {
+			try {
+				await this.commandService.executeCommand('git.unstage', ...resources);
+				await this.refresh();
+			} catch (error) {
+				this.notificationService?.error(error);
+			}
+		}
+	}
+
+	private async discardItems(items: readonly Extract<AdeChangeTreeItem, { kind: 'resource' | 'remote-resource' }>[]): Promise<void> {
+		if (items.length === 0) {
+			return;
+		}
+		const first = items[0];
+		if (first.kind === 'remote-resource') {
+			const relPaths = items
+				.filter((i): i is Extract<AdeChangeTreeItem, { kind: 'remote-resource' }> => i.kind === 'remote-resource')
+				.map(i => i.entry.relativePath);
+			if (this.cloudHosts?.remoteGitDiscard && relPaths.length > 0) {
+				try {
+					await this.cloudHosts.remoteGitDiscard(first.projectUri.authority, first.projectUri.path || '/', relPaths);
+					await this.refresh();
+				} catch (error) {
+					this.notificationService?.error(error);
+				}
+			}
+			return;
+		}
+		const resources = items
+			.filter((i): i is Extract<AdeChangeTreeItem, { kind: 'resource' }> => i.kind === 'resource')
+			.map(i => i.resource);
+		if (resources.length > 0) {
+			try {
+				await this.commandService.executeCommand('git.clean', ...resources);
+				await this.refresh();
+			} catch (error) {
+				this.notificationService?.error(error);
+			}
+		}
+	}
+
+	private async stageGroup(groupItem: Extract<AdeChangeTreeItem, { kind: 'group' | 'remote-group' }>): Promise<void> {
+		if (groupItem.kind === 'remote-group') {
+			await this.stageItems(groupItem.entries.map(entry => ({ kind: 'remote-resource' as const, entry, projectUri: groupItem.projectUri })));
+			return;
+		}
+		await this.stageItems(groupItem.resources.map(resource => ({ kind: 'resource' as const, resource, projectUri: groupItem.projectUri, staged: false })));
+	}
+
+	private async unstageGroup(groupItem: Extract<AdeChangeTreeItem, { kind: 'group' | 'remote-group' }>): Promise<void> {
+		if (groupItem.kind === 'remote-group') {
+			await this.unstageItems(groupItem.entries.map(entry => ({ kind: 'remote-resource' as const, entry, projectUri: groupItem.projectUri })));
+			return;
+		}
+		await this.unstageItems(groupItem.resources.map(resource => ({ kind: 'resource' as const, resource, projectUri: groupItem.projectUri, staged: true })));
+	}
+
+	private async discardGroup(groupItem: Extract<AdeChangeTreeItem, { kind: 'group' | 'remote-group' }>): Promise<void> {
+		if (groupItem.kind === 'remote-group') {
+			await this.discardItems(groupItem.entries.map(entry => ({ kind: 'remote-resource' as const, entry, projectUri: groupItem.projectUri })));
+			return;
+		}
+		await this.discardItems(groupItem.resources.map(resource => ({ kind: 'resource' as const, resource, projectUri: groupItem.projectUri, staged: false })));
+	}
+
+	private async commitChanges(): Promise<void> {
+		const message = this.commitInput?.value.trim() ?? '';
+		if (!message) {
+			this.commitInput?.focus();
+			return;
+		}
+		const project = this.getActiveProject();
+		if (!project) {
+			return;
+		}
+		if (this.commitButton) {
+			this.commitButton.disabled = true;
+		}
+		try {
+			if (project.uri.scheme === AEXUS_SSH_SCHEME) {
+				if (!this.cloudHosts?.remoteGitCommit) {
+					this.notificationService?.warn(localize('adeRemoteCommitUnsupported', "Remote Git commit is not available on this host."));
+					return;
+				}
+				await this.cloudHosts.remoteGitCommit(project.uri.authority, project.uri.path || '/', message);
+				if (this.commitInput) {
+					this.commitInput.value = '';
+				}
+				this.notificationService?.status(`$(git-commit) ${localize('adeRemoteCommitSuccess', "Committed changes on {0}", project.uri.authority)}`, { hideAfter: 2600 });
+				await this.refresh();
+				return;
+			}
+
+			const repository = findProjectScmRepository(this.scmService, this.uriIdentityService, project.uri);
+			if (!repository) {
+				return;
+			}
+			repository.input.setValue(message, false);
+			await this.commandService.executeCommand('git.commit', repository.provider.rootUri);
+			if (this.commitInput) {
+				this.commitInput.value = '';
+			}
+			await this.refresh();
+		} catch (error) {
+			this.notificationService?.error(error);
+		} finally {
+			if (this.commitButton) {
+				this.commitButton.disabled = false;
+			}
+		}
+	}
+
+	private renderCommitBox(container: HTMLElement): HTMLElement {
+		const box = append(container, $('.ade-scm-commit-box'));
+		box.hidden = true;
+
+		const chipsRow = append(box, $('.ade-scm-commit-chips'));
+		for (const chip of CONVENTIONAL_COMMIT_CHIPS) {
+			const chipBtn = append(chipsRow, $('button.ade-scm-chip', { type: 'button', title: localize('adeInsertChip', "Prefix commit with {0}", chip) }, chip));
+			this._register(addDisposableListener(chipBtn, EventType.CLICK, () => {
+				if (!this.commitInput) {
+					return;
+				}
+				this.commitInput.value = applyConventionalCommitChip(this.commitInput.value, chip);
+				this.commitInput.focus();
+				const len = this.commitInput.value.length;
+				this.commitInput.setSelectionRange(len, len);
+			}));
+		}
+
+		const textarea = this.commitInput = append(box, $('textarea.ade-scm-commit-input', {
+			rows: '2',
+			placeholder: localize('adeCommitPlaceholder', "Message (⌘Enter to commit)"),
+			'aria-label': localize('adeCommitAriaLabel', "Commit message"),
+		})) as HTMLTextAreaElement;
+
+		this._register(addDisposableListener(textarea, EventType.KEY_DOWN, event => {
+			if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+				EventHelper.stop(event, true);
+				void this.commitChanges();
+			}
+		}));
+
+		const actionsRow = append(box, $('.ade-scm-commit-actions'));
+		const commitBtn = this.commitButton = append(actionsRow, $('button.ade-scm-commit-btn', {
+			type: 'button',
+		}, localize('adeCommitButton', "Commit"))) as HTMLButtonElement;
+		this._register(addDisposableListener(commitBtn, EventType.CLICK, () => {
+			void this.commitChanges();
+		}));
+
+		const multiDiffBtn = append(actionsRow, $('button.ade-scm-multidiff-btn', {
+			type: 'button',
+			title: localize('adeOpenMultiDiffTitle', "Open All Changes in Multi-Diff (⌘⇧⌥D)"),
+		}));
+		const diffIcon = append(multiDiffBtn, $('span', { 'aria-hidden': 'true' }));
+		diffIcon.classList.add(...ThemeIcon.asClassNameArray(Codicon.diffMultiple));
+		append(multiDiffBtn, $('span', {}, localize('adeMultiDiffShort', "Diff")));
+		this._register(addDisposableListener(multiDiffBtn, EventType.CLICK, () => {
+			const project = this.getActiveProject();
+			if (project && this.editorService) {
+				void openAdeProjectMultiDiff(this.editorService, project.uri, project.name, 'all');
+			}
+		}));
+
+		return box;
+	}
+
 	protected override renderBody(container: HTMLElement): void {
 		super.renderBody(container);
+		ensureAdeInspectorExtraStyles(container);
 		container.classList.add('ade-inspector-view-body');
 		this.emptyContainer = append(container, $('.ade-inspector-empty.ade-changes-empty'));
 		this.emptyActions = this.renderEmptyActions(container);
+		this.commitBoxContainer = this.renderCommitBox(container);
 		this.summaryContainer = append(container, $('.ade-changes-summary', { role: 'status' }));
 		this.summaryContainer.hidden = true;
 		const treeContainer = this.treeContainer = append(container, $('.ade-changes-tree.explorer-folders-view'));
 		this._register(createFileIconThemableTreeContainerScope(treeContainer, this.themeService));
 		const labels = this._register(this.instantiationService.createInstance(ResourceLabels, { onDidChangeVisibility: this.onDidChangeBodyVisibility }));
+
+		const changesDnd: ITreeDragAndDrop<AdeChangeTreeItem> = {
+			getDragURI: element => {
+				if (element.kind === 'resource') {
+					return element.resource.sourceUri.toString();
+				}
+				if (element.kind === 'remote-resource') {
+					return joinPath(element.projectUri, element.entry.relativePath).toString();
+				}
+				return null;
+			},
+			getDragLabel: elements => {
+				const uris = elements
+					.map(el => el.kind === 'resource'
+						? el.resource.sourceUri
+						: el.kind === 'remote-resource'
+							? joinPath(el.projectUri, el.entry.relativePath)
+							: undefined)
+					.filter((u): u is URI => Boolean(u));
+				if (uris.length === 1) {
+					return basename(uris[0]);
+				}
+				return uris.length > 1 ? localize('adeDragMultipleFiles', "{0} files", uris.length) : undefined;
+			},
+			onDragStart: (data, originalEvent) => {
+				const raw = data.getData();
+				const elements = Array.isArray(raw) ? raw as AdeChangeTreeItem[] : [];
+				const uris = elements
+					.map(el => el.kind === 'resource'
+						? el.resource.sourceUri
+						: el.kind === 'remote-resource'
+							? joinPath(el.projectUri, el.entry.relativePath)
+							: undefined)
+					.filter((u): u is URI => Boolean(u));
+				if (uris.length > 0) {
+					this.instantiationService.invokeFunction(accessor => fillEditorsDragData(accessor, uris, originalEvent));
+				}
+			},
+			onDragOver: () => false,
+			drop: () => { },
+			dispose: () => { },
+		};
 
 		const tree = this.tree = this._register(this.instantiationService.createInstance(
 			WorkbenchAsyncDataTree<AdeChangeTreeItem[], AdeChangeTreeItem, FuzzyScore>,
@@ -559,7 +1329,12 @@ export class AdeChangesView extends ViewPane {
 				getTemplateId: item => (item.kind === 'group' || item.kind === 'remote-group') ? 'ade-change-group' : 'ade-change-resource',
 			},
 			[
-				new AdeChangeGroupRenderer(),
+				new AdeChangeGroupRenderer(
+					this.hoverService,
+					groupItem => { void this.stageGroup(groupItem); },
+					groupItem => { void this.unstageGroup(groupItem); },
+					groupItem => { void this.discardGroup(groupItem); },
+				),
 				new AdeChangeResourceRenderer(
 					labels,
 					this.themeService,
@@ -576,6 +1351,10 @@ export class AdeChangesView extends ViewPane {
 					(entry, projectUri) => {
 						void this.openRemoteScmDiff(entry, projectUri);
 					},
+					item => { void this.stageItems([item]); },
+					item => { void this.unstageItems([item]); },
+					item => { void this.discardItems([item]); },
+					uri => this.numstatCache.get(uri.toString()),
 				),
 			],
 			{
@@ -583,7 +1362,12 @@ export class AdeChangesView extends ViewPane {
 				getChildren: item => Array.isArray(item)
 					? item
 					: item.kind === 'group'
-						? item.resources.map(resource => ({ kind: 'resource' as const, resource, projectUri: this.getActiveProject()?.uri ?? resource.sourceUri }))
+						? item.resources.map(resource => ({
+							kind: 'resource' as const,
+							resource,
+							projectUri: item.projectUri,
+							staged: isStagedScmGroupId(item.group.id),
+						}))
 						: item.kind === 'remote-group'
 							? item.entries.map(entry => ({ kind: 'remote-resource' as const, entry, projectUri: item.projectUri }))
 							: [],
@@ -608,10 +1392,11 @@ export class AdeChangesView extends ViewPane {
 								? basename(joinPath(item.projectUri, item.entry.relativePath))
 								: basename(item.resource.sourceUri),
 				},
+				dnd: changesDnd,
 				renderIndentGuides: RenderIndentGuides.Always,
 				expandOnlyOnTwistieClick: false,
 				indent: 12,
-				multipleSelectionSupport: false,
+				multipleSelectionSupport: true,
 			},
 		));
 
@@ -725,6 +1510,9 @@ export class AdeChangesView extends ViewPane {
 		if (this.emptyActions) {
 			this.emptyActions.hidden = !withActions;
 		}
+		if (this.commitBoxContainer) {
+			this.commitBoxContainer.hidden = true;
+		}
 		this.treeContainer.hidden = true;
 		this.updateSummary(undefined);
 	}
@@ -737,7 +1525,11 @@ export class AdeChangesView extends ViewPane {
 		if (this.emptyActions) {
 			this.emptyActions.hidden = true;
 		}
+		if (this.commitBoxContainer) {
+			this.commitBoxContainer.hidden = false;
+		}
 		this.treeContainer.hidden = false;
+		this.layoutTree();
 	}
 
 	private updateSummary(summary: IAdeChangesSummary | undefined): void {
@@ -775,8 +1567,9 @@ export class AdeChangesView extends ViewPane {
 		if (this.lastBodyHeight <= 0) {
 			return;
 		}
+		const commitBoxHeight = this.commitBoxContainer && !this.commitBoxContainer.hidden ? this.commitBoxContainer.offsetHeight : 0;
 		const summaryHeight = this.summaryContainer && !this.summaryContainer.hidden ? this.summaryContainer.offsetHeight : 0;
-		this.tree?.layout(Math.max(0, this.lastBodyHeight - summaryHeight), this.lastBodyWidth);
+		this.tree?.layout(Math.max(0, this.lastBodyHeight - commitBoxHeight - summaryHeight), this.lastBodyWidth);
 	}
 
 	private bindRepositoryListeners(repository: ISCMRepository | undefined): void {
@@ -826,6 +1619,7 @@ export class AdeChangesView extends ViewPane {
 				} catch {
 					entries = [];
 				}
+				sharedRemoteGitDecorationsProvider.updateProjectStatus(project.uri, entries);
 				if (entries.length === 0) {
 					this.showEmpty(localize('adeNoChangesInProject', "No changes in {0}", project.name), true);
 					await this.tree.setInput([]);
@@ -841,6 +1635,7 @@ export class AdeChangesView extends ViewPane {
 						label: localize('adeRemoteStagedChanges', "Staged Changes"),
 						entries: staged,
 						projectUri: project.uri,
+						staged: true,
 					});
 				}
 				if (working.length > 0) {
@@ -850,6 +1645,7 @@ export class AdeChangesView extends ViewPane {
 						label: localize('adeRemoteWorkingChanges', "Changes"),
 						entries: working,
 						projectUri: project.uri,
+						staged: false,
 					});
 				}
 				this.showTree();
@@ -892,7 +1688,7 @@ export class AdeChangesView extends ViewPane {
 					}
 				}
 				if (resources.length > 0 || !group.hideWhenEmpty) {
-					groups.push({ kind: 'group', group, resources });
+					groups.push({ kind: 'group', group, resources, projectUri: project.uri });
 				}
 			}
 
@@ -962,6 +1758,9 @@ export class AdeFilesView extends ViewPane {
 	private emptyContainer: HTMLElement | undefined;
 	private emptyActions: HTMLElement | undefined;
 	private readonly watchers = this._register(new DisposableMap<string, DisposableStore>());
+	private readonly dirItemCache = new Map<string, IAdeFileTreeItem>();
+	private readonly pendingRefreshDirs = new Set<string>();
+	private dirRefreshTimer: ReturnType<typeof setTimeout> | undefined;
 	private readonly refreshQueue = new Sequencer();
 	private readonly fileActions: AdeFileActions;
 	private readonly commandService: ICommandService | undefined;
@@ -1025,19 +1824,31 @@ export class AdeFilesView extends ViewPane {
 			void this.refresh();
 		}));
 
-		let cloudRefreshTimer: ReturnType<typeof setTimeout> | undefined;
-		this._register({ dispose: () => { if (cloudRefreshTimer) { clearTimeout(cloudRefreshTimer); } } });
+		this._register({
+			dispose: () => {
+				if (this.dirRefreshTimer) {
+					clearTimeout(this.dirRefreshTimer);
+					this.dirRefreshTimer = undefined;
+				}
+			},
+		});
 		this._register(fileService.onDidFilesChange(e => {
 			const active = this.getActiveProject();
-			if (active && active.uri.scheme === AEXUS_SSH_SCHEME && e.affects(active.uri)) {
-				if (cloudRefreshTimer) {
-					clearTimeout(cloudRefreshTimer);
-				}
-				cloudRefreshTimer = setTimeout(() => {
-					cloudRefreshTimer = undefined;
-					void this.refresh();
-				}, 300);
+			if (!active || !e.affects(active.uri)) {
+				return;
 			}
+			const affectedDirs: URI[] = [];
+			for (const change of e.rawAdded) {
+				affectedDirs.push(dirname(change));
+			}
+			for (const change of e.rawDeleted) {
+				affectedDirs.push(dirname(change));
+			}
+			for (const change of e.rawUpdated) {
+				affectedDirs.push(change);
+				affectedDirs.push(dirname(change));
+			}
+			this.scheduleTargetedRefresh(affectedDirs.length > 0 ? affectedDirs : [active.uri]);
 		}));
 
 		this._register(configurationService.onDidChangeConfiguration(event => {
@@ -1064,6 +1875,77 @@ export class AdeFilesView extends ViewPane {
 		this._register(createFileIconThemableTreeContainerScope(treeContainer, this.themeService));
 		const labels = this._register(this.instantiationService.createInstance(ResourceLabels, { onDidChangeVisibility: this.onDidChangeBodyVisibility }));
 
+		const filesDnd: ITreeDragAndDrop<IAdeFileTreeItem> = {
+			getDragURI: element => element.resource.toString(),
+			getDragLabel: elements => elements.length === 1
+				? basename(elements[0].resource)
+				: localize('adeFilesDragMultiple', "{0} items", elements.length),
+			onDragStart: (data, originalEvent) => {
+				const raw = data.getData();
+				const elements = Array.isArray(raw) ? raw as IAdeFileTreeItem[] : [];
+				if (elements.length > 0) {
+					this.instantiationService.invokeFunction(accessor => fillEditorsDragData(
+						accessor,
+						elements.map(el => ({ resource: el.resource, isDirectory: el.kind === 'folder' })),
+						originalEvent,
+					));
+				}
+			},
+			onDragOver: (data: IDragAndDropData, targetElement: IAdeFileTreeItem | undefined): boolean | ITreeDragOverReaction => {
+				if (!(data instanceof ElementsDragAndDropData)) {
+					return false;
+				}
+				const dragged = data.elements as IAdeFileTreeItem[];
+				if (!Array.isArray(dragged) || dragged.length === 0 || !dragged[0]?.resource) {
+					return false;
+				}
+				const activeProject = this.getActiveProject();
+				if (!activeProject) {
+					return false;
+				}
+				const targetFolder = !targetElement
+					? activeProject.uri
+					: targetElement.kind === 'folder'
+						? targetElement.resource
+						: dirname(targetElement.resource);
+				for (const item of dragged) {
+					if (this.uriIdentityService.extUri.isEqualOrParent(targetFolder, item.resource)) {
+						return false;
+					}
+					if (this.uriIdentityService.extUri.isEqual(dirname(item.resource), targetFolder)) {
+						return false;
+					}
+				}
+				return targetElement?.kind === 'folder'
+					? TreeDragOverReactions.acceptBubbleDown(true)
+					: TreeDragOverReactions.acceptBubbleUp();
+			},
+			drop: (data: IDragAndDropData, targetElement: IAdeFileTreeItem | undefined) => {
+				if (!(data instanceof ElementsDragAndDropData)) {
+					return;
+				}
+				const dragged = data.elements as IAdeFileTreeItem[];
+				if (!Array.isArray(dragged) || dragged.length === 0 || !dragged[0]?.resource) {
+					return;
+				}
+				const activeProject = this.getActiveProject();
+				if (!activeProject) {
+					return;
+				}
+				const targetFolder = !targetElement
+					? activeProject.uri
+					: targetElement.kind === 'folder'
+						? targetElement.resource
+						: dirname(targetElement.resource);
+				const sourceUris = dragged.map(item => item.resource);
+				const sourceParents = dragged.map(item => dirname(item.resource));
+				void this.fileActions.moveResources(sourceUris, targetFolder, async () => {
+					await this.refreshDirectories([...sourceParents, targetFolder]);
+				});
+			},
+			dispose: () => { },
+		};
+
 		const tree = this.tree = this._register(this.instantiationService.createInstance(
 			WorkbenchAsyncDataTree<URI, IAdeFileTreeItem, FuzzyScore>,
 			'AdeFiles',
@@ -1080,10 +1962,11 @@ export class AdeFilesView extends ViewPane {
 					getWidgetAriaLabel: () => localize('adeFilesAria', "Project Files"),
 					getAriaLabel: item => basename(item.resource),
 				},
+				dnd: filesDnd,
 				renderIndentGuides: RenderIndentGuides.Always,
 				expandOnlyOnTwistieClick: false,
 				indent: 12,
-				multipleSelectionSupport: false,
+				multipleSelectionSupport: true,
 			},
 		));
 
@@ -1157,6 +2040,59 @@ export class AdeFilesView extends ViewPane {
 		return [...this.watchers.keys()].length;
 	}
 
+	private scheduleTargetedRefresh(dirs: readonly URI[]): void {
+		for (const dir of dirs) {
+			this.pendingRefreshDirs.add(dir.toString());
+		}
+		if (this.dirRefreshTimer) {
+			clearTimeout(this.dirRefreshTimer);
+		}
+		this.dirRefreshTimer = setTimeout(() => {
+			this.dirRefreshTimer = undefined;
+			const toRefresh = [...this.pendingRefreshDirs].map(raw => URI.parse(raw));
+			this.pendingRefreshDirs.clear();
+			void this.refreshDirectories(toRefresh);
+		}, 300);
+	}
+
+	private async refreshDirectories(dirs: readonly URI[]): Promise<void> {
+		await this.refreshQueue.queue(async () => {
+			const tree = this.tree;
+			const active = this.getActiveProject();
+			if (!tree || !active || !tree.getInput() || !this.uriIdentityService.extUri.isEqual(tree.getInput(), active.uri)) {
+				return;
+			}
+			let needRootRefresh = false;
+			const targeted = new Set<IAdeFileTreeItem>();
+			for (const dir of dirs) {
+				if (this.uriIdentityService.extUri.isEqual(dir, active.uri)) {
+					needRootRefresh = true;
+					break;
+				}
+				const cached = this.dirItemCache.get(dir.toString());
+				if (cached && tree.hasNode(cached)) {
+					targeted.add(cached);
+				} else {
+					const parentCached = this.dirItemCache.get(dirname(dir).toString());
+					if (parentCached && tree.hasNode(parentCached)) {
+						targeted.add(parentCached);
+					} else {
+						needRootRefresh = true;
+					}
+				}
+			}
+			if (needRootRefresh || targeted.size === 0) {
+				await tree.updateChildren();
+				return;
+			}
+			for (const dirItem of targeted) {
+				if (tree.hasNode(dirItem)) {
+					await tree.updateChildren(dirItem);
+				}
+			}
+		});
+	}
+
 	private async getChildren(element: URI | IAdeFileTreeItem): Promise<IAdeFileTreeItem[]> {
 		const resource = URI.isUri(element) ? element : element.resource;
 		const projectUri = URI.isUri(element) ? element : element.projectUri;
@@ -1165,17 +2101,23 @@ export class AdeFilesView extends ViewPane {
 			const store = new DisposableStore();
 			this.watchers.set(key, store);
 			const watcher = store.add(this.fileService.createWatcher(resource, { recursive: false, excludes: [] }));
-			store.add(watcher.onDidChange(() => { void this.refresh(); }));
+			store.add(watcher.onDidChange(() => { this.scheduleTargetedRefresh([resource]); }));
 		}
 		try {
 			const folder = await this.fileService.resolve(resource);
 			const children = (folder.children ?? []).filter(child => child.name !== '.git' && child.name !== '.DS_Store');
 			children.sort((a, b) => Number(b.isDirectory) - Number(a.isDirectory) || a.name.localeCompare(b.name));
-			return children.map(child => ({
+			const items = children.map(child => ({
 				kind: child.isDirectory ? 'folder' as const : 'file' as const,
 				resource: child.resource,
 				projectUri,
 			}));
+			for (const item of items) {
+				if (item.kind === 'folder') {
+					this.dirItemCache.set(item.resource.toString(), item);
+				}
+			}
+			return items;
 		} catch {
 			return [];
 		}
@@ -1205,6 +2147,8 @@ export class AdeFilesView extends ViewPane {
 			if (this.currentProjectKey !== nextKey) {
 				this.currentProjectKey = nextKey;
 				this.watchers.clearAndDisposeAll();
+				this.dirItemCache.clear();
+				this.pendingRefreshDirs.clear();
 			}
 
 			this.emptyContainer.hidden = true;

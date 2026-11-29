@@ -35,6 +35,7 @@ export interface IChatContextUsageData {
 	outputBufferPercentage?: number;
 	promptTokenDetails?: readonly IChatContextUsagePromptTokenDetail[];
 	sessionCost?: number;
+	sessionCostLabel?: string;
 }
 
 /**
@@ -163,10 +164,13 @@ export class ChatContextUsageDetails extends Disposable {
 	}
 
 	private _render(data: IChatContextUsageData): void {
-		const { percentage, usedTokens, totalContextWindow, outputBufferPercentage, promptTokenDetails, sessionCost } = data;
+		const { percentage, usedTokens, totalContextWindow, outputBufferPercentage, promptTokenDetails, sessionCost, sessionCostLabel } = data;
 
-		// Update session cost — hide section when no cost data is available
-		if (typeof sessionCost === 'number' && sessionCost > 0) {
+		// Update session cost — prefer Aexus USD label when available, otherwise Copilot credits
+		if (sessionCostLabel) {
+			this.sessionCostValue.textContent = sessionCostLabel;
+			this.sessionCostSection.style.display = '';
+		} else if (typeof sessionCost === 'number' && sessionCost > 0) {
 			this.sessionCostValue.textContent = formatCopilotCreditsLabel(sessionCost);
 			this.sessionCostSection.style.display = '';
 		} else {

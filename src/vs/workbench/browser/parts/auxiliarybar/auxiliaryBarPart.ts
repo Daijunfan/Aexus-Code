@@ -43,6 +43,8 @@ interface IAuxiliaryBarPartConfiguration {
 	showLabels: boolean;
 }
 
+export const DEFAULT_AUXILIARYBAR_WIDTH = 420;
+
 export class AuxiliaryBarPart extends AbstractPaneCompositePart {
 
 	static readonly activeViewSettingsKey = 'workbench.auxiliarybar.activepanelid';
@@ -50,8 +52,8 @@ export class AuxiliaryBarPart extends AbstractPaneCompositePart {
 	static readonly placeholdeViewContainersKey = 'workbench.auxiliarybar.placeholderPanels';
 	static readonly viewContainersWorkspaceStateKey = 'workbench.auxiliarybar.viewContainersWorkspaceState';
 
-	// Use the side bar dimensions
-	override readonly minimumWidth: number = 170;
+	// Use comfortable dimensions for right sidebar (Agent Sessions / coding agents / tools)
+	override readonly minimumWidth: number = 320;
 	override readonly maximumWidth: number = Number.POSITIVE_INFINITY;
 	override readonly minimumHeight: number = 0;
 	override readonly maximumHeight: number = Number.POSITIVE_INFINITY;
@@ -66,15 +68,15 @@ export class AuxiliaryBarPart extends AbstractPaneCompositePart {
 		const activeComposite = this.getActivePaneComposite();
 
 		if (!activeComposite) {
-			return undefined;
+			return DEFAULT_AUXILIARYBAR_WIDTH;
 		}
 
 		const width = activeComposite.getOptimalWidth();
 		if (typeof width !== 'number') {
-			return undefined;
+			return DEFAULT_AUXILIARYBAR_WIDTH;
 		}
 
-		return Math.max(width, 300);
+		return Math.max(width, DEFAULT_AUXILIARYBAR_WIDTH);
 	}
 
 	readonly priority = LayoutPriority.Low;

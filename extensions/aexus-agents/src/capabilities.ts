@@ -43,8 +43,61 @@ export interface DiscoveredOptionItem {
 	tooltip?: string;
 }
 
-/** Folds Antigravity `-low`/`-medium`/`-high`/`-xhigh` variant suffixes into canonical base model IDs & labels. */
-export function foldAntigravityModelVariant(rawId: string, rawName?: string): { id: string; name: string } {
+const THINKING_CANONICAL_ORDER = [
+	'none',
+	'off',
+	'minimal',
+	'low',
+	'medium',
+	'high',
+	'xhigh',
+	'extra-high',
+	'max',
+	'ultra',
+] as const;
+
+const THINKING_TIER_RANK: Readonly<Record<string, number>> = {
+	none: 0,
+	off: 0,
+	minimal: 1,
+	low: 2,
+	medium: 3,
+	high: 4,
+	xhigh: 5,
+	'extra-high': 5,
+	max: 6,
+	ultra: 7,
+};
+
+export function sortThinkingLevels(levels: Iterable<string>): string[] {
+	const seen = new Set<string>();
+	const out: string[] = [];
+	for (const raw of levels) {
+		const norm = raw.trim().toLowerCase();
+		if (!norm || norm === 'default' || seen.has(norm)) {
+			continue;
+		}
+		seen.add(norm);
+		out.push(norm);
+	}
+	return out.sort((a, b) => {
+		const ia = (THINKING_CANONICAL_ORDER as readonly string[]).indexOf(a);
+		const ib = (THINKING_CANONICAL_ORDER as readonly string[]).indexOf(b);
+		if (ia >= 0 && ib >= 0) {
+			return ia - ib;
+		}
+		if (ia >= 0) {
+			return -1;
+		}
+		if (ib >= 0) {
+			return 1;
+		}
+		return a.localeCompare(b);
+	});
+}
+
+/** Folds Antigravity `-low`/`-medium`/`-high`/`-xhigh` variant suffixes into canonical base model IDs & labels while preserving the observed tier. */
+export function foldAntigravityModelVariant(rawId: string, rawName?: string): { id: string; name: string; thinkingLevel?: string } {
 	const trimmedId = rawId.trim();
 	const trimmedName = (rawName ?? '').trim() || trimmedId;
 	const variantMatch = /^(.+)-(low|medium|high|xhigh)$/i.exec(trimmedId);
@@ -52,17 +105,31 @@ export function foldAntigravityModelVariant(rawId: string, rawName?: string): { 
 		return { id: trimmedId, name: trimmedName };
 	}
 	const baseId = variantMatch[1].trim();
+	const thinkingLevel = variantMatch[2].toLowerCase();
 	const strippedName = trimmedName.replace(/\s*\((?:low|medium|high|xhigh|extra(?:\s+high)?)\)\s*$/i, '').trim();
 	return {
 		id: baseId || trimmedId,
 		name: strippedName || baseId || trimmedId,
+		thinkingLevel,
 	};
 }
 
-/** Parses the tab-separated model table printed by the Antigravity `agy` CLI, folding effort suffixes into base models. */
-export function parseAgyModelsOutput(output: string): Array<{ id: string; name: string }> {
+export interface AgyModelsCatalog {
+	readonly models: Array<{ id: string; name: string }>;
+	readonly thinkingLevelsByModel: Record<string, string[]>;
+	readonly rawVariantIdsByModel: Record<string, string[]>;
+}
+
+/**
+ * Parses the tab-separated model table printed by the Antigravity `agy` CLI, folding effort suffixes into base models
+ * while preserving exact per-model supported thinking levels (`thinkingLevelsByModel`) and raw wire variant IDs.
+ * Models observed without any tier suffix (e.g. `gemini-pro-orchestrator`) explicitly record `[]`.
+ */
+export function parseAgyModelsWithEfforts(output: string): AgyModelsCatalog {
 	const models: Array<{ id: string; name: string }> = [];
-	const seen = new Set<string>();
+	const byId = new Map<string, { id: string; name: string }>();
+	const levelsByModel = new Map<string, Set<string>>();
+	const rawVariantsByModel = new Map<string, string[]>();
 	const cleanedOutput = output.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
 	for (const rawLine of cleanedOutput.split(/\r?\n/)) {
 		const line = rawLine.trim();
@@ -87,13 +154,48 @@ export function parseAgyModelsOutput(output: string): Array<{ id: string; name: 
 			continue;
 		}
 		const folded = foldAntigravityModelVariant(rawId, rawName);
-		if (!folded.id || seen.has(folded.id)) {
+		if (!folded.id) {
 			continue;
 		}
-		seen.add(folded.id);
-		models.push(folded);
+		const existing = byId.get(folded.id);
+		if (!existing) {
+			const entry = { id: folded.id, name: folded.name };
+			byId.set(folded.id, entry);
+			models.push(entry);
+		} else if (existing.name === existing.id && folded.name && folded.name !== folded.id) {
+			existing.name = folded.name;
+		}
+		let rawList = rawVariantsByModel.get(folded.id);
+		if (!rawList) {
+			rawList = [];
+			rawVariantsByModel.set(folded.id, rawList);
+		}
+		if (!rawList.includes(rawId)) {
+			rawList.push(rawId);
+		}
+		let levelSet = levelsByModel.get(folded.id);
+		if (!levelSet) {
+			levelSet = new Set<string>();
+			levelsByModel.set(folded.id, levelSet);
+		}
+		if (folded.thinkingLevel) {
+			levelSet.add(folded.thinkingLevel);
+		}
 	}
-	return models;
+	const thinkingLevelsByModel: Record<string, string[]> = {};
+	for (const [modelId, set] of levelsByModel.entries()) {
+		thinkingLevelsByModel[modelId] = sortThinkingLevels(set);
+	}
+	const rawVariantIdsByModel: Record<string, string[]> = {};
+	for (const [modelId, variants] of rawVariantsByModel.entries()) {
+		rawVariantIdsByModel[modelId] = variants;
+	}
+	return { models, thinkingLevelsByModel, rawVariantIdsByModel };
+}
+
+/** Parses the tab-separated model table printed by the Antigravity `agy` CLI, folding effort suffixes into base models. */
+export function parseAgyModelsOutput(output: string): Array<{ id: string; name: string }> {
+	return parseAgyModelsWithEfforts(output).models;
 }
 
 export interface DiscoveredOptionGroup {
@@ -354,6 +456,49 @@ export interface ModelConfigRead {
 	defaultModel?: string;
 	replaceBuiltInOptions?: boolean;
 	models: DiscoveredOptionItem[];
+	thinkingLevelsByModel?: Record<string, string[]>;
+}
+
+function mergeThinkingLevelsMap(
+	target: Record<string, string[]>,
+	incoming: Readonly<Record<string, readonly string[]>> | undefined,
+	overwrite = false,
+): void {
+	if (!incoming) {
+		return;
+	}
+	for (const [modelId, levels] of Object.entries(incoming)) {
+		const trimmedId = modelId.trim();
+		if (!trimmedId || !Array.isArray(levels)) {
+			continue;
+		}
+		if (!overwrite && Object.hasOwn(target, trimmedId)) {
+			continue;
+		}
+		target[trimmedId] = sortThinkingLevels(levels);
+	}
+}
+
+function extractThinkingLevelsFromArray(raw: unknown): string[] | undefined {
+	if (!Array.isArray(raw)) {
+		return undefined;
+	}
+	const out: string[] = [];
+	for (const entry of raw) {
+		if (typeof entry === 'string') {
+			const val = entry.trim().toLowerCase();
+			if (val && val !== 'default') {
+				out.push(val);
+			}
+			continue;
+		}
+		const rec = asRecord(entry);
+		const val = stringValue(rec?.effort) ?? stringValue(rec?.reasoningEffort) ?? stringValue(rec?.level) ?? stringValue(rec?.id) ?? stringValue(rec?.value);
+		if (val && val.toLowerCase() !== 'default') {
+			out.push(val.toLowerCase());
+		}
+	}
+	return sortThinkingLevels(out);
 }
 
 async function readModelConfigFromCandidates(
@@ -381,6 +526,7 @@ async function readAllModelConfigsFromCandidates(
 ): Promise<ModelConfigRead> {
 	const models: DiscoveredOptionItem[] = [];
 	const byId = new Map<string, DiscoveredOptionItem>();
+	const thinkingLevelsByModel: Record<string, string[]> = {};
 	let defaultModel: string | undefined;
 	let replaceBuiltInOptions = false;
 	const visitedPaths = new Set<string>();
@@ -400,6 +546,7 @@ async function readAllModelConfigsFromCandidates(
 		if (read.replaceBuiltInOptions) {
 			replaceBuiltInOptions = true;
 		}
+		mergeThinkingLevelsMap(thinkingLevelsByModel, read.thinkingLevelsByModel, false);
 		for (const item of read.models) {
 			const existing = byId.get(item.id);
 			if (!existing) {
@@ -420,6 +567,7 @@ async function readAllModelConfigsFromCandidates(
 		defaultModel,
 		...(replaceBuiltInOptions ? { replaceBuiltInOptions: true } : {}),
 		models,
+		...(Object.keys(thinkingLevelsByModel).length > 0 ? { thinkingLevelsByModel } : {}),
 	};
 }
 
@@ -457,16 +605,36 @@ function modelItemsFromUnknown(value: unknown): DiscoveredOptionItem[] {
 	return items;
 }
 
-function providerModelItems(providerValue: unknown): DiscoveredOptionItem[] {
+function providerModelItemsWithThinking(providerValue: unknown): { models: DiscoveredOptionItem[]; thinkingLevelsByModel: Record<string, string[]> } {
 	const provider = asRecord(providerValue);
 	if (!provider) {
-		return [];
+		return { models: [], thinkingLevelsByModel: {} };
 	}
 	const items: DiscoveredOptionItem[] = [];
+	const thinkingLevelsByModel: Record<string, string[]> = {};
 	const seen = new Set<string>();
 	const addProviderModel = (providerId: string, modelId: string, modelRecord?: Record<string, unknown>): void => {
 		const fullId = modelId.startsWith(`${providerId}/`) ? modelId : `${providerId}/${modelId}`;
-		if (!modelId || seen.has(fullId)) {
+		if (!modelId) {
+			return;
+		}
+		if (modelRecord) {
+			if (modelRecord.reasoning === false) {
+				thinkingLevelsByModel[fullId] = [];
+			} else {
+				const variantsRec = asRecord(modelRecord.variants);
+				if (variantsRec) {
+					const keys = Object.keys(variantsRec).map(k => k.trim().toLowerCase()).filter(Boolean);
+					thinkingLevelsByModel[fullId] = sortThinkingLevels(keys);
+				} else {
+					const explicit = extractThinkingLevelsFromArray(modelRecord.supportedReasoningEfforts ?? modelRecord.supported_reasoning_levels ?? modelRecord.thinkingLevels);
+					if (explicit !== undefined) {
+						thinkingLevelsByModel[fullId] = explicit;
+					}
+				}
+			}
+		}
+		if (seen.has(fullId)) {
 			return;
 		}
 		seen.add(fullId);
@@ -503,7 +671,7 @@ function providerModelItems(providerValue: unknown): DiscoveredOptionItem[] {
 			addProviderModel(providerId, modelId, asRecord(modelEntry));
 		}
 	}
-	return items;
+	return { models: items, thinkingLevelsByModel };
 }
 
 const CLAUDE_BUILTIN_MODEL_ID_RE = /^(?:sonnet|opus|haiku|claude-(?:sonnet|opus|haiku)-[0-9.-]+(?:\[\d+[mk]\])?)$/i;
@@ -518,12 +686,29 @@ export function readClaudeSettings(text: string): ModelConfigRead {
 		return { models: [] };
 	}
 	const models: DiscoveredOptionItem[] = [];
+	const thinkingLevelsByModel: Record<string, string[]> = {};
 	const byId = new Map<string, DiscoveredOptionItem>();
-	const addModel = (idRaw: unknown, nameRaw?: unknown, descriptionRaw?: unknown): void => {
+	const recordModelThinking = (id: string, rec: Record<string, unknown> | undefined): void => {
+		if (!rec) {
+			return;
+		}
+		if (rec.reasoning === false || rec.thinking === false || rec.supportsThinking === false) {
+			thinkingLevelsByModel[id] = [];
+			return;
+		}
+		const explicit = extractThinkingLevelsFromArray(
+			rec.supportedEfforts ?? rec.effortLevels ?? rec.supportedThinkingLevels ?? rec.supported_reasoning_levels,
+		);
+		if (explicit !== undefined) {
+			thinkingLevelsByModel[id] = explicit;
+		}
+	};
+	const addModel = (idRaw: unknown, nameRaw?: unknown, descriptionRaw?: unknown, metaRec?: Record<string, unknown>): void => {
 		const id = stringValue(idRaw);
 		if (!id) {
 			return;
 		}
+		recordModelThinking(id, metaRec);
 		const label = stringValue(nameRaw);
 		const desc = stringValue(descriptionRaw);
 		const formattedDesc = label && label !== id ? (desc ? `${id} · ${desc}` : id) : desc;
@@ -558,7 +743,7 @@ export function readClaudeSettings(text: string): ModelConfigRead {
 	} else {
 		const modelRecord = asRecord(model);
 		if (modelRecord) {
-			addModel(modelRecord.id ?? modelRecord.model ?? modelRecord.value, modelRecord.name ?? modelRecord.label, modelRecord.description);
+			addModel(modelRecord.id ?? modelRecord.model ?? modelRecord.value, modelRecord.name ?? modelRecord.label, modelRecord.description, modelRecord);
 		}
 	}
 
@@ -575,12 +760,20 @@ export function readClaudeSettings(text: string): ModelConfigRead {
 		if (!optionRecord) {
 			continue;
 		}
-		addModel(optionRecord.model ?? optionRecord.value ?? optionRecord.id, optionRecord.label ?? optionRecord.name, optionRecord.description);
+		addModel(optionRecord.model ?? optionRecord.value ?? optionRecord.id, optionRecord.label ?? optionRecord.name, optionRecord.description, optionRecord);
 	}
 
 	// 3. `modelSettings` keys/entries (merged even when `replaceBuiltInOptions === true`)
-	for (const item of modelItemsFromUnknown(parsed.modelSettings)) {
-		addModel(item.id, item.name, item.description);
+	const modelSettingsRec = asRecord(parsed.modelSettings);
+	if (modelSettingsRec) {
+		for (const [key, val] of Object.entries(modelSettingsRec)) {
+			const valRec = asRecord(val);
+			addModel(key, stringValue(valRec?.name ?? valRec?.label) ?? key, valRec?.description, valRec);
+		}
+	} else {
+		for (const item of modelItemsFromUnknown(parsed.modelSettings)) {
+			addModel(item.id, item.name, item.description);
+		}
 	}
 
 	// 4. `env` model variables (merged even when `replaceBuiltInOptions === true`)
@@ -603,16 +796,22 @@ export function readClaudeSettings(text: string): ModelConfigRead {
 		?? stringValue(modelRecord?.id ?? modelRecord?.model ?? modelRecord?.value)
 		?? stringValue(envRecord?.ANTHROPIC_MODEL)
 		?? models[0]?.id;
-	return { defaultModel: resolvedDefault, replaceBuiltInOptions, models };
+	return {
+		defaultModel: resolvedDefault,
+		replaceBuiltInOptions,
+		models,
+		...(Object.keys(thinkingLevelsByModel).length > 0 ? { thinkingLevelsByModel } : {}),
+	};
 }
 
-function readCodexModelsCache(text: string): ModelConfigRead {
+export function readCodexModelsCache(text: string): ModelConfigRead {
 	const parsed = asRecord(parseJsonLoose(text));
 	if (!parsed) {
 		return { models: [] };
 	}
 	const list = Array.isArray(parsed.models) ? parsed.models : Array.isArray(parsed.data) ? parsed.data : [];
 	const models: DiscoveredOptionItem[] = [];
+	const thinkingLevelsByModel: Record<string, string[]> = {};
 	const seen = new Set<string>();
 	for (const entry of list) {
 		const rec = asRecord(entry);
@@ -632,8 +831,15 @@ function readCodexModelsCache(text: string): ModelConfigRead {
 			name: display,
 			description: display !== id ? (desc ? `${id} · ${desc}` : id) : desc,
 		});
+		const levels = extractThinkingLevelsFromArray(rec?.supported_reasoning_levels ?? rec?.supportedReasoningEfforts);
+		if (levels !== undefined) {
+			thinkingLevelsByModel[id] = levels;
+		}
 	}
-	return { models };
+	return {
+		models,
+		...(Object.keys(thinkingLevelsByModel).length > 0 ? { thinkingLevelsByModel } : {}),
+	};
 }
 
 function readTomlModel(text: string): string | undefined {
@@ -652,13 +858,17 @@ function readKiloConfig(text: string): ModelConfigRead {
 		return { defaultModel, models: defaultModel ? [{ id: defaultModel, name: defaultModel }] : [] };
 	}
 	const defaultModel = stringValue(parsed.model);
-	const providerModels = providerModelItems(parsed.provider);
+	const { models: providerModels, thinkingLevelsByModel } = providerModelItemsWithThinking(parsed.provider);
 	const models: DiscoveredOptionItem[] = [];
 	if (defaultModel && !providerModels.some(m => m.id === defaultModel)) {
 		models.push({ id: defaultModel, name: defaultModel });
 	}
 	models.push(...providerModels);
-	return { defaultModel, models };
+	return {
+		defaultModel,
+		models,
+		...(Object.keys(thinkingLevelsByModel).length > 0 ? { thinkingLevelsByModel } : {}),
+	};
 }
 
 function readOpenCodeConfig(text: string): ModelConfigRead {
@@ -670,7 +880,7 @@ function readOpenCodeConfig(text: string): ModelConfigRead {
 	}
 	const defaultModel = stringValue(parsed.model);
 	const smallModel = stringValue(parsed.small_model);
-	const providerModels = providerModelItems(parsed.provider);
+	const { models: providerModels, thinkingLevelsByModel } = providerModelItemsWithThinking(parsed.provider);
 	const models: DiscoveredOptionItem[] = [];
 	if (defaultModel && !providerModels.some(m => m.id === defaultModel)) {
 		models.push({ id: defaultModel, name: defaultModel });
@@ -685,7 +895,11 @@ function readOpenCodeConfig(text: string): ModelConfigRead {
 			models.push(item);
 		}
 	}
-	return { defaultModel, models };
+	return {
+		defaultModel,
+		models,
+		...(Object.keys(thinkingLevelsByModel).length > 0 ? { thinkingLevelsByModel } : {}),
+	};
 }
 
 export function readPiSettings(text: string): ModelConfigRead {
@@ -731,12 +945,53 @@ function readDshJson(text: string): ModelConfigRead {
 	return { defaultModel, models };
 }
 
+const PI_VALID_THINKING_LEVELS = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh']);
+
+function extractPiModelThinkingLevels(mRec: Record<string, unknown> | undefined): string[] | undefined {
+	if (!mRec) {
+		return undefined;
+	}
+	if (mRec.reasoning === false) {
+		return [];
+	}
+	const levelMap = asRecord(mRec.thinkingLevelMap);
+	if (levelMap) {
+		const supported: string[] = [];
+		const explicitNullXhigh = levelMap.xhigh === null;
+		for (const [rawKey, rawVal] of Object.entries(levelMap)) {
+			if (rawVal === null || rawVal === undefined || rawVal === false) {
+				continue;
+			}
+			if (typeof rawVal === 'string' && !rawVal.trim()) {
+				continue;
+			}
+			const key = rawKey.trim().toLowerCase();
+			if (PI_VALID_THINKING_LEVELS.has(key)) {
+				supported.push(key);
+			} else if ((key === 'max' || key === 'extra-high') && !explicitNullXhigh) {
+				supported.push('xhigh');
+			} else if (key === 'none') {
+				supported.push('off');
+			}
+		}
+		return sortThinkingLevels(supported);
+	}
+	const explicit = extractThinkingLevelsFromArray(mRec.supportedThinkingLevels ?? mRec.thinkingLevels);
+	if (explicit !== undefined) {
+		const normalized = explicit.map(lvl => lvl === 'max' || lvl === 'extra-high' ? 'xhigh' : lvl === 'none' ? 'off' : lvl)
+			.filter(lvl => PI_VALID_THINKING_LEVELS.has(lvl));
+		return sortThinkingLevels(normalized);
+	}
+	return undefined;
+}
+
 export function readPiModelsJson(text: string): ModelConfigRead {
 	const parsed = asRecord(parseJsonLoose(text));
 	if (!parsed) {
 		return { models: [] };
 	}
 	const models: DiscoveredOptionItem[] = [];
+	const thinkingLevelsByModel: Record<string, string[]> = {};
 	const seen = new Set<string>();
 	const appendProviderModels = (providerId: string, provModels: readonly unknown[]) => {
 		for (const m of provModels) {
@@ -755,6 +1010,10 @@ export function readPiModelsJson(text: string): ModelConfigRead {
 			}
 			const effProvider = stringValue(mRec?.provider) ?? providerId;
 			const fullId = rawId.includes('/') ? rawId : `${effProvider}/${rawId}`;
+			const extractedLevels = extractPiModelThinkingLevels(mRec);
+			if (extractedLevels !== undefined) {
+				thinkingLevelsByModel[fullId] = extractedLevels;
+			}
 			if (seen.has(fullId)) {
 				continue;
 			}
@@ -777,11 +1036,27 @@ export function readPiModelsJson(text: string): ModelConfigRead {
 				: (Array.isArray(provRec?.models) ? provRec.models : []);
 			appendProviderModels(providerId, provModels);
 		}
-		return { models };
+		return {
+			models,
+			...(Object.keys(thinkingLevelsByModel).length > 0 ? { thinkingLevelsByModel } : {}),
+		};
 	}
 
 	if (parsed.models !== undefined) {
-		return { models: modelItemsFromUnknown(parsed.models) };
+		if (Array.isArray(parsed.models)) {
+			for (const entry of parsed.models) {
+				const mRec = asRecord(entry);
+				const id = stringValue(mRec?.id ?? mRec?.model);
+				const levels = extractPiModelThinkingLevels(mRec);
+				if (id && levels !== undefined) {
+					thinkingLevelsByModel[id] = levels;
+				}
+			}
+		}
+		return {
+			models: modelItemsFromUnknown(parsed.models),
+			...(Object.keys(thinkingLevelsByModel).length > 0 ? { thinkingLevelsByModel } : {}),
+		};
 	}
 
 	// Support `~/.pi/agent/models-store.json` where top-level keys are provider IDs (`deepseek`, `anthropic`, etc.)
@@ -797,7 +1072,10 @@ export function readPiModelsJson(text: string): ModelConfigRead {
 			appendProviderModels(providerId, provModels);
 		}
 	}
-	return { models };
+	return {
+		models,
+		...(Object.keys(thinkingLevelsByModel).length > 0 ? { thinkingLevelsByModel } : {}),
+	};
 }
 
 function readDshYaml(text: string): ModelConfigRead {
@@ -824,6 +1102,7 @@ function readClineModelsFile(text: string): ModelConfigRead {
 		return { models: [] };
 	}
 	const models: DiscoveredOptionItem[] = [];
+	const thinkingLevelsByModel: Record<string, string[]> = {};
 	const seen = new Set<string>();
 	let defaultModel: string | undefined;
 	for (const [providerId, providerEntry] of Object.entries(providers)) {
@@ -837,7 +1116,20 @@ function readClineModelsFile(text: string): ModelConfigRead {
 		for (const [modelKey, modelVal] of Object.entries(modelsMap)) {
 			const mRec = asRecord(modelVal);
 			const id = stringValue(mRec?.id) ?? modelKey;
-			if (!id || seen.has(id)) {
+			if (!id) {
+				continue;
+			}
+			if (mRec) {
+				if (mRec.reasoning === false || mRec.supportsReasoningEffort === false || mRec.supportsThinking === false) {
+					thinkingLevelsByModel[id] = [];
+				} else {
+					const explicit = extractThinkingLevelsFromArray(mRec.supportedReasoningEfforts ?? mRec.reasoningEfforts ?? mRec.thinkingLevels);
+					if (explicit !== undefined) {
+						thinkingLevelsByModel[id] = explicit;
+					}
+				}
+			}
+			if (seen.has(id)) {
 				continue;
 			}
 			seen.add(id);
@@ -845,7 +1137,11 @@ function readClineModelsFile(text: string): ModelConfigRead {
 			models.push({ id, name, description: `${providerId} · ${id}` });
 		}
 	}
-	return { defaultModel, models };
+	return {
+		defaultModel,
+		models,
+		...(Object.keys(thinkingLevelsByModel).length > 0 ? { thinkingLevelsByModel } : {}),
+	};
 }
 
 function readClineProvidersFile(text: string): ModelConfigRead {
@@ -960,18 +1256,25 @@ function runtimeModelItems(runtimeModels: Array<{ id: string; name: string; desc
 	return runtimeModels.map(model => ({ id: model.id, name: model.name || model.id, description: model.description }));
 }
 
+export interface DiscoveredModelCatalog {
+	readonly models: DiscoveredOptionItem[];
+	readonly defaultModel?: string;
+	readonly thinkingLevelsByModel: Record<string, string[]>;
+}
+
 /**
- * Discovers the models an engine can run, including the engine's resolved default model.
- * Only model identifiers are read from configuration files; credentials are never touched.
+ * Discovers the models an engine can run, its resolved default model, and per-model supported thinking levels.
+ * Only model identifiers and reasoning capabilities are read from configuration files; credentials are never touched.
  */
-export async function discoverEngineModels(
+export async function discoverEngineModelCatalog(
 	engineId: EngineId,
 	cwd: string,
 	runtimeModels: Array<{ id: string; name: string; description?: string }> = [],
 	runtimeDefaultModel?: string,
 	customModels: readonly string[] = [],
 	remoteTarget?: CloudHostTarget,
-): Promise<DiscoveredOptionItem[]> {
+	runtimeThinkingLevelsByModel?: Readonly<Record<string, readonly string[]>>,
+): Promise<DiscoveredModelCatalog> {
 	const home = remoteTarget ? remoteTarget.remoteHome : os.homedir();
 	const join = remoteTarget
 		? (...parts: string[]) => joinRemoteCapabilityPath(remoteTarget.os, ...parts)
@@ -985,6 +1288,8 @@ export async function discoverEngineModels(
 		: [...new Set([process.env.PI_CODING_AGENT_DIR?.trim(), home ? join(home, '.pi', 'agent') : undefined].filter((d): d is string => Boolean(d)))];
 	const items: DiscoveredOptionItem[] = [];
 	const seen = new Set<string>();
+	const thinkingLevelsByModel: Record<string, string[]> = {};
+	mergeThinkingLevelsMap(thinkingLevelsByModel, runtimeThinkingLevelsByModel, true);
 	let resolvedDefault: string | undefined;
 	let suppressUnconfiguredClaudeBuiltIns = false;
 
@@ -1054,7 +1359,10 @@ export async function discoverEngineModels(
 		readText = async filePath => batch.get(filePath);
 	}
 
-	const appendRead = (read: ModelConfigRead): void => appendOptionItems(items, seen, read.models);
+	const appendRead = (read: ModelConfigRead): void => {
+		appendOptionItems(items, seen, read.models);
+		mergeThinkingLevelsMap(thinkingLevelsByModel, read.thinkingLevelsByModel, false);
+	};
 
 	switch (engineId) {
 		case 'aexus-claude': {
@@ -1185,7 +1493,7 @@ export async function discoverEngineModels(
 				readAntigravitySettings,
 				readText,
 			);
-			resolvedDefault = config.defaultModel ?? runtimeDefaultModel;
+			resolvedDefault = config.defaultModel ? foldAntigravityModelVariant(config.defaultModel).id : (runtimeDefaultModel ? foldAntigravityModelVariant(runtimeDefaultModel).id : undefined);
 			appendOptionItems(items, seen, runtimeModelItems(runtimeModels));
 			appendRead(config);
 			if (runtimeModels.length === 0) {
@@ -1276,7 +1584,26 @@ export async function discoverEngineModels(
 	const defaultDescription = resolvedDefault
 		? `Use engine default model from config (resolved: ${resolvedDefault})`
 		: 'Use engine default model from config';
-	return [{ id: 'default', name: defaultName, description: defaultDescription, default: true }, ...items];
+	return {
+		defaultModel: resolvedDefault,
+		thinkingLevelsByModel,
+		models: [{ id: 'default', name: defaultName, description: defaultDescription, default: true }, ...items],
+	};
+}
+
+/**
+ * Discovers the models an engine can run, including the engine's resolved default model.
+ * Only model identifiers are read from configuration files; credentials are never touched.
+ */
+export async function discoverEngineModels(
+	engineId: EngineId,
+	cwd: string,
+	runtimeModels: Array<{ id: string; name: string; description?: string }> = [],
+	runtimeDefaultModel?: string,
+	customModels: readonly string[] = [],
+	remoteTarget?: CloudHostTarget,
+): Promise<DiscoveredOptionItem[]> {
+	return (await discoverEngineModelCatalog(engineId, cwd, runtimeModels, runtimeDefaultModel, customModels, remoteTarget)).models;
 }
 
 export const THINKING_LEVELS: Readonly<Record<EngineId, readonly string[]>> = {
@@ -1289,6 +1616,378 @@ export const THINKING_LEVELS: Readonly<Record<EngineId, readonly string[]>> = {
 	'aexus-dsh': ['default', 'off', 'low', 'high', 'max'],
 	'aexus-cline': ['default', 'none', 'low', 'medium', 'high', 'xhigh'],
 };
+
+function normalizeCapabilityEngineId(engineId: string | undefined): EngineId {
+	const raw = (engineId ?? '').trim().toLowerCase();
+	switch (raw) {
+		case 'claude':
+		case 'claude-code':
+		case 'aexus-claude':
+			return 'aexus-claude';
+		case 'codex':
+		case 'aexus-codex':
+			return 'aexus-codex';
+		case 'kilo':
+		case 'kilocode':
+		case 'kilo-code':
+		case 'aexus-kilo':
+			return 'aexus-kilo';
+		case 'opencode':
+		case 'aexus-opencode':
+			return 'aexus-opencode';
+		case 'dsh':
+		case 'deepseek':
+		case 'deepseek-harness':
+		case 'aexus-dsh':
+			return 'aexus-dsh';
+		case 'agy':
+		case 'antigravity':
+		case 'google-antigravity':
+		case 'aexus-antigravity':
+			return 'aexus-antigravity';
+		case 'cline':
+		case 'aexus-cline':
+			return 'aexus-cline';
+		case 'pi':
+		case 'aexus-pi':
+			return 'aexus-pi';
+		default:
+			return 'aexus-claude';
+	}
+}
+
+function unwrapDshWireModel(rawModelId: string): { bare: string; providerQualified?: string } {
+	const trimmed = rawModelId.trim();
+	if (trimmed.startsWith('[')) {
+		try {
+			const tuple = JSON.parse(trimmed) as unknown;
+			if (Array.isArray(tuple) && typeof tuple[1] === 'string' && tuple[1].trim()) {
+				const bare = tuple[1].trim();
+				const provider = typeof tuple[0] === 'string' && tuple[0].trim() ? tuple[0].trim() : undefined;
+				return { bare, providerQualified: provider ? `${provider}/${bare}` : undefined };
+			}
+		} catch { /* fall through */ }
+	}
+	const slashIdx = trimmed.indexOf('/');
+	if (slashIdx > 0 && slashIdx < trimmed.length - 1) {
+		return { bare: trimmed.slice(slashIdx + 1).trim(), providerQualified: trimmed };
+	}
+	return { bare: trimmed };
+}
+
+function stripModelContextSuffix(modelId: string): string {
+	return modelId.replace(/\[\d+[mk]\]$/i, '').trim();
+}
+
+function extractBareModelName(engineId: EngineId, rawModelId: string): string {
+	const trimmed = rawModelId.trim();
+	if (engineId === 'aexus-dsh') {
+		return unwrapDshWireModel(trimmed).bare;
+	}
+	let candidate = trimmed;
+	const slashIdx = candidate.lastIndexOf('/');
+	if (slashIdx >= 0 && slashIdx < candidate.length - 1) {
+		candidate = candidate.slice(slashIdx + 1).trim();
+	}
+	const doubleDashIdx = candidate.indexOf('--');
+	if (doubleDashIdx > 0 && doubleDashIdx + 2 < candidate.length) {
+		candidate = candidate.slice(doubleDashIdx + 2).trim();
+	}
+	if (engineId === 'aexus-antigravity') {
+		candidate = foldAntigravityModelVariant(candidate).id;
+	}
+	return stripModelContextSuffix(candidate);
+}
+
+function lookupProbedThinkingLevels(
+	engineId: EngineId,
+	modelId: string,
+	thinkingLevelsByModel: Readonly<Record<string, readonly string[]>> | undefined,
+): readonly string[] | undefined {
+	if (!thinkingLevelsByModel) {
+		return undefined;
+	}
+	const trimmed = modelId.trim();
+	if (!trimmed) {
+		return undefined;
+	}
+	const candidates: string[] = [trimmed];
+	const pushCandidate = (cand: string | undefined) => {
+		const t = cand?.trim();
+		if (t && !candidates.includes(t)) {
+			candidates.push(t);
+		}
+	};
+	if (engineId === 'aexus-antigravity') {
+		pushCandidate(foldAntigravityModelVariant(trimmed).id);
+	}
+	if (engineId === 'aexus-dsh') {
+		const unwrapped = unwrapDshWireModel(trimmed);
+		pushCandidate(unwrapped.providerQualified);
+		pushCandidate(unwrapped.bare);
+	}
+	const withoutContext = stripModelContextSuffix(trimmed);
+	pushCandidate(withoutContext);
+	const bare = extractBareModelName(engineId, trimmed);
+	pushCandidate(bare);
+
+	for (const cand of candidates) {
+		if (Object.hasOwn(thinkingLevelsByModel, cand)) {
+			return sortThinkingLevels(thinkingLevelsByModel[cand]);
+		}
+	}
+	const entries = Object.entries(thinkingLevelsByModel);
+	for (const cand of candidates) {
+		const lowerCand = cand.toLowerCase();
+		for (const [key, levels] of entries) {
+			if (key.trim().toLowerCase() === lowerCand) {
+				return sortThinkingLevels(levels);
+			}
+		}
+	}
+	return undefined;
+}
+
+function inferFallbackThinkingLevelsForModel(engineId: EngineId, modelId: string): readonly string[] {
+	const bare = extractBareModelName(engineId, modelId).toLowerCase();
+	if (!bare) {
+		return THINKING_LEVELS[engineId].filter(l => l !== 'default');
+	}
+
+	switch (engineId) {
+		case 'aexus-antigravity': {
+			if (/^gemini-pro-orchestrator(?:$|-)/.test(bare)) {
+				return [];
+			}
+			if (/^gpt-oss-120b(?:$|-)/.test(bare)) {
+				return ['medium'];
+			}
+			if (/^gemini-4-(?:neon|hydrogen)(?:$|-)/.test(bare)) {
+				return ['low', 'medium', 'high', 'xhigh'];
+			}
+			if (/^gemini-4-(?:carbon|argon)(?:$|-)/.test(bare) || /^gemini-3\.8-flash(?:$|-)/.test(bare)) {
+				return ['low', 'medium', 'high'];
+			}
+			if (/^claude-3(?:[.-]5)?-/.test(bare) || /^gemini-(?:1\.5|2\.0-flash(?!-thinking))/.test(bare)) {
+				return [];
+			}
+			if (/^claude-(?:opus|sonnet|haiku)-/.test(bare) || /^gemini-(?:2\.5|3(?:\.\d+)?|4)/.test(bare)) {
+				return ['low', 'medium', 'high'];
+			}
+			return ['low', 'medium', 'high'];
+		}
+		case 'aexus-codex': {
+			if (/^(?:gpt-4o|gpt-4\.1|gpt-4-turbo|gpt-4$|gpt-3\.5)/.test(bare)) {
+				return [];
+			}
+			if (/^(?:gpt-5\.6-terra|gpt-6(?:\.\d+)?-terra)(?:$|-)/.test(bare)) {
+				return ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+			}
+			if (/^(?:gpt-6(?:$|[.-])|gpt-5\.6(?:$|[.-])|gpt-reserve$|codex-auto-review$)/.test(bare)) {
+				return ['low', 'medium', 'high', 'xhigh', 'max'];
+			}
+			if (/^gpt-5\.1-codex-mini(?:$|-)/.test(bare)) {
+				return ['medium', 'high'];
+			}
+			if (/^(?:gpt-5\.4|gpt-5\.3-codex|gpt-5\.2-codex|gpt-5\.2|gpt-5\.1-codex-max)(?:$|-)/.test(bare)) {
+				return ['low', 'medium', 'high', 'xhigh'];
+			}
+			if (/^(?:gpt-5(?:-mini|-nano)?$|gpt-5\.1(?:-codex)?$|gpt-5-codex$)/.test(bare)) {
+				return ['minimal', 'low', 'medium', 'high'];
+			}
+			if (/^(?:o1|o3|o4-mini|codex-mini)(?:$|-)/.test(bare)) {
+				return ['low', 'medium', 'high'];
+			}
+			return ['low', 'medium', 'high'];
+		}
+		case 'aexus-claude': {
+			if (/^(?:claude-3(?:[.-]5)?-|deepseek-chat$|deepseek-v3(?:\.0)?$|gpt-4o|gpt-4\.1|gpt-3\.5)/.test(bare)) {
+				return [];
+			}
+			if (/^(?:haiku$|claude-haiku-)/.test(bare)) {
+				return ['low', 'medium', 'high'];
+			}
+			if (/^(?:opus$|claude-opus-(?:4-[6-9]|4\.[6-9]|5))/.test(bare)) {
+				return ['low', 'medium', 'high', 'max'];
+			}
+			if (/^(?:sonnet$|claude-sonnet-|claude-opus-4(?:[.-][0-5])?$)/.test(bare)) {
+				return ['low', 'medium', 'high'];
+			}
+			if (/^deepseek-(?:reasoner|r1)(?:$|-)/.test(bare)) {
+				return ['low', 'medium', 'high'];
+			}
+			if (/^deepseek-(?:flash|v4|v3\.[12])/.test(bare)) {
+				return ['low', 'medium', 'high', 'max'];
+			}
+			if (/^(?:gpt-6|gpt-5\.[2-9])/.test(bare)) {
+				return ['low', 'medium', 'high', 'xhigh'];
+			}
+			if (/^(?:gpt-5|o3|o4-mini)/.test(bare)) {
+				return ['low', 'medium', 'high'];
+			}
+			return ['low', 'medium', 'high', 'max'];
+		}
+		case 'aexus-dsh': {
+			if (/^deepseek-chat(?:$|-)/.test(bare)) {
+				return [];
+			}
+			if (/^deepseek-(?:reasoner|r1)(?:$|-)/.test(bare)) {
+				return ['low', 'high', 'max'];
+			}
+			return ['off', 'low', 'high', 'max'];
+		}
+		case 'aexus-pi': {
+			if (/^(?:deepseek-chat$|claude-3(?:[.-]5)?-|gpt-4o|gpt-4\.1|gpt-3\.5|gemini-1\.5|gemini-2\.0-flash(?!-thinking))/.test(bare)) {
+				return [];
+			}
+			if (/^(?:haiku$|claude-haiku-)/.test(bare)) {
+				return ['off', 'minimal', 'low', 'medium', 'high'];
+			}
+			if (/^(?:claude-opus-(?:4-[6-9]|4\.[6-9]|5)|gpt-5\.[2-9]|gpt-6|gemini-4-(?:neon|hydrogen))/.test(bare)) {
+				return ['low', 'medium', 'high', 'xhigh'];
+			}
+			if (/^deepseek-(?:reasoner|r1)(?:$|-)/.test(bare)) {
+				return ['low', 'medium', 'high'];
+			}
+			if (/^deepseek-(?:flash|v4)/.test(bare)) {
+				return ['off', 'low', 'high', 'xhigh'];
+			}
+			if (/^(?:o3|o4-mini|gpt-5\.1-codex-mini|gpt-5(?:-mini|-nano)?$)/.test(bare)) {
+				return ['low', 'medium', 'high'];
+			}
+			if (/^(?:claude-sonnet-|claude-opus-|gemini-2\.5|gemini-3|gemini-4-(?:carbon|argon))/.test(bare)) {
+				return ['off', 'minimal', 'low', 'medium', 'high'];
+			}
+			return ['off', 'minimal', 'low', 'medium', 'high'];
+		}
+		case 'aexus-kilo': {
+			if (/^(?:deepseek-chat$|claude-3(?:[.-]5)?-|gpt-4o|gpt-4\.1|gpt-3\.5|gemini-1\.5|gemini-2\.0-flash(?!-thinking))/.test(bare)) {
+				return [];
+			}
+			if (/^deepseek-(?:reasoner|r1)(?:$|-)/.test(bare)) {
+				return ['low', 'high', 'max'];
+			}
+			if (/^(?:haiku$|claude-haiku-)/.test(bare)) {
+				return ['none', 'low', 'high'];
+			}
+			if (/^(?:o3|o4-mini|gpt-5-mini|gpt-5-nano)/.test(bare)) {
+				return ['low', 'high'];
+			}
+			return ['none', 'low', 'high', 'max'];
+		}
+		case 'aexus-opencode': {
+			if (/^(?:deepseek-chat$|claude-3(?:[.-]5)?-|gpt-4o|gpt-4\.1|gpt-3\.5|gemini-1\.5|gemini-2\.0-flash(?!-thinking))/.test(bare)) {
+				return [];
+			}
+			if (/^(?:haiku$|claude-haiku-|o3|o4-mini|gpt-5-mini|gpt-5-nano|deepseek-reasoner|deepseek-r1|gemini-2\.5|gemini-3|gemini-4-(?:carbon|argon))/.test(bare)) {
+				return ['low', 'medium', 'high'];
+			}
+			return ['low', 'medium', 'high', 'extra-high'];
+		}
+		case 'aexus-cline': {
+			if (/^(?:deepseek-chat$|claude-3(?:[.-]5)?-|gpt-4o|gpt-4\.1|gpt-3\.5|gemini-1\.5|gemini-2\.0-flash(?!-thinking))/.test(bare)) {
+				return [];
+			}
+			if (/^deepseek-(?:reasoner|r1)(?:$|-)/.test(bare)) {
+				return ['low', 'medium', 'high'];
+			}
+			if (/^(?:haiku$|claude-haiku-)/.test(bare)) {
+				return ['none', 'low', 'medium', 'high'];
+			}
+			if (/^(?:o3|o4-mini|gpt-5-mini|gpt-5-nano|gemini-2\.5|gemini-3|gemini-4-(?:carbon|argon))/.test(bare)) {
+				return ['low', 'medium', 'high'];
+			}
+			return ['none', 'low', 'medium', 'high', 'xhigh'];
+		}
+	}
+}
+
+/**
+ * Resolves the exact concrete thinking levels supported by `(engineId, modelId)` (excluding `'default'`).
+ * Returns `[]` when the model uses a fixed/non-configurable reasoning profile (e.g. `gemini-pro-orchestrator`, `deepseek-chat`).
+ */
+export function resolveSupportedThinkingLevelsForModel(
+	engineId: EngineId | string | undefined,
+	modelId: string | undefined,
+	thinkingLevelsByModel?: Readonly<Record<string, readonly string[]>>,
+): readonly string[] {
+	const normEngine = normalizeCapabilityEngineId(engineId);
+	const trimmedModel = modelId?.trim();
+	if (!trimmedModel || trimmedModel.toLowerCase() === 'default') {
+		return THINKING_LEVELS[normEngine].filter(level => level !== 'default');
+	}
+	const probed = lookupProbedThinkingLevels(normEngine, trimmedModel, thinkingLevelsByModel);
+	if (probed !== undefined) {
+		return probed;
+	}
+	return inferFallbackThinkingLevelsForModel(normEngine, trimmedModel);
+}
+
+/**
+ * Clamps a requested thinking level against a model's concrete supported thinking levels.
+ * - Returns `undefined` when `requestedThinking` is empty/`'default'` or when `supportedLevels` is empty.
+ * - Prefers exact match, then equivalence aliases (`off` <-> `none`, `xhigh` <-> `extra-high`),
+ *   then steps down to the highest supported positive tier below the requested rank before stepping up.
+ */
+export function clampThinkingLevelForModel(
+	requestedThinking: string | undefined,
+	supportedLevels: readonly string[],
+): string | undefined {
+	const raw = requestedThinking?.trim().toLowerCase();
+	if (!raw || raw === 'default') {
+		return undefined;
+	}
+	const supported = sortThinkingLevels(supportedLevels);
+	if (supported.length === 0) {
+		return undefined;
+	}
+	if (supported.includes(raw)) {
+		return raw;
+	}
+	if (raw === 'none' && supported.includes('off')) {
+		return 'off';
+	}
+	if (raw === 'off' && supported.includes('none')) {
+		return 'none';
+	}
+	if (raw === 'xhigh' && supported.includes('extra-high')) {
+		return 'extra-high';
+	}
+	if (raw === 'extra-high' && supported.includes('xhigh')) {
+		return 'xhigh';
+	}
+
+	const reqRank = THINKING_TIER_RANK[raw];
+	if (reqRank === undefined) {
+		return supported.includes('medium') ? 'medium' : supported[0];
+	}
+
+	const ranked = supported
+		.map(level => ({ level, rank: THINKING_TIER_RANK[level] ?? 3 }))
+		.sort((a, b) => a.rank - b.rank);
+
+	if (reqRank === 0) {
+		return ranked[0].level;
+	}
+
+	// Step down to the highest supported positive reasoning tier below reqRank (never accidentally turning reasoning off)
+	let bestLower: { level: string; rank: number } | undefined;
+	for (const candidate of ranked) {
+		if (candidate.rank >= 1 && candidate.rank < reqRank) {
+			bestLower = candidate;
+		}
+	}
+	if (bestLower) {
+		return bestLower.level;
+	}
+
+	// If no lower positive tier exists (e.g. requesting `low` on `['medium']` or `minimal` on `['off','low','high']`), step up to the lowest supported positive tier
+	const lowestHigher = ranked.find(candidate => candidate.rank > reqRank);
+	if (lowestHigher) {
+		return lowestHigher.level;
+	}
+	return ranked[0].level;
+}
 
 const CLAUDE_PERMISSION_ITEMS: readonly DiscoveredOptionItem[] = [
 	{ id: 'bypassPermissions', name: 'Bypass All', description: 'Skip all permission prompts', slashCommand: 'bypass' },
@@ -1469,21 +2168,58 @@ function buildEngineSpecificGroups(engineId: EngineId, state: SessionConfigState
 }
 
 /**
- * Builds the configuration groups shown for a session.
+ * Builds the configuration groups shown for a session, filtering Thinking Effort strictly by the active model.
  */
 export async function buildOptionGroupsForSession(
 	effectiveEngineId: EngineId,
 	state: SessionConfigState,
 	cwd: string,
-	runtimeExtras?: { defaultModel?: string; models?: Array<{ id: string; name: string; description?: string }>; modes?: Array<{ id: string; name: string; description?: string }>; customModels?: readonly string[]; remoteTarget?: CloudHostTarget },
+	runtimeExtras?: {
+		defaultModel?: string;
+		models?: Array<{ id: string; name: string; description?: string }>;
+		thinkingLevelsByModel?: Readonly<Record<string, readonly string[]>>;
+		modes?: Array<{ id: string; name: string; description?: string }>;
+		customModels?: readonly string[];
+		remoteTarget?: CloudHostTarget;
+	},
 ): Promise<DiscoveredOptionGroup[]> {
 	const groups: DiscoveredOptionGroup[] = [];
 
-	const modelItems = await discoverEngineModels(effectiveEngineId, cwd, runtimeExtras?.models ?? [], runtimeExtras?.defaultModel, runtimeExtras?.customModels ?? [], runtimeExtras?.remoteTarget);
-	groups.push(optionGroup('model', 'Model', modelItems, selectedOr(state.model, 'default'), 'Model used for this session', 1));
+	const catalog = await discoverEngineModelCatalog(
+		effectiveEngineId,
+		cwd,
+		runtimeExtras?.models ?? [],
+		runtimeExtras?.defaultModel,
+		runtimeExtras?.customModels ?? [],
+		runtimeExtras?.remoteTarget,
+		runtimeExtras?.thinkingLevelsByModel,
+	);
+	const selectedModelId = selectedOr(state.model, 'default');
+	groups.push(optionGroup('model', 'Model', catalog.models, selectedModelId, 'Model used for this session', 1));
 
-	const levels = THINKING_LEVELS[effectiveEngineId];
-	groups.push(optionGroup('thinking', 'Thinking', thinkingItems(levels), selectedOr(state.thinking, 'default'), 'Reasoning depth for this session'));
+	const effectiveModelId = selectedModelId !== 'default' ? selectedModelId : catalog.defaultModel;
+	const supportedConcrete = resolveSupportedThinkingLevelsForModel(effectiveEngineId, effectiveModelId, catalog.thinkingLevelsByModel);
+	if (supportedConcrete.length === 0) {
+		groups.push(optionGroup(
+			'thinking',
+			'Thinking',
+			[{ id: 'default', name: 'Default', description: 'This model uses a fixed reasoning profile' }],
+			'default',
+			'Reasoning depth for this session',
+		));
+	} else {
+		const rawThinking = selectedOr(state.thinking, 'default');
+		const clampedThinking = rawThinking === 'default'
+			? 'default'
+			: (clampThinkingLevelForModel(rawThinking, supportedConcrete) ?? 'default');
+		groups.push(optionGroup(
+			'thinking',
+			'Thinking',
+			thinkingItems(['default', ...supportedConcrete]),
+			clampedThinking,
+			'Reasoning depth for this session',
+		));
+	}
 
 	groups.push(...buildEngineSpecificGroups(effectiveEngineId, state, runtimeExtras?.modes));
 	return groups;

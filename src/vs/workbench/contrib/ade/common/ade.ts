@@ -202,6 +202,7 @@ export interface IAdeAgent {
 	readonly projectId: string;
 	readonly parentId?: string;
 	readonly projectUri: URI;
+	readonly worktreePath?: string;
 	readonly label: string;
 	readonly level: number;
 	readonly isTopRole: boolean;
@@ -292,6 +293,8 @@ export interface IAdeEditorService {
 	openProjectPage(projectId: string, options?: IAdeProjectOpenOptions): Promise<void>;
 	closeProjectPageEditors(projectId: string): Promise<void>;
 	openAgent(id: string, options?: { readonly projectId?: string; readonly side?: boolean }): Promise<void>;
+	sendAgentInlinePrompt?(projectId: string, agentId: string, text: string): Promise<{ readonly ok: boolean; readonly error?: string; readonly sessionResource?: URI }>;
+	cancelAgentInlineRequest?(projectId: string, agentId: string): Promise<boolean>;
 	openCloudHosts?(hostIdOrAlias?: string, options?: { readonly side?: boolean }): Promise<void>;
 	rebindUnstartedAgentEditors?(projectId?: string, snapshot?: IAdeProjectSnapshot): Promise<number>;
 	closeAgents(agents: readonly IAdeAgent[]): Promise<void>;

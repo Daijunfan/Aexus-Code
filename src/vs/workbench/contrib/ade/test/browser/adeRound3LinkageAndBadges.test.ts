@@ -246,7 +246,7 @@ suite('ADE Project Canvas Cards, Minimap, Viewport/History Stores & Whiteboard P
 		}));
 
 		assert.strictEqual(ORCH_STAFF_CARD_WIDTH, 344);
-		assert.strictEqual(ORCH_STAFF_CARD_HEIGHT, 188);
+		assert.strictEqual(ORCH_STAFF_CARD_HEIGHT, 276);
 		assert.strictEqual(ORCH_WHITEBOARD_CARD_WIDTH, 276);
 		assert.strictEqual(ORCH_WHITEBOARD_CARD_HEIGHT, 164);
 

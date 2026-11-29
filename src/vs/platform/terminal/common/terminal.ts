@@ -184,6 +184,7 @@ export interface IRawTerminalTabLayoutInfo<T> {
 	isActive: boolean;
 	activePersistentProcessId: number | undefined;
 	terminals: IRawTerminalInstanceLayoutInfo<T>[];
+	gridDimensions?: { readonly rows: number; readonly cols: number };
 }
 
 export type ITerminalTabLayoutInfoById = IRawTerminalTabLayoutInfo<number>;
@@ -213,6 +214,12 @@ export interface IPtyHostAttachTarget {
 	hasChildProcesses: boolean;
 	shellIntegrationNonce: string;
 	tabActions?: ITerminalTabAction[];
+	hostLabel?: string;
+	hostOs?: 'linux' | 'macos' | 'windows';
+	hostDistribution?: string;
+	isRemotePty?: boolean;
+	executable?: string;
+	args?: string[] | string;
 }
 
 export interface IReconnectionProperties {
@@ -621,6 +628,12 @@ export interface IShellLaunchConfig {
 		isFeatureTerminal?: boolean;
 		shellIntegrationNonce: string;
 		tabActions?: ITerminalTabAction[];
+		hostLabel?: string;
+		hostOs?: 'linux' | 'macos' | 'windows';
+		hostDistribution?: string;
+		isRemotePty?: boolean;
+		executable?: string;
+		args?: string[] | string;
 	};
 
 	/**

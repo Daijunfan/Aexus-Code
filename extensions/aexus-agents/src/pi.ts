@@ -20,14 +20,14 @@ import {
 	joinRemotePath,
 	posixQuote,
 	psSingleQuote,
-	readRemoteTextFile,
+	readRemoteFileCached,
 	readRemoteTextFilesBatch,
 	resolveRemoteRealpath,
 	terminateRemotePersistentSession,
 	terminateRemotePersistentSessionsByPrefix,
 } from './cloudTransport';
-import { readPiModelsJson, readPiSettings } from './capabilities';
-import { hasAdeEmployeeIdentity, isSafeAdeCliCommandInput } from './engineAdapterHelpers';
+import { readPiModelsJson, readPiSettings, sortThinkingLevels } from './capabilities';
+import { hasAdeEmployeeIdentity, isSafeAdeCliCommandInput, resolvePiThinkingLevelForModel } from './engineAdapterHelpers';
 import { LineByteAccumulator } from './lineByteAccumulator';
 import { agentIdentityScopeKey, createTurnInterimUsageTracker, EngineAttachment, EngineRuntime, EngineRuntimeCapabilities, EngineSendOptions, EngineTurnTokenUsage, emitThinkingProgress, getConfiguredEngineTurnTimeoutMs, HistoryEntry, identityFromSendOptions, isAutonomousModeEnabled, NativeSession, prepareAgentChildEnv, prepareRemoteAgentChildEnv, raceWithCancellation, REMOTE_REATTACH_BACKOFFS_MS, spawnEngine, stopEngine, stopEngineWithFallback, waitForBackoffOrResume, withTimeout } from './runtime';
 import { createMultiStepTurnUsageAccumulator, normalizeProviderTokenUsage } from './usageTracker';
@@ -101,12 +101,61 @@ function stringValue(value: unknown): string | undefined {
 	return typeof value === 'string' && value.trim() ? value.trim() : undefined;
 }
 
-function modelEntries(value: unknown): PiModelInfo[] {
+function extractPiRpcModelThinkingLevels(record: Record<string, unknown> | undefined): string[] | undefined {
+	if (!record) {
+		return undefined;
+	}
+	if (record.reasoning === false || record.supportsReasoning === false) {
+		return [];
+	}
+	const levelMap = asRecord(record.thinkingLevelMap);
+	if (levelMap) {
+		const supported: string[] = [];
+		const explicitNullXhigh = levelMap.xhigh === null;
+		for (const [key, val] of Object.entries(levelMap)) {
+			if (val === null || val === false || val === '') {
+				continue;
+			}
+			const normKey = key.trim().toLowerCase();
+			if (normKey === 'none' || normKey === 'off') {
+				supported.push('off');
+			} else if (normKey === 'max' || normKey === 'extra-high') {
+				if (!explicitNullXhigh) {
+					supported.push('xhigh');
+				}
+			} else if (PI_THINKING_LEVELS.has(normKey)) {
+				supported.push(normKey);
+			}
+		}
+		return sortThinkingLevels(supported);
+	}
+	const explicitList = Array.isArray(record.supportedThinkingLevels)
+		? record.supportedThinkingLevels
+		: (Array.isArray(record.thinkingLevels) ? record.thinkingLevels : undefined);
+	if (explicitList) {
+		const supported = explicitList
+			.filter((v): v is string => typeof v === 'string')
+			.map(v => v.trim().toLowerCase())
+			.map(v => v === 'none' ? 'off' : (v === 'max' || v === 'extra-high') ? 'xhigh' : v)
+			.filter(v => PI_THINKING_LEVELS.has(v));
+		return sortThinkingLevels(supported);
+	}
+	return undefined;
+}
+
+function modelCatalogEntries(value: unknown): { readonly models: PiModelInfo[]; readonly thinkingLevelsByModel: Record<string, string[]> } {
 	const unwrapped = asRecord(value)?.data ?? value;
 	const container = Array.isArray(unwrapped) ? unwrapped : (asRecord(unwrapped)?.models ?? unwrapped);
 	const models: PiModelInfo[] = [];
+	const thinkingLevelsByModel: Record<string, string[]> = {};
 	const seen = new Set<string>();
-	const add = (provider: string | undefined, rawId: string | undefined, rawName: string | undefined, description?: string): void => {
+	const add = (
+		provider: string | undefined,
+		rawId: string | undefined,
+		rawName: string | undefined,
+		description?: string,
+		record?: Record<string, unknown>,
+	): void => {
 		if (!rawId) {
 			return;
 		}
@@ -116,6 +165,10 @@ function modelEntries(value: unknown): PiModelInfo[] {
 		}
 		seen.add(id);
 		models.push({ id, name: rawName || rawId, description });
+		const levels = extractPiRpcModelThinkingLevels(record);
+		if (levels !== undefined) {
+			thinkingLevelsByModel[id] = levels;
+		}
 	};
 	if (Array.isArray(container)) {
 		for (const item of container) {
@@ -124,18 +177,30 @@ function modelEntries(value: unknown): PiModelInfo[] {
 				continue;
 			}
 			const record = asRecord(item);
-			add(stringValue(record?.provider), stringValue(record?.id) ?? stringValue(record?.model), stringValue(record?.name) ?? stringValue(record?.label), stringValue(record?.description));
+			add(
+				stringValue(record?.provider),
+				stringValue(record?.id) ?? stringValue(record?.model),
+				stringValue(record?.name) ?? stringValue(record?.label),
+				stringValue(record?.description),
+				record,
+			);
 		}
 	} else {
 		const record = asRecord(container);
 		if (record) {
 			for (const [id, item] of Object.entries(record)) {
 				const entry = asRecord(item);
-				add(stringValue(entry?.provider), stringValue(entry?.id) ?? id, stringValue(entry?.name) ?? id, stringValue(entry?.description));
+				add(
+					stringValue(entry?.provider),
+					stringValue(entry?.id) ?? id,
+					stringValue(entry?.name) ?? id,
+					stringValue(entry?.description),
+					entry,
+				);
 			}
 		}
 	}
-	return models;
+	return { models, thinkingLevelsByModel };
 }
 
 function commandEntries(value: unknown): PiCommandInfo[] {
@@ -214,17 +279,12 @@ function modelName(value: unknown): string | undefined {
 	return record ? stringValue(record.id) ?? stringValue(record.name) ?? stringValue(record.model) : undefined;
 }
 
-function piThinkingLevel(thinking: string | undefined): string | undefined {
-	if (!thinking || thinking === 'default') {
-		return undefined;
-	}
-	if (thinking === 'max' || thinking === 'extra-high') {
-		return 'xhigh';
-	}
-	if (thinking === 'none') {
-		return 'off';
-	}
-	return PI_THINKING_LEVELS.has(thinking) ? thinking : undefined;
+function piThinkingLevel(
+	thinking: string | undefined,
+	model?: string,
+	thinkingLevelsByModel?: Readonly<Record<string, readonly string[]>>,
+): string | undefined {
+	return resolvePiThinkingLevelForModel(thinking, model, thinkingLevelsByModel);
 }
 
 function toolDetail(args: Record<string, unknown> | undefined): string | undefined {
@@ -327,6 +387,8 @@ export class PiRuntime implements EngineRuntime {
 	private readonly toolModes = new Map<string, PiToolMode['id']>();
 	private readonly capabilityCache = new Map<string, { expiresAt: number; value: EngineRuntimeCapabilities }>();
 	private readonly capabilityPending = new Map<string, Promise<EngineRuntimeCapabilities>>();
+	private readonly thinkingLevelsByModel: Record<string, string[]> = {};
+	private defaultModel: string | undefined;
 	private readonly lastTurnUsageBySession = new Map<string, EngineTurnTokenUsage>();
 	private readonly lastRawSessionUsageBySession = new Map<string, EngineTurnTokenUsage>();
 	private readonly syntheticHistoryBySession = new Map<string, HistoryEntry[]>();
@@ -798,7 +860,13 @@ export class PiRuntime implements EngineRuntime {
 				this.sendSlotCommand<Record<string, unknown> | undefined>(slot, { type: 'get_available_models' }, 10_000),
 				token,
 			).catch(() => undefined);
-			const match = modelEntries(listing).find(model => model.id === modelOption || model.id.endsWith(`/${modelOption}`) || model.name === modelOption);
+			const listingCatalog = modelCatalogEntries(listing);
+			for (const [id, levels] of Object.entries(listingCatalog.thinkingLevelsByModel)) {
+				if (!(id in this.thinkingLevelsByModel)) {
+					this.thinkingLevelsByModel[id] = [...levels];
+				}
+			}
+			const match = listingCatalog.models.find(model => model.id === modelOption || model.id.endsWith(`/${modelOption}`) || model.name === modelOption);
 			const matchSeparator = match ? match.id.indexOf('/') : -1;
 			if (match && matchSeparator > 0) {
 				provider = match.id.slice(0, matchSeparator);
@@ -875,7 +943,8 @@ export class PiRuntime implements EngineRuntime {
 			return { steered: false };
 		}
 
-		const nextPiLevel = piThinkingLevel(params.reasoningEffort);
+		const activeModel = params.model?.trim() || slot.currentModel || this.defaultModel;
+		const nextPiLevel = piThinkingLevel(params.reasoningEffort, activeModel, this.thinkingLevelsByModel);
 		if (nextPiLevel && nextPiLevel !== slot.currentThinkingLevel) {
 			void this.sendSlotCommand(slot, { type: 'set_thinking_level', level: nextPiLevel }, 3_000).then(
 				() => { slot.currentThinkingLevel = nextPiLevel; },
@@ -1009,14 +1078,19 @@ export class PiRuntime implements EngineRuntime {
 			`for mtime, fp, in_target_slug in files[:150]:`,
 			`    sid = None; cwd = None; created_ts = ""; sname = ""; raw_user = ""`,
 			`    try:`,
-			`        with open(fp, "r", encoding="utf-8", errors="replace") as f:`,
-			`            for line in f:`,
-			`                if not line.strip(): continue`,
-			`                want = ('"session_info"' in line) or (not sid and '"type":"session"' in line) or (not sid and '"type": "session"' in line)`,
-			`                if not want and not raw_user and len(line) < 524288 and ('"role":"user"' in line or '"role": "user"' in line):`,
+			`        fsize = os.path.getsize(fp)`,
+			`        with open(fp, "rb") as f:`,
+			`            head_end = 0`,
+			`            for _ in range(120):`,
+			`                raw = f.readline()`,
+			`                if not raw: break`,
+			`                head_end = f.tell()`,
+			`                if not raw.strip(): continue`,
+			`                want = (b'"session_info"' in raw) or (not sid and (b'"type":"session"' in raw or b'"type": "session"' in raw))`,
+			`                if not want and not raw_user and len(raw) < 524288 and (b'"role":"user"' in raw or b'"role": "user"' in raw):`,
 			`                    want = True`,
 			`                if not want: continue`,
-			`                try: ev = json.loads(line)`,
+			`                try: ev = json.loads(raw.decode("utf-8", "replace"))`,
 			`                except Exception: continue`,
 			`                if not isinstance(ev, dict): continue`,
 			`                t = ev.get("type")`,
@@ -1032,6 +1106,17 @@ export class PiRuntime implements EngineRuntime {
 			`                        c = msg.get("content")`,
 			`                        txt = c if isinstance(c, str) else ("\\n".join(p.get("text", "") for p in c if isinstance(p, dict) and p.get("type") == "text" and isinstance(p.get("text"), str)) if isinstance(c, list) else "")`,
 			`                        if txt.strip(): raw_user = txt.strip()[:2000]`,
+			`                if head_end > 524288 and sid and cwd and raw_user: break`,
+			`            if head_end < fsize:`,
+			`                f.seek(max(head_end, fsize - 131072))`,
+			`                tail_buf = f.read()`,
+			`                if b'"session_info"' in tail_buf:`,
+			`                    for raw in tail_buf.splitlines():`,
+			`                        if b'"session_info"' not in raw: continue`,
+			`                        try: ev = json.loads(raw.decode("utf-8", "replace"))`,
+			`                        except Exception: continue`,
+			`                        if isinstance(ev, dict) and ev.get("type") == "session_info" and isinstance(ev.get("name"), str) and ev["name"].strip():`,
+			`                            sname = ev["name"].strip()`,
 			`    except OSError: continue`,
 			`    eff_cwd = (canonical_cwd if (in_target_slug and canonical_cwd) else cwd)`,
 			`    if sid and eff_cwd:`,
@@ -1284,7 +1369,7 @@ export class PiRuntime implements EngineRuntime {
 				session.file = file;
 				let content: string | undefined;
 				if (this.remoteTarget) {
-					content = await readRemoteTextFile(this.remoteTarget, file, { bypassCache: true, timeoutMs: 20_000, token });
+					content = await readRemoteFileCached(this.remoteTarget, file, { timeoutMs: 20_000, token });
 				} else {
 					try {
 						content = await fs.readFile(file, 'utf8');
@@ -1388,8 +1473,9 @@ export class PiRuntime implements EngineRuntime {
 		return results;
 	}
 
-	private async readConfiguredPiModels(cwd: string): Promise<{ defaultModel?: string; models: PiModelInfo[] }> {
+	private async readConfiguredPiModels(cwd: string): Promise<{ defaultModel?: string; models: PiModelInfo[]; thinkingLevelsByModel: Record<string, string[]> }> {
 		const models: PiModelInfo[] = [];
+		const thinkingLevelsByModel: Record<string, string[]> = {};
 		const seen = new Set<string>();
 		let defaultModel: string | undefined;
 		const pushModels = (items: ReadonlyArray<{ id: string; name: string; description?: string }>) => {
@@ -1397,6 +1483,16 @@ export class PiRuntime implements EngineRuntime {
 				if (!seen.has(item.id)) {
 					seen.add(item.id);
 					models.push({ id: item.id, name: item.name, ...(item.description ? { description: item.description } : {}) });
+				}
+			}
+		};
+		const mergeThinkingMap = (incoming?: Readonly<Record<string, readonly string[]>>) => {
+			if (!incoming) {
+				return;
+			}
+			for (const [modelId, levels] of Object.entries(incoming)) {
+				if (!(modelId in thinkingLevelsByModel)) {
+					thinkingLevelsByModel[modelId] = [...levels];
 				}
 			}
 		};
@@ -1424,13 +1520,21 @@ export class PiRuntime implements EngineRuntime {
 			for (const p of modelPaths) {
 				const txt = batch.get(p);
 				if (txt !== undefined) {
-					pushModels(readPiModelsJson(txt).models);
+					const parsed = readPiModelsJson(txt);
+					pushModels(parsed.models);
+					mergeThinkingMap(parsed.thinkingLevelsByModel);
 				}
 			}
 			if (defaultModel && !seen.has(defaultModel)) {
 				pushModels([{ id: defaultModel, name: defaultModel }]);
 			}
-			return { defaultModel, models };
+			if (defaultModel) {
+				this.defaultModel = defaultModel;
+			}
+			for (const [modelId, levels] of Object.entries(thinkingLevelsByModel)) {
+				this.thinkingLevelsByModel[modelId] = [...levels];
+			}
+			return { defaultModel, models, thinkingLevelsByModel };
 		}
 
 		const agentDirs = [...new Set([process.env.PI_CODING_AGENT_DIR?.trim(), path.join(os.homedir(), '.pi', 'agent')].filter((d): d is string => Boolean(d)))];
@@ -1454,13 +1558,21 @@ export class PiRuntime implements EngineRuntime {
 		for (const p of modelPaths) {
 			try {
 				const txt = await fs.readFile(p, 'utf8');
-				pushModels(readPiModelsJson(txt).models);
+				const parsed = readPiModelsJson(txt);
+				pushModels(parsed.models);
+				mergeThinkingMap(parsed.thinkingLevelsByModel);
 			} catch { /* ignore absent models file */ }
 		}
 		if (defaultModel && !seen.has(defaultModel)) {
 			pushModels([{ id: defaultModel, name: defaultModel }]);
 		}
-		return { defaultModel, models };
+		if (defaultModel) {
+			this.defaultModel = defaultModel;
+		}
+		for (const [modelId, levels] of Object.entries(thinkingLevelsByModel)) {
+			this.thinkingLevelsByModel[modelId] = [...levels];
+		}
+		return { defaultModel, models, thinkingLevelsByModel };
 	}
 
 	async getRuntimeCapabilities(cwd: string, _session?: NativeSession): Promise<EngineRuntimeCapabilities> {
@@ -1478,7 +1590,21 @@ export class PiRuntime implements EngineRuntime {
 				this.runRpc(cwd, [], [{ type: 'get_available_models' }, { type: 'get_commands' }], 8000),
 			]);
 			const [models, commands] = rpcResults;
-			const rpcModels = models !== undefined ? modelEntries(models) : [];
+			const rpcCatalog = models !== undefined ? modelCatalogEntries(models) : undefined;
+			const rpcModels = rpcCatalog?.models ?? [];
+			const mergedThinking: Record<string, string[]> = {};
+			if (rpcCatalog) {
+				for (const [modelId, levels] of Object.entries(rpcCatalog.thinkingLevelsByModel)) {
+					mergedThinking[modelId] = [...levels];
+					if (!(modelId in this.thinkingLevelsByModel)) {
+						this.thinkingLevelsByModel[modelId] = [...levels];
+					}
+				}
+			}
+			for (const [modelId, levels] of Object.entries(configured.thinkingLevelsByModel)) {
+				mergedThinking[modelId] = [...levels];
+				this.thinkingLevelsByModel[modelId] = [...levels];
+			}
 			const mergedModels: PiModelInfo[] = [];
 			const seen = new Set<string>();
 			for (const entry of [...configured.models, ...rpcModels]) {
@@ -1493,6 +1619,7 @@ export class PiRuntime implements EngineRuntime {
 				defaultModel: configured.defaultModel,
 				models: parsedModels?.map(m => ({ ...m })),
 				commands: parsedCommands?.map(c => ({ ...c })),
+				...(Object.keys(mergedThinking).length > 0 ? { thinkingLevelsByModel: mergedThinking } : {}),
 			};
 			const ttl = (parsedModels && parsedModels.length > 0) || (parsedCommands && parsedCommands.length > 0) ? 15_000 : 2_000;
 			this.capabilityCache.set(cwd, { expiresAt: Date.now() + ttl, value });
@@ -1500,6 +1627,13 @@ export class PiRuntime implements EngineRuntime {
 				defaultModel: value.defaultModel,
 				models: value.models?.map(m => ({ ...m })),
 				commands: value.commands?.map(c => ({ ...c })),
+				...(value.thinkingLevelsByModel
+					? {
+						thinkingLevelsByModel: Object.fromEntries(
+							Object.entries(value.thinkingLevelsByModel).map(([id, levels]) => [id, [...levels]]),
+						),
+					}
+					: {}),
 			};
 		})();
 		this.capabilityPending.set(cwd, load);
@@ -2232,7 +2366,11 @@ export class PiRuntime implements EngineRuntime {
 				} else if (explicitModelReset) {
 					slot.currentModel = undefined;
 				}
-				const piLevel = piThinkingLevel(options?.thinking);
+				if (!this.remoteTarget && Object.keys(this.thinkingLevelsByModel).length === 0) {
+					await this.readConfiguredPiModels(session.cwd).catch(() => undefined);
+				}
+				const activePiModel = modelOption ?? slot.currentModel ?? this.defaultModel;
+				const piLevel = piThinkingLevel(options?.thinking, activePiModel, this.thinkingLevelsByModel);
 				if (piLevel && piLevel !== slot.currentThinkingLevel && !token.isCancellationRequested) {
 					await raceWithCancellation(
 						this.sendSlotCommand(slot, { type: 'set_thinking_level', level: piLevel }, 8_000),

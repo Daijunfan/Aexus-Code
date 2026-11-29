@@ -473,15 +473,11 @@
 
 .monaco-workbench .terminal-os-icon.terminal-os-kali {
 	border-radius: 50%;
-	background: linear-gradient(145deg, #38bdf8 0%, #2563eb 52%, #1d4ed8 100%);
-	box-shadow: inset 0 0 0 0.5px rgba(255, 255, 255, 0.28);
-	padding: 1px;
-	box-sizing: border-box;
 }
 
 .monaco-workbench .terminal-os-icon.terminal-os-kali > svg {
-	width: 13px;
-	height: 13px;
+	width: 14px;
+	height: 14px;
 }
 
 .monaco-workbench .terminal-os-icon.terminal-os-macos {
@@ -748,6 +744,34 @@
 	overflow: hidden;
 	position: relative;
 	box-sizing: border-box;
+	contain: layout style paint;
+}
+
+@keyframes terminal-broadcast-breathe {
+	0%, 100% {
+		box-shadow: inset 0 0 0 1.5px rgba(245, 158, 11, 0.55);
+	}
+	50% {
+		box-shadow: inset 0 0 0 1.5px rgba(245, 158, 11, 0.95);
+	}
+}
+
+.monaco-workbench .pane-body.integrated-terminal .terminal-group.terminal-group-broadcasting .terminal-split-pane:not(.is-broadcast-muted) {
+	animation: terminal-broadcast-breathe 2.2s ease-in-out infinite;
+}
+
+.monaco-workbench .pane-body.integrated-terminal .terminal-split-pane.is-broadcast-muted > .terminal-grid-pane-header {
+	border-top-color: var(--vscode-disabledForeground, rgba(128, 128, 128, 0.45)) !important;
+	opacity: 0.78;
+}
+
+.monaco-workbench .pane-body.integrated-terminal .terminal-split-pane.is-drag-over {
+	outline: 2px dashed var(--vscode-focusBorder, #38bdf8);
+	outline-offset: -2px;
+}
+
+.monaco-workbench .pane-body.integrated-terminal .terminal-split-pane.is-dragging-pane {
+	opacity: 0.6;
 }
 
 .monaco-workbench .pane-body.integrated-terminal .terminal-grid-pane-header {
@@ -878,6 +902,164 @@
 	width: 100%;
 	position: relative;
 	overflow: hidden;
+}
+
+.monaco-workbench .pane-body.integrated-terminal .terminal-grid-pane-cwd {
+	font-size: 10px;
+	opacity: 0.68;
+	padding: 1px 4px;
+	border-radius: 3px;
+	background: rgba(128, 128, 128, 0.14);
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	max-width: 96px;
+	flex: 0 1 auto;
+}
+
+.monaco-workbench .pane-body.integrated-terminal .terminal-grid-pane-cwd[hidden],
+.monaco-workbench .pane-body.integrated-terminal .terminal-grid-pane-cmd-wrap[hidden],
+.monaco-workbench .pane-body.integrated-terminal .terminal-grid-pane-port-pill[hidden],
+.monaco-workbench .pane-body.integrated-terminal .terminal-grid-pane-cmd-action[hidden],
+.monaco-workbench .pane-body.integrated-terminal .terminal-ssh-reconnect-banner[hidden] {
+	display: none !important;
+}
+
+.monaco-workbench .pane-body.integrated-terminal .terminal-grid-pane-cmd-wrap {
+	display: inline-flex;
+	align-items: center;
+	gap: 2px;
+	flex: 0 0 auto;
+}
+
+.monaco-workbench .pane-body.integrated-terminal .terminal-grid-pane-cmd-pill {
+	display: inline-flex;
+	align-items: center;
+	height: 16px;
+	padding: 0 5px;
+	border-radius: 999px;
+	font-size: 10px;
+	font-weight: 600;
+	font-variant-numeric: tabular-nums;
+	white-space: nowrap;
+}
+
+.monaco-workbench .pane-body.integrated-terminal .terminal-grid-pane-cmd-pill.is-ok {
+	background: rgba(34, 197, 94, 0.16);
+	color: var(--vscode-charts-green, #4ade80);
+}
+
+.monaco-workbench .pane-body.integrated-terminal .terminal-grid-pane-cmd-pill.is-err {
+	background: rgba(239, 68, 68, 0.18);
+	color: var(--vscode-errorForeground, #f87171);
+}
+
+.monaco-workbench .pane-body.integrated-terminal .terminal-grid-pane-cmd-pill.is-running {
+	background: rgba(56, 189, 248, 0.16);
+	color: var(--vscode-charts-blue, #38bdf8);
+}
+
+.monaco-workbench .pane-body.integrated-terminal .terminal-grid-pane-cmd-action {
+	opacity: 0;
+	width: 16px;
+	height: 16px;
+	transition: opacity 100ms ease;
+}
+
+.monaco-workbench .pane-body.integrated-terminal .terminal-grid-pane-header:hover .terminal-grid-pane-cmd-action,
+.monaco-workbench .pane-body.integrated-terminal .terminal-grid-pane-cmd-action.is-error-action {
+	opacity: 0.9;
+}
+
+.monaco-workbench .pane-body.integrated-terminal .terminal-grid-pane-port-pill {
+	display: inline-flex;
+	align-items: center;
+	height: 16px;
+	padding: 0 5px;
+	border: 1px solid rgba(56, 189, 248, 0.35);
+	border-radius: 999px;
+	background: rgba(56, 189, 248, 0.14);
+	color: var(--vscode-textLink-foreground, #38bdf8);
+	font-size: 10px;
+	font-weight: 600;
+	font-variant-numeric: tabular-nums;
+	cursor: pointer;
+	flex: 0 0 auto;
+}
+
+.monaco-workbench .pane-body.integrated-terminal .terminal-grid-pane-port-pill:hover {
+	background: rgba(56, 189, 248, 0.25);
+}
+
+.monaco-workbench .pane-body.integrated-terminal .terminal-grid-pane-mute-btn {
+	display: none;
+}
+
+.monaco-workbench .pane-body.integrated-terminal .terminal-group.terminal-group-broadcasting .terminal-grid-pane-mute-btn,
+.monaco-workbench .pane-body.integrated-terminal .terminal-split-pane.is-broadcast-muted .terminal-grid-pane-mute-btn {
+	display: inline-flex;
+}
+
+.monaco-workbench .pane-body.integrated-terminal .terminal-grid-pane-mute-btn.is-muted {
+	color: var(--vscode-charts-orange, #f59e0b);
+}
+
+.monaco-workbench .pane-body.integrated-terminal .terminal-ssh-reconnect-banner {
+	position: absolute;
+	left: 8px;
+	right: 8px;
+	bottom: 8px;
+	z-index: 20;
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	padding: 6px 10px;
+	border-radius: 6px;
+	border: 1px solid rgba(245, 158, 11, 0.45);
+	background: var(--vscode-editorWidget-background, rgba(24, 27, 36, 0.94));
+	color: var(--vscode-foreground);
+	font-size: 11.5px;
+	box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+}
+
+.monaco-workbench .pane-body.integrated-terminal .terminal-ssh-reconnect-icon {
+	color: var(--vscode-charts-orange, #f59e0b);
+	flex: 0 0 auto;
+}
+
+.monaco-workbench .pane-body.integrated-terminal .terminal-ssh-reconnect-text {
+	flex: 1 1 auto;
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.monaco-workbench .pane-body.integrated-terminal .terminal-ssh-reconnect-actions {
+	display: inline-flex;
+	align-items: center;
+	gap: 5px;
+	flex: 0 0 auto;
+}
+
+.monaco-workbench .pane-body.integrated-terminal .terminal-ssh-reconnect-btn {
+	padding: 2px 8px;
+	border-radius: 4px;
+	border: 1px solid transparent;
+	font-size: 11px;
+	font-weight: 500;
+	cursor: pointer;
+}
+
+.monaco-workbench .pane-body.integrated-terminal .terminal-ssh-reconnect-btn.primary {
+	background: var(--vscode-button-background);
+	color: var(--vscode-button-foreground);
+}
+
+.monaco-workbench .pane-body.integrated-terminal .terminal-ssh-reconnect-btn.secondary {
+	background: var(--vscode-button-secondaryBackground);
+	color: var(--vscode-button-secondaryForeground);
 }
 
 /* Floating Interactive Grid Configurator Popover */
@@ -1102,6 +1284,39 @@
 	font-weight: 600;
 }
 
+.terminal-grid-stepper-input {
+	width: 38px;
+	height: 22px;
+	padding: 0 4px;
+	border-radius: 4px;
+	border: 1px solid var(--vscode-input-border, rgba(128, 128, 128, 0.3));
+	background-color: var(--vscode-input-background);
+	color: var(--vscode-input-foreground, var(--vscode-foreground));
+	text-align: center;
+	font-size: 11.5px;
+	font-weight: 600;
+	box-sizing: border-box;
+	-moz-appearance: textfield;
+}
+
+.terminal-grid-stepper-input::-webkit-inner-spin-button,
+.terminal-grid-stepper-input::-webkit-outer-spin-button {
+	-webkit-appearance: none;
+	margin: 0;
+}
+
+.terminal-grid-stepper-input:focus {
+	outline: none;
+	border-color: var(--vscode-focusBorder);
+}
+
+.terminal-grid-section-actions {
+	display: inline-flex;
+	align-items: center;
+	gap: 8px;
+	flex-wrap: wrap;
+}
+
 .terminal-grid-preset-pills {
 	display: flex;
 	flex-wrap: wrap;
@@ -1136,8 +1351,8 @@
 .terminal-grid-cells-editor {
 	display: grid;
 	gap: 6px;
-	max-height: 210px;
-	overflow-y: auto;
+	max-height: 55vh;
+	overflow: auto;
 	padding: 2px;
 }
 
@@ -1150,6 +1365,25 @@
 	background-color: var(--vscode-input-background, rgba(0, 0, 0, 0.16));
 	border: 1px solid var(--vscode-input-border, rgba(128, 128, 128, 0.25));
 	min-width: 0;
+	cursor: grab;
+	transition: border-color 100ms ease, background-color 100ms ease, opacity 100ms ease;
+}
+
+.terminal-grid-cell-card:active {
+	cursor: grabbing;
+}
+
+.terminal-grid-cell-card.is-live-cell {
+	border-color: rgba(78, 201, 176, 0.45);
+}
+
+.terminal-grid-cell-card.is-dragging {
+	opacity: 0.45;
+}
+
+.terminal-grid-cell-card.is-drag-over {
+	border-color: var(--vscode-focusBorder, #3794ff);
+	background-color: rgba(55, 148, 255, 0.16);
 }
 
 .terminal-grid-cell-card-head {
@@ -1159,10 +1393,25 @@
 	gap: 4px;
 }
 
+.terminal-grid-cell-head-right {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+}
+
+.terminal-grid-cell-live-dot {
+	width: 6px;
+	height: 6px;
+	border-radius: 50%;
+	background-color: var(--vscode-testing-iconPassed, #4ec9b0);
+	flex: 0 0 auto;
+}
+
 .terminal-grid-cell-index {
 	font-size: 10px;
 	font-weight: 600;
-	opacity: 0.65;
+	opacity: 0.72;
+	font-variant-numeric: tabular-nums;
 }
 
 .terminal-grid-cell-os {

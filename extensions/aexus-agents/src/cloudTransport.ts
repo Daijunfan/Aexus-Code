@@ -9,6 +9,7 @@ import * as fs from 'node:fs/promises';
 import * as net from 'node:net';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import * as zlib from 'node:zlib';
 import { ADE_SAFE_CLI_COMMANDS } from './engineAdapterHelpers.ts';
 
 export interface UriLike {
@@ -141,15 +142,28 @@ const FORWARDABLE_REMOTE_ENV_KEYS = new Set<string>([
 	'TERM',
 ]);
 
-const HOST_CONTEXT_TTL_MS = 15_000;
-const ENGINE_PROBE_OK_TTL_MS = 30_000;
+const HOST_CONTEXT_TTL_MS = 60_000;
+const ENGINE_PROBE_OK_TTL_MS = 60_000;
+const ENGINE_PROBE_SWR_TTL_MS = 10 * 60_000;
 const ENGINE_PROBE_ERR_TTL_MS = 4_000;
 const REMOTE_FILE_CACHE_TTL_MS = 12_000;
-const REMOTE_REALPATH_CACHE_TTL_MS = 30_000;
+const REMOTE_REALPATH_CACHE_TTL_MS = 5 * 60_000;
+const REMOTE_TRANSCRIPT_CACHE_MAX_ENTRIES = 64;
+const REMOTE_TRANSCRIPT_CACHE_MAX_BYTES = 32 * 1024 * 1024;
+const REMOTE_GZIP_THRESHOLD_BYTES = 4096;
 
 interface CacheItem<T> {
 	readonly value: T;
 	readonly expiresAt: number;
+	readonly swrExpiresAt?: number;
+}
+
+interface RemoteTranscriptCacheEntry {
+	readonly mtime: string;
+	readonly size: number;
+	readonly content: string;
+	readonly bytes: number;
+	readonly cachedAt: number;
 }
 
 const hostTargetCache = new Map<string, CacheItem<CloudHostTarget>>();
@@ -157,6 +171,10 @@ const remoteProbeCache = new Map<string, CacheItem<RemoteEngineProbeResult>>();
 const remoteProbePending = new Map<string, Promise<RemoteEngineProbeResult>>();
 const remoteFileCache = new Map<string, CacheItem<string | undefined>>();
 const remoteRealpathCache = new Map<string, CacheItem<string | undefined>>();
+const remoteRealpathPending = new Map<string, Promise<string | undefined>>();
+const remoteTranscriptCache = new Map<string, RemoteTranscriptCacheEntry>();
+const remoteTranscriptPending = new Map<string, Promise<string | undefined>>();
+let remoteTranscriptCacheBytes = 0;
 let cacheEpoch = 0;
 
 export function normalizeCloudAuthority(authority: string): string {
@@ -384,6 +402,10 @@ export function clearCloudTransportCaches(authority?: string): void {
 		remoteProbePending.clear();
 		remoteFileCache.clear();
 		remoteRealpathCache.clear();
+		remoteRealpathPending.clear();
+		remoteTranscriptCache.clear();
+		remoteTranscriptPending.clear();
+		remoteTranscriptCacheBytes = 0;
 		return;
 	}
 	const norm = normalizeCloudAuthority(authority);
@@ -398,6 +420,22 @@ export function clearCloudTransportCaches(authority?: string): void {
 	for (const cacheKey of [...remoteRealpathCache.keys()]) {
 		if (cacheKey.startsWith(`${norm}|`)) {
 			remoteRealpathCache.delete(cacheKey);
+		}
+	}
+	for (const cacheKey of [...remoteRealpathPending.keys()]) {
+		if (cacheKey.startsWith(`${norm}|`)) {
+			remoteRealpathPending.delete(cacheKey);
+		}
+	}
+	for (const [cacheKey, entry] of [...remoteTranscriptCache.entries()]) {
+		if (cacheKey.startsWith(`${norm}|`)) {
+			remoteTranscriptCache.delete(cacheKey);
+			remoteTranscriptCacheBytes = Math.max(0, remoteTranscriptCacheBytes - entry.bytes);
+		}
+	}
+	for (const cacheKey of [...remoteTranscriptPending.keys()]) {
+		if (cacheKey.startsWith(`${norm}|`)) {
+			remoteTranscriptPending.delete(cacheKey);
 		}
 	}
 }
@@ -1447,6 +1485,13 @@ export async function probeRemoteEngines(
 		if (cached && cached.expiresAt > now) {
 			return cached.value;
 		}
+		if (cached && cached.value.ok && cached.swrExpiresAt && cached.swrExpiresAt > now) {
+			// Stale-while-revalidate: return cached probe in 0ms and revalidate silently in background!
+			if (!remoteProbePending.has(cacheKey)) {
+				void probeRemoteEngines(target, true).catch(() => undefined);
+			}
+			return cached.value;
+		}
 	}
 	const pending = remoteProbePending.get(cacheKey);
 	if (pending && !forceRefresh) {
@@ -1533,7 +1578,12 @@ export async function probeRemoteEngines(
 				checkedAt: Date.now(),
 			};
 			if (cacheEpoch === epochAtStart) {
-				remoteProbeCache.set(cacheKey, { value: okResult, expiresAt: Date.now() + ENGINE_PROBE_OK_TTL_MS });
+				const okNow = Date.now();
+				remoteProbeCache.set(cacheKey, {
+					value: okResult,
+					expiresAt: okNow + ENGINE_PROBE_OK_TTL_MS,
+					swrExpiresAt: okNow + ENGINE_PROBE_SWR_TTL_MS,
+				});
 			}
 			return okResult;
 		} catch (error) {
@@ -1576,6 +1626,10 @@ export async function resolveRemoteRealpath(
 	if (cached && cached.expiresAt > now) {
 		return cached.value;
 	}
+	const pending = remoteRealpathPending.get(cacheKey);
+	if (pending) {
+		return pending;
+	}
 	const posixScript = [
 		`p=${posixQuote(cleaned)}`,
 		`if command -v python3 >/dev/null 2>&1; then`,
@@ -1592,17 +1646,182 @@ export async function resolveRemoteRealpath(
 		`  if ($item.LinkType -and $item.Target) { Write-Output ([IO.Path]::GetFullPath(($item.Target | Select-Object -First 1))) } else { Write-Output $item.FullName }`,
 		`} catch { Write-Output $p }`,
 	].join('; ');
-	try {
-		const res = await execRemoteShell(target, posixScript, winScript, { timeoutMs: 8_000, token });
-		const resolved = res.code === 0 ? res.stdout.toString('utf8').trim().split(/\r?\n/).pop()?.trim() || undefined : undefined;
-		if (remoteRealpathCache.size > 500) {
-			remoteRealpathCache.clear();
+	const epochAtStart = cacheEpoch;
+	const task = (async (): Promise<string | undefined> => {
+		try {
+			const res = await execRemoteShell(target, posixScript, winScript, { timeoutMs: 8_000, token });
+			const resolved = res.code === 0 ? res.stdout.toString('utf8').trim().split(/\r?\n/).pop()?.trim() || undefined : undefined;
+			if (cacheEpoch === epochAtStart) {
+				if (remoteRealpathCache.size > 500) {
+					remoteRealpathCache.clear();
+				}
+				remoteRealpathCache.set(cacheKey, { value: resolved, expiresAt: Date.now() + REMOTE_REALPATH_CACHE_TTL_MS });
+			}
+			return resolved;
+		} catch {
+			return undefined;
 		}
-		remoteRealpathCache.set(cacheKey, { value: resolved, expiresAt: Date.now() + REMOTE_REALPATH_CACHE_TTL_MS });
-		return resolved;
-	} catch {
-		return undefined;
+	})().finally(() => {
+		if (remoteRealpathPending.get(cacheKey) === task) {
+			remoteRealpathPending.delete(cacheKey);
+		}
+	});
+	remoteRealpathPending.set(cacheKey, task);
+	return task;
+}
+
+function putRemoteTranscriptCache(cacheKey: string, mtime: string, size: number, content: string): void {
+	const existing = remoteTranscriptCache.get(cacheKey);
+	if (existing) {
+		remoteTranscriptCacheBytes = Math.max(0, remoteTranscriptCacheBytes - existing.bytes);
+		remoteTranscriptCache.delete(cacheKey);
 	}
+	const bytes = Buffer.byteLength(content, 'utf8');
+	if (bytes > REMOTE_TRANSCRIPT_CACHE_MAX_BYTES) {
+		return;
+	}
+	while (
+		remoteTranscriptCache.size >= REMOTE_TRANSCRIPT_CACHE_MAX_ENTRIES
+		|| (remoteTranscriptCacheBytes + bytes > REMOTE_TRANSCRIPT_CACHE_MAX_BYTES && remoteTranscriptCache.size > 0)
+	) {
+		const oldestKey = remoteTranscriptCache.keys().next().value;
+		if (oldestKey === undefined) {
+			break;
+		}
+		const oldest = remoteTranscriptCache.get(oldestKey);
+		remoteTranscriptCache.delete(oldestKey);
+		if (oldest) {
+			remoteTranscriptCacheBytes = Math.max(0, remoteTranscriptCacheBytes - oldest.bytes);
+		}
+	}
+	remoteTranscriptCache.set(cacheKey, { mtime, size, content, bytes, cachedAt: Date.now() });
+	remoteTranscriptCacheBytes += bytes;
+}
+
+export function getRemoteTranscriptCacheStats(): { readonly entries: number; readonly bytes: number } {
+	return { entries: remoteTranscriptCache.size, bytes: remoteTranscriptCacheBytes };
+}
+
+/**
+ * Reads a remote transcript or text file over SSH using:
+ * 1. Conditional `(mtime, size)` validation in the SAME single SSH round-trip — if unchanged,
+ *    transfers ~20 bytes (`__AEX_UNCHANGED__`) and returns the cached content immediately.
+ * 2. Transparent `gzip -c` compression for files >= 4 KiB (5-10x faster over WAN SSH) with
+ *    automatic graceful fallback to plain `cat` when `gzip` is unavailable.
+ * 3. Singleflight coalescing for concurrent reads of the same `(authority, remotePath)`.
+ */
+export async function readRemoteFileCached(
+	target: CloudHostTarget,
+	remotePath: string,
+	options?: { readonly timeoutMs?: number; readonly token?: CancellationTokenLike; readonly skipStatRevalidateMs?: number },
+): Promise<string | undefined> {
+	const cacheKey = `${target.authority}|${remotePath}`;
+	const existing = remoteTranscriptCache.get(cacheKey);
+	if (existing && options?.skipStatRevalidateMs && (Date.now() - existing.cachedAt) < options.skipStatRevalidateMs) {
+		// Refresh LRU position on fast hit
+		remoteTranscriptCache.delete(cacheKey);
+		remoteTranscriptCache.set(cacheKey, existing);
+		return existing.content;
+	}
+	const pending = remoteTranscriptPending.get(cacheKey);
+	if (pending) {
+		return pending;
+	}
+
+	const prevSig = existing ? `${existing.mtime}:${existing.size}` : '';
+	const qPath = posixQuote(remotePath);
+	const qPrevSig = posixQuote(prevSig);
+	const posixScript = [
+		`p=${qPath}`,
+		`[ -f "$p" ] || exit 2`,
+		`_sig=$(stat -c '%Y:%s' -- "$p" 2>/dev/null || stat -f '%m:%z' -- "$p" 2>/dev/null || echo '0:0')`,
+		`_prev=${qPrevSig}`,
+		`if [ -n "$_prev" ] && [ "$_sig" = "$_prev" ]; then printf '__AEX_UNCHANGED__\\n'; exit 0; fi`,
+		`_sz="\${_sig#*:}"`,
+		`if [ "\${_sz:-0}" -ge ${REMOTE_GZIP_THRESHOLD_BYTES} ] 2>/dev/null && command -v gzip >/dev/null 2>&1; then`,
+		`  printf '__AEX_STAT__:%s:gz\\n' "$_sig"`,
+		`  gzip -c -- "$p"`,
+		`else`,
+		`  printf '__AEX_STAT__:%s:raw\\n' "$_sig"`,
+		`  cat -- "$p"`,
+		`fi`,
+	].join('\n');
+
+	const winScript = [
+		`$p=${psSingleQuote(remotePath)}`,
+		`if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { exit 2 }`,
+		`$it = Get-Item -LiteralPath $p`,
+		`$sig = "$($it.LastWriteTimeUtc.Ticks):$($it.Length)"`,
+		`$prev = ${psSingleQuote(prevSig)}`,
+		`if ($prev -and $sig -eq $prev) { Write-Output '__AEX_UNCHANGED__'; exit 0 }`,
+		`$bytes = [IO.File]::ReadAllBytes($p)`,
+		`if ($bytes.Length -ge ${REMOTE_GZIP_THRESHOLD_BYTES}) {`,
+		`  $ms = New-Object IO.MemoryStream`,
+		`  $gz = New-Object IO.Compression.GZipStream($ms, [IO.Compression.CompressionMode]::Compress, $true)`,
+		`  $gz.Write($bytes, 0, $bytes.Length)`,
+		`  $gz.Dispose()`,
+		`  Write-Output ("__AEX_STAT__:" + $sig + ":gzb64")`,
+		`  [Console]::Out.Write([Convert]::ToBase64String($ms.ToArray()))`,
+		`} else {`,
+		`  Write-Output ("__AEX_STAT__:" + $sig + ":raw")`,
+		`  [Console]::Out.Write([Text.Encoding]::UTF8.GetString($bytes))`,
+		`}`,
+	].join('; ');
+
+	const epochAtStart = cacheEpoch;
+	const task = (async (): Promise<string | undefined> => {
+		try {
+			const res = await execRemoteShell(target, posixScript, winScript, {
+				timeoutMs: options?.timeoutMs ?? 20_000,
+				token: options?.token,
+			});
+			if (res.code !== 0) {
+				return undefined;
+			}
+			const rawBuf = res.stdout;
+			const nlIdx = rawBuf.indexOf(0x0a); // '\n'
+			const header = (nlIdx >= 0 ? rawBuf.subarray(0, nlIdx) : rawBuf).toString('utf8').trim();
+			if (header === '__AEX_UNCHANGED__' && existing) {
+				if (cacheEpoch === epochAtStart) {
+					putRemoteTranscriptCache(cacheKey, existing.mtime, existing.size, existing.content);
+				}
+				return existing.content;
+			}
+			if (header.startsWith('__AEX_STAT__:')) {
+				const rest = header.slice('__AEX_STAT__:'.length);
+				const lastColon = rest.lastIndexOf(':');
+				const mode = lastColon > 0 ? rest.slice(lastColon + 1) : 'raw';
+				const sigPart = lastColon > 0 ? rest.slice(0, lastColon) : '0:0';
+				const sigSplit = sigPart.lastIndexOf(':');
+				const mtime = sigSplit > 0 ? sigPart.slice(0, sigSplit) : '0';
+				const size = sigSplit > 0 ? Number(sigPart.slice(sigSplit + 1)) || 0 : 0;
+				const bodyBuf = nlIdx >= 0 ? rawBuf.subarray(nlIdx + 1) : Buffer.alloc(0);
+				let content: string;
+				if (mode === 'gz') {
+					content = zlib.gunzipSync(bodyBuf).toString('utf8');
+				} else if (mode === 'gzb64') {
+					const gzBytes = Buffer.from(bodyBuf.toString('utf8').replace(/\s+/g, ''), 'base64');
+					content = zlib.gunzipSync(gzBytes).toString('utf8');
+				} else {
+					content = bodyBuf.toString('utf8');
+				}
+				if (cacheEpoch === epochAtStart) {
+					putRemoteTranscriptCache(cacheKey, mtime, size, content);
+				}
+				return content;
+			}
+			return rawBuf.toString('utf8');
+		} catch {
+			return undefined;
+		}
+	})().finally(() => {
+		if (remoteTranscriptPending.get(cacheKey) === task) {
+			remoteTranscriptPending.delete(cacheKey);
+		}
+	});
+
+	remoteTranscriptPending.set(cacheKey, task);
+	return task;
 }
 
 export async function readRemoteTextFile(

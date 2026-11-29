@@ -11,7 +11,7 @@ import * as path from 'node:path';
 import { promisify } from 'node:util';
 import * as zlib from 'node:zlib';
 import * as vscode from 'vscode';
-import { foldAntigravityModelVariant, parseAgyModelsOutput } from './capabilities';
+import { foldAntigravityModelVariant, parseAgyModelsWithEfforts, sortThinkingLevels } from './capabilities';
 import {
 	buildRemotePersistentPrefix,
 	captureRemoteEngine,
@@ -21,13 +21,14 @@ import {
 	normalizeRemoteCwdForCompare,
 	posixQuote,
 	psSingleQuote,
+	readRemoteFileCached,
 	readRemoteTextFile,
 	readRemoteTextFilesBatch,
 	resolveRemoteRealpath,
 	terminateRemotePersistentSessionsByPrefix,
 } from './cloudTransport';
 import { AgentChildIdentity, SHARED_PURE_SCOPE_KEY, stripAdeControlEnv } from './agentEnvIsolation';
-import { hasAdeEmployeeIdentity, isSafeAcpAdePermissionRequest } from './engineAdapterHelpers';
+import { hasAdeEmployeeIdentity, isSafeAcpAdePermissionRequest, resolveAcpThinkingForModel, resolveAntigravityModelId } from './engineAdapterHelpers';
 import { agentIdentityScopeKey, applyHttpConfigurationToEnv, capture, createTurnInterimUsageTracker, emitThinkingProgress, EngineRuntime, EngineRuntimeCapabilities, EngineSendOptions, EngineTurnTokenUsage, findExecutable, getConfiguredEngineTurnTimeoutMs, HistoryEntry, identityFromSendOptions, isAutonomousModeEnabled, JsonLineClient, mergeCliPath, NativeSession, normalizeProviderTokenUsage, prepareAgentChildEnv, prepareRemoteAgentChildEnv, raceWithCancellation, readJsonOutput, RpcPacket, withTimeout } from './runtime';
 
 const execFile = promisify(cp.execFile);
@@ -149,6 +150,9 @@ export abstract class AcpRuntime implements EngineRuntime {
 	protected cachedCommands: Array<{ name: string; description?: string }> = [];
 	protected cachedConfigOptionIds = new Set<string>();
 	protected cachedModelConfigValues = new Set<string>();
+	protected cachedThinkingLevelsByModel: Record<string, string[]> = {};
+	protected cachedThoughtLevelValues = new Set<string>();
+	protected cachedReasoningEffortValues = new Set<string>();
 	protected hasReceivedModels = false;
 	protected hasReceivedModes = false;
 	protected hasReceivedCommands = false;
@@ -193,12 +197,29 @@ export abstract class AcpRuntime implements EngineRuntime {
 		this.cachedModels.push({ id: trimmedId, name: trimmedName, description: trimmedDesc });
 	}
 
+	protected recordAntigravityVariantOption(rawVal: string, rawName?: string, description?: string): void {
+		const trimmed = rawVal.trim();
+		if (!trimmed) {
+			return;
+		}
+		this.cachedModelConfigValues.add(trimmed);
+		const folded = foldAntigravityModelVariant(trimmed, rawName);
+		this.upsertCachedModel(folded.id, folded.name, description);
+		const existing = this.cachedThinkingLevelsByModel[folded.id] ?? [];
+		if (folded.thinkingLevel) {
+			this.cachedThinkingLevelsByModel[folded.id] = sortThinkingLevels([...existing, folded.thinkingLevel]);
+		} else if (!(folded.id in this.cachedThinkingLevelsByModel)) {
+			this.cachedThinkingLevelsByModel[folded.id] = [];
+		}
+	}
+
 	protected ingestSessionSetup(setup: Partial<AcpSessionSetupResult> | undefined): void {
 		if (!setup) {
 			return;
 		}
 		if (setup.models?.currentModelId?.trim()) {
-			this.cachedDefaultModel = setup.models.currentModelId.trim();
+			const rawDefault = setup.models.currentModelId.trim();
+			this.cachedDefaultModel = this.id === 'antigravity' ? foldAntigravityModelVariant(rawDefault).id : rawDefault;
 		}
 		if (Array.isArray(setup.configOptions)) {
 			for (const opt of setup.configOptions) {
@@ -210,20 +231,21 @@ export abstract class AcpRuntime implements EngineRuntime {
 				if (optId === 'model') {
 					const rawCur = typeof opt.currentValue === 'string' ? opt.currentValue.trim() : '';
 					if (rawCur) {
+						let parsedDefault = rawCur;
 						try {
 							const tuple = JSON.parse(rawCur) as unknown;
-							this.cachedDefaultModel = Array.isArray(tuple) && typeof tuple[1] === 'string' ? tuple[1] : rawCur;
-						} catch {
-							this.cachedDefaultModel = rawCur;
-						}
+							if (Array.isArray(tuple) && typeof tuple[1] === 'string') {
+								parsedDefault = tuple[1];
+							}
+						} catch { /* keep rawCur */ }
+						this.cachedDefaultModel = this.id === 'antigravity' ? foldAntigravityModelVariant(parsedDefault).id : parsedDefault;
 					}
 					for (const item of flatOptions) {
 						const val = (item.value ?? '').trim();
 						if (val) {
 							this.cachedModelConfigValues.add(val);
 							if (this.id === 'antigravity') {
-								const folded = foldAntigravityModelVariant(val, item.name);
-								this.upsertCachedModel(folded.id, folded.name, item.description);
+								this.recordAntigravityVariantOption(val, item.name, item.description);
 							} else if (this.id === 'dsh' && val.startsWith('[')) {
 								let unwrappedId = val;
 								try {
@@ -236,6 +258,20 @@ export abstract class AcpRuntime implements EngineRuntime {
 							} else {
 								this.upsertCachedModel(val, item.name, item.description);
 							}
+						}
+					}
+				} else if (optId === 'thought_level') {
+					for (const item of flatOptions) {
+						const val = (item.value ?? '').trim().toLowerCase();
+						if (val) {
+							this.cachedThoughtLevelValues.add(val);
+						}
+					}
+				} else if (optId === 'reasoning_effort') {
+					for (const item of flatOptions) {
+						const val = (item.value ?? '').trim().toLowerCase();
+						if (val) {
+							this.cachedReasoningEffortValues.add(val);
 						}
 					}
 				} else if (optId === 'mode') {
@@ -258,7 +294,11 @@ export abstract class AcpRuntime implements EngineRuntime {
 			for (const m of setup.models.availableModels) {
 				const id = (m.modelId ?? m.id ?? '').trim();
 				if (id) {
-					this.upsertCachedModel(id, m.name, m.description);
+					if (this.id === 'antigravity') {
+						this.recordAntigravityVariantOption(id, m.name, m.description);
+					} else {
+						this.upsertCachedModel(id, m.name, m.description);
+					}
 				}
 			}
 		}
@@ -822,11 +862,16 @@ export abstract class AcpRuntime implements EngineRuntime {
 	private lastReadonlyProbeAt = 0;
 
 	protected snapshotRuntimeCapabilities(): EngineRuntimeCapabilities {
+		const thinkingLevelsByModel: Record<string, string[]> = {};
+		for (const [modelId, levels] of Object.entries(this.cachedThinkingLevelsByModel)) {
+			thinkingLevelsByModel[modelId] = [...levels];
+		}
 		return {
 			defaultModel: this.cachedDefaultModel,
 			models: this.hasReceivedModels ? this.cachedModels.map(m => ({ ...m })) : undefined,
 			modes: this.hasReceivedModes ? this.cachedModes.map(m => ({ ...m })) : undefined,
 			commands: this.hasReceivedCommands ? this.cachedCommands.map(c => ({ ...c })) : undefined,
+			...(Object.keys(thinkingLevelsByModel).length > 0 ? { thinkingLevelsByModel } : {}),
 		};
 	}
 
@@ -997,6 +1042,8 @@ export abstract class AcpRuntime implements EngineRuntime {
 		}
 		this.sessionScopeKeys.set(session.id, scopeKey);
 		const cfgReqOpts = { timeoutMs: 8_000, token };
+		let hasAntigravityResolution = false;
+		let antigravityResolvedThinking: string | undefined;
 		if (options?.model && options.model !== 'default') {
 			let normalizedModel = options.model.trim();
 			if (this.id === 'dsh' && !normalizedModel.startsWith('[')) {
@@ -1033,25 +1080,32 @@ export abstract class AcpRuntime implements EngineRuntime {
 			if (this.id === 'dsh') {
 				await client.request('session/set_config_option', { sessionId: session.id, configId: 'model', value: normalizedModel }, cfgReqOpts).catch(() => { });
 			} else if (this.id === 'antigravity') {
-				const preferredThinking = options.thinking && options.thinking !== 'default'
-					? options.thinking.trim().toLowerCase()
-					: undefined;
-				const matchedConfigVal = this.cachedModelConfigValues.has(normalizedModel)
-					? normalizedModel
-					: [preferredThinking, 'medium', 'high', 'low', 'xhigh']
-						.filter((v): v is string => Boolean(v))
-						.map(v => `${normalizedModel}-${v}`)
-						.find(v => this.cachedModelConfigValues.has(v));
-				if (matchedConfigVal) {
-					await client.request('session/set_config_option', { sessionId: session.id, configId: 'model', value: matchedConfigVal }, cfgReqOpts).catch(() => { });
+				const resolved = resolveAntigravityModelId(normalizedModel, options.thinking, {
+					availableConfigValues: this.cachedModelConfigValues,
+					thinkingLevelsByModel: this.cachedThinkingLevelsByModel,
+				});
+				hasAntigravityResolution = true;
+				antigravityResolvedThinking = resolved.effectiveThinking;
+				if (this.cachedModelConfigValues.has(resolved.wireModelId) || this.cachedConfigOptionIds.has('model')) {
+					await client.request('session/set_config_option', { sessionId: session.id, configId: 'model', value: resolved.wireModelId }, cfgReqOpts).catch(() => { });
 				} else {
-					await client.request('session/set_model', { sessionId: session.id, modelId: normalizedModel }, cfgReqOpts).catch(() => { });
+					await client.request('session/set_model', { sessionId: session.id, modelId: resolved.wireModelId }, cfgReqOpts).catch(() => { });
 				}
 			} else {
 				await client.request('session/set_model', { sessionId: session.id, modelId: normalizedModel }, cfgReqOpts).catch(() => { });
 				if (this.cachedConfigOptionIds.has('model')) {
 					await client.request('session/set_config_option', { sessionId: session.id, configId: 'model', value: normalizedModel }, cfgReqOpts).catch(() => { });
 				}
+			}
+		} else if (this.id === 'antigravity' && options?.thinking && options.thinking !== 'default' && this.cachedDefaultModel) {
+			const resolved = resolveAntigravityModelId(this.cachedDefaultModel, options.thinking, {
+				availableConfigValues: this.cachedModelConfigValues,
+				thinkingLevelsByModel: this.cachedThinkingLevelsByModel,
+			});
+			hasAntigravityResolution = true;
+			antigravityResolvedThinking = resolved.effectiveThinking;
+			if (!this.cachedConfigOptionIds.has('thought_level') && this.cachedModelConfigValues.has(resolved.wireModelId)) {
+				await client.request('session/set_config_option', { sessionId: session.id, configId: 'model', value: resolved.wireModelId }, cfgReqOpts).catch(() => { });
 			}
 		}
 		if (token.isCancellationRequested) {
@@ -1082,23 +1136,42 @@ export abstract class AcpRuntime implements EngineRuntime {
 			return;
 		}
 		if (options?.thinking && options.thinking !== 'default') {
-			const rawThinking = options.thinking.trim().toLowerCase();
-			const isExtraHigh = rawThinking === 'xhigh' || rawThinking === 'extra-high' || rawThinking === 'max';
-			const normalizedThinking = rawThinking === 'none' ? 'off' : isExtraHigh ? 'xhigh' : rawThinking;
+			const activeModelForThinking = (options.model && options.model !== 'default' ? options.model.trim() : undefined) ?? this.cachedDefaultModel;
 			if (this.cachedConfigOptionIds.has('thought_level')) {
-				const agyLevel = normalizedThinking === 'off' ? 'low' : normalizedThinking;
-				await client.request('session/set_config_option', { sessionId: session.id, configId: 'thought_level', value: agyLevel }, cfgReqOpts).catch(async () => {
-					if (agyLevel === 'xhigh' && !token.isCancellationRequested) {
-						await client.request('session/set_config_option', { sessionId: session.id, configId: 'thought_level', value: 'high' }, cfgReqOpts).catch(() => { });
-					}
-				});
+				const resolvedThoughtLevel = hasAntigravityResolution
+					? (antigravityResolvedThinking
+						? resolveAcpThinkingForModel(this.id, activeModelForThinking, antigravityResolvedThinking, {
+							thinkingLevelsByModel: this.cachedThinkingLevelsByModel,
+							availableConfigLevels: this.cachedThoughtLevelValues.size > 0 ? this.cachedThoughtLevelValues : undefined,
+						})
+						: undefined)
+					: resolveAcpThinkingForModel(this.id, activeModelForThinking, options.thinking, {
+						thinkingLevelsByModel: this.cachedThinkingLevelsByModel,
+						availableConfigLevels: this.cachedThoughtLevelValues.size > 0 ? this.cachedThoughtLevelValues : undefined,
+					});
+				if (resolvedThoughtLevel) {
+					const agyLevel = resolvedThoughtLevel === 'off' && this.id === 'antigravity' && !this.cachedThoughtLevelValues.has('off')
+						? 'low'
+						: resolvedThoughtLevel;
+					await client.request('session/set_config_option', { sessionId: session.id, configId: 'thought_level', value: agyLevel }, cfgReqOpts).catch(async () => {
+						if (agyLevel === 'xhigh' && !token.isCancellationRequested) {
+							await client.request('session/set_config_option', { sessionId: session.id, configId: 'thought_level', value: 'high' }, cfgReqOpts).catch(() => { });
+						}
+					});
+				}
 			}
 			if (this.cachedConfigOptionIds.has('reasoning_effort')) {
-				await client.request('session/set_config_option', { sessionId: session.id, configId: 'reasoning_effort', value: normalizedThinking }, cfgReqOpts).catch(async () => {
-					if (normalizedThinking === 'xhigh' && !token.isCancellationRequested) {
-						await client.request('session/set_config_option', { sessionId: session.id, configId: 'reasoning_effort', value: 'high' }, cfgReqOpts).catch(() => { });
-					}
+				const resolvedEffort = resolveAcpThinkingForModel(this.id, activeModelForThinking, options.thinking, {
+					thinkingLevelsByModel: this.cachedThinkingLevelsByModel,
+					availableConfigLevels: this.cachedReasoningEffortValues.size > 0 ? this.cachedReasoningEffortValues : undefined,
 				});
+				if (resolvedEffort) {
+					await client.request('session/set_config_option', { sessionId: session.id, configId: 'reasoning_effort', value: resolvedEffort }, cfgReqOpts).catch(async () => {
+						if (resolvedEffort === 'xhigh' && !token.isCancellationRequested) {
+							await client.request('session/set_config_option', { sessionId: session.id, configId: 'reasoning_effort', value: 'high' }, cfgReqOpts).catch(() => { });
+						}
+					});
+				}
 			}
 		}
 		if (token.isCancellationRequested) {
@@ -1988,8 +2061,17 @@ export class AntigravityRuntime extends AcpRuntime {
 						windowsHide: true,
 						env: cliEnv,
 					})).stdout;
-				const parsed = parseAgyModelsOutput(stdout);
+				const parsedCatalog = parseAgyModelsWithEfforts(stdout);
+				const parsed = parsedCatalog.models;
 				if (parsed.length > 0) {
+					for (const [baseId, levels] of Object.entries(parsedCatalog.thinkingLevelsByModel)) {
+						this.cachedThinkingLevelsByModel[baseId] = [...levels];
+					}
+					for (const rawIds of Object.values(parsedCatalog.rawVariantIdsByModel)) {
+						for (const rawId of rawIds) {
+							this.cachedModelConfigValues.add(rawId);
+						}
+					}
 					const prevDescById = new Map(this.cachedModels.map(m => [m.id, m.description] as const));
 					const merged: Array<{ id: string; name: string; description?: string }> = [];
 					const seen = new Set<string>();
@@ -2508,7 +2590,7 @@ export class ClineRuntime extends AcpRuntime {
 				? joinRemotePath(this.remoteTarget.os, this.remoteTarget.remoteHome, '.cline', 'data', 'sessions', session.id, `${session.id}.messages.json`)
 				: undefined);
 			if (remoteFile) {
-				raw = await readRemoteTextFile(this.remoteTarget, remoteFile, { bypassCache: true, timeoutMs: 20_000, token });
+				raw = await readRemoteFileCached(this.remoteTarget, remoteFile, { timeoutMs: 20_000, token });
 			}
 			if (!raw) {
 				return this.loadReplayedHistory(session, token).catch(() => []);

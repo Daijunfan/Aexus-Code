@@ -1992,6 +1992,10 @@
 	color: #475569;
 }
 
+.monaco-workbench.hc-light .ade-mission-task-pop-meta {
+	color: #334155;
+}
+
 .monaco-workbench .ade-orch-token-pointers {
 	margin-top: 8px;
 	display: flex;
@@ -2240,6 +2244,21 @@
 	border-color: #ffffff;
 }
 
+.monaco-workbench.vs .ade-node-color-custom-wrap {
+	border-color: rgba(15, 23, 42, 0.28);
+}
+
+.monaco-workbench.vs .ade-node-color-custom-wrap:hover,
+.monaco-workbench.vs .ade-node-color-swatch:hover,
+.monaco-workbench.vs .ade-node-color-swatch.is-active {
+	border-color: #0f172a;
+}
+
+.monaco-workbench.hc-light .ade-node-color-custom-wrap,
+.monaco-workbench.hc-light .ade-node-color-swatch {
+	border-color: var(--vscode-contrastBorder, #0f172a);
+}
+
 .monaco-workbench .ade-node-color-custom-input {
 	position: absolute;
 	inset: -4px;
@@ -2284,6 +2303,18 @@
 .monaco-workbench.vs .ade-orch-ptr-chip:hover {
 	border-color: rgba(2, 132, 199, 0.52);
 	background: #f0f9ff;
+}
+
+.monaco-workbench.hc-light .ade-orch-ptr-chip {
+	border: 1px solid rgba(15, 23, 42, 0.32);
+	background: #f8fafc;
+	color: #0f172a;
+}
+
+.monaco-workbench.hc-light .ade-orch-ptr-chip:hover {
+	border-color: #0c4a6e;
+	background: #f0f9ff;
+	color: #0c4a6e;
 }
 
 .monaco-workbench .ade-pop-rework-list .ade-mission-task-pop-label {
@@ -2439,10 +2470,12 @@
 }
 
 .monaco-workbench.vs .ade-mission-emp-popover,
-.monaco-workbench.vs .ade-mission-node-inspector {
+.monaco-workbench.vs .ade-mission-node-inspector,
+.monaco-workbench.hc-light .ade-mission-node-inspector {
 	background: #ffffff;
 	border-color: rgba(71, 85, 105, 0.34);
 	box-shadow: 0 16px 38px rgba(15, 23, 42, 0.14), 0 2px 8px rgba(15, 23, 42, 0.06);
+	color: #0f172a;
 }
 
 .monaco-workbench.vs .ade-mission-model-preset-btn,
@@ -2620,9 +2653,184 @@
 	border-color: rgba(15, 23, 42, 0.22);
 }
 
-.monaco-workbench.vs .ade-node-color-swatch.is-active {
+.monaco-workbench.vs .ade-node-color-swatch.is-active,
+.monaco-workbench.hc-light .ade-node-color-swatch.is-active {
 	border-color: #ffffff;
 	box-shadow: 0 0 0 2px rgba(15, 23, 42, 0.72), 0 0 0 3.5px var(--swatch-hex);
+}
+
+/* Complete HC-Light AAA (>= 7.5:1) parity for Detail Inspector & FinOps Popovers */
+.monaco-workbench.hc-light .ade-mission-model-preset-btn,
+.monaco-workbench.hc-light .ade-mission-model-cat-chip,
+.monaco-workbench.hc-light .ade-mission-thinking-opt {
+	background: #f8fafc;
+	border-color: rgba(15, 23, 42, 0.32);
+	color: #1e293b;
+}
+
+.monaco-workbench.hc-light .ade-mission-model-preset-btn:hover:not(:disabled) {
+	background: #f0f9ff;
+	border-color: #0c4a6e;
+	color: #0f172a;
+}
+
+.monaco-workbench.hc-light .ade-mission-model-preset-btn.active,
+.monaco-workbench.hc-light .ade-mission-model-preset-btn.expanded,
+.monaco-workbench.hc-light .ade-mission-model-cat-chip:hover,
+.monaco-workbench.hc-light .ade-mission-model-cat-chip.active,
+.monaco-workbench.hc-light .ade-mission-vendor-model-row.active,
+.monaco-workbench.hc-light .ade-mission-token-wave-btn.active,
+.monaco-workbench.hc-light .ade-mission-ni-tab.active,
+.monaco-workbench.hc-light .ade-mission-ni-btn.primary {
+	background: rgba(12, 74, 110, 0.10);
+	border-color: rgba(12, 74, 110, 0.48);
+	color: #0c4a6e;
+}
+
+.monaco-workbench.hc-light .ade-mission-model-preset-btn.is-unsupported,
+.monaco-workbench.hc-light .ade-mission-model-preset-btn:disabled {
+	background: #f1f5f9;
+	filter: grayscale(0.8);
+	opacity: 0.55;
+}
+
+.monaco-workbench.hc-light .ade-mission-vendor-models-pop,
+.monaco-workbench.hc-light .ade-mission-model-cat-strip {
+	background: #f8fafc;
+	border-color: rgba(12, 74, 110, 0.36);
+	box-shadow: none;
+}
+
+.monaco-workbench.hc-light .ade-mission-vendor-models-title {
+	color: #0f172a;
+}
+
+.monaco-workbench.hc-light .ade-mission-model-current-pill,
+.monaco-workbench.hc-light .ade-mission-vendor-models-count,
+.monaco-workbench.hc-light .ade-mission-model-cat-btn:hover,
+.monaco-workbench.hc-light .ade-mission-model-cat-btn.is-open,
+.monaco-workbench.hc-light .ade-mission-token-insp-node-id,
+.monaco-workbench.hc-light .ade-mission-ni-node-id,
+.monaco-workbench.hc-light .ade-mission-ni-mini-btn:hover,
+.monaco-workbench.hc-light .ade-mission-engine-host-badge,
+.monaco-workbench.hc-light .ade-mission-token-meta-chip.wave,
+.monaco-workbench.hc-light .ade-mission-trace-node {
+	color: #0c4a6e;
+}
+
+.monaco-workbench.hc-light .ade-mission-thinking-opt.active,
+.monaco-workbench.hc-light .ade-mission-emp-popover-item.active,
+.monaco-workbench.hc-light .ade-pop-wb-toc-chip {
+	background: rgba(76, 29, 149, 0.09);
+	border-color: rgba(76, 29, 149, 0.44);
+	color: #4c1d95;
+}
+
+.monaco-workbench.hc-light .ade-mission-token-status-badge {
+	background: rgba(15, 23, 42, 0.08);
+	color: #1e293b;
+}
+
+.monaco-workbench.hc-light .ade-mission-token-status-badge.status-active,
+.monaco-workbench.hc-light .ade-mission-token-status-badge.status-in_progress,
+.monaco-workbench.hc-light .ade-mission-token-status-badge.status-in-progress,
+.monaco-workbench.hc-light .ade-mission-trace-event.evt-retry,
+.monaco-workbench.hc-light .ade-mission-trace-event.evt-join {
+	background: rgba(12, 74, 110, 0.09);
+	color: #0c4a6e;
+}
+
+.monaco-workbench.hc-light .ade-mission-token-status-badge.status-queued {
+	background: rgba(49, 46, 129, 0.09);
+	color: #312e81;
+}
+
+.monaco-workbench.hc-light .ade-mission-token-status-badge.status-blocked,
+.monaco-workbench.hc-light .ade-mission-token-status-badge.status-waiting-join,
+.monaco-workbench.hc-light .ade-mission-token-status-badge.status-waiting_join,
+.monaco-workbench.hc-light .ade-mission-token-status-badge.status-waiting-gate,
+.monaco-workbench.hc-light .ade-mission-token-meta-chip.rework,
+.monaco-workbench.hc-light .ade-mission-token-meta-chip.warn,
+.monaco-workbench.hc-light .ade-orch-token-delta-bar,
+.monaco-workbench.hc-light .ade-mission-engine-reset-banner,
+.monaco-workbench.hc-light .ade-mission-token-trace-btn,
+.monaco-workbench.hc-light .ade-mission-finops-est-badge,
+.monaco-workbench.hc-light .ade-mission-finops-delta-banner.is-worse {
+	background: rgba(120, 53, 15, 0.09);
+	border-color: rgba(120, 53, 15, 0.42);
+	color: #78350f;
+}
+
+.monaco-workbench.hc-light .ade-mission-token-countdown,
+.monaco-workbench.hc-light .ade-mission-trigger-row-spec,
+.monaco-workbench.hc-light .ade-mission-finops-hero-amount {
+	color: #78350f;
+}
+
+.monaco-workbench.hc-light .ade-mission-token-countdown.is-overdue,
+.monaco-workbench.hc-light .ade-mission-token-esc-list {
+	color: #7f1d1d;
+}
+
+.monaco-workbench.hc-light .ade-mission-token-status-badge.status-frozen-failed,
+.monaco-workbench.hc-light .ade-mission-token-meta-chip.danger,
+.monaco-workbench.hc-light .ade-mission-engine-probe-error,
+.monaco-workbench.hc-light .ade-mission-emp-popover-item.is-danger,
+.monaco-workbench.hc-light .ade-pop-conflict-row,
+.monaco-workbench.hc-light .ade-mission-trace-event.evt-reject,
+.monaco-workbench.hc-light .ade-mission-trace-event.evt-fail-route,
+.monaco-workbench.hc-light .ade-mission-trace-event.evt-fail-escalate,
+.monaco-workbench.hc-light .ade-mission-trace-event.evt-gate-reject,
+.monaco-workbench.hc-light .ade-mission-trace-event.evt-check-failed {
+	background: rgba(127, 29, 29, 0.09);
+	border-color: rgba(127, 29, 29, 0.42);
+	color: #7f1d1d;
+}
+
+.monaco-workbench.hc-light .ade-mission-token-status-badge.status-completed,
+.monaco-workbench.hc-light .ade-mission-token-meta-chip.ok,
+.monaco-workbench.hc-light .ade-mission-finops-hero-meta,
+.monaco-workbench.hc-light .ade-mission-finops-delta-banner.is-better,
+.monaco-workbench.hc-light .ade-mission-trace-event.evt-complete,
+.monaco-workbench.hc-light .ade-mission-trace-event.evt-gate-approve,
+.monaco-workbench.hc-light .ade-mission-trace-event.evt-check-passed {
+	background: rgba(6, 78, 59, 0.09);
+	border-color: rgba(6, 78, 59, 0.42);
+	color: #064e3b;
+}
+
+.monaco-workbench.hc-light .ade-mission-trace-event {
+	background: rgba(15, 23, 42, 0.08);
+	color: #1e293b;
+}
+
+.monaco-workbench.hc-light .ade-mission-ni-kv-row,
+.monaco-workbench.hc-light .ade-mission-token-text-block,
+.monaco-workbench.hc-light .ade-mission-token-trace-list,
+.monaco-workbench.hc-light .ade-mission-gate-summary-preview,
+.monaco-workbench.hc-light .ade-mission-trigger-row,
+.monaco-workbench.hc-light .ade-orch-ptr-preview {
+	background: #f8fafc;
+	border-color: rgba(15, 23, 42, 0.28);
+	color: #0f172a;
+}
+
+.monaco-workbench.hc-light .ade-mission-ni-distill-card,
+.monaco-workbench.hc-light .ade-mission-finops-hero {
+	background: #f0f9ff;
+	border-color: rgba(12, 74, 110, 0.36);
+	color: #0f172a;
+}
+
+.monaco-workbench.hc-light .ade-mission-finops-hero.severity-critical,
+.monaco-workbench.hc-light .ade-mission-finops-hero.severity-tripped {
+	background: #fef2f2;
+	border-color: rgba(127, 29, 29, 0.45);
+	color: #7f1d1d;
+}
+
+.monaco-workbench.hc-light .ade-node-color-swatch {
+	border-color: rgba(15, 23, 42, 0.34);
 }
 
 
@@ -2674,8 +2882,39 @@
 	color: var(--vscode-foreground);
 	background: color-mix(in srgb, var(--vscode-editorWidget-background, #131824) 97%, transparent);
 	border: 1px solid color-mix(in srgb, var(--vscode-foreground) 16%, transparent);
-	box-shadow: 0 20px 52px rgba(0, 0, 0, 0.48);
-	backdrop-filter: blur(14px);
+	box-shadow: 0 18px 44px rgba(0, 0, 0, 0.44);
+}
+
+.monaco-workbench .ade-edge-slide-viewport {
+	width: 100%;
+	flex: 1 1 auto;
+	min-height: 0;
+	overflow: hidden;
+	display: flex;
+}
+
+.monaco-workbench .ade-edge-slide-track {
+	display: flex;
+	width: 200%;
+	flex: 0 0 200%;
+	min-height: 0;
+	transform: translateX(0);
+	transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
+	will-change: transform;
+}
+
+.monaco-workbench .ade-edge-slide-track.is-detail-active {
+	transform: translateX(-50%);
+}
+
+.monaco-workbench .ade-edge-slide-pane {
+	width: 50%;
+	flex: 0 0 50%;
+	min-width: 0;
+	min-height: 0;
+	display: flex;
+	flex-direction: column;
+	overflow: hidden;
 }
 
 .monaco-workbench .ade-edge-history-head {
@@ -3236,11 +3475,16 @@
 	border: 1px solid rgba(251, 191, 36, 0.42);
 }
 
-.monaco-workbench.vs .ade-popover-session-reset-notice,
-.monaco-workbench.hc-light .ade-popover-session-reset-notice {
+.monaco-workbench.vs .ade-popover-session-reset-notice {
 	color: #92400e;
 	background: rgba(245, 158, 11, 0.12);
 	border-color: rgba(217, 119, 6, 0.38);
+}
+
+.monaco-workbench.hc-light .ade-popover-session-reset-notice {
+	color: #78350f;
+	background: rgba(120, 53, 15, 0.09);
+	border-color: rgba(120, 53, 15, 0.44);
 }
 
 .monaco-workbench .ade-popover-session-reset-notice[hidden],
@@ -3340,6 +3584,737 @@
 }
 
 .monaco-workbench button.ade-popover-manage-hosts-btn:hover {
-	border-color: rgba(56, 189, 248, 0.55);
+	border-color: rgba(255, 255, 255, 0.18);
+	background: rgba(255, 255, 255, 0.08);
+}
+
+/* ============================================================================
+ * Architectural Matte Slate Popover Harmonization (Dark & Light Parity)
+ * ============================================================================ */
+
+.monaco-workbench .ade-mission-emp-popover {
+	background: linear-gradient(180deg, #181b24 0%, #13161e 100%);
+	border: 1px solid rgba(255, 255, 255, 0.11);
+	border-radius: 12px;
+	box-shadow:
+		0 2px 6px rgba(0, 0, 0, 0.36),
+		0 20px 44px -10px rgba(0, 0, 0, 0.68),
+		inset 0 1px 0 rgba(255, 255, 255, 0.06);
+	box-sizing: border-box;
+	overflow: hidden;
+}
+
+.monaco-workbench .ade-mission-emp-popover.is-model-popover {
+	width: 356px;
+	padding: 10px;
+}
+
+.monaco-workbench .ade-mission-emp-popover .ade-mission-model-current-pill {
+	background: rgba(255, 255, 255, 0.06);
+	border: 1px solid rgba(255, 255, 255, 0.10);
+	color: #cbd5e1;
+	border-radius: 5px;
+	padding: 1px 6px;
+	font-weight: 500;
+}
+
+.monaco-workbench .ade-mission-emp-popover .ade-glass-select-search-wrap {
+	background: rgba(255, 255, 255, 0.035);
+	border: 1px solid rgba(255, 255, 255, 0.09);
+	border-radius: 7px;
+	padding: 5px 8px;
+}
+
+.monaco-workbench .ade-mission-emp-popover .ade-glass-select-search-wrap:focus-within {
+	border-color: rgba(255, 255, 255, 0.24);
+	background: rgba(255, 255, 255, 0.05);
+}
+
+.monaco-workbench .ade-mission-emp-popover .ade-glass-select-search-icon {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	color: #8e9cb2;
+}
+
+.monaco-workbench .ade-mission-emp-popover .ade-glass-select-group-header {
+	color: #8e9cb2;
+	border-top-color: rgba(255, 255, 255, 0.06);
+}
+
+.monaco-workbench .ade-mission-emp-popover .ade-glass-select-group-count {
+	background: rgba(255, 255, 255, 0.065);
+	color: #cbd5e1;
+	border-radius: 4px;
+}
+
+.monaco-workbench .ade-mission-emp-popover .ade-glass-select-option {
+	border-radius: 7px;
+	padding: 6px 8px;
+}
+
+.monaco-workbench .ade-mission-emp-popover .ade-glass-select-option:hover:not(:disabled) {
+	background: rgba(255, 255, 255, 0.06);
+	border-color: transparent;
+}
+
+.monaco-workbench .ade-mission-emp-popover .ade-glass-select-option.is-selected {
+	background: rgba(56, 189, 248, 0.11);
+	border-color: rgba(56, 189, 248, 0.28);
+}
+
+.monaco-workbench .ade-mission-emp-popover .ade-glass-select-option-check,
+.monaco-workbench .ade-mission-emp-popover .ade-popover-option-check {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	color: #38bdf8;
+	flex-shrink: 0;
+}
+
+.monaco-workbench .ade-mission-emp-popover .ade-popover-inline-input-row {
+	margin-top: 4px;
+	padding-top: 6px;
+	border-top: 1px solid rgba(255, 255, 255, 0.065);
+}
+
+.monaco-workbench .ade-mission-emp-popover .ade-popover-input {
+	background: rgba(255, 255, 255, 0.035);
+	border: 1px solid rgba(255, 255, 255, 0.09);
+	border-radius: 6px;
+	color: #f1f5f9;
+}
+
+.monaco-workbench .ade-mission-emp-popover .ade-popover-input:focus {
+	border-color: rgba(255, 255, 255, 0.24);
+}
+
+.monaco-workbench.vs .ade-mission-emp-popover,
+.monaco-workbench.hc-light .ade-mission-emp-popover {
+	background: #ffffff;
+	border: 1px solid rgba(15, 23, 42, 0.12);
+	box-shadow:
+		0 2px 6px rgba(15, 23, 42, 0.06),
+		0 18px 40px -8px rgba(15, 23, 42, 0.15);
+}
+
+.monaco-workbench.vs .ade-mission-emp-popover .ade-mission-model-current-pill {
+	background: #f1f5f9;
+	border-color: rgba(15, 23, 42, 0.10);
+	color: #334155;
+}
+
+.monaco-workbench.vs .ade-mission-emp-popover .ade-glass-select-search-wrap,
+.monaco-workbench.vs .ade-mission-emp-popover .ade-popover-input {
+	background: #f8fafc;
+	border-color: rgba(15, 23, 42, 0.11);
+	color: #0f172a;
+}
+
+.monaco-workbench.vs .ade-mission-emp-popover .ade-glass-select-search-wrap:focus-within,
+.monaco-workbench.vs .ade-mission-emp-popover .ade-popover-input:focus {
+	background: #ffffff;
+	border-color: rgba(2, 132, 199, 0.45);
+}
+
+.monaco-workbench.vs .ade-mission-emp-popover .ade-glass-select-group-header {
+	color: #475569;
+	border-top-color: rgba(15, 23, 42, 0.07);
+}
+
+.monaco-workbench.vs .ade-mission-emp-popover .ade-glass-select-group-count {
+	background: #f1f5f9;
+	color: #475569;
+}
+
+.monaco-workbench.vs .ade-mission-emp-popover .ade-glass-select-option:hover:not(:disabled) {
+	background: #f1f5f9;
+}
+
+.monaco-workbench.vs .ade-mission-emp-popover .ade-glass-select-option.is-selected {
+	background: rgba(2, 132, 199, 0.09);
+	border-color: rgba(2, 132, 199, 0.28);
+}
+
+.monaco-workbench.vs .ade-mission-emp-popover .ade-glass-select-option-check,
+.monaco-workbench.vs .ade-mission-emp-popover .ade-popover-option-check {
+	color: #0369a1;
+}
+
+.monaco-workbench.vs .ade-mission-emp-popover .ade-popover-inline-input-row,
+.monaco-workbench.hc-light .ade-mission-emp-popover .ade-popover-inline-input-row {
+	border-top-color: rgba(15, 23, 42, 0.08);
+}
+
+/* ============================================================================
+ * Complete Whiteboard & Edge Ticket History Controls + Full Light/HC-Light Parity
+ * ============================================================================ */
+
+.monaco-workbench .ade-wb-items-list,
+.monaco-workbench .ade-edge-task-section {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	min-width: 0;
+}
+
+.monaco-workbench .ade-wb-author-text,
+.monaco-workbench .ade-edge-history-subtitle {
+	font-size: 11px;
+	font-weight: 500;
+	color: var(--vscode-descriptionForeground);
+}
+
+.monaco-workbench .ade-edge-history-dir {
+	font-size: 11.5px;
+	font-weight: 600;
+	color: var(--vscode-foreground);
+}
+
+.monaco-workbench .ade-edge-task-card-head {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 6px;
+}
+
+.monaco-workbench .ade-edge-task-card-actions,
+.monaco-workbench .ade-wb-file-meta {
+	display: inline-flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 6px;
+	font-size: 11px;
+}
+
+.monaco-workbench .ade-edge-detail-flag {
+	font-size: 10px;
+	font-weight: 600;
+	padding: 1px 6px;
+	border-radius: 999px;
+	color: #7dd3fc;
 	background: rgba(56, 189, 248, 0.12);
+	border: 1px solid rgba(56, 189, 248, 0.28);
+}
+
+.monaco-workbench .ade-edge-history-muted {
+	padding: 12px 10px;
+	border-radius: 7px;
+	font-size: 11.5px;
+	color: var(--vscode-descriptionForeground);
+	background: color-mix(in srgb, var(--vscode-foreground) 3%, transparent);
+	border: 1px dashed color-mix(in srgb, var(--vscode-foreground) 12%, transparent);
+}
+
+.monaco-workbench input.ade-wb-limit-input {
+	width: 100%;
+	height: 24px;
+	box-sizing: border-box;
+	padding: 0 8px;
+	border-radius: 6px;
+	border: 1px solid rgba(255, 255, 255, 0.11);
+	background: rgba(255, 255, 255, 0.045);
+	color: var(--vscode-input-foreground, var(--vscode-foreground));
+	font: inherit;
+	font-size: 11px;
+	outline: none;
+	transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.monaco-workbench input.ade-wb-limit-input:focus {
+	border-color: rgba(56, 189, 248, 0.52);
+	background: rgba(255, 255, 255, 0.07);
+}
+
+.monaco-workbench button.ade-wb-mini-btn,
+.monaco-workbench button.ade-edge-load-detail-btn {
+	appearance: none;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	gap: 4px;
+	height: 22px;
+	padding: 0 9px;
+	border-radius: 6px;
+	border: 1px solid rgba(255, 255, 255, 0.11);
+	background: rgba(255, 255, 255, 0.05);
+	color: #cbd5e1;
+	font: inherit;
+	font-size: 10.5px;
+	font-weight: 500;
+	cursor: pointer;
+	transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.monaco-workbench button.ade-edge-load-detail-btn {
+	height: 24px;
+	padding: 0 10px;
+	color: #7dd3fc;
+	background: rgba(56, 189, 248, 0.10);
+	border-color: rgba(56, 189, 248, 0.26);
+}
+
+.monaco-workbench button.ade-wb-mini-btn:hover:not(:disabled) {
+	background: rgba(255, 255, 255, 0.10);
+	border-color: rgba(255, 255, 255, 0.20);
+	color: #f8fafc;
+}
+
+.monaco-workbench button.ade-edge-load-detail-btn:hover:not(:disabled) {
+	background: rgba(56, 189, 248, 0.18);
+	border-color: rgba(56, 189, 248, 0.44);
+	color: #e0f2fe;
+}
+
+.monaco-workbench button.ade-wb-mini-btn:disabled,
+.monaco-workbench button.ade-edge-load-detail-btn:disabled {
+	opacity: 0.5;
+	cursor: not-allowed;
+}
+
+.monaco-workbench .ade-wb-settings-section {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	padding: 11px 12px;
+	border-radius: 9px;
+	border: 1px solid color-mix(in srgb, var(--vscode-foreground) 10%, transparent);
+	background: color-mix(in srgb, var(--vscode-foreground) 3%, transparent);
+}
+
+.monaco-workbench .ade-wb-form-row {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	min-width: 0;
+}
+
+.monaco-workbench .ade-wb-member-row {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	padding: 6px 9px;
+	border-radius: 7px;
+	border: 1px solid color-mix(in srgb, var(--vscode-foreground) 8%, transparent);
+	background: color-mix(in srgb, var(--vscode-foreground) 3.5%, transparent);
+	font-size: 11.5px;
+}
+
+/* Light & HC-Light Harmonization across All Popovers, Whiteboards & Ticket Panels */
+.monaco-workbench.vs .ade-edge-history-popover,
+.monaco-workbench.vs .ade-whiteboard-popover,
+.monaco-workbench.hc-light .ade-edge-history-popover,
+.monaco-workbench.hc-light .ade-whiteboard-popover {
+	background: #ffffff;
+	border: 1px solid rgba(15, 23, 42, 0.11);
+	box-shadow:
+		0 20px 48px -10px rgba(15, 23, 42, 0.14),
+		0 4px 12px rgba(15, 23, 42, 0.06);
+	color: #0f172a;
+}
+
+.monaco-workbench.vs .ade-edge-history-head,
+.monaco-workbench.hc-light .ade-edge-history-head {
+	background: #f8fafc;
+	border-bottom-color: rgba(15, 23, 42, 0.08);
+}
+
+.monaco-workbench.vs .ade-edge-history-item,
+.monaco-workbench.vs .ade-wb-item-card,
+.monaco-workbench.vs .ade-edge-task-card,
+.monaco-workbench.vs .ade-wb-settings-section,
+.monaco-workbench.hc-light .ade-edge-history-item,
+.monaco-workbench.hc-light .ade-wb-item-card,
+.monaco-workbench.hc-light .ade-edge-task-card,
+.monaco-workbench.hc-light .ade-wb-settings-section {
+	background: #f8fafc;
+	border-color: rgba(15, 23, 42, 0.09);
+	color: #0f172a;
+}
+
+.monaco-workbench.vs .ade-edge-history-item:hover,
+.monaco-workbench.vs .ade-edge-history-item:focus-visible,
+.monaco-workbench.hc-light .ade-edge-history-item:hover,
+.monaco-workbench.hc-light .ade-edge-history-item:focus-visible {
+	background: #f0f9ff;
+	border-color: rgba(2, 132, 199, 0.38);
+}
+
+.monaco-workbench.vs .ade-edge-field-cell,
+.monaco-workbench.vs .ade-wb-member-row,
+.monaco-workbench.vs .ade-edge-task-detail-well,
+.monaco-workbench.hc-light .ade-edge-field-cell,
+.monaco-workbench.hc-light .ade-wb-member-row,
+.monaco-workbench.hc-light .ade-edge-task-detail-well {
+	background: #ffffff;
+	border-color: rgba(15, 23, 42, 0.09);
+}
+
+.monaco-workbench.vs .ade-edge-history-count-pill,
+.monaco-workbench.vs .ade-edge-detail-flag {
+	color: #0369a1;
+	background: rgba(2, 132, 199, 0.10);
+	border-color: rgba(2, 132, 199, 0.28);
+}
+
+.monaco-workbench.hc-light .ade-edge-history-count-pill,
+.monaco-workbench.hc-light .ade-edge-detail-flag {
+	color: #0c4a6e;
+	background: rgba(12, 74, 110, 0.10);
+	border-color: rgba(12, 74, 110, 0.36);
+}
+
+.monaco-workbench.vs .ade-edge-ticket-code {
+	color: #0369a1;
+}
+
+.monaco-workbench.hc-light .ade-edge-ticket-code {
+	color: #0c4a6e;
+}
+
+.monaco-workbench.vs .ade-wb-stars-badge {
+	color: #92400e;
+	background: rgba(217, 119, 6, 0.10);
+	border-color: rgba(217, 119, 6, 0.28);
+}
+
+.monaco-workbench.hc-light .ade-wb-stars-badge {
+	color: #78350f;
+	background: rgba(120, 53, 15, 0.10);
+	border-color: rgba(120, 53, 15, 0.36);
+}
+
+.monaco-workbench.vs .ade-wb-pin-badge,
+.monaco-workbench.vs .ade-wb-type-badge,
+.monaco-workbench.vs .ade-edge-action-tag,
+.monaco-workbench.vs .ade-edge-task-type {
+	color: #334155;
+	background: rgba(15, 23, 42, 0.06);
+	border-color: rgba(15, 23, 42, 0.15);
+}
+
+.monaco-workbench.hc-light .ade-wb-pin-badge,
+.monaco-workbench.hc-light .ade-wb-type-badge,
+.monaco-workbench.hc-light .ade-edge-action-tag,
+.monaco-workbench.hc-light .ade-edge-task-type {
+	color: #1e293b;
+	background: rgba(15, 23, 42, 0.08);
+	border-color: rgba(15, 23, 42, 0.26);
+}
+
+.monaco-workbench.vs .ade-edge-status-badge.status-active {
+	color: #047857;
+	background: rgba(5, 150, 105, 0.10);
+	border-color: rgba(5, 150, 105, 0.28);
+}
+
+.monaco-workbench.hc-light .ade-edge-status-badge.status-active {
+	color: #064e3b;
+	background: rgba(6, 78, 59, 0.10);
+	border-color: rgba(6, 78, 59, 0.36);
+}
+
+.monaco-workbench.vs .ade-edge-status-badge.status-frozen-orphan {
+	color: #92400e;
+	background: rgba(217, 119, 6, 0.12);
+	border-color: rgba(217, 119, 6, 0.30);
+}
+
+.monaco-workbench.hc-light .ade-edge-status-badge.status-frozen-orphan {
+	color: #78350f;
+	background: rgba(120, 53, 15, 0.10);
+	border-color: rgba(120, 53, 15, 0.36);
+}
+
+.monaco-workbench.vs .ade-edge-status-badge.status-destroyed {
+	color: #475569;
+	background: rgba(15, 23, 42, 0.06);
+	border-color: rgba(15, 23, 42, 0.16);
+}
+
+.monaco-workbench.hc-light .ade-edge-status-badge.status-destroyed {
+	color: #1e293b;
+	background: rgba(15, 23, 42, 0.08);
+	border-color: rgba(15, 23, 42, 0.28);
+}
+
+.monaco-workbench.vs .ade-edge-relay-badge {
+	color: #5b21b6;
+	background: rgba(109, 40, 217, 0.10);
+	border-color: rgba(109, 40, 217, 0.28);
+}
+
+.monaco-workbench.hc-light .ade-edge-relay-badge {
+	color: #4c1d95;
+	background: rgba(76, 29, 149, 0.10);
+	border-color: rgba(76, 29, 149, 0.36);
+}
+
+.monaco-workbench.vs .ade-wb-pop-tab,
+.monaco-workbench.vs .ade-wb-author-text,
+.monaco-workbench.vs .ade-edge-history-subtitle,
+.monaco-workbench.vs .ade-edge-transfer-time,
+.monaco-workbench.vs .ade-edge-field-key,
+.monaco-workbench.vs .ade-edge-section-label,
+.monaco-workbench.vs .ade-edge-history-item-summary,
+.monaco-workbench.vs .ade-edge-task-card-summary,
+.monaco-workbench.vs .ade-wb-item-summary,
+.monaco-workbench.vs .ade-edge-history-muted,
+.monaco-workbench.vs .ade-popover-label,
+.monaco-workbench.vs .ade-popover-option-secondary,
+.monaco-workbench.vs .ade-popover-effort-desc {
+	color: #475569;
+}
+
+.monaco-workbench.hc-light .ade-wb-pop-tab,
+.monaco-workbench.hc-light .ade-wb-author-text,
+.monaco-workbench.hc-light .ade-edge-history-subtitle,
+.monaco-workbench.hc-light .ade-edge-transfer-time,
+.monaco-workbench.hc-light .ade-edge-field-key,
+.monaco-workbench.hc-light .ade-edge-section-label,
+.monaco-workbench.hc-light .ade-edge-history-item-summary,
+.monaco-workbench.hc-light .ade-edge-task-card-summary,
+.monaco-workbench.hc-light .ade-wb-item-summary,
+.monaco-workbench.hc-light .ade-edge-history-muted,
+.monaco-workbench.hc-light .ade-popover-label,
+.monaco-workbench.hc-light .ade-popover-option-secondary,
+.monaco-workbench.hc-light .ade-popover-effort-desc {
+	color: #334155;
+}
+
+.monaco-workbench.vs .ade-wb-pop-tab.is-active,
+.monaco-workbench.vs .ade-popover-effort-pill.is-active {
+	color: #0369a1;
+	background: rgba(2, 132, 199, 0.10);
+	border-color: rgba(2, 132, 199, 0.32);
+}
+
+.monaco-workbench.hc-light .ade-wb-pop-tab.is-active,
+.monaco-workbench.hc-light .ade-popover-effort-pill.is-active {
+	color: #0c4a6e;
+	background: rgba(12, 74, 110, 0.10);
+	border-color: rgba(12, 74, 110, 0.38);
+}
+
+.monaco-workbench.vs .ade-wb-migration-banner,
+.monaco-workbench.vs .ade-wb-status-banner {
+	background: #f0f9ff;
+	border-color: rgba(2, 132, 199, 0.28);
+	color: #075985;
+}
+
+.monaco-workbench.hc-light .ade-wb-migration-banner,
+.monaco-workbench.hc-light .ade-wb-status-banner {
+	background: #f0f9ff;
+	border-color: rgba(12, 74, 110, 0.42);
+	color: #0c4a6e;
+}
+
+.monaco-workbench.vs .ade-wb-status-banner.is-ok {
+	background: #ecfdf5;
+	border-color: rgba(5, 150, 105, 0.28);
+	color: #065f46;
+}
+
+.monaco-workbench.hc-light .ade-wb-status-banner.is-ok {
+	background: #ecfdf5;
+	border-color: rgba(6, 78, 59, 0.42);
+	color: #064e3b;
+}
+
+.monaco-workbench.vs .ade-wb-status-banner.is-error,
+.monaco-workbench.vs .ade-wb-migration-banner.state-failed {
+	background: #fef2f2;
+	border-color: rgba(220, 38, 38, 0.30);
+	color: #991b1b;
+}
+
+.monaco-workbench.hc-light .ade-wb-status-banner.is-error,
+.monaco-workbench.hc-light .ade-wb-migration-banner.state-failed {
+	background: #fef2f2;
+	border-color: rgba(127, 29, 29, 0.42);
+	color: #7f1d1d;
+}
+
+.monaco-workbench.vs .ade-popover-input,
+.monaco-workbench.vs .ade-popover-textarea,
+.monaco-workbench.vs input.ade-wb-limit-input,
+.monaco-workbench.vs input.ade-mission-emp-popover-input {
+	background: #ffffff;
+	border-color: rgba(15, 23, 42, 0.14);
+	color: #0f172a;
+}
+
+.monaco-workbench.hc-light .ade-popover-input,
+.monaco-workbench.hc-light .ade-popover-textarea,
+.monaco-workbench.hc-light input.ade-wb-limit-input,
+.monaco-workbench.hc-light input.ade-mission-emp-popover-input {
+	background: #ffffff;
+	border-color: rgba(15, 23, 42, 0.32);
+	color: #0f172a;
+}
+
+.monaco-workbench.vs .ade-popover-input::placeholder,
+.monaco-workbench.vs .ade-popover-textarea::placeholder,
+.monaco-workbench.vs input.ade-wb-limit-input::placeholder,
+.monaco-workbench.vs input.ade-mission-emp-popover-input::placeholder {
+	color: #475569;
+	opacity: 1;
+}
+
+.monaco-workbench.hc-light .ade-popover-input::placeholder,
+.monaco-workbench.hc-light .ade-popover-textarea::placeholder,
+.monaco-workbench.hc-light input.ade-wb-limit-input::placeholder,
+.monaco-workbench.hc-light input.ade-mission-emp-popover-input::placeholder {
+	color: #334155;
+	opacity: 1;
+}
+
+.monaco-workbench.vs input.ade-wb-limit-input:focus,
+.monaco-workbench.hc-light input.ade-wb-limit-input:focus,
+.monaco-workbench.vs input.ade-mission-emp-popover-input:focus,
+.monaco-workbench.hc-light input.ade-mission-emp-popover-input:focus {
+	border-color: #0284c7;
+}
+
+.monaco-workbench.vs button.ade-wb-mini-btn,
+.monaco-workbench.hc-light button.ade-wb-mini-btn {
+	background: #ffffff;
+	border-color: rgba(15, 23, 42, 0.13);
+	color: #334155;
+}
+
+.monaco-workbench.vs button.ade-wb-mini-btn:hover:not(:disabled),
+.monaco-workbench.hc-light button.ade-wb-mini-btn:hover:not(:disabled) {
+	background: #f1f5f9;
+	border-color: rgba(15, 23, 42, 0.22);
+	color: #0f172a;
+}
+
+.monaco-workbench.vs button.ade-edge-load-detail-btn {
+	background: rgba(2, 132, 199, 0.09);
+	border-color: rgba(2, 132, 199, 0.26);
+	color: #0369a1;
+}
+
+.monaco-workbench.hc-light button.ade-edge-load-detail-btn {
+	background: rgba(12, 74, 110, 0.10);
+	border-color: rgba(12, 74, 110, 0.36);
+	color: #0c4a6e;
+}
+
+.monaco-workbench.vs button.ade-edge-load-detail-btn:hover:not(:disabled),
+.monaco-workbench.hc-light button.ade-edge-load-detail-btn:hover:not(:disabled) {
+	background: rgba(12, 74, 110, 0.16);
+	border-color: rgba(12, 74, 110, 0.48);
+	color: #0c4a6e;
+}
+
+.monaco-workbench.hc-light .ade-popover-locked-banner {
+	color: #78350f;
+}
+
+.monaco-workbench.hc-light .ade-popover-footer {
+	background: #ffffff;
+}
+
+.monaco-workbench.vs .ade-popover-engine-option.is-active,
+.monaco-workbench.hc-light .ade-popover-engine-option.is-active {
+	background: rgba(2, 132, 199, 0.09);
+	border-color: rgba(2, 132, 199, 0.28);
+	color: #0f172a;
+}
+
+.monaco-workbench.vs .ade-canvas-context-menu-item.is-danger,
+.monaco-workbench.vs .ade-popover-inline-error {
+	color: #b91c1c;
+}
+
+.monaco-workbench.hc-light .ade-canvas-context-menu-item.is-danger,
+.monaco-workbench.hc-light .ade-popover-inline-error {
+	color: #7f1d1d;
+}
+
+.monaco-workbench.vs .ade-popover-swatch-btn.is-active,
+.monaco-workbench.hc-light .ade-popover-swatch-btn.is-active {
+	border-color: #ffffff;
+	box-shadow: 0 0 0 2px #0284c7;
+}
+
+.monaco-workbench.vs button.ade-popover-manage-hosts-btn,
+.monaco-workbench.hc-light button.ade-popover-manage-hosts-btn {
+	background: #f8fafc;
+	border-color: rgba(15, 23, 42, 0.12);
+	color: #1e293b;
+}
+
+.monaco-workbench.vs button.ade-popover-manage-hosts-btn:hover,
+.monaco-workbench.hc-light button.ade-popover-manage-hosts-btn:hover {
+	background: #f1f5f9;
+	border-color: rgba(15, 23, 42, 0.22);
+	color: #0f172a;
+}
+
+.monaco-workbench.hc-light .ade-mission-emp-popover .ade-mission-model-current-pill {
+	background: #f1f5f9;
+	border-color: rgba(15, 23, 42, 0.14);
+	color: #334155;
+}
+
+.monaco-workbench.hc-light .ade-mission-emp-popover .ade-glass-select-search-wrap,
+.monaco-workbench.hc-light .ade-mission-emp-popover .ade-popover-input {
+	background: #f8fafc;
+	border-color: rgba(15, 23, 42, 0.18);
+	color: #0f172a;
+}
+
+.monaco-workbench.hc-light .ade-mission-emp-popover .ade-glass-select-search-wrap:focus-within,
+.monaco-workbench.hc-light .ade-mission-emp-popover .ade-popover-input:focus {
+	background: #ffffff;
+	border-color: #0284c7;
+}
+
+.monaco-workbench.hc-light .ade-mission-emp-popover .ade-glass-select-group-header {
+	color: #334155;
+	border-top-color: rgba(15, 23, 42, 0.14);
+}
+
+.monaco-workbench.hc-light .ade-mission-emp-popover .ade-glass-select-group-count {
+	background: #f1f5f9;
+	color: #1e293b;
+}
+
+.monaco-workbench.hc-light .ade-mission-emp-popover .ade-glass-select-option:hover:not(:disabled) {
+	background: #f1f5f9;
+}
+
+.monaco-workbench.hc-light .ade-mission-emp-popover .ade-glass-select-option.is-selected {
+	background: rgba(12, 74, 110, 0.10);
+	border-color: rgba(12, 74, 110, 0.38);
+	color: #0c4a6e;
+}
+
+.monaco-workbench.vs .ade-popover-option-check,
+.monaco-workbench.vs .ade-mission-emp-popover .ade-glass-select-option-check,
+.monaco-workbench.vs .ade-mission-emp-popover .ade-popover-option-check {
+	color: #0369a1;
+}
+
+.monaco-workbench.hc-light .ade-mission-emp-popover .ade-glass-select-option-check,
+.monaco-workbench.hc-light .ade-mission-emp-popover .ade-popover-option-check,
+.monaco-workbench.hc-light .ade-popover-option-check {
+	color: #0c4a6e;
+}
+
+.monaco-workbench.hc-light .ade-mission-token-action-btn.primary {
+	background: rgba(12, 74, 110, 0.12);
+	border-color: rgba(12, 74, 110, 0.52);
+	color: #0c4a6e;
+}
+
+.monaco-workbench.hc-light .ade-mission-token-action-btn.danger {
+	background: rgba(127, 29, 29, 0.10);
+	border-color: rgba(127, 29, 29, 0.42);
+	color: #7f1d1d;
 }

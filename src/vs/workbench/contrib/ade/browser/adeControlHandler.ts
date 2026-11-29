@@ -29,6 +29,20 @@ import {
 	IAdeOutboxDeliveryItem,
 } from '../../../../platform/ade/common/adeControlCenterIpc.js';
 import {
+	ADE_DAILY_BILLING_STORAGE_KEY,
+	ADE_SESSION_BILLING_STORAGE_KEY,
+	clearAdeSessionBilling,
+	hydrateAdeBillingFromStorage,
+	IAdeTurnBillingUsage,
+	recordAdeTurnBilling,
+	serializeAdeDailyBilling,
+	serializeAdeSessionBilling,
+} from '../../../../platform/ade/common/adeBillingStore.js';
+import {
+	ADE_MODEL_PRICING_OVERRIDES_CONFIG_KEY,
+	AdeModelPricingOverrides,
+} from '../../../../platform/ade/common/adeModelPricing.js';
+import {
 	AdeTicketDeliveryMode,
 	IAdeProjectHostEntry,
 	isAdeEffortLevel,
@@ -37,6 +51,7 @@ import { CommandsRegistry, ICommandService } from '../../../../platform/commands
 import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
 import { ExtensionIdentifier } from '../../../../platform/extensions/common/extensions.js';
 import { IInstantiationService, ServiceIdentifier, ServicesAccessor } from '../../../../platform/instantiation/common/instantiation.js';
+import { IStorageService, StorageScope, StorageTarget } from '../../../../platform/storage/common/storage.js';
 import { IWorkbenchContribution, registerWorkbenchContribution2, WorkbenchPhase } from '../../../common/contributions.js';
 import { IExtensionService } from '../../../services/extensions/common/extensions.js';
 import { IChatService, ResponseModelState } from '../../chat/common/chatService/chatService.js';
@@ -134,6 +149,41 @@ function mapThinkingEffort(rawThinking: unknown): string | undefined {
 	return norm;
 }
 
+const CLOUD_HOSTS_LIST_CACHE_TTL_MS = 5_000;
+const cloudHostsListCache = new WeakMap<IAdeCloudHostBackendService, {
+	hosts: readonly IAdeCloudHost[];
+	fetchedAt: number;
+	inflight?: Promise<readonly IAdeCloudHost[]>;
+}>();
+
+async function listCloudHostsCached(cloudHosts: IAdeCloudHostBackendService): Promise<readonly IAdeCloudHost[]> {
+	const now = Date.now();
+	const cached = cloudHostsListCache.get(cloudHosts);
+	if (cached && (now - cached.fetchedAt) < CLOUD_HOSTS_LIST_CACHE_TTL_MS) {
+		return cached.hosts;
+	}
+	if (cached?.inflight) {
+		return cached.inflight;
+	}
+	const inflight = cloudHosts.listHosts().then(
+		hosts => {
+			cloudHostsListCache.set(cloudHosts, { hosts, fetchedAt: Date.now() });
+			return hosts;
+		},
+		() => {
+			const fallback = cached?.hosts ?? [];
+			cloudHostsListCache.set(cloudHosts, { hosts: fallback, fetchedAt: Date.now() });
+			return fallback;
+		},
+	);
+	cloudHostsListCache.set(cloudHosts, {
+		hosts: cached?.hosts ?? [],
+		fetchedAt: cached?.fetchedAt ?? 0,
+		inflight,
+	});
+	return inflight;
+}
+
 /**
  * Resolves the workspace folder/cwd URI for an ADE employee (`file://` on local host,
  * `aexus-ssh://<alias>/...` on remote SSH Cloud Hosts, even if the parent Project folder is local).
@@ -141,19 +191,25 @@ function mapThinkingEffort(rawThinking: unknown): string | undefined {
 export async function resolveEmployeeWorkspaceCwdUri(input: {
 	readonly host: string;
 	readonly folderUri?: string;
+	readonly workspaceCwd?: string;
 	readonly bundle?: IAdeAgentLaunchBundle;
 	readonly projectHosts?: readonly IAdeProjectHostEntry[];
 	readonly cloudHosts?: IAdeCloudHostBackendService;
+	readonly cachedCloudHosts?: readonly IAdeCloudHost[];
 }): Promise<string> {
 	const rawHost = (input.bundle?.host || input.host || 'local').trim();
 	const parsedFolder = input.folderUri ? toUri(input.folderUri) : undefined;
+	const explicitWorkspaceCwd = (input.workspaceCwd || input.bundle?.workspaceCwd || '').trim();
 
 	if (!rawHost || rawHost === 'local') {
+		if (input.workspaceCwd?.trim()) {
+			return URI.file(input.workspaceCwd.trim()).toString();
+		}
 		if (parsedFolder?.scheme === Schemas.file) {
 			return parsedFolder.toString();
 		}
-		if (input.bundle?.workspaceCwd) {
-			return URI.file(input.bundle.workspaceCwd).toString();
+		if (explicitWorkspaceCwd) {
+			return URI.file(explicitWorkspaceCwd).toString();
 		}
 		return parsedFolder?.toString() ?? URI.file('/').toString();
 	}
@@ -165,10 +221,11 @@ export async function resolveEmployeeWorkspaceCwdUri(input: {
 		|| h.ssh_alias.toLowerCase() === lowerHost,
 	);
 	let matchedCloud: IAdeCloudHost | undefined;
-	if (input.cloudHosts) {
-		const all = await input.cloudHosts.listHosts().catch(() => [] as readonly IAdeCloudHost[]);
+	const allHosts = input.cachedCloudHosts
+		?? (input.cloudHosts ? await listCloudHostsCached(input.cloudHosts) : undefined);
+	if (allHosts) {
 		const preferredAlias = (input.bundle?.sshAlias || projHost?.ssh_alias || rawHost).toLowerCase();
-		matchedCloud = all.find(h =>
+		matchedCloud = allHosts.find(h =>
 			h.alias.toLowerCase() === preferredAlias
 			|| h.hostName === rawHost
 			|| h.id === rawHost,
@@ -185,12 +242,12 @@ export async function resolveEmployeeWorkspaceCwdUri(input: {
 	const osKind: AdeCloudHostOs = matchedCloud?.os ?? projHost?.os_kind ?? 'linux';
 
 	let remoteDir: string;
-	if (input.bundle?.workspaceCwd && (input.bundle.sshAlias || !parsedFolder || parsedFolder.scheme === AEXUS_SSH_SCHEME || !input.bundle.workspaceCwd.startsWith('/Users/'))) {
-		remoteDir = input.bundle.workspaceCwd;
+	if (explicitWorkspaceCwd && (input.bundle?.sshAlias || !parsedFolder || parsedFolder.scheme === AEXUS_SSH_SCHEME || !explicitWorkspaceCwd.startsWith('/Users/'))) {
+		remoteDir = explicitWorkspaceCwd;
 	} else if (parsedFolder?.scheme === AEXUS_SSH_SCHEME && parsedFolder.authority.toLowerCase() === sshAlias.toLowerCase()) {
 		remoteDir = parsedFolder.path || '/';
-	} else if (input.bundle?.workspaceCwd) {
-		remoteDir = input.bundle.workspaceCwd;
+	} else if (explicitWorkspaceCwd) {
+		remoteDir = explicitWorkspaceCwd;
 	} else if (matchedCloud?.defaultDirectory) {
 		remoteDir = matchedCloud.defaultDirectory;
 	} else if (projHost?.remote_home) {
@@ -256,37 +313,162 @@ registerCommandSafe('aexus.ade.resolveEmployeeSessionMeta', async (accessor: Ser
 	if (!controlCenter || !projectId || !agentId) {
 		return undefined;
 	}
-	const [snapshot, bundle] = await Promise.all([
-		controlCenter.getProjectSnapshot(projectId).catch(() => undefined),
-		controlCenter.issueAgentLaunchBundle(projectId, agentId).catch(() => undefined),
-	]);
-	const agent = snapshot?.agents.find(a => a.agent_id === agentId);
-	if (!agent && !bundle) {
+	const snapshot = await controlCenter.getProjectSnapshot(projectId).catch(() => undefined);
+	const emp = snapshot?.agents.find(a => a.agent_id === agentId);
+	if (!emp) {
 		return undefined;
 	}
-	const host = agent?.host ?? bundle?.host ?? 'local';
+	const host = emp.host || 'local';
+	const empWorktreePath = typeof (emp as { readonly worktree_path?: unknown }).worktree_path === 'string'
+		? ((emp as unknown as { readonly worktree_path: string }).worktree_path).trim()
+		: '';
+	const projWorkspacePath = typeof (snapshot as { readonly project?: { readonly workspace_path?: unknown } } | undefined)?.project?.workspace_path === 'string'
+		? ((snapshot as unknown as { readonly project: { readonly workspace_path: string } }).project.workspace_path).trim()
+		: '';
+	const explicitWorkspacePath = empWorktreePath || projWorkspacePath || '';
 	const workspaceCwdUri = await resolveEmployeeWorkspaceCwdUri({
 		host,
 		folderUri: snapshot?.meta.folder_uri,
-		bundle,
+		...(explicitWorkspacePath ? { workspaceCwd: explicitWorkspacePath } : {}),
 		projectHosts: snapshot?.hosts,
 		cloudHosts,
 	});
-	const sessionStarted = agent ? agent.session_started : undefined;
+	const sessionStarted = emp.session_started;
 	return {
-		agentId: agent?.agent_id ?? agentId,
-		name: agent?.name ?? bundle?.name,
+		agentId: emp.agent_id,
+		name: emp.name,
 		host,
-		engine: agent?.engine ?? bundle?.engine,
+		engine: emp.engine,
 		sessionStarted,
-		sessionResource: agent?.session_resource ?? bundle?.sessionResource,
+		sessionResource: emp.session_resource ?? buildAdeEmployeeSessionUri(emp.engine, projectId, emp.agent_id).toString(),
 		workspaceCwdUri,
-		model: agent?.model ?? bundle?.model,
-		effort: agent?.effort ?? bundle?.effort,
+		model: emp.model,
+		effort: emp.effort,
 		nativeSessionId: sessionStarted === false
-			? (agent?.native_session_id ?? undefined)
-			: (agent?.native_session_id ?? bundle?.nativeSessionId),
+			? (emp.native_session_id ?? undefined)
+			: emp.native_session_id,
 	};
+});
+
+function persistBillingStoreToStorage(storageService: IStorageService | undefined): void {
+	if (!storageService) {
+		return;
+	}
+	try {
+		storageService.store(
+			ADE_SESSION_BILLING_STORAGE_KEY,
+			serializeAdeSessionBilling(),
+			StorageScope.APPLICATION,
+			StorageTarget.MACHINE,
+		);
+		storageService.store(
+			ADE_DAILY_BILLING_STORAGE_KEY,
+			serializeAdeDailyBilling(),
+			StorageScope.APPLICATION,
+			StorageTarget.MACHINE,
+		);
+	} catch {
+		// Ignore storage quota errors
+	}
+}
+
+function hydrateBillingStoreFromService(storageService: IStorageService | undefined): void {
+	if (!storageService) {
+		return;
+	}
+	hydrateAdeBillingFromStorage(
+		storageService.get(ADE_SESSION_BILLING_STORAGE_KEY, StorageScope.APPLICATION),
+		storageService.get(ADE_DAILY_BILLING_STORAGE_KEY, StorageScope.APPLICATION),
+	);
+}
+
+registerCommandSafe('aexus.ade.recordTurnUsage', (accessor: ServicesAccessor, rawPayload?: unknown) => {
+	if (!rawPayload || typeof rawPayload !== 'object') {
+		return undefined;
+	}
+	const payload = rawPayload as {
+		sessionResource?: unknown;
+		projectId?: unknown;
+		agentId?: unknown;
+		nativeSessionId?: unknown;
+		engineId?: unknown;
+		model?: unknown;
+		reasoningEffort?: unknown;
+		turnId?: unknown;
+		isInterim?: unknown;
+		usage?: IAdeTurnBillingUsage;
+	};
+	const usage = payload.usage;
+	if (!usage || typeof usage !== 'object') {
+		return undefined;
+	}
+	const storageService = tryGetService(accessor, IStorageService);
+	const configService = tryGetService(accessor, IConfigurationService);
+	hydrateBillingStoreFromService(storageService);
+
+	const sessionResource = typeof payload.sessionResource === 'string' && payload.sessionResource.trim()
+		? payload.sessionResource.trim()
+		: undefined;
+	let projectId = typeof payload.projectId === 'string' && payload.projectId.trim()
+		? payload.projectId.trim()
+		: undefined;
+	let agentId = typeof payload.agentId === 'string' && payload.agentId.trim()
+		? payload.agentId.trim()
+		: undefined;
+	if ((!projectId || !agentId) && sessionResource) {
+		try {
+			const parsed = parseAdeEmployeeSessionUri(URI.parse(sessionResource));
+			if (parsed) {
+				projectId ??= parsed.projectId;
+				agentId ??= parsed.agentId;
+			}
+		} catch {
+			// Ignore malformed URI
+		}
+	}
+	const nativeSessionId = typeof payload.nativeSessionId === 'string' && payload.nativeSessionId.trim()
+		? payload.nativeSessionId.trim()
+		: undefined;
+	const engineId = typeof payload.engineId === 'string' && payload.engineId.trim()
+		? payload.engineId.trim()
+		: undefined;
+	const model = typeof payload.model === 'string' && payload.model.trim()
+		? payload.model.trim()
+		: undefined;
+	const reasoningEffort = typeof payload.reasoningEffort === 'string' && payload.reasoningEffort.trim()
+		? payload.reasoningEffort.trim()
+		: undefined;
+	const turnId = typeof payload.turnId === 'string' && payload.turnId.trim()
+		? payload.turnId.trim()
+		: undefined;
+	const isInterim = Boolean(payload.isInterim);
+	const overrides = configService?.getValue<AdeModelPricingOverrides>(ADE_MODEL_PRICING_OVERRIDES_CONFIG_KEY);
+
+	const summary = recordAdeTurnBilling({
+		sessionResource,
+		projectId,
+		agentId,
+		nativeSessionId,
+		engineId,
+		model,
+		reasoningEffort,
+		turnId,
+		isInterim,
+		usage,
+		overrides,
+	});
+	if (!isInterim) {
+		persistBillingStoreToStorage(storageService);
+	}
+	if (projectId && agentId) {
+		recordAdeTurnContextUsage({
+			projectId,
+			agentId,
+			nativeSessionId,
+			usage,
+		});
+	}
+	return summary;
 });
 
 registerCommandSafe('aexus.ade.markAgentSessionStarting', async (accessor: ServicesAccessor, rawProjectId?: unknown, rawAgentId?: unknown, rawSessionResource?: unknown) => {
@@ -399,7 +581,10 @@ export function isAdeOpenChatTicketPrompt(text: string | undefined): boolean {
 	if (typeof text !== 'string') {
 		return false;
 	}
-	return text.startsWith(ADE_TICKET_PREFIX_START) || text.startsWith(ADE_RENDERED_TICKET_HISTORY_PREFIX);
+	const trimmed = text.trimStart();
+	return trimmed.startsWith(ADE_TICKET_PREFIX_START)
+		|| trimmed.startsWith(`\`${ADE_TICKET_PREFIX_START}`)
+		|| trimmed.startsWith(ADE_RENDERED_TICKET_HISTORY_PREFIX);
 }
 
 export interface IAdeOpenChatTicketDispatchInput {
@@ -1089,6 +1274,7 @@ export class AdeOutboxBridgeContribution extends Disposable implements IWorkbenc
 	private readonly cloudHosts: IAdeCloudHostBackendService | undefined;
 	private readonly chatService: IChatService | undefined;
 	private readonly configurationService: IConfigurationService | undefined;
+	private readonly storageService: IStorageService | undefined;
 	private readonly adeEditors: IAdeEditorService | undefined;
 	private readonly openChatScheduler: AdeOpenChatTicketScheduler;
 	private windowIdPromise: Promise<number> | undefined;
@@ -1109,13 +1295,15 @@ export class AdeOutboxBridgeContribution extends Disposable implements IWorkbenc
 		super();
 		this.openChatScheduler = new AdeOpenChatTicketScheduler();
 		activeWindowOpenChatScheduler = this.openChatScheduler;
-		[this.controlCenter, this.cloudHosts, this.chatService, this.configurationService, this.adeEditors] = instantiationService.invokeFunction(accessor => [
+		[this.controlCenter, this.cloudHosts, this.chatService, this.configurationService, this.storageService, this.adeEditors] = instantiationService.invokeFunction(accessor => [
 			tryGetService(accessor, IAdeControlCenterService),
 			tryGetService(accessor, IAdeCloudHostBackendService),
 			tryGetService(accessor, IChatService),
 			tryGetService(accessor, IConfigurationService),
+			tryGetService(accessor, IStorageService),
 			tryGetService(accessor, IAdeEditorService),
 		] as const);
+		hydrateBillingStoreFromService(this.storageService);
 
 		if (this.chatService?.onDidAcceptRequest) {
 			this._register(this.chatService.onDidAcceptRequest(evt => {
@@ -1168,6 +1356,8 @@ export class AdeOutboxBridgeContribution extends Disposable implements IWorkbenc
 			}));
 			this._register(this.controlCenter.onDidDisposeAgentRuntime(evt => {
 				clearAdeAgentContextUsage(evt.projectId, evt.agentId);
+				clearAdeSessionBilling(evt.sessionResource, evt.projectId, evt.agentId);
+				persistBillingStoreToStorage(this.storageService);
 				this.enqueueDisposeAgentRuntime(evt);
 			}));
 			void this.pumpOutbox();
@@ -1391,6 +1581,21 @@ export class AdeOutboxBridgeContribution extends Disposable implements IWorkbenc
 					nativeSessionId: res.nativeSessionId ?? bundle.nativeSessionId,
 					usage: res.usage,
 				});
+				const overrides = this.configurationService?.getValue<AdeModelPricingOverrides>(ADE_MODEL_PRICING_OVERRIDES_CONFIG_KEY);
+				recordAdeTurnBilling({
+					sessionResource: bundle.sessionResource,
+					projectId: item.projectId,
+					agentId: item.targetAgentId,
+					nativeSessionId: res.nativeSessionId ?? bundle.nativeSessionId,
+					engineId: bundle.engine,
+					model: bundle.model,
+					reasoningEffort: bundle.effort,
+					turnId: item.deliveryId,
+					isInterim: false,
+					usage: res.usage,
+					overrides,
+				});
+				persistBillingStoreToStorage(this.storageService);
 			}
 			if (res?.nativeSessionId) {
 				await controlCenter.markAgentSessionStarted(item.projectId, item.targetAgentId, {

@@ -551,6 +551,9 @@ export class TerminalService extends Disposable implements ITerminalService {
 		}
 		const group = lastInstance?.then(instance => {
 			const g = this._terminalGroupService.getGroupForInstance(instance);
+			if (tabLayout.gridDimensions && (tabLayout.gridDimensions.rows > 1 || tabLayout.gridDimensions.cols > 1)) {
+				g?.arrangeAsGrid?.(tabLayout.gridDimensions.rows, tabLayout.gridDimensions.cols);
+			}
 			g?.resizePanes(tabLayout.terminals.map(terminal => terminal.relativeSize));
 			return g;
 		});

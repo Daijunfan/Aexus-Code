@@ -37,8 +37,10 @@ import {
 	posixQuote,
 	probeRemoteEngines,
 	psSingleQuote,
+	readRemoteFileCached,
 	readRemoteTextFile,
 	readRemoteTextFilesBatch,
+	getRemoteTranscriptCacheStats,
 	registerCloudTransportBridge,
 	remotePathToFileUrl,
 	resolveRemoteRealpath,
@@ -1586,6 +1588,105 @@ if (rIdx !== -1 && argv.includes('-N')) {
 			disposeAllRemoteControlBridges();
 			await new Promise<void>(resolve => localServer.close(() => resolve()));
 			fs.rmSync(slowDir, { recursive: true, force: true });
+		}
+	});
+});
+
+describe('readRemoteFileCached & resolveRemoteRealpath singleflight', () => {
+	test('gzip-compresses large remote transcripts (>=4KB), returns cached content on unchanged mtime/size, and re-downloads on file update', async () => {
+		clearCloudTransportCaches();
+		const dir = fs.mkdtempSync(path.join(testRoot, 'cached-transcript-'));
+		const transcriptFile = path.join(dir, 'session-large.jsonl');
+		const line = JSON.stringify({ type: 'assistant', message: { content: 'A'.repeat(200) } });
+		const initialContent = Array.from({ length: 60 }, (_, i) => `${line.slice(0, -1)},"idx":${i}}`).join('\n') + '\n';
+		assert.ok(Buffer.byteLength(initialContent, 'utf8') > 10_000, 'test payload should exceed 4KB gzip threshold');
+		fs.writeFileSync(transcriptFile, initialContent, 'utf8');
+
+		const transferSizes: number[] = [];
+		const countingSsh = writeExecutable(path.join(dir, 'counting-ssh.cjs'), `#!/usr/bin/env node
+'use strict';
+const cp = require('node:child_process');
+const fs = require('node:fs');
+const argv = process.argv.slice(2);
+const sep = argv.indexOf('--');
+const remoteCmd = argv[sep + 2];
+const child = cp.spawn('sh', ['-c', remoteCmd], { stdio: ['pipe', 'pipe', 'pipe'] });
+let bytes = 0;
+child.stdout.on('data', chunk => { bytes += chunk.byteLength; process.stdout.write(chunk); });
+child.stderr.pipe(process.stderr);
+child.on('exit', code => {
+	fs.appendFileSync(${JSON.stringify(path.join(dir, 'bytes.log'))}, String(bytes) + '\\n');
+	process.exit(code ?? 1);
+});
+`);
+
+		try {
+			const target = makeTarget('gz-cache-host', { sshExecutable: countingSsh });
+
+			// 1. Cold read: transfers gzip-compressed bytes (much smaller than raw 14KB!)
+			const first = await readRemoteFileCached(target, transcriptFile);
+			assert.equal(first, initialContent);
+			const statsAfterFirst = getRemoteTranscriptCacheStats();
+			assert.equal(statsAfterFirst.entries, 1);
+
+			// 2. Second read of unchanged file: transfers only ~18-byte __AEX_UNCHANGED__ marker!
+			const second = await readRemoteFileCached(target, transcriptFile);
+			assert.equal(second, initialContent);
+
+			// 3. Mutate file (size + mtime change): automatically re-downloads fresh content!
+			const updatedContent = initialContent + JSON.stringify({ type: 'user', message: { content: 'follow-up turn' } }) + '\n';
+			fs.writeFileSync(transcriptFile, updatedContent, 'utf8');
+			const futureTime = new Date(Date.now() + 5000);
+			fs.utimesSync(transcriptFile, futureTime, futureTime);
+			const third = await readRemoteFileCached(target, transcriptFile);
+			assert.equal(third, updatedContent);
+
+			const logged = fs.readFileSync(path.join(dir, 'bytes.log'), 'utf8').trim().split('\n').map(Number);
+			transferSizes.push(...logged);
+			assert.equal(transferSizes.length, 3);
+			assert.ok(transferSizes[0] < Buffer.byteLength(initialContent, 'utf8') / 3, `Expected gzip transfer (${transferSizes[0]}B) to be >3x smaller than raw (${Buffer.byteLength(initialContent, 'utf8')}B)`);
+			assert.ok(transferSizes[1] < 64, `Expected unchanged hit transfer (${transferSizes[1]}B) to be tiny __AEX_UNCHANGED__ marker`);
+			assert.ok(transferSizes[2] > transferSizes[1], 'Expected mutated file to transfer updated gzip payload');
+		} finally {
+			clearCloudTransportCaches('gz-cache-host');
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test('resolveRemoteRealpath coalesces concurrent requests via singleflight', async () => {
+		clearCloudTransportCaches();
+		const dir = fs.mkdtempSync(path.join(testRoot, 'realpath-sf-'));
+		const countLog = path.join(dir, 'calls.log');
+		const sfSsh = writeExecutable(path.join(dir, 'sf-ssh.cjs'), `#!/usr/bin/env node
+'use strict';
+const cp = require('node:child_process');
+const fs = require('node:fs');
+fs.appendFileSync(${JSON.stringify(countLog)}, '1\\n');
+const argv = process.argv.slice(2);
+const sep = argv.indexOf('--');
+const remoteCmd = argv[sep + 2];
+setTimeout(() => {
+	const child = cp.spawn('sh', ['-c', remoteCmd], { stdio: 'inherit' });
+	child.on('exit', code => process.exit(code ?? 1));
+}, 40);
+`);
+		try {
+			const target = makeTarget('sf-realpath-host', { sshExecutable: sfSsh });
+			const results = await Promise.all([
+				resolveRemoteRealpath(target, dir),
+				resolveRemoteRealpath(target, dir),
+				resolveRemoteRealpath(target, dir),
+				resolveRemoteRealpath(target, dir),
+			]);
+			const expected = fs.realpathSync(dir);
+			for (const r of results) {
+				assert.equal(r, expected);
+			}
+			const callCount = fs.readFileSync(countLog, 'utf8').trim().split('\n').filter(Boolean).length;
+			assert.equal(callCount, 1, 'Concurrent resolveRemoteRealpath calls must coalesce into 1 SSH invocation');
+		} finally {
+			clearCloudTransportCaches('sf-realpath-host');
+			fs.rmSync(dir, { recursive: true, force: true });
 		}
 	});
 });

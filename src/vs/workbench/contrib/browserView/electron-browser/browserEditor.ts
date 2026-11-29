@@ -34,6 +34,13 @@ export const CONTEXT_BROWSER_FOCUSED = new RawContextKey<boolean>('browserFocuse
 export const CONTEXT_BROWSER_HAS_URL = new RawContextKey<boolean>('browserHasUrl', false, localize('browser.hasUrl', "Whether the browser has a URL loaded"));
 export const CONTEXT_BROWSER_HAS_ERROR = new RawContextKey<boolean>('browserHasError', false, localize('browser.hasError', "Whether the browser has a load error"));
 
+export const BROWSER_HIDDEN_FRAME_RATE = 4;
+export const BROWSER_VISIBLE_FRAME_RATE = 60;
+
+interface IFrameRateThrottleableBrowserModel {
+	setFrameRate?(frameRate: number): void | Promise<void>;
+}
+
 /** Context key expression matching when the browser editor is the active editor. */
 export const BROWSER_EDITOR_ACTIVE = ContextKeyExpr.equals('activeEditor', BrowserEditorInput.EDITOR_ID);
 
@@ -441,6 +448,11 @@ export class BrowserEditor extends EditorPane {
 
 	private readonly _inputDisposables = this._register(new DisposableStore());
 	private _currentPadding: { top: number; right: number; bottom: number; left: number } = { top: 0, right: 0, bottom: 0, left: 0 };
+	private _isEditorVisible = true;
+	private _targetFrameRate = BROWSER_VISIBLE_FRAME_RATE;
+
+	get isEditorVisible(): boolean { return this._isEditorVisible; }
+	get targetFrameRate(): number { return this._targetFrameRate; }
 
 	override get input(): BrowserEditorInput | undefined { return super.input as BrowserEditorInput | undefined; }
 
@@ -573,6 +585,7 @@ export class BrowserEditor extends EditorPane {
 
 		this._model = model;
 		this._onDidChangeModel.fire({ model, isNew });
+		this._applyVisibilityFrameRate(this._isEditorVisible);
 
 		this._hasUrlContext.set(!!model.url);
 		this._hasErrorContext.set(!!model.error);
@@ -625,8 +638,22 @@ export class BrowserEditor extends EditorPane {
 	}
 
 	protected override setEditorVisible(visible: boolean): void {
+		this._isEditorVisible = visible;
+		this._applyVisibilityFrameRate(visible);
 		for (const c of this._contributionInstances.values()) {
 			c.onPaneVisibilityChanged(visible);
+		}
+	}
+
+	private _applyVisibilityFrameRate(visible: boolean): void {
+		const targetFps = visible ? BROWSER_VISIBLE_FRAME_RATE : BROWSER_HIDDEN_FRAME_RATE;
+		this._targetFrameRate = targetFps;
+		if (this._browserContainer) {
+			this._browserContainer.dataset.frameRate = String(targetFps);
+		}
+		const throttleable = this._model as (IBrowserViewModel & IFrameRateThrottleableBrowserModel) | undefined;
+		if (throttleable && typeof throttleable.setFrameRate === 'function') {
+			void Promise.resolve(throttleable.setFrameRate(targetFps)).catch(() => { });
 		}
 	}
 
@@ -762,6 +789,11 @@ export class BrowserEditor extends EditorPane {
 		this._inputDisposables.clear();
 
 		if (this._model) {
+			// Restore normal frame rate on detach so a hot-pooled model does not remain throttled.
+			const throttleable = this._model as IBrowserViewModel & IFrameRateThrottleableBrowserModel;
+			if (this._targetFrameRate !== BROWSER_VISIBLE_FRAME_RATE && typeof throttleable.setFrameRate === 'function') {
+				void Promise.resolve(throttleable.setFrameRate(BROWSER_VISIBLE_FRAME_RATE)).catch(() => { });
+			}
 			this._model = undefined;
 			this._onDidChangeModel.fire({ model: undefined, isNew: false });
 		}

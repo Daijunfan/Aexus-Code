@@ -961,25 +961,29 @@
 	border-color: var(--vscode-ade-severity-info, var(--vscode-textLink-foreground, #60A5FA));
 }
 
-.monaco-workbench.vs .ade-session-rank-pill.tier-1 {
+.monaco-workbench.vs .ade-session-rank-pill.tier-1,
+.monaco-workbench.hc-light .ade-session-rank-pill.tier-1 {
 	color: var(--aexus-tier-l1, #854D0E);
 	background: color-mix(in srgb, var(--aexus-tier-l1, #854D0E) 13%, transparent);
 	border-color: color-mix(in srgb, var(--aexus-tier-l1, #854D0E) 42%, transparent);
 }
 
-.monaco-workbench.vs .ade-session-rank-pill.tier-2 {
+.monaco-workbench.vs .ade-session-rank-pill.tier-2,
+.monaco-workbench.hc-light .ade-session-rank-pill.tier-2 {
 	color: var(--aexus-tier-l2, #4338CA);
 	background: color-mix(in srgb, var(--aexus-tier-l2, #4338CA) 12%, transparent);
 	border-color: color-mix(in srgb, var(--aexus-tier-l2, #4338CA) 40%, transparent);
 }
 
-.monaco-workbench.vs .ade-session-rank-pill.tier-3 {
+.monaco-workbench.vs .ade-session-rank-pill.tier-3,
+.monaco-workbench.hc-light .ade-session-rank-pill.tier-3 {
 	color: var(--aexus-tier-l3, #6D28D9);
 	background: color-mix(in srgb, var(--aexus-tier-l3, #6D28D9) 10%, transparent);
 	border-color: color-mix(in srgb, var(--aexus-tier-l3, #6D28D9) 44%, transparent);
 }
 
-.monaco-workbench.vs .ade-session-rank-pill.tier-4 {
+.monaco-workbench.vs .ade-session-rank-pill.tier-4,
+.monaco-workbench.hc-light .ade-session-rank-pill.tier-4 {
 	color: var(--aexus-tier-l4, #047857);
 	background: color-mix(in srgb, var(--aexus-tier-l4, #047857) 10%, transparent);
 	border-color: color-mix(in srgb, var(--aexus-tier-l4, #047857) 44%, transparent);
@@ -1105,9 +1109,44 @@
 }
 
 .monaco-workbench.vs .ade-cloud-host-badge {
-	color: var(--vscode-ade-cloud, #0284C7);
-	background: color-mix(in srgb, var(--vscode-ade-cloud, #0284C7) 11%, transparent);
-	border-color: color-mix(in srgb, var(--vscode-ade-cloud, #0284C7) 28%, transparent);
+	color: #0369A1;
+	background: rgba(3, 105, 161, 0.09);
+	border-color: rgba(3, 105, 161, 0.28);
+}
+
+.monaco-workbench.hc-light .ade-cloud-host-badge {
+	color: #0C4A6E;
+	background: rgba(12, 74, 110, 0.08);
+	border-color: rgba(12, 74, 110, 0.44);
+}
+
+.monaco-workbench.vs .ade-role-badge:hover,
+.monaco-workbench.hc-light .ade-role-badge:hover {
+	filter: brightness(0.94);
+}
+
+.monaco-workbench.vs .ade-ch-banner.ok {
+	background: #ECFDF5;
+	border-color: rgba(5, 150, 105, 0.28);
+	color: #065F46;
+}
+
+.monaco-workbench.hc-light .ade-ch-banner.ok {
+	background: #ECFDF5;
+	border-color: rgba(6, 78, 59, 0.42);
+	color: #064E3B;
+}
+
+.monaco-workbench.vs .ade-ch-banner.err {
+	background: #FEF2F2;
+	border-color: rgba(220, 38, 38, 0.28);
+	color: #991B1B;
+}
+
+.monaco-workbench.hc-light .ade-ch-banner.err {
+	background: #FEF2F2;
+	border-color: rgba(127, 29, 29, 0.42);
+	color: #7F1D1D;
 }
 
 .monaco-workbench .ade-ch-studio {

@@ -5,6 +5,12 @@
 
 import * as cp from 'node:child_process';
 import * as path from 'node:path';
+import {
+	clampThinkingLevelForModel,
+	foldAntigravityModelVariant,
+	resolveSupportedThinkingLevelsForModel,
+	sortThinkingLevels,
+} from './capabilities.ts';
 
 /**
  * Pure, framework-free engine adapter & process-group containment helpers shared by
@@ -179,8 +185,26 @@ export function isOversizedClaudeUserEchoLine(line: string, minChars = 65_536): 
 	return /^\s*\{\s*"type"\s*:\s*"user"/.test(line.slice(0, 128));
 }
 
-export function mapClaudeThinkingTokens(thinking?: string): string | undefined {
-	switch (thinking?.trim().toLowerCase()) {
+export function mapClaudeThinkingTokens(
+	thinking?: string,
+	model?: string,
+	thinkingLevelsByModel?: Readonly<Record<string, readonly string[]>>,
+): string | undefined {
+	const raw = thinking?.trim().toLowerCase();
+	if (!raw || raw === 'default') {
+		return undefined;
+	}
+	let effective: string | undefined = raw;
+	if (model?.trim() && model.trim().toLowerCase() !== 'default') {
+		const supported = resolveSupportedThinkingLevelsForModel('aexus-claude', model, thinkingLevelsByModel);
+		if (supported.length === 0) {
+			return undefined;
+		}
+		if (raw !== 'off' && raw !== 'none') {
+			effective = clampThinkingLevelForModel(raw, supported);
+		}
+	}
+	switch (effective) {
 		case 'off':
 		case 'none':
 			return '0';
@@ -201,8 +225,27 @@ export function mapClaudeThinkingTokens(thinking?: string): string | undefined {
 	}
 }
 
-export function mapClaudeEffortArg(thinking?: string): string | undefined {
-	switch (thinking?.trim().toLowerCase()) {
+export function mapClaudeEffortArg(
+	thinking?: string,
+	model?: string,
+	thinkingLevelsByModel?: Readonly<Record<string, readonly string[]>>,
+): string | undefined {
+	const raw = thinking?.trim().toLowerCase();
+	if (!raw || raw === 'default') {
+		return undefined;
+	}
+	let effective: string | undefined = raw;
+	if (model?.trim() && model.trim().toLowerCase() !== 'default') {
+		const supported = resolveSupportedThinkingLevelsForModel('aexus-claude', model, thinkingLevelsByModel);
+		if (supported.length === 0) {
+			return undefined;
+		}
+		if (raw === 'off' || raw === 'none') {
+			return undefined;
+		}
+		effective = clampThinkingLevelForModel(raw, supported);
+	}
+	switch (effective) {
 		case 'minimal':
 		case 'low':
 			return 'low';
@@ -223,29 +266,206 @@ export function isClaudeEffortRejectedError(message: string): boolean {
 	return /(?:unknown|invalid|unsupported|unrecognized)[ _-]*(?:option|argument|flag|value)?[^\n]*(?:--effort|\beffort\b)|--effort[^\n]*(?:not supported|invalid|unknown)/i.test(message);
 }
 
-export function mapCodexReasoningEffort(thinking?: string): string | undefined {
-	switch (thinking?.trim().toLowerCase()) {
+export function mapCodexReasoningEffort(
+	thinking?: string,
+	model?: string,
+	thinkingLevelsByModel?: Readonly<Record<string, readonly string[]>>,
+): string | undefined {
+	const raw = thinking?.trim().toLowerCase();
+	if (!raw || raw === 'default') {
+		return undefined;
+	}
+	let candidate: string | undefined;
+	switch (raw) {
 		case 'minimal':
-			return 'minimal';
+			candidate = 'minimal';
+			break;
 		case 'low':
-			return 'low';
+			candidate = 'low';
+			break;
 		case 'medium':
-			return 'medium';
+			candidate = 'medium';
+			break;
 		case 'high':
-			return 'high';
+			candidate = 'high';
+			break;
 		case 'xhigh':
 		case 'extra-high':
-			return 'xhigh';
+			candidate = 'xhigh';
+			break;
 		case 'max':
-			return 'max';
+			candidate = 'max';
+			break;
 		case 'ultra':
-			return 'ultra';
+			candidate = 'ultra';
+			break;
 		case 'off':
 		case 'none':
-			return 'minimal';
+			candidate = 'minimal';
+			break;
 		default:
 			return undefined;
 	}
+	if (model?.trim() && model.trim().toLowerCase() !== 'default') {
+		const supported = resolveSupportedThinkingLevelsForModel('aexus-codex', model, thinkingLevelsByModel);
+		return clampThinkingLevelForModel(candidate, supported);
+	}
+	return candidate;
+}
+
+const PI_RUNTIME_THINKING_LEVELS = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh']);
+
+export function resolvePiThinkingLevelForModel(
+	thinking: string | undefined,
+	model?: string,
+	thinkingLevelsByModel?: Readonly<Record<string, readonly string[]>>,
+): string | undefined {
+	const raw = thinking?.trim().toLowerCase();
+	if (!raw || raw === 'default') {
+		return undefined;
+	}
+	const normalized = raw === 'max' || raw === 'extra-high'
+		? 'xhigh'
+		: raw === 'none'
+			? 'off'
+			: raw;
+	if (model?.trim() && model.trim().toLowerCase() !== 'default') {
+		const supported = resolveSupportedThinkingLevelsForModel('aexus-pi', model, thinkingLevelsByModel);
+		const clamped = clampThinkingLevelForModel(normalized, supported);
+		return clamped && PI_RUNTIME_THINKING_LEVELS.has(clamped) ? clamped : undefined;
+	}
+	return PI_RUNTIME_THINKING_LEVELS.has(normalized) ? normalized : undefined;
+}
+
+export interface AntigravityResolvedModelId {
+	readonly baseModelId: string;
+	readonly wireModelId: string;
+	readonly effectiveThinking?: string;
+	readonly clampedFrom?: string;
+}
+
+/**
+ * Safely resolves an Antigravity `(model, thinking)` request to a valid wire model ID and clamped thinking tier.
+ * Never constructs nonexistent suffixed variants such as `gemini-4-carbon-xhigh`; instead steps down cleanly
+ * (e.g. `gemini-4-carbon + xhigh` -> `gemini-4-carbon-high`, `gpt-oss-120b + xhigh` -> `gpt-oss-120b-medium`,
+ * `gemini-pro-orchestrator + high` -> `gemini-pro-orchestrator` with `effectiveThinking: undefined`).
+ */
+export function resolveAntigravityModelId(
+	requestedModel: string | undefined,
+	requestedThinking?: string,
+	options?: {
+		readonly availableConfigValues?: ReadonlySet<string> | readonly string[];
+		readonly thinkingLevelsByModel?: Readonly<Record<string, readonly string[]>>;
+	},
+): AntigravityResolvedModelId {
+	const rawModel = (requestedModel ?? '').trim();
+	if (!rawModel || rawModel.toLowerCase() === 'default') {
+		return {
+			baseModelId: rawModel || 'default',
+			wireModelId: rawModel || 'default',
+		};
+	}
+	const folded = foldAntigravityModelVariant(rawModel);
+	const baseModelId = folded.id;
+	const rawThinking = (requestedThinking && requestedThinking.trim().toLowerCase() !== 'default'
+		? requestedThinking.trim().toLowerCase()
+		: folded.thinkingLevel);
+
+	const configList = options?.availableConfigValues
+		? (Array.isArray(options.availableConfigValues) ? options.availableConfigValues : [...options.availableConfigValues])
+		: [];
+	const lowerToRawConfig = new Map<string, string>();
+	for (const val of configList) {
+		lowerToRawConfig.set(val.toLowerCase(), val);
+	}
+
+	const probedVariantsForBase = new Set<string>();
+	let hasExactUnsuffixedInConfig = false;
+	const lowerBase = baseModelId.toLowerCase();
+	for (const val of configList) {
+		const f = foldAntigravityModelVariant(val);
+		if (f.id.toLowerCase() === lowerBase) {
+			if (f.thinkingLevel) {
+				probedVariantsForBase.add(f.thinkingLevel);
+			} else {
+				hasExactUnsuffixedInConfig = true;
+			}
+		}
+	}
+
+	let supported: readonly string[];
+	if (probedVariantsForBase.size > 0 || hasExactUnsuffixedInConfig) {
+		supported = sortThinkingLevels(probedVariantsForBase);
+	} else {
+		supported = resolveSupportedThinkingLevelsForModel('aexus-antigravity', baseModelId, options?.thinkingLevelsByModel);
+	}
+
+	const effectiveThinking = rawThinking ? clampThinkingLevelForModel(rawThinking, supported) : undefined;
+	const clampedFrom = rawThinking && effectiveThinking !== rawThinking ? rawThinking : undefined;
+
+	let wireModelId = baseModelId;
+	if (effectiveThinking) {
+		const suffixedCandidate = `${baseModelId}-${effectiveThinking}`;
+		const exactSuffixed = lowerToRawConfig.get(suffixedCandidate.toLowerCase());
+		if (exactSuffixed) {
+			wireModelId = exactSuffixed;
+		} else if (hasExactUnsuffixedInConfig) {
+			wireModelId = lowerToRawConfig.get(lowerBase) ?? baseModelId;
+		} else {
+			wireModelId = suffixedCandidate;
+		}
+	} else if (hasExactUnsuffixedInConfig) {
+		wireModelId = lowerToRawConfig.get(lowerBase) ?? baseModelId;
+	} else if (probedVariantsForBase.size > 0) {
+		const fallbackTier = ['medium', 'high', 'low', 'xhigh'].find(t => probedVariantsForBase.has(t));
+		if (fallbackTier) {
+			wireModelId = lowerToRawConfig.get(`${lowerBase}-${fallbackTier}`) ?? `${baseModelId}-${fallbackTier}`;
+		}
+	}
+
+	return {
+		baseModelId,
+		wireModelId,
+		...(effectiveThinking ? { effectiveThinking } : {}),
+		...(clampedFrom ? { clampedFrom } : {}),
+	};
+}
+
+/**
+ * Resolves and safely clamps a thinking level for ACP engines (`antigravity`, `dsh`, `cline`) before calling
+ * `session/set_config_option` for `thought_level` or `reasoning_effort`.
+ */
+export function resolveAcpThinkingForModel(
+	acpEngineId: string,
+	modelId: string | undefined,
+	requestedThinking: string | undefined,
+	options?: {
+		readonly thinkingLevelsByModel?: Readonly<Record<string, readonly string[]>>;
+		readonly availableConfigLevels?: ReadonlySet<string> | readonly string[];
+	},
+): string | undefined {
+	const raw = requestedThinking?.trim().toLowerCase();
+	if (!raw || raw === 'default') {
+		return undefined;
+	}
+	const engineKey = acpEngineId.startsWith('aexus-') ? acpEngineId : `aexus-${acpEngineId}`;
+	let supported = [...resolveSupportedThinkingLevelsForModel(engineKey, modelId, options?.thinkingLevelsByModel)];
+	if (supported.length === 0) {
+		return undefined;
+	}
+	if (options?.availableConfigLevels) {
+		const avail = sortThinkingLevels(options.availableConfigLevels);
+		if (avail.length > 0) {
+			const availSet = new Set(avail);
+			const intersected = supported.filter(lvl => availSet.has(lvl));
+			if (intersected.length > 0) {
+				supported = intersected;
+			} else {
+				supported = avail;
+			}
+		}
+	}
+	return clampThinkingLevelForModel(raw, supported);
 }
 
 export interface CodexTurnAttemptSpec {
