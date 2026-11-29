@@ -929,3 +929,157 @@ async fn editor_write_supports_file_and_stdin_and_rejects_invalid_combinations()
     server.shutdown().await;
     let _ = fs::remove_dir_all(&temp_dir);
 }
+
+#[tokio::test]
+async fn editor_target_resolution_is_symmetric_across_doc_id_and_file_path() {
+    let temp_dir = make_temp_dir("editor-symmetric");
+    let target_file = temp_dir.join("symmetric.txt");
+    fs::write(&target_file, "INITIAL\n").unwrap();
+    let target_path = target_file.to_string_lossy().into_owned();
+
+    let runtime = Arc::new(
+        AexusRuntime::boot_in_memory(tokio::runtime::Handle::current())
+            .expect("boot in-memory runtime"),
+    );
+    let sock = make_short_socket_path("sym-edit");
+    let server = IpcServer::bind_and_serve(sock.clone(), Arc::clone(&runtime))
+        .await
+        .expect("bind IPC server");
+
+    // Open the file and capture its DocumentId.
+    let opened = send_ok(
+        &sock,
+        IpcCommand::EditorOpen {
+            resource: ResourceId::local(&target_path),
+            line: None,
+            column: None,
+        },
+    )
+    .await;
+    let doc_id = opened["document_id"]
+        .as_str()
+        .expect("document_id")
+        .to_owned();
+
+    let run_write_stdin = |sock_str: String, target: String, payload: String| async move {
+        let bin = env!("CARGO_BIN_EXE_aexus-code").to_owned();
+        tokio::task::spawn_blocking(move || {
+            let mut child = Command::new(bin)
+                .args([
+                    "--socket",
+                    &sock_str,
+                    "--json",
+                    "editor",
+                    "write",
+                    &target,
+                    "--stdin",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn editor write --stdin");
+            child
+                .stdin
+                .take()
+                .expect("stdin pipe")
+                .write_all(payload.as_bytes())
+                .expect("write stdin");
+            child.wait_with_output().expect("wait for write")
+        })
+        .await
+        .expect("join write task")
+    };
+
+    let run_cli_cmd = |args: Vec<String>| async move {
+        let bin = env!("CARGO_BIN_EXE_aexus-code").to_owned();
+        tokio::task::spawn_blocking(move || {
+            Command::new(bin)
+                .args(&args)
+                .output()
+                .expect("spawn aexus-code")
+        })
+        .await
+        .expect("join cli task")
+    };
+
+    // 1. Write & save by <doc_id>
+    let out_w1 = run_write_stdin(sock.clone(), doc_id.clone(), "BY_DOC_ID\n".to_owned()).await;
+    assert!(
+        out_w1.status.success(),
+        "editor write <doc_id> --stdin failed: stderr={}",
+        String::from_utf8_lossy(&out_w1.stderr)
+    );
+    let out_s1 = run_cli_cmd(vec![
+        "--socket".into(),
+        sock.clone(),
+        "--json".into(),
+        "editor".into(),
+        "save".into(),
+        doc_id.clone(),
+    ])
+    .await;
+    assert!(
+        out_s1.status.success(),
+        "editor save <doc_id> failed: stderr={}",
+        String::from_utf8_lossy(&out_s1.stderr)
+    );
+    assert_eq!(fs::read_to_string(&target_file).unwrap(), "BY_DOC_ID\n");
+
+    // Read by <doc_id>
+    let read_by_id = send_ok(
+        &sock,
+        IpcCommand::EditorRead {
+            resource: ResourceId::local(&doc_id),
+        },
+    )
+    .await;
+    assert_eq!(read_by_id["content"], json!("BY_DOC_ID\n"));
+
+    // 2. Write & save by <file_path>
+    let out_w2 = run_write_stdin(sock.clone(), target_path.clone(), "BY_FILE_PATH\n".to_owned()).await;
+    assert!(
+        out_w2.status.success(),
+        "editor write <file_path> --stdin failed: stderr={}",
+        String::from_utf8_lossy(&out_w2.stderr)
+    );
+    let out_s2 = run_cli_cmd(vec![
+        "--socket".into(),
+        sock.clone(),
+        "--json".into(),
+        "editor".into(),
+        "save".into(),
+        target_path.clone(),
+    ])
+    .await;
+    assert!(
+        out_s2.status.success(),
+        "editor save <file_path> failed: stderr={}",
+        String::from_utf8_lossy(&out_s2.stderr)
+    );
+    assert_eq!(fs::read_to_string(&target_file).unwrap(), "BY_FILE_PATH\n");
+
+    // 3. Unknown UUID must NOT be treated as a literal path or create a bogus tab.
+    let bogus_uuid = "11111111-2222-4333-8444-555555555555".to_owned();
+    let out_bad = run_write_stdin(sock.clone(), bogus_uuid, "SHOULD_FAIL\n".to_owned()).await;
+    assert!(
+        !out_bad.status.success(),
+        "editor write <unknown_uuid> should fail instead of creating a bogus buffer"
+    );
+    let tabs = send_ok(&sock, IpcCommand::EditorListTabs).await;
+    assert_eq!(tabs.as_array().unwrap().len(), 1);
+
+    // 4. Close by <file_path> works symmetrically.
+    send_ok(
+        &sock,
+        IpcCommand::EditorClose {
+            document_id: DocumentId::new(&target_path),
+        },
+    )
+    .await;
+    let tabs_after = send_ok(&sock, IpcCommand::EditorListTabs).await;
+    assert!(tabs_after.as_array().unwrap().is_empty());
+
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(&temp_dir);
+}

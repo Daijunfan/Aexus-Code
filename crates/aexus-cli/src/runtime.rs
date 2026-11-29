@@ -746,23 +746,45 @@ impl AexusRuntime {
             }
 
             IpcCommand::EditorClose { document_id } => {
-                let closed = self.docs.close(&document_id);
+                let resolved_id = self
+                    .resolve_open_document(document_id.as_str())
+                    .ok_or_else(|| format!("document not found: {document_id}"))?;
+                let closed = self.docs.close(&resolved_id);
                 if !closed {
                     return Err(format!("document not found: {document_id}"));
                 }
                 self.emit(RuntimeUiEvent::EditorChanged);
-                Ok(json!({ "closed": true, "document_id": document_id }))
+                Ok(json!({ "closed": true, "document_id": resolved_id }))
             }
 
             IpcCommand::EditorRead { resource } => {
-                let content = if let Some(doc_id) = self.docs.find_by_resource(&resource) {
+                let target_str = if resource.is_local() {
+                    resource.path.clone()
+                } else {
+                    resource.to_uri()
+                };
+                if let Some(doc_id) = self.resolve_open_document(&target_str) {
                     let lock = self
                         .docs
                         .get(&doc_id)
                         .ok_or_else(|| format!("document disappeared: {doc_id}"))?;
-                    let buf = lock.read().unwrap();
-                    buf.text()
-                } else if resource.is_local() {
+                    let (actual_resource, content) = {
+                        let buf = lock.read().unwrap();
+                        (buf.resource().clone(), buf.text())
+                    };
+                    return Ok(json!({
+                        "document_id": doc_id,
+                        "resource": actual_resource,
+                        "content": content,
+                    }));
+                }
+
+                let content = if resource.is_local() {
+                    if Uuid::parse_str(resource.path.trim()).is_ok()
+                        && !Path::new(resource.path.trim()).exists()
+                    {
+                        return Err(format!("document not found: {}", resource.path));
+                    }
                     read_file_string(&resource.path).map_err(|e| e.to_string())?
                 } else {
                     self.remote
@@ -777,8 +799,15 @@ impl AexusRuntime {
             }
 
             IpcCommand::EditorWrite { resource, content } => {
-                let doc_id = if let Some(existing) = self.docs.find_by_resource(&resource) {
+                let target_str = if resource.is_local() {
+                    resource.path.clone()
+                } else {
+                    resource.to_uri()
+                };
+                let doc_id = if let Some(existing) = self.resolve_open_document(&target_str) {
                     existing
+                } else if !looks_like_open_on_demand_path(&resource) {
+                    return Err(format!("document not found: {target_str}"));
                 } else if resource.is_local() && Path::new(&resource.path).exists() {
                     self.docs
                         .open_local(&resource.path)
@@ -787,13 +816,13 @@ impl AexusRuntime {
                     self.docs.open_with_content(resource.clone(), "")
                 };
 
-                let len_bytes = {
+                let (len_bytes, actual_resource) = {
                     let lock = self
                         .docs
                         .get(&doc_id)
                         .ok_or_else(|| format!("document not found: {doc_id}"))?;
                     let buf = lock.read().unwrap();
-                    buf.len_bytes()
+                    (buf.len_bytes(), buf.resource().clone())
                 };
                 let revision = self
                     .docs
@@ -802,16 +831,22 @@ impl AexusRuntime {
                 self.emit(RuntimeUiEvent::EditorChanged);
                 Ok(json!({
                     "document_id": doc_id,
-                    "resource": resource,
+                    "resource": actual_resource,
                     "revision": revision,
                     "dirty": true,
                 }))
             }
 
             IpcCommand::EditorSave { document_id } => {
-                let target_id = document_id
-                    .or_else(|| self.docs.active_document())
-                    .ok_or_else(|| "no active document to save".to_owned())?;
+                let target_id = match document_id {
+                    Some(ref target) => self
+                        .resolve_open_document(target.as_str())
+                        .ok_or_else(|| format!("document not found: {target}"))?,
+                    None => self
+                        .docs
+                        .active_document()
+                        .ok_or_else(|| "no active document to save".to_owned())?,
+                };
                 let outcome = self.save_document_by_id(&target_id, false).await;
                 self.emit(RuntimeUiEvent::EditorChanged);
                 to_json(&outcome)
@@ -1583,6 +1618,36 @@ impl AexusRuntime {
         }
     }
 
+    /// Resolves an open document symmetrically from either a `DocumentId`, a `file://` /
+    /// `aexus-ssh://` URI, or a local file path.
+    fn resolve_open_document(&self, target: &str) -> Option<DocumentId> {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let candidate_id = DocumentId::new(trimmed);
+        if self.docs.get(&candidate_id).is_some() {
+            return Some(candidate_id);
+        }
+        let resource = if trimmed.starts_with("file://") || trimmed.starts_with("aexus-ssh://") {
+            ResourceId::from_uri(trimmed).ok()?
+        } else {
+            ResourceId::local(trimmed)
+        };
+        if let Some(doc_id) = self.docs.find_by_resource(&resource) {
+            return Some(doc_id);
+        }
+        if resource.is_local()
+            && let Ok(canon) = std::fs::canonicalize(&resource.path)
+        {
+            let canon_res = ResourceId::local(canon.to_string_lossy().into_owned());
+            if let Some(doc_id) = self.docs.find_by_resource(&canon_res) {
+                return Some(doc_id);
+            }
+        }
+        None
+    }
+
     async fn save_document_by_id(&self, doc_id: &DocumentId, force: bool) -> SaveFileOutcome {
         let Some(lock) = self.docs.get(doc_id) else {
             return SaveFileOutcome {
@@ -1662,6 +1727,23 @@ impl AexusRuntime {
             fallback_cwd,
         }
     }
+}
+
+fn looks_like_open_on_demand_path(resource: &ResourceId) -> bool {
+    if !resource.is_local() {
+        return !resource.path.trim().is_empty();
+    }
+    let trimmed = resource.path.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if Uuid::parse_str(trimmed).is_ok() && !Path::new(trimmed).exists() {
+        return false;
+    }
+    Path::new(trimmed).exists()
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('.')
 }
 
 fn to_json<T: serde::Serialize>(value: &T) -> Result<Value, String> {

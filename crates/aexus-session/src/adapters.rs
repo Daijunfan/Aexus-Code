@@ -19,8 +19,8 @@ use crate::discovery::{
     augmented_path_env, clamp_effort_for_model, resolve_antigravity_wire_model, resolve_binary,
 };
 use crate::process::{
-    DEFAULT_KILL_GRACE, build_host_command, kill_process_group, soft_interrupt_pg,
-    soft_interrupt_pid, spawn_in_process_group,
+    DEFAULT_KILL_GRACE, ProcessGroupHandle, build_host_command, kill_process_group,
+    soft_interrupt_pg, spawn_in_process_group,
 };
 use crate::usage::{CacheReadSemantics, NormalizedUsage, RawTokenUsage};
 
@@ -144,6 +144,50 @@ pub fn compose_prompt_with_chips(prompt: &str, chips: &[ContextChip]) -> String 
     }
     out.push_str(prompt);
     out
+}
+
+/// Grace window between soft process-group interrupt (`SIGINT`/`SIGTERM`) and `SIGKILL` escalation.
+const INTERRUPT_GRACE: Duration = Duration::from_millis(300);
+
+/// Reliably interrupts and reaps a process-backed turn within a bounded timeout:
+/// 1. Sends `SIGINT` and `SIGTERM` to the entire process group (`-pgid`).
+/// 2. Waits up to [`INTERRUPT_GRACE`] (300ms) for the child process to exit cleanly.
+/// 3. If still alive, escalates to `SIGKILL` across the entire process group and reaps the child.
+///    If the leader already exited, still sweeps `-pgid` with `SIGKILL` so no subshells leak.
+async fn interrupt_and_reap_process_group(pg: &mut ProcessGroupHandle) {
+    let pgid = pg.pgid;
+
+    let _ = soft_interrupt_pg(pgid);
+    #[cfg(unix)]
+    if pgid > 0 {
+        let neg_pgid = -(pgid as libc::pid_t);
+        // SAFETY: send SIGTERM to the process group (falling back to single PID on EPERM).
+        unsafe {
+            let rc = libc::kill(neg_pgid, libc::SIGTERM);
+            if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) {
+                libc::kill(pgid as libc::pid_t, libc::SIGTERM);
+            }
+        }
+    }
+
+    match tokio::time::timeout(INTERRUPT_GRACE, pg.child.wait()).await {
+        Ok(_) => {
+            // Leader exited cleanly; sweep any lingering descendants in `-pgid`.
+            #[cfg(unix)]
+            if pgid > 0 {
+                // SAFETY: SIGKILL to `-pgid` sweeps any backgrounded subshells in the group.
+                unsafe {
+                    libc::kill(-(pgid as libc::pid_t), libc::SIGKILL);
+                }
+            }
+        }
+        Err(_) => {
+            // Grace window elapsed: escalate immediately to SIGKILL for the entire process group.
+            let _ = kill_process_group(pgid, Duration::ZERO).await;
+            let _ = pg.child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_millis(200), pg.child.wait()).await;
+        }
+    }
 }
 
 fn resolve_engine_program(req: &TurnRequest) -> String {
@@ -471,8 +515,6 @@ async fn start_claude_turn(
 
     let mut pg = spawn_in_process_group(&mut cmd)
         .with_context(|| format!("failed to spawn claude (`{program}`)"))?;
-    let pid = pg.pid;
-    let pgid = pg.pgid;
 
     let mut stdin = pg.child.stdin.take().context("claude stdin missing")?;
     let stdout = pg.child.stdout.take().context("claude stdout missing")?;
@@ -503,6 +545,8 @@ async fn start_claude_turn(
     tokio::spawn(async move {
         let mut lines = BufReader::new(stdout).lines();
         let mut emitted_done = false;
+        let mut interrupted = false;
+        let mut killed = false;
         let mut accumulated_text = String::new();
 
         loop {
@@ -510,11 +554,11 @@ async fn start_claude_turn(
                 maybe_cmd = cmd_rx.recv() => {
                     match maybe_cmd {
                         Some(TurnCommand::Interrupt) => {
-                            let _ = soft_interrupt_pid(pid);
+                            interrupted = true;
                             break;
                         }
                         Some(TurnCommand::Kill) => {
-                            let _ = kill_process_group(pgid, DEFAULT_KILL_GRACE).await;
+                            killed = true;
                             break;
                         }
                         _ => {}
@@ -546,33 +590,51 @@ async fn start_claude_turn(
             }
         }
 
-        let status = pg.child.wait().await;
-        if !emitted_done {
-            match status {
-                Ok(s) if s.success() => {
-                    let _ = event_tx.send(AdapterEvent::Session(SessionEventKind::AssistantDone {
-                        text: accumulated_text,
-                        stop_reason: Some("eof".to_owned()),
-                    }));
-                }
-                Ok(s) => {
-                    let mut stderr_msg = String::new();
-                    if let Some(mut se) = stderr {
-                        let _ = se.read_to_string(&mut stderr_msg).await;
+        if interrupted {
+            interrupt_and_reap_process_group(&mut pg).await;
+            if !emitted_done {
+                let _ = event_tx.send(AdapterEvent::Session(SessionEventKind::AssistantDone {
+                    text: accumulated_text,
+                    stop_reason: Some("cancelled".to_owned()),
+                }));
+            }
+        } else if killed {
+            let _ = pg.kill_group(DEFAULT_KILL_GRACE).await;
+            if !emitted_done {
+                let _ = event_tx.send(AdapterEvent::Session(SessionEventKind::AssistantDone {
+                    text: accumulated_text,
+                    stop_reason: Some("cancelled".to_owned()),
+                }));
+            }
+        } else {
+            let status = pg.child.wait().await;
+            if !emitted_done {
+                match status {
+                    Ok(s) if s.success() => {
+                        let _ = event_tx.send(AdapterEvent::Session(SessionEventKind::AssistantDone {
+                            text: accumulated_text,
+                            stop_reason: Some("eof".to_owned()),
+                        }));
                     }
-                    let msg = if stderr_msg.trim().is_empty() {
-                        format!("claude exited with status {s}")
-                    } else {
-                        format!("claude exited with status {s}: {}", stderr_msg.trim())
-                    };
-                    let _ = event_tx.send(AdapterEvent::Session(SessionEventKind::Error {
-                        message: msg,
-                    }));
-                }
-                Err(err) => {
-                    let _ = event_tx.send(AdapterEvent::Session(SessionEventKind::Error {
-                        message: format!("claude wait error: {err}"),
-                    }));
+                    Ok(s) => {
+                        let mut stderr_msg = String::new();
+                        if let Some(mut se) = stderr {
+                            let _ = se.read_to_string(&mut stderr_msg).await;
+                        }
+                        let msg = if stderr_msg.trim().is_empty() {
+                            format!("claude exited with status {s}")
+                        } else {
+                            format!("claude exited with status {s}: {}", stderr_msg.trim())
+                        };
+                        let _ = event_tx.send(AdapterEvent::Session(SessionEventKind::Error {
+                            message: msg,
+                        }));
+                    }
+                    Err(err) => {
+                        let _ = event_tx.send(AdapterEvent::Session(SessionEventKind::Error {
+                            message: format!("claude wait error: {err}"),
+                        }));
+                    }
                 }
             }
         }
@@ -738,7 +800,6 @@ async fn start_acp_turn(
 
     let mut pg = spawn_in_process_group(&mut cmd)
         .with_context(|| format!("failed to spawn ACP engine `{program}`"))?;
-    let pgid = pg.pgid;
 
     let stdin = Arc::new(Mutex::new(
         pg.child.stdin.take().context("ACP stdin missing")?,
@@ -777,6 +838,8 @@ async fn start_acp_turn(
             let _ = event_tx.send(AdapterEvent::Session(SessionEventKind::Error {
                 message: format!("ACP initialize write failed: {err}"),
             }));
+            drop(stdin);
+            interrupt_and_reap_process_group(&mut pg).await;
             return;
         }
 
@@ -787,6 +850,7 @@ async fn start_acp_turn(
         let mut pending_prompt_req_id: Option<u64> = None;
         let mut accumulated_text = String::new();
         let mut emitted_done = false;
+        let mut killed = false;
 
         loop {
             tokio::select! {
@@ -799,14 +863,15 @@ async fn start_acp_turn(
                                     "method": "session/cancel",
                                     "params": { "sessionId": sid }
                                 });
-                                let _ = write_rpc(&stdin, cancel).await;
-                            } else {
-                                let _ = soft_interrupt_pg(pgid);
+                                let _ = tokio::time::timeout(
+                                    Duration::from_millis(50),
+                                    write_rpc(&stdin, cancel),
+                                ).await;
                             }
                             break;
                         }
                         Some(TurnCommand::Kill) => {
-                            let _ = kill_process_group(pgid, DEFAULT_KILL_GRACE).await;
+                            killed = true;
                             break;
                         }
                         _ => {}
@@ -984,8 +1049,11 @@ async fn start_acp_turn(
             }
         }
 
-        let _ = kill_process_group(pgid, Duration::from_millis(200)).await;
-        let _ = pg.child.wait().await;
+        if killed {
+            let _ = pg.kill_group(DEFAULT_KILL_GRACE).await;
+        } else {
+            interrupt_and_reap_process_group(&mut pg).await;
+        }
         if !emitted_done {
             let _ = event_tx.send(AdapterEvent::Session(SessionEventKind::AssistantDone {
                 text: accumulated_text,
@@ -1178,7 +1246,6 @@ async fn start_codex_turn(
 
     let mut pg = spawn_in_process_group(&mut cmd)
         .with_context(|| format!("failed to spawn codex (`{program}`)"))?;
-    let pgid = pg.pgid;
 
     let stdin = Arc::new(Mutex::new(
         pg.child.stdin.take().context("codex stdin missing")?,
@@ -1218,6 +1285,8 @@ async fn start_codex_turn(
             }
         });
         if write_rpc(&stdin, init_req).await.is_err() {
+            drop(stdin);
+            interrupt_and_reap_process_group(&mut pg).await;
             return;
         }
 
@@ -1226,6 +1295,7 @@ async fn start_codex_turn(
         let mut pending_thread_req_id: Option<u64> = None;
         let mut accumulated_text = String::new();
         let mut emitted_done = false;
+        let mut killed = false;
 
         loop {
             tokio::select! {
@@ -1234,19 +1304,20 @@ async fn start_codex_turn(
                         Some(TurnCommand::Interrupt) => {
                             if let Some(ref tid) = thread_id {
                                 let intr_id = next_id.fetch_add(1, Ordering::SeqCst);
-                                let _ = write_rpc(&stdin, json!({
-                                    "jsonrpc": "2.0",
-                                    "id": intr_id,
-                                    "method": "turn/interrupt",
-                                    "params": { "threadId": tid }
-                                })).await;
-                            } else {
-                                let _ = soft_interrupt_pg(pgid);
+                                let _ = tokio::time::timeout(
+                                    Duration::from_millis(50),
+                                    write_rpc(&stdin, json!({
+                                        "jsonrpc": "2.0",
+                                        "id": intr_id,
+                                        "method": "turn/interrupt",
+                                        "params": { "threadId": tid }
+                                    })),
+                                ).await;
                             }
                             break;
                         }
                         Some(TurnCommand::Kill) => {
-                            let _ = kill_process_group(pgid, DEFAULT_KILL_GRACE).await;
+                            killed = true;
                             break;
                         }
                         _ => {}
@@ -1358,8 +1429,11 @@ async fn start_codex_turn(
             }
         }
 
-        let _ = kill_process_group(pgid, Duration::from_millis(200)).await;
-        let _ = pg.child.wait().await;
+        if killed {
+            let _ = pg.kill_group(DEFAULT_KILL_GRACE).await;
+        } else {
+            interrupt_and_reap_process_group(&mut pg).await;
+        }
         if !emitted_done {
             let _ = event_tx.send(AdapterEvent::Session(SessionEventKind::AssistantDone {
                 text: accumulated_text,
@@ -1629,23 +1703,27 @@ async fn start_http_sse_turn(
         let mut sse_lines = BufReader::new(sse_stream).lines();
         let mut accumulated_text = String::new();
         let mut emitted_done = false;
+        let mut killed = false;
 
         loop {
             tokio::select! {
                 maybe_cmd = cmd_rx.recv() => {
                     match maybe_cmd {
                         Some(TurnCommand::Interrupt) => {
-                            let _ = http_json_request(
-                                port,
-                                "POST",
-                                &format!("/session/{session_id}/abort?directory={dir_q}"),
-                                &auth_header,
-                                Some(&json!({})),
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(100),
+                                http_json_request(
+                                    port,
+                                    "POST",
+                                    &format!("/session/{session_id}/abort?directory={dir_q}"),
+                                    &auth_header,
+                                    Some(&json!({})),
+                                ),
                             ).await;
                             break;
                         }
                         Some(TurnCommand::Kill) => {
-                            let _ = kill_process_group(pgid, DEFAULT_KILL_GRACE).await;
+                            killed = true;
                             break;
                         }
                         _ => {}
@@ -1700,8 +1778,11 @@ async fn start_http_sse_turn(
             }
         }
 
-        let _ = kill_process_group(pgid, Duration::from_millis(200)).await;
-        let _ = pg.child.wait().await;
+        if killed {
+            let _ = pg.kill_group(DEFAULT_KILL_GRACE).await;
+        } else {
+            interrupt_and_reap_process_group(&mut pg).await;
+        }
         if !emitted_done {
             let _ = event_tx.send(AdapterEvent::Session(SessionEventKind::AssistantDone {
                 text: accumulated_text,
@@ -1881,7 +1962,6 @@ async fn start_pi_turn(
 
     let mut pg = spawn_in_process_group(&mut cmd)
         .with_context(|| format!("failed to spawn pi (`{program}`)"))?;
-    let pgid = pg.pgid;
 
     let stdin = Arc::new(Mutex::new(
         pg.child.stdin.take().context("pi stdin missing")?,
@@ -1920,11 +2000,14 @@ async fn start_pi_turn(
         .await
         .is_err()
         {
+            drop(stdin);
+            interrupt_and_reap_process_group(&mut pg).await;
             return;
         }
 
         let mut accumulated_text = String::new();
         let mut emitted_done = false;
+        let mut killed = false;
 
         loop {
             tokio::select! {
@@ -1940,14 +2023,17 @@ async fn start_pi_turn(
                         }
                         Some(TurnCommand::Interrupt) => {
                             let id = format!("rpc-{}", rpc_seq.fetch_add(1, Ordering::SeqCst));
-                            let _ = write_pi(&stdin, json!({
-                                "id": id,
-                                "type": "abort"
-                            })).await;
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(50),
+                                write_pi(&stdin, json!({
+                                    "id": id,
+                                    "type": "abort"
+                                })),
+                            ).await;
                             break;
                         }
                         Some(TurnCommand::Kill) => {
-                            let _ = kill_process_group(pgid, DEFAULT_KILL_GRACE).await;
+                            killed = true;
                             break;
                         }
                         None => break,
@@ -1981,8 +2067,11 @@ async fn start_pi_turn(
             }
         }
 
-        let _ = kill_process_group(pgid, Duration::from_millis(200)).await;
-        let _ = pg.child.wait().await;
+        if killed {
+            let _ = pg.kill_group(DEFAULT_KILL_GRACE).await;
+        } else {
+            interrupt_and_reap_process_group(&mut pg).await;
+        }
         if !emitted_done {
             let _ = event_tx.send(AdapterEvent::Session(SessionEventKind::AssistantDone {
                 text: accumulated_text,
@@ -2270,5 +2359,160 @@ mod tests {
         assert!(args.contains(&"--effort".to_owned()));
         assert!(args.contains(&"low".to_owned()));
         assert!(env.contains(&("MAX_THINKING_TOKENS".to_owned(), "4096".to_owned())));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn interrupt_escalates_on_sigterm_trap_and_kills_process_group_cleanly() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+        use aexus_contract::SessionState;
+
+        use crate::discovery::EngineProbeCache;
+        use crate::manager::{CreateSessionParams, SessionManager};
+
+        struct OverrideBinaryRuntime {
+            binary: String,
+        }
+
+        impl EngineRuntime for OverrideBinaryRuntime {
+            fn start_turn(
+                &self,
+                mut req: TurnRequest,
+                event_tx: mpsc::UnboundedSender<AdapterEvent>,
+            ) -> Pin<Box<dyn Future<Output = Result<TurnHandle>> + Send + '_>> {
+                req.binary_override = Some(self.binary.clone());
+                Box::pin(async move { NativeCliRuntime.start_turn(req, event_tx).await })
+            }
+        }
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "aexus-interrupt-test-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let pid_file = tmp_dir.join("pids.txt");
+        let script_path = tmp_dir.join("stub-claude.sh");
+
+        let script = format!(
+            "#!/bin/sh\n\
+             trap '' TERM INT\n\
+             sleep 30 &\n\
+             CHILD_PID=$!\n\
+             printf '%s %s\\n' \"$$\" \"$CHILD_PID\" > '{}'\n\
+             printf '{{\"type\":\"system\",\"session_id\":\"stub-ext-1\"}}\\n'\n\
+             while true; do sleep 1; done\n",
+            pid_file.display()
+        );
+        std::fs::write(&script_path, script).unwrap();
+        let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script_path, perms).unwrap();
+
+        let mgr = SessionManager::with_runtime(
+            Arc::new(OverrideBinaryRuntime {
+                binary: script_path.to_string_lossy().into_owned(),
+            }),
+            Arc::new(EngineProbeCache::default()),
+        );
+        let summary = mgr
+            .create(CreateSessionParams {
+                engine: EngineKind::Claude,
+                host: HostId::local(),
+                cwd: tmp_dir.to_string_lossy().into_owned(),
+                title: Some("Interrupt Escalation Test".to_owned()),
+                model: None,
+                effort: None,
+            })
+            .await;
+
+        mgr.send(&summary.id, "hello".to_owned(), vec![])
+            .await
+            .expect("start turn");
+
+        // Wait until the script has written its leader PID and background child PID.
+        let pid_deadline = Instant::now() + Duration::from_secs(3);
+        let (leader_pid, subshell_pid) = loop {
+            if let Ok(contents) = std::fs::read_to_string(&pid_file) {
+                let parts: Vec<&str> = contents.split_whitespace().collect();
+                if parts.len() == 2
+                    && let (Ok(p1), Ok(p2)) = (parts[0].parse::<i32>(), parts[1].parse::<i32>())
+                {
+                    break (p1, p2);
+                }
+            }
+            assert!(
+                Instant::now() < pid_deadline,
+                "timed out waiting for stub script to write PIDs"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+
+        let intr_start = Instant::now();
+        mgr.interrupt(&summary.id).await.expect("interrupt turn");
+
+        // Wait for session state to settle to Idle within bounded time.
+        let settle_deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let current = mgr.get(&summary.id).await.expect("session exists");
+            if current.state == SessionState::Idle {
+                break;
+            }
+            assert!(
+                Instant::now() < settle_deadline,
+                "session stayed in state {:?} after interrupt",
+                current.state
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let elapsed = intr_start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(900),
+            "interrupt took too long to escalate and settle: {elapsed:?}"
+        );
+
+        // Verify 0 Error events and a clean AssistantDone event.
+        let history = mgr
+            .history(&summary.id, None, None)
+            .await
+            .expect("session history");
+        assert!(
+            !history
+                .iter()
+                .any(|e| matches!(e.kind, SessionEventKind::Error { .. })),
+            "expected 0 SessionEventKind::Error events on interrupt, got: {history:?}"
+        );
+        assert!(
+            history
+                .iter()
+                .any(|e| matches!(e.kind, SessionEventKind::AssistantDone { .. })),
+            "expected AssistantDone event after interrupt"
+        );
+
+        // Give the kernel a brief moment to finish async SIGKILL delivery to the subshell.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        // Verify leader, background subshell, and entire process group are dead (0 orphans).
+        assert_ne!(
+            unsafe { libc::kill(leader_pid, 0) },
+            0,
+            "leader PID {leader_pid} survived interrupt"
+        );
+        assert_ne!(
+            unsafe { libc::kill(subshell_pid, 0) },
+            0,
+            "subshell child PID {subshell_pid} leaked as orphan after interrupt"
+        );
+        assert_ne!(
+            unsafe { libc::kill(-leader_pid, 0) },
+            0,
+            "process group -{leader_pid} still has live members after interrupt"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
