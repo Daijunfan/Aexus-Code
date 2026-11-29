@@ -1,68 +1,117 @@
-//! Right AI Session / Chat Panel (`SessionRailView`) — Structural Fix #5.
+//! Right 8-Engine Agent Sidebar & Center Session Tab View (`SessionRailView`).
 //!
-//! Renders an authentic 35px VS Code Secondary Side Bar AI Chat with:
-//! - Minimal 35px `CHAT` header + compact session dropdown + ONLY 2 icon buttons (`+`, `×`)
-//! - Flat clean conversation feed (no outer card around assistant responses)
-//! - Code blocks with `26px` header + `icon::COPY` SVG button
-//! - Collapsible tool/thinking rows with `icon::CHEVRON_RIGHT` / `icon::CHEVRON_DOWN`
-//! - Scroll-lock floating `"Jump to latest"` pill when scrolled up
-//! - VS Code rounded composer card with top context chips, full 8-method CJK IME
-//!   `EntityInputHandler`, single 30px inline footer (`Engine`, `Model`, `Effort`
-//!   dropdown triggers + `icon::SEND`/`icon::STOP_CIRCLE` action button), and
-//!   ultra-slim 3px CTX progress bar.
+//! Supports two constructors sharing one unified implementation:
+//! - [`SessionRailView::new`]: Right Secondary Side Bar with exact `legacy-electron-v1.1.0`
+//!   2-mode UX:
+//!   - **Mode A (Session Discovery & History List)**: Active Project Pill with full-color OS icon
+//!     + Refresh, Search + `+ New Session` primary button, horizontal 8-Engine Filter Pills with
+//!       verbatim `14×14` full-color Engine Brand SVGs + live counts, and Time-Bucketed discovered
+//!       sessions (`Pinned` -> `Today` -> `This Week` -> `Earlier`) with Pop-out to Center Tab,
+//!       Pin/Unpin, and Delete actions.
+//!   - **Mode B (Embedded Conversation View)**: `← Sessions` back button + full-color Engine SVG +
+//!     Pop-out to Center Tab + chronological multi-turn Markdown/Tool/Thinking feed + reactive
+//!     streaming + immediate scroll-lock + drag-and-drop file attachment + rounded CJK IME composer.
+//! - [`SessionRailView::new_center`]: Full-size Center Editor Tab Session View (always Mode B for
+//!   `ctx.active_center_session`, clean wider max-width layout, slim info strip without back button).
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
-use std::time::Duration;
 
 use aexus_contract::{
-    EngineKind, EngineProbeStatus, HostId, ModelDescriptor, SessionEvent, SessionEventKind,
-    SessionId, SessionState, SessionSummary, ThinkingEffort,
+    ContextChip, ContextChipKind, EngineKind, EngineProbeStatus, HostId, ModelDescriptor,
+    SessionEvent, SessionEventKind, SessionId, SessionState, SessionSummary, ThinkingEffort,
 };
-use aexus_design::EngineBrand;
 use aexus_design::geometry::PANEL_HEADER_HEIGHT_PX;
+use aexus_design::{EngineBrand, OsIconKind};
 use aexus_session::{
-    CreateSessionParams, MarkdownBlock, MarkdownBlockKind, clamp_effort_for_model,
-    default_models_for_engine, supported_efforts_for_model,
+    CreateSessionParams, IncrementalMarkdownProjector, MarkdownBlock, MarkdownBlockKind,
+    clamp_effort_for_model, default_models_for_engine, supported_efforts_for_model,
 };
 use gpui::prelude::*;
 use gpui::{
     App, AsyncApp, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler,
-    FocusHandle, Focusable, FontWeight, KeyDownEvent, Pixels, Point, ScrollHandle, SharedString,
-    TextRun, UTF16Selection, UnderlineStyle, Window, canvas, div, fill, point, px, rgb, rgba, size,
+    FocusHandle, Focusable, FontWeight, KeyDownEvent, Pixels, Point, ScrollHandle,
+    ScrollWheelEvent, SharedString, TextRun, UTF16Selection, UnderlineStyle, Window, canvas, div,
+    fill, point, px, rgb, rgba, size,
 };
+use uuid::Uuid;
 
-use crate::assets::{codicon, icon};
-use crate::context::{UiRefreshEvent, WorkbenchContext};
+use crate::assets::{codicon, color_svg_icon, engine_icon_path, icon, os_icon_path};
+use crate::context::{DraggedWorkspaceFile, UiRefreshEvent, WorkbenchContext};
 use crate::theme::{hsla_color, mono_font, rgba_color, ui_font};
 
 const COMPOSER_FONT_SIZE_PX: f32 = 13.0;
 const COMPOSER_LINE_HEIGHT_PX: f32 = 18.0;
-const SESSION_POLL_MS: u64 = 80;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SidebarMode {
+    Discovery,
+    Conversation,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ChatMenu {
-    Sessions,
     Engine,
     Model,
     Effort,
 }
 
-/// GPUI Right AI Secondary Side Bar Chat with 0-jump Markdown, scroll-lock, and CJK IME composer.
+/// Chronological feed item projected from `SessionEvent`s (fixing multi-turn ordering).
+#[derive(Debug, Clone)]
+enum FeedItem {
+    User {
+        text: String,
+        chips: Vec<ContextChip>,
+    },
+    Thinking {
+        key: String,
+        text: String,
+    },
+    AssistantMarkdown {
+        turn_key: u64,
+        blocks: Vec<Arc<MarkdownBlock>>,
+    },
+    ToolCall {
+        call_id: String,
+        name: String,
+        input: serde_json::Value,
+    },
+    ToolResult {
+        call_id: String,
+        name: String,
+        output: String,
+        is_error: bool,
+    },
+    Error {
+        message: String,
+    },
+}
+
+/// GPUI Right 8-Engine Agent Sidebar & Center Session Tab View.
 pub struct SessionRailView {
     ctx: WorkbenchContext,
+    is_center: bool,
+    sidebar_mode: SidebarMode,
     focus_handle: FocusHandle,
     scroll_handle: ScrollHandle,
+    list_scroll_handle: ScrollHandle,
 
     // Cached async snapshots from SessionManager
     sessions: Vec<SessionSummary>,
     active_session_id: Option<SessionId>,
-    detached_tabs: HashSet<SessionId>,
     probe_status: HashMap<EngineKind, EngineProbeStatus>,
-    active_blocks: Vec<Arc<MarkdownBlock>>,
     active_events: Vec<SessionEvent>,
+    projected_feed: Vec<FeedItem>,
     expanded_tools: HashSet<String>,
+    loading_history: bool,
+    refreshing_discovery: bool,
+    stream_epoch: u64,
+
+    // Mode A Discovery filters
+    engine_filter: Option<EngineKind>,
+    search_query: String,
+    show_all_projects: bool,
 
     // Selected defaults when creating a new session
     selected_engine: EngineKind,
@@ -74,8 +123,6 @@ pub struct SessionRailView {
 
     // Scroll-lock state
     scroll_locked: bool,
-    last_block_count: usize,
-    last_event_count: usize,
 
     // Composer text & IME state (UTF-8 byte offsets internally; converted to/from UTF-16 for IME)
     composer_text: String,
@@ -87,19 +134,46 @@ pub struct SessionRailView {
 }
 
 impl SessionRailView {
+    /// Right 8-Engine Agent Sidebar: starts in Mode A Session Discovery List and switches smoothly
+    /// to Mode B Embedded Conversation when clicking any session or `+ New Session`.
     pub fn new(ctx: WorkbenchContext, cx: &mut Context<Self>) -> Self {
+        Self::new_internal(ctx, false, cx)
+    }
+
+    /// Full-size Center Editor Tab Session View: always shows Mode B Conversation for
+    /// `ctx.active_center_session` with a clean wider max-width layout and no back button.
+    pub fn new_center(ctx: WorkbenchContext, cx: &mut Context<Self>) -> Self {
+        Self::new_internal(ctx, true, cx)
+    }
+
+    fn new_internal(ctx: WorkbenchContext, is_center: bool, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
         let scroll_handle = ScrollHandle::new();
+        let list_scroll_handle = ScrollHandle::new();
 
-        // Trigger initial background engine probe + session refresh
+        let initial_center_id = if is_center {
+            ctx.active_center_session
+                .read()
+                .ok()
+                .and_then(|g| g.clone())
+        } else {
+            None
+        };
+
+        // Trigger initial background engine probe + session list fetch
         let init_ctx = ctx.clone();
         cx.spawn(async move |this, cx: &mut AsyncApp| {
-            let probe_handle = init_ctx.tokio.spawn({
+            let init_handle = init_ctx.tokio.spawn({
                 let sessions = init_ctx.sessions.clone();
-                async move { sessions.probe_cache().probe(None, false).await }
+                async move {
+                    let list = sessions.list(None, None).await;
+                    let statuses = sessions.probe_cache().probe(None, false).await;
+                    (list, statuses)
+                }
             });
-            if let Ok(statuses) = probe_handle.await {
+            if let Ok((list, statuses)) = init_handle.await {
                 let _ = this.update(cx, |view, cx| {
+                    view.sessions = list;
                     for st in statuses {
                         view.probe_status.insert(st.engine, st);
                     }
@@ -109,78 +183,90 @@ impl SessionRailView {
         })
         .detach();
 
-        // Periodic lightweight sync for streaming tokens & session state
-        let poll_ctx = ctx.clone();
+        // Reactive UI event listener (ZERO 80ms idle polling!)
+        let sub_ctx = ctx.clone();
         cx.spawn(async move |this, cx: &mut AsyncApp| {
-            let mut ui_rx = poll_ctx.ui_events.subscribe();
+            let mut ui_rx = sub_ctx.ui_events.subscribe();
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(SESSION_POLL_MS))
-                    .await;
+                let ev = match ui_rx.recv().await {
+                    Ok(ev) => ev,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        UiRefreshEvent::SessionChanged
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                };
 
-                let mut force_refresh = false;
-                while let Ok(ev) = ui_rx.try_recv() {
+                let mut need_list = matches!(
+                    ev,
+                    UiRefreshEvent::SessionChanged | UiRefreshEvent::WorkspaceChanged
+                );
+                let mut need_notify = matches!(
+                    ev,
+                    UiRefreshEvent::ThemeChanged
+                        | UiRefreshEvent::WorkspaceChanged
+                        | UiRefreshEvent::LayoutChanged
+                        | UiRefreshEvent::SessionChanged
+                );
+
+                // Drain any immediately queued events to coalesce bursts
+                while let Ok(next_ev) = ui_rx.try_recv() {
                     if matches!(
-                        ev,
-                        UiRefreshEvent::SessionChanged | UiRefreshEvent::ThemeChanged
+                        next_ev,
+                        UiRefreshEvent::SessionChanged | UiRefreshEvent::WorkspaceChanged
                     ) {
-                        force_refresh = true;
+                        need_list = true;
+                    }
+                    if matches!(
+                        next_ev,
+                        UiRefreshEvent::ThemeChanged
+                            | UiRefreshEvent::WorkspaceChanged
+                            | UiRefreshEvent::LayoutChanged
+                            | UiRefreshEvent::SessionChanged
+                    ) {
+                        need_notify = true;
                     }
                 }
 
-                let active_id_opt = this
-                    .read_with(cx, |view, _| view.active_session_id.clone())
-                    .ok()
-                    .flatten();
-
-                let fetch_handle = poll_ctx.tokio.spawn({
-                    let sessions = poll_ctx.sessions.clone();
-                    async move {
-                        let list = sessions.list(None, None).await;
-                        let target_id = active_id_opt.or_else(|| list.first().map(|s| s.id.clone()));
-                        let (blocks, events) = if let Some(ref sid) = target_id {
-                            let b = sessions.markdown_blocks(sid).await.unwrap_or_default();
-                            let e = sessions.history(sid, None, None).await.unwrap_or_default();
-                            (b, e)
-                        } else {
-                            (Vec::new(), Vec::new())
-                        };
-                        (list, target_id, blocks, events)
-                    }
-                });
-
-                let Ok((list, target_id, blocks, events)) = fetch_handle.await else {
-                    break;
+                let fresh_list = if need_list {
+                    let sessions = sub_ctx.sessions.clone();
+                    sub_ctx
+                        .tokio
+                        .spawn(async move { sessions.list(None, None).await })
+                        .await
+                        .ok()
+                } else {
+                    None
                 };
 
                 let keep_running = this
                     .update(cx, |view, cx| {
-                        let changed = force_refresh
-                            || view.sessions != list
-                            || view.active_blocks.len() != blocks.len()
-                            || view.active_events.len() != events.len()
-                            || view.active_blocks.last() != blocks.last();
-
-                        if changed {
+                        if let Some(list) = fresh_list {
                             view.sessions = list;
-                            if view.active_session_id.is_none() {
-                                view.active_session_id = target_id;
+                        }
+                        if view.is_center {
+                            let target = view
+                                .ctx
+                                .active_center_session
+                                .read()
+                                .ok()
+                                .and_then(|g| g.clone());
+                            if target != view.active_session_id {
+                                if let Some(sid) = target {
+                                    view.activate_session(sid, cx);
+                                } else {
+                                    view.active_session_id = None;
+                                    view.active_events.clear();
+                                    view.projected_feed.clear();
+                                    view.stream_epoch = view.stream_epoch.wrapping_add(1);
+                                }
                             }
-                            let grew = blocks.len() > view.last_block_count
-                                || events.len() > view.last_event_count;
-                            view.last_block_count = blocks.len();
-                            view.last_event_count = events.len();
-                            view.active_blocks = blocks;
-                            view.active_events = events;
-
-                            view.update_scroll_lock_from_handle();
-                            if grew && !view.scroll_locked {
-                                view.scroll_to_bottom();
-                            }
+                        }
+                        if need_notify || need_list {
                             cx.notify();
                         }
                     })
                     .is_ok();
+
                 if !keep_running {
                     break;
                 }
@@ -195,31 +281,247 @@ impl SessionRailView {
             clamp_effort_for_model(EngineKind::Claude, m, Some(ThinkingEffort::Medium), None)
         });
 
-        Self {
+        let mut view = Self {
             ctx,
+            is_center,
+            sidebar_mode: if is_center {
+                SidebarMode::Conversation
+            } else {
+                SidebarMode::Discovery
+            },
             focus_handle,
             scroll_handle,
+            list_scroll_handle,
             sessions: Vec::new(),
-            active_session_id: None,
-            detached_tabs: HashSet::new(),
+            active_session_id: initial_center_id.clone(),
             probe_status: HashMap::new(),
-            active_blocks: Vec::new(),
             active_events: Vec::new(),
+            projected_feed: Vec::new(),
             expanded_tools: HashSet::new(),
+            loading_history: false,
+            refreshing_discovery: false,
+            stream_epoch: 0,
+            engine_filter: None,
+            search_query: String::new(),
+            show_all_projects: false,
             selected_engine: EngineKind::Claude,
             selected_model: default_model,
             selected_effort: default_effort,
             open_menu: None,
             scroll_locked: false,
-            last_block_count: 0,
-            last_event_count: 0,
             composer_text: String::new(),
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,
             composer_bounds: None,
             status_notice: None,
+        };
+
+        if let Some(sid) = initial_center_id {
+            view.activate_session(sid, cx);
         }
+
+        view
+    }
+
+    /// Switches to `session_id` immediately (clearing stale blocks/events with zero flash),
+    /// loads historical transcript via `ensure_history_loaded`, and subscribes reactively to
+    /// `sessions.stream(&session_id, None)` for live streaming tokens.
+    fn activate_session(&mut self, session_id: SessionId, cx: &mut Context<Self>) {
+        self.active_session_id = Some(session_id.clone());
+        if !self.is_center {
+            self.sidebar_mode = SidebarMode::Conversation;
+        }
+        self.open_menu = None;
+        self.active_events.clear();
+        self.projected_feed.clear();
+        self.scroll_locked = false;
+        self.loading_history = true;
+        self.status_notice = None;
+        self.stream_epoch = self.stream_epoch.wrapping_add(1);
+        let my_epoch = self.stream_epoch;
+
+        let sessions = self.ctx.sessions.clone();
+        let tokio = self.ctx.tokio.clone();
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            let sid_for_load = session_id.clone();
+            let load_handle = tokio.spawn({
+                let sessions = sessions.clone();
+                async move {
+                    let _ = sessions.ensure_history_loaded(&sid_for_load).await;
+                    let stream_res = sessions.stream(&sid_for_load, None).await;
+                    let list = sessions.list(None, None).await;
+                    (list, stream_res)
+                }
+            });
+
+            let Ok((list, stream_res)) = load_handle.await else {
+                return;
+            };
+
+            let (initial_events, mut rx) = match stream_res {
+                Ok(pair) => pair,
+                Err(_) => {
+                    let _ = this.update(cx, |view, cx| {
+                        if view.stream_epoch == my_epoch {
+                            view.sessions = list;
+                            view.loading_history = false;
+                            cx.notify();
+                        }
+                    });
+                    return;
+                }
+            };
+
+            let keep_going = this
+                .update(cx, |view, cx| {
+                    if view.stream_epoch != my_epoch {
+                        return false;
+                    }
+                    view.sessions = list;
+                    view.active_events = initial_events;
+                    view.loading_history = false;
+                    view.rebuild_projected_feed();
+                    view.scroll_to_bottom();
+                    cx.notify();
+                    true
+                })
+                .unwrap_or(false);
+
+            if !keep_going {
+                return;
+            }
+
+            // Reactive live stream loop for this session
+            loop {
+                match rx.recv().await {
+                    Ok(ev) => {
+                        let mut batch = vec![ev];
+                        while let Ok(more) = rx.try_recv() {
+                            batch.push(more);
+                        }
+                        let still_active = this
+                            .update(cx, |view, cx| {
+                                if view.stream_epoch != my_epoch {
+                                    return false;
+                                }
+                                let mut appended = false;
+                                let last_seq =
+                                    view.active_events.last().map(|e| e.seq).unwrap_or(0);
+                                for item in batch {
+                                    if item.seq > last_seq {
+                                        view.active_events.push(item);
+                                        appended = true;
+                                    }
+                                }
+                                if appended {
+                                    view.rebuild_projected_feed();
+                                    if !view.scroll_locked {
+                                        view.scroll_to_bottom();
+                                    }
+                                    cx.notify();
+                                }
+                                true
+                            })
+                            .unwrap_or(false);
+                        if !still_active {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        let sid_ref = session_id.clone();
+                        let replay = tokio
+                            .spawn({
+                                let sessions = sessions.clone();
+                                async move { sessions.history(&sid_ref, None, None).await }
+                            })
+                            .await
+                            .ok()
+                            .and_then(|r| r.ok());
+                        if let Some(full) = replay {
+                            let still_active = this
+                                .update(cx, |view, cx| {
+                                    if view.stream_epoch != my_epoch {
+                                        return false;
+                                    }
+                                    view.active_events = full;
+                                    view.rebuild_projected_feed();
+                                    if !view.scroll_locked {
+                                        view.scroll_to_bottom();
+                                    }
+                                    cx.notify();
+                                    true
+                                })
+                                .unwrap_or(false);
+                            if !still_active {
+                                break;
+                            }
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        })
+        .detach();
+
+        cx.notify();
+    }
+
+    fn rebuild_projected_feed(&mut self) {
+        let is_running = self
+            .active_session()
+            .is_some_and(|s| s.state == SessionState::Running);
+        self.projected_feed = project_chronological_feed(&self.active_events, is_running);
+    }
+
+    fn refresh_local_discovery(&mut self, cx: &mut Context<Self>) {
+        if self.refreshing_discovery {
+            return;
+        }
+        self.refreshing_discovery = true;
+        let sessions = self.ctx.sessions.clone();
+        let ui_events = self.ctx.ui_events.clone();
+        let handle = self.ctx.tokio.spawn(async move {
+            let _ = sessions.discover_local_sessions(None).await;
+            let list = sessions.list(None, None).await;
+            let _ = ui_events.send(UiRefreshEvent::SessionChanged);
+            list
+        });
+
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            if let Ok(list) = handle.await {
+                let _ = this.update(cx, |view, cx| {
+                    view.sessions = list;
+                    view.refreshing_discovery = false;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn pop_out_to_center_tab(&mut self, session_id: SessionId, cx: &mut Context<Self>) {
+        let sessions = self.ctx.sessions.clone();
+        let sid = session_id.clone();
+        self.ctx.tokio.spawn(async move {
+            let _ = sessions.ensure_history_loaded(&sid).await;
+        });
+        self.ctx.open_session_in_center(session_id);
+        cx.notify();
+    }
+
+    fn toggle_pin_session(&mut self, session_id: SessionId, next_pinned: bool, cx: &mut Context<Self>) {
+        if let Some(s) = self.sessions.iter_mut().find(|s| s.id == session_id) {
+            s.pinned = next_pinned;
+        }
+        let sessions = self.ctx.sessions.clone();
+        let ui_events = self.ctx.ui_events.clone();
+        self.ctx.tokio.spawn(async move {
+            let _ = sessions.pin(&session_id, next_pinned).await;
+            let _ = ui_events.send(UiRefreshEvent::SessionChanged);
+        });
+        cx.notify();
     }
 
     fn toggle_menu(&mut self, menu: ChatMenu, cx: &mut Context<Self>) {
@@ -339,12 +641,12 @@ impl SessionRailView {
             if let Ok(summary) = handle.await {
                 let _ = ui_events.send(UiRefreshEvent::SessionChanged);
                 let _ = this.update(cx, |view, cx| {
-                    view.detached_tabs.remove(&summary.id);
-                    view.active_session_id = Some(summary.id.clone());
+                    let sid = summary.id.clone();
                     view.sessions.insert(0, summary);
-                    view.active_blocks.clear();
-                    view.active_events.clear();
-                    cx.notify();
+                    if view.is_center {
+                        view.ctx.open_session_in_center(sid.clone());
+                    }
+                    view.activate_session(sid, cx);
                 });
             }
         })
@@ -371,13 +673,15 @@ impl SessionRailView {
     }
 
     fn delete_session(&mut self, id: SessionId, cx: &mut Context<Self>) {
-        self.detached_tabs.remove(&id);
+        self.sessions.retain(|s| s.id != id);
         if self.active_session_id.as_ref() == Some(&id) {
-            self.active_session_id = self
-                .sessions
-                .iter()
-                .find(|s| s.id != id)
-                .map(|s| s.id.clone());
+            self.active_session_id = None;
+            self.active_events.clear();
+            self.projected_feed.clear();
+            self.stream_epoch = self.stream_epoch.wrapping_add(1);
+            if !self.is_center {
+                self.sidebar_mode = SidebarMode::Discovery;
+            }
         }
         let sessions = self.ctx.sessions.clone();
         let ui_events = self.ctx.ui_events.clone();
@@ -437,6 +741,27 @@ impl SessionRailView {
         cx.notify();
     }
 
+    fn attach_dropped_file(&mut self, drag: &DraggedWorkspaceFile, cx: &mut Context<Self>) {
+        if let Some(sid) = self.active_session_id.clone() {
+            let chip = ContextChip {
+                id: format!("chip-{}", Uuid::new_v4()),
+                label: drag.label.clone(),
+                kind: ContextChipKind::File,
+                payload: drag.full_path.clone(),
+            };
+            let sessions = self.ctx.sessions.clone();
+            let ui_events = self.ctx.ui_events.clone();
+            self.ctx.tokio.spawn(async move {
+                let _ = sessions.attach_context_chip(&sid, chip).await;
+                let _ = ui_events.send(UiRefreshEvent::SessionChanged);
+            });
+        } else {
+            self.ctx
+                .attach_path_to_active_session(drag.full_path.clone(), drag.label.clone());
+        }
+        cx.notify();
+    }
+
     fn submit_composer(&mut self, cx: &mut Context<Self>) {
         let text = self.composer_text.trim().to_owned();
         if text.is_empty() {
@@ -470,6 +795,7 @@ impl SessionRailView {
 
         let sessions = self.ctx.sessions.clone();
         let ui_events = self.ctx.ui_events.clone();
+        let created_new = active_id.is_none();
         let handle = self.ctx.tokio.spawn(async move {
             let sid = match active_id {
                 Some(id) => id,
@@ -499,9 +825,12 @@ impl SessionRailView {
         cx.spawn(async move |this, cx: &mut AsyncApp| {
             if let Ok((sid, maybe_err)) = handle.await {
                 let _ = this.update(cx, |view, cx| {
-                    view.active_session_id = Some(sid);
                     view.status_notice = maybe_err;
-                    cx.notify();
+                    if created_new || view.active_session_id.as_ref() != Some(&sid) {
+                        view.activate_session(sid, cx);
+                    } else {
+                        cx.notify();
+                    }
                 });
             }
         })
@@ -578,6 +907,58 @@ impl SessionRailView {
         len
     }
 
+    fn handle_root_key_down(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_center && self.sidebar_mode == SidebarMode::Discovery {
+            self.handle_search_key_down(ev, cx);
+        } else {
+            self.handle_composer_key_down(ev, window, cx);
+        }
+    }
+
+    fn handle_search_key_down(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        let mods = ev.keystroke.modifiers;
+        let key = ev.keystroke.key.as_str();
+
+        if mods.platform {
+            if key == "v"
+                && let Some(item) = cx.read_from_clipboard()
+                && let Some(text) = item.text()
+            {
+                self.search_query.push_str(text.trim());
+                cx.notify();
+            }
+            return;
+        }
+
+        match key {
+            "backspace" => {
+                self.search_query.pop();
+                cx.notify();
+            }
+            "escape" => {
+                if !self.search_query.is_empty() {
+                    self.search_query.clear();
+                    cx.notify();
+                }
+            }
+            _ => {
+                if let Some(ref ch) = ev.keystroke.key_char
+                    && !ch.is_empty()
+                    && !mods.control
+                    && !mods.alt
+                {
+                    self.search_query.push_str(ch);
+                    cx.notify();
+                }
+            }
+        }
+    }
+
     fn handle_composer_key_down(
         &mut self,
         ev: &KeyDownEvent,
@@ -602,6 +983,29 @@ impl SessionRailView {
             self.selected_range = 0..self.composer_text.len();
             self.selection_reversed = false;
             cx.notify();
+            return;
+        }
+        if mods.platform && key == "c" {
+            let start = self.selected_range.start.min(self.composer_text.len());
+            let end = self.selected_range.end.min(self.composer_text.len());
+            if start < end {
+                cx.write_to_clipboard(ClipboardItem::new_string(
+                    self.composer_text[start..end].to_owned(),
+                ));
+            }
+            return;
+        }
+        if mods.platform && key == "x" {
+            let start = self.selected_range.start.min(self.composer_text.len());
+            let end = self.selected_range.end.min(self.composer_text.len());
+            if start < end {
+                cx.write_to_clipboard(ClipboardItem::new_string(
+                    self.composer_text[start..end].to_owned(),
+                ));
+                self.composer_text.replace_range(start..end, "");
+                self.selected_range = start..start;
+                cx.notify();
+            }
             return;
         }
         if mods.platform && key == "v" {
@@ -672,8 +1076,684 @@ impl SessionRailView {
         }
     }
 
-    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    // -------------------------------------------------------------------------
+    // MODE A: Session Discovery & History List (Exact legacy-electron-v1.1.0)
+    // -------------------------------------------------------------------------
+
+    fn active_workspace_os_kind(&self) -> OsIconKind {
+        let active_host = self
+            .ctx
+            .active_host
+            .read()
+            .ok()
+            .map(|h| h.clone())
+            .unwrap_or_else(HostId::local);
+        if !active_host.is_local()
+            && let Some(spec) = self.ctx.remote.get_host(&active_host)
+        {
+            return OsIconKind::resolve(spec.os.as_str(), Some(&spec.name));
+        }
+        if cfg!(target_os = "macos") {
+            OsIconKind::MacOs
+        } else if cfg!(target_os = "windows") {
+            OsIconKind::Windows
+        } else {
+            OsIconKind::Ubuntu
+        }
+    }
+
+    fn scoped_sessions(&self) -> (Vec<&SessionSummary>, bool) {
+        let ws_path = self.ctx.current_workspace().map(|w| w.root.path);
+        if self.show_all_projects || ws_path.is_none() {
+            return (self.sessions.iter().collect(), true);
+        }
+        let target_cwd = ws_path.unwrap_or_default();
+        let matched: Vec<&SessionSummary> = self
+            .sessions
+            .iter()
+            .filter(|s| paths_match_workspace(&s.cwd, &target_cwd))
+            .collect();
+        if matched.is_empty() {
+            // Auto-show all discovered sessions if current workspace has 0 sessions so the user
+            // ALWAYS sees their real local CLI sessions cleanly!
+            (self.sessions.iter().collect(), true)
+        } else {
+            (matched, false)
+        }
+    }
+
+    fn render_discovery_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.ctx.theme();
+        let is_dark = t.appearance.is_dark();
+        let hover_bg = rgba_color(t.command_center_hover_bg);
+        let os_kind = self.active_workspace_os_kind();
+
+        let (ws_name, ws_path_display) = self
+            .ctx
+            .current_workspace()
+            .map(|w| (w.name, shorten_home_path(&w.root.path)))
+            .unwrap_or_else(|| ("All Workspaces".to_owned(), "~".to_owned()));
+
+        let (base_sessions, showing_all_effective) = self.scoped_sessions();
+        let query = self.search_query.trim().to_ascii_lowercase();
+
+        // Engine counts across base_sessions
+        let mut counts_by_engine: HashMap<EngineKind, usize> = HashMap::new();
+        for s in &base_sessions {
+            *counts_by_engine.entry(s.engine).or_insert(0) += 1;
+        }
+        let total_count = base_sessions.len();
+
+        let filtered: Vec<&SessionSummary> = base_sessions
+            .into_iter()
+            .filter(|s| self.engine_filter.is_none_or(|e| s.engine == e))
+            .filter(|s| {
+                if query.is_empty() {
+                    return true;
+                }
+                s.title.to_ascii_lowercase().contains(&query)
+                    || s.engine.as_str().contains(&query)
+                    || s.engine.display_name().to_ascii_lowercase().contains(&query)
+            })
+            .collect();
+
+        // 1. Active Project Pill Header (padding: 8px 10px 6px)
+        let project_pill_bg = if is_dark {
+            rgba(0xFFFFFF0A)
+        } else {
+            rgba(0x00000008)
+        };
+        let header = div()
+            .id("sessions-discovery-header")
+            .w_full()
+            .flex_shrink_0()
+            .px(px(10.0))
+            .pt(px(8.0))
+            .pb(px(6.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .rounded(px(8.0))
+                    .bg(project_pill_bg)
+                    .border_1()
+                    .border_color(rgba_color(t.border_subtle))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(color_svg_icon(os_icon_path(os_kind, is_dark), 16.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgba_color(t.text_strong))
+                                    .truncate()
+                                    .child(ws_name),
+                            )
+                            .child(
+                                div()
+                                    .font(mono_font())
+                                    .text_size(px(10.0))
+                                    .text_color(rgba_color(t.text_muted))
+                                    .truncate()
+                                    .child(ws_path_display),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .id("sessions-discovery-refresh")
+                            .w(px(24.0))
+                            .h(px(24.0))
+                            .rounded(px(5.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_click(cx.listener(|this, _, _w, cx| {
+                                this.refresh_local_discovery(cx);
+                            }))
+                            .child(codicon(
+                                icon::REFRESH,
+                                14.0,
+                                if self.refreshing_discovery {
+                                    hsla_color(t.border_focus)
+                                } else {
+                                    hsla_color(t.text_primary)
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("sessions-discovery-close")
+                            .w(px(24.0))
+                            .h(px(24.0))
+                            .rounded(px(5.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_click(cx.listener(|this, _, _w, cx| {
+                                this.close_secondary_sidebar(cx);
+                            }))
+                            .child(codicon(icon::CLOSE, 15.0, hsla_color(t.text_primary))),
+                    ),
+            );
+
+        // 2. Search + Action Row (26px search input + "+ New Session" primary #0078D4 button)
+        let new_engine = self.engine_filter.unwrap_or(self.selected_engine);
+        let search_row = div()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(10.0))
+            .pb(px(6.0))
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .id("sessions-search-input")
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(26.0))
+                    .px(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(rgba_color(t.input_bg))
+                    .border_1()
+                    .border_color(rgba_color(t.input_border))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .cursor_text()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        window.focus(&this.focus_handle);
+                        cx.notify();
+                    }))
+                    .child(codicon(icon::SEARCH, 12.0, hsla_color(t.text_muted)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(11.5))
+                            .text_color(if self.search_query.is_empty() {
+                                rgba_color(t.input_placeholder)
+                            } else {
+                                rgba_color(t.text_primary)
+                            })
+                            .truncate()
+                            .child(if self.search_query.is_empty() {
+                                "Filter sessions…".to_owned()
+                            } else {
+                                self.search_query.clone()
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .id("sessions-new-primary-btn")
+                    .h(px(26.0))
+                    .px(px(9.0))
+                    .rounded(px(6.0))
+                    .flex_shrink_0()
+                    .bg(rgba_color(t.accent_primary_button))
+                    .hover(|s| s.bg(rgba_color(t.accent_primary_button_hover)))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .cursor_pointer()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(0xFFFFFF))
+                    .on_click(cx.listener(move |this, _, _w, cx| {
+                        this.create_new_session(new_engine, cx);
+                    }))
+                    .child(codicon(icon::ADD, 13.0, rgb(0xFFFFFF)))
+                    .child("New Session"),
+            );
+
+        // 3. Horizontal 8-Engine Filter Pills Bar (.aexus-ide-engine-filters)
+        let active_pill_bg = if is_dark {
+            rgba(0x38BDF824)
+        } else {
+            rgba(0x0284C71A)
+        };
+        let active_pill_border = if is_dark {
+            rgba(0x38BDF885)
+        } else {
+            rgba(0x0284C757)
+        };
+        let active_pill_fg = if is_dark {
+            rgba_color(t.text_strong)
+        } else {
+            rgb(0x0369A1)
+        };
+
+        let all_active = self.engine_filter.is_none();
+        let mut pills_row = div()
+            .id("sessions-engine-filter-bar")
+            .w_full()
+            .flex_shrink_0()
+            .px(px(10.0))
+            .pb(px(6.0))
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .overflow_x_scroll()
+            .child(
+                div()
+                    .id("engine-pill-all")
+                    .h(px(22.0))
+                    .px(px(8.0))
+                    .rounded(px(999.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(if all_active {
+                        active_pill_border
+                    } else {
+                        rgba_color(t.border_subtle)
+                    })
+                    .when(all_active, |el| el.bg(active_pill_bg))
+                    .when(!all_active, |el| el.hover(move |s| s.bg(hover_bg)))
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if all_active {
+                        active_pill_fg
+                    } else {
+                        rgba_color(t.text_muted)
+                    })
+                    .on_click(cx.listener(|this, _, _w, cx| {
+                        this.engine_filter = None;
+                        cx.notify();
+                    }))
+                    .child("All")
+                    .child(
+                        div()
+                            .font(mono_font())
+                            .text_size(px(9.5))
+                            .text_color(rgba_color(t.text_muted))
+                            .child(format!("{total_count}")),
+                    ),
+            );
+
+        for engine in EngineKind::ALL {
+            let is_active = self.engine_filter == Some(engine);
+            let count = counts_by_engine.get(&engine).copied().unwrap_or(0);
+            pills_row = pills_row.child(
+                div()
+                    .id(SharedString::from(format!("engine-pill-{}", engine.as_str())))
+                    .h(px(22.0))
+                    .px(px(7.0))
+                    .rounded(px(999.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(if is_active {
+                        active_pill_border
+                    } else {
+                        rgba_color(t.border_subtle)
+                    })
+                    .when(is_active, |el| el.bg(active_pill_bg))
+                    .when(!is_active, |el| el.hover(move |s| s.bg(hover_bg)))
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if is_active {
+                        active_pill_fg
+                    } else {
+                        rgba_color(t.text_muted)
+                    })
+                    .on_click(cx.listener(move |this, _, _w, cx| {
+                        this.engine_filter = if this.engine_filter == Some(engine) {
+                            None
+                        } else {
+                            Some(engine)
+                        };
+                        cx.notify();
+                    }))
+                    .child(color_svg_icon(engine_icon_path(engine, is_dark), 14.0))
+                    .child(engine_short_name(engine))
+                    .child(
+                        div()
+                            .font(mono_font())
+                            .text_size(px(9.5))
+                            .text_color(rgba_color(t.text_muted))
+                            .child(format!("{count}")),
+                    ),
+            );
+        }
+
+        // Scope indicator strip (toggle All Projects vs Current Workspace)
+        let scope_strip = div()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(10.0))
+            .pb(px(4.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .border_b_1()
+            .border_color(rgba_color(t.border_subtle))
+            .child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(rgba_color(t.text_muted))
+                    .child(if showing_all_effective {
+                        format!("{} sessions (all projects)", filtered.len())
+                    } else {
+                        format!("{} sessions in project", filtered.len())
+                    }),
+            )
+            .child(
+                div()
+                    .id("sessions-scope-toggle")
+                    .px(px(6.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .text_size(px(10.0))
+                    .text_color(rgba_color(t.accent))
+                    .on_click(cx.listener(|this, _, _w, cx| {
+                        this.show_all_projects = !this.show_all_projects;
+                        cx.notify();
+                    }))
+                    .child(if self.show_all_projects {
+                        "This Project"
+                    } else {
+                        "All Projects"
+                    }),
+            );
+
+        // 4. Time-Bucketed Discovered Session List (Pinned -> Today -> This Week -> Earlier)
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let mut pinned_bucket = Vec::new();
+        let mut today_bucket = Vec::new();
+        let mut week_bucket = Vec::new();
+        let mut earlier_bucket = Vec::new();
+
+        for s in filtered {
+            if s.pinned {
+                pinned_bucket.push(s);
+            } else {
+                let age_secs = ((now_ms - s.updated_at_ms).max(0)) / 1000;
+                if age_secs < 24 * 3600 {
+                    today_bucket.push(s);
+                } else if age_secs < 7 * 24 * 3600 {
+                    week_bucket.push(s);
+                } else {
+                    earlier_bucket.push(s);
+                }
+            }
+        }
+
+        let mut list_scroll = div()
+            .id("sessions-discovery-list")
+            .flex_1()
+            .w_full()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.list_scroll_handle)
+            .px(px(8.0))
+            .py(px(6.0))
+            .flex()
+            .flex_col()
+            .gap(px(2.0));
+
+        let buckets: [(&str, Vec<&SessionSummary>); 4] = [
+            ("PINNED", pinned_bucket),
+            ("TODAY", today_bucket),
+            ("THIS WEEK", week_bucket),
+            ("EARLIER", earlier_bucket),
+        ];
+
+        let mut rendered_any = false;
+        for (bucket_label, items) in buckets {
+            if items.is_empty() {
+                continue;
+            }
+            rendered_any = true;
+            list_scroll = list_scroll.child(
+                div()
+                    .h(px(22.0))
+                    .px(px(6.0))
+                    .mt(px(4.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgba_color(t.text_muted))
+                            .child(bucket_label),
+                    )
+                    .child(
+                        div()
+                            .font(mono_font())
+                            .text_size(px(9.5))
+                            .text_color(rgba_color(t.text_muted))
+                            .child(format!("{}", items.len())),
+                    ),
+            );
+
+            for s in items {
+                list_scroll = list_scroll.child(self.render_session_card(s, now_ms, cx));
+            }
+        }
+
+        if !rendered_any {
+            list_scroll = list_scroll.child(
+                div()
+                    .w_full()
+                    .py(px(36.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(8.0))
+                    .child(codicon(
+                        icon::SPARK,
+                        22.0,
+                        hsla_color(t.text_muted.with_alpha(0.55)),
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(rgba_color(t.text_muted))
+                            .child("No matching sessions"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgba_color(t.text_muted.with_alpha(0.75)))
+                            .child("Click + New Session or Refresh to scan local CLIs"),
+                    ),
+            );
+        }
+
+        div()
+            .flex_1()
+            .w_full()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(search_row)
+            .child(pills_row)
+            .child(scope_strip)
+            .child(list_scroll)
+    }
+
+    fn render_session_card(
+        &self,
+        s: &SessionSummary,
+        now_ms: i64,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = self.ctx.theme();
+        let is_dark = t.appearance.is_dark();
+        let hover_bg = rgba_color(t.list_hover_bg);
+        let btn_hover = rgba_color(t.command_center_hover_bg);
+        let is_active = self.active_session_id.as_ref() == Some(&s.id);
+
+        let open_id = s.id.clone();
+        let popout_id = s.id.clone();
+        let pin_id = s.id.clone();
+        let del_id = s.id.clone();
+        let next_pinned = !s.pinned;
+        let rel_time = format_relative_time(now_ms, s.updated_at_ms);
+        let subtitle = format!("{} · {}", engine_short_name(s.engine), rel_time);
+
+        div()
+            .id(SharedString::from(format!("session-card-{}", s.id)))
+            .w_full()
+            .h(px(46.0))
+            .flex_shrink_0()
+            .px(px(9.0))
+            .rounded(px(8.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .cursor_pointer()
+            .when(is_active, |el| el.bg(rgba_color(t.surface_2)))
+            .when(!is_active, |el| el.hover(move |st| st.bg(hover_bg)))
+            .on_click(cx.listener(move |this, _, _w, cx| {
+                this.activate_session(open_id.clone(), cx);
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(9.0))
+                    .child(color_svg_icon(engine_icon_path(s.engine, is_dark), 18.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgba_color(t.text_primary))
+                                    .truncate()
+                                    .child(s.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(rgba_color(t.text_muted))
+                                    .truncate()
+                                    .child(subtitle),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("sess-popout-{}", s.id)))
+                            .w(px(22.0))
+                            .h(px(22.0))
+                            .rounded(px(4.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |st| st.bg(btn_hover))
+                            .on_click(cx.listener(move |this, _, _w, cx| {
+                                cx.stop_propagation();
+                                this.pop_out_to_center_tab(popout_id.clone(), cx);
+                            }))
+                            .child(codicon(icon::GO_TO_FILE, 13.0, hsla_color(t.text_muted))),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("sess-pin-{}", s.id)))
+                            .w(px(22.0))
+                            .h(px(22.0))
+                            .rounded(px(4.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |st| st.bg(btn_hover))
+                            .on_click(cx.listener(move |this, _, _w, cx| {
+                                cx.stop_propagation();
+                                this.toggle_pin_session(pin_id.clone(), next_pinned, cx);
+                            }))
+                            .child(codicon(
+                                if s.pinned { icon::PINNED } else { icon::PIN },
+                                13.0,
+                                if s.pinned {
+                                    hsla_color(t.accent)
+                                } else {
+                                    hsla_color(t.text_muted)
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("sess-del-{}", s.id)))
+                            .w(px(22.0))
+                            .h(px(22.0))
+                            .rounded(px(4.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |st| st.bg(btn_hover))
+                            .on_click(cx.listener(move |this, _, _w, cx| {
+                                cx.stop_propagation();
+                                this.delete_session(del_id.clone(), cx);
+                            }))
+                            .child(codicon(icon::TRASH, 13.0, hsla_color(t.text_muted))),
+                    ),
+            )
+    }
+
+    // -------------------------------------------------------------------------
+    // MODE B: Embedded Conversation View & Center Session Tab View
+    // -------------------------------------------------------------------------
+
+    fn render_conversation_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.ctx.theme();
+        let is_dark = t.appearance.is_dark();
         let hover_bg = rgba_color(t.command_center_hover_bg);
         let icon_color = hsla_color(t.text_primary);
         let active_title = self
@@ -681,59 +1761,141 @@ impl SessionRailView {
             .map(|s| s.title.clone())
             .unwrap_or_else(|| "New Chat".to_owned());
         let engine = self.current_engine();
-        let menu_open = self.open_menu == Some(ChatMenu::Sessions);
+        let active_id = self.active_session_id.clone();
 
+        if self.is_center {
+            // Center Editor Tab Session View: slim info strip (no back button, no sidebar close)
+            let model_label = short_model_label(&self.current_model());
+            let host_label = self
+                .active_session()
+                .map(|s| s.host.as_str().to_owned())
+                .unwrap_or_else(|| "local".to_owned());
+
+            return div()
+                .id("center-session-info-strip")
+                .h(px(PANEL_HEADER_HEIGHT_PX))
+                .w_full()
+                .flex_shrink_0()
+                .px(px(16.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .bg(rgba_color(t.editor_bg))
+                .border_b_1()
+                .border_color(rgba_color(t.border_subtle))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .min_w_0()
+                        .flex_1()
+                        .child(color_svg_icon(engine_icon_path(engine, is_dark), 15.0))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgba_color(t.text_strong))
+                                .truncate()
+                                .child(active_title),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(999.0))
+                                .bg(rgba_color(t.surface_2))
+                                .text_size(px(10.5))
+                                .text_color(rgba_color(t.text_muted))
+                                .child(model_label),
+                        )
+                        .child(
+                            div()
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(999.0))
+                                .bg(rgba_color(t.surface_2))
+                                .font(mono_font())
+                                .text_size(px(10.5))
+                                .text_color(rgba_color(t.text_muted))
+                                .child(host_label),
+                        ),
+                );
+        }
+
+        // Right Sidebar Mode B Header: ← Sessions + 14×14 Engine SVG + Title + Pop-out + New + Close
         let left = div()
             .flex()
             .items_center()
-            .gap(px(8.0))
+            .gap(px(6.0))
             .min_w_0()
             .flex_1()
             .child(
                 div()
-                    .text_size(px(11.0))
-                    .text_color(rgba_color(t.text_primary))
+                    .id("chat-back-to-sessions")
+                    .h(px(24.0))
+                    .px(px(6.0))
+                    .rounded(px(6.0))
                     .flex_shrink_0()
-                    .child("CHAT"),
-            )
-            .child(
-                div()
-                    .id("chat-session-dropdown-trigger")
-                    .h(px(22.0))
-                    .max_w(px(210.0))
-                    .px(px(8.0))
-                    .rounded(px(999.0))
-                    .border_1()
-                    .border_color(rgba_color(t.border_subtle))
-                    .when(menu_open, |el| el.bg(hover_bg))
-                    .hover(move |s| s.bg(hover_bg))
                     .flex()
                     .items_center()
                     .gap(px(4.0))
                     .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .text_size(px(11.0))
+                    .text_color(rgba_color(t.text_muted))
                     .on_click(cx.listener(|this, _, _w, cx| {
-                        this.toggle_menu(ChatMenu::Sessions, cx);
+                        this.sidebar_mode = SidebarMode::Discovery;
+                        this.open_menu = None;
+                        cx.notify();
                     }))
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(rgba_color(t.text_muted))
-                            .truncate()
-                            .child(active_title),
-                    )
-                    .child(codicon(
-                        icon::CHEVRON_DOWN,
-                        12.0,
-                        hsla_color(t.text_muted),
-                    )),
+                    .child(codicon(icon::ARROW_LEFT, 13.0, hsla_color(t.text_muted)))
+                    .child("Sessions"),
+            )
+            .child(color_svg_icon(engine_icon_path(engine, is_dark), 14.0))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgba_color(t.text_primary))
+                    .truncate()
+                    .child(active_title),
             );
 
-        // Right: ONLY 2 crisp 22×22px monochrome SVG buttons (New Chat + Close Secondary Side Bar)
-        let right = div()
+        let mut right = div()
             .flex()
             .items_center()
             .gap(px(2.0))
-            .flex_shrink_0()
+            .flex_shrink_0();
+
+        if let Some(sid) = active_id {
+            right = right.child(
+                div()
+                    .id("session-popout-center-btn")
+                    .w(px(22.0))
+                    .h(px(22.0))
+                    .rounded(px(4.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_click(cx.listener(move |this, _, _w, cx| {
+                        this.pop_out_to_center_tab(sid.clone(), cx);
+                    }))
+                    .child(codicon(icon::GO_TO_FILE, 14.0, icon_color)),
+            );
+        }
+
+        right = right
             .child(
                 div()
                     .id("session-new-btn")
@@ -772,138 +1934,16 @@ impl SessionRailView {
             .h(px(PANEL_HEADER_HEIGHT_PX))
             .w_full()
             .flex_shrink_0()
-            .pl(px(14.0))
-            .pr(px(8.0))
+            .px(px(8.0))
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(8.0))
+            .gap(px(6.0))
             .bg(rgba_color(t.right_panel_bg))
             .border_b_1()
             .border_color(rgba_color(t.border_subtle))
             .child(left)
             .child(right)
-    }
-
-    fn render_sessions_dropdown(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = self.ctx.theme();
-        let popover_bg = if t.appearance.is_dark() {
-            rgb(0x252526)
-        } else {
-            rgb(0xF8F8F8)
-        };
-        let hover_bg = rgba_color(t.list_hover_bg);
-
-        let mut list = div()
-            .id("chat-sessions-dropdown")
-            .absolute()
-            .top(px(PANEL_HEADER_HEIGHT_PX + 2.0))
-            .left(px(12.0))
-            .right(px(12.0))
-            .max_h(px(260.0))
-            .overflow_y_scroll()
-            .p(px(4.0))
-            .rounded(px(6.0))
-            .bg(popover_bg)
-            .border_1()
-            .border_color(rgba_color(t.input_border))
-            .shadow_md()
-            .flex()
-            .flex_col()
-            .gap(px(2.0));
-
-        if self.sessions.is_empty() {
-            list = list.child(
-                div()
-                    .px(px(8.0))
-                    .py(px(6.0))
-                    .text_size(px(12.0))
-                    .text_color(rgba_color(t.text_muted))
-                    .child("No active sessions"),
-            );
-        } else {
-            for s in &self.sessions {
-                let is_active = self.active_session_id.as_ref() == Some(&s.id);
-                let select_id = s.id.clone();
-                let del_id = s.id.clone();
-                let state_dot = match s.state {
-                    SessionState::Running => rgba_color(t.border_focus),
-                    SessionState::Error => rgba_color(t.danger),
-                    SessionState::Idle => rgba_color(t.success),
-                    SessionState::Detached => rgba_color(t.text_muted),
-                };
-
-                list = list.child(
-                    div()
-                        .id(SharedString::from(format!("sess-drop-{}", s.id)))
-                        .h(px(26.0))
-                        .flex_shrink_0()
-                        .px(px(8.0))
-                        .rounded(px(4.0))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(6.0))
-                        .cursor_pointer()
-                        .when(is_active, |el| {
-                            el.bg(rgba_color(t.list_active_selection_bg))
-                        })
-                        .when(!is_active, |el| el.hover(move |s| s.bg(hover_bg)))
-                        .on_click(cx.listener(move |this, _, _w, cx| {
-                            this.detached_tabs.remove(&select_id);
-                            this.active_session_id = Some(select_id.clone());
-                            this.open_menu = None;
-                            this.scroll_locked = false;
-                            cx.notify();
-                        }))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .min_w_0()
-                                .flex_1()
-                                .child(
-                                    div()
-                                        .w(px(6.0))
-                                        .h(px(6.0))
-                                        .rounded_full()
-                                        .flex_shrink_0()
-                                        .bg(state_dot),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(12.0))
-                                        .text_color(if is_active {
-                                            rgba_color(t.list_active_selection_fg)
-                                        } else {
-                                            rgba_color(t.text_primary)
-                                        })
-                                        .truncate()
-                                        .child(s.title.clone()),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("sess-drop-del-{}", s.id)))
-                                .w(px(20.0))
-                                .h(px(20.0))
-                                .rounded(px(3.0))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .flex_shrink_0()
-                                .hover(|s| s.bg(rgba_color(t.command_center_hover_bg)))
-                                .on_click(cx.listener(move |this, _, _w, cx| {
-                                    this.delete_session(del_id.clone(), cx);
-                                }))
-                                .child(codicon(icon::TRASH, 12.0, hsla_color(t.text_muted))),
-                        ),
-                );
-            }
-        }
-
-        list
     }
 
     fn render_markdown_feed(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -925,24 +1965,33 @@ impl SessionRailView {
         };
         let hover_bg = rgba_color(t.command_center_hover_bg);
 
-        let mut feed = div()
-            .id("session-markdown-feed")
-            .flex_1()
+        let mut inner = div()
             .w_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll_handle)
+            .when(self.is_center, |el| el.max_w(px(840.0)).mx_auto())
             .flex()
             .flex_col()
-            .gap(px(12.0))
-            .px(px(14.0))
-            .py(px(10.0))
-            .text_size(px(13.0))
-            .text_color(rgba_color(t.text_primary));
+            .gap(px(12.0));
 
-        if self.active_events.is_empty() && self.active_blocks.is_empty() {
-            feed = feed.child(
+        if self.loading_history && self.projected_feed.is_empty() {
+            inner = inner.child(
                 div()
-                    .flex_1()
+                    .py(px(40.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(8.0))
+                    .child(codicon(icon::SPARK, 20.0, hsla_color(t.border_focus)))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(rgba_color(t.text_muted))
+                            .child("Loading session history…"),
+                    ),
+            );
+        } else if self.projected_feed.is_empty() {
+            inner = inner.child(
+                div()
                     .py(px(40.0))
                     .flex()
                     .flex_col()
@@ -962,13 +2011,15 @@ impl SessionRailView {
                     ),
             );
         } else {
-            for ev in &self.active_events {
-                match &ev.kind {
-                    SessionEventKind::UserMessage { text, chips } => {
+            let max_user_w = if self.is_center { px(640.0) } else { px(340.0) };
+
+            for item in &self.projected_feed {
+                match item {
+                    FeedItem::User { text, chips } => {
                         let mut bubble = div()
                             .ml_auto()
-                            .max_w(px(340.0))
-                            .px(px(12.0))
+                            .max_w(max_user_w)
+                            .px(px(13.0))
                             .py(px(8.0))
                             .rounded(px(12.0))
                             .bg(user_card_bg)
@@ -992,9 +2043,58 @@ impl SessionRailView {
                                     .child(chip_summary),
                             );
                         }
-                        feed = feed.child(bubble);
+                        inner = inner.child(bubble);
                     }
-                    SessionEventKind::ToolCall {
+                    FeedItem::Thinking { key, text } => {
+                        let expanded = self.expanded_tools.contains(key);
+                        let toggle_key = key.clone();
+                        let mut box_el = div()
+                            .id(SharedString::from(format!("think-{key}")))
+                            .w_full()
+                            .pl(px(10.0))
+                            .py(px(3.0))
+                            .border_l_2()
+                            .border_color(rgba_color(t.border_focus.with_alpha(0.45)))
+                            .cursor_pointer()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .on_click(cx.listener(move |this, _, _w, cx| {
+                                if !this.expanded_tools.remove(&toggle_key) {
+                                    this.expanded_tools.insert(toggle_key.clone());
+                                }
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .text_size(px(11.5))
+                                    .text_color(rgba_color(t.text_muted))
+                                    .child(codicon(
+                                        if expanded {
+                                            icon::CHEVRON_DOWN
+                                        } else {
+                                            icon::CHEVRON_RIGHT
+                                        },
+                                        12.0,
+                                        hsla_color(t.text_muted),
+                                    ))
+                                    .child("Thinking"),
+                            );
+
+                        if expanded {
+                            box_el = box_el.child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(rgba_color(t.text_muted))
+                                    .child(text.clone()),
+                            );
+                        }
+                        inner = inner.child(box_el);
+                    }
+                    FeedItem::ToolCall {
                         call_id,
                         name,
                         input,
@@ -1053,14 +2153,13 @@ impl SessionRailView {
                                     .child(pretty),
                             );
                         }
-                        feed = feed.child(row);
+                        inner = inner.child(row);
                     }
-                    SessionEventKind::ToolResult {
+                    FeedItem::ToolResult {
                         call_id,
                         name,
                         output,
                         is_error,
-                        ..
                     } => {
                         let key = format!("res-{call_id}");
                         let expanded = self.expanded_tools.contains(&key);
@@ -1125,10 +2224,157 @@ impl SessionRailView {
                                     .child(output.clone()),
                             );
                         }
-                        feed = feed.child(row);
+                        inner = inner.child(row);
                     }
-                    SessionEventKind::Error { message } => {
-                        feed = feed.child(
+                    FeedItem::AssistantMarkdown { turn_key, blocks } => {
+                        let mut assistant_wrap = div().w_full().flex().flex_col().gap(px(8.0));
+                        for block in blocks {
+                            match &block.kind {
+                                MarkdownBlockKind::Heading { level, text } => {
+                                    let sz = match level {
+                                        1 => px(16.0),
+                                        2 => px(14.5),
+                                        _ => px(13.5),
+                                    };
+                                    assistant_wrap = assistant_wrap.child(
+                                        div()
+                                            .text_size(sz)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgba_color(t.text_strong))
+                                            .child(text.clone()),
+                                    );
+                                }
+                                MarkdownBlockKind::Paragraph { text } => {
+                                    assistant_wrap = assistant_wrap.child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .text_color(rgba_color(t.text_primary))
+                                            .child(text.clone()),
+                                    );
+                                }
+                                MarkdownBlockKind::CodeBlock { lang, code, .. } => {
+                                    let lang_label = lang
+                                        .as_deref()
+                                        .filter(|l| !l.is_empty())
+                                        .unwrap_or("text")
+                                        .to_owned();
+                                    let code_copy = code.clone();
+                                    let bid = block.block_id;
+                                    assistant_wrap = assistant_wrap.child(
+                                        div()
+                                            .w_full()
+                                            .rounded(px(8.0))
+                                            .bg(rgba_color(t.editor_bg))
+                                            .border_1()
+                                            .border_color(rgba_color(t.border_subtle))
+                                            .overflow_hidden()
+                                            .flex()
+                                            .flex_col()
+                                            .child(
+                                                div()
+                                                    .h(px(26.0))
+                                                    .px(px(10.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .border_b_1()
+                                                    .border_color(rgba_color(t.border_subtle))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.0))
+                                                            .text_color(rgba_color(t.text_muted))
+                                                            .child(lang_label),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "copy-code-{turn_key}-{bid}"
+                                                            )))
+                                                            .w(px(20.0))
+                                                            .h(px(20.0))
+                                                            .rounded(px(4.0))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .cursor_pointer()
+                                                            .hover(move |s| s.bg(hover_bg))
+                                                            .on_click(cx.listener(
+                                                                move |_this, _, _w, cx| {
+                                                                    cx.write_to_clipboard(
+                                                                        ClipboardItem::new_string(
+                                                                            code_copy.clone(),
+                                                                        ),
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child(codicon(
+                                                                icon::COPY,
+                                                                14.0,
+                                                                hsla_color(t.text_muted),
+                                                            )),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .p(px(10.0))
+                                                    .font(mono_font())
+                                                    .text_size(px(12.0))
+                                                    .text_color(rgba_color(t.text_primary))
+                                                    .child(code.clone()),
+                                            ),
+                                    );
+                                }
+                                MarkdownBlockKind::List {
+                                    ordered,
+                                    start,
+                                    items,
+                                } => {
+                                    let mut list_el =
+                                        div().flex().flex_col().gap(px(4.0)).pl(px(10.0));
+                                    let base = start.unwrap_or(1);
+                                    for (i, item_text) in items.iter().enumerate() {
+                                        let bullet = if *ordered {
+                                            format!("{}. ", base + i as u64)
+                                        } else {
+                                            "• ".to_owned()
+                                        };
+                                        list_el = list_el.child(
+                                            div()
+                                                .text_size(px(13.0))
+                                                .text_color(rgba_color(t.text_primary))
+                                                .child(format!("{bullet}{item_text}")),
+                                        );
+                                    }
+                                    assistant_wrap = assistant_wrap.child(list_el);
+                                }
+                                MarkdownBlockKind::Quote { text } => {
+                                    assistant_wrap = assistant_wrap.child(
+                                        div()
+                                            .pl(px(10.0))
+                                            .border_l_2()
+                                            .border_color(rgba_color(
+                                                t.border_focus.with_alpha(0.55),
+                                            ))
+                                            .text_size(px(12.5))
+                                            .text_color(rgba_color(t.text_muted))
+                                            .child(text.clone()),
+                                    );
+                                }
+                                MarkdownBlockKind::ThematicBreak => {
+                                    assistant_wrap = assistant_wrap.child(
+                                        div()
+                                            .h(px(1.0))
+                                            .w_full()
+                                            .my(px(4.0))
+                                            .bg(rgba_color(t.border_subtle)),
+                                    );
+                                }
+                            }
+                        }
+                        inner = inner.child(assistant_wrap);
+                    }
+                    FeedItem::Error { message } => {
+                        inner = inner.child(
                             div()
                                 .w_full()
                                 .px(px(10.0))
@@ -1142,161 +2388,12 @@ impl SessionRailView {
                                 .child(format!("Error: {message}")),
                         );
                     }
-                    _ => {}
                 }
-            }
-
-            // Flat assistant Markdown directly on #181818/#F8F8F8 (NO outer card border!)
-            if !self.active_blocks.is_empty() {
-                let mut assistant_wrap = div().w_full().flex().flex_col().gap(px(8.0));
-
-                for block in &self.active_blocks {
-                    match &block.kind {
-                        MarkdownBlockKind::Heading { level, text } => {
-                            let sz = match level {
-                                1 => px(16.0),
-                                2 => px(14.5),
-                                _ => px(13.5),
-                            };
-                            assistant_wrap = assistant_wrap.child(
-                                div()
-                                    .text_size(sz)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgba_color(t.text_strong))
-                                    .child(text.clone()),
-                            );
-                        }
-                        MarkdownBlockKind::Paragraph { text } => {
-                            assistant_wrap = assistant_wrap.child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .text_color(rgba_color(t.text_primary))
-                                    .child(text.clone()),
-                            );
-                        }
-                        MarkdownBlockKind::CodeBlock { lang, code, .. } => {
-                            let lang_label = lang
-                                .as_deref()
-                                .filter(|l| !l.is_empty())
-                                .unwrap_or("text")
-                                .to_owned();
-                            let code_copy = code.clone();
-                            let bid = block.block_id;
-                            assistant_wrap = assistant_wrap.child(
-                                div()
-                                    .w_full()
-                                    .rounded(px(8.0))
-                                    .bg(rgba_color(t.editor_bg))
-                                    .border_1()
-                                    .border_color(rgba_color(t.border_subtle))
-                                    .overflow_hidden()
-                                    .flex()
-                                    .flex_col()
-                                    .child(
-                                        div()
-                                            .h(px(26.0))
-                                            .px(px(10.0))
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .border_b_1()
-                                            .border_color(rgba_color(t.border_subtle))
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.0))
-                                                    .text_color(rgba_color(t.text_muted))
-                                                    .child(lang_label),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id(SharedString::from(format!(
-                                                        "copy-code-{bid}"
-                                                    )))
-                                                    .w(px(20.0))
-                                                    .h(px(20.0))
-                                                    .rounded(px(4.0))
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .cursor_pointer()
-                                                    .hover(move |s| s.bg(hover_bg))
-                                                    .on_click(cx.listener(
-                                                        move |_this, _, _w, cx| {
-                                                            cx.write_to_clipboard(
-                                                                ClipboardItem::new_string(
-                                                                    code_copy.clone(),
-                                                                ),
-                                                            );
-                                                        },
-                                                    ))
-                                                    .child(codicon(
-                                                        icon::COPY,
-                                                        14.0,
-                                                        hsla_color(t.text_muted),
-                                                    )),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .p(px(10.0))
-                                            .font(mono_font())
-                                            .text_size(px(12.0))
-                                            .text_color(rgba_color(t.text_primary))
-                                            .child(code.clone()),
-                                    ),
-                            );
-                        }
-                        MarkdownBlockKind::List {
-                            ordered,
-                            start,
-                            items,
-                        } => {
-                            let mut list_el = div().flex().flex_col().gap(px(4.0)).pl(px(10.0));
-                            let base = start.unwrap_or(1);
-                            for (i, item) in items.iter().enumerate() {
-                                let bullet = if *ordered {
-                                    format!("{}. ", base + i as u64)
-                                } else {
-                                    "• ".to_owned()
-                                };
-                                list_el = list_el.child(
-                                    div()
-                                        .text_size(px(13.0))
-                                        .text_color(rgba_color(t.text_primary))
-                                        .child(format!("{bullet}{item}")),
-                                );
-                            }
-                            assistant_wrap = assistant_wrap.child(list_el);
-                        }
-                        MarkdownBlockKind::Quote { text } => {
-                            assistant_wrap = assistant_wrap.child(
-                                div()
-                                    .pl(px(10.0))
-                                    .border_l_2()
-                                    .border_color(rgba_color(t.border_focus.with_alpha(0.55)))
-                                    .text_size(px(12.5))
-                                    .text_color(rgba_color(t.text_muted))
-                                    .child(text.clone()),
-                            );
-                        }
-                        MarkdownBlockKind::ThematicBreak => {
-                            assistant_wrap = assistant_wrap.child(
-                                div()
-                                    .h(px(1.0))
-                                    .w_full()
-                                    .my(px(4.0))
-                                    .bg(rgba_color(t.border_subtle)),
-                            );
-                        }
-                    }
-                }
-
-                feed = feed.child(assistant_wrap);
             }
         }
 
         if is_running {
-            feed = feed.child(
+            inner = inner.child(
                 div()
                     .flex()
                     .items_center()
@@ -1308,16 +2405,35 @@ impl SessionRailView {
             );
         }
 
-        feed
+        div()
+            .id(if self.is_center {
+                "center-session-markdown-feed"
+            } else {
+                "session-markdown-feed"
+            })
+            .flex_1()
+            .w_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll_handle)
+            .on_scroll_wheel(cx.listener(|this, _ev: &ScrollWheelEvent, _window, cx| {
+                let prev = this.scroll_locked;
+                this.update_scroll_lock_from_handle();
+                if this.scroll_locked != prev {
+                    cx.notify();
+                }
+            }))
+            .px(if self.is_center { px(24.0) } else { px(14.0) })
+            .py(px(12.0))
+            .text_size(px(13.0))
+            .text_color(rgba_color(t.text_primary))
+            .child(inner)
     }
 
     fn render_composer_popover(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let menu = self.open_menu?;
-        if menu == ChatMenu::Sessions {
-            return None;
-        }
         let t = self.ctx.theme();
-        let popover_bg = if t.appearance.is_dark() {
+        let is_dark = t.appearance.is_dark();
+        let popover_bg = if is_dark {
             rgb(0x252526)
         } else {
             rgb(0xF8F8F8)
@@ -1326,7 +2442,8 @@ impl SessionRailView {
 
         let mut panel = div()
             .id("chat-composer-popover")
-            .mx(px(12.0))
+            .w_full()
+            .when(self.is_center, |el| el.max_w(px(840.0)).mx_auto())
             .mb(px(4.0))
             .max_h(px(220.0))
             .overflow_y_scroll()
@@ -1347,16 +2464,11 @@ impl SessionRailView {
                     let brand = engine_to_brand(engine);
                     let desc = brand.descriptor();
                     let is_selected = engine == active_engine;
-                    let installed = self
-                        .probe_status
-                        .get(&engine)
-                        .map(|p| p.installed)
-                        .unwrap_or(false);
 
                     panel = panel.child(
                         div()
                             .id(SharedString::from(format!("engine-opt-{}", engine.as_str())))
-                            .h(px(24.0))
+                            .h(px(26.0))
                             .flex_shrink_0()
                             .px(px(8.0))
                             .rounded(px(4.0))
@@ -1376,18 +2488,8 @@ impl SessionRailView {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .w(px(6.0))
-                                            .h(px(6.0))
-                                            .rounded_full()
-                                            .bg(if installed {
-                                                rgba_color(t.success)
-                                            } else {
-                                                rgba_color(t.text_muted.with_alpha(0.4))
-                                            }),
-                                    )
+                                    .gap(px(7.0))
+                                    .child(color_svg_icon(engine_icon_path(engine, is_dark), 14.0))
                                     .child(
                                         div()
                                             .text_size(px(12.0))
@@ -1508,10 +2610,14 @@ impl SessionRailView {
                     );
                 }
             }
-            ChatMenu::Sessions => unreachable!(),
         }
 
-        Some(panel)
+        Some(
+            div()
+                .w_full()
+                .px(if self.is_center { px(24.0) } else { px(12.0) })
+                .child(panel),
+        )
     }
 
     fn render_composer(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1527,7 +2633,7 @@ impl SessionRailView {
         let active_model = self.current_model();
         let active_effort = self.current_effort();
         let supported_efforts = supported_efforts_for_model(active_engine, &active_model);
-        let engine_label = engine_to_brand(active_engine).descriptor().display_name;
+        let engine_label = engine_short_name(active_engine);
         let model_label = short_model_label(&active_model);
 
         let card_bg = if is_dark { rgb(0x242424) } else { rgb(0xFFFFFF) };
@@ -1612,7 +2718,11 @@ impl SessionRailView {
         // Clean IME-enabled textarea
         card = card.child(
             div()
-                .id("session-composer-input")
+                .id(if self.is_center {
+                    "center-session-composer-input"
+                } else {
+                    "session-composer-input"
+                })
                 .w_full()
                 .min_h(px(44.0))
                 .max_h(px(160.0))
@@ -1735,6 +2845,28 @@ impl SessionRailView {
                                             &runs,
                                             None,
                                         );
+
+                                        // Paint selection highlight if range overlaps this line
+                                        if selected_range.start < selected_range.end
+                                            && selected_range.start < line_end
+                                            && selected_range.end > line_start
+                                        {
+                                            let s_rel =
+                                                selected_range.start.saturating_sub(line_start);
+                                            let e_rel =
+                                                selected_range.end.min(line_end) - line_start;
+                                            let x0 = bounds.origin.x + shaped.x_for_index(s_rel);
+                                            let x1 = bounds.origin.x + shaped.x_for_index(e_rel);
+                                            let sel_rect = Bounds {
+                                                origin: point(x0, y),
+                                                size: size(
+                                                    (x1 - x0).max(px(2.0)),
+                                                    px(COMPOSER_LINE_HEIGHT_PX),
+                                                ),
+                                            };
+                                            window.paint_quad(fill(sel_rect, selection_bg));
+                                        }
+
                                         let _ = shaped.paint(
                                             point(bounds.origin.x, y),
                                             px(COMPOSER_LINE_HEIGHT_PX),
@@ -1784,7 +2916,7 @@ impl SessionRailView {
             .flex_1()
             .overflow_hidden();
 
-        // Engine pill trigger
+        // Engine pill trigger with 14×14 full-color Engine Brand SVG!
         selectors = selectors.child(
             div()
                 .id("composer-engine-trigger")
@@ -1793,7 +2925,7 @@ impl SessionRailView {
                 .rounded(px(999.0))
                 .flex()
                 .items_center()
-                .gap(px(3.0))
+                .gap(px(4.0))
                 .cursor_pointer()
                 .when(self.open_menu == Some(ChatMenu::Engine), |el| {
                     el.bg(hover_bg)
@@ -1804,6 +2936,10 @@ impl SessionRailView {
                 .on_click(cx.listener(|this, _, _w, cx| {
                     this.toggle_menu(ChatMenu::Engine, cx);
                 }))
+                .child(color_svg_icon(
+                    engine_icon_path(active_engine, is_dark),
+                    14.0,
+                ))
                 .child(engine_label)
                 .child(codicon(
                     icon::CHEVRON_DOWN,
@@ -1817,7 +2953,7 @@ impl SessionRailView {
             div()
                 .id("composer-model-trigger")
                 .h(px(22.0))
-                .max_w(px(130.0))
+                .max_w(px(140.0))
                 .px(px(7.0))
                 .rounded(px(999.0))
                 .flex()
@@ -1841,7 +2977,7 @@ impl SessionRailView {
                 )),
         );
 
-        // Effort pill trigger (only when model supports effort levels)
+        // Effort pill trigger (only when model supports effort levels; gemini-4-carbon clamped!)
         if !supported_efforts.is_empty() {
             let effort_label = active_effort.map(|e| e.as_str()).unwrap_or("medium");
             selectors = selectors.child(
@@ -1971,18 +3107,16 @@ impl SessionRailView {
             );
         }
 
-        let mut outer = div()
+        let mut inner_col = div()
             .w_full()
-            .px(px(12.0))
-            .pt(px(8.0))
-            .pb(px(10.0))
+            .when(self.is_center, |el| el.max_w(px(840.0)).mx_auto())
             .flex()
             .flex_col()
             .child(card)
             .child(ctx_row);
 
         if let Some(ref notice) = self.status_notice {
-            outer = outer.child(
+            inner_col = inner_col.child(
                 div()
                     .mt(px(4.0))
                     .text_size(px(11.0))
@@ -1991,7 +3125,12 @@ impl SessionRailView {
             );
         }
 
-        outer
+        div()
+            .w_full()
+            .px(if self.is_center { px(24.0) } else { px(12.0) })
+            .pt(px(8.0))
+            .pb(px(10.0))
+            .child(inner_col)
     }
 }
 
@@ -2106,63 +3245,144 @@ impl EntityInputHandler for SessionRailView {
         &mut self,
         range_utf16: Range<usize>,
         element_bounds: Bounds<Pixels>,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         self.composer_bounds = Some(element_bounds);
-        let byte_start = self.offset_from_utf16(range_utf16.start);
-        let prefix = &self.composer_text[..byte_start.min(self.composer_text.len())];
-        let line_idx = prefix.matches('\n').count();
-        let col_chars = prefix
-            .rsplit('\n')
-            .next()
-            .map(|l| l.chars().count())
-            .unwrap_or(0);
-        let x = element_bounds.origin.x + px((col_chars as f32 * 7.5).min(240.0));
+        let byte_start = self
+            .offset_from_utf16(range_utf16.start)
+            .min(self.composer_text.len());
+
+        let mut line_idx = 0usize;
+        let mut line_start = 0usize;
+        let mut target_line = "";
+        for (idx, line) in self.composer_text.split('\n').enumerate() {
+            let line_end = line_start + line.len();
+            if byte_start <= line_end {
+                line_idx = idx;
+                target_line = line;
+                break;
+            }
+            line_start = line_end + 1;
+            line_idx = idx + 1;
+        }
+
+        let rel_byte = byte_start
+            .saturating_sub(line_start)
+            .min(target_line.len());
+        let x_offset = if target_line.is_empty() {
+            px(0.0)
+        } else {
+            let run = TextRun {
+                len: target_line.len(),
+                font: ui_font(),
+                color: gpui::Hsla::white(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let shaped = window.text_system().shape_line(
+                SharedString::from(target_line.to_owned()),
+                px(COMPOSER_FONT_SIZE_PX),
+                &[run],
+                None,
+            );
+            shaped.x_for_index(rel_byte)
+        };
+
+        let x = element_bounds.origin.x + x_offset;
         let y = element_bounds.origin.y + px(line_idx as f32 * COMPOSER_LINE_HEIGHT_PX);
         Some(Bounds {
             origin: point(x, y),
-            size: size(px(8.0), px(COMPOSER_LINE_HEIGHT_PX)),
+            size: size(px(2.0), px(COMPOSER_LINE_HEIGHT_PX)),
         })
     }
 
     fn character_index_for_point(
         &mut self,
         point_px: Point<Pixels>,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
         let bounds = self.composer_bounds?;
-        let rel_x: f32 = (point_px.x - bounds.origin.x).into();
-        let char_idx =
-            ((rel_x / 7.5).max(0.0).floor() as usize).min(self.composer_text.chars().count());
-        let byte_offset = self
-            .composer_text
-            .char_indices()
-            .nth(char_idx)
-            .map(|(i, _)| i)
-            .unwrap_or(self.composer_text.len());
-        Some(self.offset_to_utf16(byte_offset))
+        let rel_y: f32 = (point_px.y - bounds.origin.y).into();
+        let target_line_idx = (rel_y.max(0.0) / COMPOSER_LINE_HEIGHT_PX).floor() as usize;
+
+        let mut line_start = 0usize;
+        let mut chosen_line = "";
+        let mut chosen_start = 0usize;
+        for (idx, line) in self.composer_text.split('\n').enumerate() {
+            chosen_line = line;
+            chosen_start = line_start;
+            if idx == target_line_idx {
+                break;
+            }
+            line_start += line.len() + 1;
+        }
+
+        let rel_byte = if chosen_line.is_empty() {
+            0
+        } else {
+            let run = TextRun {
+                len: chosen_line.len(),
+                font: ui_font(),
+                color: gpui::Hsla::white(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let shaped = window.text_system().shape_line(
+                SharedString::from(chosen_line.to_owned()),
+                px(COMPOSER_FONT_SIZE_PX),
+                &[run],
+                None,
+            );
+            shaped
+                .closest_index_for_x(point_px.x - bounds.origin.x)
+                .min(chosen_line.len())
+        };
+
+        Some(self.offset_to_utf16(chosen_start + rel_byte))
     }
 }
 
 impl Render for SessionRailView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.ctx.theme();
+        let bg = if self.is_center {
+            rgba_color(t.editor_bg)
+        } else {
+            rgba_color(t.right_panel_bg)
+        };
 
         let mut root = div()
-            .id("session-rail-root")
+            .id(if self.is_center {
+                "center-session-root"
+            } else {
+                "session-rail-root"
+            })
             .relative()
             .track_focus(&self.focus_handle)
-            .on_key_down(cx.listener(Self::handle_composer_key_down))
+            .on_key_down(cx.listener(Self::handle_root_key_down))
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgba_color(t.right_panel_bg))
+            .bg(bg)
             .font(ui_font())
-            .child(self.render_header(cx));
+            .drag_over::<DraggedWorkspaceFile>(|style, _drag, _window, _cx| {
+                style.border_2().border_color(rgb(0x0078D4))
+            })
+            .on_drop(cx.listener(|this, drag: &DraggedWorkspaceFile, _window, cx| {
+                this.attach_dropped_file(drag, cx);
+            }));
 
-        // Feed wrapper with floating "Jump to latest" pill when scroll-locked
+        if !self.is_center && self.sidebar_mode == SidebarMode::Discovery {
+            return root.child(self.render_discovery_view(cx));
+        }
+
+        // Mode B: Embedded Conversation View (or Center Editor Tab Session View)
+        root = root.child(self.render_conversation_header(cx));
+
         let mut feed_wrap = div()
             .relative()
             .flex_1()
@@ -2176,7 +3396,11 @@ impl Render for SessionRailView {
         if self.scroll_locked {
             feed_wrap = feed_wrap.child(
                 div()
-                    .id("session-jump-latest")
+                    .id(if self.is_center {
+                        "center-session-jump-latest"
+                    } else {
+                        "session-jump-latest"
+                    })
                     .absolute()
                     .bottom(px(10.0))
                     .right(px(14.0))
@@ -2213,14 +3437,164 @@ impl Render for SessionRailView {
             root = root.child(popover);
         }
 
-        root = root.child(self.render_composer(window, cx));
-
-        if self.open_menu == Some(ChatMenu::Sessions) {
-            root = root.child(self.render_sessions_dropdown(cx));
-        }
-
-        root
+        root.child(self.render_composer(window, cx))
     }
+}
+
+/// Projects `SessionEvent`s in strict chronological order so multi-turn conversations display
+/// every user turn, thinking block, tool call/result, and assistant Markdown reply in sequence.
+fn project_chronological_feed(events: &[SessionEvent], is_running: bool) -> Vec<FeedItem> {
+    let mut out = Vec::new();
+    let mut pending_thinking = String::new();
+    let mut pending_thinking_seq = 0u64;
+    let mut pending_assistant = String::new();
+    let mut pending_assistant_seq = 0u64;
+
+    let flush_thinking = |out: &mut Vec<FeedItem>, buf: &mut String, seq: &mut u64| {
+        if !buf.is_empty() {
+            out.push(FeedItem::Thinking {
+                key: format!("t-{}", *seq),
+                text: std::mem::take(buf),
+            });
+            *seq = 0;
+        }
+    };
+
+    let flush_assistant = |out: &mut Vec<FeedItem>, buf: &mut String, seq: &mut u64, finalize: bool| {
+        if !buf.is_empty() {
+            let text = std::mem::take(buf);
+            let mut proj = IncrementalMarkdownProjector::new();
+            proj.push_delta(&text);
+            if finalize {
+                proj.finalize();
+            }
+            let blocks = proj.blocks();
+            if !blocks.is_empty() {
+                out.push(FeedItem::AssistantMarkdown {
+                    turn_key: *seq,
+                    blocks,
+                });
+            }
+            *seq = 0;
+        }
+    };
+
+    for ev in events {
+        match &ev.kind {
+            SessionEventKind::UserMessage { text, chips } => {
+                flush_thinking(&mut out, &mut pending_thinking, &mut pending_thinking_seq);
+                flush_assistant(
+                    &mut out,
+                    &mut pending_assistant,
+                    &mut pending_assistant_seq,
+                    true,
+                );
+                out.push(FeedItem::User {
+                    text: text.clone(),
+                    chips: chips.clone(),
+                });
+            }
+            SessionEventKind::AssistantDelta {
+                text,
+                is_thinking: true,
+            } => {
+                flush_assistant(
+                    &mut out,
+                    &mut pending_assistant,
+                    &mut pending_assistant_seq,
+                    true,
+                );
+                if pending_thinking.is_empty() {
+                    pending_thinking_seq = ev.seq;
+                }
+                pending_thinking.push_str(text);
+            }
+            SessionEventKind::AssistantDelta {
+                text,
+                is_thinking: false,
+            } => {
+                flush_thinking(&mut out, &mut pending_thinking, &mut pending_thinking_seq);
+                if pending_assistant.is_empty() {
+                    pending_assistant_seq = ev.seq;
+                }
+                pending_assistant.push_str(text);
+            }
+            SessionEventKind::AssistantDone { text, .. } => {
+                flush_thinking(&mut out, &mut pending_thinking, &mut pending_thinking_seq);
+                if pending_assistant.is_empty() && !text.is_empty() {
+                    pending_assistant_seq = ev.seq;
+                    pending_assistant.push_str(text);
+                }
+                flush_assistant(
+                    &mut out,
+                    &mut pending_assistant,
+                    &mut pending_assistant_seq,
+                    true,
+                );
+            }
+            SessionEventKind::ToolCall {
+                call_id,
+                name,
+                input,
+            } => {
+                flush_thinking(&mut out, &mut pending_thinking, &mut pending_thinking_seq);
+                flush_assistant(
+                    &mut out,
+                    &mut pending_assistant,
+                    &mut pending_assistant_seq,
+                    true,
+                );
+                out.push(FeedItem::ToolCall {
+                    call_id: call_id.clone(),
+                    name: name.clone(),
+                    input: input.clone(),
+                });
+            }
+            SessionEventKind::ToolResult {
+                call_id,
+                name,
+                output,
+                is_error,
+                ..
+            } => {
+                flush_thinking(&mut out, &mut pending_thinking, &mut pending_thinking_seq);
+                flush_assistant(
+                    &mut out,
+                    &mut pending_assistant,
+                    &mut pending_assistant_seq,
+                    true,
+                );
+                out.push(FeedItem::ToolResult {
+                    call_id: call_id.clone(),
+                    name: name.clone(),
+                    output: output.clone(),
+                    is_error: *is_error,
+                });
+            }
+            SessionEventKind::Error { message } => {
+                flush_thinking(&mut out, &mut pending_thinking, &mut pending_thinking_seq);
+                flush_assistant(
+                    &mut out,
+                    &mut pending_assistant,
+                    &mut pending_assistant_seq,
+                    true,
+                );
+                out.push(FeedItem::Error {
+                    message: message.clone(),
+                });
+            }
+            SessionEventKind::UsageUpdate { .. } | SessionEventKind::StateChanged { .. } => {}
+        }
+    }
+
+    flush_thinking(&mut out, &mut pending_thinking, &mut pending_thinking_seq);
+    flush_assistant(
+        &mut out,
+        &mut pending_assistant,
+        &mut pending_assistant_seq,
+        !is_running,
+    );
+    out
 }
 
 fn engine_to_brand(engine: EngineKind) -> EngineBrand {
@@ -2236,10 +3610,134 @@ fn engine_to_brand(engine: EngineKind) -> EngineBrand {
     }
 }
 
+fn engine_short_name(engine: EngineKind) -> &'static str {
+    match engine {
+        EngineKind::Claude => "Claude",
+        EngineKind::Codex => "Codex",
+        EngineKind::Antigravity => "Antigravity",
+        EngineKind::Opencode => "OpenCode",
+        EngineKind::Kilo => "Kilo",
+        EngineKind::Dsh => "DSH",
+        EngineKind::Cline => "Cline",
+        EngineKind::Pi => "Pi",
+    }
+}
+
 fn short_model_label(model_id: &str) -> String {
     model_id
         .rsplit('/')
         .next()
         .unwrap_or(model_id)
         .to_owned()
+}
+
+fn shorten_home_path(path: &str) -> String {
+    if let Some(home) = dirs::home_dir()
+        && let Some(home_str) = home.to_str()
+        && let Some(rest) = path.strip_prefix(home_str)
+    {
+        return format!("~{rest}");
+    }
+    path.to_owned()
+}
+
+fn paths_match_workspace(session_cwd: &str, workspace_cwd: &str) -> bool {
+    let a = session_cwd.trim().trim_end_matches('/');
+    let b = workspace_cwd.trim().trim_end_matches('/');
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    a == b || a.starts_with(&format!("{b}/"))
+}
+
+fn format_relative_time(now_ms: i64, updated_at_ms: i64) -> String {
+    let secs = ((now_ms - updated_at_ms).max(0)) / 1000;
+    if secs < 60 {
+        "just now".to_owned()
+    } else if secs < 3600 {
+        format!("{}m ago", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h ago", secs / 3600)
+    } else if secs < 7 * 86_400 {
+        format!("{}d ago", secs / 86_400)
+    } else {
+        format!("{}w ago", secs / (7 * 86_400))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_event(seq: u64, kind: SessionEventKind) -> SessionEvent {
+        SessionEvent {
+            seq,
+            session_id: SessionId::new("sess-test"),
+            timestamp_ms: 1_700_000_000_000 + seq as i64 * 1000,
+            kind,
+        }
+    }
+
+    #[test]
+    fn chronological_feed_preserves_multi_turn_order() {
+        let events = vec![
+            mk_event(
+                1,
+                SessionEventKind::UserMessage {
+                    text: "First question".to_owned(),
+                    chips: Vec::new(),
+                },
+            ),
+            mk_event(
+                2,
+                SessionEventKind::AssistantDone {
+                    text: "First answer".to_owned(),
+                    stop_reason: Some("end_turn".to_owned()),
+                },
+            ),
+            mk_event(
+                3,
+                SessionEventKind::UserMessage {
+                    text: "Second question".to_owned(),
+                    chips: Vec::new(),
+                },
+            ),
+            mk_event(
+                4,
+                SessionEventKind::AssistantDelta {
+                    text: "Thinking step".to_owned(),
+                    is_thinking: true,
+                },
+            ),
+            mk_event(
+                5,
+                SessionEventKind::AssistantDelta {
+                    text: "Second ".to_owned(),
+                    is_thinking: false,
+                },
+            ),
+            mk_event(
+                6,
+                SessionEventKind::AssistantDelta {
+                    text: "answer".to_owned(),
+                    is_thinking: false,
+                },
+            ),
+        ];
+
+        let feed = project_chronological_feed(&events, false);
+        assert_eq!(feed.len(), 5);
+        assert!(matches!(&feed[0], FeedItem::User { text, .. } if text == "First question"));
+        assert!(matches!(&feed[1], FeedItem::AssistantMarkdown { .. }));
+        assert!(matches!(&feed[2], FeedItem::User { text, .. } if text == "Second question"));
+        assert!(matches!(&feed[3], FeedItem::Thinking { text, .. } if text == "Thinking step"));
+        assert!(matches!(&feed[4], FeedItem::AssistantMarkdown { .. }));
+    }
+
+    #[test]
+    fn workspace_path_matching_handles_subdirs_and_trailing_slashes() {
+        assert!(paths_match_workspace("/tmp/repo", "/tmp/repo/"));
+        assert!(paths_match_workspace("/tmp/repo/sub", "/tmp/repo"));
+        assert!(!paths_match_workspace("/tmp/repo2", "/tmp/repo"));
+    }
 }

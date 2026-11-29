@@ -274,6 +274,7 @@ impl Render for TitleBarView {
             .child(codicon(icon::SEARCH, 14.0, hsla_color(theme.text_muted)))
             .child(
                 div()
+                    .min_w_0()
                     .text_size(px(12.0))
                     .text_color(rgba_color(theme.text_primary))
                     .overflow_hidden()

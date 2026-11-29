@@ -32,6 +32,10 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub socket: Option<String>,
 
+    /// Custom SQLite database path (isolates runtime state from ~/.aexus-code/aexus-code.db).
+    #[arg(long, global = true)]
+    pub db: Option<PathBuf>,
+
     /// Force local headless runtime execution instead of connecting to a running IPC server.
     #[arg(long, global = true)]
     pub standalone: bool,
@@ -121,12 +125,14 @@ pub enum AppCommand {
     Preset {
         preset: String,
     },
-    /// Switch the central viewport (`editor`, `diff`, `multibuffer`, `cloud-hosts`, `surface`).
+    /// Switch the central viewport (`editor`, `diff`, `multibuffer`, `cloud-hosts`, `session`, `surface`).
     View {
         #[arg(value_enum)]
         kind: CenterViewArg,
         #[arg(long)]
         surface_id: Option<String>,
+        #[arg(long)]
+        session_id: Option<String>,
     },
     /// Query OmniJump across files, workspaces, hosts, terminals, sessions, and commands.
     Jump {
@@ -183,6 +189,7 @@ pub enum CenterViewArg {
     Multibuffer,
     #[value(name = "cloud-hosts")]
     CloudHosts,
+    Session,
     Surface,
 }
 
@@ -684,12 +691,24 @@ pub fn build_ipc_command(cmd: &TopCommand) -> Result<IpcCommand> {
                     .map_err(|e| anyhow!("invalid preset '{preset}': {e}"))?;
                 Ok(IpcCommand::AppApplyPreset { preset: parsed })
             }
-            AppCommand::View { kind, surface_id } => {
+            AppCommand::View {
+                kind,
+                surface_id,
+                session_id,
+            } => {
                 let view = match kind {
                     CenterViewArg::Editor => CenterViewKind::Editor,
                     CenterViewArg::Diff => CenterViewKind::MultiDiff,
                     CenterViewArg::Multibuffer => CenterViewKind::Multibuffer,
                     CenterViewArg::CloudHosts => CenterViewKind::CloudHosts,
+                    CenterViewArg::Session => {
+                        let id = session_id.clone().ok_or_else(|| {
+                            anyhow!("--session-id is required when view is 'session'")
+                        })?;
+                        CenterViewKind::Session {
+                            session_id: SessionId::new(id),
+                        }
+                    }
                     CenterViewArg::Surface => {
                         let id = surface_id.clone().ok_or_else(|| {
                             anyhow!("--surface-id is required when view is 'surface'")
@@ -1159,7 +1178,7 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
         .socket
         .clone()
         .unwrap_or_else(default_ipc_socket_path);
-    let use_ipc = if cli.standalone {
+    let use_ipc = if cli.standalone || (cli.db.is_some() && !explicit_socket) {
         false
     } else if IpcClient::is_alive(&socket_path).await {
         true
@@ -1196,7 +1215,11 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
             .await?;
             return Ok(());
         } else {
-            let runtime = AexusRuntime::boot_default(tokio::runtime::Handle::current())?;
+            let runtime = AexusRuntime::boot_with_options(
+                cli.db.clone(),
+                PathBuf::from(&socket_path),
+                tokio::runtime::Handle::current(),
+            )?;
             let val = runtime
                 .execute(IpcCommand::SessionEvents {
                     session_id: SessionId::new(id.clone()),
@@ -1237,7 +1260,11 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
         }
         resp.data
     } else {
-        let runtime = AexusRuntime::boot_default(tokio::runtime::Handle::current())?;
+        let runtime = AexusRuntime::boot_with_options(
+            cli.db.clone(),
+            PathBuf::from(&socket_path),
+            tokio::runtime::Handle::current(),
+        )?;
         execute_cli_with_runtime(&cli, &runtime).await?
     };
 

@@ -4,7 +4,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::ids::{LayoutEpoch, SurfaceId};
+use crate::ids::{LayoutEpoch, SessionId, SurfaceId};
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 #[error("invalid enum value '{value}' for {kind}")]
@@ -194,6 +194,9 @@ pub enum CenterViewKind {
     Multibuffer,
     MultiDiff,
     CloudHosts,
+    Session {
+        session_id: SessionId,
+    },
     Surface {
         surface_id: SurfaceId,
     },
@@ -215,14 +218,15 @@ pub struct ModeLayoutMemory {
 }
 
 impl ModeLayoutMemory {
-    pub const DEFAULT_LEFT_WIDTH: f32 = 256.0;
-    pub const DEFAULT_BOTTOM_HEIGHT: f32 = 240.0;
-    pub const DEFAULT_RIGHT_WIDTH: f32 = 420.0;
+    pub const DEFAULT_LEFT_WIDTH: f32 = 260.0;
+    pub const DEFAULT_ADE_LEFT_WIDTH: f32 = 280.0;
+    pub const DEFAULT_BOTTOM_HEIGHT: f32 = 220.0;
+    pub const DEFAULT_RIGHT_WIDTH: f32 = 400.0;
 
     pub fn default_ide() -> Self {
         Self {
             left_open: true,
-            bottom_open: false,
+            bottom_open: true,
             right_open: true,
             left_width: Self::DEFAULT_LEFT_WIDTH,
             bottom_height: Self::DEFAULT_BOTTOM_HEIGHT,
@@ -237,13 +241,13 @@ impl ModeLayoutMemory {
     pub fn default_ade() -> Self {
         Self {
             left_open: true,
-            bottom_open: true,
+            bottom_open: false,
             right_open: true,
-            left_width: Self::DEFAULT_LEFT_WIDTH,
+            left_width: Self::DEFAULT_ADE_LEFT_WIDTH,
             bottom_height: Self::DEFAULT_BOTTOM_HEIGHT,
             right_width: Self::DEFAULT_RIGHT_WIDTH,
             right_user_resized: false,
-            active_center_view: CenterViewKind::CloudHosts,
+            active_center_view: CenterViewKind::Editor,
             active_tab_uri: None,
             focused_panel: None,
         }

@@ -1,6 +1,6 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use aexus_contract::{
     AppLayoutState, AppStatusSnapshot, CenterViewKind, ContextChip, ContextChipKind, DocumentId,
@@ -25,7 +25,7 @@ use aexus_surface::{SurfaceContext, SurfaceHost};
 use aexus_terminal::{SpawnTerminalRequest, TerminalRegistry};
 use chrono::Utc;
 use serde_json::{Value, json};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
 
 const UI_EVENTS_BROADCAST_CAPACITY: usize = 256;
@@ -70,6 +70,7 @@ pub struct AexusRuntime {
     socket_path: RwLock<String>,
     window_width: RwLock<f32>,
     window_height: RwLock<f32>,
+    discovery_done_rx: watch::Receiver<bool>,
 }
 
 impl AexusRuntime {
@@ -91,6 +92,31 @@ impl AexusRuntime {
         Ok(runtime)
     }
 
+    /// Boots the runtime with optional custom SQLite DB path and explicit IPC socket path.
+    ///
+    /// When `db_path` is `Some`, opens that isolated database without importing legacy user
+    /// state or `~/.ssh/config` so tests never pollute `~/.aexus-code/aexus-code.db`.
+    pub fn boot_with_options(
+        db_path: Option<PathBuf>,
+        socket_path: PathBuf,
+        tokio: tokio::runtime::Handle,
+    ) -> anyhow::Result<Self> {
+        let (store, run_legacy_import, load_ssh_config) = match db_path {
+            Some(path) => (Arc::new(AexusStore::open(&path)?), false, false),
+            None => (Arc::new(AexusStore::open_default()?), true, true),
+        };
+        let runtime = Self::boot_with_store_options(
+            store,
+            Arc::new(SessionManager::new()),
+            run_legacy_import,
+            load_ssh_config,
+            true,
+            tokio,
+        )?;
+        runtime.set_ipc_socket_path(socket_path.to_string_lossy().into_owned());
+        Ok(runtime)
+    }
+
     /// Boots the runtime using a caller-provided `AexusStore`.
     ///
     /// For file-backed stores, runs idempotent legacy import (non-fatal) and merges `~/.ssh/config`.
@@ -101,9 +127,10 @@ impl AexusRuntime {
     ) -> anyhow::Result<Self> {
         let store = store.into();
         let is_file_backed = store.path().is_some();
-        Self::boot_with_options(
+        Self::boot_with_store_options(
             store,
             Arc::new(SessionManager::new()),
+            is_file_backed,
             is_file_backed,
             is_file_backed,
             handle,
@@ -113,15 +140,23 @@ impl AexusRuntime {
     /// Boots an isolated in-memory runtime (ideal for deterministic unit & integration tests).
     pub fn boot_in_memory(handle: tokio::runtime::Handle) -> anyhow::Result<Self> {
         let store = Arc::new(AexusStore::open_in_memory()?);
-        Self::boot_with_options(store, Arc::new(SessionManager::new()), false, false, handle)
+        Self::boot_with_store_options(
+            store,
+            Arc::new(SessionManager::new()),
+            false,
+            false,
+            false,
+            handle,
+        )
     }
 
     /// Full constructor allowing custom `SessionManager` (e.g. mock engine runtime) and boot flags.
-    pub fn boot_with_options(
+    pub fn boot_with_store_options(
         store: Arc<AexusStore>,
         sessions: Arc<SessionManager>,
         run_legacy_import: bool,
         load_ssh_config: bool,
+        discover_local_sessions: bool,
         handle: tokio::runtime::Handle,
     ) -> anyhow::Result<Self> {
         if run_legacy_import && let Err(err) = store.import_legacy_if_needed() {
@@ -209,6 +244,19 @@ impl AexusRuntime {
 
         let (ui_events_tx, _) = broadcast::channel(UI_EVENTS_BROADCAST_CAPACITY);
 
+        let (discovery_done_tx, discovery_done_rx) = watch::channel(!discover_local_sessions);
+        if discover_local_sessions {
+            let sessions_bg = Arc::clone(&sessions);
+            let ui_tx_bg = ui_events_tx.clone();
+            handle.spawn(async move {
+                let count = sessions_bg.discover_local_sessions(None).await;
+                let _ = discovery_done_tx.send(true);
+                if count > 0 {
+                    let _ = ui_tx_bg.send(RuntimeUiEvent::SessionChanged);
+                }
+            });
+        }
+
         Ok(Self {
             store,
             remote,
@@ -228,6 +276,7 @@ impl AexusRuntime {
             socket_path: RwLock::new(socket_path),
             window_width: RwLock::new(DEFAULT_WINDOW_WIDTH_PX),
             window_height: RwLock::new(DEFAULT_WINDOW_HEIGHT_PX),
+            discovery_done_rx,
         })
     }
 
@@ -502,6 +551,10 @@ impl AexusRuntime {
 
             IpcCommand::AppSetCenterView { view } => {
                 let is_cloud_hosts = matches!(view, CenterViewKind::CloudHosts);
+                let session_to_hydrate = match &view {
+                    CenterViewKind::Session { session_id } => Some(session_id.clone()),
+                    _ => None,
+                };
                 let snapshot = {
                     let mut layout = self.layout.write().unwrap();
                     layout.active_memory_mut().active_center_view = view;
@@ -512,6 +565,18 @@ impl AexusRuntime {
                 self.emit(RuntimeUiEvent::LayoutChanged);
                 if is_cloud_hosts {
                     self.emit(RuntimeUiEvent::OpenCloudHostsView);
+                }
+                if let Some(sid) = session_to_hydrate {
+                    if self.sessions.is_external_discovered(&sid) {
+                        let sessions = Arc::clone(&self.sessions);
+                        let ui_tx = self.ui_events_tx.clone();
+                        self.runtime_handle.spawn(async move {
+                            if sessions.ensure_history_loaded(&sid).await.is_ok() {
+                                let _ = ui_tx.send(RuntimeUiEvent::SessionChanged);
+                            }
+                        });
+                    }
+                    self.emit(RuntimeUiEvent::SessionChanged);
                 }
                 to_json(&snapshot)
             }
@@ -1385,6 +1450,14 @@ impl AexusRuntime {
             // 7. SESSION
             // =================================================================
             IpcCommand::SessionList { engine, cwd } => {
+                if !*self.discovery_done_rx.borrow() {
+                    let mut rx = self.discovery_done_rx.clone();
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        rx.wait_for(|done| *done),
+                    )
+                    .await;
+                }
                 let list = self.sessions.list(engine, cwd.as_deref()).await;
                 to_json(&list)
             }

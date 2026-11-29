@@ -10,6 +10,9 @@
 //! - Preserves 100% of Structural Fix #3 functionality: shared `DocumentStore` inline edits,
 //!   `SaveFileOutcome` conflict warning banners, and Review Basket hunk marking & review notes.
 
+use std::collections::HashSet;
+use std::path::Path;
+
 use aexus_contract::{
     ContextChip, ContextChipKind, DiffScope, ExcerptSliceRequest, HunkId, ResourceId,
     SaveFileOutcome,
@@ -20,7 +23,8 @@ use aexus_review::{
 };
 use gpui::prelude::*;
 use gpui::{
-    Context, FocusHandle, Focusable, KeyDownEvent, MouseButton, SharedString, Window, div, px,
+    Context, FocusHandle, Focusable, KeyDownEvent, MouseButton, ScrollHandle, SharedString, Window,
+    div, point, px,
 };
 use uuid::Uuid;
 
@@ -30,12 +34,16 @@ use crate::theme::{hsla_color, mono_font, rgba_color, ui_font};
 
 const DIFF_TOOLBAR_HEIGHT_PX: f32 = 32.0;
 const FILE_HEADER_HEIGHT_PX: f32 = 26.0;
+const KEYBOARD_SCROLL_STEP_PX: f32 = 60.0;
+const KEYBOARD_PAGE_STEP_PX: f32 = 320.0;
 
 pub struct MultibufferView {
     ctx: WorkbenchContext,
     focus_handle: FocusHandle,
+    scroll_handle: ScrollHandle,
     scope: DiffScope,
     diffs: Vec<FileDiff>,
+    collapsed_files: HashSet<String>,
     save_outcomes: Vec<SaveFileOutcome>,
     status_banner: Option<String>,
     /// Currently inline-edited multibuffer row index + draft text.
@@ -55,8 +63,10 @@ impl MultibufferView {
         let mut view = Self {
             ctx,
             focus_handle: cx.focus_handle(),
+            scroll_handle: ScrollHandle::new(),
             scope: DiffScope::Working,
             diffs: Vec::new(),
+            collapsed_files: HashSet::new(),
             save_outcomes: Vec::new(),
             status_banner: None,
             editing_row: None,
@@ -217,13 +227,25 @@ impl MultibufferView {
         cx.notify();
     }
 
+    fn scroll_by_y(&self, delta_y: f32) {
+        let cur = self.scroll_handle.offset();
+        let max = self.scroll_handle.max_offset();
+        let cur_y: f32 = cur.y.into();
+        let max_y: f32 = max.height.into();
+        let next_y = (cur_y - delta_y).clamp(-max_y.max(0.0), 0.0);
+        self.scroll_handle.set_offset(point(cur.x, px(next_y)));
+    }
+
     fn handle_key_down(
         &mut self,
         ev: &KeyDownEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let mods = &ev.keystroke.modifiers;
+        let cmd = mods.platform || mods.control;
         let key = ev.keystroke.key.as_str();
+
         if self.editing_row.is_some() {
             match key {
                 "enter" => self.commit_row_edit(cx),
@@ -238,8 +260,7 @@ impl MultibufferView {
                     }
                 }
                 _ => {
-                    if !ev.keystroke.modifiers.platform
-                        && !ev.keystroke.modifiers.control
+                    if !cmd
                         && let Some(ch) = &ev.keystroke.key_char
                         && !ch.chars().any(char::is_control)
                         && let Some((_, ref mut draft)) = self.editing_row
@@ -266,8 +287,7 @@ impl MultibufferView {
                     }
                 }
                 _ => {
-                    if !ev.keystroke.modifiers.platform
-                        && !ev.keystroke.modifiers.control
+                    if !cmd
                         && let Some(ch) = &ev.keystroke.key_char
                         && !ch.chars().any(char::is_control)
                         && let Some((_, _, _, ref mut body)) = self.note_composer
@@ -277,6 +297,50 @@ impl MultibufferView {
                     }
                 }
             }
+            return;
+        }
+
+        if cmd {
+            if key == "s" {
+                self.save_all_modified(cx);
+            }
+            return;
+        }
+
+        match key {
+            "down" | "j" => {
+                self.scroll_by_y(KEYBOARD_SCROLL_STEP_PX);
+                cx.notify();
+            }
+            "up" | "k" => {
+                self.scroll_by_y(-KEYBOARD_SCROLL_STEP_PX);
+                cx.notify();
+            }
+            "pagedown" => {
+                self.scroll_by_y(KEYBOARD_PAGE_STEP_PX);
+                cx.notify();
+            }
+            "pageup" => {
+                self.scroll_by_y(-KEYBOARD_PAGE_STEP_PX);
+                cx.notify();
+            }
+            "home" => {
+                let cur = self.scroll_handle.offset();
+                self.scroll_handle.set_offset(point(cur.x, px(0.0)));
+                cx.notify();
+            }
+            "end" => {
+                let cur = self.scroll_handle.offset();
+                let max_y: f32 = self.scroll_handle.max_offset().height.into();
+                self.scroll_handle
+                    .set_offset(point(cur.x, px(-max_y.max(0.0))));
+                cx.notify();
+            }
+            "r" => {
+                self.refresh_git_diff();
+                cx.notify();
+            }
+            _ => {}
         }
     }
 
@@ -459,9 +523,16 @@ impl Render for MultibufferView {
             .id("multibuffer-scroll")
             .flex_1()
             .overflow_y_scroll()
+            .track_scroll(&self.scroll_handle)
             .bg(rgba_color(theme.editor_bg))
             .flex()
-            .flex_col();
+            .flex_col()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _ev, window, _cx| {
+                    window.focus(&this.focus_handle);
+                }),
+            );
 
         // Compact flat status strip
         if let Some(banner) = &self.status_banner {
@@ -747,27 +818,49 @@ impl Render for MultibufferView {
         } else {
             for (file_idx, fd) in self.diffs.iter().enumerate() {
                 let rel_path = self.relative_display_path(&fd.resource.path);
+                let file_key = fd.resource.path.clone();
+                let is_collapsed = self.collapsed_files.contains(&file_key);
+                let toggle_key = file_key.clone();
+                let open_path = fd.resource.path.clone();
+                let open_line = fd.hunks.first().map(|h| h.new_start.max(1));
 
-                // Sticky-style 26px full-bleed file header
+                // Sticky-style 26px full-bleed collapsible file header
                 scroll = scroll.child(
                     div()
+                        .id(SharedString::from(format!("diff-file-header-{file_idx}")))
+                        .cursor_pointer()
                         .w_full()
                         .h(px(FILE_HEADER_HEIGHT_PX))
                         .px(px(10.0))
                         .bg(rgba_color(theme.window_bg))
+                        .hover(|s| s.bg(rgba_color(theme.list_hover_bg)))
                         .border_t_1()
                         .border_b_1()
                         .border_color(rgba_color(theme.border_subtle))
                         .flex()
                         .items_center()
                         .justify_between()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _ev, window, cx| {
+                                window.focus(&this.focus_handle);
+                                if !this.collapsed_files.remove(&toggle_key) {
+                                    this.collapsed_files.insert(toggle_key.clone());
+                                }
+                                cx.notify();
+                            }),
+                        )
                         .child(
                             div()
                                 .flex()
                                 .items_center()
                                 .gap(px(6.0))
                                 .child(codicon(
-                                    icon::CHEVRON_DOWN,
+                                    if is_collapsed {
+                                        icon::CHEVRON_RIGHT
+                                    } else {
+                                        icon::CHEVRON_DOWN
+                                    },
                                     14.0,
                                     hsla_color(theme.text_muted),
                                 ))
@@ -799,9 +892,43 @@ impl Render for MultibufferView {
                                     div()
                                         .text_color(rgba_color(theme.diff.deleted_fg))
                                         .child(SharedString::from(format!("-{}", fd.deletions))),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "diff-open-file-{file_idx}"
+                                        )))
+                                        .cursor_pointer()
+                                        .w(px(20.0))
+                                        .h(px(20.0))
+                                        .rounded(px(3.0))
+                                        .hover(|s| s.bg(rgba_color(theme.list_hover_bg)))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _ev, _window, cx| {
+                                                cx.stop_propagation();
+                                                let _ = this.ctx.open_file_at_line(
+                                                    Path::new(&open_path),
+                                                    open_line,
+                                                );
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(codicon(
+                                            icon::GO_TO_FILE,
+                                            13.0,
+                                            hsla_color(theme.text_secondary),
+                                        )),
                                 ),
                         ),
                 );
+
+                if is_collapsed {
+                    continue;
+                }
 
                 for (hunk_idx, hunk) in fd.hunks.iter().enumerate() {
                     let is_reviewed = self

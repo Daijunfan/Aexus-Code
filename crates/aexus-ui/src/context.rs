@@ -1,22 +1,30 @@
 //! Shared `WorkbenchContext` and UI refresh broadcast events for all GPUI views.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use aexus_contract::{
     AppLayoutState, CenterViewKind, ContextChip, ContextChipKind, DocumentId, HostId, PanelId,
-    ThemeKind, WorkbenchMode, WorkspaceFolder, WorkspaceId,
+    ResourceId, SessionId, ThemeKind, WorkbenchMode, WorkspaceFolder, WorkspaceId,
 };
 use aexus_design::{ThemeTokens, compute_initial_right_panel_width};
 use aexus_doc::DocumentStore;
 use aexus_remote::RemoteService;
 use aexus_review::{MultibufferSession, ReviewBasket};
 use aexus_session::SessionManager;
-use aexus_store::AexusStore;
+use aexus_store::{AexusStore, WorkspaceRecord};
 use aexus_surface::SurfaceHost;
 use aexus_terminal::TerminalRegistry;
 use tokio::sync::broadcast;
 use uuid::Uuid;
+
+/// Shared drag-and-drop payload when dragging a file or folder from Explorer into AI Chat.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DraggedWorkspaceFile {
+    pub full_path: String,
+    pub label: String,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IdeActivityView {
@@ -127,6 +135,9 @@ pub struct WorkbenchContext {
     pub active_activity: Arc<RwLock<IdeActivityView>>,
     pub cursor_status: Arc<RwLock<CursorStatus>>,
     pub open_special_tabs: Arc<RwLock<Vec<CenterViewKind>>>,
+    pub active_center_session: Arc<RwLock<Option<SessionId>>>,
+    pub focus_editor_seq: Arc<AtomicU64>,
+    pub jump_to_line_request: Arc<RwLock<Option<(DocumentId, usize)>>>,
     pub ui_events: broadcast::Sender<UiRefreshEvent>,
     pub tokio: tokio::runtime::Handle,
 }
@@ -157,15 +168,32 @@ impl WorkbenchContext {
         }
     }
 
-    /// Opens a local file in `DocumentStore`, activates it, switches center view to `Editor`,
-    /// updates `active_tab_uri`, and broadcasts `EditorChanged` + `LayoutChanged`.
+    /// Opens a local file in `DocumentStore`, activates it, requests immediate editor focus,
+    /// switches center view to `Editor`, updates `active_tab_uri`, and broadcasts
+    /// `EditorChanged` + `LayoutChanged`.
     pub fn open_file(&self, path: &Path) -> Result<DocumentId, String> {
+        self.open_file_at_line(path, None)
+    }
+
+    /// Opens a local file in `DocumentStore`, activates it, requests immediate editor focus,
+    /// optionally queues a 1-based line jump, switches center view to `Editor`, and notifies UI.
+    pub fn open_file_at_line(
+        &self,
+        path: &Path,
+        line_1based: Option<usize>,
+    ) -> Result<DocumentId, String> {
         let doc_id = self
             .docs
             .open_local(path)
             .map_err(|err| err.to_string())?;
         let _ = self.docs.set_active(&doc_id);
-        let uri = aexus_contract::ResourceId::local(path.to_string_lossy().into_owned()).to_uri();
+        let uri = ResourceId::local(path.to_string_lossy().into_owned()).to_uri();
+        if let Some(line) = line_1based
+            && let Ok(mut jump) = self.jump_to_line_request.write()
+        {
+            *jump = Some((doc_id.clone(), line.max(1)));
+        }
+        self.focus_editor_seq.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut layout) = self.layout.write() {
             let mem = layout.active_memory_mut();
             mem.active_center_view = CenterViewKind::Editor;
@@ -175,6 +203,117 @@ impl WorkbenchContext {
         self.notify_ui(UiRefreshEvent::EditorChanged);
         self.notify_ui(UiRefreshEvent::LayoutChanged);
         Ok(doc_id)
+    }
+
+    /// Signals the active center `EditorView` to grab GPUI keyboard focus on the next frame.
+    pub fn request_editor_focus(&self) {
+        self.focus_editor_seq.fetch_add(1, Ordering::Relaxed);
+        self.notify_ui(UiRefreshEvent::EditorChanged);
+    }
+
+    /// Opens (or activates if already present) a local workspace folder, persists it to SQLite,
+    /// activates it, refreshes the status bar Git branch, and notifies all views.
+    pub fn open_workspace_folder(&self, path: &Path) -> Result<WorkspaceId, String> {
+        let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if !resolved.is_dir() {
+            return Err(format!(
+                "workspace path is not a directory: {}",
+                resolved.display()
+            ));
+        }
+        let path_str = resolved.to_string_lossy().into_owned();
+
+        // If already open, activate without duplicating.
+        if let Ok(mut workspaces) = self.workspaces.write()
+            && let Some(existing_id) = workspaces
+                .iter()
+                .find(|w| w.root.host.is_local() && w.root.path == path_str)
+                .map(|w| w.id.clone())
+        {
+            for ws in workspaces.iter_mut() {
+                ws.active = ws.id == existing_id;
+            }
+            drop(workspaces);
+            if let Ok(mut active) = self.active_workspace.write() {
+                *active = Some(existing_id.clone());
+            }
+            self.refresh_git_branch();
+            self.notify_ui(UiRefreshEvent::LayoutChanged);
+            return Ok(existing_id);
+        }
+
+        let name = resolved
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| path_str.clone());
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let ws_id = WorkspaceId::new(format!("ws-{}", Uuid::new_v4()));
+        let folder = WorkspaceFolder {
+            id: ws_id.clone(),
+            name,
+            root: ResourceId::local(path_str),
+            active: true,
+            added_at_ms: now_ms,
+        };
+
+        let sort_order = self
+            .workspaces
+            .read()
+            .map(|w| w.len() as i64)
+            .unwrap_or(0);
+        let record = WorkspaceRecord::from_workspace_folder(&folder, sort_order, false, now_ms);
+        self.store
+            .upsert_workspace(&record)
+            .map_err(|err| err.to_string())?;
+
+        if let Ok(mut workspaces) = self.workspaces.write() {
+            for ws in workspaces.iter_mut() {
+                ws.active = false;
+            }
+            workspaces.push(folder);
+        }
+        if let Ok(mut active) = self.active_workspace.write() {
+            *active = Some(ws_id.clone());
+        }
+        self.refresh_git_branch();
+        self.notify_ui(UiRefreshEvent::LayoutChanged);
+        Ok(ws_id)
+    }
+
+    /// Removes a workspace folder from SQLite and in-memory state, promoting the next remaining
+    /// workspace if the removed workspace was active.
+    pub fn remove_workspace_folder(&self, id: &WorkspaceId) {
+        let _ = self.store.delete_workspace(id);
+        let next_active = if let Ok(mut workspaces) = self.workspaces.write() {
+            workspaces.retain(|w| &w.id != id);
+            let was_active = self
+                .active_workspace
+                .read()
+                .ok()
+                .and_then(|g| g.clone())
+                .as_ref()
+                == Some(id);
+            if was_active {
+                let first_id = workspaces.first().map(|w| w.id.clone());
+                for (idx, ws) in workspaces.iter_mut().enumerate() {
+                    ws.active = idx == 0;
+                }
+                Some(first_id)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(replacement) = next_active
+            && let Ok(mut active) = self.active_workspace.write()
+        {
+            *active = replacement;
+        }
+        self.refresh_git_branch();
+        self.notify_ui(UiRefreshEvent::LayoutChanged);
     }
 
     /// Structural Fix #1: toggles IDE <-> ADE mode by swapping independent `ModeLayoutMemory`
@@ -311,8 +450,37 @@ impl WorkbenchContext {
         self.open_special_tab(CenterViewKind::Multibuffer);
     }
 
-    /// Opens (or focuses) an arbitrary closable special tab (`CloudHosts` / `Multibuffer`).
+    /// Opens (or focuses) an AI Session as a closable tab in the center editor area alongside
+    /// code file tabs, updates `active_center_session`, persists layout, and notifies UI.
+    pub fn open_session_in_center(&self, session_id: SessionId) {
+        let kind = CenterViewKind::Session {
+            session_id: session_id.clone(),
+        };
+        if let Ok(mut tabs) = self.open_special_tabs.write()
+            && !tabs.contains(&kind)
+        {
+            tabs.push(kind.clone());
+        }
+        if let Ok(mut active_session) = self.active_center_session.write() {
+            *active_session = Some(session_id);
+        }
+        if let Ok(mut layout) = self.layout.write() {
+            layout.active_memory_mut().active_center_view = kind;
+            layout.bump_epoch();
+        }
+        self.persist_layout();
+        self.notify_ui(UiRefreshEvent::SessionChanged);
+        self.notify_ui(UiRefreshEvent::EditorChanged);
+        self.notify_ui(UiRefreshEvent::LayoutChanged);
+    }
+
+    /// Opens (or focuses) an arbitrary closable special tab (`CloudHosts` / `Multibuffer` / `Session`).
     pub fn open_special_tab(&self, kind: CenterViewKind) {
+        if let CenterViewKind::Session { session_id } = &kind
+            && let Ok(mut active_session) = self.active_center_session.write()
+        {
+            *active_session = Some(session_id.clone());
+        }
         if let Ok(mut tabs) = self.open_special_tabs.write()
             && !tabs.contains(&kind)
         {
@@ -327,8 +495,8 @@ impl WorkbenchContext {
         self.notify_ui(UiRefreshEvent::LayoutChanged);
     }
 
-    /// Closes a special tab (`CloudHosts` / `Multibuffer`) and falls back cleanly to another
-    /// open special tab or `CenterViewKind::Editor`.
+    /// Closes a special tab (`CloudHosts` / `Multibuffer` / `Session`) and falls back cleanly to
+    /// another open special tab or `CenterViewKind::Editor`.
     pub fn close_special_tab(&self, kind: CenterViewKind) {
         let next_special = if let Ok(mut tabs) = self.open_special_tabs.write() {
             tabs.retain(|k| *k != kind);
@@ -339,9 +507,18 @@ impl WorkbenchContext {
         if let Ok(mut layout) = self.layout.write() {
             let mem = layout.active_memory_mut();
             if mem.active_center_view == kind {
-                mem.active_center_view = next_special.unwrap_or(CenterViewKind::Editor);
+                mem.active_center_view = next_special.clone().unwrap_or(CenterViewKind::Editor);
             }
             layout.bump_epoch();
+        }
+        if let CenterViewKind::Session { session_id } = &kind
+            && let Ok(mut active_session) = self.active_center_session.write()
+            && active_session.as_ref() == Some(session_id)
+        {
+            *active_session = match next_special {
+                Some(CenterViewKind::Session { session_id }) => Some(session_id),
+                _ => None,
+            };
         }
         self.persist_layout();
         self.notify_ui(UiRefreshEvent::EditorChanged);

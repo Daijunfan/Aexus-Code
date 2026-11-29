@@ -561,6 +561,46 @@ impl TerminalRegistry {
         Ok(managed.session.snapshot())
     }
 
+    /// Scrolls a terminal's visible viewport by `delta_lines` (positive = up into scrollback
+    /// history, negative = down toward live bottom).
+    pub fn scroll_display(
+        &self,
+        id: &TerminalId,
+        delta_lines: i32,
+    ) -> Result<(), TerminalError> {
+        let managed = self
+            .sessions
+            .get(id)
+            .ok_or_else(|| TerminalError::NotFound(id.clone()))?;
+        managed.session.scroll_display(delta_lines);
+        Ok(())
+    }
+
+    /// Scrolls a terminal's visible viewport back to the live bottom (`display_offset == 0`).
+    pub fn scroll_to_bottom(&self, id: &TerminalId) -> Result<(), TerminalError> {
+        let managed = self
+            .sessions
+            .get(id)
+            .ok_or_else(|| TerminalError::NotFound(id.clone()))?;
+        managed.session.scroll_to_bottom();
+        Ok(())
+    }
+
+    /// Extracts selected text from the terminal's latest render snapshot between inclusive
+    /// cell coordinates `(start_row, start_col)` and `(end_row, end_col)`.
+    pub fn extract_text_range(
+        &self,
+        id: &TerminalId,
+        start_row: usize,
+        start_col: usize,
+        end_row: usize,
+        end_col: usize,
+    ) -> Option<String> {
+        let managed = self.sessions.get(id)?;
+        let snap = managed.session.snapshot();
+        Some(snap.extract_text_range(start_row, start_col, end_row, end_col))
+    }
+
     /// Marks the terminal's current snapshot generation as seen (clears `unread_output`).
     pub fn mark_seen(&mut self, terminal_id: &TerminalId) -> Result<(), TerminalError> {
         let managed = self
@@ -645,5 +685,118 @@ impl TerminalRegistry {
             terminal_id: terminal_id.clone(),
         });
         self.grid.cells.sort_by_key(|a| a.cell_index);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_scroll_and_extract_text_range() {
+        let mut registry = TerminalRegistry::new();
+        let unknown = TerminalId::generate();
+
+        assert!(matches!(
+            registry.scroll_display(&unknown, 5),
+            Err(TerminalError::NotFound(_))
+        ));
+        assert!(matches!(
+            registry.scroll_to_bottom(&unknown),
+            Err(TerminalError::NotFound(_))
+        ));
+        assert_eq!(registry.extract_text_range(&unknown, 0, 0, 0, 5), None);
+
+        #[cfg(not(windows))]
+        let program_override = Some((
+            "/bin/sh".to_owned(),
+            vec![
+                "-c".to_owned(),
+                "printf 'Alpha Beta\\r\\nGamma Delta\\r\\nEpsilon Zeta\\r\\n'; i=1; while [ $i -le 40 ]; do printf 'HIST_%02d\\r\\n' $i; i=$((i+1)); done; sleep 2".to_owned(),
+            ],
+        ));
+        #[cfg(windows)]
+        let program_override = Some((
+            "cmd.exe".to_owned(),
+            vec![
+                "/C".to_owned(),
+                "echo Alpha Beta & echo Gamma Delta & echo Epsilon Zeta & for /L %i in (1,1,40) do @echo HIST_%i & ping -n 3 127.0.0.1 >nul".to_owned(),
+            ],
+        ));
+
+        let summary = registry
+            .spawn(SpawnTerminalRequest {
+                cols: 60,
+                rows: 10,
+                program_override,
+                ..Default::default()
+            })
+            .expect("spawn test terminal");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let snap = registry.snapshot(&summary.id).expect("snapshot");
+            if snap.visible_text().contains("HIST_40") && snap.history_size > 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        let snap_bottom = registry.snapshot(&summary.id).expect("snapshot at bottom");
+        assert!(snap_bottom.history_size > 0);
+        assert_eq!(snap_bottom.display_offset, 0);
+
+        // Find the row containing HIST_40 and extract a single-line and multi-line range.
+        let row_40 = snap_bottom
+            .rows_data
+            .iter()
+            .position(|r| r.text.contains("HIST_40"))
+            .expect("HIST_40 visible in bottom snapshot");
+        assert_eq!(
+            registry.extract_text_range(&summary.id, row_40, 0, row_40, 6),
+            Some("HIST_40".to_owned())
+        );
+        if row_40 >= 1 {
+            let multi = registry
+                .extract_text_range(&summary.id, row_40 - 1, 0, row_40, 6)
+                .expect("multi-line extract");
+            assert!(
+                multi.contains("HIST_39\nHIST_40"),
+                "expected multi-line extraction to contain HIST_39\\nHIST_40, got: {multi:?}"
+            );
+        }
+
+        // Scroll up via registry and verify display_offset updates.
+        registry
+            .scroll_display(&summary.id, 15)
+            .expect("scroll_display");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let snap = registry.snapshot(&summary.id).expect("snapshot");
+            if snap.display_offset == 15 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let snap_scrolled = registry.snapshot(&summary.id).expect("scrolled snapshot");
+        assert_eq!(snap_scrolled.display_offset, 15);
+        assert!(!snap_scrolled.cursor_visible);
+
+        // Scroll back to bottom via registry.
+        registry
+            .scroll_to_bottom(&summary.id)
+            .expect("scroll_to_bottom");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let snap = registry.snapshot(&summary.id).expect("snapshot");
+            if snap.display_offset == 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let snap_back = registry.snapshot(&summary.id).expect("bottom snapshot");
+        assert_eq!(snap_back.display_offset, 0);
+
+        registry.kill(&summary.id).expect("kill test terminal");
     }
 }

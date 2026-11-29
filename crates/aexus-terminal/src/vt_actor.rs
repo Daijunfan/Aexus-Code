@@ -4,7 +4,7 @@ use std::thread::{self, JoinHandle};
 
 use alacritty_terminal::Term;
 use alacritty_terminal::event::{Event, EventListener};
-use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config as TermConfig, TermMode};
@@ -100,6 +100,10 @@ pub struct TerminalRenderSnapshot {
     pub rows_data: Vec<TerminalRowSnapshot>,
     pub title: Option<String>,
     pub scrollback_len: usize,
+    #[serde(default)]
+    pub display_offset: usize,
+    #[serde(default)]
+    pub history_size: usize,
 }
 
 impl TerminalRenderSnapshot {
@@ -125,6 +129,8 @@ impl TerminalRenderSnapshot {
             rows_data,
             title: None,
             scrollback_len: 0,
+            display_offset: 0,
+            history_size: 0,
         }
     }
 
@@ -135,6 +141,60 @@ impl TerminalRenderSnapshot {
             .map(|r| r.text.as_str())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    /// Extracts selected text between inclusive cell coordinates `(start_row, start_col)`
+    /// and `(end_row, end_col)`, normalizing reversed selections and trimming trailing spaces per row.
+    pub fn extract_text_range(
+        &self,
+        start_row: usize,
+        start_col: usize,
+        end_row: usize,
+        end_col: usize,
+    ) -> String {
+        if self.rows_data.is_empty() {
+            return String::new();
+        }
+
+        let ((r0, c0), (r1, c1)) = if (start_row, start_col) <= (end_row, end_col) {
+            ((start_row, start_col), (end_row, end_col))
+        } else {
+            ((end_row, end_col), (start_row, start_col))
+        };
+
+        if r0 >= self.rows_data.len() {
+            return String::new();
+        }
+        let r1 = r1.min(self.rows_data.len() - 1);
+
+        let mut lines = Vec::with_capacity(r1 - r0 + 1);
+        for row_idx in r0..=r1 {
+            let cells = &self.rows_data[row_idx].cells;
+            if cells.is_empty() {
+                lines.push(String::new());
+                continue;
+            }
+            let col_start = if row_idx == r0 { c0 } else { 0 };
+            let col_end = if row_idx == r1 {
+                c1.min(cells.len() - 1)
+            } else {
+                cells.len() - 1
+            };
+
+            let mut line = String::new();
+            if col_start < cells.len() && col_start <= col_end {
+                for cell in &cells[col_start..=col_end] {
+                    if !cell.wide_spacer {
+                        line.push(cell.ch);
+                    }
+                }
+            }
+            let trimmed_len = line.trim_end().len();
+            line.truncate(trimmed_len);
+            lines.push(line);
+        }
+
+        lines.join("\n")
     }
 }
 
@@ -164,6 +224,8 @@ enum VtCommand {
         cols: u16,
         rows: u16,
     },
+    ScrollDisplay(i32),
+    ScrollToBottom,
     ReadRecentLines {
         max_lines: usize,
         reply: mpsc::SyncSender<Vec<String>>,
@@ -286,6 +348,18 @@ impl VtActorHandle {
                 rows: rows.max(1),
             })
             .is_ok()
+    }
+
+    /// Scrolls the visible viewport by `delta_lines` (positive = up into scrollback history,
+    /// negative = down toward live bottom) and publishes an updated render snapshot.
+    pub fn scroll_display(&self, delta_lines: i32) {
+        let _ = self.tx.send(VtCommand::ScrollDisplay(delta_lines));
+    }
+
+    /// Scrolls the visible viewport back to the live bottom (`display_offset == 0`)
+    /// and publishes an updated render snapshot.
+    pub fn scroll_to_bottom(&self) {
+        let _ = self.tx.send(VtCommand::ScrollToBottom);
     }
 
     /// Returns the latest immutable render snapshot without locking VT parsing.
@@ -418,6 +492,14 @@ fn run_vt_actor_loop(
                     term.resize(new_dims);
                     *dirty = true;
                 }
+                VtCommand::ScrollDisplay(delta) => {
+                    term.scroll_display(Scroll::Delta(delta));
+                    *dirty = true;
+                }
+                VtCommand::ScrollToBottom => {
+                    term.scroll_display(Scroll::Bottom);
+                    *dirty = true;
+                }
                 VtCommand::ReadRecentLines { max_lines, reply } => {
                     pending_reads.push((max_lines, reply));
                 }
@@ -508,15 +590,18 @@ fn build_snapshot<T: EventListener>(
     let grid = term.grid();
     let cols = grid.columns().max(1);
     let rows = grid.screen_lines().max(1);
-    let scrollback_len = grid.history_size();
-    let display_offset = grid.display_offset() as i32;
+    let history_size = grid.history_size();
+    let scrollback_len = history_size;
+    let display_offset_usize = grid.display_offset();
+    let display_offset = display_offset_usize as i32;
 
     let content = term.renderable_content();
     let cursor_col = content.cursor.point.column.0.min(cols.saturating_sub(1));
     let cursor_row_raw = content.cursor.point.line.0 + display_offset;
     let cursor_in_viewport = cursor_row_raw >= 0 && (cursor_row_raw as usize) < rows;
     let cursor_row = cursor_row_raw.clamp(0, rows.saturating_sub(1) as i32) as usize;
-    let cursor_visible = cursor_in_viewport
+    let cursor_visible = display_offset_usize == 0
+        && cursor_in_viewport
         && content.cursor.shape != CursorShape::Hidden
         && term.mode().contains(TermMode::SHOW_CURSOR);
 
@@ -599,6 +684,8 @@ fn build_snapshot<T: EventListener>(
         rows_data,
         title,
         scrollback_len,
+        display_offset: display_offset_usize,
+        history_size,
     }
 }
 
@@ -713,4 +800,120 @@ fn xterm_256_rgb(idx: u8) -> [u8; 3] {
     }
     let gray = 8 + (idx - 232) * 10;
     [gray, gray, gray]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vt_actor_scrollback_display_offset_and_scroll_to_bottom() {
+        let vt = VtActorHandle::spawn(VtActorConfig {
+            cols: 80,
+            rows: 24,
+            scrollback_lines: 1000,
+            channel_capacity: 64,
+        });
+
+        let mut payload = String::new();
+        for i in 1..=300 {
+            if i > 1 {
+                payload.push_str("\r\n");
+            }
+            payload.push_str(&format!("line-{i:03}"));
+        }
+        assert!(vt.feed_bytes(payload.into_bytes()));
+
+        let snap_bottom = vt.flush_snapshot();
+        assert!(
+            snap_bottom.history_size > 0,
+            "expected scrollback history_size > 0 after 300 lines, got {}",
+            snap_bottom.history_size
+        );
+        assert_eq!(snap_bottom.scrollback_len, snap_bottom.history_size);
+        assert_eq!(snap_bottom.display_offset, 0);
+        assert!(snap_bottom.cursor_visible);
+        let bottom_text = snap_bottom.visible_text();
+        assert!(
+            bottom_text.contains("line-300"),
+            "expected bottom viewport to contain line-300, got:\n{bottom_text}"
+        );
+        assert!(
+            !bottom_text.contains("line-260"),
+            "expected bottom viewport not to contain earlier history line-260"
+        );
+
+        // Scroll up 20 lines into scrollback history.
+        vt.scroll_display(20);
+        let snap_scrolled = vt.flush_snapshot();
+        assert!(snap_scrolled.generation > snap_bottom.generation);
+        assert_eq!(snap_scrolled.display_offset, 20);
+        assert_eq!(snap_scrolled.history_size, snap_bottom.history_size);
+        assert!(
+            !snap_scrolled.cursor_visible,
+            "cursor must be hidden when display_offset > 0"
+        );
+        let scrolled_text = snap_scrolled.visible_text();
+        assert!(
+            scrolled_text.contains("line-260"),
+            "expected scrolled viewport to show earlier history line-260, got:\n{scrolled_text}"
+        );
+        assert!(
+            !scrolled_text.contains("line-300"),
+            "expected scrolled viewport not to show live bottom line-300"
+        );
+
+        // Scroll down 5 lines toward live bottom.
+        vt.scroll_display(-5);
+        let snap_mid = vt.flush_snapshot();
+        assert!(snap_mid.generation > snap_scrolled.generation);
+        assert_eq!(snap_mid.display_offset, 15);
+        assert!(!snap_mid.cursor_visible);
+
+        // Scroll back to live bottom.
+        vt.scroll_to_bottom();
+        let snap_reset = vt.flush_snapshot();
+        assert!(snap_reset.generation > snap_mid.generation);
+        assert_eq!(snap_reset.display_offset, 0);
+        assert!(snap_reset.cursor_visible);
+        let reset_text = snap_reset.visible_text();
+        assert!(
+            reset_text.contains("line-300"),
+            "expected reset viewport to show latest line-300, got:\n{reset_text}"
+        );
+    }
+
+    #[test]
+    fn snapshot_extract_text_range_single_and_multi_line() {
+        let vt = VtActorHandle::spawn(VtActorConfig {
+            cols: 40,
+            rows: 6,
+            scrollback_lines: 100,
+            channel_capacity: 16,
+        });
+
+        vt.feed_bytes(b"Hello world\r\nSecond line here\r\nThird line".to_vec());
+        let snap = vt.flush_snapshot();
+
+        // Single-line selections.
+        assert_eq!(snap.extract_text_range(0, 0, 0, 4), "Hello");
+        assert_eq!(snap.extract_text_range(0, 6, 0, 10), "world");
+        assert_eq!(snap.extract_text_range(0, 0, 0, 0), "H");
+
+        // Multi-line selection.
+        assert_eq!(
+            snap.extract_text_range(0, 6, 2, 4),
+            "world\nSecond line here\nThird"
+        );
+
+        // Reversed drag direction (bottom-right to top-left).
+        assert_eq!(
+            snap.extract_text_range(2, 4, 0, 6),
+            "world\nSecond line here\nThird"
+        );
+
+        // Clamping beyond row/col bounds.
+        assert_eq!(snap.extract_text_range(0, 0, 0, 999), "Hello world");
+        assert_eq!(snap.extract_text_range(99, 0, 100, 5), "");
+    }
 }

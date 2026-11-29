@@ -179,6 +179,7 @@ impl PtySession {
     }
 
     /// Writes raw input bytes to the PTY stdin and flushes.
+    /// If the viewport is scrolled up in history, snaps back to the live bottom.
     pub fn write_input(&self, data: &[u8]) -> Result<(), TerminalError> {
         let mut writer = self
             .writer
@@ -190,6 +191,9 @@ impl PtySession {
         writer
             .flush()
             .map_err(|err| TerminalError::WriteFailed(err.to_string()))?;
+        if self.vt_actor.snapshot().display_offset > 0 {
+            self.vt_actor.scroll_to_bottom();
+        }
         Ok(())
     }
 
@@ -230,6 +234,16 @@ impl PtySession {
     /// Flushes all pending VT commands and returns the resulting render snapshot.
     pub fn flush_snapshot(&self) -> Arc<TerminalRenderSnapshot> {
         self.vt_actor.flush_snapshot()
+    }
+
+    /// Scrolls the VT viewport by `delta_lines` (positive = up into history, negative = down).
+    pub fn scroll_display(&self, delta_lines: i32) {
+        self.vt_actor.scroll_display(delta_lines);
+    }
+
+    /// Scrolls the VT viewport back to the live bottom (`display_offset == 0`).
+    pub fn scroll_to_bottom(&self) {
+        self.vt_actor.scroll_to_bottom();
     }
 
     /// Reads the last `max_lines` lines from scrollback + visible viewport.

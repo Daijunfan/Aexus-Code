@@ -25,7 +25,7 @@ use gpui::{
     ScrollHandle, SharedString, Window, div, px, rgb,
 };
 
-use crate::assets::{codicon, icon};
+use crate::assets::{codicon, color_svg_icon, icon, os_icon_path};
 use crate::context::{UiRefreshEvent, WorkbenchContext};
 use crate::theme::{hsla_color, mono_font, rgba_color, ui_font};
 
@@ -80,6 +80,32 @@ enum ActiveInputField {
     EditUser,
     EditDefaultDir,
     EditProxyJump,
+}
+
+impl ActiveInputField {
+    const EDITOR_FIELDS: [Self; 7] = [
+        Self::EditAlias,
+        Self::EditName,
+        Self::EditHostname,
+        Self::EditPort,
+        Self::EditUser,
+        Self::EditDefaultDir,
+        Self::EditProxyJump,
+    ];
+
+    fn cycle_editor(self, reverse: bool) -> Self {
+        let len = Self::EDITOR_FIELDS.len();
+        let idx = Self::EDITOR_FIELDS
+            .iter()
+            .position(|&f| f == self)
+            .unwrap_or(if reverse { 0 } else { len - 1 });
+        let next = if reverse {
+            (idx + len - 1) % len
+        } else {
+            (idx + 1) % len
+        };
+        Self::EDITOR_FIELDS[next]
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -197,6 +223,7 @@ pub struct CloudHostsView {
     status_filter: StatusFilter,
     filter_query: String,
     active_field: ActiveInputField,
+    select_all_active: bool,
     probes: HashMap<HostId, HostProbeResult>,
     probing_hosts: HashMap<HostId, bool>,
     probing_all: bool,
@@ -245,6 +272,7 @@ impl CloudHostsView {
             status_filter: StatusFilter::All,
             filter_query: String::new(),
             active_field: ActiveInputField::Filter,
+            select_all_active: false,
             probes: HashMap::new(),
             probing_hosts: HashMap::new(),
             probing_all: false,
@@ -482,30 +510,97 @@ impl CloudHostsView {
         }
     }
 
+    fn active_field_str(&self) -> Option<&str> {
+        match self.active_field {
+            ActiveInputField::Filter => Some(self.filter_query.as_str()),
+            ActiveInputField::EditAlias => self.editor_draft.as_ref().map(|d| d.alias.as_str()),
+            ActiveInputField::EditName => self.editor_draft.as_ref().map(|d| d.name.as_str()),
+            ActiveInputField::EditHostname => {
+                self.editor_draft.as_ref().map(|d| d.hostname.as_str())
+            }
+            ActiveInputField::EditPort => self.editor_draft.as_ref().map(|d| d.port.as_str()),
+            ActiveInputField::EditUser => self.editor_draft.as_ref().map(|d| d.user.as_str()),
+            ActiveInputField::EditDefaultDir => {
+                self.editor_draft.as_ref().map(|d| d.default_dir.as_str())
+            }
+            ActiveInputField::EditProxyJump => {
+                self.editor_draft.as_ref().map(|d| d.proxy_jump.as_str())
+            }
+        }
+    }
+
     fn handle_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let mods = ev.keystroke.modifiers;
         let key = ev.keystroke.key.as_str();
 
         if mods.platform {
-            if key == "v"
-                && let Some(item) = cx.read_from_clipboard()
-                && let Some(text) = item.text()
-                && let Some(buf) = self.active_field_mut()
-            {
-                buf.push_str(text.trim());
-                cx.notify();
+            match key {
+                "a" if self.active_field_str().is_some_and(|s| !s.is_empty()) => {
+                    self.select_all_active = true;
+                    cx.notify();
+                }
+                "c" => {
+                    if let Some(val) = self.active_field_str()
+                        && !val.is_empty()
+                    {
+                        cx.write_to_clipboard(ClipboardItem::new_string(val.to_owned()));
+                    }
+                }
+                "x" => {
+                    let val = self.active_field_str().map(ToOwned::to_owned);
+                    if let Some(val) = val
+                        && !val.is_empty()
+                    {
+                        cx.write_to_clipboard(ClipboardItem::new_string(val));
+                        if let Some(buf) = self.active_field_mut() {
+                            buf.clear();
+                        }
+                        self.select_all_active = false;
+                        cx.notify();
+                    }
+                }
+                "v" => {
+                    if let Some(item) = cx.read_from_clipboard()
+                        && let Some(text) = item.text()
+                    {
+                        let replace = self.select_all_active;
+                        if let Some(buf) = self.active_field_mut() {
+                            if replace {
+                                buf.clear();
+                            }
+                            buf.push_str(text.trim());
+                            self.select_all_active = false;
+                            cx.notify();
+                        }
+                    }
+                }
+                _ => {}
             }
             return;
         }
 
         match key {
+            "tab" => {
+                if self.editor_draft.is_some() {
+                    self.active_field = self.active_field.cycle_editor(mods.shift);
+                    self.select_all_active = false;
+                    cx.notify();
+                }
+            }
             "backspace" => {
+                let replace = self.select_all_active;
                 if let Some(buf) = self.active_field_mut() {
-                    buf.pop();
+                    if replace {
+                        buf.clear();
+                    } else {
+                        buf.pop();
+                    }
+                    self.select_all_active = false;
                     cx.notify();
                 }
             }
             "escape" => {
+                self.select_all_active = false;
                 if self.editor_draft.is_some() {
                     self.editor_draft = None;
                     self.active_field = ActiveInputField::Filter;
@@ -515,6 +610,7 @@ impl CloudHostsView {
                 cx.notify();
             }
             "enter" => {
+                self.select_all_active = false;
                 if self.editor_draft.is_some() {
                     self.save_editor_draft(cx);
                 }
@@ -524,10 +620,16 @@ impl CloudHostsView {
                     && !ch.is_empty()
                     && !mods.control
                     && !mods.alt
-                    && let Some(buf) = self.active_field_mut()
                 {
-                    buf.push_str(ch);
-                    cx.notify();
+                    let replace = self.select_all_active;
+                    if let Some(buf) = self.active_field_mut() {
+                        if replace {
+                            buf.clear();
+                        }
+                        buf.push_str(ch);
+                        self.select_all_active = false;
+                        cx.notify();
+                    }
                 }
             }
         }
@@ -848,6 +950,8 @@ impl CloudHostsView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let t = self.ctx.theme();
+        let is_dark = t.appearance.is_dark();
+        let draft_os_kind = OsIconKind::resolve(draft.os.as_str(), None);
         let title = if draft.editing_id.is_some() {
             "Edit Cloud Host"
         } else {
@@ -860,6 +964,7 @@ impl CloudHostsView {
                           field: ActiveInputField,
                           cx: &mut Context<Self>| {
             let active = self.active_field == field;
+            let selected_all = active && self.select_all_active;
             div()
                 .flex()
                 .flex_col()
@@ -879,7 +984,11 @@ impl CloudHostsView {
                         .flex()
                         .items_center()
                         .rounded(px(4.0))
-                        .bg(rgba_color(t.input_bg))
+                        .bg(if selected_all {
+                            rgba_color(t.selection_bg)
+                        } else {
+                            rgba_color(t.input_bg)
+                        })
                         .border_1()
                         .border_color(if active {
                             rgba_color(t.border_focus)
@@ -892,6 +1001,7 @@ impl CloudHostsView {
                         .cursor_text()
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.active_field = field;
+                            this.select_all_active = false;
                             window.focus(&this.focus_handle);
                             cx.notify();
                         }))
@@ -948,6 +1058,10 @@ impl CloudHostsView {
                                     .on_click(cx.listener(|this, _, _w, cx| {
                                         this.cycle_draft_os(cx);
                                     }))
+                                    .child(color_svg_icon(
+                                        os_icon_path(draft_os_kind, is_dark),
+                                        14.0,
+                                    ))
                                     .child(format!("OS: {}", draft.os.as_str()))
                                     .child(codicon(
                                         icon::CHEVRON_DOWN,
@@ -1059,10 +1173,8 @@ impl CloudHostsView {
 
         let os_kind = OsIconKind::resolve(host.os.as_str(), Some(&host.name));
         let os_desc = os_kind.descriptor();
-        let os_color = os_desc.brand_color(t.appearance);
         let os_bg = os_desc.badge_bg(t.appearance);
         let os_border = os_desc.badge_border(t.appearance);
-        let os_svg_path = os_svg_icon(os_kind);
 
         let user_prefix = host
             .user
@@ -1156,7 +1268,7 @@ impl CloudHostsView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(codicon(os_svg_path, 18.0, hsla_color(os_color))),
+                            .child(color_svg_icon(os_icon_path(os_kind, is_dark), 20.0)),
                     )
                     .child(
                         div()
@@ -1550,15 +1662,5 @@ impl Render for CloudHostsView {
         }
 
         root.child(grid)
-    }
-}
-
-fn os_svg_icon(kind: OsIconKind) -> &'static str {
-    match kind {
-        OsIconKind::MacOs => icon::OS_MACOS,
-        OsIconKind::Windows => icon::OS_WINDOWS,
-        OsIconKind::Linux | OsIconKind::Ubuntu | OsIconKind::Debian | OsIconKind::Kali => {
-            icon::OS_LINUX
-        }
     }
 }

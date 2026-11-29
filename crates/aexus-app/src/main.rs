@@ -2,6 +2,7 @@
 
 use std::ffi::OsString;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, RwLock};
 
 use aexus_cli::{AexusRuntime, IpcServer, IpcServerHandle, RuntimeUiEvent};
@@ -26,6 +27,10 @@ struct AppArgs {
     /// Override local IPC socket path (Unix domain socket on macOS/Linux, named pipe on Windows).
     #[arg(long)]
     socket: Option<String>,
+
+    /// Override SQLite database path (isolated DB for automated tests without touching ~/.aexus-code).
+    #[arg(long)]
+    db: Option<PathBuf>,
 
     /// Open a workspace directory automatically on startup.
     #[arg(long)]
@@ -103,8 +108,12 @@ fn main() -> Result<()> {
     let socket_path = args.socket.unwrap_or_else(default_ipc_socket_path);
 
     let runtime = Arc::new(
-        AexusRuntime::boot_with_socket(socket_path.clone(), tokio_handle.clone())
-            .context("failed to boot AexusRuntime")?,
+        AexusRuntime::boot_with_options(
+            args.db.clone(),
+            PathBuf::from(&socket_path),
+            tokio_handle.clone(),
+        )
+        .context("failed to boot AexusRuntime")?,
     );
 
     if let Some(workspace_path) = args.workspace.clone() {
@@ -146,6 +155,17 @@ fn main() -> Result<()> {
         });
     }
 
+    // Non-blocking startup local session discovery across all 8 CLI engines.
+    {
+        let sessions = Arc::clone(&runtime.sessions);
+        let ui_tx = ui_events_tx.clone();
+        tokio_rt.spawn(async move {
+            let discovered = sessions.discover_local_sessions(None).await;
+            tracing::info!("startup local session discovery finished: {discovered} session(s)");
+            let _ = ui_tx.send(UiRefreshEvent::SessionChanged);
+        });
+    }
+
     let workbench_ctx = WorkbenchContext {
         store: Arc::clone(&runtime.store),
         remote: Arc::clone(&runtime.remote),
@@ -162,6 +182,9 @@ fn main() -> Result<()> {
         active_activity: Arc::new(RwLock::new(IdeActivityView::Explorer)),
         cursor_status: Arc::new(RwLock::new(CursorStatus::default())),
         open_special_tabs: Arc::new(RwLock::new(Vec::new())),
+        active_center_session: Arc::new(RwLock::new(None)),
+        focus_editor_seq: Arc::new(AtomicU64::new(0)),
+        jump_to_line_request: Arc::new(RwLock::new(None)),
         ui_events: ui_events_tx.clone(),
         tokio: tokio_handle.clone(),
     };
@@ -271,11 +294,14 @@ mod tests {
             OsString::from("--no-activate"),
             OsString::from("--socket"),
             OsString::from("/tmp/test.sock"),
+            OsString::from("--db"),
+            OsString::from("/tmp/test.db"),
         ];
         let parsed = AppArgs::parse_from(filter_launch_args(raw));
         assert!(parsed.no_activate);
         assert!(!parsed.hidden);
         assert_eq!(parsed.socket.as_deref(), Some("/tmp/test.sock"));
+        assert_eq!(parsed.db, Some(PathBuf::from("/tmp/test.db")));
         assert!(parsed.workspace.is_none());
     }
 

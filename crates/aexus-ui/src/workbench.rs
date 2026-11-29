@@ -1,6 +1,7 @@
 //! Root `AexusWorkbench` shell combining all GPUI views, 48px IDE Activity Bar,
-//! shared 35px VS Code Center Editor Tab Bar, 1px hairline drag sashes, 22px global Status Bar,
-//! keybindings, and live `UiRefreshEvent` broadcast subscription.
+//! shared 35px VS Code Center File + Session Tab Bar, 7px hit-zone hairline drag sashes,
+//! bottom-edge pull-out terminal drawer, 22px global Status Bar, keybindings, and live
+//! `UiRefreshEvent` broadcast subscription.
 //!
 //! Enforces:
 //! - **Structural Fix #1**: `⌥⌘A` IDE <-> ADE mode switch swaps independent `ModeLayoutMemory`
@@ -10,32 +11,40 @@
 //!   and interactive drag resizing sets `right_user_resized = true` using `clamp_right_panel_manual_width`
 //!   so a user-widened AI rail is NEVER shrunk back down.
 
-use aexus_contract::{CenterViewKind, PanelId, WorkbenchMode};
+use std::collections::HashMap;
+
+use aexus_contract::{
+    CenterViewKind, EngineKind, PanelId, SessionId, SessionSummary, ThemeKind, WorkbenchMode,
+};
 use aexus_design::geometry::{ACTIVITY_BAR_WIDTH_PX, STATUS_STRIP_HEIGHT_PX, TAB_BAR_HEIGHT_PX};
 use aexus_design::{
-    DesktopPlatform, Radii, ThemeTokens, clamp_bottom_panel_height, clamp_left_sidebar_width,
-    clamp_right_panel_manual_width,
+    ColorRgba, DesktopPlatform, Radii, ThemeTokens, clamp_bottom_panel_height,
+    clamp_left_sidebar_width, clamp_right_panel_manual_width,
 };
 use gpui::prelude::*;
 use gpui::{
     App, Context, CursorStyle, Entity, FocusHandle, Focusable, KeyBinding, MouseButton,
-    MouseMoveEvent, MouseUpEvent, SharedString, Subscription, Window, actions, div, px,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, SharedString, Subscription, Window, actions, div,
+    px,
 };
 
 use crate::activity_bar::ActivityBarView;
-use crate::assets::{codicon, icon};
+use crate::assets::{codicon, color_svg_icon, engine_icon_path, icon};
 use crate::cloud_hosts_view::CloudHostsView;
 use crate::context::{UiRefreshEvent, WorkbenchContext};
 use crate::editor_view::EditorView;
 use crate::multibuffer_view::MultibufferView;
 use crate::omni_jump::{OmniJumpEvent, OmniJumpView};
 use crate::session_rail::SessionRailView;
-use crate::sidebar::SidebarView;
+use crate::sidebar::{SidebarView, file_icon_spec};
 use crate::status_bar::StatusBarView;
 use crate::surface_view::SurfaceView;
 use crate::terminal_grid::TerminalGridView;
 use crate::theme::{hsla_color, rgba_color, ui_font};
 use crate::titlebar::{TitleBarEvent, TitleBarView};
+
+const SASH_HOVER_BLUE: u32 = 0x0078D4;
+const BOTTOM_PULLOUT_THRESHOLD_PX: f32 = 20.0;
 
 actions!(
     aexus_workbench,
@@ -87,11 +96,12 @@ pub fn register_keybindings(cx: &mut App) {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum DragTarget {
     Left,
     Right,
     Bottom,
+    BottomPullOut { start_y: f32 },
 }
 
 pub struct AexusWorkbench {
@@ -106,8 +116,10 @@ pub struct AexusWorkbench {
     omni_jump: Entity<OmniJumpView>,
     terminal_grid: Entity<TerminalGridView>,
     session_rail: Entity<SessionRailView>,
+    center_session_view: Entity<SessionRailView>,
     cloud_hosts_view: Entity<CloudHostsView>,
     status_bar: Entity<StatusBarView>,
+    session_summaries: HashMap<SessionId, SessionSummary>,
     dragging: Option<DragTarget>,
     pending_open_omnijump: bool,
     _subscriptions: Vec<Subscription>,
@@ -130,6 +142,7 @@ impl AexusWorkbench {
         let omni_jump = cx.new(|cx| OmniJumpView::new(ctx.clone(), cx));
         let terminal_grid = cx.new(|cx| TerminalGridView::new(ctx.clone(), cx));
         let session_rail = cx.new(|cx| SessionRailView::new(ctx.clone(), cx));
+        let center_session_view = cx.new(|cx| SessionRailView::new_center(ctx.clone(), cx));
         let cloud_hosts_view = cx.new(|cx| CloudHostsView::new(ctx.clone(), cx));
         let status_bar = cx.new(|cx| StatusBarView::new(ctx.clone(), cx));
 
@@ -187,7 +200,7 @@ impl AexusWorkbench {
         })
         .detach();
 
-        Self {
+        let workbench = Self {
             ctx,
             focus_handle: cx.focus_handle(),
             titlebar,
@@ -199,12 +212,33 @@ impl AexusWorkbench {
             omni_jump,
             terminal_grid,
             session_rail,
+            center_session_view,
             cloud_hosts_view,
             status_bar,
+            session_summaries: HashMap::new(),
             dragging: None,
             pending_open_omnijump: false,
             _subscriptions: vec![sub_titlebar, sub_omni],
-        }
+        };
+        workbench.refresh_session_summaries(cx);
+        workbench
+    }
+
+    fn refresh_session_summaries(&self, cx: &mut Context<Self>) {
+        let sessions = self.ctx.sessions.clone();
+        let tokio = self.ctx.tokio.clone();
+        cx.spawn(async move |this, cx| {
+            let list = tokio
+                .spawn(async move { sessions.list(None, None).await })
+                .await
+                .unwrap_or_default();
+            let _ = this.update(cx, |workbench, cx| {
+                workbench.session_summaries =
+                    list.into_iter().map(|s| (s.id.clone(), s)).collect();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn handle_refresh_event(&mut self, ev: &UiRefreshEvent, cx: &mut Context<Self>) {
@@ -215,10 +249,21 @@ impl AexusWorkbench {
                     s.refresh_scm();
                     cx.notify();
                 });
+                self.activity_bar.update(cx, |a, cx| {
+                    a.refresh_scm_badge();
+                    cx.notify();
+                });
                 self.status_bar.update(cx, |_s, cx| cx.notify());
             }
             UiRefreshEvent::SessionChanged => {
+                self.refresh_session_summaries(cx);
                 self.session_rail.update(cx, |_r, cx| cx.notify());
+                self.center_session_view.update(cx, |_r, cx| cx.notify());
+                self.sidebar.update(cx, |s, cx| {
+                    s.refresh_ade_sessions(cx);
+                    cx.notify();
+                });
+                self.status_bar.update(cx, |_s, cx| cx.notify());
             }
             UiRefreshEvent::EditorChanged => {
                 self.editor_view.update(cx, |_e, cx| cx.notify());
@@ -232,6 +277,10 @@ impl AexusWorkbench {
                 });
                 self.sidebar.update(cx, |s, cx| {
                     s.refresh_scm();
+                    cx.notify();
+                });
+                self.activity_bar.update(cx, |a, cx| {
+                    a.refresh_scm_badge();
                     cx.notify();
                 });
             }
@@ -250,8 +299,14 @@ impl AexusWorkbench {
             | UiRefreshEvent::ThemeChanged
             | UiRefreshEvent::QuitRequested => {
                 self.titlebar.update(cx, |_t, cx| cx.notify());
-                self.activity_bar.update(cx, |_a, cx| cx.notify());
-                self.sidebar.update(cx, |_s, cx| cx.notify());
+                self.activity_bar.update(cx, |a, cx| {
+                    a.refresh_scm_badge();
+                    cx.notify();
+                });
+                self.sidebar.update(cx, |s, cx| {
+                    s.refresh_tree();
+                    cx.notify();
+                });
                 self.status_bar.update(cx, |_s, cx| cx.notify());
             }
         }
@@ -357,6 +412,13 @@ impl AexusWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !ev.dragging() {
+            if self.dragging.take().is_some() {
+                self.ctx.persist_layout();
+                cx.notify();
+            }
+            return;
+        }
         let Some(target) = self.dragging else {
             return;
         };
@@ -365,6 +427,7 @@ impl AexusWorkbench {
         let mx: f32 = ev.position.x.into();
         let my: f32 = ev.position.y.into();
 
+        let mut promoted_pullout = false;
         if let Ok(mut layout) = self.ctx.layout.write() {
             let mode = layout.mode;
             let mem = layout.active_memory_mut();
@@ -388,7 +451,20 @@ impl AexusWorkbench {
                     let desired = (win_h - STATUS_STRIP_HEIGHT_PX) - my;
                     mem.bottom_height = clamp_bottom_panel_height(desired, win_h);
                 }
+                DragTarget::BottomPullOut { start_y } => {
+                    if (start_y - my) >= BOTTOM_PULLOUT_THRESHOLD_PX {
+                        let desired = (win_h - STATUS_STRIP_HEIGHT_PX) - my;
+                        mem.bottom_open = true;
+                        mem.bottom_height = clamp_bottom_panel_height(desired, win_h);
+                        layout.bump_epoch();
+                        promoted_pullout = true;
+                    }
+                }
             }
+        }
+        if promoted_pullout {
+            self.dragging = Some(DragTarget::Bottom);
+            self.ctx.notify_ui(UiRefreshEvent::LayoutChanged);
         }
         cx.notify();
     }
@@ -408,6 +484,7 @@ impl AexusWorkbench {
     fn render_center_tab_bar(
         &self,
         theme: &ThemeTokens,
+        is_dark: bool,
         active_center_view: &CenterViewKind,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
@@ -423,19 +500,16 @@ impl AexusWorkbench {
             return None;
         }
 
-        let mut bar = div()
-            .id("center-editor-tab-bar")
-            .w_full()
-            .h(px(TAB_BAR_HEIGHT_PX))
-            .flex_shrink_0()
+        let mut strip = div()
+            .id("center-tab-strip")
+            .flex_1()
+            .min_w_0()
+            .h_full()
             .flex()
             .items_center()
-            .overflow_x_scroll()
-            .bg(rgba_color(theme.tab_inactive_bg))
-            .border_b_1()
-            .border_color(rgba_color(theme.border_subtle));
+            .overflow_x_scroll();
 
-        // 1. Open code document tabs
+        // 1. Open code document tabs (with colored file-type icons)
         for (idx, tab) in code_tabs.into_iter().enumerate() {
             let is_active =
                 matches!(active_center_view, CenterViewKind::Editor) && tab.active;
@@ -443,6 +517,7 @@ impl AexusWorkbench {
             let doc_id_close = tab.document_id.clone();
             let tab_uri = tab.resource.to_uri();
             let dirty = tab.dirty;
+            let (file_icon, file_color) = file_icon_spec(&tab.title, is_dark);
 
             let mut tab_el = div()
                 .id(SharedString::from(format!("center-doc-tab-{idx}")))
@@ -450,7 +525,7 @@ impl AexusWorkbench {
                 .cursor_pointer()
                 .h_full()
                 .min_w(px(100.0))
-                .max_w(px(200.0))
+                .max_w(px(210.0))
                 .px(px(10.0))
                 .flex_shrink_0()
                 .flex()
@@ -467,7 +542,7 @@ impl AexusWorkbench {
                 .hover(|s| s.bg(rgba_color(theme.editor_bg)))
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |this, _ev, _window, cx| {
+                    cx.listener(move |this, _ev, window, cx| {
                         let _ = this.ctx.docs.set_active(&doc_id_select);
                         if let Ok(mut layout) = this.ctx.layout.write() {
                             let mem = layout.active_memory_mut();
@@ -475,7 +550,9 @@ impl AexusWorkbench {
                             mem.active_tab_uri = Some(tab_uri.clone());
                         }
                         this.ctx.persist_layout();
-                        this.ctx.notify_ui(UiRefreshEvent::EditorChanged);
+                        this.ctx.request_editor_focus();
+                        let editor_focus = this.editor_view.read(cx).focus_handle(cx);
+                        window.focus(&editor_focus);
                         this.ctx.notify_ui(UiRefreshEvent::LayoutChanged);
                         cx.notify();
                     }),
@@ -488,15 +565,7 @@ impl AexusWorkbench {
                         .items_center()
                         .gap(px(6.0))
                         .overflow_hidden()
-                        .child(codicon(
-                            icon::FILE_CODE,
-                            16.0,
-                            if is_active {
-                                hsla_color(theme.text_primary)
-                            } else {
-                                hsla_color(theme.text_muted)
-                            },
-                        ))
+                        .child(codicon(file_icon, 15.0, hsla_color(file_color)))
                         .child(
                             div()
                                 .min_w_0()
@@ -571,19 +640,11 @@ impl AexusWorkbench {
                 );
             }
 
-            bar = bar.child(tab_el);
+            strip = strip.child(tab_el);
         }
 
-        // 2. Open special tabs (Cloud Hosts, Diff/Multibuffer)
+        // 2. Open special tabs (AI Sessions with full-color Engine Brand SVGs, Cloud Hosts, Diff)
         for (idx, kind) in special_tabs.into_iter().enumerate() {
-            let (title, tab_icon) = match &kind {
-                CenterViewKind::CloudHosts => ("Cloud Hosts", icon::CLOUD),
-                CenterViewKind::Multibuffer | CenterViewKind::MultiDiff => {
-                    ("Changes Diff", icon::GIT_COMPARE)
-                }
-                _ => continue,
-            };
-
             let is_active = *active_center_view == kind
                 || (matches!(
                     active_center_view,
@@ -592,6 +653,53 @@ impl AexusWorkbench {
                     kind,
                     CenterViewKind::Multibuffer | CenterViewKind::MultiDiff
                 ));
+
+            let (title, leading_icon): (SharedString, gpui::AnyElement) = match &kind {
+                CenterViewKind::Session { session_id } => {
+                    let (engine, title) = self
+                        .session_summaries
+                        .get(session_id)
+                        .map(|s| (s.engine, s.title.clone()))
+                        .unwrap_or_else(|| {
+                            (
+                                EngineKind::Claude,
+                                format!("Session {}", &session_id.0.chars().take(8).collect::<String>()),
+                            )
+                        });
+                    (
+                        SharedString::from(title),
+                        color_svg_icon(engine_icon_path(engine, is_dark), 16.0).into_any_element(),
+                    )
+                }
+                CenterViewKind::CloudHosts => (
+                    SharedString::from("Cloud Hosts"),
+                    codicon(
+                        icon::CLOUD,
+                        16.0,
+                        if is_active {
+                            hsla_color(theme.text_primary)
+                        } else {
+                            hsla_color(theme.text_muted)
+                        },
+                    )
+                    .into_any_element(),
+                ),
+                CenterViewKind::Multibuffer | CenterViewKind::MultiDiff => (
+                    SharedString::from("Changes Diff"),
+                    codicon(
+                        icon::GIT_COMPARE,
+                        16.0,
+                        if is_active {
+                            hsla_color(theme.text_primary)
+                        } else {
+                            hsla_color(theme.text_muted)
+                        },
+                    )
+                    .into_any_element(),
+                ),
+                _ => continue,
+            };
+
             let kind_select = kind.clone();
             let kind_close = kind.clone();
 
@@ -601,7 +709,7 @@ impl AexusWorkbench {
                 .cursor_pointer()
                 .h_full()
                 .min_w(px(110.0))
-                .max_w(px(200.0))
+                .max_w(px(220.0))
                 .px(px(10.0))
                 .flex_shrink_0()
                 .flex()
@@ -619,7 +727,14 @@ impl AexusWorkbench {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _ev, _window, cx| {
-                        this.ctx.set_center_view(kind_select.clone());
+                        match &kind_select {
+                            CenterViewKind::Session { session_id } => {
+                                this.ctx.open_session_in_center(session_id.clone());
+                            }
+                            other => {
+                                this.ctx.set_center_view(other.clone());
+                            }
+                        }
                         cx.notify();
                     }),
                 )
@@ -631,15 +746,7 @@ impl AexusWorkbench {
                         .items_center()
                         .gap(px(6.0))
                         .overflow_hidden()
-                        .child(codicon(
-                            tab_icon,
-                            16.0,
-                            if is_active {
-                                hsla_color(theme.text_primary)
-                            } else {
-                                hsla_color(theme.text_muted)
-                            },
-                        ))
+                        .child(leading_icon)
                         .child(
                             div()
                                 .min_w_0()
@@ -697,8 +804,21 @@ impl AexusWorkbench {
                 );
             }
 
-            bar = bar.child(tab_el);
+            strip = strip.child(tab_el);
         }
+
+        let bar = div()
+            .id("center-editor-tab-bar")
+            .w_full()
+            .h(px(TAB_BAR_HEIGHT_PX))
+            .flex_shrink_0()
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .bg(rgba_color(theme.tab_inactive_bg))
+            .border_b_1()
+            .border_color(rgba_color(theme.border_subtle))
+            .child(strip);
 
         Some(bar.into_any_element())
     }
@@ -719,15 +839,18 @@ impl Render for AexusWorkbench {
             .map(|l| l.clone())
             .unwrap_or_default();
         let mode = layout.mode;
+        let is_dark = layout.theme == ThemeKind::Dark;
         let mem = layout.active_memory().clone();
+        let sash_blue = rgba_color(ColorRgba::from_rgb(SASH_HOVER_BLUE));
 
-        // Active central view (SurfaceView reachable ONLY via CLI/IPC CenterViewKind::Surface)
+        // Active central view (Files, AI Sessions, Diff, Cloud Hosts, or CLI Surface)
         let center_main = match &mem.active_center_view {
             CenterViewKind::Editor => self.editor_view.clone().into_any_element(),
             CenterViewKind::Multibuffer | CenterViewKind::MultiDiff => {
                 self.multibuffer_view.clone().into_any_element()
             }
             CenterViewKind::CloudHosts => self.cloud_hosts_view.clone().into_any_element(),
+            CenterViewKind::Session { .. } => self.center_session_view.clone().into_any_element(),
             CenterViewKind::Surface { .. } => self.surface_view.clone().into_any_element(),
         };
 
@@ -736,12 +859,15 @@ impl Render for AexusWorkbench {
             .flex_1()
             .w_full()
             .min_h_0()
+            .min_w_0()
             .flex()
             .flex_col()
             .overflow_hidden()
             .bg(rgba_color(theme.editor_bg));
 
-        if let Some(tab_bar) = self.render_center_tab_bar(&theme, &mem.active_center_view, cx) {
+        if let Some(tab_bar) =
+            self.render_center_tab_bar(&theme, is_dark, &mem.active_center_view, cx)
+        {
             editor_group = editor_group.child(tab_bar);
         }
         editor_group = editor_group.child(
@@ -749,12 +875,14 @@ impl Render for AexusWorkbench {
                 .flex_1()
                 .w_full()
                 .min_h_0()
+                .min_w_0()
                 .overflow_hidden()
                 .child(center_main),
         );
 
-        // Center column (editor group + optional bottom terminal panel with 1px hairline sash)
+        // Center column (editor group + bottom terminal with 7px sash OR 6px pull-out handle when closed)
         let mut center_col = div()
+            .relative()
             .flex_1()
             .h_full()
             .min_w(px(240.0))
@@ -764,7 +892,7 @@ impl Render for AexusWorkbench {
             .child(editor_group);
 
         if mem.bottom_open {
-            let bottom_dragging = self.dragging == Some(DragTarget::Bottom);
+            let bottom_dragging = matches!(self.dragging, Some(DragTarget::Bottom));
             center_col = center_col
                 .child(
                     div()
@@ -773,19 +901,30 @@ impl Render for AexusWorkbench {
                         .w_full()
                         .h(px(1.0))
                         .flex_shrink_0()
-                        .cursor(CursorStyle::ResizeRow)
                         .bg(if bottom_dragging {
-                            rgba_color(theme.accent_primary_button)
+                            sash_blue
                         } else {
                             rgba_color(theme.border_subtle)
                         })
-                        .hover(|s| s.bg(rgba_color(theme.accent_primary_button)))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _ev, _window, cx| {
-                                this.dragging = Some(DragTarget::Bottom);
-                                cx.notify();
-                            }),
+                        .child(
+                            div()
+                                .id("sash-bottom-hit")
+                                .absolute()
+                                .left_0()
+                                .right_0()
+                                .top(px(-3.0))
+                                .h(px(7.0))
+                                .cursor(CursorStyle::ResizeRow)
+                                .flex()
+                                .items_center()
+                                .hover(move |s| s.bg(gpui::rgba(0x0078_D444)))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _ev, _window, cx| {
+                                        this.dragging = Some(DragTarget::Bottom);
+                                        cx.notify();
+                                    }),
+                                ),
                         ),
                 )
                 .child(
@@ -796,10 +935,38 @@ impl Render for AexusWorkbench {
                         .overflow_hidden()
                         .child(self.terminal_grid.clone()),
                 );
+        } else {
+            let pulling = matches!(self.dragging, Some(DragTarget::BottomPullOut { .. }));
+            center_col = center_col.child(
+                div()
+                    .id("sash-bottom-pullout")
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(6.0))
+                    .cursor(CursorStyle::ResizeRow)
+                    .flex()
+                    .items_end()
+                    .bg(if pulling {
+                        gpui::rgba(0x0078_D433)
+                    } else {
+                        gpui::rgba(0x0000_0000)
+                    })
+                    .hover(|s| s.border_b_2().border_color(gpui::rgb(SASH_HOVER_BLUE)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &MouseDownEvent, _window, cx| {
+                            let y: f32 = ev.position.y.into();
+                            this.dragging = Some(DragTarget::BottomPullOut { start_y: y });
+                            cx.notify();
+                        }),
+                    ),
+            );
         }
 
         // Main horizontal body:
-        // [ActivityBar (48px IDE only)] [PrimarySidebar] [1px Sash] [CenterCol] [1px Sash] [SecondarySidebar]
+        // [ActivityBar (48px IDE only)] [PrimarySidebar] [1px+7px Sash] [CenterCol] [1px+7px Sash] [SecondarySidebar]
         let mut body_row = div()
             .flex_1()
             .w_full()
@@ -813,7 +980,7 @@ impl Render for AexusWorkbench {
         }
 
         if mem.left_open {
-            let left_dragging = self.dragging == Some(DragTarget::Left);
+            let left_dragging = matches!(self.dragging, Some(DragTarget::Left));
             body_row = body_row
                 .child(
                     div()
@@ -830,19 +997,28 @@ impl Render for AexusWorkbench {
                         .w(px(1.0))
                         .h_full()
                         .flex_shrink_0()
-                        .cursor(CursorStyle::ResizeColumn)
                         .bg(if left_dragging {
-                            rgba_color(theme.accent_primary_button)
+                            sash_blue
                         } else {
                             rgba_color(theme.border_subtle)
                         })
-                        .hover(|s| s.bg(rgba_color(theme.accent_primary_button)))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _ev, _window, cx| {
-                                this.dragging = Some(DragTarget::Left);
-                                cx.notify();
-                            }),
+                        .child(
+                            div()
+                                .id("sash-left-hit")
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .left(px(-3.0))
+                                .w(px(7.0))
+                                .cursor(CursorStyle::ResizeColumn)
+                                .hover(|s| s.bg(gpui::rgba(0x0078_D444)))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _ev, _window, cx| {
+                                        this.dragging = Some(DragTarget::Left);
+                                        cx.notify();
+                                    }),
+                                ),
                         ),
                 );
         }
@@ -850,7 +1026,7 @@ impl Render for AexusWorkbench {
         body_row = body_row.child(center_col);
 
         if mem.right_open {
-            let right_dragging = self.dragging == Some(DragTarget::Right);
+            let right_dragging = matches!(self.dragging, Some(DragTarget::Right));
             body_row = body_row
                 .child(
                     div()
@@ -859,19 +1035,28 @@ impl Render for AexusWorkbench {
                         .w(px(1.0))
                         .h_full()
                         .flex_shrink_0()
-                        .cursor(CursorStyle::ResizeColumn)
                         .bg(if right_dragging {
-                            rgba_color(theme.accent_primary_button)
+                            sash_blue
                         } else {
                             rgba_color(theme.border_subtle)
                         })
-                        .hover(|s| s.bg(rgba_color(theme.accent_primary_button)))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _ev, _window, cx| {
-                                this.dragging = Some(DragTarget::Right);
-                                cx.notify();
-                            }),
+                        .child(
+                            div()
+                                .id("sash-right-hit")
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .left(px(-3.0))
+                                .w(px(7.0))
+                                .cursor(CursorStyle::ResizeColumn)
+                                .hover(|s| s.bg(gpui::rgba(0x0078_D444)))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _ev, _window, cx| {
+                                        this.dragging = Some(DragTarget::Right);
+                                        cx.notify();
+                                    }),
+                                ),
                         ),
                 )
                 .child(
@@ -899,6 +1084,7 @@ impl Render for AexusWorkbench {
             .on_action(cx.listener(Self::on_quit_app))
             .on_mouse_move(cx.listener(Self::handle_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::handle_mouse_up))
             .font(ui_font())
             .relative()
             .size_full()

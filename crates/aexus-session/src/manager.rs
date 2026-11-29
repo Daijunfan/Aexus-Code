@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock as StdRwLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -9,14 +10,28 @@ use aexus_contract::{
 };
 use anyhow::{Result, anyhow};
 use chrono::Utc;
+use thiserror::Error;
 use tokio::sync::{Mutex, Notify, broadcast, mpsc};
 
 use crate::adapters::{AdapterEvent, EngineRuntime, NativeCliRuntime, TurnHandle, TurnRequest};
 use crate::discovery::{EngineProbeCache, clamp_effort_for_model, infer_context_window};
+use crate::local_discovery::{
+    DiscoveredSession, HistoryRole, discover_all_local_sessions, discovered_session_id,
+    load_discovered_history,
+};
 use crate::markdown::{IncrementalMarkdownProjector, MarkdownBlock};
 use crate::usage::{NormalizedUsage, SingleTurnContextTracker};
 
 const EVENT_BROADCAST_CAPACITY: usize = 512;
+
+/// Typed errors for session lookup and on-disk history loading.
+#[derive(Debug, Error)]
+pub enum SessionError {
+    #[error("session not found: {0}")]
+    NotFound(SessionId),
+    #[error("failed to load session history: {0}")]
+    HistoryLoad(String),
+}
 
 /// Ordered, deduplicated per-session event log with broadcast support for GUI + CLI `session stream`.
 pub struct SessionEventLog {
@@ -42,6 +57,16 @@ impl SessionEventLog {
     /// Appends an event with a strictly monotonic `seq`. If `dedup_key` was already recorded,
     /// the event is ignored and `None` is returned.
     pub fn push(&mut self, kind: SessionEventKind, dedup_key: Option<&str>) -> Option<SessionEvent> {
+        self.push_with_timestamp(kind, Utc::now().timestamp_millis(), dedup_key)
+    }
+
+    /// Appends an event with an explicit timestamp (used when hydrating historical transcripts).
+    pub fn push_with_timestamp(
+        &mut self,
+        kind: SessionEventKind,
+        timestamp_ms: i64,
+        dedup_key: Option<&str>,
+    ) -> Option<SessionEvent> {
         if let Some(key) = dedup_key
             && !self.dedup_keys.insert(key.to_owned())
         {
@@ -52,7 +77,7 @@ impl SessionEventLog {
         let ev = SessionEvent {
             seq,
             session_id: self.session_id.clone(),
-            timestamp_ms: Utc::now().timestamp_millis(),
+            timestamp_ms,
             kind,
         };
         self.events.push(ev.clone());
@@ -98,6 +123,9 @@ struct ManagedSession {
     markdown: IncrementalMarkdownProjector,
     active_turn: Option<ActiveTurn>,
     turn_done_notify: Arc<Notify>,
+    external_source_path: Option<PathBuf>,
+    is_external_discovered: bool,
+    history_loaded: bool,
 }
 
 impl ManagedSession {
@@ -122,6 +150,7 @@ pub struct CreateSessionParams {
 /// single-turn CTX occupancy, incremental Markdown projection, 2-phase steering, and UI detach safety.
 pub struct SessionManager {
     sessions: Arc<Mutex<HashMap<SessionId, ManagedSession>>>,
+    external_discovered_ids: Arc<StdRwLock<HashSet<SessionId>>>,
     runtime: Arc<dyn EngineRuntime>,
     probe_cache: Arc<EngineProbeCache>,
 }
@@ -143,9 +172,192 @@ impl SessionManager {
     ) -> Self {
         Self {
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            external_discovered_ids: Arc::new(StdRwLock::new(HashSet::new())),
             runtime,
             probe_cache,
         }
+    }
+
+    /// Returns `true` if `id` was discovered from a local CLI engine's on-disk store.
+    pub fn is_external_discovered(&self, id: &SessionId) -> bool {
+        self.external_discovered_ids
+            .read()
+            .map(|g| g.contains(id))
+            .unwrap_or(false)
+    }
+
+    /// Scans all 8 local CLI engines on a blocking worker thread and merges discovered
+    /// external sessions into `self.sessions` while preserving live turns and pinned state.
+    pub async fn discover_local_sessions(&self, project_cwd: Option<&str>) -> usize {
+        let cwd_owned = project_cwd.map(ToOwned::to_owned);
+        let discovered = tokio::task::spawn_blocking(move || {
+            discover_all_local_sessions(cwd_owned.as_deref())
+        })
+        .await
+        .unwrap_or_default();
+
+        self.merge_discovered_sessions(discovered).await
+    }
+
+    /// Merges a batch of `DiscoveredSession` records into the manager, preserving existing
+    /// in-memory turns, pinned state, and loaded histories.
+    pub async fn merge_discovered_sessions(&self, discovered: Vec<DiscoveredSession>) -> usize {
+        let count = discovered.len();
+        if count == 0 {
+            return 0;
+        }
+
+        let mut guard = self.sessions.lock().await;
+        let mut ext_ids = self.external_discovered_ids.write().unwrap();
+
+        for item in discovered {
+            let deterministic_id =
+                discovered_session_id(item.engine, &item.external_session_id);
+
+            let existing_key = if guard.contains_key(&deterministic_id) {
+                Some(deterministic_id.clone())
+            } else {
+                guard.iter().find_map(|(sid, managed)| {
+                    if managed.summary.engine == item.engine
+                        && managed.summary.external_session_id.as_deref()
+                            == Some(item.external_session_id.as_str())
+                    {
+                        Some(sid.clone())
+                    } else {
+                        None
+                    }
+                })
+            };
+
+            if let Some(key) = existing_key {
+                if let Some(existing) = guard.get_mut(&key) {
+                    if existing.external_source_path.is_none() {
+                        existing.external_source_path = item.source_path;
+                    }
+                    if item.updated_at_ms > existing.summary.updated_at_ms {
+                        existing.summary.updated_at_ms = item.updated_at_ms;
+                    }
+                    if existing.summary.cwd.trim().is_empty() && !item.cwd.trim().is_empty() {
+                        existing.summary.cwd = item.cwd;
+                    }
+                }
+            } else {
+                let summary = SessionSummary {
+                    id: deterministic_id.clone(),
+                    title: item.title,
+                    engine: item.engine,
+                    model: None,
+                    effort: None,
+                    host: HostId::local(),
+                    cwd: item.cwd,
+                    state: SessionState::Idle,
+                    pinned: false,
+                    context_used_tokens: 0,
+                    context_window_tokens: 200_000,
+                    external_session_id: Some(item.external_session_id),
+                    updated_at_ms: item.updated_at_ms,
+                    context_chips: Vec::new(),
+                };
+                let managed = ManagedSession {
+                    summary,
+                    ui_attached: false,
+                    ctx_tracker: SingleTurnContextTracker::new(200_000),
+                    event_log: SessionEventLog::new(deterministic_id.clone()),
+                    markdown: IncrementalMarkdownProjector::new(),
+                    active_turn: None,
+                    turn_done_notify: Arc::new(Notify::new()),
+                    external_source_path: item.source_path,
+                    is_external_discovered: true,
+                    history_loaded: false,
+                };
+                guard.insert(deterministic_id.clone(), managed);
+                ext_ids.insert(deterministic_id);
+            }
+        }
+
+        count
+    }
+
+    /// Lazily loads on-disk transcript history for a discovered external session on
+    /// `spawn_blocking`, populates its `event_log` and `markdown` blocks, and returns
+    /// the chronological events.
+    pub async fn ensure_history_loaded(
+        &self,
+        id: &SessionId,
+    ) -> std::result::Result<Vec<SessionEvent>, SessionError> {
+        let load_target = {
+            let guard = self.sessions.lock().await;
+            let session = guard
+                .get(id)
+                .ok_or_else(|| SessionError::NotFound(id.clone()))?;
+            if !session.is_external_discovered || session.history_loaded {
+                return Ok(session.event_log.replay(None, None));
+            }
+            (
+                session.summary.engine,
+                session
+                    .summary
+                    .external_session_id
+                    .clone()
+                    .unwrap_or_else(|| id.as_str().to_owned()),
+                session.external_source_path.clone(),
+            )
+        };
+
+        let (engine, ext_id, source_path) = load_target;
+        let parsed = tokio::task::spawn_blocking(move || {
+            load_discovered_history(engine, &ext_id, source_path.as_deref())
+        })
+        .await
+        .map_err(|e| SessionError::HistoryLoad(e.to_string()))?
+        .map_err(|e| SessionError::HistoryLoad(e.to_string()))?;
+
+        let mut guard = self.sessions.lock().await;
+        let session = guard
+            .get_mut(id)
+            .ok_or_else(|| SessionError::NotFound(id.clone()))?;
+
+        if !session.history_loaded {
+            let mut last_assistant_text: Option<String> = None;
+            for (idx, msg) in parsed.into_iter().enumerate() {
+                let dedup = msg
+                    .id
+                    .as_deref()
+                    .map(|mid| format!("ext-hist:{mid}"))
+                    .unwrap_or_else(|| format!("ext-hist-idx:{idx}"));
+                match msg.role {
+                    HistoryRole::User => {
+                        session.event_log.push_with_timestamp(
+                            SessionEventKind::UserMessage {
+                                text: msg.text,
+                                chips: Vec::new(),
+                            },
+                            msg.timestamp_ms,
+                            Some(&dedup),
+                        );
+                    }
+                    HistoryRole::Assistant => {
+                        last_assistant_text = Some(msg.text.clone());
+                        session.event_log.push_with_timestamp(
+                            SessionEventKind::AssistantDone {
+                                text: msg.text,
+                                stop_reason: Some("end_turn".to_owned()),
+                            },
+                            msg.timestamp_ms,
+                            Some(&dedup),
+                        );
+                    }
+                }
+            }
+            if let Some(latest_md) = last_assistant_text {
+                session.markdown.reset();
+                session.markdown.push_delta(&latest_md);
+                session.markdown.finalize();
+            }
+            session.history_loaded = true;
+        }
+
+        Ok(session.event_log.replay(None, None))
     }
 
     pub fn probe_cache(&self) -> &Arc<EngineProbeCache> {
@@ -195,6 +407,9 @@ impl SessionManager {
             markdown: IncrementalMarkdownProjector::new(),
             active_turn: None,
             turn_done_notify: Arc::new(Notify::new()),
+            external_source_path: None,
+            is_external_discovered: false,
+            history_loaded: true,
         };
 
         let mut guard = self.sessions.lock().await;
@@ -353,6 +568,12 @@ impl SessionManager {
         since_seq: Option<u64>,
         limit: Option<usize>,
     ) -> Result<Vec<SessionEvent>> {
+        if self.is_external_discovered(session_id) {
+            let _ = self
+                .ensure_history_loaded(session_id)
+                .await
+                .map_err(|e| anyhow!("{e}"))?;
+        }
         let guard = self.sessions.lock().await;
         let session = guard
             .get(session_id)
@@ -687,6 +908,9 @@ impl SessionManager {
         let mut session = guard
             .remove(session_id)
             .ok_or_else(|| anyhow!("session not found: {session_id}"))?;
+        if let Ok(mut ext_ids) = self.external_discovered_ids.write() {
+            ext_ids.remove(session_id);
+        }
         if let Some(active) = session.active_turn.take() {
             active.interrupted.store(true, Ordering::SeqCst);
             let _ = active.handle.kill();
@@ -1074,5 +1298,70 @@ mod tests {
                 state: SessionState::Idle
             })
         ));
+    }
+
+    #[tokio::test]
+    async fn manager_merges_discovered_sessions_and_loads_history_lazily() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "aexus-mgr-disc-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let jsonl = dir.join("claude-lazy.jsonl");
+        let lines = [
+            r#"{"type":"user","uuid":"u1","sessionId":"ext-lazy-1","cwd":"/tmp/proj","timestamp":"2026-05-05T10:00:00Z","message":{"content":"Explain Rust lifetimes"}}"#,
+            r##"{"type":"assistant","uuid":"a1","sessionId":"ext-lazy-1","timestamp":"2026-05-05T10:00:05Z","message":{"content":"# Lifetimes\n\nLifetimes ensure references remain valid."}}"##,
+        ]
+        .join("\n");
+        std::fs::write(&jsonl, lines).unwrap();
+
+        let mgr = SessionManager::new();
+        let discovered = vec![DiscoveredSession {
+            engine: EngineKind::Claude,
+            external_session_id: "ext-lazy-1".to_owned(),
+            title: "Rust Lifetimes".to_owned(),
+            cwd: "/tmp/proj".to_owned(),
+            created_at_ms: 1_777_975_200_000,
+            updated_at_ms: 1_777_975_205_000,
+            source_path: Some(jsonl.clone()),
+        }];
+
+        let count = mgr.merge_discovered_sessions(discovered.clone()).await;
+        assert_eq!(count, 1);
+
+        let sid = discovered_session_id(EngineKind::Claude, "ext-lazy-1");
+        assert!(mgr.is_external_discovered(&sid));
+
+        // Pin the session, then re-merge — pinned state must be preserved.
+        mgr.pin(&sid, true).await.unwrap();
+        mgr.merge_discovered_sessions(discovered).await;
+        let summary = mgr.get(&sid).await.unwrap();
+        assert!(summary.pinned);
+        assert_eq!(summary.external_session_id.as_deref(), Some("ext-lazy-1"));
+
+        // Lazy history loading populates events and markdown blocks.
+        let events = mgr.ensure_history_loaded(&sid).await.unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(matches!(
+            &events[0].kind,
+            SessionEventKind::UserMessage { text, .. } if text == "Explain Rust lifetimes"
+        ));
+        assert!(matches!(
+            &events[1].kind,
+            SessionEventKind::AssistantDone { text, .. } if text.contains("Lifetimes ensure")
+        ));
+
+        let blocks = mgr.markdown_blocks(&sid).await.unwrap();
+        assert!(!blocks.is_empty());
+
+        // Calling ensure_history_loaded again is idempotent (no duplicate events).
+        let events_again = mgr.ensure_history_loaded(&sid).await.unwrap();
+        assert_eq!(events_again.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

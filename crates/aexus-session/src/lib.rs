@@ -7,6 +7,7 @@
 
 pub mod adapters;
 pub mod discovery;
+pub mod local_discovery;
 pub mod manager;
 pub mod markdown;
 pub mod process;
@@ -23,7 +24,15 @@ pub use discovery::{
     infer_context_window, parse_agy_models_output, parse_slash_models_output,
     resolve_antigravity_wire_model, resolve_binary, supported_efforts_for_model,
 };
-pub use manager::{CreateSessionParams, SessionEventLog, SessionManager};
+pub use local_discovery::{
+    DiscoveredHistoryMessage, DiscoveredSession, HistoryRole, discover_all_local_sessions,
+    discover_antigravity_sessions_in, discover_claude_sessions_in, discover_cline_sessions_in,
+    discover_codex_sessions_in, discover_dsh_sessions_in, discover_kilo_sessions_in,
+    discover_opencode_sessions_in, discover_pi_sessions_in, discovered_session_id,
+    encode_claude_project_slug, encode_pi_project_slug, load_antigravity_history,
+    load_claude_history, load_codex_history, load_discovered_history, load_pi_history,
+};
+pub use manager::{CreateSessionParams, SessionError, SessionEventLog, SessionManager};
 pub use markdown::{IncrementalMarkdownProjector, MarkdownBlock, MarkdownBlockKind};
 pub use process::{
     DEFAULT_KILL_GRACE, ProcessGroupHandle, build_host_command, kill_process_group, shell_quote,

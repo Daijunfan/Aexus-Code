@@ -1,22 +1,26 @@
 //! Authentic VS Code Quick Open (`⌥⌘J` / `⌘P` / `⇧⌘P`) overlay.
 //!
 //! Powered by `aexus_fs::OmniJumpIndex` across workspace files, open tabs, cloud hosts,
-//! AI sessions, terminals, and built-in app commands. Uses 16×16 monochrome Codicon SVGs
-//! and excludes unbuilt `Surface` entries.
+//! discovered & active AI sessions (jumping directly into a Center Session Tab!),
+//! terminals, and built-in app commands.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
-use aexus_contract::{JumpItem, JumpItemKind, PanelId, ResourceId, ThemeKind};
+use aexus_contract::{
+    EngineKind, JumpItem, JumpItemKind, PanelId, ResourceId, SessionId, SessionSummary, ThemeKind,
+};
 use aexus_design::ColorRgba;
 use aexus_fs::{OmniJumpIndex, resource_to_local_path};
 use gpui::prelude::*;
 use gpui::{
-    Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton, SharedString, Window,
-    div, px,
+    AsyncApp, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton,
+    SharedString, Window, div, px,
 };
 
-use crate::assets::{codicon, icon};
+use crate::assets::{codicon, color_svg_icon, engine_icon_path, icon};
 use crate::context::{UiRefreshEvent, WorkbenchContext};
+use crate::sidebar::file_icon_spec;
 use crate::theme::{hsla_color, rgba_color, ui_font};
 
 #[derive(Clone, Debug)]
@@ -30,6 +34,8 @@ pub struct OmniJumpView {
     open: bool,
     query: String,
     index: OmniJumpIndex,
+    sessions: Vec<SessionSummary>,
+    session_engines: HashMap<String, EngineKind>,
     results: Vec<JumpItem>,
     selected_index: usize,
 }
@@ -50,6 +56,8 @@ impl OmniJumpView {
             open: false,
             query: String::new(),
             index: OmniJumpIndex::with_builtin_commands(),
+            sessions: Vec::new(),
+            session_engines: HashMap::new(),
             results: Vec::new(),
             selected_index: 0,
         }
@@ -65,6 +73,7 @@ impl OmniJumpView {
         self.selected_index = 0;
         self.rebuild_index();
         self.update_results();
+        self.refresh_sessions_async(cx);
         window.focus(&self.focus_handle);
         cx.notify();
     }
@@ -74,6 +83,28 @@ impl OmniJumpView {
         self.query.clear();
         cx.emit(OmniJumpEvent::Dismissed);
         cx.notify();
+    }
+
+    fn refresh_sessions_async(&self, cx: &mut Context<Self>) {
+        let sessions = self.ctx.sessions.clone();
+        let tokio = self.ctx.tokio.clone();
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            let list = tokio
+                .spawn(async move { sessions.list(None, None).await })
+                .await
+                .unwrap_or_default();
+            let _ = this.update(cx, |view, cx| {
+                view.session_engines = list
+                    .iter()
+                    .map(|s| (format!("aexus-session://{}", s.id.as_str()), s.engine))
+                    .collect();
+                view.sessions = list;
+                view.index.set_sessions(&view.sessions);
+                view.update_results();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn rebuild_index(&mut self) {
@@ -92,6 +123,10 @@ impl OmniJumpView {
 
         if let Ok(reg) = self.ctx.terminals.read() {
             idx.set_terminals(&reg.list());
+        }
+
+        if !self.sessions.is_empty() {
+            idx.set_sessions(&self.sessions);
         }
 
         // Add currently open editor tabs as high-priority items
@@ -156,11 +191,18 @@ impl OmniJumpView {
                 self.ctx.notify_ui(UiRefreshEvent::TerminalChanged);
             }
             JumpItemKind::Session => {
-                if let Ok(mut layout) = self.ctx.layout.write() {
-                    layout.active_memory_mut().right_open = true;
+                if let Some(raw_id) = item.target_uri.strip_prefix("aexus-session://")
+                    && !raw_id.is_empty()
+                {
+                    self.ctx
+                        .open_session_in_center(SessionId::new(raw_id.to_owned()));
+                } else {
+                    if let Ok(mut layout) = self.ctx.layout.write() {
+                        layout.active_memory_mut().right_open = true;
+                    }
+                    self.ctx.notify_ui(UiRefreshEvent::LayoutChanged);
+                    self.ctx.notify_ui(UiRefreshEvent::SessionChanged);
                 }
-                self.ctx.notify_ui(UiRefreshEvent::LayoutChanged);
-                self.ctx.notify_ui(UiRefreshEvent::SessionChanged);
             }
             JumpItemKind::Surface => {}
             JumpItemKind::Command | JumpItemKind::Symbol => {
@@ -274,7 +316,7 @@ impl Render for OmniJumpView {
         };
 
         let query_display = if self.query.is_empty() {
-            "Search files by name (type '>' for commands)".to_owned()
+            "Search files, AI sessions, hosts (type '>' for commands)".to_owned()
         } else {
             self.query.clone()
         };
@@ -316,6 +358,22 @@ impl Render for OmniJumpView {
                     rgba_color(theme.text_muted)
                 };
 
+                let leading_icon: gpui::AnyElement = match item.kind {
+                    JumpItemKind::Session => {
+                        if let Some(&engine) = self.session_engines.get(&item.target_uri) {
+                            color_svg_icon(engine_icon_path(engine, is_dark), 16.0)
+                                .into_any_element()
+                        } else {
+                            codicon(icon::SPARK, 16.0, icon_color).into_any_element()
+                        }
+                    }
+                    JumpItemKind::File => {
+                        let (file_svg, file_col) = file_icon_spec(&item.title, is_dark);
+                        codicon(file_svg, 15.0, hsla_color(file_col)).into_any_element()
+                    }
+                    other => codicon(kind_icon(other), 16.0, icon_color).into_any_element(),
+                };
+
                 list = list.child(
                     div()
                         .id(SharedString::from(format!("omnijump-row-{idx}")))
@@ -348,13 +406,17 @@ impl Render for OmniJumpView {
                         )
                         .child(
                             div()
+                                .min_w_0()
+                                .flex_1()
                                 .flex()
                                 .items_center()
                                 .gap(px(8.0))
                                 .overflow_hidden()
-                                .child(codicon(kind_icon(item.kind), 16.0, icon_color))
+                                .child(leading_icon)
                                 .child(
                                     div()
+                                        .min_w_0()
+                                        .flex_1()
                                         .text_size(px(13.0))
                                         .text_color(title_color)
                                         .overflow_hidden()
@@ -363,6 +425,8 @@ impl Render for OmniJumpView {
                         )
                         .child(
                             div()
+                                .max_w(px(240.0))
+                                .flex_shrink_0()
                                 .text_size(px(11.0))
                                 .text_color(subtitle_color)
                                 .overflow_hidden()
@@ -435,6 +499,7 @@ impl Render for OmniJumpView {
                                     .child(
                                         div()
                                             .flex_1()
+                                            .min_w_0()
                                             .text_size(px(13.0))
                                             .text_color(if self.query.is_empty() {
                                                 rgba_color(theme.input_placeholder)

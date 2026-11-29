@@ -7,7 +7,7 @@
 //! NEVER kills detached PTYs.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use aexus_contract::{
@@ -21,9 +21,10 @@ use aexus_terminal::{
 };
 use gpui::prelude::*;
 use gpui::{
-    App, AsyncApp, Bounds, Context, FocusHandle, Focusable, FontWeight, Hsla, KeyDownEvent, Pixels,
-    Point, Rgba, SharedString, Size, TextRun, UnderlineStyle, Window, canvas, div, fill, point, px,
-    rgb, size,
+    App, AsyncApp, Bounds, ClipboardItem, Context, FocusHandle, Focusable, FontWeight, Hsla,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Rgba,
+    ScrollWheelEvent, SharedString, Size, TextRun, UnderlineStyle, Window, canvas, div, fill,
+    point, px, rgb, size,
 };
 
 use crate::assets::{codicon, icon};
@@ -32,9 +33,48 @@ use crate::theme::{hsla_color, mono_font, rgba_color, ui_font};
 
 const CELL_FONT_SIZE_PX: f32 = 12.5;
 const CELL_LINE_HEIGHT_PX: f32 = 17.5;
-const CELL_CHAR_WIDTH_PX: f32 = 7.5;
+const FALLBACK_CELL_CHAR_WIDTH_PX: f32 = 7.5;
 const POLL_INTERVAL_MS: u64 = 33;
 const TERMINAL_TABS_SIDEBAR_WIDTH_PX: f32 = 136.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CellSelection {
+    anchor: (usize, usize),
+    head: (usize, usize),
+}
+
+impl CellSelection {
+    fn is_non_empty(&self) -> bool {
+        self.anchor != self.head
+    }
+
+    fn normalized(&self) -> ((usize, usize), (usize, usize)) {
+        if self.anchor <= self.head {
+            (self.anchor, self.head)
+        } else {
+            (self.head, self.anchor)
+        }
+    }
+
+    fn contains(&self, row: usize, col: usize) -> bool {
+        if !self.is_non_empty() {
+            return false;
+        }
+        let ((sr, sc), (er, ec)) = self.normalized();
+        if row < sr || row > er {
+            return false;
+        }
+        if sr == er {
+            col >= sc && col <= ec
+        } else if row == sr {
+            col >= sc
+        } else if row == er {
+            col <= ec
+        } else {
+            true
+        }
+    }
+}
 
 /// GPUI 2D Terminal Grid view with authentic 35px VS Code header, on-demand grid
 /// popover, broadcast mode, 5-level smart routing, transactional host switch, and
@@ -45,6 +85,12 @@ pub struct TerminalGridView {
     focused_cell: usize,
     last_generations: HashMap<TerminalId, u64>,
     last_cell_dims: HashMap<TerminalId, (u16, u16)>,
+    scroll_accum_y: HashMap<usize, f32>,
+    sel_anchor: HashMap<usize, (usize, usize)>,
+    sel_head: HashMap<usize, (usize, usize)>,
+    dragging_selection_cell: Option<usize>,
+    cell_canvas_bounds: Arc<Mutex<HashMap<usize, Bounds<Pixels>>>>,
+    measured_cell_w: Arc<Mutex<f32>>,
     grid_menu_open: bool,
     auto_spawned: bool,
     status_notice: Option<String>,
@@ -98,6 +144,12 @@ impl TerminalGridView {
             focused_cell: 0,
             last_generations: HashMap::new(),
             last_cell_dims: HashMap::new(),
+            scroll_accum_y: HashMap::new(),
+            sel_anchor: HashMap::new(),
+            sel_head: HashMap::new(),
+            dragging_selection_cell: None,
+            cell_canvas_bounds: Arc::new(Mutex::new(HashMap::new())),
+            measured_cell_w: Arc::new(Mutex::new(FALLBACK_CELL_CHAR_WIDTH_PX)),
             grid_menu_open: false,
             auto_spawned: false,
             status_notice: None,
@@ -454,6 +506,114 @@ impl TerminalGridView {
         }
     }
 
+    fn cell_selection(&self, cell_index: usize) -> Option<CellSelection> {
+        let anchor = *self.sel_anchor.get(&cell_index)?;
+        let head = *self.sel_head.get(&cell_index)?;
+        let sel = CellSelection { anchor, head };
+        sel.is_non_empty().then_some(sel)
+    }
+
+    fn clear_cell_selection(&mut self, cell_index: usize) {
+        self.sel_anchor.remove(&cell_index);
+        self.sel_head.remove(&cell_index);
+    }
+
+    fn hit_test_cell_coord(&self, cell_index: usize, pos: Point<Pixels>) -> Option<(usize, usize)> {
+        let bounds = self
+            .cell_canvas_bounds
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&cell_index).copied())?;
+        let cell_w = self
+            .measured_cell_w
+            .lock()
+            .ok()
+            .map(|g| *g)
+            .unwrap_or(FALLBACK_CELL_CHAR_WIDTH_PX)
+            .max(2.0);
+        let rel_x: f32 = (pos.x - bounds.origin.x).into();
+        let rel_y: f32 = (pos.y - bounds.origin.y).into();
+        let col = (rel_x.max(0.0) / cell_w).floor() as usize;
+        let row = (rel_y.max(0.0) / CELL_LINE_HEIGHT_PX).floor() as usize;
+        Some((row, col))
+    }
+
+    fn handle_cell_scroll_wheel(
+        &mut self,
+        cell_index: usize,
+        term_id: &TerminalId,
+        ev: &ScrollWheelEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let dy: f32 = ev.delta.pixel_delta(px(CELL_LINE_HEIGHT_PX)).y.into();
+        let accum = self.scroll_accum_y.entry(cell_index).or_insert(0.0);
+        *accum += dy;
+        let delta_lines = (*accum / CELL_LINE_HEIGHT_PX).trunc() as i32;
+        if delta_lines != 0 {
+            *accum -= (delta_lines as f32) * CELL_LINE_HEIGHT_PX;
+            if let Ok(reg) = self.ctx.terminals.read() {
+                let _ = reg.scroll_display(term_id, delta_lines);
+            }
+            cx.notify();
+        }
+    }
+
+    fn handle_cell_mouse_down(
+        &mut self,
+        cell_index: usize,
+        ev: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focused_cell = cell_index;
+        self.grid_menu_open = false;
+        window.focus(&self.focus_handle);
+        if let Some(coord) = self.hit_test_cell_coord(cell_index, ev.position) {
+            self.sel_anchor.insert(cell_index, coord);
+            self.sel_head.insert(cell_index, coord);
+            self.dragging_selection_cell = Some(cell_index);
+        } else {
+            self.clear_cell_selection(cell_index);
+            self.dragging_selection_cell = None;
+        }
+        cx.notify();
+    }
+
+    fn handle_mouse_move(
+        &mut self,
+        ev: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(cell_index) = self.dragging_selection_cell else {
+            return;
+        };
+        if !ev.dragging() {
+            self.dragging_selection_cell = None;
+            return;
+        }
+        if let Some(coord) = self.hit_test_cell_coord(cell_index, ev.position)
+            && self.sel_head.get(&cell_index).copied() != Some(coord)
+        {
+            self.sel_head.insert(cell_index, coord);
+            cx.notify();
+        }
+    }
+
+    fn handle_mouse_up(
+        &mut self,
+        _ev: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(cell_index) = self.dragging_selection_cell.take()
+            && self.sel_anchor.get(&cell_index) == self.sel_head.get(&cell_index)
+        {
+            self.clear_cell_selection(cell_index);
+            cx.notify();
+        }
+    }
+
     fn handle_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let mods = ev.keystroke.modifiers;
         let key = ev.keystroke.key.as_str();
@@ -461,6 +621,29 @@ impl TerminalGridView {
         if key == "escape" && self.grid_menu_open {
             self.grid_menu_open = false;
             cx.notify();
+            return;
+        }
+
+        // Cmd+C: copy active terminal selection if present
+        if mods.platform && key == "c" {
+            if let Some(sel) = self.cell_selection(self.focused_cell)
+                && let Some(term_id) = self.focused_terminal_id()
+            {
+                let ((sr, sc), (er, ec)) = sel.normalized();
+                let extracted = self
+                    .ctx
+                    .terminals
+                    .read()
+                    .ok()
+                    .and_then(|reg| reg.extract_text_range(&term_id, sr, sc, er, ec));
+                if let Some(text) = extracted
+                    && !text.is_empty()
+                {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    self.clear_cell_selection(self.focused_cell);
+                    cx.notify();
+                }
+            }
             return;
         }
 
@@ -1141,12 +1324,21 @@ impl TerminalGridView {
                     rgba_color(t.border_subtle)
                 })
             })
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.focused_cell = cell_index;
-                this.grid_menu_open = false;
-                window.focus(&this.focus_handle);
-                cx.notify();
-            }));
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    this.handle_cell_mouse_down(cell_index, ev, window, cx);
+                }),
+            );
+
+        if let Some(ref tid) = assignment {
+            let tid_for_wheel = tid.clone();
+            cell = cell.on_scroll_wheel(cx.listener(
+                move |this, ev: &ScrollWheelEvent, _window, cx| {
+                    this.handle_cell_scroll_wheel(cell_index, &tid_for_wheel, ev, cx);
+                },
+            ));
+        }
 
         // Multi-pane mode only: slim 22px pane header (hidden completely in 1×1 mode!)
         if is_multi_pane {
@@ -1202,49 +1394,105 @@ impl TerminalGridView {
             let terminals_ref = self.ctx.terminals.clone();
             let last_dims = self.last_cell_dims.get(&term_id).copied();
             let term_id_for_resize = term_id.clone();
+            let term_id_for_bottom = term_id.clone();
             let (snap_cols, snap_rows) = (snap.cols, snap.rows);
+            let display_offset = snap.display_offset;
             let mut effective_palette = palette;
             effective_palette.background = t.bottom_panel_bg;
+            let selection = self.cell_selection(cell_index);
+            let is_dark = t.appearance.is_dark();
+            let bounds_map = self.cell_canvas_bounds.clone();
+            let measured_w_ref = self.measured_cell_w.clone();
 
-            cell = cell.child(
-                div()
-                    .flex_1()
-                    .w_full()
-                    .h_full()
-                    .px(px(12.0))
-                    .py(px(4.0))
-                    .child(
-                        canvas(
-                            move |bounds, _window, _cx| {
-                                let w_px: f32 = bounds.size.width.into();
-                                let h_px: f32 = bounds.size.height.into();
-                                let target_cols =
-                                    ((w_px / CELL_CHAR_WIDTH_PX).floor() as u16).max(20);
-                                let target_rows =
-                                    ((h_px / CELL_LINE_HEIGHT_PX).floor() as u16).max(4);
-                                if last_dims != Some((target_cols, target_rows))
-                                    && (snap_cols != target_cols || snap_rows != target_rows)
-                                    && let Ok(mut reg) = terminals_ref.write()
-                                {
-                                    let _ =
-                                        reg.resize(&term_id_for_resize, target_cols, target_rows);
+            let mut canvas_wrap = div()
+                .relative()
+                .flex_1()
+                .w_full()
+                .h_full()
+                .px(px(12.0))
+                .py(px(4.0))
+                .child(
+                    canvas(
+                        move |bounds, window, _cx| {
+                            let cell_w = measure_mono_cell_width(window);
+                            if let Ok(mut g) = measured_w_ref.lock() {
+                                *g = cell_w;
+                            }
+                            if let Ok(mut g) = bounds_map.lock() {
+                                g.insert(cell_index, bounds);
+                            }
+                            let w_px: f32 = bounds.size.width.into();
+                            let h_px: f32 = bounds.size.height.into();
+                            let target_cols = ((w_px / cell_w).floor() as u16).max(20);
+                            let target_rows =
+                                ((h_px / CELL_LINE_HEIGHT_PX).floor() as u16).max(4);
+                            if last_dims != Some((target_cols, target_rows))
+                                && (snap_cols != target_cols || snap_rows != target_rows)
+                                && let Ok(mut reg) = terminals_ref.write()
+                            {
+                                let _ = reg.resize(&term_id_for_resize, target_cols, target_rows);
+                            }
+                            cell_w
+                        },
+                        move |bounds, cell_w, window, cx| {
+                            paint_terminal_snapshot(
+                                bounds,
+                                cell_w,
+                                &snap,
+                                effective_palette,
+                                is_focused,
+                                selection,
+                                is_dark,
+                                window,
+                                cx,
+                            );
+                        },
+                    )
+                    .size_full(),
+                );
+
+            if display_offset > 0 {
+                canvas_wrap = canvas_wrap.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "term-scroll-bottom-{cell_index}"
+                        )))
+                        .absolute()
+                        .bottom(px(8.0))
+                        .right(px(14.0))
+                        .px(px(9.0))
+                        .py(px(3.0))
+                        .rounded(px(999.0))
+                        .cursor_pointer()
+                        .bg(rgba_color(t.surface_3))
+                        .border_1()
+                        .border_color(rgba_color(t.input_border))
+                        .shadow_sm()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .text_size(px(11.0))
+                        .text_color(rgba_color(t.text_primary))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _window, cx| {
+                                cx.stop_propagation();
+                                if let Ok(reg) = this.ctx.terminals.read() {
+                                    let _ = reg.scroll_to_bottom(&term_id_for_bottom);
                                 }
-                                bounds
-                            },
-                            move |bounds, _prepaint_bounds, window, cx| {
-                                paint_terminal_snapshot(
-                                    bounds,
-                                    &snap,
-                                    effective_palette,
-                                    is_focused,
-                                    window,
-                                    cx,
-                                );
-                            },
+                                cx.notify();
+                            }),
                         )
-                        .size_full(),
-                    ),
-            );
+                        .child(format!("Scrolled ↑ {display_offset} lines"))
+                        .child(codicon(
+                            icon::CHEVRON_DOWN,
+                            11.0,
+                            hsla_color(t.text_muted),
+                        )),
+                );
+            }
+
+            cell = cell.child(canvas_wrap);
         } else {
             cell = cell.child(
                 div()
@@ -1338,6 +1586,9 @@ impl Render for TerminalGridView {
             .relative()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
+            .on_mouse_move(cx.listener(Self::handle_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::handle_mouse_up))
             .size_full()
             .flex()
             .flex_col()
@@ -1440,16 +1691,46 @@ fn resolve_terminal_color(
     }
 }
 
+fn measure_mono_cell_width(window: &mut Window) -> f32 {
+    let run = TextRun {
+        len: 1,
+        font: mono_font(),
+        color: Hsla::white(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let w: f32 = window
+        .text_system()
+        .shape_line(SharedString::from("M"), px(CELL_FONT_SIZE_PX), &[run], None)
+        .width
+        .into();
+    if w.is_finite() && w > 2.0 {
+        w
+    } else {
+        FALLBACK_CELL_CHAR_WIDTH_PX
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn paint_terminal_snapshot(
     bounds: Bounds<Pixels>,
+    cell_w: f32,
     snap: &TerminalRenderSnapshot,
     palette: TerminalAnsiPalette,
     is_focused: bool,
+    selection: Option<CellSelection>,
+    is_dark: bool,
     window: &mut Window,
     cx: &mut App,
 ) {
     let font = mono_font();
     let default_bg: Rgba = rgba_color(palette.background);
+    let sel_bg: Hsla = if is_dark {
+        rgb(0x264F78).into()
+    } else {
+        rgb(0xADD6FF).into()
+    };
     window.paint_quad(fill(bounds, default_bg));
 
     let max_h: f32 = bounds.size.height.into();
@@ -1480,18 +1761,15 @@ fn paint_terminal_snapshot(
                 )
             };
 
-            if cell.inverse || cell.bg != TerminalColor::DefaultBg {
-                let cell_x = bounds.origin.x + px(col_idx as f32 * CELL_CHAR_WIDTH_PX);
-                let cell_w = if cell.wide {
-                    CELL_CHAR_WIDTH_PX * 2.0
-                } else {
-                    CELL_CHAR_WIDTH_PX
-                };
+            let is_selected = selection.is_some_and(|sel| sel.contains(row_idx, col_idx));
+            if is_selected || cell.inverse || cell.bg != TerminalColor::DefaultBg {
+                let cell_x = bounds.origin.x + px(col_idx as f32 * cell_w);
+                let quad_w = if cell.wide { cell_w * 2.0 } else { cell_w };
                 let cell_bounds = Bounds {
                     origin: Point::new(cell_x, y),
-                    size: Size::new(px(cell_w), px(CELL_LINE_HEIGHT_PX)),
+                    size: Size::new(px(quad_w), px(CELL_LINE_HEIGHT_PX)),
                 };
-                window.paint_quad(fill(cell_bounds, bg_color));
+                window.paint_quad(fill(cell_bounds, if is_selected { sel_bg } else { bg_color }));
             }
 
             let ch = if cell.ch == '\0' { ' ' } else { cell.ch };
@@ -1558,7 +1836,7 @@ fn paint_terminal_snapshot(
 
     // Paint cursor block highlight
     if snap.cursor_visible && snap.cursor_row < visible_rows {
-        let cx_px = bounds.origin.x + px(snap.cursor_col as f32 * CELL_CHAR_WIDTH_PX);
+        let cx_px = bounds.origin.x + px(snap.cursor_col as f32 * cell_w);
         let cy_px = bounds.origin.y + px(snap.cursor_row as f32 * CELL_LINE_HEIGHT_PX);
         let cursor_color = if is_focused {
             hsla_color(palette.cursor.with_alpha(0.75))
@@ -1567,8 +1845,28 @@ fn paint_terminal_snapshot(
         };
         let cursor_bounds = Bounds {
             origin: point(cx_px, cy_px),
-            size: size(px(CELL_CHAR_WIDTH_PX), px(CELL_LINE_HEIGHT_PX)),
+            size: size(px(cell_w), px(CELL_LINE_HEIGHT_PX)),
         };
         window.paint_quad(fill(cursor_bounds, cursor_color));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cell_selection_normalizes_reverse_drag_and_contains_bounds() {
+        let sel = CellSelection {
+            anchor: (3, 10),
+            head: (1, 5),
+        };
+        assert!(sel.is_non_empty());
+        assert_eq!(sel.normalized(), ((1, 5), (3, 10)));
+        assert!(!sel.contains(1, 4));
+        assert!(sel.contains(1, 5));
+        assert!(sel.contains(2, 0));
+        assert!(sel.contains(3, 10));
+        assert!(!sel.contains(3, 11));
     }
 }

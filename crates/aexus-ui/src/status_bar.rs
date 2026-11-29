@@ -1,7 +1,8 @@
 //! 22px Global VS Code Modern Status Bar spanning the full bottom width of the window.
 //!
 //! Left: Remote/Local host indicator + Git branch.
-//! Right: `Ln X, Col Y` (when a code document is active), `Spaces: 4`, encoding, EOL, language.
+//! Right: `Ln X, Col Y` (when a code document is active), `Spaces: 4`, encoding, EOL, language,
+//! or `AI Session` when a center AI session tab is active.
 
 use aexus_contract::CenterViewKind;
 use aexus_design::ColorRgba;
@@ -57,12 +58,14 @@ impl Render for StatusBarView {
             "Local".to_owned()
         };
 
-        let is_editor_active = self
+        let active_center_view = self
             .ctx
             .layout
             .read()
-            .map(|l| matches!(l.active_memory().active_center_view, CenterViewKind::Editor))
-            .unwrap_or(true);
+            .map(|l| l.active_memory().active_center_view.clone())
+            .unwrap_or(CenterViewKind::Editor);
+        let is_editor_active = matches!(active_center_view, CenterViewKind::Editor);
+        let is_session_active = matches!(active_center_view, CenterViewKind::Session { .. });
         let has_open_doc = is_editor_active && self.ctx.docs.active_document().is_some();
 
         let white = ColorRgba::from_rgb(0xFFFFFF);
@@ -74,6 +77,7 @@ impl Render for StatusBarView {
                 .cursor_pointer()
                 .h_full()
                 .px(px(10.0))
+                .flex_shrink_0()
                 .flex()
                 .items_center()
                 .gap(px(5.0))
@@ -94,6 +98,7 @@ impl Render for StatusBarView {
                 .cursor_pointer()
                 .h_full()
                 .px(px(8.0))
+                .flex_shrink_0()
                 .flex()
                 .items_center()
                 .gap(px(4.0))
@@ -126,6 +131,7 @@ impl Render for StatusBarView {
                     .cursor_pointer()
                     .h_full()
                     .px(px(6.0))
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .gap(px(4.0))
@@ -147,7 +153,7 @@ impl Render for StatusBarView {
             );
         }
 
-        // Right: Cursor position & buffer metadata (shown when a code doc is open)
+        // Right: Cursor position & buffer metadata (or AI Session badge)
         let mut right_zone = div()
             .h_full()
             .flex_shrink_0()
@@ -188,6 +194,13 @@ impl Render for StatusBarView {
                     theme.status_bar_fg,
                     theme.list_hover_bg,
                 ));
+        } else if is_session_active {
+            right_zone = right_zone.child(status_item(
+                "status-session-active",
+                "AI Session".to_owned(),
+                theme.status_bar_fg,
+                theme.list_hover_bg,
+            ));
         }
 
         div()
@@ -220,6 +233,7 @@ fn status_item(
         .id(id)
         .h_full()
         .px(px(6.0))
+        .flex_shrink_0()
         .flex()
         .items_center()
         .text_color(rgba_color(fg))
