@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use aexus_contract::{DiffScope, ResourceId};
@@ -75,6 +75,10 @@ pub fn collect_git_diff(
             continue;
         }
         let is_untracked = entry.index_status == '?' && entry.worktree_status == '?';
+        if is_untracked && entry.path.ends_with('/') {
+            continue;
+        }
+        let is_unmerged = is_unmerged_porcelain(entry.index_status, entry.worktree_status);
         let include = match scope {
             DiffScope::Staged => !is_untracked && entry.index_status != ' ',
             DiffScope::Working => is_untracked || entry.worktree_status != ' ',
@@ -92,11 +96,17 @@ pub fn collect_git_diff(
                 }
                 if entry.index_status != 'D' {
                     queue_spec(format!(":{}", entry.path));
+                    if is_unmerged {
+                        queue_spec(format!(":2:{}", entry.path));
+                    }
                 }
             }
             DiffScope::Working => {
                 if !is_untracked {
                     queue_spec(format!(":{}", entry.path));
+                    if is_unmerged {
+                        queue_spec(format!(":2:{}", entry.path));
+                    }
                     if has_head {
                         queue_spec(format!("HEAD:{old_ref_path}"));
                     }
@@ -145,11 +155,14 @@ pub fn collect_git_diff(
                 let new_bytes = if entry.index_status == 'D' {
                     Vec::new()
                 } else {
-                    blobs.remove(&format!(":{}", entry.path)).unwrap_or_default()
+                    blobs
+                        .remove(&format!(":{}", entry.path))
+                        .or_else(|| blobs.remove(&format!(":2:{}", entry.path)))
+                        .unwrap_or_default()
                 };
                 let kind = match entry.index_status {
-                    'A' => FileChangeKind::Added,
-                    'D' => FileChangeKind::Deleted,
+                    'A' if entry.worktree_status != 'A' => FileChangeKind::Added,
+                    'D' if entry.worktree_status != 'D' => FileChangeKind::Deleted,
                     'R' => FileChangeKind::Renamed,
                     _ => FileChangeKind::Modified,
                 };
@@ -158,7 +171,10 @@ pub fn collect_git_diff(
             DiffScope::Working => {
                 let old_bytes = if is_untracked {
                     Vec::new()
-                } else if let Some(bytes) = blobs.remove(&format!(":{}", entry.path)) {
+                } else if let Some(bytes) = blobs
+                    .remove(&format!(":{}", entry.path))
+                    .or_else(|| blobs.remove(&format!(":2:{}", entry.path)))
+                {
                     bytes
                 } else if has_head {
                     blobs
@@ -269,14 +285,14 @@ fn load_old_and_new_texts(
         .filter(|s| !s.is_empty())
     {
         rel.to_owned()
-    } else if let (Ok(canon_root), Ok(canon_file)) = (
-        fs::canonicalize(repo_root),
-        fs::canonicalize(&file_diff.resource.path),
-    ) && let Ok(rel) = canon_file.strip_prefix(&canon_root)
-    {
-        rel.to_string_lossy().replace('\\', "/")
     } else {
-        file_diff.resource.path.clone()
+        let canon_root = canonicalize_allowing_missing(repo_root);
+        let canon_file = canonicalize_allowing_missing(Path::new(&file_diff.resource.path));
+        if let Ok(rel) = canon_file.strip_prefix(&canon_root) {
+            rel.to_string_lossy().replace('\\', "/")
+        } else {
+            file_diff.resource.path.clone()
+        }
     };
 
     let toplevel_rel = if prefix.is_empty() {
@@ -354,6 +370,34 @@ fn load_old_and_new_texts(
 
 const MAX_DIFF_BLOB_BYTES: usize = 8 * 1024 * 1024;
 
+fn is_unmerged_porcelain(index_status: char, worktree_status: char) -> bool {
+    index_status == 'U'
+        || worktree_status == 'U'
+        || (index_status == 'A' && worktree_status == 'A')
+        || (index_status == 'D' && worktree_status == 'D')
+}
+
+fn canonicalize_allowing_missing(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    let mut missing = Vec::new();
+    let mut cur = path;
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            missing.push(name.to_os_string());
+        }
+        if let Ok(mut base) = fs::canonicalize(parent) {
+            for seg in missing.into_iter().rev() {
+                base.push(seg);
+            }
+            return base;
+        }
+        cur = parent;
+    }
+    path.to_path_buf()
+}
+
 fn git_repo_prefix(repo_root: &Path) -> String {
     Command::new("git")
         .env("LC_ALL", "C")
@@ -363,7 +407,9 @@ fn git_repo_prefix(repo_root: &Path) -> String {
         .ok()
         .filter(|o| o.status.success())
         .map(|o| {
-            let s = String::from_utf8_lossy(&o.stdout).trim().replace('\\', "/");
+            let s = String::from_utf8_lossy(&o.stdout)
+                .trim_end_matches(['\r', '\n'])
+                .replace('\\', "/");
             if s.is_empty() || s.ends_with('/') {
                 s
             } else {
@@ -462,6 +508,14 @@ fn git_cat_file_batch(
         return Ok(HashMap::new());
     }
 
+    let valid_specs: Vec<&String> = specs
+        .iter()
+        .filter(|s| !s.contains('\n') && !s.contains('\r'))
+        .collect();
+    if valid_specs.is_empty() {
+        return Ok(HashMap::new());
+    }
+
     let mut child = Command::new("git")
         .env("LC_ALL", "C")
         .args(["--no-optional-locks", "cat-file", "--batch"])
@@ -477,12 +531,13 @@ fn git_cat_file_batch(
 
     let mut stdin = child.stdin.take();
     let stdout = child.stdout.take();
-    let mut results: HashMap<String, Vec<u8>> = HashMap::with_capacity(specs.len());
+    let mut results: HashMap<String, Vec<u8>> = HashMap::with_capacity(valid_specs.len());
 
     std::thread::scope(|scope| {
+        let specs_for_writer = &valid_specs;
         let writer_handle = scope.spawn(move || {
             if let Some(mut sin) = stdin.take() {
-                for spec in specs {
+                for spec in specs_for_writer {
                     let _ = sin.write_all(spec.as_bytes());
                     let _ = sin.write_all(b"\n");
                 }
@@ -492,15 +547,16 @@ fn git_cat_file_batch(
 
         if let Some(sout) = stdout {
             let mut reader = BufReader::new(sout);
-            let mut header = String::new();
+            let mut header_bytes = Vec::new();
             let mut nl = [0u8; 1];
 
-            for spec in specs {
-                header.clear();
-                match reader.read_line(&mut header) {
+            for &spec in &valid_specs {
+                header_bytes.clear();
+                match reader.read_until(b'\n', &mut header_bytes) {
                     Ok(0) | Err(_) => break,
                     Ok(_) => {}
                 }
+                let header = String::from_utf8_lossy(&header_bytes);
                 let trimmed = header.trim_end_matches(['\r', '\n']);
                 if trimmed.ends_with(" missing") || trimmed.ends_with(" ambiguous") {
                     continue;
@@ -563,9 +619,24 @@ fn git_show_bytes(repo_root: &Path, spec: &str) -> Result<Option<Vec<u8>>, DiffE
 
 fn read_worktree_bytes(repo_root: &Path, rel_path: &str) -> Result<Vec<u8>, DiffError> {
     let full = repo_root.join(rel_path);
-    match fs::metadata(&full) {
-        Ok(meta) if meta.len() > MAX_DIFF_BLOB_BYTES as u64 => return Ok(vec![0u8]),
-        _ => {}
+    let meta = match fs::symlink_metadata(&full) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(source) => return Err(DiffError::ReadFile { path: full, source }),
+    };
+    let ft = meta.file_type();
+    if ft.is_symlink() {
+        return match fs::read_link(&full) {
+            Ok(target) => Ok(target.to_string_lossy().into_owned().into_bytes()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(source) => Err(DiffError::ReadFile { path: full, source }),
+        };
+    }
+    if ft.is_dir() || !ft.is_file() {
+        return Ok(Vec::new());
+    }
+    if meta.len() > MAX_DIFF_BLOB_BYTES as u64 {
+        return Ok(vec![0u8]);
     }
     match fs::read(&full) {
         Ok(bytes) => Ok(bytes),

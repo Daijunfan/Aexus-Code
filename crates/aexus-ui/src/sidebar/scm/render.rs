@@ -1,12 +1,14 @@
 //! IDE Source Control renderer:
-//! - Single crisp `35px` `SOURCE CONTROL` header
+//! - Single crisp `35px` `SOURCE CONTROL` header with official VS Code change count badge
 //! - Native commit `NativeTextInput` + primary `[Commit]` button
-//! - Virtualized `uniform_list` of Staged / Changes / Untracked items with conditional hover Stage/Unstage/Discard/Open-Diff.
+//! - Virtualized `uniform_list` of Staged / Changes / Untracked items with 100% WCAG high-contrast
+//!   selected rows (`#04395E` Dark / `#0060C0` Light) and conditional hover Stage/Unstage/Discard/Open-Diff.
 
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use aexus_design::ColorRgba;
 use aexus_design::geometry::{EXPLORER_ROW_HEIGHT, SIDEBAR_HEADER_HEIGHT};
 use gpui::prelude::*;
 use gpui::{
@@ -20,9 +22,10 @@ use crate::components::scrollbar::render_scrollbar_for_uniform_list;
 use crate::components::{SectionHeaderProps, render_section_header};
 use crate::sidebar::SidebarView;
 use crate::sidebar::helpers::{
-    SidebarConfirmModal, SidebarContextMenu, SidebarMenuTarget, git_badge_letter,
-    git_decoration_color, live_icon_button,
+    SidebarConfirmModal, SidebarContextMenu, SidebarMenuTarget, SidebarSelectedColors,
+    git_badge_letter, git_decoration_color, live_icon_button, render_vscode_badge,
 };
+use crate::state::FocusTarget;
 use crate::theme::{
     ICON_BADGE_PX, ICON_ROW_PX, ICON_TOOLBAR_PX, hsla_color, rgba_color, sp, ui_font,
     zoom_from_window,
@@ -36,6 +39,7 @@ impl SidebarView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.ctx.theme();
+        let is_dark = t.appearance.is_dark();
         let suppress_tips = self.suppress_tooltips();
         let zoom = zoom_from_window(window);
         let primary_repo = self.active_scm_repo();
@@ -84,12 +88,11 @@ impl SidebarView {
                             .child("SOURCE CONTROL"),
                     )
                     .when(total_changes > 0, |el| {
-                        el.child(
-                            div()
-                                .text_size(sp(11.0))
-                                .text_color(rgba_color(t.text_muted))
-                                .child(total_changes.to_string()),
-                        )
+                        el.child(render_vscode_badge(
+                            total_changes.to_string(),
+                            is_dark,
+                            false,
+                        ))
                     }),
             )
             .child(
@@ -118,7 +121,7 @@ impl SidebarView {
                         icon::REFRESH,
                         ICON_TOOLBAR_PX,
                         22.0,
-                        t.text_muted,
+                        t.text_primary,
                         "Refresh Source Control",
                         None,
                         &t,
@@ -131,7 +134,7 @@ impl SidebarView {
                         icon::ELLIPSIS,
                         ICON_TOOLBAR_PX,
                         22.0,
-                        t.text_muted,
+                        t.text_primary,
                         "More Actions...",
                         None,
                         &t,
@@ -183,7 +186,7 @@ impl SidebarView {
                                     div()
                                         .min_w_0()
                                         .overflow_hidden().whitespace_nowrap()
-                                        .text_size(sp(11.5))
+                                        .text_size(sp(12.0))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(rgba_color(t.text_primary))
                                         .child(branch_label),
@@ -203,10 +206,15 @@ impl SidebarView {
                     .h(sp(26.0))
                     .rounded(px(4.0))
                     .bg(rgba_color(t.button_bg))
-                    .when(!can_commit, |el| el.opacity(0.5))
+                    .when(!can_commit, |el| {
+                        el.opacity(0.5)
+                            .cursor_default()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    })
                     .when(can_commit, |el| {
                         el.cursor_pointer()
                             .hover(|s| s.bg(rgba_color(t.button_hover_bg)))
+                            .active(|s| s.bg(rgba_color(t.toolbar_active_bg)))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(|this, _, _, cx| this.submit_scm_commit(cx)))
                     })
@@ -317,11 +325,14 @@ impl SidebarView {
     fn render_scm_range(
         &mut self,
         range: Range<usize>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let t = self.ctx.theme();
         let is_dark = t.appearance.is_dark();
+        let focused = self.focus_handle.is_focused(window)
+            || (!window.is_window_active()
+                && self.ctx.focused_target() == FocusTarget::LeftSidebar);
         let suppress_tips = self.suppress_tooltips();
         let active_repo_id = self.active_scm_repo().map(|repo| repo.ws_id.clone());
         let mut out = Vec::with_capacity(range.len());
@@ -333,6 +344,8 @@ impl SidebarView {
             match item {
                 FlatScmItem::WorkspaceHeader { ws_id, ws_name, branch, total_changes } => {
                     let active = active_repo_id.as_ref() == Some(&ws_id);
+                    let sel_colors = SidebarSelectedColors::resolve(active, false, is_dark);
+                    let lbl_fg = sel_colors.map_or(t.text_strong, |c| c.primary_fg);
                     let lbl = if branch.is_empty() {
                         ws_name.to_uppercase()
                     } else {
@@ -346,7 +359,7 @@ impl SidebarView {
                             .id(SharedString::from(format!("scm-repo-{}", ws_id.as_str())))
                             .cursor_pointer()
                             .when(active, |el| el.bg(rgba_color(t.list_inactive_selection_bg)))
-                            .hover(|s| s.bg(rgba_color(t.list_hover_bg)))
+                            .when(!active, |el| el.hover(|s| s.bg(rgba_color(t.list_hover_bg))))
                             .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.ctx.select_workspace(&ws_id);
@@ -354,7 +367,7 @@ impl SidebarView {
                                 cx.notify();
                             }))
                             .pl(sp(10.0))
-                            .pr(sp(14.0))
+                            .pr(sp(10.0))
                             .border_t_1()
                             .border_color(rgba_color(t.border_subtle))
                             .flex()
@@ -368,10 +381,14 @@ impl SidebarView {
                                     .overflow_hidden().whitespace_nowrap()
                                     .text_size(sp(11.0))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgba_color(t.text_strong))
+                                    .text_color(rgba_color(lbl_fg))
                                     .child(lbl),
                             )
-                            .child(div().flex_shrink_0().text_size(sp(10.5)).text_color(rgba_color(t.text_muted)).child(total_changes.to_string()))
+                            .child(render_vscode_badge(
+                                total_changes.to_string(),
+                                is_dark,
+                                sel_colors.is_some_and(|c| c.on_deep_selection),
+                            ))
                             .into_any_element(),
                     );
                 }
@@ -398,7 +415,11 @@ impl SidebarView {
 
                     if is_hovered {
                         let rr = repo_root.clone();
-                        let mut acts = div().flex().items_center().gap(px(1.0));
+                        let mut acts = div()
+                            .flex()
+                            .items_center()
+                            .gap(px(1.0))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
                         match kind {
                             ScmGroupKind::Staged => {
                                 acts = acts.child(live_icon_button(
@@ -406,7 +427,7 @@ impl SidebarView {
                                     icon::MINUS,
                                     ICON_ROW_PX,
                                     20.0,
-                                    t.text_muted,
+                                    t.text_primary,
                                     "Unstage All Changes",
                                     None,
                                     &t,
@@ -423,7 +444,7 @@ impl SidebarView {
                                         icon::DISCARD,
                                         ICON_ROW_PX,
                                         20.0,
-                                        t.text_muted,
+                                        t.text_primary,
                                         "Discard All Changes...",
                                         None,
                                         &t,
@@ -436,7 +457,7 @@ impl SidebarView {
                                         icon::ADD,
                                         ICON_ROW_PX,
                                         20.0,
-                                        t.text_muted,
+                                        t.text_primary,
                                         "Stage All Changes",
                                         None,
                                         &t,
@@ -451,7 +472,7 @@ impl SidebarView {
                                     icon::ADD,
                                     ICON_ROW_PX,
                                     20.0,
-                                    t.text_muted,
+                                    t.text_primary,
                                     "Stage All Untracked",
                                     None,
                                     &t,
@@ -466,7 +487,7 @@ impl SidebarView {
 
                     out.push(
                         render_section_header(props, &t)
-                            .pr(sp(14.0))
+                            .pr(sp(10.0))
                             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                                 let next = hovered.then(|| gk_h.clone());
                                 if this.scm.hovered_key != next {
@@ -480,14 +501,36 @@ impl SidebarView {
                 FlatScmItem::FileRow { repo_root, rel_path, status, staged, untracked } => {
                     let row_key = format!("scmf:{}:{staged}:{rel_path}", repo_root.display());
                     let is_hovered = self.scm.hovered_key.as_deref() == Some(row_key.as_str());
+                    let is_selected = self.scm.selected_key.as_deref() == Some(row_key.as_str());
+                    let sel_colors = SidebarSelectedColors::resolve(is_selected, focused, is_dark);
+                    let on_deep_sel = sel_colors.is_some_and(|c| c.on_deep_selection);
+
                     let (parent, file_name) = match rel_path.rsplit_once('/') {
                         Some((p, f)) => (Some(p.to_owned()), f.to_owned()),
                         None => (None, rel_path.clone()),
                     };
-                    let (ic_path, ic_col) = file_icon_spec(&file_name, is_dark);
-                    let status_col = git_decoration_color(status, is_dark, &t);
+                    let (ic_path, base_ic_col) = file_icon_spec(&file_name, is_dark);
+                    let ic_col = if on_deep_sel {
+                        ColorRgba::from_rgb(0xFFFFFF)
+                    } else {
+                        base_ic_col
+                    };
+                    let status_col = if on_deep_sel {
+                        ColorRgba::from_rgb(0xFFFFFF)
+                    } else {
+                        git_decoration_color(status, is_dark, &t)
+                    };
+                    let dir_col = sel_colors.map_or(t.text_muted, |c| c.secondary_fg);
+                    let hover_btn_col = sel_colors.map_or(t.text_primary, |c| c.icon_fg);
                     let badge = git_badge_letter(status).unwrap_or("M");
                     let hover_bg = rgba_color(t.list_hover_bg);
+                    let sel_bg = is_selected.then(|| {
+                        rgba_color(if focused {
+                            t.list_active_selection_bg
+                        } else {
+                            t.list_inactive_selection_bg
+                        })
+                    });
 
                     let (rr_open, rp_open) = (repo_root.clone(), rel_path.clone());
                     let (rr_act, rp_act) = (repo_root.clone(), rel_path.clone());
@@ -496,6 +539,8 @@ impl SidebarView {
                     let rp_diff = rel_path.clone();
                     let rr_diff = repo_root.clone();
                     let rk_h = row_key.clone();
+                    let rk_sel_l = row_key.clone();
+                    let rk_sel_r = row_key;
 
                     let trailing: AnyElement = if is_hovered {
                         let mut hover_acts = div()
@@ -509,7 +554,7 @@ impl SidebarView {
                                 icon::GO_TO_FILE,
                                 ICON_BADGE_PX,
                                 18.0,
-                                t.text_muted,
+                                hover_btn_col,
                                 "Open File",
                                 None,
                                 &t,
@@ -527,7 +572,7 @@ impl SidebarView {
                                 icon::MINUS,
                                 ICON_BADGE_PX,
                                 18.0,
-                                t.text_muted,
+                                hover_btn_col,
                                 "Unstage Changes",
                                 None,
                                 &t,
@@ -544,7 +589,7 @@ impl SidebarView {
                                     icon::DISCARD,
                                     ICON_BADGE_PX,
                                     18.0,
-                                    t.text_muted,
+                                    hover_btn_col,
                                     if untracked { "Delete Untracked File..." } else { "Discard Changes..." },
                                     None,
                                     &t,
@@ -564,7 +609,7 @@ impl SidebarView {
                                     icon::ADD,
                                     ICON_BADGE_PX,
                                     18.0,
-                                    t.text_muted,
+                                    hover_btn_col,
                                     "Stage Changes",
                                     None,
                                     &t,
@@ -607,7 +652,7 @@ impl SidebarView {
                                     .min_w_0()
                                     .max_w(sp(152.0))
                                     .overflow_hidden().whitespace_nowrap()
-                                    .text_size(sp(12.5))
+                                    .text_size(sp(13.0))
                                     .text_color(rgba_color(status_col))
                                     .child(file_name),
                             )
@@ -617,7 +662,7 @@ impl SidebarView {
                                     .flex_1()
                                     .overflow_hidden().whitespace_nowrap()
                                     .text_size(sp(11.0))
-                                    .text_color(rgba_color(t.text_muted))
+                                    .text_color(rgba_color(dir_col))
                                     .child(dir),
                             );
                     } else {
@@ -626,7 +671,7 @@ impl SidebarView {
                                 .min_w_0()
                                 .flex_1()
                                 .overflow_hidden().whitespace_nowrap()
-                                .text_size(sp(12.5))
+                                .text_size(sp(13.0))
                                 .text_color(rgba_color(status_col))
                                 .child(file_name),
                         );
@@ -638,14 +683,16 @@ impl SidebarView {
                             .w_full()
                             .h(sp(EXPLORER_ROW_HEIGHT))
                             .pl(sp(16.0))
-                            .pr(sp(14.0))
+                            .pr(sp(10.0))
                             .flex()
                             .items_center()
                             .justify_between()
                             .gap(sp(6.0))
                             .font(ui_font())
                             .cursor_pointer()
-                            .hover(move |s| s.bg(hover_bg))
+                            .when_some(sel_bg, |el, bg| el.bg(bg))
+                            .when(is_selected && focused && !is_dark, |el| el.border_1().border_color(rgba_color(t.border_focus)))
+                            .when(!is_selected, |el| el.hover(move |s| s.bg(hover_bg)))
                             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                                 let next = hovered.then(|| rk_h.clone());
                                 if this.scm.hovered_key != next {
@@ -655,15 +702,21 @@ impl SidebarView {
                             }))
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
+                                cx.listener(move |this, _, window, cx| {
                                     cx.stop_propagation();
+                                    window.focus(&this.focus_handle);
+                                    this.ctx.set_focused_target(FocusTarget::LeftSidebar);
+                                    this.scm.selected_key = Some(rk_sel_l.clone());
                                     this.open_scm_diff(&rr_diff, rp_diff.clone(), staged, cx);
                                 }),
                             )
                             .on_mouse_down(
                                 MouseButton::Right,
-                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                                     cx.stop_propagation();
+                                    window.focus(&this.focus_handle);
+                                    this.ctx.set_focused_target(FocusTarget::LeftSidebar);
+                                    this.scm.selected_key = Some(rk_sel_r.clone());
                                     this.context_menu = Some(SidebarContextMenu {
                                         anchor_x: f32::from(ev.position.x),
                                         anchor_y: f32::from(ev.position.y),

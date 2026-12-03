@@ -10,6 +10,7 @@ use gpui::{
 };
 
 use crate::assets::{chrome_tooltip_live, codicon, icon};
+use crate::components::tree_row::ensure_wcag_contrast;
 use crate::theme::{ICON_ROW_PX, ThemePalette, hsla_color, rgba_color};
 
 use super::EditorView;
@@ -158,9 +159,19 @@ impl EditorView {
         let ctx_tip_base = Arc::clone(&self.ctx);
 
         let opt_active_bg = if is_dark {
-            rgba_color(ColorRgba::from_rgba_u32(0x2489_DB82))
+            rgba_color(ColorRgba::from_rgb(0x1E4E79))
         } else {
             rgba_color(ColorRgba::from_rgb(0xBED6ED))
+        };
+        let opt_active_hover_bg = if is_dark {
+            rgba_color(ColorRgba::from_rgb(0x255E91))
+        } else {
+            rgba_color(ColorRgba::from_rgb(0xA8C8E8))
+        };
+        let opt_active_press_bg = if is_dark {
+            rgba_color(ColorRgba::from_rgb(0x2C6CA6))
+        } else {
+            rgba_color(ColorRgba::from_rgb(0x92B8E0))
         };
         let opt_active_border = palette.border_focus();
         let opt_active_fg = if is_dark {
@@ -168,6 +179,8 @@ impl EditorView {
         } else {
             hsla_color(ColorRgba::from_rgb(0x000000))
         };
+        let overlay_muted_rgb = ensure_wcag_contrast(theme.text_muted, theme.menu_bg, 4.55);
+        let overlay_err_rgb = ensure_wcag_contrast(theme.status_error, theme.menu_bg, 4.65);
 
         let match_count = self.find_matches.len();
         let counter_label = if self.find_regex_error.is_some() {
@@ -183,9 +196,9 @@ impl EditorView {
         let counter_color = if self.find_regex_error.is_some()
             || (!self.find_query.is_empty() && match_count == 0)
         {
-            palette.status_error()
+            rgba_color(overlay_err_rgb)
         } else {
-            palette.text_muted()
+            rgba_color(overlay_muted_rgb)
         };
 
         let toggle_chip = |id: &'static str,
@@ -209,9 +222,12 @@ impl EditorView {
                     el.bg(opt_active_bg)
                         .border_1()
                         .border_color(opt_active_border)
+                        .hover(|s| s.bg(opt_active_hover_bg))
+                        .active(|s| s.bg(opt_active_press_bg))
                 })
                 .when(!active, |el| {
                     el.hover(|s| s.bg(rgba_color(theme.toolbar_hover_bg)))
+                        .active(|s| s.bg(rgba_color(theme.toolbar_active_bg)))
                 })
                 .when(!suppress_tips, |el| {
                     el.tooltip(chrome_tooltip_live(
@@ -227,7 +243,7 @@ impl EditorView {
                     if active {
                         opt_active_fg
                     } else {
-                        hsla_color(theme.text_muted)
+                        hsla_color(overlay_muted_rgb)
                     },
                 ))
         };
@@ -552,6 +568,7 @@ impl EditorView {
                     .flex_shrink_0()
                     .rounded(px(Radii::XS))
                     .hover(|s| s.bg(rgba_color(theme.toolbar_hover_bg)))
+                    .active(|s| s.bg(rgba_color(theme.toolbar_active_bg)))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -582,7 +599,7 @@ impl EditorView {
                             icon::CHEVRON_RIGHT
                         },
                         12.0,
-                        hsla_color(theme.text_muted),
+                        hsla_color(overlay_muted_rgb),
                     )),
             )
             .child(rows_col)
@@ -642,7 +659,11 @@ impl EditorView {
                     .child(
                         div()
                             .text_size(px(11.0 * zoom))
-                            .text_color(palette.text_muted())
+                            .text_color(rgba_color(ensure_wcag_contrast(
+                                palette.tokens.text_muted,
+                                palette.tokens.menu_bg,
+                                4.55,
+                            )))
                             .child(SharedString::from(hint)),
                     ),
             )

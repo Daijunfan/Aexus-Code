@@ -17,6 +17,7 @@ use gpui::{
 use super::MultibufferView;
 use crate::actions::{NextDiffHunk, PrevDiffHunk};
 use crate::components::render_scrollbar_for_uniform_list;
+use crate::components::tree_row::{composite_rgba_over, ensure_wcag_contrast};
 use crate::theme::{mono_font, rgba_color, sp, ui_font, zoom_from_window};
 
 const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
@@ -243,13 +244,18 @@ impl MultibufferView {
             .bg(rgba_color(theme.editor_bg));
 
         let Some(request) = self.pair_comparison.request.as_ref() else {
-            return root.child(div().p(sp(16.0)).text_color(rgba_color(theme.text_muted))
+            let empty_fg = ensure_wcag_contrast(theme.text_muted, theme.editor_bg, 4.55);
+            return root.child(div().p(sp(16.0)).text_color(rgba_color(empty_fg))
                 .child("No file comparison selected. Open a comparison from the Agent extension."))
                 .into_any_element();
         };
         let title = request.title.as_deref().filter(|s| !s.trim().is_empty())
             .unwrap_or("Compare two files");
         let ready = matches!(self.pair_comparison.result.as_ref(), Some(Ok(result)) if !result.rows.is_empty());
+        let hdr_del_fg = ensure_wcag_contrast(theme.diff.deleted_fg, theme.sidebar_bg, 4.65);
+        let hdr_add_fg = ensure_wcag_contrast(theme.diff.added_fg, theme.sidebar_bg, 4.65);
+        let hdr_muted = ensure_wcag_contrast(theme.text_muted, theme.sidebar_bg, 4.55);
+        let hdr_err = ensure_wcag_contrast(theme.status_error, theme.sidebar_bg, 4.65);
         let mut header = div()
             .flex().flex_col().flex_shrink_0()
             .gap(sp(4.0)).px(sp(12.0)).py(sp(8.0))
@@ -257,9 +263,9 @@ impl MultibufferView {
             .border_b_1().border_color(rgba_color(theme.border_subtle))
             .child(div().text_size(sp(15.0)).text_color(rgba_color(theme.text_primary))
                 .child(SharedString::from(title.to_owned())))
-            .child(div().text_size(sp(11.0)).text_color(rgba_color(theme.diff.deleted_fg))
+            .child(div().text_size(sp(11.0)).text_color(rgba_color(hdr_del_fg))
                 .child(SharedString::from(format!("LEFT  −  {}", request.left))))
-            .child(div().text_size(sp(11.0)).text_color(rgba_color(theme.diff.added_fg))
+            .child(div().text_size(sp(11.0)).text_color(rgba_color(hdr_add_fg))
                 .child(SharedString::from(format!("RIGHT  +  {}", request.right))));
         let info = match self.pair_comparison.result.as_ref() {
             None => "Reading both files…".to_owned(),
@@ -273,8 +279,8 @@ impl MultibufferView {
         let mut tools = div().flex().flex_wrap().items_center().justify_between().gap(sp(8.0))
             .text_size(sp(11.0))
             .text_color(rgba_color(if matches!(self.pair_comparison.result.as_ref(), Some(Err(_))) {
-                theme.status_error
-            } else { theme.text_muted }))
+                hdr_err
+            } else { hdr_muted }))
             .child(div().flex_1().min_w_0().child(SharedString::from(info)));
         if ready {
             let nav = div().flex().flex_wrap().items_center().max_w_full().gap(sp(4.0))
@@ -324,25 +330,31 @@ impl MultibufferView {
             return Vec::new();
         };
         let theme = self.ctx.theme();
+        let eff_hunk_bg = composite_rgba_over(theme.diff.hunk_header_bg, theme.editor_bg);
+        let hunk_fg = ensure_wcag_contrast(theme.diff.hunk_header_fg, eff_hunk_bg, 4.65);
+        let eff_add_bg = composite_rgba_over(theme.diff.added_bg, theme.editor_bg);
+        let eff_del_bg = composite_rgba_over(theme.diff.deleted_bg, theme.editor_bg);
         range.filter_map(|index| {
             let row = result.rows.get(index)?;
             let base = div().w_full().h(sp(ROW_HEIGHT)).flex().items_center()
                 .font(mono_font()).text_size(sp(12.0)).whitespace_nowrap();
             Some(match row {
                 PairRow::Hunk(header) => base
-                    .bg(rgba_color(theme.diff.hunk_header_bg))
-                    .text_color(rgba_color(theme.diff.hunk_header_fg))
+                    .bg(rgba_color(eff_hunk_bg))
+                    .text_color(rgba_color(hunk_fg))
                     .px(sp(12.0)).child(SharedString::from(header.clone()))
                     .into_any_element(),
                 PairRow::Line(line) => {
-                    let (bg, fg, marker) = match line.kind {
-                        DiffLineKind::Added => (theme.diff.added_bg, theme.diff.added_fg, "+"),
-                        DiffLineKind::Removed => (theme.diff.deleted_bg, theme.diff.deleted_fg, "−"),
+                    let (bg, raw_fg, marker) = match line.kind {
+                        DiffLineKind::Added => (eff_add_bg, theme.diff.added_fg, "+"),
+                        DiffLineKind::Removed => (eff_del_bg, theme.diff.deleted_fg, "−"),
                         DiffLineKind::Context => (theme.editor_bg, theme.text_primary, " "),
                     };
+                    let fg = ensure_wcag_contrast(raw_fg, bg, 4.55);
+                    let num_fg = ensure_wcag_contrast(theme.line_number_fg, bg, 4.55);
                     let number = |value: Option<usize>| {
                         div().w(sp(56.0)).flex_shrink_0().px(sp(6.0))
-                            .text_color(rgba_color(theme.text_muted))
+                            .text_color(rgba_color(num_fg))
                             .child(SharedString::from(value.map(|n| n.to_string()).unwrap_or_default()))
                     };
                     base.bg(rgba_color(bg)).text_color(rgba_color(fg))

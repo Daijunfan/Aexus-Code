@@ -21,6 +21,7 @@ use gpui::{
 };
 
 use super::EditorView;
+use crate::components::tree_row::snap_px_f32;
 
 /// Per-line Git diff gutter indicator (0-based line index).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,6 +131,7 @@ pub(super) fn compute_git_gutter_marks_from_baseline(
 
 /// Paints a native VS Code Git gutter indicator: `3px` green added bar, `3px` blue modified bar,
 /// or a crisp right-pointing red deletion triangle at the top/bottom edge of the line.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn paint_git_gutter_mark(
     window: &mut Window,
     mark: GitGutterMark,
@@ -137,9 +139,10 @@ pub(super) fn paint_git_gutter_mark(
     y: Pixels,
     line_h: Pixels,
     zoom: f32,
+    scale: f32,
     is_dark: bool,
 ) {
-    let bar_w = px((3.0 * zoom).max(2.0));
+    let bar_w = px(snap_px_f32((3.0 * zoom).max(2.0), scale).max(2.0));
     let git_added: Rgba = rgba(0x2EA043FF);
     let git_modified: Rgba = if is_dark {
         rgba(0x0078D4FF)

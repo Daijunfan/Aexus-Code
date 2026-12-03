@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use aexus_contract::{HostId, HostSource, HostSpec, ResourceId};
+use aexus_contract::{HostId, HostSource, HostSpec, OsKind, ResourceId};
 
 use crate::error::{RemoteError, RemoteResult};
 use crate::ssh_config::load_ssh_config_hosts;
@@ -74,8 +74,112 @@ impl HostCatalog {
         None
     }
 
-    /// Replaces the SSH config-sourced host list (e.g. after reloading `~/.ssh/config`).
-    pub fn replace_ssh_config_hosts(&mut self, hosts: Vec<HostSpec>) {
+    /// Returns `true` if two `HostSpec` values refer to the same SSH connection endpoint
+    /// (`id`, `alias`, `hostname`, `port`, `user`, `identity_file`, and `proxy_jump`).
+    pub fn connection_identity_matches(a: &HostSpec, b: &HostSpec) -> bool {
+        a.id == b.id
+            && a.alias.eq_ignore_ascii_case(&b.alias)
+            && a.hostname.trim() == b.hostname.trim()
+            && a.port == b.port
+            && a.user.as_deref().map(str::trim) == b.user.as_deref().map(str::trim)
+            && a.identity_file.as_deref().map(str::trim)
+                == b.identity_file.as_deref().map(str::trim)
+            && a.proxy_jump.as_deref().map(str::trim) == b.proxy_jump.as_deref().map(str::trim)
+    }
+
+    /// Alias for [`Self::connection_identity_matches`].
+    pub fn same_connection_identity(a: &HostSpec, b: &HostSpec) -> bool {
+        Self::connection_identity_matches(a, b)
+    }
+
+    /// Updates `os` in-place on the currently active catalog entry matching `snapshot` ONLY if:
+    /// 1. The host still exists as the active unshadowed entry in the catalog (never resurrects a deleted host),
+    /// 2. Its active connection identity still matches `snapshot` (never applies stale probe results
+    ///    after an endpoint edit), and
+    /// 3. Its current `os` is still `OsKind::Unknown` (never overwrites user-selected OS or other fields,
+    ///    and never promotes `HostSource::SshConfig` entries into `user_hosts`).
+    pub fn update_detected_os_if_matching(
+        &mut self,
+        snapshot: &HostSpec,
+        detected: OsKind,
+    ) -> bool {
+        if detected == OsKind::Unknown {
+            return false;
+        }
+
+        if let Some(entry) = self
+            .user_hosts
+            .iter_mut()
+            .filter(|h| h.source == HostSource::User)
+            .find(|h| h.id == snapshot.id)
+        {
+            if Self::connection_identity_matches(entry, snapshot) && entry.os == OsKind::Unknown {
+                entry.os = detected;
+                return true;
+            }
+            return false;
+        }
+        if !snapshot.alias.trim().is_empty()
+            && self
+                .user_hosts
+                .iter()
+                .filter(|h| h.source == HostSource::User)
+                .any(|h| h.alias.eq_ignore_ascii_case(&snapshot.alias))
+        {
+            return false;
+        }
+
+        if let Some(entry) = self
+            .user_hosts
+            .iter_mut()
+            .filter(|h| h.source != HostSource::User)
+            .find(|h| h.id == snapshot.id)
+        {
+            if Self::connection_identity_matches(entry, snapshot) && entry.os == OsKind::Unknown {
+                entry.os = detected;
+                return true;
+            }
+            return false;
+        }
+        if !snapshot.alias.trim().is_empty()
+            && self
+                .user_hosts
+                .iter()
+                .filter(|h| h.source != HostSource::User)
+                .any(|h| h.alias.eq_ignore_ascii_case(&snapshot.alias))
+        {
+            return false;
+        }
+
+        if let Some(entry) = self
+            .ssh_config_hosts
+            .iter_mut()
+            .find(|h| h.id == snapshot.id)
+            && Self::connection_identity_matches(entry, snapshot)
+            && entry.os == OsKind::Unknown
+        {
+            entry.os = detected;
+            return true;
+        }
+
+        false
+    }
+
+    /// Replaces the SSH config-sourced host list (e.g. after reloading `~/.ssh/config`),
+    /// preserving any runtime-probed `OsKind` when the host's connection identity is unchanged.
+    pub fn replace_ssh_config_hosts(&mut self, mut hosts: Vec<HostSpec>) {
+        for next in &mut hosts {
+            if next.os == OsKind::Unknown
+                && let Some(prev) = self
+                    .ssh_config_hosts
+                    .iter()
+                    .find(|p| p.alias.eq_ignore_ascii_case(&next.alias))
+                && prev.os != OsKind::Unknown
+                && Self::connection_identity_matches(prev, next)
+            {
+                next.os = prev.os;
+            }
+        }
         self.ssh_config_hosts = hosts;
     }
 
@@ -83,7 +187,7 @@ impl HostCatalog {
     pub fn reload_ssh_config(&mut self, path: Option<&Path>) -> RemoteResult<usize> {
         let hosts = load_ssh_config_hosts(path)?;
         let count = hosts.len();
-        self.ssh_config_hosts = hosts;
+        self.replace_ssh_config_hosts(hosts);
         Ok(count)
     }
 

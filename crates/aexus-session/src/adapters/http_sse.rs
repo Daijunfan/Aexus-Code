@@ -127,7 +127,7 @@ pub fn parse_http_sse_event(engine: EngineKind, json_str: &str) -> Vec<AdapterEv
                 }
                 if let Some(err) = info.get("error").filter(|e| !e.is_null()) {
                     events.push(AdapterEvent::Session(SessionEventKind::Error {
-                        message: err.to_string(),
+                        message: extract_http_sse_error_message(err),
                     }));
                 }
             }
@@ -141,7 +141,7 @@ pub fn parse_http_sse_event(engine: EngineKind, json_str: &str) -> Vec<AdapterEv
         "session.error" => {
             let msg = props
                 .get("error")
-                .map(Value::to_string)
+                .map(extract_http_sse_error_message)
                 .unwrap_or_else(|| "session error".to_owned());
             events.push(AdapterEvent::Session(SessionEventKind::Error {
                 message: msg,
@@ -151,6 +151,30 @@ pub fn parse_http_sse_event(engine: EngineKind, json_str: &str) -> Vec<AdapterEv
     }
 
     events
+}
+
+fn extract_http_sse_error_message(err: &Value) -> String {
+    if let Some(s) = err.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        return s.to_owned();
+    }
+    if let Some(msg) = err
+        .pointer("/data/message")
+        .or_else(|| err.get("message"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(name) = err
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|n| !n.is_empty() && !msg.contains(n))
+        {
+            return format!("{name}: {msg}");
+        }
+        return msg.to_owned();
+    }
+    err.to_string()
 }
 
 pub(crate) async fn start_http_sse_turn(
@@ -191,6 +215,10 @@ pub(crate) async fn start_http_sse_turn(
         &env_vars,
         Some(&path_env),
     );
+    if req.host.is_local() {
+        cmd.env_remove("CLAUDECODE")
+            .env_remove("CLAUDE_CODE_ENTRYPOINT");
+    }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -503,15 +531,32 @@ pub(crate) async fn start_http_sse_turn(
             return;
         }
 
+        let mut cmd_open = true;
         let mut accumulated_text = String::new();
         let mut emitted_done = false;
         let mut interrupted = false;
         let mut killed = false;
         let mut seen_tool_calls = std::collections::HashSet::new();
+        let mut liveness_tick = tokio::time::interval(Duration::from_millis(500));
+        liveness_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        liveness_tick.tick().await;
+        let mut child_exited_once = false;
 
         loop {
             tokio::select! {
-                maybe_cmd = cmd_rx.recv() => {
+                _ = liveness_tick.tick() => {
+                    let serve_dead = matches!(pg.child.try_wait(), Ok(Some(_)));
+                    let tunnel_dead = tunnel_pg
+                        .as_mut()
+                        .is_some_and(|t| matches!(t.child.try_wait(), Ok(Some(_))));
+                    if serve_dead || tunnel_dead {
+                        if child_exited_once {
+                            break;
+                        }
+                        child_exited_once = true;
+                    }
+                }
+                maybe_cmd = cmd_rx.recv(), if cmd_open => {
                     match maybe_cmd {
                         Some(TurnCommand::Interrupt) => {
                             interrupted = true;
@@ -530,6 +575,9 @@ pub(crate) async fn start_http_sse_turn(
                         Some(TurnCommand::Kill) => {
                             killed = true;
                             break;
+                        }
+                        None => {
+                            cmd_open = false;
                         }
                         _ => {}
                     }
@@ -783,5 +831,13 @@ mod tests {
         ).unwrap();
         assert!(!sse_event_matches_session(&other_sess, "ses_mine"));
         assert!(sse_event_matches_session(&other_sess, "ses_other"));
+
+        let structured_err = r#"{"type":"session.error","properties":{"error":{"name":"ProviderAuthError","data":{"message":"Invalid API key"}}}}"#;
+        let err_evs = parse_http_sse_event(EngineKind::Opencode, structured_err);
+        assert!(matches!(
+            &err_evs[0],
+            AdapterEvent::Session(SessionEventKind::Error { message })
+                if message == "ProviderAuthError: Invalid API key"
+        ));
     }
 }

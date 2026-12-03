@@ -50,6 +50,7 @@ impl WorkbenchContext {
             .store
             .set_pref_async(ADE_CURATED_SESSIONS_PREF_KEY, &persisted_map);
         self.notify_ui(UiRefreshEvent::SessionChanged);
+        self.notify_ui(UiRefreshEvent::ActiveSessionsChanged);
         self.notify_ui(UiRefreshEvent::WorkspaceChanged);
         true
     }
@@ -96,6 +97,7 @@ impl WorkbenchContext {
             .store
             .set_pref_async(ADE_CURATED_SESSIONS_PREF_KEY, &persisted_map);
         self.notify_ui(UiRefreshEvent::SessionChanged);
+        self.notify_ui(UiRefreshEvent::ActiveSessionsChanged);
         self.notify_ui(UiRefreshEvent::WorkspaceChanged);
         newly_added.len()
     }
@@ -135,6 +137,7 @@ impl WorkbenchContext {
             .store
             .set_pref_async(ADE_CURATED_SESSIONS_PREF_KEY, &persisted_map);
         self.notify_ui(UiRefreshEvent::SessionChanged);
+        self.notify_ui(UiRefreshEvent::ActiveSessionsChanged);
         self.notify_ui(UiRefreshEvent::WorkspaceChanged);
         removed
     }
@@ -212,6 +215,7 @@ impl WorkbenchContext {
             .store
             .set_pref_async(ADE_CURATED_SESSIONS_PREF_KEY, &persisted_map);
         self.notify_ui(UiRefreshEvent::SessionChanged);
+        self.notify_ui(UiRefreshEvent::ActiveSessionsChanged);
         true
     }
 
@@ -294,6 +298,7 @@ impl WorkbenchContext {
             .store
             .set_pref_async(ADE_CURATED_SESSIONS_PREF_KEY, &persisted_map);
         self.notify_ui(UiRefreshEvent::SessionChanged);
+        self.notify_ui(UiRefreshEvent::ActiveSessionsChanged);
         self.notify_ui(UiRefreshEvent::WorkspaceChanged);
         true
     }

@@ -7,7 +7,11 @@ impl AexusRuntime {
     pub(super) async fn exec_surface(&self, cmd: IpcCommand) -> Result<Value, String> {
         match cmd {
             IpcCommand::SurfaceList => {
-                let list = self.surfaces.lock().unwrap().list();
+                let list = self
+                    .surfaces
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .list();
                 to_json(&list)
             }
 
@@ -15,11 +19,11 @@ impl AexusRuntime {
                 let snapshot = self
                     .surfaces
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .mount(&surface_id)
                     .map_err(|e| e.to_string())?;
                 {
-                    let mut layout = self.layout.write().unwrap();
+                    let mut layout = self.layout.write().unwrap_or_else(|e| e.into_inner());
                     layout.active_memory_mut().active_center_view = CenterViewKind::Surface {
                         surface_id: surface_id.clone(),
                     };
@@ -34,11 +38,11 @@ impl AexusRuntime {
             IpcCommand::SurfaceUnmount { surface_id } => {
                 self.surfaces
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .unmount(&surface_id)
                     .map_err(|e| e.to_string())?;
                 let reverted_center = {
-                    let mut layout = self.layout.write().unwrap();
+                    let mut layout = self.layout.write().unwrap_or_else(|e| e.into_inner());
                     let matches_active = matches!(
                         layout.active_memory().active_center_view,
                         CenterViewKind::Surface { surface_id: ref active_id } if active_id == &surface_id
@@ -68,7 +72,7 @@ impl AexusRuntime {
                 let result = self
                     .surfaces
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .dispatch_action(&surface_id, &action_id, payload)
                     .map_err(|e| e.to_string())?;
                 self.emit(RuntimeUiEvent::SurfaceChanged);
@@ -79,7 +83,7 @@ impl AexusRuntime {
                 let snapshot = self
                     .surfaces
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .snapshot(&surface_id)
                     .ok_or_else(|| format!("surface not found: {surface_id}"))?;
                 to_json(&snapshot)

@@ -170,6 +170,19 @@ impl TerminalGridView {
                 {
                     view.link_resolver.clear_cache();
                 }
+                if events.iter().any(|ev| {
+                    matches!(
+                        ev,
+                        UiRefreshEvent::ThemeChanged | UiRefreshEvent::ZoomChanged(_)
+                    )
+                }) {
+                    let latest_theme = view.ctx.theme();
+                    for slot in view.canvases.values() {
+                        slot.entity.update(cx, |canvas, c_cx| {
+                            canvas.set_theme(latest_theme, c_cx);
+                        });
+                    }
+                }
                 cx.notify();
             },
         );
@@ -333,6 +346,15 @@ impl TerminalGridView {
             .and_then(|g| g.map(|b| f32::from(b.size.width)))
             .filter(|&w| w > 40.0)
             .unwrap_or_else(|| self.ctx.window_size().0)
+    }
+
+    pub(super) fn root_height_px(&self) -> f32 {
+        self.root_bounds
+            .lock()
+            .ok()
+            .and_then(|g| g.map(|b| f32::from(b.size.height)))
+            .filter(|&h| h > 36.0)
+            .unwrap_or_else(|| (self.ctx.window_size().1 * 0.35).max(160.0))
     }
 
     fn is_terminal_surface_visible(&self) -> bool {
@@ -652,12 +674,16 @@ impl Render for TerminalGridView {
                     move |bounds, window, cx| {
                         root_bounds_reg.record_bounds("bottom-panel-root", bounds);
                         let new_w = f32::from(bounds.size.width);
-                        let prev_w = root_bounds_slot.lock().ok().and_then(|mut slot| {
-                            let prev = slot.map(|b| f32::from(b.size.width));
+                        let new_h = f32::from(bounds.size.height);
+                        let size_changed = root_bounds_slot.lock().ok().is_some_and(|mut slot| {
+                            let changed = slot.is_none_or(|prev| {
+                                (f32::from(prev.size.width) - new_w).abs() > 1.0
+                                    || (f32::from(prev.size.height) - new_h).abs() > 1.0
+                            });
                             *slot = Some(bounds);
-                            prev
+                            changed
                         });
-                        if prev_w.is_none_or(|p| (p - new_w).abs() > 2.0) {
+                        if size_changed {
                             let weak = root_weak.clone();
                             window.defer(cx, move |_w, cx| {
                                 let _ = weak.update(cx, |_, cx| cx.notify());

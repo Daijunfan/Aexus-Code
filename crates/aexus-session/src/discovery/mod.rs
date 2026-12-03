@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use aexus_contract::{EngineKind, EngineProbeStatus, ModelDescriptor};
 use chrono::Utc;
 use tokio::process::Command;
-use tokio::sync::{Mutex, watch};
+use tokio::sync::watch;
 
 pub use models::{
     clamp_effort_for_model, default_models_for_engine, infer_context_window, merge_models,
@@ -38,6 +38,7 @@ pub const DEFAULT_PROBE_TTL: Duration = Duration::from_secs(30);
 /// Maximum time allowed for a non-interactive CLI probe command (`--version`, `models`).
 pub const PROBE_CMD_TIMEOUT: Duration = Duration::from_secs(5);
 
+const MAX_PROBE_OUTPUT_BYTES: u64 = 4 * 1024 * 1024;
 const AUGMENTED_DIRS_TTL: Duration = Duration::from_secs(15);
 
 struct CachedSearchDirs {
@@ -99,6 +100,8 @@ fn compute_augmented_search_dirs(path_var: Option<&std::ffi::OsStr>) -> Vec<Path
     {
         if let Some(home) = dirs::home_dir() {
             push_unique(home.join(".opencode/bin"));
+            push_unique(home.join(".kilo/bin"));
+            push_unique(home.join(".dsh/bin"));
             push_unique(home.join(".npm-global/bin"));
             push_unique(home.join(".local/node-current/bin"));
             push_unique(home.join(".fnm/aliases/default/bin"));
@@ -161,6 +164,8 @@ fn compute_augmented_search_dirs(path_var: Option<&std::ffi::OsStr>) -> Vec<Path
         }
         if let Some(home) = dirs::home_dir() {
             push_unique(home.join(".opencode").join("bin"));
+            push_unique(home.join(".kilo").join("bin"));
+            push_unique(home.join(".dsh").join("bin"));
             push_unique(home.join(".cargo").join("bin"));
             push_unique(home.join(".local").join("bin"));
             push_unique(home.join(".gemini").join("bin"));
@@ -260,7 +265,89 @@ impl EngineProber for DefaultCliProber {
     }
 }
 
+pub(crate) fn canonicalize_with_missing_tail(raw_path: &str) -> Option<String> {
+    let trimmed = raw_path.trim().trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(canon) = local::canonicalize_cached(trimmed) {
+        return Some(normalize_symlink_alias_path(&canon.to_string_lossy()));
+    }
+    let path = Path::new(trimmed);
+    let mut missing_components: Vec<OsString> = Vec::new();
+    let mut cursor = path;
+    while let Some(name) = cursor.file_name() {
+        missing_components.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            break;
+        };
+        let parent_str = parent.to_string_lossy();
+        let lookup_key = if parent_str.is_empty() {
+            "/"
+        } else {
+            parent_str.as_ref()
+        };
+        if let Some(mut resolved) = local::canonicalize_cached(lookup_key) {
+            for comp in missing_components.iter().rev() {
+                resolved.push(comp);
+            }
+            return Some(normalize_symlink_alias_path(&resolved.to_string_lossy()));
+        }
+        cursor = parent;
+    }
+    Some(normalize_symlink_alias_path(trimmed))
+}
+
+pub(crate) fn normalize_symlink_alias_path(raw: &str) -> String {
+    let mut s = raw.trim().replace('\\', "/");
+    if let Some(rest) = s.strip_prefix("/private/tmp/") {
+        s = format!("/tmp/{rest}");
+    } else if s == "/private/tmp" {
+        s = "/tmp".to_owned();
+    } else if let Some(rest) = s.strip_prefix("/private/var/") {
+        s = format!("/var/{rest}");
+    } else if s == "/private/var" {
+        s = "/var".to_owned();
+    }
+    let stripped = s.trim_end_matches('/');
+    if stripped.is_empty() {
+        "/".to_owned()
+    } else {
+        stripped.to_owned()
+    }
+}
+
+/// Symlink-resilient project directory matcher supporting macOS `/tmp` <-> `/private/tmp`,
+/// `/var` <-> `/private/var`, and symlinked parent directories even when leaf subdirectories
+/// have been removed on disk.
+pub(crate) fn cwd_matches_project(session_cwd: &str, filter: Option<&str>) -> bool {
+    if local::cwd_matches_filter(session_cwd, filter) {
+        return true;
+    }
+    let Some(target) = filter else {
+        return true;
+    };
+    if target.trim().is_empty() {
+        return true;
+    }
+    if session_cwd.trim().is_empty() {
+        return false;
+    }
+    if normalize_symlink_alias_path(session_cwd) == normalize_symlink_alias_path(target) {
+        return true;
+    }
+    match (
+        canonicalize_with_missing_tail(session_cwd),
+        canonicalize_with_missing_tail(target),
+    ) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
 pub(crate) async fn run_noninteractive_cmd(binary: &Path, args: &[&str]) -> Result<String, String> {
+    use tokio::io::AsyncReadExt as _;
+
     let mut cmd = Command::new(binary);
     cmd.args(args)
         .kill_on_drop(true)
@@ -270,10 +357,16 @@ pub(crate) async fn run_noninteractive_cmd(binary: &Path, args: &[&str]) -> Resu
         .env_remove("CLAUDECODE")
         .env("PATH", augmented_path_env())
         .env("CI", "1")
+        .env("NONINTERACTIVE", "1")
+        .env("TERM", "dumb")
         .env("NO_COLOR", "1")
         .env("BROWSER", "false")
         .env("SSH_ASKPASS", "")
-        .env("GIT_TERMINAL_PROMPT", "0");
+        .env("SSH_ASKPASS_REQUIRE", "never")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "never")
+        .env("OPENCODE_DISABLE_AUTOUPDATE", "1")
+        .env("DISABLE_AUTOUPDATER", "1");
 
     for (pk, pv) in subprocess_proxy_env() {
         cmd.env(pk, pv);
@@ -292,21 +385,52 @@ pub(crate) async fn run_noninteractive_cmd(binary: &Path, args: &[&str]) -> Resu
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to spawn {}: {e}", binary.display()))?;
+    #[cfg(unix)]
     let pid = child.id().unwrap_or(0);
-    let output = match tokio::time::timeout(PROBE_CMD_TIMEOUT, child.wait_with_output()).await {
-        Ok(res) => res.map_err(|e| format!("probe wait failed: {e}"))?,
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let read_stdout = async move {
+        let mut buf = Vec::new();
+        if let Some(out) = stdout_pipe {
+            let _ = out.take(MAX_PROBE_OUTPUT_BYTES).read_to_end(&mut buf).await;
+        }
+        buf
+    };
+    let read_stderr = async move {
+        let mut buf = Vec::new();
+        if let Some(err) = stderr_pipe {
+            let _ = err.take(MAX_PROBE_OUTPUT_BYTES).read_to_end(&mut buf).await;
+        }
+        buf
+    };
+
+    let timeout_res = tokio::time::timeout(PROBE_CMD_TIMEOUT, async {
+        let (status_res, out_bytes, err_bytes) = tokio::join!(child.wait(), read_stdout, read_stderr);
+        status_res
+            .map(|st| (st, out_bytes, err_bytes))
+            .map_err(|e| format!("probe wait failed: {e}"))
+    })
+    .await;
+
+    let (status, stdout_bytes, stderr_bytes) = match timeout_res {
+        Ok(res) => res?,
         Err(_) => {
             #[cfg(unix)]
             if let Ok(pid_i32) = libc::pid_t::try_from(pid)
                 && pid_i32 > 1
             {
                 unsafe {
-                    libc::kill(-pid_i32, libc::SIGKILL);
+                    let rc = libc::kill(-pid_i32, libc::SIGKILL);
+                    if rc != 0 {
+                        libc::kill(pid_i32, libc::SIGKILL);
+                    }
                 }
             }
+            let _ = child.start_kill();
             return Err(format!(
                 "probe timed out after {}s",
                 PROBE_CMD_TIMEOUT.as_secs()
@@ -314,13 +438,13 @@ pub(crate) async fn run_noninteractive_cmd(binary: &Path, args: &[&str]) -> Resu
         }
     };
 
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-    if output.status.success() {
+    let stdout = String::from_utf8_lossy(&stdout_bytes).trim().to_owned();
+    let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
+    if status.success() {
         Ok(if !stdout.is_empty() { stdout } else { stderr })
     } else {
         let msg = if !stderr.is_empty() { stderr } else { stdout };
-        Err(format!("exit {}: {}", output.status, msg))
+        Err(format!("exit {status}: {msg}"))
     }
 }
 
@@ -403,13 +527,28 @@ struct ProbeCacheState {
     in_flight: HashMap<EngineKind, watch::Receiver<Option<EngineProbeStatus>>>,
 }
 
+struct InFlightCleanupGuard {
+    state: Arc<StdMutex<ProbeCacheState>>,
+    engine: EngineKind,
+    completed: bool,
+}
+
+impl Drop for InFlightCleanupGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.in_flight.remove(&self.engine);
+        }
+    }
+}
+
 /// 30-second Singleflight dynamic prober cache for all 8 engines.
 ///
 /// Concurrent `probe(engine, refresh)` calls coalesce into a single in-flight probe per engine.
 pub struct EngineProbeCache {
     ttl: Duration,
     prober: Arc<dyn EngineProber>,
-    state: Arc<Mutex<ProbeCacheState>>,
+    state: Arc<StdMutex<ProbeCacheState>>,
 }
 
 impl Default for EngineProbeCache {
@@ -427,7 +566,7 @@ impl EngineProbeCache {
         Self {
             ttl,
             prober,
-            state: Arc::new(Mutex::new(ProbeCacheState::default())),
+            state: Arc::new(StdMutex::new(ProbeCacheState::default())),
         }
     }
 
@@ -492,7 +631,7 @@ impl EngineProbeCache {
             EngineKind::Claude => normalize_claude_model_and_effort(trimmed, None).0,
             _ => strip_antigravity_effort_suffix(trimmed).0.to_owned(),
         };
-        let guard = self.state.lock().await;
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let cached = guard.entries.get(&engine)?;
         cached
             .status
@@ -505,15 +644,48 @@ impl EngineProbeCache {
     }
 }
 
+fn spawn_leader_probe_flight(
+    state: &Arc<StdMutex<ProbeCacheState>>,
+    guard: &mut ProbeCacheState,
+    prober: Arc<dyn EngineProber>,
+    engine: EngineKind,
+) -> watch::Receiver<Option<EngineProbeStatus>> {
+    let (tx, rx) = watch::channel(None);
+    guard.in_flight.insert(engine, rx.clone());
+    let state_for_task = Arc::clone(state);
+    tokio::spawn(async move {
+        let mut cleanup = InFlightCleanupGuard {
+            state: Arc::clone(&state_for_task),
+            engine,
+            completed: false,
+        };
+        let status = prober.probe_engine(engine).await;
+        {
+            let mut g = state_for_task.lock().unwrap_or_else(|e| e.into_inner());
+            g.entries.insert(
+                engine,
+                CachedEntry {
+                    status: status.clone(),
+                    fetched_at: Instant::now(),
+                },
+            );
+            g.in_flight.remove(&engine);
+            cleanup.completed = true;
+        }
+        let _ = tx.send(Some(status));
+    });
+    rx
+}
+
 async fn probe_single_coalesced(
-    state: Arc<Mutex<ProbeCacheState>>,
+    state: Arc<StdMutex<ProbeCacheState>>,
     prober: Arc<dyn EngineProber>,
     ttl: Duration,
     engine: EngineKind,
     refresh: bool,
 ) -> EngineProbeStatus {
-    let maybe_rx_or_tx = {
-        let mut guard = state.lock().await;
+    let mut rx = {
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
         if !refresh
             && let Some(cached) = guard.entries.get(&engine)
             && cached.fetched_at.elapsed() < ttl
@@ -521,39 +693,36 @@ async fn probe_single_coalesced(
             return cached.status.clone();
         }
 
-        if let Some(rx) = guard.in_flight.get(&engine) {
-            Err(rx.clone())
+        if let Some(existing_rx) = guard.in_flight.get(&engine) {
+            if existing_rx.has_changed().is_ok() {
+                existing_rx.clone()
+            } else {
+                guard.in_flight.remove(&engine);
+                spawn_leader_probe_flight(&state, &mut guard, Arc::clone(&prober), engine)
+            }
         } else {
-            let (tx, rx) = watch::channel(None);
-            guard.in_flight.insert(engine, rx);
-            Ok(tx)
+            spawn_leader_probe_flight(&state, &mut guard, Arc::clone(&prober), engine)
         }
     };
 
-    match maybe_rx_or_tx {
-        Err(mut rx) => loop {
+    loop {
+        if let Some(status) = rx.borrow_and_update().clone() {
+            return status;
+        }
+        if rx.changed().await.is_err() {
             if let Some(status) = rx.borrow().clone() {
                 return status;
             }
-            if rx.changed().await.is_err() {
-                return prober.probe_engine(engine).await;
-            }
-        },
-        Ok(tx) => {
             let status = prober.probe_engine(engine).await;
-            {
-                let mut guard = state.lock().await;
-                guard.entries.insert(
-                    engine,
-                    CachedEntry {
-                        status: status.clone(),
-                        fetched_at: Instant::now(),
-                    },
-                );
-                guard.in_flight.remove(&engine);
-            }
-            let _ = tx.send(Some(status.clone()));
-            status
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.entries.insert(
+                engine,
+                CachedEntry {
+                    status: status.clone(),
+                    fetched_at: Instant::now(),
+                },
+            );
+            return status;
         }
     }
 }
@@ -595,12 +764,13 @@ mod tests {
     #[test]
     fn augmented_search_dirs_includes_required_unix_paths() {
         let dirs = augmented_search_dirs();
-        let strings: Vec<String> = dirs
-            .iter()
-            .map(|p| p.to_string_lossy().into_owned())
-            .collect();
+        assert!(!dirs.is_empty());
         #[cfg(unix)]
         {
+            let strings: Vec<String> = dirs
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
             assert!(strings.iter().any(|s| s.ends_with("/.npm-global/bin")));
             assert!(strings.iter().any(|s| s.ends_with("/.gemini/bin")));
             assert!(strings.iter().any(|s| s == "/opt/homebrew/bin"));
@@ -642,5 +812,34 @@ mod tests {
 
         let _ = cache.probe_one(EngineKind::Claude, true).await;
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn cancelled_probe_caller_never_poisons_singleflight_cache() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let prober = Arc::new(CountingProber {
+            calls: Arc::clone(&calls),
+            delay: Duration::from_millis(50),
+        });
+        let cache = Arc::new(EngineProbeCache::with_prober(
+            Duration::from_secs(30),
+            prober,
+        ));
+
+        // Cancel the initial caller after 5ms; background flight completes and populates cache.
+        let c1 = Arc::clone(&cache);
+        let _ = tokio::time::timeout(
+            Duration::from_millis(5),
+            c1.probe_one(EngineKind::Codex, false),
+        )
+        .await;
+
+        let status = cache.probe_one(EngineKind::Codex, false).await;
+        assert_eq!(status.engine, EngineKind::Codex);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Subsequent cached call hits TTL cache immediately without re-probing.
+        let _ = cache.probe_one(EngineKind::Codex, false).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }

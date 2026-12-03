@@ -122,6 +122,30 @@ impl SessionEventLog {
     pub fn last_seq(&self) -> u64 {
         self.next_seq.saturating_sub(1)
     }
+
+    /// Synchronizes a chronological external transcript into this log: updates any previously
+    /// loaded partial message in place while appending newly completed messages with monotonic
+    /// `seq` numbers.
+    pub(crate) fn sync_external_transcript(
+        &mut self,
+        items: Vec<(SessionEventKind, i64, String)>,
+    ) {
+        for (idx, (kind, timestamp_ms, dedup_key)) in items.into_iter().enumerate() {
+            let already_seen = self.dedup_keys_current.contains(&dedup_key)
+                || self.dedup_keys_prev.contains(&dedup_key);
+            if already_seen {
+                if self.events.len() < MAX_EVENTS_PER_SESSION
+                    && let Some(existing) = self.events.get_mut(idx)
+                    && existing.kind != kind
+                {
+                    existing.kind = kind;
+                    existing.timestamp_ms = timestamp_ms;
+                }
+            } else {
+                let _ = self.push_with_timestamp(kind, timestamp_ms, Some(&dedup_key));
+            }
+        }
+    }
 }
 
 /// Estimates cumulative transcript token usage across `events` via `crate::usage::estimate_tokens`

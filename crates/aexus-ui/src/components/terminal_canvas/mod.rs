@@ -14,7 +14,7 @@ mod paint;
 mod protocol;
 
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -25,8 +25,8 @@ use aexus_terminal::{TerminalRegistry, TerminalRenderSnapshot};
 use gpui::prelude::*;
 use gpui::{
     App, AsyncApp, Bounds, ClipboardItem, Context, CursorStyle, ElementInputHandler, EventEmitter,
-    FocusHandle, Focusable, MouseButton, MouseDownEvent, Pixels, Point, SharedString, Subscription,
-    Task, Window, canvas, div, px,
+    FocusHandle, Focusable, HitboxBehavior, MouseButton, MouseDownEvent, Pixels, Point,
+    SharedString, Subscription, Task, Window, canvas, div, point, px, size,
 };
 use tokio::sync::Notify;
 
@@ -35,9 +35,11 @@ use crate::assets::{codicon, icon};
 use crate::event_bridge::spawn_notify_listener;
 use crate::theme::{hsla_color, rgba_color, sp, zoom_from_window};
 
-use paint::FALLBACK_CELL_CHAR_WIDTH_PX;
+use paint::{FALLBACK_CELL_CHAR_WIDTH_PX, snap_line_height_px};
 pub use paint::{
-    TerminalPaintCaches, TerminalPaintParams, measure_mono_cell_width, paint_terminal_snapshot,
+    MIN_TERMINAL_CONTRAST_RATIO, TerminalPaintCaches, TerminalPaintParams, contrast_ratio_hsla,
+    ensure_min_contrast_hsla, measure_mono_cell_width, paint_terminal_snapshot,
+    relative_luminance_rgba,
 };
 pub use protocol::{
     CellSelection, DetectedFileLink, DetectedUrlLink, compute_scrollback_thumb, encode_focus_event,
@@ -103,7 +105,7 @@ impl TerminalCanvasConfig {
             padding_x_px: 10.0,
             padding_y_px: 10.0,
             font_size_px: 13.0,
-            line_height_px: 18.5,
+            line_height_px: 19.0,
             cursor_visible: true,
             show_scroll_to_bottom_button: true,
             auto_open_urls: true,
@@ -164,6 +166,7 @@ pub struct TerminalCanvasView {
     paint_caches: Arc<Mutex<TerminalPaintCaches>>,
     canvas_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     measured_cell_w: Arc<Mutex<f32>>,
+    last_scale_bits: Arc<AtomicU32>,
     sent_resize_dims: Arc<Mutex<Option<(u16, u16)>>>,
     scroll_accum_y: f32,
     selection: Option<CellSelection>,
@@ -217,6 +220,7 @@ impl TerminalCanvasView {
             paint_caches: Arc::new(Mutex::new(TerminalPaintCaches::default())),
             canvas_bounds: Arc::new(Mutex::new(None)),
             measured_cell_w: Arc::new(Mutex::new(FALLBACK_CELL_CHAR_WIDTH_PX)),
+            last_scale_bits: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
             sent_resize_dims: Arc::new(Mutex::new(None)),
             scroll_accum_y: 0.0,
             selection: None,
@@ -493,10 +497,13 @@ impl TerminalCanvasView {
             .map(|g| *g)
             .unwrap_or(FALLBACK_CELL_CHAR_WIDTH_PX)
             .max(2.0);
-        // Use the same physical line height as render/prepaint/IME geometry.
-        let line_h = (self.config.line_height_px * zoom.clamp(0.5, 3.0)).max(10.0);
-        let col = (f32::from(pos.x - bounds.origin.x).max(0.0) / cell_w).floor() as usize;
-        let row = (f32::from(pos.y - bounds.origin.y).max(0.0) / line_h).floor() as usize;
+        // Use the same Retina-snapped line height as render/prepaint/IME geometry.
+        let scale = f32::from_bits(self.last_scale_bits.load(Ordering::Relaxed)).max(1.0);
+        let line_h = snap_line_height_px(self.config.line_height_px * zoom.clamp(0.5, 3.0), scale);
+        let origin_x = paint::snap_px(f32::from(bounds.origin.x), scale);
+        let origin_y = paint::snap_px(f32::from(bounds.origin.y), scale);
+        let col = ((f32::from(pos.x) - origin_x).max(0.0) / cell_w).floor() as usize;
+        let row = ((f32::from(pos.y) - origin_y).max(0.0) / line_h).floor() as usize;
         let snap = self.snapshot()?;
         (row < snap.rows as usize && col < snap.cols as usize).then_some((row, col))
     }
@@ -567,9 +574,11 @@ impl Render for TerminalCanvasView {
 
         let t = self.active_theme();
         let is_dark = t.appearance.is_dark();
+        let scale = window.scale_factor().max(1.0);
+        self.last_scale_bits.store(scale.to_bits(), Ordering::Relaxed);
         let zoom = zoom_from_window(window).clamp(0.5, 3.0);
         let cell_font_px = (self.config.font_size_px * zoom).max(7.0);
-        let cell_line_h_px = (self.config.line_height_px * zoom).max(10.0);
+        let cell_line_h_px = snap_line_height_px(self.config.line_height_px * zoom, scale);
         let mut palette = t.terminal;
         palette.background = self.config.background_override.unwrap_or(match self.config.key_mode {
             KeyPassThroughMode::AgentPtyTab => t.editor_bg,
@@ -586,6 +595,8 @@ impl Render for TerminalCanvasView {
         let show_scroll_btn =
             self.config.show_scroll_to_bottom_button && !snap.alt_screen && display_offset > 0;
         let (snap_cols, snap_rows) = (snap.cols, snap.rows);
+        let (snap_alt_screen, snap_history_size) = (snap.alt_screen, snap.history_size);
+        let pad_right_px = (self.config.padding_x_px * zoom).max(0.0);
         let (reg_ref, tid_resize, sent_ref) = (
             Arc::clone(&self.registry),
             self.terminal_id.clone(),
@@ -638,7 +649,9 @@ impl Render for TerminalCanvasView {
             .bg(rgba_color(palette.background))
             .px(sp(self.config.padding_x_px))
             .py(sp(self.config.padding_y_px))
-            .cursor(if self.hovered_link.is_some() {
+            .cursor(if self.dragging_scrollbar_grab.is_some() {
+                CursorStyle::Arrow
+            } else if self.hovered_link.is_some() {
                 CursorStyle::PointingHand
             } else {
                 CursorStyle::IBeam
@@ -739,9 +752,38 @@ impl Render for TerminalCanvasView {
                                 *sent = Some(dims);
                             }
                         }
-                        cw
+                        let bw = f32::from(bounds.size.width).max(0.0);
+                        let bh = f32::from(bounds.size.height).max(0.0);
+                        let sb_hitbox = (!snap_alt_screen
+                            && snap_history_size > 0
+                            && bw > 0.5
+                            && bh > 0.5
+                            && compute_scrollback_thumb(
+                                snap_history_size,
+                                snap_rows as usize,
+                                display_offset,
+                                bh,
+                            )
+                            .is_some())
+                        .then(|| {
+                            let sb_w = (10.0 * zoom).max(10.0).min(bw);
+                            window.insert_hitbox(
+                                Bounds::new(
+                                    point(
+                                        bounds.origin.x + bounds.size.width - px(sb_w),
+                                        bounds.origin.y,
+                                    ),
+                                    size(px(sb_w + pad_right_px), bounds.size.height),
+                                ),
+                                HitboxBehavior::Normal,
+                            )
+                        });
+                        (cw, sb_hitbox)
                     },
-                    move |bounds, cell_w, window, cx| {
+                    move |bounds, (cell_w, sb_hitbox), window, cx| {
+                        if let Some(ref sb_hb) = sb_hitbox {
+                            window.set_cursor_style(CursorStyle::Arrow, sb_hb);
+                        }
                         if fh_ime.is_focused(window) {
                             window.handle_input(
                                 &fh_ime,
@@ -789,17 +831,19 @@ impl Render for TerminalCanvasView {
                     .bottom(sp(8.0))
                     .right(sp(14.0))
                     .px(sp(8.0))
-                    .py(sp(3.0))
+                    .py(sp(4.0))
                     .rounded(px(4.0))
                     .bg(rgba_color(t.menu_bg))
                     .border_1()
                     .border_color(rgba_color(t.menu_border))
                     .shadow_sm()
                     .cursor_pointer()
+                    .hover(|s| s.bg(rgba_color(t.list_hover_bg)))
+                    .active(|s| s.bg(rgba_color(t.toolbar_active_bg)))
                     .flex()
                     .items_center()
                     .gap(sp(4.0))
-                    .text_size(sp(11.0))
+                    .text_size(sp(12.0))
                     .text_color(rgba_color(t.text_primary))
                     .on_mouse_down(
                         MouseButton::Left,
@@ -810,7 +854,7 @@ impl Render for TerminalCanvasView {
                         }),
                     )
                     .child(format!("Scroll to bottom ({display_offset})"))
-                    .child(codicon(icon::CHEVRON_DOWN, 12.0, hsla_color(t.border_focus))),
+                    .child(codicon(icon::CHEVRON_DOWN, 12.0, hsla_color(t.text_primary))),
             );
         }
 

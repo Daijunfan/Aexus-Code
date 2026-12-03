@@ -13,21 +13,46 @@ use gpui::{
     point, px, size,
 };
 
+use crate::components::tree_row::snap_px_f32;
 use crate::theme::rgba_color;
 
 /// Standard VS Code vertical scrollbar track width in logical pixels.
 pub const SCROLLBAR_WIDTH_PX: f32 = 10.0;
 const MIN_THUMB_HEIGHT_PX: f32 = 24.0;
 
-/// Returns the native VS Code sharp scrollbar thumb color for `theme`.
+/// Returns the native VS Code sharp scrollbar thumb color (`scrollbarSlider.background`) for `theme`.
 #[inline]
 pub fn scrollbar_thumb_color(theme: ThemeTokens) -> gpui::Rgba {
     let rgba = if theme.appearance.is_dark() {
-        // rgba(121, 121, 121, 0.42)
-        ColorRgba::from_rgba(121, 121, 121, 107)
+        // Official VS Code Dark Modern `scrollbarSlider.background`: rgba(121, 121, 121, 0.40)
+        ColorRgba::from_rgba(121, 121, 121, 102)
     } else {
-        // rgba(100, 100, 100, 0.38)
-        ColorRgba::from_rgba(100, 100, 100, 97)
+        // Official VS Code Light Modern `scrollbarSlider.background`: rgba(100, 100, 100, 0.40)
+        ColorRgba::from_rgba(100, 100, 100, 102)
+    };
+    rgba_color(rgba)
+}
+
+#[inline]
+fn scrollbar_thumb_hover_color(theme: ThemeTokens) -> gpui::Rgba {
+    let rgba = if theme.appearance.is_dark() {
+        // Official VS Code Dark Modern `scrollbarSlider.hoverBackground`: rgba(100, 100, 100, 0.70)
+        ColorRgba::from_rgba(100, 100, 100, 179)
+    } else {
+        // Official VS Code Light Modern `scrollbarSlider.hoverBackground`: rgba(100, 100, 100, 0.70)
+        ColorRgba::from_rgba(100, 100, 100, 179)
+    };
+    rgba_color(rgba)
+}
+
+#[inline]
+fn scrollbar_thumb_active_color(theme: ThemeTokens) -> gpui::Rgba {
+    let rgba = if theme.appearance.is_dark() {
+        // Official VS Code Dark Modern `scrollbarSlider.activeBackground`: rgba(191, 191, 191, 0.40)
+        ColorRgba::from_rgba(191, 191, 191, 102)
+    } else {
+        // Official VS Code Light Modern `scrollbarSlider.activeBackground`: rgba(0, 0, 0, 0.60)
+        ColorRgba::from_rgba(0, 0, 0, 153)
     };
     rgba_color(rgba)
 }
@@ -74,9 +99,15 @@ fn paint_thumb(
     else {
         return;
     };
+    let scale = window.scale_factor().max(1.0);
+    let x0 = snap_px_f32(f32::from(bounds.origin.x), scale);
+    let x1 = snap_px_f32(f32::from(bounds.origin.x + bounds.size.width), scale);
+    let y0 = snap_px_f32(f32::from(bounds.origin.y) + thumb_top, scale);
+    let y1 = snap_px_f32(f32::from(bounds.origin.y) + thumb_top + thumb_h, scale)
+        .max(y0 + snap_px_f32(2.0, scale));
     let thumb_bounds = Bounds::new(
-        point(bounds.origin.x, bounds.origin.y + px(thumb_top)),
-        size(bounds.size.width, px(thumb_h)),
+        point(px(x0), px(y0)),
+        size(px((x1 - x0).max(1.0)), px((y1 - y0).max(2.0))),
     );
     window.paint_quad(fill(thumb_bounds, thumb_color));
 }
@@ -374,9 +405,14 @@ fn render_live_scrollbar(
     key: gpui::ElementId,
 ) -> impl IntoElement {
     use std::{cell::RefCell, rc::Rc};
-    use gpui::{DispatchPhase, HitboxBehavior, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent};
+    use gpui::{
+        CursorStyle, DispatchPhase, HitboxBehavior, MouseButton, MouseDownEvent, MouseMoveEvent,
+        MouseUpEvent,
+    };
 
     let thumb_color = scrollbar_thumb_color(theme);
+    let hover_color = scrollbar_thumb_hover_color(theme);
+    let active_color = scrollbar_thumb_active_color(theme);
     let paint_target = target.clone();
     div()
         .absolute()
@@ -428,12 +464,19 @@ fn render_live_scrollbar(
                     let Some((metrics, hitbox, shared)) = prepared else { return };
                     let hovered = shared.borrow().hovered;
                     let dragging = shared.borrow().drag.is_some();
-                    let mut color = thumb_color;
-                    if hovered || dragging {
-                        color.a = (color.a * 1.5).min(1.0);
-                    }
+                    let color = if dragging {
+                        active_color
+                    } else if hovered {
+                        hover_color
+                    } else {
+                        thumb_color
+                    };
                     paint_thumb(bounds, metrics.ratio, metrics.visible, color, window);
                     let Some(hitbox) = hitbox else { return };
+                    window.set_cursor_style(CursorStyle::Arrow, &hitbox);
+                    if dragging {
+                        window.set_window_cursor_style(CursorStyle::Arrow);
+                    }
                     let press_hitbox = hitbox.clone();
                     let press_state = shared.clone();
                     window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {

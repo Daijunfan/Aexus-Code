@@ -9,9 +9,10 @@
 use std::sync::Arc;
 
 use aexus_contract::{TerminalId, TerminalSummary};
+use aexus_design::ColorRgba;
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, ClickEvent, Context, Entity, MouseButton, MouseDownEvent, SharedString, Subscription, Window,
+    AnyElement, ClickEvent, Context, Entity, FontWeight, MouseButton, MouseDownEvent, SharedString, Subscription, Window,
     div, px, rgb, rgba,
 };
 
@@ -250,7 +251,7 @@ impl TerminalGridView {
             } else {
                 rgba_color(t.text_primary)
             };
-            let action_hover_bg = if is_active_sel {
+            let action_hover_bg = if is_active_sel && is_dark {
                 rgba(0xFFFFFF24)
             } else {
                 rgba_color(t.toolbar_hover_bg)
@@ -387,23 +388,36 @@ impl TerminalGridView {
                 if let Some(host) = host_badge
                     && !is_hovered
                 {
+                    let (hb_bg, hb_fg) = if is_active_sel {
+                        if is_dark {
+                            (
+                                ColorRgba::from_rgba(255, 255, 255, 38),
+                                ColorRgba::from_rgb(0xFFFFFF),
+                            )
+                        } else {
+                            (
+                                ColorRgba::from_rgb(0xD4D4D4),
+                                t.list_active_selection_fg,
+                            )
+                        }
+                    } else if is_dark {
+                        (ColorRgba::from_rgb(0x2B2B2B), t.text_secondary)
+                    } else {
+                        (ColorRgba::from_rgb(0xE5E5E5), t.text_secondary)
+                    };
                     lead = lead.child(
                         div()
                             .flex_shrink_0()
-                            .max_w(sp(54.0))
-                            .px(sp(4.0))
-                            .rounded(px(2.0))
-                            .bg(rgba_color(if is_active_sel {
-                                t.list_active_selection_fg.with_alpha(0.18)
-                            } else {
-                                t.surface_2
-                            }))
-                            .text_size(sp(10.0))
-                            .text_color(if is_active_sel {
-                                rgba_color(t.list_active_selection_fg)
-                            } else {
-                                rgba_color(t.text_muted)
-                            })
+                            .max_w(sp(64.0))
+                            .h(sp(17.0))
+                            .px(sp(4.5))
+                            .rounded(px(3.0))
+                            .bg(rgba_color(hb_bg))
+                            .flex()
+                            .items_center()
+                            .text_size(sp(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgba_color(hb_fg))
                             .min_w_0()
                             .truncate()
                             .child(SharedString::from(host)),
@@ -424,6 +438,7 @@ impl TerminalGridView {
                         .child(
                             div()
                                 .id(SharedString::from(format!("term-tab-split-{}", tid.as_str())))
+                                .cursor_pointer()
                                 .size(sp(20.0))
                                 .rounded(px(4.0))
                                 .flex()
@@ -457,6 +472,7 @@ impl TerminalGridView {
                                     "term-tab-rename-{}",
                                     tid.as_str()
                                 )))
+                                .cursor_pointer()
                                 .size(sp(20.0))
                                 .rounded(px(4.0))
                                 .flex()
@@ -482,6 +498,7 @@ impl TerminalGridView {
                         .child(
                             div()
                                 .id(SharedString::from(format!("term-tab-kill-{}", tid.as_str())))
+                                .cursor_pointer()
                                 .size(sp(20.0))
                                 .rounded(px(4.0))
                                 .flex()
@@ -511,7 +528,7 @@ impl TerminalGridView {
                 if !summary.running {
                     row = row.child(status_dot(t.status_error, 6.0));
                 } else if summary.unread_output && !is_focused {
-                    row = row.child(status_dot(t.border_focus, 6.0));
+                    row = row.child(status_dot(t.accent, 6.0));
                 }
             }
 

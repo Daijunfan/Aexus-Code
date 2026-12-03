@@ -193,6 +193,15 @@ pub struct TerminalSearchMatch {
     pub end_col_inclusive: usize,
 }
 
+/// Detailed outcome of a terminal substring search, pairing match coordinates with the
+/// evaluated snapshot generation and whether the query fell back due to actor timeout (`F1`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalSearchOutcome {
+    pub matches: Vec<TerminalSearchMatch>,
+    pub snapshot_generation: u64,
+    pub timed_out: bool,
+}
+
 impl TerminalRenderSnapshot {
     /// Returns true if the active terminal application has enabled any mouse reporting mode
     /// (`?1000h` click, `?1002h` drag, or `?1003h` all-motion).
@@ -259,6 +268,17 @@ impl TerminalRenderSnapshot {
             let trimmed = row.text.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_owned())
         })
+    }
+
+    /// Searches this visible render snapshot case-insensitively with exact wide-character
+    /// (`CJK` / emoji) grid column coordinates (`grid_line = row as i32 - display_offset as i32`).
+    pub fn search_text(&self, query: &str) -> Vec<TerminalSearchMatch> {
+        super::search::search_snapshot_text(self, query)
+    }
+
+    /// Alias of [`Self::search_text`] searching visible rows with exact wide-character column spans.
+    pub fn search_visible_text(&self, query: &str) -> Vec<TerminalSearchMatch> {
+        self.search_text(query)
     }
 
     /// Extracts selected text between inclusive cell coordinates `(start_row, start_col)`
@@ -362,6 +382,11 @@ fn build_row_snapshot(
             flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER);
         if !wide_spacer {
             text.push(cell.c);
+            if let Some(zw) = cell.zerowidth() {
+                for &zc in zw {
+                    text.push(zc);
+                }
+            }
         }
         let mut packed_flags = 0u8;
         if flags.contains(Flags::BOLD) {
@@ -403,7 +428,11 @@ fn build_row_snapshot(
     }
     let trimmed_len = text.trim_end().len();
     text.truncate(trimmed_len);
-    let row_hash = hash_row_cells(&cells);
+    let mut row_hash = hash_row_cells(&cells);
+    for b in text.as_bytes() {
+        row_hash ^= *b as u64;
+        row_hash = row_hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
     TerminalRowSnapshot {
         row: row_idx,
         text,
@@ -494,6 +523,7 @@ pub(super) fn build_snapshot<T: EventListener>(
         if let Some(prev_snap) = prev_same_dims
             && let Some(old_row) = prev_snap.rows_data.get(row_idx)
             && old_row.row_hash == built.row_hash
+            && old_row.text == built.text
             && old_row.cells == built.cells
         {
             dirty_rows.push(false);

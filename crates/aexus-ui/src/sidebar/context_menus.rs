@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 
+use aexus_design::geometry::{ACTIVITY_BAR_WIDTH, SIDEBAR_HEADER_HEIGHT, TITLEBAR_HEIGHT};
 use gpui::{AnyElement, ClipboardItem, Context, Entity, Window};
 
 use super::SidebarView;
@@ -10,8 +11,32 @@ use super::explorer::ExplorerClipboardMode;
 use super::helpers::{SidebarConfirmModal, SidebarContextMenu, SidebarMenuTarget};
 use crate::assets::icon;
 use crate::components::{ContextMenuSpec, render_context_menu, reveal_in_file_manager};
+use crate::theme::zoom_from_window;
 
 impl SidebarView {
+    /// Resolves `left-sidebar-root` window origin `(ox, oy)` so window-global click anchors convert
+    /// cleanly into container-local coordinates without `+48px` / `+38px` double-offsets (`[UI-P0-02]`).
+    fn sidebar_root_origin(&self, zoom: f32) -> (f32, f32) {
+        self.ctx
+            .bounds_registry
+            .get_bounds("left-sidebar-root")
+            .or_else(|| self.ctx.bounds_registry.get_bounds("left-sidebar-container"))
+            .map(|b| (b.x, b.y))
+            .unwrap_or_else(|| {
+                let ab_w = if self.ctx.activity_bar_visible() {
+                    ACTIVITY_BAR_WIDTH * zoom
+                } else {
+                    0.0
+                };
+                let tb_h = if cfg!(target_os = "macos") {
+                    (TITLEBAR_HEIGHT * zoom).clamp(34.0, 38.0)
+                } else {
+                    TITLEBAR_HEIGHT * zoom
+                };
+                (ab_w, tb_h)
+            })
+    }
+
     pub(crate) fn render_active_context_menu(
         &mut self,
         menu: SidebarContextMenu,
@@ -19,9 +44,29 @@ impl SidebarView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.ctx.theme();
+        let zoom = zoom_from_window(window);
+        let (ox, oy) = self.sidebar_root_origin(zoom);
+        let (local_x, local_y, win_y) = match &menu.target {
+            SidebarMenuTarget::AdeHeaderMore => {
+                if let Some(btn) = self.ctx.bounds_registry.get_bounds("ade-projects-more-btn") {
+                    let lx = btn.x - ox;
+                    let ly = btn.y + btn.height - oy + 2.0;
+                    (lx, ly, ly + oy)
+                } else {
+                    let ly = SIDEBAR_HEADER_HEIGHT * zoom + 2.0;
+                    (menu.anchor_x, ly, ly + oy)
+                }
+            }
+            SidebarMenuTarget::ExplorerHeaderMore | SidebarMenuTarget::ScmHeaderMore => {
+                let ly = SIDEBAR_HEADER_HEIGHT * zoom + 2.0;
+                (menu.anchor_x, ly, ly + oy)
+            }
+            _ => (menu.anchor_x - ox, menu.anchor_y - oy, menu.anchor_y),
+        };
+
         let ent = cx.entity().clone();
         let ent_dismiss = ent.clone();
-        let spec = ContextMenuSpec::new("sidebar-context-menu", menu.anchor_x, menu.anchor_y, move |_, _, cx| {
+        let spec = ContextMenuSpec::new("sidebar-context-menu", local_x, local_y, move |_, _, cx| {
             ent_dismiss.update(cx, |this, cx| {
                 this.context_menu = None;
                 cx.notify();
@@ -44,7 +89,7 @@ impl SidebarView {
             SidebarMenuTarget::ScmFile { repo_root, rel_path, staged, untracked } => {
                 Self::build_scm_file_menu(spec, &ent, repo_root, rel_path, staged, untracked)
             }
-            ade_target => self.build_ade_context_menu(spec, &ent, menu.anchor_x, menu.anchor_y, ade_target),
+            ade_target => self.build_ade_context_menu(spec, &ent, local_x, win_y, ade_target),
         };
 
         render_context_menu(spec, &t, &self.menu_nav, window, cx.entity_id())

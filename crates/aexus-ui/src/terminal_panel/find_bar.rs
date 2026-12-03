@@ -312,12 +312,12 @@ impl TerminalGridView {
             .child(div().w(sp(184.0)).child(self.find.input.clone()))
             .child(
                 div()
-                    .min_w(sp(58.0))
+                    .min_w(sp(60.0))
                     .px(sp(4.0))
-                    .text_size(sp(11.5))
+                    .text_size(sp(12.0))
                     .whitespace_nowrap()
                     .text_color(rgba_color(if no_results {
-                        t.status_error
+                        t.status_error.ensure_min_contrast(t.menu_bg, 4.5)
                     } else {
                         t.text_muted
                     }))

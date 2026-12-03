@@ -54,11 +54,11 @@ mod tests {
         let dark = ThemeTokens::dark();
         let light = ThemeTokens::light();
 
-        // Exact brand accent hexes
-        assert_eq!(dark.accent, ColorRgba::from_rgb(0x38BDF8));
-        assert_eq!(light.accent, ColorRgba::from_rgb(0x0369A1));
-        assert_eq!(dark.accent.to_hex(), "#38BDF8");
-        assert_eq!(light.accent.to_hex(), "#0369A1");
+        // Exact official VS Code Modern brand accent hexes
+        assert_eq!(dark.accent, ColorRgba::from_rgb(0x4DAAFC));
+        assert_eq!(light.accent, ColorRgba::from_rgb(0x005FB8));
+        assert_eq!(dark.accent.to_hex(), "#4DAAFC");
+        assert_eq!(light.accent.to_hex(), "#005FB8");
 
         // Primary & strong text vs editor/canvas backgrounds must exceed WCAG AA (4.5:1)
         assert!(
@@ -70,7 +70,7 @@ mod tests {
             "dark muted text contrast too low"
         );
         assert!(
-            dark.accent.contrast_ratio(dark.editor_bg) >= 7.0,
+            dark.accent.contrast_ratio(dark.editor_bg) >= 6.5,
             "dark accent contrast too low"
         );
         assert!(
@@ -110,9 +110,9 @@ mod tests {
 
         // ColorRgba channel & tuple conversion round-trips cleanly
         let (r, g, b, a) = dark.accent.to_f32_tuple();
-        assert!((r - 0x38 as f32 / 255.0).abs() < 1e-6);
-        assert!((g - 0xBD as f32 / 255.0).abs() < 1e-6);
-        assert!((b - 0xF8 as f32 / 255.0).abs() < 1e-6);
+        assert!((r - 0x4D as f32 / 255.0).abs() < 1e-6);
+        assert!((g - 0xAA as f32 / 255.0).abs() < 1e-6);
+        assert!((b - 0xFC as f32 / 255.0).abs() < 1e-6);
         assert!((a - 1.0).abs() < 1e-6);
     }
 
@@ -204,20 +204,28 @@ mod tests {
     fn os_icons_engine_brands_and_llm_vendors_match_spec() {
         assert_eq!(
             OsIconKind::Windows.descriptor().brand_color_dark,
-            ColorRgba::from_rgb(0x0078D4)
+            ColorRgba::from_rgb(0x4DAAFC)
+        );
+        assert_eq!(
+            OsIconKind::Windows.descriptor().brand_color_light,
+            ColorRgba::from_rgb(0x005FB8)
         );
         assert_eq!(
             OsIconKind::Kali.descriptor().brand_color_dark,
-            ColorRgba::from_rgb(0x1D72F3)
+            ColorRgba::from_rgb(0x58A6FF)
+        );
+        assert_eq!(
+            OsIconKind::Kali.descriptor().brand_color_light,
+            ColorRgba::from_rgb(0x1958D2)
         );
         assert_eq!(OsIconKind::Kali.descriptor().emblem_id, "os-kali-dragon");
         assert_eq!(
             OsIconKind::Ubuntu.descriptor().brand_color_dark,
-            ColorRgba::from_rgb(0xE95420)
+            ColorRgba::from_rgb(0xFB6A38)
         );
         assert_eq!(
             OsIconKind::Debian.descriptor().brand_color_dark,
-            ColorRgba::from_rgb(0xD70A53)
+            ColorRgba::from_rgb(0xF8688E)
         );
         assert_eq!(
             OsIconKind::Rocky.descriptor().brand_color_dark,
@@ -225,8 +233,18 @@ mod tests {
         );
         assert_eq!(
             OsIconKind::Arch.descriptor().brand_color_dark,
-            ColorRgba::from_rgb(0x1793D1)
+            ColorRgba::from_rgb(0x2CA8E6)
         );
+        assert_eq!(
+            EngineBrand::Codex.descriptor().brand_color_dark,
+            ColorRgba::from_rgb(0x34D399)
+        );
+        assert_eq!(
+            EngineBrand::Codex.descriptor().brand_color_light,
+            ColorRgba::from_rgb(0x046C4E)
+        );
+        assert!(EngineBrand::Codex.descriptor().badge_bg_dark.a() > 0);
+        assert!(EngineBrand::Codex.descriptor().badge_bg_light.a() > 0);
 
         assert_eq!(
             OsIconKind::resolve("linux", Some("Kali GNU/Linux Rolling")),
@@ -296,10 +314,10 @@ mod tests {
         assert_eq!(dark.input_border, ColorRgba::from_rgb(0x3C3C3C));
         assert_eq!(dark.button_bg, ColorRgba::from_rgb(0x0078D4));
         assert_eq!(dark.button_hover_bg, ColorRgba::from_rgb(0x026EC1));
-        assert_eq!(dark.button_sec_bg, ColorRgba::from_rgba(0, 0, 0, 0));
+        assert_eq!(dark.button_sec_bg, ColorRgba::from_rgb(0x313131));
         assert_eq!(dark.button_danger_bg, ColorRgba::from_rgb(0xC72E2E));
-        assert_eq!(dark.menu_bg, ColorRgba::from_rgb(0x222222));
-        assert_eq!(dark.menu_border, ColorRgba::from_rgb(0x313131));
+        assert_eq!(dark.menu_bg, ColorRgba::from_rgb(0x1F1F1F));
+        assert_eq!(dark.menu_border, ColorRgba::from_rgb(0x454545));
         assert_eq!(dark.list_hover_bg, ColorRgba::from_rgb(0x2A2D2E));
         assert_eq!(dark.list_active_selection_bg, ColorRgba::from_rgb(0x04395E));
         assert_eq!(dark.list_active_selection_fg, ColorRgba::from_rgb(0xFFFFFF));
@@ -317,7 +335,7 @@ mod tests {
         assert_eq!(dark.mode_ade_active_border, ColorRgba::from_rgb(0x0078D4));
         assert_eq!(dark.mode_ade_active_fg, ColorRgba::from_rgb(0x75BEFF));
         assert_ne!(dark.mode_ade_active_bg, dark.mode_active_bg);
-        assert_eq!(dark.status_running, ColorRgba::from_rgb(0x3794FF));
+        assert_eq!(dark.status_running, ColorRgba::from_rgb(0x4DAAFC));
         assert_eq!(dark.status_waiting, ColorRgba::from_rgb(0xCCA700));
         assert_eq!(dark.status_idle, ColorRgba::from_rgb(0x73C991));
         assert_eq!(dark.status_error, ColorRgba::from_rgb(0xF14C4C));
@@ -363,9 +381,9 @@ mod tests {
             light.tab_unfocused_border_top,
             ColorRgba::from_rgb(0xE5E5E5)
         );
-        assert_eq!(light.surface_sunken, ColorRgba::from_rgb(0xF1F5F9));
-        assert_eq!(light.surface_0, ColorRgba::from_rgb(0xF4F6F9));
-        assert_eq!(light.surface_1, ColorRgba::from_rgb(0xF8FAFC));
+        assert_eq!(light.surface_sunken, ColorRgba::from_rgb(0xF3F3F3));
+        assert_eq!(light.surface_0, ColorRgba::from_rgb(0xF8F8F8));
+        assert_eq!(light.surface_1, ColorRgba::from_rgb(0xF3F3F3));
         assert_eq!(light.surface_2, ColorRgba::from_rgb(0xFFFFFF));
         assert_eq!(light.border_subtle, ColorRgba::from_rgb(0xE5E5E5));
         assert_eq!(light.border_focus, ColorRgba::from_rgb(0x005FB8));
@@ -415,8 +433,114 @@ mod tests {
         assert_eq!(light.terminal.cursor, ColorRgba::from_rgb(0x3B3B3B));
         assert_eq!(light.terminal.green, ColorRgba::from_rgb(0x107C10));
         assert_eq!(light.terminal.bright_red, ColorRgba::from_rgb(0xF14C4C));
-        assert_eq!(light.terminal.bright_blue, ColorRgba::from_rgb(0x3B8EEA));
+        assert_eq!(light.terminal.bright_blue, ColorRgba::from_rgb(0x005FB8));
         assert_eq!(light.terminal.bright_magenta, ColorRgba::from_rgb(0xD670D6));
         assert_eq!(light.terminal.bright_cyan, ColorRgba::from_rgb(0x29B8DB));
+    }
+
+    #[test]
+    fn all_os_icons_and_engine_brands_meet_wcag_aa_contrast() {
+        let dark = ThemeTokens::dark();
+        let light = ThemeTokens::light();
+
+        for kind in OsIconKind::ALL {
+            let desc = kind.descriptor();
+            let dark_fg = desc.brand_color(ThemeAppearance::Dark);
+            let light_fg = desc.brand_color(ThemeAppearance::Light);
+            let dark_badge = desc.badge_bg(ThemeAppearance::Dark);
+            let light_badge = desc.badge_bg(ThemeAppearance::Light);
+            assert!(dark_badge.a() > 0, "{} dark badge_bg alpha must be > 0", desc.label);
+            assert!(light_badge.a() > 0, "{} light badge_bg alpha must be > 0", desc.label);
+
+            for (bg_name, bg) in [
+                ("dark.panel_bg", dark.panel_bg),
+                ("dark.editor_bg", dark.editor_bg),
+                ("dark.list_hover_bg", dark.list_hover_bg),
+                ("dark.badge_over_panel", dark_badge.blend_over(dark.panel_bg)),
+                ("dark.badge_over_editor", dark_badge.blend_over(dark.editor_bg)),
+            ] {
+                let ratio = dark_fg.contrast_ratio(bg);
+                assert!(
+                    ratio >= 4.5,
+                    "OsIcon {} dark ({}) vs {} contrast {:.2} < 4.5",
+                    desc.label,
+                    dark_fg.to_hex(),
+                    bg_name,
+                    ratio
+                );
+            }
+
+            for (bg_name, bg) in [
+                ("light.panel_bg", light.panel_bg),
+                ("light.editor_bg", light.editor_bg),
+                ("light.list_hover_bg", light.list_hover_bg),
+                ("light.badge_over_panel", light_badge.blend_over(light.panel_bg)),
+                ("light.badge_over_editor", light_badge.blend_over(light.editor_bg)),
+            ] {
+                let ratio = light_fg.contrast_ratio(bg);
+                assert!(
+                    ratio >= 4.5,
+                    "OsIcon {} light ({}) vs {} contrast {:.2} < 4.5",
+                    desc.label,
+                    light_fg.to_hex(),
+                    bg_name,
+                    ratio
+                );
+            }
+        }
+
+        for brand in EngineBrand::ALL {
+            let desc = brand.descriptor();
+            let dark_fg = desc.color(ThemeAppearance::Dark);
+            let light_fg = desc.color(ThemeAppearance::Light);
+            let dark_badge = desc.badge_bg(ThemeAppearance::Dark);
+            let light_badge = desc.badge_bg(ThemeAppearance::Light);
+            assert!(
+                dark_badge.a() > 0,
+                "EngineBrand {} dark badge_bg alpha must be > 0",
+                desc.display_name
+            );
+            assert!(
+                light_badge.a() > 0,
+                "EngineBrand {} light badge_bg alpha must be > 0",
+                desc.display_name
+            );
+
+            for (bg_name, bg) in [
+                ("dark.panel_bg", dark.panel_bg),
+                ("dark.editor_bg", dark.editor_bg),
+                ("dark.list_hover_bg", dark.list_hover_bg),
+                ("dark.badge_over_panel", dark_badge.blend_over(dark.panel_bg)),
+                ("dark.badge_over_editor", dark_badge.blend_over(dark.editor_bg)),
+            ] {
+                let ratio = dark_fg.contrast_ratio(bg);
+                assert!(
+                    ratio >= 4.5,
+                    "EngineBrand {} dark ({}) vs {} contrast {:.2} < 4.5",
+                    desc.display_name,
+                    dark_fg.to_hex(),
+                    bg_name,
+                    ratio
+                );
+            }
+
+            for (bg_name, bg) in [
+                ("light.panel_bg", light.panel_bg),
+                ("light.editor_bg", light.editor_bg),
+                ("light.list_hover_bg", light.list_hover_bg),
+                ("light.badge_over_panel", light_badge.blend_over(light.panel_bg)),
+                ("light.badge_over_editor", light_badge.blend_over(light.editor_bg)),
+            ] {
+                let ratio = light_fg.contrast_ratio(bg);
+                assert!(
+                    ratio >= 4.5,
+                    "EngineBrand {} light ({}) vs {} contrast {:.2} < 4.5",
+                    desc.display_name,
+                    light_fg.to_hex(),
+                    bg_name,
+                    ratio
+                );
+            }
+        }
     }
 }

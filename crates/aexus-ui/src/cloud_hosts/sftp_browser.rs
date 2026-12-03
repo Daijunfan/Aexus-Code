@@ -246,7 +246,13 @@ impl CloudHostsView {
                             .h(sp(22.0))
                             .px(sp(6.0))
                             .rounded(px(Radii::SM))
-                            .bg(rgba_color(theme.button_sec_bg))
+                            .bg(rgba_color(if is_dark {
+                                aexus_design::ColorRgba::from_rgb(0x2B2B2B)
+                            } else {
+                                theme.button_sec_bg
+                            }))
+                            .border_1()
+                            .border_color(rgba_color(theme.border_subtle))
                             .hover(|s| s.bg(rgba_color(theme.toolbar_hover_bg)))
                             .flex()
                             .items_center()
@@ -568,6 +574,7 @@ impl CloudHostsView {
                                             .flex_1()
                                             .overflow_hidden()
                                             .whitespace_nowrap()
+                                            .truncate()
                                             .text_size(sp(12.0))
                                             .text_color(rgba_color(theme_copy.text_primary))
                                             .child(SharedString::from(entry.name.clone())),
@@ -577,7 +584,7 @@ impl CloudHostsView {
                                 div()
                                     .flex_shrink_0()
                                     .font(mono_font())
-                                    .text_size(sp(10.5))
+                                    .text_size(sp(11.0))
                                     .text_color(rgba_color(theme_copy.text_muted))
                                     .child(SharedString::from(size_label)),
                             )
@@ -608,7 +615,8 @@ impl CloudHostsView {
             .w(sp(24.0))
             .h(sp(24.0))
             .rounded(px(Radii::SM))
-            .hover(|s| s.bg(rgba_color(theme.list_hover_bg)))
+            .hover(|s| s.bg(rgba_color(theme.toolbar_hover_bg)))
+            .active(|s| s.bg(rgba_color(theme.toolbar_active_bg)))
             .flex()
             .items_center()
             .justify_center()

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use aexus_contract::{HostId, IpcCommand, ResourceId};
+use aexus_contract::{HostId, HostSource, IpcCommand, ResourceId};
 use aexus_remote::SshHostKeyPolicy as RemoteKeyPolicy;
 use aexus_terminal::SshHostKeyPolicy as TerminalKeyPolicy;
 use serde_json::{Value, json};
@@ -75,7 +75,7 @@ impl AexusRuntime {
                     .map_err(|e| e.to_string())?;
                 self.terminals
                     .write()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .register_host_spec(spec.clone());
                 self.sessions.register_host_spec(spec.clone());
                 self.emit(RuntimeUiEvent::HostsChanged);
@@ -83,16 +83,25 @@ impl AexusRuntime {
             }
 
             IpcCommand::HostUpdate { spec } => {
+                let endpoint_changed = self
+                    .sessions
+                    .lookup_host_spec(&spec.id)
+                    .is_some_and(|prev| prev != spec);
+                let cleared_remote_live = endpoint_changed
+                    && self.sessions.clear_remote_codex_activity(&spec.id);
                 self.remote.upsert_host(spec.clone());
                 self.store
                     .upsert_cloud_host(&spec)
                     .map_err(|e| e.to_string())?;
                 self.terminals
                     .write()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .register_host_spec(spec.clone());
                 self.sessions.register_host_spec(spec.clone());
                 self.emit(RuntimeUiEvent::HostsChanged);
+                if cleared_remote_live {
+                    self.emit(RuntimeUiEvent::SessionChanged);
+                }
                 to_json(&spec)
             }
 
@@ -101,12 +110,16 @@ impl AexusRuntime {
                 let removed = self.remote.remove_host(&resolved.id);
                 let _ = self.store.delete_cloud_host(&resolved.id);
                 {
-                    let mut term_reg = self.terminals.write().unwrap();
+                    let mut term_reg = self.terminals.write().unwrap_or_else(|e| e.into_inner());
                     term_reg.remove_host_spec(&resolved.id);
                     term_reg.remove_host_key_policy(&resolved.id);
                 }
+                let cleared_remote_live = self.sessions.clear_remote_codex_activity(&resolved.id);
                 self.sessions.remove_host_spec(&resolved.id);
                 self.emit(RuntimeUiEvent::HostsChanged);
+                if cleared_remote_live {
+                    self.emit(RuntimeUiEvent::SessionChanged);
+                }
                 to_json(&removed)
             }
 
@@ -118,7 +131,7 @@ impl AexusRuntime {
                 let all_hosts = self.remote.list_hosts();
                 let _ = self.store.upsert_cloud_hosts_batch(&all_hosts);
                 {
-                    let mut term_reg = self.terminals.write().unwrap();
+                    let mut term_reg = self.terminals.write().unwrap_or_else(|e| e.into_inner());
                     for h in &all_hosts {
                         term_reg.register_host_spec(h.clone());
                         self.sessions.register_host_spec(h.clone());
@@ -138,12 +151,34 @@ impl AexusRuntime {
                     .probe_host(&resolved.id)
                     .await
                     .map_err(|e| e.to_string())?;
+                // Only sync if the host still exists in catalog (never resurrecting a deleted host).
+                if let Some(fresh_spec) = self.remote.get_host(&resolved.id) {
+                    self.terminals
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .register_host_spec(fresh_spec.clone());
+                    self.sessions.register_host_spec(fresh_spec.clone());
+                    if fresh_spec.source == HostSource::User {
+                        let _ = self.store.upsert_cloud_host(&fresh_spec);
+                    }
+                }
                 self.emit(RuntimeUiEvent::HostsChanged);
                 to_json(&result)
             }
 
             IpcCommand::HostProbeAll => {
                 let results = self.remote.probe_all().await;
+                let current_hosts = self.remote.list_hosts();
+                {
+                    let mut term_reg = self.terminals.write().unwrap_or_else(|e| e.into_inner());
+                    for spec in &current_hosts {
+                        term_reg.register_host_spec(spec.clone());
+                        self.sessions.register_host_spec(spec.clone());
+                        if spec.source == HostSource::User {
+                            let _ = self.store.upsert_cloud_host(spec);
+                        }
+                    }
+                }
                 self.emit(RuntimeUiEvent::HostsChanged);
                 to_json(&results)
             }
@@ -234,7 +269,7 @@ impl AexusRuntime {
                 self.remote.set_host_key_policy(resolved.id.clone(), remote_pol);
                 self.terminals
                     .write()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .set_host_key_policy(resolved.id.clone(), term_pol);
                 let mut policy_map: HashMap<String, String> = self
                     .store

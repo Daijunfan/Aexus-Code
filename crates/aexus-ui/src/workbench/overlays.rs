@@ -158,7 +158,7 @@ impl WorkbenchOverlayState {
         Self {
             active_overlay: None,
             saved_focus: None,
-            delete_modal_nav: ModalNav::new(cx),
+            delete_modal_nav: ModalNav::new(cx).with_occlusion(Arc::clone(&ctx.occlusion)),
             delete_disk_transcript: false,
             project_delete_in_progress: false,
             project_delete_error: None,
@@ -412,7 +412,16 @@ impl AexusWorkbench {
             .text_size(sp(12.0))
             .text_color(rgba_color(theme.text_secondary))
             .child(location)
-            .child(div().font(mono_font()).text_color(rgba_color(theme.text_primary)).child(project.root.path.clone()))
+            .child(
+                div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .truncate()
+                    .font(mono_font())
+                    .text_color(rgba_color(theme.text_primary))
+                    .child(project.root.path.clone()),
+            )
             .into_any_element();
 
         let pending = self.overlay_state.project_delete_in_progress;
@@ -506,12 +515,12 @@ impl AexusWorkbench {
             .flex().items_center().gap(sp(8.0))
             .child(color_svg_icon(engine_icon_path(engine, is_dark), ICON_ROW_PX))
             .child(
-                div().min_w_0().flex_1().overflow_hidden().whitespace_nowrap().text_size(sp(12.5))
+                div().min_w_0().flex_1().overflow_hidden().whitespace_nowrap().truncate().text_size(sp(12.5))
                     .font_weight(FontWeight::MEDIUM).text_color(rgba_color(theme.text_strong))
                     .child(title),
             )
             .when(!project_name.trim().is_empty(), |el| {
-                el.child(div().flex_shrink_0().text_size(sp(11.0)).text_color(rgba_color(theme.text_muted)).child(project_name))
+                el.child(div().flex_shrink_0().max_w(sp(150.0)).overflow_hidden().whitespace_nowrap().truncate().text_size(sp(11.0)).text_color(rgba_color(theme.text_muted)).child(project_name))
             })
             .into_any_element();
 
@@ -602,6 +611,11 @@ impl AexusWorkbench {
         } else {
             let hover_bg = rgba_color(theme.list_hover_bg);
             let sel_bg = rgba_color(theme.list_active_selection_bg);
+            let sel_sub_fg = if is_dark {
+                ColorRgba::from_rgb(0xDCEBFA)
+            } else {
+                theme.text_secondary.ensure_min_contrast(theme.list_active_selection_bg, 4.8)
+            };
             for host in &hosts {
                 let is_sel = selected_host.as_ref() == Some(&host.id);
                 let hid = host.id.clone();
@@ -616,7 +630,11 @@ impl AexusWorkbench {
                         .id(SharedString::from(format!("ade-remote-host-{}", host.id.as_str())))
                         .h(sp(28.0)).px(sp(8.0)).rounded(px(Radii::SM))
                         .flex().items_center().justify_between().gap(sp(8.0)).cursor_pointer()
-                        .when(is_sel, |el| el.bg(sel_bg))
+                        .when(is_sel, |el| {
+                            el.bg(sel_bg).when(!is_dark, |el| {
+                                el.border_1().border_color(rgba_color(theme.border_focus))
+                            })
+                        })
                         .when(!is_sel, |el| el.hover(move |s| s.bg(hover_bg)))
                         .on_mouse_down(MouseButton::Left, cx.listener(move |wb, _, _, cx| {
                             cx.stop_propagation();
@@ -628,14 +646,14 @@ impl AexusWorkbench {
                             div().min_w_0().flex_1().flex().items_center().gap(sp(6.0))
                                 .child(color_svg_icon(os_icon_path(os_kind, is_dark), ICON_ROW_PX))
                                 .child(
-                                    div().min_w_0().overflow_hidden().whitespace_nowrap().text_size(sp(12.5)).font_weight(FontWeight::MEDIUM)
-                                        .text_color(if is_sel { rgb(0xFFFFFF) } else { rgba_color(theme.text_strong) })
+                                    div().min_w_0().overflow_hidden().whitespace_nowrap().truncate().text_size(sp(12.5)).font_weight(FontWeight::MEDIUM)
+                                        .text_color(if is_sel { rgba_color(theme.list_active_selection_fg) } else { rgba_color(theme.text_strong) })
                                         .child(title),
                                 ),
                         )
                         .child(
-                            div().flex_shrink_0().text_size(sp(11.0))
-                                .text_color(if is_sel { rgba_color(ColorRgba::from_rgb_alpha(0xFFFFFF, 0.8)) } else { rgba_color(theme.text_muted) })
+                            div().flex_shrink_0().max_w(sp(180.0)).overflow_hidden().whitespace_nowrap().truncate().text_size(sp(11.0))
+                                .text_color(if is_sel { rgba_color(sel_sub_fg) } else { rgba_color(theme.text_muted) })
                                 .child(subtitle),
                         ),
                 );
@@ -643,13 +661,23 @@ impl AexusWorkbench {
         }
 
         let can_submit = selected_host.is_some();
+        let sec_btn_bg = rgba_color(if is_dark {
+            ColorRgba::from_rgb(0x313131)
+        } else {
+            theme.button_sec_bg
+        });
+        let sec_btn_hover = rgba_color(if is_dark {
+            ColorRgba::from_rgb(0x3C3C3C)
+        } else {
+            ColorRgba::from_rgb(0xCCCCCC)
+        });
         let studio_btn = div()
             .id("ade-remote-project-studio-btn")
             .px(sp(10.0)).h(sp(28.0)).rounded(px(Radii::SM))
-            .bg(rgba_color(theme.button_sec_bg)).border_1().border_color(rgba_color(theme.menu_border))
+            .bg(sec_btn_bg).border_1().border_color(rgba_color(theme.border_subtle))
             .flex().items_center().gap(sp(5.0)).whitespace_nowrap().cursor_pointer()
             .text_size(sp(12.0)).text_color(rgba_color(theme.text_primary))
-            .hover(|s| s.bg(rgba_color(theme.toolbar_hover_bg)))
+            .hover(move |s| s.bg(sec_btn_hover))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|wb, _, window, cx| {
                 cx.stop_propagation();
@@ -660,16 +688,16 @@ impl AexusWorkbench {
                 window.focus(&fh);
                 cx.notify();
             }))
-            .child(codicon(icon::SERVER, ICON_BADGE_PX, hsla_color(theme.text_muted)))
+            .child(codicon(icon::SERVER, ICON_BADGE_PX, hsla_color(theme.text_secondary)))
             .child("Open Cloud Hosts Studio");
 
         let cancel_btn = div()
             .id("ade-remote-project-cancel-btn")
             .px(sp(12.0)).h(sp(28.0)).rounded(px(Radii::SM))
-            .bg(rgba_color(theme.button_sec_bg)).border_1().border_color(rgba_color(theme.menu_border))
+            .bg(sec_btn_bg).border_1().border_color(rgba_color(theme.border_subtle))
             .flex().items_center().whitespace_nowrap().cursor_pointer()
             .text_size(sp(12.0)).text_color(rgba_color(theme.text_primary))
-            .hover(|s| s.bg(rgba_color(theme.toolbar_hover_bg)))
+            .hover(move |s| s.bg(sec_btn_hover))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|wb, _, window, cx| {
                 cx.stop_propagation();
@@ -723,7 +751,7 @@ impl AexusWorkbench {
                 div().flex().items_center().justify_between().gap(sp(8.0))
                     .child(
                         div().flex().items_center().gap(sp(8.0))
-                            .child(codicon(icon::CLOUD, ICON_TOOLBAR_PX, hsla_color(theme.border_focus)))
+                            .child(codicon(icon::CLOUD, ICON_TOOLBAR_PX, hsla_color(theme.accent)))
                             .child(div().text_size(sp(14.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgba_color(theme.text_strong)).child("Add Remote SSH Project")),
                     )
                     .child(

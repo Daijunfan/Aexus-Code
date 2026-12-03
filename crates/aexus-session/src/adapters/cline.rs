@@ -34,7 +34,10 @@ pub(super) async fn start_cline_turn(
         "--auto-approve".to_owned(),
         auto_approve.to_owned(),
     ];
-    if matches!(mode, Some("plan" | "planning")) {
+    if matches!(
+        mode.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("plan" | "planning")
+    ) {
         args.push("--plan".to_owned());
     }
     if let Some(id) = &req.external_session_id {
@@ -71,6 +74,10 @@ pub(super) async fn start_cline_turn(
         &[],
         Some(&path_env),
     );
+    if req.host.is_local() {
+        cmd.env_remove("CLAUDECODE")
+            .env_remove("CLAUDE_CODE_ENTRYPOINT");
+    }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -82,29 +89,45 @@ pub(super) async fn start_cline_turn(
 
     let stderr = tokio::spawn(async move {
         let mut lines = BufReader::new(stderr).lines();
-        let mut message = None;
+        let mut json_message: Option<String> = None;
+        let mut fallback_line: Option<String> = None;
         while let Ok(Some(line)) = lines.next_line().await {
-            if let Ok(error) = serde_json::from_str::<Value>(&line)
-                && error.get("type").and_then(Value::as_str) == Some("error")
-            {
-                message = error
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
             }
+            if let Ok(error) = serde_json::from_str::<Value>(trimmed) {
+                if error.get("type").and_then(Value::as_str) == Some("error")
+                    && let Some(msg) = error
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                {
+                    json_message = Some(msg.to_owned());
+                }
+                continue;
+            }
+            let capped: String = trimmed.chars().take(512).collect();
+            fallback_line = Some(capped);
         }
-        message
+        json_message.or(fallback_line)
     });
     tokio::spawn(async move {
         let mut lines = BufReader::new(stdout).lines();
         let mut text = String::new();
+        let mut control_open = true;
         let mut identify_session = req.host.is_local() && req.external_session_id.is_none();
         loop {
             let frame = tokio::select! {
-                control = control.recv() => {
+                control = control.recv(), if control_open => {
                     match control {
                         Some(TurnCommand::Interrupt) => interrupt_and_reap_process_group(&mut group).await,
-                        Some(TurnCommand::Kill) | None => { let _ = group.kill_group(DEFAULT_KILL_GRACE).await; }
+                        Some(TurnCommand::Kill) => { let _ = group.kill_group(DEFAULT_KILL_GRACE).await; }
+                        None => {
+                            control_open = false;
+                            continue;
+                        }
                         _ => continue,
                     }
                     let _ = event_tx.send(AdapterEvent::Session(SessionEventKind::AssistantDone {
@@ -198,16 +221,42 @@ pub(super) async fn start_cline_turn(
     Ok(TurnHandle::new(false, commands))
 }
 
+const MAX_CLINE_TOOL_OUTPUT_BYTES: usize = 65_536;
+
+fn cap_cline_output(mut output: String) -> String {
+    if output.len() <= MAX_CLINE_TOOL_OUTPUT_BYTES {
+        return output;
+    }
+    let total_bytes = output.len();
+    let mut end = MAX_CLINE_TOOL_OUTPUT_BYTES;
+    while end > 0 && !output.is_char_boundary(end) {
+        end -= 1;
+    }
+    output.truncate(end);
+    output.push_str(&format!("\n… [truncated from {total_bytes} bytes]"));
+    output
+}
+
 fn stream_event(event: &Value) -> Option<SessionEventKind> {
     let kind = event.get("type")?.as_str()?;
-    if kind == "content_start" {
-        if let Some(text) = event.get("text").and_then(Value::as_str) {
+    if matches!(kind, "content_start" | "content_delta" | "delta")
+        && event.get("toolCallId").is_none_or(Value::is_null)
+    {
+        if let Some(text) = event
+            .get("text")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
             return Some(SessionEventKind::AssistantDelta {
                 text: text.to_owned(),
                 is_thinking: false,
             });
         }
-        if let Some(text) = event.get("reasoning").and_then(Value::as_str) {
+        if let Some(text) = event
+            .get("reasoning")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
             return Some(SessionEventKind::AssistantDelta {
                 text: text.to_owned(),
                 is_thinking: true,
@@ -227,10 +276,12 @@ fn stream_event(event: &Value) -> Option<SessionEventKind> {
         "content_end" => Some(SessionEventKind::ToolResult {
             call_id,
             name,
-            output: event
-                .get("output")
-                .map(|val| val.as_str().map_or_else(|| val.to_string(), str::to_owned))
-                .unwrap_or_default(),
+            output: cap_cline_output(
+                event
+                    .get("output")
+                    .map(|val| val.as_str().map_or_else(|| val.to_string(), str::to_owned))
+                    .unwrap_or_default(),
+            ),
             is_error: event
                 .get("isError")
                 .and_then(Value::as_bool)

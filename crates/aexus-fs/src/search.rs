@@ -156,7 +156,14 @@ pub fn search_workspace_with_options_cancellable(
         .map(|n| n.get().clamp(2, 8))
         .unwrap_or(4);
 
-    let mut walker_builder = WalkBuilder::new(root_path);
+    let symlink_root_canon: Option<PathBuf> = std::fs::symlink_metadata(root_path)
+        .ok()
+        .filter(|m| m.file_type().is_symlink())
+        .and_then(|_| std::fs::canonicalize(root_path).ok());
+    let walk_root: &Path = symlink_root_canon.as_deref().unwrap_or(root_path);
+    let symlink_root_ref: Option<&Path> = symlink_root_canon.as_deref();
+
+    let mut walker_builder = WalkBuilder::new(walk_root);
     walker_builder
         .hidden(false)
         .git_ignore(true)
@@ -222,26 +229,47 @@ pub fn search_workspace_with_options_cancellable(
                         return Ok(false);
                     }
 
-                    let resource = lazy_resource.get_or_insert_with(|| local_resource(file_path));
+                    let resource = lazy_resource.get_or_insert_with(|| {
+                        if let Some(canon_root) = symlink_root_ref
+                            && let Ok(rel) = file_path.strip_prefix(canon_root)
+                        {
+                            local_resource(root_path.join(rel))
+                        } else {
+                            local_resource(file_path)
+                        }
+                    });
                     let trimmed = line_str.trim_end_matches(['\r', '\n']);
-                    let column = matcher_ref
-                        .find(trimmed.as_bytes())
-                        .ok()
-                        .flatten()
-                        .map(|m| {
-                            let mut byte_idx = m.start().min(trimmed.len());
+                    let mut first_match_byte: Option<usize> = None;
+                    let _ = matcher_ref.find_iter(trimmed.as_bytes(), |m| {
+                        if m.start() < m.end() {
+                            first_match_byte = Some(m.start().min(trimmed.len()));
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    let match_char_idx = first_match_byte
+                        .or_else(|| {
+                            matcher_ref
+                                .find(trimmed.as_bytes())
+                                .ok()
+                                .flatten()
+                                .map(|m| m.start().min(trimmed.len()))
+                        })
+                        .map(|mut byte_idx| {
                             while byte_idx > 0 && !trimmed.is_char_boundary(byte_idx) {
                                 byte_idx -= 1;
                             }
-                            trimmed[..byte_idx].chars().count() + 1
+                            trimmed[..byte_idx].chars().count()
                         })
-                        .unwrap_or(1);
+                        .unwrap_or(0);
+                    let column = match_char_idx + 1;
 
                     file_matches.push(SearchMatch {
                         resource: resource.clone(),
                         line: line_num as usize,
                         column,
-                        line_text: truncate_line(trimmed, MAX_LINE_TEXT_CHARS),
+                        line_text: windowed_line_preview(trimmed, match_char_idx, MAX_LINE_TEXT_CHARS),
                     });
 
                     Ok(prev + 1 < max_results)
@@ -347,10 +375,7 @@ impl CompiledLineMatcher {
 
     /// Returns the UTF-8 byte range of the first non-empty match in `text`.
     pub fn find_first(&self, text: &str) -> Option<Range<usize>> {
-        let m = self.matcher.find(text.as_bytes()).ok()??;
-        let s = m.start();
-        let e = m.end();
-        (s < e && text.is_char_boundary(s) && text.is_char_boundary(e)).then_some(s..e)
+        self.find_ranges_capped(text, 1).into_iter().next()
     }
 
     /// Returns all non-empty UTF-8-boundary-safe match ranges in `text`.
@@ -404,6 +429,27 @@ pub fn find_line_match_ranges(line_text: &str, options: &SearchOptions) -> Vec<R
         return Vec::new();
     };
     compiled.find_ranges_capped(line_text, 64)
+}
+
+fn windowed_line_preview(s: &str, match_char_idx: usize, max_chars: usize) -> String {
+    if s.len() <= max_chars {
+        return s.to_owned();
+    }
+    if match_char_idx.saturating_add(128) < max_chars {
+        return truncate_line(s, max_chars);
+    }
+    let lead_context = max_chars / 4;
+    let start_char = match_char_idx.saturating_sub(lead_context);
+    if start_char == 0 {
+        return truncate_line(s, max_chars);
+    }
+    let mut iter = s.chars().skip(start_char);
+    let body: String = iter.by_ref().take(max_chars).collect();
+    if iter.next().is_some() {
+        format!("...{body}...")
+    } else {
+        format!("...{body}")
+    }
 }
 
 fn truncate_line(s: &str, max_chars: usize) -> String {

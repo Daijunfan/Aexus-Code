@@ -3,7 +3,7 @@
 use aexus_contract::HostSpec;
 use aexus_design::ThemeTokens;
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, MouseButton, MouseDownEvent, SharedString, Window, canvas, div};
+use gpui::{AnyElement, Context, MouseButton, MouseDownEvent, SharedString, Window, canvas, div, px};
 
 use super::CloudHostsView;
 use crate::assets::icon;
@@ -28,13 +28,25 @@ impl CloudHostsView {
         div()
             .id(SharedString::from(format!("list-{selector}")))
             .relative()
+            .cursor_pointer()
             .size_full()
             .min_w_0()
             .px(sp(8.0))
             .border_b_1()
             .border_color(rgba_color(theme.border_subtle))
             .when(selected, |el| {
-                el.bg(rgba_color(theme.border_focus.with_alpha(0.14)))
+                el.bg(rgba_color(theme.mode_ade_active_bg.with_alpha(
+                    if theme.appearance.is_dark() { 0.16 } else { 0.10 },
+                )))
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(2.0))
+                        .bg(rgba_color(theme.border_focus)),
+                )
             })
             .when(!selected, |el| {
                 el.hover(|s| s.bg(rgba_color(theme.list_hover_bg)))
@@ -44,8 +56,11 @@ impl CloudHostsView {
             .gap(sp(8.0))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _, window, cx| {
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                     this.select_host(host_id.clone(), None, window, cx);
+                    if ev.click_count == 2 {
+                        this.open_ssh_terminal(host_id.clone(), None, cx);
+                    }
                 }),
             )
             .on_mouse_down(

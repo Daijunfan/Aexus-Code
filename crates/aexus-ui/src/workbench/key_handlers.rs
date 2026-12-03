@@ -336,13 +336,20 @@ impl AexusWorkbench {
     }
 
     fn on_next_pending_ai_session(&mut self, _: &NextPendingAiSession, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(first) = self.ctx.list_active_sessions().first() {
+        let sessions = self.ctx.list_active_sessions();
+        let next = sessions
+            .iter()
+            .find(|s| s.activity != aexus_contract::ActiveSessionActivity::Exited)
+            .or_else(|| sessions.first());
+        if let Some(first) = next {
             let sid = first.session_id.clone();
-            self.ctx.open_session_in_center(sid.clone());
             self.agent_pty_host.update(cx, |host, cx| {
-                host.open_or_focus_session(sid, window, cx);
+                host.open_or_focus_session(sid.clone(), window, cx);
                 host.focus_active_pty(window, cx);
             });
+            if self.ctx.active_center_session().as_ref() != Some(&sid) {
+                self.ctx.open_session_in_center(sid);
+            }
             self.last_focus_agent_pty_seq = self.ctx.focus_agent_pty_seq();
             cx.notify();
         }

@@ -19,7 +19,7 @@ use crate::components::{
 use crate::state::{CenterTabEntry, WorkbenchContext, WorkbenchOverlay};
 use crate::theme::{ICON_ROW_PX, ThemePalette, hsla_color, rgba_color, sp};
 
-use super::{ActiveAgentMeta, AgentMenuState, AgentPtyTabHost};
+use super::{ActiveAgentMeta, AgentMenuState, AgentPtyTabHost, secondary_button_colors};
 
 /// Crisp `4px`-rounded monochrome Codicon button using live-themed `chrome_tooltip_live`,
 /// suppressed whenever a local menu or workbench overlay is open (`C-9`).
@@ -268,6 +268,11 @@ impl AgentPtyTabHost {
             )
         };
 
+        let widget_bg = rgba_color(if palette.is_dark {
+            ColorRgba::from_rgb(0x202020)
+        } else {
+            ColorRgba::from_rgb(0xF8F8F8)
+        });
         let mut bar = div()
             .id("agent-pty-find-bar")
             .debug_selector(|| "agent-pty-find-bar".to_owned())
@@ -276,8 +281,8 @@ impl AgentPtyTabHost {
             .right(sp(14.0))
             .px(sp(6.0))
             .py(sp(4.0))
-            .rounded(px(6.0))
-            .bg(palette.menu_bg())
+            .rounded(px(4.0))
+            .bg(widget_bg)
             .border_1()
             .border_color(palette.menu_border())
             .shadow(vec![BoxShadow {
@@ -298,12 +303,12 @@ impl AgentPtyTabHost {
             bar = bar.child(
                 div()
                     .px(sp(4.0))
-                    .text_size(sp(11.0))
+                    .text_size(sp(12.0))
                     .whitespace_nowrap()
                     .text_color(if self.find_matches.is_empty() {
                         palette.status_error()
                     } else {
-                        palette.text_muted()
+                        palette.text_secondary()
                     })
                     .child(counter_label),
             );
@@ -428,13 +433,19 @@ impl AgentPtyTabHost {
             }),
         );
 
+        let exit_bg = rgba_color(if palette.is_dark {
+            ColorRgba::from_rgb(0x252526)
+        } else {
+            ColorRgba::from_rgb(0xF3F3F3)
+        });
         div()
             .id("agent-pty-exit-bar")
             .debug_selector(|| "agent-pty-exit-bar".to_owned())
+            .flex_shrink_0()
             .w_full()
             .h(sp(32.0))
             .px(sp(12.0))
-            .bg(rgba_color(theme.surface_2))
+            .bg(exit_bg)
             .border_t_1()
             .border_color(palette.border_subtle())
             .flex()
@@ -451,7 +462,11 @@ impl AgentPtyTabHost {
                     .child(codicon(
                         if non_zero { icon::WARNING } else { icon::INFO },
                         ICON_ROW_PX,
-                        hsla_color(if non_zero { theme.status_waiting } else { theme.text_muted }),
+                        hsla_color(if non_zero {
+                            theme.status_waiting
+                        } else {
+                            theme.text_secondary
+                        }),
                     ))
                     .child(
                         div()
@@ -522,7 +537,7 @@ impl AgentPtyTabHost {
             x,
             y,
             cx.listener(|this, _, _, cx| {
-                this.active_menu = None;
+                this.clear_active_menu();
                 cx.notify();
             }),
         )
@@ -537,19 +552,19 @@ impl AgentPtyTabHost {
             let (s_copy, s_paste, s_sel) = (sid.clone(), sid.clone(), sid.clone());
             if has_selection {
                 spec = spec.action_with_icon("agent-ctx-copy", "Copy", icon::COPY, Some("⌘C"), cx.listener(move |this, _, _, cx| {
-                    this.active_menu = None;
+                    this.clear_active_menu();
                     if let Some(c) = this.canvases.get(&s_copy) { let _ = c.update(cx, |v, cx| v.copy_selection(cx)); }
                     cx.notify();
                 }));
             }
             spec = spec
                 .action_with_icon("agent-ctx-paste", "Paste", icon::SEND, Some("⌘V"), cx.listener(move |this, _, _, cx| {
-                    this.active_menu = None;
+                    this.clear_active_menu();
                     if let Some(c) = this.canvases.get(&s_paste) { c.update(cx, |v, cx| v.paste_clipboard(cx)); }
                     cx.notify();
                 }))
                 .action_with_icon("agent-ctx-select-all", "Select All", icon::LIST_FLAT, Some("⌘A"), cx.listener(move |this, _, _, cx| {
-                    this.active_menu = None;
+                    this.clear_active_menu();
                     if let Some(c) = this.canvases.get(&s_sel) { c.update(cx, |v, cx| v.select_all(cx)); }
                     cx.notify();
                 }))
@@ -557,6 +572,8 @@ impl AgentPtyTabHost {
         }
 
         let is_webview = self.ctx.is_session_using_webview(&meta.session_id);
+        let read_only = self.ctx.is_codex_read_only_tab(&meta.session_id);
+        let can_resume_ro = self.ctx.can_resume_read_only_codex(&meta.session_id);
         let can_use_webview = self.ctx.can_session_use_webview(&meta.session_id);
         let (s_copy_id, s_rename) = (sid.clone(), sid.clone());
         let (s_hide, title_rename, ws_hide, delete_meta) = (
@@ -565,38 +582,56 @@ impl AgentPtyTabHost {
 
         spec = spec
             .action_with_icon("agent-menu-copy-id", "Copy Session ID", icon::COPY, None::<&str>, cx.listener(move |this, _, _, cx| {
-                this.active_menu = None;
+                this.clear_active_menu();
                 cx.write_to_clipboard(ClipboardItem::new_string(s_copy_id.as_str().to_owned()));
                 this.ctx.set_status_notice("Copied session ID to clipboard", false);
                 cx.notify();
             }))
             .action_with_icon("agent-menu-rename", "Rename Session…", icon::EDIT, None::<&str>, cx.listener(move |this, _, window, cx| {
-                this.active_menu = None;
                 this.start_inline_rename(s_rename.clone(), title_rename.clone(), window, cx);
+                this.clear_active_menu();
             }));
 
         if is_webview {
             let (s_reload, s_cli, s_dispose) = (sid.clone(), sid.clone(), sid);
-            spec = spec
-                .action_with_icon("agent-menu-reload-webview", "Reload Extension Webview", icon::REFRESH, None::<&str>, cx.listener(move |this, _, _, cx| {
-                    this.active_menu = None;
+            spec = spec.action_with_icon(
+                "agent-menu-reload-webview",
+                if can_resume_ro {
+                    "Resume Session in ADE"
+                } else if read_only {
+                    "Reconnect to Codex"
+                } else {
+                    "Reload Extension Webview"
+                },
+                if can_resume_ro {
+                    icon::DEBUG_RESTART
+                } else {
+                    icon::REFRESH
+                },
+                None::<&str>,
+                cx.listener(move |this, _, _, cx| {
+                    this.clear_active_menu();
                     this.reload_webview_session(&s_reload, cx);
-                }))
-                .action_with_icon("agent-menu-switch-cli", "Switch to CLI Terminal", icon::TERMINAL, None::<&str>, cx.listener(move |this, _, window, cx| {
-                    this.active_menu = None;
+                }),
+            );
+            if !read_only {
+                spec = spec.action_with_icon("agent-menu-switch-cli", "Switch to CLI Terminal", icon::TERMINAL, None::<&str>, cx.listener(move |this, _, window, cx| {
+                    this.clear_active_menu();
                     this.ctx.set_session_cli_terminal_mode(&s_cli, true);
                     this.open_or_focus_session(s_cli.clone(), window, cx);
-                }))
+                }));
+            }
+            spec = spec
                 .separator()
                 .action_with_icon("agent-menu-hide", "Hide from Project", icon::EYE_CLOSED, None::<&str>, cx.listener(move |this, _, _, cx| {
-                    this.active_menu = None;
+                    this.clear_active_menu();
                     if let Err(err) = this.ctx.hide_session(&s_hide, ws_hide.clone()) {
                         this.ctx.set_status_notice(format!("Hide failed: {err}"), true);
                     }
                     cx.notify();
                 }))
                 .action_with_icon("agent-menu-dispose-webview", "Close & Dispose Webview", icon::DEBUG_STOP, None::<&str>, cx.listener(move |this, _, _, cx| {
-                    this.active_menu = None;
+                    this.clear_active_menu();
                     this.ctx.close_and_dispose_webview_session(&s_dispose);
                     this.close_session_tab_view(&s_dispose, cx);
                 }));
@@ -606,18 +641,18 @@ impl AgentPtyTabHost {
             if has_terminal && self.canvases.contains_key(&meta.session_id) {
                 spec = spec
                     .action_with_icon("agent-menu-find", "Find in Terminal", icon::SEARCH, Some("⌘F"), cx.listener(move |this, _, window, cx| {
-                        this.active_menu = None;
+                        this.clear_active_menu();
                         this.open_find_bar(s_find.clone(), window, cx);
                     }))
                     .action_with_icon("agent-menu-clear", "Clear Scrollback", icon::CLEAR_ALL, Some("⌘K"), cx.listener(move |this, _, _, cx| {
-                        this.active_menu = None;
+                        this.clear_active_menu();
                         if let Some(c) = this.canvases.get(&s_clear) { c.update(cx, |v, cx| v.clear_scrollback(cx)); }
                         cx.notify();
                     }));
             }
             if can_use_webview {
                 spec = spec.action_with_icon("agent-menu-switch-webview", "Switch to Extension Webview", icon::SPARKLE, None::<&str>, cx.listener(move |this, _, window, cx| {
-                    this.active_menu = None;
+                    this.clear_active_menu();
                     this.ctx.set_session_cli_terminal_mode(&s_wv, false);
                     this.open_or_focus_session(s_wv.clone(), window, cx);
                 }));
@@ -625,7 +660,7 @@ impl AgentPtyTabHost {
             spec = spec
                 .separator()
                 .action_with_icon("agent-menu-hide", "Hide from Project", icon::EYE_CLOSED, None::<&str>, cx.listener(move |this, _, _, cx| {
-                    this.active_menu = None;
+                    this.clear_active_menu();
                     if let Err(err) = this.ctx.hide_session(&s_hide, ws_hide.clone()) {
                         this.ctx.set_status_notice(format!("Hide failed: {err}"), true);
                     }
@@ -633,7 +668,7 @@ impl AgentPtyTabHost {
                 }));
             if has_terminal && meta.running {
                 spec = spec.action_with_icon("agent-menu-terminate", "Terminate Process", icon::DEBUG_STOP, None::<&str>, cx.listener(move |this, _, _, cx| {
-                    this.active_menu = None;
+                    this.clear_active_menu();
                     let res = this.ctx.terminate_session_pty_in_place(&s_term).or_else(|_| this.ctx.terminate_session_pty(&s_term));
                     if let Err(err) = res {
                         this.ctx.set_status_notice(format!("Terminate failed: {err}"), true);
@@ -646,7 +681,7 @@ impl AgentPtyTabHost {
         spec = spec
             .separator()
             .danger_with_icon("agent-menu-delete", "Delete Permanently…", icon::TRASH, None::<&str>, cx.listener(move |this, _, _, cx| {
-                this.active_menu = None;
+                this.clear_active_menu();
                 this.ctx.open_workbench_overlay(WorkbenchOverlay::DeleteSessionModal {
                     session_id: delete_meta.session_id.clone(),
                     title: delete_meta.title.clone(),
@@ -669,25 +704,30 @@ fn exit_bar_button(
     palette: &ThemePalette,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    let (sec_bg, sec_border, sec_hover) = secondary_button_colors(palette);
     let hover = if primary {
         palette.button_hover_bg()
     } else {
-        rgba_color(palette.tokens.list_hover_bg)
+        sec_hover
     };
     div()
         .id(id)
         .h(sp(22.0))
-        .px(sp(if primary { 10.0 } else { 8.0 }))
+        .px(sp(10.0))
         .rounded(px(4.0))
-        .bg(if primary { palette.button_bg() } else { palette.button_sec_bg() })
-        .when(!primary, |el| el.border_1().border_color(palette.border_subtle()))
+        .bg(if primary { palette.button_bg() } else { sec_bg })
+        .when(!primary, |el| el.border_1().border_color(sec_border))
         .hover(move |s| s.bg(hover))
         .cursor_pointer()
         .flex()
         .items_center()
-        .text_size(sp(11.5))
+        .text_size(sp(12.0))
         .when(primary, |el| el.font_weight(FontWeight::MEDIUM))
-        .text_color(if primary { rgb(0xFFFFFF) } else { palette.text_primary() })
+        .text_color(if primary {
+            rgb(0xFFFFFF)
+        } else {
+            palette.text_primary()
+        })
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(move |ev, window, cx| on_click(ev, window, cx))
         .child(label)

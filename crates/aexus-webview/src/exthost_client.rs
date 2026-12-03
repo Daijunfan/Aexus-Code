@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
 use aexus_contract::{EngineKind, ThemeKind};
 use anyhow::{Context, Result, anyhow};
@@ -76,19 +76,38 @@ pub fn decode_rpc_line(line: &str) -> Result<RpcFrame> {
     let v: Value = serde_json::from_str(line.trim()).context("invalid JSON-RPC line")?;
     if let Some(method) = v.get("method").and_then(Value::as_str) {
         let params = v.get("params").cloned().unwrap_or(Value::Null);
-        return Ok(match v.get("id") {
-            Some(id) => RpcFrame::Request { id: id.clone(), method: method.to_string(), params },
-            None => RpcFrame::Notification { method: method.to_string(), params },
+        return Ok(match v.get("id").filter(|id| !id.is_null()) {
+            Some(id) => RpcFrame::Request {
+                id: id.clone(),
+                method: method.to_string(),
+                params,
+            },
+            None => RpcFrame::Notification {
+                method: method.to_string(),
+                params,
+            },
         });
     }
-    if let Some(id) = v.get("id").and_then(Value::as_u64) {
+    let resp_id = v
+        .get("id")
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            v.get("id")
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<u64>().ok())
+        });
+    if let Some(id) = resp_id {
         let error = v.get("error").map(|e| {
             e.get("message")
                 .and_then(Value::as_str)
                 .map(ToString::to_string)
                 .unwrap_or_else(|| e.to_string())
         });
-        return Ok(RpcFrame::Response { id, result: v.get("result").cloned(), error });
+        return Ok(RpcFrame::Response {
+            id,
+            result: v.get("result").cloned(),
+            error,
+        });
     }
     Err(anyhow!("unrecognized JSON-RPC frame: {line}"))
 }
@@ -230,6 +249,7 @@ pub fn build_augmented_path() -> String {
         dirs_list.push(home.join(".fnm/aliases/default/bin"));
         collect_versioned_bins(&home.join(".nvm/versions/node"), "bin", &mut dirs_list);
         collect_versioned_bins(&home.join(".fnm/node-versions"), "installation/bin", &mut dirs_list);
+        dirs_list.push(home.join(".gemini/bin"));
         dirs_list.push(home.join(".local/bin"));
         dirs_list.push(home.join(".opencode/bin"));
         dirs_list.push(home.join(".cargo/bin"));
@@ -237,6 +257,9 @@ pub fn build_augmented_path() -> String {
         dirs_list.push(home.join("go/bin"));
         dirs_list.push(home.join(".npm-global/bin"));
     }
+    dirs_list.push(PathBuf::from("/Applications/Antigravity.app/Contents/Resources/bin"));
+    dirs_list.push(PathBuf::from("/Applications/Visual Studio Code.app/Contents/Resources/app/bin"));
+    dirs_list.push(PathBuf::from("/Applications/Cursor.app/Contents/Resources/app/bin"));
     dirs_list.push(PathBuf::from("/opt/homebrew/bin"));
     dirs_list.push(PathBuf::from("/opt/homebrew/sbin"));
     dirs_list.push(PathBuf::from("/usr/local/bin"));
@@ -282,6 +305,7 @@ pub fn resolve_node_binary() -> Option<PathBuf> {
 fn detect_system_http_proxy() -> Option<String> {
     let out = std::process::Command::new("/usr/sbin/scutil")
         .arg("--proxy")
+        .stdin(Stdio::null())
         .output()
         .ok()?;
     if !out.status.success() {
@@ -346,15 +370,483 @@ pub fn resolve_exthost_entry() -> Option<PathBuf> {
 
 type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>;
 
-/// Manages a running `node assets/exthost/main.js` child process over NDJSON JSON-RPC 2.0.
-pub struct ExtHostClient {
+const INIT_RPC_TIMEOUT: Duration = Duration::from_secs(15);
+const SET_STATE_RPC_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Monotonic desired vs. acknowledged host state so delayed `init`, transient RPC timeouts,
+/// or rapid Dark/Light Modern toggles always converge idempotently to the latest state.
+#[derive(Clone, Debug, Default)]
+struct ExtHostSyncState {
+    next_rev: u64,
+    init_completed: bool,
+    last_init_result: Option<Value>,
+    storage_root: Option<PathBuf>,
+    desired_theme: Option<(u64, ThemeKind)>,
+    last_sent_theme_rev: u64,
+    acked_theme_rev: u64,
+    acked_theme: Option<ThemeKind>,
+    desired_workspaces: Option<(u64, Vec<Value>)>,
+    last_sent_workspaces_rev: u64,
+    acked_workspaces_rev: u64,
+    acked_workspaces: Option<Vec<Value>>,
+    retry_scheduled: bool,
+    state_rpc_timeout_override: Option<Duration>,
+}
+
+impl ExtHostSyncState {
+    fn next_revision(&mut self) -> u64 {
+        self.next_rev = self.next_rev.wrapping_add(1);
+        self.next_rev
+    }
+
+    fn record_desired_theme(&mut self, kind: ThemeKind) -> u64 {
+        let rev = self.next_revision();
+        self.desired_theme = Some((rev, kind));
+        rev
+    }
+
+    fn record_desired_workspaces(&mut self, folders: Vec<Value>) -> u64 {
+        let rev = self.next_revision();
+        self.desired_workspaces = Some((rev, folders));
+        rev
+    }
+
+    fn prepare_init_snapshot(
+        &mut self,
+        fallback_folders: Vec<Value>,
+        storage_root: &Path,
+        fallback_theme: ThemeKind,
+    ) -> (u64, Vec<Value>, u64, ThemeKind) {
+        self.storage_root = Some(storage_root.to_path_buf());
+        let (ws_rev, ws_folders) = match self.desired_workspaces.clone() {
+            Some((rev, existing)) => (rev, existing),
+            None => {
+                let rev = self.next_revision();
+                self.desired_workspaces = Some((rev, fallback_folders.clone()));
+                (rev, fallback_folders)
+            }
+        };
+        let (theme_rev, theme_kind) = match self.desired_theme {
+            Some((rev, existing)) => (rev, existing),
+            None => {
+                let rev = self.next_revision();
+                self.desired_theme = Some((rev, fallback_theme));
+                (rev, fallback_theme)
+            }
+        };
+        self.last_sent_workspaces_rev = self.last_sent_workspaces_rev.max(ws_rev);
+        self.last_sent_theme_rev = self.last_sent_theme_rev.max(theme_rev);
+        (ws_rev, ws_folders, theme_rev, theme_kind)
+    }
+
+    fn mark_init_acked(
+        &mut self,
+        ws_rev: u64,
+        ws_folders: Vec<Value>,
+        theme_rev: u64,
+        theme_kind: ThemeKind,
+        result: Value,
+    ) {
+        self.init_completed = true;
+        self.last_init_result = Some(result);
+        if ws_rev >= self.acked_workspaces_rev {
+            self.acked_workspaces_rev = ws_rev;
+            self.acked_workspaces = Some(ws_folders);
+        }
+        if theme_rev >= self.acked_theme_rev {
+            self.acked_theme_rev = theme_rev;
+            self.acked_theme = Some(theme_kind);
+        }
+    }
+
+    fn pending_workspaces_to_send(&mut self) -> Option<(u64, Vec<Value>)> {
+        if !self.init_completed {
+            return None;
+        }
+        let (rev, ref folders) = self.desired_workspaces.clone()?;
+        if rev <= self.acked_workspaces_rev {
+            return None;
+        }
+        if self.last_sent_workspaces_rev <= self.acked_workspaces_rev
+            && self.acked_workspaces.as_ref() == Some(folders)
+        {
+            self.acked_workspaces_rev = rev;
+            return None;
+        }
+        self.last_sent_workspaces_rev = self.last_sent_workspaces_rev.max(rev);
+        self.acked_workspaces = None;
+        Some((rev, folders.clone()))
+    }
+
+    fn mark_workspaces_acked(&mut self, rev: u64, folders: Vec<Value>) {
+        if rev >= self.acked_workspaces_rev {
+            self.acked_workspaces_rev = rev;
+            self.acked_workspaces = Some(folders);
+        }
+    }
+
+    fn pending_theme_to_send(&mut self) -> Option<(u64, ThemeKind)> {
+        if !self.init_completed {
+            return None;
+        }
+        let (rev, kind) = self.desired_theme?;
+        if rev <= self.acked_theme_rev {
+            return None;
+        }
+        if self.last_sent_theme_rev <= self.acked_theme_rev && self.acked_theme == Some(kind) {
+            self.acked_theme_rev = rev;
+            return None;
+        }
+        self.last_sent_theme_rev = self.last_sent_theme_rev.max(rev);
+        self.acked_theme = None;
+        Some((rev, kind))
+    }
+
+    fn mark_theme_acked(&mut self, rev: u64, kind: ThemeKind) {
+        if rev >= self.acked_theme_rev {
+            self.acked_theme_rev = rev;
+            self.acked_theme = Some(kind);
+        }
+    }
+
+    fn has_unsynced_state(&self) -> bool {
+        if !self.init_completed {
+            return self.storage_root.is_some();
+        }
+        let ws_dirty = self
+            .desired_workspaces
+            .as_ref()
+            .is_some_and(|(rev, _)| *rev > self.acked_workspaces_rev);
+        let theme_dirty = self
+            .desired_theme
+            .is_some_and(|(rev, _)| rev > self.acked_theme_rev);
+        ws_dirty || theme_dirty
+    }
+
+    fn effective_state_timeout(&self) -> Duration {
+        self.state_rpc_timeout_override
+            .unwrap_or(SET_STATE_RPC_TIMEOUT)
+    }
+}
+
+fn build_workspace_folder_values(workspaces: &[(String, String)]) -> Vec<Value> {
+    workspaces
+        .iter()
+        .filter_map(|(a, b)| {
+            let (p, n) = normalize_workspace_folder(a, b);
+            let trimmed = p.trim();
+            (!trimmed.is_empty()).then(|| json!({ "uri": path_to_file_uri(trimmed), "name": n }))
+        })
+        .collect()
+}
+
+fn default_extension_dirs() -> Vec<String> {
+    let mut ext_dirs = Vec::new();
+    if let Some(home) = dirs::home_dir() {
+        ext_dirs.push(home.join(".vscode/extensions").to_string_lossy().into_owned());
+        ext_dirs.push(home.join(".cursor/extensions").to_string_lossy().into_owned());
+        ext_dirs.push(home.join(".aexus-code/extensions").to_string_lossy().into_owned());
+    }
+    ext_dirs
+}
+
+struct ExtHostRpcCore {
+    rt: tokio::runtime::Handle,
     stdin: Arc<Mutex<ChildStdin>>,
     pending: PendingMap,
     next_id: AtomicU64,
     alive: Arc<AtomicBool>,
-    #[cfg_attr(not(unix), allow(dead_code))]
-    child_pid: Option<u32>,
-    _child: Mutex<Option<Child>>,
+    shutting_down: Arc<AtomicBool>,
+    exit_notified: Arc<AtomicBool>,
+    unreaped_pgid: Arc<AtomicU32>,
+    inbound_tx: mpsc::UnboundedSender<ExtHostInboundEvent>,
+    stderr_tail: Arc<std::sync::Mutex<Vec<String>>>,
+    child: Arc<Mutex<Option<Child>>>,
+    sync_state: std::sync::Mutex<ExtHostSyncState>,
+    sync_gate: Mutex<()>,
+}
+
+impl ExtHostRpcCore {
+    fn is_alive(&self) -> bool {
+        if !self.alive.load(Ordering::Acquire) || self.shutting_down.load(Ordering::Acquire) {
+            return false;
+        }
+        if let Ok(mut guard) = self.child.try_lock()
+            && let Some(ref mut ch) = *guard
+            && let Ok(Some(_)) = ch.try_wait()
+        {
+            self.unreaped_pgid.store(0, Ordering::Release);
+            *guard = None;
+            self.alive.store(false, Ordering::Release);
+            return false;
+        }
+        true
+    }
+
+    async fn request_inner(
+        &self,
+        method: &str,
+        params: Value,
+        wait: Duration,
+        allow_during_shutdown: bool,
+    ) -> Result<Value> {
+        if allow_during_shutdown {
+            if !self.alive.load(Ordering::Acquire) {
+                return Err(anyhow!("aexus-exthost process is not running"));
+            }
+        } else if !self.is_alive() {
+            return Err(anyhow!("aexus-exthost process is not running"));
+        }
+        let id = self.next_id.fetch_add(1, Ordering::AcqRel);
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().await.insert(id, tx);
+
+        let encoded = encode_rpc_request(id, method, params)?;
+        let write_res = {
+            let mut stdin = self.stdin.lock().await;
+            match stdin.write_all(encoded.as_bytes()).await {
+                Ok(()) => stdin.flush().await,
+                Err(err) => Err(err),
+            }
+        };
+        if let Err(err) = write_res {
+            self.pending.lock().await.remove(&id);
+            finalize_exthost_exit(
+                &self.alive,
+                &self.shutting_down,
+                &self.exit_notified,
+                &self.unreaped_pgid,
+                &self.child,
+                &self.pending,
+                &self.stderr_tail,
+                &self.inbound_tx,
+                &format!("aexus-exthost stdin broken ({err})"),
+            )
+            .await;
+            return Err(err.into());
+        }
+        match timeout(wait, rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err(anyhow!("exthost request `{method}` cancelled")),
+            Err(_) => {
+                self.pending.lock().await.remove(&id);
+                Err(anyhow!(
+                    "exthost request `{method}` timed out after {}ms",
+                    wait.as_millis()
+                ))
+            }
+        }
+    }
+
+    async fn notify(&self, method: &str, params: Value) -> Result<()> {
+        if !self.is_alive() {
+            return Err(anyhow!("aexus-exthost process is not running"));
+        }
+        let encoded = encode_rpc_notification(method, params)?;
+        let write_res = {
+            let mut stdin = self.stdin.lock().await;
+            match stdin.write_all(encoded.as_bytes()).await {
+                Ok(()) => stdin.flush().await,
+                Err(err) => Err(err),
+            }
+        };
+        if let Err(err) = write_res {
+            finalize_exthost_exit(
+                &self.alive,
+                &self.shutting_down,
+                &self.exit_notified,
+                &self.unreaped_pgid,
+                &self.child,
+                &self.pending,
+                &self.stderr_tail,
+                &self.inbound_tx,
+                &format!("aexus-exthost stdin broken ({err})"),
+            )
+            .await;
+            return Err(err.into());
+        }
+        Ok(())
+    }
+
+    fn has_unsynced_state(&self) -> bool {
+        self.sync_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .has_unsynced_state()
+    }
+
+    fn state_rpc_timeout(&self) -> Duration {
+        self.sync_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .effective_state_timeout()
+    }
+
+    /// Must be called while holding `self.sync_gate`. Replays any unacknowledged `init`,
+    /// `workspaceFolders`, and `themeKind` updates in deterministic revision order.
+    async fn flush_pending_state_locked(self: &Arc<Self>, wait: Duration) -> Result<()> {
+        if !self.is_alive() {
+            return Err(anyhow!("aexus-exthost process is not running"));
+        }
+
+        // 1. Replay `exthost.init` if a previous `init` attempt timed out while the child stayed alive.
+        let uninit_snapshot = {
+            let mut st = self.sync_state.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.init_completed
+                && let Some(storage_root) = st.storage_root.clone()
+            {
+                let folders = st
+                    .desired_workspaces
+                    .as_ref()
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or_default();
+                let theme = st
+                    .desired_theme
+                    .map(|(_, k)| k)
+                    .unwrap_or(ThemeKind::Dark);
+                let (ws_rev, eff_ws, th_rev, eff_th) =
+                    st.prepare_init_snapshot(folders, &storage_root, theme);
+                Some((storage_root, ws_rev, eff_ws, th_rev, eff_th))
+            } else {
+                None
+            }
+        };
+        if let Some((storage_root, ws_rev, eff_ws, th_rev, eff_th)) = uninit_snapshot {
+            let init_wait = wait.max(
+                self.sync_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .state_rpc_timeout_override
+                    .unwrap_or(INIT_RPC_TIMEOUT),
+            );
+            let res = self
+                .request_inner(
+                    "exthost.init",
+                    json!({
+                        "workspaceFolders": eff_ws.clone(),
+                        "extensionDirs": default_extension_dirs(),
+                        "storageRoot": storage_root.to_string_lossy(),
+                        "themeKind": theme_kind_str(eff_th),
+                        "locale": "en",
+                        "appName": "Aexus Code",
+                    }),
+                    init_wait,
+                    false,
+                )
+                .await;
+            match res {
+                Ok(val) => {
+                    let mut st = self.sync_state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.mark_init_acked(ws_rev, eff_ws, th_rev, eff_th, val);
+                }
+                Err(err) => {
+                    self.schedule_background_replay();
+                    return Err(err);
+                }
+            }
+        }
+
+        // 2. Replay latest `workspaceFolders` until desired revision is acknowledged.
+        loop {
+            let next_ws = {
+                let mut st = self.sync_state.lock().unwrap_or_else(|e| e.into_inner());
+                st.pending_workspaces_to_send()
+            };
+            let Some((rev, folders)) = next_ws else {
+                break;
+            };
+            match self
+                .request_inner(
+                    "exthost.setWorkspaceFolders",
+                    json!({ "workspaceFolders": folders.clone() }),
+                    wait,
+                    false,
+                )
+                .await
+            {
+                Ok(_) => {
+                    let mut st = self.sync_state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.mark_workspaces_acked(rev, folders);
+                }
+                Err(err) => {
+                    self.schedule_background_replay();
+                    return Err(err);
+                }
+            }
+        }
+
+        // 3. Replay latest `themeKind` until desired revision is acknowledged.
+        loop {
+            let next_theme = {
+                let mut st = self.sync_state.lock().unwrap_or_else(|e| e.into_inner());
+                st.pending_theme_to_send()
+            };
+            let Some((rev, kind)) = next_theme else {
+                break;
+            };
+            match self
+                .request_inner(
+                    "exthost.setTheme",
+                    json!({ "themeKind": theme_kind_str(kind) }),
+                    wait,
+                    false,
+                )
+                .await
+            {
+                Ok(_) => {
+                    let mut st = self.sync_state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.mark_theme_acked(rev, kind);
+                }
+                Err(err) => {
+                    self.schedule_background_replay();
+                    return Err(err);
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn schedule_background_replay(self: &Arc<Self>) {
+        if !self.is_alive() {
+            return;
+        }
+        {
+            let mut st = self.sync_state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.retry_scheduled || !st.has_unsynced_state() {
+                return;
+            }
+            st.retry_scheduled = true;
+        }
+        let weak: Weak<Self> = Arc::downgrade(self);
+        self.rt.spawn(async move {
+            for delay_ms in [120_u64, 350, 900, 2_000] {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                let Some(core) = weak.upgrade() else {
+                    return;
+                };
+                if !core.is_alive() || !core.has_unsynced_state() {
+                    break;
+                }
+                let _gate = core.sync_gate.lock().await;
+                let wait = core.state_rpc_timeout();
+                if core.flush_pending_state_locked(wait).await.is_ok()
+                    && !core.has_unsynced_state()
+                {
+                    break;
+                }
+            }
+            if let Some(core) = weak.upgrade() {
+                let mut st = core.sync_state.lock().unwrap_or_else(|e| e.into_inner());
+                st.retry_scheduled = false;
+            }
+        });
+    }
+}
+
+/// Manages a running `node assets/exthost/main.js` child process over NDJSON JSON-RPC 2.0.
+pub struct ExtHostClient {
+    core: Arc<ExtHostRpcCore>,
 }
 
 impl ExtHostClient {
@@ -402,19 +894,86 @@ impl ExtHostClient {
         #[cfg(unix)]
         cmd.process_group(0);
 
-        let mut child = cmd.spawn().with_context(|| {
-            format!("failed to spawn {} {}", node_bin.display(), entry_script.display())
+        let mut spawned = cmd.spawn().with_context(|| {
+            format!(
+                "failed to spawn {} {}",
+                node_bin.display(),
+                entry_script.display()
+            )
         })?;
-        let child_pid = child.id();
+        let child_pid = spawned.id();
         let stdin = Arc::new(Mutex::new(
-            child.stdin.take().ok_or_else(|| anyhow!("exthost child stdin unavailable"))?,
+            spawned
+                .stdin
+                .take()
+                .ok_or_else(|| anyhow!("exthost child stdin unavailable"))?,
         ));
-        let stdout = child.stdout.take().ok_or_else(|| anyhow!("exthost child stdout unavailable"))?;
-        let stderr = child.stderr.take();
+        let stdout = spawned
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow!("exthost child stdout unavailable"))?;
+        let stderr = spawned.stderr.take();
+        let child = Arc::new(Mutex::new(Some(spawned)));
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let alive = Arc::new(AtomicBool::new(true));
+        let shutting_down = Arc::new(AtomicBool::new(false));
+        let exit_notified = Arc::new(AtomicBool::new(false));
+        let unreaped_pgid = Arc::new(AtomicU32::new(child_pid.unwrap_or(0)));
+        let stderr_tail: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
 
-        let (r_stdin, r_pending, r_alive) = (Arc::clone(&stdin), Arc::clone(&pending), Arc::clone(&alive));
+        // Dedicated non-blocking reply writer so stdout draining can never deadlock on stdin.
+        let (reply_tx, mut reply_rx) = mpsc::unbounded_channel::<String>();
+        let reply_stdin = Arc::clone(&stdin);
+        rt.spawn(async move {
+            while let Some(encoded) = reply_rx.recv().await {
+                let mut guard = reply_stdin.lock().await;
+                if guard.write_all(encoded.as_bytes()).await.is_err() {
+                    break;
+                }
+                if guard.flush().await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        if let Some(stderr) = stderr {
+            let se_tail = Arc::clone(&stderr_tail);
+            rt.spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    debug!(target: "aexus_webview::exthost_stderr", "{line}");
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty()
+                        && let Ok(mut guard) = se_tail.lock()
+                    {
+                        if guard.len() >= 8 {
+                            guard.remove(0);
+                        }
+                        let mut capped = trimmed.to_owned();
+                        if capped.len() > 240 {
+                            let mut cut = 240;
+                            while cut > 0 && !capped.is_char_boundary(cut) {
+                                cut -= 1;
+                            }
+                            capped.truncate(cut);
+                        }
+                        guard.push(capped);
+                    }
+                }
+            });
+        }
+
+        let (r_pending, r_alive, r_shut, r_exit, r_pgid, r_child, r_stderr, r_tx) = (
+            Arc::clone(&pending),
+            Arc::clone(&alive),
+            Arc::clone(&shutting_down),
+            Arc::clone(&exit_notified),
+            Arc::clone(&unreaped_pgid),
+            Arc::clone(&child),
+            Arc::clone(&stderr_tail),
+            inbound_tx.clone(),
+        );
         rt.spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
@@ -431,87 +990,132 @@ impl ExtHostClient {
                         }
                     }
                     Ok(RpcFrame::Notification { method, params }) => {
-                        dispatch_inbound(&method, &params, &inbound_tx);
+                        dispatch_inbound(&method, &params, &r_tx);
                     }
                     Ok(RpcFrame::Request { id, method, params }) => {
-                        let reply = handle_inbound_request(&method, &params, &inbound_tx);
+                        let reply = handle_inbound_request(&method, &params, &r_tx);
                         if let Ok(encoded) = encode_rpc_response(&id, reply) {
-                            let mut guard = r_stdin.lock().await;
-                            let _ = guard.write_all(encoded.as_bytes()).await;
-                            let _ = guard.flush().await;
+                            let _ = reply_tx.send(encoded);
                         }
                     }
                     Err(err) => debug!(target: "aexus_webview::exthost", "non-RPC stdout: {err}"),
                 }
             }
-            r_alive.store(false, Ordering::Release);
-            for (_, tx) in r_pending.lock().await.drain() {
-                let _ = tx.send(Err(anyhow!("aexus-exthost process exited unexpectedly")));
-            }
-            let _ = inbound_tx.send(ExtHostInboundEvent::Exited {
-                reason: "aexus-exthost stdout closed".to_string(),
-            });
+            finalize_exthost_exit(
+                &r_alive,
+                &r_shut,
+                &r_exit,
+                &r_pgid,
+                &r_child,
+                &r_pending,
+                &r_stderr,
+                &r_tx,
+                "aexus-exthost stdout closed",
+            )
+            .await;
         });
 
-        if let Some(stderr) = stderr {
-            rt.spawn(async move {
-                let mut lines = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    debug!(target: "aexus_webview::exthost_stderr", "{line}");
+        // Periodic non-blocking process liveness check so crashes are detected even if
+        // a spawned engine grandchild still holds an inherited stdout pipe descriptor open.
+        let (w_alive, w_shut, w_exit, w_pgid, w_child, w_pending, w_stderr, w_tx) = (
+            Arc::clone(&alive),
+            Arc::clone(&shutting_down),
+            Arc::clone(&exit_notified),
+            Arc::clone(&unreaped_pgid),
+            Arc::clone(&child),
+            Arc::clone(&pending),
+            Arc::clone(&stderr_tail),
+            inbound_tx.clone(),
+        );
+        rt.spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(500));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            interval.tick().await;
+            while w_alive.load(Ordering::Acquire) && !w_shut.load(Ordering::Acquire) {
+                interval.tick().await;
+                if !w_alive.load(Ordering::Acquire) || w_shut.load(Ordering::Acquire) {
+                    break;
                 }
-            });
-        }
+                let exited_opt = if let Ok(mut guard) = w_child.try_lock()
+                    && let Some(ref mut ch) = *guard
+                {
+                    let res = ch.try_wait().ok().flatten();
+                    if res.is_some() {
+                        w_pgid.store(0, Ordering::Release);
+                        *guard = None;
+                    }
+                    res
+                } else {
+                    None
+                };
+                if let Some(status) = exited_opt {
+                    finalize_exthost_exit(
+                        &w_alive,
+                        &w_shut,
+                        &w_exit,
+                        &w_pgid,
+                        &w_child,
+                        &w_pending,
+                        &w_stderr,
+                        &w_tx,
+                        &format!("aexus-exthost process exited ({status})"),
+                    )
+                    .await;
+                    break;
+                }
+            }
+        });
 
         Ok(Self {
-            stdin,
-            pending,
-            next_id: AtomicU64::new(1),
-            alive,
-            child_pid,
-            _child: Mutex::new(Some(child)),
+            core: Arc::new(ExtHostRpcCore {
+                rt: rt.clone(),
+                stdin,
+                pending,
+                next_id: AtomicU64::new(1),
+                alive,
+                shutting_down,
+                exit_notified,
+                unreaped_pgid,
+                inbound_tx,
+                stderr_tail,
+                child,
+                sync_state: std::sync::Mutex::new(ExtHostSyncState::default()),
+                sync_gate: Mutex::new(()),
+            }),
         })
     }
 
     pub fn is_alive(&self) -> bool {
-        self.alive.load(Ordering::Acquire)
+        self.core.is_alive()
     }
 
     pub async fn request(&self, method: &str, params: Value, wait: Duration) -> Result<Value> {
-        if !self.is_alive() {
-            return Err(anyhow!("aexus-exthost process is not running"));
-        }
-        let id = self.next_id.fetch_add(1, Ordering::AcqRel);
-        let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(id, tx);
-
-        let encoded = encode_rpc_request(id, method, params)?;
-        {
-            let mut stdin = self.stdin.lock().await;
-            if let Err(err) = stdin.write_all(encoded.as_bytes()).await {
-                self.pending.lock().await.remove(&id);
-                return Err(err.into());
-            }
-            let _ = stdin.flush().await;
-        }
-        match timeout(wait, rx).await {
-            Ok(Ok(res)) => res,
-            Ok(Err(_)) => Err(anyhow!("exthost request `{method}` cancelled")),
-            Err(_) => {
-                self.pending.lock().await.remove(&id);
-                Err(anyhow!("exthost request `{method}` timed out after {}ms", wait.as_millis()))
-            }
-        }
+        self.core.request_inner(method, params, wait, false).await
     }
 
     pub async fn notify(&self, method: &str, params: Value) -> Result<()> {
-        if !self.is_alive() {
-            return Ok(());
+        self.core.notify(method, params).await
+    }
+
+    async fn ensure_synced_best_effort(&self) {
+        if !self.is_alive() || !self.core.has_unsynced_state() {
+            return;
         }
-        let encoded = encode_rpc_notification(method, params)?;
-        let mut stdin = self.stdin.lock().await;
-        stdin.write_all(encoded.as_bytes()).await?;
-        let _ = stdin.flush().await;
-        Ok(())
+        let _gate = self.core.sync_gate.lock().await;
+        if self.core.has_unsynced_state() {
+            let wait = self.core.state_rpc_timeout();
+            let _ = self.core.flush_pending_state_locked(wait).await;
+        }
+    }
+
+    #[cfg(test)]
+    fn set_state_rpc_timeout_for_test(&self, timeout_override: Option<Duration>) {
+        let mut st = self
+            .core
+            .sync_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        st.state_rpc_timeout_override = timeout_override;
     }
 
     pub async fn init(
@@ -520,31 +1124,84 @@ impl ExtHostClient {
         storage_root: &Path,
         theme_kind: ThemeKind,
     ) -> Result<Value> {
-        let folders: Vec<Value> = workspaces
-            .iter()
-            .map(|(a, b)| {
-                let (p, n) = normalize_workspace_folder(a, b);
-                json!({ "uri": path_to_file_uri(p), "name": n })
-            })
-            .collect();
-        let mut ext_dirs = Vec::new();
-        if let Some(home) = dirs::home_dir() {
-            ext_dirs.push(home.join(".vscode/extensions").to_string_lossy().into_owned());
-            ext_dirs.push(home.join(".aexus-code/extensions").to_string_lossy().into_owned());
+        let folders = build_workspace_folder_values(workspaces);
+        let _gate = self.core.sync_gate.lock().await;
+
+        let already_init = {
+            let mut st = self
+                .core
+                .sync_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            st.storage_root = Some(storage_root.to_path_buf());
+            if st.init_completed {
+                if st.acked_workspaces.as_ref() != Some(&folders) {
+                    st.record_desired_workspaces(folders.clone());
+                }
+                if st.acked_theme != Some(theme_kind) {
+                    st.record_desired_theme(theme_kind);
+                }
+                Some(st.last_init_result.clone().unwrap_or_else(|| json!({ "ok": true })))
+            } else {
+                None
+            }
+        };
+        if let Some(prev_res) = already_init {
+            let wait = self.core.state_rpc_timeout();
+            self.core.flush_pending_state_locked(wait).await?;
+            return Ok(prev_res);
         }
-        self.request(
-            "exthost.init",
-            json!({
-                "workspaceFolders": folders,
-                "extensionDirs": ext_dirs,
-                "storageRoot": storage_root.to_string_lossy(),
-                "themeKind": theme_kind_str(theme_kind),
-                "locale": "en",
-                "appName": "Aexus Code",
-            }),
-            Duration::from_secs(15),
-        )
-        .await
+
+        let (ws_rev, eff_ws, th_rev, eff_th, init_wait) = {
+            let mut st = self
+                .core
+                .sync_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let (ws_rev, eff_ws, th_rev, eff_th) =
+                st.prepare_init_snapshot(folders, storage_root, theme_kind);
+            let wait = st.state_rpc_timeout_override.unwrap_or(INIT_RPC_TIMEOUT);
+            (ws_rev, eff_ws, th_rev, eff_th, wait)
+        };
+
+        let init_res = self
+            .core
+            .request_inner(
+                "exthost.init",
+                json!({
+                    "workspaceFolders": eff_ws.clone(),
+                    "extensionDirs": default_extension_dirs(),
+                    "storageRoot": storage_root.to_string_lossy(),
+                    "themeKind": theme_kind_str(eff_th),
+                    "locale": "en",
+                    "appName": "Aexus Code",
+                }),
+                init_wait,
+                false,
+            )
+            .await;
+
+        match init_res {
+            Ok(val) => {
+                {
+                    let mut st = self
+                        .core
+                        .sync_state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    st.mark_init_acked(ws_rev, eff_ws, th_rev, eff_th, val.clone());
+                }
+                if self.core.has_unsynced_state() {
+                    let wait = self.core.state_rpc_timeout();
+                    let _ = self.core.flush_pending_state_locked(wait).await;
+                }
+                Ok(val)
+            }
+            Err(err) => {
+                self.core.schedule_background_replay();
+                Err(err)
+            }
+        }
     }
 
     pub async fn open_engine_session(
@@ -557,6 +1214,7 @@ impl ExtHostClient {
         title: &str,
         read_only: bool,
     ) -> Result<OpenEngineSessionResult> {
+        self.ensure_synced_best_effort().await;
         let value = self
             .request(
                 "exthost.openEngineSession",
@@ -577,24 +1235,60 @@ impl ExtHostClient {
     }
 
     pub async fn set_workspace_folders(&self, workspaces: &[(String, String)]) -> Result<()> {
-        let folders: Vec<Value> = workspaces
-            .iter()
-            .map(|(a, b)| {
-                let (p, n) = normalize_workspace_folder(a, b);
-                json!({ "uri": path_to_file_uri(p), "name": n })
-            })
-            .collect();
-        let _ = self
-            .request("exthost.setWorkspaceFolders", json!({ "workspaceFolders": folders }), Duration::from_secs(5))
-            .await?;
-        Ok(())
+        let folders = build_workspace_folder_values(workspaces);
+        {
+            let mut st = self
+                .core
+                .sync_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            st.record_desired_workspaces(folders);
+        }
+        if !self.is_alive() {
+            return Err(anyhow!("aexus-exthost process is not running"));
+        }
+        let _gate = self.core.sync_gate.lock().await;
+        let ready_for_rpc = {
+            let st = self
+                .core
+                .sync_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            st.init_completed || st.storage_root.is_some()
+        };
+        if !ready_for_rpc {
+            return Ok(());
+        }
+        let wait = self.core.state_rpc_timeout();
+        self.core.flush_pending_state_locked(wait).await
     }
 
     pub async fn set_theme(&self, theme_kind: ThemeKind) -> Result<()> {
-        let _ = self
-            .request("exthost.setTheme", json!({ "themeKind": theme_kind_str(theme_kind) }), Duration::from_secs(5))
-            .await?;
-        Ok(())
+        {
+            let mut st = self
+                .core
+                .sync_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            st.record_desired_theme(theme_kind);
+        }
+        if !self.is_alive() {
+            return Err(anyhow!("aexus-exthost process is not running"));
+        }
+        let _gate = self.core.sync_gate.lock().await;
+        let ready_for_rpc = {
+            let st = self
+                .core
+                .sync_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            st.init_completed || st.storage_root.is_some()
+        };
+        if !ready_for_rpc {
+            return Ok(());
+        }
+        let wait = self.core.state_rpc_timeout();
+        self.core.flush_pending_state_locked(wait).await
     }
 
     pub async fn dispose_webview(&self, webview_id: &str) -> Result<()> {
@@ -605,11 +1299,13 @@ impl ExtHostClient {
     }
 
     pub async fn did_receive_message(&self, webview_id: &str, message: Value) -> Result<()> {
+        self.ensure_synced_best_effort().await;
         self.notify("webview.didReceiveMessage", json!({ "webviewId": webview_id, "message": message }))
             .await
     }
 
     pub async fn did_change_visibility(&self, webview_id: &str, visible: bool, active: bool) -> Result<()> {
+        self.ensure_synced_best_effort().await;
         self.notify("webview.didChangeVisibility", json!({ "webviewId": webview_id, "visible": visible, "active": active }))
             .await
     }
@@ -628,33 +1324,128 @@ impl ExtHostClient {
     }
 
     pub async fn shutdown(&self) {
-        if self.is_alive() {
-            let _ = self.request("exthost.shutdown", json!({}), Duration::from_secs(3)).await;
+        self.core.shutting_down.store(true, Ordering::Release);
+        self.core.exit_notified.store(true, Ordering::Release);
+        if self.core.alive.load(Ordering::Acquire) {
+            let _ = self
+                .core
+                .request_inner(
+                    "exthost.shutdown",
+                    json!({}),
+                    Duration::from_millis(800),
+                    true,
+                )
+                .await;
         }
-        self.alive.store(false, Ordering::Release);
-        self.terminate_process_group();
-        if let Some(mut child) = self._child.lock().await.take() {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+        self.core.alive.store(false, Ordering::Release);
+        for (_, tx) in self.core.pending.lock().await.drain() {
+            let _ = tx.send(Err(anyhow!("aexus-exthost shut down")));
         }
-    }
-
-    fn terminate_process_group(&self) {
-        #[cfg(unix)]
-        if let Some(pid) = self.child_pid
-            && pid > 1
-        {
-            unsafe {
-                let _ = libc::killpg(pid as libc::pid_t, libc::SIGTERM);
+        if let Some(mut child) = self.core.child.lock().await.take() {
+            if child.try_wait().ok().flatten().is_some() {
+                self.core.unreaped_pgid.store(0, Ordering::Release);
+            } else {
+                let pgid = self.core.unreaped_pgid.load(Ordering::Acquire);
+                if pgid > 1 {
+                    terminate_process_group(pgid, false);
+                }
+                let _ = child.kill().await;
+                if pgid > 1 {
+                    terminate_process_group(pgid, true);
+                }
+                let _ = timeout(Duration::from_millis(300), child.wait()).await;
+                self.core.unreaped_pgid.store(0, Ordering::Release);
             }
+        } else {
+            self.core.unreaped_pgid.store(0, Ordering::Release);
         }
     }
 }
 
 impl Drop for ExtHostClient {
     fn drop(&mut self) {
-        self.alive.store(false, Ordering::Release);
-        self.terminate_process_group();
+        self.core.shutting_down.store(true, Ordering::Release);
+        self.core.alive.store(false, Ordering::Release);
+        // Only signal if Child has never been reaped; prevents recycled-PID killpg hazards.
+        let pgid = self.core.unreaped_pgid.swap(0, Ordering::AcqRel);
+        if pgid > 1 {
+            terminate_process_group(pgid, false);
+        }
+    }
+}
+
+fn terminate_process_group(
+    #[cfg_attr(not(unix), allow(unused_variables))] pgid_u32: u32,
+    #[cfg_attr(not(unix), allow(unused_variables))] force: bool,
+) {
+    #[cfg(unix)]
+    if pgid_u32 > 1
+        && let Ok(pgid) = libc::pid_t::try_from(pgid_u32)
+    {
+        let sig = if force { libc::SIGKILL } else { libc::SIGTERM };
+        unsafe {
+            let _ = libc::killpg(pgid, sig);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finalize_exthost_exit(
+    alive: &AtomicBool,
+    shutting_down: &AtomicBool,
+    exit_notified: &AtomicBool,
+    unreaped_pgid: &AtomicU32,
+    child_slot: &Mutex<Option<Child>>,
+    pending: &PendingMap,
+    stderr_tail: &std::sync::Mutex<Vec<String>>,
+    inbound_tx: &mpsc::UnboundedSender<ExtHostInboundEvent>,
+    fallback_reason: &str,
+) {
+    alive.store(false, Ordering::Release);
+    if exit_notified
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+
+    let is_shutting_down = shutting_down.load(Ordering::Acquire);
+    let exit_status = {
+        let mut guard = child_slot.lock().await;
+        if let Some(ref mut ch) = *guard {
+            let pgid = unreaped_pgid.load(Ordering::Acquire);
+            if !is_shutting_down && pgid > 1 {
+                terminate_process_group(pgid, false);
+            }
+            let st = ch.try_wait().ok().flatten();
+            if st.is_some() {
+                unreaped_pgid.store(0, Ordering::Release);
+                *guard = None;
+            }
+            st
+        } else {
+            unreaped_pgid.store(0, Ordering::Release);
+            None
+        }
+    };
+
+    let last_err = stderr_tail
+        .lock()
+        .ok()
+        .and_then(|lines| lines.last().cloned());
+
+    let reason = match (exit_status, last_err) {
+        (Some(st), Some(err)) => format!("aexus-exthost exited ({st}): {err}"),
+        (Some(st), None) => format!("aexus-exthost exited ({st})"),
+        (None, Some(err)) => format!("{fallback_reason}: {err}"),
+        (None, None) => fallback_reason.to_string(),
+    };
+
+    for (_, tx) in pending.lock().await.drain() {
+        let _ = tx.send(Err(anyhow!("{reason}")));
+    }
+    if !is_shutting_down {
+        let _ = inbound_tx.send(ExtHostInboundEvent::Exited { reason });
     }
 }
 
@@ -876,6 +1667,21 @@ mod tests {
             decode_rpc_line(err_line).unwrap(),
             RpcFrame::Response { id: 9, result: None, error: Some("boom".to_string()) }
         );
+
+        let null_id_notif = r#"{"jsonrpc":"2.0","id":null,"method":"log.output","params":{"text":"hi"}}"#;
+        assert_eq!(
+            decode_rpc_line(null_id_notif).unwrap(),
+            RpcFrame::Notification {
+                method: "log.output".to_string(),
+                params: json!({ "text": "hi" }),
+            }
+        );
+
+        let str_id_resp = r#"{"jsonrpc":"2.0","id":"17","result":{"ok":true}}"#;
+        assert_eq!(
+            decode_rpc_line(str_id_resp).unwrap(),
+            RpcFrame::Response { id: 17, result: Some(json!({ "ok": true })), error: None }
+        );
     }
 
     #[test]
@@ -950,11 +1756,13 @@ mod tests {
     #[test]
     fn build_augmented_path_includes_cli_and_node_dirs() {
         let p = build_augmented_path();
+        assert!(p.contains("/Applications/Antigravity.app/Contents/Resources/bin"));
         assert!(p.contains("/opt/homebrew/bin"));
         assert!(p.contains("/opt/homebrew/sbin"));
         assert!(p.contains("/usr/local/bin"));
         assert!(p.contains("/usr/local/sbin"));
         if let Some(home) = dirs::home_dir() {
+            assert!(p.contains(&home.join(".gemini/bin").to_string_lossy().into_owned()));
             assert!(p.contains(&home.join(".local/bin").to_string_lossy().into_owned()));
             assert!(p.contains(&home.join(".opencode/bin").to_string_lossy().into_owned()));
             assert!(p.contains(&home.join(".npm-global/bin").to_string_lossy().into_owned()));
@@ -962,5 +1770,158 @@ mod tests {
             assert!(p.contains(&home.join(".bun/bin").to_string_lossy().into_owned()));
             assert!(p.contains(&home.join("go/bin").to_string_lossy().into_owned()));
         }
+    }
+
+    #[test]
+    fn sync_state_preserves_pre_init_mid_init_and_timeout_theme_workspace_convergence() {
+        let mut st = ExtHostSyncState::default();
+
+        // 1. Pre-init `set_theme(Light)` + `set_workspace_folders` wins over stale init fallback
+        st.record_desired_theme(ThemeKind::Light);
+        let ws_v1 = build_workspace_folder_values(&[(
+            "/Users/djf/proj-a".to_string(),
+            "proj-a".to_string(),
+        )]);
+        st.record_desired_workspaces(ws_v1.clone());
+
+        let (ws_rev, eff_ws, th_rev, eff_th) =
+            st.prepare_init_snapshot(Vec::new(), Path::new("/tmp/exthost-store"), ThemeKind::Dark);
+        assert_eq!(eff_th, ThemeKind::Light);
+        assert_eq!(eff_ws, ws_v1);
+
+        // 2. Concurrent `set_theme(Dark)` arrives while `exthost.init` is in flight
+        let mid_rev = st.record_desired_theme(ThemeKind::Dark);
+        st.mark_init_acked(ws_rev, eff_ws, th_rev, eff_th, json!({ "assetPort": 1 }));
+        assert!(st.has_unsynced_state());
+        assert_eq!(st.pending_workspaces_to_send(), None);
+        assert_eq!(st.pending_theme_to_send(), Some((mid_rev, ThemeKind::Dark)));
+        st.mark_theme_acked(mid_rev, ThemeKind::Dark);
+        assert!(!st.has_unsynced_state());
+
+        // 3. Timed-out `set_theme(Light)` followed by `set_theme(Dark)` must still replay Dark
+        //    so a late-processed `setTheme(light)` on stdin can never leave exthost on Light.
+        let r_light = st.record_desired_theme(ThemeKind::Light);
+        assert_eq!(st.pending_theme_to_send(), Some((r_light, ThemeKind::Light)));
+        // Simulate RPC timeout: `mark_theme_acked` is NOT called.
+        assert!(st.has_unsynced_state());
+        let r_dark = st.record_desired_theme(ThemeKind::Dark);
+        assert_eq!(
+            st.pending_theme_to_send(),
+            Some((r_dark, ThemeKind::Dark)),
+            "must force wire replay after intermediate timeout even if returning to prior theme"
+        );
+        st.mark_theme_acked(r_dark, ThemeKind::Dark);
+        assert!(!st.has_unsynced_state());
+    }
+
+    #[test]
+    fn exthost_client_replays_timed_out_theme_and_workspaces_before_open_session() {
+        let Some(node_bin) = resolve_node_binary() else {
+            return;
+        };
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "aexus-exthost-sync-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let script_path = tmp_dir.join("mock_exthost.js");
+        let mock_js = r#"
+const readline = require('node:readline');
+let themeKind = 'dark';
+let workspaceFolders = [];
+let slowThemeOnce = true;
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const msg = JSON.parse(trimmed);
+  if (msg.method === 'exthost.init') {
+    themeKind = msg.params.themeKind || 'dark';
+    workspaceFolders = msg.params.workspaceFolders || [];
+    setTimeout(() => {
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { assetPort: 9999 } }) + '\n');
+    }, 35);
+  } else if (msg.method === 'exthost.setTheme') {
+    if (slowThemeOnce) {
+      slowThemeOnce = false;
+      // Intentionally exceed 45ms test timeout without applying so replay is verified
+      return;
+    }
+    themeKind = msg.params.themeKind;
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { ok: true } }) + '\n');
+  } else if (msg.method === 'exthost.setWorkspaceFolders') {
+    workspaceFolders = msg.params.workspaceFolders || [];
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { ok: true } }) + '\n');
+  } else if (msg.method === 'exthost.openEngineSession') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        ok: true,
+        webviewId: 'wv-1',
+        extensionId: 'mock.ext',
+        title: `${themeKind}:${workspaceFolders.length}`
+      }
+    }) + '\n');
+  } else if (msg.method === 'exthost.shutdown') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { ok: true } }) + '\n');
+    setTimeout(() => process.exit(0), 10);
+  }
+});
+"#;
+        std::fs::write(&script_path, mock_js).unwrap();
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let client = Arc::new(
+                ExtHostClient::spawn_with_paths(rt.handle(), &node_bin, &script_path, tx).unwrap(),
+            );
+
+            // Concurrent workspace update while init is in flight
+            let c_init = Arc::clone(&client);
+            let store = tmp_dir.join("storage");
+            let init_fut = tokio::spawn(async move {
+                c_init.init(&[], &store, ThemeKind::Dark).await
+            });
+            tokio::time::sleep(Duration::from_millis(8)).await;
+            client
+                .set_workspace_folders(&[(
+                    "/Users/djf/develop/CS/Aexus-Code".to_string(),
+                    "Aexus-Code".to_string(),
+                )])
+                .await
+                .unwrap();
+            init_fut.await.unwrap().unwrap();
+
+            // Force first `set_theme(Light)` to time out at 45ms, then restore normal timeout
+            client.set_state_rpc_timeout_for_test(Some(Duration::from_millis(45)));
+            assert!(client.set_theme(ThemeKind::Light).await.is_err());
+            client.set_state_rpc_timeout_for_test(Some(Duration::from_millis(500)));
+
+            // `open_engine_session` must deterministically replay Light + 1 workspace folder first!
+            let opened = client
+                .open_engine_session(
+                    "s-1",
+                    "tab-1",
+                    EngineKind::Codex,
+                    "/Users/djf/develop/CS/Aexus-Code",
+                    None,
+                    "Test",
+                    false,
+                )
+                .await
+                .unwrap();
+            assert!(opened.ok);
+            assert_eq!(opened.title.as_deref(), Some("light:1"));
+
+            client.shutdown().await;
+        });
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

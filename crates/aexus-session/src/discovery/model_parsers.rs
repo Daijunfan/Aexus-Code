@@ -11,12 +11,40 @@ fn strip_ansi_codes(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
     while let Some(ch) = chars.next() {
-        if ch == '\x1b' && chars.peek() == Some(&'[') {
-            let _ = chars.next();
-            for c in chars.by_ref() {
-                if ('@'..='~').contains(&c) {
-                    break;
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                // CSI: ESC [ ... [@-~]
+                Some('[') => {
+                    let _ = chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
                 }
+                // OSC: ESC ] ... (BEL | ESC \)
+                Some(']') => {
+                    let _ = chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            let _ = chars.next();
+                            break;
+                        }
+                    }
+                }
+                // Charset selection: ESC ( X or ESC ) X
+                Some('(' | ')') => {
+                    let _ = chars.next();
+                    let _ = chars.next();
+                }
+                // Other 2-char escape sequences
+                Some(next) if next.is_ascii() && !next.is_ascii_control() => {
+                    let _ = chars.next();
+                }
+                _ => {}
             }
         } else {
             out.push(ch);
@@ -29,16 +57,29 @@ pub(crate) fn parse_compact_token_count(raw: &str) -> Option<u64> {
     let s = raw
         .trim()
         .trim_matches(|c| c == '[' || c == ']')
+        .replace(',', "")
         .to_ascii_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    const MAX_SAFE_F64: f64 = u64::MAX as f64;
     if let Some(num) = s.strip_suffix('m') {
-        let v: f64 = num.parse().ok()?;
-        return Some((v * 1_000_000.0) as u64);
+        let v: f64 = num.trim().parse().ok()?;
+        let scaled = v * 1_000_000.0;
+        if scaled.is_finite() && scaled >= 1.0 && scaled <= MAX_SAFE_F64 {
+            return Some(scaled.round() as u64);
+        }
+        return None;
     }
     if let Some(num) = s.strip_suffix('k') {
-        let v: f64 = num.parse().ok()?;
-        return Some((v * 1_000.0) as u64);
+        let v: f64 = num.trim().parse().ok()?;
+        let scaled = v * 1_000.0;
+        if scaled.is_finite() && scaled >= 1.0 && scaled <= MAX_SAFE_F64 {
+            return Some(scaled.round() as u64);
+        }
+        return None;
     }
-    s.parse::<u64>().ok()
+    s.parse::<u64>().ok().filter(|&n| n > 0)
 }
 
 fn strip_effort_label_suffix(label: &str) -> &str {
@@ -375,5 +416,20 @@ group-openai  gpt-4o               128K     16K      no        yes
                 ThinkingEffort::Max
             ]
         );
+    }
+
+    #[test]
+    fn ansi_osc_sequences_and_nonfinite_token_counts_are_handled_safely() {
+        let noisy = "\x1b]0;kilo models\x07\x1b[32manthropic/claude-sonnet-4-6\x1b[0m  Claude Sonnet 4.6\n";
+        let parsed = parse_slash_models_output(EngineKind::Kilo, noisy);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].id, "anthropic/claude-sonnet-4-6");
+
+        assert_eq!(parse_compact_token_count("200,000"), Some(200_000));
+        assert_eq!(parse_compact_token_count("[1.5m]"), Some(1_500_000));
+        assert_eq!(parse_compact_token_count("NaNm"), None);
+        assert_eq!(parse_compact_token_count("infk"), None);
+        assert_eq!(parse_compact_token_count("-50k"), None);
+        assert_eq!(parse_compact_token_count("0"), None);
     }
 }

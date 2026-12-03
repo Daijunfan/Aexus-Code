@@ -11,8 +11,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aexus_contract::{
-    ActiveSessionActivity, ActiveSessionSnapshot, CenterViewKind, LineEnding,
-    SessionId, WorkbenchMode,
+    ActiveSessionActivity, ActiveSessionSnapshot, CenterViewKind, LineEnding, SessionId,
+    SessionState, WorkbenchMode,
 };
 use aexus_design::geometry::{STATUS_BAR_HEIGHT, format_zoom_percent};
 use aexus_design::{ColorRgba, CommandId, Radii, ThemeTokens, shortcut_badge};
@@ -33,17 +33,22 @@ use crate::event_bridge::{spawn_notify_listener, spawn_ui_event_listener};
 use crate::state::{StatusNotice, StatusNoticeSeverity, UiRefreshEvent, WorkbenchContext};
 use crate::theme::{ICON_BADGE_PX, ThemePalette, hsla_color, rgba_color, sp, ui_font};
 
-const REMOTE_SSH_GREEN_DARK: u32 = 0x16825D;
-const REMOTE_SSH_GREEN_HOVER_DARK: u32 = 0x1E9E72;
-const REMOTE_SSH_GREEN_LIGHT: u32 = 0x107C41;
-const REMOTE_SSH_GREEN_HOVER_LIGHT: u32 = 0x0E6A37;
-
 /// Native `22px` global bottom Status Bar with context-aware indicators and Undo toast.
 pub struct StatusBarView {
     ctx: Arc<WorkbenchContext>,
     notifications_open: bool,
     scheduled_notice_id: Option<u64>,
     suppress_tooltips: bool,
+    toast_occluding: bool,
+}
+
+impl Drop for StatusBarView {
+    fn drop(&mut self) {
+        if self.toast_occluding {
+            self.toast_occluding = false;
+            self.ctx.occlusion.dec_menu();
+        }
+    }
 }
 
 impl StatusBarView {
@@ -71,7 +76,26 @@ impl StatusBarView {
             },
             |_v, _events, cx| cx.notify(),
         );
-        Self { ctx, notifications_open: false, scheduled_notice_id: None, suppress_tooltips: false }
+        Self {
+            ctx,
+            notifications_open: false,
+            scheduled_notice_id: None,
+            suppress_tooltips: false,
+            toast_occluding: false,
+        }
+    }
+
+    fn set_toast_occluding(&mut self, occlude: bool) {
+        if self.toast_occluding == occlude {
+            return;
+        }
+        self.toast_occluding = occlude;
+        if occlude {
+            self.ctx.occlusion.inc_menu();
+        } else {
+            self.ctx.occlusion.dec_menu();
+            self.ctx.notify_ui(UiRefreshEvent::LayoutChanged);
+        }
     }
 
     pub fn set_suppress_tooltips(&mut self, suppress: bool, cx: &mut Context<Self>) {
@@ -120,23 +144,54 @@ impl StatusBarView {
             .map(|s| s.engine)
             .or_else(|| cached_snap.map(|s| s.engine));
 
+        let resolve_host_label = |host: &aexus_contract::HostId, cwd: &str| -> String {
+            if !host.is_local() {
+                self.ctx
+                    .remote_service
+                    .get_host(host)
+                    .or_else(|| self.ctx.remote_service.resolve_host(host.as_str()))
+                    .map(|h| {
+                        if !h.alias.trim().is_empty() {
+                            h.alias
+                        } else if !h.name.trim().is_empty() {
+                            h.name
+                        } else {
+                            h.hostname
+                        }
+                    })
+                    .unwrap_or_else(|| host.as_str().to_owned())
+            } else {
+                basename_or_local(cwd)
+            }
+        };
         let project_or_host = active_snap
             .and_then(|s| s.workspace_name.clone())
-            .or_else(|| active_snap.map(|s| if !s.host.is_local() { s.host.as_str().to_owned() } else { basename_or_local(&s.cwd) }))
-            .or_else(|| cached_snap.map(|s| basename_or_local(&s.cwd)))
+            .or_else(|| active_snap.map(|s| resolve_host_label(&s.host, &s.cwd)))
+            .or_else(|| cached_snap.map(|s| resolve_host_label(&s.host, &s.cwd)))
             .unwrap_or_else(|| "Local".to_owned());
 
-        let (state_text, dot_col) = match active_snap {
-            Some(snap) => match snap.activity {
-                ActiveSessionActivity::Starting | ActiveSessionActivity::Streaming => ("Running".to_owned(), theme.status_running),
-                ActiveSessionActivity::NeedsAttention => ("Needs Input".to_owned(), theme.status_waiting),
-                ActiveSessionActivity::WaitingInput => ("Ready".to_owned(), theme.status_idle),
-                ActiveSessionActivity::Exited => match snap.exit_code.unwrap_or(0) {
-                    0 => ("Exited".to_owned(), theme.text_muted),
-                    code => (format!("Exited ({code})"), theme.status_error),
+        let summary_running = cached_snap.is_some_and(|c| {
+            c.state == SessionState::Running || self.ctx.session_manager.external_session_running(c)
+        });
+        let (state_text, dot_col) = if summary_running {
+            ("Running".to_owned(), theme.status_running)
+        } else {
+            match active_snap {
+                Some(snap) => match snap.activity {
+                    ActiveSessionActivity::Starting | ActiveSessionActivity::Streaming => {
+                        ("Running".to_owned(), theme.status_running)
+                    }
+                    ActiveSessionActivity::NeedsAttention => {
+                        ("Needs Input".to_owned(), theme.status_waiting)
+                    }
+                    ActiveSessionActivity::WaitingInput => ("Ready".to_owned(), theme.status_idle),
+                    ActiveSessionActivity::Exited => match snap.exit_code.unwrap_or(0) {
+                        0 => ("Exited".to_owned(), theme.text_muted),
+                        code => (format!("Exited ({code})"), theme.status_error),
+                    },
                 },
-            },
-            None => ("Inactive".to_owned(), theme.text_muted),
+                None => ("Inactive".to_owned(), theme.text_muted),
+            }
         };
 
         let engine_name = engine.map(|kind| kind.display_name()).unwrap_or("Agent");
@@ -161,7 +216,7 @@ impl StatusBarView {
                     StatusNoticeSeverity::Error => (icon::ERROR, theme.status_error),
                     StatusNoticeSeverity::Warning => (icon::WARNING, theme.status_waiting),
                     StatusNoticeSeverity::Success => (icon::CHECK, theme.status_idle),
-                    StatusNoticeSeverity::Info => (icon::INFO, theme.border_focus),
+                    StatusNoticeSeverity::Info => (icon::INFO, theme.info),
                 };
                 (ic, col, n.message.clone(), n.undo_label.clone(), n.secondary_label.clone())
             }
@@ -173,7 +228,7 @@ impl StatusBarView {
             actions_row = actions_row.child(
                 div().id("status-toast-undo-btn").cursor_pointer().h(sp(22.0)).px(sp(8.0)).rounded(px(Radii::SM))
                     .bg(rgba_color(theme.button_bg)).hover(move |s| s.bg(rgba_color(theme.button_hover_bg)))
-                    .flex().items_center().text_size(sp(11.5)).font_weight(FontWeight::MEDIUM)
+                    .flex().items_center().text_size(sp(12.0)).font_weight(FontWeight::MEDIUM)
                     .text_color(rgba_color(ColorRgba::from_rgb(0xFFFFFF)))
                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                         cx.stop_propagation();
@@ -185,10 +240,17 @@ impl StatusBarView {
             );
         }
         if let Some(lbl) = sec_lbl {
+            let sec_bg = if is_dark {
+                ColorRgba::from_rgb(0x313131)
+            } else {
+                theme.button_sec_bg
+            };
             actions_row = actions_row.child(
                 div().id("status-toast-secondary-btn").cursor_pointer().h(sp(22.0)).px(sp(8.0)).rounded(px(Radii::SM))
-                    .bg(rgba_color(theme.button_sec_bg)).hover(move |s| s.bg(rgba_color(theme.toolbar_hover_bg)))
-                    .flex().items_center().text_size(sp(11.5)).text_color(rgba_color(theme.text_primary))
+                    .bg(rgba_color(sec_bg))
+                    .border_1().border_color(rgba_color(theme.border_subtle))
+                    .hover(move |s| s.bg(rgba_color(theme.toolbar_hover_bg)))
+                    .flex().items_center().text_size(sp(12.0)).text_color(rgba_color(theme.text_primary))
                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                         cx.stop_propagation();
                         this.notifications_open = false;
@@ -250,7 +312,24 @@ impl Render for StatusBarView {
         let cursor = self.ctx.cursor_status();
         let active_center_view = self.ctx.active_center_view();
         let active_sessions = self.ctx.list_active_sessions();
-        let active_count = active_sessions.iter().filter(|s| s.activity != ActiveSessionActivity::Exited).count();
+        let live_sessions: Vec<&ActiveSessionSnapshot> = active_sessions
+            .iter()
+            .filter(|s| s.activity != ActiveSessionActivity::Exited)
+            .collect();
+        let active_count = live_sessions.len();
+        let running_count = live_sessions
+            .iter()
+            .filter(|s| {
+                matches!(
+                    s.activity,
+                    ActiveSessionActivity::Starting | ActiveSessionActivity::Streaming
+                )
+            })
+            .count();
+        let waiting_count = live_sessions
+            .iter()
+            .filter(|s| s.activity == ActiveSessionActivity::NeedsAttention)
+            .count();
 
         let active_host_id = self.ctx.active_host.read().map(|h| h.clone()).unwrap_or_default();
         let is_remote = !active_host_id.is_local();
@@ -258,6 +337,7 @@ impl Render for StatusBarView {
             self.ctx
                 .remote_service
                 .get_host(&active_host_id)
+                .or_else(|| self.ctx.remote_service.resolve_host(active_host_id.as_str()))
                 .map(|h| if !h.alias.is_empty() { h.alias } else if !h.name.is_empty() { h.name } else { h.hostname })
                 .unwrap_or_else(|| active_host_id.0.clone())
         } else {
@@ -285,13 +365,17 @@ impl Render for StatusBarView {
         let status_hover_fg = if is_dark { ColorRgba::from_rgb(0xFFFFFF) } else { ColorRgba::from_rgb(0x000000) };
         let cloud_shortcut = shortcut_badge(CommandId::OpenCloudHosts);
 
-        // Flush-left Remote / Mode box
+        // Flush-left Remote / Mode box (official VS Code `statusBarItem.remoteBackground`: `#0078D4` Dark / `#005FB8` Light + `#FFFFFF` fg)
+        let remote_bg = rgba_color(theme.status_bar_remote_bg);
+        let remote_hover = palette.button_hover_bg();
+        let remote_active = rgba_color(theme.toolbar_active_bg);
         let host_box = if is_remote {
-            let ssh_bg = ColorRgba::from_rgb(if is_dark { REMOTE_SSH_GREEN_DARK } else { REMOTE_SSH_GREEN_LIGHT });
-            let ssh_hover = ColorRgba::from_rgb(if is_dark { REMOTE_SSH_GREEN_HOVER_DARK } else { REMOTE_SSH_GREEN_HOVER_LIGHT });
-            div().id("status-bar-host").cursor_pointer().h_full().max_w(sp(if ultra_compact { 34.0 } else if compact_bar { 140.0 } else { 200.0 })).px(sp(9.0))
+            div().id("status-bar-host").debug_selector(|| "status-bar-host".to_owned())
+                .relative().cursor_pointer().h_full()
+                .max_w(sp(if ultra_compact { 34.0 } else if compact_bar { 140.0 } else { 200.0 })).px(sp(9.0))
                 .flex_shrink_0().overflow_hidden().flex().items_center().gap(sp(5.0))
-                .bg(rgba_color(ssh_bg)).hover(move |s| s.bg(rgba_color(ssh_hover))).text_color(rgba_color(white))
+                .bg(remote_bg).hover(move |s| s.bg(remote_hover)).active(move |s| s.bg(remote_active))
+                .text_color(rgba_color(white)).font_weight(FontWeight::MEDIUM)
                 .when(!suppress_tooltips, |el| {
                     el.tooltip(chrome_tooltip_live(
                         format!("Connected to SSH: {host_label} — Manage Cloud Hosts"),
@@ -300,12 +384,14 @@ impl Render for StatusBarView {
                     ))
                 })
                 .on_mouse_down(MouseButton::Left, cx.listener(|_, _, w, cx| w.dispatch_action(Box::new(OpenCloudHosts), cx)))
+                .child(bounds_probe("status-bar-host", &self.ctx.bounds_registry))
                 .child(codicon(icon::REMOTE, ICON_BADGE_PX, hsla_color(white)))
                 .when(!ultra_compact, |el| el.child(div().min_w_0().truncate().child(SharedString::from(format!("SSH: {host_label}")))))
         } else if mode == WorkbenchMode::Ade {
-            div().id("status-bar-host").cursor_pointer().h_full().px(sp(9.0)).flex_shrink_0()
-                .flex().items_center().gap(sp(4.0)).bg(rgba_color(theme.status_bar_remote_bg))
-                .hover(move |s| s.bg(palette.button_hover_bg())).text_color(rgba_color(white))
+            div().id("status-bar-host").debug_selector(|| "status-bar-host".to_owned())
+                .relative().cursor_pointer().h_full().px(sp(9.0)).flex_shrink_0()
+                .flex().items_center().gap(sp(4.0)).bg(remote_bg)
+                .hover(move |s| s.bg(remote_hover)).active(move |s| s.bg(remote_active)).text_color(rgba_color(white))
                 .when(!suppress_tooltips, |el| {
                     el.tooltip(chrome_tooltip_live(
                         "ADE Mode Active — Click to Open Cloud Hosts Studio",
@@ -314,11 +400,13 @@ impl Render for StatusBarView {
                     ))
                 })
                 .on_mouse_down(MouseButton::Left, cx.listener(|_, _, w, cx| w.dispatch_action(Box::new(OpenCloudHosts), cx)))
+                .child(bounds_probe("status-bar-host", &self.ctx.bounds_registry))
                 .child(div().font_weight(FontWeight::MEDIUM).child("ADE"))
         } else {
-            div().id("status-bar-host").cursor_pointer().w(sp(34.0)).h_full().flex_shrink_0()
-                .flex().items_center().justify_center().bg(rgba_color(theme.status_bar_remote_bg))
-                .hover(move |s| s.bg(palette.button_hover_bg())).text_color(rgba_color(white))
+            div().id("status-bar-host").debug_selector(|| "status-bar-host".to_owned())
+                .relative().cursor_pointer().w(sp(34.0)).h_full().flex_shrink_0()
+                .flex().items_center().justify_center().bg(remote_bg)
+                .hover(move |s| s.bg(remote_hover)).active(move |s| s.bg(remote_active)).text_color(rgba_color(white))
                 .when(!suppress_tooltips, |el| {
                     el.tooltip(chrome_tooltip_live(
                         "Open Cloud Hosts Studio",
@@ -327,6 +415,7 @@ impl Render for StatusBarView {
                     ))
                 })
                 .on_mouse_down(MouseButton::Left, cx.listener(|_, _, w, cx| w.dispatch_action(Box::new(OpenCloudHosts), cx)))
+                .child(bounds_probe("status-bar-host", &self.ctx.bounds_registry))
                 .child(codicon(icon::REMOTE, ICON_BADGE_PX, hsla_color(white)))
         };
 
@@ -346,12 +435,22 @@ impl Render for StatusBarView {
         } else {
             format!("{err_cnt} Error(s), {warn_cnt} Warning(s) — Toggle Problems Panel")
         };
+        let err_fg = if err_cnt > 0 {
+            theme.status_error.ensure_min_contrast(status_bg, 4.5)
+        } else {
+            status_fg
+        };
+        let warn_fg = if warn_cnt > 0 {
+            theme.status_waiting.ensure_min_contrast(status_bg, 4.5)
+        } else {
+            status_fg
+        };
         left_zone = left_zone.child(
             status_item_btn("status-bar-problems", prob_tip, Some(if cfg!(target_os = "macos") { "⇧⌘M" } else { "Ctrl+Shift+M" }.to_owned()), theme, status_fg, status_hover_fg, &self.ctx, suppress_tooltips)
                 .gap(sp(6.0))
                 .on_mouse_down(MouseButton::Left, cx.listener(|_, _, w, cx| w.dispatch_action(Box::new(ToggleProblemsPanel), cx)))
-                .child(div().flex().items_center().gap(sp(2.5)).child(codicon(icon::ERROR, ICON_BADGE_PX, hsla_color(status_fg))).child(SharedString::from(err_cnt.to_string())))
-                .child(div().flex().items_center().gap(sp(2.5)).child(codicon(icon::WARNING, ICON_BADGE_PX, hsla_color(status_fg))).child(SharedString::from(warn_cnt.to_string()))),
+                .child(div().flex().items_center().gap(sp(2.5)).text_color(rgba_color(err_fg)).child(codicon(icon::ERROR, ICON_BADGE_PX, hsla_color(err_fg))).child(SharedString::from(err_cnt.to_string())))
+                .child(div().flex().items_center().gap(sp(2.5)).text_color(rgba_color(warn_fg)).child(codicon(icon::WARNING, ICON_BADGE_PX, hsla_color(warn_fg))).child(SharedString::from(warn_cnt.to_string()))),
         );
 
         if basket_count > 0 && !compact_bar {
@@ -436,17 +535,39 @@ impl Render for StatusBarView {
         }
 
         if mode == WorkbenchMode::Ade || active_count > 0 || (ultra_compact && matches!(&active_center_view, CenterViewKind::Session { .. })) {
-            let active_dot_col = if active_count > 0 { theme.status_running } else { theme.text_muted };
+            let active_dot_col = if running_count > 0 {
+                theme.status_running
+            } else if waiting_count > 0 {
+                theme.status_waiting
+            } else if active_count > 0 {
+                theme.status_idle
+            } else {
+                theme.text_muted
+            };
+            let active_label = if ultra_compact {
+                active_count.to_string()
+            } else if running_count > 0 && running_count == active_count {
+                format!("{running_count} Running")
+            } else if running_count > 0 && !compact_bar {
+                format!("{running_count}/{active_count} Active")
+            } else if waiting_count > 0 && running_count == 0 {
+                format!("{waiting_count} Waiting")
+            } else {
+                format!("{active_count} Active")
+            };
+            let active_tip = format!(
+                "{running_count} Running, {waiting_count} Needs Input, {active_count} Total Active — Click to Focus Active Sessions Deck"
+            );
             right_zone = right_zone.child(
                 status_item_btn(
-                    "status-bar-active-agents", "Active Coding Agent Sessions — Click to Focus Active Sessions Deck",
+                    "status-bar-active-agents", active_tip,
                     Some(if cfg!(target_os = "macos") { "⌥⌘E" } else { "Alt+Ctrl+E" }.to_owned()), theme, status_fg, status_hover_fg, &self.ctx, suppress_tooltips,
                 )
                 .relative().gap(sp(4.5))
                 .on_mouse_down(MouseButton::Left, cx.listener(|_, _, w, cx| w.dispatch_action(Box::new(FocusActiveSessions), cx)))
                 .child(bounds_probe("status-bar-active-agents", &self.ctx.bounds_registry))
                 .child(status_dot(active_dot_col, 6.0))
-                .child(SharedString::from(if ultra_compact { active_count.to_string() } else { format!("{active_count} Active") })),
+                .child(SharedString::from(active_label)),
             );
         } else {
             self.ctx.bounds_registry.remove_bounds("status-bar-active-agents");
@@ -454,12 +575,14 @@ impl Render for StatusBarView {
 
         if zoom_pct != 100 {
             let zoom_icon = if zoom_pct > 100 { icon::ZOOM_IN } else { icon::ZOOM_OUT };
+            let zoom_eff_bg = theme.status_bar_prominent_bg.blend_over(status_bg);
+            let zoom_fg = status_fg.ensure_min_contrast(zoom_eff_bg, 4.8);
             right_zone = right_zone.child(
-                status_item_btn("status-bar-zoom-badge", "UI Zoom Level — Click to Reset to 100%", Some(shortcut_badge(CommandId::ZoomReset)), theme, status_fg, status_hover_fg, &self.ctx, suppress_tooltips)
-                    .relative().gap(sp(3.5)).bg(rgba_color(theme.status_bar_prominent_bg))
+                status_item_btn("status-bar-zoom-badge", "UI Zoom Level — Click to Reset to 100%", Some(shortcut_badge(CommandId::ZoomReset)), theme, zoom_fg, status_hover_fg, &self.ctx, suppress_tooltips)
+                    .relative().gap(sp(3.5)).bg(rgba_color(theme.status_bar_prominent_bg)).font_weight(FontWeight::MEDIUM)
                     .on_mouse_down(MouseButton::Left, cx.listener(|_, _, w, cx| w.dispatch_action(Box::new(ZoomReset), cx)))
                     .child(bounds_probe("status-bar-zoom-badge", &self.ctx.bounds_registry))
-                    .child(codicon(zoom_icon, ICON_BADGE_PX, hsla_color(status_fg)))
+                    .child(codicon(zoom_icon, ICON_BADGE_PX, hsla_color(zoom_fg)))
                     .child(SharedString::from(format!("{zoom_pct}%"))),
             );
         } else {
@@ -474,8 +597,8 @@ impl Render for StatusBarView {
         }
         let has_notice = active_notice.is_some();
         let bell_col = match &active_notice {
-            Some(n) if n.is_error => theme.status_error,
-            _ => theme.border_focus,
+            Some(n) if n.is_error => theme.status_error.ensure_min_contrast(status_bg, 4.5),
+            _ => theme.accent.ensure_min_contrast(status_bg, 4.5),
         };
         let bell_tip = match &active_notice {
             Some(n) => format!("{} — Click to View / Dismiss", n.message),
@@ -499,6 +622,11 @@ impl Render for StatusBarView {
         right_zone = right_zone.child(bell);
 
         let show_toast = self.notifications_open || active_notice.is_some();
+        let interactive_toast = self.notifications_open
+            || active_notice
+                .as_ref()
+                .is_some_and(|n| n.undo_label.is_some() || n.secondary_label.is_some());
+        self.set_toast_occluding(show_toast && interactive_toast);
         if !show_toast {
             self.ctx.bounds_registry.remove_bounds("status-bar-toast");
         }

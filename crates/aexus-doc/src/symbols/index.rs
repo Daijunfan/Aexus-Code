@@ -377,8 +377,8 @@ impl Drop for SymbolIndex {
             guard.pending.clear();
             q_cvar.notify_all();
         }
-        if let Ok(mut worker_guard) = self.worker.lock()
-            && let Some(handle) = worker_guard.take()
+        if let Some(handle) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take()
+            && handle.thread().id() != std::thread::current().id()
         {
             let _ = handle.join();
         }

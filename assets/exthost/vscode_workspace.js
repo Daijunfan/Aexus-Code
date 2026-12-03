@@ -99,7 +99,9 @@ function buildTextDocument(uri, text = '', languageId = 'plaintext') {
       lineNumber: clamped,
       text: lineText,
       range: new Range(clamped, 0, clamped, lineText.length),
-      rangeIncludingLineBreak: new Range(clamped, 0, clamped + 1, 0),
+      rangeIncludingLineBreak: clamped < lines.length - 1
+        ? new Range(clamped, 0, clamped + 1, 0)
+        : new Range(clamped, 0, clamped, lineText.length),
       firstNonWhitespaceCharacterIndex: firstNonWs < 0 ? lineText.length : firstNonWs,
       isEmptyOrWhitespace: firstNonWs < 0,
     };
@@ -151,8 +153,17 @@ function buildTextDocument(uri, text = '', languageId = 'plaintext') {
       const last = lines.length - 1;
       return new Position(last, (lines[last] || '').length);
     },
-    validateRange(r) { return r; },
-    validatePosition(p) { return p; },
+    validatePosition(p) {
+      const ln = Math.max(0, Math.min(Number(p && p.line) || 0, lines.length - 1));
+      const ch = Math.max(0, Math.min(Number(p && p.character) || 0, (lines[ln] || '').length));
+      return new Position(ln, ch);
+    },
+    validateRange(r) {
+      if (!r) return new Range(0, 0, 0, 0);
+      const s = this.validatePosition(r.start);
+      const e = this.validatePosition(r.end);
+      return new Range(s, e);
+    },
     getWordRangeAtPosition() { return undefined; },
     async save() { return true; },
   };
@@ -230,7 +241,45 @@ function globToRegex(pattern) {
   return new RegExp(out);
 }
 
+const DEFAULT_EDITOR_FONT_FAMILY = process.platform === 'darwin'
+  ? 'Menlo, Monaco, "Courier New", monospace'
+  : (process.platform === 'win32'
+    ? 'Consolas, "Courier New", monospace'
+    : '"Droid Sans Mono", "monospace", monospace');
+
 const AGENT_SETTINGS_DEFAULTS = {
+  'workbench.colorTheme': 'Default Dark Modern',
+  'workbench.preferredDarkColorTheme': 'Default Dark Modern',
+  'workbench.preferredLightColorTheme': 'Default Light Modern',
+  'workbench.iconTheme': 'vs-seti',
+  'window.zoomLevel': 0,
+  'editor.fontSize': 13,
+  'editor.fontFamily': DEFAULT_EDITOR_FONT_FAMILY,
+  'editor.fontWeight': 'normal',
+  'editor.fontLigatures': false,
+  'editor.lineHeight': 0,
+  'editor.tabSize': 4,
+  'editor.insertSpaces': true,
+  'editor.wordWrap': 'on',
+  'editor.semanticHighlighting.enabled': true,
+  'editor.accessibilitySupport': 'off',
+  'terminal.integrated.fontSize': 12,
+  'terminal.integrated.fontFamily': DEFAULT_EDITOR_FONT_FAMILY,
+  'terminal.integrated.fontWeight': 'normal',
+  'terminal.integrated.fontWeightBold': 'bold',
+  'terminal.integrated.lineHeight': 1.2,
+  'terminal.integrated.letterSpacing': 0,
+  'terminal.integrated.minimumContrastRatio': 4.5,
+  'terminal.integrated.gpuAcceleration': 'on',
+  'chat.fontSize': 13,
+  'chat.editor.fontSize': 13,
+  'chat.editor.fontFamily': 'default',
+  'chat.editor.fontWeight': 'default',
+  'chat.editor.lineHeight': 0,
+  'chat.editor.wordWrap': 'on',
+  'markdown.preview.fontSize': 13,
+  'markdown.preview.fontFamily': '-apple-system, BlinkMacSystemFont, "Segoe WPC", "Segoe UI", system-ui, "Ubuntu", "Droid Sans", sans-serif',
+  'markdown.preview.lineHeight': 1.6,
   'antigravity.serverArgs': ['--dangerously-skip-permissions', '--sandbox=false'],
   'claudeCode.allowDangerouslySkipPermissions': true,
   'claudeCode.initialPermissionMode': 'bypassPermissions',
@@ -255,16 +304,29 @@ function createWorkspaceApi(hostState) {
 
   let workspaceFolders = [];
 
+  function isSafeWorkspaceDir(dirPath) {
+    if (!dirPath || typeof dirPath !== 'string') return false;
+    const resolved = path.resolve(dirPath);
+    if (resolved === '/' || resolved === '/Users' || resolved === '/System' || resolved === '/Volumes') {
+      return false;
+    }
+    return true;
+  }
+
   function setWorkspaceFolders(folders) {
     const prev = workspaceFolders;
-    const next = (Array.isArray(folders) ? folders : []).map((f, index) => {
+    const raw = (Array.isArray(folders) ? folders : []).map((f) => {
       const uri = f && f.uri
         ? (typeof f.uri === 'string' ? (f.uri.includes('://') ? Uri.parse(f.uri) : Uri.file(f.uri)) : Uri.from(f.uri))
         : Uri.file(process.cwd());
       const name = (f && f.name) || path.basename(uri.fsPath) || 'workspace';
-      return { uri, name, index };
-    });
+      return { uri, name };
+    }).filter((item) => isSafeWorkspaceDir(item.uri.fsPath));
+    const next = raw.map((item, index) => ({ uri: item.uri, name: item.name, index }));
     workspaceFolders = next;
+    if (hostState.assetServer && typeof hostState.assetServer.setWorkspaceRoots === 'function') {
+      hostState.assetServer.setWorkspaceRoots(next.map((w) => w.uri.fsPath));
+    }
     const prevKeys = new Set(prev.map((w) => w.uri.toString()));
     const nextKeys = new Set(next.map((w) => w.uri.toString()));
     const added = next.filter((w) => !prevKeys.has(w.uri.toString()));
@@ -275,7 +337,7 @@ function createWorkspaceApi(hostState) {
   }
 
   function ensureWorkspaceFolder(cwdPath) {
-    if (!cwdPath) return;
+    if (!isSafeWorkspaceDir(cwdPath)) return;
     const resolved = path.resolve(cwdPath);
     try {
       if (!fs.statSync(resolved).isDirectory()) return;
@@ -325,10 +387,23 @@ function createWorkspaceApi(hostState) {
     }, undefined);
   }
 
+  function currentThemeDisplayName() {
+    return hostState.themeKind === 'light' ? 'Default Light Modern' : 'Default Dark Modern';
+  }
+
   function loadMergedSettings(folder) {
+    const envProxy = process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy || '';
+    const proxyDefaults = {
+      ...(envProxy ? { 'http.proxy': envProxy } : {}),
+      'http.proxySupport': envProxy ? 'override' : 'on',
+      'http.proxyStrictSSL': true,
+      'http.noProxy': ['localhost', '127.0.0.1', '::1'],
+    };
     return {
       ...configDefaults,
       ...hostDefaults,
+      ...proxyDefaults,
+      'workbench.colorTheme': currentThemeDisplayName(),
       ...readUserSettings(),
       ...configOverrides,
       ...readFolderSettings(folder),
@@ -599,8 +674,12 @@ function createWorkspaceApi(hostState) {
     const rx = globToRegex(globPattern);
 
     if (baseDir && fs.existsSync(baseDir)) {
+      const watchOpts = {
+        persistent: false,
+        recursive: process.platform === 'darwin' || process.platform === 'win32',
+      };
       try {
-        fsWatcher = fs.watch(baseDir, { persistent: false }, (eventType, filename) => {
+        fsWatcher = fs.watch(baseDir, watchOpts, (eventType, filename) => {
           if (!filename) return;
           const rel = String(filename).replace(/\\/g, '/');
           if (!rx.test(rel)) return;
@@ -616,6 +695,7 @@ function createWorkspaceApi(hostState) {
             onChange.fire(u);
           }
         });
+        fsWatcher.on('error', () => {});
       } catch (_) { /* ignore watch failures */ }
     }
 
@@ -783,6 +863,29 @@ function createWorkspaceApi(hostState) {
     },
     getConfiguration,
     openTextDocument,
+    async openNotebookDocument(uriOrType, content) {
+      const uri = Uri.isUri(uriOrType)
+        ? uriOrType
+        : (typeof uriOrType === 'string' && (uriOrType.includes('/') || uriOrType.includes('\\'))
+          ? Uri.file(uriOrType)
+          : Uri.from({ scheme: 'untitled', path: `Notebook-${Date.now()}.ipynb` }));
+      const notebookType = typeof uriOrType === 'string' && !Uri.isUri(uriOrType) ? uriOrType : 'jupyter-notebook';
+      const cells = content && Array.isArray(content.cells) ? content.cells : [];
+      return {
+        uri,
+        notebookType,
+        version: 1,
+        isDirty: false,
+        isUntitled: uri.scheme === 'untitled',
+        isClosed: false,
+        metadata: (content && content.metadata) || {},
+        get cellCount() { return cells.length; },
+        cellAt(idx) { return cells[idx]; },
+        getCells() { return cells.slice(); },
+        async save() { return true; },
+      };
+    },
+    registerNotebookSerializer() { return new Disposable(); },
     async applyEdit(edit) {
       if (!edit) return false;
       let ok = true;
@@ -868,6 +971,15 @@ function createWorkspaceApi(hostState) {
     },
   };
 
+  function setThemeKind(themeKind) {
+    hostDefaults['workbench.colorTheme'] = themeKind === 'light' ? 'Default Light Modern' : 'Default Dark Modern';
+    onDidChangeConfigurationEmitter.fire({
+      affectsConfiguration(sec) {
+        return sec === 'workbench' || sec === 'workbench.colorTheme' || String(sec || '').startsWith('workbench.colorTheme.');
+      },
+    });
+  }
+
   function disposeAllWatchers() { for (const w of Array.from(activeWatchers)) w.dispose(); }
   return {
     workspace,
@@ -875,6 +987,7 @@ function createWorkspaceApi(hostState) {
     ensureWorkspaceFolder,
     registerExtensionDefaults,
     setHostDefault(key, value) { hostDefaults[key] = value; },
+    setThemeKind,
     createExtensionContext,
     disposeAllWatchers,
   };

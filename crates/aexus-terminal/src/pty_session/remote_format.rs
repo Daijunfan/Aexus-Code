@@ -162,12 +162,40 @@ pub(super) fn shell_single_quote(input: &str) -> String {
 }
 
 fn win_cmd_quote(input: &str) -> String {
-    if !input.is_empty()
-        && input
+    let clean: String = input
+        .chars()
+        .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+        .collect();
+    if !clean.is_empty()
+        && clean
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | '\\' | ':'))
     {
-        return input.to_owned();
+        return clean;
     }
-    format!("\"{}\"", input.replace('"', "\\\""))
+    let mut out = String::with_capacity(clean.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in clean.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
 }

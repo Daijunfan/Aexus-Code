@@ -119,63 +119,56 @@ pub(crate) fn compute_incremental_code_spans(
         return Some((new_tree, fresh, None));
     }
 
-    // O(log N) binary search for straddling spans in sorted, non-overlapping `spans`
-    let mut cut_start = spans.partition_point(|s| s.byte_range.end <= dirty_min);
-    let mut cut_end =
-        cut_start + spans[cut_start..].partition_point(|s| s.byte_range.start < dirty_max);
-    if cut_start < cut_end {
-        dirty_min = dirty_min.min(spans[cut_start].byte_range.start);
-        dirty_max = dirty_max.max(spans[cut_end - 1].byte_range.end.min(new_len));
-    }
-
+    // O(log N) fixed-point boundary convergence (up to 3 passes) so multi-line comments/strings
+    // straddling dirty_min..dirty_max never drop or overlap adjacent spans.
+    let mut win_min = dirty_min;
+    let mut win_max = dirty_max;
     let mut patch = Vec::new();
-    collect_code_spans(
-        lang,
-        new_tree.root_node(),
-        rope,
-        dirty_min..dirty_max,
-        &mut patch,
-    );
-    normalize_spans(&mut patch);
 
-    if let (Some(first), Some(last)) = (patch.first(), patch.last()) {
-        let mut p_min = dirty_min.min(first.byte_range.start);
-        let mut p_max = dirty_max.max(last.byte_range.end).min(new_len);
-        if p_min < dirty_min || p_max > dirty_max {
-            cut_start = spans.partition_point(|s| s.byte_range.end <= p_min);
-            cut_end = cut_start + spans[cut_start..].partition_point(|s| s.byte_range.start < p_max);
-            if cut_start < cut_end {
-                p_min = p_min.min(spans[cut_start].byte_range.start);
-                p_max = p_max.max(spans[cut_end - 1].byte_range.end.min(new_len));
-            }
-            patch.clear();
-            collect_code_spans(lang, new_tree.root_node(), rope, p_min..p_max, &mut patch);
-            normalize_spans(&mut patch);
-            // Re-sync cut bounds if the expanded patch still extends beyond p_min..p_max
-            if let (Some(f2), Some(l2)) = (patch.first(), patch.last()) {
-                let final_min = p_min.min(f2.byte_range.start);
-                let final_max = p_max.max(l2.byte_range.end);
-                if final_min < p_min {
-                    cut_start = spans.partition_point(|s| s.byte_range.end <= final_min);
-                }
-                if final_max > p_max {
-                    cut_end = cut_start
-                        + spans[cut_start..].partition_point(|s| s.byte_range.start < final_max);
-                }
+    for _ in 0..3 {
+        let cut_start = spans.partition_point(|s| s.byte_range.end <= win_min);
+        let cut_end =
+            cut_start + spans[cut_start..].partition_point(|s| s.byte_range.start < win_max);
+        if cut_start < cut_end {
+            win_min = win_min.min(spans[cut_start].byte_range.start);
+            win_max = win_max.max(spans[cut_end - 1].byte_range.end.min(new_len));
+        }
+
+        if win_max.saturating_sub(win_min) * 2 >= new_len {
+            let mut fresh = Vec::new();
+            collect_code_spans(lang, new_tree.root_node(), rope, 0..new_len, &mut fresh);
+            normalize_spans(&mut fresh);
+            return Some((new_tree, fresh, None));
+        }
+
+        patch.clear();
+        collect_code_spans(lang, new_tree.root_node(), rope, win_min..win_max, &mut patch);
+        normalize_spans(&mut patch);
+
+        let expanded_min = patch
+            .first()
+            .map_or(win_min, |first| win_min.min(first.byte_range.start));
+        let expanded_max = patch
+            .last()
+            .map_or(win_max, |last| win_max.max(last.byte_range.end.min(new_len)));
+
+        if expanded_min == win_min && expanded_max == win_max {
+            let verify_start = spans.partition_point(|s| s.byte_range.end <= win_min);
+            let verify_end = verify_start
+                + spans[verify_start..].partition_point(|s| s.byte_range.start < win_max);
+            if verify_start == cut_start && verify_end == cut_end {
+                spans.splice(cut_start..cut_end, patch);
+                return Some((new_tree, spans, Some(win_min..win_max)));
             }
         }
+        win_min = expanded_min;
+        win_max = expanded_max;
     }
 
-    // Splice sorted non-overlapping `patch` directly into `spans` (no global re-sort!).
-    let final_dirty_min = patch
-        .first()
-        .map_or(dirty_min, |s| dirty_min.min(s.byte_range.start));
-    let final_dirty_max = patch
-        .last()
-        .map_or(dirty_max, |s| dirty_max.max(s.byte_range.end))
-        .min(new_len);
-    spans.splice(cut_start..cut_end, patch);
-    Some((new_tree, spans, Some(final_dirty_min..final_dirty_max)))
+    let mut fresh = Vec::new();
+    collect_code_spans(lang, new_tree.root_node(), rope, 0..new_len, &mut fresh);
+    normalize_spans(&mut fresh);
+    Some((new_tree, fresh, None))
 }
 
 /// Collect syntax highlight spans overlapping `window` directly from either `&Rope` or `&str`.

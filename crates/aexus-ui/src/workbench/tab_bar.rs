@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use aexus_contract::{
     ActiveSessionActivity, ActiveSessionSnapshot, CenterViewKind, DocumentId, EditorTabSummary,
-    EngineKind, SessionId,
+    EngineKind, SessionId, SessionState, SessionSummary,
 };
 use aexus_design::geometry::TAB_BAR_HEIGHT;
 use aexus_design::{ColorRgba, Radii, ThemeTokens};
@@ -66,6 +66,7 @@ struct TabVisual {
     preview: bool,
     engine: Option<EngineKind>,
     dot_color: Option<ColorRgba>,
+    is_running: bool,
     icon_el: AnyElement,
     local_path: Option<PathBuf>,
     remote_path: Option<String>,
@@ -156,6 +157,15 @@ impl AexusWorkbench {
         };
         let active_session_map: HashMap<_, &ActiveSessionSnapshot> =
             active_sessions.iter().map(|s| (s.session_id.clone(), s)).collect();
+        let cached_sessions = if !active_sessions.is_empty()
+            || tabs.iter().any(|entry| {
+                matches!(entry, CenterTabEntry::Special(CenterViewKind::Session { .. }))
+            })
+        {
+            Some(self.ctx.cached_sessions())
+        } else {
+            None
+        };
         let tab_count = tabs.len();
         let show_diff_btn = matches!(active_center_view, CenterViewKind::Editor);
         let (action_size, action_gap, action_padding) = (22.0, 2.0, 6.0);
@@ -200,7 +210,7 @@ impl AexusWorkbench {
         } else {
             palette.tab_unfocused_border_top()
         };
-        let active_top_h = px(1.0);
+        let active_top_h = if editor_group_active { px(2.0) } else { px(1.0) };
 
         // GPUI's horizontal overflow listener handles horizontal trackpad deltas
         // and maps vertical wheel deltas onto the sole scroll axis. Registering
@@ -217,7 +227,14 @@ impl AexusWorkbench {
             let is_close_hov = self.hovered_close_tab == Some(idx);
             let key = entry.inspect_key();
             let selector = format!("center-tab-{key}");
-            let vis = self.describe_tab_entry(entry, &doc_map, &active_session_map, theme, is_dark);
+            let vis = self.describe_tab_entry(
+                entry,
+                &doc_map,
+                &active_session_map,
+                cached_sessions.as_deref().unwrap_or(&[]),
+                theme,
+                is_dark,
+            );
 
             let drag_payload = DragCenterTab {
                 from_index: idx,
@@ -229,6 +246,13 @@ impl AexusWorkbench {
                 (entry.clone(), entry.clone(), entry.clone(), entry.clone());
             let pinned_for_ctx = !vis.preview;
             let show_dirty_dot = vis.dirty && !is_hovered && !is_close_hov;
+            let close_icon_fg = if is_close_hov {
+                theme.text_strong
+            } else if is_active || is_hovered {
+                theme.text_primary
+            } else {
+                theme.text_muted.with_alpha(0.72)
+            };
 
             // Keep the same hitbox and element identity when the dirty marker becomes
             // a close icon. A clean inactive tab must not expose an invisible close target.
@@ -237,19 +261,22 @@ impl AexusWorkbench {
                 .cursor_pointer().w(sp(20.0)).h(sp(20.0)).rounded(px(Radii::SM)).flex_shrink_0()
                 .flex().items_center().justify_center()
                 .hover(move |s| s.bg(rgba_color(theme.toolbar_hover_bg)))
+                .active(move |s| s.bg(rgba_color(theme.toolbar_active_bg)))
                 .on_hover(cx.listener(move |this, hov: &bool, _, cx| {
                     let next = if *hov { Some(idx) } else if this.hovered_close_tab == Some(idx) { None } else { this.hovered_close_tab };
                     if this.hovered_close_tab != next { this.hovered_close_tab = next; cx.notify(); }
                 }))
                 .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
+                    this.hovered_close_tab = None;
                     this.tab_context_menu = None;
                     this.request_close_entries(vec![entry_close.clone()], None, window, cx);
                 }))
+                .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
                 .child(if show_dirty_dot {
-                    status_dot(if is_active { theme.text_strong } else { theme.text_muted }, 7.0).into_any_element()
+                    status_dot(if is_active { theme.text_strong } else { theme.text_primary }, 8.0).into_any_element()
                 } else {
-                    codicon(icon::CLOSE, ICON_TOOLBAR_PX, hsla_color(if is_close_hov || is_active { theme.text_strong } else { theme.text_muted }))
+                    codicon(icon::CLOSE, ICON_TOOLBAR_PX, hsla_color(close_icon_fg))
                         .into_any_element()
                 });
 
@@ -268,7 +295,6 @@ impl AexusWorkbench {
                     if this.hovered_tab != next { this.hovered_tab = next; cx.notify(); }
                 }))
                 .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                    cx.stop_propagation();
                     this.tab_context_menu = None;
                     this.editor_more_menu = None;
                     if ev.click_count >= 2 && let Some(doc_id) = entry_click.as_document() {
@@ -319,10 +345,30 @@ impl AexusWorkbench {
                     div().flex_1().min_w_0().max_w(sp(185.0)).truncate()
                         .text_size(sp(13.0)).italic_if(vis.preview)
                         .font_weight(FontWeight::NORMAL)
-                        .text_color(if is_active { palette.text_strong() } else { palette.text_muted() })
+                        .text_color(if is_active {
+                            palette.text_strong()
+                        } else if is_hovered {
+                            palette.text_primary()
+                        } else {
+                            palette.text_muted()
+                        })
                         .child(SharedString::from(vis.title)),
                 )
-                .when_some(vis.dot_color, |el, col| el.child(div().flex_shrink_0().child(status_dot(col, 6.0))))
+                .when_some(vis.dot_color, |el, col| {
+                    let dot_el = if vis.is_running {
+                        div()
+                            .size(sp(11.0))
+                            .rounded_full()
+                            .bg(rgba_color(col.with_alpha(0.24)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(status_dot(col, 6.0))
+                    } else {
+                        div().flex_shrink_0().child(status_dot(col, 6.0))
+                    };
+                    el.child(div().flex_shrink_0().child(dot_el))
+                })
                 .child(close_slot);
 
             if is_active {
@@ -415,11 +461,13 @@ impl AexusWorkbench {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn describe_tab_entry(
         &self,
         entry: &CenterTabEntry,
         doc_map: &HashMap<DocumentId, EditorTabSummary>,
         active_sessions: &HashMap<SessionId, &ActiveSessionSnapshot>,
+        cached_sessions: &[SessionSummary],
         theme: &ThemeTokens,
         is_dark: bool,
     ) -> TabVisual {
@@ -430,6 +478,7 @@ impl AexusWorkbench {
             preview: false,
             engine: None,
             dot_color: None,
+            is_running: false,
             icon_el: codicon(glyph, ICON_ROW_PX, hsla_color(col)).into_any_element(),
             local_path: None,
             remote_path: None,
@@ -451,6 +500,7 @@ impl AexusWorkbench {
                         preview: !tab.pinned,
                         engine: None,
                         dot_color: None,
+                        is_running: false,
                         icon_el: codicon(fi, ICON_ROW_PX, hsla_color(fc)).into_any_element(),
                         local_path: (tab.resource.is_local() && !is_untitled).then(|| PathBuf::from(&tab.resource.path)),
                         remote_path: (!tab.resource.is_local()).then(|| tab.resource.path.clone()),
@@ -460,24 +510,96 @@ impl AexusWorkbench {
             },
             CenterTabEntry::Special(CenterViewKind::Session { session_id }) => {
                 let active_snap = active_sessions.get(session_id).copied();
-                let summary = self.session_summaries.get(session_id);
-                let engine = active_snap.map(|s| s.engine).or_else(|| summary.map(|s| s.engine)).unwrap_or(EngineKind::Claude);
-                let title = active_snap.map(|s| s.title.clone())
-                    .or_else(|| summary.map(|s| s.effective_title().to_owned()))
+                let summary = cached_sessions
+                    .iter()
+                    .find(|s| &s.id == session_id)
+                    .or_else(|| self.session_summaries.get(session_id));
+                let engine = active_snap
+                    .map(|s| s.engine)
+                    .or_else(|| summary.map(|s| s.engine))
+                    .unwrap_or(EngineKind::Claude);
+                let title = summary
+                    .and_then(|s| s.custom_title.as_deref())
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .map(ToOwned::to_owned)
+                    .or_else(|| {
+                        summary
+                            .map(|s| s.effective_title().trim().to_owned())
+                            .filter(|t| !t.is_empty())
+                    })
+                    .or_else(|| {
+                        active_snap
+                            .map(|s| s.title.trim().to_owned())
+                            .filter(|t| !t.is_empty())
+                    })
                     .unwrap_or_else(|| format!("{} Session", engine.display_name()));
-                let cwd = active_snap.map(|s| s.cwd.as_str()).or_else(|| summary.map(|s| s.cwd.as_str())).unwrap_or("");
-                let tooltip = if cwd.is_empty() {
+                let cwd = active_snap
+                    .map(|s| s.cwd.as_str())
+                    .filter(|c| !c.is_empty())
+                    .or_else(|| summary.map(|s| s.cwd.as_str()).filter(|c| !c.is_empty()))
+                    .unwrap_or("");
+                let summary_running = summary.is_some_and(|s| {
+                    s.state == SessionState::Running
+                        || self.ctx.session_manager.external_session_running(s)
+                });
+                let pid = active_snap
+                    .and_then(|s| s.pid)
+                    .or_else(|| summary.and_then(|s| s.pid))
+                    .or_else(|| summary.and_then(|s| self.ctx.session_manager.external_session_pid(s)));
+                let state_tag = if summary_running
+                    || active_snap.is_some_and(|s| {
+                        matches!(
+                            s.activity,
+                            ActiveSessionActivity::Starting | ActiveSessionActivity::Streaming
+                        )
+                    })
+                {
+                    Some("Running")
+                } else if active_snap
+                    .is_some_and(|s| s.activity == ActiveSessionActivity::NeedsAttention)
+                {
+                    Some("Needs Input")
+                } else {
+                    None
+                };
+                let mut detail_parts = Vec::new();
+                if let Some(st) = state_tag {
+                    detail_parts.push(st.to_owned());
+                }
+                if let Some(p) = pid {
+                    detail_parts.push(format!("PID {p}"));
+                }
+                if !cwd.is_empty() {
+                    detail_parts.push(cwd.to_owned());
+                }
+                let tooltip = if detail_parts.is_empty() {
                     format!("{} — {title}", engine.display_name())
                 } else {
-                    format!("{} — {title} ({cwd})", engine.display_name())
+                    format!("{} — {title} ({})", engine.display_name(), detail_parts.join(" · "))
                 };
-                let dot_color = active_snap.and_then(|s| match s.activity {
-                    ActiveSessionActivity::Starting | ActiveSessionActivity::Streaming => Some(theme.status_running),
-                    ActiveSessionActivity::NeedsAttention => Some(theme.status_waiting),
-                    ActiveSessionActivity::WaitingInput => Some(theme.status_idle),
-                    ActiveSessionActivity::Exited if s.exit_code.unwrap_or(0) != 0 => Some(theme.status_error),
-                    ActiveSessionActivity::Exited => None,
-                });
+                let is_running = summary_running
+                    || active_snap.is_some_and(|s| {
+                        matches!(
+                            s.activity,
+                            ActiveSessionActivity::Starting | ActiveSessionActivity::Streaming
+                        )
+                    });
+                let dot_color = if is_running {
+                    Some(theme.status_running)
+                } else {
+                    active_snap.and_then(|s| match s.activity {
+                        ActiveSessionActivity::Starting | ActiveSessionActivity::Streaming => {
+                            Some(theme.status_running)
+                        }
+                        ActiveSessionActivity::NeedsAttention => Some(theme.status_waiting),
+                        ActiveSessionActivity::WaitingInput => Some(theme.status_idle),
+                        ActiveSessionActivity::Exited if s.exit_code.unwrap_or(0) != 0 => {
+                            Some(theme.status_error)
+                        }
+                        ActiveSessionActivity::Exited => None,
+                    })
+                };
                 TabVisual {
                     title,
                     tooltip,
@@ -485,19 +607,20 @@ impl AexusWorkbench {
                     preview: false,
                     engine: Some(engine),
                     dot_color,
+                    is_running,
                     icon_el: color_svg_icon(engine_icon_path(engine, is_dark), ICON_TOOLBAR_PX).into_any_element(),
                     local_path: None,
                     remote_path: None,
                 }
             }
             CenterTabEntry::Special(CenterViewKind::CloudHosts) => {
-                plain("Cloud Hosts".to_owned(), "Cloud Hosts Studio (SSH Fleet & SFTP)".to_owned(), icon::CLOUD, theme.border_focus)
+                plain("Cloud Hosts".to_owned(), "Cloud Hosts Studio (SSH Fleet & SFTP)".to_owned(), icon::CLOUD, theme.accent)
             }
             CenterTabEntry::Special(CenterViewKind::Multibuffer) => {
-                plain("Changes".to_owned(), "Project Multi-Diff & Editable Multibuffer".to_owned(), icon::GIT_COMPARE, theme.border_focus)
+                plain("Changes".to_owned(), "Project Multi-Diff & Editable Multibuffer".to_owned(), icon::GIT_COMPARE, theme.accent)
             }
             CenterTabEntry::Special(CenterViewKind::MultiDiff) => {
-                plain("Compare".to_owned(), "Compare Two Files".to_owned(), icon::GIT_COMPARE, theme.border_focus)
+                plain("Compare".to_owned(), "Compare Two Files".to_owned(), icon::GIT_COMPARE, theme.accent)
             }
             CenterTabEntry::Special(CenterViewKind::Surface { surface_id }) => {
                 plain(format!("Surface: {}", surface_id.as_str()), format!("Surface {}", surface_id.as_str()), icon::BROADCAST, theme.text_muted)
@@ -571,7 +694,20 @@ impl AexusWorkbench {
                         wb.agent_pty_host.update(cx, |host, cx| host.reload_webview_session(&s_reload, cx));
                         cx.notify();
                     });
-                }).danger_with_icon("tab-ctx-sess-dispose", "Close & Dispose Webview", icon::CLOSE, None::<&str>, move |_, w, cx| {
+                });
+                if !self.ctx.is_codex_read_only_tab(&sid) {
+                    let (e_cli, s_cli) = (entity.clone(), sid.clone());
+                    spec = spec.action_with_icon("tab-ctx-sess-switch-cli", "Switch to CLI Terminal", icon::TERMINAL, None::<&str>, move |_, w, cx| {
+                        e_cli.update(cx, |wb, cx| {
+                            wb.tab_context_menu = None;
+                            wb.tab_context_menu_nav.mark_closed();
+                            wb.ctx.set_session_cli_terminal_mode(&s_cli, true);
+                            wb.activate_tab_entry(&CenterTabEntry::session(s_cli.clone()), w, cx);
+                            cx.notify();
+                        });
+                    });
+                }
+                spec = spec.danger_with_icon("tab-ctx-sess-dispose", "Close & Dispose Webview", icon::CLOSE, None::<&str>, move |_, w, cx| {
                     e_dispose.update(cx, |wb, cx| {
                         wb.tab_context_menu = None;
                         wb.tab_context_menu_nav.mark_closed();
@@ -583,6 +719,18 @@ impl AexusWorkbench {
                     });
                 });
             } else {
+                if self.ctx.can_session_use_webview(&sid) {
+                    let (e_wv, s_wv) = (entity.clone(), sid.clone());
+                    spec = spec.action_with_icon("tab-ctx-sess-switch-webview", "Switch to Extension Webview", icon::SPARKLE, None::<&str>, move |_, w, cx| {
+                        e_wv.update(cx, |wb, cx| {
+                            wb.tab_context_menu = None;
+                            wb.tab_context_menu_nav.mark_closed();
+                            wb.ctx.set_session_cli_terminal_mode(&s_wv, false);
+                            wb.activate_tab_entry(&CenterTabEntry::session(s_wv.clone()), w, cx);
+                            cx.notify();
+                        });
+                    });
+                }
                 let pty_running = self.ctx.terminal_registry.read().ok().and_then(|reg| {
                     let tid = reg.terminal_for_session(&sid)?;
                     reg.get(&tid)

@@ -74,9 +74,22 @@ impl SurfacePort for WelcomeSurface {
     }
 
     fn on_context_updated(&mut self, ctx: &SurfaceContext) {
+        let new_host = ctx.active_host.to_string();
+        let surfaces_changed = !ctx.registered_surfaces.is_empty()
+            && self.known_surfaces != ctx.registered_surfaces;
+        let env_changed = self.workspace_root != ctx.workspace_root
+            || self.active_host != new_host
+            || self.ipc_socket_path != ctx.ipc_socket_path;
+
         self.workspace_root = ctx.workspace_root.clone();
-        self.active_host = ctx.active_host.to_string();
+        self.active_host = new_host;
         self.ipc_socket_path = ctx.ipc_socket_path.clone();
+        if !ctx.registered_surfaces.is_empty() {
+            self.known_surfaces = ctx.registered_surfaces.clone();
+        }
+        if self.mounted && (env_changed || surfaces_changed) {
+            self.revision = self.revision.saturating_add(1);
+        }
     }
 
     fn on_unmount(&mut self) -> SurfaceResult<()> {
@@ -260,8 +273,14 @@ impl SurfacePort for ExternalSlotSurface {
     }
 
     fn on_context_updated(&mut self, ctx: &SurfaceContext) {
+        let new_host = ctx.active_host.to_string();
+        let changed =
+            self.ipc_socket_path != ctx.ipc_socket_path || self.active_host != new_host;
         self.ipc_socket_path = ctx.ipc_socket_path.clone();
-        self.active_host = ctx.active_host.to_string();
+        self.active_host = new_host;
+        if self.mounted && changed {
+            self.revision = self.revision.saturating_add(1);
+        }
     }
 
     fn on_unmount(&mut self) -> SurfaceResult<()> {

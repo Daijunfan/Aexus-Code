@@ -18,15 +18,15 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use aexus_contract::EngineKind;
-use aexus_design::{LlmVendorKind, OsIconKind, ThemeTokens};
+use aexus_design::{ColorRgba, LlmVendorKind, OsIconKind, ThemeTokens};
 use gpui::prelude::*;
 use gpui::{
-    AnyView, App, AssetSource, BoxShadow, Context, Hsla, ImageSource, Resource, Result,
+    AnyView, App, AssetSource, BoxShadow, Context, Hsla, ImageSource, Pixels, Resource, Result,
     SharedString, Svg, Window, div, hsla, img, point, px, svg,
 };
 
 use crate::state::WorkbenchContext;
-use crate::theme::{rgba_color, sp, ui_font};
+use crate::theme::{rgba_color, sp, ui_font, zoom_from_window};
 
 /// String asset path constants for every embedded monochrome Codicon, full-color OS, Engine, and LLM SVG.
 pub mod icon {
@@ -145,13 +145,21 @@ pub mod icon {
     pub const OS_MACOS_DARK: &str = "icons/os-macos-dark.svg";
     pub const OS_MACOS_LIGHT: &str = "icons/os-macos-light.svg";
     pub const OS_WINDOWS_COLOR: &str = "icons/os-windows-color.svg";
+    pub const OS_WINDOWS_DARK: &str = "icons/os-windows-dark.svg";
+    pub const OS_WINDOWS_LIGHT: &str = "icons/os-windows-light.svg";
     pub const OS_KALI_COLOR: &str = "icons/os-kali-color.svg";
     pub const OS_UBUNTU_COLOR: &str = "icons/os-ubuntu-color.svg";
     pub const OS_DEBIAN_COLOR: &str = "icons/os-debian-color.svg";
     pub const OS_ROCKY_COLOR: &str = "icons/os-rocky-color.svg";
     pub const OS_ARCH_COLOR: &str = "icons/os-arch-color.svg";
+    pub const OS_ARCH_DARK: &str = "icons/os-arch-dark.svg";
+    pub const OS_ARCH_LIGHT: &str = "icons/os-arch-light.svg";
     pub const OS_ALPINE_COLOR: &str = "icons/os-alpine-color.svg";
+    pub const OS_ALPINE_DARK: &str = "icons/os-alpine-dark.svg";
+    pub const OS_ALPINE_LIGHT: &str = "icons/os-alpine-light.svg";
     pub const OS_LINUX_COLOR: &str = "icons/os-linux-color.svg";
+    pub const OS_LINUX_DARK: &str = "icons/os-linux-dark.svg";
+    pub const OS_LINUX_LIGHT: &str = "icons/os-linux-light.svg";
 
     // --- Full-Color 8-Engine Brand SVGs (Dark & Light, 32x32) ---
     pub const ENGINE_CLAUDE_DARK: &str = "icons/engine-claude-dark.svg";
@@ -181,12 +189,18 @@ pub mod icon {
     pub const LLM_KIMI_DARK: &str = "icons/llm-kimi-dark.svg";
     pub const LLM_KIMI_LIGHT: &str = "icons/llm-kimi-light.svg";
     pub const LLM_GLM_COLOR: &str = "icons/llm-glm-color.svg";
+    pub const LLM_GLM_DARK: &str = "icons/llm-glm-dark.svg";
+    pub const LLM_GLM_LIGHT: &str = "icons/llm-glm-light.svg";
     pub const LLM_GROK_DARK: &str = "icons/llm-grok-dark.svg";
     pub const LLM_GROK_LIGHT: &str = "icons/llm-grok-light.svg";
     pub const LLM_META_COLOR: &str = "icons/llm-meta-color.svg";
+    pub const LLM_META_DARK: &str = "icons/llm-meta-dark.svg";
+    pub const LLM_META_LIGHT: &str = "icons/llm-meta-light.svg";
     pub const LLM_MISTRAL_COLOR: &str = "icons/llm-mistral-color.svg";
     pub const LLM_MINIMAX_COLOR: &str = "icons/llm-minimax-color.svg";
     pub const LLM_GENERIC_COLOR: &str = "icons/llm-generic-color.svg";
+    pub const LLM_GENERIC_DARK: &str = "icons/llm-generic-dark.svg";
+    pub const LLM_GENERIC_LIGHT: &str = "icons/llm-generic-light.svg";
 
     /// Registry of all monochrome alpha-mask Codicon SVGs.
     pub const MONOCHROME: &[&str] = &[
@@ -207,10 +221,12 @@ pub mod icon {
         KEY, PLUG, HOME, TARGET,
     ];
 
-    /// Registry of all full-color OS brand SVGs.
+    /// Registry of all full-color OS brand SVGs (including theme variants).
     pub const COLOR_OS: &[&str] = &[
-        OS_MACOS_DARK, OS_MACOS_LIGHT, OS_WINDOWS_COLOR, OS_KALI_COLOR, OS_UBUNTU_COLOR,
-        OS_DEBIAN_COLOR, OS_ROCKY_COLOR, OS_ARCH_COLOR, OS_ALPINE_COLOR, OS_LINUX_COLOR,
+        OS_MACOS_DARK, OS_MACOS_LIGHT, OS_WINDOWS_COLOR, OS_WINDOWS_DARK, OS_WINDOWS_LIGHT,
+        OS_KALI_COLOR, OS_UBUNTU_COLOR, OS_DEBIAN_COLOR, OS_ROCKY_COLOR, OS_ARCH_COLOR,
+        OS_ARCH_DARK, OS_ARCH_LIGHT, OS_ALPINE_COLOR, OS_ALPINE_DARK, OS_ALPINE_LIGHT,
+        OS_LINUX_COLOR, OS_LINUX_DARK, OS_LINUX_LIGHT,
     ];
 
     /// Registry of all engine brand images (including theme variants).
@@ -224,11 +240,12 @@ pub mod icon {
     /// Registry of empty-editor watermark letterpress SVGs (260x260).
     pub const LETTERPRESS: &[&str] = &[LETTERPRESS_DARK, LETTERPRESS_LIGHT];
 
-    /// Registry of full-color LLM Vendor SVGs.
+    /// Registry of full-color LLM Vendor SVGs (including theme variants).
     pub const COLOR_VENDORS: &[&str] = &[
         LLM_GEMINI_COLOR, LLM_QWEN_COLOR, LLM_KIMI_DARK, LLM_KIMI_LIGHT, LLM_GLM_COLOR,
-        LLM_GROK_DARK, LLM_GROK_LIGHT, LLM_META_COLOR, LLM_MISTRAL_COLOR, LLM_MINIMAX_COLOR,
-        LLM_GENERIC_COLOR,
+        LLM_GLM_DARK, LLM_GLM_LIGHT, LLM_GROK_DARK, LLM_GROK_LIGHT, LLM_META_COLOR,
+        LLM_META_DARK, LLM_META_LIGHT, LLM_MISTRAL_COLOR, LLM_MINIMAX_COLOR,
+        LLM_GENERIC_COLOR, LLM_GENERIC_DARK, LLM_GENERIC_LIGHT,
     ];
 
     /// Complete registry of all embedded icon paths.
@@ -248,15 +265,19 @@ pub mod icon {
         PLUS, MINUS, CASE_SENSITIVE, REGEX, WHOLE_WORD, REPLACE, REPLACE_ALL, ZOOM_IN,
         ZOOM_OUT, WARNING, ERROR, BELL, LIST_FLAT, GRID_VIEW, REMOTE, FILTER, PULSE,
         KEY, PLUG, HOME, TARGET,
-        OS_MACOS_DARK, OS_MACOS_LIGHT, OS_WINDOWS_COLOR, OS_KALI_COLOR, OS_UBUNTU_COLOR,
-        OS_DEBIAN_COLOR, OS_ROCKY_COLOR, OS_ARCH_COLOR, OS_ALPINE_COLOR, OS_LINUX_COLOR,
+        OS_MACOS_DARK, OS_MACOS_LIGHT, OS_WINDOWS_COLOR, OS_WINDOWS_DARK, OS_WINDOWS_LIGHT,
+        OS_KALI_COLOR, OS_UBUNTU_COLOR, OS_DEBIAN_COLOR, OS_ROCKY_COLOR, OS_ARCH_COLOR,
+        OS_ARCH_DARK, OS_ARCH_LIGHT, OS_ALPINE_COLOR, OS_ALPINE_DARK, OS_ALPINE_LIGHT,
+        OS_LINUX_COLOR, OS_LINUX_DARK, OS_LINUX_LIGHT,
         ENGINE_CLAUDE_DARK, ENGINE_CLAUDE_LIGHT, ENGINE_CODEX_DARK, ENGINE_CODEX_LIGHT,
         ENGINE_KILO_DARK, ENGINE_KILO_LIGHT, ENGINE_OPENCODE_DARK, ENGINE_OPENCODE_LIGHT,
         ENGINE_DSH_DARK, ENGINE_DSH_LIGHT, ENGINE_ANTIGRAVITY_DARK, ENGINE_ANTIGRAVITY_LIGHT,
         ENGINE_CLINE_DARK, ENGINE_CLINE_LIGHT, ENGINE_PI_DARK, ENGINE_PI_LIGHT,
         LETTERPRESS_DARK, LETTERPRESS_LIGHT, LLM_GEMINI_COLOR, LLM_QWEN_COLOR,
-        LLM_KIMI_DARK, LLM_KIMI_LIGHT, LLM_GLM_COLOR, LLM_GROK_DARK, LLM_GROK_LIGHT,
-        LLM_META_COLOR, LLM_MISTRAL_COLOR, LLM_MINIMAX_COLOR, LLM_GENERIC_COLOR,
+        LLM_KIMI_DARK, LLM_KIMI_LIGHT, LLM_GLM_COLOR, LLM_GLM_DARK, LLM_GLM_LIGHT,
+        LLM_GROK_DARK, LLM_GROK_LIGHT, LLM_META_COLOR, LLM_META_DARK, LLM_META_LIGHT,
+        LLM_MISTRAL_COLOR, LLM_MINIMAX_COLOR, LLM_GENERIC_COLOR, LLM_GENERIC_DARK,
+        LLM_GENERIC_LIGHT,
     ];
 }
 
@@ -283,45 +304,47 @@ impl AssetSource for AexusAssets {
     }
 }
 
-/// Renders a crisp monochrome SVG Codicon in any GPUI view, scaling smoothly with UI zoom (`sp`).
+/// Renders a crisp monochrome SVG Codicon in any GPUI view, snapping `size_px` to an integer
+/// logical pixel before scaling smoothly with UI zoom (`sp`).
 #[inline]
 pub fn codicon(path: &'static str, size_px: f32, color: impl Into<Hsla>) -> Svg {
+    let aligned_px = size_px.round().max(1.0);
     svg()
         .path(path)
-        .size(sp(size_px))
+        .size(sp(aligned_px))
         .flex_shrink_0()
         .text_color(color)
 }
 
 /// Renders a full-color embedded SVG using GPUI 0.2.2's cached `Resource::Embedded` pipeline
-/// with zero heap allocation (`SharedString::new_static`) and automatic Retina scaling.
+/// with zero heap allocation (`SharedString::new_static`), integer pixel alignment, and 2x Retina scaling.
 #[inline]
 pub fn color_svg_icon(path: &'static str, size_px: f32) -> impl IntoElement {
+    let aligned_px = size_px.round().max(1.0);
     img(ImageSource::Resource(Resource::Embedded(
         SharedString::new_static(path),
     )))
-    .size(sp(size_px))
+    .size(sp(aligned_px))
     .flex_shrink_0()
 }
 
 /// Resolves the full-color OS brand SVG asset path for `kind` and theme polarity (`is_dark`).
 pub const fn os_icon_path(kind: OsIconKind, is_dark: bool) -> &'static str {
-    match kind {
-        OsIconKind::MacOs => {
-            if is_dark {
-                icon::OS_MACOS_DARK
-            } else {
-                icon::OS_MACOS_LIGHT
-            }
-        }
-        OsIconKind::Windows => icon::OS_WINDOWS_COLOR,
-        OsIconKind::Kali => icon::OS_KALI_COLOR,
-        OsIconKind::Debian => icon::OS_DEBIAN_COLOR,
-        OsIconKind::Rocky => icon::OS_ROCKY_COLOR,
-        OsIconKind::Arch => icon::OS_ARCH_COLOR,
-        OsIconKind::Alpine => icon::OS_ALPINE_COLOR,
-        OsIconKind::Ubuntu => icon::OS_UBUNTU_COLOR,
-        OsIconKind::Linux => icon::OS_LINUX_COLOR,
+    match (kind, is_dark) {
+        (OsIconKind::MacOs, true) => icon::OS_MACOS_DARK,
+        (OsIconKind::MacOs, false) => icon::OS_MACOS_LIGHT,
+        (OsIconKind::Windows, true) => icon::OS_WINDOWS_DARK,
+        (OsIconKind::Windows, false) => icon::OS_WINDOWS_LIGHT,
+        (OsIconKind::Kali, _) => icon::OS_KALI_COLOR,
+        (OsIconKind::Debian, _) => icon::OS_DEBIAN_COLOR,
+        (OsIconKind::Rocky, _) => icon::OS_ROCKY_COLOR,
+        (OsIconKind::Arch, true) => icon::OS_ARCH_DARK,
+        (OsIconKind::Arch, false) => icon::OS_ARCH_LIGHT,
+        (OsIconKind::Alpine, true) => icon::OS_ALPINE_DARK,
+        (OsIconKind::Alpine, false) => icon::OS_ALPINE_LIGHT,
+        (OsIconKind::Ubuntu, _) => icon::OS_UBUNTU_COLOR,
+        (OsIconKind::Linux, true) => icon::OS_LINUX_DARK,
+        (OsIconKind::Linux, false) => icon::OS_LINUX_LIGHT,
     }
 }
 
@@ -359,21 +382,59 @@ pub const fn llm_vendor_icon_path(vendor: LlmVendorKind, is_dark: bool) -> &'sta
         (LlmVendorKind::Qwen, _) => icon::LLM_QWEN_COLOR,
         (LlmVendorKind::Kimi, true) => icon::LLM_KIMI_DARK,
         (LlmVendorKind::Kimi, false) => icon::LLM_KIMI_LIGHT,
-        (LlmVendorKind::Glm, _) => icon::LLM_GLM_COLOR,
+        (LlmVendorKind::Glm, true) => icon::LLM_GLM_DARK,
+        (LlmVendorKind::Glm, false) => icon::LLM_GLM_LIGHT,
         (LlmVendorKind::Grok, true) => icon::LLM_GROK_DARK,
         (LlmVendorKind::Grok, false) => icon::LLM_GROK_LIGHT,
-        (LlmVendorKind::Meta, _) => icon::LLM_META_COLOR,
+        (LlmVendorKind::Meta, true) => icon::LLM_META_DARK,
+        (LlmVendorKind::Meta, false) => icon::LLM_META_LIGHT,
         (LlmVendorKind::Mistral, _) => icon::LLM_MISTRAL_COLOR,
         (LlmVendorKind::MiniMax, _) => icon::LLM_MINIMAX_COLOR,
-        (LlmVendorKind::Generic, _) => icon::LLM_GENERIC_COLOR,
+        (LlmVendorKind::Generic, true) => icon::LLM_GENERIC_DARK,
+        (LlmVendorKind::Generic, false) => icon::LLM_GENERIC_LIGHT,
     }
 }
 
-/// Unified native VS Code hover tooltip view (`menu_bg`, `1px menu_border`, `4px` radius,
-/// `12px` text, optional shortcut keycap badge).
+/// Canonical VS Code `editorHoverWidget` + `keybindingLabel` chrome colors for Dark/Light Modern.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct TooltipChromeColors {
+    bg: ColorRgba,
+    border: ColorRgba,
+    fg: ColorRgba,
+    kbd_bg: ColorRgba,
+    kbd_border: ColorRgba,
+    kbd_fg: ColorRgba,
+}
+
+#[inline]
+const fn tooltip_chrome_colors(is_dark: bool) -> TooltipChromeColors {
+    if is_dark {
+        TooltipChromeColors {
+            bg: ColorRgba::from_rgb(0x202020),
+            border: ColorRgba::from_rgb(0x454545),
+            fg: ColorRgba::from_rgb(0xCCCCCC),
+            kbd_bg: ColorRgba::from_rgb(0x2D2D2D),
+            kbd_border: ColorRgba::from_rgb(0x4F4F4F),
+            kbd_fg: ColorRgba::from_rgb(0xCCCCCC),
+        }
+    } else {
+        TooltipChromeColors {
+            bg: ColorRgba::from_rgb(0xF8F8F8),
+            border: ColorRgba::from_rgb(0xC8C8C8),
+            fg: ColorRgba::from_rgb(0x3B3B3B),
+            kbd_bg: ColorRgba::from_rgb(0xEAEAEA),
+            kbd_border: ColorRgba::from_rgb(0xC8C8C8),
+            kbd_fg: ColorRgba::from_rgb(0x3B3B3B),
+        }
+    }
+}
+
+/// Unified native VS Code hover tooltip view (`editorHoverWidget.background` `#202020` / `#F8F8F8`,
+/// `1px editorHoverWidget.border` `#454545` / `#C8C8C8`, `4px` radius, `12px` `#CCCCCC` / `#3B3B3B`
+/// text, and high-contrast integer-aligned `keybindingLabel` shortcut keycap badge).
 ///
-/// Offsets slightly below the cursor so tooltips never cover tab labels or trigger text, and
-/// reads live `ctx.theme()` on every render when created via [`chrome_tooltip_live`].
+/// Offsets cleanly below the cursor so tooltips never cover tab labels or trigger text, and reads
+/// live `ctx.theme()` on every render when created via [`chrome_tooltip_live`].
 pub struct ChromeTooltipView {
     label: SharedString,
     shortcut: Option<SharedString>,
@@ -411,7 +472,7 @@ impl ChromeTooltipView {
 }
 
 impl Render for ChromeTooltipView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(ref ctx) = self.ctx
             && (ctx.occlusion.is_occluded() || ctx.workbench_overlay().is_some())
         {
@@ -419,14 +480,52 @@ impl Render for ChromeTooltipView {
         }
         let t = self.ctx.as_ref().map(|c| c.theme()).unwrap_or(self.theme);
         let is_dark = t.appearance.is_dark();
+        let colors = tooltip_chrome_colors(is_dark);
+        let zoom = zoom_from_window(window).clamp(0.5, 3.0);
+        let sp_int = |logical_px: f32| -> Pixels { px((logical_px * zoom).round()) };
+
+        let has_kbd = self.shortcut.as_ref().is_some_and(|kbd| !kbd.is_empty());
+        let label_max_w = sp_int(if has_kbd { 340.0 } else { 404.0 });
+        let label_str = self.label.as_ref();
+        let label_el = if label_str.contains('\n') {
+            let mut col = div()
+                .min_w_0()
+                .max_w(label_max_w)
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .gap(sp_int(2.0));
+            for line in label_str.lines().take(6) {
+                col = col.child(
+                    div()
+                        .min_w_0()
+                        .max_w(label_max_w)
+                        .overflow_hidden()
+                        .truncate()
+                        .child(SharedString::from(line.to_owned())),
+                );
+            }
+            col.into_any_element()
+        } else {
+            div()
+                .min_w_0()
+                .max_w(label_max_w)
+                .overflow_hidden()
+                .truncate()
+                .child(self.label.clone())
+                .into_any_element()
+        };
+
         let mut row = div()
             .font(ui_font())
-            .px(sp(8.0))
-            .py(sp(4.0))
+            .max_w(sp_int(420.0))
+            .overflow_hidden()
+            .px(sp_int(8.0))
+            .py(sp_int(4.0))
             .rounded(px(4.0))
-            .bg(rgba_color(t.menu_bg))
+            .bg(rgba_color(colors.bg))
             .border_1()
-            .border_color(rgba_color(t.menu_border))
+            .border_color(rgba_color(colors.border))
             .shadow(vec![BoxShadow {
                 color: hsla(0.0, 0.0, 0.0, if is_dark { 0.36 } else { 0.16 }),
                 offset: point(px(0.0), px(2.0)),
@@ -435,24 +534,26 @@ impl Render for ChromeTooltipView {
             }])
             .flex()
             .items_center()
-            .gap(sp(6.0))
-            .text_size(sp(12.0))
-            .text_color(rgba_color(t.text_primary))
-            .child(self.label.clone());
+            .gap(sp_int(6.0))
+            .text_size(sp_int(12.0))
+            .text_color(rgba_color(colors.fg))
+            .child(label_el);
 
         if let Some(kbd) = &self.shortcut
             && !kbd.is_empty()
         {
             row = row.child(
                 div()
-                    .px(sp(4.0))
-                    .py(sp(0.5))
-                    .rounded(px(2.0))
-                    .bg(rgba_color(t.kbd_bg))
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .px(sp_int(5.0))
+                    .py(px((1.0 * zoom).round().max(1.0)))
+                    .rounded(px(3.0))
+                    .bg(rgba_color(colors.kbd_bg))
                     .border_1()
-                    .border_color(rgba_color(t.kbd_border))
-                    .text_size(sp(10.5))
-                    .text_color(rgba_color(t.text_muted))
+                    .border_color(rgba_color(colors.kbd_border))
+                    .text_size(sp_int(11.0))
+                    .text_color(rgba_color(colors.kbd_fg))
                     .child(kbd.clone()),
             );
         }
@@ -504,6 +605,14 @@ pub fn chrome_tooltip_live(
 mod tests {
     use super::*;
 
+    fn extract_attr<'a>(svg: &'a str, name: &str) -> Option<&'a str> {
+        let needle = format!("{name}=\"");
+        let start = svg.find(&needle)? + needle.len();
+        let rest = &svg[start..];
+        let end = rest.find('"')?;
+        Some(&rest[..end])
+    }
+
     #[test]
     fn every_embedded_codicon_and_brand_svg_loads_and_validates() {
         let assets = AexusAssets;
@@ -515,8 +624,9 @@ mod tests {
                 + icon::LETTERPRESS.len()
                 + icon::COLOR_VENDORS.len()
         );
-        assert_eq!(icon::COLOR_OS.len(), 10);
+        assert_eq!(icon::COLOR_OS.len(), 18);
         assert_eq!(icon::COLOR_ENGINES.len(), 16);
+        assert_eq!(icon::COLOR_VENDORS.len(), 17);
 
         let listed = assets.list("icons/").expect("list icons/");
         assert_eq!(listed.len(), icon::ALL.len());
@@ -538,9 +648,26 @@ mod tests {
                 svg_str.contains("xmlns=\"http://www.w3.org/2000/svg\""),
                 "{path} missing xmlns"
             );
-            assert!(svg_str.contains("width="), "{path} missing width=");
-            assert!(svg_str.contains("height="), "{path} missing height=");
-            assert!(svg_str.contains("viewBox="), "{path} missing viewBox=");
+            assert!(
+                !svg_str.contains("rgba("),
+                "{path} must not use CSS rgba(...) paint attributes (usvg requires #RRGGBB + *-opacity)"
+            );
+            let w = extract_attr(svg_str, "width")
+                .unwrap_or_else(|| panic!("{path} missing width="));
+            let h = extract_attr(svg_str, "height")
+                .unwrap_or_else(|| panic!("{path} missing height="));
+            w.parse::<u32>()
+                .unwrap_or_else(|_| panic!("{path} non-integer width={w}"));
+            h.parse::<u32>()
+                .unwrap_or_else(|_| panic!("{path} non-integer height={h}"));
+            let vb = extract_attr(svg_str, "viewBox")
+                .unwrap_or_else(|| panic!("{path} missing viewBox="));
+            let vb_parts: Vec<&str> = vb.split_whitespace().collect();
+            assert_eq!(vb_parts.len(), 4, "{path} invalid viewBox={vb}");
+            for part in vb_parts {
+                part.parse::<i32>()
+                    .unwrap_or_else(|_| panic!("{path} non-integer viewBox component {part} in {vb}"));
+            }
         }
 
         for &path in icon::MONOCHROME {
@@ -594,11 +721,52 @@ mod tests {
             }
         }
 
+        let all_vendors = [
+            LlmVendorKind::OpenAi,
+            LlmVendorKind::Anthropic,
+            LlmVendorKind::DeepSeek,
+            LlmVendorKind::Gemini,
+            LlmVendorKind::Qwen,
+            LlmVendorKind::Kimi,
+            LlmVendorKind::Glm,
+            LlmVendorKind::Grok,
+            LlmVendorKind::Meta,
+            LlmVendorKind::Mistral,
+            LlmVendorKind::MiniMax,
+            LlmVendorKind::Generic,
+        ];
+        for vendor in all_vendors {
+            for is_dark in [true, false] {
+                let p = llm_vendor_icon_path(vendor, is_dark);
+                assert!(
+                    assets.load(p).unwrap().is_some(),
+                    "llm_vendor_icon_path({vendor:?}, {is_dark}) -> {p} failed to load"
+                );
+            }
+        }
+
         assert!(
             assets
                 .load("icons/does-not-exist.svg")
                 .expect("load unknown")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn tooltip_chrome_matches_vscode_hover_widget_and_high_contrast_keycap() {
+        let dark = tooltip_chrome_colors(true);
+        assert_eq!(dark.bg, ColorRgba::from_rgb(0x202020));
+        assert_eq!(dark.border, ColorRgba::from_rgb(0x454545));
+        assert_eq!(dark.fg, ColorRgba::from_rgb(0xCCCCCC));
+        assert!(dark.fg.contrast_ratio(dark.bg) >= 10.0);
+        assert!(dark.kbd_fg.contrast_ratio(dark.kbd_bg) >= 8.0);
+
+        let light = tooltip_chrome_colors(false);
+        assert_eq!(light.bg, ColorRgba::from_rgb(0xF8F8F8));
+        assert_eq!(light.border, ColorRgba::from_rgb(0xC8C8C8));
+        assert_eq!(light.fg, ColorRgba::from_rgb(0x3B3B3B));
+        assert!(light.fg.contrast_ratio(light.bg) >= 10.0);
+        assert!(light.kbd_fg.contrast_ratio(light.kbd_bg) >= 8.0);
     }
 }

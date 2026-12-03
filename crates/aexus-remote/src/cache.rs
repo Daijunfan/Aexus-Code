@@ -117,6 +117,65 @@ impl<V: Clone> SwrCache<V> {
         self.insert_at(host, path, value, Instant::now());
     }
 
+    /// Inserts a value only if the host's current generation still equals `expected_generation`,
+    /// preventing in-flight background SWR revalidations from overwriting newer mutations.
+    pub fn insert_if_generation(
+        &self,
+        host: &HostId,
+        path: &str,
+        expected_generation: u64,
+        value: V,
+    ) -> bool {
+        self.insert_if_generation_at(host, path, expected_generation, value, Instant::now())
+    }
+
+    /// Deterministic variant of [`Self::insert_if_generation`] accepting an explicit `Instant`.
+    pub fn insert_if_generation_at(
+        &self,
+        host: &HostId,
+        path: &str,
+        expected_generation: u64,
+        value: V,
+        now: Instant,
+    ) -> bool {
+        let normalized = normalize_cache_path(path);
+        let mut guard = self.inner.write().expect("SwrCache lock poisoned");
+        let current_gen = guard.generations.get(host).copied().unwrap_or(0);
+        if current_gen != expected_generation {
+            return false;
+        }
+        let key = CacheKey {
+            host: host.clone(),
+            path: normalized,
+            generation: current_gen,
+        };
+        if !guard.entries.contains_key(&key) && guard.entries.len() >= self.max_entries {
+            let stale_ttl = self.stale_ttl;
+            guard
+                .entries
+                .retain(|_, v| now.saturating_duration_since(v.inserted_at) <= stale_ttl);
+            while guard.entries.len() >= self.max_entries {
+                let Some(oldest_key) = guard
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, v)| v.inserted_at)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                guard.entries.remove(&oldest_key);
+            }
+        }
+        guard.entries.insert(
+            key,
+            CacheEntry {
+                value,
+                inserted_at: now,
+            },
+        );
+        true
+    }
+
     /// Deterministic variant of [`Self::insert`] accepting an explicit `Instant` (ideal for tests).
     pub fn insert_at(&self, host: &HostId, path: &str, value: V, now: Instant) {
         let normalized = normalize_cache_path(path);

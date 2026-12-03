@@ -522,7 +522,20 @@ impl SidebarView {
             return;
         }
         if let Some(sid) = self.ctx.active_center_session()
-            && let Some(sess) = self.ctx.cached_sessions().iter().find(|s| s.id == sid).cloned()
+            && let Some(sess) = self
+                .ctx
+                .cached_sessions()
+                .iter()
+                .find(|s| s.id == sid)
+                .cloned()
+                .or_else(|| {
+                    self.ade.flat_items.iter().find_map(|it| match it {
+                        FlatAdeItem::Session { summary, .. } if summary.id == sid => {
+                            Some((**summary).clone())
+                        }
+                        _ => None,
+                    })
+                })
         {
             self.ade.selected_key = Some(AdeRowKey::Session(sid.clone()));
             self.start_ade_session_rename(sid, sess.effective_title().to_owned(), window, cx);
@@ -561,7 +574,20 @@ impl SidebarView {
             return;
         }
         if let Some(AdeRowKey::Session(sid)) = self.ade.selected_key.clone()
-            && let Some(sess) = self.ctx.cached_sessions().iter().find(|s| s.id == sid).cloned()
+            && let Some(sess) = self
+                .ctx
+                .cached_sessions()
+                .iter()
+                .find(|s| s.id == sid)
+                .cloned()
+                .or_else(|| {
+                    self.ade.flat_items.iter().find_map(|it| match it {
+                        FlatAdeItem::Session { summary, .. } if summary.id == sid => {
+                            Some((**summary).clone())
+                        }
+                        _ => None,
+                    })
+                })
         {
             let ws_id = self.ade.flat_items.iter().find_map(|it| match it {
                 FlatAdeItem::Session { summary, workspace_id, .. } if summary.id == sid => {
@@ -609,6 +635,52 @@ impl SidebarView {
                 self.ade.list_state.scroll_to_reveal_item(next);
                 cx.notify();
             }
+            "right" if !primary && !mods.alt => {
+                cx.stop_propagation();
+                if let Some(idx) = cur_idx
+                    && let Some(FlatAdeItem::Project { item, has_children, .. }) =
+                        self.ade.flat_items.get(idx).cloned()
+                    && has_children
+                {
+                    if item.collapsed && self.ade.filter_input.read(cx).text().trim().is_empty() {
+                        self.ctx.set_workspace_collapsed(&item.folder.id, false);
+                        self.rebuild_ade_items_with_cx(cx);
+                    } else if idx + 1 < self.ade.flat_items.len() {
+                        self.select_ade_index(idx + 1);
+                        self.ade.list_state.scroll_to_reveal_item(idx + 1);
+                    }
+                    cx.notify();
+                }
+            }
+            "left" if !primary && !mods.alt => {
+                cx.stop_propagation();
+                if let Some(idx) = cur_idx
+                    && let Some(row) = self.ade.flat_items.get(idx).cloned()
+                {
+                    match row {
+                        FlatAdeItem::Project { item, has_children, .. }
+                            if has_children
+                                && !item.collapsed
+                                && self.ade.filter_input.read(cx).text().trim().is_empty() =>
+                        {
+                            self.ctx.set_workspace_collapsed(&item.folder.id, true);
+                            self.rebuild_ade_items_with_cx(cx);
+                            cx.notify();
+                        }
+                        FlatAdeItem::Session { workspace_id, .. }
+                        | FlatAdeItem::WorktreeRow { ws_id: workspace_id, .. } => {
+                            if let Some(p_idx) = self.ade.flat_items.iter().position(|it| {
+                                matches!(it, FlatAdeItem::Project { item, .. } if item.folder.id == workspace_id)
+                            }) {
+                                self.select_ade_index(p_idx);
+                                self.ade.list_state.scroll_to_reveal_item(p_idx);
+                                cx.notify();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
             "enter" if !primary && !mods.alt => {
                 cx.stop_propagation();
                 if let Some(idx) = cur_idx
@@ -629,29 +701,63 @@ impl SidebarView {
                             }
                             cx.notify();
                         }
+                        FlatAdeItem::WorktreeRow { info, .. } => {
+                            let label = aexus_fs::format_worktree_label(&info);
+                            self.open_or_focus_worktree_terminal(&label, &info.path, cx);
+                        }
                         _ => {}
                     }
                 }
             }
             "f10" if mods.shift && !primary && !mods.alt => {
                 if let Some(idx) = cur_idx
-                    && let Some(FlatAdeItem::Project { item, hidden_wt_count, .. }) =
-                        self.ade.flat_items.get(idx)
                     && let Some(bounds) = self.ade.list_state.bounds_for_item(idx)
                 {
-                    cx.stop_propagation();
-                    self.context_menu = Some(SidebarContextMenu {
-                        anchor_x: f32::from(bounds.left()) + 24.0,
-                        anchor_y: f32::from(bounds.bottom()),
-                        target: SidebarMenuTarget::AdeProject {
-                            ws_id: item.folder.id.clone(),
-                            ws_name: item.folder.name.clone(),
-                            host: item.folder.root.host.clone(),
-                            root_path: item.folder.root.path.clone(),
-                            hidden_wt_count: *hidden_wt_count,
-                        },
-                    });
-                    cx.notify();
+                    let target = match self.ade.flat_items.get(idx) {
+                        Some(FlatAdeItem::Project { item, hidden_wt_count, .. }) => {
+                            Some(SidebarMenuTarget::AdeProject {
+                                ws_id: item.folder.id.clone(),
+                                ws_name: item.folder.name.clone(),
+                                host: item.folder.root.host.clone(),
+                                root_path: item.folder.root.path.clone(),
+                                hidden_wt_count: *hidden_wt_count,
+                            })
+                        }
+                        Some(FlatAdeItem::Session { summary, workspace_id, live_activity, .. }) => {
+                            let is_active = live_activity
+                                .is_some_and(|(act, _)| act != aexus_contract::ActiveSessionActivity::Exited);
+                            Some(if self.ade.selected_sessions.len() > 1 {
+                                SidebarMenuTarget::AdeSessionsBatch {
+                                    session_ids: self.selected_ade_session_ids_in_visible_order(),
+                                    workspace_id: self.selected_ade_sessions_common_workspace(),
+                                }
+                            } else {
+                                SidebarMenuTarget::AdeSession {
+                                    session: summary.clone(),
+                                    workspace_id: workspace_id.clone(),
+                                    is_active,
+                                }
+                            })
+                        }
+                        Some(FlatAdeItem::WorktreeRow { ws_id, repo_root, info }) => {
+                            Some(SidebarMenuTarget::AdeWorktree {
+                                ws_id: ws_id.clone(),
+                                repo_root: repo_root.clone(),
+                                wt_path: info.path.clone(),
+                                branch_label: aexus_fs::format_worktree_label(info),
+                            })
+                        }
+                        _ => None,
+                    };
+                    if let Some(target) = target {
+                        cx.stop_propagation();
+                        self.context_menu = Some(SidebarContextMenu {
+                            anchor_x: f32::from(bounds.left()) + 24.0,
+                            anchor_y: f32::from(bounds.bottom()),
+                            target,
+                        });
+                        cx.notify();
+                    }
                 }
             }
             "escape" if self.ade.selected_sessions.len() > 1 => {

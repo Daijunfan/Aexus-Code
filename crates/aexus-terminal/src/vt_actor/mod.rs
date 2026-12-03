@@ -7,17 +7,17 @@ mod tests;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub use actor_loop::VT_FRAME_BUDGET_MS;
 pub use snapshot::{
     CELL_FLAG_BOLD, CELL_FLAG_DIM, CELL_FLAG_INVERSE, CELL_FLAG_ITALIC, CELL_FLAG_STRIKETHROUGH,
     CELL_FLAG_UNDERLINE, CELL_FLAG_WIDE, CELL_FLAG_WIDE_SPACER, TerminalCellSnapshot,
     TerminalColor, TerminalCursorShape, TerminalRenderSnapshot, TerminalRowSnapshot,
-    TerminalSearchMatch,
+    TerminalSearchMatch, TerminalSearchOutcome,
 };
 
-use actor_loop::{VtCommand, run_vt_actor_loop};
+use actor_loop::{VtCommand, VtSharedQueue, run_vt_actor_loop};
 
 /// Default bounded channel capacity (number of byte chunks in flight) for backpressure.
 pub const DEFAULT_VT_CHANNEL_CAPACITY: usize = 256;
@@ -50,12 +50,12 @@ impl Default for VtActorConfig {
 
 /// Handle to a single-actor `alacritty_terminal` background parser thread.
 ///
-/// Raw PTY bytes are pushed into a bounded channel (`sync_channel`) to provide
-/// natural backpressure under high-volume stdout floods. UI readers call
-/// [`VtActorHandle::snapshot`] to clone the latest immutable `Arc<TerminalRenderSnapshot>`
-/// without contending with VT parsing.
+/// Raw PTY bytes are pushed into a bounded byte queue to provide natural backpressure under
+/// high-volume stdout floods, while UI control/query operations enqueue immediately without
+/// head-of-line starvation. UI readers call [`VtActorHandle::snapshot`] to clone the latest
+/// immutable `Arc<TerminalRenderSnapshot>` without contending with VT parsing.
 pub struct VtActorHandle {
-    tx: mpsc::SyncSender<VtCommand>,
+    queue: Arc<VtSharedQueue>,
     recycle_rx: Mutex<mpsc::Receiver<Vec<u8>>>,
     latest_snapshot: Arc<RwLock<Arc<TerminalRenderSnapshot>>>,
     notifier: Arc<RwLock<Option<VtNotifyCallback>>>,
@@ -65,8 +65,6 @@ pub struct VtActorHandle {
     join_handle: Mutex<Option<JoinHandle<()>>>,
 }
 
-const CONTROL_SEND_TIMEOUT: Duration = Duration::from_millis(200);
-const QUERY_SEND_TIMEOUT: Duration = Duration::from_millis(120);
 const QUERY_RECV_TIMEOUT: Duration = Duration::from_millis(500);
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -92,7 +90,7 @@ impl VtActorHandle {
         let scrollback_lines = config.scrollback_lines.clamp(100, 100_000);
         let capacity = config.channel_capacity.max(1);
 
-        let (tx, rx) = mpsc::sync_channel::<VtCommand>(capacity);
+        let queue = Arc::new(VtSharedQueue::new(capacity));
         let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<u8>>(8);
         let initial_snapshot = Arc::new(TerminalRenderSnapshot::empty(cols, rows));
         let latest_snapshot = Arc::new(RwLock::new(Arc::clone(&initial_snapshot)));
@@ -100,6 +98,7 @@ impl VtActorHandle {
         let alive = Arc::new(AtomicBool::new(true));
         let shutdown_requested = Arc::new(AtomicBool::new(false));
 
+        let queue_for_loop = Arc::clone(&queue);
         let snapshot_slot = Arc::clone(&latest_snapshot);
         let notifier_slot = Arc::clone(&notifier);
         let bell_slot = Arc::clone(&last_bell_at_ms);
@@ -110,7 +109,7 @@ impl VtActorHandle {
             .name("aexus-vt-actor".to_owned())
             .spawn(move || {
                 run_vt_actor_loop(
-                    rx,
+                    queue_for_loop,
                     recycle_tx,
                     snapshot_slot,
                     notifier_slot,
@@ -126,7 +125,7 @@ impl VtActorHandle {
             .expect("failed to spawn aexus-vt-actor thread");
 
         Self {
-            tx,
+            queue,
             recycle_rx: Mutex::new(recycle_rx),
             latest_snapshot,
             notifier,
@@ -171,32 +170,15 @@ impl VtActorHandle {
         (ts > 0).then_some(ts)
     }
 
-    fn send_bounded(&self, mut cmd: VtCommand, max_wait: Duration) -> bool {
+    fn enqueue_urgent(&self, cmd: VtCommand) -> bool {
         if self.shutdown_requested.load(Ordering::Relaxed) || !self.is_alive() {
             return false;
         }
-        match self.tx.try_send(cmd) {
-            Ok(()) => return true,
-            Err(mpsc::TrySendError::Disconnected(_)) => return false,
-            Err(mpsc::TrySendError::Full(returned)) => cmd = returned,
-        }
-        let deadline = Instant::now() + max_wait;
-        while Instant::now() < deadline {
-            if self.shutdown_requested.load(Ordering::Relaxed) || !self.is_alive() {
-                return false;
-            }
-            thread::sleep(Duration::from_millis(1));
-            match self.tx.try_send(cmd) {
-                Ok(()) => return true,
-                Err(mpsc::TrySendError::Disconnected(_)) => return false,
-                Err(mpsc::TrySendError::Full(returned)) => cmd = returned,
-            }
-        }
-        false
+        self.queue.push_urgent(cmd)
     }
 
-    /// Feeds raw PTY output bytes into the bounded actor channel.
-    /// Blocks if the channel is full (backpressure-safe under `yes` / `cat` floods),
+    /// Feeds raw PTY output bytes into the bounded actor queue.
+    /// Blocks if the byte queue is full (backpressure-safe under `yes` / `cat` floods),
     /// returning `false` immediately once shutdown is requested.
     pub fn feed_bytes(&self, bytes: Vec<u8>) -> bool {
         if self.shutdown_requested.load(Ordering::Relaxed) {
@@ -205,36 +187,33 @@ impl VtActorHandle {
         if bytes.is_empty() {
             return self.is_alive();
         }
-        self.tx.send(VtCommand::Bytes(bytes)).is_ok()
+        self.queue.push_bytes(bytes)
     }
 
-    /// Resizes the VT grid dimensions.
+    /// Resizes the VT grid dimensions without blocking on a full stdout byte queue.
     pub fn resize(&self, cols: u16, rows: u16) -> bool {
-        self.send_bounded(
-            VtCommand::Resize {
-                cols: cols.max(1),
-                rows: rows.max(1),
-            },
-            CONTROL_SEND_TIMEOUT,
-        )
+        self.enqueue_urgent(VtCommand::Resize {
+            cols: cols.max(1),
+            rows: rows.max(1),
+        })
     }
 
     /// Scrolls the visible viewport by `delta_lines` (positive = up into scrollback history,
     /// negative = down toward live bottom) and publishes an updated render snapshot.
     pub fn scroll_display(&self, delta_lines: i32) {
-        let _ = self.send_bounded(VtCommand::ScrollDisplay(delta_lines), CONTROL_SEND_TIMEOUT);
+        let _ = self.enqueue_urgent(VtCommand::ScrollDisplay(delta_lines));
     }
 
     /// Scrolls the visible viewport to the very top of scrollback history (`Shift+Home`)
     /// and publishes an updated render snapshot.
     pub fn scroll_to_top(&self) {
-        let _ = self.send_bounded(VtCommand::ScrollToTop, CONTROL_SEND_TIMEOUT);
+        let _ = self.enqueue_urgent(VtCommand::ScrollToTop);
     }
 
     /// Scrolls the visible viewport back to the live bottom (`display_offset == 0`)
     /// and publishes an updated render snapshot.
     pub fn scroll_to_bottom(&self) {
-        let _ = self.send_bounded(VtCommand::ScrollToBottom, CONTROL_SEND_TIMEOUT);
+        let _ = self.enqueue_urgent(VtCommand::ScrollToBottom);
     }
 
     /// Extracts selected text between inclusive grid line coordinates `(start_line, start_col)`
@@ -247,16 +226,13 @@ impl VtActorHandle {
         end_col: usize,
     ) -> String {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        if self.send_bounded(
-            VtCommand::ExtractGridRange {
-                start_line,
-                start_col,
-                end_line,
-                end_col,
-                reply: reply_tx,
-            },
-            QUERY_SEND_TIMEOUT,
-        ) && let Ok(text) = reply_rx.recv_timeout(QUERY_RECV_TIMEOUT)
+        if self.enqueue_urgent(VtCommand::ExtractGridRange {
+            start_line,
+            start_col,
+            end_line,
+            end_col,
+            reply: reply_tx,
+        }) && let Ok(text) = reply_rx.recv_timeout(QUERY_RECV_TIMEOUT)
         {
             return text;
         }
@@ -273,7 +249,7 @@ impl VtActorHandle {
     /// Clears scrollback history and screen lines above the active prompt row (`Cmd+K`)
     /// without injecting control characters into the child PTY stdin.
     pub fn clear(&self) {
-        let _ = self.send_bounded(VtCommand::Clear, CONTROL_SEND_TIMEOUT);
+        let _ = self.enqueue_urgent(VtCommand::Clear);
     }
 
     /// Returns the latest immutable render snapshot without locking VT parsing.
@@ -304,7 +280,7 @@ impl VtActorHandle {
     /// the resulting up-to-date snapshot.
     pub fn flush_snapshot(&self) -> Arc<TerminalRenderSnapshot> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        if self.send_bounded(VtCommand::SyncSnapshot { reply: reply_tx }, FLUSH_TIMEOUT)
+        if self.enqueue_urgent(VtCommand::SyncSnapshot { reply: reply_tx })
             && let Ok(snap) = reply_rx.recv_timeout(FLUSH_TIMEOUT)
         {
             return snap;
@@ -319,13 +295,10 @@ impl VtActorHandle {
             return Vec::new();
         }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        if self.send_bounded(
-            VtCommand::ReadRecentLines {
-                max_lines,
-                reply: reply_tx,
-            },
-            QUERY_SEND_TIMEOUT,
-        ) && let Ok(lines) = reply_rx.recv_timeout(QUERY_RECV_TIMEOUT)
+        if self.enqueue_urgent(VtCommand::ReadRecentLines {
+            max_lines,
+            reply: reply_tx,
+        }) && let Ok(lines) = reply_rx.recv_timeout(QUERY_RECV_TIMEOUT)
         {
             return lines;
         }
@@ -344,23 +317,67 @@ impl VtActorHandle {
     }
 
     /// Case-insensitive substring search across scrollback history (`-history_size..0`)
-    /// and visible screen lines (`0..rows`), ordered top-to-bottom.
-    pub fn search_text(&self, query: &str) -> Vec<TerminalSearchMatch> {
+    /// and visible screen lines (`0..rows`), returning match coordinates together with
+    /// the evaluated snapshot generation and timeout indicator (`F1`).
+    pub fn search_text_detailed(&self, query: &str) -> TerminalSearchOutcome {
         if query.is_empty() {
-            return Vec::new();
+            return TerminalSearchOutcome {
+                matches: Vec::new(),
+                snapshot_generation: self.snapshot().generation,
+                timed_out: false,
+            };
         }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        if self.send_bounded(
-            VtCommand::SearchText {
-                query: query.to_owned(),
-                reply: reply_tx,
-            },
-            QUERY_SEND_TIMEOUT,
-        ) && let Ok(matches) = reply_rx.recv_timeout(QUERY_RECV_TIMEOUT)
-        {
-            return matches;
+        if self.enqueue_urgent(VtCommand::SearchText {
+            query: query.to_owned(),
+            reply: reply_tx,
+        }) {
+            match reply_rx.recv_timeout(QUERY_RECV_TIMEOUT) {
+                Ok((matches, generation)) => {
+                    return TerminalSearchOutcome {
+                        matches,
+                        snapshot_generation: generation,
+                        timed_out: false,
+                    };
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let snap = self.snapshot();
+                    return TerminalSearchOutcome {
+                        matches: snap.search_text(query),
+                        snapshot_generation: snap.generation,
+                        timed_out: true,
+                    };
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    let snap = self.snapshot();
+                    return TerminalSearchOutcome {
+                        matches: snap.search_text(query),
+                        snapshot_generation: snap.generation,
+                        timed_out: false,
+                    };
+                }
+            }
         }
-        Vec::new()
+
+        let snap = self.snapshot();
+        TerminalSearchOutcome {
+            matches: snap.search_text(query),
+            snapshot_generation: snap.generation,
+            timed_out: false,
+        }
+    }
+
+    /// Case-insensitive substring search across scrollback history (`-history_size..0`)
+    /// and visible screen lines (`0..rows`), returning `None` if the VT actor timed out (`F1`).
+    pub fn try_search_text(&self, query: &str) -> Option<TerminalSearchOutcome> {
+        let out = self.search_text_detailed(query);
+        (!out.timed_out).then_some(out)
+    }
+
+    /// Case-insensitive substring search across scrollback history (`-history_size..0`)
+    /// and visible screen lines (`0..rows`), ordered top-to-bottom.
+    pub fn search_text(&self, query: &str) -> Vec<TerminalSearchMatch> {
+        self.search_text_detailed(query).matches
     }
 
     /// Returns true if the background VT actor thread is still running.
@@ -371,7 +388,7 @@ impl VtActorHandle {
     /// Gracefully shuts down the background VT actor thread without blocking on a full byte queue.
     pub fn shutdown(&self) {
         self.shutdown_requested.store(true, Ordering::SeqCst);
-        let _ = self.tx.try_send(VtCommand::Shutdown);
+        self.queue.close();
         if let Ok(mut guard) = self.join_handle.lock()
             && let Some(handle) = guard.take()
         {

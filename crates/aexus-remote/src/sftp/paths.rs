@@ -208,11 +208,17 @@ fn parse_ls_line(line: &str, base_dir: &str, os: OsKind) -> Option<FileEntry> {
     } else {
         raw_name
     };
-    // OpenSSH includes the queried directory prefix when listing a named path.
-    let name = if os == OsKind::Windows {
-        listed_path.rsplit(['/', '\\']).next()?
+    // OpenSSH includes the queried directory prefix when listing a named path;
+    // strip any trailing directory separator so entries like `src/` are never dropped.
+    let trimmed_listed = if os == OsKind::Windows {
+        listed_path.trim_end_matches(['/', '\\'])
     } else {
-        listed_path.rsplit('/').next()?
+        listed_path.trim_end_matches('/')
+    };
+    let name = if os == OsKind::Windows {
+        trimmed_listed.rsplit(['/', '\\']).next()?
+    } else {
+        trimmed_listed.rsplit('/').next()?
     };
 
     if name.is_empty() {
@@ -263,7 +269,9 @@ pub fn parse_probe_output(stdout: &str) -> (Option<OsKind>, Option<String>) {
             Some(detected)
         } else {
             let lower = combined.to_ascii_lowercase();
-            if [
+            if ["mingw", "msys", "cygwin"].iter().any(|w| lower.contains(w)) {
+                Some(OsKind::Windows)
+            } else if [
                 "rocky", "alma", "arch", "alpine", "fedora", "centos", "rhel", "suse", "nixos",
                 "gentoo",
             ]

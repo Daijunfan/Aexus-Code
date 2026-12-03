@@ -70,22 +70,25 @@ impl SurfaceHost {
         let _ = self.register(Box::new(ExternalSlotSurface::new()));
     }
 
+    fn propagate_context(&mut self) {
+        self.context.registered_surfaces = self.list();
+        for entry in self.entries.values_mut() {
+            entry.port.on_context_updated(&self.context);
+        }
+    }
+
     /// Updates the host context used on subsequent `mount` calls and propagates the updated
     /// environment to all registered surfaces.
     pub fn set_context(&mut self, context: SurfaceContext) {
         self.context = context;
-        for entry in self.entries.values_mut() {
-            entry.port.on_context_updated(&self.context);
-        }
+        self.propagate_context();
     }
 
     /// Updates the active IPC socket path in the host context and propagates it live to
     /// all registered surfaces (mounted or unmounted).
     pub fn set_ipc_socket_path(&mut self, socket_path: impl Into<String>) {
         self.context.ipc_socket_path = socket_path.into();
-        for entry in self.entries.values_mut() {
-            entry.port.on_context_updated(&self.context);
-        }
+        self.propagate_context();
     }
 
     /// Returns the base host context.
@@ -95,12 +98,12 @@ impl SurfaceHost {
 
     /// Registers a new surface port. Fails if a surface with the same ID is already registered.
     pub fn register(&mut self, mut surface: Box<dyn SurfacePort>) -> SurfaceResult<SurfaceDescriptor> {
-        surface.on_context_updated(&self.context);
         let mut descriptor = surface.descriptor();
         let id = descriptor.id.clone();
         if self.entries.contains_key(&id) {
             return Err(SurfaceError::AlreadyRegistered(id.to_string()));
         }
+        surface.on_context_updated(&self.context);
         descriptor.mounted = false;
         self.order.push(id.clone());
         self.entries.insert(
@@ -110,6 +113,7 @@ impl SurfaceHost {
                 mount_state: SurfaceMountState::Unmounted,
             },
         );
+        self.propagate_context();
         Ok(descriptor)
     }
 
@@ -128,6 +132,7 @@ impl SurfaceHost {
         if self.active_surface.as_ref() == Some(id) {
             self.active_surface = None;
         }
+        self.propagate_context();
         Ok(())
     }
 
@@ -154,6 +159,13 @@ impl SurfaceHost {
             return Err(SurfaceError::NotFound(id.to_string()));
         }
 
+        if self.active_surface.as_ref() == Some(id) && self.is_mounted(id) {
+            self.propagate_context();
+            return self
+                .snapshot(id)
+                .ok_or_else(|| SurfaceError::NotFound(id.to_string()));
+        }
+
         if let Some(prev_id) = self.active_surface.clone()
             && &prev_id != id
             && self.is_mounted(&prev_id)
@@ -162,24 +174,38 @@ impl SurfaceHost {
         }
 
         let mut mount_ctx = self.context.clone();
-        mount_ctx.registered_surfaces = self.list();
+        let mut surfaces = self.list();
+        for desc in &mut surfaces {
+            desc.mounted = &desc.id == id;
+        }
+        mount_ctx.registered_surfaces = surfaces;
 
-        let entry = self
-            .entries
-            .get_mut(id)
-            .ok_or_else(|| SurfaceError::NotFound(id.to_string()))?;
+        let mount_res = {
+            let entry = self
+                .entries
+                .get_mut(id)
+                .ok_or_else(|| SurfaceError::NotFound(id.to_string()))?;
+            entry.port.on_mount(&mount_ctx)
+        };
 
-        match entry.port.on_mount(&mount_ctx) {
+        match mount_res {
             Ok(()) => {
-                entry.mount_state = SurfaceMountState::Mounted;
+                if let Some(entry) = self.entries.get_mut(id) {
+                    entry.mount_state = SurfaceMountState::Mounted;
+                }
                 self.active_surface = Some(id.clone());
-                let mut snapshot = entry.port.snapshot();
-                snapshot.descriptor.mounted = true;
-                snapshot.mount_state = SurfaceMountState::Mounted;
-                Ok(snapshot)
+                self.propagate_context();
+                self.snapshot(id)
+                    .ok_or_else(|| SurfaceError::NotFound(id.to_string()))
             }
             Err(err) => {
-                entry.mount_state = SurfaceMountState::Error;
+                if let Some(entry) = self.entries.get_mut(id) {
+                    entry.mount_state = SurfaceMountState::Error;
+                }
+                if self.active_surface.as_ref() == Some(id) {
+                    self.active_surface = None;
+                }
+                self.propagate_context();
                 Err(err)
             }
         }
@@ -187,25 +213,38 @@ impl SurfaceHost {
 
     /// Unmounts the specified surface and clears `active_surface` if it was active.
     pub fn unmount(&mut self, id: &SurfaceId) -> SurfaceResult<()> {
-        let entry = self
-            .entries
-            .get_mut(id)
-            .ok_or_else(|| SurfaceError::NotFound(id.to_string()))?;
+        let unmount_res = {
+            let entry = self
+                .entries
+                .get_mut(id)
+                .ok_or_else(|| SurfaceError::NotFound(id.to_string()))?;
 
-        if entry.mount_state != SurfaceMountState::Mounted {
-            return Err(SurfaceError::NotMounted(id.to_string()));
-        }
+            if entry.mount_state != SurfaceMountState::Mounted {
+                return Err(SurfaceError::NotMounted(id.to_string()));
+            }
 
-        match entry.port.on_unmount() {
+            entry.port.on_unmount()
+        };
+
+        match unmount_res {
             Ok(()) => {
-                entry.mount_state = SurfaceMountState::Unmounted;
+                if let Some(entry) = self.entries.get_mut(id) {
+                    entry.mount_state = SurfaceMountState::Unmounted;
+                }
                 if self.active_surface.as_ref() == Some(id) {
                     self.active_surface = None;
                 }
+                self.propagate_context();
                 Ok(())
             }
             Err(err) => {
-                entry.mount_state = SurfaceMountState::Error;
+                if let Some(entry) = self.entries.get_mut(id) {
+                    entry.mount_state = SurfaceMountState::Error;
+                }
+                if self.active_surface.as_ref() == Some(id) {
+                    self.active_surface = None;
+                }
+                self.propagate_context();
                 Err(err)
             }
         }

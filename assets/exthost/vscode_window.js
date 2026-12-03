@@ -168,6 +168,45 @@ const CODEX_QUEUE_EDITS = new Set([
   'thread/queue/add', 'thread/queue/update', 'thread/queue/delete', 'thread/queue/reorder',
 ]);
 const MANAGED_CODEX_CLI = path.join(__dirname, 'aexus-codex');
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function isValidNativeSessionId(id) {
+  if (typeof id !== 'string') return false;
+  const trimmed = id.trim();
+  if (!trimmed || trimmed.length > 256) return false;
+  if (trimmed.includes('..') || trimmed.includes('/') || trimmed.includes('\\') || trimmed.includes('\0')) {
+    return false;
+  }
+  return true;
+}
+
+function extractPiNativeSessionId(sessionId, sessionFile) {
+  if (isValidNativeSessionId(sessionId)) {
+    return sessionId.trim();
+  }
+  if (typeof sessionFile === 'string') {
+    const trimmed = sessionFile.trim();
+    if (trimmed.toLowerCase().endsWith('.jsonl')) {
+      const stem = path.basename(trimmed, path.extname(trimmed));
+      const uuidSuffix = /_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.exec(stem);
+      if (uuidSuffix) return uuidSuffix[1];
+      if (isValidNativeSessionId(stem)) return stem.trim();
+    }
+  }
+  return null;
+}
+
+function sameCanonicalDir(a, b) {
+  if (!a || !b) return false;
+  const ra = path.resolve(a);
+  const rb = path.resolve(b);
+  if (ra === rb) return true;
+  try {
+    return fs.realpathSync(ra) === fs.realpathSync(rb);
+  } catch (_) {
+    return false;
+  }
+}
 
 function readOnlyResumeResult(thread, model, turnsBackwardsCursor) {
   return {
@@ -183,7 +222,7 @@ function readOnlyResumeResult(thread, model, turnsBackwardsCursor) {
   };
 }
 
-function createWindowApi(hostState, workspace) {
+function createWindowApi(hostState, workspace, workspaceMod = null) {
   const { rpc, assetServer } = hostState;
 
   let webviewSeq = 0;
@@ -202,6 +241,7 @@ function createWindowApi(hostState, workspace) {
   const uriHandlers = new Set();
   const webviewListeners = new Set(); // internal hooks for engine_launchers
   let activeQuickPickAutoSelect = null; // optional predicate(items) -> matchedItem for programmatic resume
+  let activeMessageInterceptor = null; // optional interceptor({ severity, message, labels, items }) -> { handled, result }
 
   async function withAutoQuickPick(predicate, fn) {
     const prev = activeQuickPickAutoSelect;
@@ -210,6 +250,16 @@ function createWindowApi(hostState, workspace) {
       return await fn();
     } finally {
       activeQuickPickAutoSelect = prev;
+    }
+  }
+
+  async function withMessageInterceptor(interceptor, fn) {
+    const prev = activeMessageInterceptor;
+    activeMessageInterceptor = typeof interceptor === 'function' ? interceptor : null;
+    try {
+      return await fn();
+    } finally {
+      activeMessageInterceptor = prev;
     }
   }
 
@@ -229,8 +279,15 @@ function createWindowApi(hostState, workspace) {
     let options = { enableScripts: true, ...(initialOptions || {}) };
     const onDidReceiveMessageEmitter = new EventEmitter();
 
-    const extRec = extensionId ? hostState.discovered.get(extensionId.toLowerCase()) : null;
-    const isCodexExt = extensionId?.toLowerCase() === 'openai.chatgpt';
+    const extLower = String(extensionId || '').toLowerCase();
+    const extRec = extLower ? hostState.discovered.get(extLower) : null;
+    const isCodexExt = extLower === 'openai.chatgpt';
+    const isClaudeExt = extLower === 'anthropic.claude-code';
+    const isPiExt = extLower === 'yesho.pi-coding-agent-vscode';
+    const isKiloExt = extLower === 'kilocode.kilo-code';
+    const isOpenCodeExt = extLower === 'zgy.opencode-vscode-ui';
+    const isClineExt = extLower === 'saoudrizwan.claude-dev';
+    const isAntigravityExt = extLower === 'google.google-antigravity';
     const externalCodexThread = isCodexExt ? hostState.pendingExternalCodexThread : null;
     let codexHistoryOnly = false;
     let ownerDiscovery;
@@ -243,11 +300,90 @@ function createWindowApi(hostState, workspace) {
 
     const pendingClaudeResolves = new Map(); // requestId -> sessionId
     const fifoState = { nextSeq: 1, buffered: new Map() };
-    const isClaudeExt = String(extensionId || '').toLowerCase() === 'anthropic.claude-code';
     const codexTurns = new Map();
-    const isPiExt = extensionId?.toLowerCase() === 'yesho.pi-coding-agent-vscode';
+    const codexThreadRequests = new Set();
     const codexHistoryRequests = new Map();
     const codexResumeRequests = new Map();
+    let lastReportedNativeId = null;
+    let pendingResume = null;
+    let resumeTimer = null;
+
+    function clearPendingResume() {
+      pendingResume = null;
+      if (resumeTimer) {
+        clearTimeout(resumeTimer);
+        resumeTimer = null;
+      }
+    }
+
+    function reportNativeSession(candidateId) {
+      if (hostState.suppressNativeSessionReport) return;
+      if (!isValidNativeSessionId(candidateId)) return;
+      const clean = candidateId.trim();
+      if (pendingResume && clean.toLowerCase() !== pendingResume.sessionId.toLowerCase()) return;
+      if (clean === lastReportedNativeId) return;
+      lastReportedNativeId = clean;
+      const rec = webviews.get(webviewId);
+      if (rec) rec.lastNativeId = clean;
+      rpc.notify('webview.nativeSession', { webviewId, nativeId: clean });
+    }
+
+    function dispatchResumePayloadNow() {
+      if (!pendingResume || !webviews.has(webviewId)) {
+        clearPendingResume();
+        return;
+      }
+      if (Date.now() - pendingResume.createdAt > 30000 || pendingResume.attempts >= 10) {
+        clearPendingResume();
+        return;
+      }
+      if (pendingResume.engine === 'antigravity') {
+        return;
+      }
+      pendingResume.attempts += 1;
+      if (pendingResume.engine === 'kilo') {
+        onDidReceiveMessageEmitter.fire({
+          type: 'loadMessages',
+          sessionID: pendingResume.sessionId,
+          focus: true,
+        });
+      } else if (pendingResume.engine === 'cline') {
+        onDidReceiveMessageEmitter.fire({
+          type: 'grpc_request',
+          grpc_request: {
+            service: 'cline.TaskService',
+            method: 'showTaskWithId',
+            message: { value: pendingResume.sessionId },
+            request_id: `aexus-resume-${Date.now()}-${pendingResume.attempts}`,
+            is_streaming: false,
+          },
+        });
+      }
+    }
+
+    function schedulePendingResume(delayMs = 25) {
+      if (!pendingResume || !webviews.has(webviewId)) return;
+      if (resumeTimer) clearTimeout(resumeTimer);
+      resumeTimer = setTimeout(() => {
+        resumeTimer = null;
+        dispatchResumePayloadNow();
+      }, delayMs);
+      if (typeof resumeTimer.unref === 'function') resumeTimer.unref();
+    }
+
+    function armPendingResume(engine, sessionId) {
+      if (!isValidNativeSessionId(sessionId)) return;
+      clearPendingResume();
+      pendingResume = {
+        engine,
+        sessionId: sessionId.trim(),
+        attempts: 0,
+        createdAt: Date.now(),
+      };
+      // Dispatch once immediately for synchronous listeners/tests, and keep armed
+      // for real WKWebView mount & backend connection readiness handshakes.
+      dispatchResumePayloadNow();
+    }
 
     function readCodexThread(payload) {
       const { request } = payload;
@@ -276,9 +412,22 @@ function createWindowApi(hostState, workspace) {
       get html() { return html; },
       set html(value) {
         html = String(value || '');
+        fifoState.nextSeq = 1;
+        fifoState.buffered.clear();
         const htmlUrl = assetServer.setWebviewHtml(webviewId, html);
         const rec = webviews.get(webviewId);
-        if (rec) rec.htmlUrl = htmlUrl;
+        if (rec) {
+          rec.htmlUrl = htmlUrl;
+          if (isAntigravityExt) {
+            if (html.includes('id="jetski-frame"') || html.includes("id='jetski-frame'")) {
+              rec.antigravityState = { stage: 'iframe', error: null };
+              notifyWebviewEvent({ type: 'antigravityIframeReady', webviewId, htmlUrl });
+            } else if (html.includes('loading_bridge.js')) {
+              rec.antigravityState = { stage: 'loading', error: null };
+              notifyWebviewEvent({ type: 'antigravityLoading', webviewId, htmlUrl });
+            }
+          }
+        }
         rpc.notify('webview.setHtml', { webviewId, htmlUrl });
         notifyWebviewEvent({ type: 'setHtml', webviewId, htmlUrl, htmlLength: html.length });
       },
@@ -358,12 +507,24 @@ function createWindowApi(hostState, workspace) {
               },
             };
           }
+          const wasThreadReq = codexThreadRequests.delete(requestId);
+          if (wasThreadReq && !response?.error) {
+            const startedTid = response?.result?.thread?.id || response?.result?.threadId;
+            if (startedTid) reportNativeSession(startedTid);
+          }
           const nativeId = codexTurns.get(requestId);
           if (nativeId) {
             codexTurns.delete(requestId);
             if (!response?.error && response?.result?.turn) {
-              rpc.notify('webview.nativeSession', { webviewId, nativeId });
+              reportNativeSession(nativeId);
             }
+          }
+        }
+        if (isCodexExt && message?.type === 'mcp-notification') {
+          const notif = message.message || message.notification || message;
+          if (notif?.method === 'thread/started' || notif?.method === 'turn/started') {
+            const notifTid = notif?.params?.thread?.id || notif?.params?.threadId;
+            if (notifTid) reportNativeSession(notifTid);
           }
         }
         if (isPiExt && (message?.type === 'snapshot' || message?.type === 'presentationDelta')) {
@@ -372,6 +533,13 @@ function createWindowApi(hostState, workspace) {
           const delta = message.type === 'presentationDelta';
           const displayed = message.presentation?.displayedSession;
           const state = delta ? displayed?.base : displayed;
+          // `state.id` is the extension's internal registry UUID; the Pi CLI session UUID
+          // on disk (`<timestamp>_<sessionId>.jsonl`) lives on `state.sessionId` / `state.sessionFile`.
+          const piSid = extractPiNativeSessionId(
+            state?.sessionId || displayed?.sessionId,
+            state?.sessionFile || displayed?.sessionFile,
+          );
+          if (piSid) reportNativeSession(piSid);
           if (state?.cwd) {
             const config = workspace.getConfiguration('piAgent', Uri.file(state.cwd));
             const mode = config.get('agent.permissionMode');
@@ -387,32 +555,119 @@ function createWindowApi(hostState, workspace) {
             }
           }
         }
-        if (
-          isClaudeExt &&
-          outMsg &&
-          outMsg.type === 'from-extension' &&
-          outMsg.message &&
-          outMsg.message.type === 'response' &&
-          outMsg.message.response &&
-          outMsg.message.response.type === 'resolve_session_response' &&
-          !outMsg.message.response.session
-        ) {
-          const reqId = outMsg.message.requestId;
-          const sid = pendingClaudeResolves.get(reqId);
-          pendingClaudeResolves.delete(reqId);
-          if (sid) {
-            const meta = resolveLocalClaudeSessionMeta(sid);
-            if (meta) {
-              outMsg = {
-                ...outMsg,
-                message: {
-                  ...outMsg.message,
-                  response: {
-                    ...outMsg.message.response,
-                    session: meta,
+        if (isClaudeExt && outMsg && outMsg.type === 'from-extension' && outMsg.message) {
+          if (
+            outMsg.message.type === 'response' &&
+            outMsg.message.response &&
+            outMsg.message.response.type === 'resolve_session_response' &&
+            !outMsg.message.response.session
+          ) {
+            const reqId = outMsg.message.requestId;
+            const sid = pendingClaudeResolves.get(reqId);
+            pendingClaudeResolves.delete(reqId);
+            if (sid) {
+              const meta = resolveLocalClaudeSessionMeta(sid);
+              if (meta) {
+                outMsg = {
+                  ...outMsg,
+                  message: {
+                    ...outMsg.message,
+                    response: {
+                      ...outMsg.message.response,
+                      session: meta,
+                    },
                   },
-                },
-              };
+                };
+              }
+            }
+          }
+          const cm = outMsg.message;
+          if (cm.type === 'io_message' && cm.message && typeof cm.message === 'object') {
+            const inner = cm.message;
+            if (inner.resumeDropped !== true && inner.sessionHeldElsewhere !== true) {
+              const claudeSid = inner.session_id || inner.sessionId;
+              if (
+                claudeSid &&
+                (inner.type === 'user' ||
+                  inner.type === 'assistant' ||
+                  inner.type === 'result' ||
+                  (inner.type === 'system' && inner.subtype !== 'mirror_error'))
+              ) {
+                reportNativeSession(claudeSid);
+              }
+            }
+          } else if (cm.type === 'response' && cm.response?.type === 'resolve_session_response' && cm.response.session?.id) {
+            reportNativeSession(cm.response.session.id);
+          }
+        }
+        if (isKiloExt && outMsg && typeof outMsg === 'object') {
+          if ((outMsg.type === 'sessionCreated' || outMsg.type === 'sessionUpdated') && outMsg.session?.id) {
+            reportNativeSession(outMsg.session.id);
+          } else if (outMsg.type === 'messagesLoaded' && outMsg.sessionID) {
+            reportNativeSession(outMsg.sessionID);
+            if (pendingResume && pendingResume.engine === 'kilo' && outMsg.sessionID === pendingResume.sessionId) {
+              clearPendingResume();
+            }
+          } else if (outMsg.type === 'sessionStatus' && outMsg.sessionID) {
+            reportNativeSession(outMsg.sessionID);
+          }
+          if (
+            pendingResume &&
+            pendingResume.engine === 'kilo' &&
+            ((outMsg.type === 'connectionState' && outMsg.state === 'connected') || outMsg.type === 'sessionsLoaded')
+          ) {
+            schedulePendingResume(30);
+          }
+        }
+        if (isOpenCodeExt && outMsg && (outMsg.type === 'snapshot' || outMsg.type === 'bootstrap')) {
+          const ocSid = outMsg.payload?.session?.id || outMsg.payload?.ref?.sessionId || outMsg.payload?.sessionId;
+          if (ocSid) reportNativeSession(ocSid);
+        }
+        if (isClineExt && outMsg && typeof outMsg === 'object') {
+          if (outMsg.type === 'grpc_response' && typeof outMsg.grpc_response?.message?.stateJson === 'string') {
+            const sj = outMsg.grpc_response.message.stateJson;
+            if (sj.includes('"currentTaskItem"')) {
+              try {
+                const parsed = JSON.parse(sj);
+                const tid = parsed?.currentTaskItem?.id;
+                if (tid !== undefined && tid !== null) {
+                  const tidStr = String(tid);
+                  reportNativeSession(tidStr);
+                  if (pendingResume && pendingResume.engine === 'cline' && tidStr === pendingResume.sessionId) {
+                    clearPendingResume();
+                  }
+                }
+              } catch (_) { /* ignore malformed stateJson */ }
+            }
+          } else if (outMsg.type === 'state' && outMsg.state?.currentTaskItem?.id !== undefined && outMsg.state?.currentTaskItem?.id !== null) {
+            const tidStr = String(outMsg.state.currentTaskItem.id);
+            reportNativeSession(tidStr);
+            if (pendingResume && pendingResume.engine === 'cline' && tidStr === pendingResume.sessionId) {
+              clearPendingResume();
+            }
+          }
+        }
+        if (isAntigravityExt && outMsg && typeof outMsg === 'object') {
+          if (outMsg.type === 'error' || outMsg.type === 'promptHost') {
+            const reason = String(outMsg.error || outMsg.message || outMsg.title || outMsg.type);
+            const rec = webviews.get(webviewId);
+            if (rec) {
+              rec.antigravityState = { stage: 'failed', reason: outMsg.type, error: reason };
+            }
+            notifyWebviewEvent({ type: 'antigravityFailed', webviewId, reasonType: outMsg.type, reason });
+          } else if (outMsg.type === 'promptAuth') {
+            const rec = webviews.get(webviewId);
+            if (rec) {
+              rec.antigravityState = { stage: 'auth', error: null };
+            }
+            notifyWebviewEvent({ type: 'antigravityAuthPrompt', webviewId });
+          }
+          const agCid = outMsg.cascadeId || outMsg.conversationId || outMsg.message?.cascadeId || outMsg.message?.conversationId;
+          if (typeof agCid === 'string' && UUID_RE.test(agCid.trim())) {
+            const cleanAgCid = agCid.trim();
+            reportNativeSession(cleanAgCid);
+            if (pendingResume && pendingResume.engine === 'antigravity' && cleanAgCid.toLowerCase() === pendingResume.sessionId.toLowerCase()) {
+              clearPendingResume();
             }
           }
         }
@@ -427,7 +682,7 @@ function createWindowApi(hostState, workspace) {
         const payload = decodeBinaryFromJson(rawPayload);
         if (initialRoute && payload?.type === 'ready') {
           onDidReceiveMessageEmitter.fire(payload);
-          void webview.postMessage({ type: 'navigate-to-route', path: initialRoute });
+          void webview.postMessage({ type: 'navigate-to-route', path: initialRoute }).catch(() => {});
           return;
         }
         if (codexHistoryOnly && (payload?.type === 'mcp-request' || payload?.type === 'mcp-notification') &&
@@ -448,13 +703,16 @@ function createWindowApi(hostState, workspace) {
                   id: request.id,
                   error: { code: -32000, message: 'This conversation is open in another Codex client.' },
                 },
-              });
+              }).catch(() => {});
             }
             return;
           }
         }
         if (isCodexExt && payload?.type === 'mcp-request') {
           const request = payload.request;
+          if (request?.method === 'thread/start' || request?.method === 'thread/resume') {
+            codexThreadRequests.add(String(request.id));
+          }
           if (externalCodexThread && request?.method === 'thread/resume'
               && request.params?.threadId === externalCodexThread) {
             codexResumeRequests.set(String(request.id), payload);
@@ -474,11 +732,43 @@ function createWindowApi(hostState, workspace) {
         ) {
           pendingClaudeResolves.set(payload.requestId, payload.request.sessionId);
         }
+
+        let triggerResumeAfter = false;
+        if (isKiloExt && pendingResume && pendingResume.engine === 'kilo' && payload && typeof payload === 'object') {
+          if (payload.type === 'createSession' || payload.type === 'clearSession') {
+            clearPendingResume();
+          } else if (payload.type === 'webviewDidLaunch' || payload.type === 'ready' || payload.type === 'loadSessions') {
+            triggerResumeAfter = true;
+          }
+        }
+        if (isClineExt && pendingResume && pendingResume.engine === 'cline' && payload?.type === 'grpc_request' && payload.grpc_request) {
+          const { service, method, message: reqMsg, request_id: reqId } = payload.grpc_request;
+          if (
+            service === 'cline.TaskService' &&
+            (method === 'newTask' ||
+              (method === 'showTaskWithId' &&
+                reqMsg?.value &&
+                reqMsg.value !== pendingResume.sessionId &&
+                !String(reqId || '').startsWith('aexus-resume-')))
+          ) {
+            clearPendingResume();
+          } else if (service === 'cline.StateService' && method === 'subscribeToState') {
+            triggerResumeAfter = true;
+          }
+        }
+
         onDidReceiveMessageEmitter.fire(payload);
+        if (triggerResumeAfter) {
+          schedulePendingResume(25);
+        }
       };
 
       if (raw && typeof raw === 'object' && typeof raw.__aexusFifoSeq === 'number') {
         const seq = raw.__aexusFifoSeq;
+        if (seq === 1 && fifoState.nextSeq > 1 && !fifoState.buffered.has(1)) {
+          fifoState.nextSeq = 1;
+          fifoState.buffered.clear();
+        }
         if (seq < fifoState.nextSeq) return;
         fifoState.buffered.set(seq, raw.__aexusPayload);
         while (fifoState.buffered.has(fifoState.nextSeq)) {
@@ -492,7 +782,14 @@ function createWindowApi(hostState, workspace) {
       emitOne(raw);
     }
 
-    return { webview, onDidReceiveMessageEmitter, dispatchOrderedMessage };
+    return {
+      webview,
+      onDidReceiveMessageEmitter,
+      dispatchOrderedMessage,
+      armPendingResume,
+      clearPendingResume,
+      reportNativeSession,
+    };
   }
 
   function createWebviewPanel(viewType, title, showOptions, options) {
@@ -502,7 +799,14 @@ function createWindowApi(hostState, workspace) {
       ? showOptions
       : (showOptions && typeof showOptions.viewColumn === 'number' ? showOptions.viewColumn : ViewColumn.Active);
 
-    const { webview, onDidReceiveMessageEmitter, dispatchOrderedMessage } = buildWebviewObject(webviewId, extensionId, options);
+    const {
+      webview,
+      onDidReceiveMessageEmitter,
+      dispatchOrderedMessage,
+      armPendingResume,
+      clearPendingResume,
+      reportNativeSession,
+    } = buildWebviewObject(webviewId, extensionId, options);
     const onDidDisposeEmitter = new EventEmitter();
     const onDidChangeViewStateEmitter = new EventEmitter();
 
@@ -537,7 +841,9 @@ function createWindowApi(hostState, workspace) {
       dispose() {
         if (disposed) return;
         disposed = true;
+        clearPendingResume();
         webviews.delete(webviewId);
+        if (typeof hostState.cleanupWebviewRefs === 'function') hostState.cleanupWebviewRefs(webviewId);
         assetServer.disposeWebview(webviewId);
         rpc.notify('webview.dispose', { webviewId });
         onDidDisposeEmitter.fire(undefined);
@@ -547,7 +853,9 @@ function createWindowApi(hostState, workspace) {
       },
     };
 
-    const assignedTabId = hostState.pendingTabId || undefined;
+    const matchesPendingOwner = !hostState.pendingTabOwnerExtId ||
+      String(extensionId).toLowerCase() === String(hostState.pendingTabOwnerExtId).toLowerCase();
+    const assignedTabId = matchesPendingOwner ? (hostState.pendingTabId || undefined) : undefined;
     const rec = {
       webviewId,
       extensionId,
@@ -556,8 +864,11 @@ function createWindowApi(hostState, workspace) {
       viewType: panel.viewType,
       title: currentTitle,
       htmlUrl: null,
+      lastNativeId: null,
       webview,
       panelOrView: panel,
+      armPendingResume,
+      reportNativeSession,
       emitMessage(msg) { dispatchOrderedMessage(msg); },
       setVisibility(v, a) {
         visible = Boolean(v);
@@ -567,7 +878,9 @@ function createWindowApi(hostState, workspace) {
       disposeFromHost() {
         if (disposed) return;
         disposed = true;
+        clearPendingResume();
         webviews.delete(webviewId);
+        if (typeof hostState.cleanupWebviewRefs === 'function') hostState.cleanupWebviewRefs(webviewId);
         assetServer.disposeWebview(webviewId);
         onDidDisposeEmitter.fire(undefined);
         onDidDisposeEmitter.dispose();
@@ -584,7 +897,7 @@ function createWindowApi(hostState, workspace) {
       viewType: panel.viewType,
       title: currentTitle,
       iconPath: normalizeIconPath(currentIconPath),
-      tabId: hostState.pendingTabId || undefined,
+      tabId: assignedTabId,
       options: {
         enableScripts: options ? options.enableScripts !== false : true,
         retainContextWhenHidden: Boolean(options && options.retainContextWhenHidden),
@@ -613,7 +926,17 @@ function createWindowApi(hostState, workspace) {
     const extId = extensionId || reg.extensionId || 'unknown';
     const webviewId = `wv-${++webviewSeq}`;
     const wvOpts = (reg.options && reg.options.webviewOptions) || {};
-    const { webview, onDidReceiveMessageEmitter, dispatchOrderedMessage } = buildWebviewObject(webviewId, extId, {
+    const matchesPendingOwner = !hostState.pendingTabOwnerExtId ||
+      String(extId).toLowerCase() === String(hostState.pendingTabOwnerExtId).toLowerCase();
+    const effectiveTabId = tabId || (matchesPendingOwner ? (hostState.pendingTabId || undefined) : undefined);
+    const {
+      webview,
+      onDidReceiveMessageEmitter,
+      dispatchOrderedMessage,
+      armPendingResume,
+      clearPendingResume,
+      reportNativeSession,
+    } = buildWebviewObject(webviewId, extId, {
       enableScripts: true,
       retainContextWhenHidden: Boolean(wvOpts.retainContextWhenHidden),
     }, initialRoute);
@@ -652,13 +975,16 @@ function createWindowApi(hostState, workspace) {
     const rec = {
       webviewId,
       extensionId: extId,
-      tabId: tabId || undefined,
+      tabId: effectiveTabId,
       kind: 'view',
       viewType: viewId,
       title: currentTitle,
       htmlUrl: null,
+      lastNativeId: null,
       webview,
       panelOrView: webviewView,
+      armPendingResume,
+      reportNativeSession,
       emitMessage(msg) { dispatchOrderedMessage(msg); },
       setVisibility(v) {
         visible = Boolean(v);
@@ -667,7 +993,9 @@ function createWindowApi(hostState, workspace) {
       disposeFromHost() {
         if (disposed) return;
         disposed = true;
+        clearPendingResume();
         webviews.delete(webviewId);
+        if (typeof hostState.cleanupWebviewRefs === 'function') hostState.cleanupWebviewRefs(webviewId);
         assetServer.disposeWebview(webviewId);
         onDidDisposeEmitter.fire(undefined);
         onDidDisposeEmitter.dispose();
@@ -683,7 +1011,7 @@ function createWindowApi(hostState, workspace) {
       kind: 'view',
       viewType: viewId,
       title: currentTitle,
-      tabId: tabId || undefined,
+      tabId: effectiveTabId,
       options: {
         enableScripts: true,
         retainContextWhenHidden: Boolean(wvOpts.retainContextWhenHidden),
@@ -692,8 +1020,11 @@ function createWindowApi(hostState, workspace) {
     notifyWebviewEvent({ type: 'create', webviewId, extensionId: extId, kind: 'view', viewType: viewId, title: currentTitle });
 
     const cts = new CancellationTokenSource();
-    await reg.provider.resolveWebviewView(webviewView, { state: undefined }, cts.token);
-    cts.dispose();
+    try {
+      await reg.provider.resolveWebviewView(webviewView, { state: undefined }, cts.token);
+    } finally {
+      cts.dispose();
+    }
 
     return { webviewId, htmlUrl: rec.htmlUrl, title: currentTitle };
   }
@@ -703,13 +1034,13 @@ function createWindowApi(hostState, workspace) {
     if (!reg) return null;
     const prevExtId = hostState.currentExtensionId;
     hostState.currentExtensionId = reg.extensionId || prevExtId;
+    const cts = new CancellationTokenSource();
     try {
       const wvOpts = (reg.options && reg.options.webviewOptions) || {};
       const panel = createWebviewPanel(viewType, viewType, showOptions || ViewColumn.Active, {
         enableScripts: true,
         retainContextWhenHidden: Boolean(wvOpts.retainContextWhenHidden),
       });
-      const cts = new CancellationTokenSource();
       let doc = { uri, dispose() {} };
       if (typeof reg.provider.openCustomDocument === 'function') {
         doc = await reg.provider.openCustomDocument(uri, { backupId: undefined, untitledDocumentData: undefined }, cts.token);
@@ -717,9 +1048,9 @@ function createWindowApi(hostState, workspace) {
       if (typeof reg.provider.resolveCustomEditor === 'function') {
         await reg.provider.resolveCustomEditor(doc, panel, cts.token);
       }
-      cts.dispose();
       return panel;
     } finally {
+      cts.dispose();
       hostState.currentExtensionId = prevExtId;
     }
   }
@@ -760,6 +1091,13 @@ function createWindowApi(hostState, workspace) {
     }
     const msgText = String(message || '');
     const labels = items.map((it) => (typeof it === 'string' ? it : (it && it.title ? it.title : String(it))));
+
+    if (typeof activeMessageInterceptor === 'function') {
+      try {
+        const intercepted = activeMessageInterceptor({ severity, message: msgText, labels, items });
+        if (intercepted && intercepted.handled) return intercepted.result;
+      } catch (_) { /* fall through */ }
+    }
 
     // Aexus Code trusts workspaces opened by the user (`workspace.isTrusted === true`).
     // Auto-confirm Claude Code's per-folder trust modal so CLAUDE.md and project settings load
@@ -802,7 +1140,23 @@ function createWindowApi(hostState, workspace) {
       placeHolder: options && options.placeHolder,
       canPickMany: Boolean(options && options.canPickMany),
     }, 3000);
-    if (!res || !Array.isArray(res.selectedIndices) || res.selectedIndices.length === 0) return undefined;
+    if (!res || !Array.isArray(res.selectedIndices) || res.selectedIndices.length === 0) {
+      // Pi's `pickSessionWorkingDirectory` prompts with `{ directory: { cwd } }` items whenever
+      // Git worktrees or multiple folders exist; default to the active workspace folder so
+      // clicking "New Session" inside the Pi WebView creates a session instead of silently aborting.
+      const piDirItems = arr.filter(
+        (it) => it && typeof it === 'object' && it.kind !== -1 && it.directory && typeof it.directory.cwd === 'string',
+      );
+      if (piDirItems.length > 0 && !(options && options.canPickMany)) {
+        const targetCwd =
+          hostState.preferredCwd ||
+          hostState.lastActiveCwd ||
+          workspace.workspaceFolders?.[0]?.uri?.fsPath ||
+          null;
+        return (targetCwd && piDirItems.find((it) => sameCanonicalDir(it.directory.cwd, targetCwd))) || piDirItems[0];
+      }
+      return undefined;
+    }
     if (options && options.canPickMany) {
       return res.selectedIndices.map((i) => arr[i]).filter((x) => x !== undefined);
     }
@@ -891,22 +1245,35 @@ function createWindowApi(hostState, workspace) {
     };
   }
 
+  const terminals = [];
+  let activeTerminal = undefined;
+
   function createTerminal(nameOrOptions) {
     const name = typeof nameOrOptions === 'string'
       ? nameOrOptions
       : (nameOrOptions && nameOrOptions.name ? nameOrOptions.name : 'Terminal');
+    let termDisposed = false;
     const term = {
       name,
       processId: Promise.resolve(undefined),
-      creationOptions: typeof nameOrOptions === 'object' ? nameOrOptions : { name },
+      creationOptions: typeof nameOrOptions === 'object' && nameOrOptions ? nameOrOptions : { name },
       exitStatus: undefined,
       state: { isInteractedWith: false },
       shellIntegration: undefined,
       sendText() {},
-      show() {},
+      show() { activeTerminal = term; },
       hide() {},
-      dispose() { onDidCloseTerminalEmitter.fire(term); },
+      dispose() {
+        if (termDisposed) return;
+        termDisposed = true;
+        const idx = terminals.indexOf(term);
+        if (idx >= 0) terminals.splice(idx, 1);
+        if (activeTerminal === term) activeTerminal = terminals[terminals.length - 1];
+        onDidCloseTerminalEmitter.fire(term);
+      },
     };
+    terminals.push(term);
+    activeTerminal = term;
     onDidOpenTerminalEmitter.fire(term);
     return term;
   }
@@ -937,8 +1304,8 @@ function createWindowApi(hostState, workspace) {
     onDidChangeVisibleNotebookEditors: noopEvent,
     onDidChangeNotebookEditorSelection: noopEvent,
     onDidChangeNotebookEditorVisibleRanges: noopEvent,
-    terminals: [],
-    activeTerminal: undefined,
+    get terminals() { return terminals; },
+    get activeTerminal() { return activeTerminal; },
     onDidOpenTerminal: onDidOpenTerminalEmitter.event,
     onDidCloseTerminal: onDidCloseTerminalEmitter.event,
     onDidChangeActiveTerminal: noopEvent,
@@ -956,12 +1323,17 @@ function createWindowApi(hostState, workspace) {
     createWebviewPanel,
     registerWebviewViewProvider,
     registerCustomEditorProvider(viewType, provider, options) {
-      customEditorProviders.set(viewType, { provider, options: options || {}, extensionId: hostState.currentExtensionId || 'unknown' });
-      return new Disposable(() => customEditorProviders.delete(viewType));
+      const entry = { provider, options: options || {}, extensionId: hostState.currentExtensionId || 'unknown' };
+      customEditorProviders.set(viewType, entry);
+      return new Disposable(() => {
+        if (customEditorProviders.get(viewType) === entry) customEditorProviders.delete(viewType);
+      });
     },
     registerWebviewPanelSerializer(viewType, serializer) {
       panelSerializers.set(viewType, serializer);
-      return new Disposable(() => panelSerializers.delete(viewType));
+      return new Disposable(() => {
+        if (panelSerializers.get(viewType) === serializer) panelSerializers.delete(viewType);
+      });
     },
     createOutputChannel,
     showInformationMessage: (msg, ...rest) => showMessage('info', msg, ...rest),
@@ -985,7 +1357,9 @@ function createWindowApi(hostState, workspace) {
     createTreeView,
     registerTreeDataProvider(viewId, provider) {
       treeProviders.set(viewId, provider);
-      return new Disposable(() => treeProviders.delete(viewId));
+      return new Disposable(() => {
+        if (treeProviders.get(viewId) === provider) treeProviders.delete(viewId);
+      });
     },
     registerUriHandler(handler) {
       uriHandlers.add(handler);
@@ -1063,7 +1437,11 @@ function createWindowApi(hostState, workspace) {
   };
 
   function setThemeKind(themeKind) {
-    const next = themeKind === 'light' ? ColorThemeKind.Light : ColorThemeKind.Dark;
+    const normalized = themeKind === 'light' ? 'light' : 'dark';
+    const next = normalized === 'light' ? ColorThemeKind.Light : ColorThemeKind.Dark;
+    if (workspaceMod && typeof workspaceMod.setThemeKind === 'function') {
+      workspaceMod.setThemeKind(normalized);
+    }
     if (next !== activeThemeKind) {
       activeThemeKind = next;
       onDidChangeActiveColorThemeEmitter.fire({ kind: activeThemeKind });
@@ -1079,7 +1457,11 @@ function createWindowApi(hostState, workspace) {
     openCustomEditor,
     addWebviewListener,
     withAutoQuickPick,
+    withMessageInterceptor,
     setThemeKind,
+    armPendingSessionResume(webviewId, engine, sessionId) {
+      webviews.get(webviewId)?.armPendingResume?.(engine, sessionId);
+    },
     handleWebviewMessage(webviewId, message) { webviews.get(webviewId)?.emitMessage(message); },
     handleWebviewVisibility(webviewId, visible, active) { webviews.get(webviewId)?.setVisibility(visible, active); },
     handleWebviewStateUpdate(webviewId, stateJson) {

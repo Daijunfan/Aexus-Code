@@ -115,6 +115,11 @@ impl StoreWriter {
                         }
                     }
                 }
+
+                if !conn.is_autocommit() {
+                    let _ = conn.execute_batch("ROLLBACK");
+                }
+                let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
             })?;
 
         Ok(Self {
@@ -180,11 +185,9 @@ impl StoreWriter {
 
 impl Drop for StoreWriter {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.tx.lock() {
-            guard.take();
-        }
-        if let Ok(mut handle_guard) = self.handle.lock()
-            && let Some(handle) = handle_guard.take()
+        self.tx.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(handle) = self.handle.lock().unwrap_or_else(|e| e.into_inner()).take()
+            && handle.thread().id() != thread::current().id()
         {
             let _ = handle.join();
         }

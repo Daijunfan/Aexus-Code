@@ -22,10 +22,21 @@ const DEFAULT_AGENT_PTY_COLS: u16 = 120;
 const DEFAULT_AGENT_PTY_ROWS: u16 = 36;
 
 fn can_open_native_panel(summary: &SessionSummary) -> bool {
-    // These extension panels and their CLIs store different formats for saved conversations.
-    summary.host.is_local()
-        && !(matches!(summary.engine, EngineKind::Dsh | EngineKind::Cline)
-            && summary.external_session_id.is_some())
+    // CLI transcripts for DSH and standalone Cline differ from VS Code extension storage,
+    // whereas Cline tasks stored under `saoudrizwan.claude-dev` resume natively in WebView.
+    if !summary.host.is_local() {
+        return false;
+    }
+    match summary.engine {
+        EngineKind::Dsh => summary.external_session_id.is_none(),
+        EngineKind::Cline => {
+            summary.external_session_id.is_none()
+                || summary.source_path.as_deref().is_some_and(|p| {
+                    p.contains("saoudrizwan.claude-dev") || p.contains(".cline")
+                })
+        }
+        _ => true,
+    }
 }
 
 impl WorkbenchContext {
@@ -71,22 +82,31 @@ impl WorkbenchContext {
     }
 
     pub fn can_resume_read_only_codex(&self, session_id: &SessionId) -> bool {
-        self.is_codex_read_only_tab(session_id)
-            && self.cached_sessions().iter().find(|s| &s.id == session_id)
-                .is_some_and(|s| !self.session_manager.codex_writer_active(s))
+        if !self.is_codex_read_only_tab(session_id) {
+            return false;
+        }
+        if let Some(cached) = self.cached_sessions().iter().find(|s| &s.id == session_id) {
+            return !self.session_manager.codex_writer_active(cached);
+        }
+        self.block_on_rt(self.session_manager.get(session_id))
+            .is_some_and(|s| !self.session_manager.codex_writer_active(&s))
     }
 
     /// Returns `true` when `session_id` should render as an embedded Native Official Extension
     /// Webview (`WKWebView`) rather than a terminal TUI PTY.
     pub fn is_session_using_webview(&self, session_id: &SessionId) -> bool {
-        if self.webview_bridge().is_none() || self.is_session_forced_cli_terminal(session_id) {
+        if self.webview_bridge().is_none()
+            || (self.is_session_forced_cli_terminal(session_id)
+                && !self.is_codex_read_only_tab(session_id))
+        {
             return false;
         }
         if let Some(cached) = self.cached_sessions().iter().find(|s| &s.id == session_id) {
             return can_open_native_panel(cached);
         }
         self.block_on_rt(self.session_manager.get(session_id))
-            .as_ref().is_none_or(can_open_native_panel)
+            .as_ref()
+            .is_none_or(can_open_native_panel)
     }
 
     /// Whether this session has a compatible local extension panel, independent
@@ -106,8 +126,17 @@ impl WorkbenchContext {
     /// optional CLI Terminal (PTY) fallback mode.
     pub fn set_session_cli_terminal_mode(&self, session_id: &SessionId, use_cli_terminal: bool) {
         if use_cli_terminal && self.is_codex_read_only_tab(session_id) {
-            self.set_status_notice("This session is open in another Codex client.", true);
-            return;
+            if self.can_resume_read_only_codex(session_id) {
+                if let Ok(mut ui) = self.ui_state.write() {
+                    ui.codex_read_only_tabs.remove(session_id);
+                }
+                if let Some(bridge) = self.webview_bridge() {
+                    bridge.close_session(session_id);
+                }
+            } else {
+                self.set_status_notice("This session is open in another Codex client.", true);
+                return;
+            }
         }
         if !use_cli_terminal && !self.can_session_use_webview(session_id) {
             self.set_status_notice("This session does not have a compatible native extension panel.", true);
@@ -217,18 +246,37 @@ impl WorkbenchContext {
         );
         let already_focused = already_active && self.focused_target() == FocusTarget::AgentPtyTab;
 
+        let was_open = self.ui_state.read().is_ok_and(|ui| {
+            ui.center_tabs.session_tabs().contains(&session_id)
+        });
+
         let webview_bridge = self.webview_bridge();
         let existing_tid = self
             .terminal_registry
             .read()
             .ok()
             .and_then(|reg| reg.terminal_for_session(&session_id));
-        let webview_is_open = webview_bridge.as_ref()
+        let writer_locked = existing_tid.is_none()
+            && summary.host.is_local()
+            && self.session_manager.codex_writer_active(&summary);
+        let mut webview_is_open = webview_bridge
+            .as_ref()
             .is_some_and(|bridge| bridge.active_webview_session_ids().contains(&session_id));
+        // Once an external Codex client releases its exclusive writer lock, re-opening a
+        // detached tab or explicitly focusing/resuming upgrades out of read-only mode cleanly.
+        if webview_is_open
+            && self.is_codex_read_only_tab(&session_id)
+            && !writer_locked
+            && (!was_open || focus_pty)
+            && let Some(ref bridge) = webview_bridge
+        {
+            bridge.close_session(&session_id);
+            webview_is_open = false;
+        }
         let read_only = if webview_is_open {
             self.is_codex_read_only_tab(&session_id)
         } else {
-            existing_tid.is_none() && self.session_manager.codex_writer_active(&summary)
+            writer_locked
         };
         let use_webview = can_open_native_panel(&summary)
             && webview_bridge.is_some()
@@ -259,6 +307,15 @@ impl WorkbenchContext {
             if read_only {
                 return Err("This session is open in another Codex client.".to_owned());
             }
+            if existing_tid.is_none()
+                && summary.host.is_local()
+                && self.session_manager.external_writer_active(&summary)
+            {
+                return Err(format!(
+                    "This session is already running in another {} client.",
+                    summary.engine.display_name()
+                ));
+            }
             let is_new = existing_tid.is_none();
             let tid = if let Some(tid) = existing_tid {
                 tid
@@ -267,10 +324,6 @@ impl WorkbenchContext {
             };
             (is_new, tid)
         };
-
-        let was_open = self.ui_state.read().is_ok_and(|ui| {
-            ui.center_tabs.session_tabs().contains(&session_id)
-        });
         if !was_open {
             let _ = self.block_on_rt(self.session_manager.reattach_ui(&session_id));
         }
@@ -380,11 +433,26 @@ impl WorkbenchContext {
             .map_err(|_| "terminal registry lock poisoned".to_owned())?;
         let spawned = reg.spawn(req).map_err(|err| err.to_string())?;
         drop(reg);
-        if let Some(native_id) = preassigned_id
-            && let Ok(updated) = self.block_on_rt(self.session_manager.bind_external_id(&summary.id, native_id))
-        {
-            let _ = self.store.upsert_session_async(&updated);
-            self.refresh_cached_sessions();
+        if let Some(native_id) = preassigned_id {
+            let candidate_dup_id = aexus_session::discovered_session_id_for_host(
+                &summary.host,
+                summary.engine,
+                &native_id,
+            );
+            if let Ok(updated) =
+                self.block_on_rt(self.session_manager.bind_external_id(&summary.id, native_id))
+            {
+                let _ = self.store.upsert_session_async(&updated);
+                if candidate_dup_id != summary.id
+                    && self
+                        .block_on_rt(self.session_manager.get(&candidate_dup_id))
+                        .is_none()
+                {
+                    let _ = self.store.delete_session(&candidate_dup_id);
+                    let _ = self.store.delete_session_override(&candidate_dup_id);
+                }
+                self.refresh_cached_sessions();
+            }
         }
         Ok(spawned.id)
     }
@@ -398,6 +466,7 @@ impl WorkbenchContext {
         host: HostId,
         workspace_id: Option<WorkspaceId>,
     ) -> Result<SessionId, String> {
+        let host = self.canonical_host_id(&host);
         let explicit_ws_id = workspace_id.clone();
         let resolved_ws_id = workspace_id.or_else(|| {
             self.resolve_workspace_for_session(&host, &cwd, None)
@@ -477,6 +546,15 @@ impl WorkbenchContext {
             .iter()
             .map(|s| (&s.id, s))
             .collect();
+        let cached = self.cached_sessions();
+        let cached_by_id: HashMap<&SessionId, &SessionSummary> =
+            cached.iter().map(|s| (&s.id, s)).collect();
+        let lookup_summary = |sid: &SessionId| -> Option<&SessionSummary> {
+            by_id
+                .get(sid)
+                .copied()
+                .or_else(|| cached_by_id.get(sid).copied())
+        };
 
         let mut merged: HashMap<SessionId, ActiveSessionSnapshot> = HashMap::new();
 
@@ -484,8 +562,16 @@ impl WorkbenchContext {
             let Some(session_id) = term.kind.agent_session_id().cloned() else {
                 continue;
             };
+            // Never let a stale exited PTY overwrite a live running PTY for the same session.
+            if !term.running
+                && merged
+                    .get(&session_id)
+                    .is_some_and(|prev| prev.activity != ActiveSessionActivity::Exited)
+            {
+                continue;
+            }
             let engine = term.kind.agent_engine().unwrap_or(EngineKind::Claude);
-            let summary = by_id.get(&session_id);
+            let summary = lookup_summary(&session_id);
             let is_center_active = matches!(
                 &active_center_view,
                 CenterViewKind::Session { session_id: active_sid } if active_sid == &session_id
@@ -493,7 +579,16 @@ impl WorkbenchContext {
             let is_focused = is_center_active && is_agent_focused;
             let open_in_center_tab = is_center_active || open_session_tabs.contains(&session_id);
 
-            let activity = classify_pty_activity(&term, now_ms, is_focused);
+            let mut activity = classify_pty_activity(&term, now_ms, is_focused);
+            if term.running
+                && activity == ActiveSessionActivity::WaitingInput
+                && summary.is_some_and(|s| {
+                    s.state == SessionState::Running
+                        || self.session_manager.external_session_running(s)
+                })
+            {
+                activity = ActiveSessionActivity::Streaming;
+            }
 
             let effective_host = summary
                 .map(|s| s.host.clone())
@@ -503,21 +598,27 @@ impl WorkbenchContext {
                 .filter(|c| !c.trim().is_empty())
                 .unwrap_or_else(|| term.cwd.clone());
             let explicit_ws = summary.and_then(|s| s.workspace_id.as_ref());
-            let matched_ws = Self::match_workspace_index(
-                &folders,
-                &effective_host,
-                &effective_cwd,
-                explicit_ws,
-            )
-            .and_then(|idx| folders.get(idx));
+            let matched_ws = self
+                .match_workspace_index_resolved(
+                    &folders,
+                    &effective_host,
+                    &effective_cwd,
+                    explicit_ws,
+                )
+                .and_then(|idx| folders.get(idx));
 
             let title = summary
                 .map(|s| s.effective_title().to_owned())
                 .unwrap_or_else(|| term.title.clone());
+            let pid = term
+                .pid
+                .or_else(|| summary.and_then(|s| s.pid))
+                .or_else(|| summary.and_then(|s| self.session_manager.external_session_pid(s)));
             let last_activity_at_ms = term
                 .last_output_at_ms
                 .max(term.last_input_at_ms)
-                .max(term.started_at_ms);
+                .max(term.started_at_ms)
+                .max(summary.and_then(|s| s.last_activity_at_ms).unwrap_or(0));
 
             merged.insert(
                 session_id.clone(),
@@ -534,7 +635,7 @@ impl WorkbenchContext {
                     runtime_mode: SessionRuntimeMode::NativePty,
                     activity,
                     terminal_id: Some(term.id.clone()),
-                    pid: term.pid,
+                    pid,
                     externally_managed: false,
                     open_in_center_tab,
                     is_focused,
@@ -552,7 +653,7 @@ impl WorkbenchContext {
                 if merged.contains_key(&session_id) {
                     continue;
                 }
-                let summary = by_id.get(&session_id);
+                let summary = lookup_summary(&session_id);
                 let is_center_active = matches!(
                     &active_center_view,
                     CenterViewKind::Session { session_id: active_sid } if active_sid == &session_id
@@ -560,38 +661,52 @@ impl WorkbenchContext {
                 let is_focused = is_center_active && is_agent_focused;
                 let open_in_center_tab =
                     is_center_active || open_session_tabs.contains(&session_id);
+                let is_running = summary.is_some_and(|s| {
+                    s.state == SessionState::Running
+                        || self.session_manager.external_session_running(s)
+                });
+                if summary.is_some_and(|s| s.hidden) && !open_in_center_tab && !is_running {
+                    continue;
+                }
                 let activity = match bridge.session_status(&session_id) {
-                    WebviewTabStatus::Loading => ActiveSessionActivity::Starting,
                     WebviewTabStatus::Error(_) => ActiveSessionActivity::NeedsAttention,
+                    _ if is_running => ActiveSessionActivity::Streaming,
+                    WebviewTabStatus::Loading => ActiveSessionActivity::Starting,
                     WebviewTabStatus::Ready { .. } | WebviewTabStatus::Idle => {
                         ActiveSessionActivity::WaitingInput
                     }
                 };
+                let pid = summary
+                    .and_then(|s| s.pid)
+                    .or_else(|| summary.and_then(|s| self.session_manager.external_session_pid(s)));
                 let effective_host = summary
                     .map(|s| s.host.clone())
                     .unwrap_or_else(HostId::local);
                 let effective_cwd = summary.map(|s| s.cwd.clone()).unwrap_or_default();
                 let explicit_ws = summary.and_then(|s| s.workspace_id.as_ref());
-                let matched_ws = Self::match_workspace_index(
-                    &folders,
-                    &effective_host,
-                    &effective_cwd,
-                    explicit_ws,
-                )
-                .and_then(|idx| folders.get(idx));
+                let matched_ws = self
+                    .match_workspace_index_resolved(
+                        &folders,
+                        &effective_host,
+                        &effective_cwd,
+                        explicit_ws,
+                    )
+                    .and_then(|idx| folders.get(idx));
                 let title = summary
                     .map(|s| s.effective_title().to_owned())
                     .unwrap_or_else(|| session_id.as_str().to_owned());
                 let engine = summary.map(|s| s.engine).unwrap_or(EngineKind::Claude);
                 let last_activity_at_ms = summary
                     .and_then(|s| s.last_activity_at_ms)
-                    .or_else(|| summary.map(|s| s.updated_at_ms))
+                    .into_iter()
+                    .chain(summary.map(|s| s.updated_at_ms))
+                    .max()
                     .unwrap_or(now_ms);
 
                 merged.insert(
                     session_id.clone(),
                     ActiveSessionSnapshot {
-                        session_id,
+                        session_id: session_id.clone(),
                         title,
                         engine,
                         host: effective_host,
@@ -603,11 +718,11 @@ impl WorkbenchContext {
                         runtime_mode: SessionRuntimeMode::NativePty,
                         activity,
                         terminal_id: None,
-                        pid: None,
-                        externally_managed: false,
+                        pid,
+                        externally_managed: self.is_codex_read_only_tab(&session_id),
                         open_in_center_tab,
                         is_focused,
-                        unread_output: false,
+                        unread_output: is_running && !is_focused,
                         exit_code: None,
                         started_at_ms: summary.map(|s| s.updated_at_ms).unwrap_or(now_ms),
                         last_activity_at_ms,
@@ -617,29 +732,97 @@ impl WorkbenchContext {
             }
         }
 
-        for summary in &all_sessions {
-            if summary.state != SessionState::Running {
-                continue;
-            }
-            let external = self.session_manager.codex_session_running(summary);
-            if external && summary.hidden && !merged.contains_key(&summary.id) {
-                continue;
-            }
-            // A dead PTY must not mask a newly active turn in another client.
-            if external && merged.get(&summary.id).is_some_and(|s|
-                s.terminal_id.is_some() && s.activity == ActiveSessionActivity::Exited)
+        let mut merged_by_external_key: HashMap<(HostId, EngineKind, String), SessionId> =
+            HashMap::new();
+        for sid in merged.keys() {
+            if let Some(s) = lookup_summary(sid)
+                && let Some(ext_id) = s
+                    .external_session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
             {
-                merged.remove(&summary.id);
+                merged_by_external_key.insert(
+                    (self.canonical_host_id(&s.host), s.engine, ext_id.to_owned()),
+                    sid.clone(),
+                );
             }
-            if let Some(existing) = merged.get_mut(&summary.id) {
+        }
+
+        for summary in &all_sessions {
+            let external = self.session_manager.external_session_running(summary);
+            if summary.state != SessionState::Running && !external {
+                continue;
+            }
+            let canonical_summary_host = self.canonical_host_id(&summary.host);
+            let norm_ext_id = summary
+                .external_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(ToOwned::to_owned);
+            let target_id = if merged.contains_key(&summary.id) {
+                summary.id.clone()
+            } else if let Some(ref ext_id) = norm_ext_id
+                && let Some(aliased_id) = merged_by_external_key.get(&(
+                    canonical_summary_host.clone(),
+                    summary.engine,
+                    ext_id.clone(),
+                ))
+            {
+                aliased_id.clone()
+            } else {
+                summary.id.clone()
+            };
+
+            if external && summary.hidden && !merged.contains_key(&target_id) {
+                continue;
+            }
+            // A dead PTY must never mask a newly active turn in another client or headless turn.
+            if merged.get(&target_id).is_some_and(|s| {
+                s.terminal_id.is_some() && s.activity == ActiveSessionActivity::Exited
+            }) {
+                merged.remove(&target_id);
+            }
+            let resolved_pid = summary
+                .pid
+                .or_else(|| self.session_manager.external_session_pid(summary));
+            let last_activity_at_ms = summary
+                .last_activity_at_ms
+                .unwrap_or(summary.updated_at_ms)
+                .max(summary.updated_at_ms);
+
+            if let Some(existing) = merged.get_mut(&target_id) {
                 if existing.activity == ActiveSessionActivity::WaitingInput
-                    || (external && existing.activity == ActiveSessionActivity::Starting
+                    || (external
+                        && existing.activity == ActiveSessionActivity::Starting
                         && existing.terminal_id.is_none())
                 {
                     existing.activity = ActiveSessionActivity::Streaming;
                 }
+                existing.pid = existing.pid.or(resolved_pid);
+                existing.last_activity_at_ms = existing.last_activity_at_ms.max(last_activity_at_ms);
+                if existing.workspace_id.is_none() {
+                    let matched_ws = self
+                        .match_workspace_index_resolved(
+                            &folders,
+                            &existing.host,
+                            &existing.cwd,
+                            summary.workspace_id.as_ref(),
+                        )
+                        .and_then(|idx| folders.get(idx));
+                    existing.workspace_id = matched_ws
+                        .map(|w| w.id.clone())
+                        .or_else(|| summary.workspace_id.clone());
+                    if existing.workspace_name.is_none() {
+                        existing.workspace_name = matched_ws.map(|w| w.name.clone());
+                    }
+                }
                 if external && existing.terminal_id.is_none() {
-                    existing.externally_managed = self.is_codex_read_only_tab(&summary.id);
+                    existing.externally_managed = external || self.is_codex_read_only_tab(&target_id);
+                }
+                if !existing.is_focused && existing.activity == ActiveSessionActivity::Streaming {
+                    existing.unread_output = true;
                 }
                 continue;
             }
@@ -649,14 +832,21 @@ impl WorkbenchContext {
             );
             let is_focused = is_center_active && is_agent_focused;
             let open_in_center_tab = is_center_active || open_session_tabs.contains(&summary.id);
-            let matched_ws = Self::match_workspace_index(
-                &folders,
-                &summary.host,
-                &summary.cwd,
-                summary.workspace_id.as_ref(),
-            )
-            .and_then(|idx| folders.get(idx));
-            let last_activity_at_ms = summary.last_activity_at_ms.unwrap_or(summary.updated_at_ms);
+            let matched_ws = self
+                .match_workspace_index_resolved(
+                    &folders,
+                    &summary.host,
+                    &summary.cwd,
+                    summary.workspace_id.as_ref(),
+                )
+                .and_then(|idx| folders.get(idx));
+
+            if let Some(ext_id) = norm_ext_id {
+                merged_by_external_key.insert(
+                    (canonical_summary_host, summary.engine, ext_id),
+                    summary.id.clone(),
+                );
+            }
 
             merged.insert(
                 summary.id.clone(),
@@ -677,11 +867,11 @@ impl WorkbenchContext {
                     },
                     activity: ActiveSessionActivity::Streaming,
                     terminal_id: None,
-                    pid: summary.pid,
+                    pid: resolved_pid,
                     externally_managed: external,
                     open_in_center_tab,
                     is_focused,
-                    unread_output: false,
+                    unread_output: !is_focused,
                     exit_code: None,
                     started_at_ms: summary.updated_at_ms,
                     last_activity_at_ms,

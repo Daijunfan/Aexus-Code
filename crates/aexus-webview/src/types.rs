@@ -142,6 +142,10 @@ pub enum OverlaySlot {
 
 /// Lock-free occlusion state tracker combining idempotent named overlay slots
 /// with a refcounted dynamic context-menu counter.
+///
+/// Note: In the live GPUI workbench, `aexus_ui::state::OverlayOcclusionTracker` is the
+/// authoritative runtime tracker wired to `WebviewController::set_occluded`; this type
+/// preserves standalone crate-level slot/menu accounting compatibility.
 #[derive(Debug, Default)]
 pub struct OverlayOcclusion {
     slots: AtomicU32,
@@ -216,6 +220,49 @@ impl OverlayOcclusion {
     }
 }
 
+/// Normalizes a window/screen backing scale factor, falling back to `2.0` (Retina)
+/// when unattached, zero, negative, or non-finite.
+#[inline]
+pub fn normalize_backing_scale(backing_scale: f64) -> f64 {
+    if backing_scale.is_finite() && backing_scale >= 1.0 {
+        backing_scale
+    } else {
+        2.0
+    }
+}
+
+/// Snaps a logical coordinate or dimension `value` onto the physical Retina pixel grid
+/// `(value * scale).round() / scale` for `backing_scale`.
+#[inline]
+pub fn snap_to_backing_pixels(value: f64, backing_scale: f64) -> f64 {
+    let scale = normalize_backing_scale(backing_scale);
+    (value * scale).round() / scale
+}
+
+/// Snaps a GPUI top-left [`WebviewViewportRect`] onto the physical Retina pixel grid
+/// so both origin and trailing edges align to exact device pixels (`width >= 1.0, height >= 1.0`).
+#[inline]
+pub fn snap_viewport_rect_to_backing(
+    rect: WebviewViewportRect,
+    backing_scale: f64,
+) -> WebviewViewportRect {
+    let scale = normalize_backing_scale(backing_scale);
+    let raw_x0 = f64::from(rect.x);
+    let raw_y0 = f64::from(rect.y);
+    let raw_w = f64::from(rect.width).max(1.0);
+    let raw_h = f64::from(rect.height).max(1.0);
+
+    let x0 = snap_to_backing_pixels(raw_x0, scale);
+    let x1 = snap_to_backing_pixels(raw_x0 + raw_w, scale);
+    let w = snap_to_backing_pixels((x1 - x0).max(1.0), scale).max(1.0);
+
+    let y0 = snap_to_backing_pixels(raw_y0, scale);
+    let y1 = snap_to_backing_pixels(raw_y0 + raw_h, scale);
+    let h = snap_to_backing_pixels((y1 - y0).max(1.0), scale).max(1.0);
+
+    WebviewViewportRect::new(x0 as f32, y0 as f32, w as f32, h as f32)
+}
+
 /// Converts a GPUI top-left (Y-down) viewport rect into AppKit `NSView` coordinates
 /// `(x, y, width, height)`, respecting `[parent_view isFlipped]`.
 ///
@@ -234,6 +281,40 @@ pub fn gpui_rect_to_appkit_rect(
         f64::from(rect.y).round()
     } else {
         (parent_height - f64::from(rect.y) - f64::from(rect.height)).round()
+    };
+    (x, y, w, h)
+}
+
+/// Retina-aligned variant of [`gpui_rect_to_appkit_rect`] that snaps `(x, y, width, height)`
+/// onto the host `NSWindow` physical pixel grid `(v * scale).round() / scale` (defaulting to
+/// `2.0` when unattached), preventing CoreAnimation sub-pixel bilinear resampling blur while
+/// preserving exact `0.5pt` (`1px` physical) Retina border alignment (`width >= 1.0, height >= 1.0`).
+#[inline]
+pub fn gpui_rect_to_appkit_rect_scaled(
+    parent_height: f64,
+    is_flipped: bool,
+    rect: WebviewViewportRect,
+    backing_scale: f64,
+) -> (f64, f64, f64, f64) {
+    let scale = normalize_backing_scale(backing_scale);
+    let raw_x0 = f64::from(rect.x);
+    let raw_y0 = f64::from(rect.y);
+    let raw_w = f64::from(rect.width).max(1.0);
+    let raw_h = f64::from(rect.height).max(1.0);
+
+    let x = snap_to_backing_pixels(raw_x0, scale);
+    let x1 = snap_to_backing_pixels(raw_x0 + raw_w, scale);
+    let w = snap_to_backing_pixels((x1 - x).max(1.0), scale).max(1.0);
+
+    let top = snap_to_backing_pixels(raw_y0, scale);
+    let bottom = snap_to_backing_pixels(raw_y0 + raw_h, scale);
+    let h = snap_to_backing_pixels((bottom - top).max(1.0), scale).max(1.0);
+
+    let y = if is_flipped {
+        top
+    } else {
+        let snapped_parent_h = snap_to_backing_pixels(parent_height, scale);
+        snap_to_backing_pixels(snapped_parent_h - top - h, scale)
     };
     (x, y, w, h)
 }
@@ -261,6 +342,33 @@ mod tests {
             gpui_rect_to_appkit_rect(500.0, false, sub),
             (10.0, 479.0, 1.0, 1.0)
         );
+    }
+
+    #[test]
+    fn retina_scaled_rect_snaps_to_physical_pixel_grid_without_blur() {
+        // Fractional 0.33 / 0.5 coordinates snap cleanly onto 2x physical pixel boundaries (0.5pt steps)
+        let frac = WebviewViewportRect::new(240.33, 63.5, 800.33, 600.5);
+        let (x, y, w, h) = gpui_rect_to_appkit_rect_scaled(700.0, false, frac, 2.0);
+        assert_eq!((x, y, w, h), (240.5, 36.0, 800.0, 600.5));
+        for v in [x, y, w, h] {
+            assert!(((v * 2.0) - (v * 2.0).round()).abs() < 1e-9);
+        }
+        assert!(w >= 1.0 && h >= 1.0);
+
+        // Unattached / invalid scale factor defaults safely to 2.0x Retina
+        assert_eq!(
+            gpui_rect_to_appkit_rect_scaled(700.0, false, frac, 0.0),
+            (240.5, 36.0, 800.0, 600.5)
+        );
+        assert_eq!(
+            gpui_rect_to_appkit_rect_scaled(700.0, true, frac, f64::NAN),
+            (240.5, 63.5, 800.0, 600.5)
+        );
+
+        // Tiny dimensions clamp safely to >= 1.0pt
+        let tiny = WebviewViewportRect::new(12.26, 8.74, 0.1, 0.0);
+        let (tx, ty, tw, th) = gpui_rect_to_appkit_rect_scaled(500.0, false, tiny, 2.0);
+        assert_eq!((tx, ty, tw, th), (12.5, 490.5, 1.0, 1.0));
     }
 
     #[test]

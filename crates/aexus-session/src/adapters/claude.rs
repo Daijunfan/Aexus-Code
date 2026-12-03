@@ -114,13 +114,32 @@ pub fn build_claude_invocation(
     (args, env_vars)
 }
 
+const MAX_CLAUDE_TOOL_OUTPUT_BYTES: usize = 65_536;
+
+fn cap_tool_output(mut output: String) -> String {
+    if output.len() <= MAX_CLAUDE_TOOL_OUTPUT_BYTES {
+        return output;
+    }
+    let total_bytes = output.len();
+    let mut end = MAX_CLAUDE_TOOL_OUTPUT_BYTES;
+    while end > 0 && !output.is_char_boundary(end) {
+        end -= 1;
+    }
+    output.truncate(end);
+    output.push_str(&format!("\n… [truncated from {total_bytes} bytes]"));
+    output
+}
+
 /// Parses a single NDJSON stdout line from `claude --output-format stream-json`.
 pub fn parse_claude_ndjson_line(line: &str) -> Vec<AdapterEvent> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return Vec::new();
     }
-    if trimmed.len() > 65_536 && trimmed.contains("\"type\":\"user\"") {
+    if trimmed.len() > MAX_CLAUDE_TOOL_OUTPUT_BYTES
+        && trimmed.contains("\"type\":\"user\"")
+        && !trimmed.contains("\"tool_result\"")
+    {
         return Vec::new();
     }
 
@@ -239,7 +258,7 @@ pub fn parse_claude_ndjson_line(line: &str) -> Vec<AdapterEvent> {
                             .and_then(Value::as_str)
                             .unwrap_or("tool")
                             .to_owned();
-                        let output = extract_json_text(item.get("content"));
+                        let output = cap_tool_output(extract_json_text(item.get("content")));
                         let is_error = item
                             .get("is_error")
                             .and_then(Value::as_bool)
@@ -350,6 +369,10 @@ pub(crate) async fn start_claude_turn(
         &env_vars,
         Some(&path_env),
     );
+    if req.host.is_local() {
+        cmd.env_remove("CLAUDECODE")
+            .env_remove("CLAUDE_CODE_ENTRYPOINT");
+    }
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -371,10 +394,11 @@ pub(crate) async fn start_claude_turn(
             "content": full_prompt,
         }
     });
-    stdin
-        .write_all(format!("{user_line}\n").as_bytes())
-        .await
-        .context("failed to write claude prompt")?;
+    if let Err(err) = stdin.write_all(format!("{user_line}\n").as_bytes()).await {
+        drop(stdin);
+        interrupt_and_reap_process_group(&mut pg).await;
+        return Err(err).context("failed to write claude prompt");
+    }
     stdin.flush().await.ok();
     drop(stdin);
 
@@ -388,12 +412,13 @@ pub(crate) async fn start_claude_turn(
         let mut emitted_done = false;
         let mut interrupted = false;
         let mut killed = false;
+        let mut cmd_open = true;
         let mut accumulated_text = String::new();
         let mut seen_tool_calls = std::collections::HashSet::new();
 
         loop {
             tokio::select! {
-                maybe_cmd = cmd_rx.recv() => {
+                maybe_cmd = cmd_rx.recv(), if cmd_open => {
                     match maybe_cmd {
                         Some(TurnCommand::Interrupt) => {
                             interrupted = true;
@@ -402,6 +427,9 @@ pub(crate) async fn start_claude_turn(
                         Some(TurnCommand::Kill) => {
                             killed = true;
                             break;
+                        }
+                        None => {
+                            cmd_open = false;
                         }
                         _ => {}
                     }
@@ -686,5 +714,44 @@ mod tests {
         assert_ne!(unsafe { libc::kill(subshell_pid, 0) }, 0);
         assert_ne!(unsafe { libc::kill(-leader_pid, 0) }, 0);
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn large_tool_result_frame_is_preserved_and_capped_without_orphaning_tool_call() {
+        let big_payload = "x".repeat(MAX_CLAUDE_TOOL_OUTPUT_BYTES + 4096);
+        let tool_line = serde_json::json!({
+            "type": "user",
+            "message": {
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_big_1",
+                    "content": big_payload,
+                    "is_error": false
+                }]
+            }
+        })
+        .to_string();
+        let evs = parse_claude_ndjson_line(&tool_line);
+        assert_eq!(evs.len(), 1);
+        match &evs[0] {
+            AdapterEvent::Session(SessionEventKind::ToolResult {
+                call_id,
+                output,
+                is_error,
+                ..
+            }) => {
+                assert_eq!(call_id, "toolu_big_1");
+                assert!(!is_error);
+                assert!(output.contains("truncated from"));
+                assert!(output.len() < MAX_CLAUDE_TOOL_OUTPUT_BYTES + 128);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let plain_user_echo = format!(
+            "{{\"type\":\"user\",\"message\":{{\"content\":\"{}\"}}}}",
+            "y".repeat(MAX_CLAUDE_TOOL_OUTPUT_BYTES + 1024)
+        );
+        assert!(parse_claude_ndjson_line(&plain_user_echo).is_empty());
     }
 }

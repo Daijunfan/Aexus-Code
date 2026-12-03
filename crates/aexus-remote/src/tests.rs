@@ -7,11 +7,12 @@ use uuid::Uuid;
 
 use crate::{
     CacheLookup, ControlMasterBuilder, ControlMasterConfig, DEFAULT_FRESH_TTL, DEFAULT_STALE_TTL,
-    HostCatalog, RemoteCache, RemoteError, RemoteService, SwrCache, TransportChannel,
-    infer_os_kind, is_windows_drive_path, join_remote_path, load_ssh_config_hosts,
-    normalize_display_path, normalize_sftp_path, parse_probe_output, parse_sftp_ls_output,
-    parse_ssh_config_str,
+    HostCatalog, RemoteCache, RemoteError, SwrCache, TransportChannel, infer_os_kind,
+    is_windows_drive_path, join_remote_path, load_ssh_config_hosts, normalize_display_path,
+    normalize_sftp_path, parse_probe_output, parse_sftp_ls_output, parse_ssh_config_str,
 };
+#[cfg(unix)]
+use crate::RemoteService;
 
 fn sample_host(alias: &str, hostname: &str, os: OsKind, source: HostSource) -> HostSpec {
     HostSpec {
@@ -724,4 +725,297 @@ fn control_master_builds_interactive_ssh_tt_pty_args_for_shells_and_programs() {
     assert_eq!(bare_args[0], "-tt");
     assert!(!bare_args.contains(&"-p".to_owned()));
     assert_eq!(bare_args.last().unwrap(), "ssh-alias-only");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn slow_probe_never_resurrects_deleted_host_or_clobbers_edited_fields() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_test_dir("probe-race");
+    let fake_ssh = dir.join("slow-ssh.sh");
+    fs::write(
+        &fake_ssh,
+        r#"#!/bin/sh
+sleep 0.15
+printf 'AEXUS_UNAME=Linux kali-node 6.8.0 x86_64 GNU/Linux\n'
+printf 'AEXUS_HOME=/home/dev\n'
+printf 'ID=kali\n'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&fake_ssh, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let host_del = sample_host("del-me", "10.0.1.10", OsKind::Unknown, HostSource::User);
+    let host_edit = sample_host("edit-me", "10.0.1.11", OsKind::Unknown, HostSource::User);
+    let host_retarget = sample_host("retarget-me", "10.0.1.12", OsKind::Unknown, HostSource::User);
+    let ssh_cfg_host = sample_host("cfg-only", "10.0.1.13", OsKind::Unknown, HostSource::SshConfig);
+
+    let catalog = HostCatalog::from_hosts(
+        vec![host_del.clone(), host_edit.clone(), host_retarget.clone()],
+        vec![ssh_cfg_host.clone()],
+    );
+    let cfg = ControlMasterConfig {
+        ctl_dir: dir.join("ctl"),
+        ssh_binary: fake_ssh.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let service = RemoteService::new(catalog, cfg, RemoteCache::default());
+
+    let svc_probe = service.clone();
+    let probe_all_task = tokio::spawn(async move { svc_probe.probe_all().await });
+
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // 1. Delete `del-me` mid-probe
+    assert!(service.remove_host(&host_del.id).is_some());
+
+    // 2. Edit non-connection display fields on `edit-me` mid-probe (must NOT be clobbered!)
+    let mut edited_meta = host_edit.clone();
+    edited_meta.name = "Renamed GPU Node".to_owned();
+    edited_meta.default_dir = Some("/data/new-work".to_owned());
+    service.upsert_host(edited_meta);
+
+    // 3. Reconfigure connection target (`hostname`) on `retarget-me` mid-probe (stale probe must NOT apply!)
+    let mut retargeted = host_retarget.clone();
+    retargeted.hostname = "10.0.99.99".to_owned();
+    service.upsert_host(retargeted);
+
+    let results = probe_all_task.await.unwrap();
+
+    // Deleted host stays deleted and is omitted from probe_all + latest_probes
+    assert!(service.get_host(&host_del.id).is_none());
+    assert!(!results.iter().any(|r| r.host == host_del.id));
+    assert!(
+        !service
+            .latest_probes()
+            .iter()
+            .any(|(r, _)| r.host == host_del.id)
+    );
+
+    // Non-connection edits preserved while Unknown OS upgraded in-place to Kali
+    let after_edit = service.get_host(&host_edit.id).unwrap();
+    assert_eq!(after_edit.name, "Renamed GPU Node");
+    assert_eq!(after_edit.default_dir.as_deref(), Some("/data/new-work"));
+    assert_eq!(after_edit.os, OsKind::Kali);
+
+    // Retargeted host keeps new hostname and does NOT absorb stale OS/probe from old IP
+    let after_retarget = service.get_host(&host_retarget.id).unwrap();
+    assert_eq!(after_retarget.hostname, "10.0.99.99");
+    assert_eq!(after_retarget.os, OsKind::Unknown);
+    assert!(
+        !service
+            .latest_probes()
+            .iter()
+            .any(|(r, _)| r.host == host_retarget.id)
+    );
+
+    // SshConfig host updated OS in-place while retaining HostSource::SshConfig,
+    // and subsequent reload_ssh_config is never shadowed by user_hosts.
+    let after_cfg = service.get_host(&ssh_cfg_host.id).unwrap();
+    assert_eq!(after_cfg.os, OsKind::Kali);
+    assert_eq!(after_cfg.source, HostSource::SshConfig);
+
+    let reloaded_cfg_file = dir.join("reloaded_ssh_config");
+    fs::write(
+        &reloaded_cfg_file,
+        "Host cfg-only\n  HostName 10.0.88.88\n  User dev\n  IdentityFile ~/.ssh/id_ed25519\n",
+    )
+    .unwrap();
+    service
+        .reload_ssh_config(Some(&reloaded_cfg_file))
+        .unwrap();
+    let after_reload = service.resolve_host("cfg-only").unwrap();
+    assert_eq!(after_reload.hostname, "10.0.88.88");
+    assert_eq!(after_reload.source, HostSource::SshConfig);
+
+    // Single probe_host deleted mid-flight returns HostNotFound without resurrection
+    let single_host = sample_host("single-del", "10.0.1.20", OsKind::Unknown, HostSource::User);
+    service.upsert_host(single_host.clone());
+    let svc_single = service.clone();
+    let sid = single_host.id.clone();
+    let single_task = tokio::spawn(async move { svc_single.probe_host(&sid).await });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    service.remove_host(&single_host.id);
+    let single_res = single_task.await.unwrap();
+    assert!(matches!(single_res, Err(RemoteError::HostNotFound(_))));
+    assert!(service.get_host(&single_host.id).is_none());
+    assert!(
+        !service
+            .list_hosts()
+            .iter()
+            .any(|h| h.id == single_host.id || h.id == host_del.id)
+    );
+
+    service.shutdown().await;
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn swr_insert_if_generation_and_socket_identity_hash_guards() {
+    let cache: SwrCache<String> = SwrCache::default();
+    let host = HostId::new("gpu-node");
+    let t0 = Instant::now();
+
+    let gen0 = cache.host_generation(&host);
+    assert_eq!(gen0, 0);
+    assert!(cache.insert_if_generation_at(&host, "/work/a.txt", gen0, "old".to_owned(), t0));
+    assert_eq!(
+        cache.get_at(&host, "/work/a.txt", t0),
+        CacheLookup::Fresh("old".to_owned())
+    );
+
+    // Simulate a write mutation bumping host generation while a stale SWR refresh was in flight
+    let gen1 = cache.bump_host_generation(&host);
+    assert_eq!(gen1, 1);
+    assert!(!cache.insert_if_generation(&host, "/work/a.txt", gen0, "stale-overwrite".to_owned()));
+    assert_eq!(cache.get(&host, "/work/a.txt"), CacheLookup::Miss);
+
+    assert!(cache.insert_if_generation(&host, "/work/a.txt", gen1, "fresh-v2".to_owned()));
+    assert_eq!(
+        cache.get(&host, "/work/a.txt"),
+        CacheLookup::Fresh("fresh-v2".to_owned())
+    );
+
+    // ControlMaster socket hash must isolate distinct identity_file paths
+    let mut host_key_a = sample_host("srv", "10.0.0.5", OsKind::Linux, HostSource::User);
+    let mut host_key_b = host_key_a.clone();
+    host_key_a.identity_file = Some("~/.ssh/id_ed25519_a".to_owned());
+    host_key_b.identity_file = Some("~/.ssh/id_ed25519_b".to_owned());
+    assert_ne!(
+        ControlMasterBuilder::host_socket_hash(&host_key_a),
+        ControlMasterBuilder::host_socket_hash(&host_key_b)
+    );
+    assert!(!HostCatalog::connection_identity_matches(
+        &host_key_a,
+        &host_key_b
+    ));
+
+    // Leading-dash remote cwd uses `--`, while regular paths preserve standard formatting
+    assert_eq!(
+        ControlMasterBuilder::format_remote_cd_prefix(OsKind::Linux, "-weird-dir").as_deref(),
+        Some("cd -- '-weird-dir'")
+    );
+    assert_eq!(
+        ControlMasterBuilder::format_remote_cd_prefix(OsKind::Linux, "/srv/app").as_deref(),
+        Some("cd '/srv/app'")
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sftp_pool_exec_resets_dead_mux_socket_and_retries_transparently() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_test_dir("mux-retry");
+    let ctl_dir = dir.join("ctl");
+    fs::create_dir_all(&ctl_dir).unwrap();
+    let marker = dir.join("first-attempt-done");
+    let fake_ssh = dir.join("fake-ssh-mux.sh");
+
+    fs::write(
+        &fake_ssh,
+        format!(
+            r#"#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "exit" ]; then
+    exit 0
+  fi
+done
+if [ ! -f "{}" ]; then
+  touch "{}"
+  echo "mux_client_request_session: read from master failed: Broken pipe" >&2
+  exit 255
+fi
+printf 'recovered-ok\n'
+"#,
+            marker.display(),
+            marker.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_ssh, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let host = sample_host("mux-host", "10.0.0.42", OsKind::Linux, HostSource::User);
+    let catalog = HostCatalog::from_hosts(vec![host.clone()], Vec::new());
+    let cfg = ControlMasterConfig {
+        ctl_dir,
+        ssh_binary: fake_ssh.to_string_lossy().into_owned(),
+        use_unix_control_master: true,
+        ..Default::default()
+    };
+    let service = RemoteService::new(catalog, cfg, RemoteCache::default());
+
+    let res = service
+        .exec(&host.id, "echo test", None, Some(5_000))
+        .await
+        .unwrap();
+    assert_eq!(res.exit_code, 0);
+    assert_eq!(res.stdout.trim(), "recovered-ok");
+
+    service.shutdown().await;
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sftp_failed_download_preserves_existing_local_file_and_parses_trailing_slash_ls() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let ls_with_slash = "drwxr-xr-x 2 dev dev 4096 Dec 03 08:00 /srv/app/nested/\n";
+    let entries = parse_sftp_ls_output(ls_with_slash, "/srv/app", OsKind::Linux);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].name, "nested");
+    assert!(entries[0].is_dir);
+
+    let dir = temp_test_dir("sftp-dl-guard");
+    let fake_sftp = dir.join("fake-sftp-fail.sh");
+    fs::write(
+        &fake_sftp,
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  echo "sftp> $line"
+  case "$line" in
+    version)
+      echo "SFTP protocol version 3"
+      ;;
+    -get*)
+      echo 'File "/missing.txt" not found.' >&2
+      ;;
+    bye)
+      exit 0
+      ;;
+  esac
+done
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&fake_sftp, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let host = sample_host("box", "10.0.0.77", OsKind::Linux, HostSource::User);
+    let catalog = HostCatalog::from_hosts(vec![host.clone()], Vec::new());
+    let cfg = ControlMasterConfig {
+        ctl_dir: dir.join("ctl"),
+        sftp_binary: fake_sftp.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let service = RemoteService::new(catalog, cfg, RemoteCache::default());
+
+    let existing_local = dir.join("local-target.txt");
+    fs::write(&existing_local, "PRECIOUS_ORIGINAL").unwrap();
+
+    let err = service
+        .copy(
+            &ResourceId::remote("box", "/missing.txt"),
+            &ResourceId::local(existing_local.to_string_lossy().into_owned()),
+        )
+        .await;
+    assert!(matches!(err, Err(RemoteError::SftpProtocol(_))));
+    assert_eq!(
+        fs::read_to_string(&existing_local).unwrap(),
+        "PRECIOUS_ORIGINAL"
+    );
+
+    service.shutdown().await;
+    let _ = fs::remove_dir_all(&dir);
 }

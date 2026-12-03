@@ -14,7 +14,7 @@ use aexus_design::{clamp_bottom_panel_height_zoomed, resolve_effective_sidebar_w
 use gpui::prelude::*;
 use gpui::{Context, FocusHandle, Window, div, px};
 
-use super::AexusWorkbench;
+use super::{AexusWorkbench, DragTarget};
 use crate::actions::{AddProject, OpenNewNativeAgentTab};
 use crate::agent_pty_tab::{AGENT_CONTEXT_STRIP_HEIGHT, CODEX_MIN_VIEWPORT_HEIGHT};
 use crate::chrome::bounds_probe;
@@ -254,6 +254,16 @@ impl Render for AexusWorkbench {
         // Focus rescue whenever a focused panel collapses or active center view changes
         let modal_or_overlay_open = self.has_modal_or_overlay_open(cx);
         self.reconcile_occlusion_slots(cx);
+        let now_occluded = self.ctx.occlusion.is_occluded();
+        if self.last_occluded != now_occluded {
+            self.last_occluded = now_occluded;
+            if matches!(mem.active_center_view, CenterViewKind::Session { .. }) {
+                self.agent_pty_host.update(cx, |host, cx| {
+                    host.clear_cached_webview_viewport();
+                    cx.notify();
+                });
+            }
+        }
         self.sync_webview_visibility_for_center_view(&mem.active_center_view, zoom, cx);
         if !modal_or_overlay_open {
             let left_hidden = !mem.left_open
@@ -551,6 +561,13 @@ impl Render for AexusWorkbench {
             cx,
         )
         .relative()
+        .when_some(self.dragging, |el, target| match target {
+            DragTarget::Left
+            | DragTarget::Right
+            | DragTarget::LeftPullOut { .. }
+            | DragTarget::RightPullOut { .. } => el.cursor_col_resize(),
+            DragTarget::Bottom | DragTarget::BottomPullOut { .. } => el.cursor_row_resize(),
+        })
         .font(ui_font())
         .size_full()
         .flex()

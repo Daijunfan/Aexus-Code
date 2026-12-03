@@ -2,13 +2,14 @@
 //! - Pure 1:1 VS Code `35px` borderless `EXPLORER` header (`...` only; `Add Folder` mounted on
 //!   the `WORKSPACE` / single-root section header toolbar)
 //! - Native VS Code Empty State with prominent `[Open Folder / Add Project]` button
-//! - Virtualized `22px` tree rows with VIS-10 exact alignment (`indent = depth * 12 + 8`, `16px` twistie,
-//!   `16px` file/folder icon, centered vertical indent guides, active-file highlight, Git decorations, DnD).
+//! - Virtualized `22px` tree rows with VIS-10 exact alignment, 100% WCAG high-contrast selected
+//!   rows (`#04395E` Dark / `#0060C0` Light — titles, icons, and Git status badges switch cleanly
+//!   to crisp `#FFFFFF`), centered vertical indent guides, active-file highlight, and DnD.
 
 use std::ops::Range;
 use std::sync::Arc;
 
-use aexus_design::ThemeTokens;
+use aexus_design::{ColorRgba, ThemeTokens};
 use aexus_design::geometry::{EXPLORER_ROW_HEIGHT, SIDEBAR_HEADER_HEIGHT};
 use gpui::prelude::*;
 use gpui::{
@@ -25,9 +26,10 @@ use crate::components::{
 use crate::sidebar::SidebarView;
 use crate::sidebar::helpers::{
     DragFileGhost, DragReorderGhost, DragWorkspaceItem, SidebarContextMenu, SidebarMenuTarget,
-    bounds_canvas, git_badge_letter, git_decoration_color, live_icon_button, normalize_path_fast,
+    SidebarSelectedColors, bounds_canvas, git_badge_letter, git_decoration_color, live_icon_button,
+    normalize_path_fast,
 };
-use crate::state::DraggedWorkspaceFile;
+use crate::state::{DraggedWorkspaceFile, FocusTarget};
 use crate::theme::{
     ICON_ROW_PX, ICON_TOOLBAR_PX, hsla_color, rgba_color, sp, ui_font, zoom_from_window,
 };
@@ -37,6 +39,7 @@ impl SidebarView {
     fn render_add_project_icon_btn(
         &self,
         t: &ThemeTokens,
+        icon_col: ColorRgba,
         suppress_tips: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -47,7 +50,7 @@ impl SidebarView {
                 icon::ADD,
                 ICON_ROW_PX,
                 20.0,
-                t.text_muted,
+                icon_col,
                 "Add Folder to Workspace...",
                 Some(if cfg!(target_os = "macos") { "⇧⌘A".into() } else { "Ctrl+Shift+A".into() }),
                 t,
@@ -66,7 +69,9 @@ impl SidebarView {
     ) -> AnyElement {
         let t = self.ctx.theme();
         let workspaces = self.ctx.visible_workspaces();
-        let focused = self.focus_handle.is_focused(window);
+        let focused = self.focus_handle.is_focused(window)
+            || (!window.is_window_active()
+                && self.ctx.focused_target() == FocusTarget::LeftSidebar);
         let suppress_tips = self.suppress_tooltips();
         let zoom = zoom_from_window(window);
 
@@ -74,8 +79,8 @@ impl SidebarView {
             "ide-explorer-more-btn",
             icon::ELLIPSIS,
             ICON_TOOLBAR_PX,
-            20.0,
-            t.text_muted,
+            22.0,
+            t.text_primary,
             "Views and More Actions...",
             None,
             &t,
@@ -199,12 +204,13 @@ impl SidebarView {
 
     fn render_explorer_empty_state(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.ctx.theme();
+        let is_dark = t.appearance.is_dark();
         div()
             .id("ide-explorer-empty")
             .flex_1().w_full().px(sp(16.0)).py(sp(20.0)).flex().flex_col().gap(sp(10.0))
             .child(
                 div()
-                    .text_size(sp(12.5)).line_height(sp(18.0)).text_color(rgba_color(t.text_muted))
+                    .text_size(sp(13.0)).line_height(sp(18.0)).text_color(rgba_color(t.text_muted))
                     .child("You have not yet opened a folder."),
             )
             .child(
@@ -214,7 +220,7 @@ impl SidebarView {
                     .relative().w_full().h(sp(28.0)).px(sp(12.0)).rounded(px(4.0))
                     .bg(rgba_color(t.button_bg)).hover(|s| s.bg(rgba_color(t.button_hover_bg)))
                     .cursor_pointer().flex().items_center().justify_center().gap(sp(6.0))
-                    .text_size(sp(12.5)).font_weight(FontWeight::MEDIUM).text_color(rgb(0xFFFFFF))
+                    .text_size(sp(12.0)).font_weight(FontWeight::MEDIUM).text_color(rgb(0xFFFFFF))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, window, cx| this.trigger_add_project_local(window, cx)))
                     .child(codicon(icon::FOLDER_LIBRARY, ICON_ROW_PX, rgb(0xFFFFFF)))
@@ -224,14 +230,26 @@ impl SidebarView {
             .child(
                 div()
                     .id("ide-empty-add-remote-btn")
+                    .debug_selector(|| "ide-empty-add-remote-btn".to_owned())
                     .w_full()
                     .h(sp(26.0))
                     .px(sp(10.0))
                     .rounded(px(4.0))
-                    .bg(rgba_color(t.button_sec_bg))
+                    .bg(rgba_color(if t.button_sec_bg.a() == 0 {
+                        ColorRgba::from_rgb(0x313131)
+                    } else {
+                        t.button_sec_bg
+                    }))
                     .border_1()
                     .border_color(rgba_color(t.border_subtle))
-                    .hover(|s| s.bg(rgba_color(t.toolbar_hover_bg)))
+                    .hover(move |s| {
+                        s.bg(rgba_color(if is_dark {
+                            ColorRgba::from_rgb(0x3C3C3C)
+                        } else {
+                            ColorRgba::from_rgb(0xCCCCCC)
+                        }))
+                    })
+                    .active(|s| s.bg(rgba_color(t.toolbar_active_bg)))
                     .cursor_pointer()
                     .flex()
                     .items_center()
@@ -241,7 +259,7 @@ impl SidebarView {
                     .text_color(rgba_color(t.text_primary))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, window, cx| this.trigger_add_project_remote(window, cx)))
-                    .child(codicon(icon::CLOUD, ICON_ROW_PX, hsla_color(t.text_muted)))
+                    .child(codicon(icon::CLOUD, ICON_ROW_PX, hsla_color(t.text_primary)))
                     .child("Add Remote SSH Project"),
             )
             .into_any_element()
@@ -279,6 +297,7 @@ impl SidebarView {
                 }
             }))
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
                 this.explorer.workspace_section_expanded = !this.explorer.workspace_section_expanded;
                 this.rebuild_explorer_items();
                 cx.notify();
@@ -297,17 +316,22 @@ impl SidebarView {
             );
 
         if is_hovered {
-            let mut trailing = div().flex_shrink_0().flex().items_center().gap(px(1.0));
+            let mut trailing = div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(1.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
             if let Some(ws) = active_local_ws {
                 let (ws_nf, ws_nd) = (ws.id.clone(), ws.id.clone());
                 trailing = trailing
-                    .child(live_icon_button("ws-sec-nf", icon::NEW_FILE, ICON_ROW_PX, 20.0, t.text_muted, "New File...", None, &t, &self.ctx, suppress_tips, cx.listener(move |this, _, w, cx| this.start_inline_new_entry(ws_nf.clone(), String::new(), false, w, cx))))
-                    .child(live_icon_button("ws-sec-nd", icon::NEW_FOLDER, ICON_ROW_PX, 20.0, t.text_muted, "New Folder...", None, &t, &self.ctx, suppress_tips, cx.listener(move |this, _, w, cx| this.start_inline_new_entry(ws_nd.clone(), String::new(), true, w, cx))));
+                    .child(live_icon_button("ws-sec-nf", icon::NEW_FILE, ICON_ROW_PX, 20.0, t.text_primary, "New File...", None, &t, &self.ctx, suppress_tips, cx.listener(move |this, _, w, cx| this.start_inline_new_entry(ws_nf.clone(), String::new(), false, w, cx))))
+                    .child(live_icon_button("ws-sec-nd", icon::NEW_FOLDER, ICON_ROW_PX, 20.0, t.text_primary, "New Folder...", None, &t, &self.ctx, suppress_tips, cx.listener(move |this, _, w, cx| this.start_inline_new_entry(ws_nd.clone(), String::new(), true, w, cx))));
             }
             trailing = trailing
-                .child(live_icon_button("ws-sec-ref", icon::REFRESH, ICON_ROW_PX, 20.0, t.text_muted, "Refresh Explorer", None, &t, &self.ctx, suppress_tips, cx.listener(|this, _, _, cx| this.refresh_tree(cx))))
-                .child(live_icon_button("ws-sec-col", icon::COLLAPSE_ALL, ICON_ROW_PX, 20.0, t.text_muted, "Collapse Folders in Explorer", None, &t, &self.ctx, suppress_tips, cx.listener(|this, _, _, cx| this.collapse_all_dirs(None, cx))))
-                .child(self.render_add_project_icon_btn(&t, suppress_tips, cx));
+                .child(live_icon_button("ws-sec-ref", icon::REFRESH, ICON_ROW_PX, 20.0, t.text_primary, "Refresh Explorer", None, &t, &self.ctx, suppress_tips, cx.listener(|this, _, _, cx| this.refresh_tree(cx))))
+                .child(live_icon_button("ws-sec-col", icon::COLLAPSE_ALL, ICON_ROW_PX, 20.0, t.text_primary, "Collapse Folders in Explorer", None, &t, &self.ctx, suppress_tips, cx.listener(|this, _, _, cx| this.collapse_all_dirs(None, cx))))
+                .child(self.render_add_project_icon_btn(&t, t.text_primary, suppress_tips, cx));
             row = row.child(trailing);
         }
 
@@ -323,7 +347,9 @@ impl SidebarView {
     ) -> Vec<AnyElement> {
         let t = self.ctx.theme();
         let is_dark = t.appearance.is_dark();
-        let focused = self.focus_handle.is_focused(window);
+        let focused = self.focus_handle.is_focused(window)
+            || (!window.is_window_active()
+                && self.ctx.focused_target() == FocusTarget::LeftSidebar);
         let suppress_tips = self.suppress_tooltips();
         let active_ws_id = self.ctx.current_workspace().map(|w| w.id);
         let active_resource = self
@@ -348,6 +374,9 @@ impl SidebarView {
                     let is_hovered = self.explorer.hovered_key.as_deref() == Some(rk.as_str());
                     let is_active_ws = active_ws_id.as_ref() == Some(&ws_id);
                     let is_sel = self.explorer.selected_key.as_ref() == Some(&(ws_id.clone(), String::new()));
+                    let sel_colors = SidebarSelectedColors::resolve(is_sel, focused, is_dark);
+                    let brand_dark = sel_colors.map_or(is_dark, |c| c.use_dark_brand_icon);
+                    let hover_btn_col = sel_colors.map_or(t.text_primary, |c| c.icon_fg);
                     let (ws_nf, ws_nd, ws_col, ws_tog) = (ws_id.clone(), ws_id.clone(), ws_id.clone(), ws_id.clone());
                     let (ws_ctx, ws_drop, root_drop, name_ctx, root_ctx) =
                         (ws_id.clone(), ws_id.clone(), root_path.clone(), name.clone(), root_path.clone());
@@ -355,20 +384,22 @@ impl SidebarView {
                     let drag_ws = DragWorkspaceItem { ws_id: ws_id.clone(), label: name.clone() };
 
                     if multi_root {
-                        // True 1:1 VS Code Multi-Root folder row: borderless 22px standard tree row,
-                        // 15px full-color OS icon, exact mixed-case folder name, subtle trailing host label.
-                        let mut hover_acts = div().flex().items_center().gap(px(1.0));
+                        let mut hover_acts = div()
+                            .flex()
+                            .items_center()
+                            .gap(px(1.0))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
                         if !is_remote {
                             hover_acts = hover_acts
-                                .child(live_icon_button(format!("ws-nf-{}", ws_id.as_str()), icon::NEW_FILE, ICON_ROW_PX, 20.0, t.text_muted, "New File...", None, &t, &self.ctx, suppress_tips, cx.listener(move |this, _, w, cx| this.start_inline_new_entry(ws_nf.clone(), String::new(), false, w, cx))))
-                                .child(live_icon_button(format!("ws-nd-{}", ws_id.as_str()), icon::NEW_FOLDER, ICON_ROW_PX, 20.0, t.text_muted, "New Folder...", None, &t, &self.ctx, suppress_tips, cx.listener(move |this, _, w, cx| this.start_inline_new_entry(ws_nd.clone(), String::new(), true, w, cx))));
+                                .child(live_icon_button(format!("ws-nf-{}", ws_id.as_str()), icon::NEW_FILE, ICON_ROW_PX, 20.0, hover_btn_col, "New File...", None, &t, &self.ctx, suppress_tips, cx.listener(move |this, _, w, cx| this.start_inline_new_entry(ws_nf.clone(), String::new(), false, w, cx))))
+                                .child(live_icon_button(format!("ws-nd-{}", ws_id.as_str()), icon::NEW_FOLDER, ICON_ROW_PX, 20.0, hover_btn_col, "New Folder...", None, &t, &self.ctx, suppress_tips, cx.listener(move |this, _, w, cx| this.start_inline_new_entry(ws_nd.clone(), String::new(), true, w, cx))));
                         }
                         hover_acts = hover_acts.child(live_icon_button(
                             format!("ws-col-{}", ws_id.as_str()),
                             icon::COLLAPSE_ALL,
                             ICON_ROW_PX,
                             20.0,
-                            t.text_muted,
+                            hover_btn_col,
                             "Collapse Folders",
                             None,
                             &t,
@@ -386,7 +417,7 @@ impl SidebarView {
                         .depth(0)
                         .base_indent(8.0)
                         .twistie(twistie)
-                        .leading_icon(color_svg_icon(os_icon_path(os_kind, is_dark), 15.0).into_any_element())
+                        .leading_icon(color_svg_icon(os_icon_path(os_kind, brand_dark), 15.0).into_any_element())
                         .title_strong(is_active_ws)
                         .selected(is_sel, focused)
                         .hovered(is_hovered)
@@ -400,6 +431,7 @@ impl SidebarView {
                         }))
                         .on_mouse_down(cx.listener(move |this, _, window, cx| {
                             window.focus(&this.focus_handle);
+                            this.ctx.set_focused_target(FocusTarget::LeftSidebar);
                             this.ctx.select_workspace(&ws_tog);
                             this.explorer.selected_key = Some((ws_tog.clone(), String::new()));
                             this.toggle_workspace_root(&ws_tog, cx);
@@ -416,6 +448,9 @@ impl SidebarView {
                             cx.notify();
                         }));
 
+                        if let Some(sel) = sel_colors {
+                            props = props.title_color(sel.primary_fg);
+                        }
                         if let Some(host_alias) = host_label {
                             props = props.subtitle(host_alias);
                         }
@@ -440,21 +475,21 @@ impl SidebarView {
                             });
                         out.push(row.into_any_element());
                     } else {
-                        // Single-Root Workspace: ONE 22px collapsible uppercase bold section header
-                        // (`▾ AEXUS-CODE`), NO top border when first section, files directly at depth 0.
                         let mut actions = div().flex().items_center().gap(px(1.0));
                         if !is_remote {
                             actions = actions
-                                .child(live_icon_button(format!("ws-nf-{}", ws_id.as_str()), icon::NEW_FILE, ICON_ROW_PX, 20.0, t.text_muted, "New File...", None, &t, &self.ctx, suppress_tips, cx.listener(move |this, _, w, cx| this.start_inline_new_entry(ws_nf.clone(), String::new(), false, w, cx))))
-                                .child(live_icon_button(format!("ws-nd-{}", ws_id.as_str()), icon::NEW_FOLDER, ICON_ROW_PX, 20.0, t.text_muted, "New Folder...", None, &t, &self.ctx, suppress_tips, cx.listener(move |this, _, w, cx| this.start_inline_new_entry(ws_nd.clone(), String::new(), true, w, cx))));
+                                .child(live_icon_button(format!("ws-nf-{}", ws_id.as_str()), icon::NEW_FILE, ICON_ROW_PX, 20.0, hover_btn_col, "New File...", None, &t, &self.ctx, suppress_tips, cx.listener(move |this, _, w, cx| this.start_inline_new_entry(ws_nf.clone(), String::new(), false, w, cx))))
+                                .child(live_icon_button(format!("ws-nd-{}", ws_id.as_str()), icon::NEW_FOLDER, ICON_ROW_PX, 20.0, hover_btn_col, "New Folder...", None, &t, &self.ctx, suppress_tips, cx.listener(move |this, _, w, cx| this.start_inline_new_entry(ws_nd.clone(), String::new(), true, w, cx))));
                         }
                         actions = actions
-                            .child(live_icon_button(format!("ws-ref-{}", ws_id.as_str()), icon::REFRESH, ICON_ROW_PX, 20.0, t.text_muted, "Refresh Explorer", None, &t, &self.ctx, suppress_tips, cx.listener(|this, _, _, cx| this.refresh_tree(cx))))
-                            .child(live_icon_button(format!("ws-col-{}", ws_id.as_str()), icon::COLLAPSE_ALL, ICON_ROW_PX, 20.0, t.text_muted, "Collapse Folders", None, &t, &self.ctx, suppress_tips, cx.listener(move |this, _, _, cx| this.collapse_all_dirs(Some(&ws_col), cx))));
+                            .child(live_icon_button(format!("ws-ref-{}", ws_id.as_str()), icon::REFRESH, ICON_ROW_PX, 20.0, hover_btn_col, "Refresh Explorer", None, &t, &self.ctx, suppress_tips, cx.listener(|this, _, _, cx| this.refresh_tree(cx))))
+                            .child(live_icon_button(format!("ws-col-{}", ws_id.as_str()), icon::COLLAPSE_ALL, ICON_ROW_PX, 20.0, hover_btn_col, "Collapse Folders", None, &t, &self.ctx, suppress_tips, cx.listener(move |this, _, _, cx| this.collapse_all_dirs(Some(&ws_col), cx))));
 
                         let chevron = if expanded { icon::CHEVRON_DOWN } else { icon::CHEVRON_RIGHT };
                         let hdr_id = format!("exp-ws-{}", ws_id.as_str());
                         let hdr_sel = hdr_id.clone();
+                        let hdr_fg = sel_colors.map_or(t.text_primary, |c| c.primary_fg);
+                        let hdr_sub_fg = sel_colors.map_or(t.text_muted, |c| c.secondary_fg);
 
                         let mut left = div()
                             .min_w_0()
@@ -470,7 +505,7 @@ impl SidebarView {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .child(codicon(chevron, ICON_ROW_PX, hsla_color(t.text_primary))),
+                                    .child(codicon(chevron, ICON_ROW_PX, hsla_color(hdr_fg))),
                             )
                             .child(
                                 div()
@@ -479,7 +514,7 @@ impl SidebarView {
                                     .whitespace_nowrap()
                                     .text_size(sp(11.0))
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(rgba_color(t.text_primary))
+                                    .text_color(rgba_color(hdr_fg))
                                     .child(name.to_uppercase()),
                             );
                         if let Some(host_alias) = host_label {
@@ -487,8 +522,8 @@ impl SidebarView {
                                 div()
                                     .flex_shrink_0()
                                     .ml(sp(4.0))
-                                    .text_size(sp(10.5))
-                                    .text_color(rgba_color(t.text_muted))
+                                    .text_size(sp(11.0))
+                                    .text_color(rgba_color(hdr_sub_fg))
                                     .child(host_alias),
                             );
                         }
@@ -508,10 +543,13 @@ impl SidebarView {
                             .gap(sp(4.0))
                             .font(ui_font())
                             .cursor_pointer()
-                            .hover(move |s| s.bg(rgba_color(t.list_hover_bg)))
+                            .when(!is_sel, |el| el.hover(move |s| s.bg(rgba_color(t.list_hover_bg))))
                             .when(is_sel, |el| el.bg(rgba_color(if focused { t.list_active_selection_bg } else { t.list_inactive_selection_bg })))
+                            .when(is_sel && focused && !is_dark, |el| el.border_1().border_color(rgba_color(t.border_focus)))
                             .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
                                 window.focus(&this.focus_handle);
+                                this.ctx.set_focused_target(FocusTarget::LeftSidebar);
                                 this.ctx.select_workspace(&ws_tog);
                                 this.explorer.selected_key = Some((ws_tog.clone(), String::new()));
                                 this.toggle_workspace_root(&ws_tog, cx);
@@ -523,8 +561,9 @@ impl SidebarView {
                                 .flex()
                                 .items_center()
                                 .gap(px(1.0))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .child(actions)
-                                .child(self.render_add_project_icon_btn(&t, suppress_tips, cx));
+                                .child(self.render_add_project_icon_btn(&t, hover_btn_col, suppress_tips, cx));
                             row = row.child(trailing);
                         }
                         let row = row
@@ -568,6 +607,7 @@ impl SidebarView {
                                 .flex()
                                 .items_center()
                                 .gap(sp(6.0))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .child(codicon(ic, ICON_TOOLBAR_PX, hsla_color(t.text_muted)))
                                 .child(div().min_w_0().flex_1().child(edit.input.clone()))
                                 .into_any_element(),
@@ -591,12 +631,30 @@ impl SidebarView {
                     let is_sel = self.explorer.selected_key.as_ref()
                         == Some(&(ws_id.clone(), rel_path.clone()))
                         || is_active_doc;
-                    let (ic_path, ic_col) = if is_dir {
+                    let sel_colors = SidebarSelectedColors::resolve(is_sel, focused, is_dark);
+                    let on_deep_sel = sel_colors.is_some_and(|c| c.on_deep_selection);
+
+                    let (ic_path, base_ic_col) = if is_dir {
                         (if expanded { icon::FOLDER_OPENED } else { icon::FOLDER }, t.text_muted)
                     } else {
                         file_icon_spec(&name, is_dark)
                     };
-                    let title_col = git_status.map(|st| git_decoration_color(st, is_dark, &t));
+                    // Never render dark-blue/gray icons on `#04395E` Dark or `#0060C0` Light selected rows!
+                    let ic_col = if let Some(sel) = sel_colors
+                        && sel.on_deep_selection
+                    {
+                        sel.icon_fg
+                    } else {
+                        base_ic_col
+                    };
+
+                    let title_col = if let Some(sel) = sel_colors
+                        && sel.on_deep_selection
+                    {
+                        Some(sel.primary_fg)
+                    } else {
+                        git_status.map(|st| git_decoration_color(st, is_dark, &t))
+                    };
                     let twistie = if is_dir {
                         if expanded { TreeRowTwistie::Expanded } else { TreeRowTwistie::Collapsed }
                     } else {
@@ -614,6 +672,7 @@ impl SidebarView {
                         .selected(is_sel, focused)
                         .on_mouse_down(cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                             window.focus(&this.focus_handle);
+                            this.ctx.set_focused_target(FocusTarget::LeftSidebar);
                             this.ctx.select_workspace(&w_c);
                             this.explorer.selected_key = Some((w_c.clone(), rel_c.clone()));
                             if is_dir {
@@ -640,13 +699,24 @@ impl SidebarView {
                     if let Some(st) = git_status
                         && let Some(badge) = git_badge_letter(st)
                     {
-                        let bcol = git_decoration_color(st, is_dark, &t);
-                        props = props.trailing_meta(div().text_size(sp(11.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgba_color(bcol)).child(badge).into_any_element());
+                        let bcol = if on_deep_sel {
+                            ColorRgba::from_rgb(0xFFFFFF)
+                        } else {
+                            git_decoration_color(st, is_dark, &t)
+                        };
+                        props = props.trailing_meta(
+                            div()
+                                .text_size(sp(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgba_color(bcol))
+                                .child(badge)
+                                .into_any_element(),
+                        );
                     }
 
                     let mut row = render_tree_row(props, &t);
                     for d in 0..depth {
-                        let guide_x = 8.0 + (d as f32) * 8.0 + 7.5;
+                        let guide_x = 16.0 + (d as f32) * 8.0;
                         row = row.child(
                             div()
                                 .absolute()

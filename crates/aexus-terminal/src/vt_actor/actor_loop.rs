@@ -1,12 +1,13 @@
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, Mutex, RwLock, mpsc};
+use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use alacritty_terminal::Term;
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point as TermPoint};
-use alacritty_terminal::term::Config as TermConfig;
+use alacritty_terminal::term::{Config as TermConfig, TermMode};
 use alacritty_terminal::vte::ansi::Processor as AnsiProcessor;
 
 use super::VtNotifyCallback;
@@ -48,12 +49,189 @@ pub(super) enum VtCommand {
     },
     SearchText {
         query: String,
-        reply: mpsc::SyncSender<Vec<TerminalSearchMatch>>,
+        reply: mpsc::SyncSender<(Vec<TerminalSearchMatch>, u64)>,
     },
     SyncSnapshot {
         reply: mpsc::SyncSender<Arc<TerminalRenderSnapshot>>,
     },
     Shutdown,
+}
+
+pub(super) enum TryPopError {
+    Empty,
+    Closed,
+}
+
+pub(super) enum PopTimeoutError {
+    Timeout,
+    Closed,
+}
+
+struct VtQueueInner {
+    queue: VecDeque<VtCommand>,
+    byte_chunks: usize,
+    urgent_pending: usize,
+    closed: bool,
+}
+
+/// Ordered VT command queue that enforces bounded backpressure strictly on `Bytes` producers
+/// while allowing UI control/query commands (`Resize`, `Scroll*`, `SearchText`, `SyncSnapshot`,
+/// `Shutdown`) to enqueue in `< 1µs` without head-of-line starvation under stdout floods.
+pub(super) struct VtSharedQueue {
+    inner: Mutex<VtQueueInner>,
+    data_cv: Condvar,
+    space_cv: Condvar,
+    capacity: usize,
+}
+
+impl VtSharedQueue {
+    pub(super) fn new(capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        Self {
+            inner: Mutex::new(VtQueueInner {
+                queue: VecDeque::with_capacity(cap.min(512)),
+                byte_chunks: 0,
+                urgent_pending: 0,
+                closed: false,
+            }),
+            data_cv: Condvar::new(),
+            space_cv: Condvar::new(),
+            capacity: cap,
+        }
+    }
+
+    pub(super) fn push_bytes(&self, bytes: Vec<u8>) -> bool {
+        let mut guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        while !guard.closed && (guard.byte_chunks >= self.capacity || guard.urgent_pending > 0) {
+            guard = match self.space_cv.wait(guard) {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+        }
+        if guard.closed {
+            return false;
+        }
+        guard.byte_chunks += 1;
+        guard.queue.push_back(VtCommand::Bytes(bytes));
+        self.data_cv.notify_one();
+        true
+    }
+
+    pub(super) fn push_urgent(&self, cmd: VtCommand) -> bool {
+        let mut guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if guard.closed {
+            return false;
+        }
+        guard.urgent_pending += 1;
+        guard.queue.push_back(cmd);
+        self.data_cv.notify_one();
+        true
+    }
+
+    pub(super) fn close(&self) {
+        let mut guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if !guard.closed {
+            guard.closed = true;
+            guard.queue.push_back(VtCommand::Shutdown);
+        }
+        self.data_cv.notify_all();
+        self.space_cv.notify_all();
+    }
+
+    pub(super) fn has_urgent_pending(&self) -> bool {
+        let guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.urgent_pending > 0
+    }
+
+    pub(super) fn pop_blocking(&self) -> Option<VtCommand> {
+        let mut guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        while guard.queue.is_empty() && !guard.closed {
+            guard = match self.data_cv.wait(guard) {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+        }
+        let cmd = guard.queue.pop_front()?;
+        self.account_pop(&mut guard, &cmd);
+        Some(cmd)
+    }
+
+    pub(super) fn try_pop(&self) -> Result<VtCommand, TryPopError> {
+        let mut guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(cmd) = guard.queue.pop_front() {
+            self.account_pop(&mut guard, &cmd);
+            Ok(cmd)
+        } else if guard.closed {
+            Err(TryPopError::Closed)
+        } else {
+            Err(TryPopError::Empty)
+        }
+    }
+
+    pub(super) fn pop_timeout(&self, timeout: Duration) -> Result<VtCommand, PopTimeoutError> {
+        let deadline = Instant::now() + timeout;
+        let mut guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        loop {
+            if let Some(cmd) = guard.queue.pop_front() {
+                self.account_pop(&mut guard, &cmd);
+                return Ok(cmd);
+            }
+            if guard.closed {
+                return Err(PopTimeoutError::Closed);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(PopTimeoutError::Timeout);
+            }
+            let (next_guard, wait_res) = match self.data_cv.wait_timeout(guard, deadline - now) {
+                Ok(pair) => pair,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard = next_guard;
+            if wait_res.timed_out() && guard.queue.is_empty() {
+                return Err(PopTimeoutError::Timeout);
+            }
+        }
+    }
+
+    fn account_pop(&self, guard: &mut VtQueueInner, cmd: &VtCommand) {
+        match cmd {
+            VtCommand::Bytes(_) => {
+                guard.byte_chunks = guard.byte_chunks.saturating_sub(1);
+                if guard.urgent_pending == 0 {
+                    self.space_cv.notify_one();
+                }
+            }
+            VtCommand::Shutdown => {}
+            _ => {
+                guard.urgent_pending = guard.urgent_pending.saturating_sub(1);
+                if guard.urgent_pending == 0 && guard.byte_chunks < self.capacity {
+                    self.space_cv.notify_all();
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -116,10 +294,16 @@ impl Dimensions for TermDims {
     }
 }
 
-fn clear_preserving_prompt_line<T: EventListener>(
-    term: &mut Term<T>,
-    processor: &mut AnsiProcessor,
-) {
+fn clear_preserving_prompt_line<T: EventListener>(term: &mut Term<T>) {
+    // Use an isolated ANSI processor so an in-flight UTF-8 multi-byte character or unterminated
+    // OSC sequence on the live PTY byte stream never swallows the clear sequence.
+    let mut clear_proc: AnsiProcessor = AnsiProcessor::new();
+
+    if term.mode().contains(TermMode::ALT_SCREEN) {
+        clear_proc.advance(term, b"\x1b[3J");
+        return;
+    }
+
     let cols = term.grid().columns();
     let cur_point = term.grid().cursor.point;
     let saved_cells: Vec<_> = if cur_point.line.0 >= 0
@@ -133,7 +317,7 @@ fn clear_preserving_prompt_line<T: EventListener>(
     let saved_col = cur_point.column.0.min(cols.saturating_sub(1));
 
     // Erase visible display (2J), erase scrollback history (3J), home cursor (H).
-    processor.advance(term, b"\x1b[2J\x1b[3J\x1b[H");
+    clear_proc.advance(term, b"\x1b[2J\x1b[3J\x1b[H");
     term.scroll_display(Scroll::Bottom);
 
     if !saved_cells.is_empty() && term.grid().screen_lines() > 0 {
@@ -157,7 +341,7 @@ struct BatchState {
     bytes_processed: usize,
     pending_extracts: Vec<(i32, usize, i32, usize, mpsc::SyncSender<String>)>,
     pending_reads: Vec<(usize, mpsc::SyncSender<Vec<String>>)>,
-    pending_searches: Vec<(String, mpsc::SyncSender<Vec<TerminalSearchMatch>>)>,
+    pending_searches: Vec<(String, mpsc::SyncSender<(Vec<TerminalSearchMatch>, u64)>)>,
     pending_syncs: Vec<mpsc::SyncSender<Arc<TerminalRenderSnapshot>>>,
 }
 
@@ -204,7 +388,7 @@ impl BatchState {
                 self.urgent_flush = true;
             }
             VtCommand::Clear => {
-                clear_preserving_prompt_line(term, processor);
+                clear_preserving_prompt_line(term);
                 self.dirty = true;
                 self.urgent_flush = true;
             }
@@ -241,7 +425,7 @@ impl BatchState {
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_vt_actor_loop(
-    rx: mpsc::Receiver<VtCommand>,
+    queue: Arc<VtSharedQueue>,
     recycle_tx: mpsc::SyncSender<Vec<u8>>,
     snapshot_slot: Arc<RwLock<Arc<TerminalRenderSnapshot>>>,
     notifier_slot: Arc<RwLock<Option<VtNotifyCallback>>>,
@@ -269,7 +453,7 @@ pub(super) fn run_vt_actor_loop(
     let mut last_publish_at: Option<Instant> = None;
     let mut consecutive_fast_publishes: u32 = 0;
 
-    while let Ok(first_cmd) = rx.recv() {
+    while let Some(first_cmd) = queue.pop_blocking() {
         if shutdown_requested.load(Ordering::Relaxed) {
             break;
         }
@@ -283,23 +467,21 @@ pub(super) fn run_vt_actor_loop(
             && batch.bytes_processed < MAX_COALESCE_BYTES
             && commands_processed < MAX_COALESCE_COMMANDS
         {
-            match rx.try_recv() {
+            match queue.try_pop() {
                 Ok(cmd) => {
                     batch.handle_cmd(cmd, &mut term, &mut processor, &recycle_tx);
                     commands_processed += 1;
                 }
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => {
+                Err(TryPopError::Empty) => break,
+                Err(TryPopError::Closed) => {
                     batch.should_shutdown = true;
                     break;
                 }
             }
         }
 
-        // Pass 2: 8ms (120Hz) frame-budget batching ONLY under genuine stdout floods.
-        // Small interactive bursts (keystrokes, cursor moves, 2-packet zsh syntax-highlight
-        // escapes) publish with 0ms artificial sleep; continuous floods (>= 4KB chunk or
-        // >= 3 consecutive sub-frame publishes) coalesce smoothly at 120Hz.
+        // Pass 2: 8ms (120Hz) frame-budget batching ONLY under genuine stdout floods
+        // when no urgent UI control/query command is waiting in the queue.
         let arrived_fast = last_publish_at.is_some_and(|prev| prev.elapsed() < frame_budget);
         if !arrived_fast {
             consecutive_fast_publishes = 0;
@@ -309,6 +491,7 @@ pub(super) fn run_vt_actor_loop(
             && !batch.urgent_flush
             && !batch.should_shutdown
             && !shutdown_requested.load(Ordering::Relaxed)
+            && !queue.has_urgent_pending()
             && arrived_fast
             && is_flood
             && let Some(prev_pub) = last_publish_at
@@ -317,16 +500,17 @@ pub(super) fn run_vt_actor_loop(
                 && !batch.urgent_flush
                 && !batch.should_shutdown
                 && !shutdown_requested.load(Ordering::Relaxed)
+                && !queue.has_urgent_pending()
             {
                 let elapsed = prev_pub.elapsed();
                 if elapsed >= frame_budget {
                     break;
                 }
                 let remaining = frame_budget - elapsed;
-                match rx.recv_timeout(remaining) {
+                match queue.pop_timeout(remaining) {
                     Ok(cmd) => batch.handle_cmd(cmd, &mut term, &mut processor, &recycle_tx),
-                    Err(mpsc::RecvTimeoutError::Timeout) => break,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    Err(PopTimeoutError::Timeout) => break,
+                    Err(PopTimeoutError::Closed) => {
                         batch.should_shutdown = true;
                         break;
                     }
@@ -373,7 +557,7 @@ pub(super) fn run_vt_actor_loop(
 
         for (query, reply) in batch.pending_searches {
             let matches = search_term_grid_text(&term, &query);
-            let _ = reply.send(matches);
+            let _ = reply.send((matches, generation));
         }
 
         for reply in batch.pending_syncs {

@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use aexus_design::ColorRgba;
 use aexus_design::geometry::SIDEBAR_HEADER_HEIGHT;
 use gpui::prelude::*;
 use gpui::{
@@ -78,7 +79,7 @@ impl SidebarView {
                     }
                 }),
             )
-            .child(codicon(icon::ADD, ICON_TOOLBAR_PX, hsla_color(t.text_muted)))
+            .child(codicon(icon::ADD, ICON_TOOLBAR_PX, hsla_color(t.text_primary)))
             .child(bounds_canvas(self.ctx.bounds_registry.clone(), "ade-add-project-btn"));
 
         let more_btn = div()
@@ -88,7 +89,7 @@ impl SidebarView {
                 icon::ELLIPSIS,
                 ICON_TOOLBAR_PX,
                 22.0,
-                t.text_muted,
+                t.text_primary,
                 "More Project & Session Actions...",
                 None,
                 &t,
@@ -253,10 +254,20 @@ impl SidebarView {
                     .h(sp(28.0))
                     .px(sp(12.0))
                     .rounded(px(4.0))
-                    .bg(rgba_color(t.button_sec_bg))
+                    .bg(rgba_color(if t.button_sec_bg.a() == 0 {
+                        ColorRgba::from_rgb(0x313131)
+                    } else {
+                        t.button_sec_bg
+                    }))
                     .border_1()
                     .border_color(rgba_color(t.border_subtle))
-                    .hover(|s| s.bg(rgba_color(t.toolbar_hover_bg)))
+                    .hover(move |s| {
+                        s.bg(rgba_color(if t.appearance.is_dark() {
+                            ColorRgba::from_rgb(0x3C3C3C)
+                        } else {
+                            ColorRgba::from_rgb(0xCCCCCC)
+                        }))
+                    })
                     .cursor_pointer()
                     .flex()
                     .items_center()

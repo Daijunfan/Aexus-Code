@@ -4,13 +4,14 @@
 use std::sync::Arc;
 
 use aexus_contract::DiffScope;
-use aexus_design::{Radii, ThemeTokens, TypeScale};
+use aexus_design::{ColorRgba, Radii, ThemeTokens, TypeScale};
 use gpui::prelude::*;
 use gpui::{Context, FontWeight, MouseButton, SharedString, div, point, px, rgb};
 
 use super::MultibufferView;
 use super::virtual_list::{DIFF_TOOLBAR_HEIGHT_PX, DiffViewMode};
 use crate::assets::{chrome_tooltip_live, codicon, icon};
+use crate::components::tree_row::{composite_rgba_over, ensure_wcag_contrast};
 use crate::theme::{
     ICON_BADGE_PX, ICON_ROW_PX, ICON_TOOLBAR_PX, hsla_color, mono_font, rgba_color, sp,
 };
@@ -25,17 +26,25 @@ impl MultibufferView {
         id: &'static str,
         label: &'static str,
         scope: DiffScope,
+        tab_h_px: f32,
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let active = self.scope == scope;
         let file_count = self.diffs.len();
+        let is_dark = theme.appearance.is_dark();
+        let tab_muted = ensure_wcag_contrast(theme.text_muted, theme.sidebar_bg, 4.55);
+        let (badge_bg, badge_fg) = if is_dark {
+            (ColorRgba::from_rgb(0x616161), ColorRgba::from_rgb(0xF8F8F8))
+        } else {
+            (ColorRgba::from_rgb(0xCCCCCC), ColorRgba::from_rgb(0x2B2B2B))
+        };
         div()
             .id(id)
             .flex_shrink_0()
             .whitespace_nowrap()
             .cursor_pointer()
-            .h_full()
+            .h(sp(tab_h_px))
             .px(sp(6.0))
             .flex()
             .items_center()
@@ -47,6 +56,7 @@ impl MultibufferView {
                 theme.sidebar_bg
             }))
             .hover(|s| s.text_color(rgba_color(theme.text_strong)))
+            .active(|s| s.bg(rgba_color(theme.toolbar_active_bg)))
             .text_size(sp(TypeScale::TEXT_XS))
             .font_weight(if active {
                 FontWeight::MEDIUM
@@ -56,7 +66,7 @@ impl MultibufferView {
             .text_color(rgba_color(if active {
                 theme.text_strong
             } else {
-                theme.text_muted
+                tab_muted
             }))
             .on_mouse_down(
                 MouseButton::Left,
@@ -71,13 +81,14 @@ impl MultibufferView {
                 el.child(
                     div()
                         .flex_shrink_0()
-                        .px(sp(4.0))
+                        .px(sp(5.0))
                         .py(px(1.0))
                         .rounded(px(Radii::XS))
-                        .bg(rgba_color(theme.surface_2))
+                        .bg(rgba_color(badge_bg))
                         .font(mono_font())
-                        .text_size(sp(10.0))
-                        .text_color(rgba_color(theme.text_secondary))
+                        .text_size(sp(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgba_color(badge_fg))
                         .child(SharedString::from(file_count.to_string())),
                 )
             })
@@ -96,6 +107,13 @@ impl MultibufferView {
     ) -> impl IntoElement {
         let active = self.view_mode == mode;
         let ctx_tip = Arc::clone(&self.ctx);
+        let sel_bg = composite_rgba_over(theme.selection_bg, theme.sidebar_bg);
+        let active_fg = if theme.appearance.is_dark() {
+            ColorRgba::from_rgb(0xFFFFFF)
+        } else {
+            ensure_wcag_contrast(theme.text_strong, sel_bg, 7.0)
+        };
+        let inactive_fg = ensure_wcag_contrast(theme.text_muted, theme.sidebar_bg, 4.55);
         div()
             .id(id)
             .flex_shrink_0()
@@ -116,6 +134,7 @@ impl MultibufferView {
                 theme.border_subtle
             }))
             .hover(|s| s.bg(rgba_color(theme.list_hover_bg)))
+            .active(|s| s.bg(rgba_color(theme.toolbar_active_bg)))
             .flex()
             .items_center()
             .text_size(sp(11.0))
@@ -124,11 +143,7 @@ impl MultibufferView {
             } else {
                 FontWeight::NORMAL
             })
-            .text_color(rgba_color(if active {
-                theme.text_strong
-            } else {
-                theme.text_muted
-            }))
+            .text_color(rgba_color(if active { active_fg } else { inactive_fg }))
             .when(!suppress_tips, |el| {
                 el.tooltip(chrome_tooltip_live(tip, None, ctx_tip))
             })
@@ -191,6 +206,7 @@ impl MultibufferView {
                 .h(sp(22.0))
                 .rounded(px(Radii::SM))
                 .hover(|s| s.bg(rgba_color(theme.toolbar_hover_bg)))
+                .active(|s| s.bg(rgba_color(theme.toolbar_active_bg)))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -205,15 +221,33 @@ impl MultibufferView {
                 ))
         };
 
+        let tab_h_px = if two_row { 26.0 } else { DIFF_TOOLBAR_HEIGHT_PX };
         let left = div()
-            .flex_shrink_0()
-            .h(sp(if two_row { 28.0 } else { DIFF_TOOLBAR_HEIGHT_PX }))
+            .when_else(
+                two_row,
+                |el| el.min_w_0().min_h(sp(28.0)).flex_wrap(),
+                |el| el.flex_shrink_0().h(sp(DIFF_TOOLBAR_HEIGHT_PX)),
+            )
             .flex()
             .items_center()
             .gap(sp(2.0))
-            .child(self.scope_tab("scope-working", "Working", DiffScope::Working, theme, cx))
-            .child(self.scope_tab("scope-staged", "Staged", DiffScope::Staged, theme, cx))
-            .child(self.scope_tab("scope-all", "All", DiffScope::All, theme, cx))
+            .child(self.scope_tab(
+                "scope-working",
+                "Working",
+                DiffScope::Working,
+                tab_h_px,
+                theme,
+                cx,
+            ))
+            .child(self.scope_tab(
+                "scope-staged",
+                "Staged",
+                DiffScope::Staged,
+                tab_h_px,
+                theme,
+                cx,
+            ))
+            .child(self.scope_tab("scope-all", "All", DiffScope::All, tab_h_px, theme, cx))
             .child(
                 div()
                     .flex_shrink_0()
@@ -250,8 +284,40 @@ impl MultibufferView {
             format!("{notes_count}")
         };
 
+        let tb_accent = ensure_wcag_contrast(theme.accent, theme.sidebar_bg, 4.8);
+        let tb_sec = ensure_wcag_contrast(theme.text_secondary, theme.sidebar_bg, 4.8);
+        let tb_muted = ensure_wcag_contrast(theme.text_muted, theme.sidebar_bg, 4.55);
+        let sel_bg = composite_rgba_over(theme.selection_bg, theme.sidebar_bg);
+        let sel_fg = if theme.appearance.is_dark() {
+            ColorRgba::from_rgb(0xFFFFFF)
+        } else {
+            ensure_wcag_contrast(theme.text_strong, sel_bg, 7.0)
+        };
+        let sec_btn_raw = if theme.button_sec_bg.a() == 0 {
+            if theme.appearance.is_dark() {
+                ColorRgba::from_rgb(0x313131)
+            } else {
+                ColorRgba::from_rgb(0xE5E5E5)
+            }
+        } else {
+            theme.button_sec_bg
+        };
+        let sec_btn_bg = composite_rgba_over(sec_btn_raw, theme.sidebar_bg);
+        let sec_btn_hover_bg = if theme.appearance.is_dark() {
+            ColorRgba::from_rgb(0x3C3C3C)
+        } else {
+            ColorRgba::from_rgb(0xCCCCCC)
+        };
+        let sec_btn_fg = ensure_wcag_contrast(theme.text_primary, sec_btn_bg, 4.8);
+
         let save_btn = {
             let tip_ctx = Arc::clone(&self.ctx);
+            let save_dirty_bg = if theme.appearance.is_dark() {
+                ColorRgba::from_rgb(0x172B42)
+            } else {
+                ColorRgba::from_rgb(0xE6F1FC)
+            };
+            let save_dirty_icon = ensure_wcag_contrast(theme.accent, save_dirty_bg, 4.8);
             let mut el = div()
                 .id("mb-save-all")
                 .flex_shrink_0()
@@ -267,10 +333,9 @@ impl MultibufferView {
                 .px(sp(if show_save_label { 6.0 } else { 4.0 }))
                 .min_w(sp(22.0))
                 .rounded(px(Radii::SM))
-                .when(any_dirty, |el| {
-                    el.bg(rgba_color(theme.border_focus.with_alpha(0.14)))
-                })
+                .when(any_dirty, |el| el.bg(rgba_color(save_dirty_bg)))
                 .hover(|s| s.bg(rgba_color(theme.toolbar_hover_bg)))
+                .active(|s| s.bg(rgba_color(theme.toolbar_active_bg)))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -280,7 +345,7 @@ impl MultibufferView {
                 .text_color(rgba_color(if any_dirty {
                     theme.text_strong
                 } else {
-                    theme.text_secondary
+                    tb_sec
                 }))
                 .on_mouse_down(
                     MouseButton::Left,
@@ -290,7 +355,7 @@ impl MultibufferView {
                     icon::CHECK,
                     ICON_ROW_PX,
                     hsla_color(if any_dirty {
-                        theme.border_focus
+                        save_dirty_icon
                     } else {
                         theme.text_primary
                     }),
@@ -303,6 +368,13 @@ impl MultibufferView {
 
         let basket_btn = {
             let tip_ctx = Arc::clone(&self.ctx);
+            let basket_icon_col = if self.basket_drawer_open {
+                sel_fg
+            } else if notes_count > 0 {
+                tb_accent
+            } else {
+                tb_sec
+            };
             div()
                 .id("mb-toggle-basket-drawer")
                 .flex_shrink_0()
@@ -329,15 +401,16 @@ impl MultibufferView {
                     theme.border_subtle
                 }))
                 .hover(|s| s.bg(rgba_color(theme.toolbar_hover_bg)))
+                .active(|s| s.bg(rgba_color(theme.toolbar_active_bg)))
                 .flex()
                 .items_center()
                 .gap(sp(4.0))
                 .whitespace_nowrap()
                 .text_size(sp(11.0))
                 .text_color(rgba_color(if self.basket_drawer_open {
-                    theme.text_strong
+                    sel_fg
                 } else {
-                    theme.text_secondary
+                    tb_sec
                 }))
                 .on_mouse_down(
                     MouseButton::Left,
@@ -346,11 +419,7 @@ impl MultibufferView {
                 .child(codicon(
                     icon::LIST_TREE,
                     ICON_BADGE_PX,
-                    hsla_color(if notes_count > 0 || self.basket_drawer_open {
-                        theme.border_focus
-                    } else {
-                        theme.text_secondary
-                    }),
+                    hsla_color(basket_icon_col),
                 ))
                 .child(SharedString::from(basket_label))
         };
@@ -381,13 +450,20 @@ impl MultibufferView {
                 .bg(rgba_color(if notes_count > 0 {
                     theme.button_bg
                 } else {
-                    theme.button_sec_bg
+                    sec_btn_bg
                 }))
                 .hover(|s| {
                     s.bg(rgba_color(if notes_count > 0 {
                         theme.button_hover_bg
                     } else {
-                        theme.list_hover_bg
+                        sec_btn_hover_bg
+                    }))
+                })
+                .active(|s| {
+                    s.bg(rgba_color(if notes_count > 0 {
+                        theme.button_hover_bg
+                    } else {
+                        theme.toolbar_active_bg
                     }))
                 })
                 .flex()
@@ -398,7 +474,7 @@ impl MultibufferView {
                 .text_color(if notes_count > 0 {
                     rgb(0xFFFFFF)
                 } else {
-                    rgba_color(theme.text_secondary)
+                    rgba_color(sec_btn_fg)
                 })
                 .on_mouse_down(
                     MouseButton::Left,
@@ -410,14 +486,14 @@ impl MultibufferView {
                     if notes_count > 0 {
                         gpui::Hsla::from(rgb(0xFFFFFF))
                     } else {
-                        hsla_color(theme.text_secondary)
+                        hsla_color(sec_btn_fg)
                     },
                 ))
                 .child("Send to Agent")
         };
 
         let right = div()
-            .flex_shrink_0()
+            .when_else(two_row, |el| el.min_w_0().flex_wrap().justify_end(), |el| el.flex_shrink_0())
             .flex()
             .items_center()
             .gap(sp(4.0))
@@ -452,7 +528,7 @@ impl MultibufferView {
                                 .font(mono_font())
                                 .whitespace_nowrap()
                                 .text_size(sp(11.0))
-                                .text_color(rgba_color(theme.text_muted))
+                                .text_color(rgba_color(tb_muted))
                                 .child(SharedString::from(format!("{cur_disp}/{denom}"))),
                         )
                         .child(icon_btn(
@@ -493,6 +569,7 @@ impl MultibufferView {
                 .id("multibuffer-toolbar")
                 .flex_shrink_0()
                 .w_full()
+                .overflow_hidden()
                 .px(sp(8.0))
                 .py(sp(2.0))
                 .bg(rgba_color(theme.sidebar_bg))
@@ -501,12 +578,14 @@ impl MultibufferView {
                 .flex()
                 .flex_col()
                 .gap(sp(2.0))
-                .child(div().w_full().flex().items_center().child(left))
+                .child(div().w_full().min_w_0().flex().flex_wrap().items_center().child(left))
                 .child(
                     div()
                         .w_full()
-                        .h(sp(28.0))
+                        .min_w_0()
+                        .min_h(sp(28.0))
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .justify_end()
                         .child(right),

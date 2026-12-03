@@ -255,7 +255,9 @@ impl SessionManager {
             {
                 continue;
             }
-            if summary.state == SessionState::Running {
+            summary.pty_terminal_id = None;
+            summary.pid = None;
+            if matches!(summary.state, SessionState::Running | SessionState::Detached) {
                 summary.state = SessionState::Idle;
             }
             if summary.original_title.is_none() {
@@ -269,6 +271,29 @@ impl SessionManager {
                 summary.external_session_id.as_deref(),
             ) {
                 apply_override_to_summary(&mut summary, &ov);
+            } else if summary.custom_title.is_some()
+                || summary.pinned
+                || summary.hidden
+                || summary.workspace_id.is_some()
+            {
+                if let Ok(mut ov_map) = session_overrides.write() {
+                    ov_map
+                        .entry(summary.id.clone())
+                        .or_insert_with(|| SessionOverrideRecord {
+                            session_id: summary.id.clone(),
+                            engine: summary.engine,
+                            host: summary.host.clone(),
+                            external_session_id: summary.external_session_id.clone(),
+                            custom_title: summary.custom_title.clone(),
+                            pinned: summary.pinned,
+                            hidden: summary.hidden,
+                            hidden_at_ms: summary.hidden_at_ms,
+                            workspace_id: summary.workspace_id.clone(),
+                            group_id: None,
+                            sort_order: None,
+                            updated_at_ms: summary.updated_at_ms,
+                        });
+                }
             }
 
             let win = if summary.context_window_tokens > 0 {

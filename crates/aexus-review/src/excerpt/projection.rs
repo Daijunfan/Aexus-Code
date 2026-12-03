@@ -210,14 +210,18 @@ impl MultibufferProjection {
             })?;
 
         let new_total_lines = store.document_line_count(&document_id);
-        if normalized_newlines == 0 && new_total_lines == old_total_lines {
+        let line_delta = match (old_total_lines, new_total_lines) {
+            (Some(old_n), Some(new_n)) => new_n as isize - old_n as isize,
+            _ => normalized_newlines,
+        };
+        if line_delta == 0 && normalized_newlines == 0 && new_total_lines == old_total_lines {
             self.refresh_single_line_in_place(store, &document_id, row_index, old_full_end);
         } else {
             self.adjust_excerpts_after_line_delta(
                 &document_id,
                 excerpt_id,
                 doc_line,
-                normalized_newlines,
+                line_delta,
             );
             if let Some(total) = new_total_lines {
                 self.normalize_doc_excerpts(&document_id, total);
@@ -281,14 +285,18 @@ impl MultibufferProjection {
             })?;
 
         let new_total_lines = store.document_line_count(&document_id);
-        if normalized_newlines == 0 && new_total_lines == old_total_lines {
+        let line_delta = match (old_total_lines, new_total_lines) {
+            (Some(old_n), Some(new_n)) => new_n as isize - old_n as isize,
+            _ => normalized_newlines,
+        };
+        if line_delta == 0 && normalized_newlines == 0 && new_total_lines == old_total_lines {
             self.refresh_single_line_in_place(store, &document_id, row_index, old_full_end);
         } else {
             self.adjust_excerpts_after_line_delta(
                 &document_id,
                 excerpt_id,
                 doc_line,
-                normalized_newlines,
+                line_delta,
             );
             if let Some(total) = new_total_lines {
                 self.normalize_doc_excerpts(&document_id, total);

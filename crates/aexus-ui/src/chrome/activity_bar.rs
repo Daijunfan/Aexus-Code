@@ -10,7 +10,7 @@
 
 use std::sync::Arc;
 
-use aexus_contract::{CenterViewKind, PanelId, ThemeKind, WorkbenchMode};
+use aexus_contract::{ActiveSessionActivity, CenterViewKind, PanelId, ThemeKind, WorkbenchMode};
 use aexus_design::geometry::{ACTIVITY_BAR_WIDTH, STATUS_BAR_HEIGHT, TITLEBAR_HEIGHT};
 use aexus_design::{ColorRgba, CommandId, ThemeTokens, shortcut_badge};
 use gpui::prelude::*;
@@ -27,7 +27,7 @@ use crate::assets::{chrome_tooltip_live, codicon, icon};
 use crate::chrome::{bounds_probe, effective_zoom};
 use crate::components::{ContextMenuNav, ContextMenuSpec, render_context_menu};
 use crate::event_bridge::spawn_ui_event_listener;
-use crate::state::{LeftAdeView, LeftIdeView, UiRefreshEvent, WorkbenchContext};
+use crate::state::{LeftAdeView, LeftIdeView, OverlaySlot, UiRefreshEvent, WorkbenchContext};
 use crate::theme::{ICON_ACTIVITY_BAR_PX, ThemePalette, rgba_color, sp, ui_font};
 
 /// Native `48px` vertical left Activity Bar shared across IDE and ADE modes.
@@ -37,6 +37,12 @@ pub struct ActivityBarView {
     settings_menu_anchor: Option<(f32, f32)>,
     settings_menu_nav: ContextMenuNav,
     suppress_tooltips: bool,
+}
+
+impl Drop for ActivityBarView {
+    fn drop(&mut self) {
+        self.ctx.occlusion.set_slot(OverlaySlot::SettingsMenu, false);
+    }
 }
 
 impl Focusable for ActivityBarView {
@@ -63,17 +69,22 @@ impl ActivityBarView {
                         | UiRefreshEvent::ReviewChanged
                         | UiRefreshEvent::WorkspaceChanged
                         | UiRefreshEvent::HostsChanged
+                        | UiRefreshEvent::ActiveSessionsChanged
+                        | UiRefreshEvent::SessionChanged
+                        | UiRefreshEvent::AgentPtyChanged(_)
+                        | UiRefreshEvent::SessionLifecycleChanged { .. }
                         | UiRefreshEvent::ZoomChanged(_)
                 )
             },
             |_view, _batch, cx| cx.notify(),
         );
 
+        let occlusion = Arc::clone(&ctx.occlusion);
         Self {
             ctx,
             focus_handle: cx.focus_handle(),
             settings_menu_anchor: None,
-            settings_menu_nav: ContextMenuNav::new(cx),
+            settings_menu_nav: ContextMenuNav::new(cx).with_occlusion(occlusion),
             suppress_tooltips: false,
         }
     }
@@ -93,6 +104,19 @@ impl ActivityBarView {
         self.settings_menu_anchor.is_some()
     }
 
+    fn set_settings_menu_anchor(&mut self, anchor: Option<(f32, f32)>) {
+        let was_open = self.settings_menu_anchor.is_some();
+        self.settings_menu_anchor = anchor;
+        let is_open = self.settings_menu_anchor.is_some();
+        self.ctx.occlusion.set_slot(OverlaySlot::SettingsMenu, is_open);
+        if !is_open {
+            self.settings_menu_nav.mark_closed();
+        }
+        if was_open != is_open {
+            self.ctx.notify_ui(UiRefreshEvent::ActivityBarChanged);
+        }
+    }
+
     fn scm_change_count(&self) -> usize {
         if let Ok(mb) = self.ctx.multibuffer.read()
             && let Some(session) = mb.as_ref()
@@ -107,9 +131,16 @@ impl ActivityBarView {
             .unwrap_or(0)
     }
 
+    fn ade_active_sessions_badge(&self) -> usize {
+        let sessions = self.ctx.list_active_sessions();
+        sessions
+            .iter()
+            .filter(|snap| snap.activity != ActiveSessionActivity::Exited)
+            .count()
+    }
+
     fn toggle_or_select_ide_view(&mut self, target: LeftIdeView, cx: &mut Context<Self>) {
-        self.settings_menu_anchor = None;
-        self.settings_menu_nav.mark_closed();
+        self.set_settings_menu_anchor(None);
         let layout = self.ctx.layout_state();
         let left_open = layout.active_memory().left_open;
         let current = self.ctx.ide_left_view();
@@ -130,8 +161,7 @@ impl ActivityBarView {
     }
 
     fn toggle_or_select_ade_projects(&mut self, cx: &mut Context<Self>) {
-        self.settings_menu_anchor = None;
-        self.settings_menu_nav.mark_closed();
+        self.set_settings_menu_anchor(None);
         let layout = self.ctx.layout_state();
         let left_open = layout.active_memory().left_open;
         let current = self.ctx.ade_left_view();
@@ -156,6 +186,7 @@ impl ActivityBarView {
         shortcut: Option<String>,
         is_active: bool,
         badge_count: usize,
+        badge_bg_override: Option<ColorRgba>,
         palette: ThemePalette,
         window_active: bool,
         button_height: f32,
@@ -173,8 +204,15 @@ impl ActivityBarView {
             inactive_fg
         };
         let active_border = palette.activity_bar_active_border();
-        let badge_bg = palette.button_bg();
-        let white = rgba_color(ColorRgba::from_rgb(0xFFFFFF));
+        let badge_bg = badge_bg_override
+            .map(rgba_color)
+            .unwrap_or_else(|| palette.activity_bar_badge_bg());
+        let white = palette.activity_bar_badge_fg();
+        let snapped_btn_h = button_height.round();
+        let snapped_icon_px = (ICON_ACTIVITY_BAR_PX * zoom)
+            .min(snapped_btn_h * 0.65)
+            .round()
+            .max(16.0);
 
         let suppress_tooltips = self.suppress_tooltips
             || self.settings_menu_anchor.is_some()
@@ -185,14 +223,14 @@ impl ActivityBarView {
             .debug_selector(move || selector.to_owned())
             .relative()
             .w_full()
-            .h(px(button_height))
+            .h(px(snapped_btn_h))
             .flex_shrink_0()
             .cursor_pointer()
             .flex()
             .items_center()
             .justify_center()
             .text_color(icon_fg)
-            .hover(move |s| s.bg(rgba_color(palette.tokens.toolbar_hover_bg)))
+            .hover(move |s| s.bg(rgba_color(palette.tokens.toolbar_hover_bg)).text_color(active_fg))
             .active(move |s| s.bg(rgba_color(palette.tokens.toolbar_active_bg)))
             .when(!suppress_tooltips, |el| {
                 el.tooltip(chrome_tooltip_live(
@@ -209,8 +247,7 @@ impl ActivityBarView {
                 }),
             )
             .child(bounds_probe(selector, &self.ctx.bounds_registry))
-            .child(codicon(icon_path, ICON_ACTIVITY_BAR_PX, icon_fg)
-                .size(px((ICON_ACTIVITY_BAR_PX * zoom).min(button_height * 0.65))));
+            .child(codicon(icon_path, ICON_ACTIVITY_BAR_PX, icon_fg).size(px(snapped_icon_px)));
 
         if is_active {
             btn = btn.child(
@@ -234,17 +271,19 @@ impl ActivityBarView {
             btn = btn.child(
                 div()
                     .absolute()
-                    .bottom(sp(7.0))
-                    .right(sp(6.0))
-                    .min_w(sp(16.0))
-                    .h(sp(16.0))
+                    .bottom(sp(6.0))
+                    .right(sp(5.0))
+                    .min_w(sp(17.0))
+                    .h(sp(17.0))
                     .px(sp(4.0))
                     .rounded_full()
                     .bg(badge_bg)
+                    .border_1()
+                    .border_color(palette.activity_bar_bg())
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(sp(10.0))
+                    .text_size(sp(11.0))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(white)
                     .child(SharedString::from(badge_text)),
@@ -274,8 +313,7 @@ impl ActivityBarView {
 
         let dismiss = move |_ev: &MouseDownEvent, _window: &mut Window, cx: &mut gpui::App| {
             entity_dismiss.update(cx, |this, cx| {
-                this.settings_menu_anchor = None;
-                this.settings_menu_nav.mark_closed();
+                this.set_settings_menu_anchor(None);
                 cx.notify();
             });
         };
@@ -296,8 +334,7 @@ impl ActivityBarView {
                 Some(if is_mac { "⇧⌘A" } else { "Ctrl+Shift+A" }),
                 move |_ev, window, cx| {
                     entity_add.update(cx, |this, cx| {
-                        this.settings_menu_anchor = None;
-                        this.settings_menu_nav.mark_closed();
+                        this.set_settings_menu_anchor(None);
                         cx.notify();
                     });
                     window.dispatch_action(Box::new(AddProject), cx);
@@ -310,8 +347,7 @@ impl ActivityBarView {
                 None::<&str>,
                 move |_ev, window, cx| {
                     entity_add_remote.update(cx, |this, cx| {
-                        this.settings_menu_anchor = None;
-                        this.settings_menu_nav.mark_closed();
+                        this.set_settings_menu_anchor(None);
                         cx.notify();
                     });
                     window.dispatch_action(Box::new(AddRemoteProject), cx);
@@ -325,8 +361,7 @@ impl ActivityBarView {
                 Some(shortcut_badge(CommandId::ToggleTheme)),
                 move |_ev, window, cx| {
                     entity_theme.update(cx, |this, cx| {
-                        this.settings_menu_anchor = None;
-                        this.settings_menu_nav.mark_closed();
+                        this.set_settings_menu_anchor(None);
                         cx.notify();
                     });
                     window.dispatch_action(Box::new(ToggleTheme), cx);
@@ -339,8 +374,7 @@ impl ActivityBarView {
                 Some(shortcut_badge(CommandId::ZoomReset)),
                 move |_ev, window, cx| {
                     entity_zoom.update(cx, |this, cx| {
-                        this.settings_menu_anchor = None;
-                        this.settings_menu_nav.mark_closed();
+                        this.set_settings_menu_anchor(None);
                         cx.notify();
                     });
                     window.dispatch_action(Box::new(ZoomReset), cx);
@@ -353,8 +387,7 @@ impl ActivityBarView {
                 None::<&str>,
                 move |_ev, window, cx| {
                     entity_restore.update(cx, |this, cx| {
-                        this.settings_menu_anchor = None;
-                        this.settings_menu_nav.mark_closed();
+                        this.set_settings_menu_anchor(None);
                         cx.notify();
                     });
                     window.dispatch_action(Box::new(RestoreHiddenSessions), cx);
@@ -368,8 +401,7 @@ impl ActivityBarView {
                 Some(shortcut_badge(CommandId::CommandPalette)),
                 move |_ev, window, cx| {
                     entity_cmd.update(cx, |this, cx| {
-                        this.settings_menu_anchor = None;
-                        this.settings_menu_nav.mark_closed();
+                        this.set_settings_menu_anchor(None);
                         cx.notify();
                     });
                     window.dispatch_action(Box::new(OpenCommandPalette), cx);
@@ -381,8 +413,7 @@ impl ActivityBarView {
                 None::<&str>,
                 move |_ev, _window, cx| {
                     entity_hide_bar.update(cx, |this, cx| {
-                        this.settings_menu_anchor = None;
-                        this.settings_menu_nav.mark_closed();
+                        this.set_settings_menu_anchor(None);
                         this.ctx.toggle_activity_bar();
                         cx.notify();
                     });
@@ -396,8 +427,7 @@ impl ActivityBarView {
 impl Render for ActivityBarView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.ctx.activity_bar_visible() {
-            self.settings_menu_anchor = None;
-            self.settings_menu_nav.mark_closed();
+            self.set_settings_menu_anchor(None);
             for sel in [
                 "activity-bar-root",
                 "activity-bar-explorer",
@@ -405,6 +435,7 @@ impl Render for ActivityBarView {
                 "activity-bar-scm",
                 "activity-bar-projects",
                 "activity-bar-cloud",
+                "activity-bar-theme",
                 "activity-bar-settings",
             ] {
                 self.ctx.bounds_registry.remove_bounds(sel);
@@ -434,11 +465,14 @@ impl Render for ActivityBarView {
             (TITLEBAR_HEIGHT * zoom).clamp(32.0, 48.0)
         };
         let win_height = f32::from(window.bounds().size.height);
-        let count = if mode == WorkbenchMode::Ide { 5.0 } else { 3.0 };
+        let is_dark = layout.theme == ThemeKind::Dark;
+        let count = if mode == WorkbenchMode::Ide { 6.0 } else { 4.0 };
         let button_height = if win_height > 1.0 {
-            (ACTIVITY_BAR_WIDTH * zoom).min(((win_height - titlebar_height - STATUS_BAR_HEIGHT * zoom - 4.0 * zoom) / count).max(20.0))
+            (ACTIVITY_BAR_WIDTH * zoom)
+                .min(((win_height - titlebar_height - STATUS_BAR_HEIGHT * zoom - 4.0 * zoom) / count).max(20.0))
+                .round()
         } else {
-            ACTIVITY_BAR_WIDTH * zoom
+            (ACTIVITY_BAR_WIDTH * zoom).round()
         };
 
         let mut top_cluster = div().w_full().flex().flex_col().items_center();
@@ -454,6 +488,7 @@ impl Render for ActivityBarView {
                         Some(if is_mac { "⇧⌘E" } else { "Ctrl+Shift+E" }.to_owned()),
                         left_open && ide_view == LeftIdeView::Explorer,
                         0,
+                        None,
                         palette,
                         window_active,
                         button_height,
@@ -470,6 +505,7 @@ impl Render for ActivityBarView {
                         Some(if is_mac { "⇧⌘F" } else { "Ctrl+Shift+F" }.to_owned()),
                         left_open && ide_view == LeftIdeView::Search,
                         0,
+                        None,
                         palette,
                         window_active,
                         button_height,
@@ -486,6 +522,7 @@ impl Render for ActivityBarView {
                         Some(if is_mac { "⌃⇧G" } else { "Ctrl+Shift+G" }.to_owned()),
                         left_open && ide_view == LeftIdeView::SourceControl,
                         scm_count,
+                        None,
                         palette,
                         window_active,
                         button_height,
@@ -502,13 +539,13 @@ impl Render for ActivityBarView {
                         Some(shortcut_badge(CommandId::OpenCloudHosts)),
                         is_cloud_active,
                         0,
+                        None,
                         palette,
                         window_active,
                         button_height,
                         zoom,
                         |this, _ev, window, cx| {
-                            this.settings_menu_anchor = None;
-                            this.settings_menu_nav.mark_closed();
+                            this.set_settings_menu_anchor(None);
                             window.dispatch_action(Box::new(OpenCloudHosts), cx);
                             cx.notify();
                         },
@@ -519,6 +556,7 @@ impl Render for ActivityBarView {
                 self.ctx.bounds_registry.remove_bounds("activity-bar-explorer");
                 self.ctx.bounds_registry.remove_bounds("activity-bar-search");
                 self.ctx.bounds_registry.remove_bounds("activity-bar-scm");
+                let ade_live_count = self.ade_active_sessions_badge();
                 top_cluster = top_cluster
                     .child(self.render_activity_button(
                         "activity-bar-projects",
@@ -526,7 +564,8 @@ impl Render for ActivityBarView {
                         "Projects",
                         Some(shortcut_badge(CommandId::ToggleLeftSidebar)),
                         left_open && ade_view == LeftAdeView::Projects,
-                        0,
+                        ade_live_count,
+                        None,
                         palette,
                         window_active,
                         button_height,
@@ -543,13 +582,13 @@ impl Render for ActivityBarView {
                         Some(shortcut_badge(CommandId::OpenCloudHosts)),
                         is_cloud_active,
                         0,
+                        None,
                         palette,
                         window_active,
                         button_height,
                         zoom,
                         |this, _ev, window, cx| {
-                            this.settings_menu_anchor = None;
-                            this.settings_menu_nav.mark_closed();
+                            this.set_settings_menu_anchor(None);
                             window.dispatch_action(Box::new(OpenCloudHosts), cx);
                             cx.notify();
                         },
@@ -565,24 +604,47 @@ impl Render for ActivityBarView {
             .flex_col()
             .items_center()
             .child(self.render_activity_button(
+                "activity-bar-theme",
+                if is_dark { icon::SUN } else { icon::MOON },
+                if is_dark {
+                    "Switch to Light Modern"
+                } else {
+                    "Switch to Dark Modern"
+                },
+                Some(shortcut_badge(CommandId::ToggleTheme)),
+                false,
+                0,
+                None,
+                palette,
+                window_active,
+                button_height,
+                zoom,
+                move |this, _ev, window, cx| {
+                    this.set_settings_menu_anchor(None);
+                    window.dispatch_action(Box::new(ToggleTheme), cx);
+                    cx.notify();
+                },
+                cx,
+            ))
+            .child(self.render_activity_button(
                 "activity-bar-settings",
                 icon::SETTINGS_GEAR,
                 "Manage",
                 None,
                 self.settings_menu_anchor.is_some(),
                 0,
+                None,
                 palette,
                 window_active,
                 button_height,
                 zoom,
                 move |this, ev, _window, cx| {
                     if this.settings_menu_anchor.is_some() {
-                        this.settings_menu_anchor = None;
-                        this.settings_menu_nav.mark_closed();
+                        this.set_settings_menu_anchor(None);
                     } else {
                         let x = (ACTIVITY_BAR_WIDTH * zoom + 2.0).max(f32::from(ev.position.x));
                         let y = (f32::from(ev.position.y) - 180.0).max(40.0);
-                        this.settings_menu_anchor = Some((x, y));
+                        this.set_settings_menu_anchor(Some((x, y)));
                     }
                     cx.notify();
                 },

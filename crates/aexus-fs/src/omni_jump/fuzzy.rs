@@ -14,6 +14,19 @@ pub(crate) struct PreparedNeedle<'a> {
     pub(crate) lower_chars: Vec<char>,
 }
 
+#[inline]
+fn fold_unicode_char_1to1(c: char) -> char {
+    if c.is_ascii() {
+        c.to_ascii_lowercase()
+    } else {
+        let mut lower = c.to_lowercase();
+        match (lower.next(), lower.next()) {
+            (Some(lc), None) => lc,
+            _ => c,
+        }
+    }
+}
+
 impl<'a> PreparedNeedle<'a> {
     pub(crate) fn new(query: &'a str) -> Self {
         if query.is_ascii() {
@@ -28,11 +41,7 @@ impl<'a> PreparedNeedle<'a> {
             }
         } else {
             let chars: Vec<char> = query.chars().collect();
-            let mut lower_chars: Vec<char> =
-                chars.iter().flat_map(|c| c.to_lowercase()).collect();
-            if lower_chars.len() != chars.len() {
-                lower_chars = chars.iter().map(|c| c.to_ascii_lowercase()).collect();
-            }
+            let lower_chars: Vec<char> = chars.iter().copied().map(fold_unicode_char_1to1).collect();
             Self {
                 is_ascii: false,
                 raw_bytes: query.as_bytes(),
@@ -212,13 +221,7 @@ pub(crate) fn fuzzy_score_prepared(
     scratch.c_lower.clear();
     scratch
         .c_lower
-        .extend(scratch.c_chars.iter().flat_map(|c| c.to_lowercase()));
-    if scratch.c_lower.len() != scratch.c_chars.len() {
-        scratch.c_lower.clear();
-        scratch
-            .c_lower
-            .extend(scratch.c_chars.iter().map(|c| c.to_ascii_lowercase()));
-    }
+        .extend(scratch.c_chars.iter().copied().map(fold_unicode_char_1to1));
 
     let mut qi = 0;
     for &ch in &scratch.c_lower {
@@ -282,8 +285,8 @@ pub fn fuzzy_highlight_byte_ranges(query: &str, candidate: &str) -> Vec<Range<us
             }
         }
     } else {
-        let q_lower: Vec<char> = query.chars().map(|c| c.to_ascii_lowercase()).collect();
-        let c_lower: Vec<char> = c_chars.iter().map(|c| c.to_ascii_lowercase()).collect();
+        let q_lower: Vec<char> = query.chars().map(fold_unicode_char_1to1).collect();
+        let c_lower: Vec<char> = c_chars.iter().copied().map(fold_unicode_char_1to1).collect();
         for start_q in 1..q_lower.len() {
             let sub_q = &q_lower[start_q..];
             if let Some(positions) =
@@ -336,8 +339,8 @@ fn single_needle_char_positions(query: &str, c_chars: &[char]) -> Option<Vec<usi
     if q_chars.is_empty() || q_chars.len() > c_chars.len() {
         return None;
     }
-    let q_lower: Vec<char> = q_chars.iter().map(|c| c.to_ascii_lowercase()).collect();
-    let c_lower: Vec<char> = c_chars.iter().map(|c| c.to_ascii_lowercase()).collect();
+    let q_lower: Vec<char> = q_chars.iter().copied().map(fold_unicode_char_1to1).collect();
+    let c_lower: Vec<char> = c_chars.iter().copied().map(fold_unicode_char_1to1).collect();
     single_needle_char_positions_from_slices(&q_chars, &q_lower, c_chars, &c_lower)
 }
 
@@ -411,7 +414,7 @@ impl FuzzyUnit for u8 {
 }
 
 impl FuzzyUnit for char {
-    #[inline(always)] fn to_lower_fast(self) -> Self { self.to_ascii_lowercase() }
+    #[inline(always)] fn to_lower_fast(self) -> Self { fold_unicode_char_1to1(self) }
     #[inline(always)] fn is_path_sep(self) -> bool { matches!(self, '/' | '\\') }
     #[inline(always)] fn is_word_sep(self) -> bool { matches!(self, '_' | '-' | '.' | ' ' | ':') }
     #[inline(always)] fn is_ascii_lower(self) -> bool { self.is_ascii_lowercase() }

@@ -4,7 +4,7 @@ mod remote_format;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -15,7 +15,7 @@ use tracing::{debug, warn};
 use crate::error::TerminalError;
 use crate::vt_actor::{
     DEFAULT_SCROLLBACK_LINES, DEFAULT_VT_CHANNEL_CAPACITY, TerminalRenderSnapshot,
-    TerminalSearchMatch, VtActorConfig, VtActorHandle, VtNotifyCallback,
+    TerminalSearchMatch, TerminalSearchOutcome, VtActorConfig, VtActorHandle, VtNotifyCallback,
 };
 
 pub use command::{
@@ -24,6 +24,7 @@ pub use command::{
 };
 
 const PTY_READ_BUF_SIZE: usize = 16384;
+const POST_EXIT_DRAIN_WINDOW: Duration = Duration::from_millis(150);
 
 /// Default grace period between `SIGTERM` and `SIGKILL` during [`PtySession::terminate`].
 pub const DEFAULT_TERMINATE_GRACE: Duration = Duration::from_millis(400);
@@ -33,6 +34,70 @@ pub(crate) fn now_epoch_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+fn is_synthetic_terminal_report(data: &[u8]) -> bool {
+    if data == b"\x1b[I" || data == b"\x1b[O" {
+        return true;
+    }
+    if data.len() == 6 && data.starts_with(b"\x1b[M") {
+        return true;
+    }
+    if data.len() >= 6
+        && data.starts_with(b"\x1b[<")
+        && matches!(data.last(), Some(b'M' | b'm'))
+        && data[3..data.len() - 1]
+            .iter()
+            .all(|b| b.is_ascii_digit() || *b == b';')
+    {
+        return true;
+    }
+    false
+}
+
+struct ReaderExitSync {
+    done: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl ReaderExitSync {
+    fn new() -> Self {
+        Self {
+            done: Mutex::new(false),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn mark_done(&self) {
+        let mut guard = match self.done.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = true;
+        self.cv.notify_all();
+    }
+
+    fn wait_done_timeout(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let mut guard = match self.done.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        while !*guard {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let (next, res) = match self.cv.wait_timeout(guard, deadline - now) {
+                Ok(pair) => pair,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard = next;
+            if res.timed_out() {
+                break;
+            }
+        }
+    }
 }
 
 /// Configuration for spawning a local PTY/ConPTY or remote SSH PTY session.
@@ -88,12 +153,13 @@ pub struct PtySession {
     last_input_at_ms: Arc<AtomicI64>,
     last_bell_at_ms: Arc<AtomicI64>,
     total_output_bytes: Arc<AtomicU64>,
-    master: Mutex<Box<dyn MasterPty + Send>>,
-    writer: Mutex<Box<dyn Write + Send>>,
+    master: Mutex<Option<Box<dyn MasterPty + Send>>>,
+    writer: Mutex<Option<Box<dyn Write + Send>>>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
     vt_actor: Arc<VtActorHandle>,
     running: Arc<AtomicBool>,
     exit_code: Arc<Mutex<Option<i32>>>,
+    reader_sync: Arc<ReaderExitSync>,
     size: Mutex<(u16, u16)>,
 }
 
@@ -144,11 +210,11 @@ impl PtySession {
             .spawn_command(cmd)
             .map_err(|err| TerminalError::SpawnFailed(err.to_string()))?;
 
-        // Capture child OS PID immediately before handing `child` to the reader/waiter thread.
+        // Capture child OS PID immediately before handing `child` to the waiter thread.
         let pid = child.process_id();
         let started_at_ms = now_epoch_ms();
 
-        // Drop slave immediately so the master reader receives EOF when the child exits.
+        // Drop slave immediately so the master reader receives EOF when all slave holders exit.
         drop(pair.slave);
 
         let killer = child.clone_killer();
@@ -179,15 +245,14 @@ impl PtySession {
 
         let running = Arc::new(AtomicBool::new(true));
         let exit_code: Arc<Mutex<Option<i32>>> = Arc::new(Mutex::new(None));
+        let reader_sync = Arc::new(ReaderExitSync::new());
 
-        // Reader + waiter thread: streams raw PTY stdout into bounded VT actor channel
-        // (backpressure-safe, recycling 16 KiB read buffers) and reaps child exit status
-        // on EOF, eliminating a separate idle OS waiter thread per terminal pane.
+        // Reader thread: streams raw PTY stdout into bounded VT actor queue and signals
+        // `reader_sync` as soon as EOF or shutdown is reached.
         let reader_vt = Arc::clone(&vt_actor);
-        let reader_running = Arc::clone(&running);
-        let reader_exit_code = Arc::clone(&exit_code);
         let reader_last_output = Arc::clone(&last_output_at_ms);
         let reader_total_bytes = Arc::clone(&total_output_bytes);
+        let reader_sync_tx = Arc::clone(&reader_sync);
         thread::Builder::new()
             .name("aexus-pty-reader".to_owned())
             .spawn(move || {
@@ -214,10 +279,25 @@ impl PtySession {
                         }
                     }
                 }
+                reader_sync_tx.mark_done();
+            })
+            .map_err(|err| TerminalError::SpawnFailed(format!("failed to spawn reader: {err}")))?;
+
+        // Dedicated child waiter thread: reaps direct child exit immediately via `child.wait()`
+        // even if background grandchildren still hold inherited slave PTY file descriptors,
+        // waits briefly (up to 150ms, or 0ms once reader hits EOF) so trailing output is drained,
+        // records `exit_code` BEFORE clearing `running`, and fires `notify_dirty()`.
+        let waiter_vt = Arc::clone(&vt_actor);
+        let waiter_running = Arc::clone(&running);
+        let waiter_exit_code = Arc::clone(&exit_code);
+        let waiter_sync = Arc::clone(&reader_sync);
+        thread::Builder::new()
+            .name("aexus-pty-waiter".to_owned())
+            .spawn(move || {
                 match child.wait() {
                     Ok(status) => {
                         let code = status.exit_code() as i32;
-                        if let Ok(mut guard) = reader_exit_code.lock() {
+                        if let Ok(mut guard) = waiter_exit_code.lock() {
                             *guard = Some(code);
                         }
                         debug!(exit_code = code, "PTY child exited");
@@ -226,10 +306,11 @@ impl PtySession {
                         warn!(error = %err, "PTY child wait failed");
                     }
                 }
-                reader_running.store(false, Ordering::SeqCst);
-                reader_vt.notify_dirty();
+                waiter_sync.wait_done_timeout(POST_EXIT_DRAIN_WINDOW);
+                waiter_running.store(false, Ordering::SeqCst);
+                waiter_vt.notify_dirty();
             })
-            .map_err(|err| TerminalError::SpawnFailed(format!("failed to spawn reader: {err}")))?;
+            .map_err(|err| TerminalError::SpawnFailed(format!("failed to spawn waiter: {err}")))?;
 
         Ok(Self {
             kind: config.kind,
@@ -239,12 +320,13 @@ impl PtySession {
             last_input_at_ms,
             last_bell_at_ms,
             total_output_bytes,
-            master: Mutex::new(pair.master),
-            writer: Mutex::new(writer),
+            master: Mutex::new(Some(pair.master)),
+            writer: Mutex::new(Some(writer)),
             killer: Mutex::new(killer),
             vt_actor,
             running,
             exit_code,
+            reader_sync,
             size: Mutex::new((cols, rows)),
         })
     }
@@ -257,6 +339,25 @@ impl PtySession {
     /// Returns the child OS process ID captured at spawn time.
     pub fn pid(&self) -> Option<u32> {
         self.pid
+    }
+
+    /// Returns the current foreground process group leader PID on this PTY (if available).
+    pub fn foreground_pgid(&self) -> Option<u32> {
+        #[cfg(unix)]
+        {
+            if let Ok(guard) = self.master.try_lock()
+                && let Some(ref master) = *guard
+                && let Some(fg) = master.process_group_leader()
+                && fg > 1
+            {
+                return Some(fg as u32);
+            }
+            self.pid
+        }
+        #[cfg(not(unix))]
+        {
+            self.pid
+        }
     }
 
     /// Returns the Unix epoch millisecond timestamp when this PTY session started.
@@ -292,22 +393,28 @@ impl PtySession {
     }
 
     /// Writes raw input bytes to the PTY stdin and flushes.
-    /// If the viewport is scrolled up in history, snaps back to the live bottom.
+    /// If the viewport is scrolled up in history and `data` is genuine user input (not a synthetic
+    /// focus/mouse escape report), snaps back to the live bottom.
     pub fn write_input(&self, data: &[u8]) -> Result<(), TerminalError> {
-        let mut writer = self
+        let mut guard = self
             .writer
             .lock()
             .map_err(|_| TerminalError::WriteFailed("PTY writer mutex poisoned".to_owned()))?;
+        let writer = guard
+            .as_mut()
+            .ok_or_else(|| TerminalError::WriteFailed("PTY session is closed".to_owned()))?;
         writer
             .write_all(data)
             .map_err(|err| TerminalError::WriteFailed(err.to_string()))?;
         writer
             .flush()
             .map_err(|err| TerminalError::WriteFailed(err.to_string()))?;
-        self.last_input_at_ms
-            .store(now_epoch_ms(), Ordering::Relaxed);
-        if self.vt_actor.snapshot().display_offset > 0 {
-            self.vt_actor.scroll_to_bottom();
+        if !data.is_empty() && !is_synthetic_terminal_report(data) {
+            self.last_input_at_ms
+                .store(now_epoch_ms(), Ordering::Relaxed);
+            if self.vt_actor.snapshot().display_offset > 0 {
+                self.vt_actor.scroll_to_bottom();
+            }
         }
         Ok(())
     }
@@ -350,7 +457,7 @@ impl PtySession {
     pub fn resize(&self, cols: u16, rows: u16) -> Result<(), TerminalError> {
         let cols = cols.max(1);
         let rows = rows.max(1);
-        let master = self
+        let master_guard = self
             .master
             .lock()
             .map_err(|_| TerminalError::ResizeFailed("PTY master mutex poisoned".to_owned()))?;
@@ -359,18 +466,23 @@ impl PtySession {
         {
             return Ok(());
         }
-        master
-            .resize(PtySize {
+        if let Some(ref master) = *master_guard
+            && let Err(err) = master.resize(PtySize {
                 rows,
                 cols,
                 pixel_width: 0,
                 pixel_height: 0,
             })
-            .map_err(|err| TerminalError::ResizeFailed(err.to_string()))?;
-        if let Ok(mut guard) = self.size.lock() {
+            && self.is_running()
+        {
+            return Err(TerminalError::ResizeFailed(err.to_string()));
+        }
+        let vt_resized = self.vt_actor.resize(cols, rows);
+        if (vt_resized || !self.vt_actor.is_alive())
+            && let Ok(mut guard) = self.size.lock()
+        {
             *guard = (cols, rows);
         }
-        self.vt_actor.resize(cols, rows);
         Ok(())
     }
 
@@ -436,6 +548,17 @@ impl PtySession {
         self.vt_actor.search_text(query)
     }
 
+    /// Searches scrollback + visible viewport case-insensitively with snapshot generation
+    /// and timeout metadata (`F1`).
+    pub fn search_text_detailed(&self, query: &str) -> TerminalSearchOutcome {
+        self.vt_actor.search_text_detailed(query)
+    }
+
+    /// Searches scrollback + visible viewport case-insensitively, returning `None` on timeout (`F1`).
+    pub fn try_search_text(&self, query: &str) -> Option<TerminalSearchOutcome> {
+        self.vt_actor.try_search_text(query)
+    }
+
     /// Returns `true` if the child process is still running.
     pub fn is_running(&self) -> bool {
         self.running.load(Ordering::SeqCst)
@@ -472,6 +595,7 @@ impl PtySession {
                     for &pgid in &pgids {
                         signal_process_group(pgid, libc::SIGKILL);
                     }
+                    self.reader_sync.mark_done();
                     return Ok(());
                 }
                 thread::sleep(Duration::from_millis(15));
@@ -484,6 +608,7 @@ impl PtySession {
             if let Ok(mut killer) = self.killer.lock() {
                 let _ = killer.kill();
             }
+            self.reader_sync.mark_done();
 
             let reap_deadline = Instant::now() + Duration::from_millis(150);
             while self.is_running() && Instant::now() < reap_deadline {
@@ -515,6 +640,13 @@ impl PtySession {
         if let Ok(mut killer) = self.killer.lock() {
             let _ = killer.kill();
         }
+        self.reader_sync.mark_done();
+        if let Ok(mut writer_guard) = self.writer.lock() {
+            let _ = writer_guard.take();
+        }
+        if let Ok(mut master_guard) = self.master.lock() {
+            let _ = master_guard.take();
+        }
         Ok(())
     }
 
@@ -529,7 +661,8 @@ impl PtySession {
                 pgids.push(p);
             }
         }
-        if let Ok(master) = self.master.lock()
+        if let Ok(master_guard) = self.master.lock()
+            && let Some(ref master) = *master_guard
             && let Some(fg_pgid) = master.process_group_leader()
             && fg_pgid > 1
             && fg_pgid != my_pgid
@@ -546,10 +679,21 @@ fn signal_process_group(pgid: libc::pid_t, sig: libc::c_int) {
     if pgid <= 1 {
         return;
     }
-    // SAFETY: sending a signal to `-pgid` (child session/process group) with `EPERM` fallback to `pgid`.
+    // SAFETY: `getpgrp()` is side-effect-free; never signal our own process group.
+    let my_pgid = unsafe { libc::getpgrp() };
+    if pgid == my_pgid {
+        return;
+    }
+    // SAFETY: sending a signal to `-pgid` (child session/process group) with `EPERM`/`ESRCH`
+    // fallback to single child `pgid` when it is not yet a process-group leader.
     unsafe {
         let rc = libc::kill(-pgid, sig);
-        if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) {
+        if rc != 0
+            && matches!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::EPERM | libc::ESRCH)
+            )
+        {
             let _ = libc::kill(pgid, sig);
         }
     }

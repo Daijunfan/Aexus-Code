@@ -12,7 +12,7 @@ const { createWorkspaceApi } = require('./vscode_workspace');
 const { createWindowApi } = require('./vscode_window');
 const { loadExtensionModule } = require('./ext_discovery');
 
-const { Disposable, EventEmitter, Uri, UIKind, ExtensionKind, LogLevel } = types;
+const { Disposable, EventEmitter, CancellationError, Uri, UIKind, ExtensionKind, LogLevel } = types;
 
 function loadOrCreateMachineId(storageRoot) {
   const root = storageRoot || path.join(os.homedir(), '.aexus-code', 'exthost-storage');
@@ -31,7 +31,7 @@ function loadOrCreateMachineId(storageRoot) {
 
 function createVscodeShim(hostState) {
   const workspaceMod = createWorkspaceApi(hostState);
-  const windowMod = createWindowApi(hostState, workspaceMod.workspace);
+  const windowMod = createWindowApi(hostState, workspaceMod.workspace, workspaceMod);
 
   const commandsMap = new Map(); // id -> { callback, thisArg }
   const contextValues = new Map();
@@ -48,18 +48,35 @@ function createVscodeShim(hostState) {
 
   const clipboard = {
     readText() {
+      if (process.platform !== 'darwin') return Promise.resolve(clipboardFallback);
       return new Promise((resolve) => {
-        execFile('/usr/bin/pbpaste', [], { timeout: 1500 }, (err, stdout) => {
-          resolve(err ? clipboardFallback : String(stdout || ''));
-        });
+        let done = false;
+        const finish = (val) => { if (!done) { done = true; resolve(val); } };
+        try {
+          const child = execFile('/usr/bin/pbpaste', [], { timeout: 1500 }, (err, stdout) => {
+            finish(err ? clipboardFallback : String(stdout || ''));
+          });
+          child.on('error', () => finish(clipboardFallback));
+        } catch (_) {
+          finish(clipboardFallback);
+        }
       });
     },
     writeText(value) {
       clipboardFallback = String(value ?? '');
+      if (process.platform !== 'darwin') return Promise.resolve();
       return new Promise((resolve) => {
-        const child = execFile('/usr/bin/pbcopy', [], { timeout: 1500 }, () => resolve());
-        if (child.stdin) {
-          child.stdin.end(clipboardFallback);
+        let done = false;
+        const finish = () => { if (!done) { done = true; resolve(); } };
+        try {
+          const child = execFile('/usr/bin/pbcopy', [], { timeout: 1500 }, () => finish());
+          child.on('error', finish);
+          if (child.stdin) {
+            child.stdin.on('error', () => {});
+            child.stdin.end(clipboardFallback);
+          }
+        } catch (_) {
+          finish();
         }
       });
     },
@@ -199,11 +216,33 @@ function createVscodeShim(hostState) {
       }
     }
 
+    if (id === 'vscode.openFolder') {
+      const target = args[0];
+      const uriObj = Uri.isUri(target) ? target : (target ? Uri.parse(String(target)) : null);
+      if (uriObj && (!uriObj.scheme || uriObj.scheme === 'file') && uriObj.fsPath) {
+        workspaceMod.ensureWorkspaceFolder(uriObj.fsPath);
+      }
+      return undefined;
+    }
+    if (id === 'vscode.executeCompletionItemProvider') {
+      return { items: [], isIncomplete: false };
+    }
+    if (id === 'vscode.executeSignatureHelpProvider') {
+      return undefined;
+    }
+    if (id.startsWith('vscode.execute')) {
+      return [];
+    }
+
     // Benign workbench commands degrade cleanly
     if (id.startsWith('workbench.') || id.startsWith('_') || id.startsWith('editor.')) {
       return undefined;
     }
-    process.stderr.write(`[exthost] Unregistered command executed: ${id}\n`);
+    hostState.rpc.notify('log.output', {
+      channel: 'exthost.commands',
+      level: 'debug',
+      text: `Unregistered command executed: ${id}`,
+    });
     return undefined;
   }
 
@@ -258,21 +297,91 @@ function createVscodeShim(hostState) {
     onDidChange: onDidChangeExtensionsEmitter.event,
   };
 
+  const diagnosticCollections = new Set();
   const languages = {
-    getDiagnostics() { return []; },
+    getDiagnostics(resource) {
+      if (resource) {
+        const key = Uri.isUri(resource) ? resource.toString() : String(resource);
+        const out = [];
+        for (const col of diagnosticCollections) {
+          const d = col._store.get(key);
+          if (Array.isArray(d)) out.push(...d);
+        }
+        return out;
+      }
+      const byUri = new Map();
+      for (const col of diagnosticCollections) {
+        for (const [k, diags] of col._store.entries()) {
+          if (!Array.isArray(diags) || diags.length === 0) continue;
+          if (!byUri.has(k)) byUri.set(k, [Uri.parse(k), []]);
+          byUri.get(k)[1].push(...diags);
+        }
+      }
+      return Array.from(byUri.values());
+    },
     onDidChangeDiagnostics: onDidChangeDiagnosticsEmitter.event,
     createDiagnosticCollection(name) {
       const store = new Map();
-      return {
+      const col = {
+        _store: store,
         name: name || 'default',
-        set(uri, diags) { if (uri) store.set(uri.toString(), diags || []); },
-        delete(uri) { if (uri) store.delete(uri.toString()); },
-        clear() { store.clear(); },
-        forEach(cb, thisArg) { store.forEach((v, k) => cb.call(thisArg, Uri.parse(k), v, this)); },
+        set(uriOrEntries, diags) {
+          if (Array.isArray(uriOrEntries)) {
+            const changed = [];
+            for (const pair of uriOrEntries) {
+              if (Array.isArray(pair) && pair[0]) {
+                store.set(pair[0].toString(), pair[1] || []);
+                changed.push(pair[0]);
+              }
+            }
+            if (changed.length > 0) onDidChangeDiagnosticsEmitter.fire({ uris: changed });
+            return;
+          }
+          if (uriOrEntries) {
+            store.set(uriOrEntries.toString(), diags || []);
+            onDidChangeDiagnosticsEmitter.fire({ uris: [uriOrEntries] });
+          }
+        },
+        delete(uri) {
+          if (uri && store.delete(uri.toString())) {
+            onDidChangeDiagnosticsEmitter.fire({ uris: [uri] });
+          }
+        },
+        clear() {
+          const uris = Array.from(store.keys()).map((k) => Uri.parse(k));
+          store.clear();
+          if (uris.length > 0) onDidChangeDiagnosticsEmitter.fire({ uris });
+        },
+        forEach(cb, thisArg) { store.forEach((v, k) => cb.call(thisArg, Uri.parse(k), v, col)); },
         get(uri) { return uri ? store.get(uri.toString()) : undefined; },
         has(uri) { return uri ? store.has(uri.toString()) : false; },
-        dispose() { store.clear(); },
+        dispose() {
+          diagnosticCollections.delete(col);
+          store.clear();
+        },
         [Symbol.iterator]() { return store.entries(); },
+      };
+      diagnosticCollections.add(col);
+      return col;
+    },
+    async setTextDocumentLanguage(doc, languageId) {
+      if (doc && typeof doc === 'object' && languageId) {
+        doc.languageId = String(languageId);
+      }
+      return doc;
+    },
+    createLanguageStatusItem(id, selector) {
+      return {
+        id: id || 'status',
+        name: undefined,
+        selector,
+        severity: 0,
+        text: '',
+        detail: '',
+        busy: false,
+        command: undefined,
+        accessibilityInformation: undefined,
+        dispose() {},
       };
     },
     registerCodeActionsProvider() { return new Disposable(); },
@@ -281,11 +390,29 @@ function createVscodeShim(hostState) {
     registerCompletionItemProvider() { return new Disposable(); },
     registerHoverProvider() { return new Disposable(); },
     registerDefinitionProvider() { return new Disposable(); },
+    registerTypeDefinitionProvider() { return new Disposable(); },
+    registerDeclarationProvider() { return new Disposable(); },
+    registerImplementationProvider() { return new Disposable(); },
+    registerSignatureHelpProvider() { return new Disposable(); },
     registerDocumentFormattingEditProvider() { return new Disposable(); },
+    registerDocumentRangeFormattingEditProvider() { return new Disposable(); },
+    registerOnTypeFormattingEditProvider() { return new Disposable(); },
     registerDocumentSymbolProvider() { return new Disposable(); },
+    registerWorkspaceSymbolProvider() { return new Disposable(); },
     registerReferenceProvider() { return new Disposable(); },
+    registerRenameProvider() { return new Disposable(); },
+    registerDocumentHighlightProvider() { return new Disposable(); },
+    registerDocumentLinkProvider() { return new Disposable(); },
+    registerFoldingRangeProvider() { return new Disposable(); },
+    registerSelectionRangeProvider() { return new Disposable(); },
+    registerInlayHintsProvider() { return new Disposable(); },
     match() { return 0; },
-    async getLanguages() { return ['plaintext', 'javascript', 'typescript', 'rust', 'python', 'json', 'markdown']; },
+    async getLanguages() {
+      return [
+        'plaintext', 'javascript', 'javascriptreact', 'typescript', 'typescriptreact',
+        'rust', 'python', 'json', 'markdown', 'html', 'css', 'shellscript', 'yaml', 'toml', 'go', 'java',
+      ];
+    },
   };
 
   const authentication = {
@@ -365,6 +492,34 @@ function createVscodeShim(hostState) {
     createNotebookController() { return { dispose() {} }; },
   };
 
+  const onDidChangeChatModelsEmitter = new EventEmitter();
+  const lm = {
+    tools: [],
+    onDidChangeChatModels: onDidChangeChatModelsEmitter.event,
+    async selectChatModels() { return []; },
+    async sendRequest() { throw new CancellationError(); },
+    async invokeTool() { return { content: [] }; },
+    registerTool() { return new Disposable(); },
+    registerMcpServerDefinitionProvider() { return new Disposable(); },
+    registerChatModelProvider() { return new Disposable(); },
+  };
+
+  const chat = {
+    createChatParticipant(id, handler) {
+      const feedbackEmitter = new EventEmitter();
+      return {
+        id,
+        requestHandler: handler,
+        iconPath: undefined,
+        followupProvider: undefined,
+        onDidReceiveFeedback: feedbackEmitter.event,
+        dispose() { feedbackEmitter.dispose(); },
+      };
+    },
+    registerChatParticipantDetectionProvider() { return new Disposable(); },
+    registerMappedEditsProvider() { return new Disposable(); },
+  };
+
   const vscodeApi = {
     version: '1.106.0',
     ...types,
@@ -381,6 +536,8 @@ function createVscodeShim(hostState) {
     debug,
     tasks,
     notebooks,
+    lm,
+    chat,
   };
 
   // Install Module._resolveFilename / Module._load interceptor for require("vscode")
@@ -463,6 +620,9 @@ function createVscodeShim(hostState) {
     activateExtension,
     deactivateAllExtensions,
     executeCommand,
+    hasCommand(commandId) {
+      return commandsMap.has(String(commandId || ''));
+    },
     getExtensionContext,
   };
 }

@@ -331,8 +331,9 @@ impl CloudHostsView {
     ) -> Stateful<Div> {
         let id = id.into();
         let selector = id.to_string();
+        let active_eff_bg = theme.mode_ade_active_bg.blend_over(theme.editor_bg);
         let fg = if active {
-            theme.text_primary
+            theme.mode_ade_active_fg.ensure_min_contrast(active_eff_bg, 4.8)
         } else {
             theme.text_secondary
         };
@@ -349,9 +350,15 @@ impl CloudHostsView {
             .justify_center()
             .gap(sp(4.0))
             .text_size(sp(12.0))
+            .font_weight(if active { FontWeight::MEDIUM } else { FontWeight::NORMAL })
             .text_color(rgba_color(fg))
-            .when(active, |el| el.bg(rgba_color(theme.surface_2)))
+            .when(active, |el| {
+                el.bg(rgba_color(theme.mode_ade_active_bg))
+                    .border_1()
+                    .border_color(rgba_color(theme.mode_ade_active_border.with_alpha(0.65)))
+            })
             .hover(|s| s.bg(rgba_color(theme.toolbar_hover_bg)))
+            .active(|s| s.bg(rgba_color(theme.toolbar_active_bg)))
             .when(!self.tooltips_suppressed(), |el| {
                 el.tooltip(chrome_tooltip_live(tip, None, self.ctx.clone()))
             })

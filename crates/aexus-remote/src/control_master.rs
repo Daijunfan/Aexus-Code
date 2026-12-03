@@ -186,6 +186,14 @@ impl ControlMasterBuilder {
         if let Some(jump) = &host.proxy_jump {
             feed(&mut h, jump.as_bytes());
         }
+        if let Some(identity) = host
+            .identity_file
+            .as_deref()
+            .map(str::trim)
+            .filter(|i| !i.is_empty())
+        {
+            feed(&mut h, expand_tilde(identity).as_bytes());
+        }
         format!("{h:016x}")
     }
 
@@ -214,22 +222,73 @@ impl ControlMasterBuilder {
         };
         if let Some(dir) = sock.parent() {
             let cache = CREATED_DIRS.get_or_init(|| Mutex::new(HashSet::new()));
-            if let Ok(guard) = cache.lock()
-                && guard.contains(dir)
-            {
-                return Ok(());
+            let already_ready = cache
+                .lock()
+                .ok()
+                .is_some_and(|guard| guard.contains(dir) && dir.is_dir());
+            if !already_ready {
+                fs::create_dir_all(dir)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+                }
+                if let Ok(mut guard) = cache.lock() {
+                    guard.insert(dir.to_path_buf());
+                }
             }
-            fs::create_dir_all(dir)?;
-            #[cfg(unix)]
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileTypeExt;
+            if let Ok(meta) = fs::symlink_metadata(&sock)
+                && !meta.file_type().is_socket()
             {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
-            }
-            if let Ok(mut guard) = cache.lock() {
-                guard.insert(dir.to_path_buf());
+                let _ = fs::remove_file(&sock);
             }
         }
         Ok(())
+    }
+
+    /// Removes the ControlPath Unix socket file on disk for `(host, channel)` if present.
+    pub fn cleanup_socket_file(&self, host: &HostSpec, channel: TransportChannel) {
+        if let Some(sock) = self.socket_path(host, channel) {
+            let _ = fs::remove_file(sock);
+        }
+    }
+
+    /// Synchronously unlinks both Batch and Interactive ControlPath socket files for `host`
+    /// without requiring a Tokio runtime (safe inside synchronous `upsert_host`/`remove_host`).
+    pub fn unlink_control_sockets_sync(&self, host: &HostSpec) {
+        for ch in [TransportChannel::Batch, TransportChannel::Interactive] {
+            if let Some(sock) = self.socket_path(host, ch) {
+                let _ = fs::remove_file(sock);
+            }
+        }
+    }
+
+    /// Gracefully exits (`ssh -O exit` with a bounded 1.2s timeout) and unlinks the ControlPath
+    /// Unix socket for `(host, channel)`.
+    pub async fn reset_control_socket(&self, host: &HostSpec, channel: TransportChannel) {
+        let Some(sock) = self.socket_path(host, channel) else {
+            return;
+        };
+        if fs::symlink_metadata(&sock).is_ok()
+            && let Some(exit_args) = self.build_control_exit_args(host, channel)
+        {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(1200),
+                tokio::process::Command::new(&self.config.ssh_binary)
+                    .args(&exit_args)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .kill_on_drop(true)
+                    .status(),
+            )
+            .await;
+        }
+        let _ = fs::remove_file(&sock);
     }
 
     /// Formats the SSH destination (`user@hostname`, or `hostname`, falling back to `alias`).
@@ -345,11 +404,14 @@ impl ControlMasterBuilder {
             return None;
         }
         if os == OsKind::Windows {
-            let win_cwd = trimmed.trim_start_matches('/').replace('\\', "/");
+            let win_cwd = trimmed
+                .trim_start_matches('/')
+                .replace('\\', "/")
+                .replace(['"', '\r', '\n', '\0'], "");
             if win_cwd.is_empty() {
                 None
             } else {
-                Some(format!("cd /d \"{}\"", win_cwd.replace('"', "")))
+                Some(format!("cd /d \"{win_cwd}\""))
             }
         } else if trimmed == "~" || trimmed == "~/" {
             Some("cd \"$HOME\"".to_owned())
@@ -360,6 +422,8 @@ impl ControlMasterBuilder {
             } else {
                 Some(format!("cd \"$HOME\"/{}", shell_quote_posix(clean_sub)))
             }
+        } else if trimmed.starts_with('-') {
+            Some(format!("cd -- {}", shell_quote_posix(trimmed)))
         } else {
             Some(format!("cd {}", shell_quote_posix(trimmed)))
         }
@@ -405,7 +469,8 @@ impl ControlMasterBuilder {
             }
             for (key, val) in extra_env {
                 if is_valid_env_key(key) {
-                    segments.push(format!("set \"{key}={}\"", val.replace('"', "")));
+                    let clean_val = val.replace(['"', '\r', '\n', '\0'], "");
+                    segments.push(format!("set \"{key}={clean_val}\""));
                 }
             }
             let mut cmd_parts = vec![quote_windows_arg(program)];
@@ -675,13 +740,40 @@ fn is_valid_env_key(key: &str) -> bool {
 }
 
 fn quote_windows_arg(input: &str) -> String {
-    if !input.is_empty()
-        && input
+    let clean: String = input
+        .chars()
+        .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+        .collect();
+    if !clean.is_empty()
+        && clean
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '\\' | ':'))
     {
-        input.to_owned()
-    } else {
-        format!("\"{}\"", input.replace('"', "\\\""))
+        return clean;
     }
+    let mut out = String::with_capacity(clean.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in clean.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
 }

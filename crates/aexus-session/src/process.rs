@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, RwLock as StdRwLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
 use aexus_contract::{HostId, HostSpec};
 use tokio::process::{Child, Command};
@@ -30,16 +32,20 @@ pub fn remove_host_spec_from(specs: &HostSpecMap, host_id: &HostId) {
     }
 }
 
-/// Looks up a `HostSpec` by exact `HostId`, or case-insensitively by alias, hostname, or display name.
+/// Looks up a `HostSpec` by exact `HostId`, or case-insensitively by ID, alias, hostname, or display name.
 pub fn lookup_host_spec(specs: &HostSpecMap, host: &HostId) -> Option<HostSpec> {
     let guard = specs.read().ok()?;
     let query = host.as_str().trim();
+    if query.is_empty() {
+        return None;
+    }
     guard.get(host).cloned().or_else(|| {
         guard
             .values()
             .find(|s| {
-                s.alias.eq_ignore_ascii_case(query)
-                    || s.hostname == query
+                s.id.as_str().eq_ignore_ascii_case(query)
+                    || s.alias.eq_ignore_ascii_case(query)
+                    || s.hostname.eq_ignore_ascii_case(query)
                     || s.name.eq_ignore_ascii_case(query)
             })
             .cloned()
@@ -93,7 +99,11 @@ fn apply_ssh_host_spec_target(cmd: &mut Command, host: &HostId, spec: Option<&Ho
     if let Some(jump) = spec.proxy_jump.as_deref().filter(|s| !s.trim().is_empty()) {
         cmd.args(["-J", jump.trim()]);
     }
-    let host_part = if !spec.hostname.trim().is_empty() {
+    let host_part = if matches!(spec.source, aexus_contract::HostSource::SshConfig)
+        && !spec.alias.trim().is_empty()
+    {
+        spec.alias.trim()
+    } else if !spec.hostname.trim().is_empty() {
         spec.hostname.trim()
     } else if !spec.alias.trim().is_empty() {
         spec.alias.trim()
@@ -111,17 +121,23 @@ fn apply_ssh_host_spec_target(cmd: &mut Command, host: &HostId, spec: Option<&Ho
 fn ssh_control_path_option() -> &'static str {
     static CTL_OPT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     CTL_OPT.get_or_init(|| {
+        use std::os::unix::fs::PermissionsExt as _;
         if let Some(home) = dirs::home_dir() {
             let ctl_dir = home.join(".aexus-code").join("ssh-ctl");
             let prefix = ctl_dir.to_string_lossy();
-            // Unix domain socket sun_path limit is 104 bytes on macOS; `%C` expands to 40 chars.
-            if prefix.len() <= 56 && std::fs::create_dir_all(&ctl_dir).is_ok() {
-                use std::os::unix::fs::PermissionsExt as _;
+            // macOS `sun_path` limit is 104 bytes; `%C` is 40 chars + OpenSSH `.XXXXXXXXXXXXXXXX` (17 chars).
+            if prefix.len() <= 42 && std::fs::create_dir_all(&ctl_dir).is_ok() {
                 let _ = std::fs::set_permissions(&ctl_dir, std::fs::Permissions::from_mode(0o700));
                 return format!("ControlPath={prefix}/s-%C");
             }
         }
-        "ControlPath=/tmp/aexus-s-%C".to_owned()
+        let uid = unsafe { libc::geteuid() };
+        let fallback_dir = std::path::PathBuf::from(format!("/tmp/aexus-ctl-{uid}"));
+        if std::fs::create_dir_all(&fallback_dir).is_ok() {
+            let _ = std::fs::set_permissions(&fallback_dir, std::fs::Permissions::from_mode(0o700));
+            return format!("ControlPath={}/s-%C", fallback_dir.to_string_lossy());
+        }
+        format!("ControlPath=/tmp/aexus-{uid}-%C")
     })
 }
 
@@ -138,7 +154,13 @@ pub fn build_ssh_exec_command_with_spec(
         "-o",
         "BatchMode=yes",
         "-o",
+        "StrictHostKeyChecking=accept-new",
+        "-o",
         &format!("ConnectTimeout={connect_timeout_secs}"),
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=3",
     ]);
     #[cfg(unix)]
     {
@@ -156,6 +178,56 @@ pub fn build_ssh_exec_command_with_spec(
     let target = apply_ssh_host_spec_target(&mut cmd, host, spec);
     cmd.args(["--", &target, remote_command]);
     cmd
+}
+
+/// Returns `true` when an `ssh` exit code and stderr indicate a stale or broken
+/// `ControlMaster` multiplex socket (e.g. after laptop sleep/wake or network roaming).
+pub fn is_ssh_mux_stale_error(exit_code: i32, stderr: &str) -> bool {
+    if exit_code != 255 && exit_code != -1 {
+        return false;
+    }
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("controlsocket")
+        || lower.contains("controlpath")
+        || lower.contains("mux_client")
+        || lower.contains("muxserver")
+        || lower.contains("master running")
+        || lower.contains("broken pipe")
+        || lower.contains("connection reset")
+}
+
+/// Tears down any stale SSH `ControlMaster` multiplex socket for `host` so the next SSH
+/// invocation establishes a clean master connection automatically.
+pub async fn reset_ssh_control_master(host: &HostId, spec: Option<&HostSpec>) {
+    #[cfg(unix)]
+    {
+        if host.is_local() {
+            return;
+        }
+        let mut cmd = Command::new("ssh");
+        cmd.args([
+            "-O",
+            "exit",
+            "-T",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            "-o",
+            ssh_control_path_option(),
+        ]);
+        let target = apply_ssh_host_spec_target(&mut cmd, host, spec);
+        cmd.args(["--", &target])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let _ = tokio::time::timeout(Duration::from_millis(1_500), cmd.status()).await;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (host, spec);
+    }
 }
 
 /// Compatibility helper for building a non-interactive `ssh` command without an explicit `HostSpec`
@@ -182,9 +254,15 @@ pub(crate) fn build_ssh_local_forward_command(
         "-o",
         "BatchMode=yes",
         "-o",
+        "StrictHostKeyChecking=accept-new",
+        "-o",
         "ExitOnForwardFailure=yes",
         "-o",
         "ConnectTimeout=10",
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=3",
         "-L",
         &format!("127.0.0.1:{local_port}:127.0.0.1:{remote_port}"),
     ]);
@@ -206,6 +284,11 @@ pub(crate) fn build_ssh_local_forward_command(
 
 fn expand_local_tilde(path: &str) -> String {
     let trimmed = path.trim();
+    if trimmed == "~"
+        && let Some(home) = dirs::home_dir()
+    {
+        return home.to_string_lossy().into_owned();
+    }
     if let Some(sub) = trimmed.strip_prefix("~/")
         && let Some(home) = dirs::home_dir()
     {
@@ -233,6 +316,88 @@ impl ProcessGroupHandle {
     /// Sends `SIGTERM` to the immediate child PID only (without killing child subshells).
     pub fn soft_interrupt_pid(&self) -> io::Result<()> {
         soft_interrupt_pid(self.pid)
+    }
+
+    /// Waits for the child to exit while concurrently draining piped `stdout` and `stderr`.
+    ///
+    /// Once the direct child exits, drains all remaining buffered pipe bytes and bounds waiting on
+    /// lingering inherited descriptors (e.g. OpenSSH `ControlPersist` mux master or `ProxyJump`
+    /// helpers) to a short 250ms grace window so multiplexed SSH calls never hang until timeout.
+    /// If the enclosing future is cancelled, `Drop` sweeps `-pgid`.
+    pub async fn wait_with_output(&mut self) -> io::Result<std::process::Output> {
+        use tokio::io::AsyncReadExt as _;
+
+        let mut stdout_pipe = self.child.stdout.take();
+        let mut stderr_pipe = self.child.stderr.take();
+        let mut stdout_buf = Vec::new();
+        let mut stderr_buf = Vec::new();
+        let mut out_eof = stdout_pipe.is_none();
+        let mut err_eof = stderr_pipe.is_none();
+        let mut out_chunk = [0u8; 16 * 1024];
+        let mut err_chunk = [0u8; 8 * 1024];
+        let mut child_status: Option<std::process::ExitStatus> = None;
+        let mut post_exit_deadline: Option<tokio::time::Instant> = None;
+
+        loop {
+            if child_status.is_some() && out_eof && err_eof {
+                break;
+            }
+            let drain_sleep = async {
+                match post_exit_deadline {
+                    Some(dl) => tokio::time::sleep_until(dl).await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            tokio::select! {
+                biased;
+                res = async {
+                    match stdout_pipe.as_mut() {
+                        Some(p) if !out_eof => p.read(&mut out_chunk).await,
+                        _ => std::future::pending().await,
+                    }
+                } => {
+                    match res {
+                        Ok(0) | Err(_) => out_eof = true,
+                        Ok(n) => stdout_buf.extend_from_slice(&out_chunk[..n]),
+                    }
+                }
+                res = async {
+                    match stderr_pipe.as_mut() {
+                        Some(p) if !err_eof => p.read(&mut err_chunk).await,
+                        _ => std::future::pending().await,
+                    }
+                } => {
+                    match res {
+                        Ok(0) | Err(_) => err_eof = true,
+                        Ok(n) => stderr_buf.extend_from_slice(&err_chunk[..n]),
+                    }
+                }
+                st = async {
+                    if child_status.is_none() {
+                        self.child.wait().await
+                    } else {
+                        std::future::pending().await
+                    }
+                } => {
+                    child_status = Some(st?);
+                    post_exit_deadline =
+                        Some(tokio::time::Instant::now() + Duration::from_millis(250));
+                }
+                () = drain_sleep => {
+                    break;
+                }
+            }
+        }
+
+        let status = match child_status {
+            Some(st) => st,
+            None => self.child.wait().await?,
+        };
+        Ok(std::process::Output {
+            status,
+            stdout: stdout_buf,
+            stderr: stderr_buf,
+        })
     }
 
     /// Terminates the entire process group (`SIGTERM` -> grace -> `SIGKILL`) and reaps the child.
@@ -473,13 +638,16 @@ pub async fn kill_process_group(pgid: u32, grace: Duration) -> io::Result<()> {
         Ok(())
     }
 
-    #[cfg(windows)]
+    #[cfg(not(unix))]
     {
-        let _ = grace;
-        let _ = Command::new("taskkill")
-            .args(["/PID", &pgid.to_string(), "/T", "/F"])
-            .status()
-            .await;
+        let _ = (pgid, grace);
+        #[cfg(windows)]
+        {
+            let _ = Command::new("taskkill")
+                .args(["/PID", &pgid.to_string(), "/T", "/F"])
+                .status()
+                .await;
+        }
         Ok(())
     }
 }
@@ -555,11 +723,13 @@ pub fn build_host_command_with_spec(
     }
     // Augment remote PATH with common user bin dirs so non-login SSH finds CLIs too, and unset CLAUDECODE
     remote_parts.push(
-        "CLAUDECODE= PATH=\"$HOME/.opencode/bin:$HOME/.npm-global/bin:$HOME/.local/node-current/bin:$HOME/.fnm/aliases/default/bin:$HOME/.local/bin:$HOME/.gemini/bin:$HOME/.cargo/bin:$HOME/.bun/bin:$HOME/go/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/local/sbin:$PATH\""
+        "CLAUDECODE= PATH=\"$HOME/.opencode/bin:$HOME/.kilo/bin:$HOME/.pi/agent/bin:$HOME/.npm-global/bin:$HOME/.local/node-current/bin:$HOME/.fnm/aliases/default/bin:$HOME/.local/bin:$HOME/.gemini/bin:$HOME/.cargo/bin:$HOME/.bun/bin:$HOME/go/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/local/sbin:$PATH\""
             .to_owned(),
     );
     for (k, v) in env_vars {
-        remote_parts.push(format!("{}={}", k, shell_quote(v)));
+        if is_valid_env_var_name(k) {
+            remote_parts.push(format!("{}={}", k, shell_quote(v)));
+        }
     }
     remote_parts.push(shell_quote(program));
     for arg in args {
@@ -568,10 +738,42 @@ pub fn build_host_command_with_spec(
     let remote_cmdline = remote_parts.join(" ");
 
     let mut cmd = Command::new("ssh");
-    cmd.args(["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]);
+    cmd.args([
+        "-T",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "StrictHostKeyChecking=accept-new",
+        "-o",
+        "ConnectTimeout=10",
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=3",
+    ]);
+    #[cfg(unix)]
+    {
+        cmd.args([
+            "-o",
+            "ControlMaster=auto",
+            "-o",
+            ssh_control_path_option(),
+            "-o",
+            "ControlPersist=90s",
+        ]);
+    }
     let target = apply_ssh_host_spec_target(&mut cmd, host, spec);
     cmd.args(["--", &target, &remote_cmdline]);
     cmd
+}
+
+fn is_valid_env_var_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    !bytes.is_empty()
+        && !bytes[0].is_ascii_digit()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
 }
 
 /// Compatibility helper for building a host command without an explicit `HostSpec`.
@@ -589,6 +791,23 @@ pub fn build_host_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ssh_mux_stale_error_detection_is_precise() {
+        assert!(is_ssh_mux_stale_error(
+            255,
+            "mux_client_request_session: read from master failed: Broken pipe"
+        ));
+        assert!(is_ssh_mux_stale_error(
+            255,
+            "ControlSocket /tmp/aexus-s-abc already exists, disabling multiplexing"
+        ));
+        assert!(!is_ssh_mux_stale_error(
+            1,
+            "mux_client_request_session: Broken pipe"
+        ));
+        assert!(!is_ssh_mux_stale_error(255, "Permission denied (publickey)."));
+    }
 
     #[test]
     fn shell_quote_escapes_spaces_and_single_quotes() {
@@ -695,5 +914,28 @@ mod tests {
         // Verify process group is gone
         let alive = unsafe { libc::kill(-(handle.pgid as libc::pid_t), 0) };
         assert_ne!(alive, 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wait_with_output_does_not_hang_when_detached_daemon_inherits_stderr() {
+        let mut cmd = Command::new("python3");
+        cmd.args([
+            "-c",
+            "import os, sys, time\npid = os.fork()\nif pid == 0:\n    os.setsid()\n    time.sleep(2.5)\n    os._exit(0)\nsys.stdout.write('mux-ok\\n')\nsys.stdout.flush()\nsys.exit(0)\n",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+        let start = Instant::now();
+        let mut handle = spawn_in_process_group(&mut cmd).expect("spawn python3");
+        let out = tokio::time::timeout(Duration::from_secs(2), handle.wait_with_output())
+            .await
+            .expect("must not hang waiting on detached setsid child")
+            .expect("wait_with_output ok");
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "mux-ok");
+        assert!(start.elapsed() < Duration::from_millis(1200));
     }
 }

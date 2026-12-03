@@ -8,10 +8,15 @@ use std::time::Duration;
 use aexus_cli::cli::{Cli, execute_cli_with_runtime};
 use aexus_cli::{AexusRuntime, IpcClient, IpcServer};
 use aexus_contract::{
-    EngineKind, HostId, IpcCommand, ResourceId, SessionEventKind, SessionId, ThinkingEffort,
+    ActiveSessionActivity, ActiveSessionSnapshot, EngineKind, HostId, HostSource, HostSpec,
+    IpcCommand, OsKind, ResourceId, SessionEventKind, SessionId, SessionRuntimeMode, SessionState,
+    TerminalId, ThinkingEffort, WorkspaceId,
 };
 use aexus_session::local_discovery::{DiscoveredSession, discovered_session_id};
-use aexus_session::{EngineProbeCache, SessionManager};
+use aexus_session::{
+    EngineProbeCache, LocalLiveSessionActivity, RemoteLiveSessionActivity, SessionManager,
+    discovered_session_id_for_host,
+};
 use aexus_store::AexusStore;
 use clap::Parser;
 use common::{StubTurnRuntime, make_short_socket_path, make_temp_dir, send_ok};
@@ -407,6 +412,566 @@ async fn real_antigravity_hydrogen_medium_and_claude_deepseek_flash_low_live_str
     );
 
     runtime.store.flush().unwrap();
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[tokio::test]
+async fn cold_boot_sqlite_recovery_resets_stale_running_and_detached_preserving_overrides() {
+    let temp_dir = make_temp_dir("cold-boot-zombie-recovery");
+    let db_path = temp_dir.join("cold_recovery.db");
+    let ws_dir = temp_dir.join("recovery-proj");
+    fs::create_dir_all(&ws_dir).unwrap();
+
+    let (ws_id, sid_running, sid_detached, sid_error) = {
+        let store = Arc::new(AexusStore::open(&db_path).expect("open db #1"));
+        let runtime = Arc::new(
+            AexusRuntime::boot_with_store_options(
+                Arc::clone(&store),
+                Arc::new(SessionManager::new()),
+                false,
+                false,
+                false,
+                tokio::runtime::Handle::current(),
+            )
+            .expect("boot runtime #1"),
+        );
+
+        let ws_val = runtime
+            .execute(IpcCommand::WorkspaceOpen {
+                root: ResourceId::local(ws_dir.to_string_lossy().into_owned()),
+                name: Some("RecoveryWorkspace".to_owned()),
+            })
+            .await
+            .unwrap();
+        let ws_id = WorkspaceId::new(ws_val["id"].as_str().unwrap());
+
+        let c_run = runtime
+            .execute(IpcCommand::SessionCreate {
+                engine: EngineKind::Antigravity,
+                model: None,
+                effort: None,
+                host: Some(HostId::local()),
+                cwd: ws_dir.to_string_lossy().into_owned(),
+                title: Some("Original Running Title".to_owned()),
+            })
+            .await
+            .unwrap();
+        let sid_running = SessionId::new(c_run["id"].as_str().unwrap());
+
+        let c_det = runtime
+            .execute(IpcCommand::SessionCreate {
+                engine: EngineKind::Claude,
+                model: None,
+                effort: None,
+                host: Some(HostId::local()),
+                cwd: ws_dir.to_string_lossy().into_owned(),
+                title: Some("Original Detached Title".to_owned()),
+            })
+            .await
+            .unwrap();
+        let sid_detached = SessionId::new(c_det["id"].as_str().unwrap());
+
+        let c_err = runtime
+            .execute(IpcCommand::SessionCreate {
+                engine: EngineKind::Codex,
+                model: None,
+                effort: None,
+                host: Some(HostId::local()),
+                cwd: ws_dir.to_string_lossy().into_owned(),
+                title: Some("Persisted Error Session".to_owned()),
+            })
+            .await
+            .unwrap();
+        let sid_error = SessionId::new(c_err["id"].as_str().unwrap());
+
+        // Apply custom_title, pinned, and workspace_id overrides to both Running and Detached sessions.
+        runtime
+            .execute(IpcCommand::SessionRename {
+                session_id: sid_running.clone(),
+                title: "Custom Running Survivor".to_owned(),
+                reset: false,
+                sync_native: false,
+            })
+            .await
+            .unwrap();
+        runtime
+            .execute(IpcCommand::SessionPin {
+                session_id: sid_running.clone(),
+                pinned: true,
+            })
+            .await
+            .unwrap();
+        runtime
+            .execute(IpcCommand::SessionAssignWorkspace {
+                session_id: sid_running.clone(),
+                workspace_id: ws_id.clone(),
+                group_id: None,
+            })
+            .await
+            .unwrap();
+
+        runtime
+            .execute(IpcCommand::SessionRename {
+                session_id: sid_detached.clone(),
+                title: "Custom Detached Survivor".to_owned(),
+                reset: false,
+                sync_native: false,
+            })
+            .await
+            .unwrap();
+        runtime
+            .execute(IpcCommand::SessionPin {
+                session_id: sid_detached.clone(),
+                pinned: true,
+            })
+            .await
+            .unwrap();
+        runtime
+            .execute(IpcCommand::SessionAssignWorkspace {
+                session_id: sid_detached.clone(),
+                workspace_id: ws_id.clone(),
+                group_id: None,
+            })
+            .await
+            .unwrap();
+        runtime
+            .execute(IpcCommand::SessionDetachUi {
+                session_id: sid_detached.clone(),
+            })
+            .await
+            .unwrap();
+
+        // Simulate abrupt process termination leaving stale Running / Detached states and dead PID/PTY handles.
+        let mut stale_run = runtime.sessions.get(&sid_running).await.unwrap();
+        stale_run.state = SessionState::Running;
+        stale_run.pid = Some(91_919);
+        stale_run.pty_terminal_id = Some(TerminalId::new("term-dead-1"));
+        stale_run.last_activity_at_ms = Some(1_700_000_050_000);
+        store.upsert_session(&stale_run).unwrap();
+
+        let mut stale_det = runtime.sessions.get(&sid_detached).await.unwrap();
+        stale_det.state = SessionState::Detached;
+        stale_det.pid = Some(92_929);
+        stale_det.pty_terminal_id = Some(TerminalId::new("term-dead-2"));
+        store.upsert_session(&stale_det).unwrap();
+
+        let mut persisted_err = runtime.sessions.get(&sid_error).await.unwrap();
+        persisted_err.state = SessionState::Error;
+        store.upsert_session_async(&persisted_err).unwrap();
+
+        // Omit explicit `store.flush()` so `StoreWriter::drop` is also exercised cleanly.
+        (ws_id, sid_running, sid_detached, sid_error)
+    };
+
+    // 1. Cold reopen of `AexusStore` normalizes both `Running` and `Detached` in SQLite immediately.
+    let store2 = Arc::new(AexusStore::open(&db_path).expect("reopen db #2"));
+    assert_eq!(
+        store2.get_session(&sid_running).unwrap().unwrap().state,
+        SessionState::Idle
+    );
+    assert_eq!(
+        store2.get_session(&sid_detached).unwrap().unwrap().state,
+        SessionState::Idle
+    );
+    assert_eq!(
+        store2.get_session(&sid_error).unwrap().unwrap().state,
+        SessionState::Error
+    );
+
+    // 2. Also seed live-connection `Running` + `Detached` rows right before `AexusRuntime` boot
+    //    to verify `boot_with_store_options` sanitizes both zombie states while keeping all overrides!
+    {
+        let mut raw_run = store2.get_session(&sid_running).unwrap().unwrap();
+        raw_run.state = SessionState::Running;
+        raw_run.pid = Some(88_888);
+        store2.upsert_session(&raw_run).unwrap();
+
+        let mut raw_det = store2.get_session(&sid_detached).unwrap().unwrap();
+        raw_det.state = SessionState::Detached;
+        raw_det.pid = Some(88_889);
+        store2.upsert_session(&raw_det).unwrap();
+    }
+
+    let runtime2 = AexusRuntime::boot_with_store_options(
+        Arc::clone(&store2),
+        Arc::new(SessionManager::new()),
+        false,
+        false,
+        false,
+        tokio::runtime::Handle::current(),
+    )
+    .expect("boot runtime #2");
+
+    let got_run = runtime2
+        .execute(IpcCommand::SessionGet {
+            session_id: sid_running.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(got_run["state"], json!("idle"));
+    assert!(got_run["pid"].is_null());
+    assert!(got_run["pty_terminal_id"].is_null());
+    assert_eq!(got_run["custom_title"], json!("Custom Running Survivor"));
+    assert_eq!(got_run["title"], json!("Custom Running Survivor"));
+    assert_eq!(got_run["pinned"], json!(true));
+    assert_eq!(got_run["workspace_id"], json!(ws_id.as_str()));
+
+    let got_det = runtime2
+        .execute(IpcCommand::SessionGet {
+            session_id: sid_detached.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(got_det["state"], json!("idle"));
+    assert!(got_det["pid"].is_null());
+    assert!(got_det["pty_terminal_id"].is_null());
+    assert_eq!(got_det["custom_title"], json!("Custom Detached Survivor"));
+    assert_eq!(got_det["title"], json!("Custom Detached Survivor"));
+    assert_eq!(got_det["pinned"], json!(true));
+    assert_eq!(got_det["workspace_id"], json!(ws_id.as_str()));
+
+    let got_err = runtime2
+        .execute(IpcCommand::SessionGet {
+            session_id: sid_error.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(got_err["state"], json!("error"));
+
+    let active_after_cold_boot = runtime2
+        .execute(IpcCommand::SessionList {
+            engine: None,
+            cwd: None,
+            include_hidden: false,
+            hidden_only: false,
+            active_only: true,
+            workspace_id: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        active_after_cold_boot.as_array().unwrap().is_empty(),
+        "stale dead Running/Detached sessions must never appear active after cold boot"
+    );
+
+    store2.flush().unwrap();
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[tokio::test]
+async fn live_external_local_and_remote_activity_propagates_across_session_list_and_active_ipc() {
+    let temp_dir = make_temp_dir("ext-live-ipc");
+    let local_ws_dir = temp_dir.join("local-proj");
+    fs::create_dir_all(&local_ws_dir).unwrap();
+    let sock = make_short_socket_path("exlv");
+
+    let store = Arc::new(AexusStore::open_in_memory().expect("in-memory db"));
+    let runtime = Arc::new(
+        AexusRuntime::boot_with_store_options(
+            store,
+            Arc::new(SessionManager::new()),
+            false,
+            false,
+            false,
+            tokio::runtime::Handle::current(),
+        )
+        .expect("boot isolated runtime"),
+    );
+    let server = IpcServer::bind_and_serve(sock.clone(), Arc::clone(&runtime))
+        .await
+        .expect("bind ipc server");
+
+    // Register local workspace + remote SSH host + remote workspace
+    send_ok(
+        &sock,
+        IpcCommand::WorkspaceOpen {
+            root: ResourceId::local(local_ws_dir.to_string_lossy().into_owned()),
+            name: Some("LocalLiveWS".to_owned()),
+        },
+    )
+    .await;
+
+    let remote_host = HostId::new("gpu-live-box");
+    send_ok(
+        &sock,
+        IpcCommand::HostAdd {
+            spec: HostSpec {
+                id: remote_host.clone(),
+                alias: "gpulive".to_owned(),
+                name: "GPU Live Box".to_owned(),
+                hostname: "10.0.99.8".to_owned(),
+                port: 22,
+                user: Some("researcher".to_owned()),
+                identity_file: None,
+                os: OsKind::Ubuntu,
+                default_dir: Some("/srv/work".to_owned()),
+                source: HostSource::User,
+                proxy_jump: None,
+            },
+        },
+    )
+    .await;
+    send_ok(
+        &sock,
+        IpcCommand::WorkspaceOpen {
+            root: ResourceId::remote(remote_host.clone(), "/srv/work".to_owned()),
+            name: Some("RemoteLiveWS".to_owned()),
+        },
+    )
+    .await;
+
+    let local_cwd = fs::canonicalize(&local_ws_dir)
+        .unwrap_or_else(|_| local_ws_dir.clone())
+        .to_string_lossy()
+        .into_owned();
+
+    // Seed 1 idle local session + 1 live local Antigravity session (pid 42424) + 1 live remote Claude session (pid 53535)
+    let idle_sid = discovered_session_id(EngineKind::Codex, "codex-idle-bg");
+    runtime
+        .sessions
+        .merge_discovered_sessions(vec![DiscoveredSession {
+            engine: EngineKind::Codex,
+            external_session_id: "codex-idle-bg".to_owned(),
+            title: "Idle Historical Codex".to_owned(),
+            cwd: local_cwd.clone(),
+            created_at_ms: 1_700_000_001_000,
+            updated_at_ms: 1_700_000_002_000,
+            source_path: None,
+        }])
+        .await;
+
+    let local_live_sid = discovered_session_id(EngineKind::Antigravity, "agy-live-turn-1");
+    let local_live_ts: i64 = 1_700_000_123_456;
+    assert!(
+        runtime
+            .sessions
+            .set_local_external_activity(vec![LocalLiveSessionActivity {
+                session: DiscoveredSession {
+                    engine: EngineKind::Antigravity,
+                    external_session_id: "agy-live-turn-1".to_owned(),
+                    title: "Live Antigravity Agent".to_owned(),
+                    cwd: local_cwd.clone(),
+                    created_at_ms: 1_700_000_100_000,
+                    updated_at_ms: 1_700_000_110_000,
+                    source_path: None,
+                },
+                pid: Some(42_424),
+                last_activity_at_ms: local_live_ts,
+            }])
+            .await
+    );
+
+    let remote_live_sid =
+        discovered_session_id_for_host(&remote_host, EngineKind::Claude, "claude-remote-turn-1");
+    let remote_live_ts: i64 = 1_700_000_234_567;
+    assert!(
+        runtime
+            .sessions
+            .update_remote_live_activity(
+                &remote_host,
+                vec![RemoteLiveSessionActivity {
+                    session: DiscoveredSession {
+                        engine: EngineKind::Claude,
+                        external_session_id: "claude-remote-turn-1".to_owned(),
+                        title: "Remote Claude Agent".to_owned(),
+                        cwd: "/srv/work/sub".to_owned(),
+                        created_at_ms: 1_700_000_200_000,
+                        updated_at_ms: 1_700_000_210_000,
+                        source_path: None,
+                    },
+                    pid: Some(42_424),
+                    last_activity_at_ms: remote_live_ts,
+                }],
+            )
+            .await
+    );
+
+    // 1. `SessionList(active_only: false)` returns all 3 with exact running states, PIDs, and timestamps.
+    let all_list = send_ok(
+        &sock,
+        IpcCommand::SessionList {
+            engine: None,
+            cwd: None,
+            include_hidden: false,
+            hidden_only: false,
+            active_only: false,
+            workspace_id: None,
+        },
+    )
+    .await;
+    let all_arr = all_list.as_array().unwrap();
+    assert_eq!(all_arr.len(), 3);
+
+    let local_item = all_arr
+        .iter()
+        .find(|s| s["id"] == json!(local_live_sid.as_str()))
+        .expect("local live session in SessionList");
+    assert_eq!(local_item["state"], json!("running"));
+    assert_eq!(local_item["pid"], json!(42_424));
+    assert_eq!(local_item["last_activity_at_ms"], json!(local_live_ts));
+
+    let remote_item = all_arr
+        .iter()
+        .find(|s| s["id"] == json!(remote_live_sid.as_str()))
+        .expect("remote live session in SessionList");
+    assert_eq!(remote_item["state"], json!("running"));
+    assert_eq!(remote_item["pid"], json!(42_424));
+    assert_eq!(remote_item["last_activity_at_ms"], json!(remote_live_ts));
+
+    let idle_item = all_arr
+        .iter()
+        .find(|s| s["id"] == json!(idle_sid.as_str()))
+        .expect("idle session in SessionList");
+    assert_eq!(idle_item["state"], json!("idle"));
+    assert!(idle_item["pid"].is_null());
+
+    // 2. `SessionList(active_only: true)` returns ONLY the 2 running external sessions!
+    let active_only_list = send_ok(
+        &sock,
+        IpcCommand::SessionList {
+            engine: None,
+            cwd: None,
+            include_hidden: false,
+            hidden_only: false,
+            active_only: true,
+            workspace_id: None,
+        },
+    )
+    .await;
+    let active_only_arr = active_only_list.as_array().unwrap();
+    assert_eq!(active_only_arr.len(), 2);
+    for item in active_only_arr {
+        assert_eq!(item["state"], json!("running"));
+        assert_eq!(item["pid"], json!(42_424));
+    }
+
+    // 3. `SessionListActive` returns both external sessions with `Streaming`, `externally_managed == true`, PID, and workspace mapping.
+    let active_snaps: Vec<ActiveSessionSnapshot> = serde_json::from_value(
+        send_ok(
+            &sock,
+            IpcCommand::SessionListActive {
+                engine: None,
+                host: None,
+                workspace_id: None,
+            },
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(active_snaps.len(), 2);
+    // Remote has higher `last_activity_at_ms` -> sorts first!
+    assert_eq!(active_snaps[0].session_id, remote_live_sid);
+    assert_eq!(active_snaps[0].activity, ActiveSessionActivity::Streaming);
+    assert_eq!(active_snaps[0].runtime_mode, SessionRuntimeMode::NativePty);
+    assert!(active_snaps[0].externally_managed);
+    assert_eq!(active_snaps[0].pid, Some(42_424));
+    assert_eq!(active_snaps[0].last_activity_at_ms, remote_live_ts);
+    assert_eq!(
+        active_snaps[0].workspace_name.as_deref(),
+        Some("RemoteLiveWS")
+    );
+
+    assert_eq!(active_snaps[1].session_id, local_live_sid);
+    assert_eq!(active_snaps[1].activity, ActiveSessionActivity::Streaming);
+    assert!(active_snaps[1].externally_managed);
+    assert_eq!(active_snaps[1].pid, Some(42_424));
+    assert_eq!(active_snaps[1].last_activity_at_ms, local_live_ts);
+    assert_eq!(
+        active_snaps[1].workspace_name.as_deref(),
+        Some("LocalLiveWS")
+    );
+
+    let app_status = send_ok(&sock, IpcCommand::AppStatus).await;
+    assert_eq!(app_status["active_sessions"], json!(2));
+    assert_eq!(app_status["total_sessions"], json!(3));
+
+    // Guard against hijacking a session currently running in another external client!
+    let hijack_err = runtime
+        .execute(IpcCommand::SessionOpenNative {
+            session_id: local_live_sid.clone(),
+            cols: Some(80),
+            rows: Some(24),
+            focus: false,
+        })
+        .await
+        .expect_err("SessionOpenNative must refuse externally running session");
+    assert!(
+        hijack_err.contains("already running in another"),
+        "unexpected error: {hijack_err}"
+    );
+
+    // 4. External turns complete -> clear local & remote live tables -> immediate recovery to `idle` + `pid: null`!
+    assert!(runtime.sessions.set_local_external_activity(vec![]).await);
+    assert!(
+        runtime
+            .sessions
+            .update_remote_live_activity(&remote_host, vec![])
+            .await
+    );
+
+    let after_clear_active_only = send_ok(
+        &sock,
+        IpcCommand::SessionList {
+            engine: None,
+            cwd: None,
+            include_hidden: false,
+            hidden_only: false,
+            active_only: true,
+            workspace_id: None,
+        },
+    )
+    .await;
+    assert!(after_clear_active_only.as_array().unwrap().is_empty());
+
+    let after_clear_snaps = send_ok(
+        &sock,
+        IpcCommand::SessionListActive {
+            engine: None,
+            host: None,
+            workspace_id: None,
+        },
+    )
+    .await;
+    assert!(after_clear_snaps.as_array().unwrap().is_empty());
+
+    let after_clear_all = send_ok(
+        &sock,
+        IpcCommand::SessionList {
+            engine: None,
+            cwd: None,
+            include_hidden: false,
+            hidden_only: false,
+            active_only: false,
+            workspace_id: None,
+        },
+    )
+    .await;
+    for s in after_clear_all.as_array().unwrap() {
+        assert_eq!(s["state"], json!("idle"));
+        assert!(s["pid"].is_null());
+    }
+
+    let local_got = send_ok(
+        &sock,
+        IpcCommand::SessionGet {
+            session_id: local_live_sid,
+        },
+    )
+    .await;
+    assert_eq!(local_got["state"], json!("idle"));
+    assert!(local_got["pid"].is_null());
+
+    let remote_got = send_ok(
+        &sock,
+        IpcCommand::SessionGet {
+            session_id: remote_live_sid,
+        },
+    )
+    .await;
+    assert_eq!(remote_got["state"], json!("idle"));
+    assert!(remote_got["pid"].is_null());
+
     server.shutdown().await;
     let _ = fs::remove_dir_all(&temp_dir);
 }

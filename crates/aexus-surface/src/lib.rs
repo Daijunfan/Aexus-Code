@@ -282,4 +282,37 @@ mod tests {
             json!("/tmp/aexus-e2e-live.sock")
         );
     }
+
+    #[test]
+    fn mounted_welcome_surface_syncs_live_registrations_and_idempotent_remount() {
+        let mut host = SurfaceHost::with_builtins();
+        let welcome_id = SurfaceId::new(SURFACE_WELCOME_ID);
+
+        let snap1 = host.mount(&welcome_id).expect("mount welcome");
+        let rev1 = snap1.revision;
+        assert_eq!(rev1, 1);
+
+        // Idempotent remount of already-mounted surface does not double-fire on_mount
+        let snap_same = host.mount(&welcome_id).expect("idempotent mount");
+        assert_eq!(snap_same.revision, rev1);
+
+        // Registering a new surface while welcome is mounted updates Connected Surfaces & bumps revision
+        let counter_id = SurfaceId::new("surface.live-counter");
+        host.register(Box::new(CounterSurface::new("surface.live-counter")))
+            .expect("register counter");
+
+        let snap2 = host.snapshot(&welcome_id).expect("welcome snapshot");
+        assert!(snap2.revision > rev1);
+        let refresh = host
+            .dispatch_action(&welcome_id, "refresh", Value::Null)
+            .expect("refresh welcome");
+        assert_eq!(refresh["connected_surfaces"], json!(3));
+
+        // Unregistering updates Connected Surfaces back to 2
+        host.unregister(&counter_id).expect("unregister counter");
+        let refresh2 = host
+            .dispatch_action(&welcome_id, "refresh", Value::Null)
+            .expect("refresh welcome after unregister");
+        assert_eq!(refresh2["connected_surfaces"], json!(2));
+    }
 }

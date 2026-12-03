@@ -352,3 +352,46 @@ fn vt_actor_search_text_finds_case_insensitive_matches_across_scrollback_and_scr
     assert!(vt.search_text("").is_empty());
     assert!(vt.search_text("nonexistent_needle").is_empty());
 }
+
+#[test]
+fn vt_actor_preserves_nfd_combining_marks_and_wide_char_snapshot_search_columns() {
+    let vt = VtActorHandle::spawn(VtActorConfig {
+        cols: 40,
+        rows: 6,
+        scrollback_lines: 100,
+        channel_capacity: 16,
+    });
+
+    // Decomposed NFD filename (`e` + U+0301) and CJK wide characters (`中文` = 4 columns)
+    vt.feed_bytes("ls cafe\u{0301}.rs\r\n前缀中文匹配后缀".as_bytes().to_vec());
+    let snap = vt.flush_snapshot();
+
+    assert_eq!(snap.rows_data[0].text, "ls cafe\u{0301}.rs");
+    assert_eq!(vt.read_recent_lines(2)[0], "ls cafe\u{0301}.rs");
+    assert_eq!(vt.extract_grid_text_range(0, 3, 0, 9), "cafe\u{0301}.rs");
+
+    // NFD combining query matches exact column span (`cafe\u{0301}` spans cols 3..=6)
+    let nfd_outcome = vt.search_text_detailed("cafe\u{0301}");
+    assert!(!nfd_outcome.timed_out);
+    assert_eq!(nfd_outcome.snapshot_generation, snap.generation);
+    assert_eq!(nfd_outcome.matches.len(), 1);
+    assert_eq!(nfd_outcome.matches[0].grid_line, 0);
+    assert_eq!(nfd_outcome.matches[0].start_col, 3);
+    assert_eq!(nfd_outcome.matches[0].end_col_inclusive, 6);
+    assert_eq!(snap.search_visible_text("cafe\u{0301}"), nfd_outcome.matches);
+
+    // Wide CJK match (`前缀` = cols 0..=3, `中文` = cols 4..=7): actor and snapshot agree 100%
+    let actor_wide = vt.search_text_detailed("中文");
+    let snap_wide = snap.search_text("中文");
+    assert!(!actor_wide.timed_out);
+    assert_eq!(actor_wide.matches, snap_wide);
+    assert_eq!(actor_wide.matches.len(), 1);
+    assert_eq!(actor_wide.matches[0].grid_line, 1);
+    assert_eq!(actor_wide.matches[0].start_col, 4);
+    assert_eq!(actor_wide.matches[0].end_col_inclusive, 7);
+
+    // Zero-match query reports timed_out = false
+    let miss = vt.search_text_detailed("definitely_absent_token");
+    assert!(!miss.timed_out);
+    assert!(miss.matches.is_empty());
+}

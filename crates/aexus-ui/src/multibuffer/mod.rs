@@ -30,20 +30,26 @@ use aexus_review::FileDiff;
 use gpui::prelude::*;
 use gpui::{
     App, Bounds, Context, Entity, FocusHandle, Focusable, MouseButton, Pixels, ScrollHandle,
-    ScrollWheelEvent, SharedString, Subscription, Window, canvas, div,
+    ScrollWheelEvent, SharedString, Subscription, Window, canvas, div, px,
 };
 
 use self::context_menu::DiffContextMenu;
 use self::virtual_list::{
-    EditTarget, HunkAnchor, NoteComposerTarget, StickyHeaderKind, SyntaxRuns, VirtualCacheKey,
-    VirtualRow, compute_virtual_row_window,
+    EditTarget, FILE_HEADER_HEIGHT_PX, HunkAnchor, NoteComposerTarget, RowGrid, StickyHeaderKind,
+    SyntaxRuns, VirtualCacheKey, VirtualRow, compute_virtual_row_window,
 };
 use crate::actions::{
     AddDiffReviewNote, ManageDiffReviewBasket, NextDiffHunk, PrevDiffHunk, SaveAllMultibuffer,
     SendDiffReviewBasket,
 };
 use crate::assets::{codicon, icon};
-use crate::components::{ContextMenuNav, NativeTextInput, TextInputEvent, TextInputOptions};
+use crate::components::tree_row::{
+    composite_rgba_over, ensure_wcag_contrast, snap_px_f32, snap_scaled_px,
+};
+use crate::components::{
+    ContextMenuNav, ModalNav, NativeTextInput, TextInputEvent, TextInputOptions,
+    render_scrollbar_for_scroll_handle,
+};
 use crate::event_bridge::spawn_ui_event_listener;
 use crate::state::{UiRefreshEvent, WorkbenchContext};
 use crate::theme::{hsla_color, rgba_color, sp, ui_font, zoom_from_window};
@@ -56,6 +62,13 @@ const SYNTAX_CACHE_MAX_PER_GEN: usize = 2048;
 pub(crate) enum PendingFocusInput {
     Note,
     RowEdit,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PendingDiscardConfirm {
+    pub(crate) full_path: String,
+    pub(crate) rel_path: String,
+    pub(crate) untracked: bool,
 }
 
 /// Commercial-grade Multi-Diff & Editable ±8 Multibuffer surface.
@@ -74,6 +87,8 @@ pub struct MultibufferView {
     pub(crate) active_hunk_cursor: usize,
     pub(crate) context_menu: Option<DiffContextMenu>,
     pub(crate) context_menu_nav: ContextMenuNav,
+    pub(crate) discard_confirm: Option<PendingDiscardConfirm>,
+    pub(crate) modal_nav: ModalNav,
     pub(crate) editing_row: Option<EditTarget>,
     pub(crate) row_edit_input: Entity<NativeTextInput>,
     pub(crate) note_composer: Option<NoteComposerTarget>,
@@ -179,6 +194,8 @@ impl MultibufferView {
             },
         );
 
+        let modal_nav = ModalNav::new(cx).with_occlusion(Arc::clone(&ctx.occlusion));
+
         Self {
             ctx,
             pair_comparison: pair_compare::PairComparison::new(),
@@ -194,6 +211,8 @@ impl MultibufferView {
             active_hunk_cursor: 0,
             context_menu: None,
             context_menu_nav: ContextMenuNav::new(cx),
+            discard_confirm: None,
+            modal_nav,
             editing_row: None,
             row_edit_input,
             note_composer: None,
@@ -252,7 +271,9 @@ impl MultibufferView {
     }
 
     pub(crate) fn tooltips_suppressed(&self) -> bool {
-        self.context_menu.is_some() || self.ctx.workbench_overlay().is_some()
+        self.context_menu.is_some()
+            || self.discard_confirm.is_some()
+            || self.ctx.workbench_overlay().is_some()
     }
 
     #[inline]
@@ -390,6 +411,7 @@ impl Render for MultibufferView {
             .unwrap_or(false);
         let any_dirty = mb_dirty || self.ctx.doc_store.any_dirty();
 
+        let scale = window.scale_factor().max(1.0);
         let win_zoom = zoom_from_window(window).max(0.5);
         let logical_w = self
             .root_width_px
@@ -414,13 +436,6 @@ impl Render for MultibufferView {
         let sticky_header = self.sticky_header_for_scroll(scroll_top_y);
         let (first_idx, last_idx) = self.visible_row_range(scroll_top_y, viewport_h);
         let top_spacer_h = self.row_offsets_y.get(first_idx).copied().unwrap_or(0.0);
-        let bottom_spacer_h = (self.total_virtual_height
-            - self
-                .row_offsets_y
-                .get(last_idx)
-                .copied()
-                .unwrap_or(self.total_virtual_height))
-        .max(0.0);
 
         let bounds_reg = self.ctx.bounds_registry.clone();
         let origin_slot = Arc::clone(&self.root_origin);
@@ -483,13 +498,14 @@ impl Render for MultibufferView {
                 .child(toolbar);
 
         if let Some(banner) = &self.status_banner {
+            let banner_muted = ensure_wcag_contrast(theme.text_muted, theme.sidebar_bg, 4.55);
             root = root.child(
                 div()
                     .flex_shrink_0()
                     .w_full()
                     .overflow_hidden()
                     .px(sp(12.0))
-                    .py(sp(3.5))
+                    .py(sp(4.0))
                     .bg(rgba_color(theme.sidebar_bg))
                     .border_b_1()
                     .border_color(rgba_color(theme.border_subtle))
@@ -498,15 +514,25 @@ impl Render for MultibufferView {
                     .justify_between()
                     .gap(sp(8.0))
                     .text_size(sp(11.0))
-                    .text_color(rgba_color(theme.text_muted))
-                    .child(div().min_w_0().flex_1().overflow_hidden().whitespace_nowrap().child(SharedString::from(banner.clone())))
+                    .text_color(rgba_color(banner_muted))
                     .child(
                         div()
                             .min_w_0()
+                            .flex_1()
                             .overflow_hidden()
                             .whitespace_nowrap()
-                            .text_size(sp(10.5))
-                            .text_color(rgba_color(theme.text_muted))
+                            .truncate()
+                            .child(SharedString::from(banner.clone())),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .max_w(sp(360.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .truncate()
+                            .text_size(sp(11.0))
+                            .text_color(rgba_color(banner_muted))
                             .child("⌥J/⌥K Hunk · 2×Click Edit · Right-Click Menu · ⇧⌥⌘C Note · ⇧⌥⌘↵ Send"),
                     ),
             );
@@ -514,17 +540,21 @@ impl Render for MultibufferView {
 
         for (i, outcome) in self.save_outcomes.iter().enumerate() {
             if !outcome.ok {
+                let err_bg = composite_rgba_over(theme.diff.deleted_bg, theme.editor_bg);
+                let err_fg = ensure_wcag_contrast(theme.diff.deleted_fg, err_bg, 4.8);
                 root = root.child(
                     div()
                         .id(SharedString::from(format!("save-err-{i}")))
                         .w_full()
+                        .overflow_hidden()
+                        .truncate()
                         .px(sp(12.0))
                         .py(sp(5.0))
-                        .bg(rgba_color(theme.diff.deleted_bg))
+                        .bg(rgba_color(err_bg))
                         .border_b_1()
                         .border_color(rgba_color(theme.status_error))
                         .text_size(sp(TypeScale::TEXT_XS))
-                        .text_color(rgba_color(theme.diff.deleted_fg))
+                        .text_color(rgba_color(err_fg))
                         .child(SharedString::from(format!(
                             "Conflict/Error saving {}: {}",
                             self.relative_display_path(&outcome.resource.path),
@@ -569,6 +599,7 @@ impl Render for MultibufferView {
             );
 
         if self.virtual_rows.is_empty() {
+            let empty_muted = ensure_wcag_contrast(theme.text_muted, theme.editor_bg, 4.55);
             let empty_msg = if self.refresh_in_flight || self.pending_async_refresh {
                 "Loading changes…"
             } else {
@@ -592,26 +623,49 @@ impl Render for MultibufferView {
                     .child(codicon(
                         icon::GIT_COMPARE,
                         28.0,
-                        hsla_color(theme.text_muted),
+                        hsla_color(empty_muted),
                     ))
                     .child(
                         div()
                             .text_size(sp(TypeScale::TEXT_SM))
-                            .text_color(rgba_color(theme.text_muted))
+                            .text_color(rgba_color(empty_muted))
                             .child(empty_msg),
                     ),
             );
         } else {
-            if top_spacer_h > 0.0 {
-                scroll = scroll.child(div().w_full().h(sp(top_spacer_h)).flex_shrink_0());
+            let y_first_phys = snap_px_f32(top_spacer_h * win_zoom, scale);
+            if y_first_phys > 0.0 {
+                scroll = scroll.child(div().w_full().h(px(y_first_phys)).flex_shrink_0());
             }
+            let min_row_h = snap_px_f32(16.0, scale);
             for v_idx in first_idx..last_idx {
                 if let Some(row) = self.virtual_rows.get(v_idx) {
-                    scroll = scroll.child(self.render_virtual_row(v_idx, row, &theme, is_dark, cx));
+                    let off0 = self.row_offsets_y.get(v_idx).copied().unwrap_or(0.0);
+                    let off1 = self
+                        .row_offsets_y
+                        .get(v_idx + 1)
+                        .copied()
+                        .unwrap_or_else(|| off0 + row.height_px());
+                    let y0 = snap_px_f32(off0 * win_zoom, scale);
+                    let y1 = snap_px_f32(off1 * win_zoom, scale);
+                    let grid = RowGrid::new(win_zoom, scale, px((y1 - y0).max(min_row_h)));
+                    scroll = scroll.child(
+                        self.render_virtual_row(v_idx, row, grid, &theme, is_dark, cx),
+                    );
                 }
             }
-            if bottom_spacer_h > 0.0 {
-                scroll = scroll.child(div().w_full().h(sp(bottom_spacer_h)).flex_shrink_0());
+            let y_last_phys = snap_px_f32(
+                self.row_offsets_y
+                    .get(last_idx)
+                    .copied()
+                    .unwrap_or(self.total_virtual_height)
+                    * win_zoom,
+                scale,
+            );
+            let total_phys = snap_px_f32(self.total_virtual_height * win_zoom, scale);
+            let bottom_phys = (total_phys - y_last_phys).max(0.0);
+            if bottom_phys > 0.0 {
+                scroll = scroll.child(div().w_full().h(px(bottom_phys)).flex_shrink_0());
             }
         }
 
@@ -637,9 +691,15 @@ impl Render for MultibufferView {
             .flex_col()
             .overflow_hidden()
             .child(vp_probe)
-            .child(scroll);
+            .child(scroll)
+            .child(render_scrollbar_for_scroll_handle(theme, &self.scroll_handle));
 
         if let Some(ref sticky) = sticky_header {
+            let sticky_grid = RowGrid::new(
+                win_zoom,
+                scale,
+                snap_scaled_px(FILE_HEADER_HEIGHT_PX, win_zoom, scale),
+            );
             viewport_box = viewport_box.child(
                 div()
                     .id("multibuffer-sticky-header")
@@ -647,7 +707,7 @@ impl Render for MultibufferView {
                     .top_0()
                     .left_0()
                     .right_0()
-                    .child(self.render_sticky_header(sticky, &theme, is_dark, cx)),
+                    .child(self.render_sticky_header(sticky, sticky_grid, &theme, is_dark, cx)),
             );
         }
 
@@ -658,6 +718,13 @@ impl Render for MultibufferView {
             ));
         } else {
             self.context_menu_nav.mark_closed();
+        }
+        if let Some(pending) = self.discard_confirm.clone() {
+            root = root.child(gpui::deferred(
+                self.render_discard_confirm_modal(&pending, window, &theme, cx),
+            ));
+        } else {
+            self.modal_nav.mark_closed();
         }
         root.into_any_element()
     }

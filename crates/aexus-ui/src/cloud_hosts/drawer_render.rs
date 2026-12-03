@@ -256,10 +256,11 @@ impl CloudHostsView {
                             )),
                     )
                     .when_some(drawer.quick_paste_feedback.clone(), |el, msg| {
+                        let fb_col = theme.accent.ensure_min_contrast(theme.sidebar_bg, 4.5);
                         el.child(
                             div()
-                                .text_size(sp(10.5))
-                                .text_color(rgba_color(theme.accent))
+                                .text_size(sp(11.0))
+                                .text_color(rgba_color(fb_col))
                                 .child(SharedString::from(msg)),
                         )
                     }),
@@ -387,7 +388,7 @@ impl CloudHostsView {
                                     .flex()
                                     .items_center()
                                     .gap(sp(4.0))
-                                    .text_size(sp(10.5))
+                                    .text_size(sp(11.0))
                                     .text_color(rgba_color(theme.text_secondary))
                                     .on_mouse_down(
                                         MouseButton::Left,
@@ -452,14 +453,18 @@ impl CloudHostsView {
                             .h(sp(28.0))
                             .px(sp(9.0))
                             .rounded(px(Radii::SM))
-                            .bg(rgba_color(theme.button_sec_bg))
+                            .bg(rgba_color(if theme.appearance.is_dark() {
+                                aexus_design::ColorRgba::from_rgb(0x313131)
+                            } else {
+                                theme.button_sec_bg
+                            }))
                             .hover(|s| s.bg(rgba_color(theme.toolbar_hover_bg)))
                             .border_1()
                             .border_color(rgba_color(theme.border_subtle))
                             .flex()
                             .items_center()
                             .gap(sp(5.0))
-                            .text_size(sp(11.5))
+                            .text_size(sp(12.0))
                             .text_color(rgba_color(theme.text_primary))
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -593,19 +598,24 @@ fn drawer_sec_btn(
     theme: &ThemeTokens,
     on_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
+    let sec_bg = if theme.appearance.is_dark() {
+        aexus_design::ColorRgba::from_rgb(0x313131)
+    } else {
+        theme.button_sec_bg
+    };
     div()
         .id(id)
         .cursor_pointer()
         .h(sp(26.0))
         .px(sp(9.0))
         .rounded(px(Radii::SM))
-        .bg(rgba_color(theme.button_sec_bg))
+        .bg(rgba_color(sec_bg))
         .hover(|s| s.bg(rgba_color(theme.toolbar_hover_bg)))
         .border_1()
         .border_color(rgba_color(theme.border_subtle))
         .flex()
         .items_center()
-        .text_size(sp(11.5))
+        .text_size(sp(12.0))
         .text_color(rgba_color(theme.text_primary))
         .on_mouse_down(MouseButton::Left, on_click)
         .child(label)
@@ -614,7 +624,7 @@ fn drawer_sec_btn(
 
 fn field_label(text: &'static str, theme: &ThemeTokens) -> AnyElement {
     div()
-        .text_size(sp(11.0))
+        .text_size(sp(11.5))
         .font_weight(FontWeight::MEDIUM)
         .text_color(rgba_color(theme.text_secondary))
         .child(text)
@@ -627,6 +637,7 @@ fn field_block(
     error: Option<&str>,
     theme: &ThemeTokens,
 ) -> AnyElement {
+    let err_fg = theme.status_error.ensure_min_contrast(theme.sidebar_bg, 4.5);
     div()
         .flex_1()
         .min_w_0()
@@ -638,8 +649,8 @@ fn field_block(
         .when_some(error, |el, msg| {
             el.child(
                 div()
-                    .text_size(sp(10.5))
-                    .text_color(rgba_color(theme.status_error))
+                    .text_size(sp(11.0))
+                    .text_color(rgba_color(err_fg))
                     .child(SharedString::from(msg.to_owned())),
             )
         })

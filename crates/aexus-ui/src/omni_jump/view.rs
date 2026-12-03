@@ -33,7 +33,7 @@ use crate::components::{
     NativeTextInput, TextInputEvent, TextInputOptions, render_scrollbar_for_scroll_handle,
 };
 use crate::event_bridge::spawn_ui_event_listener;
-use crate::state::{FocusTarget, UiRefreshEvent, WorkbenchContext};
+use crate::state::{FocusTarget, OverlaySlot, UiRefreshEvent, WorkbenchContext};
 use crate::theme::{ICON_ROW_PX, ThemePalette, hsla_color, rgba_color, sp, ui_font};
 use crate::ui_utils::file_icon_spec;
 
@@ -92,6 +92,12 @@ pub struct OmniJumpView {
 
 impl EventEmitter<OmniJumpEvent> for OmniJumpView {}
 
+impl Drop for OmniJumpView {
+    fn drop(&mut self) {
+        self.ctx.occlusion.set_slot(OverlaySlot::OmniJump, false);
+    }
+}
+
 impl Focusable for OmniJumpView {
     fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
         self.focus_handle.clone()
@@ -140,6 +146,7 @@ impl OmniJumpView {
                         | UiRefreshEvent::EditorChanged
                         | UiRefreshEvent::LayoutChanged
                         | UiRefreshEvent::SessionChanged
+                        | UiRefreshEvent::ActiveSessionsChanged
                         | UiRefreshEvent::HostsChanged
                         | UiRefreshEvent::ThemeChanged
                 )
@@ -150,7 +157,7 @@ impl OmniJumpView {
                     match ev {
                         UiRefreshEvent::WorkspaceChanged => ws = true,
                         UiRefreshEvent::EditorChanged | UiRefreshEvent::LayoutChanged => ed = true,
-                        UiRefreshEvent::SessionChanged => sess = true,
+                        UiRefreshEvent::SessionChanged | UiRefreshEvent::ActiveSessionsChanged => sess = true,
                         UiRefreshEvent::HostsChanged => hosts = true,
                         _ => {}
                     }
@@ -230,6 +237,7 @@ impl OmniJumpView {
             self.saved_focus_target = Some(self.ctx.focused_target());
         }
         self.open = true;
+        self.ctx.occlusion.set_slot(OverlaySlot::OmniJump, true);
         self.pending_focus_input = true;
         self.default_prefix = default_prefix;
         self.parse_query(initial_query);
@@ -268,6 +276,7 @@ impl OmniJumpView {
 
     pub fn close_overlay(&mut self, cx: &mut Context<Self>) {
         self.open = false;
+        self.ctx.occlusion.set_slot(OverlaySlot::OmniJump, false);
         self.query_task = None;
         self.pending_focus_input = false;
         self.saved_focus_handle = None;
@@ -281,6 +290,7 @@ impl OmniJumpView {
         let saved = self.saved_focus_handle.take();
         let target = self.saved_focus_target.take();
         self.open = false;
+        self.ctx.occlusion.set_slot(OverlaySlot::OmniJump, false);
         self.query_task = None;
         self.pending_focus_input = false;
         self.ctx.bounds_registry.remove_bounds("omni-jump-overlay");
@@ -606,15 +616,19 @@ impl OmniJumpView {
             && entry.item.target_uri != "aexus-cmd://editor.goto-line"
         {
             self.open = false;
+            self.ctx.occlusion.set_slot(OverlaySlot::OmniJump, false);
             self.ctx.bounds_registry.remove_bounds("omni-jump-overlay");
             if let Some(prev_fh) = restored {
                 window.focus(&prev_fh);
             }
+            cx.emit(OmniJumpEvent::Dismissed);
         } else {
             self.saved_focus_handle = restored;
         }
         match activate_jump_item(&self.ctx, &self.parsed_query, &entry.item, entry.target_column, window, cx) {
             ActivationOutcome::ReplaceQuery(next_query) => {
+                self.open = true;
+                self.ctx.occlusion.set_slot(OverlaySlot::OmniJump, true);
                 self.parsed_query = parse_omni_query(&next_query);
                 self.input.update(cx, |inp, cx| {
                     inp.set_text(next_query, cx);
@@ -625,6 +639,7 @@ impl OmniJumpView {
             }
             ActivationOutcome::CloseWithoutFocusRestore => {
                 self.open = false;
+                self.ctx.occlusion.set_slot(OverlaySlot::OmniJump, false);
                 self.saved_focus_handle = None;
                 self.ctx.bounds_registry.remove_bounds("omni-jump-overlay");
                 cx.emit(OmniJumpEvent::Dismissed);
@@ -649,19 +664,33 @@ impl OmniJumpView {
         }
     }
 
-    fn render_row_icon(&self, item: &JumpItem, is_dark: bool, icon_col: ColorRgba) -> Option<AnyElement> {
+    fn render_row_icon(
+        &self,
+        item: &JumpItem,
+        is_dark: bool,
+        selected: bool,
+        row_bg: ColorRgba,
+        icon_col: ColorRgba,
+    ) -> Option<AnyElement> {
         match item.kind {
             JumpItemKind::File => {
                 let (path, col) = file_icon_spec(&item.title, is_dark);
-                Some(codicon(path, ICON_ROW_PX, hsla_color(col)).into_any_element())
+                let safe_col = if selected && !is_dark {
+                    ColorRgba::from_rgb(0xFFFFFF)
+                } else if selected {
+                    col.ensure_min_contrast(row_bg, 4.8)
+                } else {
+                    col.ensure_min_contrast(row_bg, 4.5)
+                };
+                Some(codicon(path, ICON_ROW_PX, hsla_color(safe_col)).into_any_element())
             }
             JumpItemKind::Session => {
                 let eng = self.session_engines.get(&item.target_uri).copied().unwrap_or(EngineKind::Claude);
-                Some(color_svg_icon(engine_icon_path(eng, is_dark), ICON_ROW_PX).into_any_element())
+                Some(color_svg_icon(engine_icon_path(eng, is_dark || selected), ICON_ROW_PX).into_any_element())
             }
             JumpItemKind::Host => {
                 let os = self.host_os_kinds.get(&item.target_uri).copied().unwrap_or(OsIconKind::Linux);
-                Some(color_svg_icon(os_icon_path(os, is_dark), ICON_ROW_PX).into_any_element())
+                Some(color_svg_icon(os_icon_path(os, is_dark || selected), ICON_ROW_PX).into_any_element())
             }
             JumpItemKind::Workspace => Some(codicon(icon::FOLDER, ICON_ROW_PX, hsla_color(icon_col)).into_any_element()),
             JumpItemKind::Terminal => Some(codicon(icon::TERMINAL, ICON_ROW_PX, hsla_color(icon_col)).into_any_element()),
@@ -674,23 +703,7 @@ impl OmniJumpView {
     fn render_entry_row(&self, idx: usize, entry: &RenderEntry, palette: ThemePalette, cx: &mut Context<Self>) -> AnyElement {
         let selected = idx == self.selected_index;
         let (is_dark, t) = (palette.is_dark, palette.tokens);
-        let selected_fg = t.list_active_selection_fg;
-        let selected_is_light_fg = ((selected_fg.0 >> 24) & 0xFF) > 200
-            && ((selected_fg.0 >> 16) & 0xFF) > 200
-            && ((selected_fg.0 >> 8) & 0xFF) > 200;
-        let match_fg = if selected {
-            if selected_is_light_fg {
-                if is_dark { ColorRgba::from_rgb(0x2AAAF5) } else { ColorRgba::from_rgb(0xFFFFFF) }
-            } else {
-                ColorRgba::from_rgb(0x0066BF)
-            }
-        } else if is_dark {
-            ColorRgba::from_rgb(0x2AAAF5)
-        } else {
-            ColorRgba::from_rgb(0x0066BF)
-        };
-        let title_fg = if selected { selected_fg } else { t.text_primary };
-        let sub_fg = if selected { selected_fg.with_alpha(0.75) } else { t.text_muted };
+        let (row_bg, title_fg, sub_fg, match_fg, badge_fg) = quick_input_row_colors(is_dark, selected, &t);
         let keycaps = if entry.item.kind == JumpItemKind::Command { shortcut_keycaps(&entry.item.target_uri) } else { &[] };
 
         let left = if entry.item.kind == JumpItemKind::Command {
@@ -743,7 +756,7 @@ impl OmniJumpView {
         } else {
             let title_el = render_highlighted_text(&entry.item.title, &entry.title_ranges, title_fg, match_fg, 12.5, selected);
             let mut row_left = div().min_w_0().flex_1().flex().items_center().gap(sp(6.0)).overflow_hidden();
-            if let Some(icon_el) = self.render_row_icon(&entry.item, is_dark, title_fg) {
+            if let Some(icon_el) = self.render_row_icon(&entry.item, is_dark, selected, row_bg, title_fg) {
                 row_left = row_left.child(icon_el);
             }
             row_left = row_left.child(if entry.sub_display.is_some() {
@@ -752,37 +765,95 @@ impl OmniJumpView {
                 title_el.flex_1()
             });
             if let Some(sub) = &entry.sub_display {
-                row_left = row_left.child(render_highlighted_text(sub, &entry.sub_ranges, sub_fg, match_fg, 11.0, false).flex_1());
+                row_left = row_left.child(render_highlighted_text(sub, &entry.sub_ranges, sub_fg, match_fg, 11.5, false).flex_1());
             }
             row_left
         };
 
-        let mut right = div().flex_shrink_0().flex().items_center().gap(sp(3.0));
-        if entry.is_active_tab {
-            right = right.child(
-                div().px(sp(4.0)).py(px(0.5)).rounded(px(Radii::XS))
-                    .bg(if selected && selected_is_light_fg { rgba_color(ColorRgba::from_rgba(255, 255, 255, 45)) } else { rgba_color(t.kbd_bg) })
-                    .text_size(sp(10.0)).text_color(rgba_color(sub_fg)).child("active"),
-            );
-        } else if entry.is_open_tab && entry.item.kind == JumpItemKind::File {
-            right = right.child(div().text_size(sp(10.5)).text_color(rgba_color(sub_fg)).child("recently opened"));
-        }
-        for k in keycaps {
-            let (k_bg, k_border, k_fg) = if selected && selected_is_light_fg {
+        let mut right = div().flex_shrink_0().flex().items_center().gap(sp(4.0));
+        if entry.item.kind == JumpItemKind::Session
+            && let Some(&eng) = self.session_engines.get(&entry.item.target_uri)
+        {
+            let (eng_bg, eng_border) = if selected {
                 (
-                    rgba_color(ColorRgba::from_rgba(255, 255, 255, 40)),
-                    rgba_color(ColorRgba::from_rgba(255, 255, 255, 70)),
-                    rgba_color(selected_fg),
+                    rgba_color(ColorRgba::from_rgba(255, 255, 255, 34)),
+                    rgba_color(ColorRgba::from_rgba(255, 255, 255, 84)),
                 )
+            } else if is_dark {
+                (rgba_color(ColorRgba::from_rgb(0x2B2B2B)), rgba_color(t.border_subtle))
             } else {
-                (rgba_color(t.kbd_bg), rgba_color(t.kbd_border), rgba_color(if selected { selected_fg } else { t.text_muted }))
+                (rgba_color(ColorRgba::from_rgb(0xEAEAEA)), rgba_color(t.border_subtle))
             };
             right = right.child(
-                div().px(sp(4.0)).py(px(0.5)).rounded(px(Radii::XS))
+                div()
+                    .px(sp(5.0))
+                    .h(sp(17.0))
+                    .rounded(px(Radii::XS))
+                    .bg(eng_bg)
+                    .border_1()
+                    .border_color(eng_border)
+                    .flex()
+                    .items_center()
+                    .text_size(sp(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgba_color(badge_fg))
+                    .child(eng.display_name()),
+            );
+        }
+        if entry.is_active_tab {
+            let act_bg = if selected {
+                rgba_color(ColorRgba::from_rgba(255, 255, 255, 42))
+            } else {
+                rgba_color(t.kbd_bg)
+            };
+            right = right.child(
+                div()
+                    .px(sp(5.0))
+                    .h(sp(17.0))
+                    .rounded(px(Radii::XS))
+                    .bg(act_bg)
+                    .flex()
+                    .items_center()
+                    .text_size(sp(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgba_color(badge_fg))
+                    .child("active"),
+            );
+        } else if entry.is_open_tab && entry.item.kind == JumpItemKind::File {
+            right = right.child(
+                div()
+                    .text_size(sp(11.0))
+                    .text_color(rgba_color(sub_fg))
+                    .child("recently opened"),
+            );
+        }
+        for k in keycaps {
+            let (k_bg, k_border, k_fg) = if selected {
+                (
+                    rgba_color(ColorRgba::from_rgba(255, 255, 255, 38)),
+                    rgba_color(ColorRgba::from_rgba(255, 255, 255, 82)),
+                    rgba_color(title_fg),
+                )
+            } else {
+                (
+                    rgba_color(t.kbd_bg),
+                    rgba_color(t.kbd_border),
+                    rgba_color(t.text_secondary),
+                )
+            };
+            right = right.child(
+                div()
+                    .px(sp(4.5))
+                    .h(sp(17.0))
+                    .rounded(px(Radii::XS))
                     .bg(k_bg)
                     .border_1()
                     .border_color(k_border)
-                    .text_size(sp(10.0)).text_color(k_fg)
+                    .flex()
+                    .items_center()
+                    .text_size(sp(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(k_fg)
                     .child(*k),
             );
         }
@@ -792,7 +863,7 @@ impl OmniJumpView {
             .debug_selector(move || format!("omni-row-{idx}"))
             .cursor_pointer().w_full().h(sp(ROW_HEIGHT_PX)).px(sp(8.0)).rounded(px(3.0))
             .flex().items_center().justify_between().gap(sp(8.0))
-            .bg(if selected { palette.list_active_selection_bg() } else { gpui::rgba(0x0000_0000) })
+            .bg(if selected { rgba_color(row_bg) } else { gpui::rgba(0x0000_0000) })
             .hover(move |s| if selected { s } else { s.bg(palette.list_hover_bg()) })
             .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
@@ -814,6 +885,18 @@ impl Render for OmniJumpView {
         }
         let theme = self.ctx.theme();
         let palette = ThemePalette::from_tokens(theme);
+        let quick_input_bg = if palette.is_dark {
+            ColorRgba::from_rgb(0x222222)
+        } else {
+            ColorRgba::from_rgb(0xF8F8F8)
+        };
+        let quick_input_border = if palette.is_dark {
+            ColorRgba::from_rgb(0x454545)
+        } else {
+            ColorRgba::from_rgb(0xCECECE)
+        };
+        let group_hdr_fg = rgba_color(theme.accent.ensure_min_contrast(quick_input_bg, 4.8));
+
         let mut list_col = div()
             .id("omni-jump-results").w_full().max_h(sp(LIST_MAX_HEIGHT_PX)).overflow_y_scroll()
             .track_scroll(&self.results_scroll_handle).p(px(4.0)).flex().flex_col();
@@ -832,23 +915,12 @@ impl Render for OmniJumpView {
                 if let Some(hdr) = entry.group_header {
                     list_col = list_col.child(
                         div().w_full().h(sp(GROUP_HEADER_HEIGHT_PX)).px(sp(10.0)).flex().items_center()
-                            .text_size(sp(10.5)).font_weight(FontWeight::SEMIBOLD).text_color(palette.text_muted()).child(hdr),
+                            .text_size(sp(11.0)).font_weight(FontWeight::SEMIBOLD).text_color(group_hdr_fg).child(hdr),
                     );
                 }
                 list_col = list_col.child(self.render_entry_row(idx, entry, palette, cx));
             }
         }
-
-        let quick_input_bg = if palette.is_dark {
-            ColorRgba::from_rgb(0x222222)
-        } else {
-            ColorRgba::from_rgb(0xF8F8F8)
-        };
-        let quick_input_border = if palette.is_dark {
-            ColorRgba::from_rgb(0x313131)
-        } else {
-            ColorRgba::from_rgb(0xE5E5E5)
-        };
 
         let panel = div()
             .id("omni-jump-overlay").debug_selector(|| "omni-jump-overlay".to_owned())
@@ -878,5 +950,92 @@ impl Render for OmniJumpView {
                 this.dismiss_in_window(w, cx);
             }))
             .child(panel).into_any_element()
+    }
+}
+
+/// Resolves `(row_bg, title_fg, sub_fg, match_fg, badge_fg)` for Official VS Code QuickInput rows,
+/// guaranteeing WCAG >= 4.5:1 contrast across both selected (`#04395E` Dark / `#005FB8` Light)
+/// and unselected (`#222222` Dark / `#F8F8F8` Light) states with zero blue-on-blue collisions.
+fn quick_input_row_colors(
+    is_dark: bool,
+    selected: bool,
+    t: &aexus_design::ThemeTokens,
+) -> (ColorRgba, ColorRgba, ColorRgba, ColorRgba, ColorRgba) {
+    if selected {
+        if is_dark {
+            let row_bg = ColorRgba::from_rgb(0x04395E);
+            (
+                row_bg,
+                ColorRgba::from_rgb(0xFFFFFF),
+                ColorRgba::from_rgb(0xDCEBFA),
+                ColorRgba::from_rgb(0x75BEFF),
+                ColorRgba::from_rgb(0xFFFFFF),
+            )
+        } else {
+            let row_bg = ColorRgba::from_rgb(0x005FB8);
+            (
+                row_bg,
+                ColorRgba::from_rgb(0xFFFFFF),
+                ColorRgba::from_rgb(0xF0F6FC),
+                ColorRgba::from_rgb(0xFFFFFF),
+                ColorRgba::from_rgb(0xFFFFFF),
+            )
+        }
+    } else {
+        let row_bg = if is_dark {
+            ColorRgba::from_rgb(0x222222)
+        } else {
+            ColorRgba::from_rgb(0xF8F8F8)
+        };
+        let match_fg = t.accent.ensure_min_contrast(row_bg, 4.8);
+        let badge_bg = if is_dark {
+            ColorRgba::from_rgb(0x2B2B2B)
+        } else {
+            ColorRgba::from_rgb(0xEAEAEA)
+        };
+        let badge_fg = t.accent.ensure_min_contrast(badge_bg, 4.8);
+        (row_bg, t.text_primary, t.text_muted, match_fg, badge_fg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aexus_design::ThemeTokens;
+
+    #[test]
+    fn quick_input_selected_and_unselected_colors_exceed_wcag_aa() {
+        let dark = ThemeTokens::dark();
+        let light = ThemeTokens::light();
+
+        for (name, is_dark, tokens) in [("dark", true, &dark), ("light", false, &light)] {
+            for selected in [false, true] {
+                let (bg, title_fg, sub_fg, match_fg, badge_fg) =
+                    quick_input_row_colors(is_dark, selected, tokens);
+                assert!(
+                    title_fg.contrast_ratio(bg) >= 4.5,
+                    "{name} selected={selected} title_fg contrast {:.2} < 4.5",
+                    title_fg.contrast_ratio(bg)
+                );
+                assert!(
+                    sub_fg.contrast_ratio(bg) >= 4.5,
+                    "{name} selected={selected} sub_fg contrast {:.2} < 4.5",
+                    sub_fg.contrast_ratio(bg)
+                );
+                assert!(
+                    match_fg.contrast_ratio(bg) >= 4.5,
+                    "{name} selected={selected} match_fg contrast {:.2} < 4.5",
+                    match_fg.contrast_ratio(bg)
+                );
+                if selected {
+                    let badge_eff_bg = ColorRgba::from_rgba(255, 255, 255, 34).blend_over(bg);
+                    assert!(
+                        badge_fg.contrast_ratio(badge_eff_bg) >= 4.5,
+                        "{name} selected badge_fg contrast {:.2} < 4.5",
+                        badge_fg.contrast_ratio(badge_eff_bg)
+                    );
+                }
+            }
+        }
     }
 }

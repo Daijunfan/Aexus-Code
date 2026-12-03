@@ -484,3 +484,169 @@ fn writer_coalesced_batch_transaction_and_error_isolation() {
         elapsed.as_secs_f64() * 1000.0
     );
 }
+
+#[test]
+fn zombie_running_state_reset_on_reopen_and_corrupt_row_resilience() {
+    use rusqlite::Connection;
+
+    let tmp = TempDirGuard::new("zombie-running");
+    let db_path = tmp.path().join("zombie.db");
+
+    let running_sid = SessionId::new("sess-crashed-running");
+    let idle_sid = SessionId::new("sess-clean-idle");
+    let err_sid = SessionId::new("sess-error");
+
+    {
+        let store = AexusStore::open(&db_path).unwrap();
+        let mut s_run = sample_session("sess-crashed-running", "Crashed Turn", EngineKind::Claude);
+        s_run.state = SessionState::Running;
+        store.upsert_session(&s_run).unwrap();
+        // While live in the same process, Running state is preserved
+        assert_eq!(
+            store.get_session(&running_sid).unwrap().unwrap().state,
+            SessionState::Running
+        );
+
+        let s_idle = sample_session("sess-clean-idle", "Clean Idle", EngineKind::Codex);
+        store.upsert_session(&s_idle).unwrap();
+
+        let mut s_err = sample_session("sess-error", "Errored", EngineKind::Opencode);
+        s_err.state = SessionState::Error;
+        store.upsert_session(&s_err).unwrap();
+        store.flush().unwrap();
+    }
+
+    // Inject malformed effort / context_chips_json / session_event row to verify graceful resilience
+    {
+        let raw_conn = Connection::open(&db_path).unwrap();
+        raw_conn
+            .execute(
+                "UPDATE sessions SET effort = 'legacy-unknown-tier', context_chips_json = '{bad-json' WHERE id = ?1",
+                [idle_sid.as_str()],
+            )
+            .unwrap();
+        raw_conn
+            .execute(
+                "INSERT INTO session_events (session_id, seq, timestamp_ms, kind_json) VALUES (?1, 1, 100, '{corrupt')",
+                [idle_sid.as_str()],
+            )
+            .unwrap();
+        raw_conn
+            .execute(
+                r#"INSERT INTO session_events (session_id, seq, timestamp_ms, kind_json) VALUES (?1, 2, 101, '{"type":"user_message","text":"kept","chips":[]}')"#,
+                [idle_sid.as_str()],
+            )
+            .unwrap();
+    }
+
+    // Reopening from disk normalizes zombie 'running' -> SessionState::Idle while keeping Error intact
+    let reopened = AexusStore::open(&db_path).unwrap();
+    assert_eq!(
+        reopened.get_session(&running_sid).unwrap().unwrap().state,
+        SessionState::Idle
+    );
+    assert_eq!(
+        reopened.get_session(&err_sid).unwrap().unwrap().state,
+        SessionState::Error
+    );
+
+    let idle_loaded = reopened.get_session(&idle_sid).unwrap().unwrap();
+    assert_eq!(idle_loaded.effort, None);
+    assert!(idle_loaded.context_chips.is_empty());
+    assert_eq!(reopened.list_sessions().unwrap().len(), 3);
+
+    let events = reopened.list_session_events(&idle_sid, None, None).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].seq, 2);
+}
+
+#[test]
+fn zombie_detached_reset_writer_drop_flush_override_sync_and_u64_saturation() {
+    let tmp = TempDirGuard::new("detached-and-overflow");
+    let db_path = tmp.path().join("detached.db");
+    let ws_id = WorkspaceId::new("ws-persist");
+    let detached_sid = SessionId::new("sess-crashed-detached");
+    let overflow_sid = SessionId::new("sess-u64-saturation");
+
+    {
+        let store = AexusStore::open(&db_path).unwrap();
+        let mut s_det = sample_session("sess-crashed-detached", "Raw Detached Title", EngineKind::Antigravity);
+        s_det.state = SessionState::Detached;
+        s_det.pid = Some(42424);
+        s_det.last_activity_at_ms = Some(1_700_000_099_000);
+        s_det.external_session_id = Some("agy-det-1".into());
+        store.upsert_session(&s_det).unwrap();
+
+        // Apply custom_title, pinned, and workspace_id via session_overrides + async upsert without explicit flush()
+        store
+            .set_session_custom_title(
+                &detached_sid,
+                EngineKind::Antigravity,
+                &HostId::local(),
+                Some("agy-det-1"),
+                Some("Pinned Detached Custom Title".into()),
+            )
+            .unwrap();
+        store
+            .set_session_pinned(&detached_sid, EngineKind::Antigravity, &HostId::local(), true)
+            .unwrap();
+        store
+            .assign_session_workspace(
+                &detached_sid,
+                EngineKind::Antigravity,
+                &HostId::local(),
+                Some(&ws_id),
+                None,
+            )
+            .unwrap();
+        // Async upsert with stale custom_title = None and transient pid/last_activity_at_ms must NOT clobber overrides
+        store.upsert_session_async(&s_det).unwrap();
+
+        let mut s_ovf = sample_session("sess-u64-saturation", "Overflow Guard", EngineKind::Codex);
+        s_ovf.context_used_tokens = u64::MAX;
+        s_ovf.context_window_tokens = u64::MAX;
+        store.upsert_session_async(&s_ovf).unwrap();
+        store
+            .append_session_events_async(&[SessionEvent {
+                seq: u64::MAX,
+                session_id: overflow_sid.clone(),
+                timestamp_ms: 1_700_000_100_000,
+                kind: SessionEventKind::UserMessage {
+                    text: "extreme seq".into(),
+                    chips: vec![],
+                },
+            }])
+            .unwrap();
+        // Intentionally omit `store.flush()`: `StoreWriter::drop` must drain queued async jobs cleanly without deadlock.
+    }
+
+    let reopened = AexusStore::open(&db_path).unwrap();
+    let det_loaded = reopened.get_session(&detached_sid).unwrap().unwrap();
+    assert_eq!(det_loaded.state, SessionState::Idle);
+    assert_eq!(det_loaded.pid, None);
+    assert_eq!(det_loaded.last_activity_at_ms, None);
+    assert_eq!(
+        det_loaded.custom_title.as_deref(),
+        Some("Pinned Detached Custom Title")
+    );
+    assert_eq!(det_loaded.effective_title(), "Pinned Detached Custom Title");
+    assert!(det_loaded.pinned);
+    assert_eq!(det_loaded.workspace_id, Some(ws_id.clone()));
+
+    let ov = reopened.get_session_override(&detached_sid).unwrap().unwrap();
+    assert_eq!(
+        ov.custom_title.as_deref(),
+        Some("Pinned Detached Custom Title")
+    );
+    assert!(ov.pinned);
+    assert_eq!(ov.workspace_id, Some(ws_id));
+
+    let ovf_loaded = reopened.get_session(&overflow_sid).unwrap().unwrap();
+    assert_eq!(ovf_loaded.context_used_tokens, i64::MAX as u64);
+    assert_eq!(ovf_loaded.context_window_tokens, i64::MAX as u64);
+    let ovf_events = reopened
+        .list_session_events(&overflow_sid, None, None)
+        .unwrap();
+    assert_eq!(ovf_events.len(), 1);
+    assert_eq!(ovf_events[0].seq, i64::MAX as u64);
+}

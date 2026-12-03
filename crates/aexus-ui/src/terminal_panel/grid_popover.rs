@@ -2,11 +2,12 @@
 //! Focused Pane Host Switcher popover for [`TerminalGridView`].
 
 use aexus_contract::HostId;
+use aexus_design::ColorRgba;
 use aexus_design::geometry::PANEL_HEADER_HEIGHT_PX;
 use aexus_terminal::TerminalGridPreset;
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, BoxShadow, Context, MouseButton, SharedString, Window, div, hsla, point, px, rgb,
+    AnyElement, BoxShadow, Context, FontWeight, MouseButton, SharedString, Window, div, hsla, point, px, rgb,
 };
 
 use crate::assets::{codicon, color_svg_icon, icon, os_icon_path};
@@ -75,6 +76,12 @@ impl TerminalGridView {
             matrix_grid = matrix_grid.child(mrow);
         }
 
+        let sec_pill_bg = if is_dark {
+            ColorRgba::from_rgb(0x313131)
+        } else {
+            t.button_sec_bg
+        };
+
         // Preset buttons (`1×1`..`4×4`, `4px` radius)
         let mut preset_row = div().flex().flex_wrap().items_center().gap(sp(4.0));
         for preset in TerminalGridPreset::ALL {
@@ -91,7 +98,22 @@ impl TerminalGridView {
                     .rounded(px(4.0))
                     .cursor_pointer()
                     .text_size(sp(11.0))
-                    .bg(rgba_color(if active { t.button_bg } else { t.button_sec_bg }))
+                    .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                    .bg(rgba_color(if active { t.button_bg } else { sec_pill_bg }))
+                    .border_1()
+                    .border_color(rgba_color(if active {
+                        t.border_focus
+                    } else {
+                        t.border_subtle
+                    }))
+                    .hover(move |s| {
+                        s.bg(rgba_color(if active {
+                            t.button_hover_bg
+                        } else {
+                            t.toolbar_hover_bg
+                        }))
+                    })
+                    .active(move |s| s.bg(rgba_color(t.toolbar_active_bg)))
                     .text_color(if active {
                         rgb(0xFFFFFF)
                     } else {
@@ -130,8 +152,11 @@ impl TerminalGridView {
                     .child(
                         div()
                             .id("grid-rows-dec")
-                            .px(sp(3.0))
+                            .px(sp(4.5))
+                            .rounded(px(2.0))
                             .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg).text_color(rgba_color(t.text_primary)))
+                            .active(move |s| s.bg(rgba_color(t.toolbar_active_bg)))
                             .text_color(rgba_color(t.text_muted))
                             .on_click(cx.listener(|this, _, _w, cx| {
                                 this.adjust_grid_dim(-1, 0, cx);
@@ -142,8 +167,11 @@ impl TerminalGridView {
                     .child(
                         div()
                             .id("grid-rows-inc")
-                            .px(sp(3.0))
+                            .px(sp(4.5))
+                            .rounded(px(2.0))
                             .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg).text_color(rgba_color(t.text_primary)))
+                            .active(move |s| s.bg(rgba_color(t.toolbar_active_bg)))
                             .text_color(rgba_color(t.text_muted))
                             .on_click(cx.listener(|this, _, _w, cx| {
                                 this.adjust_grid_dim(1, 0, cx);
@@ -154,8 +182,11 @@ impl TerminalGridView {
                     .child(
                         div()
                             .id("grid-cols-dec")
-                            .px(sp(3.0))
+                            .px(sp(4.5))
+                            .rounded(px(2.0))
                             .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg).text_color(rgba_color(t.text_primary)))
+                            .active(move |s| s.bg(rgba_color(t.toolbar_active_bg)))
                             .text_color(rgba_color(t.text_muted))
                             .on_click(cx.listener(|this, _, _w, cx| {
                                 this.adjust_grid_dim(0, -1, cx);
@@ -166,8 +197,11 @@ impl TerminalGridView {
                     .child(
                         div()
                             .id("grid-cols-inc")
-                            .px(sp(3.0))
+                            .px(sp(4.5))
+                            .rounded(px(2.0))
                             .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg).text_color(rgba_color(t.text_primary)))
+                            .active(move |s| s.bg(rgba_color(t.toolbar_active_bg)))
                             .text_color(rgba_color(t.text_muted))
                             .on_click(cx.listener(|this, _, _w, cx| {
                                 this.adjust_grid_dim(0, 1, cx);
@@ -177,6 +211,7 @@ impl TerminalGridView {
             );
 
         let local_os = self.ctx.resolve_os_icon_for_host(&HostId::local());
+        let is_local_cur = focused_host == "local";
         let mut host_btns = div().flex().flex_wrap().items_center().gap(sp(4.0));
         host_btns = host_btns.child(
             div()
@@ -189,12 +224,23 @@ impl TerminalGridView {
                 .gap(sp(4.0))
                 .cursor_pointer()
                 .text_size(sp(11.0))
-                .bg(rgba_color(if focused_host == "local" {
+                .font_weight(if is_local_cur { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                .bg(rgba_color(if is_local_cur {
                     t.list_active_selection_bg
                 } else {
-                    t.button_sec_bg
+                    sec_pill_bg
                 }))
-                .text_color(rgba_color(if focused_host == "local" {
+                .border_1()
+                .border_color(rgba_color(if is_local_cur {
+                    t.border_focus
+                } else {
+                    t.border_subtle
+                }))
+                .when(!is_local_cur, |el| {
+                    el.hover(move |s| s.bg(hover_bg))
+                })
+                .active(move |s| s.bg(rgba_color(t.toolbar_active_bg)))
+                .text_color(rgba_color(if is_local_cur {
                     t.list_active_selection_fg
                 } else {
                     t.text_primary
@@ -223,11 +269,20 @@ impl TerminalGridView {
                     .gap(sp(4.0))
                     .cursor_pointer()
                     .text_size(sp(11.0))
+                    .font_weight(if is_cur { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
                     .bg(rgba_color(if is_cur {
                         t.list_active_selection_bg
                     } else {
-                        t.button_sec_bg
+                        sec_pill_bg
                     }))
+                    .border_1()
+                    .border_color(rgba_color(if is_cur {
+                        t.border_focus
+                    } else {
+                        t.border_subtle
+                    }))
+                    .when(!is_cur, |el| el.hover(move |s| s.bg(hover_bg)))
+                    .active(move |s| s.bg(rgba_color(t.toolbar_active_bg)))
                     .text_color(rgba_color(if is_cur {
                         t.list_active_selection_fg
                     } else {
@@ -242,11 +297,17 @@ impl TerminalGridView {
             );
         }
 
+        let zoom = zoom_from_window(window).clamp(0.5, 3.0);
+        let max_pop_h = (self.root_height_px() - PANEL_HEADER_HEIGHT_PX * zoom - 10.0)
+            .max(96.0);
+
         let popover = div()
             .id("terminal-grid-popover")
             .debug_selector(|| "terminal-grid-popover".to_owned())
             .occlude()
             .w(sp(288.0))
+            .max_h(px(max_pop_h))
+            .overflow_y_scroll()
             .p(sp(10.0))
             .rounded(px(6.0))
             .bg(rgba_color(t.menu_bg))
@@ -317,23 +378,37 @@ impl TerminalGridView {
                             .child(codicon(
                                 icon::BROADCAST,
                                 ICON_ROW_PX,
-                                hsla_color(if broadcast { t.border_focus } else { t.text_muted }),
+                                hsla_color(if broadcast {
+                                    t.accent.ensure_min_contrast(t.menu_bg, 4.5)
+                                } else {
+                                    t.text_muted
+                                }),
                             ))
                             .child("Sync / Broadcast Input"),
                     )
                     .child(
                         div()
-                            .text_size(sp(10.0))
-                            .px(sp(5.0))
-                            .py(sp(1.0))
-                            .rounded(px(2.0))
+                            .text_size(sp(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .px(sp(5.5))
+                            .h(sp(17.0))
+                            .rounded(px(3.0))
+                            .flex()
+                            .items_center()
                             .bg(rgba_color(if broadcast {
-                                t.border_focus.with_alpha(0.18)
+                                t.mode_ade_active_bg
                             } else {
-                                t.surface_2
+                                sec_pill_bg
+                            }))
+                            .border_1()
+                            .border_color(rgba_color(if broadcast {
+                                t.mode_ade_active_border.with_alpha(0.65)
+                            } else {
+                                t.border_subtle
                             }))
                             .text_color(rgba_color(if broadcast {
-                                t.border_focus
+                                t.mode_ade_active_fg
+                                    .ensure_min_contrast(t.mode_ade_active_bg.blend_over(t.menu_bg), 4.8)
                             } else {
                                 t.text_muted
                             }))
@@ -376,7 +451,11 @@ impl TerminalGridView {
                     .on_click(cx.listener(|this, _, _w, cx| {
                         this.open_all_cloud_hosts(cx);
                     }))
-                    .child(codicon(icon::CLOUD, ICON_ROW_PX, hsla_color(t.border_focus)))
+                    .child(codicon(
+                        icon::CLOUD,
+                        ICON_ROW_PX,
+                        hsla_color(t.accent.ensure_min_contrast(t.menu_bg, 4.5)),
+                    ))
                     .child(format!("Open All Cloud Hosts ({host_count})")),
             )
             .child(div().w_full().h(px(1.0)).bg(rgba_color(t.border_subtle)))

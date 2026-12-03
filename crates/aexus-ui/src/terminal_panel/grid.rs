@@ -297,26 +297,27 @@ impl TerminalGridView {
                         }
                     }),
                 )
-                .text_size(sp(11.5))
+                .text_size(sp(12.0))
                 .text_color(rgba_color(if is_focused_cell {
                     t.text_strong
                 } else {
                     t.text_muted
                 }))
                 .child(color_svg_icon(os_icon_path(os_kind, is_dark), ICON_ROW_PX))
-                .child(div().min_w_0().overflow_hidden().whitespace_nowrap().child(header_title))
+                .child(div().min_w_0().overflow_hidden().whitespace_nowrap().truncate().child(header_title))
                 .when_some(cwd_badge, |el, folder| {
                     el.child(
                         div()
                             .min_w_0()
-                            .max_w(sp(88.0))
-                            .px(sp(4.0))
-                            .rounded(px(2.0))
+                            .max_w(sp(96.0))
+                            .px(sp(5.0))
+                            .rounded(px(3.0))
                             .bg(rgba_color(t.surface_2))
-                            .text_size(sp(10.0))
+                            .text_size(sp(11.0))
                             .text_color(rgba_color(t.text_muted))
                             .overflow_hidden()
                             .whitespace_nowrap()
+                            .truncate()
                             .child(folder),
                     )
                 })
@@ -368,7 +369,7 @@ impl TerminalGridView {
                             },
                             ICON_ROW_PX,
                             hsla_color(if is_cell_zoomed {
-                                t.border_focus
+                                t.accent
                             } else {
                                 t.text_muted
                             }),
@@ -439,6 +440,11 @@ impl TerminalGridView {
             .gap(sp(8.0))
             .child(
                 div()
+                    .min_w_0()
+                    .flex_1()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .truncate()
                     .text_size(sp(12.0))
                     .text_color(rgba_color(t.text_muted))
                     .child(code_text),
@@ -459,7 +465,7 @@ impl TerminalGridView {
                             .flex()
                             .items_center()
                             .cursor_pointer()
-                            .text_size(sp(11.5))
+                            .text_size(sp(12.0))
                             .text_color(rgb(0xFFFFFF))
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -488,7 +494,7 @@ impl TerminalGridView {
                             .flex()
                             .items_center()
                             .cursor_pointer()
-                            .text_size(sp(11.5))
+                            .text_size(sp(12.0))
                             .text_color(rgba_color(t.text_primary))
                             .on_mouse_down(
                                 MouseButton::Left,

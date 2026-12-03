@@ -537,9 +537,14 @@ async fn handle_screenshot(
                 })?,
         };
 
+        let effective_scale = if logical_w > 0.0 && frame.width_px > 0 {
+            (frame.width_px as f32 / logical_w).max(1.0)
+        } else {
+            scale.max(1.0)
+        };
         let webview_composited =
             if let Some(wv_frame) = webview_controller.capture_visible_webview_rgba(2500) {
-                codec::composite_rgba_over(&mut frame, &wv_frame, scale);
+                codec::composite_rgba_over(&mut frame, &wv_frame, effective_scale);
                 true
             } else {
                 false

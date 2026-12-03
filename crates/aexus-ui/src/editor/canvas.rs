@@ -6,7 +6,10 @@ use std::sync::{Arc, Mutex};
 
 use aexus_contract::DocumentId;
 use aexus_doc::{HighlightSpan, lex_line_spans};
-use gpui::{Bounds, Context, ElementInputHandler, IntoElement, Pixels, Styled, Window, canvas};
+use gpui::{
+    Bounds, Context, CursorStyle, ElementInputHandler, Hitbox, HitboxBehavior, IntoElement, Pixels,
+    Styled, Window, canvas, point, px, size,
+};
 
 use super::canvas_paint::paint_editor_canvas;
 use super::gutter::{GitGutterMark, compute_active_indent_scope, compute_visible_indent_cols};
@@ -18,6 +21,7 @@ use super::shape_cache::{
     hash_line_highlights,
 };
 use super::{CachedBracketPair, EditorView, ScrollbarDrag};
+use crate::components::tree_row::snap_px_f32;
 use crate::theme::ThemePalette;
 
 pub(super) struct CanvasSnapshot {
@@ -343,30 +347,54 @@ impl EditorView {
             || matches!(self.scrollbar_drag, Some(ScrollbarDrag::Horizontal { .. }));
         let hover_minimap = self.hover_minimap
             || matches!(self.scrollbar_drag, Some(ScrollbarDrag::Minimap { .. }));
+        let is_dragging_scrollbar = self.scrollbar_drag.is_some();
+        let is_dragging_gutter = self.dragging_gutter_line.is_some();
+        let has_hovered_link = snapshot.hovered_link_bytes.is_some();
 
         let font_size_f32 = (BASE_EDITOR_FONT_SIZE_PX * zoom).clamp(7.0, 42.0);
-        let line_h_f32 = (BASE_EDITOR_LINE_HEIGHT_PX * zoom).round().max(12.0);
-        let gutter_w_f32 = compute_gutter_width_px(snapshot.total_lines, zoom);
-        let text_pad_f32 = (BASE_TEXT_LEFT_PAD_PX * zoom).round();
-        let gutter_right_pad_f32 = (BASE_GUTTER_RIGHT_PAD_PX * zoom).round();
-        let v_track_w_f32 = (BASE_V_SCROLLBAR_TRACK_PX * zoom).round().max(10.0);
-        let h_track_h_f32 = (BASE_H_SCROLLBAR_HEIGHT_PX * zoom).round().max(8.0);
+        let raw_line_h_f32 = (BASE_EDITOR_LINE_HEIGHT_PX * zoom).round().max(12.0);
+        let raw_gutter_w_f32 = compute_gutter_width_px(snapshot.total_lines, zoom);
+        let raw_text_pad_f32 = (BASE_TEXT_LEFT_PAD_PX * zoom).round();
+        let raw_gutter_right_pad_f32 = (BASE_GUTTER_RIGHT_PAD_PX * zoom).round();
+        let raw_v_track_w_f32 = (BASE_V_SCROLLBAR_TRACK_PX * zoom).round().max(10.0);
+        let raw_h_track_h_f32 = (BASE_H_SCROLLBAR_HEIGHT_PX * zoom).round().max(8.0);
         let total_lines = snapshot.total_lines;
         let word_wrap = snapshot.word_wrap;
 
+        struct EditorCanvasPrepaint {
+            scale: f32,
+            line_h_f32: f32,
+            gutter_w_f32: f32,
+            text_pad_f32: f32,
+            gutter_right_pad_f32: f32,
+            v_track_w_f32: f32,
+            h_track_h_f32: f32,
+            minimap_w_f32: f32,
+            canvas_hb: Hitbox,
+            gutter_hb: Option<Hitbox>,
+            right_chrome_hb: Option<Hitbox>,
+            h_scrollbar_hb: Option<Hitbox>,
+        }
+
         let metrics_pre = metrics_arc.clone();
         canvas(
-            move |bounds: Bounds<Pixels>, _window: &mut Window, _cx| {
+            move |bounds: Bounds<Pixels>, window: &mut Window, _cx| {
                 bounds_registry.record_bounds("editor-canvas", bounds);
-                let visible_lines = (f32::from(bounds.size.height) / line_h_f32)
-                    .floor()
-                    .max(1.0) as usize;
-                let minimap_w_f32 = effective_minimap_width_px(
-                    f32::from(bounds.size.width),
-                    gutter_w_f32,
-                    v_track_w_f32,
-                    zoom,
+                let scale = window.scale_factor().max(1.0);
+                let line_h_f32 = snap_px_f32(raw_line_h_f32, scale).max(12.0);
+                let gutter_w_f32 = snap_px_f32(raw_gutter_w_f32, scale);
+                let text_pad_f32 = snap_px_f32(raw_text_pad_f32, scale);
+                let gutter_right_pad_f32 = snap_px_f32(raw_gutter_right_pad_f32, scale);
+                let v_track_w_f32 = snap_px_f32(raw_v_track_w_f32, scale).max(10.0);
+                let h_track_h_f32 = snap_px_f32(raw_h_track_h_f32, scale).max(8.0);
+                let canvas_w = f32::from(bounds.size.width).max(0.0);
+                let canvas_h = f32::from(bounds.size.height).max(0.0);
+                let visible_lines = (canvas_h / line_h_f32).floor().max(1.0) as usize;
+                let minimap_w_f32 = snap_px_f32(
+                    effective_minimap_width_px(canvas_w, gutter_w_f32, v_track_w_f32, zoom),
+                    scale,
                 );
+                let mut max_line_w = 0.0_f32;
                 if let Ok(mut m) = metrics_pre.lock() {
                     m.canvas_bounds = bounds;
                     m.top_line = top_line;
@@ -381,10 +409,106 @@ impl EditorView {
                     m.minimap_w = minimap_w_f32;
                     m.h_track_h = h_track_h_f32;
                     m.word_wrap = word_wrap;
+                    max_line_w = m.max_line_width_px;
                 }
-                (bounds, minimap_w_f32)
+
+                let canvas_hb = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+                let gutter_hb = (gutter_w_f32 > 0.5 && canvas_w > 0.5 && canvas_h > 0.5).then(|| {
+                    window.insert_hitbox(
+                        Bounds::new(
+                            bounds.origin,
+                            size(px(gutter_w_f32.min(canvas_w)), bounds.size.height),
+                        ),
+                        HitboxBehavior::Normal,
+                    )
+                });
+                let right_w =
+                    (v_track_w_f32 + if minimap_w_f32 > 1.0 { minimap_w_f32 } else { 0.0 })
+                        .min(canvas_w);
+                let right_chrome_hb = (right_w > 0.5 && canvas_h > 0.5).then(|| {
+                    window.insert_hitbox(
+                        Bounds::new(
+                            point(
+                                px(snap_px_f32(
+                                    f32::from(bounds.origin.x) + (canvas_w - right_w).max(0.0),
+                                    scale,
+                                )),
+                                bounds.origin.y,
+                            ),
+                            size(px(right_w), bounds.size.height),
+                        ),
+                        HitboxBehavior::Normal,
+                    )
+                });
+                let h_track_w = (canvas_w - gutter_w_f32 - right_w).max(0.0);
+                let content_w = max_line_w + text_pad_f32 + 48.0;
+                let has_h_sb = !word_wrap
+                    && h_track_w > 16.0
+                    && canvas_h > h_track_h_f32
+                    && (hover_h_sb || content_w > h_track_w + 1.0);
+                let h_scrollbar_hb = has_h_sb.then(|| {
+                    window.insert_hitbox(
+                        Bounds::new(
+                            point(
+                                px(snap_px_f32(f32::from(bounds.origin.x) + gutter_w_f32, scale)),
+                                px(snap_px_f32(
+                                    f32::from(bounds.origin.y) + (canvas_h - h_track_h_f32).max(0.0),
+                                    scale,
+                                )),
+                            ),
+                            size(px(snap_px_f32(h_track_w, scale)), px(h_track_h_f32)),
+                        ),
+                        HitboxBehavior::Normal,
+                    )
+                });
+
+                EditorCanvasPrepaint {
+                    scale,
+                    line_h_f32,
+                    gutter_w_f32,
+                    text_pad_f32,
+                    gutter_right_pad_f32,
+                    v_track_w_f32,
+                    h_track_h_f32,
+                    minimap_w_f32,
+                    canvas_hb,
+                    gutter_hb,
+                    right_chrome_hb,
+                    h_scrollbar_hb,
+                }
             },
-            move |bounds: Bounds<Pixels>, (_pre, minimap_w_f32): (Bounds<Pixels>, f32), window: &mut Window, cx| {
+            move |bounds: Bounds<Pixels>, pre: EditorCanvasPrepaint, window: &mut Window, cx| {
+                let scale = pre.scale;
+                let line_h_f32 = pre.line_h_f32;
+                let gutter_w_f32 = pre.gutter_w_f32;
+                let text_pad_f32 = pre.text_pad_f32;
+                let gutter_right_pad_f32 = pre.gutter_right_pad_f32;
+                let v_track_w_f32 = pre.v_track_w_f32;
+                let h_track_h_f32 = pre.h_track_h_f32;
+                let minimap_w_f32 = pre.minimap_w_f32;
+                let base_cursor = if is_dragging_scrollbar
+                    || is_dragging_gutter
+                    || hover_v_sb
+                    || hover_h_sb
+                    || hover_minimap
+                {
+                    CursorStyle::Arrow
+                } else if has_hovered_link {
+                    CursorStyle::PointingHand
+                } else {
+                    CursorStyle::IBeam
+                };
+                window.set_cursor_style(base_cursor, &pre.canvas_hb);
+                if let Some(ref hb) = pre.gutter_hb {
+                    window.set_cursor_style(CursorStyle::Arrow, hb);
+                }
+                if let Some(ref hb) = pre.right_chrome_hb {
+                    window.set_cursor_style(CursorStyle::Arrow, hb);
+                }
+                if let Some(ref hb) = pre.h_scrollbar_hb {
+                    window.set_cursor_style(CursorStyle::Arrow, hb);
+                }
+
                 window.handle_input(
                     &focus_handle,
                     ElementInputHandler::new(bounds, view_entity.clone()),
@@ -395,6 +519,7 @@ impl EditorView {
                     &snapshot,
                     palette,
                     zoom,
+                    scale,
                     is_focused,
                     show_caret,
                     top_line,

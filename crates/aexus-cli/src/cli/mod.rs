@@ -531,13 +531,38 @@ fn workspace_selector_override(cmd: &TopCommand) -> Option<&str> {
 fn match_workspace_root(ws_list_val: &Value, selector: &str) -> Option<ResourceId> {
     let items = ws_list_val.as_array()?;
     let needle = selector.trim();
+    if needle.is_empty() {
+        return None;
+    }
+    let norm_needle = crate::runtime::normalize_path_cmp(needle);
+    let canon_needle = std::fs::canonicalize(needle)
+        .ok()
+        .map(|p| crate::runtime::normalize_path_cmp(&p.to_string_lossy()));
+
     for item in items {
         let id = item.get("id").and_then(Value::as_str).unwrap_or("");
         let name = item.get("name").and_then(Value::as_str).unwrap_or("");
-        let root_val = item.get("root")?;
-        let path = root_val.get("path").and_then(Value::as_str).unwrap_or("");
-        if id == needle || name.eq_ignore_ascii_case(needle) || path == needle {
-            return serde_json::from_value::<ResourceId>(root_val.clone()).ok();
+        let Some(root_val) = item.get("root") else {
+            continue;
+        };
+        let Ok(root) = serde_json::from_value::<ResourceId>(root_val.clone()) else {
+            continue;
+        };
+        let norm_path = crate::runtime::normalize_path_cmp(&root.path);
+        let canon_match = root.is_local()
+            && canon_needle.as_deref().is_some_and(|cn| {
+                norm_path == cn
+                    || std::fs::canonicalize(&root.path)
+                        .ok()
+                        .is_some_and(|rp| crate::runtime::normalize_path_cmp(&rp.to_string_lossy()) == cn)
+            });
+        if id == needle
+            || name.eq_ignore_ascii_case(needle)
+            || root.to_uri() == needle
+            || norm_path == norm_needle
+            || canon_match
+        {
+            return Some(root);
         }
     }
     None

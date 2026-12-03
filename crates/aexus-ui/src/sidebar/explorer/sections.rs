@@ -6,14 +6,17 @@ use std::sync::Arc;
 use aexus_design::geometry::EXPLORER_ROW_HEIGHT;
 use aexus_doc::SymbolKind;
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, FontWeight, MouseButton, MouseDownEvent, SharedString, div, px, rgb};
+use gpui::{AnyElement, Context, MouseButton, MouseDownEvent, SharedString, div, rgb};
 
 use crate::assets::{chrome_tooltip_live, codicon, icon};
 use crate::components::{
     SectionHeaderProps, TreeRowDensity, TreeRowProps, render_section_header, render_tree_row,
 };
 use crate::sidebar::SidebarView;
-use crate::sidebar::helpers::{SidebarContextMenu, SidebarMenuTarget, live_icon_button};
+use crate::sidebar::helpers::{
+    SidebarContextMenu, SidebarMenuTarget, SidebarSelectedColors, live_icon_button,
+    render_vscode_badge,
+};
 use crate::theme::{ICON_BADGE_PX, ICON_ROW_PX, hsla_color, rgba_color, sp};
 use crate::ui_utils::file_icon_spec;
 
@@ -53,18 +56,7 @@ impl SidebarView {
                 }));
         if unsaved_count > 0 {
             header_props = header_props.trailing(
-                div()
-                    .px(sp(5.0))
-                    .h(sp(16.0))
-                    .rounded(px(4.0))
-                    .bg(rgba_color(t.button_sec_bg))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(sp(10.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgba_color(t.text_primary))
-                    .child(format!("{unsaved_count} unsaved"))
+                render_vscode_badge(format!("{unsaved_count} unsaved"), is_dark, false)
                     .into_any_element(),
             );
         }
@@ -85,7 +77,17 @@ impl SidebarView {
                 let row_key = format!("oe:{}", tab.document_id.as_str());
                 let is_hovered = self.explorer.hovered_key.as_deref() == Some(row_key.as_str());
                 let is_sel = active_doc.as_ref() == Some(&tab.document_id);
-                let (ic_path, ic_col) = file_icon_spec(&tab.title, is_dark);
+                let sel_colors = SidebarSelectedColors::resolve(is_sel, focused, is_dark);
+                let on_deep_sel = sel_colors.is_some_and(|c| c.on_deep_selection);
+                let (ic_path, base_ic_col) = file_icon_spec(&tab.title, is_dark);
+                let ic_col = if on_deep_sel {
+                    sel_colors.unwrap().icon_fg
+                } else {
+                    base_ic_col
+                };
+                let close_col = sel_colors.map_or(t.text_muted, |c| c.icon_fg);
+                let dirty_col = sel_colors.map_or(t.text_strong, |c| c.primary_fg);
+
                 let doc_id = tab.document_id.clone();
                 let doc_close = tab.document_id.clone();
                 let doc_ctx = tab.document_id.clone();
@@ -99,7 +101,7 @@ impl SidebarView {
                     icon::CLOSE,
                     ICON_BADGE_PX,
                     18.0,
-                    t.text_muted,
+                    close_col,
                     "Close Editor",
                     Some("⌘W".into()),
                     &t,
@@ -152,6 +154,9 @@ impl SidebarView {
                     cx.notify();
                 }));
 
+                if let Some(sel) = sel_colors {
+                    props = props.title_color(sel.primary_fg);
+                }
                 if tabs.iter().any(|other| other.document_id != tab.document_id && other.title == tab.title) {
                     props = props.subtitle(self.ctx.resource_parent_label(&tab.resource, true));
                 }
@@ -160,7 +165,7 @@ impl SidebarView {
                         div()
                             .size(sp(6.0))
                             .rounded_full()
-                            .bg(rgba_color(t.text_strong))
+                            .bg(rgba_color(dirty_col))
                             .into_any_element(),
                     );
                 }
@@ -204,12 +209,13 @@ impl SidebarView {
                     div()
                         .px(sp(16.0))
                         .py(sp(8.0))
-                        .text_size(sp(11.5))
+                        .text_size(sp(12.0))
                         .text_color(rgba_color(t.text_muted))
                         .child("No symbols in active editor."),
                 );
             } else {
                 let hover_bg = rgba_color(t.list_hover_bg);
+                let active_bg = rgba_color(t.toolbar_active_bg);
                 for (i, sym) in symbols.iter().enumerate() {
                     let line = sym.line;
                     let doc_id = self.explorer.outline_doc_id.clone();
@@ -230,6 +236,7 @@ impl SidebarView {
                             .gap(sp(6.0))
                             .cursor_pointer()
                             .hover(move |s| s.bg(hover_bg))
+                            .active(move |s| s.bg(active_bg))
                             .when(!suppress_tips, move |el| {
                                 el.tooltip(chrome_tooltip_live(sym_tip, None, ctx_tip))
                             })
@@ -253,13 +260,13 @@ impl SidebarView {
                                     .gap(sp(6.0))
                                     .child(
                                         div()
-                                            .w(sp(14.0))
-                                            .h(sp(14.0))
+                                            .w(sp(16.0))
+                                            .h(sp(16.0))
                                             .flex_shrink_0()
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .child(codicon(sym_icon, 13.0, rgb(sym_rgb))),
+                                            .child(codicon(sym_icon, ICON_ROW_PX, rgb(sym_rgb))),
                                     )
                                     .child(
                                         div()
@@ -267,7 +274,7 @@ impl SidebarView {
                                             .flex_1()
                                             .overflow_hidden()
                                             .whitespace_nowrap()
-                                            .text_size(sp(12.5))
+                                            .text_size(sp(13.0))
                                             .text_color(rgba_color(t.text_primary))
                                             .child(sym.name.clone()),
                                     ),
@@ -275,7 +282,7 @@ impl SidebarView {
                             .child(
                                 div()
                                     .flex_shrink_0()
-                                    .text_size(sp(10.5))
+                                    .text_size(sp(11.0))
                                     .text_color(rgba_color(t.text_muted))
                                     .child(format!(":{line}")),
                             ),

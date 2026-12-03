@@ -5,7 +5,16 @@
 const rawStdoutWrite = process.stdout.write.bind(process.stdout);
 process.stdout.write = (chunk, encoding, cb) => process.stderr.write(chunk, encoding, cb);
 
-const formatArgs = (...args) => args.map((a) => (typeof a === 'string' ? a : JSON.stringify(a))).join(' ') + '\n';
+const util = require('node:util');
+const safeFormatOne = (a) => {
+  if (typeof a === 'string') return a;
+  try {
+    return util.inspect(a, { depth: 3, breakLength: 120, maxArrayLength: 32 });
+  } catch (_) {
+    try { return String(a); } catch (__) { return '[unprintable]'; }
+  }
+};
+const formatArgs = (...args) => args.map(safeFormatOne).join(' ') + '\n';
 console.log = (...args) => process.stderr.write(formatArgs(...args));
 console.info = (...args) => process.stderr.write(formatArgs(...args));
 console.debug = (...args) => process.stderr.write(formatArgs(...args));
@@ -18,21 +27,54 @@ delete process.env.CLAUDE_CODE_CHILD_SESSION;
 delete process.env.TRACEPARENT;
 delete process.env.TRACESTATE;
 
+const fs = require('node:fs');
 const readline = require('node:readline');
 const childProcess = require('node:child_process');
 const os = require('node:os');
 const path = require('node:path');
 
+function collectVersionedBinDirs(rootDir, binSubpath) {
+  const out = [];
+  let entries;
+  try {
+    entries = fs.readdirSync(rootDir, { withFileTypes: true });
+  } catch (_) {
+    return out;
+  }
+  const names = entries
+    .filter((e) => e.isDirectory())
+    .map((e) => e.name)
+    .sort()
+    .reverse();
+  for (const name of names) {
+    const candidate = path.join(rootDir, name, binSubpath);
+    try {
+      if (fs.statSync(candidate).isDirectory()) out.push(candidate);
+    } catch (_) {
+      // ignore missing bin dir
+    }
+  }
+  return out;
+}
+
 // Augment process.env.PATH so minimal-PATH invocations (e.g. macOS Finder launch
 // or headless tests) still resolve user-installed CLIs (opencode, claude, codex,
-// pi, kilo, agy, dsh, node).
+// gemini, pi, kilo, agy, dsh, node).
 (function augmentProcessPath() {
   const home = os.homedir();
   const extraDirs = [
     path.join(home, '.local', 'node-current', 'bin'),
     path.join(home, '.fnm', 'aliases', 'default', 'bin'),
+    ...collectVersionedBinDirs(path.join(home, '.nvm', 'versions', 'node'), 'bin'),
+    ...collectVersionedBinDirs(path.join(home, '.fnm', 'node-versions'), path.join('installation', 'bin')),
+    path.join(home, '.gemini', 'bin'),
+    '/Applications/Antigravity.app/Contents/Resources/bin',
+    '/Applications/Visual Studio Code.app/Contents/Resources/app/bin',
+    '/Applications/Cursor.app/Contents/Resources/app/bin',
     path.join(home, '.npm-global', 'bin'),
     path.join(home, '.local', 'bin'),
+    path.join(home, '.gemini', 'bin'),
+    '/Applications/Antigravity.app/Contents/Resources/bin',
     path.join(home, '.opencode', 'bin'),
     path.join(home, '.cargo', 'bin'),
     path.join(home, '.bun', 'bin'),
@@ -61,43 +103,76 @@ const { createEngineLaunchers } = require('./engine_launchers');
 
 // Track spawned child processes so exthost.shutdown leaves zero orphans
 const trackedChildren = new Set();
-const origSpawn = childProcess.spawn;
-childProcess.spawn = function trackedSpawn(...args) {
-  const child = origSpawn.apply(this, args);
+const EPHEMERAL_SYSTEM_BINS = new Set(['pbcopy', 'pbpaste', 'open', 'xdg-open', 'wl-copy', 'wl-paste', 'xclip']);
+function isEphemeralSystemHelper(command) {
+  if (typeof command !== 'string' || !command) return false;
+  return EPHEMERAL_SYSTEM_BINS.has(path.basename(command));
+}
+function registerTrackedChild(child, detached = false, command = '') {
+  if (isEphemeralSystemHelper(command)) return child;
   if (child && child.pid) {
+    child._aexusDetached = Boolean(detached);
     trackedChildren.add(child);
-    child.once('exit', () => trackedChildren.delete(child));
+    const remove = () => trackedChildren.delete(child);
+    child.once('exit', remove);
+    child.once('error', remove);
   }
   return child;
+}
+const origSpawn = childProcess.spawn;
+childProcess.spawn = function trackedSpawn(command, args, options) {
+  const opts = (args && !Array.isArray(args) && typeof args === 'object') ? args : options;
+  return registerTrackedChild(origSpawn.apply(this, arguments), Boolean(opts && opts.detached), command);
 };
 const origFork = childProcess.fork;
-childProcess.fork = function trackedFork(...args) {
-  const child = origFork.apply(this, args);
-  if (child && child.pid) {
-    trackedChildren.add(child);
-    child.once('exit', () => trackedChildren.delete(child));
-  }
-  return child;
+childProcess.fork = function trackedFork(modulePath, args, options) {
+  const opts = (args && !Array.isArray(args) && typeof args === 'object') ? args : options;
+  return registerTrackedChild(origFork.apply(this, arguments), Boolean(opts && opts.detached), String(modulePath || ''));
+};
+const origExec = childProcess.exec;
+childProcess.exec = function trackedExec(command) {
+  return registerTrackedChild(origExec.apply(this, arguments), false, command);
+};
+const origExecFile = childProcess.execFile;
+childProcess.execFile = function trackedExecFile(file) {
+  return registerTrackedChild(origExecFile.apply(this, arguments), false, file);
 };
 
-function killAllTrackedChildren() {
-  for (const child of Array.from(trackedChildren)) {
-    try {
-      if (!child.killed && child.pid) {
-        child.kill('SIGTERM');
-      }
-    } catch (_) { /* ignore */ }
+function isChildStillRunning(child) {
+  return Boolean(child && child.pid && child.exitCode === null && child.signalCode === null);
+}
+
+function signalTrackedChild(child, signal) {
+  if (!isChildStillRunning(child)) return;
+  if (process.platform !== 'win32' && child._aexusDetached && child.pid > 1) {
+    try { process.kill(-child.pid, signal); } catch (_) { /* ignore */ }
   }
-  setTimeout(() => {
-    for (const child of Array.from(trackedChildren)) {
-      try {
-        if (!child.killed && child.pid) {
-          child.kill('SIGKILL');
-        }
-      } catch (_) { /* ignore */ }
-    }
+  try {
+    child.kill(signal);
+  } catch (_) { /* ignore */ }
+}
+
+async function killAllTrackedChildren(graceMs = 220) {
+  const live = Array.from(trackedChildren).filter(isChildStillRunning);
+  if (live.length === 0) {
     trackedChildren.clear();
-  }, 300).unref();
+    return;
+  }
+  for (const child of live) {
+    signalTrackedChild(child, 'SIGTERM');
+  }
+  const deadline = Date.now() + graceMs;
+  while (Date.now() < deadline) {
+    if (!Array.from(trackedChildren).some(isChildStillRunning)) {
+      trackedChildren.clear();
+      return;
+    }
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  for (const child of Array.from(trackedChildren)) {
+    signalTrackedChild(child, 'SIGKILL');
+  }
+  trackedChildren.clear();
 }
 
 // NDJSON JSON-RPC 2.0 transport
@@ -152,12 +227,54 @@ const hostState = {
   appName: 'Aexus Code',
   currentExtensionId: null,
   pendingTabId: null,
+  pendingTabOwnerExtId: null,
   sessionToWebview: new Map(),
   _machineId: null,
+  cleanupWebviewRefs(wvId) {
+    if (!wvId) return;
+    for (const [sid, id] of this.sessionToWebview.entries()) {
+      if (id === wvId) this.sessionToWebview.delete(sid);
+    }
+  },
 };
 
 const shim = createVscodeShim(hostState);
 const launchers = createEngineLaunchers(hostState, shim);
+
+// Synchronizes official VS Code Dark Modern / Light Modern theme state across `hostState`,
+// `assetServer`, `workspace.getConfiguration('workbench')`, `vscode.window.activeColorTheme`,
+// and any open built-in Aexus webviews.
+function applyHostTheme(rawKind) {
+  const kind = rawKind === 'light' ? 'light' : 'dark';
+  const colorThemeName = kind === 'light' ? 'Default Light Modern' : 'Default Dark Modern';
+  hostState.themeKind = kind;
+  assetServer.setThemeKind(kind);
+  if (shim.workspaceMod && typeof shim.workspaceMod.setHostDefault === 'function') {
+    shim.workspaceMod.setHostDefault('workbench.colorTheme', colorThemeName);
+    shim.workspaceMod.setHostDefault('workbench.preferredDarkColorTheme', 'Default Dark Modern');
+    shim.workspaceMod.setHostDefault('workbench.preferredLightColorTheme', 'Default Light Modern');
+  }
+  shim.windowMod.setThemeKind(kind);
+
+  // Notify open built-in Aexus session webviews without injecting unexpected frames into
+  // strict schema-validated third-party extension protocols (WKWebView CSS vars handle those).
+  if (shim.windowMod && shim.windowMod.webviews instanceof Map) {
+    for (const [webviewId, rec] of shim.windowMod.webviews.entries()) {
+      const extId = String((rec && rec.extensionId) || '').toLowerCase();
+      if (extId.startsWith('aexus.')) {
+        rpc.notify('webview.postMessage', {
+          webviewId,
+          message: {
+            type: 'aexus.themeChanged',
+            themeKind: kind,
+            colorTheme: colorThemeName,
+          },
+        });
+      }
+    }
+  }
+  return kind;
+}
 
 let shuttingDown = false;
 let initDone = false;
@@ -194,11 +311,7 @@ async function handleMethod(method, params = {}) {
     case 'exthost.init': {
       try {
         if (params.storageRoot) hostState.storageRoot = path.resolve(params.storageRoot);
-        if (params.themeKind) {
-          hostState.themeKind = params.themeKind === 'light' ? 'light' : 'dark';
-          assetServer.setThemeKind(hostState.themeKind);
-          shim.windowMod.setThemeKind(hostState.themeKind);
-        }
+        applyHostTheme(params.themeKind || hostState.themeKind);
         if (params.locale) hostState.locale = String(params.locale);
         if (params.appName) hostState.appName = String(params.appName);
         if (Array.isArray(params.workspaceFolders)) {
@@ -210,6 +323,8 @@ async function handleMethod(method, params = {}) {
         for (const rec of hostState.discovered.values()) {
           shim.workspaceMod.registerExtensionDefaults(rec.packageJSON);
         }
+        // Re-assert official VS Code Dark/Light Modern theme defaults after extension defaults load.
+        applyHostTheme(hostState.themeKind);
 
         initError = null;
         initDone = true;
@@ -238,7 +353,13 @@ async function handleMethod(method, params = {}) {
     }
 
     case 'exthost.openEngineSession': {
-      return await launchers.openEngineSession(params);
+      try {
+        return await launchers.openEngineSession(params);
+      } catch (err) {
+        const msg = err && err.message ? err.message : String(err);
+        process.stderr.write(`[exthost] openEngineSession failed: ${err && err.stack ? err.stack : msg}\n`);
+        return { ok: false, error: msg };
+      }
     }
 
     case 'exthost.openView': {
@@ -268,10 +389,7 @@ async function handleMethod(method, params = {}) {
     }
 
     case 'exthost.setTheme': {
-      const kind = params.themeKind === 'light' ? 'light' : 'dark';
-      hostState.themeKind = kind;
-      assetServer.setThemeKind(kind);
-      shim.windowMod.setThemeKind(kind);
+      applyHostTheme(params.themeKind);
       return { ok: true };
     }
 
@@ -279,9 +397,10 @@ async function handleMethod(method, params = {}) {
       const wvId = params.webviewId || (params.sessionId ? hostState.sessionToWebview.get(params.sessionId) : null);
       if (wvId) {
         shim.windowMod.handleWebviewDispose(wvId);
-        for (const [sid, id] of hostState.sessionToWebview.entries()) {
-          if (id === wvId) hostState.sessionToWebview.delete(sid);
-        }
+        hostState.cleanupWebviewRefs(wvId);
+      }
+      if (params.sessionId) {
+        hostState.sessionToWebview.delete(params.sessionId);
       }
       return { ok: true };
     }
@@ -303,15 +422,16 @@ async function handleMethod(method, params = {}) {
 
     case 'webview.didDispose': {
       shim.windowMod.handleWebviewDispose(params.webviewId);
+      hostState.cleanupWebviewRefs(params.webviewId);
       return { ok: true };
     }
 
     case 'exthost.shutdown': {
       shuttingDown = true;
       await shim.deactivateAllExtensions();
-      killAllTrackedChildren();
+      await killAllTrackedChildren(220);
       await assetServer.close();
-      setTimeout(() => process.exit(0), 50).unref();
+      setTimeout(() => process.exit(0), 25).unref();
       return { ok: true };
     }
 
@@ -368,15 +488,19 @@ rl.on('line', (line) => {
     process.stderr.write(`[exthost] Invalid JSON-RPC line: ${err.message}\n`);
     return;
   }
-  handleMessage(parsed);
+  void handleMessage(parsed).catch((err) => {
+    process.stderr.write(`[exthost] handleMessage error: ${err && err.stack ? err.stack : err}\n`);
+  });
 });
 
-rl.on('close', async () => {
+rl.on('close', () => {
   if (!shuttingDown) {
     shuttingDown = true;
-    try { await shim.deactivateAllExtensions(); } catch (_) { /* ignore */ }
-    killAllTrackedChildren();
-    try { await assetServer.close(); } catch (_) { /* ignore */ }
-    process.exit(0);
+    void (async () => {
+      try { await shim.deactivateAllExtensions(); } catch (_) { /* ignore */ }
+      try { await killAllTrackedChildren(220); } catch (_) { /* ignore */ }
+      try { await assetServer.close(); } catch (_) { /* ignore */ }
+      process.exit(0);
+    })();
   }
 });

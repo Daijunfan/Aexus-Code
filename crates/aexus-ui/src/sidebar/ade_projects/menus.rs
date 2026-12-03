@@ -95,6 +95,7 @@ impl SidebarView {
                 })
             }
             SidebarMenuTarget::AdeProject { ws_id, ws_name, host, root_path, hidden_wt_count } => {
+                let hidden_sess_count = self.ctx.hidden_cached_sessions(Some(&ws_id)).len();
                 let (e_new, w_new, h_new, p_new, n_new) = (ent.clone(), ws_id.clone(), host.clone(), root_path.clone(), ws_name.clone());
                 let (e_res, w_res, n_res) = (ent.clone(), ws_id.clone(), ws_name.clone());
                 spec = spec
@@ -111,6 +112,26 @@ impl SidebarView {
                             this.open_restore_hidden_modal(Some(w_res.clone()), n_res.clone(), cx);
                         });
                     });
+                if hidden_sess_count > 0 {
+                    let (e_rh, w_rh) = (ent.clone(), ws_id.clone());
+                    spec = spec.action_with_icon(
+                        "ctx-adep-restore-hidden",
+                        format!("Restore Hidden Sessions ({hidden_sess_count})"),
+                        icon::EYE,
+                        Option::<&str>::None,
+                        move |_, _, cx| {
+                            e_rh.update(cx, |this, cx| {
+                                this.context_menu = None;
+                                if let Err(err) = this.ctx.restore_all_hidden(Some(w_rh.clone())) {
+                                    this.ctx.set_status_notice(format!("Restore failed: {err}"), true);
+                                }
+                                this.refresh_ade_data(cx);
+                                this.rebuild_ade_items_with_cx(cx);
+                                cx.notify();
+                            });
+                        },
+                    );
+                }
 
                 if host.is_local() {
                     let (e_wt, w_wt, p_wt) = (ent.clone(), ws_id.clone(), PathBuf::from(&root_path));
@@ -182,11 +203,23 @@ impl SidebarView {
                             e_h.update(cx, |this, cx| { this.context_menu = None; this.remove_ade_session_from_folder(w_h.clone(), s_h.clone(), cx); });
                         },
                     );
-                if is_active && !self.ctx.session_manager.codex_session_running(&session) {
-                    let (e_i, s_i, e_rs, s_rs) = (ent.clone(), session.id.clone(), ent.clone(), session.id.clone());
-                    spec = spec
-                        .separator()
-                        .action_with_icon("ctx-ades-interrupt", "Interrupt (Ctrl+C)", icon::DEBUG_STOP, Option::<&str>::None, move |_, _, cx| {
+                let external_running = self.ctx.session_manager.external_session_running(&session);
+                let has_local_pty = session.pty_terminal_id.is_some()
+                    || self
+                        .ctx
+                        .terminal_registry
+                        .read()
+                        .ok()
+                        .and_then(|r| r.terminal_for_session(&session.id))
+                        .is_some();
+                let is_pure_webview = !has_local_pty && self.ctx.is_session_using_webview(&session.id);
+                let show_interrupt = !external_running && is_active && has_local_pty;
+                let show_restart = !external_running && !is_pure_webview && (is_active || has_local_pty);
+                if show_interrupt || show_restart {
+                    spec = spec.separator();
+                    if show_interrupt {
+                        let (e_i, s_i) = (ent.clone(), session.id.clone());
+                        spec = spec.action_with_icon("ctx-ades-interrupt", "Interrupt (Ctrl+C)", icon::DEBUG_STOP, Option::<&str>::None, move |_, _, cx| {
                             e_i.update(cx, |this, cx| {
                                 this.context_menu = None;
                                 if let Err(err) = this.ctx.interrupt_session(&s_i) {
@@ -194,8 +227,11 @@ impl SidebarView {
                                 }
                                 cx.notify();
                             });
-                        })
-                        .action_with_icon("ctx-ades-restart", "Restart / Resume Session", icon::DEBUG_RESTART, Option::<&str>::None, move |_, _, cx| {
+                        });
+                    }
+                    if show_restart {
+                        let (e_rs, s_rs) = (ent.clone(), session.id.clone());
+                        spec = spec.action_with_icon("ctx-ades-restart", "Restart / Resume Session", icon::DEBUG_RESTART, Option::<&str>::None, move |_, _, cx| {
                             e_rs.update(cx, |this, cx| {
                                 this.context_menu = None;
                                 if let Err(err) = this.ctx.restart_session_pty(&s_rs) {
@@ -204,6 +240,7 @@ impl SidebarView {
                                 cx.notify();
                             });
                         });
+                    }
                 }
                 let (e_cp, s_cp, e_del) = (ent.clone(), session.id.as_str().to_owned(), ent.clone());
                 spec.separator()

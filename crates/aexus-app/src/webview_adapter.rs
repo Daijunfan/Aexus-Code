@@ -121,6 +121,8 @@ pub fn spawn_webview_event_bridge(
                         skipped,
                         "webview event receiver lagged; forcing layout refresh"
                     );
+                    ctx.refresh_cached_sessions_async().await;
+                    ctx.notify_ui(UiRefreshEvent::SessionChanged);
                     ctx.notify_ui(UiRefreshEvent::ActiveSessionsChanged);
                     ctx.notify_ui(UiRefreshEvent::LayoutChanged);
                 }
@@ -133,11 +135,14 @@ pub fn spawn_webview_event_bridge(
 async fn handle_webview_event(ctx: &WorkbenchContext, event: WebviewHostEvent, visual_harness: bool) {
     match event {
         WebviewHostEvent::NativeSession { session_id, native_id } => {
+            let trimmed = native_id.trim().to_owned();
             let previous = ctx.session_manager.get(&session_id).await;
-            if !native_id.trim().is_empty()
-                && previous.is_some_and(|s| s.host.is_local() && s.external_session_id.is_none())
+            if !trimmed.is_empty()
+                && previous.is_some_and(|s| {
+                    s.host.is_local() && s.external_session_id.as_deref() != Some(trimmed.as_str())
+                })
             {
-                match ctx.session_manager.bind_external_id(&session_id, native_id).await {
+                match ctx.session_manager.bind_external_id(&session_id, trimmed).await {
                     Ok(identified) => {
                         if let Err(err) = ctx.store.upsert_session_async(&identified) {
                             tracing::warn!(target: "aexus_app::webview_adapter",
@@ -147,6 +152,8 @@ async fn handle_webview_event(ctx: &WorkbenchContext, event: WebviewHostEvent, v
                         }
                         ctx.refresh_cached_sessions_async().await;
                         ctx.notify_ui(UiRefreshEvent::SessionChanged);
+                        ctx.notify_ui(UiRefreshEvent::ActiveSessionsChanged);
+                        ctx.notify_ui(UiRefreshEvent::AgentPtyChanged(session_id));
                     }
                     Err(err) => {
                         tracing::warn!(target: "aexus_app::webview_adapter",

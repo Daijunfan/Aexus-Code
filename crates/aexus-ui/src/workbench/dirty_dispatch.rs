@@ -18,6 +18,7 @@ pub(super) struct DirtyBatch {
     pub layout: bool,
     pub theme: bool,
     pub workspace: bool,
+    pub workspace_selection: bool,
     pub editor: bool,
     pub cursor_only: bool,
     pub review: bool,
@@ -41,7 +42,7 @@ impl DirtyBatch {
             UiRefreshEvent::LayoutChanged => self.layout = true,
             UiRefreshEvent::ThemeChanged => self.theme = true,
             UiRefreshEvent::WorkspaceChanged => self.workspace = true,
-            UiRefreshEvent::WorkspaceSelectionChanged => {}
+            UiRefreshEvent::WorkspaceSelectionChanged => self.workspace_selection = true,
             UiRefreshEvent::EditorChanged => self.editor = true,
             UiRefreshEvent::CursorStatusChanged => self.cursor_only = true,
             UiRefreshEvent::ReviewChanged => self.review = true,
@@ -200,11 +201,15 @@ impl AexusWorkbench {
                 });
                 wb.ade_active_sessions_view.update(cx, |v, cx| v.refresh(cx));
                 wb.ide_sessions_launcher_view.update(cx, |v, cx| v.refresh(cx));
+                wb.titlebar.update(cx, |_, cx| cx.notify());
                 wb.status_bar.update(cx, |_, cx| cx.notify());
                 wb.activity_bar.update(cx, |_, cx| cx.notify());
-                if wb.ctx.center_tabs().iter().any(|t| t.is_session())
-                    || wb.ctx.workbench_overlay().is_some()
-                {
+                let has_session_surface = wb.ctx.center_tabs().iter().any(|t| t.is_session())
+                    || matches!(wb.ctx.active_center_view(), CenterViewKind::Session { .. });
+                if has_session_surface {
+                    wb.agent_pty_host.update(cx, |_, cx| cx.notify());
+                }
+                if has_session_surface || wb.ctx.workbench_overlay().is_some() {
                     cx.notify();
                 }
             });
@@ -276,6 +281,12 @@ impl AexusWorkbench {
             self.titlebar.update(cx, |_, cx| cx.notify());
             self.status_bar.update(cx, |_, cx| cx.notify());
             notify_root = true;
+        } else if batch.workspace_selection {
+            self.ade_active_sessions_view.update(cx, |v, cx| v.refresh(cx));
+            self.ide_sessions_launcher_view.update(cx, |v, cx| v.refresh(cx));
+            self.titlebar.update(cx, |_, cx| cx.notify());
+            self.status_bar.update(cx, |_, cx| cx.notify());
+            notify_root = true;
         }
 
         if batch.review {
@@ -283,16 +294,26 @@ impl AexusWorkbench {
             self.activity_bar.update(cx, |_, cx| cx.notify());
         }
 
-        if batch.session {
-            self.refresh_session_summaries(cx);
-        } else if batch.active_sessions {
+        if batch.active_sessions {
+            self.sidebar.update(cx, |s, cx| {
+                s.rebuild_ade_items_with_cx(cx);
+                cx.notify();
+            });
             self.ade_active_sessions_view.update(cx, |v, cx| v.refresh(cx));
             self.ide_sessions_launcher_view.update(cx, |v, cx| v.refresh(cx));
+            self.titlebar.update(cx, |_, cx| cx.notify());
             self.activity_bar.update(cx, |_, cx| cx.notify());
             self.status_bar.update(cx, |_, cx| cx.notify());
-            if self.ctx.center_tabs().iter().any(|t| t.is_session()) {
+            let has_session_surface = self.ctx.center_tabs().iter().any(|t| t.is_session())
+                || matches!(self.ctx.active_center_view(), CenterViewKind::Session { .. });
+            if has_session_surface {
+                self.agent_pty_host.update(cx, |_, cx| cx.notify());
                 notify_root = true;
             }
+        }
+
+        if batch.session {
+            self.refresh_session_summaries(cx);
         }
 
         if batch.editor {

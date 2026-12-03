@@ -221,10 +221,14 @@ fn pty_session_telemetry_bell_and_ctrl_c_interrupt() {
 
         // Run a blocking sleep, interrupt via Ctrl+C (`send_interrupt`), confirm shell stays alive!
         session
-            .write_input(b"sleep 30; echo AFTER_SLEEP_INT\n")
+            .write_input(b"printf 'SLEEP_ARMED\\r\\n'; sleep 30; echo AFTER_SLEEP_INT\n")
             .expect("start sleep");
-        thread::sleep(Duration::from_millis(120));
+        assert!(wait_until(Duration::from_secs(5), || {
+            session.snapshot().visible_text().contains("SLEEP_ARMED")
+        }));
+        thread::sleep(Duration::from_millis(60));
         session.send_interrupt().expect("send Ctrl+C");
+        thread::sleep(Duration::from_millis(60));
         session
             .write_input(b"echo SHELL_STILL_ALIVE\n")
             .expect("write probe after interrupt");
@@ -460,4 +464,115 @@ fn registry_isolates_agent_sessions_from_bottom_grid_and_broadcast() {
     registry.terminate(&shell0.id).expect("remove shell0");
     registry.terminate(&shell1.id).expect("remove shell1");
     assert_eq!(registry.session_count(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn pty_session_detects_leader_exit_even_when_grandchild_holds_slave_fd() {
+    let session = PtySession::spawn(PtySpawnConfig {
+        host: HostId::local(),
+        cols: 80,
+        rows: 10,
+        program_override: Some((
+            "/bin/sh".to_owned(),
+            vec![
+                "-c".to_owned(),
+                "sleep 15 & echo BG_PID=$!; echo LEADER_EXITING; exit 7".to_owned(),
+            ],
+        )),
+        ..Default::default()
+    })
+    .expect("spawn PTY with background grandchild");
+
+    // Leader must transition to not-running with exit_code == Some(7) within <1.5s
+    // without waiting 15s for the background `sleep 15` holding the slave PTY fd!
+    assert!(
+        wait_until(Duration::from_millis(1500), || !session.is_running()),
+        "leader exit must be observed promptly even while grandchild holds slave FD"
+    );
+    assert_eq!(session.exit_code(), Some(7));
+    let visible = session.flush_snapshot().visible_text();
+    assert!(visible.contains("LEADER_EXITING"));
+
+    if let Some(pos) = visible.find("BG_PID=") {
+        let digits: String = visible[pos + "BG_PID=".len()..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if let Ok(bg_pid) = digits.parse::<i32>()
+            && bg_pid > 1
+        {
+            // SAFETY: clean up the test's background `sleep 15` child.
+            unsafe {
+                let _ = libc::kill(bg_pid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+#[test]
+fn focus_escape_preserves_scrollback_and_registry_snapshot_tracks_live_telemetry() {
+    let mut registry = TerminalRegistry::new();
+    #[cfg(not(windows))]
+    let prog = Some((
+        "/bin/sh".to_owned(),
+        vec![
+            "-c".to_owned(),
+            "i=1; while [ $i -le 30 ]; do printf 'LINE_%02d\\r\\n' $i; i=$((i+1)); done; cat"
+                .to_owned(),
+        ],
+    ));
+    #[cfg(windows)]
+    let prog = Some(lightweight_shell_override());
+
+    let summary = registry
+        .spawn(SpawnTerminalRequest {
+            cols: 60,
+            rows: 6,
+            program_override: prog,
+            ..Default::default()
+        })
+        .expect("spawn terminal");
+
+    #[cfg(not(windows))]
+    {
+        assert!(wait_until(Duration::from_secs(5), || {
+            registry.snapshot(&summary.id).unwrap().history_size >= 10
+        }));
+        registry.mark_seen(&summary.id).expect("mark seen");
+        let snap_clean = registry.registry_snapshot();
+        assert!(!snap_clean.get(&summary.id).unwrap().unread_output);
+
+        // Scroll up into history, then emit synthetic Focus In/Out (`?1004h`): must NOT yank to 0!
+        registry
+            .scroll_display(&summary.id, 8)
+            .expect("scroll up 8 lines");
+        assert!(wait_until(Duration::from_secs(2), || {
+            registry.snapshot(&summary.id).unwrap().display_offset == 8
+        }));
+        registry
+            .write(&summary.id, b"\x1b[O")
+            .expect("send focus out");
+        registry
+            .write(&summary.id, b"\x1b[I")
+            .expect("send focus in");
+        assert_eq!(registry.snapshot(&summary.id).unwrap().display_offset, 8);
+        assert_eq!(
+            registry.get(&summary.id).unwrap().last_input_at_ms,
+            0,
+            "synthetic focus report must not fake user input timestamp"
+        );
+
+        // Genuine user input snaps back to bottom and invalidates cached registry_snapshot!
+        registry
+            .write(&summary.id, b"hello_live\n")
+            .expect("send real input");
+        assert!(wait_until(Duration::from_secs(3), || {
+            let s = registry.registry_snapshot();
+            let item = s.get(&summary.id).unwrap();
+            item.unread_output && item.last_input_at_ms > 0
+        }));
+    }
+
+    registry.kill(&summary.id).expect("cleanup terminal");
 }

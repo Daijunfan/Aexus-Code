@@ -10,7 +10,7 @@ use gpui::{
     UTF16Selection, Window, point, px, size,
 };
 
-use super::paint::FALLBACK_CELL_CHAR_WIDTH_PX;
+use super::paint::{FALLBACK_CELL_CHAR_WIDTH_PX, snap_line_height_px, snap_px};
 use super::protocol::{
     CellSelection, compute_scrollback_thumb, encode_terminal_key, encode_terminal_mouse_event,
     is_reserved_workbench_chord, macos_line_edit_bytes, mouse_modifier_bits,
@@ -499,7 +499,8 @@ impl TerminalCanvasView {
         cx: &mut Context<Self>,
     ) {
         let zoom = zoom_from_window(window);
-        let line_h = (self.config.line_height_px * zoom.clamp(0.5, 3.0)).max(10.0);
+        let scale = window.scale_factor().max(1.0);
+        let line_h = snap_line_height_px(self.config.line_height_px * zoom.clamp(0.5, 3.0), scale);
         let vertical = f32::from(ev.delta.pixel_delta(px(line_h)).y);
         if vertical == 0.0 {
             return;
@@ -551,10 +552,16 @@ impl TerminalCanvasView {
         let bounds = self.canvas_bounds.lock().ok().and_then(|g| *g).or(fallback)?;
         let cw = self.measured_cell_w.lock().ok()
             .map(|g| *g).unwrap_or(FALLBACK_CELL_CHAR_WIDTH_PX).max(2.0);
-        let lh = (self.config.line_height_px * zoom_from_window(window).clamp(0.5, 3.0)).max(10.0);
+        let scale = window.scale_factor().max(1.0);
+        let lh = snap_line_height_px(
+            self.config.line_height_px * zoom_from_window(window).clamp(0.5, 3.0),
+            scale,
+        );
+        let ox = snap_px(f32::from(bounds.origin.x), scale);
+        let oy = snap_px(f32::from(bounds.origin.y), scale);
         let cursor = point(
-            bounds.origin.x + px(snap.cursor_col as f32 * cw),
-            bounds.origin.y + px(snap.cursor_row as f32 * lh),
+            px(snap_px(ox + snap.cursor_col as f32 * cw, scale)),
+            px(snap_px(oy + snap.cursor_row as f32 * lh, scale)),
         );
         Some((bounds, cursor, cw, lh))
     }

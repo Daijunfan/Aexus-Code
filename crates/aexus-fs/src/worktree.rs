@@ -82,24 +82,25 @@ impl WorktreeManager {
         start_point: Option<&str>,
     ) -> Result<WorktreeInfo> {
         let target = target_path.as_ref();
+        let target_arg = safe_git_path_arg(target);
         let mut args: Vec<std::ffi::OsString> = vec!["worktree".into(), "add".into()];
 
         match (branch, create_branch) {
             (Some(b), true) => {
                 args.push("-b".into());
                 args.push(b.into());
-                args.push(target.as_os_str().to_owned());
+                args.push(target_arg);
                 if let Some(sp) = start_point {
                     args.push(sp.into());
                 }
             }
             (Some(b), false) => {
-                args.push(target.as_os_str().to_owned());
+                args.push(target_arg);
                 args.push(b.into());
             }
             (None, _) => {
                 args.push("--detach".into());
-                args.push(target.as_os_str().to_owned());
+                args.push(target_arg);
                 if let Some(sp) = start_point {
                     args.push(sp.into());
                 }
@@ -139,7 +140,7 @@ impl WorktreeManager {
         if force {
             args.push("--force".into());
         }
-        args.push(target.as_os_str().to_owned());
+        args.push(safe_git_path_arg(target));
 
         with_repo_mutation_lock(&self.repo_root, || {
             crate::git::run_git_with_lock_retry(&self.repo_root, &args, "git worktree remove")
@@ -375,6 +376,19 @@ fn try_macos_clonefile(src: &Path, dst: &Path) -> Result<bool> {
     Ok(false)
 }
 
+fn safe_git_path_arg(path: &Path) -> std::ffi::OsString {
+    if !path.is_absolute()
+        && path
+            .as_os_str()
+            .to_str()
+            .is_some_and(|s| s.starts_with('-'))
+    {
+        Path::new(".").join(path).into_os_string()
+    } else {
+        path.as_os_str().to_owned()
+    }
+}
+
 fn copy_recursive(src: &Path, dst: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(src)
         .with_context(|| format!("failed to stat {}", src.display()))?;
@@ -401,7 +415,7 @@ fn copy_recursive(src: &Path, dst: &Path) -> Result<()> {
                 std::os::windows::fs::symlink_file(&target, dst)?;
             }
         }
-    } else {
+    } else if meta.is_file() {
         fs::copy(src, dst).with_context(|| {
             format!("failed to copy {} -> {}", src.display(), dst.display())
         })?;

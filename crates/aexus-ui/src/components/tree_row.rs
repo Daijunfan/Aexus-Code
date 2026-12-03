@@ -1,5 +1,5 @@
-//! Native VS Code Modern tree row, collapsible section header, status dot, and icon button
-//! primitives for Explorer, ADE Projects, ADE Sessions, Active Sessions, and Sidebars.
+//! Native VS Code Modern tree row, collapsible section header, status dot, icon button,
+//! Retina pixel-grid snapping, and WCAG 2.1 contrast enforcement primitives.
 //!
 //! Enforces strict VS Code visual discipline:
 //! - Exact row heights (`22px` Explorer / `26px` ADE Project / `24px` ADE Session).
@@ -14,12 +14,75 @@ use aexus_design::geometry::{
 use aexus_design::{ColorRgba, ThemeTokens};
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, ClickEvent, Div, FontWeight, MouseButton, MouseDownEvent, SharedString,
-    Stateful, Window, div, px,
+    AnyElement, App, ClickEvent, Div, FontWeight, MouseButton, MouseDownEvent, Pixels,
+    SharedString, Stateful, Window, div, px,
 };
 
 use crate::assets::{chrome_tooltip, codicon, icon};
 use crate::theme::{ICON_ROW_PX, hsla_color, rgba_color, sp, ui_font};
+
+/// Snaps a logical pixel coordinate `v` onto the physical Retina device pixel grid
+/// `(v * scale).round() / scale`.
+#[inline]
+pub(crate) fn snap_px_f32(v: f32, scale: f32) -> f32 {
+    if !v.is_finite() {
+        return 0.0;
+    }
+    let s = if scale.is_finite() && scale > 0.25 {
+        scale
+    } else {
+        1.0
+    };
+    (v * s).round() / s
+}
+
+/// Snaps a GPUI `Pixels` coordinate onto the physical Retina device pixel grid.
+#[inline]
+pub(crate) fn snap_pixels(p: Pixels, scale: f32) -> Pixels {
+    px(snap_px_f32(f32::from(p), scale))
+}
+
+/// Scales `base_px` by `zoom` and snaps onto the physical Retina device pixel grid.
+#[inline]
+pub(crate) fn snap_scaled_px(base_px: f32, zoom: f32, scale: f32) -> Pixels {
+    let z = if zoom.is_finite() {
+        zoom.clamp(0.5, 3.0)
+    } else {
+        1.0
+    };
+    px(snap_px_f32(base_px * z, scale))
+}
+
+/// Alpha-composites a potentially translucent `fg` color over an opaque `bg` color.
+#[inline]
+pub(crate) fn composite_rgba_over(fg: ColorRgba, bg: ColorRgba) -> ColorRgba {
+    let a = u32::from(fg.a());
+    if a >= 255 {
+        return ColorRgba::from_rgb(fg.to_rgb_u32());
+    }
+    if a == 0 {
+        return ColorRgba::from_rgb(bg.to_rgb_u32());
+    }
+    let inv = 255 - a;
+    let r = ((u32::from(fg.r()) * a + u32::from(bg.r()) * inv + 127) / 255) as u8;
+    let g = ((u32::from(fg.g()) * a + u32::from(bg.g()) * inv + 127) / 255) as u8;
+    let b = ((u32::from(fg.b()) * a + u32::from(bg.b()) * inv + 127) / 255) as u8;
+    ColorRgba::from_rgba(r, g, b, 255)
+}
+
+/// Guarantees WCAG 2.1 `contrast_ratio(result, bg) >= min_ratio` while preserving HSL hue and
+/// saturation (matching VS Code `minimumContrastRatio`). Alpha-composites translucent `fg` over
+/// `bg` first and leaves `fg` completely untouched when it already meets `min_ratio`.
+#[inline]
+pub(crate) fn ensure_wcag_contrast(fg: ColorRgba, bg: ColorRgba, min_ratio: f64) -> ColorRgba {
+    let bg_opaque = ColorRgba::from_rgb(bg.to_rgb_u32());
+    let fg_opaque = if fg.a() < 255 {
+        composite_rgba_over(fg, bg_opaque)
+    } else {
+        fg
+    };
+    fg_opaque.ensure_min_contrast(bg_opaque, min_ratio)
+}
 
 /// Standardized VS Code / ADE tree row height presets.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -95,6 +158,7 @@ pub fn icon_button(
     let selector = id_str.to_string();
     let hover_bg = rgba_color(theme.toolbar_hover_bg);
     let active_bg = rgba_color(theme.toolbar_active_bg);
+    let icon_fg = ensure_wcag_contrast(color, theme.sidebar_bg, 4.5);
     let tooltip_theme = *theme;
 
     div()
@@ -115,7 +179,7 @@ pub fn icon_button(
             cx.stop_propagation();
             on_click(ev, window, cx);
         })
-        .child(codicon(icon_path, icon_size_px, hsla_color(color)))
+        .child(codicon(icon_path, icon_size_px, hsla_color(icon_fg)))
 }
 
 /// Callback invoked on left or right mouse-down inside tree rows and section headers.
@@ -184,7 +248,10 @@ impl SectionHeaderProps {
 /// primary foreground, subtle hover highlight, zero `999px` pill count badges).
 pub fn render_section_header(props: SectionHeaderProps, theme: &ThemeTokens) -> Stateful<Div> {
     let hover_bg = rgba_color(theme.list_hover_bg);
+    let pressed_bg = rgba_color(theme.toolbar_active_bg);
     let border_col = rgba_color(theme.border_subtle);
+    let title_col = ensure_wcag_contrast(theme.text_primary, theme.sidebar_bg, 4.55);
+    let count_col = ensure_wcag_contrast(theme.text_muted, theme.sidebar_bg, 4.55);
     let chevron = if props.expanded {
         icon::CHEVRON_DOWN
     } else {
@@ -205,14 +272,18 @@ pub fn render_section_header(props: SectionHeaderProps, theme: &ThemeTokens) -> 
         .items_center()
         .justify_between()
         .gap(sp(4.0))
-        .font(ui_font())
-        .cursor_pointer()
-        .hover(move |s| s.bg(hover_bg));
+        .font(ui_font());
 
     if let Some(on_toggle) = props.on_toggle {
-        row = row.on_mouse_down(MouseButton::Left, move |ev, window, cx| {
-            on_toggle(ev, window, cx);
-        });
+        row = row
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg))
+            .active(move |s| s.bg(pressed_bg))
+            .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                on_toggle(ev, window, cx);
+            });
+    } else {
+        row = row.cursor_default();
     }
 
     let mut left = div()
@@ -229,16 +300,15 @@ pub fn render_section_header(props: SectionHeaderProps, theme: &ThemeTokens) -> 
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(codicon(chevron, ICON_ROW_PX, hsla_color(theme.text_primary))),
+                .child(codicon(chevron, ICON_ROW_PX, hsla_color(title_col))),
         )
         .child(
             div()
                 .min_w_0()
-                .overflow_hidden()
-                .whitespace_nowrap()
+                .truncate()
                 .text_size(sp(11.0))
                 .font_weight(FontWeight::BOLD)
-                .text_color(rgba_color(theme.text_primary))
+                .text_color(rgba_color(title_col))
                 .child(props.title),
         );
 
@@ -247,7 +317,7 @@ pub fn render_section_header(props: SectionHeaderProps, theme: &ThemeTokens) -> 
             div()
                 .flex_shrink_0()
                 .text_size(sp(11.0))
-                .text_color(rgba_color(theme.text_muted))
+                .text_color(rgba_color(count_col))
                 .child(count.to_string()),
         );
     }
@@ -433,8 +503,10 @@ impl TreeRowProps {
 }
 
 /// Renders a crisp full-width VS Code tree/list row (`22px` Explorer / `26px` ADE Project /
-/// `24px` ADE Session) with conditionally mounted hover actions (zero `opacity(0.0)` click-traps).
+/// `24px` ADE Session) with conditionally mounted hover actions (zero `opacity(0.0)` click-traps)
+/// and WCAG 4.5:1 foreground contrast across normal, hover, inactive-selected, and active-selected states.
 pub fn render_tree_row(props: TreeRowProps, theme: &ThemeTokens) -> Stateful<Div> {
+    let is_dark = theme.appearance.is_dark();
     let active_selected = props.is_selected && props.is_focused;
     let inactive_selected = props.is_selected && !props.is_focused;
     let row_h = props.density.height_px();
@@ -450,7 +522,17 @@ pub fn render_tree_row(props: TreeRowProps, theme: &ThemeTokens) -> Stateful<Div
         None
     };
 
-    let fg_color = if active_selected {
+    let row_bg_opaque = if active_selected {
+        composite_rgba_over(theme.list_active_selection_bg, theme.sidebar_bg)
+    } else if inactive_selected {
+        composite_rgba_over(theme.list_inactive_selection_bg, theme.sidebar_bg)
+    } else if props.is_hovered {
+        composite_rgba_over(theme.list_hover_bg, theme.sidebar_bg)
+    } else {
+        theme.sidebar_bg
+    };
+
+    let raw_fg = if active_selected {
         theme.list_active_selection_fg
     } else if let Some(override_col) = props.title_color_override {
         override_col
@@ -459,13 +541,22 @@ pub fn render_tree_row(props: TreeRowProps, theme: &ThemeTokens) -> Stateful<Div
     } else {
         theme.text_primary
     };
+    let fg_color = ensure_wcag_contrast(raw_fg, row_bg_opaque, 4.55);
+
     let muted_color = if active_selected {
-        theme.list_active_selection_fg.with_alpha(0.78)
+        let base_sel_fg = ensure_wcag_contrast(theme.list_active_selection_fg, row_bg_opaque, 7.0);
+        ensure_wcag_contrast(base_sel_fg.with_alpha(0.86), row_bg_opaque, 4.55)
     } else {
-        theme.text_muted
+        ensure_wcag_contrast(theme.text_muted, row_bg_opaque, 4.55)
     };
 
+    // Official VS Code Light Modern uses `#E8E8E8` activeSelectionBackground paired with a 1px
+    // `list.focusAndSelectionOutline` (`#005FB8`).
+    let show_light_focus_outline = active_selected && !is_dark;
+    let focus_outline_col = rgba_color(theme.border_focus);
+
     let selector = props.debug_selector.unwrap_or_else(|| props.id.to_string());
+    let is_interactive = props.on_mouse_down.is_some() || props.on_right_click.is_some();
 
     let mut row = div()
         .id(props.id)
@@ -480,12 +571,17 @@ pub fn render_tree_row(props: TreeRowProps, theme: &ThemeTokens) -> Stateful<Div
         .justify_between()
         .gap(sp(6.0))
         .font(ui_font())
-        .when(props.on_mouse_down.is_some() || props.on_right_click.is_some(), |el| {
-            el.cursor_pointer()
-                .when(sel_bg.is_none(), |el| el.active(move |s| s.bg(pressed_bg)))
-        })
         .when_some(sel_bg, |el, bg| el.bg(bg))
-        .when(sel_bg.is_none(), |el| el.hover(move |s| s.bg(hover_bg)));
+        .when(show_light_focus_outline, |el| {
+            el.border_1().border_color(focus_outline_col)
+        })
+        .when(is_interactive, |el| {
+            el.cursor_pointer().when(!active_selected, |el| {
+                el.hover(move |s| s.bg(hover_bg))
+                    .active(move |s| s.bg(pressed_bg))
+            })
+        })
+        .when(!is_interactive, |el| el.cursor_default());
 
     if let Some(on_hover) = props.on_hover {
         row = row.on_hover(move |hovered, window, cx| {
@@ -590,7 +686,12 @@ pub fn render_tree_row(props: TreeRowProps, theme: &ThemeTokens) -> Stateful<Div
     }
 
     if let Some(dot_color) = props.status_dot {
-        left = left.child(status_dot(dot_color, 6.0));
+        let dot_col = if active_selected {
+            ensure_wcag_contrast(dot_color, row_bg_opaque, 3.5)
+        } else {
+            dot_color
+        };
+        left = left.child(status_dot(dot_col, 6.0));
     }
 
     row = row.child(left);
@@ -634,5 +735,26 @@ mod tests {
         assert_eq!(TreeRowDensity::AdeProject.default_indent_step_px(), 8.0);
         assert_eq!(TreeRowDensity::AdeSession.height_px(), 24.0);
         assert_eq!(TreeRowDensity::Compact.height_px(), 22.0);
+    }
+
+    #[test]
+    fn retina_pixel_snapping_and_wcag_contrast_helpers_enforce_4_5_ratio() {
+        assert!((snap_px_f32(10.24, 2.0) - 10.0).abs() < 1e-5);
+        assert!((snap_px_f32(10.26, 2.0) - 10.5).abs() < 1e-5);
+
+        let dark_sel = ColorRgba::from_rgb(0x264F78);
+        let kw_dark = ColorRgba::from_rgb(0x569CD6);
+        let adj_dark = ensure_wcag_contrast(kw_dark, dark_sel, 4.55);
+        assert!(adj_dark.contrast_ratio(dark_sel) >= 4.5);
+
+        let light_sel = ColorRgba::from_rgb(0xADD6FF);
+        let const_light = ColorRgba::from_rgb(0x0070C1);
+        let adj_light = ensure_wcag_contrast(const_light, light_sel, 4.55);
+        assert!(adj_light.contrast_ratio(light_sel) >= 4.5);
+
+        let dark_list_sel = ColorRgba::from_rgb(0x04395E);
+        let dark_blue_override = ColorRgba::from_rgb(0x0078D4);
+        let adj_list = ensure_wcag_contrast(dark_blue_override, dark_list_sel, 4.55);
+        assert!(adj_list.contrast_ratio(dark_list_sel) >= 4.5);
     }
 }

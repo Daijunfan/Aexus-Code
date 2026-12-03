@@ -1,6 +1,6 @@
 //! Modular Primary Left Sidebar (`sidebar/`) — unified native VS Code IDE Sidebar
 //! (`EXPLORER` / `SEARCH` / `SOURCE CONTROL`) and ADE Projects Deck (`PROJECTS` + `+ Add Project`
-//! + Auto-Populated Sessions + Rename / Soft-Remove+Restore / Confirmed Permanent Delete).
+//! + Live Running Sessions + Rename / Soft-Remove+Restore / Confirmed Permanent Delete).
 //!
 //! Eliminates the former 17,137-line `sidebar.rs` monolith, stacked double header (VIS-01),
 //! `opacity(0.0)` click-traps (VIS-03), custom tooltip (`SidebarTooltip`), custom regex/IME
@@ -170,15 +170,21 @@ impl SidebarView {
                             need_scm = true;
                             need_tree = true;
                         }
-                        UiRefreshEvent::SessionChanged => {
-                            if this.ctx.cached_sessions().is_empty() {
+                        UiRefreshEvent::SessionChanged
+                        | UiRefreshEvent::SessionLifecycleChanged { .. } => {
+                            need_ade_refresh = true;
+                            need_ade_rebuild = true;
+                        }
+                        UiRefreshEvent::WorkspaceSelectionChanged => {
+                            need_ade_rebuild = true;
+                        }
+                        UiRefreshEvent::ActiveSessionsChanged => {
+                            if this.ade_needs_catalog_sync() {
                                 need_ade_refresh = true;
                             }
                             need_ade_rebuild = true;
                         }
-                        UiRefreshEvent::SessionLifecycleChanged { .. }
-                        | UiRefreshEvent::ActiveSessionsChanged
-                        | UiRefreshEvent::AgentPtyChanged(_) => {
+                        UiRefreshEvent::AgentPtyChanged(_) => {
                             need_ade_rebuild = true;
                         }
                         UiRefreshEvent::AddProjectRequested { remote } => {
@@ -198,13 +204,14 @@ impl SidebarView {
                     this.refresh_scm(cx);
                 }
                 if need_ade_rebuild || need_ade_refresh {
-                    // Always rebuild synchronously first so collapse / IPC state updates on the
-                    // very next frame without waiting for background session rescans (`C-11`).
+                    // Always rebuild synchronously first so collapse / IPC / live Running state
+                    // updates on the very next frame without waiting for background rescans (`C-11`).
                     this.rebuild_ade_items_with_cx(cx);
                 }
                 if need_ade_refresh {
                     this.refresh_ade_data(cx);
                 }
+                this.sync_ade_live_ticker(cx);
                 cx.notify();
             },
         );
@@ -320,6 +327,7 @@ impl SidebarView {
         self.refresh_ade_data(cx);
         self.rebuild_explorer_items();
         self.rebuild_ade_items_with_cx(cx);
+        self.sync_ade_live_ticker(cx);
         cx.notify();
     }
 
@@ -470,6 +478,7 @@ impl Render for SidebarView {
 
         if is_ade {
             self.sync_ade_collapsed_state_if_needed(cx);
+            self.sync_ade_live_ticker(cx);
         }
 
         let content = if is_ade {

@@ -1,11 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use aexus_contract::{FileEntry, HostId, HostProbeResult, HostSpec, RemoteExecResult, ResourceId};
 
-use crate::cache::{CacheLookup, RemoteCache};
+use crate::cache::{CacheLookup, RemoteCache, normalize_cache_path};
 use crate::catalog::HostCatalog;
 use crate::control_master::{ControlMasterBuilder, ControlMasterConfig, SshHostKeyPolicy};
 use crate::error::{RemoteError, RemoteResult};
@@ -18,6 +18,19 @@ fn unix_now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+struct InflightRevalidationGuard {
+    set: Arc<Mutex<HashSet<(HostId, String)>>>,
+    key: (HostId, String),
+}
+
+impl Drop for InflightRevalidationGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.set.lock() {
+            guard.remove(&self.key);
+        }
+    }
+}
+
 /// High-level facade combining [`HostCatalog`], [`SftpPool`], and [`RemoteCache`] (SWR)
 /// for `aexus-cli`, `aexus-ui`, and `aexus-terminal`.
 #[derive(Clone)]
@@ -26,6 +39,7 @@ pub struct RemoteService {
     pool: Arc<SftpPool>,
     cache: Arc<RemoteCache>,
     latest_probes: Arc<RwLock<HashMap<HostId, (HostProbeResult, i64)>>>,
+    inflight_revalidations: Arc<Mutex<HashSet<(HostId, String)>>>,
 }
 
 impl Default for RemoteService {
@@ -49,6 +63,7 @@ impl RemoteService {
             pool: Arc::new(SftpPool::new(ControlMasterBuilder::new(control_config))),
             cache: Arc::new(cache),
             latest_probes: Arc::new(RwLock::new(HashMap::new())),
+            inflight_revalidations: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -108,21 +123,76 @@ impl RemoteService {
     }
 
     pub fn upsert_host(&self, spec: HostSpec) {
-        self.catalog
-            .write()
-            .expect("HostCatalog lock poisoned")
-            .upsert_host(spec);
+        let previous = {
+            let mut catalog = self.catalog.write().expect("HostCatalog lock poisoned");
+            let prev = catalog
+                .get(&spec.id)
+                .or_else(|| catalog.resolve(&spec.alias));
+            catalog.upsert_host(spec.clone());
+            prev
+        };
+
+        if let Some(prev) = previous
+            && !HostCatalog::connection_identity_matches(&prev, &spec)
+        {
+            if let Ok(mut probes) = self.latest_probes.write() {
+                probes.remove(&spec.id);
+                probes.remove(&prev.id);
+            }
+            self.cache.bump_host_generation(&spec.id);
+            if prev.id != spec.id {
+                self.cache.bump_host_generation(&prev.id);
+            }
+            self.pool.builder().unlink_control_sockets_sync(&prev);
+            self.pool.invalidate_host(&spec.id, Some(&prev));
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                let pool = Arc::clone(&self.pool);
+                let prev_id = prev.id.clone();
+                rt.spawn(async move {
+                    pool.close_host(&prev_id).await;
+                });
+            }
+        }
     }
 
     pub fn remove_host(&self, host_id: &HostId) -> Option<HostSpec> {
-        self.pool.builder().remove_host_key_policy(host_id);
-        if let Ok(mut probes) = self.latest_probes.write() {
-            probes.remove(host_id);
-        }
-        self.catalog
+        let removed = self
+            .catalog
             .write()
             .expect("HostCatalog lock poisoned")
-            .remove_host(host_id)
+            .remove_host(host_id);
+
+        self.pool.builder().remove_host_key_policy(host_id);
+        if let Some(ref spec) = removed {
+            self.pool.builder().remove_host_key_policy(&spec.id);
+        }
+
+        if let Ok(mut probes) = self.latest_probes.write() {
+            probes.remove(host_id);
+            if let Some(ref spec) = removed {
+                probes.remove(&spec.id);
+            }
+        }
+
+        self.cache.bump_host_generation(host_id);
+        if let Some(ref spec) = removed
+            && &spec.id != host_id
+        {
+            self.cache.bump_host_generation(&spec.id);
+        }
+
+        if let Some(ref spec) = removed {
+            self.pool.builder().unlink_control_sockets_sync(spec);
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                let pool = Arc::clone(&self.pool);
+                let id = spec.id.clone();
+                rt.spawn(async move {
+                    pool.close_host(&id).await;
+                });
+            }
+        }
+        self.pool.invalidate_host(host_id, removed.as_ref());
+        removed
     }
 
     /// Registers or updates a per-host `StrictHostKeyChecking` policy on the underlying transport.
@@ -211,35 +281,70 @@ impl RemoteService {
         match self.cache.dirs.get(&host.id, &resource.path) {
             CacheLookup::Fresh(entries) => return Ok(entries.to_vec()),
             CacheLookup::Stale(entries) => {
-                // Return stale immediately and revalidate asynchronously.
-                let pool = Arc::clone(&self.pool);
-                let cache = Arc::clone(&self.cache);
-                let host_clone = host.clone();
-                let path_clone = resource.path.clone();
-                tokio::spawn(async move {
-                    if let Ok(fresh) = pool.ls(&host_clone, &path_clone).await {
-                        cache.dirs.insert(&host_clone.id, &path_clone, Arc::from(fresh));
+                // Return stale immediately and revalidate asynchronously (deduplicated per path)
+                // without clobbering newer writes.
+                let expected_gen = self.cache.dirs.host_generation(&host.id);
+                let inflight_key = (
+                    host.id.clone(),
+                    format!("d:{}", normalize_cache_path(&resource.path)),
+                );
+                let should_spawn = self
+                    .inflight_revalidations
+                    .lock()
+                    .map(|mut set| set.insert(inflight_key.clone()))
+                    .unwrap_or(false);
+                if should_spawn {
+                    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                        let pool = Arc::clone(&self.pool);
+                        let cache = Arc::clone(&self.cache);
+                        let inflight = Arc::clone(&self.inflight_revalidations);
+                        let host_clone = host.clone();
+                        let path_clone = resource.path.clone();
+                        rt.spawn(async move {
+                            let _guard = InflightRevalidationGuard {
+                                set: inflight,
+                                key: inflight_key,
+                            };
+                            if let Ok(fresh) = pool.ls(&host_clone, &path_clone).await {
+                                cache.dirs.insert_if_generation(
+                                    &host_clone.id,
+                                    &path_clone,
+                                    expected_gen,
+                                    Arc::from(fresh),
+                                );
+                            }
+                        });
+                    } else if let Ok(mut set) = self.inflight_revalidations.lock() {
+                        set.remove(&inflight_key);
                     }
-                });
+                }
                 return Ok(entries.to_vec());
             }
             CacheLookup::Miss => {}
         }
 
+        let expected_gen = self.cache.dirs.host_generation(&host.id);
         let entries = self.pool.ls(&host, &resource.path).await?;
-        self.cache
-            .dirs
-            .insert(&host.id, &resource.path, Arc::from(entries.as_slice()));
+        self.cache.dirs.insert_if_generation(
+            &host.id,
+            &resource.path,
+            expected_gen,
+            Arc::from(entries.as_slice()),
+        );
         Ok(entries)
     }
 
     /// Lists a remote directory bypassing the SWR cache and updating it with fresh results.
     pub async fn ls_fresh(&self, resource: &ResourceId) -> RemoteResult<Vec<FileEntry>> {
         let host = self.resolve_uri_host(resource)?;
+        let expected_gen = self.cache.dirs.host_generation(&host.id);
         let entries = self.pool.ls(&host, &resource.path).await?;
-        self.cache
-            .dirs
-            .insert(&host.id, &resource.path, Arc::from(entries.as_slice()));
+        self.cache.dirs.insert_if_generation(
+            &host.id,
+            &resource.path,
+            expected_gen,
+            Arc::from(entries.as_slice()),
+        );
         Ok(entries)
     }
 
@@ -249,24 +354,54 @@ impl RemoteService {
         match self.cache.files.get(&host.id, &resource.path) {
             CacheLookup::Fresh(bytes) => return Ok(bytes.to_vec()),
             CacheLookup::Stale(bytes) => {
-                let pool = Arc::clone(&self.pool);
-                let cache = Arc::clone(&self.cache);
-                let host_clone = host.clone();
-                let path_clone = resource.path.clone();
-                tokio::spawn(async move {
-                    if let Ok(fresh) = pool.read_bytes(&host_clone, &path_clone).await {
-                        cache.files.insert(&host_clone.id, &path_clone, Arc::from(fresh));
+                let expected_gen = self.cache.files.host_generation(&host.id);
+                let inflight_key = (
+                    host.id.clone(),
+                    format!("f:{}", normalize_cache_path(&resource.path)),
+                );
+                let should_spawn = self
+                    .inflight_revalidations
+                    .lock()
+                    .map(|mut set| set.insert(inflight_key.clone()))
+                    .unwrap_or(false);
+                if should_spawn {
+                    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                        let pool = Arc::clone(&self.pool);
+                        let cache = Arc::clone(&self.cache);
+                        let inflight = Arc::clone(&self.inflight_revalidations);
+                        let host_clone = host.clone();
+                        let path_clone = resource.path.clone();
+                        rt.spawn(async move {
+                            let _guard = InflightRevalidationGuard {
+                                set: inflight,
+                                key: inflight_key,
+                            };
+                            if let Ok(fresh) = pool.read_bytes(&host_clone, &path_clone).await {
+                                cache.files.insert_if_generation(
+                                    &host_clone.id,
+                                    &path_clone,
+                                    expected_gen,
+                                    Arc::from(fresh),
+                                );
+                            }
+                        });
+                    } else if let Ok(mut set) = self.inflight_revalidations.lock() {
+                        set.remove(&inflight_key);
                     }
-                });
+                }
                 return Ok(bytes.to_vec());
             }
             CacheLookup::Miss => {}
         }
 
+        let expected_gen = self.cache.files.host_generation(&host.id);
         let bytes = self.pool.read_bytes(&host, &resource.path).await?;
-        self.cache
-            .files
-            .insert(&host.id, &resource.path, Arc::from(bytes.as_slice()));
+        self.cache.files.insert_if_generation(
+            &host.id,
+            &resource.path,
+            expected_gen,
+            Arc::from(bytes.as_slice()),
+        );
         Ok(bytes)
     }
 
@@ -343,25 +478,57 @@ impl RemoteService {
         self.pool.exec(&host, command, cwd, timeout_ms).await
     }
 
+    /// Validates that `snapshot` still exists as the active catalog entry with identical
+    /// connection identity before recording `res` into `latest_probes` or mutating `os`
+    /// in-place when `os == Unknown`.
+    fn reconcile_probe_completion(
+        &self,
+        snapshot: &HostSpec,
+        res: &HostProbeResult,
+        checked_at_ms: i64,
+    ) -> bool {
+        let canonical_id = {
+            let mut catalog = self.catalog.write().expect("HostCatalog lock poisoned");
+            let Some(current) = catalog.get(&snapshot.id) else {
+                return false;
+            };
+            if !HostCatalog::connection_identity_matches(&current, snapshot) {
+                return false;
+            }
+            if !snapshot.alias.trim().is_empty()
+                && let Some(active) = catalog.resolve(&snapshot.alias)
+                && active.id != snapshot.id
+            {
+                return false;
+            }
+            if let Some(detected) = res.os_detected {
+                catalog.update_detected_os_if_matching(snapshot, detected);
+            }
+            current.id
+        };
+
+        let mut recorded = res.clone();
+        recorded.host = canonical_id;
+        self.record_probe_result(recorded, checked_at_ms);
+        true
+    }
+
     pub async fn probe_host(&self, host_id: &HostId) -> RemoteResult<HostProbeResult> {
         let host = self
             .get_host(host_id)
             .ok_or_else(|| RemoteError::HostNotFound(host_id.as_str().to_owned()))?;
         let res = self.pool.probe_host(&host).await;
-        let now_ms = unix_now_ms();
-        self.record_probe_result(res.clone(), now_ms);
-        if let Some(detected) = res.os_detected
-            && host.os == aexus_contract::OsKind::Unknown
-        {
-            let mut updated = host;
-            updated.os = detected;
-            self.upsert_host(updated);
+        if self.get_host(&host.id).is_none() {
+            return Err(RemoteError::HostNotFound(host.id.as_str().to_owned()));
         }
+        let now_ms = unix_now_ms();
+        self.reconcile_probe_completion(&host, &res, now_ms);
         Ok(res)
     }
 
     /// Probes all hosts in the catalog concurrently with bounded concurrency (`6` in flight)
     /// so large SSH fleets never exhaust local file descriptors or spawn a process storm.
+    /// Drops stale results for any host deleted or reconfigured while its probe was in flight.
     pub async fn probe_all(&self) -> Vec<HostProbeResult> {
         const MAX_CONCURRENT_PROBES: usize = 6;
         let hosts = self.list_hosts();
@@ -379,15 +546,9 @@ impl RemoteService {
         let now_ms = unix_now_ms();
         let mut results = Vec::with_capacity(handles.len());
         for handle in handles {
-            if let Ok((host, res)) = handle.await {
-                self.record_probe_result(res.clone(), now_ms);
-                if let Some(detected) = res.os_detected
-                    && host.os == aexus_contract::OsKind::Unknown
-                {
-                    let mut updated = host;
-                    updated.os = detected;
-                    self.upsert_host(updated);
-                }
+            if let Ok((host, res)) = handle.await
+                && self.reconcile_probe_completion(&host, &res, now_ms)
+            {
                 results.push(res);
             }
         }

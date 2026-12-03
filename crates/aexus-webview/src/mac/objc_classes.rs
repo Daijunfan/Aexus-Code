@@ -2,7 +2,7 @@
 //! and `AexusNavigationDelegate` using locked `objc 0.2`.
 
 use std::cell::Cell;
-use std::ffi::{CStr, CString, c_char, c_void};
+use std::ffi::{CStr, c_char, c_void};
 use std::ptr;
 use std::sync::{Arc, Once, Weak};
 
@@ -114,13 +114,28 @@ impl Drop for AutoreleasePoolGuard {
     }
 }
 
-/// Allocates an owned `NSString` from a UTF-8 Rust `&str`.
+const NS_UTF8_STRING_ENCODING: usize = 4;
+
+/// Allocates an owned `NSString` from a UTF-8 Rust `&str` (preserving embedded NULs without extra heap copies).
 pub(crate) unsafe fn ns_string(text: &str) -> RetainedObjC {
-    let cstr = CString::new(text).unwrap_or_else(|_| CString::new("").expect("empty cstr"));
     unsafe {
+        if text.is_empty() {
+            let empty: *mut Object = msg_send![class!(NSString), new];
+            return RetainedObjC::adopt(empty).expect("NSString new returned nil");
+        }
         let alloc: *mut Object = msg_send![class!(NSString), alloc];
-        let obj: *mut Object = msg_send![alloc, initWithUTF8String: cstr.as_ptr()];
-        RetainedObjC::adopt(obj).expect("NSString initWithUTF8String returned nil")
+        let obj: *mut Object = msg_send![
+            alloc,
+            initWithBytes: text.as_ptr() as *const c_void
+            length: text.len()
+            encoding: NS_UTF8_STRING_ENCODING
+        ];
+        if let Some(retained) = RetainedObjC::adopt(obj) {
+            retained
+        } else {
+            let fallback: *mut Object = msg_send![class!(NSString), new];
+            RetainedObjC::adopt(fallback).expect("NSString new returned nil")
+        }
     }
 }
 
@@ -145,8 +160,8 @@ pub(crate) unsafe fn ns_string_to_rust(ns_str: *mut Object) -> String {
 /// Weakly-referenced callback router shared by ObjC delegates to avoid retain cycles.
 pub(crate) struct MacRouter {
     pub(crate) callbacks: Arc<dyn PlatformWebviewCallbacks>,
-    pub(crate) on_did_finish: Arc<dyn Fn(SessionId) + Send + Sync>,
-    pub(crate) on_did_fail: Arc<dyn Fn(SessionId, String) + Send + Sync>,
+    pub(crate) on_did_finish: Arc<dyn Fn(SessionId, usize) + Send + Sync>,
+    pub(crate) on_did_fail: Arc<dyn Fn(SessionId, usize, String) + Send + Sync>,
 }
 
 /// Minimal ObjC block header ABI to invoke Apple-provided completion/decision blocks.
@@ -182,6 +197,10 @@ unsafe fn register_aexus_wkwebview() {
         decl.add_method(
             sel!(performKeyEquivalent:),
             webview_perform_key_equivalent as extern "C" fn(&Object, Sel, *mut Object) -> BOOL,
+        );
+        decl.add_method(
+            sel!(scrollWheel:),
+            webview_scroll_wheel as extern "C" fn(&Object, Sel, *mut Object),
         );
         decl.add_method(
             sel!(dealloc),
@@ -339,6 +358,29 @@ impl Drop for KeyEquivReentrancyGuard {
     }
 }
 
+unsafe fn webview_is_first_responder(this: &Object) -> bool {
+    unsafe {
+        let wv_ptr = this as *const Object as *mut Object;
+        let window: *mut Object = msg_send![this, window];
+        if window.is_null() {
+            return false;
+        }
+        let resp: *mut Object = msg_send![window, firstResponder];
+        if resp.is_null() {
+            return false;
+        }
+        if resp == wv_ptr {
+            return true;
+        }
+        let is_view: BOOL = msg_send![resp, isKindOfClass: class!(NSView)];
+        if is_view == YES {
+            let is_desc: BOOL = msg_send![resp, isDescendantOf: wv_ptr];
+            return is_desc == YES;
+        }
+        false
+    }
+}
+
 extern "C" fn webview_perform_key_equivalent(
     this: &Object,
     _sel: Sel,
@@ -346,6 +388,12 @@ extern "C" fn webview_perform_key_equivalent(
 ) -> BOOL {
     if IN_KEY_EQUIV_FORWARD.with(Cell::get) {
         return NO;
+    }
+    unsafe {
+        let is_hidden: BOOL = msg_send![this, isHidden];
+        if is_hidden == YES {
+            return NO;
+        }
     }
     if !event.is_null() {
         unsafe {
@@ -378,11 +426,76 @@ extern "C" fn webview_perform_key_equivalent(
                 // NSApplication's mainMenu key equivalents (⌘W, ⌘P, ⌘B, ⌘+, etc.) handle them.
                 return NO;
             }
+
+            // Guarantee standard editing chords (⌘C / ⌘V / ⌘X / ⌘A / ⌘Z / ⇧⌘Z) dispatch
+            // directly to WebKit's responder chain whenever this visible WebView owns focus.
+            if cmd && !ctrl && !alt && webview_is_first_responder(this) {
+                let lower = normalized_key.to_ascii_lowercase();
+                let edit_sel = match (lower.as_str(), shift) {
+                    ("c", false) => Some(sel!(copy:)),
+                    ("v", false) => Some(sel!(paste:)),
+                    ("x", false) => Some(sel!(cut:)),
+                    ("a", false) => Some(sel!(selectAll:)),
+                    ("z", false) => Some(sel!(undo:)),
+                    ("z", true) => Some(sel!(redo:)),
+                    _ => None,
+                };
+                if let Some(action_sel) = edit_sel {
+                    let ns_app: *mut Object = msg_send![class!(NSApplication), sharedApplication];
+                    if !ns_app.is_null() {
+                        let sender = this as *const Object as *mut Object;
+                        let sent: BOOL =
+                            msg_send![ns_app, sendAction: action_sel to: NIL from: sender];
+                        if sent == YES {
+                            return YES;
+                        }
+                    }
+                }
+            }
         }
     }
     unsafe {
         let superclass = Class::get("WKWebView").expect("WKWebView class");
         msg_send![super(this, superclass), performKeyEquivalent: event]
+    }
+}
+
+extern "C" fn webview_scroll_wheel(this: &Object, _sel: Sel, event: *mut Object) {
+    unsafe {
+        let is_hidden: BOOL = msg_send![this, isHidden];
+        if is_hidden == YES {
+            let superview: *mut Object = msg_send![this, superview];
+            if !superview.is_null() && !event.is_null() {
+                let _: () = msg_send![superview, scrollWheel: event];
+            }
+            return;
+        }
+        if !event.is_null() {
+            let flags: u64 = msg_send![event, modifierFlags];
+            let ctrl = (flags & (1 << 18)) != 0;
+            let cmd = (flags & (1 << 20)) != 0;
+            if cmd || ctrl {
+                let dy: f64 = msg_send![event, scrollingDeltaY];
+                if dy.abs() >= 0.1 {
+                    let precise: BOOL = msg_send![event, hasPreciseScrollingDeltas];
+                    let cur_zoom: f64 = msg_send![this, pageZoom];
+                    let step = if precise == YES {
+                        (dy * 0.0025).clamp(-0.15, 0.15)
+                    } else if dy > 0.0 {
+                        0.1
+                    } else {
+                        -0.1
+                    };
+                    let next_zoom = (cur_zoom + step).clamp(0.5, 3.0);
+                    if (next_zoom - cur_zoom).abs() >= 0.001 {
+                        let _: () = msg_send![this, setPageZoom: next_zoom];
+                    }
+                }
+                return;
+            }
+        }
+        let superclass = Class::get("WKWebView").expect("WKWebView class");
+        let _: () = msg_send![super(this, superclass), scrollWheel: event];
     }
 }
 
@@ -409,14 +522,50 @@ extern "C" fn script_handler_did_receive(
         return;
     }
     unsafe {
+        let _pool = AutoreleasePoolGuard::new();
         let Some(router) = read_router(this) else {
             return;
         };
         let Some(session_id) = read_session_id(this) else {
             return;
         };
+        let frame_info: *mut Object = msg_send![message, frameInfo];
+        let is_main_frame = if frame_info.is_null() {
+            true
+        } else {
+            let flag: BOOL = msg_send![frame_info, isMainFrame];
+            flag == YES
+        };
+        // Never allow nested `<iframe>` subframes to overwrite top-level `persistedState`
+        // or collide with top-level `acquireVsCodeApi` FIFO message sequencing.
+        if !is_main_frame {
+            return;
+        }
         let body: *mut Object = msg_send![message, body];
-        let body_str = ns_string_to_rust(body);
+        let mut body_str = ns_string_to_rust(body);
+        if body_str.is_empty() && !body.is_null() {
+            let is_valid_json: BOOL =
+                msg_send![class!(NSJSONSerialization), isValidJSONObject: body];
+            if is_valid_json == YES {
+                let data: *mut Object = msg_send![
+                    class!(NSJSONSerialization),
+                    dataWithJSONObject: body
+                    options: 0usize
+                    error: ptr::null_mut::<*mut Object>()
+                ];
+                if !data.is_null() {
+                    let alloc: *mut Object = msg_send![class!(NSString), alloc];
+                    let json_ns: *mut Object = msg_send![
+                        alloc,
+                        initWithData: data
+                        encoding: NS_UTF8_STRING_ENCODING
+                    ];
+                    if let Some(retained) = RetainedObjC::adopt(json_ns) {
+                        body_str = ns_string_to_rust(retained.as_ptr());
+                    }
+                }
+            }
+        }
         if body_str.is_empty() {
             return;
         }
@@ -436,12 +585,23 @@ extern "C" fn script_handler_did_receive(
     }
 }
 
+fn has_loopback_http_origin(url: &str) -> bool {
+    for prefix in ["http://127.0.0.1", "http://localhost", "http://[::1]"] {
+        if let Some(rest) = url.strip_prefix(prefix)
+            && (rest.is_empty() || rest.starts_with([':', '/', '?', '#']))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Returns `true` if a top-level navigation URL is allowed inside the embedded WebView.
 pub(crate) fn is_allowed_top_level_url(url: &str) -> bool {
     url.is_empty()
-        || url.starts_with("http://127.0.0.1")
-        || url.starts_with("http://localhost")
+        || has_loopback_http_origin(url)
         || url.starts_with("about:blank")
+        || url.starts_with("about:srcdoc")
         || url.starts_with("data:")
         || url.starts_with("blob:")
         || url.starts_with("aexus-vscode-resource:")
@@ -479,7 +639,11 @@ extern "C" fn nav_decide_policy(
                 msg_send![url_obj, absoluteString]
             };
             let url = ns_string_to_rust(abs_str);
-            if is_main_frame && !is_allowed_top_level_url(&url) {
+            let nav_type: isize = msg_send![navigation_action, navigationType];
+            // WKNavigationTypeLinkActivated == 0: open user-clicked external URLs in the system
+            // browser from both main frame and nested extension iframes (`#jetski-frame`, `#dsh-frame`).
+            let is_external_subframe_link = !is_main_frame && nav_type == 0;
+            if (is_main_frame || is_external_subframe_link) && !is_allowed_top_level_url(&url) {
                 allow = 0; // WKNavigationActionPolicyCancel
                 if let Some(router) = read_router(this) {
                     router.callbacks.on_open_external(url);
@@ -495,11 +659,11 @@ extern "C" fn nav_did_finish(
     this: &Object,
     _sel: Sel,
     _web_view: *mut Object,
-    _navigation: *mut Object,
+    navigation: *mut Object,
 ) {
     unsafe {
         if let (Some(router), Some(session_id)) = (read_router(this), read_session_id(this)) {
-            (router.on_did_finish)(session_id);
+            (router.on_did_finish)(session_id, navigation as usize);
         }
     }
 }
@@ -508,7 +672,7 @@ extern "C" fn nav_did_fail(
     this: &Object,
     _sel: Sel,
     _web_view: *mut Object,
-    _navigation: *mut Object,
+    navigation: *mut Object,
     error: *mut Object,
 ) {
     unsafe {
@@ -545,7 +709,7 @@ extern "C" fn nav_did_fail(
             "WKWebView navigation failed"
         );
         if let (Some(router), Some(session_id)) = (read_router(this), session_opt) {
-            (router.on_did_fail)(session_id, desc);
+            (router.on_did_fail)(session_id, navigation as usize, desc);
         }
     }
 }
@@ -564,8 +728,29 @@ extern "C" fn nav_web_content_terminated(
             );
             (router.on_did_fail)(
                 session_id,
+                0,
                 "WebView content process terminated unexpectedly".to_owned(),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allowed_top_level_url_enforces_loopback_host_boundary() {
+        assert!(is_allowed_top_level_url(""));
+        assert!(is_allowed_top_level_url("http://127.0.0.1:51234/webview/tok/wv-1/index.html"));
+        assert!(is_allowed_top_level_url("http://localhost:8080/"));
+        assert!(is_allowed_top_level_url("http://[::1]:8080/index.html"));
+        assert!(is_allowed_top_level_url("about:blank"));
+        assert!(is_allowed_top_level_url("about:srcdoc"));
+        assert!(is_allowed_top_level_url("blob:http://127.0.0.1:51234/abc"));
+        assert!(is_allowed_top_level_url("data:text/html,<h1>ok</h1>"));
+        assert!(!is_allowed_top_level_url("http://localhost.example.com/"));
+        assert!(!is_allowed_top_level_url("http://127.0.0.1.evil.example/"));
+        assert!(!is_allowed_top_level_url("https://openai.com/"));
     }
 }

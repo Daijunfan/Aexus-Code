@@ -350,8 +350,8 @@ pub fn git_head_baseline_for_file(file_path: &Path) -> GitHeadBaseline {
         return GitHeadBaseline::NotInRepo;
     }
     let toplevel = PathBuf::from(&toplevel_str);
-    let canon_top = fs::canonicalize(&toplevel).unwrap_or(toplevel);
-    let canon_file = fs::canonicalize(file_path).unwrap_or_else(|_| file_path.to_path_buf());
+    let canon_top = canonicalize_with_missing_leaf(&toplevel);
+    let canon_file = canonicalize_with_missing_leaf(file_path);
     let Ok(rel) = canon_file.strip_prefix(&canon_top) else {
         return GitHeadBaseline::NotInRepo;
     };
@@ -693,7 +693,9 @@ fn git_repo_prefix(root: &Path) -> String {
         .ok()
         .filter(|o| o.status.success())
         .map(|o| {
-            let s = String::from_utf8_lossy(&o.stdout).trim().replace('\\', "/");
+            let s = String::from_utf8_lossy(&o.stdout)
+                .trim_end_matches(['\r', '\n'])
+                .replace('\\', "/");
             if s.is_empty() || s.ends_with('/') {
                 s
             } else {
@@ -729,14 +731,35 @@ fn ensure_git_success(output: &Output, op: &str) -> Result<()> {
     bail!("{op} failed: {detail}")
 }
 
+fn canonicalize_with_missing_leaf(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    let mut missing = Vec::new();
+    let mut cur = path;
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            missing.push(name.to_os_string());
+        }
+        if let Ok(mut base) = fs::canonicalize(parent) {
+            for seg in missing.into_iter().rev() {
+                base.push(seg);
+            }
+            return base;
+        }
+        cur = parent;
+    }
+    path.to_path_buf()
+}
+
 fn normalize_git_relative_path(root: &Path, path: &Path) -> String {
     if path.is_absolute() {
         if let Ok(rel) = path.strip_prefix(root) {
             return path_to_git_slash(rel);
         }
-        if let (Ok(canon_root), Ok(canon_path)) = (fs::canonicalize(root), fs::canonicalize(path))
-            && let Ok(rel) = canon_path.strip_prefix(&canon_root)
-        {
+        let canon_root = canonicalize_with_missing_leaf(root);
+        let canon_path = canonicalize_with_missing_leaf(path);
+        if let Ok(rel) = canon_path.strip_prefix(&canon_root) {
             return path_to_git_slash(rel);
         }
     }

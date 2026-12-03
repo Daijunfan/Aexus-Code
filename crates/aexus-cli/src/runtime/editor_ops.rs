@@ -57,7 +57,7 @@ impl AexusRuntime {
                 self.focus_editor_seq
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 {
-                    let mut layout = self.layout.write().unwrap();
+                    let mut layout = self.layout.write().unwrap_or_else(|e| e.into_inner());
                     layout.active_memory_mut().active_tab_uri = Some(resource.to_uri());
                     layout.active_memory_mut().active_center_view = CenterViewKind::Editor;
                     self.persist_layout(&layout);
@@ -109,7 +109,10 @@ impl AexusRuntime {
 
             IpcCommand::EditorReopenClosed => {
                 let resource = {
-                    let mut stack = self.closed_doc_stack.write().unwrap();
+                    let mut stack = self
+                        .closed_doc_stack
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner());
                     stack.pop()
                 }
                 .ok_or_else(|| "no recently closed document to reopen".to_owned())?;
@@ -133,7 +136,7 @@ impl AexusRuntime {
                 self.docs.pin_document(&doc_id);
                 self.docs.set_active(&doc_id);
                 {
-                    let mut layout = self.layout.write().unwrap();
+                    let mut layout = self.layout.write().unwrap_or_else(|e| e.into_inner());
                     layout.active_memory_mut().active_tab_uri = Some(resource.to_uri());
                     layout.active_memory_mut().active_center_view = CenterViewKind::Editor;
                     self.persist_layout(&layout);
@@ -181,7 +184,7 @@ impl AexusRuntime {
                     .into_iter()
                     .find(|t| t.document_id == doc_id);
                 {
-                    let mut layout = self.layout.write().unwrap();
+                    let mut layout = self.layout.write().unwrap_or_else(|e| e.into_inner());
                     if let Some(ref t) = tab {
                         layout.active_memory_mut().active_tab_uri = Some(t.resource.to_uri());
                     }
@@ -208,7 +211,7 @@ impl AexusRuntime {
                         .get(&doc_id)
                         .ok_or_else(|| format!("document disappeared: {doc_id}"))?;
                     let (actual_resource, content) = {
-                        let buf = lock.read().unwrap();
+                        let buf = lock.read().unwrap_or_else(|e| e.into_inner());
                         if buf.image_format().is_some() {
                             return Err(DocError::ReadOnlyImage(buf.resource().clone()).to_string());
                         }
@@ -263,7 +266,7 @@ impl AexusRuntime {
                         .docs
                         .get(&doc_id)
                         .ok_or_else(|| format!("document not found: {doc_id}"))?;
-                    let buf = lock.read().unwrap();
+                    let buf = lock.read().unwrap_or_else(|e| e.into_inner());
                     (buf.len_bytes(), buf.resource().clone())
                 };
                 let revision = self
@@ -335,9 +338,9 @@ impl AexusRuntime {
                     "row_count": session.rows().len(),
                     "rows": session.rows(),
                 });
-                *self.multibuffer.write().unwrap() = Some(session);
+                *self.multibuffer.write().unwrap_or_else(|e| e.into_inner()) = Some(session);
                 {
-                    let mut layout = self.layout.write().unwrap();
+                    let mut layout = self.layout.write().unwrap_or_else(|e| e.into_inner());
                     layout.active_memory_mut().active_center_view = CenterViewKind::Multibuffer;
                     layout.bump_epoch();
                     self.persist_layout(&layout);
@@ -349,7 +352,7 @@ impl AexusRuntime {
 
             IpcCommand::EditorSaveMultibuffer => {
                 let dirty_doc_ids: Vec<DocumentId> = {
-                    let guard = self.multibuffer.read().unwrap();
+                    let guard = self.multibuffer.read().unwrap_or_else(|e| e.into_inner());
                     let session = guard
                         .as_ref()
                         .ok_or_else(|| "no active multibuffer session".to_owned())?;
@@ -357,9 +360,9 @@ impl AexusRuntime {
                         .file_order()
                         .iter()
                         .filter(|doc_id| {
-                            self.docs
-                                .get(doc_id)
-                                .is_some_and(|lock| lock.read().unwrap().is_dirty())
+                            self.docs.get(doc_id).is_some_and(|lock| {
+                                lock.read().unwrap_or_else(|e| e.into_inner()).is_dirty()
+                            })
                         })
                         .cloned()
                         .collect()
@@ -368,7 +371,12 @@ impl AexusRuntime {
                 for doc_id in &dirty_doc_ids {
                     outcomes.push(self.save_document_by_id(doc_id, false).await);
                 }
-                if let Some(session) = self.multibuffer.write().unwrap().as_mut() {
+                if let Some(session) = self
+                    .multibuffer
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_mut()
+                {
                     session.refresh();
                 }
                 self.emit(RuntimeUiEvent::EditorChanged);
@@ -389,7 +397,10 @@ impl AexusRuntime {
                     .map_err(|e| e.to_string())?
                     .map_err(|e| e.to_string())?;
                 let reviewed_hunks: Vec<_> = {
-                    let basket = self.review_basket.read().unwrap();
+                    let basket = self
+                        .review_basket
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner());
                     diffs
                         .iter()
                         .flat_map(|d| d.to_hunk_summaries(|id| basket.is_reviewed(id)))
@@ -403,7 +414,10 @@ impl AexusRuntime {
 
             IpcCommand::EditorMarkHunkReviewed { hunk_id, reviewed } => {
                 {
-                    let mut basket = self.review_basket.write().unwrap();
+                    let mut basket = self
+                        .review_basket
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner());
                     if reviewed {
                         basket.mark_reviewed(hunk_id.clone());
                     } else {
@@ -413,7 +427,7 @@ impl AexusRuntime {
                 let resource = self
                     .workspaces
                     .read()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .iter()
                     .find(|w| w.active)
                     .map(|w| w.root.clone())
@@ -433,7 +447,10 @@ impl AexusRuntime {
                 body,
             } => {
                 let note = {
-                    let mut basket = self.review_basket.write().unwrap();
+                    let mut basket = self
+                        .review_basket
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner());
                     basket.add_note(resource, hunk_id, line, body)
                 };
                 self.store
@@ -444,7 +461,12 @@ impl AexusRuntime {
             }
 
             IpcCommand::EditorListReviewNotes => {
-                let notes = self.review_basket.read().unwrap().list_notes().to_vec();
+                let notes = self
+                    .review_basket
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .list_notes()
+                    .to_vec();
                 to_json(&notes)
             }
 
@@ -452,7 +474,7 @@ impl AexusRuntime {
                 let removed = self
                     .review_basket
                     .write()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .remove_note(&note_id)
                     .ok_or_else(|| format!("review note not found: {note_id}"))?;
                 let _ = self.store.delete_review_note(&note_id);
@@ -461,7 +483,11 @@ impl AexusRuntime {
             }
 
             IpcCommand::EditorSendReviewBasket { session_id } => {
-                let markdown = self.review_basket.read().unwrap().export_markdown(None);
+                let markdown = self
+                    .review_basket
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .export_markdown(None);
                 let chip = ContextChip {
                     id: format!("review-basket-{}", Uuid::new_v4()),
                     label: "Review Basket".to_owned(),
@@ -476,6 +502,7 @@ impl AexusRuntime {
                         .attach_context_chip(&sid, chip.clone())
                         .await
                         .map_err(|e| e.to_string())?;
+                    let summary = self.enrich_session_summary(summary);
                     let _ = self.store.upsert_session(&summary);
                     self.emit(RuntimeUiEvent::SessionChanged);
                     Ok(json!({
@@ -560,7 +587,7 @@ impl AexusRuntime {
         };
 
         let (resource, saved_rev, disk_bytes) = {
-            let buf = lock.read().unwrap();
+            let buf = lock.read().unwrap_or_else(|e| e.into_inner());
             if buf.image_format().is_some() {
                 let resource = buf.resource().clone();
                 return SaveFileOutcome {

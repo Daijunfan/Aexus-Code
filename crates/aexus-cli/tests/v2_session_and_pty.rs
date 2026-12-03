@@ -8,11 +8,12 @@ use std::time::{Duration, Instant};
 use aexus_cli::cli::{ExitCode, classify_error};
 use aexus_cli::{AexusRuntime, IpcClient, IpcServer, RuntimeUiEvent};
 use aexus_contract::{
-    ActiveSessionSnapshot, CenterViewKind, EngineKind, HostId, IpcCommand, ResourceId,
-    SessionEventKind, SessionId, SessionRuntimeMode, TerminalKind, ThinkingEffort, WorkspaceId,
+    ActiveSessionActivity, ActiveSessionSnapshot, CenterViewKind, EngineKind, HostId, IpcCommand,
+    ResourceId, SessionEventKind, SessionId, SessionRuntimeMode, SessionState, TerminalKind,
+    ThinkingEffort, WorkspaceId,
 };
 use aexus_session::local_discovery::{DiscoveredSession, discovered_session_id};
-use aexus_session::{EngineProbeCache, SessionManager};
+use aexus_session::{EngineProbeCache, LocalLiveSessionActivity, SessionManager};
 use aexus_store::AexusStore;
 use aexus_terminal::SpawnTerminalRequest;
 use common::{StubTurnRuntime, make_short_socket_path, make_temp_dir, send_ok};
@@ -688,4 +689,507 @@ async fn native_agent_pty_lifecycle_active_sessions_merge_and_terminal_filtering
     assert!(saw_open && saw_detach);
 
     let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[tokio::test]
+async fn exited_pty_never_masks_running_turn_and_multiturn_stream_completes_cleanly() {
+    let temp_dir = make_temp_dir("dead-pty-and-multiturn");
+    let sock = make_short_socket_path("dpmt");
+
+    let store = Arc::new(AexusStore::open_in_memory().expect("in-memory db"));
+    let sess_mgr = Arc::new(SessionManager::with_runtime(
+        Arc::new(StubTurnRuntime { delay_ms: 140 }),
+        Arc::new(EngineProbeCache::new()),
+    ));
+    let runtime = Arc::new(
+        AexusRuntime::boot_with_store_options(
+            store,
+            sess_mgr,
+            false,
+            false,
+            false,
+            tokio::runtime::Handle::current(),
+        )
+        .expect("boot runtime"),
+    );
+    let server = IpcServer::bind_and_serve(sock.clone(), Arc::clone(&runtime))
+        .await
+        .expect("bind ipc");
+
+    send_ok(
+        &sock,
+        IpcCommand::WorkspaceOpen {
+            root: ResourceId::local(temp_dir.to_string_lossy().into_owned()),
+            name: Some("UnmaskProj".to_owned()),
+        },
+    )
+    .await;
+
+    let created = send_ok(
+        &sock,
+        IpcCommand::SessionCreate {
+            engine: EngineKind::Claude,
+            model: Some("deepseek-flash".to_owned()),
+            effort: Some(ThinkingEffort::Low),
+            host: Some(HostId::local()),
+            cwd: temp_dir.to_string_lossy().into_owned(),
+            title: Some("Resumed After Exit".to_owned()),
+        },
+    )
+    .await;
+    let sid = SessionId::new(created["id"].as_str().unwrap());
+
+    // 1. Spawn a short-lived native Agent PTY that exits immediately and wait for exit.
+    let exit_prog = if cfg!(windows) {
+        ("cmd.exe".to_owned(), vec!["/C".to_owned(), "exit 0".to_owned()])
+    } else {
+        ("/bin/sh".to_owned(), vec!["-c".to_owned(), "exit 0".to_owned()])
+    };
+    let exited_pty = runtime
+        .terminals
+        .write()
+        .unwrap()
+        .spawn(SpawnTerminalRequest {
+            host: HostId::local(),
+            cwd: Some(temp_dir.to_string_lossy().into_owned()),
+            title: Some("Short Lived Agent".to_owned()),
+            cols: 80,
+            rows: 24,
+            program_override: Some(exit_prog),
+            kind: TerminalKind::AgentSession {
+                session_id: sid.clone(),
+                engine: EngineKind::Claude,
+            },
+            ..Default::default()
+        })
+        .expect("spawn short-lived agent PTY");
+
+    let mut did_exit = false;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        if let Some(t) = runtime.terminals.read().unwrap().get(&exited_pty.id)
+            && !t.running
+        {
+            did_exit = true;
+            break;
+        }
+    }
+    assert!(did_exit, "short-lived agent PTY should exit promptly");
+
+    // 2. Exited PTY must NOT leak pty_terminal_id/pid onto SessionGet, must fail SessionPtyWrite,
+    //    and must NOT count toward active_sessions in AppStatus, WorkspaceList, or --active-only.
+    let got_exited = send_ok(
+        &sock,
+        IpcCommand::SessionGet {
+            session_id: sid.clone(),
+        },
+    )
+    .await;
+    assert!(got_exited["pty_terminal_id"].is_null());
+    assert!(got_exited["pid"].is_null());
+
+    assert!(
+        runtime
+            .execute(IpcCommand::SessionPtyWrite {
+                session_id: sid.clone(),
+                data: "hello\n".to_owned(),
+            })
+            .await
+            .is_err()
+    );
+
+    let status_exited = send_ok(&sock, IpcCommand::AppStatus).await;
+    assert_eq!(status_exited["active_sessions"], json!(0));
+
+    let ws_exited = send_ok(&sock, IpcCommand::WorkspaceList).await;
+    assert_eq!(ws_exited[0]["active_session_count"], json!(0));
+
+    let list_active_only = send_ok(
+        &sock,
+        IpcCommand::SessionList {
+            engine: None,
+            cwd: None,
+            include_hidden: false,
+            hidden_only: false,
+            active_only: true,
+            workspace_id: None,
+        },
+    )
+    .await;
+    assert!(list_active_only.as_array().unwrap().is_empty());
+
+    let snaps_exited: Vec<ActiveSessionSnapshot> = serde_json::from_value(
+        send_ok(
+            &sock,
+            IpcCommand::SessionListActive {
+                engine: None,
+                host: None,
+                workspace_id: None,
+            },
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(snaps_exited.len(), 1);
+    assert_eq!(snaps_exited[0].activity, ActiveSessionActivity::Exited);
+
+    // 3. Starting Turn 1 on the same session MUST unmask the exited PTY -> Streaming!
+    send_ok(
+        &sock,
+        IpcCommand::SessionSend {
+            session_id: sid.clone(),
+            text: "first turn after exit".to_owned(),
+            chips: vec![],
+        },
+    )
+    .await;
+
+    let snaps_running: Vec<ActiveSessionSnapshot> = serde_json::from_value(
+        send_ok(
+            &sock,
+            IpcCommand::SessionListActive {
+                engine: None,
+                host: None,
+                workspace_id: None,
+            },
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(snaps_running.len(), 1);
+    assert_eq!(snaps_running[0].activity, ActiveSessionActivity::Streaming);
+    assert!(snaps_running[0].terminal_id.is_none());
+
+    let mut turn1_events = Vec::new();
+    IpcClient::stream_session_events(&sock, sid.clone(), None, 5, |ev| {
+        turn1_events.push(ev.clone());
+    })
+    .await
+    .expect("stream turn 1");
+
+    // 4. Subscribing on an already-idle session with since_seq past StateChanged(Running)
+    //    completes immediately instead of waiting for timeout.
+    let running_seq = turn1_events
+        .iter()
+        .find(|e| {
+            matches!(
+                e.kind,
+                SessionEventKind::StateChanged {
+                    state: SessionState::Running
+                }
+            )
+        })
+        .expect("StateChanged(Running) in turn 1")
+        .seq;
+    let post_run_start = Instant::now();
+    let mut post_run_events = Vec::new();
+    IpcClient::stream_session_events(&sock, sid.clone(), Some(running_seq), 5, |ev| {
+        post_run_events.push(ev.clone());
+    })
+    .await
+    .expect("replay post-running events without hang");
+    assert!(post_run_start.elapsed() < Duration::from_millis(500));
+    assert!(!post_run_events.is_empty());
+
+    // 5. Multi-turn streaming: start Turn 2 and subscribe from seq 0 — must NOT terminate early
+    //    at Turn 1's historical StateChanged(Idle) in backlog!
+    send_ok(
+        &sock,
+        IpcCommand::SessionSend {
+            session_id: sid.clone(),
+            text: "second turn live".to_owned(),
+            chips: vec![],
+        },
+    )
+    .await;
+
+    let mut both_turn_events = Vec::new();
+    IpcClient::stream_session_events(&sock, sid, None, 5, |ev| {
+        both_turn_events.push(ev.clone());
+    })
+    .await
+    .expect("stream across turn 1 backlog into live turn 2");
+    assert!(both_turn_events.iter().any(|e| matches!(
+        &e.kind,
+        SessionEventKind::AssistantDone { text, .. } if text.contains("second turn live")
+    )));
+
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[tokio::test]
+async fn external_live_session_coexists_with_native_pty_and_preserves_custom_title_on_turn_end() {
+    let temp_dir = make_temp_dir("hybrid-ext-pty");
+    let store = Arc::new(AexusStore::open_in_memory().expect("in-memory db"));
+    let sess_mgr = Arc::new(SessionManager::with_runtime(
+        Arc::new(StubTurnRuntime { delay_ms: 600 }),
+        Arc::new(EngineProbeCache::new()),
+    ));
+    let runtime = Arc::new(
+        AexusRuntime::boot_with_store_options(
+            store,
+            sess_mgr,
+            false,
+            false,
+            false,
+            tokio::runtime::Handle::current(),
+        )
+        .expect("boot runtime"),
+    );
+
+    let cwd_str = temp_dir.to_string_lossy().into_owned();
+    let ext_sid = discovered_session_id(EngineKind::Antigravity, "agy-ext-live-9");
+    let ext_ts: i64 = 1_700_000_555_000;
+    runtime
+        .sessions
+        .set_local_external_activity(vec![LocalLiveSessionActivity {
+            session: DiscoveredSession {
+                engine: EngineKind::Antigravity,
+                external_session_id: "agy-ext-live-9".to_owned(),
+                title: "Auto Antigravity CLI Session".to_owned(),
+                cwd: cwd_str.clone(),
+                created_at_ms: 1_700_000_500_000,
+                updated_at_ms: 1_700_000_510_000,
+                source_path: None,
+            },
+            pid: Some(42_424),
+            last_activity_at_ms: ext_ts,
+        }])
+        .await;
+
+    // Rename the externally running session while its turn is active -> custom title must stick!
+    let renamed = runtime
+        .execute(IpcCommand::SessionRename {
+            session_id: ext_sid.clone(),
+            title: "Renamed While Streaming".to_owned(),
+            reset: false,
+            sync_native: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(renamed["state"], json!("running"));
+    assert_eq!(renamed["pid"], json!(42_424));
+    assert_eq!(renamed["title"], json!("Renamed While Streaming"));
+
+    // Spawn a live in-process Agent PTY alongside the external session
+    let pty_created = runtime
+        .execute(IpcCommand::SessionCreate {
+            engine: EngineKind::Claude,
+            model: None,
+            effort: None,
+            host: Some(HostId::local()),
+            cwd: cwd_str.clone(),
+            title: Some("In-Process PTY".to_owned()),
+        })
+        .await
+        .unwrap();
+    let pty_sid = SessionId::new(pty_created["id"].as_str().unwrap());
+    let prog = if cfg!(windows) {
+        ("cmd.exe".to_owned(), vec![])
+    } else {
+        ("/bin/sh".to_owned(), vec![])
+    };
+    runtime
+        .terminals
+        .write()
+        .unwrap()
+        .spawn(SpawnTerminalRequest {
+            host: HostId::local(),
+            cwd: Some(cwd_str),
+            title: Some("In-Process PTY".to_owned()),
+            cols: 80,
+            rows: 24,
+            program_override: Some(prog),
+            kind: TerminalKind::AgentSession {
+                session_id: pty_sid.clone(),
+                engine: EngineKind::Claude,
+            },
+            ..Default::default()
+        })
+        .expect("spawn agent pty");
+
+    let snaps: Vec<ActiveSessionSnapshot> = serde_json::from_value(
+        runtime
+            .execute(IpcCommand::SessionListActive {
+                engine: None,
+                host: None,
+                workspace_id: None,
+            })
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(snaps.len(), 2);
+    let ext_snap = snaps.iter().find(|s| s.session_id == ext_sid).unwrap();
+    assert!(ext_snap.externally_managed);
+    assert_eq!(ext_snap.pid, Some(42_424));
+    assert_eq!(ext_snap.title, "Renamed While Streaming");
+    assert_eq!(ext_snap.last_activity_at_ms, ext_ts);
+
+    let pty_snap = snaps.iter().find(|s| s.session_id == pty_sid).unwrap();
+    assert!(!pty_snap.externally_managed);
+    assert!(pty_snap.terminal_id.is_some());
+
+    // Finish external turn -> external session transitions to `idle` + `pid: null`, while in-process PTY stays active!
+    runtime.sessions.set_local_external_activity(vec![]).await;
+    let after_ext_done = runtime
+        .execute(IpcCommand::SessionGet {
+            session_id: ext_sid.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(after_ext_done["state"], json!("idle"));
+    assert!(after_ext_done["pid"].is_null());
+    assert_eq!(after_ext_done["title"], json!("Renamed While Streaming"));
+
+    let snaps_after: Vec<ActiveSessionSnapshot> = serde_json::from_value(
+        runtime
+            .execute(IpcCommand::SessionListActive {
+                engine: None,
+                host: None,
+                workspace_id: None,
+            })
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(snaps_after.len(), 1);
+    assert_eq!(snaps_after[0].session_id, pty_sid);
+
+    runtime
+        .execute(IpcCommand::SessionKill {
+            session_id: pty_sid,
+        })
+        .await
+        .unwrap();
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[tokio::test]
+async fn antigravity_codex_and_remote_ssh_live_sessions_surface_in_cli_json_and_tables() {
+    use aexus_cli::cli::format_output;
+    use aexus_contract::{HostSource, HostSpec, OsKind};
+    use aexus_session::{DiscoveredSession, LocalLiveSessionActivity, RemoteLiveSessionActivity};
+
+    let store = Arc::new(AexusStore::open_in_memory().expect("in-memory db"));
+    let sess_mgr = Arc::new(SessionManager::with_runtime(
+        Arc::new(StubTurnRuntime { delay_ms: 20 }),
+        Arc::new(EngineProbeCache::new()),
+    ));
+    let runtime = Arc::new(
+        AexusRuntime::boot_with_store_options(
+            store,
+            sess_mgr,
+            false,
+            false,
+            false,
+            tokio::runtime::Handle::current(),
+        )
+        .expect("boot runtime"),
+    );
+
+    let ssh_host = HostId::new("bupt208");
+    runtime.sessions.register_host_spec(HostSpec {
+        id: ssh_host.clone(),
+        alias: "bupt208".to_owned(),
+        name: "BUPT 208".to_owned(),
+        hostname: "10.112.208.1".to_owned(),
+        port: 22,
+        user: Some("djf".to_owned()),
+        identity_file: None,
+        os: OsKind::Ubuntu,
+        default_dir: None,
+        source: HostSource::User,
+        proxy_jump: None,
+    });
+
+    runtime
+        .sessions
+        .set_local_external_activity(vec![
+            LocalLiveSessionActivity {
+                session: DiscoveredSession {
+                    engine: EngineKind::Antigravity,
+                    external_session_id: "9a51563e-aaaa-4bbb-8ccc-111111111111".to_owned(),
+                    title: "Antigravity WAL Running".to_owned(),
+                    cwd: "/Users/djf/develop/CS/Aexus-Code".to_owned(),
+                    created_at_ms: 100_000,
+                    updated_at_ms: 200_000,
+                    source_path: None,
+                },
+                pid: Some(15116),
+                last_activity_at_ms: 250_000,
+            },
+            LocalLiveSessionActivity {
+                session: DiscoveredSession {
+                    engine: EngineKind::Codex,
+                    external_session_id: "01a23b9b-9887-7fe0-8066-d458a5fa179f".to_owned(),
+                    title: "Codex Desktop Turn".to_owned(),
+                    cwd: "/Users/djf/develop/CS/Aexus-MarginReader".to_owned(),
+                    created_at_ms: 100_000,
+                    updated_at_ms: 210_000,
+                    source_path: None,
+                },
+                pid: Some(97576),
+                last_activity_at_ms: 260_000,
+            },
+        ])
+        .await;
+
+    runtime
+        .sessions
+        .update_remote_live_activity(
+            &ssh_host,
+            vec![RemoteLiveSessionActivity {
+                session: DiscoveredSession {
+                    engine: EngineKind::Claude,
+                    external_session_id: "00000000-bbbb-4ccc-8ddd-222222222222".to_owned(),
+                    title: "Remote GPU Experiment".to_owned(),
+                    cwd: "/home/djf/Turing".to_owned(),
+                    created_at_ms: 100_000,
+                    updated_at_ms: 220_000,
+                    source_path: None,
+                },
+                pid: Some(88412),
+                last_activity_at_ms: 270_000,
+            }],
+        )
+        .await;
+
+    let list_cmd = IpcCommand::SessionList {
+        engine: None,
+        cwd: None,
+        include_hidden: false,
+        hidden_only: false,
+        active_only: false,
+        workspace_id: None,
+    };
+    let list_val = runtime.execute(list_cmd.clone()).await.unwrap();
+    let list_arr = list_val.as_array().unwrap();
+    assert_eq!(list_arr.len(), 3);
+    for row in list_arr {
+        assert_eq!(row["state"], json!("running"));
+        assert!(row["pid"].as_u64().is_some());
+    }
+    let list_table = format_output(Some(&list_cmd), &list_val, false);
+    assert!(list_table.contains("antigravity"));
+    assert!(list_table.contains("15116"));
+    assert!(list_table.contains("codex"));
+    assert!(list_table.contains("97576"));
+    assert!(list_table.contains("bupt208"));
+
+    let active_cmd = IpcCommand::SessionListActive {
+        engine: None,
+        host: None,
+        workspace_id: None,
+    };
+    let active_val = runtime.execute(active_cmd.clone()).await.unwrap();
+    let active_snaps: Vec<ActiveSessionSnapshot> = serde_json::from_value(active_val.clone()).unwrap();
+    assert_eq!(active_snaps.len(), 3);
+    assert_eq!(active_snaps[0].pid, Some(88412));
+    assert_eq!(active_snaps[1].pid, Some(97576));
+    assert_eq!(active_snaps[2].pid, Some(15116));
+    let active_table = format_output(Some(&active_cmd), &active_val, false);
+    assert!(active_table.contains("streaming"));
+    assert!(active_table.contains("external"));
 }

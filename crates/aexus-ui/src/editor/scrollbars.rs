@@ -6,6 +6,7 @@ use gpui::{Bounds, Pixels, Rgba, Window, fill, point, px, rgba, size};
 use super::canvas::CanvasSnapshot;
 use super::gutter::GitGutterMark;
 use super::shape_cache::BASE_SCROLLBAR_MIN_THUMB_PX;
+use crate::components::tree_row::snap_px_f32;
 use crate::theme::rgba_color;
 
 #[allow(clippy::too_many_arguments)]
@@ -39,6 +40,7 @@ pub(super) fn paint_scrollbars(
     border_subtle: ColorRgba,
     is_dark: bool,
     zoom: f32,
+    scale: f32,
     top_line: usize,
     scroll_sub_y_px: f32,
     scroll_x_px: f32,
@@ -54,7 +56,11 @@ pub(super) fn paint_scrollbars(
 ) {
     let canvas_w = f32::from(bounds.size.width);
     let canvas_h = f32::from(bounds.size.height);
-    let v_track_x = bounds.origin.x + px((canvas_w - v_track_w_f32).max(0.0));
+    let v_track_x_f32 = snap_px_f32(
+        f32::from(bounds.origin.x) + (canvas_w - v_track_w_f32).max(0.0),
+        scale,
+    );
+    let v_track_x = px(v_track_x_f32);
 
     window.paint_quad(fill(
         Bounds::new(
@@ -137,7 +143,11 @@ pub(super) fn paint_scrollbars(
         } else {
             0.0
         };
-        let thumb_y = bounds.origin.y + px(frac.clamp(0.0, 1.0) * max_travel);
+        let ty0 = snap_px_f32(
+            f32::from(bounds.origin.y) + frac.clamp(0.0, 1.0) * max_travel,
+            scale,
+        );
+        let ty1 = snap_px_f32(ty0 + thumb_h, scale).max(ty0 + 2.0);
         let thumb_color = match (is_dark, hover_v_sb) {
             (true, true) => rgba(0x646464B3),
             (true, false) => rgba(0x79797966),
@@ -146,8 +156,11 @@ pub(super) fn paint_scrollbars(
         };
         window.paint_quad(fill(
             Bounds::new(
-                point(v_track_x + px(1.0), thumb_y),
-                size(px((v_track_w_f32 - 1.0).max(2.0)), px(thumb_h)),
+                point(px(snap_px_f32(v_track_x_f32 + 1.0, scale)), px(ty0)),
+                size(
+                    px(snap_px_f32((v_track_w_f32 - 1.0).max(2.0), scale)),
+                    px(ty1 - ty0),
+                ),
             ),
             thumb_color,
         ));
@@ -164,8 +177,15 @@ pub(super) fn paint_scrollbars(
                 .min(track_w);
             let max_travel = (track_w - thumb_w).max(0.0);
             let frac = (scroll_x_px / max_scroll).clamp(0.0, 1.0);
-            let thumb_x = bounds.origin.x + px(gutter_w_f32 + frac * max_travel);
-            let track_y = bounds.origin.y + px((canvas_h - h_track_h_f32).max(0.0));
+            let tx0 = snap_px_f32(
+                f32::from(bounds.origin.x) + gutter_w_f32 + frac * max_travel,
+                scale,
+            );
+            let tx1 = snap_px_f32(tx0 + thumb_w, scale).max(tx0 + 2.0);
+            let track_y = px(snap_px_f32(
+                f32::from(bounds.origin.y) + (canvas_h - h_track_h_f32).max(0.0),
+                scale,
+            ));
             let thumb_color = match (is_dark, hover_h_sb) {
                 (true, true) => rgba(0x646464B3),
                 (true, false) => rgba(0x79797966),
@@ -174,8 +194,8 @@ pub(super) fn paint_scrollbars(
             };
             window.paint_quad(fill(
                 Bounds::new(
-                    point(thumb_x, track_y),
-                    size(px(thumb_w), px(h_track_h_f32)),
+                    point(px(tx0), track_y),
+                    size(px(tx1 - tx0), px(h_track_h_f32)),
                 ),
                 thumb_color,
             ));

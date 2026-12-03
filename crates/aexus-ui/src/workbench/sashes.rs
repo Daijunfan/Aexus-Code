@@ -14,8 +14,7 @@ use aexus_design::{
 };
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, Context, CursorStyle, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Window, div, px,
+    AnyElement, Context, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Window, div, px,
 };
 
 use super::AexusWorkbench;
@@ -24,7 +23,7 @@ use crate::state::UiRefreshEvent;
 use crate::theme::{ThemePalette, rgba_color};
 
 const SASH_HIT_PX: f32 = 4.0;
-const SASH_VISUAL_PX: f32 = 1.0;
+const SASH_VISUAL_PX: f32 = 2.0;
 const SASH_HOVER_DELAY_MS: u64 = 180;
 const EDGE_PULLOUT_THRESHOLD_PX: f32 = 16.0;
 const BOTTOM_PULLOUT_START_PX: f32 = 4.0;
@@ -294,7 +293,7 @@ impl AexusWorkbench {
                 .right_0()
                 .bottom(px((eff_bottom_h - hit_px * 0.5).max(0.0)))
                 .h(px(hit_px))
-                .cursor(CursorStyle::ResizeRow)
+                .cursor_row_resize()
                 .flex()
                 .items_center()
                 .on_hover(cx.listener(|this, hov: &bool, _, cx| {
@@ -334,7 +333,7 @@ impl AexusWorkbench {
                 .left_0()
                 .right_0()
                 .h(px(hit_px.max(6.0)))
-                .cursor(CursorStyle::ResizeRow)
+                .cursor_row_resize()
                 .flex()
                 .items_end()
                 .bg(if pulling { active_tint } else { gpui::rgba(0x0000_0000) })
@@ -392,7 +391,7 @@ impl AexusWorkbench {
                     .bottom_0()
                     .left(px((act_w + eff_left_w - hit_px * 0.5).max(0.0)))
                     .w(px(hit_px))
-                    .cursor(CursorStyle::ResizeColumn)
+                    .cursor_col_resize()
                     .flex()
                     .justify_center()
                     .on_hover(cx.listener(|this, hov: &bool, _, cx| {
@@ -431,7 +430,7 @@ impl AexusWorkbench {
                     .bottom_0()
                     .left(px(act_w))
                     .w(px(hit_px))
-                    .cursor(CursorStyle::ResizeColumn)
+                    .cursor_col_resize()
                     .hover(move |s| s.border_l_1().border_color(accent))
                     .on_mouse_down(
                         MouseButton::Left,
@@ -462,7 +461,7 @@ impl AexusWorkbench {
                     .bottom_0()
                     .right(px((eff_right_w - hit_px * 0.5).max(0.0)))
                     .w(px(hit_px))
-                    .cursor(CursorStyle::ResizeColumn)
+                    .cursor_col_resize()
                     .flex()
                     .justify_center()
                     .on_hover(cx.listener(|this, hov: &bool, _, cx| {
@@ -499,7 +498,7 @@ impl AexusWorkbench {
                     .bottom_0()
                     .right_0()
                     .w(px(hit_px))
-                    .cursor(CursorStyle::ResizeColumn)
+                    .cursor_col_resize()
                     .hover(move |s| s.border_r_1().border_color(accent))
                     .on_mouse_down(
                         MouseButton::Left,

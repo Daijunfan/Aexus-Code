@@ -134,8 +134,15 @@ pub fn parse_codex_notification(val: &Value) -> Vec<AdapterEvent> {
                     events.push(AdapterEvent::Session(usage.to_event_kind()));
                 }
                 if let Some(err) = turn.get("error").filter(|e| !e.is_null()) {
+                    let msg = err
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| err.to_string());
                     events.push(AdapterEvent::Session(SessionEventKind::Error {
-                        message: err.to_string(),
+                        message: msg,
                     }));
                 } else {
                     let status = turn
@@ -175,6 +182,9 @@ pub(crate) async fn prepare_pty_thread(
     mode: Option<&str>,
 ) -> Result<String> {
     let mut cmd = tokio::process::Command::new(&spec.program);
+    for key in &spec.env_remove {
+        cmd.env_remove(key);
+    }
     cmd.args(["app-server", "--stdio"])
         .envs(&spec.env)
         .stdin(Stdio::piped())
@@ -215,9 +225,15 @@ async fn pty_rpc(
     let request = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
     input.write_all(format!("{request}\n").as_bytes()).await?;
     input.flush().await?;
-    tokio::time::timeout(Duration::from_millis(1200), async {
+    tokio::time::timeout(Duration::from_millis(1500), async {
         while let Some(line) = replies.next_line().await? {
-            let reply: Value = serde_json::from_str(&line)?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(reply) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
             if reply.get("id").and_then(Value::as_u64) == Some(id) {
                 return reply.get("result").cloned().with_context(|| {
                     let reason = reply.pointer("/error/message").and_then(Value::as_str).unwrap_or("no result");
@@ -247,6 +263,10 @@ pub(crate) async fn start_codex_turn(
         &[],
         Some(&path_env),
     );
+    if req.host.is_local() {
+        cmd.env_remove("CLAUDECODE")
+            .env_remove("CLAUDE_CODE_ENTRYPOINT");
+    }
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -301,19 +321,35 @@ pub(crate) async fn start_codex_turn(
             return;
         }
 
+        const CODEX_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
         let mut stage: u8 = 0;
         let mut thread_id: Option<String> = req.external_session_id.clone();
         let mut pending_thread_req_id: Option<u64> = None;
         let mut pending_turn_req_id: Option<u64> = None;
         let mut accumulated_text = String::new();
         let mut emitted_done = false;
+        let mut cmd_open = true;
         let mut interrupted = false;
         let mut killed = false;
+        let mut handshake_deadline: Option<tokio::time::Instant> =
+            Some(tokio::time::Instant::now() + CODEX_HANDSHAKE_TIMEOUT);
         let (codex_approval, codex_sandbox) = codex_policy_for_mode(req.execution_mode.as_deref());
 
         loop {
             tokio::select! {
-                maybe_cmd = cmd_rx.recv() => {
+                _ = async {
+                    match handshake_deadline {
+                        Some(dl) => tokio::time::sleep_until(dl).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    let _ = event_tx.send(AdapterEvent::Session(SessionEventKind::Error {
+                        message: format!("Codex RPC handshake timed out (stage {stage})"),
+                    }));
+                    emitted_done = true;
+                    break;
+                }
+                maybe_cmd = cmd_rx.recv(), if cmd_open => {
                     match maybe_cmd {
                         Some(TurnCommand::Interrupt) => {
                             interrupted = true;
@@ -334,6 +370,9 @@ pub(crate) async fn start_codex_turn(
                         Some(TurnCommand::Kill) => {
                             killed = true;
                             break;
+                        }
+                        None => {
+                            cmd_open = false;
                         }
                         _ => {}
                     }
@@ -395,6 +434,8 @@ pub(crate) async fn start_codex_turn(
                         let tid_req = next_id.fetch_add(1, Ordering::SeqCst);
                         pending_thread_req_id = Some(tid_req);
                         stage = 1;
+                        handshake_deadline =
+                            Some(tokio::time::Instant::now() + CODEX_HANDSHAKE_TIMEOUT);
                         let method = if thread_id.is_some() { "thread/resume" } else { "thread/start" };
                         let mut params = json!({
                             "cwd": req.cwd,
@@ -438,6 +479,8 @@ pub(crate) async fn start_codex_turn(
                         thread_id = Some(tid.clone());
                         let _ = event_tx.send(AdapterEvent::ExternalSessionId(tid.clone()));
                         stage = 2;
+                        handshake_deadline =
+                            Some(tokio::time::Instant::now() + CODEX_HANDSHAKE_TIMEOUT);
 
                         let full_prompt = compose_prompt_with_chips(&req.prompt, &req.chips);
                         let mut params = json!({
@@ -486,6 +529,8 @@ pub(crate) async fn start_codex_turn(
                             emitted_done = true;
                             break;
                         }
+                        stage = 3;
+                        handshake_deadline = None;
                     }
                 }
             }

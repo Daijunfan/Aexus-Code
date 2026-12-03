@@ -175,12 +175,18 @@ impl SessionManager {
                     !s.summary.hidden
                 }
             })
-            .map(|s| self.with_external_activity(s.summary.clone()))
+            .map(|s| self.project_managed_summary(s))
             .collect();
         out.sort_by(|a, b| {
             b.pinned
                 .cmp(&a.pinned)
                 .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
+                .then_with(|| {
+                    b.last_activity_at_ms
+                        .unwrap_or(0)
+                        .cmp(&a.last_activity_at_ms.unwrap_or(0))
+                })
+                .then_with(|| a.id.as_str().cmp(b.id.as_str()))
         });
         out
     }
@@ -192,18 +198,37 @@ impl SessionManager {
 
     pub async fn get(&self, session_id: &SessionId) -> Option<SessionSummary> {
         let guard = self.sessions.lock().await;
-        guard.get(session_id).map(|s| self.with_external_activity(s.summary.clone()))
+        guard
+            .get(session_id)
+            .map(|s| self.project_managed_summary(s))
     }
 
     /// Only the sessions needed to render live workbench status.
     pub async fn active_summaries(&self, attached: &HashSet<SessionId>) -> Vec<SessionSummary> {
         let sessions = self.sessions.lock().await;
-        sessions.values()
-            .filter(|s| attached.contains(&s.summary.id)
-                || s.summary.state == SessionState::Running
-                || self.codex_session_running(&s.summary))
-            .map(|s| self.with_external_activity(s.summary.clone()))
-            .collect()
+        let mut out: Vec<SessionSummary> = sessions
+            .values()
+            .filter(|s| {
+                attached.contains(&s.summary.id)
+                    || s.active_turn.is_some()
+                    || (s.summary.pty_terminal_id.is_some()
+                        && s.summary.state == SessionState::Running)
+                    || self.lookup_live_external_meta(&s.summary).is_some()
+            })
+            .map(|s| self.project_managed_summary(s))
+            .collect();
+        out.sort_by(|a, b| {
+            b.pinned
+                .cmp(&a.pinned)
+                .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
+                .then_with(|| {
+                    b.last_activity_at_ms
+                        .unwrap_or(0)
+                        .cmp(&a.last_activity_at_ms.unwrap_or(0))
+                })
+                .then_with(|| a.id.as_str().cmp(b.id.as_str()))
+        });
+        out
     }
 
     /// Binds a native ID supplied by the engine before another discovery pass catalogs it.
@@ -224,10 +249,24 @@ impl SessionManager {
             {
                 return Err(anyhow!("invalid native Codex thread ID"));
             }
-            if session.summary.external_session_id.is_none() {
+            let can_rebind_unused = !session.is_external_discovered
+                && session.active_turn.is_none()
+                && !session.has_in_memory_turns
+                && session.event_log.events.is_empty();
+            if session.summary.external_session_id.is_none()
+                || (can_rebind_unused
+                    && session.summary.external_session_id.as_deref() != Some(clean_ext.as_str()))
+            {
                 session.summary.external_session_id = Some(clean_ext);
+                if session.active_turn.is_none()
+                    && !session.has_in_memory_turns
+                    && session.event_log.events.is_empty()
+                {
+                    session.history_loaded = false;
+                }
             }
-            let mut summary = session.summary.clone();
+            self.heal_idle_managed_session(session);
+            let mut summary = self.project_managed_summary(session);
             if let Some(external) = summary.external_session_id.clone() {
                 let discovered_id =
                     discovered_session_id_for_host(&summary.host, summary.engine, &external);
@@ -250,6 +289,33 @@ impl SessionManager {
                     if discovered.summary.pinned {
                         managed.summary.pinned = true;
                     }
+                    let local_home = crate::discovery::local::default_home_cwd();
+                    if super::discovery_sync::should_upgrade_cwd(
+                        &managed.summary.cwd,
+                        &discovered.summary.cwd,
+                        &local_home,
+                    ) {
+                        managed.summary.cwd = discovered.summary.cwd.trim().to_owned();
+                    }
+                    if discovered.summary.updated_at_ms > managed.summary.updated_at_ms {
+                        managed.summary.updated_at_ms = discovered.summary.updated_at_ms;
+                    }
+                    if let Some(disc_act) = discovered.summary.last_activity_at_ms
+                        && disc_act > 0
+                    {
+                        managed.summary.last_activity_at_ms = Some(
+                            managed
+                                .summary
+                                .last_activity_at_ms
+                                .map_or(disc_act, |prev| prev.max(disc_act)),
+                        );
+                    }
+                    if managed.active_turn.is_none()
+                        && !managed.has_in_memory_turns
+                        && managed.event_log.events.is_empty()
+                    {
+                        managed.history_loaded = false;
+                    }
                     if managed.summary.custom_title.is_none()
                         && let Some(custom) = discovered.summary.custom_title
                     {
@@ -268,7 +334,8 @@ impl SessionManager {
                         managed.summary.title = discovered.summary.title.clone();
                         managed.summary.original_title = Some(discovered.summary.title);
                     }
-                    summary = managed.summary.clone();
+                    self.heal_idle_managed_session(managed);
+                    summary = self.project_managed_summary(managed);
                     self.external_discovered_ids
                         .write()
                         .unwrap_or_else(|e| e.into_inner())
@@ -291,12 +358,30 @@ impl SessionManager {
         {
             self.upsert_override_from_summary(&summary);
         }
-        Ok(summary)
+        Ok(self.with_external_activity(summary))
     }
 
-    fn with_external_activity(&self, mut summary: SessionSummary) -> SessionSummary {
-        if self.codex_session_running(&summary) {
+    pub(crate) fn with_external_activity(&self, mut summary: SessionSummary) -> SessionSummary {
+        if let Some(meta) = self.lookup_live_external_meta(&summary) {
             summary.state = SessionState::Running;
+            summary.pid = if summary.pty_terminal_id.is_some() {
+                summary.pid.or(meta.pid)
+            } else {
+                meta.pid
+            };
+            let eff_ts = meta.last_activity_at_ms.max(summary.updated_at_ms);
+            if eff_ts > 0 {
+                summary.last_activity_at_ms = Some(
+                    summary
+                        .last_activity_at_ms
+                        .map_or(eff_ts, |prev| prev.max(eff_ts)),
+                );
+                if meta.last_activity_at_ms > summary.updated_at_ms {
+                    summary.updated_at_ms = meta.last_activity_at_ms;
+                }
+            }
+        } else if summary.pty_terminal_id.is_none() && summary.state != SessionState::Running {
+            summary.pid = None;
         }
         summary
     }
@@ -316,7 +401,8 @@ impl SessionManager {
             session.summary.context_chips.push(chip);
         }
         session.summary.updated_at_ms = Utc::now().timestamp_millis();
-        Ok(session.summary.clone())
+        self.heal_idle_managed_session(session);
+        Ok(self.project_managed_summary(session))
     }
 
     pub async fn remove_context_chip(
@@ -330,7 +416,8 @@ impl SessionManager {
             .ok_or_else(|| anyhow!("session not found: {session_id}"))?;
         session.summary.context_chips.retain(|c| c.id != chip_id);
         session.summary.updated_at_ms = Utc::now().timestamp_millis();
-        Ok(session.summary.clone())
+        self.heal_idle_managed_session(session);
+        Ok(self.project_managed_summary(session))
     }
 
     pub async fn pin(&self, session_id: &SessionId, pinned: bool) -> Result<SessionSummary> {
@@ -340,10 +427,11 @@ impl SessionManager {
             .ok_or_else(|| anyhow!("session not found: {session_id}"))?;
         session.summary.pinned = pinned;
         session.summary.updated_at_ms = Utc::now().timestamp_millis();
-        let summary = session.summary.clone();
+        self.heal_idle_managed_session(session);
+        let summary = self.project_managed_summary(session);
         drop(guard);
         self.upsert_override_from_summary(&summary);
-        Ok(summary)
+        Ok(self.with_external_activity(summary))
     }
 
     /// Renames a session while preserving `original_title`. When `reset == true`, clears
@@ -380,10 +468,11 @@ impl SessionManager {
             session.summary.title = trimmed.to_owned();
         }
         session.summary.updated_at_ms = Utc::now().timestamp_millis();
-        let summary = session.summary.clone();
+        self.heal_idle_managed_session(session);
+        let summary = self.project_managed_summary(session);
         drop(guard);
         self.upsert_override_from_summary(&summary);
-        Ok(summary)
+        Ok(self.with_external_activity(summary))
     }
 
     pub async fn rename(&self, session_id: &SessionId, title: String) -> Result<SessionSummary> {
@@ -430,7 +519,8 @@ impl SessionManager {
 
         session.summary.title = cleaned;
         session.summary.updated_at_ms = Utc::now().timestamp_millis();
-        Ok(Some(session.summary.clone()))
+        self.heal_idle_managed_session(session);
+        Ok(Some(self.project_managed_summary(session)))
     }
 
     /// Soft-hides a session from the default workspace list without killing its running turn
@@ -452,7 +542,8 @@ impl SessionManager {
                 session.summary.workspace_id = workspace_id;
             }
             session.summary.updated_at_ms = now;
-            session.summary.clone()
+            self.heal_idle_managed_session(session);
+            self.project_managed_summary(session)
         };
         if let Ok(mut active_ui) = self.active_ui_session.write()
             && active_ui.as_ref() == Some(session_id)
@@ -460,7 +551,7 @@ impl SessionManager {
             *active_ui = None;
         }
         self.upsert_override_from_summary(&summary);
-        Ok(summary)
+        Ok(self.with_external_activity(summary))
     }
 
     /// Restores a previously hidden session back into the visible workspace list.
@@ -474,7 +565,8 @@ impl SessionManager {
             session.summary.hidden = false;
             session.summary.hidden_at_ms = None;
             session.summary.updated_at_ms = now;
-            session.summary.clone()
+            self.heal_idle_managed_session(session);
+            self.project_managed_summary(session)
         };
         if let Ok(mut dismissed) = self.dismissed_external_ids.write() {
             dismissed.remove(session_id);
@@ -492,7 +584,7 @@ impl SessionManager {
             }
         }
         self.upsert_override_from_summary(&summary);
-        Ok(summary)
+        Ok(self.with_external_activity(summary))
     }
 
     /// Restores every hidden session (optionally scoped to `workspace_id`) and clears hidden flags
@@ -515,7 +607,8 @@ impl SessionManager {
                 session.summary.hidden = false;
                 session.summary.hidden_at_ms = None;
                 session.summary.updated_at_ms = now;
-                restored.push(session.summary.clone());
+                self.heal_idle_managed_session(session);
+                restored.push(self.project_managed_summary(session));
             }
         }
         if let Ok(mut ov_map) = self.session_overrides.write() {
@@ -533,6 +626,9 @@ impl SessionManager {
             self.upsert_override_from_summary(s);
         }
         restored
+            .into_iter()
+            .map(|s| self.with_external_activity(s))
+            .collect()
     }
 
     /// Assigns (or clears) the `workspace_id` grouping for `session_id` and records the override.
@@ -549,10 +645,11 @@ impl SessionManager {
                 .ok_or_else(|| anyhow!("session not found: {session_id}"))?;
             session.summary.workspace_id = workspace_id;
             session.summary.updated_at_ms = now;
-            session.summary.clone()
+            self.heal_idle_managed_session(session);
+            self.project_managed_summary(session)
         };
         self.upsert_override_from_summary(&summary);
-        Ok(summary)
+        Ok(self.with_external_activity(summary))
     }
 
     /// Updates the session's runtime execution mode (`NativePty` vs `HeadlessRpc`).
@@ -567,7 +664,8 @@ impl SessionManager {
             .ok_or_else(|| anyhow!("session not found: {session_id}"))?;
         session.summary.runtime_mode = Some(mode);
         session.summary.updated_at_ms = Utc::now().timestamp_millis();
-        Ok(session.summary.clone())
+        self.heal_idle_managed_session(session);
+        Ok(self.project_managed_summary(session))
     }
 
     /// Appends a local informational Markdown turn directly into the session's live event stream.
@@ -594,7 +692,8 @@ impl SessionManager {
                 )
                 .into_iter()
                 .collect::<Vec<_>>();
-            (session.summary.clone(), pushed)
+            self.heal_idle_managed_session(session);
+            (self.project_managed_summary(session), pushed)
         };
         if let Some(obs) = self.turn_observer.read().ok().and_then(|g| g.clone()) {
             obs(obs_payload.0, obs_payload.1, true);
@@ -608,13 +707,22 @@ impl SessionManager {
         let session = guard
             .get_mut(session_id)
             .ok_or_else(|| anyhow!("session not found: {session_id}"))?;
-        if session.active_turn.is_some() {
+        if session.active_turn.is_some()
+            || self.lookup_live_external_meta(&session.summary).is_some()
+            || self.external_writer_active(&session.summary)
+        {
             return Err(anyhow!("cannot clear history while a turn is running"));
         }
         session.event_log.events.clear();
         session.event_log.dedup_keys_current.clear();
         session.event_log.dedup_keys_prev.clear();
         session.summary.external_session_id = None;
+        if session.summary.pty_terminal_id.is_none() {
+            session.summary.pid = None;
+            if session.summary.state == SessionState::Running {
+                session.summary.state = SessionState::Idle;
+            }
+        }
         session.summary.context_used_tokens = 0;
         session.summary.updated_at_ms = Utc::now().timestamp_millis();
         session.history_loaded = true;
@@ -622,7 +730,7 @@ impl SessionManager {
         session.persisted_events_pending = false;
         session.ctx_tracker.context_used_tokens = 0;
         session.sync_summary_ctx();
-        Ok(session.summary.clone())
+        Ok(self.project_managed_summary(session))
     }
 
     pub async fn set_model(
@@ -668,7 +776,8 @@ impl SessionManager {
         session.ctx_tracker.set_window(ctx_window);
         session.sync_summary_ctx();
         session.summary.updated_at_ms = Utc::now().timestamp_millis();
-        Ok(session.summary.clone())
+        self.heal_idle_managed_session(session);
+        Ok(self.project_managed_summary(session))
     }
 
     /// Detaches the UI tab from a session.
@@ -678,8 +787,12 @@ impl SessionManager {
         let session = guard
             .get_mut(session_id)
             .ok_or_else(|| anyhow!("session not found: {session_id}"))?;
+        self.heal_idle_managed_session(session);
         session.ui_attached = false;
-        if session.summary.state == SessionState::Idle {
+        if session.active_turn.is_none()
+            && self.lookup_live_external_meta(&session.summary).is_none()
+            && session.summary.state == SessionState::Idle
+        {
             session.summary.state = SessionState::Detached;
             session.event_log.push(
                 SessionEventKind::StateChanged {
@@ -689,7 +802,7 @@ impl SessionManager {
             );
         }
         session.summary.updated_at_ms = Utc::now().timestamp_millis();
-        Ok(session.summary.clone())
+        Ok(self.project_managed_summary(session))
     }
 
     pub async fn reattach_ui(&self, session_id: &SessionId) -> Result<SessionSummary> {
@@ -697,6 +810,7 @@ impl SessionManager {
         let session = guard
             .get_mut(session_id)
             .ok_or_else(|| anyhow!("session not found: {session_id}"))?;
+        self.heal_idle_managed_session(session);
         session.ui_attached = true;
         if session.summary.state == SessionState::Detached {
             session.summary.state = SessionState::Idle;
@@ -708,7 +822,7 @@ impl SessionManager {
             );
         }
         session.summary.updated_at_ms = Utc::now().timestamp_millis();
-        Ok(session.summary.clone())
+        Ok(self.project_managed_summary(session))
     }
 
     /// Kills any running turn and removes the session from memory (recording a tombstone if it was
@@ -772,8 +886,18 @@ impl SessionManager {
             let session = guard
                 .get_mut(session_id)
                 .ok_or_else(|| anyhow!("session not found: {session_id}"))?;
-            if !force_local_only && session.active_turn.is_none() && self.codex_writer_active(&session.summary) {
-                return Err(anyhow!("Finish the running turn in Codex before deleting its history."));
+            if !force_local_only && session.active_turn.is_none() {
+                if self.codex_writer_active(&session.summary) {
+                    return Err(anyhow!(
+                        "Finish the running turn in Codex before deleting its history."
+                    ));
+                }
+                if self.external_writer_active(&session.summary) {
+                    return Err(anyhow!(
+                        "Finish the running turn in {} before deleting its history.",
+                        session.summary.engine.display_name()
+                    ));
+                }
             }
             if let Some(active) = session.active_turn.take() {
                 active.interrupted.store(true, Ordering::SeqCst);

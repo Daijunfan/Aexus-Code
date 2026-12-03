@@ -1,5 +1,6 @@
+use std::collections::HashMap;
 use std::env;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -130,11 +131,19 @@ pub(crate) fn strip_jsonc(text: &str) -> String {
 }
 
 pub(crate) fn parse_json_loose_file(path: &Path) -> Option<Value> {
+    use std::io::Read as _;
+
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() > 2 * 1024 * 1024 {
         return None;
     }
-    let raw = std::fs::read_to_string(path).ok()?;
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(2 * 1024 * 1024));
+    file.take(2 * 1024 * 1024).read_to_end(&mut buf).ok()?;
+    if buf.is_empty() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&buf);
     serde_json::from_str::<Value>(&raw)
         .ok()
         .or_else(|| serde_json::from_str::<Value>(&strip_jsonc(&raw)).ok())
@@ -164,6 +173,171 @@ fn merge_loopback_no_proxy(existing: &[String]) -> String {
         }
     }
     merged.join(",")
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn format_proxy_url(scheme: &str, host: &str, port: u16) -> String {
+    let trimmed = host.trim();
+    if trimmed.contains(':') && !trimmed.starts_with('[') {
+        format!("{scheme}://[{trimmed}]:{port}")
+    } else {
+        format!("{scheme}://{trimmed}:{port}")
+    }
+}
+
+/// Parses macOS `scutil --proxy` dictionary output into `(proxy_url, exceptions_list)`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_scutil_proxy_output(text: &str) -> Option<(String, Vec<String>)> {
+    let mut kv: HashMap<&str, &str> = HashMap::new();
+    let mut exceptions: Vec<String> = Vec::new();
+    let mut in_exceptions = false;
+    let mut nested_depth = 0usize;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if in_exceptions {
+            if line == "}" {
+                in_exceptions = false;
+                continue;
+            }
+            if let Some((_, val)) = line.split_once(':') {
+                let item = val.trim();
+                if !item.is_empty() {
+                    exceptions.push(item.to_owned());
+                }
+            }
+            continue;
+        }
+        if line.starts_with("ExceptionsList") && line.ends_with('{') {
+            in_exceptions = true;
+            continue;
+        }
+        if line.ends_with('{') {
+            nested_depth += 1;
+            continue;
+        }
+        if line == "}" {
+            nested_depth = nested_depth.saturating_sub(1);
+            continue;
+        }
+        if nested_depth <= 1
+            && let Some((k, v)) = line.split_once(':')
+        {
+            kv.insert(k.trim(), v.trim());
+        }
+    }
+
+    if kv.get("HTTPEnable") == Some(&"1")
+        && let Some(host) = kv.get("HTTPProxy").copied().filter(|h| !h.is_empty())
+        && let Some(port) = kv
+            .get("HTTPPort")
+            .and_then(|p| p.parse::<u16>().ok())
+            .filter(|&p| p > 0)
+    {
+        return Some((format_proxy_url("http", host, port), exceptions));
+    }
+
+    if kv.get("HTTPSEnable") == Some(&"1")
+        && let Some(host) = kv.get("HTTPSProxy").copied().filter(|h| !h.is_empty())
+        && let Some(port) = kv
+            .get("HTTPSPort")
+            .and_then(|p| p.parse::<u16>().ok())
+            .filter(|&p| p > 0)
+    {
+        return Some((format_proxy_url("http", host, port), exceptions));
+    }
+
+    if kv.get("SOCKSEnable") == Some(&"1")
+        && let Some(host) = kv.get("SOCKSProxy").copied().filter(|h| !h.is_empty())
+        && let Some(port) = kv
+            .get("SOCKSPort")
+            .and_then(|p| p.parse::<u16>().ok())
+            .filter(|&p| p > 0)
+    {
+        return Some((format_proxy_url("socks5h", host, port), exceptions));
+    }
+
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn detect_macos_system_proxy() -> Option<(String, Vec<String>)> {
+    use std::io::Read as _;
+    use std::os::unix::process::CommandExt as _;
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+
+    let scutil = Path::new("/usr/sbin/scutil");
+    if !scutil.is_file() {
+        return None;
+    }
+
+    let mut cmd = Command::new(scutil);
+    cmd.arg("--proxy")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0);
+
+    let mut child = cmd.spawn().ok()?;
+    let stdout_pipe = child.stdout.take();
+    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(1);
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(out) = stdout_pipe {
+            let _ = out.take(64 * 1024).read_to_end(&mut buf);
+        }
+        let _ = tx.send(buf);
+    });
+
+    let deadline = Instant::now() + Duration::from_millis(300);
+    let ok = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st.success(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    if let Ok(pid_i32) = libc::pid_t::try_from(child.id())
+                        && pid_i32 > 1
+                    {
+                        unsafe {
+                            let rc = libc::kill(-pid_i32, libc::SIGKILL);
+                            if rc != 0 {
+                                libc::kill(pid_i32, libc::SIGKILL);
+                            }
+                        }
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => {
+                if let Ok(pid_i32) = libc::pid_t::try_from(child.id())
+                    && pid_i32 > 1
+                {
+                    unsafe {
+                        let rc = libc::kill(-pid_i32, libc::SIGKILL);
+                        if rc != 0 {
+                            libc::kill(pid_i32, libc::SIGKILL);
+                        }
+                    }
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    if !ok {
+        return None;
+    }
+    let bytes = rx.recv_timeout(Duration::from_millis(100)).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    parse_scutil_proxy_output(&text)
 }
 
 /// Resolves HTTP/HTTPS proxy & loopback `NO_PROXY` environment variables so macOS `.app`
@@ -210,7 +384,7 @@ fn compute_subprocess_proxy_env() -> Vec<(String, String)> {
     let mut cfg_no_proxy: Vec<String> = Vec::new();
 
     if let Some(home) = dirs::home_dir() {
-        let mut candidates = Vec::new();
+        let mut candidates: Vec<PathBuf> = Vec::new();
         #[cfg(target_os = "macos")]
         {
             candidates.push(home.join("Library/Application Support/Aexus Code/User/settings.json"));
@@ -281,6 +455,16 @@ fn compute_subprocess_proxy_env() -> Vec<(String, String)> {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    if env_proxy.is_none()
+        && !cfg_support_off
+        && cfg_proxy.is_none()
+        && let Some((sys_proxy, sys_exceptions)) = detect_macos_system_proxy()
+    {
+        cfg_proxy = Some(sys_proxy);
+        cfg_no_proxy.extend(sys_exceptions);
+    }
+
     if env_proxy.is_none() && cfg_support_off {
         out.push(("NO_PROXY".to_owned(), "*".to_owned()));
         out.push(("no_proxy".to_owned(), "*".to_owned()));
@@ -329,5 +513,39 @@ mod tests {
         assert!(merged.contains("127.0.0.1"));
         assert!(merged.contains("localhost"));
         assert!(merged.contains("::1"));
+    }
+
+    #[test]
+    fn parses_macos_scutil_proxy_dictionary_and_exceptions() {
+        let sample = "\
+<dictionary> {
+  ExceptionsList : <array> {
+    0 : 127.0.0.1
+    1 : localhost
+    2 : *.local
+  }
+  FTPPassive : 1
+  HTTPEnable : 1
+  HTTPPort : 7897
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 1
+  HTTPSPort : 7897
+  HTTPSProxy : 127.0.0.1
+}
+";
+        let (proxy, exc) = parse_scutil_proxy_output(sample).expect("parsed system proxy");
+        assert_eq!(proxy, "http://127.0.0.1:7897");
+        assert_eq!(exc, vec!["127.0.0.1", "localhost", "*.local"]);
+
+        let socks_only = "\
+<dictionary> {
+  HTTPEnable : 0
+  SOCKSEnable : 1
+  SOCKSPort : 1080
+  SOCKSProxy : ::1
+}
+";
+        let (sproxy, _) = parse_scutil_proxy_output(socks_only).expect("parsed socks proxy");
+        assert_eq!(sproxy, "socks5h://[::1]:1080");
     }
 }

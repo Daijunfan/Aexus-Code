@@ -218,20 +218,40 @@ fn classify_char(ch: char) -> TokenClass {
     }
 }
 
+fn is_grapheme_extender(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0300}'..='\u{036F}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{200D}'
+            | '\u{20D0}'..='\u{20FF}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FE20}'..='\u{FE2F}'
+            | '\u{1F3FB}'..='\u{1F3FF}'
+            | '\u{E0100}'..='\u{E01EF}'
+    )
+}
+
 fn tokenize_intraline(line: &str) -> Vec<(Range<usize>, &str)> {
     let mut tokens = Vec::new();
     let mut iter = line.char_indices().peekable();
     while let Some((start, ch)) = iter.next() {
         let cls = classify_char(ch);
         let mut end = start + ch.len_utf8();
-        if matches!(cls, TokenClass::Word | TokenClass::Whitespace) {
-            while let Some(&(next_idx, next_ch)) = iter.peek() {
-                if classify_char(next_ch) == cls {
-                    end = next_idx + next_ch.len_utf8();
-                    iter.next();
-                } else {
-                    break;
-                }
+        let mut prev_was_zwj = ch == '\u{200D}';
+        loop {
+            let Some(&(next_idx, next_ch)) = iter.peek() else {
+                break;
+            };
+            let same_run = matches!(cls, TokenClass::Word | TokenClass::Whitespace)
+                && classify_char(next_ch) == cls;
+            if same_run || is_grapheme_extender(next_ch) || prev_was_zwj {
+                end = next_idx + next_ch.len_utf8();
+                prev_was_zwj = next_ch == '\u{200D}';
+                iter.next();
+            } else {
+                break;
             }
         }
         tokens.push((start..end, &line[start..end]));

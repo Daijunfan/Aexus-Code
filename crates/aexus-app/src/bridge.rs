@@ -84,14 +84,34 @@ pub fn apply_runtime_ui_event(ctx: &WorkbenchContext, event: RuntimeUiEvent) {
         RuntimeUiEvent::LayoutChanged => {
             sync_center_view_from_layout(ctx);
         }
+        RuntimeUiEvent::ThemeChanged => {
+            if let Some(wv) = ctx.webview_bridge() {
+                wv.set_theme(ctx.theme(), ctx.theme_kind());
+            }
+        }
         RuntimeUiEvent::WorkspaceChanged => {
             ctx.reload_workspaces_from_store();
+            if let Some(wv) = ctx.webview_bridge() {
+                let folders: Vec<(String, String)> = ctx
+                    .workspaces()
+                    .into_iter()
+                    .map(|w| (w.name, w.root.path))
+                    .collect();
+                wv.set_workspace_folders(folders);
+            }
         }
         _ => {}
     }
 
     if let Some(mapped) = map_direct_runtime_ui_event(&event) {
+        let also_active_sessions = matches!(
+            event,
+            RuntimeUiEvent::SessionChanged | RuntimeUiEvent::TerminalChanged
+        );
         ctx.notify_ui(mapped);
+        if also_active_sessions {
+            ctx.notify_ui(UiRefreshEvent::ActiveSessionsChanged);
+        }
         return;
     }
 
@@ -383,6 +403,7 @@ pub fn spawn_runtime_event_bridge(
     tokio_handle.spawn(async move {
         ctx.refresh_cached_sessions_async().await;
         ctx.notify_ui(UiRefreshEvent::SessionChanged);
+        ctx.notify_ui(UiRefreshEvent::ActiveSessionsChanged);
         loop {
             match runtime_rx.recv().await {
                 Ok(ev) => {
@@ -556,5 +577,28 @@ mod tests {
         ctx.store.set_workspace_collapsed(&ws_id, true).unwrap();
         apply_runtime_ui_event(&ctx, RuntimeUiEvent::WorkspaceChanged);
         assert!(ctx.is_workspace_collapsed(&ws_id));
+    }
+
+    #[tokio::test]
+    async fn session_and_terminal_runtime_events_fan_out_to_active_sessions() {
+        let rt_handle = tokio::runtime::Handle::current();
+        let ctx = WorkbenchContext::for_test(rt_handle);
+        let mut rx = ctx.subscribe_ui_events();
+
+        apply_runtime_ui_event(&ctx, RuntimeUiEvent::SessionChanged);
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        assert!(events.contains(&UiRefreshEvent::SessionChanged));
+        assert!(events.contains(&UiRefreshEvent::ActiveSessionsChanged));
+
+        apply_runtime_ui_event(&ctx, RuntimeUiEvent::TerminalChanged);
+        events.clear();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        assert!(events.contains(&UiRefreshEvent::TerminalChanged));
+        assert!(events.contains(&UiRefreshEvent::ActiveSessionsChanged));
     }
 }

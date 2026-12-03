@@ -167,16 +167,16 @@ CREATE INDEX IF NOT EXISTS idx_session_overrides_ext
 pub fn configure_writer_connection(conn: &Connection, enable_wal: bool) -> StoreResult<()> {
     if enable_wal {
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
-             PRAGMA busy_timeout = 5000;
              PRAGMA foreign_keys = ON;
              PRAGMA temp_store = MEMORY;",
         )?;
     } else {
         conn.execute_batch(
-            "PRAGMA synchronous = NORMAL;
-             PRAGMA busy_timeout = 5000;
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
              PRAGMA temp_store = MEMORY;",
         )?;

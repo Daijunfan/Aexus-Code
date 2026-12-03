@@ -49,27 +49,43 @@ pub(super) fn format_session_table(v: &Value) -> String {
     let rows: Vec<Vec<String>> = arr
         .iter()
         .map(|s| {
-            let mut flags = String::new();
+            let mut flags = Vec::new();
             if bool_field(s, "pinned") {
-                flags.push('P');
+                flags.push("P");
             }
             if bool_field(s, "hidden") {
-                flags.push('H');
+                flags.push("H");
             }
             if s.get("pty_terminal_id").and_then(Value::as_str).is_some() {
-                flags.push_str("PTY");
+                flags.push("PTY");
             }
+            let pid = s
+                .get("pid")
+                .and_then(Value::as_u64)
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| "-".to_owned());
+            let host = str_field(s, "host");
+            let host_str = if host.is_empty() { "local" } else { host };
             vec![
-                truncate(str_field(s, "id"), 28),
-                str_field(s, "engine").to_owned(),
+                truncate_width(str_field(s, "id"), 36),
                 str_field(s, "state").to_owned(),
-                if flags.is_empty() { "-".to_owned() } else { flags },
-                truncate(str_field(s, "host"), 12),
-                truncate(str_field(s, "title"), 42),
+                str_field(s, "engine").to_owned(),
+                truncate_width(host_str, 14),
+                pid,
+                if flags.is_empty() {
+                    "-".to_owned()
+                } else {
+                    flags.join(",")
+                },
+                truncate_width(str_field(s, "title"), 34),
+                truncate_path_tail(str_field(s, "cwd"), 34),
             ]
         })
         .collect();
-    render_table(&["ID", "ENGINE", "STATE", "FLAGS", "HOST", "TITLE"], &rows)
+    render_table(
+        &["ID", "STATE", "ENGINE", "HOST", "PID", "FLAGS", "TITLE", "PATH"],
+        &rows,
+    )
 }
 
 pub(super) fn format_active_sessions_table(v: &Value) -> String {
@@ -87,27 +103,36 @@ pub(super) fn format_active_sessions_table(v: &Value) -> String {
                 .and_then(Value::as_u64)
                 .map(|p| p.to_string())
                 .unwrap_or_else(|| "-".to_owned());
-            let proj = s
-                .get("workspace_name")
-                .and_then(Value::as_str)
-                .unwrap_or("-");
-            let preview = s
-                .get("last_output_preview")
-                .and_then(Value::as_str)
-                .unwrap_or("");
+            let host = str_field(s, "host");
+            let host_str = if host.is_empty() { "local" } else { host };
+            let mode = if bool_field(s, "externally_managed") {
+                "external"
+            } else {
+                str_field(s, "runtime_mode")
+            };
+            let cwd = str_field(s, "cwd");
+            let path_display = if !cwd.is_empty() {
+                truncate_path_tail(cwd, 32)
+            } else {
+                s.get("workspace_name")
+                    .and_then(Value::as_str)
+                    .map(|p| truncate_width(p, 24))
+                    .unwrap_or_else(|| "-".to_owned())
+            };
             vec![
+                truncate_width(str_field(s, "session_id"), 34),
                 str_field(s, "activity").to_owned(),
                 str_field(s, "engine").to_owned(),
-                str_field(s, "runtime_mode").to_owned(),
+                truncate_width(host_str, 14),
+                mode.to_owned(),
                 pid,
-                truncate(proj, 16),
-                truncate(str_field(s, "title"), 26),
-                truncate(preview, 32),
+                truncate_width(str_field(s, "title"), 30),
+                path_display,
             ]
         })
         .collect();
     render_table(
-        &["ACTIVITY", "ENGINE", "MODE", "PID", "PROJECT", "TITLE", "PREVIEW"],
+        &["ID", "ACTIVITY", "ENGINE", "HOST", "MODE", "PID", "TITLE", "PATH"],
         &rows,
     )
 }
@@ -407,10 +432,20 @@ pub(super) fn format_surface_table(v: &Value) -> String {
     let rows: Vec<Vec<String>> = arr
         .iter()
         .map(|s| {
+            let state = {
+                let raw = str_field(s, "mount_state");
+                if !raw.is_empty() {
+                    raw.to_owned()
+                } else if let Some(mounted) = s.get("mounted").and_then(Value::as_bool) {
+                    if mounted { "mounted" } else { "unmounted" }.to_owned()
+                } else {
+                    String::new()
+                }
+            };
             vec![
                 str_field(s, "id").to_owned(),
                 truncate(str_field(s, "title"), 30),
-                str_field(s, "mount_state").to_owned(),
+                state,
             ]
         })
         .collect();
@@ -418,22 +453,26 @@ pub(super) fn format_surface_table(v: &Value) -> String {
 }
 
 pub(super) fn render_table(headers: &[&str], rows: &[Vec<String>]) -> String {
-    let mut widths: Vec<usize> = headers.iter().map(|h| h.len()).collect();
-    for row in rows {
+    let mut widths: Vec<usize> = headers.iter().map(|h| display_width(h)).collect();
+    let sanitized_rows: Vec<Vec<String>> = rows
+        .iter()
+        .map(|row| row.iter().map(|c| sanitize_cell(c)).collect())
+        .collect();
+    for row in &sanitized_rows {
         for (idx, cell) in row.iter().enumerate() {
             if idx < widths.len() {
-                widths[idx] = widths[idx].max(cell.chars().count());
+                widths[idx] = widths[idx].max(display_width(cell));
             }
         }
     }
-    let mut lines = Vec::with_capacity(rows.len() + 2);
+    let mut lines = Vec::with_capacity(sanitized_rows.len() + 2);
     lines.push(format_row(
         &headers.iter().map(|h| (*h).to_owned()).collect::<Vec<_>>(),
         &widths,
     ));
     let sep: Vec<String> = widths.iter().map(|w| "-".repeat(*w)).collect();
     lines.push(format_row(&sep, &widths));
-    for row in rows {
+    for row in &sanitized_rows {
         lines.push(format_row(row, &widths));
     }
     lines.join("\n")
@@ -446,7 +485,7 @@ fn format_row(cells: &[String], widths: &[usize]) -> String {
             out.push_str("  ");
         }
         let w = widths.get(idx).copied().unwrap_or(0);
-        let len = cell.chars().count();
+        let len = display_width(cell);
         out.push_str(cell);
         if idx + 1 < cells.len() && len < w {
             for _ in 0..(w - len) {
@@ -473,18 +512,122 @@ pub(super) fn short_id(id: &str) -> &str {
     if id.len() <= 12 || id.starts_with("ext:") {
         id
     } else {
-        &id[..8]
+        match id.char_indices().nth(8) {
+            Some((byte_idx, _)) => &id[..byte_idx],
+            None => id,
+        }
     }
 }
 
-pub(super) fn truncate(s: &str, max_chars: usize) -> String {
-    let count = s.chars().count();
-    if count <= max_chars || max_chars < 2 {
+pub(super) fn sanitize_cell(s: &str) -> String {
+    if !s.chars().any(|c| c.is_control() || c == '\n' || c == '\r' || c == '\t') {
         return s.to_owned();
     }
-    let mut out: String = s.chars().take(max_chars - 1).collect();
+    let mut out = String::with_capacity(s.len());
+    let mut prev_space = false;
+    for ch in s.chars() {
+        if ch == '\n' || ch == '\r' || ch == '\t' || ch.is_control() {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else if ch == ' ' {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    out.trim().to_owned()
+}
+
+fn char_display_width(c: char) -> usize {
+    if c.is_control() {
+        return 0;
+    }
+    match c {
+        '\u{0300}'..='\u{036F}'
+        | '\u{1AB0}'..='\u{1AFF}'
+        | '\u{1DC0}'..='\u{1DFF}'
+        | '\u{20D0}'..='\u{20FF}'
+        | '\u{FE00}'..='\u{FE0F}'
+        | '\u{FE20}'..='\u{FE2F}' => 0,
+        '\u{1100}'..='\u{115F}'
+        | '\u{2329}'..='\u{232A}'
+        | '\u{2E80}'..='\u{303E}'
+        | '\u{3040}'..='\u{A4CF}'
+        | '\u{AC00}'..='\u{D7A3}'
+        | '\u{F900}'..='\u{FAFF}'
+        | '\u{FE10}'..='\u{FE19}'
+        | '\u{FE30}'..='\u{FE6F}'
+        | '\u{FF01}'..='\u{FF60}'
+        | '\u{FFE0}'..='\u{FFE6}'
+        | '\u{1F300}'..='\u{1FAFF}'
+        | '\u{20000}'..='\u{3FFFD}' => 2,
+        _ => 1,
+    }
+}
+
+pub(super) fn display_width(s: &str) -> usize {
+    s.chars().map(char_display_width).sum()
+}
+
+pub(super) fn truncate(s: &str, max_chars: usize) -> String {
+    let clean = sanitize_cell(s);
+    let count = clean.chars().count();
+    if count <= max_chars || max_chars < 2 {
+        return clean;
+    }
+    let mut out: String = clean.chars().take(max_chars - 1).collect();
     out.push('…');
     out
+}
+
+pub(super) fn truncate_width(s: &str, max_width: usize) -> String {
+    let clean = sanitize_cell(s);
+    if display_width(&clean) <= max_width || max_width < 2 {
+        return clean;
+    }
+    let budget = max_width - 1;
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in clean.chars() {
+        let w = char_display_width(ch);
+        if used + w > budget {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out.push('…');
+    out
+}
+
+pub(super) fn truncate_path_tail(s: &str, max_width: usize) -> String {
+    let clean = sanitize_cell(s);
+    if clean.is_empty() {
+        return "-".to_owned();
+    }
+    if display_width(&clean) <= max_width || max_width < 2 {
+        return clean;
+    }
+    let budget = max_width - 1;
+    let mut rev_chars = Vec::new();
+    let mut used = 0usize;
+    for ch in clean.chars().rev() {
+        let w = char_display_width(ch);
+        if used + w > budget {
+            break;
+        }
+        rev_chars.push(ch);
+        used += w;
+    }
+    rev_chars.reverse();
+    let suffix: String = rev_chars.into_iter().collect();
+    format!("…{suffix}")
 }
 
 pub(super) fn fmt_duration_ms(ms: u64) -> String {
@@ -495,5 +638,86 @@ pub(super) fn fmt_duration_ms(ms: u64) -> String {
         format!("{}m{}s", secs / 60, secs % 60)
     } else {
         format!("{}h{}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{display_width, format_active_sessions_table, format_session_table};
+
+    #[test]
+    fn session_table_displays_pid_host_path_and_aligns_cjk_and_multiline_titles() {
+        let val = json!([
+            {
+                "id": "ext:antigravity:9a51563e-2a72-4c0a-9f35-cfeba2cab945",
+                "state": "running",
+                "engine": "antigravity",
+                "host": "local",
+                "pid": 15116,
+                "pinned": true,
+                "hidden": false,
+                "title": "修复正在运行的会话识别\n附带第二行提示",
+                "cwd": "/Users/djf/develop/CS/Aexus-Code"
+            },
+            {
+                "id": "ext:host:bupt208:codex:01a23b9b-9887-7fe0-8066-d458a5fa179f",
+                "state": "idle",
+                "engine": "codex",
+                "host": "bupt208",
+                "pid": null,
+                "pinned": false,
+                "hidden": false,
+                "title": "Remote SSH Codex Turn",
+                "cwd": "/home/djf/workspace/Aexus-Code"
+            }
+        ]);
+
+        let rendered = format_session_table(&val);
+        let lines: Vec<&str> = rendered.lines().collect();
+        assert_eq!(lines.len(), 4, "multiline title must never split table rows");
+        assert!(lines[0].contains("STATE") && lines[0].contains("PID") && lines[0].contains("PATH"));
+        assert!(lines[2].contains("15116") && lines[2].contains("running"));
+        assert!(lines[3].contains("bupt208") && lines[3].contains("idle"));
+
+        // Verify PATH column starts at the exact same terminal display column on every row.
+        let path_col_hdr = display_width(lines[0].split("PATH").next().unwrap_or(""));
+        let path_col_r1 = display_width(
+            lines[2]
+                .split("/Users/djf/develop/CS/Aexus-Code")
+                .next()
+                .unwrap_or(""),
+        );
+        let path_col_r2 = display_width(
+            lines[3]
+                .split("/home/djf/workspace/Aexus-Code")
+                .next()
+                .unwrap_or(""),
+        );
+        assert_eq!(path_col_hdr, path_col_r1);
+        assert_eq!(path_col_hdr, path_col_r2);
+    }
+
+    #[test]
+    fn active_sessions_table_includes_host_pid_mode_and_path() {
+        let val = json!([
+            {
+                "session_id": "ext:codex:01a23b9b",
+                "activity": "streaming",
+                "engine": "codex",
+                "host": "bupt208",
+                "runtime_mode": "native_pty",
+                "externally_managed": true,
+                "pid": 42424,
+                "title": "Active Remote Turn",
+                "cwd": "/home/djf/develop/Aexus-Code"
+            }
+        ]);
+        let rendered = format_active_sessions_table(&val);
+        assert!(rendered.contains("HOST") && rendered.contains("PID") && rendered.contains("PATH"));
+        assert!(rendered.contains("bupt208"));
+        assert!(rendered.contains("external"));
+        assert!(rendered.contains("42424"));
     }
 }

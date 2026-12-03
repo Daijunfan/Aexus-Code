@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use aexus_contract::app::{ZOOM_MAX, ZOOM_MIN};
 use aexus_contract::{
-    AppLayoutState, AppStatusSnapshot, CenterViewKind, IpcCommand, LayoutPreset, PanelId,
-    ResourceId, SessionId, UiInspectSnapshot,
+    ActiveSessionActivity, AppLayoutState, AppStatusSnapshot, CenterViewKind, IpcCommand,
+    LayoutPreset, PanelId, ResourceId, SessionId, UiInspectSnapshot,
 };
 use aexus_design::{
     RIGHT_PANEL_FIRST_OPEN_THRESHOLD_PX, clamp_bottom_panel_height_zoomed,
@@ -32,10 +32,24 @@ impl AexusRuntime {
             })),
 
             IpcCommand::AppStatus => {
-                let layout = self.layout.read().unwrap().clone();
+                self.refresh_live_sessions_on_demand(None).await;
+                let layout = self
+                    .layout
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
                 let open_tabs = self.docs.tab_count();
-                let active_terminals = self.terminals.read().unwrap().live_count();
-                let active_sessions = self.list_active_sessions(None, None, None).await.len();
+                let active_terminals = self
+                    .terminals
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .live_count();
+                let active_sessions = self
+                    .list_active_sessions(None, None, None)
+                    .await
+                    .into_iter()
+                    .filter(|s| s.activity != ActiveSessionActivity::Exited)
+                    .count();
                 let total_sessions = self
                     .sessions
                     .list_filtered(SessionListFilter {
@@ -67,7 +81,7 @@ impl AexusRuntime {
 
             IpcCommand::AppSetTheme { theme } => {
                 let snapshot = {
-                    let mut layout = self.layout.write().unwrap();
+                    let mut layout = self.layout.write().unwrap_or_else(|e| e.into_inner());
                     layout.theme = theme;
                     layout.clone()
                 };
@@ -78,7 +92,7 @@ impl AexusRuntime {
 
             IpcCommand::AppToggleTheme => {
                 let snapshot = {
-                    let mut layout = self.layout.write().unwrap();
+                    let mut layout = self.layout.write().unwrap_or_else(|e| e.into_inner());
                     layout.theme = layout.theme.toggle();
                     layout.clone()
                 };
@@ -92,7 +106,7 @@ impl AexusRuntime {
                 delta,
             } => {
                 let (pct, snapshot) = {
-                    let mut layout = self.layout.write().unwrap();
+                    let mut layout = self.layout.write().unwrap_or_else(|e| e.into_inner());
                     let current_pct =
                         (layout.zoom_level.clamp(ZOOM_MIN, ZOOM_MAX) * 100.0).round() as u16;
                     let next_pct = if let Some(explicit) = zoom_percent {
@@ -119,7 +133,7 @@ impl AexusRuntime {
 
             IpcCommand::AppFocus { panel } => {
                 let snapshot = {
-                    let mut layout = self.layout.write().unwrap();
+                    let mut layout = self.layout.write().unwrap_or_else(|e| e.into_inner());
                     layout.active_memory_mut().focused_panel = panel;
                     layout.bump_epoch();
                     layout.clone()
@@ -149,7 +163,7 @@ impl AexusRuntime {
             IpcCommand::AppTogglePanel { panel } => {
                 let (win_w, _) = self.window_dims();
                 let snapshot = {
-                    let mut layout = self.layout.write().unwrap();
+                    let mut layout = self.layout.write().unwrap_or_else(|e| e.into_inner());
                     let next_open = match panel {
                         PanelId::Left => !layout.active_memory().left_open,
                         PanelId::Bottom => !layout.active_memory().bottom_open,
@@ -167,7 +181,7 @@ impl AexusRuntime {
             IpcCommand::AppSetPanelVisibility { panel, open } => {
                 let (win_w, _) = self.window_dims();
                 let snapshot = {
-                    let mut layout = self.layout.write().unwrap();
+                    let mut layout = self.layout.write().unwrap_or_else(|e| e.into_inner());
                     Self::open_panel_with_fix2(&mut layout, panel, open, win_w);
                     layout.bump_epoch();
                     layout.clone()
@@ -184,7 +198,7 @@ impl AexusRuntime {
             } => {
                 let (win_w, win_h) = self.window_dims();
                 let snapshot = {
-                    let mut layout = self.layout.write().unwrap();
+                    let mut layout = self.layout.write().unwrap_or_else(|e| e.into_inner());
                     let zoom = layout.zoom_level.clamp(ZOOM_MIN, ZOOM_MAX);
                     let mem = layout.active_memory_mut();
                     match panel {
@@ -222,7 +236,7 @@ impl AexusRuntime {
                     LayoutPreset::Preset4 => (false, false, false),
                 };
                 let snapshot = {
-                    let mut layout = self.layout.write().unwrap();
+                    let mut layout = self.layout.write().unwrap_or_else(|e| e.into_inner());
                     Self::open_panel_with_fix2(&mut layout, PanelId::Left, left, win_w);
                     Self::open_panel_with_fix2(&mut layout, PanelId::Bottom, bottom, win_w);
                     Self::open_panel_with_fix2(&mut layout, PanelId::Right, right, win_w);
@@ -241,7 +255,7 @@ impl AexusRuntime {
                     _ => None,
                 };
                 let snapshot = {
-                    let mut layout = self.layout.write().unwrap();
+                    let mut layout = self.layout.write().unwrap_or_else(|e| e.into_inner());
                     layout.active_memory_mut().active_center_view = view;
                     layout.bump_epoch();
                     layout.clone()
@@ -335,7 +349,7 @@ impl AexusRuntime {
         let mut restore_uri: Option<String> = None;
         let mut restore_session: Option<SessionId> = None;
         let snapshot = {
-            let mut layout = self.layout.write().unwrap();
+            let mut layout = self.layout.write().unwrap_or_else(|e| e.into_inner());
             let next_mode = target_mode.unwrap_or_else(|| layout.mode.toggle());
             if layout.mode != next_mode {
                 if layout.active_memory().active_center_view == CenterViewKind::Editor
@@ -379,7 +393,12 @@ impl AexusRuntime {
     }
 
     async fn build_headless_inspect_snapshot(&self) -> UiInspectSnapshot {
-        let layout = self.layout.read().unwrap().clone();
+        self.wait_for_initial_discovery().await;
+        let layout = self
+            .layout
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let (window_width, window_height) = self.window_dims();
         let zoom_percent =
             (layout.zoom_level.clamp(ZOOM_MIN, ZOOM_MAX) * 100.0).round() as u16;
@@ -398,12 +417,13 @@ impl AexusRuntime {
             .list_active_sessions(None, None, None)
             .await
             .into_iter()
+            .filter(|s| s.activity != ActiveSessionActivity::Exited)
             .map(|s| s.session_id)
             .collect();
         let workspace_ids = self
             .workspaces
             .read()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .map(|w| w.id.clone())
             .collect();

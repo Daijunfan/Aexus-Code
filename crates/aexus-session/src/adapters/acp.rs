@@ -50,6 +50,10 @@ pub(crate) async fn start_acp_turn(
         &env,
         Some(&path_env),
     );
+    if req.host.is_local() {
+        cmd.env_remove("CLAUDECODE")
+            .env_remove("CLAUDE_CODE_ENTRYPOINT");
+    }
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -102,16 +106,32 @@ pub(crate) async fn start_acp_turn(
         let mut stage: u8 = 0;
         let mut active_session_id: Option<String> = req.external_session_id.clone();
         let mut pending_session_req_id: Option<u64> = None;
+        const ACP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
         let mut pending_cfg_ids: std::collections::HashSet<u64> = std::collections::HashSet::new();
         let mut pending_prompt_req_id: Option<u64> = None;
         let mut accumulated_text = String::new();
         let mut emitted_done = false;
+        let mut cmd_open = true;
         let mut interrupted = false;
         let mut killed = false;
+        let mut handshake_deadline: Option<tokio::time::Instant> =
+            Some(tokio::time::Instant::now() + ACP_HANDSHAKE_TIMEOUT);
 
         loop {
             tokio::select! {
-                maybe_cmd = cmd_rx.recv() => {
+                _ = async {
+                    match handshake_deadline {
+                        Some(dl) => tokio::time::sleep_until(dl).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    let _ = event_tx.send(AdapterEvent::Session(SessionEventKind::Error {
+                        message: format!("{} ACP handshake timed out (stage {stage})", req.engine.display_name()),
+                    }));
+                    emitted_done = true;
+                    break;
+                }
+                maybe_cmd = cmd_rx.recv(), if cmd_open => {
                     match maybe_cmd {
                         Some(TurnCommand::Interrupt) => {
                             interrupted = true;
@@ -131,6 +151,9 @@ pub(crate) async fn start_acp_turn(
                         Some(TurnCommand::Kill) => {
                             killed = true;
                             break;
+                        }
+                        None => {
+                            cmd_open = false;
                         }
                         _ => {}
                     }
@@ -197,6 +220,8 @@ pub(crate) async fn start_acp_turn(
                         let req_id = next_id.fetch_add(1, Ordering::SeqCst);
                         pending_session_req_id = Some(req_id);
                         stage = 1;
+                        handshake_deadline =
+                            Some(tokio::time::Instant::now() + ACP_HANDSHAKE_TIMEOUT);
                         let session_rpc = if let Some(ref sid) = active_session_id {
                             json!({
                                 "jsonrpc": "2.0",
@@ -371,6 +396,7 @@ pub(crate) async fn start_acp_turn(
                             let prompt_id = next_id.fetch_add(1, Ordering::SeqCst);
                             pending_prompt_req_id = Some(prompt_id);
                             stage = 3;
+                            handshake_deadline = None;
                             let full_prompt = compose_prompt_with_chips(&req.prompt, &req.chips);
                             let prompt_rpc = json!({
                                 "jsonrpc": "2.0",
@@ -390,6 +416,8 @@ pub(crate) async fn start_acp_turn(
                             }
                         } else {
                             stage = 2;
+                            handshake_deadline =
+                                Some(tokio::time::Instant::now() + ACP_HANDSHAKE_TIMEOUT);
                         }
                     } else if stage == 2
                         && let Some(rid) = resp_id
@@ -401,6 +429,7 @@ pub(crate) async fn start_acp_turn(
                             let prompt_id = next_id.fetch_add(1, Ordering::SeqCst);
                             pending_prompt_req_id = Some(prompt_id);
                             stage = 3;
+                            handshake_deadline = None;
                             let full_prompt = compose_prompt_with_chips(&req.prompt, &req.chips);
                             let prompt_rpc = json!({
                                 "jsonrpc": "2.0",

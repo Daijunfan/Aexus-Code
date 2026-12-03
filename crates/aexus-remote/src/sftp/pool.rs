@@ -23,6 +23,26 @@ use super::paths::{
 const DEFAULT_EXEC_TIMEOUT_MS: u64 = 30_000;
 const DEFAULT_SFTP_OP_TIMEOUT_MS: u64 = 30_000;
 const PROBE_TIMEOUT_MS: u64 = 10_000;
+const MAX_SFTP_STDOUT_BYTES: usize = 16 * 1024 * 1024;
+
+fn host_worker_fingerprint(host: &HostSpec) -> String {
+    format!(
+        "{}|{}|{}|{:?}|{:?}|{:?}|{:?}",
+        host.alias.trim().to_ascii_lowercase(),
+        host.hostname.trim(),
+        host.port,
+        host.user.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        host.identity_file
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        host.proxy_jump
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        host.os,
+    )
+}
 
 /// Persistent `sftp -b -` child process pipeline for a single remote host.
 struct SftpWorker {
@@ -30,10 +50,16 @@ struct SftpWorker {
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     stderr_buf: Arc<StdMutex<Vec<String>>>,
+    fingerprint: String,
+    spawn_epoch: u64,
 }
 
 impl SftpWorker {
-    async fn spawn(builder: &ControlMasterBuilder, host: &HostSpec) -> RemoteResult<Self> {
+    async fn spawn(
+        builder: &ControlMasterBuilder,
+        host: &HostSpec,
+        spawn_epoch: u64,
+    ) -> RemoteResult<Self> {
         builder.ensure_ctl_dir(host, TransportChannel::Batch)?;
         let args = builder.build_sftp_args(host);
 
@@ -92,6 +118,8 @@ impl SftpWorker {
             stdin,
             stdout: BufReader::new(stdout),
             stderr_buf,
+            fingerprint: host_worker_fingerprint(host),
+            spawn_epoch,
         })
     }
 
@@ -122,8 +150,8 @@ impl SftpWorker {
 
         let read_fut = async {
             let mut out_lines = Vec::new();
+            let mut total_bytes = 0usize;
             let mut line = String::new();
-            let mut saw_version_echo = false;
 
             loop {
                 line.clear();
@@ -133,12 +161,17 @@ impl SftpWorker {
                         "persistent sftp process exited unexpectedly".to_owned(),
                     ));
                 }
+                total_bytes = total_bytes.saturating_add(n);
+                if total_bytes > MAX_SFTP_STDOUT_BYTES {
+                    return Err(RemoteError::SftpProtocol(format!(
+                        "sftp output for `{command}` exceeded {MAX_SFTP_STDOUT_BYTES} bytes"
+                    )));
+                }
                 let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
-                if trimmed == "sftp> version" {
-                    saw_version_echo = true;
+                if trimmed == "sftp> version" || trimmed.trim_start() == "sftp> version" {
                     continue;
                 }
-                if saw_version_echo && trimmed.starts_with("SFTP protocol version") {
+                if trimmed.starts_with("SFTP protocol version") {
                     break;
                 }
                 if trimmed.starts_with("sftp> -") {
@@ -179,6 +212,7 @@ type WorkerMap = Arc<RwLock<HashMap<HostId, WorkerSlot>>>;
 pub struct SftpPool {
     builder: ControlMasterBuilder,
     workers: WorkerMap,
+    host_epochs: Arc<StdMutex<HashMap<HostId, u64>>>,
 }
 
 impl Default for SftpPool {
@@ -192,11 +226,62 @@ impl SftpPool {
         Self {
             builder,
             workers: Arc::new(RwLock::new(HashMap::new())),
+            host_epochs: Arc::new(StdMutex::new(HashMap::new())),
         }
     }
 
     pub fn builder(&self) -> &ControlMasterBuilder {
         &self.builder
+    }
+
+    fn current_host_epoch(&self, host_id: &HostId) -> u64 {
+        self.host_epochs
+            .lock()
+            .ok()
+            .and_then(|g| g.get(host_id).copied())
+            .unwrap_or(0)
+    }
+
+    /// Synchronously marks any existing persistent SFTP worker and batch ControlMaster socket for
+    /// `host_id` stale (safe to call from non-async `upsert_host` / `remove_host`), while also
+    /// scheduling graceful async worker & mux teardown when a Tokio runtime is active.
+    pub fn invalidate_host(&self, host_id: &HostId, old_spec: Option<&HostSpec>) {
+        if let Ok(mut guard) = self.host_epochs.lock() {
+            let next = guard.get(host_id).copied().unwrap_or(0).saturating_add(1);
+            guard.insert(host_id.clone(), next);
+            if let Some(spec) = old_spec
+                && &spec.id != host_id
+            {
+                let next_canon = guard.get(&spec.id).copied().unwrap_or(0).saturating_add(1);
+                guard.insert(spec.id.clone(), next_canon);
+            }
+        }
+
+        if let Some(spec) = old_spec {
+            self.builder.unlink_control_sockets_sync(spec);
+        }
+
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let pool = self.clone();
+            let id_owned = host_id.clone();
+            let spec_owned = old_spec.cloned();
+            rt.spawn(async move {
+                pool.close_host(&id_owned).await;
+                if let Some(spec) = spec_owned {
+                    if spec.id != id_owned {
+                        pool.close_host(&spec.id).await;
+                    }
+                    pool.builder
+                        .reset_control_socket(&spec, TransportChannel::Batch)
+                        .await;
+                }
+            });
+        }
+    }
+
+    /// Gracefully exits and unlinks a dead or half-open OpenSSH ControlMaster socket.
+    pub async fn evict_control_master(&self, host: &HostSpec, channel: TransportChannel) {
+        self.builder.reset_control_socket(host, channel).await;
     }
 
     async fn worker_slot(&self, host_id: &HostId) -> Arc<Mutex<Option<SftpWorker>>> {
@@ -217,17 +302,38 @@ impl SftpPool {
     async fn run_sftp_command(&self, host: &HostSpec, command: &str) -> RemoteResult<(String, String)> {
         let slot = self.worker_slot(&host.id).await;
         let mut guard = slot.lock().await;
+        let expected_fp = host_worker_fingerprint(host);
 
         for attempt in 0..2 {
-            let needs_spawn = match guard.as_mut() {
-                Some(worker) => !worker.is_alive(),
-                None => true,
+            let epoch = self.current_host_epoch(&host.id);
+            let stale_worker = match guard.as_mut() {
+                Some(worker) => {
+                    !(worker.is_alive()
+                        && worker.spawn_epoch == epoch
+                        && worker.fingerprint == expected_fp)
+                }
+                None => false,
             };
-            if needs_spawn {
-                *guard = Some(SftpWorker::spawn(&self.builder, host).await?);
+            if stale_worker
+                && let Some(old) = guard.take()
+            {
+                old.close().await;
             }
 
-            let worker = guard.as_mut().expect("worker just spawned");
+            if guard.is_none() {
+                match SftpWorker::spawn(&self.builder, host, epoch).await {
+                    Ok(spawned) => *guard = Some(spawned),
+                    Err(_err) if attempt == 0 => {
+                        self.builder
+                            .reset_control_socket(host, TransportChannel::Batch)
+                            .await;
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+
+            let worker = guard.as_mut().expect("worker present");
             match worker.run_command(command, DEFAULT_SFTP_OP_TIMEOUT_MS).await {
                 Ok(res) => return Ok(res),
                 Err(err) if attempt == 0 => {
@@ -239,11 +345,17 @@ impl SftpPool {
                     if let Some(old) = guard.take() {
                         old.close().await;
                     }
+                    self.builder
+                        .reset_control_socket(host, TransportChannel::Batch)
+                        .await;
                 }
                 Err(err) => {
                     if let Some(old) = guard.take() {
                         old.close().await;
                     }
+                    self.builder
+                        .reset_control_socket(host, TransportChannel::Batch)
+                        .await;
                     return Err(err);
                 }
             }
@@ -261,10 +373,14 @@ impl SftpPool {
         let sftp_path = normalize_sftp_path(remote_path, host.os);
         let cmd = format!("ls -la {}", quote_sftp_arg(&sftp_path));
         let (stdout, stderr) = self.run_sftp_command(host, &cmd).await?;
-        if stdout.trim().is_empty() && !stderr.trim().is_empty() {
+        let entries = parse_sftp_ls_output(&stdout, remote_path, host.os);
+        if entries.is_empty()
+            && !stderr.trim().is_empty()
+            && (stdout.trim().is_empty() || sftp_stderr_is_fatal(&stderr))
+        {
             return Err(RemoteError::SftpProtocol(stderr));
         }
-        Ok(parse_sftp_ls_output(&stdout, remote_path, host.os))
+        Ok(entries)
     }
 
     /// Reads raw bytes from a remote file via the persistent SFTP worker.
@@ -354,6 +470,9 @@ impl SftpPool {
     }
 
     /// Copies a remote file to a local path via the persistent SFTP worker.
+    ///
+    /// Stages into a temporary file first and atomically renames into `local_dst` so failed
+    /// downloads never silently preserve or truncate a pre-existing local file.
     pub async fn copy_remote_to_local(
         &self,
         src_host: &HostSpec,
@@ -362,18 +481,32 @@ impl SftpPool {
     ) -> RemoteResult<()> {
         validate_sftp_path(remote_src)?;
         validate_sftp_path(&local_dst.to_string_lossy())?;
-        if let Some(parent) = local_dst.parent() {
+        if let Some(parent) = local_dst.parent()
+            && !parent.as_os_str().is_empty()
+        {
             tokio::fs::create_dir_all(parent).await?;
         }
+        let stage_file = TempFileGuard::new_near(local_dst, "dl");
+        validate_sftp_path(&stage_file.path_string())?;
+
         let sftp_src = normalize_sftp_path(remote_src, src_host.os);
         let cmd = format!(
             "get {} {}",
             quote_sftp_arg(&sftp_src),
-            quote_sftp_arg(&local_dst.to_string_lossy())
+            quote_sftp_arg(&stage_file.path_string())
         );
         let (_stdout, stderr) = self.run_sftp_command(src_host, &cmd).await?;
-        if !local_dst.exists() && !stderr.is_empty() {
-            return Err(RemoteError::SftpProtocol(stderr));
+        if !stage_file.path.exists() || sftp_stderr_is_fatal(&stderr) {
+            return Err(RemoteError::SftpProtocol(if stderr.is_empty() {
+                format!("failed to download remote file `{remote_src}`")
+            } else {
+                stderr
+            }));
+        }
+
+        if tokio::fs::rename(&stage_file.path, local_dst).await.is_err() {
+            tokio::fs::copy(&stage_file.path, local_dst).await?;
+            let _ = tokio::fs::remove_file(&stage_file.path).await;
         }
         Ok(())
     }
@@ -389,16 +522,14 @@ impl SftpPool {
     ) -> RemoteResult<()> {
         if src_host.id == dst_host.id {
             let cmd = if src_host.os == OsKind::Windows {
-                let s = normalize_display_path(remote_src, OsKind::Windows);
-                let d = normalize_display_path(remote_dst, OsKind::Windows);
-                format!(
-                    "cmd /c copy /Y \"{}\" \"{}\"",
-                    s.replace('"', ""),
-                    d.replace('"', "")
-                )
+                let s = normalize_display_path(remote_src, OsKind::Windows)
+                    .replace(['"', '\r', '\n', '\0'], "");
+                let d = normalize_display_path(remote_dst, OsKind::Windows)
+                    .replace(['"', '\r', '\n', '\0'], "");
+                format!("cmd /c copy /Y \"{s}\" \"{d}\"")
             } else {
                 format!(
-                    "cp -r {} {}",
+                    "cp -r -- {} {}",
                     shell_quote_posix(remote_src),
                     shell_quote_posix(remote_dst)
                 )
@@ -422,7 +553,8 @@ impl SftpPool {
         Ok(())
     }
 
-    /// Executes a non-interactive command over the host's **batch** SSH ControlMaster socket.
+    /// Executes a non-interactive command over the host's **batch** SSH ControlMaster socket,
+    /// automatically evicting and retrying once if an existing ControlMaster socket is wedged or broken.
     pub async fn exec(
         &self,
         host: &HostSpec,
@@ -430,47 +562,93 @@ impl SftpPool {
         cwd: Option<&str>,
         timeout_ms: Option<u64>,
     ) -> RemoteResult<RemoteExecResult> {
-        self.builder
-            .ensure_ctl_dir(host, TransportChannel::Batch)?;
+        let effective_cmd =
+            match cwd.and_then(|d| ControlMasterBuilder::format_remote_cd_prefix(host.os, d)) {
+                Some(cd) => format!("{cd} && {command}"),
+                None => command.to_owned(),
+            };
 
-        let effective_cmd = match cwd.and_then(|d| ControlMasterBuilder::format_remote_cd_prefix(host.os, d)) {
-            Some(cd) => format!("{cd} && {command}"),
-            None => command.to_owned(),
-        };
-
-        let args = self.builder.build_ssh_exec_args(host, &effective_cmd);
         let timeout = timeout_ms.unwrap_or(DEFAULT_EXEC_TIMEOUT_MS);
-        let started = Instant::now();
+        let total_budget = Duration::from_millis(timeout);
+        let overall_started = Instant::now();
+        let mut attempt = 0u8;
 
-        let output_fut = Command::new(&self.builder.config().ssh_binary)
-            .args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .output();
+        loop {
+            self.builder
+                .ensure_ctl_dir(host, TransportChannel::Batch)?;
+            let remaining = total_budget.saturating_sub(overall_started.elapsed());
+            if remaining.is_zero() {
+                self.builder
+                    .reset_control_socket(host, TransportChannel::Batch)
+                    .await;
+                return Err(RemoteError::Timeout {
+                    operation: format!("ssh exec on {}", host.alias),
+                    timeout_ms: timeout,
+                });
+            }
 
-        let output = tokio::time::timeout(Duration::from_millis(timeout), output_fut)
-            .await
-            .map_err(|_| RemoteError::Timeout {
-                operation: format!("ssh exec on {}", host.alias),
-                timeout_ms: timeout,
-            })??;
+            let args = self.builder.build_ssh_exec_args(host, &effective_cmd);
+            let started = Instant::now();
 
-        let duration_ms = started.elapsed().as_millis() as u64;
-        Ok(RemoteExecResult {
-            exit_code: output.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-            duration_ms,
-        })
+            let output_fut = Command::new(&self.builder.config().ssh_binary)
+                .args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .output();
+
+            match tokio::time::timeout(remaining, output_fut).await {
+                Ok(Ok(output)) => {
+                    let duration_ms = started.elapsed().as_millis() as u64;
+                    let exit_code = output.status.code().unwrap_or(-1);
+                    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+                    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+
+                    if attempt == 0
+                        && exit_code == 255
+                        && ssh_stderr_indicates_mux_failure(&stderr)
+                    {
+                        attempt = 1;
+                        tracing::debug!(
+                            host = %host.alias,
+                            stderr = %stderr,
+                            "resetting stale batch ControlMaster socket and retrying ssh exec"
+                        );
+                        self.builder
+                            .reset_control_socket(host, TransportChannel::Batch)
+                            .await;
+                        continue;
+                    }
+
+                    return Ok(RemoteExecResult {
+                        exit_code,
+                        stdout,
+                        stderr,
+                        duration_ms,
+                    });
+                }
+                Ok(Err(io_err)) => return Err(RemoteError::Io(io_err)),
+                Err(_) => {
+                    self.builder
+                        .reset_control_socket(host, TransportChannel::Batch)
+                        .await;
+                    return Err(RemoteError::Timeout {
+                        operation: format!("ssh exec on {}", host.alias),
+                        timeout_ms: timeout,
+                    });
+                }
+            }
+        }
     }
 
     /// Probes host reachability, measures RTT latency in milliseconds, detects remote OS,
-    /// and resolves remote `$HOME` / `%USERPROFILE%`.
+    /// and resolves remote `$HOME` / `%USERPROFILE%` across POSIX shells (`sh`/`bash`/`zsh`/`fish`/`csh`)
+    /// and Windows OpenSSH (`cmd.exe` & `PowerShell` DefaultShell).
     pub async fn probe_host(&self, host: &HostSpec) -> HostProbeResult {
-        let posix_probe = "printf 'AEXUS_UNAME=%s\\nAEXUS_HOME=%s\\n' \"$(uname -a 2>/dev/null || echo unknown)\" \"${HOME:-}\"; [ -r /etc/os-release ] && grep -E '^(ID|PRETTY_NAME)=' /etc/os-release 2>/dev/null || true";
-        let windows_probe = "cmd /c \"echo AEXUS_OS=windows& echo AEXUS_HOME=%USERPROFILE%\"";
+        let posix_probe = "sh -c 'printf \"AEXUS_UNAME=%s\\nAEXUS_HOME=%s\\n\" \"$(uname -a 2>/dev/null || echo unknown)\" \"${HOME:-}\"; [ -r /etc/os-release ] && grep -E \"^(ID|PRETTY_NAME)=\" /etc/os-release 2>/dev/null || true'";
+        let windows_probe = "cmd.exe /d /c \"echo AEXUS_OS=windows&echo AEXUS_HOME=%USERPROFILE%\"";
+        let windows_ps_probe = "powershell -NoProfile -NonInteractive -Command \"Write-Output 'AEXUS_OS=windows'; Write-Output ('AEXUS_HOME=' + $env:USERPROFILE)\"";
 
         let first_cmd = if host.os == OsKind::Windows {
             windows_probe
@@ -482,7 +660,17 @@ impl SftpPool {
         match self.exec(host, first_cmd, None, Some(PROBE_TIMEOUT_MS)).await {
             Ok(res) if res.exit_code == 0 => {
                 let latency_ms = started.elapsed().as_millis() as u64;
-                let (os_detected, remote_home) = parse_probe_output(&res.stdout);
+                let (os_detected, mut remote_home) = parse_probe_output(&res.stdout);
+                if host.os == OsKind::Windows
+                    && remote_home.is_none()
+                    && let Ok(ps_res) = self
+                        .exec(host, windows_ps_probe, None, Some(PROBE_TIMEOUT_MS))
+                        .await
+                    && ps_res.exit_code == 0
+                {
+                    let (_, ps_home) = parse_probe_output(&ps_res.stdout);
+                    remote_home = ps_home;
+                }
                 HostProbeResult {
                     host: host.id.clone(),
                     reachable: true,
@@ -493,6 +681,27 @@ impl SftpPool {
                     error: None,
                 }
             }
+            Ok(res) if host.os == OsKind::Windows => {
+                let retry_started = Instant::now();
+                match self
+                    .exec(host, windows_ps_probe, None, Some(PROBE_TIMEOUT_MS))
+                    .await
+                {
+                    Ok(ps_res) if ps_res.exit_code == 0 => {
+                        let latency_ms = retry_started.elapsed().as_millis() as u64;
+                        let (os_detected, remote_home) = parse_probe_output(&ps_res.stdout);
+                        HostProbeResult {
+                            host: host.id.clone(),
+                            reachable: true,
+                            latency_ms: Some(latency_ms),
+                            os_detected: os_detected.or(Some(OsKind::Windows)),
+                            remote_home,
+                            error: None,
+                        }
+                    }
+                    _ => unreachable_probe(host, res.exit_code, &res.stderr),
+                }
+            }
             Ok(res) if host.os == OsKind::Unknown => {
                 let retry_started = Instant::now();
                 match self
@@ -501,7 +710,16 @@ impl SftpPool {
                 {
                     Ok(win_res) if win_res.exit_code == 0 => {
                         let latency_ms = retry_started.elapsed().as_millis() as u64;
-                        let (os_detected, remote_home) = parse_probe_output(&win_res.stdout);
+                        let (os_detected, mut remote_home) = parse_probe_output(&win_res.stdout);
+                        if remote_home.is_none()
+                            && let Ok(ps_res) = self
+                                .exec(host, windows_ps_probe, None, Some(PROBE_TIMEOUT_MS))
+                                .await
+                            && ps_res.exit_code == 0
+                        {
+                            let (_, ps_home) = parse_probe_output(&ps_res.stdout);
+                            remote_home = ps_home;
+                        }
                         HostProbeResult {
                             host: host.id.clone(),
                             reachable: true,
@@ -570,12 +788,26 @@ fn unreachable_probe(host: &HostSpec, exit_code: i32, stderr: &str) -> HostProbe
     }
 }
 
+fn ssh_stderr_indicates_mux_failure(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("mux_client")
+        || lower.contains("controlsocket")
+        || lower.contains("control socket")
+        || lower.contains("master running")
+        || lower.contains("master failed")
+        || lower.contains("broken pipe")
+        || lower.contains("connection reset")
+        || lower.contains("connection closed")
+}
+
 fn sftp_stderr_is_fatal(stderr: &str) -> bool {
     let lower = stderr.to_ascii_lowercase();
     lower.contains("no such file")
+        || lower.contains("not found")
         || lower.contains("permission denied")
         || lower.contains("failure")
         || lower.contains("couldn't")
+        || lower.contains("can't ")
         || lower.contains("cannot ")
         || lower.contains("not a directory")
         || lower.contains("is a directory")
@@ -597,6 +829,19 @@ impl TempFileGuard {
         Self {
             path: std::env::temp_dir().join(filename),
         }
+    }
+
+    fn new_near(target: &Path, tag: &str) -> Self {
+        let filename = format!(".aexus-sftp-{tag}-{}.tmp", Uuid::new_v4());
+        if let Some(parent) = target.parent()
+            && !parent.as_os_str().is_empty()
+            && parent.is_dir()
+        {
+            return Self {
+                path: parent.join(filename),
+            };
+        }
+        Self::new(tag)
     }
 
     fn path_string(&self) -> String {

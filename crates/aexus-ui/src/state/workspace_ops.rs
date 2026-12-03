@@ -2,11 +2,12 @@
 //! transactional reordering, collapse state, and automatic scoped session discovery triggers.
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use aexus_contract::{
-    HostId, OsKind, ResourceId, SessionId, WorkspaceFolder, WorkspaceId, WorkspaceListItem,
+    HostId, HostSpec, OsKind, ResourceId, SessionId, WorkspaceFolder, WorkspaceId,
+    WorkspaceListItem,
 };
 use aexus_remote::{is_windows_drive_path, shell_quote_posix};
 use aexus_session::encode_powershell_utf16le_base64;
@@ -49,14 +50,19 @@ impl WorkbenchContext {
             .map(|ui| ui.collapsed_workspaces.clone())
             .unwrap_or_default();
         let cached = self.cached_sessions();
-        let active_ids: HashSet<&SessionId> = active.iter().map(|s| &s.session_id).collect();
+        let live_active_ids: HashSet<&SessionId> = active
+            .iter()
+            .filter(|s| s.activity != aexus_contract::ActiveSessionActivity::Exited)
+            .map(|s| &s.session_id)
+            .collect();
+        let mut counted_active_ids: HashSet<&SessionId> = HashSet::new();
 
         let mut visible_counts = vec![0usize; folders.len()];
         let mut active_counts = vec![0usize; folders.len()];
         let mut hidden_counts = vec![0usize; folders.len()];
 
         for sess in cached.iter() {
-            if let Some(ws_idx) = Self::match_workspace_index(
+            if let Some(ws_idx) = self.match_workspace_index_resolved(
                 &folders,
                 &sess.host,
                 &sess.cwd,
@@ -67,9 +73,26 @@ impl WorkbenchContext {
                 } else {
                     visible_counts[ws_idx] += 1;
                 }
-                if active_ids.contains(&sess.id) {
+                if live_active_ids.contains(&sess.id) {
                     active_counts[ws_idx] += 1;
+                    counted_active_ids.insert(&sess.id);
                 }
+            }
+        }
+        for snap in active {
+            if snap.activity == aexus_contract::ActiveSessionActivity::Exited
+                || counted_active_ids.contains(&snap.session_id)
+            {
+                continue;
+            }
+            if let Some(ws_idx) = self.match_workspace_index_resolved(
+                &folders,
+                &snap.host,
+                &snap.cwd,
+                snap.workspace_id.as_ref(),
+            ) {
+                visible_counts[ws_idx] += 1;
+                active_counts[ws_idx] += 1;
             }
         }
 
@@ -146,6 +169,54 @@ impl WorkbenchContext {
         }
     }
 
+    /// Resolves a remote SSH `HostSpec` by canonical `HostId`, alias, hostname, or display name
+    /// across both `RemoteService` and `SessionManager`'s instance-scoped host registry.
+    pub(crate) fn resolve_host_spec(&self, host_id: &HostId) -> Option<HostSpec> {
+        if host_id.is_local() {
+            return None;
+        }
+        self.remote_service
+            .get_host(host_id)
+            .or_else(|| self.remote_service.resolve_host(host_id.as_str()))
+            .or_else(|| self.session_manager.lookup_host_spec(host_id))
+    }
+
+    /// Normalizes a remote `HostId` (e.g. legacy `kv_prefs` alias `"bupt208"`) to its canonical
+    /// `HostSpec::id` when known, preserving `HostId::local()` and unknown IDs verbatim.
+    pub(crate) fn canonical_host_id(&self, host_id: &HostId) -> HostId {
+        if host_id.is_local() {
+            return HostId::local();
+        }
+        self.resolve_host_spec(host_id)
+            .map(|spec| spec.id)
+            .unwrap_or_else(|| host_id.clone())
+    }
+
+    /// Returns `true` when two `HostId` values refer to the same local or remote SSH host
+    /// (matching canonical `HostSpec::id` <-> `alias` case-insensitively).
+    pub(crate) fn hosts_equivalent(&self, a: &HostId, b: &HostId) -> bool {
+        if a == b {
+            return true;
+        }
+        if a.is_local() || b.is_local() {
+            return false;
+        }
+        if a.as_str().eq_ignore_ascii_case(b.as_str()) {
+            return true;
+        }
+        let Some(spec_a) = self.resolve_host_spec(a) else {
+            return false;
+        };
+        if spec_a.id == *b
+            || spec_a.id.as_str().eq_ignore_ascii_case(b.as_str())
+            || spec_a.alias.eq_ignore_ascii_case(b.as_str())
+        {
+            return true;
+        }
+        self.resolve_host_spec(b)
+            .is_some_and(|spec_b| spec_b.id == spec_a.id)
+    }
+
     /// Resolves the best-matching project folder for a session using explicit `workspace_id`
     /// first, then longest-prefix `(host, cwd)` path match (`ux_spec.md` §5.2).
     pub fn resolve_workspace_for_session(
@@ -155,8 +226,24 @@ impl WorkbenchContext {
         explicit_ws: Option<&WorkspaceId>,
     ) -> Option<WorkspaceFolder> {
         let folders = self.workspaces();
-        let idx = Self::match_workspace_index(&folders, host, cwd, explicit_ws)?;
+        let idx = self.match_workspace_index_resolved(&folders, host, cwd, explicit_ws)?;
         folders.into_iter().nth(idx)
+    }
+
+    pub(crate) fn match_workspace_index_resolved(
+        &self,
+        folders: &[WorkspaceFolder],
+        host: &HostId,
+        cwd: &str,
+        explicit_ws: Option<&WorkspaceId>,
+    ) -> Option<usize> {
+        Self::match_workspace_index_with(
+            folders,
+            host,
+            cwd,
+            explicit_ws,
+            |ws_host, target_host| self.hosts_equivalent(ws_host, target_host),
+        )
     }
 
     pub(crate) fn match_workspace_index(
@@ -165,6 +252,24 @@ impl WorkbenchContext {
         cwd: &str,
         explicit_ws: Option<&WorkspaceId>,
     ) -> Option<usize> {
+        Self::match_workspace_index_with(folders, host, cwd, explicit_ws, |ws_host, target_host| {
+            ws_host == target_host
+                || (!ws_host.is_local()
+                    && !target_host.is_local()
+                    && ws_host.as_str().eq_ignore_ascii_case(target_host.as_str()))
+        })
+    }
+
+    fn match_workspace_index_with<F>(
+        folders: &[WorkspaceFolder],
+        host: &HostId,
+        cwd: &str,
+        explicit_ws: Option<&WorkspaceId>,
+        host_eq: F,
+    ) -> Option<usize>
+    where
+        F: Fn(&HostId, &HostId) -> bool,
+    {
         if let Some(wid) = explicit_ws
             && let Some(idx) = folders.iter().position(|w| &w.id == wid)
         {
@@ -178,7 +283,7 @@ impl WorkbenchContext {
         if let Some((idx, _)) = folders
             .iter()
             .enumerate()
-            .filter(|(_, w)| &w.root.host == host)
+            .filter(|(_, w)| host_eq(&w.root.host, host))
             .filter_map(|(idx, w)| {
                 let norm_root = canonicalize_or_strip_private(&w.root.path, is_local);
                 path_belongs_to_normalized_root(&norm_cwd, &norm_root)
@@ -190,21 +295,70 @@ impl WorkbenchContext {
         }
 
         // Local symlink fallback (e.g. arbitrary user symlink pointing into a workspace root).
-        if is_local
-            && let Some(canon_cwd) = canonicalize_local_fs_path(cwd)
-        {
-            return folders
+        let canon_cwd = if is_local {
+            canonicalize_local_fs_path(cwd)
+        } else {
+            None
+        };
+        if let Some(ref canon_cwd) = canon_cwd
+            && let Some((idx, _)) = folders
                 .iter()
                 .enumerate()
                 .filter(|(_, w)| w.root.host.is_local())
                 .filter_map(|(idx, w)| {
                     let canon_root = canonicalize_local_fs_path(&w.root.path)
                         .unwrap_or_else(|| canonicalize_or_strip_private(&w.root.path, true));
-                    path_belongs_to_normalized_root(&canon_cwd, &canon_root)
+                    path_belongs_to_normalized_root(canon_cwd, &canon_root)
                         .then_some((idx, canon_root.len()))
                 })
                 .max_by_key(|(_, root_len)| *root_len)
-                .map(|(idx, _)| idx);
+        {
+            return Some(idx);
+        }
+
+        // Sibling Git worktree fallback: `{parent}/{repo}-{slug}` contains a `.git` file
+        // (`gitdir: /path/to/repo/.git/worktrees/<name>`). Attribute sessions inside a linked
+        // worktree to its parent repository project when the worktree itself is not separately
+        // opened as a standalone workspace folder.
+        if is_local {
+            let main_repo = resolve_local_git_worktree_main_repo(Path::new(cwd)).or_else(|| {
+                canon_cwd
+                    .as_deref()
+                    .and_then(|c| resolve_local_git_worktree_main_repo(Path::new(c)))
+            });
+            if let Some(main_repo) = main_repo {
+                let main_raw = main_repo.to_string_lossy();
+                let norm_main = canonicalize_or_strip_private(&main_raw, true);
+                if let Some((idx, _)) = folders
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, w)| w.root.host.is_local())
+                    .filter_map(|(idx, w)| {
+                        let norm_root = canonicalize_or_strip_private(&w.root.path, true);
+                        path_belongs_to_normalized_root(&norm_main, &norm_root)
+                            .then_some((idx, norm_root.len()))
+                    })
+                    .max_by_key(|(_, root_len)| *root_len)
+                {
+                    return Some(idx);
+                }
+                if let Some(canon_main) = canonicalize_local_fs_path(&main_raw) {
+                    return folders
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, w)| w.root.host.is_local())
+                        .filter_map(|(idx, w)| {
+                            let canon_root = canonicalize_local_fs_path(&w.root.path)
+                                .unwrap_or_else(|| {
+                                    canonicalize_or_strip_private(&w.root.path, true)
+                                });
+                            path_belongs_to_normalized_root(&canon_main, &canon_root)
+                                .then_some((idx, canon_root.len()))
+                        })
+                        .max_by_key(|(_, root_len)| *root_len)
+                        .map(|(idx, _)| idx);
+                }
+            }
         }
         None
     }
@@ -267,6 +421,8 @@ impl WorkbenchContext {
             }
             self.refresh_git_branch();
             self.trigger_scoped_discovery(HostId::local(), path_str, true);
+            self.notify_ui(UiRefreshEvent::WorkspaceChanged);
+            self.notify_ui(UiRefreshEvent::ActiveSessionsChanged);
             self.notify_ui(UiRefreshEvent::HostsChanged);
             self.notify_ui(UiRefreshEvent::LayoutChanged);
             return Ok(existing_id);
@@ -320,6 +476,8 @@ impl WorkbenchContext {
         }
         self.refresh_git_branch();
         self.trigger_scoped_discovery(HostId::local(), path_str, true);
+        self.notify_ui(UiRefreshEvent::WorkspaceChanged);
+        self.notify_ui(UiRefreshEvent::ActiveSessionsChanged);
         self.notify_ui(UiRefreshEvent::HostsChanged);
         self.notify_ui(UiRefreshEvent::LayoutChanged);
         Ok(ws_id)
@@ -332,12 +490,20 @@ impl WorkbenchContext {
         name: Option<String>,
     ) -> Result<WorkspaceId, String> {
         let norm_path = normalize_remote_project_path(remote_path)?;
+        let resolved_spec = self.resolve_host_spec(&host_id);
+        let canonical_host = resolved_spec
+            .as_ref()
+            .map(|s| s.id.clone())
+            .unwrap_or_else(|| host_id.clone());
 
         if let Ok(mut workspaces) = self.workspaces.write()
-            && let Some(existing_id) = workspaces
+            && let Some((existing_id, existing_host)) = workspaces
                 .iter()
-                .find(|w| w.root.host == host_id && normalized_remote_path_eq(&w.root.path, &norm_path))
-                .map(|w| w.id.clone())
+                .find(|w| {
+                    self.hosts_equivalent(&w.root.host, &canonical_host)
+                        && normalized_remote_path_eq(&w.root.path, &norm_path)
+                })
+                .map(|w| (w.id.clone(), w.root.host.clone()))
         {
             for ws in workspaces.iter_mut() {
                 ws.active = ws.id == existing_id;
@@ -347,11 +513,12 @@ impl WorkbenchContext {
                 *active = Some(existing_id.clone());
             }
             if let Ok(mut active_host) = self.active_host.write() {
-                *active_host = host_id.clone();
+                *active_host = existing_host.clone();
             }
             self.sync_git_branch_quiet();
-            self.trigger_scoped_discovery(host_id, norm_path, true);
+            self.trigger_scoped_discovery(existing_host, norm_path, true);
             self.notify_ui(UiRefreshEvent::WorkspaceChanged);
+            self.notify_ui(UiRefreshEvent::ActiveSessionsChanged);
             self.notify_ui(UiRefreshEvent::HostsChanged);
             self.notify_ui(UiRefreshEvent::LayoutChanged);
             return Ok(existing_id);
@@ -367,8 +534,7 @@ impl WorkbenchContext {
                     .map(ToOwned::to_owned)
             })
             .or_else(|| {
-                self.remote_service
-                    .get_host(&host_id)
+                resolved_spec
                     .map(|h| {
                         if !h.alias.trim().is_empty() {
                             h.alias
@@ -378,14 +544,14 @@ impl WorkbenchContext {
                     })
                     .filter(|s| !s.trim().is_empty())
             })
-            .unwrap_or_else(|| host_id.as_str().to_owned());
+            .unwrap_or_else(|| canonical_host.as_str().to_owned());
 
         let now_ms = chrono::Utc::now().timestamp_millis();
         let ws_id = WorkspaceId::new(format!("ws-{}", Uuid::new_v4()));
         let folder = WorkspaceFolder {
             id: ws_id.clone(),
             name: display_name,
-            root: ResourceId::remote(host_id.clone(), norm_path.clone()),
+            root: ResourceId::remote(canonical_host.clone(), norm_path.clone()),
             active: true,
             added_at_ms: now_ms,
         };
@@ -413,41 +579,70 @@ impl WorkbenchContext {
             *active = Some(ws_id.clone());
         }
         if let Ok(mut active_host) = self.active_host.write() {
-            *active_host = host_id.clone();
+            *active_host = canonical_host.clone();
         }
         self.sync_git_branch_quiet();
-        self.trigger_scoped_discovery(host_id, norm_path, true);
+        self.trigger_scoped_discovery(canonical_host, norm_path, true);
         self.notify_ui(UiRefreshEvent::WorkspaceChanged);
+        self.notify_ui(UiRefreshEvent::ActiveSessionsChanged);
         self.notify_ui(UiRefreshEvent::HostsChanged);
         self.notify_ui(UiRefreshEvent::LayoutChanged);
         Ok(ws_id)
     }
 
     pub(crate) fn trigger_scoped_discovery(&self, host: HostId, project_cwd: String, force: bool) {
-        if !host.is_local() {
-            if let Some(spec) = self.remote_service.get_host(&host) {
-                self.session_manager.register_host_spec(spec);
-            } else if self.session_manager.lookup_host_spec(&host).is_none() {
-                return;
-            }
-        }
+        let host = if host.is_local() {
+            host
+        } else if let Some(spec) = self.resolve_host_spec(&host) {
+            let canonical_id = spec.id.clone();
+            self.session_manager.register_host_spec(spec);
+            canonical_id
+        } else {
+            return;
+        };
         let this = self.clone();
         self.tokio_rt.spawn(async move {
-            let discovered = if host.is_local() {
-                this.session_manager
+            let (discovered, live_changed) = if host.is_local() {
+                let d = this
+                    .session_manager
                     .discover_local_sessions_cached(Some(&project_cwd), force)
-                    .await
+                    .await;
+                // Always refresh live external running sessions (even when `force == false` on
+                // workspace switch / initial mount) so active Antigravity, Codex, Claude, OpenCode,
+                // Cline, Kilo, DSH, and Pi turns light up with zero delay.
+                let live = this.session_manager.refresh_running_external_sessions().await;
+                (d, live)
             } else {
-                this.session_manager
+                let d = this
+                    .session_manager
                     .discover_remote_sessions_cached(&host, Some(&project_cwd), force)
                     .await
-                    .unwrap_or(0)
+                    .unwrap_or(0);
+                let live = if let Some(spec) = this.session_manager.lookup_host_spec(&host) {
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(8),
+                        aexus_session::discover_remote_live_sessions(&spec),
+                    )
+                    .await
+                    {
+                        Ok(Ok(items)) => {
+                            this.session_manager
+                                .update_remote_live_activity(&host, items)
+                                .await
+                        }
+                        _ => false,
+                    }
+                } else {
+                    false
+                };
+                (d, live)
             };
-            if discovered > 0 {
-                this.refresh_cached_sessions_async().await;
+            this.refresh_cached_sessions_async().await;
+            if discovered > 0 || live_changed {
                 this.notify_ui(UiRefreshEvent::SessionChanged);
                 this.notify_ui(UiRefreshEvent::WorkspaceChanged);
             }
+            this.notify_ui(UiRefreshEvent::ActiveSessionsChanged);
         });
     }
 
@@ -508,6 +703,7 @@ impl WorkbenchContext {
         }
         self.refresh_git_branch();
         self.notify_ui(UiRefreshEvent::WorkspaceChanged);
+        self.notify_ui(UiRefreshEvent::ActiveSessionsChanged);
         self.notify_ui(UiRefreshEvent::LayoutChanged);
         true
     }
@@ -531,7 +727,8 @@ impl WorkbenchContext {
                 .map_err(|err| err.to_string())??;
             cfg!(windows)
         } else {
-            let host = self.remote_service.get_host(&root.host)
+            let host = self
+                .resolve_host_spec(&root.host)
                 .ok_or_else(|| format!("SSH host '{}' is unavailable.", root.host))?;
             let windows = host.os == OsKind::Windows || is_windows_drive_path(&root.path);
             let command = remote_project_delete_command(&root.path, windows);
@@ -555,7 +752,7 @@ impl WorkbenchContext {
         };
         let root_path = normalize(&root.path);
         let was_deleted = |resource: &ResourceId| {
-            resource.host == root.host
+            self.hosts_equivalent(&resource.host, &root.host)
                 && path_belongs_to_normalized_root(&normalize(&resource.path), &root_path)
         };
         for workspace in self.workspaces().into_iter().filter(|ws| was_deleted(&ws.root)) {
@@ -815,4 +1012,179 @@ if [ ! -d "$target" ] || [ -L "$target" ]; then
 fi
 rm -r -- "$target""#;
     format!("sh -c {} aexus {}", shell_quote_posix(script), shell_quote_posix(path))
+}
+
+/// Resolves the main Git repository working-tree directory when `cwd` resides inside a linked
+/// Git worktree (indicated by an ancestor `.git` regular file containing `gitdir: ...`).
+fn resolve_local_git_worktree_main_repo(cwd: &Path) -> Option<PathBuf> {
+    for ancestor in cwd.ancestors() {
+        let dot_git = ancestor.join(".git");
+        let Ok(meta) = std::fs::metadata(&dot_git) else {
+            continue;
+        };
+        if meta.is_dir() {
+            // Standalone Git repository root — not a linked worktree.
+            return None;
+        }
+        if !meta.is_file() {
+            return None;
+        }
+
+        let raw = std::fs::read_to_string(&dot_git).ok()?;
+        let gitdir_str = raw
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("gitdir:"))?
+            .trim();
+        if gitdir_str.is_empty() {
+            return None;
+        }
+
+        let raw_gitdir = Path::new(gitdir_str);
+        let joined_gitdir = if raw_gitdir.is_absolute() {
+            raw_gitdir.to_path_buf()
+        } else {
+            ancestor.join(raw_gitdir)
+        };
+        let gitdir_clean = std::fs::canonicalize(&joined_gitdir)
+            .unwrap_or_else(|_| clean_lexical_path(&joined_gitdir));
+
+        let commondir_file = gitdir_clean.join("commondir");
+        if commondir_file.is_file()
+            && let Ok(commondir_raw) = std::fs::read_to_string(&commondir_file)
+        {
+            let commondir_trimmed = commondir_raw.trim();
+            if !commondir_trimmed.is_empty() {
+                let raw_common = Path::new(commondir_trimmed);
+                let joined_common = if raw_common.is_absolute() {
+                    raw_common.to_path_buf()
+                } else {
+                    gitdir_clean.join(raw_common)
+                };
+                let common_clean = std::fs::canonicalize(&joined_common)
+                    .unwrap_or_else(|_| clean_lexical_path(&joined_common));
+                if common_clean.file_name().and_then(|s| s.to_str()) == Some(".git")
+                    && let Some(repo_root) = common_clean.parent()
+                {
+                    return Some(repo_root.to_path_buf());
+                }
+            }
+        }
+
+        for git_anc in gitdir_clean.ancestors() {
+            if git_anc.file_name().and_then(|s| s.to_str()) == Some("worktrees")
+                && let Some(dot_git_dir) = git_anc.parent()
+                && dot_git_dir.file_name().and_then(|s| s.to_str()) == Some(".git")
+                && let Some(repo_root) = dot_git_dir.parent()
+            {
+                return Some(repo_root.to_path_buf());
+            }
+        }
+        return None;
+    }
+    None
+}
+
+fn clean_lexical_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let popped = match out.components().next_back() {
+                    Some(Component::Normal(_)) => {
+                        out.pop();
+                        true
+                    }
+                    Some(Component::RootDir | Component::Prefix(_)) => true,
+                    _ => false,
+                };
+                if !popped {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod worktree_match_tests {
+    use super::*;
+
+    fn mk_local_folder(id: &str, name: &str, path: &Path) -> WorkspaceFolder {
+        WorkspaceFolder {
+            id: WorkspaceId::new(id),
+            name: name.to_owned(),
+            root: ResourceId::local(path.to_string_lossy().into_owned()),
+            active: false,
+            added_at_ms: 0,
+        }
+    }
+
+    #[test]
+    fn sibling_git_worktree_sessions_attribute_to_parent_repo_unless_opened_standalone() {
+        let base = std::env::temp_dir().join(format!("aexus-wt-match-{}", Uuid::new_v4()));
+        let main_repo = base.join("my-repo");
+        let wt_admin = main_repo.join(".git").join("worktrees").join("my-repo-feat");
+        let sibling_wt = base.join("my-repo-feat");
+        let sibling_sub = sibling_wt.join("crates").join("sub");
+        let unrelated_repo = base.join("other-repo");
+
+        std::fs::create_dir_all(&wt_admin).expect("create wt admin");
+        std::fs::write(wt_admin.join("commondir"), "../..\n").expect("write commondir");
+        std::fs::create_dir_all(&sibling_sub).expect("create sibling sub");
+        std::fs::write(
+            sibling_wt.join(".git"),
+            format!("gitdir: {}\n", wt_admin.display()),
+        )
+        .expect("write worktree .git pointer");
+        std::fs::create_dir_all(unrelated_repo.join(".git")).expect("create unrelated .git dir");
+
+        let folders_parent_only = vec![mk_local_folder("ws-main", "my-repo", &main_repo)];
+        assert_eq!(
+            WorkbenchContext::match_workspace_index(
+                &folders_parent_only,
+                &HostId::local(),
+                &sibling_wt.to_string_lossy(),
+                None,
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            WorkbenchContext::match_workspace_index(
+                &folders_parent_only,
+                &HostId::local(),
+                &sibling_sub.to_string_lossy(),
+                None,
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            WorkbenchContext::match_workspace_index(
+                &folders_parent_only,
+                &HostId::local(),
+                &unrelated_repo.to_string_lossy(),
+                None,
+            ),
+            None
+        );
+
+        // If the sibling worktree is explicitly opened as its own project, direct prefix wins.
+        let folders_both = vec![
+            mk_local_folder("ws-main", "my-repo", &main_repo),
+            mk_local_folder("ws-wt", "my-repo-feat", &sibling_wt),
+        ];
+        assert_eq!(
+            WorkbenchContext::match_workspace_index(
+                &folders_both,
+                &HostId::local(),
+                &sibling_sub.to_string_lossy(),
+                None,
+            ),
+            Some(1)
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

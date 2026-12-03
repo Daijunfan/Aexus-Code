@@ -8,7 +8,7 @@ use aexus_contract::{
 };
 use anyhow::{Result, anyhow};
 use chrono::Utc;
-use tokio::sync::{Mutex, Notify, broadcast, mpsc};
+use tokio::sync::{Mutex, broadcast, mpsc};
 
 use crate::adapters::{AdapterEvent, TurnRequest, compose_prompt_with_chips};
 use crate::discovery::clamp_effort_for_model;
@@ -24,6 +24,15 @@ use super::{
 };
 
 impl SessionManager {
+    async fn needs_external_history_load(&self, session_id: &SessionId) -> bool {
+        let guard = self.sessions.lock().await;
+        guard.get(session_id).is_some_and(|s| {
+            s.can_load_external_history()
+                && (!s.history_loaded
+                    || self.should_refresh_running_external_history(session_id, &s.summary))
+        })
+    }
+
     pub async fn history(
         &self,
         session_id: &SessionId,
@@ -31,7 +40,7 @@ impl SessionManager {
         limit: Option<usize>,
     ) -> Result<Vec<SessionEvent>> {
         self.ensure_persisted_events_loaded(session_id).await;
-        if self.is_external_discovered(session_id) {
+        if self.needs_external_history_load(session_id).await {
             let _ = self
                 .ensure_history_loaded(session_id)
                 .await
@@ -50,7 +59,7 @@ impl SessionManager {
         since_seq: Option<u64>,
     ) -> Result<(Vec<SessionEvent>, broadcast::Receiver<SessionEvent>)> {
         self.ensure_persisted_events_loaded(session_id).await;
-        if self.is_external_discovered(session_id) {
+        if self.needs_external_history_load(session_id).await {
             let _ = self.ensure_history_loaded(session_id).await;
         }
         let guard = self.sessions.lock().await;
@@ -68,7 +77,7 @@ impl SessionManager {
         mut chips: Vec<ContextChip>,
     ) -> Result<SessionSummary> {
         self.ensure_persisted_events_loaded(session_id).await;
-        if self.is_external_discovered(session_id) {
+        if self.needs_external_history_load(session_id).await {
             let _ = self.ensure_history_loaded(session_id).await;
         }
         let pre_model_lookup = {
@@ -97,6 +106,14 @@ impl SessionManager {
             }
             if self.codex_writer_active(&session.summary) {
                 return Err(anyhow!("This session is already running in another Codex client."));
+            }
+            if self.lookup_live_external_meta(&session.summary).is_some()
+                || self.external_writer_active(&session.summary)
+            {
+                return Err(anyhow!(
+                    "This session is already running in another {} client.",
+                    session.summary.engine.display_name()
+                ));
             }
 
             if let Some(ref model_id) = session.summary.model {
@@ -492,24 +509,113 @@ impl SessionManager {
                                     if managed.summary.source_path.is_none() {
                                         managed.summary.source_path =
                                             discovered.summary.source_path;
+                                        summary_mutated = true;
                                     }
-                                    if managed.summary.workspace_id.is_none() {
+                                    if managed.summary.workspace_id.is_none()
+                                        && discovered.summary.workspace_id.is_some()
+                                    {
                                         managed.summary.workspace_id =
                                             discovered.summary.workspace_id;
+                                        summary_mutated = true;
                                     }
-                                    if discovered.summary.pinned {
+                                    if discovered.summary.pinned && !managed.summary.pinned {
                                         managed.summary.pinned = true;
+                                        summary_mutated = true;
+                                    }
+                                    if managed.summary.custom_title.is_none()
+                                        && let Some(custom) = discovered
+                                            .summary
+                                            .custom_title
+                                            .as_deref()
+                                            .map(str::trim)
+                                            .filter(|t| !t.is_empty())
+                                    {
+                                        managed.summary.custom_title = Some(custom.to_owned());
+                                        managed.summary.title = custom.to_owned();
+                                        summary_mutated = true;
+                                    }
+                                    if let Some(orig) = discovered
+                                        .summary
+                                        .original_title
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|t| {
+                                            !t.is_empty()
+                                                && !super::is_generic_session_title(engine, t)
+                                        })
+                                    {
+                                        let managed_orig_generic = managed
+                                            .summary
+                                            .original_title
+                                            .as_deref()
+                                            .is_none_or(|cur| {
+                                                super::is_generic_session_title(engine, cur)
+                                            });
+                                        if managed_orig_generic {
+                                            managed.summary.original_title = Some(orig.to_owned());
+                                            summary_mutated = true;
+                                        }
+                                        if managed.summary.custom_title.is_none()
+                                            && super::is_generic_session_title(
+                                                engine,
+                                                &managed.summary.title,
+                                            )
+                                        {
+                                            managed.summary.title = orig.to_owned();
+                                            summary_mutated = true;
+                                        }
+                                    }
+                                    let home_cwd = crate::discovery::local::default_home_cwd();
+                                    if super::discovery_sync::should_upgrade_cwd(
+                                        &managed.summary.cwd,
+                                        &discovered.summary.cwd,
+                                        &home_cwd,
+                                    ) {
+                                        managed.summary.cwd =
+                                            discovered.summary.cwd.trim().to_owned();
+                                        summary_mutated = true;
                                     }
                                     ext_discovered_ids
                                         .write()
                                         .unwrap_or_else(|e| e.into_inner())
                                         .remove(&discovered_id);
-                                    session_overrides
-                                        .write()
-                                        .unwrap_or_else(|e| e.into_inner())
-                                        .remove(&discovered_id);
+                                    {
+                                        let ext_for_ov =
+                                            managed.summary.external_session_id.clone();
+                                        let mut ov_guard = session_overrides
+                                            .write()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        if let Some(mut disc_ov) = ov_guard.remove(&discovered_id) {
+                                            ov_guard
+                                                .entry(sid.clone())
+                                                .and_modify(|existing_ov| {
+                                                    if existing_ov.custom_title.is_none() {
+                                                        existing_ov.custom_title =
+                                                            disc_ov.custom_title.take();
+                                                    }
+                                                    if existing_ov.workspace_id.is_none() {
+                                                        existing_ov.workspace_id =
+                                                            disc_ov.workspace_id.take();
+                                                    }
+                                                    if disc_ov.pinned {
+                                                        existing_ov.pinned = true;
+                                                    }
+                                                    if existing_ov.external_session_id.is_none() {
+                                                        existing_ov.external_session_id =
+                                                            ext_for_ov.clone();
+                                                    }
+                                                })
+                                                .or_insert_with(|| {
+                                                    disc_ov.session_id = sid.clone();
+                                                    disc_ov.external_session_id = ext_for_ov;
+                                                    disc_ov
+                                                });
+                                        }
+                                    }
                                     if let Some((_, ref evs)) = obs_commit {
                                         obs_commit = Some((managed.summary.clone(), evs.clone()));
+                                    } else if summary_mutated {
+                                        obs_commit = Some((managed.summary.clone(), Vec::new()));
                                     }
                                 }
                                 if let Some(managed) = guard.get(&sid) {
@@ -544,6 +650,9 @@ impl SessionManager {
                         .is_some_and(|a| Arc::ptr_eq(&a.interrupted, &interrupted));
                     if is_current_turn {
                         session.active_turn = None;
+                        if session.summary.pty_terminal_id.is_none() {
+                            session.summary.pid = None;
+                        }
                     }
                     if is_current_turn && interrupted.load(Ordering::SeqCst) {
                         if !done_emitted
@@ -693,7 +802,7 @@ impl SessionManager {
             let _ = active.handle.interrupt();
         }
         session.summary.updated_at_ms = Utc::now().timestamp_millis();
-        Ok(session.summary.clone())
+        Ok(self.project_managed_summary(session))
     }
 
     /// Hard-kills the active turn's process group cleanly.
@@ -706,6 +815,9 @@ impl SessionManager {
             if let Some(active) = session.active_turn.take() {
                 active.interrupted.store(true, Ordering::SeqCst);
                 let _ = active.handle.kill();
+            }
+            if session.summary.pty_terminal_id.is_none() {
+                session.summary.pid = None;
             }
             let next_state = if session.ui_attached {
                 SessionState::Idle
@@ -720,12 +832,12 @@ impl SessionManager {
                 .collect();
             session.summary.updated_at_ms = Utc::now().timestamp_millis();
             session.turn_done_notify.notify_waiters();
-            (session.summary.clone(), pushed)
+            (self.project_managed_summary(session), pushed)
         };
         if let Some(obs) = self.turn_observer.read().ok().and_then(|g| g.clone()) {
             obs(summary.clone(), pushed_events, true);
         }
-        Ok(summary)
+        Ok(self.with_external_activity(summary))
     }
 }
 

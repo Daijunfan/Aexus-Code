@@ -4,6 +4,7 @@ use aexus_design::SyntaxPalette;
 use aexus_doc::TextBuffer;
 use gpui::{Bounds, Pixels, Rgba, Window, fill, point, px, rgba, size};
 
+use crate::components::tree_row::snap_px_f32;
 use crate::theme::rgba_color;
 
 pub(super) const BASE_MINIMAP_WIDTH_PX: f32 = 60.0;
@@ -165,6 +166,7 @@ pub(super) fn paint_minimap(
     text_primary: aexus_design::ColorRgba,
     is_dark: bool,
     zoom: f32,
+    scale: f32,
     top_line: usize,
     scroll_sub_y_px: f32,
     line_h_f32: f32,
@@ -181,7 +183,11 @@ pub(super) fn paint_minimap(
         return;
     }
 
-    let minimap_x = bounds.origin.x + px((canvas_w - v_track_w_f32 - minimap_w_f32).max(0.0));
+    let minimap_x_f32 = snap_px_f32(
+        f32::from(bounds.origin.x) + (canvas_w - v_track_w_f32 - minimap_w_f32).max(0.0),
+        scale,
+    );
+    let minimap_x = px(minimap_x_f32);
 
     // Subtle hairline separator on left edge of minimap
     let sep_color = if is_dark {
@@ -259,10 +265,16 @@ pub(super) fn paint_minimap(
         (false, true) => rgba(0x64646440),
         (false, false) => rgba(0x64646424),
     };
+    let s_y0 = snap_px_f32(f32::from(bounds.origin.y) + slider_top, scale);
+    let s_y1 = snap_px_f32(f32::from(bounds.origin.y) + slider_top + slider_h, scale)
+        .max(s_y0 + 2.0);
     window.paint_quad(fill(
         Bounds::new(
-            point(minimap_x + px(1.0), bounds.origin.y + px(slider_top)),
-            size(px((minimap_w_f32 - 1.0).max(2.0)), px(slider_h)),
+            point(px(snap_px_f32(minimap_x_f32 + 1.0, scale)), px(s_y0)),
+            size(
+                px(snap_px_f32((minimap_w_f32 - 1.0).max(2.0), scale)),
+                px(s_y1 - s_y0),
+            ),
         ),
         slider_color,
     ));

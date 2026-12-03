@@ -148,7 +148,7 @@ where
         } else {
             (None, strip_porcelain_quotes(rest.trim()))
         };
-        if rel_path.is_empty() {
+        if rel_path.is_empty() || rel_path.ends_with('/') {
             continue;
         }
 

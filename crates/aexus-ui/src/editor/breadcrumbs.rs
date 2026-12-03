@@ -14,6 +14,7 @@ use gpui::{Context, MouseButton, SharedString, canvas, div, px};
 
 use crate::actions::GoToSymbol;
 use crate::assets::{codicon, icon};
+use crate::components::tree_row::ensure_wcag_contrast;
 use crate::state::LeftIdeView;
 use crate::theme::{ICON_BADGE_PX, ICON_ROW_PX, ThemePalette, hsla_color, rgba_color};
 use crate::ui_utils::file_icon_spec;
@@ -87,6 +88,7 @@ impl EditorView {
         let palette = ThemePalette::from_tokens(self.ctx.theme());
         let theme = palette.tokens;
         let is_dark = palette.is_dark;
+        let crumb_muted_rgb = ensure_wcag_contrast(theme.text_muted, theme.editor_bg, 4.55);
 
         // O(1) Arc lookup from background `SymbolIndex` — ZERO UI-thread `buf.text()`!
         let symbols = self.ctx.doc_store.symbols_for_document(doc_id);
@@ -112,7 +114,7 @@ impl EditorView {
                 crumbs_left = crumbs_left.child(codicon(
                     icon::CHEVRON_RIGHT,
                     ICON_BADGE_PX,
-                    hsla_color(theme.text_muted),
+                    hsla_color(crumb_muted_rgb),
                 ));
             }
             let is_file = i == last_idx;
@@ -126,6 +128,7 @@ impl EditorView {
                 .py(px(1.0))
                 .rounded(px(Radii::XS))
                 .hover(|s| s.bg(palette.list_hover_bg()))
+                .active(|s| s.bg(rgba_color(theme.toolbar_active_bg)))
                 .flex()
                 .items_center()
                 .gap(px(4.0 * zoom))
@@ -133,7 +136,7 @@ impl EditorView {
                 .text_color(if is_file {
                     palette.text_primary()
                 } else {
-                    palette.text_muted()
+                    rgba_color(crumb_muted_rgb)
                 })
                 .on_mouse_down(
                     MouseButton::Left,
@@ -152,13 +155,7 @@ impl EditorView {
             if is_file {
                 seg_el = seg_el
                     .child(codicon(file_svg, ICON_ROW_PX, hsla_color(file_col)))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .child(SharedString::from(seg)),
-                    );
+                    .child(div().min_w_0().truncate().child(SharedString::from(seg)));
             } else {
                 seg_el = seg_el.child(SharedString::from(seg));
             }
@@ -171,7 +168,7 @@ impl EditorView {
                 .child(codicon(
                     icon::CHEVRON_RIGHT,
                     ICON_BADGE_PX,
-                    hsla_color(theme.text_muted),
+                    hsla_color(crumb_muted_rgb),
                 ))
                 .child(
                     div()
@@ -185,6 +182,7 @@ impl EditorView {
                         .py(px(1.0))
                         .rounded(px(Radii::XS))
                         .hover(|s| s.bg(palette.list_hover_bg()))
+                        .active(|s| s.bg(rgba_color(theme.toolbar_active_bg)))
                         .flex()
                         .items_center()
                         .gap(px(4.0 * zoom))
@@ -199,8 +197,7 @@ impl EditorView {
                         .child(
                             div()
                                 .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
+                                .truncate()
                                 .text_color(palette.text_primary())
                                 .child(SharedString::from(sym.name)),
                         ),
@@ -234,9 +231,26 @@ impl EditorView {
             .child(bounds_tracker)
             .child(crumbs_left);
 
-        // Crisp 2px VS Code multi-cursor badge (ZERO 999px pill soup!)
+        // Crisp 2px VS Code multi-cursor badge (ZERO 999px pill soup, opaque border, >= 11px!)
         if !self.extra_selections.is_empty() {
             let cursor_total = 1 + self.extra_selections.len();
+            let (mc_bg, mc_hover, mc_active, mc_border, mc_fg) = if is_dark {
+                (
+                    ColorRgba::from_rgb(0x172B42),
+                    ColorRgba::from_rgb(0x1E3957),
+                    ColorRgba::from_rgb(0x25476B),
+                    ColorRgba::from_rgb(0x2E5B88),
+                    ensure_wcag_contrast(theme.accent, ColorRgba::from_rgb(0x172B42), 5.0),
+                )
+            } else {
+                (
+                    ColorRgba::from_rgb(0xE6F1FC),
+                    ColorRgba::from_rgb(0xD5E9FB),
+                    ColorRgba::from_rgb(0xC2DFF9),
+                    ColorRgba::from_rgb(0x8EBEEB),
+                    ensure_wcag_contrast(theme.accent, ColorRgba::from_rgb(0xE6F1FC), 5.0),
+                )
+            };
             bar = bar.child(
                 div()
                     .id("editor-multicursor-badge")
@@ -244,14 +258,16 @@ impl EditorView {
                     .cursor_pointer()
                     .flex_shrink_0()
                     .whitespace_nowrap()
-                    .px(px(5.0 * zoom))
+                    .px(px(6.0 * zoom))
                     .py(px(1.0))
                     .rounded(px(Radii::XS))
-                    .bg(rgba_color(theme.border_focus.with_alpha(0.18)))
+                    .bg(rgba_color(mc_bg))
                     .border_1()
-                    .border_color(rgba_color(theme.border_focus.with_alpha(0.55)))
-                    .text_size(px(10.5 * zoom))
-                    .text_color(palette.text_strong())
+                    .border_color(rgba_color(mc_border))
+                    .hover(move |s| s.bg(rgba_color(mc_hover)))
+                    .active(move |s| s.bg(rgba_color(mc_active)))
+                    .text_size(px(11.0 * zoom))
+                    .text_color(rgba_color(mc_fg))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _ev, window, cx| {

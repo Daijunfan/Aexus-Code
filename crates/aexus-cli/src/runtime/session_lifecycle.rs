@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
+use std::time::Duration;
 
-use aexus_contract::{CenterViewKind, HostId, SessionId, WorkspaceId};
+use aexus_contract::{CenterViewKind, HostId, SessionId, SessionState, WorkspaceId};
 use aexus_session::SessionListFilter;
 use serde_json::{Value, json};
 
@@ -26,6 +27,7 @@ impl AexusRuntime {
         });
 
         let mut discovered_count = 0usize;
+        let mut touched_remote = false;
         let mut errors = Vec::new();
         match effective_host
             .as_deref()
@@ -37,34 +39,76 @@ impl AexusRuntime {
                     .sessions
                     .discover_local_sessions_cached(effective_cwd.as_deref(), force)
                     .await;
+                if self.discover_on_workspace_open {
+                    let _ = self.sessions.refresh_running_external_sessions().await;
+                }
             }
             Some("all") => {
                 discovered_count += self
                     .sessions
                     .discover_local_sessions_cached(effective_cwd.as_deref(), force)
                     .await;
+                if self.discover_on_workspace_open {
+                    let _ = self.sessions.refresh_running_external_sessions().await;
+                }
                 for h in self.remote.list_hosts() {
+                    self.sessions.register_host_spec(h.clone());
                     match self
                         .sessions
                         .discover_remote_sessions_cached(&h.id, effective_cwd.as_deref(), force)
                         .await
                     {
-                        Ok(n) => discovered_count += n,
+                        Ok(n) => {
+                            discovered_count += n;
+                            touched_remote = true;
+                            if self.discover_on_workspace_open
+                                && let Ok(Ok(live)) = tokio::time::timeout(
+                                    Duration::from_millis(3_500),
+                                    aexus_session::discover_remote_live_sessions(&h),
+                                )
+                                .await
+                            {
+                                let _ = self.sessions.update_remote_live_activity(&h.id, live).await;
+                            }
+                        }
                         Err(err) => errors.push(json!({ "host": h.id, "error": err })),
                     }
                 }
             }
             Some(alias) => {
                 let spec = self.resolve_host_id_or_alias(&HostId::new(alias))?;
+                self.sessions.register_host_spec(spec.clone());
                 match self
                     .sessions
                     .discover_remote_sessions_cached(&spec.id, effective_cwd.as_deref(), force)
                     .await
                 {
-                    Ok(n) => discovered_count += n,
+                    Ok(n) => {
+                        discovered_count += n;
+                        touched_remote = true;
+                        if self.discover_on_workspace_open
+                            && let Ok(Ok(live)) = tokio::time::timeout(
+                                Duration::from_millis(3_500),
+                                aexus_session::discover_remote_live_sessions(&spec),
+                            )
+                            .await
+                        {
+                            let _ = self
+                                .sessions
+                                .update_remote_live_activity(&spec.id, live)
+                                .await;
+                        }
+                    }
                     Err(err) => return Err(err),
                 }
             }
+        }
+
+        if touched_remote {
+            let remote_cache = self.sessions.snapshot_remote_discovered_cache().await;
+            let _ = self
+                .store
+                .set_pref("aexus.remote_discovered_sessions.v1", &remote_cache);
         }
 
         let all = self
@@ -75,13 +119,18 @@ impl AexusRuntime {
             })
             .await;
         let mut by_engine: BTreeMap<&'static str, usize> = BTreeMap::new();
+        let mut running_count = 0usize;
         for s in &all {
             *by_engine.entry(s.engine.as_str()).or_insert(0) += 1;
+            if s.state == SessionState::Running || self.sessions.external_session_running(s) {
+                running_count += 1;
+            }
         }
         self.emit(RuntimeUiEvent::SessionChanged);
         Ok(json!({
             "discovered_count": discovered_count,
             "total_sessions": all.len(),
+            "running_sessions": running_count,
             "by_engine": by_engine,
             "errors": errors,
         }))
@@ -125,7 +174,7 @@ impl AexusRuntime {
         });
         self.untrack_open_center_session(&session_id);
         {
-            let mut layout = self.layout.write().unwrap();
+            let mut layout = self.layout.write().unwrap_or_else(|e| e.into_inner());
             if matches!(
                 &layout.active_memory().active_center_view,
                 CenterViewKind::Session { session_id: sid } if sid == &session_id
@@ -135,13 +184,15 @@ impl AexusRuntime {
                 self.persist_layout(&layout);
             }
         }
+        let mut killed_pty = false;
         if stop {
             let pty = {
-                let mut reg = self.terminals.write().unwrap();
+                let mut reg = self.terminals.write().unwrap_or_else(|e| e.into_inner());
                 reg.terminal_for_session(&session_id)
                     .and_then(|tid| reg.take_for_termination(&tid).ok())
             };
             if let Some(pty) = pty {
+                killed_pty = true;
                 let _ = tokio::task::spawn_blocking(move || pty.terminate()).await;
             }
             let _ = self.sessions.kill(&session_id).await;
@@ -151,6 +202,7 @@ impl AexusRuntime {
             .hide_session(&session_id, resolved_ws)
             .await
             .map_err(|e| e.to_string())?;
+        let summary = self.enrich_session_summary(summary);
         let _ = self.store.set_session_hidden(
             &summary.id,
             summary.engine,
@@ -161,6 +213,9 @@ impl AexusRuntime {
         );
         let _ = self.store.upsert_session(&summary);
         self.emit(RuntimeUiEvent::DetachCenterSession(session_id));
+        if killed_pty {
+            self.emit(RuntimeUiEvent::TerminalChanged);
+        }
         self.emit(RuntimeUiEvent::SessionChanged);
         to_json(&summary)
     }
@@ -184,6 +239,7 @@ impl AexusRuntime {
                     .restore_session(&sid)
                     .await
                     .map_err(|e| e.to_string())?;
+                let summary = self.enrich_session_summary(summary);
                 let _ = self.store.set_session_hidden(
                     &summary.id,
                     summary.engine,
@@ -197,7 +253,13 @@ impl AexusRuntime {
                 to_json(&summary)
             }
             _ => {
-                let restored = self.sessions.restore_all_hidden(resolved_ws.as_ref()).await;
+                let restored: Vec<_> = self
+                    .sessions
+                    .restore_all_hidden(resolved_ws.as_ref())
+                    .await
+                    .into_iter()
+                    .map(|s| self.enrich_session_summary(s))
+                    .collect();
                 let _ = self
                     .store
                     .restore_all_hidden_sessions(resolved_ws.as_ref());
@@ -229,6 +291,7 @@ impl AexusRuntime {
             .assign_workspace(&session_id, Some(resolved_ws.clone()))
             .await
             .map_err(|e| e.to_string())?;
+        let summary = self.enrich_session_summary(summary);
         let _ = self.store.assign_session_workspace(
             &summary.id,
             summary.engine,
@@ -252,6 +315,7 @@ impl AexusRuntime {
             .pin(&session_id, pinned)
             .await
             .map_err(|e| e.to_string())?;
+        let summary = self.enrich_session_summary(summary);
         let _ = self.store.set_session_pinned(
             &summary.id,
             summary.engine,
@@ -273,7 +337,7 @@ impl AexusRuntime {
         let summary_snapshot = self.sessions.get(&session_id).await;
 
         let pty = {
-            let mut reg = self.terminals.write().unwrap();
+            let mut reg = self.terminals.write().unwrap_or_else(|e| e.into_inner());
             reg.terminal_for_session(&session_id)
                 .and_then(|tid| reg.take_for_termination(&tid).ok())
         };
@@ -282,7 +346,7 @@ impl AexusRuntime {
         }
         self.untrack_open_center_session(&session_id);
         {
-            let mut layout = self.layout.write().unwrap();
+            let mut layout = self.layout.write().unwrap_or_else(|e| e.into_inner());
             if matches!(
                 &layout.active_memory().active_center_view,
                 CenterViewKind::Session { session_id: sid } if sid == &session_id

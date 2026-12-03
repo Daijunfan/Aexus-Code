@@ -11,7 +11,7 @@ mod lifecycle;
 mod webview;
 pub(crate) use webview::CODEX_MIN_VIEWPORT_HEIGHT;
 
-pub(crate) const AGENT_CONTEXT_STRIP_HEIGHT: f32 = 26.0;
+pub(crate) const AGENT_CONTEXT_STRIP_HEIGHT: f32 = 28.0;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -20,8 +20,9 @@ use std::time::Duration;
 
 use aexus_contract::{
     ActiveSessionActivity, CenterViewKind, EngineKind, HostId, ResourceId, SessionId, TerminalId,
-    WorkspaceId,
+    TerminalSummary, WorkspaceId,
 };
+use chrono::Utc;
 use aexus_terminal::vt_actor::TerminalSearchMatch;
 use gpui::prelude::*;
 use gpui::{
@@ -38,7 +39,34 @@ use crate::state::{
     FocusTarget, OverlaySlot, UiBoundsRegistry, UiRefreshEvent, WebviewTabStatus,
     WebviewViewportPayload, WorkbenchContext,
 };
-use crate::theme::{ThemePalette, sp, ui_font};
+use aexus_design::ColorRgba;
+use crate::theme::{ThemePalette, rgba_color, sp, ui_font};
+
+/// Returns opaque high-contrast `(bg, border, hover_bg)` for VS Code Modern secondary buttons,
+/// guarding against transparent `button.secondaryBackground = #00000000` in Dark Modern.
+pub(super) fn secondary_button_colors(
+    palette: &ThemePalette,
+) -> (gpui::Rgba, gpui::Rgba, gpui::Rgba) {
+    let t = &palette.tokens;
+    let bg = if t.button_sec_bg.a() >= 200 {
+        rgba_color(t.button_sec_bg)
+    } else if palette.is_dark {
+        rgba_color(ColorRgba::from_rgb(0x313131))
+    } else {
+        rgba_color(ColorRgba::from_rgb(0xFFFFFF))
+    };
+    let border = if palette.is_dark {
+        rgba_color(ColorRgba::from_rgb(0x454545))
+    } else {
+        rgba_color(ColorRgba::from_rgb(0xCECECE))
+    };
+    let hover = if palette.is_dark {
+        rgba_color(ColorRgba::from_rgb(0x3C3C3C))
+    } else {
+        rgba_color(ColorRgba::from_rgb(0xEAEAEA))
+    };
+    (bg, border, hover)
+}
 
 /// Resolved display & runtime metadata for the active native Agent PTY tab.
 #[derive(Clone, Debug)]
@@ -53,6 +81,7 @@ pub(super) struct ActiveAgentMeta {
     pub project_name: String,
     pub source_path: Option<String>,
     pub terminal_id: Option<TerminalId>,
+    pub pid: Option<u32>,
     pub running: bool,
     pub exit_code: Option<i32>,
     pub activity: ActiveSessionActivity,
@@ -81,7 +110,8 @@ pub struct AgentPtyTabHost {
     canvas_subs: HashMap<SessionId, Subscription>,
     host_vt_notify: Arc<Notify>,
     last_focus_seq: u64,
-    last_known_running: HashMap<SessionId, bool>,
+    last_known_activity: HashMap<SessionId, ActiveSessionActivity>,
+    settle_timer_seq: u64,
     pub(super) last_spawn_error: Option<(SessionId, String)>,
 
     // Inline session title rename state (`28px` context strip)
@@ -159,13 +189,13 @@ impl AgentPtyTabHost {
             },
         );
 
-        // Coalesced 250ms host listener for status strip & exit-banner transitions (0% idle CPU).
+        // Coalesced 250ms host listener for status strip, streaming & exit-banner transitions (0% idle CPU).
         spawn_notify_listener(
             Arc::clone(&host_vt_notify),
             Some(Duration::from_millis(250)),
             cx,
             |view, cx| {
-                view.poll_running_transitions();
+                view.poll_running_transitions(cx);
                 cx.notify();
             },
         );
@@ -173,7 +203,7 @@ impl AgentPtyTabHost {
         Self {
             ctx, focus_handle,
             canvases: HashMap::new(), canvas_notifiers: HashMap::new(), canvas_subs: HashMap::new(),
-            host_vt_notify, last_focus_seq, last_known_running: HashMap::new(),
+            host_vt_notify, last_focus_seq, last_known_activity: HashMap::new(), settle_timer_seq: 0,
             last_spawn_error: None, renaming_session: None, rename_input: None, rename_sub: None,
             pending_focus_rename: false, rename_focus_acquired: false,
             find_open: false, find_session_id: None, find_input: None, find_sub: None,
@@ -329,7 +359,7 @@ impl AgentPtyTabHost {
         self.canvases.remove(session_id);
         self.canvas_notifiers.remove(session_id);
         self.canvas_subs.remove(session_id);
-        self.last_known_running.remove(session_id);
+        self.last_known_activity.remove(session_id);
     }
 
     fn discard_missing_terminal_canvas(&mut self, session_id: &SessionId, cx: &mut Context<Self>) {
@@ -447,23 +477,90 @@ impl AgentPtyTabHost {
         }
     }
 
-    fn poll_running_transitions(&mut self) {
-        let mut exited_ids = Vec::new();
+    fn classify_canvas_activity(term: &TerminalSummary, now_ms: i64, is_focused: bool) -> ActiveSessionActivity {
+        const STREAMING_WINDOW_MS: i64 = 2_500;
+        if !term.running {
+            return ActiveSessionActivity::Exited;
+        }
+        if term
+            .last_bell_at_ms
+            .is_some_and(|bell_ms| bell_ms > term.last_input_at_ms)
+            && !is_focused
+        {
+            return ActiveSessionActivity::NeedsAttention;
+        }
+        if term.last_output_at_ms == 0
+            && now_ms.saturating_sub(term.started_at_ms) < STREAMING_WINDOW_MS
+        {
+            return ActiveSessionActivity::Starting;
+        }
+        if term.last_output_at_ms > 0
+            && now_ms.saturating_sub(term.last_output_at_ms) < STREAMING_WINDOW_MS
+        {
+            return ActiveSessionActivity::Streaming;
+        }
+        ActiveSessionActivity::WaitingInput
+    }
+
+    fn poll_running_transitions(&mut self, cx: &mut Context<Self>) {
+        let now_ms = Utc::now().timestamp_millis();
+        let active_sid = self.active_session_id();
+        let is_agent_focused = self.ctx.focused_target() == FocusTarget::AgentPtyTab;
+        let mut changed_ids = Vec::new();
+        let mut any_streaming = false;
+        let cached_sessions = self.ctx.cached_sessions();
         if let Ok(reg) = self.ctx.terminal_registry.read() {
             for sid in self.canvases.keys() {
                 if let Some(tid) = reg.terminal_for_session(sid)
                     && let Some(summary) = reg.get(&tid)
                 {
-                    let prev = self.last_known_running.insert(sid.clone(), summary.running);
-                    if prev == Some(true) && !summary.running {
-                        exited_ids.push(sid.clone());
+                    let focused = is_agent_focused && active_sid.as_ref() == Some(sid);
+                    let mut next = Self::classify_canvas_activity(&summary, now_ms, focused);
+                    if summary.running
+                        && next == ActiveSessionActivity::WaitingInput
+                        && cached_sessions
+                            .iter()
+                            .find(|s| &s.id == sid)
+                            .is_some_and(|s| self.ctx.session_manager.external_session_running(s))
+                    {
+                        next = ActiveSessionActivity::Streaming;
+                    }
+                    if matches!(
+                        next,
+                        ActiveSessionActivity::Starting | ActiveSessionActivity::Streaming
+                    ) {
+                        any_streaming = true;
+                    }
+                    let prev = self.last_known_activity.insert(sid.clone(), next);
+                    if prev.is_some_and(|p| p != next)
+                        || (prev.is_none() && next != ActiveSessionActivity::WaitingInput)
+                    {
+                        changed_ids.push(sid.clone());
                     }
                 }
             }
         }
-        for sid in exited_ids {
-            self.ctx.notify_ui(UiRefreshEvent::AgentPtyChanged(sid));
+        for sid in &changed_ids {
+            self.ctx.notify_ui(UiRefreshEvent::AgentPtyChanged(sid.clone()));
+        }
+        if !changed_ids.is_empty() {
             self.ctx.notify_ui(UiRefreshEvent::ActiveSessionsChanged);
+        }
+        if any_streaming {
+            self.settle_timer_seq = self.settle_timer_seq.wrapping_add(1);
+            let seq = self.settle_timer_seq;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(2_600))
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    if view.settle_timer_seq == seq {
+                        view.poll_running_transitions(cx);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
         }
     }
 
@@ -567,7 +664,8 @@ impl AgentPtyTabHost {
                     self.reconcile_webview_transients(cx);
                 } else {
                     self.ensure_canvas_binding(session_id, new_tid, window, cx);
-                    self.last_known_running.insert(session_id.clone(), true);
+                    self.last_known_activity
+                        .insert(session_id.clone(), ActiveSessionActivity::Starting);
                 }
                 self.focus_active_pty(window, cx);
             }
@@ -676,10 +774,13 @@ impl AgentPtyTabHost {
         self.ctx.occlusion.set_slot(OverlaySlot::AgentHeaderMenu, self.active_menu.is_some());
     }
 
-    fn clear_active_menu(&mut self) {
-        self.active_menu = None;
+    pub(super) fn clear_active_menu(&mut self) {
+        let had_menu = self.active_menu.take().is_some();
         self.menu_nav.mark_closed();
         self.ctx.occlusion.set_slot(OverlaySlot::AgentHeaderMenu, false);
+        if had_menu {
+            self.clear_cached_webview_viewport();
+        }
     }
 
     fn reconcile_webview_transients(&mut self, cx: &mut Context<Self>) {
@@ -820,6 +921,7 @@ impl Render for AgentPtyTabHost {
             project_name: "Workspace".to_owned(),
             source_path: None,
             terminal_id: self.lookup_terminal_id(&sid),
+            pid: None,
             running: false,
             exit_code: None,
             activity: ActiveSessionActivity::Exited,
@@ -850,7 +952,7 @@ impl Render for AgentPtyTabHost {
             } else {
                 canvas_area = canvas_area.child(
                     div().size_full().flex().items_center().justify_center()
-                        .text_size(sp(12.5)).text_color(palette.text_muted())
+                        .text_size(sp(12.0)).text_color(palette.text_secondary())
                         .child(if pending_discovery {
                             "Loading session…"
                         } else {
@@ -864,6 +966,15 @@ impl Render for AgentPtyTabHost {
             canvas_area.into_any_element()
         };
 
+        let show_readonly_banner = use_webview && self.ctx.is_codex_read_only_tab(&sid);
+        if !show_readonly_banner {
+            self.ctx
+                .bounds_registry
+                .remove_bounds("agent-readonly-external-banner");
+            self.ctx
+                .bounds_registry
+                .remove_bounds("agent-readonly-resume-btn");
+        }
         let mut root = div()
             .id(SharedString::from(format!("agent-pty-tab-root-{}", sid.as_str())))
             .debug_selector(|| "agent-pty-tab-root".to_owned())
@@ -871,6 +982,9 @@ impl Render for AgentPtyTabHost {
             .bg(palette.editor_bg()).font(ui_font()).track_focus(&self.focus_handle)
             .child(bounds_probe(self.ctx.bounds_registry.clone(), "agent-pty-tab-root"))
             .child(self.render_context_strip(&meta, &palette, window, cx))
+            .when(show_readonly_banner, |el| {
+                el.child(self.render_readonly_external_banner(&meta, &palette, cx))
+            })
             .child(body);
 
         if !use_webview && !meta.running && meta.terminal_id.is_some() {

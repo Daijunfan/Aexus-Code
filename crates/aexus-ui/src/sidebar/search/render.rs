@@ -1,8 +1,9 @@
 //! IDE Search & Replace renderer:
 //! - Single crisp `35px` `SEARCH` header
 //! - `NativeTextInput` for Query / Replace / Include / Exclude
-//! - `2px`/`4px` Case (`Aa`) / Whole Word (`Ab`) / Regex (`.*`) toggles
-//! - Virtualized `uniform_list` results with `StyledText` match highlights & clickable file:line jump.
+//! - Official VS Code `inputOption.active*` Case (`Aa`) / Whole Word (`Ab`) / Regex (`.*`) toggles
+//! - Virtualized `uniform_list` results with official VS Code match count badges (`#616161` / `#C4C4C4`)
+//!   and 100% WCAG high-contrast selected rows (`#04395E` Dark / `#0060C0` Light, `#75BEFF` highlight).
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -19,7 +20,8 @@ use super::FlatSearchItem;
 use crate::assets::{chrome_tooltip_live, codicon, icon};
 use crate::components::scrollbar::render_scrollbar_for_uniform_list;
 use crate::sidebar::SidebarView;
-use crate::sidebar::helpers::live_icon_button;
+use crate::sidebar::helpers::{SidebarSelectedColors, live_icon_button, render_vscode_badge};
+use crate::state::FocusTarget;
 use crate::theme::{
     ICON_BADGE_PX, ICON_ROW_PX, ICON_TOOLBAR_PX, hsla_color, mono_font, rgba_color, sp, ui_font,
     zoom_from_window,
@@ -33,6 +35,7 @@ impl SidebarView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.ctx.theme();
+        let is_dark = t.appearance.is_dark();
         let suppress_tips = self.suppress_tooltips();
         let zoom = zoom_from_window(window);
         let has_query = !self.search.query_input.read(cx).text().trim().is_empty();
@@ -66,7 +69,7 @@ impl SidebarView {
                         icon::REFRESH,
                         ICON_TOOLBAR_PX,
                         22.0,
-                        t.text_muted,
+                        t.text_primary,
                         "Refresh Search",
                         None,
                         &t,
@@ -79,7 +82,7 @@ impl SidebarView {
                         icon::CLEAR_ALL,
                         ICON_TOOLBAR_PX,
                         22.0,
-                        t.text_muted,
+                        t.text_primary,
                         "Clear Search Results",
                         None,
                         &t,
@@ -98,7 +101,7 @@ impl SidebarView {
                         icon::COLLAPSE_ALL,
                         ICON_TOOLBAR_PX,
                         22.0,
-                        t.text_muted,
+                        t.text_primary,
                         "Collapse / Expand All Results",
                         None,
                         &t,
@@ -121,12 +124,28 @@ impl SidebarView {
         type SearchToggleFn = Box<dyn Fn(&mut SidebarView, &mut Context<SidebarView>)>;
         let ctx_for_toggles = Arc::clone(&self.ctx);
         let toggle_btn = |id: &'static str, ic: &'static str, active: bool, tip: &'static str, on_click: SearchToggleFn| {
-            let active_bg = rgba_color(t.border_focus.with_alpha(0.24));
-            let active_border = rgba_color(t.border_focus);
+            // Official VS Code `inputOption.activeBackground` / `activeBorder` / `activeForeground`.
+            let (active_bg, active_hover_bg, active_border, active_fg) = if is_dark {
+                (
+                    rgba_color(ColorRgba::from_rgba(0x24, 0x89, 0xDB, 130)),
+                    rgba_color(ColorRgba::from_rgba(0x24, 0x89, 0xDB, 168)),
+                    rgba_color(ColorRgba::from_rgb(0x2488DB)),
+                    ColorRgba::from_rgb(0xFFFFFF),
+                )
+            } else {
+                (
+                    rgba_color(ColorRgba::from_rgb(0xBED6ED)),
+                    rgba_color(ColorRgba::from_rgb(0xADC9E6)),
+                    rgba_color(ColorRgba::from_rgb(0x005FB8)),
+                    ColorRgba::from_rgb(0x000000),
+                )
+            };
             let hover_bg = rgba_color(t.toolbar_hover_bg);
+            let pressed_bg = rgba_color(t.toolbar_active_bg);
             let ctx_tip = Arc::clone(&ctx_for_toggles);
             div()
                 .id(id)
+                .debug_selector(move || id.to_owned())
                 .size(sp(20.0))
                 .rounded(px(3.0))
                 .flex_shrink_0()
@@ -134,8 +153,16 @@ impl SidebarView {
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                .when(active, |el| el.bg(active_bg).border_1().border_color(active_border))
-                .when(!active, |el| el.hover(move |s| s.bg(hover_bg)))
+                .when(active, |el| {
+                    el.bg(active_bg)
+                        .border_1()
+                        .border_color(active_border)
+                        .hover(move |s| s.bg(active_hover_bg))
+                })
+                .when(!active, |el| {
+                    el.hover(move |s| s.bg(hover_bg))
+                        .active(move |s| s.bg(pressed_bg))
+                })
                 .when(!suppress_tips, move |el| {
                     el.tooltip(chrome_tooltip_live(tip, None, ctx_tip))
                 })
@@ -146,7 +173,7 @@ impl SidebarView {
                 .child(codicon(
                     ic,
                     ICON_ROW_PX,
-                    hsla_color(if active { t.text_strong } else { t.text_muted }),
+                    hsla_color(if active { active_fg } else { t.text_muted }),
                 ))
         };
 
@@ -203,7 +230,7 @@ impl SidebarView {
                         replace_chevron,
                         ICON_ROW_PX,
                         20.0,
-                        t.text_muted,
+                        t.text_primary,
                         "Toggle Replace",
                         None,
                         &t,
@@ -245,7 +272,7 @@ impl SidebarView {
                         ).into_any_element()
                     } else {
                         div().id("search-replace-all-btn").size(sp(22.0)).flex_shrink_0()
-                            .flex().items_center().justify_center().opacity(0.45)
+                            .flex().items_center().justify_center().opacity(0.45).cursor_default()
                             .child(codicon(icon::REPLACE_ALL, ICON_ROW_PX, hsla_color(t.text_muted)))
                             .into_any_element()
                     }),
@@ -282,13 +309,15 @@ impl SidebarView {
                                 div()
                                     .id("search-replace-confirm-btn")
                                     .px(sp(8.0))
-                                    .h(sp(20.0))
+                                    .h(sp(22.0))
                                     .rounded(px(4.0))
                                     .bg(rgba_color(t.button_bg))
+                                    .hover(|s| s.bg(rgba_color(t.button_hover_bg)))
                                     .cursor_pointer()
                                     .flex()
                                     .items_center()
                                     .text_size(sp(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(0xFFFFFF))
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                     .on_click(cx.listener(|this, _, _, cx| this.request_or_execute_replace_all(cx)))
@@ -297,10 +326,21 @@ impl SidebarView {
                             .child(
                                 div()
                                     .id("search-replace-cancel-btn")
-                                    .px(sp(6.0))
-                                    .h(sp(20.0))
+                                    .px(sp(8.0))
+                                    .h(sp(22.0))
                                     .rounded(px(4.0))
-                                    .bg(rgba_color(t.button_sec_bg))
+                                    .bg(rgba_color(if t.button_sec_bg.a() == 0 {
+                                        ColorRgba::from_rgb(0x313131)
+                                    } else {
+                                        t.button_sec_bg
+                                    }))
+                                    .hover(move |s| {
+                                        s.bg(rgba_color(if is_dark {
+                                            ColorRgba::from_rgb(0x3C3C3C)
+                                        } else {
+                                            ColorRgba::from_rgb(0xCCCCCC)
+                                        }))
+                                    })
                                     .cursor_pointer()
                                     .flex()
                                     .items_center()
@@ -347,7 +387,7 @@ impl SidebarView {
                     icon::ELLIPSIS,
                     ICON_ROW_PX,
                     20.0,
-                    t.text_muted,
+                    t.text_primary,
                     "Toggle Search Details (Include / Exclude)",
                     None,
                     &t,
@@ -437,16 +477,19 @@ impl SidebarView {
     fn render_search_range(
         &mut self,
         range: Range<usize>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let t = self.ctx.theme();
         let is_dark = t.appearance.is_dark();
+        let focused = self.focus_handle.is_focused(window)
+            || (!window.is_window_active()
+                && self.ctx.focused_target() == FocusTarget::LeftSidebar);
         let hover_bg = rgba_color(t.list_hover_bg);
         let hl_bg = if is_dark {
-            ColorRgba::from_rgb_alpha(0xEA5C00, 0.38)
+            ColorRgba::from_rgba(0xEA, 0x5C, 0x00, 96)
         } else {
-            ColorRgba::from_rgb_alpha(0xEA5C00, 0.24)
+            ColorRgba::from_rgba(0xEA, 0x5C, 0x00, 64)
         };
         let show_replace = self.search.show_replace && !self.search.is_searching && !self.search.is_replacing;
         let suppress_tips = self.suppress_tooltips();
@@ -491,7 +534,7 @@ impl SidebarView {
                                     .flex()
                                     .items_center()
                                     .gap(sp(5.0))
-                                    .child(codicon(chevron, ICON_ROW_PX, hsla_color(t.text_muted)))
+                                    .child(codicon(chevron, ICON_ROW_PX, hsla_color(t.text_primary)))
                                     .child(codicon(ic_path, ICON_ROW_PX, hsla_color(ic_col)))
                                     .child(
                                         div()
@@ -500,7 +543,7 @@ impl SidebarView {
                                             .max_w(sp(160.0))
                                             .overflow_hidden()
                                             .whitespace_nowrap()
-                                            .text_size(sp(12.5))
+                                            .text_size(sp(13.0))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(rgba_color(t.text_strong))
                                             .child(display_name),
@@ -518,16 +561,11 @@ impl SidebarView {
                                         )
                                     }),
                             )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .px(sp(4.0))
-                                    .rounded(px(2.0))
-                                    .bg(rgba_color(t.surface_2))
-                                    .text_size(sp(10.5))
-                                    .text_color(rgba_color(t.text_muted))
-                                    .child(match_count.to_string()),
-                            )
+                            .child(render_vscode_badge(
+                                match_count.to_string(),
+                                is_dark,
+                                false,
+                            ))
                             .into_any_element(),
                     );
                 }
@@ -537,6 +575,27 @@ impl SidebarView {
                     let rk_h = row_key.clone();
                     let p_rep = path;
                     let is_selected = self.search.selected_match == Some(idx);
+                    let sel_colors = SidebarSelectedColors::resolve(is_selected, focused, is_dark);
+
+                    let (hl_style_bg, hl_style_fg, hl_weight) = if let Some(sel) = sel_colors
+                        && sel.on_deep_selection
+                    {
+                        if is_dark {
+                            (
+                                ColorRgba::from_rgba(0x75, 0xBE, 0xFF, 52),
+                                sel.highlight_fg, // `#75BEFF` on `#04395E`
+                                Some(FontWeight::SEMIBOLD),
+                            )
+                        } else {
+                            (
+                                ColorRgba::from_rgba(255, 255, 255, 68),
+                                sel.highlight_fg, // `#FFFFFF` on `#0060C0`
+                                Some(FontWeight::BOLD),
+                            )
+                        }
+                    } else {
+                        (hl_bg, t.text_strong, Some(FontWeight::MEDIUM))
+                    };
 
                     let highlights: Vec<(Range<usize>, HighlightStyle)> = highlight_ranges
                         .into_iter()
@@ -544,14 +603,26 @@ impl SidebarView {
                             (
                                 r,
                                 HighlightStyle {
-                                    background_color: Some(hsla_color(hl_bg)),
-                                    color: Some(hsla_color(t.text_strong)),
+                                    background_color: Some(hsla_color(hl_style_bg)),
+                                    color: Some(hsla_color(hl_style_fg)),
+                                    font_weight: hl_weight,
                                     ..Default::default()
                                 },
                             )
                         })
                         .collect();
                     let styled = StyledText::new(SharedString::from(trimmed_text)).with_highlights(highlights);
+
+                    let line_num_col = sel_colors.map_or(t.text_muted, |c| c.secondary_fg);
+                    let line_text_col = sel_colors.map_or(t.text_primary, |c| c.primary_fg);
+                    let rep_btn_col = sel_colors.map_or(t.text_primary, |c| c.icon_fg);
+                    let sel_bg = is_selected.then(|| {
+                        rgba_color(if focused {
+                            t.list_active_selection_bg
+                        } else {
+                            t.list_inactive_selection_bg
+                        })
+                    });
 
                     let mut row = div()
                         .id(SharedString::from(format!("srch-match-{idx}")))
@@ -564,8 +635,9 @@ impl SidebarView {
                         .justify_between()
                         .gap(sp(6.0))
                         .cursor_pointer()
-                        .when(is_selected, |el| el.bg(rgba_color(t.list_active_selection_bg)))
-                        .hover(move |s| s.bg(hover_bg))
+                        .when_some(sel_bg, |el, bg| el.bg(bg))
+                        .when(is_selected && focused && !is_dark, |el| el.border_1().border_color(rgba_color(t.border_focus)))
+                        .when(!is_selected, |el| el.hover(move |s| s.bg(hover_bg)))
                         .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                             let next = hovered.then(|| rk_h.clone());
                             if this.search.hovered_key != next {
@@ -575,8 +647,10 @@ impl SidebarView {
                         }))
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
+                            cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
+                                window.focus(&this.focus_handle);
+                                this.ctx.set_focused_target(FocusTarget::LeftSidebar);
                                 this.open_search_match(idx, cx);
                             }),
                         )
@@ -590,10 +664,10 @@ impl SidebarView {
                                 .child(
                                     div()
                                         .flex_shrink_0()
-                                        .w(sp(30.0))
-                                        .text_size(sp(10.5))
+                                        .w(sp(32.0))
+                                        .text_size(sp(11.0))
                                         .font(mono_font())
-                                        .text_color(rgba_color(t.text_muted))
+                                        .text_color(rgba_color(line_num_col))
                                         .child(line.to_string()),
                                 )
                                 .child(
@@ -603,8 +677,8 @@ impl SidebarView {
                                         .overflow_hidden()
                                         .whitespace_nowrap()
                                         .font(mono_font())
-                                        .text_size(sp(11.5))
-                                        .text_color(rgba_color(t.text_primary))
+                                        .text_size(sp(12.0))
+                                        .text_color(rgba_color(line_text_col))
                                         .child(styled),
                                 ),
                         );
@@ -615,7 +689,7 @@ impl SidebarView {
                             icon::REPLACE,
                             ICON_BADGE_PX,
                             18.0,
-                            t.text_primary,
+                            rep_btn_col,
                             "Replace Occurrence",
                             None,
                             &t,

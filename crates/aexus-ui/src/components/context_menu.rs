@@ -1,17 +1,18 @@
 //! Unified declarative VS Code Modern context menu primitive for all `aexus-ui` views.
 //!
-//! Styling follows VS Code Dark Modern & Light Modern (`theme.menu_bg`, `1px theme.menu_border`,
-//! `6px` radius, `4px` padding, `24px` rows with `4px` hover radius, `theme.border_focus` active
-//! highlight with `#FFFFFF` text, `theme.status_error` danger items, and `1px` dividers).
-//! Supports auto-sized viewport clamping ([`ClampedMenuBox`]), keyboard `↑`/`↓`/`Home`/`End`/
-//! `Enter`/`Space`/`Esc`, global `Cmd`/`Ctrl` dismiss, outside-click dismiss, and automatic
-//! [`OverlayOcclusionTracker`] notifications so native `WKWebView`s hide before menu paint.
+//! Styling strictly matches official VS Code Dark Modern & Light Modern (`dark_modern.json` /
+//! `light_modern.json`):
+//! - `menu.background`: Dark `#1F1F1F`, Light `#FFFFFF`.
+//! - `menu.border`: Dark `#454545`, Light `#CECECE`.
+//! - `menu.selectionBackground`: Dark `#0078D4`, Light `#005FB8` paired with `#FFFFFF` label & icon
+//!   and `rgba(255, 255, 255, 0.88)` (`0xFFFF_FFE0`) shortcut text (zero dim gray text on blue!).
+//! - Retina physical pixel grid alignment in [`ClampedMenuBox`].
 
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
-use aexus_design::ThemeTokens;
+use aexus_design::{ColorRgba, ThemeTokens};
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, AvailableSpace, Bounds, BoxShadow, Element, ElementId, EntityId, FocusHandle,
@@ -20,6 +21,7 @@ use gpui::{
     Subscription, Window, div, hsla, point, px, relative, rgb, rgba, size,
 };
 
+use super::tree_row::{ensure_wcag_contrast, snap_pixels};
 use crate::assets::{codicon, color_svg_icon, icon};
 use crate::state::{OverlayOcclusionGlobal, OverlayOcclusionTracker};
 use crate::theme::{ICON_ROW_PX, hsla_color, rgba_color, sp, sp_px, ui_font, zoom_from_window};
@@ -199,7 +201,8 @@ fn synthetic_mouse_down() -> MouseDownEvent {
     }
 }
 
-/// Auto-sizes and viewport-clamps any menu/popover surface at `(x, y)` relative to its backdrop.
+/// Auto-sizes and viewport-clamps any menu/popover surface at `(x, y)` relative to its backdrop,
+/// snapping its final origin to the Retina physical pixel grid.
 pub struct ClampedMenuBox {
     pub x: f32,
     pub y: f32,
@@ -236,6 +239,7 @@ impl Element for ClampedMenuBox {
         &mut self, _id: Option<&GlobalElementId>, _insp: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>, _req: &mut (), window: &mut Window, cx: &mut App,
     ) {
+        let scale = window.scale_factor().max(1.0);
         let sz = self.child.layout_as_root(size(AvailableSpace::MaxContent, AvailableSpace::MaxContent), window, cx);
         let pad = 6.0_f32;
         let (mw, mh) = (f32::from(sz.width), f32::from(sz.height));
@@ -251,10 +255,9 @@ impl Element for ClampedMenuBox {
             let min_y = pad - oy;
             (min_x, min_y, (vw - ox - mw - pad).max(min_x), (vh - oy - mh - pad).max(min_y))
         };
-        self.child.prepaint_at(
-            point(bounds.origin.x + px(self.x.clamp(min_x, max_x)), bounds.origin.y + px(self.y.clamp(min_y, max_y))),
-            window, cx,
-        );
+        let target_x = snap_pixels(bounds.origin.x + px(self.x.clamp(min_x, max_x)), scale);
+        let target_y = snap_pixels(bounds.origin.y + px(self.y.clamp(min_y, max_y)), scale);
+        self.child.prepaint_at(point(target_x, target_y), window, cx);
     }
     fn paint(
         &mut self, _id: Option<&GlobalElementId>, _insp: Option<&InspectorElementId>,
@@ -420,7 +423,7 @@ pub fn menu_separator() -> ContextMenuItem {
 }
 
 /// Renders a full-pane dismissible backdrop with an auto-sized, viewport-clamped,
-/// keyboard-navigable VS Code Modern context menu.
+/// keyboard-navigable official VS Code Modern context menu.
 pub fn render_context_menu(
     spec: ContextMenuSpec,
     theme: &ThemeTokens,
@@ -442,23 +445,54 @@ pub fn render_context_menu(
         window,
     );
 
-    let menu_bg = rgba_color(theme.menu_bg);
-    let menu_border = rgba_color(theme.menu_border);
-    let hover_bg = rgba_color(theme.border_focus);
-    let danger_hover_bg =
-        rgba_color(theme.status_error.with_alpha(if is_dark { 0.22 } else { 0.14 }));
-    let danger_fg = rgba_color(theme.status_error);
-    let label_fg = rgba_color(theme.text_primary);
-    let shortcut_fg = rgba_color(theme.text_muted);
-    let disabled_fg = rgba_color(theme.text_muted.with_alpha(0.5));
+    // Exact official VS Code Dark Modern / Light Modern menu tokens:
+    // - menu.background: #1F1F1F (Dark) / #FFFFFF (Light)
+    // - menu.border: #454545 (Dark) / #CECECE (Light)
+    // - menu.selectionBackground: #0078D4 (Dark) / #005FB8 (Light)
+    // - menu.selectionForeground: #FFFFFF (both Dark & Light)
+    let menu_bg_rgba = if is_dark {
+        ColorRgba::from_rgb(0x1F1F1F)
+    } else {
+        ColorRgba::from_rgb(0xFFFFFF)
+    };
+    let menu_border_rgba = if is_dark {
+        ColorRgba::from_rgb(0x454545)
+    } else {
+        ColorRgba::from_rgb(0xCECECE)
+    };
+    let sep_rgba = if is_dark {
+        ColorRgba::from_rgb(0x454545)
+    } else {
+        ColorRgba::from_rgb(0xE5E5E5)
+    };
+    let sel_bg = if is_dark {
+        rgba(0x0078_D4FF)
+    } else {
+        rgba(0x005F_B8FF)
+    };
+    let sel_press_bg = if is_dark {
+        rgba(0x026E_C1FF)
+    } else {
+        rgba(0x0258_A8FF)
+    };
+    // Shortcut foreground in active/hovered state: exact rgba(255, 255, 255, 0.88) -> 0xE0 alpha.
+    let sel_shortcut_fg = rgba(0xFFFF_FFE0);
+
+    let menu_bg = rgba_color(menu_bg_rgba);
+    let menu_border = rgba_color(menu_border_rgba);
+    let separator_col = rgba_color(sep_rgba);
+    let danger_idle_rgba = ensure_wcag_contrast(theme.status_error, menu_bg_rgba, 4.6);
+    let danger_fg = rgba_color(danger_idle_rgba);
+    let label_rgba = ensure_wcag_contrast(theme.text_primary, menu_bg_rgba, 7.0);
+    let label_fg = rgba_color(label_rgba);
+    let shortcut_rgba = ensure_wcag_contrast(theme.text_muted, menu_bg_rgba, 4.55);
+    let shortcut_fg = rgba_color(shortcut_rgba);
+    let disabled_fg = rgba_color(theme.text_muted.with_alpha(0.48));
 
     let (d_l, d_r, d_o, d_k) = (Rc::clone(&on_dismiss), Rc::clone(&on_dismiss), Rc::clone(&on_dismiss), on_dismiss);
     let (n_l, n_r, n_o, n_k) = (nav.clone(), nav.clone(), nav.clone(), nav.clone());
     let (r_l, r_r, r_o, r_k) = (restore_focus.clone(), restore_focus.clone(), restore_focus.clone(), restore_focus);
 
-    // Clamp the measured menu to its available surface, not just its position.
-    // This also covers window-wide menus when zoom or a small window makes
-    // their natural height exceed the viewport.
     let available = pane_size.unwrap_or_else(|| window.viewport_size());
     let available_width = (available.width - px(12.0)).max(Pixels::ZERO);
     let available_height = (available.height - px(12.0)).max(Pixels::ZERO);
@@ -481,7 +515,7 @@ pub fn render_context_menu(
         .border_1()
         .border_color(menu_border)
         .shadow(vec![BoxShadow {
-            color: hsla(0.0, 0.0, 0.0, if is_dark { 0.38 } else { 0.16 }),
+            color: hsla(0.0, 0.0, 0.0, if is_dark { 0.42 } else { 0.16 }),
             offset: point(px(0.0), px(2.0)),
             blur_radius: px(8.0),
             spread_radius: px(0.0),
@@ -515,13 +549,26 @@ pub fn render_context_menu(
         match item {
             ContextMenuItem::Separator => {
                 menu = menu.child(
-                    div().flex_shrink_0().w_full().px(px(4.0)).py(px(4.0)).child(div().w_full().h(px(1.0)).bg(menu_border)),
+                    div()
+                        .flex_shrink_0()
+                        .w_full()
+                        .px(px(4.0))
+                        .py(px(4.0))
+                        .child(div().w_full().h(px(1.0)).bg(separator_col)),
                 );
             }
             ContextMenuItem::Header { label } => {
                 menu = menu.child(
-                    div().flex_shrink_0().w_full().h(sp(20.0)).px(sp(10.0)).flex().items_center()
-                        .text_size(sp(10.5)).font_weight(FontWeight::SEMIBOLD).text_color(shortcut_fg)
+                    div()
+                        .flex_shrink_0()
+                        .w_full()
+                        .h(sp(20.0))
+                        .px(sp(10.0))
+                        .flex()
+                        .items_center()
+                        .text_size(sp(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(shortcut_fg)
                         .child(div().min_w_0().flex_1().truncate().child(label)),
                 );
             }
@@ -559,10 +606,16 @@ pub fn render_context_menu(
                     .gap(sp(8.0))
                     .text_size(sp(12.0))
                     .when(is_active, |el| {
-                        if danger { el.bg(danger_hover_bg).text_color(danger_fg) } else { el.bg(hover_bg).text_color(rgb(0xFFFFFF)) }
+                        el.bg(sel_bg).text_color(rgb(0xFFFFFF))
                     })
                     .when(!is_active, |el| {
-                        el.text_color(if disabled { disabled_fg } else if danger { danger_fg } else { label_fg })
+                        el.text_color(if disabled {
+                            disabled_fg
+                        } else if danger {
+                            danger_fg
+                        } else {
+                            label_fg
+                        })
                     });
 
                 if !disabled {
@@ -573,10 +626,9 @@ pub fn render_context_menu(
                     row = row
                         .cursor_pointer()
                         .when(!is_active, |el| {
-                            el.hover(move |s| {
-                                if danger { s.bg(danger_hover_bg).text_color(danger_fg) } else { s.bg(hover_bg).text_color(rgb(0xFFFFFF)) }
-                            })
+                            el.hover(move |s| s.bg(sel_bg).text_color(rgb(0xFFFFFF)))
                         })
+                        .active(move |s| s.bg(sel_press_bg).text_color(rgb(0xFFFFFF)))
                         .on_hover(move |hovered: &bool, window, cx| {
                             let mut g = nav_h.inner.borrow_mut();
                             let next = if *hovered { Some(idx) } else if g.active_index == Some(idx) { None } else { g.active_index };
@@ -596,6 +648,8 @@ pub fn render_context_menu(
                                 restore_if_still_focused(&nav_c.focus_handle, restore_c.as_ref(), window);
                             }
                         });
+                } else {
+                    row = row.cursor_default();
                 }
 
                 if is_active {
@@ -603,13 +657,13 @@ pub fn render_context_menu(
                 }
 
                 let icon_hsla = if disabled {
-                    hsla_color(theme.text_muted.with_alpha(0.5))
-                } else if danger {
-                    hsla_color(theme.status_error)
+                    hsla_color(theme.text_muted.with_alpha(0.48))
                 } else if is_active {
                     rgb(0xFFFFFF).into()
+                } else if danger {
+                    hsla_color(danger_idle_rgba)
                 } else {
-                    hsla_color(theme.text_muted)
+                    hsla_color(label_rgba)
                 };
 
                 let mut left = div().flex().items_center().gap(sp(7.0)).whitespace_nowrap();
@@ -623,7 +677,7 @@ pub fn render_context_menu(
                             .justify_center()
                             .rounded(px(3.0))
                             .border_1()
-                            .border_color(if is_active { rgba(0xFFFFFFB0) } else { rgba_color(theme.text_muted) })
+                            .border_color(if is_active { rgba(0xFFFF_FFE0) } else { shortcut_fg })
                             .when(checked, |el| el.child(codicon(icon::CHECK, 11.0, icon_hsla))),
                     );
                 } else if let Some((image, highlighted)) = brand {
@@ -645,11 +699,17 @@ pub fn render_context_menu(
                         .flex_shrink_0()
                         .max_w(px(f32::from(max_menu_width) * 0.45))
                         .text_size(sp(11.0))
-                        .text_color(if disabled { disabled_fg } else if is_active && !danger { rgba(0xFFFF_FFCC) } else { shortcut_fg })
+                        .text_color(if disabled {
+                            disabled_fg
+                        } else if is_active {
+                            sel_shortcut_fg
+                        } else {
+                            shortcut_fg
+                        })
                         .truncate()
                         .child(kbd);
-                    if !disabled && !danger && !is_active {
-                        kbd_el = kbd_el.group_hover(row_group, |s| s.text_color(rgba(0xFFFF_FFCC)));
+                    if !disabled && !is_active {
+                        kbd_el = kbd_el.group_hover(row_group, move |s| s.text_color(sel_shortcut_fg));
                     }
                     row = row.child(kbd_el);
                 }

@@ -112,6 +112,8 @@ pub struct AexusRuntime {
     pub(crate) open_center_sessions: RwLock<Vec<SessionId>>,
     pub(crate) ui_harness_bridge: RwLock<Option<Arc<dyn UiHarnessBridge>>>,
     pub(crate) discover_on_workspace_open: bool,
+    pub(crate) load_ssh_config_enabled: bool,
+    pub(crate) last_remote_live_poll_ms: Arc<std::sync::atomic::AtomicI64>,
     pub(crate) runtime_handle: tokio::runtime::Handle,
     pub(crate) socket_path: RwLock<String>,
     pub(crate) window_width: RwLock<f32>,
@@ -186,25 +188,26 @@ impl AexusRuntime {
     }
 
     /// Subscribes to push-streamed events for `session_id` (used by `IpcServer` for `SessionSubscribe`).
+    ///
+    /// Subscribes the broadcast receiver via `sessions.stream` BEFORE sampling `initially_running`
+    /// so no turn completion between `get` and `stream` can be missed.
     pub async fn subscribe_session_stream(
         &self,
         session_id: &SessionId,
         since_seq: u64,
     ) -> Result<(Vec<SessionEvent>, broadcast::Receiver<SessionEvent>, bool), String> {
         self.ensure_session_known(session_id).await;
-        let initially_running = self
-            .sessions
-            .get(session_id)
-            .await
-            .ok_or_else(|| format!("session not found: {session_id}"))?
-            .state
-            == aexus_contract::SessionState::Running;
         let since = if since_seq > 0 { Some(since_seq) } else { None };
         let (backlog, rx) = self
             .sessions
             .stream(session_id, since)
             .await
             .map_err(|e| e.to_string())?;
+        let initially_running = self
+            .sessions
+            .get(session_id)
+            .await
+            .is_some_and(|s| s.state == aexus_contract::SessionState::Running);
         Ok((backlog, rx, initially_running))
     }
 
@@ -231,7 +234,7 @@ impl AexusRuntime {
             | IpcCommand::UiKey(_)
             | IpcCommand::UiResize { .. }
             | IpcCommand::UiScreenshot { .. }
-            | IpcCommand::UiPtyRead { .. } => self.exec_app(cmd).await,
+            | IpcCommand::UiPtyRead { .. } => Box::pin(self.exec_app(cmd)).await,
 
             // 2. WORKSPACE / PROJECT
             IpcCommand::WorkspaceList
@@ -247,7 +250,7 @@ impl AexusRuntime {
             | IpcCommand::WorkspaceListFiles { .. }
             | IpcCommand::WorkspaceSearch { .. }
             | IpcCommand::WorkspaceListWorktrees { .. }
-            | IpcCommand::WorkspaceOmniJump { .. } => self.exec_workspace(cmd).await,
+            | IpcCommand::WorkspaceOmniJump { .. } => Box::pin(self.exec_workspace(cmd)).await,
 
             // 3. EDITOR & REVIEW
             IpcCommand::EditorListTabs
@@ -267,7 +270,7 @@ impl AexusRuntime {
             | IpcCommand::EditorAddReviewNote { .. }
             | IpcCommand::EditorListReviewNotes
             | IpcCommand::EditorRemoveReviewNote { .. }
-            | IpcCommand::EditorSendReviewBasket { .. } => self.exec_editor(cmd).await,
+            | IpcCommand::EditorSendReviewBasket { .. } => Box::pin(self.exec_editor(cmd)).await,
 
             // 4. HOST
             IpcCommand::HostList
@@ -283,7 +286,7 @@ impl AexusRuntime {
             | IpcCommand::HostReadFile { .. }
             | IpcCommand::HostWriteFile { .. }
             | IpcCommand::HostCopy { .. }
-            | IpcCommand::HostSetKeyPolicy { .. } => self.exec_host(cmd).await,
+            | IpcCommand::HostSetKeyPolicy { .. } => Box::pin(self.exec_host(cmd)).await,
 
             // 5. TERMINAL
             IpcCommand::TerminalList { .. }
@@ -301,7 +304,7 @@ impl AexusRuntime {
             | IpcCommand::TerminalSwapCells { .. }
             | IpcCommand::TerminalDetachCell { .. }
             | IpcCommand::TerminalSetBroadcast { .. }
-            | IpcCommand::TerminalOpenAllCloudHosts => self.exec_terminal(cmd).await,
+            | IpcCommand::TerminalOpenAllCloudHosts => Box::pin(self.exec_terminal(cmd)).await,
 
             // 6. ENGINE & 7. SESSION
             IpcCommand::EngineList
@@ -335,17 +338,17 @@ impl AexusRuntime {
             | IpcCommand::SessionRename { .. }
             | IpcCommand::SessionPin { .. }
             | IpcCommand::SessionEvents { .. }
-            | IpcCommand::SessionDelete { .. } => self.exec_session_or_engine(cmd).await,
+            | IpcCommand::SessionDelete { .. } => Box::pin(self.exec_session_or_engine(cmd)).await,
 
             // 8. SURFACE
             IpcCommand::SurfaceList
             | IpcCommand::SurfaceMount { .. }
             | IpcCommand::SurfaceUnmount { .. }
             | IpcCommand::SurfaceDispatchAction { .. }
-            | IpcCommand::SurfaceSnapshot { .. } => self.exec_surface(cmd).await,
+            | IpcCommand::SurfaceSnapshot { .. } => Box::pin(self.exec_surface(cmd)).await,
 
             // 9. DIAGNOSTICS
-            IpcCommand::DiagMetrics | IpcCommand::DiagDoctor => self.exec_diag(cmd).await,
+            IpcCommand::DiagMetrics | IpcCommand::DiagDoctor => Box::pin(self.exec_diag(cmd)).await,
         }
     }
 
@@ -359,6 +362,135 @@ impl AexusRuntime {
     pub(crate) async fn ensure_session_known(&self, session_id: &SessionId) {
         if self.sessions.get(session_id).await.is_none() {
             self.wait_for_initial_discovery().await;
+            if self.discover_on_workspace_open && self.sessions.get(session_id).await.is_none() {
+                let _ = self.sessions.discover_local_sessions_cached(None, false).await;
+                if self.sessions.get(session_id).await.is_none() {
+                    let _ = self.sessions.refresh_running_external_sessions().await;
+                }
+            }
+        }
+    }
+
+    /// Synchronizes `SurfaceHost`'s active `workspace_root` and `active_host` whenever the
+    /// active workspace or host mutates, preserving IPC socket path and custom metadata.
+    pub(crate) fn sync_surface_context(&self) {
+        let active_ws_id = self
+            .active_workspace
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let ws_root = {
+            let list = self.workspaces.read().unwrap_or_else(|e| e.into_inner());
+            active_ws_id
+                .as_ref()
+                .and_then(|wid| list.iter().find(|w| &w.id == wid))
+                .or_else(|| list.first())
+                .map(|w| w.root.path.clone())
+        };
+        let active_host = self
+            .active_host
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut surfaces = self.surfaces.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ctx = surfaces.context().clone();
+        if ctx.workspace_root != ws_root || ctx.active_host != active_host {
+            ctx.workspace_root = ws_root;
+            ctx.active_host = active_host;
+            surfaces.set_context(ctx);
+        }
+    }
+
+    /// Refreshes local (all 8 engines) and candidate remote SSH live session activity on demand
+    /// for CLI/IPC active session queries so one-shot `--standalone` and daemon calls never lag.
+    pub(crate) async fn refresh_live_sessions_on_demand(&self, host_hint: Option<&HostId>) {
+        self.wait_for_initial_discovery().await;
+        if !self.discover_on_workspace_open {
+            return;
+        }
+        let mut any_changed = self.sessions.refresh_running_external_sessions().await;
+
+        if let Some(explicit_host) = host_hint
+            && !explicit_host.is_local()
+        {
+            if let Ok(spec) = self.resolve_host_id_or_alias(explicit_host) {
+                self.sessions.register_host_spec(spec.clone());
+                match tokio::time::timeout(
+                    Duration::from_millis(3_500),
+                    aexus_session::discover_remote_live_sessions(&spec),
+                )
+                .await
+                {
+                    Ok(Ok(live)) => {
+                        any_changed |= self
+                            .sessions
+                            .update_remote_live_activity(&spec.id, live)
+                            .await;
+                    }
+                    Ok(Err(_)) => {
+                        any_changed |= self.sessions.clear_remote_external_activity(&spec.id);
+                    }
+                    Err(_) => {}
+                }
+            }
+        } else if host_hint.is_none() {
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let last_ms = self
+                .last_remote_live_poll_ms
+                .load(std::sync::atomic::Ordering::Relaxed);
+            if now_ms >= last_ms.saturating_add(2_500) {
+                let remote_specs = boot::collect_monitored_remote_hosts(
+                    &self.store,
+                    &self.remote,
+                    &self.workspaces,
+                    &self.terminals,
+                    self.load_ssh_config_enabled,
+                );
+                if !remote_specs.is_empty() {
+                    self.last_remote_live_poll_ms
+                        .store(now_ms, std::sync::atomic::Ordering::Relaxed);
+                    let mut join_set = tokio::task::JoinSet::new();
+                    for spec in remote_specs.into_iter().take(4) {
+                        self.sessions.register_host_spec(spec.clone());
+                        join_set.spawn(async move {
+                            let res = tokio::time::timeout(
+                                Duration::from_millis(3_000),
+                                aexus_session::discover_remote_live_sessions(&spec),
+                            )
+                            .await;
+                            (spec.id, res)
+                        });
+                    }
+                    let mut any_remote_ok = false;
+                    while let Some(Ok((hid, outcome))) = join_set.join_next().await {
+                        match outcome {
+                            Ok(Ok(live)) => {
+                                any_remote_ok = true;
+                                any_changed |= self
+                                    .sessions
+                                    .update_remote_live_activity(&hid, live)
+                                    .await;
+                            }
+                            Ok(Err(_)) => {
+                                any_changed |= self.sessions.clear_remote_external_activity(&hid);
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    let finish_ms = chrono::Utc::now().timestamp_millis();
+                    let next_gate_ms = if any_remote_ok {
+                        finish_ms
+                    } else {
+                        finish_ms.saturating_add(8_000)
+                    };
+                    self.last_remote_live_poll_ms
+                        .store(next_gate_ms, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        }
+
+        if any_changed {
+            self.emit(RuntimeUiEvent::SessionChanged);
         }
     }
 
@@ -391,6 +523,59 @@ impl AexusRuntime {
             .get_host(host_id)
             .or_else(|| self.remote.resolve_host(host_id.as_str()))
             .ok_or_else(|| format!("host not found: {}", host_id.as_str()))
+    }
+
+    /// Checks whether two HostIds refer to the same target host, matching exact IDs,
+    /// case-insensitive aliases (e.g. ubuntu-target1 vs UUID in cloud_hosts), or canonical HostSpec.id.
+    pub(crate) fn hosts_equivalent(&self, a: &HostId, b: &HostId) -> bool {
+        if a == b || a.as_str().eq_ignore_ascii_case(b.as_str()) {
+            return true;
+        }
+        if a.is_local() || b.is_local() {
+            return a.is_local() && b.is_local();
+        }
+        let spec_a = self
+            .remote
+            .get_host(a)
+            .or_else(|| self.remote.resolve_host(a.as_str()));
+        let spec_b = self
+            .remote
+            .get_host(b)
+            .or_else(|| self.remote.resolve_host(b.as_str()));
+        if let (Some(sa), Some(sb)) = (&spec_a, &spec_b)
+            && sa.id == sb.id
+        {
+            return true;
+        }
+        if let Some(sa) = &spec_a
+            && (sa.id.as_str().eq_ignore_ascii_case(b.as_str())
+                || sa.alias.eq_ignore_ascii_case(b.as_str()))
+        {
+            return true;
+        }
+        if let Some(sb) = &spec_b
+            && (sb.id.as_str().eq_ignore_ascii_case(a.as_str())
+                || sb.alias.eq_ignore_ascii_case(a.as_str()))
+        {
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn session_matches_ws(
+        &self,
+        session_ws_id: Option<&WorkspaceId>,
+        session_host: &HostId,
+        session_cwd: &str,
+        ws: &WorkspaceFolder,
+    ) -> bool {
+        if let Some(explicit) = session_ws_id {
+            return explicit == &ws.id;
+        }
+        if !self.hosts_equivalent(session_host, &ws.root.host) {
+            return false;
+        }
+        session_matches_workspace(None, &ws.root.host, session_cwd, ws)
     }
 
     /// Resolves a workspace by exact `WorkspaceId`, case-insensitive `name`, exact path/URI,

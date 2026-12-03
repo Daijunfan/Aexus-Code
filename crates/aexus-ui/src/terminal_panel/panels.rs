@@ -8,7 +8,7 @@ use gpui::{AnyElement, Context, MouseButton, SharedString, div, px};
 
 use crate::assets::{chrome_tooltip_live, codicon, icon};
 use crate::state::ProblemSeverity;
-use crate::theme::{ICON_ROW_PX, hsla_color, mono_font, rgba_color, sp};
+use crate::theme::{ICON_ROW_PX, ThemePalette, hsla_color, mono_font, rgba_color, sp};
 
 use super::TerminalGridView;
 
@@ -19,6 +19,7 @@ pub(super) fn render_problems_panel(
     cx: &mut Context<TerminalGridView>,
 ) -> AnyElement {
     let t = view.ctx.theme();
+    let palette = ThemePalette::from_tokens(t);
     let problems = view.ctx.problems();
     let hover_bg = rgba_color(t.list_hover_bg);
     let suppress_tips = view.tooltips_suppressed();
@@ -43,7 +44,7 @@ pub(super) fn render_problems_panel(
                     .flex()
                     .items_center()
                     .gap(sp(6.0))
-                    .text_size(sp(12.5))
+                    .text_size(sp(12.0))
                     .text_color(rgba_color(t.text_muted))
                     .child(codicon(icon::CHECK, ICON_ROW_PX, hsla_color(t.text_muted)))
                     .child("No problems have been detected in the workspace."),
@@ -56,8 +57,9 @@ pub(super) fn render_problems_panel(
         let (sev_icon, sev_color) = match item.severity {
             ProblemSeverity::Error => (icon::ERROR, t.status_error),
             ProblemSeverity::Warning => (icon::WARNING, t.status_waiting),
-            ProblemSeverity::Info | ProblemSeverity::Hint => (icon::INFO, t.border_focus),
+            ProblemSeverity::Info | ProblemSeverity::Hint => (icon::INFO, t.info),
         };
+        let sev_hsla = palette.readable_hsla_on(sev_color, t.panel_bg);
         let file_name = Path::new(&item.resource.path)
             .file_name()
             .and_then(|n| n.to_str())
@@ -88,6 +90,7 @@ pub(super) fn render_problems_panel(
                 .gap(sp(10.0))
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover_bg))
+                .active(move |s| s.bg(rgba_color(t.toolbar_active_bg)))
                 .when(!suppress_tips, |el| {
                     el.tooltip(chrome_tooltip_live(
                         full_tooltip,
@@ -114,13 +117,15 @@ pub(super) fn render_problems_panel(
                         .items_center()
                         .gap(sp(6.0))
                         .overflow_hidden()
-                        .child(codicon(sev_icon, ICON_ROW_PX, hsla_color(sev_color)))
+                        .child(codicon(sev_icon, ICON_ROW_PX, sev_hsla))
                         .child(
                             div()
                                 .min_w_0()
+                                .flex_1()
                                 .overflow_hidden()
                                 .whitespace_nowrap()
-                                .text_size(sp(12.5))
+                                .truncate()
+                                .text_size(sp(12.0))
                                 .text_color(rgba_color(t.text_primary))
                                 .child(SharedString::from(item.message)),
                         )
@@ -128,7 +133,7 @@ pub(super) fn render_problems_panel(
                             el.child(
                                 div()
                                     .flex_shrink_0()
-                                    .text_size(sp(11.5))
+                                    .text_size(sp(11.0))
                                     .text_color(rgba_color(t.text_muted))
                                     .child(SharedString::from(meta)),
                             )
@@ -137,18 +142,20 @@ pub(super) fn render_problems_panel(
                 .child(
                     div()
                         .flex_shrink_0()
+                        .max_w(sp(220.0))
                         .flex()
                         .items_center()
                         .gap(sp(6.0))
-                        .text_size(sp(11.5))
+                        .text_size(sp(11.0))
                         .text_color(rgba_color(t.text_muted))
-                        .child(SharedString::from(file_name))
+                        .child(div().min_w_0().overflow_hidden().whitespace_nowrap().truncate().child(SharedString::from(file_name)))
                         .child(
                             div()
                                 .px(sp(4.0))
                                 .rounded(px(2.0))
                                 .bg(rgba_color(t.surface_2))
-                                .text_size(sp(10.5))
+                                .text_size(sp(11.0))
+                                .text_color(rgba_color(t.text_secondary))
                                 .child(SharedString::from(location)),
                         ),
                 ),
@@ -220,6 +227,7 @@ pub(super) fn render_output_panel(
                         .text_size(sp(11.0))
                         .text_color(rgba_color(t.text_secondary))
                         .hover(move |s| s.bg(hover_bg))
+                        .active(move |s| s.bg(rgba_color(t.toolbar_active_bg)))
                         .when(!suppress_tips, |el| {
                             el.tooltip(chrome_tooltip_live(
                                 "Clear Output",

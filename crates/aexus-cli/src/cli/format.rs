@@ -303,8 +303,9 @@ fn format_session_discover(v: &Value) -> String {
             parts.push(format!("{k}={}", c.as_u64().unwrap_or(0)));
         }
     }
+    let running = u64_field(v, "running_sessions");
     format!(
-        "Discovered {} new session(s) (total={})  [{}]",
+        "Discovered {} new session(s) (total={}, running={running})  [{}]",
         u64_field(v, "discovered_count"),
         u64_field(v, "total_sessions"),
         parts.join(", "),

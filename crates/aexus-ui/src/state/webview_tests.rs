@@ -17,6 +17,7 @@ use super::{
 #[derive(Default)]
 struct MockBridgeState {
     opened: Vec<(SessionId, EngineKind, String, Option<String>, String)>,
+    opened_read_only: Vec<(SessionId, bool)>,
     viewports: Vec<WebviewViewportPayload>,
     occluded_events: Vec<bool>,
     themes: Vec<(ThemeTokens, ThemeKind)>,
@@ -46,9 +47,10 @@ impl WebviewHostBridge for MockWebviewBridge {
         cwd: String,
         external_session_id: Option<String>,
         title: String,
-        _read_only: bool,
+        read_only: bool,
     ) {
         let mut s = self.state.lock().unwrap();
+        s.opened_read_only.push((session_id.clone(), read_only));
         s.opened
             .push((session_id.clone(), engine, cwd, external_session_id, title));
         if !s.active_ids.contains(&session_id) {
@@ -327,4 +329,140 @@ fn cli_terminal_override_toggles_webview_mode_cleanly() {
     }));
     let _ = WorkspaceId::new("ws-unused");
     assert!(!ctx.is_session_using_webview(&remote.id));
+}
+
+#[test]
+fn webview_live_turn_upgrades_to_streaming_with_pid_and_disposes_on_permanent_delete() {
+    use aexus_session::{DiscoveredSession, LocalLiveSessionActivity};
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let ctx = WorkbenchContext::for_test(rt.handle().clone());
+    let bridge = Arc::new(MockWebviewBridge::default());
+    ctx.set_webview_bridge(Arc::clone(&bridge) as Arc<dyn WebviewHostBridge>);
+
+    let summary = rt.block_on(ctx.session_manager.create(CreateSessionParams {
+        engine: EngineKind::Antigravity,
+        model: None,
+        effort: None,
+        host: HostId::local(),
+        cwd: "/tmp/agy-webview".to_owned(),
+        title: Some("Antigravity Panel".to_owned()),
+    }));
+    let sid = summary.id.clone();
+    let native_id = "00000000-aaaa-4bbb-8ccc-333333333333";
+    rt.block_on(
+        ctx.session_manager
+            .bind_external_id(&sid, native_id.to_owned()),
+    )
+    .unwrap();
+
+    ctx.open_or_focus_agent_session_tab(sid.clone()).unwrap();
+    bridge.set_status(
+        sid.clone(),
+        WebviewTabStatus::Ready {
+            webview_id: "wv-agy".to_owned(),
+            extension_id: "google.google-antigravity".to_owned(),
+        },
+    );
+    assert_eq!(
+        ctx.list_active_sessions()[0].activity,
+        ActiveSessionActivity::WaitingInput
+    );
+
+    // Live external activity arrives for the bound native ID -> upgrades Ready WebView to Streaming + PID!
+    rt.block_on(ctx.session_manager.set_local_external_activity(vec![
+        LocalLiveSessionActivity {
+            session: DiscoveredSession {
+                engine: EngineKind::Antigravity,
+                external_session_id: native_id.to_owned(),
+                title: "Antigravity Panel".to_owned(),
+                cwd: "/tmp/agy-webview".to_owned(),
+                created_at_ms: 1_000,
+                updated_at_ms: 50_000,
+                source_path: None,
+            },
+            pid: Some(15116),
+            last_activity_at_ms: 88_888,
+        },
+    ]));
+
+    let active = ctx.list_active_sessions();
+    assert_eq!(active.len(), 1, "must not duplicate bound WebView session");
+    assert_eq!(active[0].session_id, sid);
+    assert_eq!(active[0].activity, ActiveSessionActivity::Streaming);
+    assert_eq!(active[0].pid, Some(15116));
+    assert!(active[0].last_activity_at_ms >= 88_888);
+
+    // Once external turn ends, Ready WebView returns to WaitingInput and permanent delete disposes it.
+    rt.block_on(ctx.session_manager.set_local_external_activity(Vec::new()));
+    assert_eq!(
+        ctx.list_active_sessions()[0].activity,
+        ActiveSessionActivity::WaitingInput
+    );
+    ctx.delete_session_permanently(&sid, false).unwrap();
+    assert!(bridge.state.lock().unwrap().closed.contains(&sid));
+    assert!(ctx.list_active_sessions().is_empty());
+}
+
+#[test]
+fn codex_external_writer_opens_read_only_webview_and_unlocks_cleanly_after_release() {
+    use aexus_session::{DiscoveredSession, LocalLiveSessionActivity, discovered_session_id};
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let ctx = WorkbenchContext::for_test(rt.handle().clone());
+    let bridge = Arc::new(MockWebviewBridge::default());
+    ctx.set_webview_bridge(Arc::clone(&bridge) as Arc<dyn WebviewHostBridge>);
+
+    let codex_uuid = "00000000-1111-4222-8333-444444444444";
+    rt.block_on(ctx.session_manager.set_local_external_activity(vec![
+        LocalLiveSessionActivity {
+            session: DiscoveredSession {
+                engine: EngineKind::Codex,
+                external_session_id: codex_uuid.to_owned(),
+                title: "External Codex Turn".to_owned(),
+                cwd: "/tmp/codex-ro".to_owned(),
+                created_at_ms: 1_000,
+                updated_at_ms: 20_000,
+                source_path: None,
+            },
+            pid: Some(97576),
+            last_activity_at_ms: 30_000,
+        },
+    ]));
+    let codex_sid = discovered_session_id(EngineKind::Codex, codex_uuid);
+
+    // Opening while external Codex turn is active routes safely into read-only WebView.
+    ctx.open_or_focus_agent_session_tab(codex_sid.clone()).unwrap();
+    bridge.set_status(
+        codex_sid.clone(),
+        WebviewTabStatus::Ready {
+            webview_id: "wv-codex".to_owned(),
+            extension_id: "openai.chatgpt".to_owned(),
+        },
+    );
+    assert!(ctx.is_codex_read_only_tab(&codex_sid));
+    assert!(!ctx.can_resume_read_only_codex(&codex_sid));
+    assert_eq!(
+        bridge.state.lock().unwrap().opened_read_only.last(),
+        Some(&(codex_sid.clone(), true))
+    );
+    let snap = &ctx.list_active_sessions()[0];
+    assert_eq!(snap.activity, ActiveSessionActivity::Streaming);
+    assert_eq!(snap.pid, Some(97576));
+    assert!(snap.externally_managed);
+
+    // Switching to CLI terminal is blocked while external writer is active.
+    ctx.set_session_cli_terminal_mode(&codex_sid, true);
+    assert!(!ctx.is_session_forced_cli_terminal(&codex_sid));
+
+    // External Codex turn finishes & writer releases -> can_resume flips true immediately,
+    // and re-focusing upgrades the WebView to interactive (read_only == false).
+    rt.block_on(ctx.session_manager.set_local_external_activity(Vec::new()));
+    assert!(ctx.can_resume_read_only_codex(&codex_sid));
+    ctx.open_or_focus_agent_session_tab(codex_sid.clone()).unwrap();
+    assert!(!ctx.is_codex_read_only_tab(&codex_sid));
+    assert_eq!(
+        bridge.state.lock().unwrap().opened_read_only.last(),
+        Some(&(codex_sid, false))
+    );
 }

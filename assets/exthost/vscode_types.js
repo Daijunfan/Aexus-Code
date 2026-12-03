@@ -57,9 +57,19 @@ class EventEmitter {
       }
     }
   }
+  hasListeners() {
+    return !this._disposed && this._listeners.size > 0;
+  }
   dispose() {
     this._disposed = true;
     this._listeners.clear();
+  }
+}
+
+class CancellationError extends Error {
+  constructor() {
+    super('Canceled');
+    this.name = 'Canceled';
   }
 }
 
@@ -159,18 +169,21 @@ class Uri {
   }
 
   static parse(value, _strict = false) {
+    const safeDecode = (s) => {
+      try { return decodeURIComponent(s); } catch (_) { return s; }
+    };
     const str = String(value || '');
     if (!str) return new Uri('', '', '', '', '');
     try {
       const u = new URL(str);
       if (u.protocol === 'file:') {
         let fp = '';
-        try { fp = fileURLToPath(u); } catch (_) { fp = decodeURIComponent(u.pathname); }
+        try { fp = fileURLToPath(u); } catch (_) { fp = safeDecode(u.pathname); }
         return new Uri('file', u.hostname || '', fp, u.search ? u.search.slice(1) : '', u.hash ? u.hash.slice(1) : '');
       }
       const scheme = u.protocol.replace(/:$/, '');
       const authority = u.host || '';
-      const uriPath = decodeURIComponent(u.pathname || '');
+      const uriPath = safeDecode(u.pathname || '');
       const query = u.search ? u.search.slice(1) : '';
       const fragment = u.hash ? u.hash.slice(1) : '';
       return new Uri(scheme, authority, uriPath, query, fragment);
@@ -577,18 +590,148 @@ const TaskScope = { Global: 1, Workspace: 2 };
 const TaskRevealKind = { Always: 1, Silent: 2, Never: 3 };
 const TaskPanelKind = { Shared: 1, Dedicated: 2, New: 3 };
 const EnvironmentVariableMutatorType = { Replace: 1, Append: 2, Prepend: 3 };
+const CommentThreadState = { Unresolved: 0, Resolved: 1 };
+const TextEditorSelectionChangeKind = { Keyboard: 1, Mouse: 2, Command: 3 };
+const TextDocumentChangeReason = { Undo: 1, Redo: 2 };
+const CodeActionTriggerKind = { Invoke: 1, Automatic: 2 };
+const NotebookEditorRevealType = { Default: 0, InCenter: 1, InCenterIfOutsideViewport: 2, AtTop: 3 };
+const InlineCompletionTriggerKind = { Invoke: 0, Automatic: 1 };
+const LanguageModelChatMessageRole = { User: 1, Assistant: 2 };
+const LanguageModelChatToolMode = { Auto: 1, Required: 2 };
+const QuickInputButtons = Object.freeze({
+  Back: Object.freeze({ iconPath: new ThemeIcon('arrow-left'), tooltip: 'Back' }),
+});
+
+class InlineCompletionItem {
+  constructor(insertText, range, command) {
+    this.insertText = insertText;
+    this.range = range;
+    this.command = command;
+  }
+}
+class InlineCompletionList {
+  constructor(items = []) { this.items = items; }
+}
+
+class ShellExecution {
+  constructor(commandLineOrCommand, argsOrOptions, options) {
+    if (Array.isArray(argsOrOptions)) {
+      this.command = commandLineOrCommand;
+      this.args = argsOrOptions;
+      this.options = options;
+    } else {
+      this.commandLine = commandLineOrCommand;
+      this.options = argsOrOptions;
+    }
+  }
+}
+class ProcessExecution {
+  constructor(processName, argsOrOptions, options) {
+    this.process = processName;
+    if (Array.isArray(argsOrOptions)) {
+      this.args = argsOrOptions;
+      this.options = options;
+    } else {
+      this.args = [];
+      this.options = argsOrOptions;
+    }
+  }
+}
+class CustomExecution {
+  constructor(callback) { this.callback = callback; }
+}
+class TaskGroup {
+  constructor(id, label) {
+    this.id = id;
+    this.label = label;
+    this.isDefault = false;
+  }
+}
+TaskGroup.Clean = new TaskGroup('clean', 'Clean');
+TaskGroup.Build = new TaskGroup('build', 'Build');
+TaskGroup.Rebuild = new TaskGroup('rebuild', 'Rebuild');
+TaskGroup.Test = new TaskGroup('test', 'Test');
+
+class Task {
+  constructor(taskDefinition, scope, name, source, execution, problemMatchers) {
+    this.definition = taskDefinition;
+    this.scope = scope ?? TaskScope.Workspace;
+    this.name = name || '';
+    this.source = source || '';
+    this.execution = execution;
+    this.problemMatchers = Array.isArray(problemMatchers) ? problemMatchers : (problemMatchers ? [problemMatchers] : []);
+    this.presentationOptions = {};
+    this.runOptions = {};
+    this.isBackground = false;
+  }
+}
+
+class LanguageModelTextPart {
+  constructor(value = '') { this.value = String(value); }
+}
+class LanguageModelToolCallPart {
+  constructor(callId, name, input) {
+    this.callId = callId;
+    this.name = name;
+    this.input = input ?? {};
+  }
+}
+class LanguageModelToolResultPart {
+  constructor(callId, content = []) {
+    this.callId = callId;
+    this.content = content;
+  }
+}
+class LanguageModelDataPart {
+  constructor(data, mimeType) {
+    this.data = data;
+    this.mimeType = mimeType;
+  }
+  static image(data, mimeType) { return new LanguageModelDataPart(data, mimeType); }
+  static json(value, mimeType = 'application/json') {
+    return new LanguageModelDataPart(Buffer.from(JSON.stringify(value), 'utf8'), mimeType);
+  }
+  static text(value, mimeType = 'text/plain') {
+    return new LanguageModelDataPart(Buffer.from(String(value ?? ''), 'utf8'), mimeType);
+  }
+}
+class LanguageModelChatMessage {
+  constructor(role, content, name) {
+    this.role = role;
+    this.content = Array.isArray(content) ? content : [new LanguageModelTextPart(String(content ?? ''))];
+    this.name = name;
+  }
+  static User(content, name) { return new LanguageModelChatMessage(LanguageModelChatMessageRole.User, content, name); }
+  static Assistant(content, name) { return new LanguageModelChatMessage(LanguageModelChatMessageRole.Assistant, content, name); }
+}
+class LanguageModelError extends Error {
+  constructor(message, code) {
+    super(message || 'LanguageModelError');
+    this.name = 'LanguageModelError';
+    this.code = code || 'Unknown';
+  }
+  static NotFound(msg) { return new LanguageModelError(msg, 'NotFound'); }
+  static NoPermissions(msg) { return new LanguageModelError(msg, 'NoPermissions'); }
+  static Blocked(msg) { return new LanguageModelError(msg, 'Blocked'); }
+}
 
 module.exports = {
-  Disposable, EventEmitter, CancellationToken, CancellationTokenSource,
+  Disposable, EventEmitter, CancellationError, CancellationToken, CancellationTokenSource,
   Uri, Position, Range, Selection, Location, WorkspaceEdit, TextEdit,
   RelativePattern, ThemeColor, ThemeIcon, MarkdownString, TreeItem, FileSystemError,
   Diagnostic, CodeActionKind, CodeAction, CodeLens, Hover, CompletionItem, SnippetString,
+  InlineCompletionItem, InlineCompletionList, InlineCompletionTriggerKind,
+  ShellExecution, ProcessExecution, CustomExecution, Task, TaskGroup,
+  LanguageModelTextPart, LanguageModelToolCallPart, LanguageModelToolResultPart, LanguageModelDataPart,
+  LanguageModelChatMessage, LanguageModelChatMessageRole, LanguageModelChatToolMode, LanguageModelError,
+  QuickInputButtons,
   TabInputText, TabInputTextDiff, TabInputCustom, TabInputWebview, TabInputNotebook, TabInputTerminal,
   NotebookRange, NotebookCellOutputItem, NotebookCellOutput, NotebookCellData, NotebookData, NotebookEdit, NotebookCellKind,
   DataTransferItem, DataTransfer, TreeItemCollapsibleState, ViewColumn, ColorThemeKind,
   ConfigurationTarget, FileType, DiagnosticSeverity, ProgressLocation, StatusBarAlignment,
   ExtensionMode, ExtensionKind, UIKind, QuickPickItemKind, EndOfLine, TextEditorRevealType,
-  OverviewRulerLane, LogLevel, CommentMode, CommentThreadCollapsibleState, DecorationRangeBehavior,
-  FileChangeType, TextDocumentSaveReason, TerminalLocation, CompletionItemKind, SymbolKind,
+  OverviewRulerLane, LogLevel, CommentMode, CommentThreadCollapsibleState, CommentThreadState,
+  TextEditorSelectionChangeKind, TextDocumentChangeReason, CodeActionTriggerKind, NotebookEditorRevealType,
+  DecorationRangeBehavior, FileChangeType, TextDocumentSaveReason, TerminalLocation, CompletionItemKind, SymbolKind,
   TaskScope, TaskRevealKind, TaskPanelKind, EnvironmentVariableMutatorType,
 };

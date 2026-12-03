@@ -5,7 +5,7 @@
 use std::collections::HashSet;
 use std::ops::Range;
 
-use aexus_contract::{EngineKind, SessionId, SessionSummary, WorkspaceId};
+use aexus_contract::{EngineKind, SessionId, SessionState, SessionSummary, WorkspaceId};
 use aexus_design::{ColorRgba, Radii, ThemeTokens};
 use gpui::prelude::*;
 use gpui::{
@@ -16,8 +16,8 @@ use gpui::{
 use super::AexusWorkbench;
 use crate::assets::{codicon, color_svg_icon, engine_icon_path, icon};
 use crate::chrome::bounds_probe;
-use crate::components::render_scrollbar_for_uniform_list;
-use crate::theme::{ICON_ROW_PX, hsla_color, rgba_color, sp, ui_font, zoom_from_window};
+use crate::components::{render_scrollbar_for_uniform_list, status_dot};
+use crate::theme::{ICON_ROW_PX, ThemePalette, hsla_color, rgba_color, sp, ui_font, zoom_from_window};
 use crate::ui_utils::{contains_ascii_ci, format_relative_time_short};
 
 const RESTORE_ROW_HEIGHT_PX: f32 = 30.0;
@@ -43,7 +43,8 @@ impl AexusWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let is_dark = theme.appearance.is_dark();
+        let palette = ThemePalette::from_tokens(*theme);
+        let is_dark = palette.is_dark;
         let ws_filter = (!workspace_id.as_str().trim().is_empty()).then_some(workspace_id);
         let engine_filter = self.overlay_state.restore_engine_filter;
         let query = self
@@ -175,9 +176,9 @@ impl AexusWorkbench {
         // The virtual list and its scrollbar must agree on the actual height.
         // Reserve the header, search, engine filters, bulk action and dialog padding
         // before sizing the list, so maximum zoom never pushes rows off-screen.
-        let viewport_h = f32::from(window.viewport_size().height) / zoom;
-        let dialog_h = (viewport_h - 32.0).clamp(1.0, 472.0);
-        let max_list_h = (dialog_h - 172.0).clamp(48.0, RESTORE_LIST_MAX_HEIGHT_PX);
+        let viewport_h = (f32::from(window.viewport_size().height) / zoom).floor();
+        let dialog_h = (viewport_h - 32.0).floor().clamp(1.0, 472.0);
+        let max_list_h = (dialog_h - 172.0).floor().clamp(48.0, RESTORE_LIST_MAX_HEIGHT_PX);
         let list_h = ((row_count as f32) * RESTORE_ROW_HEIGHT_PX)
             .max(64.0)
             .min(max_list_h);
@@ -272,7 +273,8 @@ impl AexusWorkbench {
                             .flex_1()
                             .overflow_hidden()
                             .whitespace_nowrap()
-                            .text_size(sp(13.5))
+                            .truncate()
+                            .text_size(sp(13.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgba_color(theme.text_strong))
                             .child(header_title),
@@ -287,6 +289,7 @@ impl AexusWorkbench {
                             .justify_center()
                             .cursor_pointer()
                             .hover(|s| s.bg(rgba_color(theme.toolbar_hover_bg)))
+                            .active(|s| s.bg(rgba_color(theme.toolbar_active_bg)))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|wb, _, window, cx| {
@@ -294,7 +297,7 @@ impl AexusWorkbench {
                                     wb.dismiss_workbench_overlay(window, cx);
                                 }),
                             )
-                            .child(codicon(icon::CLOSE, ICON_ROW_PX, hsla_color(theme.text_muted))),
+                            .child(codicon(icon::CLOSE, ICON_ROW_PX, hsla_color(theme.text_secondary))),
                     ),
             )
             .child(self.overlay_state.restore_filter_input.clone())
@@ -312,12 +315,19 @@ impl AexusWorkbench {
                             .min_w_0()
                             .overflow_hidden()
                             .whitespace_nowrap()
-                            .text_size(sp(10.5))
+                            .truncate()
+                            .text_size(sp(11.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgba_color(theme.text_muted))
                             .child(sub_heading),
                     )
                     .when(primary_count > 0, |el| {
+                        let all_btn_surface = if is_dark {
+                            theme.menu_bg
+                        } else {
+                            theme.button_sec_bg
+                        };
+                        let all_btn_fg = palette.readable_on(theme.accent, all_btn_surface);
                         el.child(
                             div()
                                 .id("ade-restore-all-btn")
@@ -335,9 +345,12 @@ impl AexusWorkbench {
                                 .cursor_pointer()
                                 .text_size(sp(11.0))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgba_color(theme.border_focus))
+                                .text_color(all_btn_fg)
                                 .hover(|s| {
                                     s.bg(rgba_color(theme.button_bg)).text_color(rgb(0xFFFFFF))
+                                })
+                                .active(|s| {
+                                    s.bg(rgba_color(theme.button_hover_bg)).text_color(rgb(0xFFFFFF))
                                 })
                                 .on_mouse_down(
                                     MouseButton::Left,
@@ -397,8 +410,10 @@ impl AexusWorkbench {
     ) -> AnyElement {
         let is_dark = theme.appearance.is_dark();
         let active_bg = rgba_color(theme.button_bg);
+        let active_hover_bg = rgba_color(theme.button_hover_bg);
         let idle_bg = rgba_color(theme.surface_2);
         let hover_bg = rgba_color(theme.toolbar_hover_bg);
+        let press_bg = rgba_color(theme.toolbar_active_bg);
         let border_col = rgba_color(theme.border_subtle);
         let focus_border = rgba_color(theme.border_focus);
 
@@ -407,6 +422,7 @@ impl AexusWorkbench {
             .id("ade-restore-engine-filter-row")
             .w_full()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap(sp(4.0))
             .child(
@@ -429,7 +445,11 @@ impl AexusWorkbench {
                     } else {
                         rgba_color(theme.text_primary)
                     })
-                    .when(!all_active, |el| el.hover(move |s| s.bg(hover_bg)))
+                    .when(all_active, |el| el.hover(move |s| s.bg(active_hover_bg)))
+                    .when(!all_active, |el| {
+                        el.hover(move |s| s.bg(hover_bg))
+                            .active(move |s| s.bg(press_bg))
+                    })
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|wb, _, _, cx| {
@@ -462,7 +482,11 @@ impl AexusWorkbench {
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
-                    .when(!is_active, |el| el.hover(move |s| s.bg(hover_bg)))
+                    .when(is_active, |el| el.hover(move |s| s.bg(active_hover_bg)))
+                    .when(!is_active, |el| {
+                        el.hover(move |s| s.bg(hover_bg))
+                            .active(move |s| s.bg(press_bg))
+                    })
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |wb, _, _, cx| {
@@ -497,8 +521,10 @@ impl AexusWorkbench {
         let theme = self.ctx.theme();
         let is_dark = theme.appearance.is_dark();
         let row_hover = rgba_color(theme.list_hover_bg);
+        let row_active = rgba_color(theme.toolbar_active_bg);
         let btn_bg = rgba_color(theme.button_sec_bg);
         let btn_hover = rgba_color(theme.button_bg);
+        let btn_active = rgba_color(theme.button_hover_bg);
         let btn_border = rgba_color(theme.menu_border);
         let mut out = Vec::with_capacity(range.len());
 
@@ -513,7 +539,7 @@ impl AexusWorkbench {
                     .px(sp(10.0))
                     .flex()
                     .items_center()
-                    .text_size(sp(11.5))
+                    .text_size(sp(12.0))
                     .text_color(rgba_color(theme.text_muted))
                     .child(msg)
                     .into_any_element(),
@@ -525,13 +551,16 @@ impl AexusWorkbench {
                     .border_color(rgba_color(theme.border_subtle))
                     .flex()
                     .items_center()
-                    .text_size(sp(10.5))
+                    .text_size(sp(11.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgba_color(theme.text_muted))
                     .child(format!("OTHER PROJECTS ({count})"))
                     .into_any_element(),
                 RestoreModalRow::AddSession { session, target_ws } => {
                     let sid = session.id.clone();
+                    let (sid_row, target_ws_row) = (sid.clone(), target_ws.clone());
+                    let is_running = session.state == SessionState::Running
+                        || self.ctx.session_manager.external_session_running(&session);
                     let row_sel = format!("ade-restore-row-{}", sid.as_str());
                     let row_sel_dbg = row_sel.clone();
                     let btn_id = format!("ade-restore-session-btn-{}", sid.as_str());
@@ -550,7 +579,22 @@ impl AexusWorkbench {
                         .items_center()
                         .justify_between()
                         .gap(sp(8.0))
+                        .cursor_pointer()
                         .hover(move |s| s.bg(row_hover))
+                        .active(move |s| s.bg(row_active))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |wb, _, _, cx| {
+                                cx.stop_propagation();
+                                if wb.ctx.add_session_to_ade_folder(&target_ws_row, &sid_row)
+                                    && wb.ctx.is_workspace_collapsed(&target_ws_row)
+                                {
+                                    wb.ctx.set_workspace_collapsed(&target_ws_row, false);
+                                }
+                                wb.sidebar.update(cx, |s, cx| s.refresh_all(cx));
+                                cx.notify();
+                            }),
+                        )
                         .child(bounds_probe(row_sel, &self.ctx.bounds_registry))
                         .child(
                             div()
@@ -569,14 +613,18 @@ impl AexusWorkbench {
                                         .flex_1()
                                         .overflow_hidden()
                                         .whitespace_nowrap()
+                                        .truncate()
                                         .text_size(sp(12.0))
                                         .text_color(rgba_color(theme.text_primary))
                                         .child(session.effective_title().to_owned()),
                                 )
+                                .when(is_running, |el| {
+                                    el.child(status_dot(theme.status_running, 6.0))
+                                })
                                 .child(
                                     div()
                                         .flex_shrink_0()
-                                        .text_size(sp(10.5))
+                                        .text_size(sp(11.0))
                                         .text_color(rgba_color(theme.text_muted))
                                         .child(rel_time),
                                 ),
@@ -600,6 +648,7 @@ impl AexusWorkbench {
                                 .text_size(sp(11.0))
                                 .text_color(rgba_color(theme.text_primary))
                                 .hover(move |s| s.bg(btn_hover).text_color(rgb(0xFFFFFF)))
+                                .active(move |s| s.bg(btn_active).text_color(rgb(0xFFFFFF)))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |wb, _, _, cx| {
@@ -620,6 +669,9 @@ impl AexusWorkbench {
                 }
                 RestoreModalRow::RestoreHidden(sess) => {
                     let sid = sess.id.clone();
+                    let sid_row = sid.clone();
+                    let is_running = sess.state == SessionState::Running
+                        || self.ctx.session_manager.external_session_running(&sess);
                     let row_sel = format!("ade-restore-row-{}", sid.as_str());
                     let row_sel_dbg = row_sel.clone();
                     let btn_id = format!("ade-restore-session-btn-{}", sid.as_str());
@@ -638,7 +690,18 @@ impl AexusWorkbench {
                         .items_center()
                         .justify_between()
                         .gap(sp(8.0))
+                        .cursor_pointer()
                         .hover(move |s| s.bg(row_hover))
+                        .active(move |s| s.bg(row_active))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |wb, _, _, cx| {
+                                cx.stop_propagation();
+                                let _ = wb.ctx.restore_session(&sid_row);
+                                wb.sidebar.update(cx, |s, cx| s.refresh_all(cx));
+                                cx.notify();
+                            }),
+                        )
                         .child(bounds_probe(row_sel, &self.ctx.bounds_registry))
                         .child(
                             div()
@@ -657,14 +720,18 @@ impl AexusWorkbench {
                                         .flex_1()
                                         .overflow_hidden()
                                         .whitespace_nowrap()
+                                        .truncate()
                                         .text_size(sp(12.0))
                                         .text_color(rgba_color(theme.text_primary))
                                         .child(sess.effective_title().to_owned()),
                                 )
+                                .when(is_running, |el| {
+                                    el.child(status_dot(theme.status_running, 6.0))
+                                })
                                 .child(
                                     div()
                                         .flex_shrink_0()
-                                        .text_size(sp(10.5))
+                                        .text_size(sp(11.0))
                                         .text_color(rgba_color(theme.text_muted))
                                         .child(rel_time),
                                 ),
@@ -688,6 +755,7 @@ impl AexusWorkbench {
                                 .text_size(sp(11.0))
                                 .text_color(rgba_color(theme.text_primary))
                                 .hover(move |s| s.bg(btn_hover).text_color(rgb(0xFFFFFF)))
+                                .active(move |s| s.bg(btn_active).text_color(rgb(0xFFFFFF)))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |wb, _, _, cx| {

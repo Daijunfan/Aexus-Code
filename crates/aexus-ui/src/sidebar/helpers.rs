@@ -1,9 +1,10 @@
-//! Shared types, drag ghosts, bounds recording, Git decoration helpers,
-//! and safe local/remote path utilities for the modular `sidebar/` views.
+//! Shared types, drag ghosts, bounds recording, Git decoration helpers, selected-row WCAG
+//! contrast tokens, VS Code badge primitives, and safe local/remote path utilities for `sidebar/`.
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use aexus_contract::{
     ActiveSessionActivity, FileEntry, GitFileStatus, HostId, SessionId, SessionSummary,
@@ -20,6 +21,201 @@ use crate::assets::{chrome_tooltip_live, codicon, icon};
 use crate::state::{UiBoundsRegistry, WorkbenchContext};
 use crate::theme::{ICON_ROW_PX, hsla_color, rgba_color, sp, ui_font};
 use crate::ui_utils::file_icon_spec;
+
+/// Current epoch milliseconds used for 1Hz breathing indicator phase calculation.
+#[inline]
+pub fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Discrete ~900ms breathing phase (`true` / `false`) for live `Running` session indicators.
+#[inline]
+pub fn live_breathing_phase_on() -> bool {
+    ((now_epoch_ms() / 900) & 1) == 0
+}
+
+/// Extracts a normalized external session identifier (either `summary.external_session_id` or the
+/// trailing segment of `"ext:<engine>:<id>"` / `"ext:<host>:<engine>:<id>"`) for deduplication.
+pub fn extract_external_key_from_id(
+    session_id: &SessionId,
+    explicit_ext: Option<&str>,
+) -> Option<String> {
+    if let Some(ext) = explicit_ext.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(ext.to_owned());
+    }
+    session_id.as_str().strip_prefix("ext:").and_then(|rest| {
+        let mut parts = rest.splitn(3, ':');
+        let _first = parts.next()?;
+        let second = parts.next()?;
+        let raw = match parts.next() {
+            Some(third) => third,
+            None => second,
+        };
+        let trimmed = raw.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    })
+}
+
+/// High-contrast foreground palette for selected sidebar rows (`#04395E` Dark / `#0060C0` Light),
+/// guaranteeing >= 4.5:1 WCAG contrast across titles, subtitles, Git badges, status labels, CTX%, and icons.
+#[derive(Copy, Clone, Debug)]
+#[allow(dead_code)]
+pub struct SidebarSelectedColors {
+    pub primary_fg: ColorRgba,
+    pub secondary_fg: ColorRgba,
+    pub highlight_fg: ColorRgba,
+    pub running_fg: ColorRgba,
+    pub waiting_fg: ColorRgba,
+    pub error_fg: ColorRgba,
+    pub icon_fg: ColorRgba,
+    pub use_dark_brand_icon: bool,
+    pub on_deep_selection: bool,
+}
+
+impl SidebarSelectedColors {
+    #[inline]
+    pub fn resolve(selected: bool, panel_focused: bool, is_dark: bool) -> Option<Self> {
+        if !selected {
+            return None;
+        }
+        let tokens = if is_dark {
+            ThemeTokens::dark()
+        } else {
+            ThemeTokens::light()
+        };
+        let raw_sel_bg = if panel_focused {
+            tokens.list_active_selection_bg
+        } else {
+            tokens.list_inactive_selection_bg
+        };
+        let sel_bg = raw_sel_bg.blend_over(tokens.sidebar_bg);
+        if sel_bg.relative_luminance() < 0.25 {
+            let hl = if is_dark {
+                ColorRgba::from_rgb(0x75BEFF).ensure_min_contrast(sel_bg, 4.6)
+            } else {
+                ColorRgba::from_rgb(0xFFFFFF)
+            };
+            Some(Self {
+                primary_fg: ColorRgba::from_rgb(0xFFFFFF),
+                secondary_fg: ColorRgba::from_rgba(255, 255, 255, 209), // rgba(255,255,255,0.82)
+                highlight_fg: hl,
+                running_fg: hl,
+                waiting_fg: ColorRgba::from_rgb(0xFFCC66).ensure_min_contrast(sel_bg, 4.6),
+                error_fg: ColorRgba::from_rgb(0xFF8E8E).ensure_min_contrast(sel_bg, 4.6),
+                icon_fg: ColorRgba::from_rgb(0xFFFFFF),
+                use_dark_brand_icon: true,
+                on_deep_selection: true,
+            })
+        } else {
+            let primary = if panel_focused {
+                tokens.list_active_selection_fg.ensure_min_contrast(sel_bg, 7.0)
+            } else {
+                ColorRgba::from_rgb(0x1F1F1F).ensure_min_contrast(sel_bg, 7.0)
+            };
+            let accent_blue = ColorRgba::from_rgb(0x005FB8).ensure_min_contrast(sel_bg, 4.6);
+            Some(Self {
+                primary_fg: primary,
+                secondary_fg: ColorRgba::from_rgb(0x454545).ensure_min_contrast(sel_bg, 4.8),
+                highlight_fg: accent_blue,
+                running_fg: accent_blue,
+                waiting_fg: ColorRgba::from_rgb(0x8A5300).ensure_min_contrast(sel_bg, 4.6),
+                error_fg: ColorRgba::from_rgb(0xA80000).ensure_min_contrast(sel_bg, 4.6),
+                icon_fg: ColorRgba::from_rgb(0x1F1F1F).ensure_min_contrast(sel_bg, 7.0),
+                use_dark_brand_icon: false,
+                on_deep_selection: false,
+            })
+        }
+    }
+}
+
+/// Official VS Code solid count/tag badge (`>= 11.0px`, integer geometry, >= 5.5:1 contrast:
+/// Dark `#616161` + `#F8F8F8`, Light `#C4C4C4` + `#3B3B3B`).
+pub fn render_vscode_badge(
+    label: impl Into<SharedString>,
+    is_dark: bool,
+    on_deep_selection: bool,
+) -> Div {
+    let (bg, fg) = if on_deep_selection {
+        if is_dark {
+            (ColorRgba::from_rgb(0x4A6A8A), ColorRgba::from_rgb(0xFFFFFF))
+        } else {
+            (ColorRgba::from_rgb(0xFFFFFF), ColorRgba::from_rgb(0x005FB8))
+        }
+    } else if is_dark {
+        (ColorRgba::from_rgb(0x616161), ColorRgba::from_rgb(0xF8F8F8))
+    } else {
+        (ColorRgba::from_rgb(0xC4C4C4), ColorRgba::from_rgb(0x3B3B3B))
+    };
+
+    div()
+        .flex_shrink_0()
+        .h(sp(18.0))
+        .min_w(sp(18.0))
+        .px(sp(6.0))
+        .rounded(px(9.0))
+        .bg(rgba_color(bg))
+        .flex()
+        .items_center()
+        .justify_center()
+        .whitespace_nowrap()
+        .text_size(sp(11.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgba_color(fg))
+        .child(label.into())
+}
+
+/// Crisp integer-pixel status indicator with a 1Hz breathing halo when `is_running` is `true`
+/// and automatic high-contrast color adaptation on deep blue selected rows.
+pub fn render_live_status_indicator(
+    base_color: ColorRgba,
+    is_running: bool,
+    pulse_on: bool,
+    sel_colors: Option<SidebarSelectedColors>,
+    is_dark: bool,
+) -> AnyElement {
+    let core_col = if let Some(sel) = sel_colors
+        && sel.on_deep_selection
+    {
+        if is_running {
+            ColorRgba::from_rgb(0xFFFFFF)
+        } else {
+            ColorRgba::from_rgba(255, 255, 255, 230)
+        }
+    } else {
+        base_color
+    };
+    let _ = is_dark;
+
+    if is_running {
+        let halo_alpha = if pulse_on { 76 } else { 28 };
+        let halo_col = ColorRgba::from_rgba(core_col.r(), core_col.g(), core_col.b(), halo_alpha);
+        div()
+            .size(sp(10.0))
+            .rounded_full()
+            .flex_shrink_0()
+            .bg(rgba_color(halo_col))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .size(sp(6.0))
+                    .rounded_full()
+                    .bg(rgba_color(core_col)),
+            )
+            .into_any_element()
+    } else {
+        div()
+            .size(sp(6.0))
+            .rounded_full()
+            .flex_shrink_0()
+            .bg(rgba_color(core_col))
+            .into_any_element()
+    }
+}
 
 /// Anchored popover state for the prominent `+ Add Project` button (Local Folder / Remote SSH).
 #[derive(Clone, Debug)]

@@ -7,11 +7,14 @@ use aexus_design::ThemeTokens;
 use aexus_review::FileChangeKind;
 use gpui::{AnyElement, ClipboardItem, Context, Pixels, Point, Window};
 
-use super::MultibufferView;
 use super::actions::GitFileOp;
 use super::virtual_list::{EditTarget, NoteComposerTarget};
+use super::{MultibufferView, PendingDiscardConfirm};
 use crate::assets::icon;
-use crate::components::{ContextMenuSpec, render_context_menu, reveal_in_file_manager};
+use crate::components::{
+    ConfirmModalSpec, ContextMenuSpec, ModalButton, ModalTone, render_confirm_modal,
+    render_context_menu, reveal_in_file_manager,
+};
 
 #[derive(Clone, Debug)]
 pub(crate) enum DiffContextMenuTarget {
@@ -157,6 +160,7 @@ impl MultibufferView {
                     if self.scope != DiffScope::Staged {
                         let disc_path = resource.path.clone();
                         let disc_rel = rel_path.clone();
+                        let untracked = *change_kind == Some(FileChangeKind::Untracked);
                         spec = spec.danger_with_icon(
                             "ctx-discard-file",
                             "Discard Changes",
@@ -164,13 +168,12 @@ impl MultibufferView {
                             Option::<&str>::None,
                             cx.listener(move |this, _ev, _w, cx| {
                                 this.context_menu = None;
-                                this.run_git_file_op(
-                                    GitFileOp::Discard,
-                                    disc_path.clone(),
-                                    format!("Discarded changes in {disc_rel}"),
-                                    true,
-                                    cx,
-                                );
+                                this.discard_confirm = Some(PendingDiscardConfirm {
+                                    full_path: disc_path.clone(),
+                                    rel_path: disc_rel.clone(),
+                                    untracked,
+                                });
+                                cx.notify();
                             }),
                         );
                     }
@@ -332,5 +335,78 @@ impl MultibufferView {
         }
 
         render_context_menu(spec, theme, &self.context_menu_nav, window, cx.entity_id())
+    }
+
+    pub(crate) fn render_discard_confirm_modal(
+        &self,
+        pending: &PendingDiscardConfirm,
+        window: &mut Window,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let ent = cx.entity().clone();
+        let (ec_esc, ec_cancel, ec_confirm) = (ent.clone(), ent.clone(), ent);
+        let full_path = pending.full_path.clone();
+        let rel_path = pending.rel_path.clone();
+        let untracked = pending.untracked;
+
+        let title = if untracked {
+            format!("Delete Untracked File '{rel_path}'?")
+        } else {
+            format!("Discard Changes in '{rel_path}'?")
+        };
+        let body = if untracked {
+            "This untracked file will be permanently deleted from disk. This action cannot be undone."
+        } else {
+            "All unstaged edits to this file will be permanently discarded. This action cannot be undone."
+        };
+        let confirm_label = if untracked {
+            "Delete File"
+        } else {
+            "Discard Changes"
+        };
+
+        let spec = ConfirmModalSpec::new(
+            "multibuffer-discard-confirm-modal",
+            ModalTone::Warning,
+            title,
+            body,
+            move |_, cx| {
+                ec_esc.update(cx, |this, cx| {
+                    this.discard_confirm = None;
+                    cx.notify();
+                });
+            },
+        )
+        .bounds_registry(self.ctx.bounds_registry.clone())
+        .restore_focus(Some(self.focus_handle.clone()))
+        .button(ModalButton::secondary(
+            "multibuffer-discard-cancel-btn",
+            "Cancel",
+            move |_, cx| {
+                ec_cancel.update(cx, |this, cx| {
+                    this.discard_confirm = None;
+                    cx.notify();
+                });
+            },
+        ))
+        .button(ModalButton::danger(
+            "multibuffer-discard-confirm-btn",
+            confirm_label,
+            move |_, cx| {
+                ec_confirm.update(cx, |this, cx| {
+                    this.discard_confirm = None;
+                    this.run_git_file_op(
+                        GitFileOp::Discard,
+                        full_path.clone(),
+                        format!("Discarded changes in {rel_path}"),
+                        true,
+                        cx,
+                    );
+                });
+            },
+        ));
+
+        render_confirm_modal(spec, theme, &self.modal_nav, window)
     }
 }

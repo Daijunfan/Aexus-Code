@@ -8,9 +8,10 @@ use gpui::{
 };
 use uuid::Uuid;
 
-use super::virtual_list::{INLINE_COMPOSER_HEIGHT_PX, NoteComposerTarget};
+use super::virtual_list::{NoteComposerTarget, RowGrid};
 use super::{MultibufferView, PendingFocusInput};
 use crate::assets::{codicon, icon};
+use crate::components::tree_row::ensure_wcag_contrast;
 use crate::theme::{ICON_BADGE_PX, hsla_color, mono_font, rgba_color, sp};
 
 impl MultibufferView {
@@ -214,6 +215,12 @@ impl MultibufferView {
             .map(|b| b.list_notes().to_vec())
             .unwrap_or_default();
 
+        let drawer_muted = ensure_wcag_contrast(theme.text_muted, theme.sidebar_bg, 4.55);
+        let drawer_sec = ensure_wcag_contrast(theme.text_secondary, theme.sidebar_bg, 4.8);
+        let drawer_err = ensure_wcag_contrast(theme.status_error, theme.sidebar_bg, 4.65);
+        let note_link_fg = ensure_wcag_contrast(theme.accent, theme.editor_bg, 4.8);
+        let note_close_fg = ensure_wcag_contrast(theme.text_muted, theme.editor_bg, 4.55);
+
         let mut list = div()
             .id("review-basket-drawer")
             .w_full()
@@ -260,7 +267,7 @@ impl MultibufferView {
                                     .items_center()
                                     .gap(sp(4.0))
                                     .text_size(sp(11.0))
-                                    .text_color(rgba_color(theme.text_secondary))
+                                    .text_color(rgba_color(drawer_sec))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _ev, _w, cx| {
@@ -270,7 +277,7 @@ impl MultibufferView {
                                     .child(codicon(
                                         icon::COPY,
                                         ICON_BADGE_PX,
-                                        hsla_color(theme.text_secondary),
+                                        hsla_color(drawer_sec),
                                     ))
                                     .child("Copy Markdown"),
                             )
@@ -287,7 +294,7 @@ impl MultibufferView {
                                         .items_center()
                                         .gap(sp(4.0))
                                         .text_size(sp(11.0))
-                                        .text_color(rgba_color(theme.status_error))
+                                        .text_color(rgba_color(drawer_err))
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(|this, _ev, _w, cx| {
@@ -297,7 +304,7 @@ impl MultibufferView {
                                         .child(codicon(
                                             icon::TRASH,
                                             ICON_BADGE_PX,
-                                            hsla_color(theme.status_error),
+                                            hsla_color(drawer_err),
                                         ))
                                         .child("Clear"),
                                 )
@@ -309,8 +316,8 @@ impl MultibufferView {
             list = list.child(
                 div()
                     .py(sp(4.0))
-                    .text_size(sp(11.5))
-                    .text_color(rgba_color(theme.text_muted))
+                    .text_size(sp(12.0))
+                    .text_color(rgba_color(drawer_muted))
                     .child("No review notes yet. Click `+` in the line gutter or press ⇧⌥⌘C on any hunk."),
             );
         } else {
@@ -352,7 +359,7 @@ impl MultibufferView {
                                         .flex_shrink_0()
                                         .font(mono_font())
                                         .text_size(sp(11.0))
-                                        .text_color(rgba_color(theme.border_focus))
+                                        .text_color(rgba_color(note_link_fg))
                                         .child(SharedString::from(format!("{rel}:{}", note.line))),
                                 )
                                 .child(
@@ -387,7 +394,7 @@ impl MultibufferView {
                                 .child(codicon(
                                     icon::CLOSE,
                                     ICON_BADGE_PX,
-                                    hsla_color(theme.text_muted),
+                                    hsla_color(note_close_fg),
                                 )),
                         ),
                 );
@@ -401,18 +408,21 @@ impl MultibufferView {
         &self,
         rel_path: &str,
         line_1based: usize,
+        grid: RowGrid,
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let comp_accent = ensure_wcag_contrast(theme.accent, theme.sidebar_bg, 4.8);
+        let comp_muted = ensure_wcag_contrast(theme.text_muted, theme.sidebar_bg, 4.55);
         div()
             .id("inline-note-composer-row")
             .flex_shrink_0()
             .w_full()
-            .h(sp(INLINE_COMPOSER_HEIGHT_PX))
+            .h(grid.row_h)
             .overflow_hidden()
-            .pl(sp(24.0))
-            .pr(sp(12.0))
-            .py(sp(6.0))
+            .pl(grid.snap(24.0))
+            .pr(grid.snap(12.0))
+            .py(grid.snap(6.0))
             .bg(rgba_color(theme.sidebar_bg))
             .border_l_2()
             .border_b_1()
@@ -420,7 +430,7 @@ impl MultibufferView {
             .flex()
             .flex_col()
             .justify_between()
-            .gap(sp(4.0))
+            .gap(grid.snap(4.0))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
@@ -431,14 +441,14 @@ impl MultibufferView {
                         div()
                             .flex()
                             .items_center()
-                            .gap(sp(6.0))
+                            .gap(grid.snap(6.0))
                             .text_size(sp(11.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgba_color(theme.text_primary))
                             .child(codicon(
                                 icon::EDIT,
                                 ICON_BADGE_PX,
-                                hsla_color(theme.border_focus),
+                                hsla_color(comp_accent),
                             ))
                             .child(SharedString::from(format!(
                                 "Review Note @ {rel_path}:{line_1based}"
@@ -448,13 +458,13 @@ impl MultibufferView {
                         div()
                             .flex()
                             .items_center()
-                            .gap(sp(6.0))
+                            .gap(grid.snap(6.0))
                             .child(
                                 div()
                                     .id("inline-note-save-btn")
                                     .cursor_pointer()
-                                    .h(sp(20.0))
-                                    .px(sp(8.0))
+                                    .h(grid.snap(20.0))
+                                    .px(grid.snap(8.0))
                                     .rounded(px(4.0))
                                     .bg(rgba_color(theme.button_bg))
                                     .hover(|s| s.bg(rgba_color(theme.button_hover_bg)))
@@ -476,14 +486,14 @@ impl MultibufferView {
                                 div()
                                     .id("inline-note-cancel-btn")
                                     .cursor_pointer()
-                                    .h(sp(20.0))
-                                    .px(sp(6.0))
+                                    .h(grid.snap(20.0))
+                                    .px(grid.snap(6.0))
                                     .rounded(px(4.0))
                                     .hover(|s| s.bg(rgba_color(theme.list_hover_bg)))
                                     .flex()
                                     .items_center()
                                     .text_size(sp(11.0))
-                                    .text_color(rgba_color(theme.text_muted))
+                                    .text_color(rgba_color(comp_muted))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _ev, window, cx| {

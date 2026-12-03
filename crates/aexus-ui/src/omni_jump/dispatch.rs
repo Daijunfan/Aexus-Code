@@ -88,12 +88,14 @@ pub(super) fn render_highlighted_text(
     font_px: f32,
     bold_base: bool,
 ) -> Div {
+    let same_ink = !ranges.is_empty() && normal_fg.to_rgb_u32() == match_fg.to_rgb_u32();
     let base = div()
         .min_w_0()
         .overflow_hidden()
         .whitespace_nowrap()
+        .truncate()
         .text_size(sp(font_px))
-        .font_weight(if bold_base {
+        .font_weight(if bold_base && !same_ink {
             FontWeight::MEDIUM
         } else {
             FontWeight::NORMAL
@@ -102,6 +104,7 @@ pub(super) fn render_highlighted_text(
     if ranges.is_empty() {
         return base.child(SharedString::from(text.to_owned()));
     }
+    let emph_bg = same_ink.then(|| hsla_color(ColorRgba::from_rgba(255, 255, 255, 48)));
     let highlights: Vec<(Range<usize>, HighlightStyle)> = ranges
         .iter()
         .filter_map(|r| {
@@ -111,7 +114,12 @@ pub(super) fn render_highlighted_text(
                     s..e,
                     HighlightStyle {
                         color: Some(hsla_color(match_fg)),
-                        font_weight: Some(FontWeight::SEMIBOLD),
+                        background_color: emph_bg,
+                        font_weight: Some(if same_ink {
+                            FontWeight::BOLD
+                        } else {
+                            FontWeight::SEMIBOLD
+                        }),
                         ..Default::default()
                     },
                 )

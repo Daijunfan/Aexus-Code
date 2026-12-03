@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use aexus_design::ColorRgba;
 use gpui::prelude::*;
 use gpui::{
     Bounds, ContentMask, Context, ElementInputHandler, MouseButton, MouseDownEvent, MouseMoveEvent,
@@ -12,6 +13,7 @@ use gpui::{
 use super::{NativeTextInput, TextInputEvent, plain_run};
 use crate::actions::{EditorCopy, EditorCut, EditorPaste, EditorRedo, EditorSelectAll, EditorUndo};
 use crate::assets::{codicon, icon};
+use crate::components::tree_row::{composite_rgba_over, ensure_wcag_contrast, snap_px_f32};
 use crate::theme::{ICON_BADGE_PX, hsla_color, mono_font, rgba_color, sp, ui_font, zoom_from_window};
 use crate::ui_utils::clamp_char_boundary;
 
@@ -74,12 +76,31 @@ impl Render for NativeTextInput {
         let scroll_slot = Arc::clone(&self.scroll_x);
         let active_flag = Arc::clone(&self.input_handler_active);
         let (fh_paint, entity) = (self.focus_handle.clone(), cx.entity());
-        let (text_fg, ph_fg, caret_col, sel_col, ime_accent) = (
-            hsla_color(t.text_primary),
-            hsla_color(t.input_placeholder),
-            rgba_color(t.border_focus),
+
+        let eff_input_bg = composite_rgba_over(t.input_bg, t.surface_1);
+        let sel_bg_rgb = composite_rgba_over(t.selection_bg, eff_input_bg);
+        let text_rgb = ensure_wcag_contrast(t.text_primary, eff_input_bg, 4.8);
+        let sel_text_rgb = if t.appearance.is_dark() {
+            ColorRgba::from_rgb(0xFFFFFF)
+        } else {
+            ensure_wcag_contrast(t.text_strong, sel_bg_rgb, 7.0)
+        };
+        let ph_rgb = ensure_wcag_contrast(t.input_placeholder, eff_input_bg, 4.55);
+        let caret_rgb = if t.appearance.is_dark() {
+            ensure_wcag_contrast(ColorRgba::from_rgb(0xAEAFAD), eff_input_bg, 6.0)
+        } else {
+            ColorRgba::from_rgb(0x000000)
+        };
+        let ime_accent_rgb = ensure_wcag_contrast(t.accent, eff_input_bg, 4.55);
+        let icon_muted_fg = hsla_color(ensure_wcag_contrast(t.text_muted, eff_input_bg, 4.55));
+
+        let (text_fg, sel_text_fg, ph_fg, caret_col, sel_col, ime_accent) = (
+            hsla_color(text_rgb),
+            hsla_color(sel_text_rgb),
+            hsla_color(ph_rgb),
+            rgba_color(caret_rgb),
             rgba_color(t.selection_bg),
-            hsla_color(t.border_focus),
+            hsla_color(ime_accent_rgb),
         );
 
         let text_canvas = div()
@@ -107,18 +128,34 @@ impl Render for NativeTextInput {
                         } else {
                             active_flag.store(false, Ordering::Relaxed);
                         }
+                        let scale = window.scale_factor().max(1.0);
                         let z = zoom_from_window(window).max(0.5);
                         let font_px = px(base_font_px * z);
                         let box_w = f32::from(bounds.size.width).max(0.0);
                         let box_h = f32::from(bounds.size.height).max(0.0);
-                        let line_h_f32 = (base_font_px * 1.45 * z)
-                            .round()
-                            .max(13.0)
-                            .min(box_h.max(12.0));
+                        let line_h_f32 = snap_px_f32(
+                            (base_font_px * 1.45 * z)
+                                .round()
+                                .max(13.0)
+                                .min(box_h.max(12.0)),
+                            scale,
+                        );
                         let line_h_px = px(line_h_f32);
-                        let text_y = bounds.origin.y + px(((box_h - line_h_f32) * 0.5).max(0.0));
-                        let caret_inset = (1.5 * z).min((line_h_f32 - 10.0).max(0.0) * 0.5);
-                        let caret_h = px((line_h_f32 - caret_inset * 2.0).max(10.0));
+                        let text_y_f32 = snap_px_f32(
+                            f32::from(bounds.origin.y) + ((box_h - line_h_f32) * 0.5).max(0.0),
+                            scale,
+                        );
+                        let text_y = px(text_y_f32);
+                        let caret_inset = snap_px_f32(
+                            (1.5 * z).min((line_h_f32 - 10.0).max(0.0) * 0.5),
+                            scale,
+                        );
+                        let caret_h = px(snap_px_f32(
+                            (line_h_f32 - caret_inset * 2.0).max(10.0),
+                            scale,
+                        ));
+                        let caret_w = px(snap_px_f32((1.5 * z).max(1.0), scale).max(1.0));
+                        let origin_x0 = snap_px_f32(f32::from(bounds.origin.x), scale);
                         let font = if use_mono { mono_font() } else { ui_font() };
 
                         window.with_content_mask(Some(ContentMask { bounds }), |window| {
@@ -134,7 +171,7 @@ impl Render for NativeTextInput {
                                         None,
                                     );
                                     let _ = shaped.paint(
-                                        point(bounds.origin.x, text_y),
+                                        point(px(origin_x0), text_y),
                                         line_h_px,
                                         window,
                                         cx,
@@ -143,8 +180,8 @@ impl Render for NativeTextInput {
                                 if focused && caret_vis {
                                     window.paint_quad(fill(
                                         Bounds::new(
-                                            point(bounds.origin.x, text_y + px(caret_inset)),
-                                            size(px(1.5), caret_h),
+                                            point(px(origin_x0), px(snap_px_f32(text_y_f32 + caret_inset, scale))),
+                                            size(caret_w, caret_h),
                                         ),
                                         caret_col,
                                     ));
@@ -152,6 +189,8 @@ impl Render for NativeTextInput {
                                 return;
                             }
 
+                            let has_active_sel =
+                                focused && !sel_range.is_empty() && marked_range.is_none();
                             let mut runs = Vec::with_capacity(3);
                             if let Some(ref m) = marked_range {
                                 let ms = clamp_char_boundary(&text_str, m.start);
@@ -174,6 +213,23 @@ impl Render for NativeTextInput {
                                 if me < text_str.len() {
                                     runs.push(plain_run(
                                         text_str.len() - me,
+                                        font.clone(),
+                                        text_fg,
+                                        None,
+                                    ));
+                                }
+                            } else if has_active_sel {
+                                let s = clamp_char_boundary(&text_str, sel_range.start);
+                                let e = clamp_char_boundary(&text_str, sel_range.end).max(s);
+                                if s > 0 {
+                                    runs.push(plain_run(s, font.clone(), text_fg, None));
+                                }
+                                if e > s {
+                                    runs.push(plain_run(e - s, font.clone(), sel_text_fg, None));
+                                }
+                                if e < text_str.len() {
+                                    runs.push(plain_run(
+                                        text_str.len() - e,
                                         font.clone(),
                                         text_fg,
                                         None,
@@ -208,16 +264,24 @@ impl Render for NativeTextInput {
                                 *g = scroll_x;
                             }
 
-                            let origin_x = bounds.origin.x - px(scroll_x);
-                            if focused && !sel_range.is_empty() && marked_range.is_none() {
+                            let origin_x_f32 =
+                                snap_px_f32(f32::from(bounds.origin.x) - scroll_x, scale);
+                            let origin_x = px(origin_x_f32);
+                            if has_active_sel {
                                 let s = clamp_char_boundary(&text_str, sel_range.start);
                                 let e = clamp_char_boundary(&text_str, sel_range.end).max(s);
-                                let sx0 = shaped.x_for_index(s);
-                                let sx1 = shaped.x_for_index(e);
+                                let sx0 = snap_px_f32(
+                                    origin_x_f32 + f32::from(shaped.x_for_index(s)),
+                                    scale,
+                                );
+                                let sx1 = snap_px_f32(
+                                    origin_x_f32 + f32::from(shaped.x_for_index(e)),
+                                    scale,
+                                );
                                 window.paint_quad(fill(
                                     Bounds::new(
-                                        point(origin_x + sx0, text_y),
-                                        size((sx1 - sx0).max(px(2.0)), line_h_px),
+                                        point(px(sx0), text_y),
+                                        size(px((sx1 - sx0).max(2.0)), line_h_px),
                                     ),
                                     sel_col,
                                 ));
@@ -227,10 +291,12 @@ impl Render for NativeTextInput {
                                 && caret_vis
                                 && (sel_range.is_empty() || marked_range.is_some())
                             {
+                                let cx_snapped = snap_px_f32(origin_x_f32 + caret_x, scale);
+                                let cy_snapped = snap_px_f32(text_y_f32 + caret_inset, scale);
                                 window.paint_quad(fill(
                                     Bounds::new(
-                                        point(origin_x + px(caret_x), text_y + px(caret_inset)),
-                                        size(px(1.5), caret_h),
+                                        point(px(cx_snapped), px(cy_snapped)),
+                                        size(caret_w, caret_h),
                                     ),
                                     caret_col,
                                 ));
@@ -345,11 +411,12 @@ impl Render for NativeTextInput {
             );
 
         if let Some(ic) = self.options.leading_icon {
-            root = root.child(codicon(ic, 13.0, hsla_color(t.text_muted)));
+            root = root.child(codicon(ic, 13.0, icon_muted_fg));
         }
         root = root.child(text_canvas);
         if show_clear {
             let hover_bg = rgba_color(t.toolbar_hover_bg);
+            let active_bg = rgba_color(t.toolbar_active_bg);
             root = root.child(
                 div()
                     .id(SharedString::from(format!("{}-clear", self.options.id)))
@@ -361,6 +428,7 @@ impl Render for NativeTextInput {
                     .justify_center()
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover_bg))
+                    .active(move |s| s.bg(active_bg))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, window, cx| {
@@ -379,7 +447,7 @@ impl Render for NativeTextInput {
                             cx.notify();
                         }),
                     )
-                    .child(codicon(icon::CLOSE, ICON_BADGE_PX, hsla_color(t.text_muted))),
+                    .child(codicon(icon::CLOSE, ICON_BADGE_PX, icon_muted_fg)),
             );
         }
         root

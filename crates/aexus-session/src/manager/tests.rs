@@ -7,8 +7,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use aexus_contract::{
-    ContextChip, ContextChipKind, EngineKind, HostId, SessionEventKind, SessionOverrideRecord,
-    SessionRuntimeMode, SessionState, ThinkingEffort, WorkspaceId,
+    ContextChip, ContextChipKind, EngineKind, HostId, HostSource, HostSpec, OsKind,
+    SessionEventKind, SessionId, SessionOverrideRecord, SessionRuntimeMode, SessionState,
+    SessionSummary, TerminalId, ThinkingEffort, WorkspaceId,
 };
 use anyhow::Result;
 use tokio::sync::{Mutex, mpsc};
@@ -17,8 +18,10 @@ use super::{CreateSessionParams, SessionListFilter, SessionManager};
 use crate::adapters::{AdapterEvent, EngineRuntime, TurnCommand, TurnHandle, TurnRequest};
 use crate::discovery::EngineProbeCache;
 use crate::discovery::local::{
-    DiscoveredSession, discovered_session_id, discovered_session_id_for_host,
+    DiscoveredSession, LocalLiveSessionActivity, discovered_session_id,
+    discovered_session_id_for_host,
 };
+use crate::discovery::remote::RemoteLiveSessionActivity;
 
 struct FakeRuntime {
     starts: Arc<AtomicUsize>,
@@ -680,4 +683,597 @@ async fn reported_title_override_precedence_and_bind_dedup() {
     tokio::task::yield_now().await;
     let rem_id = discovered_session_id_for_host(&HostId::new("gpu-box"), EngineKind::Codex, "rem-codex-1");
     assert!(mgr.get(&rem_id).await.is_some());
+}
+
+#[tokio::test]
+async fn external_live_activity_tracks_all_8_engines_pid_turn_completion_reload_and_bound_recovery() {
+    use std::collections::HashSet;
+
+    let dir = std::env::temp_dir().join(format!("aexus-ext-live-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let claude_jsonl = dir.join("claude-live-turn.jsonl");
+    std::fs::write(
+        &claude_jsonl,
+        concat!(
+            "{\"type\":\"user\",\"uuid\":\"u1\",\"sessionId\":\"cl-live-1\",\"cwd\":\"/tmp/proj\",\"timestamp\":\"2026-05-05T10:00:00Z\",\"message\":{\"content\":\"Analyze race\"}}\n",
+            "{\"type\":\"assistant\",\"uuid\":\"a1\",\"sessionId\":\"cl-live-1\",\"timestamp\":\"2026-05-05T10:00:01Z\",\"message\":{\"content\":\"Partial answer...\"}}\n"
+        ),
+    )
+    .unwrap();
+
+    let mgr = SessionManager::new();
+    let claude_disc = DiscoveredSession {
+        engine: EngineKind::Claude,
+        external_session_id: "cl-live-1".to_owned(),
+        title: "Claude Live Turn".to_owned(),
+        cwd: "/tmp/proj".to_owned(),
+        created_at_ms: 1_000,
+        updated_at_ms: 2_000,
+        source_path: Some(claude_jsonl.clone()),
+    };
+    let codex_uuid = "11111111-2222-3333-4444-555555555555";
+    let codex_disc = DiscoveredSession {
+        engine: EngineKind::Codex,
+        external_session_id: codex_uuid.to_owned(),
+        title: "Codex Live Turn".to_owned(),
+        cwd: "/tmp/proj".to_owned(),
+        created_at_ms: 1_000,
+        updated_at_ms: 2_500,
+        source_path: None,
+    };
+
+    // 1. Live non-Codex + Codex sessions enter active table with PID and last_activity_at_ms
+    assert!(
+        mgr.set_local_external_activity(vec![
+            LocalLiveSessionActivity {
+                session: claude_disc.clone(),
+                pid: Some(4242),
+                last_activity_at_ms: 5_000,
+            },
+            LocalLiveSessionActivity {
+                session: codex_disc,
+                pid: Some(5353),
+                last_activity_at_ms: 6_000,
+            },
+        ])
+        .await
+    );
+
+    let claude_sid = discovered_session_id(EngineKind::Claude, "cl-live-1");
+    let codex_sid = discovered_session_id(EngineKind::Codex, codex_uuid);
+    let claude_sum = mgr.get(&claude_sid).await.unwrap();
+    assert_eq!(claude_sum.state, SessionState::Running);
+    assert_eq!(claude_sum.pid, Some(4242));
+    assert_eq!(claude_sum.last_activity_at_ms, Some(5_000));
+    assert!(mgr.external_session_running(&claude_sum));
+    assert!(mgr.codex_session_running(&claude_sum));
+    assert_eq!(mgr.external_session_pid(&claude_sum), Some(4242));
+    assert!(
+        !mgr.codex_writer_active(&claude_sum),
+        "codex_writer_active must stay strictly false for non-Codex engines"
+    );
+    assert!(mgr.external_writer_active(&claude_sum));
+
+    let codex_sum = mgr.get(&codex_sid).await.unwrap();
+    assert!(mgr.codex_writer_active(&codex_sum));
+    assert_eq!(mgr.active_summaries(&HashSet::new()).await.len(), 2);
+
+    // Lifecycle mutations preserve Running overlay while external turn is live
+    let pinned = mgr.pin(&claude_sid, true).await.unwrap();
+    assert_eq!(pinned.state, SessionState::Running);
+    assert_eq!(pinned.pid, Some(4242));
+
+    // Concurrent send & permanent delete are safely blocked while external turn is active
+    assert!(mgr.send(&claude_sid, "collide".to_owned(), vec![]).await.is_err());
+    assert!(mgr.delete_permanent(&claude_sid, false).await.is_err());
+
+    // Mid-turn partial history load
+    let mid_events = mgr.history(&claude_sid, None, None).await.unwrap();
+    assert_eq!(mid_events.len(), 2);
+    let mid_tokens = mgr.get(&claude_sid).await.unwrap().context_used_tokens;
+    assert!(mid_tokens > 0);
+
+    // 2. Turn finishes on disk with full A1 + Turn 2, then drops out of live activity
+    std::fs::write(
+        &claude_jsonl,
+        concat!(
+            "{\"type\":\"user\",\"uuid\":\"u1\",\"sessionId\":\"cl-live-1\",\"cwd\":\"/tmp/proj\",\"timestamp\":\"2026-05-05T10:00:00Z\",\"message\":{\"content\":\"Analyze race\"}}\n",
+            "{\"type\":\"assistant\",\"uuid\":\"a1\",\"sessionId\":\"cl-live-1\",\"timestamp\":\"2026-05-05T10:00:04Z\",\"message\":{\"content\":\"Partial answer... full root cause fixed cleanly.\"}}\n",
+            "{\"type\":\"user\",\"uuid\":\"u2\",\"sessionId\":\"cl-live-1\",\"cwd\":\"/tmp/proj\",\"timestamp\":\"2026-05-05T10:00:05Z\",\"message\":{\"content\":\"Verify tests\"}}\n",
+            "{\"type\":\"assistant\",\"uuid\":\"a2\",\"sessionId\":\"cl-live-1\",\"timestamp\":\"2026-05-05T10:00:08Z\",\"message\":{\"content\":\"All 8 engine transitions verified.\"}}\n"
+        ),
+    )
+    .unwrap();
+    assert!(mgr.set_local_external_activity(Vec::new()).await);
+
+    let after_done = mgr.get(&claude_sid).await.unwrap();
+    assert_eq!(after_done.state, SessionState::Idle);
+    assert_eq!(after_done.pid, None);
+
+    let reloaded = mgr.history(&claude_sid, None, None).await.unwrap();
+    assert_eq!(reloaded.len(), 4);
+    assert_eq!(reloaded[0].seq, 1);
+    assert_eq!(reloaded[1].seq, 2);
+    assert_eq!(reloaded[2].seq, 3);
+    assert_eq!(reloaded[3].seq, 4);
+    assert!(matches!(
+        &reloaded[1].kind,
+        SessionEventKind::AssistantDone { text, .. } if text.contains("full root cause fixed cleanly")
+    ));
+    assert!(mgr.get(&claude_sid).await.unwrap().context_used_tokens > mid_tokens);
+
+    // 3. Newly created WebView/PTY session bound via bind_external_id recovers disk transcript
+    let bound_jsonl = dir.join("webview-bound.jsonl");
+    std::fs::write(
+        &bound_jsonl,
+        "{\"type\":\"user\",\"uuid\":\"wu1\",\"sessionId\":\"wv-ext-9\",\"cwd\":\"/tmp/proj\",\"timestamp\":\"2026-05-05T11:00:00Z\",\"message\":{\"content\":\"From WebView\"}}\n{\"type\":\"assistant\",\"uuid\":\"wa1\",\"sessionId\":\"wv-ext-9\",\"timestamp\":\"2026-05-05T11:00:02Z\",\"message\":{\"content\":\"WebView reply persisted\"}}\n",
+    )
+    .unwrap();
+    mgr.merge_discovered_sessions(vec![DiscoveredSession {
+        engine: EngineKind::Claude,
+        external_session_id: "wv-ext-9".to_owned(),
+        title: "WebView Disk".to_owned(),
+        cwd: "/tmp/proj".to_owned(),
+        created_at_ms: 100,
+        updated_at_ms: 200,
+        source_path: Some(bound_jsonl),
+    }])
+    .await;
+    let created = mgr.create(mk_params(EngineKind::Claude, None, None)).await;
+    mgr.bind_external_id(&created.id, "wv-ext-9".to_owned())
+        .await
+        .unwrap();
+    let recovered = mgr.history(&created.id, None, None).await.unwrap();
+    assert_eq!(recovered.len(), 2);
+    assert!(matches!(
+        &recovered[1].kind,
+        SessionEventKind::AssistantDone { text, .. } if text == "WebView reply persisted"
+    ));
+
+    // 4. Remote multi-engine activity + host endpoint change clears stale remote activity
+    let rem_host = HostId::new("cloud-gpu-1");
+    mgr.register_host_spec(HostSpec {
+        id: rem_host.clone(),
+        alias: "cloud-gpu-1".to_owned(),
+        name: "Cloud GPU 1".to_owned(),
+        hostname: "10.0.0.10".to_owned(),
+        port: 22,
+        user: Some("ubuntu".to_owned()),
+        identity_file: None,
+        os: OsKind::Ubuntu,
+        default_dir: None,
+        source: HostSource::User,
+        proxy_jump: None,
+    });
+    assert!(
+        mgr.update_remote_codex_activity(
+            &rem_host,
+            vec![DiscoveredSession {
+                engine: EngineKind::Antigravity,
+                external_session_id: "agy-rem-1".to_owned(),
+                title: "Remote Antigravity".to_owned(),
+                cwd: "/workspace".to_owned(),
+                created_at_ms: 10,
+                updated_at_ms: 20,
+                source_path: None,
+            }],
+        )
+        .await
+    );
+    let rem_agy_id =
+        discovered_session_id_for_host(&rem_host, EngineKind::Antigravity, "agy-rem-1");
+    assert_eq!(
+        mgr.get(&rem_agy_id).await.unwrap().state,
+        SessionState::Running
+    );
+    mgr.register_host_spec(HostSpec {
+        id: rem_host.clone(),
+        alias: "cloud-gpu-1".to_owned(),
+        name: "Cloud GPU 1".to_owned(),
+        hostname: "10.0.0.99".to_owned(),
+        port: 2222,
+        user: Some("ubuntu".to_owned()),
+        identity_file: None,
+        os: OsKind::Ubuntu,
+        default_dir: None,
+        source: HostSource::User,
+        proxy_jump: None,
+    });
+    assert_eq!(
+        mgr.get(&rem_agy_id).await.unwrap().state,
+        SessionState::Idle,
+        "changing SSH endpoint must drop stale remote running flag"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn live_activity_delta_threshold_metadata_upgrade_and_remote_alias_matching() {
+    let mgr = SessionManager::new();
+    let ext_id = "claude-step-stream-1";
+    let sid = discovered_session_id(EngineKind::Claude, ext_id);
+
+    let mk_disc = |title: &str, cwd: &str, updated_at_ms: i64| DiscoveredSession {
+        engine: EngineKind::Claude,
+        external_session_id: ext_id.to_owned(),
+        title: title.to_owned(),
+        cwd: cwd.to_owned(),
+        created_at_ms: 1_000,
+        updated_at_ms,
+        source_path: None,
+    };
+
+    // 1. Initial placeholder live discovery enters active set -> changed == true
+    assert!(
+        mgr.set_local_external_activity(vec![LocalLiveSessionActivity {
+            session: mk_disc("Claude Session", "~", 10_000),
+            pid: Some(15116),
+            last_activity_at_ms: 10_000,
+        }])
+        .await
+    );
+
+    // 2. Sub-threshold (< 1_500ms) activity jitter with identical PID & metadata -> changed == false
+    assert!(
+        !mgr.set_local_external_activity(vec![LocalLiveSessionActivity {
+            session: mk_disc("Claude Session", "~", 10_000),
+            pid: Some(15116),
+            last_activity_at_ms: 10_800,
+        }])
+        .await
+    );
+
+    // 3. Step advancement >= 1_500ms + upgraded title & real CWD -> changed == true
+    assert!(
+        mgr.set_local_external_activity(vec![LocalLiveSessionActivity {
+            session: mk_disc("Fix Running Session Bug", "/tmp/aexus-proj", 10_000),
+            pid: Some(15116),
+            last_activity_at_ms: 13_000,
+        }])
+        .await
+    );
+    let live_sum = mgr.get(&sid).await.unwrap();
+    assert_eq!(live_sum.state, SessionState::Running);
+    assert_eq!(live_sum.pid, Some(15116));
+    assert_eq!(live_sum.title, "Fix Running Session Bug");
+    assert_eq!(live_sum.cwd, "/tmp/aexus-proj");
+    assert_eq!(live_sum.last_activity_at_ms, Some(13_000));
+
+    // Mark in-memory turns present (append_local_notice) and simulate lingering Running/pid
+    mgr.append_local_notice(&sid, "note".to_owned()).await.unwrap();
+    {
+        let mut guard = mgr.sessions.lock().await;
+        let m = guard.get_mut(&sid).unwrap();
+        m.summary.state = SessionState::Running;
+        m.summary.pid = Some(15116);
+    }
+
+    // 4. Turn ends (ended_keys) -> resets in-memory state to Idle and clears stale PID immediately
+    assert!(mgr.set_local_external_activity(Vec::new()).await);
+    let ended_sum = mgr.get(&sid).await.unwrap();
+    assert_eq!(ended_sum.state, SessionState::Idle);
+    assert_eq!(ended_sum.pid, None);
+
+    // 5. Remote HostSpec alias (bupt208) vs canonical ID (host-uuid-208) resolution
+    let spec_id = HostId::new("host-uuid-208");
+    let alias_id = HostId::new("bupt208");
+    mgr.register_host_spec(HostSpec {
+        id: spec_id.clone(),
+        alias: "bupt208".to_owned(),
+        name: "BUPT 208".to_owned(),
+        hostname: "10.112.208.1".to_owned(),
+        port: 22,
+        user: Some("djf".to_owned()),
+        identity_file: None,
+        os: OsKind::Ubuntu,
+        default_dir: None,
+        source: HostSource::User,
+        proxy_jump: None,
+    });
+    mgr.merge_discovered_sessions_for_host(
+        alias_id.clone(),
+        vec![DiscoveredSession {
+            engine: EngineKind::Opencode,
+            external_session_id: "oc-rem-9".to_owned(),
+            title: "Remote OpenCode".to_owned(),
+            cwd: "/home/djf/work".to_owned(),
+            created_at_ms: 1_000,
+            updated_at_ms: 2_000,
+            source_path: None,
+        }],
+    )
+    .await;
+    let alias_sid = discovered_session_id_for_host(&alias_id, EngineKind::Opencode, "oc-rem-9");
+
+    assert!(
+        mgr.update_remote_live_activity(
+            &spec_id,
+            vec![RemoteLiveSessionActivity {
+                session: DiscoveredSession {
+                    engine: EngineKind::Opencode,
+                    external_session_id: "oc-rem-9".to_owned(),
+                    title: "Remote OpenCode".to_owned(),
+                    cwd: "/home/djf/work".to_owned(),
+                    created_at_ms: 1_000,
+                    updated_at_ms: 5_000,
+                    source_path: None,
+                },
+                pid: Some(28801),
+                last_activity_at_ms: 5_000,
+            }],
+        )
+        .await
+    );
+    let rem_live = mgr.get(&alias_sid).await.unwrap();
+    assert_eq!(rem_live.state, SessionState::Running);
+    assert_eq!(rem_live.pid, Some(28801));
+
+    assert!(mgr.clear_remote_external_activity(&alias_id));
+    let rem_cleared = mgr.get(&alias_sid).await.unwrap();
+    assert_eq!(rem_cleared.state, SessionState::Idle);
+    assert_eq!(rem_cleared.pid, None);
+}
+
+#[tokio::test]
+async fn cold_start_hydration_scrubs_dead_pid_and_zombie_detached_preserving_overrides_and_live_detach_ui() {
+    let mgr = SessionManager::new();
+    let ws = WorkspaceId::new("ws-core");
+    let ext_id = "01a2308d-301b-7641-a18d-dc6ded112fdd";
+    let zombie_detached_id = discovered_session_id(EngineKind::Codex, ext_id);
+    let zombie_running_id = SessionId::new("sess-zombie-running");
+
+    let mk_hydrated = |id: SessionId, state: SessionState, custom: Option<&str>, pinned: bool| {
+        SessionSummary {
+            id,
+            title: custom.unwrap_or("Original Title").to_owned(),
+            original_title: Some("Original Title".to_owned()),
+            custom_title: custom.map(ToOwned::to_owned),
+            engine: EngineKind::Codex,
+            model: Some("gpt-5.4".to_owned()),
+            effort: Some(ThinkingEffort::High),
+            host: HostId::local(),
+            cwd: "/tmp/proj".to_owned(),
+            state,
+            pinned,
+            hidden: false,
+            hidden_at_ms: None,
+            workspace_id: Some(ws.clone()),
+            source_path: None,
+            runtime_mode: Some(SessionRuntimeMode::NativePty),
+            pty_terminal_id: Some(TerminalId::new("dead-pty-9")),
+            pid: Some(99999),
+            last_activity_at_ms: Some(1_000),
+            context_used_tokens: 1200,
+            context_window_tokens: 200_000,
+            external_session_id: Some(ext_id.to_owned()),
+            updated_at_ms: 2_000,
+            context_chips: Vec::new(),
+        }
+    };
+
+    assert_eq!(
+        mgr.hydrate_persisted_summaries_sync(vec![
+            mk_hydrated(
+                zombie_detached_id.clone(),
+                SessionState::Detached,
+                Some("Pinned User Title"),
+                true,
+            ),
+            mk_hydrated(
+                zombie_running_id.clone(),
+                SessionState::Running,
+                None,
+                false,
+            ),
+        ]),
+        2
+    );
+
+    let s_det = mgr.get(&zombie_detached_id).await.unwrap();
+    assert_eq!(s_det.state, SessionState::Idle);
+    assert_eq!(s_det.pid, None);
+    assert_eq!(s_det.pty_terminal_id, None);
+    assert_eq!(s_det.custom_title.as_deref(), Some("Pinned User Title"));
+    assert_eq!(s_det.title, "Pinned User Title");
+    assert!(s_det.pinned);
+    assert_eq!(s_det.workspace_id, Some(ws));
+
+    let s_run = mgr.get(&zombie_running_id).await.unwrap();
+    assert_eq!(s_run.state, SessionState::Idle);
+    assert_eq!(s_run.pid, None);
+
+    // Live external PID (42424) must never be shadowed by old persisted dead PID (99999)
+    mgr.set_local_external_activity(vec![LocalLiveSessionActivity {
+        session: DiscoveredSession {
+            engine: EngineKind::Codex,
+            external_session_id: ext_id.to_owned(),
+            title: "Disk Title".to_owned(),
+            cwd: "/tmp/proj".to_owned(),
+            created_at_ms: 1_000,
+            updated_at_ms: 9_000,
+            source_path: None,
+        },
+        pid: Some(42424),
+        last_activity_at_ms: 9_000,
+    }])
+    .await;
+    let s_live = mgr.get(&zombie_detached_id).await.unwrap();
+    assert_eq!(s_live.state, SessionState::Running);
+    assert_eq!(s_live.pid, Some(42424));
+    assert_eq!(s_live.title, "Pinned User Title");
+
+    mgr.set_local_external_activity(Vec::new()).await;
+
+    // Explicit in-memory detach_ui & reattach_ui must retain 100% expected behavior
+    let detached = mgr.detach_ui(&zombie_running_id).await.unwrap();
+    assert_eq!(detached.state, SessionState::Detached);
+    let reattached = mgr.reattach_ui(&zombie_running_id).await.unwrap();
+    assert_eq!(reattached.state, SessionState::Idle);
+}
+
+#[tokio::test]
+async fn list_filtered_and_active_summaries_track_live_antigravity_codex_claude_ssh_and_scrub_ended_pid() {
+    use std::collections::HashSet;
+
+    let mgr = SessionManager::new();
+    let agy_ext = "8e6c2b10-4f99-4d3a-9a11-001122334455";
+    let codex_ext = "22222222-3333-4444-5555-666666666666";
+    let claude_ext = "claude-turn-live-77";
+
+    // WebView-created Antigravity session bound to uppercase variant of native UUID
+    let agy_created = mgr
+        .create(CreateSessionParams {
+            engine: EngineKind::Antigravity,
+            model: None,
+            effort: None,
+            host: HostId::local(),
+            cwd: "~".to_owned(),
+            title: None,
+        })
+        .await;
+    mgr.bind_external_id(&agy_created.id, agy_ext.to_ascii_uppercase())
+        .await
+        .unwrap();
+
+    let base_ts = agy_created.updated_at_ms;
+    let agy_live_ts = base_ts + 5_000;
+
+    // Local Antigravity + Codex + Claude enter live activity
+    assert!(
+        mgr.set_local_external_activity(vec![
+            LocalLiveSessionActivity {
+                session: DiscoveredSession {
+                    engine: EngineKind::Antigravity,
+                    external_session_id: agy_ext.to_owned(),
+                    title: "Antigravity Refactor".to_owned(),
+                    cwd: "/tmp/aexus-agy".to_owned(),
+                    created_at_ms: base_ts,
+                    updated_at_ms: base_ts + 2_000,
+                    source_path: None,
+                },
+                pid: Some(71001),
+                last_activity_at_ms: agy_live_ts,
+            },
+            LocalLiveSessionActivity {
+                session: DiscoveredSession {
+                    engine: EngineKind::Codex,
+                    external_session_id: codex_ext.to_owned(),
+                    title: "Codex Audit".to_owned(),
+                    cwd: "/tmp/aexus-agy".to_owned(),
+                    created_at_ms: base_ts,
+                    updated_at_ms: base_ts + 3_000,
+                    source_path: None,
+                },
+                pid: Some(71002),
+                last_activity_at_ms: base_ts + 6_000,
+            },
+            LocalLiveSessionActivity {
+                session: DiscoveredSession {
+                    engine: EngineKind::Claude,
+                    external_session_id: claude_ext.to_owned(),
+                    title: "Claude CLI".to_owned(),
+                    cwd: "/tmp/aexus-agy".to_owned(),
+                    created_at_ms: base_ts,
+                    updated_at_ms: base_ts + 4_000,
+                    source_path: None,
+                },
+                pid: Some(71003),
+                last_activity_at_ms: base_ts + 7_000,
+            },
+        ])
+        .await
+    );
+
+    // Remote SSH session registered via HostSpec alias vs canonical ID
+    let ssh_spec_id = HostId::new("host-bupt-uuid");
+    let ssh_alias_id = HostId::new("bupt208");
+    mgr.register_host_spec(HostSpec {
+        id: ssh_spec_id.clone(),
+        alias: "bupt208".to_owned(),
+        name: "BUPT 208".to_owned(),
+        hostname: "10.112.208.8".to_owned(),
+        port: 22,
+        user: Some("djf".to_owned()),
+        identity_file: None,
+        os: OsKind::Ubuntu,
+        default_dir: None,
+        source: HostSource::User,
+        proxy_jump: None,
+    });
+    mgr.update_remote_live_activity(
+        &ssh_alias_id,
+        vec![RemoteLiveSessionActivity {
+            session: DiscoveredSession {
+                engine: EngineKind::Claude,
+                external_session_id: "ssh-claude-9".to_owned(),
+                title: "Remote GPU Run".to_owned(),
+                cwd: "/home/djf/repo".to_owned(),
+                created_at_ms: 2_000,
+                updated_at_ms: 18_000,
+                source_path: None,
+            },
+            pid: Some(88009),
+            last_activity_at_ms: 19_500,
+        }],
+    )
+    .await;
+
+    let all_listed = mgr.list_filtered(SessionListFilter::default()).await;
+    let agy_row = all_listed.iter().find(|s| s.id == agy_created.id).unwrap();
+    assert_eq!(agy_row.state, SessionState::Running);
+    assert_eq!(agy_row.pid, Some(71001));
+    assert_eq!(agy_row.last_activity_at_ms, Some(agy_live_ts));
+    assert_eq!(agy_row.updated_at_ms, agy_live_ts);
+
+    let active_unattached = mgr.active_summaries(&HashSet::new()).await;
+    assert!(
+        active_unattached
+            .iter()
+            .all(|s| s.state == SessionState::Running && s.pid.is_some()),
+        "every active external session must carry Running state and live PID"
+    );
+    assert!(active_unattached.iter().any(|s| s.pid == Some(71001)));
+    assert!(active_unattached.iter().any(|s| s.pid == Some(71002)));
+    assert!(active_unattached.iter().any(|s| s.pid == Some(71003)));
+    assert!(active_unattached.iter().any(|s| s.pid == Some(88009)));
+
+    // Simulate contended mutex during `remove_host_spec(&ssh_spec_id)`:
+    // hold `sessions` lock across `remove_host_spec` so `try_lock()` in `clear_remote_external_activity`
+    // cannot mutate `ManagedSession` in place, then verify `list_filtered` & `active_summaries` still
+    // scrub stale `Running` and `pid` immediately!
+    let ssh_sid =
+        discovered_session_id_for_host(&ssh_alias_id, EngineKind::Claude, "ssh-claude-9");
+    {
+        let held_guard = mgr.sessions.lock().await;
+        mgr.remove_host_spec(&ssh_spec_id);
+        drop(held_guard);
+    }
+    let ssh_after_remove = mgr.get(&ssh_sid).await.unwrap();
+    assert_eq!(ssh_after_remove.state, SessionState::Idle);
+    assert_eq!(ssh_after_remove.pid, None);
+    assert!(
+        !mgr.active_summaries(&HashSet::new())
+            .await
+            .iter()
+            .any(|s| s.id == ssh_sid),
+        "ended remote session must never linger in active_summaries even if try_lock missed"
+    );
+
+    // End all local external turns while `agy_created` remains attached in a WebView tab
+    assert!(mgr.set_local_external_activity(Vec::new()).await);
+    let mut attached_webview = HashSet::new();
+    attached_webview.insert(agy_created.id.clone());
+
+    assert!(mgr.active_summaries(&HashSet::new()).await.is_empty());
+    let attached_only = mgr.active_summaries(&attached_webview).await;
+    assert_eq!(attached_only.len(), 1);
+    assert_eq!(attached_only[0].id, agy_created.id);
+    assert_eq!(attached_only[0].state, SessionState::Idle);
+    assert_eq!(attached_only[0].pid, None);
+
+    for s in mgr.list_filtered(SessionListFilter::default()).await {
+        assert_eq!(s.state, SessionState::Idle);
+        assert_eq!(s.pid, None);
+    }
 }

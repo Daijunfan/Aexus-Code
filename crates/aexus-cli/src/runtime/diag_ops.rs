@@ -20,9 +20,10 @@ impl AexusRuntime {
     }
 
     async fn exec_diag_metrics(&self) -> Result<Value, String> {
+        self.wait_for_initial_discovery().await;
         let open_docs = self.docs.tab_count();
         let (shell_terminals, agent_ptys) = {
-            let reg = self.terminals.read().unwrap();
+            let reg = self.terminals.read().unwrap_or_else(|e| e.into_inner());
             (reg.list_shells().len(), reg.list_agent_sessions().len())
         };
         let all_sessions = self
@@ -38,7 +39,11 @@ impl AexusRuntime {
             .iter()
             .filter(|s| s.state == SessionState::Running)
             .count();
-        let workspaces = self.workspaces.read().unwrap().len();
+        let workspaces = self
+            .workspaces
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
         let hosts = self.remote.list_hosts().len();
         let socket_path = self.socket_path();
 
@@ -145,7 +150,25 @@ impl AexusRuntime {
 
 fn run_sqlite_quick_check(path: &std::path::Path) -> (bool, String) {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let conn = match Connection::open_with_flags(path, flags) {
+    if let Ok(conn) = Connection::open_with_flags(path, flags)
+        && let Ok(res) = conn.query_row("PRAGMA quick_check;", [], |row| row.get::<_, String>(0))
+    {
+        return (res.eq_ignore_ascii_case("ok"), res);
+    }
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let encoded = raw
+        .replace('%', "%25")
+        .replace('?', "%3f")
+        .replace('#', "%23")
+        .replace(' ', "%20");
+    let uri = if encoded.starts_with('/') {
+        format!("file:{encoded}?mode=ro&immutable=1")
+    } else {
+        format!("file:///{encoded}?mode=ro&immutable=1")
+    };
+    let uri_flags =
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = match Connection::open_with_flags(&uri, uri_flags) {
         Ok(c) => c,
         Err(err) => return (false, format!("open failed: {err}")),
     };

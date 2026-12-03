@@ -186,17 +186,26 @@ pub(crate) fn composite_rgba_over(dst: &mut CapturedFrame, wv: &CapturedWebviewF
     let src_h = wv.height_px as u64;
     let dst_w_u64 = dst_w as u64;
     let dst_h_u64 = dst_h as u64;
+    let exact_1to1 = src_w == dst_w_u64 && src_h == dst_h_u64;
     let dst_stride = dst.width_px as usize;
     let src_stride = wv.width_px as usize;
 
     for y in clip_y0..clip_y1 {
         let local_y = (y - dst_y0) as u64;
-        let sy = ((local_y * src_h) / dst_h_u64).min(src_h - 1) as usize;
+        let sy = if exact_1to1 {
+            (local_y as usize).min(src_stride_max(wv.height_px))
+        } else {
+            ((local_y * src_h) / dst_h_u64).min(src_h - 1) as usize
+        };
         let dst_row = (y as usize) * dst_stride;
         let src_row = sy * src_stride;
         for x in clip_x0..clip_x1 {
             let local_x = (x - dst_x0) as u64;
-            let sx = ((local_x * src_w) / dst_w_u64).min(src_w - 1) as usize;
+            let sx = if exact_1to1 {
+                (local_x as usize).min(src_stride_max(wv.width_px))
+            } else {
+                ((local_x * src_w) / dst_w_u64).min(src_w - 1) as usize
+            };
             let s_idx = (src_row + sx) * 4;
             let d_idx = (dst_row + x as usize) * 4;
 
@@ -228,6 +237,11 @@ pub(crate) fn composite_rgba_over(dst: &mut CapturedFrame, wv: &CapturedWebviewF
     let (non_blank, non_uniform) = compute_rgba_stats(&dst.rgba);
     dst.non_blank_ratio = non_blank;
     dst.non_uniform_ratio = non_uniform;
+}
+
+#[inline]
+fn src_stride_max(dim: u32) -> usize {
+    dim.saturating_sub(1) as usize
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -390,5 +404,31 @@ mod tests {
         let p32 = (2 * 4 + 3) * 4;
         assert_eq!(&dst.rgba[p32..p32 + 4], &[200, 100, 50, 255]);
         assert!(dst.non_uniform_ratio > 0.0);
+    }
+
+    #[test]
+    fn composites_2x_retina_webview_frame_1to1_without_resampling_blur() {
+        use aexus_webview::WebviewViewportRect;
+
+        let mut dst = CapturedFrame {
+            width_px: 4,
+            height_px: 4,
+            rgba: [31, 31, 31, 255].repeat(16),
+            non_blank_ratio: 1.0,
+            non_uniform_ratio: 0.0,
+            capture_method: "test_2x",
+        };
+        let mut src_rgba = Vec::with_capacity(16 * 4);
+        for i in 0..16u8 {
+            src_rgba.extend_from_slice(&[i * 10, i * 5, 255 - i * 10, 255]);
+        }
+        let wv = CapturedWebviewFrame {
+            width_px: 4,
+            height_px: 4,
+            rect: WebviewViewportRect::new(0.0, 0.0, 2.0, 2.0),
+            rgba: src_rgba.clone(),
+        };
+        composite_rgba_over(&mut dst, &wv, 2.0);
+        assert_eq!(dst.rgba, src_rgba, "2x Retina snapshot must map 1:1 pixel-exact");
     }
 }

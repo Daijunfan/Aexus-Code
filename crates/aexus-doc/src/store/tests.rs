@@ -211,3 +211,60 @@ fn rope_source_text_non_char_boundary_and_remote_undo_mismatch_and_ascending_bat
         "alpha + beta\n"
     );
 }
+
+#[test]
+fn incremental_highlight_multiline_comment_toggle_matches_full_sync() {
+    use crate::highlight::{SyntaxLanguage, highlight_sync};
+    use std::fmt::Write as _;
+
+    let mut code = String::with_capacity(10_000);
+    for i in 0..150 {
+        let _ = writeln!(code, "pub fn item_{i}(x: usize) -> usize {{ x + {i} }}");
+    }
+    assert!(code.len() > 6_000);
+
+    let store = DocumentStore::new();
+    let doc_id = store.open_with_content(ResourceId::local("/tmp/multiline_comment.rs"), &code);
+    assert!(
+        store
+            .highlighter()
+            .wait_for_revision(&doc_id, DocRevision::new(1), Duration::from_secs(2))
+    );
+
+    // Open a block comment on line 10 and close it on line 40 across two incremental edits
+    let open_pos = store
+        .get(&doc_id)
+        .unwrap()
+        .read()
+        .unwrap()
+        .line_col_to_byte(10, 0);
+    let rev2 = store.edit_atomic(&doc_id, open_pos..open_pos, "/* ").unwrap();
+    assert!(
+        store
+            .highlighter()
+            .wait_for_revision(&doc_id, rev2, Duration::from_secs(2))
+    );
+    let text_rev2 = store.get(&doc_id).unwrap().read().unwrap().text();
+    assert_eq!(
+        store.highlighter().all_highlights(&doc_id),
+        highlight_sync(SyntaxLanguage::Rust, &text_rev2)
+    );
+
+    let close_pos = store
+        .get(&doc_id)
+        .unwrap()
+        .read()
+        .unwrap()
+        .line_col_to_byte(40, 0);
+    let rev3 = store.edit_atomic(&doc_id, close_pos..close_pos, "*/ ").unwrap();
+    assert!(
+        store
+            .highlighter()
+            .wait_for_revision(&doc_id, rev3, Duration::from_secs(2))
+    );
+    let text_rev3 = store.get(&doc_id).unwrap().read().unwrap().text();
+    assert_eq!(
+        store.highlighter().all_highlights(&doc_id),
+        highlight_sync(SyntaxLanguage::Rust, &text_rev3)
+    );
+}

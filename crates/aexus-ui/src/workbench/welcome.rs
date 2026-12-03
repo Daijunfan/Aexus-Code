@@ -1,13 +1,13 @@
 //! Letterpress and command shortcuts for an empty editor group.
 
-use aexus_design::ThemeTokens;
+use aexus_design::{ColorRgba, ThemeTokens};
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, MouseButton, SharedString, div};
+use gpui::{AnyElement, Context, FontWeight, MouseButton, SharedString, div};
 
 use super::AexusWorkbench;
 use crate::actions::{NewUntitledFile, OpenCommandPalette, OpenQuickFile, ToggleAndFocusTerminal};
 use crate::assets::{codicon, color_svg_icon, icon};
-use crate::theme::{rgba_color, sp};
+use crate::theme::{hsla_color, rgba_color, sp};
 
 impl AexusWorkbench {
     pub(super) fn render_empty_editor_watermark(
@@ -22,7 +22,7 @@ impl AexusWorkbench {
         let zoom = zoom.clamp(0.5, 3.0);
         let width = center_w_px / zoom;
         let height = center_h_px / zoom;
-        let mark_size = (height * 0.5).min(width - 32.0).clamp(0.0, 256.0);
+        let mark_size = (height * 0.5).min(width - 32.0).clamp(0.0, 256.0).round();
         let mark = if is_dark {
             icon::LETTERPRESS_DARK
         } else {
@@ -72,13 +72,23 @@ impl AexusWorkbench {
             ("Toggle Terminal", icon::TERMINAL, &terminal_keys[..], 3),
         ];
 
+        let link_fg = theme.accent.ensure_min_contrast(theme.editor_bg, 4.8);
+        let link_hover_fg = if is_dark {
+            ColorRgba::from_rgb(0x75BEFF)
+        } else {
+            theme.button_hover_bg.ensure_min_contrast(theme.list_hover_bg, 4.8)
+        };
+        let row_hover_bg = rgba_color(theme.list_hover_bg);
+        let row_active_bg = rgba_color(theme.toolbar_active_bg);
+
         let show_keys = width >= if is_mac { 268.0 } else { 316.0 };
         let mut actions = div()
             .w_full()
-            .max_w(sp(320.0))
+            .max_w(sp(332.0))
             .flex_shrink_0()
             .flex()
-            .flex_col();
+            .flex_col()
+            .gap(sp(2.0));
 
         for (label, glyph, shortcut, action) in rows {
             actions = actions.child(
@@ -90,12 +100,14 @@ impl AexusWorkbench {
                     .h(sp(28.0))
                     .flex_shrink_0()
                     .px(sp(8.0))
-                    .rounded(sp(3.0))
+                    .rounded(sp(4.0))
                     .flex()
                     .items_center()
                     .gap(sp(8.0))
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgba_color(theme.toolbar_hover_bg)))
+                    .text_color(rgba_color(link_fg))
+                    .hover(move |s| s.bg(row_hover_bg).text_color(rgba_color(link_hover_fg)))
+                    .active(move |s| s.bg(row_active_bg))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
@@ -117,13 +129,13 @@ impl AexusWorkbench {
                         format!("watermark-row-{action}"),
                         &self.ctx.bounds_registry,
                     ))
-                    .child(codicon(glyph, 16.0, rgba_color(theme.text_muted)))
+                    .child(codicon(glyph, 16.0, hsla_color(link_fg)))
                     .child(
                         div()
                             .min_w_0()
                             .flex_1()
                             .text_size(sp(13.0))
-                            .text_color(rgba_color(theme.text_primary))
+                            .font_weight(FontWeight::MEDIUM)
                             .truncate()
                             .child(label),
                     )
@@ -135,12 +147,13 @@ impl AexusWorkbench {
                                 .items_center()
                                 .gap(sp(3.0))
                                 .text_size(sp(11.0))
-                                .text_color(rgba_color(theme.text_muted))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgba_color(theme.text_secondary))
                                 .children(shortcut.iter().map(|key| {
                                     div()
-                                        .min_w(sp(19.0))
-                                        .h(sp(18.0))
-                                        .px(sp(4.0))
+                                        .min_w(sp(20.0))
+                                        .h(sp(19.0))
+                                        .px(sp(4.5))
                                         .flex()
                                         .items_center()
                                         .justify_center()

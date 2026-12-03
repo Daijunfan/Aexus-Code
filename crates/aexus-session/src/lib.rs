@@ -25,17 +25,22 @@ pub use adapters::{
     engine_doctor, resolve_acp_model_option,
 };
 pub use discovery::local::{
-    DiscoveredHistoryMessage, DiscoveredSession, HistoryRole, discover_all_local_sessions,
-    discover_antigravity_sessions_in, discover_claude_sessions_in, discover_cline_sessions_in,
-    discover_codex_sessions_in, discover_dsh_sessions_in, discover_kilo_sessions_in,
-    discover_local_sessions_for_engine, discover_opencode_sessions_in, discover_pi_sessions_in,
-    discovered_session_id, discovered_session_id_for_host, encode_claude_project_slug,
-    encode_pi_project_slug, load_antigravity_history, load_claude_history, load_codex_history,
-    load_discovered_history, load_pi_history, parse_discovered_history_from_bytes,
+    DiscoveredHistoryMessage, DiscoveredSession, HistoryRole, LocalLiveSessionActivity,
+    discover_all_local_sessions, discover_antigravity_sessions_in, discover_claude_sessions_in,
+    discover_cline_sessions_in, discover_codex_sessions_in, discover_dsh_sessions_in,
+    discover_kilo_sessions_in, discover_local_live_sessions, discover_local_sessions_for_engine,
+    discover_opencode_sessions_in, discover_pi_sessions_in, discovered_session_id,
+    discovered_session_id_for_host, encode_claude_project_slug, encode_pi_project_slug,
+    load_antigravity_history, load_claude_history, load_codex_history, load_discovered_history,
+    load_pi_history, local_session_writer_active, parse_discovered_history_from_bytes,
 };
 pub use discovery::remote::{
-    discover_remote_sessions, discover_remote_sessions_with_spec, load_remote_discovered_history,
-    load_remote_discovered_history_with_spec, parse_remote_discovery_output,
+    RemoteLiveSessionActivity, discover_remote_active_codex, discover_remote_active_sessions,
+    discover_remote_active_sessions_with_spec, discover_remote_live_sessions,
+    discover_remote_live_sessions_with_spec, discover_remote_sessions,
+    discover_remote_sessions_with_spec, load_remote_discovered_history,
+    load_remote_discovered_history_with_spec, parse_remote_active_output,
+    parse_remote_discovery_output,
 };
 pub use discovery::{
     DEFAULT_PROBE_TTL, DefaultCliProber, EngineProbeCache, EngineProber, PROBE_CMD_TIMEOUT,

@@ -4,7 +4,7 @@ use aexus_contract::{TerminalId, TerminalSummary};
 
 use crate::error::TerminalError;
 use crate::pty_session::PtySession;
-use crate::vt_actor::{TerminalRenderSnapshot, TerminalSearchMatch};
+use crate::vt_actor::{TerminalRenderSnapshot, TerminalSearchMatch, TerminalSearchOutcome};
 
 use super::TerminalRegistry;
 
@@ -189,6 +189,34 @@ impl TerminalRegistry {
         Ok(managed.session.search_text(query))
     }
 
+    /// Searches scrollback + visible screen case-insensitively with snapshot generation
+    /// and timeout metadata (`F1`).
+    pub fn search_text_detailed(
+        &self,
+        id: &TerminalId,
+        query: &str,
+    ) -> Result<TerminalSearchOutcome, TerminalError> {
+        let managed = self
+            .sessions
+            .get(id)
+            .ok_or_else(|| TerminalError::NotFound(id.clone()))?;
+        Ok(managed.session.search_text_detailed(query))
+    }
+
+    /// Searches scrollback + visible screen case-insensitively, returning `Ok(None)` if the VT
+    /// actor timed out (`F1`).
+    pub fn try_search_text(
+        &self,
+        id: &TerminalId,
+        query: &str,
+    ) -> Result<Option<TerminalSearchOutcome>, TerminalError> {
+        let managed = self
+            .sessions
+            .get(id)
+            .ok_or_else(|| TerminalError::NotFound(id.clone()))?;
+        Ok(managed.session.try_search_text(query))
+    }
+
     /// Marks the terminal's current snapshot generation as seen (clears `unread_output`).
     pub fn mark_seen(&mut self, terminal_id: &TerminalId) -> Result<(), TerminalError> {
         let managed = self
@@ -220,6 +248,8 @@ impl TerminalRegistry {
             .sessions
             .get(terminal_id)
             .ok_or_else(|| TerminalError::NotFound(terminal_id.clone()))?;
-        managed.session.terminate()
+        let res = managed.session.terminate();
+        self.bump_generation_shared();
+        res
     }
 }

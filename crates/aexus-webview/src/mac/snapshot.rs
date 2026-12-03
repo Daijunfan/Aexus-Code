@@ -10,11 +10,16 @@ use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use block::ConcreteBlock;
-use objc::runtime::{Object, YES};
+use objc::runtime::{BOOL, NO, Object, YES};
 use objc::{class, msg_send, sel, sel_impl};
 
-use crate::mac::objc_classes::{AutoreleasePoolGuard, NIL, ObjCPoint, ObjCRect, ObjCSize};
+use crate::mac::objc_classes::{
+    AutoreleasePoolGuard, NIL, ObjCPoint, ObjCRect, ObjCSize, RetainedObjC,
+};
 use crate::types::{CapturedWebviewFrame, WebviewViewportRect};
+
+#[link(name = "AppKit", kind = "framework")]
+unsafe extern "C" {}
 
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
@@ -31,12 +36,65 @@ unsafe extern "C" {
         space: *mut c_void,
         bitmap_info: u32,
     ) -> *mut c_void;
+    fn CGContextSetInterpolationQuality(ctx: *mut c_void, quality: i32);
     fn CGContextDrawImage(ctx: *mut c_void, rect: ObjCRect, image: *const c_void);
     fn CGContextRelease(ctx: *mut c_void);
 }
 
 // kCGImageAlphaPremultipliedLast (1) | kCGBitmapByteOrder32Big (4 << 12 = 0x4000)
 const BITMAP_INFO_RGBA8_PREMUL: u32 = 1 | (4 << 12);
+const CG_INTERPOLATION_NONE: i32 = 1;
+const CG_INTERPOLATION_HIGH: i32 = 3;
+
+/// Resolves the physical backing scale factor (`>= 2.0` Retina) for `wv` snapshot capture:
+/// queries `[wv window] backingScaleFactor` and `[[NSScreen mainScreen] backingScaleFactor]`,
+/// clamping to `.max(2.0)` so `--visual-harness --hidden` offscreen windows (where AppKit can
+/// report `backingScaleFactor == 1.0` despite a Retina display) always render crisp 2x pixels.
+unsafe fn resolve_snapshot_backing_scale(wv: *mut Object) -> f64 {
+    unsafe {
+        let mut win_scale = 0.0_f64;
+        if !wv.is_null() {
+            let win: *mut Object = msg_send![wv, window];
+            if !win.is_null() {
+                let s: f64 = msg_send![win, backingScaleFactor];
+                if s.is_finite() && s > 0.0 {
+                    win_scale = s;
+                }
+            }
+        }
+        let mut scr_scale = 0.0_f64;
+        let main_screen: *mut Object = msg_send![class!(NSScreen), mainScreen];
+        if !main_screen.is_null() {
+            let s: f64 = msg_send![main_screen, backingScaleFactor];
+            if s.is_finite() && s > 0.0 {
+                scr_scale = s;
+            }
+        }
+        win_scale.max(scr_scale).max(2.0)
+    }
+}
+
+/// Returns `true` only when `wv` is attached to an on-screen, non-occluded `NSWindow`.
+/// Offscreen / ordered-back / occluded windows must capture with `afterScreenUpdates = NO`
+/// so WebKit never stalls waiting for a CoreAnimation display commit or steals focus.
+pub(crate) unsafe fn is_webview_window_unoccluded(wv: *mut Object) -> bool {
+    if wv.is_null() {
+        return false;
+    }
+    unsafe {
+        let win: *mut Object = msg_send![wv, window];
+        if win.is_null() {
+            return false;
+        }
+        let vis: BOOL = msg_send![win, isVisible];
+        if vis != YES {
+            return false;
+        }
+        // NSWindowOcclusionStateVisible = 1 << 1
+        let occ: usize = msg_send![win, occlusionState];
+        (occ & (1usize << 1)) != 0
+    }
+}
 
 /// Initiates `takeSnapshotWithConfiguration:completionHandler:` on the main thread
 /// and returns a channel receiver delivering the RGBA8 pixel buffer.
@@ -46,6 +104,7 @@ const BITMAP_INFO_RGBA8_PREMUL: u32 = 1 | (4 << 12);
 pub(crate) unsafe fn start_snapshot_on_main(
     wv: *mut Object,
     rect: WebviewViewportRect,
+    force_immediate: bool,
 ) -> mpsc::Receiver<Option<CapturedWebviewFrame>> {
     let (tx, rx) = mpsc::sync_channel::<Option<CapturedWebviewFrame>>(1);
     if wv.is_null() || !rect.is_valid() {
@@ -58,28 +117,42 @@ pub(crate) unsafe fn start_snapshot_on_main(
 
     unsafe {
         let _pool = AutoreleasePoolGuard::new();
+        let scale = resolve_snapshot_backing_scale(wv);
+        let logical_w = f64::from(rect.width).max(1.0);
+        let logical_h = f64::from(rect.height).max(1.0);
+        let target_px_w_f64 = (logical_w * scale).round().max(1.0);
+        let target_px_h_f64 = (logical_h * scale).round().max(1.0);
+        let target_w_px = target_px_w_f64 as usize;
+        let target_h_px = target_px_h_f64 as usize;
+
         let cfg: *mut Object = msg_send![class!(WKSnapshotConfiguration), new];
         let snap_rect = ObjCRect {
             origin: ObjCPoint { x: 0.0, y: 0.0 },
             size: ObjCSize {
-                width: f64::from(rect.width).max(1.0),
-                height: f64::from(rect.height).max(1.0),
+                width: logical_w,
+                height: logical_h,
             },
         };
         let _: () = msg_send![cfg, setRect: snap_rect];
         let snap_w: *mut Object =
-            msg_send![class!(NSNumber), numberWithDouble: f64::from(rect.width).max(1.0)];
+            msg_send![class!(NSNumber), numberWithDouble: target_px_w_f64];
         let _: () = msg_send![cfg, setSnapshotWidth: snap_w];
-        let _: () = msg_send![cfg, setAfterScreenUpdates: YES];
+        let after_updates: BOOL =
+            if !force_immediate && is_webview_window_unoccluded(wv) {
+                YES
+            } else {
+                NO
+            };
+        let _: () = msg_send![cfg, setAfterScreenUpdates: after_updates];
 
+        let wv_keepalive = RetainedObjC::retain(wv);
         let handler = ConcreteBlock::new(move |ns_image: *mut Object, ns_error: *mut Object| {
+            let _keep_wv_alive = &wv_keepalive;
             let result = if !ns_error.is_null() || ns_image.is_null() {
                 None
             } else {
-                unsafe {
-                    let _cb_pool = AutoreleasePoolGuard::new();
-                    extract_ns_image_rgba(ns_image, capture_rect)
-                }
+                let _cb_pool = AutoreleasePoolGuard::new();
+                extract_ns_image_rgba(ns_image, capture_rect, target_w_px, target_h_px)
             };
             if let Ok(mut guard) = tx_cell.lock()
                 && let Some(sender) = guard.take()
@@ -131,22 +204,52 @@ pub(crate) unsafe fn wait_snapshot_on_main_runloop(
 unsafe fn extract_ns_image_rgba(
     ns_image: *mut Object,
     rect: WebviewViewportRect,
+    target_w_px: usize,
+    target_h_px: usize,
 ) -> Option<CapturedWebviewFrame> {
     unsafe {
-        let cg_img: *const c_void = msg_send![
+        let mut proposed = ObjCRect {
+            origin: ObjCPoint { x: 0.0, y: 0.0 },
+            size: ObjCSize {
+                width: target_w_px.max(1) as f64,
+                height: target_h_px.max(1) as f64,
+            },
+        };
+        let mut cg_img: *const c_void = msg_send![
             ns_image,
-            CGImageForProposedRect: ptr::null::<ObjCRect>()
+            CGImageForProposedRect: &mut proposed as *mut ObjCRect
             context: NIL
             hints: NIL
         ];
         if cg_img.is_null() {
+            cg_img = msg_send![
+                ns_image,
+                CGImageForProposedRect: ptr::null::<ObjCRect>()
+                context: NIL
+                hints: NIL
+            ];
+        }
+        if cg_img.is_null() {
             return None;
         }
-        let width = CGImageGetWidth(cg_img);
-        let height = CGImageGetHeight(cg_img);
-        if width == 0 || height == 0 {
+        let src_width = CGImageGetWidth(cg_img);
+        let src_height = CGImageGetHeight(cg_img);
+        if src_width == 0 || src_height == 0 {
             return None;
         }
+
+        // Normalize output to exact Retina physical dimensions `(target_w_px, target_h_px)`:
+        // - When WebKit rasterized offscreen at 1.0x page scale, `src_width == target_w_px` (1:1 copy).
+        // - When WebKit multiplied `snapshotWidth` by a 2.0x page scale (`4x` supersampled),
+        //   CoreGraphics `kCGInterpolationHigh` downsamples cleanly to exact 2x Retina pixels so
+        //   downstream `composite_rgba_over` performs a crisp 1:1 physical-pixel blit.
+        let (width, height) = if target_w_px > 0 && target_h_px > 0 && src_width >= target_w_px {
+            (target_w_px, target_h_px)
+        } else {
+            (src_width, src_height)
+        };
+        let width_px = u32::try_from(width).ok()?;
+        let height_px = u32::try_from(height).ok()?;
 
         let bytes_per_row = width.checked_mul(4)?;
         let total_bytes = bytes_per_row.checked_mul(height)?;
@@ -170,6 +273,13 @@ unsafe fn extract_ns_image_rgba(
             return None;
         }
 
+        let interp = if width == src_width && height == src_height {
+            CG_INTERPOLATION_NONE
+        } else {
+            CG_INTERPOLATION_HIGH
+        };
+        CGContextSetInterpolationQuality(ctx, interp);
+
         let draw_rect = ObjCRect {
             origin: ObjCPoint { x: 0.0, y: 0.0 },
             size: ObjCSize {
@@ -183,8 +293,8 @@ unsafe fn extract_ns_image_rgba(
         unpremultiply_rgba_in_place(&mut rgba);
 
         Some(CapturedWebviewFrame {
-            width_px: width as u32,
-            height_px: height as u32,
+            width_px,
+            height_px,
             rect,
             rgba,
         })
@@ -200,5 +310,19 @@ fn unpremultiply_rgba_in_place(rgba: &mut [u8]) {
             px[1] = ((u32::from(px[1]) * 255 + a_u32 / 2) / a_u32).min(255) as u8;
             px[2] = ((u32::from(px[2]) * 255 + a_u32 / 2) / a_u32).min(255) as u8;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unpremultiply_restores_straight_alpha_cleanly() {
+        let mut buf = vec![64u8, 32, 16, 128, 200, 100, 50, 255, 0, 0, 0, 0];
+        unpremultiply_rgba_in_place(&mut buf);
+        assert_eq!(&buf[0..4], &[128, 64, 32, 128]);
+        assert_eq!(&buf[4..8], &[200, 100, 50, 255]);
+        assert_eq!(&buf[8..12], &[0, 0, 0, 0]);
     }
 }

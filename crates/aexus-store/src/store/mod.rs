@@ -119,6 +119,7 @@ impl AexusStore {
                 );
                 migrate(&mut writer_conn)?;
                 repair_mojibake_workspace_ids(&mut writer_conn)?;
+                reset_stale_running_sessions_conn(&mut writer_conn)?;
 
                 let read_pool = ReadPool::open(&path, config.read_pool_size)?;
                 let writer = StoreWriter::spawn(writer_conn)?;
@@ -200,6 +201,12 @@ impl AexusStore {
     /// Waits for all queued background writes to complete on `StoreWriter`.
     pub fn flush(&self) -> StoreResult<()> {
         self.inner.writer.flush()
+    }
+
+    /// Resets any persisted transient/running/detached session states (`'running'`, `'detached'`,
+    /// `'starting'`, `'streaming'`, `'stopping'`) back to `'idle'`, returning the number of updated rows.
+    pub fn reset_stale_running_sessions(&self) -> StoreResult<usize> {
+        self.write(reset_stale_running_sessions_conn)
     }
 
     // -------------------------------------------------------------------------
@@ -316,6 +323,15 @@ pub(super) fn now_ms() -> i64 {
 
 pub(super) fn bool_to_int(v: bool) -> i64 {
     if v { 1 } else { 0 }
+}
+
+fn reset_stale_running_sessions_conn(conn: &mut Connection) -> StoreResult<usize> {
+    let updated = conn.execute(
+        "UPDATE sessions SET state = 'idle'
+         WHERE state IN ('running', 'detached', 'starting', 'streaming', 'stopping')",
+        [],
+    )?;
+    Ok(updated)
 }
 
 /// Idempotently repairs persisted workspace rows whose URI-based `id` suffered UTF-8 → Latin-1

@@ -124,7 +124,22 @@ impl TerminalRegistry {
             };
             if managed.session.is_running() != sum.running
                 || managed.session.exit_code() != sum.exit_code
+                || managed.session.last_bell_at_ms() != sum.last_bell_at_ms
+                || (managed.session.last_input_at_ms() > 0) != (sum.last_input_at_ms > 0)
             {
+                return true;
+            }
+            let snap = managed.session.snapshot();
+            let unread = snap.generation > managed.last_seen_generation;
+            if managed.last_seen_generation > 0 && unread != sum.unread_output {
+                return true;
+            }
+            let effective_title = snap
+                .title
+                .as_deref()
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or(managed.title.as_str());
+            if effective_title != sum.title.as_str() {
                 return true;
             }
         }
@@ -416,6 +431,13 @@ impl TerminalRegistry {
         Ok(managed.session)
     }
 
+    pub(super) fn bump_generation_shared(&self) {
+        self.generation.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut guard) = self.cached_snapshot.write() {
+            *guard = None;
+        }
+    }
+
     fn remove_terminal_entry(
         &mut self,
         terminal_id: &TerminalId,
@@ -425,6 +447,7 @@ impl TerminalRegistry {
             .sessions
             .remove(terminal_id)
             .ok_or_else(|| TerminalError::NotFound(terminal_id.clone()))?;
+        let freed_dims = (managed.cols.max(1), managed.rows.max(1));
         self.grid
             .cells
             .retain(|assignment| &assignment.terminal_id != terminal_id);
@@ -439,6 +462,15 @@ impl TerminalRegistry {
             candidates.sort_by_key(|(_, ord)| std::cmp::Reverse(*ord));
             if let Some((fallback_id, _)) = candidates.first() {
                 let fid = (*fallback_id).clone();
+                if let Some(promoted) = self.sessions.get_mut(&fid)
+                    && (promoted.cols != freed_dims.0 || promoted.rows != freed_dims.1)
+                {
+                    if promoted.session.is_running() {
+                        let _ = promoted.session.resize(freed_dims.0, freed_dims.1);
+                    }
+                    promoted.cols = freed_dims.0;
+                    promoted.rows = freed_dims.1;
+                }
                 self.assign_cell_internal(cell_idx, &fid);
             }
         }

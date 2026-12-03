@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use aexus_contract::{
-    HostId, IpcCommand, JumpItem, JumpItemKind, ResourceId, WorkspaceFolder,
+    ActiveSessionActivity, HostId, IpcCommand, JumpItem, JumpItemKind, ResourceId, WorkspaceFolder,
     WorkspaceGitStatusSummary, WorkspaceId, WorkspaceListItem,
 };
 use aexus_design::builtin_command_entries;
@@ -30,7 +30,7 @@ impl AexusRuntime {
                 let normalized_root = normalize_workspace_root(root);
                 let now = Utc::now().timestamp_millis();
                 let folder = {
-                    let mut list = self.workspaces.write().unwrap();
+                    let mut list = self.workspaces.write().unwrap_or_else(|e| e.into_inner());
                     if let Some(existing_idx) = list.iter().position(|w| w.root == normalized_root)
                     {
                         for (i, ws) in list.iter_mut().enumerate() {
@@ -61,8 +61,13 @@ impl AexusRuntime {
                         ws
                     }
                 };
-                *self.active_workspace.write().unwrap() = Some(folder.id.clone());
-                *self.active_host.write().unwrap() = folder.root.host.clone();
+                *self
+                    .active_workspace
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(folder.id.clone());
+                *self.active_host.write().unwrap_or_else(|e| e.into_inner()) =
+                    folder.root.host.clone();
+                self.sync_surface_context();
                 self.emit(RuntimeUiEvent::WorkspaceChanged);
 
                 // Trigger immediate scoped session discovery for newly opened workspace.
@@ -72,15 +77,18 @@ impl AexusRuntime {
                     let host = folder.root.host.clone();
                     let cwd = folder.root.path.clone();
                     self.runtime_handle.spawn(async move {
-                        let discovered = if host.is_local() {
-                            sessions.discover_local_sessions_cached(Some(&cwd), true).await
+                        let (discovered, live_changed) = if host.is_local() {
+                            let n = sessions.discover_local_sessions_cached(Some(&cwd), true).await;
+                            let live = sessions.refresh_running_external_sessions().await;
+                            (n, live)
                         } else {
-                            sessions
+                            let n = sessions
                                 .discover_remote_sessions_cached(&host, Some(&cwd), true)
                                 .await
-                                .unwrap_or(0)
+                                .unwrap_or(0);
+                            (n, false)
                         };
-                        if discovered > 0 {
+                        if discovered > 0 || live_changed {
                             let _ = ui_tx.send(RuntimeUiEvent::SessionChanged);
                         }
                     });
@@ -94,7 +102,7 @@ impl AexusRuntime {
                     .resolve_workspace_selector(workspace_id.as_str())
                     .ok_or_else(|| format!("workspace not found: {workspace_id}"))?;
                 let removed = {
-                    let mut list = self.workspaces.write().unwrap();
+                    let mut list = self.workspaces.write().unwrap_or_else(|e| e.into_inner());
                     let Some(pos) = list.iter().position(|w| w.id == resolved.id) else {
                         return Err(format!("workspace not found: {workspace_id}"));
                     };
@@ -103,14 +111,23 @@ impl AexusRuntime {
                         && let Some(first) = list.first_mut()
                     {
                         first.active = true;
-                        *self.active_workspace.write().unwrap() = Some(first.id.clone());
-                        *self.active_host.write().unwrap() = first.root.host.clone();
+                        *self
+                            .active_workspace
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner()) = Some(first.id.clone());
+                        *self.active_host.write().unwrap_or_else(|e| e.into_inner()) =
+                            first.root.host.clone();
                     } else if list.is_empty() {
-                        *self.active_workspace.write().unwrap() = None;
-                        *self.active_host.write().unwrap() = aexus_contract::HostId::local();
+                        *self
+                            .active_workspace
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner()) = None;
+                        *self.active_host.write().unwrap_or_else(|e| e.into_inner()) =
+                            aexus_contract::HostId::local();
                     }
                     removed
                 };
+                self.sync_surface_context();
                 if let Ok(mut focused) = self.focused_workspace.write()
                     && focused.as_ref() == Some(&removed.id)
                 {
@@ -129,7 +146,7 @@ impl AexusRuntime {
                     .resolve_workspace_selector(workspace_id.as_str())
                     .ok_or_else(|| format!("workspace not found: {workspace_id}"))?;
                 let selected = {
-                    let mut list = self.workspaces.write().unwrap();
+                    let mut list = self.workspaces.write().unwrap_or_else(|e| e.into_inner());
                     let Some(pos) = list.iter().position(|w| w.id == resolved.id) else {
                         return Err(format!("workspace not found: {workspace_id}"));
                     };
@@ -138,8 +155,13 @@ impl AexusRuntime {
                     }
                     list[pos].clone()
                 };
-                *self.active_workspace.write().unwrap() = Some(selected.id.clone());
-                *self.active_host.write().unwrap() = selected.root.host.clone();
+                *self
+                    .active_workspace
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(selected.id.clone());
+                *self.active_host.write().unwrap_or_else(|e| e.into_inner()) =
+                    selected.root.host.clone();
+                self.sync_surface_context();
                 self.emit(RuntimeUiEvent::WorkspaceChanged);
                 to_json(&selected)
             }
@@ -156,7 +178,7 @@ impl AexusRuntime {
                     .rename_workspace(&resolved.id, trimmed)
                     .map_err(|e| e.to_string())?;
                 let updated = {
-                    let mut list = self.workspaces.write().unwrap();
+                    let mut list = self.workspaces.write().unwrap_or_else(|e| e.into_inner());
                     let ws = list
                         .iter_mut()
                         .find(|w| w.id == resolved.id)
@@ -179,13 +201,17 @@ impl AexusRuntime {
                 self.store
                     .reorder_workspaces(&resolved_ids)
                     .map_err(|e| e.to_string())?;
-                let active_id = self.active_workspace.read().unwrap().clone();
+                let active_id = self
+                    .active_workspace
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
                 let records = self
                     .store
                     .list_workspace_records()
                     .map_err(|e| e.to_string())?;
                 {
-                    let mut list = self.workspaces.write().unwrap();
+                    let mut list = self.workspaces.write().unwrap_or_else(|e| e.into_inner());
                     *list = records
                         .iter()
                         .map(|rec| {
@@ -253,7 +279,7 @@ impl AexusRuntime {
                     PathBuf::from(ws.root.path)
                 } else {
                     let active_local = {
-                        let list = self.workspaces.read().unwrap();
+                        let list = self.workspaces.read().unwrap_or_else(|e| e.into_inner());
                         list.iter()
                             .find(|w| w.active && w.root.is_local())
                             .or_else(|| list.iter().find(|w| w.root.is_local()))
@@ -346,9 +372,17 @@ impl AexusRuntime {
             }
 
             IpcCommand::WorkspaceOmniJump { query, limit } => {
-                let workspaces = self.workspaces.read().unwrap().clone();
+                let workspaces = self
+                    .workspaces
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
                 let hosts = self.remote.list_hosts();
-                let terminals = self.terminals.read().unwrap().list();
+                let terminals = self
+                    .terminals
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .list();
                 let sessions = self.sessions.list(None, None).await;
                 let active_local_root = workspaces
                     .iter()
@@ -389,7 +423,12 @@ impl AexusRuntime {
     }
 
     async fn list_workspaces_enriched(&self) -> Result<Value, String> {
-        let folders = self.workspaces.read().unwrap().clone();
+        self.wait_for_initial_discovery().await;
+        let folders = self
+            .workspaces
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let records_map: HashMap<WorkspaceId, WorkspaceRecord> = self
             .store
             .list_workspace_records()
@@ -408,6 +447,7 @@ impl AexusRuntime {
             .list_active_sessions(None, None, None)
             .await
             .into_iter()
+            .filter(|a| a.activity != ActiveSessionActivity::Exited)
             .map(|a| a.session_id)
             .collect();
 

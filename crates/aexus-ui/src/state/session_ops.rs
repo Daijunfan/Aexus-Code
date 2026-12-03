@@ -2,12 +2,12 @@
 //! Restore / Restore All, Confirmed Permanent Delete, Pin, Workspace Assign,
 //! Interrupt, Restart, Terminate), cached catalog helpers, and context chip attachment.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use aexus_contract::{
-    ContextChip, ContextChipKind, EngineKind, HostId, SessionId, SessionSummary, TerminalId,
-    WorkspaceId,
+    ContextChip, ContextChipKind, EngineKind, HostId, SessionId, SessionState, SessionSummary,
+    TerminalId, WorkspaceId,
 };
 use aexus_session::SessionListFilter;
 use uuid::Uuid;
@@ -29,8 +29,73 @@ impl WorkbenchContext {
             .unwrap_or_else(|_| Arc::from([]))
     }
 
-    /// Replaces the cached `Arc<[SessionSummary]>` catalog snapshot on this workbench.
-    pub fn set_cached_sessions(&self, list: Vec<SessionSummary>) -> Arc<[SessionSummary]> {
+    /// Replaces the cached `Arc<[SessionSummary]>` catalog snapshot on this workbench,
+    /// enriching every entry with live external activity and in-process Agent PTY telemetry.
+    pub fn set_cached_sessions(&self, mut list: Vec<SessionSummary>) -> Arc<[SessionSummary]> {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let live_ptys: HashMap<SessionId, (TerminalId, Option<u32>, i64, bool)> = self
+            .terminal_registry
+            .read()
+            .map(|reg| {
+                let mut map = HashMap::new();
+                for term in reg.list_agent_sessions() {
+                    if !term.running {
+                        continue;
+                    }
+                    if let Some(sid) = term.kind.agent_session_id().cloned() {
+                        let act = super::agent_pty_ops::classify_pty_activity(&term, now_ms, false);
+                        let actively_streaming = matches!(
+                            act,
+                            aexus_contract::ActiveSessionActivity::Streaming
+                                | aexus_contract::ActiveSessionActivity::Starting
+                        );
+                        let act_ms = term
+                            .last_output_at_ms
+                            .max(term.last_input_at_ms)
+                            .max(term.started_at_ms);
+                        map.insert(sid, (term.id, term.pid, act_ms, actively_streaming));
+                    }
+                }
+                map
+            })
+            .unwrap_or_default();
+
+        for summary in &mut list {
+            let ext_running = self.session_manager.external_session_running(summary);
+            if ext_running {
+                summary.state = SessionState::Running;
+                summary.pid = self
+                    .session_manager
+                    .external_session_pid(summary)
+                    .or(summary.pid);
+                if summary.last_activity_at_ms.is_none() && summary.updated_at_ms > 0 {
+                    summary.last_activity_at_ms = Some(summary.updated_at_ms);
+                }
+            } else if !live_ptys.contains_key(&summary.id) {
+                summary.pty_terminal_id = None;
+                if summary.state != SessionState::Running {
+                    summary.pid = None;
+                }
+            }
+            if let Some((tid, pty_pid, pty_act_ms, actively_streaming)) = live_ptys.get(&summary.id)
+            {
+                if *actively_streaming {
+                    summary.state = SessionState::Running;
+                }
+                summary.pty_terminal_id = Some(tid.clone());
+                if summary.pid.is_none() {
+                    summary.pid = *pty_pid;
+                }
+                if *pty_act_ms > 0 {
+                    summary.last_activity_at_ms = Some(
+                        summary
+                            .last_activity_at_ms
+                            .map_or(*pty_act_ms, |prev| prev.max(*pty_act_ms)),
+                    );
+                }
+            }
+        }
+
         if let Ok(mut ui) = self.ui_state.write() {
             if ui.cached_sessions.as_ref() != list.as_slice() {
                 ui.cached_sessions = Arc::from(list);
@@ -67,9 +132,14 @@ impl WorkbenchContext {
                 if s.workspace_id.as_ref() == Some(target_ws) {
                     return true;
                 }
-                Self::match_workspace_index(&folders, &s.host, &s.cwd, s.workspace_id.as_ref())
-                    .and_then(|idx| folders.get(idx))
-                    .is_some_and(|w| &w.id == target_ws)
+                self.match_workspace_index_resolved(
+                    &folders,
+                    &s.host,
+                    &s.cwd,
+                    s.workspace_id.as_ref(),
+                )
+                .and_then(|idx| folders.get(idx))
+                .is_some_and(|w| &w.id == target_ws)
             })
             .cloned()
             .collect()
@@ -277,11 +347,16 @@ impl WorkbenchContext {
         {
             let _ = reg.terminate(&tid);
         }
+        if let Some(bridge) = self.webview_bridge() {
+            bridge.close_session(session_id);
+        }
 
         let tab_entry = CenterTabEntry::session(session_id.clone());
         let _ = self.close_center_tab_inner(&tab_entry, false, false);
         if let Ok(mut ui) = self.ui_state.write() {
             ui.closed_tabs.remove_session(session_id);
+            ui.cli_terminal_override_sessions.remove(session_id);
+            ui.codex_read_only_tabs.remove(session_id);
         }
 
         let summary_meta = self
@@ -401,8 +476,10 @@ impl WorkbenchContext {
                 .map_err(|err| err.to_string())?;
         }
 
+        self.refresh_cached_sessions();
         self.notify_ui(UiRefreshEvent::AgentPtyChanged(session_id.clone()));
         self.notify_ui(UiRefreshEvent::ActiveSessionsChanged);
+        self.notify_ui(UiRefreshEvent::SessionChanged);
         Ok(())
     }
 
@@ -432,6 +509,7 @@ impl WorkbenchContext {
         if !terminated_any {
             return Err(format!("no active session process found for {session_id}"));
         }
+        self.refresh_cached_sessions();
         self.notify_ui(UiRefreshEvent::AgentPtyChanged(session_id.clone()));
         self.notify_ui(UiRefreshEvent::ActiveSessionsChanged);
         self.notify_ui(UiRefreshEvent::SessionChanged);
@@ -450,8 +528,10 @@ impl WorkbenchContext {
             .ok_or_else(|| format!("no agent PTY bound to session {session_id}"))?;
         reg.terminate_in_place(&tid).map_err(|err| err.to_string())?;
         drop(reg);
+        self.refresh_cached_sessions();
         self.notify_ui(UiRefreshEvent::AgentPtyChanged(session_id.clone()));
         self.notify_ui(UiRefreshEvent::ActiveSessionsChanged);
+        self.notify_ui(UiRefreshEvent::SessionChanged);
         Ok(())
     }
 
@@ -556,6 +636,7 @@ impl WorkbenchContext {
             .store
             .set_pref_async(SESSION_ORDER_PREF_KEY, &persisted_map);
         self.notify_ui(UiRefreshEvent::SessionChanged);
+        self.notify_ui(UiRefreshEvent::ActiveSessionsChanged);
         true
     }
 

@@ -11,8 +11,9 @@ use super::{
     DiscoveredHistoryMessage, DiscoveredSession, FileStamp, HEAD_SCAN_MAX_BYTES, HistoryRole,
     MAX_CLAUDE_FILES, MAX_METADATA_LINES, MAX_TITLE_CHARS, TAIL_SCAN_MAX_BYTES,
     collect_jsonl_dir_cached, cwd_matches_filter, default_home_cwd,
-    extract_text_from_content_value, first_line_truncated, now_ms, parse_json_timestamp_ms,
-    refresh_top_file_stamps, resolve_cached_file_sessions, short_id, strip_tag_block,
+    extract_text_from_content_value, first_line_truncated, normalize_cwd_for_match, now_ms,
+    parse_json_timestamp_ms, refresh_top_file_stamps, resolve_cached_file_sessions, short_id,
+    strip_tag_block,
 };
 
 /// Encodes a project working directory into Claude Code's `<configDir>/projects/<slug>` directory name.
@@ -54,6 +55,20 @@ pub fn discover_claude_sessions_in(
         if let Ok(real) = fs::canonicalize(cwd) {
             slugs.insert(encode_claude_project_slug(&real.to_string_lossy()));
         }
+        let norm = normalize_cwd_for_match(cwd);
+        if !norm.is_empty() {
+            slugs.insert(encode_claude_project_slug(&norm));
+            #[cfg(target_os = "macos")]
+            if let Some(rest) = norm.strip_prefix("/tmp/") {
+                slugs.insert(encode_claude_project_slug(&format!("/private/tmp/{rest}")));
+            } else if norm == "/tmp" {
+                slugs.insert(encode_claude_project_slug("/private/tmp"));
+            } else if let Some(rest) = norm.strip_prefix("/var/") {
+                slugs.insert(encode_claude_project_slug(&format!("/private/var/{rest}")));
+            } else if norm == "/var" {
+                slugs.insert(encode_claude_project_slug("/private/var"));
+            }
+        }
         slugs
             .into_iter()
             .map(|slug| projects_dir.join(slug))
@@ -85,7 +100,7 @@ pub fn discover_claude_sessions_in(
     }
 
     files.sort_by_key(|f| std::cmp::Reverse(f.2));
-    refresh_top_file_stamps(&mut files, 24);
+    refresh_top_file_stamps(&mut files, 64);
     files.sort_by_key(|f| std::cmp::Reverse(f.2));
     if project_cwd.is_none() {
         files.truncate(MAX_CLAUDE_FILES);
@@ -123,6 +138,7 @@ fn parse_claude_session_file(
     let mut cwd: Option<String> = None;
     let mut custom_title: Option<String> = None;
     let mut agent_name: Option<String> = None;
+    let mut ai_title: Option<String> = None;
     let mut first_user_label: Option<String> = None;
     let mut is_sidechain = false;
 
@@ -133,8 +149,9 @@ fn parse_claude_session_file(
         let mut idx = 0usize;
         while head_reader.read_until(b'\n', &mut raw_line).is_ok_and(|n| n > 0) {
             let line = String::from_utf8_lossy(&raw_line);
-            let has_title_marker =
-                line.contains("\"custom-title\"") || line.contains("\"agent-name\"");
+            let has_title_marker = line.contains("\"custom-title\"")
+                || line.contains("\"agent-name\"")
+                || line.contains("\"ai-title\"");
             let have_core = session_id.is_some() && cwd.is_some() && first_user_label.is_some();
             if (idx >= MAX_METADATA_LINES || have_core) && !has_title_marker {
                 raw_line.clear();
@@ -150,6 +167,7 @@ fn parse_claude_session_file(
                 &mut cwd,
                 &mut custom_title,
                 &mut agent_name,
+                &mut ai_title,
                 &mut first_user_label,
                 &mut is_sidechain,
             );
@@ -174,13 +192,17 @@ fn parse_claude_session_file(
             }
             while tail_reader.read_until(b'\n', &mut raw_line).is_ok_and(|n| n > 0) {
                 let line = String::from_utf8_lossy(&raw_line);
-                if line.contains("\"custom-title\"") || line.contains("\"agent-name\"") {
+                if line.contains("\"custom-title\"")
+                    || line.contains("\"agent-name\"")
+                    || line.contains("\"ai-title\"")
+                {
                     inspect_claude_metadata_line(
                         &line,
                         &mut session_id,
                         &mut cwd,
                         &mut custom_title,
                         &mut agent_name,
+                        &mut ai_title,
                         &mut first_user_label,
                         &mut is_sidechain,
                     );
@@ -197,6 +219,7 @@ fn parse_claude_session_file(
     })?;
     let title = custom_title
         .or(agent_name)
+        .or(ai_title)
         .or(first_user_label)
         .unwrap_or_else(|| format!("Claude Session {}", short_id(&ext_id)));
 
@@ -217,6 +240,7 @@ fn inspect_claude_metadata_line(
     cwd: &mut Option<String>,
     custom_title: &mut Option<String>,
     agent_name: &mut Option<String>,
+    ai_title: &mut Option<String>,
     first_user_label: &mut Option<String>,
     is_sidechain: &mut bool,
 ) {
@@ -261,6 +285,14 @@ fn inspect_claude_metadata_line(
                 }
             }
         }
+        Some("ai-title") => {
+            if let Some(t) = ev.get("aiTitle").and_then(Value::as_str) {
+                let trimmed = first_line_truncated(t, MAX_TITLE_CHARS);
+                if !trimmed.is_empty() {
+                    *ai_title = Some(trimmed);
+                }
+            }
+        }
         Some("user") if first_user_label.is_none() => {
             let is_meta = ev.get("isMeta").and_then(Value::as_bool).unwrap_or(false);
             if !is_meta
@@ -282,22 +314,26 @@ fn extract_claude_message_text(ev: &Value) -> Option<String> {
     extract_text_from_content_value(content)
 }
 
-fn extract_claude_user_label(text: &str) -> Option<String> {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
+fn is_claude_local_command_noise(trimmed: &str) -> bool {
     const IGNORED_PREFIXES: &[&str] = &[
         "<local-command-caveat>",
+        "<local-command-stdout>",
+        "<local-command-stderr>",
         "<command-name>",
+        "<bash-input>",
+        "<bash-stdout>",
+        "<bash-stderr>",
         "<system-reminder>",
         "<task-notification>",
         "[Request interrupted",
     ];
-    for prefix in IGNORED_PREFIXES {
-        if trimmed.starts_with(prefix) {
-            return None;
-        }
+    IGNORED_PREFIXES.iter().any(|p| trimmed.starts_with(p))
+}
+
+fn extract_claude_user_label(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || is_claude_local_command_noise(trimmed) {
+        return None;
     }
     let line = first_line_truncated(trimmed, MAX_TITLE_CHARS);
     if line.is_empty() { None } else { Some(line) }
@@ -308,46 +344,53 @@ pub fn load_claude_history(path: &Path) -> Result<Vec<DiscoveredHistoryMessage>>
         File::open(path).with_context(|| format!("open claude transcript {}", path.display()))?;
     let mut reader = BufReader::new(file);
     let mut messages = Vec::new();
-    let mut line = String::new();
+    let mut raw_line = Vec::new();
 
-    loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
-        }
+    while reader.read_until(b'\n', &mut raw_line).is_ok_and(|n| n > 0) {
+        let line = String::from_utf8_lossy(&raw_line);
         if !line.contains("\"user\"") && !line.contains("\"assistant\"") {
+            raw_line.clear();
             continue;
         }
         let Ok(ev) = serde_json::from_str::<Value>(&line) else {
+            raw_line.clear();
             continue;
         };
-        let is_meta = ev.get("isMeta").and_then(Value::as_bool).unwrap_or(false);
-        if is_meta {
+        if ev.get("isSidechain").and_then(Value::as_bool) == Some(true)
+            || ev.get("isMeta").and_then(Value::as_bool) == Some(true)
+        {
+            raw_line.clear();
             continue;
         }
         let role = match ev.get("type").and_then(Value::as_str) {
             Some("user") => HistoryRole::User,
             Some("assistant") => HistoryRole::Assistant,
-            _ => continue,
+            _ => {
+                raw_line.clear();
+                continue;
+            }
         };
         let Some(raw_text) = extract_claude_message_text(&ev) else {
+            raw_line.clear();
             continue;
         };
         let cleaned = if role == HistoryRole::User {
             let raw_trim = raw_text.trim();
-            if raw_trim.starts_with("<local-command-caveat>")
-                || raw_trim.starts_with("<local-command-stdout>")
-                || raw_trim.starts_with("<command-name>")
-            {
+            if is_claude_local_command_noise(raw_trim) {
+                raw_line.clear();
                 continue;
             }
-            strip_tag_block(&raw_text, "system-reminder")
+            let mut stripped = strip_tag_block(&raw_text, "system-reminder");
+            for tag in ["ide_opened_file", "ide_selection", "command-message", "command-args"] {
+                stripped = strip_tag_block(&stripped, tag);
+            }
+            stripped
         } else {
             raw_text
         };
         let trimmed = cleaned.trim();
         if trimmed.is_empty() {
+            raw_line.clear();
             continue;
         }
         let ts = ev
@@ -361,9 +404,272 @@ pub fn load_claude_history(path: &Path) -> Result<Vec<DiscoveredHistoryMessage>>
             text: trimmed.to_owned(),
             timestamp_ms: ts,
         });
+        raw_line.clear();
     }
 
     Ok(messages)
+}
+
+fn is_claude_interrupt_marker(text: &str) -> bool {
+    let trimmed = text.trim();
+    trimmed
+        .get(..20)
+        .is_some_and(|p| p.eq_ignore_ascii_case("[request interrupted"))
+}
+
+fn claude_content_has_interrupt(content: Option<&Value>) -> bool {
+    let Some(val) = content else {
+        return false;
+    };
+    if let Some(s) = val.as_str() {
+        return is_claude_interrupt_marker(s);
+    }
+    let Some(arr) = val.as_array() else {
+        return false;
+    };
+    arr.iter().any(|item| {
+        if item
+            .get("text")
+            .and_then(Value::as_str)
+            .is_some_and(is_claude_interrupt_marker)
+        {
+            return true;
+        }
+        // `tool_result` blocks store interrupt strings (`[Request interrupted by user for tool use]`)
+        // under `item.content` (either a string or nested text-block array) rather than `item.text`!
+        item.get("content")
+            .and_then(extract_text_from_content_value)
+            .is_some_and(|s| is_claude_interrupt_marker(&s))
+    })
+}
+
+fn is_background_claude_query_source(query_source: Option<&str>) -> bool {
+    let Some(qs) = query_source else {
+        return false;
+    };
+    let low = qs.trim().to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "prompt_suggestion" | "title" | "auto_title" | "session_title"
+    )
+}
+
+/// Evaluates the tail of a Claude Code `.jsonl` transcript to determine whether a turn is
+/// currently in flight (awaiting API stream, retrying transient API errors, thinking, streaming
+/// blocks with `stop_reason: null`, or executing/returning from a tool call) as opposed to
+/// settled at the prompt (`end_turn`, `stop_sequence`, `max_tokens`, `last-prompt`, `atis-latch`,
+/// `result`, `turn_duration`, synthetic/API error, or user/tool interrupt).
+pub(crate) fn claude_transcript_turn_open(path: &Path) -> bool {
+    const TAIL_WINDOWS: [u64; 3] = [256 * 1024, 1024 * 1024, 4 * 1024 * 1024];
+
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    let file_len = meta.len();
+    if file_len == 0 {
+        return false;
+    }
+
+    for window in TAIL_WINDOWS {
+        let seek_offset = file_len.saturating_sub(window);
+        let Some((turn_open, saw_turn_event)) = scan_claude_tail_window(&mut file, seek_offset)
+        else {
+            return false;
+        };
+        if saw_turn_event || seek_offset == 0 {
+            return turn_open;
+        }
+    }
+
+    false
+}
+
+fn scan_claude_tail_window(file: &mut File, seek_offset: u64) -> Option<(bool, bool)> {
+    file.seek(SeekFrom::Start(seek_offset)).ok()?;
+    let mut reader = BufReader::new(file);
+    let mut raw_line = Vec::new();
+    if seek_offset > 0 {
+        let _ = reader.read_until(b'\n', &mut raw_line);
+        raw_line.clear();
+    }
+
+    let mut turn_open = false;
+    let mut awaiting_api_response = false;
+    let mut saw_turn_event = false;
+    while reader.read_until(b'\n', &mut raw_line).is_ok_and(|n| n > 0) {
+        let line = String::from_utf8_lossy(&raw_line);
+        let trimmed = line.trim();
+        if !trimmed.is_empty()
+            && let Ok(ev) = serde_json::from_str::<Value>(trimmed)
+        {
+            if ev.get("isSidechain").and_then(Value::as_bool) == Some(true) {
+                raw_line.clear();
+                continue;
+            }
+            match ev.get("type").and_then(Value::as_str) {
+                Some("api-request" | "api-request-blob") => {
+                    let qs = ev.get("querySource").and_then(Value::as_str);
+                    if !is_background_claude_query_source(qs) {
+                        turn_open = true;
+                        awaiting_api_response = true;
+                        saw_turn_event = true;
+                    }
+                }
+                Some("progress" | "stream_event") => {
+                    turn_open = true;
+                    saw_turn_event = true;
+                }
+                Some("last-prompt" | "atis-latch") => {
+                    // Claude Code v2.1.333+ immediately appends `last-prompt` + `atis-latch` a few
+                    // milliseconds AFTER writing `api-request`, BEFORE the model streams its first
+                    // thinking/tool_use block. Preserve `turn_open` while awaiting that API response.
+                    if !awaiting_api_response {
+                        turn_open = false;
+                    }
+                    saw_turn_event = true;
+                }
+                Some("result") => {
+                    turn_open = false;
+                    awaiting_api_response = false;
+                    saw_turn_event = true;
+                }
+                Some("system") => match ev.get("subtype").and_then(Value::as_str) {
+                    Some("api_error") => {
+                        // Transient 429/529 retry backoff carries positive `retryInMs`; terminal
+                        // API failures omit `retryInMs` and settle the turn.
+                        let will_retry = ev
+                            .get("retryInMs")
+                            .and_then(Value::as_f64)
+                            .is_some_and(|ms| ms > 0.0);
+                        turn_open = will_retry;
+                        awaiting_api_response = will_retry;
+                        saw_turn_event = true;
+                    }
+                    Some(
+                        "turn_duration"
+                        | "stop_hook_summary"
+                        | "interrupt"
+                        | "aborted"
+                        | "local_command",
+                    ) => {
+                        turn_open = false;
+                        awaiting_api_response = false;
+                        saw_turn_event = true;
+                    }
+                    _ => {}
+                },
+                Some("user") => {
+                    let is_meta = ev.get("isMeta").and_then(Value::as_bool).unwrap_or(false);
+                    if !is_meta {
+                        let content = ev
+                            .get("message")
+                            .and_then(|m| m.get("content"))
+                            .or_else(|| ev.get("content"));
+                        let has_tool_result = content
+                            .and_then(Value::as_array)
+                            .is_some_and(|arr| {
+                                arr.iter().any(|item| {
+                                    item.get("type").and_then(Value::as_str) == Some("tool_result")
+                                })
+                            });
+                        if claude_content_has_interrupt(content) {
+                            turn_open = false;
+                            awaiting_api_response = false;
+                            saw_turn_event = true;
+                        } else if has_tool_result {
+                            turn_open = true;
+                            awaiting_api_response = false;
+                            saw_turn_event = true;
+                        } else if let Some(text) = extract_claude_message_text(&ev) {
+                            let t = text.trim();
+                            if is_claude_interrupt_marker(t) {
+                                turn_open = false;
+                                awaiting_api_response = false;
+                                saw_turn_event = true;
+                            } else if !t.is_empty()
+                                && !t.starts_with("<local-command-")
+                                && !t.starts_with("<command-name>")
+                                && !t.starts_with("<bash-")
+                            {
+                                turn_open = true;
+                                awaiting_api_response = false;
+                                saw_turn_event = true;
+                            }
+                        }
+                    }
+                }
+                Some("assistant") => {
+                    awaiting_api_response = false;
+                    let is_api_error = ev
+                        .get("isApiErrorMessage")
+                        .and_then(Value::as_bool)
+                        == Some(true)
+                        || ev.get("error").is_some_and(|e| !e.is_null())
+                        || ev
+                            .pointer("/message/model")
+                            .and_then(Value::as_str)
+                            == Some("<synthetic>");
+                    if is_api_error {
+                        turn_open = false;
+                        saw_turn_event = true;
+                    } else {
+                        let stop_reason_val = ev
+                            .pointer("/message/stop_reason")
+                            .or_else(|| ev.get("stop_reason"));
+                        let stop_reason = stop_reason_val.and_then(Value::as_str);
+                        match stop_reason {
+                            Some("tool_use") => {
+                                turn_open = true;
+                                saw_turn_event = true;
+                            }
+                            Some(_) => {
+                                turn_open = false;
+                                saw_turn_event = true;
+                            }
+                            None => {
+                                let content_arr = ev
+                                    .pointer("/message/content")
+                                    .and_then(Value::as_array);
+                                let has_tool_use = content_arr.is_some_and(|arr| {
+                                    arr.iter().any(|item| {
+                                        matches!(
+                                            item.get("type").and_then(Value::as_str),
+                                            Some("tool_use" | "server_tool_use" | "mcp_tool_use")
+                                        )
+                                    })
+                                });
+                                let thinking_only = content_arr.is_some_and(|arr| {
+                                    !arr.is_empty()
+                                        && arr.iter().any(|item| {
+                                            item.get("type").and_then(Value::as_str)
+                                                == Some("thinking")
+                                        })
+                                        && !arr.iter().any(|item| {
+                                            item.get("type").and_then(Value::as_str) == Some("text")
+                                        })
+                                });
+                                let empty_message_start = content_arr.is_some_and(Vec::is_empty);
+                                let explicit_null_stop =
+                                    stop_reason_val.is_some_and(Value::is_null);
+                                turn_open = has_tool_use
+                                    || thinking_only
+                                    || empty_message_start
+                                    || explicit_null_stop;
+                                saw_turn_event = true;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        raw_line.clear();
+    }
+
+    Some((turn_open, saw_turn_event))
 }
 
 #[cfg(test)]
@@ -457,6 +763,138 @@ mod tests {
             warm_elapsed < Duration::from_millis(25),
             "warm incremental discovery took {warm_elapsed:?}"
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn claude_transcript_turn_open_distinguishes_active_and_settled_turns() {
+        let root = test_temp_dir("claude-turn-open");
+        let p = root.join("turn.jsonl");
+
+        // 1. User just submitted prompt (no api-request yet) -> open
+        fs::write(
+            &p,
+            r#"{"type":"user","sessionId":"s1","message":{"content":"Audit session state"}}
+"#,
+        )
+        .unwrap();
+        assert!(claude_transcript_turn_open(&p));
+
+        // 2. Assistant emitted tool_use -> still open
+        fs::write(
+            &p,
+            r#"{"type":"user","sessionId":"s1","message":{"content":"Audit session state"}}
+{"type":"assistant","sessionId":"s1","message":{"stop_reason":"tool_use","content":[{"type":"tool_use","id":"t1","name":"Bash"}]}}
+"#,
+        )
+        .unwrap();
+        assert!(claude_transcript_turn_open(&p));
+
+        // 2b. User interrupted mid-tool execution (`tool_result` containing `[Request interrupted by user for tool use]`) -> closed!
+        fs::write(
+            &p,
+            r#"{"type":"user","sessionId":"s1","message":{"content":"Audit session state"}}
+{"type":"assistant","sessionId":"s1","message":{"stop_reason":"tool_use","content":[{"type":"tool_use","id":"t1","name":"Bash"}]}}
+{"type":"user","sessionId":"s1","message":{"content":[{"type":"tool_result","tool_use_id":"t1","is_error":true,"content":"[Request interrupted by user for tool use]"}]}}
+"#,
+        )
+        .unwrap();
+        assert!(!claude_transcript_turn_open(&p));
+
+        // 3. Assistant finished with end_turn / stop_sequence + trailing cost-state -> closed
+        for sr in ["end_turn", "stop_sequence"] {
+            fs::write(
+                &p,
+                format!(
+                    r#"{{"type":"user","sessionId":"s1","message":{{"content":"Audit session state"}}}}
+{{"type":"assistant","sessionId":"s1","message":{{"stop_reason":"{sr}","content":[{{"type":"text","text":"All clean."}}]}}}}
+{{"type":"last-prompt","sessionId":"s1"}}
+{{"type":"cost-state","sessionId":"s1"}}
+"#
+                ),
+            )
+            .unwrap();
+            assert!(!claude_transcript_turn_open(&p));
+        }
+
+        // 3b. Synthetic / API error assistant message (`stop_reason: null`, `isApiErrorMessage: true`) -> closed
+        fs::write(
+            &p,
+            r#"{"type":"user","sessionId":"s1","message":{"content":"Audit session state"}}
+{"type":"assistant","sessionId":"s1","isApiErrorMessage":true,"message":{"model":"<synthetic>","stop_reason":null,"content":[{"type":"text","text":"API Error: 500"}]}}
+"#,
+        )
+        .unwrap();
+        assert!(!claude_transcript_turn_open(&p));
+
+        // 4. Claude v2.1.333+ pre-stream `api-request` -> `last-prompt` -> `atis-latch` stays open
+        //    until an assistant completion, `result`, or `system(interrupt / turn_duration)` arrives.
+        fs::write(
+            &p,
+            r#"{"type":"api-request","sessionId":"s1"}
+{"type":"last-prompt","sessionId":"s1"}
+{"type":"atis-latch","sessionId":"s1"}
+"#,
+        )
+        .unwrap();
+        assert!(claude_transcript_turn_open(&p));
+
+        // Transient retryable `api_error` with `retryInMs > 0` stays open
+        fs::write(
+            &p,
+            r#"{"type":"api-request","sessionId":"s1"}
+{"type":"system","subtype":"api_error","retryInMs":1500,"retryAttempt":1,"sessionId":"s1"}
+"#,
+        )
+        .unwrap();
+        assert!(claude_transcript_turn_open(&p));
+
+        fs::write(
+            &p,
+            r#"{"type":"api-request","sessionId":"s1"}
+{"type":"last-prompt","sessionId":"s1"}
+{"type":"atis-latch","sessionId":"s1"}
+{"type":"system","subtype":"turn_duration","sessionId":"s1"}
+"#,
+        )
+        .unwrap();
+        assert!(!claude_transcript_turn_open(&p));
+
+        // 5. Streaming assistant chunk (`stop_reason: null`) + system heartbeat -> still open,
+        //    followed by `[Request interrupted by user]` -> closed
+        fs::write(
+            &p,
+            r#"{"type":"user","sessionId":"s1","message":{"content":"Explain module"}}
+{"type":"assistant","sessionId":"s1","message":{"stop_reason":null,"content":[{"type":"text","text":"Streaming chunk..."}]}}
+{"type":"system","subtype":"compact_boundary","sessionId":"s1"}
+"#,
+        )
+        .unwrap();
+        assert!(claude_transcript_turn_open(&p));
+
+        fs::write(
+            &p,
+            r#"{"type":"user","sessionId":"s1","message":{"content":"Explain module"}}
+{"type":"assistant","sessionId":"s1","message":{"stop_reason":null,"content":[{"type":"text","text":"Streaming chunk..."}]}}
+{"type":"user","sessionId":"s1","message":{"content":[{"type":"text","text":"[Request interrupted by user]"}]}}
+"#,
+        )
+        .unwrap();
+        assert!(!claude_transcript_turn_open(&p));
+
+        // 6. Oversized >300 KiB `api-request-blob` at tail escalates window cleanly and stays open
+        let big_blob = "a".repeat(320 * 1024);
+        fs::write(
+            &p,
+            format!(
+                r#"{{"type":"user","sessionId":"s1","message":{{"content":"Large context"}}}}
+{{"type":"api-request-blob","sessionId":"s1","payload":"{big_blob}"}}
+"#
+            ),
+        )
+        .unwrap();
+        assert!(claude_transcript_turn_open(&p));
 
         let _ = fs::remove_dir_all(&root);
     }

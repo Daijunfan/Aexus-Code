@@ -113,13 +113,17 @@ impl TerminalGridView {
                 .items_center()
                 .gap(sp(4.0))
                 .text_size(sp(tab_font_px))
-                .font_weight(FontWeight::NORMAL)
+                .font_weight(if is_active {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
                 .text_color(rgba_color(if is_active {
-                    t.text_primary
+                    t.text_strong
                 } else {
                     t.text_muted
                 }))
-                .hover(move |s| s.text_color(rgba_color(t.text_primary)))
+                .hover(move |s| s.text_color(rgba_color(t.text_strong)))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _ev, window, cx| {
@@ -154,15 +158,16 @@ impl TerminalGridView {
                     el.child(
                         div()
                             .flex_shrink_0()
-                            .px(sp(5.0))
-                            .h(sp(15.0))
-                            .min_w(sp(15.0))
+                            .px(sp(4.5))
+                            .h(sp(16.0))
+                            .min_w(sp(16.0))
                             .rounded_full()
                             .bg(rgba_color(badge_bg))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(sp(10.0))
+                            .text_size(sp(11.0))
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(rgba_color(badge_fg))
                             .child(format!("{count}")),
                     )
@@ -174,7 +179,7 @@ impl TerminalGridView {
                             .left(sp(tab_px))
                             .right(sp(tab_px))
                             .bottom_0()
-                            .h(px(1.0))
+                            .h(px(2.0))
                             .bg(rgba_color(t.border_focus)),
                     )
                 })
@@ -206,6 +211,12 @@ impl TerminalGridView {
                 BottomPanelTab::Terminal,
             ));
 
+        let chip_bg = if is_dark {
+            ColorRgba::from_rgb(0x2B2B2B)
+        } else {
+            ColorRgba::from_rgb(0xE5E5E5)
+        };
+
         if active_panel_tab == BottomPanelTab::Terminal
             && (rows > 1 || cols > 1)
             && logical_panel_w >= 480.0
@@ -215,16 +226,19 @@ impl TerminalGridView {
                     .id("term-header-grid-badge")
                     .flex_shrink_0()
                     .px(sp(6.0))
-                    .h(sp(18.0))
+                    .h(sp(19.0))
                     .rounded(px(4.0))
-                    .bg(rgba_color(t.surface_2))
+                    .bg(rgba_color(chip_bg))
                     .border_1()
                     .border_color(rgba_color(t.border_subtle))
                     .flex()
                     .items_center()
                     .cursor_pointer()
-                    .text_size(sp(10.5))
-                    .text_color(rgba_color(t.text_secondary))
+                    .hover(move |s| s.bg(hover_bg))
+                    .active(move |s| s.bg(active_bg))
+                    .text_size(sp(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgba_color(t.text_primary))
                     .when(!suppress_tips, |el| {
                         el.tooltip(chrome_tooltip_live(
                             "Configure Terminal Grid Layout",
@@ -300,18 +314,22 @@ impl TerminalGridView {
                             .min_w_0()
                             .flex_1()
                             .truncate()
-                            .text_size(sp(11.5))
-                            .text_color(rgba_color(t.text_secondary))
+                            .text_size(sp(12.0))
+                            .text_color(rgba_color(t.text_primary))
                             .child(label),
                     )
                     .child(
                         div()
                             .flex_shrink_0()
-                            .px(sp(4.0))
-                            .rounded(px(2.0))
-                            .bg(rgba_color(t.surface_2))
-                            .text_size(sp(10.0))
-                            .text_color(rgba_color(t.text_muted))
+                            .px(sp(4.5))
+                            .h(sp(16.0))
+                            .rounded(px(3.0))
+                            .bg(rgba_color(chip_bg))
+                            .flex()
+                            .items_center()
+                            .text_size(sp(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgba_color(t.text_secondary))
                             .child(format!("{total_n}")),
                     ),
             );
@@ -343,6 +361,7 @@ impl TerminalGridView {
                     el.border_1().border_color(rgba_color(t.border_focus))
                 })
                 .hover(move |s| s.bg(hover_bg))
+                .active(move |s| s.bg(active_bg))
                 .when(!suppress_tips, |el| {
                     el.tooltip(chrome_tooltip_live(
                         tip,
@@ -507,7 +526,7 @@ impl TerminalGridView {
                         icon::CHEVRON_UP
                     },
                     if is_maximized {
-                        hsla_color(t.border_focus)
+                        hsla_color(t.accent.ensure_min_contrast(t.panel_bg, 4.5))
                     } else {
                         icon_color
                     },

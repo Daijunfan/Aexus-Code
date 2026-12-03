@@ -304,13 +304,11 @@ pub(crate) fn ensure_ssh_ctl_dir(host: &HostId, host_spec: Option<&HostSpec>) {
     };
 
     let cache = CREATED_DIRS.get_or_init(|| Mutex::new(HashSet::new()));
-    if let Ok(guard) = cache.lock()
-        && guard.contains(dir)
-    {
-        return;
-    }
-
-    if std::fs::create_dir_all(dir).is_ok() {
+    let already_ready = cache
+        .lock()
+        .ok()
+        .is_some_and(|guard| guard.contains(dir) && dir.is_dir());
+    if !already_ready && std::fs::create_dir_all(dir).is_ok() {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -318,6 +316,15 @@ pub(crate) fn ensure_ssh_ctl_dir(host: &HostId, host_spec: Option<&HostSpec>) {
         }
         if let Ok(mut guard) = cache.lock() {
             guard.insert(dir.to_path_buf());
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        if let Ok(meta) = std::fs::symlink_metadata(&sock)
+            && !meta.file_type().is_socket()
+        {
+            let _ = std::fs::remove_file(&sock);
         }
     }
 }
@@ -343,6 +350,14 @@ fn ssh_host_socket_hash(host: &HostId, host_spec: Option<&HostSpec>) -> String {
         }
         if let Some(jump) = &spec.proxy_jump {
             feed(&mut h, jump.as_bytes());
+        }
+        if let Some(identity) = spec
+            .identity_file
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            feed(&mut h, expand_local_tilde(identity).as_bytes());
         }
     } else {
         feed(&mut h, host.as_str().as_bytes());
@@ -373,6 +388,10 @@ pub fn augmented_path_env() -> String {
         if let Some(home) = dirs::home_dir() {
             push_unique(home.join(".npm-global/bin"));
             push_unique(home.join(".local/bin"));
+            push_unique(home.join(".local/node-current/bin"));
+            push_unique(home.join(".fnm/aliases/default/bin"));
+            push_unique(home.join(".volta/bin"));
+            push_unique(home.join(".opencode/bin"));
             push_unique(home.join(".gemini/bin"));
             push_unique(home.join(".cargo/bin"));
             push_unique(home.join(".bun/bin"));
@@ -622,6 +641,7 @@ mod tests {
         assert_eq!(cmd.get_env("COLORTERM").unwrap(), "truecolor");
         assert_eq!(cmd.get_env("TERM_PROGRAM").unwrap(), "aexus-code");
         let path = cmd.get_env("PATH").expect("PATH present").to_string_lossy();
+        assert!(!path.is_empty());
         #[cfg(unix)]
         {
             assert!(path.contains("/opt/homebrew/bin"));

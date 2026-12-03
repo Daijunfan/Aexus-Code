@@ -1,5 +1,6 @@
 //! 120Hz bounded `ShapedLine` + `VisualTabMap` cache, viewport paint metrics,
-//! syntax run construction, word-wrap segment splitting, and visible occurrence highlights.
+//! syntax run construction, WCAG >= 4.55:1 contrast enforcement over editor/selection/find
+//! backgrounds, word-wrap segment splitting, and visible occurrence highlights.
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -10,10 +11,12 @@ use aexus_design::{ColorRgba, SyntaxPalette};
 use aexus_doc::{HighlightScope, HighlightSpan, TextBuffer};
 use gpui::{Bounds, Hsla, Pixels, ShapedLine, SharedString, TextRun, UnderlineStyle, Window, px};
 
+use crate::components::tree_row::{composite_rgba_over, ensure_wcag_contrast};
 use crate::ime::VisualTabMap;
 use crate::theme::{
     DEFAULT_EDITOR_FONT_SIZE_PX, DEFAULT_EDITOR_LINE_HEIGHT_PX, hsla_color, mono_font,
 };
+use crate::ui_utils::clamp_char_boundary;
 
 pub(super) const BASE_EDITOR_FONT_SIZE_PX: f32 = DEFAULT_EDITOR_FONT_SIZE_PX;
 pub(super) const BASE_EDITOR_LINE_HEIGHT_PX: f32 = DEFAULT_EDITOR_LINE_HEIGHT_PX;
@@ -26,6 +29,7 @@ pub(super) const BASE_SCROLLBAR_MIN_THUMB_PX: f32 = 24.0;
 pub(super) const MAX_HORIZONTAL_SCROLL_PX: f32 = 8192.0;
 pub(super) const MAX_SHAPED_LINE_CACHE_ENTRIES: usize = 1024;
 pub(super) const MAX_LINE_WIDTH_ENTRIES: usize = 16_384;
+pub(super) const MIN_EDITOR_TOKEN_CONTRAST: f64 = 4.55;
 
 /// A painted visual row (supports both 1:1 unwrapped lines and wrapped continuation segments).
 #[derive(Clone, Debug)]
@@ -79,10 +83,20 @@ impl Default for PaintMetrics {
     }
 }
 
+/// Color-preserving syntax run record used to re-boost foreground contrast on lines
+/// overlapping selection (`#264F78` / `#ADD6FF`), occurrence, or find-match highlights.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ColorTextRun {
+    pub(super) len: usize,
+    pub(super) fg: ColorRgba,
+    pub(super) underline_fg: Option<ColorRgba>,
+}
+
 pub(super) struct CachedShapedLine {
     pub(super) shaped: ShapedLine,
     pub(super) vis_text: SharedString,
     pub(super) runs: Vec<TextRun>,
+    pub(super) color_runs: Vec<ColorTextRun>,
     pub(super) tab_map: VisualTabMap,
     pub(super) hl_hash: u64,
     pub(super) hl_rev: Option<u64>,
@@ -372,8 +386,9 @@ pub(super) fn shape_plain_line(
     )
 }
 
-pub(super) fn scope_color(scope: HighlightScope, palette: &SyntaxPalette) -> Hsla {
-    let c = match scope {
+#[inline]
+pub(super) fn raw_scope_color_rgba(scope: HighlightScope, palette: &SyntaxPalette) -> ColorRgba {
+    match scope {
         HighlightScope::Keyword => palette.keyword,
         HighlightScope::String => palette.string,
         HighlightScope::Type => palette.type_name,
@@ -389,8 +404,36 @@ pub(super) fn scope_color(scope: HighlightScope, palette: &SyntaxPalette) -> Hsl
         HighlightScope::Heading | HighlightScope::Strong => palette.keyword_storage,
         HighlightScope::Emphasis | HighlightScope::Link => palette.type_name,
         HighlightScope::Code => palette.string,
-    };
-    hsla_color(c)
+    }
+}
+
+#[inline]
+pub(super) fn scope_color_rgba(
+    scope: HighlightScope,
+    palette: &SyntaxPalette,
+    editor_bg: ColorRgba,
+    active_line_bg: ColorRgba,
+) -> ColorRgba {
+    let raw = raw_scope_color_rgba(scope, palette);
+    let eff_active_bg = composite_rgba_over(active_line_bg, editor_bg);
+    ensure_wcag_contrast(raw, editor_bg, MIN_EDITOR_TOKEN_CONTRAST)
+        .ensure_min_contrast(eff_active_bg, MIN_EDITOR_TOKEN_CONTRAST)
+}
+
+#[inline]
+fn color_run_to_gpui(cr: ColorTextRun, font: &gpui::Font) -> TextRun {
+    TextRun {
+        len: cr.len,
+        font: font.clone(),
+        color: hsla_color(cr.fg),
+        background_color: None,
+        underline: cr.underline_fg.map(|u| UnderlineStyle {
+            thickness: px(1.5),
+            color: Some(hsla_color(u)),
+            wavy: false,
+        }),
+        strikethrough: None,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -404,13 +447,19 @@ pub(super) fn build_visual_line_runs(
     palette: &SyntaxPalette,
     default_fg: ColorRgba,
     underline_color: ColorRgba,
-) -> Vec<TextRun> {
+    editor_bg: ColorRgba,
+    active_line_bg: ColorRgba,
+) -> (Vec<TextRun>, Vec<ColorTextRun>) {
     if vis_text.is_empty() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let line_byte_end = line_byte_start + raw_line_len;
     let font = mono_font();
-    let default_hsla = hsla_color(default_fg);
+    let eff_active_bg = composite_rgba_over(active_line_bg, editor_bg);
+    let base_default_fg = ensure_wcag_contrast(default_fg, editor_bg, MIN_EDITOR_TOKEN_CONTRAST)
+        .ensure_min_contrast(eff_active_bg, MIN_EDITOR_TOKEN_CONTRAST);
+    let base_underline_fg =
+        ensure_wcag_contrast(underline_color, editor_bg, MIN_EDITOR_TOKEN_CONTRAST);
 
     let mut cuts = vec![0usize, vis_text.len()];
     for sp in spans {
@@ -447,6 +496,7 @@ pub(super) fn build_visual_line_runs(
     cuts.dedup();
 
     let mut runs = Vec::with_capacity(cuts.len());
+    let mut color_runs = Vec::with_capacity(cuts.len());
     let mut span_cursor = 0usize;
     for pair in cuts.windows(2) {
         let seg_s = pair[0];
@@ -459,32 +509,22 @@ pub(super) fn build_visual_line_runs(
         while span_cursor < spans.len() && spans[span_cursor].byte_range.end <= abs_s {
             span_cursor += 1;
         }
-        let color = spans
+        let fg = spans
             .get(span_cursor)
             .filter(|sp| sp.byte_range.start <= abs_s && sp.byte_range.end > abs_s)
-            .map(|sp| scope_color(sp.scope, palette))
-            .unwrap_or(default_hsla);
+            .map(|sp| scope_color_rgba(sp.scope, palette, editor_bg, active_line_bg))
+            .unwrap_or(base_default_fg);
 
         let is_marked = marked_range.is_some_and(|m| m.start <= abs_s && m.end > abs_s);
-
-        runs.push(TextRun {
+        let cr = ColorTextRun {
             len: seg_e - seg_s,
-            font: font.clone(),
-            color,
-            background_color: None,
-            underline: if is_marked {
-                Some(UnderlineStyle {
-                    thickness: px(1.5),
-                    color: Some(hsla_color(underline_color)),
-                    wavy: false,
-                })
-            } else {
-                None
-            },
-            strikethrough: None,
-        });
+            fg,
+            underline_fg: is_marked.then_some(base_underline_fg),
+        };
+        runs.push(color_run_to_gpui(cr, &font));
+        color_runs.push(cr);
     }
-    runs
+    (runs, color_runs)
 }
 
 /// Slices a line's `TextRun` list to cover visual byte sub-range `sub_range` (for word wrap).
@@ -513,6 +553,111 @@ pub(super) fn slice_text_runs(runs: &[TextRun], sub_range: &Range<usize>) -> Vec
     out
 }
 
+/// Slices `ColorTextRun`s to cover `sub_range` and boosts foreground contrast to `>= min_ratio`
+/// over any overlapping selection (`#264F78` / `#ADD6FF`), occurrence, or find-match background bands.
+pub(super) fn build_contrast_boosted_slice_runs(
+    sub_text: &str,
+    color_runs: &[ColorTextRun],
+    sub_range: &Range<usize>,
+    bg_bands_local: &[(Range<usize>, ColorRgba)],
+    base_bg: ColorRgba,
+    min_ratio: f64,
+) -> Vec<TextRun> {
+    let slice_len = sub_text.len();
+    if slice_len == 0 || sub_range.is_empty() {
+        return Vec::new();
+    }
+
+    let mut local_runs: Vec<ColorTextRun> = Vec::with_capacity(color_runs.len().min(16));
+    let mut offset = 0usize;
+    for cr in color_runs {
+        let end = offset + cr.len;
+        if end > sub_range.start && offset < sub_range.end {
+            let s = offset.max(sub_range.start);
+            let e = end.min(sub_range.end);
+            if e > s {
+                local_runs.push(ColorTextRun {
+                    len: e - s,
+                    fg: cr.fg,
+                    underline_fg: cr.underline_fg,
+                });
+            }
+        }
+        offset = end;
+        if offset >= sub_range.end {
+            break;
+        }
+    }
+    if local_runs.is_empty() {
+        return Vec::new();
+    }
+
+    let mut cuts = Vec::with_capacity(local_runs.len() + bg_bands_local.len() * 2 + 2);
+    cuts.push(0);
+    cuts.push(slice_len);
+    let mut pos = 0usize;
+    for lr in &local_runs {
+        pos = (pos + lr.len).min(slice_len);
+        cuts.push(clamp_char_boundary(sub_text, pos));
+    }
+    for (br, _) in bg_bands_local {
+        cuts.push(clamp_char_boundary(sub_text, br.start.min(slice_len)));
+        cuts.push(clamp_char_boundary(sub_text, br.end.min(slice_len)));
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+
+    let font = mono_font();
+    let mut out_crs: Vec<ColorTextRun> = Vec::with_capacity(cuts.len());
+    let mut run_idx = 0usize;
+    let mut run_start = 0usize;
+
+    for pair in cuts.windows(2) {
+        let s = pair[0];
+        let e = pair[1];
+        if s >= e {
+            continue;
+        }
+        while run_idx + 1 < local_runs.len() && run_start + local_runs[run_idx].len <= s {
+            run_start += local_runs[run_idx].len;
+            run_idx += 1;
+        }
+        let base_cr = local_runs[run_idx];
+
+        let mut eff_bg = ColorRgba::from_rgb(base_bg.to_rgb_u32());
+        for (br, band_col) in bg_bands_local {
+            let bs = clamp_char_boundary(sub_text, br.start.min(slice_len));
+            let be = clamp_char_boundary(sub_text, br.end.min(slice_len));
+            if bs <= s && be > s {
+                eff_bg = composite_rgba_over(*band_col, eff_bg);
+            }
+        }
+
+        let boosted_fg = ensure_wcag_contrast(base_cr.fg, eff_bg, min_ratio);
+        let boosted_ul = base_cr
+            .underline_fg
+            .map(|u| ensure_wcag_contrast(u, eff_bg, min_ratio));
+
+        if let Some(last) = out_crs.last_mut()
+            && last.fg == boosted_fg
+            && last.underline_fg == boosted_ul
+        {
+            last.len += e - s;
+        } else {
+            out_crs.push(ColorTextRun {
+                len: e - s,
+                fg: boosted_fg,
+                underline_fg: boosted_ul,
+            });
+        }
+    }
+
+    out_crs
+        .into_iter()
+        .map(|cr| color_run_to_gpui(cr, &font))
+        .collect()
+}
+
 /// Splits `vis_text` into visual byte sub-ranges that fit within `wrap_width_px` using `shaped`.
 pub(super) fn compute_wrap_segments(
     vis_text: &str,
@@ -537,7 +682,7 @@ pub(super) fn compute_wrap_segments(
             .index_for_x(target_x)
             .unwrap_or(total)
             .clamp(seg_start, total);
-        let mut break_at = crate::ui_utils::clamp_char_boundary(vis_text, raw_break);
+        let mut break_at = clamp_char_boundary(vis_text, raw_break);
         if break_at <= seg_start {
             break_at = vis_text[seg_start..]
                 .chars()
@@ -669,4 +814,74 @@ pub(super) fn compute_visible_occurrence_highlights(
         out.clear();
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aexus_design::ThemeTokens;
+
+    #[test]
+    fn all_syntax_tokens_and_blue_keywords_meet_4_5_contrast_on_editor_and_selection_bgs() {
+        let scopes = [
+            HighlightScope::Keyword,
+            HighlightScope::String,
+            HighlightScope::Type,
+            HighlightScope::Function,
+            HighlightScope::Comment,
+            HighlightScope::Number,
+            HighlightScope::Operator,
+            HighlightScope::Property,
+            HighlightScope::Constant,
+            HighlightScope::Punctuation,
+            HighlightScope::Variable,
+            HighlightScope::Attribute,
+            HighlightScope::Heading,
+            HighlightScope::Strong,
+            HighlightScope::Emphasis,
+            HighlightScope::Link,
+            HighlightScope::Code,
+        ];
+
+        for theme in [ThemeTokens::dark(), ThemeTokens::light()] {
+            let sel_bg = composite_rgba_over(theme.selection_bg, theme.editor_bg);
+            let active_bg = composite_rgba_over(theme.active_line_bg, theme.editor_bg);
+            for scope in scopes {
+                let base_fg =
+                    scope_color_rgba(scope, &theme.syntax, theme.editor_bg, theme.active_line_bg);
+                assert!(
+                    base_fg.contrast_ratio(theme.editor_bg) >= 4.5,
+                    "{scope:?} failed contrast on editor_bg in {:?}",
+                    theme.appearance
+                );
+                assert!(
+                    base_fg.contrast_ratio(active_bg) >= 4.5,
+                    "{scope:?} failed contrast on active_line_bg in {:?}",
+                    theme.appearance
+                );
+                let sel_fg = ensure_wcag_contrast(base_fg, sel_bg, 4.6);
+                assert!(
+                    sel_fg.contrast_ratio(sel_bg) >= 4.5,
+                    "{scope:?} failed contrast on selection_bg ({}) in {:?}",
+                    sel_bg.to_hex(),
+                    theme.appearance
+                );
+            }
+            // Explicitly check `keyword_storage` (`#569CD6` / `#0000FF`), `constant` (`#4FC1FF` / `#0070C1`),
+            // and `property` (`#9CDCFE` / `#001080`) over `selection_bg` (`#264F78` / `#ADD6FF`).
+            for blue_tok in [
+                theme.syntax.keyword_storage,
+                theme.syntax.constant,
+                theme.syntax.property,
+            ] {
+                let boosted = ensure_wcag_contrast(blue_tok, sel_bg, 4.6);
+                assert!(
+                    boosted.contrast_ratio(sel_bg) >= 4.55,
+                    "blue token {} failed contrast on {}",
+                    blue_tok.to_hex(),
+                    sel_bg.to_hex()
+                );
+            }
+        }
+    }
 }

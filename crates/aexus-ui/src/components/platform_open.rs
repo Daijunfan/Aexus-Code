@@ -39,7 +39,9 @@ pub fn open_url(url: impl Into<String>) -> bool {
         return false;
     }
     std::thread::spawn(move || {
-        let _ = spawn_open_url(&trimmed);
+        if let Ok(mut child) = spawn_open_url(&trimmed) {
+            let _ = child.wait();
+        }
     });
     true
 }
@@ -47,7 +49,9 @@ pub fn open_url(url: impl Into<String>) -> bool {
 /// Opens a known local thread through the Codex desktop application's registered protocol.
 pub fn open_codex_thread(thread_id: uuid::Uuid) {
     std::thread::spawn(move || {
-        let _ = spawn_open_url(&format!("codex://threads/{thread_id}"));
+        if let Ok(mut child) = spawn_open_url(&format!("codex://threads/{thread_id}")) {
+            let _ = child.wait();
+        }
     });
 }
 
@@ -61,7 +65,9 @@ pub fn reveal_in_file_manager(path: impl AsRef<Path>) -> bool {
         return false;
     }
     std::thread::spawn(move || {
-        let _ = spawn_reveal_path(&path_buf);
+        if let Ok(mut child) = spawn_reveal_path(&path_buf) {
+            let _ = child.wait();
+        }
     });
     true
 }
@@ -80,7 +86,9 @@ pub fn open_in_external_app(path: impl AsRef<Path>, app_name: Option<&str>) -> b
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
     std::thread::spawn(move || {
-        let _ = spawn_open_path(&path_buf, app.as_deref());
+        if let Ok(mut child) = spawn_open_path(&path_buf, app.as_deref()) {
+            let _ = child.wait();
+        }
     });
     true
 }

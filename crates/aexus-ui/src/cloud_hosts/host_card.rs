@@ -31,16 +31,26 @@ impl CloudHostsView {
         let bounds_reg = self.ctx.bounds_registry.clone();
         let selector = format!("cloud-host-card-{}", host.id.as_str());
 
+        let card_bg = if selected {
+            theme
+                .mode_ade_active_bg
+                .with_alpha(if theme.appearance.is_dark() { 0.14 } else { 0.08 })
+                .blend_over(theme.sidebar_bg)
+        } else {
+            theme.sidebar_bg
+        };
+
         div()
             .id(SharedString::from(selector.clone()))
             .relative()
+            .cursor_pointer()
             .flex_1()
             .min_w_0()
             .h(sp(GRID_CARD_HEIGHT_PX))
             .px(sp(10.0))
             .py(sp(8.0))
             .rounded(px(Radii::SM))
-            .bg(rgba_color(theme.sidebar_bg))
+            .bg(rgba_color(card_bg))
             .border_1()
             .border_color(rgba_color(if selected {
                 theme.border_focus
@@ -55,8 +65,11 @@ impl CloudHostsView {
             .justify_between()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _, window, cx| {
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                     this.select_host(host_id.clone(), None, window, cx);
+                    if ev.click_count == 2 {
+                        this.open_ssh_terminal(host_id.clone(), None, cx);
+                    }
                 }),
             )
             .on_mouse_down(
@@ -220,8 +233,8 @@ impl CloudHostsView {
     ) -> AnyElement {
         let timed = self.probes.get(host_id);
         let probe = timed.map(|probe| &probe.result);
-        let (color, label) = if self.probing_hosts.contains(host_id) {
-            (theme.status_running, "Checking…".to_owned())
+        let (color, label, is_live_state) = if self.probing_hosts.contains(host_id) {
+            (theme.status_running, "Checking…".to_owned(), true)
         } else {
             match classify_latency_tier(probe) {
                 tier @ (LatencyTier::Fast | LatencyTier::Medium | LatencyTier::Slow) => (
@@ -234,10 +247,16 @@ impl CloudHostsView {
                         .and_then(|probe| probe.latency_ms)
                         .map(|ms| format!("{ms} ms"))
                         .unwrap_or_else(|| "Online".to_owned()),
+                    true,
                 ),
-                LatencyTier::Offline => (theme.status_error, "Offline".to_owned()),
-                LatencyTier::Unknown => (theme.text_muted, "Unchecked".to_owned()),
+                LatencyTier::Offline => (theme.status_error, "Offline".to_owned(), true),
+                LatencyTier::Unknown => (theme.text_muted, "Unchecked".to_owned(), false),
             }
+        };
+        let label_fg = if is_live_state {
+            color.ensure_min_contrast(theme.sidebar_bg, 4.5)
+        } else {
+            theme.text_muted
         };
         let detail = if let Some(probe) = timed {
             format!(
@@ -264,7 +283,12 @@ impl CloudHostsView {
                     div()
                         .whitespace_nowrap()
                         .text_size(sp(11.0))
-                        .text_color(rgba_color(theme.text_secondary))
+                        .font_weight(if is_live_state {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(rgba_color(label_fg))
                         .child(label),
                 )
             })

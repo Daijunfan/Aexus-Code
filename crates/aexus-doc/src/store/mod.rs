@@ -486,7 +486,7 @@ impl DocumentStore {
         self.inner
             .state
             .read()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .untitled_docs
             .contains(id)
     }
@@ -664,7 +664,7 @@ impl DocumentStore {
         self.inner
             .state
             .read()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .by_resource
             .get(resource)
             .cloned()

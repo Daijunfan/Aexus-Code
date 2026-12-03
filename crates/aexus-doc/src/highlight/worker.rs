@@ -682,11 +682,9 @@ impl SyntaxHighlighter {
 
 impl Drop for SyntaxHighlighter {
     fn drop(&mut self) {
-        if let Ok(mut tx_guard) = self.tx.lock() {
-            tx_guard.take();
-        }
-        if let Ok(mut worker_guard) = self.worker.lock()
-            && let Some(handle) = worker_guard.take()
+        self.tx.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(handle) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take()
+            && handle.thread().id() != std::thread::current().id()
         {
             let _ = handle.join();
         }

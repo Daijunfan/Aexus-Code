@@ -145,7 +145,11 @@ impl Drop for WorkspaceWatcher {
     fn drop(&mut self) {
         self._watcher.take();
         self.raw_tx.take();
-        let _ = self.worker.take();
+        if let Some(handle) = self.worker.take()
+            && handle.thread().id() != thread::current().id()
+        {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -280,24 +284,65 @@ fn is_ignored_watch_path_under_root(
     if let Ok(rel) = path.strip_prefix(root) {
         return is_ignored_watch_path(rel);
     }
-    is_ignored_watch_path(path)
+    let norm_path = normalize_local_path(path.to_string_lossy());
+    let norm_root = normalize_local_path(root.to_string_lossy());
+    if !norm_root.is_empty()
+        && let Some(rest) = norm_path
+            .strip_prefix(norm_root.trim_end_matches('/'))
+            .and_then(|s| s.strip_prefix('/'))
+    {
+        return is_ignored_watch_path(Path::new(rest));
+    }
+    if let Some(cr) = canon_root {
+        let norm_cr = normalize_local_path(cr.to_string_lossy());
+        if !norm_cr.is_empty()
+            && let Some(rest) = norm_path
+                .strip_prefix(norm_cr.trim_end_matches('/'))
+                .and_then(|s| s.strip_prefix('/'))
+        {
+            return is_ignored_watch_path(Path::new(rest));
+        }
+    }
+    path.file_name()
+        .is_some_and(|name| is_ignored_watch_path(Path::new(name)))
 }
 
 /// Returns `true` if `path` belongs to build/VCS directories or transient OS/editor swap files
-/// that should never trigger workspace refresh storms (while allowing `.git/HEAD` and `.git/index`
-/// state transitions through).
+/// that should never trigger workspace refresh storms (while allowing `.git/HEAD`, `.git/index`,
+/// `.git/packed-refs`, merge/rebase state files, and `.git/refs/**` transitions through).
 pub fn is_ignored_watch_path(path: &Path) -> bool {
     let mut comps = path.components().peekable();
     while let Some(c) = comps.next() {
         let name = c.as_os_str();
         if name == ".git" {
-            if let Some(next) = comps.next()
-                && comps.peek().is_none()
-            {
-                let sub = next.as_os_str();
-                if sub == "HEAD" || sub == "index" {
+            let Some(next) = comps.next() else {
+                return true;
+            };
+            let sub = next.as_os_str();
+            if comps.peek().is_none() {
+                if sub == "HEAD"
+                    || sub == "index"
+                    || sub == "packed-refs"
+                    || sub == "MERGE_HEAD"
+                    || sub == "REBASE_HEAD"
+                    || sub == "CHERRY_PICK_HEAD"
+                    || sub == "REVERT_HEAD"
+                {
                     return false;
                 }
+                return true;
+            }
+            if sub == "refs" {
+                let is_lock = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| {
+                        n.ends_with(".lock")
+                            || n.contains(".aexus-tmp.")
+                            || n.ends_with(".swp")
+                            || n.ends_with('~')
+                    });
+                return is_lock;
             }
             return true;
         }

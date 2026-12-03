@@ -4,7 +4,7 @@ use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::Flags;
 
-use super::snapshot::TerminalSearchMatch;
+use super::snapshot::{TerminalRenderSnapshot, TerminalSearchMatch};
 
 pub(super) fn extract_recent_lines<T: EventListener>(
     term: &Term<T>,
@@ -34,6 +34,9 @@ pub(super) fn extract_recent_lines<T: EventListener>(
                 .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
             {
                 line.push(cell.c);
+                if let Some(zw) = cell.zerowidth() {
+                    line.extend(zw.iter().copied());
+                }
             }
         }
         let trimmed_len = line.trim_end().len();
@@ -107,6 +110,9 @@ pub(super) fn extract_term_grid_range<T: EventListener>(
                     .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
                 {
                     line.push(cell.c);
+                    if let Some(zw) = cell.zerowidth() {
+                        line.extend(zw.iter().copied());
+                    }
                 }
             }
         }
@@ -162,31 +168,147 @@ pub(super) fn search_term_grid_text<T: EventListener>(
             for lc in cell.c.to_lowercase() {
                 row_chars.push((lc, col_idx, end_col));
             }
-        }
-        if row_chars.len() < query_chars.len() {
-            continue;
-        }
-        let mut i = 0;
-        let qlen = query_chars.len();
-        while i + qlen <= row_chars.len() {
-            let mut matched = true;
-            for j in 0..qlen {
-                if row_chars[i + j].0 != query_chars[j] {
-                    matched = false;
-                    break;
+            if let Some(zw) = cell.zerowidth() {
+                for &zc in zw {
+                    for lc in zc.to_lowercase() {
+                        row_chars.push((lc, col_idx, end_col));
+                    }
                 }
             }
-            if matched {
-                matches.push(TerminalSearchMatch {
-                    grid_line: line_idx,
-                    start_col: row_chars[i].1,
-                    end_col_inclusive: row_chars[i + qlen - 1].2,
-                });
-                i += qlen;
-            } else {
-                i += 1;
-            }
         }
+        collect_row_matches(&row_chars, &query_chars, line_idx, &mut matches);
     }
     matches
+}
+
+pub(super) fn search_snapshot_text(
+    snap: &TerminalRenderSnapshot,
+    query: &str,
+) -> Vec<TerminalSearchMatch> {
+    if query.is_empty() || snap.rows_data.is_empty() {
+        return Vec::new();
+    }
+    let query_lower = query.to_lowercase();
+    let query_chars: Vec<char> = query_lower.chars().collect();
+    if query_chars.is_empty() {
+        return Vec::new();
+    }
+
+    let display_offset = snap.display_offset as i32;
+    let mut matches = Vec::new();
+    let mut row_chars: Vec<(char, usize, usize)> = Vec::with_capacity(snap.cols as usize);
+
+    for (row_idx, row) in snap.rows_data.iter().enumerate() {
+        let cols = row.cells.len();
+        if cols == 0 {
+            continue;
+        }
+        row_chars.clear();
+        let mut text_chars = row.text.chars().peekable();
+        for (col_idx, cell) in row.cells.iter().enumerate() {
+            if cell.wide_spacer() {
+                continue;
+            }
+            if cell.ch == '\0' {
+                if text_chars.peek() == Some(&'\0') {
+                    text_chars.next();
+                    while text_chars.peek().is_some_and(|&zw| is_zero_width_mark(zw)) {
+                        text_chars.next();
+                    }
+                }
+                continue;
+            }
+            let end_col = if cell.wide() && col_idx + 1 < cols {
+                col_idx + 1
+            } else {
+                col_idx
+            };
+            for lc in cell.ch.to_lowercase() {
+                row_chars.push((lc, col_idx, end_col));
+            }
+            if text_chars.peek() == Some(&cell.ch) {
+                text_chars.next();
+                while let Some(&zw) = text_chars.peek() {
+                    if !is_zero_width_mark(zw) {
+                        break;
+                    }
+                    text_chars.next();
+                    for lc in zw.to_lowercase() {
+                        row_chars.push((lc, col_idx, end_col));
+                    }
+                }
+            }
+        }
+        let grid_line = (row_idx as i32) - display_offset;
+        collect_row_matches(&row_chars, &query_chars, grid_line, &mut matches);
+    }
+
+    matches
+}
+
+#[inline]
+fn is_zero_width_mark(zw: char) -> bool {
+    matches!(
+        zw,
+        '\u{0300}'..='\u{036F}'
+            | '\u{0483}'..='\u{0489}'
+            | '\u{0591}'..='\u{05BD}'
+            | '\u{05BF}'
+            | '\u{05C1}'..='\u{05C2}'
+            | '\u{05C4}'..='\u{05C5}'
+            | '\u{05C7}'
+            | '\u{0610}'..='\u{061A}'
+            | '\u{064B}'..='\u{065F}'
+            | '\u{0670}'
+            | '\u{06D6}'..='\u{06DC}'
+            | '\u{06DF}'..='\u{06E4}'
+            | '\u{06E7}'..='\u{06E8}'
+            | '\u{06EA}'..='\u{06ED}'
+            | '\u{0E31}'
+            | '\u{0E34}'..='\u{0E3A}'
+            | '\u{0E47}'..='\u{0E4E}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2060}'
+            | '\u{20D0}'..='\u{20FF}'
+            | '\u{302A}'..='\u{302D}'
+            | '\u{3099}'..='\u{309A}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FE20}'..='\u{FE2F}'
+            | '\u{FEFF}'
+            | '\u{E0100}'..='\u{E01EF}'
+    )
+}
+
+fn collect_row_matches(
+    row_chars: &[(char, usize, usize)],
+    query_chars: &[char],
+    grid_line: i32,
+    matches: &mut Vec<TerminalSearchMatch>,
+) {
+    let qlen = query_chars.len();
+    if row_chars.len() < qlen {
+        return;
+    }
+    let mut i = 0;
+    while i + qlen <= row_chars.len() {
+        let mut matched = true;
+        for j in 0..qlen {
+            if row_chars[i + j].0 != query_chars[j] {
+                matched = false;
+                break;
+            }
+        }
+        if matched {
+            matches.push(TerminalSearchMatch {
+                grid_line,
+                start_col: row_chars[i].1,
+                end_col_inclusive: row_chars[i + qlen - 1].2,
+            });
+            i += qlen;
+        } else {
+            i += 1;
+        }
+    }
 }

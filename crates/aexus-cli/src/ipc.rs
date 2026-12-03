@@ -219,6 +219,7 @@ where
 }
 
 const MAX_IPC_LINE_BYTES: u64 = 16 * 1024 * 1024;
+#[cfg(unix)]
 const IPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const IPC_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -226,9 +227,17 @@ async fn read_bounded_line<R: AsyncRead + Unpin>(
     buf_reader: &mut BufReader<R>,
     line: &mut String,
 ) -> std::io::Result<usize> {
-    tokio::io::AsyncReadExt::take(buf_reader, MAX_IPC_LINE_BYTES)
+    let remaining = MAX_IPC_LINE_BYTES.saturating_sub(line.len() as u64);
+    let n = tokio::io::AsyncReadExt::take(buf_reader, remaining)
         .read_line(line)
-        .await
+        .await?;
+    if (line.len() as u64) >= MAX_IPC_LINE_BYTES && !line.ends_with('\n') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("IPC frame exceeds maximum size of {MAX_IPC_LINE_BYTES} bytes"),
+        ));
+    }
+    Ok(n)
 }
 
 async fn handle_connection<S>(stream: S, runtime: Arc<AexusRuntime>) -> Result<()>
@@ -310,15 +319,34 @@ where
         }
     };
 
-    let mut cursor = since_seq;
-    let mut saw_running = initially_running;
+    let eligible: Vec<SessionEvent> = backlog
+        .into_iter()
+        .filter(|ev| ev.seq > since_seq)
+        .collect();
+    let last_backlog_state = eligible.iter().rev().find_map(|ev| match ev.kind {
+        SessionEventKind::StateChanged { state } => Some(state),
+        _ => None,
+    });
+    let running_at_backlog_end = match last_backlog_state {
+        Some(SessionState::Running) => true,
+        Some(SessionState::Idle | SessionState::Error) => false,
+        Some(SessionState::Detached) | None => initially_running,
+    };
 
-    for ev in backlog {
-        if ev.seq <= cursor {
-            continue;
-        }
+    let has_terminal_in_backlog = eligible.iter().any(|ev| {
+        matches!(
+            ev.kind,
+            SessionEventKind::StateChanged {
+                state: SessionState::Idle | SessionState::Error,
+            } | SessionEventKind::AssistantDone { .. }
+        )
+    });
+
+    let mut cursor = since_seq;
+    let last_idx = eligible.len().saturating_sub(1);
+    for (idx, ev) in eligible.into_iter().enumerate() {
         cursor = ev.seq;
-        let done = update_stream_state(&ev, &mut saw_running);
+        let done = idx == last_idx && !running_at_backlog_end && has_terminal_in_backlog;
         let frame = IpcStreamFrame {
             id: req_id.to_owned(),
             event: serde_json::to_value(&ev)?,
@@ -330,6 +358,7 @@ where
         }
     }
 
+    let mut saw_running = running_at_backlog_end || initially_running;
     let mut disconnect_buf = String::new();
     loop {
         tokio::select! {
@@ -352,22 +381,50 @@ where
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
-                        if let Ok(missed) = runtime.sessions.history(&session_id, Some(cursor), None).await {
-                            for ev in missed {
-                                if ev.seq <= cursor {
-                                    continue;
-                                }
-                                cursor = ev.seq;
-                                let done = update_stream_state(&ev, &mut saw_running);
-                                let frame = IpcStreamFrame {
-                                    id: req_id.to_owned(),
-                                    event: serde_json::to_value(&ev)?,
-                                    done,
-                                };
-                                write_ndjson(writer, &frame).await?;
-                                if done {
-                                    return Ok(());
-                                }
+                        let Ok(missed) = runtime.sessions.history(&session_id, Some(cursor), None).await else {
+                            let frame = IpcStreamFrame {
+                                id: req_id.to_owned(),
+                                event: Value::Null,
+                                done: true,
+                            };
+                            let _ = write_ndjson(writer, &frame).await;
+                            break;
+                        };
+                        let missed_eligible: Vec<SessionEvent> = missed
+                            .into_iter()
+                            .filter(|ev| ev.seq > cursor)
+                            .collect();
+                        let last_missed_state = missed_eligible.iter().rev().find_map(|ev| match ev.kind {
+                            SessionEventKind::StateChanged { state } => Some(state),
+                            _ => None,
+                        });
+                        let still_running_after_missed = match last_missed_state {
+                            Some(SessionState::Running) => true,
+                            Some(SessionState::Idle | SessionState::Error) => false,
+                            Some(SessionState::Detached) | None => runtime
+                                .sessions
+                                .get(&session_id)
+                                .await
+                                .is_some_and(|s| s.state == SessionState::Running),
+                        };
+                        let missed_last = missed_eligible.len().saturating_sub(1);
+                        let mut saw_terminal_in_missed = false;
+                        for (idx, ev) in missed_eligible.into_iter().enumerate() {
+                            cursor = ev.seq;
+                            if update_stream_state(&ev, &mut saw_running) {
+                                saw_terminal_in_missed = true;
+                            }
+                            let done = idx == missed_last
+                                && !still_running_after_missed
+                                && saw_terminal_in_missed;
+                            let frame = IpcStreamFrame {
+                                id: req_id.to_owned(),
+                                event: serde_json::to_value(&ev)?,
+                                done,
+                            };
+                            write_ndjson(writer, &frame).await?;
+                            if done {
+                                return Ok(());
                             }
                         }
                     }
@@ -382,7 +439,7 @@ where
                     }
                 }
             }
-            read_res = buf_reader.read_line(&mut disconnect_buf) => {
+            read_res = read_bounded_line(buf_reader, &mut disconnect_buf) => {
                 match read_res {
                     Ok(0) | Err(_) => break,
                     Ok(_) => disconnect_buf.clear(),
@@ -477,9 +534,13 @@ impl IpcClient {
     {
         #[cfg(unix)]
         {
-            let stream = tokio::net::UnixStream::connect(path)
-                .await
-                .with_context(|| format!("failed to connect to IPC socket at {path}"))?;
+            let stream = tokio::time::timeout(
+                IPC_CONNECT_TIMEOUT,
+                tokio::net::UnixStream::connect(path),
+            )
+            .await
+            .with_context(|| format!("timed out connecting to IPC socket at {path}"))?
+            .with_context(|| format!("failed to connect to IPC socket at {path}"))?;
             stream_session_events_over(stream, session_id, since_seq, timeout_secs, on_event).await
         }
 
@@ -522,7 +583,8 @@ where
 
     loop {
         line.clear();
-        let read_res = tokio::time::timeout_at(deadline, buf_reader.read_line(&mut line)).await;
+        let read_res =
+            tokio::time::timeout_at(deadline, read_bounded_line(&mut buf_reader, &mut line)).await;
         let n = match read_res {
             Ok(Ok(bytes)) => bytes,
             Ok(Err(err)) => return Err(err.into()),

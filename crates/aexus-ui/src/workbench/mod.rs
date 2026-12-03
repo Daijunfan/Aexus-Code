@@ -120,6 +120,7 @@ pub struct AexusWorkbench {
     pub(crate) last_reported_window_size: (f32, f32),
     pub(crate) last_center_view: Option<CenterViewKind>,
     pub(crate) webview_hidden_for_non_session: bool,
+    pub(crate) last_occluded: bool,
     pub(crate) last_focus_editor_seq: u64,
     pub(crate) last_focus_explorer_seq: u64,
     pub(crate) last_focus_search_seq: u64,
@@ -210,14 +211,14 @@ impl AexusWorkbench {
             tab_context_menu: None,
             tab_context_menu_nav: ContextMenuNav::new(cx).with_occlusion(Arc::clone(&occlusion)),
             editor_more_menu: None,
-            editor_more_menu_nav: ContextMenuNav::new(cx).with_occlusion(occlusion),
+            editor_more_menu_nav: ContextMenuNav::new(cx).with_occlusion(Arc::clone(&occlusion)),
             project_switcher_open: false, pending_dirty_close: None,
-            dirty_modal_nav: ModalNav::new(cx), overlay_state,
+            dirty_modal_nav: ModalNav::new(cx).with_occlusion(occlusion), overlay_state,
             pending_open_omnijump: false, pending_add_project: None,
             pending_focus_active_sessions: false, pending_sync_active_doc: false,
             applied_zoom: 0.0, session_refresh_seq: 0, last_observed_mode: None,
             last_reported_window_size: (0.0, 0.0), last_center_view: None,
-            webview_hidden_for_non_session: false,
+            webview_hidden_for_non_session: false, last_occluded: false,
             last_focus_editor_seq: initial_seqs.0, last_focus_explorer_seq: initial_seqs.1,
             last_focus_search_seq: initial_seqs.2, last_focus_scm_seq: initial_seqs.3,
             last_focus_terminal_seq: initial_seqs.4, last_focus_agent_pty_seq: initial_seqs.5,
@@ -404,11 +405,13 @@ impl AexusWorkbench {
                 self.last_focus_editor_seq = self.ctx.focus_editor_seq();
             }
             CenterTabEntry::Special(CenterViewKind::Session { session_id }) => {
-                self.ctx.open_session_in_center(session_id.clone());
                 self.agent_pty_host.update(cx, |host, cx| {
                     host.open_or_focus_session(session_id.clone(), window, cx);
                     host.focus_active_pty(window, cx);
                 });
+                if self.ctx.active_center_session().as_ref() != Some(session_id) {
+                    self.ctx.open_session_in_center(session_id.clone());
+                }
                 self.last_focus_agent_pty_seq = self.ctx.focus_agent_pty_seq();
             }
             CenterTabEntry::Special(CenterViewKind::Surface { surface_id }) => {
@@ -569,8 +572,13 @@ impl AexusWorkbench {
             format!("Do you want to save the changes you made to {count} files?")
         };
         let entity = cx.entity();
-        let (e_cancel, e_cancel_btn, e_discard, e_save) =
-            (entity.clone(), entity.clone(), entity.clone(), entity.clone());
+        let (e_cancel, e_cancel_btn, e_discard, e_save, e_enter) = (
+            entity.clone(),
+            entity.clone(),
+            entity.clone(),
+            entity.clone(),
+            entity.clone(),
+        );
         let dismiss = move |e: &Entity<Self>, window: &mut Window, cx: &mut App| {
             e.update(cx, |wb, cx| {
                 wb.pending_dirty_close = None;
@@ -588,6 +596,10 @@ impl AexusWorkbench {
         )
         .hint("Your changes will be lost if you don't save them.")
         .restore_focus(Some(self.primary_focus_handle(cx)))
+        .bounds_registry(self.ctx.bounds_registry.clone())
+        .on_enter(move |w, cx| {
+            e_enter.update(cx, |wb, cx| wb.confirm_dirty_close_save(w, cx));
+        })
         .button(ModalButton::secondary("dirty-dont-save-btn", "Don't Save", move |w, cx| {
             e_discard.update(cx, |wb, cx| wb.confirm_dirty_close_dont_save(w, cx));
         }))
@@ -610,12 +622,17 @@ impl AexusWorkbench {
         let focused_id = self.ctx.focused_workspace_id();
         let active_id = self.ctx.active_workspace_id();
         let is_dark = palette.is_dark;
+        let active_bg = palette.toolbar_active_bg();
+        let action_fg = palette.readable_on(theme.accent, theme.menu_bg);
+        let action_icon_fg = palette.readable_hsla_on(theme.accent, theme.menu_bg);
         let mut list = div().id("proj-switcher-list").w_full().max_h(sp(280.0)).overflow_y_scroll().flex().flex_col().gap(px(1.0));
 
         if focused_id.is_some() {
             list = list.child(
                 div().id("proj-switcher-show-all").cursor_pointer().h(sp(26.0)).px(sp(8.0))
-                    .rounded(px(Radii::SM)).hover(move |s| s.bg(palette.list_hover_bg()))
+                    .rounded(px(Radii::SM))
+                    .hover(move |s| s.bg(palette.list_hover_bg()))
+                    .active(move |s| s.bg(active_bg))
                     .flex().items_center().gap(sp(6.0)).text_size(sp(12.0)).text_color(palette.text_primary())
                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                         cx.stop_propagation();
@@ -637,11 +654,14 @@ impl AexusWorkbench {
                 let wid = ws.id.clone();
                 let is_curr = focused_id.as_ref() == Some(&ws.id) || active_id.as_ref() == Some(&ws.id);
                 let os_kind = self.ctx.resolve_os_icon_for_host(&ws.root.host);
+                let check_bg = if is_curr { theme.list_inactive_selection_bg } else { theme.menu_bg };
+                let check_fg = palette.readable_hsla_on(theme.accent, check_bg);
                 list = list.child(
                     div().id(SharedString::from(format!("proj-switcher-{}", ws.id.as_str())))
                         .cursor_pointer().h(sp(28.0)).px(sp(8.0)).rounded(px(Radii::SM))
                         .bg(if is_curr { palette.list_inactive_selection_bg() } else { gpui::rgba(0x0000_0000) })
                         .hover(move |s| s.bg(palette.list_hover_bg()))
+                        .active(move |s| s.bg(active_bg))
                         .flex().items_center().justify_between().gap(sp(6.0))
                         .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
@@ -653,13 +673,13 @@ impl AexusWorkbench {
                             div().min_w_0().flex_1().flex().items_center().gap(sp(6.0)).overflow_hidden()
                                 .child(color_svg_icon(os_icon_path(os_kind, is_dark), ICON_ROW_PX))
                                 .child(
-                                    div().min_w_0().overflow_hidden().whitespace_nowrap().text_size(sp(12.5))
+                                    div().min_w_0().overflow_hidden().whitespace_nowrap().truncate().text_size(sp(12.0))
                                         .font_weight(if is_curr { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
                                         .text_color(palette.text_primary())
                                         .child(SharedString::from(ws.name.clone())),
                                 ),
                         )
-                        .when(is_curr, |el| el.child(codicon(icon::CHECK, ICON_BADGE_PX, hsla_color(theme.border_focus)))),
+                        .when(is_curr, |el| el.child(codicon(icon::CHECK, ICON_BADGE_PX, check_fg))),
                 );
             }
         }
@@ -678,7 +698,7 @@ impl AexusWorkbench {
             .font(ui_font()).flex().flex_col().gap(px(2.0))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
-                div().h(sp(22.0)).px(sp(8.0)).flex().items_center().text_size(sp(10.5))
+                div().h(sp(22.0)).px(sp(8.0)).flex().items_center().text_size(sp(11.0))
                     .font_weight(FontWeight::SEMIBOLD).text_color(palette.text_muted())
                     .child("WORKSPACE PROJECTS"),
             )
@@ -686,21 +706,25 @@ impl AexusWorkbench {
             .child(div().w_full().py(px(3.0)).child(div().w_full().h(px(1.0)).bg(palette.border_subtle())))
             .child(
                 div().id("proj-switcher-add-local").cursor_pointer().h(sp(28.0)).px(sp(8.0))
-                    .rounded(px(Radii::SM)).hover(move |s| s.bg(palette.list_hover_bg()))
-                    .flex().items_center().gap(sp(6.0)).text_size(sp(12.5))
-                    .font_weight(FontWeight::MEDIUM).text_color(palette.border_focus())
+                    .rounded(px(Radii::SM))
+                    .hover(move |s| s.bg(palette.list_hover_bg()))
+                    .active(move |s| s.bg(active_bg))
+                    .flex().items_center().gap(sp(6.0)).text_size(sp(12.0))
+                    .font_weight(FontWeight::MEDIUM).text_color(action_fg)
                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _, w, cx| {
                         cx.stop_propagation();
                         this.project_switcher_open = false;
                         this.on_add_project(&AddProject, w, cx);
                         cx.notify();
                     }))
-                    .child(codicon(icon::ADD, ICON_ROW_PX, hsla_color(theme.border_focus)))
+                    .child(codicon(icon::ADD, ICON_ROW_PX, action_icon_fg))
                     .child("Add Project / Folder to Workspace…"),
             )
             .child(
                 div().id("proj-switcher-add-remote").cursor_pointer().h(sp(26.0)).px(sp(8.0))
-                    .rounded(px(Radii::SM)).hover(move |s| s.bg(palette.list_hover_bg()))
+                    .rounded(px(Radii::SM))
+                    .hover(move |s| s.bg(palette.list_hover_bg()))
+                    .active(move |s| s.bg(active_bg))
                     .flex().items_center().gap(sp(6.0)).text_size(sp(12.0)).text_color(palette.text_primary())
                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _, w, cx| {
                         cx.stop_propagation();
@@ -719,7 +743,13 @@ impl AexusWorkbench {
                     this.project_switcher_open = false;
                     cx.notify();
                 }))
-                .child(div().absolute().top(px(TITLEBAR_HEIGHT + 2.0)).left(px(124.0)).child(popover)),
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(TITLEBAR_HEIGHT + 2.0))
+                        .left(px(if cfg!(target_os = "macos") { 90.0 } else { 16.0 }))
+                        .child(popover),
+                ),
         )
         .into_any_element()
     }

@@ -1,6 +1,7 @@
 //! Fast `.gitignore`-aware directory listing enriched with `git status --porcelain=v1`
 //! and `O(1)` pre-indexed ancestor folder status bubbling.
 
+use std::fs;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -189,7 +190,16 @@ pub fn git_status_map(root: impl AsRef<Path>) -> HashMap<String, GitFileStatus> 
         .output()
         .ok()
         .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().replace('\\', "/"))
+        .map(|o| {
+            let s = String::from_utf8_lossy(&o.stdout)
+                .trim_end_matches(['\r', '\n'])
+                .replace('\\', "/");
+            if s.is_empty() || s.ends_with('/') {
+                s
+            } else {
+                format!("{s}/")
+            }
+        })
         .unwrap_or_default();
 
     let output = Command::new("git")
@@ -298,13 +308,35 @@ pub fn git_status_map_cached(root: impl AsRef<Path>, ttl: Duration) -> HashMap<S
     git_status_map(root_ref)
 }
 
-/// Explicitly invalidates any cached git status snapshot for `root`.
+/// Explicitly invalidates any cached git status snapshot for `root` as well as any
+/// ancestor or subdirectory cache keys within the same workspace/repository tree.
 pub fn invalidate_git_status_cache(root: impl AsRef<Path>) {
-    let key = normalize_local_path(root.as_ref().to_string_lossy());
-    status_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&key);
+    let root_ref = root.as_ref();
+    let mut keys = Vec::with_capacity(2);
+    let raw_key = normalize_local_path(root_ref.to_string_lossy());
+    if !raw_key.is_empty() {
+        keys.push(raw_key);
+    }
+    if let Ok(canon) = fs::canonicalize(root_ref) {
+        let canon_key = normalize_local_path(canon.to_string_lossy());
+        if !canon_key.is_empty() && !keys.contains(&canon_key) {
+            keys.push(canon_key);
+        }
+    }
+    if keys.is_empty() {
+        return;
+    }
+    let mut cache = status_cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|cached_key, _| {
+        !keys.iter().any(|k| {
+            cached_key == k
+                || cached_key
+                    .strip_prefix(k.trim_end_matches('/'))
+                    .is_some_and(|rest| rest.starts_with('/'))
+                || k.strip_prefix(cached_key.trim_end_matches('/'))
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+    });
 }
 
 /// Pre-indexes ancestor directory relative paths -> highest-priority descendant [`GitFileStatus`]

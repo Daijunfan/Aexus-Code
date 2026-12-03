@@ -23,5 +23,5 @@ pub use routing::{resolve_terminal_target, resolve_terminal_target_with_hosts};
 pub use vt_actor::{
     DEFAULT_SCROLLBACK_LINES, DEFAULT_VT_CHANNEL_CAPACITY, TerminalCellSnapshot, TerminalColor,
     TerminalCursorShape, TerminalRenderSnapshot, TerminalRowSnapshot, TerminalSearchMatch,
-    VT_FRAME_BUDGET_MS, VtActorConfig, VtActorHandle, VtNotifyCallback,
+    TerminalSearchOutcome, VT_FRAME_BUDGET_MS, VtActorConfig, VtActorHandle, VtNotifyCallback,
 };

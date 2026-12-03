@@ -1,3 +1,7 @@
+use std::fs::File;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+
 use aexus_contract::{EngineKind, ModelDescriptor, ThinkingEffort};
 use serde_json::Value;
 
@@ -5,6 +9,57 @@ use super::models::{
     build_model_descriptor, is_valid_model_id_token, strip_antigravity_effort_suffix,
 };
 use super::proxy::parse_json_loose_file;
+
+const MAX_CONFIG_TEXT_BYTES: u64 = 2 * 1024 * 1024;
+
+fn read_text_file_bounded(path: &Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(MAX_CONFIG_TEXT_BYTES as usize));
+    file.take(MAX_CONFIG_TEXT_BYTES)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.is_empty() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn strip_line_comment_preserving_quotes(raw_line: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in raw_line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            '#' => return &raw_line[..idx],
+            _ => {}
+        }
+    }
+    raw_line
+}
 
 fn parse_effort_token(raw: &str) -> Option<ThinkingEffort> {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -36,10 +91,46 @@ fn parse_effort_array(val: Option<&Value>) -> Option<Vec<ThinkingEffort>> {
     Some(out)
 }
 
+fn non_empty_env_path(key: &str) -> Option<PathBuf> {
+    std::env::var_os(key)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
+
 pub(crate) fn discover_local_config_models(engine: EngineKind) -> Vec<ModelDescriptor> {
     let Some(home) = dirs::home_dir() else {
         return Vec::new();
     };
+    let claude_dir = non_empty_env_path("CLAUDE_CONFIG_DIR").unwrap_or_else(|| home.join(".claude"));
+    let codex_dir = non_empty_env_path("CODEX_HOME").unwrap_or_else(|| home.join(".codex"));
+    let xdg_config = non_empty_env_path("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config"));
+    let pi_dir = non_empty_env_path("PI_CODING_AGENT_DIR").unwrap_or_else(|| home.join(".pi/agent"));
+    let dsh_dir = non_empty_env_path("DSH_HOME").unwrap_or_else(|| home.join(".dsh"));
+    let cline_dir = non_empty_env_path("CLINE_DIR").unwrap_or_else(|| home.join(".cline"));
+
+    discover_config_models_in_dirs(
+        engine,
+        &home,
+        &claude_dir,
+        &codex_dir,
+        &xdg_config,
+        &pi_dir,
+        &dsh_dir,
+        &cline_dir,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn discover_config_models_in_dirs(
+    engine: EngineKind,
+    home: &Path,
+    claude_dir: &Path,
+    codex_dir: &Path,
+    xdg_config: &Path,
+    pi_dir: &Path,
+    dsh_dir: &Path,
+    cline_dir: &Path,
+) -> Vec<ModelDescriptor> {
     let mut out: Vec<ModelDescriptor> = Vec::new();
     let mut push_front_or_back = |desc: ModelDescriptor, promote_front: bool| {
         if !is_valid_model_id_token(&desc.id) {
@@ -64,63 +155,131 @@ pub(crate) fn discover_local_config_models(engine: EngineKind) -> Vec<ModelDescr
 
     match engine {
         EngineKind::Claude => {
-            if let Some(val) = parse_json_loose_file(&home.join(".claude/settings.json"))
-                && let Some(obj) = val.as_object()
-            {
-                let top_model = obj
-                    .get("model")
-                    .and_then(|v| {
-                        v.as_str().or_else(|| {
-                            v.get("value")
-                                .or_else(|| v.get("model"))
-                                .or_else(|| v.get("id"))
-                                .and_then(Value::as_str)
-                        })
-                    })
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned);
+            let mut top_model: Option<String> = None;
+            for fname in ["settings.local.json", "settings.json"] {
+                if let Some(val) = parse_json_loose_file(&claude_dir.join(fname))
+                    && let Some(obj) = val.as_object()
+                {
+                    if top_model.is_none() {
+                        top_model = obj
+                            .get("model")
+                            .and_then(|v| {
+                                v.as_str().or_else(|| {
+                                    v.get("value")
+                                        .or_else(|| v.get("model"))
+                                        .or_else(|| v.get("id"))
+                                        .and_then(Value::as_str)
+                                })
+                            })
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned);
+                    }
 
-                if let Some(picker) = obj.get("modelPicker") {
-                    let opts = picker
-                        .as_array()
-                        .or_else(|| picker.get("options").and_then(Value::as_array));
-                    if let Some(arr) = opts {
-                        for item in arr {
-                            if let Some(s) = item.as_str() {
-                                push_front_or_back(
-                                    build_model_descriptor(
-                                        engine,
-                                        s.trim().to_owned(),
-                                        None,
-                                        None,
-                                        None,
-                                    ),
-                                    false,
-                                );
-                            } else if let Some(rec) = item.as_object()
-                                && let Some(mid) = rec
-                                    .get("value")
-                                    .or_else(|| rec.get("model"))
-                                    .or_else(|| rec.get("id"))
-                                    .and_then(Value::as_str)
-                            {
-                                let label = rec
-                                    .get("label")
-                                    .or_else(|| rec.get("name"))
+                    if let Some(picker) = obj.get("modelPicker") {
+                        let opts = picker
+                            .as_array()
+                            .or_else(|| picker.get("options").and_then(Value::as_array));
+                        if let Some(arr) = opts {
+                            for item in arr {
+                                if let Some(s) = item.as_str() {
+                                    push_front_or_back(
+                                        build_model_descriptor(
+                                            engine,
+                                            s.trim().to_owned(),
+                                            None,
+                                            None,
+                                            None,
+                                        ),
+                                        false,
+                                    );
+                                } else if let Some(rec) = item.as_object()
+                                    && let Some(mid) = rec
+                                        .get("value")
+                                        .or_else(|| rec.get("model"))
+                                        .or_else(|| rec.get("id"))
+                                        .and_then(Value::as_str)
+                                {
+                                    let label = rec
+                                        .get("label")
+                                        .or_else(|| rec.get("name"))
+                                        .and_then(Value::as_str)
+                                        .map(ToOwned::to_owned);
+                                    let effs = parse_effort_array(
+                                        rec.get("supportedEfforts")
+                                            .or_else(|| rec.get("effortLevels"))
+                                            .or_else(|| rec.get("efforts")),
+                                    );
+                                    push_front_or_back(
+                                        build_model_descriptor(
+                                            engine,
+                                            mid.trim().to_owned(),
+                                            label,
+                                            effs,
+                                            None,
+                                        ),
+                                        false,
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some(ms) = obj.get("modelSettings").and_then(Value::as_object) {
+                        for (mid, mval) in ms {
+                            let effs = parse_effort_array(
+                                mval.get("supportedEfforts")
+                                    .or_else(|| mval.get("effortLevels"))
+                                    .or_else(|| mval.get("efforts")),
+                            );
+                            push_front_or_back(
+                                build_model_descriptor(
+                                    engine,
+                                    mid.trim().to_owned(),
+                                    None,
+                                    effs,
+                                    None,
+                                ),
+                                false,
+                            );
+                        }
+                    }
+
+                    if let Some(env_obj) = obj.get("env").and_then(Value::as_object) {
+                        for (id_key, name_key) in [
+                            ("ANTHROPIC_MODEL", None),
+                            (
+                                "ANTHROPIC_DEFAULT_OPUS_MODEL",
+                                Some("ANTHROPIC_DEFAULT_OPUS_MODEL_NAME"),
+                            ),
+                            (
+                                "ANTHROPIC_DEFAULT_SONNET_MODEL",
+                                Some("ANTHROPIC_DEFAULT_SONNET_MODEL_NAME"),
+                            ),
+                            (
+                                "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+                                Some("ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME"),
+                            ),
+                            (
+                                "ANTHROPIC_DEFAULT_FABLE_MODEL",
+                                Some("ANTHROPIC_DEFAULT_FABLE_MODEL_NAME"),
+                            ),
+                            (
+                                "ANTHROPIC_CUSTOM_MODEL_OPTION",
+                                Some("ANTHROPIC_CUSTOM_MODEL_OPTION_NAME"),
+                            ),
+                        ] {
+                            if let Some(mid) = env_obj.get(id_key).and_then(Value::as_str) {
+                                let label = name_key
+                                    .and_then(|nk| env_obj.get(nk))
                                     .and_then(Value::as_str)
                                     .map(ToOwned::to_owned);
-                                let effs = parse_effort_array(
-                                    rec.get("supportedEfforts")
-                                        .or_else(|| rec.get("effortLevels"))
-                                        .or_else(|| rec.get("efforts")),
-                                );
                                 push_front_or_back(
                                     build_model_descriptor(
                                         engine,
                                         mid.trim().to_owned(),
                                         label,
-                                        effs,
+                                        None,
                                         None,
                                     ),
                                     false,
@@ -129,77 +288,19 @@ pub(crate) fn discover_local_config_models(engine: EngineKind) -> Vec<ModelDescr
                         }
                     }
                 }
-
-                if let Some(ms) = obj.get("modelSettings").and_then(Value::as_object) {
-                    for (mid, mval) in ms {
-                        let effs = parse_effort_array(
-                            mval.get("supportedEfforts")
-                                .or_else(|| mval.get("effortLevels"))
-                                .or_else(|| mval.get("efforts")),
-                        );
-                        push_front_or_back(
-                            build_model_descriptor(engine, mid.trim().to_owned(), None, effs, None),
-                            false,
-                        );
-                    }
-                }
-
-                if let Some(env_obj) = obj.get("env").and_then(Value::as_object) {
-                    for (id_key, name_key) in [
-                        ("ANTHROPIC_MODEL", None),
-                        (
-                            "ANTHROPIC_DEFAULT_OPUS_MODEL",
-                            Some("ANTHROPIC_DEFAULT_OPUS_MODEL_NAME"),
-                        ),
-                        (
-                            "ANTHROPIC_DEFAULT_SONNET_MODEL",
-                            Some("ANTHROPIC_DEFAULT_SONNET_MODEL_NAME"),
-                        ),
-                        (
-                            "ANTHROPIC_DEFAULT_HAIKU_MODEL",
-                            Some("ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME"),
-                        ),
-                        (
-                            "ANTHROPIC_DEFAULT_FABLE_MODEL",
-                            Some("ANTHROPIC_DEFAULT_FABLE_MODEL_NAME"),
-                        ),
-                        (
-                            "ANTHROPIC_CUSTOM_MODEL_OPTION",
-                            Some("ANTHROPIC_CUSTOM_MODEL_OPTION_NAME"),
-                        ),
-                    ] {
-                        if let Some(mid) = env_obj.get(id_key).and_then(Value::as_str) {
-                            let label = name_key
-                                .and_then(|nk| env_obj.get(nk))
-                                .and_then(Value::as_str)
-                                .map(ToOwned::to_owned);
-                            push_front_or_back(
-                                build_model_descriptor(
-                                    engine,
-                                    mid.trim().to_owned(),
-                                    label,
-                                    None,
-                                    None,
-                                ),
-                                false,
-                            );
-                        }
-                    }
-                }
-
-                if let Some(tm) = top_model {
-                    push_front_or_back(build_model_descriptor(engine, tm, None, None, None), true);
-                }
+            }
+            if let Some(tm) = top_model {
+                push_front_or_back(build_model_descriptor(engine, tm, None, None, None), true);
             }
         }
 
         EngineKind::Codex => {
             let mut default_model: Option<String> = None;
-            if let Ok(toml_txt) = std::fs::read_to_string(home.join(".codex/config.toml")) {
+            if let Some(toml_txt) = read_text_file_bounded(&codex_dir.join("config.toml")) {
                 let mut in_section = false;
                 let mut in_profile = false;
                 for raw_line in toml_txt.lines() {
-                    let stripped = raw_line.split('#').next().unwrap_or("").trim();
+                    let stripped = strip_line_comment_preserving_quotes(raw_line).trim();
                     if stripped.is_empty() {
                         continue;
                     }
@@ -232,7 +333,7 @@ pub(crate) fn discover_local_config_models(engine: EngineKind) -> Vec<ModelDescr
                     }
                 }
             }
-            if let Some(cache_val) = parse_json_loose_file(&home.join(".codex/models_cache.json")) {
+            if let Some(cache_val) = parse_json_loose_file(&codex_dir.join("models_cache.json")) {
                 let list = cache_val
                     .get("models")
                     .or_else(|| cache_val.get("data"))
@@ -278,9 +379,9 @@ pub(crate) fn discover_local_config_models(engine: EngineKind) -> Vec<ModelDescr
 
         EngineKind::Kilo | EngineKind::Opencode => {
             let dir = if engine == EngineKind::Kilo {
-                home.join(".config/kilo")
+                xdg_config.join("kilo")
             } else {
-                home.join(".config/opencode")
+                xdg_config.join("opencode")
             };
             let files: &[&str] = if engine == EngineKind::Kilo {
                 &["kilo.jsonc", "kilo.json", "opencode.json"]
@@ -346,7 +447,6 @@ pub(crate) fn discover_local_config_models(engine: EngineKind) -> Vec<ModelDescr
         }
 
         EngineKind::Pi => {
-            let pi_dir = home.join(".pi/agent");
             let mut default_full: Option<String> = None;
             if let Some(sval) = parse_json_loose_file(&pi_dir.join("settings.json")) {
                 let def_prov = sval.get("defaultProvider").and_then(Value::as_str);
@@ -425,6 +525,7 @@ pub(crate) fn discover_local_config_models(engine: EngineKind) -> Vec<ModelDescr
             for rel in [
                 ".gemini/antigravity/settings.json",
                 ".gemini/antigravity-cli/settings.json",
+                ".gemini/gemini/settings.json",
                 ".gemini/settings.json",
             ] {
                 if let Some(val) = parse_json_loose_file(&home.join(rel))
@@ -467,11 +568,10 @@ pub(crate) fn discover_local_config_models(engine: EngineKind) -> Vec<ModelDescr
         }
 
         EngineKind::Dsh => {
-            let dsh_dir = home.join(".dsh");
             for yname in ["cordis.patch.yml", "cordis.yml"] {
-                if let Ok(yml) = std::fs::read_to_string(dsh_dir.join(yname)) {
+                if let Some(yml) = read_text_file_bounded(&dsh_dir.join(yname)) {
                     for line in yml.lines() {
-                        let stripped = line.split('#').next().unwrap_or("").trim();
+                        let stripped = strip_line_comment_preserving_quotes(line).trim();
                         if let Some(rest) = stripped.strip_prefix("model:") {
                             let id = rest.trim().trim_matches(|c| c == '"' || c == '\'').trim();
                             if !id.is_empty() {
@@ -501,13 +601,21 @@ pub(crate) fn discover_local_config_models(engine: EngineKind) -> Vec<ModelDescr
         }
 
         EngineKind::Cline => {
-            let cline_dir = home.join(".cline");
-            for gs_rel in [
-                "data/settings/globalState.json",
-                "data/globalState.json",
-                "globalState.json",
-            ] {
-                if let Some(gs) = parse_json_loose_file(&cline_dir.join(gs_rel)) {
+            let exthost_cline = home
+                .join(".aexus-code")
+                .join("exthost-storage")
+                .join("global")
+                .join("saoudrizwan.claude-dev");
+            let gs_candidates = [
+                cline_dir.join("data/settings/globalState.json"),
+                cline_dir.join("data/globalState.json"),
+                cline_dir.join("globalState.json"),
+                exthost_cline.join("state/globalState.json"),
+                exthost_cline.join("settings/globalState.json"),
+                exthost_cline.join("globalState.json"),
+            ];
+            for gs_path in gs_candidates {
+                if let Some(gs) = parse_json_loose_file(&gs_path) {
                     for k in [
                         "actModeApiModelId",
                         "planModeApiModelId",
@@ -530,19 +638,30 @@ pub(crate) fn discover_local_config_models(engine: EngineKind) -> Vec<ModelDescr
                     }
                 }
             }
-            if let Some(pdoc) = parse_json_loose_file(&cline_dir.join("data/settings/providers.json"))
-                && let Some(provs) = pdoc.get("providers").and_then(Value::as_object)
-            {
-                for pval in provs.values() {
-                    if let Some(m) = pval
-                        .get("settings")
-                        .and_then(|s| s.get("model"))
-                        .and_then(Value::as_str)
-                    {
-                        push_front_or_back(
-                            build_model_descriptor(engine, m.trim().to_owned(), None, None, None),
-                            false,
-                        );
+            for prov_path in [
+                cline_dir.join("data/settings/providers.json"),
+                exthost_cline.join("settings/providers.json"),
+            ] {
+                if let Some(pdoc) = parse_json_loose_file(&prov_path)
+                    && let Some(provs) = pdoc.get("providers").and_then(Value::as_object)
+                {
+                    for pval in provs.values() {
+                        if let Some(m) = pval
+                            .get("settings")
+                            .and_then(|s| s.get("model"))
+                            .and_then(Value::as_str)
+                        {
+                            push_front_or_back(
+                                build_model_descriptor(
+                                    engine,
+                                    m.trim().to_owned(),
+                                    None,
+                                    None,
+                                    None,
+                                ),
+                                false,
+                            );
+                        }
                     }
                 }
             }
@@ -550,4 +669,67 @@ pub(crate) fn discover_local_config_models(engine: EngineKind) -> Vec<ModelDescr
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+    use crate::discovery::local::test_temp_dir;
+
+    #[test]
+    fn discovers_models_from_custom_codex_and_exthost_cline_roots() {
+        let root = test_temp_dir("config-models");
+        let codex_dir = root.join("custom-codex");
+        fs::create_dir_all(&codex_dir).unwrap();
+        fs::write(
+            codex_dir.join("config.toml"),
+            "model = \"gpt-5.4\" # default model\n[profiles.fast]\nmodel = \"gpt-5.1-codex-mini\"\n",
+        )
+        .unwrap();
+
+        let exthost_cline = root
+            .join(".aexus-code")
+            .join("exthost-storage")
+            .join("global")
+            .join("saoudrizwan.claude-dev")
+            .join("state");
+        fs::create_dir_all(&exthost_cline).unwrap();
+        fs::write(
+            exthost_cline.join("globalState.json"),
+            r#"{"actModeApiModelId": "claude-sonnet-4-6"}"#,
+        )
+        .unwrap();
+
+        let empty = root.join("empty");
+        let codex_models = discover_config_models_in_dirs(
+            EngineKind::Codex,
+            &root,
+            &empty,
+            &codex_dir,
+            &empty,
+            &empty,
+            &empty,
+            &empty,
+        );
+        assert_eq!(codex_models.len(), 2);
+        assert_eq!(codex_models[0].id, "gpt-5.4");
+        assert_eq!(codex_models[1].id, "gpt-5.1-codex-mini");
+
+        let cline_models = discover_config_models_in_dirs(
+            EngineKind::Cline,
+            &root,
+            &empty,
+            &empty,
+            &empty,
+            &empty,
+            &empty,
+            &empty,
+        );
+        assert_eq!(cline_models.len(), 1);
+        assert_eq!(cline_models[0].id, "claude-sonnet-4-6");
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

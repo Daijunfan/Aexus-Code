@@ -217,16 +217,25 @@ impl OmniJumpIndex {
 
     /// Indexes secondary Git worktrees so `~` jumps directly to branches/worktrees.
     pub fn set_worktrees(&mut self, worktrees: &[WorktreeInfo]) {
-        let ws_uris: HashSet<&str> = self
-            .workspaces
-            .iter()
-            .map(|w| w.target_uri.as_str())
-            .collect();
+        let mut ws_uris: HashSet<String> = HashSet::with_capacity(self.workspaces.len() * 2);
+        for w in &self.workspaces {
+            ws_uris.insert(w.target_uri.clone());
+            if let Some(ref sub) = w.subtitle
+                && let Ok(canon) = std::fs::canonicalize(sub)
+            {
+                ws_uris.insert(local_resource(&canon).to_uri());
+            }
+        }
         self.worktrees = worktrees
             .iter()
             .filter_map(|wt| {
                 let uri = local_resource(Path::new(&wt.path)).to_uri();
                 if ws_uris.contains(uri.as_str()) {
+                    return None;
+                }
+                if let Ok(canon_wt) = std::fs::canonicalize(&wt.path)
+                    && ws_uris.contains(local_resource(&canon_wt).to_uri().as_str())
+                {
                     return None;
                 }
                 Some(JumpItem {

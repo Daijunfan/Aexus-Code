@@ -155,7 +155,7 @@ impl AexusStore {
 
     pub fn append_session_event(&self, event: &SessionEvent) -> StoreResult<()> {
         let session_id = event.session_id.as_str().to_owned();
-        let seq = event.seq as i64;
+        let seq = i64::try_from(event.seq).unwrap_or(i64::MAX);
         let timestamp_ms = event.timestamp_ms;
         let kind_json = serde_json::to_string(&event.kind)?;
         self.write(move |conn| {
@@ -195,8 +195,12 @@ impl AexusStore {
         limit: Option<usize>,
     ) -> StoreResult<Vec<SessionEvent>> {
         let session_id_str = session_id.as_str().to_owned();
-        let after = after_seq.map(|v| v as i64).unwrap_or(-1);
-        let limit_val = limit.map(|v| v as i64).unwrap_or(-1);
+        let after = after_seq
+            .map(|v| i64::try_from(v).unwrap_or(i64::MAX))
+            .unwrap_or(-1);
+        let limit_val = limit
+            .map(|v| i64::try_from(v).unwrap_or(i64::MAX))
+            .unwrap_or(-1);
 
         self.read(move |conn| {
             let mut stmt = conn.prepare_cached(
@@ -217,7 +221,18 @@ impl AexusStore {
             let mut out = Vec::new();
             for row in rows {
                 let (sid, seq, ts, kind_json) = row?;
-                let kind: SessionEventKind = serde_json::from_str(&kind_json)?;
+                let kind: SessionEventKind = match serde_json::from_str(&kind_json) {
+                    Ok(parsed) => parsed,
+                    Err(err) => {
+                        tracing::warn!(
+                            session_id = %sid,
+                            seq,
+                            error = %err,
+                            "skipping malformed persisted session_event row"
+                        );
+                        continue;
+                    }
+                };
                 out.push(SessionEvent {
                     seq: seq.max(0) as u64,
                     session_id: SessionId::new(sid),
@@ -458,8 +473,8 @@ fn exec_upsert_session(
             eff_workspace_id,
             runtime_mode,
             session.external_session_id,
-            session.context_used_tokens as i64,
-            session.context_window_tokens as i64,
+            i64::try_from(session.context_used_tokens).unwrap_or(i64::MAX),
+            i64::try_from(session.context_window_tokens).unwrap_or(i64::MAX),
             chips_json,
             created_at,
             session.updated_at_ms,
@@ -474,7 +489,7 @@ fn serialize_session_events(events: &[SessionEvent]) -> StoreResult<Vec<Serializ
     for ev in events {
         serialized.push((
             ev.session_id.as_str().to_owned(),
-            ev.seq as i64,
+            i64::try_from(ev.seq).unwrap_or(i64::MAX),
             ev.timestamp_ms,
             serde_json::to_string(&ev.kind)?,
         ));
@@ -557,21 +572,38 @@ fn raw_session_row(r: &rusqlite::Row<'_>) -> StoreResult<SessionSummary> {
         detail: e.to_string(),
     })?;
 
-    let effort = match effort_str {
-        Some(raw) => Some(ThinkingEffort::from_str(&raw).map_err(|e| {
-            StoreError::InvalidData {
-                field: "sessions.effort",
-                detail: e.to_string(),
+    let effort = effort_str
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|raw| match ThinkingEffort::from_str(raw) {
+            Ok(eff) => Some(eff),
+            Err(err) => {
+                tracing::warn!(
+                    session_id = %id,
+                    effort = %raw,
+                    error = %err,
+                    "ignoring unrecognized persisted session effort"
+                );
+                None
             }
-        })?),
-        None => None,
-    };
+        });
 
     let custom_title = normalize_opt_text(raw_custom_title.as_deref());
     let title = custom_title.clone().unwrap_or_else(|| raw_title.clone());
     let hidden = hidden_int != 0;
     let runtime_mode = Some(SessionRuntimeMode::from_str(&runtime_mode_str).unwrap_or_default());
-    let context_chips: Vec<ContextChip> = serde_json::from_str(&chips_json)?;
+    let context_chips: Vec<ContextChip> = match serde_json::from_str(&chips_json) {
+        Ok(chips) => chips,
+        Err(err) => {
+            tracing::warn!(
+                session_id = %id,
+                error = %err,
+                "ignoring malformed persisted session context_chips_json"
+            );
+            Vec::new()
+        }
+    };
 
     Ok(SessionSummary {
         id: SessionId::new(id),

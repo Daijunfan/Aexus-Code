@@ -1,13 +1,29 @@
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::str::FromStr;
+use std::time::Duration;
 
 use aexus_contract::{
-    CenterViewKind, EngineKind, IpcCommand, SessionId, SessionRuntimeMode, SessionSummary,
+    ActiveSessionActivity, ActiveSessionSnapshot, CenterViewKind, EngineKind, HostId, IpcCommand,
+    SessionId, SessionRuntimeMode, SessionState, SessionSummary,
 };
 use aexus_session::{CreateSessionParams, SessionListFilter, engine_doctor};
 use serde_json::{Value, json};
 
-use super::{AexusRuntime, RuntimeUiEvent, session_matches_workspace, to_json};
+use super::{AexusRuntime, RuntimeUiEvent, to_json};
+
+fn parse_external_remote_host_id(session_id: &SessionId) -> Option<HostId> {
+    let rest = session_id.as_str().strip_prefix("ext:")?;
+    let (first, tail) = rest.split_once(':')?;
+    if let Some((second, ext_id)) = tail.split_once(':')
+        && !first.trim().is_empty()
+        && !ext_id.trim().is_empty()
+        && second.parse::<EngineKind>().is_ok()
+    {
+        let hid = HostId::new(first.trim());
+        return (!hid.is_local()).then_some(hid);
+    }
+    None
+}
 
 impl AexusRuntime {
     pub(super) async fn exec_session_or_engine(&self, cmd: IpcCommand) -> Result<Value, String> {
@@ -73,15 +89,56 @@ impl AexusRuntime {
                 active_only,
                 workspace_id,
             } => {
-                self.wait_for_initial_discovery().await;
-                if active_only && self.discover_on_workspace_open
-                    && self.sessions.refresh_running_codex_sessions().await
-                {
-                    self.emit(RuntimeUiEvent::SessionChanged);
-                }
                 let resolved_ws_folder = workspace_id
                     .as_ref()
                     .and_then(|sel| self.resolve_workspace_selector(sel.as_str()));
+                if self.discover_on_workspace_open {
+                    self.wait_for_initial_discovery().await;
+                    let remote_ws_host = resolved_ws_folder
+                        .as_ref()
+                        .filter(|ws| !ws.root.is_local())
+                        .map(|ws| ws.root.host.clone());
+                    let live_host_hint = resolved_ws_folder
+                        .as_ref()
+                        .map(|ws| ws.root.host.clone());
+                    let mut discovered_changed = false;
+                    if let Some(ref rhost) = remote_ws_host {
+                        if let Ok(spec) = self.resolve_host_id_or_alias(rhost) {
+                            self.sessions.register_host_spec(spec);
+                        }
+                        let remote_cwd = cwd.as_deref().or_else(|| {
+                            resolved_ws_folder.as_ref().map(|ws| ws.root.path.as_str())
+                        });
+                        if let Ok(Ok(n)) = tokio::time::timeout(
+                            Duration::from_millis(3_000),
+                            self.sessions
+                                .discover_remote_sessions_cached(rhost, remote_cwd, false),
+                        )
+                        .await
+                        {
+                            discovered_changed = n > 0;
+                        }
+                    } else {
+                        let local_cwd = cwd.as_deref().or_else(|| {
+                            resolved_ws_folder
+                                .as_ref()
+                                .filter(|ws| ws.root.is_local())
+                                .map(|ws| ws.root.path.as_str())
+                        });
+                        discovered_changed = self
+                            .sessions
+                            .discover_local_sessions_cached(local_cwd, false)
+                            .await
+                            > 0;
+                    }
+                    self.refresh_live_sessions_on_demand(live_host_hint.as_ref())
+                        .await;
+                    if discovered_changed {
+                        self.emit(RuntimeUiEvent::SessionChanged);
+                    }
+                } else {
+                    self.wait_for_initial_discovery().await;
+                }
                 let direct_ws_filter = if resolved_ws_folder.is_some() {
                     None
                 } else {
@@ -99,21 +156,47 @@ impl AexusRuntime {
                     .await;
                 if let Some(ref ws) = resolved_ws_folder {
                     list.retain(|s| {
-                        session_matches_workspace(s.workspace_id.as_ref(), &s.host, &s.cwd, ws)
+                        self.session_matches_ws(s.workspace_id.as_ref(), &s.host, &s.cwd, ws)
                     });
                 }
+                let active_by_id: HashMap<SessionId, ActiveSessionSnapshot> = self
+                    .list_active_sessions(engine, None, workspace_id)
+                    .await
+                    .into_iter()
+                    .filter(|a| a.activity != ActiveSessionActivity::Exited)
+                    .map(|a| (a.session_id.clone(), a))
+                    .collect();
                 if active_only {
-                    let active_ids: HashSet<SessionId> = self
-                        .list_active_sessions(engine, None, workspace_id)
-                        .await
-                        .into_iter()
-                        .map(|a| a.session_id)
-                        .collect();
-                    list.retain(|s| active_ids.contains(&s.id));
+                    list.retain(|s| active_by_id.contains_key(&s.id));
                 }
                 let enriched: Vec<SessionSummary> = list
                     .into_iter()
-                    .map(|s| self.enrich_session_summary(s))
+                    .map(|s| {
+                        let mut sum = self.enrich_session_summary(s);
+                        if let Some(act) = active_by_id.get(&sum.id) {
+                            if sum.pid.is_none() {
+                                sum.pid = act.pid;
+                            }
+                            if act.last_activity_at_ms > 0 {
+                                sum.last_activity_at_ms = Some(
+                                    sum.last_activity_at_ms
+                                        .map_or(act.last_activity_at_ms, |prev| {
+                                            prev.max(act.last_activity_at_ms)
+                                        }),
+                                );
+                            }
+                            if act.externally_managed
+                                || matches!(
+                                    act.activity,
+                                    ActiveSessionActivity::Streaming
+                                        | ActiveSessionActivity::Starting
+                                )
+                            {
+                                sum.state = SessionState::Running;
+                            }
+                        }
+                        sum
+                    })
                     .collect();
                 to_json(&enriched)
             }
@@ -123,10 +206,15 @@ impl AexusRuntime {
                 host,
                 workspace_id,
             } => {
-                if self.discover_on_workspace_open
-                    && self.sessions.refresh_running_codex_sessions().await
-                {
-                    self.emit(RuntimeUiEvent::SessionChanged);
+                if self.discover_on_workspace_open {
+                    let effective_host = host.clone().or_else(|| {
+                        workspace_id
+                            .as_ref()
+                            .and_then(|sel| self.resolve_workspace_selector(sel.as_str()))
+                            .map(|ws| ws.root.host)
+                    });
+                    self.refresh_live_sessions_on_demand(effective_host.as_ref())
+                        .await;
                 }
                 let active = self.list_active_sessions(engine, host, workspace_id).await;
                 to_json(&active)
@@ -134,12 +222,57 @@ impl AexusRuntime {
 
             IpcCommand::SessionGet { session_id } => {
                 self.ensure_session_known(&session_id).await;
+                if self.discover_on_workspace_open {
+                    if self.sessions.get(&session_id).await.is_none() {
+                        if let Some(remote_hid) = parse_external_remote_host_id(&session_id) {
+                            if let Ok(spec) = self.resolve_host_id_or_alias(&remote_hid) {
+                                self.sessions.register_host_spec(spec);
+                            }
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(3_000),
+                                self.sessions.discover_remote_sessions_cached(
+                                    &remote_hid,
+                                    None,
+                                    true,
+                                ),
+                            )
+                            .await;
+                        } else {
+                            let _ = self.sessions.discover_local_sessions_cached(None, true).await;
+                        }
+                    }
+                    let maybe_host = self
+                        .sessions
+                        .get(&session_id)
+                        .await
+                        .map(|s| s.host)
+                        .or_else(|| parse_external_remote_host_id(&session_id));
+                    self.refresh_live_sessions_on_demand(maybe_host.as_ref())
+                        .await;
+                }
                 let summary = self
                     .sessions
                     .get(&session_id)
                     .await
                     .ok_or_else(|| format!("session not found: {session_id}"))?;
-                to_json(&self.enrich_session_summary(summary))
+                let mut enriched = self.enrich_session_summary(summary);
+                if enriched.state == SessionState::Running && enriched.pid.is_none()
+                    && let Some(act) = self
+                        .list_active_sessions(
+                            Some(enriched.engine),
+                            Some(enriched.host.clone()),
+                            None,
+                        )
+                        .await
+                        .into_iter()
+                        .find(|a| {
+                            a.session_id == session_id
+                                && a.activity != ActiveSessionActivity::Exited
+                        })
+                {
+                    enriched.pid = act.pid;
+                }
+                to_json(&enriched)
             }
 
             IpcCommand::SessionCreate {
@@ -150,19 +283,32 @@ impl AexusRuntime {
                 cwd,
                 title,
             } => {
-                let host = host.unwrap_or_else(|| self.active_host.read().unwrap().clone());
+                let host = host.unwrap_or_else(|| {
+                    self.active_host
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone()
+                });
                 let cwd = {
                     let trimmed = cwd.trim();
                     if !trimmed.is_empty() && trimmed != "." {
                         trimmed.to_owned()
                     } else {
-                        let active_ws_id = self.active_workspace.read().unwrap().clone();
+                        let active_ws_id = self
+                            .active_workspace
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
                         active_ws_id
                             .and_then(|ws_id| {
-                                self.workspaces.read().unwrap().iter().find_map(|ws| {
-                                    (ws.id == ws_id && ws.root.host == host)
-                                        .then(|| ws.root.path.clone())
-                                })
+                                self.workspaces
+                                    .read()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .iter()
+                                    .find_map(|ws| {
+                                        (ws.id == ws_id && ws.root.host == host)
+                                            .then(|| ws.root.path.clone())
+                                    })
                             })
                             .unwrap_or(cwd)
                     }
@@ -194,10 +340,17 @@ impl AexusRuntime {
             }
 
             IpcCommand::SessionPtyWrite { session_id, data } => {
-                let reg = self.terminals.read().unwrap();
+                let reg = self.terminals.read().unwrap_or_else(|e| e.into_inner());
                 let tid = reg
                     .terminal_for_session(&session_id)
                     .ok_or_else(|| format!("no active native PTY for session: {session_id}"))?;
+                if let Some(term) = reg.get(&tid)
+                    && !term.running
+                {
+                    return Err(format!(
+                        "native PTY for session {session_id} has exited (use `session restart {session_id}`)"
+                    ));
+                }
                 reg.write(&tid, data.as_bytes()).map_err(|e| e.to_string())?;
                 Ok(json!({
                     "session_id": session_id,
@@ -216,10 +369,17 @@ impl AexusRuntime {
                 rows,
             } => {
                 let tid = {
-                    let mut reg = self.terminals.write().unwrap();
+                    let mut reg = self.terminals.write().unwrap_or_else(|e| e.into_inner());
                     let tid = reg
                         .terminal_for_session(&session_id)
                         .ok_or_else(|| format!("no active native PTY for session: {session_id}"))?;
+                    if let Some(term) = reg.get(&tid)
+                        && !term.running
+                    {
+                        return Err(format!(
+                            "native PTY for session {session_id} has exited (use `session restart {session_id}`)"
+                        ));
+                    }
                     reg.resize(&tid, cols, rows).map_err(|e| e.to_string())?;
                     tid
                 };
@@ -236,7 +396,7 @@ impl AexusRuntime {
                 self.ensure_session_known(&session_id).await;
                 self.untrack_open_center_session(&session_id);
                 {
-                    let mut layout = self.layout.write().unwrap();
+                    let mut layout = self.layout.write().unwrap_or_else(|e| e.into_inner());
                     if matches!(
                         &layout.active_memory().active_center_view,
                         CenterViewKind::Session { session_id: sid } if sid == &session_id
@@ -252,7 +412,7 @@ impl AexusRuntime {
                     .await
                     .map_err(|e| e.to_string())?;
                 let pty_alive = {
-                    let reg = self.terminals.read().unwrap();
+                    let reg = self.terminals.read().unwrap_or_else(|e| e.into_inner());
                     reg.terminal_for_session(&session_id)
                         .and_then(|tid| reg.get(&tid))
                         .is_some_and(|t| t.running)
@@ -279,6 +439,7 @@ impl AexusRuntime {
                     .send(&session_id, text, chips)
                     .await
                     .map_err(|e| e.to_string())?;
+                let summary = self.enrich_session_summary(summary);
                 let _ = self.store.upsert_session(&summary);
                 self.emit(RuntimeUiEvent::SessionChanged);
                 to_json(&summary)
@@ -291,6 +452,7 @@ impl AexusRuntime {
                     .steer(&session_id, text)
                     .await
                     .map_err(|e| e.to_string())?;
+                let summary = self.enrich_session_summary(summary);
                 let _ = self.store.upsert_session(&summary);
                 self.emit(RuntimeUiEvent::SessionChanged);
                 to_json(&summary)
@@ -299,7 +461,7 @@ impl AexusRuntime {
             IpcCommand::SessionInterrupt { session_id } => {
                 self.ensure_session_known(&session_id).await;
                 {
-                    let reg = self.terminals.read().unwrap();
+                    let reg = self.terminals.read().unwrap_or_else(|e| e.into_inner());
                     if let Some(tid) = reg.terminal_for_session(&session_id) {
                         let _ = reg.interrupt(&tid);
                     }
@@ -317,7 +479,7 @@ impl AexusRuntime {
             IpcCommand::SessionKill { session_id } => {
                 self.ensure_session_known(&session_id).await;
                 let killed_pty = {
-                    let mut reg = self.terminals.write().unwrap();
+                    let mut reg = self.terminals.write().unwrap_or_else(|e| e.into_inner());
                     if let Some(tid) = reg.terminal_for_session(&session_id) {
                         let _ = reg.terminate(&tid);
                         true
@@ -325,11 +487,22 @@ impl AexusRuntime {
                         false
                     }
                 };
-                let summary = self
+                let mut summary = self
                     .sessions
                     .kill(&session_id)
                     .await
                     .map_err(|e| e.to_string())?;
+                if killed_pty
+                    && self.discover_on_workspace_open
+                    && summary.host.is_local()
+                    && self.sessions.external_session_running(&summary)
+                {
+                    let _ = self.sessions.refresh_running_external_sessions().await;
+                    if let Some(fresh) = self.sessions.get(&session_id).await {
+                        summary = fresh;
+                    }
+                }
+                let summary = self.enrich_session_summary(summary);
                 let _ = self.store.upsert_session(&summary);
                 if killed_pty {
                     self.emit(RuntimeUiEvent::TerminalChanged);
@@ -346,7 +519,7 @@ impl AexusRuntime {
             IpcCommand::SessionRestartNative { session_id } => {
                 self.ensure_session_known(&session_id).await;
                 {
-                    let mut reg = self.terminals.write().unwrap();
+                    let mut reg = self.terminals.write().unwrap_or_else(|e| e.into_inner());
                     if let Some(tid) = reg.terminal_for_session(&session_id) {
                         let _ = reg.terminate(&tid);
                     }
@@ -366,6 +539,7 @@ impl AexusRuntime {
                     .set_model(&session_id, model, effort)
                     .await
                     .map_err(|e| e.to_string())?;
+                let summary = self.enrich_session_summary(summary);
                 let _ = self.store.upsert_session(&summary);
                 self.emit(RuntimeUiEvent::SessionChanged);
                 to_json(&summary)
@@ -405,6 +579,7 @@ impl AexusRuntime {
                     .clear_session_history(&session_id)
                     .await
                     .map_err(|e| e.to_string())?;
+                let summary = self.enrich_session_summary(summary);
                 let _ = self.store.delete_session_events(&session_id);
                 let _ = self.store.upsert_session(&summary);
                 self.emit(RuntimeUiEvent::SessionChanged);
@@ -418,6 +593,7 @@ impl AexusRuntime {
                     .attach_context_chip(&session_id, chip)
                     .await
                     .map_err(|e| e.to_string())?;
+                let summary = self.enrich_session_summary(summary);
                 let _ = self.store.upsert_session(&summary);
                 self.emit(RuntimeUiEvent::SessionChanged);
                 to_json(&summary)
@@ -433,6 +609,7 @@ impl AexusRuntime {
                     .remove_context_chip(&session_id, &chip_id)
                     .await
                     .map_err(|e| e.to_string())?;
+                let summary = self.enrich_session_summary(summary);
                 let _ = self.store.upsert_session(&summary);
                 self.emit(RuntimeUiEvent::SessionChanged);
                 to_json(&summary)
@@ -479,6 +656,16 @@ impl AexusRuntime {
                 limit,
             } => {
                 self.ensure_session_known(&session_id).await;
+                if self.discover_on_workspace_open {
+                    let maybe_host = self
+                        .sessions
+                        .get(&session_id)
+                        .await
+                        .map(|s| s.host)
+                        .or_else(|| parse_external_remote_host_id(&session_id));
+                    self.refresh_live_sessions_on_demand(maybe_host.as_ref())
+                        .await;
+                }
                 let events = self
                     .sessions
                     .history(&session_id, since_seq, limit)
@@ -492,6 +679,16 @@ impl AexusRuntime {
                 since_seq,
             } => {
                 self.ensure_session_known(&session_id).await;
+                if self.discover_on_workspace_open {
+                    let maybe_host = self
+                        .sessions
+                        .get(&session_id)
+                        .await
+                        .map(|s| s.host)
+                        .or_else(|| parse_external_remote_host_id(&session_id));
+                    self.refresh_live_sessions_on_demand(maybe_host.as_ref())
+                        .await;
+                }
                 let since = if since_seq > 0 { Some(since_seq) } else { None };
                 let events = self
                     .sessions
