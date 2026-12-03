@@ -1,13 +1,22 @@
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use aexus_contract::{FileEntry, HostId, HostProbeResult, HostSpec, RemoteExecResult, ResourceId};
 
 use crate::cache::{CacheLookup, RemoteCache};
 use crate::catalog::HostCatalog;
-use crate::control_master::{ControlMasterBuilder, ControlMasterConfig};
+use crate::control_master::{ControlMasterBuilder, ControlMasterConfig, SshHostKeyPolicy};
 use crate::error::{RemoteError, RemoteResult};
 use crate::sftp::SftpPool;
+
+fn unix_now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
 
 /// High-level facade combining [`HostCatalog`], [`SftpPool`], and [`RemoteCache`] (SWR)
 /// for `aexus-cli`, `aexus-ui`, and `aexus-terminal`.
@@ -16,6 +25,7 @@ pub struct RemoteService {
     catalog: Arc<RwLock<HostCatalog>>,
     pool: Arc<SftpPool>,
     cache: Arc<RemoteCache>,
+    latest_probes: Arc<RwLock<HashMap<HostId, (HostProbeResult, i64)>>>,
 }
 
 impl Default for RemoteService {
@@ -38,6 +48,7 @@ impl RemoteService {
             catalog: Arc::new(RwLock::new(catalog)),
             pool: Arc::new(SftpPool::new(ControlMasterBuilder::new(control_config))),
             cache: Arc::new(cache),
+            latest_probes: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -104,10 +115,39 @@ impl RemoteService {
     }
 
     pub fn remove_host(&self, host_id: &HostId) -> Option<HostSpec> {
+        self.pool.builder().remove_host_key_policy(host_id);
+        if let Ok(mut probes) = self.latest_probes.write() {
+            probes.remove(host_id);
+        }
         self.catalog
             .write()
             .expect("HostCatalog lock poisoned")
             .remove_host(host_id)
+    }
+
+    /// Registers or updates a per-host `StrictHostKeyChecking` policy on the underlying transport.
+    pub fn set_host_key_policy(&self, host_id: HostId, policy: SshHostKeyPolicy) {
+        self.pool.builder().set_host_key_policy(host_id, policy);
+    }
+
+    /// Removes a per-host `StrictHostKeyChecking` policy from the underlying transport.
+    pub fn remove_host_key_policy(&self, host_id: &HostId) {
+        self.pool.builder().remove_host_key_policy(host_id);
+    }
+
+    /// Returns all probe results recorded in this process with their `(result, checked_at_ms)` timestamps.
+    pub fn latest_probes(&self) -> Vec<(HostProbeResult, i64)> {
+        self.latest_probes
+            .read()
+            .map(|g| g.values().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Records or updates a probe result in the shared in-memory probe map.
+    pub fn record_probe_result(&self, result: HostProbeResult, checked_at_ms: i64) {
+        if let Ok(mut guard) = self.latest_probes.write() {
+            guard.insert(result.host.clone(), (result, checked_at_ms));
+        }
     }
 
     pub fn reload_ssh_config(&self, path: Option<&Path>) -> RemoteResult<usize> {
@@ -131,6 +171,23 @@ impl RemoteService {
         Ok(self.pool.builder().build_ssh_interactive_args(&host, remote_cwd))
     }
 
+    /// Builds forced-PTY `ssh -tt` args using the host's **interactive** ControlMaster socket,
+    /// supporting an optional remote command (e.g. native coding agent CLI).
+    pub fn interactive_pty_ssh_args(
+        &self,
+        host_id: &HostId,
+        remote_cwd: Option<&str>,
+        remote_command: Option<&str>,
+    ) -> RemoteResult<Vec<String>> {
+        let host = self
+            .get_host(host_id)
+            .ok_or_else(|| RemoteError::HostNotFound(host_id.as_str().to_owned()))?;
+        Ok(self
+            .pool
+            .builder()
+            .build_ssh_pty_args(&host, remote_cwd, remote_command))
+    }
+
     /// Builds `ssh` args for a batch command using the host's **batch** ControlMaster socket.
     pub fn batch_ssh_args(
         &self,
@@ -152,7 +209,7 @@ impl RemoteService {
     pub async fn ls(&self, resource: &ResourceId) -> RemoteResult<Vec<FileEntry>> {
         let host = self.resolve_uri_host(resource)?;
         match self.cache.dirs.get(&host.id, &resource.path) {
-            CacheLookup::Fresh(entries) => return Ok(entries),
+            CacheLookup::Fresh(entries) => return Ok(entries.to_vec()),
             CacheLookup::Stale(entries) => {
                 // Return stale immediately and revalidate asynchronously.
                 let pool = Arc::clone(&self.pool);
@@ -161,10 +218,10 @@ impl RemoteService {
                 let path_clone = resource.path.clone();
                 tokio::spawn(async move {
                     if let Ok(fresh) = pool.ls(&host_clone, &path_clone).await {
-                        cache.dirs.insert(&host_clone.id, &path_clone, fresh);
+                        cache.dirs.insert(&host_clone.id, &path_clone, Arc::from(fresh));
                     }
                 });
-                return Ok(entries);
+                return Ok(entries.to_vec());
             }
             CacheLookup::Miss => {}
         }
@@ -172,7 +229,7 @@ impl RemoteService {
         let entries = self.pool.ls(&host, &resource.path).await?;
         self.cache
             .dirs
-            .insert(&host.id, &resource.path, entries.clone());
+            .insert(&host.id, &resource.path, Arc::from(entries.as_slice()));
         Ok(entries)
     }
 
@@ -182,7 +239,7 @@ impl RemoteService {
         let entries = self.pool.ls(&host, &resource.path).await?;
         self.cache
             .dirs
-            .insert(&host.id, &resource.path, entries.clone());
+            .insert(&host.id, &resource.path, Arc::from(entries.as_slice()));
         Ok(entries)
     }
 
@@ -190,7 +247,7 @@ impl RemoteService {
     pub async fn read_bytes(&self, resource: &ResourceId) -> RemoteResult<Vec<u8>> {
         let host = self.resolve_uri_host(resource)?;
         match self.cache.files.get(&host.id, &resource.path) {
-            CacheLookup::Fresh(bytes) => return Ok(bytes),
+            CacheLookup::Fresh(bytes) => return Ok(bytes.to_vec()),
             CacheLookup::Stale(bytes) => {
                 let pool = Arc::clone(&self.pool);
                 let cache = Arc::clone(&self.cache);
@@ -198,10 +255,10 @@ impl RemoteService {
                 let path_clone = resource.path.clone();
                 tokio::spawn(async move {
                     if let Ok(fresh) = pool.read_bytes(&host_clone, &path_clone).await {
-                        cache.files.insert(&host_clone.id, &path_clone, fresh);
+                        cache.files.insert(&host_clone.id, &path_clone, Arc::from(fresh));
                     }
                 });
-                return Ok(bytes);
+                return Ok(bytes.to_vec());
             }
             CacheLookup::Miss => {}
         }
@@ -209,7 +266,7 @@ impl RemoteService {
         let bytes = self.pool.read_bytes(&host, &resource.path).await?;
         self.cache
             .files
-            .insert(&host.id, &resource.path, bytes.clone());
+            .insert(&host.id, &resource.path, Arc::from(bytes.as_slice()));
         Ok(bytes)
     }
 
@@ -290,20 +347,47 @@ impl RemoteService {
         let host = self
             .get_host(host_id)
             .ok_or_else(|| RemoteError::HostNotFound(host_id.as_str().to_owned()))?;
-        Ok(self.pool.probe_host(&host).await)
+        let res = self.pool.probe_host(&host).await;
+        let now_ms = unix_now_ms();
+        self.record_probe_result(res.clone(), now_ms);
+        if let Some(detected) = res.os_detected
+            && host.os == aexus_contract::OsKind::Unknown
+        {
+            let mut updated = host;
+            updated.os = detected;
+            self.upsert_host(updated);
+        }
+        Ok(res)
     }
 
-    /// Probes all hosts in the catalog concurrently.
+    /// Probes all hosts in the catalog concurrently with bounded concurrency (`6` in flight)
+    /// so large SSH fleets never exhaust local file descriptors or spawn a process storm.
     pub async fn probe_all(&self) -> Vec<HostProbeResult> {
+        const MAX_CONCURRENT_PROBES: usize = 6;
         let hosts = self.list_hosts();
+        let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PROBES));
         let mut handles = Vec::with_capacity(hosts.len());
         for host in hosts {
             let pool = Arc::clone(&self.pool);
-            handles.push(tokio::spawn(async move { pool.probe_host(&host).await }));
+            let sem_clone = Arc::clone(&sem);
+            handles.push(tokio::spawn(async move {
+                let _permit = sem_clone.acquire_owned().await.ok();
+                let res = pool.probe_host(&host).await;
+                (host, res)
+            }));
         }
+        let now_ms = unix_now_ms();
         let mut results = Vec::with_capacity(handles.len());
         for handle in handles {
-            if let Ok(res) = handle.await {
+            if let Ok((host, res)) = handle.await {
+                self.record_probe_result(res.clone(), now_ms);
+                if let Some(detected) = res.os_detected
+                    && host.os == aexus_contract::OsKind::Unknown
+                {
+                    let mut updated = host;
+                    updated.os = detected;
+                    self.upsert_host(updated);
+                }
                 results.push(res);
             }
         }

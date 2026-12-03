@@ -1,7 +1,10 @@
 //! High-speed project text & regex search built on `grep-searcher`, `grep-regex`, and `ignore`.
 
 use std::io;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 use aexus_contract::SearchMatch;
 use anyhow::{Context, Result};
@@ -9,7 +12,7 @@ use grep_matcher::Matcher;
 use grep_regex::RegexMatcherBuilder;
 use grep_searcher::sinks::Lossy;
 use grep_searcher::{BinaryDetection, SearcherBuilder};
-use ignore::WalkBuilder;
+use ignore::{WalkBuilder, WalkState};
 
 use crate::path::local_resource;
 
@@ -24,8 +27,15 @@ pub struct SearchOptions {
     pub query: String,
     pub is_regex: bool,
     pub case_sensitive: Option<bool>,
+    pub whole_word: bool,
     pub max_results: usize,
     pub max_filesize: Option<u64>,
+}
+
+impl Default for SearchOptions {
+    fn default() -> Self {
+        Self::new("", false, 200)
+    }
 }
 
 impl SearchOptions {
@@ -34,9 +44,22 @@ impl SearchOptions {
             query: query.into(),
             is_regex,
             case_sensitive: None,
+            whole_word: false,
             max_results,
             max_filesize: Some(DEFAULT_MAX_SEARCH_FILESIZE),
         }
+    }
+
+    /// Builder setter for explicit case-sensitivity (`None` = ripgrep smart-case).
+    pub fn with_case_sensitive(mut self, case_sensitive: Option<bool>) -> Self {
+        self.case_sensitive = case_sensitive;
+        self
+    }
+
+    /// Builder setter for whole-word matching (`\b...\b`).
+    pub fn with_whole_word(mut self, whole_word: bool) -> Self {
+        self.whole_word = whole_word;
+        self
     }
 }
 
@@ -66,12 +89,40 @@ pub async fn search_workspace_async(
         .context("search_workspace blocking task failed")?
 }
 
+/// Non-blocking async wrapper around [`search_workspace_with_options`] using `tokio::task::spawn_blocking`.
+pub async fn search_workspace_with_options_async(
+    root: PathBuf,
+    options: SearchOptions,
+) -> Result<Vec<SearchMatch>> {
+    tokio::task::spawn_blocking(move || search_workspace_with_options(root, &options))
+        .await
+        .context("search_workspace_with_options blocking task failed")?
+}
+
 /// Searches `root` using explicit [`SearchOptions`].
+///
+/// Uses multi-core parallel directory walking and deterministically sorts the final
+/// `<= max_results` matches so incremental search results stay stable without flickering.
 pub fn search_workspace_with_options(
     root: impl AsRef<Path>,
     options: &SearchOptions,
 ) -> Result<Vec<SearchMatch>> {
+    search_workspace_with_options_cancellable(root, options, None)
+}
+
+/// Multi-core cancellable workspace search using `ignore::WalkBuilder::build_parallel()`.
+///
+/// Immediately aborts all worker threads when `cancel` becomes `true` or `options.max_results`
+/// is reached, lazily allocating `ResourceId` only for files that actually contain a match.
+pub fn search_workspace_with_options_cancellable(
+    root: impl AsRef<Path>,
+    options: &SearchOptions,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<SearchMatch>> {
     if options.query.is_empty() || options.max_results == 0 {
+        return Ok(Vec::new());
+    }
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Ok(Vec::new());
     }
 
@@ -82,6 +133,9 @@ pub fn search_workspace_with_options(
 
     let mut matcher_builder = RegexMatcherBuilder::new();
     matcher_builder.fixed_strings(!options.is_regex);
+    if options.whole_word {
+        matcher_builder.word(true);
+    }
     match options.case_sensitive {
         Some(true) => {
             matcher_builder.case_insensitive(false);
@@ -98,10 +152,9 @@ pub fn search_workspace_with_options(
         .build(&options.query)
         .with_context(|| format!("invalid search pattern: {}", options.query))?;
 
-    let mut searcher = SearcherBuilder::new()
-        .binary_detection(BinaryDetection::quit(b'\x00'))
-        .line_number(true)
-        .build();
+    let num_threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 8))
+        .unwrap_or(4);
 
     let mut walker_builder = WalkBuilder::new(root_path);
     walker_builder
@@ -113,63 +166,244 @@ pub fn search_workspace_with_options(
         .ignore(true)
         .follow_links(false)
         .max_filesize(options.max_filesize)
+        .threads(num_threads)
         .filter_entry(|entry| {
-            let name = entry.file_name();
-            name != ".git" && name != "target" && name != "node_modules"
+            if entry.depth() == 0 {
+                return true;
+            }
+            let name = entry.file_name().to_string_lossy();
+            name != ".git"
+                && name != "target"
+                && name != "node_modules"
+                && name != ".DS_Store"
+                && !name.contains(".aexus-tmp.")
         });
 
-    let mut matches = Vec::new();
-    for result in walker_builder.build() {
-        if matches.len() >= options.max_results {
-            break;
-        }
+    let max_results = options.max_results;
+    let total_found = AtomicUsize::new(0);
+    let matches_mutex: Mutex<Vec<SearchMatch>> = Mutex::new(Vec::new());
 
-        let Ok(entry) = result else {
-            continue;
-        };
-        if !entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
-            continue;
-        }
+    walker_builder.build_parallel().run(|| {
+        let mut searcher = SearcherBuilder::new()
+            .binary_detection(BinaryDetection::quit(b'\x00'))
+            .line_number(true)
+            .build();
+        let matcher_ref = &matcher;
+        let total_ref = &total_found;
+        let matches_ref = &matches_mutex;
 
-        let file_path = entry.path();
-        let resource = local_resource(file_path);
-
-        let search_res = searcher.search_path(
-            &matcher,
-            file_path,
-            Lossy(|line_num, line_str| {
-                if matches.len() >= options.max_results {
-                    return Ok(false);
-                }
-
-                let trimmed = line_str.trim_end_matches(['\r', '\n']);
-                let column = matcher
-                    .find(trimmed.as_bytes())
-                    .ok()
-                    .flatten()
-                    .map(|m| m.start() + 1)
-                    .unwrap_or(1);
-
-                matches.push(SearchMatch {
-                    resource: resource.clone(),
-                    line: line_num as usize,
-                    column,
-                    line_text: truncate_line(trimmed, MAX_LINE_TEXT_CHARS),
-                });
-
-                Ok(matches.len() < options.max_results)
-            }),
-        );
-
-        if let Err(err) = search_res {
-            // Skip unreadable/permission-denied files silently at debug level.
-            if err.kind() != io::ErrorKind::InvalidData {
-                tracing::debug!("search skipped {}: {err}", file_path.display());
+        Box::new(move |result| {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+                || total_ref.load(Ordering::Relaxed) >= max_results
+            {
+                return WalkState::Quit;
             }
-        }
+
+            let Ok(entry) = result else {
+                return WalkState::Continue;
+            };
+            if !entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
+                return WalkState::Continue;
+            }
+
+            let file_path = entry.path();
+            let mut lazy_resource = None;
+            let mut file_matches = Vec::new();
+
+            let search_res = searcher.search_path(
+                matcher_ref,
+                file_path,
+                Lossy(|line_num, line_str| {
+                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        return Ok(false);
+                    }
+                    let prev = total_ref.fetch_add(1, Ordering::Relaxed);
+                    if prev >= max_results {
+                        return Ok(false);
+                    }
+
+                    let resource = lazy_resource.get_or_insert_with(|| local_resource(file_path));
+                    let trimmed = line_str.trim_end_matches(['\r', '\n']);
+                    let column = matcher_ref
+                        .find(trimmed.as_bytes())
+                        .ok()
+                        .flatten()
+                        .map(|m| {
+                            let mut byte_idx = m.start().min(trimmed.len());
+                            while byte_idx > 0 && !trimmed.is_char_boundary(byte_idx) {
+                                byte_idx -= 1;
+                            }
+                            trimmed[..byte_idx].chars().count() + 1
+                        })
+                        .unwrap_or(1);
+
+                    file_matches.push(SearchMatch {
+                        resource: resource.clone(),
+                        line: line_num as usize,
+                        column,
+                        line_text: truncate_line(trimmed, MAX_LINE_TEXT_CHARS),
+                    });
+
+                    Ok(prev + 1 < max_results)
+                }),
+            );
+
+            if !file_matches.is_empty()
+                && let Ok(mut guard) = matches_ref.lock()
+            {
+                guard.extend(file_matches);
+            }
+
+            if let Err(err) = search_res {
+                // Skip unreadable/permission-denied files silently at debug level.
+                if err.kind() != io::ErrorKind::InvalidData {
+                    tracing::debug!("search skipped {}: {err}", file_path.display());
+                }
+            }
+
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+                || total_ref.load(Ordering::Relaxed) >= max_results
+            {
+                WalkState::Quit
+            } else {
+                WalkState::Continue
+            }
+        })
+    });
+
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Ok(Vec::new());
     }
 
+    let mut matches = matches_mutex
+        .into_inner()
+        .unwrap_or_else(|e| e.into_inner());
+    matches.sort_by(|a, b| {
+        a.resource
+            .path
+            .cmp(&b.resource.path)
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.column.cmp(&b.column))
+    });
+    matches.truncate(max_results);
     Ok(matches)
+}
+
+/// Reusable compiled regex or literal matcher backed by `grep-regex` so UI and editor
+/// search/replace views never re-compile patterns per line or maintain hand-rolled regex engines.
+#[derive(Debug, Clone)]
+pub struct CompiledLineMatcher {
+    matcher: grep_regex::RegexMatcher,
+}
+
+impl CompiledLineMatcher {
+    /// Compiles a literal or regex pattern with explicit case-sensitivity (`None` = smart-case)
+    /// and optional whole-word (`\b...\b`) boundary matching.
+    pub fn new(
+        query: &str,
+        is_regex: bool,
+        case_sensitive: Option<bool>,
+        whole_word: bool,
+    ) -> Result<Self> {
+        if query.is_empty() {
+            anyhow::bail!("search pattern must not be empty");
+        }
+        let mut builder = RegexMatcherBuilder::new();
+        builder.fixed_strings(!is_regex);
+        if whole_word {
+            builder.word(true);
+        }
+        match case_sensitive {
+            Some(true) => {
+                builder.case_insensitive(false);
+            }
+            Some(false) => {
+                builder.case_insensitive(true);
+            }
+            None => {
+                builder.case_smart(true);
+            }
+        }
+        let matcher = builder
+            .build(query)
+            .with_context(|| format!("invalid search pattern: {query}"))?;
+        Ok(Self { matcher })
+    }
+
+    /// Compiles a [`CompiledLineMatcher`] directly from [`SearchOptions`].
+    pub fn from_options(options: &SearchOptions) -> Result<Self> {
+        Self::new(
+            &options.query,
+            options.is_regex,
+            options.case_sensitive,
+            options.whole_word,
+        )
+    }
+
+    /// Returns `true` if `text` contains at least one match.
+    pub fn is_match(&self, text: &str) -> bool {
+        self.matcher.is_match(text.as_bytes()).unwrap_or(false)
+    }
+
+    /// Returns the UTF-8 byte range of the first non-empty match in `text`.
+    pub fn find_first(&self, text: &str) -> Option<Range<usize>> {
+        let m = self.matcher.find(text.as_bytes()).ok()??;
+        let s = m.start();
+        let e = m.end();
+        (s < e && text.is_char_boundary(s) && text.is_char_boundary(e)).then_some(s..e)
+    }
+
+    /// Returns all non-empty UTF-8-boundary-safe match ranges in `text`.
+    pub fn find_ranges(&self, text: &str) -> Vec<Range<usize>> {
+        self.find_ranges_capped(text, usize::MAX)
+    }
+
+    /// Returns up to `max_matches` non-empty UTF-8-boundary-safe match ranges in `text`.
+    pub fn find_ranges_capped(&self, text: &str, max_matches: usize) -> Vec<Range<usize>> {
+        if text.is_empty() || max_matches == 0 {
+            return Vec::new();
+        }
+        let mut ranges = Vec::new();
+        let _ = self.matcher.find_iter(text.as_bytes(), |m| {
+            let s = m.start();
+            let e = m.end();
+            if s < e && text.is_char_boundary(s) && text.is_char_boundary(e) {
+                ranges.push(s..e);
+            }
+            ranges.len() < max_matches
+        });
+        ranges
+    }
+
+    /// Replaces every matched range in `text` with literal `replacement`, returning
+    /// `(updated_text, replacement_count)`.
+    pub fn replace_all_literal(&self, text: &str, replacement: &str) -> (String, usize) {
+        let ranges = self.find_ranges(text);
+        if ranges.is_empty() {
+            return (text.to_owned(), 0);
+        }
+        let mut out = String::with_capacity(text.len());
+        let mut cursor = 0usize;
+        for r in &ranges {
+            out.push_str(&text[cursor..r.start]);
+            out.push_str(replacement);
+            cursor = r.end;
+        }
+        out.push_str(&text[cursor..]);
+        (out, ranges.len())
+    }
+}
+
+/// Computes valid UTF-8 byte ranges for all occurrences of `options` inside a single `line_text`
+/// (used for highlighting search match spans in UI result previews).
+pub fn find_line_match_ranges(line_text: &str, options: &SearchOptions) -> Vec<Range<usize>> {
+    if line_text.is_empty() || options.query.is_empty() {
+        return Vec::new();
+    }
+    let Ok(compiled) = CompiledLineMatcher::from_options(options) else {
+        return Vec::new();
+    };
+    compiled.find_ranges_capped(line_text, 64)
 }
 
 fn truncate_line(s: &str, max_chars: usize) -> String {

@@ -227,7 +227,15 @@ impl ResourceId {
     /// Parses a `file://...` or `aexus-ssh://<host><path>` URI into a `ResourceId`.
     pub fn from_uri(uri: &str) -> Result<Self, UriParseError> {
         if let Some(rest) = uri.strip_prefix("file://") {
-            let path_part = rest.strip_prefix("localhost").unwrap_or(rest);
+            let clean_rest = strip_uri_query_and_fragment(rest);
+            let path_part = if clean_rest == "localhost" {
+                ""
+            } else if let Some(after_localhost) = clean_rest.strip_prefix("localhost/") {
+                // Keep leading '/' for `/path`
+                &clean_rest[(clean_rest.len() - after_localhost.len() - 1)..]
+            } else {
+                clean_rest
+            };
             if path_part.is_empty() {
                 return Err(UriParseError::MissingPath(uri.to_owned()));
             }
@@ -241,17 +249,20 @@ impl ResourceId {
         }
 
         if let Some(rest) = uri.strip_prefix("aexus-ssh://") {
-            let (host_part, raw_path) = match rest.find('/') {
-                Some(idx) => (&rest[..idx], &rest[idx..]),
-                None => (rest, "/"),
+            let clean_rest = strip_uri_query_and_fragment(rest);
+            let (host_part, raw_path) = match clean_rest.find('/') {
+                Some(idx) => (&clean_rest[..idx], &clean_rest[idx..]),
+                None => (clean_rest, "/"),
             };
-            if host_part.is_empty() {
+            let decoded_host = percent_decode(host_part)
+                .ok_or_else(|| UriParseError::InvalidPercentEncoding(uri.to_owned()))?;
+            if decoded_host.is_empty() {
                 return Err(UriParseError::MissingHost(uri.to_owned()));
             }
             let path = percent_decode(raw_path)
                 .ok_or_else(|| UriParseError::InvalidPercentEncoding(uri.to_owned()))?;
             return Ok(Self {
-                host: HostId::new(host_part),
+                host: HostId::new(decoded_host),
                 path,
             });
         }
@@ -274,10 +285,19 @@ impl FromStr for ResourceId {
     }
 }
 
+fn strip_uri_query_and_fragment(s: &str) -> &str {
+    match s.find(['?', '#']) {
+        Some(idx) => &s[..idx],
+        None => s,
+    }
+}
+
 fn normalize_windows_drive_prefix(path: String) -> String {
     let bytes = path.as_bytes();
     if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
-        path[1..].to_owned()
+        path[1..].replace('\\', "/")
+    } else if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        path.replace('\\', "/")
     } else {
         path
     }
@@ -289,6 +309,12 @@ fn percent_encode_path(input: &str) -> String {
         match ch {
             '%' | ' ' | '#' | '?' => {
                 let byte = ch as u8;
+                out.push('%');
+                out.push(hex_digit(byte >> 4));
+                out.push(hex_digit(byte & 0x0f));
+            }
+            c if c.is_ascii_control() => {
+                let byte = c as u8;
                 out.push('%');
                 out.push(hex_digit(byte >> 4));
                 out.push(hex_digit(byte & 0x0f));

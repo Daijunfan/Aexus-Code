@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use aexus_contract::{FileEntry, HostId};
@@ -10,6 +10,9 @@ pub const DEFAULT_FRESH_TTL: Duration = Duration::from_secs(2);
 /// Default stale-while-revalidate window (10 seconds): hits between `fresh_ttl` and `stale_ttl`
 /// return the cached value immediately while signaling the caller to revalidate in the background.
 pub const DEFAULT_STALE_TTL: Duration = Duration::from_secs(10);
+
+/// Default upper bound on cached entries per [`SwrCache`] instance to prevent unbounded memory growth.
+pub const DEFAULT_MAX_CACHE_ENTRIES: usize = 512;
 
 /// Result of a stale-while-revalidate cache lookup.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,10 +53,11 @@ impl<V> Default for SwrInner<V> {
     }
 }
 
-/// Thread-safe Stale-While-Revalidate (SWR) cache keyed by `(HostId, normalized_path, generation)`.
+/// Thread-safe bounded Stale-While-Revalidate (SWR) cache keyed by `(HostId, normalized_path, generation)`.
 ///
 /// Supports:
 /// - 2s fresh TTL / 10s stale-while-revalidate window by default.
+/// - Bounded entry count (`DEFAULT_MAX_CACHE_ENTRIES`) with expired-first then oldest-entry eviction.
 /// - Explicit per-path invalidation (`invalidate_path`).
 /// - Monotonic per-host generation bumping (`bump_host_generation`) that immediately invalidates
 ///   all stale snapshots for that host.
@@ -61,6 +65,7 @@ impl<V> Default for SwrInner<V> {
 pub struct SwrCache<V: Clone> {
     fresh_ttl: Duration,
     stale_ttl: Duration,
+    max_entries: usize,
     inner: RwLock<SwrInner<V>>,
 }
 
@@ -72,6 +77,10 @@ impl<V: Clone> Default for SwrCache<V> {
 
 impl<V: Clone> SwrCache<V> {
     pub fn new(fresh_ttl: Duration, stale_ttl: Duration) -> Self {
+        Self::with_capacity(fresh_ttl, stale_ttl, DEFAULT_MAX_CACHE_ENTRIES)
+    }
+
+    pub fn with_capacity(fresh_ttl: Duration, stale_ttl: Duration, max_entries: usize) -> Self {
         let clamped_stale = if stale_ttl < fresh_ttl {
             fresh_ttl
         } else {
@@ -80,6 +89,7 @@ impl<V: Clone> SwrCache<V> {
         Self {
             fresh_ttl,
             stale_ttl: clamped_stale,
+            max_entries: max_entries.max(1),
             inner: RwLock::new(SwrInner::default()),
         }
     }
@@ -90,6 +100,10 @@ impl<V: Clone> SwrCache<V> {
 
     pub fn stale_ttl(&self) -> Duration {
         self.stale_ttl
+    }
+
+    pub fn max_entries(&self) -> usize {
+        self.max_entries
     }
 
     /// Returns the current generation counter for `host` (defaults to `0`).
@@ -113,6 +127,25 @@ impl<V: Clone> SwrCache<V> {
             path: normalized,
             generation,
         };
+
+        if !guard.entries.contains_key(&key) && guard.entries.len() >= self.max_entries {
+            let stale_ttl = self.stale_ttl;
+            guard
+                .entries
+                .retain(|_, v| now.saturating_duration_since(v.inserted_at) <= stale_ttl);
+            while guard.entries.len() >= self.max_entries {
+                let Some(oldest_key) = guard
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, v)| v.inserted_at)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                guard.entries.remove(&oldest_key);
+            }
+        }
+
         guard.entries.insert(
             key,
             CacheEntry {
@@ -194,10 +227,11 @@ impl<V: Clone> SwrCache<V> {
 }
 
 /// Combined remote SWR cache for directory listings (`ls`) and file payloads (`read_bytes`).
+/// Stores `Arc<[T]>` payloads so cache hits and inserts never deep-clone file bytes or directory lists.
 #[derive(Debug, Default)]
 pub struct RemoteCache {
-    pub dirs: SwrCache<Vec<FileEntry>>,
-    pub files: SwrCache<Vec<u8>>,
+    pub dirs: SwrCache<Arc<[FileEntry]>>,
+    pub files: SwrCache<Arc<[u8]>>,
 }
 
 impl RemoteCache {
@@ -224,10 +258,9 @@ impl RemoteCache {
         d.max(f)
     }
 
-    /// Called automatically on any remote write/copy mutation: invalidates the target path
-    /// (and parent dir) AND bumps the host generation.
-    pub fn on_mutation(&self, host: &HostId, path: &str) -> u64 {
-        self.invalidate_path(host, path);
+    /// Called automatically on any remote write/copy mutation: bumps the host generation,
+    /// which atomically evicts all older-generation dir & file entries for `host`.
+    pub fn on_mutation(&self, host: &HostId, _path: &str) -> u64 {
         self.bump_host_generation(host)
     }
 }
@@ -276,5 +309,25 @@ fn parent_cache_path(path: &str) -> Option<String> {
         Some("/".to_owned())
     } else {
         Some(norm[..idx].to_owned())
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn swr_cache_evicts_oldest_when_capacity_exceeded() {
+        let cache = SwrCache::with_capacity(Duration::from_secs(2), Duration::from_secs(10), 2);
+        let host = HostId::new("h1");
+        let t0 = Instant::now();
+        cache.insert_at(&host, "/a", 1, t0);
+        cache.insert_at(&host, "/b", 2, t0 + Duration::from_millis(10));
+        cache.insert_at(&host, "/c", 3, t0 + Duration::from_millis(20));
+
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.get_at(&host, "/a", t0 + Duration::from_millis(30)), CacheLookup::Miss);
+        assert_eq!(cache.get_at(&host, "/b", t0 + Duration::from_millis(30)), CacheLookup::Fresh(2));
+        assert_eq!(cache.get_at(&host, "/c", t0 + Duration::from_millis(30)), CacheLookup::Fresh(3));
     }
 }

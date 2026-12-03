@@ -50,6 +50,20 @@ impl ExcerptSliceRequest {
             context_lines: DEFAULT_EXCERPT_CONTEXT_LINES,
         }
     }
+
+    pub const fn with_context(
+        resource: ResourceId,
+        start_line: usize,
+        end_line: usize,
+        context_lines: usize,
+    ) -> Self {
+        Self {
+            resource,
+            start_line,
+            end_line,
+            context_lines,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]

@@ -1,76 +1,70 @@
 //! Aexus Code desktop application entry point (GPUI 0.2.2 + live Tokio IPC runtime).
+//!
+//! Modular layout:
+//! - [`launch`]: CLI flag parsing (`--hidden`, `--no-activate`, `--visual-harness`, `--socket`,
+//!   `--db`, `--workspace`, positional `file:line:col`), `aexus-code://` URL decoding, and macOS
+//!   Accessory activation policy.
+//! - [`menus`]: Native macOS & cross-platform application menus.
+//! - [`bridge`]: `AexusRuntime` <-> `WorkbenchContext` factory & `RuntimeUiEvent` forwarder.
+//! - [`visual_harness`]: Zero-window, zero-TCC-prompt offscreen 2x Retina Metal capture &
+//!   real `GPUIView` synthetic input bridge (`--visual-harness` only).
 
-use std::ffi::OsString;
+mod bridge;
+mod launch;
+mod menus;
+mod visual_harness;
+mod webview_adapter;
+
 use std::path::PathBuf;
-use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 
-use aexus_cli::{AexusRuntime, IpcServer, IpcServerHandle, RuntimeUiEvent};
+use aexus_cli::{AexusRuntime, IpcServer, IpcServerHandle};
 use aexus_contract::{IpcCommand, ResourceId, default_ipc_socket_path};
 use aexus_ui::assets::AexusAssets;
-use aexus_ui::context::{CursorStatus, IdeActivityView};
-use aexus_ui::workbench::QuitApp;
-use aexus_ui::{AexusWorkbench, UiRefreshEvent, WorkbenchContext, register_keybindings};
+use aexus_ui::{AexusWorkbench, QuitApp, UiRefreshEvent, WorkbenchContext, register_keybindings};
+use aexus_webview::WebviewController;
 use anyhow::{Context as _, Result};
-use clap::Parser;
 use gpui::prelude::*;
 use gpui::{
-    App, Application, AsyncApp, Menu, MenuItem, TitlebarOptions, WindowBounds, WindowOptions,
+    AnyWindowHandle, App, Application, AsyncApp, TitlebarOptions, WindowBounds, WindowOptions,
     point, px, size,
 };
 use tokio::sync::broadcast;
 use tracing_subscriber::EnvFilter;
 
-#[derive(Debug, Parser)]
-#[command(name = "aexus-code-gui", about = "Aexus Code native GPUI desktop workbench")]
-struct AppArgs {
-    /// Override local IPC socket path (Unix domain socket on macOS/Linux, named pipe on Windows).
-    #[arg(long)]
-    socket: Option<String>,
+#[cfg(target_os = "macos")]
+fn match_window_appearance(window: &gpui::Window, theme: aexus_contract::ThemeKind) {
+    use std::ffi::c_void;
 
-    /// Override SQLite database path (isolated DB for automated tests without touching ~/.aexus-code).
-    #[arg(long)]
-    db: Option<PathBuf>,
+    use objc::runtime::Object;
+    use objc::{class, msg_send, sel, sel_impl};
 
-    /// Open a workspace directory automatically on startup.
-    #[arg(long)]
-    workspace: Option<PathBuf>,
+    unsafe extern "C" {
+        static _dispatch_main_q: c_void;
+        fn dispatch_async_f(queue: *mut c_void, context: *mut c_void, work: extern "C" fn(*mut c_void));
+    }
 
-    /// Launch with the main window hidden and without activating the application.
-    #[arg(long)]
-    hidden: bool,
+    extern "C" fn apply_appearance(context: *mut c_void) {
+        unsafe {
+            let (native_window, theme) = *Box::from_raw(context.cast::<(*mut Object, aexus_contract::ThemeKind)>());
+            let name = match theme {
+                aexus_contract::ThemeKind::Dark => c"NSAppearanceNameDarkAqua",
+                aexus_contract::ThemeKind::Light => c"NSAppearanceNameAqua",
+            };
+            let name: *mut Object = msg_send![class!(NSString), stringWithUTF8String: name.as_ptr()];
+            let appearance: *mut Object = msg_send![class!(NSAppearance), appearanceNamed: name];
+            let _: () = msg_send![native_window, setAppearance: appearance];
+            let _: () = msg_send![native_window, release];
+        }
+    }
 
-    /// Do not steal focus / activate the application on launch (useful for automated E2E runs).
-    #[arg(long)]
-    no_activate: bool,
-}
-
-fn filter_launch_args<I>(args: I) -> Vec<OsString>
-where
-    I: IntoIterator<Item = OsString>,
-{
-    args.into_iter()
-        .filter(|arg| {
-            arg.to_str()
-                .map(|s| !s.starts_with("-psn_"))
-                .unwrap_or(true)
-        })
-        .collect()
-}
-
-fn map_runtime_ui_event(event: RuntimeUiEvent) -> UiRefreshEvent {
-    match event {
-        RuntimeUiEvent::LayoutChanged => UiRefreshEvent::LayoutChanged,
-        RuntimeUiEvent::ThemeChanged => UiRefreshEvent::ThemeChanged,
-        RuntimeUiEvent::WorkspaceChanged => UiRefreshEvent::WorkspaceChanged,
-        RuntimeUiEvent::EditorChanged => UiRefreshEvent::EditorChanged,
-        RuntimeUiEvent::ReviewChanged => UiRefreshEvent::ReviewChanged,
-        RuntimeUiEvent::HostsChanged => UiRefreshEvent::HostsChanged,
-        RuntimeUiEvent::TerminalChanged => UiRefreshEvent::TerminalChanged,
-        RuntimeUiEvent::SessionChanged => UiRefreshEvent::SessionChanged,
-        RuntimeUiEvent::SurfaceChanged => UiRefreshEvent::SurfaceChanged,
-        RuntimeUiEvent::OpenCloudHostsView => UiRefreshEvent::OpenCloudHostsView,
-        RuntimeUiEvent::QuitRequested => UiRefreshEvent::QuitRequested,
+    let Some(view) = webview_adapter::extract_ns_view_ptr(window) else { return };
+    unsafe {
+        let native_window: *mut Object = msg_send![view.cast::<Object>(), window];
+        let retained: *mut Object = msg_send![native_window, retain];
+        let context = Box::into_raw(Box::new((retained, theme))).cast();
+        // AppKit's appearance change can synchronously call back into GPUI.
+        dispatch_async_f((&raw const _dispatch_main_q).cast_mut(), context, apply_appearance);
     }
 }
 
@@ -90,16 +84,58 @@ fn shutdown_ipc_sync(
     }
 }
 
+fn open_main_workbench_window(
+    cx: &mut App,
+    ctx_for_window: WorkbenchContext,
+    should_activate: bool,
+    should_show: bool,
+) -> Option<AnyWindowHandle> {
+    let bounds = WindowBounds::centered(size(px(1440.0), px(900.0)), cx);
+    let window_options = WindowOptions {
+        window_bounds: Some(bounds),
+        window_min_size: Some(size(px(860.0), px(540.0))),
+        titlebar: Some(TitlebarOptions {
+            title: Some("Aexus Code".into()),
+            appears_transparent: true,
+            // Vertically centered inside the 34-38px clamped fused TitleBar (12px traffic light circles -> y=13, center=19px).
+            traffic_light_position: Some(point(px(14.0), px(13.0))),
+        }),
+        focus: should_activate,
+        show: should_show,
+        ..Default::default()
+    };
+
+    match cx.open_window(window_options, |window, cx| {
+        #[cfg(target_os = "macos")]
+        match_window_appearance(window, ctx_for_window.theme_kind());
+        let zoom = ctx_for_window.zoom_level();
+        window.set_rem_size(px(16.0 * zoom));
+        let wb = cx.new(|cx| AexusWorkbench::new(ctx_for_window, window, cx));
+        let initial_fh = wb.read(cx).initial_focus_handle(cx);
+        window.focus(&initial_fh);
+        wb
+    }) {
+        Ok(handle) => Some(handle.into()),
+        Err(err) => {
+            tracing::error!("failed to open Aexus Code main window: {err}");
+            None
+        }
+    }
+}
+
 fn main() -> Result<()> {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn")),
         )
         .try_init();
 
-    let args = AppArgs::parse_from(filter_launch_args(std::env::args_os()));
+    let args = launch::parse_args();
 
     let tokio_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(16)
+        .thread_keep_alive(std::time::Duration::from_secs(5))
         .enable_all()
         .build()
         .context("failed to build Tokio multi-thread runtime")?;
@@ -127,6 +163,14 @@ fn main() -> Result<()> {
         }
     }
 
+    let visual_harness_rx = if args.visual_harness {
+        let (bridge, rx) = visual_harness::create_visual_harness_channel();
+        runtime.set_ui_harness_bridge(bridge);
+        Some(rx)
+    } else {
+        None
+    };
+
     let ipc_handle = tokio_rt
         .block_on(IpcServer::bind_and_serve(
             socket_path.clone(),
@@ -135,115 +179,138 @@ fn main() -> Result<()> {
         .with_context(|| format!("failed to bind Aexus IPC server at {socket_path}"))?;
     let ipc_handle_slot = Arc::new(Mutex::new(Some(ipc_handle)));
 
-    // Bridge `AexusRuntime::ui_events_tx` (`RuntimeUiEvent`) -> `WorkbenchContext::ui_events` (`UiRefreshEvent`).
-    let (ui_events_tx, _) = broadcast::channel::<UiRefreshEvent>(256);
-    {
-        let mut runtime_rx = runtime.subscribe_ui_events();
-        let ui_tx = ui_events_tx.clone();
-        tokio_rt.spawn(async move {
-            loop {
-                match runtime_rx.recv().await {
-                    Ok(ev) => {
-                        let _ = ui_tx.send(map_runtime_ui_event(ev));
-                    }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {
-                        let _ = ui_tx.send(UiRefreshEvent::LayoutChanged);
-                    }
-                    Err(broadcast::error::RecvError::Closed) => break,
-                }
-            }
-        });
-    }
+    let (workbench_ctx, ui_events_tx) =
+        bridge::create_workbench_context(&runtime, tokio_handle.clone());
+    bridge::spawn_runtime_event_bridge(Arc::clone(&runtime), workbench_ctx.clone(), &tokio_handle);
 
-    // Non-blocking startup local session discovery across all 8 CLI engines.
-    {
-        let sessions = Arc::clone(&runtime.sessions);
-        let ui_tx = ui_events_tx.clone();
-        tokio_rt.spawn(async move {
-            let discovered = sessions.discover_local_sessions(None).await;
-            tracing::info!("startup local session discovery finished: {discovered} session(s)");
-            let _ = ui_tx.send(UiRefreshEvent::SessionChanged);
-        });
-    }
-
-    let workbench_ctx = WorkbenchContext {
-        store: Arc::clone(&runtime.store),
-        remote: Arc::clone(&runtime.remote),
-        docs: Arc::clone(&runtime.docs),
-        review_basket: Arc::clone(&runtime.review_basket),
-        multibuffer: Arc::clone(&runtime.multibuffer),
-        terminals: Arc::clone(&runtime.terminals),
-        sessions: Arc::clone(&runtime.sessions),
-        surfaces: Arc::clone(&runtime.surfaces),
-        layout: Arc::clone(&runtime.layout),
-        workspaces: Arc::clone(&runtime.workspaces),
-        active_workspace: Arc::clone(&runtime.active_workspace),
-        active_host: Arc::clone(&runtime.active_host),
-        active_activity: Arc::new(RwLock::new(IdeActivityView::Explorer)),
-        cursor_status: Arc::new(RwLock::new(CursorStatus::default())),
-        open_special_tabs: Arc::new(RwLock::new(Vec::new())),
-        active_center_session: Arc::new(RwLock::new(None)),
-        focus_editor_seq: Arc::new(AtomicU64::new(0)),
-        jump_to_line_request: Arc::new(RwLock::new(None)),
-        ui_events: ui_events_tx.clone(),
-        tokio: tokio_handle.clone(),
+    let webview_storage_root = if let Some(db_path) = &args.db {
+        db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.join("exthost-storage"))
+            .unwrap_or_else(|| std::env::temp_dir().join("aexus-exthost-test-storage"))
+    } else {
+        dirs::home_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join(".aexus-code")
+            .join("exthost-storage")
     };
-    workbench_ctx.refresh_git_branch();
+    let webview_controller =
+        WebviewController::new(tokio_handle.clone(), webview_storage_root, args.visual_harness);
+    workbench_ctx.set_webview_bridge(Arc::new(webview_adapter::AppWebviewBridge::new(
+        webview_controller.clone(),
+    )));
+    webview_adapter::spawn_webview_event_bridge(
+        webview_controller.clone(),
+        workbench_ctx.clone(),
+        &tokio_handle,
+        args.visual_harness,
+    );
 
-    let should_activate = !args.no_activate && !args.hidden;
-    let should_show = !args.hidden;
+    for p in &args.paths {
+        launch::open_cli_path_entry(&workbench_ctx, p);
+    }
+
+    // The visual harness must never create or activate a foreground window, even when
+    // invoked without the redundant --hidden flag. It operates on the retained hidden window.
+    let is_visual_harness = args.visual_harness;
+    let is_hidden = args.hidden || is_visual_harness;
+    let should_activate = !args.no_activate && !is_hidden;
+    let should_show = !is_hidden;
 
     let quit_ipc_slot = Arc::clone(&ipc_handle_slot);
     let quit_tokio_handle = tokio_handle.clone();
     let quit_socket_path = socket_path.clone();
     let app_quit_rx = ui_events_tx.subscribe();
-    let app_tokio_handle = tokio_handle.clone();
+    let url_ctx = workbench_ctx.clone();
+    let reopen_ctx = workbench_ctx.clone();
+    let reopen_webview = webview_controller.clone();
+    let run_webview = webview_controller.clone();
+    let quit_webview = webview_controller.clone();
 
-    Application::new()
-        .with_assets(AexusAssets)
-        .run(move |cx: &mut App| {
+    let app = Application::new().with_assets(AexusAssets);
+    #[cfg(target_os = "macos")]
+    if is_hidden {
+        launch::set_macos_activation_policy(launch::NS_APPLICATION_ACTIVATION_POLICY_ACCESSORY);
+    }
+
+    app.on_open_urls(move |urls| {
+        for raw_url in urls {
+            if let Some(local_path) = launch::parse_open_url_to_local_path(&raw_url) {
+                launch::open_cli_path_entry(&url_ctx, &local_path);
+            }
+        }
+    });
+    app.on_reopen(move |cx| {
+        // A Dock/LaunchServices reopen must not reveal the offscreen harness window or
+        // change its activation policy while an automated acceptance run is in progress.
+        if is_visual_harness {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if is_hidden {
+            launch::set_macos_activation_policy(launch::NS_APPLICATION_ACTIVATION_POLICY_REGULAR);
+        }
+        if cx.windows().is_empty() {
+            if let Some(window_handle) =
+                open_main_workbench_window(cx, reopen_ctx.clone(), true, true)
+            {
+                webview_adapter::attach_window_webview(cx, window_handle, &reopen_webview);
+            }
+        } else {
+            cx.activate(true);
+        }
+    });
+    app.run(move |cx: &mut App| {
+        // GPUI's `did_finish_launching` resets `NSApplication` to `Regular` right before invoking
+        // this callback; immediately enforce `Accessory` when `--hidden` is set so no Dock icon
+        // flashes and focus is never stolen during background/visual-harness runs.
+        #[cfg(target_os = "macos")]
+        if is_hidden {
+            launch::set_macos_activation_policy(launch::NS_APPLICATION_ACTIVATION_POLICY_ACCESSORY);
+        }
+
         register_keybindings(cx);
 
         cx.on_action(|_: &QuitApp, cx| {
             cx.quit();
         });
 
-        cx.set_menus(vec![Menu {
-            name: "Aexus Code".into(),
-            items: vec![MenuItem::action("Quit Aexus Code", QuitApp)],
-        }]);
+        cx.set_menus(menus::build_app_menus());
 
-        // Ensure IPC server & Unix socket file are cleanly removed before process exit.
+        // Ensure native WebViews, `aexus-exthost`, and IPC socket are cleanly shut down before exit.
         let cleanup_slot = Arc::clone(&quit_ipc_slot);
         let cleanup_tokio = quit_tokio_handle.clone();
         let cleanup_sock = quit_socket_path.clone();
+        let cleanup_webview = quit_webview.clone();
         cx.on_app_quit(move |_cx| {
+            cleanup_webview.shutdown();
             shutdown_ipc_sync(&cleanup_slot, &cleanup_tokio, &cleanup_sock);
             async {}
         })
         .detach();
 
-        // App-level observer for `UiRefreshEvent::QuitRequested` (e.g., `aexus-code app quit`),
-        // guaranteeing clean termination even if no window is currently open.
+        // App-level observer for `UiRefreshEvent::QuitRequested` (`aexus-code app quit`).
         let mut quit_rx = app_quit_rx;
-        let bg_tokio = app_tokio_handle.clone();
+        #[cfg(target_os = "macos")]
+        let appearance_ctx = workbench_ctx.clone();
         cx.spawn(async move |cx: &mut AsyncApp| {
             loop {
-                let recv_res = bg_tokio
-                    .spawn(async move {
-                        let res = quit_rx.recv().await;
-                        (res, quit_rx)
-                    })
-                    .await;
-                let Ok((ev_res, next_rx)) = recv_res else {
-                    break;
-                };
-                quit_rx = next_rx;
-
-                match ev_res {
+                match quit_rx.recv().await {
                     Ok(UiRefreshEvent::QuitRequested) => {
                         let _ = cx.update(|app| app.quit());
                         break;
+                    }
+                    #[cfg(target_os = "macos")]
+                    Ok(UiRefreshEvent::ThemeChanged) => {
+                        let theme = appearance_ctx.theme_kind();
+                        let _ = cx.update(|app| {
+                            for handle in app.windows() {
+                                let _ = app.update_window(handle, |_, window, _| {
+                                    match_window_appearance(window, theme);
+                                });
+                            }
+                        });
                     }
                     Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
                     Err(broadcast::error::RecvError::Closed) => break,
@@ -252,24 +319,29 @@ fn main() -> Result<()> {
         })
         .detach();
 
-        let bounds = WindowBounds::centered(size(px(1440.0), px(900.0)), cx);
-        let window_options = WindowOptions {
-            window_bounds: Some(bounds),
-            titlebar: Some(TitlebarOptions {
-                title: Some("Aexus Code".into()),
-                appears_transparent: true,
-                traffic_light_position: Some(point(px(12.0), px(10.0))),
-            }),
-            focus: should_activate,
-            show: should_show,
-            ..Default::default()
-        };
+        if let Some(window_handle) =
+            open_main_workbench_window(cx, workbench_ctx.clone(), should_activate, should_show)
+        {
+            webview_adapter::attach_window_webview(cx, window_handle, &run_webview);
+            let initial_folders: Vec<(String, String)> = workbench_ctx
+                .workspaces()
+                .into_iter()
+                .map(|w| (w.name, w.root.path))
+                .collect();
+            run_webview.init_exthost(initial_folders, workbench_ctx.theme_kind());
 
-        let ctx_for_window = workbench_ctx.clone();
-        if let Err(err) = cx.open_window(window_options, |_window, cx| {
-            cx.new(|cx| AexusWorkbench::new(ctx_for_window, cx))
-        }) {
-            tracing::error!("failed to open Aexus Code main window: {err}");
+            if let Some(rx) = visual_harness_rx
+                && let Err(err) = visual_harness::start_visual_harness(
+                    cx,
+                    window_handle,
+                    workbench_ctx.clone(),
+                    run_webview.clone(),
+                    is_hidden,
+                    rx,
+                )
+            {
+                tracing::error!("failed to start --visual-harness runner: {err}");
+            }
         }
 
         if should_activate {
@@ -278,42 +350,7 @@ fn main() -> Result<()> {
     });
 
     // Fallback cleanup if `Application::run` returns normally.
+    webview_controller.shutdown();
     shutdown_ipc_sync(&ipc_handle_slot, &tokio_handle, &socket_path);
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn filters_macos_launch_services_psn_args() {
-        let raw = vec![
-            OsString::from("aexus-code-gui"),
-            OsString::from("-psn_0_123456"),
-            OsString::from("--no-activate"),
-            OsString::from("--socket"),
-            OsString::from("/tmp/test.sock"),
-            OsString::from("--db"),
-            OsString::from("/tmp/test.db"),
-        ];
-        let parsed = AppArgs::parse_from(filter_launch_args(raw));
-        assert!(parsed.no_activate);
-        assert!(!parsed.hidden);
-        assert_eq!(parsed.socket.as_deref(), Some("/tmp/test.sock"));
-        assert_eq!(parsed.db, Some(PathBuf::from("/tmp/test.db")));
-        assert!(parsed.workspace.is_none());
-    }
-
-    #[test]
-    fn maps_all_runtime_ui_events() {
-        assert!(matches!(
-            map_runtime_ui_event(RuntimeUiEvent::QuitRequested),
-            UiRefreshEvent::QuitRequested
-        ));
-        assert!(matches!(
-            map_runtime_ui_event(RuntimeUiEvent::OpenCloudHostsView),
-            UiRefreshEvent::OpenCloudHostsView
-        ));
-    }
 }

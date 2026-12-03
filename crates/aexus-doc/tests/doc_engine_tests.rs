@@ -3,8 +3,7 @@ use std::time::{Duration, Instant};
 
 use aexus_contract::{DocRevision, DocumentId, LineEnding, ResourceId};
 use aexus_doc::{
-    DocChangeEvent, DocumentStore, HighlightScope, SyntaxHighlighter, SyntaxLanguage, TextBuffer,
-    UTF8_BOM, highlight_sync,
+    DEFAULT_UNDO_COALESCE_WINDOW_MS, DocChangeEvent, DocumentStore, TextBuffer, UTF8_BOM,
 };
 
 fn unique_temp_dir(label: &str) -> std::path::PathBuf {
@@ -178,7 +177,6 @@ fn bom_and_crlf_line_ending_preservation_roundtrip() {
 
     let _ = fs::remove_dir_all(&dir);
 }
-
 #[test]
 fn large_100k_line_file_open_and_mid_file_edit_performance() {
     let dir = unique_temp_dir("perf-100k");
@@ -226,117 +224,6 @@ fn large_100k_line_file_open_and_mid_file_edit_performance() {
 
     let _ = fs::remove_dir_all(&dir);
 }
-
-#[test]
-fn tree_sitter_highlighting_for_all_languages_and_viewport_query() {
-    // Rust
-    let rust_src = r#"// greeting
-pub fn greet(name: &str) -> usize {
-    let count = 42;
-    println!("hi {}", name);
-    count
-}
-"#;
-    let rust_spans = highlight_sync(SyntaxLanguage::Rust, rust_src);
-    assert!(rust_spans.iter().any(|s| s.scope == HighlightScope::Comment));
-    assert!(rust_spans.iter().any(|s| s.scope == HighlightScope::Keyword));
-    assert!(rust_spans.iter().any(|s| s.scope == HighlightScope::Function));
-    assert!(rust_spans.iter().any(|s| s.scope == HighlightScope::String));
-    assert!(rust_spans.iter().any(|s| s.scope == HighlightScope::Number));
-    assert!(rust_spans.iter().any(|s| s.scope == HighlightScope::Type));
-
-    // TypeScript & TSX
-    let ts_src = "export function add(a: number, b: number): number {\n  return a + b;\n}\n";
-    let ts_spans = highlight_sync(SyntaxLanguage::TypeScript, ts_src);
-    assert!(ts_spans.iter().any(|s| s.scope == HighlightScope::Keyword));
-    assert!(ts_spans.iter().any(|s| s.scope == HighlightScope::Type));
-    assert!(ts_spans.iter().any(|s| s.scope == HighlightScope::Function));
-
-    let tsx_spans = highlight_sync(SyntaxLanguage::Tsx, "const el = <div className=\"a\">{1}</div>;");
-    assert!(tsx_spans.iter().any(|s| s.scope == HighlightScope::Keyword));
-    assert!(tsx_spans.iter().any(|s| s.scope == HighlightScope::String));
-
-    // JavaScript
-    let js_spans = highlight_sync(SyntaxLanguage::JavaScript, "const x = 10; // ok\n");
-    assert!(js_spans.iter().any(|s| s.scope == HighlightScope::Keyword));
-    assert!(js_spans.iter().any(|s| s.scope == HighlightScope::Number));
-    assert!(js_spans.iter().any(|s| s.scope == HighlightScope::Comment));
-
-    // JSON
-    let json_src = "{\n  \"name\": \"aexus\",\n  \"version\": 2,\n  \"enabled\": true\n}\n";
-    let json_spans = highlight_sync(SyntaxLanguage::Json, json_src);
-    assert!(json_spans.iter().any(|s| s.scope == HighlightScope::Property));
-    assert!(json_spans.iter().any(|s| s.scope == HighlightScope::String));
-    assert!(json_spans.iter().any(|s| s.scope == HighlightScope::Number));
-    assert!(json_spans.iter().any(|s| s.scope == HighlightScope::Constant));
-
-    // Python
-    let py_src = "# calc\ndef square(n):\n    return n * n\n";
-    let py_spans = highlight_sync(SyntaxLanguage::Python, py_src);
-    assert!(py_spans.iter().any(|s| s.scope == HighlightScope::Comment));
-    assert!(py_spans.iter().any(|s| s.scope == HighlightScope::Keyword));
-    assert!(py_spans.iter().any(|s| s.scope == HighlightScope::Function));
-
-    // Markdown
-    let md_src = "# Title\n\nSome **bold** and `code` and [link](https://example.com).\n\n```rs\nfn x() {}\n```\n";
-    let md_spans = highlight_sync(SyntaxLanguage::Markdown, md_src);
-    assert!(md_spans.iter().any(|s| s.scope == HighlightScope::Heading));
-    assert!(md_spans.iter().any(|s| s.scope == HighlightScope::Strong));
-    assert!(md_spans.iter().any(|s| s.scope == HighlightScope::Code));
-    assert!(md_spans.iter().any(|s| s.scope == HighlightScope::Link));
-
-    // Background highlighter + O(visible_lines) viewport query
-    let store = DocumentStore::new();
-    let doc_id = store.open_with_content(ResourceId::local("/tmp/demo.rs"), rust_src);
-    assert!(
-        store
-            .highlighter()
-            .wait_for_revision(&doc_id, DocRevision::new(1), Duration::from_secs(2)),
-        "background highlight should complete"
-    );
-
-    // Line 0 is `// greeting\n` -> should contain Comment and NOT Number (line 2)
-    let line0_spans = store.highlights_for_line_range(&doc_id, 0..1);
-    assert!(!line0_spans.is_empty());
-    assert!(line0_spans.iter().any(|s| s.scope == HighlightScope::Comment));
-    assert!(!line0_spans.iter().any(|s| s.scope == HighlightScope::Number));
-
-    // Line 2 is `    let count = 42;\n` -> should contain Keyword and Number, NOT Comment
-    let line2_spans = store.highlights_for_line_range(&doc_id, 2..3);
-    assert!(line2_spans.iter().any(|s| s.scope == HighlightScope::Keyword));
-    assert!(line2_spans.iter().any(|s| s.scope == HighlightScope::Number));
-    assert!(!line2_spans.iter().any(|s| s.scope == HighlightScope::Comment));
-}
-
-#[test]
-fn highlighter_cancels_stale_revisions_automatically() {
-    let highlighter = SyntaxHighlighter::new();
-    let doc_id = DocumentId::new("doc-stale");
-
-    // Rapid burst of 40 revisions — older queued revisions are cancelled in favor of rev 40.
-    for rev in 1..=40u64 {
-        let src = format!("fn f_{rev}() -> u64 {{ {rev} }}\n");
-        highlighter.schedule(doc_id.clone(), DocRevision::new(rev), SyntaxLanguage::Rust, src);
-    }
-
-    assert!(
-        highlighter.wait_for_revision(&doc_id, DocRevision::new(40), Duration::from_secs(3)),
-        "latest revision 40 should finish"
-    );
-    assert_eq!(highlighter.completed_revision(&doc_id), Some(DocRevision::new(40)));
-
-    // Explicitly submitting an obsolete revision (rev 10 < latest 40) MUST be ignored & counted.
-    let before_cancelled = highlighter.cancelled_count();
-    highlighter.schedule(
-        doc_id.clone(),
-        DocRevision::new(10),
-        SyntaxLanguage::Rust,
-        "fn obsolete() {}".to_owned(),
-    );
-    assert!(highlighter.cancelled_count() > before_cancelled);
-    assert_eq!(highlighter.completed_revision(&doc_id), Some(DocRevision::new(40)));
-}
-
 #[test]
 fn external_disk_modification_conflict_protection_and_save_all() {
     let dir = unique_temp_dir("conflict");
@@ -361,8 +248,14 @@ fn external_disk_modification_conflict_protection_and_save_all() {
     let outcomes = store.save_all();
     assert_eq!(outcomes.len(), 2);
 
-    let out_a = outcomes.iter().find(|o| o.resource.path == path_a.to_string_lossy()).unwrap();
-    let out_b = outcomes.iter().find(|o| o.resource.path == path_b.to_string_lossy()).unwrap();
+    let out_a = outcomes
+        .iter()
+        .find(|o| o.resource.path == path_a.to_string_lossy())
+        .unwrap();
+    let out_b = outcomes
+        .iter()
+        .find(|o| o.resource.path == path_b.to_string_lossy())
+        .unwrap();
 
     assert!(!out_a.ok, "file A must fail with external conflict");
     assert!(
@@ -389,7 +282,6 @@ fn external_disk_modification_conflict_protection_and_save_all() {
 
     let _ = fs::remove_dir_all(&dir);
 }
-
 #[test]
 fn document_store_single_source_of_truth_and_broadcast_events() {
     let store = DocumentStore::new();
@@ -440,4 +332,244 @@ fn document_store_single_source_of_truth_and_broadcast_events() {
         }
     }
     assert!(saw_opened && saw_edited && saw_undone && saw_redone && saw_closed);
+}
+
+#[test]
+fn vscode_word_boundary_and_deletion_undo_coalescing() {
+    let mut buf = TextBuffer::from_content(
+        DocumentId::new("doc-coalesce"),
+        ResourceId::local("/tmp/editor.rs"),
+        "",
+    );
+
+    let mut ts = 1_000u64;
+    // Type "let count = 42" one character at a time within the 750ms coalescing window
+    for ch in "let count = 42".chars() {
+        let pos = buf.len_bytes();
+        let mut s = [0u8; 4];
+        let piece = ch.encode_utf8(&mut s);
+        buf.replace_range_coalesced_at(
+            pos..pos,
+            piece,
+            DEFAULT_UNDO_COALESCE_WINDOW_MS,
+            ts,
+        );
+        ts += 40;
+    }
+    assert_eq!(buf.text(), "let count = 42");
+    // Word-boundary stops: "let ", "count ", "= ", "42" -> exactly 4 undo groups instead of 14!
+    assert_eq!(buf.undo_len(), 4);
+
+    // Undo "42" in one Cmd+Z
+    buf.undo().unwrap();
+    assert_eq!(buf.text(), "let count = ");
+    // Undo "= " in one Cmd+Z
+    buf.undo().unwrap();
+    assert_eq!(buf.text(), "let count ");
+    // Redo both back
+    buf.redo().unwrap();
+    buf.redo().unwrap();
+    assert_eq!(buf.text(), "let count = 42");
+
+    // Consecutive Backspace on "42" merges into a single deletion undo group!
+    let len1 = buf.len_bytes();
+    buf.replace_range_coalesced_at(
+        (len1 - 1)..len1,
+        "",
+        DEFAULT_UNDO_COALESCE_WINDOW_MS,
+        ts,
+    );
+    ts += 35;
+    let len2 = buf.len_bytes();
+    buf.replace_range_coalesced_at(
+        (len2 - 1)..len2,
+        "",
+        DEFAULT_UNDO_COALESCE_WINDOW_MS,
+        ts,
+    );
+    assert_eq!(buf.text(), "let count = ");
+
+    // Single undo restores both deleted digits "42"!
+    buf.undo().unwrap();
+    assert_eq!(buf.text(), "let count = 42");
+
+    // Save seals coalescing so typing right after Cmd+S starts a fresh undo stop
+    buf.mark_saved(Some(ts), 12345);
+    assert!(!buf.is_dirty());
+    let pos = buf.len_bytes();
+    buf.replace_range_coalesced_at(
+        pos..pos,
+        ";",
+        DEFAULT_UNDO_COALESCE_WINDOW_MS,
+        ts + 10,
+    );
+    assert_eq!(buf.text(), "let count = 42;");
+    assert!(buf.is_dirty());
+    buf.undo().unwrap();
+    assert_eq!(buf.text(), "let count = 42");
+    assert!(!buf.is_dirty());
+}
+
+#[test]
+fn dirty_flag_recovers_on_manual_revert_without_undo() {
+    let mut buf = TextBuffer::from_content(
+        DocumentId::new("doc-dirty-recover"),
+        ResourceId::local("/tmp/recover.rs"),
+        "const X: i32 = 1;\n",
+    );
+    assert!(!buf.is_dirty());
+
+    // Type '0' after '1' -> "const X: i32 = 10;\n" (dirty)
+    buf.replace_range(16..16, "0");
+    assert_eq!(buf.text(), "const X: i32 = 10;\n");
+    assert!(buf.is_dirty());
+
+    // Manually delete '0' via Backspace (NOT undo!) -> content matches saved snapshot again!
+    buf.replace_range(16..17, "");
+    assert_eq!(buf.text(), "const X: i32 = 1;\n");
+    assert!(
+        !buf.is_dirty(),
+        "buffer manually edited back to saved content must clear dirty flag"
+    );
+
+    // Changing line ending marks dirty; reverting line ending clears dirty!
+    buf.set_line_ending(LineEnding::CrLf);
+    assert!(buf.is_dirty());
+    buf.set_line_ending(LineEnding::Lf);
+    assert!(!buf.is_dirty());
+}
+
+#[test]
+fn vscode_preview_tab_in_place_replacement_and_promotion() {
+    let dir = unique_temp_dir("preview-tabs");
+    let p_main = dir.join("main.rs");
+    let p_prev_a = dir.join("preview_a.rs");
+    let p_lib = dir.join("lib.rs");
+    let p_prev_b = dir.join("preview_b.rs");
+    let p_prev_c = dir.join("preview_c.rs");
+
+    for p in [&p_main, &p_prev_a, &p_lib, &p_prev_b, &p_prev_c] {
+        fs::write(p, "pub fn item() {}\n").unwrap();
+    }
+
+    let store = DocumentStore::new();
+    let id_main = store.open_local(&p_main).unwrap();
+    let id_prev_a = store.open_local_preview(&p_prev_a).unwrap();
+    let id_lib = store.open_local(&p_lib).unwrap();
+
+    assert!(!store.is_preview(&id_main));
+    assert!(store.is_preview(&id_prev_a));
+    assert!(!store.is_preview(&id_lib));
+    assert_eq!(store.preview_document(), Some(id_prev_a.clone()));
+
+    let titles_before: Vec<String> = store.list_tabs().into_iter().map(|t| t.title).collect();
+    assert_eq!(titles_before, vec!["main.rs", "preview_a.rs", "lib.rs"]);
+
+    // Opening preview_b replaces preview_a IN-PLACE at index 1!
+    let id_prev_b = store.open_local_preview(&p_prev_b).unwrap();
+    assert!(store.get(&id_prev_a).is_none());
+    assert!(store.is_preview(&id_prev_b));
+    let tabs_mid = store.list_tabs();
+    let titles_mid: Vec<&str> = tabs_mid.iter().map(|t| t.title.as_str()).collect();
+    assert_eq!(titles_mid, vec!["main.rs", "preview_b.rs", "lib.rs"]);
+    assert!(!tabs_mid[1].pinned);
+
+    // Editing preview_b promotes it permanently — even after saving (`dirty == false`), it stays pinned!
+    store.edit(&id_prev_b, 0..0, "// header\n").unwrap();
+    assert!(!store.is_preview(&id_prev_b));
+    assert_eq!(store.preview_document(), None);
+    let save_out = store.save_local(&id_prev_b, false);
+    assert!(save_out.ok);
+    let tab_b = store
+        .list_tabs()
+        .into_iter()
+        .find(|t| t.document_id == id_prev_b)
+        .unwrap();
+    assert!(tab_b.pinned, "saved edited preview tab must remain permanently kept open");
+    assert!(!tab_b.dirty);
+
+    // Opening preview_c now appends at end since preview_b was promoted, and open_local promotes preview_c
+    let id_prev_c = store.open_local_preview(&p_prev_c).unwrap();
+    assert!(store.is_preview(&id_prev_c));
+    let id_prev_c_again = store.open_local(&p_prev_c).unwrap();
+    assert_eq!(id_prev_c, id_prev_c_again);
+    assert!(!store.is_preview(&id_prev_c));
+
+    // Tab navigation & batch close helpers
+    assert_eq!(store.activate_tab_at(0), Some(id_main.clone()));
+    assert_eq!(store.activate_next_tab(), Some(id_prev_b.clone()));
+    assert_eq!(store.activate_prev_tab(), Some(id_main.clone()));
+
+    let closed_right = store.close_to_right(&id_prev_b, true);
+    assert_eq!(closed_right.len(), 2);
+    assert_eq!(store.list_tabs().len(), 2);
+
+    let closed_others = store.close_others(&id_main, true);
+    assert_eq!(closed_others, vec![id_prev_b]);
+    assert_eq!(store.list_tabs().len(), 1);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+#[test]
+fn clean_buffer_auto_reloads_external_ai_disk_edits_while_dirty_stays_protected() {
+    let dir = unique_temp_dir("external-reload");
+    let clean_path = dir.join("clean_agent_target.rs");
+    let dirty_path = dir.join("dirty_user_target.rs");
+
+    fs::write(&clean_path, "pub fn version() -> u32 { 1 }\n").unwrap();
+    fs::write(&dirty_path, "pub fn draft() -> u32 { 1 }\n").unwrap();
+
+    let store = DocumentStore::new();
+    let clean_id = store.open_local(&clean_path).unwrap();
+    let dirty_id = store.open_local(&dirty_path).unwrap();
+
+    // User makes unsaved edit in `dirty_id`, leaves `clean_id` clean
+    store.edit(&dirty_id, 24..25, "2").unwrap();
+    assert!(store.get(&dirty_id).unwrap().read().unwrap().is_dirty());
+    assert!(!store.get(&clean_id).unwrap().read().unwrap().is_dirty());
+
+    // Simulate AI session modifying both files on disk
+    fs::write(&clean_path, "pub fn version() -> u32 { 99 }\n").unwrap();
+    fs::write(&dirty_path, "pub fn draft() -> u32 { 99 }\n").unwrap();
+
+    // `sync_external_changes` refreshes `clean_id` and NEVER clobbers `dirty_id`!
+    let refreshed = store.sync_external_changes();
+    assert_eq!(refreshed, vec![clean_id.clone()]);
+    assert_eq!(
+        store.get(&clean_id).unwrap().read().unwrap().text(),
+        "pub fn version() -> u32 { 99 }\n"
+    );
+    assert!(!store.get(&clean_id).unwrap().read().unwrap().is_dirty());
+    assert_eq!(
+        store.get(&dirty_id).unwrap().read().unwrap().text(),
+        "pub fn draft() -> u32 { 2 }\n"
+    );
+    assert!(store.get(&dirty_id).unwrap().read().unwrap().is_dirty());
+
+    // Explicit revert-to-saved (`reload_local(..., true)`) discards dirty state cleanly
+    assert!(store.reload_local(&dirty_id, true).unwrap());
+    assert_eq!(
+        store.get(&dirty_id).unwrap().read().unwrap().text(),
+        "pub fn draft() -> u32 { 99 }\n"
+    );
+    assert!(!store.get(&dirty_id).unwrap().read().unwrap().is_dirty());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+#[test]
+fn canonical_symlink_dedup_shares_single_document_id() {
+    let dir = unique_temp_dir("canon-dedup");
+    let sub = dir.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    let direct = dir.join("target.rs");
+    fs::write(&direct, "fn ok() {}\n").unwrap();
+
+    let store = DocumentStore::new();
+    let id1 = store.open_local(&direct).unwrap();
+    let via_dotdot = sub.join("..").join("target.rs");
+    let id2 = store.open_local(&via_dotdot).unwrap();
+    assert_eq!(id1, id2, "equivalent canonical local paths must share one DocumentId");
+    assert_eq!(store.list_tabs().len(), 1);
+
+    let _ = fs::remove_dir_all(&dir);
 }

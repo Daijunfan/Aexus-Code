@@ -1,4 +1,5 @@
-//! Colored OS icon descriptors, 8 AI engine brand descriptors, and crisp UI glyph identifiers.
+//! Colored OS icon descriptors, 8 AI engine brand descriptors, LLM vendor classifiers,
+//! and crisp UI glyph identifiers.
 
 use serde::{Deserialize, Serialize};
 
@@ -13,6 +14,9 @@ pub enum OsIconKind {
     Kali,
     Ubuntu,
     Debian,
+    Rocky,
+    Arch,
+    Alpine,
     Linux,
 }
 
@@ -30,7 +34,7 @@ pub struct OsIconDescriptor {
     pub badge_border_light: ColorRgba,
     /// Optional 3-stop gradient (used by Kali blue disc).
     pub gradient_stops: Option<[ColorRgba; 3]>,
-    /// Named vector emblem identifier (e.g. `"apple"`, `"windows-grid"`, `"kali-dragon"`).
+    /// Named vector emblem identifier (e.g. `"os-apple"`, `"os-windows-4pane"`, `"os-kali-dragon"`).
     pub emblem_id: &'static str,
     /// Compact fallback glyph for headless/CLI rendering.
     pub glyph: &'static str,
@@ -104,11 +108,11 @@ pub const OS_ICON_KALI: OsIconDescriptor = OsIconDescriptor {
     badge_border_light: ColorRgba::from_rgba(29, 114, 243, 61),
     gradient_stops: Some([
         ColorRgba::from_rgb(0x38BDF8),
-        ColorRgba::from_rgb(0x1D72F3),
+        ColorRgba::from_rgb(0x2563EB),
         ColorRgba::from_rgb(0x1D4ED8),
     ]),
     emblem_id: "os-kali-dragon",
-    glyph: "🐉",
+    glyph: "◆",
 };
 
 pub const OS_ICON_UBUNTU: OsIconDescriptor = OsIconDescriptor {
@@ -141,6 +145,51 @@ pub const OS_ICON_DEBIAN: OsIconDescriptor = OsIconDescriptor {
     glyph: "◎",
 };
 
+pub const OS_ICON_ROCKY: OsIconDescriptor = OsIconDescriptor {
+    kind: OsIconKind::Rocky,
+    label: "Rocky Linux",
+    short_badge: "RCK",
+    brand_color_dark: ColorRgba::from_rgb(0x10B981),
+    brand_color_light: ColorRgba::from_rgb(0x059669),
+    badge_bg_dark: ColorRgba::from_rgba(16, 185, 129, 33),
+    badge_bg_light: ColorRgba::from_rgba(5, 150, 105, 26),
+    badge_border_dark: ColorRgba::from_rgba(16, 185, 129, 64),
+    badge_border_light: ColorRgba::from_rgba(5, 150, 105, 61),
+    gradient_stops: None,
+    emblem_id: "os-rocky-peak",
+    glyph: "▲",
+};
+
+pub const OS_ICON_ARCH: OsIconDescriptor = OsIconDescriptor {
+    kind: OsIconKind::Arch,
+    label: "Arch Linux",
+    short_badge: "ARCH",
+    brand_color_dark: ColorRgba::from_rgb(0x1793D1),
+    brand_color_light: ColorRgba::from_rgb(0x0284C7),
+    badge_bg_dark: ColorRgba::from_rgba(23, 147, 209, 33),
+    badge_bg_light: ColorRgba::from_rgba(2, 132, 199, 26),
+    badge_border_dark: ColorRgba::from_rgba(23, 147, 209, 64),
+    badge_border_light: ColorRgba::from_rgba(2, 132, 199, 61),
+    gradient_stops: None,
+    emblem_id: "os-arch-spire",
+    glyph: "𝔸",
+};
+
+pub const OS_ICON_ALPINE: OsIconDescriptor = OsIconDescriptor {
+    kind: OsIconKind::Alpine,
+    label: "Alpine Linux",
+    short_badge: "ALP",
+    brand_color_dark: ColorRgba::from_rgb(0x38BDF8),
+    brand_color_light: ColorRgba::from_rgb(0x0D597F),
+    badge_bg_dark: ColorRgba::from_rgba(13, 89, 127, 46),
+    badge_bg_light: ColorRgba::from_rgba(13, 89, 127, 26),
+    badge_border_dark: ColorRgba::from_rgba(56, 189, 248, 64),
+    badge_border_light: ColorRgba::from_rgba(13, 89, 127, 61),
+    gradient_stops: None,
+    emblem_id: "os-alpine-peaks",
+    glyph: "△",
+};
+
 pub const OS_ICON_LINUX: OsIconDescriptor = OsIconDescriptor {
     kind: OsIconKind::Linux,
     label: "Linux",
@@ -157,6 +206,19 @@ pub const OS_ICON_LINUX: OsIconDescriptor = OsIconDescriptor {
 };
 
 impl OsIconKind {
+    /// All supported OS icon kinds in canonical catalog order.
+    pub const ALL: [Self; 9] = [
+        Self::MacOs,
+        Self::Windows,
+        Self::Kali,
+        Self::Ubuntu,
+        Self::Debian,
+        Self::Rocky,
+        Self::Arch,
+        Self::Alpine,
+        Self::Linux,
+    ];
+
     /// Returns the static visual descriptor for this OS icon kind.
     #[inline]
     pub const fn descriptor(self) -> &'static OsIconDescriptor {
@@ -166,11 +228,14 @@ impl OsIconKind {
             Self::Kali => &OS_ICON_KALI,
             Self::Ubuntu => &OS_ICON_UBUNTU,
             Self::Debian => &OS_ICON_DEBIAN,
+            Self::Rocky => &OS_ICON_ROCKY,
+            Self::Arch => &OS_ICON_ARCH,
+            Self::Alpine => &OS_ICON_ALPINE,
             Self::Linux => &OS_ICON_LINUX,
         }
     }
 
-    /// Resolves an OS icon kind from OS name and optional distribution / banner hint.
+    /// Resolves an OS icon kind from OS name and optional distribution / banner / alias hint.
     pub fn resolve(os: &str, distro_or_hint: Option<&str>) -> Self {
         let os_lower = os.trim().to_ascii_lowercase();
         let hint_lower = distro_or_hint
@@ -195,11 +260,32 @@ impl OsIconKind {
         if os_lower.contains("kali") || hint_lower.contains("kali") {
             return Self::Kali;
         }
-        if os_lower.contains("ubuntu") || hint_lower.contains("ubuntu") {
-            return Self::Ubuntu;
+        if os_lower.contains("rocky")
+            || os_lower.contains("alma")
+            || os_lower.contains("rhel")
+            || os_lower.contains("centos")
+            || hint_lower.contains("rocky")
+            || hint_lower.contains("alma")
+            || hint_lower.contains("centos")
+            || hint_lower.contains("rhel")
+        {
+            return Self::Rocky;
+        }
+        if os_lower.contains("arch")
+            || os_lower.contains("manjaro")
+            || hint_lower.contains("arch")
+            || hint_lower.contains("manjaro")
+        {
+            return Self::Arch;
+        }
+        if os_lower.contains("alpine") || hint_lower.contains("alpine") {
+            return Self::Alpine;
         }
         if os_lower.contains("debian") || hint_lower.contains("debian") {
             return Self::Debian;
+        }
+        if os_lower.contains("ubuntu") || hint_lower.contains("ubuntu") {
+            return Self::Ubuntu;
         }
         Self::Linux
     }
@@ -256,29 +342,29 @@ pub const ENGINE_BRANDS: [EngineBrandDescriptor; 8] = [
         id: "claude",
         display_name: "Claude",
         short_badge: "CL",
-        brand_color_dark: ColorRgba::from_rgb(0xD97757),
-        brand_color_light: ColorRgba::from_rgb(0xB45309),
-        badge_bg_dark: ColorRgba::from_rgba(217, 119, 87, 36),
-        badge_bg_light: ColorRgba::from_rgba(180, 83, 9, 26),
+        brand_color_dark: ColorRgba::from_rgb(0xE07A5F),
+        brand_color_light: ColorRgba::from_rgb(0xC25133),
+        badge_bg_dark: ColorRgba::from_rgba(224, 122, 95, 36),
+        badge_bg_light: ColorRgba::from_rgba(194, 81, 51, 26),
     },
     EngineBrandDescriptor {
         brand: EngineBrand::Codex,
         id: "codex",
         display_name: "Codex",
         short_badge: "CX",
-        brand_color_dark: ColorRgba::from_rgb(0x10A37F),
-        brand_color_light: ColorRgba::from_rgb(0x047857),
-        badge_bg_dark: ColorRgba::from_rgba(16, 163, 127, 36),
-        badge_bg_light: ColorRgba::from_rgba(4, 120, 87, 26),
+        brand_color_dark: ColorRgba::from_rgb(0x000000),
+        brand_color_light: ColorRgba::from_rgb(0x000000),
+        badge_bg_dark: ColorRgba::from_rgba(0, 0, 0, 0),
+        badge_bg_light: ColorRgba::from_rgba(0, 0, 0, 0),
     },
     EngineBrandDescriptor {
         brand: EngineBrand::Kilo,
         id: "kilo",
         display_name: "Kilo",
         short_badge: "KL",
-        brand_color_dark: ColorRgba::from_rgb(0xF59E0B),
+        brand_color_dark: ColorRgba::from_rgb(0xFFDD00),
         brand_color_light: ColorRgba::from_rgb(0xB45309),
-        badge_bg_dark: ColorRgba::from_rgba(245, 158, 11, 36),
+        badge_bg_dark: ColorRgba::from_rgba(255, 221, 0, 36),
         badge_bg_light: ColorRgba::from_rgba(180, 83, 9, 26),
     },
     EngineBrandDescriptor {
@@ -296,9 +382,9 @@ pub const ENGINE_BRANDS: [EngineBrandDescriptor; 8] = [
         id: "dsh",
         display_name: "DSH",
         short_badge: "DS",
-        brand_color_dark: ColorRgba::from_rgb(0x4D6BFE),
+        brand_color_dark: ColorRgba::from_rgb(0x5B7BFF),
         brand_color_light: ColorRgba::from_rgb(0x1D4ED8),
-        badge_bg_dark: ColorRgba::from_rgba(77, 107, 254, 36),
+        badge_bg_dark: ColorRgba::from_rgba(91, 123, 255, 36),
         badge_bg_light: ColorRgba::from_rgba(29, 78, 216, 26),
     },
     EngineBrandDescriptor {
@@ -306,29 +392,29 @@ pub const ENGINE_BRANDS: [EngineBrandDescriptor; 8] = [
         id: "antigravity",
         display_name: "Antigravity",
         short_badge: "AG",
-        brand_color_dark: ColorRgba::from_rgb(0xA855F7),
-        brand_color_light: ColorRgba::from_rgb(0x6D28D9),
-        badge_bg_dark: ColorRgba::from_rgba(168, 85, 247, 36),
-        badge_bg_light: ColorRgba::from_rgba(109, 40, 217, 26),
+        brand_color_dark: ColorRgba::from_rgb(0x4285F4),
+        brand_color_light: ColorRgba::from_rgb(0x1A73E8),
+        badge_bg_dark: ColorRgba::from_rgba(66, 133, 244, 36),
+        badge_bg_light: ColorRgba::from_rgba(26, 115, 232, 26),
     },
     EngineBrandDescriptor {
         brand: EngineBrand::Cline,
         id: "cline",
         display_name: "Cline",
         short_badge: "CN",
-        brand_color_dark: ColorRgba::from_rgb(0x22D3EE),
-        brand_color_light: ColorRgba::from_rgb(0x0E7490),
-        badge_bg_dark: ColorRgba::from_rgba(34, 211, 238, 36),
-        badge_bg_light: ColorRgba::from_rgba(14, 116, 144, 26),
+        brand_color_dark: ColorRgba::from_rgb(0x38BDF8),
+        brand_color_light: ColorRgba::from_rgb(0x0284C7),
+        badge_bg_dark: ColorRgba::from_rgba(56, 189, 248, 36),
+        badge_bg_light: ColorRgba::from_rgba(2, 132, 199, 26),
     },
     EngineBrandDescriptor {
         brand: EngineBrand::Pi,
         id: "pi",
         display_name: "Pi",
         short_badge: "PI",
-        brand_color_dark: ColorRgba::from_rgb(0xEC4899),
+        brand_color_dark: ColorRgba::from_rgb(0xF09082),
         brand_color_light: ColorRgba::from_rgb(0xBE185D),
-        badge_bg_dark: ColorRgba::from_rgba(236, 72, 153, 36),
+        badge_bg_dark: ColorRgba::from_rgba(240, 144, 130, 36),
         badge_bg_light: ColorRgba::from_rgba(190, 24, 93, 26),
     },
 ];
@@ -346,17 +432,17 @@ impl EngineBrand {
         Self::Pi,
     ];
 
-    /// Looks up a brand by engine id (accepts `"claude"` or `"aexus-claude"`).
+    /// Looks up a brand by engine id (accepts `"claude"`, `"claude-code"`, `"agy"`, or `"aexus-claude"`).
     pub fn from_id(raw: &str) -> Option<Self> {
         let trimmed = raw.trim().to_ascii_lowercase();
         let stripped = trimmed.strip_prefix("aexus-").unwrap_or(&trimmed);
         match stripped {
-            "claude" => Some(Self::Claude),
+            "claude" | "claude-code" => Some(Self::Claude),
             "codex" => Some(Self::Codex),
-            "kilo" => Some(Self::Kilo),
+            "kilo" | "kilo-code" => Some(Self::Kilo),
             "opencode" => Some(Self::OpenCode),
-            "dsh" => Some(Self::Dsh),
-            "antigravity" => Some(Self::Antigravity),
+            "dsh" | "deepseek" => Some(Self::Dsh),
+            "antigravity" | "agy" => Some(Self::Antigravity),
             "cline" => Some(Self::Cline),
             "pi" => Some(Self::Pi),
             _ => None,
@@ -379,133 +465,113 @@ impl EngineBrand {
     }
 }
 
-/// Crisp UI glyph identifiers used across titlebar, sidebars, editor, terminal, and AI panel.
+/// LLM model vendor icon kinds matching `adeLlmIcon.ts`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum UiGlyph {
-    Folder,
-    FolderOpen,
-    File,
-    FileCode,
-    GitBranch,
-    GitWorktree,
-    Terminal,
-    TerminalGrid,
-    SplitHorizontal,
-    SplitVertical,
-    Cloud,
-    CloudConnected,
-    CloudOffline,
-    Sun,
-    Moon,
-    Search,
-    OmniJump,
-    SidebarLeft,
-    PanelBottom,
-    SidebarRight,
-    Sparkles,
-    Send,
-    Stop,
-    Plus,
-    Close,
-    Refresh,
-    Check,
-    Warning,
-    Error,
-    Diff,
-    ReviewBasket,
-    Pin,
-    Trash,
-    Copy,
-    Settings,
-    ChevronRight,
-    ChevronDown,
+#[serde(rename_all = "lowercase")]
+pub enum LlmVendorKind {
+    OpenAi,
+    Anthropic,
+    DeepSeek,
+    Gemini,
+    Qwen,
+    Kimi,
+    Glm,
+    Grok,
+    Meta,
+    Mistral,
+    MiniMax,
+    Generic,
 }
 
-impl UiGlyph {
-    /// Stable kebab-case identifier for SVG / icon-atlas lookup in `aexus-ui`.
-    pub const fn id(self) -> &'static str {
-        match self {
-            Self::Folder => "folder",
-            Self::FolderOpen => "folder-open",
-            Self::File => "file",
-            Self::FileCode => "file-code",
-            Self::GitBranch => "git-branch",
-            Self::GitWorktree => "git-worktree",
-            Self::Terminal => "terminal",
-            Self::TerminalGrid => "terminal-grid",
-            Self::SplitHorizontal => "split-horizontal",
-            Self::SplitVertical => "split-vertical",
-            Self::Cloud => "cloud",
-            Self::CloudConnected => "cloud-connected",
-            Self::CloudOffline => "cloud-offline",
-            Self::Sun => "sun",
-            Self::Moon => "moon",
-            Self::Search => "search",
-            Self::OmniJump => "omni-jump",
-            Self::SidebarLeft => "sidebar-left",
-            Self::PanelBottom => "panel-bottom",
-            Self::SidebarRight => "sidebar-right",
-            Self::Sparkles => "sparkles",
-            Self::Send => "send",
-            Self::Stop => "stop",
-            Self::Plus => "plus",
-            Self::Close => "close",
-            Self::Refresh => "refresh",
-            Self::Check => "check",
-            Self::Warning => "warning",
-            Self::Error => "error",
-            Self::Diff => "diff",
-            Self::ReviewBasket => "review-basket",
-            Self::Pin => "pin",
-            Self::Trash => "trash",
-            Self::Copy => "copy",
-            Self::Settings => "settings",
-            Self::ChevronRight => "chevron-right",
-            Self::ChevronDown => "chevron-down",
+impl LlmVendorKind {
+    /// Classifies any model identifier (`claude-sonnet-4-6`, `gpt-5.3-codex`, `deepseek-r1`,
+    /// `gemini-2.5-pro`, `hydrogen`, `qwen3`, `kimi-k2`, `glm-4.7`, `grok-3`, etc.) into its
+    /// underlying LLM vendor icon kind, matching `adeLlmIcon.ts` 1:1.
+    pub fn resolve(model: Option<&str>, fallback_engine: Option<EngineBrand>) -> Self {
+        if let Some(raw) = model {
+            let norm = raw.trim().to_ascii_lowercase();
+            if !norm.is_empty() && norm != "default" {
+                if norm.contains("deepseek")
+                    || norm.contains("ds-r1")
+                    || norm.contains("ds-v3")
+                    || norm.contains("ds-v4")
+                {
+                    return Self::DeepSeek;
+                }
+                if norm.contains("claude")
+                    || norm.contains("sonnet")
+                    || norm.contains("opus")
+                    || norm.contains("haiku")
+                    || norm.contains("anthropic")
+                {
+                    return Self::Anthropic;
+                }
+                if norm.contains("gpt")
+                    || norm.contains("chatgpt")
+                    || norm.contains("codex")
+                    || norm.contains("openai")
+                    || norm.starts_with("o1")
+                    || norm.starts_with("o3")
+                    || norm.starts_with("o4")
+                {
+                    return Self::OpenAi;
+                }
+                if norm.contains("gemini")
+                    || norm.contains("gemma")
+                    || norm.contains("hydrogen")
+                    || norm.contains("carbon")
+                    || norm.contains("argon")
+                    || norm.contains("neon")
+                {
+                    return Self::Gemini;
+                }
+                if norm.contains("qwen") || norm.contains("qwq") || norm.contains("tongyi") {
+                    return Self::Qwen;
+                }
+                if norm.contains("kimi") || norm.contains("moonshot") {
+                    return Self::Kimi;
+                }
+                if norm.contains("glm") || norm.contains("zhipu") {
+                    return Self::Glm;
+                }
+                if norm.contains("grok") || norm.contains("xai") {
+                    return Self::Grok;
+                }
+                if norm.contains("llama") || norm.contains("meta/") {
+                    return Self::Meta;
+                }
+                if norm.contains("mistral") || norm.contains("codestral") || norm.contains("devstral")
+                {
+                    return Self::Mistral;
+                }
+                if norm.contains("minimax") || norm.contains("abab") {
+                    return Self::MiniMax;
+                }
+            }
+        }
+        match fallback_engine {
+            Some(EngineBrand::Claude) => Self::Anthropic,
+            Some(EngineBrand::Codex) => Self::OpenAi,
+            Some(EngineBrand::Dsh) => Self::DeepSeek,
+            Some(EngineBrand::Antigravity) => Self::Gemini,
+            _ => Self::Generic,
         }
     }
 
-    /// Crisp monochrome fallback glyph for text-only or early GPUI rendering.
-    pub const fn fallback_symbol(self) -> &'static str {
+    pub const fn label(self) -> &'static str {
         match self {
-            Self::Folder => "▸",
-            Self::FolderOpen => "▾",
-            Self::File => "▫",
-            Self::FileCode => "◇",
-            Self::GitBranch => "⎇",
-            Self::GitWorktree => "⌥",
-            Self::Terminal => ">_",
-            Self::TerminalGrid => "⊞",
-            Self::SplitHorizontal => "◫",
-            Self::SplitVertical => "⊟",
-            Self::Cloud => "☁",
-            Self::CloudConnected => "☁●",
-            Self::CloudOffline => "☁○",
-            Self::Sun => "☀",
-            Self::Moon => "☾",
-            Self::Search => "⌕",
-            Self::OmniJump => "⌘",
-            Self::SidebarLeft => "◧",
-            Self::PanelBottom => "⬓",
-            Self::SidebarRight => "◨",
-            Self::Sparkles => "✦",
-            Self::Send => "↵",
-            Self::Stop => "■",
-            Self::Plus => "+",
-            Self::Close => "×",
-            Self::Refresh => "↻",
-            Self::Check => "✓",
-            Self::Warning => "▲",
-            Self::Error => "✕",
-            Self::Diff => "±",
-            Self::ReviewBasket => "▤",
-            Self::Pin => "⌖",
-            Self::Trash => "⌫",
-            Self::Copy => "❐",
-            Self::Settings => "⚙",
-            Self::ChevronRight => "›",
-            Self::ChevronDown => "⌄",
+            Self::OpenAi => "OpenAI GPT",
+            Self::Anthropic => "Anthropic Claude",
+            Self::DeepSeek => "DeepSeek",
+            Self::Gemini => "Google Gemini",
+            Self::Qwen => "Alibaba Qwen",
+            Self::Kimi => "Moonshot Kimi",
+            Self::Glm => "Zhipu GLM",
+            Self::Grok => "xAI Grok",
+            Self::Meta => "Meta Llama",
+            Self::Mistral => "Mistral AI",
+            Self::MiniMax => "MiniMax",
+            Self::Generic => "Other Models",
         }
     }
 }

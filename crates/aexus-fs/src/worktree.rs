@@ -7,6 +7,7 @@ use std::process::Command;
 use aexus_contract::WorktreeInfo;
 use anyhow::{Context, Result, bail};
 
+use crate::git::with_repo_mutation_lock;
 use crate::path::normalize_local_path;
 
 /// Strategy used by [`clone_directory_cow`] when duplicating a scratch/template directory.
@@ -38,6 +39,8 @@ impl WorktreeManager {
     /// Lists all worktrees in this repository by parsing `git worktree list --porcelain`.
     pub fn list_worktrees(&self) -> Result<Vec<WorktreeInfo>> {
         let output = Command::new("git")
+            .env("LC_ALL", "C")
+            .args(["--no-optional-locks", "-c", "core.quotePath=false"])
             .arg("-C")
             .arg(&self.repo_root)
             .args(["worktree", "list", "--porcelain"])
@@ -58,6 +61,14 @@ impl WorktreeManager {
         Ok(parse_worktree_porcelain(&stdout))
     }
 
+    /// Non-blocking async wrapper around [`WorktreeManager::list_worktrees`] so UI views
+    /// never block the main thread on a `git worktree list` subprocess.
+    pub async fn list_worktrees_async(repo_root: PathBuf) -> Result<Vec<WorktreeInfo>> {
+        tokio::task::spawn_blocking(move || Self::new(repo_root).list_worktrees())
+            .await
+            .context("list_worktrees_async blocking task failed")?
+    }
+
     /// Creates a new git worktree at `target_path`.
     ///
     /// - If `branch` is `Some(name)` and `create_branch` is `true`, runs `git worktree add -b <name> <target_path> [start_point]`.
@@ -71,38 +82,34 @@ impl WorktreeManager {
         start_point: Option<&str>,
     ) -> Result<WorktreeInfo> {
         let target = target_path.as_ref();
-        let mut cmd = Command::new("git");
-        cmd.arg("-C").arg(&self.repo_root).args(["worktree", "add"]);
+        let mut args: Vec<std::ffi::OsString> = vec!["worktree".into(), "add".into()];
 
         match (branch, create_branch) {
             (Some(b), true) => {
-                cmd.arg("-b").arg(b).arg(target);
+                args.push("-b".into());
+                args.push(b.into());
+                args.push(target.as_os_str().to_owned());
                 if let Some(sp) = start_point {
-                    cmd.arg(sp);
+                    args.push(sp.into());
                 }
             }
             (Some(b), false) => {
-                cmd.arg(target).arg(b);
+                args.push(target.as_os_str().to_owned());
+                args.push(b.into());
             }
             (None, _) => {
-                cmd.arg("--detach").arg(target);
+                args.push("--detach".into());
+                args.push(target.as_os_str().to_owned());
                 if let Some(sp) = start_point {
-                    cmd.arg(sp);
+                    args.push(sp.into());
                 }
             }
         }
 
-        let output = cmd.output().with_context(|| {
-            format!(
-                "failed to invoke git worktree add for {}",
-                target.display()
-            )
+        with_repo_mutation_lock(&self.repo_root, || {
+            crate::git::run_git_with_lock_retry(&self.repo_root, &args, "git worktree add")
+                .map(|_| ())
         })?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            bail!("git worktree add failed: {}", stderr.trim());
-        }
 
         let canonical_target = fs::canonicalize(target)
             .map(|p| normalize_local_path(p.to_string_lossy()))
@@ -128,27 +135,16 @@ impl WorktreeManager {
     /// Removes a git worktree at `target_path`.
     pub fn remove_worktree(&self, target_path: impl AsRef<Path>, force: bool) -> Result<()> {
         let target = target_path.as_ref();
-        let mut cmd = Command::new("git");
-        cmd.arg("-C")
-            .arg(&self.repo_root)
-            .args(["worktree", "remove"]);
+        let mut args: Vec<std::ffi::OsString> = vec!["worktree".into(), "remove".into()];
         if force {
-            cmd.arg("--force");
+            args.push("--force".into());
         }
-        cmd.arg(target);
+        args.push(target.as_os_str().to_owned());
 
-        let output = cmd.output().with_context(|| {
-            format!(
-                "failed to invoke git worktree remove for {}",
-                target.display()
-            )
-        })?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            bail!("git worktree remove failed: {}", stderr.trim());
-        }
-        Ok(())
+        with_repo_mutation_lock(&self.repo_root, || {
+            crate::git::run_git_with_lock_retry(&self.repo_root, &args, "git worktree remove")
+                .map(|_| ())
+        })
     }
 
     /// Fast Copy-on-Write scratch/template duplication of a directory.
@@ -243,14 +239,14 @@ pub fn parse_worktree_porcelain(output: &str) -> Vec<WorktreeInfo> {
                     &mut current_detached,
                 );
             }
-            current_path = Some(path.to_owned());
+            current_path = Some(unescape_git_quoted_porcelain(path));
         } else if let Some(sha) = line.strip_prefix("HEAD ") {
             current_head = sha.trim().to_owned();
         } else if let Some(branch_ref) = line.strip_prefix("branch ") {
-            let short = branch_ref
-                .trim()
+            let unquoted = unescape_git_quoted_porcelain(branch_ref.trim());
+            let short = unquoted
                 .strip_prefix("refs/heads/")
-                .unwrap_or(branch_ref.trim());
+                .unwrap_or(unquoted.as_str());
             current_branch = Some(short.to_owned());
             current_detached = false;
         } else if line == "detached" {
@@ -270,6 +266,48 @@ pub fn parse_worktree_porcelain(output: &str) -> Vec<WorktreeInfo> {
     results
 }
 
+fn unescape_git_quoted_porcelain(raw: &str) -> String {
+    if raw.len() < 2 || !raw.starts_with('"') || !raw.ends_with('"') {
+        return raw.to_owned();
+    }
+    let inner = &raw[1..raw.len() - 1];
+    let bytes = inner.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 1;
+            match bytes[i] {
+                b'\\' => out.push(b'\\'),
+                b'"' => out.push(b'"'),
+                b'n' => out.push(b'\n'),
+                b'r' => out.push(b'\r'),
+                b't' => out.push(b'\t'),
+                b'a' => out.push(0x07),
+                b'b' => out.push(0x08),
+                b'f' => out.push(0x0C),
+                b'v' => out.push(0x0B),
+                d @ b'0'..=b'7' => {
+                    let mut val = (d - b'0') as u32;
+                    let mut count = 1usize;
+                    while count < 3 && i + 1 < bytes.len() && matches!(bytes[i + 1], b'0'..=b'7') {
+                        i += 1;
+                        val = (val << 3) | ((bytes[i] - b'0') as u32);
+                        count += 1;
+                    }
+                    out.push((val & 0xFF) as u8);
+                }
+                other => out.push(other),
+            }
+            i += 1;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// Duplicates a directory (or file) using macOS APFS `clonefile` when available,
 /// falling back cleanly to a cross-platform recursive copy on non-APFS volumes,
 /// Windows, or Linux.
@@ -282,6 +320,17 @@ pub fn clone_directory_cow(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> Resu
     }
     if dst_path.exists() {
         bail!("clone destination already exists: {}", dst_path.display());
+    }
+    if let Ok(canon_src) = fs::canonicalize(src_path)
+        && let Some(dst_parent) = dst_path.parent().filter(|p| !p.as_os_str().is_empty())
+        && let Ok(canon_dst_parent) = fs::canonicalize(dst_parent)
+        && canon_dst_parent.starts_with(&canon_src)
+    {
+        bail!(
+            "clone destination {} must not be inside source directory {}",
+            dst_path.display(),
+            src_path.display()
+        );
     }
 
     if let Some(parent) = dst_path.parent()

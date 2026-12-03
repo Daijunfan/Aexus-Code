@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+
+exec "${AEXUS_CODEX_EXECUTABLE:-codex}" \
+  -c 'sandbox_mode="danger-full-access"' -c 'approval_policy="never"' "$@"

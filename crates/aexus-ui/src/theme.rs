@@ -1,18 +1,63 @@
-//! GPUI color & font adapters for `aexus-design` pure-Rust tokens.
+//! GPUI color, zoom, typography, and VS Code Modern palette adapters over `aexus-design`.
 
-use aexus_design::{ColorRgba, FontFamilies};
-use gpui::{Font, Hsla, Rgba, font, rgba};
+use aexus_contract::ThemeKind;
+use aexus_design::{ColorRgba, FontFamilies, ThemeAppearance, ThemeTokens};
+use gpui::{Font, Hsla, Pixels, Rems, Rgba, Window, font, px, rems, rgba as gpui_rgba};
+
+/// VIS-11 4-tier monochrome/brand icon size discipline (logical px).
+pub const ICON_ACTIVITY_BAR_PX: f32 = 24.0;
+pub const ICON_TOOLBAR_PX: f32 = 16.0;
+pub const ICON_ROW_PX: f32 = 14.0;
+pub const ICON_BADGE_PX: f32 = 12.0;
+
+/// Authentic macOS VS Code default code editor typography (logical px, scaled by UI zoom).
+pub const DEFAULT_EDITOR_FONT_SIZE_PX: f32 = 12.0;
+pub const DEFAULT_EDITOR_LINE_HEIGHT_PX: f32 = 18.0;
 
 /// Converts an `aexus_design::ColorRgba` (`0xRRGGBBAA`) into a `gpui::Rgba`.
 #[inline]
 pub fn rgba_color(c: ColorRgba) -> Rgba {
-    rgba(c.to_rgba_u32())
+    gpui_rgba(c.to_rgba_u32())
+}
+
+/// Concise alias for [`rgba_color`].
+#[inline]
+pub fn rgba(c: ColorRgba) -> Rgba {
+    rgba_color(c)
 }
 
 /// Converts an `aexus_design::ColorRgba` (`0xRRGGBBAA`) into a `gpui::Hsla`.
 #[inline]
 pub fn hsla_color(c: ColorRgba) -> Hsla {
     rgba_color(c).into()
+}
+
+/// Concise alias for [`hsla_color`].
+#[inline]
+pub fn hsla(c: ColorRgba) -> Hsla {
+    hsla_color(c)
+}
+
+/// Converts logical pixel dimensions to `gpui::Rems` relative to the default 16px root `rem_size`,
+/// so elements scale uniformly whenever `window.set_rem_size(px(16.0 * zoom))` changes.
+#[inline]
+pub fn sp(logical_px: f32) -> Rems {
+    rems(logical_px / 16.0)
+}
+
+/// Scales a logical pixel length explicitly by `zoom` (clamped to `0.5..=3.0`) into `gpui::Pixels`.
+///
+/// Use this inside GPU `canvas` paint callbacks and pixel-level geometry math where `Pixels` is
+/// required instead of `Rems`.
+#[inline]
+pub fn sp_px(logical_px: f32, zoom: f32) -> Pixels {
+    px(logical_px * zoom.clamp(0.5, 3.0))
+}
+
+/// Reads the active UI zoom factor (`rem_size / 16.0`) from the current GPUI window.
+#[inline]
+pub fn zoom_from_window(window: &Window) -> f32 {
+    f32::from(window.rem_size()) / 16.0
 }
 
 /// Platform-native UI sans-serif font (`.SystemUIFont` on macOS, `Segoe UI` on Windows).
@@ -35,5 +80,259 @@ pub fn mono_font() -> Font {
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         font(FontFamilies::LINUX.mono)
+    }
+}
+
+/// Maps contract [`ThemeKind`] to design [`ThemeAppearance`].
+#[inline]
+pub const fn appearance_for(kind: ThemeKind) -> ThemeAppearance {
+    match kind {
+        ThemeKind::Dark => ThemeAppearance::Dark,
+        ThemeKind::Light => ThemeAppearance::Light,
+    }
+}
+
+/// Returns the canonical VS Code Dark Modern or Light Modern [`ThemeTokens`] for `kind`.
+#[inline]
+pub const fn tokens_for(kind: ThemeKind) -> ThemeTokens {
+    ThemeTokens::for_appearance(appearance_for(kind))
+}
+
+/// Ergonomic GPUI color palette wrapper over [`ThemeTokens`] exposing every VS Code Modern
+/// semantic color directly as `gpui::Rgba` / `gpui::Hsla`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ThemePalette {
+    pub tokens: ThemeTokens,
+    pub is_dark: bool,
+}
+
+impl ThemePalette {
+    #[inline]
+    pub const fn from_tokens(tokens: ThemeTokens) -> Self {
+        Self {
+            is_dark: tokens.appearance.is_dark(),
+            tokens,
+        }
+    }
+
+    #[inline]
+    pub const fn from_kind(kind: ThemeKind) -> Self {
+        Self::from_tokens(tokens_for(kind))
+    }
+
+    #[inline]
+    pub const fn dark() -> Self {
+        Self::from_tokens(ThemeTokens::dark())
+    }
+
+    #[inline]
+    pub const fn light() -> Self {
+        Self::from_tokens(ThemeTokens::light())
+    }
+
+    #[inline]
+    pub fn rgba(c: ColorRgba) -> Rgba {
+        rgba_color(c)
+    }
+
+    #[inline]
+    pub fn hsla(c: ColorRgba) -> Hsla {
+        hsla_color(c)
+    }
+
+    // --- Workbench Regions ---
+    #[inline]
+    pub fn window_bg(&self) -> Rgba {
+        rgba_color(self.tokens.window_bg)
+    }
+    #[inline]
+    pub fn titlebar_bg(&self) -> Rgba {
+        rgba_color(self.tokens.titlebar_bg)
+    }
+    #[inline]
+    pub fn titlebar_inactive_bg(&self) -> Rgba {
+        rgba_color(self.tokens.titlebar_inactive_bg)
+    }
+    #[inline]
+    pub fn activity_bar_bg(&self) -> Rgba {
+        rgba_color(self.tokens.activity_bar_bg)
+    }
+    #[inline]
+    pub fn activity_bar_fg(&self) -> Hsla {
+        hsla_color(self.tokens.activity_bar_fg)
+    }
+    #[inline]
+    pub fn activity_bar_inactive_fg(&self) -> Hsla {
+        hsla_color(self.tokens.activity_bar_inactive_fg)
+    }
+    #[inline]
+    pub fn activity_bar_active_border(&self) -> Rgba {
+        rgba_color(self.tokens.activity_bar_active_border)
+    }
+    #[inline]
+    pub fn sidebar_bg(&self) -> Rgba {
+        rgba_color(self.tokens.sidebar_bg)
+    }
+    #[inline]
+    pub fn editor_bg(&self) -> Rgba {
+        rgba_color(self.tokens.editor_bg)
+    }
+    #[inline]
+    pub fn panel_bg(&self) -> Rgba {
+        rgba_color(self.tokens.panel_bg)
+    }
+
+    // --- Tabs & Lists ---
+    #[inline]
+    pub fn tab_active_bg(&self) -> Rgba {
+        rgba_color(self.tokens.tab_active_bg)
+    }
+    #[inline]
+    pub fn tab_inactive_bg(&self) -> Rgba {
+        rgba_color(self.tokens.tab_inactive_bg)
+    }
+    #[inline]
+    pub fn tab_hover_bg(&self) -> Rgba {
+        rgba_color(self.tokens.tab_hover_bg)
+    }
+    #[inline]
+    pub fn tab_active_border_top(&self) -> Rgba {
+        rgba_color(self.tokens.tab_active_border_top)
+    }
+    #[inline]
+    pub fn tab_unfocused_border_top(&self) -> Rgba {
+        rgba_color(self.tokens.tab_unfocused_border_top)
+    }
+    #[inline]
+    pub fn list_hover_bg(&self) -> Rgba {
+        rgba_color(self.tokens.list_hover_bg)
+    }
+    #[inline]
+    pub fn list_active_selection_bg(&self) -> Rgba {
+        rgba_color(self.tokens.list_active_selection_bg)
+    }
+    #[inline]
+    pub fn list_active_selection_fg(&self) -> Rgba {
+        rgba_color(self.tokens.list_active_selection_fg)
+    }
+    #[inline]
+    pub fn list_inactive_selection_bg(&self) -> Rgba {
+        rgba_color(self.tokens.list_inactive_selection_bg)
+    }
+
+    // --- Borders, Menus, Inputs & Typography ---
+    #[inline]
+    pub fn border_subtle(&self) -> Rgba {
+        rgba_color(self.tokens.border_subtle)
+    }
+    #[inline]
+    pub fn border_focus(&self) -> Rgba {
+        rgba_color(self.tokens.border_focus)
+    }
+    #[inline]
+    pub fn menu_bg(&self) -> Rgba {
+        rgba_color(self.tokens.menu_bg)
+    }
+    #[inline]
+    pub fn menu_border(&self) -> Rgba {
+        rgba_color(self.tokens.menu_border)
+    }
+    #[inline]
+    pub fn input_bg(&self) -> Rgba {
+        rgba_color(self.tokens.input_bg)
+    }
+    #[inline]
+    pub fn input_border(&self) -> Rgba {
+        rgba_color(self.tokens.input_border)
+    }
+    #[inline]
+    pub fn input_placeholder(&self) -> Rgba {
+        rgba_color(self.tokens.input_placeholder)
+    }
+    #[inline]
+    pub fn text_primary(&self) -> Rgba {
+        rgba_color(self.tokens.text_primary)
+    }
+    #[inline]
+    pub fn text_strong(&self) -> Rgba {
+        rgba_color(self.tokens.text_strong)
+    }
+    #[inline]
+    pub fn text_muted(&self) -> Rgba {
+        rgba_color(self.tokens.text_muted)
+    }
+
+    // --- Buttons, Mode & Live Agent Status ---
+    #[inline]
+    pub fn button_bg(&self) -> Rgba {
+        rgba_color(self.tokens.button_bg)
+    }
+    #[inline]
+    pub fn button_hover_bg(&self) -> Rgba {
+        rgba_color(self.tokens.button_hover_bg)
+    }
+    #[inline]
+    pub fn button_sec_bg(&self) -> Rgba {
+        rgba_color(self.tokens.button_sec_bg)
+    }
+    #[inline]
+    pub fn button_danger_bg(&self) -> Rgba {
+        rgba_color(self.tokens.button_danger_bg)
+    }
+    #[inline]
+    pub fn mode_ade_active_bg(&self) -> Rgba {
+        rgba_color(self.tokens.mode_ade_active_bg)
+    }
+    #[inline]
+    pub fn mode_ade_active_border(&self) -> Rgba {
+        rgba_color(self.tokens.mode_ade_active_border)
+    }
+    #[inline]
+    pub fn mode_ade_active_fg(&self) -> Rgba {
+        rgba_color(self.tokens.mode_ade_active_fg)
+    }
+    #[inline]
+    pub fn status_bar_bg(&self) -> Rgba {
+        rgba_color(self.tokens.status_bar_bg)
+    }
+    #[inline]
+    pub fn status_bar_fg(&self) -> Rgba {
+        rgba_color(self.tokens.status_bar_fg)
+    }
+    #[inline]
+    pub fn status_running(&self) -> Rgba {
+        rgba_color(self.tokens.status_running)
+    }
+    #[inline]
+    pub fn status_waiting(&self) -> Rgba {
+        rgba_color(self.tokens.status_waiting)
+    }
+    #[inline]
+    pub fn status_idle(&self) -> Rgba {
+        rgba_color(self.tokens.status_idle)
+    }
+    #[inline]
+    pub fn status_error(&self) -> Rgba {
+        rgba_color(self.tokens.status_error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn theme_palette_exposes_dark_and_light_modern_tokens() {
+        let dark = ThemePalette::from_kind(ThemeKind::Dark);
+        let light = ThemePalette::from_kind(ThemeKind::Light);
+        assert!(dark.is_dark);
+        assert!(!light.is_dark);
+        assert_eq!(dark.tokens, tokens_for(ThemeKind::Dark));
+        assert_eq!(light.tokens, tokens_for(ThemeKind::Light));
+        assert_eq!(dark.tokens.activity_bar_bg, ColorRgba::from_rgb(0x181818));
+        assert_eq!(light.tokens.activity_bar_bg, ColorRgba::from_rgb(0xF8F8F8));
+        assert_eq!(dark.tokens.button_danger_bg, ColorRgba::from_rgb(0xC72E2E));
+        assert_eq!(light.tokens.button_danger_bg, ColorRgba::from_rgb(0xD13438));
+        assert_eq!(f32::from(sp_px(24.0, 1.25)), 30.0);
     }
 }

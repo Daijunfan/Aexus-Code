@@ -213,8 +213,8 @@ fn catalog_deduplicates_by_alias_with_user_priority_and_routes_uris() {
     let ssh_mac = sample_host("mac-mini", "10.0.0.2", OsKind::MacOs, HostSource::SshConfig);
 
     let catalog = HostCatalog::from_hosts(
-        vec![user_ubuntu.clone(), legacy_kali.clone()],
-        vec![ssh_ubuntu, ssh_mac.clone()],
+        vec![user_ubuntu.clone(), legacy_kali],
+        vec![ssh_ubuntu, ssh_mac],
     );
 
     let list = catalog.list();
@@ -310,6 +310,20 @@ fn control_master_splits_interactive_vs_batch_sockets_on_unix() {
     assert!(sftp_args.contains(&"2202".to_owned()));
     assert!(sftp_args.contains(&"-b".to_owned()));
     assert!(sftp_args.contains(&format!("ControlPath={}", b_sock.display())));
+
+    // Per-host StrictHostKeyChecking policy overrides must propagate to exec/interactive/sftp:
+    builder.set_host_key_policy(host.id.clone(), crate::SshHostKeyPolicy::Strict);
+    let strict_args = builder.build_ssh_exec_args(&host, "true");
+    assert!(strict_args.contains(&"StrictHostKeyChecking=yes".to_owned()));
+    assert!(!strict_args.contains(&"StrictHostKeyChecking=accept-new".to_owned()));
+
+    builder.set_host_key_policy(host.id.clone(), crate::SshHostKeyPolicy::Off);
+    let off_args = builder.build_ssh_interactive_args(&host, None);
+    assert!(off_args.contains(&"StrictHostKeyChecking=no".to_owned()));
+
+    builder.set_host_key_policy(host.id.clone(), crate::SshHostKeyPolicy::Inherit);
+    let inherit_args = builder.build_sftp_args(&host);
+    assert!(!inherit_args.iter().any(|a| a.starts_with("StrictHostKeyChecking=")));
 }
 
 #[test]
@@ -406,16 +420,25 @@ fn swr_cache_path_and_generation_invalidation() {
 
     remote_cache
         .dirs
-        .insert_at(&host_a, "/srv/app", dir_entries.clone(), now);
-    remote_cache
-        .files
-        .insert_at(&host_a, "/srv/app/main.rs", b"fn main() {}".to_vec(), now);
-    remote_cache
-        .files
-        .insert_at(&host_a, "/srv/app/other.rs", b"other".to_vec(), now);
-    remote_cache
-        .files
-        .insert_at(&host_b, "/srv/app/main.rs", b"host-b".to_vec(), now);
+        .insert_at(&host_a, "/srv/app", std::sync::Arc::from(dir_entries), now);
+    remote_cache.files.insert_at(
+        &host_a,
+        "/srv/app/main.rs",
+        std::sync::Arc::from(b"fn main() {}".as_slice()),
+        now,
+    );
+    remote_cache.files.insert_at(
+        &host_a,
+        "/srv/app/other.rs",
+        std::sync::Arc::from(b"other".as_slice()),
+        now,
+    );
+    remote_cache.files.insert_at(
+        &host_b,
+        "/srv/app/main.rs",
+        std::sync::Arc::from(b"host-b".as_slice()),
+        now,
+    );
 
     // Path invalidation clears target file + parent dir, leaves sibling & other host intact
     remote_cache.invalidate_path(&host_a, "/srv/app/main.rs");
@@ -429,11 +452,11 @@ fn swr_cache_path_and_generation_invalidation() {
     );
     assert_eq!(
         remote_cache.files.get_at(&host_a, "/srv/app/other.rs", now),
-        CacheLookup::Fresh(b"other".to_vec())
+        CacheLookup::Fresh(std::sync::Arc::from(b"other".as_slice()))
     );
     assert_eq!(
         remote_cache.files.get_at(&host_b, "/srv/app/main.rs", now),
-        CacheLookup::Fresh(b"host-b".to_vec())
+        CacheLookup::Fresh(std::sync::Arc::from(b"host-b".as_slice()))
     );
 
     // Generation bump clears all remaining entries on host_a without touching host_b
@@ -447,7 +470,7 @@ fn swr_cache_path_and_generation_invalidation() {
     );
     assert_eq!(
         remote_cache.files.get_at(&host_b, "/srv/app/main.rs", now),
-        CacheLookup::Fresh(b"host-b".to_vec())
+        CacheLookup::Fresh(std::sync::Arc::from(b"host-b".as_slice()))
     );
 }
 
@@ -488,11 +511,11 @@ fn remote_paths_handle_posix_and_windows_openssh_cleanly() {
 fn parses_sftp_ls_output_and_probe_output() {
     let ls_out = r#"
 sftp> -ls -la "/home/ubuntu/app"
-drwxr-xr-x    4 ubuntu   ubuntu       4096 Nov 29 10:00 .
-drwxr-xr-x   10 ubuntu   ubuntu       4096 Nov 29 09:00 ..
-drwxr-xr-x    2 ubuntu   ubuntu       4096 Nov 29 10:00 src
--rw-r--r--    1 ubuntu   ubuntu       1024 Nov 29 10:01 my notes.md
-lrwxrwxrwx    1 ubuntu   ubuntu         12 Nov 29 10:02 current -> /opt/release
+drwxr-xr-x    4 ubuntu   ubuntu       4096 Nov 29 10:00 /home/ubuntu/app/.
+drwxr-xr-x   10 ubuntu   ubuntu       4096 Nov 29 09:00 /home/ubuntu/app/..
+drwxr-xr-x    2 ubuntu   ubuntu       4096 Nov 29 10:00 /home/ubuntu/app/src
+-rw-r--r--    1 ubuntu   ubuntu       1024 Nov 29 10:01 /home/ubuntu/app/my notes.md
+lrwxrwxrwx    1 ubuntu   ubuntu         12 Nov 29 10:02 /home/ubuntu/app/current -> /opt/release
 sftp> version
 SFTP protocol version 3
 "#;
@@ -632,4 +655,73 @@ done
 
     service.shutdown().await;
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn control_master_builds_interactive_ssh_tt_pty_args_for_shells_and_programs() {
+    let cfg = ControlMasterConfig {
+        ctl_dir: PathBuf::from("/tmp/aexus-pty-ctl"),
+        use_unix_control_master: true,
+        ..Default::default()
+    };
+    let builder = ControlMasterBuilder::new(cfg);
+
+    let mut host = sample_host("gpu", "10.0.0.8", OsKind::Ubuntu, HostSource::User);
+    host.port = 2222;
+    host.proxy_jump = Some("bastion".to_owned());
+    builder.set_host_key_policy(host.id.clone(), crate::SshHostKeyPolicy::Strict);
+
+    let i_sock = builder
+        .socket_path(&host, TransportChannel::Interactive)
+        .unwrap();
+
+    // 1. Tilde home & subpath expansion in interactive PTY args
+    assert_eq!(normalize_sftp_path("~", OsKind::Linux), ".");
+    assert_eq!(normalize_sftp_path("~/", OsKind::Ubuntu), ".");
+    assert_eq!(
+        normalize_sftp_path("~/workspace//repo/", OsKind::Kali),
+        "workspace/repo"
+    );
+
+    let pty_shell = builder.build_ssh_pty_args(&host, Some("~/code/aexus"), None);
+    assert_eq!(pty_shell[0], "-tt");
+    assert!(pty_shell.contains(&"ControlMaster=auto".to_owned()));
+    assert!(pty_shell.contains(&"ControlPersist=120".to_owned()));
+    assert!(pty_shell.contains(&format!("ControlPath={}", i_sock.display())));
+    assert!(pty_shell.contains(&"ServerAliveInterval=15".to_owned()));
+    assert!(pty_shell.contains(&"ServerAliveCountMax=3".to_owned()));
+    assert!(pty_shell.contains(&"StrictHostKeyChecking=yes".to_owned()));
+    assert!(pty_shell.contains(&"ProxyJump=bastion".to_owned()));
+    assert!(pty_shell.contains(&"-i".to_owned()));
+    assert!(pty_shell.contains(&"-p".to_owned()));
+    assert!(pty_shell.contains(&"2222".to_owned()));
+    assert!(!pty_shell.contains(&"BatchMode=yes".to_owned()));
+    assert!(
+        pty_shell
+            .last()
+            .is_some_and(|c| c.starts_with("cd \"$HOME\"/'code/aexus' && exec"))
+    );
+
+    // 2. Interactive remote program launch (e.g., native agent CLI) with env + unset
+    let prog_args = builder.build_ssh_pty_program_args(
+        &host,
+        Some("/srv/my repo"),
+        "claude",
+        &["--resume".to_owned(), "abc-123".to_owned()],
+        &[("TERM_PROGRAM".to_owned(), "vscode".to_owned())],
+        &["CLAUDECODE"],
+    );
+    assert_eq!(prog_args[0], "-tt");
+    let remote_cmd = prog_args.last().unwrap();
+    assert!(remote_cmd.contains("cd '/srv/my repo' &&"));
+    assert!(remote_cmd.contains("CLAUDECODE="));
+    assert!(remote_cmd.contains("TERM_PROGRAM='vscode'"));
+    assert!(remote_cmd.contains("exec 'claude' '--resume' 'abc-123'"));
+
+    // 3. HostId-only fallback omits `-p` so ~/.ssh/config controls port
+    let bare_id = HostId::new("ssh-alias-only");
+    let bare_args = builder.build_ssh_pty_args_for_host(&bare_id, None, None, None);
+    assert_eq!(bare_args[0], "-tt");
+    assert!(!bare_args.contains(&"-p".to_owned()));
+    assert_eq!(bare_args.last().unwrap(), "ssh-alias-only");
 }

@@ -55,6 +55,11 @@ impl ReadPool {
         for _ in 0..count {
             let conn = Connection::open_with_flags(path, flags)?;
             configure_reader_connection(&conn)?;
+            // Enforce strict bounded page cache (2 MiB) + 64 MiB zero-copy mmap per reader.
+            let _ = conn.execute_batch(
+                "PRAGMA cache_size = -2048;
+                 PRAGMA mmap_size = 67108864;",
+            );
             conns.push(conn);
         }
 
@@ -67,6 +72,14 @@ impl ReadPool {
 
     pub fn size(&self) -> usize {
         self.size
+    }
+
+    pub fn try_get(&self) -> Option<PooledReadConn<'_>> {
+        let mut guard = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pop().map(|conn| PooledReadConn {
+            pool: self,
+            conn: Some(conn),
+        })
     }
 
     pub fn get(&self) -> PooledReadConn<'_> {

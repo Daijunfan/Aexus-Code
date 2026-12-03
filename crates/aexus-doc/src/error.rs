@@ -11,6 +11,9 @@ pub enum DocError {
     #[error("resource is not a local file: {0}")]
     NotLocalResource(ResourceId),
 
+    #[error("image previews are read-only: {0}")]
+    ReadOnlyImage(ResourceId),
+
     #[error("external modification conflict for {resource}: disk content changed since last open/save")]
     ExternalModificationConflict {
         resource: ResourceId,
@@ -34,4 +37,7 @@ pub enum DocError {
 
     #[error("syntax highlight error: {0}")]
     Highlight(String),
+
+    #[error("invalid search pattern: {0}")]
+    InvalidSearchPattern(String),
 }

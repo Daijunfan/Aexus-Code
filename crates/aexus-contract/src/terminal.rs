@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::ids::{HostId, ResourceId, TerminalId};
+use crate::ids::{HostId, ResourceId, SessionId, TerminalId};
+use crate::session::EngineKind;
 
 pub const TERMINAL_GRID_MIN_DIM: u8 = 1;
 pub const TERMINAL_GRID_MAX_DIM: u8 = 20;
@@ -51,6 +52,25 @@ impl TerminalGridSpec {
         (self.rows as usize) * (self.cols as usize)
     }
 
+    /// Computes optimal `(rows, cols)` dimensions for `count` panes, clamped strictly
+    /// within `1..=20` per dimension and `rows * cols <= 100`.
+    pub fn optimal_dims(count: usize) -> (u8, u8) {
+        let n = count.clamp(1, TERMINAL_GRID_MAX_CELLS);
+        match n {
+            1 => (1, 1),
+            2 => (1, 2),
+            3 => (1, 3),
+            _ => {
+                let cols = (n as f64).sqrt().ceil() as usize;
+                let cols = cols.clamp(TERMINAL_GRID_MIN_DIM as usize, TERMINAL_GRID_MAX_DIM as usize);
+                let rows = n
+                    .div_ceil(cols)
+                    .clamp(TERMINAL_GRID_MIN_DIM as usize, TERMINAL_GRID_MAX_DIM as usize);
+                (rows as u8, cols as u8)
+            }
+        }
+    }
+
     pub fn validate(&self) -> Result<(), TerminalGridError> {
         if !(TERMINAL_GRID_MIN_DIM..=TERMINAL_GRID_MAX_DIM).contains(&self.rows) {
             return Err(TerminalGridError::InvalidRows(self.rows));
@@ -85,6 +105,47 @@ impl Default for TerminalGridSpec {
     }
 }
 
+/// Distinguishes interactive user shell PTYs (bottom terminal panel / 2D grid)
+/// from native coding-agent CLI PTYs (main-area Agent PTY tabs).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TerminalKind {
+    #[default]
+    Shell,
+    AgentSession {
+        session_id: SessionId,
+        engine: EngineKind,
+    },
+}
+
+impl TerminalKind {
+    #[inline]
+    pub const fn is_shell(&self) -> bool {
+        matches!(self, Self::Shell)
+    }
+
+    #[inline]
+    pub const fn is_agent_session(&self) -> bool {
+        matches!(self, Self::AgentSession { .. })
+    }
+
+    #[inline]
+    pub fn agent_session_id(&self) -> Option<&SessionId> {
+        match self {
+            Self::AgentSession { session_id, .. } => Some(session_id),
+            Self::Shell => None,
+        }
+    }
+
+    #[inline]
+    pub const fn agent_engine(&self) -> Option<EngineKind> {
+        match self {
+            Self::AgentSession { engine, .. } => Some(*engine),
+            Self::Shell => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalSummary {
     pub id: TerminalId,
@@ -97,6 +158,18 @@ pub struct TerminalSummary {
     pub exit_code: Option<i32>,
     pub attached_cell: Option<usize>,
     pub unread_output: bool,
+    #[serde(default)]
+    pub kind: TerminalKind,
+    #[serde(default)]
+    pub pid: Option<u32>,
+    #[serde(default)]
+    pub started_at_ms: i64,
+    #[serde(default)]
+    pub last_output_at_ms: i64,
+    #[serde(default)]
+    pub last_input_at_ms: i64,
+    #[serde(default)]
+    pub last_bell_at_ms: Option<i64>,
 }
 
 /// Inputs evaluated by the 5-level terminal routing resolver.

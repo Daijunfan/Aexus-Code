@@ -173,33 +173,41 @@ pub(crate) fn run_legacy_import_from_dir(
         });
     }
 
-    let mut report = LegacyImportReport::default();
+    let mut hosts = Vec::new();
+    let mut workspaces = Vec::new();
+    let mut prefs = Vec::new();
 
     if let Some(dir) = legacy_dir
         && dir.exists()
     {
-        report.hosts_imported = import_cloud_hosts_json(store, &dir.join("cloud-hosts.json"))?;
-
+        hosts = collect_cloud_hosts_json(&dir.join("cloud-hosts.json"));
         let vscdb_path = dir.join("User").join("globalStorage").join("state.vscdb");
-        let (ws_count, pref_count) = import_state_vscdb(store, &vscdb_path)?;
-        report.workspaces_imported = ws_count;
-        report.prefs_imported = pref_count;
+        let (ws, kv) = collect_state_vscdb(&vscdb_path)?;
+        workspaces = ws;
+        prefs = kv;
     }
 
-    store.set_pref(LEGACY_IMPORT_DONE_KEY, &true)?;
-    Ok(report)
+    let (hosts_imported, workspaces_imported, prefs_imported) =
+        store.commit_legacy_import_batch(hosts, workspaces, prefs, LEGACY_IMPORT_DONE_KEY)?;
+
+    Ok(LegacyImportReport {
+        already_done: false,
+        hosts_imported,
+        workspaces_imported,
+        prefs_imported,
+    })
 }
 
-fn import_cloud_hosts_json(store: &AexusStore, path: &Path) -> StoreResult<usize> {
+fn collect_cloud_hosts_json(path: &Path) -> Vec<HostSpec> {
     if !path.is_file() {
-        return Ok(0);
+        return Vec::new();
     }
 
     let raw = match std::fs::read_to_string(path) {
         Ok(content) => content,
         Err(err) => {
             warn!(path = %path.display(), error = %err, "failed to read legacy cloud-hosts.json");
-            return Ok(0);
+            return Vec::new();
         }
     };
 
@@ -207,7 +215,7 @@ fn import_cloud_hosts_json(store: &AexusStore, path: &Path) -> StoreResult<usize
         Ok(val) => val,
         Err(err) => {
             warn!(path = %path.display(), error = %err, "failed to parse legacy cloud-hosts.json");
-            return Ok(0);
+            return Vec::new();
         }
     };
 
@@ -216,21 +224,14 @@ fn import_cloud_hosts_json(store: &AexusStore, path: &Path) -> StoreResult<usize
         LegacyCloudHostsFile::Wrapped { hosts } => hosts,
     };
 
-    let mut imported = 0usize;
-    for entry in entries {
-        if let Some(spec) = entry.into_host_spec()
-            && store.insert_cloud_host_if_absent(&spec)?
-        {
-            imported += 1;
-        }
-    }
-
-    Ok(imported)
+    entries.into_iter().filter_map(LegacyCloudHost::into_host_spec).collect()
 }
 
-fn import_state_vscdb(store: &AexusStore, vscdb_path: &Path) -> StoreResult<(usize, usize)> {
+type LegacyVscdbData = (Vec<WorkspaceRecord>, Vec<(String, String)>);
+
+fn collect_state_vscdb(vscdb_path: &Path) -> StoreResult<LegacyVscdbData> {
     if !vscdb_path.is_file() {
-        return Ok((0, 0));
+        return Ok((Vec::new(), Vec::new()));
     }
 
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
@@ -238,11 +239,15 @@ fn import_state_vscdb(store: &AexusStore, vscdb_path: &Path) -> StoreResult<(usi
         Ok(c) => c,
         Err(err) => {
             warn!(path = %vscdb_path.display(), error = %err, "failed to open legacy state.vscdb");
-            return Ok((0, 0));
+            return Ok((Vec::new(), Vec::new()));
         }
     };
 
-    let _ = conn.execute_batch("PRAGMA busy_timeout = 2000; PRAGMA query_only = ON;");
+    let _ = conn.execute_batch(
+        "PRAGMA busy_timeout = 2000;
+         PRAGMA query_only = ON;
+         PRAGMA cache_size = -4096;",
+    );
 
     let sql = "SELECT key, value FROM ItemTable WHERE key IN (
         'aexus.ade.projects',
@@ -259,7 +264,7 @@ fn import_state_vscdb(store: &AexusStore, vscdb_path: &Path) -> StoreResult<(usi
         Ok(s) => s,
         Err(err) => {
             warn!(path = %vscdb_path.display(), error = %err, "legacy state.vscdb missing ItemTable");
-            return Ok((0, 0));
+            return Ok((Vec::new(), Vec::new()));
         }
     };
 
@@ -269,8 +274,8 @@ fn import_state_vscdb(store: &AexusStore, vscdb_path: &Path) -> StoreResult<(usi
         Ok((key, value))
     })?;
 
-    let mut workspaces_imported = 0usize;
-    let mut prefs_imported = 0usize;
+    let mut workspaces = Vec::new();
+    let mut prefs = Vec::new();
 
     for row_res in rows {
         let (key, raw_value) = match row_res {
@@ -284,35 +289,28 @@ fn import_state_vscdb(store: &AexusStore, vscdb_path: &Path) -> StoreResult<(usi
         }
 
         if key == "aexus.ade.projects" {
-            workspaces_imported += import_legacy_projects(store, &raw_value)?;
+            workspaces.extend(collect_legacy_projects(&raw_value));
         }
 
         let value_json = normalize_json_value(&raw_value);
-        store.set_pref_raw(&key, &value_json)?;
-        prefs_imported += 1;
+        prefs.push((key, value_json));
     }
 
-    Ok((workspaces_imported, prefs_imported))
+    Ok((workspaces, prefs))
 }
 
-fn import_legacy_projects(store: &AexusStore, raw_value: &str) -> StoreResult<usize> {
+fn collect_legacy_projects(raw_value: &str) -> Vec<WorkspaceRecord> {
     let entries: Vec<LegacyProjectEntry> = match serde_json::from_str(raw_value) {
         Ok(v) => v,
-        Err(_) => return Ok(0),
+        Err(_) => return Vec::new(),
     };
 
     let now_ms = Utc::now().timestamp_millis();
-    let mut imported = 0usize;
-
-    for (idx, entry) in entries.into_iter().enumerate() {
-        if let Some(ws) = parse_project_entry(entry, idx as i64, now_ms)
-            && store.insert_workspace_if_absent(&ws)?
-        {
-            imported += 1;
-        }
-    }
-
-    Ok(imported)
+    entries
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, entry)| parse_project_entry(entry, idx as i64, now_ms))
+        .collect()
 }
 
 fn parse_project_entry(

@@ -23,6 +23,69 @@ pub struct WorkspaceFolder {
     pub added_at_ms: i64,
 }
 
+/// Enriched workspace entry returned by `workspace list` / `project list`,
+/// preserving full JSON compatibility with [`WorkspaceFolder`] via `#[serde(flatten)]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceListItem {
+    #[serde(flatten)]
+    pub folder: WorkspaceFolder,
+    #[serde(default)]
+    pub collapsed: bool,
+    #[serde(default)]
+    pub sort_order: i64,
+    #[serde(default)]
+    pub session_count: usize,
+    #[serde(default)]
+    pub active_session_count: usize,
+    #[serde(default)]
+    pub hidden_session_count: usize,
+}
+
+impl WorkspaceListItem {
+    pub fn from_folder(folder: WorkspaceFolder) -> Self {
+        Self {
+            folder,
+            collapsed: false,
+            sort_order: 0,
+            session_count: 0,
+            active_session_count: 0,
+            hidden_session_count: 0,
+        }
+    }
+}
+
+/// Summary of local Git repository state for a workspace folder.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceGitStatusSummary {
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub ahead: usize,
+    #[serde(default)]
+    pub behind: usize,
+    #[serde(default)]
+    pub staged: usize,
+    #[serde(default)]
+    pub unstaged: usize,
+    #[serde(default)]
+    pub untracked: usize,
+}
+
+/// Named session grouping inside an ADE project folder (backed by `workspace_session_groups`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdeSessionGroup {
+    pub id: String,
+    pub workspace_id: WorkspaceId,
+    pub name: String,
+    #[serde(default)]
+    pub sort_order: i64,
+    #[serde(default)]
+    pub collapsed: bool,
+    #[serde(default)]
+    pub created_at_ms: i64,
+    #[serde(default)]
+    pub updated_at_ms: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileEntry {
     pub path: String,

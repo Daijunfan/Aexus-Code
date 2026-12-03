@@ -1,7 +1,9 @@
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
-use aexus_contract::{HostSpec, OsKind};
+use aexus_contract::{HostId, HostSource, HostSpec, OsKind};
 
 use crate::error::RemoteResult;
 use crate::ssh_config::expand_tilde;
@@ -72,11 +74,46 @@ impl Default for ControlMasterConfig {
     }
 }
 
+/// Per-host OpenSSH `StrictHostKeyChecking` policy override.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SshHostKeyPolicy {
+    /// `StrictHostKeyChecking=accept-new` (default).
+    #[default]
+    AcceptNew,
+    /// `StrictHostKeyChecking=yes` (reject unknown host keys).
+    Strict,
+    /// `StrictHostKeyChecking=no` (skip host key rejection for ephemeral labs).
+    Off,
+    /// Omit `-o StrictHostKeyChecking=...` and inherit from `~/.ssh/config`.
+    Inherit,
+}
+
+impl SshHostKeyPolicy {
+    pub const fn ssh_option_value(self) -> Option<&'static str> {
+        match self {
+            Self::AcceptNew => Some("accept-new"),
+            Self::Strict => Some("yes"),
+            Self::Off => Some("no"),
+            Self::Inherit => None,
+        }
+    }
+
+    pub fn from_preference_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "yes" | "strict" => Self::Strict,
+            "no" | "off" => Self::Off,
+            "" | "inherit" | "ssh_config" => Self::Inherit,
+            _ => Self::AcceptNew,
+        }
+    }
+}
+
 /// Builds OpenSSH `ssh`, `sftp`, and `scp` argument lists with separate interactive vs. batch
 /// ControlMaster sockets on Unix and a clean non-multiplexed fallback on Windows.
 #[derive(Debug, Clone)]
 pub struct ControlMasterBuilder {
     config: ControlMasterConfig,
+    host_key_policies: Arc<RwLock<HashMap<HostId, SshHostKeyPolicy>>>,
 }
 
 impl Default for ControlMasterBuilder {
@@ -87,11 +124,45 @@ impl Default for ControlMasterBuilder {
 
 impl ControlMasterBuilder {
     pub fn new(config: ControlMasterConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            host_key_policies: Arc::new(RwLock::new(HashMap::new())),
+        }
     }
 
     pub fn config(&self) -> &ControlMasterConfig {
         &self.config
+    }
+
+    /// Registers or updates a per-host `StrictHostKeyChecking` policy override.
+    pub fn set_host_key_policy(&self, host_id: HostId, policy: SshHostKeyPolicy) {
+        if let Ok(mut guard) = self.host_key_policies.write() {
+            guard.insert(host_id, policy);
+        }
+    }
+
+    /// Removes a per-host `StrictHostKeyChecking` policy override.
+    pub fn remove_host_key_policy(&self, host_id: &HostId) {
+        if let Ok(mut guard) = self.host_key_policies.write() {
+            guard.remove(host_id);
+        }
+    }
+
+    /// Looks up any explicit `SshHostKeyPolicy` configured for `host`.
+    pub fn host_key_policy_for(&self, host: &HostSpec) -> Option<SshHostKeyPolicy> {
+        let guard = self.host_key_policies.read().ok()?;
+        if let Some(&policy) = guard.get(&host.id) {
+            return Some(policy);
+        }
+        guard
+            .iter()
+            .find(|(k, _)| {
+                let ks = k.as_str();
+                (!host.alias.is_empty() && ks.eq_ignore_ascii_case(&host.alias))
+                    || (!host.hostname.is_empty() && ks.eq_ignore_ascii_case(&host.hostname))
+                    || (!host.name.is_empty() && ks.eq_ignore_ascii_case(&host.name))
+            })
+            .map(|(_, &policy)| policy)
     }
 
     /// Computes a deterministic, short hash for a host's connection identity.
@@ -134,16 +205,28 @@ impl ControlMasterBuilder {
     }
 
     /// Ensures the Unix ControlPath parent directory exists with private `0700` permissions.
+    /// Caches created directories in-process so repeated `exec` calls skip redundant `mkdir`/`chmod` syscalls.
     pub fn ensure_ctl_dir(&self, host: &HostSpec, channel: TransportChannel) -> RemoteResult<()> {
+        static CREATED_DIRS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+
         let Some(sock) = self.socket_path(host, channel) else {
             return Ok(());
         };
         if let Some(dir) = sock.parent() {
+            let cache = CREATED_DIRS.get_or_init(|| Mutex::new(HashSet::new()));
+            if let Ok(guard) = cache.lock()
+                && guard.contains(dir)
+            {
+                return Ok(());
+            }
             fs::create_dir_all(dir)?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
                 let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+            }
+            if let Ok(mut guard) = cache.lock() {
+                guard.insert(dir.to_path_buf());
             }
         }
         Ok(())
@@ -167,11 +250,25 @@ impl ControlMasterBuilder {
         let mut args = vec![
             "-o".to_owned(),
             format!("ConnectTimeout={}", self.config.connect_timeout_secs),
-            "-o".to_owned(),
-            format!(
-                "StrictHostKeyChecking={}",
-                self.config.strict_host_key_checking
-            ),
+        ];
+
+        match self.host_key_policy_for(host) {
+            Some(policy) => {
+                if let Some(opt_val) = policy.ssh_option_value() {
+                    args.push("-o".to_owned());
+                    args.push(format!("StrictHostKeyChecking={opt_val}"));
+                }
+            }
+            None => {
+                let fallback = self.config.strict_host_key_checking.trim();
+                if !fallback.is_empty() {
+                    args.push("-o".to_owned());
+                    args.push(format!("StrictHostKeyChecking={fallback}"));
+                }
+            }
+        }
+
+        args.extend([
             "-o".to_owned(),
             format!(
                 "ServerAliveInterval={}",
@@ -182,7 +279,7 @@ impl ControlMasterBuilder {
                 "ServerAliveCountMax={}",
                 self.config.server_alive_count_max
             ),
-        ];
+        ]);
 
         if channel == TransportChannel::Batch {
             args.push("-o".to_owned());
@@ -221,6 +318,132 @@ impl ControlMasterBuilder {
         args
     }
 
+    /// Builds a minimal fallback [`HostSpec`] from a bare [`HostId`] (with `port = 0` so
+    /// OpenSSH inherits `Port`, `User`, `IdentityFile`, and `ProxyJump` from `~/.ssh/config`).
+    pub fn minimal_host_spec(host: &HostId) -> HostSpec {
+        let alias = host.as_str().to_owned();
+        HostSpec {
+            id: host.clone(),
+            name: alias.clone(),
+            alias: alias.clone(),
+            hostname: alias,
+            port: 0,
+            user: None,
+            identity_file: None,
+            os: OsKind::Unknown,
+            default_dir: None,
+            source: HostSource::SshConfig,
+            proxy_jump: None,
+        }
+    }
+
+    /// Formats a safe POSIX or Windows `cd` prefix for a remote working directory,
+    /// returning `None` when `cwd` is empty.
+    pub fn format_remote_cd_prefix(os: OsKind, cwd: &str) -> Option<String> {
+        let trimmed = cwd.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if os == OsKind::Windows {
+            let win_cwd = trimmed.trim_start_matches('/').replace('\\', "/");
+            if win_cwd.is_empty() {
+                None
+            } else {
+                Some(format!("cd /d \"{}\"", win_cwd.replace('"', "")))
+            }
+        } else if trimmed == "~" || trimmed == "~/" {
+            Some("cd \"$HOME\"".to_owned())
+        } else if let Some(sub) = trimmed.strip_prefix("~/") {
+            let clean_sub = sub.trim_start_matches('/');
+            if clean_sub.is_empty() {
+                Some("cd \"$HOME\"".to_owned())
+            } else {
+                Some(format!("cd \"$HOME\"/{}", shell_quote_posix(clean_sub)))
+            }
+        } else {
+            Some(format!("cd {}", shell_quote_posix(trimmed)))
+        }
+    }
+
+    /// Formats the remote login-shell command used when launching an interactive SSH shell
+    /// rooted in `remote_cwd` (`None` when no cwd override is requested).
+    pub fn format_remote_login_shell_command(
+        os: OsKind,
+        remote_cwd: Option<&str>,
+    ) -> Option<String> {
+        let cd = remote_cwd.and_then(|d| Self::format_remote_cd_prefix(os, d))?;
+        if os == OsKind::Windows {
+            Some(format!("{cd} && cmd"))
+        } else {
+            Some(format!("{cd} && exec ${{SHELL:-/bin/sh}} -l"))
+        }
+    }
+
+    /// Formats a remote command that optionally changes into `remote_cwd`, unsets variables in
+    /// `unset_env`, applies `extra_env`, and executes `program` with `program_args`.
+    ///
+    /// Designed for launching native interactive coding agent CLIs over `ssh -tt` on both
+    /// POSIX (macOS/Linux) and Windows OpenSSH hosts.
+    pub fn format_remote_program_command(
+        os: OsKind,
+        remote_cwd: Option<&str>,
+        program: &str,
+        program_args: &[String],
+        extra_env: &[(String, String)],
+        unset_env: &[&str],
+    ) -> String {
+        let cd_prefix = remote_cwd.and_then(|d| Self::format_remote_cd_prefix(os, d));
+        if os == OsKind::Windows {
+            let mut segments = Vec::new();
+            if let Some(cd) = cd_prefix {
+                segments.push(cd);
+            }
+            for key in unset_env {
+                if is_valid_env_key(key) {
+                    segments.push(format!("set \"{key}=\""));
+                }
+            }
+            for (key, val) in extra_env {
+                if is_valid_env_key(key) {
+                    segments.push(format!("set \"{key}={}\"", val.replace('"', "")));
+                }
+            }
+            let mut cmd_parts = vec![quote_windows_arg(program)];
+            for arg in program_args {
+                cmd_parts.push(quote_windows_arg(arg));
+            }
+            segments.push(cmd_parts.join(" "));
+            segments.join(" && ")
+        } else {
+            let mut env_prefix = Vec::new();
+            for key in unset_env {
+                if is_valid_env_key(key) {
+                    env_prefix.push(format!("{key}="));
+                }
+            }
+            for (key, val) in extra_env {
+                if is_valid_env_key(key) {
+                    env_prefix.push(format!("{key}={}", shell_quote_posix(val)));
+                }
+            }
+            let mut exec_parts = Vec::with_capacity(program_args.len() + 2);
+            exec_parts.push("exec".to_owned());
+            exec_parts.push(shell_quote_posix(program));
+            for arg in program_args {
+                exec_parts.push(shell_quote_posix(arg));
+            }
+            let launch = if env_prefix.is_empty() {
+                exec_parts.join(" ")
+            } else {
+                format!("{} {}", env_prefix.join(" "), exec_parts.join(" "))
+            };
+            match cd_prefix {
+                Some(cd) => format!("{cd} && {launch}"),
+                None => launch,
+            }
+        }
+    }
+
     /// Builds `ssh` arguments for non-interactive remote command execution (`Batch` socket).
     pub fn build_ssh_exec_args(&self, host: &HostSpec, remote_command: &str) -> Vec<String> {
         let mut args = self.ssh_common_options(host, TransportChannel::Batch);
@@ -234,7 +457,23 @@ impl ControlMasterBuilder {
         args
     }
 
-    /// Builds `ssh` arguments for an interactive terminal session (`Interactive` socket).
+    /// Builds `ssh` arguments for non-interactive batch execution accepting an optional `HostSpec`.
+    pub fn build_ssh_exec_args_for_host(
+        &self,
+        host: &HostId,
+        host_spec: Option<&HostSpec>,
+        remote_command: &str,
+    ) -> Vec<String> {
+        match host_spec {
+            Some(spec) => self.build_ssh_exec_args(spec, remote_command),
+            None => {
+                let fallback = Self::minimal_host_spec(host);
+                self.build_ssh_exec_args(&fallback, remote_command)
+            }
+        }
+    }
+
+    /// Builds `ssh` arguments for an interactive terminal session (`Interactive` socket, `-t`).
     pub fn build_ssh_interactive_args(
         &self,
         host: &HostSpec,
@@ -248,19 +487,121 @@ impl ControlMasterBuilder {
         }
         args.push(Self::ssh_target(host));
 
-        if let Some(cwd) = remote_cwd.map(str::trim).filter(|c| !c.is_empty()) {
-            if host.os == OsKind::Windows {
-                let win_cwd = cwd.trim_start_matches('/');
-                args.push(format!("cd /d \"{}\" && cmd", win_cwd.replace('"', "")));
-            } else {
-                args.push(format!(
-                    "cd {} && exec ${{SHELL:-/bin/sh}} -l",
-                    shell_quote_posix(cwd)
-                ));
-            }
+        if let Some(cmd) = Self::format_remote_login_shell_command(host.os, remote_cwd) {
+            args.push(cmd);
         }
 
         args
+    }
+
+    /// Builds `ssh -tt` PTY arguments using the **Interactive** ControlMaster socket,
+    /// `ControlPersist`, `ServerAliveInterval`/`ServerAliveCountMax`, `Port`, `IdentityFile`,
+    /// `ProxyJump`, and per-host `SshHostKeyPolicy` options.
+    ///
+    /// - When `remote_command` is `Some(cmd)` (non-empty), wraps it with `remote_cwd` if provided.
+    /// - When `remote_command` is `None`, launches an interactive login shell in `remote_cwd`.
+    pub fn build_ssh_pty_args(
+        &self,
+        host: &HostSpec,
+        remote_cwd: Option<&str>,
+        remote_command: Option<&str>,
+    ) -> Vec<String> {
+        let mut args = vec!["-tt".to_owned()];
+        args.extend(self.ssh_common_options(host, TransportChannel::Interactive));
+        if host.port != 0 {
+            args.push("-p".to_owned());
+            args.push(host.port.to_string());
+        }
+        args.push(Self::ssh_target(host));
+
+        if let Some(cmd) = remote_command.map(str::trim).filter(|c| !c.is_empty()) {
+            let effective = match remote_cwd.and_then(|d| Self::format_remote_cd_prefix(host.os, d))
+            {
+                Some(cd) => format!("{cd} && {cmd}"),
+                None => cmd.to_owned(),
+            };
+            args.push(effective);
+        } else if let Some(shell_cmd) = Self::format_remote_login_shell_command(host.os, remote_cwd)
+        {
+            args.push(shell_cmd);
+        }
+
+        args
+    }
+
+    /// Builds `ssh -tt` PTY arguments accepting an optional `HostSpec` (falling back to
+    /// [`Self::minimal_host_spec`] when only a [`HostId`] alias is known).
+    pub fn build_ssh_pty_args_for_host(
+        &self,
+        host: &HostId,
+        host_spec: Option<&HostSpec>,
+        remote_cwd: Option<&str>,
+        remote_command: Option<&str>,
+    ) -> Vec<String> {
+        match host_spec {
+            Some(spec) => self.build_ssh_pty_args(spec, remote_cwd, remote_command),
+            None => {
+                let fallback = Self::minimal_host_spec(host);
+                self.build_ssh_pty_args(&fallback, remote_cwd, remote_command)
+            }
+        }
+    }
+
+    /// Builds `ssh -tt` PTY arguments to execute an interactive remote program (such as a native
+    /// coding agent CLI) inside `remote_cwd` with safe environment variable and argument quoting.
+    pub fn build_ssh_pty_program_args(
+        &self,
+        host: &HostSpec,
+        remote_cwd: Option<&str>,
+        program: &str,
+        program_args: &[String],
+        extra_env: &[(String, String)],
+        unset_env: &[&str],
+    ) -> Vec<String> {
+        let remote_cmd = Self::format_remote_program_command(
+            host.os,
+            remote_cwd,
+            program,
+            program_args,
+            extra_env,
+            unset_env,
+        );
+        self.build_ssh_pty_args(host, None, Some(&remote_cmd))
+    }
+
+    /// Convenience variant of [`Self::build_ssh_pty_program_args`] accepting an optional `HostSpec`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_ssh_pty_program_args_for_host(
+        &self,
+        host: &HostId,
+        host_spec: Option<&HostSpec>,
+        remote_cwd: Option<&str>,
+        program: &str,
+        program_args: &[String],
+        extra_env: &[(String, String)],
+        unset_env: &[&str],
+    ) -> Vec<String> {
+        match host_spec {
+            Some(spec) => self.build_ssh_pty_program_args(
+                spec,
+                remote_cwd,
+                program,
+                program_args,
+                extra_env,
+                unset_env,
+            ),
+            None => {
+                let fallback = Self::minimal_host_spec(host);
+                self.build_ssh_pty_program_args(
+                    &fallback,
+                    remote_cwd,
+                    program,
+                    program_args,
+                    extra_env,
+                    unset_env,
+                )
+            }
+        }
     }
 
     /// Builds `sftp` arguments for a persistent SFTP batch pipeline (`Batch` socket).
@@ -322,4 +663,25 @@ pub fn shell_quote_posix(input: &str) -> String {
     }
     out.push('\'');
     out
+}
+
+fn is_valid_env_key(key: &str) -> bool {
+    let mut chars = key.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn quote_windows_arg(input: &str) -> String {
+    if !input.is_empty()
+        && input
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '\\' | ':'))
+    {
+        input.to_owned()
+    } else {
+        format!("\"{}\"", input.replace('"', "\\\""))
+    }
 }

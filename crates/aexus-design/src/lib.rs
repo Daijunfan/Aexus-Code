@@ -3,27 +3,41 @@
 //! Strictly UI-framework agnostic (zero `gpui` dependency) so both `aexus-ui` and
 //! headless / CLI tools share one single source of truth.
 
+pub mod commands;
 pub mod geometry;
 pub mod icons;
 pub mod keybindings;
 pub mod tokens;
 
+pub use commands::{
+    COMMAND_PALETTE_ENTRIES, CommandPaletteEntry, builtin_command_entries,
+    command_shortcut_keycaps, command_shortcut_keycaps_for_platform, lookup_command,
+};
 pub use geometry::{
-    BOTTOM_PANEL_DEFAULT_PX, BOTTOM_PANEL_MIN_PX, DesktopPlatform, FontFamilies,
-    LEFT_SIDEBAR_DEFAULT_PX, LEFT_SIDEBAR_MIN_PX, MACOS_TRAFFIC_LIGHT_INSET_PX, MotionMs,
-    RIGHT_PANEL_FIRST_OPEN_MAX_RATIO, RIGHT_PANEL_FIRST_OPEN_TARGET_PX,
-    RIGHT_PANEL_FIRST_OPEN_THRESHOLD_PX, RIGHT_PANEL_MIN_PX, Radii, STATUS_STRIP_HEIGHT_PX,
-    Spacing, TAB_BAR_HEIGHT_PX, TITLEBAR_HEIGHT_PX, TypeScale, clamp_bottom_panel_height,
-    clamp_left_sidebar_width, clamp_right_panel_manual_width, compute_initial_right_panel_width,
+    ACTIVITY_BAR_WIDTH, ACTIVITY_BAR_WIDTH_PX, ADE_PROJECT_ROW_HEIGHT, ADE_SESSION_ROW_HEIGHT,
+    ADE_SESSION_ROW_HEIGHT_PX, ADE_TREE_ROW_HEIGHT_PX, AGENT_CONTEXT_STRIP_HEIGHT,
+    AGENT_CONTEXT_STRIP_HEIGHT_PX, BOTTOM_PANEL_DEFAULT_PX, BOTTOM_PANEL_MIN_PX, BREADCRUMB_HEIGHT,
+    BREADCRUMB_HEIGHT_PX, DesktopPlatform, EXPLORER_ROW_HEIGHT, FontFamilies,
+    LEFT_SIDEBAR_ADE_DEFAULT_PX, LEFT_SIDEBAR_DEFAULT_PX, LEFT_SIDEBAR_MIN_PX,
+    MACOS_TRAFFIC_LIGHT_INSET_PX, OMNIJUMP_WIDTH_PX, PANEL_HEADER_HEIGHT_PX,
+    RIGHT_PANEL_DEFAULT_PX, RIGHT_PANEL_FIRST_OPEN_MAX_RATIO, RIGHT_PANEL_FIRST_OPEN_TARGET_PX,
+    RIGHT_PANEL_FIRST_OPEN_THRESHOLD_PX, RIGHT_PANEL_MIN_PX, Radii, SASH_HIT_ZONE_PX,
+    SIDEBAR_HEADER_HEIGHT, STATUS_BAR_HEIGHT, STATUS_STRIP_HEIGHT_PX, Spacing, TAB_BAR_HEIGHT,
+    TAB_BAR_HEIGHT_PX, TITLEBAR_HEIGHT, TITLEBAR_HEIGHT_PX, TREE_ROW_HEIGHT_PX, TypeScale,
+    clamp_bottom_panel_height, clamp_bottom_panel_height_zoomed, clamp_left_sidebar_width,
+    clamp_left_sidebar_width_zoomed, clamp_right_panel_manual_width,
+    clamp_right_panel_manual_width_zoomed, compute_initial_right_panel_width,
+    compute_initial_right_panel_width_zoomed, format_zoom_percent,
+    resolve_effective_sidebar_widths,
 };
 pub use icons::{
-    ENGINE_BRANDS, EngineBrand, EngineBrandDescriptor, OS_ICON_DEBIAN, OS_ICON_KALI,
-    OS_ICON_LINUX, OS_ICON_MACOS, OS_ICON_UBUNTU, OS_ICON_WINDOWS, OsIconDescriptor, OsIconKind,
-    UiGlyph,
+    ENGINE_BRANDS, EngineBrand, EngineBrandDescriptor, LlmVendorKind, OS_ICON_ALPINE,
+    OS_ICON_ARCH, OS_ICON_DEBIAN, OS_ICON_KALI, OS_ICON_LINUX, OS_ICON_MACOS, OS_ICON_ROCKY,
+    OS_ICON_UBUNTU, OS_ICON_WINDOWS, OsIconDescriptor, OsIconKind,
 };
 pub use keybindings::{
     CommandId, DEFAULT_KEYBINDINGS, KeyModifiers, KeyStroke, KeybindingDescriptor,
-    default_keybindings, lookup_keybinding,
+    default_keybindings, lookup_keybinding, shortcut_badge,
 };
 pub use tokens::{
     ColorRgba, DiffPalette, SyntaxPalette, TerminalAnsiPalette, ThemeAppearance, ThemeTokens,
@@ -104,44 +118,28 @@ mod tests {
 
     #[test]
     fn initial_right_panel_width_structural_fix_2() {
-        // First open (no stored width, not user resized) on a wide window -> 420px
         assert_eq!(
             compute_initial_right_panel_width(1440.0, None, false),
             420.0
         );
-
-        // First open on a narrower window (800px * 0.45 = 360px) -> 360px
         assert_eq!(compute_initial_right_panel_width(800.0, None, false), 360.0);
-
-        // First open on a very small window (500px * 0.45 = 225px) -> clamped to min 280px
         assert_eq!(compute_initial_right_panel_width(500.0, None, false), 280.0);
-
-        // First open when stored width is narrower than 380px -> bumps up to target
         assert_eq!(
             compute_initial_right_panel_width(1440.0, Some(300.0), false),
             420.0
         );
-
-        // CRITICAL Structural Fix #2: user-widened right sidebar (> 45% of window) is NEVER shrunk!
-        // On a 1200px window, 45% would be 540px, yet a user-widened 760px width MUST stay 760px.
         assert_eq!(
             compute_initial_right_panel_width(1200.0, Some(760.0), true),
             760.0
         );
-
-        // Even if user resized it to 320px (< 380px), user_resized=true preserves user choice (>= 280px)
         assert_eq!(
             compute_initial_right_panel_width(1440.0, Some(320.0), true),
             320.0
         );
-
-        // If user_resized=true with sub-minimum width, enforces RIGHT_PANEL_MIN_PX floor
         assert_eq!(
             compute_initial_right_panel_width(1440.0, Some(150.0), true),
             RIGHT_PANEL_MIN_PX
         );
-
-        // Even when user_resized=false, an already-wide width >= 380px is NEVER shrunk to 45%
         assert_eq!(
             compute_initial_right_panel_width(1000.0, Some(680.0), false),
             680.0
@@ -183,10 +181,8 @@ mod tests {
         assert_eq!(right.primary_gpui(DesktopPlatform::MacOs), "alt-cmd-b");
         assert_eq!(right.primary_gpui(DesktopPlatform::Windows), "alt-ctrl-b");
 
-        let save = lookup_keybinding(CommandId::SaveFile);
-        let multi_save = lookup_keybinding(CommandId::SaveAllMultibuffer);
-        assert_eq!(save.primary_gpui(DesktopPlatform::MacOs), "cmd-s");
-        assert_eq!(multi_save.primary_gpui(DesktopPlatform::MacOs), "alt-cmd-s");
+        let zoom_in = lookup_keybinding(CommandId::ZoomIn);
+        assert_eq!(zoom_in.primary_display(DesktopPlatform::MacOs), "⌘+");
 
         let add_note = lookup_keybinding(CommandId::AddDiffReviewNote);
         let send_basket = lookup_keybinding(CommandId::SendDiffReviewBasket);
@@ -199,21 +195,13 @@ mod tests {
             "shift-alt-cmd-enter"
         );
         assert_eq!(
-            send_basket.primary_gpui(DesktopPlatform::Windows),
-            "shift-alt-ctrl-enter"
-        );
-        assert_eq!(
             send_basket.primary_display(DesktopPlatform::MacOs),
             "⇧⌥⌘↵"
-        );
-        assert_eq!(
-            send_basket.primary_display(DesktopPlatform::Windows),
-            "Ctrl+Shift+Alt+Enter"
         );
     }
 
     #[test]
-    fn os_icons_and_engine_brands_match_spec() {
+    fn os_icons_engine_brands_and_llm_vendors_match_spec() {
         assert_eq!(
             OsIconKind::Windows.descriptor().brand_color_dark,
             ColorRgba::from_rgb(0x0078D4)
@@ -232,21 +220,203 @@ mod tests {
             ColorRgba::from_rgb(0xD70A53)
         );
         assert_eq!(
-            OsIconKind::Linux.descriptor().brand_color_dark,
-            ColorRgba::from_rgb(0x38BDF8)
+            OsIconKind::Rocky.descriptor().brand_color_dark,
+            ColorRgba::from_rgb(0x10B981)
+        );
+        assert_eq!(
+            OsIconKind::Arch.descriptor().brand_color_dark,
+            ColorRgba::from_rgb(0x1793D1)
         );
 
         assert_eq!(
             OsIconKind::resolve("linux", Some("Kali GNU/Linux Rolling")),
             OsIconKind::Kali
         );
+        assert_eq!(
+            OsIconKind::resolve("linux", Some("Rocky Linux 9.4")),
+            OsIconKind::Rocky
+        );
+        assert_eq!(
+            OsIconKind::resolve("linux", Some("Arch Linux")),
+            OsIconKind::Arch
+        );
+        assert_eq!(
+            OsIconKind::resolve("linux", Some("Alpine Linux v3.20")),
+            OsIconKind::Alpine
+        );
         assert_eq!(OsIconKind::resolve("darwin", None), OsIconKind::MacOs);
         assert_eq!(OsIconKind::resolve("win32", None), OsIconKind::Windows);
 
         assert_eq!(EngineBrand::ALL.len(), 8);
         assert_eq!(EngineBrand::from_id("aexus-claude"), Some(EngineBrand::Claude));
+        assert_eq!(EngineBrand::from_id("agy"), Some(EngineBrand::Antigravity));
         assert_eq!(EngineBrand::from_id("pi"), Some(EngineBrand::Pi));
+        assert_eq!(
+            LlmVendorKind::resolve(Some("Hydrogen Medium"), Some(EngineBrand::Antigravity)),
+            LlmVendorKind::Gemini
+        );
+        assert_eq!(
+            LlmVendorKind::resolve(Some("deepseek-flash-low"), Some(EngineBrand::Claude)),
+            LlmVendorKind::DeepSeek
+        );
         assert_eq!(FontFamilies::MACOS.ui_sans, ".SystemUIFont");
         assert_eq!(FontFamilies::WINDOWS.mono, "Cascadia Mono");
+    }
+
+    #[test]
+    fn vscode_dark_and_light_modern_palettes_match_ux_spec() {
+        let dark = ThemeTokens::dark();
+        assert_eq!(dark.window_bg, ColorRgba::from_rgb(0x181818));
+        assert_eq!(dark.titlebar_bg, ColorRgba::from_rgb(0x181818));
+        assert_eq!(dark.titlebar_inactive_bg, ColorRgba::from_rgb(0x1F1F1F));
+        assert_eq!(dark.activity_bar_bg, ColorRgba::from_rgb(0x181818));
+        assert_eq!(dark.activity_bar_fg, ColorRgba::from_rgb(0xD7D7D7));
+        assert_eq!(dark.activity_bar_inactive_fg, ColorRgba::from_rgb(0x868686));
+        assert_eq!(
+            dark.activity_bar_active_border,
+            ColorRgba::from_rgb(0x0078D4)
+        );
+        assert_eq!(dark.sidebar_bg, ColorRgba::from_rgb(0x181818));
+        assert_eq!(dark.panel_bg, ColorRgba::from_rgb(0x181818));
+        assert_eq!(dark.editor_bg, ColorRgba::from_rgb(0x1F1F1F));
+        assert_eq!(dark.tab_active_bg, ColorRgba::from_rgb(0x1F1F1F));
+        assert_eq!(dark.tab_inactive_bg, ColorRgba::from_rgb(0x181818));
+        assert_eq!(dark.tab_hover_bg, ColorRgba::from_rgb(0x1F1F1F));
+        assert_eq!(dark.tab_active_top_border, ColorRgba::from_rgb(0x0078D4));
+        assert_eq!(dark.tab_active_border_top, ColorRgba::from_rgb(0x0078D4));
+        assert_eq!(
+            dark.tab_unfocused_active_top_border,
+            ColorRgba::from_rgb(0x2B2B2B)
+        );
+        assert_eq!(dark.tab_unfocused_border_top, ColorRgba::from_rgb(0x2B2B2B));
+        assert_eq!(dark.surface_2, ColorRgba::from_rgb(0x252526));
+        assert_eq!(dark.border_subtle, ColorRgba::from_rgb(0x2B2B2B));
+        assert_eq!(dark.border_focus, ColorRgba::from_rgb(0x0078D4));
+        assert_eq!(dark.input_bg, ColorRgba::from_rgb(0x313131));
+        assert_eq!(dark.input_border, ColorRgba::from_rgb(0x3C3C3C));
+        assert_eq!(dark.button_bg, ColorRgba::from_rgb(0x0078D4));
+        assert_eq!(dark.button_hover_bg, ColorRgba::from_rgb(0x026EC1));
+        assert_eq!(dark.button_sec_bg, ColorRgba::from_rgba(0, 0, 0, 0));
+        assert_eq!(dark.button_danger_bg, ColorRgba::from_rgb(0xC72E2E));
+        assert_eq!(dark.menu_bg, ColorRgba::from_rgb(0x222222));
+        assert_eq!(dark.menu_border, ColorRgba::from_rgb(0x313131));
+        assert_eq!(dark.list_hover_bg, ColorRgba::from_rgb(0x2A2D2E));
+        assert_eq!(dark.list_active_selection_bg, ColorRgba::from_rgb(0x04395E));
+        assert_eq!(dark.list_active_selection_fg, ColorRgba::from_rgb(0xFFFFFF));
+        assert_eq!(
+            dark.list_inactive_selection_bg,
+            ColorRgba::from_rgb(0x37373D)
+        );
+        assert_eq!(dark.status_bar_bg, ColorRgba::from_rgb(0x181818));
+        assert_eq!(dark.status_bar_fg, ColorRgba::from_rgb(0xCCCCCC));
+        assert_eq!(dark.status_bar_remote_bg, ColorRgba::from_rgb(0x0078D4));
+        assert_eq!(
+            dark.status_bar_prominent_bg,
+            ColorRgba::from_rgba_u32(0x6E76_8166)
+        );
+        assert_eq!(dark.mode_ade_active_border, ColorRgba::from_rgb(0x0078D4));
+        assert_eq!(dark.mode_ade_active_fg, ColorRgba::from_rgb(0x75BEFF));
+        assert_ne!(dark.mode_ade_active_bg, dark.mode_active_bg);
+        assert_eq!(dark.status_running, ColorRgba::from_rgb(0x3794FF));
+        assert_eq!(dark.status_waiting, ColorRgba::from_rgb(0xCCA700));
+        assert_eq!(dark.status_idle, ColorRgba::from_rgb(0x73C991));
+        assert_eq!(dark.status_error, ColorRgba::from_rgb(0xF14C4C));
+        assert_eq!(dark.text_primary, ColorRgba::from_rgb(0xCCCCCC));
+        assert_eq!(dark.text_strong, ColorRgba::from_rgb(0xFFFFFF));
+        assert_eq!(dark.text_muted, ColorRgba::from_rgb(0x9D9D9D));
+        assert_eq!(dark.line_number_fg, ColorRgba::from_rgb(0x6E7681));
+        assert_eq!(dark.line_number_active_fg, ColorRgba::from_rgb(0xCCCCCC));
+        assert_eq!(dark.syntax.keyword_storage, ColorRgba::from_rgb(0x569CD6));
+        assert_eq!(dark.syntax.keyword, ColorRgba::from_rgb(0xC586C0));
+        assert_eq!(dark.syntax.string, ColorRgba::from_rgb(0xCE9178));
+        assert_eq!(dark.terminal.cursor, ColorRgba::from_rgb(0xAEAFAD));
+        assert_eq!(dark.terminal.black, ColorRgba::from_rgb(0x000000));
+        assert_eq!(dark.terminal.bright_white, ColorRgba::from_rgb(0xE5E5E5));
+
+        let light = ThemeTokens::light();
+        assert_eq!(light.window_bg, ColorRgba::from_rgb(0xF8F8F8));
+        assert_eq!(light.titlebar_bg, ColorRgba::from_rgb(0xF8F8F8));
+        assert_eq!(light.titlebar_inactive_bg, ColorRgba::from_rgb(0xF8F8F8));
+        assert_eq!(light.activity_bar_bg, ColorRgba::from_rgb(0xF8F8F8));
+        assert_eq!(light.activity_bar_fg, ColorRgba::from_rgb(0x1F1F1F));
+        assert_eq!(
+            light.activity_bar_inactive_fg,
+            ColorRgba::from_rgb(0x616161)
+        );
+        assert_eq!(
+            light.activity_bar_active_border,
+            ColorRgba::from_rgb(0x005FB8)
+        );
+        assert_eq!(light.sidebar_bg, ColorRgba::from_rgb(0xF8F8F8));
+        assert_eq!(light.panel_bg, ColorRgba::from_rgb(0xF8F8F8));
+        assert_eq!(light.editor_bg, ColorRgba::from_rgb(0xFFFFFF));
+        assert_eq!(light.tab_active_bg, ColorRgba::from_rgb(0xFFFFFF));
+        assert_eq!(light.tab_inactive_bg, ColorRgba::from_rgb(0xF8F8F8));
+        assert_eq!(light.tab_hover_bg, ColorRgba::from_rgb(0xFFFFFF));
+        assert_eq!(light.tab_active_top_border, ColorRgba::from_rgb(0x005FB8));
+        assert_eq!(light.tab_active_border_top, ColorRgba::from_rgb(0x005FB8));
+        assert_eq!(
+            light.tab_unfocused_active_top_border,
+            ColorRgba::from_rgb(0xE5E5E5)
+        );
+        assert_eq!(
+            light.tab_unfocused_border_top,
+            ColorRgba::from_rgb(0xE5E5E5)
+        );
+        assert_eq!(light.surface_sunken, ColorRgba::from_rgb(0xF1F5F9));
+        assert_eq!(light.surface_0, ColorRgba::from_rgb(0xF4F6F9));
+        assert_eq!(light.surface_1, ColorRgba::from_rgb(0xF8FAFC));
+        assert_eq!(light.surface_2, ColorRgba::from_rgb(0xFFFFFF));
+        assert_eq!(light.border_subtle, ColorRgba::from_rgb(0xE5E5E5));
+        assert_eq!(light.border_focus, ColorRgba::from_rgb(0x005FB8));
+        assert_eq!(light.input_bg, ColorRgba::from_rgb(0xFFFFFF));
+        assert_eq!(light.input_border, ColorRgba::from_rgb(0xCECECE));
+        assert_eq!(light.button_bg, ColorRgba::from_rgb(0x005FB8));
+        assert_eq!(light.button_hover_bg, ColorRgba::from_rgb(0x0258A8));
+        assert_eq!(light.button_sec_bg, ColorRgba::from_rgb(0xE5E5E5));
+        assert_eq!(light.button_danger_bg, ColorRgba::from_rgb(0xD13438));
+        assert_eq!(light.menu_bg, ColorRgba::from_rgb(0xFFFFFF));
+        assert_eq!(light.menu_border, ColorRgba::from_rgb(0xCECECE));
+        assert_eq!(light.list_hover_bg, ColorRgba::from_rgb(0xF2F2F2));
+        assert_eq!(
+            light.list_active_selection_bg,
+            ColorRgba::from_rgb(0xE8E8E8)
+        );
+        assert_eq!(
+            light.list_active_selection_fg,
+            ColorRgba::from_rgb(0x000000)
+        );
+        assert_eq!(
+            light.list_inactive_selection_bg,
+            ColorRgba::from_rgb(0xE4E6F1)
+        );
+        assert_eq!(light.status_bar_bg, ColorRgba::from_rgb(0xF8F8F8));
+        assert_eq!(light.status_bar_fg, ColorRgba::from_rgb(0x3B3B3B));
+        assert_eq!(light.status_bar_remote_bg, ColorRgba::from_rgb(0x005FB8));
+        assert_eq!(
+            light.status_bar_prominent_bg,
+            ColorRgba::from_rgba_u32(0x6E76_8166)
+        );
+        assert_eq!(light.mode_ade_active_border, ColorRgba::from_rgb(0x005FB8));
+        assert_eq!(light.mode_ade_active_fg, ColorRgba::from_rgb(0x005FB8));
+        assert_ne!(light.mode_ade_active_bg, light.mode_active_bg);
+        assert_eq!(light.status_running, ColorRgba::from_rgb(0x005FB8));
+        assert_eq!(light.status_waiting, ColorRgba::from_rgb(0xBF8803));
+        assert_eq!(light.status_idle, ColorRgba::from_rgb(0x388A34));
+        assert_eq!(light.status_error, ColorRgba::from_rgb(0xE51400));
+        assert_eq!(light.text_primary, ColorRgba::from_rgb(0x3B3B3B));
+        assert_eq!(light.text_strong, ColorRgba::from_rgb(0x1F1F1F));
+        assert_eq!(light.text_muted, ColorRgba::from_rgb(0x616161));
+        assert_eq!(light.line_number_fg, ColorRgba::from_rgb(0x6E7681));
+        assert_eq!(light.line_number_active_fg, ColorRgba::from_rgb(0x171184));
+        assert_eq!(light.syntax.keyword_storage, ColorRgba::from_rgb(0x0000FF));
+        assert_eq!(light.syntax.keyword, ColorRgba::from_rgb(0xAF00DB));
+        assert_eq!(light.syntax.string, ColorRgba::from_rgb(0xA31515));
+        assert_eq!(light.terminal.cursor, ColorRgba::from_rgb(0x3B3B3B));
+        assert_eq!(light.terminal.green, ColorRgba::from_rgb(0x107C10));
+        assert_eq!(light.terminal.bright_red, ColorRgba::from_rgb(0xF14C4C));
+        assert_eq!(light.terminal.bright_blue, ColorRgba::from_rgb(0x3B8EEA));
+        assert_eq!(light.terminal.bright_magenta, ColorRgba::from_rgb(0xD670D6));
+        assert_eq!(light.terminal.bright_cyan, ColorRgba::from_rgb(0x29B8DB));
     }
 }

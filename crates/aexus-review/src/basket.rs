@@ -1,15 +1,15 @@
-//! Review Basket: reviewed-hunk tracking, anchored review notes, and Markdown/JSON export
-//! formatted for pasting or dropping directly into an AI session.
+//! Review Basket: reviewed-hunk tracking, file-level `Viewed` state, anchored review notes,
+//! and Markdown/JSON export with `file:line` + fenced code snippets for AI sessions.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use aexus_contract::{DiffHunkSummary, HunkId, ResourceId, ReviewNote, ReviewNoteId};
+use aexus_contract::{DiffHunkSummary, DiffScope, HunkId, ResourceId, ReviewNote, ReviewNoteId};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::diff::FileDiff;
+use crate::diff::{DiffLineKind, FileDiff};
 
 pub type ReviewedChangeCallback = Arc<dyn Fn(&HunkId, bool) + Send + Sync>;
 
@@ -30,12 +30,13 @@ pub struct ReviewBundleExport {
     pub hunk_summaries: Vec<DiffHunkSummary>,
 }
 
-/// Tracks reviewed diff hunks and anchored `ReviewNote`s across files.
+/// Tracks reviewed diff hunks, file-level `Viewed` status, and anchored `ReviewNote`s across files.
 #[derive(Default)]
 pub struct ReviewBasket {
     reviewed_hunks: BTreeSet<HunkId>,
     notes: Vec<ReviewNote>,
     on_reviewed_change: Option<ReviewedChangeCallback>,
+    pending_diff_target: Option<(ResourceId, DiffScope)>,
 }
 
 impl std::fmt::Debug for ReviewBasket {
@@ -44,6 +45,7 @@ impl std::fmt::Debug for ReviewBasket {
             .field("reviewed_hunks", &self.reviewed_hunks)
             .field("notes", &self.notes)
             .field("has_callback", &self.on_reviewed_change.is_some())
+            .field("pending_diff_target", &self.pending_diff_target)
             .finish()
     }
 }
@@ -60,7 +62,20 @@ impl ReviewBasket {
             reviewed_hunks: BTreeSet::new(),
             notes: Vec::new(),
             on_reviewed_change: Some(Arc::new(callback)),
+            pending_diff_target: None,
         }
+    }
+
+    /// Queues an explicit `(ResourceId, DiffScope)` jump target from SCM / Git Inspector views
+    /// so `MultibufferView` switches to the exact scope, uncollapses the file, and scrolls to its header
+    /// (including Deleted, Binary, 0-line Added/Renamed, and single-file repositories).
+    pub fn set_pending_diff_target(&mut self, target: Option<(ResourceId, DiffScope)>) {
+        self.pending_diff_target = target;
+    }
+
+    /// Consumes any queued `(ResourceId, DiffScope)` jump target.
+    pub fn take_pending_diff_target(&mut self) -> Option<(ResourceId, DiffScope)> {
+        self.pending_diff_target.take()
     }
 
     pub fn set_reviewed_callback(
@@ -68,6 +83,65 @@ impl ReviewBasket {
         callback: impl Fn(&HunkId, bool) + Send + Sync + 'static,
     ) {
         self.on_reviewed_change = Some(Arc::new(callback));
+    }
+
+    /// Synthetic hunk ID used when marking a 0-hunk file (binary / pure rename) as Viewed.
+    pub fn synthetic_file_hunk_id(resource: &ResourceId) -> HunkId {
+        HunkId::new(format!("file-viewed:{}", resource.to_uri()))
+    }
+
+    /// Returns `true` when every hunk in `file_diff` (or its synthetic file token if 0 hunks)
+    /// has been marked reviewed/viewed.
+    pub fn is_file_reviewed(&self, file_diff: &FileDiff) -> bool {
+        if file_diff.hunks.is_empty() {
+            let syn = Self::synthetic_file_hunk_id(&file_diff.resource);
+            self.is_reviewed(&syn)
+        } else {
+            file_diff
+                .hunks
+                .iter()
+                .all(|h| self.is_reviewed(&h.hunk_id))
+        }
+    }
+
+    /// Marks or unmarks all hunks in `file_diff` as reviewed/viewed, returning the list of
+    /// `(HunkId, reviewed)` transitions that changed so callers can persist them.
+    pub fn set_file_reviewed(
+        &mut self,
+        file_diff: &FileDiff,
+        reviewed: bool,
+    ) -> Vec<(HunkId, bool)> {
+        let mut transitions = Vec::new();
+        if file_diff.hunks.is_empty() {
+            let syn = Self::synthetic_file_hunk_id(&file_diff.resource);
+            let changed = if reviewed {
+                self.mark_reviewed(syn.clone())
+            } else {
+                self.unmark_reviewed(&syn)
+            };
+            if changed {
+                transitions.push((syn, reviewed));
+            }
+            return transitions;
+        }
+        for hunk in &file_diff.hunks {
+            let changed = if reviewed {
+                self.mark_reviewed(hunk.hunk_id.clone())
+            } else {
+                self.unmark_reviewed(&hunk.hunk_id)
+            };
+            if changed {
+                transitions.push((hunk.hunk_id.clone(), reviewed));
+            }
+        }
+        transitions
+    }
+
+    /// Toggles file-level `Viewed` state for `file_diff`, returning `(new_viewed, transitions)`.
+    pub fn toggle_file_reviewed(&mut self, file_diff: &FileDiff) -> (bool, Vec<(HunkId, bool)>) {
+        let next = !self.is_file_reviewed(file_diff);
+        let transitions = self.set_file_reviewed(file_diff, next);
+        (next, transitions)
     }
 
     /// Mark a hunk as reviewed. Returns `true` if it was newly marked.
@@ -109,6 +183,16 @@ impl ReviewBasket {
 
     pub fn reviewed_count(&self) -> usize {
         self.reviewed_hunks.len()
+    }
+
+    /// Returns `(note_count, distinct_file_count)` matching legacy `AdeDiffReviewBasketService::getSummary`.
+    pub fn summary_counts(&self) -> (usize, usize) {
+        let files: BTreeSet<(&str, &str)> = self
+            .notes
+            .iter()
+            .map(|n| (n.resource.host.as_str(), n.resource.path.as_str()))
+            .collect();
+        (self.notes.len(), files.len())
     }
 
     /// Add a new review note anchored to `(resource, hunk_id, line)`.
@@ -176,6 +260,7 @@ impl ReviewBasket {
             reviewed_hunks: snapshot.reviewed_hunks.into_iter().collect(),
             notes: snapshot.notes,
             on_reviewed_change: None,
+            pending_diff_target: None,
         }
     }
 
@@ -213,20 +298,28 @@ impl ReviewBasket {
         if self.notes.is_empty() {
             let _ = writeln!(out, "_No review notes recorded._");
         } else {
-            // Group notes deterministically by resource URI, sorted by line number.
+            // Group notes deterministically by canonical resource URI so local and remote files
+            // with identical POSIX paths never collide.
             let mut by_resource: BTreeMap<String, Vec<&ReviewNote>> = BTreeMap::new();
             for note in &self.notes {
                 by_resource
-                    .entry(note.resource.path.clone())
+                    .entry(note.resource.to_uri())
                     .or_default()
                     .push(note);
             }
 
             let _ = writeln!(out, "## Review Notes");
             let _ = writeln!(out);
-            for (path, mut group) in by_resource {
+            for (_uri, mut group) in by_resource {
                 group.sort_by_key(|n| (n.line, n.created_at));
-                let _ = writeln!(out, "### `{path}`");
+                let res = &group[0].resource;
+                let display_label = if res.is_local() {
+                    res.path.clone()
+                } else {
+                    res.to_uri()
+                };
+                let _ = writeln!(out, "### `{display_label}`");
+                let fence_lang = infer_code_fence_language(&res.path);
                 for note in group {
                     let hunk_tag = note
                         .hunk_id
@@ -234,6 +327,16 @@ impl ReviewBasket {
                         .map(|h| format!(" (hunk `{h}`)"))
                         .unwrap_or_default();
                     let _ = writeln!(out, "- **Line {}**{}: {}", note.line, hunk_tag, note.body);
+                    if let Some(diffs_slice) = diffs
+                        && let Some(snippet) = extract_note_snippet(diffs_slice, note)
+                    {
+                        let fence = markdown_code_fence(&snippet);
+                        let _ = writeln!(out, "  {fence}{fence_lang}");
+                        for s_line in snippet.lines() {
+                            let _ = writeln!(out, "  {s_line}");
+                        }
+                        let _ = writeln!(out, "  {fence}");
+                    }
                 }
                 let _ = writeln!(out);
             }
@@ -254,11 +357,7 @@ impl ReviewBasket {
                     } else {
                         " "
                     };
-                    let _ = writeln!(
-                        out,
-                        "  - [{mark}] `{}` {}",
-                        hunk.hunk_id, hunk.header
-                    );
+                    let _ = writeln!(out, "  - [{mark}] `{}` {}", hunk.hunk_id, hunk.header);
                 }
             }
         } else if !self.reviewed_hunks.is_empty() {
@@ -292,6 +391,116 @@ impl ReviewBasket {
     }
 }
 
+/// Infers Markdown code-fence language identifier from a file path (1:1 with legacy `EXT_TO_LANG`).
+pub fn infer_code_fence_language(path: &str) -> &'static str {
+    let ext = match std::path::Path::new(path).extension().and_then(|e| e.to_str()) {
+        Some(e) => e,
+        None => return "diff",
+    };
+    if ext.eq_ignore_ascii_case("rs") {
+        "rust"
+    } else if ext.eq_ignore_ascii_case("tsx") {
+        "tsx"
+    } else if ext.eq_ignore_ascii_case("ts") || ext.eq_ignore_ascii_case("mts") {
+        "ts"
+    } else if ext.eq_ignore_ascii_case("jsx") {
+        "jsx"
+    } else if ext.eq_ignore_ascii_case("js")
+        || ext.eq_ignore_ascii_case("mjs")
+        || ext.eq_ignore_ascii_case("cjs")
+    {
+        "js"
+    } else if ext.eq_ignore_ascii_case("py") {
+        "python"
+    } else if ext.eq_ignore_ascii_case("go") {
+        "go"
+    } else if ext.eq_ignore_ascii_case("java") {
+        "java"
+    } else if ext.eq_ignore_ascii_case("cpp")
+        || ext.eq_ignore_ascii_case("cc")
+        || ext.eq_ignore_ascii_case("hpp")
+    {
+        "cpp"
+    } else if ext.eq_ignore_ascii_case("c") || ext.eq_ignore_ascii_case("h") {
+        "c"
+    } else if ext.eq_ignore_ascii_case("swift") {
+        "swift"
+    } else if ext.eq_ignore_ascii_case("json") {
+        "json"
+    } else if ext.eq_ignore_ascii_case("toml") {
+        "toml"
+    } else if ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml") {
+        "yaml"
+    } else if ext.eq_ignore_ascii_case("css") {
+        "css"
+    } else if ext.eq_ignore_ascii_case("html") {
+        "html"
+    } else if ext.eq_ignore_ascii_case("sh") || ext.eq_ignore_ascii_case("zsh") {
+        "bash"
+    } else if ext.eq_ignore_ascii_case("sql") {
+        "sql"
+    } else if ext.eq_ignore_ascii_case("md") {
+        "markdown"
+    } else {
+        "diff"
+    }
+}
+
+fn extract_note_snippet(diffs: &[FileDiff], note: &ReviewNote) -> Option<String> {
+    let fd = diffs.iter().find(|d| d.resource == note.resource)?;
+    let hunk = if let Some(ref hid) = note.hunk_id {
+        fd.hunks.iter().find(|h| &h.hunk_id == hid)
+    } else {
+        fd.hunks.iter().find(|h| {
+            h.lines
+                .iter()
+                .any(|l| l.new_line == Some(note.line) || l.old_line == Some(note.line))
+        })
+    }?;
+
+    let center_idx = hunk
+        .lines
+        .iter()
+        .position(|l| l.new_line == Some(note.line))
+        .or_else(|| {
+            hunk.lines
+                .iter()
+                .position(|l| l.old_line == Some(note.line))
+        })
+        .unwrap_or(0);
+    let lo = center_idx.saturating_sub(1);
+    let hi = (center_idx + 2).min(hunk.lines.len());
+    let mut buf = String::new();
+    for dl in &hunk.lines[lo..hi] {
+        let pfx = match dl.kind {
+            DiffLineKind::Added => '+',
+            DiffLineKind::Removed => '-',
+            DiffLineKind::Context => ' ',
+        };
+        let _ = writeln!(buf, "{pfx}{}", dl.text);
+    }
+    let trimmed = buf.trim_end().to_owned();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+fn markdown_code_fence(snippet: &str) -> String {
+    let mut max_run = 0usize;
+    let mut cur_run = 0usize;
+    for b in snippet.bytes() {
+        if b == b'`' {
+            cur_run += 1;
+            max_run = max_run.max(cur_run);
+        } else {
+            cur_run = 0;
+        }
+    }
+    "`".repeat(max_run.saturating_add(1).max(3))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -308,13 +517,19 @@ mod tests {
         });
 
         let res = ResourceId::local("/repo/src/auth.rs");
-        let diff = compute_histogram_diff("fn check() -> bool { false }\n", "fn check() -> bool { true }\n", res.clone());
+        let diff = compute_histogram_diff(
+            "fn check() -> bool { false }\n",
+            "fn check() -> bool { true }\n",
+            res.clone(),
+        );
         let hunk_id = diff.hunks[0].hunk_id.clone();
 
         assert!(!basket.is_reviewed(&hunk_id));
+        assert!(!basket.is_file_reviewed(&diff));
         assert!(basket.mark_reviewed(hunk_id.clone()));
         assert!(!basket.mark_reviewed(hunk_id.clone())); // idempotent
         assert!(basket.is_reviewed(&hunk_id));
+        assert!(basket.is_file_reviewed(&diff));
         assert_eq!(basket.reviewed_count(), 1);
 
         let note1 = basket.add_note(
@@ -330,6 +545,7 @@ mod tests {
             "Extract magic timeout into constant",
         );
         assert_eq!(basket.list_notes().len(), 2);
+        assert_eq!(basket.summary_counts(), (2, 2));
         assert_eq!(basket.notes_for_hunk(&hunk_id).len(), 1);
         assert_eq!(basket.notes_for_resource(&res).len(), 1);
 
@@ -338,6 +554,8 @@ mod tests {
         assert!(md.contains("# Code Review Basket"));
         assert!(md.contains("Hunks reviewed: 1/1"));
         assert!(md.contains("Verify auth bypass is intentional in test mode"));
+        assert!(md.contains("```rust"));
+        assert!(md.contains("+fn check() -> bool { true }"));
         assert!(md.contains("Extract magic timeout into constant"));
         assert!(md.contains(&format!("- [x] `{hunk_id}`")));
 

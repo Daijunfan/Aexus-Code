@@ -445,11 +445,19 @@ fn omni_jump_fuzzy_ranking_and_multi_source_index() {
         exit_code: None,
         attached_cell: Some(0),
         unread_output: false,
+        kind: Default::default(),
+        pid: None,
+        started_at_ms: 0,
+        last_output_at_ms: 0,
+        last_input_at_ms: 0,
+        last_bell_at_ms: None,
     }]);
 
     index.set_sessions(&[SessionSummary {
         id: SessionId::new("sess-1"),
         title: "Refactor Worktree Manager".into(),
+        original_title: None,
+        custom_title: None,
         engine: EngineKind::Claude,
         model: Some("deepseek-flash".into()),
         effort: None,
@@ -457,6 +465,14 @@ fn omni_jump_fuzzy_ranking_and_multi_source_index() {
         cwd: root.to_string_lossy().into_owned(),
         state: SessionState::Idle,
         pinned: false,
+        hidden: false,
+        hidden_at_ms: None,
+        workspace_id: None,
+        source_path: None,
+        runtime_mode: None,
+        pty_terminal_id: None,
+        pid: None,
+        last_activity_at_ms: None,
         context_used_tokens: 0,
         context_window_tokens: 200_000,
         external_session_id: None,
@@ -490,4 +506,253 @@ fn omni_jump_fuzzy_ranking_and_multi_source_index() {
     // Limit respected
     let limited = index.query("", 3);
     assert_eq!(limited.len(), 3);
+}
+
+#[test]
+fn omni_jump_prefixes_line_jump_highlights_mru_dedup_and_keycaps() {
+    use aexus_contract::JumpItem;
+    use aexus_fs::omni_jump::{
+        OmniPrefix, command_shortcut_keycaps, fuzzy_highlight_byte_ranges, parse_omni_query,
+    };
+
+    // 1. `:line` and `:line:col` Go-to-Line parsing
+    let g1 = parse_omni_query(":42");
+    assert_eq!(g1.prefix, OmniPrefix::GoToLine);
+    assert_eq!(g1.target_line, Some(42));
+    assert_eq!(g1.target_column, None);
+
+    let g2 = parse_omni_query(":128:9");
+    assert_eq!(g2.prefix, OmniPrefix::GoToLine);
+    assert_eq!(g2.target_line, Some(128));
+    assert_eq!(g2.target_column, Some(9));
+
+    // 2. `file:line` and `file:line:col` parsing (preserving Windows drive letters)
+    let f1 = parse_omni_query("workbench.rs:512");
+    assert_eq!(f1.prefix, OmniPrefix::All);
+    assert_eq!(f1.filter_text, "workbench.rs");
+    assert_eq!(f1.target_line, Some(512));
+    assert_eq!(f1.target_column, None);
+
+    let f2 = parse_omni_query("/src/omni_jump.rs:88:4");
+    assert_eq!(f2.prefix, OmniPrefix::Files);
+    assert_eq!(f2.filter_text, "src/omni_jump.rs");
+    assert_eq!(f2.target_line, Some(88));
+    assert_eq!(f2.target_column, Some(4));
+
+    let win = parse_omni_query("C:/repo/main.rs:25");
+    assert_eq!(win.filter_text, "C:/repo/main.rs");
+    assert_eq!(win.target_line, Some(25));
+
+    // 3. `@`, `$`, `~`, `%`, `>` prefixes matching legacy `adeOmniJump.ts`
+    assert_eq!(parse_omni_query("@claude").prefix, OmniPrefix::Sessions);
+    assert_eq!(parse_omni_query("$bupt").prefix, OmniPrefix::Hosts);
+    assert_eq!(parse_omni_query("~feat").prefix, OmniPrefix::Workspaces);
+    assert_eq!(parse_omni_query("%zsh").prefix, OmniPrefix::Terminals);
+    assert_eq!(parse_omni_query("> zoom").prefix, OmniPrefix::Commands);
+
+    // 4. Fuzzy character highlight byte ranges (camelCase + CJK UTF-8 boundary safety)
+    let camel_ranges = fuzzy_highlight_byte_ranges("oj", "OmniJump.rs");
+    let highlighted: String = camel_ranges
+        .iter()
+        .map(|r| &("OmniJump.rs"[r.clone()]))
+        .collect();
+    assert_eq!(highlighted, "OJ");
+
+    let cjk = "中文搜索测试_main.rs";
+    let cjk_ranges = fuzzy_highlight_byte_ranges("搜索rs", cjk);
+    assert!(!cjk_ranges.is_empty());
+    for r in &cjk_ranges {
+        assert!(cjk.is_char_boundary(r.start) && cjk.is_char_boundary(r.end));
+    }
+
+    // 5. MRU open-tab deduplication & priority boosting + `file:line` query filtering
+    let dir = TempDir::new("omni-mru");
+    let root = dir.path();
+    let alpha = root.join("src/alpha.rs");
+    let beta = root.join("src/beta.rs");
+    write_string_atomic(&alpha, "fn alpha() {}\n").unwrap();
+    write_string_atomic(&beta, "fn beta() {}\n").unwrap();
+
+    let mut idx = OmniJumpIndex::with_builtin_commands();
+    idx.index_workspace(root).unwrap();
+
+    let beta_uri = local_resource(&beta).to_uri();
+    let untitled_uri = local_resource(Path::new("Untitled-1")).to_uri();
+    idx.set_open_and_recent_files(
+        std::slice::from_ref(&beta_uri),
+        vec![
+            JumpItem {
+                kind: JumpItemKind::File,
+                title: "beta.rs".into(),
+                subtitle: Some("src".into()),
+                target_uri: beta_uri.clone(),
+                score: 0,
+            },
+            JumpItem {
+                kind: JumpItemKind::File,
+                title: "Untitled-1".into(),
+                subtitle: Some("Unsaved Buffer".into()),
+                target_uri: untitled_uri.clone(),
+                score: 0,
+            },
+        ],
+    );
+
+    let all_empty = idx.query("", 50);
+    // `beta.rs` must appear FIRST (MRU rank 0) and MUST NOT be duplicated!
+    assert_eq!(all_empty[0].target_uri, beta_uri);
+    assert_eq!(
+        all_empty.iter().filter(|i| i.target_uri == beta_uri).count(),
+        1
+    );
+    assert!(all_empty.iter().any(|i| i.target_uri == untitled_uri));
+
+    // `beta.rs:10` still matches `beta.rs` cleanly!
+    let line_hits = idx.query("beta.rs:10", 5);
+    assert_eq!(line_hits.len(), 1);
+    assert_eq!(line_hits[0].title, "beta.rs");
+
+    // 6. Built-in command shortcuts
+    assert_eq!(
+        command_shortcut_keycaps("aexus-cmd://app.toggle-mode", true),
+        &["⌥", "⌘", "A"]
+    );
+    assert_eq!(
+        command_shortcut_keycaps("aexus-cmd://editor.goto-line", true),
+        &["⌃", "G"]
+    );
+    assert_eq!(
+        command_shortcut_keycaps("aexus-cmd://tab.close-all", true),
+        &["⌘K", "⌘W"]
+    );
+    assert_eq!(
+        command_shortcut_keycaps("aexus-cmd://nav.back", true),
+        &["⌃", "-"]
+    );
+}
+
+#[test]
+fn dir_git_status_bubbling_whole_word_search_and_watcher_noise_filter() {
+    use std::collections::HashMap;
+    use aexus_fs::search::{SearchOptions, find_line_match_ranges, search_workspace_with_options};
+    use aexus_fs::tree::build_dir_git_status_map;
+    use aexus_fs::watcher::is_ignored_watch_path;
+
+    // 1. O(1) ancestor directory git status bubbling (`Ignored` never taints parent folder)
+    let mut file_map = HashMap::new();
+    file_map.insert("crates/aexus-ui/src/omni_jump.rs".to_owned(), GitFileStatus::Modified);
+    file_map.insert("crates/aexus-ui/src/new.rs".to_owned(), GitFileStatus::Untracked);
+    file_map.insert("docs/ignored.log".to_owned(), GitFileStatus::Ignored);
+
+    let dir_map = build_dir_git_status_map(&file_map);
+    assert_eq!(dir_map.get("crates/aexus-ui/src"), Some(&GitFileStatus::Modified));
+    assert_eq!(dir_map.get("crates/aexus-ui"), Some(&GitFileStatus::Modified));
+    assert_eq!(dir_map.get("crates"), Some(&GitFileStatus::Modified));
+    assert_eq!(dir_map.get("docs"), None);
+
+    // 2. Whole-word search & line match highlight ranges
+    let dir = TempDir::new("whole-word");
+    write_string_atomic(
+        dir.path().join("code.rs"),
+        "let cat = category + cat;\n",
+    )
+    .unwrap();
+    let ww_opts = SearchOptions::new("cat", false, 20).with_whole_word(true);
+    let hits = search_workspace_with_options(dir.path(), &ww_opts).unwrap();
+    assert_eq!(hits.len(), 1);
+    let ranges = find_line_match_ranges(&hits[0].line_text, &ww_opts);
+    assert_eq!(ranges.len(), 2); // matches the two standalone `cat` tokens, not `category`!
+
+    // 3. Watcher noise filtering
+    assert!(is_ignored_watch_path(Path::new("/repo/.git/index.lock")));
+    assert!(is_ignored_watch_path(Path::new("/repo/target/debug/deps")));
+    assert!(is_ignored_watch_path(Path::new("/repo/src/.main.rs.aexus-tmp.123.1")));
+    assert!(is_ignored_watch_path(Path::new("/repo/.DS_Store")));
+    assert!(!is_ignored_watch_path(Path::new("/repo/crates/aexus-fs/src/tree.rs")));
+}
+
+#[test]
+fn omni_jump_50k_items_perf_regression_and_ranking() {
+    use aexus_contract::{JumpItem, JumpItemKind};
+    use std::time::Instant;
+
+    let mut files = Vec::with_capacity(50_003);
+    for i in 0..50_000usize {
+        let dir = format!("packages/mod_{:02}/sub_{:02}", i % 50, (i / 50) % 40);
+        let title = format!("component_{i:05}.rs");
+        let target_uri = format!("file:///workspace/{dir}/{title}");
+        files.push(JumpItem {
+            kind: JumpItemKind::File,
+            title,
+            subtitle: Some(dir),
+            target_uri,
+            score: 0,
+        });
+    }
+    files.push(JumpItem {
+        kind: JumpItemKind::File,
+        title: "omni_jump.rs".into(),
+        subtitle: Some("crates/aexus-fs/src".into()),
+        target_uri: "file:///workspace/crates/aexus-fs/src/omni_jump.rs".into(),
+        score: 0,
+    });
+    files.push(JumpItem {
+        kind: JumpItemKind::File,
+        title: "workbench.rs".into(),
+        subtitle: Some("crates/aexus-ui/src".into()),
+        target_uri: "file:///workspace/crates/aexus-ui/src/workbench.rs".into(),
+        score: 0,
+    });
+    files.push(JumpItem {
+        kind: JumpItemKind::File,
+        title: "架构设计.md".into(),
+        subtitle: Some("docs".into()),
+        target_uri: "file:///workspace/docs/架构设计.md".into(),
+        score: 0,
+    });
+
+    let mut index = OmniJumpIndex::with_builtin_commands();
+    index.set_files(files);
+
+    // 1. Subsequence fuzzy query over 50k items
+    let t0 = Instant::now();
+    let hits = index.query("omnijump", 25);
+    let fuzzy_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    assert!(!hits.is_empty());
+    assert_eq!(hits[0].title, "omni_jump.rs");
+
+    // 2. Multi-token query over 50k items
+    let t1 = Instant::now();
+    let multi = index.query("fs omni", 25);
+    let multi_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    assert!(!multi.is_empty());
+    assert_eq!(multi[0].title, "omni_jump.rs");
+
+    // 3. Empty query top-K selection over 50k items (must NOT clone all 50k!)
+    let t2 = Instant::now();
+    let empty = index.query("", 25);
+    let empty_ms = t2.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(empty.len(), 25);
+
+    // 4. Unicode query over 50k items
+    let uni = index.query("架构", 10);
+    assert_eq!(uni.len(), 1);
+    assert_eq!(uni[0].title, "架构设计.md");
+
+    eprintln!(
+        "[perf] OmniJump 50k items: fuzzy={fuzzy_ms:.2}ms, multi={multi_ms:.2}ms, empty_top25={empty_ms:.2}ms"
+    );
+
+    #[cfg(not(debug_assertions))]
+    {
+        assert!(fuzzy_ms < 5.0, "release fuzzy query took {fuzzy_ms:.2}ms");
+        assert!(multi_ms < 10.0, "release multi query took {multi_ms:.2}ms");
+        assert!(empty_ms < 5.0, "release empty query took {empty_ms:.2}ms");
+    }
+    #[cfg(debug_assertions)]
+    {
+        assert!(fuzzy_ms < 100.0, "debug fuzzy query took {fuzzy_ms:.2}ms");
+        assert!(multi_ms < 150.0, "debug multi query took {multi_ms:.2}ms");
+        assert!(empty_ms < 100.0, "debug empty query took {empty_ms:.2}ms");
+    }
 }

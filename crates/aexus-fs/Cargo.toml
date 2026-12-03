@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 aexus-contract.workspace = true
+aexus-design.workspace = true
 ignore.workspace = true
 grep-searcher.workspace = true
 grep-regex.workspace = true
@@ -14,9 +15,7 @@ grep-matcher = "0.1.9"
 notify.workspace = true
 tokio.workspace = true
 serde.workspace = true
-serde_json.workspace = true
 anyhow.workspace = true
-thiserror.workspace = true
 tracing.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]

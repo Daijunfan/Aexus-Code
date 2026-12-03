@@ -93,9 +93,9 @@ fn vt_actor_parses_ansi_styles_title_and_dirty_rows() {
 
     let h_cell = &snap1.rows_data[0].cells[0];
     assert_eq!(h_cell.ch, 'H');
-    assert!(h_cell.bold);
-    assert!(h_cell.italic);
-    assert!(h_cell.underline);
+    assert!(h_cell.bold());
+    assert!(h_cell.italic());
+    assert!(h_cell.underline());
     assert_eq!(h_cell.fg, TerminalColor::Rgb { r: 12, g: 34, b: 56 });
     assert_eq!(h_cell.bg, TerminalColor::Rgb { r: 90, g: 80, b: 70 });
 
@@ -469,8 +469,8 @@ fn transactional_switch_terminal_host_failure_keeps_original_alive() {
 
     let err2 = registry.switch_terminal_host_with_options(
         &original.id,
-        HostId::new("unreachable-host"),
-        Some("/srv/app".to_owned()),
+        HostId::local(),
+        None,
         Some(failing_prog),
         Duration::from_millis(250),
     );
@@ -553,6 +553,74 @@ fn ssh_command_builder_formats_interactive_tt_and_cwd() {
     assert!(
         argv.last()
             .unwrap()
-            .contains("cd '/srv/my app' && exec \"${SHELL:-/bin/sh}\" -l")
+            .contains("cd -- '/srv/my app' && exec \"${SHELL:-/bin/sh}\" -l")
     );
+
+    // Tilde-prefixed remote cwd must expand $HOME cleanly without single-quoting '~'
+    let cmd_tilde = build_ssh_command(&spec.id, Some(&spec), Some("~/work/my repo"));
+    let argv_tilde: Vec<String> = cmd_tilde
+        .get_argv()
+        .iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        argv_tilde
+            .last()
+            .unwrap()
+            .contains("cd -- \"$HOME\"/'work/my repo' && exec \"${SHELL:-/bin/sh}\" -l"),
+        "expected HOME-expanded tilde path, got: {:?}",
+        argv_tilde.last()
+    );
+
+    // Bare '~' omits redundant cd
+    let cmd_home = build_ssh_command(&spec.id, Some(&spec), Some("~"));
+    let argv_home: Vec<String> = cmd_home
+        .get_argv()
+        .iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(argv_home.last().unwrap(), "deploy@10.0.0.12");
+}
+
+#[test]
+fn registry_swap_cells_and_kill_auto_reattaches_background_session() {
+    let mut registry = TerminalRegistry::new();
+    registry.set_grid(1, 2).expect("1x2 grid");
+
+    let t0 = registry
+        .spawn(SpawnTerminalRequest {
+            title: Some("First".to_owned()),
+            cell_index: Some(0),
+            program_override: Some(lightweight_shell_override()),
+            ..Default::default()
+        })
+        .expect("spawn t0")
+        .id;
+    let t1 = registry
+        .spawn(SpawnTerminalRequest {
+            title: Some("Second".to_owned()),
+            cell_index: Some(1),
+            program_override: Some(lightweight_shell_override()),
+            ..Default::default()
+        })
+        .expect("spawn t1")
+        .id;
+    let bg = registry
+        .spawn(SpawnTerminalRequest {
+            title: Some("Background".to_owned()),
+            cell_index: None,
+            program_override: Some(lightweight_shell_override()),
+            ..Default::default()
+        })
+        .expect("spawn bg")
+        .id;
+
+    registry.swap_cells(0, 1).expect("swap cells 0 and 1");
+    assert_eq!(registry.get(&t0).unwrap().attached_cell, Some(1));
+    assert_eq!(registry.get(&t1).unwrap().attached_cell, Some(0));
+
+    // Killing cell 0's session automatically promotes detached bg into cell 0!
+    registry.kill(&t1).expect("kill t1");
+    assert_eq!(registry.get(&bg).unwrap().attached_cell, Some(0));
+    assert_eq!(registry.get(&t0).unwrap().attached_cell, Some(1));
 }

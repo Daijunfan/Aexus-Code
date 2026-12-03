@@ -2,6 +2,7 @@
 //! for all Aexus Code crates. Zero GPUI dependencies.
 
 pub mod app;
+pub mod cache;
 pub mod editor;
 pub mod host;
 pub mod ids;
@@ -15,8 +16,10 @@ pub const CRATE_NAME: &str = "aexus-contract";
 
 pub use app::{
     AppLayoutState, AppStatusSnapshot, CenterViewKind, LayoutPreset, ModeLayoutMemory, PanelId,
-    ParseVariantError, ThemeKind, WorkbenchMode,
+    ParseVariantError, ThemeKind, UiBoundsRect, UiInputModifiers, UiInspectSnapshot, UiKeyInput,
+    UiMouseButton, UiMouseEventKind, UiMouseInput, WorkbenchMode,
 };
+pub use cache::TwoGenCache;
 pub use editor::{
     DEFAULT_EXCERPT_CONTEXT_LINES, DiffHunkSummary, DiffScope, EditorTabSummary,
     ExcerptSliceRequest, LineEnding, ReviewNote, SaveFileOutcome,
@@ -28,20 +31,22 @@ pub use ids::{
     DocRevision, DocumentId, HostId, HunkId, LayoutEpoch, ResourceId, ReviewNoteId, SessionId,
     SurfaceId, TerminalId, UriParseError, WorkspaceId,
 };
-pub use ipc::{IpcCommand, IpcRequest, IpcResponse, default_ipc_socket_path};
+pub use ipc::{IpcCommand, IpcRequest, IpcResponse, IpcStreamFrame, default_ipc_socket_path};
 pub use session::{
-    ContextChip, ContextChipKind, EngineKind, EngineProbeStatus, ModelDescriptor,
-    ParseEngineKindError, ParseThinkingEffortError, SessionEvent, SessionEventKind, SessionState,
-    SessionSummary, ThinkingEffort,
+    ActiveSessionActivity, ActiveSessionSnapshot, ContextChip, ContextChipKind, EngineKind,
+    EngineProbeStatus, ModelDescriptor, ParseEngineKindError, ParseSessionRuntimeModeError,
+    ParseThinkingEffortError, SessionEvent, SessionEventKind, SessionOverrideRecord,
+    SessionRuntimeMode, SessionState, SessionSummary, ThinkingEffort,
 };
 pub use surface::{SurfaceDescriptor, SurfaceMountState};
 pub use terminal::{
     TERMINAL_GRID_MAX_CELLS, TERMINAL_GRID_MAX_DIM, TERMINAL_GRID_MIN_DIM,
-    TerminalCellAssignment, TerminalGridError, TerminalGridSpec, TerminalRouteContext,
-    TerminalRoutingLevel, TerminalSummary,
+    TerminalCellAssignment, TerminalGridError, TerminalGridSpec, TerminalKind,
+    TerminalRouteContext, TerminalRoutingLevel, TerminalSummary,
 };
 pub use workspace::{
-    FileEntry, GitFileStatus, JumpItem, JumpItemKind, SearchMatch, WorkspaceFolder, WorktreeInfo,
+    AdeSessionGroup, FileEntry, GitFileStatus, JumpItem, JumpItemKind, SearchMatch,
+    WorkspaceFolder, WorkspaceGitStatusSummary, WorkspaceListItem, WorktreeInfo,
 };
 
 #[cfg(test)]
@@ -67,6 +72,36 @@ mod tests {
         let localhost = ResourceId::from_uri("file://localhost/tmp/test.txt").unwrap();
         assert!(localhost.is_local());
         assert_eq!(localhost.path, "/tmp/test.txt");
+
+        // Fragment/query suffixes are stripped while encoded %23/%3F roundtrip intact
+        let with_frag = ResourceId::from_uri("file:///Users/dev/src/lib.rs?line=10#L42").unwrap();
+        assert_eq!(with_frag.path, "/Users/dev/src/lib.rs");
+        let literal_special = ResourceId::local("/Users/dev/c#_notes/what?.md");
+        let special_uri = literal_special.to_uri();
+        assert_eq!(special_uri, "file:///Users/dev/c%23_notes/what%3F.md");
+        assert_eq!(ResourceId::from_uri(&special_uri).unwrap(), literal_special);
+
+        // Windows VS Code %3A / backslash normalization & control-byte safety
+        let vscode_win = ResourceId::from_uri("file:///c%3A%5CUsers%5Cdev%5Cmain.rs#L1").unwrap();
+        assert_eq!(vscode_win.path, "c:/Users/dev/main.rs");
+        let ctrl_res = ResourceId::local("/tmp/line\nbreak\tfile.txt");
+        let ctrl_uri = ctrl_res.to_uri();
+        assert!(!ctrl_uri.contains('\n') && !ctrl_uri.contains('\t'));
+        assert_eq!(ResourceId::from_uri(&ctrl_uri).unwrap(), ctrl_res);
+
+        // Non-localhost UNC host starting with "localhost" must not lose prefix
+        let unc = ResourceId::from_uri("file://localhostname/share/doc.rs").unwrap();
+        assert_eq!(unc.path, "localhostname/share/doc.rs");
+
+        // Unix IPC socket fallback when HOME is empty or has trailing slash
+        assert_eq!(
+            ipc::resolve_unix_ipc_socket_path(Some("")),
+            "/tmp/.aexus-code/aexus-code.sock"
+        );
+        assert_eq!(
+            ipc::resolve_unix_ipc_socket_path(Some("/Users/djf/")),
+            "/Users/djf/.aexus-code/aexus-code.sock"
+        );
     }
 
     #[test]
@@ -273,6 +308,7 @@ mod tests {
             },
             IpcCommand::EngineProbe {
                 engine: Some(EngineKind::Antigravity),
+                force: false,
             },
             IpcCommand::SessionCreate {
                 engine: EngineKind::Claude,
@@ -317,5 +353,390 @@ mod tests {
 
         let sock = default_ipc_socket_path();
         assert!(!sock.is_empty());
+    }
+
+    #[test]
+    fn extended_ipc_commands_and_legacy_defaults_roundtrip() {
+        let extended = vec![
+            IpcCommand::AppSetZoom {
+                zoom_percent: Some(120),
+                delta: None,
+            },
+            IpcCommand::AppFocus {
+                panel: Some(PanelId::Left),
+            },
+            IpcCommand::AppInspect {
+                include_bounds: true,
+            },
+            IpcCommand::UiMouse(UiMouseInput {
+                kind: UiMouseEventKind::Down,
+                x: 120.5,
+                y: 44.0,
+                button: Some(UiMouseButton::Left),
+                click_count: Some(1),
+                dx: None,
+                dy: None,
+                modifiers: UiInputModifiers {
+                    platform: true,
+                    ..UiInputModifiers::default()
+                },
+            }),
+            IpcCommand::UiKey(UiKeyInput {
+                key: "p".into(),
+                text: None,
+                modifiers: UiInputModifiers {
+                    platform: true,
+                    ..UiInputModifiers::default()
+                },
+            }),
+            IpcCommand::UiResize {
+                width: 1440,
+                height: 900,
+            },
+            IpcCommand::UiScreenshot {
+                path: "/tmp/shot01.png".into(),
+                settle_ms: Some(120),
+            },
+            IpcCommand::UiPtyRead {
+                session_id: SessionId::new("sess-1"),
+                tail_lines: Some(40),
+            },
+            IpcCommand::WorkspaceRename {
+                workspace_id: WorkspaceId::new("ws-1"),
+                name: "Renamed".into(),
+            },
+            IpcCommand::WorkspaceReorder {
+                ordered_ids: vec![WorkspaceId::new("ws-2"), WorkspaceId::new("ws-1")],
+            },
+            IpcCommand::WorkspaceSetCollapsed {
+                workspace_id: WorkspaceId::new("ws-1"),
+                collapsed: true,
+            },
+            IpcCommand::WorkspaceFocus {
+                workspace_id: Some(WorkspaceId::new("ws-1")),
+            },
+            IpcCommand::WorkspaceGitStatus {
+                workspace_id: Some(WorkspaceId::new("ws-1")),
+                dir: None,
+            },
+            IpcCommand::WorkspaceFsMutate {
+                op: "mkdir".into(),
+                path: "/tmp/demo".into(),
+                new_path: None,
+                content: None,
+            },
+            IpcCommand::SessionDiscover {
+                host: Some("local".into()),
+                workspace_id: None,
+                cwd: Some("/tmp".into()),
+                force: true,
+            },
+            IpcCommand::SessionList {
+                engine: Some(EngineKind::Claude),
+                cwd: None,
+                include_hidden: true,
+                hidden_only: false,
+                active_only: false,
+                workspace_id: Some(WorkspaceId::new("ws-1")),
+            },
+            IpcCommand::SessionListActive {
+                engine: None,
+                host: Some(HostId::local()),
+                workspace_id: None,
+            },
+            IpcCommand::SessionOpenNative {
+                session_id: SessionId::new("sess-1"),
+                cols: Some(120),
+                rows: Some(40),
+                focus: true,
+            },
+            IpcCommand::SessionPtyWrite {
+                session_id: SessionId::new("sess-1"),
+                data: "hello\r".into(),
+            },
+            IpcCommand::SessionPtyRead {
+                session_id: SessionId::new("sess-1"),
+                lines: Some(50),
+            },
+            IpcCommand::SessionPtyResize {
+                session_id: SessionId::new("sess-1"),
+                cols: 140,
+                rows: 42,
+            },
+            IpcCommand::SessionDetachUi {
+                session_id: SessionId::new("sess-1"),
+            },
+            IpcCommand::SessionKill {
+                session_id: SessionId::new("sess-1"),
+            },
+            IpcCommand::SessionRestartNative {
+                session_id: SessionId::new("sess-1"),
+            },
+            IpcCommand::SessionHide {
+                session_id: SessionId::new("sess-1"),
+                workspace_id: Some(WorkspaceId::new("ws-1")),
+                stop: false,
+            },
+            IpcCommand::SessionRestore {
+                session_id: None,
+                all: true,
+                workspace_id: Some(WorkspaceId::new("ws-1")),
+            },
+            IpcCommand::SessionAssignWorkspace {
+                session_id: SessionId::new("sess-1"),
+                workspace_id: WorkspaceId::new("ws-1"),
+                group_id: Some("grp-1".into()),
+            },
+            IpcCommand::SessionSetMode {
+                session_id: SessionId::new("sess-1"),
+                mode: "plan".into(),
+            },
+            IpcCommand::SessionClearHistory {
+                session_id: SessionId::new("sess-1"),
+            },
+            IpcCommand::SessionSubscribe {
+                session_id: SessionId::new("sess-1"),
+                since_seq: 12,
+            },
+            IpcCommand::SessionRename {
+                session_id: SessionId::new("sess-1"),
+                title: "Auth Fix".into(),
+                reset: false,
+                sync_native: true,
+            },
+            IpcCommand::SessionDelete {
+                session_id: SessionId::new("sess-1"),
+                permanent: true,
+                force_local_only: false,
+            },
+            IpcCommand::EngineDoctor {
+                engine: Some(EngineKind::Dsh),
+            },
+            IpcCommand::EditorCloseAll,
+            IpcCommand::EditorReopenClosed,
+            IpcCommand::EditorNewUntitled {
+                name: Some("scratch.rs".into()),
+                content: Some("fn main() {}\n".into()),
+            },
+            IpcCommand::TerminalList {
+                include_agents: true,
+            },
+            IpcCommand::TerminalClear {
+                terminal_id: TerminalId::new("term-1"),
+            },
+            IpcCommand::TerminalScroll {
+                terminal_id: TerminalId::new("term-1"),
+                delta: Some(-20),
+                top: false,
+                bottom: false,
+            },
+            IpcCommand::TerminalSwitchHost {
+                terminal_id: TerminalId::new("term-1"),
+                host: HostId::new("prod-1"),
+                cwd: Some("/srv".into()),
+            },
+            IpcCommand::TerminalSwapCells {
+                cell_a: 0,
+                cell_b: 1,
+            },
+            IpcCommand::TerminalDetachCell { cell_index: 1 },
+            IpcCommand::HostListFiles {
+                host: HostId::new("prod-1"),
+                path: "/srv".into(),
+                fresh: true,
+            },
+            IpcCommand::HostReadFile {
+                host: HostId::new("prod-1"),
+                path: "/srv/app.toml".into(),
+            },
+            IpcCommand::HostWriteFile {
+                host: HostId::new("prod-1"),
+                path: "/srv/app.toml".into(),
+                content: "ok = true\n".into(),
+            },
+            IpcCommand::HostCopy {
+                src: "file:///tmp/a".into(),
+                dst: "aexus-ssh://prod-1/tmp/a".into(),
+            },
+            IpcCommand::HostSetKeyPolicy {
+                host: HostId::new("prod-1"),
+                policy: "accept-new".into(),
+            },
+            IpcCommand::DiagMetrics,
+            IpcCommand::DiagDoctor,
+        ];
+
+        for cmd in extended {
+            let req = IpcRequest::with_id("req-ext", cmd);
+            let encoded = serde_json::to_string(&req).unwrap();
+            let decoded: IpcRequest = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, req);
+        }
+
+        // Legacy JSON payloads omit new #[serde(default)] fields and still decode cleanly.
+        let legacy_term: IpcCommand = serde_json::from_str(r#"{"op":"terminal_list"}"#).unwrap();
+        assert_eq!(
+            legacy_term,
+            IpcCommand::TerminalList {
+                include_agents: false
+            }
+        );
+        let legacy_del: IpcCommand =
+            serde_json::from_str(r#"{"op":"session_delete","session_id":"s-1"}"#).unwrap();
+        assert_eq!(
+            legacy_del,
+            IpcCommand::SessionDelete {
+                session_id: SessionId::new("s-1"),
+                permanent: false,
+                force_local_only: false,
+            }
+        );
+        let legacy_list: IpcCommand = serde_json::from_str(r#"{"op":"session_list"}"#).unwrap();
+        assert_eq!(
+            legacy_list,
+            IpcCommand::SessionList {
+                engine: None,
+                cwd: None,
+                include_hidden: false,
+                hidden_only: false,
+                active_only: false,
+                workspace_id: None,
+            }
+        );
+    }
+
+    #[test]
+    fn session_terminal_workspace_and_inspect_models() {
+        // SessionSummary effective_title + legacy JSON compatibility
+        let legacy_session_json = serde_json::json!({
+            "id": "s-1",
+            "title": "Auto Title",
+            "engine": "claude",
+            "model": null,
+            "effort": null,
+            "host": "local",
+            "cwd": "/tmp",
+            "state": "idle",
+            "pinned": false,
+            "context_used_tokens": 0,
+            "context_window_tokens": 200000,
+            "external_session_id": null,
+            "updated_at_ms": 100
+        });
+        let mut summary: SessionSummary = serde_json::from_value(legacy_session_json).unwrap();
+        assert_eq!(summary.effective_title(), "Auto Title");
+        assert!(!summary.hidden);
+        summary.custom_title = Some("Custom Title".into());
+        assert_eq!(summary.effective_title(), "Custom Title");
+
+        // TerminalGridSpec::optimal_dims invariant for every count 0..=120
+        assert_eq!(TerminalGridSpec::optimal_dims(0), (1, 1));
+        assert_eq!(TerminalGridSpec::optimal_dims(1), (1, 1));
+        assert_eq!(TerminalGridSpec::optimal_dims(2), (1, 2));
+        assert_eq!(TerminalGridSpec::optimal_dims(3), (1, 3));
+        assert_eq!(TerminalGridSpec::optimal_dims(4), (2, 2));
+        assert_eq!(TerminalGridSpec::optimal_dims(100), (10, 10));
+        for count in 0..=120 {
+            let (rows, cols) = TerminalGridSpec::optimal_dims(count);
+            let spec = TerminalGridSpec::new(rows, cols).unwrap();
+            let target = count.clamp(1, TERMINAL_GRID_MAX_CELLS);
+            assert!(spec.cell_count() >= target);
+            assert!(spec.cell_count() <= TERMINAL_GRID_MAX_CELLS);
+        }
+
+        // TerminalKind default & helper checks
+        assert_eq!(TerminalKind::default(), TerminalKind::Shell);
+        let agent_kind = TerminalKind::AgentSession {
+            session_id: SessionId::new("s-1"),
+            engine: EngineKind::Codex,
+        };
+        assert!(agent_kind.is_agent_session());
+        assert_eq!(agent_kind.agent_engine(), Some(EngineKind::Codex));
+
+        // WorkspaceListItem flattens WorkspaceFolder cleanly
+        let folder = WorkspaceFolder {
+            id: WorkspaceId::new("ws-1"),
+            name: "Aexus".into(),
+            root: ResourceId::local("/tmp/aexus"),
+            active: true,
+            added_at_ms: 42,
+        };
+        let item = WorkspaceListItem {
+            folder: folder.clone(),
+            collapsed: true,
+            sort_order: 3,
+            session_count: 5,
+            active_session_count: 2,
+            hidden_session_count: 1,
+        };
+        let item_json = serde_json::to_string(&item).unwrap();
+        let decoded_folder: WorkspaceFolder = serde_json::from_str(&item_json).unwrap();
+        assert_eq!(decoded_folder, folder);
+        let decoded_item: WorkspaceListItem = serde_json::from_str(&item_json).unwrap();
+        assert_eq!(decoded_item, item);
+
+        // ActiveSessionSnapshot & UiInspectSnapshot round-trip
+        assert_eq!(SessionRuntimeMode::default(), SessionRuntimeMode::NativePty);
+        assert!(
+            ActiveSessionActivity::NeedsAttention.sort_priority()
+                < ActiveSessionActivity::Streaming.sort_priority()
+        );
+        let active = ActiveSessionSnapshot {
+            session_id: SessionId::new("s-1"),
+            title: "Fix Auth".into(),
+            engine: EngineKind::Claude,
+            host: HostId::local(),
+            cwd: "/tmp/aexus".into(),
+            workspace_id: Some(WorkspaceId::new("ws-1")),
+            workspace_name: Some("Aexus".into()),
+            runtime_mode: SessionRuntimeMode::NativePty,
+            activity: ActiveSessionActivity::Streaming,
+            terminal_id: Some(TerminalId::new("term-agent-1")),
+            pid: Some(4242),
+            externally_managed: false,
+            open_in_center_tab: true,
+            is_focused: true,
+            unread_output: false,
+            exit_code: None,
+            started_at_ms: 1000,
+            last_activity_at_ms: 2000,
+            last_output_preview: Some("Running cargo test".into()),
+        };
+        let active_enc = serde_json::to_string(&active).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ActiveSessionSnapshot>(&active_enc).unwrap(),
+            active
+        );
+
+        let mut bounds = std::collections::HashMap::new();
+        bounds.insert(
+            "titlebar".to_string(),
+            UiBoundsRect {
+                x: 0.0,
+                y: 0.0,
+                width: 1440.0,
+                height: 38.0,
+            },
+        );
+        let inspect = UiInspectSnapshot {
+            mode: WorkbenchMode::Ade,
+            theme: ThemeKind::Dark,
+            zoom_percent: 100,
+            window_width: 1440.0,
+            window_height: 900.0,
+            focused_selector: Some("agent-pty-tab".into()),
+            active_center_view: CenterViewKind::Session {
+                session_id: SessionId::new("s-1"),
+            },
+            open_tabs: vec!["s-1".into()],
+            active_session_ids: vec![SessionId::new("s-1")],
+            workspace_ids: vec![WorkspaceId::new("ws-1")],
+            bounds,
+        };
+        let inspect_enc = serde_json::to_string(&inspect).unwrap();
+        assert_eq!(
+            serde_json::from_str::<UiInspectSnapshot>(&inspect_enc).unwrap(),
+            inspect
+        );
     }
 }

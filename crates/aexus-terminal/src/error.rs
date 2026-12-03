@@ -22,6 +22,9 @@ pub enum TerminalError {
     #[error("terminal session is closed: {0}")]
     SessionClosed(TerminalId),
 
+    #[error("agent session terminal cannot be assigned to bottom shell grid: {0}")]
+    AgentNotGridAssignable(TerminalId),
+
     #[error("failed to switch terminal {terminal_id} to host {target_host}: {reason}")]
     SwitchHostFailed {
         terminal_id: TerminalId,

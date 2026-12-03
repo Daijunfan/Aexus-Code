@@ -1,8 +1,9 @@
-//! Debounced filesystem watcher publishing [`FsChangeEvent`] over `tokio::sync::broadcast`.
+//! Debounced, storm-safe filesystem watcher publishing [`FsChangeEvent`] over `tokio::sync::broadcast`.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -16,6 +17,8 @@ use crate::path::normalize_local_path;
 
 /// Default debounce window for coalescing bursts of filesystem events.
 pub const DEFAULT_WATCHER_DEBOUNCE: Duration = Duration::from_millis(120);
+/// Maximum paths accumulated per batch before an immediate flush (prevents unbounded heap growth).
+const MAX_BATCH_PATHS: usize = 1024;
 /// Default broadcast channel capacity.
 const DEFAULT_BROADCAST_CAPACITY: usize = 256;
 
@@ -38,12 +41,13 @@ pub struct FsChangeEvent {
 }
 
 /// Watches a workspace root recursively using `notify::RecommendedWatcher`,
-/// debouncing rapid event bursts and broadcasting [`FsChangeEvent`]s.
+/// debouncing rapid event bursts with a bounded maximum batch delay (preventing starvation
+/// during continuous build/edit storms) and broadcasting [`FsChangeEvent`]s.
 pub struct WorkspaceWatcher {
     root: PathBuf,
     tx: broadcast::Sender<FsChangeEvent>,
-    _watcher: RecommendedWatcher,
-    raw_tx: Option<mpsc::Sender<RawFsEvent>>,
+    _watcher: Option<RecommendedWatcher>,
+    raw_tx: Option<mpsc::SyncSender<RawFsEvent>>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -66,18 +70,31 @@ impl WorkspaceWatcher {
         }
 
         let (tx, _) = broadcast::channel(DEFAULT_BROADCAST_CAPACITY);
-        let (raw_tx, raw_rx) = mpsc::channel::<RawFsEvent>();
+        let (raw_tx, raw_rx) = mpsc::sync_channel::<RawFsEvent>(256);
+        let overflowed = Arc::new(AtomicBool::new(false));
 
+        let watch_root = root_path.clone();
+        let canon_watch_root = std::fs::canonicalize(&root_path).ok();
         let callback_tx = raw_tx.clone();
+        let callback_overflow = Arc::clone(&overflowed);
         let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
             let Ok(event) = res else {
                 return;
             };
+            if matches!(event.kind, EventKind::Access(_)) {
+                return;
+            }
             let kind = map_event_kind(&event.kind);
             let paths: Vec<String> = event
                 .paths
                 .into_iter()
-                .filter(|p| !is_ignored_watch_path(p))
+                .filter(|p| {
+                    !is_ignored_watch_path_under_root(
+                        p,
+                        &watch_root,
+                        canon_watch_root.as_deref(),
+                    )
+                })
                 .map(|p| normalize_local_path(p.to_string_lossy()))
                 .filter(|p| !p.is_empty())
                 .collect();
@@ -85,7 +102,11 @@ impl WorkspaceWatcher {
             if paths.is_empty() {
                 return;
             }
-            let _ = callback_tx.send(RawFsEvent { paths, kind });
+            if let Err(mpsc::TrySendError::Full(_)) =
+                callback_tx.try_send(RawFsEvent { paths, kind })
+            {
+                callback_overflow.store(true, Ordering::Release);
+            }
         })
         .context("failed to initialize filesystem watcher")?;
 
@@ -94,15 +115,16 @@ impl WorkspaceWatcher {
             .with_context(|| format!("failed to watch directory: {}", root_path.display()))?;
 
         let broadcast_tx = tx.clone();
+        let norm_root = normalize_local_path(root_path.to_string_lossy());
         let worker = thread::Builder::new()
             .name("aexus-fs-watcher-debounce".to_owned())
-            .spawn(move || debounce_loop(raw_rx, broadcast_tx, debounce))
+            .spawn(move || debounce_loop(raw_rx, broadcast_tx, debounce, overflowed, norm_root))
             .context("failed to spawn watcher debounce thread")?;
 
         Ok(Self {
             root: root_path,
             tx,
-            _watcher: watcher,
+            _watcher: Some(watcher),
             raw_tx: Some(raw_tx),
             worker: Some(worker),
         })
@@ -121,11 +143,8 @@ impl WorkspaceWatcher {
 
 impl Drop for WorkspaceWatcher {
     fn drop(&mut self) {
-        // Drop raw_tx first; watcher drop will also close its callback_tx clone.
+        self._watcher.take();
         self.raw_tx.take();
-        // Replace with a dummy watcher? No, _watcher drops after this Drop body,
-        // so we only detach the worker thread rather than blocking on join while
-        // _watcher still holds callback_tx.
         let _ = self.worker.take();
     }
 }
@@ -134,13 +153,37 @@ fn debounce_loop(
     rx: mpsc::Receiver<RawFsEvent>,
     tx: broadcast::Sender<FsChangeEvent>,
     debounce: Duration,
+    overflowed: Arc<AtomicBool>,
+    norm_root: String,
 ) {
+    let max_batch_wait = debounce
+        .saturating_mul(4)
+        .clamp(Duration::from_millis(120), Duration::from_millis(600));
     let mut pending_paths: BTreeSet<String> = BTreeSet::new();
     let mut pending_kind: Option<FsChangeKind> = None;
-    let mut deadline: Option<Instant> = None;
+    let mut quiet_deadline: Option<Instant> = None;
+    let mut max_deadline: Option<Instant> = None;
 
     loop {
-        let next_event = match deadline {
+        if overflowed.swap(false, Ordering::AcqRel) {
+            let now = Instant::now();
+            if !norm_root.is_empty() {
+                pending_paths.insert(norm_root.clone());
+            }
+            pending_kind = Some(merge_kind(pending_kind, FsChangeKind::Modified));
+            quiet_deadline = Some(now + debounce);
+            if max_deadline.is_none() {
+                max_deadline = Some(now + max_batch_wait);
+            }
+        }
+        let effective_deadline = match (quiet_deadline, max_deadline) {
+            (Some(q), Some(m)) => Some(q.min(m)),
+            (Some(q), None) => Some(q),
+            (None, Some(m)) => Some(m),
+            (None, None) => None,
+        };
+
+        let next_event = match effective_deadline {
             None => match rx.recv() {
                 Ok(ev) => Some(ev),
                 Err(_) => break,
@@ -149,14 +192,16 @@ fn debounce_loop(
                 let now = Instant::now();
                 if now >= dl {
                     flush_pending(&mut pending_paths, &mut pending_kind, &tx);
-                    deadline = None;
+                    quiet_deadline = None;
+                    max_deadline = None;
                     continue;
                 }
                 match rx.recv_timeout(dl.saturating_duration_since(now)) {
                     Ok(ev) => Some(ev),
                     Err(mpsc::RecvTimeoutError::Timeout) => {
                         flush_pending(&mut pending_paths, &mut pending_kind, &tx);
-                        deadline = None;
+                        quiet_deadline = None;
+                        max_deadline = None;
                         continue;
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -168,11 +213,22 @@ fn debounce_loop(
         };
 
         if let Some(ev) = next_event {
+            let now = Instant::now();
             for p in ev.paths {
                 pending_paths.insert(p);
             }
             pending_kind = Some(merge_kind(pending_kind, ev.kind));
-            deadline = Some(Instant::now() + debounce);
+
+            if pending_paths.len() >= MAX_BATCH_PATHS {
+                flush_pending(&mut pending_paths, &mut pending_kind, &tx);
+                quiet_deadline = None;
+                max_deadline = None;
+            } else {
+                quiet_deadline = Some(now + debounce);
+                if max_deadline.is_none() {
+                    max_deadline = Some(now + max_batch_wait);
+                }
+            }
         }
     }
 }
@@ -211,9 +267,62 @@ fn map_event_kind(kind: &EventKind) -> FsChangeKind {
     }
 }
 
-fn is_ignored_watch_path(path: &Path) -> bool {
-    path.components().any(|c| {
+fn is_ignored_watch_path_under_root(
+    path: &Path,
+    root: &Path,
+    canon_root: Option<&Path>,
+) -> bool {
+    if let Some(cr) = canon_root
+        && let Ok(rel) = path.strip_prefix(cr)
+    {
+        return is_ignored_watch_path(rel);
+    }
+    if let Ok(rel) = path.strip_prefix(root) {
+        return is_ignored_watch_path(rel);
+    }
+    is_ignored_watch_path(path)
+}
+
+/// Returns `true` if `path` belongs to build/VCS directories or transient OS/editor swap files
+/// that should never trigger workspace refresh storms (while allowing `.git/HEAD` and `.git/index`
+/// state transitions through).
+pub fn is_ignored_watch_path(path: &Path) -> bool {
+    let mut comps = path.components().peekable();
+    while let Some(c) = comps.next() {
         let name = c.as_os_str();
-        name == ".git" || name == "target" || name == "node_modules"
-    })
+        if name == ".git" {
+            if let Some(next) = comps.next()
+                && comps.peek().is_none()
+            {
+                let sub = next.as_os_str();
+                if sub == "HEAD" || sub == "index" {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if name == "target"
+            || name == "node_modules"
+            || name == ".next"
+            || name == "dist"
+            || name == "build"
+            || name == "__pycache__"
+            || name == ".venv"
+        {
+            return true;
+        }
+    }
+
+    if let Some(file_name) = path.file_name().and_then(|n| n.to_str())
+        && (file_name == ".DS_Store"
+            || file_name == "Thumbs.db"
+            || file_name.contains(".aexus-tmp.")
+            || file_name.ends_with(".swp")
+            || file_name.ends_with(".swo")
+            || file_name.ends_with('~'))
+    {
+        return true;
+    }
+
+    false
 }

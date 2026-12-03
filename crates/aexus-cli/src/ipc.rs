@@ -3,11 +3,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use aexus_contract::{
-    IpcCommand, IpcRequest, IpcResponse, SessionEvent, SessionEventKind, SessionId, SessionState,
+    IpcCommand, IpcRequest, IpcResponse, IpcStreamFrame, SessionEvent, SessionEventKind,
+    SessionId, SessionState,
 };
 use anyhow::{Context, Result, bail};
+use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::oneshot;
+use tokio::sync::{broadcast, oneshot};
 
 use crate::runtime::AexusRuntime;
 
@@ -47,7 +49,7 @@ impl Drop for IpcServerHandle {
 }
 
 /// Local IPC server accepting line-delimited JSON [`IpcRequest`]s and dispatching them
-/// into a shared [`AexusRuntime`].
+/// into a shared [`AexusRuntime`], with push-based NDJSON streaming for `SessionSubscribe`.
 pub struct IpcServer;
 
 impl IpcServer {
@@ -86,13 +88,22 @@ async fn bind_and_serve_unix(
         })?;
     }
 
-    // Safely clean stale dead socket by probing connect first.
-    if sock_path.exists() {
-        match tokio::net::UnixStream::connect(sock_path).await {
-            Ok(_) => {
+    // Safely clean stale dead socket: verify path is actually a Unix domain socket and probe with bounded timeout.
+    if let Ok(meta) = std::fs::symlink_metadata(sock_path) {
+        use std::os::unix::fs::FileTypeExt;
+        if !meta.file_type().is_socket() {
+            bail!("IPC socket path exists and is not a Unix domain socket: {path_str}");
+        }
+        match tokio::time::timeout(
+            Duration::from_millis(300),
+            tokio::net::UnixStream::connect(sock_path),
+        )
+        .await
+        {
+            Ok(Ok(_)) => {
                 bail!("IPC server already listening on {path_str}");
             }
-            Err(_) => {
+            _ => {
                 let _ = std::fs::remove_file(sock_path);
             }
         }
@@ -195,6 +206,31 @@ async fn bind_and_serve_windows(
     })
 }
 
+async fn write_ndjson<W, T>(writer: &mut W, value: &T) -> Result<()>
+where
+    W: AsyncWrite + Unpin,
+    T: serde::Serialize,
+{
+    let mut encoded = serde_json::to_string(value)?;
+    encoded.push('\n');
+    writer.write_all(encoded.as_bytes()).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+const MAX_IPC_LINE_BYTES: u64 = 16 * 1024 * 1024;
+const IPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const IPC_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+
+async fn read_bounded_line<R: AsyncRead + Unpin>(
+    buf_reader: &mut BufReader<R>,
+    line: &mut String,
+) -> std::io::Result<usize> {
+    tokio::io::AsyncReadExt::take(buf_reader, MAX_IPC_LINE_BYTES)
+        .read_line(line)
+        .await
+}
+
 async fn handle_connection<S>(stream: S, runtime: Arc<AexusRuntime>) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -205,7 +241,7 @@ where
 
     loop {
         line.clear();
-        let n = buf_reader.read_line(&mut line).await?;
+        let n = read_bounded_line(&mut buf_reader, &mut line).await?;
         if n == 0 {
             break;
         }
@@ -214,21 +250,163 @@ where
             continue;
         }
 
-        let response = match serde_json::from_str::<IpcRequest>(trimmed) {
-            Ok(req) => match runtime.execute(req.command).await {
-                Ok(data) => IpcResponse::ok(req.id, data),
-                Err(msg) => IpcResponse::err(req.id, msg),
-            },
-            Err(err) => IpcResponse::err("invalid", format!("invalid IPC request JSON: {err}")),
+        let req = match serde_json::from_str::<IpcRequest>(trimmed) {
+            Ok(r) => r,
+            Err(err) => {
+                let resp = IpcResponse::err("invalid", format!("invalid IPC request JSON: {err}"));
+                write_ndjson(&mut writer, &resp).await?;
+                continue;
+            }
         };
 
-        let mut encoded = serde_json::to_string(&response)?;
-        encoded.push('\n');
-        writer.write_all(encoded.as_bytes()).await?;
-        writer.flush().await?;
+        if let IpcCommand::SessionSubscribe {
+            session_id,
+            since_seq,
+        } = req.command
+        {
+            handle_session_subscribe(
+                &req.id,
+                session_id,
+                since_seq,
+                &runtime,
+                &mut buf_reader,
+                &mut writer,
+            )
+            .await?;
+            break;
+        }
+
+        let response = match runtime.execute(req.command).await {
+            Ok(data) => IpcResponse::ok(req.id, data),
+            Err(msg) => IpcResponse::err(req.id, msg),
+        };
+        write_ndjson(&mut writer, &response).await?;
     }
 
     Ok(())
+}
+
+async fn handle_session_subscribe<R, W>(
+    req_id: &str,
+    session_id: SessionId,
+    since_seq: u64,
+    runtime: &AexusRuntime,
+    buf_reader: &mut BufReader<R>,
+    writer: &mut W,
+) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let (backlog, mut rx, initially_running) = match runtime
+        .subscribe_session_stream(&session_id, since_seq)
+        .await
+    {
+        Ok(tuple) => tuple,
+        Err(msg) => {
+            let resp = IpcResponse::err(req_id, msg);
+            write_ndjson(writer, &resp).await?;
+            return Ok(());
+        }
+    };
+
+    let mut cursor = since_seq;
+    let mut saw_running = initially_running;
+
+    for ev in backlog {
+        if ev.seq <= cursor {
+            continue;
+        }
+        cursor = ev.seq;
+        let done = update_stream_state(&ev, &mut saw_running);
+        let frame = IpcStreamFrame {
+            id: req_id.to_owned(),
+            event: serde_json::to_value(&ev)?,
+            done,
+        };
+        write_ndjson(writer, &frame).await?;
+        if done {
+            return Ok(());
+        }
+    }
+
+    let mut disconnect_buf = String::new();
+    loop {
+        tokio::select! {
+            recv = rx.recv() => {
+                match recv {
+                    Ok(ev) => {
+                        if ev.seq <= cursor {
+                            continue;
+                        }
+                        cursor = ev.seq;
+                        let done = update_stream_state(&ev, &mut saw_running);
+                        let frame = IpcStreamFrame {
+                            id: req_id.to_owned(),
+                            event: serde_json::to_value(&ev)?,
+                            done,
+                        };
+                        write_ndjson(writer, &frame).await?;
+                        if done {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        if let Ok(missed) = runtime.sessions.history(&session_id, Some(cursor), None).await {
+                            for ev in missed {
+                                if ev.seq <= cursor {
+                                    continue;
+                                }
+                                cursor = ev.seq;
+                                let done = update_stream_state(&ev, &mut saw_running);
+                                let frame = IpcStreamFrame {
+                                    id: req_id.to_owned(),
+                                    event: serde_json::to_value(&ev)?,
+                                    done,
+                                };
+                                write_ndjson(writer, &frame).await?;
+                                if done {
+                                    return Ok(());
+                                }
+                            }
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        let frame = IpcStreamFrame {
+                            id: req_id.to_owned(),
+                            event: Value::Null,
+                            done: true,
+                        };
+                        let _ = write_ndjson(writer, &frame).await;
+                        break;
+                    }
+                }
+            }
+            read_res = buf_reader.read_line(&mut disconnect_buf) => {
+                match read_res {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => disconnect_buf.clear(),
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn update_stream_state(ev: &SessionEvent, saw_running: &mut bool) -> bool {
+    if let SessionEventKind::StateChanged { state } = ev.kind {
+        match state {
+            SessionState::Running => {
+                *saw_running = true;
+                false
+            }
+            SessionState::Idle | SessionState::Error => *saw_running,
+            SessionState::Detached => false,
+        }
+    } else {
+        false
+    }
 }
 
 /// Client for sending typed [`IpcCommand`]s to a running Aexus Code IPC server.
@@ -264,9 +442,13 @@ impl IpcClient {
 
         #[cfg(unix)]
         {
-            let stream = tokio::net::UnixStream::connect(path)
-                .await
-                .with_context(|| format!("failed to connect to IPC socket at {path}"))?;
+            let stream = tokio::time::timeout(
+                IPC_CONNECT_TIMEOUT,
+                tokio::net::UnixStream::connect(path),
+            )
+            .await
+            .with_context(|| format!("timed out connecting to IPC socket at {path}"))?
+            .with_context(|| format!("failed to connect to IPC socket at {path}"))?;
             send_over_stream(stream, &req).await
         }
 
@@ -280,72 +462,105 @@ impl IpcClient {
         }
     }
 
-    /// Streams session events from a live IPC server using incremental `SessionEvents` polling
-    /// until `timeout_secs` elapses or the session transitions to `Idle`/`Error` after activity.
+    /// Push-streams session events from a live IPC server over a single persistent connection
+    /// using `IpcCommand::SessionSubscribe` and NDJSON [`IpcStreamFrame`]s (zero polling!) until
+    /// `timeout_secs` elapses or the session finishes its active turn (`done: true`).
     pub async fn stream_session_events<F>(
         path: &str,
         session_id: SessionId,
         since_seq: Option<u64>,
         timeout_secs: u64,
-        mut on_event: F,
+        on_event: F,
     ) -> Result<usize>
     where
         F: FnMut(&SessionEvent),
     {
-        let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
-        let mut cursor = since_seq.unwrap_or(0);
-        let mut total_emitted = 0usize;
-        let mut saw_running = false;
-
-        loop {
-            let resp = Self::send(
-                path,
-                IpcCommand::SessionEvents {
-                    session_id: session_id.clone(),
-                    since_seq: Some(cursor),
-                    limit: None,
-                },
-            )
-            .await?;
-
-            if !resp.ok {
-                bail!(
-                    "{}",
-                    resp.error
-                        .unwrap_or_else(|| "failed to fetch session events".to_owned())
-                );
-            }
-
-            let events: Vec<SessionEvent> = serde_json::from_value(resp.data)
-                .context("failed to decode session events from IPC response")?;
-
-            let mut terminal_reached = false;
-            for ev in &events {
-                cursor = cursor.max(ev.seq);
-                on_event(ev);
-                total_emitted += 1;
-                if let SessionEventKind::StateChanged { state } = ev.kind {
-                    match state {
-                        SessionState::Running => saw_running = true,
-                        SessionState::Idle | SessionState::Error => {
-                            if saw_running {
-                                terminal_reached = true;
-                            }
-                        }
-                        SessionState::Detached => {}
-                    }
-                }
-            }
-
-            if terminal_reached || Instant::now() >= deadline {
-                break;
-            }
-
-            tokio::time::sleep(Duration::from_millis(100)).await;
+        #[cfg(unix)]
+        {
+            let stream = tokio::net::UnixStream::connect(path)
+                .await
+                .with_context(|| format!("failed to connect to IPC socket at {path}"))?;
+            stream_session_events_over(stream, session_id, since_seq, timeout_secs, on_event).await
         }
 
-        Ok(total_emitted)
+        #[cfg(windows)]
+        {
+            use tokio::net::windows::named_pipe::ClientOptions;
+            let client = ClientOptions::new()
+                .open(path)
+                .with_context(|| format!("failed to connect to IPC named pipe at {path}"))?;
+            stream_session_events_over(client, session_id, since_seq, timeout_secs, on_event).await
+        }
     }
+}
+
+async fn stream_session_events_over<S, F>(
+    stream: S,
+    session_id: SessionId,
+    since_seq: Option<u64>,
+    timeout_secs: u64,
+    mut on_event: F,
+) -> Result<usize>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: FnMut(&SessionEvent),
+{
+    let (reader, mut writer) = tokio::io::split(stream);
+    let mut buf_reader = BufReader::new(reader);
+
+    let req = IpcRequest::new(IpcCommand::SessionSubscribe {
+        session_id,
+        since_seq: since_seq.unwrap_or(0),
+    });
+    write_ndjson(&mut writer, &req).await?;
+
+    let deadline = tokio::time::Instant::from_std(
+        Instant::now() + Duration::from_secs(timeout_secs.max(1)),
+    );
+    let mut line = String::new();
+    let mut total_emitted = 0usize;
+
+    loop {
+        line.clear();
+        let read_res = tokio::time::timeout_at(deadline, buf_reader.read_line(&mut line)).await;
+        let n = match read_res {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(err)) => return Err(err.into()),
+            Err(_) => break, // timeout reached cleanly
+        };
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        let raw: Value =
+            serde_json::from_str(trimmed).context("failed to parse IPC stream NDJSON frame")?;
+
+        if raw.get("ok").and_then(Value::as_bool) == Some(false) {
+            let msg = raw
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("failed to subscribe to session events");
+            bail!("{msg}");
+        }
+
+        let frame: IpcStreamFrame =
+            serde_json::from_value(raw).context("failed to decode IPC stream frame")?;
+        if !frame.event.is_null() {
+            let ev: SessionEvent = serde_json::from_value(frame.event)
+                .context("failed to decode SessionEvent from IPC stream frame")?;
+            on_event(&ev);
+            total_emitted += 1;
+        }
+        if frame.done {
+            break;
+        }
+    }
+
+    Ok(total_emitted)
 }
 
 async fn send_over_stream<S>(stream: S, req: &IpcRequest) -> Result<IpcResponse>
@@ -353,14 +568,18 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let (reader, mut writer) = tokio::io::split(stream);
-    let mut encoded = serde_json::to_string(req)?;
-    encoded.push('\n');
-    writer.write_all(encoded.as_bytes()).await?;
-    writer.flush().await?;
+    tokio::time::timeout(IPC_RPC_TIMEOUT, write_ndjson(&mut writer, req))
+        .await
+        .context("timed out sending IPC request")??;
 
     let mut buf_reader = BufReader::new(reader);
     let mut line = String::new();
-    let n = buf_reader.read_line(&mut line).await?;
+    let n = tokio::time::timeout(
+        IPC_RPC_TIMEOUT,
+        read_bounded_line(&mut buf_reader, &mut line),
+    )
+    .await
+    .context("timed out waiting for IPC response")??;
     if n == 0 {
         bail!("IPC server closed connection before sending a response");
     }

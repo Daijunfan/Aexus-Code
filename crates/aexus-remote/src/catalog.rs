@@ -55,13 +55,23 @@ impl HostCatalog {
         }
     }
 
-    /// Removes a user-managed host by `HostId`.
+    /// Removes a host by `HostId` (or case-insensitive alias) from user hosts and in-memory SSH config hosts.
     pub fn remove_host(&mut self, host_id: &HostId) -> Option<HostSpec> {
-        let idx = self
-            .user_hosts
-            .iter()
-            .position(|h| &h.id == host_id || h.alias == host_id.as_str())?;
-        Some(self.user_hosts.remove(idx))
+        if let Some(idx) = self.user_hosts.iter().position(|h| {
+            &h.id == host_id || h.alias.eq_ignore_ascii_case(host_id.as_str())
+        }) {
+            let removed = self.user_hosts.remove(idx);
+            self.ssh_config_hosts.retain(|h| {
+                &h.id != host_id && !h.alias.eq_ignore_ascii_case(&removed.alias)
+            });
+            return Some(removed);
+        }
+        if let Some(idx) = self.ssh_config_hosts.iter().position(|h| {
+            &h.id == host_id || h.alias.eq_ignore_ascii_case(host_id.as_str())
+        }) {
+            return Some(self.ssh_config_hosts.remove(idx));
+        }
+        None
     }
 
     /// Replaces the SSH config-sourced host list (e.g. after reloading `~/.ssh/config`).
@@ -133,26 +143,34 @@ impl HostCatalog {
     /// 3. Case-insensitive `alias` match
     /// 4. Exact `hostname` match
     /// 5. Case-insensitive `name` match
+    ///
+    /// Preserves `User` > `LegacyImport` > `SshConfig` precedence without cloning the catalog.
     pub fn resolve(&self, query: &str) -> Option<HostSpec> {
         let trimmed = query.trim();
         if trimmed.is_empty() {
             return None;
         }
-        let all = self.list();
+        let ordered = || {
+            self.user_hosts
+                .iter()
+                .filter(|h| h.source == HostSource::User)
+                .chain(self.user_hosts.iter().filter(|h| h.source != HostSource::User))
+                .chain(self.ssh_config_hosts.iter())
+        };
 
-        if let Some(h) = all.iter().find(|h| h.id.as_str() == trimmed) {
+        if let Some(h) = ordered().find(|h| h.id.as_str() == trimmed) {
             return Some(h.clone());
         }
-        if let Some(h) = all.iter().find(|h| h.alias == trimmed) {
+        if let Some(h) = ordered().find(|h| h.alias == trimmed) {
             return Some(h.clone());
         }
-        if let Some(h) = all.iter().find(|h| h.alias.eq_ignore_ascii_case(trimmed)) {
+        if let Some(h) = ordered().find(|h| h.alias.eq_ignore_ascii_case(trimmed)) {
             return Some(h.clone());
         }
-        if let Some(h) = all.iter().find(|h| h.hostname == trimmed) {
+        if let Some(h) = ordered().find(|h| h.hostname == trimmed) {
             return Some(h.clone());
         }
-        if let Some(h) = all.iter().find(|h| h.name.eq_ignore_ascii_case(trimmed)) {
+        if let Some(h) = ordered().find(|h| h.name.eq_ignore_ascii_case(trimmed)) {
             return Some(h.clone());
         }
         None

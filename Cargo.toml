@@ -11,6 +11,7 @@ members = [
     "crates/aexus-terminal",
     "crates/aexus-session",
     "crates/aexus-surface",
+    "crates/aexus-webview",
     "crates/aexus-ui",
     "crates/aexus-cli",
     "crates/aexus-app",
@@ -34,12 +35,15 @@ aexus-review = { path = "crates/aexus-review" }
 aexus-terminal = { path = "crates/aexus-terminal" }
 aexus-session = { path = "crates/aexus-session" }
 aexus-surface = { path = "crates/aexus-surface" }
+aexus-webview = { path = "crates/aexus-webview" }
 aexus-ui = { path = "crates/aexus-ui" }
 aexus-cli = { path = "crates/aexus-cli" }
 
 # UI framework (Metal + CoreText on macOS; DirectX + DirectWrite on Windows)
 # ONLY imported by aexus-ui and aexus-app — NO domain crate imports gpui.
-gpui = { version = "0.2.2", features = ["runtime_shaders"] }
+# Note: `runtime_shaders` is retained because this host lacks the optional Xcode MetalToolchain
+# component (`xcrun metal`); `default-features = false` drops unused wayland/x11 features on macOS.
+gpui = { version = "0.2.2", default-features = false, features = ["font-kit", "runtime_shaders"] }
 
 # Terminal emulation & PTY (Unix PTY + Windows ConPTY)
 alacritty_terminal = "0.26.0"
@@ -60,21 +64,20 @@ tree-sitter-md = "0.5.4"
 rusqlite = { version = "0.37.0", features = ["bundled"] }
 
 # CLI, serialization, async runtime
-clap = { version = "4.6.10", features = ["derive"] }
+clap = { version = "4.6.10", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "process", "sync", "time", "io-util", "macros", "fs", "signal"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "process", "sync", "time", "io-util", "macros", "fs"] }
 
-# Search, file watching, markdown
+# Search, file watching
 ignore = "0.4.35"
 grep-searcher = "0.1.17"
 grep-regex = "0.1.14"
 notify = "8.2.2"
-pulldown-cmark = "0.13.6"
 
 # Utilities
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
-chrono = { version = "0.4.45", features = ["serde"] }
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "serde"] }
 anyhow = "1.0.105"
 thiserror = "2.0.21"
 tracing = "0.1.44"
@@ -85,5 +88,12 @@ libc = "0.2.191"
 [profile.release]
 opt-level = 3
 lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[profile.dist]
+inherits = "release"
+lto = "fat"
+panic = "abort"
 codegen-units = 1
 strip = "symbols"

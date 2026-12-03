@@ -23,5 +23,6 @@ serde_json.workspace = true
 chrono.workspace = true
 uuid.workspace = true
 dirs.workspace = true
-anyhow.workspace = true
-tracing.workspace = true
+
+[dev-dependencies]
+gpui = { version = "0.2.2", default-features = false, features = ["font-kit", "runtime_shaders", "test-support"] }

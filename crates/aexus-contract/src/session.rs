@@ -4,7 +4,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::ids::{HostId, SessionId};
+use crate::ids::{HostId, SessionId, TerminalId, WorkspaceId};
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 #[error("unknown engine kind: {0}")]
@@ -13,6 +13,10 @@ pub struct ParseEngineKindError(pub String);
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 #[error("unknown thinking effort: {0}")]
 pub struct ParseThinkingEffortError(pub String);
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+#[error("unknown session runtime mode: {0}")]
+pub struct ParseSessionRuntimeModeError(pub String);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -221,6 +225,137 @@ pub enum SessionState {
     Detached,
 }
 
+/// Execution mode for a coding agent session.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionRuntimeMode {
+    #[default]
+    NativePty,
+    HeadlessRpc,
+}
+
+impl SessionRuntimeMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NativePty => "native_pty",
+            Self::HeadlessRpc => "headless_rpc",
+        }
+    }
+}
+
+impl fmt::Display for SessionRuntimeMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for SessionRuntimeMode {
+    type Err = ParseSessionRuntimeModeError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "native_pty" | "native-pty" | "native" | "pty" => Ok(Self::NativePty),
+            "headless_rpc" | "headless-rpc" | "headless" | "rpc" => Ok(Self::HeadlessRpc),
+            _ => Err(ParseSessionRuntimeModeError(s.to_owned())),
+        }
+    }
+}
+
+/// Live runtime activity status for an active coding agent session.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActiveSessionActivity {
+    Starting,
+    Streaming,
+    #[default]
+    WaitingInput,
+    NeedsAttention,
+    Exited,
+}
+
+impl ActiveSessionActivity {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Starting => "starting",
+            Self::Streaming => "streaming",
+            Self::WaitingInput => "waiting_input",
+            Self::NeedsAttention => "needs_attention",
+            Self::Exited => "exited",
+        }
+    }
+
+    /// Sort priority for ADE Active Sessions list & CLI `session active` (lower sorts first).
+    pub const fn sort_priority(self) -> u8 {
+        match self {
+            Self::NeedsAttention => 0,
+            Self::Streaming => 1,
+            Self::Starting => 2,
+            Self::WaitingInput => 3,
+            Self::Exited => 4,
+        }
+    }
+}
+
+impl fmt::Display for ActiveSessionActivity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Unified live snapshot of a currently active coding agent session (native PTY or headless RPC),
+/// powering both the ADE Right Sidebar ("Active Sessions") and `aexus-code session active`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveSessionSnapshot {
+    pub session_id: SessionId,
+    pub title: String,
+    pub engine: EngineKind,
+    pub host: HostId,
+    pub cwd: String,
+    pub workspace_id: Option<WorkspaceId>,
+    pub workspace_name: Option<String>,
+    #[serde(default)]
+    pub runtime_mode: SessionRuntimeMode,
+    #[serde(default)]
+    pub activity: ActiveSessionActivity,
+    pub terminal_id: Option<TerminalId>,
+    pub pid: Option<u32>,
+    #[serde(default)]
+    pub externally_managed: bool,
+    #[serde(default)]
+    pub open_in_center_tab: bool,
+    #[serde(default)]
+    pub is_focused: bool,
+    #[serde(default)]
+    pub unread_output: bool,
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub started_at_ms: i64,
+    #[serde(default)]
+    pub last_activity_at_ms: i64,
+    pub last_output_preview: Option<String>,
+}
+
+/// Persistent user-authored metadata overlay for a session (including externally discovered ones).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionOverrideRecord {
+    pub session_id: SessionId,
+    pub engine: EngineKind,
+    #[serde(default)]
+    pub host: HostId,
+    pub external_session_id: Option<String>,
+    pub custom_title: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub hidden: bool,
+    pub hidden_at_ms: Option<i64>,
+    pub workspace_id: Option<WorkspaceId>,
+    pub group_id: Option<String>,
+    pub sort_order: Option<i64>,
+    #[serde(default)]
+    pub updated_at_ms: i64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContextChipKind {
@@ -243,7 +378,14 @@ pub struct ContextChip {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSummary {
     pub id: SessionId,
+    /// Effective display title (`custom_title` if set, otherwise auto-discovered/default title).
     pub title: String,
+    /// Original auto-discovered or default title before any user rename.
+    #[serde(default)]
+    pub original_title: Option<String>,
+    /// User-defined custom title (set via Rename; `None` if never renamed or reset).
+    #[serde(default)]
+    pub custom_title: Option<String>,
     pub engine: EngineKind,
     pub model: Option<String>,
     pub effort: Option<ThinkingEffort>,
@@ -251,12 +393,47 @@ pub struct SessionSummary {
     pub cwd: String,
     pub state: SessionState,
     pub pinned: bool,
+    /// Soft-removed / hidden from default project list, but 100% restorable.
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
+    pub hidden_at_ms: Option<i64>,
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+    #[serde(default)]
+    pub source_path: Option<String>,
+    #[serde(default)]
+    pub runtime_mode: Option<SessionRuntimeMode>,
+    /// Live PTY terminal ID if currently active in a native Agent PTY.
+    #[serde(default)]
+    pub pty_terminal_id: Option<TerminalId>,
+    /// Live OS process ID if currently running.
+    #[serde(default)]
+    pub pid: Option<u32>,
+    #[serde(default)]
+    pub last_activity_at_ms: Option<i64>,
     pub context_used_tokens: u64,
     pub context_window_tokens: u64,
     pub external_session_id: Option<String>,
     pub updated_at_ms: i64,
     #[serde(default)]
     pub context_chips: Vec<ContextChip>,
+}
+
+impl SessionSummary {
+    /// Returns the effective display title: trimmed `custom_title` when non-empty,
+    /// otherwise `title` when non-empty, otherwise `original_title`.
+    pub fn effective_title(&self) -> &str {
+        if let Some(custom) = self.custom_title.as_deref().map(str::trim)
+            && !custom.is_empty()
+        {
+            return custom;
+        }
+        if !self.title.trim().is_empty() {
+            return &self.title;
+        }
+        self.original_title.as_deref().unwrap_or(&self.title)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

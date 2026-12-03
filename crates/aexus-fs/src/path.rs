@@ -261,13 +261,24 @@ pub fn read_file_bytes(path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
 /// Atomically writes `bytes` to `path` by writing to a sibling temporary file,
 /// syncing it to disk, and renaming it into place. Creates parent directories if missing.
 pub fn write_file_atomic(path: impl AsRef<Path>, bytes: impl AsRef<[u8]>) -> io::Result<()> {
-    let target = path.as_ref();
+    let target_buf: PathBuf = if fs::symlink_metadata(path.as_ref())
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        fs::canonicalize(path.as_ref()).unwrap_or_else(|_| path.as_ref().to_path_buf())
+    } else {
+        path.as_ref().to_path_buf()
+    };
+    let target = target_buf.as_path();
     let parent = target
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
 
     fs::create_dir_all(parent)?;
+
+    #[cfg(unix)]
+    let existing_perms = fs::metadata(target).ok().map(|m| m.permissions());
 
     let file_name = target
         .file_name()
@@ -284,6 +295,10 @@ pub fn write_file_atomic(path: impl AsRef<Path>, bytes: impl AsRef<[u8]>) -> io:
             .open(&tmp_path)?;
         file.write_all(bytes.as_ref())?;
         file.sync_all()?;
+        #[cfg(unix)]
+        if let Some(perms) = existing_perms {
+            let _ = fs::set_permissions(&tmp_path, perms);
+        }
         Ok(())
     })();
 
@@ -314,6 +329,27 @@ pub fn write_file_atomic(path: impl AsRef<Path>, bytes: impl AsRef<[u8]>) -> io:
 /// Atomically writes UTF-8 text to `path`.
 pub fn write_string_atomic(path: impl AsRef<Path>, content: &str) -> io::Result<()> {
     write_file_atomic(path, content.as_bytes())
+}
+
+/// Formats an absolute local path concisely for UI display by shortening the current user's
+/// home directory prefix to `~` (matching legacy `formatProjectDisplayPath`).
+pub fn compact_home_path(path: &str) -> String {
+    let norm = normalize_local_path(path);
+    let home_os = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    if let Some(home) = home_os {
+        let home_norm = normalize_local_path(home.to_string_lossy());
+        let home_trimmed = home_norm.trim_end_matches('/');
+        if !home_trimmed.is_empty() {
+            if norm == home_trimmed {
+                return "~".to_owned();
+            }
+            let prefix = format!("{home_trimmed}/");
+            if let Some(rest) = norm.strip_prefix(&prefix) {
+                return format!("~/{rest}");
+            }
+        }
+    }
+    norm
 }
 
 fn is_windows_drive(s: &str) -> bool {
