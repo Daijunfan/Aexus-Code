@@ -350,13 +350,13 @@ impl ConfirmModalSpec {
             tone: ModalTone::Warning,
             title: "Delete Session Permanently?".into(),
             preview_row: Some(preview_row),
-            body: "This will stop the session process if running, close its tab, and permanently remove it from Aexus Code. It will not reappear on rescan.".into(),
+            body: "This will stop the session process if running, close its tab, and permanently delete it (including its transcript file when checked). It cannot be re-imported.".into(),
             hint: Some(
-                "Want to declutter without losing history? Use 'Hide from Project' instead — you can restore it anytime.".into(),
+                "Only want to remove it from Aexus Code without losing history? Use 'Remove from App' — you can restore or re-import it anytime.".into(),
             ),
             checkbox,
             buttons: vec![
-                ModalButton::secondary("modal-hide-instead-btn", "Hide Instead", on_hide_instead),
+                ModalButton::secondary("modal-hide-instead-btn", "Remove from App", on_hide_instead),
                 ModalButton {
                     id: "modal-cancel-btn".into(),
                     label: "Cancel".into(),

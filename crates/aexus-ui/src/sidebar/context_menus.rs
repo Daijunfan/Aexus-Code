@@ -269,14 +269,26 @@ impl SidebarView {
                     e_t.update(cx, |this, cx| { this.context_menu = None; this.ctx.open_terminal_in_dir(fp_t.clone()); cx.notify(); });
                 });
         }
-        let (e_col, w_col, e_rem) = (ent.clone(), ws_id.clone(), ent.clone());
+        let (e_col, w_col, e_rem, w_rem, e_del) = (ent.clone(), ws_id.clone(), ent.clone(), ws_id.clone(), ent.clone());
         spec.action_with_icon("ctx-ws-collapse", "Collapse Folders", icon::COLLAPSE_ALL, Option::<&str>::None, move |_, _, cx| {
             e_col.update(cx, |this, cx| { this.context_menu = None; this.collapse_all_dirs(Some(&w_col), cx); });
         })
         .separator()
-        .danger_with_icon("ctx-ws-remove", "Remove Folder from Workspace", icon::CLOSE, Option::<&str>::None, move |_, _, cx| {
-            e_rem.update(cx, |this, cx| { this.context_menu = None; this.ctx.remove_project(&ws_id); this.refresh_all(cx); });
+        .action_with_icon("ctx-ws-remove", "Remove from App", icon::CLOSE, Option::<&str>::None, move |_, _, cx| {
+            e_rem.update(cx, |this, cx| { this.context_menu = None; this.ctx.remove_project(&w_rem); this.refresh_all(cx); });
         })
+        .danger_with_icon(
+            "ctx-ws-delete",
+            "Delete Permanently…",
+            icon::TRASH,
+            Some(if cfg!(target_os = "macos") { "⌘⌫" } else { "Del" }),
+            move |_, _, cx| {
+                e_del.update(cx, |this, cx| {
+                    this.context_menu = None;
+                    this.request_delete_project_modal(&ws_id, cx);
+                });
+            },
+        )
     }
 
     fn build_explorer_header_menu(spec: ContextMenuSpec, ent: &Entity<Self>) -> ContextMenuSpec {

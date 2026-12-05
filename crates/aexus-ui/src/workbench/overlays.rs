@@ -159,7 +159,7 @@ impl WorkbenchOverlayState {
             active_overlay: None,
             saved_focus: None,
             delete_modal_nav: ModalNav::new(cx).with_occlusion(Arc::clone(&ctx.occlusion)),
-            delete_disk_transcript: false,
+            delete_disk_transcript: true,
             project_delete_in_progress: false,
             project_delete_error: None,
             remote_focus_handle: cx.focus_handle(),
@@ -226,7 +226,7 @@ impl AexusWorkbench {
 
                 match next {
                     WorkbenchOverlay::DeleteProjectModal { .. } | WorkbenchOverlay::DeleteSessionModal { .. } => {
-                        self.overlay_state.delete_disk_transcript = false;
+                        self.overlay_state.delete_disk_transcript = true;
                         self.overlay_state.project_delete_error = None;
                         self.overlay_state.delete_modal_nav.mark_closed();
                         let fh = self.overlay_state.delete_modal_nav.focus_handle.clone();
@@ -433,11 +433,26 @@ impl AexusWorkbench {
                 }
             });
         };
+        let mut remove_only_button = ModalButton::secondary(
+            "ade-remove-project-only",
+            "Remove from App",
+            {
+                let view = cx.entity();
+                let ws_id = project.id.clone();
+                move |window, cx| {
+                    view.update(cx, |wb, cx| {
+                        wb.ctx.remove_project(&ws_id);
+                        wb.dismiss_workbench_overlay(window, cx);
+                    });
+                }
+            },
+        );
+        remove_only_button.disabled = pending;
         let mut cancel_button = ModalButton::secondary("ade-delete-project-cancel", "Cancel", cancel.clone());
         cancel_button.disabled = pending;
         let mut delete_button = ModalButton::danger(
             "ade-delete-project-confirm",
-            if pending { "Deleting…" } else { "Delete Project" },
+            if pending { "Deleting…" } else { "Delete Permanently" },
             {
                 let view = cx.entity();
                 let project = project.clone();
@@ -449,11 +464,12 @@ impl AexusWorkbench {
         let mut spec = ConfirmModalSpec::new(
             "ade-delete-project",
             ModalTone::Danger,
-            format!("Delete ‘{}’?", project.name),
-            "This permanently deletes the folder and all its files.",
+            format!("Delete ‘{}’ Permanently?", project.name),
+            "This permanently deletes the folder and all its files from disk. Use 'Remove from App' to only remove it from Aexus Code so you can re-add it later.",
             cancel,
         )
         .preview_row(target)
+        .button(remove_only_button)
         .button(cancel_button)
         .button(delete_button)
         .bounds_registry(self.ctx.bounds_registry.clone());
@@ -528,7 +544,7 @@ impl AexusWorkbench {
         let ent_cb = ent.clone();
         let checkbox = Some(ModalCheckbox::new(
             "modal-delete-disk-transcript-cb",
-            "Also delete local CLI session transcript file on disk",
+            "Also permanently delete session transcript file on disk / remote host",
             source_path,
             self.overlay_state.delete_disk_transcript,
             move |_w, cx| {

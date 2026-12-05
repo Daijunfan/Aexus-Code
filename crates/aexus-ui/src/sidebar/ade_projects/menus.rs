@@ -164,12 +164,12 @@ impl SidebarView {
                     .action_with_icon("ctx-adep-rename", "Rename Project", icon::EDIT, Option::<&str>::None, move |_, w, cx| {
                         e_ren.update(cx, |this, cx| { this.context_menu = None; this.start_ade_project_rename(w_ren.clone(), ws_name.clone(), w, cx); });
                     })
-                    .action_with_icon("ctx-adep-remove", "Remove Project", icon::CLOSE, Option::<&str>::None, move |_, _, cx| {
+                    .action_with_icon("ctx-adep-remove", "Remove from App", icon::CLOSE, Option::<&str>::None, move |_, _, cx| {
                         e_rem.update(cx, |this, cx| { this.context_menu = None; this.ctx.remove_project(&w_rem); this.refresh_all(cx); });
                     })
                     .danger_with_icon(
                         "ctx-adep-delete",
-                        "Delete Project…",
+                        "Delete Permanently…",
                         icon::TRASH,
                         Some(if cfg!(target_os = "macos") { "⌘⌫" } else { "Del" }),
                         move |_, _, cx| {
@@ -196,7 +196,7 @@ impl SidebarView {
                     })
                     .action_with_icon(
                         "ctx-ades-hide",
-                        "Remove from Project",
+                        "Remove from App",
                         icon::CLOSE,
                         Some(if cfg!(target_os = "macos") { "⌫" } else { "Backspace" }),
                         move |_, _, cx| {
@@ -281,7 +281,7 @@ impl SidebarView {
                     })
                     .action_with_icon(
                         "ctx-adesb-hide",
-                        format!("Remove {n} Selected from Project"),
+                        format!("Remove {n} from App"),
                         icon::CLOSE,
                         Some(if cfg!(target_os = "macos") { "⌫" } else { "Backspace" }),
                         move |_, _, cx| {
@@ -294,7 +294,7 @@ impl SidebarView {
                     .separator()
                     .danger_with_icon(
                         "ctx-adesb-delete",
-                        format!("Delete {n} Selected Permanently…"),
+                        format!("Delete {n} Permanently…"),
                         icon::TRASH,
                         Some(if cfg!(target_os = "macos") { "⌘⌫" } else { "Del" }),
                         move |_, _, cx| {

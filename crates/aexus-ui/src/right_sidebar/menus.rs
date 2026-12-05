@@ -414,14 +414,14 @@ impl AdeActiveSessionsView {
 
                 spec = spec.separator().action_with_icon(
                     "ade-row-hide",
-                    "Hide from Project",
-                    icon::EYE_CLOSED,
+                    "Remove from App",
+                    icon::CLOSE,
                     None::<&str>,
                     cx.listener(move |this, _, _, cx| {
                         this.active_menu = None;
                         if let Err(err) = this.ctx.hide_session(&s_hide, ws_hide.clone()) {
                             this.ctx
-                                .set_status_notice(format!("Hide session failed: {err}"), true);
+                                .set_status_notice(format!("Remove session failed: {err}"), true);
                         }
                         this.refresh(cx);
                     }),
@@ -627,8 +627,8 @@ impl IdeSessionsLauncherView {
                     )
                     .action_with_icon(
                         "ide-multi-hide",
-                        format!("Remove / Hide {count} Sessions"),
-                        icon::EYE_CLOSED,
+                        format!("Remove {count} from App"),
+                        icon::CLOSE,
                         None::<&str>,
                         cx.listener(move |this, _, _, cx| {
                             this.active_menu = None;
@@ -636,13 +636,13 @@ impl IdeSessionsLauncherView {
                                 Ok(n) => {
                                     this.selected_sessions.clear();
                                     this.ctx.set_status_notice(
-                                        format!("Hidden {n} session(s)"),
+                                        format!("Removed {n} session(s) from app"),
                                         false,
                                     );
                                 }
                                 Err(err) => {
                                     this.ctx.set_status_notice(
-                                        format!("Failed to hide sessions: {err}"),
+                                        format!("Failed to remove sessions: {err}"),
                                         true,
                                     );
                                 }
@@ -653,7 +653,7 @@ impl IdeSessionsLauncherView {
                     .separator()
                     .danger_with_icon(
                         "ide-multi-delete",
-                        format!("Delete {count} Sessions Permanently…"),
+                        format!("Delete {count} Permanently…"),
                         icon::TRASH,
                         None::<&str>,
                         cx.listener(move |this, _, _, cx| {
@@ -661,7 +661,7 @@ impl IdeSessionsLauncherView {
                             this.batch_delete_modal = Some(IdeBatchDeleteModal {
                                 session_ids: ids_del.clone(),
                                 workspace_id: ws_del.clone(),
-                                delete_disk_transcripts: false,
+                                delete_disk_transcripts: true,
                             });
                             cx.notify();
                         }),
@@ -751,7 +751,7 @@ impl IdeSessionsLauncherView {
                 spec = if is_hidden {
                     spec.action_with_icon(
                         "ide-row-restore",
-                        "Restore to Project",
+                        "Restore to App",
                         icon::EYE,
                         None::<&str>,
                         cx.listener(move |this, _, _, cx| {
@@ -768,14 +768,14 @@ impl IdeSessionsLauncherView {
                 } else {
                     spec.action_with_icon(
                         "ide-row-hide",
-                        "Hide from Project",
-                        icon::EYE_CLOSED,
+                        "Remove from App",
+                        icon::CLOSE,
                         None::<&str>,
                         cx.listener(move |this, _, _, cx| {
                             this.active_menu = None;
                             if let Err(err) = this.ctx.hide_session(&s_hide, ws_hide.clone()) {
                                 this.ctx.set_status_notice(
-                                    format!("Hide session failed: {err}"),
+                                    format!("Remove session failed: {err}"),
                                     true,
                                 );
                             }

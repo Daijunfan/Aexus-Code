@@ -623,10 +623,10 @@ impl AgentPtyTabHost {
             }
             spec = spec
                 .separator()
-                .action_with_icon("agent-menu-hide", "Hide from Project", icon::EYE_CLOSED, None::<&str>, cx.listener(move |this, _, _, cx| {
+                .action_with_icon("agent-menu-hide", "Remove from App", icon::CLOSE, None::<&str>, cx.listener(move |this, _, _, cx| {
                     this.clear_active_menu();
                     if let Err(err) = this.ctx.hide_session(&s_hide, ws_hide.clone()) {
-                        this.ctx.set_status_notice(format!("Hide failed: {err}"), true);
+                        this.ctx.set_status_notice(format!("Remove failed: {err}"), true);
                     }
                     cx.notify();
                 }))
@@ -659,10 +659,10 @@ impl AgentPtyTabHost {
             }
             spec = spec
                 .separator()
-                .action_with_icon("agent-menu-hide", "Hide from Project", icon::EYE_CLOSED, None::<&str>, cx.listener(move |this, _, _, cx| {
+                .action_with_icon("agent-menu-hide", "Remove from App", icon::CLOSE, None::<&str>, cx.listener(move |this, _, _, cx| {
                     this.clear_active_menu();
                     if let Err(err) = this.ctx.hide_session(&s_hide, ws_hide.clone()) {
-                        this.ctx.set_status_notice(format!("Hide failed: {err}"), true);
+                        this.ctx.set_status_notice(format!("Remove failed: {err}"), true);
                     }
                     cx.notify();
                 }));
