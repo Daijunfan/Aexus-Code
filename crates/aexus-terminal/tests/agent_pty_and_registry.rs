@@ -81,7 +81,7 @@ fn remote_ssh_program_override_and_remote_command_posix_and_windows() {
     assert!(argv.windows(2).any(|w| w == ["-J", "jump.internal"]));
     assert!(argv.contains(&"alice@10.10.0.8".to_owned()));
     let remote = argv.last().unwrap();
-    assert!(remote.contains("cd -- \"$HOME\"/'projects/it'\"'\"'s here' && "));
+    assert!(remote.contains("cd -- \"$HOME\"/'projects/it'\"'\"'s here' 2>/dev/null"));
     assert!(remote.contains("CLAUDECODE= PATH=\"$HOME/.npm-global/bin:$HOME/.local/bin:$HOME/.gemini/bin:$HOME/.cargo/bin:$HOME/.bun/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\""));
     assert!(remote.contains("OLD_FLAG="));
     assert!(remote.contains("API_MODE='fast'"));
@@ -104,7 +104,8 @@ fn remote_ssh_program_override_and_remote_command_posix_and_windows() {
         .collect();
     assert!(!raw_argv.iter().any(|a| a.starts_with("StrictHostKeyChecking=")));
     let raw_remote = raw_argv.last().unwrap();
-    assert!(raw_remote.contains("cd -- '/srv/app' && export CLAUDECODE= PATH="));
+    assert!(raw_remote.contains("cd -- '/srv/app' 2>/dev/null"));
+    assert!(raw_remote.contains("&& export CLAUDECODE= PATH="));
     assert!(raw_remote.ends_with("&& exec claude --resume r1"));
 
     // 3. Remote Windows with program_override uses `cd /d` branch (never POSIX `/bin/sh`)

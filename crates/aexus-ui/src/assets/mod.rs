@@ -343,8 +343,7 @@ pub const fn os_icon_path(kind: OsIconKind, is_dark: bool) -> &'static str {
         (OsIconKind::Alpine, true) => icon::OS_ALPINE_DARK,
         (OsIconKind::Alpine, false) => icon::OS_ALPINE_LIGHT,
         (OsIconKind::Ubuntu, _) => icon::OS_UBUNTU_COLOR,
-        (OsIconKind::Linux, true) => icon::OS_LINUX_DARK,
-        (OsIconKind::Linux, false) => icon::OS_LINUX_LIGHT,
+        (OsIconKind::Linux, _) => icon::OS_UBUNTU_COLOR,
     }
 }
 

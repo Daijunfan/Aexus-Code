@@ -553,7 +553,11 @@ fn ssh_command_builder_formats_interactive_tt_and_cwd() {
     assert!(
         argv.last()
             .unwrap()
-            .contains("cd -- '/srv/my app' && exec \"${SHELL:-/bin/sh}\" -l")
+            .contains("cd -- '/srv/my app' 2>/dev/null")
+            && argv
+                .last()
+                .unwrap()
+                .contains("&& exec \"${SHELL:-/bin/sh}\" -l")
     );
 
     // Tilde-prefixed remote cwd must expand $HOME cleanly without single-quoting '~'
@@ -567,7 +571,11 @@ fn ssh_command_builder_formats_interactive_tt_and_cwd() {
         argv_tilde
             .last()
             .unwrap()
-            .contains("cd -- \"$HOME\"/'work/my repo' && exec \"${SHELL:-/bin/sh}\" -l"),
+            .contains("cd -- \"$HOME\"/'work/my repo' 2>/dev/null")
+            && argv_tilde
+                .last()
+                .unwrap()
+                .contains("&& exec \"${SHELL:-/bin/sh}\" -l"),
         "expected HOME-expanded tilde path, got: {:?}",
         argv_tilde.last()
     );

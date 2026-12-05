@@ -309,11 +309,17 @@ impl WorkbenchContext {
                 OsKind::Ubuntu => OsIconKind::Ubuntu,
                 OsKind::Linux | OsKind::Unknown => {
                     let hint = format!("{} {} {}", spec.alias, spec.name, spec.hostname);
-                    OsIconKind::resolve("linux", Some(&hint))
+                    match OsIconKind::resolve("linux", Some(&hint)) {
+                        OsIconKind::Linux => OsIconKind::Ubuntu,
+                        other => other,
+                    }
                 }
             }
         } else {
-            OsIconKind::resolve("linux", Some(host_id.as_str()))
+            match OsIconKind::resolve("linux", Some(host_id.as_str())) {
+                OsIconKind::Linux => OsIconKind::Ubuntu,
+                other => other,
+            }
         }
     }
 

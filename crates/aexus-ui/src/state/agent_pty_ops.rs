@@ -401,9 +401,51 @@ impl WorkbenchContext {
             self.ensure_remote_host_registered(&summary.host);
         }
 
-        let launch_spec = self
+        let mut launch_spec = self
             .block_on_rt(self.session_manager.native_pty_launch_spec(&summary.id))
             .ok_or_else(|| format!("unable to build native PTY launch spec for {}", summary.id))?;
+
+        // Claude Code looks up `--resume <id>` by encoding `$PWD` into `~/.claude/projects/<slug>`.
+        // If a persisted session recorded a transient or deleted subdirectory whose slug does not
+        // match the `<slug>` folder in `source_path`, restore the matching workspace root so
+        // `cd` and `claude --resume` both succeed cleanly.
+        if summary.engine == EngineKind::Claude
+            && let Some(src_path) = summary.source_path.as_deref()
+            && let Some(parent_slug) = std::path::Path::new(src_path)
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+            && aexus_session::discovery::local::encode_claude_project_slug(&launch_spec.cwd)
+                != parent_slug
+        {
+            let ws_root = summary
+                .workspace_id
+                .as_ref()
+                .and_then(|wid| {
+                    self.workspaces()
+                        .into_iter()
+                        .find(|w| w.id == *wid && w.root.host == summary.host)
+                })
+                .or_else(|| {
+                    self.resolve_workspace_for_session(&summary.host, &launch_spec.cwd, None)
+                })
+                .filter(|w| {
+                    aexus_session::discovery::local::encode_claude_project_slug(&w.root.path)
+                        == parent_slug
+                })
+                .or_else(|| {
+                    self.workspaces().into_iter().find(|w| {
+                        w.root.host == summary.host
+                            && aexus_session::discovery::local::encode_claude_project_slug(
+                                &w.root.path,
+                            ) == parent_slug
+                    })
+                })
+                .map(|w| w.root.path);
+            if let Some(root) = ws_root {
+                launch_spec.cwd = root;
+            }
+        }
 
         let preassigned_id = launch_spec.preassigned_external_id;
 

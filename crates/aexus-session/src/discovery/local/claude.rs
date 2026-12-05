@@ -223,11 +223,29 @@ fn parse_claude_session_file(
         .or(first_user_label)
         .unwrap_or_else(|| format!("Claude Session {}", short_id(&ext_id)));
 
+    let resolved_cwd = match cwd {
+        Some(ref c) => {
+            let parent_slug = path
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str());
+            if let Some(pslug) = parent_slug
+                && encode_claude_project_slug(fallback_cwd) == pslug
+                && (encode_claude_project_slug(c) != pslug || !Path::new(c).is_dir())
+            {
+                fallback_cwd.to_owned()
+            } else {
+                c.clone()
+            }
+        }
+        None => fallback_cwd.to_owned(),
+    };
+
     Some(DiscoveredSession {
         engine: EngineKind::Claude,
         external_session_id: ext_id,
         title,
-        cwd: cwd.unwrap_or_else(|| fallback_cwd.to_owned()),
+        cwd: resolved_cwd,
         created_at_ms: btime_ms,
         updated_at_ms: mtime_ms,
         source_path: Some(path.to_path_buf()),

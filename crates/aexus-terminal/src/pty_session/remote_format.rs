@@ -4,9 +4,15 @@ pub const REMOTE_POSIX_AUGMENTED_PATH: &str = "$HOME/.npm-global/bin:$HOME/.loca
 
 pub(super) fn format_posix_cd(dir: &str) -> String {
     if let Some(sub) = dir.strip_prefix("~/") {
-        format!("cd -- \"$HOME\"/{}", shell_single_quote(sub))
+        let q = shell_single_quote(sub);
+        format!(
+            "{{ cd -- \"$HOME\"/{q} 2>/dev/null || {{ _d=\"$HOME\"/{q}; while [ -n \"$_d\" ] && [ \"$_d\" != \"/\" ] && [ ! -d \"$_d\" ]; do _d=${{_d%/*}}; done; cd -- \"${{_d:-$HOME}}\" 2>/dev/null || cd -- \"$HOME\"; }}; }}"
+        )
     } else {
-        format!("cd -- {}", shell_single_quote(dir))
+        let q = shell_single_quote(dir);
+        format!(
+            "{{ cd -- {q} 2>/dev/null || {{ _d={q}; while [ -n \"$_d\" ] && [ \"$_d\" != \"/\" ] && [ ! -d \"$_d\" ]; do _d=${{_d%/*}}; done; cd -- \"${{_d:-$HOME}}\" 2>/dev/null || cd -- \"$HOME\"; }}; }}"
+        )
     }
 }
 
@@ -123,7 +129,7 @@ pub(super) fn format_windows_remote_raw_command(
         let win_cwd = dir.trim_start_matches('/');
         if !win_cwd.is_empty() {
             return format!(
-                "cd /d \"{}\" && {env_prefix} && {raw_cmd}",
+                "(cd /d \"{}\" 2>nul || cd /d \"%USERPROFILE%\") && {env_prefix} && {raw_cmd}",
                 win_cwd.replace('"', "")
             );
         }

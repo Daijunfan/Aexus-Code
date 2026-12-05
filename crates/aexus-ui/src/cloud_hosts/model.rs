@@ -392,7 +392,7 @@ pub const fn distro_to_os_icon(distro: LinuxDistroFlavor) -> OsIconKind {
         LinuxDistroFlavor::Rocky => OsIconKind::Rocky,
         LinuxDistroFlavor::Arch => OsIconKind::Arch,
         LinuxDistroFlavor::Alpine => OsIconKind::Alpine,
-        _ => OsIconKind::Linux,
+        _ => OsIconKind::Ubuntu,
     }
 }
 

@@ -239,7 +239,10 @@ pub fn build_ssh_pty_command(config: &PtySpawnConfig) -> CommandBuilder {
         if is_windows {
             let win_cwd = dir.trim_start_matches('/');
             if !win_cwd.is_empty() {
-                cmd.arg(format!("cd /d \"{}\" && cmd", win_cwd.replace('"', "")));
+                cmd.arg(format!(
+                    "(cd /d \"{}\" 2>nul || cd /d \"%USERPROFILE%\") && cmd",
+                    win_cwd.replace('"', "")
+                ));
             }
         } else {
             let cd_expr = format_posix_cd(dir);
@@ -550,7 +553,7 @@ mod tests {
 
         let remote_cmd = argv.last().expect("remote cmd present");
         assert!(
-            remote_cmd.contains("cd /d \"c:/Users/djf\" && cmd"),
+            remote_cmd.contains("cd /d \"c:/Users/djf\" 2>nul || cd /d \"%USERPROFILE%\") && cmd"),
             "expected Windows cd /d command, got: {remote_cmd}"
         );
         assert!(
@@ -614,7 +617,7 @@ mod tests {
         }
 
         let remote_cmd = argv.last().expect("remote command");
-        assert!(remote_cmd.contains("cd -- '/srv/my repo' && "));
+        assert!(remote_cmd.contains("cd -- '/srv/my repo' 2>/dev/null"));
         assert!(remote_cmd.contains("CLAUDECODE= PATH=\"$HOME/.npm-global/bin:"));
         assert!(remote_cmd.contains("FOO='bar baz'"));
         assert!(remote_cmd.contains("exec 'claude' '--resume' 'sess-123'"));

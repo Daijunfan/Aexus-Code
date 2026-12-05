@@ -107,13 +107,18 @@ impl HostCatalog {
             return false;
         }
 
+        let can_refine = |current: OsKind| -> bool {
+            current == OsKind::Unknown
+                || (current == OsKind::Linux && detected != OsKind::Linux)
+        };
+
         if let Some(entry) = self
             .user_hosts
             .iter_mut()
             .filter(|h| h.source == HostSource::User)
             .find(|h| h.id == snapshot.id)
         {
-            if Self::connection_identity_matches(entry, snapshot) && entry.os == OsKind::Unknown {
+            if Self::connection_identity_matches(entry, snapshot) && can_refine(entry.os) {
                 entry.os = detected;
                 return true;
             }
@@ -135,7 +140,7 @@ impl HostCatalog {
             .filter(|h| h.source != HostSource::User)
             .find(|h| h.id == snapshot.id)
         {
-            if Self::connection_identity_matches(entry, snapshot) && entry.os == OsKind::Unknown {
+            if Self::connection_identity_matches(entry, snapshot) && can_refine(entry.os) {
                 entry.os = detected;
                 return true;
             }
@@ -156,7 +161,7 @@ impl HostCatalog {
             .iter_mut()
             .find(|h| h.id == snapshot.id)
             && Self::connection_identity_matches(entry, snapshot)
-            && entry.os == OsKind::Unknown
+            && can_refine(entry.os)
         {
             entry.os = detected;
             return true;

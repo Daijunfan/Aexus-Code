@@ -295,8 +295,19 @@ if os.path.isdir(claude_root):
             continue
         if targets and cwd and not matches_cwd(cwd):
             continue
+        # Claude Code resolves `--resume <id>` by encoding `$PWD` into `<config>/projects/<slug>`.
+        # If the JSONL recorded a transient or deleted subdirectory whose slug does not match
+        # the project folder (or that no longer exists), prefer the matching project target root.
+        effective_cwd = cwd
+        if slug_hit and targets:
+            parent_slug = os.path.basename(os.path.dirname(fp))
+            matched_target = next((t for t in targets if claude_slug(t) == parent_slug), targets[0])
+            if not effective_cwd or claude_slug(effective_cwd) != parent_slug or not os.path.isdir(effective_cwd):
+                effective_cwd = matched_target
+        elif not effective_cwd and targets:
+            effective_cwd = targets[0]
         title = custom_title or agent_name or first_user or "Claude Code Session"
-        emit("claude", sid, title, cwd or (targets[0] if targets else ""), ctime * 1000, mtime * 1000, fp)
+        emit("claude", sid, title, effective_cwd, ctime * 1000, mtime * 1000, fp)
         emitted += 1
 
 # 2. Codex — query state_*.sqlite catalog first (filtering subagents/archived), then supplement from sessions/*.jsonl
