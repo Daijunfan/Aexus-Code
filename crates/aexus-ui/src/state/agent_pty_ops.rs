@@ -15,18 +15,20 @@ use chrono::Utc;
 use super::context::WorkbenchContext;
 use super::navigation::{CenterTabEntry, NavLocation};
 use super::signals::{FocusTarget, UiRefreshEvent};
-use super::webview_bridge::{WebviewTabStatus, WebviewViewportPayload};
+use super::webview_bridge::{RemoteWebviewHost, WebviewTabStatus, WebviewViewportPayload};
 
 const ACTIVE_STREAMING_WINDOW_MS: i64 = 2_500;
 const DEFAULT_AGENT_PTY_COLS: u16 = 120;
 const DEFAULT_AGENT_PTY_ROWS: u16 = 36;
 
 fn can_open_native_panel(summary: &SessionSummary) -> bool {
-    // CLI transcripts for DSH and standalone Cline differ from VS Code extension storage,
-    // whereas Cline tasks stored under `saoudrizwan.claude-dev` resume natively in WebView.
+    // Remote cloud sessions always open in the native interactive GUI WebView panel
+    // (with optional CLI Terminal toggle in the tab header).
     if !summary.host.is_local() {
-        return false;
+        return true;
     }
+    // CLI transcripts for local DSH and standalone Cline differ from VS Code extension storage,
+    // whereas Cline tasks stored under `saoudrizwan.claude-dev` resume natively in WebView.
     match summary.engine {
         EngineKind::Dsh => summary.external_session_id.is_none(),
         EngineKind::Cline => {
@@ -291,13 +293,16 @@ impl WorkbenchContext {
                 }
             }
             let bridge = webview_bridge.expect("checked is_some above");
+            let effective_cwd = self.resolve_canonical_session_cwd(&summary, &summary.cwd);
+            let remote_host = (!summary.host.is_local()).then(|| self.build_remote_webview_host(&summary));
             bridge.open_session(
                 session_id.clone(),
                 summary.engine,
-                summary.cwd.clone(),
+                effective_cwd,
                 summary.external_session_id.clone(),
                 summary.effective_title().to_owned(),
                 read_only,
+                remote_host,
             );
             (
                 !webview_is_open,
@@ -396,27 +401,14 @@ impl WorkbenchContext {
         }
     }
 
-    fn spawn_agent_pty_for_session(&self, summary: &SessionSummary) -> Result<TerminalId, String> {
-        if !summary.host.is_local() {
-            self.ensure_remote_host_registered(&summary.host);
-        }
-
-        let mut launch_spec = self
-            .block_on_rt(self.session_manager.native_pty_launch_spec(&summary.id))
-            .ok_or_else(|| format!("unable to build native PTY launch spec for {}", summary.id))?;
-
-        // Claude Code looks up `--resume <id>` by encoding `$PWD` into `~/.claude/projects/<slug>`.
-        // If a persisted session recorded a transient or deleted subdirectory whose slug does not
-        // match the `<slug>` folder in `source_path`, restore the matching workspace root so
-        // `cd` and `claude --resume` both succeed cleanly.
+    fn resolve_canonical_session_cwd(&self, summary: &SessionSummary, raw_cwd: &str) -> String {
         if summary.engine == EngineKind::Claude
             && let Some(src_path) = summary.source_path.as_deref()
             && let Some(parent_slug) = std::path::Path::new(src_path)
                 .parent()
                 .and_then(|p| p.file_name())
                 .and_then(|s| s.to_str())
-            && aexus_session::discovery::local::encode_claude_project_slug(&launch_spec.cwd)
-                != parent_slug
+            && aexus_session::discovery::local::encode_claude_project_slug(raw_cwd) != parent_slug
         {
             let ws_root = summary
                 .workspace_id
@@ -426,9 +418,7 @@ impl WorkbenchContext {
                         .into_iter()
                         .find(|w| w.id == *wid && w.root.host == summary.host)
                 })
-                .or_else(|| {
-                    self.resolve_workspace_for_session(&summary.host, &launch_spec.cwd, None)
-                })
+                .or_else(|| self.resolve_workspace_for_session(&summary.host, raw_cwd, None))
                 .filter(|w| {
                     aexus_session::discovery::local::encode_claude_project_slug(&w.root.path)
                         == parent_slug
@@ -443,9 +433,61 @@ impl WorkbenchContext {
                 })
                 .map(|w| w.root.path);
             if let Some(root) = ws_root {
-                launch_spec.cwd = root;
+                return root;
             }
         }
+        raw_cwd.to_owned()
+    }
+
+    fn build_remote_webview_host(&self, summary: &SessionSummary) -> RemoteWebviewHost {
+        let spec = self
+            .remote_service
+            .get_host(&summary.host)
+            .or_else(|| self.remote_service.resolve_host(summary.host.as_str()));
+        if let Some(spec) = spec {
+            RemoteWebviewHost {
+                host_id: spec.id.as_str().to_owned(),
+                alias: if spec.alias.trim().is_empty() {
+                    summary.host.as_str().to_owned()
+                } else {
+                    spec.alias
+                },
+                hostname: if spec.hostname.trim().is_empty() {
+                    summary.host.as_str().to_owned()
+                } else {
+                    spec.hostname
+                },
+                user: spec.user,
+                port: if spec.port == 0 { 22 } else { spec.port },
+                identity_file: spec.identity_file,
+                proxy_jump: spec.proxy_jump,
+                os: spec.os.as_str().to_owned(),
+                source_path: summary.source_path.clone(),
+            }
+        } else {
+            RemoteWebviewHost {
+                host_id: summary.host.as_str().to_owned(),
+                alias: summary.host.as_str().to_owned(),
+                hostname: summary.host.as_str().to_owned(),
+                user: None,
+                port: 22,
+                identity_file: None,
+                proxy_jump: None,
+                os: "linux".to_owned(),
+                source_path: summary.source_path.clone(),
+            }
+        }
+    }
+
+    fn spawn_agent_pty_for_session(&self, summary: &SessionSummary) -> Result<TerminalId, String> {
+        if !summary.host.is_local() {
+            self.ensure_remote_host_registered(&summary.host);
+        }
+
+        let mut launch_spec = self
+            .block_on_rt(self.session_manager.native_pty_launch_spec(&summary.id))
+            .ok_or_else(|| format!("unable to build native PTY launch spec for {}", summary.id))?;
+        launch_spec.cwd = self.resolve_canonical_session_cwd(summary, &launch_spec.cwd);
 
         let preassigned_id = launch_spec.preassigned_external_id;
 

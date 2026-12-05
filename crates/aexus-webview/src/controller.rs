@@ -38,6 +38,7 @@ struct OpenSessionParams {
     external_session_id: Option<String>,
     title: String,
     read_only: bool,
+    remote_host: Option<crate::types::RemoteHostTransport>,
 }
 
 enum OutboundWebviewMsg {
@@ -329,6 +330,7 @@ impl WebviewController {
         external_session_id: Option<String>,
         title: String,
         read_only: bool,
+        remote_host: Option<crate::types::RemoteHostTransport>,
     ) {
         let (token, effective_external_id) = {
             let Ok(mut reg) = self.inner.registry.write() else { return };
@@ -359,6 +361,7 @@ impl WebviewController {
                     external_session_id: effective_ext.clone(),
                     title: title.clone(),
                     read_only,
+                    remote_host: remote_host.clone(),
                 },
             );
             reg.statuses
@@ -397,6 +400,7 @@ impl WebviewController {
                     effective_external_id.as_deref(),
                     &title,
                     read_only,
+                    remote_host.as_ref(),
                 )
                 .await
             {
@@ -668,6 +672,7 @@ impl WebviewController {
                 params.external_session_id,
                 params.title,
                 params.read_only,
+                params.remote_host,
             );
         }
     }

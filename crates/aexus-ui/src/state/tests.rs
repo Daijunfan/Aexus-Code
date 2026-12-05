@@ -970,6 +970,7 @@ fn cline_vscode_global_storage_and_multi_engine_live_sessions_aggregate_cleanly(
             _ext: Option<String>,
             _title: String,
             _ro: bool,
+            _remote_host: Option<super::RemoteWebviewHost>,
         ) {
         }
         fn sync_viewport(&self, _vp: WebviewViewportPayload) {}

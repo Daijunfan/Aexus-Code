@@ -8,11 +8,13 @@ use std::path::Path;
 use aexus_contract::{EngineKind, SessionId, ThemeKind};
 use aexus_design::ThemeTokens;
 use aexus_ui::components::platform_open;
-use aexus_ui::state::{WebviewHostBridge, WebviewTabStatus, WebviewViewportPayload};
+use aexus_ui::state::{
+    RemoteWebviewHost, WebviewHostBridge, WebviewTabStatus, WebviewViewportPayload,
+};
 use aexus_ui::{UiRefreshEvent, WorkbenchContext};
 use aexus_webview::{
-    WebviewController, WebviewHostEvent, WebviewSessionStatus, WebviewViewportRect,
-    WebviewViewportSync,
+    RemoteHostTransport, WebviewController, WebviewHostEvent, WebviewSessionStatus,
+    WebviewViewportRect, WebviewViewportSync,
 };
 use gpui::{AnyWindowHandle, App, AppContext, Window};
 use tokio::sync::broadcast;
@@ -53,9 +55,28 @@ impl WebviewHostBridge for AppWebviewBridge {
         external_session_id: Option<String>,
         title: String,
         read_only: bool,
+        remote_host: Option<RemoteWebviewHost>,
     ) {
-        self.controller
-            .open_session(session_id, engine, cwd, external_session_id, title, read_only);
+        let transport = remote_host.map(|h| RemoteHostTransport {
+            host_id: h.host_id,
+            alias: h.alias,
+            hostname: h.hostname,
+            user: h.user,
+            port: h.port,
+            identity_file: h.identity_file,
+            proxy_jump: h.proxy_jump,
+            os: h.os,
+            source_path: h.source_path,
+        });
+        self.controller.open_session(
+            session_id,
+            engine,
+            cwd,
+            external_session_id,
+            title,
+            read_only,
+            transport,
+        );
     }
 
     fn sync_viewport(&self, payload: WebviewViewportPayload) {
@@ -138,9 +159,8 @@ async fn handle_webview_event(ctx: &WorkbenchContext, event: WebviewHostEvent, v
             let trimmed = native_id.trim().to_owned();
             let previous = ctx.session_manager.get(&session_id).await;
             if !trimmed.is_empty()
-                && previous.is_some_and(|s| {
-                    s.host.is_local() && s.external_session_id.as_deref() != Some(trimmed.as_str())
-                })
+                && previous
+                    .is_some_and(|s| s.external_session_id.as_deref() != Some(trimmed.as_str()))
             {
                 match ctx.session_manager.bind_external_id(&session_id, trimmed).await {
                     Ok(identified) => {

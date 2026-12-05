@@ -1213,6 +1213,7 @@ impl ExtHostClient {
         external_session_id: Option<&str>,
         title: &str,
         read_only: bool,
+        remote_host: Option<&crate::types::RemoteHostTransport>,
     ) -> Result<OpenEngineSessionResult> {
         self.ensure_synced_best_effort().await;
         let value = self
@@ -1226,6 +1227,7 @@ impl ExtHostClient {
                     "externalSessionId": external_session_id,
                     "title": title,
                     "readOnly": read_only,
+                    "remoteHost": remote_host,
                     "timeoutMs": 15000,
                 }),
                 Duration::from_secs(30),
@@ -1913,6 +1915,7 @@ rl.on('line', (line) => {
                     None,
                     "Test",
                     false,
+                    None,
                 )
                 .await
                 .unwrap();

@@ -6,6 +6,7 @@ const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const { pathToFileURL } = require('node:url');
 const { CANONICAL_ENGINE_EXTENSIONS, getCanonicalExtensionForEngine } = require('./ext_discovery');
+const { openRemoteCloudPanel } = require('./remote_session_panel');
 const { Uri } = require('./vscode_types');
 
 const ENGINE_DISPLAY_NAMES = Object.freeze({
@@ -2614,7 +2615,7 @@ function createEngineLaunchers(hostState, shim) {
     };
   }
 
-  async function openEngineSession({ sessionId, tabId, engine, cwd, externalSessionId, title, readOnly, timeoutMs = 15000 }) {
+  async function openEngineSession({ sessionId, tabId, engine, cwd, externalSessionId, title, readOnly, remoteHost, timeoutMs = 15000 }) {
     const hostTabId = tabId || sessionId;
     const engineKey = String(engine || '').toLowerCase();
     const canonicalExtId = CANONICAL_ENGINE_EXTENSIONS[engineKey];
@@ -2627,6 +2628,22 @@ function createEngineLaunchers(hostState, shim) {
       (typeof sessionId === 'string' && sessionId.toLowerCase().startsWith(`ext:${engineKey}:`)
         ? normalizeExternalSessionId(engineKey, sessionId)
         : undefined);
+
+    if (remoteHost && typeof remoteHost === 'object') {
+      const engineLabel = ENGINE_DISPLAY_NAMES[engineKey] || engineKey;
+      return openRemoteCloudPanel({
+        hostState,
+        windowMod,
+        sessionId,
+        hostTabId,
+        engineKey,
+        engineLabel,
+        cwd: cwd || '',
+        extSessionId: normalizedExtSessionId,
+        sessionTitle: title || engineLabel,
+        remoteHost,
+      });
+    }
 
     if (cwd) {
       workspaceMod.ensureWorkspaceFolder(cwd);

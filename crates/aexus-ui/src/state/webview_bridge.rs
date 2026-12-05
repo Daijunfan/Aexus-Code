@@ -30,6 +30,20 @@ pub struct WebviewViewportPayload {
     pub visible: bool,
 }
 
+/// Remote SSH transport details passed to the WebView host when opening a cloud session GUI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteWebviewHost {
+    pub host_id: String,
+    pub alias: String,
+    pub hostname: String,
+    pub user: Option<String>,
+    pub port: u16,
+    pub identity_file: Option<String>,
+    pub proxy_jump: Option<String>,
+    pub os: String,
+    pub source_path: Option<String>,
+}
+
 /// Platform-agnostic bridge driving native `WKWebView` extension tabs from `aexus-ui`.
 pub trait WebviewHostBridge: Send + Sync {
     fn open_session(
@@ -40,6 +54,7 @@ pub trait WebviewHostBridge: Send + Sync {
         external_session_id: Option<String>,
         title: String,
         read_only: bool,
+        remote_host: Option<RemoteWebviewHost>,
     );
     fn sync_viewport(&self, payload: WebviewViewportPayload);
     fn set_occluded(&self, occluded: bool);

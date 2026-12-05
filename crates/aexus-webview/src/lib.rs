@@ -29,6 +29,6 @@ pub use exthost_client::{
 pub use shortcuts::{KeyChord, is_reserved_workbench_shortcut};
 pub use stub::PlatformWebviewCallbacks;
 pub use types::{
-    CapturedWebviewFrame, OverlayOcclusion, OverlaySlot, WebviewHostEvent, WebviewSessionStatus,
-    WebviewViewportRect, WebviewViewportSync, gpui_rect_to_appkit_rect,
+    CapturedWebviewFrame, OverlayOcclusion, OverlaySlot, RemoteHostTransport, WebviewHostEvent,
+    WebviewSessionStatus, WebviewViewportRect, WebviewViewportSync, gpui_rect_to_appkit_rect,
 };

@@ -54,6 +54,25 @@ pub struct WebviewViewportSync {
     pub visible: bool,
 }
 
+/// SSH transport metadata passed to `aexus-exthost` when opening a remote cloud session GUI WebView.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteHostTransport {
+    pub host_id: String,
+    pub alias: String,
+    pub hostname: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    pub port: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identity_file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy_jump: Option<String>,
+    pub os: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<String>,
+}
+
 /// Lifecycle state of an extension-backed WebView session.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WebviewSessionStatus {

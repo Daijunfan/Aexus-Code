@@ -41,5 +41,7 @@ pub use signals::{
     StatusNotice, StatusNoticeAction, StatusNoticeSeverity, UiBoundsRegistry, UiRefreshEvent,
     WindowSizeSinkFn, WorkbenchOverlay,
 };
-pub use webview_bridge::{WebviewHostBridge, WebviewTabStatus, WebviewViewportPayload};
+pub use webview_bridge::{
+    RemoteWebviewHost, WebviewHostBridge, WebviewTabStatus, WebviewViewportPayload,
+};
 pub use workspace_focus::detect_git_branch;

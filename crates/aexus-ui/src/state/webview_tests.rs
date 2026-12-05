@@ -48,6 +48,7 @@ impl WebviewHostBridge for MockWebviewBridge {
         external_session_id: Option<String>,
         title: String,
         read_only: bool,
+        _remote_host: Option<super::RemoteWebviewHost>,
     ) {
         let mut s = self.state.lock().unwrap();
         s.opened_read_only.push((session_id.clone(), read_only));
