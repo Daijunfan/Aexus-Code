@@ -153,6 +153,9 @@ import { ADE_CLOUD_HOST_BACKEND_CHANNEL_NAME } from '../../platform/ade/common/a
 import { AdeCloudHostBackendChannel } from '../../platform/ade/common/adeCloudHostsIpc.js';
 import { ADE_CONTROL_CENTER_CHANNEL_NAME, AdeControlCenterChannel } from '../../platform/ade/common/adeControlCenterIpc.js';
 import { AdeCloudHostNodeService } from '../../platform/ade/node/adeCloudHostService.js';
+import { AETHER_CHANNEL } from '../../platform/ade/common/aetherTransport.js';
+import { AetherdLauncher } from '../../platform/ade/node/aetherdLauncher.js';
+import { AetherMainChannel } from '../../platform/ade/node/aetherMainChannel.js';
 import { AdeControlCenterService } from '../../platform/ade/node/adeControlCenterService.js';
 import { IWebContentExtractorService } from '../../platform/webContentExtractor/common/webContentExtractor.js';
 import { NativeWebContentExtractorService } from '../../platform/webContentExtractor/electron-main/webContentExtractorService.js';
@@ -625,7 +628,7 @@ export class CodeApplication extends Disposable {
 		//#endregion
 
 		let macOpenFileURIs: IWindowOpenable[] = [];
-		let runningTimeout: Timeout | undefined = undefined;
+		let runningTimeout: ReturnType<typeof setTimeout> | undefined;
 		app.on('open-file', (event, path) => {
 			path = normalizeNFC(path); // macOS only: normalize paths to NFC form
 
@@ -1567,7 +1570,16 @@ export class CodeApplication extends Disposable {
 		try {
 			mainProcessElectronServer.registerChannel(ADE_CLOUD_HOST_BACKEND_CHANNEL_NAME, new AdeCloudHostBackendChannel(adeCloudHostNodeService));
 
+			const launcher = new AetherdLauncher({
+				executable: process.env['AETHER_EXECUTABLE'],
+				devWebDirectory: process.env['AETHER_WEB_DIR'],
+			});
+			const aetherChannel = new AetherMainChannel(launcher, adeCloudHostNodeService);
+			mainProcessElectronServer.registerChannel(AETHER_CHANNEL, aetherChannel);
+			Event.once(this.lifecycleMainService.onWillShutdown)(e => e.join('aetherDaemonShutdown', aetherChannel.shutdown()));
+
 			const controlCenter = new AdeControlCenterService({
+				adeHomeDir: isCustomTestDataDir && process.env['AETHER_HOME'] ? join(this.environmentMainService.userDataPath, 'ade') : undefined,
 				cloudHostService: adeCloudHostNodeService,
 				logService: this.logService,
 			});

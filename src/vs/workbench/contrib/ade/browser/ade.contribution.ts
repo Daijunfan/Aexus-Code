@@ -99,6 +99,8 @@ import {
 	AdeEngineeringEditorSerializer,
 	AdePageVisibilityAnimationGuard,
 } from './adeEngineeringEditorPane.js';
+import { isNative } from '../../../../base/common/platform.js';
+import { AetherEngineeringPane } from './aetherEngineeringPane.js';
 import { AdeChangesView, AdeFilesView } from './adeInspectorViews.js';
 import { AdeMissionStoreService, IAdeMissionService } from './adeMissionStore.js';
 import { deleteProjectsWithModePrompt, reconcileIdeWorkspaceWithCatalog, removeProjectsSynchronized } from './adeProjectManagement.js';
@@ -417,7 +419,9 @@ Registry.as<IEditorPaneRegistry>(EditorExtensions.EditorPane).registerEditorPane
 Registry.as<IEditorFactoryRegistry>(EditorExtensions.EditorFactory).registerEditorSerializer(AdeExtensionWebviewEditorInput.ID, AdeExtensionWebviewEditorSerializer);
 
 Registry.as<IEditorPaneRegistry>(EditorExtensions.EditorPane).registerEditorPane(
-	EditorPaneDescriptor.create(AdeEngineeringEditorPane, AdeEngineeringEditorPane.ID, localize('adeEngineeringEditorPaneTitle', "ADE Project Canvas")),
+	isNative
+		? EditorPaneDescriptor.create(AetherEngineeringPane, AetherEngineeringPane.ID, localize('adeEngineeringEditorPaneTitle', "ADE Project Canvas"))
+		: EditorPaneDescriptor.create(AdeEngineeringEditorPane, AdeEngineeringEditorPane.ID, localize('adeEngineeringEditorPaneTitle', "ADE Project Canvas")),
 	[new SyncDescriptor(AdeEngineeringEditorInput)],
 );
 Registry.as<IEditorFactoryRegistry>(EditorExtensions.EditorFactory).registerEditorSerializer(AdeEngineeringEditorInput.ID, AdeEngineeringEditorSerializer);
