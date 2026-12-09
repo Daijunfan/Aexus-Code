@@ -90,7 +90,7 @@ export class NativeSessionAdapter {
 			if (!current()) { throw new Error('Stale Aether subscription'); }
 			for (const row of rows) {
 				if (!record(row) || !natural(row.event_seq) || row.event_seq <= since) { throw new Error('Invalid Aether history sequence'); }
-				const raw = row.event_json;
+				const raw = row.event ?? row.event_json;
 				const event: unknown = typeof raw === 'string' ? JSON.parse(raw) : raw;
 				// The core persists {} for core.reserved and core.accepted internal ledger entries.
 				if (!(record(event) && Object.keys(event).length === 0)) {

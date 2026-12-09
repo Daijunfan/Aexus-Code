@@ -35,13 +35,21 @@ export async function remoteRevision(cloud: IAdeCloudHostBackendService, args: u
 	if (!p || [p.host, p.repo, p.file, p.ref].some(s => typeof s !== 'string' || !s || s.length > 8192 || /[\x00-\x1f\x7f]/.test(s)) ||
 		!/^([/]|[A-Za-z]:[\\/]|\\\\)/.test(p.repo) || /(^[\\/]|^[A-Za-z]:|(^|[\\/])\.\.?([\\/]|$))/.test(p.file) ||
 		!/^[\w][\w./@{}^~+-]{0,254}$/.test(p.ref)) { throw new Error('Invalid Git revision request'); }
+	const object = p.ref + ':./' + p.file.replace(/\\/g, '/');
+	if (p.host === 'local') {
+		const opts = {encoding:'utf8',timeout:30000,maxBuffer:16 * 1024 * 1024,windowsHide:true,signal} as const;
+		// Linked worktrees can live outside folders the IDE Git extension has opened.
+		const prefix = ['--literal-pathspecs', '-C', p.repo];
+		const { stdout: entries } = await execute('git', [...prefix, 'ls-tree', '-z', p.ref, '--', p.file], opts);
+		if (!entries.length) { return ''; }
+		return (await execute('git', [...prefix, 'cat-file', 'blob', object], opts)).stdout;
+	}
 	const host = await cloud.getHost(p.host);
 	if (!host || !/^[\w][\w.:-]*$/.test(host.alias)) { throw new Error('Unknown SSH host'); }
 	const repo = toRemoteNativePath(normalizeRemoteProjectPath(p.repo, host.os), host.os);
 	if (host.os === 'windows' ? !/^(?:[A-Za-z]:\\|\\\\[^\\]+\\[^\\]+)/.test(repo) : !p.repo.startsWith('/')) {
 		throw new Error('Expected an absolute repository path for this host');
 	}
-	const object = p.ref + ':./' + p.file.replace(/\\/g, '/');
 	const command = host.os === 'windows' ? windowsRead(repo, object) :
 		'git -C ' + posixLiteral(repo) + ' cat-file blob ' + posixLiteral(object);
 	const config = await cloud.getEffectiveSshConfigPath();

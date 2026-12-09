@@ -25,6 +25,7 @@ import { NativeSessionAdapter, NativeSessionTransport, NativeTarget, SessionSele
 const scheme = 'aether-session';
 export interface NativeWorkbenchScope {
 	restore?(projectId: string, unitId: string): Promise<NativeTarget>;
+	openSidebar?(target: NativeTarget, resource: URI): Promise<void>;
 	file(target: NativeTarget, path: string): { uri: URI; beforeContentUri?: URI; afterContentUri?: URI };
 	options(target: NativeTarget): Promise<{ models: readonly string[]; efforts: readonly string[] }>;
 	configure?(target: NativeTarget, selection: SessionSelection, signal: AbortSignal): Promise<void>;
@@ -242,7 +243,7 @@ class NativeContent extends Disposable implements IChatSession {
 		const get = (suffix: string) => {
 			const value = this.sessions.getSessionOption(this.sessionResource, this.groupPrefix + suffix);
 			const id = typeof value === 'string' ? value : value?.id;
-			return id === '' ? undefined : id;
+			return !id || id === '__aether_profile__' ? undefined : id;
 		};
 		return { model: get('model'), effort: get('effort') };
 	}
@@ -317,7 +318,7 @@ export class AetherNativeWorkbench extends Disposable {
 	private readonly groups = new Map<string, IChatSessionProviderOptionGroup[]>();
 	private nextGroup = 0;
 	private readonly groupIds = new Map<string, string>();
-	constructor(transport: NativeSessionTransport, scope: NativeWorkbenchScope,
+	constructor(transport: NativeSessionTransport, private readonly scope: NativeWorkbenchScope,
 		@IChatSessionsService sessions: IChatSessionsService,
 		@IChatAgentService agents: IChatAgentService,
 		@IChatWidgetService private readonly widgets: IChatWidgetService,
@@ -326,7 +327,7 @@ export class AetherNativeWorkbench extends Disposable {
 		super();
 		this._register(sessions.registerChatSessionContribution({type: scheme, name: 'Aether', displayName: 'Aether',
 			description: 'Persistent Aether unit conversation', icon: '$(comment-discussion)', hideFromSessionTypePicker: true,
-			requiresCopilotSignIn: false, supportsDelegation: false}));
+			requiresCopilotSignIn: false, supportsDelegation: false, supportsAutoModel: true}));
 		this._register(sessions.registerChatSessionContentProvider(scheme, {
 			provideChatSessionContent: async (resource, token) => {
 				const key = resource.toString();
@@ -355,7 +356,7 @@ export class AetherNativeWorkbench extends Disposable {
 					const groups = [
 						{ id: prefix + 'model', name: 'Model', values: options.models },
 						{ id: prefix + 'effort', name: 'Reasoning effort', values: options.efforts }
-					].filter(g => g.values.length).map(g => ({id:g.id, name:g.name, items:[{id: '', name:'Current profile'}, ...[...new Set(g.values)].filter(Boolean).map(id => ({ id, name:id }))]}));
+					].filter(g => g.values.length).map(g => ({id:g.id, name:g.name, items:[{id:'__aether_profile__',name:'Current profile',default:true}, ...[...new Set(g.values)].filter(Boolean).map(id => ({ id, name:id }))]}));
 					this.groups.set(key, groups);
 					sessions.setOptionGroupsForSessionType(scheme, 0, [...this.groups.values()].flat());
 					await content.init(groups);
@@ -383,6 +384,7 @@ export class AetherNativeWorkbench extends Disposable {
 		if ([target.unitId, target.projectId].some(id => !id || /[\/\\]/.test(id) || id === '.' || id === '..')) { throw new Error('Invalid Aether identity'); }
 		const resource = URI.from({scheme, path:'/' + target.projectId + '/' + target.unitId});
 		this.targets.set(resource.toString(), {...target, wsUrl: ''});
+		if (this.scope.openSidebar) { return this.scope.openSidebar(target, resource); }
 		const widget = await this.widgets.openSession(resource, ChatViewPaneTarget, { revealIfOpened: true });
 		if (!widget) { throw new Error('Native Chat view could not be opened'); }
 	}

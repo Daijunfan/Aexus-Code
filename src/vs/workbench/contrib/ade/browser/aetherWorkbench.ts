@@ -1,3 +1,13 @@
+import { Codicon } from '../../../../base/common/codicons.js';
+import { isEqual } from '../../../../base/common/resources.js';
+import { localize2 } from '../../../../nls.js';
+import { SyncDescriptor } from '../../../../platform/instantiation/common/descriptors.js';
+import { Registry } from '../../../../platform/registry/common/platform.js';
+import { ViewPaneContainer } from '../../../browser/parts/views/viewPaneContainer.js';
+import { Extensions, IViewContainersRegistry, IViewsRegistry, ViewContainerLocation } from '../../../common/views.js';
+import { IViewsService } from '../../../services/views/common/viewsService.js';
+import { IChatWidgetService } from '../../chat/browser/chat.js';
+import { IdeSessionsViewPane } from '../../workbenchMode/browser/ideSessionsView.js';
 import { CancellationTokenSource } from '../../../../base/common/cancellation.js';
 import { Disposable, toDisposable } from '../../../../base/common/lifecycle.js';
 import { basename, joinPath, relativePath } from '../../../../base/common/resources.js';
@@ -26,6 +36,23 @@ export interface IAetherWorkbench {
 	connect(adeId: string): Promise<{endpoint: string; projectId: string}>;
 	host(endpoint: string): WorkbenchHost;
 }
+const aetherSessionsContainer = 'workbench.view.aetherSessions';
+const aetherSessionView = aetherSessionsContainer + '.chat';
+
+function ensureNativeSidebar(): void {
+	const containers = Registry.as<IViewContainersRegistry>(Extensions.ViewContainersRegistry);
+	if (containers.get(aetherSessionsContainer)) { return; }
+	const title = localize2('aetherSessionView', "Aether Chat");
+	const container = containers.registerViewContainer({
+		id:aetherSessionsContainer, title, icon:Codicon.commentDiscussion, hideIfEmpty:true,
+		ctorDescriptor:new SyncDescriptor(ViewPaneContainer,[aetherSessionsContainer,{mergeViewWithContainerWhenSingleView:true}]),
+	}, ViewContainerLocation.AuxiliaryBar);
+	Registry.as<IViewsRegistry>(Extensions.ViewsRegistry).registerViews([{
+		id:aetherSessionView, name:title, ctorDescriptor:new SyncDescriptor(IdeSessionsViewPane),
+		canToggleVisibility:false, canMoveView:false,
+	}],container);
+}
+
 function relativeFile(path: string): string {
 	const segments = path.replace(/\\/g, '/').split('/');
 	if (segments.some(s => !s || s === '..' || s === '.') || /^[A-Za-z]:/.test(path) || /[\x00-\x1f]/.test(path)) { throw new Error('Expected a repository-relative file'); }
@@ -41,7 +68,9 @@ function withinWorktree(root: URI, input: string): string {
 function gitResource(root: URI, relative: string, ref: string): URI {
 	const file = joinPath(root, relativeFile(relative));
 	if (!/^[\w][\w./@{}^~+-]{0,254}$/.test(ref)) { throw new Error('Invalid Git revision'); }
-	if (root.scheme === 'file') { return file.with({scheme: 'git', query: JSON.stringify({ path: file.fsPath, ref })}); }
+	if (root.scheme === 'file') {
+		return file.with({ scheme:'aether-git-revision', query:JSON.stringify({host:'local', repo:root.fsPath, file:relative, ref}) });
+	}
 	if (ref === 'HEAD') { return buildRemoteGitHeadUri(root, relative); }
 	return file.with({ scheme: 'aether-git-revision', query: JSON.stringify({ host: root.authority, repo: root.path, file: relative, ref }) });
 }
@@ -61,6 +90,7 @@ class AetherWorkbench extends Disposable implements IAetherWorkbench {
 		@IAdeCloudHostBackendService private readonly cloud: IAdeCloudHostBackendService,
 		@IEditorService private readonly editors: IEditorService, @ICommandService private readonly commands: ICommandService,
 		@IWorkbenchModeService private readonly modes: IWorkbenchModeService,
+		@IViewsService views: IViewsService, @IChatWidgetService widgets: IChatWidgetService,
 		@ITextModelService resolver: ITextModelService, @IModelService models: IModelService, @ILanguageService languages: ILanguageService,
 	) {
 		super();
@@ -97,6 +127,16 @@ class AetherWorkbench extends Disposable implements IAetherWorkbench {
 		const base = (t: NativeSession) => '/api/v1/projects/' + encodeURIComponent(t.projectId) + '/units/' + encodeURIComponent(t.unitId) + '/session/';
 		this.native = this._register(instantiate.createInstance(AetherNativeWorkbench, this.network, {
 			restore: (projectId,unitId) => this.resolveTarget(projectId,unitId),
+			openSidebar: async (target, resource) => {
+				ensureNativeSidebar();
+				const pane = await views.openView<IdeSessionsViewPane>(aetherSessionView, true);
+				if (!pane) { throw new Error('Aether Chat sidebar is unavailable'); }
+				const unit = this.scope(target);
+				await pane.openSessionInSidebar({engineId:unit.engine,engineName:unit.engine,
+					resource,projectUri:unit.root,label:target.title,updated:Date.now(),
+					remoteHost:unit.daemonHost === 'local' ? undefined : unit.daemonHost});
+				if (!widgets.getWidgetBySessionResource(resource)) { throw new Error('Aether Chat model did not load'); }
+			},
 			file: (t, path) => {
 				const {root} = this.scope(t);
 				const rel = withinWorktree(root,path);
@@ -135,7 +175,12 @@ class AetherWorkbench extends Disposable implements IAetherWorkbench {
 		if (matches.length === 1 && typeof matches[0].project_id === 'string') {
 			return {endpoint, projectId:safeId(matches[0].project_id)};
 		}
-		if (matches.length || !page || folder?.scheme !== 'file') {
+		const repoMatches = folder?.scheme === 'file' ? all.filter(p =>
+			typeof p.repo_root === 'string' && isEqual(URI.file(p.repo_root),folder)) : [];
+		if (!matches.length && repoMatches.length === 1 && typeof repoMatches[0].project_id === 'string') {
+			return {endpoint, projectId:safeId(repoMatches[0].project_id)};
+		}
+		if (matches.length || repoMatches.length || !page || folder?.scheme !== 'file') {
 			throw new Error('请在以太中绑定相同的项目 ID，或唯一匹配的工作区 URI 与项目页名称。');
 		}
 		// A newly opened local Engineering project keeps its existing host ID in Aether.
@@ -174,14 +219,19 @@ class AetherWorkbench extends Disposable implements IAetherWorkbench {
 		const path = profile.workspace_path ?? wt?.repo_path;
 		const daemonHost = profile.host_id ?? wt?.host_id;
 		if (!u || profile.kind !== 'leaf' || typeof path !== 'string' || typeof daemonHost !== 'string' || typeof profile.engine !== 'string') { throw new Error('Unit has no bound leaf worktree'); }
-		let alias = daemonHost;
+		let root: URI;
 		if (daemonHost !== 'local') {
 			const hosts = record(await this.get(base + '/hosts'));
 			const host = rows(hosts.hosts).find(x => x.host_id === daemonHost);
 			if (typeof host?.ssh_alias !== 'string') { throw new Error('Missing SSH alias for Aether host'); }
-			alias = host.ssh_alias;
+			const registered = await this.cloud.getHost(host.ssh_alias);
+			const os = registered?.os ?? host.os_kind;
+			if (os !== 'macos' && os !== 'windows' && os !== 'linux') { throw new Error('Unknown Aether host platform'); }
+			root = buildCloudProjectUri(registered?.alias ?? host.ssh_alias, path, os);
+		} else {
+			root = await this.resource('local', path);
 		}
-		this.scopes.set(JSON.stringify([t.projectId, t.unitId]), {root:await this.resource(alias, path), daemonHost, engine:profile.engine,
+		this.scopes.set(JSON.stringify([t.projectId, t.unitId]), {root, daemonHost, engine:profile.engine,
 			model:typeof profile.model === 'string' ? profile.model : undefined, effort:typeof profile.effort === 'string' ? profile.effort : undefined});
 		return {...t, engine:profile.engine, title:typeof u.name === 'string' ? u.name : unitId, wsUrl:''};
 	}
