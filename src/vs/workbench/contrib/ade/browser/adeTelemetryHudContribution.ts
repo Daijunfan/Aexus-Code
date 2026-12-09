@@ -4,6 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { Disposable, MutableDisposable } from '../../../../base/common/lifecycle.js';
+import { isMacintosh } from '../../../../base/common/platform.js';
 import { localize } from '../../../../nls.js';
 import {
 	ADE_DAILY_BILLING_STORAGE_KEY,
@@ -30,13 +31,11 @@ import {
 	AEXUS_COMPLETION_CHIME_CONFIG_KEY,
 	AEXUS_NEXT_PENDING_SESSION_COMMAND_ID,
 	AEXUS_TOGGLE_COMPLETION_CHIME_COMMAND_ID,
-	playSoftCompletionChime,
 } from './adeOmniJump.js';
 
 export const ADE_TELEMETRY_HUD_CONTRIB_ID = 'workbench.contrib.adeTelemetryHud';
 export const ADE_TELEMETRY_STATUS_ID = 'aexus.ade.telemetryHud';
 export const ADE_PENDING_WORK_STATUS_ID = 'aexus.ade.pendingWorkPill';
-const HOST_TELEMETRY_REFRESH_MS = 15_000;
 
 export interface IAgentFinOpsCalculationInput {
 	readonly model?: string;
@@ -128,7 +127,7 @@ export function formatTelemetryHudPillText(snapshot: IAdeTelemetryHudSnapshot): 
 	const parts: string[] = [`Today ${spend}${cachePart}`];
 
 	if (snapshot.unrecognizedModels && snapshot.unrecognizedModels.length > 0) {
-		parts.push('无法识别该模型');
+		parts.push(localize('adeTelemetryUnrecognizedModelPill', "Unrecognized model"));
 	}
 	if (typeof snapshot.gpuUtilPct === 'number' && Number.isFinite(snapshot.gpuUtilPct)) {
 		const hostPrefix = snapshot.hostLabel ? `${snapshot.hostLabel} ` : '';
@@ -202,11 +201,7 @@ export class AdeTelemetryHudContribution extends Disposable implements IWorkbenc
 	private readonly hudEntry = this._register(new MutableDisposable<IStatusbarEntryAccessor>());
 	private readonly pendingEntry = this._register(new MutableDisposable<IStatusbarEntryAccessor>());
 
-	private todaySpendUsd = 0;
-	private todayCacheSavedUsd = 0;
-	private readonly recordedUnrecognizedModels = new Set<string>();
 	private hostTelemetry: { readonly hostLabel?: string; readonly gpuUtilPct?: number; readonly rttMs?: number } = {};
-	private hostRefreshTimer: ReturnType<typeof setInterval> | undefined;
 
 	constructor(
 		@IStatusbarService private readonly statusbarService: IStatusbarService,
@@ -224,7 +219,11 @@ export class AdeTelemetryHudContribution extends Disposable implements IWorkbenc
 			);
 		}
 
-		this._register(this.projectsService.onDidChange(() => this.updateStatusBar()));
+		this._register(this.projectsService.onDidChange(kind => {
+			if (kind !== 'selection' && kind !== 'order') {
+				this.updateStatusBar();
+			}
+		}));
 		this._register(onDidUpdateAdeSessionUsage(() => this.updateStatusBar()));
 		this._register(onDidUpdateAdeBilling(() => this.updateStatusBar()));
 		this._register(this.configurationService.onDidChangeConfiguration(e => {
@@ -235,44 +234,29 @@ export class AdeTelemetryHudContribution extends Disposable implements IWorkbenc
 				this.updateStatusBar();
 			}
 		}));
+		if (this.cloudHostService && typeof this.cloudHostService.onDidChangeHosts === 'function') {
+			this._register(this.cloudHostService.onDidChangeHosts(() => {
+				void this.refreshHostTelemetry();
+			}));
+		}
 
 		this.updateStatusBar();
 		void this.refreshHostTelemetry();
-		this.hostRefreshTimer = setInterval(() => {
-			void this.refreshHostTelemetry();
-		}, HOST_TELEMETRY_REFRESH_MS);
 	}
 
 	private getPricingOverrides(): AdeModelPricingOverrides | undefined {
 		return this.configurationService.getValue<AdeModelPricingOverrides>(ADE_MODEL_PRICING_OVERRIDES_CONFIG_KEY);
 	}
 
-	recordTurnFinOps(input: IAgentFinOpsCalculationInput): IAgentFinOpsMetrics {
-		const overrides = input.overrides ?? this.getPricingOverrides();
-		const metrics = computeAgentFinOpsMetrics({ ...input, overrides });
-		if (!metrics.recognized && metrics.unrecognizedModel) {
-			this.recordedUnrecognizedModels.add(metrics.unrecognizedModel);
-		}
-		this.todaySpendUsd += metrics.costUsd;
-		this.todayCacheSavedUsd += metrics.cacheSavedUsd;
-		this.updateStatusBar();
-		return metrics;
-	}
-
-	triggerCompletionChimeIfEnabled(): boolean {
-		const muted = this.configurationService.getValue<boolean>(AEXUS_COMPLETION_CHIME_CONFIG_KEY) === false;
-		if (muted) {
-			return false;
-		}
-		return playSoftCompletionChime();
-	}
-
 	private async refreshHostTelemetry(): Promise<void> {
-		if (!this.cloudHostService) {
+		if (!this.cloudHostService || this._store.isDisposed) {
 			return;
 		}
 		try {
 			const hosts = await this.cloudHostService.listHosts();
+			if (this._store.isDisposed) {
+				return;
+			}
 			this.hostTelemetry = selectPrimaryHostTelemetry(hosts);
 			this.updateStatusBar();
 		} catch {
@@ -303,12 +287,6 @@ export class AdeTelemetryHudContribution extends Disposable implements IWorkbenc
 				found.add(resolved.unrecognizedModel);
 			}
 		}
-		for (const model of this.recordedUnrecognizedModels) {
-			const resolved = resolveModelTokenPricingRate(model, undefined, overrides);
-			if (!resolved.recognized && resolved.unrecognizedModel) {
-				found.add(resolved.unrecognizedModel);
-			}
-		}
 		for (const model of getAdeDailyBilling().unrecognizedModels) {
 			const resolved = resolveModelTokenPricingRate(model, undefined, overrides);
 			if (!resolved.recognized && resolved.unrecognizedModel) {
@@ -325,8 +303,8 @@ export class AdeTelemetryHudContribution extends Disposable implements IWorkbenc
 		const daily = getAdeDailyBilling();
 
 		const snapshot: IAdeTelemetryHudSnapshot = {
-			todaySpendUsd: this.todaySpendUsd + daily.totalCostUsd,
-			cacheSavedUsd: this.todayCacheSavedUsd + daily.cacheSavedUsd,
+			todaySpendUsd: daily.totalCostUsd,
+			cacheSavedUsd: daily.cacheSavedUsd,
 			hostLabel: this.hostTelemetry.hostLabel,
 			gpuUtilPct: this.hostTelemetry.gpuUtilPct,
 			rttMs: this.hostTelemetry.rttMs,
@@ -342,7 +320,7 @@ export class AdeTelemetryHudContribution extends Disposable implements IWorkbenc
 			chimeMuted ? 'unmute' : 'mute',
 		);
 		const hudTooltip = unrecognizedModels.length > 0
-			? `${baseTooltip}\n无法识别该模型: ${unrecognizedModels.join(', ')}\n(可在 adeModelPricing.ts 或设置 aexus.ade.finOps.modelPricingOverrides 中补充规则)`
+			? `${baseTooltip}\n${localize('adeTelemetryUnrecognizedModelTip', "Unrecognized model(s): {0} (configure in aexus.ade.finOps.modelPricingOverrides)", unrecognizedModels.join(', '))}`
 			: baseTooltip;
 		const hudProps: IStatusbarEntry = {
 			name: localize('adeTelemetryHudName', "Aexus Telemetry HUD"),
@@ -359,11 +337,12 @@ export class AdeTelemetryHudContribution extends Disposable implements IWorkbenc
 
 		if (pendingCount > 0) {
 			const pendingText = formatPendingWorkPillText(pendingCount);
+			const shortcutLabel = isMacintosh ? 'Cmd+Alt+U' : 'Ctrl+Alt+U';
 			const pendingProps: IStatusbarEntry = {
 				name: localize('adePendingWorkName', "Aexus Pending Work"),
 				text: pendingText,
 				ariaLabel: pendingText,
-				tooltip: localize('adePendingWorkTooltip', "Click to jump to next pending agent session (Cmd+Alt+U)"),
+				tooltip: localize('adePendingWorkTooltip', "Click to jump to next pending agent session ({0})", shortcutLabel),
 				command: AEXUS_NEXT_PENDING_SESSION_COMMAND_ID,
 				kind: 'warning',
 			};
@@ -375,14 +354,6 @@ export class AdeTelemetryHudContribution extends Disposable implements IWorkbenc
 		} else {
 			this.pendingEntry.clear();
 		}
-	}
-
-	override dispose(): void {
-		if (this.hostRefreshTimer !== undefined) {
-			clearInterval(this.hostRefreshTimer);
-			this.hostRefreshTimer = undefined;
-		}
-		super.dispose();
 	}
 }
 

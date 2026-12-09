@@ -1467,7 +1467,10 @@ export class AdeEngineProbeService {
 		return this.swrPersistChain;
 	}
 
+	private cacheGeneration = 0;
+
 	invalidateCache(host?: string): void {
+		this.cacheGeneration++;
 		this.cachedProxyLookup = undefined;
 		this.ensureSwrLoaded();
 		if (!host) {
@@ -1478,16 +1481,25 @@ export class AdeEngineProbeService {
 			return;
 		}
 		const normHost = host.trim().toLowerCase();
-		this.cache.delete(normHost);
-		this.swrEngines.delete(normHost);
-		for (const k of [...this.modelCache.keys()]) {
-			if (k.startsWith(`${normHost}::`)) {
-				this.modelCache.delete(k);
+		const keysToClear = new Set<string>([normHost]);
+		// Also invalidate any mapped canonical IP / alias entry if present
+		for (const k of [...this.cache.keys()]) {
+			if (k === normHost) {
+				keysToClear.add(k);
 			}
 		}
-		for (const k of [...this.swrModels.keys()]) {
-			if (k.startsWith(`${normHost}::`)) {
-				this.swrModels.delete(k);
+		for (const key of keysToClear) {
+			this.cache.delete(key);
+			this.swrEngines.delete(key);
+			for (const k of [...this.modelCache.keys()]) {
+				if (k.startsWith(`${key}::`)) {
+					this.modelCache.delete(k);
+				}
+			}
+			for (const k of [...this.swrModels.keys()]) {
+				if (k.startsWith(`${key}::`)) {
+					this.swrModels.delete(k);
+				}
 			}
 		}
 	}
@@ -1546,6 +1558,7 @@ export class AdeEngineProbeService {
 		if (inflight) {
 			return inflight;
 		}
+		const startGen = this.cacheGeneration;
 		const task = (async (): Promise<readonly AdeEngineId[]> => {
 			const res = isLocal
 				? await this.probeLocalEngines()
@@ -1553,19 +1566,21 @@ export class AdeEngineProbeService {
 					const { alias, os: hostOs } = await this.resolveCloudAuthority(trimmedHost);
 					return this.probeRemoteEngines(alias, hostOs);
 				})();
-			const updatedAt = Date.now();
-			this.cache.set(cacheKey, {
-				engines: res.engines,
-				claudeNeedsSubdirCopy: res.claudeNeedsSubdirCopy,
-				expiresAt: updatedAt + this.cacheTtlMs,
-			});
-			if (res.engines.length > 0) {
-				this.swrEngines.set(cacheKey, {
+			if (this.cacheGeneration === startGen) {
+				const updatedAt = Date.now();
+				this.cache.set(cacheKey, {
 					engines: res.engines,
 					claudeNeedsSubdirCopy: res.claudeNeedsSubdirCopy,
-					updatedAt,
+					expiresAt: updatedAt + this.cacheTtlMs,
 				});
-				this.scheduleSwrPersist();
+				if (res.engines.length > 0) {
+					this.swrEngines.set(cacheKey, {
+						engines: res.engines,
+						claudeNeedsSubdirCopy: res.claudeNeedsSubdirCopy,
+						updatedAt,
+					});
+					this.scheduleSwrPersist();
+				}
 			}
 			return res.engines;
 		})().finally(() => {
@@ -1583,7 +1598,12 @@ export class AdeEngineProbeService {
 			throw new AdeError('ERR_INVALID_ARGS', '必须指定 --host <local|ip>');
 		}
 		const isLocal = trimmed === 'local';
-		const cacheKey = isLocal ? 'local' : trimmed.toLowerCase();
+		let canonicalKey = 'local';
+		if (!isLocal) {
+			const resolved = await this.resolveCloudAuthority(trimmed).catch(() => undefined);
+			canonicalKey = (resolved?.ip || trimmed).toLowerCase();
+		}
+		const cacheKey = canonicalKey;
 		const now = Date.now();
 		const hit = this.cache.get(cacheKey);
 		if (hit && hit.expiresAt > now) {
@@ -1606,7 +1626,12 @@ export class AdeEngineProbeService {
 	}
 
 	async doesHostClaudeNeedSubdirCopy(hostRaw: string): Promise<boolean> {
-		const key = hostRaw.trim() === 'local' ? 'local' : hostRaw.trim().toLowerCase();
+		const trimmed = hostRaw.trim();
+		let key = 'local';
+		if (trimmed !== 'local') {
+			const resolved = await this.resolveCloudAuthority(trimmed).catch(() => undefined);
+			key = (resolved?.ip || trimmed).toLowerCase();
+		}
 		let hit = this.cache.get(key);
 		if (!hit || hit.expiresAt <= Date.now()) {
 			await this.probeEngines(hostRaw).catch(() => undefined);
@@ -1626,21 +1651,24 @@ export class AdeEngineProbeService {
 			return inflight;
 		}
 
+		const startGen = this.cacheGeneration;
 		const task = (async (): Promise<IAdeProbedEngineMetadata> => {
 			const probed = isLocal
 				? await this.probeLocalEngineModels(engine)
 				: await this.probeRemoteEngineModels(resolvedRemote!.alias, resolvedRemote!.os, engine);
-			const updatedAt = Date.now();
-			this.modelCache.set(fullKey, {
-				result: probed,
-				expiresAt: updatedAt + this.modelCacheTtlMs,
-			});
-			if (probed.models.length > 0) {
-				this.swrModels.set(fullKey, {
+			if (this.cacheGeneration === startGen) {
+				const updatedAt = Date.now();
+				this.modelCache.set(fullKey, {
 					result: probed,
-					updatedAt,
+					expiresAt: updatedAt + this.modelCacheTtlMs,
 				});
-				this.scheduleSwrPersist();
+				if (probed.models.length > 0) {
+					this.swrModels.set(fullKey, {
+						result: probed,
+						updatedAt,
+					});
+					this.scheduleSwrPersist();
+				}
 			}
 			return probed;
 		})().finally(() => {
@@ -2165,17 +2193,52 @@ export class AdeEngineProbeService {
 		return undefined;
 	}
 
+	private buildSafeSubprocessLaunch(cmd: string, args: readonly string[]): { readonly exec: string; readonly execArgs: string[]; readonly windowsVerbatimArguments?: boolean } {
+		if (process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(cmd)) {
+			// Quote cmd.exe /d /s /c invocation safely so paths with spaces work without shell:true metachar issues
+			const quoteCmdArg = (s: string) => `"${s.replace(/"/g, '""')}"`;
+			const comspec = process.env.ComSpec || 'cmd.exe';
+			const line = [quoteCmdArg(cmd), ...args.map(quoteCmdArg)].join(' ');
+			return {
+				exec: comspec,
+				execArgs: ['/d', '/s', '/c', `"${line}"`],
+				windowsVerbatimArguments: true,
+			};
+		}
+		return { exec: cmd, execArgs: [...args] };
+	}
+
+	private killSubprocessTree(child: ReturnType<typeof spawn>): void {
+		if (process.platform === 'win32' && child.pid) {
+			try {
+				const tk = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+				tk.unref();
+			} catch {
+				// Fallback to direct kill below
+			}
+		}
+		try { child.kill('SIGKILL'); } catch { /* ignore */ }
+	}
+
 	private async execCapture(cmd: string, args: readonly string[], timeoutMs: number): Promise<string> {
 		const env = await this.buildSubprocessEnv();
+		const launch = this.buildSafeSubprocessLaunch(cmd, args);
 		return new Promise(resolve => {
 			let out = '';
 			let settled = false;
-			const child = spawn(cmd, [...args], {
-				windowsHide: true,
-				stdio: ['ignore', 'pipe', 'pipe'],
-				env,
-			});
-			child.stdout.setEncoding('utf8');
+			let child: ReturnType<typeof spawn>;
+			try {
+				child = spawn(launch.exec, launch.execArgs, {
+					windowsHide: true,
+					windowsVerbatimArguments: launch.windowsVerbatimArguments,
+					stdio: ['ignore', 'pipe', 'ignore'],
+					env,
+				});
+			} catch {
+				resolve('');
+				return;
+			}
+			child.stdout?.setEncoding('utf8');
 			const finish = (killChild: boolean) => {
 				if (settled) {
 					return;
@@ -2183,7 +2246,7 @@ export class AdeEngineProbeService {
 				settled = true;
 				clearTimeout(timer);
 				if (killChild) {
-					try { child.kill('SIGKILL'); } catch { /* ignore */ }
+					this.killSubprocessTree(child);
 				}
 				resolve(out);
 			};
@@ -2191,7 +2254,7 @@ export class AdeEngineProbeService {
 			if (typeof (timer as { unref?: () => void }).unref === 'function') {
 				(timer as { unref?: () => void }).unref!();
 			}
-			child.stdout.on('data', (chunk: string) => {
+			child.stdout?.on('data', (chunk: string) => {
 				if (out.length < 262_144) {
 					out += chunk;
 				}
@@ -2209,18 +2272,28 @@ export class AdeEngineProbeService {
 		timeoutMs: number,
 	): Promise<unknown> {
 		const env = await this.buildSubprocessEnv();
+		const launch = this.buildSafeSubprocessLaunch(cmd, args);
 		return new Promise(resolve => {
 			let settled = false;
 			let matchedMessage: unknown;
 			let lineBuf = '';
+			let totalBytesRead = 0;
+			const MAX_JSONRPC_BYTES = 2 * 1024 * 1024;
 
-			const child = spawn(cmd, [...args], {
-				windowsHide: true,
-				stdio: ['pipe', 'pipe', 'pipe'],
-				env,
-			});
-			child.stdout.setEncoding('utf8');
-			child.stdin.on('error', () => { /* ignore broken pipe */ });
+			let child: ReturnType<typeof spawn>;
+			try {
+				child = spawn(launch.exec, launch.execArgs, {
+					windowsHide: true,
+					windowsVerbatimArguments: launch.windowsVerbatimArguments,
+					stdio: ['pipe', 'pipe', 'ignore'],
+					env,
+				});
+			} catch {
+				resolve(undefined);
+				return;
+			}
+			child.stdout?.setEncoding('utf8');
+			child.stdin?.on('error', () => { /* ignore broken pipe */ });
 
 			const terminateAndResolve = () => {
 				if (settled) {
@@ -2228,8 +2301,8 @@ export class AdeEngineProbeService {
 				}
 				settled = true;
 				clearTimeout(timer);
-				try { child.stdin.end(); } catch { /* ignore */ }
-				try { child.kill('SIGKILL'); } catch { /* ignore */ }
+				try { child.stdin?.end(); } catch { /* ignore */ }
+				this.killSubprocessTree(child);
 
 				if (child.exitCode !== null || child.killed) {
 					const reapTimer = setTimeout(() => resolve(matchedMessage), 120);
@@ -2250,11 +2323,24 @@ export class AdeEngineProbeService {
 				(timer as { unref?: () => void }).unref!();
 			}
 
+			if (!child.stdout || !child.stdin) {
+				terminateAndResolve();
+				return;
+			}
 			child.stdout.on('data', (chunk: string) => {
 				if (settled) {
 					return;
 				}
+				totalBytesRead += chunk.length;
+				if (totalBytesRead > MAX_JSONRPC_BYTES) {
+					terminateAndResolve();
+					return;
+				}
 				lineBuf += chunk;
+				if (lineBuf.length > 512 * 1024 && !lineBuf.includes('\n')) {
+					terminateAndResolve();
+					return;
+				}
 				let nlIdx = lineBuf.indexOf('\n');
 				while (nlIdx >= 0) {
 					const line = lineBuf.slice(0, nlIdx).trim();
@@ -2297,7 +2383,7 @@ export class AdeEngineProbeService {
 	private buildRemotePosixPathBootstrap(): string {
 		return [
 			`for _d in /usr/local/bin /opt/homebrew/bin "$HOME/.cargo/bin" "$HOME/.opencode/bin" "$HOME/.npm-global/bin" "$HOME/.volta/bin" "$HOME/.bun/bin" "$HOME/.local/bin" "$HOME/.local/node-current/bin" "$HOME/.gemini/bin"; do if [ -d "$_d" ]; then PATH="$_d:$PATH"; fi; done`,
-			`if [ -d "$HOME/.nvm/versions/node" ]; then for _nv in $(ls -1d "$HOME"/.nvm/versions/node/*/bin 2>/dev/null | sort -V); do PATH="$_nv:$PATH"; done; fi`,
+			`if [ -d "$HOME/.nvm/versions/node" ]; then for _nv in $(ls -1d "$HOME"/.nvm/versions/node/*/bin 2>/dev/null | awk -F/ '{v=$(NF-1); sub(/^v/,"",v); split(v,a,"."); printf "%06d.%06d.%06d %s\\n",a[1],a[2],a[3],$0}' | sort | cut -d' ' -f2-); do PATH="$_nv:$PATH"; done; fi`,
 			`export PATH`,
 			`if [ -n "\${HTTP_PROXY:-}\${HTTPS_PROXY:-}\${ALL_PROXY:-}\${http_proxy:-}\${https_proxy:-}\${all_proxy:-}" ]; then _np="\${NO_PROXY:-\${no_proxy:-}}"; for _h in 127.0.0.1 localhost ::1; do case ",$_np," in *,"$_h",*) ;; *) _np="\${_np:+$_np,}$_h" ;; esac; done; NO_PROXY="$_np"; no_proxy="$_np"; export NO_PROXY no_proxy; fi`,
 		].join('; ');

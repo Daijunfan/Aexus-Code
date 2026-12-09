@@ -69,6 +69,12 @@ import {
 	withSafeDefaultConfig,
 } from './extensionSessionHelpers';
 import { createSlashCommandHandlers } from './extensionSlashCommands';
+import {
+	probeLiveAgentProcesses,
+	projectTopSessionsByEngine,
+	scanRemoteHostSessionsFast,
+	withCleanTimeout,
+} from './fastSessionScan';
 import type { PiRuntime } from './pi';
 import {
 	EngineRuntime,
@@ -89,7 +95,7 @@ import {
 	parseTicketMessageEnvelope,
 } from './ticketMessageFormat';
 import { SessionTurnCoordinator } from './turnCoordinator';
-import { createStreamToolErrorScanner, detectToolErrorInProgressText, detectToolErrorInStreamPart, type EngineTurnTokenUsage } from './usageTracker';
+import { type EngineTurnTokenUsage } from './usageTracker';
 
 let flushPendingExtensionSaves: (() => Promise<void>) | undefined;
 
@@ -109,6 +115,18 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 	const FAST_INITIAL_REMOTE_TARGET = Symbol('fastInitialRemoteTarget');
 	type MaybeFastRemoteTarget = CloudHostTarget & { readonly [FAST_INITIAL_REMOTE_TARGET]?: boolean };
 	const REMOTE_CAPS_CONFIG_WARM_TTL_MS = 15_000;
+	const MAX_BOUNDED_CACHE_ENTRIES = 256;
+	const setBoundedMap = <K, V>(map: Map<K, V>, k: K, v: V, max = MAX_BOUNDED_CACHE_ENTRIES): void => {
+		if (map.has(k)) {
+			map.delete(k);
+		}
+		map.set(k, v);
+		while (map.size > max) {
+			const oldest = map.keys().next().value;
+			if (oldest === undefined) { break; }
+			map.delete(oldest);
+		}
+	};
 	const warmedRemoteCapsConfigExpiresAt = new Map<string, number>();
 	const inflightRemoteOptionsWarmups = new Map<string, Promise<void>>();
 	const remoteOptionsLastProbedAt = new Map<string, number>();
@@ -121,7 +139,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 			}
 		}
 		const res = await readRemoteTextFilesBatch(target, remotePaths);
-		warmedRemoteCapsConfigExpiresAt.set(warmKey, Date.now() + REMOTE_CAPS_CONFIG_WARM_TTL_MS);
+		setBoundedMap(warmedRemoteCapsConfigExpiresAt, warmKey, Date.now() + REMOTE_CAPS_CONFIG_WARM_TTL_MS);
 		return res;
 	});
 	const cliBinDir = await resolveCliBinDir(context.extensionPath);
@@ -150,7 +168,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 	}
 
 	const runtimes = new Map<string, EngineRuntime>();
-	const cloudRuntimes = new Map<string, { runtime: EngineRuntime; command: string; os: CloudHostTarget['os']; alias: string; authority: string }>();
+	const runtimeSessionSubs = new Map<string, vscode.Disposable>();
+	const cloudRuntimes = new Map<string, { runtime: EngineRuntime; sub?: vscode.Disposable; command: string; os: CloudHostTarget['os']; alias: string; authority: string }>();
 	const runtimeCapsCache = new Map<string, EngineRuntimeCapabilities>();
 	const runtimeCapsPending = new Map<string, Promise<{ caps: EngineRuntimeCapabilities; changed: boolean }>>();
 	const runtimeCapsRefreshedAt = new Map<string, number>();
@@ -196,7 +215,16 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 	}
 	context.subscriptions.push({
 		dispose: () => {
+			for (const sub of runtimeSessionSubs.values()) {
+				sub.dispose();
+			}
+			runtimeSessionSubs.clear();
+			for (const rt of runtimes.values()) {
+				rt.dispose();
+			}
+			runtimes.clear();
 			for (const entry of cloudRuntimes.values()) {
+				entry.sub?.dispose();
 				entry.runtime.dispose();
 			}
 			cloudRuntimes.clear();
@@ -206,6 +234,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		const norm = authority ? normalizeCloudAuthority(authority) : undefined;
 		for (const [poolKey, entry] of [...cloudRuntimes.entries()]) {
 			if (!norm || entry.authority === norm) {
+				entry.sub?.dispose();
 				entry.runtime.dispose();
 				cloudRuntimes.delete(poolKey);
 			}
@@ -263,6 +292,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 				entry.command = nextCmd;
 				const prevRuntime = runtimes.get(entry.id);
 				if (prevRuntime) {
+					runtimeSessionSubs.get(entry.id)?.dispose();
+					runtimeSessionSubs.delete(entry.id);
 					prevRuntime.dispose();
 					runtimes.delete(entry.id);
 				}
@@ -380,8 +411,36 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		records.set(nextMapKey, record);
 	};
 	const resource = (record: RecordEntry) => vscode.Uri.from({ scheme: `aexus-${record.engine}`, path: `/${record.resourceId ?? record.id}` });
+	const findParentRecord = (record: RecordEntry): RecordEntry | undefined => {
+		if (!record.parentId) {
+			return undefined;
+		}
+		const cloudAuth = recordCloudAuthority(record);
+		const plainKey = key(record.engine, record.parentId);
+		if (cloudAuth) {
+			const cloudParent = records.get(`cloud:${cloudAuth}:${plainKey}`);
+			if (cloudParent) {
+				return cloudParent;
+			}
+		}
+		const direct = records.get(plainKey);
+		if (direct && direct.engine === record.engine && direct.id === record.parentId && recordCloudAuthority(direct) === cloudAuth) {
+			return direct;
+		}
+		// Fallback for ADE employee parent records keyed by resourceId (`engine:ade-...`)
+		for (const candidate of records.values()) {
+			if (
+				candidate.engine === record.engine
+				&& candidate.id === record.parentId
+				&& recordCloudAuthority(candidate) === cloudAuth
+			) {
+				return candidate;
+			}
+		}
+		return undefined;
+	};
 	const parentResource = (record: RecordEntry) => record.parentId
-		? resource([...records.values()].find(parent => parent.engine === record.engine && parent.id === record.parentId) ?? { ...record, id: record.parentId, resourceId: record.parentId })
+		? resource(findParentRecord(record) ?? { ...record, id: record.parentId, resourceId: record.parentId })
 		: undefined;
 	const describe = (record: RecordEntry) => ({
 		engineId: `aexus-${record.engine}`,
@@ -538,12 +597,23 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
 	const accept = (engine: string, session: NativeSession): RecordEntry => {
 		const sessionKey = key(engine, session.id);
-		const existing = records.get(sessionKey) ?? [...records.values()].find(record => record.engine === engine && record.id === session.id && !record.cloudProjectUri);
+		const direct = records.get(sessionKey);
+		const existing = (direct && !direct.cloudProjectUri)
+			? direct
+			: [...records.values()].find(record => record.engine === engine && record.id === session.id && !record.cloudProjectUri);
 		if (existing) {
 			const label = existing.customLabel ? existing.label : session.label;
 			if (!existing.customLabel && session.label !== existing.initialTitle) { existing.initialTitle = undefined; }
 			Object.assign(existing, session, { label, provisional: session.provisional ?? existing.provisional });
 			return existing;
+		}
+		// If a cloud record happened to occupy the plain key, relocate it to its cloud-namespaced key so local accept never overwrites it
+		if (direct && direct.cloudProjectUri) {
+			const existingCloudAuth = recordCloudAuthority(direct);
+			if (existingCloudAuth) {
+				records.delete(sessionKey);
+				records.set(`cloud:${existingCloudAuth}:${sessionKey}`, direct);
+			}
 		}
 		const record: RecordEntry = { ...session, engine, resourceId: session.id };
 		records.set(sessionKey, record);
@@ -587,9 +657,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		if (!result) {
 			result = definition.create(definition.command);
 			runtimes.set(engine, result);
-			context.subscriptions.push(result);
 			if (result.onDidChangeSessions) {
-				context.subscriptions.push(result.onDidChangeSessions(sessions => {
+				runtimeSessionSubs.get(engine)?.dispose();
+				runtimeSessionSubs.set(engine, result.onDidChangeSessions(sessions => {
 					const controller = controllers.get(engine);
 					for (const session of sessions) {
 						const record = accept(engine, session);
@@ -697,28 +767,28 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 			return existing.runtime;
 		}
 		if (existing) {
+			existing.sub?.dispose();
 			existing.runtime.dispose();
 			cloudRuntimes.delete(poolKey);
 		}
 		const created = definition.create(command, target);
+		const sub = created.onDidChangeSessions?.(sessions => {
+			const controller = controllers.get(shortEngine);
+			for (const session of sessions) {
+				const record = acceptCloud(shortEngine, session, target);
+				if (controller) { controller.items.add(item(record)); }
+				void publishHistory(record).catch(error => console.warn(error));
+			}
+			void save();
+		});
 		cloudRuntimes.set(poolKey, {
 			runtime: created,
+			sub,
 			command,
 			os: target.os,
 			alias: target.alias,
 			authority: target.authority,
 		});
-		if (created.onDidChangeSessions) {
-			context.subscriptions.push(created.onDidChangeSessions(sessions => {
-				const controller = controllers.get(shortEngine);
-				for (const session of sessions) {
-					const record = acceptCloud(shortEngine, session, target);
-					if (controller) { controller.items.add(item(record)); }
-					void publishHistory(record).catch(error => console.warn(error));
-				}
-				void save();
-			}));
-		}
 		return created;
 	};
 
@@ -914,8 +984,32 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 	};
 
 	const list = async (engine: string, token: vscode.CancellationToken, projectCwd?: string): Promise<RecordEntry[]> => {
-		for (const session of await runtime(engine).list(token, projectCwd)) {
+		const discovered = await runtime(engine).list(token, projectCwd);
+		const discoveredIds = new Set<string>();
+		for (const session of discovered) {
+			discoveredIds.add(session.id);
 			accept(engine, session);
+		}
+		if (engine === 'antigravity' && discovered.length > 0) {
+			let pruned = false;
+			for (const [k, rec] of [...records.entries()]) {
+				if (
+					rec.engine === 'antigravity'
+					&& !rec.cloudProjectUri
+					&& !rec.provisional
+					&& !rec.adeAgentId
+					&& !rec.parentId
+					&& !isRecordTurnActive(rec)
+					&& !opened.has(identity(rec))
+					&& !discoveredIds.has(rec.id)
+				) {
+					records.delete(k);
+					pruned = true;
+				}
+			}
+			if (pruned) {
+				void save().catch(() => undefined);
+			}
 		}
 		refresh(engine);
 		return [...records.values()].filter(record => record.engine === engine).sort((a, b) => b.updated - a.updated);
@@ -1005,18 +1099,16 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 			if (remoteAlias) {
 				const target = await resolveCloudHostTarget(remoteAlias).catch(() => undefined);
 				if (target && target.os !== 'windows') {
-					await terminateRemotePersistentSessionsByPrefix(
-						target,
-						buildRemotePersistentPrefix(snapshot.engine, snapshot.id),
-						{ killTree: true },
-					).catch(() => undefined);
-					if (snapshot.resourceId && snapshot.resourceId !== snapshot.id) {
-						await terminateRemotePersistentSessionsByPrefix(
+					const ownerIds = new Set<string>([snapshot.id]);
+					if (snapshot.resourceId) { ownerIds.add(snapshot.resourceId); }
+					if (snapshot.adeProjectId && snapshot.adeAgentId) { ownerIds.add(`ade-${snapshot.adeProjectId}-${snapshot.adeAgentId}`); }
+					await Promise.all([...ownerIds].map(oid =>
+						terminateRemotePersistentSessionsByPrefix(
 							target,
-							buildRemotePersistentPrefix(snapshot.engine, snapshot.resourceId),
+							buildRemotePersistentPrefix(snapshot.engine, oid),
 							{ killTree: true },
-						).catch(() => undefined);
-					}
+						).catch(() => undefined),
+					));
 				}
 			}
 			return;
@@ -1200,7 +1292,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		if (Date.now() - lastAt < 30_000) {
 			return;
 		}
-		remoteOptionsLastProbedAt.set(warmKey, Date.now());
+		setBoundedMap(remoteOptionsLastProbedAt, warmKey, Date.now());
 		const task = (async () => {
 			try {
 				await notifySessionOptionsUpdated(sessionType, sessionUri, true);
@@ -1261,7 +1353,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		if (!refreshGroups && lastNotifiedOptionsSig.get(resourceKey) === sig) {
 			return;
 		}
-		lastNotifiedOptionsSig.set(resourceKey, sig);
+		setBoundedMap(lastNotifiedOptionsSig, resourceKey, sig);
 		if (refreshGroups) {
 			providerOptionsChangeEmitters.get(sessionType)?.fire();
 		}
@@ -1436,7 +1528,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		} else {
 			providerOptionsChangeEmitters.get(sessionType)?.fire();
 			const groups = await computeOptionGroupsForResource(sessionType, sessionUri);
-			lastNotifiedOptionsSig.set(
+			setBoundedMap(
+				lastNotifiedOptionsSig,
 				sessionUri.toString(),
 				`${sessionType}:${groups.map(g => `${g.id}=${g.selected?.id ?? ''}[${g.items.length}]`).join('|')}`,
 			);
@@ -1622,7 +1715,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		}
 
 		if (!turnActive && incomingNativeId && meta.sessionStarted !== false && (record.provisional || !record.nativeId)) {
-			if (record.id === incomingNativeId && record.provisional) {
+			const clearedPrev = (record as { clearedNativeId?: string }).clearedNativeId;
+			if (clearedPrev && clearedPrev === incomingNativeId) {
+				// User explicitly cleared context via /clear; ignore stale nativeId until a fresh turn binds a new session
+			} else if (record.id === incomingNativeId && record.provisional) {
 				// Never flip a provisional record to false merely because meta.nativeSessionId echoed back its own placeholder UUID,
 				// unless for local Claude Code a real non-empty .jsonl transcript file already exists on disk.
 				if (record.engine === 'claude' && !record.cloudProjectUri && await hasLocalClaudeTranscript(incomingNativeId, record.cwd)) {
@@ -1756,6 +1852,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		applyOptionUpdates: (sessionType, sessionUri, updates) => applyOptionUpdates(sessionType, sessionUri, updates),
 		runtimeForRecord,
 		tryRuntimeForRecord,
+		syncRecordStorageKey,
+		clearStaleTurnCaches: (record, prevId) => {
+			const idKey = identity(record);
+			lastTurnReplies.delete(idKey);
+			lastTurnErrors.delete(idKey);
+			lastTurnReplies.delete(key(record.engine, prevId));
+			lastTurnErrors.delete(key(record.engine, prevId));
+		},
 		save,
 	});
 
@@ -1793,7 +1897,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 			cmdArgText = spaceIdx === -1 ? '' : trimmedPrompt.slice(spaceIdx + 1).trim();
 		}
 
-		if (parsedCmd) {
+		const isContextResetSlashCmd = parsedCmd === 'clear' || parsedCmd === 'newtask' || parsedCmd === 'new';
+		if (parsedCmd && !isContextResetSlashCmd) {
 			const handledDirectly = await handleDirectSlashCommand(parsedCmd, cmdArgText, record, sessionUri, stream, token, cloudTarget);
 			if (handledDirectly) {
 				return {};
@@ -1840,6 +1945,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		let link: vscode.Disposable | undefined;
 		record.preparingOrSending = true;
 		try {
+			if (parsedCmd && isContextResetSlashCmd) {
+				const handledReset = await handleDirectSlashCommand(parsedCmd, cmdArgText, record, sessionUri, stream, turnCancellation.token, cloudTarget);
+				if (handledReset) {
+					return {};
+				}
+			}
 			link = token.onCancellationRequested(() => turnCancellation.cancel());
 			if (token.isCancellationRequested) {
 				turnCancellation.cancel();
@@ -1861,7 +1972,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 				effectiveUserPrompt = request.prompt;
 			}
 
-			const { attachments, fileLines } = extractAttachmentsAndRefs(request.references, cloudTarget);
+			const { attachments, fileLines } = await extractAttachmentsAndRefs(request.references, cloudTarget);
 			const barePromptToSend = fileLines.length
 				? `${effectiveUserPrompt}\n\n${vscode.l10n.t('Attached files:')}\n${fileLines.join('\n')}`
 				: effectiveUserPrompt;
@@ -2017,7 +2128,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 					notifyCloudProjectMutated(record.cloudProjectUri);
 				}
 			};
-			const errorScanner = createStreamToolErrorScanner();
 			const proxyTarget: vscode.ChatResponseStream = Object.create(null);
 			const wrappedStream: vscode.ChatResponseStream = new Proxy(proxyTarget, {
 				get(_dummy, prop) {
@@ -2025,7 +2135,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 						return (value: string | vscode.MarkdownString) => {
 							const chunkText = typeof value === 'string' ? value : value.value;
 							if (chunkText) {
-								errorScanner.scan(chunkText);
 								streamedMarkdown += chunkText;
 								lease.touchActivity();
 							}
@@ -2034,7 +2143,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 					}
 					if (prop === 'progress') {
 						return (value: string) => {
-							detectToolErrorInProgressText(value);
 							lease.touchActivity();
 							emitThrottledCloudRefresh();
 							stream.progress(value);
@@ -2042,7 +2150,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 					}
 					if (prop === 'push') {
 						return (part: vscode.ChatResponsePart) => {
-							detectToolErrorInStreamPart(part);
 							lease.touchActivity();
 							stream.push(part);
 						};
@@ -2074,7 +2181,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 			const completedUsage = resolveCompletedTurnUsage(engine, record.id, barePromptToSend, streamedMarkdown, turnStartedAt);
 			reportTurnUsage(completedUsage, false);
 			if (streamedMarkdown.trim()) {
-				lastTurnReplies.set(identity(record), streamedMarkdown.trim());
+				setBoundedMap(lastTurnReplies, identity(record), streamedMarkdown.trim());
 			}
 			record.updated = Date.now();
 			if (!record.customLabel && record.initialTitle && record.label === record.initialTitle && !isTicketPayload) {
@@ -2100,7 +2207,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		} catch (error) {
 			if (token.isCancellationRequested || turnCancellation.token.isCancellationRequested || error instanceof vscode.CancellationError) { return {}; }
 			const errText = error instanceof Error ? error.message : String(error);
-			lastTurnErrors.set(identity(record), errText);
+			setBoundedMap(lastTurnErrors, identity(record), errText);
 			throw error;
 		} finally {
 			record.preparingOrSending = false;
@@ -2272,11 +2379,17 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 				let turns = resolved
 					? await resolved.engine.history(record, token).catch(() => [] as HistoryEntry[])
 					: [];
-				void triggerImmediateSave().catch(() => undefined);
 				scheduleRuntimeCapsRefresh(record.engine, record.cwd, record, definition.type, uri, false);
 				const groups = await computeOptionGroupsForResource(definition.type, uri, true);
+				const openId = identity(record);
+				const prevOpened = opened.get(openId);
+				if (prevOpened) {
+					prevOpened.cancellation.cancel();
+					prevOpened.cancellation.dispose();
+					prevOpened.changed.dispose();
+				}
 				const entry = { changed: new vscode.EventEmitter<vscode.ChatSession['history']>(), cancellation: new vscode.CancellationTokenSource() };
-				opened.set(identity(record), entry);
+				opened.set(openId, entry);
 
 				const liveTurn = engineeringBridge.getActiveLiveTurn(identity(record));
 				if (liveTurnBefore && !liveTurn && resolved) {
@@ -2800,7 +2913,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 						for (const s of remoteSessions) {
 							const normalizedCwd = s.cwd ? normalizeRemoteCwdForCompare(s.cwd, effectiveTarget.os) : '';
 							const belongsToRequested = acceptedNormCwds.has(normalizedCwd);
-							const prev = records.get(key(engine, s.id));
+							const cloudKey = `cloud:${effectiveTarget.authority}:${key(engine, s.id)}`;
+							const prev = records.get(cloudKey) ?? records.get(key(engine, s.id));
+							const prevLabel = prev?.label;
+							const prevUpdated = prev?.updated;
+							const prevFile = prev?.file;
 							const accepted = acceptCloud(
 								engine,
 								belongsToRequested ? { ...s, cwd: requestedRemoteCwd } : s,
@@ -2811,7 +2928,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 								accepted.cloudProjectUri = requestedCloud;
 								mutated = true;
 							}
-							if (!prev || prev.label !== accepted.label || prev.updated !== accepted.updated || prev.file !== accepted.file) {
+							if (!prev || prevLabel !== accepted.label || prevUpdated !== accepted.updated || prevFile !== accepted.file) {
 								mutated = true;
 							}
 						}
@@ -2834,7 +2951,24 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 					return result;
 				}
 				const sessions = await list(engine, token.token, project?.scheme === 'file' ? project.fsPath : undefined);
-				const canonical = async (cwd: string) => fs.realpath(cwd).catch(() => path.resolve(cwd));
+				const realpathCache = new Map<string, Promise<string>>();
+				const canonical = (cwd: string) => {
+					const trimmed = cwd.trim();
+					if (!trimmed) {
+						return Promise.resolve('');
+					}
+					let cached = realpathCache.get(trimmed);
+					if (!cached) {
+						cached = fs.realpath(trimmed)
+							.catch(() => path.resolve(trimmed))
+							.then(resolved => {
+								const noTrailing = resolved.replace(/[\\/]+$/, '') || resolved;
+								return (process.platform === 'darwin' || process.platform === 'win32') ? noTrailing.toLowerCase() : noTrailing;
+							});
+						realpathCache.set(trimmed, cached);
+					}
+					return cached;
+				};
 				const requestedCwd = project ? await canonical(project.fsPath) : undefined;
 				const result = [];
 				for (const record of sessions) {
@@ -2845,7 +2979,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 					}
 					if (record.cloudProjectUri) { continue; }
 					if (requestedCwd && requestedCwd === await canonical(record.cwd)) {
-						result.push(describe(record));
+						result.push({ ...describe(record), projectUri: project });
 					}
 				}
 				return result;
@@ -2853,31 +2987,120 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 				token.dispose();
 			}
 		}),
-		vscode.commands.registerCommand('aexus.agentEngines.children', async (uri: vscode.Uri) => {
-			const token = new vscode.CancellationTokenSource();
-			try {
-				const parent = await getRecord(uri, token.token);
-				const resolved = await tryRuntimeForRecord(parent);
-				const children = await resolved?.engine.children?.(parent, token.token) ?? [];
-				const result = children.map(child => {
-					const accepted = resolved?.remoteTarget
-						? acceptCloud(parent.engine, child, resolved.remoteTarget, parent.cloudProjectUri)
-						: accept(parent.engine, child);
-					if (parent.cloudProjectUri && !accepted.cloudProjectUri) {
-						accepted.cloudProjectUri = parent.cloudProjectUri;
+		vscode.commands.registerCommand('aexus.agentEngines.liveStatus', async () => {
+			const runningResources: string[] = [];
+			const openedResources: string[] = [];
+			for (const record of records.values()) {
+				const uriStr = resource(record).toString();
+				if (isRecordTurnActive(record)) {
+					runningResources.push(uriStr);
+				}
+				if (opened.has(identity(record))) {
+					openedResources.push(uriStr);
+				}
+			}
+			const liveProcesses = await probeLiveAgentProcesses();
+			return { runningResources, openedResources, liveProcesses };
+		}),
+		vscode.commands.registerCommand('aexus.agentEngines.fastLocalScan', async (opts?: { readonly maxPerEngine?: number; readonly timeoutMs?: number }) => {
+			const rawMax = typeof opts?.maxPerEngine === 'number' && Number.isFinite(opts.maxPerEngine) ? opts.maxPerEngine : 60;
+			const rawTimeout = typeof opts?.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs) ? opts.timeoutMs : 4000;
+			const maxPerEngine = Math.max(10, Math.min(200, Math.floor(rawMax)));
+			const timeoutMs = Math.max(1500, Math.min(12000, Math.floor(rawTimeout)));
+			const installed = available.filter(entry => Boolean(entry.command));
+			let mutated = false;
+
+			await Promise.allSettled(installed.map(async entry => {
+				const token = new vscode.CancellationTokenSource();
+				const cancelTimer = setTimeout(() => token.cancel(), timeoutMs);
+				try {
+					const found = await withCleanTimeout(
+						runtime(entry.id).list(token.token).catch(() => [] as NativeSession[]),
+						timeoutMs,
+						[] as NativeSession[],
+					);
+					for (const s of found) {
+						const prev = records.get(key(entry.id, s.id));
+						const prevLabel = prev?.label;
+						const prevUpdated = prev?.updated;
+						const prevFile = prev?.file;
+						const accepted = accept(entry.id, s);
+						if (!prev || prevLabel !== accepted.label || prevUpdated !== accepted.updated || prevFile !== accepted.file) {
+							mutated = true;
+						}
 					}
-					return accepted;
-				});
-				for (const child of result) { await publishHistory(child); }
+				} catch {
+					// Ignore single-engine failure so other engines remain fast
+				} finally {
+					clearTimeout(cancelTimer);
+					token.cancel();
+					token.dispose();
+				}
+			}));
+
+			if (mutated) {
 				await save();
-				return result.map(describe);
-			} finally { token.dispose(); }
+			}
+
+			return projectTopSessionsByEngine(
+				records.values(),
+				rec => !rec.parentId && !rec.adeAgentId && !rec.cloudProjectUri,
+				rec => isRecordTurnActive(rec) || opened.has(identity(rec)),
+				maxPerEngine,
+				describe,
+			);
+		}),
+		vscode.commands.registerCommand('aexus.agentEngines.fastScanHost', async (rawHostAuthority: string, opts?: { readonly maxPerEngine?: number; readonly timeoutMs?: number; readonly forceProbe?: boolean }) => {
+			const rawMax = typeof opts?.maxPerEngine === 'number' && Number.isFinite(opts.maxPerEngine) ? opts.maxPerEngine : 50;
+			const rawTimeout = typeof opts?.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs) ? opts.timeoutMs : 6000;
+			const maxPerEngine = Math.max(10, Math.min(120, Math.floor(rawMax)));
+			const timeoutMs = Math.max(2500, Math.min(12000, Math.floor(rawTimeout)));
+			try {
+				const target = await resolveCloudHostTarget(rawHostAuthority, Boolean(opts?.forceProbe));
+				const scanResult = await scanRemoteHostSessionsFast(target, { maxPerEngine, timeoutMs });
+				if (scanResult.ok && scanResult.items.length > 0) {
+					let mutated = false;
+					for (const item of scanResult.items) {
+						const eng = ENGINE_ALIASES[item.engine] ?? item.engine;
+						const cloudKey = `cloud:${target.authority}:${key(eng, item.id)}`;
+						const prev = records.get(cloudKey) ?? records.get(key(eng, item.id));
+						const prevLabel = prev?.label;
+						const prevUpdated = prev?.updated;
+						const prevFile = prev?.file;
+						const accepted = acceptCloud(eng, {
+							id: item.id,
+							cwd: item.cwd,
+							label: item.label,
+							created: item.created,
+							updated: item.updated,
+							...(item.file ? { file: item.file } : {}),
+							provisional: false,
+						}, target);
+						if (!prev || prevLabel !== accepted.label || prevUpdated !== accepted.updated || prevFile !== accepted.file) {
+							mutated = true;
+						}
+					}
+					if (mutated) {
+						await save();
+					}
+				}
+
+				const out = projectTopSessionsByEngine(
+					records.values(),
+					rec => !rec.parentId && !rec.adeAgentId && recordCloudAuthority(rec) === target.authority,
+					rec => isRecordTurnActive(rec) || opened.has(identity(rec)),
+					maxPerEngine,
+					describe,
+				);
+				return { ok: scanResult.ok, sessions: out };
+			} catch {
+				return { ok: false, sessions: [] };
+			}
 		}),
 		vscode.commands.registerCommand('aexus.agentEngines.info', async (uri: vscode.Uri) => {
 			const token = new vscode.CancellationTokenSource();
 			try {
 				const record = await getRecord(uri, token.token);
-				await save();
 				return {
 					projectUri: recordProjectUri(record),
 					label: record.label,
@@ -2975,21 +3198,33 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 			const resolved = await tryRuntimeForRecord(record).catch(() => undefined);
 			if (resolved) {
 				await resolved.engine.killSession?.(record).catch(() => undefined);
-				if (resolved.engine.remoteTarget && resolved.engine.remoteTarget.os !== 'windows' && record.resourceId && record.resourceId !== record.id) {
-					await terminateRemotePersistentSessionsByPrefix(
-						resolved.engine.remoteTarget,
-						buildRemotePersistentPrefix(record.engine, record.resourceId),
-						{ killTree: true },
-					).catch(() => undefined);
+				if (resolved.engine.remoteTarget && resolved.engine.remoteTarget.os !== 'windows') {
+					const extraOwners = new Set<string>();
+					if (record.resourceId && record.resourceId !== record.id) { extraOwners.add(record.resourceId); }
+					if (record.adeProjectId && record.adeAgentId) { extraOwners.add(`ade-${record.adeProjectId}-${record.adeAgentId}`); }
+					if (extraOwners.size > 0) {
+						await Promise.all([...extraOwners].map(oid =>
+							terminateRemotePersistentSessionsByPrefix(
+								resolved.engine.remoteTarget!,
+								buildRemotePersistentPrefix(record.engine, oid),
+								{ killTree: true },
+							).catch(() => undefined),
+						));
+					}
 				}
 			} else if (options?.hostAlias?.trim()) {
 				const target = await resolveCloudHostTarget(options.hostAlias.trim()).catch(() => undefined);
 				if (target && target.os !== 'windows') {
-					await terminateRemotePersistentSessionsByPrefix(
-						target,
-						buildRemotePersistentPrefix(record.engine, record.id),
-						{ killTree: true },
-					).catch(() => undefined);
+					const ownerIds = new Set<string>([record.id]);
+					if (record.resourceId) { ownerIds.add(record.resourceId); }
+					if (record.adeProjectId && record.adeAgentId) { ownerIds.add(`ade-${record.adeProjectId}-${record.adeAgentId}`); }
+					await Promise.all([...ownerIds].map(oid =>
+						terminateRemotePersistentSessionsByPrefix(
+							target,
+							buildRemotePersistentPrefix(record.engine, oid),
+							{ killTree: true },
+						).catch(() => undefined),
+					));
 				}
 			}
 			controllers.get(record.engine)?.items.add(item(record));
@@ -3031,7 +3266,15 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 						}
 					}
 				} else {
-					const canonical = async (cwd: string) => fs.realpath(cwd).catch(() => path.resolve(cwd));
+					const realpathCache = new Map<string, Promise<string>>();
+					const canonical = (cwd: string) => {
+						let cached = realpathCache.get(cwd);
+						if (!cached) {
+							cached = fs.realpath(cwd).catch(() => path.resolve(cwd));
+							realpathCache.set(cwd, cached);
+						}
+						return cached;
+					};
 					const targetCwd = await canonical(project.fsPath);
 					for (const candidate of records.values()) {
 						if (candidate.cloudProjectUri) { continue; }

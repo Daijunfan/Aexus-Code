@@ -85,6 +85,9 @@ export class AdeProjectsService extends Disposable implements IAdeProjectsServic
 	private _projectPages: IAdeProjectPageItem[] = [];
 	private readonly _pagesById = new Map<string, IAdeProjectPageItem>();
 	private readonly _snapshotsByProject = new Map<string, IAdeProjectSnapshot>();
+	private _projectsCache: readonly IAdeProject[] | undefined;
+	private _agentsCache: readonly IAdeAgent[] | undefined;
+	private _catalogRefreshSeq = 0;
 	private _lastPersistedFolderRaw: string | undefined;
 	private _lastPersistedPageId: string | undefined;
 	private readonly _transientByAgentKey = new Map<string, IAgentTransientUiState>();
@@ -204,6 +207,7 @@ export class AdeProjectsService extends Disposable implements IAdeProjectsServic
 		if (!this._selectedFolderUri && this._folders.length > 0) {
 			this._selectedFolderUri = URI.parse(this._folders[0].folder_uri);
 		}
+		this.invalidateProjectsCache();
 	}
 
 	private async hydrateFromControlCenter(): Promise<void> {
@@ -271,14 +275,37 @@ export class AdeProjectsService extends Disposable implements IAdeProjectsServic
 		return this._folders;
 	}
 
+	private invalidateProjectsCache(): void {
+		this._projectsCache = undefined;
+	}
+
+	private invalidateAgentsCache(): void {
+		this._agentsCache = undefined;
+	}
+
+	private pruneTransientForProject(projectId: string, validAgentIds?: ReadonlySet<string>): void {
+		const prefix = `${projectId}:`;
+		for (const key of [...this._transientByAgentKey.keys()]) {
+			if (key.startsWith(prefix)) {
+				const agentId = key.slice(prefix.length);
+				if (!validAgentIds || !validAgentIds.has(agentId)) {
+					this._transientByAgentKey.delete(key);
+				}
+			}
+		}
+	}
+
 	get projects(): readonly IAdeProject[] {
-		return this._folders.map(f => ({
-			uri: URI.parse(f.folder_uri),
-			name: f.display_name,
-			folderId: f.folder_id,
-			host: f.host,
-			collapsed: f.collapsed,
-		}));
+		if (!this._projectsCache) {
+			this._projectsCache = this._folders.map(f => ({
+				uri: URI.parse(f.folder_uri),
+				name: f.display_name,
+				folderId: f.folder_id,
+				host: f.host,
+				collapsed: f.collapsed,
+			}));
+		}
+		return this._projectsCache;
 	}
 
 	get projectPages(): readonly IAdeProjectPageItem[] {
@@ -322,17 +349,20 @@ export class AdeProjectsService extends Disposable implements IAdeProjectsServic
 	}
 
 	get agents(): readonly IAdeAgent[] {
-		const list: IAdeAgent[] = [];
-		for (const page of this._projectPages) {
-			const snap = this._snapshotsByProject.get(page.projectId);
-			if (!snap) {
-				continue;
+		if (!this._agentsCache) {
+			const list: IAdeAgent[] = [];
+			for (const page of this._projectPages) {
+				const snap = this._snapshotsByProject.get(page.projectId);
+				if (!snap) {
+					continue;
+				}
+				for (const node of snap.agents) {
+					list.push(this.mapAgentNode(node, page.folderUri));
+				}
 			}
-			for (const node of snap.agents) {
-				list.push(this.mapAgentNode(node, page.folderUri));
-			}
+			this._agentsCache = list;
 		}
-		return list;
+		return this._agentsCache;
 	}
 
 	get selectedProject(): IAdeProject | undefined {
@@ -414,6 +444,7 @@ export class AdeProjectsService extends Disposable implements IAdeProjectsServic
 			const current = this._folders[idx];
 			if (name?.trim() && current.display_name !== displayName) {
 				this._folders[idx] = { ...current, display_name: displayName, updated_at: now };
+				this.invalidateProjectsCache();
 				this._onDidChange.fire();
 			}
 		} else {
@@ -427,6 +458,7 @@ export class AdeProjectsService extends Disposable implements IAdeProjectsServic
 				created_at: now,
 				updated_at: now,
 			});
+			this.invalidateProjectsCache();
 			if (!this._selectedFolderUri) {
 				this._selectedFolderUri = norm;
 				this.persistSelectionCursors();
@@ -495,6 +527,10 @@ export class AdeProjectsService extends Disposable implements IAdeProjectsServic
 			}
 			return page;
 		});
+		if (count > 0) {
+			this.invalidateProjectsCache();
+			this.invalidateAgentsCache();
+		}
 		this.rebuildPagesIndex();
 		if (this._selectedFolderUri?.scheme === AEXUS_SSH_SCHEME && this._selectedFolderUri.authority.toLowerCase() === oldLower) {
 			this._selectedFolderUri = this._selectedFolderUri.with({ authority: nextLower });
@@ -522,8 +558,11 @@ export class AdeProjectsService extends Disposable implements IAdeProjectsServic
 		this._folders = this._folders.filter(f => !this.isSameFolderUri(URI.parse(f.folder_uri), norm));
 		this._projectPages = this._projectPages.filter(p => !this.isSameFolderUri(p.folderUri, norm));
 		this.rebuildPagesIndex();
+		this.invalidateProjectsCache();
+		this.invalidateAgentsCache();
 		for (const page of removedPages) {
 			this._snapshotsByProject.delete(page.projectId);
+			this.pruneTransientForProject(page.projectId);
 			if (this._selectedProjectPageId === page.projectId) {
 				this._selectedProjectPageId = undefined;
 				this._selectedAgentId = undefined;
@@ -600,6 +639,7 @@ export class AdeProjectsService extends Disposable implements IAdeProjectsServic
 		}
 		const now = Date.now();
 		this._folders = rest.map((f, index) => ({ ...f, sort_order: (index + 1) * 10, updated_at: now }));
+		this.invalidateProjectsCache();
 		this._onDidChange.fire('order');
 
 		void this.mutationQueue.queue(async () => {
@@ -614,6 +654,7 @@ export class AdeProjectsService extends Disposable implements IAdeProjectsServic
 		const wasCollapsed = idx !== -1 ? this._folders[idx].collapsed : false;
 		if (idx !== -1 && this._folders[idx].collapsed !== collapsed) {
 			this._folders[idx] = { ...this._folders[idx], collapsed, updated_at: Date.now() };
+			this.invalidateProjectsCache();
 			this._onDidChange.fire();
 		}
 		await this.mutationQueue.queue(async () => {
@@ -628,6 +669,7 @@ export class AdeProjectsService extends Disposable implements IAdeProjectsServic
 						this._snapshotsByProject.set(p.projectId, snap);
 					}
 				}));
+				this.invalidateAgentsCache();
 				this._onDidChange.fire();
 			}
 		}
@@ -704,6 +746,8 @@ export class AdeProjectsService extends Disposable implements IAdeProjectsServic
 			await this.controlCenter.deleteProject(trimmed);
 		});
 		this._snapshotsByProject.delete(trimmed);
+		this.pruneTransientForProject(trimmed);
+		this.invalidateAgentsCache();
 		if (this._selectedProjectPageId === trimmed) {
 			this._selectedProjectPageId = undefined;
 			this._selectedAgentId = undefined;
@@ -730,6 +774,8 @@ export class AdeProjectsService extends Disposable implements IAdeProjectsServic
 	private applyCatalogSnapshot(catalog: IAdeCatalogSnapshot): void {
 		const sortedFolders = [...catalog.folders].sort((a, b) => a.sort_order - b.sort_order || a.created_at - b.created_at);
 		this._folders = sortedFolders;
+		this.invalidateProjectsCache();
+		this.invalidateAgentsCache();
 
 		const sortedPages = [...catalog.projects]
 			.sort((a, b) => a.sort_order - b.sort_order || a.created_at - b.created_at)
@@ -749,6 +795,13 @@ export class AdeProjectsService extends Disposable implements IAdeProjectsServic
 		for (const pid of [...this._snapshotsByProject.keys()]) {
 			if (!validProjectIds.has(pid)) {
 				this._snapshotsByProject.delete(pid);
+				this.pruneTransientForProject(pid);
+			}
+		}
+		for (const key of [...this._transientByAgentKey.keys()]) {
+			const colonIdx = key.indexOf(':');
+			if (colonIdx > 0 && !validProjectIds.has(key.slice(0, colonIdx))) {
+				this._transientByAgentKey.delete(key);
 			}
 		}
 
@@ -805,10 +858,14 @@ export class AdeProjectsService extends Disposable implements IAdeProjectsServic
 	}
 
 	async refreshCatalog(changeKind?: AdeProjectsChangeKind): Promise<void> {
+		const seq = ++this._catalogRefreshSeq;
 		const [catalog, boundResources] = await Promise.all([
 			this.controlCenter.getCatalogSnapshot(),
 			this.controlCenter.listAllBoundSessionResources().catch(() => [] as readonly string[]),
 		]);
+		if (this._store.isDisposed || seq !== this._catalogRefreshSeq) {
+			return;
+		}
 		this.applyCatalogSnapshot(catalog);
 		this._extraBoundSessionUris.clear();
 		for (const r of boundResources) {
@@ -829,11 +886,15 @@ export class AdeProjectsService extends Disposable implements IAdeProjectsServic
 		await Promise.all(
 			projectsToHydrate.map(async p => {
 				const snap = await this.fetchProjectSnapshotCoalesced(p.project_id);
-				if (snap) {
+				if (snap && !this._store.isDisposed && seq === this._catalogRefreshSeq) {
 					this._snapshotsByProject.set(p.project_id, snap);
 				}
 			}),
 		);
+		if (this._store.isDisposed || seq !== this._catalogRefreshSeq) {
+			return;
+		}
+		this.invalidateAgentsCache();
 		this._onDidChange.fire(changeKind);
 	}
 
@@ -898,6 +959,8 @@ export class AdeProjectsService extends Disposable implements IAdeProjectsServic
 	notifyProjectSnapshotLoaded(snapshot: IAdeProjectSnapshot): void {
 		const projectId = snapshot.meta.project_id;
 		this._snapshotsByProject.set(projectId, snapshot);
+		this.pruneTransientForProject(projectId, new Set(snapshot.agents.map(a => a.agent_id)));
+		this.invalidateAgentsCache();
 		const pageIdx = this._projectPages.findIndex(p => p.projectId === projectId);
 		if (pageIdx !== -1 && (this._projectPages[pageIdx].name !== snapshot.meta.name || this._projectPages[pageIdx].updatedAt !== snapshot.meta.updated_at)) {
 			const updatedPage = {
@@ -1108,6 +1171,7 @@ export class AdeProjectsService extends Disposable implements IAdeProjectsServic
 		const state = this._transientByAgentKey.get(targetKey);
 		if (state?.unread) {
 			this._transientByAgentKey.set(targetKey, { ...state, unread: false });
+			this.invalidateAgentsCache();
 			this._onDidChange.fire();
 		}
 	}
@@ -1124,6 +1188,7 @@ export class AdeProjectsService extends Disposable implements IAdeProjectsServic
 			return;
 		}
 		this._transientByAgentKey.set(key, { status, unread: nextUnread });
+		this.invalidateAgentsCache();
 		this._onDidChange.fire();
 	}
 
@@ -1147,6 +1212,7 @@ export class AdeProjectsService extends Disposable implements IAdeProjectsServic
 		}
 		if (prev.status !== nextStatus || prev.unread !== nextUnread) {
 			this._transientByAgentKey.set(key, { status: nextStatus, unread: nextUnread });
+			this.invalidateAgentsCache();
 			this._onDidChange.fire();
 		}
 	}

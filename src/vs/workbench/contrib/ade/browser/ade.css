@@ -3,8 +3,6 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-@import './media/adeGlassSelect.css';
-
 .monaco-workbench .ade-icon-button[hidden],
 .monaco-workbench .ade-role-badge[hidden],
 .monaco-workbench .ade-worktree-badge[hidden],
@@ -15,9 +13,7 @@
 .monaco-workbench .ade-tree-label-host[hidden],
 .monaco-workbench .ade-tree-edit-host[hidden],
 .monaco-workbench .ade-session-warmup-host[hidden],
-.monaco-workbench .ade-agent-status[hidden],
-.monaco-workbench .ade-changes-summary[hidden],
-.monaco-workbench .ade-inspector-empty-actions[hidden] {
+.monaco-workbench .ade-agent-status[hidden] {
 	display: none !important;
 }
 
@@ -87,7 +83,7 @@
 	flex-shrink: 0;
 }
 
-.monaco-workbench button.ade-session-crumb.ancestor {
+.monaco-workbench button.ade-session-crumb {
 	border: none;
 	background: transparent;
 	padding: 1px 4px;
@@ -97,14 +93,52 @@
 	cursor: pointer;
 }
 
-.monaco-workbench button.ade-session-crumb.ancestor:hover {
+.monaco-workbench button.ade-session-crumb:hover {
 	color: var(--vscode-foreground);
 	background: var(--vscode-toolbar-hoverBackground);
 }
 
-.monaco-workbench button.ade-session-crumb.ancestor:focus-visible {
+.monaco-workbench button.ade-session-crumb:focus-visible,
+.monaco-workbench button.ade-session-subordinates-pill:focus-visible,
+.monaco-workbench button.ade-session-quick-btn:focus-visible {
 	outline: 1px solid var(--vscode-focusBorder);
 	outline-offset: -1px;
+}
+
+.monaco-workbench button.ade-session-subordinates-pill {
+	font-family: inherit;
+	cursor: pointer;
+}
+
+.monaco-workbench button.ade-session-subordinates-pill:hover {
+	color: var(--vscode-foreground);
+	background: var(--vscode-toolbar-hoverBackground);
+}
+
+.monaco-workbench .ade-session-quick-actions {
+	display: inline-flex;
+	align-items: center;
+	gap: 2px;
+	flex-shrink: 0;
+}
+
+.monaco-workbench button.ade-session-quick-btn {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 22px;
+	height: 22px;
+	padding: 0;
+	border: none;
+	border-radius: 4px;
+	background: transparent;
+	color: var(--vscode-icon-foreground);
+	cursor: pointer;
+	font-size: 13px;
+}
+
+.monaco-workbench button.ade-session-quick-btn:hover {
+	background: var(--vscode-toolbar-hoverBackground);
 }
 
 .monaco-workbench .ade-session-crumb.current {
@@ -360,34 +394,11 @@
 	background: var(--vscode-editorWidget-background);
 }
 
-.monaco-workbench .ade-conversation-empty {
-	color: var(--vscode-descriptionForeground);
-	flex: 1;
-}
-
 .monaco-workbench .ade-composer {
 	display: flex;
 	flex-direction: column;
 	align-items: flex-end;
 	gap: var(--vscode-spacing-size80);
-}
-
-.monaco-workbench .ade-draft {
-	box-sizing: border-box;
-	width: 100%;
-	min-height: 120px;
-	resize: vertical;
-	padding: var(--vscode-spacing-size120);
-	font: inherit;
-	color: var(--vscode-input-foreground);
-	background: var(--vscode-input-background);
-	border: var(--vscode-strokeThickness) solid var(--vscode-input-border, transparent);
-	border-radius: var(--vscode-cornerRadius-small);
-}
-
-.monaco-workbench .ade-draft:focus-visible {
-	outline: var(--vscode-strokeThickness) solid var(--vscode-focusBorder);
-	outline-offset: -1px;
 }
 
 .monaco-workbench .ade-composer .monaco-button {
@@ -401,79 +412,11 @@
 	overflow: hidden;
 }
 
-.monaco-workbench .ade-secretary-bar {
-	display: flex;
-	align-items: center;
-	justify-content: space-between;
-	gap: 8px;
-	padding: 7px 10px;
-	border-bottom: 1px solid var(--vscode-sideBarSectionHeader-border, var(--vscode-widget-border, transparent));
-	background: var(--vscode-sideBarSectionHeader-background, transparent);
-	cursor: pointer;
-	user-select: none;
-	flex-shrink: 0;
-	box-sizing: border-box;
-}
-
-.monaco-workbench .ade-secretary-bar:hover {
-	background: var(--vscode-list-hoverBackground);
-}
-
-.monaco-workbench .ade-secretary-bar:focus-visible {
-	outline: 1px solid var(--vscode-focusBorder);
-	outline-offset: -1px;
-}
-
-.monaco-workbench .ade-secretary-main {
-	display: flex;
-	align-items: center;
-	gap: 6px;
-	min-width: 0;
-	flex: 1;
-	overflow: hidden;
-}
-
-.monaco-workbench .ade-secretary-app-icon {
-	width: 16px;
-	height: 16px;
-	border-radius: 3.5px;
-	flex-shrink: 0;
-	display: block;
-}
-
-.monaco-workbench .ade-secretary-title {
-	font-size: 12px;
-	font-weight: 600;
-	white-space: nowrap;
-	flex-shrink: 0;
-	color: var(--vscode-sideBarTitle-foreground, var(--vscode-foreground));
-}
-
-.monaco-workbench .ade-secretary-context {
-	font-size: 11px;
-	line-height: 16px;
-	white-space: nowrap;
-	overflow: hidden;
-	text-overflow: ellipsis;
-	min-width: 0;
-	color: var(--vscode-descriptionForeground);
-}
-
-.monaco-workbench .ade-secretary-context.focused {
-	color: var(--vscode-textLink-foreground);
-	font-weight: 500;
-}
-
-.monaco-workbench .ade-secretary-actions,
 .monaco-workbench .ade-sidebar-actions {
 	display: flex;
 	align-items: center;
 	gap: 2px;
 	flex-shrink: 0;
-}
-
-.monaco-workbench .ade-secretary-bar:not(:hover):not(:focus-within) .ade-secretary-hover-action {
-	display: none;
 }
 
 .monaco-workbench .ade-icon-button {
@@ -550,8 +493,7 @@
 	min-height: 0;
 }
 
-.monaco-workbench .ade-projects-empty,
-.monaco-workbench .ade-inspector-empty {
+.monaco-workbench .ade-projects-empty {
 	padding: 16px 12px;
 	color: var(--vscode-descriptionForeground);
 	display: flex;
@@ -567,10 +509,7 @@
 }
 
 .monaco-workbench .ade-projects-empty[hidden],
-.monaco-workbench .ade-inspector-empty[hidden],
-.monaco-workbench .ade-projects-tree[hidden],
-.monaco-workbench .ade-changes-tree[hidden],
-.monaco-workbench .ade-files-tree[hidden] {
+.monaco-workbench .ade-projects-tree[hidden] {
 	display: none;
 }
 
@@ -710,236 +649,6 @@
 	opacity: 0.75;
 }
 
-.monaco-workbench .ade-inspector-view-body {
-	display: flex;
-	flex-direction: column;
-	height: 100%;
-	overflow: hidden;
-}
-
-.monaco-workbench .ade-inspector-empty.ade-changes-empty,
-.monaco-workbench .ade-inspector-empty.ade-files-empty {
-	align-items: center;
-	text-align: center;
-	padding: 24px 14px 10px;
-	font-size: 12px;
-	line-height: 1.45;
-}
-
-.monaco-workbench .ade-inspector-empty.ade-changes-empty::before,
-.monaco-workbench .ade-inspector-empty.ade-files-empty::before {
-	content: '';
-	display: block;
-	width: 28px;
-	height: 28px;
-	margin-bottom: 4px;
-	background-color: var(--vscode-descriptionForeground);
-	opacity: 0.65;
-	-webkit-mask-repeat: no-repeat;
-	mask-repeat: no-repeat;
-	-webkit-mask-position: center;
-	mask-position: center;
-	-webkit-mask-size: 26px 26px;
-	mask-size: 26px 26px;
-}
-
-.monaco-workbench .ade-inspector-empty.ade-changes-empty:not(.no-project)::before {
-	background-color: var(--vscode-testing-iconPassed, #3FB950);
-	opacity: 0.85;
-	-webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='black' d='M8 1a7 7 0 1 0 0 14A7 7 0 0 0 8 1zm3.35 5.35-4 4a.5.5 0 0 1-.7 0l-2-2a.5.5 0 1 1 .7-.7L7 9.29l3.65-3.64a.5.5 0 0 1 .7.7z'/%3E%3C/svg%3E");
-	mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='black' d='M8 1a7 7 0 1 0 0 14A7 7 0 0 0 8 1zm3.35 5.35-4 4a.5.5 0 0 1-.7 0l-2-2a.5.5 0 1 1 .7-.7L7 9.29l3.65-3.64a.5.5 0 0 1 .7.7z'/%3E%3C/svg%3E");
-}
-
-.monaco-workbench .ade-inspector-empty.ade-changes-empty.no-project::before {
-	-webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='black' d='M2 3.5A1.5 1.5 0 0 1 3.5 2h3.09a1.5 1.5 0 0 1 1.06.44l.91.91a.5.5 0 0 0 .35.15H12.5A1.5 1.5 0 0 1 14 5v7.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 12.5v-9zM3.5 3a.5.5 0 0 0-.5.5v9a.5.5 0 0 0 .5.5h9a.5.5 0 0 0 .5-.5V5a.5.5 0 0 0-.5-.5H8.91a1.5 1.5 0 0 1-1.06-.44l-.91-.91A.5.5 0 0 0 6.59 3H3.5z'/%3E%3C/svg%3E");
-	mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='black' d='M2 3.5A1.5 1.5 0 0 1 3.5 2h3.09a1.5 1.5 0 0 1 1.06.44l.91.91a.5.5 0 0 0 .35.15H12.5A1.5 1.5 0 0 1 14 5v7.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 12.5v-9zM3.5 3a.5.5 0 0 0-.5.5v9a.5.5 0 0 0 .5.5h9a.5.5 0 0 0 .5-.5V5a.5.5 0 0 0-.5-.5H8.91a1.5 1.5 0 0 1-1.06-.44l-.91-.91A.5.5 0 0 0 6.59 3H3.5z'/%3E%3C/svg%3E");
-}
-
-.monaco-workbench .ade-inspector-empty.ade-files-empty::before {
-	-webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='black' d='M13.5 3H7.71l-.85-.85L6.51 2h-5l-.5.5v11l.5.5h12l.5-.5v-10L13.5 3zm-.5 10H2V3h4.29l.85.85.36.15H13v9z'/%3E%3C/svg%3E");
-	mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='black' d='M13.5 3H7.71l-.85-.85L6.51 2h-5l-.5.5v11l.5.5h12l.5-.5v-10L13.5 3zm-.5 10H2V3h4.29l.85.85.36.15H13v9z'/%3E%3C/svg%3E");
-}
-
-.monaco-workbench .ade-inspector-empty-actions {
-	display: flex;
-	align-items: center;
-	justify-content: center;
-	gap: 6px;
-	padding: 0 12px 16px;
-	flex-wrap: wrap;
-}
-
-.monaco-workbench .ade-inspector-empty-action {
-	display: inline-flex;
-	align-items: center;
-	gap: 4px;
-	height: 22px;
-	padding: 0 8px;
-	border-radius: 5px;
-	border: 1px solid color-mix(in srgb, var(--vscode-foreground) 15%, transparent);
-	background: color-mix(in srgb, var(--vscode-foreground) 5%, transparent);
-	color: var(--vscode-foreground);
-	font-size: 11px;
-	font-weight: 500;
-	cursor: pointer;
-	transition: background 120ms ease, border-color 120ms ease;
-}
-
-.monaco-workbench .ade-inspector-empty-action:hover {
-	background: var(--vscode-toolbar-hoverBackground);
-	border-color: var(--vscode-textLink-foreground);
-}
-
-.monaco-workbench .ade-inspector-empty-action:focus-visible {
-	outline: 1px solid var(--vscode-focusBorder);
-	outline-offset: -1px;
-}
-
-.monaco-workbench .ade-changes-summary {
-	display: flex;
-	align-items: center;
-	gap: 6px;
-	min-height: 26px;
-	padding: 3px 10px;
-	border-bottom: 1px solid var(--vscode-sideBarSectionHeader-border, var(--vscode-widget-border, transparent));
-	background: color-mix(in srgb, var(--vscode-foreground) 3%, var(--vscode-sideBar-background, transparent));
-	font-size: 11px;
-	font-variant-numeric: tabular-nums;
-	flex-shrink: 0;
-	box-sizing: border-box;
-	flex-wrap: wrap;
-}
-
-.monaco-workbench .ade-changes-summary-total {
-	font-weight: 600;
-	color: var(--vscode-foreground);
-}
-
-.monaco-workbench .ade-changes-summary-sep {
-	color: var(--vscode-descriptionForeground);
-	opacity: 0.65;
-}
-
-.monaco-workbench .ade-changes-summary-part {
-	display: inline-flex;
-	align-items: center;
-	gap: 3px;
-	font-weight: 600;
-	color: var(--vscode-descriptionForeground);
-}
-
-.monaco-workbench .ade-changes-tree,
-.monaco-workbench .ade-files-tree {
-	flex: 1;
-	min-height: 0;
-}
-
-.monaco-workbench .ade-scm-group-row {
-	display: flex;
-	align-items: center;
-	justify-content: space-between;
-	width: 100%;
-	height: 100%;
-	padding-right: 8px;
-	box-sizing: border-box;
-	font-weight: 600;
-	font-size: 11px;
-	text-transform: uppercase;
-	color: var(--vscode-sideBarSectionHeader-foreground, var(--vscode-foreground));
-}
-
-.monaco-workbench .ade-scm-resource-row {
-	display: flex;
-	align-items: center;
-	width: 100%;
-	height: 100%;
-	min-width: 0;
-	padding-right: 8px;
-	box-sizing: border-box;
-	gap: 3px;
-}
-
-.monaco-workbench .ade-scm-resource-row.faded {
-	opacity: 0.65;
-}
-
-.monaco-workbench .ade-scm-resource-label {
-	flex: 1;
-	min-width: 0;
-	overflow: hidden;
-}
-
-.monaco-workbench .ade-scm-open-diff,
-.monaco-workbench .ade-scm-open-file {
-	width: 18px;
-	height: 18px;
-	font-size: 13px;
-	opacity: 0;
-}
-
-.monaco-workbench .ade-scm-resource-row:hover .ade-scm-open-diff,
-.monaco-workbench .ade-scm-resource-row:hover .ade-scm-open-file,
-.monaco-workbench .ade-scm-open-diff:focus-visible,
-.monaco-workbench .ade-scm-open-file:focus-visible {
-	opacity: 1;
-}
-
-.monaco-workbench .ade-scm-letter {
-	display: inline-flex;
-	align-items: center;
-	justify-content: center;
-	min-width: 15px;
-	height: 15px;
-	padding: 0 3px;
-	border-radius: 3.5px;
-	font-size: 9.5px;
-	font-weight: 700;
-	line-height: 14px;
-	font-variant-numeric: tabular-nums;
-	flex-shrink: 0;
-	box-sizing: border-box;
-	color: var(--vscode-gitDecoration-modifiedResourceForeground, var(--vscode-editorWarning-foreground));
-	background: color-mix(in srgb, currentColor 14%, transparent);
-	border: 1px solid color-mix(in srgb, currentColor 34%, transparent);
-}
-
-.monaco-workbench .ade-scm-letter.letter-A {
-	color: var(--vscode-gitDecoration-addedResourceForeground, var(--vscode-testing-iconPassed, #3FB950));
-}
-
-.monaco-workbench .ade-scm-letter.letter-U {
-	color: var(--vscode-gitDecoration-untrackedResourceForeground, var(--vscode-gitDecoration-addedResourceForeground, var(--vscode-testing-iconPassed, #3FB950)));
-}
-
-.monaco-workbench .ade-scm-letter.letter-M {
-	color: var(--vscode-gitDecoration-modifiedResourceForeground, var(--vscode-editorWarning-foreground));
-}
-
-.monaco-workbench .ade-scm-letter.letter-D {
-	color: var(--vscode-gitDecoration-deletedResourceForeground, var(--vscode-testing-iconFailed, var(--vscode-errorForeground)));
-}
-
-.monaco-workbench .ade-scm-letter.letter-R {
-	color: var(--vscode-gitDecoration-renamedResourceForeground, var(--vscode-textLink-foreground));
-}
-
-.monaco-workbench .ade-scm-letter.letter-C {
-	color: var(--vscode-gitDecoration-conflictingResourceForeground, var(--vscode-errorForeground));
-}
-
-.monaco-workbench .ade-scm-decoration-icon {
-	display: inline-flex;
-	align-items: center;
-	justify-content: center;
-	width: 14px;
-	height: 14px;
-	font-size: 13px;
-	background-size: 14px;
-	background-repeat: no-repeat;
-	background-position: center;
-	flex-shrink: 0;
-}
-
 .monaco-workbench .ade-worktree-badge {
 	font-size: 9.5px;
 	line-height: 15px;
@@ -998,9 +707,7 @@
 }
 
 .monaco-workbench.hc-black .ade-session-rank-pill,
-.monaco-workbench.hc-light .ade-session-rank-pill,
-.monaco-workbench.hc-black .ade-scm-letter,
-.monaco-workbench.hc-light .ade-scm-letter {
+.monaco-workbench.hc-light .ade-session-rank-pill {
 	background: transparent;
 	border: 1px solid var(--vscode-contrastBorder, currentColor);
 }
@@ -1021,16 +728,13 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-	.monaco-workbench .ade-worktree-badge,
-	.monaco-workbench .ade-inspector-empty-action {
+	.monaco-workbench .ade-worktree-badge {
 		transition: none !important;
 	}
 }
 
 .monaco-workbench.reduce-motion .ade-worktree-badge,
-.monaco-workbench.monaco-reduce-motion .ade-worktree-badge,
-.monaco-workbench.reduce-motion .ade-inspector-empty-action,
-.monaco-workbench.monaco-reduce-motion .ade-inspector-empty-action {
+.monaco-workbench.monaco-reduce-motion .ade-worktree-badge {
 	transition: none !important;
 }
 
@@ -1290,8 +994,9 @@
 }
 
 html.ade-page-hidden .monaco-workbench .ade-session-warmup-bar::after,
-html.ade-page-hidden .monaco-workbench .ade-eng-editor *,
-html.ade-page-hidden .monaco-workbench .ade-eng-editor *::before,
-html.ade-page-hidden .monaco-workbench .ade-eng-editor *::after {
+html.ade-page-hidden .monaco-workbench .ade-eng-editor .ade-status-dot,
+html.ade-page-hidden .monaco-workbench .ade-eng-editor .ade-mission-status-dot,
+html.ade-page-hidden .monaco-workbench .ade-eng-editor .ade-mission-edge-flow,
+html.ade-page-hidden .monaco-workbench .ade-eng-editor .ade-eng-sub-dot {
 	animation-play-state: paused !important;
 }

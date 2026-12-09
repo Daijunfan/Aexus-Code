@@ -877,6 +877,7 @@ export interface IAdeProjectSnapshot {
 	readonly whiteboards: readonly IAdeWhiteboard[];
 	readonly board_grants: readonly IAdeBoardGrant[];
 	readonly tickets: readonly IAdeTicketSummaryCard[];
+	readonly completed_tickets?: readonly IAdeTicketSummaryCard[];
 	readonly edge_latest_transfer_at: Readonly<Record<string, number>>;
 }
 

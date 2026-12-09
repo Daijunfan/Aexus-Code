@@ -521,6 +521,13 @@
 			"chatParticipantPrivate",
 			"terminalCompletionProvider",
 			"terminalShellEnv"
+		],
+		"aexus.aexus-agents": [
+			"chatSessionsProvider",
+			"chatParticipantPrivate",
+			"chatParticipantAdditions",
+			"chatSessionCustomizationProvider",
+			"chatReferenceBinaryData"
 		]
 	}
 }

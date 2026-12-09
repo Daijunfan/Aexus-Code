@@ -43,11 +43,9 @@ export type AdeAgentStatus = 'idle' | 'working' | 'pending';
 
 export const ADE_PROJECTS_VIEW_ID = 'workbench.ade.projects';
 export const ADE_INSPECTOR_CONTAINER_ID = WorkbenchModeViewContainers.adeInspector;
-export const ADE_CHANGES_VIEW_ID = 'workbench.ade.changes';
-export const ADE_FILES_VIEW_ID = 'workbench.ade.files';
+export const ADE_ACTIVE_SESSIONS_VIEW_ID = 'workbench.ade.activeSessions';
 export const ADE_SESSION_SCHEME = 'aexus-agent';
 export const ADE_PROJECT_SCHEME = 'ade-project';
-export const ADE_ENGINEERING_SCHEME = ADE_PROJECT_SCHEME;
 export const ADE_CLOUD_HOSTS_SCHEME = 'aexus-cloud-hosts';
 
 export const ADE_ADD_PROJECT_FOLDER_COMMAND_ID = 'workbench.action.ade.addProjectFolder';

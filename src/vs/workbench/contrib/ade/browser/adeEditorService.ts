@@ -353,8 +353,14 @@ export class AdeEditorService extends Disposable implements IAdeEditorService {
 		}
 		this._register(modeService.onDidChangeMode(mode => {
 			if (mode === 'ade') {
-				this.updateTitles();
-				void this.purgeLegacyEditors();
+				void (async () => {
+					await modeService.whenModeTransitionIdle?.();
+					if (this._store.isDisposed || modeService.mode !== 'ade') {
+						return;
+					}
+					this.updateTitles();
+					await this.purgeLegacyEditors();
+				})();
 			}
 		}));
 		this._register(this.editorService.onDidActiveEditorChange(() => this.handleActiveEditorChanged()));
@@ -398,8 +404,14 @@ export class AdeEditorService extends Disposable implements IAdeEditorService {
 		return undefined;
 	}
 
+	private getAllEditorGroups(): readonly IEditorGroup[] {
+		return this.editorGroupsService.groups?.length
+			? this.editorGroupsService.groups
+			: (this.editorGroupsService.mainPart?.groups ?? []);
+	}
+
 	private syncRestoredEditorBindings(): void {
-		for (const group of this.editorGroupsService.mainPart.groups) {
+		for (const group of this.getAllEditorGroups()) {
 			for (const editor of group.editors) {
 				this.ensureEditorAgentBinding(editor);
 			}
@@ -412,7 +424,7 @@ export class AdeEditorService extends Disposable implements IAdeEditorService {
 	}
 
 	get activeEditor(): EditorInput | undefined {
-		return this.editorGroupsService.mainPart.activeGroup.activeEditor ?? undefined;
+		return (this.editorGroupsService.activeGroup ?? this.editorGroupsService.mainPart.activeGroup).activeEditor ?? undefined;
 	}
 
 	bindEditorToAgent(editor: EditorInput, ref: { readonly projectId: string; readonly agentId: string }): void {
@@ -701,9 +713,6 @@ export class AdeEditorService extends Disposable implements IAdeEditorService {
 		if (active instanceof AdeCloudHostsEditorInput && routing?.selectedCloudHostUri) {
 			return routing.selectedCloudHostUri;
 		}
-		if (routing?.lastSelectionSource === 'cloudHost' && routing.selectedCloudHostUri && active instanceof AdeCloudHostsEditorInput) {
-			return routing.selectedCloudHostUri;
-		}
 
 		// 3. Employee Chat / Session editor (returns remote `aexus-ssh://<alias>/<remoteDir>` for cloud employees)
 		const agentRef = this.getAgentForEditor(active);
@@ -815,7 +824,7 @@ export class AdeEditorService extends Disposable implements IAdeEditorService {
 
 	isSessionActive(resource: URI): boolean {
 		const target = resource.toString();
-		return this.editorGroupsService.mainPart.groups.some(group => {
+		return this.getAllEditorGroups().some(group => {
 			const active = group.activeEditor;
 			if (!active) {
 				return false;
@@ -838,7 +847,7 @@ export class AdeEditorService extends Disposable implements IAdeEditorService {
 	}
 
 	private updateTitles(): void {
-		for (const group of this.editorGroupsService.mainPart.groups) {
+		for (const group of this.getAllEditorGroups()) {
 			for (const editor of group.editors) {
 				this.ensureEditorAgentBinding(editor);
 				if (editor instanceof ChatEditorInput) {
@@ -855,7 +864,7 @@ export class AdeEditorService extends Disposable implements IAdeEditorService {
 
 	private findOpenChatEditor(sessionResource: URI, excludeGroup?: IEditorGroup): { readonly editor: ChatEditorInput; readonly group: IEditorGroup } | undefined {
 		const targetKey = sessionResource.toString();
-		for (const group of this.editorGroupsService.mainPart.groups) {
+		for (const group of this.getAllEditorGroups()) {
 			if (excludeGroup && group === excludeGroup) {
 				continue;
 			}
@@ -869,7 +878,7 @@ export class AdeEditorService extends Disposable implements IAdeEditorService {
 	}
 
 	private findOpenProjectPageEditor(projectId: string, excludeGroup?: IEditorGroup): { readonly editor: EditorInput; readonly group: IEditorGroup } | undefined {
-		for (const group of this.editorGroupsService.mainPart.groups) {
+		for (const group of this.getAllEditorGroups()) {
 			if (excludeGroup && group === excludeGroup) {
 				continue;
 			}
@@ -906,20 +915,10 @@ export class AdeEditorService extends Disposable implements IAdeEditorService {
 	}
 
 	private hasOpenAgentEditorsForRebind(scopedProjectId?: string, requireMismatchOnCachedUnscoped = false): boolean {
-		const groups = this.editorGroupsService.mainPart?.groups
-			?? (this.editorGroupsService as { readonly groups?: readonly IEditorGroup[] }).groups
-			?? [];
+		const groups = this.getAllEditorGroups();
 		for (const group of groups) {
 			for (const editor of group.editors) {
 				if (!editor || editor.isDisposed()) {
-					continue;
-				}
-				if (editor instanceof AdeSessionEditorInput || editor instanceof AdeExtensionWebviewEditorInput) {
-					const mapped = this.ensureEditorAgentBinding(editor);
-					const pid = editor.projectId || mapped?.projectId;
-					if (!scopedProjectId || !pid || pid === scopedProjectId) {
-						return true;
-					}
 					continue;
 				}
 				if (editor instanceof ChatEditorInput) {
@@ -1023,7 +1022,7 @@ export class AdeEditorService extends Disposable implements IAdeEditorService {
 			};
 
 			const pendingInflightPromises: Promise<void>[] = [];
-			for (const group of [...this.editorGroupsService.mainPart.groups]) {
+			for (const group of [...this.getAllEditorGroups()]) {
 				for (const editor of [...group.editors]) {
 					if (!(editor instanceof ChatEditorInput) || editor.isDisposed()) {
 						continue;
@@ -1208,7 +1207,7 @@ export class AdeEditorService extends Disposable implements IAdeEditorService {
 						if (typeof this.chatService?.removeHistoryEntry === 'function') {
 							await this.chatService.removeHistoryEntry(oldUri).catch(() => undefined);
 						}
-						if (this._store.isDisposed) {
+						if (this._store.isDisposed || editor.isDisposed() || !group.contains(editor)) {
 							continue;
 						}
 
@@ -1252,7 +1251,8 @@ export class AdeEditorService extends Disposable implements IAdeEditorService {
 								preserveFocus: !wasActive,
 								inactive: !wasActive,
 							};
-							if (typeof group.replaceEditors === 'function') {
+							const sameUriReplacement = oldUri.toString() === nextUri.toString();
+							if (!sameUriReplacement && typeof group.replaceEditors === 'function') {
 								await group.replaceEditors([{
 									editor,
 									replacement: replacementInput,
@@ -1260,8 +1260,28 @@ export class AdeEditorService extends Disposable implements IAdeEditorService {
 									forceReplaceDirty: true,
 								}]);
 							} else {
-								await this.editorService.openEditor(replacementInput, replaceOptions, group.id);
+								// When oldUri === nextUri (e.g. same-engine host switch or runtime refresh), ChatEditorInput.matches()
+								// returns true so group.replaceEditors/openEditor would reuse `editor` and discard `replacementInput`.
+								// Close `editor` first, then reopen in the same group (or SIDE_GROUP if closing the sole tab collapsed the split).
+								const wasSplitSoleTab = group.count === 1 && this.getAllEditorGroups().length > 1;
 								await this.editorService.closeEditors([{ editor, groupId: group.id }]);
+								if (this._store.isDisposed) {
+									if (!replacementInput.isDisposed()) {
+										replacementInput.dispose();
+									}
+									continue;
+								}
+								const groupStillExists = Boolean(
+									this.editorGroupsService.getGroup?.(group.id)
+									?? this.getAllEditorGroups().find(g => g.id === group.id),
+								);
+								const reopenTarget = groupStillExists
+									? group.id
+									: (wasSplitSoleTab ? SIDE_GROUP : (this.editorGroupsService.activeGroup ?? this.editorGroupsService.mainPart.activeGroup).id);
+								const reopenOptions: IEditorOptions = groupStillExists
+									? replaceOptions
+									: { pinned: isPinned, preserveFocus: !wasActive, inactive: !wasActive };
+								await this.editorService.openEditor(replacementInput, reopenOptions, reopenTarget);
 							}
 							if (
 								wasActive
@@ -1273,7 +1293,7 @@ export class AdeEditorService extends Disposable implements IAdeEditorService {
 							}
 						}
 						this.editorToAgentRef.delete(editor);
-						if (!editor.isDisposed()) {
+						if (!group.contains(editor) && !editor.isDisposed()) {
 							editor.dispose();
 						}
 						reboundCount++;
@@ -1494,7 +1514,7 @@ export class AdeEditorService extends Disposable implements IAdeEditorService {
 			return !resolvedProjectId || !editorProjectId || editorProjectId === resolvedProjectId;
 		};
 
-		const staleWebviewTargets = this.editorGroupsService.mainPart.groups.flatMap(group =>
+		const staleWebviewTargets = this.getAllEditorGroups().flatMap(group =>
 			group.editors.filter(matchesStaleWebviewEditor).map(editor => ({ editor, groupId: group.id })),
 		);
 		if (staleWebviewTargets.length > 0) {
@@ -1506,7 +1526,7 @@ export class AdeEditorService extends Disposable implements IAdeEditorService {
 			if (existing) {
 				await this.editorService.openEditor(existing.editor, { pinned: true }, existing.group.id);
 				this.updateTitles();
-				const staleSessionTargets = this.editorGroupsService.mainPart.groups.flatMap(group =>
+				const staleSessionTargets = this.getAllEditorGroups().flatMap(group =>
 					group.editors.filter(matchesTransitionalSessionEditor).map(editor => ({ editor, groupId: group.id })),
 				);
 				if (staleSessionTargets.length > 0) {
@@ -1530,7 +1550,7 @@ export class AdeEditorService extends Disposable implements IAdeEditorService {
 		await this.editorService.openEditor(input, { pinned: true }, targetGroup.id);
 		this.updateTitles();
 		if (agent && sessionUri) {
-			const staleSessionTargets = this.editorGroupsService.mainPart.groups.flatMap(group =>
+			const staleSessionTargets = this.getAllEditorGroups().flatMap(group =>
 				group.editors.filter(matchesTransitionalSessionEditor).map(editor => ({ editor, groupId: group.id })),
 			);
 			if (staleSessionTargets.length > 0) {
@@ -1746,7 +1766,7 @@ export class AdeEditorService extends Disposable implements IAdeEditorService {
 	}
 
 	async openCloudHosts(hostIdOrAlias?: string, options?: { readonly side?: boolean }): Promise<void> {
-		for (const group of this.editorGroupsService.mainPart.groups) {
+		for (const group of this.getAllEditorGroups()) {
 			for (const editor of group.editors) {
 				if (editor instanceof AdeCloudHostsEditorInput && !editor.isDisposed()) {
 					editor.setFocusHostTarget(hostIdOrAlias);
@@ -1764,7 +1784,7 @@ export class AdeEditorService extends Disposable implements IAdeEditorService {
 	}
 
 	private async closeEditors(matches: (editor: EditorInput) => boolean): Promise<void> {
-		const targets = this.editorGroupsService.mainPart.groups.flatMap(group =>
+		const targets = this.getAllEditorGroups().flatMap(group =>
 			group.editors.filter(matches).map(editor => ({ editor, groupId: group.id })),
 		);
 		if (targets.length > 0) {
@@ -1878,7 +1898,7 @@ export class AdeEditorService extends Disposable implements IAdeEditorService {
 			}
 			case 'fullReview': {
 				const folderUri = this.getActiveFolderUri() ?? this.projects.selectedProject?.uri;
-				await commandService?.executeCommand('aexus.ade.openMultiDiff', folderUri).catch(() =>
+				await commandService?.executeCommand('aexus.ade.openProjectMultiDiff', folderUri).catch(() =>
 					commandService?.executeCommand('workbench.view.scm'),
 				);
 				break;

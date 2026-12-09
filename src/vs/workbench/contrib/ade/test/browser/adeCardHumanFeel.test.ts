@@ -21,7 +21,7 @@ import {
 	computeOrchestrationLayoutPositions,
 } from '../../../../../platform/ade/common/adeOrchestrationLayout.js';
 import { InMemoryStorageService } from '../../../../../platform/storage/common/storage.js';
-import '../../browser/media/adeGlassSelect.css';
+import '../../../../browser/media/aexusGlassSelect.css';
 import '../../browser/media/adeMissionCanvas.css';
 import '../../browser/media/adeMissionEdges.css';
 import '../../browser/media/adeMissionCards.css';

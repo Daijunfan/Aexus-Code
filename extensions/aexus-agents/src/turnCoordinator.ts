@@ -653,8 +653,11 @@ export class SessionTurnCoordinator<TCts extends TurnCancellationHandle> {
 		if (existing && existing.source === 'headless' && (!filterSet || (existing.ticketId && filterSet.has(existing.ticketId)))) {
 			cancelledCount++;
 			existing.cts.cancel();
-			await existing.interruptActive?.().catch(() => undefined);
-			await racePromiseWithTimeoutAndToken(existing.done, graceTimeoutMs);
+			void existing.interruptActive?.().catch(() => undefined);
+			const outcome = await racePromiseWithTimeoutAndToken(existing.done, graceTimeoutMs);
+			if (outcome === 'timeout' && this.active.get(key) === existing) {
+				await this.forceEvict(existing, DEFAULT_FORCE_KILL_TIMEOUT_MS);
+			}
 		}
 		return cancelledCount;
 	}

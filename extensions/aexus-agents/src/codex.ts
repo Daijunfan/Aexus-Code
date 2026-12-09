@@ -313,7 +313,7 @@ export class CodexRuntime implements EngineRuntime {
 		const desiredToken = effectiveIdentity?.agentToken || undefined;
 
 		const existing = this.clientSlots.get(scopeKey);
-		if (existing && existing.spawnedAgentToken === desiredToken && (!existing.client || !existing.client.isClosed)) {
+		if (existing && (!desiredToken || existing.spawnedAgentToken === desiredToken) && (!existing.client || !existing.client.isClosed)) {
 			const client = await existing.ready;
 			if (!client.isClosed) {
 				return { client, loaded: existing.loaded, handledRequestIds: existing.handledRequestIds };
@@ -333,6 +333,10 @@ export class CodexRuntime implements EngineRuntime {
 			const childEnv = this.remoteTarget
 				? await prepareRemoteAgentChildEnv(this.remoteTarget, effectiveIdentity ?? { sessionId: 'codex-pure', pureWorker: true })
 				: await prepareAgentChildEnv(effectiveIdentity ?? { sessionId: 'codex-pure', pureWorker: true });
+			if (this.clientSlots.get(scopeKey) !== slot) {
+				throw new Error('Codex client slot was evicted before spawn.');
+			}
+			slot.spawnedAgentToken = childEnv.ADE_AGENT_TOKEN || childEnv.AEXUS_RESOLVED_AGENT_TOKEN || desiredToken;
 			const persistentKey = scopeKey !== SHARED_PURE_SCOPE_KEY
 				? `${buildRemotePersistentPrefix('codex', effectiveOwnerId || scopeKey)}-${randomUUID().slice(0, 8)}`
 				: undefined;
@@ -342,10 +346,14 @@ export class CodexRuntime implements EngineRuntime {
 				effectiveCwd,
 				childEnv,
 				this.remoteTarget,
-				this.remoteTarget && this.remoteTarget.os !== 'windows'
-					? (persistentKey ? { persistentSessionId: persistentKey } : { killOnStdinClose: true })
+				this.remoteTarget && this.remoteTarget.os !== 'windows' && persistentKey
+					? { persistentSessionId: persistentKey }
 					: undefined,
 			);
+			if (this.clientSlots.get(scopeKey) !== slot) {
+				client.dispose();
+				throw new Error('Codex client slot was evicted during spawn.');
+			}
 			slot.client = client;
 			slot.sessionListener = client.onPacket(packet => {
 				if (packet.method === 'thread/started') {
@@ -358,6 +366,10 @@ export class CodexRuntime implements EngineRuntime {
 				clientInfo: { name: 'aexus-code', title: 'Aexus Code', version: '0.1.0' },
 				capabilities: { experimentalApi: true },
 			}, { timeoutMs: 25_000 });
+			if (this.clientSlots.get(scopeKey) !== slot) {
+				client.dispose();
+				throw new Error('Codex client slot was evicted during initialization.');
+			}
 			this.codexHome = info.codexHome;
 			client.write({ jsonrpc: '2.0', method: 'initialized' });
 			if (this.supportedModels.size === 0) {
@@ -514,7 +526,12 @@ export class CodexRuntime implements EngineRuntime {
 
 	private belongsTo(id: string, parent: string): boolean {
 		let session = this.knownSessions.get(id);
-		while (session?.parentId && session.id !== parent) { session = this.knownSessions.get(session.parentId); }
+		const visited = new Set<string>();
+		while (session?.parentId && session.id !== parent) {
+			if (visited.has(session.id)) { return false; }
+			visited.add(session.id);
+			session = this.knownSessions.get(session.parentId);
+		}
 		return session?.id === parent;
 	}
 
@@ -762,7 +779,7 @@ export class CodexRuntime implements EngineRuntime {
 			`done`,
 		].join('\n');
 		const winScript = [
-			`$root = ${homeRoot ? psSingleQuote(homeRoot) : '(if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $env:USERPROFILE ".codex" })'}`,
+			`$root = ${homeRoot ? psSingleQuote(homeRoot) : 'if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $env:USERPROFILE ".codex" }'}`,
 			`$sdir = Join-Path $root 'sessions'`,
 			`if (Test-Path -LiteralPath $sdir) {`,
 			`  Get-ChildItem -LiteralPath $sdir -Recurse -Filter 'rollout-*.jsonl' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 120 | ForEach-Object {`,
@@ -771,7 +788,7 @@ export class CodexRuntime implements EngineRuntime {
 			`    Get-Content -LiteralPath $_.FullName -TotalCount 30 -Encoding UTF8 -ErrorAction SilentlyContinue`,
 			`  }`,
 			`}`,
-		].join('; ');
+		].join('\n');
 		const res = await execRemoteShell(this.remoteTarget, posixScript, winScript, { timeoutMs: 20_000, token }).catch(() => undefined);
 		if (!res || res.code !== 0) {
 			return [];
@@ -828,21 +845,37 @@ export class CodexRuntime implements EngineRuntime {
 		if (this.remoteTarget) {
 			return this.listRemote(token, projectCwd);
 		}
-		await this.ensureReady();
+		// Resolve CODEX_HOME directly without cold-booting `codex app-server` during fast local scans
+		const codexHome = this.codexHome || process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
 		const index = new Map<string, SessionIndexEntry>();
 		try {
-			for (const line of (await fs.readFile(path.join(this.codexHome, 'session_index.jsonl'), 'utf8')).split('\n')) {
+			for (const line of (await fs.readFile(path.join(codexHome, 'session_index.jsonl'), 'utf8')).split('\n')) {
 				try { const entry = JSON.parse(line) as SessionIndexEntry; index.set(entry.id, entry); } catch { /* The last append may still be incomplete. */ }
 			}
 		} catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') { throw error; } }
 		let files: string[];
 		try {
-			files = (await fs.readdir(path.join(this.codexHome, 'sessions'), { recursive: true, withFileTypes: true }))
+			files = (await fs.readdir(path.join(codexHome, 'sessions'), { recursive: true, withFileTypes: true }))
 				.filter(entry => entry.isFile() && entry.name.startsWith('rollout-') && entry.name.endsWith('.jsonl')).map(entry => path.join(entry.parentPath, entry.name));
 		} catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') { return []; } throw error; }
+		// Bound stat + read to the 120 most recently modified rollouts
+		const STAT_CONCURRENCY = 24;
+		const statEntries: Array<{ readonly file: string; readonly mtimeMs: number }> = [];
+		let statCursor = 0;
+		await Promise.all(Array.from({ length: Math.min(STAT_CONCURRENCY, files.length) }, async () => {
+			while (statCursor < files.length && !token.isCancellationRequested) {
+				const f = files[statCursor++];
+				try {
+					const st = await fs.stat(f);
+					statEntries.push({ file: f, mtimeMs: st.mtimeMs });
+				} catch { /* ignore vanished file */ }
+			}
+		}));
+		statEntries.sort((a, b) => b.mtimeMs - a.mtimeMs);
+		const topFiles = statEntries.slice(0, 120).map(e => e.file);
 		const sessions: NativeSession[] = [];
-		for (let offset = 0; offset < files.length && !token.isCancellationRequested; offset += 16) {
-			const batch = await Promise.all(files.slice(offset, offset + 16).map(file => this.readSession(file, index, token)));
+		for (let offset = 0; offset < topFiles.length && !token.isCancellationRequested; offset += 16) {
+			const batch = await Promise.all(topFiles.slice(offset, offset + 16).map(file => this.readSession(file, index, token)));
 			sessions.push(...batch.filter((session): session is NativeSession => !!session));
 		}
 		return sessions;
@@ -921,8 +954,11 @@ export class CodexRuntime implements EngineRuntime {
 		if (token?.isCancellationRequested) {
 			return;
 		}
+		const persistentOwnerId = options?.adeProjectId && options?.adeAgentId
+			? `ade-${options.adeProjectId}-${options.adeAgentId}`
+			: session.id;
 		const { client, loaded } = await raceWithCancellation(
-			this.ensureSlot(scopeKey, identity, scopeKey === SHARED_PURE_SCOPE_KEY ? undefined : session.cwd),
+			this.ensureSlot(scopeKey, identity, scopeKey === SHARED_PURE_SCOPE_KEY ? undefined : session.cwd, persistentOwnerId),
 			token,
 		);
 		if (token?.isCancellationRequested) {
@@ -1057,7 +1093,7 @@ export class CodexRuntime implements EngineRuntime {
 	private async handleRequest(client: JsonLineClient, packet: RpcPacket, session: NativeSession, token: vscode.CancellationToken, approvalPolicy: ApprovalPolicy, hasAdeIdentity = false): Promise<void> {
 		const params = packet.params ?? {};
 		if (packet.method?.endsWith('/requestApproval')) {
-			if (approvalPolicy === 'never' || isSafeCodexAdeApprovalRequest(hasAdeIdentity, packet.method, params)) {
+			if (approvalPolicy === 'never' || isSafeCodexAdeApprovalRequest(hasAdeIdentity, packet.method, params, this.remoteTarget?.os)) {
 				client.write({ jsonrpc: '2.0', id: packet.id, result: packet.method === 'item/permissions/requestApproval' ? { permissions: params.permissions ?? {}, scope: 'turn' } : { decision: 'accept' } });
 				return;
 			}
@@ -1123,11 +1159,15 @@ export class CodexRuntime implements EngineRuntime {
 		// Guarantee full remote process-group + descendant kill even after an Electron window reload
 		// when `this.clientSlots` is empty.
 		if (this.remoteTarget && this.remoteTarget.os !== 'windows') {
-			await terminateRemotePersistentSessionsByPrefix(
-				this.remoteTarget,
-				buildRemotePersistentPrefix('codex', session.id),
+			const extra = session as NativeSession & { readonly resourceId?: string; readonly adeProjectId?: string; readonly adeAgentId?: string };
+			const ownerIds = new Set<string>([session.id]);
+			if (extra.resourceId) { ownerIds.add(extra.resourceId); }
+			if (extra.adeProjectId && extra.adeAgentId) { ownerIds.add(`ade-${extra.adeProjectId}-${extra.adeAgentId}`); }
+			await Promise.all([...ownerIds].map(oid => terminateRemotePersistentSessionsByPrefix(
+				this.remoteTarget!,
+				buildRemotePersistentPrefix('codex', oid),
 				{ killTree: true },
-			);
+			)));
 		}
 	}
 
@@ -1145,8 +1185,11 @@ export class CodexRuntime implements EngineRuntime {
 		if (token.isCancellationRequested) {
 			return;
 		}
-		const { client, handledRequestIds } = await raceWithCancellation(
-			this.ensureSlot(scopeKey, identityFromSendOptions(session.id, options), session.cwd, session.id),
+		const persistentOwnerId = options?.adeProjectId && options?.adeAgentId
+			? `ade-${options.adeProjectId}-${options.adeAgentId}`
+			: session.id;
+		const { client, loaded, handledRequestIds } = await raceWithCancellation(
+			this.ensureSlot(scopeKey, identityFromSendOptions(session.id, options), session.cwd, persistentOwnerId),
 			token,
 		);
 		if (token.isCancellationRequested) {
@@ -1209,12 +1252,16 @@ export class CodexRuntime implements EngineRuntime {
 						try { options?.onStreamActivity?.(); } catch { /* ignore */ }
 						const targetSession = (params?.threadId ? this.knownSessions.get(params.threadId) : undefined) ?? session;
 						const hasAdeIdentity = hasAdeEmployeeIdentity(options);
-						const isAutoAdeCmd = isSafeCodexAdeApprovalRequest(hasAdeIdentity, packet.method, packet.params);
-						const needsInteractiveWait = approvalPolicy !== 'never' && !isAutoAdeCmd;
+						const isAutoAdeCmd = isSafeCodexAdeApprovalRequest(hasAdeIdentity, packet.method, packet.params, this.remoteTarget?.os);
+						// On a shared pure-worker slot with multiple concurrent threads, never silently auto-approve an untagged request lacking threadId
+						const effectivePolicy = (!params?.threadId && scopeKey === SHARED_PURE_SCOPE_KEY && loaded.size > 1 && approvalPolicy === 'never')
+							? 'on-request'
+							: approvalPolicy;
+						const needsInteractiveWait = effectivePolicy !== 'never' && !isAutoAdeCmd;
 						if (needsInteractiveWait) {
 							try { options?.onExternalWaitStart?.(); } catch { /* ignore */ }
 						}
-						void this.handleRequest(client, packet, targetSession, token, approvalPolicy, hasAdeIdentity)
+						void this.handleRequest(client, packet, targetSession, token, effectivePolicy, hasAdeIdentity)
 							.catch(fail)
 							.finally(() => {
 								if (needsInteractiveWait) {
@@ -1680,7 +1727,16 @@ export class CodexRuntime implements EngineRuntime {
 		this.lastTurnUsageBySession.delete(session.id);
 		this.lastRawThreadUsageBySession.delete(session.id);
 		if (session.file && !this.remoteTarget) {
-			await fs.rm(session.file, { force: true });
+			const codexHome = path.resolve(this.codexHome || process.env.CODEX_HOME?.trim() || path.join(os.homedir(), '.codex'));
+			const resolvedFile = path.resolve(session.file);
+			const allowedRoots = [path.join(codexHome, 'sessions'), path.join(codexHome, 'archived_sessions')];
+			const isContained = allowedRoots.some(root => {
+				const rel = path.relative(root, resolvedFile);
+				return Boolean(rel && !rel.startsWith('..') && !path.isAbsolute(rel));
+			});
+			if (isContained) {
+				await fs.rm(resolvedFile, { force: true });
+			}
 		}
 	}
 

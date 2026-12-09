@@ -351,7 +351,22 @@ export function registerEngineeringDispatchBridge(deps: EngineeringBridgeDeps): 
 				if (typeof steerable.prepareSteerPreemption === 'function') {
 					const handled = await steerable.prepareSteerPreemption(record, steerPreemptCtx.nextModel).catch(() => false);
 					if (handled) {
-						await existingLease.done.catch(() => undefined);
+						// Cancel the preempted lease token so the displaced dispatch never marks its dedupKey completed
+						existingLease.cts.cancel();
+						let timer: ReturnType<typeof setTimeout> | undefined;
+						const settled = await Promise.race([
+							existingLease.done.then(() => true, () => true),
+							new Promise<boolean>(resolve => {
+								timer = setTimeout(() => resolve(false), 3_000);
+								timer.unref?.();
+							}),
+						]);
+						if (timer !== undefined) {
+							clearTimeout(timer);
+						}
+						if (!settled) {
+							await turnCoordinator.forceRelease(recordKey, undefined, { cancelQueuedHeadless: false }).catch(() => undefined);
+						}
 					}
 				}
 			}
@@ -531,7 +546,14 @@ export function registerEngineeringDispatchBridge(deps: EngineeringBridgeDeps): 
 			).catch(() => undefined);
 
 			if (streamedMarkdown.trim()) {
-				lastTurnReplies.set(deps.identity(record), streamedMarkdown.trim());
+				const rk = deps.identity(record);
+				lastTurnReplies.delete(rk);
+				lastTurnReplies.set(rk, streamedMarkdown.trim());
+				while (lastTurnReplies.size > 256) {
+					const oldest = lastTurnReplies.keys().next().value;
+					if (oldest === undefined) { break; }
+					lastTurnReplies.delete(oldest);
+				}
 			}
 			record.updated = Date.now();
 			const usage = resolveCompletedTurnUsage(engine, record.id, payload.payloadText, streamedMarkdown, turnStartedAt);
@@ -552,7 +574,14 @@ export function registerEngineeringDispatchBridge(deps: EngineeringBridgeDeps): 
 				return { ok: false, stopped: true, nativeSessionId: record.id };
 			}
 			const errObj = error instanceof Error ? error : new Error(String(error));
-			lastTurnErrors.set(deps.identity(record), errObj.message);
+			const ek = deps.identity(record);
+			lastTurnErrors.delete(ek);
+			lastTurnErrors.set(ek, errObj.message);
+			while (lastTurnErrors.size > 256) {
+				const oldest = lastTurnErrors.keys().next().value;
+				if (oldest === undefined) { break; }
+				lastTurnErrors.delete(oldest);
+			}
 			liveTurn.fail(errObj);
 			throw error;
 		} finally {
@@ -682,18 +711,23 @@ export function registerEngineeringDispatchBridge(deps: EngineeringBridgeDeps): 
 				});
 			}
 			if (!targetRecord) {
-				if (params.hostAlias && params.sessionResource) {
+				if (params.hostAlias && (params.sessionResource || (params.projectId && params.agentId))) {
 					try {
-						const parsedUri = vscode.Uri.parse(params.sessionResource);
-						const eng = parsedUri.scheme.startsWith('aexus-') ? parsedUri.scheme.slice('aexus-'.length) : '';
-						const sid = parsedUri.path.replace(/^\/+/, '');
+						const parsedUri = params.sessionResource ? vscode.Uri.parse(params.sessionResource) : undefined;
+						const eng = parsedUri?.scheme.startsWith('aexus-') ? parsedUri.scheme.slice('aexus-'.length) : '';
+						const sid = parsedUri ? parsedUri.path.replace(/^\/+/, '') : '';
 						const target = await resolveCloudHostTarget(params.hostAlias).catch(() => undefined);
-						if (target && target.os !== 'windows' && eng && sid) {
-							await terminateRemotePersistentSessionsByPrefix(
-								target,
-								buildRemotePersistentPrefix(eng, sid),
-								{ killTree: true },
-							).catch(() => undefined);
+						if (target && target.os !== 'windows' && eng) {
+							const ownerIds = new Set<string>();
+							if (sid) { ownerIds.add(sid); }
+							if (params.projectId && params.agentId) { ownerIds.add(`ade-${params.projectId}-${params.agentId}`); }
+							await Promise.all([...ownerIds].map(oid =>
+								terminateRemotePersistentSessionsByPrefix(
+									target,
+									buildRemotePersistentPrefix(eng, oid),
+									{ killTree: true },
+								).catch(() => undefined),
+							));
 						}
 					} catch { /* ignore */ }
 				}
@@ -706,21 +740,35 @@ export function registerEngineeringDispatchBridge(deps: EngineeringBridgeDeps): 
 			const resolved = await deps.tryRuntimeForRecord(targetRecord).catch(() => undefined);
 			if (resolved) {
 				await resolved.engine.killSession?.(targetRecord).catch(() => undefined);
-				if (resolved.engine.remoteTarget && resolved.engine.remoteTarget.os !== 'windows' && targetRecord.resourceId && targetRecord.resourceId !== targetRecord.id) {
-					await terminateRemotePersistentSessionsByPrefix(
-						resolved.engine.remoteTarget,
-						buildRemotePersistentPrefix(targetRecord.engine, targetRecord.resourceId),
-						{ killTree: true },
-					).catch(() => undefined);
+				if (resolved.engine.remoteTarget && resolved.engine.remoteTarget.os !== 'windows') {
+					const extraOwners = new Set<string>();
+					if (targetRecord.resourceId && targetRecord.resourceId !== targetRecord.id) { extraOwners.add(targetRecord.resourceId); }
+					if (targetRecord.adeProjectId && targetRecord.adeAgentId) { extraOwners.add(`ade-${targetRecord.adeProjectId}-${targetRecord.adeAgentId}`); }
+					if (params.projectId && params.agentId) { extraOwners.add(`ade-${params.projectId}-${params.agentId}`); }
+					if (extraOwners.size > 0) {
+						await Promise.all([...extraOwners].map(oid =>
+							terminateRemotePersistentSessionsByPrefix(
+								resolved.engine.remoteTarget!,
+								buildRemotePersistentPrefix(targetRecord.engine, oid),
+								{ killTree: true },
+							).catch(() => undefined),
+						));
+					}
 				}
 			} else if (params.hostAlias?.trim()) {
 				const target = await resolveCloudHostTarget(params.hostAlias.trim()).catch(() => undefined);
 				if (target && target.os !== 'windows') {
-					await terminateRemotePersistentSessionsByPrefix(
-						target,
-						buildRemotePersistentPrefix(targetRecord.engine, targetRecord.id),
-						{ killTree: true },
-					).catch(() => undefined);
+					const ownerIds = new Set<string>([targetRecord.id]);
+					if (targetRecord.resourceId) { ownerIds.add(targetRecord.resourceId); }
+					if (targetRecord.adeProjectId && targetRecord.adeAgentId) { ownerIds.add(`ade-${targetRecord.adeProjectId}-${targetRecord.adeAgentId}`); }
+					if (params.projectId && params.agentId) { ownerIds.add(`ade-${params.projectId}-${params.agentId}`); }
+					await Promise.all([...ownerIds].map(oid =>
+						terminateRemotePersistentSessionsByPrefix(
+							target,
+							buildRemotePersistentPrefix(targetRecord.engine, oid),
+							{ killTree: true },
+						).catch(() => undefined),
+					));
 				}
 			}
 			lastTurnReplies.delete(recKey);

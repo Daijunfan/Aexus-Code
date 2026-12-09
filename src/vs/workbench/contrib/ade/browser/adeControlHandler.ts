@@ -242,11 +242,14 @@ export async function resolveEmployeeWorkspaceCwdUri(input: {
 	const osKind: AdeCloudHostOs = matchedCloud?.os ?? projHost?.os_kind ?? 'linux';
 
 	let remoteDir: string;
-	if (explicitWorkspaceCwd && (input.bundle?.sshAlias || !parsedFolder || parsedFolder.scheme === AEXUS_SSH_SCHEME || !explicitWorkspaceCwd.startsWith('/Users/'))) {
+	const isLocalProjectPathEcho = parsedFolder?.scheme === 'file'
+		&& Boolean(explicitWorkspaceCwd)
+		&& (explicitWorkspaceCwd === parsedFolder.path || explicitWorkspaceCwd === parsedFolder.fsPath);
+	if (explicitWorkspaceCwd && (input.bundle?.sshAlias || !parsedFolder || parsedFolder.scheme === AEXUS_SSH_SCHEME || !isLocalProjectPathEcho)) {
 		remoteDir = explicitWorkspaceCwd;
 	} else if (parsedFolder?.scheme === AEXUS_SSH_SCHEME && parsedFolder.authority.toLowerCase() === sshAlias.toLowerCase()) {
 		remoteDir = parsedFolder.path || '/';
-	} else if (explicitWorkspaceCwd) {
+	} else if (explicitWorkspaceCwd && !isLocalProjectPathEcho) {
 		remoteDir = explicitWorkspaceCwd;
 	} else if (matchedCloud?.defaultDirectory) {
 		remoteDir = matchedCloud.defaultDirectory;
@@ -1061,10 +1064,16 @@ export class AdeOpenChatTicketScheduler {
 						nextItem.deferred.complete({ accepted: true, ok: false, abortedByWindowDispose: true });
 						return;
 					}
+					let settledRespTimer: ReturnType<typeof setTimeout> | undefined;
 					const settledResp = await Promise.race([
 						sentData.responseCreatedPromise.catch(() => undefined),
-						Promise.resolve(undefined),
+						new Promise<undefined>(resolve => {
+							settledRespTimer = setTimeout(() => resolve(undefined), 150);
+						}),
 					]);
+					if (settledRespTimer !== undefined) {
+						clearTimeout(settledRespTimer);
+					}
 					const wasCanceled = Boolean(activeEntry.preemptedBySteer || activeEntry.cancelledByControl || settledResp?.isCanceled);
 					if (settledResp?.state === ResponseModelState.Failed && !wasCanceled) {
 						const errText = settledResp.result?.errorDetails?.message || 'Open chat Ticket turn failed.';
@@ -1685,11 +1694,14 @@ export class AdeOutboxBridgeContribution extends Disposable implements IWorkbenc
 			return;
 		}
 		const agents = await Promise.all(snapshot.agents.map(async ag => {
+			const maybeWorktree = (ag as unknown as { readonly worktree_path?: unknown }).worktree_path;
+			const rawWorktreePath = typeof maybeWorktree === 'string' ? maybeWorktree.trim() : undefined;
 			const workspaceCwdUri = await resolveEmployeeWorkspaceCwdUri({
 				host: ag.host,
 				folderUri: snapshot.meta.folder_uri,
 				projectHosts: snapshot.hosts,
 				cloudHosts: this.cloudHosts,
+				...(rawWorktreePath ? { workspaceCwd: rawWorktreePath } : {}),
 			}).catch(() => undefined);
 			return {
 				agentId: ag.agent_id,

@@ -7,6 +7,7 @@ import { Codicon } from '../../../../base/common/codicons.js';
 import { Emitter, Event } from '../../../../base/common/event.js';
 import { KeyCode, KeyMod } from '../../../../base/common/keyCodes.js';
 import { Disposable, MutableDisposable } from '../../../../base/common/lifecycle.js';
+import { isMacintosh } from '../../../../base/common/platform.js';
 import { basename, extname, relativePath } from '../../../../base/common/resources.js';
 import { URI } from '../../../../base/common/uri.js';
 import { ICodeEditor, isCodeEditor, isDiffEditor } from '../../../../editor/browser/editorBrowser.js';
@@ -316,11 +317,13 @@ export class AdeDiffReviewBasketContribution extends Disposable implements IWork
 			return;
 		}
 		const text = `$(comment-discussion) ${localize('adeReviewBasketBadge', "Review Basket ({0} · {1}f)", summary.noteCount, summary.fileCount)}`;
+		const shortcutLabel = isMacintosh ? '⌘⇧⌥Enter' : 'Ctrl+Shift+Alt+Enter';
 		const tooltip = localize(
 			'adeReviewBasketTooltip',
-			"{0} review notes across {1} files — click to manage or send (⌘⇧⌥Enter)",
+			"{0} review notes across {1} files — click to manage or send ({2})",
 			summary.noteCount,
 			summary.fileCount,
+			shortcutLabel,
 		);
 		const entry = {
 			name: localize('adeReviewBasketStatusName', "Diff Review Basket"),
@@ -378,7 +381,7 @@ export function registerAdeDiffReviewBasketActions(): void {
 			});
 		}
 
-		async run(accessor: ServicesAccessor, lineNumberArg?: number): Promise<void> {
+		async run(accessor: ServicesAccessor, lineNumberArg?: number | { readonly lineNumber?: number }): Promise<void> {
 			const editorService = accessor.get(IEditorService);
 			const quickInputService = accessor.get(IQuickInputService);
 			const basketService = accessor.get(IAdeDiffReviewBasketService);
@@ -394,16 +397,30 @@ export function registerAdeDiffReviewBasketActions(): void {
 			}
 
 			const selection = editor.getSelection();
-			const startLine = typeof lineNumberArg === 'number' && lineNumberArg > 0
+			const explicitLine = typeof lineNumberArg === 'number'
 				? lineNumberArg
+				: (lineNumberArg && typeof lineNumberArg.lineNumber === 'number' ? lineNumberArg.lineNumber : undefined);
+			const startLine = typeof explicitLine === 'number' && explicitLine > 0
+				? explicitLine
 				: (selection?.startLineNumber ?? 1);
-			const endLine = typeof lineNumberArg === 'number' && lineNumberArg > 0
-				? lineNumberArg
+			const endLine = typeof explicitLine === 'number' && explicitLine > 0
+				? explicitLine
 				: (selection?.endLineNumber ?? startLine);
 
 			const projectUri = adeProjects?.selectedProject?.uri;
-			const rel = (projectUri ? relativePath(projectUri, model.uri) : undefined) ?? basename(model.uri);
-			const loc = formatLineRangeRef(rel, startLine, endLine);
+			const resource = model.uri;
+			const languageId = model.getLanguageId();
+			const rel = (projectUri ? relativePath(projectUri, resource) : undefined) ?? basename(resource);
+			// Snapshot snippet & clamped range BEFORE awaiting QuickInput so model disposal/refresh cannot crash
+			const clampedEnd = Math.min(model.getLineCount(), Math.max(startLine, endLine));
+			const clampedStart = Math.min(clampedEnd, Math.max(1, startLine));
+			const maxSnippetEnd = Math.min(clampedEnd, clampedStart + 30);
+			const snippetLines: string[] = [];
+			for (let ln = clampedStart; ln <= maxSnippetEnd; ln++) {
+				snippetLines.push(model.getLineContent(ln));
+			}
+			const codeSnippet = snippetLines.join('\n');
+			const loc = formatLineRangeRef(rel, clampedStart, clampedEnd);
 
 			const note = await quickInputService.input({
 				title: localize('adeAddReviewNoteTitle', "Add Review Note — {0}", loc),
@@ -414,22 +431,14 @@ export function registerAdeDiffReviewBasketActions(): void {
 				return;
 			}
 
-			const clampedEnd = Math.min(model.getLineCount(), Math.max(startLine, endLine));
-			const clampedStart = Math.min(clampedEnd, Math.max(1, startLine));
-			const maxSnippetEnd = Math.min(clampedEnd, clampedStart + 30);
-			const snippetLines: string[] = [];
-			for (let ln = clampedStart; ln <= maxSnippetEnd; ln++) {
-				snippetLines.push(model.getLineContent(ln));
-			}
-
 			basketService.addNote({
-				resource: model.uri,
+				resource,
 				relativePath: rel,
 				startLine: clampedStart,
 				endLine: clampedEnd,
 				note: note.trim(),
-				codeSnippet: snippetLines.join('\n'),
-				languageId: model.getLanguageId(),
+				codeSnippet,
+				languageId,
 			});
 
 			const summary = basketService.getSummary();

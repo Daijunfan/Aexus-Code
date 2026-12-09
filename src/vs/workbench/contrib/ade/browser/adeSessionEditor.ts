@@ -211,6 +211,7 @@ export class AdeSessionEditor extends EditorPane {
 	private container!: HTMLElement;
 	private readonly inputDisposables = this._register(new DisposableStore());
 	private readonly headerDisposables = this._register(new DisposableStore());
+	private readonly warmupDisposables = this._register(new DisposableStore());
 	private readonly sessions: IAdeSessionsService | undefined;
 	private readonly adeEditors: IAdeEditorService | undefined;
 	private readonly commandService: ICommandService | undefined;
@@ -254,6 +255,7 @@ export class AdeSessionEditor extends EditorPane {
 	private renderSessionInput(input: AdeSessionEditorInput): void {
 		this.inputDisposables.clear();
 		this.headerDisposables.clear();
+		this.warmupDisposables.clear();
 		clearNode(this.container);
 		this.container.classList.remove('has-header');
 
@@ -413,7 +415,7 @@ export class AdeSessionEditor extends EditorPane {
 			'multi-diff',
 			Codicon.diffMultiple,
 			adeBi(localize('adeSessionQuickMultiDiff', "Multi-Diff Review"), '多文件 Diff 审查'),
-			() => { void this.commandService?.executeCommand('aexus.ade.openMultiDiff', agent.projectUri).catch(() => this.commandService?.executeCommand('workbench.view.scm')); },
+			() => { void this.commandService?.executeCommand('aexus.ade.openProjectMultiDiff', agent.projectUri).catch(() => this.commandService?.executeCommand('workbench.view.scm')); },
 		);
 		addQuickBtn(
 			'design-studio',
@@ -430,6 +432,7 @@ export class AdeSessionEditor extends EditorPane {
 	}
 
 	private renderWarmup(host: HTMLElement, input: AdeSessionEditorInput): void {
+		this.warmupDisposables.clear();
 		clearNode(host);
 		const state = input.warmup;
 		host.hidden = !state;
@@ -475,15 +478,16 @@ export class AdeSessionEditor extends EditorPane {
 		}
 		if (input.canRetry) {
 			const actions = append(panel, $('div.ade-session-warmup-actions'));
-			const retry = this.inputDisposables.add(new Button(actions, defaultButtonStyles));
+			const retry = this.warmupDisposables.add(new Button(actions, defaultButtonStyles));
 			retry.label = adeBi(localize('adeWarmupRetry', "Retry"), '重试');
-			this.inputDisposables.add(retry.onDidClick(() => input.retry()));
+			this.warmupDisposables.add(retry.onDidClick(() => input.retry()));
 		}
 	}
 
 	override clearInput(): void {
 		this.activeSessionInput = undefined;
 		this.headerDisposables.clear();
+		this.warmupDisposables.clear();
 		this.inputDisposables.clear();
 		super.clearInput();
 	}

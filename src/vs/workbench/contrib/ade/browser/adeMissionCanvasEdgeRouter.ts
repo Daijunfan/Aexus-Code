@@ -586,10 +586,15 @@ export class AdeTicketFlowController extends Disposable {
 	}
 
 	private syncParticleDirectionStyle(rootEl: SVGGElement, isReverse: boolean): void {
+		const isLightTheme = Boolean(this.layerEl.closest('.monaco-workbench.vs, .monaco-workbench.hc-light'));
+		const sig = `${isReverse ? 'r' : 'f'}:${isLightTheme ? 'l' : 'd'}`;
+		if (rootEl.dataset.adeDirSig === sig) {
+			return;
+		}
+		rootEl.dataset.adeDirSig = sig;
 		rootEl.classList.toggle('is-return', isReverse);
 		rootEl.classList.toggle('is-reverse', isReverse);
 		rootEl.classList.toggle('is-dispatch', !isReverse);
-		const isLightTheme = Boolean(this.layerEl.closest('.monaco-workbench.vs, .monaco-workbench.hc-light'));
 		const color = isLightTheme
 			? (isReverse ? '#059669' : '#0284c7')
 			: (isReverse ? '#34d399' : '#38bdf8');

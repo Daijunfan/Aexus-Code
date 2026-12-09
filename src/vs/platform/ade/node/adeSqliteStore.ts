@@ -285,7 +285,7 @@ CREATE TABLE IF NOT EXISTS ticket_delivery_outbox (
 	target_agent_id      TEXT NOT NULL REFERENCES agents(agent_id) ON DELETE CASCADE,
 	delivery_mode        TEXT NOT NULL CHECK (delivery_mode IN ('queue', 'steer')),
 	payload_text         TEXT NOT NULL,
-	state                TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'in_flight', 'dead_letter')),
+	state                TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'in_flight', 'dead_letter', 'blocked_cli')),
 	claimed_by_window_id INTEGER,
 	leased_until         INTEGER,
 	attempts             INTEGER NOT NULL DEFAULT 0,
@@ -569,7 +569,9 @@ export class AdeSingleSqliteDatabase implements IAdeSqlRunner {
 						}
 					});
 				});
-				this._mutationRevision++;
+				if (res.changes > 0) {
+					this._mutationRevision++;
+				}
 				return res;
 			} catch (err) {
 				await this.evictPreparedStatement(sql);
@@ -585,7 +587,9 @@ export class AdeSingleSqliteDatabase implements IAdeSqlRunner {
 				}
 			});
 		});
-		this._mutationRevision++;
+		if (res.changes > 0) {
+			this._mutationRevision++;
+		}
 		return res;
 	}
 
@@ -758,8 +762,16 @@ export class AdeSqliteStore extends Disposable {
 	}
 
 	getProjectDir(projectId: string): string {
-		const safeId = projectId.replace(/[^A-Za-z0-9_.-]/g, '_');
-		return path.join(this.projectsRootDir, safeId);
+		const trimmed = projectId.trim();
+		const safeId = trimmed.replace(/[^A-Za-z0-9_.-]/g, '_');
+		if (!safeId || safeId === '.' || safeId === '..' || safeId.includes('..')) {
+			throw new Error(`Invalid ADE project id: ${projectId}`);
+		}
+		const resolved = path.resolve(this.projectsRootDir, safeId);
+		if (path.dirname(resolved) !== path.resolve(this.projectsRootDir)) {
+			throw new Error(`Invalid ADE project directory path: ${projectId}`);
+		}
+		return resolved;
 	}
 
 	getProjectDbPath(projectId: string): string {

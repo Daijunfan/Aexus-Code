@@ -14,7 +14,6 @@ import * as vscode from 'vscode';
 import { foldAntigravityModelVariant, parseAgyModelsWithEfforts, sortThinkingLevels } from './capabilities';
 import {
 	buildRemotePersistentPrefix,
-	captureRemoteEngine,
 	CloudHostTarget,
 	execRemoteShell,
 	joinRemotePath,
@@ -132,6 +131,7 @@ interface AcpClientSlot {
 	spawnedAgentToken?: string;
 	readonly openSessions: Set<string>;
 	readonly loadingSessions: Set<string>;
+	readonly handledRequestIds: Set<string | number>;
 }
 
 export abstract class AcpRuntime implements EngineRuntime {
@@ -362,7 +362,7 @@ export abstract class AcpRuntime implements EngineRuntime {
 		const desiredToken = effectiveIdentity?.agentToken || undefined;
 
 		let slot = this.clientPool.get(scopeKey);
-		if (slot?.client && !slot.client.isClosed && slot.ready && slot.spawnedAgentToken === desiredToken) {
+		if (slot?.ready && (!desiredToken || slot.spawnedAgentToken === desiredToken) && (!slot.client || !slot.client.isClosed)) {
 			const existingSlot = slot;
 			return slot.ready.then(client => ({ slot: existingSlot, client }));
 		}
@@ -371,14 +371,37 @@ export abstract class AcpRuntime implements EngineRuntime {
 			spawnedAgentToken: desiredToken,
 			openSessions: new Set<string>(),
 			loadingSessions: new Set<string>(),
+			handledRequestIds: new Set<string | number>(),
 		};
 		this.clientPool.set(scopeKey, slot);
 		const currentSlot = slot;
 		currentSlot.ready = (async () => {
 			const baseEnv = await this.buildSpawnEnv();
-			const childEnv = this.remoteTarget
-				? { ...(baseEnv ?? {}), ...(await prepareRemoteAgentChildEnv(this.remoteTarget, effectiveIdentity ?? { sessionId: `${this.id}-pure`, pureWorker: true })) }
-				: await prepareAgentChildEnv(effectiveIdentity ?? { sessionId: `${this.id}-pure`, pureWorker: true }, baseEnv);
+			let childEnv: NodeJS.ProcessEnv;
+			if (this.remoteTarget) {
+				const nonSecretBase: NodeJS.ProcessEnv = {};
+				const baseSecrets: Record<string, string | undefined> = {};
+				for (const [k, v] of Object.entries(baseEnv ?? {})) {
+					if (/(?:API_KEY|APIKEY|TOKEN|SECRET|PASSWORD)$/i.test(k)) {
+						baseSecrets[k] = v;
+					} else if (v !== undefined) {
+						nonSecretBase[k] = v;
+					}
+				}
+				const remoteCredEnv = await prepareRemoteAgentChildEnv(
+					this.remoteTarget,
+					effectiveIdentity ?? { sessionId: `${this.id}-pure`, pureWorker: true },
+					process.env,
+					baseSecrets,
+				);
+				childEnv = { ...nonSecretBase, ...remoteCredEnv };
+			} else {
+				childEnv = await prepareAgentChildEnv(effectiveIdentity ?? { sessionId: `${this.id}-pure`, pureWorker: true }, baseEnv);
+			}
+			if (this.clientPool.get(scopeKey) !== currentSlot) {
+				throw new Error('ACP client slot was reset before startup.');
+			}
+			currentSlot.spawnedAgentToken = childEnv.ADE_AGENT_TOKEN || childEnv.AEXUS_RESOLVED_AGENT_TOKEN || desiredToken;
 			const persistentKey = scopeKey !== SHARED_PURE_SCOPE_KEY
 				? `${buildRemotePersistentPrefix(this.id, effectiveOwnerId || scopeKey)}-${randomUUID().slice(0, 8)}`
 				: undefined;
@@ -388,8 +411,8 @@ export abstract class AcpRuntime implements EngineRuntime {
 				effectiveCwd,
 				childEnv,
 				this.remoteTarget,
-				this.remoteTarget && this.remoteTarget.os !== 'windows'
-					? (persistentKey ? { persistentSessionId: persistentKey } : { killOnStdinClose: true })
+				this.remoteTarget && this.remoteTarget.os !== 'windows' && persistentKey
+					? { persistentSessionId: persistentKey }
 					: undefined,
 			);
 			if (this.clientPool.get(scopeKey) !== currentSlot) {
@@ -425,6 +448,7 @@ export abstract class AcpRuntime implements EngineRuntime {
 				currentSlot.ready = undefined;
 				currentSlot.client?.dispose();
 				currentSlot.client = undefined;
+				this.clientPool.delete(scopeKey);
 			}
 		});
 		return currentSlot.ready.then(client => ({ slot: currentSlot, client }));
@@ -563,8 +587,11 @@ export abstract class AcpRuntime implements EngineRuntime {
 		if (!session.unmaterialized || token?.isCancellationRequested) {
 			return;
 		}
+		const persistentOwnerId = options?.adeProjectId && options?.adeAgentId
+			? `ade-${options.adeProjectId}-${options.adeAgentId}`
+			: session.id;
 		const { slot, client } = await raceWithCancellation(
-			this.ensureClientSlot(scopeKey, identity, scopeKey === SHARED_PURE_SCOPE_KEY ? undefined : session.cwd),
+			this.ensureClientSlot(scopeKey, identity, scopeKey === SHARED_PURE_SCOPE_KEY ? undefined : session.cwd, persistentOwnerId),
 			token,
 		);
 		if (token?.isCancellationRequested) {
@@ -702,7 +729,7 @@ export abstract class AcpRuntime implements EngineRuntime {
 		const params = packet.params ?? {};
 		if (packet.method === 'session/request_permission') {
 			const options = Array.isArray(params.options) ? (params.options as AcpPermissionOption[]) : [];
-			if (isSafeAcpAdePermissionRequest(hasAdeIdentity, params)) {
+			if (isSafeAcpAdePermissionRequest(hasAdeIdentity, params, this.remoteTarget?.os)) {
 				const allowOpt = options.find(opt => opt.kind === 'allow_once')
 					?? options.find(opt => opt.kind === 'allow_always')
 					?? options.find(opt => typeof opt.kind === 'string' && !opt.kind.startsWith('reject'))
@@ -850,11 +877,15 @@ export abstract class AcpRuntime implements EngineRuntime {
 		}
 		// Guarantee full remote process-group + descendant termination even after an Electron window reload.
 		if (this.remoteTarget && this.remoteTarget.os !== 'windows') {
-			await terminateRemotePersistentSessionsByPrefix(
-				this.remoteTarget,
-				buildRemotePersistentPrefix(this.id, session.id),
+			const extra = session as NativeSession & { readonly resourceId?: string; readonly adeProjectId?: string; readonly adeAgentId?: string };
+			const ownerIds = new Set<string>([session.id]);
+			if (extra.resourceId) { ownerIds.add(extra.resourceId); }
+			if (extra.adeProjectId && extra.adeAgentId) { ownerIds.add(`ade-${extra.adeProjectId}-${extra.adeAgentId}`); }
+			await Promise.all([...ownerIds].map(oid => terminateRemotePersistentSessionsByPrefix(
+				this.remoteTarget!,
+				buildRemotePersistentPrefix(this.id, oid),
 				{ killTree: true },
-			);
+			)));
 		}
 	}
 
@@ -1029,8 +1060,11 @@ export abstract class AcpRuntime implements EngineRuntime {
 		if (token.isCancellationRequested) {
 			return;
 		}
+		const persistentOwnerId = options?.adeProjectId && options?.adeAgentId
+			? `ade-${options.adeProjectId}-${options.adeAgentId}`
+			: session.id;
 		const { slot, client } = await raceWithCancellation(
-			this.ensureClientSlot(scopeKey, identityFromSendOptions(session.id, options), session.cwd, session.id),
+			this.ensureClientSlot(scopeKey, identityFromSendOptions(session.id, options), session.cwd, persistentOwnerId),
 			token,
 		);
 		if (token.isCancellationRequested) {
@@ -1111,10 +1145,20 @@ export abstract class AcpRuntime implements EngineRuntime {
 		if (token.isCancellationRequested) {
 			return;
 		}
-		const autonomous = Boolean(options?.automatedEngineering) || isAutonomousModeEnabled();
+		const requestedPerm = options?.permissionMode?.trim();
+		const requestedMode = options?.mode?.trim();
+		const explicitAskOrPlan = requestedPerm === 'ask' || requestedPerm === 'manual' || requestedMode === 'ask' || requestedMode === 'plan';
+		const explicitBypass = requestedPerm === 'bypassPermissions'
+			|| requestedPerm === 'auto'
+			|| requestedPerm === 'never'
+			|| requestedPerm === 'danger-full-access'
+			|| requestedMode === 'yolo'
+			|| (this.id === 'antigravity' && requestedMode === 'auto');
+		const autoApprove = Boolean(options?.automatedEngineering)
+			|| (!explicitAskOrPlan && (explicitBypass || isAutonomousModeEnabled()));
 		const effectiveMode = options?.mode && options.mode !== 'default'
 			? options.mode
-			: (this.id === 'cline' ? (autonomous ? 'yolo' : 'ask') : this.id === 'antigravity' ? (autonomous ? 'auto' : 'ask') : undefined);
+			: (this.id === 'cline' ? (autoApprove ? 'yolo' : 'ask') : this.id === 'antigravity' ? (autoApprove ? 'auto' : 'ask') : undefined);
 		if (effectiveMode) {
 			if (this.id === 'cline') {
 				const clineSessionMode = effectiveMode === 'plan' ? 'plan' : 'act';
@@ -1123,7 +1167,7 @@ export abstract class AcpRuntime implements EngineRuntime {
 					await client.request('session/set_config_option', { sessionId: session.id, configId: 'mode', value: clineSessionMode }, cfgReqOpts).catch(() => { });
 				}
 				if (this.cachedConfigOptionIds.has('auto_approve')) {
-					await client.request('session/set_config_option', { sessionId: session.id, configId: 'auto_approve', value: effectiveMode === 'yolo' || Boolean(options?.automatedEngineering) }, cfgReqOpts).catch(() => { });
+					await client.request('session/set_config_option', { sessionId: session.id, configId: 'auto_approve', value: autoApprove && effectiveMode !== 'plan' }, cfgReqOpts).catch(() => { });
 				}
 			} else {
 				await client.request('session/set_mode', { sessionId: session.id, modeId: effectiveMode }, cfgReqOpts).catch(() => { });
@@ -1177,17 +1221,6 @@ export abstract class AcpRuntime implements EngineRuntime {
 		if (token.isCancellationRequested) {
 			return;
 		}
-		const requestedPerm = options?.permissionMode?.trim();
-		const requestedMode = options?.mode?.trim();
-		const explicitAskOrPlan = requestedPerm === 'ask' || requestedPerm === 'manual' || requestedMode === 'ask' || requestedMode === 'plan';
-		const explicitBypass = requestedPerm === 'bypassPermissions'
-			|| requestedPerm === 'auto'
-			|| requestedPerm === 'never'
-			|| requestedPerm === 'danger-full-access'
-			|| requestedMode === 'yolo'
-			|| (this.id === 'antigravity' && requestedMode === 'auto');
-		const autoApprove = Boolean(options?.automatedEngineering)
-			|| (!explicitAskOrPlan && (explicitBypass || isAutonomousModeEnabled()));
 		if (this.id === 'dsh') {
 			const effectiveDshPerm = requestedPerm && requestedPerm !== 'default'
 				? requestedPerm
@@ -1213,12 +1246,24 @@ export abstract class AcpRuntime implements EngineRuntime {
 			if (packet.id !== undefined && packet.method) {
 				const targetSessionId = typeof params.sessionId === 'string' ? params.sessionId : undefined;
 				if (!targetSessionId || targetSessionId === session.id) {
+					if (slot.handledRequestIds.has(packet.id)) {
+						return;
+					}
+					if (slot.handledRequestIds.size >= 512) {
+						const oldest = slot.handledRequestIds.values().next().value;
+						if (oldest !== undefined) {
+							slot.handledRequestIds.delete(oldest);
+						}
+					}
+					slot.handledRequestIds.add(packet.id);
 					try { options?.onStreamActivity?.(); } catch { /* ignore */ }
 					const hasAdeIdentity = hasAdeEmployeeIdentity(options);
-					if (autoApprove || (packet.method === 'session/request_permission' && isSafeAcpAdePermissionRequest(hasAdeIdentity, params))) {
+					const canAutoApproveUntagged = Boolean(targetSessionId) || scopeKey !== SHARED_PURE_SCOPE_KEY || slot.openSessions.size <= 1;
+					const effectiveAutoApprove = autoApprove && canAutoApproveUntagged;
+					if (effectiveAutoApprove || (packet.method === 'session/request_permission' && isSafeAcpAdePermissionRequest(hasAdeIdentity, params, this.remoteTarget?.os))) {
 						if (packet.method === 'session/request_permission') {
 							const permOpts = Array.isArray(params.options) ? (params.options as AcpPermissionOption[]) : [];
-							const allowOpt = (autoApprove
+							const allowOpt = (effectiveAutoApprove
 								? permOpts.find(opt => opt.kind === 'allow_always') ?? permOpts.find(opt => opt.kind === 'allow_once')
 								: permOpts.find(opt => opt.kind === 'allow_once') ?? permOpts.find(opt => opt.kind === 'allow_always'))
 								?? permOpts.find(opt => typeof opt.kind === 'string' && !opt.kind.startsWith('reject'))
@@ -1426,47 +1471,6 @@ function findZstdFrameEnd(buffer: Buffer, start: number): number | undefined {
 	}
 	if (checksumFlag) { p += 4; }
 	return p <= buffer.length ? p : undefined;
-}
-
-export function decodeDshLogBuffer(buffer: Buffer, maxFrames = Number.POSITIVE_INFINITY): string {
-	if (buffer.length < 4) {
-		return buffer.toString('utf8');
-	}
-	const firstMagic = buffer.readUInt32LE(0);
-	if (firstMagic !== ZSTD_MAGIC && (firstMagic < ZSTD_SKIPPABLE_MIN || firstMagic > ZSTD_SKIPPABLE_MAX)) {
-		return buffer.toString('utf8');
-	}
-	const chunks: Buffer[] = [];
-	let offset = 0;
-	let frames = 0;
-	while (offset + 4 <= buffer.length && frames < maxFrames) {
-		const magic = buffer.readUInt32LE(offset);
-		if (magic >= ZSTD_SKIPPABLE_MIN && magic <= ZSTD_SKIPPABLE_MAX) {
-			if (offset + 8 > buffer.length) { break; }
-			const skip = buffer.readUInt32LE(offset + 4);
-			offset += 8 + skip;
-			continue;
-		}
-		if (magic !== ZSTD_MAGIC) { break; }
-		const frameEnd = findZstdFrameEnd(buffer, offset);
-		if (frameEnd === undefined) {
-			if (chunks.length === 0) {
-				try { return zlib.zstdDecompressSync(buffer).toString('utf8'); } catch { return ''; }
-			}
-			break;
-		}
-		try {
-			chunks.push(zlib.zstdDecompressSync(buffer.subarray(offset, frameEnd)));
-			frames++;
-		} catch {
-			if (chunks.length === 0) {
-				try { return zlib.zstdDecompressSync(buffer).toString('utf8'); } catch { return ''; }
-			}
-			break;
-		}
-		offset = frameEnd;
-	}
-	return Buffer.concat(chunks).toString('utf8');
 }
 
 export async function decodeDshLogBufferAsync(buffer: Buffer, maxFrames = Number.POSITIVE_INFINITY): Promise<string> {
@@ -1966,15 +1970,18 @@ export class DshRuntime extends AcpRuntime {
 			this.knownSessions.delete(session.id);
 			return;
 		}
+		const isSafeSessionId = /^[A-Za-z0-9_-][A-Za-z0-9._-]*$/.test(session.id) && !session.id.includes('..');
+		if (!isSafeSessionId) {
+			this.knownSessions.delete(session.id);
+			return;
+		}
 		if (this.remoteTarget) {
 			await this.closeSession(session.id);
 			this.knownSessions.delete(session.id);
-			const safeId = session.id.replace(/[^A-Za-z0-9._-]/g, '');
-			if (safeId) {
-				const posixScript = `h="\${DSH_HOME:-$HOME/.dsh}"; for d in "$h"/sessions/*/${posixQuote(safeId)}; do [ -d "$d" ] && rm -rf -- "$d"; done; rm -f -- "$h/storages/session_projcache/sessions/${safeId}.json"`;
-				const winScript = `$h = if ($env:DSH_HOME) { $env:DSH_HOME } else { Join-Path $env:USERPROFILE '.dsh' }; $s = Join-Path $h 'sessions'; if (Test-Path -LiteralPath $s) { Get-ChildItem -LiteralPath $s -Directory -ErrorAction SilentlyContinue | ForEach-Object { Remove-Item -LiteralPath (Join-Path $_.FullName ${psSingleQuote(safeId)}) -Recurse -Force -ErrorAction SilentlyContinue } }; Remove-Item -LiteralPath (Join-Path $h ${psSingleQuote(`storages\\session_projcache\\sessions\\${safeId}.json`)}) -Force -ErrorAction SilentlyContinue`;
-				await execRemoteShell(this.remoteTarget, posixScript, winScript, { timeoutMs: 12_000, token }).catch(() => undefined);
-			}
+			const safeId = session.id;
+			const posixScript = `h="\${DSH_HOME:-$HOME/.dsh}"; for d in "$h"/sessions/*/${posixQuote(safeId)}; do [ -d "$d" ] && rm -rf -- "$d"; done; rm -f -- "$h/storages/session_projcache/sessions/${safeId}.json"`;
+			const winScript = `$h = if ($env:DSH_HOME) { $env:DSH_HOME } else { Join-Path $env:USERPROFILE '.dsh' }; $s = Join-Path $h 'sessions'; if (Test-Path -LiteralPath $s) { Get-ChildItem -LiteralPath $s -Directory -ErrorAction SilentlyContinue | ForEach-Object { Remove-Item -LiteralPath (Join-Path $_.FullName ${psSingleQuote(safeId)}) -Recurse -Force -ErrorAction SilentlyContinue } }; Remove-Item -LiteralPath (Join-Path $h ${psSingleQuote(`storages\\session_projcache\\sessions\\${safeId}.json`)}) -Force -ErrorAction SilentlyContinue`;
+			await execRemoteShell(this.remoteTarget, posixScript, winScript, { timeoutMs: 12_000, token }).catch(() => undefined);
 			return;
 		}
 		for (const child of await this.children(session, token)) {
@@ -1983,10 +1990,14 @@ export class DshRuntime extends AcpRuntime {
 		await this.closeSession(session.id);
 		this.knownSessions.delete(session.id);
 		const home = this.dshHome();
+		const sessionsRoot = path.resolve(path.join(home, 'sessions'));
 		if (session.file) {
-			await fs.rm(path.dirname(session.file), { recursive: true, force: true });
+			const candidateDir = path.resolve(path.dirname(session.file));
+			const rel = path.relative(sessionsRoot, candidateDir);
+			if (rel && !rel.startsWith('..') && !path.isAbsolute(rel) && path.basename(candidateDir) === session.id) {
+				await fs.rm(candidateDir, { recursive: true, force: true });
+			}
 		}
-		const sessionsRoot = path.join(home, 'sessions');
 		try {
 			for (const ws of await fs.readdir(sessionsRoot, { withFileTypes: true })) {
 				if (ws.isDirectory()) {
@@ -2052,15 +2063,25 @@ export class AntigravityRuntime extends AcpRuntime {
 			let succeeded = false;
 			try {
 				const cliEnv = stripAdeControlEnv(process.env);
-				cliEnv.PATH = mergeCliPath(cliEnv.PATH);
+				const pathKey = Object.keys(cliEnv).find(k => k.toLowerCase() === 'path') ?? 'PATH';
+				const mergedPath = mergeCliPath(cliEnv[pathKey]);
+				for (const k of Object.keys(cliEnv)) {
+					if (k.toLowerCase() === 'path' && k !== pathKey) {
+						delete cliEnv[k];
+					}
+				}
+				cliEnv[pathKey] = mergedPath;
 				applyHttpConfigurationToEnv(cliEnv);
-				const stdout = this.remoteTarget
-					? await captureRemoteEngine(this.remoteTarget, this.executable, ['models'], undefined, undefined, undefined, 10_000)
-					: (await execFile(this.executable, ['models'], {
-						timeout: 10000,
-						windowsHide: true,
-						env: cliEnv,
-					})).stdout;
+				const cts = new vscode.CancellationTokenSource();
+				const timeout = setTimeout(() => cts.cancel(), 10_000);
+				timeout.unref?.();
+				let stdout: string;
+				try {
+					stdout = await capture(this.executable, ['models'], cts.token, undefined, cliEnv, this.remoteTarget);
+				} finally {
+					clearTimeout(timeout);
+					cts.dispose();
+				}
 				const parsedCatalog = parseAgyModelsWithEfforts(stdout);
 				const parsed = parsedCatalog.models;
 				if (parsed.length > 0) {
@@ -2115,13 +2136,63 @@ export class AntigravityRuntime extends AcpRuntime {
 	private agyHomes(): string[] {
 		return [
 			path.join(os.homedir(), '.gemini', 'antigravity'),
-			path.join(os.homedir(), '.gemini', 'antigravity-cli'),
 		];
 	}
 
-	private parseTimestamp(value: string | null | undefined, fallback: number): number {
-		if (!value) { return fallback; }
-		const parsed = Date.parse(value);
+	private normalizeLocalPathForCompare(rawPath: string): string {
+		const resolved = path.resolve(rawPath).replace(/[\\/]+$/, '');
+		return (process.platform === 'darwin' || process.platform === 'win32') ? resolved.toLowerCase() : resolved;
+	}
+
+	private resolveWorkspaceCwd(rawWorkspaceUris: string, normalizedProjectCwd?: string): string {
+		const home = os.homedir();
+		const homeNorm = this.normalizeLocalPathForCompare(home);
+		const parsedPaths: string[] = [];
+		try {
+			const uris = JSON.parse(rawWorkspaceUris) as unknown;
+			if (Array.isArray(uris)) {
+				for (const item of uris) {
+					if (typeof item !== 'string' || !item.trim()) {
+						continue;
+					}
+					const fsPath = (/^(?:[a-zA-Z]:[\\/]|\\\\)/.test(item) ? vscode.Uri.file(item) : vscode.Uri.parse(item)).fsPath;
+					if (fsPath) {
+						parsedPaths.push(fsPath);
+					}
+				}
+			}
+		} catch { /* Keep fallback below. */ }
+		if (parsedPaths.length === 0) {
+			return home;
+		}
+		if (normalizedProjectCwd) {
+			const matched = parsedPaths.find(p => this.normalizeLocalPathForCompare(p) === normalizedProjectCwd);
+			if (matched) {
+				return matched;
+			}
+		}
+		const specific = parsedPaths.find(p => {
+			const norm = this.normalizeLocalPathForCompare(p);
+			return norm !== homeNorm && norm !== '/tmp' && norm !== '/private/tmp';
+		});
+		return specific ?? parsedPaths[0];
+	}
+
+	private parseTimestamp(value: string | number | null | undefined, fallback: number): number {
+		if (value === null || value === undefined) { return fallback; }
+		if (typeof value === 'number') {
+			if (!Number.isFinite(value) || value <= 0) { return fallback; }
+			const ms = value < 1e12 ? value * 1000 : value;
+			return ms > 946684800000 ? ms : fallback;
+		}
+		const trimmed = value.trim();
+		if (!trimmed) { return fallback; }
+		if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+			const num = Number(trimmed);
+			const ms = num < 1e12 ? num * 1000 : num;
+			return Number.isFinite(ms) && ms > 946684800000 ? ms : fallback;
+		}
+		const parsed = Date.parse(trimmed);
 		return Number.isFinite(parsed) && parsed > 946684800000 ? parsed : fallback;
 	}
 
@@ -2129,10 +2200,13 @@ export class AntigravityRuntime extends AcpRuntime {
 		return (await findExecutable('sqlite3')) ?? 'sqlite3';
 	}
 
-	private async listFromSqlite(): Promise<NativeSession[]> {
+	private async listFromSqlite(projectCwd?: string): Promise<NativeSession[] | undefined> {
 		const seen = new Set<string>();
 		const result: NativeSession[] = [];
-		const query = 'SELECT conversation_id, title, preview, last_modified_time, workspace_uris, parent_conversation_id, last_user_input_time FROM conversation_summaries WHERE parent_conversation_id = \'\' AND killed = 0 ORDER BY last_modified_time DESC;';
+		let sawExistingDb = false;
+		let readAnyDb = false;
+		const normalizedProjectCwd = projectCwd?.trim() ? this.normalizeLocalPathForCompare(projectCwd) : undefined;
+		const query = 'SELECT conversation_id, title, preview, last_modified_time, workspace_uris, parent_conversation_id, last_user_input_time FROM conversation_summaries WHERE COALESCE(parent_conversation_id, \'\') = \'\' AND COALESCE(killed, 0) = 0 AND COALESCE(step_count, 1) > 0 AND COALESCE(source, \'\') != \'CORTEX_TRAJECTORY_SOURCE_CLI\' AND (COALESCE(project_id, \'\') != \'default-cli-project\' OR COALESCE(title, \'\') != \'\') ORDER BY last_modified_time DESC;';
 		const sqliteBin = await this.resolveSqliteExecutable();
 		const sqliteEnv = stripAdeControlEnv(process.env);
 		for (const home of this.agyHomes()) {
@@ -2142,23 +2216,17 @@ export class AntigravityRuntime extends AcpRuntime {
 			} catch {
 				continue;
 			}
+			sawExistingDb = true;
 			try {
-				const { stdout } = await execFile(sqliteBin, ['-json', dbPath, query], { windowsHide: true, env: sqliteEnv });
+				const { stdout } = await execFile(sqliteBin, ['-cmd', '.timeout 3000', '-json', dbPath, query], { windowsHide: true, env: sqliteEnv, timeout: 10_000, maxBuffer: 16 * 1024 * 1024 });
+				readAnyDb = true;
 				if (!stdout.trim()) { continue; }
 				const rows = JSON.parse(stdout) as AgySummaryRow[];
 				for (const row of rows) {
 					if (seen.has(row.conversation_id)) { continue; }
 					seen.add(row.conversation_id);
-					let cwd = os.homedir();
-					try {
-						const uris = JSON.parse(row.workspace_uris) as string[];
-						if (uris.length > 0) {
-							const rawUri = uris[0];
-							cwd = (/^(?:[a-zA-Z]:[\\/]|\\\\)/.test(rawUri) ? vscode.Uri.file(rawUri) : vscode.Uri.parse(rawUri)).fsPath || cwd;
-						}
-					} catch { /* Keep home directory fallback. */ }
-					const now = Date.now();
-					const updated = this.parseTimestamp(row.last_modified_time, this.parseTimestamp(row.last_user_input_time, now));
+					const cwd = this.resolveWorkspaceCwd(row.workspace_uris, normalizedProjectCwd);
+					const updated = this.parseTimestamp(row.last_modified_time, this.parseTimestamp(row.last_user_input_time, 0));
 					const cleanedTitle = (row.title || row.preview || '').trim();
 					const label = cleanedTitle.split('\n')[0].slice(0, 100)
 						|| vscode.l10n.t('Antigravity Session {0}', row.conversation_id.slice(0, 8));
@@ -2167,6 +2235,9 @@ export class AntigravityRuntime extends AcpRuntime {
 					result.push(session);
 				}
 			} catch { /* Ignore unreadable index database in one data root. */ }
+		}
+		if (sawExistingDb && !readAnyDb) {
+			return undefined;
 		}
 		return result.sort((a, b) => b.updated - a.updated);
 	}
@@ -2189,10 +2260,12 @@ export class AntigravityRuntime extends AcpRuntime {
 		const pyAgy = [
 			`import json, os, sqlite3, sys, urllib.parse`,
 			`target_cwds = set(json.loads(sys.argv[1]))`,
-			`homes = [os.path.expanduser("~/.gemini/antigravity"), os.path.expanduser("~/.gemini/antigravity-cli")]`,
+			`homes = [os.path.expanduser("~/.gemini/antigravity")]`,
+			`home_dir = os.path.expanduser("~")`,
 			`def norm(p):`,
 			`    p = os.path.normpath((p or "").strip())`,
 			`    return p[:-1] if len(p) > 1 and p.endswith("/") else p`,
+			`home_norm = norm(home_dir)`,
 			`def uri_to_path(raw):`,
 			`    if not isinstance(raw, str) or not raw: return ""`,
 			`    if raw.startswith("file://"):`,
@@ -2205,20 +2278,32 @@ export class AntigravityRuntime extends AcpRuntime {
 			`    try:`,
 			`        con = sqlite3.connect("file:" + db + "?mode=ro", uri=True, timeout=3.0)`,
 			`        cur = con.cursor()`,
-			`        rows = cur.execute("SELECT conversation_id, title, preview, last_modified_time, workspace_uris, parent_conversation_id, last_user_input_time FROM conversation_summaries WHERE parent_conversation_id = '' AND killed = 0 ORDER BY last_modified_time DESC LIMIT 200").fetchall()`,
+			`        rows = cur.execute("SELECT conversation_id, title, preview, last_modified_time, workspace_uris, parent_conversation_id, last_user_input_time FROM conversation_summaries WHERE COALESCE(parent_conversation_id, '') = '' AND COALESCE(killed, 0) = 0 AND COALESCE(step_count, 1) > 0 AND COALESCE(source, '') != 'CORTEX_TRAJECTORY_SOURCE_CLI' AND (COALESCE(project_id, '') != 'default-cli-project' OR COALESCE(title, '') != '') ORDER BY last_modified_time DESC").fetchall()`,
 			`        con.close()`,
 			`    except Exception: continue`,
 			`    for cid, title, preview, lmt, wuris, _pcid, luit in rows:`,
 			`        if not cid or cid in seen: continue`,
-			`        cwd = ""`,
+			`        paths = []`,
 			`        try:`,
 			`            arr = json.loads(wuris or "[]")`,
-			`            if isinstance(arr, list) and arr: cwd = uri_to_path(arr[0])`,
+			`            if isinstance(arr, list):`,
+			`                paths = [p for p in (uri_to_path(u) for u in arr) if p]`,
 			`        except Exception: pass`,
-			`        if not cwd: cwd = os.path.expanduser("~")`,
-			`        if target_cwds and norm(cwd) not in target_cwds: continue`,
+			`        cwd = ""`,
+			`        if target_cwds:`,
+			`            for p in paths:`,
+			`                if norm(p) in target_cwds:`,
+			`                    cwd = p; break`,
+			`            if not cwd: continue`,
+			`        else:`,
+			`            for p in paths:`,
+			`                np = norm(p)`,
+			`                if np not in (home_norm, "/tmp", "/private/tmp"):`,
+			`                    cwd = p; break`,
+			`            if not cwd: cwd = paths[0] if paths else home_dir`,
 			`        seen.add(cid)`,
 			`        out.append({"id": str(cid), "cwd": cwd, "title": str(title or ""), "preview": str(preview or ""), "lmt": str(lmt or ""), "luit": str(luit or "")})`,
+			`        if len(out) >= 200: break`,
 			`print(json.dumps(out, ensure_ascii=False))`,
 		].join('\n');
 		const res = await execRemoteShell(
@@ -2234,9 +2319,8 @@ export class AntigravityRuntime extends AcpRuntime {
 			const rows = JSON.parse(res.stdout.toString('utf8').trim() || '[]') as Array<{
 				id?: string; cwd?: string; title?: string; preview?: string; lmt?: string; luit?: string;
 			}>;
-			const now = Date.now();
 			return rows.filter(r => r.id && r.cwd).map(row => {
-				const updated = this.parseTimestamp(row.lmt, this.parseTimestamp(row.luit, now));
+				const updated = this.parseTimestamp(row.lmt, this.parseTimestamp(row.luit, 0));
 				const cleanedTitle = (row.title || row.preview || '').trim();
 				const label = cleanedTitle.split('\n')[0].slice(0, 100)
 					|| vscode.l10n.t('Antigravity Session {0}', row.id!.slice(0, 8));
@@ -2251,7 +2335,13 @@ export class AntigravityRuntime extends AcpRuntime {
 
 	async list(token: vscode.CancellationToken, projectCwd?: string): Promise<NativeSession[]> {
 		if (token.isCancellationRequested) { return []; }
-		if (this.remoteTarget && this.clientPool.size === 0) {
+		if (!this.remoteTarget) {
+			const fastLocal = await this.listFromSqlite(projectCwd);
+			if (fastLocal !== undefined) {
+				return fastLocal;
+			}
+		}
+		if (this.remoteTarget) {
 			const fastRemote = await this.listRemoteFromSqlite(token, projectCwd);
 			if (fastRemote !== undefined) {
 				return fastRemote;
@@ -2290,7 +2380,7 @@ export class AntigravityRuntime extends AcpRuntime {
 		if (this.remoteTarget) {
 			return [];
 		}
-		return this.listFromSqlite();
+		return (await this.listFromSqlite()) ?? [];
 	}
 
 	async history(session: NativeSession, token: vscode.CancellationToken): Promise<HistoryEntry[]> {
@@ -2300,7 +2390,7 @@ export class AntigravityRuntime extends AcpRuntime {
 			return this.loadReplayedHistory(session, token).catch(() => []);
 		}
 		let raw: string | undefined;
-		for (const home of this.agyHomes()) {
+		for (const home of [...this.agyHomes(), path.join(os.homedir(), '.gemini', 'antigravity-cli')]) {
 			const logsDir = path.join(home, 'brain', session.id, '.system_generated', 'logs');
 			for (const filename of ['transcript_full.jsonl', 'transcript.jsonl']) {
 				try {
@@ -2378,7 +2468,7 @@ export class AntigravityRuntime extends AcpRuntime {
 			if (/^[0-9a-f-]+$/i.test(session.id)) {
 				const safeId = session.id;
 				const posixCleanup = [
-					`for root in "$HOME/.gemini/antigravity" "$HOME/.antigravity"; do`,
+					`for root in "$HOME/.gemini/antigravity" "$HOME/.gemini/antigravity-cli" "$HOME/.antigravity"; do`,
 					`  [ -d "$root" ] || continue`,
 					`  rm -rf -- "$root/conversations/${safeId}.db" "$root/conversations/${safeId}.db-wal" "$root/conversations/${safeId}.db-shm" "$root/conversations/${safeId}.pb" "$root/brain/${safeId}" 2>/dev/null || true`,
 					`  if [ -f "$root/conversation_summaries.db" ]; then`,
@@ -2388,7 +2478,7 @@ export class AntigravityRuntime extends AcpRuntime {
 					`done`,
 				].join('\n');
 				const winCleanup = [
-					`$roots = @(Join-Path $env:USERPROFILE '.gemini\\antigravity'), @(Join-Path $env:USERPROFILE '.antigravity')`,
+					`$roots = @((Join-Path $env:USERPROFILE '.gemini\\antigravity'), (Join-Path $env:USERPROFILE '.gemini\\antigravity-cli'), (Join-Path $env:USERPROFILE '.antigravity'))`,
 					`foreach ($r in $roots) {`,
 					`  if (Test-Path -LiteralPath $r) {`,
 					`    Remove-Item -LiteralPath (Join-Path $r 'conversations\\${safeId}.db'), (Join-Path $r 'conversations\\${safeId}.db-wal'), (Join-Path $r 'conversations\\${safeId}.db-shm'), (Join-Path $r 'conversations\\${safeId}.pb'), (Join-Path $r 'brain\\${safeId}') -Recurse -Force -ErrorAction SilentlyContinue`,
@@ -2399,6 +2489,8 @@ export class AntigravityRuntime extends AcpRuntime {
 			}
 			return;
 		}
+		const isSafeId = /^[A-Za-z0-9_-][A-Za-z0-9._-]*$/.test(session.id) && !session.id.includes('..');
+		if (!isSafeId) { return; }
 		const sqliteBin = await this.resolveSqliteExecutable();
 		const sqliteEnv = stripAdeControlEnv(process.env);
 		for (const root of this.agyHomes()) {
@@ -2411,7 +2503,7 @@ export class AntigravityRuntime extends AcpRuntime {
 			]);
 			const dbPath = path.join(root, 'conversation_summaries.db');
 			if (/^[0-9a-f-]+$/i.test(session.id)) {
-				await execFile(sqliteBin, ['-bail', dbPath, `DELETE FROM conversation_summaries WHERE conversation_id = '${session.id}';`], { windowsHide: true, env: sqliteEnv }).catch(() => { });
+				await execFile(sqliteBin, ['-cmd', '.timeout 3000', '-bail', dbPath, `DELETE FROM conversation_summaries WHERE conversation_id = '${session.id}';`], { windowsHide: true, env: sqliteEnv, timeout: 10_000, maxBuffer: 4 * 1024 * 1024 }).catch(() => { });
 			}
 			await Promise.all([
 				this.cleanJsonCacheFile(path.join(root, 'cache', 'conversation_metadata.json'), session.id),
@@ -2656,16 +2748,18 @@ export class ClineRuntime extends AcpRuntime {
 				}
 			}
 		}
+		const isSafeSessionId = /^[A-Za-z0-9_-][A-Za-z0-9._-]*$/.test(session.id) && !session.id.includes('..');
+		if (!isSafeSessionId) {
+			return;
+		}
 		if (this.remoteTarget) {
-			const safeId = session.id.replace(/[^A-Za-z0-9._-]/g, '');
-			if (safeId) {
-				await execRemoteShell(
-					this.remoteTarget,
-					`rm -rf -- "\${CLINE_DIR:-$HOME/.cline}/data/sessions/${safeId}"`,
-					`$h = if ($env:CLINE_DIR) { $env:CLINE_DIR } else { Join-Path $env:USERPROFILE '.cline' }; Remove-Item -LiteralPath (Join-Path $h ${psSingleQuote(`data\\sessions\\${safeId}`)}) -Recurse -Force -ErrorAction SilentlyContinue`,
-					{ timeoutMs: 12_000, token },
-				).catch(() => undefined);
-			}
+			const safeId = session.id;
+			await execRemoteShell(
+				this.remoteTarget,
+				`rm -rf -- "\${CLINE_DIR:-$HOME/.cline}/data/sessions/${safeId}"`,
+				`$h = if ($env:CLINE_DIR) { $env:CLINE_DIR } else { Join-Path $env:USERPROFILE '.cline' }; Remove-Item -LiteralPath (Join-Path $h ${psSingleQuote(`data\\sessions\\${safeId}`)}) -Recurse -Force -ErrorAction SilentlyContinue`,
+				{ timeoutMs: 12_000, token },
+			).catch(() => undefined);
 			return;
 		}
 		await fs.rm(path.join(this.clineDataDir(), 'sessions', session.id), { recursive: true, force: true });

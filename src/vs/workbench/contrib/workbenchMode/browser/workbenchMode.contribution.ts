@@ -12,6 +12,7 @@ import { Codicon } from '../../../../base/common/codicons.js';
 import { Emitter, Event } from '../../../../base/common/event.js';
 import { Disposable, DisposableStore, MutableDisposable } from '../../../../base/common/lifecycle.js';
 import { FileAccess } from '../../../../base/common/network.js';
+import { isMacintosh, isWindows } from '../../../../base/common/platform.js';
 import { ThemeIcon } from '../../../../base/common/themables.js';
 import { URI } from '../../../../base/common/uri.js';
 import { localize, localize2 } from '../../../../nls.js';
@@ -42,6 +43,7 @@ import { IViewsService } from '../../../services/views/common/viewsService.js';
 import { IEditorService } from '../../../services/editor/common/editorService.js';
 import { IWorkbenchModeService, WorkbenchMode, WorkbenchModeContext, WorkbenchModeViewContainers } from '../../../services/workbenchMode/common/workbenchMode.js';
 import { ADE_INSPECTOR_CONTAINER_ID, IAdeEditorService, IAdeProjectsService } from '../../ade/common/ade.js';
+import { asAdeProjectsSelectionRouting } from '../../ade/browser/adeProjectsService.js';
 import { ChatViewId } from '../../chat/browser/chat.js';
 import { ExtensionState, IExtensionsWorkbenchService } from '../../extensions/common/extensions.js';
 import { IProjectNavigationService } from '../../files/browser/projectNavigationService.js';
@@ -158,6 +160,21 @@ interface IResolvedPluginProject {
 	readonly isRemote: boolean;
 }
 
+function projectUrisEqual(a: URI | undefined, b: URI | undefined): boolean {
+	if (!a || !b) {
+		return false;
+	}
+	if (a.scheme !== b.scheme) {
+		return false;
+	}
+	const normAuth = (v: string) => v.toLowerCase();
+	const normPath = (p: string) => {
+		const stripped = (p || '/').replace(/\/+$/, '') || '/';
+		return (a.scheme === 'file' && (isMacintosh || isWindows)) ? stripped.toLowerCase() : stripped;
+	};
+	return normAuth(a.authority) === normAuth(b.authority) && normPath(a.path) === normPath(b.path);
+}
+
 function resolvePluginProjectState(
 	projects: IProjectNavigationService,
 	adeProjects: IAdeProjectsService,
@@ -168,7 +185,7 @@ function resolvePluginProjectState(
 ): IResolvedPluginProject {
 	const owner = getActivePluginOwner(descriptors, panes);
 	const binding = owner && projects.codingAgentProjects.get(ExtensionIdentifier.toKey(owner));
-	const boundProject = binding ? projects.orderedProjects.find(project => project.uri.toString() === binding.toString()) : undefined;
+	const boundProject = binding ? projects.orderedProjects.find(project => projectUrisEqual(project.uri, binding)) : undefined;
 	const ideProject = binding ? boundProject : projects.selectedProject;
 	let adeProject: { readonly name: string; readonly uri: URI } | undefined;
 	if (modes.mode !== 'ide') {
@@ -394,6 +411,8 @@ class CoreAuxiliaryBarSwitcherViewItem extends BaseActionViewItem {
 			panes.onDidPaneCompositeOpen ?? Event.None,
 			panes.onDidPaneCompositeClose ?? Event.None,
 			descriptors.onDidChangeViewContainers ?? Event.None,
+			descriptors.onDidChangeContainerLocation ?? Event.None,
+			descriptors.onDidChangeLocation ?? Event.None,
 			modes.onDidChangeMode ?? Event.None,
 		)(() => this.renderButtons()));
 	}
@@ -425,7 +444,7 @@ class CoreAuxiliaryBarSwitcherViewItem extends BaseActionViewItem {
 			const icon = ThemeIcon.isThemeIcon(rawIcon)
 				? rawIcon
 				: c.id === ADE_INSPECTOR_CONTAINER_ID
-					? Codicon.diff
+					? Codicon.commentDiscussion
 					: c.id === 'workbench.view.search'
 						? Codicon.search
 						: c.id === 'workbench.view.scm'
@@ -434,7 +453,7 @@ class CoreAuxiliaryBarSwitcherViewItem extends BaseActionViewItem {
 								? Codicon.debugAlt
 								: Codicon.symbolClass;
 			const label = c.id === ADE_INSPECTOR_CONTAINER_ID
-				? localize('coreAuxInspector', "Inspector")
+				? localize('coreAuxAgentSessions', "Agent Sessions")
 				: c.id === 'workbench.view.search'
 					? localize('coreAuxSearch', "Search")
 					: c.id === 'workbench.view.scm'
@@ -734,12 +753,19 @@ export class WorkbenchModeLayoutContribution extends Disposable implements IWork
 				this.showProjectView();
 				return;
 			}
-			const prevMode = this._currentMode;
-			if (prevMode === nextMode) {
-				this.showProjectView();
-				return;
-			}
-			void this._modeSwitchSequencer.queue(() => this.handleModeTransition(prevMode, nextMode));
+			const transition = this._modeSwitchSequencer.queue(async () => {
+				if (this._store.isDisposed) {
+					return;
+				}
+				const prevMode = this._currentMode;
+				if (prevMode === nextMode) {
+					this.showProjectView();
+					return;
+				}
+				await this.handleModeTransition(prevMode, nextMode);
+			});
+			modeService.registerTransitionBarrier?.(transition);
+			void transition;
 		}));
 		this._register(Event.any(
 			projects.onDidChangeSelectedProject ?? Event.None,
@@ -780,8 +806,8 @@ export class WorkbenchModeLayoutContribution extends Disposable implements IWork
 				if (!selected) {
 					return;
 				}
-				const matchingIde = this.projects.orderedProjects.find(p => p.uri.toString() === selected.uri.toString());
-				if (matchingIde && this.projects.selectedProject?.uri.toString() !== matchingIde.uri.toString()) {
+				const matchingIde = this.projects.orderedProjects.find(p => projectUrisEqual(p.uri, selected.uri));
+				if (matchingIde && !projectUrisEqual(this.projects.selectedProject?.uri, matchingIde.uri)) {
 					this._syncingProjectSelection = true;
 					try {
 						this.projects.selectProject(matchingIde.uri);
@@ -800,7 +826,14 @@ export class WorkbenchModeLayoutContribution extends Disposable implements IWork
 				projects.bindCodingAgentProject(ExtensionIdentifier.toKey(owner));
 			}
 		}));
-		extensionService.whenInstalledExtensionsRegistered().then(() => this.routePluginViews());
+		extensionService.whenInstalledExtensionsRegistered().then(() => {
+			if (!this._store.isDisposed) {
+				this.routePluginViews();
+				if (this.modeService.mode === 'ade') {
+					this.showProjectView();
+				}
+			}
+		});
 		if (layoutService.onDidChangePartVisibility) {
 			this._register(layoutService.onDidChangePartVisibility(e => {
 				if (e.partId === Parts.AUXILIARYBAR_PART && e.visible && this.modeService.mode === 'ide') {
@@ -831,7 +864,15 @@ export class WorkbenchModeLayoutContribution extends Disposable implements IWork
 			cleanupStaleWorkingSets(this.editorGroupsService, prevSlot, saved.id);
 
 			const targetWs: IEditorWorkingSet | undefined = this.editorGroupsService.getWorkingSets().find(ws => ws.name === nextSlot);
-			const applied = await this.editorGroupsService.applyWorkingSet(targetWs ?? 'empty');
+			let applied = false;
+			try {
+				applied = await this.editorGroupsService.applyWorkingSet(targetWs ?? 'empty');
+			} catch {
+				applied = false;
+			}
+			if (this._store.isDisposed) {
+				return;
+			}
 			if (!applied) {
 				this._isRollingBackMode = true;
 				try {
@@ -844,11 +885,24 @@ export class WorkbenchModeLayoutContribution extends Disposable implements IWork
 		}
 
 		this._currentMode = nextMode;
+		if (this.modeService.mode !== nextMode) {
+			return;
+		}
 		this.showProjectView();
 
 		if (nextMode === 'ade' && this.editorGroupsService && this.adeProjects && this.adeEditors) {
-			const hasOpenEditors = this.editorGroupsService.mainPart.groups.some(g => g.count > 0);
-			if (!hasOpenEditors) {
+			await this.adeProjects.whenReady().catch(() => undefined);
+			if (this._store.isDisposed || this.modeService.mode !== 'ade') {
+				return;
+			}
+			const hasAdeEditors = this.editorGroupsService.mainPart.groups.some(g =>
+				g.editors.some(e => {
+					const tid = e.typeId || '';
+					const scheme = e.resource?.scheme || '';
+					return tid.includes('ade') || tid.includes('chat') || scheme.startsWith('aexus-') || scheme === 'ade-project';
+				}),
+			);
+			if (!hasAdeEditors) {
 				const pageId = this.adeProjects.selectedProjectPageId ?? this.adeProjects.projectPages[0]?.projectId;
 				if (pageId) {
 					await this.adeEditors.openProjectPage(pageId, { preferExistingGroup: true });
@@ -1029,6 +1083,7 @@ registerAction2(class SelectPluginProjectAction extends Action2 {
 			if (projects.focusedProject) {
 				projects.enterProject(pick.uri);
 			}
+			asAdeProjectsSelectionRouting(adeProjects)?.setSelectionSource('sidebar');
 			adeProjects.selectProject(pick.uri);
 			return;
 		}

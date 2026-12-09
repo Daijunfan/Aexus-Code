@@ -287,7 +287,10 @@ export async function removeProjectsSynchronized(accessor: ServicesAccessor, raw
 		}
 		for (const member of projectAgents) {
 			if (member.session) {
-				const hostAlias = member.projectUri.scheme === AEXUS_SSH_SCHEME ? member.projectUri.authority : undefined;
+				const rawHost = member.host?.trim();
+				const hostAlias = rawHost
+					? (rawHost.toLowerCase() === 'local' ? undefined : rawHost)
+					: (member.projectUri.scheme === AEXUS_SSH_SCHEME ? member.projectUri.authority : undefined);
 				await sessions?.stop?.(member.session, hostAlias ? { hostAlias } : undefined).catch(() => undefined);
 			}
 		}
@@ -299,7 +302,7 @@ export async function removeProjectsSynchronized(accessor: ServicesAccessor, raw
 			navigation.goHome();
 		}
 		if (projects.removeWorkspaceFolderAsync) {
-			projects.removeProject(targetUri);
+			await projects.removeWorkspaceFolderAsync(targetUri);
 		} else {
 			projects.removeProject(targetUri);
 		}
@@ -496,21 +499,15 @@ export async function deleteProjectsWithModePrompt(
 			}
 		}
 
-		if (shouldDeleteSessions) {
-			for (const member of projectAgents) {
-				if (member.session) {
-					const hostAlias = member.projectUri.scheme === AEXUS_SSH_SCHEME ? member.projectUri.authority : undefined;
-					await sessions.stop?.(member.session, hostAlias ? { hostAlias } : undefined).catch(() => undefined);
-					await sessions.delete(member.session).catch(() => { });
-				}
-			}
-			await sessions.deleteProjectSessions?.(targetUri).catch(() => 0);
-		} else {
-			for (const member of projectAgents) {
-				if (member.session) {
-					const hostAlias = member.projectUri.scheme === AEXUS_SSH_SCHEME ? member.projectUri.authority : undefined;
-					await sessions.stop?.(member.session, hostAlias ? { hostAlias } : undefined).catch(() => undefined);
-				}
+		// Always stop active runs and close open editors first; defer irreversible session deletion until
+		// after disk deletion succeeds so canceling or failing disk deletion never wipes sessions!
+		for (const member of projectAgents) {
+			if (member.session) {
+				const rawHost = member.host?.trim();
+				const hostAlias = rawHost
+					? (rawHost.toLowerCase() === 'local' ? undefined : rawHost)
+					: (member.projectUri.scheme === AEXUS_SSH_SCHEME ? member.projectUri.authority : undefined);
+				await sessions.stop?.(member.session, hostAlias ? { hostAlias } : undefined).catch(() => undefined);
 			}
 		}
 
@@ -534,10 +531,23 @@ export async function deleteProjectsWithModePrompt(
 			}
 		}
 
+		if (shouldDeleteSessions) {
+			for (const member of projectAgents) {
+				if (member.session) {
+					await sessions.delete(member.session).catch(() => { });
+				}
+			}
+			await sessions.deleteProjectSessions?.(targetUri).catch(() => 0);
+		}
+
 		if (navigation.focusedProject && uriIdentity.extUri.isEqual(navigation.focusedProject.uri, targetUri)) {
 			navigation.goHome();
 		}
-		projects.removeProject(targetUri);
+		if (projects.removeWorkspaceFolderAsync) {
+			await projects.removeWorkspaceFolderAsync(targetUri);
+		} else {
+			projects.removeProject(targetUri);
+		}
 		removedUris.push(targetUri);
 	}
 

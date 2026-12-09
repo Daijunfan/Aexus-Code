@@ -66,6 +66,160 @@ function posixQuoteRemotePath(value: string): string {
 	return posixQuote(value);
 }
 
+function psSingleQuote(value: string): string {
+	return `'${value.replace(/['\u2018\u2019\u201a\u201b]/g, '$&$&')}'`;
+}
+
+function encodePsScript(script: string): string {
+	const utf8Header = `$utf8=[System.Text.UTF8Encoding]::new($false); $OutputEncoding=$utf8; [Console]::OutputEncoding=$utf8; `;
+	return Buffer.from(`${utf8Header}${script}`, 'utf16le').toString('base64');
+}
+
+function buildRemoteSourceGuardSnippet(
+	varName: string,
+	hostOs: 'linux' | 'macos' | 'windows',
+	noSymlink: boolean,
+): string {
+	if (hostOs === 'windows') {
+		// Fail closed on any NTFS ReparsePoint (symlink/junction/mount point) on the leaf file OR any ancestor directory,
+		// eliminating Windows PowerShell 5.1 relative-target / multi-hop / root-junction escape vectors cleanly.
+		return [
+			`$__it=Get-Item -LiteralPath $${varName} -Force -ErrorAction SilentlyContinue`,
+			`if(-not $__it -or $__it.PSIsContainer){ [Console]::Error.WriteLine('__ADE_ERR__:ENOENT'); exit 2 }`,
+			`if($__it.Attributes -band [IO.FileAttributes]::ReparsePoint){ [Console]::Error.WriteLine('__ADE_ERR__:FORBIDDEN'); exit 4 }`,
+			`$__anc=[IO.Directory]::GetParent($__it.FullName); while($__anc){ if($__anc.Attributes -band [IO.FileAttributes]::ReparsePoint){ [Console]::Error.WriteLine('__ADE_ERR__:FORBIDDEN'); exit 4 }; $__anc=$__anc.Parent }`,
+			`$__sys=($env:SystemRoot -replace '\\\\','/').TrimEnd('/').ToLowerInvariant()`,
+			`$__n=([IO.Path]::GetFullPath($__it.FullName) -replace '\\\\','/').TrimEnd('/').ToLowerInvariant()`,
+			`$__segs=$__n -split '/'`,
+			`if(($__segs | Where-Object { $_ -in @('.ssh','.gnupg','.aws','.aexus-code','.ade_store') }).Count -gt 0 -or $__n -eq 'c:/windows' -or $__n.StartsWith('c:/windows/') -or ($__sys -and ($__n -eq $__sys -or $__n.StartsWith("$__sys/")))){ [Console]::Error.WriteLine('__ADE_ERR__:FORBIDDEN'); exit 4 }`,
+		].join('; ');
+	}
+	return [
+		`if [ ! -f "$${varName}" ]; then echo "__ADE_ERR__:ENOENT" >&2; exit 2; fi`,
+		noSymlink ? `if [ -L "$${varName}" ]; then echo "__ADE_ERR__:FORBIDDEN" >&2; exit 4; fi` : '',
+		`_rp=$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$${varName}" 2>/dev/null || realpath "$${varName}" 2>/dev/null || (cd -- "$(dirname -- "$${varName}")" 2>/dev/null && printf '%s/%s' "$(pwd -P)" "$(basename -- "$${varName}")") || printf '%s' "$${varName}")`,
+		`for _chk in "$${varName}" "$_rp"; do _lc=$(printf '%s' "$_chk" | tr '[:upper:]' '[:lower:]'); case "$_lc" in */.ssh|*/.ssh/*|*/.gnupg|*/.gnupg/*|*/.aws|*/.aws/*|*/.aexus-code|*/.aexus-code/*|*/.ade_store|*/.ade_store/*|/etc|/etc/*|/private/etc|/private/etc/*|/var/root|/var/root/*|/private/var/root|/private/var/root/*|/system|/system/*|/bin|/bin/*|/sbin|/sbin/*|/usr/bin|/usr/bin/*|/usr/sbin|/usr/sbin/*) echo "__ADE_ERR__:FORBIDDEN" >&2; exit 4 ;; esac; done`,
+	].filter(Boolean).join('; ');
+}
+
+function buildRemoteReadFileScript(
+	remotePath: string,
+	hostOs: 'linux' | 'macos' | 'windows',
+	sourceGuard?: { readonly enforce: boolean; readonly noSymlink?: boolean },
+): string {
+	if (hostOs === 'windows') {
+		const guard = sourceGuard?.enforce
+			? buildRemoteSourceGuardSnippet('p', 'windows', Boolean(sourceGuard.noSymlink))
+			: `if(-not (Test-Path -LiteralPath $p -PathType Leaf)){ [Console]::Error.WriteLine('__ADE_ERR__:ENOENT'); exit 2 }`;
+		return `$p=${psSingleQuote(remotePath)}; ${guard}; $fs=[System.IO.File]::OpenRead($p); $out=[Console]::OpenStandardOutput(); try { $fs.CopyTo($out); $out.Flush() } finally { $fs.Dispose() }`;
+	}
+	const guard = sourceGuard?.enforce
+		? buildRemoteSourceGuardSnippet('p', hostOs, Boolean(sourceGuard.noSymlink))
+		: `if [ ! -f "$p" ]; then echo "__ADE_ERR__:ENOENT" >&2; exit 2; fi`;
+	return `p=${posixQuoteRemotePath(remotePath)}; ${guard}; cat -- "$p"`;
+}
+
+function buildRemoteWriteVerifyScript(
+	dstRemotePath: string,
+	uuid: string,
+	expectedBytes: number,
+	expectedSha256: string,
+	hostOs: 'linux' | 'macos' | 'windows',
+): string {
+	if (hostOs === 'windows') {
+		const qd = psSingleQuote(dstRemotePath);
+		const qtmp = psSingleQuote(`${dstRemotePath}.tmp.${uuid}`);
+		const qes = psSingleQuote(expectedSha256.toLowerCase());
+		return [
+			`$ErrorActionPreference='Stop'`,
+			`$d=${qd}; $tmp=${qtmp}; $eb=[int64]${expectedBytes}; $es=${qes}`,
+			`$dir=[System.IO.Path]::GetDirectoryName($d); if($dir -and -not (Test-Path -LiteralPath $dir)){ [void](New-Item -ItemType Directory -Path $dir -Force) }`,
+			`try { $in=[Console]::OpenStandardInput(); $fs=[System.IO.File]::Open($tmp,[System.IO.FileMode]::Create,[System.IO.FileAccess]::Write); try { $in.CopyTo($fs); $fs.Flush() } finally { $fs.Dispose() }; $sz=(Get-Item -LiteralPath $tmp).Length; $sha=(Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash.ToLowerInvariant(); if($sz -eq $eb -and $sha -eq $es){ Move-Item -LiteralPath $tmp -Destination $d -Force; Write-Output 'OK' } else { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue; exit 9 } } catch { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue; throw }`,
+		].join('; ');
+	}
+	const qd = posixQuoteRemotePath(dstRemotePath);
+	const qu = posixQuote(uuid);
+	const qeb = posixQuote(String(expectedBytes));
+	const qes = posixQuote(expectedSha256.toLowerCase());
+	return [
+		`set -e`,
+		`d=${qd}; u=${qu}; eb=${qeb}; es=${qes}; tmp="$d.tmp.$u"`,
+		`trap 'rm -f -- "$tmp"' EXIT INT TERM HUP`,
+		`mkdir -p -m 700 -- "$(dirname -- "$d")"`,
+		`cat > "$tmp"`,
+		`sz=$(wc -c < "$tmp" | tr -d ' \\t\\r\\n')`,
+		`sha=$( (sha256sum "$tmp" 2>/dev/null || shasum -a 256 "$tmp") | awk '{print $1}' )`,
+		`if [ "$sz" = "$eb" ] && [ "$sha" = "$es" ]; then chmod 600 "$tmp" 2>/dev/null || true; mv -f -- "$tmp" "$d"; printf 'OK\\n'; else rm -f -- "$tmp"; exit 9; fi`,
+	].join('; ');
+}
+
+function resolveDefaultSshExecutable(): string {
+	if (process.platform === 'win32') {
+		const sysRoot = process.env.SystemRoot || 'C:\\Windows';
+		const winSsh = path.join(sysRoot, 'System32', 'OpenSSH', 'ssh.exe');
+		try {
+			if (fs.existsSync(winSsh)) {
+				return winSsh;
+			}
+		} catch { /* fallback */ }
+	}
+	return 'ssh';
+}
+
+const MAX_REMOTE_TEXT_READ_BYTES = 32 * 1024 * 1024;
+
+function isAllowedCliTempBypassPath(filePath: string): boolean {
+	const trimmed = filePath.trim();
+	if (!trimmed || /[\x00-\x1f]/.test(trimmed)) {
+		return false;
+	}
+	const norm = trimmed.replace(/\\/g, '/');
+	const parts = norm.split('/').filter(Boolean);
+	if (parts.length < 2) {
+		return false;
+	}
+	const fileName = parts[parts.length - 1];
+	const parentDir = parts[parts.length - 2];
+	return /^ade-cli-[^/\\]+$/i.test(parentDir) && /^stdin-\d+-[0-9a-f]{8,32}\.tmp$/i.test(fileName);
+}
+
+function isInternalStagingTempPath(filePath: string): boolean {
+	const norm = filePath.trim().replace(/\\/g, '/');
+	if (!norm || /[\x00-\x1f]/.test(norm)) {
+		return false;
+	}
+	return norm.includes(`/${ADE_REMOTE_STORE_DIR_NAME}/`) && /\.tmp\.(?:\d+\.)?[0-9a-f]{12}$/i.test(norm);
+}
+
+function isForbiddenProtectedPathString(filePath: string, homedir: string): boolean {
+	const rawNorm = filePath.trim().replace(/\\/g, '/');
+	if (!rawNorm) {
+		return true;
+	}
+	const homeBase = path.posix.normalize(homedir.replace(/\\/g, '/')).replace(/\/+$/, '');
+	const expandedRaw = rawNorm === '~'
+		? (homeBase || '/__home__')
+		: (rawNorm.startsWith('~/') ? `${homeBase || '/__home__'}/${rawNorm.slice(2)}` : rawNorm);
+	const norm = path.posix.normalize(expandedRaw).replace(/\/+$/, '').toLowerCase();
+	if (!norm) {
+		return true;
+	}
+	const segments = norm.split('/').filter(Boolean);
+	if (segments.some(seg => seg === '.ssh' || seg === '.gnupg' || seg === '.aws' || seg === '.aexus-code' || seg === '.ade_store')) {
+		return true;
+	}
+	const homeNorm = homeBase.toLowerCase();
+	if (homeNorm && norm === homeNorm) {
+		return true;
+	}
+	const forbiddenPrefixes = ['/etc', '/private/etc', '/var/root', '/private/var/root', '/system', '/bin', '/sbin', '/usr/bin', '/usr/sbin', 'c:/windows', '/c:/windows'];
+	const sysRoot = process.env.SystemRoot?.trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+	if (sysRoot && !forbiddenPrefixes.includes(sysRoot)) {
+		forbiddenPrefixes.push(sysRoot, sysRoot.startsWith('/') ? sysRoot : `/${sysRoot}`);
+	}
+	return forbiddenPrefixes.some(p => norm === p || norm.startsWith(`${p}/`));
+}
+
 export function sanitizeSafeFilename(rawName: string): string {
 	const base = path.posix.basename(path.win32.basename(rawName || 'file.bin'))
 		.replace(/[\x00-\x1f/\\]+/g, '_')
@@ -160,7 +314,8 @@ export class AdeDynamicStorageEngine extends Disposable {
 	private readonly blobPinCounts = new Map<string, { readonly rawHost: string; readonly rawPath: string; count: number }>();
 	private readonly knownHostToCanonicalIp = new Map<string, string>();
 	private readonly knownRemoteHomeByCanonicalIp = new Map<string, string>();
-	private readonly inFlightHostProbes = new Map<string, Promise<string>>();
+	private readonly knownRemoteOsByCanonicalIp = new Map<string, 'linux' | 'macos' | 'windows'>();
+	private readonly inFlightHostProbes = new Map<string, Promise<{ readonly remoteHome: string; readonly os?: 'linux' | 'macos' | 'windows' }>>();
 	private readonly activeSshPipes = new Set<{ readonly kill: () => void }>();
 	private gcPromise: Promise<number> | undefined;
 	private gcRerunRequested = false;
@@ -173,14 +328,53 @@ export class AdeDynamicStorageEngine extends Disposable {
 		this.cloudHosts = options.cloudHostService;
 		this.customTransport = options.customTransport;
 		this.maxDataStreamsPerHost = Math.max(1, Math.min(8, options.maxDataStreamsPerHost ?? 2));
-		this.sshExec = options.sshExecutable ?? 'ssh';
+		this.sshExec = options.sshExecutable ?? resolveDefaultSshExecutable();
 		this.homedir = options.homedir ?? os.homedir();
 		this.logService = options.logService;
+	}
+
+	assertAllowedCallerSourcePath(filePath: string, isTempBypass: boolean): void {
+		const trimmed = filePath.trim();
+		if (!trimmed || /[\x00-\x1f]/.test(trimmed)) {
+			throw new AdeError('ERR_INVALID_ARGS', '非法的文件路径参数');
+		}
+		const slashNorm = trimmed.replace(/\\/g, '/');
+		const isAnchored = slashNorm.startsWith('/') || slashNorm === '~' || slashNorm.startsWith('~/') || /^[A-Za-z]:\//.test(slashNorm);
+		if (!isAnchored || slashNorm.split('/').includes('..')) {
+			throw new AdeError('ERR_INVALID_ARGS', `非法的源文件路径（禁止相对路径或 .. 穿越）: ${trimmed}`);
+		}
+		if (isForbiddenProtectedPathString(trimmed, this.homedir)) {
+			throw new AdeError('ERR_INVALID_ARGS', `禁止访问受保护的系统或敏感目录文件: ${trimmed}`);
+		}
+		if (isTempBypass && !isAllowedCliTempBypassPath(trimmed)) {
+			throw new AdeError('ERR_INVALID_ARGS', `非法的临时输入文件路径: ${trimmed}`);
+		}
+	}
+
+	private async assertAllowedLocalSourceReadPath(filePath: string, isTempBypass: boolean): Promise<void> {
+		this.assertAllowedCallerSourcePath(filePath, isTempBypass);
+		let lst: fs.Stats;
+		try {
+			lst = await fs.promises.lstat(filePath);
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+				throw new AdeError('ERR_INVALID_ARGS', `本地源文件不存在: ${filePath}`);
+			}
+			throw err;
+		}
+		if (isTempBypass && lst.isSymbolicLink()) {
+			throw new AdeError('ERR_INVALID_ARGS', `临时输入文件禁止为符号链接: ${filePath}`);
+		}
+		const real = await fs.promises.realpath(filePath).catch(() => path.resolve(filePath));
+		if (isForbiddenProtectedPathString(real, this.homedir)) {
+			throw new AdeError('ERR_INVALID_ARGS', `禁止读取指向受保护目录的源文件: ${filePath}`);
+		}
 	}
 
 	invalidateHostMappingCache(): void {
 		this.knownHostToCanonicalIp.clear();
 		this.knownRemoteHomeByCanonicalIp.clear();
+		this.knownRemoteOsByCanonicalIp.clear();
 	}
 
 	private normalizePoolKey(host: string): string {
@@ -205,7 +399,7 @@ export class AdeDynamicStorageEngine extends Disposable {
 		if (queryKey && queryKey !== 'local') {
 			this.knownHostToCanonicalIp.set(queryKey, canonicalIp);
 		}
-		const cleanHome = info.remoteHome.trim().replace(/\/+$/, '');
+		const cleanHome = info.remoteHome.trim().replace(/\\/g, '/').replace(/\/+$/, '');
 		if (cleanHome) {
 			this.knownRemoteHomeByCanonicalIp.set(canonicalIp, cleanHome);
 		}
@@ -349,6 +543,7 @@ export class AdeDynamicStorageEngine extends Disposable {
 		const canonicalHost = this.knownHostToCanonicalIp.get(rawHostKey) ?? rawHostKey;
 		const cleanHome = this.knownRemoteHomeByCanonicalIp.get(canonicalHost);
 		const trimmed = storagePath.trim().replace(/\\/g, '/');
+		const canonicalizeDrive = (p: string): string => /^[A-Za-z]:\//.test(p) ? p.toLowerCase() : p;
 		if (cleanHome) {
 			const expanded = trimmed === '~'
 				? cleanHome
@@ -357,7 +552,7 @@ export class AdeDynamicStorageEngine extends Disposable {
 			if (norm.length > 1 && norm.endsWith('/')) {
 				norm = norm.slice(0, -1);
 			}
-			return { canonicalHost, normalizedPath: norm };
+			return { canonicalHost, normalizedPath: canonicalizeDrive(norm) };
 		}
 
 		// Cold-cache fallback before resolveRemoteHostInfo has run: normalize both `~/.ade_store/...` and `/.../.ade_store/...` equivalently
@@ -380,7 +575,7 @@ export class AdeDynamicStorageEngine extends Disposable {
 		if (norm.length > 1 && norm.endsWith('/')) {
 			norm = norm.slice(0, -1);
 		}
-		return { canonicalHost, normalizedPath: norm };
+		return { canonicalHost, normalizedPath: canonicalizeDrive(norm) };
 	}
 
 	private isDescendantOrSameNormalizedPath(canonicalHost: string, candidatePath: string, dirPath: string): boolean {
@@ -519,8 +714,10 @@ export class AdeDynamicStorageEngine extends Disposable {
 		}
 		this.recordResolvedHostInfo(hostIpOrAlias, { ip: matched.hostName, alias: matched.alias, remoteHome: '' });
 		let remoteHome = matched.lastTestStatus?.remoteHome?.trim();
+		const canonicalKey = this.normalizePoolKey(matched.hostName);
+		let resolvedOs: 'linux' | 'macos' | 'windows' = this.knownRemoteOsByCanonicalIp.get(canonicalKey) ?? matched.os;
 		if (!remoteHome) {
-			const cachedHome = this.knownRemoteHomeByCanonicalIp.get(this.normalizePoolKey(matched.hostName));
+			const cachedHome = this.knownRemoteHomeByCanonicalIp.get(canonicalKey);
 			if (cachedHome) {
 				remoteHome = cachedHome;
 			} else {
@@ -530,17 +727,22 @@ export class AdeDynamicStorageEngine extends Disposable {
 						if (!check.ok || !check.remoteHome?.trim()) {
 							throw new AdeError('ERR_INVALID_ARGS', `无法连接远程云主机 ${matched.hostName}: ${check.error ?? 'SSH 不可达'}`);
 						}
-						return check.remoteHome.trim();
+						return { remoteHome: check.remoteHome.trim(), os: check.os };
 					}).finally(() => this.inFlightHostProbes.delete(matched.id));
 					this.inFlightHostProbes.set(matched.id, probe);
 				}
-				remoteHome = await probe;
+				const probed = await probe;
+				remoteHome = probed.remoteHome;
+				if (probed.os) {
+					resolvedOs = probed.os;
+					this.knownRemoteOsByCanonicalIp.set(canonicalKey, probed.os);
+				}
 			}
 		}
 		const resolved = {
 			ip: matched.hostName,
 			alias: matched.alias,
-			os: matched.os,
+			os: resolvedOs,
 			remoteHome,
 		};
 		this.recordResolvedHostInfo(hostIpOrAlias, resolved);
@@ -560,7 +762,7 @@ export class AdeDynamicStorageEngine extends Disposable {
 			};
 		}
 		const info = await this.resolveRemoteHostInfo(normHost);
-		const cleanHome = info.remoteHome.replace(/\/+$/, '');
+		const cleanHome = info.remoteHome.replace(/\\/g, '/').replace(/\/+$/, '');
 		return {
 			canonicalHost: info.ip,
 			fullPath: path.posix.join(cleanHome, ADE_REMOTE_STORE_DIR_NAME, relSubdir.replace(/\\/g, '/'), fileName),
@@ -695,6 +897,11 @@ export class AdeDynamicStorageEngine extends Disposable {
 			path.resolve(physicalHome, ADE_REMOTE_STORE_DIR_NAME),
 			path.resolve(logicalHome, '.ssh'),
 			path.resolve(physicalHome, '.ssh'),
+			path.resolve(logicalHome, '.gnupg'),
+			path.resolve(physicalHome, '.gnupg'),
+			path.resolve(logicalHome, '.aws'),
+			path.resolve(physicalHome, '.aws'),
+			...(process.platform === 'win32' ? [path.resolve(process.env.SystemRoot || 'C:\\Windows')] : []),
 			'/etc',
 			'/private/etc',
 			'/var/root',
@@ -751,6 +958,7 @@ export class AdeDynamicStorageEngine extends Disposable {
 	private async openSshPipe(
 		alias: string,
 		remoteShCommand: string,
+		hostOs: 'linux' | 'macos' | 'windows' = 'linux',
 	): Promise<{
 		readonly stdin: NodeJS.WritableStream;
 		readonly stdout: Readable;
@@ -781,16 +989,21 @@ export class AdeDynamicStorageEngine extends Disposable {
 			if (this.disposed || this.shuttingDown) {
 				throw new Error('AdeDynamicStorageEngine is shutting down');
 			}
+			const remoteCmd = hostOs === 'windows'
+				? `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePsScript(remoteShCommand)}`
+				: `sh -c ${posixQuote(remoteShCommand)}`;
 			const args = [
 				'-F', sshCfg,
 				'-T',
 				'-o', 'BatchMode=yes',
 				'-o', 'ConnectTimeout=10',
+				'-o', 'ServerAliveInterval=15',
+				'-o', 'ServerAliveCountMax=3',
 				'-o', 'ControlMaster=no',
 				'-o', 'ControlPath=none',
 				'--',
 				alias,
-				`sh -c ${posixQuote(remoteShCommand)}`,
+				remoteCmd,
 			];
 			const child = spawn(this.sshExec, args, {
 				windowsHide: true,
@@ -839,7 +1052,7 @@ export class AdeDynamicStorageEngine extends Disposable {
 				if (res.exitCode !== 0) {
 					const exitErr = new SshPipeExitError(alias, res.exitCode, cleanStderr);
 					destroyStreamQuietly(rawPipe.stdin, exitErr);
-					destroyStreamQuietly(rawPipe.stdout, exitErr);
+					destroyStreamQuietly(rawPipe.stdout, rawPipe.stdout.listenerCount('error') > 0 ? exitErr : undefined);
 					throw exitErr;
 				}
 				return { exitCode: 0 as const, stderr: cleanStderr };
@@ -848,7 +1061,7 @@ export class AdeDynamicStorageEngine extends Disposable {
 				this.activeSshPipes.delete(handleRef);
 				const wrapErr = err instanceof Error ? err : new Error(String(err));
 				destroyStreamQuietly(rawPipe.stdin, wrapErr);
-				destroyStreamQuietly(rawPipe.stdout, wrapErr);
+				destroyStreamQuietly(rawPipe.stdout, rawPipe.stdout.listenerCount('error') > 0 ? wrapErr : undefined);
 				throw wrapErr;
 			},
 		);
@@ -887,7 +1100,7 @@ export class AdeDynamicStorageEngine extends Disposable {
 			const hostInfo = await this.resolveRemoteHostInfo(canonicalHost);
 			const release = await this.acquireSingleHostDataSlot(canonicalHost);
 			try {
-				await this.streamBufferToRemoteVerified(hostInfo.ip, hostInfo.alias, fullPath, buf, sizeBytes, sha256);
+				await this.streamBufferToRemoteVerified(hostInfo.ip, hostInfo.alias, fullPath, buf, sizeBytes, sha256, hostInfo.os);
 			} finally {
 				release();
 			}
@@ -925,6 +1138,12 @@ export class AdeDynamicStorageEngine extends Disposable {
 			: `${input.filePrefix}_${uuid12}.detail.txt`;
 
 		const srcHostNorm = (input.sourceHost || 'local').trim();
+		const isTempBypass = Boolean(input.deleteSourceTempAfter);
+		if (srcHostNorm === 'local') {
+			await this.assertAllowedLocalSourceReadPath(input.sourcePath, isTempBypass);
+		} else {
+			this.assertAllowedCallerSourcePath(input.sourcePath, isTempBypass);
+		}
 		const { canonicalHost: dstHost, fullPath: dstPath } = await this.buildTargetBlobPath(
 			input.targetStorageHost,
 			input.relSubdir,
@@ -953,7 +1172,7 @@ export class AdeDynamicStorageEngine extends Disposable {
 				if (srcInfo.ip === dstInfo.ip) {
 					const release = await this.acquireSingleHostDataSlot(srcInfo.ip);
 					try {
-						const { sizeBytes, sha256 } = await this.copySameRemoteToRemoteVerified(dstInfo.ip, srcInfo.alias, input.sourcePath, dstPath);
+						const { sizeBytes, sha256 } = await this.copySameRemoteToRemoteVerified(dstInfo.ip, srcInfo.alias, input.sourcePath, dstPath, undefined, undefined, srcInfo.os, { enforce: true, noSymlink: isTempBypass });
 						return {
 							blob_id: blobId,
 							storage_host: dstInfo.ip,
@@ -975,7 +1194,7 @@ export class AdeDynamicStorageEngine extends Disposable {
 				: (await this.resolveRemoteHostInfo(srcHostNorm)).ip;
 			const release = await this.acquireOrderedDualHostSlots(canonicalSrcHost, dstHost);
 			try {
-				const { sizeBytes, sha256 } = await this.transferCrossHostVerified(canonicalSrcHost, input.sourcePath, dstHost, dstPath);
+				const { sizeBytes, sha256 } = await this.transferCrossHostVerified(canonicalSrcHost, input.sourcePath, dstHost, dstPath, undefined, undefined, { enforce: true, noSymlink: isTempBypass });
 				return {
 					blob_id: blobId,
 					storage_host: dstHost,
@@ -1016,20 +1235,71 @@ export class AdeDynamicStorageEngine extends Disposable {
 		const info = await this.resolveRemoteHostInfo(ptr.storage_host);
 		const release = await this.acquireSingleHostDataSlot(info.ip);
 		try {
-			const buf = await this.readRemoteFileVerified(info.alias, ptr.storage_path, ptr.size_bytes, ptr.sha256);
+			const buf = await this.readRemoteFileVerified(info.alias, ptr.storage_path, ptr.size_bytes, ptr.sha256, info.os);
 			return buf.toString('utf8');
 		} finally {
 			release();
 		}
 	}
 
+	async readTempBypassTextVerified(host: string, tempPath: string): Promise<string> {
+		const normHost = (host || 'local').trim() || 'local';
+		if (normHost === 'local') {
+			await this.assertAllowedLocalSourceReadPath(tempPath, true);
+			return this.readTextBlobVerified({
+				storage_host: 'local',
+				storage_path: tempPath,
+				size_bytes: 0,
+				sha256: '',
+			});
+		}
+		this.assertAllowedCallerSourcePath(tempPath, true);
+		const info = await this.resolveRemoteHostInfo(normHost);
+		const release = await this.acquireSingleHostDataSlot(info.ip);
+		try {
+			const script = info.os === 'windows'
+				? `$p=${psSingleQuote(tempPath)}; $it=Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue; if(-not $it -or $it.PSIsContainer -or $it.LinkType){ [Console]::Error.WriteLine('__ADE_ERR__:ENOENT'); exit 2 }; $fs=[System.IO.File]::OpenRead($p); $out=[Console]::OpenStandardOutput(); try { $fs.CopyTo($out); $out.Flush() } finally { $fs.Dispose() }`
+				: `p=${posixQuoteRemotePath(tempPath)}; if [ ! -f "$p" ] || [ -L "$p" ]; then echo "__ADE_ERR__:ENOENT" >&2; exit 2; fi; cat -- "$p"`;
+			const pipe = await this.openSshPipe(info.alias, script, info.os);
+			pipe.stdin.end();
+			const chunks: Buffer[] = [];
+			let actualBytes = 0;
+			let exceededCap = false;
+			pipe.stdout.on('data', (c: Buffer) => {
+				actualBytes += c.byteLength;
+				if (actualBytes > MAX_REMOTE_TEXT_READ_BYTES) {
+					exceededCap = true;
+					pipe.kill();
+					return;
+				}
+				chunks.push(c);
+			});
+			try {
+				await pipe.waitClose();
+			} catch (err) {
+				pipe.kill();
+				if (exceededCap) {
+					throw new AdeError('ERR_INVALID_ARGS', `临时输入文件超过大小上限 (${MAX_REMOTE_TEXT_READ_BYTES} bytes)`);
+				}
+				throw err;
+			}
+			return Buffer.concat(chunks).toString('utf8');
+		} finally {
+			release();
+		}
+	}
+
 	async readRemoteUtf8Prefix(host: string, remotePath: string, maxBytes = 2048): Promise<string> {
+		this.assertAllowedCallerSourcePath(remotePath, false);
 		const info = await this.resolveRemoteHostInfo(host);
 		const release = await this.acquireSingleHostDataSlot(info.ip);
 		try {
 			const cap = Math.max(512, Math.min(16_384, Math.trunc(maxBytes)));
-			const cmd = `p=${posixQuoteRemotePath(remotePath)}; [ -f "$p" ] && [ ! -L "$p" ] || exit 44; head -c ${cap} -- "$p"`;
-			const pipe = await this.openSshPipe(info.alias, cmd);
+			const guard = buildRemoteSourceGuardSnippet('p', info.os, true);
+			const cmd = info.os === 'windows'
+				? `$p=${psSingleQuote(remotePath)}; ${guard}; $fs=[System.IO.File]::OpenRead($p); try { $buf=New-Object byte[] ${cap}; $n=$fs.Read($buf,0,${cap}); $out=[Console]::OpenStandardOutput(); $out.Write($buf,0,$n); $out.Flush() } finally { $fs.Dispose() }`
+				: `p=${posixQuoteRemotePath(remotePath)}; ${guard}; head -c ${cap} -- "$p"`;
+			const pipe = await this.openSshPipe(info.alias, cmd, info.os);
 			pipe.stdin.end();
 			const chunks: Buffer[] = [];
 			for await (const chunk of pipe.stdout) {
@@ -1094,6 +1364,7 @@ export class AdeDynamicStorageEngine extends Disposable {
 			input.rawDestPath,
 			input.fallbackFilename,
 			Boolean(input.destIsDirHint),
+			dstInfo.os,
 		);
 
 		const canonicalSrcHost = srcHostNorm === 'local'
@@ -1103,7 +1374,7 @@ export class AdeDynamicStorageEngine extends Disposable {
 			const srcInfo = await this.resolveRemoteHostInfo(srcHostNorm);
 			const release = await this.acquireSingleHostDataSlot(dstInfo.ip);
 			try {
-				await this.copySameRemoteToRemoteVerified(dstInfo.ip, srcInfo.alias, input.ptr.storage_path, safeRemoteDest, input.ptr.size_bytes, input.ptr.sha256);
+				await this.copySameRemoteToRemoteVerified(dstInfo.ip, srcInfo.alias, input.ptr.storage_path, safeRemoteDest, input.ptr.size_bytes, input.ptr.sha256, srcInfo.os);
 				return safeRemoteDest;
 			} finally {
 				release();
@@ -1384,26 +1655,44 @@ export class AdeDynamicStorageEngine extends Disposable {
 		}
 
 		const info = await this.resolveRemoteHostInfo(storageHost);
-		const cleanHome = info.remoteHome.replace(/\/+$/, '');
+		const cleanHome = info.remoteHome.replace(/\\/g, '/').replace(/\/+$/, '');
 		const storeRoot = path.posix.join(cleanHome, ADE_REMOTE_STORE_DIR_NAME);
-		const expandedTarget = targetPath === `~/${ADE_REMOTE_STORE_DIR_NAME}`
+		const normalizedRaw = targetPath.replace(/\\/g, '/');
+		const expandedTarget = normalizedRaw === `~/${ADE_REMOTE_STORE_DIR_NAME}`
 			? storeRoot
-			: (targetPath.startsWith(`~/${ADE_REMOTE_STORE_DIR_NAME}/`)
-				? path.posix.join(cleanHome, targetPath.slice(2))
-				: targetPath);
+			: (normalizedRaw.startsWith(`~/${ADE_REMOTE_STORE_DIR_NAME}/`)
+				? path.posix.join(cleanHome, normalizedRaw.slice(2))
+				: normalizedRaw);
 		const normTarget = path.posix.normalize(expandedTarget);
-		if (normTarget === storeRoot || !normTarget.startsWith(`${storeRoot}/`)) {
+		if (normTarget.toLowerCase() === storeRoot.toLowerCase() || !normTarget.toLowerCase().startsWith(`${storeRoot.toLowerCase()}/`)) {
 			throw new Error(`Refusing remote GC outside ~/.ade_store: ${targetPath}`);
 		}
-		const qt = posixQuoteRemotePath(normTarget);
-		const qRoot = posixQuoteRemotePath(storeRoot);
-		const guard = `t=${qt}; r=${qRoot}; [ -d "$r" ] || exit 0; rp_r=$(cd -- "$r" && pwd -P); dp=$(dirname -- "$t"); [ -e "$dp" ] || [ -L "$dp" ] || exit 0; if [ -L "$dp" ]; then exit 4; fi; rp_d=$(cd -- "$dp" && pwd -P); case "$rp_d/" in "$rp_r/"*) ;; *) exit 4 ;; esac`;
-		const script = isDir
-			? `${guard}; if [ ! -L "$t" ] && [ -d "$t" ]; then rm -rf -- "$t"; fi`
-			: `${guard}; if [ ! -L "$t" ] && [ -f "$t" ]; then rm -f -- "$t"; fi`;
+		const script = info.os === 'windows'
+			? [
+				`$ErrorActionPreference='Stop'`,
+				`$r=[IO.Path]::GetFullPath(${psSingleQuote(storeRoot.replace(/\//g, '\\'))}).TrimEnd('\\')`,
+				`$t=[IO.Path]::GetFullPath(${psSingleQuote(normTarget.replace(/\//g, '\\'))}).TrimEnd('\\')`,
+				`if(-not $t.StartsWith($r+'\\',[StringComparison]::OrdinalIgnoreCase)){ exit 4 }`,
+				`if(-not (Test-Path -LiteralPath $t)){ exit 0 }`,
+				`$cur=$t; while($cur){ if(Test-Path -LiteralPath $cur){ $ci=Get-Item -LiteralPath $cur -Force; if($ci.LinkType -or (($ci.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)){ exit 4 } }; if($cur.Equals($r,[StringComparison]::OrdinalIgnoreCase)){ break }; $par=[IO.Path]::GetDirectoryName($cur); if(-not $par -or $par -eq $cur){ break }; $cur=$par }`,
+				`$it=Get-Item -LiteralPath $t -Force; if($it.LinkType -or (($it.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)){ exit 4 }`,
+				isDir
+					? `if($it.PSIsContainer){ Remove-Item -LiteralPath $t -Recurse -Force -ErrorAction SilentlyContinue }`
+					: `if(-not $it.PSIsContainer){ Remove-Item -LiteralPath $t -Force -ErrorAction SilentlyContinue }`,
+			].join('; ')
+			: (() => {
+				const qt = posixQuoteRemotePath(normTarget);
+				const qRoot = posixQuoteRemotePath(storeRoot);
+				const guard = `t=${qt}; r=${qRoot}; [ -d "$r" ] || exit 0; rp_r=$(cd -- "$r" && pwd -P); dp=$(dirname -- "$t"); [ -e "$dp" ] || [ -L "$dp" ] || exit 0; if [ -L "$dp" ]; then exit 4; fi; rp_d=$(cd -- "$dp" && pwd -P); case "$rp_d/" in "$rp_r/"*) ;; *) exit 4 ;; esac`;
+				return isDir
+					? `${guard}; if [ ! -L "$t" ] && [ -d "$t" ]; then rm -rf -- "$t"; fi`
+					: `${guard}; if [ ! -L "$t" ] && [ -f "$t" ]; then rm -f -- "$t"; fi`;
+			})();
 		const release = await this.acquireSingleHostDataSlot(info.ip);
 		try {
-			const pipe = await this.openSshPipe(info.alias, script);
+			const pipe = await this.openSshPipe(info.alias, script, info.os);
+			pipe.stdout.on('error', () => undefined);
+			pipe.stdout.resume();
 			pipe.stdin.end();
 			await pipe.waitClose();
 		} catch (err) {
@@ -1493,31 +1782,47 @@ export class AdeDynamicStorageEngine extends Disposable {
 		dstRemotePath: string,
 		expectedBytes?: number,
 		expectedSha256?: string,
+		hostOs: 'linux' | 'macos' | 'windows' = 'linux',
+		sourceGuard?: { readonly enforce: boolean; readonly noSymlink?: boolean },
 	): Promise<{ readonly sizeBytes: number; readonly sha256: string }> {
-		const qs = posixQuoteRemotePath(srcRemotePath);
-		const qd = posixQuoteRemotePath(dstRemotePath);
 		const uuid = crypto.randomBytes(6).toString('hex');
-		const qu = posixQuote(uuid);
 		const remoteTmpPath = `${dstRemotePath}.tmp.${uuid}`;
 		const effectiveExpectedBytes = isUnexpectedZeroExpectedBytes(expectedBytes, expectedSha256)
 			? undefined
 			: expectedBytes;
-		const script = [
-			`set -e`,
-			`s=${qs}; d=${qd}; u=${qu}; tmp="$d.tmp.$u"`,
-			`trap 'rm -f -- "$tmp"' EXIT INT TERM HUP`,
-			`if [ ! -f "$s" ]; then echo "__ADE_ERR__:ENOENT" >&2; exit 2; fi`,
-			`mkdir -p -- "$(dirname -- "$d")"`,
-			`cp -f -- "$s" "$tmp"`,
-			`sz=$(wc -c < "$tmp" | tr -d ' \\t\\r\\n')`,
-			`sha=$( (sha256sum "$tmp" 2>/dev/null || shasum -a 256 "$tmp") | awk '{print $1}' )`,
-			effectiveExpectedBytes !== undefined ? `eb=${posixQuote(String(effectiveExpectedBytes))}; if [ "$sz" != "$eb" ]; then rm -f -- "$tmp"; exit 5; fi` : '',
-			expectedSha256 ? `es=${posixQuote(expectedSha256.toLowerCase())}; if [ "$sha" != "$es" ]; then rm -f -- "$tmp"; exit 6; fi` : '',
-			`mv -f -- "$tmp" "$d"`,
-			`printf '%s|%s\\n' "$sz" "$sha"`,
-		].filter(Boolean).join('; ');
+		const srcGuardWin = sourceGuard?.enforce
+			? buildRemoteSourceGuardSnippet('s', 'windows', Boolean(sourceGuard.noSymlink))
+			: `if(-not (Test-Path -LiteralPath $s -PathType Leaf)){ [Console]::Error.WriteLine('__ADE_ERR__:ENOENT'); exit 2 }`;
+		const srcGuardPosix = sourceGuard?.enforce
+			? buildRemoteSourceGuardSnippet('s', hostOs, Boolean(sourceGuard.noSymlink))
+			: `if [ ! -f "$s" ]; then echo "__ADE_ERR__:ENOENT" >&2; exit 2; fi`;
+		const script = hostOs === 'windows'
+			? [
+				`$ErrorActionPreference='Stop'`,
+				`$s=${psSingleQuote(srcRemotePath)}; $d=${psSingleQuote(dstRemotePath)}; $tmp=${psSingleQuote(remoteTmpPath)}`,
+				srcGuardWin,
+				`$dir=[System.IO.Path]::GetDirectoryName($d); if($dir -and -not (Test-Path -LiteralPath $dir)){ [void](New-Item -ItemType Directory -Path $dir -Force) }`,
+				`try { Copy-Item -LiteralPath $s -Destination $tmp -Force; $sz=(Get-Item -LiteralPath $tmp).Length; $sha=(Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash.ToLowerInvariant()`,
+				effectiveExpectedBytes !== undefined ? `if($sz -ne [int64]${effectiveExpectedBytes}){ Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue; exit 5 }` : '',
+				expectedSha256 ? `if($sha -ne ${psSingleQuote(expectedSha256.toLowerCase())}){ Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue; exit 6 }` : '',
+				`Move-Item -LiteralPath $tmp -Destination $d -Force; Write-Output "$sz|$sha" } catch { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue; throw }`,
+			].filter(Boolean).join('; ')
+			: [
+				`set -e`,
+				`s=${posixQuoteRemotePath(srcRemotePath)}; d=${posixQuoteRemotePath(dstRemotePath)}; u=${posixQuote(uuid)}; tmp="$d.tmp.$u"`,
+				`trap 'rm -f -- "$tmp"' EXIT INT TERM HUP`,
+				srcGuardPosix,
+				`mkdir -p -- "$(dirname -- "$d")"`,
+				`cp -f -- "$s" "$tmp"`,
+				`sz=$(wc -c < "$tmp" | tr -d ' \\t\\r\\n')`,
+				`sha=$( (sha256sum "$tmp" 2>/dev/null || shasum -a 256 "$tmp") | awk '{print $1}' )`,
+				effectiveExpectedBytes !== undefined ? `eb=${posixQuote(String(effectiveExpectedBytes))}; if [ "$sz" != "$eb" ]; then rm -f -- "$tmp"; exit 5; fi` : '',
+				expectedSha256 ? `es=${posixQuote(expectedSha256.toLowerCase())}; if [ "$sha" != "$es" ]; then rm -f -- "$tmp"; exit 6; fi` : '',
+				`mv -f -- "$tmp" "$d"`,
+				`printf '%s|%s\\n' "$sz" "$sha"`,
+			].filter(Boolean).join('; ');
 
-		const pipe = await this.openSshPipe(alias, script);
+		const pipe = await this.openSshPipe(alias, script, hostOs);
 		pipe.stdin.end();
 		const outChunks: Buffer[] = [];
 		pipe.stdout.on('data', (c: Buffer) => outChunks.push(c));
@@ -1536,6 +1841,9 @@ export class AdeDynamicStorageEngine extends Disposable {
 				await this.bestEffortDeleteTempFile(hostIp, remoteTmpPath, true).catch(() => undefined);
 			}
 			if (err instanceof SshPipeExitError) {
+				if (err.stderr.includes('__ADE_ERR__:FORBIDDEN')) {
+					throw new AdeError('ERR_INVALID_ARGS', `禁止读取指向受保护目录的远程源文件: ${srcRemotePath}`);
+				}
 				if (err.stderr.includes('__ADE_ERR__:ENOENT')) {
 					throw new AdeError('ERR_INVALID_ARGS', `远程源文件不存在: ${srcRemotePath}`);
 				}
@@ -1552,24 +1860,12 @@ export class AdeDynamicStorageEngine extends Disposable {
 		buf: Buffer,
 		expectedBytes: number,
 		expectedSha256: string,
+		hostOs: 'linux' | 'macos' | 'windows' = 'linux',
 	): Promise<void> {
-		const qd = posixQuoteRemotePath(dstRemotePath);
 		const uuid = crypto.randomBytes(6).toString('hex');
-		const qu = posixQuote(uuid);
 		const remoteTmpPath = `${dstRemotePath}.tmp.${uuid}`;
-		const qeb = posixQuote(String(expectedBytes));
-		const qes = posixQuote(expectedSha256.toLowerCase());
-		const script = [
-			`set -e`,
-			`d=${qd}; u=${qu}; eb=${qeb}; es=${qes}; tmp="$d.tmp.$u"`,
-			`trap 'rm -f -- "$tmp"' EXIT INT TERM HUP`,
-			`mkdir -p -m 700 -- "$(dirname -- "$d")"`,
-			`cat > "$tmp"`,
-			`sz=$(wc -c < "$tmp" | tr -d ' \\t\\r\\n')`,
-			`sha=$( (sha256sum "$tmp" 2>/dev/null || shasum -a 256 "$tmp") | awk '{print $1}' )`,
-			`if [ "$sz" = "$eb" ] && [ "$sha" = "$es" ]; then chmod 600 "$tmp" 2>/dev/null || true; mv -f -- "$tmp" "$d"; printf 'OK\\n'; else rm -f -- "$tmp"; exit 9; fi`,
-		].join('; ');
-		const pipe = await this.openSshPipe(alias, script);
+		const script = buildRemoteWriteVerifyScript(dstRemotePath, uuid, expectedBytes, expectedSha256, hostOs);
+		const pipe = await this.openSshPipe(alias, script, hostOs);
 		const out: Buffer[] = [];
 		pipe.stdout.on('data', (c: Buffer) => out.push(c));
 		try {
@@ -1602,6 +1898,7 @@ export class AdeDynamicStorageEngine extends Disposable {
 		remotePath: string,
 		expectedBytes: number,
 		expectedSha256: string,
+		hostOs: 'linux' | 'macos' | 'windows' = 'linux',
 	): Promise<Buffer> {
 		let resolvedExpectedBytes = isUnexpectedZeroExpectedBytes(expectedBytes, expectedSha256)
 			? undefined
@@ -1610,7 +1907,7 @@ export class AdeDynamicStorageEngine extends Disposable {
 		if (resolvedExpectedBytes === undefined || !resolvedExpectedSha) {
 			let meta: { readonly sizeBytes: number; readonly sha256: string };
 			try {
-				meta = await this.probeRemoteSourceMeta(alias, remotePath);
+				meta = await this.probeRemoteSourceMeta(alias, remotePath, hostOs);
 			} catch (err) {
 				if (err instanceof AdeError && err.code === 'ERR_INVALID_ARGS') {
 					throw new AdeError('ERR_DETAIL_NOT_FOUND', `远程存储文件不存在: ${remotePath}`);
@@ -1624,15 +1921,25 @@ export class AdeDynamicStorageEngine extends Disposable {
 				resolvedExpectedSha = meta.sha256;
 			}
 		}
-		const qp = posixQuoteRemotePath(remotePath);
-		const script = `p=${qp}; if [ ! -f "$p" ]; then echo "__ADE_ERR__:ENOENT" >&2; exit 2; fi; cat -- "$p"`;
-		const pipe = await this.openSshPipe(alias, script);
+		if (resolvedExpectedBytes > MAX_REMOTE_TEXT_READ_BYTES) {
+			throw new AdeError('ERR_INVALID_ARGS', `远程文本内容超过内存读取上限 (${resolvedExpectedBytes} bytes > ${MAX_REMOTE_TEXT_READ_BYTES} bytes)`);
+		}
+		const script = hostOs === 'windows'
+			? `$p=${psSingleQuote(remotePath)}; if(-not (Test-Path -LiteralPath $p -PathType Leaf)){ [Console]::Error.WriteLine('__ADE_ERR__:ENOENT'); exit 2 }; $fs=[System.IO.File]::OpenRead($p); $out=[Console]::OpenStandardOutput(); try { $fs.CopyTo($out); $out.Flush() } finally { $fs.Dispose() }`
+			: `p=${posixQuoteRemotePath(remotePath)}; if [ ! -f "$p" ]; then echo "__ADE_ERR__:ENOENT" >&2; exit 2; fi; cat -- "$p"`;
+		const pipe = await this.openSshPipe(alias, script, hostOs);
 		pipe.stdin.end();
 		const chunks: Buffer[] = [];
 		let actualBytes = 0;
+		let exceededCap = false;
 		const hash = crypto.createHash('sha256');
 		pipe.stdout.on('data', (c: Buffer) => {
 			actualBytes += c.byteLength;
+			if (actualBytes > MAX_REMOTE_TEXT_READ_BYTES) {
+				exceededCap = true;
+				pipe.kill();
+				return;
+			}
 			hash.update(c);
 			chunks.push(c);
 		});
@@ -1641,6 +1948,9 @@ export class AdeDynamicStorageEngine extends Disposable {
 			closeRes = await pipe.waitClose();
 		} catch (err) {
 			pipe.kill();
+			if (exceededCap) {
+				throw new AdeError('ERR_INVALID_ARGS', `远程文本内容超过内存读取上限 (${MAX_REMOTE_TEXT_READ_BYTES} bytes)`);
+			}
 			if (err instanceof SshPipeExitError) {
 				if (err.stderr.includes('__ADE_ERR__:ENOENT')) {
 					throw new AdeError('ERR_DETAIL_NOT_FOUND', `远程存储文件不存在: ${remotePath}`);
@@ -1669,6 +1979,7 @@ export class AdeDynamicStorageEngine extends Disposable {
 		dstPath: string,
 		knownExpectedBytes?: number,
 		knownExpectedSha256?: string,
+		sourceGuard?: { readonly enforce: boolean; readonly noSymlink?: boolean },
 	): Promise<{ readonly sizeBytes: number; readonly sha256: string }> {
 		const uuid = crypto.randomBytes(6).toString('hex');
 
@@ -1680,7 +1991,7 @@ export class AdeDynamicStorageEngine extends Disposable {
 				: knownExpectedBytes;
 			let expectedSha = knownExpectedSha256;
 			if (expectedBytes === undefined || !expectedSha) {
-				const meta = await this.probeRemoteSourceMeta(srcInfo.alias, srcPath);
+				const meta = await this.probeRemoteSourceMeta(srcInfo.alias, srcPath, srcInfo.os, sourceGuard);
 				if (expectedBytes === undefined) {
 					expectedBytes = meta.sizeBytes;
 				}
@@ -1690,7 +2001,7 @@ export class AdeDynamicStorageEngine extends Disposable {
 			}
 			await fs.promises.mkdir(path.dirname(dstPath), { recursive: true });
 			const tmpLocal = `${dstPath}.tmp.${process.pid}.${uuid}`;
-			const pipe = await this.openSshPipe(srcInfo.alias, `p=${posixQuoteRemotePath(srcPath)}; if [ ! -f "$p" ]; then exit 2; fi; cat -- "$p"`);
+			const pipe = await this.openSshPipe(srcInfo.alias, buildRemoteReadFileScript(srcPath, srcInfo.os, sourceGuard), srcInfo.os);
 			pipe.stdin.end();
 
 			const hash = crypto.createHash('sha256');
@@ -1753,22 +2064,9 @@ export class AdeDynamicStorageEngine extends Disposable {
 				}
 			}
 			const remoteTmpPath = `${dstPath}.tmp.${uuid}`;
-			const qd = posixQuoteRemotePath(dstPath);
-			const qu = posixQuote(uuid);
-			const qeb = posixQuote(String(expectedBytes));
-			const qes = posixQuote(expectedSha.toLowerCase());
-			const dstScript = [
-				`set -e`,
-				`d=${qd}; u=${qu}; eb=${qeb}; es=${qes}; tmp="$d.tmp.$u"`,
-				`trap 'rm -f -- "$tmp"' EXIT INT TERM HUP`,
-				`mkdir -p -- "$(dirname -- "$d")"`,
-				`cat > "$tmp"`,
-				`sz=$(wc -c < "$tmp" | tr -d ' \\t\\r\\n')`,
-				`sha=$( (sha256sum "$tmp" 2>/dev/null || shasum -a 256 "$tmp") | awk '{print $1}' )`,
-				`if [ "$sz" = "$eb" ] && [ "$sha" = "$es" ]; then mv -f -- "$tmp" "$d"; printf 'OK\\n'; else rm -f -- "$tmp"; exit 9; fi`,
-			].join('; ');
+			const dstScript = buildRemoteWriteVerifyScript(dstPath, uuid, expectedBytes, expectedSha, dstInfo.os);
 
-			const dstPipe = await this.openSshPipe(dstInfo.alias, dstScript);
+			const dstPipe = await this.openSshPipe(dstInfo.alias, dstScript, dstInfo.os);
 			const ackChunks: Buffer[] = [];
 			dstPipe.stdout.on('data', (c: Buffer) => ackChunks.push(c));
 			const rs = fs.createReadStream(srcPath, { highWaterMark: 64 * 1024 });
@@ -1800,14 +2098,14 @@ export class AdeDynamicStorageEngine extends Disposable {
 		const srcInfo = await this.resolveRemoteHostInfo(srcHost);
 		const dstInfo = await this.resolveRemoteHostInfo(dstHost);
 		if (srcInfo.ip === dstInfo.ip) {
-			return this.copySameRemoteToRemoteVerified(dstInfo.ip, srcInfo.alias, srcPath, dstPath, knownExpectedBytes, knownExpectedSha256);
+			return this.copySameRemoteToRemoteVerified(dstInfo.ip, srcInfo.alias, srcPath, dstPath, knownExpectedBytes, knownExpectedSha256, srcInfo.os, sourceGuard);
 		}
 		let expectedBytes = isUnexpectedZeroExpectedBytes(knownExpectedBytes, knownExpectedSha256)
 			? undefined
 			: knownExpectedBytes;
 		let expectedSha = knownExpectedSha256;
 		if (expectedBytes === undefined || !expectedSha) {
-			const meta = await this.probeRemoteSourceMeta(srcInfo.alias, srcPath);
+			const meta = await this.probeRemoteSourceMeta(srcInfo.alias, srcPath, srcInfo.os, sourceGuard);
 			if (expectedBytes === undefined) {
 				expectedBytes = meta.sizeBytes;
 			}
@@ -1816,29 +2114,16 @@ export class AdeDynamicStorageEngine extends Disposable {
 			}
 		}
 		const remoteTmpPath = `${dstPath}.tmp.${uuid}`;
-		const qd = posixQuoteRemotePath(dstPath);
-		const qu = posixQuote(uuid);
-		const qeb = posixQuote(String(expectedBytes));
-		const qes = posixQuote(expectedSha.toLowerCase());
-		const dstScript = [
-			`set -e`,
-			`d=${qd}; u=${qu}; eb=${qeb}; es=${qes}; tmp="$d.tmp.$u"`,
-			`trap 'rm -f -- "$tmp"' EXIT INT TERM HUP`,
-			`mkdir -p -- "$(dirname -- "$d")"`,
-			`cat > "$tmp"`,
-			`sz=$(wc -c < "$tmp" | tr -d ' \\t\\r\\n')`,
-			`sha=$( (sha256sum "$tmp" 2>/dev/null || shasum -a 256 "$tmp") | awk '{print $1}' )`,
-			`if [ "$sz" = "$eb" ] && [ "$sha" = "$es" ]; then mv -f -- "$tmp" "$d"; printf 'OK\\n'; else rm -f -- "$tmp"; exit 9; fi`,
-		].join('; ');
+		const dstScript = buildRemoteWriteVerifyScript(dstPath, uuid, expectedBytes, expectedSha, dstInfo.os);
 
-		const dstPipe = await this.openSshPipe(dstInfo.alias, dstScript);
+		const dstPipe = await this.openSshPipe(dstInfo.alias, dstScript, dstInfo.os);
 		const ackChunks: Buffer[] = [];
 		dstPipe.stdout.on('data', (c: Buffer) => ackChunks.push(c));
 
 		let srcPipe: Awaited<ReturnType<AdeDynamicStorageEngine['openSshPipe']>> | undefined;
 		let meter: Transform | undefined;
 		try {
-			srcPipe = await this.openSshPipe(srcInfo.alias, `p=${posixQuoteRemotePath(srcPath)}; if [ ! -f "$p" ]; then exit 2; fi; cat -- "$p"`);
+			srcPipe = await this.openSshPipe(srcInfo.alias, buildRemoteReadFileScript(srcPath, srcInfo.os, sourceGuard), srcInfo.os);
 			srcPipe.stdin.end();
 
 			const hash = crypto.createHash('sha256');
@@ -1926,16 +2211,28 @@ export class AdeDynamicStorageEngine extends Disposable {
 		return { sizeBytes, sha256: hash.digest('hex') };
 	}
 
-	private async probeRemoteSourceMeta(alias: string, remotePath: string): Promise<{ readonly sizeBytes: number; readonly sha256: string }> {
-		const qp = posixQuoteRemotePath(remotePath);
-		const script = [
-			`p=${qp}`,
-			`if [ ! -f "$p" ]; then echo "__ADE_ERR__:ENOENT" >&2; exit 2; fi`,
-			`sz=$(wc -c < "$p" | tr -d ' \\t\\r\\n')`,
-			`sha=$( (sha256sum "$p" 2>/dev/null || shasum -a 256 "$p") | awk '{print $1}' )`,
-			`printf '%s|%s\\n' "$sz" "$sha"`,
-		].join('; ');
-		const pipe = await this.openSshPipe(alias, script);
+	private async probeRemoteSourceMeta(
+		alias: string,
+		remotePath: string,
+		hostOs: 'linux' | 'macos' | 'windows' = 'linux',
+		sourceGuard?: { readonly enforce: boolean; readonly noSymlink?: boolean },
+	): Promise<{ readonly sizeBytes: number; readonly sha256: string }> {
+		const guardWin = sourceGuard?.enforce
+			? buildRemoteSourceGuardSnippet('p', 'windows', Boolean(sourceGuard.noSymlink))
+			: `if(-not (Test-Path -LiteralPath $p -PathType Leaf)){ [Console]::Error.WriteLine('__ADE_ERR__:ENOENT'); exit 2 }`;
+		const guardPosix = sourceGuard?.enforce
+			? buildRemoteSourceGuardSnippet('p', hostOs, Boolean(sourceGuard.noSymlink))
+			: `if [ ! -f "$p" ]; then echo "__ADE_ERR__:ENOENT" >&2; exit 2; fi`;
+		const script = hostOs === 'windows'
+			? `$p=${psSingleQuote(remotePath)}; ${guardWin}; $sz=(Get-Item -LiteralPath $p).Length; $sha=(Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant(); Write-Output "$sz|$sha"`
+			: [
+				`p=${posixQuoteRemotePath(remotePath)}`,
+				guardPosix,
+				`sz=$(wc -c < "$p" | tr -d ' \\t\\r\\n')`,
+				`sha=$( (sha256sum "$p" 2>/dev/null || shasum -a 256 "$p") | awk '{print $1}' )`,
+				`printf '%s|%s\\n' "$sz" "$sha"`,
+			].join('; ');
+		const pipe = await this.openSshPipe(alias, script, hostOs);
 		pipe.stdin.end();
 		const out: Buffer[] = [];
 		pipe.stdout.on('data', (c: Buffer) => out.push(c));
@@ -1943,6 +2240,9 @@ export class AdeDynamicStorageEngine extends Disposable {
 			await pipe.waitClose();
 		} catch (err) {
 			if (err instanceof SshPipeExitError) {
+				if (err.stderr.includes('__ADE_ERR__:FORBIDDEN')) {
+					throw new AdeError('ERR_INVALID_ARGS', `禁止读取指向受保护目录的远程源文件: ${remotePath}`);
+				}
 				if (err.stderr.includes('__ADE_ERR__:ENOENT')) {
 					throw new AdeError('ERR_INVALID_ARGS', `远程待读取文件不存在: ${remotePath}`);
 				}
@@ -1965,6 +2265,7 @@ export class AdeDynamicStorageEngine extends Disposable {
 		rawDest: string,
 		fallbackFilename: string,
 		destIsDirHint: boolean,
+		hostOs: 'linux' | 'macos' | 'windows' = 'linux',
 	): Promise<string> {
 		const trimmed = rawDest.trim();
 		if (!trimmed) {
@@ -1973,6 +2274,58 @@ export class AdeDynamicStorageEngine extends Disposable {
 		if (/[\x00-\x1f]/.test(rawDest)) {
 			throw new AdeError('ERR_INVALID_ARGS', '远程 --dest 目标路径禁止包含换行符或控制字符');
 		}
+		const safeFallback = sanitizeSafeFilename(fallbackFilename);
+		if (hostOs === 'windows') {
+			const cleanWinHome = remoteHome.replace(/\//g, '\\').replace(/\\+$/, '');
+			const expandedWin = trimmed === '~'
+				? cleanWinHome
+				: (/^~[\\/]/.test(trimmed)
+					? `${cleanWinHome}\\${trimmed.slice(2).replace(/\//g, '\\')}`
+					: trimmed.replace(/\//g, '\\'));
+			if (!/^[A-Za-z]:\\/.test(expandedWin)) {
+				throw new AdeError('ERR_INVALID_ARGS', `远程 Windows --dest 路径必须为绝对路径: ${rawDest}`);
+			}
+			const isDirFlag = (destIsDirHint || trimmed.endsWith('/') || trimmed.endsWith('\\')) ? '$true' : '$false';
+			const winScript = [
+				`$ErrorActionPreference='Stop'`,
+				`$cand=${psSingleQuote(expandedWin)}; $fb=${psSingleQuote(safeFallback)}; $homeIn=${psSingleQuote(cleanWinHome)}; $isDir=${isDirFlag}`,
+				`if(Test-Path -LiteralPath $cand -PathType Container){ $isDir=$true }`,
+				`$target = if($isDir){ Join-Path $cand $fb } else { $cand }`,
+				`$final = [IO.Path]::GetFullPath($target)`,
+				`$cur=$final; while($cur){ if(Test-Path -LiteralPath $cur){ $ci=Get-Item -LiteralPath $cur -Force; if($ci.LinkType -or (($ci.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)){ [Console]::Error.WriteLine('__ADE_ERR__:SYMLINK'); exit 4 } }; $par=[IO.Path]::GetDirectoryName($cur); if(-not $par -or $par -eq $cur){ break }; $cur=$par }`,
+				`if(Test-Path -LiteralPath $final){ $it=Get-Item -LiteralPath $final -Force; if($it.LinkType -or (($it.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)){ [Console]::Error.WriteLine('__ADE_ERR__:SYMLINK'); exit 4 }; if($it.PSIsContainer){ [Console]::Error.WriteLine('__ADE_ERR__:ISDIR'); exit 4 } }`,
+				`$fl=$final.ToLowerInvariant(); $hl=([IO.Path]::GetFullPath($homeIn).TrimEnd('\\')).ToLowerInvariant(); $sr=([IO.Path]::GetFullPath($(if($env:SystemRoot){$env:SystemRoot}else{'C:\\Windows'})).TrimEnd('\\')).ToLowerInvariant()`,
+				`foreach($bad in @($hl, "$hl\\.ade_store", "$hl\\.aexus-code", "$hl\\.ssh", "$hl\\.gnupg", "$hl\\.aws", $sr, 'c:\\windows')){ if($fl -eq $bad -or ($bad -ne $hl -and $fl.StartsWith("$bad\\"))){ [Console]::Error.WriteLine('__ADE_ERR__:FORBIDDEN'); exit 5 } }`,
+				`$dir=[IO.Path]::GetDirectoryName($final); if($dir -and -not (Test-Path -LiteralPath $dir)){ [void](New-Item -ItemType Directory -Path $dir -Force) }`,
+				`[Console]::Out.Write("__ADE_DEST_OK__:$final" + [char]0)`,
+			].join('; ');
+			const release = await this.acquireSingleHostDataSlot(hostIp);
+			try {
+				const pipe = await this.openSshPipe(alias, winScript, 'windows');
+				pipe.stdin.end();
+				const out: Buffer[] = [];
+				pipe.stdout.on('data', (c: Buffer) => out.push(c));
+				try {
+					await pipe.waitClose();
+				} catch (err) {
+					if (err instanceof SshPipeExitError) {
+						throw new AdeError('ERR_INVALID_ARGS', `非法的远程下载目标路径 (${rawDest}): ${err.stderr || `exit ${err.exitCode}`}`);
+					}
+					throw err;
+				}
+				const rawStdout = Buffer.concat(out).toString('utf8');
+				const marker = '__ADE_DEST_OK__:';
+				const mIdx = rawStdout.lastIndexOf(marker);
+				const nulIdx = mIdx >= 0 ? rawStdout.indexOf('\0', mIdx + marker.length) : -1;
+				const resolvedDest = mIdx >= 0 ? rawStdout.slice(mIdx + marker.length, nulIdx >= 0 ? nulIdx : undefined) : '';
+				if (!/^[A-Za-z]:\\/.test(resolvedDest) || /[\x00-\x1f]/.test(resolvedDest)) {
+					throw new AdeError('ERR_INVALID_ARGS', `远程下载目标路径校验回包异常: ${rawDest}`);
+				}
+				return resolvedDest;
+			} finally {
+				release();
+			}
+		}
 		const cleanHome = remoteHome.replace(/\/+$/, '');
 		const expanded = trimmed === '~'
 			? cleanHome
@@ -1980,7 +2333,6 @@ export class AdeDynamicStorageEngine extends Disposable {
 		if (!expanded.startsWith('/')) {
 			throw new AdeError('ERR_INVALID_ARGS', `远程 --dest 路径必须为绝对路径: ${rawDest}`);
 		}
-		const safeFallback = sanitizeSafeFilename(fallbackFilename);
 		const script = [
 			`set -e`,
 			`cand=${posixQuote(expanded)}`,
@@ -2001,7 +2353,7 @@ export class AdeDynamicStorageEngine extends Disposable {
 			't_lc=$(tlc "$target"); f_lc=$(tlc "$final")',
 			'chk_exact() { p="${1%/}"; [ -n "$p" ] || return 0; p_lc=$(tlc "$p"); if [ "$t_lc" = "$p_lc" ] || [ "$f_lc" = "$p_lc" ]; then echo "__ADE_ERR__:FORBIDDEN" >&2; exit 5; fi; }',
 			'chk_dir() { d="${1%/}"; [ -n "$d" ] || return 0; d_lc=$(tlc "$d"); case "$t_lc" in "$d_lc"|"$d_lc/"*) echo "__ADE_ERR__:FORBIDDEN" >&2; exit 5 ;; esac; case "$f_lc" in "$d_lc"|"$d_lc/"*) echo "__ADE_ERR__:FORBIDDEN" >&2; exit 5 ;; esac; if [ -d "$d" ]; then pd=$(cd -- "$d" 2>/dev/null && pwd -P || true); pd="${pd%/}"; if [ -n "$pd" ]; then pd_lc=$(tlc "$pd"); case "$t_lc" in "$pd_lc"|"$pd_lc/"*) echo "__ADE_ERR__:FORBIDDEN" >&2; exit 5 ;; esac; case "$f_lc" in "$pd_lc"|"$pd_lc/"*) echo "__ADE_ERR__:FORBIDDEN" >&2; exit 5 ;; esac; fi; fi; }',
-			'for h in "$HOME" "$home_in"; do h="${h%/}"; [ -n "$h" ] || continue; chk_exact "$h"; chk_dir "$h/.ade_store"; chk_dir "$h/.aexus-code"; chk_dir "$h/.ssh"; if [ -d "$h" ]; then hp=$(cd -- "$h" 2>/dev/null && pwd -P || true); hp="${hp%/}"; if [ -n "$hp" ]; then chk_exact "$hp"; chk_dir "$hp/.ade_store"; chk_dir "$hp/.aexus-code"; chk_dir "$hp/.ssh"; fi; fi; done',
+			'for h in "$HOME" "$home_in"; do h="${h%/}"; [ -n "$h" ] || continue; chk_exact "$h"; chk_dir "$h/.ade_store"; chk_dir "$h/.aexus-code"; chk_dir "$h/.ssh"; chk_dir "$h/.gnupg"; chk_dir "$h/.aws"; if [ -d "$h" ]; then hp=$(cd -- "$h" 2>/dev/null && pwd -P || true); hp="${hp%/}"; if [ -n "$hp" ]; then chk_exact "$hp"; chk_dir "$hp/.ade_store"; chk_dir "$hp/.aexus-code"; chk_dir "$hp/.ssh"; chk_dir "$hp/.gnupg"; chk_dir "$hp/.aws"; fi; fi; done',
 			'for sd in /etc /private/etc /var/root /private/var/root /System /bin /sbin /usr/bin /usr/sbin; do chk_dir "$sd"; done',
 			'mkdir -p -- "$(dirname -- "$final")"',
 			'printf \'__ADE_DEST_OK__:%s\\0\' "$final"',
@@ -2035,13 +2387,24 @@ export class AdeDynamicStorageEngine extends Disposable {
 	}
 
 	async deleteTempFileBestEffort(host: string, filePath: string): Promise<void> {
+		if (!isAllowedCliTempBypassPath(filePath)) {
+			return;
+		}
 		await this.bestEffortDeleteTempFile(host, filePath, false);
 	}
 
 	private async bestEffortDeleteTempFile(host: string, filePath: string, alreadyHoldingHostSlot = false): Promise<void> {
+		if (!isAllowedCliTempBypassPath(filePath) && !isInternalStagingTempPath(filePath)) {
+			return;
+		}
 		const trimmedHost = (host || 'local').trim() || 'local';
 		if (trimmedHost === 'local') {
-			await fs.promises.unlink(filePath).catch(() => undefined);
+			try {
+				const st = await fs.promises.lstat(filePath);
+				if (st.isFile() && !st.isSymbolicLink()) {
+					await fs.promises.unlink(filePath);
+				}
+			} catch { /* ignore */ }
 			return;
 		}
 		if (this.disposed || this.shuttingDown) {
@@ -2051,7 +2414,12 @@ export class AdeDynamicStorageEngine extends Disposable {
 			const info = await this.resolveRemoteHostInfo(trimmedHost);
 			const release = alreadyHoldingHostSlot ? undefined : await this.acquireSingleHostDataSlot(info.ip);
 			try {
-				const pipe = await this.openSshPipe(info.alias, `p=${posixQuoteRemotePath(filePath)}; if [ -f "$p" ] && [ ! -L "$p" ]; then rm -f -- "$p"; fi`);
+				const delCmd = info.os === 'windows'
+					? `$p=${psSingleQuote(filePath)}; if(Test-Path -LiteralPath $p -PathType Leaf){ Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue }`
+					: `p=${posixQuoteRemotePath(filePath)}; if [ -f "$p" ] && [ ! -L "$p" ]; then rm -f -- "$p"; fi`;
+				const pipe = await this.openSshPipe(info.alias, delCmd, info.os);
+				pipe.stdout.on('error', () => undefined);
+				pipe.stdout.resume();
 				pipe.stdin.end();
 				await pipe.waitClose();
 			} finally {

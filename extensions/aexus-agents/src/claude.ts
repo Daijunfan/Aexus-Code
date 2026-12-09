@@ -31,7 +31,7 @@ import {
 import { isBuiltInAnthropicClaudeModelId, readClaudeSettings } from './capabilities';
 import { isClaudeEffortRejectedError, isOversizedClaudeUserEchoLine, isSafeAdeBashCommand, mapClaudeEffortArg as mapClaudeEffortArgHelper, mapClaudeThinkingTokens as mapClaudeThinkingTokensHelper, sanitizeSensitiveErrorText, truncateToolPreview } from './engineAdapterHelpers';
 import { LineByteAccumulator } from './lineByteAccumulator';
-import { isPathWithinOrEqual } from './agentEnvIsolation';
+import { isRealPathWithinOrEqual } from './agentEnvIsolation';
 import { capture, emitThinkingProgress, EngineAttachment, EngineRuntime, EngineRuntimeCapabilities, EngineSendOptions, EngineThinkingLevel, EngineTurnTokenUsage, HistoryEntry, identityFromSendOptions, isAutonomousModeEnabled, NativeSession, prepareAgentChildEnv, prepareRemoteAgentChildEnv, raceWithCancellation, REMOTE_REATTACH_BACKOFFS_MS, spawnEngine, stopEngine, stopEngineWithFallback, waitForBackoffOrResume } from './runtime';
 import { createMultiStepTurnUsageAccumulator, normalizeProviderTokenUsage } from './usageTracker';
 
@@ -350,6 +350,7 @@ function isSafeAdeOrchestratorToolCall(
 	hasAdeAgentToken: boolean,
 	toolName: string | undefined,
 	rawInput: object | undefined,
+	remoteTarget?: CloudHostTarget,
 ): boolean {
 	if (!hasAdeAgentToken) {
 		return false;
@@ -359,13 +360,17 @@ function isSafeAdeOrchestratorToolCall(
 	}
 	const input = (rawInput ?? {}) as Record<string, unknown>;
 	if (toolName === 'Write' || toolName === 'Edit') {
+		// Remote hosts cannot be verified synchronously against local symlinks/os.tmpdir() — require explicit user approval in Safe Mode
+		if (remoteTarget) {
+			return false;
+		}
 		const fp = typeof input.file_path === 'string' ? input.file_path : '';
 		if (!fp) { return false; }
-		return isPathWithinOrEqual(fp, '/tmp') || isPathWithinOrEqual(fp, '/private/tmp') || isPathWithinOrEqual(fp, os.tmpdir());
+		return isRealPathWithinOrEqual(fp, '/tmp') || isRealPathWithinOrEqual(fp, '/private/tmp') || isRealPathWithinOrEqual(fp, os.tmpdir());
 	}
 	if (toolName === 'Bash') {
 		const cmd = typeof input.command === 'string' ? input.command : '';
-		return isSafeAdeBashCommand(cmd);
+		return isSafeAdeBashCommand(cmd, remoteTarget?.os);
 	}
 	return false;
 }
@@ -418,6 +423,40 @@ export async function hasLocalClaudeTranscript(sessionId: string, cwd?: string, 
 		}
 	} catch { /* ignore absent projects directory */ }
 	return false;
+}
+
+interface ClaudeLocalMetaCacheEntry {
+	readonly mtimeMs: number;
+	readonly size: number;
+	readonly id?: string;
+	readonly foundCwd?: string;
+	readonly label?: string;
+}
+
+const claudeLocalMetaCache = new Map<string, ClaudeLocalMetaCacheEntry>();
+
+async function readClaudeHeadTailLines(filePath: string, fileSize: number): Promise<string[]> {
+	const HEAD_BYTES = 64 * 1024;
+	const TAIL_BYTES = 32 * 1024;
+	const fh = await fs.open(filePath, 'r');
+	try {
+		if (fileSize <= HEAD_BYTES + TAIL_BYTES) {
+			const buf = Buffer.allocUnsafe(Math.max(0, fileSize));
+			const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
+			return buf.subarray(0, bytesRead).toString('utf8').split(/\r?\n/);
+		}
+		const headBuf = Buffer.allocUnsafe(HEAD_BYTES);
+		const tailBuf = Buffer.allocUnsafe(TAIL_BYTES);
+		const [headRes, tailRes] = await Promise.all([
+			fh.read(headBuf, 0, HEAD_BYTES, 0),
+			fh.read(tailBuf, 0, TAIL_BYTES, Math.max(0, fileSize - TAIL_BYTES)),
+		]);
+		const headLines = headBuf.subarray(0, headRes.bytesRead).toString('utf8').split(/\r?\n/);
+		const tailLines = tailBuf.subarray(0, tailRes.bytesRead).toString('utf8').split(/\r?\n/).slice(1);
+		return [...headLines, ...tailLines];
+	} finally {
+		await fh.close();
+	}
 }
 
 export class ClaudeRuntime implements EngineRuntime {
@@ -730,29 +769,72 @@ export class ClaudeRuntime implements EngineRuntime {
 		} else {
 			try { directories = await fs.readdir(projects); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') { return []; } throw error; }
 		}
-		const candidates = (await Promise.all(directories.map(async directory => {
+		const allJsonlFiles: string[] = [];
+		for (const directory of directories) {
 			const folder = path.join(projects, directory);
 			try {
-				return await Promise.all((await fs.readdir(folder)).filter(name => name.endsWith('.jsonl')).map(async name => ({ file: path.join(folder, name), stat: await fs.stat(path.join(folder, name)) })));
-			} catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOTDIR' || (error as NodeJS.ErrnoException).code === 'ENOENT') { return []; } throw error; }
-		}))).flat().sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs);
-		const sessions: NativeSession[] = [];
-		const seenIds = new Set<string>();
-		for (const candidate of candidates.slice(0, 200)) {
-			if (token.isCancellationRequested) { break; }
-			const input = createReadStream(candidate.file);
-			const lines = readline.createInterface({ input, crlfDelay: Infinity });
+				for (const name of await fs.readdir(folder)) {
+					if (name.endsWith('.jsonl')) {
+						allJsonlFiles.push(path.join(folder, name));
+					}
+				}
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code === 'ENOTDIR' || (error as NodeJS.ErrnoException).code === 'ENOENT') { continue; }
+				throw error;
+			}
+		}
+		// Bound concurrent fs.stat calls to avoid EMFILE on large ~/.claude/projects trees
+		const STAT_CONCURRENCY = 24;
+		const candidates: Array<{ readonly file: string; readonly stat: { readonly mtimeMs: number; readonly birthtimeMs: number; readonly size: number } }> = [];
+		let statCursor = 0;
+		const statWorkers = Array.from({ length: Math.min(STAT_CONCURRENCY, allJsonlFiles.length) }, async () => {
+			while (statCursor < allJsonlFiles.length && !token.isCancellationRequested) {
+				const file = allJsonlFiles[statCursor++];
+				try {
+					const stat = await fs.stat(file);
+					candidates.push({ file, stat });
+				} catch { /* ignore vanished file */ }
+			}
+		});
+		await Promise.all(statWorkers);
+		candidates.sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs);
+		const topCandidates = candidates.slice(0, 120);
+		const parseCandidate = async (candidate: { readonly file: string; readonly stat: { readonly mtimeMs: number; readonly birthtimeMs: number; readonly size: number } }): Promise<NativeSession | null> => {
+			if (token.isCancellationRequested) { return null; }
+			const buildSession = (meta: ClaudeLocalMetaCacheEntry): NativeSession | null => {
+				const effCwd = canonicalProjectCwd ?? meta.foundCwd;
+				if (!meta.id || !effCwd) {
+					return null;
+				}
+				return {
+					id: meta.id,
+					cwd: effCwd,
+					label: meta.label || vscode.l10n.t('Claude Session {0}', meta.id.slice(0, 8)),
+					created: candidate.stat.birthtimeMs,
+					updated: candidate.stat.mtimeMs,
+					file: candidate.file,
+					provisional: false,
+				};
+			};
+			const cached = claudeLocalMetaCache.get(candidate.file);
+			if (cached && cached.mtimeMs === candidate.stat.mtimeMs && cached.size === candidate.stat.size) {
+				claudeLocalMetaCache.delete(candidate.file);
+				claudeLocalMetaCache.set(candidate.file, cached);
+				return buildSession(cached);
+			}
 			try {
+				const rawLines = await readClaudeHeadTailLines(candidate.file, candidate.stat.size);
 				let lineCount = 0;
 				let foundId: string | undefined;
 				let foundCwd: string | undefined;
 				let foundCustomTitle: string | undefined;
 				let foundAgentName: string | undefined;
 				let foundUserLabel: string | undefined;
-				for await (const line of lines) {
+				for (const line of rawLines) {
+					if (!line) { continue; }
 					lineCount++;
 					const isTitleLine = line.includes('"custom-title"') || line.includes('"agent-name"');
-					const wantParse = isTitleLine || (lineCount <= 120 && (!foundId || !foundCwd || !foundUserLabel));
+					const wantParse = isTitleLine || (lineCount <= 80 && (!foundId || !foundCwd || !foundUserLabel));
 					if (!wantParse) {
 						continue;
 					}
@@ -770,20 +852,40 @@ export class ClaudeRuntime implements EngineRuntime {
 				}
 				const baseId = path.basename(candidate.file, '.jsonl');
 				const effId = foundId ?? ((foundCustomTitle || foundAgentName || foundUserLabel) ? baseId : undefined);
-				const effCwd = canonicalProjectCwd ?? foundCwd;
-				if (effId && effCwd && !seenIds.has(effId)) {
-					seenIds.add(effId);
-					sessions.push({
-						id: effId,
-						cwd: effCwd,
-						label: foundCustomTitle || foundAgentName || foundUserLabel || vscode.l10n.t('Claude Session {0}', effId.slice(0, 8)),
-						created: candidate.stat.birthtimeMs,
-						updated: candidate.stat.mtimeMs,
-						file: candidate.file,
-						provisional: false,
-					});
+				const meta: ClaudeLocalMetaCacheEntry = {
+					mtimeMs: candidate.stat.mtimeMs,
+					size: candidate.stat.size,
+					id: effId,
+					foundCwd,
+					label: foundCustomTitle || foundAgentName || foundUserLabel,
+				};
+				if (claudeLocalMetaCache.has(candidate.file)) {
+					claudeLocalMetaCache.delete(candidate.file);
 				}
-			} finally { lines.close(); input.destroy(); }
+				claudeLocalMetaCache.set(candidate.file, meta);
+				while (claudeLocalMetaCache.size > 1500) {
+					const oldest = claudeLocalMetaCache.keys().next().value;
+					if (oldest === undefined) { break; }
+					claudeLocalMetaCache.delete(oldest);
+				}
+				return buildSession(meta);
+			} catch {
+				return null;
+			}
+		};
+
+		const sessions: NativeSession[] = [];
+		const seenIds = new Set<string>();
+		const BATCH = 16;
+		for (let i = 0; i < topCandidates.length; i += BATCH) {
+			if (token.isCancellationRequested) { break; }
+			const batch = await Promise.all(topCandidates.slice(i, i + BATCH).map(parseCandidate));
+			for (const parsed of batch) {
+				if (parsed && !seenIds.has(parsed.id)) {
+					seenIds.add(parsed.id);
+					sessions.push(parsed);
+				}
+			}
 		}
 		return sessions;
 	}
@@ -890,7 +992,7 @@ export class ClaudeRuntime implements EngineRuntime {
 						session.file = cached.file || session.file;
 						return cached.entries.map(e => ({ ...e }));
 					}
-					let textOut: string;
+					let textOut: string | undefined;
 					let nextSig = '';
 					if (header.startsWith('__AEX_STAT__:')) {
 						const rest = header.slice('__AEX_STAT__:'.length);
@@ -898,33 +1000,41 @@ export class ClaudeRuntime implements EngineRuntime {
 						const mode = lastColon > 0 ? rest.slice(lastColon + 1) : 'raw';
 						nextSig = lastColon > 0 ? rest.slice(0, lastColon) : '';
 						const bodyBuf = nlIdx >= 0 ? rawBuf.subarray(nlIdx + 1) : Buffer.alloc(0);
-						textOut = mode === 'gz' ? zlib.gunzipSync(bodyBuf).toString('utf8') : bodyBuf.toString('utf8');
+						try {
+							textOut = mode === 'gz'
+								? (await new Promise<Buffer>((res, rej) => zlib.gunzip(bodyBuf, (e, out) => e ? rej(e) : res(out)))).toString('utf8')
+								: bodyBuf.toString('utf8');
+						} catch {
+							textOut = undefined;
+						}
 					} else {
 						textOut = rawBuf.toString('utf8');
 					}
-					const out: HistoryEntry[] = [];
-					for (const line of textOut.split(/\r?\n/)) {
-						if (line.startsWith('__AEX_PATH__:')) {
-							session.file = line.slice('__AEX_PATH__:'.length).trim() || session.file;
-						} else if (line.startsWith('__AEX_HIST__\t')) {
-							try {
-								const parsed = JSON.parse(line.slice('__AEX_HIST__\t'.length)) as { id?: string; role?: 'user' | 'assistant'; text?: string; isSystemInitiated?: boolean };
-								if (parsed.text && (parsed.role === 'user' || parsed.role === 'assistant')) {
-									out.push({ id: parsed.id, role: parsed.role, text: parsed.text, isSystemInitiated: parsed.isSystemInitiated || undefined });
-								}
-							} catch { /* ignore */ }
-						}
-					}
-					if (nextSig) {
-						if (claudeRemoteHistoryCache.size >= 64) {
-							const oldest = claudeRemoteHistoryCache.keys().next().value;
-							if (oldest !== undefined) {
-								claudeRemoteHistoryCache.delete(oldest);
+					if (textOut !== undefined) {
+						const out: HistoryEntry[] = [];
+						for (const line of textOut.split(/\r?\n/)) {
+							if (line.startsWith('__AEX_PATH__:')) {
+								session.file = line.slice('__AEX_PATH__:'.length).trim() || session.file;
+							} else if (line.startsWith('__AEX_HIST__\t')) {
+								try {
+									const parsed = JSON.parse(line.slice('__AEX_HIST__\t'.length)) as { id?: string; role?: 'user' | 'assistant'; text?: string; isSystemInitiated?: boolean };
+									if (parsed.text && (parsed.role === 'user' || parsed.role === 'assistant')) {
+										out.push({ id: parsed.id, role: parsed.role, text: parsed.text, isSystemInitiated: parsed.isSystemInitiated || undefined });
+									}
+								} catch { /* ignore */ }
 							}
 						}
-						claudeRemoteHistoryCache.set(cacheKey, { sig: nextSig, file: session.file ?? '', entries: out });
+						if (nextSig) {
+							if (claudeRemoteHistoryCache.size >= 64) {
+								const oldest = claudeRemoteHistoryCache.keys().next().value;
+								if (oldest !== undefined) {
+									claudeRemoteHistoryCache.delete(oldest);
+								}
+							}
+							claudeRemoteHistoryCache.set(cacheKey, { sig: nextSig, file: session.file ?? '', entries: out });
+						}
+						return out;
 					}
-					return out;
 				}
 				if (pyRes && pyRes.code === 2) {
 					return [];
@@ -1348,10 +1458,9 @@ export class ClaudeRuntime implements EngineRuntime {
 		const permissionMode = await this.resolvePermissionMode(options);
 		const bypassPermissions = permissionMode === 'bypassPermissions';
 		const isAutoEng = Boolean(options?.automatedEngineering);
-		const customEnv = await prepareRemoteAgentChildEnv(this.remoteTarget, identityFromSendOptions(session.id, options));
 		const outcome = await this.streamPersistentClaudeRun(session, {
 			args: [],
-			customEnv,
+			customEnv: {},
 			remotePersistentId: liveOrUnread.id,
 			attachOnly: true,
 			bypassPermissions,
@@ -1566,7 +1675,7 @@ export class ClaudeRuntime implements EngineRuntime {
 					}
 					if (event.type === 'control_request' && event.request?.subtype === 'can_use_tool') {
 						const request = event.request;
-						if (bypassPermissions || isAutoEng || isSafeAdeOrchestratorToolCall(Boolean(options?.adeAgentToken || (options?.adeProjectId && options?.adeAgentId && !options?.pureWorker)), request.tool_name, request.input)) {
+						if (bypassPermissions || isAutoEng || isSafeAdeOrchestratorToolCall(Boolean(options?.adeAgentToken || (options?.adeProjectId && options?.adeAgentId && !options?.pureWorker)), request.tool_name, request.input, this.remoteTarget)) {
 							if (!child.stdin.destroyed) {
 								child.stdin.write(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: event.request_id, response: { behavior: 'allow', updatedInput: request.input } } }) + '\n');
 							}
@@ -1580,7 +1689,7 @@ export class ClaudeRuntime implements EngineRuntime {
 							if (targetChild && !targetChild.stdin.destroyed) {
 								targetChild.stdin.write(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: event.request_id, response: result === allow ? { behavior: 'allow', updatedInput: request.input } : { behavior: 'deny', message: vscode.l10n.t('Denied by the user.') } } }) + '\n');
 							}
-						}).finally(() => {
+						}).catch(() => undefined).finally(() => {
 							try { options?.onExternalWaitEnd?.(); } catch { /* ignore */ }
 						});
 					}
@@ -1638,6 +1747,17 @@ export class ClaudeRuntime implements EngineRuntime {
 							child.on('error', reject);
 							child.on('close', code => {
 								closeCode = code;
+								if (stdoutLineAcc.pendingBytes > 0 && code === 0) {
+									stdoutLineAcc.flushTail(
+										(tailLine, rawBytes) => {
+											stdoutBytesReceived += rawBytes;
+											handleLine(tailLine);
+										},
+										droppedBytes => {
+											stdoutBytesReceived += droppedBytes;
+										},
+									);
+								}
 								const fallbackError = vscode.l10n.t('Claude Code could not complete this request.');
 								if (resultEventSnapshot || resultError) {
 									const recomputed = extractClaudeErrorDetail(resultEventSnapshot, errorText, fallbackError);
@@ -1696,17 +1816,6 @@ export class ClaudeRuntime implements EngineRuntime {
 					});
 				} finally {
 					cancellation.dispose();
-					if (stdoutLineAcc.pendingBytes > 0 && closeCode === 0) {
-						stdoutLineAcc.flushTail(
-							(tailLine, rawBytes) => {
-								stdoutBytesReceived += rawBytes;
-								handleLine(tailLine);
-							},
-							droppedBytes => {
-								stdoutBytesReceived += droppedBytes;
-							},
-						);
-					}
 					this.running.delete(child);
 					sessionSet.delete(child);
 					if (sessionSet.size === 0) {
@@ -1843,24 +1952,26 @@ export class ClaudeRuntime implements EngineRuntime {
 			} catch (error) {
 				const msg = error instanceof Error ? error.message : String(error);
 				const attemptWroteText = Boolean((error as { wroteText?: boolean } | undefined)?.wroteText);
-				if (!attemptWroteText && !forceSessionId && /no conversation found with session id|failed to resume session|session .* not found|conversation .* not found/i.test(msg)) {
+				const canRetry = retryStep + 1 < 5;
+				if (canRetry && !attemptWroteText && !forceSessionId && /no conversation found with session id|failed to resume session|session .* not found|conversation .* not found/i.test(msg)) {
 					forceResume = false;
 					forceSessionId = true;
 					session.provisional = true;
 					continue;
 				}
-				if (!attemptWroteText && !forceResume && /already in use|already exists/i.test(msg)) {
+				if (canRetry && !attemptWroteText && !forceResume && /already in use|already exists/i.test(msg)) {
 					forceSessionId = false;
 					forceResume = true;
 					session.provisional = false;
 					continue;
 				}
-				if (!attemptWroteText && includeEffort && lastRunHadEffortFlag && isClaudeEffortRejectedError(msg)) {
+				if (canRetry && !attemptWroteText && includeEffort && lastRunHadEffortFlag && isClaudeEffortRejectedError(msg)) {
 					includeEffort = false;
 					continue;
 				}
 				if (
-					!attemptWroteText
+					canRetry
+					&& !attemptWroteText
 					&& activeModel
 					&& /(?:unknown|invalid|unsupported)[ _-]*model|model_not_found|model.*(?:not[ _-]?(?:found|supported)|does not exist)|no configured api key|does not exist/i.test(msg)
 				) {
@@ -2219,37 +2330,55 @@ export class ClaudeRuntime implements EngineRuntime {
 	}
 
 	async delete(session: NativeSession, token: vscode.CancellationToken): Promise<void> {
+		this.initBySession.delete(session.id);
+		this.usageBySession.delete(session.id);
+		this.lastTurnUsageBySession.delete(session.id);
+		const configDir = this.configDir();
+		const projectsRoot = path.resolve(configDir, 'projects');
+		const resolveSafeLocalProjectFile = (candidate: string | undefined): string | undefined => {
+			if (!candidate) { return undefined; }
+			const resolved = path.resolve(candidate);
+			const rel = path.relative(projectsRoot, resolved);
+			return rel && !rel.startsWith('..') && !path.isAbsolute(rel) ? resolved : undefined;
+		};
+		if (!this.remoteTarget && session.readOnly && session.file) {
+			const safeFile = resolveSafeLocalProjectFile(session.file);
+			if (safeFile) {
+				await fs.rm(safeFile, { force: true });
+				await fs.rm(safeFile.replace(/\.jsonl$/, '.meta.json'), { force: true });
+			}
+			return;
+		}
+		const isValidId = /^[A-Za-z0-9_-][A-Za-z0-9._-]*$/.test(session.id) && !session.id.includes('..');
+		if (!isValidId) { return; }
 		if (this.remoteTarget) {
-			const safeId = session.id.replace(/[^A-Za-z0-9._-]/g, '');
-			if (!safeId) { return; }
+			const safeId = session.id;
+			// Only delete by validated session ID under $CLAUDE_CONFIG_DIR/projects (never raw unvalidated session.file)
 			const posixParts = [
-				session.file ? `rm -f -- ${posixQuote(session.file)}` : '',
 				`cfg="\${CLAUDE_CONFIG_DIR:-$HOME/.claude}"`,
 				`for f in "$cfg"/projects/*/${posixQuote(`${safeId}.jsonl`)}; do [ -e "$f" ] && rm -f -- "$f"; done`,
 				`for d in "$cfg"/projects/*/${posixQuote(safeId)}; do [ -d "$d" ] && rm -rf -- "$d"; done`,
 				`rm -rf -- "$cfg/session-env/${safeId}" "$cfg/file-history/${safeId}"`,
-			].filter(Boolean).join('\n');
+			].join('\n');
 			const winParts = [
 				`$base = if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { Join-Path $env:USERPROFILE '.claude' }`,
-				session.file ? `Remove-Item -LiteralPath ${psSingleQuote(session.file)} -Force -ErrorAction SilentlyContinue` : '',
 				`$proj = Join-Path $base 'projects'; if (Test-Path -LiteralPath $proj) { Get-ChildItem -LiteralPath $proj -Directory -ErrorAction SilentlyContinue | ForEach-Object { Remove-Item -LiteralPath (Join-Path $_.FullName ${psSingleQuote(`${safeId}.jsonl`)}) -Force -ErrorAction SilentlyContinue; Remove-Item -LiteralPath (Join-Path $_.FullName ${psSingleQuote(safeId)}) -Recurse -Force -ErrorAction SilentlyContinue } }`,
 				`Remove-Item -LiteralPath (Join-Path $base ${psSingleQuote(`session-env\\${safeId}`)}) -Recurse -Force -ErrorAction SilentlyContinue`,
 				`Remove-Item -LiteralPath (Join-Path $base ${psSingleQuote(`file-history\\${safeId}`)}) -Recurse -Force -ErrorAction SilentlyContinue`,
-			].filter(Boolean).join('; ');
+			].join('; ');
 			await execRemoteShell(this.remoteTarget, posixParts, winParts, { timeoutMs: 12_000, token }).catch(() => undefined);
 			return;
 		}
-		if (session.readOnly && session.file) {
-			await fs.rm(session.file, { force: true });
-			await fs.rm(session.file.replace(/\.jsonl$/, '.meta.json'), { force: true });
-			return;
+		const rawFile = session.file ?? (!session.provisional ? (await this.list(token)).find(item => item.id === session.id)?.file : undefined);
+		const safeFile = resolveSafeLocalProjectFile(rawFile);
+		if (safeFile) {
+			await fs.rm(safeFile, { force: true });
+			const siblingDir = path.resolve(path.dirname(safeFile), session.id);
+			const sibRel = path.relative(projectsRoot, siblingDir);
+			if (sibRel && !sibRel.startsWith('..') && !path.isAbsolute(sibRel)) {
+				await fs.rm(siblingDir, { recursive: true, force: true });
+			}
 		}
-		const file = session.file ?? (!session.provisional ? (await this.list(token)).find(item => item.id === session.id)?.file : undefined);
-		if (file) {
-			await fs.rm(file, { force: true });
-			await fs.rm(path.join(path.dirname(file), session.id), { recursive: true, force: true });
-		}
-		const configDir = this.configDir();
 		await fs.rm(path.join(configDir, 'session-env', session.id), { recursive: true, force: true });
 		await fs.rm(path.join(configDir, 'file-history', session.id), { recursive: true, force: true });
 	}
@@ -2266,5 +2395,8 @@ export class ClaudeRuntime implements EngineRuntime {
 			}
 		}
 		this.activePersistentIdsBySession.clear();
+		this.initBySession.clear();
+		this.usageBySession.clear();
+		this.lastTurnUsageBySession.clear();
 	}
 }

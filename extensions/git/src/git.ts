@@ -221,6 +221,11 @@ async function exec(child: cp.ChildProcess, cancellationToken?: CancellationToke
 	}
 
 	if (cancellationToken && cancellationToken.isCancellationRequested) {
+		try {
+			child.kill();
+		} catch (err) {
+			// noop
+		}
 		throw new CancellationError();
 	}
 
@@ -255,7 +260,7 @@ async function exec(child: cp.ChildProcess, cancellationToken?: CancellationToke
 
 	if (cancellationToken) {
 		const cancellationPromise = new Promise<[number, Buffer, string]>((_, e) => {
-			onceEvent(cancellationToken.onCancellationRequested)(() => {
+			disposables.push(onceEvent(cancellationToken.onCancellationRequested)(() => {
 				try {
 					child.kill();
 				} catch (err) {
@@ -263,7 +268,7 @@ async function exec(child: cp.ChildProcess, cancellationToken?: CancellationToke
 				}
 
 				e(new CancellationError());
-			});
+			}));
 		});
 
 		result = Promise.race([result, cancellationPromise]);
@@ -624,6 +629,9 @@ export class Git {
 	}
 
 	private async _exec(args: string[], options: SpawnOptions = {}): Promise<IExecutionResult<string>> {
+		if (options.cancellationToken?.isCancellationRequested) {
+			throw new CancellationError();
+		}
 		const child = this.spawn(args, options);
 
 		options.onSpawn?.(child);
@@ -2331,7 +2339,7 @@ export class Repository {
 			args.push('--force');
 		}
 
-		args.push(path);
+		args.push('--', path);
 		await this.exec(args);
 	}
 

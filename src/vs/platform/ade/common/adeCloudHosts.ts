@@ -669,6 +669,7 @@ export interface IAdeCloudHostBackendService {
 	listRemotePortForwards?(authority?: string): Promise<readonly IAdeRemotePortForwardResult[]>;
 	remoteGitWorktreeList?(authority: string, projectPath: string): Promise<readonly IAdeRemoteGitWorktree[]>;
 	remoteGitWorktreeAdd?(authority: string, projectPath: string, options: IAdeRemoteGitWorktreeAddOptions): Promise<IAdeRemoteGitWorktree>;
+	remoteGitWorktreeRemove?(authority: string, projectPath: string, worktreePath: string, force?: boolean): Promise<void>;
 	remoteGitWorktreePrune?(authority: string, projectPath: string): Promise<void>;
 	remoteGitWorktreeDiskUsage?(authority: string, worktreePath: string): Promise<number>;
 }

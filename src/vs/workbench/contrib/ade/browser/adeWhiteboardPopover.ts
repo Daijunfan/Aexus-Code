@@ -5,6 +5,7 @@
 
 import { $, addDisposableListener, append, clearNode, EventType, getWindow } from '../../../../base/browser/dom.js';
 import { Disposable, DisposableStore } from '../../../../base/common/lifecycle.js';
+import { Schemas } from '../../../../base/common/network.js';
 import { joinPath } from '../../../../base/common/resources.js';
 import { URI } from '../../../../base/common/uri.js';
 import { localize } from '../../../../nls.js';
@@ -32,12 +33,15 @@ export type WhiteboardPopoverTab = 'items' | 'notes' | 'settings';
 export const AEXUS_WB_PREVIEW_DIR_NAME = 'aexus-wb-preview';
 
 export function sanitizeWhiteboardFilename(rawFilename: string | undefined): string {
-	const cleaned = (rawFilename || 'download.bin')
-		.replace(/[\\/]+/g, '_')
-		.replace(/[\0\r\n]+/g, '')
+	let cleaned = (rawFilename || 'download.bin')
+		.replace(/[<>:"/\\|?*\x00-\x1f]+/g, '_')
+		.replace(/[\s.]+$/g, '')
 		.trim();
 	if (!cleaned || /^\.+$/.test(cleaned)) {
 		return 'download.bin';
+	}
+	if (/^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i.test(cleaned)) {
+		cleaned = `_${cleaned}`;
 	}
 	return cleaned;
 }
@@ -95,7 +99,6 @@ export interface IAdeWhiteboardPopoverDelegate {
 	getTmpDirUri?(): URI | undefined;
 	onFeedback?(message: string, kind: 'ok' | 'error'): void;
 	onDidMutateWhiteboard?(): void;
-	onRequestPopOut?(projectId: string, board: IAdeWhiteboard, state: { readonly activeTab: WhiteboardPopoverTab; readonly filterTag: string }): void;
 	onOpenPreviewFile?(previewUri: URI, options?: { readonly workspaceMatchUri?: URI; readonly filename?: string; readonly diff?: boolean }): Promise<void> | void;
 }
 
@@ -113,8 +116,7 @@ export interface IAdeWhiteboardViewControllerOptions {
 }
 
 /**
- * Shared Whiteboard View Controller used by both the canvas `AdeWhiteboardPopover`
- * and the persistent split `AdeWhiteboardEditorPane`.
+ * Shared Whiteboard View Controller used by the canvas `AdeWhiteboardPopover`.
  */
 export class AdeWhiteboardViewController extends Disposable {
 	private readonly viewDisposables = this._register(new DisposableStore());
@@ -169,6 +171,7 @@ export class AdeWhiteboardViewController extends Disposable {
 		this.openProjectId = projectId;
 		this.openBoardId = boardId;
 		if (!isSameBoard) {
+			this.inspection = undefined;
 			this.activeTab = options?.initialTab ?? 'items';
 			this.filterSort = 'time';
 			this.filterType = 'all';
@@ -180,6 +183,7 @@ export class AdeWhiteboardViewController extends Disposable {
 			this.expandedNoteDetails.clear();
 			this.loadingIds.clear();
 			this.statusBanner = undefined;
+			this.render();
 		} else if (options?.initialTag !== undefined) {
 			this.filterTag = options.initialTag;
 			this.activeTab = 'items';
@@ -214,7 +218,7 @@ export class AdeWhiteboardViewController extends Disposable {
 	}
 
 	async reloadInspection(): Promise<void> {
-		if (!this.openProjectId || !this.openBoardId) {
+		if (this._store.isDisposed || !this.openProjectId || !this.openBoardId) {
 			return;
 		}
 		const seq = ++this.loadSeq;
@@ -222,7 +226,7 @@ export class AdeWhiteboardViewController extends Disposable {
 		const boardId = this.openBoardId;
 		try {
 			const res = await this.options.controlCenterService.uiInspectWhiteboard(projectId, boardId, this.buildCurrentFilter());
-			if (seq !== this.loadSeq || this.openBoardId !== boardId) {
+			if (this._store.isDisposed || seq !== this.loadSeq || this.openBoardId !== boardId) {
 				return;
 			}
 			if (!res) {
@@ -232,7 +236,7 @@ export class AdeWhiteboardViewController extends Disposable {
 			this.inspection = res;
 			this.render();
 		} catch (err) {
-			if (seq === this.loadSeq && this.openBoardId === boardId) {
+			if (!this._store.isDisposed && seq === this.loadSeq && this.openBoardId === boardId) {
 				this.statusBanner = { text: err instanceof Error ? err.message : String(err), isError: true };
 				this.render();
 			}
@@ -243,21 +247,27 @@ export class AdeWhiteboardViewController extends Disposable {
 	 * Rates an item 1..5 stars via `uiManageWhiteboardItem`.
 	 */
 	async setItemStars(boardId: string, itemId: string, stars: 1 | 2 | 3 | 4 | 5): Promise<void> {
-		if (!this.openProjectId) {
+		const projectId = this.openProjectId;
+		if (this._store.isDisposed || !projectId) {
 			return;
 		}
 		try {
 			await this.options.controlCenterService.uiManageWhiteboardItem({
-				projectId: this.openProjectId,
+				projectId,
 				boardId,
 				itemId,
 				stars,
 			});
+			if (this._store.isDisposed || this.openBoardId !== boardId) {
+				return;
+			}
 			this.options.delegate.onDidMutateWhiteboard?.();
 			await this.reloadInspection();
 		} catch (err) {
-			this.statusBanner = { text: err instanceof Error ? err.message : String(err), isError: true };
-			this.render();
+			if (!this._store.isDisposed && this.openBoardId === boardId) {
+				this.statusBanner = { text: err instanceof Error ? err.message : String(err), isError: true };
+				this.render();
+			}
 		}
 	}
 
@@ -266,7 +276,8 @@ export class AdeWhiteboardViewController extends Disposable {
 	 * via `uiConfigureWhiteboard` when the tag is not yet registered on the board.
 	 */
 	async addTagToItem(board: IAdeWhiteboard, item: IAdeBoardItemPublicSummary, rawTag: string): Promise<void> {
-		if (!this.openProjectId) {
+		const projectId = this.openProjectId;
+		if (this._store.isDisposed || !projectId) {
 			return;
 		}
 		const tag = rawTag.trim().replace(/^#+/, '').trim();
@@ -276,23 +287,28 @@ export class AdeWhiteboardViewController extends Disposable {
 		try {
 			if (!board.tag_categories.includes(tag)) {
 				await this.options.controlCenterService.uiConfigureWhiteboard({
-					projectId: this.openProjectId,
+					projectId,
 					boardId: board.board_id,
 					addTags: [tag],
 				});
 			}
 			const nextTags = item.tags.includes(tag) ? item.tags : [...item.tags, tag];
 			await this.options.controlCenterService.uiManageWhiteboardItem({
-				projectId: this.openProjectId,
+				projectId,
 				boardId: board.board_id,
 				itemId: item.item_id,
 				tags: nextTags,
 			});
+			if (this._store.isDisposed || this.openBoardId !== board.board_id) {
+				return;
+			}
 			this.options.delegate.onDidMutateWhiteboard?.();
 			await this.reloadInspection();
 		} catch (err) {
-			this.statusBanner = { text: err instanceof Error ? err.message : String(err), isError: true };
-			this.render();
+			if (!this._store.isDisposed && this.openBoardId === board.board_id) {
+				this.statusBanner = { text: err instanceof Error ? err.message : String(err), isError: true };
+				this.render();
+			}
 		}
 	}
 
@@ -300,22 +316,28 @@ export class AdeWhiteboardViewController extends Disposable {
 	 * Removes a tag from an item via `uiManageWhiteboardItem`.
 	 */
 	async removeTagFromItem(boardId: string, item: IAdeBoardItemPublicSummary, tagToRemove: string): Promise<void> {
-		if (!this.openProjectId) {
+		const projectId = this.openProjectId;
+		if (this._store.isDisposed || !projectId) {
 			return;
 		}
 		try {
 			const nextTags = item.tags.filter(t => t !== tagToRemove);
 			await this.options.controlCenterService.uiManageWhiteboardItem({
-				projectId: this.openProjectId,
+				projectId,
 				boardId,
 				itemId: item.item_id,
 				tags: nextTags,
 			});
+			if (this._store.isDisposed || this.openBoardId !== boardId) {
+				return;
+			}
 			this.options.delegate.onDidMutateWhiteboard?.();
 			await this.reloadInspection();
 		} catch (err) {
-			this.statusBanner = { text: err instanceof Error ? err.message : String(err), isError: true };
-			this.render();
+			if (!this._store.isDisposed && this.openBoardId === boardId) {
+				this.statusBanner = { text: err instanceof Error ? err.message : String(err), isError: true };
+				this.render();
+			}
 		}
 	}
 
@@ -323,22 +345,28 @@ export class AdeWhiteboardViewController extends Disposable {
 	 * Deletes an item via `uiManageWhiteboardItem({ deleteItem: true })`.
 	 */
 	async deleteItem(boardId: string, itemId: string): Promise<void> {
-		if (!this.openProjectId) {
+		const projectId = this.openProjectId;
+		if (this._store.isDisposed || !projectId) {
 			return;
 		}
 		try {
 			await this.options.controlCenterService.uiManageWhiteboardItem({
-				projectId: this.openProjectId,
+				projectId,
 				boardId,
 				itemId,
 				deleteItem: true,
 			});
+			if (this._store.isDisposed || this.openBoardId !== boardId) {
+				return;
+			}
 			this.expandedMsgDetails.delete(itemId);
 			this.options.delegate.onDidMutateWhiteboard?.();
 			await this.reloadInspection();
 		} catch (err) {
-			this.statusBanner = { text: err instanceof Error ? err.message : String(err), isError: true };
-			this.render();
+			if (!this._store.isDisposed && this.openBoardId === boardId) {
+				this.statusBanner = { text: err instanceof Error ? err.message : String(err), isError: true };
+				this.render();
+			}
 		}
 	}
 
@@ -351,18 +379,22 @@ export class AdeWhiteboardViewController extends Disposable {
 		item: IAdeBoardItemPublicSummary,
 		diffAgainstWorkspace: boolean,
 	): Promise<URI | undefined> {
-		if (!this.openProjectId || !item.file_meta) {
+		const projectId = this.openProjectId;
+		if (!projectId || !item.file_meta) {
 			return undefined;
 		}
 		const tmpDir = this.options.delegate.getTmpDirUri?.() ?? URI.file('/tmp');
 		const previewUri = buildWhiteboardPreviewUri(tmpDir, boardId, item.item_id, item.file_meta.filename);
 		try {
 			const savedPath = await this.options.controlCenterService.uiDownloadWhiteboardFile(
-				this.openProjectId,
+				projectId,
 				boardId,
 				item.item_id,
 				previewUri.fsPath,
 			);
+			if (this._store.isDisposed) {
+				return undefined;
+			}
 			const resolvedPreviewUri = savedPath ? URI.file(savedPath) : previewUri;
 			const workspaceMatchUri = diffAgainstWorkspace
 				? resolveWorkspaceMatchUri(this.options.delegate.getWorkspaceRootUri?.(), item.file_meta.filename)
@@ -388,21 +420,30 @@ export class AdeWhiteboardViewController extends Disposable {
 						options: { preserveFocus: false },
 					}, SIDE_GROUP);
 				}
+			} else {
+				throw new Error(adeBi(
+					localize('adeWbNoPreviewOpener', "No editor opener available for preview."),
+					'当前无法打开文件预览编辑器。',
+				));
 			}
 			const okMsg = adeBi(
 				localize('adeWbPreviewReady', "Opened backup preview: {0}", item.file_meta.filename),
 				'已打开备份预览：{0}',
 				item.file_meta.filename,
 			);
-			this.statusBanner = { text: okMsg, isError: false };
 			this.options.delegate.onFeedback?.(okMsg, 'ok');
-			this.render();
+			if (!this._store.isDisposed && this.openBoardId === boardId && this.openProjectId === projectId) {
+				this.statusBanner = { text: okMsg, isError: false };
+				this.render();
+			}
 			return resolvedPreviewUri;
 		} catch (err) {
 			const msg = err instanceof Error ? err.message : String(err);
-			this.statusBanner = { text: msg, isError: true };
 			this.options.delegate.onFeedback?.(msg, 'error');
-			this.render();
+			if (!this._store.isDisposed && this.openBoardId === boardId && this.openProjectId === projectId) {
+				this.statusBanner = { text: msg, isError: true };
+				this.render();
+			}
 			return undefined;
 		}
 	}
@@ -424,11 +465,18 @@ export class AdeWhiteboardViewController extends Disposable {
 	}
 
 	render(): void {
+		if (this._store.isDisposed) {
+			return;
+		}
 		this.viewDisposables.clear();
 		clearNode(this.options.container);
 		const insp = this.inspection;
 		if (!insp) {
-			append(this.options.container, $('.ade-wb-pop-loading', {}, adeBi(localize('adeWbLoading', "Loading whiteboard…"), '正在加载白板…')));
+			if (this.statusBanner) {
+				append(this.options.container, $(`.ade-wb-status-banner${this.statusBanner.isError ? '.is-error' : ''}`, {}, this.statusBanner.text));
+			} else {
+				append(this.options.container, $('.ade-wb-pop-loading', {}, adeBi(localize('adeWbLoading', "Loading whiteboard…"), '正在加载白板…')));
+			}
 			return;
 		}
 		const board = insp.board;
@@ -446,23 +494,6 @@ export class AdeWhiteboardViewController extends Disposable {
 		append(titleWrap, $('span.ade-orch-wb-ptr-tag', {}, `@${board.storage_host}`));
 
 		const headActions = append(head, $('.ade-wb-head-actions'));
-		if (this.options.mode === 'popover' && this.options.delegate.onRequestPopOut) {
-			const popOutBtn = append(headActions, $('button.ade-mission-icon-btn', {
-				type: 'button',
-				'data-ade-wb-popout': 'true',
-				title: adeBi(localize('adeWbPopOutTip', "Open in Persistent Editor Split"), '在持久化分屏编辑器中打开'),
-			})) as HTMLButtonElement;
-			append(popOutBtn, $('span.codicon.codicon-open-in-product'));
-			this.viewDisposables.add(addDisposableListener(popOutBtn, EventType.CLICK, () => {
-				if (this.openProjectId) {
-					this.options.delegate.onRequestPopOut?.(this.openProjectId, board, {
-						activeTab: this.activeTab,
-						filterTag: this.filterTag,
-					});
-					this.options.onRequestClose?.();
-				}
-			}));
-		}
 
 		if (this.options.mode === 'editor') {
 			const refreshBtn = append(headActions, $('button.ade-mission-icon-btn', {
@@ -704,18 +735,26 @@ export class AdeWhiteboardViewController extends Disposable {
 			? adeBi(localize('adeWbUnpinBtn', "Unpin"), '取消置顶')
 			: adeBi(localize('adeWbPinBtn', "Pin"), '置顶'))) as HTMLButtonElement;
 		this.viewDisposables.add(addDisposableListener(pinBtn, EventType.CLICK, () => {
-			if (!this.openProjectId) {
+			const projectId = this.openProjectId;
+			const boardId = board.board_id;
+			if (!projectId) {
 				return;
 			}
 			void this.options.controlCenterService.uiManageWhiteboardItem({
-				projectId: this.openProjectId,
-				boardId: board.board_id,
+				projectId,
+				boardId,
 				itemId: item.item_id,
 				pin: !item.is_pinned,
 			}).then(() => {
 				this.options.delegate.onDidMutateWhiteboard?.();
+				if (this._store.isDisposed || this.openBoardId !== boardId || this.openProjectId !== projectId) {
+					return;
+				}
 				return this.reloadInspection();
 			}).catch(err => {
+				if (this._store.isDisposed || this.openBoardId !== boardId || this.openProjectId !== projectId) {
+					return;
+				}
 				this.statusBanner = { text: err instanceof Error ? err.message : String(err), isError: true };
 				this.render();
 			});
@@ -825,55 +864,68 @@ export class AdeWhiteboardViewController extends Disposable {
 	}
 
 	private async loadMsgDetail(boardId: string, itemId: string): Promise<void> {
-		if (!this.openProjectId || this.loadingIds.has(itemId)) {
+		const projectId = this.openProjectId;
+		if (!projectId || this.loadingIds.has(itemId)) {
 			return;
 		}
 		this.loadingIds.add(itemId);
 		this.render();
 		try {
-			const detail = await this.options.controlCenterService.uiReadWhiteboardItemDetail(this.openProjectId, boardId, itemId);
+			const detail = await this.options.controlCenterService.uiReadWhiteboardItemDetail(projectId, boardId, itemId);
 			this.loadingIds.delete(itemId);
-			if (this.openBoardId !== boardId) {
+			if (this._store.isDisposed || this.openBoardId !== boardId || this.openProjectId !== projectId) {
 				return;
 			}
 			this.expandedMsgDetails.set(itemId, detail ?? '');
 			this.render();
 		} catch (err) {
 			this.loadingIds.delete(itemId);
+			if (this._store.isDisposed || this.openBoardId !== boardId || this.openProjectId !== projectId) {
+				return;
+			}
 			this.statusBanner = { text: err instanceof Error ? err.message : String(err), isError: true };
 			this.render();
 		}
 	}
 
 	private async handleDownloadFile(boardId: string, item: IAdeBoardItemPublicSummary): Promise<void> {
-		if (!this.openProjectId || !item.file_meta) {
+		const projectId = this.openProjectId;
+		if (!projectId || !item.file_meta) {
 			return;
 		}
 		let destPath: string | undefined;
 		if (this.options.fileDialogService) {
-			const defaultDir = await this.options.fileDialogService.defaultFolderPath();
+			const defaultDir = await this.options.fileDialogService.defaultFolderPath(Schemas.file);
+			if (this._store.isDisposed) {
+				return;
+			}
 			const safeFilename = sanitizeWhiteboardFilename(item.file_meta.filename);
 			const defaultUri = URI.joinPath(defaultDir, safeFilename);
 			const picked = await this.options.fileDialogService.showSaveDialog({
 				title: adeBi(localize('adeWbSaveBackupTitle', "Save Whiteboard Backup File"), '保存白板备份文件'),
 				defaultUri,
+				availableFileSystems: [Schemas.file],
 			});
 			destPath = picked?.fsPath;
 		}
-		if (!destPath) {
+		if (!destPath || this._store.isDisposed) {
 			return;
 		}
 		try {
-			const saved = await this.options.controlCenterService.uiDownloadWhiteboardFile(this.openProjectId, boardId, item.item_id, destPath);
+			const saved = await this.options.controlCenterService.uiDownloadWhiteboardFile(projectId, boardId, item.item_id, destPath);
 			const okMsg = adeBi(localize('adeWbSavedFileMsg', "Saved backup to {0}", saved), '备份文件已保存至 {0}', saved);
-			this.statusBanner = { text: okMsg, isError: false };
 			this.options.delegate.onFeedback?.(okMsg, 'ok');
-			this.render();
+			if (!this._store.isDisposed && this.openBoardId === boardId && this.openProjectId === projectId) {
+				this.statusBanner = { text: okMsg, isError: false };
+				this.render();
+			}
 		} catch (err) {
 			const msg = err instanceof Error ? err.message : String(err);
-			this.statusBanner = { text: msg, isError: true };
 			this.options.delegate.onFeedback?.(msg, 'error');
-			this.render();
+			if (!this._store.isDisposed && this.openBoardId === boardId && this.openProjectId === projectId) {
+				this.statusBanner = { text: msg, isError: true };
+				this.render();
+			}
 		}
 	}
 
@@ -932,21 +984,25 @@ export class AdeWhiteboardViewController extends Disposable {
 	}
 
 	private async loadNoteDetail(boardId: string, noteId: string): Promise<void> {
-		if (!this.openProjectId || this.loadingIds.has(noteId)) {
+		const projectId = this.openProjectId;
+		if (!projectId || this.loadingIds.has(noteId)) {
 			return;
 		}
 		this.loadingIds.add(noteId);
 		this.render();
 		try {
-			const text = await this.options.controlCenterService.uiReadWhiteboardNoteDetail(this.openProjectId, boardId, noteId);
+			const text = await this.options.controlCenterService.uiReadWhiteboardNoteDetail(projectId, boardId, noteId);
 			this.loadingIds.delete(noteId);
-			if (this.openBoardId !== boardId) {
+			if (this._store.isDisposed || this.openBoardId !== boardId || this.openProjectId !== projectId) {
 				return;
 			}
 			this.expandedNoteDetails.set(noteId, text ?? '');
 			this.render();
 		} catch (err) {
 			this.loadingIds.delete(noteId);
+			if (this._store.isDisposed || this.openBoardId !== boardId || this.openProjectId !== projectId) {
+				return;
+			}
 			this.statusBanner = { text: err instanceof Error ? err.message : String(err), isError: true };
 			this.render();
 		}
@@ -1033,27 +1089,35 @@ export class AdeWhiteboardViewController extends Disposable {
 		}, adeBi(localize('adeWbApplyConfigBtn', "Save & Migrate Storage"), '保存配置（异机自动后台 CAS 搬迁）'))) as HTMLButtonElement;
 
 		this.viewDisposables.add(addDisposableListener(saveBtn, EventType.CLICK, () => {
-			if (!this.openProjectId) {
+			const projectId = this.openProjectId;
+			const boardId = board.board_id;
+			if (!projectId) {
 				return;
 			}
 			const nextName = nameInput.value.trim();
 			const nextHost = hostSel.value;
 			saveBtn.disabled = true;
 			void this.options.controlCenterService.uiConfigureWhiteboard({
-				projectId: this.openProjectId,
-				boardId: board.board_id,
+				projectId,
+				boardId,
 				...(nextName && nextName !== board.name ? { name: nextName } : {}),
 				...((nextHost !== board.storage_host || board.migration_state === 'idle' || board.migration_state === 'failed')
 					? { targetStorageHost: nextHost }
 					: {}),
 			}).then(() => {
+				this.options.delegate.onDidMutateWhiteboard?.();
+				if (this._store.isDisposed || this.openBoardId !== boardId || this.openProjectId !== projectId) {
+					return;
+				}
 				this.statusBanner = {
 					text: adeBi(localize('adeWbSavedConfigOk', "Whiteboard configuration updated."), '白板配置已更新。'),
 					isError: false,
 				};
-				this.options.delegate.onDidMutateWhiteboard?.();
 				return this.reloadInspection();
 			}).catch(err => {
+				if (this._store.isDisposed || this.openBoardId !== boardId || this.openProjectId !== projectId) {
+					return;
+				}
 				saveBtn.disabled = false;
 				this.statusBanner = { text: err instanceof Error ? err.message : String(err), isError: true };
 				this.render();
@@ -1075,17 +1139,25 @@ export class AdeWhiteboardViewController extends Disposable {
 				'data-ade-wb-remove-board-tag': tag,
 			}, '×')) as HTMLButtonElement;
 			this.viewDisposables.add(addDisposableListener(delTagBtn, EventType.CLICK, () => {
-				if (!this.openProjectId) {
+				const projectId = this.openProjectId;
+				const boardId = board.board_id;
+				if (!projectId) {
 					return;
 				}
 				void this.options.controlCenterService.uiConfigureWhiteboard({
-					projectId: this.openProjectId,
-					boardId: board.board_id,
+					projectId,
+					boardId,
 					removeTags: [tag],
 				}).then(() => {
 					this.options.delegate.onDidMutateWhiteboard?.();
+					if (this._store.isDisposed || this.openBoardId !== boardId || this.openProjectId !== projectId) {
+						return;
+					}
 					return this.reloadInspection();
 				}).catch(err => {
+					if (this._store.isDisposed || this.openBoardId !== boardId || this.openProjectId !== projectId) {
+						return;
+					}
 					this.statusBanner = { text: err instanceof Error ? err.message : String(err), isError: true };
 					this.render();
 				});
@@ -1102,7 +1174,9 @@ export class AdeWhiteboardViewController extends Disposable {
 			'data-ade-wb-add-board-tag-btn': 'true',
 		}, adeBi(localize('adeWbAddTagBtn', "Add Tag"), '添加标签'))) as HTMLButtonElement;
 		const commitBoardTag = () => {
-			if (!this.openProjectId) {
+			const projectId = this.openProjectId;
+			const boardId = board.board_id;
+			if (!projectId) {
 				return;
 			}
 			const nextTag = newTagInput.value.trim().replace(/^#+/, '').trim();
@@ -1111,13 +1185,19 @@ export class AdeWhiteboardViewController extends Disposable {
 			}
 			newTagInput.value = '';
 			void this.options.controlCenterService.uiConfigureWhiteboard({
-				projectId: this.openProjectId,
-				boardId: board.board_id,
+				projectId,
+				boardId,
 				addTags: [nextTag],
 			}).then(() => {
 				this.options.delegate.onDidMutateWhiteboard?.();
+				if (this._store.isDisposed || this.openBoardId !== boardId || this.openProjectId !== projectId) {
+					return;
+				}
 				return this.reloadInspection();
 			}).catch(err => {
+				if (this._store.isDisposed || this.openBoardId !== boardId || this.openProjectId !== projectId) {
+					return;
+				}
 				this.statusBanner = { text: err instanceof Error ? err.message : String(err), isError: true };
 				this.render();
 			});
@@ -1150,14 +1230,21 @@ export class AdeWhiteboardViewController extends Disposable {
 			'data-ade-wb-delete-btn': board.board_id,
 		}, adeBi(localize('adeWbDeleteBoardBtn', "Delete Whiteboard"), '删除白板并回收备份文件'))) as HTMLButtonElement;
 		this.viewDisposables.add(addDisposableListener(delBtn, EventType.CLICK, () => {
-			if (!this.openProjectId) {
+			const projectId = this.openProjectId;
+			const boardId = board.board_id;
+			if (!projectId) {
 				return;
 			}
 			delBtn.disabled = true;
-			void this.options.controlCenterService.uiDeleteWhiteboard(this.openProjectId, board.board_id).then(() => {
+			void this.options.controlCenterService.uiDeleteWhiteboard(projectId, boardId).then(() => {
 				this.options.delegate.onDidMutateWhiteboard?.();
-				this.options.onRequestClose?.();
+				if (!this._store.isDisposed && this.openBoardId === boardId && this.openProjectId === projectId) {
+					this.options.onRequestClose?.();
+				}
 			}).catch(err => {
+				if (this._store.isDisposed || this.openBoardId !== boardId || this.openProjectId !== projectId) {
+					return;
+				}
 				delBtn.disabled = false;
 				this.statusBanner = { text: err instanceof Error ? err.message : String(err), isError: true };
 				this.render();
@@ -1225,10 +1312,10 @@ export class AdeWhiteboardPopover extends Disposable {
 			if (target && this.popoverEl.contains(target)) {
 				return;
 			}
-			if (target instanceof Element && target.closest('[data-ade-select-portal="true"]')) {
+			if (target instanceof win.Element && target.closest('[data-ade-select-portal="true"]')) {
 				return;
 			}
-			if (target instanceof Element && (target.closest('.ade-mission-node.kind-whiteboard') || target.closest('.ade-mission-edge-group.is-whiteboard-link'))) {
+			if (target instanceof win.Element && (target.closest('.ade-mission-node.kind-whiteboard') || target.closest('.ade-mission-edge-group.is-whiteboard-link'))) {
 				return;
 			}
 			this.close();
@@ -1236,6 +1323,7 @@ export class AdeWhiteboardPopover extends Disposable {
 	}
 
 	override dispose(): void {
+		this.close();
 		this.popoverEl.remove();
 		super.dispose();
 	}
@@ -1287,6 +1375,15 @@ export class AdeWhiteboardPopover extends Disposable {
 		const snap = this.delegate.getProjectSnapshot();
 		if (snap && !snap.whiteboards.some(w => w.board_id === this.controller.boardId)) {
 			this.close();
+			return;
+		}
+		// Avoid wiping active input/focus or open select portals when an unrelated background agent updates the snapshot.
+		const win = getWindow(this.popoverEl);
+		const activeEl = win.document.activeElement;
+		if (activeEl && this.popoverEl.contains(activeEl) && /^(INPUT|TEXTAREA|SELECT)$/.test(activeEl.tagName)) {
+			return;
+		}
+		if (this.bodyEl.querySelector('[data-ade-select-portal="true"]')) {
 			return;
 		}
 		void this.controller.reloadInspection();

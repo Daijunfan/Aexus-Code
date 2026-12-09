@@ -529,9 +529,11 @@ export function renderCreateAgentCascadePopover(
 		syncEffortsForCurrentModel();
 	};
 
+	let engineLoadSeq = 0;
 	const refreshEnginesForHost = async (targetHost: string) => {
+		const seq = ++engineLoadSeq;
 		const probedList = await hostCatalog.probeControlCenterEngines(targetHost);
-		if (popoverDisposables.isDisposed || effortPillsDisposables.isDisposed) {
+		if (seq !== engineLoadSeq || popoverDisposables.isDisposed || effortPillsDisposables.isDisposed) {
 			return;
 		}
 		const discoveredShorts: string[] = [];
@@ -867,9 +869,11 @@ export function renderEditAgentPopover(
 		syncEffortsForCurrentModel();
 	};
 
+	let engineLoadSeq = 0;
 	const loadEnginesForHost = async (targetHost: string, preserveCurrentModel: boolean) => {
+		const seq = ++engineLoadSeq;
 		const probedList = await hostCatalog.probeControlCenterEngines(targetHost || 'local');
-		if (popoverDisposables.isDisposed || effortPillsDisposables.isDisposed) {
+		if (seq !== engineLoadSeq || popoverDisposables.isDisposed || effortPillsDisposables.isDisposed) {
 			return;
 		}
 		const discoveredShorts: string[] = [];

@@ -778,7 +778,7 @@ function createImageElements(resource: URI | undefined, name: string, fullName: 
 		iconElement.classList.add(...ThemeIcon.asClassNameArray(icon));
 		return dom.$('div.chat-attached-context-pill', {}, iconElement);
 	};
-	const supportsVision = modelSupportsVision(currentLanguageModel);
+	const supportsVision = !currentLanguageModel || modelSupportsVision(currentLanguageModel);
 	const warningIcon = useCompactWarningIcon ? Codicon.warningCompact : Codicon.warning;
 	const pillIcon = createPillIcon(supportsVision ? Codicon.fileMediaCompact : warningIcon);
 	const textLabel = dom.$('span.chat-attached-context-custom-text', {}, name);

@@ -20,7 +20,6 @@ import {
 	RemotePortForwardHandle,
 	remotePathToFileUrl,
 	resolveRemoteRealpath,
-	spawnRemoteEngine,
 	terminateRemotePersistentSession,
 	terminateRemotePersistentSessionsByPrefix,
 } from './cloudTransport';
@@ -196,6 +195,9 @@ function loopbackHttpOpenStream(
 		}, res => {
 			activeRes = res;
 			settled = true;
+			res.on('error', () => {
+				close();
+			});
 			const status = res.statusCode ?? 500;
 			resolve({
 				ok: status >= 200 && status < 300,
@@ -434,6 +436,7 @@ interface SharedServerSlot {
 	tunnel?: RemotePortForwardHandle;
 	endpoint?: Promise<string>;
 	remotePersistentId?: string;
+	spawnedAgentToken?: string;
 	readonly password: string;
 	readonly identity: AgentChildIdentity;
 	readonly autoApprove: boolean;
@@ -450,7 +453,7 @@ abstract class SharedServerRuntime implements EngineRuntime {
 	private readonly changed = new vscode.EventEmitter<readonly NativeSession[]>();
 	readonly onDidChangeSessions = this.changed.event;
 	protected readonly knownSessions = new Map<string, NativeSession>();
-	private readonly capabilityCache = new Map<string, { expiresAt: number; value: EngineRuntimeCapabilities }>();
+	private readonly capabilityCache = new Map<string, { expiresAt: number; full: boolean; value: EngineRuntimeCapabilities }>();
 	private readonly capabilityPending = new Map<string, Promise<EngineRuntimeCapabilities>>();
 	private readonly thinkingLevelsByModel: Record<string, string[]> = {};
 	private readonly lastTurnUsageBySession = new Map<string, EngineTurnTokenUsage>();
@@ -524,24 +527,31 @@ abstract class SharedServerRuntime implements EngineRuntime {
 
 	private ensureServerSlot(key: string, identity: AgentChildIdentity, autoApprove: boolean, cwd?: string): SharedServerSlot {
 		let slot = this.servers.get(key);
-		if (slot && identity.agentToken && slot.identity.agentToken !== identity.agentToken) {
-			slot.child?.kill();
+		if (slot && (
+			(identity.agentToken && (slot.spawnedAgentToken ?? slot.identity.agentToken) !== identity.agentToken)
+			|| Boolean(slot.identity.pureWorker) !== Boolean(identity.pureWorker)
+		)) {
+			slot.tunnel?.dispose();
+			slot.tunnel = undefined;
+			if (slot.child) {
+				stopEngine(slot.child);
+			}
 			this.disposeSlotRemote(slot);
 			this.servers.delete(key);
 			slot = undefined;
 		}
 		if (!slot) {
-			slot = { password: randomBytes(24).toString('hex'), identity, autoApprove, cwd };
+			slot = { password: randomBytes(24).toString('hex'), identity, autoApprove, cwd, spawnedAgentToken: identity.agentToken };
 			this.servers.set(key, slot);
 		}
 		return slot;
 	}
 
-	private async tryRequest<T>(route: string, cwd: string, timeoutMs = 4000): Promise<T | undefined> {
+	private async tryRequest<T>(route: string, cwd: string, timeoutMs = 4000, serverKey = SHARED_PURE_SERVER_KEY): Promise<T | undefined> {
 		const controller = new AbortController();
 		const timer = setTimeout(() => controller.abort(), timeoutMs);
 		try {
-			return await this.request<T>(route, cwd, 'GET', undefined, controller.signal);
+			return await this.request<T>(route, cwd, 'GET', undefined, controller.signal, serverKey);
 		} catch {
 			return undefined;
 		} finally {
@@ -568,25 +578,27 @@ abstract class SharedServerRuntime implements EngineRuntime {
 		}
 	}
 
-	private async serverInfo(cwd: string): Promise<EngineRuntimeCapabilities> {
-		const cached = this.capabilityCache.get(cwd);
-		if (cached && cached.expiresAt > Date.now()) {
+	private async serverInfo(cwd: string, serverKey = SHARED_PURE_SERVER_KEY): Promise<EngineRuntimeCapabilities> {
+		const cacheKey = `${serverKey}\0${cwd}`;
+		const hasLiveServer = Boolean(this.servers.get(serverKey)?.endpoint);
+		const cached = this.capabilityCache.get(cacheKey);
+		if (cached && cached.expiresAt > Date.now() && (!hasLiveServer || cached.full)) {
 			return cached.value;
 		}
-		const pending = this.capabilityPending.get(cwd);
+		const pending = this.capabilityPending.get(cacheKey);
 		if (pending) {
 			return pending;
 		}
 		const load = (async (): Promise<EngineRuntimeCapabilities> => {
 			// Fast path: run `<kilo|opencode> models` (~100ms, ANSI-stripped) before cold-spawning `<kilo|opencode> serve`!
 			const fastModels = await this.probeCliModelsFast(cwd);
-			const hasLiveSharedServer = Boolean(this.servers.get(SHARED_PURE_SERVER_KEY)?.endpoint);
-			if (fastModels && fastModels.length > 0 && !hasLiveSharedServer) {
+			const liveNow = Boolean(this.servers.get(serverKey)?.endpoint);
+			if (fastModels && fastModels.length > 0 && !liveNow) {
 				const value: EngineRuntimeCapabilities = {
 					defaultModel: fastModels[0]?.id,
 					models: fastModels.map(m => ({ ...m })),
 				};
-				this.capabilityCache.set(cwd, { expiresAt: Date.now() + 15_000, value });
+				this.capabilityCache.set(cacheKey, { expiresAt: Date.now() + 15_000, full: false, value });
 				return {
 					defaultModel: value.defaultModel,
 					models: value.models?.map(m => ({ ...m })),
@@ -594,9 +606,9 @@ abstract class SharedServerRuntime implements EngineRuntime {
 			}
 
 			const [providers, agents, commands] = await Promise.all([
-				this.tryRequest<unknown>('/config/providers', cwd, 8000),
-				this.tryRequest<unknown>('/agent', cwd, 6000),
-				this.tryRequest<unknown>('/command', cwd, 6000),
+				this.tryRequest<unknown>('/config/providers', cwd, 8000, serverKey),
+				this.tryRequest<unknown>('/agent', cwd, 6000, serverKey),
+				this.tryRequest<unknown>('/command', cwd, 6000, serverKey),
 			]);
 			const providerCatalog = providers !== undefined ? extractProviderCatalog(providers) : undefined;
 			const serverModels = providerCatalog?.models;
@@ -648,7 +660,7 @@ abstract class SharedServerRuntime implements EngineRuntime {
 			};
 			const hasData = Boolean((mergedModels && mergedModels.length > 0) || (modes && modes.length > 0) || (cmds && cmds.length > 0));
 			const ttl = hasData ? 15_000 : 2_000;
-			this.capabilityCache.set(cwd, { expiresAt: Date.now() + ttl, value });
+			this.capabilityCache.set(cacheKey, { expiresAt: Date.now() + ttl, full: true, value });
 			return {
 				defaultModel: value.defaultModel,
 				models: value.models?.map(m => ({ ...m })),
@@ -663,11 +675,13 @@ abstract class SharedServerRuntime implements EngineRuntime {
 					: {}),
 			};
 		})();
-		this.capabilityPending.set(cwd, load);
+		this.capabilityPending.set(cacheKey, load);
 		try {
 			return await load;
 		} finally {
-			this.capabilityPending.delete(cwd);
+			if (this.capabilityPending.get(cacheKey) === load) {
+				this.capabilityPending.delete(cacheKey);
+			}
 		}
 	}
 
@@ -675,7 +689,7 @@ abstract class SharedServerRuntime implements EngineRuntime {
 		return this.serverInfo(cwd);
 	}
 
-	private async resolveModel(requested: string | undefined, cwd: string): Promise<KiloModelSelection | undefined> {
+	private async resolveModel(requested: string | undefined, cwd: string, serverKey = SHARED_PURE_SERVER_KEY): Promise<KiloModelSelection | undefined> {
 		const value = requested?.trim();
 		if (!value || value === 'default') {
 			return undefined;
@@ -684,7 +698,7 @@ abstract class SharedServerRuntime implements EngineRuntime {
 		if (separator > 0 && separator < value.length - 1) {
 			return { providerID: value.slice(0, separator), modelID: value.slice(separator + 1) };
 		}
-		const info = await this.serverInfo(cwd);
+		const info = await this.serverInfo(cwd, serverKey);
 		const match = (info.models ?? []).find(model => model.id === value || model.id.endsWith(`/${value}`));
 		if (!match) {
 			return undefined;
@@ -693,12 +707,12 @@ abstract class SharedServerRuntime implements EngineRuntime {
 		return index > 0 ? { providerID: match.id.slice(0, index), modelID: match.id.slice(index + 1) } : undefined;
 	}
 
-	private async currentModel(cwd: string, requested: string | undefined): Promise<KiloModelSelection | undefined> {
-		const resolved = await this.resolveModel(requested, cwd);
+	private async currentModel(cwd: string, requested: string | undefined, serverKey = SHARED_PURE_SERVER_KEY): Promise<KiloModelSelection | undefined> {
+		const resolved = await this.resolveModel(requested, cwd, serverKey);
 		if (resolved) {
 			return resolved;
 		}
-		const info = await this.serverInfo(cwd);
+		const info = await this.serverInfo(cwd, serverKey);
 		const first = info.models?.[0]?.id;
 		if (!first) {
 			return undefined;
@@ -719,12 +733,12 @@ abstract class SharedServerRuntime implements EngineRuntime {
 		return [mode];
 	}
 
-	private async resolveMode(requested: string | undefined, cwd: string): Promise<string | undefined> {
+	private async resolveMode(requested: string | undefined, cwd: string, serverKey = SHARED_PURE_SERVER_KEY): Promise<string | undefined> {
 		const value = requested?.trim();
 		if (!value || value === 'default') {
 			return undefined;
 		}
-		const info = await this.serverInfo(cwd);
+		const info = await this.serverInfo(cwd, serverKey);
 		const available = (info.modes ?? []).map(mode => mode.id);
 		for (const alias of this.modeAliases(value.toLowerCase())) {
 			const match = available.find(id => id.toLowerCase() === alias);
@@ -802,38 +816,38 @@ abstract class SharedServerRuntime implements EngineRuntime {
 		stream.progress(vscode.l10n.t('{0} is running {1}…', this.name, part.tool));
 	}
 
-	private async compactSession(session: NativeSession, stream: vscode.ChatResponseStream, options: EngineSendOptions | undefined, signal: AbortSignal): Promise<void> {
+	private async compactSession(session: NativeSession, stream: vscode.ChatResponseStream, options: EngineSendOptions | undefined, signal: AbortSignal, serverKey: string): Promise<void> {
 		if (session.unmaterialized) {
 			stream.markdown(vscode.l10n.t('This session has no messages to compact yet.'));
 			return;
 		}
-		const messages = await this.request<KiloMessage[]>(`/session/${encodeURIComponent(session.id)}/message`, session.cwd, 'GET', undefined, signal).catch(() => [] as KiloMessage[]);
+		const messages = await this.request<KiloMessage[]>(`/session/${encodeURIComponent(session.id)}/message`, session.cwd, 'GET', undefined, signal, serverKey).catch(() => [] as KiloMessage[]);
 		if (messages.length === 0) {
 			stream.markdown(vscode.l10n.t('This session has no messages to compact yet.'));
 			return;
 		}
 		const model = await this.currentModel(session.cwd, options?.model);
-		await this.request(`/session/${encodeURIComponent(session.id)}/summarize`, session.cwd, 'POST', model ? { providerID: model.providerID, modelID: model.modelID } : {}, signal);
+		await this.request(`/session/${encodeURIComponent(session.id)}/summarize`, session.cwd, 'POST', model ? { providerID: model.providerID, modelID: model.modelID } : {}, signal, serverKey);
 		stream.markdown(vscode.l10n.t('Compacted the conversation to free up context.'));
 	}
 
-	private async undoSession(session: NativeSession, stream: vscode.ChatResponseStream, signal: AbortSignal): Promise<void> {
+	private async undoSession(session: NativeSession, stream: vscode.ChatResponseStream, signal: AbortSignal, serverKey: string): Promise<void> {
 		if (session.unmaterialized) {
 			stream.markdown(vscode.l10n.t('There is nothing to undo in this session yet.'));
 			return;
 		}
-		const messages = await this.request<KiloMessage[]>(`/session/${encodeURIComponent(session.id)}/message`, session.cwd, 'GET', undefined, signal);
+		const messages = await this.request<KiloMessage[]>(`/session/${encodeURIComponent(session.id)}/message`, session.cwd, 'GET', undefined, signal, serverKey);
 		const last = messages.at(-1);
 		if (!last) {
 			stream.markdown(vscode.l10n.t('There is nothing to undo in this session yet.'));
 			return;
 		}
-		await this.request(`/session/${encodeURIComponent(session.id)}/revert`, session.cwd, 'POST', { messageID: last.info.id }, signal);
+		await this.request(`/session/${encodeURIComponent(session.id)}/revert`, session.cwd, 'POST', { messageID: last.info.id }, signal, serverKey);
 		stream.markdown(vscode.l10n.t('Reverted the last message ({0}).', last.info.id.slice(0, 8)));
 	}
 
-	private async showMcpServers(session: NativeSession, stream: vscode.ChatResponseStream, signal: AbortSignal): Promise<void> {
-		const servers = extractMcpServers(await this.request<unknown>('/mcp', session.cwd, 'GET', undefined, signal));
+	private async showMcpServers(session: NativeSession, stream: vscode.ChatResponseStream, signal: AbortSignal, serverKey: string): Promise<void> {
+		const servers = extractMcpServers(await this.request<unknown>('/mcp', session.cwd, 'GET', undefined, signal, serverKey));
 		if (servers.length === 0) {
 			stream.markdown(vscode.l10n.t('No MCP servers are configured for this workspace.'));
 			return;
@@ -844,7 +858,7 @@ abstract class SharedServerRuntime implements EngineRuntime {
 		stream.markdown([header, divider, ...rows].join('\n'));
 	}
 
-	private cancellationSignal(token: vscode.CancellationToken): { signal: AbortSignal; dispose: () => void } {
+	protected cancellationSignal(token: vscode.CancellationToken): { signal: AbortSignal; dispose: () => void } {
 		const controller = new AbortController();
 		const subscription = token.onCancellationRequested(() => controller.abort());
 		return { signal: controller.signal, dispose: () => subscription.dispose() };
@@ -861,6 +875,7 @@ abstract class SharedServerRuntime implements EngineRuntime {
 		}
 		const cancellation = this.cancellationSignal(token);
 		const sessionId = encodeURIComponent(session.id);
+		const serverKey = this.sessionServerKeys.get(session.id) ?? this.resolveServerDescriptor(session.id, options, session.cwd).key;
 		try {
 			switch (name) {
 				case 'compact':
@@ -868,11 +883,11 @@ abstract class SharedServerRuntime implements EngineRuntime {
 					if (argsText.trim()) {
 						stream.markdown(vscode.l10n.t('Compaction ignores additional instructions; compacting the conversation now.'));
 					}
-					await this.compactSession(session, stream, options, cancellation.signal);
+					await this.compactSession(session, stream, options, cancellation.signal, serverKey);
 					return true;
 				}
 				case 'undo': {
-					await this.undoSession(session, stream, cancellation.signal);
+					await this.undoSession(session, stream, cancellation.signal, serverKey);
 					return true;
 				}
 				case 'redo': {
@@ -880,7 +895,7 @@ abstract class SharedServerRuntime implements EngineRuntime {
 						stream.markdown(vscode.l10n.t('There is nothing to redo in this session yet.'));
 						return true;
 					}
-					await this.request(`/session/${sessionId}/unrevert`, session.cwd, 'POST', {}, cancellation.signal);
+					await this.request(`/session/${sessionId}/unrevert`, session.cwd, 'POST', {}, cancellation.signal, serverKey);
 					stream.markdown(vscode.l10n.t('Restored the most recently reverted messages.'));
 					return true;
 				}
@@ -889,7 +904,7 @@ abstract class SharedServerRuntime implements EngineRuntime {
 						stream.markdown(vscode.l10n.t('Send a message before sharing this session.'));
 						return true;
 					}
-					const shared = await this.request<KiloSession>(`/session/${sessionId}/share`, session.cwd, 'POST', {}, cancellation.signal);
+					const shared = await this.request<KiloSession>(`/session/${sessionId}/share`, session.cwd, 'POST', {}, cancellation.signal, serverKey);
 					const url = shared?.share?.url;
 					stream.markdown(url
 						? vscode.l10n.t('This session is shared at {0}', url)
@@ -901,12 +916,12 @@ abstract class SharedServerRuntime implements EngineRuntime {
 						stream.markdown(vscode.l10n.t('This session is not shared.'));
 						return true;
 					}
-					await this.request(`/session/${sessionId}/share`, session.cwd, 'DELETE', undefined, cancellation.signal);
+					await this.request(`/session/${sessionId}/share`, session.cwd, 'DELETE', undefined, cancellation.signal, serverKey);
 					stream.markdown(vscode.l10n.t('Stopped sharing this session.'));
 					return true;
 				}
 				case 'mcp': {
-					await this.showMcpServers(session, stream, cancellation.signal);
+					await this.showMcpServers(session, stream, cancellation.signal, serverKey);
 					return true;
 				}
 			}
@@ -917,66 +932,98 @@ abstract class SharedServerRuntime implements EngineRuntime {
 	}
 
 	private getEndpoint(serverKey = SHARED_PURE_SERVER_KEY, identity?: AgentChildIdentity, autoApprove = isAutonomousModeEnabled(), cwd?: string): Promise<{ readonly url: string; readonly password: string }> {
+		const existingSlot = identity === undefined ? this.servers.get(serverKey) : undefined;
+		const effectiveIdentity = identity ?? existingSlot?.identity ?? { sessionId: `${this.id}-pure`, pureWorker: true };
 		const slot = this.ensureServerSlot(
 			serverKey,
-			identity ?? { sessionId: `${this.id}-pure`, pureWorker: true },
-			autoApprove,
-			cwd,
+			effectiveIdentity,
+			existingSlot?.autoApprove ?? autoApprove,
+			cwd ?? existingSlot?.cwd,
 		);
 		if (!slot.endpoint) {
 			slot.endpoint = (async () => {
+				const serverPasswordKey = `${this.envPrefix}_SERVER_PASSWORD`;
 				const childEnv = this.remoteTarget
-					? await prepareRemoteAgentChildEnv(this.remoteTarget, slot.identity)
+					? await prepareRemoteAgentChildEnv(this.remoteTarget, slot.identity, process.env, { [serverPasswordKey]: slot.password })
 					: await prepareAgentChildEnv(slot.identity);
+				if (this.servers.get(serverKey) !== slot) {
+					throw new Error(`${this.name} server slot was evicted before startup.`);
+				}
+				slot.spawnedAgentToken = childEnv.ADE_AGENT_TOKEN || childEnv.AEXUS_RESOLVED_AGENT_TOKEN || slot.identity.agentToken;
 				const serverEnv: NodeJS.ProcessEnv = {
 					...childEnv,
 					[`${this.envPrefix}_SERVER_USERNAME`]: 'aexus',
-					[`${this.envPrefix}_SERVER_PASSWORD`]: slot.password,
+					...(!this.remoteTarget || !childEnv.AEXUS_REMOTE_SECRET_ENV_FILE ? { [serverPasswordKey]: slot.password } : {}),
 					[`${this.envPrefix}_PERMISSION`]: slot.autoApprove ? '{"*":"allow"}' : '{"*":"ask"}',
 				};
 				const remoteTarget = this.remoteTarget;
-				const remotePersistentId = remoteTarget && remoteTarget.os !== 'windows' && serverKey !== SHARED_PURE_SERVER_KEY
-					? `${buildRemotePersistentPrefix(this.id, slot.identity.sessionId || serverKey)}-${randomUUID().slice(0, 8)}`
-					: undefined;
+				const persistentOwnerId = slot.identity.projectId && slot.identity.agentId
+					? `ade-${slot.identity.projectId}-${slot.identity.agentId}`
+					: (slot.identity.sessionId || serverKey);
+				const remotePersistentId = slot.remotePersistentId ?? (remoteTarget && remoteTarget.os !== 'windows' && !isSharedPureServerKey(serverKey)
+					? `${buildRemotePersistentPrefix(this.id, persistentOwnerId)}-${randomUUID().slice(0, 8)}`
+					: undefined);
 				slot.remotePersistentId = remotePersistentId;
 				const boundAddress = await new Promise<string>((resolve, reject) => {
-					const child = slot.child = remoteTarget
-						? spawnRemoteEngine(
-							remoteTarget,
-							this.executable,
-							['serve', '--hostname', '127.0.0.1', '--port', '0'],
-							slot.cwd,
-							serverEnv,
-							remotePersistentId ? { persistentSessionId: remotePersistentId } : { killOnStdinClose: true },
-						)
-						: spawnEngine(this.executable, ['serve', '--hostname', '127.0.0.1', '--port', '0'], slot.cwd, serverEnv);
+					const child = slot.child = spawnEngine(
+						this.executable,
+						['serve', '--hostname', '127.0.0.1', '--port', '0'],
+						slot.cwd,
+						serverEnv,
+						remoteTarget,
+						remoteTarget
+							? (remotePersistentId ? { persistentSessionId: remotePersistentId } : { killOnStdinClose: true })
+							: undefined,
+					);
 					let output = '';
 					let settled = false;
+					const startupTimer = setTimeout(() => {
+						if (!settled) {
+							settled = true;
+							reject(new Error(vscode.l10n.t('{0} timed out waiting for its local server address.', this.name)));
+						}
+					}, 30_000);
+					startupTimer.unref?.();
 					const inspect = (data: Buffer) => {
 						if (settled) { return; }
 						output = (output + String(data)).slice(-8000);
 						const address = output.match(/http:\/\/127\.0\.0\.1:\d+/)?.[0];
 						if (address) {
 							settled = true;
+							clearTimeout(startupTimer);
 							resolve(address);
 						}
 					};
 					child.stdout.on('data', inspect);
 					child.stderr.on('data', inspect);
 					child.on('error', err => {
-						if (!settled) { settled = true; reject(err); }
+						if (!settled) { settled = true; clearTimeout(startupTimer); reject(err); }
 					});
 					child.on('exit', code => {
+						if (!settled) {
+							settled = true;
+							clearTimeout(startupTimer);
+							reject(new Error(vscode.l10n.t('{0} ended before its local connection was ready ({1}).', this.name, String(code))));
+						}
+						// Ignore stale exit events from a superseded child process on retry/eviction.
+						if (slot.child !== child) {
+							return;
+						}
 						slot.tunnel?.dispose();
 						slot.tunnel = undefined;
 						slot.endpoint = undefined;
 						slot.child = undefined;
-						if (!settled) {
-							settled = true;
-							reject(new Error(vscode.l10n.t('{0} ended before its local connection was ready ({1}).', this.name, String(code))));
+						// On SSH transport drop (exit code 255), preserve slot.remotePersistentId so the next
+						// getEndpoint() reattaches to the surviving remote server. On any other exit, tear down
+						// any remote persistent state cleanly so a replacement spawn cannot leak an old server.
+						if (code !== 255) {
+							this.disposeSlotRemote(slot);
 						}
 					});
 				});
+				if (this.servers.get(serverKey) !== slot) {
+					throw new Error(`${this.name} server slot was evicted during startup.`);
+				}
 				if (remoteTarget) {
 					const remotePort = Number(new URL(boundAddress).port);
 					if (!Number.isInteger(remotePort) || remotePort <= 0) {
@@ -992,7 +1039,17 @@ abstract class SharedServerRuntime implements EngineRuntime {
 					return tunnel.localUrl;
 				}
 				return boundAddress;
-			})();
+			})().catch(err => {
+				slot.tunnel?.dispose();
+				slot.tunnel = undefined;
+				if (slot.child) {
+					stopEngineWithFallback(slot.child, 'SIGTERM', 1500);
+					slot.child = undefined;
+				}
+				this.disposeSlotRemote(slot);
+				slot.endpoint = undefined;
+				throw err;
+			});
 		}
 		return slot.endpoint.then(url => ({ url, password: slot.password }));
 	}
@@ -1002,7 +1059,7 @@ abstract class SharedServerRuntime implements EngineRuntime {
 		for (let attempt = 0; attempt < 2; attempt++) {
 			let receivedHttpResponse = false;
 			try {
-				const ep = await this.getEndpoint(serverKey, identity, autoApprove, serverKey === SHARED_PURE_SERVER_KEY ? undefined : cwd);
+				const ep = await this.getEndpoint(serverKey, identity, autoApprove, isSharedPureServerKey(serverKey) ? undefined : cwd);
 				const url = new URL(route, ep.url);
 				url.searchParams.set('directory', cwd);
 				const response = await loopbackHttpJsonRequest(url, {
@@ -1029,14 +1086,16 @@ abstract class SharedServerRuntime implements EngineRuntime {
 				// Never tear down a live server (especially shared pure auto/ask pools) on an application-level HTTP 4xx/5xx status!
 				const slot = this.servers.get(serverKey);
 				if (attempt === 0 && !receivedHttpResponse && !signal?.aborted && slot) {
-					if (!isSharedPureServerKey(serverKey) || !slot.child || slot.child.exitCode !== null || slot.child.killed) {
+					const isStartupFailure = !slot.child || slot.child.exitCode !== null || slot.child.killed || (error instanceof Error && /timed out/i.test(error.message));
+					if (!isSharedPureServerKey(serverKey) || isStartupFailure) {
 						slot.tunnel?.dispose();
 						slot.tunnel = undefined;
 						if (slot.child) {
 							stopEngineWithFallback(slot.child, 'SIGTERM', 1500);
 							slot.child = undefined;
 						}
-						this.disposeSlotRemote(slot);
+						// Preserve slot.remotePersistentId on transient tunnel/socket drop so the retry reattaches
+						// to the surviving remote server instead of destroying in-flight work.
 						slot.endpoint = undefined;
 					}
 					continue;
@@ -1064,7 +1123,12 @@ abstract class SharedServerRuntime implements EngineRuntime {
 
 	private belongsTo(id: string, parent: string): boolean {
 		let session = this.knownSessions.get(id);
-		while (session?.parentId && session.id !== parent) { session = this.knownSessions.get(session.parentId); }
+		const visited = new Set<string>();
+		while (session?.parentId && session.id !== parent) {
+			if (visited.has(session.id)) { return false; }
+			visited.add(session.id);
+			session = this.knownSessions.get(session.parentId);
+		}
 		return session?.id === parent;
 	}
 
@@ -1124,15 +1188,30 @@ abstract class SharedServerRuntime implements EngineRuntime {
 
 	async children(session: NativeSession, token: vscode.CancellationToken): Promise<NativeSession[]> {
 		if (token.isCancellationRequested || session.unmaterialized) { return []; }
-		return (await this.request<KiloSession[]>(`/session/${encodeURIComponent(session.id)}/children`, session.cwd)).map(child => this.session(child));
+		const { signal, dispose } = this.cancellationSignal(token);
+		try {
+			return (await this.request<KiloSession[]>(`/session/${encodeURIComponent(session.id)}/children`, session.cwd, 'GET', undefined, signal)).map(child => this.session(child));
+		} finally {
+			dispose();
+		}
 	}
 
 	async history(session: NativeSession, token: vscode.CancellationToken): Promise<HistoryEntry[]> {
 		if (token.isCancellationRequested || session.unmaterialized) { return []; }
-		const messages = await this.request<KiloMessage[]>(`/session/${encodeURIComponent(session.id)}/message`, session.cwd);
-		return messages.flatMap((message): HistoryEntry[] => message.info.role === 'user' || message.info.role === 'assistant'
-			? [{ id: message.info.id, role: message.info.role, text: message.parts.filter(part => part.type === 'text').map(part => part.text ?? '').join('\n') }]
-			: []);
+		const { signal, dispose } = this.cancellationSignal(token);
+		const serverKey = this.sessionServerKeys.get(session.id) ?? SHARED_PURE_SERVER_KEY;
+		if (!isSharedPureServerKey(serverKey) && !this.servers.has(serverKey)) {
+			dispose();
+			return [];
+		}
+		try {
+			const messages = await this.request<KiloMessage[]>(`/session/${encodeURIComponent(session.id)}/message`, session.cwd, 'GET', undefined, signal, serverKey);
+			return messages.flatMap((message): HistoryEntry[] => message.info.role === 'user' || message.info.role === 'assistant'
+				? [{ id: message.info.id, role: message.info.role, text: message.parts.filter(part => part.type === 'text').map(part => part.text ?? '').join('\n') }]
+				: []);
+		} finally {
+			dispose();
+		}
 	}
 
 	private async answer(event: KiloEvent, data: KiloEventData, session: NativeSession, token: vscode.CancellationToken, autoApprove: boolean, serverKey: string, identity: AgentChildIdentity): Promise<void> {
@@ -1145,7 +1224,7 @@ abstract class SharedServerRuntime implements EngineRuntime {
 				}
 				return;
 			}
-			if (isSafeKiloAdePermissionRequest(hasAdeEmployeeIdentity(identity), data as unknown as Record<string, unknown>)) {
+			if (isSafeKiloAdePermissionRequest(hasAdeEmployeeIdentity(identity), data as unknown as Record<string, unknown>, this.remoteTarget?.os)) {
 				await this.request(`/permission/${encodeURIComponent(data.id!)}/reply`, session.cwd, 'POST', { reply: 'once' }, undefined, serverKey, identity, autoApprove);
 				return;
 			}
@@ -1208,9 +1287,13 @@ abstract class SharedServerRuntime implements EngineRuntime {
 			this.servers.delete(serverKey);
 		}
 		if (this.remoteTarget && this.remoteTarget.os !== 'windows') {
-			const kills: Promise<void>[] = [
-				terminateRemotePersistentSessionsByPrefix(this.remoteTarget, buildRemotePersistentPrefix(this.id, session.id), { killTree: true }),
-			];
+			const extra = session as NativeSession & { readonly resourceId?: string; readonly adeProjectId?: string; readonly adeAgentId?: string };
+			const ownerIds = new Set<string>([session.id]);
+			if (extra.resourceId) { ownerIds.add(extra.resourceId); }
+			if (extra.adeProjectId && extra.adeAgentId) { ownerIds.add(`ade-${extra.adeProjectId}-${extra.adeAgentId}`); }
+			const kills: Promise<void>[] = [...ownerIds].map(oid =>
+				terminateRemotePersistentSessionsByPrefix(this.remoteTarget!, buildRemotePersistentPrefix(this.id, oid), { killTree: true }),
+			);
 			if (persistentIdToKill) {
 				kills.push(terminateRemotePersistentSession(this.remoteTarget, persistentIdToKill, { killTree: true }));
 			}
@@ -1250,11 +1333,16 @@ abstract class SharedServerRuntime implements EngineRuntime {
 				);
 			} catch (error) {
 				if (token.isCancellationRequested || error instanceof vscode.CancellationError) {
+					options?.abortSignal?.removeEventListener('abort', onCoordinatorAbort);
 					return;
 				}
 				const failedSlot = this.servers.get(desc.key);
-				if (failedSlot && (!isSharedPureServerKey(desc.key) || !failedSlot.child || failedSlot.child.exitCode !== null)) {
+				const isStartupTimeout = error instanceof Error && /timed out/i.test(error.message);
+				if (failedSlot && (!isSharedPureServerKey(desc.key) || !failedSlot.child || failedSlot.child.exitCode !== null || isStartupTimeout)) {
 					this.servers.delete(desc.key);
+					if (this.sessionServerKeys.get(session.id) === desc.key) {
+						this.sessionServerKeys.delete(session.id);
+					}
 					failedSlot.tunnel?.dispose();
 					failedSlot.tunnel = undefined;
 					if (failedSlot.child) {
@@ -1267,6 +1355,7 @@ abstract class SharedServerRuntime implements EngineRuntime {
 				throw error;
 			}
 			if (token.isCancellationRequested) {
+				options?.abortSignal?.removeEventListener('abort', onCoordinatorAbort);
 				return;
 			}
 			const url = new URL('/event', ep.url);
@@ -1286,7 +1375,11 @@ abstract class SharedServerRuntime implements EngineRuntime {
 		} finally {
 			earlyCancel.dispose();
 		}
-		if (!response.ok || !response.body) { throw new Error(vscode.l10n.t('{0} could not open its response stream.', this.name)); }
+		if (!response.ok || !response.body) {
+			options?.abortSignal?.removeEventListener('abort', onCoordinatorAbort);
+			try { response.close(); } catch { /* ignore */ }
+			throw new Error(vscode.l10n.t('{0} could not open its response stream.', this.name));
+		}
 		let streamed = false;
 		const parts = new Map<string, string>();
 		const roles = new Map<string, string>();
@@ -1372,7 +1465,7 @@ abstract class SharedServerRuntime implements EngineRuntime {
 					if (data && sessionId && (event.type === 'permission.asked' || event.type === 'question.asked') && this.belongsTo(sessionId, session.id)) {
 						const targetSession = this.knownSessions.get(sessionId) ?? session;
 						const isAutoAdePerm = event.type === 'permission.asked'
-							&& isSafeKiloAdePermissionRequest(hasAdeEmployeeIdentity(desc.identity), data as unknown as Record<string, unknown>);
+							&& isSafeKiloAdePermissionRequest(hasAdeEmployeeIdentity(desc.identity), data as unknown as Record<string, unknown>, this.remoteTarget?.os);
 						const skipExternalWait = desc.autoApprove || isAutoAdePerm;
 						if (!skipExternalWait) {
 							try { options?.onExternalWaitStart?.(); } catch { /* ignore */ }
@@ -1438,11 +1531,11 @@ abstract class SharedServerRuntime implements EngineRuntime {
 			stream.progress(vscode.l10n.t('{0} is working…', this.name));
 			const messageParts = await this.messageParts(text, options?.attachments);
 			const payloadBase: Record<string, unknown> = { parts: messageParts };
-			const model = await this.resolveModel(options?.model, session.cwd);
+			const model = await this.resolveModel(options?.model, session.cwd, desc.key);
 			if (model) {
 				payloadBase.model = model;
 			}
-			const agent = await this.resolveMode(options?.mode, session.cwd);
+			const agent = await this.resolveMode(options?.mode, session.cwd, desc.key);
 			if (agent) {
 				payloadBase.agent = agent;
 			}
@@ -1503,11 +1596,17 @@ abstract class SharedServerRuntime implements EngineRuntime {
 					result = await this.request<KiloMessage>(`/session/${encodeURIComponent(session.id)}/message`, session.cwd, 'POST', fallbackPayload, abort.signal, desc.key, desc.identity, desc.autoApprove);
 				}
 			}
+			if (!result?.info) {
+				return;
+			}
 			if (result.info.error && !streamed && !abort.signal.aborted && !token.isCancellationRequested) {
 				const inlineErr = extractKiloMessageErrorText(result.info.error, '');
 				if (inlineErr && isMissingSessionFailure(undefined, inlineErr)) {
 					await recreateMissingKiloSession();
 					result = await this.request<KiloMessage>(`/session/${encodeURIComponent(session.id)}/message`, session.cwd, 'POST', payloadBase, abort.signal, desc.key, desc.identity, desc.autoApprove);
+					if (!result?.info) {
+						return;
+					}
 				}
 			}
 			if (result.info.error) {
@@ -1545,7 +1644,7 @@ abstract class SharedServerRuntime implements EngineRuntime {
 					});
 				}
 			}
-			if (!streamed) { for (const part of result.parts) { if (part.type === 'text' && part.text) { stream.markdown(part.text); } } }
+			if (!streamed) { for (const part of result.parts ?? []) { if (part.type === 'text' && part.text) { stream.markdown(part.text); } } }
 		} finally {
 			clearTimeout(turnDeadlineTimer);
 			options?.abortSignal?.removeEventListener('abort', onCoordinatorAbort);
@@ -1698,18 +1797,25 @@ export class OpenCodeRuntime extends SharedServerRuntime {
 				} catch { /* fall through to RPC / CLI */ }
 			}
 		}
-		try {
-			const listCwd = projectCwd?.trim() || (this.remoteTarget ? (this.remoteTarget.remoteHome || (this.remoteTarget.os === 'windows' ? 'C:\\' : '/')) : os.homedir());
-			const items = await this.request<KiloSession[]>('/experimental/session?roots=true&limit=200', listCwd);
-			return items.map(item => this.session(item));
-		} catch {
-			const sql = 'SELECT id, directory, title, time_created AS created, time_updated AS updated FROM session WHERE time_archived IS NULL AND parent_id IS NULL ORDER BY time_updated DESC';
-			const output = await capture(this.executable, ['db', sql, '--format', 'json'], token, undefined, undefined, this.remoteTarget);
-			return readJsonOutput<KiloSessionListItem[]>(output).map(item => {
-				const entry: NativeSession = { id: item.id, cwd: item.directory, label: item.title || vscode.l10n.t('OpenCode Session {0}', item.id.slice(0, 8)), created: item.created, updated: item.updated };
-				this.knownSessions.set(entry.id, entry);
-				return entry;
-			});
+		const hasLiveSharedServer = Boolean(this.servers.get(SHARED_PURE_SERVER_KEY)?.endpoint);
+		if (hasLiveSharedServer) {
+			try {
+				const { signal, dispose } = this.cancellationSignal(token);
+				try {
+					const listCwd = projectCwd?.trim() || (this.remoteTarget ? (this.remoteTarget.remoteHome || (this.remoteTarget.os === 'windows' ? 'C:\\' : '/')) : os.homedir());
+					const items = await this.request<KiloSession[]>('/experimental/session?roots=true&limit=200', listCwd, 'GET', undefined, signal);
+					return items.map(item => this.session(item));
+				} finally {
+					dispose();
+				}
+			} catch { /* fall through to fast SQLite CLI query */ }
 		}
+		const sql = 'SELECT id, directory, title, time_created AS created, time_updated AS updated FROM session WHERE time_archived IS NULL AND parent_id IS NULL ORDER BY time_updated DESC LIMIT 120';
+		const output = await capture(this.executable, ['db', sql, '--format', 'json'], token, undefined, undefined, this.remoteTarget);
+		return readJsonOutput<KiloSessionListItem[]>(output).map(item => {
+			const entry: NativeSession = { id: item.id, cwd: item.directory, label: item.title || vscode.l10n.t('OpenCode Session {0}', item.id.slice(0, 8)), created: item.created, updated: item.updated };
+			this.knownSessions.set(entry.id, entry);
+			return entry;
+		});
 	}
 }

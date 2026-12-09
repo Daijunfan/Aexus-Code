@@ -29,6 +29,8 @@ export interface SlashCommandHandlerDeps {
 	applyOptionUpdates(sessionType: string, sessionUri: vscode.Uri, updates: readonly { optionId: string; value: string | vscode.ChatSessionProviderOptionItem }[]): Promise<void>;
 	runtimeForRecord(record: RecordEntry): Promise<{ readonly engine: EngineRuntime; readonly remoteTarget?: CloudHostTarget }>;
 	tryRuntimeForRecord(record: RecordEntry): Promise<{ readonly engine: EngineRuntime; readonly remoteTarget?: CloudHostTarget } | undefined>;
+	syncRecordStorageKey?(record: RecordEntry, prevId: string): void;
+	clearStaleTurnCaches?(record: RecordEntry, prevId: string): void;
 	save(): Promise<void>;
 }
 
@@ -149,21 +151,33 @@ export function createSlashCommandHandlers(deps: SlashCommandHandlerDeps) {
 		}
 
 		if (cmd === 'clear' || cmd === 'newtask' || cmd === 'new') {
+			const prevId = record.id;
+			const prevNativeId = record.nativeId ?? (!record.provisional ? record.id : undefined);
 			const preservedConfig = record.sessionConfig;
 			const preservedCloudUri = record.cloudProjectUri;
 			const preservedProjectId = record.adeProjectId;
 			const preservedAgentId = record.adeAgentId;
 			const { engine: activeEngine } = await deps.runtimeForRecord(record);
+			// Terminate any live daemon/server bound to the old session before replacing it
+			await activeEngine.killSession?.(record).catch(() => undefined);
 			const fresh = await activeEngine.create(record.cwd);
 			Object.assign(record, fresh, {
 				label: record.label,
 				customLabel: record.customLabel,
 				resourceId: record.resourceId ?? record.id,
+				file: fresh.file,
+				nativeId: undefined,
+				unmaterialized: fresh.unmaterialized,
 				sessionConfig: preservedConfig,
 				cloudProjectUri: preservedCloudUri,
 				adeProjectId: preservedProjectId,
 				adeAgentId: preservedAgentId,
 			});
+			if (prevNativeId) {
+				(record as { clearedNativeId?: string }).clearedNativeId = prevNativeId;
+			}
+			deps.syncRecordStorageKey?.(record, prevId);
+			deps.clearStaleTurnCaches?.(record, prevId);
 			await deps.save();
 			const openEntry = deps.opened.get(deps.identity(record));
 			openEntry?.changed.fire([]);

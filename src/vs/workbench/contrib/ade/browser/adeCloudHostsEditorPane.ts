@@ -405,6 +405,7 @@ interface ICardRefs {
 	structureKey: string;
 	readonly el: HTMLElement;
 	readonly disposables: DisposableStore;
+	portDisposables: DisposableStore;
 	latencyBadgeEl: HTMLElement;
 	telemetryEl: HTMLElement;
 	portsEl: HTMLElement;
@@ -499,13 +500,14 @@ export class AdeCloudHostsEditorPane extends EditorPane {
 	private readonly flashTimers = this._register(new DisposableStore());
 
 	private hosts: readonly IAdeCloudHost[] = [];
+	private hostsLoadSeq = 0;
+	private isSavingDrawer = false;
 	private readonly cards = new Map<string, ICardRefs>();
 	private selectedHostId: string | undefined;
 	private query: { text: string; os: AdeCloudHostOsFilter; status: AdeCloudHostStatusFilter; sort: AdeCloudHostSort } = { text: '', os: 'all', status: 'all', sort: 'name' };
 	private view: AdeCloudHostView = 'grid';
 	private readonly testingIds = new Set<string>();
 	private readonly flashStates = new Map<string, 'ok' | 'err'>();
-	private readonly hostListeningPorts = new Map<string, readonly number[]>();
 	private readonly forwardedPorts = new Map<string, number>();
 	private drawer: IDrawerState | undefined;
 	private drawerReturnFocus: HTMLElement | undefined;
@@ -838,7 +840,12 @@ export class AdeCloudHostsEditorPane extends EditorPane {
 	}
 
 	private async reloadHosts(preferredTarget?: string): Promise<void> {
-		this.hosts = await this.backend.listHosts();
+		const seq = ++this.hostsLoadSeq;
+		const nextHosts = await this.backend.listHosts();
+		if (this._store.isDisposed || !this.rootEl || seq !== this.hostsLoadSeq) {
+			return;
+		}
+		this.hosts = nextHosts;
 		if (preferredTarget) {
 			const target = preferredTarget.toLowerCase();
 			const match = this.hosts.find(h => h.id === preferredTarget || h.alias.toLowerCase() === target || h.name.toLowerCase() === target || h.hostName.toLowerCase() === target);
@@ -1020,6 +1027,7 @@ export class AdeCloudHostsEditorPane extends EditorPane {
 				refs.host = host;
 				if (refs.structureKey !== nextKey) {
 					refs.disposables.clear();
+					refs.portDisposables = refs.disposables.add(new DisposableStore());
 					clearNode(refs.el);
 					this.populateCardElement(refs.el, host, isTabStop, refs.disposables, refs);
 					refs.structureKey = nextKey;
@@ -1061,11 +1069,13 @@ export class AdeCloudHostsEditorPane extends EditorPane {
 	private renderCard(host: IAdeCloudHost, isTabStop: boolean): ICardRefs {
 		const card = $('article.ade-ch-card', { role: 'listitem' });
 		const store = new DisposableStore();
+		const portDisposables = store.add(new DisposableStore());
 		const refs: ICardRefs = {
 			host,
 			structureKey: cardStructureKey(host),
 			el: card,
 			disposables: store,
+			portDisposables,
 			latencyBadgeEl: card,
 			telemetryEl: card,
 			portsEl: card,
@@ -1198,7 +1208,7 @@ export class AdeCloudHostsEditorPane extends EditorPane {
 
 		// Listening port forward pills
 		const portsEl = append(card, $('.ade-ch-card-ports'));
-		this.renderPortPills(portsEl, host, store);
+		this.renderPortPills(portsEl, host, refs.portDisposables);
 
 		// Actions
 		const actions = append(card, $('footer.ade-ch-card-actions'));
@@ -1240,8 +1250,9 @@ export class AdeCloudHostsEditorPane extends EditorPane {
 	}
 
 	private renderPortPills(container: HTMLElement, host: IAdeCloudHost, store: DisposableStore): void {
+		store.clear();
 		clearNode(container);
-		const ports = this.hostListeningPorts.get(host.id) ?? host.lastTestStatus?.listeningPorts ?? [];
+		const ports = host.lastTestStatus?.listeningPorts ?? [];
 		if (ports.length === 0) {
 			return;
 		}
@@ -1355,7 +1366,7 @@ export class AdeCloudHostsEditorPane extends EditorPane {
 		refs.latencyBadgeEl.replaceWith(nextBadge);
 		refs.latencyBadgeEl = nextBadge;
 		refs.telemetryEl.textContent = formatCloudHostTelemetryLine(host);
-		this.renderPortPills(refs.portsEl, host, refs.disposables);
+		this.renderPortPills(refs.portsEl, host, refs.portDisposables);
 		refs.checkedEl.title = host.lastTestStatus ? new Date(host.lastTestStatus.checkedAt).toLocaleString() : '';
 		refs.checkedEl.textContent = host.lastTestStatus
 			? localize('adeChCheckedAgo', "checked {0}", fromNow(host.lastTestStatus.checkedAt, true))
@@ -1398,7 +1409,10 @@ export class AdeCloudHostsEditorPane extends EditorPane {
 	}
 
 	private visibleCardEls(): HTMLElement[] {
-		return [...this.cards.values()].map(refs => refs.el);
+		if (!this.gridEl) {
+			return [...this.cards.values()].map(refs => refs.el);
+		}
+		return Array.from(this.gridEl.children).filter((el): el is HTMLElement => isHTMLElement(el) && Boolean(el.dataset.hostId));
 	}
 
 	private focusCardAt(index: number): void {
@@ -1502,15 +1516,21 @@ export class AdeCloudHostsEditorPane extends EditorPane {
 
 	private async copyToClipboard(text: string, feedbackEl?: HTMLElement): Promise<void> {
 		await this.clipboardService.writeText(text);
+		if (this._store.isDisposed) {
+			return;
+		}
 		if (feedbackEl) {
 			feedbackEl.classList.add('copied');
-			this.flashTimers.add(disposableTimeout(() => feedbackEl.classList.remove('copied'), 1200));
+			disposableTimeout(() => feedbackEl.classList.remove('copied'), 1200, this.flashTimers);
 		}
 	}
 
 	private async handleImportVsCode(): Promise<void> {
 		try {
 			const res = await this.backend.importFromVsCodeAndSshConfig();
+			if (this._store.isDisposed) {
+				return;
+			}
 			this.setBanner('ok', localize(
 				'adeChImportBannerSuccess',
 				"Imported & synced {0} total Cloud Host(s) ({1} newly added, {2} updated, {3} recent folders) from VS Code & ~/.ssh/config.",
@@ -1521,7 +1541,9 @@ export class AdeCloudHostsEditorPane extends EditorPane {
 			));
 			await this.reloadHosts();
 		} catch (err) {
-			this.setBanner('err', err instanceof Error ? err.message : String(err));
+			if (!this._store.isDisposed) {
+				this.setBanner('err', err instanceof Error ? err.message : String(err));
+			}
 		}
 	}
 
@@ -1536,25 +1558,32 @@ export class AdeCloudHostsEditorPane extends EditorPane {
 		let ok = false;
 		try {
 			const check = await this.backend.testConnection(host.id);
+			if (this._store.isDisposed) {
+				return;
+			}
 			ok = check.ok;
 			if (!check.ok) {
 				this.setBanner('err', localize('adeChConnFailMsg', "Connection check failed ({0}ms): {1}", check.latencyMs, check.error ?? localize('adeChUnknownSshError', "Unknown SSH error")));
 			}
 		} catch (err) {
-			this.setBanner('err', err instanceof Error ? err.message : String(err));
+			if (!this._store.isDisposed) {
+				this.setBanner('err', err instanceof Error ? err.message : String(err));
+			}
 		} finally {
 			this.testingIds.delete(host.id);
 		}
+		if (this._store.isDisposed) {
+			return;
+		}
 		this.flashStates.set(host.id, ok ? 'ok' : 'err');
-		this.flashTimers.add(disposableTimeout(() => {
-			this.flashStates.delete(host.id);
-			this.patchCard(host.id);
-		}, FLASH_DURATION_MS));
-		this.hosts = await this.backend.listHosts();
-		this.renderKpis();
-		this.updateToolbarState();
 		this.patchCard(host.id);
-		this.updateDrawerFooter();
+		disposableTimeout(() => {
+			if (!this._store.isDisposed) {
+				this.flashStates.delete(host.id);
+				this.patchCard(host.id);
+			}
+		}, FLASH_DURATION_MS, this.flashTimers);
+		await this.reloadHosts();
 	}
 
 	private async testAllHosts(): Promise<void> {
@@ -1868,7 +1897,11 @@ export class AdeCloudHostsEditorPane extends EditorPane {
 			this.renderDrawer();
 		};
 		store.add(addDisposableListener(pasteInput, 'paste', () => {
-			setTimeout(applyPastedSsh, 0);
+			disposableTimeout(() => {
+				if (!this._store.isDisposed && !store.isDisposed) {
+					applyPastedSsh();
+				}
+			}, 0, store);
 		}));
 		store.add(addDisposableListener(pasteInput, EventType.KEY_DOWN, (e: KeyboardEvent) => {
 			const evt = new StandardKeyboardEvent(e);
@@ -2000,7 +2033,7 @@ export class AdeCloudHostsEditorPane extends EditorPane {
 		this.drawerFirstInputEl = textInput(connection, localize('adeChFieldName', "Display Name"), localize('adeChFieldNameHint', "Shown in Projects & Cloud Host lists"), 'name', 'GPU-server');
 		this.drawerAliasInputEl = textInput(connection, localize('adeChFieldAlias', "SSH Host Alias"), localize('adeChFieldAliasHint', "Used in aexus-ssh://<alias>/path & ssh <alias>"), 'alias', 'GPU-server');
 		textInput(connection, localize('adeChFieldHostName', "HostName / IP Address"), localize('adeChFieldHostNameHint', "IPv4, IPv6, or domain (e.g. 203.0.113.10)"), 'hostName', '203.0.113.10', { fullWidth: true });
-		textInput(connection, localize('adeChFieldUser', "SSH Username"), localize('adeChFieldUserHint', "Login user (e.g. ubuntu, root, djf)"), 'user', 'ubuntu');
+		textInput(connection, localize('adeChFieldUser', "SSH Username"), localize('adeChFieldUserHint', "Login user (e.g. ubuntu, root, admin)"), 'user', 'ubuntu');
 		textInput(connection, localize('adeChFieldPort', "SSH Port"), localize('adeChFieldPortHint', "Default 22"), 'port', '22', { type: 'number' });
 		const linuxSegOsIcon = resolveAdeOsIconKind({
 			os: 'linux',
@@ -2150,11 +2183,14 @@ export class AdeCloudHostsEditorPane extends EditorPane {
 			this.drawerTestBtn.title = dirty ? localize('adeChSaveToTest', "Save to test") : '';
 			this.drawerTestBtn.dataset.state = testing ? 'testing' : (host && this.flashStates.get(host.id)) || 'idle';
 		}
+		if (this.drawerSaveBtn) {
+			this.drawerSaveBtn.disabled = this.isSavingDrawer;
+		}
 	}
 
 	private async saveDrawer(): Promise<void> {
 		const drawer = this.drawer;
-		if (!drawer) {
+		if (!drawer || this.isSavingDrawer) {
 			return;
 		}
 		this.drawerAttemptedSave = true;
@@ -2165,6 +2201,10 @@ export class AdeCloudHostsEditorPane extends EditorPane {
 				this.drawerFieldInputs.get(firstInvalidKey)?.focus();
 			}
 			return;
+		}
+		this.isSavingDrawer = true;
+		if (this.drawerSaveBtn) {
+			this.drawerSaveBtn.disabled = true;
 		}
 		const existingHost = this.drawerHost;
 		const draft = drawer.draft;
@@ -2185,6 +2225,9 @@ export class AdeCloudHostsEditorPane extends EditorPane {
 				defaultDirectory: draft.defaultDirectory,
 				notes: draft.notes,
 			});
+			if (this._store.isDisposed) {
+				return;
+			}
 			if (previousAlias && previousAlias.toLowerCase() !== saved.alias.toLowerCase()) {
 				this.adeProjects.migrateCloudHostAlias?.(previousAlias, saved.alias);
 				void this.commandService?.executeCommand?.('aexus.agentEngines.invalidateCloudHost', previousAlias, saved.alias);
@@ -2192,16 +2235,28 @@ export class AdeCloudHostsEditorPane extends EditorPane {
 				void this.commandService?.executeCommand?.('aexus.agentEngines.invalidateCloudHost', saved.alias);
 			}
 			this.selectedHostId = saved.id;
-			const fresh = hostToDraftForm(saved);
-			this.drawer = { hostId: saved.id, baseline: { ...fresh }, draft: { ...fresh }, externalChange: false };
+			if (this.drawer === drawer) {
+				const fresh = hostToDraftForm(saved);
+				this.drawer = { hostId: saved.id, baseline: { ...fresh }, draft: { ...fresh }, externalChange: false };
+			}
 			this.setBanner('ok', localize('adeChSavedHostMsg', "Saved Cloud Host '{0}' ({1}).", saved.name, formatCloudHostTargetBadge(saved)));
 			await this.reloadHosts();
+			if (this._store.isDisposed) {
+				return;
+			}
 			this.syncCloudHostSelectionToProjects();
 			if (this.drawer?.hostId === saved.id) {
 				this.renderDrawer();
 			}
 		} catch (err) {
-			this.setBanner('err', err instanceof Error ? err.message : String(err));
+			if (!this._store.isDisposed) {
+				this.setBanner('err', err instanceof Error ? err.message : String(err));
+			}
+		} finally {
+			this.isSavingDrawer = false;
+			if (!this._store.isDisposed) {
+				this.updateDrawerFooter();
+			}
 		}
 	}
 

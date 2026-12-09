@@ -6,7 +6,6 @@
 import './ade.css';
 import './adeColors.js';
 import './adeControlHandler.js';
-import './adeDiffReviewBasket.js';
 import './adeOmniJump.js';
 import './aexusWorktreeService.js';
 import { Codicon } from '../../../../base/common/codicons.js';
@@ -48,15 +47,14 @@ import { IWorkspaceEditingService } from '../../../services/workspaces/common/wo
 import { ChatSessionStatus, IChatSessionsService } from '../../chat/common/chatSessionsService.js';
 import { DELETE_ROOT_FOLDER_COMMAND_ID } from '../../files/browser/fileConstants.js';
 import {
+	ADE_ACTIVE_SESSIONS_VIEW_ID,
 	ADE_ADD_CLOUD_PROJECT_COMMAND_ID,
 	ADE_ADD_PROJECT_FOLDER_COMMAND_ID,
-	ADE_CHANGES_VIEW_ID,
 	ADE_CLOUD_HOSTS_MANAGE_COMMAND_ID,
 	ADE_CONFIGURE_PROJECT_STORAGE_COMMAND_ID,
 	ADE_CREATE_PROJECT_PAGE_COMMAND_ID,
 	ADE_DELETE_PROJECT_COMMAND_ID,
 	ADE_DELETE_PROJECT_PAGE_COMMAND_ID,
-	ADE_FILES_VIEW_ID,
 	ADE_IMPORT_VSCODE_CLOUD_HOSTS_COMMAND_ID,
 	ADE_INSPECTOR_CONTAINER_ID,
 	ADE_OPEN_PROJECT_PAGE_COMMAND_ID,
@@ -101,7 +99,7 @@ import {
 } from './adeEngineeringEditorPane.js';
 import { isNative } from '../../../../base/common/platform.js';
 import { AetherEngineeringPane } from './aetherEngineeringPane.js';
-import { AdeChangesView, AdeFilesView } from './adeInspectorViews.js';
+import { AdeActiveSessionsViewPane, registerAdeActiveSessionsActions } from './adeActiveSessionsView.js';
 import { AdeMissionStoreService, IAdeMissionService } from './adeMissionStore.js';
 import { deleteProjectsWithModePrompt, reconcileIdeWorkspaceWithCatalog, removeProjectsSynchronized } from './adeProjectManagement.js';
 import { AdeProjectsService } from './adeProjectsService.js';
@@ -121,12 +119,8 @@ import {
 	AdeSessionEditorSerializer,
 } from './adeSessionEditor.js';
 import { AdeSessionsService, IAdeSessionsService } from './adeSessionsService.js';
-import { registerAdeCollisionAndReplayService } from './adeCollisionAndReplayService.js';
-import { registerAdeEditableMultibufferContributions } from './adeEditableMultibuffer.js';
 import { registerAdeInspectorMultiDiffContributions } from './adeProjectMultiDiffSourceResolver.js';
 import { registerAdeTelemetryHudContribution } from './adeTelemetryHudContribution.js';
-import { registerAdeWhiteboardEditorPane } from './adeWhiteboardEditorPane.js';
-import { registerAdeWorkspaceCheckpointContributions } from './adeWorkspaceCheckpointService.js';
 
 function readTrustedApplicationConfigValue<T>(configurationService: IConfigurationService, key: string): T | undefined {
 	const inspected = configurationService.inspect<T>(key);
@@ -141,13 +135,8 @@ function tryGetOptionalService<T>(accessor: ServicesAccessor, identifier: { (...
 	}
 }
 
-// Canonical zero-conflict context keys for ADE Canvas, Multi-Diff Review, and Terminal 2D Grid
-export const AdeCanvasFocusContext = new RawContextKey<boolean>('adeCanvasFocus', false);
-export const AdeCanvasHasSelectionContext = new RawContextKey<boolean>('adeCanvasHasSelection', false);
+// Canonical zero-conflict context key for ADE Canvas text input focus
 export const AdeCanvasInputFocusContext = new RawContextKey<boolean>('adeCanvasInputFocus', false);
-export const AdeCanvasOverlayOpenContext = new RawContextKey<boolean>('adeCanvasOverlayOpen', false);
-export const AdeMultiDiffReviewLockContext = new RawContextKey<boolean>('adeMultiDiffReviewLock', false);
-export const Terminal2DGridActiveContext = new RawContextKey<boolean>('terminal2DGridActive', false);
 
 /**
  * Registers an `Action2` safely even if its command ID was already registered in `CommandsRegistry`
@@ -345,12 +334,8 @@ registerWorkbenchContribution2(AdeEditorContribution.ID, AdeEditorContribution, 
 registerWorkbenchContribution2(AdeAutonomousModeStatusContribution.ID, AdeAutonomousModeStatusContribution, WorkbenchPhase.AfterRestored);
 registerWorkbenchContribution2(AdePageVisibilityAnimationGuard.ID, AdePageVisibilityAnimationGuard, WorkbenchPhase.AfterRestored);
 
-// Wire P1/P2 ADE contributions (Multi-Diff, Review Basket, Whiteboard Editor, Shadow-Git Checkpoints, Editable Multibuffer, Collision/Replay, Telemetry HUD)
+// Wire ADE Multi-Diff & Telemetry HUD contributions
 registerAdeInspectorMultiDiffContributions();
-registerAdeWhiteboardEditorPane();
-registerAdeWorkspaceCheckpointContributions();
-registerAdeEditableMultibufferContributions();
-registerAdeCollisionAndReplayService();
 registerAdeTelemetryHudContribution();
 
 const viewContainersRegistry = Registry.as<IViewContainersRegistry>(Extensions.ViewContainersRegistry);
@@ -366,9 +351,9 @@ const sidebarContainer = viewContainersRegistry.registerViewContainer({
 
 const inspectorContainer = viewContainersRegistry.registerViewContainer({
 	id: ADE_INSPECTOR_CONTAINER_ID,
-	title: localize2('adeInspector', "Project Inspector"),
-	icon: Codicon.diff,
-	ctorDescriptor: new SyncDescriptor(ViewPaneContainer, [ADE_INSPECTOR_CONTAINER_ID, { mergeViewWithContainerWhenSingleView: false }]),
+	title: localize2('adeAgentSessionsContainer', "Agent Sessions"),
+	icon: Codicon.commentDiscussion,
+	ctorDescriptor: new SyncDescriptor(ViewPaneContainer, [ADE_INSPECTOR_CONTAINER_ID, { mergeViewWithContainerWhenSingleView: true }]),
 	hideIfEmpty: true,
 	order: 0,
 }, ViewContainerLocation.AuxiliaryBar);
@@ -386,24 +371,16 @@ viewsRegistry.registerViews([{
 
 viewsRegistry.registerViews([
 	{
-		id: ADE_CHANGES_VIEW_ID,
-		name: localize2('adeChangesView', "Changes"),
-		ctorDescriptor: new SyncDescriptor(AdeChangesView),
+		id: ADE_ACTIVE_SESSIONS_VIEW_ID,
+		name: localize2('adeActiveSessionsViewTitle', "Agent Sessions"),
+		ctorDescriptor: new SyncDescriptor(AdeActiveSessionsViewPane),
 		when: WorkbenchModeContext.isEqualTo('ade'),
-		canToggleVisibility: true,
+		canToggleVisibility: false,
 		canMoveView: false,
 		order: 0,
 	},
-	{
-		id: ADE_FILES_VIEW_ID,
-		name: localize2('adeFilesView', "Files"),
-		ctorDescriptor: new SyncDescriptor(AdeFilesView),
-		when: WorkbenchModeContext.isEqualTo('ade'),
-		canToggleVisibility: true,
-		canMoveView: false,
-		order: 1,
-	},
 ], inspectorContainer);
+registerAdeActiveSessionsActions();
 
 Registry.as<IEditorPaneRegistry>(EditorExtensions.EditorPane).registerEditorPane(
 	EditorPaneDescriptor.create(AdeSessionEditor, AdeSessionEditor.ID, localize('agentConversation', "Agent Conversation")),
@@ -461,6 +438,13 @@ Registry.as<IConfigurationRegistry>(ConfigurationExtensions.Configuration).regis
 			default: true,
 			scope: ConfigurationScope.APPLICATION,
 			description: localize('adeCompletionChimeConfigDesc', "Play a subtle Web Audio completion chime when an ADE agent finishes working or needs input."),
+		},
+		'aexus.ade.defaultMonitoredHosts': {
+			type: 'array',
+			items: { type: 'string' },
+			default: ['bupt208', 'DJF-Windows'],
+			scope: ConfigurationScope.APPLICATION,
+			description: localize('adeDefaultMonitoredHostsDesc', "Cloud Host aliases or names monitored by default alongside Local in the ADE Agent Sessions sidebar when no explicit host selection has been saved yet."),
 		},
 	},
 });
@@ -547,9 +531,8 @@ registerAction2Safe(class CycleAdeLayoutPresetAction extends Action2 {
 			keybinding: {
 				primary: KeyMod.Alt | KeyCode.KeyL,
 				when: ContextKeyExpr.and(
-					AdeCanvasFocusContext,
+					ContextKeyExpr.equals('activeEditor', AdeEngineeringEditorPane.ID),
 					AdeCanvasInputFocusContext.negate(),
-					AdeCanvasOverlayOpenContext.negate(),
 					ContextKeyExpr.not('inQuickOpen'),
 				),
 				weight: KeybindingWeight.WorkbenchContrib,

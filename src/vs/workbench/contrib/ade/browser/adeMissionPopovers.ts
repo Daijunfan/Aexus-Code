@@ -260,11 +260,11 @@ export class AdeMissionPopovers extends Disposable implements IMissionDetailPopo
 			if (target && this.popoverEl.contains(target)) {
 				return;
 			}
-			if (target instanceof Element && target.closest('[data-ade-select-portal="true"]')) {
+			if (target instanceof win.Element && target.closest('[data-ade-select-portal="true"]')) {
 				return;
 			}
 			this.close('dismiss');
-		}));
+		}, true));
 	}
 
 	get portalContainer(): HTMLElement {
@@ -380,6 +380,7 @@ export class AdeMissionPopovers extends Disposable implements IMissionDetailPopo
 	}
 
 	openAtClientPoint(clientX: number, clientY: number, extraClass?: string): void {
+		this.lastAnchorEl = undefined;
 		this.popoverEl.classList.remove(
 			'is-model-popover',
 			'is-effort-popover',
@@ -407,6 +408,7 @@ export class AdeMissionPopovers extends Disposable implements IMissionDetailPopo
 	}
 
 	openContextMenu(items: readonly ICanvasContextMenuItem[], clientX: number, clientY: number): void {
+		this.popGen++;
 		this.popoverDisposables.clear();
 		clearNode(this.popoverEl);
 
@@ -445,6 +447,7 @@ export class AdeMissionPopovers extends Disposable implements IMissionDetailPopo
 		currentColor: string | undefined,
 		anchorEl: HTMLElement,
 	): void {
+		const myGen = ++this.popGen;
 		this.popoverDisposables.clear();
 		clearNode(this.popoverEl);
 
@@ -463,7 +466,7 @@ export class AdeMissionPopovers extends Disposable implements IMissionDetailPopo
 		clearBtn.classList.toggle('is-active', !normCurrent);
 		this.popoverDisposables.add(addDisposableListener(clearBtn, EventType.CLICK, async () => {
 			await this.delegate.onSetNodeColor?.(nodeId, undefined);
-			this.close();
+			if (myGen === this.popGen) { this.close(); }
 		}));
 
 		for (const preset of ADE_NODE_COLOR_PRESETS) {
@@ -476,7 +479,7 @@ export class AdeMissionPopovers extends Disposable implements IMissionDetailPopo
 			btn.classList.toggle('is-active', normCurrent === preset.id);
 			this.popoverDisposables.add(addDisposableListener(btn, EventType.CLICK, async () => {
 				await this.delegate.onSetNodeColor?.(nodeId, preset.id);
-				this.close();
+				if (myGen === this.popGen) { this.close(); }
 			}));
 		}
 
@@ -495,6 +498,7 @@ export class AdeMissionPopovers extends Disposable implements IMissionDetailPopo
 		anchorEl: HTMLElement,
 		options?: { readonly staffLabel?: string; readonly currentEngine?: string; readonly currentModel?: string; readonly currentThinking?: string },
 	): void {
+		const myGen = ++this.popGen;
 		this.popoverDisposables.clear();
 		clearNode(this.popoverEl);
 
@@ -534,6 +538,7 @@ export class AdeMissionPopovers extends Disposable implements IMissionDetailPopo
 		errorEl.hidden = true;
 
 		const candidates = collectHostQuickCandidates(snap, this.hostCatalog, currentHost);
+		let hostSelectionInFlight = false;
 		for (const hostItem of candidates) {
 			const isCurrent = hostItem.matchKeys.includes(currentHost.toLowerCase());
 			const rowBtn = append(listEl, $(`button.ade-popover-engine-option${isCurrent ? '.is-active' : ''}`, {
@@ -557,22 +562,29 @@ export class AdeMissionPopovers extends Disposable implements IMissionDetailPopo
 			}
 
 			this.popoverDisposables.add(addDisposableListener(rowBtn, EventType.CLICK, async () => {
-				if (!snap) {
+				if (!snap || hostSelectionInFlight) {
 					return;
 				}
 				if (isCurrent) {
 					this.close();
 					return;
 				}
+				hostSelectionInFlight = true;
 				rowBtn.disabled = true;
 				errorEl.hidden = true;
 				try {
 					const probedEngines = await this.hostCatalog.probeControlCenterEngines(hostItem.value);
+					if (myGen !== this.popGen || this.popoverDisposables.isDisposed) {
+						return;
+					}
 					const normEngines = probedEngines.map(id => normalizeAdeShortEngineId(id));
 					const nextEng = normEngines.length === 0 || normEngines.includes(curShortEng)
 						? curShortEng
 						: normEngines[0];
 					const probedModels = await this.hostCatalog.probeControlCenterModels(hostItem.value, nextEng);
+					if (myGen !== this.popGen || this.popoverDisposables.isDisposed) {
+						return;
+					}
 					const nextModel = nextEng === curShortEng && probedModels.models.includes(curModel)
 						? curModel
 						: (probedModels.models[0] ?? MISSION_ENGINE_DEFAULT_MODELS[nextEng] ?? curModel);
@@ -590,11 +602,15 @@ export class AdeMissionPopovers extends Disposable implements IMissionDetailPopo
 						...(nextEffort ? { effort: nextEffort } : {}),
 						...(sessionStarted ? { allowSessionReset: true } : {}),
 					});
-					this.close();
+					if (myGen === this.popGen) { this.close(); }
 				} catch (err) {
-					rowBtn.disabled = false;
-					errorEl.textContent = err instanceof Error ? err.message : String(err);
-					errorEl.hidden = false;
+					if (myGen === this.popGen && !this.popoverDisposables.isDisposed) {
+						rowBtn.disabled = false;
+						errorEl.textContent = err instanceof Error ? err.message : String(err);
+						errorEl.hidden = false;
+					}
+				} finally {
+					hostSelectionInFlight = false;
 				}
 			}));
 		}
@@ -667,6 +683,7 @@ export class AdeMissionPopovers extends Disposable implements IMissionDetailPopo
 		const errorEl = append(this.popoverEl, $('.ade-popover-inline-error'));
 		errorEl.hidden = true;
 
+		let engineSelectionInFlight = false;
 		const renderList = (availableShorts: ReadonlySet<string> | undefined) => {
 			clearNode(listEl);
 			for (const shortEng of ADE_REGISTERED_ENGINES) {
@@ -697,17 +714,21 @@ export class AdeMissionPopovers extends Disposable implements IMissionDetailPopo
 				}
 
 				this.popoverDisposables.add(addDisposableListener(rowBtn, EventType.CLICK, async () => {
-					if (!snap) {
+					if (!snap || engineSelectionInFlight) {
 						return;
 					}
 					if (isCurrent) {
 						this.close();
 						return;
 					}
+					engineSelectionInFlight = true;
 					rowBtn.disabled = true;
 					errorEl.hidden = true;
 					try {
 						const probed = await this.hostCatalog.probeControlCenterModels(hostKey, shortEng);
+						if (myGen !== this.popGen || this.popoverDisposables.isDisposed) {
+							return;
+						}
 						const nextModel = probed.models[0] ?? MISSION_ENGINE_DEFAULT_MODELS[shortEng] ?? 'claude-sonnet-4-5';
 						const curEffort = agentNode?.effort || options?.currentThinking || 'medium';
 						const supportedEfforts = this.hostCatalog.getSupportedEffortsForModel(hostKey, shortEng, nextModel, probed);
@@ -722,11 +743,15 @@ export class AdeMissionPopovers extends Disposable implements IMissionDetailPopo
 							...(nextEffort ? { effort: nextEffort } : {}),
 							...(sessionStarted ? { allowSessionReset: true } : {}),
 						});
-						this.close();
+						if (myGen === this.popGen) { this.close(); }
 					} catch (err) {
-						rowBtn.disabled = false;
-						errorEl.textContent = err instanceof Error ? err.message : String(err);
-						errorEl.hidden = false;
+						if (myGen === this.popGen && !this.popoverDisposables.isDisposed) {
+							rowBtn.disabled = false;
+							errorEl.textContent = err instanceof Error ? err.message : String(err);
+							errorEl.hidden = false;
+						}
+					} finally {
+						engineSelectionInFlight = false;
 					}
 				}));
 			}
@@ -736,7 +761,17 @@ export class AdeMissionPopovers extends Disposable implements IMissionDetailPopo
 		renderList(undefined);
 		const wbHost = this.bodyEl.closest('.monaco-workbench');
 		if (wbHost && typeof MutationObserver !== 'undefined') {
+			const readThemeSig = () => {
+				const cl = wbHost.classList;
+				return `${cl.contains('vs') ? 1 : 0}${cl.contains('vs-dark') ? 1 : 0}${cl.contains('hc-black') ? 1 : 0}${cl.contains('hc-light') ? 1 : 0}`;
+			};
+			let lastThemeSig = readThemeSig();
 			const obs = new MutationObserver(() => {
+				const nextSig = readThemeSig();
+				if (nextSig === lastThemeSig) {
+					return;
+				}
+				lastThemeSig = nextSig;
 				if (myGen === this.popGen && !this.popoverDisposables.isDisposed) {
 					renderList(latestShorts);
 				}
@@ -814,10 +849,23 @@ export class AdeMissionPopovers extends Disposable implements IMissionDetailPopo
 		const currentEffort = (agentNode?.effort ?? options?.currentThinking ?? '').trim();
 		const listDisposables = this.popoverDisposables.add(new DisposableStore());
 
+		let modelSaving = false;
+		let applyCustomBtn: HTMLButtonElement | undefined;
+		const setModelControlsDisabled = (disabled: boolean) => {
+			for (const b of Array.from(listEl.querySelectorAll('button'))) {
+				(b as HTMLButtonElement).disabled = disabled;
+			}
+			if (applyCustomBtn) {
+				applyCustomBtn.disabled = disabled;
+			}
+		};
+
 		const applyModelSelection = async (nextModel: string) => {
-			if (!snap) {
+			if (!snap || modelSaving) {
 				return;
 			}
+			modelSaving = true;
+			setModelControlsDisabled(true);
 			errorEl.hidden = true;
 			try {
 				const supported = this.hostCatalog.getSupportedEffortsForModel(hostKey, shortEng, nextModel, latestProbed);
@@ -832,10 +880,20 @@ export class AdeMissionPopovers extends Disposable implements IMissionDetailPopo
 					model: nextModel,
 					...(shouldClampEffort ? { effort: clampedEffort } : {}),
 				});
-				this.close();
+				if (myGen === this.popGen && !this.popoverDisposables.isDisposed) {
+					activeModel = nextModel;
+					this.close();
+				}
 			} catch (err) {
-				errorEl.textContent = err instanceof Error ? err.message : String(err);
-				errorEl.hidden = false;
+				if (myGen === this.popGen && !this.popoverDisposables.isDisposed) {
+					errorEl.textContent = err instanceof Error ? err.message : String(err);
+					errorEl.hidden = false;
+				}
+			} finally {
+				modelSaving = false;
+				if (myGen === this.popGen && !this.popoverDisposables.isDisposed) {
+					setModelControlsDisabled(false);
+				}
 			}
 		};
 
@@ -921,8 +979,7 @@ export class AdeMissionPopovers extends Disposable implements IMissionDetailPopo
 					}
 
 					listDisposables.add(addDisposableListener(btn, EventType.CLICK, () => {
-						activeModel = item.value;
-						void applyModelSelection(activeModel);
+						void applyModelSelection(item.value);
 					}));
 				}
 			});
@@ -940,14 +997,13 @@ export class AdeMissionPopovers extends Disposable implements IMissionDetailPopo
 			placeholder: adeBi(localize('adeQuickCustomModelPh', "Or enter custom model ID..."), '或输入自定义模型 ID…'),
 			'data-ade-quick-model-input': 'true',
 		})) as HTMLInputElement;
-		const applyCustomBtn = append(customRow, $('button.ade-mission-token-action-btn.primary', {
+		applyCustomBtn = append(customRow, $('button.ade-mission-token-action-btn.primary', {
 			type: 'button',
 		}, adeBi(localize('adeApplyModelBtn', "Apply"), '应用'))) as HTMLButtonElement;
 		this.popoverDisposables.add(addDisposableListener(applyCustomBtn, EventType.CLICK, () => {
 			const val = customInput.value.trim();
 			if (val) {
-				activeModel = val;
-				void applyModelSelection(activeModel);
+				void applyModelSelection(val);
 			}
 		}));
 
@@ -1007,6 +1063,12 @@ export class AdeMissionPopovers extends Disposable implements IMissionDetailPopo
 		const errorEl = append(this.popoverEl, $('.ade-popover-inline-error'));
 		errorEl.hidden = true;
 		const listDisposables = this.popoverDisposables.add(new DisposableStore());
+		let effortSaving = false;
+		const setEffortButtonsDisabled = (disabled: boolean) => {
+			for (const b of Array.from(listEl.querySelectorAll('button'))) {
+				(b as HTMLButtonElement).disabled = disabled;
+			}
+		};
 
 		const renderEfforts = (supported: readonly string[]) => {
 			if (listDisposables.isDisposed) {
@@ -1054,14 +1116,15 @@ export class AdeMissionPopovers extends Disposable implements IMissionDetailPopo
 				}
 
 				listDisposables.add(addDisposableListener(rowBtn, EventType.CLICK, async () => {
-					if (!snap) {
+					if (!snap || effortSaving) {
 						return;
 					}
 					if (isPersistedExact) {
 						this.close();
 						return;
 					}
-					rowBtn.disabled = true;
+					effortSaving = true;
+					setEffortButtonsDisabled(true);
 					errorEl.hidden = true;
 					try {
 						await this.delegate.onEditAgent({
@@ -1069,11 +1132,17 @@ export class AdeMissionPopovers extends Disposable implements IMissionDetailPopo
 							agentId: nodeId,
 							effort: eff,
 						});
-						this.close();
+						if (myGen === this.popGen) { this.close(); }
 					} catch (err) {
-						rowBtn.disabled = false;
-						errorEl.textContent = err instanceof Error ? err.message : String(err);
-						errorEl.hidden = false;
+						if (myGen === this.popGen && !this.popoverDisposables.isDisposed) {
+							errorEl.textContent = err instanceof Error ? err.message : String(err);
+							errorEl.hidden = false;
+						}
+					} finally {
+						effortSaving = false;
+						if (myGen === this.popGen && !this.popoverDisposables.isDisposed) {
+							setEffortButtonsDisabled(false);
+						}
 					}
 				}));
 			}
@@ -1095,6 +1164,8 @@ export class AdeMissionPopovers extends Disposable implements IMissionDetailPopo
 		options: Omit<ICreateAgentPopoverOptions, 'onCreateAgent' | 'onFeedback'>,
 		openTarget: { readonly anchorEl?: HTMLElement; readonly clientX?: number; readonly clientY?: number },
 	): void {
+		this.popGen++;
+		this.popoverDisposables.clear();
 		renderCreateAgentCascadePopover(this, this.hostCatalog, {
 			...options,
 			onCreateAgent: input => this.delegate.onCreateAgent(input),
@@ -1107,6 +1178,8 @@ export class AdeMissionPopovers extends Disposable implements IMissionDetailPopo
 		agent: IAdeAgentNode,
 		anchorEl: HTMLElement,
 	): void {
+		this.popGen++;
+		this.popoverDisposables.clear();
 		const opts: IEditAgentPopoverOptions = {
 			snapshot,
 			agent,
@@ -1126,6 +1199,8 @@ export class AdeMissionPopovers extends Disposable implements IMissionDetailPopo
 		if (!this.delegate.onCreateDepartment) {
 			return;
 		}
+		this.popGen++;
+		this.popoverDisposables.clear();
 		const opts: ICreateDepartmentPopoverOptions = {
 			snapshot,
 			defaultRootAgentId,
@@ -1144,6 +1219,8 @@ export class AdeMissionPopovers extends Disposable implements IMissionDetailPopo
 		if (!this.delegate.onEditDepartment || !this.delegate.onToggleDepartmentMember || !this.delegate.onDeleteDepartment) {
 			return;
 		}
+		this.popGen++;
+		this.popoverDisposables.clear();
 		const opts: IEditDepartmentPopoverOptions = {
 			snapshot,
 			department,
@@ -1164,6 +1241,8 @@ export class AdeMissionPopovers extends Disposable implements IMissionDetailPopo
 		if (!this.delegate.onCreateWhiteboard) {
 			return;
 		}
+		this.popGen++;
+		this.popoverDisposables.clear();
 		const opts: ICreateWhiteboardPopoverOptions = {
 			snapshot,
 			defaultDeptId: defaults?.deptId,

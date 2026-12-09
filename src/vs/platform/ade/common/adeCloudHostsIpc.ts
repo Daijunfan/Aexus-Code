@@ -147,6 +147,10 @@ export class AdeCloudHostBackendChannel implements IServerChannel<string> {
 			case 'remoteGitWorktreeAdd':
 				if (!this.service.remoteGitWorktreeAdd) { throw new Error('remoteGitWorktreeAdd is not supported by this backend'); }
 				return await this.service.remoteGitWorktreeAdd(args[0] as string, args[1] as string, args[2] as IAdeRemoteGitWorktreeAddOptions) as unknown as T;
+			case 'remoteGitWorktreeRemove':
+				if (!this.service.remoteGitWorktreeRemove) { throw new Error('remoteGitWorktreeRemove is not supported by this backend'); }
+				await this.service.remoteGitWorktreeRemove(args[0] as string, args[1] as string, args[2] as string, Boolean(args[3]));
+				return undefined as unknown as T;
 			case 'remoteGitWorktreePrune':
 				if (!this.service.remoteGitWorktreePrune) { throw new Error('remoteGitWorktreePrune is not supported by this backend'); }
 				await this.service.remoteGitWorktreePrune(args[0] as string, args[1] as string);
@@ -303,6 +307,10 @@ export class AdeCloudHostBackendChannelClient implements IAdeCloudHostBackendSer
 
 	remoteGitWorktreeAdd(authority: string, projectPath: string, options: IAdeRemoteGitWorktreeAddOptions): Promise<IAdeRemoteGitWorktree> {
 		return this.channel.call('remoteGitWorktreeAdd', [authority, projectPath, options]);
+	}
+
+	remoteGitWorktreeRemove(authority: string, projectPath: string, worktreePath: string, force?: boolean): Promise<void> {
+		return this.channel.call('remoteGitWorktreeRemove', [authority, projectPath, worktreePath, Boolean(force)]);
 	}
 
 	remoteGitWorktreePrune(authority: string, projectPath: string): Promise<void> {

@@ -353,6 +353,7 @@ interface PiDaemonSlot {
 	readonly toolMode: PiToolMode['id'];
 	readonly cwd: string;
 	readonly customEnv: NodeJS.ProcessEnv;
+	readonly spawnedAgentToken?: string;
 	readonly spawnArgs: string[];
 	readonly remotePersistentId?: string;
 	child: ReturnType<typeof spawnEngine>;
@@ -511,6 +512,18 @@ export class PiRuntime implements EngineRuntime {
 			}
 		} catch { /* ignore */ }
 		stopEngine(slot.child, signal, { killTree });
+		if (slot.remotePersistentId) {
+			const tracked = this.activePersistentIdsBySession.get(slot.sessionId);
+			if (tracked) {
+				tracked.delete(slot.remotePersistentId);
+				if (tracked.size === 0) {
+					this.activePersistentIdsBySession.delete(slot.sessionId);
+				}
+			}
+			if (this.remoteTarget && this.remoteTarget.os !== 'windows') {
+				void terminateRemotePersistentSession(this.remoteTarget, slot.remotePersistentId, { killTree }).catch(() => undefined);
+			}
+		}
 	}
 
 	private sendSlotCommand<T extends Record<string, unknown> | undefined = Record<string, unknown> | undefined>(
@@ -645,6 +658,9 @@ export class PiRuntime implements EngineRuntime {
 			slot.stderrText = (slot.stderrText + String(data)).slice(-8000);
 		});
 		targetChild.stdout.on('data', (chunk: Buffer | string) => {
+			if (slot.reattachAttempt > 0) {
+				slot.reattachAttempt = 0;
+			}
 			slot.stdoutLineAcc.push(
 				chunk,
 				(line, rawBytes) => {
@@ -661,6 +677,17 @@ export class PiRuntime implements EngineRuntime {
 				return;
 			}
 			slot.dead = true;
+			const runningSet = this.running.get(slot.sessionId);
+			if (runningSet) {
+				runningSet.delete(targetChild);
+				if (runningSet.size === 0) {
+					this.running.delete(slot.sessionId);
+				}
+			}
+			this.untrackPersistentId(slot.sessionId, slot.remotePersistentId);
+			if (!slot.disposed && slot.remotePersistentId && this.remoteTarget && this.remoteTarget.os !== 'windows') {
+				void terminateRemotePersistentSession(this.remoteTarget, slot.remotePersistentId, { killTree: true }).catch(() => undefined);
+			}
 			const errorObj = err instanceof Error ? err : new Error(String(err));
 			for (const req of slot.pendingRequests.values()) {
 				req.reject(errorObj);
@@ -669,9 +696,11 @@ export class PiRuntime implements EngineRuntime {
 			this.notifySlotSettled(slot);
 			const active = slot.activeTurn;
 			slot.activeTurn = undefined;
-			this.daemonSlots.delete(slot.slotKey);
-			if (this.sessionSlotKeys.get(slot.sessionId) === slot.slotKey) {
-				this.sessionSlotKeys.delete(slot.sessionId);
+			if (this.daemonSlots.get(slot.slotKey) === slot) {
+				this.daemonSlots.delete(slot.slotKey);
+				if (this.sessionSlotKeys.get(slot.sessionId) === slot.slotKey) {
+					this.sessionSlotKeys.delete(slot.sessionId);
+				}
 			}
 			if (active && !active.settled) {
 				active.reject(errorObj);
@@ -693,6 +722,42 @@ export class PiRuntime implements EngineRuntime {
 				);
 			}
 			const active = slot.activeTurn;
+			const teardownClosedSlot = () => {
+				slot.dead = true;
+				const runningSet = this.running.get(slot.sessionId);
+				if (runningSet) {
+					runningSet.delete(targetChild);
+					if (runningSet.size === 0) {
+						this.running.delete(slot.sessionId);
+					}
+				}
+				this.untrackPersistentId(slot.sessionId, slot.remotePersistentId);
+				if (!slot.disposed && slot.remotePersistentId && this.remoteTarget && this.remoteTarget.os !== 'windows' && code !== 0) {
+					void terminateRemotePersistentSession(this.remoteTarget, slot.remotePersistentId, {
+						killTree: !active?.cancellationToken.isCancellationRequested,
+					}).catch(() => undefined);
+				}
+				if (this.daemonSlots.get(slot.slotKey) === slot) {
+					this.daemonSlots.delete(slot.slotKey);
+					if (this.sessionSlotKeys.get(slot.sessionId) === slot.slotKey) {
+						this.sessionSlotKeys.delete(slot.sessionId);
+					}
+				}
+				const closeErr = new Error(slot.stderrText || vscode.l10n.t('Pi exited before finishing ({0}).', String(code)));
+				for (const req of slot.pendingRequests.values()) {
+					req.reject(closeErr);
+				}
+				slot.pendingRequests.clear();
+				this.notifySlotSettled(slot);
+				slot.activeTurn = undefined;
+				if (active && !active.settled) {
+					if (active.cancellationToken.isCancellationRequested || code === 0) {
+						active.resolve();
+					} else {
+						active.reject(closeErr);
+					}
+				}
+			};
 			if (
 				slot.remotePersistentId
 				&& this.remoteTarget
@@ -705,19 +770,36 @@ export class PiRuntime implements EngineRuntime {
 				const backoffMs = REMOTE_REATTACH_BACKOFFS_MS[slot.reattachAttempt++] ?? 60_000;
 				active.onStreamProgress(vscode.l10n.t('SSH connection interrupted; reattaching to persistent remote Pi session…'));
 				void (async () => {
+					const detachOldChild = () => {
+						const rs = this.running.get(slot.sessionId);
+						if (rs) {
+							rs.delete(targetChild);
+							if (rs.size === 0) {
+								this.running.delete(slot.sessionId);
+							}
+						}
+					};
 					await waitForBackoffOrResume(backoffMs, active.cancellationToken);
-					if (slot.disposed || active.settled || active.cancellationToken.isCancellationRequested) {
-						active.resolve();
+					if (slot.disposed) {
+						detachOldChild();
+						return;
+					}
+					if (active.settled || active.cancellationToken.isCancellationRequested) {
+						teardownClosedSlot();
 						return;
 					}
 					await healAllRemoteControlBridges().catch(() => undefined);
-					if (slot.disposed || active.settled || active.cancellationToken.isCancellationRequested) {
-						active.resolve();
+					if (slot.disposed) {
+						detachOldChild();
+						return;
+					}
+					if (active.settled || active.cancellationToken.isCancellationRequested) {
+						teardownClosedSlot();
 						return;
 					}
 					const runningSet = this.running.get(slot.sessionId);
 					runningSet?.delete(targetChild);
-					const nextChild = spawnEngine(this.executable, slot.spawnArgs, slot.cwd, slot.customEnv, this.remoteTarget, {
+					const nextChild = spawnEngine(this.executable, slot.spawnArgs, slot.cwd, {}, this.remoteTarget, {
 						persistentSessionId: slot.remotePersistentId,
 						attachByteOffset: slot.stdoutBytesReceived,
 						attachOnly: true,
@@ -728,35 +810,18 @@ export class PiRuntime implements EngineRuntime {
 				return;
 			}
 
-			slot.dead = true;
-			const runningSet = this.running.get(slot.sessionId);
-			if (runningSet) {
-				runningSet.delete(targetChild);
-				if (runningSet.size === 0) {
-					this.running.delete(slot.sessionId);
-				}
-			}
-			this.untrackPersistentId(slot.sessionId, slot.remotePersistentId);
-			this.daemonSlots.delete(slot.slotKey);
-			if (this.sessionSlotKeys.get(slot.sessionId) === slot.slotKey) {
-				this.sessionSlotKeys.delete(slot.sessionId);
-			}
-			const closeErr = new Error(slot.stderrText || vscode.l10n.t('Pi exited before finishing ({0}).', String(code)));
-			for (const req of slot.pendingRequests.values()) {
-				req.reject(closeErr);
-			}
-			slot.pendingRequests.clear();
-			this.notifySlotSettled(slot);
-			slot.activeTurn = undefined;
-			if (active && !active.settled) {
-				if (active.cancellationToken.isCancellationRequested || code === 0) {
-					active.resolve();
-				} else {
-					active.reject(closeErr);
-				}
-			}
+			teardownClosedSlot();
 		});
 	}
+
+	private readonly daemonInflight = new Map<string, {
+		readonly promise: Promise<{ readonly slot: PiDaemonSlot; readonly newlySpawned: boolean }>;
+		readonly toolMode: PiToolMode['id'];
+		readonly cwd: string;
+		readonly agentToken?: string;
+	}>();
+	private readonly killGenBySession = new Map<string, number>();
+	private isRuntimeDisposed = false;
 
 	private async ensureDaemonSlot(
 		session: NativeSession,
@@ -764,13 +829,30 @@ export class PiRuntime implements EngineRuntime {
 		modelOption: string | undefined,
 		options?: EngineSendOptions,
 	): Promise<{ readonly slot: PiDaemonSlot; readonly newlySpawned: boolean }> {
+		if (this.isRuntimeDisposed) {
+			throw new Error('PiRuntime has been disposed');
+		}
 		const scopeKey = agentIdentityScopeKey(session.id, options, session.cwd);
 		const slotKey = `${scopeKey}::${session.id}`;
+		const identity = identityFromSendOptions(session.id, options);
+		const inflight = this.daemonInflight.get(slotKey);
+		if (inflight) {
+			if (
+				inflight.toolMode === toolMode
+				&& inflight.cwd === session.cwd
+				&& (!identity.agentToken || inflight.agentToken === identity.agentToken)
+			) {
+				return inflight.promise;
+			}
+			await inflight.promise.catch(() => undefined);
+			if (this.isRuntimeDisposed) {
+				throw new Error('PiRuntime has been disposed');
+			}
+		}
 		const prevSlotKey = this.sessionSlotKeys.get(session.id);
 		if (prevSlotKey && prevSlotKey !== slotKey) {
 			this.destroyDaemonSlot(prevSlotKey, 'SIGKILL', false);
 		}
-		const identity = identityFromSendOptions(session.id, options);
 		const existing = this.daemonSlots.get(slotKey);
 		if (existing) {
 			if (
@@ -780,68 +862,81 @@ export class PiRuntime implements EngineRuntime {
 				&& !existing.child.stdin.destroyed
 				&& existing.toolMode === toolMode
 				&& existing.cwd === session.cwd
-				&& (!identity.agentToken || existing.customEnv.ADE_AGENT_TOKEN === identity.agentToken)
+				&& (!identity.agentToken || existing.spawnedAgentToken === identity.agentToken)
 			) {
 				return { slot: existing, newlySpawned: false };
 			}
 			this.destroyDaemonSlot(slotKey, 'SIGKILL', false);
 		}
 
-		const args = [
-			'--mode', 'rpc',
-			...(modelOption ? ['--model', modelOption] : []),
-			...(toolMode === 'readonly' ? ['--tools', 'read,grep,find,ls'] : toolMode === 'chat' ? ['--no-tools'] : []),
-			...this.sessionArgs(session),
-		];
-		const customEnv = this.remoteTarget
-			? await prepareRemoteAgentChildEnv(this.remoteTarget, identity)
-			: await prepareAgentChildEnv(identity);
-		const remotePersistentId = this.remoteTarget && this.remoteTarget.os !== 'windows'
-			? `${buildRemotePersistentPrefix(this.id, session.id)}-${randomUUID().slice(0, 8)}`
-			: undefined;
-		this.trackPersistentId(session.id, remotePersistentId);
-		const child = spawnEngine(
-			this.executable,
-			args,
-			session.cwd,
-			customEnv,
-			this.remoteTarget,
-			remotePersistentId ? { persistentSessionId: remotePersistentId } : undefined,
-		);
-		let sessionProcs = this.running.get(session.id);
-		if (!sessionProcs) {
-			sessionProcs = new Set();
-			this.running.set(session.id, sessionProcs);
-		}
-		sessionProcs.add(child);
+		const startKillGen = this.killGenBySession.get(session.id) ?? 0;
+		const task = (async (): Promise<{ readonly slot: PiDaemonSlot; readonly newlySpawned: boolean }> => {
+			const args = [
+				'--mode', 'rpc',
+				...(modelOption ? ['--model', modelOption] : []),
+				...(toolMode === 'readonly' ? ['--tools', 'read,grep,find,ls'] : toolMode === 'chat' ? ['--no-tools'] : []),
+				...this.sessionArgs(session),
+			];
+			const customEnv = this.remoteTarget
+				? await prepareRemoteAgentChildEnv(this.remoteTarget, identity)
+				: await prepareAgentChildEnv(identity);
+			if (this.isRuntimeDisposed || (this.killGenBySession.get(session.id) ?? 0) !== startKillGen) {
+				throw new Error('PiRuntime session killed or disposed during startup');
+			}
+			const remotePersistentId = this.remoteTarget && this.remoteTarget.os !== 'windows'
+				? `${buildRemotePersistentPrefix(this.id, session.id)}-${randomUUID().slice(0, 8)}`
+				: undefined;
+			this.trackPersistentId(session.id, remotePersistentId);
+			const child = spawnEngine(
+				this.executable,
+				args,
+				session.cwd,
+				customEnv,
+				this.remoteTarget,
+				remotePersistentId ? { persistentSessionId: remotePersistentId } : undefined,
+			);
+			let sessionProcs = this.running.get(session.id);
+			if (!sessionProcs) {
+				sessionProcs = new Set();
+				this.running.set(session.id, sessionProcs);
+			}
+			sessionProcs.add(child);
 
-		const slot: PiDaemonSlot = {
-			slotKey,
-			sessionId: session.id,
-			scopeKey,
-			toolMode,
-			cwd: session.cwd,
-			customEnv,
-			spawnArgs: args,
-			remotePersistentId,
-			child,
-			stdoutLineAcc: new LineByteAccumulator(),
-			stdoutBytesReceived: 0,
-			reattachAttempt: 0,
-			stderrText: '',
-			nextReqId: 0,
-			pendingRequests: new Map(),
-			currentModel: modelOption,
-			backendTurnActive: false,
-			autoRetrying: false,
-			settledWaiters: new Set(),
-			dead: false,
-			disposed: false,
-		};
-		this.bindDaemonSlotStreams(slot, child);
-		this.daemonSlots.set(slotKey, slot);
-		this.sessionSlotKeys.set(session.id, slotKey);
-		return { slot, newlySpawned: true };
+			const slot: PiDaemonSlot = {
+				slotKey,
+				sessionId: session.id,
+				scopeKey,
+				toolMode,
+				cwd: session.cwd,
+				customEnv,
+				spawnedAgentToken: customEnv.ADE_AGENT_TOKEN || customEnv.AEXUS_RESOLVED_AGENT_TOKEN || identity.agentToken,
+				spawnArgs: args,
+				remotePersistentId,
+				child,
+				stdoutLineAcc: new LineByteAccumulator(),
+				stdoutBytesReceived: 0,
+				reattachAttempt: 0,
+				stderrText: '',
+				nextReqId: 0,
+				pendingRequests: new Map(),
+				currentModel: modelOption,
+				backendTurnActive: false,
+				autoRetrying: false,
+				settledWaiters: new Set(),
+				dead: false,
+				disposed: false,
+			};
+			this.bindDaemonSlotStreams(slot, child);
+			this.daemonSlots.set(slotKey, slot);
+			this.sessionSlotKeys.set(session.id, slotKey);
+			return { slot, newlySpawned: true };
+		})().finally(() => {
+			if (this.daemonInflight.get(slotKey)?.promise === task) {
+				this.daemonInflight.delete(slotKey);
+			}
+		});
+		this.daemonInflight.set(slotKey, { promise: task, toolMode, cwd: session.cwd, agentToken: identity.agentToken });
+		return task;
 	}
 
 	private async applySlotModel(
@@ -952,6 +1047,10 @@ export class PiRuntime implements EngineRuntime {
 			);
 		}
 
+		if (slot.agentEndFallbackTimer !== undefined) {
+			clearTimeout(slot.agentEndFallbackTimer);
+			slot.agentEndFallbackTimer = undefined;
+		}
 		try {
 			await this.sendSlotCommand(slot, { type: 'steer', message: params.formattedMessage }, 10_000);
 		} catch {
@@ -1809,7 +1908,7 @@ export class PiRuntime implements EngineRuntime {
 			}
 			return;
 		}
-		if (hasAdeIdentity && packet.method === 'confirm' && typeof packet.message === 'string' && isSafeAdeCliCommandInput(packet.message)) {
+		if (hasAdeIdentity && packet.method === 'confirm' && typeof packet.message === 'string' && isSafeAdeCliCommandInput(packet.message, this.remoteTarget?.os)) {
 			respond({ confirmed: true });
 			return;
 		}
@@ -1880,6 +1979,12 @@ export class PiRuntime implements EngineRuntime {
 	}
 
 	async killSession(session: NativeSession): Promise<void> {
+		this.killGenBySession.set(session.id, (this.killGenBySession.get(session.id) ?? 0) + 1);
+		for (const inflightKey of [...this.daemonInflight.keys()]) {
+			if (inflightKey.endsWith(`::${session.id}`)) {
+				this.daemonInflight.delete(inflightKey);
+			}
+		}
 		for (const [slotKey, slot] of [...this.daemonSlots.entries()]) {
 			if (slot.sessionId === session.id) {
 				this.destroyDaemonSlot(slotKey, 'SIGKILL', true);
@@ -1932,7 +2037,7 @@ export class PiRuntime implements EngineRuntime {
 		}
 	}
 
-	async reattachIfRunning(session: NativeSession, stream: vscode.ChatResponseStream, token: vscode.CancellationToken, options?: EngineSendOptions): Promise<'reattached' | 'not_running'> {
+	async reattachIfRunning(session: NativeSession, stream: vscode.ChatResponseStream, token: vscode.CancellationToken, _options?: EngineSendOptions): Promise<'reattached' | 'not_running'> {
 		if (!this.remoteTarget || this.remoteTarget.os === 'windows' || token.isCancellationRequested) {
 			return 'not_running';
 		}
@@ -1942,7 +2047,7 @@ export class PiRuntime implements EngineRuntime {
 		if (!liveOrUnread) {
 			return 'not_running';
 		}
-		const customEnv = await prepareRemoteAgentChildEnv(this.remoteTarget, identityFromSendOptions(session.id, options));
+		const customEnv: NodeJS.ProcessEnv = {};
 		const remotePersistentId = liveOrUnread.id;
 		this.trackPersistentId(session.id, remotePersistentId);
 		let stdoutBytesReceived = 0;
@@ -1965,6 +2070,23 @@ export class PiRuntime implements EngineRuntime {
 				}
 				sessionProcs.add(child);
 				const lineAcc = new LineByteAccumulator();
+				let autoRetrying = false;
+				let agentEndFallbackTimer: ReturnType<typeof setTimeout> | undefined;
+				const clearEndTimer = () => {
+					if (agentEndFallbackTimer !== undefined) {
+						clearTimeout(agentEndFallbackTimer);
+						agentEndFallbackTimer = undefined;
+					}
+				};
+				const settleReattachedTurn = () => {
+					clearEndTimer();
+					if (sawAgentEnd) {
+						return;
+					}
+					sawAgentEnd = true;
+					stopEngineWithFallback(child, 'SIGTERM', 1500, { killTree: false });
+					void terminateRemotePersistentSession(this.remoteTarget!, remotePersistentId, { killTree: false }).catch(() => undefined);
+				};
 				child.stderr.on('data', data => stderrText = (stderrText + String(data)).slice(-8000));
 				child.stdout.on('data', (chunk: Buffer | string) => {
 					lineAcc.push(chunk, (line, rawBytes) => {
@@ -1972,27 +2094,46 @@ export class PiRuntime implements EngineRuntime {
 						if (!line) { return; }
 						let packet: PiRpcPacket;
 						try { packet = JSON.parse(line) as PiRpcPacket; } catch { return; }
-						if (packet.type === 'message_update' && packet.assistantMessageEvent && !token.isCancellationRequested) {
+						if (packet.type === 'agent_start' || packet.type === 'turn_start') {
+							clearEndTimer();
+						} else if (packet.type === 'auto_retry_start') {
+							autoRetrying = true;
+							clearEndTimer();
+						} else if (packet.type === 'auto_retry_end') {
+							autoRetrying = false;
+						} else if (packet.type === 'message_update' && packet.assistantMessageEvent && !token.isCancellationRequested) {
 							const ev = packet.assistantMessageEvent;
 							if (ev.type === 'text_delta' && typeof ev.delta === 'string' && ev.delta) {
 								stream.markdown(ev.delta);
 							} else if (ev.type === 'thinking_delta' && typeof ev.delta === 'string' && ev.delta) {
 								emitThinkingProgress(stream, ev.delta, 'pi-thinking');
 							}
-						} else if (packet.type === 'agent_end' && Array.isArray(packet.messages)) {
-							const lastMsg = packet.messages.at(-1);
-							if (lastMsg?.stopReason === 'error' && lastMsg.errorMessage) {
-								turnError = lastMsg.errorMessage;
+						} else if (packet.type === 'agent_end') {
+							if (Array.isArray(packet.messages)) {
+								const lastMsg = packet.messages.at(-1);
+								if (lastMsg?.stopReason === 'error' && lastMsg.errorMessage) {
+									turnError = lastMsg.errorMessage;
+								}
+							}
+							if (!autoRetrying) {
+								clearEndTimer();
+								agentEndFallbackTimer = setTimeout(() => {
+									agentEndFallbackTimer = undefined;
+									if (!autoRetrying) {
+										settleReattachedTurn();
+									}
+								}, 80);
+								agentEndFallbackTimer.unref?.();
 							}
 						} else if (packet.type === 'agent_settled') {
-							sawAgentEnd = true;
-							void terminateRemotePersistentSession(this.remoteTarget!, remotePersistentId, { killTree: false }).catch(() => undefined);
+							settleReattachedTurn();
 						}
 					}, droppedBytes => {
 						stdoutBytesReceived += droppedBytes;
 					});
 				});
 				const stopChild = () => {
+					clearEndTimer();
 					stopEngineWithFallback(child, 'SIGTERM', 1500, { killTree: false });
 					void terminateRemotePersistentSession(this.remoteTarget!, remotePersistentId, { killTree: false }).catch(() => undefined);
 				};
@@ -2002,6 +2143,7 @@ export class PiRuntime implements EngineRuntime {
 					await raceWithCancellation(new Promise<void>((resolve, reject) => {
 						child.on('error', reject);
 						child.on('close', code => {
+							clearEndTimer();
 							closeCode = code;
 							if (code === 44 && !sawAgentEnd) {
 								sessionMissing = true;
@@ -2026,6 +2168,7 @@ export class PiRuntime implements EngineRuntime {
 						throw err;
 					});
 				} finally {
+					clearEndTimer();
 					cancelSub.dispose();
 					sessionProcs.delete(child);
 					if (sessionProcs.size === 0) {
@@ -2244,7 +2387,7 @@ export class PiRuntime implements EngineRuntime {
 					const explicitBypass = requestedPerm === 'bypassPermissions' || requestedPerm === 'auto' || requestedPerm === 'never' || requestedPerm === 'danger-full-access';
 					const autoApprove = Boolean(options?.automatedEngineering)
 						|| (requestedPerm !== 'ask' && requestedPerm !== 'manual' && (explicitBypass || isAutonomousModeEnabled()));
-					const isAutoAdeConfirm = hasAdeIdentity && packet.method === 'confirm' && typeof packet.message === 'string' && isSafeAdeCliCommandInput(packet.message);
+					const isAutoAdeConfirm = hasAdeIdentity && packet.method === 'confirm' && typeof packet.message === 'string' && isSafeAdeCliCommandInput(packet.message, this.remoteTarget?.os);
 					const skipWait = autoApprove || isAutoAdeConfirm;
 					if (!skipWait) {
 						try { options?.onExternalWaitStart?.(); } catch { /* ignore */ }
@@ -2302,27 +2445,39 @@ export class PiRuntime implements EngineRuntime {
 							this.lastTurnUsageBySession.set(session.id, normalized);
 						}
 					}
-					const lastMsg = packet.messages.at(-1);
-					if (lastMsg?.stopReason === 'error' && lastMsg.errorMessage) {
-						turnError = lastMsg.errorMessage;
+					if (acceptSettledEvents) {
+						const lastMsg = packet.messages.at(-1);
+						if (lastMsg?.stopReason === 'error' && lastMsg.errorMessage) {
+							turnError = lastMsg.errorMessage;
+						}
 					}
 				} else if (packet.type === 'auto_retry_end' && packet.success === false && packet.finalError) {
-					turnError = packet.finalError;
+					if (acceptSettledEvents) {
+						turnError = packet.finalError;
+					}
 				} else if (packet.type === 'agent_settled') {
-					session.provisional = false;
-					if (segmentMarkdown.trim()) {
-						this.appendSyntheticHistory(session.id, { role: 'assistant', text: segmentMarkdown.trim() });
-						segmentMarkdown = '';
+					if (!acceptSettledEvents) {
+						return;
 					}
-					if (turnError && !token.isCancellationRequested) {
-						driver.reject(new Error(turnError));
-					} else {
-						driver.resolve();
-					}
+					finalizeTurn();
 				}
 			},
 		};
 
+		let acceptSettledEvents = !shouldSteerInPlace;
+		let fellBackToPrompt = false;
+		const finalizeTurn = () => {
+			session.provisional = false;
+			if (segmentMarkdown.trim()) {
+				this.appendSyntheticHistory(session.id, { role: 'assistant', text: segmentMarkdown.trim() });
+				segmentMarkdown = '';
+			}
+			if (turnError && !token.isCancellationRequested) {
+				driver.reject(new Error(turnError));
+			} else {
+				driver.resolve();
+			}
+		};
 		let cancelTriggered = false;
 		const triggerPiCancel = () => {
 			if (cancelTriggered || driver.settled || driver.steeredInPlace) {
@@ -2330,13 +2485,20 @@ export class PiRuntime implements EngineRuntime {
 			}
 			cancelTriggered = true;
 			void (async () => {
-				const settledCleanly = await this.abortSlotTurnAndWait(slot, 2000);
-				if (!settledCleanly && slot.backendTurnActive && !slot.dead) {
+				const settledCleanly = await this.abortSlotTurnAndWait(slot, 1400);
+				if (
+					!settledCleanly
+					&& slot.backendTurnActive
+					&& !slot.dead
+					&& !slot.disposed
+					&& (slot.activeTurn === driver || slot.activeTurn === undefined)
+				) {
 					stopEngineWithFallback(slot.child, 'SIGTERM', 1000, { killTree: false });
-					if (slot.remotePersistentId && this.remoteTarget) {
+					if (this.daemonSlots.get(slot.slotKey) === slot) {
+						this.destroyDaemonSlot(slot.slotKey, 'SIGTERM', false);
+					} else if (slot.remotePersistentId && this.remoteTarget && this.remoteTarget.os !== 'windows') {
 						void terminateRemotePersistentSession(this.remoteTarget, slot.remotePersistentId, { killTree: false }).catch(() => undefined);
 					}
-					this.destroyDaemonSlot(slot.slotKey, 'SIGTERM', false);
 				}
 				driver.resolve();
 			})();
@@ -2388,29 +2550,63 @@ export class PiRuntime implements EngineRuntime {
 				return;
 			}
 
+			if (slot.agentEndFallbackTimer !== undefined) {
+				clearTimeout(slot.agentEndFallbackTimer);
+				slot.agentEndFallbackTimer = undefined;
+			}
 			slot.activeTurn = driver;
 			slot.backendTurnActive = true;
 			promptDispatched = true;
 			this.appendSyntheticHistory(session.id, { role: 'user', text });
 
-			if (shouldSteerInPlace) {
-				const steerCmd = { type: 'steer', message: text, ...(images.length > 0 ? { images } : {}) };
-				await raceWithCancellation(
-					this.sendSlotCommand(slot, steerCmd, 20_000).catch(async () => {
-						// Graceful fallback if the backend turn settled in the microsecond before `steer` arrived on stdin
-						return this.sendSlotCommand(slot, { type: 'prompt', message: text, ...(images.length > 0 ? { images } : {}) }, 20_000);
-					}),
-					token,
-					1500,
-					triggerPiCancel,
-				);
-			} else {
-				await raceWithCancellation(
-					this.sendSlotCommand(slot, { type: 'prompt', message: text, ...(images.length > 0 ? { images } : {}) }, 20_000),
-					token,
-					1500,
-					triggerPiCancel,
-				);
+			try {
+				if (shouldSteerInPlace) {
+					const steerCmd = { type: 'steer', message: text, ...(images.length > 0 ? { images } : {}) };
+					await raceWithCancellation(
+						this.sendSlotCommand(slot, steerCmd, 20_000).then(res => {
+							acceptSettledEvents = true;
+							if (!slot.backendTurnActive) {
+								finalizeTurn();
+							} else if (slot.agentEndFallbackTimer !== undefined) {
+								clearTimeout(slot.agentEndFallbackTimer);
+								slot.agentEndFallbackTimer = undefined;
+							}
+							return res;
+						}).catch(async err => {
+							if (token.isCancellationRequested) {
+								throw err;
+							}
+							// Graceful fallback if the backend turn settled in the microsecond before `steer` arrived on stdin
+							if (slot.agentEndFallbackTimer !== undefined) {
+								clearTimeout(slot.agentEndFallbackTimer);
+								slot.agentEndFallbackTimer = undefined;
+							}
+							turnError = undefined;
+							fellBackToPrompt = true;
+							acceptSettledEvents = true;
+							slot.backendTurnActive = true;
+							return this.sendSlotCommand(slot, { type: 'prompt', message: text, ...(images.length > 0 ? { images } : {}) }, 20_000);
+						}),
+						token,
+						1500,
+						triggerPiCancel,
+					);
+				} else {
+					acceptSettledEvents = true;
+					await raceWithCancellation(
+						this.sendSlotCommand(slot, { type: 'prompt', message: text, ...(images.length > 0 ? { images } : {}) }, 20_000),
+						token,
+						1500,
+						triggerPiCancel,
+					);
+				}
+			} catch (rpcErr) {
+				acceptSettledEvents = true;
+				if (!shouldSteerInPlace || fellBackToPrompt) {
+					slot.backendTurnActive = false;
+					this.notifySlotSettled(slot);
+				}
+				throw rpcErr;
 			}
 
 			if (token.isCancellationRequested) {
@@ -2420,6 +2616,10 @@ export class PiRuntime implements EngineRuntime {
 			await raceWithCancellation(withTimeout(settledPromise, effectiveTimeoutMs), token, 1500, triggerPiCancel).catch(err => {
 				if (driver.steeredInPlace || token.isCancellationRequested || options?.abortSignal?.aborted || err instanceof vscode.CancellationError) {
 					return;
+				}
+				triggerPiCancel();
+				if (slot.backendTurnActive) {
+					slot.dead = true;
 				}
 				throw err;
 			});
@@ -2440,13 +2640,19 @@ export class PiRuntime implements EngineRuntime {
 			if (slot.activeTurn === driver) {
 				slot.activeTurn = undefined;
 			}
-			if (slot.dead && this.daemonSlots.has(slot.slotKey)) {
+			if (slot.dead && this.daemonSlots.get(slot.slotKey) === slot) {
 				this.destroyDaemonSlot(slot.slotKey, 'SIGKILL', false);
 			}
 		}
 	}
 
 	async delete(session: NativeSession, token: vscode.CancellationToken): Promise<void> {
+		this.killGenBySession.set(session.id, (this.killGenBySession.get(session.id) ?? 0) + 1);
+		for (const inflightKey of [...this.daemonInflight.keys()]) {
+			if (inflightKey.endsWith(`::${session.id}`)) {
+				this.daemonInflight.delete(inflightKey);
+			}
+		}
 		this.toolModes.delete(session.id);
 		this.lastTurnUsageBySession.delete(session.id);
 		this.lastRawSessionUsageBySession.delete(session.id);
@@ -2465,19 +2671,33 @@ export class PiRuntime implements EngineRuntime {
 		const file = session.file ?? (!session.provisional ? (await this.list(token)).find(item => item.id === session.id)?.file : undefined);
 		if (file) {
 			if (this.remoteTarget) {
-				await execRemoteShell(
-					this.remoteTarget,
-					`rm -f -- ${posixQuote(file)}`,
-					`Remove-Item -LiteralPath ${psSingleQuote(file)} -Force -ErrorAction SilentlyContinue`,
-					{ timeoutMs: 10_000, token },
-				).catch(() => undefined);
+				const normFile = file.replace(/\\/g, '/');
+				const isSafeRemotePiFile = (normFile.includes('/.pi/agent/sessions/') || normFile.includes('/pi/agent/sessions/'))
+					&& normFile.endsWith('.jsonl')
+					&& !normFile.includes('/../')
+					&& !normFile.endsWith('/..');
+				if (isSafeRemotePiFile) {
+					await execRemoteShell(
+						this.remoteTarget,
+						`rm -f -- ${posixQuote(file)}`,
+						`Remove-Item -LiteralPath ${psSingleQuote(file)} -Force -ErrorAction SilentlyContinue`,
+						{ timeoutMs: 10_000, token },
+					).catch(() => undefined);
+				}
 			} else {
-				await fs.rm(file, { force: true });
+				const sessionsRoot = path.resolve(this.sessionsDir());
+				const resolvedFile = path.resolve(file);
+				const rel = path.relative(sessionsRoot, resolvedFile);
+				if (rel && !rel.startsWith('..') && !path.isAbsolute(rel) && resolvedFile.endsWith('.jsonl')) {
+					await fs.rm(resolvedFile, { force: true });
+				}
 			}
 		}
 	}
 
 	dispose(): void {
+		this.isRuntimeDisposed = true;
+		this.daemonInflight.clear();
 		for (const slotKey of [...this.daemonSlots.keys()]) {
 			this.destroyDaemonSlot(slotKey, 'SIGTERM', true);
 		}

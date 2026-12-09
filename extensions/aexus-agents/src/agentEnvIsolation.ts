@@ -3,6 +3,7 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
+import * as fsSync from 'node:fs';
 import * as path from 'node:path';
 
 export const SHARED_PURE_SCOPE_KEY = '__shared_ide_pure__';
@@ -71,10 +72,13 @@ export function computeAgentIdentityScopeKey(
 	return SHARED_PURE_SCOPE_KEY;
 }
 
+const STRIPPED_ADE_ENV_UPPER = new Set(STRIPPED_ADE_ENV_KEYS.map(k => k.toUpperCase()));
+
 export function stripAdeControlEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
 	const out: NodeJS.ProcessEnv = { ...baseEnv };
 	for (const key of Object.keys(out)) {
-		if (STRIPPED_ADE_ENV_KEYS.includes(key) || key.startsWith('AEXUS_ADE_') || key.startsWith('ADE_CONTROL_') || key === 'ADE_AGENT_TOKEN') {
+		const upper = key.toUpperCase();
+		if (STRIPPED_ADE_ENV_UPPER.has(upper) || upper.startsWith('AEXUS_ADE_') || upper.startsWith('ADE_CONTROL_') || upper === 'ADE_AGENT_TOKEN') {
 			delete out[key];
 		}
 	}
@@ -119,9 +123,15 @@ export function buildAgentChildEnv(params: {
 	const cleaned = stripAdeControlEnv(params.baseEnv ?? process.env);
 	const cliDirs = params.cliBinDirs ?? [];
 	const canonicalPathKey = process.platform === 'win32' ? 'Path' : 'PATH';
-	const existingPath = cleaned.PATH ?? cleaned.Path ?? '';
-	delete cleaned.PATH;
-	delete cleaned.Path;
+	let existingPath = '';
+	for (const k of Object.keys(cleaned)) {
+		if (k.toLowerCase() === 'path') {
+			if (!existingPath && typeof cleaned[k] === 'string') {
+				existingPath = cleaned[k]!;
+			}
+			delete cleaned[k];
+		}
+	}
 
 	if (isPureIdeSessionIdentity(params.identity)) {
 		const strippedPath = stripDirectoriesFromPath(existingPath, cliDirs);
@@ -167,6 +177,49 @@ export function isPathWithinOrEqual(candidatePath: string, rootDir: string): boo
 	}
 	const prefix = normRoot.endsWith(path.sep) ? normRoot : `${normRoot}${path.sep}`;
 	return normCand.startsWith(prefix);
+}
+
+/**
+ * Symlink-safe local containment check: resolves `realpathSync` for both `rootDir` and the
+ * deepest existing ancestor of `candidatePath` (rejecting any symlink leaf or intermediate link
+ * that escapes `rootDir`).
+ */
+export function isRealPathWithinOrEqual(candidatePath: string, rootDir: string): boolean {
+	if (!candidatePath || candidatePath.includes('\0')) {
+		return false;
+	}
+	try {
+		const realRoot = fsSync.realpathSync(path.resolve(rootDir));
+		const absCand = path.resolve(candidatePath);
+		try {
+			const st = fsSync.lstatSync(absCand);
+			if (st.isSymbolicLink()) {
+				return false;
+			}
+		} catch { /* Non-existent leaf is allowed if parent resolves inside realRoot */ }
+
+		let probe = absCand;
+		const trailing: string[] = [];
+		while (true) {
+			try {
+				const resolved = fsSync.realpathSync(probe);
+				const reconstructed = trailing.length > 0 ? path.join(resolved, ...trailing.reverse()) : resolved;
+				return isPathWithinOrEqual(reconstructed, realRoot);
+			} catch (err) {
+				if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+					return false;
+				}
+				const parent = path.dirname(probe);
+				if (parent === probe) {
+					return false;
+				}
+				trailing.push(path.basename(probe));
+				probe = parent;
+			}
+		}
+	} catch {
+		return false;
+	}
 }
 
 export function resolveCodexSandboxMode(

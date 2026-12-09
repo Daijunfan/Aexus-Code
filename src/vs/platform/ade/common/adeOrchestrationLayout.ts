@@ -2025,6 +2025,67 @@ function computeOrthogonalGridDetour(
 		return false;
 	};
 
+	// Precompute invariant obstacle & pairwise gap coordinates once outside the tier/stub loops
+	const baseObstacleXs: number[] = [];
+	const baseObstacleYs: number[] = [];
+	let baseMinX = Math.min(from.x, to.x);
+	let baseMaxX = Math.max(from.x, to.x);
+	let baseMinY = Math.min(from.y, to.y);
+	let baseMaxY = Math.max(from.y, to.y);
+	for (const obs of allPadded) {
+		baseMinX = Math.min(baseMinX, obs.minX);
+		baseMaxX = Math.max(baseMaxX, obs.maxX);
+		baseMinY = Math.min(baseMinY, obs.minY);
+		baseMaxY = Math.max(baseMaxY, obs.maxY);
+		baseObstacleXs.push(
+			Math.floor(obs.minX - 18),
+			Math.ceil(obs.maxX + 18),
+			Math.floor(obs.minX - 34 - Math.abs(laneOffset)),
+			Math.ceil(obs.maxX + 34 + Math.abs(laneOffset)),
+		);
+		baseObstacleYs.push(
+			Math.floor(obs.minY - 18),
+			Math.ceil(obs.maxY + 18),
+			Math.floor(obs.minY - 34 - Math.abs(laneOffset)),
+			Math.ceil(obs.maxY + 34 + Math.abs(laneOffset)),
+		);
+	}
+	for (const hb of hardGridBoxes) {
+		baseObstacleXs.push(Math.floor(hb.minX - 6), Math.ceil(hb.maxX + 6), Math.floor(hb.minX - 2), Math.ceil(hb.maxX + 2));
+		baseObstacleYs.push(Math.floor(hb.minY - 6), Math.ceil(hb.maxY + 6), Math.floor(hb.minY - 2), Math.ceil(hb.maxY + 2));
+	}
+	const maxTorsoPairs = Math.min(rawTorsoBoxes.length, 48);
+	for (let i = 0; i < maxTorsoPairs; i++) {
+		for (let j = i + 1; j < maxTorsoPairs; j++) {
+			const a = rawTorsoBoxes[i], b = rawTorsoBoxes[j];
+			if (a.maxX < b.minX && b.minX - a.maxX <= 64) { baseObstacleXs.push(roundSvgCoord((a.maxX + b.minX) / 2)); }
+			else if (b.maxX < a.minX && a.minX - b.maxX <= 64) { baseObstacleXs.push(roundSvgCoord((b.maxX + a.minX) / 2)); }
+			if (a.maxY < b.minY && b.minY - a.maxY <= 64) { baseObstacleYs.push(roundSvgCoord((a.maxY + b.minY) / 2)); }
+			else if (b.maxY < a.minY && a.minY - b.maxY <= 64) { baseObstacleYs.push(roundSvgCoord((b.maxY + a.minY) / 2)); }
+		}
+	}
+	const thinCoords = (sorted: number[], mustKeep: readonly number[], maxAxisCoords = 96): number[] => {
+		if (sorted.length <= maxAxisCoords) {
+			return sorted;
+		}
+		const keepSet = new Set<number>();
+		keepSet.add(sorted[0]);
+		keepSet.add(sorted[sorted.length - 1]);
+		for (const k of mustKeep) {
+			const exact = sorted.find(v => Math.abs(v - k) < 0.25);
+			if (exact !== undefined) {
+				keepSet.add(exact);
+			}
+		}
+		const step = (sorted.length - 1) / Math.max(1, maxAxisCoords - keepSet.size - 1);
+		for (let idx = 0; idx < sorted.length; idx += step) {
+			keepSet.add(sorted[Math.min(sorted.length - 1, Math.round(idx))]);
+		}
+		return [...keepSet].sort((a, b) => a - b);
+	};
+
+	const MAX_ASTAR_EXPANSIONS = 6_000;
+
 	for (const tier of tiers) {
 		for (const [startStubLen, endStubLen] of tier.stubs) {
 			const sGate = {
@@ -2063,6 +2124,7 @@ function computeOrthogonalGridDetour(
 			}
 
 			const rawXs: number[] = [
+				...baseObstacleXs,
 				sGate.x,
 				eGate.x,
 				Math.round((sGate.x + eGate.x) / 2 + laneOffset),
@@ -2070,53 +2132,22 @@ function computeOrthogonalGridDetour(
 				eGate.x + to.nx * 24,
 			];
 			const rawYs: number[] = [
+				...baseObstacleYs,
 				sGate.y,
 				eGate.y,
 				Math.round((sGate.y + eGate.y) / 2 + laneOffset),
 				sGate.y + from.ny * 24,
 				eGate.y + to.ny * 24,
 			];
-			let minX = Math.min(from.x, to.x, sGate.x, eGate.x);
-			let maxX = Math.max(from.x, to.x, sGate.x, eGate.x);
-			let minY = Math.min(from.y, to.y, sGate.y, eGate.y);
-			let maxY = Math.max(from.y, to.y, sGate.y, eGate.y);
-
-			for (const obs of allPadded) {
-				minX = Math.min(minX, obs.minX);
-				maxX = Math.max(maxX, obs.maxX);
-				minY = Math.min(minY, obs.minY);
-				maxY = Math.max(maxY, obs.maxY);
-				rawXs.push(
-					Math.floor(obs.minX - 18),
-					Math.ceil(obs.maxX + 18),
-					Math.floor(obs.minX - 34 - Math.abs(laneOffset)),
-					Math.ceil(obs.maxX + 34 + Math.abs(laneOffset)),
-				);
-				rawYs.push(
-					Math.floor(obs.minY - 18),
-					Math.ceil(obs.maxY + 18),
-					Math.floor(obs.minY - 34 - Math.abs(laneOffset)),
-					Math.ceil(obs.maxY + 34 + Math.abs(laneOffset)),
-				);
-			}
-			for (const hb of hardGridBoxes) {
-				rawXs.push(Math.floor(hb.minX - 6), Math.ceil(hb.maxX + 6), Math.floor(hb.minX - 2), Math.ceil(hb.maxX + 2));
-				rawYs.push(Math.floor(hb.minY - 6), Math.ceil(hb.maxY + 6), Math.floor(hb.minY - 2), Math.ceil(hb.maxY + 2));
-			}
-			for (let i = 0; i < rawTorsoBoxes.length; i++) {
-				for (let j = i + 1; j < rawTorsoBoxes.length; j++) {
-					const a = rawTorsoBoxes[i], b = rawTorsoBoxes[j];
-					if (a.maxX < b.minX && b.minX - a.maxX <= 64) { rawXs.push(roundSvgCoord((a.maxX + b.minX) / 2)); }
-					else if (b.maxX < a.minX && a.minX - b.maxX <= 64) { rawXs.push(roundSvgCoord((b.maxX + a.minX) / 2)); }
-					if (a.maxY < b.minY && b.minY - a.maxY <= 64) { rawYs.push(roundSvgCoord((a.maxY + b.minY) / 2)); }
-					else if (b.maxY < a.minY && a.minY - b.maxY <= 64) { rawYs.push(roundSvgCoord((b.maxY + a.minY) / 2)); }
-				}
-			}
+			const minX = Math.min(baseMinX, sGate.x, eGate.x);
+			const maxX = Math.max(baseMaxX, sGate.x, eGate.x);
+			const minY = Math.min(baseMinY, sGate.y, eGate.y);
+			const maxY = Math.max(baseMaxY, sGate.y, eGate.y);
 			rawXs.push(Math.floor(minX - 56), Math.ceil(maxX + 56));
 			rawYs.push(Math.floor(minY - 56), Math.ceil(maxY + 56));
 
-			const xs = buildUniqueSortedCoords(rawXs, [sGate.x, eGate.x]);
-			const ys = buildUniqueSortedCoords(rawYs, [sGate.y, eGate.y]);
+			const xs = thinCoords(buildUniqueSortedCoords(rawXs, [sGate.x, eGate.x]), [sGate.x, eGate.x]);
+			const ys = thinCoords(buildUniqueSortedCoords(rawYs, [sGate.y, eGate.y]), [sGate.y, eGate.y]);
 			const nxCount = xs.length;
 			const nyCount = ys.length;
 			const startIx = xs.findIndex(v => Math.abs(v - sGate.x) < 0.25);
@@ -2190,13 +2221,15 @@ function computeOrthogonalGridDetour(
 			let bestGoalState = -1;
 			let bestGoalTotal = Number.POSITIVE_INFINITY;
 			const turnPenalty = 32;
+			let expansions = 0;
 
-			while (heapStates.length > 0) {
+			while (heapStates.length > 0 && expansions < MAX_ASTAR_EXPANSIONS) {
 				const cur = popHeap();
 				if (closed[cur]) {
 					continue;
 				}
 				closed[cur] = 1;
+				expansions++;
 				const curG = gScore[cur];
 				if (curG >= bestGoalTotal) {
 					break;

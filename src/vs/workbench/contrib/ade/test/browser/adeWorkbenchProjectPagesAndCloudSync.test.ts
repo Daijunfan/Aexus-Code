@@ -7,7 +7,6 @@ import assert from 'assert';
 import { $, append } from '../../../../../base/browser/dom.js';
 import { mainWindow } from '../../../../../base/browser/window.js';
 import { Emitter, Event } from '../../../../../base/common/event.js';
-import { Disposable } from '../../../../../base/common/lifecycle.js';
 import { constObservable } from '../../../../../base/common/observable.js';
 import { URI } from '../../../../../base/common/uri.js';
 import { mock, upcastPartial } from '../../../../../base/test/common/mock.js';
@@ -16,7 +15,6 @@ import {
 	buildCloudProjectUri,
 	IAdeCloudHost,
 	IAdeCloudHostBackendService,
-	IAdeRemoteScmStatusEntry,
 } from '../../../../../platform/ade/common/adeCloudHosts.js';
 import {
 	ADE_CANCEL_TICKET_TURNS_COMMAND_ID,
@@ -31,7 +29,6 @@ import { TestConfigurationService } from '../../../../../platform/configuration/
 import { IContextKeyService } from '../../../../../platform/contextkey/common/contextkey.js';
 import { ContextKeyService } from '../../../../../platform/contextkey/browser/contextKeyService.js';
 import { IDialogService } from '../../../../../platform/dialogs/common/dialogs.js';
-import { IFileService, IFileStatWithMetadata } from '../../../../../platform/files/common/files.js';
 import { IQuickInputService } from '../../../../../platform/quickinput/common/quickInput.js';
 import { IWorkspaceContextService, toWorkspaceFolder } from '../../../../../platform/workspace/common/workspace.js';
 import { Workspace } from '../../../../../platform/workspace/test/common/testWorkspace.js';
@@ -49,12 +46,10 @@ import { ChatEditorInput } from '../../../chat/browser/widgetHosts/editor/chatEd
 import { ChatSendResult, IChatSendRequestOptions, IChatService } from '../../../chat/common/chatService/chatService.js';
 import { IChatModel } from '../../../chat/common/model/chatModel.js';
 import { IProjectNavigationService, ProjectNavigationService } from '../../../files/browser/projectNavigationService.js';
-import { ISCMService } from '../../../scm/common/scm.js';
 import { ProjectTerminalService } from '../../../terminal/browser/projectTerminalService.js';
 import { AdeOutboxBridgeContribution } from '../../browser/adeControlHandler.js';
 import { AdeEditorService, isLegacyUnsupportedAdeEditor } from '../../browser/adeEditorService.js';
 import { AdeEngineeringEditorInput } from '../../browser/adeEngineeringEditorPane.js';
-import { AdeChangesView, AdeFilesView } from '../../browser/adeInspectorViews.js';
 import { AdeProjectsService } from '../../browser/adeProjectsService.js';
 import { AdeProjectsView } from '../../browser/adeProjectsView.js';
 import { CancellationToken } from '../../../../../base/common/cancellation.js';
@@ -70,10 +65,8 @@ import {
 } from '../../browser/adeSessionEditor.js';
 import { IAdeSessionsService } from '../../browser/adeSessionsService.js';
 import {
-	ADE_CHANGES_VIEW_ID,
 	ADE_CONFIGURE_PROJECT_STORAGE_COMMAND_ID,
 	ADE_DELETE_PROJECT_PAGE_COMMAND_ID,
-	ADE_FILES_VIEW_ID,
 	ADE_PROJECTS_VIEW_ID,
 	ADE_RENAME_PROJECT_PAGE_COMMAND_ID,
 	ADE_TRY_SEND_OPEN_CHAT_REQUEST_COMMAND_ID,
@@ -337,7 +330,7 @@ suite('ADE Track 2 — Left 1:N Project Tree, Right Cloud Inspector Sync & 60fps
 		assert.strictEqual(host.querySelectorAll('.ade-folder-row').length, 2, 'Empty folders remain stably in left sidebar after all Project Pages are deleted');
 	});
 
-	test('AdeChangesView, AdeFilesView & ProjectTerminalService prioritize active Cloud Project URI over IDE local selection and preserve file tree across same-folder Project Pages', async () => {
+	test('AdeEditorService & ProjectTerminalService prioritize active Cloud Project URI over IDE local selection', async () => {
 		const controlCenter = store.add(new TestAdeControlCenterService());
 		const instantiation = workbenchInstantiationService({ adeControlCenterService: () => controlCenter }, store);
 		const localFolder = URI.file('/Users/dev/local-repo');
@@ -362,7 +355,6 @@ suite('ADE Track 2 — Left 1:N Project Tree, Right Cloud Inspector Sync & 60fps
 			activateById: async () => undefined,
 		}));
 
-		const remoteGitCalls: string[] = [];
 		instantiation.stub(IAdeCloudHostBackendService, upcastPartial<IAdeCloudHostBackendService>({
 			onDidChangeHosts: Event.None,
 			getEffectiveSshConfigPath: async () => '/tmp/ssh_config',
@@ -378,46 +370,6 @@ suite('ADE Track 2 — Left 1:N Project Tree, Right Cloud Inspector Sync & 60fps
 				createdAt: 1,
 				updatedAt: 1,
 			} satisfies IAdeCloudHost],
-			remoteGitStatus: async (authority: string, projectPath: string): Promise<readonly IAdeRemoteScmStatusEntry[]> => {
-				remoteGitCalls.push(`${authority}:${projectPath}`);
-				return [{ relativePath: 'src/train.py', status: 'M', staged: false }];
-			},
-		}));
-		instantiation.stub(ISCMService, upcastPartial<ISCMService>({
-			repositories: [],
-			onDidAddRepository: Event.None,
-			onDidRemoveRepository: Event.None,
-		}));
-
-		const resolvedDirs: string[] = [];
-		instantiation.stub(IFileService, upcastPartial<IFileService>({
-			onDidFilesChange: Event.None,
-			createWatcher: () => Disposable.None as unknown as ReturnType<IFileService['createWatcher']>,
-			resolve: (async (resource: URI) => {
-				resolvedDirs.push(resource.toString());
-				return {
-					resource,
-					name: 'root',
-					isDirectory: true,
-					isFile: false,
-					isSymbolicLink: false,
-					mtime: 1,
-					ctime: 1,
-					etag: '1',
-					size: 0,
-					readonly: false,
-					locked: false,
-					children: [
-						{
-							resource: URI.joinPath(resource, 'subdir'),
-							name: 'subdir',
-							isDirectory: true,
-							isFile: false,
-							isSymbolicLink: false,
-						},
-					],
-				} as unknown as IFileStatWithMetadata;
-			}) as unknown as IFileService['resolve'],
 		}));
 
 		const modes = instantiation.get(IWorkbenchModeService);
@@ -437,45 +389,17 @@ suite('ADE Track 2 — Left 1:N Project Tree, Right Cloud Inspector Sync & 60fps
 		instantiation.stub(IAdeEditorService, adeEditors);
 		const terminals = store.add(instantiation.createInstance(ProjectTerminalService));
 
-		class TestChangesView extends AdeChangesView {
-			renderInto(parent: HTMLElement): void { this.renderBody(parent); }
-		}
-		class TestFilesView extends AdeFilesView {
-			renderInto(parent: HTMLElement): void { this.renderBody(parent); }
-		}
-
-		const changesView = store.add(instantiation.createInstance(TestChangesView, { id: ADE_CHANGES_VIEW_ID, title: 'Changes' }));
-		const filesView = store.add(instantiation.createInstance(TestFilesView, { id: ADE_FILES_VIEW_ID, title: 'Files' }));
-		const changesHost = append(mainWindow.document.body, $('.ade-changes-test-host', { style: 'width:300px;height:400px;' }));
-		const filesHost = append(mainWindow.document.body, $('.ade-files-test-host', { style: 'width:300px;height:400px;' }));
-		store.add({ dispose: () => { changesHost.remove(); filesHost.remove(); } });
-		changesView.renderInto(changesHost);
-		filesView.renderInto(filesHost);
-
-		// 1. Open Cloud Project Page while IDE projectNavigation.selectedProject is still localFolder!
+		// 1. Open Cloud Project Page while IDE projectNavigation.selectedProject is still localFolder
 		await adeEditors.openProjectPage(cloudPage.meta.project_id);
-		await changesView.refresh();
-		await filesView.refresh();
-
 		assert.strictEqual(adeEditors.getActiveFolderUri()?.toString(), cloudFolder.toString());
-		assert.strictEqual(changesView.activeProjectUri?.toString(), cloudFolder.toString());
-		assert.strictEqual(filesView.activeProjectUri?.toString(), cloudFolder.toString());
 		assert.strictEqual(terminals.currentProject?.uri.toString(), cloudFolder.toString());
-		assert.ok(remoteGitCalls.includes('ubuntu-gpu:/data/cloud-repo'));
 
-		// 2. Switch to Local Page A, then switch to Local Page B (same folderUri!) -> FilesView must NOT clear watchers or re-resolve root!
+		// 2. Switch across same-folder Project Pages
 		await adeEditors.openProjectPage(localPageA.meta.project_id);
-		await filesView.refresh();
-		assert.strictEqual(filesView.activeProjectUri?.toString(), localFolder.toString());
-		const watchersOnPageA = filesView.watchedFolderCount;
-		assert.ok(watchersOnPageA >= 1);
-
-		resolvedDirs.length = 0;
+		assert.strictEqual(adeEditors.getActiveFolderUri()?.toString(), localFolder.toString());
 		await adeEditors.openProjectPage(localPageB.meta.project_id);
 		assert.strictEqual(adeEditors.getActiveProjectPageId(), localPageB.meta.project_id);
-		assert.strictEqual(filesView.activeProjectUri?.toString(), localFolder.toString());
-		assert.strictEqual(filesView.watchedFolderCount, watchersOnPageA, 'Same-folder Project Page switch preserves file watchers & expansion');
-		assert.strictEqual(resolvedDirs.length, 0, 'Same-folder Project Page switch does not reset or re-fetch file tree');
+		assert.strictEqual(adeEditors.getActiveFolderUri()?.toString(), localFolder.toString());
 	});
 
 	test('AdeEditorService supports side-by-side Project Page split view, resolves aexus-ssh:// workspace for remote employees, and purges stale legacy tabs on restore', async () => {

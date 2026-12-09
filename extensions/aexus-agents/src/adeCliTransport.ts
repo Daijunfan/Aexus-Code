@@ -69,6 +69,10 @@ export function parseEndpointString(raw: string): IResolvedControlEndpoint | und
 		const sp = trimmed.slice('unix:'.length).trim();
 		return sp ? { kind: 'unix', socketPath: sp } : undefined;
 	}
+	if (trimmed.startsWith('pipe:')) {
+		const sp = trimmed.slice('pipe:'.length).trim();
+		return sp ? { kind: 'unix', socketPath: sp } : undefined;
+	}
 	const tcpMatch = /^tcp:(?:\/\/)?([^/:]+):(\d+)$/i.exec(trimmed);
 	if (tcpMatch) {
 		const port = Number.parseInt(tcpMatch[2], 10);
@@ -204,10 +208,17 @@ export async function readStdinWithTimeoutAndTempBypass(options?: {
 	const baseTmpRoot = options?.tempDirOverride ?? path.join(os.tmpdir(), `ade-cli-${typeof process.getuid === 'function' ? process.getuid() : 'u'}`);
 	await fs.mkdir(baseTmpRoot, { recursive: true, mode: 0o700 });
 	if (process.platform !== 'win32') {
-		try { await fs.chmod(baseTmpRoot, 0o700); } catch { /* ignore */ }
+		const st = await fs.lstat(baseTmpRoot);
+		if (st.isSymbolicLink() || !st.isDirectory()) {
+			throw new Error(`Refusing unsafe CLI temp directory (not a real directory): ${baseTmpRoot}`);
+		}
+		if (typeof process.getuid === 'function' && st.uid !== process.getuid()) {
+			throw new Error(`Refusing CLI temp directory owned by another user: ${baseTmpRoot}`);
+		}
+		await fs.chmod(baseTmpRoot, 0o700);
 	}
 	const tempFilePath = path.join(baseTmpRoot, `stdin-${process.pid}-${crypto.randomBytes(8).toString('hex')}.tmp`);
-	await fs.writeFile(tempFilePath, fullBuf, { mode: 0o600 });
+	await fs.writeFile(tempFilePath, fullBuf, { mode: 0o600, flag: 'wx' });
 	return { tempFilePath, byteLength: fullBuf.byteLength };
 }
 

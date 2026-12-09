@@ -3,7 +3,9 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
+import * as crypto from 'node:crypto';
 import * as fs from 'node:fs/promises';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { AntigravityRuntime, ClineRuntime, DshRuntime } from './acp';
@@ -114,7 +116,100 @@ const IMAGE_MIME_BY_EXT: Record<string, string> = {
 	'.jpeg': 'image/jpeg',
 	'.webp': 'image/webp',
 	'.gif': 'image/gif',
+	'.bmp': 'image/bmp',
+	'.tif': 'image/tiff',
+	'.tiff': 'image/tiff',
 };
+
+const EXT_BY_IMAGE_MIME: Record<string, string> = {
+	'image/png': '.png',
+	'image/jpeg': '.jpg',
+	'image/jpg': '.jpg',
+	'image/webp': '.webp',
+	'image/gif': '.gif',
+	'image/bmp': '.bmp',
+	'image/tiff': '.tiff',
+};
+
+interface ChatReferenceBinaryDataLike {
+	readonly mimeType: string;
+	readonly reference?: vscode.Uri;
+	data(): Thenable<Uint8Array>;
+}
+
+function isChatReferenceBinaryData(value: unknown): value is ChatReferenceBinaryDataLike {
+	return typeof value === 'object'
+		&& value !== null
+		&& typeof (value as { mimeType?: unknown }).mimeType === 'string'
+		&& typeof (value as { data?: unknown }).data === 'function';
+}
+
+function detectImageMimeFromBytes(bytes: Uint8Array): string | undefined {
+	if (bytes.byteLength >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4E && bytes[3] === 0x47) {
+		return 'image/png';
+	}
+	if (bytes.byteLength >= 3 && bytes[0] === 0xFF && bytes[1] === 0xD8 && bytes[2] === 0xFF) {
+		return 'image/jpeg';
+	}
+	if (bytes.byteLength >= 6 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) {
+		return 'image/gif';
+	}
+	if (
+		bytes.byteLength >= 12
+		&& bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46
+		&& bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50
+	) {
+		return 'image/webp';
+	}
+	return undefined;
+}
+
+const API_SAFE_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif']);
+
+async function materializeBinaryImageAttachment(binary: ChatReferenceBinaryDataLike): Promise<{ filePath: string; mimeType: string } | undefined> {
+	const fallbackMime = binary.mimeType.trim().toLowerCase().split(';')[0] || 'image/png';
+	if (binary.reference instanceof vscode.Uri && binary.reference.scheme === 'file' && binary.reference.fsPath) {
+		const refExt = path.extname(binary.reference.fsPath).toLowerCase();
+		if (API_SAFE_IMAGE_EXTS.has(refExt)) {
+			try {
+				const headBuf = Buffer.alloc(16);
+				const fh = await fs.open(binary.reference.fsPath, 'r');
+				try {
+					const { bytesRead } = await fh.read(headBuf, 0, 16, 0);
+					const detected = detectImageMimeFromBytes(headBuf.subarray(0, bytesRead));
+					return {
+						filePath: binary.reference.fsPath,
+						mimeType: detected ?? IMAGE_MIME_BY_EXT[refExt] ?? fallbackMime,
+					};
+				} finally {
+					await fh.close();
+				}
+			} catch {
+				// Fall back to materializing the in-memory payload below.
+			}
+		}
+	}
+	try {
+		const bytes = await Promise.resolve(binary.data());
+		if (!bytes || bytes.byteLength === 0) {
+			return undefined;
+		}
+		const effectiveMime = detectImageMimeFromBytes(bytes) ?? fallbackMime;
+		const ext = EXT_BY_IMAGE_MIME[effectiveMime] ?? '.png';
+		const hash = crypto.createHash('sha256').update(bytes).digest('hex').slice(0, 16);
+		const dir = path.join(os.tmpdir(), 'aexus-chat-images');
+		await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+		const targetPath = path.join(dir, `img-${hash}${ext}`);
+		try {
+			await fs.access(targetPath);
+		} catch {
+			await fs.writeFile(targetPath, bytes, { mode: 0o600 });
+		}
+		return { filePath: targetPath, mimeType: effectiveMime };
+	} catch {
+		return undefined;
+	}
+}
 
 export function resolveDefaultModeForEngine(engineType: EngineId, autonomous: boolean): string | undefined {
 	if (engineType === 'aexus-cline') {
@@ -393,15 +488,26 @@ export function resolveCompletedTurnUsage(engine: EngineRuntime, sessionId: stri
 	};
 }
 
-export function extractAttachmentsAndRefs(
+export async function extractAttachmentsAndRefs(
 	references: readonly vscode.ChatPromptReference[],
 	cloudTarget?: CloudHostTarget,
-): { attachments: EngineAttachment[]; fileLines: string[] } {
+): Promise<{ attachments: EngineAttachment[]; fileLines: string[] }> {
 	const attachments: EngineAttachment[] = [];
 	const fileLines: string[] = [];
 	const seenPaths = new Set<string>();
 	for (const ref of references) {
-		if (ref.value instanceof vscode.Uri) {
+		if (isChatReferenceBinaryData(ref.value)) {
+			const normalizedMime = ref.value.mimeType.trim().toLowerCase().split(';')[0] || 'image/png';
+			if (!normalizedMime.startsWith('image/')) {
+				continue;
+			}
+			const materialized = await materializeBinaryImageAttachment(ref.value);
+			if (!materialized || seenPaths.has(materialized.filePath)) {
+				continue;
+			}
+			seenPaths.add(materialized.filePath);
+			attachments.push({ kind: 'image', filePath: materialized.filePath, mimeType: materialized.mimeType, remote: false });
+		} else if (ref.value instanceof vscode.Uri) {
 			if (ref.value.scheme === CLOUD_PROJECT_SCHEME && cloudTarget && normalizeCloudAuthority(ref.value.authority) === cloudTarget.authority) {
 				const remotePath = toRemoteNativePath(ref.value.path || '/', cloudTarget.os, cloudTarget.remoteHome);
 				if (seenPaths.has(remotePath)) {
@@ -421,7 +527,7 @@ export function extractAttachmentsAndRefs(
 				const ext = path.extname(fsPath).toLowerCase();
 				const imageMime = IMAGE_MIME_BY_EXT[ext];
 				if (imageMime) {
-					attachments.push({ kind: imageMime ? 'image' : 'file', filePath: fsPath, mimeType: imageMime, remote: false });
+					attachments.push({ kind: 'image', filePath: fsPath, mimeType: imageMime, remote: false });
 					if (!cloudTarget) {
 						fileLines.push(fsPath);
 					}

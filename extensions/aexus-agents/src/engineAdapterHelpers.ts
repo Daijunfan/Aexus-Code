@@ -589,7 +589,7 @@ export const ADE_SAFE_CLI_COMMANDS = new Set<string>([
 
 const SAFE_ENV_ASSIGN_PREFIX_RE = /^(?:(?:NO_COLOR|FORCE_COLOR|TERM|LANG|LC_ALL)=(?:"[^"`$\\]*"|'[^']*'|[A-Za-z0-9._:-]+)\s+)*/;
 
-function stripSafeHeredocBody(command: string): string | undefined {
+function stripSafeHeredocBody(command: string, targetOs?: 'linux' | 'macos' | 'windows'): string | undefined {
 	const firstNl = command.indexOf('\n');
 	const headerLine = firstNl >= 0 ? command.slice(0, firstNl).replace(/\r$/, '') : command;
 
@@ -610,6 +610,9 @@ function stripSafeHeredocBody(command: string): string | undefined {
 			inDouble = !inDouble;
 			continue;
 		}
+		if (!inSingle && !inDouble && ch === '#' && (i === 0 || /\s/.test(headerLine[i - 1]))) {
+			break;
+		}
 		if (!inSingle && !inDouble && ch === '<' && headerLine[i + 1] === '<') {
 			if (headerLine[i + 2] === '<') {
 				return undefined;
@@ -622,9 +625,14 @@ function stripSafeHeredocBody(command: string): string | undefined {
 	if (heredocStart < 0) {
 		return command;
 	}
+	// Windows shells (PowerShell / cmd.exe) do not support POSIX `<<'EOF'` heredocs and would execute body lines!
+	const effectiveOs = targetOs ?? (process.platform === 'win32' ? 'windows' : 'linux');
+	if (effectiveOs === 'windows') {
+		return undefined;
+	}
 
 	const afterOperator = headerLine.slice(heredocStart);
-	const quotedMatch = /^<<-?\s*(?:'([A-Za-z0-9_]+)'|"([A-Za-z0-9_]+)"|\\([A-Za-z0-9_]+))(.*)$/.exec(afterOperator);
+	const quotedMatch = /^<<-?\s*(?:'([A-Za-z0-9_]+)'|"([A-Za-z0-9_]+)"|\\([A-Za-z0-9_]+))((?:$|[\s|]).*)$/.exec(afterOperator);
 	if (!quotedMatch) {
 		return undefined;
 	}
@@ -643,10 +651,11 @@ function stripSafeHeredocBody(command: string): string | undefined {
 	if (trailingLines.length > 0) {
 		return undefined;
 	}
-	return `${headerLine.slice(0, heredocStart)}${restOfHeader}`;
+	return `${headerLine.slice(0, heredocStart)} ${restOfHeader}`;
 }
 
-function hasUnsafeShellSyntaxOutsideQuotes(header: string): boolean {
+function hasUnsafeShellSyntaxOutsideQuotes(header: string, targetOs?: 'linux' | 'macos' | 'windows'): boolean {
+	const isWinTarget = targetOs === 'windows';
 	let inSingle = false;
 	let inDouble = false;
 	for (let i = 0; i < header.length; i++) {
@@ -654,8 +663,18 @@ function hasUnsafeShellSyntaxOutsideQuotes(header: string): boolean {
 		if (ch === '\n' || ch === '\r' || ch === '\0') {
 			return true;
 		}
-		if (ch === '\\' && !inSingle) {
-			if (i + 1 >= header.length || header[i + 1] === '\n' || header[i + 1] === '\r') {
+		// PowerShell treats Unicode curly/smart quotes as string delimiters (desyncing quote parity across shells)
+		if (ch >= '\u2018' && ch <= '\u201e' && (ch <= '\u201b' || ch >= '\u201c')) {
+			return true;
+		}
+		if (ch === '\\' && !inSingle && !isWinTarget) {
+			const next = header[i + 1];
+			if (next === undefined || next === '\n' || next === '\r' || next === '\0') {
+				return true;
+			}
+			// Cross-shell hardening: reject `\` followed by any shell metacharacter, quote, smart quote, `!`, or whitespace
+			// so `\;`, `\&`, `\|`, `\"`, `\$`, `\!`, `\“` etc. can never skip validation.
+			if (';&|<>`$%^()"\'\t !'.includes(next) || (next >= '\u2018' && next <= '\u201e')) {
 				return true;
 			}
 			i++;
@@ -669,15 +688,28 @@ function hasUnsafeShellSyntaxOutsideQuotes(header: string): boolean {
 			inDouble = !inDouble;
 			continue;
 		}
-		if (!inSingle) {
-			// Block backticks and ALL unquoted/double-quoted `$` expansions (`$()`, `${}`, `$VAR`, `$'...'`, `$"..."`)
-			if (ch === '`' || ch === '$') {
+		// Cross-shell hardening: in Windows `cmd.exe`, single quotes `'` are NOT quote delimiters,
+		// and in PowerShell mid-token single quotes allow `$env:*` expansion.
+		if (inSingle) {
+			if (ch === '"' || ch === '&' || ch === '|' || ch === ';' || ch === '<' || ch === '>' || ch === '`' || ch === '%' || ch === '^' || ch === '(' || ch === ')' || ch === '!' || (isWinTarget && ch === '$')) {
+				return true;
+			}
+			continue;
+		}
+		// Block backticks, `%` (cmd.exe env expansion), and ALL unquoted/double-quoted `$` expansions (`$()`, `${}`, `$VAR`, `$'...'`, `$"..."`)
+		if (ch === '`' || ch === '$' || ch === '%') {
+			return true;
+		}
+		if (isWinTarget && inDouble) {
+			// On Windows, PowerShell 5.1 / 7.x (`$PSNativeCommandArgumentPassing = 'Windows'`) strips quotes from
+			// space-free double-quoted args when invoking `.cmd`/`.bat` shims (`ade_*.cmd`), exposing `&|;<>^()!` to `cmd.exe`.
+			if (ch === '&' || ch === '|' || ch === ';' || ch === '<' || ch === '>' || ch === '^' || ch === '(' || ch === ')' || ch === '!') {
 				return true;
 			}
 		}
-		if (!inSingle && !inDouble) {
-			// Strictly block `;`, `&&`, `||`, `&`, subshells `(...)`, and file redirects `>` / `<`
-			if (ch === ';' || ch === '&' || ch === '(' || ch === ')' || ch === '>' || ch === '<' || ch === '\n') {
+		if (!inDouble) {
+			// Strictly block `;`, `&&`, `||`, `&`, subshells `(...)`, caret `^`, and file redirects `>` / `<`
+			if (ch === ';' || ch === '&' || ch === '(' || ch === ')' || ch === '>' || ch === '<' || ch === '^' || ch === '\n' || (isWinTarget && ch === '!')) {
 				return true;
 			}
 			if (ch === '|' && header[i + 1] === '|') {
@@ -696,8 +728,11 @@ function splitTopLevelPipe(header: string): string[] {
 	for (let i = 0; i < header.length; i++) {
 		const ch = header[i];
 		if (ch === '\\' && !inSingle) {
-			i++;
-			continue;
+			const next = header[i + 1];
+			if (next !== undefined && !';&|<>`$%^()"\''.includes(next)) {
+				i++;
+				continue;
+			}
 		}
 		if (ch === '\'' && !inDouble) {
 			inSingle = !inSingle;
@@ -712,14 +747,17 @@ function splitTopLevelPipe(header: string): string[] {
 	return parts;
 }
 
-function readFirstShellWord(input: string): string | undefined {
+function readFirstShellWord(input: string, targetOs?: 'linux' | 'macos' | 'windows'): string | undefined {
 	const trimmed = input.trimStart();
 	if (!trimmed) {
 		return undefined;
 	}
-	const winDriveUnquoted = /^([A-Za-z]:\\[^\s"']+)(?:\s|$)/.exec(trimmed);
-	if (winDriveUnquoted) {
-		return winDriveUnquoted[1];
+	const isWin = targetOs === 'windows';
+	if (isWin) {
+		const winDriveUnquoted = /^([A-Za-z]:\\[^\s"']+)(?:\s|$)/.exec(trimmed);
+		if (winDriveUnquoted) {
+			return winDriveUnquoted[1];
+		}
 	}
 	let out = '';
 	let inSingle = false;
@@ -737,7 +775,7 @@ function readFirstShellWord(input: string): string | undefined {
 		if (inDouble) {
 			if (ch === '"') {
 				inDouble = false;
-			} else if (ch === '\\' && i + 1 < trimmed.length && (trimmed[i + 1] === '"' || trimmed[i + 1] === '\\')) {
+			} else if (!isWin && ch === '\\' && i + 1 < trimmed.length && (trimmed[i + 1] === '"' || trimmed[i + 1] === '\\')) {
 				out += trimmed[i + 1];
 				i++;
 			} else {
@@ -756,7 +794,7 @@ function readFirstShellWord(input: string): string | undefined {
 			inDouble = true;
 			continue;
 		}
-		if (ch === '\\') {
+		if (!isWin && ch === '\\') {
 			if (i + 1 >= trimmed.length) {
 				return undefined;
 			}
@@ -772,50 +810,89 @@ function readFirstShellWord(input: string): string | undefined {
 	return out;
 }
 
-function validateInvokedAdeExecutablePath(rawExe: string): string | undefined {
+function validateInvokedAdeExecutablePath(
+	rawExe: string,
+	targetOs?: 'linux' | 'macos' | 'windows',
+	allowTildePrefix = false,
+): string | undefined {
 	if (!rawExe) {
 		return undefined;
 	}
-	const normExe = rawExe.replace(/\\/g, '/');
+	const effectiveOs = targetOs ?? (process.platform === 'win32' ? 'windows' : 'linux');
+	const isWin = effectiveOs === 'windows';
+	// On POSIX, `\` is a literal filename character (never a path separator); reject backslashes in POSIX executable tokens outright.
+	if (!isWin && rawExe.includes('\\')) {
+		return undefined;
+	}
+	const normExe = isWin ? rawExe.replace(/\\/g, '/') : rawExe;
+	// Reject shell glob/brace/control/batch metacharacters so neither zsh globbing nor cmd.exe `argv[0]`
+	// injection (`C:\Users\x"&calc.exe&"\...`) can bypass anchored executable validation.
+	if (/[*?[\]{}\r\n\0%&|<>^!;`'"$\u2018-\u201e]/.test(normExe)) {
+		return undefined;
+	}
 	if (normExe.includes('/')) {
-		// Only allow bare command names (via trusted PATH) or trusted ADE bundled/_bin paths; reject ./, ../, or arbitrary dirs
+		// Only allow bare command names (via trusted PATH) or OS-matched anchored trusted ADE bundled/_bin paths;
+		// reject relative paths, cross-OS drive/tilde spoofing, /tmp, temp dirs, and untrusted repository paths.
 		if (normExe.startsWith('./') || normExe.startsWith('../') || normExe.includes('/../') || normExe.includes('/./')) {
 			return undefined;
 		}
-		if (!/(?:^|\/)(\.ade_store\/_bin|extensions\/aexus-agents\/bin|Resources\/app\/bin|resources\/app\/bin|(?:Aexus[\s_-]?Code[^/]*|aexus-code)\/bin)\/[A-Za-z0-9_.-]+$/i.test(normExe)) {
+		const lowerExe = normExe.toLowerCase();
+		if (
+			lowerExe.startsWith('/tmp/')
+			|| lowerExe.startsWith('/private/tmp/')
+			|| lowerExe.startsWith('/var/tmp/')
+			|| lowerExe.includes('/appdata/local/temp/')
+		) {
+			return undefined;
+		}
+		const posixHomePrefix = allowTildePrefix ? '(?:~|\\/(?:Users|home)\\/[^/]+|\\/root)' : '(?:\\/(?:Users|home)\\/[^/]+|\\/root)';
+		const isAnchoredHomeStoreBin = isWin
+			? /^[A-Za-z]:\/Users\/[^/]+\/(?:\.ade_store\/_bin|\.aexus-code\/bin)\/[A-Za-z0-9_.-]+$/i.test(normExe)
+			: new RegExp(`^${posixHomePrefix}\\/(?:\\.ade_store\\/_bin|\\.aexus-code\\/bin)\\/[A-Za-z0-9_.-]+$`, 'i').test(normExe);
+		const isAnchoredAppBin = isWin
+			? /^[A-Za-z]:\/(?:Program Files(?: \(x86\))?|Users\/[^/]+\/AppData\/Local\/Programs)\/[^/]+\/resources\/app\/bin\/[A-Za-z0-9_.-]+$/i.test(normExe)
+			: /^(?:\/Applications\/[^/]+\.app\/Contents\/Resources\/app\/bin|\/usr\/(?:local\/)?(?:share|lib)\/[^/]+\/resources\/app\/bin|\/opt\/[^/]+\/resources\/app\/bin)\/[A-Za-z0-9_.-]+$/i.test(normExe);
+		if (!isAnchoredHomeStoreBin && !isAnchoredAppBin) {
 			return undefined;
 		}
 	} else if (/\s/.test(normExe)) {
 		return undefined;
 	}
-	const base = path.posix.basename(normExe).replace(/\.(?:cmd|exe|bat|ps1)$/i, '');
+	const rawBase = path.posix.basename(normExe);
+	const base = isWin ? rawBase.replace(/\.(?:cmd|exe|bat|ps1)$/i, '') : rawBase;
 	return ADE_SAFE_CLI_COMMANDS.has(base) ? base : undefined;
 }
 
-function extractInvokedAdeCliCommand(stage: string): string | undefined {
-	const withoutEnv = stage.replace(SAFE_ENV_ASSIGN_PREFIX_RE, '').trimStart();
-	const rawExe = readFirstShellWord(withoutEnv);
+function extractInvokedAdeCliCommand(stage: string, targetOs?: 'linux' | 'macos' | 'windows'): string | undefined {
+	const effectiveOs = targetOs ?? (process.platform === 'win32' ? 'windows' : 'linux');
+	// Never strip POSIX `VAR=val` prefixes on Windows (in cmd.exe, `NO_COLOR=1` executes `NO_COLOR.exe` from CWD!).
+	const withoutEnv = effectiveOs === 'windows'
+		? stage.trimStart()
+		: stage.replace(SAFE_ENV_ASSIGN_PREFIX_RE, '').trimStart();
+	const allowTildePrefix = effectiveOs !== 'windows' && withoutEnv.startsWith('~/');
+	const rawExe = readFirstShellWord(withoutEnv, effectiveOs);
 	if (!rawExe) {
 		return undefined;
 	}
-	return validateInvokedAdeExecutablePath(rawExe);
+	return validateInvokedAdeExecutablePath(rawExe, effectiveOs, allowTildePrefix);
 }
 
 /**
  * Matches ONLY the exact 45 `ade_*` CLI commands (either standalone or fed via a pure stdin pipe
  * `cat <<'EOF' | ade_* ...` / `printf ... | ade_* ...`), rejecting `;`, `&&`, `||`, `` ` ``, `$()`, and file redirects.
  */
-export function isSafeAdeCliBashCommand(rawCommand: string): boolean {
+export function isSafeAdeCliBashCommand(rawCommand: string, targetOs?: 'linux' | 'macos' | 'windows'): boolean {
 	const trimmed = rawCommand.trim();
 	if (!trimmed) {
 		return false;
 	}
-	const strippedHeader = stripSafeHeredocBody(trimmed);
+	const strippedHeader = stripSafeHeredocBody(trimmed, targetOs);
 	if (strippedHeader === undefined) {
 		return false;
 	}
 	const normalizedHeader = strippedHeader.replace(/\s+2>&1\s*$/, '').trim();
-	if (!normalizedHeader || hasUnsafeShellSyntaxOutsideQuotes(normalizedHeader)) {
+	const effectiveOs = targetOs ?? (process.platform === 'win32' ? 'windows' : 'linux');
+	if (!normalizedHeader || hasUnsafeShellSyntaxOutsideQuotes(normalizedHeader, effectiveOs)) {
 		return false;
 	}
 	const pipeStages = splitTopLevelPipe(normalizedHeader);
@@ -825,12 +902,12 @@ export function isSafeAdeCliBashCommand(rawCommand: string): boolean {
 	let adeStage = pipeStages[0];
 	if (pipeStages.length === 2) {
 		const feeder = pipeStages[0];
-		if (!/^(?:cat|printf\b.*|echo\b.*)$/.test(feeder)) {
+		if (!/^(?:cat|(?:printf|echo)(?:\s+.*)?)$/.test(feeder)) {
 			return false;
 		}
 		adeStage = pipeStages[1];
 	}
-	return Boolean(extractInvokedAdeCliCommand(adeStage));
+	return Boolean(extractInvokedAdeCliCommand(adeStage, effectiveOs));
 }
 
 export const isSafeAdeBashCommand = isSafeAdeCliBashCommand;
@@ -858,9 +935,13 @@ export function hasAdeEmployeeIdentity(optionsOrIdentity?: {
 	return Boolean(projId && projId.trim() && agId && agId.trim());
 }
 
-function unwrapShellLauncherCommand(raw: string): string {
+const TRUSTED_POSIX_SHELL_PREFIX = '(?:\\/(?:usr\\/(?:local\\/)?)?bin\\/|\\/opt\\/homebrew\\/bin\\/)?(?:ba|z|da)?sh';
+const TRUSTED_POSIX_SHELL_EXACT_RE = new RegExp(`^${TRUSTED_POSIX_SHELL_PREFIX}$`);
+const TRUSTED_POSIX_SHELL_LAUNCHER_RE = new RegExp(`^${TRUSTED_POSIX_SHELL_PREFIX}\\s+-l?c\\s+([\\s\\S]+)$`);
+
+function unwrapShellLauncherCommand(raw: string, targetOs?: 'linux' | 'macos' | 'windows'): string {
 	const trimmed = raw.trim();
-	const prefixMatch = /^(?:\/[A-Za-z0-9._/-]+\/)?(?:ba|z|da)?sh\s+-l?c\s+([\s\S]+)$/.exec(trimmed);
+	const prefixMatch = TRUSTED_POSIX_SHELL_LAUNCHER_RE.exec(trimmed);
 	if (!prefixMatch) {
 		return raw;
 	}
@@ -869,7 +950,7 @@ function unwrapShellLauncherCommand(raw: string): string {
 		return raw;
 	}
 	// Reject any outer shell expansion (`$()`, `${}`, `$VAR`, backticks) or chained operators outside quotes
-	if (hasUnsafeShellSyntaxOutsideQuotes(rest.replace(/[\r\n]/g, ' '))) {
+	if (hasUnsafeShellSyntaxOutsideQuotes(rest.replace(/[\r\n]/g, ' '), targetOs)) {
 		return raw;
 	}
 	let out = '';
@@ -924,21 +1005,25 @@ function unwrapShellLauncherCommand(raw: string): string {
 	return out;
 }
 
-export function isSafeAdeCliCommandInput(cmdInput: unknown): boolean {
+export function isSafeAdeCliCommandInput(cmdInput: unknown, targetOs?: 'linux' | 'macos' | 'windows'): boolean {
+	const effectiveOs = targetOs ?? (process.platform === 'win32' ? 'windows' : 'linux');
 	if (typeof cmdInput === 'string') {
-		if (isSafeAdeCliBashCommand(cmdInput)) {
+		if (isSafeAdeCliBashCommand(cmdInput, effectiveOs)) {
 			return true;
 		}
-		const unwrapped = unwrapShellLauncherCommand(cmdInput);
-		return unwrapped !== cmdInput && isSafeAdeCliBashCommand(unwrapped);
+		if (effectiveOs === 'windows') {
+			return false;
+		}
+		const unwrapped = unwrapShellLauncherCommand(cmdInput, effectiveOs);
+		return unwrapped !== cmdInput && isSafeAdeCliBashCommand(unwrapped, effectiveOs);
 	}
 	if (Array.isArray(cmdInput) && cmdInput.length > 0 && cmdInput.every((item): item is string => typeof item === 'string')) {
 		if (
 			cmdInput.length === 3
-			&& /^(?:\/[A-Za-z0-9._/-]+\/)?(?:ba|z|da)?sh$/.test(cmdInput[0].trim())
+			&& TRUSTED_POSIX_SHELL_EXACT_RE.test(cmdInput[0].trim())
 			&& (cmdInput[1] === '-c' || cmdInput[1] === '-lc')
 		) {
-			return isSafeAdeCliBashCommand(cmdInput[2]);
+			return effectiveOs !== 'windows' && isSafeAdeCliBashCommand(cmdInput[2], effectiveOs);
 		}
 		const firstExe = cmdInput[0].trim();
 		if (
@@ -951,13 +1036,17 @@ export function isSafeAdeCliCommandInput(cmdInput: unknown): boolean {
 		if (cmdInput.some(arg => arg.includes('\0'))) {
 			return false;
 		}
+		// Windows `ade_*` shims are `.cmd` batch wrappers — reject newlines, `%VAR%`, quotes, Unicode quotes, and cmd/PS metacharacters in argv tail!
+		if (effectiveOs === 'windows' && cmdInput.slice(1).some(arg => /[\r\n%&|<>^!;`"\u2018-\u201b\u201c-\u201e]/.test(arg))) {
+			return false;
+		}
 		const unquotedFirst = (
 			(firstExe.startsWith('"') && firstExe.endsWith('"') && firstExe.length >= 2)
 			|| (firstExe.startsWith('\'') && firstExe.endsWith('\'') && firstExe.length >= 2)
 		)
 			? firstExe.slice(1, -1)
 			: firstExe;
-		return Boolean(validateInvokedAdeExecutablePath(unquotedFirst));
+		return Boolean(validateInvokedAdeExecutablePath(unquotedFirst, effectiveOs));
 	}
 	return false;
 }
@@ -970,6 +1059,7 @@ export function isSafeCodexAdeApprovalRequest(
 	hasAdeIdentity: boolean,
 	method: string | undefined,
 	params: Record<string, unknown> | undefined,
+	targetOs?: 'linux' | 'macos' | 'windows',
 ): boolean {
 	if (!hasAdeIdentity || !method || !method.endsWith('/requestApproval') || !params) {
 		return false;
@@ -979,16 +1069,17 @@ export function isSafeCodexAdeApprovalRequest(
 		return false;
 	}
 	if (method === 'item/permissions/requestApproval') {
-		return params.command !== undefined && isSafeAdeCliCommandInput(params.command);
+		return params.command !== undefined && isSafeAdeCliCommandInput(params.command, targetOs);
 	}
 	const itemObj = asPlainObject(params.item);
 	const candidate = params.command ?? itemObj?.command ?? params.parsedCmd;
-	return candidate !== undefined && isSafeAdeCliCommandInput(candidate);
+	return candidate !== undefined && isSafeAdeCliCommandInput(candidate, targetOs);
 }
 
 export function isSafeKiloAdePermissionRequest(
 	hasAdeIdentity: boolean,
 	data: Record<string, unknown> | undefined,
+	targetOs?: 'linux' | 'macos' | 'windows',
 ): boolean {
 	if (!hasAdeIdentity || !data) {
 		return false;
@@ -1013,12 +1104,13 @@ export function isSafeKiloAdePermissionRequest(
 	if (meta?.cmd !== undefined) {
 		candidates.push(meta.cmd);
 	}
-	return candidates.length > 0 && candidates.every(c => isSafeAdeCliCommandInput(c));
+	return candidates.length > 0 && candidates.every(c => isSafeAdeCliCommandInput(c, targetOs));
 }
 
 export function isSafeAcpAdePermissionRequest(
 	hasAdeIdentity: boolean,
 	params: Record<string, unknown> | undefined,
+	targetOs?: 'linux' | 'macos' | 'windows',
 ): boolean {
 	if (!hasAdeIdentity || !params) {
 		return false;
@@ -1055,7 +1147,7 @@ export function isSafeAcpAdePermissionRequest(
 		}
 	}
 	if (hasStructuredInput) {
-		return structuredCandidates.length > 0 && structuredCandidates.every(c => isSafeAdeCliCommandInput(c));
+		return structuredCandidates.length > 0 && structuredCandidates.every(c => isSafeAdeCliCommandInput(c, targetOs));
 	}
 
 	return false;

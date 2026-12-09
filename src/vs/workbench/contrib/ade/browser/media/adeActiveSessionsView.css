@@ -1,0 +1,685 @@
+/*---------------------------------------------------------------------------------------------
+ *  Copyright (c) Microsoft Corporation. All rights reserved.
+ *  Licensed under the MIT License. See License.txt in the project root for license information.
+ *--------------------------------------------------------------------------------------------*/
+
+/* ADE Right Sidebar: Global Agent Sessions (all hosts, all projects, live running + history) */
+.monaco-workbench .ade-active-sessions-pane {
+	display: flex;
+	flex-direction: column;
+	height: 100%;
+	width: 100%;
+	overflow: hidden;
+	background: var(--vscode-sideBar-background);
+	color: var(--vscode-sideBar-foreground);
+	user-select: none;
+}
+
+/* ── Monitored Hosts Selector Strip + Inline Toolbar Actions ── */
+.monaco-workbench .ade-as-hosts-bar {
+	position: relative;
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 4px;
+	height: 28px;
+	padding: 0 6px 0 8px;
+	flex-shrink: 0;
+	border-bottom: 1px solid color-mix(in srgb, var(--vscode-foreground) 7%, transparent);
+}
+
+.monaco-workbench .ade-as-hosts-trigger {
+	flex: 0 1 auto;
+	min-width: 0;
+	display: inline-flex;
+	align-items: center;
+	justify-content: flex-start;
+	gap: 5px;
+	height: 22px;
+	padding: 0 6px;
+	border: none;
+	border-radius: 4px;
+	background: transparent;
+	color: var(--vscode-foreground);
+	font-family: inherit;
+	font-size: 12px;
+	cursor: pointer;
+	transition: background-color 100ms ease;
+}
+
+.monaco-workbench .ade-as-hosts-trigger:hover {
+	background: var(--vscode-toolbar-hoverBackground);
+}
+
+.monaco-workbench .ade-as-hosts-actions {
+	display: inline-flex;
+	align-items: center;
+	gap: 2px;
+	flex-shrink: 0;
+}
+
+.monaco-workbench .ade-as-bar-btn {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 22px;
+	height: 22px;
+	padding: 0;
+	border: none;
+	border-radius: 4px;
+	background: transparent;
+	color: var(--vscode-icon-foreground, var(--vscode-foreground));
+	cursor: pointer;
+	font-size: 14px;
+	transition: background-color 100ms ease, color 100ms ease;
+}
+
+.monaco-workbench .ade-as-bar-btn:hover {
+	background: var(--vscode-toolbar-hoverBackground);
+}
+
+.monaco-workbench .ade-as-bar-btn.is-active {
+	background: var(--vscode-toolbar-activeBackground, color-mix(in srgb, var(--vscode-focusBorder, #0078d4) 22%, transparent));
+	color: var(--vscode-foreground);
+}
+
+.monaco-workbench .ade-as-hosts-left {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	min-width: 0;
+	overflow: hidden;
+}
+
+.monaco-workbench .ade-as-hosts-label {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	font-weight: 500;
+}
+
+.monaco-workbench .ade-as-hosts-chev {
+	font-size: 11px;
+	opacity: 0.7;
+	flex-shrink: 0;
+}
+
+/* ── Search Input Strip ── */
+.monaco-workbench .ade-as-search-row {
+	display: flex;
+	align-items: center;
+	padding: 6px 8px 4px;
+	flex-shrink: 0;
+}
+
+.monaco-workbench .ade-as-search-box {
+	flex: 1 1 auto;
+	min-width: 0;
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	height: 26px;
+	padding: 0 8px;
+	border-radius: 4px;
+	background: var(--vscode-input-background);
+	border: 1px solid var(--vscode-input-border, color-mix(in srgb, var(--vscode-foreground) 14%, transparent));
+}
+
+.monaco-workbench .ade-as-search-box:focus-within {
+	border-color: var(--vscode-focusBorder);
+}
+
+.monaco-workbench .ade-as-search-ico {
+	font-size: 13px;
+	color: var(--vscode-descriptionForeground);
+	flex-shrink: 0;
+}
+
+.monaco-workbench .ade-as-search-input {
+	flex: 1 1 auto;
+	min-width: 0;
+	border: none;
+	outline: none;
+	background: transparent;
+	color: var(--vscode-input-foreground);
+	font-family: inherit;
+	font-size: 12px;
+	line-height: 1.3;
+}
+
+.monaco-workbench .ade-as-search-input::placeholder {
+	color: var(--vscode-input-placeholderForeground, var(--vscode-descriptionForeground));
+	opacity: 0.8;
+}
+
+.monaco-workbench .ade-as-search-clear {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 18px;
+	height: 18px;
+	padding: 0;
+	border: none;
+	border-radius: 3px;
+	background: transparent;
+	color: var(--vscode-descriptionForeground);
+	cursor: pointer;
+	flex-shrink: 0;
+}
+
+.monaco-workbench .ade-as-search-clear:hover {
+	background: var(--vscode-toolbar-hoverBackground);
+	color: var(--vscode-foreground);
+}
+
+.monaco-workbench .ade-as-search-clear[hidden] {
+	display: none;
+}
+
+/* ── Panel-Style Underline Filter Tabs (24px, ZERO floating pills) ── */
+.monaco-workbench .ade-as-filter-tabs {
+	display: flex;
+	align-items: stretch;
+	gap: 8px;
+	height: 26px;
+	padding: 0 10px;
+	flex-shrink: 0;
+	border-bottom: 1px solid var(--vscode-panel-border, color-mix(in srgb, var(--vscode-foreground) 11%, transparent));
+	overflow-x: auto;
+	scrollbar-width: none;
+}
+
+.monaco-workbench .ade-as-filter-tabs::-webkit-scrollbar {
+	display: none;
+}
+
+.monaco-workbench .ade-as-filter-tab {
+	position: relative;
+	display: inline-flex;
+	align-items: center;
+	gap: 3px;
+	padding: 0 2px;
+	border: none;
+	background: transparent;
+	color: var(--vscode-descriptionForeground);
+	font-family: inherit;
+	font-size: 11.5px;
+	font-weight: 500;
+	white-space: nowrap;
+	cursor: pointer;
+	flex-shrink: 0;
+	transition: color 100ms ease;
+}
+
+.monaco-workbench .ade-as-filter-tab:hover {
+	color: var(--vscode-foreground);
+}
+
+.monaco-workbench .ade-as-filter-tab.is-active {
+	color: var(--vscode-foreground);
+	font-weight: 600;
+}
+
+.monaco-workbench .ade-as-filter-tab.is-active::after {
+	content: '';
+	position: absolute;
+	left: 0;
+	right: 0;
+	bottom: 0;
+	height: 2px;
+	background: var(--vscode-panelTitle-activeBorder, var(--vscode-focusBorder, #0078d4));
+}
+
+/* ── List Container & Empty State ── */
+.monaco-workbench .ade-as-list-body {
+	position: relative;
+	flex: 1 1 auto;
+	min-height: 0;
+	overflow: hidden;
+}
+
+.monaco-workbench .ade-as-list-host {
+	width: 100%;
+	height: 100%;
+}
+
+.monaco-workbench .ade-as-list-host .monaco-list-row {
+	padding: 0;
+	line-height: normal !important;
+}
+
+.monaco-workbench .ade-as-empty {
+	position: absolute;
+	inset: 0;
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	justify-content: center;
+	gap: 10px;
+	padding: 24px 16px;
+	text-align: center;
+	color: var(--vscode-descriptionForeground);
+}
+
+.monaco-workbench .ade-as-empty[hidden] {
+	display: none;
+}
+
+.monaco-workbench .ade-as-empty-text {
+	font-size: 12px;
+	line-height: 1.5;
+	max-width: 240px;
+}
+
+.monaco-workbench .ade-as-empty-cta {
+	display: inline-flex;
+	align-items: center;
+	gap: 5px;
+	height: 28px;
+	padding: 0 12px;
+	border: none;
+	border-radius: 4px;
+	background: var(--vscode-button-background);
+	color: var(--vscode-button-foreground);
+	font-family: inherit;
+	font-size: 12px;
+	font-weight: 500;
+	cursor: pointer;
+}
+
+.monaco-workbench .ade-as-empty-cta:hover {
+	background: var(--vscode-button-hoverBackground);
+}
+
+/* ── Section Group Header Row (24px uppercase + VS Code pill badge) ── */
+.monaco-workbench .ade-as-group-row {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 6px;
+	height: 24px;
+	line-height: 1.2;
+	padding: 0 10px;
+	box-sizing: border-box;
+	background: color-mix(in srgb, var(--vscode-sideBar-background) 92%, var(--vscode-foreground) 3%);
+	border-bottom: 1px solid color-mix(in srgb, var(--vscode-foreground) 6%, transparent);
+	pointer-events: none;
+}
+
+.monaco-workbench .ade-as-group-title-wrap {
+	display: flex;
+	align-items: center;
+	gap: 5px;
+	min-width: 0;
+	flex: 1 1 auto;
+}
+
+.monaco-workbench .ade-as-group-title {
+	font-size: 10.5px;
+	font-weight: 700;
+	letter-spacing: 0.05em;
+	text-transform: uppercase;
+	color: var(--vscode-descriptionForeground);
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.monaco-workbench .ade-as-group-suffix {
+	font-size: 10.5px;
+	color: var(--vscode-descriptionForeground);
+	opacity: 0.78;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.monaco-workbench .ade-as-group-badge {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	min-width: 18px;
+	height: 16px;
+	padding: 0 5px;
+	border-radius: 999px;
+	font-size: 10.5px;
+	font-weight: 600;
+	background: var(--vscode-badge-background);
+	color: var(--vscode-badge-foreground);
+	flex-shrink: 0;
+}
+
+/* ── Full-Width 44px Compact 2-Line Session Row (1px hairline, ZERO rounded cards) ── */
+.monaco-workbench .ade-as-session-row {
+	position: relative;
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	height: 44px;
+	line-height: 1.25;
+	padding: 0 10px;
+	box-sizing: border-box;
+	border-bottom: 1px solid color-mix(in srgb, var(--vscode-foreground) 6%, transparent);
+	cursor: pointer;
+}
+
+.monaco-workbench .ade-as-engine-icon {
+	width: 18px;
+	height: 18px;
+	flex-shrink: 0;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	font-size: 15px;
+}
+
+.monaco-workbench .ade-as-engine-icon.is-svg {
+	background-size: 16px 16px;
+	background-repeat: no-repeat;
+	background-position: center;
+}
+
+.monaco-workbench .ade-as-row-main {
+	flex: 1 1 auto;
+	min-width: 0;
+	display: flex;
+	flex-direction: column;
+	justify-content: center;
+	gap: 2px;
+}
+
+.monaco-workbench .ade-as-row-top {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 6px;
+	min-width: 0;
+}
+
+.monaco-workbench .ade-as-row-title-wrap {
+	display: flex;
+	align-items: center;
+	gap: 4px;
+	min-width: 0;
+	flex: 1 1 auto;
+}
+
+.monaco-workbench .ade-as-pin-ico {
+	font-size: 11px;
+	color: var(--vscode-descriptionForeground);
+	flex-shrink: 0;
+}
+
+.monaco-workbench .ade-as-row-title {
+	font-size: 12.5px;
+	font-weight: 500;
+	line-height: 1.25;
+	color: var(--vscode-foreground);
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.monaco-workbench .ade-as-rename-input {
+	flex: 1 1 auto;
+	min-width: 0;
+	height: 20px;
+	padding: 0 5px;
+	border-radius: 3px;
+	border: 1px solid var(--vscode-focusBorder);
+	background: var(--vscode-input-background);
+	color: var(--vscode-input-foreground);
+	font-family: inherit;
+	font-size: 12px;
+	outline: none;
+}
+
+.monaco-workbench .ade-as-row-bottom {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 6px;
+	min-width: 0;
+}
+
+.monaco-workbench .ade-as-row-sub {
+	display: flex;
+	align-items: center;
+	gap: 4px;
+	min-width: 0;
+	flex: 1 1 auto;
+	font-size: 11px;
+	line-height: 1.25;
+	color: var(--vscode-descriptionForeground);
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.monaco-workbench .ade-as-sub-os {
+	width: 12px;
+	height: 12px;
+	flex-shrink: 0;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+}
+
+.monaco-workbench .ade-as-sub-os > svg {
+	width: 12px;
+	height: 12px;
+	display: block;
+}
+
+.monaco-workbench .ade-as-sub-text {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+/* ── Right Status / Time / CTX Column ── */
+.monaco-workbench {
+	--ade-as-running-fg: var(--vscode-editorInfo-foreground, #4daafc);
+	--ade-as-running-dot: var(--vscode-charts-blue, #3794ff);
+	--ade-as-waiting-fg: var(--vscode-editorWarning-foreground, #cca700);
+	--ade-as-idle-fg: var(--vscode-testing-iconPassed, #73c991);
+}
+
+.monaco-workbench.vs,
+.monaco-workbench.hc-light {
+	--ade-as-running-fg: #005fb8;
+	--ade-as-running-dot: #005fb8;
+	--ade-as-waiting-fg: #8a5300;
+	--ade-as-idle-fg: #16794b;
+}
+
+.monaco-workbench .ade-as-status-top {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	flex-shrink: 0;
+	font-size: 11px;
+	white-space: nowrap;
+}
+
+.monaco-workbench .ade-as-status-dot {
+	width: 6px;
+	height: 6px;
+	border-radius: 50%;
+	flex-shrink: 0;
+}
+
+.monaco-workbench .ade-as-status-dot.is-running {
+	background: var(--ade-as-running-dot);
+	box-shadow: 0 0 0 2px color-mix(in srgb, var(--ade-as-running-dot) 25%, transparent);
+	animation: adeAsPulse 1.4s ease-in-out infinite;
+}
+
+.monaco-workbench .ade-as-status-dot.is-waiting {
+	background: var(--ade-as-waiting-fg);
+}
+
+.monaco-workbench .ade-as-status-dot.is-idle {
+	background: var(--ade-as-idle-fg);
+}
+
+@keyframes adeAsPulse {
+	0%, 100% { opacity: 1; transform: scale(1); }
+	50% { opacity: 0.45; transform: scale(0.86); }
+}
+
+.monaco-workbench .ade-as-status-label.is-running {
+	color: var(--ade-as-running-fg);
+	font-weight: 500;
+}
+
+.monaco-workbench .ade-as-status-label.is-waiting {
+	color: var(--ade-as-waiting-fg);
+	font-weight: 500;
+}
+
+.monaco-workbench .ade-as-status-label.is-idle {
+	color: var(--ade-as-idle-fg);
+}
+
+.monaco-workbench .ade-as-time {
+	color: var(--vscode-descriptionForeground);
+	font-size: 11px;
+	flex-shrink: 0;
+}
+
+.monaco-workbench .ade-as-ctx {
+	font-size: 10.5px;
+	font-family: var(--vscode-editor-font-family);
+	color: var(--vscode-descriptionForeground);
+	flex-shrink: 0;
+}
+
+/* ── Row Action Buttons (Revealed on Hover, Focus-Within, or Keyboard-Focused Row) ── */
+.monaco-workbench .ade-as-hover-actions {
+	display: none;
+	align-items: center;
+	gap: 2px;
+	flex-shrink: 0;
+}
+
+.monaco-workbench .ade-as-session-row:hover .ade-as-hover-actions,
+.monaco-workbench .ade-as-session-row:focus-within .ade-as-hover-actions,
+.monaco-workbench .ade-as-list-host .monaco-list-row.focused .ade-as-hover-actions {
+	display: inline-flex;
+}
+
+.monaco-workbench .ade-as-session-row:hover .ade-as-status-top,
+.monaco-workbench .ade-as-session-row:focus-within .ade-as-status-top,
+.monaco-workbench .ade-as-list-host .monaco-list-row.focused .ade-as-status-top {
+	display: none;
+}
+
+.monaco-workbench .ade-as-row-btn {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 20px;
+	height: 20px;
+	padding: 0;
+	border: none;
+	border-radius: 4px;
+	background: transparent;
+	color: var(--vscode-foreground);
+	cursor: pointer;
+	font-size: 13px;
+}
+
+.monaco-workbench .ade-as-row-btn:hover {
+	background: var(--vscode-toolbar-hoverBackground);
+}
+
+.monaco-workbench .ade-as-row-btn:focus-visible,
+.monaco-workbench .ade-as-bar-btn:focus-visible,
+.monaco-workbench .ade-as-hosts-trigger:focus-visible,
+.monaco-workbench .ade-as-filter-tab:focus-visible,
+.monaco-workbench .ade-as-empty-cta:focus-visible {
+	outline: 1px solid var(--vscode-focusBorder);
+	outline-offset: -1px;
+}
+
+.monaco-workbench .ade-as-row-btn.is-stop:hover {
+	color: var(--vscode-errorForeground, #f48771);
+}
+
+/* ── High-Contrast Selected Row Overrides (WCAG AA/AAA, Focus-Aware) ── */
+.monaco-workbench .ade-as-list-host .monaco-list:focus .monaco-list-row.selected .ade-as-row-title,
+.monaco-workbench .ade-as-list-host .monaco-list:focus .monaco-list-row.selected .ade-as-row-btn {
+	color: var(--vscode-list-activeSelectionForeground, #ffffff);
+}
+
+.monaco-workbench .ade-as-list-host .monaco-list:focus .monaco-list-row.selected .ade-as-row-sub,
+.monaco-workbench .ade-as-list-host .monaco-list:focus .monaco-list-row.selected .ade-as-time,
+.monaco-workbench .ade-as-list-host .monaco-list:focus .monaco-list-row.selected .ade-as-ctx {
+	color: color-mix(in srgb, var(--vscode-list-activeSelectionForeground, #ffffff) 82%, transparent);
+}
+
+.monaco-workbench .ade-as-list-host .monaco-list:not(:focus) .monaco-list-row.selected .ade-as-row-title,
+.monaco-workbench .ade-as-list-host .monaco-list:not(:focus) .monaco-list-row.selected .ade-as-row-btn {
+	color: var(--vscode-list-inactiveSelectionForeground, var(--vscode-foreground));
+}
+
+.monaco-workbench .ade-as-list-host .monaco-list:not(:focus) .monaco-list-row.selected .ade-as-row-sub,
+.monaco-workbench .ade-as-list-host .monaco-list:not(:focus) .monaco-list-row.selected .ade-as-time,
+.monaco-workbench .ade-as-list-host .monaco-list:not(:focus) .monaco-list-row.selected .ade-as-ctx {
+	color: var(--vscode-descriptionForeground);
+}
+
+/* ── Loading Bar (Compositor-only transform, strictly gated on .is-loading) ── */
+.monaco-workbench .ade-as-progress {
+	height: 2px;
+	width: 100%;
+	overflow: hidden;
+	position: relative;
+	flex-shrink: 0;
+	opacity: 0;
+	transition: opacity 120ms ease;
+}
+
+.monaco-workbench .ade-as-progress.is-loading {
+	opacity: 1;
+}
+
+.monaco-workbench .ade-as-progress-bar {
+	position: absolute;
+	top: 0;
+	bottom: 0;
+	left: 0;
+	width: 34%;
+	background: var(--vscode-progressBar-background, #0078d4);
+	transform: translateX(-110%);
+	will-change: transform;
+}
+
+.monaco-workbench .ade-as-progress.is-loading .ade-as-progress-bar {
+	animation: adeAsSlide 1.3s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+@keyframes adeAsSlide {
+	0% { transform: translateX(-110%); }
+	100% { transform: translateX(310%); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.monaco-workbench .ade-as-status-dot.is-running,
+	.monaco-workbench .ade-as-progress.is-loading .ade-as-progress-bar {
+		animation: none !important;
+	}
+}
+
+html.ade-page-hidden .monaco-workbench .ade-as-status-dot.is-running,
+html.ade-page-hidden .monaco-workbench .ade-as-progress.is-loading .ade-as-progress-bar {
+	animation-play-state: paused !important;
+}
+
+.monaco-workbench.reduce-motion .ade-as-status-dot.is-running,
+.monaco-workbench.monaco-reduce-motion .ade-as-status-dot.is-running,
+.monaco-workbench.reduce-motion .ade-as-progress.is-loading .ade-as-progress-bar,
+.monaco-workbench.monaco-reduce-motion .ade-as-progress.is-loading .ade-as-progress-bar {
+	animation: none !important;
+}

@@ -13,7 +13,7 @@ import { Schemas } from '../../../base/common/network.js';
 import * as path from '../../../base/common/path.js';
 import { URI } from '../../../base/common/uri.js';
 import { ILogService } from '../../log/common/log.js';
-import { AEXUS_SSH_SCHEME, IAdeCloudHostBackendService } from '../common/adeCloudHosts.js';
+import { AEXUS_SSH_SCHEME, IAdeCloudHost, IAdeCloudHostBackendService } from '../common/adeCloudHosts.js';
 import {
 	AdeCliCommandName,
 	normalizeAdeEngineId,
@@ -953,8 +953,8 @@ export class AdeControlCenterService extends Disposable implements IAdeShutdownA
 		this.assertNotShuttingDown();
 		return this.trackServiceCall(async () => {
 			this.assertNotShuttingDown();
-			const oldPrefix = `${AEXUS_SSH_SCHEME}://${oldAlias.trim()}/`;
-			const newPrefix = `${AEXUS_SSH_SCHEME}://${newAlias.trim()}/`;
+			const oldPrefix = URI.from({ scheme: AEXUS_SSH_SCHEME, authority: oldAlias.trim(), path: '/' }).toString();
+			const newPrefix = URI.from({ scheme: AEXUS_SSH_SCHEME, authority: newAlias.trim(), path: '/' }).toString();
 			if (oldPrefix === newPrefix) {
 				return 0;
 			}
@@ -962,9 +962,10 @@ export class AdeControlCenterService extends Disposable implements IAdeShutdownA
 			const affectedProjects: Array<{ project_id: string; next_uri: string }> = [];
 			await this.sqliteStore.catalog.transaction(async tx => {
 				this.assertNotShuttingDown();
+				const escapedPrefix = oldPrefix.replace(/[\\%_]/g, '\\$&');
 				const folders = await tx.all<{ folder_id: string; folder_uri: string }>(
-					`SELECT folder_id, folder_uri FROM workspace_folders WHERE folder_uri LIKE ?`,
-					[`${oldPrefix}%`],
+					`SELECT folder_id, folder_uri FROM workspace_folders WHERE folder_uri LIKE ? ESCAPE '\\'`,
+					[`${escapedPrefix}%`],
 				);
 				const now = Date.now();
 				for (const f of folders) {
@@ -973,8 +974,8 @@ export class AdeControlCenterService extends Disposable implements IAdeShutdownA
 					updatedCount++;
 				}
 				const projs = await tx.all<{ project_id: string; folder_uri: string }>(
-					`SELECT project_id, folder_uri FROM projects_index WHERE folder_uri LIKE ?`,
-					[`${oldPrefix}%`],
+					`SELECT project_id, folder_uri FROM projects_index WHERE folder_uri LIKE ? ESCAPE '\\'`,
+					[`${escapedPrefix}%`],
 				);
 				for (const p of projs) {
 					if (this.isProjectDeletingOrRemoved(p.project_id)) {
@@ -1418,10 +1419,12 @@ export class AdeControlCenterService extends Disposable implements IAdeShutdownA
 				this.projectSnapshotCache.delete(projectId);
 				return undefined;
 			}
-			if (this.cloudHosts && this.projectHostsSyncedVersion.get(projectId) !== this.hostCatalogVersion) {
-				const hostVer = this.hostCatalogVersion;
-				await this.syncProjectHostsTableInTx(runner);
-				this.projectHostsSyncedVersion.set(projectId, hostVer);
+			const snapHostCatalogVersion = this.hostCatalogVersion;
+			if (this.cloudHosts && this.projectHostsSyncedVersion.get(projectId) !== snapHostCatalogVersion) {
+				const synced = await this.syncProjectHostsTableInTx(runner);
+				if (synced) {
+					this.projectHostsSyncedVersion.set(projectId, snapHostCatalogVersion);
+				}
 			}
 			const hostRows = await runner.all<{
 				host_id: string;
@@ -1445,6 +1448,7 @@ export class AdeControlCenterService extends Disposable implements IAdeShutdownA
 			const wbRows = await runner.all<IRawWhiteboardRow>(`SELECT * FROM whiteboards ORDER BY created_at ASC`);
 			const grantRows = await runner.all<IRawBoardGrantRow>(`SELECT * FROM board_grants ORDER BY board_id ASC, agent_id ASC`);
 			const ticketRows = await runner.all<IRawTicketRow>(`SELECT * FROM tickets WHERE status != 'destroyed' ORDER BY updated_at DESC`);
+			const completedTicketRows = await runner.all<IRawTicketRow>(`SELECT * FROM tickets WHERE status = 'destroyed' ORDER BY updated_at DESC LIMIT 30`);
 			const edgeRows = await runner.all<{ edge_pair_key: string; latest_at: number }>(
 				`SELECT edge_pair_key, MAX(transferred_at) AS latest_at FROM edge_ticket_transfers GROUP BY edge_pair_key`,
 			);
@@ -1532,7 +1536,7 @@ export class AdeControlCenterService extends Disposable implements IAdeShutdownA
 				granted_by: g.granted_by,
 				updated_at: g.updated_at,
 			}));
-			const tickets: IAdeTicketSummaryCard[] = ticketRows.map(t => ({
+			const mapTicketRow = (t: IRawTicketRow): IAdeTicketSummaryCard => ({
 				ticket_id: t.ticket_id,
 				creator_id: t.creator_id,
 				peer_id: t.peer_id,
@@ -1551,7 +1555,9 @@ export class AdeControlCenterService extends Disposable implements IAdeShutdownA
 				status: t.status,
 				created_at: t.created_at,
 				updated_at: t.updated_at,
-			}));
+			});
+			const tickets: IAdeTicketSummaryCard[] = ticketRows.map(mapTicketRow);
+			const completed_tickets: IAdeTicketSummaryCard[] = completedTicketRows.map(mapTicketRow);
 
 				const snapshot: IAdeProjectSnapshot = {
 					meta: metaRow,
@@ -1562,14 +1568,17 @@ export class AdeControlCenterService extends Disposable implements IAdeShutdownA
 					whiteboards,
 					board_grants,
 					tickets,
+					...(completed_tickets.length > 0 ? { completed_tickets } : {}),
 					edge_latest_transfer_at: edgeLatest,
 				};
-				this.projectSnapshotCache.set(projectId, {
-					db: pdb,
-					dbRev: pdb.mutationRevision,
-					hostCatalogVersion: this.hostCatalogVersion,
-					snapshot,
-				});
+				if (this.hostCatalogVersion === snapHostCatalogVersion) {
+					this.projectSnapshotCache.set(projectId, {
+						db: pdb,
+						dbRev: pdb.mutationRevision,
+						hostCatalogVersion: snapHostCatalogVersion,
+						snapshot,
+					});
+				}
 				return snapshot;
 			});
 		});
@@ -3446,6 +3455,17 @@ export class AdeControlCenterService extends Disposable implements IAdeShutdownA
 					if (!pdb) {
 						return [];
 					}
+					// Fast read-only pre-check: skip acquiring a BEGIN IMMEDIATE write lock when outbox is idle
+					const hasWork = await pdb.get<{ readonly one: number }>(
+						`SELECT 1 AS one FROM ticket_delivery_outbox
+						 WHERE (state = 'pending' AND next_retry_at <= ?)
+						    OR (state = 'in_flight' AND leased_until IS NOT NULL AND leased_until <= ?)
+						 LIMIT 1`,
+						[now, now],
+					).catch(() => undefined);
+					if (!hasWork) {
+						return [];
+					}
 					return pdb.transaction(async tx => {
 						if (this.shuttingDown || this._isDisposed || this.isProjectDeletingOrRemoved(p.project_id)) {
 							return [];
@@ -4021,10 +4041,12 @@ export class AdeControlCenterService extends Disposable implements IAdeShutdownA
 		}
 		if (hasFile) {
 			const fp = requireNonEmptyString(args.detailFile, '--detail-file');
+			this.storageEngine.assertAllowedCallerSourcePath(fp, false);
 			return { kind: 'file', filePath: fp, isTempBypass: false };
 		}
 		if (hasTemp) {
 			const fp = requireNonEmptyString(args.detailTempFile, '--detail-stdin');
+			this.storageEngine.assertAllowedCallerSourcePath(fp, true);
 			return { kind: 'file', filePath: fp, isTempBypass: true };
 		}
 		return { kind: 'none' };
@@ -5961,6 +5983,7 @@ export class AdeControlCenterService extends Disposable implements IAdeShutdownA
 
 				if (args.stdinTempFile !== undefined) {
 					const tempPath = requireNonEmptyString(args.stdinTempFile, '--stdin');
+					this.storageEngine.assertAllowedCallerSourcePath(tempPath, true);
 					if (pre.callerHost !== 'local' && pre.callerHost === pre.storageHost) {
 						const headText = await this.storageEngine.readRemoteUtf8Prefix(pre.callerHost, tempPath, 2048);
 						if (headText.trim().length === 0) {
@@ -5982,12 +6005,7 @@ export class AdeControlCenterService extends Disposable implements IAdeShutdownA
 					} else {
 						let fullText: string;
 						try {
-							fullText = await this.storageEngine.readTextBlobVerified({
-								storage_host: pre.callerHost,
-								storage_path: tempPath,
-								size_bytes: 0,
-								sha256: '',
-							});
+							fullText = await this.storageEngine.readTempBypassTextVerified(pre.callerHost, tempPath);
 						} finally {
 							await this.storageEngine.deleteTempFileBestEffort(pre.callerHost, tempPath);
 						}
@@ -6107,7 +6125,9 @@ export class AdeControlCenterService extends Disposable implements IAdeShutdownA
 						})),
 					};
 				});
-				this.fireDidChangeProject(caller.projectId);
+				if (out.notes.length > 0) {
+					this.fireDidChangeProject(caller.projectId);
+				}
 				return out;
 			}
 
@@ -7070,22 +7090,36 @@ export class AdeControlCenterService extends Disposable implements IAdeShutdownA
 		return ag;
 	}
 
-	private async syncProjectHostsTableInTx(runner: IAdeSqlRunner): Promise<void> {
+	private async syncProjectHostsTableInTx(runner: IAdeSqlRunner): Promise<boolean> {
 		if (!this.cloudHosts) {
-			return;
+			return false;
 		}
-		const hosts = await this.cloudHosts.listHosts().catch(() => []);
+		let hosts: readonly IAdeCloudHost[];
+		try {
+			hosts = await this.cloudHosts.listHosts();
+		} catch {
+			return false;
+		}
 		const now = Date.now();
+		const activeIds = new Set<string>();
 		for (const h of hosts) {
 			if (!h.hostName?.trim()) {
 				continue;
 			}
+			activeIds.add(h.id);
 			await runner.run(
 				`INSERT OR REPLACE INTO project_hosts (host_id, ip, name, ssh_alias, os_kind, remote_home, created_at)
 				 VALUES (?, ?, ?, ?, ?, ?, ?)`,
 				[h.id, h.hostName.trim(), h.name || h.alias, h.alias, h.os, h.lastTestStatus?.remoteHome ?? null, now],
 			);
 		}
+		const existingRows = await runner.all<{ host_id: string }>(`SELECT host_id FROM project_hosts`);
+		for (const row of existingRows) {
+			if (!activeIds.has(row.host_id)) {
+				await runner.run(`DELETE FROM project_hosts WHERE host_id = ?`, [row.host_id]);
+			}
+		}
+		return true;
 	}
 
 	private async validateAndCanonicalizeHost(rawHost: string, pdb: AdeSingleSqliteDatabase): Promise<string> {
@@ -7096,19 +7130,39 @@ export class AdeControlCenterService extends Disposable implements IAdeShutdownA
 		if (trimmed === 'local') {
 			return 'local';
 		}
-		await pdb.transaction(tx => this.syncProjectHostsTableInTx(tx));
+		// Resolve against live in-memory cloud host catalog FIRST (authoritative, matches id/alias/name/IP, zero SQLite write lock)
+		if (this.cloudHosts) {
+			try {
+				const liveHosts = await this.cloudHosts.listHosts();
+				const low = trimmed.toLowerCase();
+				const liveHost = liveHosts.find(h =>
+					h.hostName?.trim() === trimmed
+					|| h.alias === trimmed
+					|| h.name === trimmed
+					|| h.id === trimmed
+					|| h.hostName?.trim().toLowerCase() === low
+					|| h.alias.toLowerCase() === low
+					|| h.name.toLowerCase() === low
+					|| h.id.toLowerCase() === low,
+				);
+				if (liveHost?.hostName?.trim()) {
+					return liveHost.hostName.trim();
+				}
+				// Authoritative catalog succeeded and host is absent (e.g. deleted or IP changed): do NOT fall back to stale project_hosts.
+				throw new AdeError('ERR_INVALID_ARGS', `未知的远程云主机: ${trimmed}`);
+			} catch (err) {
+				if (err instanceof AdeError) {
+					throw err;
+				}
+				// Transient cloudHosts catalog error: fall back to read-only project_hosts snapshot
+			}
+		}
 		const dbMatch = await pdb.get<{ ip: string }>(
 			`SELECT ip FROM project_hosts WHERE ip = ? OR ssh_alias = ? OR name = ?`,
 			[trimmed, trimmed, trimmed],
 		);
 		if (dbMatch) {
 			return dbMatch.ip;
-		}
-		if (this.cloudHosts) {
-			const h = await this.cloudHosts.getHost(trimmed);
-			if (h?.hostName) {
-				return h.hostName;
-			}
 		}
 		throw new AdeError('ERR_INVALID_ARGS', `未知的远程云主机: ${trimmed}`);
 	}

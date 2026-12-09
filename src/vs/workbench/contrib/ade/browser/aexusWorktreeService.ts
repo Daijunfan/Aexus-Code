@@ -450,18 +450,30 @@ export function buildRemoteWorktreeCreateScript(options: {
 	readonly platform?: WorktreePlatform;
 	readonly strategy?: WorktreeDependencyStrategy;
 }): string {
+	const branch = options.branch.trim();
+	const commitish = (options.commitish || 'HEAD').trim();
+	const wtPath = options.worktreePath.trim();
+	if (!branch || branch.startsWith('-')) {
+		throw new Error(`Invalid worktree branch name: ${options.branch}`);
+	}
+	if (commitish.startsWith('-')) {
+		throw new Error(`Invalid worktree commitish: ${commitish}`);
+	}
+	if (!wtPath || wtPath.startsWith('-')) {
+		throw new Error(`Invalid worktree path: ${options.worktreePath}`);
+	}
 	const repoQ = shellQuotePosix(options.repoPath);
-	const wtQ = shellQuotePosix(options.worktreePath);
-	const branchQ = shellQuotePosix(options.branch);
-	const commitishQ = shellQuotePosix(options.commitish || 'HEAD');
+	const wtQ = shellQuotePosix(wtPath);
+	const branchQ = shellQuotePosix(branch);
+	const commitishQ = shellQuotePosix(commitish);
 	const depSnippet = buildDependencySetupShellSnippet({
 		platform: options.platform ?? 'linux',
 		sourceRoot: options.repoPath,
-		targetRoot: options.worktreePath,
+		targetRoot: wtPath,
 		dependencyDirs: options.dependencyDirs,
 		strategy: options.strategy,
 	});
-	const addCmd = `git -C ${repoQ} worktree add -b ${branchQ} ${wtQ} ${commitishQ} 2>/dev/null || git -C ${repoQ} worktree add ${wtQ} ${branchQ}`;
+	const addCmd = `git -C ${repoQ} worktree add -b ${branchQ} -- ${wtQ} ${commitishQ} 2>/dev/null || git -C ${repoQ} worktree add -- ${wtQ} ${branchQ}`;
 	return depSnippet ? `${addCmd} && (${depSnippet})` : addCmd;
 }
 
@@ -657,20 +669,42 @@ export class AexusWorktreeService extends Disposable implements IAexusWorktreeSe
 
 	private _restartActiveOnlyPolling(): void {
 		this._pollTimer.clear();
-		if (!this._activeRepoUri || this._pollIntervalMs <= 0) {
+		if (!this._activeRepoUri || this._pollIntervalMs <= 0 || this._store.isDisposed) {
 			return;
 		}
 		const target = this._activeRepoUri;
-		const handle = setInterval(() => {
-			if (!this._activeRepoUri || this._activeRepoUri.toString() !== target.toString()) {
+		const targetKey = target.toString();
+		let cancelled = false;
+		let handle: ReturnType<typeof setTimeout> | undefined;
+		const scheduleNext = () => {
+			if (cancelled || this._store.isDisposed) {
 				return;
 			}
-			this._pollCount++;
-			this._lastPolledRepoUri = target.toString();
-			this._lastPollTimestamp = Date.now();
-			void this.discoverWorktrees(target).catch(() => undefined);
-		}, this._pollIntervalMs);
-		this._pollTimer.value = toDisposable(() => clearInterval(handle));
+			handle = setTimeout(async () => {
+				handle = undefined;
+				if (cancelled || this._store.isDisposed || !this._activeRepoUri || this._activeRepoUri.toString() !== targetKey) {
+					return;
+				}
+				this._pollCount++;
+				this._lastPolledRepoUri = targetKey;
+				this._lastPollTimestamp = Date.now();
+				try {
+					await this.discoverWorktrees(target);
+				} catch {
+					// Ignore transient git poll errors
+				} finally {
+					scheduleNext();
+				}
+			}, this._pollIntervalMs);
+		};
+		scheduleNext();
+		this._pollTimer.value = toDisposable(() => {
+			cancelled = true;
+			if (handle !== undefined) {
+				clearTimeout(handle);
+				handle = undefined;
+			}
+		});
 	}
 
 	async discoverWorktrees(mainRepoUri: URI): Promise<readonly IAexusWorktreeEntry[]> {
@@ -679,7 +713,10 @@ export class AexusWorktreeService extends Disposable implements IAexusWorktreeSe
 		const isRemote = isCloudProjectUri(normMain);
 
 		let parsed: IParsedGitWorktree[] = [];
+		let remoteOs: 'linux' | 'macos' | 'windows' | undefined;
 		if (isRemote) {
+			const host = await this.cloudHostService?.getHost(normMain.authority).catch(() => undefined);
+			remoteOs = host?.os;
 			parsed = await this._discoverRemoteWorktrees(normMain);
 		} else {
 			parsed = await this._discoverLocalWorktrees(normMain);
@@ -688,7 +725,7 @@ export class AexusWorktreeService extends Disposable implements IAexusWorktreeSe
 		const entries: IAexusWorktreeEntry[] = [];
 		for (const raw of parsed) {
 			const wtUri = isRemote
-				? buildCloudProjectUri(normMain.authority, raw.path)
+				? buildCloudProjectUri(normMain.authority, raw.path, remoteOs)
 				: normalizeRepoUri(URI.file(raw.path));
 			const meta = await this._readWorktreeMetadata(wtUri);
 			const exists = await this.fileService.exists(wtUri).catch(() => !raw.prunable);
@@ -772,6 +809,25 @@ export class AexusWorktreeService extends Disposable implements IAexusWorktreeSe
 	}
 
 	private async _discoverRemoteWorktrees(mainRepoUri: URI): Promise<IParsedGitWorktree[]> {
+		if (this.cloudHostService?.remoteGitWorktreeList) {
+			try {
+				const remoteList = await this.cloudHostService.remoteGitWorktreeList(mainRepoUri.authority, mainRepoUri.path);
+				if (remoteList.length > 0) {
+					return remoteList.map((wt, idx) => ({
+						path: wt.path,
+						head: wt.head,
+						branch: wt.branch,
+						detached: Boolean(wt.detached),
+						bare: Boolean(wt.bare),
+						locked: Boolean(wt.locked),
+						prunable: Boolean(wt.prunable),
+						isMain: idx === 0,
+					}));
+				}
+			} catch (err) {
+				this.logService.warn(`[AexusWorktreeService] remoteGitWorktreeList failed: ${err}`);
+			}
+		}
 		const backend = this.remoteBackend;
 		if (backend?.remoteWorktreeList) {
 			try {
@@ -879,7 +935,13 @@ export class AexusWorktreeService extends Disposable implements IAexusWorktreeSe
 			step: options.portStep,
 			basePorts: options.basePorts,
 		});
-		const platform: WorktreePlatform = isRemote ? 'linux' : getCurrentPlatform();
+		const remoteHost = isRemote
+			? await this.cloudHostService?.getHost(normMain.authority).catch(() => undefined)
+			: undefined;
+		const remoteHostOs = remoteHost?.os;
+		const platform: WorktreePlatform = isRemote
+			? (remoteHostOs === 'windows' ? 'win32' : remoteHostOs === 'macos' ? 'darwin' : 'linux')
+			: getCurrentPlatform();
 		const strategy = resolveWorktreeDependencyStrategy(platform, options.dependencyStrategy);
 		const dirName = sanitizeWorktreeDirName(branch);
 
@@ -887,26 +949,36 @@ export class AexusWorktreeService extends Disposable implements IAexusWorktreeSe
 		if (isRemote) {
 			const defaultRemoteWtPath = options.path
 				?? `${dirname(normMain).path.replace(/\/+$/, '')}/${basename(normMain)}.worktrees/${dirName}`;
-			const setupScript = buildRemoteWorktreeCreateScript({
-				repoPath: normMain.path,
-				worktreePath: defaultRemoteWtPath,
-				branch,
-				commitish: options.commitish,
-				dependencyDirs: options.dependencyDirs,
-				platform: 'linux',
-				strategy,
-			});
 			const backend = this.remoteBackend;
-			if (backend?.remoteWorktreeAdd) {
+			if (this.cloudHostService?.remoteGitWorktreeAdd) {
+				const res = await this.cloudHostService.remoteGitWorktreeAdd(normMain.authority, normMain.path, {
+					worktreePath: defaultRemoteWtPath,
+					branch,
+					baseRef: options.commitish,
+					createBranch: true,
+					linkDependencies: strategy !== 'copy',
+					copyEnvFiles: options.copyEnvFiles !== false,
+				});
+				worktreeUri = buildCloudProjectUri(normMain.authority, res.path || defaultRemoteWtPath, remoteHostOs);
+			} else if (backend?.remoteWorktreeAdd) {
+				const setupScript = buildRemoteWorktreeCreateScript({
+					repoPath: normMain.path,
+					worktreePath: defaultRemoteWtPath,
+					branch,
+					commitish: options.commitish,
+					dependencyDirs: options.dependencyDirs,
+					platform,
+					strategy,
+				});
 				const res = await backend.remoteWorktreeAdd(normMain.authority, normMain.path, {
 					worktreePath: defaultRemoteWtPath,
 					branch,
 					commitish: options.commitish,
 					setupScript,
 				});
-				worktreeUri = buildCloudProjectUri(normMain.authority, res.path || defaultRemoteWtPath);
+				worktreeUri = buildCloudProjectUri(normMain.authority, res.path || defaultRemoteWtPath, remoteHostOs);
 			} else {
-				throw new Error('Remote worktree creation requires remoteWorktreeAdd on the SSH cloud host backend.');
+				throw new Error('Remote worktree creation requires remoteGitWorktreeAdd on the SSH cloud host backend.');
 			}
 		} else {
 			const createdPath = await this.commandService.executeCommand<string | null>(
@@ -1000,18 +1072,26 @@ export class AexusWorktreeService extends Disposable implements IAexusWorktreeSe
 	async removeWorktree(mainRepoUri: URI, worktreeUri: URI, force = false): Promise<void> {
 		const normMain = normalizeRepoUri(mainRepoUri);
 		const normWt = normalizeRepoUri(worktreeUri);
+		if (normWt.toString() === normMain.toString()) {
+			throw new Error('Refusing to remove the main repository as a worktree.');
+		}
 		const isRemote = isCloudProjectUri(normMain);
 
 		if (isRemote) {
 			const backend = this.remoteBackend;
-			if (backend?.remoteWorktreeRemove) {
+			if (this.cloudHostService?.remoteGitWorktreeRemove) {
+				await this.cloudHostService.remoteGitWorktreeRemove(normMain.authority, normMain.path, normWt.path, force);
+			} else if (backend?.remoteWorktreeRemove) {
 				await backend.remoteWorktreeRemove(normMain.authority, normMain.path, normWt.path, force);
+			} else {
+				throw new Error('Remote worktree removal requires remoteGitWorktreeRemove on the SSH cloud host backend.');
 			}
 		} else {
-			await this.commandService.executeCommand('git.deleteWorktree', {
-				path: normWt.fsPath,
-				force,
-			}).catch(() => undefined);
+			await this.commandService.executeCommand('git.api.deleteWorktree', normMain.toString(), normWt.fsPath, { force });
+			const stillExists = await this.fileService.exists(normWt).catch(() => false);
+			if (stillExists) {
+				return;
+			}
 		}
 
 		const prev = this.getWorktrees(normMain);
@@ -1033,14 +1113,22 @@ export class AexusWorktreeService extends Disposable implements IAexusWorktreeSe
 		const prunedUris: URI[] = [];
 		const errors: string[] = [];
 
-		if (isRemote && this.remoteBackend?.remoteWorktreePrune) {
-			try {
-				const remotePruned = await this.remoteBackend.remoteWorktreePrune(normMain.authority, normMain.path);
-				for (const p of remotePruned) {
-					prunedUris.push(buildCloudProjectUri(normMain.authority, p));
+		if (isRemote) {
+			if (this.cloudHostService?.remoteGitWorktreePrune) {
+				try {
+					await this.cloudHostService.remoteGitWorktreePrune(normMain.authority, normMain.path);
+				} catch (err) {
+					errors.push(err instanceof Error ? err.message : String(err));
 				}
-			} catch (err) {
-				errors.push(err instanceof Error ? err.message : String(err));
+			} else if (this.remoteBackend?.remoteWorktreePrune) {
+				try {
+					const remotePruned = await this.remoteBackend.remoteWorktreePrune(normMain.authority, normMain.path);
+					for (const p of remotePruned) {
+						prunedUris.push(buildCloudProjectUri(normMain.authority, p));
+					}
+				} catch (err) {
+					errors.push(err instanceof Error ? err.message : String(err));
+				}
 			}
 		}
 
@@ -1052,16 +1140,19 @@ export class AexusWorktreeService extends Disposable implements IAexusWorktreeSe
 			}
 			const exists = await this.fileService.exists(wt.uri).catch(() => false);
 			if (!exists || wt.prunable || wt.missing) {
-				if (!prunedUris.some(u => u.toString() === wt.uri.toString())) {
-					prunedUris.push(wt.uri);
+				let removed = !exists;
+				// Programmatic non-interactive git cleanup for local prunable worktrees
+				if (!isRemote && exists) {
+					await this.commandService.executeCommand('git.api.deleteWorktree', normMain.toString(), wt.uri.fsPath, { force: true }).catch(() => undefined);
+					removed = !(await this.fileService.exists(wt.uri).catch(() => false));
 				}
-				this._diskUsageCache.delete(wt.uri.toString());
-				// Best-effort git cleanup for local missing worktrees
-				if (!isRemote) {
-					await this.commandService.executeCommand('git.deleteWorktree', {
-						path: wt.uri.fsPath,
-						force: true,
-					}).catch(() => undefined);
+				if (removed) {
+					if (!prunedUris.some(u => u.toString() === wt.uri.toString())) {
+						prunedUris.push(wt.uri);
+					}
+					this._diskUsageCache.delete(wt.uri.toString());
+				} else {
+					remaining.push(wt);
 				}
 			} else {
 				remaining.push(wt);
@@ -1089,7 +1180,9 @@ export class AexusWorktreeService extends Disposable implements IAexusWorktreeSe
 		return this._diskUsageLimiter.queue(async () => {
 			let bytes: number | undefined;
 			if (isCloudProjectUri(normWt)) {
-				if (this.remoteBackend?.remoteWorktreeDiskUsage) {
+				if (this.cloudHostService?.remoteGitWorktreeDiskUsage) {
+					bytes = await this.cloudHostService.remoteGitWorktreeDiskUsage(normWt.authority, normWt.path).catch(() => undefined);
+				} else if (this.remoteBackend?.remoteWorktreeDiskUsage) {
 					bytes = await this.remoteBackend.remoteWorktreeDiskUsage(normWt.authority, normWt.path).catch(() => undefined);
 				}
 			} else {
@@ -1165,14 +1258,7 @@ export class AexusWorktreeService extends Disposable implements IAexusWorktreeSe
 
 		if (options?.openMultiDiff !== false) {
 			try {
-				await this.commandService.executeCommand('_workbench.openMultiDiffEditor', {
-					title: `Arena Compare: ${basename(normLeft)} ↔ ${basename(normRight)}`,
-					multiDiffSourceUri: URI.from({
-						scheme: 'aexus-worktree-compare',
-						authority: 'arena',
-						path: `/${encodeURIComponent(normLeft.toString())}/${encodeURIComponent(normRight.toString())}`,
-					}),
-				});
+				await this.commandService.executeCommand('aexus.ade.openProjectMultiDiff', normRight);
 				openedMultiDiff = true;
 			} catch {
 				// Fallback to built-in git view changes command

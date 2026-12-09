@@ -250,7 +250,7 @@ registerAction2(class AdeOmniJumpAction extends Action2 {
 	}
 });
 
-let lastPendingCursorIndex = -1;
+let lastPendingCursorIndex = 0;
 
 registerAction2(class AdeNextPendingSessionAction extends Action2 {
 	constructor() {
@@ -277,16 +277,28 @@ registerAction2(class AdeNextPendingSessionAction extends Action2 {
 			...projects.agents.filter(a => a.status !== 'pending' && a.unread),
 		];
 		if (candidates.length === 0) {
+			lastPendingCursorIndex = 0;
 			notifications.status(
 				`$(check) ${localize('omniJumpNoPending', "All agent sessions are up to date")}`,
 				{ hideAfter: 2000 },
 			);
 			return;
 		}
-		lastPendingCursorIndex = (lastPendingCursorIndex + 1) % candidates.length;
-		const target = candidates[lastPendingCursorIndex];
+		const idx = ((lastPendingCursorIndex % candidates.length) + candidates.length) % candidates.length;
+		const target = candidates[idx];
+		// Pending items stay in the list after markRead(), so advance cursor only for them;
+		// unread-only items drop out of candidates, so keeping idx lands on the next unread item.
+		if (target.status === 'pending') {
+			lastPendingCursorIndex = (idx + 1) % candidates.length;
+		} else {
+			lastPendingCursorIndex = idx;
+		}
 		if (modes.mode !== 'ade') {
 			modes.setMode('ade');
+			await modes.whenModeTransitionIdle?.();
+			if (String(modes.mode) !== 'ade') {
+				return;
+			}
 		}
 		projects.markRead(target.id, target.projectId);
 		await editors.openAgent(target.id, { projectId: target.projectId });
@@ -361,7 +373,11 @@ export class AdeCompletionChimeContribution extends Disposable implements IWorkb
 		for (const agent of this.projects.agents) {
 			this.prevStatusByKey.set(`${agent.projectId}\0${agent.id}`, agent.status);
 		}
-		this._register(this.projects.onDidChange(() => this.checkTransitions()));
+		this._register(this.projects.onDidChange(kind => {
+			if (kind !== 'selection' && kind !== 'order') {
+				this.checkTransitions();
+			}
+		}));
 	}
 
 	private checkTransitions(): void {

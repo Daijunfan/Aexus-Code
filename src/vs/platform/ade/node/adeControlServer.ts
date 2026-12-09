@@ -35,8 +35,20 @@ const SOCKET_PROBE_TIMEOUT_MS = 300;
 const MAX_UNIX_SOCKET_PATH_BYTES = 90;
 
 function getSecureTmpFallbackDir(): string {
-	const uid = typeof process.getuid === 'function' ? String(process.getuid()) : 'user';
-	return path.join('/tmp', `ade-ctrl-${uid}`);
+	const myUid = typeof process.getuid === 'function' ? process.getuid() : undefined;
+	const uidTag = myUid !== undefined ? String(myUid) : 'user';
+	const candidate = path.join('/tmp', `ade-ctrl-${uidTag}`);
+	try {
+		fs.mkdirSync(candidate, { recursive: true, mode: 0o700 });
+		const st = fs.lstatSync(candidate);
+		if (st.isDirectory() && !st.isSymbolicLink() && (myUid === undefined || st.uid === myUid)) {
+			try { fs.chmodSync(candidate, 0o700); } catch { /* ignore */ }
+			return candidate;
+		}
+	} catch {
+		// Fall through to private mkdtempSync below
+	}
+	return fs.mkdtempSync(path.join('/tmp', `ade-ctrl-${uidTag}-`));
 }
 
 function normalizeUnixSocketPath(candidate: string): string {
@@ -126,6 +138,7 @@ export class AdeControlServer extends Disposable {
 	private readonly _readyPromise: Promise<void>;
 
 	private _localServer: net.Server | undefined;
+	private _boundLocalSocket = false;
 	private _stopPromise: Promise<void> | undefined;
 	private _disposed = false;
 	private _startupError: unknown;
@@ -373,10 +386,12 @@ export class AdeControlServer extends Disposable {
 		});
 		server.on('error', err => this._logService?.error('[AdeControlServer] Local socket server error', err));
 		this._localServer = server;
+		this._boundLocalSocket = true;
 
 		if (this._disposed) {
 			server.close();
 			this._localServer = undefined;
+			this._boundLocalSocket = false;
 			if (!isWindows) {
 				await this._unlinkQuietly(listenPath);
 			}
@@ -431,6 +446,17 @@ export class AdeControlServer extends Disposable {
 	}
 
 	private _handleConnection(socket: net.Socket, boundCanonicalHostKey: string): void {
+		let headerTimer: ReturnType<typeof setTimeout> | undefined;
+		const clearHeaderTimer = () => {
+			if (headerTimer !== undefined) {
+				clearTimeout(headerTimer);
+				headerTimer = undefined;
+			}
+		};
+		socket.on('error', () => {
+			clearHeaderTimer();
+			socket.destroy();
+		});
 		if (this._disposed) {
 			socket.destroy();
 			return;
@@ -444,13 +470,6 @@ export class AdeControlServer extends Disposable {
 		socket.setNoDelay(true);
 		const nonce = crypto.randomBytes(32).toString('hex');
 
-		let headerTimer: ReturnType<typeof setTimeout> | undefined;
-		const clearHeaderTimer = () => {
-			if (headerTimer !== undefined) {
-				clearTimeout(headerTimer);
-				headerTimer = undefined;
-			}
-		};
 		socket.once('close', () => {
 			clearHeaderTimer();
 			this._sockets.delete(socket);
@@ -459,10 +478,6 @@ export class AdeControlServer extends Disposable {
 		socket.once('timeout', () => {
 			clearHeaderTimer();
 			this._sendResponseFrame(socket, { ok: false, code: 'ERR_INVALID_ARGS', error: '控制通道等待超时' });
-			socket.destroy();
-		});
-		socket.on('error', () => {
-			clearHeaderTimer();
 			socket.destroy();
 		});
 
@@ -647,6 +662,24 @@ export class AdeControlServer extends Disposable {
 
 		try {
 			const runOnce = () => this._handler(caller, cmd, cmdArgs, idempKey);
+			const runWithTimeout = async (): Promise<Record<string, unknown>> => {
+				let timer: ReturnType<typeof setTimeout> | undefined;
+				try {
+					return await Promise.race([
+						runOnce(),
+						new Promise<never>((_, reject) => {
+							timer = setTimeout(() => reject(new Error(`控制中心命令执行超时 (${this._executionTimeoutMs}ms)`)), this._executionTimeoutMs);
+							if (typeof (timer as { unref?: () => void }).unref === 'function') {
+								(timer as { unref?: () => void }).unref!();
+							}
+						}),
+					]);
+				} finally {
+					if (timer !== undefined) {
+						clearTimeout(timer);
+					}
+				}
+			};
 			const outcome = useLedger
 				? await this._idempotencyLedger.execute(
 					{
@@ -658,7 +691,7 @@ export class AdeControlServer extends Disposable {
 					},
 					runOnce,
 				)
-				: { result: await runOnce(), replayed: false };
+				: { result: await runWithTimeout(), replayed: false };
 
 			this._sendResponseFrame(
 				socket,
@@ -750,17 +783,22 @@ export class AdeControlServer extends Disposable {
 					await Promise.allSettled([...this._inflightRequests]);
 				}
 
-				if (!isWindows && this._activeSocketPath) {
+				if (!isWindows && this._boundLocalSocket && this._activeSocketPath) {
+					this._boundLocalSocket = false;
 					await this._unlinkQuietly(this._activeSocketPath).catch(() => undefined);
 				}
 				await this._idempotencyLedger.flush().catch(() => undefined);
+				this._idempotencyLedger.dispose();
 			})();
 		}
 		return this._stopPromise;
 	}
 
 	override dispose(): void {
-		void this.stopAndClose();
-		super.dispose();
+		void this.stopAndClose().finally(() => {
+			if (!this._store.isDisposed) {
+				super.dispose();
+			}
+		});
 	}
 }

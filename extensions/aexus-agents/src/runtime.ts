@@ -14,6 +14,7 @@ import {
 	computeAgentIdentityScopeKey,
 	isPureIdeSessionIdentity,
 	SHARED_PURE_SCOPE_KEY,
+	stripAdeControlEnv,
 	stripDirectoriesFromPath,
 } from './agentEnvIsolation';
 import {
@@ -25,6 +26,7 @@ import {
 	RemoteExecOptions,
 	spawnRemoteEngine,
 	stageRemoteAdeCliShim,
+	stageRemoteSecretEnvFile,
 	terminateRemotePersistentSession,
 } from './cloudTransport';
 import { registerSpawnedEngineChildForTracking, stopSpawnedEngineProcess } from './engineAdapterHelpers';
@@ -290,11 +292,17 @@ interface WorkbenchLaunchBundle {
 	readonly remoteBinDir?: string;
 }
 
-async function resolveAgentLaunchCredentials(identity?: AgentChildIdentity): Promise<AgentChildIdentity | undefined> {
+async function resolveAgentLaunchCredentials(
+	identity?: AgentChildIdentity,
+	requireRemoteEndpoint = false,
+): Promise<AgentChildIdentity | undefined> {
 	if (!identity || identity.pureWorker || !identity.projectId || !identity.agentId) {
 		return undefined;
 	}
-	if (identity.agentToken && (identity.controlSocketPath || identity.remoteControlEndpoint)) {
+	if (
+		identity.agentToken
+		&& (requireRemoteEndpoint ? Boolean(identity.remoteControlEndpoint) : Boolean(identity.controlSocketPath || identity.remoteControlEndpoint))
+	) {
 		return identity;
 	}
 	try {
@@ -350,23 +358,30 @@ export async function prepareRemoteAgentChildEnv(
 	target: CloudHostTarget,
 	identity?: AgentChildIdentity,
 	_env: NodeJS.ProcessEnv = process.env,
+	extraSecrets?: Readonly<Record<string, string | undefined>>,
 ): Promise<NodeJS.ProcessEnv> {
-	const resolved = await resolveAgentLaunchCredentials(identity);
-	if (!resolved || isPureIdeSessionIdentity(resolved) || !resolved.agentToken) {
-		return {};
+	const resolved = await resolveAgentLaunchCredentials(identity, true);
+	const mergedSecrets: Record<string, string | undefined> = { ...(extraSecrets ?? {}) };
+	const hasAdeCreds = Boolean(resolved && !isPureIdeSessionIdentity(resolved) && resolved.agentToken);
+	if (hasAdeCreds && resolved?.agentToken) {
+		mergedSecrets.ADE_AGENT_TOKEN = resolved.agentToken;
 	}
-	const portMatch = /^tcp:127\.0\.0\.1:(\d+)$/i.exec(resolved.remoteControlEndpoint ?? '');
+	const portMatch = hasAdeCreds ? /^tcp:127\.0\.0\.1:(\d+)$/i.exec(resolved?.remoteControlEndpoint ?? '') : null;
 	const localLoopbackPort = portMatch ? Number.parseInt(portMatch[1], 10) : 0;
 	if (!localLoopbackPort) {
-		return {};
+		const secretFile = await stageRemoteSecretEnvFile(target, mergedSecrets);
+		return secretFile ? { AEXUS_REMOTE_SECRET_ENV_FILE: secretFile } : {};
 	}
 	try {
-		const [bridge, remoteBinDir] = await Promise.all([
-			ensureRemoteControlReverseBridge(target, localLoopbackPort, resolved.remoteBridgeFile),
+		const [bridge, remoteBinDir, secretFile] = await Promise.all([
+			ensureRemoteControlReverseBridge(target, localLoopbackPort, resolved!.remoteBridgeFile),
 			stageRemoteAdeCliShim(target, path.join(__dirname, 'adeCli.js')),
+			stageRemoteSecretEnvFile(target, mergedSecrets),
 		]);
 		return {
-			ADE_AGENT_TOKEN: resolved.agentToken,
+			...(secretFile
+				? { AEXUS_REMOTE_SECRET_ENV_FILE: secretFile, AEXUS_RESOLVED_AGENT_TOKEN: resolved!.agentToken }
+				: { ADE_AGENT_TOKEN: resolved!.agentToken }),
 			...(bridge.remoteBridgeMetaPath ? { ADE_CONTROL_BRIDGE_FILE: bridge.remoteBridgeMetaPath } : {}),
 			...(bridge.remoteSocketPath
 				? { ADE_CONTROL_ENDPOINT: `unix:${bridge.remoteSocketPath}` }
@@ -721,16 +736,14 @@ export async function findExecutable(name: string): Promise<string | undefined> 
 
 export function spawnEngine(executable: string, args: readonly string[], cwd?: string, env?: NodeJS.ProcessEnv, remoteTarget?: CloudHostTarget, remoteOptions?: RemoteExecOptions): cp.ChildProcessWithoutNullStreams {
 	if (remoteTarget) {
-		return spawnRemoteEngine(remoteTarget, executable, args, cwd, env, remoteOptions);
+		const remoteChild = spawnRemoteEngine(remoteTarget, executable, args, cwd, env, remoteOptions);
+		registerSpawnedEngineChildForTracking(remoteChild);
+		return remoteChild;
 	}
-	const mergedEnv: NodeJS.ProcessEnv = env ? { ...env } : { ...process.env };
-	const hasAdeToken = Boolean(mergedEnv.ADE_AGENT_TOKEN?.trim());
-	if (!hasAdeToken || !env) {
-		delete mergedEnv.ADE_AGENT_TOKEN;
-		delete mergedEnv.ADE_CONTROL_SOCKET;
-		delete mergedEnv.ADE_CONTROL_ENDPOINT;
-		delete mergedEnv.ADE_CONTROL_BRIDGE_FILE;
-	}
+	const hasAdeToken = Boolean(env?.ADE_AGENT_TOKEN?.trim());
+	const mergedEnv: NodeJS.ProcessEnv = (!hasAdeToken || !env)
+		? stripAdeControlEnv(env ?? process.env)
+		: { ...env };
 	let existingPath: string | undefined;
 	for (const key of Object.keys(mergedEnv)) {
 		if (key.toLowerCase() === 'path') {
@@ -758,6 +771,7 @@ export function spawnEngine(executable: string, args: readonly string[], cwd?: s
 		detached: process.platform !== 'win32',
 		stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
 	}) as cp.ChildProcessWithoutNullStreams;
+	child.stdin.on('error', () => { /* handled by child close/error */ });
 	registerSpawnedEngineChildForTracking(child);
 	return child;
 }
@@ -768,7 +782,7 @@ export function stopEngine(child: cp.ChildProcess, signal: NodeJS.Signals = 'SIG
 	stopSpawnedEngineProcess(child, signal, options);
 }
 
-const stoppingChildren = new WeakSet<cp.ChildProcess>();
+const stoppingChildren = new WeakMap<cp.ChildProcess, { killTree: boolean; clearTimers: () => void }>();
 
 export function stopEngineWithFallback(
 	child: cp.ChildProcess,
@@ -776,16 +790,25 @@ export function stopEngineWithFallback(
 	escalateMs = 1500,
 	options?: { readonly killTree?: boolean },
 ): void {
+	const wantKillTree = options?.killTree !== false;
 	try { stopEngine(child, initialSignal, options); } catch { /* ignore */ }
-	if (child.exitCode !== null || child.signalCode !== null || stoppingChildren.has(child)) {
+	if (child.exitCode !== null || child.signalCode !== null) {
 		return;
 	}
-	stoppingChildren.add(child);
+	const prev = stoppingChildren.get(child);
+	if (prev) {
+		if (!wantKillTree || prev.killTree) {
+			return;
+		}
+		prev.clearTimers();
+		stoppingChildren.delete(child);
+	}
 	const timers: ReturnType<typeof setTimeout>[] = [];
 	const clearTimers = () => {
 		for (const t of timers) { clearTimeout(t); }
 		timers.length = 0;
 	};
+	stoppingChildren.set(child, { killTree: wantKillTree, clearTimers });
 	child.once('exit', clearTimers);
 	child.once('close', clearTimers);
 	if (initialSignal === 'SIGINT' && escalateMs > 400) {
@@ -867,9 +890,28 @@ export async function capture(executable: string, args: readonly string[], token
 		return captureRemoteEngine(remoteTarget, executable, args, token, cwd, env);
 	}
 	const child = spawnEngine(executable, args, cwd, env);
-	let output = '';
+	const MAX_CAPTURE_BYTES = 16 * 1024 * 1024;
+	const chunks: Buffer[] = [];
+	let outputBytes = 0;
+	let truncated = false;
 	let error = '';
-	child.stdout.on('data', data => output += String(data));
+	child.stdout.on('data', (data: Buffer | string) => {
+		if (truncated) {
+			return;
+		}
+		const buf = Buffer.isBuffer(data) ? data : Buffer.from(String(data), 'utf8');
+		if (outputBytes + buf.byteLength > MAX_CAPTURE_BYTES) {
+			const remaining = MAX_CAPTURE_BYTES - outputBytes;
+			if (remaining > 0) {
+				chunks.push(buf.subarray(0, remaining));
+				outputBytes += remaining;
+			}
+			truncated = true;
+			return;
+		}
+		chunks.push(buf);
+		outputBytes += buf.byteLength;
+	});
 	child.stderr.on('data', data => error = (error + String(data)).slice(-8000));
 	const cancellation = token.onCancellationRequested(() => stopEngineWithFallback(child, 'SIGTERM', 1500));
 	child.stdin.end();
@@ -878,7 +920,7 @@ export async function capture(executable: string, args: readonly string[], token
 			child.on('error', reject);
 			child.on('close', code => token.isCancellationRequested ? reject(new vscode.CancellationError()) : code === 0 ? resolve() : reject(new Error(error || vscode.l10n.t('The engine exited with code {0}.', String(code)))));
 		});
-		return output;
+		return Buffer.concat(chunks, outputBytes).toString('utf8');
 	} finally {
 		cancellation.dispose();
 	}
@@ -982,7 +1024,9 @@ export class JsonLineClient implements vscode.Disposable {
 			this.queuedWriteBytes = 0;
 			for (const entry of this.pending.values()) { entry.reject(error); }
 			this.pending.clear();
-			for (const listener of this.listeners) { listener({ method: 'aexus/connectionClosed', params: { message: error.message } }); }
+			for (const listener of [...this.listeners]) {
+				try { listener({ method: 'aexus/connectionClosed', params: { message: error.message } }); } catch { /* isolate listener failure */ }
+			}
 			this.resolveClosed();
 		};
 		this.failConnection = fail;
@@ -1005,7 +1049,9 @@ export class JsonLineClient implements vscode.Disposable {
 				entry?.resolve(packet.result);
 			}
 		} else {
-			for (const listener of this.listeners) { listener(packet); }
+			for (const listener of [...this.listeners]) {
+				try { listener(packet); } catch { /* isolate listener failure */ }
+			}
 		}
 	}
 

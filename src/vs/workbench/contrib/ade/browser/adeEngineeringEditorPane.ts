@@ -32,6 +32,7 @@ import { ICommandService } from '../../../../platform/commands/common/commands.j
 import { IContextKey, IContextKeyService, RawContextKey } from '../../../../platform/contextkey/common/contextkey.js';
 import { IDialogService, IFileDialogService } from '../../../../platform/dialogs/common/dialogs.js';
 import { IEditorOptions } from '../../../../platform/editor/common/editor.js';
+import { IEnvironmentService } from '../../../../platform/environment/common/environment.js';
 import { IInstantiationService, ServiceIdentifier } from '../../../../platform/instantiation/common/instantiation.js';
 import { IMarkdownRendererService } from '../../../../platform/markdown/browser/markdownRenderer.js';
 import { IStorageService } from '../../../../platform/storage/common/storage.js';
@@ -41,6 +42,7 @@ import { EditorPane } from '../../../browser/parts/editor/editorPane.js';
 import { EditorInputCapabilities, IEditorOpenContext, IEditorSerializer, IUntypedEditorInput } from '../../../common/editor.js';
 import { EditorInput } from '../../../common/editor/editorInput.js';
 import { IEditorGroup } from '../../../services/editor/common/editorGroupsService.js';
+import { IEditorService } from '../../../services/editor/common/editorService.js';
 import { IChatService } from '../../chat/common/chatService/chatService.js';
 import {
 	ADE_CLOUD_HOSTS_MANAGE_COMMAND_ID,
@@ -89,10 +91,17 @@ import { AdeMissionPopovers } from './adeMissionPopovers.js';
 import { IAdeMissionService } from './adeMissionStore.js';
 import { IAdeSessionsService } from './adeSessionsService.js';
 import { AdeWhiteboardPopover } from './adeWhiteboardPopover.js';
+import {
+	AdeEngineeringBoardSubView,
+	AdeEngineeringSecretarySubView,
+	AdeEngineeringSubViewId,
+	IAdeEngineeringSubViewRenderState,
+} from './adeEngineeringSubViews.js';
 import './media/adeMissionCanvas.css';
 import './media/adeMissionEdges.css';
 import './media/adeMissionCards.css';
 import './media/adeMissionOverlays.css';
+import './media/adeEngineeringSubViews.css';
 
 export { AdePageVisibilityAnimationGuard, getMissionNodeSize, getRenderedOrchestrationNodeSize };
 export type { IAdePendingMissionNodeFocus };
@@ -104,6 +113,8 @@ const INTERACTING_IDLE_MS = 140;
 
 const sharedViewportMemory = new EngineeringViewportMemory();
 const sharedHistoryStore = new EngineeringHistoryStore();
+const sharedSubViewMemory = new Map<string, AdeEngineeringSubViewId>();
+const ENG_SUBVIEW_HEADER_HEIGHT = 40;
 
 /**
  * Analytical critically-damped spring integration ($\zeta = 1.0$, $\omega = 26$).
@@ -407,6 +418,8 @@ export class AdeEngineeringEditorPane extends EditorPane {
 	private readonly dialogService: IDialogService | undefined;
 	private readonly fileDialogService: IFileDialogService | undefined;
 	private readonly markdownRendererService: IMarkdownRendererService | undefined;
+	private readonly editorService: IEditorService | undefined;
+	private readonly environmentService: IEnvironmentService | undefined;
 	private readonly hostCatalog: AdeMissionHostCatalog;
 	private readonly contextUsageTracker: AdeProjectContextUsageTracker;
 	private readonly graphActions: AdeEngineeringGraphActions;
@@ -416,7 +429,17 @@ export class AdeEngineeringEditorPane extends EditorPane {
 
 	private readonly domDisposables = this._register(new DisposableStore());
 	private rootEl!: HTMLElement;
+	private subViewHeaderEl!: HTMLElement;
+	private headerMetaEl!: HTMLElement;
+	private subViewBtns = new Map<AdeEngineeringSubViewId, HTMLButtonElement>();
+	private subViewStackEl!: HTMLElement;
 	private bodyEl!: HTMLElement;
+	private secretaryPaneEl!: HTMLElement;
+	private boardPaneEl!: HTMLElement;
+	private secretarySubView: AdeEngineeringSecretarySubView | undefined;
+	private boardSubView: AdeEngineeringBoardSubView | undefined;
+	private activeSubView: AdeEngineeringSubViewId = 'map';
+	private lastContextUsageByAgentId = new Map<string, IAdeAgentContextUsage>();
 	private viewportEl!: HTMLElement;
 	private worldEl!: HTMLElement;
 	private emptyHintEl!: HTMLElement;
@@ -527,6 +550,8 @@ export class AdeEngineeringEditorPane extends EditorPane {
 		this.dialogService = tryGet(IDialogService);
 		this.fileDialogService = tryGet(IFileDialogService);
 		this.markdownRendererService = tryGet(IMarkdownRendererService);
+		this.editorService = tryGet(IEditorService);
+		this.environmentService = tryGet(IEnvironmentService);
 		const contextKeyService = tryGet(IContextKeyService);
 		this.canvasInputFocusKey = contextKeyService
 			? new RawContextKey<boolean>('adeCanvasInputFocus', false).bindTo(contextKeyService)
@@ -598,6 +623,7 @@ export class AdeEngineeringEditorPane extends EditorPane {
 				this.canvasInputFocusKey?.set(false);
 				this.inlineOptimisticWorkingUntil.clear();
 				this.flushCameraSpringToMemory(this.activeProjectId);
+				this.activeProjectId = undefined;
 				this.releaseXRayOverlay();
 				if (this.toastTimer !== undefined) {
 					clearTimeout(this.toastTimer);
@@ -743,7 +769,12 @@ export class AdeEngineeringEditorPane extends EditorPane {
 			tabIndex: 0,
 			'data-ade-project-canvas': 'true',
 		}));
-		this.bodyEl = append(this.rootEl, $('.ade-mission-body.ade-eng-body'));
+
+		// Engineering Top Sub-View Bar (`Secretary` | `Board` | `Map`)
+		this.buildSubViewHeaderDom();
+
+		this.subViewStackEl = append(this.rootEl, $('.ade-eng-subview-stack'));
+		this.bodyEl = append(this.subViewStackEl, $('.ade-mission-body.ade-eng-body'));
 		this.viewportEl = append(this.bodyEl, $('.ade-mission-viewport'));
 		this.mountViewportGridTile();
 		this.worldEl = append(this.viewportEl, $('.ade-mission-world.ade-eng-world'));
@@ -752,6 +783,15 @@ export class AdeEngineeringEditorPane extends EditorPane {
 
 		this.marqueeBoxEl = append(this.viewportEl, $('.ade-mission-marquee'));
 		this.marqueeBoxEl.hidden = true;
+
+		this.secretaryPaneEl = append(this.subViewStackEl, $('.ade-eng-subview-pane', {
+			'data-ade-eng-pane': 'secretary',
+		}));
+		this.secretaryPaneEl.hidden = true;
+		this.boardPaneEl = append(this.subViewStackEl, $('.ade-eng-subview-pane', {
+			'data-ade-eng-pane': 'board',
+		}));
+		this.boardPaneEl.hidden = true;
 
 		this.buildTopToolbarDom();
 		this.buildSearchAndToastDom();
@@ -904,7 +944,7 @@ export class AdeEngineeringEditorPane extends EditorPane {
 			},
 		}));
 
-		this.popovers = this._register(new AdeMissionPopovers(this.bodyEl, this.hostCatalog, {
+		this.popovers = this._register(new AdeMissionPopovers(this.subViewStackEl, this.hostCatalog, {
 			getProjectSnapshot: () => this.currentSnapshot,
 			onCreateAgent: input => this.graphActions.createAgent(input),
 			onEditAgent: input => this.graphActions.editAgent(input),
@@ -943,7 +983,7 @@ export class AdeEngineeringEditorPane extends EditorPane {
 			));
 
 			this.whiteboardPopover = this._register(new AdeWhiteboardPopover(
-				this.bodyEl,
+				this.subViewStackEl,
 				this.controlCenterService,
 				this.hostCatalog,
 				this.markdownRendererService,
@@ -951,6 +991,17 @@ export class AdeEngineeringEditorPane extends EditorPane {
 				{
 					getProjectId: () => this.activeProjectId,
 					getProjectSnapshot: () => this.currentSnapshot,
+					getWorkspaceRootUri: () => {
+						const pid = this.activeProjectId;
+						if (pid && this.projectsService) {
+							const page = this.projectsService.projectPages.find(p => p.projectId === pid);
+							if (page?.folderUri) {
+								return page.folderUri;
+							}
+						}
+						return this.projectsService?.selectedProject?.uri;
+					},
+					getTmpDirUri: () => (this.environmentService as (IEnvironmentService & { readonly tmpDir?: URI }) | undefined)?.tmpDir,
 					onFeedback: (msg, kind) => this.showFeedbackToast(msg, kind),
 					onDidMutateWhiteboard: () => {
 						if (this.activeProjectId) {
@@ -958,6 +1009,7 @@ export class AdeEngineeringEditorPane extends EditorPane {
 						}
 					},
 				},
+				this.editorService,
 			));
 		}
 
@@ -1025,8 +1077,224 @@ export class AdeEngineeringEditorPane extends EditorPane {
 			{ minZoom: MIN_ZOOM, maxZoom: MAX_ZOOM },
 		);
 
+		this.secretarySubView = this._register(new AdeEngineeringSecretarySubView(this.secretaryPaneEl, {
+			onOpenAgentChat: (agentId, side) => {
+				if (this.activeProjectId) {
+					void this.adeEditorService?.openAgent(agentId, { projectId: this.activeProjectId, side });
+				}
+			},
+			onSendInlinePrompt: (agentId, prompt) => {
+				void this.handleSendInlinePrompt(agentId, prompt);
+			},
+			onCancelInlinePrompt: agentId => {
+				void this.handleCancelInlinePrompt(agentId);
+			},
+			onCreateAgent: anchorEl => {
+				const leadId = this.currentSnapshot?.agents.find(a => a.is_top_role)?.agent_id;
+				this.openCreateAgentCascade({ anchorEl }, leadId);
+			},
+			onFocusAgentOnMap: agentId => {
+				this.setActiveSubView('map');
+				this.focusNode(agentId);
+			},
+			onSwitchToSubView: view => {
+				this.setActiveSubView(view);
+			},
+			onInspectTicketOnBoard: ticketId => {
+				this.setActiveSubView('board');
+				this.boardSubView?.selectAndInspectTicket(ticketId);
+			},
+			onInputFocusChange: focused => {
+				this.canvasInputFocusKey?.set(focused);
+			},
+		}));
+
+		this.boardSubView = this._register(new AdeEngineeringBoardSubView(
+			this.boardPaneEl,
+			this.controlCenterService,
+			{
+				onCreateWhiteboard: anchorEl => {
+					if (this.currentSnapshot && this.currentSnapshot.agents.length > 0) {
+						this.popovers.openCreateWhiteboardPopover(this.currentSnapshot, { anchorEl });
+					}
+				},
+				onOpenWhiteboard: (wb, anchorEl) => {
+					if (this.activeProjectId) {
+						void this.whiteboardPopover?.open(wb, anchorEl);
+					}
+				},
+				onRefreshProject: () => {
+					if (this.activeProjectId) {
+						void this.reloadAndRenderProject(this.activeProjectId, true, false);
+					}
+				},
+				onInputFocusChange: focused => {
+					this.canvasInputFocusKey?.set(focused);
+				},
+			},
+		));
+
 		this.bindKeyboardShortcuts();
 		this.syncTopToolbarLabels();
+		this.applyActiveSubViewVisibility();
+	}
+
+	private buildSubViewHeaderDom(): void {
+		this.subViewHeaderEl = append(this.rootEl, $('.ade-eng-subview-header', {
+			'data-ade-eng-subview-header': 'true',
+		}));
+
+		const left = append(this.subViewHeaderEl, $('.ade-eng-header-left'));
+		const tabs = append(left, $('.ade-eng-subview-tabs', {
+			role: 'tablist',
+			'aria-label': localize('adeEngSubViewsAria', "Engineering views"),
+		}));
+
+		this.subViewBtns.clear();
+		const specs: readonly { readonly id: AdeEngineeringSubViewId; readonly label: string; readonly icon: string }[] = [
+			{ id: 'secretary', label: 'Secretary', icon: 'briefcase' },
+			{ id: 'board', label: 'Board', icon: 'project' },
+			{ id: 'map', label: 'Map', icon: 'type-hierarchy' },
+		];
+		for (let idx = 0; idx < specs.length; idx++) {
+			const spec = specs[idx];
+			const btn = append(tabs, $('button.ade-eng-subview-btn', {
+				type: 'button',
+				role: 'tab',
+				tabindex: spec.id === this.activeSubView ? '0' : '-1',
+				'data-ade-eng-subview': spec.id,
+				'aria-selected': String(spec.id === this.activeSubView),
+			})) as HTMLButtonElement;
+			append(btn, $(`span.codicon.codicon-${spec.icon}`));
+			append(btn, $('span', {}, spec.label));
+			this.subViewBtns.set(spec.id, btn);
+			this.domDisposables.add(addDisposableListener(btn, EventType.CLICK, () => {
+				this.setActiveSubView(spec.id);
+			}));
+			this.domDisposables.add(addDisposableListener(btn, EventType.KEY_DOWN, (e: KeyboardEvent) => {
+				let targetIdx = -1;
+				if (e.key === 'ArrowRight') {
+					targetIdx = (idx + 1) % specs.length;
+				} else if (e.key === 'ArrowLeft') {
+					targetIdx = (idx - 1 + specs.length) % specs.length;
+				} else if (e.key === 'Home') {
+					targetIdx = 0;
+				} else if (e.key === 'End') {
+					targetIdx = specs.length - 1;
+				}
+				if (targetIdx !== -1) {
+					e.preventDefault();
+					const targetSpec = specs[targetIdx];
+					this.setActiveSubView(targetSpec.id);
+					this.subViewBtns.get(targetSpec.id)?.focus();
+				}
+			}));
+		}
+
+		const right = append(this.subViewHeaderEl, $('.ade-eng-header-right'));
+		this.headerMetaEl = append(right, $('span.ade-eng-header-meta', {}, ''));
+		const refreshBtn = append(right, $('button.ade-eng-header-refresh', {
+			type: 'button',
+			title: adeBi(localize('adeEngHeaderRefreshTip', "Refresh project data"), '刷新项目数据'),
+			'aria-label': localize('adeEngHeaderRefreshAria', "Refresh project"),
+		})) as HTMLButtonElement;
+		append(refreshBtn, $('span.codicon.codicon-refresh'));
+		this.domDisposables.add(addDisposableListener(refreshBtn, EventType.CLICK, () => {
+			if (this.activeProjectId) {
+				void this.reloadAndRenderProject(this.activeProjectId, true, false);
+			}
+		}));
+	}
+
+	public getActiveSubView(): AdeEngineeringSubViewId {
+		return this.activeSubView;
+	}
+
+	public setActiveSubView(view: AdeEngineeringSubViewId): void {
+		if (this.activeSubView === view) {
+			return;
+		}
+		if (this.activeSubView === 'map') {
+			this.releaseXRayOverlay();
+			if (this.searchBarEl && !this.searchBarEl.hidden) {
+				this.toggleSearchBar(false);
+			}
+			this.edgeHistoryPopover?.closeClickPopover();
+			this.edgeHistoryPopover?.hideHover();
+		}
+		this.popovers?.close('dismiss');
+		this.whiteboardPopover?.close();
+		this.canvasInputFocusKey?.set(false);
+
+		this.activeSubView = view;
+		if (this.activeProjectId) {
+			sharedSubViewMemory.set(this.activeProjectId, view);
+		}
+		this.applyActiveSubViewVisibility();
+		if (view === 'map') {
+			this.applyViewportTransform();
+			this.syncMinimap();
+		} else {
+			this.renderActiveNonMapSubView();
+		}
+	}
+
+	private applyActiveSubViewVisibility(): void {
+		const isMap = this.activeSubView === 'map';
+		const isSecretary = this.activeSubView === 'secretary';
+		const isBoard = this.activeSubView === 'board';
+
+		if (this.bodyEl) {
+			this.bodyEl.hidden = !isMap;
+		}
+		if (this.secretaryPaneEl) {
+			this.secretaryPaneEl.hidden = !isSecretary;
+		}
+		if (this.boardPaneEl) {
+			this.boardPaneEl.hidden = !isBoard;
+		}
+		for (const [id, btn] of this.subViewBtns.entries()) {
+			const active = id === this.activeSubView;
+			btn.classList.toggle('is-active', active);
+			btn.setAttribute('aria-selected', String(active));
+			btn.tabIndex = active ? 0 : -1;
+		}
+	}
+
+	private buildSubViewRenderState(): IAdeEngineeringSubViewRenderState {
+		const projectId = this.activeProjectId;
+		const projectName = (projectId ? this.projectsService?.getProjectPage?.(projectId)?.name : undefined)
+			?? this.currentSnapshot?.meta.name
+			?? '';
+		return {
+			projectName,
+			snapshot: this.currentSnapshot,
+			liveChatStateByAgentId: this.liveChatStateByAgentId,
+			contextUsageByAgentId: this.lastContextUsageByAgentId,
+		};
+	}
+
+	private syncHeaderProjectSummary(_projectName: string, snapshot: IAdeProjectSnapshot | undefined): void {
+		if (this.headerMetaEl) {
+			if (!snapshot) {
+				this.headerMetaEl.textContent = '';
+			} else {
+				const agN = snapshot.agents.length;
+				const tkN = snapshot.tickets.filter(t => t.status === 'active').length;
+				this.headerMetaEl.textContent = adeBi(
+					localize('adeEngHeaderMetaEn', "{0} agents · {1} tickets", agN, tkN),
+					`${agN} 成员 · ${tkN} 工单`,
+				);
+			}
+		}
+	}
+
+	private renderActiveNonMapSubView(): void {
+		if (this.activeSubView === 'secretary') {
+			this.secretarySubView?.render(this.buildSubViewRenderState());
+		} else if (this.activeSubView === 'board') {
+			this.boardSubView?.render(this.buildSubViewRenderState());
+		}
 	}
 
 	private buildTopToolbarDom(): void {
@@ -1209,7 +1477,7 @@ export class AdeEngineeringEditorPane extends EditorPane {
 		}));
 		this.xrayHudEl.hidden = true;
 
-		this.toastEl = append(this.bodyEl, $('.ade-canvas-feedback-toast'));
+		this.toastEl = append(this.subViewStackEl ?? this.bodyEl, $('.ade-canvas-feedback-toast'));
 		this.toastEl.hidden = true;
 	}
 
@@ -1251,8 +1519,11 @@ export class AdeEngineeringEditorPane extends EditorPane {
 	private bindKeyboardShortcuts(): void {
 		const win = getWindow(this.rootEl);
 
-		// Capture-phase Hold-Space X-Ray overlay + Digit1..9/Numpad1..9 quick split-open
+		// Capture-phase Hold-Space X-Ray overlay + Digit1..9/Numpad1..9 quick split-open (Map sub-view only)
 		this.domDisposables.add(addDisposableListener(this.rootEl, EventType.KEY_DOWN, (e: KeyboardEvent) => {
+			if (this.activeSubView !== 'map') {
+				return;
+			}
 			const target = e.target;
 			const isTextInput = isHTMLElement(target) && Boolean(target.closest('input, textarea, select, [contenteditable="true"], .ade-mission-emp-popover'));
 			if (e.code === 'Space' && !e.ctrlKey && !e.metaKey && !e.altKey) {
@@ -1343,6 +1614,10 @@ export class AdeEngineeringEditorPane extends EditorPane {
 				if (this.selectedNodeIds.size > 0 || this.selectedEdgePairKey) {
 					this.setSelectedNodesAndEdge(new Set(), undefined);
 				}
+				return;
+			}
+
+			if (this.activeSubView !== 'map') {
 				return;
 			}
 
@@ -1443,11 +1718,20 @@ export class AdeEngineeringEditorPane extends EditorPane {
 				}
 			}
 			this.minimap?.syncGraph([], [], this.livePositions, this.selectedNodeIds);
+			this.canvasInputFocusKey?.set(false);
+			this.secretarySubView?.resetForProject(nextProjectId);
+			this.boardSubView?.resetForProject(nextProjectId);
+			const restoredSubView = sharedSubViewMemory.get(nextProjectId) ?? 'map';
+			this.activeSubView = restoredSubView;
+			this.applyActiveSubViewVisibility();
+			const initialName = this.projectsService?.getProjectPage?.(nextProjectId)?.name ?? '';
 			if (this.projectTitleBadgeEl) {
-				this.projectTitleBadgeEl.textContent = this.projectsService?.getProjectPage?.(nextProjectId)?.name ?? '';
+				this.projectTitleBadgeEl.textContent = initialName;
 				this.projectTitleBadgeEl.title = '';
 			}
+			this.syncHeaderProjectSummary(initialName, undefined);
 			this.syncTopToolbarLabels();
+			this.renderActiveNonMapSubView();
 		} else {
 			this.activeProjectId = nextProjectId;
 		}
@@ -1520,6 +1804,9 @@ export class AdeEngineeringEditorPane extends EditorPane {
 		this.edgeHistoryPopover?.closeClickPopover();
 		this.edgeHistoryPopover?.hideHover();
 		this.whiteboardPopover?.close();
+		this.canvasInputFocusKey?.set(false);
+		this.secretarySubView?.resetForProject(undefined);
+		this.boardSubView?.resetForProject(undefined);
 		this.activeProjectId = undefined;
 		this.currentSnapshot = undefined;
 		this.currentNodes = [];
@@ -1535,7 +1822,7 @@ export class AdeEngineeringEditorPane extends EditorPane {
 
 	override layout(dimension: Dimension): void {
 		this.viewportWidth = Math.max(200, dimension.width);
-		this.viewportHeight = Math.max(160, dimension.height);
+		this.viewportHeight = Math.max(160, dimension.height - ENG_SUBVIEW_HEADER_HEIGHT);
 		this.applyViewportTransform();
 	}
 
@@ -1553,7 +1840,7 @@ export class AdeEngineeringEditorPane extends EditorPane {
 
 	private async reloadAndRenderProject(projectId: string, forceRefresh: boolean, forceDomRebuild: boolean): Promise<void> {
 		const snap = await this.loadSnapshotForProject(projectId, forceRefresh);
-		if (!snap || this.activeProjectId !== projectId || snap.meta.project_id !== projectId) {
+		if (this._store.isDisposed || !snap || this.activeProjectId !== projectId || snap.meta.project_id !== projectId) {
 			return;
 		}
 		if (forceDomRebuild || this.currentSnapshot !== snap) {
@@ -1572,6 +1859,7 @@ export class AdeEngineeringEditorPane extends EditorPane {
 			this.projectTitleBadgeEl.textContent = pageName;
 			this.projectTitleBadgeEl.title = snapshot.meta.folder_uri;
 		}
+		this.syncHeaderProjectSummary(pageName, snapshot);
 
 		const deptColors: Record<string, string | undefined> = {};
 		for (const d of snapshot.departments) {
@@ -1659,6 +1947,7 @@ export class AdeEngineeringEditorPane extends EditorPane {
 			}
 			contextUsageByAgentId.set(a.agent_id, usage);
 		}
+		this.lastContextUsageByAgentId = contextUsageByAgentId;
 		this.lastWorkingAgentsSig = workingAgentIds.join(',');
 
 		this.hostCatalog.prewarmOrchestrationHosts(graph.nodes, () => {
@@ -1703,6 +1992,7 @@ export class AdeEngineeringEditorPane extends EditorPane {
 		if (this.whiteboardPopover?.isOpen()) {
 			this.whiteboardPopover.notifyProjectSnapshotChanged();
 		}
+		this.renderActiveNonMapSubView();
 	}
 
 	private syncMinimap(): void {
@@ -2077,11 +2367,15 @@ export class AdeEngineeringEditorPane extends EditorPane {
 			}
 			contextUsageByAgentId.set(a.agent_id, usage);
 		}
+		this.lastContextUsageByAgentId = contextUsageByAgentId;
 		this.renderer.patchStaffContextUsage(contextUsageByAgentId, this.liveChatStateByAgentId);
 		const nextWorkingSig = workingAgentIds.join(',');
 		if (nextWorkingSig !== this.lastWorkingAgentsSig) {
 			this.lastWorkingAgentsSig = nextWorkingSig;
 			this.syncMinimap();
+		}
+		if (this.activeSubView === 'secretary') {
+			this.renderActiveNonMapSubView();
 		}
 	}
 
@@ -2170,6 +2464,9 @@ export class AdeEngineeringEditorPane extends EditorPane {
 	}
 
 	focusNode(nodeId: string, opts?: Omit<IAdePendingMissionNodeFocus, 'nodeId'>): void {
+		if (this.activeSubView !== 'map') {
+			this.setActiveSubView('map');
+		}
 		const node = this.currentNodes.find(n => n.id === nodeId);
 		const pos = this.livePositions.get(nodeId);
 		if (!node || !pos) {

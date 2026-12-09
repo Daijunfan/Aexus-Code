@@ -53,24 +53,13 @@ export function registerCloudTransportBridge(bridge: CloudTransportBridge): void
 	cloudTransportBridge = bridge;
 }
 
-const ADE_CONTROL_ENV_KEY_SET = new Set<string>([
-	'ADE_AGENT_TOKEN',
-	'ADE_CONTROL_SOCKET',
-	'ADE_CONTROL_ENDPOINT',
-	'ADE_CONTROL_BRIDGE_FILE',
-	'ADE_REMOTE_CLI_BIN_DIR',
-	'ADE_CLI_CMD',
-]);
+import { stripAdeControlEnv } from './agentEnvIsolation';
+import { promisify } from 'node:util';
+
+const gunzipAsync = promisify(zlib.gunzip);
 
 function stripLocalAdeControlEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-	const cleaned: NodeJS.ProcessEnv = {};
-	for (const [k, v] of Object.entries(env)) {
-		const upper = k.toUpperCase();
-		if (!ADE_CONTROL_ENV_KEY_SET.has(upper) && !upper.startsWith('AEXUS_ADE_') && !upper.startsWith('ADE_CONTROL_')) {
-			cleaned[k] = v;
-		}
-	}
-	return cleaned;
+	return stripAdeControlEnv(env);
 }
 
 function makeCancellationError(): Error {
@@ -234,7 +223,7 @@ export function posixQuote(value: string): string {
 }
 
 export function psSingleQuote(value: string): string {
-	return `'${value.replace(/'/g, `''`)}'`;
+	return `'${value.replace(/['\u2018\u2019\u201a\u201b]/g, '$&$&')}'`;
 }
 
 export function encodePowerShellCommand(script: string): string {
@@ -724,15 +713,21 @@ export function buildPosixRemoteExecCommand(
 	options?: RemoteExecOptions,
 ): string {
 	const lines: string[] = [buildPosixPathAugmentSnippet()];
-	if (extraEnv) {
-		for (const [k, v] of Object.entries(extraEnv)) {
-			if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) {
-				lines.push(`export ${k}=${posixQuote(v)}`);
-			}
+	const secretEnvFile = extraEnv?.AEXUS_REMOTE_SECRET_ENV_FILE?.trim();
+	const inlineEntries = extraEnv
+		? Object.entries(extraEnv).filter(([k]) => k !== 'AEXUS_REMOTE_SECRET_ENV_FILE' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(k))
+		: [];
+	if (secretEnvFile) {
+		const qSecret = posixQuote(secretEnvFile);
+		lines.push(`if [ -f ${qSecret} ]; then . ${qSecret}; rm -f -- ${qSecret} 2>/dev/null || true; fi`);
+	}
+	if (inlineEntries.length > 0) {
+		for (const [k, v] of inlineEntries) {
+			lines.push(`export ${k}=${posixQuote(v)}`);
 		}
-		if (extraEnv.ADE_AGENT_TOKEN && extraEnv.ADE_REMOTE_CLI_BIN_DIR) {
-			lines.push(`[ -d "$ADE_REMOTE_CLI_BIN_DIR" ] && export PATH="$ADE_REMOTE_CLI_BIN_DIR:$PATH"`);
-		}
+	}
+	if (extraEnv?.ADE_REMOTE_CLI_BIN_DIR) {
+		lines.push(`[ -n "$ADE_AGENT_TOKEN" ] && [ -d "$ADE_REMOTE_CLI_BIN_DIR" ] && export PATH="$ADE_REMOTE_CLI_BIN_DIR:$PATH"`);
 	}
 	if (cwd?.trim()) {
 		const qCwd = posixQuote(cwd.trim());
@@ -794,15 +789,17 @@ export function buildPosixRemoteExecCommand(
 			`date +%s > "$_aex_dir/started.at" 2>/dev/null || true`,
 			buildPosixPathAugmentSnippet(),
 		];
-		if (extraEnv) {
-			for (const [k, v] of Object.entries(extraEnv)) {
-				if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) {
-					runnerLines.push(`export ${k}=${posixQuote(v)}`);
-				}
+		if (secretEnvFile) {
+			const qSecret = posixQuote(secretEnvFile);
+			runnerLines.push(`if [ -f ${qSecret} ]; then . ${qSecret}; rm -f -- ${qSecret} 2>/dev/null || true; fi`);
+		}
+		if (inlineEntries.length > 0) {
+			for (const [k, v] of inlineEntries) {
+				runnerLines.push(`export ${k}=${posixQuote(v)}`);
 			}
-			if (extraEnv.ADE_AGENT_TOKEN && extraEnv.ADE_REMOTE_CLI_BIN_DIR) {
-				runnerLines.push(`[ -d "$ADE_REMOTE_CLI_BIN_DIR" ] && export PATH="$ADE_REMOTE_CLI_BIN_DIR:$PATH"`);
-			}
+		}
+		if (extraEnv?.ADE_REMOTE_CLI_BIN_DIR) {
+			runnerLines.push(`[ -n "$ADE_AGENT_TOKEN" ] && [ -d "$ADE_REMOTE_CLI_BIN_DIR" ] && export PATH="$ADE_REMOTE_CLI_BIN_DIR:$PATH"`);
 		}
 		if (cwd?.trim()) {
 			const qCwd = posixQuote(cwd.trim());
@@ -842,7 +839,7 @@ export function buildPosixRemoteExecCommand(
 		const attachEnvLines: string[] = [];
 		if (extraEnv) {
 			for (const [k, v] of Object.entries(extraEnv)) {
-				if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) {
+				if (k !== 'AEXUS_REMOTE_SECRET_ENV_FILE' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) {
 					attachEnvLines.push(`export ${k}=${posixQuote(v)}`);
 				}
 			}
@@ -860,15 +857,35 @@ export function buildPosixRemoteExecCommand(
 			`fi`,
 			...(options.attachOnly
 				? [
+					...(secretEnvFile ? [`rm -f -- ${posixQuote(secretEnvFile)} 2>/dev/null || true`] : []),
 					`if [ "$_aex_alive" -eq 0 ] && [ ! -f "$_aex_sdir/exit.code" ]; then`,
 					`  exit 44`,
 					`fi`,
 				]
 				: [
-					`mkdir -p "$_aex_sdir"`,
+					`umask 077`,
+					`mkdir -p -m 700 "$_aex_base"`,
+					`_aex_lock="$_aex_base/${safeId}.lock"`,
+					`_aex_lock_i=0`,
+					`while ! mkdir "$_aex_lock" 2>/dev/null; do`,
+					`  _aex_lock_i=$((_aex_lock_i + 1))`,
+					`  if [ "$_aex_lock_i" -ge 50 ]; then rmdir "$_aex_lock" 2>/dev/null || true; break; fi`,
+					`  sleep 0.1`,
+					`done`,
+					`mkdir -p -m 700 "$_aex_sdir"`,
+					`chmod 700 "$_aex_sdir" 2>/dev/null || true`,
+					`_aex_alive=0`,
+					`if [ -f "$_aex_sdir/agent.pid" ]; then`,
+					`  _aex_oldpid=$(tr -d ' \\t\\r\\n' < "$_aex_sdir/agent.pid" 2>/dev/null || true)`,
+					`  if [ -n "$_aex_oldpid" ] && kill -0 "$_aex_oldpid" 2>/dev/null; then _aex_alive=1; fi`,
+					`fi`,
+					`if [ "$_aex_alive" -eq 0 ] && [ -f "$_aex_sdir/runner.pid" ]; then`,
+					`  _aex_oldrun=$(tr -d ' \\t\\r\\n' < "$_aex_sdir/runner.pid" 2>/dev/null || true)`,
+					`  if [ -n "$_aex_oldrun" ] && kill -0 "$_aex_oldrun" 2>/dev/null; then _aex_alive=1; fi`,
+					`fi`,
 					`if [ "$_aex_alive" -eq 0 ] && [ ! -f "$_aex_sdir/exit.code" ]; then`,
 					`  rm -f "$_aex_sdir/in.fifo" "$_aex_sdir/out.log" "$_aex_sdir/err.log" "$_aex_sdir/exit.code" "$_aex_sdir/exit.code.tmp" "$_aex_sdir/agent.pid" "$_aex_sdir/agent.pgid" "$_aex_sdir/runner.pid" "$_aex_sdir/started.at" "$_aex_sdir/run.sh"`,
-					`  mkfifo "$_aex_sdir/in.fifo"`,
+					`  mkfifo -m 600 "$_aex_sdir/in.fifo"`,
 					`  : > "$_aex_sdir/out.log"`,
 					`  : > "$_aex_sdir/err.log"`,
 					`  printf '%s' ${posixQuote(runnerScript)} > "$_aex_sdir/run.sh"`,
@@ -879,7 +896,14 @@ export function buildPosixRemoteExecCommand(
 					`  else`,
 					`    nohup sh "$_aex_sdir/run.sh" "$_aex_sdir" </dev/null >/dev/null 2>&1 &`,
 					`  fi`,
+					`  _aex_sp=0`,
+					`  while [ ! -f "$_aex_sdir/runner.pid" ] && [ ! -f "$_aex_sdir/agent.pid" ] && [ ! -f "$_aex_sdir/exit.code" ] && [ "$_aex_sp" -lt 20 ]; do`,
+					`    _aex_sp=$((_aex_sp + 1))`,
+					`    sleep 0.05`,
+					`  done`,
+					...(secretEnvFile ? [`else`, `  rm -f -- ${posixQuote(secretEnvFile)} 2>/dev/null || true`] : []),
 					`fi`,
+					`rmdir "$_aex_lock" 2>/dev/null || true`,
 				]),
 			// Fast-path when reattaching to a persistent session that already completed while SSH was disconnected:
 			// flush remaining bytes cleanly without opening in.fifo or spawning tail -f, and only delete $_aex_sdir
@@ -978,23 +1002,30 @@ export function buildWindowsRemoteExecCommand(
 		`) | Where-Object { $_ -and (Test-Path -LiteralPath $_) }`,
 		`if ($_dirs.Count -gt 0) { $env:Path = (($_dirs -join ';') + ';' + $env:Path) }`,
 	];
+	const winSecretEnvFile = extraEnv?.AEXUS_REMOTE_SECRET_ENV_FILE?.trim();
+	if (winSecretEnvFile) {
+		psLines.push(
+			`$_sf = ${psSingleQuote(winSecretEnvFile)}`,
+			`if (Test-Path -LiteralPath $_sf -PathType Leaf) { try { $_sObj = Get-Content -LiteralPath $_sf -Raw -Encoding UTF8 | ConvertFrom-Json; foreach ($_p in $_sObj.PSObject.Properties) { if ($_p.Name -match '^[A-Za-z_][A-Za-z0-9_]*$') { [Environment]::SetEnvironmentVariable($_p.Name, [string]$_p.Value, 'Process') } } } finally { Remove-Item -LiteralPath $_sf -Force -ErrorAction SilentlyContinue } }`,
+		);
+	}
 	if (extraEnv) {
 		for (const [k, v] of Object.entries(extraEnv)) {
-			if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) {
+			if (k !== 'AEXUS_REMOTE_SECRET_ENV_FILE' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) {
 				psLines.push(`$env:${k} = ${psSingleQuote(v)}`);
 			}
 		}
-		if (extraEnv.ADE_AGENT_TOKEN && extraEnv.ADE_REMOTE_CLI_BIN_DIR) {
-			psLines.push(`if (Test-Path -LiteralPath $env:ADE_REMOTE_CLI_BIN_DIR) { $env:Path = "$env:ADE_REMOTE_CLI_BIN_DIR;$env:Path" }`);
+		if (extraEnv.ADE_REMOTE_CLI_BIN_DIR) {
+			psLines.push(`if ($env:ADE_AGENT_TOKEN -and (Test-Path -LiteralPath $env:ADE_REMOTE_CLI_BIN_DIR)) { $env:Path = "$env:ADE_REMOTE_CLI_BIN_DIR;$env:Path" }`);
 		}
 	}
 	if (cwd?.trim()) {
 		psLines.push(`Set-Location -LiteralPath ${psSingleQuote(cwd.trim())}`);
 	}
 	if (options?.killOnStdinClose) {
-		// Background watcher terminates the process tree cleanly if the SSH channel disconnects
+		// Background watcher in its own dedicated PowerShell Runspace (avoids ThreadPool DefaultRunspace=null fault on PS 5.1 & PS 7+)
 		psLines.push(
-			`[void][Threading.Tasks.Task]::Run([Action]{ try { $s = [Console]::OpenStandardInput(); $b = New-Object byte[] 256; while ($s.Read($b, 0, $b.Length) -gt 0) {} } catch {} try { [Diagnostics.Process]::GetCurrentProcess().Kill($true) } catch { [Environment]::Exit(0) } })`,
+			`$_wPs = [PowerShell]::Create(); [void]$_wPs.AddScript({ param($targetPid) try { $s = [Console]::OpenStandardInput(); $b = New-Object byte[] 256; while ($s.Read($b, 0, $b.Length) -gt 0) {} } catch {} try { & taskkill.exe /T /F /PID $targetPid 2>$null | Out-Null } catch {} try { Stop-Process -Id $targetPid -Force -ErrorAction SilentlyContinue } catch {} }).AddArgument($PID); [void]$_wPs.BeginInvoke()`,
 		);
 	}
 	const psArgsArray = args.length > 0
@@ -1021,7 +1052,7 @@ export function buildWindowsRemoteExecCommand(
 		`& $_exe @_args`,
 		`exit $LASTEXITCODE`,
 	);
-	return `powershell -NoLogo -NoProfile -NonInteractive -EncodedCommand ${encodePowerShellCommand(psLines.join('; '))}`;
+	return `powershell -NoLogo -NoProfile -NonInteractive -EncodedCommand ${encodePowerShellCommand(psLines.join('\n'))}`;
 }
 
 export async function buildSshBaseArgs(
@@ -1085,12 +1116,18 @@ export function spawnRemoteEngine(
 	options?: RemoteExecOptions,
 ): cp.ChildProcessWithoutNullStreams {
 	const remoteEnv: Record<string, string> = { ...extractForwardableRemoteEnv(env) };
-	if (env?.ADE_AGENT_TOKEN?.trim()) {
-		const endpoint = env.ADE_CONTROL_ENDPOINT?.trim();
-		const bridgeFile = env.ADE_CONTROL_BRIDGE_FILE?.trim();
-		const remoteBinDir = env.ADE_REMOTE_CLI_BIN_DIR?.trim();
+	const secretFile = env?.AEXUS_REMOTE_SECRET_ENV_FILE?.trim();
+	if (secretFile) {
+		remoteEnv.AEXUS_REMOTE_SECRET_ENV_FILE = secretFile;
+	}
+	if (env?.ADE_AGENT_TOKEN?.trim() || secretFile) {
+		const endpoint = env?.ADE_CONTROL_ENDPOINT?.trim();
+		const bridgeFile = env?.ADE_CONTROL_BRIDGE_FILE?.trim();
+		const remoteBinDir = env?.ADE_REMOTE_CLI_BIN_DIR?.trim();
 		if (endpoint || bridgeFile) {
-			remoteEnv.ADE_AGENT_TOKEN = env.ADE_AGENT_TOKEN.trim();
+			if (env?.ADE_AGENT_TOKEN?.trim() && !secretFile) {
+				remoteEnv.ADE_AGENT_TOKEN = env.ADE_AGENT_TOKEN.trim();
+			}
 			if (endpoint) { remoteEnv.ADE_CONTROL_ENDPOINT = endpoint; }
 			if (bridgeFile) { remoteEnv.ADE_CONTROL_BRIDGE_FILE = bridgeFile; }
 			if (remoteBinDir) { remoteEnv.ADE_REMOTE_CLI_BIN_DIR = remoteBinDir; }
@@ -1128,13 +1165,65 @@ export function spawnRemoteEngine(
 	}
 	sshArgs.push('--', target.alias, remoteCmd);
 
-	return cp.spawn(process.execPath, [path.join(__dirname, 'engineProcess.js'), sshExe, ...sshArgs], {
+	const child = cp.spawn(process.execPath, [path.join(__dirname, 'engineProcess.js'), sshExe, ...sshArgs], {
 		cwd: os.homedir(),
 		env: { ...buildLocalSshEnv(), ELECTRON_RUN_AS_NODE: '1' },
 		windowsHide: true,
 		detached: process.platform !== 'win32',
 		stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
 	}) as cp.ChildProcessWithoutNullStreams;
+	child.stdin.on('error', () => { /* handled by child close/error */ });
+	return child;
+}
+
+/**
+ * Stages sensitive environment variables (`ADE_AGENT_TOKEN`, `CLINE_API_KEY`, server passwords)
+ * into a `0600` one-shot file on the remote host over SSH stdin (NEVER in `argv`), returning the
+ * remote file path to pass via `AEXUS_REMOTE_SECRET_ENV_FILE`.
+ */
+export async function stageRemoteSecretEnvFile(
+	target: CloudHostTarget,
+	secrets: Readonly<Record<string, string | undefined>>,
+): Promise<string | undefined> {
+	const entries = Object.entries(secrets).filter(
+		(pair): pair is [string, string] => /^[A-Za-z_][A-Za-z0-9_]*$/.test(pair[0]) && typeof pair[1] === 'string' && pair[1].length > 0,
+	);
+	if (entries.length === 0) {
+		return undefined;
+	}
+	const fileId = crypto.randomBytes(12).toString('hex');
+	if (target.os === 'windows') {
+		const payload = JSON.stringify(Object.fromEntries(entries));
+		const winScript = [
+			`$ErrorActionPreference = 'Stop'`,
+			`$_u8 = [Text.UTF8Encoding]::new($false)`,
+			`[Console]::InputEncoding = $_u8`,
+			`$sid = '*' + ([Security.Principal.WindowsIdentity]::GetCurrent()).User.Value`,
+			`$dir = Join-Path $env:USERPROFILE '.aexus-code\\remote-env'`,
+			`New-Item -ItemType Directory -Path $dir -Force | Out-Null`,
+			`try { & icacls.exe $dir /inheritance:r /grant:r "$($sid):(OI)(CI)F" 2>$null | Out-Null } catch {}`,
+			`$dest = Join-Path $dir 'env-${fileId}.json'`,
+			`$text = [Console]::In.ReadToEnd()`,
+			`[IO.File]::WriteAllText($dest, $text, $_u8)`,
+			`try { & icacls.exe $dest /inheritance:r /grant:r "$($sid):(R,W)" 2>$null | Out-Null } catch {}`,
+			`Write-Output $dest`,
+		].join('\n');
+		const res = await execRemoteShell(target, '', winScript, { stdin: payload, timeoutMs: 12_000 }).catch(() => undefined);
+		return res && res.code === 0 ? res.stdout.toString('utf8').trim().split(/\r?\n/).pop() || undefined : undefined;
+	}
+	const payload = entries.map(([k, v]) => `export ${k}=${posixQuote(v)}\n`).join('');
+	const posixScript = [
+		`set -e`,
+		`umask 077`,
+		`dir="$HOME/.aexus-code/remote-env"`,
+		`mkdir -p -m 700 "$dir"`,
+		`dest="$dir/env-${fileId}.sh"`,
+		`cat > "$dest"`,
+		`chmod 600 "$dest" 2>/dev/null || true`,
+		`printf '%s\\n' "$dest"`,
+	].join('\n');
+	const res = await execRemoteShell(target, posixScript, '', { stdin: payload, timeoutMs: 12_000 }).catch(() => undefined);
+	return res && res.code === 0 ? res.stdout.toString('utf8').trim().split(/\r?\n/).pop() || undefined : undefined;
 }
 
 /**
@@ -1383,12 +1472,18 @@ export async function captureRemoteEngine(
 	timeoutMs = 20_000,
 ): Promise<string> {
 	const remoteEnv: Record<string, string> = { ...extractForwardableRemoteEnv(env) };
-	if (env?.ADE_AGENT_TOKEN?.trim()) {
-		const endpoint = env.ADE_CONTROL_ENDPOINT?.trim();
-		const bridgeFile = env.ADE_CONTROL_BRIDGE_FILE?.trim();
-		const remoteBinDir = env.ADE_REMOTE_CLI_BIN_DIR?.trim();
+	const secretFile = env?.AEXUS_REMOTE_SECRET_ENV_FILE?.trim();
+	if (secretFile) {
+		remoteEnv.AEXUS_REMOTE_SECRET_ENV_FILE = secretFile;
+	}
+	if (env?.ADE_AGENT_TOKEN?.trim() || secretFile) {
+		const endpoint = env?.ADE_CONTROL_ENDPOINT?.trim();
+		const bridgeFile = env?.ADE_CONTROL_BRIDGE_FILE?.trim();
+		const remoteBinDir = env?.ADE_REMOTE_CLI_BIN_DIR?.trim();
 		if (endpoint || bridgeFile) {
-			remoteEnv.ADE_AGENT_TOKEN = env.ADE_AGENT_TOKEN.trim();
+			if (env?.ADE_AGENT_TOKEN?.trim() && !secretFile) {
+				remoteEnv.ADE_AGENT_TOKEN = env.ADE_AGENT_TOKEN.trim();
+			}
 			if (endpoint) { remoteEnv.ADE_CONTROL_ENDPOINT = endpoint; }
 			if (bridgeFile) { remoteEnv.ADE_CONTROL_BRIDGE_FILE = bridgeFile; }
 			if (remoteBinDir) { remoteEnv.ADE_REMOTE_CLI_BIN_DIR = remoteBinDir; }
@@ -1647,9 +1742,10 @@ export async function resolveRemoteRealpath(
 		`} catch { Write-Output $p }`,
 	].join('; ');
 	const epochAtStart = cacheEpoch;
+	// Do NOT bind shared singleflight SSH execution to Caller A's token so Caller A cancelling never poisons Caller B.
 	const task = (async (): Promise<string | undefined> => {
 		try {
-			const res = await execRemoteShell(target, posixScript, winScript, { timeoutMs: 8_000, token });
+			const res = await execRemoteShell(target, posixScript, winScript, { timeoutMs: 8_000 });
 			const resolved = res.code === 0 ? res.stdout.toString('utf8').trim().split(/\r?\n/).pop()?.trim() || undefined : undefined;
 			if (cacheEpoch === epochAtStart) {
 				if (remoteRealpathCache.size > 500) {
@@ -1667,7 +1763,22 @@ export async function resolveRemoteRealpath(
 		}
 	});
 	remoteRealpathPending.set(cacheKey, task);
-	return task;
+	if (!token) {
+		return task;
+	}
+	if (token.isCancellationRequested) {
+		return undefined;
+	}
+	return new Promise<string | undefined>(resolve => {
+		const sub = token.onCancellationRequested(() => {
+			sub.dispose();
+			resolve(undefined);
+		});
+		void task.then(
+			val => { sub.dispose(); resolve(val); },
+			() => { sub.dispose(); resolve(undefined); },
+		);
+	});
 }
 
 function putRemoteTranscriptCache(cacheKey: string, mtime: string, size: number, content: string): void {
@@ -1734,9 +1845,9 @@ export async function readRemoteFileCached(
 	const posixScript = [
 		`p=${qPath}`,
 		`[ -f "$p" ] || exit 2`,
-		`_sig=$(stat -c '%Y:%s' -- "$p" 2>/dev/null || stat -f '%m:%z' -- "$p" 2>/dev/null || echo '0:0')`,
+		`_sig=$(stat -c '%Y:%s' -- "$p" 2>/dev/null || stat -f '%m:%z' -- "$p" 2>/dev/null || echo '')`,
 		`_prev=${qPrevSig}`,
-		`if [ -n "$_prev" ] && [ "$_sig" = "$_prev" ]; then printf '__AEX_UNCHANGED__\\n'; exit 0; fi`,
+		`if [ -n "$_sig" ] && [ -n "$_prev" ] && [ "$_sig" = "$_prev" ]; then printf '__AEX_UNCHANGED__\\n'; exit 0; fi`,
 		`_sz="\${_sig#*:}"`,
 		`if [ "\${_sz:-0}" -ge ${REMOTE_GZIP_THRESHOLD_BYTES} ] 2>/dev/null && command -v gzip >/dev/null 2>&1; then`,
 		`  printf '__AEX_STAT__:%s:gz\\n' "$_sig"`,
@@ -1769,11 +1880,11 @@ export async function readRemoteFileCached(
 	].join('; ');
 
 	const epochAtStart = cacheEpoch;
+	// Do NOT bind shared singleflight SSH execution to Caller A's token so Caller A cancelling never poisons Caller B.
 	const task = (async (): Promise<string | undefined> => {
 		try {
 			const res = await execRemoteShell(target, posixScript, winScript, {
 				timeoutMs: options?.timeoutMs ?? 20_000,
-				token: options?.token,
 			});
 			if (res.code !== 0) {
 				return undefined;
@@ -1798,14 +1909,14 @@ export async function readRemoteFileCached(
 				const bodyBuf = nlIdx >= 0 ? rawBuf.subarray(nlIdx + 1) : Buffer.alloc(0);
 				let content: string;
 				if (mode === 'gz') {
-					content = zlib.gunzipSync(bodyBuf).toString('utf8');
+					content = (await gunzipAsync(bodyBuf)).toString('utf8');
 				} else if (mode === 'gzb64') {
 					const gzBytes = Buffer.from(bodyBuf.toString('utf8').replace(/\s+/g, ''), 'base64');
-					content = zlib.gunzipSync(gzBytes).toString('utf8');
+					content = (await gunzipAsync(gzBytes)).toString('utf8');
 				} else {
 					content = bodyBuf.toString('utf8');
 				}
-				if (cacheEpoch === epochAtStart) {
+				if (cacheEpoch === epochAtStart && sigPart && sigPart !== '0:0') {
 					putRemoteTranscriptCache(cacheKey, mtime, size, content);
 				}
 				return content;
@@ -1821,7 +1932,23 @@ export async function readRemoteFileCached(
 	});
 
 	remoteTranscriptPending.set(cacheKey, task);
-	return task;
+	const callerToken = options?.token;
+	if (!callerToken) {
+		return task;
+	}
+	if (callerToken.isCancellationRequested) {
+		return undefined;
+	}
+	return new Promise<string | undefined>(resolve => {
+		const sub = callerToken.onCancellationRequested(() => {
+			sub.dispose();
+			resolve(undefined);
+		});
+		void task.then(
+			val => { sub.dispose(); resolve(val); },
+			() => { sub.dispose(); resolve(undefined); },
+		);
+	});
 }
 
 export async function readRemoteTextFile(
@@ -1951,8 +2078,19 @@ export async function stageLocalFileToRemote(
 		const res = await execRemoteShell(target, '', ps, { stdin: Buffer.from(b64, 'utf8'), timeoutMs: 25_000, token });
 		return res.code === 0 ? res.stdout.toString('utf8').trim().split(/\r?\n/).pop() || undefined : undefined;
 	}
-	const remoteDest = `/tmp/aexus-att-${crypto.createHash('sha1').update(target.alias).digest('hex').slice(0, 8)}/${fileName}`;
-	const posixScript = `dir=$(dirname -- ${posixQuote(remoteDest)}); mkdir -p -m 700 -- "$dir" && (find "$dir" -maxdepth 1 -type f -mmin +360 -delete 2>/dev/null || true) && cat > ${posixQuote(remoteDest)} && printf '%s\\n' ${posixQuote(remoteDest)}`;
+	// Stage attachments under user's private $HOME/.cache/aexus-code/att (never shared /tmp) with 0700/0600 permissions
+	const safeFileName = posixQuote(fileName);
+	const posixScript = [
+		`umask 077`,
+		`dir="$HOME/.cache/aexus-code/att"`,
+		`mkdir -p -m 700 -- "$dir"`,
+		`[ -d "$dir" ] && [ ! -L "$dir" ]`,
+		`(find "$dir" -maxdepth 1 -type f -mmin +360 -delete 2>/dev/null || true)`,
+		`dest="$dir"/${safeFileName}`,
+		`cat > "$dest"`,
+		`(chmod 600 "$dest" 2>/dev/null || true)`,
+		`printf '%s\\n' "$dest"`,
+	].join(' && ');
 	const res = await execRemoteShell(target, posixScript, '', { stdin: raw, timeoutMs: 25_000, token });
 	return res.code === 0 ? res.stdout.toString('utf8').trim().split(/\r?\n/).pop() || undefined : undefined;
 }
@@ -2284,7 +2422,7 @@ export async function openRemoteControlReverseBridge(
 	const extraSshFlags = [
 		'-N',
 		'-o', 'ExitOnForwardFailure=yes',
-		...(!remoteSocketPath && requestedRemotePort === 0 ? ['-o', 'LogLevel=INFO'] : []),
+		'-o', 'LogLevel=VERBOSE',
 		...(remoteSocketPath ? ['-o', 'StreamLocalBindMask=0177', '-o', 'StreamLocalBindUnlink=yes'] : []),
 		'-R', forwardSpec,
 	];
@@ -2299,7 +2437,7 @@ export async function openRemoteControlReverseBridge(
 	let exited = false;
 	let disposedByCaller = false;
 	let stderr = '';
-	let allocatedPort: number | undefined = !remoteSocketPath && requestedRemotePort > 0 ? requestedRemotePort : undefined;
+	let allocatedPort: number | undefined;
 
 	const terminateTunnel = () => {
 		disposedByCaller = true;
@@ -2328,12 +2466,8 @@ export async function openRemoteControlReverseBridge(
 			cb();
 		};
 		const timer = setTimeout(() => {
-			if (allocatedPort && !exited) {
-				finish(() => resolve(allocatedPort!));
-			} else {
-				terminateTunnel();
-				finish(() => reject(new Error(stderr.trim() || `Timed out establishing SSH reverse control bridge (${target.alias})`)));
-			}
+			terminateTunnel();
+			finish(() => reject(new Error(stderr.trim() || `Timed out establishing SSH reverse control bridge (${target.alias})`)));
 		}, timeoutMs);
 
 		tunnelChild.stderr?.setEncoding('utf8');
@@ -2346,7 +2480,12 @@ export async function openRemoteControlReverseBridge(
 					if (allocatedPort > 0 && allocatedPort <= 65535) {
 						finish(() => resolve(allocatedPort!));
 					}
+				} else if (requestedRemotePort > 0 && /remote forward success for:/i.test(stderr)) {
+					allocatedPort = requestedRemotePort;
+					finish(() => resolve(requestedRemotePort));
 				}
+			} else if (/remote forward success for:/i.test(stderr)) {
+				finish(() => resolve(0));
 			}
 		});
 		tunnelChild.once('exit', code => {
@@ -2631,7 +2770,7 @@ export async function stageRemoteAdeCliShim(
 	const qHash = posixQuote(hash);
 	const posixScript = [
 		`set -e`,
-		`sq() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }`,
+		`sq() { printf "'"; printf '%s' "$1" | sed "s/'/'\\"'\\"'/g"; printf "'"; }`,
 		`h=${qHash}`,
 		`dir="$HOME/.ade_store/_bin"`,
 		`mkdir -p -m 700 -- "$dir"`,
@@ -2683,6 +2822,11 @@ export function disposeAllRemoteControlBridges(authority?: string): void {
 		if (!norm || key.startsWith(`${norm}|`)) {
 			try { handle.dispose(); } catch { /* ignore */ }
 			activeReverseControlBridges.delete(key);
+		}
+	}
+	for (const key of Array.from(pendingReverseControlBridges.keys())) {
+		if (!norm || key.startsWith(`${norm}|`)) {
+			pendingReverseControlBridges.delete(key);
 		}
 	}
 	for (const key of Array.from(stagedRemoteCliShims.keys())) {

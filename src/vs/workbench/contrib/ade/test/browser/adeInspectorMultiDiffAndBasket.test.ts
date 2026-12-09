@@ -31,13 +31,6 @@ import {
 	formatReviewBasketMarkdown,
 } from '../../browser/adeDiffReviewBasket.js';
 import {
-	AdeRemoteGitDecorationsProvider,
-	applyConventionalCommitChip,
-	CONVENTIONAL_COMMIT_CHIPS,
-	formatAdeNumstat,
-	isStagedScmGroupId,
-} from '../../browser/adeInspectorViews.js';
-import {
 	AdeMultiDiffReviewTracker,
 	AdeProjectMultiDiffSourceResolver,
 	buildAdeProjectMultiDiffUri,
@@ -46,78 +39,10 @@ import {
 	parseAdeProjectMultiDiffUri,
 } from '../../browser/adeProjectMultiDiffSourceResolver.js';
 
-suite('P1-A Inspector Git Loop, Remote Decorations, Unified Multi-Diff & Review Basket', () => {
+suite('P1-A Unified Multi-Diff & Review Basket', () => {
 	const disposables = new DisposableStore();
 	teardown(() => disposables.clear());
 	ensureNoDisposablesAreLeakedInTestSuite();
-
-	test('AdeRemoteGitDecorationsProvider is strictly scoped to aexus-ssh:// and bubbles parent folder dots', () => {
-		const provider = disposables.add(new AdeRemoteGitDecorationsProvider());
-		const projectUri = URI.from({ scheme: AEXUS_SSH_SCHEME, authority: 'gpu-box', path: '/workspace/app' });
-
-		const firedBatches: (readonly URI[])[] = [];
-		disposables.add(provider.onDidChange(uris => firedBatches.push(uris)));
-
-		provider.updateProjectStatus(projectUri, [
-			{ relativePath: 'src/api/server.ts', status: 'M', staged: false },
-			{ relativePath: 'src/api/old.ts', status: 'D', staged: true },
-			{ relativePath: 'README.md', status: 'A', staged: false },
-		]);
-
-		// Must NEVER decorate local file:// or other schemes
-		assert.strictEqual(provider.provideDecorations(URI.file('/workspace/app/src/api/server.ts')), undefined);
-		assert.strictEqual(provider.provideDecorations(URI.parse('untitled:Untitled-1')), undefined);
-		assert.strictEqual(provider.provideDecorations(URI.parse('vscode-remote://ssh-remote+gpu-box/workspace/app/src/api/server.ts')), undefined);
-
-		// Modified remote file
-		const modDeco = provider.provideDecorations(URI.from({ scheme: AEXUS_SSH_SCHEME, authority: 'gpu-box', path: '/workspace/app/src/api/server.ts' }));
-		assert.ok(modDeco);
-		assert.strictEqual(modDeco.letter, 'M');
-		assert.strictEqual(modDeco.color, 'gitDecoration.modifiedResourceForeground');
-		assert.strictEqual(modDeco.bubble, true);
-		assert.strictEqual(modDeco.strikethrough, false);
-
-		// Deleted remote file has strikethrough
-		const delDeco = provider.provideDecorations(URI.from({ scheme: AEXUS_SSH_SCHEME, authority: 'gpu-box', path: '/workspace/app/src/api/old.ts' }));
-		assert.ok(delDeco);
-		assert.strictEqual(delDeco.letter, 'D');
-		assert.strictEqual(delDeco.strikethrough, true);
-
-		// Parent folder bubbles dot with highest-priority color (D > M > A)
-		const apiFolderDeco = provider.provideDecorations(URI.from({ scheme: AEXUS_SSH_SCHEME, authority: 'gpu-box', path: '/workspace/app/src/api' }));
-		assert.ok(apiFolderDeco);
-		assert.strictEqual(apiFolderDeco.letter, '\u2022');
-		assert.strictEqual(apiFolderDeco.color, 'gitDecoration.deletedResourceForeground');
-
-		const srcFolderDeco = provider.provideDecorations(URI.from({ scheme: AEXUS_SSH_SCHEME, authority: 'gpu-box', path: '/workspace/app/src' }));
-		assert.ok(srcFolderDeco);
-		assert.strictEqual(srcFolderDeco.letter, '\u2022');
-
-		// Clearing project removes decorations
-		provider.clearProject(projectUri);
-		assert.strictEqual(provider.provideDecorations(URI.from({ scheme: AEXUS_SSH_SCHEME, authority: 'gpu-box', path: '/workspace/app/src/api/server.ts' })), undefined);
-		assert.strictEqual(provider.provideDecorations(URI.from({ scheme: AEXUS_SSH_SCHEME, authority: 'gpu-box', path: '/workspace/app/src/api' })), undefined);
-		assert.ok(firedBatches.length >= 2);
-	});
-
-	test('Conventional Commit chips, numstat badge formatting, and staged group detection', () => {
-		assert.deepStrictEqual(CONVENTIONAL_COMMIT_CHIPS, ['feat:', 'fix:', 'refactor:', 'chore:']);
-		assert.strictEqual(applyConventionalCommitChip('', 'feat:'), 'feat: ');
-		assert.strictEqual(applyConventionalCommitChip('add drag support', 'feat:'), 'feat: add drag support');
-		assert.strictEqual(applyConventionalCommitChip('feat: add drag support', 'fix:'), 'fix: add drag support');
-		assert.strictEqual(applyConventionalCommitChip('refactor(ui): simplify tree', 'chore:'), 'chore: simplify tree');
-
-		assert.strictEqual(formatAdeNumstat(undefined), '');
-		assert.strictEqual(formatAdeNumstat({ added: 0, removed: 0 }), '');
-		assert.strictEqual(formatAdeNumstat({ added: 14, removed: 3 }), '+14 -3');
-		assert.strictEqual(formatAdeNumstat({ added: 7, removed: 0 }), '+7');
-		assert.strictEqual(formatAdeNumstat({ added: 0, removed: 5 }), '-5');
-
-		assert.strictEqual(isStagedScmGroupId('index'), true);
-		assert.strictEqual(isStagedScmGroupId('staged'), true);
-		assert.strictEqual(isStagedScmGroupId('workingTree'), false);
-		assert.strictEqual(isStagedScmGroupId('changes'), false);
-	});
 
 	test('AdeProjectMultiDiffSourceResolver pairs remote HEAD + workspace URIs and resolves remote diff source', async () => {
 		const projectUri = URI.from({ scheme: AEXUS_SSH_SCHEME, authority: 'bupt208', path: '/data/repo' });

@@ -76,6 +76,57 @@ const _onDidUpdateAdeSessionUsage = new Emitter<IAdeSessionUsageUpdateEvent>();
 export const onDidUpdateAdeSessionUsage: Event<IAdeSessionUsageUpdateEvent> = _onDidUpdateAdeSessionUsage.event;
 
 const memoryUsageStore = new Map<string, IPersistedAgentUsageEntry>();
+let sharedPersistTimer: ReturnType<typeof setTimeout> | undefined;
+let sharedPersistStorage: IStorageService | undefined;
+
+function setBoundedMemoryUsage(key: string, entry: IPersistedAgentUsageEntry): void {
+	if (memoryUsageStore.has(key)) {
+		memoryUsageStore.delete(key);
+	}
+	memoryUsageStore.set(key, entry);
+	while (memoryUsageStore.size > MAX_PERSISTED_USAGE_ENTRIES) {
+		const oldestKey = memoryUsageStore.keys().next().value;
+		if (oldestKey === undefined) {
+			break;
+		}
+		memoryUsageStore.delete(oldestKey);
+	}
+}
+
+function flushSharedPersistStorage(): void {
+	const storage = sharedPersistStorage;
+	if (!storage) {
+		return;
+	}
+	try {
+		const entries = [...memoryUsageStore.entries()]
+			.sort((a, b) => (b[1].updatedAt ?? 0) - (a[1].updatedAt ?? 0))
+			.slice(0, MAX_PERSISTED_USAGE_ENTRIES);
+		const serializable: Record<string, IPersistedAgentUsageEntry> = {};
+		for (const [k, v] of entries) {
+			serializable[k] = v;
+		}
+		storage.store(
+			ADE_CONTEXT_USAGE_STORAGE_KEY,
+			JSON.stringify(serializable),
+			StorageScope.APPLICATION,
+			StorageTarget.MACHINE,
+		);
+	} catch {
+		// Ignore quota errors
+	}
+}
+
+function scheduleSharedPersistStorage(storage: IStorageService): void {
+	sharedPersistStorage = storage;
+	if (sharedPersistTimer !== undefined) {
+		return;
+	}
+	sharedPersistTimer = setTimeout(() => {
+		sharedPersistTimer = undefined;
+		flushSharedPersistStorage();
+	}, 1_500);
+}
 
 function makeAgentKey(projectId: string, agentId: string): string {
 	return `${projectId.trim()}::${agentId.trim()}`;
@@ -149,7 +200,7 @@ export function recordAdeTurnContextUsage(params: {
 		return;
 	}
 	const key = makeAgentKey(projectId, agentId);
-	memoryUsageStore.set(key, {
+	setBoundedMemoryUsage(key, {
 		sessionKey: (nativeSessionId ?? '').trim() || 'started',
 		usedTokens,
 		isEstimated: false,
@@ -275,7 +326,7 @@ export class AdeProjectContextUsageTracker extends Disposable {
 		this.hydrateFromStorage();
 
 		this._register(onDidUpdateAdeSessionUsage(() => {
-			this.persistToStorage();
+			scheduleSharedPersistStorage(this.storageService);
 			this.scheduleNotify();
 		}));
 		this._register(onDidUpdateAdeBilling(() => {
@@ -294,6 +345,12 @@ export class AdeProjectContextUsageTracker extends Disposable {
 					clearTimeout(this.throttleTimer);
 					this.throttleTimer = undefined;
 				}
+				this.watchedModels.clear();
+				if (sharedPersistStorage === this.storageService && sharedPersistTimer !== undefined) {
+					clearTimeout(sharedPersistTimer);
+					sharedPersistTimer = undefined;
+					flushSharedPersistStorage();
+				}
 			},
 		});
 	}
@@ -310,7 +367,7 @@ export class AdeProjectContextUsageTracker extends Disposable {
 			}
 			for (const [k, v] of Object.entries(parsed)) {
 				if (v && typeof v.usedTokens === 'number' && v.usedTokens > 0 && !memoryUsageStore.has(k)) {
-					memoryUsageStore.set(k, v);
+					setBoundedMemoryUsage(k, v);
 				}
 			}
 		} catch {
@@ -319,23 +376,7 @@ export class AdeProjectContextUsageTracker extends Disposable {
 	}
 
 	private persistToStorage(): void {
-		try {
-			const entries = [...memoryUsageStore.entries()]
-				.sort((a, b) => (b[1].updatedAt ?? 0) - (a[1].updatedAt ?? 0))
-				.slice(0, MAX_PERSISTED_USAGE_ENTRIES);
-			const serializable: Record<string, IPersistedAgentUsageEntry> = {};
-			for (const [k, v] of entries) {
-				serializable[k] = v;
-			}
-			this.storageService.store(
-				ADE_CONTEXT_USAGE_STORAGE_KEY,
-				JSON.stringify(serializable),
-				StorageScope.APPLICATION,
-				StorageTarget.MACHINE,
-			);
-		} catch {
-			// Ignore quota errors
-		}
+		scheduleSharedPersistStorage(this.storageService);
 	}
 
 	private scheduleNotify(): void {
@@ -473,11 +514,25 @@ export class AdeProjectContextUsageTracker extends Disposable {
 		if (existing?.model === model) {
 			return;
 		}
-		existing?.sub.dispose();
-		const sub = this.modelDisposables.add(model.onDidChange(() => {
+		if (existing) {
+			this.modelDisposables.delete(existing.sub);
+			this.watchedModels.delete(uriKey);
+		}
+		const group = new DisposableStore();
+		group.add(model.onDidChange(() => {
 			this.scheduleNotify();
 		}));
-		this.watchedModels.set(uriKey, { model, sub });
+		if (typeof model.onDidDispose === 'function') {
+			group.add(model.onDidDispose(() => {
+				const cur = this.watchedModels.get(uriKey);
+				if (cur?.model === model) {
+					this.watchedModels.delete(uriKey);
+					this.modelDisposables.delete(cur.sub);
+				}
+			}));
+		}
+		this.modelDisposables.add(group);
+		this.watchedModels.set(uriKey, { model, sub: group });
 	}
 
 	private readonly completedReqCache = new WeakMap<object, { readonly charsTokens: number; readonly exactTokens: number }>();
@@ -663,8 +718,13 @@ export class AdeProjectContextUsageTracker extends Disposable {
 			return;
 		}
 		try {
-			const items = await this.commandService.executeCommand<readonly unknown[] | undefined>(EXT_AGENT_HISTORY_CMD, sessionUri);
-			if (this._store.isDisposed || !Array.isArray(items) || items.length === 0) {
+			const raw = await this.commandService.executeCommand<readonly unknown[] | { readonly messages?: readonly unknown[] } | undefined>(EXT_AGENT_HISTORY_CMD, sessionUri);
+			const items = Array.isArray(raw)
+				? raw
+				: (raw && typeof raw === 'object' && Array.isArray((raw as { readonly messages?: unknown }).messages)
+					? (raw as { readonly messages: readonly unknown[] }).messages
+					: undefined);
+			if (this._store.isDisposed || !items || items.length === 0) {
 				return;
 			}
 			const key = makeAgentKey(projectId, agentId);
@@ -695,7 +755,7 @@ export class AdeProjectContextUsageTracker extends Disposable {
 				}
 			}
 			if (tokens > 1_150) {
-				memoryUsageStore.set(key, {
+				setBoundedMemoryUsage(key, {
 					sessionKey,
 					usedTokens: tokens,
 					isEstimated: true,

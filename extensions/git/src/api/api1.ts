@@ -594,13 +594,15 @@ export interface IWorktreeDiskUsage {
  * Computes disk usage of a worktree directory without traversing symlinks,
  * so symlinked dependency folders (e.g. node_modules) do not inflate size.
  */
-export async function computeWorktreeDiskUsage(targetPath: string, maxDepth = 32): Promise<IWorktreeDiskUsage> {
+export async function computeWorktreeDiskUsage(targetPath: string, maxDepth = 32, maxEntries = 200_000, maxDurationMs = 8_000): Promise<IWorktreeDiskUsage> {
 	let bytes = 0;
 	let fileCount = 0;
 	let symlinkCount = 0;
+	let visitedEntries = 0;
+	const deadline = Date.now() + maxDurationMs;
 
 	const walk = async (dirPath: string, depth: number): Promise<void> => {
-		if (depth > maxDepth) {
+		if (depth > maxDepth || visitedEntries >= maxEntries || Date.now() > deadline) {
 			return;
 		}
 		let entries;
@@ -610,6 +612,10 @@ export async function computeWorktreeDiskUsage(targetPath: string, maxDepth = 32
 			return;
 		}
 		for (const entry of entries) {
+			if (visitedEntries >= maxEntries || Date.now() > deadline) {
+				return;
+			}
+			visitedEntries++;
 			const fullPath = path.join(dirPath, entry.name);
 			if (entry.isSymbolicLink()) {
 				symlinkCount++;
@@ -624,6 +630,21 @@ export async function computeWorktreeDiskUsage(targetPath: string, maxDepth = 32
 					fileCount++;
 				} catch {
 					// Ignore transient/deleted files during scan
+				}
+			} else {
+				// Fallback for Linux filesystems returning DT_UNKNOWN (XFS without ftype=1, FUSE, NFS, OverlayFS)
+				try {
+					const stat = await fsPromises.lstat(fullPath);
+					if (stat.isSymbolicLink()) {
+						symlinkCount++;
+					} else if (stat.isDirectory()) {
+						await walk(fullPath, depth + 1);
+					} else if (stat.isFile()) {
+						bytes += stat.size;
+						fileCount++;
+					}
+				} catch {
+					// Ignore transient/deleted entries during scan
 				}
 			}
 		}
@@ -681,21 +702,29 @@ export function registerAPICommands(extension: GitExtensionImpl): Disposable {
 		};
 	}));
 
+	const resolveExactRepository = async (targetUri: Uri) => {
+		const model = extension.model;
+		if (!model) {
+			return undefined;
+		}
+		const normPath = (p: string) => {
+			const clean = path.resolve(p);
+			return process.platform === 'win32' || process.platform === 'darwin' ? clean.toLowerCase() : clean;
+		};
+		let repository = model.getRepository(targetUri);
+		if (targetUri.scheme === 'file' && (!repository || normPath(repository.root) !== normPath(targetUri.fsPath))) {
+			await model.openRepository(targetUri.fsPath, true, true);
+			repository = model.getRepository(targetUri);
+		}
+		return repository;
+	};
+
 	disposables.push(commands.registerCommand('git.api.createWorktree', async (
 		uri: string,
 		options?: { path?: string; commitish?: string; branch?: string; noTrack?: boolean; waitForSetup?: boolean }
 	): Promise<string | null> => {
-		const model = extension.model;
-		if (!model) {
-			return null;
-		}
-
 		const targetUri = Uri.parse(uri);
-		let repository = model.getRepository(targetUri);
-		if (!repository && targetUri.scheme === 'file') {
-			await model.openRepository(targetUri.fsPath, true, true);
-			repository = model.getRepository(targetUri);
-		}
+		const repository = await resolveExactRepository(targetUri);
 		if (!repository) {
 			return null;
 		}
@@ -704,6 +733,30 @@ export function registerAPICommands(extension: GitExtensionImpl): Disposable {
 			...options,
 			waitForSetup: options?.waitForSetup ?? true,
 		});
+	}));
+
+	disposables.push(commands.registerCommand('git.api.deleteWorktree', async (
+		mainRepoUriStr: string,
+		worktreePath: string,
+		options?: { force?: boolean }
+	): Promise<boolean> => {
+		const trimmedWt = (worktreePath || '').trim();
+		if (!mainRepoUriStr || !trimmedWt || trimmedWt.startsWith('-')) {
+			return false;
+		}
+		const targetUri = Uri.parse(mainRepoUriStr);
+		const repository = await resolveExactRepository(targetUri);
+		if (!repository) {
+			return false;
+		}
+		await repository.deleteWorktree(trimmedWt, { force: Boolean(options?.force) });
+		// Verify deletion actually occurred (user may have cancelled dirty-worktree confirmation modal)
+		try {
+			await fsPromises.lstat(trimmedWt);
+			return false;
+		} catch {
+			return true;
+		}
 	}));
 
 	disposables.push(commands.registerCommand('git.api.getWorktreeDiskUsage', async (

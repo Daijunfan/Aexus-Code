@@ -6,7 +6,7 @@
 import { spawn } from 'child_process';
 import * as crypto from 'crypto';
 import type { Database } from '@vscode/sqlite3';
-import { existsSync, promises as fs } from 'fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, promises as fs } from 'fs';
 import * as net from 'net';
 import * as os from 'os';
 import { VSBuffer } from '../../../base/common/buffer.js';
@@ -489,7 +489,7 @@ function posixQuote(value: string): string {
 }
 
 function encodePowerShellScript(script: string): string {
-	const withUtf8 = `$OutputEncoding=[Console]::OutputEncoding=[Text.Encoding]::UTF8; ${script}`;
+	const withUtf8 = `$__utf8=[System.Text.UTF8Encoding]::new($false); $OutputEncoding=$__utf8; [Console]::OutputEncoding=$__utf8; [Console]::InputEncoding=$__utf8; ${script}`;
 	return Buffer.from(withUtf8, 'utf16le').toString('base64');
 }
 
@@ -550,6 +550,7 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 	private readonly readDirBatchBuckets = new Map<string, IReadDirBatchBucket>();
 	private readonly inFlightStatByKey = new Map<string, Promise<IAdeRemoteFileStat>>();
 	private readonly inFlightReadDirByKey = new Map<string, Promise<readonly IAdeRemoteDirEntry[]>>();
+	private readonly activeSshOps = new Set<() => void>();
 	private isServiceDisposed = false;
 
 	constructor(options: IAdeCloudHostNodeServiceOptions = {}) {
@@ -604,6 +605,20 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 			const pending = pool.waiters.splice(0, pool.waiters.length);
 			for (const waiter of pending) {
 				waiter.reject(new Error('AdeCloudHostNodeService disposed'));
+			}
+		}
+		const forwardsToCancel = [...this.activePortForwards.values()];
+		this.activePortForwards.clear();
+		for (const cancelOp of [...this.activeSshOps]) {
+			try { cancelOp(); } catch { /* ignore */ }
+		}
+		this.activeSshOps.clear();
+		if (forwardsToCancel.length > 0) {
+			const muxDir = this.cachedMuxDir;
+			if (muxDir) {
+				for (const fwd of forwardsToCancel) {
+					void this.runSshControlCommand(fwd.target, muxDir, 'cancel', fwd.localPort, fwd.remotePort, fwd.host).catch(() => undefined);
+				}
 			}
 		}
 		super.dispose();
@@ -710,8 +725,24 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 			return homeCandidate;
 		}
 		if (process.platform !== 'win32') {
-			const myUid = typeof process.getuid === 'function' ? process.getuid() : 'u';
-			return path.join('/tmp', `aexus-ssh-${myUid}`);
+			const myUid = typeof process.getuid === 'function' ? process.getuid() : undefined;
+			const uidTag = myUid !== undefined ? String(myUid) : 'u';
+			const tmpCandidate = path.join('/tmp', `aexus-ssh-${uidTag}`);
+			try {
+				mkdirSync(tmpCandidate, { recursive: true, mode: 0o700 });
+				const st = lstatSync(tmpCandidate);
+				if (st.isDirectory() && !st.isSymbolicLink() && (myUid === undefined || st.uid === myUid)) {
+					try { chmodSync(tmpCandidate, 0o700); } catch { /* ignore */ }
+					return tmpCandidate;
+				}
+			} catch {
+				// Fall through to private mkdtempSync
+			}
+			try {
+				return mkdtempSync(path.join('/tmp', `aexus-ssh-${uidTag}-`));
+			} catch {
+				return candidate;
+			}
 		}
 		return candidate;
 	}
@@ -956,13 +987,21 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 		if (bracketedIpv6Match) {
 			hostName = bracketedIpv6Match[1].trim();
 			if (bracketedIpv6Match[2] && !input.port) {
-				port = Number(bracketedIpv6Match[2]);
+				const parsedPort = Number(bracketedIpv6Match[2]);
+				if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
+					throw new Error(`Invalid SSH port: ${bracketedIpv6Match[2]} (must be 1..65535)`);
+				}
+				port = parsedPort;
 			}
 		} else {
 			const portMatch = /^([^:]+):(\d+)$/.exec(hostName);
 			if (portMatch && !input.port) {
 				hostName = portMatch[1].trim();
-				port = Number(portMatch[2]);
+				const parsedPort = Number(portMatch[2]);
+				if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
+					throw new Error(`Invalid SSH port: ${portMatch[2]} (must be 1..65535)`);
+				}
+				port = parsedPort;
 			}
 		}
 		if (!hostName) {
@@ -1469,6 +1508,16 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 	}
 
 	private async clearStaleMuxControlSocket(target: string, host?: IAdeCloudHost): Promise<void> {
+		const normalizedTarget = target.trim().toLowerCase();
+		const normalizedAlias = host?.alias?.trim().toLowerCase();
+		for (const [fwdKey, fwd] of [...this.activePortForwards.entries()]) {
+			if (
+				fwd.target.trim().toLowerCase() === normalizedTarget
+				|| (normalizedAlias && fwd.authority.trim().toLowerCase() === normalizedAlias)
+			) {
+				this.activePortForwards.delete(fwdKey);
+			}
+		}
 		const muxDir = await this.resolveMuxDir();
 		if (!muxDir) {
 			return;
@@ -1529,6 +1578,10 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 		sshArgs.push('--', target, remoteCommand);
 
 		return new Promise((resolve, reject) => {
+			if (this.isServiceDisposed) {
+				reject(new Error('AdeCloudHostNodeService disposed'));
+				return;
+			}
 			const child = spawn(this.sshExecutable, sshArgs, {
 				windowsHide: true,
 				stdio: ['pipe', 'pipe', 'pipe'],
@@ -1547,13 +1600,30 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 			let stderr = '';
 			let settled = false;
 
+			const cleanupOp = () => {
+				this.activeSshOps.delete(cancelOnDispose);
+				clearTimeout(timer);
+			};
+
+			const cancelOnDispose = () => {
+				if (!settled) {
+					settled = true;
+					cleanupOp();
+					try { child.kill('SIGKILL'); } catch { /* ignore */ }
+					reject(new Error('AdeCloudHostNodeService disposed'));
+				}
+			};
+
 			const timer = setTimeout(() => {
 				if (!settled) {
 					settled = true;
-					child.kill('SIGKILL');
+					cleanupOp();
+					try { child.kill('SIGKILL'); } catch { /* ignore */ }
 					reject(new Error(`SSH operation timed out after ${timeoutMs}ms (${target})`));
 				}
 			}, timeoutMs);
+			(timer as unknown as { unref?: () => void }).unref?.();
+			this.activeSshOps.add(cancelOnDispose);
 
 			child.stdout.on('data', (chunk: Buffer) => {
 				if (settled) {
@@ -1562,8 +1632,8 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 				totalOutBytes += chunk.byteLength;
 				if (totalOutBytes > maxOutputBytes) {
 					settled = true;
-					clearTimeout(timer);
-					child.kill('SIGKILL');
+					cleanupOp();
+					try { child.kill('SIGKILL'); } catch { /* ignore */ }
 					reject(new Error(`SSH output exceeded maximum buffer limit (${maxOutputBytes} bytes) on ${target}`));
 					return;
 				}
@@ -1579,7 +1649,7 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 			child.once('error', err => {
 				if (!settled) {
 					settled = true;
-					clearTimeout(timer);
+					cleanupOp();
 					reject(err);
 				}
 			});
@@ -1587,7 +1657,7 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 			child.once('close', code => {
 				if (!settled) {
 					settled = true;
-					clearTimeout(timer);
+					cleanupOp();
 					resolve({
 						code: code ?? 1,
 						stdout: Buffer.concat(outChunks),
@@ -1685,7 +1755,7 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 			defaultDirectory: nextDefaultDir,
 			lastTestStatus: status,
 		};
-		await this.enqueuePersist();
+		await this.enqueuePersist(false);
 		this._onDidChangeHosts.fire();
 	}
 
@@ -1815,7 +1885,7 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 					`$utf8=[System.Text.UTF8Encoding]::new($false); [Console]::OutputEncoding=$utf8; $OutputEncoding=$utf8`,
 				];
 				for (let i = 0; i < items.length; i++) {
-					const winPath = toRemoteNativePath(items[i].normPath, 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, `''`);
+					const winPath = toRemoteNativePath(items[i].normPath, 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, '$&$&');
 					psLines.push(
 						`$p='${winPath}'; if (-not (Test-Path -LiteralPath $p)) { Write-Output ('__AEXUS_STAT__' + [char]9 + '${i}' + [char]9 + 'ERR' + [char]9 + 'ENOENT') } else { $it = Get-Item -LiteralPath $p -Force; $t = if ($it.PSIsContainer) { 'directory' } else { 'file' }; $c = [int64]([DateTimeOffset]$it.CreationTimeUtc).ToUnixTimeMilliseconds(); $m = [int64]([DateTimeOffset]$it.LastWriteTimeUtc).ToUnixTimeMilliseconds(); $s = if ($it.PSIsContainer) { 0 } else { [int64]$it.Length }; Write-Output ('__AEXUS_STAT__' + [char]9 + '${i}' + [char]9 + 'OK' + [char]9 + $t + [char]9 + $c + [char]9 + $m + [char]9 + $s) }`,
 					);
@@ -1935,7 +2005,7 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 			if (norm === '/') {
 				return { type: 'directory', ctime: 0, mtime: 0, size: 0 };
 			}
-			const winPath = toRemoteNativePath(norm, 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, `''`);
+			const winPath = toRemoteNativePath(norm, 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, '$&$&');
 			const ps = [
 				`$ErrorActionPreference='Stop';`,
 				`$p='${winPath}';`,
@@ -2105,7 +2175,7 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 					`$utf8=[System.Text.UTF8Encoding]::new($false); [Console]::OutputEncoding=$utf8; $OutputEncoding=$utf8`,
 				];
 				for (let i = 0; i < items.length; i++) {
-					const winPath = toRemoteNativePath(items[i].normPath, 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, `''`);
+					const winPath = toRemoteNativePath(items[i].normPath, 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, '$&$&');
 					psLines.push(
 						`$p='${winPath}'; if (-not (Test-Path -LiteralPath $p)) { Write-Output ('__AEXUS_RD_ERR__' + [char]9 + '${i}' + [char]9 + 'ENOENT') } else { $root = Get-Item -LiteralPath $p -Force; if (-not $root.PSIsContainer) { Write-Output ('__AEXUS_RD_ERR__' + [char]9 + '${i}' + [char]9 + 'ENOTDIR') } else { Write-Output ('__AEXUS_RD_OK__' + [char]9 + '${i}'); Get-ChildItem -LiteralPath $p -Force | ForEach-Object { $t = if ($_.PSIsContainer) { 'directory' } else { 'file' }; Write-Output ('__AEXUS_RD_ENT__' + [char]9 + '${i}' + [char]9 + $t + [char]9 + $_.Name) } } }`,
 					);
@@ -2266,7 +2336,7 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 					return { name, type: 'directory' as const };
 				}).filter(e => /^[A-Za-z]:$/.test(e.name));
 			}
-			const winPath = toRemoteNativePath(norm, 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, `''`);
+			const winPath = toRemoteNativePath(norm, 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, '$&$&');
 			const ps = [
 				`$ErrorActionPreference='Stop';`,
 				`$p='${winPath}';`,
@@ -2342,7 +2412,7 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 		const norm = normalizeRemoteProjectPath(remotePath, hostOs);
 
 		if (hostOs === 'windows') {
-			const winPath = toRemoteNativePath(norm, 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, `''`);
+			const winPath = toRemoteNativePath(norm, 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, '$&$&');
 			const ps = [
 				`$ErrorActionPreference='Stop';`,
 				`$p='${winPath}';`,
@@ -2375,7 +2445,7 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 		const safeLength = Math.max(1, Math.min(4 * 1024 * 1024, Math.floor(length)));
 
 		if (hostOs === 'windows') {
-			const winPath = toRemoteNativePath(norm, 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, `''`);
+			const winPath = toRemoteNativePath(norm, 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, '$&$&');
 			const ps = [
 				`$ErrorActionPreference='Stop';`,
 				`$p='${winPath}';`,
@@ -2423,7 +2493,7 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 		const rawBytes = Buffer.from(content.buffer);
 
 		if (hostOs === 'windows') {
-			const winPath = toRemoteNativePath(norm, 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, `''`);
+			const winPath = toRemoteNativePath(norm, 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, '$&$&');
 			const b64 = rawBytes.toString('base64');
 			const ps = [
 				`$ErrorActionPreference='Stop';`,
@@ -2481,7 +2551,7 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 		this.flushPendingFsBatchesForHost(target);
 		const norm = normalizeRemoteProjectPath(remotePath, hostOs);
 		if (hostOs === 'windows') {
-			const winPath = toRemoteNativePath(norm, 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, `''`);
+			const winPath = toRemoteNativePath(norm, 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, '$&$&');
 			const ps = `$ErrorActionPreference='Stop'; [IO.Directory]::CreateDirectory('${winPath}') | Out-Null`;
 			const res = await this.runSshRaw(target, `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePowerShellScript(ps)}`, { host });
 			if (res.code !== 0) {
@@ -2503,7 +2573,7 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 			throw new Error(`[EACCES] Refusing to delete filesystem root: ${norm}`);
 		}
 		if (hostOs === 'windows') {
-			const winPath = toRemoteNativePath(norm, 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, `''`);
+			const winPath = toRemoteNativePath(norm, 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, '$&$&');
 			const ps = `$ErrorActionPreference='Stop'; $p='${winPath}'; if (-not (Test-Path -LiteralPath $p)) { Write-Output '__AEXUS_ERR__:ENOENT'; exit 2 }; Remove-Item -LiteralPath $p -Force ${recursive ? '-Recurse' : ''}`;
 			const res = await this.runSshRaw(target, `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePowerShellScript(ps)}`, { host });
 			if (res.code !== 0) {
@@ -2527,8 +2597,8 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 		const src = normalizeRemoteProjectPath(fromPath, hostOs);
 		const dst = normalizeRemoteProjectPath(toPath, hostOs);
 		if (hostOs === 'windows') {
-			const winSrc = toRemoteNativePath(src, 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, `''`);
-			const winDst = toRemoteNativePath(dst, 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, `''`);
+			const winSrc = toRemoteNativePath(src, 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, '$&$&');
+			const winDst = toRemoteNativePath(dst, 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, '$&$&');
 			const ps = `$ErrorActionPreference='Stop'; if (-not (Test-Path -LiteralPath '${winSrc}')) { Write-Output '__AEXUS_ERR__:ENOENT'; exit 2 }; if ((Test-Path -LiteralPath '${winDst}') -and -not $${overwrite ? 'true' : 'false'}) { Write-Output '__AEXUS_ERR__:EEXIST'; exit 3 }; Move-Item -LiteralPath '${winSrc}' -Destination '${winDst}' ${overwrite ? '-Force' : ''}`;
 			const res = await this.runSshRaw(target, `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePowerShellScript(ps)}`, { host });
 			if (res.code !== 0) {
@@ -2555,9 +2625,19 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 		this.flushPendingFsBatchesForHost(target);
 		const src = normalizeRemoteProjectPath(fromPath, hostOs);
 		const dst = normalizeRemoteProjectPath(toPath, hostOs);
+		if (dst === '/' || /^\/?[A-Za-z]:[\\/]?$/.test(dst)) {
+			throw new Error(`Refusing to overwrite root path on ${target}: ${dst}`);
+		}
+		const cmpSrc = hostOs === 'windows' ? src.toLowerCase() : src;
+		const cmpDst = hostOs === 'windows' ? dst.toLowerCase() : dst;
+		const srcPrefix = cmpSrc.endsWith('/') ? cmpSrc : `${cmpSrc}/`;
+		const dstPrefix = cmpDst.endsWith('/') ? cmpDst : `${cmpDst}/`;
+		if (cmpSrc === cmpDst || cmpSrc.startsWith(dstPrefix) || cmpDst.startsWith(srcPrefix)) {
+			throw new Error(`Cannot copy overlapping paths on ${target}: ${src} -> ${dst}`);
+		}
 		if (hostOs === 'windows') {
-			const winSrc = toRemoteNativePath(src, 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, `''`);
-			const winDst = toRemoteNativePath(dst, 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, `''`);
+			const winSrc = toRemoteNativePath(src, 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, '$&$&');
+			const winDst = toRemoteNativePath(dst, 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, '$&$&');
 			const ps = `$ErrorActionPreference='Stop'; if (-not (Test-Path -LiteralPath '${winSrc}')) { Write-Output '__AEXUS_ERR__:ENOENT'; exit 2 }; if ((Test-Path -LiteralPath '${winDst}') -and -not $${overwrite ? 'true' : 'false'}) { Write-Output '__AEXUS_ERR__:EEXIST'; exit 3 }; Copy-Item -LiteralPath '${winSrc}' -Destination '${winDst}' -Recurse ${overwrite ? '-Force' : ''}`;
 			const res = await this.runSshRaw(target, `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePowerShellScript(ps)}`, { host });
 			if (res.code !== 0) {
@@ -2570,6 +2650,13 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 		const script = [
 			`s=${qs}; d=${qd};`,
 			`if [ ! -e "$s" ] && [ ! -L "$s" ]; then echo "__AEXUS_ERR__:ENOENT" >&2; exit 2; fi;`,
+			`_rs=$(cd -- "$(dirname -- "$s")" 2>/dev/null && printf '%s/%s' "$(pwd -P)" "$(basename -- "$s")" || printf '%s' "$s");`,
+			`_rd=$(cd -- "$(dirname -- "$d")" 2>/dev/null && printf '%s/%s' "$(pwd -P)" "$(basename -- "$d")" || printf '%s' "$d");`,
+			`if [ -d "$s" ]; then _rs=$(cd -- "$s" 2>/dev/null && pwd -P || printf '%s' "$_rs"); fi;`,
+			`if [ -d "$d" ]; then _rd=$(cd -- "$d" 2>/dev/null && pwd -P || printf '%s' "$_rd"); fi;`,
+			`_rs="\${_rs%/}"; _rd="\${_rd%/}";`,
+			`case "$_rs/" in "$_rd/"*) echo "Cannot copy overlapping paths" >&2; exit 1 ;; esac;`,
+			`case "$_rd/" in "$_rs/"*) echo "Cannot copy overlapping paths" >&2; exit 1 ;; esac;`,
 			overwrite ? `rm -rf -- "$d";` : `if [ -e "$d" ]; then echo "__AEXUS_ERR__:EEXIST" >&2; exit 3; fi;`,
 			`mkdir -p -- "$(dirname -- "$d")" && cp -R -- "$s" "$d"`,
 		].join(' ');
@@ -2591,11 +2678,23 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 		}
 		const srcResolved = await this.resolveHostTarget(fromAuthority);
 		const dstResolved = await this.resolveHostTarget(toAuthority);
+		if (
+			srcResolved.target.toLowerCase() === dstResolved.target.toLowerCase()
+			|| (srcResolved.host?.hostName && dstResolved.host?.hostName
+				&& srcResolved.host.hostName.toLowerCase() === dstResolved.host.hostName.toLowerCase()
+				&& (srcResolved.host.port || 22) === (dstResolved.host.port || 22)
+				&& (srcResolved.host.user ?? '') === (dstResolved.host.user ?? ''))
+		) {
+			return this.remoteCopy(srcResolved.target, fromPath, toPath, overwrite);
+		}
 		this.flushPendingFsBatchesForHost(srcResolved.target);
 		this.flushPendingFsBatchesForHost(dstResolved.target);
 
 		const srcNorm = normalizeRemoteProjectPath(fromPath, srcResolved.os);
 		const dstNorm = normalizeRemoteProjectPath(toPath, dstResolved.os);
+		if (dstNorm === '/' || /^\/?[A-Za-z]:[\\/]?$/.test(dstNorm)) {
+			throw new Error(`Refusing to overwrite root path on ${toAuthority}: ${dstNorm}`);
+		}
 		const srcStat = await this.remoteStat(fromAuthority, srcNorm);
 
 		if (srcStat.type !== 'directory') {
@@ -2656,6 +2755,10 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 			};
 
 			await new Promise<void>((resolve, reject) => {
+				if (this.isServiceDisposed) {
+					reject(new Error('AdeCloudHostNodeService disposed'));
+					return;
+				}
 				const srcChild = spawn(this.sshExecutable, buildSshArgs(srcResolved.target, srcResolved.host, `sh -c ${posixQuote(srcScript)}`), {
 					windowsHide: true,
 					stdio: ['ignore', 'pipe', 'pipe'],
@@ -2674,20 +2777,29 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 				let settled = false;
 				const timeoutMs = 120_000;
 
+				const cleanupOp = () => {
+					this.activeSshOps.delete(cancelOnDispose);
+					clearTimeout(timer);
+				};
+
 				const finishErr = (err: Error) => {
 					if (settled) {
 						return;
 					}
 					settled = true;
-					clearTimeout(timer);
+					cleanupOp();
 					try { srcChild.kill('SIGKILL'); } catch { /* ignore */ }
 					try { dstChild.kill('SIGKILL'); } catch { /* ignore */ }
 					reject(err);
 				};
 
+				const cancelOnDispose = () => finishErr(new Error('AdeCloudHostNodeService disposed'));
+
 				const timer = setTimeout(() => {
 					finishErr(new Error(`Cross-host tar copy timed out after ${timeoutMs}ms (${fromAuthority}:${srcNorm} -> ${toAuthority}:${dstNorm})`));
 				}, timeoutMs);
+				(timer as unknown as { unref?: () => void }).unref?.();
+				this.activeSshOps.add(cancelOnDispose);
 
 				srcChild.stderr.setEncoding('utf8');
 				srcChild.stderr.on('data', (chunk: string) => {
@@ -2710,7 +2822,7 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 						return;
 					}
 					settled = true;
-					clearTimeout(timer);
+					cleanupOp();
 					if (dstCode !== 0) {
 						try {
 							this.throwMappedRemoteError({ code: dstCode, stdout: Buffer.alloc(0), stderr: dstStderr.trim() }, dstResolved.target, dstNorm);
@@ -2753,7 +2865,7 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 		const norm = normalizeRemoteProjectPath(projectPath, hostOs);
 		let res: { code: number | null; stdout: Buffer; stderr: string };
 		if (hostOs === 'windows') {
-			const winPath = toRemoteNativePath(norm, 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, `''`);
+			const winPath = toRemoteNativePath(norm, 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, '$&$&');
 			const ps = `$utf8=[System.Text.UTF8Encoding]::new($false); [Console]::OutputEncoding=$utf8; $OutputEncoding=$utf8; Set-Location -LiteralPath '${winPath}' -ErrorAction SilentlyContinue; if ($?) { $pfx = (git rev-parse --show-prefix 2>$null | Out-String).Trim(); if ($LASTEXITCODE -eq 0) { [Console]::Out.Write($pfx + [char]0); git status --porcelain=v1 -z -- . 2>$null } }`;
 			res = await this.runSshRaw(target, `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePowerShellScript(ps)}`, { timeoutMs: 12_000, host });
 		} else {
@@ -2834,8 +2946,8 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 		const norm = normalizeRemoteProjectPath(projectPath, hostOs);
 		const cleanRel = relativePath.replace(/\\/g, '/').replace(/^(?:\/+|\.\/)+/, '');
 		if (hostOs === 'windows') {
-			const winPath = toRemoteNativePath(norm, 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, `''`);
-			const escapedRel = cleanRel.replace(/['\u2018\u2019\u201a\u201b]/g, `''`);
+			const winPath = toRemoteNativePath(norm, 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, '$&$&');
+			const escapedRel = cleanRel.replace(/['\u2018\u2019\u201a\u201b]/g, '$&$&');
 			const ps = `$utf8=[System.Text.UTF8Encoding]::new($false); [Console]::OutputEncoding=$utf8; $OutputEncoding=$utf8; Set-Location -LiteralPath '${winPath}' -ErrorAction SilentlyContinue; if ($?) { git show ('HEAD:./' + '${escapedRel}') 2>$null }`;
 			const res = await this.runSshRaw(target, `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePowerShellScript(ps)}`, { timeoutMs: 12_000, host });
 			return res.stdout.toString('utf8');
@@ -2845,17 +2957,39 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 		return res.stdout.toString('utf8');
 	}
 
+	private sanitizeRemoteGitRelativePaths(relativePaths: readonly string[]): string[] {
+		const out: string[] = [];
+		for (const raw of relativePaths) {
+			if (typeof raw !== 'string' || /[\x00-\x1f]/.test(raw)) {
+				throw new Error(`Invalid remote git path: ${String(raw)}`);
+			}
+			const norm = raw.replace(/\\/g, '/').replace(/^(?:\/+|\.\/)+/, '').trim();
+			if (!norm) {
+				continue;
+			}
+			if (/^[A-Za-z]:/.test(norm) || norm.startsWith('/')) {
+				throw new Error(`Remote git path must be repository-relative: ${raw}`);
+			}
+			const segs = norm.split('/').filter(Boolean);
+			if (segs.length === 0 || segs.some(s => s === '..' || s === '.')) {
+				throw new Error(`Path traversal rejected in remote git operation: ${raw}`);
+			}
+			out.push(segs.join('/'));
+		}
+		return out;
+	}
+
 	async remoteGitStage(authority: string, projectPath: string, relativePaths: readonly string[]): Promise<void> {
-		const paths = relativePaths.map(p => p.replace(/\\/g, '/').replace(/^(?:\/+|\.\/)+/, '').trim()).filter(Boolean);
+		const paths = this.sanitizeRemoteGitRelativePaths(relativePaths);
 		if (paths.length === 0) {
 			return;
 		}
 		const { target, os: hostOs, host } = await this.resolveHostTarget(authority);
 		const norm = normalizeRemoteProjectPath(projectPath, hostOs);
 		if (hostOs === 'windows') {
-			const winPath = toRemoteNativePath(norm, 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, `''`);
-			const psPaths = paths.map(p => `'${p.replace(/['\u2018\u2019\u201a\u201b]/g, `''`)}'`).join(', ');
-			const ps = `$ErrorActionPreference='Stop'; Set-Location -LiteralPath '${winPath}'; git add -- ${psPaths}`;
+			const winPath = toRemoteNativePath(norm, 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, '$&$&');
+			const psPaths = paths.map(p => `'${p.replace(/['\u2018\u2019\u201a\u201b]/g, '$&$&')}'`).join(', ');
+			const ps = `$ErrorActionPreference='Stop'; Set-Location -LiteralPath '${winPath}'; git add '--' ${psPaths}`;
 			const res = await this.runSshRaw(target, `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePowerShellScript(ps)}`, { timeoutMs: 15_000, host });
 			if (res.code !== 0) {
 				throw new Error(`git add failed on ${authority}: ${res.stderr.trim() || `exit ${res.code}`}`);
@@ -2871,16 +3005,16 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 	}
 
 	async remoteGitUnstage(authority: string, projectPath: string, relativePaths: readonly string[]): Promise<void> {
-		const paths = relativePaths.map(p => p.replace(/\\/g, '/').replace(/^(?:\/+|\.\/)+/, '').trim()).filter(Boolean);
+		const paths = this.sanitizeRemoteGitRelativePaths(relativePaths);
 		if (paths.length === 0) {
 			return;
 		}
 		const { target, os: hostOs, host } = await this.resolveHostTarget(authority);
 		const norm = normalizeRemoteProjectPath(projectPath, hostOs);
 		if (hostOs === 'windows') {
-			const winPath = toRemoteNativePath(norm, 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, `''`);
-			const psPaths = paths.map(p => `'${p.replace(/['\u2018\u2019\u201a\u201b]/g, `''`)}'`).join(', ');
-			const ps = `$ErrorActionPreference='Stop'; Set-Location -LiteralPath '${winPath}'; git reset -q HEAD -- ${psPaths} 2>$null; if ($LASTEXITCODE -ne 0) { git rm --cached -q -- ${psPaths} }`;
+			const winPath = toRemoteNativePath(norm, 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, '$&$&');
+			const psPaths = paths.map(p => `'${p.replace(/['\u2018\u2019\u201a\u201b]/g, '$&$&')}'`).join(', ');
+			const ps = `$ErrorActionPreference='Stop'; Set-Location -LiteralPath '${winPath}'; $ErrorActionPreference='Continue'; git reset -q HEAD '--' ${psPaths} 2>$null; $rc=$LASTEXITCODE; $ErrorActionPreference='Stop'; if ($rc -ne 0) { git rm --cached -q '--' ${psPaths}; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }`;
 			const res = await this.runSshRaw(target, `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePowerShellScript(ps)}`, { timeoutMs: 15_000, host });
 			if (res.code !== 0) {
 				throw new Error(`git unstage failed on ${authority}: ${res.stderr.trim() || `exit ${res.code}`}`);
@@ -2896,26 +3030,26 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 	}
 
 	async remoteGitDiscard(authority: string, projectPath: string, relativePaths: readonly string[]): Promise<void> {
-		const paths = relativePaths.map(p => p.replace(/\\/g, '/').replace(/^(?:\/+|\.\/)+/, '').trim()).filter(Boolean);
+		const paths = this.sanitizeRemoteGitRelativePaths(relativePaths);
 		if (paths.length === 0) {
 			return;
 		}
 		const { target, os: hostOs, host } = await this.resolveHostTarget(authority);
 		const norm = normalizeRemoteProjectPath(projectPath, hostOs);
 		if (hostOs === 'windows') {
-			const winPath = toRemoteNativePath(norm, 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, `''`);
-			const psPaths = paths.map(p => `'${p.replace(/['\u2018\u2019\u201a\u201b]/g, `''`)}'`).join(', ');
-			const ps = `$ErrorActionPreference='Stop'; Set-Location -LiteralPath '${winPath}'; foreach ($p in @(${psPaths})) { git ls-files --error-unmatch -- $p 2>$null | Out-Null; if ($LASTEXITCODE -eq 0) { git checkout -- $p } else { Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction SilentlyContinue } }`;
+			const winPath = toRemoteNativePath(norm, 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, '$&$&');
+			const psPaths = paths.map(p => `'${p.replace(/['\u2018\u2019\u201a\u201b]/g, '$&$&')}'`).join(', ');
+			const ps = `$ErrorActionPreference='Stop'; Set-Location -LiteralPath '${winPath}'; $root=[IO.Path]::GetFullPath((Get-Location).Path).TrimEnd('\\'); foreach ($p in @(${psPaths})) { $ErrorActionPreference='Continue'; git ls-files --error-unmatch '--' $p 2>$null | Out-Null; $tracked=($LASTEXITCODE -eq 0); $ErrorActionPreference='Stop'; if ($tracked) { git checkout '--' $p; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } } else { $full=[IO.Path]::GetFullPath((Join-Path $root ($p -replace '/','\\'))); if (-not $full.StartsWith($root+'\\',[StringComparison]::OrdinalIgnoreCase)) { throw 'Path escapes repository root' }; $anc=[IO.Path]::GetDirectoryName($full); while ($anc -and $anc.Length -gt $root.Length) { if (Test-Path -LiteralPath $anc) { $ai=Get-Item -LiteralPath $anc -Force; if ($ai.LinkType -or (($ai.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) { throw 'Ancestor directory is a reparse point' } }; $nextAnc=[IO.Path]::GetDirectoryName($anc); if (-not $nextAnc -or $nextAnc -eq $anc) { break }; $anc=$nextAnc }; if (Test-Path -LiteralPath $full) { $it=Get-Item -LiteralPath $full -Force; if ($it.LinkType -or (($it.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) { Remove-Item -LiteralPath $full -Force -ErrorAction SilentlyContinue } else { Remove-Item -LiteralPath $full -Recurse -Force -ErrorAction SilentlyContinue } } } }`;
 			const res = await this.runSshRaw(target, `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePowerShellScript(ps)}`, { timeoutMs: 15_000, host });
 			if (res.code !== 0) {
 				throw new Error(`git discard failed on ${authority}: ${res.stderr.trim() || `exit ${res.code}`}`);
 			}
 			return;
 		}
-		const lines = [`set -e`, `cd -- ${posixQuote(norm)}`];
+		const lines = [`set -e`, `cd -- ${posixQuote(norm)}`, `repo_real=$(pwd -P)`];
 		for (const p of paths) {
 			const qp = posixQuote(p);
-			lines.push(`if git ls-files --error-unmatch -- ${qp} >/dev/null 2>&1; then git checkout -- ${qp}; else rm -rf -- ${qp}; fi`);
+			lines.push(`if git ls-files --error-unmatch -- ${qp} >/dev/null 2>&1; then git checkout -- ${qp}; else if [ -L ${qp} ]; then rm -f -- ${qp}; elif [ -e ${qp} ]; then dp=$(dirname -- ${qp}); rp_d=$(cd -- "$dp" && pwd -P); case "$rp_d/" in "$repo_real/"*) rm -rf -- ${qp} ;; *) echo "Path escapes repository root" >&2; exit 4 ;; esac; fi; fi`);
 		}
 		const res = await this.runSshRaw(target, `sh -c ${posixQuote(lines.join('; '))}`, { timeoutMs: 15_000, host });
 		if (res.code !== 0) {
@@ -2932,7 +3066,7 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 		const norm = normalizeRemoteProjectPath(projectPath, hostOs);
 		const stdinBuf = Buffer.from(message, 'utf8');
 		if (hostOs === 'windows') {
-			const winPath = toRemoteNativePath(norm, 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, `''`);
+			const winPath = toRemoteNativePath(norm, 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, '$&$&');
 			const ps = `$ErrorActionPreference='Stop'; Set-Location -LiteralPath '${winPath}'; $msg = [Console]::In.ReadToEnd(); $msg | git commit -F - | Out-Null; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; git rev-parse HEAD`;
 			const res = await this.runSshRaw(target, `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePowerShellScript(ps)}`, { stdin: stdinBuf, timeoutMs: 20_000, host });
 			if (res.code !== 0) {
@@ -2950,15 +3084,15 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 
 	async remoteGitClone(authority: string, repoUrl: string, targetDir: string): Promise<string> {
 		const trimmedUrl = repoUrl.trim();
-		if (!trimmedUrl) {
-			throw new Error('Repository URL is required');
+		if (!trimmedUrl || trimmedUrl.startsWith('-')) {
+			throw new Error('Invalid repository URL');
 		}
 		const { target, os: hostOs, host } = await this.resolveHostTarget(authority);
 		const norm = normalizeRemoteProjectPath(targetDir, hostOs);
 		if (hostOs === 'windows') {
-			const winPath = toRemoteNativePath(norm, 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, `''`);
-			const escapedUrl = trimmedUrl.replace(/['\u2018\u2019\u201a\u201b]/g, `''`);
-			const ps = `$ErrorActionPreference='Stop'; $parent = Split-Path -Parent '${winPath}'; if ($parent -and -not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }; git clone -- '${escapedUrl}' '${winPath}'`;
+			const winPath = toRemoteNativePath(norm, 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, '$&$&');
+			const escapedUrl = trimmedUrl.replace(/['\u2018\u2019\u201a\u201b]/g, '$&$&');
+			const ps = `$ErrorActionPreference='Stop'; $parent = Split-Path -Parent '${winPath}'; if ($parent -and -not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }; git clone '--' '${escapedUrl}' '${winPath}'`;
 			const res = await this.runSshRaw(target, `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePowerShellScript(ps)}`, { timeoutMs: 120_000, host });
 			if (res.code !== 0) {
 				throw new Error(`git clone failed on ${authority}: ${res.stderr.trim() || `exit ${res.code}`}`);
@@ -2979,7 +3113,7 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 		const norm = normalizeRemoteProjectPath(projectPath, hostOs);
 		let res: { code: number; stdout: Buffer; stderr: string };
 		if (hostOs === 'windows') {
-			const winPath = toRemoteNativePath(norm, 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, `''`);
+			const winPath = toRemoteNativePath(norm, 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, '$&$&');
 			const ps = `Set-Location -LiteralPath '${winPath}' -ErrorAction SilentlyContinue; if ($?) { git worktree list --porcelain 2>$null }`;
 			res = await this.runSshRaw(target, `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePowerShellScript(ps)}`, { timeoutMs: 12_000, host });
 		} else {
@@ -3001,21 +3135,25 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 		const repoNorm = normalizeRemoteProjectPath(projectPath, hostOs);
 		const wtNorm = normalizeRemoteProjectPath(options.worktreePath, hostOs);
 		const branch = options.branch.trim();
-		if (!branch) {
-			throw new Error('Worktree branch name is required');
+		if (!branch || branch.startsWith('-')) {
+			throw new Error(`Invalid worktree branch name: ${branch}`);
+		}
+		const trimmedBaseRef = options.baseRef?.trim();
+		if (trimmedBaseRef && trimmedBaseRef.startsWith('-')) {
+			throw new Error(`Invalid worktree baseRef: ${trimmedBaseRef}`);
 		}
 		const linkDeps = options.linkDependencies !== false;
 		const copyEnv = options.copyEnvFiles !== false;
 		const createBranch = options.createBranch !== false;
 
 		if (hostOs === 'windows') {
-			const winRepo = toRemoteNativePath(repoNorm, 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, `''`);
-			const winWt = toRemoteNativePath(wtNorm, 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, `''`);
-			const safeBranch = branch.replace(/['\u2018\u2019\u201a\u201b]/g, `''`);
-			const safeBase = options.baseRef?.trim() ? ` '${options.baseRef.trim().replace(/['\u2018\u2019\u201a\u201b]/g, `''`)}'` : '';
+			const winRepo = toRemoteNativePath(repoNorm, 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, '$&$&');
+			const winWt = toRemoteNativePath(wtNorm, 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, '$&$&');
+			const safeBranch = branch.replace(/['\u2018\u2019\u201a\u201b]/g, '$&$&');
+			const safeBase = trimmedBaseRef ? ` '${trimmedBaseRef.replace(/['\u2018\u2019\u201a\u201b]/g, '$&$&')}'` : '';
 			const addCmd = createBranch
-				? `git worktree add -b '${safeBranch}' '${winWt}'${safeBase}`
-				: `git worktree add '${winWt}' '${safeBranch}'`;
+				? `git worktree add -b '${safeBranch}' '--' '${winWt}'${safeBase}`
+				: `git worktree add '--' '${winWt}' '${safeBranch}'`;
 			const ps = `$ErrorActionPreference='Stop'; Set-Location -LiteralPath '${winRepo}'; ${addCmd}`;
 			const res = await this.runSshRaw(target, `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePowerShellScript(ps)}`, { timeoutMs: 30_000, host });
 			if (res.code !== 0) {
@@ -3029,8 +3167,8 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 		const qWt = posixQuote(wtNorm);
 		const qBranch = posixQuote(branch);
 		const addArgs = createBranch
-			? (options.baseRef?.trim() ? `-b ${qBranch} ${qWt} ${posixQuote(options.baseRef.trim())}` : `-b ${qBranch} ${qWt}`)
-			: `${qWt} ${qBranch}`;
+			? (trimmedBaseRef ? `-b ${qBranch} -- ${qWt} ${posixQuote(trimmedBaseRef)}` : `-b ${qBranch} -- ${qWt}`)
+			: `-- ${qWt} ${qBranch}`;
 		const scriptLines = [
 			'set -e',
 			`cd -- ${qRepo}`,
@@ -3040,7 +3178,7 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 		if (linkDeps) {
 			scriptLines.push(
 				`for _dep in node_modules .venv target; do`,
-				`  if [ -e "${repoNorm}/$_dep" ] && [ ! -e "${wtNorm}/$_dep" ] && [ ! -L "${wtNorm}/$_dep" ]; then`,
+				`  if [ -e ${qRepo}"/$_dep" ] && [ ! -e ${qWt}"/$_dep" ] && [ ! -L ${qWt}"/$_dep" ]; then`,
 				`    ln -sfn -- ${qRepo}"/$_dep" ${qWt}"/$_dep" || true`,
 				`  fi`,
 				`done`,
@@ -3063,11 +3201,37 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 		return list.find(w => w.path === wtNorm) ?? { path: wtNorm, branch };
 	}
 
+	async remoteGitWorktreeRemove(authority: string, projectPath: string, worktreePath: string, force = false): Promise<void> {
+		const { target, os: hostOs, host } = await this.resolveHostTarget(authority);
+		const repoNorm = normalizeRemoteProjectPath(projectPath, hostOs);
+		const wtNorm = normalizeRemoteProjectPath(worktreePath, hostOs);
+		if (!wtNorm || wtNorm === '/' || wtNorm.toLowerCase() === repoNorm.toLowerCase()) {
+			throw new Error(`Refusing to remove main repository or invalid worktree path: ${worktreePath}`);
+		}
+		if (hostOs === 'windows') {
+			const winRepo = toRemoteNativePath(repoNorm, 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, '$&$&');
+			const winWt = toRemoteNativePath(wtNorm, 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, '$&$&');
+			const forceFlag = force ? ' --force' : '';
+			const ps = `$ErrorActionPreference='Stop'; Set-Location -LiteralPath '${winRepo}'; git worktree remove${forceFlag} '--' '${winWt}'`;
+			const res = await this.runSshRaw(target, `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePowerShellScript(ps)}`, { timeoutMs: 30_000, host });
+			if (res.code !== 0) {
+				throw new Error(`git worktree remove failed on ${authority}: ${res.stderr.trim() || `exit ${res.code}`}`);
+			}
+			return;
+		}
+		const forceFlag = force ? ' --force' : '';
+		const script = `cd -- ${posixQuote(repoNorm)} && git worktree remove${forceFlag} -- ${posixQuote(wtNorm)}`;
+		const res = await this.runSshRaw(target, `sh -c ${posixQuote(script)}`, { timeoutMs: 30_000, host });
+		if (res.code !== 0) {
+			throw new Error(`git worktree remove failed on ${authority}: ${res.stderr.trim() || `exit ${res.code}`}`);
+		}
+	}
+
 	async remoteGitWorktreePrune(authority: string, projectPath: string): Promise<void> {
 		const { target, os: hostOs, host } = await this.resolveHostTarget(authority);
 		const norm = normalizeRemoteProjectPath(projectPath, hostOs);
 		if (hostOs === 'windows') {
-			const winPath = toRemoteNativePath(norm, 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, `''`);
+			const winPath = toRemoteNativePath(norm, 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, '$&$&');
 			const ps = `$ErrorActionPreference='Stop'; Set-Location -LiteralPath '${winPath}'; git worktree prune`;
 			const res = await this.runSshRaw(target, `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePowerShellScript(ps)}`, { timeoutMs: 15_000, host });
 			if (res.code !== 0) {
@@ -3086,7 +3250,7 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 		const { target, os: hostOs, host } = await this.resolveHostTarget(authority);
 		const norm = normalizeRemoteProjectPath(worktreePath, hostOs);
 		if (hostOs === 'windows') {
-			const winPath = toRemoteNativePath(norm, 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, `''`);
+			const winPath = toRemoteNativePath(norm, 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, '$&$&');
 			const ps = `$sum=(Get-ChildItem -LiteralPath '${winPath}' -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum; if ($sum) { [int64]$sum } else { 0 }`;
 			const res = await this.runSshRaw(target, `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePowerShellScript(ps)}`, { timeoutMs: 20_000, host });
 			const bytes = Number.parseInt(res.stdout.toString('utf8').trim(), 10);
@@ -3133,7 +3297,7 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 	private async runSshControlCommand(
 		target: string,
 		muxDir: string,
-		controlCmd: 'forward' | 'cancel',
+		controlCmd: 'forward' | 'cancel' | 'check',
 		localPort: number,
 		remotePort: number,
 		host?: IAdeCloudHost,
@@ -3143,8 +3307,10 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 			'-o', 'BatchMode=yes',
 			'-o', `ControlPath=${muxDir}/%C`,
 			'-O', controlCmd,
-			'-L', `127.0.0.1:${localPort}:127.0.0.1:${remotePort}`,
 		];
+		if (controlCmd !== 'check') {
+			args.push('-L', `127.0.0.1:${localPort}:127.0.0.1:${remotePort}`);
+		}
 		if (host?.strictHostKeyChecking === 'yes' || host?.strictHostKeyChecking === 'accept-new' || host?.strictHostKeyChecking === 'no') {
 			args.push('-o', `StrictHostKeyChecking=${host.strictHostKeyChecking}`);
 		}
@@ -3162,10 +3328,15 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 				try { child.kill('SIGKILL'); } catch { /* ignore */ }
 				reject(new Error(`SSH ControlMaster -O ${controlCmd} timed out for ${target}:${remotePort}`));
 			}, 8_000);
+			if (typeof (timer as { unref?: () => void }).unref === 'function') {
+				(timer as { unref?: () => void }).unref!();
+			}
 			child.once('error', err => { clearTimeout(timer); reject(err); });
 			child.once('close', code => { clearTimeout(timer); resolve({ code: code ?? 1, stderr: stderr.trim() }); });
 		});
 	}
+
+	private readonly inFlightPortForwards = new Map<string, Promise<IAdeRemotePortForwardResult>>();
 
 	async ensureRemotePortForward(
 		authority: string,
@@ -3175,37 +3346,59 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 		if (!Number.isInteger(remotePort) || remotePort < 1 || remotePort > 65535) {
 			throw new Error(`Invalid remote port: ${remotePort}`);
 		}
-		const key = `${authority.trim().toLowerCase()}:${remotePort}`;
-		const existing = this.activePortForwards.get(key);
-		if (existing) {
-			return { authority: existing.authority, remotePort, localPort: existing.localPort, reused: true };
-		}
 		const { target, host } = await this.resolveHostTarget(authority);
-		const muxDir = await this.resolveMuxDir();
-		if (!muxDir) {
-			throw new Error('ControlMaster port forwarding is unavailable on this platform');
+		const key = `${target.trim().toLowerCase()}:${remotePort}`;
+		const inflight = this.inFlightPortForwards.get(key);
+		if (inflight) {
+			return inflight;
 		}
-		const localPort = await this.findFreeLocalPort(preferredLocalPort ?? (remotePort >= 1024 ? remotePort : undefined));
-		let res = await this.runSshControlCommand(target, muxDir, 'forward', localPort, remotePort, host);
-		if (res.code !== 0) {
-			// Warm up the ControlMaster socket once if not yet running, then retry -O forward
-			await this.runSshRaw(target, 'true', { timeoutMs: 10_000, host }).catch(() => undefined);
-			res = await this.runSshControlCommand(target, muxDir, 'forward', localPort, remotePort, host);
-		}
-		if (res.code !== 0) {
-			throw new Error(`SSH port forward failed for ${authority}:${remotePort} -> 127.0.0.1:${localPort}: ${res.stderr || `exit ${res.code}`}`);
-		}
-		this.activePortForwards.set(key, { authority, target, host, remotePort, localPort });
-		return { authority, remotePort, localPort, reused: false };
+		const task = (async (): Promise<IAdeRemotePortForwardResult> => {
+			const muxDir = await this.resolveMuxDir();
+			if (!muxDir) {
+				throw new Error('ControlMaster port forwarding is unavailable on this platform');
+			}
+			const existing = this.activePortForwards.get(key);
+			if (existing) {
+				const checkRes = await this.runSshControlCommand(existing.target, muxDir, 'check', existing.localPort, existing.remotePort, existing.host).catch(() => ({ code: 1, stderr: '' }));
+				if (checkRes.code === 0) {
+					return { authority: existing.authority, remotePort, localPort: existing.localPort, reused: true };
+				}
+				this.activePortForwards.delete(key);
+			}
+			const localPort = await this.findFreeLocalPort(preferredLocalPort ?? (remotePort >= 1024 ? remotePort : undefined));
+			let res = await this.runSshControlCommand(target, muxDir, 'forward', localPort, remotePort, host);
+			if (res.code !== 0) {
+				// Warm up the ControlMaster socket once if not yet running, then retry -O forward
+				await this.runSshRaw(target, 'true', { timeoutMs: 10_000, host }).catch(() => undefined);
+				res = await this.runSshControlCommand(target, muxDir, 'forward', localPort, remotePort, host);
+			}
+			if (res.code !== 0) {
+				throw new Error(`SSH port forward failed for ${authority}:${remotePort} -> 127.0.0.1:${localPort}: ${res.stderr || `exit ${res.code}`}`);
+			}
+			if (this.isServiceDisposed) {
+				void this.runSshControlCommand(target, muxDir, 'cancel', localPort, remotePort, host).catch(() => undefined);
+				throw new Error('AdeCloudHostNodeService disposed');
+			}
+			this.activePortForwards.set(key, { authority, target, host, remotePort, localPort });
+			return { authority, remotePort, localPort, reused: false };
+		})().finally(() => {
+			if (this.inFlightPortForwards.get(key) === task) {
+				this.inFlightPortForwards.delete(key);
+			}
+		});
+		this.inFlightPortForwards.set(key, task);
+		return task;
 	}
 
 	async cancelRemotePortForward(authority: string, remotePort: number): Promise<boolean> {
-		const key = `${authority.trim().toLowerCase()}:${remotePort}`;
-		const existing = this.activePortForwards.get(key);
+		const { target } = await this.resolveHostTarget(authority).catch(() => ({ target: authority }));
+		const key = `${target.trim().toLowerCase()}:${remotePort}`;
+		const existing = this.activePortForwards.get(key) ?? this.activePortForwards.get(`${authority.trim().toLowerCase()}:${remotePort}`);
 		if (!existing) {
 			return false;
 		}
 		this.activePortForwards.delete(key);
+		this.activePortForwards.delete(`${authority.trim().toLowerCase()}:${remotePort}`);
 		const muxDir = await this.resolveMuxDir();
 		if (muxDir) {
 			await this.runSshControlCommand(existing.target, muxDir, 'cancel', existing.localPort, existing.remotePort, existing.host).catch(() => undefined);
@@ -3343,11 +3536,11 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 				psLines.push(`if (Get-Process -Id ${pid} -ErrorAction SilentlyContinue) { Write-Output ('PID' + [char]9 + '${pid}' + [char]9 + 'ALIVE') } else { Write-Output ('PID' + [char]9 + '${pid}' + [char]9 + 'DEAD') }`);
 			}
 			for (let i = 0; i < filePaths.length; i++) {
-				const winP = toRemoteNativePath(normalizeRemoteProjectPath(filePaths[i], 'windows'), 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, `''`);
+				const winP = toRemoteNativePath(normalizeRemoteProjectPath(filePaths[i], 'windows'), 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, '$&$&');
 				psLines.push(`if (Test-Path -LiteralPath '${winP}') { $it=Get-Item -LiteralPath '${winP}' -Force; $sz=if ($it.PSIsContainer) { 0 } else { [int64]$it.Length }; Write-Output ('FILE' + [char]9 + '${i}' + [char]9 + [int64]([DateTimeOffset]$it.LastWriteTimeUtc).ToUnixTimeMilliseconds() + ':' + $sz) } else { Write-Output ('FILE' + [char]9 + '${i}' + [char]9 + 'MISSING') }`);
 			}
 			for (let i = 0; i < gitPaths.length; i++) {
-				const winG = toRemoteNativePath(normalizeRemoteProjectPath(gitPaths[i], 'windows'), 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, `''`);
+				const winG = toRemoteNativePath(normalizeRemoteProjectPath(gitPaths[i], 'windows'), 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, '$&$&');
 				psLines.push(`$sha=(git -C '${winG}' rev-parse HEAD 2>$null | Out-String).Trim(); if ($sha) { Write-Output ('GIT' + [char]9 + '${i}' + [char]9 + $sha) }`);
 			}
 			if (checkGpu) {
@@ -3552,7 +3745,7 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 		const { target, os: hostOs, host } = await this.resolveHostTarget(authority);
 		const norm = normalizeRemoteProjectPath(projectPath, hostOs);
 		if (hostOs === 'windows') {
-			const winPath = toRemoteNativePath(norm, 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, `''`);
+			const winPath = toRemoteNativePath(norm, 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, '$&$&');
 			const ps = `Set-Location -LiteralPath '${winPath}' -ErrorAction SilentlyContinue; if ($?) { git rev-parse HEAD 2>$null }`;
 			const res = await this.runSshRaw(target, `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePowerShellScript(ps)}`, { timeoutMs: 10_000, host });
 			const sha = res.stdout.toString('utf8').trim();
@@ -3590,7 +3783,7 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 	}> {
 		const startedAt = Date.now();
 		const timeoutMs = Math.max(1_000, Math.min(300_000, Math.round(options.timeoutMs ?? 120_000)));
-		const maxOutputChars = Math.max(256, Math.min(16_000, Math.round(options.maxOutputChars ?? 2_400)));
+		const maxOutputChars = Math.max(256, Math.min(262_144, Math.round(options.maxOutputChars ?? 2_400)));
 		const { target, os: hostOs, host } = await this.resolveHostTarget(authority);
 		const trimmedCmd = options.command.trim();
 		const remoteCwd = options.cwd?.trim() ? normalizeRemoteProjectPath(options.cwd.trim(), hostOs) : undefined;
@@ -3598,7 +3791,7 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 		let remoteScript: string;
 		if (hostOs === 'windows') {
 			const cdPrefix = remoteCwd
-				? `Set-Location -LiteralPath '${toRemoteNativePath(remoteCwd, 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, `''`)}'; if (-not $?) { exit 1 }; `
+				? `Set-Location -LiteralPath '${toRemoteNativePath(remoteCwd, 'windows').replace(/['\u2018\u2019\u201a\u201b]/g, '$&$&')}'; if (-not $?) { exit 1 }; `
 				: '';
 			const ps = `$utf8=[System.Text.UTF8Encoding]::new($false); [Console]::OutputEncoding=$utf8; $OutputEncoding=$utf8; ${cdPrefix}${trimmedCmd}`;
 			remoteScript = `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePowerShellScript(ps)}`;

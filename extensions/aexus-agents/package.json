@@ -10,7 +10,7 @@
 	"main": "./dist/extension.js",
 	"extensionKind": ["ui"],
 	"activationEvents": ["*"],
-	"enabledApiProposals": ["chatSessionsProvider", "chatParticipantPrivate", "chatParticipantAdditions", "chatSessionCustomizationProvider"],
+	"enabledApiProposals": ["chatSessionsProvider", "chatParticipantPrivate", "chatParticipantAdditions", "chatSessionCustomizationProvider", "chatReferenceBinaryData"],
 	"capabilities": { "virtualWorkspaces": true, "untrustedWorkspaces": { "supported": true } },
 	"contributes": {
 		"chatSessions": [
@@ -135,8 +135,16 @@
 				"fullName": "Google Antigravity",
 				"description": "%antigravityDescription%",
 				"commands": [
+					{ "name": "goal", "description": "Run until the specified goal is completely finished" },
 					{ "name": "plan", "description": "%cmdPlan%" },
 					{ "name": "compact", "description": "%cmdCompact%" },
+					{ "name": "schedule", "description": "Run an instruction on a recurring schedule or one-time timer" },
+					{ "name": "browser", "description": "Invoke the browser agent for web tasks" },
+					{ "name": "grill-me", "description": "Interview to align on a plan and resolve design decisions" },
+					{ "name": "teamwork", "description": "Invoke a team of autonomous agents for a large project" },
+					{ "name": "learn", "description": "Persist corrections or reusable setup skills for future tasks" },
+					{ "name": "boost", "description": "Invoke the Boost multi-agent orchestrator for complex tasks" },
+					{ "name": "swarm", "description": "Run a swarm of agents working in parallel on a shared board" },
 					{ "name": "model", "description": "%cmdModel%" },
 					{ "name": "mode", "description": "Switch the Antigravity mode" },
 					{ "name": "mcp", "description": "%cmdMcp%" },

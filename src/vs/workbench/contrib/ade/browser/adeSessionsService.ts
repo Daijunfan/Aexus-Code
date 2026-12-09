@@ -49,6 +49,30 @@ export interface IAdeEngineSession extends IAdeSession {
 	readonly parentResource?: URI;
 }
 
+export interface IAdeLiveProcessEntry {
+	readonly pid: number;
+	readonly engine: string;
+	readonly sessionId?: string;
+}
+
+export interface IAdeLiveStatusResponse {
+	readonly runningResources?: readonly string[];
+	readonly openedResources?: readonly string[];
+	readonly liveProcesses?: readonly IAdeLiveProcessEntry[];
+}
+
+export interface IAdeFastScanHostResponse {
+	readonly ok: boolean;
+	readonly sessions: readonly IAdeEngineSession[];
+}
+
+export interface IAdeSessionHistoryResponse {
+	readonly engine?: string;
+	readonly nativeId?: string;
+	readonly messages?: readonly unknown[];
+	readonly lastError?: string;
+}
+
 export const IAdeSessionsService = createDecorator<IAdeSessionsService>('adeSessionsService');
 
 export interface IAdeSessionsService {
@@ -61,6 +85,10 @@ export interface IAdeSessionsService {
 	create(engineId: string, projectUri: URI): Promise<IAdeEngineSession>;
 	attach?(engineId: string, nativeId: string, projectUri?: URI): Promise<IAdeEngineSession>;
 	list(engineId: string, projectUri?: URI): Promise<readonly IAdeEngineSession[]>;
+	getLiveStatus?(): Promise<IAdeLiveStatusResponse | undefined>;
+	fastLocalScan?(options?: { readonly maxPerEngine?: number; readonly timeoutMs?: number }): Promise<readonly IAdeEngineSession[] | undefined>;
+	fastScanHost?(hostAlias: string, options?: { readonly maxPerEngine?: number; readonly timeoutMs?: number; readonly forceProbe?: boolean }): Promise<IAdeFastScanHostResponse | undefined>;
+	getHistory?(resource: URI): Promise<IAdeSessionHistoryResponse | undefined>;
 	rename(session: IAdeSession, label: string): Promise<void>;
 	delete(session: IAdeSession): Promise<void>;
 	stop?(session: IAdeSession, options?: { readonly hostAlias?: string }): Promise<void>;
@@ -297,6 +325,47 @@ export class AdeSessionsService implements IAdeSessionsService {
 			}
 		}
 		return result;
+	}
+
+	async getLiveStatus(): Promise<IAdeLiveStatusResponse | undefined> {
+		return this.commands.executeCommand<IAdeLiveStatusResponse>('aexus.agentEngines.liveStatus').catch(() => undefined);
+	}
+
+	async fastLocalScan(options?: { readonly maxPerEngine?: number; readonly timeoutMs?: number }): Promise<readonly IAdeEngineSession[] | undefined> {
+		const raw = await this.commands.executeCommand<IAdeEngineSession[]>('aexus.agentEngines.fastLocalScan', options).catch(() => undefined);
+		if (!Array.isArray(raw)) {
+			return undefined;
+		}
+		return raw.map(session => ({
+			...session,
+			resource: URI.revive(session.resource),
+			projectUri: URI.revive(session.projectUri),
+			parentResource: session.parentResource ? URI.revive(session.parentResource) : undefined,
+		}));
+	}
+
+	async fastScanHost(hostAlias: string, options?: { readonly maxPerEngine?: number; readonly timeoutMs?: number; readonly forceProbe?: boolean }): Promise<IAdeFastScanHostResponse | undefined> {
+		const resp = await this.commands.executeCommand<{ readonly ok: boolean; readonly sessions?: IAdeEngineSession[] }>(
+			'aexus.agentEngines.fastScanHost',
+			hostAlias,
+			options,
+		).catch(() => undefined);
+		if (!resp || typeof resp !== 'object') {
+			return undefined;
+		}
+		return {
+			ok: Boolean(resp.ok),
+			sessions: (resp.sessions ?? []).map(session => ({
+				...session,
+				resource: URI.revive(session.resource),
+				projectUri: URI.revive(session.projectUri),
+				parentResource: session.parentResource ? URI.revive(session.parentResource) : undefined,
+			})),
+		};
+	}
+
+	async getHistory(resource: URI): Promise<IAdeSessionHistoryResponse | undefined> {
+		return this.commands.executeCommand<IAdeSessionHistoryResponse>('aexus.agentEngines.history', resource).catch(() => undefined);
 	}
 
 	async rename(session: IAdeSession, label: string): Promise<void> {

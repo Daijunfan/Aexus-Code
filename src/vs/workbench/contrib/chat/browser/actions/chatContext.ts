@@ -445,7 +445,8 @@ export class ClipboardImageContextValuePick implements IChatContextValueItem {
 		if (!widget.attachmentCapabilities.supportsImageAttachments) {
 			return false;
 		}
-		if (!widget.input.selectedLanguageModel.get()?.metadata.capabilities?.vision) {
+		const selectedModel = widget.input.selectedLanguageModel.get();
+		if (selectedModel && !selectedModel.metadata.capabilities?.vision) {
 			return false;
 		}
 		if (!this.readImageOnEnable) {
@@ -551,7 +552,11 @@ class ScreenshotContextValuePick implements IChatContextValueItem {
 	) { }
 
 	async isEnabled(widget: IChatWidget) {
-		return !!widget.attachmentCapabilities.supportsImageAttachments && !!widget.input.selectedLanguageModel.get()?.metadata.capabilities?.vision;
+		if (!widget.attachmentCapabilities.supportsImageAttachments) {
+			return false;
+		}
+		const selectedModel = widget.input.selectedLanguageModel.get();
+		return !selectedModel || !!selectedModel.metadata.capabilities?.vision;
 	}
 
 	async asAttachment(): Promise<IChatRequestVariableEntry | undefined> {

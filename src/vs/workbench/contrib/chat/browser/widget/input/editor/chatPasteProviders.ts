@@ -85,6 +85,7 @@ export class PasteImageProvider implements DocumentPasteEditProvider {
 			'image/png',
 			'image/jpeg',
 			'image/jpg',
+			'image/webp',
 			'image/bmp',
 			'image/gif',
 			'image/tiff'
@@ -128,7 +129,7 @@ export class PasteImageProvider implements DocumentPasteEditProvider {
 			return;
 		}
 
-		const scaledImageData = await resizeImage(currClipboard);
+		const scaledImageData = await resizeImage(currClipboard, mimeType).catch(() => currClipboard);
 		if (token.isCancellationRequested || !scaledImageData) {
 			return;
 		}

@@ -23,4 +23,6 @@ export interface IWorkbenchModeService {
 	readonly mode: WorkbenchMode;
 	readonly onDidChangeMode: Event<WorkbenchMode>;
 	setMode(mode: WorkbenchMode): void;
+	registerTransitionBarrier?(promise: Promise<void>): void;
+	whenModeTransitionIdle?(): Promise<void>;
 }

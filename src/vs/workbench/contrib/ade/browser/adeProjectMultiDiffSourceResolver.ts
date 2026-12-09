@@ -7,7 +7,7 @@ import { Codicon } from '../../../../base/common/codicons.js';
 import { comparePaths } from '../../../../base/common/comparers.js';
 import { Emitter, Event, IValueWithChangeEvent, ValueWithChangeEvent } from '../../../../base/common/event.js';
 import { KeyCode, KeyMod } from '../../../../base/common/keyCodes.js';
-import { Disposable, DisposableStore } from '../../../../base/common/lifecycle.js';
+import { Disposable, DisposableStore, IDisposable } from '../../../../base/common/lifecycle.js';
 import { transaction } from '../../../../base/common/observable.js';
 import { basename, joinPath } from '../../../../base/common/resources.js';
 import { URI } from '../../../../base/common/uri.js';
@@ -141,13 +141,28 @@ function findMatchingRepository(scmService: ISCMService, uriIdentityService: IUr
 }
 
 class MutableMultiDiffResources extends Disposable implements IValueWithChangeEvent<readonly MultiDiffEditorItem[]> {
-	private readonly _onDidChange = this._register(new Emitter<void>());
-	readonly onDidChange: Event<void> = this._onDidChange.event;
+	private readonly _activeSubscription = this._register(new DisposableStore());
+	private readonly _onDidChange: Emitter<void>;
+	readonly onDidChange: Event<void>;
 	private _value: readonly MultiDiffEditorItem[];
 
-	constructor(initial: readonly MultiDiffEditorItem[]) {
+	constructor(
+		initial: readonly MultiDiffEditorItem[],
+		private readonly subscribe?: (update: (next: readonly MultiDiffEditorItem[]) => void) => IDisposable,
+	) {
 		super();
 		this._value = initial;
+		this._onDidChange = this._register(new Emitter<void>({
+			onWillAddFirstListener: () => {
+				if (this.subscribe) {
+					this._activeSubscription.add(this.subscribe(next => this.setValue(next)));
+				}
+			},
+			onDidRemoveLastListener: () => {
+				this._activeSubscription.clear();
+			},
+		}));
+		this.onDidChange = this._onDidChange.event;
 	}
 
 	get value(): readonly MultiDiffEditorItem[] {
@@ -155,6 +170,9 @@ class MutableMultiDiffResources extends Disposable implements IValueWithChangeEv
 	}
 
 	setValue(next: readonly MultiDiffEditorItem[]): void {
+		if (this._store.isDisposed) {
+			return;
+		}
 		this._value = next;
 		this._onDidChange.fire();
 	}
@@ -221,18 +239,26 @@ export class AdeProjectMultiDiffSourceResolver implements IMultiDiffSourceResolv
 		};
 
 		const initial = await loadRemoteItems();
-		const resources = new MutableMultiDiffResources(initial);
-		const listener = this.fileService.onDidFilesChange(e => {
-			if (e.affects(projectUri)) {
-				void loadRemoteItems().then(items => resources.setValue(items));
-			}
+		const resources = new MutableMultiDiffResources(initial, update => {
+			let seq = 0;
+			let disposed = false;
+			const listener = this.fileService.onDidFilesChange(e => {
+				if (e.affects(projectUri)) {
+					const runSeq = ++seq;
+					void loadRemoteItems().then(items => {
+						if (!disposed && runSeq === seq) {
+							update(items);
+						}
+					});
+				}
+			});
+			return {
+				dispose: () => {
+					disposed = true;
+					listener.dispose();
+				},
+			};
 		});
-		// Ensure listener lives as long as resources
-		const origDispose = resources.dispose.bind(resources);
-		resources.dispose = () => {
-			listener.dispose();
-			origDispose();
-		};
 
 		return {
 			resources,
@@ -285,21 +311,27 @@ export class AdeProjectMultiDiffSourceResolver implements IMultiDiffSourceResolv
 
 		const repo = findMatchingRepository(this.scmService, this.uriIdentityService, projectUri);
 		const initial = await buildLocalItems(repo);
-		const resources = new MutableMultiDiffResources(initial);
-
-		const store = new DisposableStore();
-		if (repo) {
+		const resources = new MutableMultiDiffResources(initial, repo ? (update => {
+			let seq = 0;
+			let disposed = false;
+			const store = new DisposableStore();
 			const triggerRefresh = () => {
-				void buildLocalItems(repo).then(items => resources.setValue(items));
+				const runSeq = ++seq;
+				void buildLocalItems(repo).then(items => {
+					if (!disposed && runSeq === seq) {
+						update(items);
+					}
+				});
 			};
 			store.add(repo.provider.onDidChangeResources(triggerRefresh));
 			store.add(repo.provider.onDidChangeResourceGroups(triggerRefresh));
-		}
-		const origDispose = resources.dispose.bind(resources);
-		resources.dispose = () => {
-			store.dispose();
-			origDispose();
-		};
+			return {
+				dispose: () => {
+					disposed = true;
+					store.dispose();
+				},
+			};
+		}) : undefined);
 
 		return {
 			resources,

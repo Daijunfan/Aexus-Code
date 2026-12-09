@@ -276,7 +276,9 @@ export class AdeSyspromptSyncService {
 
 		const genAtStart = this.remoteCacheGeneration;
 		const runSync = async (): Promise<IAdeEnsureSyspromptDocsResult> => {
-			if (svc.remoteExecCommand) {
+			const remoteHost = await svc.getHost(effectiveAuthority).catch(() => undefined);
+			const isRemoteWindows = remoteHost?.os === 'windows';
+			if (svc.remoteExecCommand && !isRemoteWindows) {
 				const safePosixPath = (p: string) => p.startsWith('-') ? `./${p}` : p;
 				const checkCalls = ADE_SYSPROMPT_MODULE_KEYS.map(key => {
 					const expectedSha = sha256Hex(ADE_SYSPROMPT_MODULE_DOCS[key]);
@@ -515,15 +517,31 @@ export class AdeSyspromptSyncService {
 			remoteExecCommand?: (authority: string, opts: { command: string; timeoutMs?: number }) => Promise<{ exitCode: number }>;
 		});
 		if (createdRels.length > 0 && svc.remoteExecCommand) {
-			const excludeLines = createdRels.map(rel => `grep -qxF ${posixQuote(`/${rel}`)} "$excl" 2>/dev/null || printf '%s\\n' ${posixQuote(`/${rel}`)} >> "$excl"`).join('; ');
-			const gitCmd = `excl=$(git -C ${posixQuote(remoteCwdPath)} rev-parse --path-format=absolute --git-path info/exclude 2>/dev/null || true); if [ -n "$excl" ]; then mkdir -p -- "$(dirname -- "$excl")"; touch "$excl"; ${excludeLines}; fi`;
-			await svc.remoteExecCommand(sshAlias, { command: gitCmd, timeoutMs: 6_000 }).catch(() => undefined);
+			const remoteHost = await this.cloudHosts.getHost(sshAlias).catch(() => undefined);
+			if (remoteHost?.os === 'windows') {
+				const psQuote = (v: string) => `'${v.replace(/['\u2018\u2019\u201a\u201b]/g, '$&$&')}'`;
+				const winCwd = remoteCwdPath.replace(/^\/([A-Za-z]:)/, '$1').replace(/\//g, '\\');
+				const psRels = createdRels.map(rel => psQuote(`/${rel}`)).join(', ');
+				const psCmd = [
+					`$ErrorActionPreference='Continue'`,
+					`$excl=(git -C ${psQuote(winCwd)} rev-parse --path-format=absolute --git-path info/exclude 2>$null | Select-Object -First 1)`,
+					`if($LASTEXITCODE -eq 0 -and $excl){ $excl=$excl.Trim(); $dir=[IO.Path]::GetDirectoryName($excl); if($dir -and -not (Test-Path -LiteralPath $dir)){ [void](New-Item -ItemType Directory -Path $dir -Force) }; if(-not (Test-Path -LiteralPath $excl)){ [void](New-Item -ItemType File -Path $excl -Force) }; $lines=@(Get-Content -LiteralPath $excl -ErrorAction SilentlyContinue); foreach($rel in @(${psRels})){ if($lines -notcontains $rel){ Add-Content -LiteralPath $excl -Value $rel } } }`,
+				].join('; ');
+				await svc.remoteExecCommand(sshAlias, { command: psCmd, timeoutMs: 6_000 }).catch(() => undefined);
+			} else {
+				const excludeLines = createdRels.map(rel => `grep -qxF ${posixQuote(`/${rel}`)} "$excl" 2>/dev/null || printf '%s\\n' ${posixQuote(`/${rel}`)} >> "$excl"`).join('; ');
+				const gitCmd = `excl=$(git -C ${posixQuote(remoteCwdPath)} rev-parse --path-format=absolute --git-path info/exclude 2>/dev/null || true); if [ -n "$excl" ]; then mkdir -p -- "$(dirname -- "$excl")"; touch "$excl"; ${excludeLines}; fi`;
+				await svc.remoteExecCommand(sshAlias, { command: gitCmd, timeoutMs: 6_000 }).catch(() => undefined);
+			}
 		}
 	}
 
 	buildRemoteIsolatedAgentWorkspaceDir(remoteHome: string, projectId: string, agentId: string): string {
-		const safePid = projectId.replace(/[^A-Za-z0-9_.-]/g, '_');
-		const safeAid = agentId.replace(/[^A-Za-z0-9_.-]/g, '_');
+		const safePid = projectId.trim().replace(/[^A-Za-z0-9_.-]/g, '_');
+		const safeAid = agentId.trim().replace(/[^A-Za-z0-9_.-]/g, '_');
+		if (!safePid || safePid === '.' || safePid === '..' || safePid.includes('..') || !safeAid || safeAid === '.' || safeAid === '..' || safeAid.includes('..')) {
+			throw new Error(`Invalid remote isolated workspace identifiers: ${projectId}/${agentId}`);
+		}
 		return path.posix.join(remoteHome.replace(/\/+$/, ''), ADE_REMOTE_STORE_DIR_NAME, 'workspaces', safePid, safeAid);
 	}
 

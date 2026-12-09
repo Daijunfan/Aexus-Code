@@ -12,6 +12,18 @@ import * as path from 'node:path';
  * so paths with spaces and arguments containing quotes or cmd metacharacters (`%&|<>()^`) never split or expand,
  * while avoiding Node 24's `EINVAL` on direct `.cmd`/`.bat` spawns (CVE-2024-27980).
  */
+/**
+ * Checks whether a `.cmd`/`.bat` executable and its arguments can be passed safely via
+ * `cmd.exe /d /s /c "..."` without risking BatBadBut / batch metacharacter injection.
+ */
+function canUseWinCmdSafely(executable: string, args: readonly string[]): boolean {
+	if (/[\r\n\0"&|<>^()%!]/.test(executable)) {
+		return false;
+	}
+	// Reject quotes & batch metacharacters (prevents BatBadBut / CVE-2024-27980 `\"&cmd` injection).
+	return args.every(a => !/[\r\n\0%"&|<>^()!]/.test(a));
+}
+
 function escapeWinCmdToken(arg: string, isCommand = false): string {
 	if (isCommand) {
 		return `"${arg.replace(/"/g, '')}"`;
@@ -116,12 +128,78 @@ async function main(): Promise<void> {
 	delete env.NODE_CHANNEL_FD;
 	delete env.NODE_CHANNEL_SERIALIZATION_MODE;
 
-	const executable = await resolveWindowsCommandIfBare(rawExecutable, env);
 	const isPosix = process.platform !== 'win32';
+	const reapTreeOnDisconnect = env.AEXUS_REAP_TREE_ON_DISCONNECT !== '0';
+	let child: cp.ChildProcess | undefined;
+	let terminatedBeforeSpawn = false;
+	let pendingTerminate: ((signal: NodeJS.Signals, killTree: boolean) => void) | undefined;
+	let preKillTreeRequested = false;
+	let prePreserveTreeRequested = false;
 
-	let child: cp.ChildProcess;
+	const dispatchEarlyOrLive = (signal: NodeJS.Signals, killTree: boolean): void => {
+		if (pendingTerminate) {
+			pendingTerminate(signal, killTree);
+		} else {
+			terminatedBeforeSpawn = true;
+			process.exit(0);
+		}
+	};
+
+	process.on('SIGTERM', () => {
+		if (!prePreserveTreeRequested) {
+			preKillTreeRequested = true;
+		}
+		dispatchEarlyOrLive('SIGTERM', preKillTreeRequested);
+	});
+	process.on('SIGINT', () => {
+		if (!preKillTreeRequested) {
+			prePreserveTreeRequested = true;
+		}
+		dispatchEarlyOrLive('SIGINT', preKillTreeRequested);
+	});
+	process.on('SIGHUP', () => {
+		if (!prePreserveTreeRequested) {
+			preKillTreeRequested = true;
+		}
+		dispatchEarlyOrLive('SIGTERM', preKillTreeRequested);
+	});
+	process.on('disconnect', () => {
+		if (!pendingTerminate) {
+			if (!prePreserveTreeRequested) {
+				terminatedBeforeSpawn = true;
+				process.exit(0);
+			}
+			return;
+		}
+		if (!prePreserveTreeRequested && reapTreeOnDisconnect && child && child.exitCode === null && child.signalCode === null) {
+			preKillTreeRequested = true;
+			pendingTerminate('SIGTERM', true);
+		}
+	});
+	process.on('message', (msg: unknown) => {
+		if (msg && typeof msg === 'object' && (msg as { type?: unknown }).type === 'terminate') {
+			const sig = (msg as { signal?: unknown }).signal;
+			const explicitKillTree = (msg as { killTree?: unknown }).killTree === true;
+			if (explicitKillTree) {
+				preKillTreeRequested = true;
+				prePreserveTreeRequested = false;
+			} else if (!preKillTreeRequested) {
+				prePreserveTreeRequested = true;
+			}
+			dispatchEarlyOrLive(sig === 'SIGINT' || sig === 'SIGKILL' ? sig : 'SIGTERM', preKillTreeRequested);
+		}
+	});
+
+	const executable = await resolveWindowsCommandIfBare(rawExecutable, env);
+	if (terminatedBeforeSpawn) {
+		process.exit(0);
+	}
+
 	if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(executable)) {
 		const unwrapped = await tryUnwrapWindowsCmdNodeShim(executable, env);
+		if (terminatedBeforeSpawn) {
+			process.exit(0);
+		}
 		if (unwrapped) {
 			const childEnv = unwrapped.useElectronAsNode ? { ...env, ELECTRON_RUN_AS_NODE: '1' } : env;
 			child = cp.spawn(unwrapped.nodeExe, [unwrapped.jsEntry, ...args], {
@@ -129,7 +207,7 @@ async function main(): Promise<void> {
 				env: childEnv,
 				windowsHide: true,
 			});
-		} else {
+		} else if (canUseWinCmdSafely(executable, args)) {
 			const comspec = env.ComSpec || path.join(env.SystemRoot || 'C:\\Windows', 'System32', 'cmd.exe');
 			const innerCmd = [escapeWinCmdToken(executable, true), ...args.map(a => escapeWinCmdToken(a, false))].join(' ');
 			child = cp.spawn(comspec, ['/d', '/s', '/c', `"${innerCmd}"`], {
@@ -138,6 +216,11 @@ async function main(): Promise<void> {
 				windowsHide: true,
 				windowsVerbatimArguments: true,
 			});
+		} else {
+			// Fail closed: invoking a non-Node `.cmd`/`.bat` wrapper via cmd.exe OR PowerShell still delegates through
+			// cmd.exe, where embedded quotes / `%VAR%` / `&|<>^()!` / newlines allow BatBadBut command injection.
+			process.stderr.write(`Refusing to launch Windows batch wrapper "${executable}" with unsafe shell metacharacters. Configure a native .exe or Node CLI path instead.\n`);
+			process.exit(1);
 		}
 	} else if (process.platform === 'win32' && /\.ps1$/i.test(executable)) {
 		const psExe = path.join(env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
@@ -163,10 +246,9 @@ async function main(): Promise<void> {
 		} catch { /* parent IPC may have closed */ }
 	}
 
-	const reapTreeOnDisconnect = env.AEXUS_REAP_TREE_ON_DISCONNECT !== '0';
 	let killTreeRequested = false;
-	let preserveTreeRequested = false;
 	let terminating = false;
+	let terminatingTree = false;
 
 	const terminate = (initialSignal: NodeJS.Signals = 'SIGTERM', killTree = false) => {
 		if (!child.pid) {
@@ -188,10 +270,11 @@ async function main(): Promise<void> {
 				singleKillTimer.unref?.();
 				return;
 			}
-			if (terminating && initialSignal !== 'SIGKILL') {
+			if (terminatingTree && initialSignal !== 'SIGKILL') {
 				return;
 			}
 			terminating = true;
+			terminatingTree = true;
 			const taskkill = cp.spawn(
 				path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe'),
 				['/PID', String(child.pid), '/T', '/F'],
@@ -253,49 +336,13 @@ async function main(): Promise<void> {
 		killTimer.unref?.();
 	};
 
-	process.on('SIGTERM', () => {
-		if (!preserveTreeRequested) {
-			killTreeRequested = true;
-		}
-		terminate('SIGTERM', killTreeRequested);
-	});
-	process.on('SIGINT', () => {
-		if (!killTreeRequested) {
-			preserveTreeRequested = true;
-		}
-		terminate('SIGINT', killTreeRequested);
-	});
-	process.on('SIGHUP', () => {
-		if (!preserveTreeRequested) {
-			killTreeRequested = true;
-		}
-		terminate('SIGTERM', killTreeRequested);
-	});
-	process.on('disconnect', () => {
-		if (!preserveTreeRequested && reapTreeOnDisconnect && child.exitCode === null && child.signalCode === null) {
-			killTreeRequested = true;
-			terminate('SIGTERM', true);
-		}
-	});
-	process.on('message', (msg: unknown) => {
-		if (msg && typeof msg === 'object' && (msg as { type?: unknown }).type === 'terminate') {
-			const sig = (msg as { signal?: unknown }).signal;
-			const explicitKillTree = (msg as { killTree?: unknown }).killTree === true;
-			if (explicitKillTree) {
-				killTreeRequested = true;
-				preserveTreeRequested = false;
-			} else if (!killTreeRequested) {
-				preserveTreeRequested = true;
-			}
-			terminate(sig === 'SIGINT' || sig === 'SIGKILL' ? sig : 'SIGTERM', killTreeRequested);
-		}
-	});
+	pendingTerminate = terminate;
 	child.on('error', error => {
 		console.error(error.message);
 		process.exit(1);
 	});
 	child.on('exit', (code, signal) => {
-		if (killTreeRequested && child.pid && isPosix) {
+		if ((killTreeRequested || preKillTreeRequested) && child?.pid && isPosix) {
 			// Sweep remaining grandchildren ONLY on explicit whole-tree session destruction or host crash reap.
 			killPosixProcessGroup(child.pid, 'SIGKILL');
 		}
