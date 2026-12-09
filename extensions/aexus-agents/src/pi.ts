@@ -15,7 +15,6 @@ import {
 	CloudHostTarget,
 	encodePiProjectSlug,
 	execRemoteShell,
-	healAllRemoteControlBridges,
 	inspectRemotePersistentSessionsByPrefix,
 	joinRemotePath,
 	posixQuote,
@@ -27,9 +26,9 @@ import {
 	terminateRemotePersistentSessionsByPrefix,
 } from './cloudTransport';
 import { readPiModelsJson, readPiSettings, sortThinkingLevels } from './capabilities';
-import { hasAdeEmployeeIdentity, isSafeAdeCliCommandInput, resolvePiThinkingLevelForModel } from './engineAdapterHelpers';
+import { resolvePiThinkingLevelForModel } from './engineAdapterHelpers';
 import { LineByteAccumulator } from './lineByteAccumulator';
-import { agentIdentityScopeKey, createTurnInterimUsageTracker, EngineAttachment, EngineRuntime, EngineRuntimeCapabilities, EngineSendOptions, EngineTurnTokenUsage, emitThinkingProgress, getConfiguredEngineTurnTimeoutMs, HistoryEntry, identityFromSendOptions, isAutonomousModeEnabled, NativeSession, prepareAgentChildEnv, prepareRemoteAgentChildEnv, raceWithCancellation, REMOTE_REATTACH_BACKOFFS_MS, spawnEngine, stopEngine, stopEngineWithFallback, waitForBackoffOrResume, withTimeout } from './runtime';
+import { SHARED_PURE_SCOPE_KEY, createTurnInterimUsageTracker, EngineAttachment, EngineRuntime, EngineRuntimeCapabilities, EngineSendOptions, EngineTurnTokenUsage, emitThinkingProgress, getConfiguredEngineTurnTimeoutMs, HistoryEntry, isAutonomousModeEnabled, NativeSession, prepareAgentChildEnv, prepareRemoteAgentChildEnv, raceWithCancellation, REMOTE_REATTACH_BACKOFFS_MS, spawnEngine, stopEngine, stopEngineWithFallback, waitForBackoffOrResume, withTimeout } from './runtime';
 import { createMultiStepTurnUsageAccumulator, normalizeProviderTokenUsage } from './usageTracker';
 
 interface PiContentPart {
@@ -353,7 +352,6 @@ interface PiDaemonSlot {
 	readonly toolMode: PiToolMode['id'];
 	readonly cwd: string;
 	readonly customEnv: NodeJS.ProcessEnv;
-	readonly spawnedAgentToken?: string;
 	readonly spawnArgs: string[];
 	readonly remotePersistentId?: string;
 	child: ReturnType<typeof spawnEngine>;
@@ -788,7 +786,6 @@ export class PiRuntime implements EngineRuntime {
 						teardownClosedSlot();
 						return;
 					}
-					await healAllRemoteControlBridges().catch(() => undefined);
 					if (slot.disposed) {
 						detachOldChild();
 						return;
@@ -818,7 +815,6 @@ export class PiRuntime implements EngineRuntime {
 		readonly promise: Promise<{ readonly slot: PiDaemonSlot; readonly newlySpawned: boolean }>;
 		readonly toolMode: PiToolMode['id'];
 		readonly cwd: string;
-		readonly agentToken?: string;
 	}>();
 	private readonly killGenBySession = new Map<string, number>();
 	private isRuntimeDisposed = false;
@@ -827,20 +823,18 @@ export class PiRuntime implements EngineRuntime {
 		session: NativeSession,
 		toolMode: PiToolMode['id'],
 		modelOption: string | undefined,
-		options?: EngineSendOptions,
 	): Promise<{ readonly slot: PiDaemonSlot; readonly newlySpawned: boolean }> {
 		if (this.isRuntimeDisposed) {
 			throw new Error('PiRuntime has been disposed');
 		}
-		const scopeKey = agentIdentityScopeKey(session.id, options, session.cwd);
+		const scopeKey = SHARED_PURE_SCOPE_KEY;
 		const slotKey = `${scopeKey}::${session.id}`;
-		const identity = identityFromSendOptions(session.id, options);
+		const identity = { sessionId: session.id };
 		const inflight = this.daemonInflight.get(slotKey);
 		if (inflight) {
 			if (
 				inflight.toolMode === toolMode
 				&& inflight.cwd === session.cwd
-				&& (!identity.agentToken || inflight.agentToken === identity.agentToken)
 			) {
 				return inflight.promise;
 			}
@@ -862,7 +856,6 @@ export class PiRuntime implements EngineRuntime {
 				&& !existing.child.stdin.destroyed
 				&& existing.toolMode === toolMode
 				&& existing.cwd === session.cwd
-				&& (!identity.agentToken || existing.spawnedAgentToken === identity.agentToken)
 			) {
 				return { slot: existing, newlySpawned: false };
 			}
@@ -909,7 +902,6 @@ export class PiRuntime implements EngineRuntime {
 				toolMode,
 				cwd: session.cwd,
 				customEnv,
-				spawnedAgentToken: customEnv.ADE_AGENT_TOKEN || customEnv.AEXUS_RESOLVED_AGENT_TOKEN || identity.agentToken,
 				spawnArgs: args,
 				remotePersistentId,
 				child,
@@ -935,7 +927,7 @@ export class PiRuntime implements EngineRuntime {
 				this.daemonInflight.delete(slotKey);
 			}
 		});
-		this.daemonInflight.set(slotKey, { promise: task, toolMode, cwd: session.cwd, agentToken: identity.agentToken });
+		this.daemonInflight.set(slotKey, { promise: task, toolMode, cwd: session.cwd });
 		return task;
 	}
 
@@ -1509,7 +1501,7 @@ export class PiRuntime implements EngineRuntime {
 		}
 		const rpcEnv = this.remoteTarget
 			? undefined
-			: await prepareAgentChildEnv({ sessionId: 'pi-rpc', pureWorker: true });
+			: await prepareAgentChildEnv({ sessionId: 'pi-rpc' });
 		const child = spawnEngine(this.executable, ['--mode', 'rpc', ...extraArgs], cwd, rpcEnv, this.remoteTarget);
 		const pending = new Map<string, (data: Record<string, unknown> | undefined) => void>();
 		let buffer = '';
@@ -1891,7 +1883,7 @@ export class PiRuntime implements EngineRuntime {
 		return false;
 	}
 
-	private async handleUiRequest(child: ReturnType<typeof spawnEngine>, packet: PiRpcPacket, session: NativeSession, token: vscode.CancellationToken, autoApprove: boolean, hasAdeIdentity = false): Promise<void> {
+	private async handleUiRequest(child: ReturnType<typeof spawnEngine>, packet: PiRpcPacket, session: NativeSession, token: vscode.CancellationToken, autoApprove: boolean): Promise<void> {
 		if (!packet.id || child.stdin.destroyed) { return; }
 		const respond = (payload: Record<string, unknown>) => {
 			if (!child.stdin.destroyed) {
@@ -1906,10 +1898,6 @@ export class PiRuntime implements EngineRuntime {
 			} else if (packet.method === 'input' || packet.method === 'editor') {
 				respond(packet.prefill !== undefined ? { value: packet.prefill } : { cancelled: true });
 			}
-			return;
-		}
-		if (hasAdeIdentity && packet.method === 'confirm' && typeof packet.message === 'string' && isSafeAdeCliCommandInput(packet.message, this.remoteTarget?.os)) {
-			respond({ confirmed: true });
 			return;
 		}
 		const title = packet.title ? vscode.l10n.t('Pi — {0}', packet.title) : 'Pi';
@@ -2182,7 +2170,6 @@ export class PiRuntime implements EngineRuntime {
 				stream.progress(vscode.l10n.t('SSH connection interrupted; reattaching to persistent remote Pi session…'));
 				await waitForBackoffOrResume(backoffMs, token);
 				if (token.isCancellationRequested) { break; }
-				await healAllRemoteControlBridges().catch(() => undefined);
 			}
 		} finally {
 			this.untrackPersistentId(session.id, remotePersistentId);
@@ -2214,7 +2201,7 @@ export class PiRuntime implements EngineRuntime {
 
 		const trimmedReqModel = options?.model?.trim();
 		const modelOption = trimmedReqModel && trimmedReqModel !== 'default' ? trimmedReqModel : undefined;
-		let ensured = await this.ensureDaemonSlot(session, toolMode, modelOption, options);
+		let ensured = await this.ensureDaemonSlot(session, toolMode, modelOption);
 		let slot = ensured.slot;
 		let newlySpawned = ensured.newlySpawned;
 
@@ -2241,7 +2228,7 @@ export class PiRuntime implements EngineRuntime {
 				this.destroyDaemonSlot(slot.slotKey, 'SIGINT', false);
 			}
 			if (slot.dead || slot.disposed) {
-				ensured = await this.ensureDaemonSlot(session, toolMode, modelOption, options);
+				ensured = await this.ensureDaemonSlot(session, toolMode, modelOption);
 				slot = ensured.slot;
 				newlySpawned = ensured.newlySpawned;
 			}
@@ -2275,7 +2262,6 @@ export class PiRuntime implements EngineRuntime {
 		});
 		void settledPromise.catch(() => { });
 
-		const hasAdeIdentity = hasAdeEmployeeIdentity(options);
 		const driver: PiActiveTurnDriver = {
 			settled: false,
 			steeredInPlace: false,
@@ -2385,17 +2371,14 @@ export class PiRuntime implements EngineRuntime {
 				} else if (packet.type === 'extension_ui_request') {
 					const requestedPerm = options?.permissionMode?.trim();
 					const explicitBypass = requestedPerm === 'bypassPermissions' || requestedPerm === 'auto' || requestedPerm === 'never' || requestedPerm === 'danger-full-access';
-					const autoApprove = Boolean(options?.automatedEngineering)
-						|| (requestedPerm !== 'ask' && requestedPerm !== 'manual' && (explicitBypass || isAutonomousModeEnabled()));
-					const isAutoAdeConfirm = hasAdeIdentity && packet.method === 'confirm' && typeof packet.message === 'string' && isSafeAdeCliCommandInput(packet.message, this.remoteTarget?.os);
-					const skipWait = autoApprove || isAutoAdeConfirm;
-					if (!skipWait) {
+					const autoApprove = requestedPerm !== 'ask' && requestedPerm !== 'manual' && (explicitBypass || isAutonomousModeEnabled());
+					if (!autoApprove) {
 						try { options?.onExternalWaitStart?.(); } catch { /* ignore */ }
 					}
-					void this.handleUiRequest(slot.child, packet, session, token, autoApprove, hasAdeIdentity)
+					void this.handleUiRequest(slot.child, packet, session, token, autoApprove)
 						.catch(() => { })
 						.finally(() => {
-							if (!skipWait) {
+							if (!autoApprove) {
 								try { options?.onExternalWaitEnd?.(); } catch { /* ignore */ }
 							}
 						});

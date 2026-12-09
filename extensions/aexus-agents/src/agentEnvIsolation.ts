@@ -12,14 +12,6 @@ export type CodexSandboxMode = 'read-only' | 'workspace-write' | 'danger-full-ac
 
 export interface AgentChildIdentity {
 	readonly sessionId?: string;
-	readonly projectId?: string;
-	readonly agentId?: string;
-	readonly pureWorker?: boolean;
-	readonly agentToken?: string;
-	readonly controlSocketPath?: string;
-	readonly remoteBridgeFile?: string;
-	readonly remoteControlEndpoint?: string;
-	readonly remoteBinDir?: string;
 }
 
 const STRIPPED_ADE_ENV_KEYS: readonly string[] = [
@@ -45,32 +37,6 @@ const STRIPPED_ADE_ENV_KEYS: readonly string[] = [
 	'AEXUS_ADE_REMOTE_BRIDGE_FILE',
 ];
 
-export function isPureIdeSessionIdentity(identity?: AgentChildIdentity): boolean {
-	if (!identity) {
-		return true;
-	}
-	if (identity.pureWorker === true) {
-		return true;
-	}
-	return !(identity.projectId && identity.agentId && identity.agentToken);
-}
-
-/**
- * Computes a strictly isolated daemon slot key per ADE Project employee (`ade:${projectId}:${agentId}`),
- * preventing persistent engine daemons (`codex app-server`, `kilo serve`, `opencode serve`, `acp`) from
- * sharing `ADE_AGENT_TOKEN` across different employees in the same workspace folder.
- * Standalone IDE sessions share `SHARED_PURE_SCOPE_KEY` with zero ADE credentials.
- */
-export function computeAgentIdentityScopeKey(
-	_sessionId: string,
-	identity?: AgentChildIdentity,
-	_cwd?: string,
-): string {
-	if (identity?.projectId && identity?.agentId && !identity.pureWorker) {
-		return `ade:${identity.projectId}:${identity.agentId}`;
-	}
-	return SHARED_PURE_SCOPE_KEY;
-}
 
 const STRIPPED_ADE_ENV_UPPER = new Set(STRIPPED_ADE_ENV_KEYS.map(k => k.toUpperCase()));
 
@@ -85,86 +51,6 @@ export function stripAdeControlEnv(baseEnv: NodeJS.ProcessEnv = process.env): No
 	return out;
 }
 
-export function stripDirectoriesFromPath(rawPath: string | undefined, dirsToRemove: readonly string[]): string {
-	if (!rawPath) {
-		return '';
-	}
-	const isWin = process.platform === 'win32';
-	const normRemove = new Set(
-		dirsToRemove
-			.filter(Boolean)
-			.map(d => {
-				const resolved = path.resolve(d).replace(/[\\/]+$/, '');
-				return isWin ? resolved.toLowerCase() : resolved;
-			}),
-	);
-	if (normRemove.size === 0) {
-		return rawPath;
-	}
-	return rawPath
-		.split(path.delimiter)
-		.filter(seg => {
-			const trimmed = seg.trim().replace(/^"+|"+$/g, '');
-			if (!trimmed) {
-				return false;
-			}
-			const resolved = path.resolve(trimmed).replace(/[\\/]+$/, '');
-			const key = isWin ? resolved.toLowerCase() : resolved;
-			return !normRemove.has(key);
-		})
-		.join(path.delimiter);
-}
-
-export function buildAgentChildEnv(params: {
-	readonly identity?: AgentChildIdentity;
-	readonly baseEnv?: NodeJS.ProcessEnv;
-	readonly cliBinDirs?: readonly string[];
-}): NodeJS.ProcessEnv {
-	const cleaned = stripAdeControlEnv(params.baseEnv ?? process.env);
-	const cliDirs = params.cliBinDirs ?? [];
-	const canonicalPathKey = process.platform === 'win32' ? 'Path' : 'PATH';
-	let existingPath = '';
-	for (const k of Object.keys(cleaned)) {
-		if (k.toLowerCase() === 'path') {
-			if (!existingPath && typeof cleaned[k] === 'string') {
-				existingPath = cleaned[k]!;
-			}
-			delete cleaned[k];
-		}
-	}
-
-	if (isPureIdeSessionIdentity(params.identity)) {
-		const strippedPath = stripDirectoriesFromPath(existingPath, cliDirs);
-		cleaned[canonicalPathKey] = strippedPath;
-		if (process.platform !== 'win32') {
-			cleaned.PATH = strippedPath;
-		}
-		return cleaned;
-	}
-
-	const id = params.identity!;
-	const prepend = cliDirs.filter(Boolean).join(path.delimiter);
-	const withCliPath = prepend
-		? (existingPath ? `${prepend}${path.delimiter}${existingPath}` : prepend)
-		: existingPath;
-	cleaned[canonicalPathKey] = withCliPath;
-	if (process.platform !== 'win32') {
-		cleaned.PATH = withCliPath;
-	}
-	if (id.agentToken) {
-		cleaned.ADE_AGENT_TOKEN = id.agentToken;
-	}
-	if (id.controlSocketPath) {
-		cleaned.ADE_CONTROL_SOCKET = id.controlSocketPath;
-	}
-	if (id.remoteControlEndpoint) {
-		cleaned.ADE_CONTROL_ENDPOINT = id.remoteControlEndpoint;
-	}
-	if (id.remoteBridgeFile) {
-		cleaned.ADE_CONTROL_BRIDGE_FILE = id.remoteBridgeFile;
-	}
-	return cleaned;
-}
 
 export function isPathWithinOrEqual(candidatePath: string, rootDir: string): boolean {
 	const isWin = process.platform === 'win32';

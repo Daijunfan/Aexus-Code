@@ -33,6 +33,8 @@ import type { NativeSessionTransport } from './nativeSessionAdapter.js';
 export const IAetherWorkbench = createDecorator<IAetherWorkbench>('aetherWorkbench');
 export interface IAetherWorkbench {
 	readonly _serviceBrand: undefined;
+	revealExistingProject(projectId: string): Promise<boolean>;
+	openUnit(projectId: string, unitId: string): Promise<void>;
 	connect(adeId: string): Promise<{endpoint: string; projectId: string}>;
 	host(endpoint: string): WorkbenchHost;
 }
@@ -161,6 +163,25 @@ class AetherWorkbench extends Disposable implements IAetherWorkbench {
 			}
 		}));
 		this._register(toDisposable(() => this.scopes.clear()));
+	}
+	async revealExistingProject(projectId: string): Promise<boolean> {
+		await this.connection.channel.call<string>('endpoint');
+		const catalog = record(await this.get('/api/v1/projects'));
+		const project = rows(catalog.projects).find(item => item.project_id === projectId);
+		if (!project) { return false; }
+		if (!this.projects.getProjectPage(projectId)) {
+			const workspace = rows(catalog.workspaces).find(item => item.workspace_id === project.workspace_id);
+			const source = workspace?.folder_uri ?? project.repo_root;
+			if (typeof source !== 'string' || !source) { return false; }
+			const folder = /^(?:[A-Za-z]:[\\/]|\/)/.test(source) ? URI.file(source) : URI.parse(source);
+			this.projects.registerProject(folder);
+			await this.projects.refreshCatalog();
+		}
+		return true;
+	}
+	async openUnit(adeId: string, unitId: string): Promise<void> {
+		const {projectId} = await this.connect(adeId);
+		await this.native.openNativeSession(await this.resolveTarget(projectId, unitId));
 	}
 	async connect(adeId: string) {
 		const endpoint = await this.connection.channel.call<string>('endpoint');

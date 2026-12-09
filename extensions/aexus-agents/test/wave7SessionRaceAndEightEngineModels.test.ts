@@ -12,7 +12,6 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { after, describe, test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { computeCliHmacRequestProof, computeCliHmacResponseProof } from '../src/adeCliTransport.ts';
 import {
 	discoverEngineModels,
 	foldAntigravityModelVariant,
@@ -22,12 +21,6 @@ import {
 	THINKING_LEVELS,
 } from '../src/capabilities.ts';
 import {
-	ADE_SAFE_CLI_COMMANDS,
-	isSafeAcpAdePermissionRequest,
-	isSafeAdeCliBashCommand,
-	isSafeAdeCliCommandInput,
-	isSafeCodexAdeApprovalRequest,
-	isSafeKiloAdePermissionRequest,
 	sanitizeSensitiveErrorText,
 } from '../src/engineAdapterHelpers.ts';
 
@@ -35,6 +28,7 @@ const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const EXTENSION_ROOT = path.resolve(TEST_DIR, '..');
 
 interface VscodeMockController {
+	readonly warnings: string[];
 	autonomousMode: boolean;
 	cliPaths: Record<string, string>;
 	httpProxy: string;
@@ -304,6 +298,7 @@ class MockChatResponseTurn2 {
 
 const configListeners = new Set();
 export const __controller = {
+	warnings: [],
 	autonomousMode: true,
 	cliPaths: {},
 	httpProxy: '',
@@ -312,6 +307,7 @@ export const __controller = {
 	createUri: (raw) => MockUri.parse(raw),
 	createCts: () => new MockCancellationTokenSource(),
 	resetForActivation: () => {
+		__controller.warnings.length = 0;
 		__controller.registeredCommands.clear();
 		__controller.contentProviders.clear();
 		configListeners.clear();
@@ -360,7 +356,7 @@ export const workspace = {
 	},
 };
 export const window = {
-	showWarningMessage: async () => undefined,
+	showWarningMessage: async (message) => { __controller.warnings.push(message); },
 	showInformationMessage: async () => undefined,
 	showErrorMessage: async () => undefined,
 	showInputBox: async () => undefined,
@@ -455,171 +451,6 @@ function createExtensionContextStub(vscodeMock: VscodeMockController, initialSta
 }
 
 describe('Wave 7 Track A + Track B2: Session Race Elimination, 8-Engine Self-Healing & Real Model/Effort Discovery', { skip: process.platform === 'win32' ? 'POSIX mock CLIs.' : false }, () => {
-	test('[Track A-1] cuts pre-send markAgentSessionStarted -> syncCachedEmployeeMeta fake-UUID race and self-heals poisoned Chief state.vscdb entries', async () => {
-		const bundle = await loadWave7Bundle();
-		const { vscodeMock, activateExtension, encodeClaudeProjectSlug } = bundle;
-
-		const tmpDir = createTempDir('w7-race-');
-		const claudeCfgDir = path.join(tmpDir, 'claude-cfg');
-		fs.mkdirSync(path.join(claudeCfgDir, 'projects'), { recursive: true });
-		const invocationsLog = path.join(tmpDir, 'invocations.jsonl');
-
-		// Strict mock Claude CLI: rejects --resume if .jsonl does not exist on disk yet, creates .jsonl on --session-id!
-		const mockClaude = createExecutableNodeScript(tmpDir, 'claude', `
-const fs = require('node:fs');
-const path = require('node:path');
-const readline = require('node:readline');
-const argv = process.argv.slice(2);
-const resumeIdx = argv.indexOf('--resume');
-const sidIdx = argv.indexOf('--session-id');
-const sid = resumeIdx >= 0 ? argv[resumeIdx + 1] : (sidIdx >= 0 ? argv[sidIdx + 1] : 'unknown');
-const slug = process.cwd().replace(/[^A-Za-z0-9]/g, '-');
-const projDir = path.join(process.env.CLAUDE_CONFIG_DIR, 'projects', slug);
-const jsonlPath = path.join(projDir, sid + '.jsonl');
-fs.appendFileSync(${JSON.stringify(invocationsLog)}, JSON.stringify({ argv, isResume: resumeIdx >= 0, sid }) + '\\n');
-if (resumeIdx >= 0 && !fs.existsSync(jsonlPath)) {
-	process.stdout.write(JSON.stringify({
-		type: 'result',
-		subtype: 'error_during_execution',
-		is_error: true,
-		errors: ['No conversation found with session ID: ' + sid],
-	}) + '\\n');
-	process.exit(1);
-}
-const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-rl.on('line', (line) => {
-	if (!line.trim()) return;
-	fs.mkdirSync(projDir, { recursive: true });
-	fs.appendFileSync(jsonlPath, JSON.stringify({ type: 'user', uuid: 'u1', message: { content: 'hi' } }) + '\\n');
-	process.stdout.write(JSON.stringify({ type: 'system', subtype: 'init', model: 'deepseek-flash[1m]' }) + '\\n');
-	process.stdout.write(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'Chief ready' }] } }) + '\\n');
-	process.stdout.write(JSON.stringify({ type: 'result', is_error: false, result: 'Chief ready' }) + '\\n');
-	process.exit(0);
-});
-`);
-
-		const savedClaudeCfg = process.env.CLAUDE_CONFIG_DIR;
-		const savedPath = process.env.PATH;
-		process.env.CLAUDE_CONFIG_DIR = claudeCfgDir;
-		process.env.PATH = '';
-
-		const poisonedChiefUuid = 'b9b1b4cb-1111-4222-8333-444444444444';
-		vscodeMock.resetForActivation();
-		vscodeMock.autonomousMode = true;
-		vscodeMock.cliPaths = { claude: mockClaude };
-
-		const ctx = createExtensionContextStub(vscodeMock, {
-			nativeSessions: {
-				'claude:ade-proj_poison-agent_chief': {
-					id: poisonedChiefUuid,
-					resourceId: 'ade-proj_poison-agent_chief',
-					engine: 'claude',
-					cwd: tmpDir,
-					label: 'Chief',
-					created: Date.now() - 10000,
-					updated: Date.now() - 10000,
-					provisional: false, // Poisoned by legacy bug without .jsonl on disk!
-					nativeId: poisonedChiefUuid,
-					adeProjectId: 'proj_poison',
-					adeAgentId: 'agent_chief',
-				},
-			},
-		});
-
-		const lifecycleEvents: string[] = [];
-		try {
-			await activateExtension(ctx);
-
-			vscodeMock.registeredCommands.set('aexus.ade.resolveEmployeeSessionMeta', async (_projId: unknown, agentId: unknown) => {
-				if (agentId === 'agent_chief') {
-					return {
-						agentId: 'agent_chief',
-						name: 'Chief',
-						engine: 'claude',
-						sessionStarted: true,
-						workspaceCwdUri: `file://${tmpDir}`,
-						nativeSessionId: poisonedChiefUuid,
-					};
-				}
-				return {
-					agentId: 'agent_fresh',
-					name: 'Fresh Engineer',
-					engine: 'claude',
-					sessionStarted: false,
-					workspaceCwdUri: `file://${tmpDir}`,
-				};
-			});
-
-			vscodeMock.registeredCommands.set('aexus.ade.markAgentSessionStarting', async (projId: unknown, agentId: unknown, resUri: unknown) => {
-				lifecycleEvents.push(`starting:${String(projId)}:${String(agentId)}:${String(resUri)}`);
-				// Simulate aggressive fireProjectChanged -> syncCachedEmployeeMeta callback during pre-send!
-				const syncFn = vscodeMock.registeredCommands.get('aexus.ade.syncCachedEmployeeMeta');
-				await syncFn?.({
-					projectId: projId,
-					agents: [{
-						agentId,
-						name: 'Fresh Engineer',
-						engine: 'claude',
-						sessionStarted: true,
-						workspaceCwdUri: `file://${tmpDir}`,
-						nativeSessionId: '00000000-fake-race-uuid-999999999999',
-					}],
-				});
-			});
-
-			vscodeMock.registeredCommands.set('aexus.ade.markAgentSessionStarted', async (projId: unknown, agentId: unknown, sid: unknown) => {
-				lifecycleEvents.push(`started:${String(projId)}:${String(agentId)}:${String(sid)}`);
-			});
-
-			const claudeProvider = vscodeMock.contentProviders.get('aexus-claude')!;
-			const cts = vscodeMock.createCts();
-
-			// Subcase A: Brand-new unstarted employee survives mid-flight syncCachedEmployeeMeta without fake-UUID overwrite or --resume crash
-			const freshUri = vscodeMock.createUri('aexus-claude:/ade-proj_race-agent_fresh');
-			const freshSession = await claudeProvider.provideChatSessionContent(freshUri, cts.token);
-			const freshStream = makeCollectStream();
-			await freshSession.requestHandler!({ prompt: 'hi fresh', references: [] }, {}, freshStream.stream, cts.token);
-			assert.equal(freshStream.getMarkdown(), 'Chief ready');
-			assert.equal(lifecycleEvents[0], 'starting:proj_race:agent_fresh:aexus-claude:/ade-proj_race-agent_fresh');
-			assert.equal(lifecycleEvents[1]?.startsWith('started:proj_race:agent_fresh:'), true);
-			assert.equal(lifecycleEvents[1]?.endsWith('00000000-fake-race-uuid-999999999999'), false, 'Active turn must reject mid-flight nativeSessionId overwrite');
-
-			// Subcase B: Poisoned Chief (provisional: false in state.vscdb, no .jsonl on disk) heals via --session-id on Turn 1, then uses --resume on Turn 2
-			const chiefUri = vscodeMock.createUri('aexus-claude:/ade-proj_poison-agent_chief');
-			const chiefSession = await claudeProvider.provideChatSessionContent(chiefUri, cts.token);
-			const s1 = makeCollectStream();
-			await chiefSession.requestHandler!({ prompt: 'hi，你的职级？', references: [] }, {}, s1.stream, cts.token);
-			assert.equal(s1.getMarkdown(), 'Chief ready');
-
-			const realTmpDir = fs.realpathSync(tmpDir);
-			const expectedJsonl = path.join(claudeCfgDir, 'projects', encodeClaudeProjectSlug(realTmpDir), `${poisonedChiefUuid}.jsonl`);
-			assert.equal(fs.existsSync(expectedJsonl), true, 'Turn 1 must materialize .jsonl under encoded cwd slug');
-
-			const s2 = makeCollectStream();
-			await chiefSession.requestHandler!({ prompt: 'second turn', references: [] }, {}, s2.stream, cts.token);
-			assert.equal(s2.getMarkdown(), 'Chief ready');
-
-			const logged = fs.readFileSync(invocationsLog, 'utf8').trim().split('\n').map(l => JSON.parse(l) as { isResume: boolean; sid: string });
-			assert.equal(logged.length, 3);
-			assert.equal(logged[0].isResume, false, 'Fresh session Turn 1 must use --session-id');
-			assert.equal(logged[1].sid, poisonedChiefUuid);
-			assert.equal(logged[1].isResume, false, 'Poisoned Chief without .jsonl must self-heal with --session-id');
-			assert.equal(logged[2].sid, poisonedChiefUuid);
-			assert.equal(logged[2].isResume, true, 'Once .jsonl exists on disk, Turn 2 must use --resume');
-
-			freshSession.dispose();
-			chiefSession.dispose();
-			cts.dispose();
-		} finally {
-			ctx.disposeAll();
-			if (savedClaudeCfg === undefined) {
-				delete process.env.CLAUDE_CONFIG_DIR;
-			} else {
-				process.env.CLAUDE_CONFIG_DIR = savedClaudeCfg;
-			}
-			process.env.PATH = savedPath;
-		}
-	});
 
 	test('[Track A-2 & A-3] surfaces sanitized real errors (event.errors + stderr) and self-heals missing sessions & rejected models across Claude, Codex, Kilo & ACP', async () => {
 		const bundle = await loadWave7Bundle();
@@ -1178,6 +1009,20 @@ process.exit(1);
 			assert.equal(claudeModels[1]?.id, 'deepseek-flash[1m]', 'Configured default model must be first after default item');
 
 			await activateExtension(ctx);
+			const foreign = vscodeMock.createUri('aether-session:/example/unit');
+			const warningsBefore = vscodeMock.warnings.length;
+			for (const command of ['info', 'history', 'prefetch']) {
+				assert.equal(await vscodeMock.registeredCommands.get('aexus.agentEngines.' + command)!(foreign), undefined);
+			}
+			const claudeProvider = vscodeMock.contentProviders.get('aexus-claude')!;
+			const cts = vscodeMock.createCts();
+			try {
+				await assert.rejects(claudeProvider.provideChatSessionContent(foreign, cts.token), /another provider/);
+				await assert.rejects(claudeProvider.provideChatSessionContent(vscodeMock.createUri('aexus-codex:/session'), cts.token), /another provider/);
+			} finally {
+				cts.dispose();
+			}
+			assert.equal(vscodeMock.warnings.length, warningsBefore, 'Restoring foreign sessions must never prompt to install a CLI');
 			let dshOptionsFired = 0;
 			const dshProvider = vscodeMock.contentProviders.get('aexus-dsh')!;
 			const disp = dshProvider.onDidChangeChatSessionProviderOptions?.(() => {
@@ -1208,487 +1053,6 @@ process.exit(1);
 				process.env.CLAUDE_CONFIG_DIR = savedClaudeCfg;
 			}
 			process.env.PATH = savedPath;
-		}
-	});
-
-	test('[Cross-Track Seam 1] resets started employee (provisional: false) on allowSessionReset host switch & engine switch: kills old runtime slot, rotates UUID, sets provisional/unmaterialized=true, updates cwd, and starts clean next turn', async () => {
-		const bundle = await loadWave7Bundle();
-		const { vscodeMock, activateExtension } = bundle;
-
-		const tmpDir = createTempDir('w7-seam1-reset-');
-		const wsLocalA = path.join(tmpDir, 'ws-local-a');
-		const wsLocalB = path.join(tmpDir, 'ws-local-b');
-		const claudeCfgDir = path.join(tmpDir, 'claude-cfg');
-		fs.mkdirSync(wsLocalA, { recursive: true });
-		fs.mkdirSync(wsLocalB, { recursive: true });
-		fs.mkdirSync(path.join(claudeCfgDir, 'projects'), { recursive: true });
-
-		const claudeRunsLog = path.join(tmpDir, 'claude-runs.jsonl');
-		const codexDaemonPidFile = path.join(tmpDir, 'codex-daemon.pid');
-		const codexRunsLog = path.join(tmpDir, 'codex-runs.jsonl');
-
-		const mockClaude = createExecutableNodeScript(tmpDir, 'claude', `
-const fs = require('node:fs');
-const path = require('node:path');
-const readline = require('node:readline');
-const argv = process.argv.slice(2);
-const resumeIdx = argv.indexOf('--resume');
-const sidIdx = argv.indexOf('--session-id');
-const sid = resumeIdx >= 0 ? argv[resumeIdx + 1] : (sidIdx >= 0 ? argv[sidIdx + 1] : 'unknown');
-const slug = process.cwd().replace(/[^A-Za-z0-9]/g, '-');
-const projDir = path.join(process.env.CLAUDE_CONFIG_DIR, 'projects', slug);
-const jsonlPath = path.join(projDir, sid + '.jsonl');
-fs.appendFileSync(${JSON.stringify(claudeRunsLog)}, JSON.stringify({ cwd: process.cwd(), isResume: resumeIdx >= 0, sid }) + '\\n');
-if (resumeIdx >= 0 && !fs.existsSync(jsonlPath)) {
-	process.stdout.write(JSON.stringify({
-		type: 'result',
-		is_error: true,
-		errors: ['No conversation found with session ID: ' + sid],
-	}) + '\\n');
-	process.exit(1);
-}
-const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-rl.on('line', (line) => {
-	if (!line.trim()) return;
-	fs.mkdirSync(projDir, { recursive: true });
-	fs.appendFileSync(jsonlPath, JSON.stringify({ type: 'user', uuid: 'u', message: { content: line } }) + '\\n');
-	process.stdout.write(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'Claude:' + sid } ] } }) + '\\n');
-	process.stdout.write(JSON.stringify({ type: 'result', is_error: false, result: 'Claude:' + sid }) + '\\n');
-	process.exit(0);
-});
-`);
-
-		const mockCodex = createExecutableNodeScript(tmpDir, 'codex', `
-const fs = require('node:fs');
-const readline = require('node:readline');
-fs.writeFileSync(${JSON.stringify(codexDaemonPidFile)}, String(process.pid), 'utf8');
-let seq = 0;
-const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-rl.on('line', (line) => {
-	if (!line.trim()) return;
-	const msg = JSON.parse(line);
-	if (msg.method === 'initialize') {
-		process.stdout.write(JSON.stringify({ id: msg.id, result: { serverInfo: { name: 'mock-codex' } } }) + '\\n');
-	} else if (msg.method === 'thread/start') {
-		seq++;
-		const tid = 'codex-native-thread-' + seq;
-		fs.appendFileSync(${JSON.stringify(codexRunsLog)}, JSON.stringify({ method: 'thread/start', tid, cwd: process.cwd() }) + '\\n');
-		process.stdout.write(JSON.stringify({ id: msg.id, result: { thread: { id: tid, cwd: process.cwd(), createdAt: 1, updatedAt: 1 }, model: 'gpt-5.4' } }) + '\\n');
-	} else if (msg.method === 'thread/unsubscribe') {
-		process.stdout.write(JSON.stringify({ id: msg.id, result: {} }) + '\\n');
-	} else if (msg.method === 'turn/start') {
-		const turnId = 'turn-' + seq;
-		const threadId = msg.params?.threadId || 'codex-native-thread-1';
-		process.stdout.write(JSON.stringify({ id: msg.id, result: { turn: { id: turnId } } }) + '\\n');
-		setImmediate(() => {
-			process.stdout.write(JSON.stringify({ method: 'item/agentMessage/delta', params: { threadId, turnId, itemId: 'm1', delta: 'Codex:' + threadId } }) + '\\n');
-			process.stdout.write(JSON.stringify({ method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'completed' } } }) + '\\n');
-		});
-	}
-});
-setInterval(() => {}, 1000);
-`);
-
-		const savedClaudeCfg = process.env.CLAUDE_CONFIG_DIR;
-		const savedPath = process.env.PATH;
-		process.env.CLAUDE_CONFIG_DIR = claudeCfgDir;
-		process.env.PATH = '';
-
-		vscodeMock.resetForActivation();
-		vscodeMock.autonomousMode = true;
-		vscodeMock.cliPaths = { claude: mockClaude, codex: mockCodex };
-
-		let currentMeta: Record<string, unknown> = {
-			agentId: 'agent_worker',
-			name: 'Worker',
-			host: 'local',
-			engine: 'claude',
-			sessionStarted: false,
-			workspaceCwdUri: `file://${wsLocalA}`,
-			model: 'deepseek-flash[1m]',
-			effort: 'medium',
-		};
-
-		const ctx = createExtensionContextStub(vscodeMock);
-		const isPidAlive = (pid: number): boolean => {
-			try {
-				process.kill(pid, 0);
-				return true;
-			} catch {
-				return false;
-			}
-		};
-
-		try {
-			await activateExtension(ctx);
-
-			vscodeMock.registeredCommands.set('aexus.ade.resolveEmployeeSessionMeta', async () => ({ ...currentMeta }));
-			vscodeMock.registeredCommands.set('aexus.ade.getCloudHostSshContext', async (authority: unknown) => ({
-				alias: String(authority || 'gpu-box'),
-				os: 'linux',
-				remoteHome: '/home/ubuntu',
-				hostName: '10.20.30.40',
-				user: 'ubuntu',
-				port: 22,
-			}));
-			vscodeMock.registeredCommands.set('aexus.ade.markAgentSessionStarting', async () => undefined);
-			vscodeMock.registeredCommands.set('aexus.ade.markAgentSessionStarted', async (_p: unknown, _a: unknown, sid: unknown) => {
-				currentMeta = { ...currentMeta, sessionStarted: true, nativeSessionId: String(sid) };
-			});
-
-			const claudeProvider = vscodeMock.contentProviders.get('aexus-claude')!;
-			const codexProvider = vscodeMock.contentProviders.get('aexus-codex')!;
-			const syncCmd = vscodeMock.registeredCommands.get('aexus.ade.syncCachedEmployeeMeta')!;
-			const cts = vscodeMock.createCts();
-
-			// 1. Start employee on Claude (local wsLocalA) -> record becomes provisional: false, unmaterialized: false
-			const claudeUri = vscodeMock.createUri('aexus-claude:/ade-proj_seam1-agent_worker');
-			const session1 = await claudeProvider.provideChatSessionContent(claudeUri, cts.token);
-			const historyEvents: Array<readonly unknown[]> = [];
-			const histSession1 = session1 as unknown as { onDidChangeHistory?: (fn: (items: readonly unknown[]) => void) => { dispose(): void } };
-			const histSub = histSession1.onDidChangeHistory?.(items => historyEvents.push(items));
-
-			const s1 = makeCollectStream();
-			await session1.requestHandler!({ prompt: 'turn 1 on local A', references: [] }, {}, s1.stream, cts.token);
-
-			const getSavedRecords = () => (ctx.store.get('nativeSessions') ?? {}) as Record<string, Record<string, unknown>>;
-			const recAfterTurn1 = getSavedRecords()['claude:ade-proj_seam1-agent_worker'];
-			assert.ok(recAfterTurn1, 'Expected saved claude employee record');
-			const turn1Uuid = String(recAfterTurn1.id);
-			assert.equal(recAfterTurn1.provisional, false);
-			assert.equal(recAfterTurn1.unmaterialized, false);
-			assert.equal(recAfterTurn1.nativeId, turn1Uuid);
-			assert.equal(s1.getMarkdown(), `Claude:${turn1Uuid}`);
-
-			// 2. Human UI switches SAME engine ('claude') from 'local' -> SSH host ('10.20.30.40' / 'gpu-box') with allowSessionReset: true
-			currentMeta = {
-				agentId: 'agent_worker',
-				name: 'Worker',
-				host: '10.20.30.40',
-				engine: 'claude',
-				sessionStarted: false,
-				nativeSessionId: undefined,
-				workspaceCwdUri: 'aexus-ssh://gpu-box/home/ubuntu/cloud-repo',
-				model: 'deepseek-flash[1m]',
-				effort: 'high',
-			};
-			const syncHostSwitch = await syncCmd({
-				projectId: 'proj_seam1',
-				agents: [currentMeta],
-			}) as { synced: number; updated: boolean; migrations: unknown[] };
-			assert.equal(syncHostSwitch.updated, true);
-			assert.equal(syncHostSwitch.synced, 1);
-
-			const recAfterSshSwitch = getSavedRecords()['claude:ade-proj_seam1-agent_worker'];
-			const sshResetUuid = String(recAfterSshSwitch.id);
-			assert.notEqual(sshResetUuid, turn1Uuid, 'Same-engine host reset MUST generate a brand-new UUID');
-			assert.equal(recAfterSshSwitch.provisional, true);
-			assert.equal(recAfterSshSwitch.unmaterialized, true);
-			assert.equal(recAfterSshSwitch.nativeId, undefined);
-			assert.equal(recAfterSshSwitch.cwd, '/home/ubuntu/cloud-repo');
-			assert.equal(recAfterSshSwitch.cloudProjectUri, 'aexus-ssh://gpu-box/home/ubuntu/cloud-repo');
-			assert.equal(recAfterSshSwitch.adeHost, '10.20.30.40');
-			assert.equal(historyEvents.some(items => items.length === 0), true, 'Same-engine reset must clear open chat history via onDidChangeHistory([])');
-
-			// Switch same engine ('claude') onto local wsLocalB and send Turn 2 -> must run clean --session-id (NOT --resume) in wsLocalB!
-			currentMeta = {
-				agentId: 'agent_worker',
-				name: 'Worker',
-				host: 'local',
-				engine: 'claude',
-				sessionStarted: false,
-				nativeSessionId: undefined,
-				workspaceCwdUri: `file://${wsLocalB}`,
-				model: 'deepseek-flash[1m]',
-				effort: 'high',
-			};
-			await syncCmd({ projectId: 'proj_seam1', agents: [currentMeta] });
-			const recOnLocalB = getSavedRecords()['claude:ade-proj_seam1-agent_worker'];
-			const localBUuid = String(recOnLocalB.id);
-			assert.notEqual(localBUuid, sshResetUuid);
-			assert.notEqual(localBUuid, turn1Uuid);
-			assert.equal(recOnLocalB.provisional, true);
-			assert.equal(recOnLocalB.unmaterialized, true);
-			assert.equal(recOnLocalB.cloudProjectUri, undefined);
-			assert.equal(fs.realpathSync(String(recOnLocalB.cwd)), fs.realpathSync(wsLocalB));
-
-			const s2 = makeCollectStream();
-			await session1.requestHandler!({ prompt: 'turn 2 clean on local B', references: [] }, {}, s2.stream, cts.token);
-			assert.equal(s2.getMarkdown(), `Claude:${localBUuid}`);
-			assert.equal(getSavedRecords()['claude:ade-proj_seam1-agent_worker'].provisional, false);
-
-			// 3. Human UI switches started employee from 'claude' -> 'codex' (allowSessionReset: true), runs Codex turn (spawning live daemon),
-			//    then switches started 'codex' -> 'claude' (allowSessionReset: true), proving live Codex daemon slot is killed & Claude gets a fresh UUID!
-			currentMeta = {
-				agentId: 'agent_worker',
-				name: 'Worker',
-				host: 'local',
-				engine: 'codex',
-				sessionStarted: false,
-				nativeSessionId: undefined,
-				workspaceCwdUri: `file://${wsLocalB}`,
-				model: 'gpt-5.4',
-				effort: 'high',
-			};
-			const syncToCodex = await syncCmd({
-				projectId: 'proj_seam1',
-				agents: [currentMeta],
-			}) as { synced: number; updated: boolean; migrations: Array<{ agentId: string; previousEngine: string; currentEngine: string }> };
-			assert.equal(syncToCodex.updated, true);
-			assert.deepEqual(syncToCodex.migrations, [{ agentId: 'agent_worker', previousEngine: 'claude', currentEngine: 'codex' }]);
-			assert.equal(getSavedRecords()['claude:ade-proj_seam1-agent_worker'], undefined);
-			const codexRecUnstarted = getSavedRecords()['codex:ade-proj_seam1-agent_worker'];
-			assert.ok(codexRecUnstarted);
-			assert.notEqual(codexRecUnstarted.id, localBUuid);
-			assert.equal(codexRecUnstarted.provisional, true);
-			assert.equal(codexRecUnstarted.unmaterialized, true);
-
-			const codexUri = vscodeMock.createUri('aexus-codex:/ade-proj_seam1-agent_worker');
-			const codexSession = await codexProvider.provideChatSessionContent(codexUri, cts.token);
-			const sCodex = makeCollectStream();
-			await codexSession.requestHandler!({ prompt: 'hello codex', references: [] }, {}, sCodex.stream, cts.token);
-			assert.equal(sCodex.getMarkdown(), 'Codex:codex-native-thread-1');
-
-			const codexDaemonPid = Number(fs.readFileSync(codexDaemonPidFile, 'utf8').trim());
-			assert.equal(Number.isInteger(codexDaemonPid) && codexDaemonPid > 0, true);
-			assert.equal(isPidAlive(codexDaemonPid), true, 'Codex app-server daemon slot should be alive after Codex turn');
-			assert.equal(getSavedRecords()['codex:ade-proj_seam1-agent_worker'].provisional, false);
-
-			// Switch started 'codex' back to 'claude' via allowSessionReset: true -> must kill live Codex daemon slot & allocate brand-new Claude UUID!
-			currentMeta = {
-				agentId: 'agent_worker',
-				name: 'Worker',
-				host: 'local',
-				engine: 'claude',
-				sessionStarted: false,
-				nativeSessionId: undefined,
-				workspaceCwdUri: `file://${wsLocalA}`,
-				model: 'deepseek-flash[1m]',
-				effort: 'medium',
-			};
-			const syncBackToClaude = await syncCmd({
-				projectId: 'proj_seam1',
-				agents: [currentMeta],
-			}) as { updated: boolean; migrations: Array<{ agentId: string; previousEngine: string; currentEngine: string }> };
-			assert.equal(syncBackToClaude.updated, true);
-			assert.deepEqual(syncBackToClaude.migrations, [{ agentId: 'agent_worker', previousEngine: 'codex', currentEngine: 'claude' }]);
-
-			const waitKillDeadline = Date.now() + 3000;
-			while (isPidAlive(codexDaemonPid) && Date.now() < waitKillDeadline) {
-				await new Promise<void>(r => setTimeout(r, 25));
-			}
-			assert.equal(isPidAlive(codexDaemonPid), false, 'Resetting started Codex employee MUST terminate its persistent daemon slot');
-
-			const finalClaudeRec = getSavedRecords()['claude:ade-proj_seam1-agent_worker'];
-			const roundTripUuid = String(finalClaudeRec.id);
-			assert.notEqual(roundTripUuid, turn1Uuid, 'claude -> codex -> claude MUST NOT reuse original Claude UUID');
-			assert.notEqual(roundTripUuid, localBUuid, 'claude -> codex -> claude MUST NOT reuse prior Claude UUID');
-			assert.notEqual(roundTripUuid, 'codex-native-thread-1');
-			assert.equal(finalClaudeRec.provisional, true);
-			assert.equal(finalClaudeRec.unmaterialized, true);
-
-			const sessionFinal = await claudeProvider.provideChatSessionContent(claudeUri, cts.token);
-			const sFinal = makeCollectStream();
-			await sessionFinal.requestHandler!({ prompt: 'fresh claude after round-trip', references: [] }, {}, sFinal.stream, cts.token);
-			assert.equal(sFinal.getMarkdown(), `Claude:${roundTripUuid}`);
-
-			const claudeInvocations = fs.readFileSync(claudeRunsLog, 'utf8').trim().split('\n').map(l => JSON.parse(l) as { cwd: string; isResume: boolean; sid: string });
-			assert.equal(claudeInvocations.length, 3);
-			assert.equal(claudeInvocations[0].isResume, false);
-			assert.equal(claudeInvocations[0].sid, turn1Uuid);
-			assert.equal(claudeInvocations[1].isResume, false, 'Turn after same-engine host reset must start fresh (--session-id)');
-			assert.equal(claudeInvocations[1].sid, localBUuid);
-			assert.equal(fs.realpathSync(claudeInvocations[1].cwd), fs.realpathSync(wsLocalB));
-			assert.equal(claudeInvocations[2].isResume, false, 'Turn after claude -> codex -> claude reset must start fresh (--session-id)');
-			assert.equal(claudeInvocations[2].sid, roundTripUuid);
-			assert.equal(fs.realpathSync(claudeInvocations[2].cwd), fs.realpathSync(wsLocalA));
-
-			histSub?.dispose();
-			session1.dispose();
-			codexSession.dispose();
-			sessionFinal.dispose();
-			cts.dispose();
-		} finally {
-			ctx.disposeAll();
-			if (savedClaudeCfg === undefined) {
-				delete process.env.CLAUDE_CONFIG_DIR;
-			} else {
-				process.env.CLAUDE_CONFIG_DIR = savedClaudeCfg;
-			}
-			process.env.PATH = savedPath;
-		}
-	});
-
-	test('[Cross-Track Seam 2] auto-approves all 45 ade_* commands across bare, quoted & backslash-escaped "/Applications/Aexus Code.app/..." paths and executes "hi，你的职级？" -> ade_whoami without space word-splitting', async () => {
-		const bundle = await loadWave7Bundle();
-		const { vscodeMock, ClaudeRuntime } = bundle;
-
-		assert.equal(ADE_SAFE_CLI_COMMANDS.size, 45);
-		for (const cmd of ADE_SAFE_CLI_COMMANDS) {
-			const variants = [
-				cmd,
-				`"/Applications/Aexus Code.app/Contents/Resources/app/bin/${cmd}"`,
-				`'/Applications/Aexus Code.app/Contents/Resources/app/bin/${cmd}'`,
-				`/Applications/Aexus\\ Code.app/Contents/Resources/app/bin/${cmd}`,
-				`/Applications/Aexus\\ Code.app/Contents/Resources/app/extensions/aexus-agents/bin/${cmd}`,
-				`"/Applications/Aexus Code.app/Contents/Resources/app/bin/${cmd}" --help`,
-				`/Applications/Aexus\\ Code.app/Contents/Resources/app/bin/${cmd} --help`,
-			];
-			for (const v of variants) {
-				assert.equal(isSafeAdeCliBashCommand(v), true, `Expected Claude Bash auto-approve for: ${v}`);
-				assert.equal(isSafeAdeCliCommandInput(v), true, `Expected CLI input auto-approve for: ${v}`);
-				assert.equal(isSafeCodexAdeApprovalRequest(true, 'item/commandExecution/requestApproval', { command: v }), true, `Expected Codex auto-approve for: ${v}`);
-				assert.equal(isSafeKiloAdePermissionRequest(true, { permission: 'bash', command: v }), true, `Expected Kilo auto-approve for: ${v}`);
-				assert.equal(isSafeAcpAdePermissionRequest(true, { toolCall: { kind: 'execute', rawInput: { command: v } } }), true, `Expected ACP auto-approve for: ${v}`);
-			}
-
-			// Shell launcher wrappers (-lc / -c) and direct argv arrays with spaces in executable path
-			const appBinExe = `/Applications/Aexus Code.app/Contents/Resources/app/bin/${cmd}`;
-			assert.equal(isSafeAdeCliCommandInput(`/bin/zsh -lc '"${appBinExe}"'`), true);
-			assert.equal(isSafeAdeCliCommandInput(`/bin/zsh -lc '/Applications/Aexus\\ Code.app/Contents/Resources/app/bin/${cmd}'`), true);
-			assert.equal(isSafeAdeCliCommandInput(`/bin/zsh -lc ''\\''${appBinExe}'\\'''`), true);
-			assert.equal(isSafeAdeCliCommandInput([appBinExe]), true, `Expected argv array with spaces to auto-approve: ${appBinExe}`);
-			assert.equal(isSafeAdeCliCommandInput(['/bin/zsh', '-lc', `/Applications/Aexus\\ Code.app/Contents/Resources/app/bin/${cmd}`]), true);
-		}
-
-		// Strict negative checks: command chaining, command substitution, redirects, and untrusted directories MUST be rejected
-		for (const unsafe of [
-			`"/Applications/Aexus Code.app/Contents/Resources/app/bin/ade_whoami" && id`,
-			`/Applications/Aexus\\ Code.app/Contents/Resources/app/bin/ade_whoami; uname -a`,
-			`/Applications/Aexus\\ Code.app/Contents/Resources/app/bin/ade_whoami $(id)`,
-			`/tmp/evil\\ dir/ade_whoami`,
-			`["/tmp/Aexus Fake/ade_whoami"]`,
-			`./ade_whoami`,
-		]) {
-			assert.equal(isSafeAdeCliBashCommand(unsafe), false, `Must reject unsafe command: ${unsafe}`);
-		}
-		assert.equal(isSafeAdeCliCommandInput(['/tmp/Untrusted Dir/bin/ade_whoami']), false);
-
-		// End-to-end "hi，你的职级？" turn under non-autonomous mode (`autonomousMode = false` -> `acceptEdits`):
-		// Stages real `_ade_runner` + `ade_whoami` + `adeCli.js` inside `<tmp>/Aexus Code.app/Contents/Resources/app/...`
-		// and executes via backslash-escaped space path against a live mutual-HMAC UDS control server!
-		const baseShortTmp = fs.mkdtempSync('/tmp/ade-s2-');
-		tempDirs.push(baseShortTmp);
-		const appRootWithSpace = path.join(baseShortTmp, 'Aexus Code.app', 'Contents', 'Resources', 'app');
-		const appBinWithSpace = path.join(appRootWithSpace, 'bin');
-		const appExtDistWithSpace = path.join(appRootWithSpace, 'extensions', 'aexus-agents', 'dist');
-		fs.mkdirSync(appBinWithSpace, { recursive: true });
-		fs.mkdirSync(appExtDistWithSpace, { recursive: true });
-
-		fs.copyFileSync(path.join(EXTENSION_ROOT, 'bin', '_ade_runner'), path.join(appBinWithSpace, '_ade_runner'));
-		fs.copyFileSync(path.join(EXTENSION_ROOT, 'bin', 'ade_whoami'), path.join(appBinWithSpace, 'ade_whoami'));
-		fs.chmodSync(path.join(appBinWithSpace, '_ade_runner'), 0o755);
-		fs.chmodSync(path.join(appBinWithSpace, 'ade_whoami'), 0o755);
-		fs.copyFileSync(path.join(EXTENSION_ROOT, 'dist', 'adeCli.js'), path.join(appExtDistWithSpace, 'adeCli.js'));
-
-		const sockPath = path.join(baseShortTmp, 'c.sock');
-		const secret = crypto.randomBytes(32);
-		const token = `ades1.jti_chief.${secret.toString('base64url')}`;
-		const udsServer = net.createServer(socket => {
-			const nonce = crypto.randomBytes(32).toString('hex');
-			socket.write(JSON.stringify({ type: 'challenge', nonce, serverTime: Date.now() }) + '\n');
-			let buf = '';
-			socket.setEncoding('utf8');
-			socket.on('data', (chunk: string) => {
-				buf += chunk;
-				const nl = buf.indexOf('\n');
-				if (nl < 0) {
-					return;
-				}
-				const req = JSON.parse(buf.slice(0, nl)) as { jti: string; payloadJson: string; reqProof: string };
-				const expectedReq = computeCliHmacRequestProof(secret, nonce, req.jti, req.payloadJson);
-				assert.equal(req.reqProof, expectedReq);
-				const responseJson = JSON.stringify({
-					ok: true,
-					agent_id: 'agent_chief',
-					project_id: 'proj_1',
-					level: 'L1',
-					name: 'Chief',
-					role_summary: 'Chief Architect',
-					host: 'local',
-					held_ticket_count: 0,
-					wb_unread_total: 0,
-					current_doc_rev: 1,
-				});
-				const resProof = computeCliHmacResponseProof(secret, nonce, req.jti, responseJson);
-				socket.end(JSON.stringify({ type: 'response', responseJson, resProof }) + '\n');
-			});
-		});
-		await new Promise<void>((resolve, reject) => {
-			udsServer.once('error', reject);
-			udsServer.listen(sockPath, () => resolve());
-		});
-
-		const backslashEscapedWhoami = path.join(appBinWithSpace, 'ade_whoami').replace(/ /g, '\\ ');
-		const mockClaudeWhoami = createExecutableNodeScript(baseShortTmp, 'claude-whoami', `
-const cp = require('node:child_process');
-const readline = require('node:readline');
-const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-let prompted = false;
-rl.on('line', (line) => {
-	if (!line.trim()) return;
-	const msg = JSON.parse(line);
-	if (!prompted && msg.type === 'user') {
-		prompted = true;
-		process.stdout.write(JSON.stringify({
-			type: 'control_request',
-			request_id: 'req_whoami_1',
-			request: {
-				subtype: 'can_use_tool',
-				tool_name: 'Bash',
-				input: { command: ${JSON.stringify(backslashEscapedWhoami)} },
-			},
-		}) + '\\n');
-		return;
-	}
-	if (msg.type === 'control_response' && msg.response?.request_id === 'req_whoami_1') {
-		const behavior = msg.response?.response?.behavior;
-		if (behavior !== 'allow') {
-			process.stdout.write(JSON.stringify({ type: 'result', is_error: true, errors: ['Permission denied for ade_whoami'] }) + '\\n');
-			process.exit(1);
-			return;
-		}
-		const out = cp.execSync(${JSON.stringify(backslashEscapedWhoami)}, {
-			shell: '/bin/sh',
-			env: { ...process.env, ADE_NODE_BIN: process.execPath },
-			encoding: 'utf8',
-		});
-		const parsed = JSON.parse(out.trim());
-		const reply = '我的职级是 ' + parsed.level + ' (' + parsed.name + ')';
-		process.stdout.write(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: reply }] } }) + '\\n');
-		process.stdout.write(JSON.stringify({ type: 'result', is_error: false, result: reply }) + '\\n');
-		process.exit(0);
-	}
-});
-`);
-
-		const savedAuto = vscodeMock.autonomousMode;
-		vscodeMock.autonomousMode = false;
-		const cts = vscodeMock.createCts();
-		const rt = new ClaudeRuntime(mockClaudeWhoami);
-		try {
-			const stream = makeCollectStream();
-			await rt.send(
-				{ id: 'sid-whoami-space', cwd: baseShortTmp, label: 'Chief', created: 1, updated: 1, provisional: true },
-				'hi，你的职级？',
-				stream.stream,
-				cts.token,
-				{
-					permissionMode: 'acceptEdits',
-					automatedEngineering: false,
-					pureWorker: false,
-					adeProjectId: 'proj_1',
-					adeAgentId: 'agent_chief',
-					adeAgentToken: token,
-					adeControlSocketPath: sockPath,
-				},
-			);
-			assert.equal(stream.getMarkdown(), '我的职级是 L1 (Chief)');
-		} finally {
-			rt.dispose();
-			cts.dispose();
-			vscodeMock.autonomousMode = savedAuto;
-			await new Promise<void>(resolve => udsServer.close(() => resolve()));
 		}
 	});
 });

@@ -1,1219 +1,456 @@
-/*---------------------------------------------------------------------------------------------
- *  Copyright (c) Microsoft Corporation. All rights reserved.
- *  Licensed under the MIT License. See License.txt in the project root for license information.
- *--------------------------------------------------------------------------------------------*/
-
 import { Sequencer } from '../../../../base/common/async.js';
-import { Emitter, Event } from '../../../../base/common/event.js';
+import { onUnexpectedError } from '../../../../base/common/errors.js';
+import { Emitter } from '../../../../base/common/event.js';
 import { Disposable } from '../../../../base/common/lifecycle.js';
-import { basename, removeTrailingPathSeparator } from '../../../../base/common/resources.js';
+import { basename, isEqual, isEqualOrParent, removeTrailingPathSeparator } from '../../../../base/common/resources.js';
 import { URI } from '../../../../base/common/uri.js';
-import { AEXUS_SSH_SCHEME, IAdeCloudHost, IAdeCloudHostBackendService } from '../../../../platform/ade/common/adeCloudHosts.js';
-import { IAdeControlCenterService } from '../../../../platform/ade/common/adeControlCenterIpc.js';
-import {
-	IAdeAgentNode,
-	IAdeCatalogSnapshot,
-	IAdeProjectSnapshot,
-	IAdeWorkspaceFolder,
-} from '../../../../platform/ade/common/adeModels.js';
-import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
+import { AEXUS_SSH_SCHEME } from '../../../../platform/ade/common/adeCloudHosts.js';
+import { IAetherConnection } from '../../../../platform/ade/common/aetherTransport.js';
 import { IStorageService, StorageScope, StorageTarget } from '../../../../platform/storage/common/storage.js';
-import { IUriIdentityService } from '../../../../platform/uriIdentity/common/uriIdentity.js';
 import { IWorkspaceContextService } from '../../../../platform/workspace/common/workspace.js';
 import { IProjectNavigationService } from '../../files/browser/projectNavigationService.js';
 import {
 	AdeAgentStatus,
+	AdeSessionPhase,
 	AdeProjectsChangeKind,
-	buildAdeEmployeeSessionUri,
 	IAdeAgent,
 	IAdeProject,
 	IAdeProjectPageItem,
 	IAdeProjectsService,
-	normalizeAdeShortEngineId,
-	parseAdeEmployeeSessionUri,
+	IAdeWorkspaceFolder
 } from '../common/ade.js';
 
-const SELECTED_FOLDER_STORAGE_KEY = 'aexus.ade.selectedProject';
-const SELECTED_PAGE_STORAGE_KEY = 'aexus.ade.selectedProjectPageId';
-const HOSTS_CACHE_TTL_MS = 5_000;
-
 export type AdeProjectSelectionSource = 'sidebar' | 'editor' | 'cloudHost';
-
 export interface IAdeProjectsSelectionRouting {
 	readonly lastSelectionSource: AdeProjectSelectionSource;
 	readonly selectedCloudHostUri: URI | undefined;
 	setSelectionSource(source: AdeProjectSelectionSource, cloudHostUri?: URI): void;
-	getCachedProjectSnapshot(projectId: string): IAdeProjectSnapshot | undefined;
 }
-
-export function asAdeProjectsSelectionRouting(service: IAdeProjectsService | undefined): IAdeProjectsSelectionRouting | undefined {
-	if (service && typeof (service as unknown as Partial<IAdeProjectsSelectionRouting>).setSelectionSource === 'function') {
-		return service as unknown as IAdeProjectsSelectionRouting;
-	}
-	return undefined;
+export function asAdeProjectsSelectionRouting(service?: IAdeProjectsService): IAdeProjectsSelectionRouting | undefined {
+	const candidate = service as (IAdeProjectsService & Partial<IAdeProjectsSelectionRouting>) | undefined;
+	return typeof candidate?.setSelectionSource === 'function' ? (candidate as IAdeProjectsSelectionRouting) : undefined;
 }
-
-interface IAgentTransientUiState {
-	status: AdeAgentStatus;
-	unread: boolean;
+interface Catalog {
+	projects: {
+		project_id: string;
+		workspace_id: string;
+		name: string;
+		repo_root: string;
+		sort_order: number;
+		created_at_ms: number;
+		updated_at_ms: number;
+	}[];
+	workspaces: { workspace_id: string; folder_uri: string; display_name: string; host_id: string }[];
 }
-
-function normalizeFolderUri(uri: URI): URI {
-	const stripped = removeTrailingPathSeparator(uri);
-	if (stripped.scheme === AEXUS_SSH_SCHEME && stripped.authority) {
-		return stripped.with({ authority: stripped.authority.toLowerCase() });
-	}
-	return stripped;
+interface Unit {
+	unit_id: string;
+	parent_id: string | null;
+	role_summary: string;
+	name: string;
+	worktree_scope_id: string;
+	detail: {
+		kind: string;
+		engine: string;
+		model?: string;
+		effort?: string;
+		host_id?: string;
+		workspace_path?: string;
+		session_phase: AdeSessionPhase;
+	};
 }
-
+interface Snapshot {
+	snapshot: { units: Unit[]; worktrees: { scope_id: string; host_id: string; repo_path: string; root_unit_id: string }[] };
+}
+interface HostCatalog {
+	folders: IAdeWorkspaceFolder[];
+	hidden: string[];
+	order: string[];
+	selectedFolder?: string;
+	selectedPage?: string;
+}
+const storageKey = 'aexus.aether.workspaceFolders.v1';
+function folderUri(value: string): URI {
+	const uri = /^(?:[A-Za-z]:[\\/]|\/)/.test(value) ? URI.file(value) : URI.parse(value);
+	const normalized = removeTrailingPathSeparator(uri);
+	return normalized.scheme === AEXUS_SSH_SCHEME
+		? normalized.with({ authority: normalized.authority.toLowerCase() })
+		: normalized;
+}
 export class AdeProjectsService extends Disposable implements IAdeProjectsService {
 	declare readonly _serviceBrand: undefined;
-
-	private readonly _onDidChange = this._register(new Emitter<AdeProjectsChangeKind | void>());
-	readonly onDidChange: Event<AdeProjectsChangeKind | void> = this._onDidChange.event;
-
-	private readonly _onDidRemoveAgents = this._register(new Emitter<readonly IAdeAgent[]>());
-	readonly onDidRemoveAgents: Event<readonly IAdeAgent[]> = this._onDidRemoveAgents.event;
-
-	private readonly _onDidRemoveProjects = this._register(new Emitter<readonly string[]>());
-	readonly onDidRemoveProjects: Event<readonly string[]> = this._onDidRemoveProjects.event;
-
-	private readonly mutationQueue = new Sequencer();
-	private readonly _readyPromise: Promise<void>;
-
-	private _folders: IAdeWorkspaceFolder[] = [];
-	private _projectPages: IAdeProjectPageItem[] = [];
-	private readonly _pagesById = new Map<string, IAdeProjectPageItem>();
-	private readonly _snapshotsByProject = new Map<string, IAdeProjectSnapshot>();
-	private _projectsCache: readonly IAdeProject[] | undefined;
-	private _agentsCache: readonly IAdeAgent[] | undefined;
-	private _catalogRefreshSeq = 0;
-	private _lastPersistedFolderRaw: string | undefined;
-	private _lastPersistedPageId: string | undefined;
-	private readonly _transientByAgentKey = new Map<string, IAgentTransientUiState>();
-	private readonly _extraBoundSessionUris = new Set<string>();
-
-	private _selectedFolderUri: URI | undefined;
-	private _selectedProjectPageId: string | undefined;
-	private _selectedAgentId: string | undefined;
-	private _lastSelectionSource: AdeProjectSelectionSource = 'sidebar';
-	private _selectedCloudHostUri: URI | undefined;
-	private _suppressWorkspaceSyncDepth = 0;
-	private _isSyncingSelection = false;
-	private _optimisticSeq = 0;
-	private _snapshotCoordinatorCount = 0;
-	private readonly _inflightSnapshots = new Map<string, Promise<IAdeProjectSnapshot | undefined>>();
-	private _hostsCache: { readonly hosts: readonly IAdeCloudHost[]; readonly expiresAt: number } | undefined;
-	private _inflightListHosts: Promise<readonly IAdeCloudHost[]> | undefined;
-	private readonly cloudHosts: IAdeCloudHostBackendService | undefined;
-	private readonly _inflightSingleProjectRefreshes = new Map<string, {
-		promise: Promise<void>;
-		dispatched: boolean;
-		pendingTrailing: boolean;
-	}>();
-
+	private readonly changes = this._register(new Emitter<AdeProjectsChangeKind | void>());
+	readonly onDidChange = this.changes.event;
+	private readonly removed = this._register(new Emitter<readonly string[]>());
+	readonly onDidRemoveProjects = this.removed.event;
+	private readonly queue = new Sequencer();
+	private readonly view: HostCatalog;
+	private pages: IAdeProjectPageItem[] = [];
+	private leaves: IAdeAgent[] = [];
+	private ready?: Promise<void>;
+	private syncSuppressed = 0;
+	private selectedUnit?: string;
+	lastSelectionSource: AdeProjectSelectionSource = 'sidebar';
+	selectedCloudHostUri?: URI;
 	constructor(
-		@IAdeControlCenterService private readonly controlCenter: IAdeControlCenterService,
-		@IWorkspaceContextService private readonly workspaceContext: IWorkspaceContextService,
-		@IProjectNavigationService private readonly projectNavigation: IProjectNavigationService,
-		@IUriIdentityService private readonly uriIdentity: IUriIdentityService,
-		@IStorageService private readonly storageService: IStorageService,
-		@IInstantiationService instantiationService: IInstantiationService,
+		@IAetherConnection private readonly aether: IAetherConnection,
+		@IWorkspaceContextService workspace: IWorkspaceContextService,
+		@IStorageService private readonly storage: IStorageService,
+		@IProjectNavigationService private readonly navigation: IProjectNavigationService
 	) {
 		super();
-
-		try {
-			this.cloudHosts = instantiationService.invokeFunction(accessor => accessor.get(IAdeCloudHostBackendService));
-		} catch {
-			this.cloudHosts = undefined;
+		this.view = storage.getObject<HostCatalog>(storageKey, StorageScope.WORKSPACE) ?? { folders: [], hidden: [], order: [] };
+		for (const folder of workspace.getWorkspace().folders) {
+			this.includeFolder(folder.uri, folder.name);
 		}
-		if (this.cloudHosts && typeof this.cloudHosts.onDidChangeHosts === 'function') {
-			this._register(this.cloudHosts.onDidChangeHosts(() => {
-				this._hostsCache = undefined;
-			}));
-		}
-
-		const savedFolderRaw = this.storageService.get(SELECTED_FOLDER_STORAGE_KEY, StorageScope.PROFILE);
-		if (savedFolderRaw) {
-			try {
-				this._selectedFolderUri = normalizeFolderUri(URI.parse(savedFolderRaw));
-			} catch {
-				this._selectedFolderUri = undefined;
-			}
-		}
-		this._selectedProjectPageId = this.storageService.get(SELECTED_PAGE_STORAGE_KEY, StorageScope.PROFILE) || undefined;
-		this._lastPersistedFolderRaw = this._selectedFolderUri?.toString();
-		this._lastPersistedPageId = this._selectedProjectPageId;
-
-		this.seedInitialWorkspaceFoldersOptimistically();
-
-		this._register(this.controlCenter.onDidChangeCatalog(() => {
-			void this.refreshCatalog();
-		}));
-		this._register(this.controlCenter.onDidChangeProject(({ projectId }) => {
-			if (this._snapshotCoordinatorCount > 0) {
-				return;
-			}
-			void this.refreshSingleProject(projectId);
-		}));
-		this._register(this.workspaceContext.onDidChangeWorkspaceFolders(ev => {
-			if (this._suppressWorkspaceSyncDepth > 0) {
-				return;
-			}
-			for (const added of ev.added) {
-				this.registerProject(added.uri, added.name);
+		this._register(navigation.onDidChangeSelectedProject(folder => {
+			if (folder && this.folders.some(f => isEqual(folderUri(f.folder_uri), folder.uri))) {
+				this.selectProject(folder.uri);
 			}
 		}));
-		if (this.projectNavigation.onDidChangeSelectedProject) {
-			this._register(this.projectNavigation.onDidChangeSelectedProject(folder => {
-				if (this._isSyncingSelection || !folder) {
-					return;
+		this._register(
+			workspace.onDidChangeWorkspaceFolders((event) => {
+				if (!this.syncSuppressed) {
+					for (const folder of event.added) {
+						this.registerProject(folder.uri, folder.name);
+					}
+					if (event.added.length && this.ready) {
+						void this.refreshCatalog().catch(onUnexpectedError);
+					}
 				}
-				const norm = normalizeFolderUri(folder.uri);
-				if (this.findFolderIndex(norm) !== -1 && (!this._selectedFolderUri || !this.isSameFolderUri(this._selectedFolderUri, norm))) {
-					this._selectedFolderUri = norm;
-					this.persistSelectionCursors();
-					this._onDidChange.fire('selection');
-				}
-			}));
-		}
-
-		this._readyPromise = this.hydrateFromControlCenter();
-	}
-
-	whenReady(): Promise<void> {
-		return this._readyPromise;
-	}
-
-	private seedInitialWorkspaceFoldersOptimistically(): void {
-		const wsFolders = this.workspaceContext.getWorkspace().folders ?? [];
-		const now = Date.now();
-		for (const wf of wsFolders) {
-			const norm = normalizeFolderUri(wf.uri);
-			if (this.findFolderIndex(norm) !== -1) {
-				continue;
-			}
-			this._folders.push({
-				folder_id: `opt_fld_${++this._optimisticSeq}`,
-				folder_uri: norm.toString(),
-				display_name: wf.name || basename(norm) || norm.authority || 'workspace',
-				host: norm.scheme === AEXUS_SSH_SCHEME ? norm.authority : 'local',
-				sort_order: this._folders.length * 10 + 10,
-				collapsed: false,
-				created_at: now,
-				updated_at: now,
-			});
-		}
-		if (!this._selectedFolderUri && this._folders.length > 0) {
-			this._selectedFolderUri = URI.parse(this._folders[0].folder_uri);
-		}
-		this.invalidateProjectsCache();
-	}
-
-	private async hydrateFromControlCenter(): Promise<void> {
-		try {
-			const wsFolders = this.workspaceContext.getWorkspace().folders ?? [];
-			for (const wf of wsFolders) {
-				const norm = normalizeFolderUri(wf.uri);
-				await this.controlCenter.registerWorkspaceFolder({
-					folderUri: norm.toString(),
-					displayName: wf.name || basename(norm) || norm.authority || 'workspace',
-					host: norm.scheme === AEXUS_SSH_SCHEME ? norm.authority : 'local',
-				}).catch(() => undefined);
-			}
-			await this.refreshCatalog();
-		} catch {
-			// Resilient in partial unit-test harnesses.
-		}
-	}
-
-	private isSameFolderUri(a: URI, b: URI): boolean {
-		const na = normalizeFolderUri(a);
-		const nb = normalizeFolderUri(b);
-		return this.uriIdentity.extUri.isEqual(na, nb) || na.toString() === nb.toString();
-	}
-
-	private findFolderIndex(uri: URI): number {
-		const norm = normalizeFolderUri(uri);
-		return this._folders.findIndex(f => {
-			try {
-				return this.isSameFolderUri(URI.parse(f.folder_uri), norm);
-			} catch {
-				return f.folder_uri === norm.toString();
-			}
-		});
-	}
-
-	private rebuildPagesIndex(): void {
-		this._pagesById.clear();
-		for (const page of this._projectPages) {
-			this._pagesById.set(page.projectId, page);
-		}
-	}
-
-	private persistSelectionCursors(): void {
-		const nextFolderRaw = this._selectedFolderUri?.toString();
-		if (nextFolderRaw !== this._lastPersistedFolderRaw) {
-			this._lastPersistedFolderRaw = nextFolderRaw;
-			if (nextFolderRaw) {
-				this.storageService.store(SELECTED_FOLDER_STORAGE_KEY, nextFolderRaw, StorageScope.PROFILE, StorageTarget.MACHINE);
-			} else {
-				this.storageService.remove(SELECTED_FOLDER_STORAGE_KEY, StorageScope.PROFILE);
-			}
-		}
-		if (this._selectedProjectPageId !== this._lastPersistedPageId) {
-			this._lastPersistedPageId = this._selectedProjectPageId;
-			if (this._selectedProjectPageId) {
-				this.storageService.store(SELECTED_PAGE_STORAGE_KEY, this._selectedProjectPageId, StorageScope.PROFILE, StorageTarget.MACHINE);
-			} else {
-				this.storageService.remove(SELECTED_PAGE_STORAGE_KEY, StorageScope.PROFILE);
-			}
-		}
-	}
-
-	get folders(): readonly IAdeWorkspaceFolder[] {
-		return this._folders;
-	}
-
-	private invalidateProjectsCache(): void {
-		this._projectsCache = undefined;
-	}
-
-	private invalidateAgentsCache(): void {
-		this._agentsCache = undefined;
-	}
-
-	private pruneTransientForProject(projectId: string, validAgentIds?: ReadonlySet<string>): void {
-		const prefix = `${projectId}:`;
-		for (const key of [...this._transientByAgentKey.keys()]) {
-			if (key.startsWith(prefix)) {
-				const agentId = key.slice(prefix.length);
-				if (!validAgentIds || !validAgentIds.has(agentId)) {
-					this._transientByAgentKey.delete(key);
-				}
-			}
-		}
-	}
-
-	get projects(): readonly IAdeProject[] {
-		if (!this._projectsCache) {
-			this._projectsCache = this._folders.map(f => ({
-				uri: URI.parse(f.folder_uri),
-				name: f.display_name,
-				folderId: f.folder_id,
-				host: f.host,
-				collapsed: f.collapsed,
-			}));
-		}
-		return this._projectsCache;
-	}
-
-	get projectPages(): readonly IAdeProjectPageItem[] {
-		return this._projectPages;
-	}
-
-	private mapAgentNode(node: IAdeAgentNode, folderUri: URI): IAdeAgent {
-		const shortEng = normalizeAdeShortEngineId(node.engine);
-		const engineId = `aexus-${shortEng}`;
-		const resource = node.session_resource
-			? URI.parse(node.session_resource)
-			: buildAdeEmployeeSessionUri(shortEng, node.project_id, node.agent_id);
-		const transient = this._transientByAgentKey.get(`${node.project_id}:${node.agent_id}`);
-		const rawNodeRecord: Readonly<Record<string, unknown>> = Object(node);
-		const maybeWorktreePath = typeof rawNodeRecord.worktree_path === 'string'
-			? rawNodeRecord.worktree_path.trim()
-			: '';
-		return {
-			id: node.agent_id,
-			projectId: node.project_id,
-			...(node.parent_id ? { parentId: node.parent_id } : {}),
-			projectUri: folderUri,
-			...(maybeWorktreePath ? { worktreePath: maybeWorktreePath } : {}),
-			label: node.name,
-			level: node.level,
-			isTopRole: node.is_top_role,
-			roleSummary: node.role_summary,
-			host: node.host,
-			engine: shortEng,
-			model: node.model,
-			effort: node.effort,
-			sessionPhase: node.session_phase,
-			sessionStarted: node.session_started,
-			status: transient?.status ?? 'idle',
-			unread: transient?.unread ?? false,
-			session: {
-				engineId,
-				resource,
-			},
-		};
-	}
-
-	get agents(): readonly IAdeAgent[] {
-		if (!this._agentsCache) {
-			const list: IAdeAgent[] = [];
-			for (const page of this._projectPages) {
-				const snap = this._snapshotsByProject.get(page.projectId);
-				if (!snap) {
-					continue;
-				}
-				for (const node of snap.agents) {
-					list.push(this.mapAgentNode(node, page.folderUri));
-				}
-			}
-			this._agentsCache = list;
-		}
-		return this._agentsCache;
-	}
-
-	get selectedProject(): IAdeProject | undefined {
-		const all = this.projects;
-		if (this._selectedFolderUri) {
-			const match = all.find(p => this.isSameFolderUri(p.uri, this._selectedFolderUri!));
-			if (match) {
-				return match;
-			}
-		}
-		return all[0];
-	}
-
-	get selectedProjectPageId(): string | undefined {
-		if (this._selectedProjectPageId && this._pagesById.has(this._selectedProjectPageId)) {
-			return this._selectedProjectPageId;
-		}
-		return undefined;
-	}
-
-	get selectedAgentId(): string | undefined {
-		if (this._selectedAgentId && this._selectedProjectPageId && this.getAgent(this._selectedAgentId, this._selectedProjectPageId)) {
-			return this._selectedAgentId;
-		}
-		return undefined;
-	}
-
-	getProjectName(projectUri: URI): string {
-		const matched = this.findMatchingFolder(projectUri);
-		if (matched) {
-			return matched.name;
-		}
-		const norm = normalizeFolderUri(projectUri);
-		return basename(norm) || norm.authority || 'project';
-	}
-
-	private findMatchingFolder(resource: URI): IAdeProject | undefined {
-		const norm = normalizeFolderUri(resource);
-		const candidates = this.projects.filter(p =>
-			this.isSameFolderUri(p.uri, norm) || this.uriIdentity.extUri.isEqualOrParent(norm, p.uri),
+			})
 		);
-		candidates.sort((a, b) => b.uri.path.length - a.uri.path.length);
-		return candidates[0];
 	}
-
-	getProjectPagesForFolder(folderUri: URI): readonly IAdeProjectPageItem[] {
-		const norm = normalizeFolderUri(folderUri);
-		return this._projectPages
-			.filter(p => this.isSameFolderUri(p.folderUri, norm))
-			.sort((a, b) => a.sortOrder - b.sortOrder || a.createdAt - b.createdAt);
+	whenReady(): Promise<void> {
+		return (this.ready ??= this.refreshCatalog().catch((error) => {
+			this.ready = undefined;
+			throw error;
+		}));
 	}
-
-	getProjectPage(projectId: string): IAdeProjectPageItem | undefined {
-		return this._pagesById.get(projectId);
+	get folders() {
+		return this.view.folders;
 	}
-
-	getFolderForProjectPage(projectId: string): IAdeProject | undefined {
-		const page = this.getProjectPage(projectId);
-		if (!page) {
-			return undefined;
-		}
-		return this.projects.find(f => f.folderId === page.folderId || this.isSameFolderUri(f.uri, page.folderUri));
+	get projectPages() {
+		return this.pages;
 	}
-
-	allBoundSessionUris(): ReadonlySet<string> {
-		const set = new Set<string>(this._extraBoundSessionUris);
-		for (const ag of this.agents) {
-			set.add(ag.session.resource.toString());
-		}
-		return set;
+	get agents() {
+		return this.leaves;
 	}
-
-	registerProject(uri: URI, name?: string): IAdeProject {
-		const norm = normalizeFolderUri(uri);
-		const idx = this.findFolderIndex(norm);
-		const displayName = name?.trim() || basename(norm) || norm.authority || 'workspace';
-		const now = Date.now();
-		if (idx !== -1) {
-			const current = this._folders[idx];
-			if (name?.trim() && current.display_name !== displayName) {
-				this._folders[idx] = { ...current, display_name: displayName, updated_at: now };
-				this.invalidateProjectsCache();
-				this._onDidChange.fire();
-			}
-		} else {
-			this._folders.push({
-				folder_id: `opt_fld_${++this._optimisticSeq}`,
-				folder_uri: norm.toString(),
-				display_name: displayName,
-				host: norm.scheme === AEXUS_SSH_SCHEME ? norm.authority : 'local',
-				sort_order: (this._folders.length + 1) * 10,
+	get projects(): IAdeProject[] {
+		return this.folders.map((f) => ({
+			uri: folderUri(f.folder_uri),
+			name: f.display_name,
+			folderId: f.folder_id,
+			host: f.host,
+			collapsed: f.collapsed
+		}));
+	}
+	get selectedProject() {
+		return this.projects.find((p) => p.uri.toString() === this.view.selectedFolder) ?? this.projects[0];
+	}
+	get selectedProjectPageId() {
+		return this.view.selectedPage;
+	}
+	get selectedAgentId() {
+		return this.selectedUnit;
+	}
+	getProjectName(uri: URI) {
+		return this.projects.find((p) => isEqual(p.uri, uri))?.name ?? basename(uri);
+	}
+	getProjectPagesForFolder(uri: URI) {
+		return this.pages.filter((p) => isEqual(p.folderUri, uri));
+	}
+	getProjectPage(id: string) {
+		return this.pages.find((p) => p.projectId === id);
+	}
+	getFolderForProjectPage(id: string) {
+		const p = this.getProjectPage(id);
+		return p && this.projects.find((f) => isEqual(f.uri, p.folderUri));
+	}
+	allBoundSessionUris() {
+		return new Set(this.agents.map((a) => a.session.resource.toString()));
+	}
+	setSelectionSource(source: AdeProjectSelectionSource, uri?: URI) {
+		this.lastSelectionSource = source;
+		this.selectedCloudHostUri = source === 'cloudHost' ? uri : undefined;
+	}
+	ensureCatalogPersisted() {
+		this.storage.store(storageKey, this.view, StorageScope.WORKSPACE, StorageTarget.MACHINE);
+	}
+	private persist(kind?: AdeProjectsChangeKind) {
+		this.ensureCatalogPersisted();
+		this.changes.fire(kind);
+	}
+	private includeFolder(uri: URI, name?: string): IAdeProject {
+		const u = folderUri(uri.toString()),
+			key = u.toString(),
+			now = Date.now();
+		const existing = this.folders.find((f) => f.folder_uri === key);
+		if (!existing) {
+			this.view.folders.push({
+				folder_id: key,
+				folder_uri: key,
+				display_name: name ?? (basename(u) || key),
+				host: u.authority || 'local',
 				collapsed: false,
+				sort_order: this.folders.length,
 				created_at: now,
-				updated_at: now,
+				updated_at: now
 			});
-			this.invalidateProjectsCache();
-			if (!this._selectedFolderUri) {
-				this._selectedFolderUri = norm;
-				this.persistSelectionCursors();
-			}
-			this._onDidChange.fire();
+		} else if (name && name !== existing.display_name) {
+			this.view.folders = this.folders.map((f) => (f === existing ? { ...f, display_name: name, updated_at: now } : f));
 		}
-
-		void this.mutationQueue.queue(async () => {
-			await this.controlCenter.registerWorkspaceFolder({
-				folderUri: norm.toString(),
-				displayName,
-				host: norm.scheme === AEXUS_SSH_SCHEME ? norm.authority : 'local',
-			});
-			await this.refreshCatalog();
-		}).catch(() => undefined);
-
-		return this.projects.find(p => this.isSameFolderUri(p.uri, norm)) ?? {
-			uri: norm,
-			name: displayName,
-		};
+		return this.projects.find((p) => p.uri.toString() === key)!;
 	}
-
-	async registerWorkspaceFolderAsync(uri: URI, name?: string): Promise<IAdeProject> {
-		const norm = normalizeFolderUri(uri);
-		const displayName = name?.trim() || basename(norm) || norm.authority || 'workspace';
-		await this.mutationQueue.queue(async () => {
-			await this.controlCenter.registerWorkspaceFolder({
-				folderUri: norm.toString(),
-				displayName,
-				host: norm.scheme === AEXUS_SSH_SCHEME ? norm.authority : 'local',
-			});
-			await this.refreshCatalog();
-		});
-		return this.projects.find(p => this.isSameFolderUri(p.uri, norm)) ?? { uri: norm, name: displayName };
+	registerProject(uri: URI, name?: string) {
+		const p = this.includeFolder(uri, name);
+		this.view.hidden = this.view.hidden.filter((k) => k !== p.uri.toString());
+		this.persist();
+		return p;
 	}
-
-	migrateCloudHostAlias(oldAlias: string, newAlias: string): number {
-		const oldLower = oldAlias.trim().toLowerCase();
-		const nextLower = newAlias.trim().toLowerCase();
-		if (!oldLower || !nextLower || oldLower === nextLower) {
-			return 0;
-		}
+	async registerWorkspaceFolderAsync(uri: URI, name?: string) {
+		const folder = this.registerProject(uri, name);
+		await this.refreshCatalog();
+		return folder;
+	}
+	migrateCloudHostAlias(from: string, to: string) {
 		let count = 0;
-		const now = Date.now();
-		this._folders = this._folders.map(folder => {
-			const parsed = URI.parse(folder.folder_uri);
-			if (parsed.scheme === AEXUS_SSH_SCHEME && parsed.authority.toLowerCase() === oldLower) {
-				count++;
-				const migrated = parsed.with({ authority: nextLower });
-				return {
-					...folder,
-					folder_uri: migrated.toString(),
-					host: folder.host.toLowerCase() === oldLower ? nextLower : folder.host,
-					updated_at: now,
-				};
+		this.view.folders = this.folders.map((f) => {
+			const uri = folderUri(f.folder_uri);
+			if (uri.scheme !== AEXUS_SSH_SCHEME || uri.authority !== from.toLowerCase()) {
+				return f;
 			}
-			return folder;
-		});
-		this._projectPages = this._projectPages.map(page => {
-			if (page.folderUri.scheme === AEXUS_SSH_SCHEME && page.folderUri.authority.toLowerCase() === oldLower) {
-				return {
-					...page,
-					folderUri: page.folderUri.with({ authority: nextLower }),
-					updatedAt: now,
-				};
+			const next = uri.with({ authority: to.toLowerCase() }).toString();
+			count++;
+			if (this.view.selectedFolder === f.folder_uri) {
+				this.view.selectedFolder = next;
 			}
-			return page;
+			this.pages = this.pages.map((p) =>
+				isEqual(p.folderUri, uri) ? { ...p, folderId: next, folderUri: folderUri(next) } : p
+			);
+			return { ...f, folder_id: next, folder_uri: next, host: to };
 		});
-		if (count > 0) {
-			this.invalidateProjectsCache();
-			this.invalidateAgentsCache();
+		if (count) {
+			this.persist();
 		}
-		this.rebuildPagesIndex();
-		if (this._selectedFolderUri?.scheme === AEXUS_SSH_SCHEME && this._selectedFolderUri.authority.toLowerCase() === oldLower) {
-			this._selectedFolderUri = this._selectedFolderUri.with({ authority: nextLower });
-			this.persistSelectionCursors();
-		}
-		if (count > 0) {
-			this._onDidChange.fire();
-		}
-		void this.mutationQueue.queue(async () => {
-			await this.controlCenter.migrateCloudHostAlias(oldAlias, newAlias);
-			await this.refreshCatalog();
-		}).catch(() => undefined);
 		return count;
 	}
-
-	unregisterProject(uri: URI): void {
+	unregisterProject(uri: URI) {
 		this.removeProject(uri);
 	}
-
-	removeProject(uri: URI): readonly IAdeAgent[] {
-		const norm = normalizeFolderUri(uri);
-		const removedAgents = this.agents.filter(a => this.isSameFolderUri(a.projectUri, norm));
-		const removedPages = this._projectPages.filter(p => this.isSameFolderUri(p.folderUri, norm));
-		const removedProjectIds = removedPages.map(p => p.projectId);
-		this._folders = this._folders.filter(f => !this.isSameFolderUri(URI.parse(f.folder_uri), norm));
-		this._projectPages = this._projectPages.filter(p => !this.isSameFolderUri(p.folderUri, norm));
-		this.rebuildPagesIndex();
-		this.invalidateProjectsCache();
-		this.invalidateAgentsCache();
-		for (const page of removedPages) {
-			this._snapshotsByProject.delete(page.projectId);
-			this.pruneTransientForProject(page.projectId);
-			if (this._selectedProjectPageId === page.projectId) {
-				this._selectedProjectPageId = undefined;
-				this._selectedAgentId = undefined;
-			}
+	removeProject(uri: URI) {
+		const key = folderUri(uri.toString()).toString(),
+			agents = this.leaves.filter((a) => isEqual(a.projectUri, uri));
+		const ids = this.getProjectPagesForFolder(uri).map((p) => p.projectId);
+		this.view.hidden = [...new Set([...this.view.hidden, key])];
+		this.view.folders = this.folders.filter((f) => f.folder_uri !== key);
+		this.pages = this.pages.filter((p) => !isEqual(p.folderUri, uri));
+		this.leaves = this.leaves.filter((a) => !isEqual(a.projectUri, uri));
+		if (this.view.selectedFolder === key) {
+			this.view.selectedFolder = undefined;
+			this.view.selectedPage = undefined;
 		}
-		if (this._selectedFolderUri && this.isSameFolderUri(this._selectedFolderUri, norm)) {
-			this._selectedFolderUri = this._folders[0] ? URI.parse(this._folders[0].folder_uri) : undefined;
-		}
-		if (
-			this._selectedAgentId
-			&& (!this._selectedProjectPageId
-				? removedAgents.some(a => a.id === this._selectedAgentId)
-				: !this.getAgent(this._selectedAgentId, this._selectedProjectPageId))
-		) {
-			this._selectedAgentId = undefined;
-		}
-		this.persistSelectionCursors();
-		if (removedProjectIds.length > 0) {
-			this._onDidRemoveProjects.fire(removedProjectIds);
-		}
-		if (removedAgents.length > 0) {
-			this._onDidRemoveAgents.fire(removedAgents);
-		}
-		this._onDidChange.fire();
-
-		void this.mutationQueue.queue(async () => {
-			await this.controlCenter.removeWorkspaceFolder(norm.toString());
-			await this.refreshCatalog();
-		}).catch(() => undefined);
-
-		return removedAgents;
+		this.removed.fire(ids);
+		this.persist();
+		return agents;
 	}
-
-	async removeWorkspaceFolderAsync(uri: URI): Promise<void> {
-		const norm = normalizeFolderUri(uri);
-		const removedAgents = this.agents.filter(a => this.isSameFolderUri(a.projectUri, norm));
-		const removedProjectIds = this._projectPages.filter(p => this.isSameFolderUri(p.folderUri, norm)).map(p => p.projectId);
-		await this.mutationQueue.queue(async () => {
-			await this.controlCenter.removeWorkspaceFolder(norm.toString());
-			await this.refreshCatalog();
-		});
-		if (removedProjectIds.length > 0) {
-			this._onDidRemoveProjects.fire(removedProjectIds);
-		}
-		if (removedAgents.length > 0) {
-			this._onDidRemoveAgents.fire(removedAgents);
-		}
+	async removeWorkspaceFolderAsync(uri: URI) {
+		this.removeProject(uri);
 	}
-
-	moveProjectFolder(sourceUri: URI, targetUri: URI | undefined, after: boolean): void {
-		const srcNorm = normalizeFolderUri(sourceUri);
-		const srcIdx = this.findFolderIndex(srcNorm);
-		if (srcIdx === -1) {
+	moveProjectFolder(source: URI, target: URI | undefined, after: boolean) {
+		const from = this.folders.find((f) => isEqual(folderUri(f.folder_uri), source));
+		if (!from) {
 			return;
 		}
-		const src = this._folders[srcIdx];
-		const rest = this._folders.filter((_, idx) => idx !== srcIdx);
-		if (!targetUri) {
-			if (after) {
-				rest.push(src);
-			} else {
-				rest.unshift(src);
-			}
-		} else {
-			const tgtNorm = normalizeFolderUri(targetUri);
-			if (this.isSameFolderUri(srcNorm, tgtNorm)) {
-				return;
-			}
-			const tgtIdx = rest.findIndex(f => this.isSameFolderUri(URI.parse(f.folder_uri), tgtNorm));
-			if (tgtIdx === -1) {
-				return;
-			}
-			rest.splice(after ? tgtIdx + 1 : tgtIdx, 0, src);
-		}
-		const now = Date.now();
-		this._folders = rest.map((f, index) => ({ ...f, sort_order: (index + 1) * 10, updated_at: now }));
-		this.invalidateProjectsCache();
-		this._onDidChange.fire('order');
-
-		void this.mutationQueue.queue(async () => {
-			await this.controlCenter.reorderWorkspaceFolder(srcNorm.toString(), targetUri ? normalizeFolderUri(targetUri).toString() : undefined, after);
-			await this.refreshCatalog();
-		}).catch(() => undefined);
+		const rest = this.folders.filter((f) => f !== from),
+			idx = target ? rest.findIndex((f) => isEqual(folderUri(f.folder_uri), target)) : -1;
+		rest.splice(idx < 0 ? rest.length : idx + Number(after), 0, from);
+		this.view.folders = rest.map((f, i) => ({ ...f, sort_order: i }));
+		this.persist('order');
 	}
-
-	async setFolderCollapsed(folderUri: URI, collapsed: boolean): Promise<void> {
-		const norm = normalizeFolderUri(folderUri);
-		const idx = this.findFolderIndex(norm);
-		const wasCollapsed = idx !== -1 ? this._folders[idx].collapsed : false;
-		if (idx !== -1 && this._folders[idx].collapsed !== collapsed) {
-			this._folders[idx] = { ...this._folders[idx], collapsed, updated_at: Date.now() };
-			this.invalidateProjectsCache();
-			this._onDidChange.fire();
-		}
-		await this.mutationQueue.queue(async () => {
-			await this.controlCenter.setWorkspaceFolderCollapsed(norm.toString(), collapsed);
-		});
-		if (wasCollapsed && !collapsed) {
-			const unhydratedPages = this.getProjectPagesForFolder(norm).filter(p => !this._snapshotsByProject.has(p.projectId));
-			if (unhydratedPages.length > 0) {
-				await Promise.all(unhydratedPages.map(async p => {
-					const snap = await this.fetchProjectSnapshotCoalesced(p.projectId);
-					if (snap) {
-						this._snapshotsByProject.set(p.projectId, snap);
-					}
-				}));
-				this.invalidateAgentsCache();
-				this._onDidChange.fire();
-			}
-		}
+	async setFolderCollapsed(uri: URI, collapsed: boolean) {
+		this.view.folders = this.folders.map((f) => (isEqual(folderUri(f.folder_uri), uri) ? { ...f, collapsed } : f));
+		this.persist('order');
 	}
-
-	async runWithSuppressedWorkspaceSync<T>(fn: () => Promise<T>): Promise<T> {
-		this._suppressWorkspaceSyncDepth++;
+	async runWithSuppressedWorkspaceSync<T>(fn: () => Promise<T>) {
+		this.syncSuppressed++;
 		try {
 			return await fn();
 		} finally {
-			this._suppressWorkspaceSyncDepth = Math.max(0, this._suppressWorkspaceSyncDepth - 1);
+			this.syncSuppressed--;
 		}
 	}
-
-	ensureCatalogPersisted(): void {
-		// Authoritative catalog state lives in SQLite via IAdeControlCenterService.
-	}
-
-	async createProjectPage(folderUri: URI, name?: string): Promise<IAdeProjectSnapshot> {
-		const norm = normalizeFolderUri(folderUri);
-		const snap = await this.mutationQueue.queue(async () => {
-			await this.controlCenter.registerWorkspaceFolder({
-				folderUri: norm.toString(),
-				displayName: this.getProjectName(norm),
-				host: norm.scheme === AEXUS_SSH_SCHEME ? norm.authority : 'local',
-			});
-			return this.controlCenter.createProject({
-				folderUri: norm.toString(),
-				...(name?.trim() ? { name: name.trim() } : {}),
-			});
+	async createProjectPage(uri: URI, name?: string) {
+		const folder = this.registerProject(uri);
+		const result = await this.aether.channel.call<{ project_id: string }>('request', {
+			path: '/api/v1/projects',
+			method: 'POST',
+			body: {
+				folder_uri: uri.toString(),
+				repo_root: uri.scheme === 'file' ? uri.fsPath : uri.path,
+				host_id: uri.scheme === AEXUS_SSH_SCHEME ? uri.authority : 'local',
+				name: name ?? folder.name
+			}
 		});
-		this._snapshotsByProject.set(snap.meta.project_id, snap);
 		await this.refreshCatalog();
-		this.selectProjectPage(snap.meta.project_id);
-		return snap;
+		this.selectProjectPage(result.project_id);
+		return { meta: { project_id: result.project_id } };
 	}
-
-	async renameProjectPage(projectId: string, name: string): Promise<void> {
-		const trimmed = name.trim();
-		if (!trimmed) {
-			return;
-		}
-		await this.mutationQueue.queue(async () => {
-			await this.controlCenter.renameProject(projectId, trimmed);
+	async renameProjectPage(id: string, name: string) {
+		await this.aether.channel.call('request', {
+			path: '/api/v1/projects/' + encodeURIComponent(id),
+			method: 'PATCH',
+			body: { name }
 		});
 		await this.refreshCatalog();
 	}
-
-	async reorderProjectPage(projectId: string, targetProjectId: string | undefined, after: boolean): Promise<void> {
-		const src = this.getProjectPage(projectId);
-		if (!src) {
+	async reorderProjectPage(id: string, target: string | undefined, after: boolean) {
+		const rest = this.pages.filter((p) => p.projectId !== id),
+			page = this.getProjectPage(id);
+		if (!page) {
 			return;
 		}
-		if (targetProjectId) {
-			const tgt = this.getProjectPage(targetProjectId);
-			if (!tgt || !this.isSameFolderUri(src.folderUri, tgt.folderUri)) {
-				return;
-			}
-		}
-		await this.mutationQueue.queue(async () => {
-			await this.controlCenter.reorderProject(projectId, targetProjectId, after);
-		});
-		await this.refreshCatalog('order');
+		const idx = rest.findIndex((p) => p.projectId === target);
+		rest.splice(idx < 0 ? rest.length : idx + Number(after), 0, page);
+		this.pages = rest;
+		this.view.order = rest.map((p) => p.projectId);
+		this.persist('order');
 	}
-
-	async deleteProjectPage(projectId: string): Promise<void> {
-		const trimmed = projectId.trim();
-		if (!trimmed) {
-			return;
-		}
-		const page = this.getProjectPage(trimmed);
-		const removedAgents = this.agents.filter(a => a.projectId === trimmed);
-		await this.mutationQueue.queue(async () => {
-			await this.controlCenter.deleteProject(trimmed);
-		});
-		this._snapshotsByProject.delete(trimmed);
-		this.pruneTransientForProject(trimmed);
-		this.invalidateAgentsCache();
-		if (this._selectedProjectPageId === trimmed) {
-			this._selectedProjectPageId = undefined;
-			this._selectedAgentId = undefined;
-			if (page) {
-				this._selectedFolderUri = page.folderUri;
-			}
-			this.persistSelectionCursors();
-		}
-		if (
-			this._selectedAgentId
-			&& (!this._selectedProjectPageId
-				? removedAgents.some(a => a.id === this._selectedAgentId)
-				: !this.getAgent(this._selectedAgentId, this._selectedProjectPageId))
-		) {
-			this._selectedAgentId = undefined;
-		}
+	async deleteProjectPage(id: string) {
+		await this.aether.channel.call('request', { path: '/api/v1/projects/' + encodeURIComponent(id), method: 'DELETE' });
+		this.view.order = this.view.order.filter((k) => k !== id);
+		this.removed.fire([id]);
 		await this.refreshCatalog();
-		this._onDidRemoveProjects.fire([trimmed]);
-		if (removedAgents.length > 0) {
-			this._onDidRemoveAgents.fire(removedAgents);
-		}
 	}
-
-	private applyCatalogSnapshot(catalog: IAdeCatalogSnapshot): void {
-		const sortedFolders = [...catalog.folders].sort((a, b) => a.sort_order - b.sort_order || a.created_at - b.created_at);
-		this._folders = sortedFolders;
-		this.invalidateProjectsCache();
-		this.invalidateAgentsCache();
-
-		const sortedPages = [...catalog.projects]
-			.sort((a, b) => a.sort_order - b.sort_order || a.created_at - b.created_at)
-			.map((p): IAdeProjectPageItem => ({
-				projectId: p.project_id,
-				folderId: p.folder_id,
-				folderUri: normalizeFolderUri(URI.parse(p.folder_uri)),
-				name: p.name,
-				sortOrder: p.sort_order,
-				createdAt: p.created_at,
-				updatedAt: p.updated_at,
-			}));
-		this._projectPages = sortedPages;
-		this.rebuildPagesIndex();
-
-		const validProjectIds = new Set(sortedPages.map(p => p.projectId));
-		for (const pid of [...this._snapshotsByProject.keys()]) {
-			if (!validProjectIds.has(pid)) {
-				this._snapshotsByProject.delete(pid);
-				this.pruneTransientForProject(pid);
-			}
-		}
-		for (const key of [...this._transientByAgentKey.keys()]) {
-			const colonIdx = key.indexOf(':');
-			if (colonIdx > 0 && !validProjectIds.has(key.slice(0, colonIdx))) {
-				this._transientByAgentKey.delete(key);
-			}
-		}
-
-		if (this._selectedProjectPageId && !validProjectIds.has(this._selectedProjectPageId)) {
-			this._selectedProjectPageId = undefined;
-			this._selectedAgentId = undefined;
-		}
-		if (this._selectedFolderUri && this.findFolderIndex(this._selectedFolderUri) === -1) {
-			this._selectedFolderUri = this._folders[0] ? URI.parse(this._folders[0].folder_uri) : undefined;
-		} else if (!this._selectedFolderUri && this._folders.length > 0) {
-			this._selectedFolderUri = URI.parse(this._folders[0].folder_uri);
-		}
-	}
-
-	fetchProjectSnapshotCoalesced(projectId: string): Promise<IAdeProjectSnapshot | undefined> {
-		const existing = this._inflightSnapshots.get(projectId);
-		if (existing) {
-			return existing;
-		}
-		const task = this.controlCenter.getProjectSnapshot(projectId).catch(() => undefined);
-		this._inflightSnapshots.set(projectId, task);
-		void task.then(() => {
-			if (this._inflightSnapshots.get(projectId) === task) {
-				this._inflightSnapshots.delete(projectId);
-			}
-		});
-		return task;
-	}
-
-	async listHostsCached(force = false): Promise<readonly IAdeCloudHost[]> {
-		if (!this.cloudHosts) {
-			return [];
-		}
-		const now = Date.now();
-		if (!force && this._hostsCache && this._hostsCache.expiresAt > now) {
-			return this._hostsCache.hosts;
-		}
-		if (!force && this._inflightListHosts) {
-			return this._inflightListHosts;
-		}
-		const task = this.cloudHosts.listHosts()
-			.then(hosts => {
-				this._hostsCache = { hosts, expiresAt: Date.now() + HOSTS_CACHE_TTL_MS };
-				return hosts;
-			})
-			.catch(() => this._hostsCache?.hosts ?? [])
-			.finally(() => {
-				if (this._inflightListHosts === task) {
-					this._inflightListHosts = undefined;
+	refreshCatalog() {
+		return this.queue.queue(async () => {
+			const catalog = await this.aether.channel.call<Catalog>('request', { path: '/api/v1/projects', method: 'GET' });
+			const ws = new Map(catalog.workspaces.map((w) => [w.workspace_id, w]));
+			const pages: IAdeProjectPageItem[] = [];
+			const registered = new Map(this.projects.map(folder => [folder.uri.toString(), folder]));
+			for (const p of catalog.projects) {
+				const source = ws.get(p.workspace_id),
+					uri = folderUri(source?.folder_uri ?? p.repo_root),
+					key = uri.toString();
+				const folder = registered.get(key);
+				if (!folder || this.view.hidden.includes(key)) {
+					continue;
 				}
-			});
-		this._inflightListHosts = task;
-		return task;
-	}
-
-	async refreshCatalog(changeKind?: AdeProjectsChangeKind): Promise<void> {
-		const seq = ++this._catalogRefreshSeq;
-		const [catalog, boundResources] = await Promise.all([
-			this.controlCenter.getCatalogSnapshot(),
-			this.controlCenter.listAllBoundSessionResources().catch(() => [] as readonly string[]),
-		]);
-		if (this._store.isDisposed || seq !== this._catalogRefreshSeq) {
-			return;
-		}
-		this.applyCatalogSnapshot(catalog);
-		this._extraBoundSessionUris.clear();
-		for (const r of boundResources) {
-			if (r) {
-				this._extraBoundSessionUris.add(r);
+				pages.push({
+					projectId: p.project_id,
+					folderId: folder.folderId!,
+					folderUri: uri,
+					name: p.name,
+					sortOrder: p.sort_order,
+					createdAt: p.created_at_ms,
+					updatedAt: p.updated_at_ms
+				});
 			}
-		}
-
-		const collapsedFolderIds = new Set(
-			this._folders.filter(f => f.collapsed).map(f => f.folder_id),
-		);
-		const projectsToHydrate = catalog.projects.filter(p =>
-			!collapsedFolderIds.has(p.folder_id)
-			|| p.project_id === this._selectedProjectPageId
-			|| this._snapshotsByProject.has(p.project_id),
-		);
-
-		await Promise.all(
-			projectsToHydrate.map(async p => {
-				const snap = await this.fetchProjectSnapshotCoalesced(p.project_id);
-				if (snap && !this._store.isDisposed && seq === this._catalogRefreshSeq) {
-					this._snapshotsByProject.set(p.project_id, snap);
-				}
-			}),
-		);
-		if (this._store.isDisposed || seq !== this._catalogRefreshSeq) {
-			return;
-		}
-		this.invalidateAgentsCache();
-		this._onDidChange.fire(changeKind);
-	}
-
-	attachSnapshotCoordinator(): { dispose(): void } {
-		this._snapshotCoordinatorCount++;
-		let disposed = false;
-		return {
-			dispose: () => {
-				if (!disposed) {
-					disposed = true;
-					this._snapshotCoordinatorCount = Math.max(0, this._snapshotCoordinatorCount - 1);
-				}
-			},
-		};
-	}
-
-	private async refreshSingleProject(projectId: string): Promise<void> {
-		if (!projectId) {
-			return;
-		}
-		const existing = this._inflightSingleProjectRefreshes.get(projectId);
-		if (existing) {
-			if (existing.dispatched) {
-				existing.pendingTrailing = true;
-			}
-			return existing.promise;
-		}
-		const entry = {
-			promise: undefined as unknown as Promise<void>,
-			dispatched: false,
-			pendingTrailing: false,
-		};
-		entry.promise = (async () => {
-			try {
-				let snap: IAdeProjectSnapshot | undefined;
-				for (;;) {
-					entry.pendingTrailing = false;
-					entry.dispatched = false;
-					queueMicrotask(() => {
-						entry.dispatched = true;
-					});
-					snap = await this.fetchProjectSnapshotCoalesced(projectId);
-					if (!entry.pendingTrailing) {
-						break;
-					}
-				}
-				if (snap) {
-					this.notifyProjectSnapshotLoaded(snap);
-				} else {
-					await this.refreshCatalog();
-				}
-			} finally {
-				if (this._inflightSingleProjectRefreshes.get(projectId) === entry) {
-					this._inflightSingleProjectRefreshes.delete(projectId);
-				}
-			}
-		})();
-		this._inflightSingleProjectRefreshes.set(projectId, entry);
-		return entry.promise;
-	}
-
-	notifyProjectSnapshotLoaded(snapshot: IAdeProjectSnapshot): void {
-		const projectId = snapshot.meta.project_id;
-		this._snapshotsByProject.set(projectId, snapshot);
-		this.pruneTransientForProject(projectId, new Set(snapshot.agents.map(a => a.agent_id)));
-		this.invalidateAgentsCache();
-		const pageIdx = this._projectPages.findIndex(p => p.projectId === projectId);
-		if (pageIdx !== -1 && (this._projectPages[pageIdx].name !== snapshot.meta.name || this._projectPages[pageIdx].updatedAt !== snapshot.meta.updated_at)) {
-			const updatedPage = {
-				...this._projectPages[pageIdx],
-				name: snapshot.meta.name,
-				updatedAt: snapshot.meta.updated_at,
+			const rank = (id: string) => {
+				const i = this.view.order.indexOf(id);
+				return i < 0 ? Number.MAX_SAFE_INTEGER : i;
 			};
-			this._projectPages[pageIdx] = updatedPage;
-			this._pagesById.set(projectId, updatedPage);
-		}
-		this._onDidChange.fire();
-	}
-
-	get lastSelectionSource(): AdeProjectSelectionSource {
-		return this._lastSelectionSource;
-	}
-
-	get selectedCloudHostUri(): URI | undefined {
-		return this._selectedCloudHostUri;
-	}
-
-	setSelectionSource(source: AdeProjectSelectionSource, cloudHostUri?: URI): void {
-		const prevSource = this._lastSelectionSource;
-		const prevCloudKey = this._selectedCloudHostUri?.toString();
-		this._lastSelectionSource = source;
-		if (source === 'cloudHost') {
-			this._selectedCloudHostUri = cloudHostUri;
-		} else if (source === 'sidebar') {
-			this._selectedCloudHostUri = undefined;
-		}
-		if (prevSource !== source || prevCloudKey !== this._selectedCloudHostUri?.toString()) {
-			this._onDidChange.fire('selection');
-		}
-	}
-
-	getCachedProjectSnapshot(projectId: string): IAdeProjectSnapshot | undefined {
-		return this._snapshotsByProject.get(projectId);
-	}
-
-	selectProject(resource: URI): void {
-		const matched = this.findMatchingFolder(resource);
-		const nextUri = matched ? matched.uri : normalizeFolderUri(resource);
-		const folderChanged = !this._selectedFolderUri || !this.isSameFolderUri(this._selectedFolderUri, nextUri);
-		let clearedCrossFolderRefs = false;
-		if (folderChanged) {
-			if (this._selectedProjectPageId !== undefined) {
-				const currentPage = this.getProjectPage(this._selectedProjectPageId);
-				if (!currentPage || !this.isSameFolderUri(currentPage.folderUri, nextUri)) {
-					this._selectedProjectPageId = undefined;
-					clearedCrossFolderRefs = true;
-				}
+			this.pages = pages.sort((a, b) => rank(a.projectId) - rank(b.projectId));
+			if (!this.pages.some((p) => p.projectId === this.view.selectedPage)) {
+				this.view.selectedPage = undefined;
 			}
-			if (this._selectedAgentId !== undefined) {
-				const currentAgent = this._selectedProjectPageId
-					? this.getAgent(this._selectedAgentId, this._selectedProjectPageId)
-					: this.getAgent(this._selectedAgentId);
-				if (!currentAgent || !this.isSameFolderUri(currentAgent.projectUri, nextUri)) {
-					this._selectedAgentId = undefined;
-					clearedCrossFolderRefs = true;
-				}
-			}
-		} else if (this._selectedProjectPageId !== undefined) {
-			const currentPage = this.getProjectPage(this._selectedProjectPageId);
-			if (currentPage && !this.isSameFolderUri(currentPage.folderUri, nextUri)) {
-				this._selectedProjectPageId = undefined;
-				this._selectedAgentId = undefined;
-				clearedCrossFolderRefs = true;
-			}
-		}
-		this._selectedFolderUri = nextUri;
-		this.persistSelectionCursors();
-		if (!this._isSyncingSelection) {
-			const syncTargetUri = matched ? matched.uri : nextUri;
-			const navUri = this.projectNavigation.selectedProject?.uri;
-			if (folderChanged || !navUri || !this.isSameFolderUri(navUri, syncTargetUri)) {
-				this._isSyncingSelection = true;
-				try {
-					this.projectNavigation.selectProject(syncTargetUri);
-				} finally {
-					this._isSyncingSelection = false;
-				}
-			}
-		}
-		if (folderChanged || clearedCrossFolderRefs) {
-			this._onDidChange.fire('selection');
-		}
+			this.persist();
+			const agents = await Promise.all(
+				pages.map(async (p) => {
+					const { snapshot } = await this.aether.channel.call<Snapshot>('request', {
+						path: '/api/v1/projects/' + encodeURIComponent(p.projectId) + '/snapshot',
+						method: 'GET'
+					});
+					return snapshot.units
+						.filter((u) => u.detail?.kind === 'leaf')
+						.map((u) => {
+							const d = u.detail,
+								scope = snapshot.worktrees.find((w) => w.scope_id === u.worktree_scope_id),
+								previous = this.getAgent(u.unit_id, p.projectId);
+							const resource = URI.from({ scheme: 'aether-session', path: '/' + p.projectId + '/' + u.unit_id });
+							const agent: IAdeAgent = {
+								id: u.unit_id,
+								projectId: p.projectId,
+								parentId: u.parent_id ?? undefined,
+								projectUri: p.folderUri,
+								worktreePath: d.workspace_path ?? scope?.repo_path,
+								label: u.name,
+								level: 1,
+								isTopRole: scope?.root_unit_id === u.unit_id,
+								roleSummary: u.role_summary,
+								host: d.host_id ?? scope?.host_id ?? 'local',
+								engine: d.engine,
+								model: d.model ?? '',
+								effort: d.effort ?? '',
+								sessionPhase: d.session_phase,
+								sessionStarted: d.session_phase === 'started',
+								status: previous?.status,
+								unread: previous?.unread,
+								session: { engineId: d.engine, resource }
+							};
+							return agent;
+						});
+				})
+			);
+			this.leaves = agents.flat();
+			this.changes.fire('order');
+		});
 	}
-
-	selectProjectPage(projectId: string | undefined): void {
-		if (!projectId) {
-			if (this._selectedProjectPageId !== undefined) {
-				this._selectedProjectPageId = undefined;
-				this.persistSelectionCursors();
-				this._onDidChange.fire('selection');
-			}
+	selectProject(uri: URI) {
+		const folder = this.projects
+			.filter((f) => isEqualOrParent(uri, f.uri))
+			.sort((a, b) => b.uri.path.length - a.uri.path.length)[0];
+		if (!folder) {
 			return;
 		}
-		const page = this.getProjectPage(projectId);
-		const pageChanged = this._selectedProjectPageId !== projectId;
-		this._selectedProjectPageId = projectId;
-		if (page && !this._snapshotsByProject.has(projectId)) {
-			void this.refreshSingleProject(projectId);
+		if (!isEqual(this.navigation.selectedProject?.uri, folder.uri)) {
+			this.navigation.selectProject(folder.uri);
 		}
+		if (this.view.selectedFolder === folder.uri.toString()) {
+			return;
+		}
+		this.view.selectedFolder = folder.uri.toString();
+		this.view.selectedPage = this.getProjectPagesForFolder(folder.uri)[0]?.projectId;
+		this.persist('selection');
+	}
+	selectProjectPage(id: string | undefined) {
+		const p = id && this.getProjectPage(id);
+		if (p) {
+			this.selectProject(p.folderUri);
+		}
+		if (this.view.selectedPage !== id) {
+			this.view.selectedPage = id;
+			this.persist('selection');
+		}
+	}
+	selectAgent(id: string | undefined, projectId?: string) {
+		this.selectedUnit = id;
+		const page = projectId ?? (id ? this.getAgent(id)?.projectId : undefined);
 		if (page) {
-			const folderChanged = !this._selectedFolderUri || !this.isSameFolderUri(this._selectedFolderUri, page.folderUri);
-			if (this._selectedAgentId && !this.getAgent(this._selectedAgentId, projectId)) {
-				this._selectedAgentId = undefined;
-			}
-			this._selectedFolderUri = page.folderUri;
-			this.persistSelectionCursors();
-			if (!this._isSyncingSelection) {
-				const navUri = this.projectNavigation.selectedProject?.uri;
-				if (folderChanged || !navUri || !this.isSameFolderUri(navUri, page.folderUri)) {
-					this._isSyncingSelection = true;
-					try {
-						this.projectNavigation.selectProject(page.folderUri);
-					} finally {
-						this._isSyncingSelection = false;
-					}
-				}
-			}
-			if (pageChanged || folderChanged) {
-				this._onDidChange.fire('selection');
-			}
-			return;
+			this.selectProjectPage(page);
 		}
-		this.persistSelectionCursors();
-		if (pageChanged) {
-			this._onDidChange.fire('selection');
+		this.changes.fire('selection');
+	}
+	getAgent(id: string, projectId?: string) {
+		return this.leaves.find((a) => a.id === id && (!projectId || a.projectId === projectId));
+	}
+	markRead(id: string, projectId?: string) {
+		const a = this.getAgent(id, projectId);
+		if (a) {
+			this.setAgentStatus(id, a.status ?? 'idle', false, projectId);
 		}
 	}
-
-	selectAgent(id: string | undefined, projectId?: string): void {
-		if (!id) {
-			if (this._selectedAgentId !== undefined) {
-				this._selectedAgentId = undefined;
-				this._onDidChange.fire('selection');
-			}
-			return;
-		}
+	setAgentStatus(id: string, status: AdeAgentStatus, unread?: boolean, projectId?: string) {
 		const agent = this.getAgent(id, projectId);
-		const targetProjectId = agent?.projectId ?? projectId;
-		const agentChanged = this._selectedAgentId !== id;
-		const pageChanged = Boolean(targetProjectId && this._selectedProjectPageId !== targetProjectId);
-		this._selectedAgentId = id;
-		if (targetProjectId) {
-			this._selectedProjectPageId = targetProjectId;
-		}
-		const candidateFolderUri = agent?.projectUri ?? (targetProjectId ? this.getProjectPage(targetProjectId)?.folderUri : undefined);
-		let folderChanged = false;
-		if (candidateFolderUri) {
-			const matched = this.findMatchingFolder(candidateFolderUri);
-			const nextFolderUri = matched ? matched.uri : normalizeFolderUri(candidateFolderUri);
-			folderChanged = !this._selectedFolderUri || !this.isSameFolderUri(this._selectedFolderUri, nextFolderUri);
-			this._selectedFolderUri = nextFolderUri;
-			this.persistSelectionCursors();
-			if (!this._isSyncingSelection) {
-				const navUri = this.projectNavigation.selectedProject?.uri;
-				if (folderChanged || !navUri || !this.isSameFolderUri(navUri, nextFolderUri)) {
-					this._isSyncingSelection = true;
-					try {
-						this.projectNavigation.selectProject(nextFolderUri);
-					} finally {
-						this._isSyncingSelection = false;
-					}
-				}
-			}
-		} else if (pageChanged) {
-			this.persistSelectionCursors();
-		}
-		if (agentChanged || pageChanged || folderChanged) {
-			this._onDidChange.fire('selection');
-		}
-	}
-
-	getAgent(id: string, projectId?: string): IAdeAgent | undefined {
-		if (projectId) {
-			const page = this.getProjectPage(projectId);
-			const snap = this._snapshotsByProject.get(projectId);
-			const node = snap?.agents.find(a => a.agent_id === id);
-			if (node) {
-				return this.mapAgentNode(node, page?.folderUri ?? URI.parse(snap!.meta.folder_uri));
-			}
-			return undefined;
-		}
-		if (this._selectedProjectPageId) {
-			const inSelected = this.getAgent(id, this._selectedProjectPageId);
-			if (inSelected) {
-				return inSelected;
-			}
-		}
-		for (const page of this._projectPages) {
-			const snap = this._snapshotsByProject.get(page.projectId);
-			const node = snap?.agents.find(a => a.agent_id === id);
-			if (node) {
-				return this.mapAgentNode(node, page.folderUri);
-			}
-		}
-		return undefined;
-	}
-
-	markRead(id: string, projectId?: string): void {
-		const resolvedProjectId = projectId ?? this._selectedProjectPageId ?? this.getAgent(id)?.projectId;
-		if (!resolvedProjectId) {
+		if (!agent || (agent.status === status && (unread === undefined || agent.unread === unread))) {
 			return;
 		}
-		const targetKey = `${resolvedProjectId}:${id}`;
-		const state = this._transientByAgentKey.get(targetKey);
-		if (state?.unread) {
-			this._transientByAgentKey.set(targetKey, { ...state, unread: false });
-			this.invalidateAgentsCache();
-			this._onDidChange.fire();
-		}
+		this.leaves = this.leaves.map((a) => (a === agent ? { ...a, status, unread: unread ?? a.unread } : a));
+		this.changes.fire('order');
 	}
-
-	setAgentStatus(id: string, status: AdeAgentStatus, unread?: boolean, projectId?: string): void {
-		const agent = this.getAgent(id, projectId);
-		if (!agent) {
-			return;
-		}
-		const key = `${agent.projectId}:${agent.id}`;
-		const prev = this._transientByAgentKey.get(key) ?? { status: 'idle', unread: false };
-		const nextUnread = unread !== undefined ? unread : prev.unread;
-		if (prev.status === status && prev.unread === nextUnread) {
-			return;
-		}
-		this._transientByAgentKey.set(key, { status, unread: nextUnread });
-		this.invalidateAgentsCache();
-		this._onDidChange.fire();
-	}
-
-	syncSessionItem(resource: URI, update: { readonly label?: string; readonly status?: AdeAgentStatus }, isActiveInEditor?: boolean): void {
-		const parsed = parseAdeEmployeeSessionUri(resource);
-		const targetKey = resource.toString();
-		const agent = parsed
-			? this.getAgent(parsed.agentId, parsed.projectId)
-			: this.agents.find(a => a.session.resource.toString() === targetKey);
-		if (!agent) {
-			return;
-		}
-		const key = `${agent.projectId}:${agent.id}`;
-		const prev = this._transientByAgentKey.get(key) ?? { status: 'idle', unread: false };
-		const nextStatus = update.status ?? prev.status;
-		let nextUnread = prev.unread;
-		if (isActiveInEditor) {
-			nextUnread = false;
-		} else if (prev.status === 'working' && nextStatus === 'idle') {
-			nextUnread = true;
-		}
-		if (prev.status !== nextStatus || prev.unread !== nextUnread) {
-			this._transientByAgentKey.set(key, { status: nextStatus, unread: nextUnread });
-			this.invalidateAgentsCache();
-			this._onDidChange.fire();
+	syncSessionItem(resource: URI, update: { label?: string; status?: AdeAgentStatus }, active?: boolean) {
+		const a = this.leaves.find((v) => isEqual(v.session.resource, resource));
+		if (a && update.status) {
+			this.setAgentStatus(a.id, update.status, active ? false : undefined, a.projectId);
 		}
 	}
 }

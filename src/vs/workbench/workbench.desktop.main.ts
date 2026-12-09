@@ -212,7 +212,7 @@ import './contrib/emergencyAlert/electron-browser/emergencyAlert.contribution.js
 import './contrib/mcp/electron-browser/mcp.contribution.js';
 
 // ADE
-import './contrib/ade/electron-browser/adeControl.contribution.js';
+import './contrib/ade/electron-browser/aetherCloudHosts.contribution.js';
 import './contrib/ade/electron-browser/aetherDesktop.contribution.js';
 
 // Policy Export

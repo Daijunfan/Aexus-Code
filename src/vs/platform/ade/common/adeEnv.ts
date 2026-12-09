@@ -225,3 +225,18 @@ export function applyHttpProxySettingsToEnv(env: Record<string, string | undefin
 		env.NODE_USE_SYSTEM_CA = '1';
 	}
 }
+
+// Isolate general IDE/SSH processes from credentials inherited from an
+// orchestrated session, including variables from earlier IDE releases.
+export function stripAgentControlEnv<T extends Record<string, string | undefined>>(env: T): T {
+	const clean = { ...env };
+	for (const key of Object.keys(clean)) {
+		const name = key.toUpperCase();
+		if (name.startsWith('AEXUS_ADE_') || name.startsWith('ADE_CONTROL_')
+			|| ['ADE_AGENT_TOKEN', 'ADE_CLI_CMD', 'ADE_NODE_EXEC', 'ADE_ELECTRON_EXEC',
+				'AETHER_AGENT_TOKEN', 'AETHER_ENDPOINT', 'AETHER_BRIDGE_HASH', 'AETHER_SLOT'].includes(name)) {
+			delete clean[key];
+		}
+	}
+	return clean;
+}

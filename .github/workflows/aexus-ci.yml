@@ -55,7 +55,7 @@ jobs:
       - name: Fast transpile client sources (src -> out)
         run: pnpm run transpile-client
 
-      - name: Build aexus-agents extension & 45 ade_* CLI shims
+      - name: Build the standalone IDE chat extension
         run: node extensions/aexus-agents/esbuild.mts
 
       - name: Validate architecture layers & Typecheck client
@@ -91,7 +91,7 @@ jobs:
           done
 
   agents-cli-and-cross-platform:
-    name: Agents & 45 ade_* CLIs (${{ matrix.os }})
+    name: Standalone IDE agents (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
@@ -117,31 +117,11 @@ jobs:
       - name: Install extension build dependencies (esbuild & TypeScript)
         run: pnpm -C extensions install --frozen-lockfile --ignore-scripts
 
-      - name: Build aexus-agents bundle & 45 ade_* CLI shims
+      - name: Build the standalone IDE chat bundle
         run: node extensions/aexus-agents/esbuild.mts
 
-      - name: Run aexus-agents & 45 CLI unit tests
+      - name: Run standalone chat adapter tests
         run: node --test --experimental-strip-types extensions/aexus-agents/test/*.test.*
-
-      - name: Smoke-check generated 45 ade_* CLI fail-closed auth contract
-        run: |
-          set +e
-          OUT_JSON="$(env -u ADE_AGENT_TOKEN ./extensions/aexus-agents/bin/ade_whoami)"
-          EXIT_CODE=$?
-          set -e
-          if [ "$EXIT_CODE" -ne 1 ]; then
-            echo "Expected exit code 1 without ADE_AGENT_TOKEN, got $EXIT_CODE" >&2
-            exit 1
-          fi
-          node -e '
-            const res = JSON.parse(process.argv[1]);
-            if (res.ok !== false || res.code !== "ERR_UNAUTHORIZED") {
-              console.error("Unexpected unauthenticated CLI response:", res);
-              process.exit(1);
-            }
-            console.log("Fail-closed ERR_UNAUTHORIZED verified:", res.code);
-          ' "$OUT_JSON"
-        shell: bash
 
   docs-and-manifest-integrity:
     name: Docs, Open VSX & Shell Hygiene
@@ -156,13 +136,12 @@ jobs:
         with:
           node-version-file: .nvmrc
 
-      - name: Verify shell scripts syntax & regenerate 45 CLI shims
+      - name: Verify installer and environment script syntax
         run: |
           bash -n scripts/aexus-install.sh
           bash -n scripts/aexus-env.sh
-          node extensions/aexus-agents/scripts/genAdeBins.mjs
 
-      - name: Verify product.json, desktop entry, Rebuild docs & relative markdown links
+      - name: Verify product.json, desktop entry, Engineering entry points & relative markdown links
         run: |
           node -e '
             const fs = require("fs");
@@ -213,13 +192,13 @@ jobs:
               }
             }
 
-            for (const f of ["AGENTS.md", "Rebuild/AGENTS.md", "Rebuild/Ticket.md", "Rebuild/orchestration.md", "Rebuild/whiteBoard.md"]) {
-              if (!fs.existsSync(f)) missing.push(`missing spec: ${f}`);
+            for (const f of ["src/vs/workbench/contrib/ade/browser/aetherEngineeringPane.ts", "src/vs/platform/ade/node/aetherdLauncher.ts"]) {
+              if (!fs.existsSync(f)) missing.push(`missing integration source: ${f}`);
             }
 
             if (missing.length) {
               console.error("Integrity failures:\n" + missing.join("\n"));
               process.exit(1);
             }
-            console.log(`Verified product.json (v${product.aexusVersion}, Open VSX), Linux desktop entry, Rebuild specs, and ${checked} doc links/assets.`);
+            console.log(`Verified product.json (v${product.aexusVersion}, Open VSX), Linux desktop entry, Engineering integration sources, and ${checked} doc links/assets.`);
           '

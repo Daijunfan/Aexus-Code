@@ -7,10 +7,12 @@ import { AetherdLauncher } from './aetherdLauncher.js';
 import { remoteRevision } from './aetherRevision.js';
 
 const rpcRoutes = {
+	PATCH: [/^\/api\/v1\/projects\/[^/]+$/],
+	DELETE: [/^\/api\/v1\/projects\/[^/]+$/],
 	GET: [/^\/api\/v1\/projects$/, /^\/api\/v1\/projects\/[^/]+\/(snapshot|decisions|hosts)$/, /^\/api\/v1\/projects\/[^/]+\/units\/[^/]+\/session\/history$/, /^\/api\/v1\/hosts\/[^/]+\/probe$/],
 	POST: [/^\/api\/v1\/projects$/, /^\/api\/v1\/projects\/[^/]+\/units\/[^/]+\/session\/(options|approvals\/[^/]+\/resolve)$/, /^\/api\/v1\/projects\/[^/]+\/units\/[^/]+\/(message|steer|cancel-turn)$/, /^\/api\/v1\/projects\/[^/]+\/decisions\/[^/]+\/resolve$/]
 };
-function destination(path: string, endpoint: string, method: 'GET' | 'POST' | 'WS') {
+function destination(path: string, endpoint: string, method: 'GET' | 'POST' | 'PATCH' | 'DELETE' | 'WS') {
 	if (typeof path !== 'string' || path.length > 8192 || !path.startsWith('/api/v1/') || /[\\#\x00-\x1f]/.test(path)) { throw new Error('Invalid API path'); }
 	const url = new URL(path, endpoint);
 	if (url.origin !== endpoint || url.pathname !== path.split('?')[0] || url.pathname.split('/').some(p => /[/\\\x00-\x1f]/.test(decodeURIComponent(p)))) { throw new Error('Invalid route'); }
@@ -61,11 +63,11 @@ export class AetherMainChannel implements IServerChannel<string> {
 			}
 			if (command === 'revision') { return await remoteRevision(this.cloud, args, abort.signal) as T; }
 			if (command !== 'request' || !args || typeof args !== 'object') { throw new Error('Unsupported Aether IPC command'); }
-			const p = args as { path: string; method: 'GET' | 'POST'; body?: unknown };
-			if (p.method !== 'GET' && p.method !== 'POST') { throw new Error('Invalid method'); }
+			const p = args as { path: string; method: 'GET' | 'POST' | 'PATCH' | 'DELETE'; body?: unknown };
+			if (p.method !== 'GET' && p.method !== 'POST' && p.method !== 'DELETE' && p.method !== 'PATCH') { throw new Error('Invalid method'); }
 			const auth = await this.auth();
 			const url = destination(p.path, auth.endpoint, p.method);
-			const body = p.method === 'POST' ? JSON.stringify(p.body ?? {}) : undefined;
+			const body = p.method === 'POST' || p.method === 'PATCH' ? JSON.stringify(p.body ?? {}) : undefined;
 			if (body && body.length > 1024 * 1024) { throw new Error('Session request too large'); }
 			const response = await fetch(url, { method: p.method, headers: { Authorization: 'Bearer ' + auth.token, 'Content-Type': 'application/json' },
 				body, redirect: 'error', signal: AbortSignal.any([abort.signal, AbortSignal.timeout(30000)]) });

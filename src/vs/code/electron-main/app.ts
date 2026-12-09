@@ -151,12 +151,10 @@ import { McpGatewayService } from '../../platform/mcp/node/mcpGatewayService.js'
 import { McpGatewayChannel } from '../../platform/mcp/node/mcpGatewayChannel.js';
 import { ADE_CLOUD_HOST_BACKEND_CHANNEL_NAME } from '../../platform/ade/common/adeCloudHosts.js';
 import { AdeCloudHostBackendChannel } from '../../platform/ade/common/adeCloudHostsIpc.js';
-import { ADE_CONTROL_CENTER_CHANNEL_NAME, AdeControlCenterChannel } from '../../platform/ade/common/adeControlCenterIpc.js';
 import { AdeCloudHostNodeService } from '../../platform/ade/node/adeCloudHostService.js';
 import { AETHER_CHANNEL } from '../../platform/ade/common/aetherTransport.js';
 import { AetherdLauncher } from '../../platform/ade/node/aetherdLauncher.js';
 import { AetherMainChannel } from '../../platform/ade/node/aetherMainChannel.js';
-import { AdeControlCenterService } from '../../platform/ade/node/adeControlCenterService.js';
 import { IWebContentExtractorService } from '../../platform/webContentExtractor/common/webContentExtractor.js';
 import { NativeWebContentExtractorService } from '../../platform/webContentExtractor/electron-main/webContentExtractorService.js';
 import { AgentNetworkFilterService, IAgentNetworkFilterService } from '../../platform/networkFilter/common/networkFilterService.js';
@@ -232,7 +230,7 @@ export class CodeApplication extends Disposable {
 	private windowsMainService: IWindowsMainService | undefined;
 	private auxiliaryWindowsMainService: IAuxiliaryWindowsMainService | undefined;
 	private nativeHostMainService: INativeHostMainService | undefined;
-	private adeStartupFallbackDispose: (() => void) | undefined;
+	private shutdownAetherOnStartupFailure: (() => Promise<void>) | undefined;
 
 	constructor(
 		private readonly mainProcessNodeIpcServer: NodeIPCServer,
@@ -809,7 +807,7 @@ export class CodeApplication extends Disposable {
 			windows = await appInstantiationService.invokeFunction(accessor => this.openFirstWindow(accessor, initialProtocolUrls));
 			mark('code/didOpenFirstWindow');
 		} catch (error) {
-			this.adeStartupFallbackDispose?.();
+			await this.shutdownAetherOnStartupFailure?.();
 			throw error;
 		}
 
@@ -1541,79 +1539,34 @@ export class CodeApplication extends Disposable {
 		const mcpGatewayChannel = this._register(new McpGatewayChannel(mainProcessElectronServer, accessor.get(IMcpGatewayService), accessor.get(ILoggerMainService)));
 		mainProcessElectronServer.registerChannel(McpGatewayChannelName, mcpGatewayChannel);
 
-		// ADE Resident Control Center & Cloud Hosts
-		// Self-disposes after its lifecycle join; CodeApplication disposes before later shutdown listeners run (see AgentHostProcessManager above).
+		// The cloud backend serves both the IDE and Engineering. Keep it alive until
+		// the Aether channel finishes draining, including during a failed startup.
 		const isCustomTestDataDir = Boolean(this.environmentMainService.args['user-data-dir'] || this.environmentMainService.args.extensionTestsPath);
-		const adeCloudHostNodeService = new AdeCloudHostNodeService({
+		const cloudHosts = new AdeCloudHostNodeService({
 			userDataPath: this.environmentMainService.userDataPath,
 			syncUserSshDir: false,
 			autoImportOnFirstLoad: !isCustomTestDataDir,
 			logService: this.logService,
 		});
-		let adeControlCenterService: AdeControlCenterService | undefined;
-		let adeShutdownStarted = false;
-		const fallbackReleaseAde = () => {
-			if (adeShutdownStarted) {
-				return;
-			}
-			adeShutdownStarted = true;
-			if (adeControlCenterService) {
-				const svc = adeControlCenterService;
-				void svc.gracefulShutdown().finally(() => {
-					svc.dispose();
-					adeCloudHostNodeService.dispose();
-				});
-			} else {
-				adeCloudHostNodeService.dispose();
-			}
+		let aetherChannel: AetherMainChannel | undefined;
+		let closing: Promise<void> | undefined;
+		const shutdown = () => closing ??= Promise.resolve(aetherChannel?.shutdown()).finally(() => cloudHosts.dispose());
+		const shutdownListener = Event.once(this.lifecycleMainService.onWillShutdown)(e => {
+			this.shutdownAetherOnStartupFailure = undefined;
+			e.join('aetherDaemonShutdown', shutdown());
+		});
+		this.shutdownAetherOnStartupFailure = () => {
+			shutdownListener.dispose();
+			return shutdown();
 		};
-		try {
-			mainProcessElectronServer.registerChannel(ADE_CLOUD_HOST_BACKEND_CHANNEL_NAME, new AdeCloudHostBackendChannel(adeCloudHostNodeService));
 
-			const launcher = new AetherdLauncher({
-				executable: process.env['AETHER_EXECUTABLE'],
-				devWebDirectory: process.env['AETHER_WEB_DIR'],
-			});
-			const aetherChannel = new AetherMainChannel(launcher, adeCloudHostNodeService);
-			mainProcessElectronServer.registerChannel(AETHER_CHANNEL, aetherChannel);
-			Event.once(this.lifecycleMainService.onWillShutdown)(e => e.join('aetherDaemonShutdown', aetherChannel.shutdown()));
-
-			const controlCenter = new AdeControlCenterService({
-				adeHomeDir: isCustomTestDataDir && process.env['AETHER_HOME'] ? join(this.environmentMainService.userDataPath, 'ade') : undefined,
-				cloudHostService: adeCloudHostNodeService,
-				logService: this.logService,
-			});
-			adeControlCenterService = controlCenter;
-			mainProcessElectronServer.registerChannel(ADE_CONTROL_CENTER_CHANNEL_NAME, new AdeControlCenterChannel(controlCenter));
-			this._register(mainProcessElectronServer.onDidRemoveConnection(connection => {
-				const match = /^window:(\d+)$/.exec(connection.ctx);
-				if (match) {
-					void controlCenter.releaseWindowDeliveries(Number.parseInt(match[1], 10)).catch(() => { });
-				}
-			}));
-			const onWillShutdownListener = Event.once(this.lifecycleMainService.onWillShutdown)(e => {
-				adeShutdownStarted = true;
-				this.adeStartupFallbackDispose = undefined;
-				e.join('adeControlCenterShutdown', controlCenter.gracefulShutdown().finally(() => {
-					controlCenter.dispose();
-					adeCloudHostNodeService.dispose();
-				}));
-			});
-			this.adeStartupFallbackDispose = () => {
-				onWillShutdownListener.dispose();
-				fallbackReleaseAde();
-			};
-			this._register(Event.fromNodeEventEmitter(powerMonitor, 'resume')(() => {
-				void controlCenter.notifySystemResume().catch(() => { });
-			}));
-			this._register(Event.fromNodeEventEmitter(powerMonitor, 'unlock-screen')(() => {
-				void controlCenter.notifySystemResume().catch(() => { });
-			}));
-		} catch (error) {
-			this.adeStartupFallbackDispose?.();
-			fallbackReleaseAde();
-			throw error;
-		}
+		const launcher = new AetherdLauncher({
+			executable: process.env['AETHER_EXECUTABLE'],
+			devWebDirectory: process.env['AETHER_WEB_DIR'],
+		});
+		aetherChannel = new AetherMainChannel(launcher, cloudHosts);
+		mainProcessElectronServer.registerChannel(ADE_CLOUD_HOST_BACKEND_CHANNEL_NAME, new AdeCloudHostBackendChannel(cloudHosts));
+		mainProcessElectronServer.registerChannel(AETHER_CHANNEL, aetherChannel);
 
 		// Logger
 		const loggerChannel = this._register(new LoggerChannel(accessor.get(ILoggerMainService)));

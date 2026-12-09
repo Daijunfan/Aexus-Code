@@ -61,7 +61,7 @@ import {
 	normalizeAdeShortEngineId,
 } from '../common/ade.js';
 import { AdeProjectContextUsageTracker, onDidUpdateAdeSessionUsage } from './adeContextUsageTracker.js';
-import { AdeExtensionWebviewEditorInput, AdeSessionEditorInput } from './adeSessionEditor.js';
+import { AdeExtensionWebviewEditorInput } from './adeSessionEditor.js';
 import { IAdeEngine, IAdeEngineSession, IAdeSessionsService } from './adeSessionsService.js';
 
 const LOCAL_HOST_ID = 'local';
@@ -1462,8 +1462,6 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 		for (const editor of this.editorService.editors) {
 			if (editor instanceof ChatEditorInput && editor.sessionResource) {
 				openSessionUris.add(editor.sessionResource.toString());
-			} else if (editor instanceof AdeSessionEditorInput && editor.resource) {
-				openSessionUris.add(editor.resource.toString());
 			} else if (editor instanceof AdeExtensionWebviewEditorInput && editor.resource) {
 				openSessionUris.add(editor.resource.toString());
 			}
@@ -1855,9 +1853,6 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 
 	private async stopSession(entry: IAdeGlobalSessionEntry): Promise<void> {
 		try {
-			if (entry.adeAgent && this.adeEditors?.cancelAgentInlineRequest) {
-				await this.adeEditors.cancelAgentInlineRequest(entry.adeAgent.projectId, entry.adeAgent.id);
-			}
 			if (this.chatService) {
 				await this.chatService.cancelCurrentRequestForSession(entry.resource);
 			}

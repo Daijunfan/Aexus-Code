@@ -947,7 +947,7 @@ process.stdin.on('data', () => {
 		}
 	});
 
-	test('IDE Chat model switch auto-clamps thinking level, refreshes options, and syncs clamped effort to ADE', async () => {
+	test('IDE Chat model switch auto-clamps thinking level and refreshes the standalone conversation', async () => {
 		const bundle = await loadRuntimeBundle();
 		const dir = createTempDir('aexus-ext-autoclamp-');
 		const fakeAgy = createExecutableNodeScript(dir, 'agy', `
@@ -971,7 +971,7 @@ process.exit(0);
 		bundle.vscodeMock.cliPaths = { antigravity: fakeAgy };
 
 		const storage = new Map<string, unknown>();
-		const preSeededSessionId = 'ade-proj1-agent1';
+		const preSeededSessionId = 'model-preference-session';
 		storage.set('nativeSessions', {
 			[`antigravity:${preSeededSessionId}`]: {
 				id: preSeededSessionId,
@@ -982,8 +982,6 @@ process.exit(0);
 				created: Date.now(),
 				updated: Date.now(),
 				provisional: true,
-				adeProjectId: 'proj1',
-				adeAgentId: 'agent1',
 				sessionConfig: { model: 'gemini-4-neon', thinking: 'xhigh' },
 			},
 		});
@@ -1052,17 +1050,15 @@ process.exit(0);
 				: (thinkingUpdate?.value as { id?: string } | undefined)?.id;
 			assert.equal(updatedThinkingId, 'high', 'switching gemini-4-neon (xhigh) -> gemini-4-carbon MUST auto-clamp thinking to high');
 
-			// Verify ADE sync received clamped thinking='high'
-			const syncCalls = bundle.vscodeMock.executedCommands.filter(c => c.id === 'aexus.ade.syncSessionPreferences');
-			const lastSync = syncCalls.at(-1)?.args[0] as { model?: string; thinking?: string } | undefined;
-			assert.equal(lastSync?.model, 'gemini-4-carbon');
-			assert.equal(lastSync?.thinking, 'high');
+
 
 			// Switch model to fixed-profile gemini-pro-orchestrator -> thinking auto-clamps to 'default'
 			await provider.provideHandleOptionsChange(sessionUri, [{ optionId: 'model', value: 'gemini-pro-orchestrator' }], cts.token);
-			const syncAfterOrch = bundle.vscodeMock.executedCommands.filter(c => c.id === 'aexus.ade.syncSessionPreferences').at(-1)?.args[0] as { model?: string; thinking?: string } | undefined;
-			assert.equal(syncAfterOrch?.model, 'gemini-pro-orchestrator');
-			assert.equal(syncAfterOrch?.thinking, 'default');
+
+			const fixedSession = await provider.provideChatSessionContent(sessionUri, cts.token);
+			const fixedThinking = fixedSession.options?.thinking;
+			assert.equal(typeof fixedThinking === 'string' ? fixedThinking : fixedThinking?.id, 'default');
+			fixedSession.dispose();
 
 			// Running /thinking high on fixed-profile model reports fixed reasoning profile
 			const mdChunks: string[] = [];

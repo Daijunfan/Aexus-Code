@@ -9,23 +9,15 @@ import { Emitter, Event } from '../../../../../base/common/event.js';
 import { URI } from '../../../../../base/common/uri.js';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
 import { IAdeCloudHost, IAdeCloudHostBackendService, resolveAdeOsIconKind } from '../../../../../platform/ade/common/adeCloudHosts.js';
-import { IAdeControlCenterService } from '../../../../../platform/ade/common/adeControlCenterIpc.js';
-import { IAdeCatalogSnapshot, IAdeProjectSnapshot } from '../../../../../platform/ade/common/adeModels.js';
 import { IConfigurationService } from '../../../../../platform/configuration/common/configuration.js';
 import { TestConfigurationService } from '../../../../../platform/configuration/test/common/testConfigurationService.js';
 import { IWorkspaceContextService, WorkspaceFolder } from '../../../../../platform/workspace/common/workspace.js';
 import { Workspace } from '../../../../../platform/workspace/test/common/testWorkspace.js';
-import { EditorInput } from '../../../../common/editor/editorInput.js';
-import { IEditorGroupsService } from '../../../../services/editor/common/editorGroupsService.js';
-import { IEditorService } from '../../../../services/editor/common/editorService.js';
 import { IPathService } from '../../../../services/path/common/pathService.js';
 import { IWorkbenchModeService } from '../../../../services/workbenchMode/common/workbenchMode.js';
 import { workbenchInstantiationService } from '../../../../test/browser/workbenchTestServices.js';
-import { AdeCloudHostsEditorInput } from '../../../ade/browser/adeCloudHostsEditorPane.js';
-import { AdeEditorService } from '../../../ade/browser/adeEditorService.js';
-import { AdeProjectsService, asAdeProjectsSelectionRouting } from '../../../ade/browser/adeProjectsService.js';
-import { buildAdeEmployeeSessionUri, buildAdeProjectEditorUri, IAdeEditorService, IAdeProjectsService } from '../../../ade/common/ade.js';
-import { ChatEditorInput } from '../../../chat/browser/widgetHosts/editor/chatEditorInput.js';
+import { AdeProjectsService } from '../../../ade/browser/adeProjectsService.js';
+import { IAdeEditorService, IAdeProjectsService } from '../../../ade/common/ade.js';
 import { IProjectNavigationService, ProjectNavigationService } from '../../../files/browser/projectNavigationService.js';
 import { ProjectTerminalService } from '../../browser/projectTerminalService.js';
 
@@ -181,209 +173,26 @@ suite('Project terminal targets', () => {
 		]);
 	});
 
-	test('routes ADE New Terminal accurately across sidebar folders, remote employee sessions/canvases, and Cloud Host selection', async () => {
-		const kaliHost = createCloudHostFixture({
-			id: 'host_kali_99',
-			name: 'Kali Offensive Lab',
-			alias: 'kali-Linux1',
-			hostName: '192.168.88.10',
-			user: 'kali',
-			os: 'linux',
-			defaultDirectory: '/home/kali/ops',
-		});
-		const services = workbenchInstantiationService(undefined, store);
-		const localAlphaUri = URI.file('/projects/Alpha');
-		const localBetaUri = URI.file('/projects/Beta');
-		const cloudKaliRepoUri = URI.parse('aexus-ssh://kali-linux1/home/kali/cloud-repo');
-
-		const workspace = new Workspace('ade-routing', [
-			new WorkspaceFolder({ uri: localAlphaUri, name: 'Alpha', index: 0 }),
-			new WorkspaceFolder({ uri: localBetaUri, name: 'Beta', index: 1 }),
-		]);
-		services.stub(IWorkspaceContextService, { getWorkspace: () => workspace, onDidChangeWorkspaceFolders: Event.None });
-
-		const catalog: IAdeCatalogSnapshot = {
-			folders: [
-				{ folder_id: 'fld_alpha', folder_uri: localAlphaUri.toString(), display_name: 'Alpha', host: 'local', sort_order: 10, collapsed: false, created_at: 1, updated_at: 1 },
-				{ folder_id: 'fld_beta', folder_uri: localBetaUri.toString(), display_name: 'Beta', host: 'local', sort_order: 20, collapsed: false, created_at: 1, updated_at: 1 },
-				{ folder_id: 'fld_kali', folder_uri: cloudKaliRepoUri.toString(), display_name: 'cloud-repo', host: 'kali-linux1', sort_order: 30, collapsed: false, created_at: 1, updated_at: 1 },
-			],
-			projects: [
-				{ project_id: 'proj_alpha', folder_id: 'fld_alpha', folder_uri: localAlphaUri.toString(), name: 'Alpha Main', sort_order: 10, created_at: 1, updated_at: 1 },
-			],
-		};
-		const alphaSnapshot: IAdeProjectSnapshot = {
-			meta: {
-				project_id: 'proj_alpha',
-				folder_id: 'fld_alpha',
-				folder_uri: localAlphaUri.toString(),
-				name: 'Alpha Main',
-				cross_host_ticket_storage: 'local',
-				ticket_migration_epoch: 0,
-				ticket_migration_state: 'idle',
-				layout_direction: 'TD',
-				created_at: 1,
-				updated_at: 1,
-			},
-			hosts: [
-				{ host_id: 'h_kali', name: 'Kali Offensive Lab', ip: '192.168.88.10', ssh_alias: 'kali-Linux1', os_kind: 'linux', remote_home: '/home/kali/ops' },
-			],
-			agents: [
-				{
-					agent_id: 'ag_lead',
-					project_id: 'proj_alpha',
-					parent_id: null,
-					is_top_role: true,
-					level: 1,
-					name: 'Lead',
-					role_summary: 'Architect',
-					host: 'local',
-					engine: 'claude',
-					model: 'claude-sonnet-4-5',
-					effort: 'medium',
-					session_phase: 'started',
-					session_started: true,
-					session_resource: buildAdeEmployeeSessionUri('claude', 'proj_alpha', 'ag_lead').toString(),
-					excluded_dept_ids: [],
-					last_read_doc_rev: 1,
-					token_gen: 1,
-					canvas_x: 100,
-					canvas_y: 100,
-					created_at: 1,
-					updated_at: 1,
-				},
-				{
-					agent_id: 'ag_kali',
-					project_id: 'proj_alpha',
-					parent_id: 'ag_lead',
-					is_top_role: false,
-					level: 2,
-					name: 'Kali Pentester',
-					role_summary: 'Security Engineer',
-					host: '192.168.88.10',
-					engine: 'claude',
-					model: 'claude-sonnet-4-5',
-					effort: 'high',
-					session_phase: 'started',
-					session_started: true,
-					session_resource: buildAdeEmployeeSessionUri('claude', 'proj_alpha', 'ag_kali').toString(),
-					excluded_dept_ids: [],
-					last_read_doc_rev: 1,
-					token_gen: 1,
-					canvas_x: 260,
-					canvas_y: 260,
-					created_at: 1,
-					updated_at: 1,
-				},
-			],
-			deleted_agents: [],
-			departments: [],
-			whiteboards: [],
-			board_grants: [],
-			tickets: [],
-			edge_latest_transfer_at: {},
-		};
-
-		services.stub(IAdeControlCenterService, {
-			onDidChangeCatalog: Event.None,
-			onDidChangeProject: Event.None,
-			registerWorkspaceFolder: async () => catalog.folders[0],
-			getCatalogSnapshot: async () => catalog,
-			listAllBoundSessionResources: async () => [],
-			getProjectSnapshot: async (pid: string) => pid === 'proj_alpha' ? alphaSnapshot : undefined,
-			issueAgentLaunchBundle: async (_pid: string, aid: string) => aid === 'ag_kali' ? {
-				projectId: 'proj_alpha',
-				agentId: 'ag_kali',
-				name: 'Kali Pentester',
-				host: '192.168.88.10',
-				sshAlias: 'kali-Linux1',
-				workspaceCwd: '/home/kali/ops',
-				engine: 'claude',
-				model: 'claude-sonnet-4-5',
-				effort: 'high',
-				sessionResource: buildAdeEmployeeSessionUri('claude', 'proj_alpha', 'ag_kali').toString(),
-				systemPrompt: '',
-			} : undefined,
-		} as unknown as IAdeControlCenterService);
-
-		services.stub(IAdeCloudHostBackendService, {
-			onDidChangeHosts: Event.None,
-			listHosts: async () => [kaliHost],
-			getEffectiveSshConfigPath: async () => '/tmp/aexus-effective-ssh.conf',
-		} as Partial<IAdeCloudHostBackendService> as IAdeCloudHostBackendService);
-
-		let mockActiveEditor: EditorInput | undefined;
-		const activeEditorChanged = store.add(new Emitter<void>());
-		const mockGroup = {
-			id: 1,
-			get activeEditor() { return mockActiveEditor; },
-			editors: [] as EditorInput[],
-		};
-		services.stub(IEditorGroupsService, {
-			mainPart: {
-				activeGroup: mockGroup,
-				groups: [mockGroup],
-			},
-		} as unknown as IEditorGroupsService);
-		services.stub(IEditorService, {
-			onDidActiveEditorChange: activeEditorChanged.event,
-			get activeEditor() { return mockActiveEditor; },
-			activeEditorPane: undefined,
-			closeEditors: async () => true,
-		} as unknown as IEditorService);
-
-		const ide = store.add(services.createInstance(ProjectNavigationService));
-		services.stub(IProjectNavigationService, ide);
-		const ade = store.add(services.createInstance(AdeProjectsService));
-		services.stub(IAdeProjectsService, ade);
-		await ade.whenReady();
-
-		const modes = services.get(IWorkbenchModeService);
+	test('opens terminals in the active Engineering folder and preserves the configured SSH alias', async () => {
+		const host = createCloudHostFixture({ id: 'host-build', name: 'Build host', alias: 'Build-Linux', hostName: '192.0.2.10', user: 'build', os: 'linux' });
+		const { services, ade, modes } = setup([host]);
 		modes.setMode('ade');
-
-		const adeEditors = store.add(services.createInstance(AdeEditorService));
-		services.stub(IAdeEditorService, adeEditors);
+		let activeFolder: URI | undefined;
+		services.stub(IAdeEditorService, { getActiveFolderUri: () => activeFolder });
 		const terminals = store.add(services.createInstance(ProjectTerminalService));
 		await terminals.listCloudHostTargets();
-		const routing = asAdeProjectsSelectionRouting(ade)!;
 
-		// 1. Canvas active with remote employee selected -> routes to remote employee's SSH workspace
-		const canvasInput = store.add(new class extends EditorInput {
-			override readonly resource = buildAdeProjectEditorUri('proj_alpha');
-			override get typeId() { return 'workbench.input.adeEngineering'; }
-		}());
-		mockActiveEditor = canvasInput;
-		activeEditorChanged.fire();
-		ade.selectAgent('ag_kali', 'proj_alpha');
-		assert.strictEqual(terminals.currentProject?.uri.toString(), 'aexus-ssh://kali-linux1/home/kali/ops');
-		assert.strictEqual(terminals.currentProject?.host, 'kali-Linux1');
+		ade.selectProject(URI.file('/projects/Beta'));
+		assert.strictEqual(terminals.currentProject?.uri.path, '/projects/Beta');
 
-		// 2. Selecting local folder Beta or SSH folder in sidebar overrides background canvas!
-		ade.selectProject(localBetaUri);
-		routing.setSelectionSource('sidebar');
-		assert.strictEqual(ade.selectedProjectPageId, undefined, 'Cross-folder selectProject must clear stale selectedProjectPageId');
-		assert.strictEqual(ade.selectedAgentId, undefined, 'Cross-folder selectProject must clear stale selectedAgentId');
-		assert.strictEqual(terminals.currentProject?.uri.toString(), localBetaUri.toString());
+		activeFolder = URI.parse('aexus-ssh://build-linux/home/build/cloud-repo');
+		assert.strictEqual(terminals.currentProject?.uri.toString(), activeFolder.toString());
+		assert.strictEqual(terminals.currentProject?.host, 'Build-Linux');
+		const launch = terminals.getLaunchConfig(terminals.currentProject!);
+		assert.strictEqual(launch.executable, 'ssh');
+		assert.strictEqual(launch.hostLabel, 'Build-Linux');
 
-		ade.selectProject(cloudKaliRepoUri);
-		routing.setSelectionSource('sidebar');
-		assert.strictEqual(ade.selectedProject?.uri.toString(), cloudKaliRepoUri.toString(), 'aexus-ssh:// folder selection updates ADE selectedProject');
-		assert.strictEqual(terminals.currentProject?.uri.toString(), cloudKaliRepoUri.toString());
-
-		// 3. Focusing remote employee ChatEditorInput -> routes to `aexus-ssh://kali-linux1/home/kali/ops` with case-preserved OpenSSH alias `kali-Linux1`
-		const remoteChatInput = store.add(services.createInstance(ChatEditorInput, buildAdeEmployeeSessionUri('claude', 'proj_alpha', 'ag_kali'), {}));
-		mockActiveEditor = remoteChatInput;
-		activeEditorChanged.fire();
-		assert.strictEqual(routing.lastSelectionSource, 'editor');
-		assert.strictEqual(terminals.currentProject?.uri.toString(), 'aexus-ssh://kali-linux1/home/kali/ops');
-		assert.strictEqual(terminals.currentProject?.host, 'kali-Linux1');
-
-		// 4. Focusing Cloud Hosts Studio with selected host -> routes to `aexus-ssh://kali-linux1/home/kali/ops`
-		const cloudHostsInput = store.add(new AdeCloudHostsEditorInput('kali-Linux1'));
-		mockActiveEditor = cloudHostsInput;
-		routing.setSelectionSource('cloudHost', URI.parse('aexus-ssh://kali-Linux1/home/kali/ops'));
-		activeEditorChanged.fire();
-		assert.strictEqual(terminals.currentProject?.uri.toString(), 'aexus-ssh://kali-linux1/home/kali/ops');
-		assert.strictEqual(terminals.currentProject?.host, 'kali-Linux1');
+		activeFolder = undefined;
+		assert.strictEqual(terminals.currentProject?.uri.path, '/projects/Beta');
 	});
 });

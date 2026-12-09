@@ -210,14 +210,14 @@ describe('discoverEngineModels & buildOptionGroupsForSession (8 real engines, ze
 	}
 });
 
-describe('discoverSlashCommands & discoverCustomizationFiles (zero /goal or legacy orchestration macros)', () => {
-	test('discovers native engine commands and local skills/workflows without legacy /goal or /mission', async () => {
+describe('discoverSlashCommands & discoverCustomizationFiles (engine-native commands and workspace skills)', () => {
+	test('discovers native engine commands and local skills/workflows including Antigravity’s native /goal', async () => {
 		for (const engineId of ENGINE_IDS) {
 			const commands = await discoverSlashCommands(engineId, workspace);
 			const names = commands.map(c => c.name);
-			assert.equal(names.includes('goal'), false, `${engineId} must not expose legacy /goal`);
+			assert.equal(names.includes('goal'), engineId === 'aexus-antigravity', `${engineId} native goal availability`);
 			assert.equal(names.includes('mission'), false, `${engineId} must not expose legacy /mission`);
-			assert.equal(names.includes('teamwork'), false, `${engineId} must not expose legacy /teamwork`);
+			assert.equal(names.includes('teamwork'), engineId === 'aexus-antigravity', `${engineId} native teamwork availability`);
 			for (const localName of ['my-skill', 'shared-skill', 'deploy', 'audit']) {
 				assert.ok(names.includes(localName), `${engineId} must discover ${localName}`);
 			}
@@ -245,10 +245,10 @@ describe('discoverSlashCommands & discoverCustomizationFiles (zero /goal or lega
 	});
 });
 
-describe('package.json contributions (exact 8 engines, zero secretary/goal)', () => {
+describe('package.json contributions (exact 8 engines, no legacy orchestration participants)', () => {
 	const pkg = JSON.parse(fs.readFileSync(PACKAGE_JSON_PATH, 'utf8'));
 
-	test('contributes exactly the 8 Coding Agent sessions & participants with zero secretary or /goal', () => {
+	test('contributes exactly the 8 Coding Agent sessions & participants with Antigravity’s native goal action', () => {
 		const sessions = pkg.contributes.chatSessions;
 		assert.equal(sessions.length, 8);
 		assert.deepEqual(sessions.map((s: { type: string }) => s.type).sort(), [...ENGINE_IDS].sort());
@@ -258,7 +258,7 @@ describe('package.json contributions (exact 8 engines, zero secretary/goal)', ()
 		assert.deepEqual(participants.map((p: { id: string }) => p.id).sort(), [...ENGINE_IDS].sort());
 		for (const p of participants) {
 			for (const cmd of p.commands) {
-				assert.notEqual(cmd.name, 'goal', `${p.id} must not declare /goal`);
+				if (p.id !== 'aexus-antigravity') { assert.notEqual(cmd.name, 'goal', `${p.id} must not declare /goal`); }
 				assert.notEqual(cmd.name, 'mission', `${p.id} must not declare /mission`);
 			}
 		}

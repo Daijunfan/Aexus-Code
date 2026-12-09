@@ -5,39 +5,25 @@
 
 import { Event } from '../../../../base/common/event.js';
 import { URI } from '../../../../base/common/uri.js';
-import {
-	AdeLayoutDirection,
-	AdeSessionPhase,
-	canonicalEdgePairKey,
-	formatLevelLabel,
-	IAdeAgentNode,
-	IAdeCatalogSnapshot,
-	IAdeDepartment,
-	IAdeProjectSnapshot,
-	IAdeProjectSummaryItem,
-	IAdeTicketSummaryCard,
-	IAdeWhiteboard,
-	IAdeWorkspaceFolder,
-} from '../../../../platform/ade/common/adeModels.js';
+import { ADE_REGISTERED_ENGINES } from '../../../../platform/ade/common/adeModels.js';
 import { IEditorOptions } from '../../../../platform/editor/common/editor.js';
 import { createDecorator } from '../../../../platform/instantiation/common/instantiation.js';
 import { EditorInput } from '../../../common/editor/editorInput.js';
 import { WorkbenchModeViewContainers } from '../../../services/workbenchMode/common/workbenchMode.js';
 
-export {
-	canonicalEdgePairKey,
-	formatLevelLabel,
-	type AdeLayoutDirection,
-	type AdeSessionPhase,
-	type IAdeAgentNode,
-	type IAdeCatalogSnapshot,
-	type IAdeDepartment,
-	type IAdeProjectSnapshot,
-	type IAdeProjectSummaryItem,
-	type IAdeTicketSummaryCard,
-	type IAdeWhiteboard,
-	type IAdeWorkspaceFolder,
-};
+export type AdeSessionPhase = 'unstarted' | 'starting' | 'started';
+export function formatLevelLabel(level: number): string { return `L${Math.max(1, Math.floor(level))}`; }
+export interface IAdeWorkspaceFolder {
+	readonly folder_id: string;
+	readonly folder_uri: string;
+	readonly display_name: string;
+	readonly host: string;
+	readonly sort_order: number;
+	readonly collapsed: boolean;
+	readonly created_at: number;
+	readonly updated_at: number;
+}
+export interface IAdeProjectSnapshot { readonly meta: {readonly project_id: string}; }
 
 export type AdeAgentStatus = 'idle' | 'working' | 'pending';
 
@@ -56,12 +42,14 @@ export const ADE_CREATE_PROJECT_PAGE_COMMAND_ID = 'workbench.action.ade.createPr
 export const ADE_OPEN_PROJECT_PAGE_COMMAND_ID = 'workbench.action.ade.openProjectPage';
 export const ADE_RENAME_PROJECT_PAGE_COMMAND_ID = 'workbench.action.ade.renameProjectPage';
 export const ADE_DELETE_PROJECT_PAGE_COMMAND_ID = 'workbench.action.ade.deleteProjectPage';
-export const ADE_CONFIGURE_PROJECT_STORAGE_COMMAND_ID = 'workbench.action.ade.configureProjectStorage';
 export const ADE_CLOUD_HOSTS_MANAGE_COMMAND_ID = 'workbench.action.aexusCloudHosts.manage';
 export const ADE_ADD_CLOUD_PROJECT_COMMAND_ID = 'workbench.action.aexusCloudHosts.addProject';
 export const ADE_IMPORT_VSCODE_CLOUD_HOSTS_COMMAND_ID = 'workbench.action.aexusCloudHosts.importFromVSCode';
-export const ADE_TRY_SEND_OPEN_CHAT_REQUEST_COMMAND_ID = 'aexus.ade.trySendOpenChatRequest';
-export const ADE_TRY_NATIVE_IN_STREAM_STEER_COMMAND_ID = 'aexus.ade.tryNativeInStreamSteer';
+
+export function isStandaloneAgentSessionResource(resource: URI): boolean {
+	return resource.scheme.startsWith('aexus-')
+		&& (ADE_REGISTERED_ENGINES as readonly string[]).includes(resource.scheme.slice('aexus-'.length));
+}
 
 export function normalizeAdeShortEngineId(raw: string): string {
 	const low = raw.trim().toLowerCase();
@@ -258,7 +246,6 @@ export interface IAdeProjectsService {
 	reorderProjectPage(projectId: string, targetProjectId: string | undefined, after: boolean): Promise<void>;
 	deleteProjectPage(projectId: string): Promise<void>;
 	refreshCatalog(): Promise<void>;
-	notifyProjectSnapshotLoaded(snapshot: IAdeProjectSnapshot): void;
 
 	selectProject(resource: URI): void;
 	selectProjectPage(projectId: string | undefined): void;
@@ -271,11 +258,7 @@ export interface IAdeProjectsService {
 
 export interface IAdeProjectOpenOptions {
 	readonly side?: boolean;
-	readonly focusNodeId?: string;
-	readonly highlightNodeIds?: readonly string[];
 	readonly preferExistingGroup?: boolean;
-	readonly openPopover?: 'whiteboard' | 'agent';
-	readonly openAgentBeside?: boolean;
 }
 
 export const IAdeEditorService = createDecorator<IAdeEditorService>('adeEditorService');
@@ -291,10 +274,7 @@ export interface IAdeEditorService {
 	openProjectPage(projectId: string, options?: IAdeProjectOpenOptions): Promise<void>;
 	closeProjectPageEditors(projectId: string): Promise<void>;
 	openAgent(id: string, options?: { readonly projectId?: string; readonly side?: boolean }): Promise<void>;
-	sendAgentInlinePrompt?(projectId: string, agentId: string, text: string): Promise<{ readonly ok: boolean; readonly error?: string; readonly sessionResource?: URI }>;
-	cancelAgentInlineRequest?(projectId: string, agentId: string): Promise<boolean>;
 	openCloudHosts?(hostIdOrAlias?: string, options?: { readonly side?: boolean }): Promise<void>;
-	rebindUnstartedAgentEditors?(projectId?: string, snapshot?: IAdeProjectSnapshot): Promise<number>;
 	closeAgents(agents: readonly IAdeAgent[]): Promise<void>;
 	openFile(resource: URI, projectUriOrAgentId?: URI | string, options?: IEditorOptions): Promise<void>;
 	openDiff(original: URI, modified: URI, label?: string, projectUri?: URI, options?: IEditorOptions): Promise<void>;

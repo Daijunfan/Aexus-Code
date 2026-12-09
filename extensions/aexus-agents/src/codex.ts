@@ -25,9 +25,9 @@ import {
 	terminateRemotePersistentSessionsByPrefix,
 } from './cloudTransport';
 import { readCodexModelsCache, sortThinkingLevels } from './capabilities';
-import { hasAdeEmployeeIdentity, isSafeCodexAdeApprovalRequest, mapCodexReasoningEffort, planCodexTurnFallbacks } from './engineAdapterHelpers';
+import { mapCodexReasoningEffort, planCodexTurnFallbacks } from './engineAdapterHelpers';
 import { AgentChildIdentity, CodexSandboxMode, resolveCodexSandboxMode, SHARED_PURE_SCOPE_KEY } from './agentEnvIsolation';
-import { agentIdentityScopeKey, createTurnInterimUsageTracker, emitThinkingProgress, EngineRuntime, EngineRuntimeCapabilities, EngineSendOptions, EngineThinkingLevel, EngineTurnTokenUsage, HistoryEntry, identityFromSendOptions, isAutonomousModeEnabled, JsonLineClient, NativeSession, normalizeProviderTokenUsage, prepareAgentChildEnv, prepareRemoteAgentChildEnv, raceWithCancellation, RpcPacket, withTimeout } from './runtime';
+import { createTurnInterimUsageTracker, emitThinkingProgress, EngineRuntime, EngineRuntimeCapabilities, EngineSendOptions, EngineThinkingLevel, EngineTurnTokenUsage, HistoryEntry, isAutonomousModeEnabled, JsonLineClient, NativeSession, normalizeProviderTokenUsage, prepareAgentChildEnv, prepareRemoteAgentChildEnv, raceWithCancellation, RpcPacket, withTimeout } from './runtime';
 
 interface ThreadItem {
 	id?: string;
@@ -135,7 +135,6 @@ interface CodexClientSlot {
 	ready: Promise<JsonLineClient>;
 	readonly loaded: Set<string>;
 	readonly handledRequestIds: Set<string | number>;
-	spawnedAgentToken?: string;
 	sessionListener?: vscode.Disposable;
 }
 
@@ -310,10 +309,9 @@ export class CodexRuntime implements EngineRuntime {
 		const effectiveIdentity = identity ?? storedMeta?.identity;
 		const effectiveCwd = cwd ?? storedMeta?.cwd;
 		const effectiveOwnerId = persistentOwnerId ?? storedMeta?.persistentOwnerId;
-		const desiredToken = effectiveIdentity?.agentToken || undefined;
 
 		const existing = this.clientSlots.get(scopeKey);
-		if (existing && (!desiredToken || existing.spawnedAgentToken === desiredToken) && (!existing.client || !existing.client.isClosed)) {
+		if (existing && (!existing.client || !existing.client.isClosed)) {
 			const client = await existing.ready;
 			if (!client.isClosed) {
 				return { client, loaded: existing.loaded, handledRequestIds: existing.handledRequestIds };
@@ -326,17 +324,15 @@ export class CodexRuntime implements EngineRuntime {
 		const slot: CodexClientSlot = {
 			loaded,
 			handledRequestIds,
-			spawnedAgentToken: desiredToken,
 			ready: Promise.resolve(undefined as unknown as JsonLineClient),
 		};
 		slot.ready = (async () => {
 			const childEnv = this.remoteTarget
-				? await prepareRemoteAgentChildEnv(this.remoteTarget, effectiveIdentity ?? { sessionId: 'codex-pure', pureWorker: true })
-				: await prepareAgentChildEnv(effectiveIdentity ?? { sessionId: 'codex-pure', pureWorker: true });
+				? await prepareRemoteAgentChildEnv(this.remoteTarget, effectiveIdentity ?? { sessionId: 'codex-pure' })
+				: await prepareAgentChildEnv(effectiveIdentity ?? { sessionId: 'codex-pure' });
 			if (this.clientSlots.get(scopeKey) !== slot) {
 				throw new Error('Codex client slot was evicted before spawn.');
 			}
-			slot.spawnedAgentToken = childEnv.ADE_AGENT_TOKEN || childEnv.AEXUS_RESOLVED_AGENT_TOKEN || desiredToken;
 			const persistentKey = scopeKey !== SHARED_PURE_SCOPE_KEY
 				? `${buildRemotePersistentPrefix('codex', effectiveOwnerId || scopeKey)}-${randomUUID().slice(0, 8)}`
 				: undefined;
@@ -410,9 +406,6 @@ export class CodexRuntime implements EngineRuntime {
 	}
 
 	private approvalPolicy(options?: EngineSendOptions, explicitPermissionMode?: string): ApprovalPolicy {
-		if (options?.automatedEngineering) {
-			return 'never';
-		}
 		switch ((explicitPermissionMode ?? options?.permissionMode)?.trim()) {
 			case 'untrusted':
 				return 'untrusted';
@@ -922,7 +915,7 @@ export class CodexRuntime implements EngineRuntime {
 		const now = Date.now();
 		try {
 			return await withTimeout((async () => {
-				const { client, loaded } = await this.ensureSlot(SHARED_PURE_SCOPE_KEY, { sessionId: 'codex-pure', pureWorker: true });
+				const { client, loaded } = await this.ensureSlot(SHARED_PURE_SCOPE_KEY, { sessionId: 'codex-pure' });
 				const result = await client.request<{ thread: Thread; model?: string }>('thread/start', this.threadStartParams(cwd, options));
 				loaded.add(result.thread.id);
 				this.sessionScopeKeys.set(result.thread.id, SHARED_PURE_SCOPE_KEY);
@@ -947,16 +940,14 @@ export class CodexRuntime implements EngineRuntime {
 			return;
 		}
 		const scopeKey = options
-			? agentIdentityScopeKey(session.id, options, session.cwd)
+			? SHARED_PURE_SCOPE_KEY
 			: this.resolveLiveScopeKey(session.id);
-		const identity: AgentChildIdentity = identityFromSendOptions(session.id, options);
+		const identity: AgentChildIdentity = { sessionId: session.id };
 		await this.retireStaleSessionSlot(session.id, scopeKey);
 		if (token?.isCancellationRequested) {
 			return;
 		}
-		const persistentOwnerId = options?.adeProjectId && options?.adeAgentId
-			? `ade-${options.adeProjectId}-${options.adeAgentId}`
-			: session.id;
+		const persistentOwnerId = session.id;
 		const { client, loaded } = await raceWithCancellation(
 			this.ensureSlot(scopeKey, identity, scopeKey === SHARED_PURE_SCOPE_KEY ? undefined : session.cwd, persistentOwnerId),
 			token,
@@ -1015,16 +1006,6 @@ export class CodexRuntime implements EngineRuntime {
 				provisional: true,
 				unmaterialized: false,
 			});
-			if (options?.adeProjectId && options?.adeAgentId && started.thread.id !== prevId) {
-				void Promise.resolve(
-					vscode.commands.executeCommand(
-						'aexus.ade.markAgentSessionStarted',
-						options.adeProjectId,
-						options.adeAgentId,
-						started.thread.id,
-					),
-				).catch(() => undefined);
-			}
 		}
 	}
 
@@ -1090,10 +1071,10 @@ export class CodexRuntime implements EngineRuntime {
 		return [...entries.values()];
 	}
 
-	private async handleRequest(client: JsonLineClient, packet: RpcPacket, session: NativeSession, token: vscode.CancellationToken, approvalPolicy: ApprovalPolicy, hasAdeIdentity = false): Promise<void> {
+	private async handleRequest(client: JsonLineClient, packet: RpcPacket, session: NativeSession, token: vscode.CancellationToken, approvalPolicy: ApprovalPolicy): Promise<void> {
 		const params = packet.params ?? {};
 		if (packet.method?.endsWith('/requestApproval')) {
-			if (approvalPolicy === 'never' || isSafeCodexAdeApprovalRequest(hasAdeIdentity, packet.method, params, this.remoteTarget?.os)) {
+			if (approvalPolicy === 'never') {
 				client.write({ jsonrpc: '2.0', id: packet.id, result: packet.method === 'item/permissions/requestApproval' ? { permissions: params.permissions ?? {}, scope: 'turn' } : { decision: 'accept' } });
 				return;
 			}
@@ -1159,10 +1140,9 @@ export class CodexRuntime implements EngineRuntime {
 		// Guarantee full remote process-group + descendant kill even after an Electron window reload
 		// when `this.clientSlots` is empty.
 		if (this.remoteTarget && this.remoteTarget.os !== 'windows') {
-			const extra = session as NativeSession & { readonly resourceId?: string; readonly adeProjectId?: string; readonly adeAgentId?: string };
+			const extra = session as NativeSession & { readonly resourceId?: string };
 			const ownerIds = new Set<string>([session.id]);
 			if (extra.resourceId) { ownerIds.add(extra.resourceId); }
-			if (extra.adeProjectId && extra.adeAgentId) { ownerIds.add(`ade-${extra.adeProjectId}-${extra.adeAgentId}`); }
 			await Promise.all([...ownerIds].map(oid => terminateRemotePersistentSessionsByPrefix(
 				this.remoteTarget!,
 				buildRemotePersistentPrefix('codex', oid),
@@ -1180,16 +1160,14 @@ export class CodexRuntime implements EngineRuntime {
 			return;
 		}
 		this.knownSessions.set(session.id, session);
-		const scopeKey = agentIdentityScopeKey(session.id, options, session.cwd);
+		const scopeKey = SHARED_PURE_SCOPE_KEY;
 		await this.retireStaleSessionSlot(session.id, scopeKey);
 		if (token.isCancellationRequested) {
 			return;
 		}
-		const persistentOwnerId = options?.adeProjectId && options?.adeAgentId
-			? `ade-${options.adeProjectId}-${options.adeAgentId}`
-			: session.id;
+		const persistentOwnerId = session.id;
 		const { client, loaded, handledRequestIds } = await raceWithCancellation(
-			this.ensureSlot(scopeKey, identityFromSendOptions(session.id, options), session.cwd, persistentOwnerId),
+			this.ensureSlot(scopeKey, { sessionId: session.id }, session.cwd, persistentOwnerId),
 			token,
 		);
 		if (token.isCancellationRequested) {
@@ -1251,17 +1229,15 @@ export class CodexRuntime implements EngineRuntime {
 						handledRequestIds.add(packet.id);
 						try { options?.onStreamActivity?.(); } catch { /* ignore */ }
 						const targetSession = (params?.threadId ? this.knownSessions.get(params.threadId) : undefined) ?? session;
-						const hasAdeIdentity = hasAdeEmployeeIdentity(options);
-						const isAutoAdeCmd = isSafeCodexAdeApprovalRequest(hasAdeIdentity, packet.method, packet.params, this.remoteTarget?.os);
 						// On a shared pure-worker slot with multiple concurrent threads, never silently auto-approve an untagged request lacking threadId
 						const effectivePolicy = (!params?.threadId && scopeKey === SHARED_PURE_SCOPE_KEY && loaded.size > 1 && approvalPolicy === 'never')
 							? 'on-request'
 							: approvalPolicy;
-						const needsInteractiveWait = effectivePolicy !== 'never' && !isAutoAdeCmd;
+						const needsInteractiveWait = effectivePolicy !== 'never';
 						if (needsInteractiveWait) {
 							try { options?.onExternalWaitStart?.(); } catch { /* ignore */ }
 						}
-						void this.handleRequest(client, packet, targetSession, token, effectivePolicy, hasAdeIdentity)
+						void this.handleRequest(client, packet, targetSession, token, effectivePolicy)
 							.catch(fail)
 							.finally(() => {
 								if (needsInteractiveWait) {
@@ -1426,16 +1402,6 @@ export class CodexRuntime implements EngineRuntime {
 					return;
 				}
 				this.knownSessions.set(session.id, session);
-				if (options?.adeProjectId && options?.adeAgentId) {
-					void Promise.resolve(
-						vscode.commands.executeCommand(
-							'aexus.ade.markAgentSessionStarted',
-							options.adeProjectId,
-							options.adeAgentId,
-							session.id,
-						),
-					).catch(() => undefined);
-				}
 				await runSingleTurn(requestedModel, mappedEffort);
 				return;
 			}

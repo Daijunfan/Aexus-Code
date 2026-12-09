@@ -25,8 +25,8 @@ import {
 } from './cloudTransport';
 import { AgentChildIdentity, SHARED_PURE_SCOPE_KEY } from './agentEnvIsolation';
 import { clampThinkingLevelForModel, resolveSupportedThinkingLevelsForModel, sortThinkingLevels } from './capabilities';
-import { hasAdeEmployeeIdentity, isSafeKiloAdePermissionRequest, sanitizeSensitiveErrorText } from './engineAdapterHelpers';
-import { agentIdentityScopeKey, capture, createTurnInterimUsageTracker, EngineAttachment, EngineRuntime, EngineRuntimeCapabilities, EngineSendOptions, EngineTurnTokenUsage, emitThinkingProgress, getConfiguredEngineTurnTimeoutMs, HistoryEntry, identityFromSendOptions, isAutonomousModeEnabled, NativeSession, prepareAgentChildEnv, prepareRemoteAgentChildEnv, raceWithCancellation, readJsonOutput, spawnEngine, stopEngine, stopEngineWithFallback, withTimeout } from './runtime';
+import { sanitizeSensitiveErrorText } from './engineAdapterHelpers';
+import { capture, createTurnInterimUsageTracker, EngineAttachment, EngineRuntime, EngineRuntimeCapabilities, EngineSendOptions, EngineTurnTokenUsage, emitThinkingProgress, getConfiguredEngineTurnTimeoutMs, HistoryEntry, isAutonomousModeEnabled, NativeSession, prepareAgentChildEnv, prepareRemoteAgentChildEnv, raceWithCancellation, readJsonOutput, spawnEngine, stopEngine, stopEngineWithFallback, withTimeout } from './runtime';
 import { createMultiStepTurnUsageAccumulator, normalizeProviderTokenUsage } from './usageTracker';
 
 interface KiloSession { id: string; parentID?: string; directory: string; title: string; time?: { created: number; updated: number }; created?: number; updated?: number; share?: { url?: string } }
@@ -436,7 +436,6 @@ interface SharedServerSlot {
 	tunnel?: RemotePortForwardHandle;
 	endpoint?: Promise<string>;
 	remotePersistentId?: string;
-	spawnedAgentToken?: string;
 	readonly password: string;
 	readonly identity: AgentChildIdentity;
 	readonly autoApprove: boolean;
@@ -467,9 +466,6 @@ abstract class SharedServerRuntime implements EngineRuntime {
 	constructor(protected readonly executable: string, readonly remoteTarget?: CloudHostTarget) { }
 
 	private shouldAutoApprove(options?: EngineSendOptions): boolean {
-		if (options?.automatedEngineering) {
-			return true;
-		}
 		const perm = options?.permissionMode?.trim();
 		if (perm === 'ask' || perm === 'manual') {
 			return false;
@@ -485,12 +481,12 @@ abstract class SharedServerRuntime implements EngineRuntime {
 		if (!sessionId || !options) {
 			return {
 				key: `${SHARED_PURE_SCOPE_KEY}:${autoApprove ? 'auto' : 'ask'}`,
-				identity: { sessionId: `${this.id}-pure`, pureWorker: true },
+				identity: { sessionId: `${this.id}-pure` },
 				autoApprove,
 			};
 		}
-		const identity: AgentChildIdentity = identityFromSendOptions(sessionId, options);
-		const identityScope = agentIdentityScopeKey(sessionId, identity, cwd);
+		const identity: AgentChildIdentity = { sessionId };
+		const identityScope = SHARED_PURE_SCOPE_KEY;
 		return {
 			key: `${identityScope}:${autoApprove ? 'auto' : 'ask'}`,
 			identity,
@@ -527,21 +523,8 @@ abstract class SharedServerRuntime implements EngineRuntime {
 
 	private ensureServerSlot(key: string, identity: AgentChildIdentity, autoApprove: boolean, cwd?: string): SharedServerSlot {
 		let slot = this.servers.get(key);
-		if (slot && (
-			(identity.agentToken && (slot.spawnedAgentToken ?? slot.identity.agentToken) !== identity.agentToken)
-			|| Boolean(slot.identity.pureWorker) !== Boolean(identity.pureWorker)
-		)) {
-			slot.tunnel?.dispose();
-			slot.tunnel = undefined;
-			if (slot.child) {
-				stopEngine(slot.child);
-			}
-			this.disposeSlotRemote(slot);
-			this.servers.delete(key);
-			slot = undefined;
-		}
 		if (!slot) {
-			slot = { password: randomBytes(24).toString('hex'), identity, autoApprove, cwd, spawnedAgentToken: identity.agentToken };
+			slot = { password: randomBytes(24).toString('hex'), identity, autoApprove, cwd };
 			this.servers.set(key, slot);
 		}
 		return slot;
@@ -933,7 +916,7 @@ abstract class SharedServerRuntime implements EngineRuntime {
 
 	private getEndpoint(serverKey = SHARED_PURE_SERVER_KEY, identity?: AgentChildIdentity, autoApprove = isAutonomousModeEnabled(), cwd?: string): Promise<{ readonly url: string; readonly password: string }> {
 		const existingSlot = identity === undefined ? this.servers.get(serverKey) : undefined;
-		const effectiveIdentity = identity ?? existingSlot?.identity ?? { sessionId: `${this.id}-pure`, pureWorker: true };
+		const effectiveIdentity = identity ?? existingSlot?.identity ?? { sessionId: `${this.id}-pure` };
 		const slot = this.ensureServerSlot(
 			serverKey,
 			effectiveIdentity,
@@ -949,7 +932,6 @@ abstract class SharedServerRuntime implements EngineRuntime {
 				if (this.servers.get(serverKey) !== slot) {
 					throw new Error(`${this.name} server slot was evicted before startup.`);
 				}
-				slot.spawnedAgentToken = childEnv.ADE_AGENT_TOKEN || childEnv.AEXUS_RESOLVED_AGENT_TOKEN || slot.identity.agentToken;
 				const serverEnv: NodeJS.ProcessEnv = {
 					...childEnv,
 					[`${this.envPrefix}_SERVER_USERNAME`]: 'aexus',
@@ -957,9 +939,7 @@ abstract class SharedServerRuntime implements EngineRuntime {
 					[`${this.envPrefix}_PERMISSION`]: slot.autoApprove ? '{"*":"allow"}' : '{"*":"ask"}',
 				};
 				const remoteTarget = this.remoteTarget;
-				const persistentOwnerId = slot.identity.projectId && slot.identity.agentId
-					? `ade-${slot.identity.projectId}-${slot.identity.agentId}`
-					: (slot.identity.sessionId || serverKey);
+				const persistentOwnerId = slot.identity.sessionId || serverKey;
 				const remotePersistentId = slot.remotePersistentId ?? (remoteTarget && remoteTarget.os !== 'windows' && !isSharedPureServerKey(serverKey)
 					? `${buildRemotePersistentPrefix(this.id, persistentOwnerId)}-${randomUUID().slice(0, 8)}`
 					: undefined);
@@ -1224,10 +1204,6 @@ abstract class SharedServerRuntime implements EngineRuntime {
 				}
 				return;
 			}
-			if (isSafeKiloAdePermissionRequest(hasAdeEmployeeIdentity(identity), data as unknown as Record<string, unknown>, this.remoteTarget?.os)) {
-				await this.request(`/permission/${encodeURIComponent(data.id!)}/reply`, session.cwd, 'POST', { reply: 'once' }, undefined, serverKey, identity, autoApprove);
-				return;
-			}
 			const allow = vscode.l10n.t('Allow Once');
 			const picked = await vscode.window.showQuickPick([allow, vscode.l10n.t('Deny')], {
 				title: vscode.l10n.t('{0} requests permission', this.name),
@@ -1287,10 +1263,9 @@ abstract class SharedServerRuntime implements EngineRuntime {
 			this.servers.delete(serverKey);
 		}
 		if (this.remoteTarget && this.remoteTarget.os !== 'windows') {
-			const extra = session as NativeSession & { readonly resourceId?: string; readonly adeProjectId?: string; readonly adeAgentId?: string };
+			const extra = session as NativeSession & { readonly resourceId?: string };
 			const ownerIds = new Set<string>([session.id]);
 			if (extra.resourceId) { ownerIds.add(extra.resourceId); }
-			if (extra.adeProjectId && extra.adeAgentId) { ownerIds.add(`ade-${extra.adeProjectId}-${extra.adeAgentId}`); }
 			const kills: Promise<void>[] = [...ownerIds].map(oid =>
 				terminateRemotePersistentSessionsByPrefix(this.remoteTarget!, buildRemotePersistentPrefix(this.id, oid), { killTree: true }),
 			);
@@ -1464,9 +1439,7 @@ abstract class SharedServerRuntime implements EngineRuntime {
 					}
 					if (data && sessionId && (event.type === 'permission.asked' || event.type === 'question.asked') && this.belongsTo(sessionId, session.id)) {
 						const targetSession = this.knownSessions.get(sessionId) ?? session;
-						const isAutoAdePerm = event.type === 'permission.asked'
-							&& isSafeKiloAdePermissionRequest(hasAdeEmployeeIdentity(desc.identity), data as unknown as Record<string, unknown>, this.remoteTarget?.os);
-						const skipExternalWait = desc.autoApprove || isAutoAdePerm;
+						const skipExternalWait = desc.autoApprove;
 						if (!skipExternalWait) {
 							try { options?.onExternalWaitStart?.(); } catch { /* ignore */ }
 						}
@@ -1555,16 +1528,6 @@ abstract class SharedServerRuntime implements EngineRuntime {
 				this.knownSessions.set(session.id, session);
 				this.sessionServerKeys.delete(prevId);
 				this.sessionServerKeys.set(session.id, desc.key);
-				if (options?.adeProjectId && options?.adeAgentId && session.id !== prevId) {
-					void Promise.resolve(
-						vscode.commands.executeCommand(
-							'aexus.ade.markAgentSessionStarted',
-							options.adeProjectId,
-							options.adeAgentId,
-							session.id,
-						),
-					).catch(() => undefined);
-				}
 			};
 			const isMissingSessionFailure = (status: number | undefined, message: string): boolean =>
 				status === 404 || /404|session[^\n]*not[ _-]?found|\bnot[ _-]?found\b|does not exist/i.test(message);

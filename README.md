@@ -6,7 +6,6 @@
 
 <p align="center">
   <strong>Open-Source Cross-Host Multi-Agent Workbench &amp; Mirror-Symmetric IDE</strong><br/>
-  1..N ADE Project Pages per Folder · Single-Parent Reporting Tree &amp; Connected Department Subtrees · 45 Mutual-HMAC <code>ade_*</code> CLIs · 4-Quadrant Cross-Host Storage · 8 Native BYO-CLI Engines
 </p>
 
 <p align="center">
@@ -26,40 +25,11 @@
   <img src="docs/promo/aexus-01-flagship-command-center-dark.png" width="100%" alt="Aexus Code ADE Command Center" />
 </p>
 
-## Overview
+## Engineering on main
 
-**Aexus Code** (`v1.1.0`) is an MIT-licensed, local-first desktop workbench built on `Code - OSS` (`1.146.0`) with [Open VSX](https://open-vsx.org/) compatibility and zero bundled Copilot telemetry. It pairs a full-parity VS Code **IDE (`IDE`)** with a lightweight cross-host **Agent Development Environment (`ADE`)**:
+Open a project’s Engineering page in the desktop sidebar. Aexus Code connects to an independent Aether process. Desktop and browser share the same worktrees, topology, fact DAG and boards. Selecting an employee opens the native Chat sidebar with streaming thoughts, tools, file diffs and in-turn messages. The IDE continues to provide SSH host management, standalone chat and workbench mode switching.
 
-1. **Workspace Folder → `1..N` Project Pages & Bidirectional Reporting-Tree Canvas** — Create any number of isolated ADE Project Pages under local `file://` or zero-server `aexus-ssh://` folders (with side-by-side editor split support). Each Project Page renders a single-parent reporting tree (`L1..LN`, `344×188` employee cards + `276×164` shared whiteboards) with forced bidirectional arrows, 3000ms arc-length proportional Ticket flow particles, edge hover last-transfer timestamps, and click-to-inspect full Ticket history & detail popovers.
-2. **45 Standalone `ade_*` CLI Executables & Full-Duplex Mutual HMAC-SHA256 Auth** — Employees collaborate exclusively through 45 focused `ade_*` CLI commands across 4 modules (**Base**, **Ticket**, **Orchestration**, **Whiteboard**) over a `0600` local Unix socket or SSH StreamLocal reverse tunnel, using in-memory `ADE_AGENT_TOKEN` challenge-response authentication with zero plaintext secrets on disk.
-3. **Zero Hidden Prompt Injection & On-Demand `0444` Module Manuals** — All 8 coding agent engines run with zero hidden prompt wrappers or monkey-patched extension preloads. Agents read a concise workspace `AGENTS.md` router and pull `0444` read-only module manuals (`ticket.md`, `orchestration.md`, `whiteboard.md`) on demand via `ade_sysprompt_path`.
-4. **Formal Connected Department Subtrees, Shared Whiteboards & Zero-Tension Ticket Archive** — Enforces strict top-down supervision, nested connected department subtrees, 2-level whiteboard access control with lossless upward ownership transfer on employee deletion, and `zlib.gzip` local detail archiving + physical tombstone cleanup on `ade_destroy`.
-5. **4-Quadrant Dynamic Cross-Host Storage & Zero-Server SSH Cloud Hosts** — Transparently stores and streams Ticket details and Whiteboard file backups across local Mac and remote SSH Cloud Hosts (same-cloud zero-round-trip local copy, 3-way SHA-256 SSH stream verification, lexicographical dual-host locks preventing AB-BA deadlocks, and resumable CAS online storage migration) without installing `vscode-server` or modifying `~/.ssh/config`.
-6. **8 Native BYO-CLI Coding Engines with 60fps Dual-Path Live Streaming** — Run **Claude Code**, **Codex**, **Google Antigravity**, **Kilo Code**, **OpenCode**, **DeepSeek Harness**, **Cline**, and **Pi** in isolated per-employee daemon slots (`ade:<projectId>:<agentId>`), with context-preserving `steer` preemption (`killTree: false`) and zero-flicker 60fps streaming whether the chat tab is already open or opened mid-turn.
-
-## 8 Native Coding Agent Engines
-
-| Engine | Session Type | Default CLI | Transport & Isolation |
-| :--- | :--- | :--- | :--- |
-| **Claude Code** | `aexus-claude` | `claude` | Streaming JSON CLI · `SIGINT` (`killTree: false`) context-preserving `steer` |
-| **Codex** | `aexus-codex` | `codex` | `app-server` JSON-RPC · per-employee daemon slot & `ignore_default_excludes: true` |
-| **Google Antigravity** | `aexus-antigravity` | `agy` | `agy acp` ConnectRPC · `.agents/rules/ade-routing.md` routing sync |
-| **Kilo Code** | `aexus-kilo` | `kilo` | Loopback server / SSE · `POST /session/:id/abort` turn preemption |
-| **OpenCode** | `aexus-opencode` | `opencode` | Loopback server / SSE · per-employee daemon slot |
-| **DeepSeek Harness** | `aexus-dsh` | `dsh` | `--profile acp` + multi-frame Zstandard `.jsonl.zstd` history |
-| **Cline** | `aexus-cline` | `cline` | `cline --acp` streaming protocol · `session/cancel` preemption |
-| **Pi** | `aexus-pi` | `pi` | `pi --mode rpc` native `steer` / JSONL session lifecycle |
-
-## 45 `ade_*` CLI Command Matrix
-
-Inside every ADE Project employee session, `bin/ade_*` (locally) or `~/.ade_store/_bin/ade_*` (on SSH Cloud Hosts) is prepended to `PATH` with `ADE_AGENT_TOKEN` injected automatically:
-
-| Module | Commands | Purpose |
-| :--- | :--- | :--- |
-| **0. Base (3)** | `ade_whoami` · `ade_sysprompt_path` · `ade_sysprompt_update` | Inspect caller identity/counts, resolve local `0444` manual paths, and check manual revision diffs. |
-| **1. Ticket (7)** | `ade_create` · `ade_destroy` · `ade_edit` · `ade_list` · `ade_get` · `ade_detail` · `ade_history` | Non-blocking superior↔subordinate bound task batons (`queue` / `steer`), detail pointers, history chains, and gzip-archived clean destruction. |
-| **2. Orchestration (15)** | `ade_host_list` · `ade_engine_list` · `ade_model_list` · `ade_agent_list` · `ade_agent_create` · `ade_agent_edit` · `ade_agent_move` · `ade_agent_delete` · `ade_dept_create` · `ade_dept_edit` · `ade_dept_delete` · `ade_dept_member` · `ade_dept_members` · `ade_dept_info` · `ade_wb_grant` | Probe hosts/engines/models, manage subordinate nodes in the reporting tree, manage nested connected department subtrees, and grant individual whiteboard access. |
-| **3. Whiteboard (20)** | `ade_wb_list` · `ade_wb_my_perm` · `ade_wb_members` · `ade_wb_create` · `ade_wb_config` · `ade_wb_delete` · `ade_wb_tags` · `ade_wb_tag_manage` · `ade_wb_post_msg` · `ade_wb_upload_file` · `ade_wb_items` · `ade_wb_get_msg` · `ade_wb_download` · `ade_wb_edit_item` · `ade_wb_delete_item` · `ade_wb_manage_item` · `ade_wb_note_send` · `ade_wb_note_unread` · `ade_wb_note_detail` · `ade_wb_unread_all` | Asynchronous shared messages, independent cross-host file backups, controlled tag pools, owner curation, and `<=300`-char inline / `>300`-char pointer role notes (with automatic `unread_count` on all 17 single-board commands). |
+For a source checkout, build the sibling Aexus-Aether repository and place its `target/release/aether` on PATH or set `AETHER_EXECUTABLE`. The previous desktop protocol, command reference and release screenshots are available in the `legacy-electron-v1.1.0` tag.
 
 ## Quick Start: Download or Build from Source
 
@@ -75,11 +45,11 @@ Download prebuilt archives from **[GitHub Releases](https://github.com/Daijunfan
 Requires **Node.js `24.x`** (see [`.nvmrc`](.nvmrc)), **`pnpm@12.16.0`**, Python 3, Git, OpenSSH, and platform C++ build tools:
 
 ```bash
-# 1. Install dependencies & fast-transpile core + extensions/aexus-agents (generates 45 ade_* shims)
+# 1. Install dependencies & fast-transpile core + extensions/aexus-agents
 ./scripts/aexus-env.sh pnpm install
 ./scripts/aexus-env.sh pnpm run build-fast
 
-# 2. Compile & test the 8-engine extension and 45 ade_* CLIs
+# 2. Compile & test the standalone IDE chat extension
 (cd extensions/aexus-agents && ./../../scripts/aexus-env.sh npm run compile && ./../../scripts/aexus-env.sh npm test)
 
 # 3. Launch from source

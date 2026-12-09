@@ -1,6 +1,6 @@
 {
 	"displayName": "Aexus Agent Engines",
-	"description": "Connect native Coding Agent engines to Aexus Code and ADE Project Pages.",
+	"description": "Connect native coding agent engines to Aexus Code conversations.",
 	"codexDescription": "Your installed Codex engine, configuration, and conversations.",
 	"claudeDescription": "Your installed Claude Code engine, configuration, and conversations.",
 	"kiloDescription": "Your installed Kilo Code engine, configuration, and conversations.",

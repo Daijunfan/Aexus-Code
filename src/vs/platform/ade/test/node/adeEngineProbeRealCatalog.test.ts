@@ -10,17 +10,14 @@ import * as os from 'os';
 import { Event } from '../../../../base/common/event.js';
 import * as path from '../../../../base/common/path.js';
 import { isWindows } from '../../../../base/common/platform.js';
-import { URI } from '../../../../base/common/uri.js';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../base/test/common/utils.js';
 import { IAdeCloudHost, IAdeCloudHostBackendService } from '../../common/adeCloudHosts.js';
-import { AdeControlCenterChannel, AdeControlCenterChannelClient } from '../../common/adeControlCenterIpc.js';
 import {
 	ADE_EFFORT_LEVELS,
 	clampEffortForModel,
 	isAdeEffortLevel,
 	resolveSupportedEffortsForModel,
 } from '../../common/adeModels.js';
-import { AdeControlCenterService } from '../../node/adeControlCenterService.js';
 import {
 	AdeEngineProbeService,
 	foldAntigravityTierSuffix,
@@ -380,49 +377,13 @@ suite('Track B1: AdeEngineProbeService Real 8-Engine Model & Effort Probing, Sin
 		assert.deepStrictEqual(remotePi.efforts, ['off', 'minimal', 'low', 'medium', 'high', 'xhigh']);
 	});
 
-	test('5. AdeEffortLevel covers all 10 tiers and AdeControlCenterService auto-falls back unsupported effort on engine switch', async () => {
+	test('5. AdeEffortLevel covers all 10 tiers', () => {
 		for (const tier of ['none', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'extra-high', 'max', 'ultra']) {
 			assert.strictEqual(isAdeEffortLevel(tier), true);
 			assert.strictEqual((ADE_EFFORT_LEVELS as readonly string[]).includes(tier), true);
 		}
 		assert.strictEqual(isAdeEffortLevel('extreme'), false);
 
-		const wsDir = path.join(tempDir, 'ws-cc');
-		await fs.promises.mkdir(wsDir, { recursive: true });
-		const svc = new AdeControlCenterService({
-			adeHomeDir: path.join(tempDir, 'cc-home'),
-			socketPath: path.join(tempDir, 'cc.sock'),
-			persistIdempotencyLedger: false,
-			customLocalEngineProber: async () => ['claude', 'kilo', 'opencode', 'codex'],
-		});
-		try {
-			await svc.whenReady();
-			const proj = await svc.createProject({ folderUri: URI.file(wsDir).toString(), name: 'B1EffortProj' });
-			const l1 = await svc.uiCreateAgent({
-				projectId: proj.meta.project_id,
-				parentId: null,
-				level: 1,
-				name: 'L1',
-				roleSummary: 'Lead',
-				host: 'local',
-				engine: 'opencode',
-				model: 'group-openai/gpt-6',
-				effort: 'extra-high',
-			});
-			assert.strictEqual(l1.effort, 'extra-high');
-
-			// Switch opencode(extra-high) -> kilo without explicit effort -> falls back to kilo default ('high')
-			const rebound = await svc.uiEditAgent({
-				projectId: proj.meta.project_id,
-				agentId: l1.agent_id,
-				engine: 'kilo',
-				model: 'deepseek-official/deepseek-flash',
-			});
-			assert.strictEqual(rebound.engine, 'kilo');
-			assert.strictEqual(rebound.effort, 'high');
-		} finally {
-			await svc.gracefulShutdown();
-		}
 	});
 
 	test('6. Antigravity per-model effort extraction groups observed suffixes per base model and sets [] for unsuffixed orchestrators', () => {
@@ -739,45 +700,4 @@ suite('Track B1: AdeEngineProbeService Real 8-Engine Model & Effort Probing, Sin
 		assert.deepStrictEqual(coldHit.effortsByModel?.['gemini-pro-orchestrator'], []);
 	});
 
-	test('10. AdeControlCenterChannel IPC probeModels passes effortsByModel intact without stripping', async () => {
-		const svc = new AdeControlCenterService({
-			adeHomeDir: path.join(tempDir, 'ipc-cc-home'),
-			socketPath: path.join(tempDir, 'ipc-cc.sock'),
-			persistIdempotencyLedger: false,
-			customLocalEngineProber: async () => ['antigravity'],
-		});
-		svc.engineProber.probeModels = async () => ({
-			engine: 'antigravity',
-			models: ['gemini-4-carbon', 'gemini-4-neon', 'gpt-oss-120b', 'gemini-pro-orchestrator'],
-			efforts: ['low', 'medium', 'high', 'xhigh'],
-			effortsByModel: {
-				'gemini-4-carbon': ['low', 'medium', 'high'],
-				'gemini-4-neon': ['low', 'medium', 'high', 'xhigh'],
-				'gpt-oss-120b': ['medium'],
-				'gemini-pro-orchestrator': [],
-			},
-			defaultEffort: 'medium',
-		});
-
-		try {
-			await svc.whenReady();
-			const serverChannel = new AdeControlCenterChannel(svc);
-			const client = new AdeControlCenterChannelClient({
-				call: <T>(command: string, arg?: unknown) => serverChannel.call<T>('test-ctx', command, arg),
-				listen: <T>(event: string) => serverChannel.listen<T>('test-ctx', event),
-			});
-
-			const probed = await client.probeModels('local', 'antigravity');
-			assert.deepStrictEqual(probed.models, ['gemini-4-carbon', 'gemini-4-neon', 'gpt-oss-120b', 'gemini-pro-orchestrator']);
-			assert.deepStrictEqual(probed.efforts, ['low', 'medium', 'high', 'xhigh']);
-			assert.deepStrictEqual(probed.effortsByModel, {
-				'gemini-4-carbon': ['low', 'medium', 'high'],
-				'gemini-4-neon': ['low', 'medium', 'high', 'xhigh'],
-				'gpt-oss-120b': ['medium'],
-				'gemini-pro-orchestrator': [],
-			});
-		} finally {
-			await svc.gracefulShutdown();
-		}
-	});
 });

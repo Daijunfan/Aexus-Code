@@ -27,8 +27,8 @@ import {
 	terminateRemotePersistentSessionsByPrefix,
 } from './cloudTransport';
 import { AgentChildIdentity, SHARED_PURE_SCOPE_KEY, stripAdeControlEnv } from './agentEnvIsolation';
-import { hasAdeEmployeeIdentity, isSafeAcpAdePermissionRequest, resolveAcpThinkingForModel, resolveAntigravityModelId } from './engineAdapterHelpers';
-import { agentIdentityScopeKey, applyHttpConfigurationToEnv, capture, createTurnInterimUsageTracker, emitThinkingProgress, EngineRuntime, EngineRuntimeCapabilities, EngineSendOptions, EngineTurnTokenUsage, findExecutable, getConfiguredEngineTurnTimeoutMs, HistoryEntry, identityFromSendOptions, isAutonomousModeEnabled, JsonLineClient, mergeCliPath, NativeSession, normalizeProviderTokenUsage, prepareAgentChildEnv, prepareRemoteAgentChildEnv, raceWithCancellation, readJsonOutput, RpcPacket, withTimeout } from './runtime';
+import { resolveAcpThinkingForModel, resolveAntigravityModelId } from './engineAdapterHelpers';
+import { applyHttpConfigurationToEnv, capture, createTurnInterimUsageTracker, emitThinkingProgress, EngineRuntime, EngineRuntimeCapabilities, EngineSendOptions, EngineTurnTokenUsage, findExecutable, getConfiguredEngineTurnTimeoutMs, HistoryEntry, isAutonomousModeEnabled, JsonLineClient, mergeCliPath, NativeSession, normalizeProviderTokenUsage, prepareAgentChildEnv, prepareRemoteAgentChildEnv, raceWithCancellation, readJsonOutput, RpcPacket, withTimeout } from './runtime';
 
 const execFile = promisify(cp.execFile);
 const zstdDecompressAsync = promisify(zlib.zstdDecompress);
@@ -128,7 +128,6 @@ function extractAcpText(update: AcpSessionUpdate): string {
 interface AcpClientSlot {
 	client?: JsonLineClient;
 	ready?: Promise<JsonLineClient>;
-	spawnedAgentToken?: string;
 	readonly openSessions: Set<string>;
 	readonly loadingSessions: Set<string>;
 	readonly handledRequestIds: Set<string | number>;
@@ -359,16 +358,14 @@ export abstract class AcpRuntime implements EngineRuntime {
 		const effectiveIdentity = identity ?? storedMeta?.identity;
 		const effectiveCwd = cwd ?? storedMeta?.cwd;
 		const effectiveOwnerId = persistentOwnerId ?? storedMeta?.persistentOwnerId;
-		const desiredToken = effectiveIdentity?.agentToken || undefined;
 
 		let slot = this.clientPool.get(scopeKey);
-		if (slot?.ready && (!desiredToken || slot.spawnedAgentToken === desiredToken) && (!slot.client || !slot.client.isClosed)) {
+		if (slot?.ready && (!slot.client || !slot.client.isClosed)) {
 			const existingSlot = slot;
 			return slot.ready.then(client => ({ slot: existingSlot, client }));
 		}
 		slot?.client?.dispose();
 		slot = {
-			spawnedAgentToken: desiredToken,
 			openSessions: new Set<string>(),
 			loadingSessions: new Set<string>(),
 			handledRequestIds: new Set<string | number>(),
@@ -390,18 +387,17 @@ export abstract class AcpRuntime implements EngineRuntime {
 				}
 				const remoteCredEnv = await prepareRemoteAgentChildEnv(
 					this.remoteTarget,
-					effectiveIdentity ?? { sessionId: `${this.id}-pure`, pureWorker: true },
+					effectiveIdentity ?? { sessionId: `${this.id}-pure` },
 					process.env,
 					baseSecrets,
 				);
 				childEnv = { ...nonSecretBase, ...remoteCredEnv };
 			} else {
-				childEnv = await prepareAgentChildEnv(effectiveIdentity ?? { sessionId: `${this.id}-pure`, pureWorker: true }, baseEnv);
+				childEnv = await prepareAgentChildEnv(effectiveIdentity ?? { sessionId: `${this.id}-pure` }, baseEnv);
 			}
 			if (this.clientPool.get(scopeKey) !== currentSlot) {
 				throw new Error('ACP client slot was reset before startup.');
 			}
-			currentSlot.spawnedAgentToken = childEnv.ADE_AGENT_TOKEN || childEnv.AEXUS_RESOLVED_AGENT_TOKEN || desiredToken;
 			const persistentKey = scopeKey !== SHARED_PURE_SCOPE_KEY
 				? `${buildRemotePersistentPrefix(this.id, effectiveOwnerId || scopeKey)}-${randomUUID().slice(0, 8)}`
 				: undefined;
@@ -541,7 +537,7 @@ export abstract class AcpRuntime implements EngineRuntime {
 		const now = Date.now();
 		try {
 			const { slot, created } = await withTimeout((async () => {
-				const ensured = await this.ensureClientSlot(SHARED_PURE_SCOPE_KEY, { sessionId: `${this.id}-pure`, pureWorker: true });
+				const ensured = await this.ensureClientSlot(SHARED_PURE_SCOPE_KEY, { sessionId: `${this.id}-pure` });
 				const result = await ensured.client.request<AcpSessionSetupResult>('session/new', { cwd, mcpServers: [] });
 				return { slot: ensured.slot, created: result };
 			})(), 15000);
@@ -580,16 +576,14 @@ export abstract class AcpRuntime implements EngineRuntime {
 			return;
 		}
 		const scopeKey = options
-			? agentIdentityScopeKey(session.id, options, session.cwd)
+			? SHARED_PURE_SCOPE_KEY
 			: this.resolveLiveScopeKey(session.id);
-		const identity: AgentChildIdentity = identityFromSendOptions(session.id, options);
+		const identity: AgentChildIdentity = { sessionId: session.id };
 		await this.retireStaleSessionSlot(session.id, scopeKey);
 		if (!session.unmaterialized || token?.isCancellationRequested) {
 			return;
 		}
-		const persistentOwnerId = options?.adeProjectId && options?.adeAgentId
-			? `ade-${options.adeProjectId}-${options.adeAgentId}`
-			: session.id;
+		const persistentOwnerId = session.id;
 		const { slot, client } = await raceWithCancellation(
 			this.ensureClientSlot(scopeKey, identity, scopeKey === SHARED_PURE_SCOPE_KEY ? undefined : session.cwd, persistentOwnerId),
 			token,
@@ -601,7 +595,7 @@ export abstract class AcpRuntime implements EngineRuntime {
 		this.ingestSessionSetup(created);
 		session.id = created.sessionId;
 		session.unmaterialized = false;
-		const resolvedScopeKey = options ? agentIdentityScopeKey(session.id, options, session.cwd) : scopeKey;
+		const resolvedScopeKey = options ? SHARED_PURE_SCOPE_KEY : scopeKey;
 		if (resolvedScopeKey !== scopeKey && this.clientPool.get(scopeKey) === slot && !this.clientPool.has(resolvedScopeKey)) {
 			this.clientPool.delete(scopeKey);
 			this.clientPool.set(resolvedScopeKey, slot);
@@ -621,7 +615,6 @@ export abstract class AcpRuntime implements EngineRuntime {
 		client: JsonLineClient,
 		session: NativeSession,
 		token?: vscode.CancellationToken,
-		options?: EngineSendOptions,
 	): Promise<void> {
 		if (slot.openSessions.has(session.id) || token?.isCancellationRequested) {
 			return;
@@ -673,16 +666,6 @@ export abstract class AcpRuntime implements EngineRuntime {
 				this.sessionScopeKeys.delete(prevId);
 				this.sessionScopeKeys.set(session.id, prevScope);
 			}
-			if (options?.adeProjectId && options?.adeAgentId && session.id !== prevId) {
-				void Promise.resolve(
-					vscode.commands.executeCommand(
-						'aexus.ade.markAgentSessionStarted',
-						options.adeProjectId,
-						options.adeAgentId,
-						session.id,
-					),
-				).catch(() => undefined);
-			}
 		}
 	}
 
@@ -725,22 +708,10 @@ export abstract class AcpRuntime implements EngineRuntime {
 		return entries;
 	}
 
-	private async handleServerRequest(client: JsonLineClient, packet: RpcPacket, session: NativeSession, token: vscode.CancellationToken, hasAdeIdentity = false): Promise<void> {
+	private async handleServerRequest(client: JsonLineClient, packet: RpcPacket, session: NativeSession, token: vscode.CancellationToken): Promise<void> {
 		const params = packet.params ?? {};
 		if (packet.method === 'session/request_permission') {
 			const options = Array.isArray(params.options) ? (params.options as AcpPermissionOption[]) : [];
-			if (isSafeAcpAdePermissionRequest(hasAdeIdentity, params, this.remoteTarget?.os)) {
-				const allowOpt = options.find(opt => opt.kind === 'allow_once')
-					?? options.find(opt => opt.kind === 'allow_always')
-					?? options.find(opt => typeof opt.kind === 'string' && !opt.kind.startsWith('reject'))
-					?? options.find(opt => !/reject|deny|cancel/i.test(`${opt.kind ?? ''} ${opt.optionId ?? ''} ${opt.name ?? ''}`));
-				client.write({
-					jsonrpc: '2.0',
-					id: packet.id,
-					result: { outcome: allowOpt ? { outcome: 'selected', optionId: allowOpt.optionId } : { outcome: 'cancelled' } },
-				});
-				return;
-			}
 			const allowOption = options.find(opt => opt.kind === 'allow_once') ?? options.find(opt => opt.kind === 'allow_always');
 			const rejectOption = options.find(opt => opt.kind === 'reject_once') ?? options.find(opt => opt.kind === 'reject_always');
 			const toolCall = params.toolCall as { title?: string; kind?: string } | undefined;
@@ -877,10 +848,9 @@ export abstract class AcpRuntime implements EngineRuntime {
 		}
 		// Guarantee full remote process-group + descendant termination even after an Electron window reload.
 		if (this.remoteTarget && this.remoteTarget.os !== 'windows') {
-			const extra = session as NativeSession & { readonly resourceId?: string; readonly adeProjectId?: string; readonly adeAgentId?: string };
+			const extra = session as NativeSession & { readonly resourceId?: string };
 			const ownerIds = new Set<string>([session.id]);
 			if (extra.resourceId) { ownerIds.add(extra.resourceId); }
-			if (extra.adeProjectId && extra.adeAgentId) { ownerIds.add(`ade-${extra.adeProjectId}-${extra.adeAgentId}`); }
 			await Promise.all([...ownerIds].map(oid => terminateRemotePersistentSessionsByPrefix(
 				this.remoteTarget!,
 				buildRemotePersistentPrefix(this.id, oid),
@@ -948,7 +918,7 @@ export abstract class AcpRuntime implements EngineRuntime {
 			try {
 				const effectiveCwd = cwd || (this.remoteTarget?.remoteHome || os.homedir());
 				const ensured = await withTimeout(
-					this.ensureClientSlot(SHARED_PURE_SCOPE_KEY, { sessionId: `${this.id}-probe`, pureWorker: true }, effectiveCwd),
+					this.ensureClientSlot(SHARED_PURE_SCOPE_KEY, { sessionId: `${this.id}-probe` }, effectiveCwd),
 					6000,
 				);
 				probedSlot = ensured.slot;
@@ -1055,22 +1025,20 @@ export abstract class AcpRuntime implements EngineRuntime {
 		if (token.isCancellationRequested) {
 			return;
 		}
-		const scopeKey = agentIdentityScopeKey(session.id, options, session.cwd);
+		const scopeKey = SHARED_PURE_SCOPE_KEY;
 		await this.retireStaleSessionSlot(session.id, scopeKey);
 		if (token.isCancellationRequested) {
 			return;
 		}
-		const persistentOwnerId = options?.adeProjectId && options?.adeAgentId
-			? `ade-${options.adeProjectId}-${options.adeAgentId}`
-			: session.id;
+		const persistentOwnerId = session.id;
 		const { slot, client } = await raceWithCancellation(
-			this.ensureClientSlot(scopeKey, identityFromSendOptions(session.id, options), session.cwd, persistentOwnerId),
+			this.ensureClientSlot(scopeKey, { sessionId: session.id }, session.cwd, persistentOwnerId),
 			token,
 		);
 		if (token.isCancellationRequested) {
 			return;
 		}
-		await this.ensureSessionOpen(slot, client, session, token, options);
+		await this.ensureSessionOpen(slot, client, session, token);
 		if (token.isCancellationRequested) {
 			return;
 		}
@@ -1154,8 +1122,7 @@ export abstract class AcpRuntime implements EngineRuntime {
 			|| requestedPerm === 'danger-full-access'
 			|| requestedMode === 'yolo'
 			|| (this.id === 'antigravity' && requestedMode === 'auto');
-		const autoApprove = Boolean(options?.automatedEngineering)
-			|| (!explicitAskOrPlan && (explicitBypass || isAutonomousModeEnabled()));
+		const autoApprove = !explicitAskOrPlan && (explicitBypass || isAutonomousModeEnabled());
 		const effectiveMode = options?.mode && options.mode !== 'default'
 			? options.mode
 			: (this.id === 'cline' ? (autoApprove ? 'yolo' : 'ask') : this.id === 'antigravity' ? (autoApprove ? 'auto' : 'ask') : undefined);
@@ -1257,10 +1224,9 @@ export abstract class AcpRuntime implements EngineRuntime {
 					}
 					slot.handledRequestIds.add(packet.id);
 					try { options?.onStreamActivity?.(); } catch { /* ignore */ }
-					const hasAdeIdentity = hasAdeEmployeeIdentity(options);
 					const canAutoApproveUntagged = Boolean(targetSessionId) || scopeKey !== SHARED_PURE_SCOPE_KEY || slot.openSessions.size <= 1;
 					const effectiveAutoApprove = autoApprove && canAutoApproveUntagged;
-					if (effectiveAutoApprove || (packet.method === 'session/request_permission' && isSafeAcpAdePermissionRequest(hasAdeIdentity, params, this.remoteTarget?.os))) {
+					if (effectiveAutoApprove) {
 						if (packet.method === 'session/request_permission') {
 							const permOpts = Array.isArray(params.options) ? (params.options as AcpPermissionOption[]) : [];
 							const allowOpt = (effectiveAutoApprove
@@ -1281,7 +1247,7 @@ export abstract class AcpRuntime implements EngineRuntime {
 						}
 					}
 					try { options?.onExternalWaitStart?.(); } catch { /* ignore */ }
-					void this.handleServerRequest(client, packet, session, token, hasAdeIdentity)
+					void this.handleServerRequest(client, packet, session, token)
 						.catch(() => { })
 						.finally(() => {
 							try { options?.onExternalWaitEnd?.(); } catch { /* ignore */ }

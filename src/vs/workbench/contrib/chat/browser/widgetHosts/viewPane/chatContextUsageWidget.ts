@@ -437,7 +437,7 @@ export class ChatContextUsageWidget extends Disposable {
 		let sessionCostLabel: string | undefined;
 		if (adeBilling) {
 			if (!adeBilling.recognized) {
-				sessionCostLabel = '无法识别该模型';
+				sessionCostLabel = localize('aexusChatRateUnavailable', "Rate unavailable");
 			} else if (adeBilling.isLocalFree) {
 				sessionCostLabel = '$0.00 (Free)';
 			} else {

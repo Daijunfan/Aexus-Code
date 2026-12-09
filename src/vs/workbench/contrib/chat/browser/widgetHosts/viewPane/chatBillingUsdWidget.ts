@@ -259,7 +259,7 @@ export class ChatBillingUsdWidget extends Disposable {
 		if (summary) {
 			if (!summary.recognized) {
 				isUnrecognized = true;
-				displayText = '无法识别';
+				displayText = localize('aexusChatPriceUnavailable', "Rate unavailable");
 			} else if (summary.isLocalFree) {
 				isFree = true;
 				displayText = 'Free';
@@ -277,7 +277,11 @@ export class ChatBillingUsdWidget extends Disposable {
 		this.domNode.classList.toggle('is-unrecognized', isUnrecognized);
 		this.domNode.classList.toggle('is-free', isFree);
 		this.domNode.classList.toggle('has-cost', isActiveCost);
-		this.domNode.setAttribute('data-usd-cost', summary ? summary.totalCostUsd.toFixed(6) : '0');
+		if (isUnrecognized) {
+			this.domNode.removeAttribute('data-usd-cost');
+		} else {
+			this.domNode.setAttribute('data-usd-cost', summary ? summary.totalCostUsd.toFixed(6) : '0');
+		}
 		this.domNode.setAttribute('aria-label', localize('chatBillingUsdAriaValue', "Session cost: {0}", displayText));
 	}
 
@@ -290,7 +294,7 @@ export class ChatBillingUsdWidget extends Disposable {
 		append(header, $('span.billing-hover-title', {}, localize('chatBillingHoverTitle', "Session Cost (USD)")));
 		const totalEl = append(header, $('span.billing-hover-total'));
 		if (summary && !summary.recognized) {
-			totalEl.textContent = '无法识别该模型';
+			totalEl.textContent = localize('aexusChatPriceUnavailableDetail', "No model rate is available for this estimate.");
 			totalEl.classList.add('is-unrecognized');
 		} else if (summary?.isLocalFree) {
 			totalEl.textContent = '$0.00 (Free)';

@@ -329,16 +329,9 @@ function packageTask(platform: string, arch: string, sourceFolderName: string, d
 				.pipe(replace('@@APPNAME@@', product.applicationName))
 				.pipe(replace('@@NAME@@', product.nameShort))
 				.pipe(rename('bin/code'));
-			const adeBins = gulp.src([
-				'extensions/aexus-agents/bin/_ade_runner',
-				'extensions/aexus-agents/bin/ade_*',
-				'!extensions/aexus-agents/bin/*.cmd',
-			])
-				.pipe(rename(f => { f.dirname = 'bin'; }))
-				.pipe(util.setExecutableBit());
 			const policyDest = gulp.src('.build/policies/darwin/**', { base: '.build/policies/darwin' })
 				.pipe(rename(f => f.dirname = `policies/${f.dirname}`));
-			all = es.merge(all, shortcut, adeBins, policyDest);
+			all = es.merge(all, shortcut, policyDest);
 		}
 
 		const electronConfig = {
@@ -354,7 +347,6 @@ function packageTask(platform: string, arch: string, sourceFolderName: string, d
 			.pipe(filter([
 				'**',
 				'!**/.github/**',
-				...(platform !== 'win32' ? ['!**/extensions/aexus-agents/bin/*.cmd'] : []),
 			], { dot: true })) // https://github.com/microsoft/vscode/issues/116523
 			.pipe(electron(electronConfig))
 			.pipe(filter([
@@ -410,11 +402,6 @@ function packageTask(platform: string, arch: string, sourceFolderName: string, d
 					.pipe(rename(function (f) { f.basename = product.applicationName; f.extname = ''; })));
 			}
 
-			result = es.merge(result, gulp.src([
-				'extensions/aexus-agents/bin/_ade_runner',
-				'extensions/aexus-agents/bin/ade_*',
-			])
-				.pipe(rename(f => { f.dirname = 'bin'; })));
 
 			result = es.merge(result, gulp.src('resources/win32/VisualElementsManifest.xml', { base: 'resources/win32' })
 				.pipe(replace('@@VERSIONFOLDER@@', versionedResourcesFolder ? `${versionedResourcesFolder}\\` : ''))
@@ -446,13 +433,6 @@ function packageTask(platform: string, arch: string, sourceFolderName: string, d
 				.pipe(replace('@@APPNAME@@', product.applicationName))
 				.pipe(rename('bin/' + product.applicationName)));
 
-			result = es.merge(result, gulp.src([
-				'extensions/aexus-agents/bin/_ade_runner',
-				'extensions/aexus-agents/bin/ade_*',
-				'!extensions/aexus-agents/bin/*.cmd',
-			])
-				.pipe(rename(f => { f.dirname = 'bin'; }))
-				.pipe(util.setExecutableBit()));
 		}
 
 		result = inlineMeta(result, {

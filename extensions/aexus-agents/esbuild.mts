@@ -4,9 +4,6 @@
  *--------------------------------------------------------------------------------------------*/
 import * as path from 'node:path';
 import { run } from '../esbuild-extension-common.mts';
-import { generateAdeBins } from './scripts/genAdeBins.mjs';
-
-generateAdeBins(path.join(import.meta.dirname, 'bin'));
 
 const srcDir = path.join(import.meta.dirname, 'src');
 run({
@@ -14,7 +11,6 @@ run({
 	entryPoints: {
 		extension: path.join(srcDir, 'extension.ts'),
 		engineProcess: path.join(srcDir, 'engineProcess.ts'),
-		adeCli: path.join(srcDir, 'adeCli.ts'),
 	},
 	srcDir,
 	outdir: path.join(import.meta.dirname, 'dist'),

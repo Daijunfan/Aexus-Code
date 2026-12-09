@@ -155,8 +155,6 @@ export function createSlashCommandHandlers(deps: SlashCommandHandlerDeps) {
 			const prevNativeId = record.nativeId ?? (!record.provisional ? record.id : undefined);
 			const preservedConfig = record.sessionConfig;
 			const preservedCloudUri = record.cloudProjectUri;
-			const preservedProjectId = record.adeProjectId;
-			const preservedAgentId = record.adeAgentId;
 			const { engine: activeEngine } = await deps.runtimeForRecord(record);
 			// Terminate any live daemon/server bound to the old session before replacing it
 			await activeEngine.killSession?.(record).catch(() => undefined);
@@ -170,8 +168,6 @@ export function createSlashCommandHandlers(deps: SlashCommandHandlerDeps) {
 				unmaterialized: fresh.unmaterialized,
 				sessionConfig: preservedConfig,
 				cloudProjectUri: preservedCloudUri,
-				adeProjectId: preservedProjectId,
-				adeAgentId: preservedAgentId,
 			});
 			if (prevNativeId) {
 				(record as { clearedNativeId?: string }).clearedNativeId = prevNativeId;

@@ -18,11 +18,9 @@ import {
 	buildWindowsRemoteExecCommand,
 	captureRemoteEngine,
 	clearCloudTransportCaches,
-	disposeAllRemoteControlBridges,
 	encodeClaudeProjectSlug,
 	encodePiProjectSlug,
 	encodePowerShellCommand,
-	ensureRemoteControlReverseBridge,
 	extractForwardableRemoteEnv,
 	inspectRemotePersistentSessionsByPrefix,
 	isLegacyCloudBridgeCwd,
@@ -30,7 +28,6 @@ import {
 	normalizeRemoteCwdForCompare,
 	notifySystemResume,
 	onSystemResume,
-	openRemoteControlReverseBridge,
 	openRemotePortForward,
 	parseCloudProjectUri,
 	parseRemoteEngineProbeOutput,
@@ -45,7 +42,6 @@ import {
 	remotePathToFileUrl,
 	resolveRemoteRealpath,
 	stageLocalFileToRemote,
-	stageRemoteAdeCliShim,
 	terminateRemotePersistentSession,
 	terminateRemotePersistentSessionsByPrefix,
 	toRemoteNativePath,
@@ -498,10 +494,10 @@ describe('buildWindowsRemoteExecCommand', () => {
 
 	test('adds a stdin watcher only when killOnStdinClose is set', () => {
 		const withoutWatcher = decodePowerShellCommand(buildWindowsRemoteExecCommand('kilo.cmd', ['serve']));
-		assert.ok(!withoutWatcher.includes('[Threading.Tasks.Task]::Run'));
+		assert.ok(!withoutWatcher.includes('[PowerShell]::Create()'));
 		const withWatcher = decodePowerShellCommand(buildWindowsRemoteExecCommand('kilo.cmd', ['serve'], undefined, undefined, { killOnStdinClose: true }));
-		assert.ok(withWatcher.includes('[Threading.Tasks.Task]::Run([Action]{'));
-		assert.ok(withWatcher.includes('[Diagnostics.Process]::GetCurrentProcess().Kill($true)'));
+		assert.ok(withWatcher.includes('[PowerShell]::Create()'));
+		assert.ok(withWatcher.includes('taskkill.exe /T /F /PID $targetPid'));
 	});
 });
 
@@ -715,7 +711,9 @@ describe('Mock-SSH integration', { skip: process.platform === 'win32' ? 'Mock SS
 		const remoteDest = await stageLocalFileToRemote(target, sourcePath);
 		assert.ok(remoteDest);
 		stagedRemoteFiles.push(remoteDest);
-		assert.ok(remoteDest.startsWith('/tmp/aexus-att-'));
+		assert.equal(path.basename(path.dirname(remoteDest)), 'att');
+		assert.equal(path.basename(path.dirname(path.dirname(remoteDest))), 'aexus-code');
+		assert.equal(fs.statSync(remoteDest).mode & 0o777, 0o600);
 		assert.equal(Buffer.compare(fs.readFileSync(remoteDest), payload), 0);
 
 		assert.equal(await stageLocalFileToRemote(target, path.join(testRoot, 'not-there.bin')), undefined);
@@ -804,164 +802,6 @@ describe('Mock-SSH integration', { skip: process.platform === 'win32' ? 'Mock SS
 	});
 });
 
-describe('Remote SSH Reverse Control Bridge & Remote ade_* CLI Staging', { skip: process.platform === 'win32' ? 'POSIX mock ssh.' : false }, () => {
-	function sleep(ms: number): Promise<void> {
-		return new Promise(resolve => setTimeout(resolve, ms));
-	}
-
-	async function waitForDeath(pid: number, timeoutMs = 3000): Promise<void> {
-		const deadline = Date.now() + timeoutMs;
-		while (Date.now() < deadline) {
-			try {
-				process.kill(pid, 0);
-			} catch {
-				return;
-			}
-			await sleep(25);
-		}
-		throw new Error(`Mock SSH process ${pid} was still alive ${timeoutMs}ms after dispose().`);
-	}
-
-	test('buildPosixRemoteExecCommand prepends ADE_REMOTE_CLI_BIN_DIR ONLY when ADE_AGENT_TOKEN is present', () => {
-		const pureCmd = decodePosixExecCommand(buildPosixRemoteExecCommand('claude', [], '/srv/app'));
-		assert.ok(!pureCmd.includes('ADE_REMOTE_CLI_BIN_DIR'), 'Pure IDE sessions must not leak ADE CLI bin dir');
-
-		const adeCmd = decodePosixExecCommand(buildPosixRemoteExecCommand('claude', [], '/srv/app', {
-			ADE_AGENT_TOKEN: 'ades1.jti.secretsecretsecretsecret',
-			ADE_REMOTE_CLI_BIN_DIR: '/home/dev/.ade_store/_bin',
-		}));
-		assert.ok(adeCmd.includes('export PATH="$ADE_REMOTE_CLI_BIN_DIR:$PATH"'));
-	});
-
-	test('buildWindowsRemoteExecCommand prepends ADE_REMOTE_CLI_BIN_DIR ONLY when ADE_AGENT_TOKEN is present', () => {
-		const pureDecoded = decodePowerShellCommand(buildWindowsRemoteExecCommand('claude.cmd', ['-p', 'hi']));
-		assert.ok(!pureDecoded.includes('$env:ADE_REMOTE_CLI_BIN_DIR'));
-
-		const adeDecoded = decodePowerShellCommand(buildWindowsRemoteExecCommand('claude.cmd', ['-p', 'hi'], 'C:\\Work', {
-			ADE_AGENT_TOKEN: 'ades1.jti.secretsecretsecretsecret',
-			ADE_REMOTE_CLI_BIN_DIR: 'C:\\Users\\dev\\.ade_store\\_bin',
-		}));
-		assert.ok(adeDecoded.includes('$env:ADE_REMOTE_CLI_BIN_DIR'));
-	});
-
-	test('openRemoteControlReverseBridge resolves the allocated remote port and tears the tunnel down on dispose', async () => {
-		const bridgeDir = path.join(testRoot, 'reverse-bridge');
-		fs.mkdirSync(bridgeDir, { recursive: true });
-		const argsFile = path.join(bridgeDir, 'ssh-args.log');
-		const pidFile = path.join(bridgeDir, 'ssh.pid');
-		const mockSsh = writeExecutable(path.join(bridgeDir, 'mock-ssh.sh'), [
-			'#!/bin/sh',
-			`printf '%s\\n' "$@" > "${argsFile}"`,
-			`printf '%s\\n' "$$" > "${pidFile}"`,
-			`printf 'Allocated port 45678 for remote forward to 127.0.0.1:12345\\n' >&2`,
-			'exec sleep 600',
-			'',
-		].join('\n'));
-		const target = makeTarget('mock-reverse-host', { sshExecutable: mockSsh });
-		clearCloudTransportCaches(target.authority);
-
-		const handle = await openRemoteControlReverseBridge(target, 12345, { timeoutMs: 5000 });
-		let pid: number | undefined;
-		try {
-			assert.strictEqual(handle.remotePort, 45678);
-			assert.strictEqual(handle.localPort, 12345);
-			assert.strictEqual(handle.isAlive(), true);
-
-			const loggedArgs = fs.readFileSync(argsFile, 'utf8').split('\n').filter(Boolean);
-			assert.ok(loggedArgs.includes('-N'), loggedArgs.join(' '));
-			assert.ok(loggedArgs.includes('-R'), loggedArgs.join(' '));
-			assert.ok(loggedArgs.includes('127.0.0.1:0:127.0.0.1:12345'), loggedArgs.join(' '));
-
-			pid = Number(fs.readFileSync(pidFile, 'utf8').trim());
-			assert.ok(Number.isInteger(pid) && pid > 0, `Expected a mock SSH PID, got ${pid}.`);
-		} finally {
-			handle.dispose();
-		}
-
-		assert.strictEqual(handle.isAlive(), false);
-		assert.ok(pid);
-		await waitForDeath(pid);
-	});
-
-	test('stageRemoteAdeCliShim stages _ade_runner + all 45 ade_* symlinks into $HOME/.ade_store/_bin and caches by hash', async () => {
-		const stageDir = path.join(testRoot, 'stage-cli');
-		const homeDir = path.join(stageDir, 'home');
-		const logFile = path.join(stageDir, 'ssh.log');
-		fs.mkdirSync(homeDir, { recursive: true });
-		const mockSsh = writeExecutable(path.join(stageDir, 'mock-ssh.sh'), [
-			'#!/bin/sh',
-			`printf 'INVOKE\\n' >> "${logFile}"`,
-			`printf '%s\\n' "$@" >> "${logFile}"`,
-			'remote=""',
-			'seen=0',
-			'for a in "$@"; do',
-			'  case "$seen" in',
-			'    0) if [ "$a" = "--" ]; then seen=1; fi ;;',
-			'    1) seen=2 ;;',
-			'    2) remote="$a"; seen=3 ;;',
-			'  esac',
-			'done',
-			'exec sh -c "$remote"',
-			'',
-		].join('\n'));
-		const payload = Buffer.from('\'use strict\';\nconsole.log(\'adeCli-45\');\n');
-		const localAdeCliJs = path.join(stageDir, 'adeCli.js');
-		fs.writeFileSync(localAdeCliJs, payload);
-
-		const target = makeTarget('mock-stage-cli-host', { sshExecutable: mockSsh, os: 'linux' });
-		clearCloudTransportCaches(target.authority);
-		const previousHome = process.env.HOME;
-		process.env.HOME = homeDir;
-		try {
-			const remoteBinDir = await stageRemoteAdeCliShim(target, localAdeCliJs);
-			const expectedDir = path.join(homeDir, '.ade_store', '_bin');
-			assert.strictEqual(remoteBinDir, expectedDir);
-
-			const files = fs.readdirSync(expectedDir);
-			const bundleName = files.find(file => /^adeCli\.[0-9a-f]{12}\.js$/.test(file));
-			assert.ok(bundleName, `Expected a hashed adeCli bundle, got: ${files.join(', ')}`);
-			assert.equal(fs.readFileSync(path.join(expectedDir, bundleName), 'utf8'), payload.toString());
-
-			const runnerPath = path.join(expectedDir, '_ade_runner');
-			assert.ok(fs.existsSync(runnerPath), 'Expected _ade_runner');
-			assert.doesNotThrow(() => fs.accessSync(runnerPath, fs.constants.X_OK));
-
-			const whoamiLink = path.join(expectedDir, 'ade_whoami');
-			assert.equal(fs.lstatSync(whoamiLink).isSymbolicLink(), true, 'ade_whoami should symlink to _ade_runner');
-			assert.equal(fs.readlinkSync(whoamiLink), '_ade_runner');
-			const adeLinks = files.filter(f => f.startsWith('ade_'));
-			assert.equal(adeLinks.length, 45, `Expected 45 ade_* symlinks, got ${adeLinks.length}`);
-
-			// Same file hash => second call is served from cache without another SSH round-trip.
-			fs.rmSync(expectedDir, { recursive: true, force: true });
-			assert.strictEqual(await stageRemoteAdeCliShim(target, localAdeCliJs), expectedDir);
-			assert.strictEqual(fs.existsSync(expectedDir), false);
-			const invocations = fs.readFileSync(logFile, 'utf8').split('\n').filter(line => line === 'INVOKE').length;
-			assert.strictEqual(invocations, 1);
-		} finally {
-			if (previousHome === undefined) {
-				delete process.env.HOME;
-			} else {
-				process.env.HOME = previousHome;
-			}
-		}
-	});
-
-	test('extractForwardableRemoteEnv still strips AEXUS_ADE_SESSION_TOKEN and AEXUS_ADE_TCP_PORT', () => {
-		assert.deepStrictEqual(extractForwardableRemoteEnv({
-			AEXUS_ADE_SESSION_TOKEN: 'aexus-cap.fake.sig',
-			AEXUS_ADE_TCP_PORT: '45678',
-			AEXUS_ADE_REMOTE_BRIDGE_PORT: '45678',
-			AEXUS_ADE_CALLER: 'employee',
-			NO_COLOR: '1',
-		}), { NO_COLOR: '1' });
-	});
-});
-
-// `spawnRemoteEngine` hardcodes `path.join(__dirname, 'engineProcess.js')`, and the compiled launcher only exists in
-// `dist/` (it is not emitted next to `src/*.ts` when running under `--experimental-strip-types`). These tests therefore
-// exercise the exact remote command that `spawnRemoteEngine` feeds to SSH — `buildPosixRemoteExecCommand` — through the
-// same POSIX mock SSH transport, covering bidirectional NDJSON stdio and the stdin-close watchdog end to end.
 describe('Remote engine stdio transport over mock SSH', { skip: process.platform === 'win32' ? 'Mock SSH uses POSIX sh.' : false }, () => {
 	function spawnMockRemoteShell(alias: string, remoteCommand: string): cp.ChildProcessWithoutNullStreams {
 		return cp.spawn(mockSshPath, ['-T', '-o', 'BatchMode=yes', '--', alias, remoteCommand], {
@@ -1429,166 +1269,6 @@ describe('project slug encoding & resolveRemoteRealpath', () => {
 		const target = makeTarget('mock-realpath-host');
 		const resolved = await resolveRemoteRealpath(target, linkDir);
 		assert.equal(resolved, fs.realpathSync(realDir));
-	});
-});
-
-describe('zero-drift remote control reverse bridge (UDS + atomic metadata fallback)', () => {
-	test('ensureRemoteControlReverseBridge opens fixed-path UDS reverse tunnel and writes remote bridge metadata on POSIX', async t => {
-		if (!await canBindLoopbackTcp()) { t.skip('Loopback TCP bind blocked in restricted sandbox'); return; }
-		const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'aex-uds-'));
-		const localServer = net.createServer(socket => {
-			socket.once('data', data => {
-				socket.end(`echo:${data.toString('utf8').trim()}\n`);
-			});
-		});
-		await new Promise<void>(resolve => localServer.listen(0, '127.0.0.1', resolve));
-		const localPort = (localServer.address() as net.AddressInfo).port;
-		try {
-			const target = makeTarget('mock-uds-bridge', { remoteHome: fakeHome });
-			const handle = await ensureRemoteControlReverseBridge(target, localPort);
-			assert.ok(handle.remoteSocketPath, 'POSIX reverse bridge must use fixed remote Unix Domain Socket');
-			assert.ok(handle.remoteBridgeMetaPath, 'Bridge must record atomic remote metadata pointer path');
-			assert.equal(fs.existsSync(handle.remoteBridgeMetaPath!), true, 'ade-remote-bridge.json must exist on remote host');
-
-			const meta = JSON.parse(fs.readFileSync(handle.remoteBridgeMetaPath!, 'utf8')) as {
-				socketPath?: string;
-				tcpPort?: number;
-				updatedAt?: number;
-			};
-			assert.equal(meta.socketPath, handle.remoteSocketPath);
-			assert.equal(meta.tcpPort, undefined);
-			assert.ok(typeof meta.updatedAt === 'number' && meta.updatedAt > 0);
-
-			// Verify end-to-end traffic flows through the fixed UDS socket to localPort!
-			const reply = await new Promise<string>((resolve, reject) => {
-				const client = net.createConnection({ path: handle.remoteSocketPath! }, () => {
-					client.write('hello-uds\n');
-				});
-				let out = '';
-				client.setEncoding('utf8');
-				client.on('data', chunk => { out += chunk; });
-				client.on('end', () => resolve(out.trim()));
-				client.on('error', reject);
-			});
-			assert.equal(reply, 'echo:hello-uds');
-		} finally {
-			disposeAllRemoteControlBridges();
-			await new Promise<void>(resolve => localServer.close(() => resolve()));
-			fs.rmSync(fakeHome, { recursive: true, force: true });
-		}
-	});
-
-	test('ensureRemoteControlReverseBridge falls back to TCP + updates atomic metadata when sshd forbids StreamLocal forwarding', async t => {
-		if (!await canBindLoopbackTcp()) { t.skip('Loopback TCP bind blocked in restricted sandbox'); return; }
-		const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'aex-tcp-'));
-		const localServer = net.createServer(socket => {
-			socket.once('data', data => {
-				socket.end(`tcp-echo:${data.toString('utf8').trim()}\n`);
-			});
-		});
-		await new Promise<void>(resolve => localServer.listen(0, '127.0.0.1', resolve));
-		const localPort = (localServer.address() as net.AddressInfo).port;
-		try {
-			const target = makeTarget('no-uds-host-1', { remoteHome: fakeHome });
-			const handle = await ensureRemoteControlReverseBridge(target, localPort);
-			assert.equal(handle.remoteSocketPath, undefined, 'Fallback bridge should use TCP when sshd forbids UDS');
-			assert.ok(handle.remotePort > 0, 'Fallback bridge must bind a valid TCP port');
-			assert.ok(handle.remoteBridgeMetaPath && fs.existsSync(handle.remoteBridgeMetaPath));
-
-			const meta = JSON.parse(fs.readFileSync(handle.remoteBridgeMetaPath!, 'utf8')) as {
-				tcpPort?: number;
-				socketPath?: string;
-				updatedAt?: number;
-			};
-			assert.equal(meta.tcpPort, handle.remotePort);
-			assert.equal(meta.socketPath, undefined);
-			assert.ok(typeof meta.updatedAt === 'number' && meta.updatedAt > 0);
-
-			const reply = await new Promise<string>((resolve, reject) => {
-				const client = net.createConnection({ host: '127.0.0.1', port: handle.remotePort }, () => {
-					client.write('hello-tcp\n');
-				});
-				let out = '';
-				client.setEncoding('utf8');
-				client.on('data', chunk => { out += chunk; });
-				client.on('end', () => resolve(out.trim()));
-				client.on('error', reject);
-			});
-			assert.equal(reply, 'tcp-echo:hello-tcp');
-		} finally {
-			disposeAllRemoteControlBridges();
-			await new Promise<void>(resolve => localServer.close(() => resolve()));
-			fs.rmSync(fakeHome, { recursive: true, force: true });
-		}
-	});
-
-	test('ensureRemoteControlReverseBridge does not falsely succeed on slow (>550ms) SSH handshake when UDS forwarding fails afterwards', async t => {
-		if (!await canBindLoopbackTcp()) { t.skip('Loopback TCP bind blocked in restricted sandbox'); return; }
-		const slowDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aex-slow-ssh-'));
-		const fakeHome = path.join(slowDir, 'home');
-		fs.mkdirSync(fakeHome, { recursive: true });
-		// Simulate high-latency SSH handshake (600ms > legacy 450ms timer) that rejects UDS StreamLocal forwarding
-		// after 600ms, while succeeding on dynamic TCP -R forwarding.
-		const slowSsh = writeExecutable(path.join(slowDir, 'slow-ssh.cjs'), `#!/usr/bin/env node
-'use strict';
-const cp = require('node:child_process');
-const net = require('node:net');
-const argv = process.argv.slice(2);
-const sep = argv.indexOf('--');
-const tail = sep >= 0 ? argv.slice(sep + 1) : [];
-const remoteCmd = tail[1];
-const rIdx = argv.indexOf('-R');
-if (rIdx !== -1 && argv.includes('-N')) {
-	const spec = argv[rIdx + 1] || '';
-	if (spec.startsWith('/')) {
-		setTimeout(() => {
-			process.stderr.write('Warning: remote port forwarding failed for listen path ' + spec + '\\n');
-			process.exit(255);
-		}, 600);
-	} else {
-		const m = /^127\\.0\\.0\\.1:(\\d+):127\\.0\\.0\\.1:(\\d+)$/.exec(spec);
-		const srv = net.createServer(c => {
-			const up = net.createConnection({ host: '127.0.0.1', port: Number(m[2]) });
-			c.pipe(up); up.pipe(c);
-			c.on('error', () => up.destroy());
-			up.on('error', () => c.destroy());
-		});
-		setTimeout(() => {
-			srv.listen(Number(m[1]), '127.0.0.1', () => {
-				const port = srv.address().port;
-				process.stderr.write('Allocated port ' + port + ' for remote forward to 127.0.0.1:' + m[2] + '\\n');
-			});
-		}, 150);
-		process.on('SIGTERM', () => srv.close(() => process.exit(0)));
-	}
-} else {
-	const child = cp.spawn('sh', ['-c', remoteCmd], { stdio: 'inherit' });
-	child.on('exit', code => process.exit(code ?? 1));
-}
-`);
-		const localServer = net.createServer(socket => {
-			socket.once('data', d => socket.end(`ok:${d.toString('utf8').trim()}\n`));
-		});
-		await new Promise<void>(resolve => localServer.listen(0, '127.0.0.1', resolve));
-		const localPort = (localServer.address() as net.AddressInfo).port;
-		try {
-			const target = makeTarget('slow-no-uds-host', { sshExecutable: slowSsh, remoteHome: fakeHome });
-			const handle = await ensureRemoteControlReverseBridge(target, localPort);
-			assert.equal(handle.remoteSocketPath, undefined, 'Must NOT falsely report UDS ready at 450ms when sshd rejects UDS at 600ms');
-			assert.ok(handle.remotePort > 0, 'Must cleanly fall back to verified TCP reverse port');
-
-			// Also verify openRemoteControlReverseBridge rejects (instead of resolving dead UDS with 0) when UDS hangs past timeoutMs without __AEX_BRIDGE_READY__ (#67 P1-3)
-			const hangSsh = writeExecutable(path.join(slowDir, 'hang-ssh'), '#!/bin/sh\nsleep 5\n');
-			const hangTarget = makeTarget('hang-uds-host', { sshExecutable: hangSsh, remoteHome: fakeHome });
-			await assert.rejects(
-				() => openRemoteControlReverseBridge(hangTarget, localPort, { remoteSocketPath: path.join(fakeHome, 'dead.sock'), timeoutMs: 120 }),
-				/Timed out establishing SSH reverse control bridge/,
-			);
-		} finally {
-			disposeAllRemoteControlBridges();
-			await new Promise<void>(resolve => localServer.close(() => resolve()));
-			fs.rmSync(slowDir, { recursive: true, force: true });
-		}
 	});
 });
 

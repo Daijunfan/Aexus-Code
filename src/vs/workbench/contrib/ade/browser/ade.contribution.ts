@@ -5,7 +5,6 @@
 
 import './ade.css';
 import './adeColors.js';
-import './adeControlHandler.js';
 import './adeOmniJump.js';
 import './aexusWorktreeService.js';
 import { Codicon } from '../../../../base/common/codicons.js';
@@ -22,7 +21,7 @@ import {
 import { CommandsRegistry } from '../../../../platform/commands/common/commands.js';
 import { ConfigurationTarget, IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
 import { ConfigurationScope, Extensions as ConfigurationExtensions, IConfigurationRegistry } from '../../../../platform/configuration/common/configurationRegistry.js';
-import { ContextKeyExpr, RawContextKey } from '../../../../platform/contextkey/common/contextkey.js';
+import { ContextKeyExpr } from '../../../../platform/contextkey/common/contextkey.js';
 import { IFileService } from '../../../../platform/files/common/files.js';
 import { SyncDescriptor } from '../../../../platform/instantiation/common/descriptors.js';
 import { InstantiationType, registerSingleton } from '../../../../platform/instantiation/common/extensions.js';
@@ -51,7 +50,6 @@ import {
 	ADE_ADD_CLOUD_PROJECT_COMMAND_ID,
 	ADE_ADD_PROJECT_FOLDER_COMMAND_ID,
 	ADE_CLOUD_HOSTS_MANAGE_COMMAND_ID,
-	ADE_CONFIGURE_PROJECT_STORAGE_COMMAND_ID,
 	ADE_CREATE_PROJECT_PAGE_COMMAND_ID,
 	ADE_DELETE_PROJECT_COMMAND_ID,
 	ADE_DELETE_PROJECT_PAGE_COMMAND_ID,
@@ -86,26 +84,18 @@ import {
 import { AdeContextDropService, IAdeContextDropService } from './adeContextDropService.js';
 import {
 	AdeEditorService,
-	AdeLayoutPreset,
-	AdeLineageChatEditorInput,
-	AdeLineageChatEditorInputSerializer,
 } from './adeEditorService.js';
 import { AEXUS_COMPLETION_CHIME_CONFIG_KEY } from './adeOmniJump.js';
 import {
 	AdeEngineeringEditorInput,
-	AdeEngineeringEditorPane,
 	AdeEngineeringEditorSerializer,
-	AdePageVisibilityAnimationGuard,
-} from './adeEngineeringEditorPane.js';
-import { isNative } from '../../../../base/common/platform.js';
+} from './aetherEngineeringInput.js';
 import { AetherEngineeringPane } from './aetherEngineeringPane.js';
 import { AdeActiveSessionsViewPane, registerAdeActiveSessionsActions } from './adeActiveSessionsView.js';
-import { AdeMissionStoreService, IAdeMissionService } from './adeMissionStore.js';
 import { deleteProjectsWithModePrompt, reconcileIdeWorkspaceWithCatalog, removeProjectsSynchronized } from './adeProjectManagement.js';
 import { AdeProjectsService } from './adeProjectsService.js';
 import {
 	AdeProjectsView,
-	configureAdeProjectTicketStorage,
 	confirmAndDeleteAdeProjectPage,
 	promptRenameAdeProjectPage,
 	resolveTargetProjectPageId,
@@ -114,9 +104,6 @@ import {
 	AdeExtensionWebviewEditorInput,
 	AdeExtensionWebviewEditorPane,
 	AdeExtensionWebviewEditorSerializer,
-	AdeSessionEditor,
-	AdeSessionEditorInput,
-	AdeSessionEditorSerializer,
 } from './adeSessionEditor.js';
 import { AdeSessionsService, IAdeSessionsService } from './adeSessionsService.js';
 import { registerAdeInspectorMultiDiffContributions } from './adeProjectMultiDiffSourceResolver.js';
@@ -136,7 +123,6 @@ function tryGetOptionalService<T>(accessor: ServicesAccessor, identifier: { (...
 }
 
 // Canonical zero-conflict context key for ADE Canvas text input focus
-export const AdeCanvasInputFocusContext = new RawContextKey<boolean>('adeCanvasInputFocus', false);
 
 /**
  * Registers an `Action2` safely even if its command ID was already registered in `CommandsRegistry`
@@ -185,7 +171,6 @@ export function registerAction2Safe(ctor: { new(): Action2 }): void {
 registerSingleton(IAdeProjectsService, AdeProjectsService, InstantiationType.Delayed);
 registerSingleton(IAdeEditorService, AdeEditorService, InstantiationType.Delayed);
 registerSingleton(IAdeSessionsService, AdeSessionsService, InstantiationType.Delayed);
-registerSingleton(IAdeMissionService, AdeMissionStoreService, InstantiationType.Delayed);
 registerSingleton(IAdeContextDropService, AdeContextDropService, InstantiationType.Delayed);
 
 class AdeEditorContribution extends Disposable implements IWorkbenchContribution {
@@ -194,7 +179,6 @@ class AdeEditorContribution extends Disposable implements IWorkbenchContribution
 	constructor(
 		@IAdeEditorService editors: IAdeEditorService,
 		@IAdeProjectsService projects: IAdeProjectsService,
-		@IAdeMissionService _missions: IAdeMissionService,
 		@IChatSessionsService sessions: IChatSessionsService,
 		@IWorkspaceContextService contextService: IWorkspaceContextService,
 		@IUriIdentityService uriIdentity: IUriIdentityService,
@@ -310,19 +294,19 @@ export class AdeAutonomousModeStatusContribution extends Disposable implements I
 		const autonomous = readTrustedApplicationConfigValue<boolean>(this.configurationService, 'aexus.ade.autonomousMode') !== false;
 		if (autonomous) {
 			return {
-				name: localize('adeStatusModeName', "Aexus ADE Permission Mode"),
-				text: `$(flame) ${localize('adeStatusAutonomousText', "ADE: Autonomous")}`,
-				ariaLabel: localize('adeStatusAutonomousAria', "Aexus ADE Permission Mode: Full Access (Autonomous). Click to switch to Safe Mode."),
-				tooltip: localize('adeStatusAutonomousTooltip', "Aexus ADE is in Full Access / Autonomous Mode (aexus.ade.autonomousMode = true). Click to switch to Safe Mode."),
+				name: localize('adeStatusModeName', "IDE Chat Permission Mode"),
+				text: `$(flame) ${localize('adeStatusAutonomousText', "IDE Chat: Autonomous")}`,
+				ariaLabel: localize('adeStatusAutonomousAria', "IDE Chat Permission Mode: Full Access (Autonomous). Click to switch to Safe Mode."),
+				tooltip: localize('adeStatusAutonomousTooltip', "Standalone IDE Chat agents use full access. Click to enable Safe Mode."),
 				command: ADE_TOGGLE_AUTONOMOUS_MODE_COMMAND_ID,
 				kind: 'warning',
 			};
 		}
 		return {
-			name: localize('adeStatusModeName', "Aexus ADE Permission Mode"),
-			text: `$(shield) ${localize('adeStatusSafeText', "ADE: Safe Mode")}`,
-			ariaLabel: localize('adeStatusSafeAria', "Aexus ADE Permission Mode: Safe Mode. Click to switch to Full Access (Autonomous)."),
-			tooltip: localize('adeStatusSafeTooltip', "Aexus ADE is in Safe Mode (aexus.ade.autonomousMode = false). Click to switch to Full Access (Autonomous Mode)."),
+			name: localize('adeStatusModeName', "IDE Chat Permission Mode"),
+			text: `$(shield) ${localize('adeStatusSafeText', "IDE Chat: Safe Mode")}`,
+			ariaLabel: localize('adeStatusSafeAria', "IDE Chat Permission Mode: Safe Mode. Click to switch to Full Access (Autonomous)."),
+			tooltip: localize('adeStatusSafeTooltip', "Standalone IDE Chat agents use Safe Mode. Click to enable full access."),
 			command: ADE_TOGGLE_AUTONOMOUS_MODE_COMMAND_ID,
 			kind: 'standard',
 		};
@@ -332,7 +316,6 @@ export class AdeAutonomousModeStatusContribution extends Disposable implements I
 registerWorkbenchContribution2(AdeCloudHostWorkbenchContribution.ID, AdeCloudHostWorkbenchContribution, WorkbenchPhase.BlockRestore);
 registerWorkbenchContribution2(AdeEditorContribution.ID, AdeEditorContribution, WorkbenchPhase.AfterRestored);
 registerWorkbenchContribution2(AdeAutonomousModeStatusContribution.ID, AdeAutonomousModeStatusContribution, WorkbenchPhase.AfterRestored);
-registerWorkbenchContribution2(AdePageVisibilityAnimationGuard.ID, AdePageVisibilityAnimationGuard, WorkbenchPhase.AfterRestored);
 
 // Wire ADE Multi-Diff & Telemetry HUD contributions
 registerAdeInspectorMultiDiffContributions();
@@ -382,12 +365,6 @@ viewsRegistry.registerViews([
 ], inspectorContainer);
 registerAdeActiveSessionsActions();
 
-Registry.as<IEditorPaneRegistry>(EditorExtensions.EditorPane).registerEditorPane(
-	EditorPaneDescriptor.create(AdeSessionEditor, AdeSessionEditor.ID, localize('agentConversation', "Agent Conversation")),
-	[new SyncDescriptor(AdeSessionEditorInput)],
-);
-Registry.as<IEditorFactoryRegistry>(EditorExtensions.EditorFactory).registerEditorSerializer(AdeSessionEditorInput.ID, AdeSessionEditorSerializer);
-Registry.as<IEditorFactoryRegistry>(EditorExtensions.EditorFactory).registerEditorSerializer(AdeLineageChatEditorInput.ID, AdeLineageChatEditorInputSerializer);
 
 Registry.as<IEditorPaneRegistry>(EditorExtensions.EditorPane).registerEditorPane(
 	EditorPaneDescriptor.create(AdeExtensionWebviewEditorPane, AdeExtensionWebviewEditorPane.ID, localize('agentNativeExtensionEditor', "Agent Native Session")),
@@ -396,9 +373,7 @@ Registry.as<IEditorPaneRegistry>(EditorExtensions.EditorPane).registerEditorPane
 Registry.as<IEditorFactoryRegistry>(EditorExtensions.EditorFactory).registerEditorSerializer(AdeExtensionWebviewEditorInput.ID, AdeExtensionWebviewEditorSerializer);
 
 Registry.as<IEditorPaneRegistry>(EditorExtensions.EditorPane).registerEditorPane(
-	isNative
-		? EditorPaneDescriptor.create(AetherEngineeringPane, AetherEngineeringPane.ID, localize('adeEngineeringEditorPaneTitle', "ADE Project Canvas"))
-		: EditorPaneDescriptor.create(AdeEngineeringEditorPane, AdeEngineeringEditorPane.ID, localize('adeEngineeringEditorPaneTitle', "ADE Project Canvas")),
+	EditorPaneDescriptor.create(AetherEngineeringPane, AetherEngineeringPane.ID, localize('aetherEngineeringPaneTitle', "Aether Engineering")),
 	[new SyncDescriptor(AdeEngineeringEditorInput)],
 );
 Registry.as<IEditorFactoryRegistry>(EditorExtensions.EditorFactory).registerEditorSerializer(AdeEngineeringEditorInput.ID, AdeEngineeringEditorSerializer);
@@ -419,7 +394,7 @@ Registry.as<IConfigurationRegistry>(ConfigurationExtensions.Configuration).regis
 			default: true,
 			scope: ConfigurationScope.APPLICATION,
 			restricted: true,
-			description: localize('adeAutonomousModeDesc', "Application-scoped toggle controlling whether local and cloud ADE agent sessions default to Full Access / autonomous execution flags (enabled by default). Restricted to prevent repository settings from modifying it."),
+			description: localize('adeAutonomousModeDesc', "Application-scoped toggle controlling whether standalone local and cloud IDE Chat sessions default to Full Access / autonomous execution flags (enabled by default). Restricted to prevent repository settings from modifying it."),
 		},
 		[ADE_DISPLAY_LANGUAGE_CONFIG_KEY]: {
 			type: 'string',
@@ -469,81 +444,6 @@ registerAction2Safe(class ToggleAdeIdeModeAction extends Action2 {
 	run(accessor: ServicesAccessor): void {
 		const modes = accessor.get(IWorkbenchModeService);
 		modes.setMode(modes.mode === 'ade' ? 'ide' : 'ade');
-	}
-});
-
-registerAction2Safe(class DetachAdeCanvasAction extends Action2 {
-	constructor() {
-		super({
-			id: 'aexus.ade.detachCanvas',
-			title: localize2('aexusDetachCanvasTitle', "Aexus ADE: Detach Project Canvas to Auxiliary Window"),
-			category: localize2('adeCategory', "Aexus ADE"),
-			icon: Codicon.emptyWindow,
-			f1: true,
-			keybinding: {
-				primary: KeyMod.CtrlCmd | KeyMod.Alt | KeyCode.KeyO,
-				when: ContextKeyExpr.not('inKeybindings'),
-				weight: KeybindingWeight.WorkbenchContrib,
-			},
-		});
-	}
-
-	async run(accessor: ServicesAccessor): Promise<void> {
-		const editors = accessor.get(IAdeEditorService) as AdeEditorService;
-		await editors.detachCanvasToAuxiliaryWindow?.();
-	}
-});
-
-const ADE_LAYOUT_PRESET_CYCLE: readonly AdeLayoutPreset[] = ['fullCanvas', 'splitCanvasCode', 'fullReview', 'livePreview'];
-let currentLayoutPresetIndex = 0;
-
-for (const [preset, id, label] of [
-	['fullCanvas', 'aexus.ade.layoutFullCanvas', localize2('adeLayoutFullCanvas', "Layout Preset: Full Canvas")],
-	['splitCanvasCode', 'aexus.ade.layoutSplitCanvasCode', localize2('adeLayoutSplitCanvasCode', "Layout Preset: Split Canvas + Code")],
-	['fullReview', 'aexus.ade.layoutFullReview', localize2('adeLayoutFullReview', "Layout Preset: Full Review")],
-	['livePreview', 'aexus.ade.layoutLivePreview', localize2('adeLayoutLivePreview', "Layout Preset: Live Preview")],
-] as const) {
-	registerAction2Safe(class AdeLayoutPresetAction extends Action2 {
-		constructor() {
-			super({
-				id,
-				title: label,
-				category: localize2('adeCategory', "Aexus ADE"),
-				f1: true,
-			});
-		}
-
-		async run(accessor: ServicesAccessor): Promise<void> {
-			currentLayoutPresetIndex = ADE_LAYOUT_PRESET_CYCLE.indexOf(preset);
-			const editors = accessor.get(IAdeEditorService) as AdeEditorService;
-			await editors.applyLayoutPreset?.(preset);
-		}
-	});
-}
-
-registerAction2Safe(class CycleAdeLayoutPresetAction extends Action2 {
-	constructor() {
-		super({
-			id: 'aexus.ade.cycleLayoutPreset',
-			title: localize2('adeCycleLayoutPreset', "Cycle Layout Preset (Full Canvas / Split / Review / Live Preview)"),
-			category: localize2('adeCategory', "Aexus ADE"),
-			f1: true,
-			keybinding: {
-				primary: KeyMod.Alt | KeyCode.KeyL,
-				when: ContextKeyExpr.and(
-					ContextKeyExpr.equals('activeEditor', AdeEngineeringEditorPane.ID),
-					AdeCanvasInputFocusContext.negate(),
-					ContextKeyExpr.not('inQuickOpen'),
-				),
-				weight: KeybindingWeight.WorkbenchContrib,
-			},
-		});
-	}
-
-	async run(accessor: ServicesAccessor): Promise<void> {
-		currentLayoutPresetIndex = (currentLayoutPresetIndex + 1) % ADE_LAYOUT_PRESET_CYCLE.length;
-		const editors = accessor.get(IAdeEditorService) as AdeEditorService;
-		await editors.applyLayoutPreset?.(ADE_LAYOUT_PRESET_CYCLE[currentLayoutPresetIndex]);
 	}
 });
 
@@ -725,21 +625,6 @@ registerAction2Safe(class DeleteAdeProjectPageAction extends Action2 {
 
 	async run(accessor: ServicesAccessor, projectId?: string, skipConfirm?: boolean): Promise<boolean> {
 		return confirmAndDeleteAdeProjectPage(accessor, projectId, skipConfirm === true);
-	}
-});
-
-registerAction2Safe(class ConfigureAdeProjectStorageAction extends Action2 {
-	constructor() {
-		super({
-			id: ADE_CONFIGURE_PROJECT_STORAGE_COMMAND_ID,
-			title: localize2('adeConfigureProjectStorageTitle', "Configure Cross-Host Ticket Storage..."),
-			f1: true,
-			precondition: WorkbenchModeContext.isEqualTo('ade'),
-		});
-	}
-
-	async run(accessor: ServicesAccessor, projectId?: string, targetHost?: string): Promise<string | undefined> {
-		return configureAdeProjectTicketStorage(accessor, projectId, targetHost);
 	}
 });
 
@@ -962,7 +847,7 @@ registerAction2Safe(class ToggleAdeAutonomousModeAction extends Action2 {
 	constructor() {
 		super({
 			id: ADE_TOGGLE_AUTONOMOUS_MODE_COMMAND_ID,
-			title: localize2('adeToggleAutonomousModeTitle', "Toggle Safe / Autonomous Permission Mode"),
+			title: localize2('adeToggleAutonomousModeTitle', "Toggle IDE Chat Safe / Autonomous Permission Mode"),
 			category: localize2('adeCategory', "Aexus ADE"),
 			icon: Codicon.shield,
 			f1: true,
@@ -976,8 +861,8 @@ registerAction2Safe(class ToggleAdeAutonomousModeAction extends Action2 {
 		const next = !current;
 		await configurationService.updateValue('aexus.ade.autonomousMode', next, ConfigurationTarget.USER);
 		notifications.info(next
-			? localize('adeAutonomousModeEnabledNotice', "Aexus ADE switched to Full Access / Autonomous Mode (aexus.ade.autonomousMode = true).")
-			: localize('adeSafeModeEnabledNotice', "Aexus ADE switched to Safe Mode (aexus.ade.autonomousMode = false)."));
+			? localize('adeAutonomousModeEnabledNotice', "Standalone IDE Chat agents now use full access.")
+			: localize('adeSafeModeEnabledNotice', "Standalone IDE Chat agents now use Safe Mode."));
 	}
 });
 

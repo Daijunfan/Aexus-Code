@@ -38,7 +38,7 @@ import {
 	sanitizeSshAlias,
 	toRemoteNativePath,
 } from '../common/adeCloudHosts.js';
-import { stripAdeControlEnv } from '../common/adeControl.js';
+import { stripAgentControlEnv } from '../common/adeEnv.js';
 import { resolveDefaultVsCodePaths } from './vscodeConfigMigration.js';
 
 export interface IAdeCloudHostNodeServiceOptions {
@@ -1536,7 +1536,7 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 			const child = spawn(this.sshExecutable, exitArgs, {
 				windowsHide: true,
 				stdio: 'ignore',
-				env: { ...stripAdeControlEnv(process.env), SSH_ASKPASS_REQUIRE: 'never', DISPLAY: '' },
+				env: { ...stripAgentControlEnv(process.env), SSH_ASKPASS_REQUIRE: 'never', DISPLAY: '' },
 			});
 			const timer = setTimeout(() => {
 				try { child.kill('SIGKILL'); } catch { /* ignore */ }
@@ -1586,7 +1586,7 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 				windowsHide: true,
 				stdio: ['pipe', 'pipe', 'pipe'],
 				env: {
-					...stripAdeControlEnv(process.env),
+					...stripAgentControlEnv(process.env),
 					SSH_ASKPASS_REQUIRE: 'never',
 					DISPLAY: '',
 				},
@@ -2749,7 +2749,7 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 			].join(' ');
 
 			const env = {
-				...stripAdeControlEnv(process.env),
+				...stripAgentControlEnv(process.env),
 				SSH_ASKPASS_REQUIRE: 'never',
 				DISPLAY: '',
 			};
@@ -3319,7 +3319,7 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 			const child = spawn(this.sshExecutable, args, {
 				windowsHide: true,
 				stdio: ['ignore', 'ignore', 'pipe'],
-				env: { ...stripAdeControlEnv(process.env), SSH_ASKPASS_REQUIRE: 'never', DISPLAY: '' },
+				env: { ...stripAgentControlEnv(process.env), SSH_ASKPASS_REQUIRE: 'never', DISPLAY: '' },
 			});
 			let stderr = '';
 			child.stderr.setEncoding('utf8');

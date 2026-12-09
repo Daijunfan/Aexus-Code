@@ -4,7 +4,6 @@
  *--------------------------------------------------------------------------------------------*/
 
 import assert from 'assert';
-import { Emitter } from '../../../../../base/common/event.js';
 import { DisposableStore } from '../../../../../base/common/lifecycle.js';
 import { URI } from '../../../../../base/common/uri.js';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
@@ -42,10 +41,8 @@ import {
 	updateEngineOrderForProject,
 } from '../../../workbenchMode/browser/ideSessionsView.js';
 import { AdeContextDropService } from '../../browser/adeContextDropService.js';
-import { AdeSessionEditor, AdeSessionEditorInput } from '../../browser/adeSessionEditor.js';
-import { IAdeAgent, IAdeEditorService, IAdeProjectsService } from '../../common/ade.js';
 
-suite('P0-B Workbench Shell, Header Leak Fix, WorkingSet Cleanup & Context Drop', () => {
+suite('Workbench shell, working sets and context drop', () => {
 	const disposables = new DisposableStore();
 	teardown(() => disposables.clear());
 	ensureNoDisposablesAreLeakedInTestSuite();
@@ -69,85 +66,6 @@ suite('P0-B Workbench Shell, Header Leak Fix, WorkingSet Cleanup & Context Drop'
 
 		assert.strictEqual(removed, 2);
 		assert.deepStrictEqual(deleted, ['ws-old-1', 'ws-old-2']);
-	});
-
-	test('AdeSessionEditor renderLineageHeader clears headerDisposables on repeated updates (no listener leak)', () => {
-		const onDidChange = disposables.add(new Emitter<'order' | 'selection' | void>());
-		const projectUri = URI.file('/tmp/demo-project');
-		const supervisor: IAdeAgent = {
-			id: 'boss',
-			projectId: 'p1',
-			projectUri,
-			label: 'Lead Architect',
-			level: 1,
-			isTopRole: true,
-			roleSummary: 'Lead',
-			host: 'local',
-			engine: 'claude',
-			model: 'sonnet',
-			effort: 'medium',
-			sessionPhase: 'started',
-			sessionStarted: true,
-			status: 'idle',
-			session: { engineId: 'claude', resource: URI.parse('aexus-claude://p1/boss') },
-		};
-		const worker: IAdeAgent = {
-			...supervisor,
-			id: 'dev',
-			parentId: 'boss',
-			label: 'Backend Dev',
-			level: 2,
-			isTopRole: false,
-			session: { engineId: 'claude', resource: URI.parse('aexus-claude://p1/dev') },
-		};
-
-		const focusCalls: Array<{ projectId: string; focusNodeId?: string }> = [];
-		const projectsStub = {
-			agents: [supervisor, worker],
-			onDidChange: onDidChange.event,
-			getAgent: (id: string) => (id === 'boss' ? supervisor : id === 'dev' ? worker : undefined),
-			getProjectPage: () => ({ projectId: 'p1', folderId: 'f1', folderUri: projectUri, name: 'Demo', sortOrder: 0, createdAt: 0, updatedAt: 0 }),
-			getProjectName: () => 'Demo',
-		} as unknown as IAdeProjectsService;
-
-		const adeEditorsStub = {
-			openProjectPage: async (projectId: string, opts?: { focusNodeId?: string }) => {
-				focusCalls.push({ projectId, focusNodeId: opts?.focusNodeId });
-			},
-			openAgent: async () => undefined,
-		} as unknown as IAdeEditorService;
-
-		const instantiationService = disposables.add(new TestInstantiationService());
-		instantiationService.stub(IAdeProjectsService, projectsStub);
-		instantiationService.stub(IAdeEditorService, adeEditorsStub);
-
-		const parent = document.createElement('div');
-		const editor = disposables.add(new AdeSessionEditor(
-			{} as never,
-			{} as never,
-			{ getColorTheme: () => ({}), onDidColorThemeChange: () => ({ dispose() { } }) } as never,
-			{ onWillSaveState: () => ({ dispose() { } }), get: () => undefined, store: () => undefined } as never,
-			projectsStub,
-			instantiationService as unknown as IInstantiationService,
-		));
-		(editor as unknown as { createEditor(p: HTMLElement): void }).createEditor(parent);
-
-		const input = disposables.add(new AdeSessionEditorInput('dev', 'p1', projectsStub));
-		(editor as unknown as { renderSessionInput(i: AdeSessionEditorInput): void }).renderSessionInput(input);
-
-		// Trigger multiple project change re-renders
-		onDidChange.fire();
-		onDidChange.fire();
-		onDidChange.fire();
-
-		const ancestorBtn = parent.querySelector<HTMLButtonElement>('button.ade-session-crumb.ancestor');
-		assert.ok(ancestorBtn, 'Expected clickable ancestor breadcrumb button');
-		ancestorBtn.click();
-		assert.strictEqual(focusCalls.length, 1, 'Ancestor click must fire exactly once without leaked listeners');
-		assert.deepStrictEqual(focusCalls[0], { projectId: 'p1', focusNodeId: 'boss' });
-
-		const quickBtns = parent.querySelectorAll('button.ade-session-quick-btn');
-		assert.strictEqual(quickBtns.length, 4, 'Expected 4 quick action buttons in session header');
 	});
 
 	test('AdeContextDropService attaches to visible native IChatWidget and falls back to clipboard when none visible', async () => {

@@ -19,7 +19,7 @@ import { IThemeService } from '../../../../platform/theme/common/themeService.js
 import { IUriIdentityService } from '../../../../platform/uriIdentity/common/uriIdentity.js';
 import { IExtensionService } from '../../../services/extensions/common/extensions.js';
 import { IChatSessionItem, IChatSessionsService } from '../../chat/common/chatSessionsService.js';
-import { IAdeSession, normalizeAdeShortEngineId } from '../common/ade.js';
+import { IAdeSession, isStandaloneAgentSessionResource, normalizeAdeShortEngineId } from '../common/ade.js';
 
 export interface IAdeEngine {
 	readonly id: string;
@@ -107,7 +107,7 @@ interface IBuiltinEngine {
 }
 
 function isSupportedContributionType(type: string): boolean {
-	if (type === 'local' || type === 'openai-codex') {
+	if (type === 'local' || type === 'openai-codex' || type === 'aether-session') {
 		return false;
 	}
 	if (type.startsWith('aexus-')) {
@@ -365,23 +365,24 @@ export class AdeSessionsService implements IAdeSessionsService {
 	}
 
 	async getHistory(resource: URI): Promise<IAdeSessionHistoryResponse | undefined> {
+		if (!isStandaloneAgentSessionResource(resource)) { return undefined; }
 		return this.commands.executeCommand<IAdeSessionHistoryResponse>('aexus.agentEngines.history', resource).catch(() => undefined);
 	}
 
 	async rename(session: IAdeSession, label: string): Promise<void> {
-		if (session.engineId.startsWith('aexus-')) {
+		if (isStandaloneAgentSessionResource(session.resource)) {
 			await this.commands.executeCommand('aexus.agentEngines.rename', session.resource, label);
 		}
 	}
 
 	async delete(session: IAdeSession): Promise<void> {
-		if (session.engineId.startsWith('aexus-')) {
+		if (isStandaloneAgentSessionResource(session.resource)) {
 			await this.commands.executeCommand('aexus.agentEngines.delete', session.resource);
 		}
 	}
 
 	async stop(session: IAdeSession, options?: { readonly hostAlias?: string }): Promise<void> {
-		if (session.engineId.startsWith('aexus-')) {
+		if (isStandaloneAgentSessionResource(session.resource)) {
 			await this.commands.executeCommand('aexus.agentEngines.killSession', session.resource, options).catch(() => undefined);
 		}
 	}
@@ -395,14 +396,14 @@ export class AdeSessionsService implements IAdeSessionsService {
 	}
 
 	async getSessionInfo(session: IAdeSession): Promise<{ nativeId?: string; provisional?: boolean; unmaterialized?: boolean; engine?: string } | undefined> {
-		if (!session.engineId.startsWith('aexus-')) {
+		if (!isStandaloneAgentSessionResource(session.resource)) {
 			return undefined;
 		}
 		return this.commands.executeCommand<{ nativeId?: string; provisional?: boolean; unmaterialized?: boolean; engine?: string }>('aexus.agentEngines.info', session.resource).catch(() => undefined);
 	}
 
 	async prefetch(session: IAdeSession): Promise<void> {
-		if (!session.engineId.startsWith('aexus-')) {
+		if (!isStandaloneAgentSessionResource(session.resource)) {
 			return;
 		}
 		await this.commands.executeCommand('aexus.agentEngines.prefetch', session.resource).catch(() => undefined);

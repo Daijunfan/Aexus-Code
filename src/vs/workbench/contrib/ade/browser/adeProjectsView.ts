@@ -32,7 +32,6 @@ import {
 	isCloudProjectUri,
 	resolveAdeOsIconKind,
 } from '../../../../platform/ade/common/adeCloudHosts.js';
-import { IAdeControlCenterService } from '../../../../platform/ade/common/adeControlCenterIpc.js';
 import { CommandsRegistry, ICommandService } from '../../../../platform/commands/common/commands.js';
 import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
 import { IContextKeyService } from '../../../../platform/contextkey/common/contextkey.js';
@@ -45,7 +44,7 @@ import { IKeybindingService } from '../../../../platform/keybinding/common/keybi
 import { WorkbenchAsyncDataTree } from '../../../../platform/list/browser/listService.js';
 import { INotificationService } from '../../../../platform/notification/common/notification.js';
 import { IOpenerService } from '../../../../platform/opener/common/opener.js';
-import { IQuickInputService, IQuickPickItem } from '../../../../platform/quickinput/common/quickInput.js';
+import { IQuickInputService } from '../../../../platform/quickinput/common/quickInput.js';
 import { IThemeService } from '../../../../platform/theme/common/themeService.js';
 import { IUriIdentityService } from '../../../../platform/uriIdentity/common/uriIdentity.js';
 import { IWorkspaceContextService } from '../../../../platform/workspace/common/workspace.js';
@@ -63,7 +62,6 @@ import {
 	ADE_ADD_CLOUD_PROJECT_COMMAND_ID,
 	ADE_ADD_PROJECT_FOLDER_COMMAND_ID,
 	ADE_CLOUD_HOSTS_MANAGE_COMMAND_ID,
-	ADE_CONFIGURE_PROJECT_STORAGE_COMMAND_ID,
 	ADE_CREATE_PROJECT_PAGE_COMMAND_ID,
 	ADE_DELETE_PROJECT_COMMAND_ID,
 	ADE_DELETE_PROJECT_PAGE_COMMAND_ID,
@@ -162,103 +160,6 @@ export async function promptRenameAdeProjectPage(
  * View-independent helper for configuring cross-host Ticket storage on a Project Page.
  * Works identically whether the left `AdeProjectsView` sidebar is expanded, collapsed (`Cmd+B`), or unmounted.
  */
-export async function configureAdeProjectTicketStorage(
-	accessor: ServicesAccessor,
-	rawProjectId?: unknown,
-	rawTargetHost?: unknown,
-): Promise<string | undefined> {
-	const projects = accessor.get(IAdeProjectsService);
-	const editors = tryGetService(accessor, IAdeEditorService);
-	const controlCenter = tryGetService(accessor, IAdeControlCenterService);
-	const projectId = resolveTargetProjectPageId(projects, editors, rawProjectId);
-	if (!projectId || !controlCenter) {
-		return undefined;
-	}
-	if (typeof rawTargetHost === 'string' && rawTargetHost.trim()) {
-		const explicitHost = rawTargetHost.trim();
-		await controlCenter.uiConfigureProjectTicketStorage(projectId, explicitHost);
-		return explicitHost;
-	}
-	const quickInputService = tryGetService(accessor, IQuickInputService);
-	if (!quickInputService) {
-		return undefined;
-	}
-	const cloudHostService = tryGetService(accessor, IAdeCloudHostBackendService);
-	const notificationService = tryGetService(accessor, INotificationService);
-	const [snap, cloudHosts] = await Promise.all([
-		controlCenter.getProjectSnapshot(projectId).catch(() => undefined),
-		cloudHostService ? cloudHostService.listHosts().catch(() => [] as readonly IAdeCloudHost[]) : Promise.resolve([] as readonly IAdeCloudHost[]),
-	]);
-	if (!snap) {
-		return undefined;
-	}
-	const currentHost = snap.meta.cross_host_ticket_storage || 'local';
-	type StoragePickItem = IQuickPickItem & { readonly targetHost: string };
-	const items: StoragePickItem[] = [
-		{
-			label: adeBi(localize('adeStorageLocalMac', "Local (This Mac)"), '本机 (Local Mac)'),
-			description: currentHost === 'local' ? adeBi(localize('adeCurrentDefaultBadge', "(Current)"), '(当前默认)') : '~/.aexus-code/ade-store',
-			iconClass: ThemeIcon.asClassName(Codicon.deviceDesktop),
-			targetHost: 'local',
-		},
-	];
-	const seenIps = new Set<string>(['local']);
-	for (const h of cloudHosts) {
-		const ip = h.hostName.trim();
-		if (!ip || seenIps.has(ip)) {
-			continue;
-		}
-		seenIps.add(ip);
-		items.push({
-			label: `${h.name || h.alias} (${ip})`,
-			description: currentHost === ip ? adeBi(localize('adeCurrentDefaultBadge', "(Current)"), '(当前默认)') : `${h.alias} · ~/.ade_store`,
-			iconClass: ThemeIcon.asClassName(Codicon.remote),
-			targetHost: ip,
-		});
-	}
-	for (const h of snap.hosts) {
-		if (!h.ip || seenIps.has(h.ip)) {
-			continue;
-		}
-		seenIps.add(h.ip);
-		items.push({
-			label: `${h.name || h.ssh_alias} (${h.ip})`,
-			description: currentHost === h.ip ? adeBi(localize('adeCurrentDefaultBadge', "(Current)"), '(当前默认)') : `${h.ssh_alias} · ~/.ade_store`,
-			iconClass: ThemeIcon.asClassName(Codicon.remote),
-			targetHost: h.ip,
-		});
-	}
-
-	const picked = await quickInputService.pick(items, {
-		title: adeBi(
-			localize('adeConfigureCrossHostStorageTitle', "Cross-Host Ticket Storage — {0}", snap.meta.name),
-			'跨机 Ticket 默认存储主机 — {0}',
-			snap.meta.name,
-		),
-		placeHolder: adeBi(
-			localize('adeConfigureCrossHostStoragePh', "Choose where cross-host Ticket details are stored (migrates active items safely in background)"),
-			'选择跨主机传递 Ticket 详述的默认存储位置（存量活跃条目将自动执行安全 CAS 搬迁）',
-		),
-		matchOnDescription: true,
-	});
-	if (!picked || picked.targetHost === currentHost) {
-		return undefined;
-	}
-	await controlCenter.uiConfigureProjectTicketStorage(projectId, picked.targetHost);
-	notificationService?.info(adeBi(
-		localize('adeConfiguredCrossHostStorageToast', "Updated cross-host Ticket storage for '{0}' to '{1}'.", snap.meta.name, picked.targetHost),
-		'已将「{0}」的跨机 Ticket 默认存储切换至 {1}。',
-		snap.meta.name,
-		picked.targetHost,
-	));
-	return picked.targetHost;
-}
-
-/**
- * View-independent helper that ALWAYS requires secondary `IDialogService.confirm` confirmation
- * (unless `skipConfirm === true`) before closing Project editors and deleting the Project Page,
- * even when triggered from the Command Palette while the left sidebar is collapsed (`Cmd+B`).
- */
 export async function confirmAndDeleteAdeProjectPage(
 	accessor: ServicesAccessor,
 	rawProjectId?: unknown,
@@ -288,8 +189,8 @@ export async function confirmAndDeleteAdeProjectPage(
 				page.name,
 			),
 			detail: adeBi(
-				localize('adeConfirmDeleteProjectPageDetail', "This permanently deletes this Project's orchestration state, employee sessions, whiteboards, and Ticket store. Workspace source files in '{0}' are never deleted, and the folder stays in the sidebar.", formatProjectDisplayPath(page.folderUri)),
-				'此操作将销毁该 Project 页面的编排拓扑、员工会话进程、白板与 Ticket 存储文件；工作区源码目录「{0}」绝不会被改动，文件夹也将继续保留在左栏。',
+				localize('adeConfirmDeleteProjectPageDetail', "Aether will delete this project's organization, execution history, and whiteboard data. The workspace folder '{0}' will stay in the sidebar.", formatProjectDisplayPath(page.folderUri)),
+				'以太将删除此项目的组织、执行历史和白板数据。工作区目录「{0}」将保留在侧栏。',
 				formatProjectDisplayPath(page.folderUri),
 			),
 			primaryButton: adeBi(localize('adeConfirmDeleteProjectPageBtn', "&&Delete Project Page"), '删除 Project 页面(&&D)'),
@@ -1055,8 +956,8 @@ export class AdeProjectsView extends ViewPane {
 			'尚未添加工程文件夹',
 		)));
 		append(empty, $('div.ade-sidebar-empty-desc', {}, adeBi(
-			localize('adeNoFoldersEmptyDesc', "Add a local folder or connect an SSH Cloud Host folder, then create 1..N Project canvases inside it."),
-			'添加本机目录或 SSH 云主机目录，即可在其下创建任意多个 Project 编排画布页面。',
+			localize('adeNoFoldersEmptyDesc', "Add a local or SSH workspace folder to open its Aether projects."),
+			'添加本机或 SSH 云主机目录，即可打开其中的以太项目。',
 		)));
 		const emptyAddBtn = append(empty, $('button.ade-deck-action-btn.primary', { type: 'button' }, $('span', {}, adeBi(
 			localize('adeEmptyAddFolderAction', "Add Workspace Folder..."),
@@ -1433,11 +1334,6 @@ export class AdeProjectsView extends ViewPane {
 					label: adeBi(localize('adeCtxRenameProjectPage', "Rename Project Page (F2)"), '重命名 Project 页面 (F2)'),
 					run: () => this.startInlineRename(item.page.projectId),
 				}),
-				toAction({
-					id: 'ade.page.configureStorage',
-					label: adeBi(localize('adeCtxConfigureTicketStorage', "Configure Cross-Host Ticket Storage..."), '配置默认跨机 Ticket 存储主机...'),
-					run: () => this.configureProjectTicketStorage(item.page.projectId),
-				}),
 				new Separator(),
 				toAction({
 					id: 'ade.page.delete',
@@ -1502,9 +1398,6 @@ export class AdeProjectsView extends ViewPane {
 		await this.refresh();
 	}
 
-	async configureProjectTicketStorage(projectId: string, targetHost?: string): Promise<string | undefined> {
-		return this.instantiationService.invokeFunction(acc => configureAdeProjectTicketStorage(acc, projectId, targetHost));
-	}
 
 	async deleteProjectPageWithConfirm(projectId: string, skipConfirm = false): Promise<boolean> {
 		const deleted = await this.instantiationService.invokeFunction(acc => confirmAndDeleteAdeProjectPage(acc, projectId, skipConfirm));
@@ -1748,9 +1641,6 @@ registerCommandSafe(ADE_DELETE_PROJECT_PAGE_COMMAND_ID, (accessor: ServicesAcces
 	return confirmAndDeleteAdeProjectPage(accessor, rawProjectId, rawSkipConfirm === true);
 });
 
-registerCommandSafe(ADE_CONFIGURE_PROJECT_STORAGE_COMMAND_ID, (accessor: ServicesAccessor, rawProjectId?: unknown, rawTargetHost?: unknown) => {
-	return configureAdeProjectTicketStorage(accessor, rawProjectId, rawTargetHost);
-});
 
 registerCommandSafe(ADE_REMOVE_PROJECT_COMMAND_ID, (accessor: ServicesAccessor, rawTargets?: unknown) => {
 	const normalized = URI.isUri(rawTargets) || Array.isArray(rawTargets) ? rawTargets as URI | readonly URI[] : undefined;

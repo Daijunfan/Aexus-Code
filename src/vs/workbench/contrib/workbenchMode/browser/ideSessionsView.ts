@@ -717,6 +717,9 @@ export function filterPureNativeIdeSessions(
 	const seen = new Set<string>();
 	const filtered: IIdeNativeSessionItem[] = [];
 	for (const item of sessions) {
+		if (item.resource.scheme === 'aether-session') {
+			continue;
+		}
 		if (expectedProjectKey && normalizeIdeProjectKey(item.projectUri) !== expectedProjectKey) {
 			continue;
 		}

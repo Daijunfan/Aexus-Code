@@ -10,7 +10,6 @@ import * as net from 'node:net';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import * as zlib from 'node:zlib';
-import { ADE_SAFE_CLI_COMMANDS } from './engineAdapterHelpers.ts';
 
 export interface UriLike {
 	readonly scheme: string;
@@ -53,7 +52,7 @@ export function registerCloudTransportBridge(bridge: CloudTransportBridge): void
 	cloudTransportBridge = bridge;
 }
 
-import { stripAdeControlEnv } from './agentEnvIsolation';
+import { stripAdeControlEnv } from './agentEnvIsolation.ts';
 import { promisify } from 'node:util';
 
 const gunzipAsync = promisify(zlib.gunzip);
@@ -384,7 +383,6 @@ export function resolveDefaultSshExecutable(): string {
 
 export function clearCloudTransportCaches(authority?: string): void {
 	cacheEpoch++;
-	disposeAllRemoteControlBridges(authority);
 	if (!authority) {
 		hostTargetCache.clear();
 		remoteProbeCache.clear();
@@ -570,7 +568,6 @@ export function notifySystemResume(): void {
 			listener();
 		} catch { /* Never let one listener break others. */ }
 	}
-	void healAllRemoteControlBridges();
 }
 
 export function sanitizePersistentSessionId(raw: string): string {
@@ -726,9 +723,6 @@ export function buildPosixRemoteExecCommand(
 			lines.push(`export ${k}=${posixQuote(v)}`);
 		}
 	}
-	if (extraEnv?.ADE_REMOTE_CLI_BIN_DIR) {
-		lines.push(`[ -n "$ADE_AGENT_TOKEN" ] && [ -d "$ADE_REMOTE_CLI_BIN_DIR" ] && export PATH="$ADE_REMOTE_CLI_BIN_DIR:$PATH"`);
-	}
 	if (cwd?.trim()) {
 		const qCwd = posixQuote(cwd.trim());
 		lines.push(`cd -- ${qCwd} || { printf 'Remote directory not found or inaccessible: %s\\n' ${qCwd} >&2; exit 66; }`);
@@ -797,9 +791,6 @@ export function buildPosixRemoteExecCommand(
 			for (const [k, v] of inlineEntries) {
 				runnerLines.push(`export ${k}=${posixQuote(v)}`);
 			}
-		}
-		if (extraEnv?.ADE_REMOTE_CLI_BIN_DIR) {
-			runnerLines.push(`[ -n "$ADE_AGENT_TOKEN" ] && [ -d "$ADE_REMOTE_CLI_BIN_DIR" ] && export PATH="$ADE_REMOTE_CLI_BIN_DIR:$PATH"`);
 		}
 		if (cwd?.trim()) {
 			const qCwd = posixQuote(cwd.trim());
@@ -1015,9 +1006,6 @@ export function buildWindowsRemoteExecCommand(
 				psLines.push(`$env:${k} = ${psSingleQuote(v)}`);
 			}
 		}
-		if (extraEnv.ADE_REMOTE_CLI_BIN_DIR) {
-			psLines.push(`if ($env:ADE_AGENT_TOKEN -and (Test-Path -LiteralPath $env:ADE_REMOTE_CLI_BIN_DIR)) { $env:Path = "$env:ADE_REMOTE_CLI_BIN_DIR;$env:Path" }`);
-		}
 	}
 	if (cwd?.trim()) {
 		psLines.push(`Set-Location -LiteralPath ${psSingleQuote(cwd.trim())}`);
@@ -1120,19 +1108,6 @@ export function spawnRemoteEngine(
 	if (secretFile) {
 		remoteEnv.AEXUS_REMOTE_SECRET_ENV_FILE = secretFile;
 	}
-	if (env?.ADE_AGENT_TOKEN?.trim() || secretFile) {
-		const endpoint = env?.ADE_CONTROL_ENDPOINT?.trim();
-		const bridgeFile = env?.ADE_CONTROL_BRIDGE_FILE?.trim();
-		const remoteBinDir = env?.ADE_REMOTE_CLI_BIN_DIR?.trim();
-		if (endpoint || bridgeFile) {
-			if (env?.ADE_AGENT_TOKEN?.trim() && !secretFile) {
-				remoteEnv.ADE_AGENT_TOKEN = env.ADE_AGENT_TOKEN.trim();
-			}
-			if (endpoint) { remoteEnv.ADE_CONTROL_ENDPOINT = endpoint; }
-			if (bridgeFile) { remoteEnv.ADE_CONTROL_BRIDGE_FILE = bridgeFile; }
-			if (remoteBinDir) { remoteEnv.ADE_REMOTE_CLI_BIN_DIR = remoteBinDir; }
-		}
-	}
 	const remoteCmd = target.os === 'windows'
 		? buildWindowsRemoteExecCommand(executable, args, cwd, remoteEnv, options)
 		: buildPosixRemoteExecCommand(executable, args, cwd, remoteEnv, options);
@@ -1177,7 +1152,7 @@ export function spawnRemoteEngine(
 }
 
 /**
- * Stages sensitive environment variables (`ADE_AGENT_TOKEN`, `CLINE_API_KEY`, server passwords)
+ * Stages sensitive environment variables (engine API keys and server passwords)
  * into a `0600` one-shot file on the remote host over SSH stdin (NEVER in `argv`), returning the
  * remote file path to pass via `AEXUS_REMOTE_SECRET_ENV_FILE`.
  */
@@ -1475,19 +1450,6 @@ export async function captureRemoteEngine(
 	const secretFile = env?.AEXUS_REMOTE_SECRET_ENV_FILE?.trim();
 	if (secretFile) {
 		remoteEnv.AEXUS_REMOTE_SECRET_ENV_FILE = secretFile;
-	}
-	if (env?.ADE_AGENT_TOKEN?.trim() || secretFile) {
-		const endpoint = env?.ADE_CONTROL_ENDPOINT?.trim();
-		const bridgeFile = env?.ADE_CONTROL_BRIDGE_FILE?.trim();
-		const remoteBinDir = env?.ADE_REMOTE_CLI_BIN_DIR?.trim();
-		if (endpoint || bridgeFile) {
-			if (env?.ADE_AGENT_TOKEN?.trim() && !secretFile) {
-				remoteEnv.ADE_AGENT_TOKEN = env.ADE_AGENT_TOKEN.trim();
-			}
-			if (endpoint) { remoteEnv.ADE_CONTROL_ENDPOINT = endpoint; }
-			if (bridgeFile) { remoteEnv.ADE_CONTROL_BRIDGE_FILE = bridgeFile; }
-			if (remoteBinDir) { remoteEnv.ADE_REMOTE_CLI_BIN_DIR = remoteBinDir; }
-		}
 	}
 	const remoteCmd = target.os === 'windows'
 		? buildWindowsRemoteExecCommand(executable, args, cwd, remoteEnv)
@@ -2185,653 +2147,4 @@ export async function openRemotePortForward(
 		localUrl: `http://127.0.0.1:${localPort}`,
 		dispose: terminateTunnel,
 	};
-}
-
-export interface RemoteControlReverseBridgeHandle {
-	/** Allocated remote loopback TCP port (`0` when running over fixed remote Unix Domain Socket). */
-	readonly remotePort: number;
-	/** Fixed remote Unix Domain Socket path (`-R <remoteSocketPath>:127.0.0.1:<localPort>`) when supported by remote sshd. */
-	readonly remoteSocketPath?: string;
-	/** Remote JSON pointer file (`$HOME/.ade_store/_run/bridge-<hash>.json`) updated atomically on every connect/heal (zero secrets: `{ endpoint, updatedAt }`). */
-	readonly remoteBridgeMetaPath?: string;
-	readonly localPort: number;
-	readonly isAlive: () => boolean;
-	dispose(): void;
-}
-
-interface ReverseBridgeAutoHealEntry {
-	target: CloudHostTarget;
-	readonly localControlTcpPort: number;
-	readonly explicitRemoteBridgeMetaPath?: string;
-	lastRemotePort?: number;
-	lastRemoteSocketPath?: string;
-	lastRemoteBridgeMetaPath?: string;
-	preferUnixSocket: boolean;
-	disposed: boolean;
-	healTimer?: ReturnType<typeof setTimeout>;
-	healthyTimer?: ReturnType<typeof setTimeout>;
-	healAttempts: number;
-}
-
-const activeReverseControlBridges = new Map<string, RemoteControlReverseBridgeHandle>();
-const pendingReverseControlBridges = new Map<string, Promise<RemoteControlReverseBridgeHandle>>();
-const reverseBridgeAutoHealRegistry = new Map<string, ReverseBridgeAutoHealEntry>();
-const stagedRemoteCliShims = new Map<string, string>();
-const REVERSE_BRIDGE_HEAL_BACKOFFS_MS = [1_500, 3_000, 6_000, 12_000, 20_000, 30_000, 60_000];
-const MAX_REVERSE_BRIDGE_HEAL_ATTEMPTS = 20;
-const REMOTE_BRIDGE_READY_SENTINEL = '__ADE_BRIDGE_READY__';
-
-/**
- * Resolves the fixed remote Unix Domain Socket path (<= 92 bytes for `sockaddr_un`) and
- * atomic zero-secret bridge pointer metadata path (`$HOME/.ade_store/_run/bridge-<hash>.json`) on a Cloud Host.
- */
-async function resolveRemoteBridgePaths(
-	target: CloudHostTarget,
-	localControlTcpPort: number,
-	explicitMetaPath?: string,
-): Promise<{ readonly remoteSocketPath?: string; readonly remoteBridgeMetaPath?: string }> {
-	const bridgeTag = crypto.createHash('sha256').update(`${normalizeCloudAuthority(target.authority)}:${localControlTcpPort}`).digest('hex').slice(0, 10);
-	if (target.os === 'windows') {
-		if (explicitMetaPath?.trim()) {
-			return { remoteBridgeMetaPath: explicitMetaPath.trim() };
-		}
-		const home = target.remoteHome?.trim();
-		if (home) {
-			return { remoteBridgeMetaPath: `${home.replace(/[\\/]+$/, '')}\\.ade_store\\_run\\bridge-${bridgeTag}.json` };
-		}
-		const res = await execRemoteShell(target, '', 'Write-Output $env:USERPROFILE', { timeoutMs: 6_000 }).catch(() => undefined);
-		const detectedHome = res?.code === 0 ? res.stdout.toString('utf8').trim().split(/\r?\n/).pop()?.trim() : undefined;
-		return detectedHome ? { remoteBridgeMetaPath: `${detectedHome.replace(/[\\/]+$/, '')}\\.ade_store\\_run\\bridge-${bridgeTag}.json` } : {};
-	}
-	let home = target.remoteHome?.trim();
-	let uid = '';
-	let fstype = '';
-	const probeRes = await runSshCommand(
-		target,
-		`sh -c 'printf "%s|%s|%s\\n" "$HOME" "$(id -u 2>/dev/null || echo u)" "$(df -T "$HOME" 2>/dev/null | awk "NR==2{print \\$2}" || true)"'`,
-		{ timeoutMs: 6_000 },
-	).catch(() => undefined);
-	const line = probeRes?.code === 0 ? probeRes.stdout.toString('utf8').trim().split(/\r?\n/).pop() : undefined;
-	if (line) {
-		const [h, u, fsKind] = line.split('|');
-		home = home || h?.trim() || undefined;
-		uid = u?.trim() || '';
-		fstype = (fsKind?.trim() || '').toLowerCase();
-	}
-	if (!home) {
-		return explicitMetaPath?.trim() ? { remoteBridgeMetaPath: explicitMetaPath.trim() } : {};
-	}
-	const cleanHome = home.replace(/\/+$/, '');
-	const metaPath = explicitMetaPath?.trim()
-		? explicitMetaPath.trim().replace(/^~(?=\/|$)/, cleanHome)
-		: `${cleanHome}/.ade_store/_run/bridge-${bridgeTag}.json`;
-	const homeSock = `${cleanHome}/.ade_store/_run/b-${bridgeTag}.sock`;
-	const isNetworkFs = fstype.includes('nfs') || fstype.includes('cifs') || fstype.includes('smb') || fstype.includes('lustre') || fstype.includes('ceph');
-	if (!isNetworkFs && Buffer.byteLength(homeSock, 'utf8') <= 92) {
-		return { remoteSocketPath: homeSock, remoteBridgeMetaPath: metaPath };
-	}
-	// Fallback when $HOME exceeds 92 bytes or resides on NFS: private 0700 `/tmp/ade-<uid>/b-<hash>.sock`
-	const uidTag = uid || crypto.createHash('sha256').update(cleanHome).digest('hex').slice(0, 8);
-	return { remoteSocketPath: `/tmp/ade-${uidTag}/b-${bridgeTag}.sock`, remoteBridgeMetaPath: metaPath };
-}
-
-/**
- * Atomically updates `$HOME/.ade_store/_run/bridge-<hash>.json` (0600, `{ endpoint, updatedAt }`, zero secrets)
- * on the Cloud Host so already-running remote agents ALWAYS discover the freshest healed UDS path or TCP endpoint.
- */
-async function writeRemoteBridgeMetadataFile(
-	target: CloudHostTarget,
-	metaPath: string | undefined,
-	endpoint: { readonly socketPath?: string; readonly tcpPort?: number },
-): Promise<void> {
-	if (!metaPath) {
-		return;
-	}
-	const endpointStr = endpoint.socketPath
-		? endpoint.socketPath
-		: (endpoint.tcpPort && endpoint.tcpPort > 0 ? `tcp:127.0.0.1:${endpoint.tcpPort}` : '');
-	if (!endpointStr) {
-		return;
-	}
-	const payload = JSON.stringify({
-		endpoint: endpointStr,
-		...(endpoint.socketPath ? { socketPath: endpoint.socketPath } : {}),
-		...(endpoint.tcpPort && endpoint.tcpPort > 0 ? { tcpPort: endpoint.tcpPort } : {}),
-		updatedAt: Date.now(),
-	});
-	if (target.os === 'windows') {
-		const b64 = Buffer.from(payload, 'utf8').toString('base64');
-		const ps = [
-			`$ErrorActionPreference='Stop'`,
-			`$p=${psSingleQuote(metaPath)}`,
-			`$d=Split-Path -Parent $p; if ($d) { New-Item -ItemType Directory -Path $d -Force | Out-Null }`,
-			`$tmp="$p.tmp.$PID"`,
-			`[IO.File]::WriteAllBytes($tmp, [Convert]::FromBase64String(${psSingleQuote(b64)}))`,
-			`Move-Item -LiteralPath $tmp -Destination $p -Force`,
-		].join('; ');
-		await execRemoteShell(target, '', ps, { timeoutMs: 8_000 }).catch(() => undefined);
-		return;
-	}
-	const qMeta = posixQuote(metaPath);
-	const script = [
-		`p=${qMeta}`,
-		`case "$p" in "~/"*) p="$HOME/\${p#~/}" ;; esac`,
-		`d=$(dirname -- "$p")`,
-		`mkdir -p -m 700 -- "$d"`,
-		`tmp="$p.tmp.$$"`,
-		`printf '%s\\n' ${posixQuote(payload)} > "$tmp" && chmod 600 "$tmp" && mv -f -- "$tmp" "$p"`,
-	].join('\n');
-	await runSshCommand(target, `sh -c ${posixQuote(script)}`, { timeoutMs: 8_000 }).catch(() => undefined);
-}
-
-function scheduleReverseBridgeHeal(key: string): void {
-	const entry = reverseBridgeAutoHealRegistry.get(key);
-	if (!entry || entry.disposed || entry.healTimer || entry.healAttempts >= MAX_REVERSE_BRIDGE_HEAL_ATTEMPTS) {
-		return;
-	}
-	const delayMs = REVERSE_BRIDGE_HEAL_BACKOFFS_MS[Math.min(entry.healAttempts, REVERSE_BRIDGE_HEAL_BACKOFFS_MS.length - 1)] ?? 60_000;
-	entry.healAttempts++;
-	entry.healTimer = setTimeout(() => {
-		entry.healTimer = undefined;
-		if (entry.disposed) {
-			return;
-		}
-		const existing = activeReverseControlBridges.get(key);
-		if (existing?.isAlive()) {
-			return;
-		}
-		void ensureRemoteControlReverseBridge(entry.target, entry.localControlTcpPort, entry.explicitRemoteBridgeMetaPath)
-			.catch(() => {
-				scheduleReverseBridgeHeal(key);
-			});
-	}, delayMs);
-	entry.healTimer.unref?.();
-}
-
-/**
- * Immediately revives any dropped SSH reverse control bridges (e.g. right after macOS wakes from
- * laptop sleep or Wi-Fi reconnects), resetting retry backoff and re-binding each host's fixed UDS
- * socket (or updating its remote bridge pointer file) so already-running remote agents seamlessly
- * regain `ade_*` CLI connectivity with zero port drift.
- */
-export async function healAllRemoteControlBridges(): Promise<void> {
-	const tasks: Promise<void>[] = [];
-	for (const [key, entry] of Array.from(reverseBridgeAutoHealRegistry.entries())) {
-		if (entry.disposed) {
-			continue;
-		}
-		if (entry.healTimer) {
-			clearTimeout(entry.healTimer);
-			entry.healTimer = undefined;
-		}
-		entry.healAttempts = 0;
-		const existing = activeReverseControlBridges.get(key);
-		if (existing?.isAlive()) {
-			continue;
-		}
-		tasks.push(
-			ensureRemoteControlReverseBridge(entry.target, entry.localControlTcpPort, entry.explicitRemoteBridgeMetaPath)
-				.then(() => undefined)
-				.catch(() => { scheduleReverseBridgeHeal(key); }),
-		);
-	}
-	if (tasks.length > 0) {
-		await Promise.all(tasks);
-	}
-}
-
-/**
- * Opens an SSH reverse control bridge to `127.0.0.1:<localControlTcpPort>`:
- * - When `remoteSocketPath` is provided on POSIX, forwards a **fixed remote Unix Domain Socket**
- *   (`-o StreamLocalBindMask=0177 -R <remoteSocketPath>:127.0.0.1:<localControlTcpPort>`) after
- *   verifying non-symlink directory ownership and unlinking any stale socket.
- * - Otherwise forwards loopback TCP (`-R 127.0.0.1:<port>:127.0.0.1:<localControlTcpPort>`).
- */
-export async function openRemoteControlReverseBridge(
-	target: CloudHostTarget,
-	localControlTcpPort: number,
-	options?: {
-		readonly remoteSocketPath?: string;
-		readonly preferredRemotePort?: number;
-		readonly timeoutMs?: number;
-		readonly onUnexpectedExit?: () => void;
-	},
-): Promise<RemoteControlReverseBridgeHandle> {
-	const timeoutMs = options?.timeoutMs ?? 8_000;
-	const remoteSocketPath = target.os !== 'windows' ? options?.remoteSocketPath?.trim() || undefined : undefined;
-	const requestedRemotePort = remoteSocketPath ? 0 : (options?.preferredRemotePort ?? 0);
-
-	if (remoteSocketPath) {
-		const prepScript = [
-			`s=${posixQuote(remoteSocketPath)}`,
-			`d=$(dirname -- "$s")`,
-			`mkdir -p -m 700 -- "$d" && chmod 700 -- "$d" 2>/dev/null || true`,
-			`if [ ! -d "$d" ] || [ -L "$d" ] || [ ! -O "$d" ]; then exit 43; fi`,
-			`rm -f -- "$s"`,
-		].join('\n');
-		const prepRes = await runSshCommand(target, `sh -c ${posixQuote(prepScript)}`, { timeoutMs: 6_000 }).catch(() => undefined);
-		if (prepRes && prepRes.code === 43) {
-			throw new Error(`Remote socket directory ownership check failed for ${remoteSocketPath} (administratively prohibited)`);
-		}
-	}
-
-	const sshExe = target.sshExecutable || resolveDefaultSshExecutable();
-	const forwardSpec = remoteSocketPath
-		? `${remoteSocketPath}:127.0.0.1:${localControlTcpPort}`
-		: `127.0.0.1:${requestedRemotePort}:127.0.0.1:${localControlTcpPort}`;
-	const extraSshFlags = [
-		'-N',
-		'-o', 'ExitOnForwardFailure=yes',
-		'-o', 'LogLevel=VERBOSE',
-		...(remoteSocketPath ? ['-o', 'StreamLocalBindMask=0177', '-o', 'StreamLocalBindUnlink=yes'] : []),
-		'-R', forwardSpec,
-	];
-	const sshArgs = await buildSshBaseArgs(target, extraSshFlags, { useMux: false });
-	sshArgs.push('--', target.alias);
-
-	const tunnelChild = cp.spawn(sshExe, sshArgs, {
-		windowsHide: true,
-		stdio: ['ignore', 'ignore', 'pipe'],
-		env: buildLocalSshEnv(),
-	});
-	let exited = false;
-	let disposedByCaller = false;
-	let stderr = '';
-	let allocatedPort: number | undefined;
-
-	const terminateTunnel = () => {
-		disposedByCaller = true;
-		if (exited) {
-			return;
-		}
-		exited = true;
-		tunnelChild.stderr?.removeAllListeners();
-		try { tunnelChild.kill('SIGTERM'); } catch { /* ignore */ }
-		const killTimer = setTimeout(() => {
-			if (tunnelChild.exitCode === null && tunnelChild.signalCode === null) {
-				try { tunnelChild.kill('SIGKILL'); } catch { /* ignore */ }
-			}
-		}, 1500);
-		killTimer.unref?.();
-	};
-
-	const remotePort = await new Promise<number>((resolve, reject) => {
-		let settled = false;
-		const finish = (cb: () => void) => {
-			if (settled) {
-				return;
-			}
-			settled = true;
-			clearTimeout(timer);
-			cb();
-		};
-		const timer = setTimeout(() => {
-			terminateTunnel();
-			finish(() => reject(new Error(stderr.trim() || `Timed out establishing SSH reverse control bridge (${target.alias})`)));
-		}, timeoutMs);
-
-		tunnelChild.stderr?.setEncoding('utf8');
-		tunnelChild.stderr?.on('data', (chunk: string) => {
-			stderr = (stderr + chunk).slice(-4000);
-			if (!remoteSocketPath) {
-				const allocMatch = /Allocated port (\d+) for remote forward/i.exec(stderr);
-				if (allocMatch) {
-					allocatedPort = Number.parseInt(allocMatch[1], 10);
-					if (allocatedPort > 0 && allocatedPort <= 65535) {
-						finish(() => resolve(allocatedPort!));
-					}
-				} else if (requestedRemotePort > 0 && /remote forward success for:/i.test(stderr)) {
-					allocatedPort = requestedRemotePort;
-					finish(() => resolve(requestedRemotePort));
-				}
-			} else if (/remote forward success for:/i.test(stderr)) {
-				finish(() => resolve(0));
-			}
-		});
-		tunnelChild.once('exit', code => {
-			exited = true;
-			if (settled && !disposedByCaller) {
-				options?.onUnexpectedExit?.();
-			}
-			finish(() => reject(new Error(stderr.trim() || `SSH reverse control bridge exited with code ${code ?? 1}`)));
-		});
-		tunnelChild.once('error', err => {
-			exited = true;
-			if (settled && !disposedByCaller) {
-				options?.onUnexpectedExit?.();
-			}
-			finish(() => reject(err));
-		});
-
-		if (remoteSocketPath) {
-			void (async () => {
-				const probeScript = `s=${posixQuote(remoteSocketPath)}; for _i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do if [ -S "$s" ]; then chmod 600 "$s" 2>/dev/null || true; printf '${REMOTE_BRIDGE_READY_SENTINEL}\\n'; exit 0; fi; sleep 0.08 2>/dev/null || sleep 1; done; exit 1`;
-				const deadline = Date.now() + timeoutMs;
-				while (!settled && !exited && Date.now() < deadline) {
-					const rem = Math.max(400, Math.min(2_500, deadline - Date.now()));
-					const res = await runSshCommand(target, `sh -c ${posixQuote(probeScript)}`, { timeoutMs: rem }).catch(() => undefined);
-					if (settled || exited) {
-						return;
-					}
-					if (res && res.code === 0 && res.stdout.toString('utf8').includes(REMOTE_BRIDGE_READY_SENTINEL)) {
-						finish(() => resolve(0));
-						return;
-					}
-					await new Promise<void>(r => {
-						const t = setTimeout(r, 80);
-						t.unref?.();
-					});
-				}
-			})();
-		} else if (requestedRemotePort > 0) {
-			void (async () => {
-				const safePort = Math.floor(Number(requestedRemotePort));
-				const posixPortProbe = `if command -v python3 >/dev/null 2>&1; then python3 -c "import socket,sys; s=socket.socket(); s.settimeout(0.4); sys.exit(0 if s.connect_ex(('127.0.0.1', ${safePort}))==0 else 1)"; elif command -v nc >/dev/null 2>&1; then nc -z 127.0.0.1 ${safePort} >/dev/null 2>&1; else exit 2; fi && printf '${REMOTE_BRIDGE_READY_SENTINEL}\\n'`;
-				const winPortProbe = `$c=New-Object Net.Sockets.TcpClient; try { $ar=$c.BeginConnect('127.0.0.1',${safePort},$null,$null); if ($ar.AsyncWaitHandle.WaitOne(400) -and $c.Connected) { Write-Output '${REMOTE_BRIDGE_READY_SENTINEL}'; exit 0 } } finally { $c.Close() }; exit 1`;
-				const deadline = Date.now() + timeoutMs;
-				let attempts = 0;
-				while (!settled && !exited && Date.now() < deadline) {
-					attempts++;
-					const rem = Math.max(500, Math.min(2_500, deadline - Date.now()));
-					const res = await execRemoteShell(target, posixPortProbe, winPortProbe, { timeoutMs: rem }).catch(() => undefined);
-					if (settled || exited) {
-						return;
-					}
-					if (res && res.code === 0 && res.stdout.toString('utf8').includes(REMOTE_BRIDGE_READY_SENTINEL)) {
-						finish(() => resolve(requestedRemotePort));
-						return;
-					}
-					if (res?.code === 2 && attempts >= 2 && !exited) {
-						finish(() => resolve(requestedRemotePort));
-						return;
-					}
-					await new Promise<void>(r => {
-						const t = setTimeout(r, 100);
-						t.unref?.();
-					});
-				}
-			})();
-		}
-	});
-
-	return {
-		remotePort,
-		...(remoteSocketPath ? { remoteSocketPath } : {}),
-		localPort: localControlTcpPort,
-		isAlive: () => !exited && tunnelChild.exitCode === null && tunnelChild.signalCode === null,
-		dispose: terminateTunnel,
-	};
-}
-
-/**
- * Ensures one shared, live, auto-healing SSH reverse control bridge per `(cloudHost, localControlTcpPort)`:
- * 1. On POSIX Cloud Hosts, prefers a **fixed remote Unix Domain Socket** (`$HOME/.ade_store/_run/b-<hash>.sock`,
- *    falling back to `/tmp/ade-<uid>/b-<hash>.sock` when `>92B` or NFS) so reconnects NEVER suffer port drift.
- * 2. On Windows or restricted sshd (`AllowStreamLocalForwarding no`), falls back cleanly to TCP `-R`
- *    and atomically updates `$HOME/.ade_store/_run/bridge-<hash>.json` (zero secrets) on EVERY connect & heal.
- */
-export async function ensureRemoteControlReverseBridge(
-	target: CloudHostTarget,
-	localControlTcpPort: number,
-	explicitRemoteBridgeMetaPath?: string,
-): Promise<RemoteControlReverseBridgeHandle> {
-	const key = `${normalizeCloudAuthority(target.authority)}|${localControlTcpPort}`;
-	let autoHealEntry = reverseBridgeAutoHealRegistry.get(key);
-	if (!autoHealEntry) {
-		autoHealEntry = {
-			target,
-			localControlTcpPort,
-			explicitRemoteBridgeMetaPath,
-			preferUnixSocket: target.os !== 'windows',
-			disposed: false,
-			healAttempts: 0,
-		};
-		reverseBridgeAutoHealRegistry.set(key, autoHealEntry);
-	} else {
-		autoHealEntry.target = target;
-		autoHealEntry.disposed = false;
-	}
-
-	const existing = activeReverseControlBridges.get(key);
-	if (existing && existing.isAlive()) {
-		return existing;
-	}
-	const previousRemotePort = existing?.remotePort || autoHealEntry.lastRemotePort;
-	activeReverseControlBridges.delete(key);
-
-	const inflight = pendingReverseControlBridges.get(key);
-	if (inflight) {
-		return inflight;
-	}
-
-	const armHealthyReset = (handle: RemoteControlReverseBridgeHandle) => {
-		if (autoHealEntry!.healthyTimer) {
-			clearTimeout(autoHealEntry!.healthyTimer);
-		}
-		autoHealEntry!.healthyTimer = setTimeout(() => {
-			autoHealEntry!.healthyTimer = undefined;
-			if (!autoHealEntry!.disposed && handle.isAlive()) {
-				autoHealEntry!.healAttempts = 0;
-			}
-		}, 5_000);
-		autoHealEntry!.healthyTimer.unref?.();
-	};
-
-	const onUnexpectedExit = () => {
-		if (autoHealEntry!.healthyTimer) {
-			clearTimeout(autoHealEntry!.healthyTimer);
-			autoHealEntry!.healthyTimer = undefined;
-		}
-		const cur = activeReverseControlBridges.get(key);
-		if (cur && !cur.isAlive()) {
-			activeReverseControlBridges.delete(key);
-		}
-		scheduleReverseBridgeHeal(key);
-	};
-
-	const finalizeHandle = async (
-		rawHandle: RemoteControlReverseBridgeHandle,
-		metaPath: string | undefined,
-	): Promise<RemoteControlReverseBridgeHandle> => {
-		if (autoHealEntry!.disposed) {
-			rawHandle.dispose();
-			throw new Error(`Reverse control bridge for ${target.alias} was disposed during connect`);
-		}
-		const handle: RemoteControlReverseBridgeHandle = metaPath
-			? { ...rawHandle, remoteBridgeMetaPath: metaPath }
-			: rawHandle;
-		autoHealEntry!.lastRemotePort = handle.remotePort > 0 ? handle.remotePort : autoHealEntry!.lastRemotePort;
-		autoHealEntry!.lastRemoteSocketPath = handle.remoteSocketPath ?? autoHealEntry!.lastRemoteSocketPath;
-		autoHealEntry!.lastRemoteBridgeMetaPath = metaPath ?? autoHealEntry!.lastRemoteBridgeMetaPath;
-		activeReverseControlBridges.set(key, handle);
-		armHealthyReset(handle);
-		await writeRemoteBridgeMetadataFile(target, metaPath, {
-			socketPath: handle.remoteSocketPath,
-			tcpPort: handle.remotePort > 0 ? handle.remotePort : undefined,
-		});
-		if (autoHealEntry!.disposed) {
-			activeReverseControlBridges.delete(key);
-			rawHandle.dispose();
-			throw new Error(`Reverse control bridge for ${target.alias} was disposed during metadata sync`);
-		}
-		return handle;
-	};
-
-	const task = (async () => {
-		const paths = autoHealEntry!.lastRemoteBridgeMetaPath
-			? { remoteSocketPath: autoHealEntry!.lastRemoteSocketPath, remoteBridgeMetaPath: autoHealEntry!.lastRemoteBridgeMetaPath }
-			: await resolveRemoteBridgePaths(target, localControlTcpPort, explicitRemoteBridgeMetaPath ?? autoHealEntry!.explicitRemoteBridgeMetaPath);
-		const metaPath = paths.remoteBridgeMetaPath;
-
-		if (target.os !== 'windows' && autoHealEntry!.preferUnixSocket && paths.remoteSocketPath) {
-			try {
-				const udsHandle = await openRemoteControlReverseBridge(target, localControlTcpPort, {
-					remoteSocketPath: paths.remoteSocketPath,
-					timeoutMs: 6_000,
-					onUnexpectedExit,
-				});
-				return await finalizeHandle(udsHandle, metaPath);
-			} catch (udsErr) {
-				const msg = udsErr instanceof Error ? udsErr.message : String(udsErr);
-				if (/administratively prohibited|forwarding failed|unsupported|not permitted|invalid/i.test(msg)) {
-					autoHealEntry!.preferUnixSocket = false;
-				}
-			}
-		}
-
-		if (previousRemotePort && Number.isInteger(previousRemotePort) && previousRemotePort > 0) {
-			try {
-				const reused = await openRemoteControlReverseBridge(target, localControlTcpPort, {
-					preferredRemotePort: previousRemotePort,
-					timeoutMs: 6_000,
-					onUnexpectedExit,
-				});
-				return await finalizeHandle(reused, metaPath);
-			} catch {
-				// Allocate fresh port and update zero-secret bridge metadata pointer.
-			}
-		}
-		try {
-			const handle = await openRemoteControlReverseBridge(target, localControlTcpPort, { onUnexpectedExit });
-			return await finalizeHandle(handle, metaPath);
-		} catch (firstErr) {
-			const fallbackPort = 39000 + crypto.randomInt(18000);
-			try {
-				const handle = await openRemoteControlReverseBridge(target, localControlTcpPort, {
-					preferredRemotePort: fallbackPort,
-					timeoutMs: 6_000,
-					onUnexpectedExit,
-				});
-				return await finalizeHandle(handle, metaPath);
-			} catch {
-				throw firstErr;
-			}
-		}
-	})().finally(() => {
-		if (pendingReverseControlBridges.get(key) === task) {
-			pendingReverseControlBridges.delete(key);
-		}
-	});
-
-	pendingReverseControlBridges.set(key, task);
-	return task;
-}
-
-/**
- * Stages the self-contained `adeCli.<hash>.js` bundle, `_ade_runner` (solidifying `NODE_BIN`),
- * `.manifest`, and all 45 standalone `ade_*` symlinks (or Windows `.cmd` shims) into
- * `$HOME/.ade_store/_bin/` on the Cloud Host (cached by content hash).
- */
-export async function stageRemoteAdeCliShim(
-	target: CloudHostTarget,
-	localAdeCliJsPath: string,
-): Promise<string | undefined> {
-	let raw: Buffer;
-	try {
-		raw = await fs.readFile(localAdeCliJsPath);
-	} catch {
-		return undefined;
-	}
-	const hash = crypto.createHash('sha256').update(raw).digest('hex').slice(0, 12);
-	const cacheKey = `${normalizeCloudAuthority(target.authority)}|${hash}`;
-	const cached = stagedRemoteCliShims.get(cacheKey);
-	if (cached) {
-		return cached;
-	}
-
-	const cmdListSpaceSeparated = [...ADE_SAFE_CLI_COMMANDS].join(' ');
-	if (target.os === 'windows') {
-		const b64 = raw.toString('base64');
-		const psCmdArray = [...ADE_SAFE_CLI_COMMANDS].map(psSingleQuote).join(', ');
-		const ps = [
-			`$ErrorActionPreference='Stop'`,
-			`$dir = Join-Path $env:USERPROFILE '.ade_store\\_bin'`,
-			`New-Item -ItemType Directory -Path $dir -Force | Out-Null`,
-			`$js = Join-Path $dir 'adeCli.${hash}.js'`,
-			`$b64 = [Console]::In.ReadToEnd().Trim()`,
-			`if (-not (Test-Path -LiteralPath $js -PathType Leaf)) { [IO.File]::WriteAllBytes($js, [Convert]::FromBase64String($b64)) }`,
-			`$_nl = [Environment]::NewLine`,
-			`foreach ($name in @(${psCmdArray})) {`,
-			`  $cmdPath = Join-Path $dir ($name + '.cmd')`,
-			`  $body = '@echo off' + $_nl + 'set "ADE_CLI_CMD=' + $name + '"' + $_nl + 'node "%~dp0adeCli.${hash}.js" %*' + $_nl`,
-			`  [IO.File]::WriteAllText($cmdPath, $body, [Text.Encoding]::ASCII)`,
-			`}`,
-			`[IO.File]::WriteAllText((Join-Path $dir '.manifest'), '${hash}', [Text.Encoding]::UTF8)`,
-			`Write-Output $dir`,
-		].join('; ');
-		const res = await execRemoteShell(target, '', ps, { stdin: Buffer.from(b64, 'utf8'), timeoutMs: 25_000 });
-		const dir = res.code === 0 ? res.stdout.toString('utf8').trim().split(/\r?\n/).pop() || undefined : undefined;
-		if (dir) {
-			stagedRemoteCliShims.set(cacheKey, dir);
-		}
-		return dir;
-	}
-
-	const qHash = posixQuote(hash);
-	const posixScript = [
-		`set -e`,
-		`sq() { printf "'"; printf '%s' "$1" | sed "s/'/'\\"'\\"'/g"; printf "'"; }`,
-		`h=${qHash}`,
-		`dir="$HOME/.ade_store/_bin"`,
-		`mkdir -p -m 700 -- "$dir"`,
-		`js="$dir/adeCli.$h.js"`,
-		`if [ ! -f "$js" ]; then cat > "$js.tmp.$$" && chmod 600 "$js.tmp.$$" && mv -f "$js.tmp.$$" "$js"; else cat >/dev/null; fi`,
-		`node_bin=$(command -v node 2>/dev/null || true)`,
-		`q_node=$(sq "\${node_bin:-node}")`,
-		`q_js=$(sq "$js")`,
-		`runner="$dir/_ade_runner"`,
-		`{`,
-		`  printf '#!/bin/sh\\n'`,
-		`  printf 'NODE_BIN=%s\\n' "$q_node"`,
-		`  printf 'if [ ! -x "$NODE_BIN" ]; then NODE_BIN=$(command -v node 2>/dev/null || echo node); fi\\n'`,
-		`  printf 'export ADE_CLI_CMD="$(basename "$0")"\\n'`,
-		`  printf 'exec "$NODE_BIN" %s "$@"\\n' "$q_js"`,
-		`} > "$runner.tmp.$$"`,
-		`chmod 755 "$runner.tmp.$$" && mv -f "$runner.tmp.$$" "$runner"`,
-		`for _cmd in ${cmdListSpaceSeparated}; do`,
-		`  ln -sf "_ade_runner" "$dir/$_cmd.tmp.$$" && mv -f "$dir/$_cmd.tmp.$$" "$dir/$_cmd"`,
-		`done`,
-		`printf '%s\\n' "$h" > "$dir/.manifest.tmp.$$" && mv -f "$dir/.manifest.tmp.$$" "$dir/.manifest"`,
-		`printf '%s\\n' "$dir"`,
-	].join('\n');
-	const res = await execRemoteShell(target, posixScript, '', { stdin: raw, timeoutMs: 25_000 });
-	const dir = res.code === 0 ? res.stdout.toString('utf8').trim().split(/\r?\n/).pop() || undefined : undefined;
-	if (dir) {
-		stagedRemoteCliShims.set(cacheKey, dir);
-	}
-	return dir;
-}
-
-export function disposeAllRemoteControlBridges(authority?: string): void {
-	const norm = authority ? normalizeCloudAuthority(authority) : undefined;
-	for (const [key, entry] of Array.from(reverseBridgeAutoHealRegistry.entries())) {
-		if (!norm || key.startsWith(`${norm}|`)) {
-			entry.disposed = true;
-			if (entry.healTimer) {
-				clearTimeout(entry.healTimer);
-				entry.healTimer = undefined;
-			}
-			if (entry.healthyTimer) {
-				clearTimeout(entry.healthyTimer);
-				entry.healthyTimer = undefined;
-			}
-			reverseBridgeAutoHealRegistry.delete(key);
-		}
-	}
-	for (const [key, handle] of Array.from(activeReverseControlBridges.entries())) {
-		if (!norm || key.startsWith(`${norm}|`)) {
-			try { handle.dispose(); } catch { /* ignore */ }
-			activeReverseControlBridges.delete(key);
-		}
-	}
-	for (const key of Array.from(pendingReverseControlBridges.keys())) {
-		if (!norm || key.startsWith(`${norm}|`)) {
-			pendingReverseControlBridges.delete(key);
-		}
-	}
-	for (const key of Array.from(stagedRemoteCliShims.keys())) {
-		if (!norm || key.startsWith(`${norm}|`)) {
-			stagedRemoteCliShims.delete(key);
-		}
-	}
 }

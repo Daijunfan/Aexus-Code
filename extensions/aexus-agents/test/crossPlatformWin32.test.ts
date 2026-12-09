@@ -9,7 +9,6 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { ADE_CLI_COMMANDS } from '../scripts/genAdeBins.mjs';
 import { isPathWithinOrEqual } from '../src/agentEnvIsolation.ts';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -22,23 +21,6 @@ function extractWindowsCmdShimJsEntry(contents: string, shimDir: string): string
 	return match ? path.resolve(shimDir, match[1].replace(/\\/g, path.sep)) : undefined;
 }
 
-describe('cross-platform 45 ade_* CLI launchers', () => {
-	test('extension bin ships _ade_runner plus 45 POSIX and 45 Windows .cmd launchers (zero legacy wrapper)', () => {
-		const binDir = path.join(EXTENSION_ROOT, 'bin');
-		const legacyCli = ['aexus', 'ade'].join('-');
-		assert.equal(ADE_CLI_COMMANDS.length, 45);
-		assert.equal(fs.existsSync(path.join(binDir, '_ade_runner')), true, '_ade_runner must exist');
-		assert.equal(fs.existsSync(path.join(binDir, legacyCli)), false, 'legacy wrapper must not exist');
-		assert.equal(fs.existsSync(path.join(binDir, `${legacyCli}.cmd`)), false, 'legacy cmd wrapper must not exist');
-
-		for (const cmd of ADE_CLI_COMMANDS) {
-			const posixPath = path.join(binDir, cmd);
-			const cmdPath = path.join(binDir, `${cmd}.cmd`);
-			assert.equal(fs.existsSync(posixPath) && fs.statSync(posixPath).isFile(), true, `Missing POSIX launcher ${cmd}`);
-			assert.equal(fs.existsSync(cmdPath) && fs.statSync(cmdPath).isFile(), true, `Missing Windows launcher ${cmd}.cmd`);
-		}
-	});
-});
 
 describe('isPathWithinOrEqual', () => {
 	const root = path.join(os.tmpdir(), 'aexus-path-containment');

@@ -4,6 +4,8 @@
  *--------------------------------------------------------------------------------------------*/
 
 import assert from 'assert';
+import { IAetherConnection } from '../../../../../platform/ade/common/aetherTransport.js';
+import { createCatalogTestConnection } from '../../../ade/test/browser/aetherCatalogTestConnection.js';
 import { $, append } from '../../../../../base/browser/dom.js';
 import { Codicon } from '../../../../../base/common/codicons.js';
 import { Emitter, Event } from '../../../../../base/common/event.js';
@@ -33,7 +35,6 @@ import { IPaneCompositePartService } from '../../../../services/panecomposite/br
 import { IViewsService } from '../../../../services/views/common/viewsService.js';
 import { IWorkbenchModeService, WorkbenchMode } from '../../../../services/workbenchMode/common/workbenchMode.js';
 import { workbenchInstantiationService } from '../../../../test/browser/workbenchTestServices.js';
-import { IAdeControlCenterService } from '../../../../../platform/ade/common/adeControlCenterIpc.js';
 import { AdeProjectsService } from '../../../ade/browser/adeProjectsService.js';
 import { ADE_INSPECTOR_CONTAINER_ID, buildAdeEmployeeSessionUri, IAdeProjectsService } from '../../../ade/common/ade.js';
 import { IAdeEngine, IAdeEngineSession, IAdeSessionsService } from '../../../ade/browser/adeSessionsService.js';
@@ -223,6 +224,7 @@ suite('Plugin sidebar project context', () => {
 		instantiation.stub(IWorkspaceContextService, { getWorkspace: () => new Workspace('home', [toWorkspaceFolder(alpha), toWorkspaceFolder(beta)]), onDidChangeWorkspaceFolders: Event.None });
 		const projects = store.add(instantiation.createInstance(ProjectNavigationService));
 		instantiation.stub(IProjectNavigationService, projects);
+		instantiation.stub(IAetherConnection, createCatalogTestConnection());
 		const ade = store.add(instantiation.createInstance(AdeProjectsService));
 		instantiation.stub(IAdeProjectsService, ade);
 		let mode: WorkbenchMode = 'ide';
@@ -301,35 +303,8 @@ suite('Plugin sidebar project context', () => {
 		subject.ade.registerProject(firstFolder, 'First');
 		subject.ade.registerProject(secondFolder, 'Second');
 		const firstPage = await subject.ade.createProjectPage(firstFolder, 'First Page');
-		const controlCenter = subject.instantiation.get(IAdeControlCenterService);
-		const l1 = await controlCenter.uiCreateAgent({
-			projectId: firstPage.meta.project_id,
-			parentId: null,
-			level: 1,
-			name: 'Lead',
-			roleSummary: 'Top lead',
-			host: 'local',
-			engine: 'claude',
-			model: 'claude-sonnet-4-6',
-			effort: 'medium',
-		});
-		const child = await controlCenter.uiCreateAgent({
-			projectId: firstPage.meta.project_id,
-			parentId: l1.agent_id,
-			level: 2,
-			name: 'Review',
-			roleSummary: 'Code reviewer',
-			host: 'local',
-			engine: 'codex',
-			model: 'gpt-5.2-codex',
-			effort: 'medium',
-		});
-		const updatedSnap = await controlCenter.getProjectSnapshot(firstPage.meta.project_id);
-		if (updatedSnap) {
-			subject.ade.notifyProjectSnapshotLoaded(updatedSnap);
-		}
 		subject.setMode('ade');
-		subject.ade.selectAgent(child.agent_id);
+		subject.ade.selectAgent('unit-review', firstPage.meta.project_id);
 		const childLabel = subject.label();
 		await subject.selectProject(secondFolder);
 		const secondLabel = subject.label();
@@ -488,6 +463,7 @@ suite('IDE Pure-Native Cloud Sessions panel', () => {
 		const nativeNewer = URI.parse('aexus-codex://s/native-new');
 
 		const items: IIdeNativeSessionItem[] = [
+			{ engineId: 'aexus-claude', engineName: 'Claude', resource: URI.parse('aether-session:/proj_alpha/unit_lead'), projectUri: cloudFolder, label: 'Aether unit', updated: 8000 },
 			{ engineId: 'aexus-claude', engineName: 'Claude Code', resource: adeDeterministicRes, projectUri: cloudFolder, label: 'ADE Deterministic Employee', updated: 7000, remoteHost: 'ubuntu-target1' },
 			{ engineId: 'aexus-claude', engineName: 'Claude Code', resource: adeCustomBoundRes, projectUri: cloudFolder, label: 'ADE Worker Session', updated: 5000, remoteHost: 'ubuntu-target1' },
 			{ engineId: legacyScheme, engineName: 'Legacy', resource: legacyRes, projectUri: cloudFolder, label: 'Legacy Assistant', updated: 6000, remoteHost: 'ubuntu-target1' },
@@ -496,6 +472,7 @@ suite('IDE Pure-Native Cloud Sessions panel', () => {
 			{ engineId: 'aexus-codex', engineName: 'Codex', resource: nativeNewer, projectUri: cloudFolder, label: 'Duplicate Entry', updated: 4000, remoteHost: 'ubuntu-target1' },
 		];
 
+		assert.deepStrictEqual(filterPureNativeIdeSessions([items[0]], new Set()), []);
 		const filtered = filterPureNativeIdeSessions(items, new Set([adeCustomBoundRes.toString()]));
 		assert.deepStrictEqual(
 			filtered.map(s => ({ resource: s.resource.toString(), label: s.label })),
@@ -516,27 +493,12 @@ suite('IDE Pure-Native Cloud Sessions panel', () => {
 		projects.selectProject(cloudFolder);
 		instantiation.stub(IProjectNavigationService, projects);
 
+		instantiation.stub(IAetherConnection, createCatalogTestConnection());
 		const ade = store.add(instantiation.createInstance(AdeProjectsService));
 		await ade.whenReady();
 		await ade.registerWorkspaceFolderAsync!(cloudFolder);
 		const cloudPage = await ade.createProjectPage(cloudFolder, 'Cloud Page');
-		const controlCenter = instantiation.get(IAdeControlCenterService);
-		const adeAgent = await controlCenter.uiCreateAgent({
-			projectId: cloudPage.meta.project_id,
-			parentId: null,
-			level: 1,
-			name: 'Backend Lead',
-			roleSummary: 'Cloud backend lead',
-			host: 'ubuntu-target1',
-			engine: 'claude',
-			model: 'claude-sonnet-4-6',
-			effort: 'medium',
-		});
-		const adeSnap = await controlCenter.getProjectSnapshot(cloudPage.meta.project_id);
-		if (adeSnap) {
-			ade.notifyProjectSnapshotLoaded(adeSnap);
-		}
-		const adeRoleRes = buildAdeEmployeeSessionUri('claude', cloudPage.meta.project_id, adeAgent.agent_id);
+		const adeRoleRes = ade.getAgent('unit-review', cloudPage.meta.project_id)!.session.resource;
 		instantiation.stub(IAdeProjectsService, ade);
 
 		const cloudNativeRes1 = URI.parse('aexus-claude://s/cloud-native-1');
@@ -810,6 +772,7 @@ suite('IDE Pure-Native Cloud Sessions panel', () => {
 		projects.selectProject(localFolder);
 		instantiation.stub(IProjectNavigationService, projects);
 
+		instantiation.stub(IAetherConnection, createCatalogTestConnection());
 		const ade = store.add(instantiation.createInstance(AdeProjectsService));
 		instantiation.stub(IAdeProjectsService, ade);
 
@@ -1015,6 +978,7 @@ suite('IDE Pure-Native Cloud Sessions panel', () => {
 		projects.selectProject(cloudExp);
 		instantiation.stub(IProjectNavigationService, projects);
 
+		instantiation.stub(IAetherConnection, createCatalogTestConnection());
 		const ade = store.add(instantiation.createInstance(AdeProjectsService));
 		instantiation.stub(IAdeProjectsService, ade);
 
@@ -1126,6 +1090,7 @@ suite('IDE Pure-Native Cloud Sessions panel', () => {
 		projects.selectProject(cloudA);
 		instantiation.stub(IProjectNavigationService, projects);
 
+		instantiation.stub(IAetherConnection, createCatalogTestConnection());
 		const ade = store.add(instantiation.createInstance(AdeProjectsService));
 		instantiation.stub(IAdeProjectsService, ade);
 

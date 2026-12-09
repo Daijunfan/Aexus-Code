@@ -10,22 +10,15 @@ import * as path from 'node:path';
 import * as vscode from 'vscode';
 import {
 	AgentChildIdentity,
-	buildAgentChildEnv,
-	computeAgentIdentityScopeKey,
-	isPureIdeSessionIdentity,
 	SHARED_PURE_SCOPE_KEY,
 	stripAdeControlEnv,
-	stripDirectoriesFromPath,
 } from './agentEnvIsolation';
 import {
 	captureRemoteEngine,
 	CloudHostTarget,
-	ensureRemoteControlReverseBridge,
-	healAllRemoteControlBridges,
 	onSystemResume,
 	RemoteExecOptions,
 	spawnRemoteEngine,
-	stageRemoteAdeCliShim,
 	stageRemoteSecretEnvFile,
 	terminateRemotePersistentSession,
 } from './cloudTransport';
@@ -127,15 +120,6 @@ export interface EngineSendOptions {
 	readonly sandboxMode?: string;
 	readonly webSearch?: string;
 	readonly attachments?: readonly EngineAttachment[];
-	readonly pureWorker?: boolean;
-	readonly adeProjectId?: string;
-	readonly adeAgentId?: string;
-	readonly adeSessionResource?: string;
-	readonly adeAgentToken?: string;
-	readonly adeControlSocketPath?: string;
-	readonly adeRemoteControlEndpoint?: string;
-	readonly adeRemoteBridgeFile?: string;
-	readonly automatedEngineering?: boolean;
 	readonly onInterimUsage?: (cumulativeTurnUsage: EngineTurnTokenUsage) => void;
 	readonly onContextCompacted?: () => void;
 	readonly preferReattach?: boolean;
@@ -177,7 +161,7 @@ export interface EngineRuntime extends vscode.Disposable {
 	executeCommand?(session: NativeSession, command: string, argsText: string, stream: vscode.ChatResponseStream, token: vscode.CancellationToken, options?: EngineSendOptions): Promise<boolean>;
 	/** Preserves conversation context while interrupting an active turn (`steer` or UI Stop; `claude` uses `killTree: false`). */
 	interruptTurn?(session: NativeSession): Promise<void>;
-	/** Obliterates the session daemon / remote persistent process tree (`killTree: true`) on `ade_agent_delete` or Project deletion. */
+	/** Obliterates the session daemon / remote persistent process tree (`killTree: true`) when the user deletes a session. */
 	killSession?(session: NativeSession): Promise<void>;
 	consumeLastTurnUsage?(sessionId: string): EngineTurnTokenUsage | undefined;
 	delete(session: NativeSession, token: vscode.CancellationToken): Promise<void>;
@@ -206,43 +190,6 @@ export function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
 	});
 }
 
-let cliBinDir: string | undefined;
-
-export function setCliBinDirectory(dir: string): void {
-	cliBinDir = dir;
-}
-
-export function getBundledCliBinDirs(): string[] {
-	let appRootBins: string[] = [];
-	try {
-		if (vscode.env?.appRoot) {
-			appRootBins = [
-				path.join(vscode.env.appRoot, 'bin'),
-				path.resolve(vscode.env.appRoot, '..', '..', 'bin'),
-				path.resolve(vscode.env.appRoot, '..', '..', '..', 'bin'),
-			];
-		}
-	} catch { /* ignore */ }
-	const candidates = [
-		cliBinDir,
-		path.resolve(__dirname, '..', 'bin'),
-		path.join(path.dirname(process.execPath), 'bin'),
-		...appRootBins,
-	];
-	const seen = new Set<string>();
-	const dirs: string[] = [];
-	for (const candidate of candidates) {
-		if (!candidate) {
-			continue;
-		}
-		const normalized = process.platform === 'win32' ? candidate.toLowerCase() : candidate;
-		if (!seen.has(normalized)) {
-			seen.add(normalized);
-			dirs.push(candidate);
-		}
-	}
-	return dirs;
-}
 
 export function isAutonomousModeEnabled(): boolean {
 	try {
@@ -255,98 +202,16 @@ export function isAutonomousModeEnabled(): boolean {
 	}
 }
 
-export function identityFromSendOptions(sessionId: string, options?: EngineSendOptions): AgentChildIdentity {
-	if (!options || options.pureWorker || !options.adeProjectId || !options.adeAgentId) {
-		return { sessionId, pureWorker: true };
-	}
-	return {
-		sessionId,
-		projectId: options.adeProjectId,
-		agentId: options.adeAgentId,
-		pureWorker: false,
-		agentToken: options.adeAgentToken,
-		controlSocketPath: options.adeControlSocketPath,
-		remoteControlEndpoint: options.adeRemoteControlEndpoint,
-		remoteBridgeFile: options.adeRemoteBridgeFile,
-	};
-}
-
-export function agentIdentityScopeKey(sessionId: string, optionsOrIdentity?: EngineSendOptions | AgentChildIdentity, cwd?: string): string {
-	if (!optionsOrIdentity) {
-		return SHARED_PURE_SCOPE_KEY;
-	}
-	if (Object.hasOwn(optionsOrIdentity, 'adeProjectId') || Object.hasOwn(optionsOrIdentity, 'adeAgentId')) {
-		const opts = optionsOrIdentity as EngineSendOptions;
-		return computeAgentIdentityScopeKey(sessionId, identityFromSendOptions(sessionId, opts), cwd);
-	}
-	return computeAgentIdentityScopeKey(sessionId, optionsOrIdentity as AgentChildIdentity, cwd);
-}
-
-interface WorkbenchLaunchBundle {
-	readonly projectId: string;
-	readonly agentId: string;
-	readonly agentToken: string;
-	readonly controlSocketPath: string;
-	readonly remoteBridgeFile?: string;
-	readonly remoteControlEndpoint?: string;
-	readonly remoteBinDir?: string;
-}
-
-async function resolveAgentLaunchCredentials(
-	identity?: AgentChildIdentity,
-	requireRemoteEndpoint = false,
-): Promise<AgentChildIdentity | undefined> {
-	if (!identity || identity.pureWorker || !identity.projectId || !identity.agentId) {
-		return undefined;
-	}
-	if (
-		identity.agentToken
-		&& (requireRemoteEndpoint ? Boolean(identity.remoteControlEndpoint) : Boolean(identity.controlSocketPath || identity.remoteControlEndpoint))
-	) {
-		return identity;
-	}
-	try {
-		const bundle = await Promise.resolve(
-			vscode.commands.executeCommand<WorkbenchLaunchBundle | undefined>(
-				'aexus.ade.issueAgentLaunchBundle',
-				identity.projectId,
-				identity.agentId,
-			),
-		);
-		if (bundle?.agentToken) {
-			return {
-				...identity,
-				agentToken: bundle.agentToken,
-				controlSocketPath: bundle.controlSocketPath,
-				remoteBridgeFile: bundle.remoteBridgeFile,
-				remoteControlEndpoint: bundle.remoteControlEndpoint,
-				remoteBinDir: bundle.remoteBinDir,
-			};
-		}
-	} catch {
-		// Headless/unit test context without workbench command registered.
-	}
-	return identity.agentToken ? identity : undefined;
-}
 
 export async function prepareAgentChildEnv(
-	identity?: AgentChildIdentity,
+	_identity?: AgentChildIdentity,
 	baseEnv?: NodeJS.ProcessEnv,
 ): Promise<NodeJS.ProcessEnv> {
 	await refreshNvmNodeBinDirectories((baseEnv ?? process.env).HOME || os.homedir());
-	const resolved = await resolveAgentLaunchCredentials(identity);
-	const built = buildAgentChildEnv({
-		identity: resolved,
-		baseEnv: baseEnv ?? process.env,
-		cliBinDirs: getBundledCliBinDirs(),
-	});
+	const built = stripAdeControlEnv(baseEnv ?? process.env);
 	const canonicalPathKey = process.platform === 'win32' ? 'Path' : 'PATH';
 	const currentPath = built[canonicalPathKey] ?? built.PATH ?? built.Path;
-	if (isPureIdeSessionIdentity(resolved)) {
-		built[canonicalPathKey] = stripDirectoriesFromPath(mergeCliPath(currentPath, undefined), getBundledCliBinDirs());
-	} else {
-		built[canonicalPathKey] = mergeCliPath(currentPath, cliBinDir);
-	}
+	built[canonicalPathKey] = mergeCliPath(currentPath, undefined);
 	if (process.platform !== 'win32') {
 		built.PATH = built[canonicalPathKey];
 	}
@@ -356,41 +221,12 @@ export async function prepareAgentChildEnv(
 
 export async function prepareRemoteAgentChildEnv(
 	target: CloudHostTarget,
-	identity?: AgentChildIdentity,
+	_identity?: AgentChildIdentity,
 	_env: NodeJS.ProcessEnv = process.env,
 	extraSecrets?: Readonly<Record<string, string | undefined>>,
 ): Promise<NodeJS.ProcessEnv> {
-	const resolved = await resolveAgentLaunchCredentials(identity, true);
-	const mergedSecrets: Record<string, string | undefined> = { ...(extraSecrets ?? {}) };
-	const hasAdeCreds = Boolean(resolved && !isPureIdeSessionIdentity(resolved) && resolved.agentToken);
-	if (hasAdeCreds && resolved?.agentToken) {
-		mergedSecrets.ADE_AGENT_TOKEN = resolved.agentToken;
-	}
-	const portMatch = hasAdeCreds ? /^tcp:127\.0\.0\.1:(\d+)$/i.exec(resolved?.remoteControlEndpoint ?? '') : null;
-	const localLoopbackPort = portMatch ? Number.parseInt(portMatch[1], 10) : 0;
-	if (!localLoopbackPort) {
-		const secretFile = await stageRemoteSecretEnvFile(target, mergedSecrets);
-		return secretFile ? { AEXUS_REMOTE_SECRET_ENV_FILE: secretFile } : {};
-	}
-	try {
-		const [bridge, remoteBinDir, secretFile] = await Promise.all([
-			ensureRemoteControlReverseBridge(target, localLoopbackPort, resolved!.remoteBridgeFile),
-			stageRemoteAdeCliShim(target, path.join(__dirname, 'adeCli.js')),
-			stageRemoteSecretEnvFile(target, mergedSecrets),
-		]);
-		return {
-			...(secretFile
-				? { AEXUS_REMOTE_SECRET_ENV_FILE: secretFile, AEXUS_RESOLVED_AGENT_TOKEN: resolved!.agentToken }
-				: { ADE_AGENT_TOKEN: resolved!.agentToken }),
-			...(bridge.remoteBridgeMetaPath ? { ADE_CONTROL_BRIDGE_FILE: bridge.remoteBridgeMetaPath } : {}),
-			...(bridge.remoteSocketPath
-				? { ADE_CONTROL_ENDPOINT: `unix:${bridge.remoteSocketPath}` }
-				: (bridge.remotePort > 0 ? { ADE_CONTROL_ENDPOINT: `tcp:127.0.0.1:${bridge.remotePort}` } : {})),
-			...(remoteBinDir ? { ADE_REMOTE_CLI_BIN_DIR: remoteBinDir } : {}),
-		};
-	} catch {
-		return {};
-	}
+	const secretFile = await stageRemoteSecretEnvFile(target, extraSecrets ?? {});
+	return secretFile ? { AEXUS_REMOTE_SECRET_ENV_FILE: secretFile } : {};
 }
 
 const cachedNvmNodeBinDirsByHome = new Map<string, string[]>();
@@ -740,10 +576,7 @@ export function spawnEngine(executable: string, args: readonly string[], cwd?: s
 		registerSpawnedEngineChildForTracking(remoteChild);
 		return remoteChild;
 	}
-	const hasAdeToken = Boolean(env?.ADE_AGENT_TOKEN?.trim());
-	const mergedEnv: NodeJS.ProcessEnv = (!hasAdeToken || !env)
-		? stripAdeControlEnv(env ?? process.env)
-		: { ...env };
+	const mergedEnv = stripAdeControlEnv(env ?? process.env);
 	let existingPath: string | undefined;
 	for (const key of Object.keys(mergedEnv)) {
 		if (key.toLowerCase() === 'path') {
@@ -754,12 +587,7 @@ export function spawnEngine(executable: string, args: readonly string[], cwd?: s
 		}
 	}
 	const canonicalPathKey = process.platform === 'win32' ? 'Path' : 'PATH';
-	if (!hasAdeToken) {
-		const mergedStandard = mergeCliPath(existingPath, undefined);
-		mergedEnv[canonicalPathKey] = stripDirectoriesFromPath(mergedStandard, getBundledCliBinDirs());
-	} else {
-		mergedEnv[canonicalPathKey] = mergeCliPath(existingPath, cliBinDir);
-	}
+	mergedEnv[canonicalPathKey] = mergeCliPath(existingPath, undefined);
 	if (process.platform !== 'win32') {
 		mergedEnv.PATH = mergedEnv[canonicalPathKey];
 	}
@@ -1135,11 +963,6 @@ export class JsonLineClient implements vscode.Disposable {
 		const delayMs = REMOTE_REATTACH_BACKOFFS_MS[this.reattachAttempt++] ?? 60_000;
 		void (async () => {
 			await waitForBackoffOrResume(delayMs);
-			if (this.disposed || this.closedError) {
-				this.reattaching = false;
-				return;
-			}
-			await healAllRemoteControlBridges().catch(() => undefined);
 			if (this.disposed || this.closedError) {
 				this.reattaching = false;
 				return;

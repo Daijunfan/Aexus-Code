@@ -11,7 +11,7 @@ import { EditorPane } from '../../../browser/parts/editor/editorPane.js';
 import { IEditorOpenContext } from '../../../common/editor.js';
 import { IEditorGroup } from '../../../services/editor/common/editorGroupsService.js';
 import { IWebviewElement, IWebviewService } from '../../webview/browser/webview.js';
-import type { AdeEngineeringEditorInput } from './adeEngineeringEditorPane.js';
+import type { AdeEngineeringEditorInput } from './aetherEngineeringInput.js';
 import { IAetherWorkbench } from './aetherWorkbench.js';
 import { bindWorkbench, record } from './hostBridge.js';
 import { relayHtml } from './webviewRelay.js';

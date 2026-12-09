@@ -17,7 +17,7 @@ import { ICommandService } from '../../../../platform/commands/common/commands.j
 import { IStorageService, StorageScope, StorageTarget } from '../../../../platform/storage/common/storage.js';
 import { IChatService } from '../../chat/common/chatService/chatService.js';
 import { IChatModel } from '../../chat/common/model/chatModel.js';
-import { buildAdeEmployeeSessionUri, normalizeAdeShortEngineId } from '../common/ade.js';
+import { isStandaloneAgentSessionResource, normalizeAdeShortEngineId } from '../common/ade.js';
 
 export interface IAdeTurnTokenUsagePayload {
 	readonly inputTokens?: number;
@@ -414,7 +414,7 @@ export class AdeProjectContextUsageTracker extends Disposable {
 			overrides,
 		} = params;
 
-		const sessionUri = this.resolveSessionUri(engine, projectId, agentId, sessionResource);
+		const sessionUri = this.resolveSessionUri(projectId, agentId, sessionResource);
 		const chatModel = sessionUri ? this.chatService?.getSession(sessionUri) : undefined;
 		const hasLiveChatActivity = Boolean(chatModel && chatModel.getRequests().length > 0);
 
@@ -468,7 +468,7 @@ export class AdeProjectContextUsageTracker extends Disposable {
 					}
 				}
 			}
-		} else if (usedTokens === 0 && sessionStarted && sessionUri && this.commandService) {
+		} else if (usedTokens === 0 && sessionStarted && sessionUri && this.commandService && isStandaloneAgentSessionResource(sessionUri)) {
 			// Tier 3: Cold-start lazy estimation from persisted session history
 			const probeKey = `${key}::${currentSessionKey}`;
 			if (!this.coldStartProbedKeys.has(probeKey)) {
@@ -494,7 +494,6 @@ export class AdeProjectContextUsageTracker extends Disposable {
 	}
 
 	private resolveSessionUri(
-		engine: string,
 		projectId: string,
 		agentId: string,
 		sessionResource?: string | null,
@@ -506,7 +505,7 @@ export class AdeProjectContextUsageTracker extends Disposable {
 				// Fall through
 			}
 		}
-		return buildAdeEmployeeSessionUri(engine, projectId, agentId);
+		return URI.from({ scheme: 'aether-session', path: '/' + projectId + '/' + agentId });
 	}
 
 	private ensureWatchingChatModel(uriKey: string, model: IChatModel): void {
@@ -714,7 +713,7 @@ export class AdeProjectContextUsageTracker extends Disposable {
 		sessionKey: string,
 		sessionUri: URI,
 	): Promise<void> {
-		if (!this.commandService || this._store.isDisposed) {
+		if (!this.commandService || this._store.isDisposed || !isStandaloneAgentSessionResource(sessionUri)) {
 			return;
 		}
 		try {

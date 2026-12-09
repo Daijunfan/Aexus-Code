@@ -10,17 +10,17 @@ import * as path from '../../../base/common/path.js';
 import { isMacintosh, isWindows } from '../../../base/common/platform.js';
 import { IConfigurationService } from '../../configuration/common/configuration.js';
 import { IAdeCloudHostBackendService } from '../common/adeCloudHosts.js';
-import { normalizeAdeEngineId } from '../common/adeCliManifest.js';
-import { stripAdeControlEnv } from '../common/adeControl.js';
+import { stripAgentControlEnv } from '../common/adeEnv.js';
 import {
 	ADE_ANTIGRAVITY_STATIC_EFFORTS_BY_MODEL,
 	ADE_REGISTERED_ENGINES,
 	AdeEffortLevel,
 	AdeEngineId,
-	AdeError,
+	EngineProbeArgumentError,
 	canonicalizeAdeEffortList,
 	IAdeModelProbeResult,
 	isAdeEffortLevel,
+	normalizeAdeEngineId,
 	resolveSupportedEffortsForModel,
 } from '../common/adeModels.js';
 
@@ -1536,7 +1536,7 @@ export class AdeEngineProbeService {
 
 	async resolveCloudAuthority(hostIpOrAlias: string): Promise<{ readonly ip: string; readonly alias: string; readonly os: 'linux' | 'macos' | 'windows' }> {
 		if (!this.cloudHosts) {
-			throw new AdeError('ERR_INVALID_ARGS', `未知的远程云主机: ${hostIpOrAlias}`);
+			throw new EngineProbeArgumentError(`未知的远程云主机: ${hostIpOrAlias}`);
 		}
 		const needle = hostIpOrAlias.trim();
 		const all = await this.cloudHosts.listHosts();
@@ -1548,7 +1548,7 @@ export class AdeEngineProbeService {
 			|| h.alias.toLowerCase() === needle.toLowerCase(),
 		);
 		if (!matched) {
-			throw new AdeError('ERR_INVALID_ARGS', `未知的远程云主机: ${hostIpOrAlias}`);
+			throw new EngineProbeArgumentError(`未知的远程云主机: ${hostIpOrAlias}`);
 		}
 		return { ip: matched.hostName, alias: matched.alias, os: matched.os };
 	}
@@ -1595,7 +1595,7 @@ export class AdeEngineProbeService {
 	async probeEngines(hostRaw: string): Promise<readonly AdeEngineId[]> {
 		const trimmed = hostRaw.trim();
 		if (!trimmed) {
-			throw new AdeError('ERR_INVALID_ARGS', '必须指定 --host <local|ip>');
+			throw new EngineProbeArgumentError('必须指定 --host <local|ip>');
 		}
 		const isLocal = trimmed === 'local';
 		let canonicalKey = 'local';
@@ -1684,7 +1684,7 @@ export class AdeEngineProbeService {
 	async probeModels(hostRaw: string, engineRaw: string): Promise<IAdeProbedEngineMetadata> {
 		const trimmedHost = hostRaw.trim();
 		if (!trimmedHost) {
-			throw new AdeError('ERR_INVALID_ARGS', '必须指定 --host <local|ip>');
+			throw new EngineProbeArgumentError('必须指定 --host <local|ip>');
 		}
 		const engine = normalizeAdeEngineId(engineRaw);
 		const isLocal = trimmedHost === 'local';
@@ -1846,7 +1846,7 @@ export class AdeEngineProbeService {
 	}
 
 	async buildSubprocessEnv(): Promise<NodeJS.ProcessEnv> {
-		const env = stripAdeControlEnv(process.env);
+		const env = stripAgentControlEnv(process.env);
 		const sep = isWindows ? ';' : ':';
 		const joinedPath = (await this.collectLocalBinSearchDirs()).join(sep);
 

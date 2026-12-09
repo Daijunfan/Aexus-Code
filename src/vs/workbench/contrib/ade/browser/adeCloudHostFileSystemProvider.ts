@@ -39,6 +39,7 @@ import {
 	parseLiveRemotePathInput,
 	resolveInitialCloudHostDirectory,
 } from '../../../../platform/ade/common/adeCloudHosts.js';
+import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
 import { CommandsRegistry, ICommandService } from '../../../../platform/commands/common/commands.js';
 import { IFileDialogService } from '../../../../platform/dialogs/common/dialogs.js';
 import {
@@ -2031,3 +2032,28 @@ export async function pickProjectFoldersWithCloudOption(
 		return undefined;
 	}
 }
+
+CommandsRegistry.registerCommand('aexus.ade.getCloudHostSshContext', async (accessor: ServicesAccessor, rawAlias?: unknown) => {
+	const cloudHosts = tryGetOptional<IAdeCloudHostBackendService>(accessor, IAdeCloudHostBackendService);
+	if (!cloudHosts) {
+		return undefined;
+	}
+	const configService = tryGetOptional<IConfigurationService>(accessor, IConfigurationService);
+	const configuredSshPath = configService?.getValue<string>('remote.SSH.path')?.trim() || undefined;
+	const alias = typeof rawAlias === 'string' ? rawAlias.trim() : '';
+	const [effectiveSshConfigPath, matched] = await Promise.all([
+		cloudHosts.getEffectiveSshConfigPath().catch(() => undefined),
+		alias ? cloudHosts.getHost(alias).catch(() => undefined) : Promise.resolve(undefined),
+	]);
+	return {
+		effectiveSshConfigPath,
+		alias: matched?.alias || alias || undefined,
+		os: matched?.os ?? 'linux',
+		strictHostKeyChecking: matched?.strictHostKeyChecking,
+		remoteHome: matched?.lastTestStatus?.remoteHome,
+		hostName: matched?.hostName,
+		user: matched?.user,
+		port: matched?.port,
+		sshExecutable: configuredSshPath,
+	};
+});

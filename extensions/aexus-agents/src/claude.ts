@@ -16,7 +16,6 @@ import {
 	CloudHostTarget,
 	encodeClaudeProjectSlug,
 	execRemoteShell,
-	healAllRemoteControlBridges,
 	inspectRemotePersistentSessionsByPrefix,
 	joinRemotePath,
 	posixQuote,
@@ -29,10 +28,9 @@ import {
 	terminateRemotePersistentSessionsByPrefix,
 } from './cloudTransport';
 import { isBuiltInAnthropicClaudeModelId, readClaudeSettings } from './capabilities';
-import { isClaudeEffortRejectedError, isOversizedClaudeUserEchoLine, isSafeAdeBashCommand, mapClaudeEffortArg as mapClaudeEffortArgHelper, mapClaudeThinkingTokens as mapClaudeThinkingTokensHelper, sanitizeSensitiveErrorText, truncateToolPreview } from './engineAdapterHelpers';
+import { isClaudeEffortRejectedError, isOversizedClaudeUserEchoLine, mapClaudeEffortArg as mapClaudeEffortArgHelper, mapClaudeThinkingTokens as mapClaudeThinkingTokensHelper, sanitizeSensitiveErrorText, truncateToolPreview } from './engineAdapterHelpers';
 import { LineByteAccumulator } from './lineByteAccumulator';
-import { isRealPathWithinOrEqual } from './agentEnvIsolation';
-import { capture, emitThinkingProgress, EngineAttachment, EngineRuntime, EngineRuntimeCapabilities, EngineSendOptions, EngineThinkingLevel, EngineTurnTokenUsage, HistoryEntry, identityFromSendOptions, isAutonomousModeEnabled, NativeSession, prepareAgentChildEnv, prepareRemoteAgentChildEnv, raceWithCancellation, REMOTE_REATTACH_BACKOFFS_MS, spawnEngine, stopEngine, stopEngineWithFallback, waitForBackoffOrResume } from './runtime';
+import { capture, emitThinkingProgress, EngineAttachment, EngineRuntime, EngineRuntimeCapabilities, EngineSendOptions, EngineThinkingLevel, EngineTurnTokenUsage, HistoryEntry, isAutonomousModeEnabled, NativeSession, prepareAgentChildEnv, prepareRemoteAgentChildEnv, raceWithCancellation, REMOTE_REATTACH_BACKOFFS_MS, spawnEngine, stopEngine, stopEngineWithFallback, waitForBackoffOrResume } from './runtime';
 import { createMultiStepTurnUsageAccumulator, normalizeProviderTokenUsage } from './usageTracker';
 
 const claudeRemoteHistoryCache = new Map<string, { readonly sig: string; readonly file: string; readonly entries: HistoryEntry[] }>();
@@ -346,34 +344,6 @@ function contextWindowLabel(model?: string): string {
 	return '200,000 tokens';
 }
 
-function isSafeAdeOrchestratorToolCall(
-	hasAdeAgentToken: boolean,
-	toolName: string | undefined,
-	rawInput: object | undefined,
-	remoteTarget?: CloudHostTarget,
-): boolean {
-	if (!hasAdeAgentToken) {
-		return false;
-	}
-	if (toolName === 'Read' || toolName === 'Glob' || toolName === 'Grep' || toolName === 'LS') {
-		return true;
-	}
-	const input = (rawInput ?? {}) as Record<string, unknown>;
-	if (toolName === 'Write' || toolName === 'Edit') {
-		// Remote hosts cannot be verified synchronously against local symlinks/os.tmpdir() — require explicit user approval in Safe Mode
-		if (remoteTarget) {
-			return false;
-		}
-		const fp = typeof input.file_path === 'string' ? input.file_path : '';
-		if (!fp) { return false; }
-		return isRealPathWithinOrEqual(fp, '/tmp') || isRealPathWithinOrEqual(fp, '/private/tmp') || isRealPathWithinOrEqual(fp, os.tmpdir());
-	}
-	if (toolName === 'Bash') {
-		const cmd = typeof input.command === 'string' ? input.command : '';
-		return isSafeAdeBashCommand(cmd, remoteTarget?.os);
-	}
-	return false;
-}
 
 export async function hasLocalClaudeTranscript(sessionId: string, cwd?: string, configDir?: string): Promise<boolean> {
 	const safeId = sessionId.trim();
@@ -1095,9 +1065,6 @@ export class ClaudeRuntime implements EngineRuntime {
 	}
 
 	private async resolvePermissionMode(options?: EngineSendOptions): Promise<string | undefined> {
-		if (options?.automatedEngineering) {
-			return 'bypassPermissions';
-		}
 		const requested = options?.permissionMode?.trim();
 		switch (requested) {
 			case 'ask':
@@ -1457,14 +1424,12 @@ export class ClaudeRuntime implements EngineRuntime {
 		}
 		const permissionMode = await this.resolvePermissionMode(options);
 		const bypassPermissions = permissionMode === 'bypassPermissions';
-		const isAutoEng = Boolean(options?.automatedEngineering);
 		const outcome = await this.streamPersistentClaudeRun(session, {
 			args: [],
 			customEnv: {},
 			remotePersistentId: liveOrUnread.id,
 			attachOnly: true,
 			bypassPermissions,
-			isAutoEng,
 			stream,
 			token,
 			options,
@@ -1484,13 +1449,12 @@ export class ClaudeRuntime implements EngineRuntime {
 			readonly attachOnly?: boolean;
 			readonly userLinePayload?: string;
 			readonly bypassPermissions: boolean;
-			readonly isAutoEng: boolean;
 			readonly stream: vscode.ChatResponseStream;
 			readonly token: vscode.CancellationToken;
 			readonly options?: EngineSendOptions;
 		},
 	): Promise<{ readonly sawResult: boolean; readonly interimUsage?: UsagePayload; readonly sessionMissing?: boolean }> {
-		const { args, customEnv, remotePersistentId, attachOnly, userLinePayload, bypassPermissions, isAutoEng, stream, token, options } = params;
+		const { args, customEnv, remotePersistentId, attachOnly, userLinePayload, bypassPermissions, stream, token, options } = params;
 		this.trackPersistentId(session.id, remotePersistentId);
 		let errorText = '';
 		let resultError: string | undefined;
@@ -1675,7 +1639,7 @@ export class ClaudeRuntime implements EngineRuntime {
 					}
 					if (event.type === 'control_request' && event.request?.subtype === 'can_use_tool') {
 						const request = event.request;
-						if (bypassPermissions || isAutoEng || isSafeAdeOrchestratorToolCall(Boolean(options?.adeAgentToken || (options?.adeProjectId && options?.adeAgentId && !options?.pureWorker)), request.tool_name, request.input, this.remoteTarget)) {
+						if (bypassPermissions) {
 							if (!child.stdin.destroyed) {
 								child.stdin.write(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: event.request_id, response: { behavior: 'allow', updatedInput: request.input } } }) + '\n');
 							}
@@ -1831,7 +1795,6 @@ export class ClaudeRuntime implements EngineRuntime {
 				if (token.isCancellationRequested) {
 					break;
 				}
-				await healAllRemoteControlBridges().catch(() => undefined);
 			}
 		} finally {
 			drainActiveClaudeTools();
@@ -1886,7 +1849,6 @@ export class ClaudeRuntime implements EngineRuntime {
 			const useResume = forceSessionId
 				? false
 				: Boolean(forceResume || (isRemoteSession ? (!session.provisional || hasTranscript) : hasTranscript));
-			const isAutoEng = Boolean(options?.automatedEngineering);
 			const effectiveModel = modelOverride ?? configuredDefaultModel ?? this.initBySession.get(session.id)?.model;
 			const effortArg = includeEffort ? this.mapClaudeEffortArg(options?.thinking, effectiveModel, catalogThinkingLevelsByModel) : undefined;
 			lastRunHadEffortFlag = Boolean(effortArg);
@@ -1904,7 +1866,7 @@ export class ClaudeRuntime implements EngineRuntime {
 				session.id,
 			];
 			const thinkingTokens = this.mapClaudeThinkingTokens(options?.thinking, effectiveModel, catalogThinkingLevelsByModel);
-			const identity = identityFromSendOptions(session.id, options);
+			const identity = { sessionId: session.id };
 			const customEnv: NodeJS.ProcessEnv = this.remoteTarget
 				? await prepareRemoteAgentChildEnv(this.remoteTarget, identity)
 				: await prepareAgentChildEnv(identity);
@@ -1925,7 +1887,6 @@ export class ClaudeRuntime implements EngineRuntime {
 				remotePersistentId,
 				userLinePayload,
 				bypassPermissions,
-				isAutoEng,
 				stream,
 				token,
 				options,

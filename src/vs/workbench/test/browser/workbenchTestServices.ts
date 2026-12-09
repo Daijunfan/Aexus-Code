@@ -61,6 +61,7 @@ import { ContextKeyValue, IContextKeyService } from '../../../platform/contextke
 import { IWorkbenchModeService } from '../../services/workbenchMode/common/workbenchMode.js';
 import { WorkbenchModeService } from '../../services/workbenchMode/browser/workbenchModeService.js';
 import { IProjectNavigationService, ProjectNavigationService } from '../../contrib/files/browser/projectNavigationService.js';
+import { IAetherConnection } from '../../../platform/ade/common/aetherTransport.js';
 import { IAdeProjectsService } from '../../contrib/ade/common/ade.js';
 import { AdeProjectsService } from '../../contrib/ade/browser/adeProjectsService.js';
 import { IProjectTerminalService, ProjectTerminalService } from '../../contrib/terminal/browser/projectTerminalService.js';
@@ -204,13 +205,12 @@ import { InMemoryWorkingCopyBackupService } from '../../services/workingCopy/com
 import { IWorkingCopyEditorService, WorkingCopyEditorService } from '../../services/workingCopy/common/workingCopyEditorService.js';
 import { IWorkingCopyFileService, WorkingCopyFileService } from '../../services/workingCopy/common/workingCopyFileService.js';
 import { IWorkingCopyService, WorkingCopyService } from '../../services/workingCopy/common/workingCopyService.js';
-import { IAdeControlCenterService } from '../../../platform/ade/common/adeControlCenterIpc.js';
-import { TestAdeControlCenterService, TestChatEntitlementService, TestContextService, TestExtensionService, TestFileService, TestHistoryService, TestLifecycleService, TestLoggerService, TestMarkerService, TestProductService, TestStorageService, TestTextResourcePropertiesService, TestWorkspaceTrustManagementService, TestWorkspaceTrustRequestService } from '../common/workbenchTestServices.js';
+import { TestChatEntitlementService, TestContextService, TestExtensionService, TestFileService, TestHistoryService, TestLifecycleService, TestLoggerService, TestMarkerService, TestProductService, TestStorageService, TestTextResourcePropertiesService, TestWorkspaceTrustManagementService, TestWorkspaceTrustRequestService } from '../common/workbenchTestServices.js';
 import { DefaultAccountService } from '../../services/accounts/browser/defaultAccount.js';
 import { IAgentHostConnectionsService } from '../../../platform/agentHost/common/agentHostConnectionsService.js';
 
 // Backcompat export
-export { TestAdeControlCenterService, TestFileService, TestLifecycleService };
+export { TestFileService, TestLifecycleService };
 
 export function createFileEditorInput(instantiationService: IInstantiationService, resource: URI): FileEditorInput {
 	return instantiationService.createInstance(FileEditorInput, resource, undefined, undefined, undefined, undefined, undefined, undefined);
@@ -285,7 +285,6 @@ export function workbenchInstantiationService(
 		contextKeyService?: (instantiationService: IInstantiationService) => IContextKeyService;
 		contextService?: (instantiationService: IInstantiationService) => IWorkspaceContextService;
 		textEditorService?: (instantiationService: IInstantiationService) => ITextEditorService;
-		adeControlCenterService?: (instantiationService: IInstantiationService) => IAdeControlCenterService;
 	},
 	disposables: Pick<DisposableStore, 'add'> = new DisposableStore()
 ): TestInstantiationService {
@@ -416,8 +415,9 @@ export function workbenchInstantiationService(
 	instantiationService.stub(IDefaultAccountService, DefaultAccountService);
 
 	instantiationService.stub(IProjectNavigationService, disposables.add(instantiationService.createInstance(ProjectNavigationService)));
-	const adeControlCenterService = overrides?.adeControlCenterService ? overrides.adeControlCenterService(instantiationService) : disposables.add(new TestAdeControlCenterService());
-	instantiationService.stub(IAdeControlCenterService, adeControlCenterService);
+	instantiationService.stub(IAetherConnection, {
+		channel: { listen: () => Event.None, call: async <T>() => ({ projects: [], workspaces: [] } as T) },
+	});
 	instantiationService.stub(IAdeProjectsService, disposables.add(instantiationService.createInstance(AdeProjectsService)));
 	instantiationService.stub(IProjectTerminalService, disposables.add(instantiationService.createInstance(ProjectTerminalService)));
 	return instantiationService;

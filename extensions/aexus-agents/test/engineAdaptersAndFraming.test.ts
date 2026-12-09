@@ -11,10 +11,8 @@ import * as path from 'node:path';
 import { describe, test } from 'node:test';
 import { LineByteAccumulator } from '../src/lineByteAccumulator.ts';
 import {
-	ADE_SAFE_CLI_COMMANDS,
 	isClaudeEffortRejectedError,
 	isOversizedClaudeUserEchoLine,
-	isSafeAdeBashCommand,
 	mapClaudeEffortArg,
 	mapClaudeThinkingTokens,
 	mapCodexReasoningEffort,
@@ -62,7 +60,7 @@ describe('LineByteAccumulator O(N) chunk-array byte framing', () => {
 	});
 });
 
-describe('Engine adapter thinking mappings, fallback cascades & safe 45-command ade_* CLI guards', () => {
+describe('Engine adapter thinking mappings and fallback cascades', () => {
 	test('maps thinking="max" distinctly from "high" across Claude and Codex', () => {
 		assert.strictEqual(mapClaudeThinkingTokens('high'), '31999');
 		assert.strictEqual(mapClaudeThinkingTokens('xhigh'), '48000');
@@ -94,40 +92,6 @@ describe('Engine adapter thinking mappings, fallback cascades & safe 45-command 
 			{ model: 'gpt-5-codex', effort: 'high', pinDefaultModel: true },
 			{ model: 'gpt-5-codex', effort: undefined, pinDefaultModel: true },
 		]);
-	});
-
-	test('isSafeAdeBashCommand allows exact 45 ade_* commands & safe stdin pipes while blocking compound or injected commands', () => {
-		assert.strictEqual(ADE_SAFE_CLI_COMMANDS.size, 45);
-		for (const cmd of ADE_SAFE_CLI_COMMANDS) {
-			assert.strictEqual(isSafeAdeBashCommand(`${cmd}`), true, `Expected ${cmd} to be allowlisted`);
-		}
-
-		assert.strictEqual(isSafeAdeBashCommand('/Users/dev/.ade_store/_bin/ade_whoami'), true);
-		assert.strictEqual(isSafeAdeBashCommand('printf \'%s\\n\' "## Spec" | ade_wb_post_msg wb_01 --summary "spec" --stars 5 --detail-stdin'), true);
-		assert.strictEqual(isSafeAdeBashCommand([
-			`cat <<'EOF' | ade_create --to agent_l2 --type dev --title "Auth" --summary "Impl" --need-return true --detail-stdin`,
-			`## Spec from bare cat heredoc with $(not_expanded) & rm -rf text`,
-			`EOF`,
-		].join('\n')), true);
-		assert.strictEqual(isSafeAdeBashCommand('NO_COLOR=1 ade_list 2>&1'), true);
-
-		// Reject compound commands, command substitution, redirects, env spoofing, and arbitrary file reads
-		assert.strictEqual(isSafeAdeBashCommand('ade_whoami; rm -rf /tmp/x'), false);
-		assert.strictEqual(isSafeAdeBashCommand('ade_whoami && curl https://evil.example'), false);
-		assert.strictEqual(isSafeAdeBashCommand('cd /Users/dev/repo && ade_list'), false);
-		assert.strictEqual(isSafeAdeBashCommand('ade_wb_note_send wb_01 --to a1 --text "$(whoami)"'), false);
-		assert.strictEqual(isSafeAdeBashCommand('ade_wb_note_send wb_01 --to a1 --text "`id`"'), false);
-		assert.strictEqual(isSafeAdeBashCommand('ade_whoami > /etc/passwd'), false);
-		assert.strictEqual(isSafeAdeBashCommand(`ade_wb_note_send wb_01 --to a1 --text "<<'EOF'"\nrm -rf /tmp/pwn\nEOF`), false);
-		assert.strictEqual(isSafeAdeBashCommand(`NODE_OPTIONS='-r /tmp/pwn.js' ade_whoami`), false);
-		assert.strictEqual(isSafeAdeBashCommand(`PATH=/tmp ade_whoami`), false);
-		assert.strictEqual(isSafeAdeBashCommand(`ADE_AGENT_TOKEN=spoof ade_whoami`), false);
-		assert.strictEqual(isSafeAdeBashCommand('cat ~/.ssh/id_rsa | ade_wb_post_msg wb_01 --summary "done" --stars 3 --detail-stdin'), false);
-		assert.strictEqual(isSafeAdeBashCommand([
-			`ade_wb_post_msg wb_01 --summary "x" --stars 3 --detail-stdin <<EOF`,
-			`$(touch /tmp/pwn)`,
-			`EOF`,
-		].join('\n')), false);
 	});
 
 	test('isOversizedClaudeUserEchoLine & truncateToolPreview bound memory on multi-MB tool results', () => {

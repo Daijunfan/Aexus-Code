@@ -423,8 +423,9 @@ suite('AexusWorktreeService — P1-A/P1-B Git Worktree Arena', () => {
 
 		const browserCalls = executedCommands.filter(c => c.id === 'workbench.action.browser.open');
 		assert.strictEqual(browserCalls.length, 2);
-		const multiDiffCall = executedCommands.find(c => c.id === '_workbench.openMultiDiffEditor');
+		const multiDiffCall = executedCommands.find(c => c.id === 'aexus.ade.openProjectMultiDiff');
 		assert.ok(multiDiffCall);
+		assert.strictEqual((multiDiffCall.args[0] as URI).toString(), wt2.uri.toString());
 	});
 
 	test('active-only polling tracks only the active repository and cleans up on clear', () => {

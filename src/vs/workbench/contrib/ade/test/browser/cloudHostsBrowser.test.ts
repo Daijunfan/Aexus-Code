@@ -4,6 +4,8 @@
  *--------------------------------------------------------------------------------------------*/
 
 import assert from 'assert';
+import { IAetherConnection } from '../../../../../platform/ade/common/aetherTransport.js';
+import { createCatalogTestConnection } from './aetherCatalogTestConnection.js';
 import { $, append, Dimension } from '../../../../../base/browser/dom.js';
 import { mainWindow } from '../../../../../base/browser/window.js';
 import { DeferredPromise } from '../../../../../base/common/async.js';
@@ -86,7 +88,7 @@ import {
 	isDraftFormEqual,
 	parseProxyJumpChain,
 } from '../../browser/adeCloudHostsEditorPane.js';
-import '../../browser/adeControlHandler.js';
+import '../../browser/adeCloudHostFileSystemProvider.js';
 import { reconcileIdeWorkspaceWithCatalog } from '../../browser/adeProjectManagement.js';
 import { AdeProjectsService } from '../../browser/adeProjectsService.js';
 import { AdeSessionsService } from '../../browser/adeSessionsService.js';
@@ -381,6 +383,7 @@ suite('ProjectTerminalService cloud host launches', () => {
 		});
 		const ide = store.add(services.createInstance(ProjectNavigationService));
 		services.stub(IProjectNavigationService, ide);
+		services.stub(IAetherConnection, createCatalogTestConnection());
 		const ade = store.add(services.createInstance(AdeProjectsService));
 		services.stub(IAdeProjectsService, ade);
 
@@ -515,6 +518,7 @@ suite('reconcileIdeWorkspaceWithCatalog cloud roots & host.* control actions', (
 		});
 		const navigation = store.add(instantiation.createInstance(ProjectNavigationService));
 		instantiation.stub(IProjectNavigationService, navigation);
+		instantiation.stub(IAetherConnection, createCatalogTestConnection());
 		const projects = store.add(instantiation.createInstance(AdeProjectsService));
 		instantiation.stub(IAdeProjectsService, projects);
 		for (const uri of catalog) {
@@ -1924,6 +1928,7 @@ suite('AdeProjectsService cloud host alias migration', () => {
 	test('migrates cloud project URIs and the persisted selected project when an alias changes', async () => {
 		const instantiation = workbenchInstantiationService(undefined, store);
 		const storage = instantiation.get(IStorageService);
+		instantiation.stub(IAetherConnection, createCatalogTestConnection());
 		const projects = store.add(instantiation.createInstance(AdeProjectsService));
 		await projects.whenReady();
 		const oldUri = cloudUri('old-host', '/srv/cloud-app');
@@ -1937,7 +1942,7 @@ suite('AdeProjectsService cloud host alias migration', () => {
 			migrated,
 			cloudProjectUris: projects.projects.filter(project => project.uri.scheme === 'aexus-ssh').map(project => project.uri.toString()),
 			selectedProject: projects.selectedProject?.uri.toString(),
-			persistedSelection: storage.get('aexus.ade.selectedProject', StorageScope.PROFILE),
+			persistedSelection: storage.getObject<{ selectedFolder?: string }>('aexus.aether.workspaceFolders.v1', StorageScope.WORKSPACE)?.selectedFolder,
 		}, {
 			migrated: 1,
 			cloudProjectUris: ['aexus-ssh://new-host/srv/cloud-app'],

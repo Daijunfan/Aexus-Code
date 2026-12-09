@@ -46,9 +46,6 @@ export interface RecordEntry extends NativeSession {
 	nativeId?: string;
 	sessionConfig?: SessionConfigState;
 	cloudProjectUri?: string;
-	adeProjectId?: string;
-	adeAgentId?: string;
-	adeHost?: string;
 	/** Transient in-memory guard while a session is inside `prepareSession()` / `send()` (never persisted to `state.vscdb`). */
 	preparingOrSending?: boolean;
 }
@@ -303,79 +300,6 @@ export function formatRecordProjectLabel(record: RecordEntry): string {
 	return record.cwd;
 }
 
-export async function resolveCliBinDir(extensionPath: string): Promise<string> {
-	const binName = process.platform === 'win32' ? 'ade_whoami.cmd' : 'ade_whoami';
-	const candidates = [
-		path.join(vscode.env.appRoot, 'bin'),
-		path.resolve(vscode.env.appRoot, '..', '..', 'bin'),
-		path.resolve(vscode.env.appRoot, '..', '..', '..', 'bin'),
-		path.join(path.dirname(process.execPath), 'bin'),
-	];
-	for (const candidate of candidates) {
-		try {
-			await fs.access(path.join(candidate, binName));
-			return candidate;
-		} catch {
-			// continue
-		}
-	}
-	return path.join(extensionPath, 'bin');
-}
-
-export function parseAdeAgentResourceIds(resourceId: string | undefined): { readonly projectId: string; readonly agentId: string } | undefined {
-	if (!resourceId) {
-		return undefined;
-	}
-	const withoutScheme = resourceId.trim().replace(/^aexus-[a-z0-9_-]+:\/*/i, '');
-	const cleaned = withoutScheme.replace(/^\/+/, '');
-	if (!cleaned.startsWith('ade-')) {
-		return undefined;
-	}
-	const rest = cleaned.slice('ade-'.length);
-	if (!rest || rest.includes('/')) {
-		return undefined;
-	}
-	// Backward compatibility for legacy `ade-${projectId}::${agentId}` records
-	const legacySepIdx = rest.indexOf('::');
-	if (legacySepIdx > 0 && legacySepIdx + 2 < rest.length) {
-		const projectId = rest.slice(0, legacySepIdx);
-		const agentId = rest.slice(legacySepIdx + 2);
-		return projectId && agentId ? { projectId, agentId } : undefined;
-	}
-	// Backward compatibility for legacy double-hyphen `ade-${projectId}--${agentId}` records
-	const doubleDashIdx = rest.indexOf('--');
-	if (doubleDashIdx > 0 && doubleDashIdx + 2 < rest.length) {
-		const projectId = rest.slice(0, doubleDashIdx);
-		const agentId = rest.slice(doubleDashIdx + 2);
-		if (projectId && agentId && !projectId.endsWith('-') && !agentId.startsWith('-')) {
-			return { projectId, agentId };
-		}
-	}
-	// Canonical single-hyphen URI aligned with `parseAdeEmployeeSessionUri` (`ade.ts`)
-	const agentIdx = rest.lastIndexOf('-agent_');
-	if (agentIdx > 0 && agentIdx < rest.length - 1) {
-		return {
-			projectId: rest.slice(0, agentIdx),
-			agentId: rest.slice(agentIdx + 1),
-		};
-	}
-	const projPrefixMatch = /^(proj_[A-Za-z0-9_]+)-(.+)$/.exec(rest);
-	if (projPrefixMatch && projPrefixMatch[1] && projPrefixMatch[2]) {
-		return {
-			projectId: projPrefixMatch[1],
-			agentId: projPrefixMatch[2],
-		};
-	}
-	const sep = rest.indexOf('-');
-	if (sep > 0 && sep < rest.length - 1) {
-		return {
-			projectId: rest.slice(0, sep),
-			agentId: rest.slice(sep + 1),
-		};
-	}
-	return undefined;
-}
-
 export function toEngineType(shortOrFull: string): EngineId {
 	const normalized = shortOrFull.startsWith('aexus-') ? shortOrFull : `aexus-${shortOrFull}`;
 	const found = definitions.find(d => d.type === normalized);
@@ -425,15 +349,6 @@ export function toSessionOptionsRecord(groups: readonly vscode.ChatSessionProvid
 }
 
 export function toSendOptions(cfg: SessionConfigState | undefined, extra: {
-	pureWorker?: boolean;
-	adeProjectId?: string;
-	adeAgentId?: string;
-	adeSessionResource?: string;
-	adeAgentToken?: string;
-	adeControlSocketPath?: string;
-	adeRemoteControlEndpoint?: string;
-	adeRemoteBridgeFile?: string;
-	automatedEngineering?: boolean;
 	attachments?: readonly EngineAttachment[];
 	onInterimUsage?: (cumulativeTurnUsage: EngineTurnTokenUsage) => void;
 	onContextCompacted?: () => void;
@@ -451,15 +366,6 @@ export function toSendOptions(cfg: SessionConfigState | undefined, extra: {
 		sandboxMode: cfg?.sandboxMode && cfg.sandboxMode !== 'default' ? cfg.sandboxMode : undefined,
 		webSearch: cfg?.webSearch,
 		attachments: extra.attachments,
-		pureWorker: extra.pureWorker,
-		adeProjectId: extra.adeProjectId,
-		adeAgentId: extra.adeAgentId,
-		adeSessionResource: extra.adeSessionResource,
-		adeAgentToken: extra.adeAgentToken,
-		adeControlSocketPath: extra.adeControlSocketPath,
-		adeRemoteControlEndpoint: extra.adeRemoteControlEndpoint,
-		adeRemoteBridgeFile: extra.adeRemoteBridgeFile,
-		automatedEngineering: extra.automatedEngineering,
 		onInterimUsage: extra.onInterimUsage,
 		onContextCompacted: extra.onContextCompacted,
 		abortSignal: extra.abortSignal,
