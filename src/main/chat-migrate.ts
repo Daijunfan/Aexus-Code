@@ -20,7 +20,7 @@ import { invalidateAssetCatalog } from './assets'
 import { atomicJson, readJson } from './atomic-file'
 import { isAppAdministrator, requestContext, withCaller } from './authorization'
 import { catalog, catalogReadOnly, emitChatChange, groupId as parseGroupId, indexFile } from './chat-group-store'
-import { cloudHostTarget, getCloudHost, listCloudHosts } from './cloud-hosts'
+import { cloudHostDisplayName, cloudHostTarget, getCloudHost, listCloudHosts } from './cloud-hosts'
 import { sharedFilesChanged } from './conversation-workspaces'
 import { withGroupFileMutation } from './group-file-mutations'
 import { invalidateLibraryOverview } from './library'
@@ -77,14 +77,7 @@ function principalOwnerKey(): string {
   return p.kind === 'operator' ? 'operator' : p.employeeId
 }
 
-function hostNameFor(hostId?: string, fallback?: string): string | undefined {
-  if (!hostId) return fallback
-  try {
-    return getCloudHost(hostId).name
-  } catch {
-    return fallback ?? hostId
-  }
-}
+const hostNameFor = cloudHostDisplayName
 
 function resolveCurrentGroupStorage(group: ChatGroup): { endpoint: MigrationEndpoint; legacyWrapperDir?: string } {
   if (group.storage) {

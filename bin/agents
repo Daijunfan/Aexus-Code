@@ -61,6 +61,10 @@ function jsonArgument(value) {
   if (!value || typeof value !== 'string') throw new Error('Expected JSON or @file')
   return JSON.parse(value.startsWith('@') ? readInputFile(value.slice(1)) : value)
 }
+function layoutArgument(value) {
+  if (!value || typeof value !== 'string') throw new Error('Expected a layout preset name (e.g. grid-3x3) or JSON')
+  return /^[\s{"@[]/.test(value) ? jsonArgument(value) : value.trim()
+}
 /** Presentation is per message, never inferred from the Core's active window. */
 function messageSourceOption(parts) {
   const index=parts.indexOf('--source-view');if(index<0)return {}
@@ -180,13 +184,6 @@ let onEvent = (m) => {
     }
   } else if (m.channel === 'session:turn-end' || m.channel === 'session:end') {
     console.log()
-  } else if (m.channel === 'chats:stream') {
-    const p = m.payload || {}
-    if (p.event === 'chunk' && typeof p.delta === 'string') process.stdout.write(p.delta)
-    else if (p.event === 'status' && p.phase) console.log(`\n  [${p.characterId}] ${p.phase}`)
-    else if (p.event === 'done') console.log(`\n[${p.characterId}] done (${p.latencyMs ?? 0}ms)`)
-    else if (p.event === 'error') console.error(`\n[${p.characterId}] error: ${p.error}`)
-    else if (p.event === 'complete') console.log(`\nrun ${p.runId} complete: ${p.completedCount} ok, ${p.failedCount} failed`)
   } else if (m.channel === 'bot:stream') {
     const p = m.payload || {}
     if (p.kind === 'delta' && typeof p.text === 'string') process.stdout.write(p.text)
@@ -219,17 +216,6 @@ async function main() {
     const p=parse(rest);if((p.images!==undefined||p.files!==undefined)&&!['send','enqueue'].includes(sub))throw Error('--images is supported by session send and enqueue');const result=await send({cmd:'session.'+sub,args:{employee:p.employee,clientMessageId:p['client-message-id'],sourceView:p['source-view'],replyTo:p['reply-to'],replyConversation:p['reply-conversation'],replyTextOnly:p['reply-text-only']?true:undefined,replyQuote:p['reply-quote']===undefined?undefined:jsonArgument(p['reply-quote']),images:p.images===undefined?undefined:jsonArgument(p.images),files:p.files===undefined?undefined:jsonArgument(p.files),text:p.text??p._.join(' '),limit:p.limit?Number(p.limit):undefined,thinking:!!p.thinking,raw:!!p.raw,messageId:p['message-id'],expectedMessageId:p['expected-message-id']}},{stream:sub==='follow'});if(sub==='follow'){if(useJson)console.log(JSON.stringify({type:'snapshot',...result.initial}));else if(result.initial.text)console.log(result.initial.text);process.on('SIGINT',()=>{result.stream.end();process.exit(0)});return}return out(result)
   }
   const command=`${group}${sub && !sub.startsWith('-') ? '.' + sub : ''}`
-  if(command==='chats.follow'){
-    const p=parse(rest),followArgs={...(p._[0]!==undefined?{runId:p._[0]}:{}),...(p['run-id']!==undefined?{runId:p['run-id']}:{}),...(p.character!==undefined?{characterId:p.character}:{}),...(p['character-id']!==undefined?{characterId:p['character-id']}:{})}
-    const res=await send({cmd:'chats.follow',args:followArgs},{stream:true})
-    if(useJson)console.log(JSON.stringify({type:'snapshot',...res.initial}))
-    else{
-      for(const ev of res.initial.events||[])onEvent({channel:'chats:stream',payload:ev})
-      if(!res.initial.active&&(!res.initial.events||!res.initial.events.length))console.log(`chats.follow: ${res.initial.status}`)
-    }
-    if(res.initial.active){process.on('SIGINT',()=>{res.stream.end();process.exit(0)})}else{res.stream.end()}
-    return
-  }
   if(command==='bot.follow'){
     const p=parse(rest),followArgs={...(p._[0]!==undefined?{id:p._[0]}:{}),...(p.id!==undefined?{id:p.id}:{})}
     const res=await send({cmd:'bot.follow',args:followArgs},{stream:true})
@@ -258,7 +244,7 @@ async function main() {
       if(p['library-item-order']!==undefined)a.libraryItemOrder=jsonArgument(p['library-item-order'])
       if(p['view-appearance']!==undefined)a.viewAppearance=jsonArgument(p['view-appearance'])
       if(p.view!==undefined){
-        if(!['chats','messages','news'].includes(p.view))throw Error('--view accepts chats, messages or news')
+        if(!['library','messages','news'].includes(p.view))throw Error('--view accepts library, messages or news')
         if(p['view-appearance']!==undefined)throw Error('Choose --view or --view-appearance')
         if(a.theme===undefined&&a.themeColor===undefined)throw Error('--view requires --theme or --theme-color')
         a.viewAppearance={[p.view]:{...(a.theme!==undefined?{theme:a.theme}:{}),...(a.themeColor!==undefined?{themeColor:a.themeColor}:{})}};delete a.theme;delete a.themeColor
@@ -280,7 +266,7 @@ async function main() {
     }
     case 'management.global':if(!['on','off'].includes(rest[1]))throw Error('Use on or off');return out(await call('management.global',{id:rest[0],enabled:rest[1]==='on'}))
     case 'session.status':{const p=parse(rest);return out(await call('session.status',{employee:p.employee}))}
-    case 'view.select': {const p=parse(rest);if(p['toggle-navigation']!==undefined&&typeof p['toggle-navigation']!=='boolean')throw Error('Use --toggle-navigation without a value');if(p.subpage!==undefined&&!['web','dot-grok','board'].includes(String(p.subpage)))throw Error('--subpage accepts web, dot-grok or board');return out(await call('view.select',{id:p._[0],...(p.subpage!==undefined?{chatsSubpage:p.subpage}:{}),...(p.section?{librarySection:p.section}:{}),toggleNavigation:p['toggle-navigation']}))}
+    case 'view.select': {const p=parse(rest);if(p['toggle-navigation']!==undefined&&typeof p['toggle-navigation']!=='boolean')throw Error('Use --toggle-navigation without a value');return out(await call('view.select',{id:p._[0],...(p.section?{librarySection:p.section}:{}),toggleNavigation:p['toggle-navigation']}))}
     case 'transfer.download-save':{const p=parse(rest);if(!p.path)throw Error('Provide --path on the Core host');return out(await call('transfer.download-save',{from:jsonArgument(p.from),path:p.path,overwrite:!!p.overwrite}))}
     case 'chat.file':{const p=parse(rest);return out(await call('chat.file',{id:p._[0],path:p.path,operation:p.operation,offset:Number(p.offset??0)}))}
     case 'messenger.draft':{const p=parse(rest),data=jsonArgument(p.data);if(!data||typeof data!=='object'||Array.isArray(data)||'conversation' in data)throw Error('Use a draft object without conversation');if(p.scope!==undefined&&data.scope!==undefined&&p.scope!==data.scope)throw Error('Draft scope options must agree');return out(await call('messenger.draft',{...data,...(p.scope!==undefined?{scope:p.scope}:{}),conversation:p._[0]}))}
@@ -353,9 +339,9 @@ async function main() {
     case 'chat.update': {const p=parse(rest),patch=jsonArgument(p.patch);if(!patch||typeof patch!=='object'||Array.isArray(patch)||'id' in patch)throw Error('Use a group patch without id');return out(await call('chat.update',{...patch,id:p._[0]}))}
     case 'chat.edit': {const p=parse(rest);return out(await call('chat.edit',{id:p._[0],messageId:p.message,text:p.file?readInputFile(p.file):p.text,expectedRevision:p['expected-revision']===undefined?undefined:Number(p['expected-revision'])}))}
     case 'chat.mute': {const p=parse(rest);return out(await call('chat.mute',{id:p._[0],member:p.member,muted:!p.off,durationSeconds:p.for===undefined?undefined:Number(p.for)}))}
-    case 'chat.send':case 'chat.post': {const p=parse(rest);if(p.silent!==undefined)throw Error('Silent publication is removed. To remain silent, do not call chat post');const a={id:p._[0],text:p.file?readInputFile(p.file):p.text,images:p.images===undefined?undefined:jsonArgument(p.images),files:p.files===undefined?undefined:jsonArgument(p.files),layout:p.layout===undefined?undefined:jsonArgument(p.layout),clientMessageId:p['client-message-id'],replyTo:p['reply-to'],replyConversation:p['reply-conversation'],replyTextOnly:p['reply-text-only']?true:undefined,replyQuote:p['reply-quote']===undefined?undefined:jsonArgument(p['reply-quote'])};if(sub==='send'){a.mentions=p.mentions===undefined?[]:p.mentions==='all'?'all':jsonArgument(p.mentions);if(p.mode!==undefined)a.mode=p.mode;if(p['composer-selections']!==undefined)a.composerSelections=jsonArgument(p['composer-selections'])}else{a.kind=p.kind;if(p.mentions!==undefined)a.mentions=jsonArgument(p.mentions)}return out(await call('chat.'+sub,a))}
+    case 'chat.send':case 'chat.post': {const p=parse(rest);if(p.silent!==undefined)throw Error('Silent publication is removed. To remain silent, do not call chat post');const a={id:p._[0],text:p.file?readInputFile(p.file):p.text,images:p.images===undefined?undefined:jsonArgument(p.images),files:p.files===undefined?undefined:jsonArgument(p.files),layout:p.layout===undefined?undefined:layoutArgument(p.layout),clientMessageId:p['client-message-id'],replyTo:p['reply-to'],replyConversation:p['reply-conversation'],replyTextOnly:p['reply-text-only']?true:undefined,replyQuote:p['reply-quote']===undefined?undefined:jsonArgument(p['reply-quote'])};if(sub==='send'){a.mentions=p.mentions===undefined?[]:p.mentions==='all'?'all':jsonArgument(p.mentions);if(p.mode!==undefined)a.mode=p.mode;if(p['composer-selections']!==undefined)a.composerSelections=jsonArgument(p['composer-selections'])}else{a.kind=p.kind;if(p.mentions!==undefined)a.mentions=jsonArgument(p.mentions)}return out(await call('chat.'+sub,a))}
     case 'view.open': {
-      const p=parse(rest);if(p.subpage!==undefined&&!['web','dot-grok','board'].includes(String(p.subpage)))throw Error('--subpage accepts web, dot-grok or board');return out(await call('view.open',{kind:p._[0],...(p.subpage!==undefined?{chatsSubpage:p.subpage}:{}),...(p.section?{librarySection:p.section}:{}),...(p['host-id']?{libraryHostId:p['host-id']}:{}),...(p.query?{libraryQuery:p.query}:{}),name:p.name,employee:p.employee,chatId:p.chat,channelId:p.channel,sourceId:p.source,pluginId:p.plugin,settings:p.mode?{mode:p.mode,pluginId:p.plugin,remote:remoteFlags(p)}:undefined,details:!!p.details}))
+      const p=parse(rest);return out(await call('view.open',{kind:p._[0],...(p.section?{librarySection:p.section}:{}),...(p['host-id']?{libraryHostId:p['host-id']}:{}),...(p.query?{libraryQuery:p.query}:{}),name:p.name,employee:p.employee,chatId:p.chat,channelId:p.channel,sourceId:p.source,pluginId:p.plugin,settings:p.mode?{mode:p.mode,pluginId:p.plugin,remote:remoteFlags(p)}:undefined,details:!!p.details}))
     }
     case 'view.details': return out(await call('view.details',{enabled:rest[0]==='on'}))
     case 'remote.check': {const p=parse(rest);return out(await call('remote.check',{employee:p.employee,hostId:p['host-id'],directory:p['remote-dir']??p.directory,remote:remoteFlags(p)}))}

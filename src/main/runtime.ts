@@ -7,7 +7,7 @@ import {startScriptMonitors,stopScriptMonitors} from './script-monitors'
 import {startScheduler,stopScheduler,reconcileSchedules,wakeScheduler,notifyScheduleEvent,notifySessionSchedule} from './scheduler/service'
 import {catalogReadOnly as chatStoredGroupsReadOnly,chatMessageIndex,flushAllPendingChatGroups} from './chat-group-store'
 import {startBotWorkers,stopBotWorkers} from './bot-workers'
-import {connectChatsChrome,startChatsRuntime,stopChatsRuntime} from './chats'
+import {startBotRuntime,stopBotRuntime} from './bot-bridge/bot-runtime'
 import {ensureChannelContent} from './channel-content'
 import {channelStorageSettings,closeChannelStorageTransport} from './channel-storage-transport'
 import {closeChannelStoragePool} from './channel-storage'
@@ -136,14 +136,9 @@ export function mergeStoreChangesLossless(earlier: StoreChanges, later: StoreCha
   }
 }
 
-function wakeDesktopChromeRelay() {
-  if (process.versions.electron && !process.env.ELECTRON_RUN_AS_NODE) void connectChatsChrome().catch(() => {})
-}
-
 /** Wake background schedulers and remote channel sync immediately after host resume/unlock. */
 export function wakeRuntime() {
   wakeScheduler()
-  wakeDesktopChromeRelay()
   if (channelStorageSettings()) {
     void ensureChannelContent().catch(error => console.error('[Channel storage]', error.message))
   }
@@ -406,7 +401,7 @@ export function startRuntime(notify: (channel: string, payload: any) => void = (
   })
   const unwindows=onPluginWindows(windows=>broadcast('plugin:windows',windows))
   const unview = onViewChange((state,clientId) => publishEvent('view:changed',state,clientId))
-  startServer(() => {if(channelStorageSettings())void ensureChannelContent().catch(error=>console.error('[Channel storage]',error.message));startInitializations();startScheduler(broadcast);startQuestions(broadcast);startBotWorkers();void startChatsRuntime(publishEvent).then(wakeDesktopChromeRelay).catch(error=>console.error('[Chats runtime]',error));startScriptMonitors(notifyScheduleEvent,()=>{reconcileSchedules(false);publishEvent('monitor:changed',{})});startConversationNotices(broadcast);startGroupRetention()})
+  startServer(() => {if(channelStorageSettings())void ensureChannelContent().catch(error=>console.error('[Channel storage]',error.message));startInitializations();startScheduler(broadcast);startQuestions(broadcast);startBotWorkers();void startBotRuntime().catch(error=>console.error('[Bot runtime]',error));startScriptMonitors(notifyScheduleEvent,()=>{reconcileSchedules(false);publishEvent('monitor:changed',{})});startConversationNotices(broadcast);startGroupRetention()})
   return async (saved?:()=>void) => {
     // Save guards run before teardown. After they pass, cancel every producer
     // before awaiting drains: those drains may themselves be waiting on an engine.
@@ -421,7 +416,7 @@ export function startRuntime(notify: (channel: string, payload: any) => void = (
       storeFrameTimer = undefined
     }
     pendingStoreEvent = undefined
-    const producers=[stopBotWorkers(),stopChatsRuntime(),stopScriptMonitors(),stopInitializations(),stopScheduler()]
+    const producers=[stopBotWorkers(),stopBotRuntime(),stopScriptMonitors(),stopInitializations(),stopScheduler()]
     await Promise.all([...producers,closeWorkers(),closeAll(),closeTerminals()])
     // A producer already inside a dispatch may have opened a session while the
     // first close was in flight. No producers remain after the drain above.

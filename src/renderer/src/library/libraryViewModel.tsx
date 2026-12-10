@@ -4,11 +4,12 @@ import type { AssetNode } from '../../../shared/asset-schema';
 import type { ChannelView } from '../../../shared/channels';
 import type { ChatGroupView } from '../../../shared/chat-groups';
 import { directoryName } from '../../../shared/directory-names';
+import { escapeRegExp } from '../../../shared/text';
 import type { LibraryDomainId, LibrarySearchDomain } from '../../../shared/library-api';
 import type { CloudHost } from '../../../shared/remote';
 import type { Store } from '../../../shared/types';
 import { interfaceLanguage } from '../i18n';
-import { lt, sliceUtf16Safe } from './libraryText';
+import { lt, truncateUtf16Safe } from './libraryText';
 import { TeamOSIcon } from '../office/TeamOSIcon';
 
 export type Action = (
@@ -26,6 +27,16 @@ export type FolderVariety =
   | 'host'
   | 'folder';
 
+export type RemoteHostSummary = {
+  id: string;
+  name: string;
+  os?: 'linux' | 'macos' | 'windows';
+  distribution?: string;
+  address?: string;
+  connected?: boolean;
+  cloudHost?: CloudHost;
+};
+
 export type ShelfFolderCard = {
   id: string;
   title: string;
@@ -33,7 +44,10 @@ export type ShelfFolderCard = {
   meta?: string;
   count?: number;
   variety: FolderVariety;
-  section: 'workspaces' | 'messages' | 'hosts';
+  section: 'workspaces' | 'groups' | 'channels' | 'hosts';
+  isLocalHost?: boolean;
+  localHostOs?: 'macos' | 'windows' | 'linux';
+  remoteHost?: RemoteHostSummary;
   employeeId?: string;
   group?: ChatGroupView;
   channel?: ChannelView;
@@ -246,7 +260,9 @@ export function localizedCrumbLabel(id: string, fallback: string): string {
     case 'root':
       return lt('All Spaces', '全部空间');
     case 'hosts':
-      return lt('Cloud Hosts', '云主机');
+      return lt('Hosts & Devices', '主机与设备');
+    case 'host:local':
+      return lt('This Mac', '本机 Mac');
     case 'saved-clips':
       return lt('Saved Clips', '已收藏情报');
     default:
@@ -285,9 +301,7 @@ export function localizedSearchSubtitle(raw: string | undefined | null): string 
     .replace(/ · Line (\d+) · /g, ' · 第 $1 行 · ');
 }
 
-export function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
+export { escapeRegExp };
 
 /** Wrap query substrings in <mark> without ever interpreting user input as HTML/regex syntax. */
 export function highlightMatches(text: string | undefined | null, query: string): ReactNode {
@@ -359,7 +373,7 @@ export function employeeMatchesFolderName(
     if (!norm) continue;
     if (norm === target) return true;
     const suffix = emp.id.slice(-8).replace(/[^a-z0-9]/gi, '').toLowerCase();
-    const normPrefix = sliceUtf16Safe(norm, 60);
+    const normPrefix = truncateUtf16Safe(norm, 60);
     if (suffix && (target === `${normPrefix}-${suffix}` || target.startsWith(`${normPrefix}-${suffix}-`))) {
       return true;
     }

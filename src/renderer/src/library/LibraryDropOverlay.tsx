@@ -1,6 +1,7 @@
 import { memo, useRef, useState, type ReactNode } from 'react';
 import { Icon } from '../components/Icon';
 import { lt, useI18n } from './libraryText';
+import { isOutboundImageDragActive } from '../chat/nativeImageDrag';
 
 export type LibraryDropOverlayProps = {
   disabled: boolean;
@@ -23,26 +24,32 @@ export const LibraryDropOverlay = memo(function LibraryDropOverlay({
     <div
       className="library-content"
       onDragEnter={(e) => {
-        if (disabled || !canWriteCurrentFolder) return;
+        if (disabled || !canWriteCurrentFolder || isOutboundImageDragActive()) return;
         if (!Array.from(e.dataTransfer.types || []).includes('Files')) return;
         e.preventDefault();
         dragDepthRef.current += 1;
         setDragOverShelf(true);
       }}
       onDragOver={(e) => {
-        if (disabled || !canWriteCurrentFolder) return;
+        if (disabled || !canWriteCurrentFolder || isOutboundImageDragActive()) return;
         if (!Array.from(e.dataTransfer.types || []).includes('Files')) return;
         e.preventDefault();
         e.dataTransfer.dropEffect = 'copy';
       }}
       onDragLeave={(e) => {
-        if (disabled) return;
+        if (disabled || isOutboundImageDragActive()) return;
         if (!Array.from(e.dataTransfer.types || []).includes('Files')) return;
         e.preventDefault();
         dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
         if (dragDepthRef.current === 0) setDragOverShelf(false);
       }}
       onDrop={(e) => {
+        if (isOutboundImageDragActive()) {
+          e.preventDefault();
+          dragDepthRef.current = 0;
+          setDragOverShelf(false);
+          return;
+        }
         if (disabled) return;
         const list = Array.from(e.dataTransfer.files ?? []);
         if (!list.length) return;

@@ -6,6 +6,7 @@ import { CollaborationProvider } from './components/ChatQuestions'
 import { installTransientScrollbars } from './scrollbars'
 import { installGlobalTelegramRipple } from './chat/telegramRipple'
 import { api } from './api'
+import { attachSessionDeltaTransport } from './state/sessionStore'
 import { WebGate } from './web/Gate'
 import './web/web.css'
 import { installUiInspector } from './uiInspector'
@@ -22,10 +23,11 @@ import './styles/workbench.css'
 
 // Lets the CLI inspect what is on screen, so tests can assert rendering.
 document.documentElement.dataset.clientMode = api.mode
+attachSessionDeltaTransport(api)
 installDesktopQuitNotice()
 installTransientScrollbars()
 installGlobalTelegramRipple()
-installUiInspector((a) => (window as any).agents.answerUi(a))
+installUiInspector((a) => api.answerUi(a))
 
 createRoot(document.getElementById('root')!).render(
   <React.StrictMode>

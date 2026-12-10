@@ -431,9 +431,10 @@
   transform:none;
 }
 
-/* Ensure Image Lightbox sits strictly above channel controls with an opaque dim backdrop */
+/* Ensure Image Lightbox sits strictly above channel controls with an opaque dim backdrop and disables Electron window drag */
 .message-image-overlay{
   z-index:10200!important;
   isolation:isolate;
   background:rgba(9,13,22,.88)!important;
+  -webkit-app-region:no-drag!important;
 }

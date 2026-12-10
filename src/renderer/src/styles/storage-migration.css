@@ -26,6 +26,24 @@
   gap: 4px;
 }
 
+.storage-host-badge.is-xs {
+  padding: 0.5px 5px;
+  font-size: 9.5px;
+  font-weight: 560;
+  line-height: 1.35;
+  gap: 3px;
+  border-radius: 6px;
+  align-self: center;
+}
+
+.storage-host-badge.is-xs > .codicon,
+.storage-host-badge.is-xs > svg,
+.storage-host-badge.is-xs > .team-os {
+  width: 10px;
+  height: 10px;
+  font-size: 10px;
+}
+
 .storage-host-badge.is-remote {
   background: color-mix(in srgb, #0891b2 11%, var(--bg-elev));
   border-color: color-mix(in srgb, #0891b2 28%, var(--border-soft));
@@ -46,11 +64,33 @@
 }
 
 .storage-host-badge > .codicon,
-.storage-host-badge > svg {
+.storage-host-badge > svg,
+.storage-host-badge > .team-os {
   flex: none;
   width: 12px;
   height: 12px;
   font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.storage-host-badge > .team-os > svg,
+.storage-host-badge > .team-os > img,
+.storage-host-badge > .team-os > .team-os-apple {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.storage-host-badge > .team-os > .team-os-apple {
+  background: currentColor;
+  mask-size: contain;
+  mask-repeat: no-repeat;
+  mask-position: center;
+  -webkit-mask-size: contain;
+  -webkit-mask-repeat: no-repeat;
+  -webkit-mask-position: center;
 }
 
 .storage-host-badge-label {
@@ -64,20 +104,25 @@
   font-weight: 500;
 }
 
-/* Subtle sidebar cloud indicator (mirrors .message-clone-mark) */
-.message-cloud-mark {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex: none;
-  color: color-mix(in srgb, #0891b2 78%, var(--fg-faint));
-  font-size: 11px;
-  opacity: 0.85;
+/* Sidebar row inline micro host pill */
+.message-contact-host-badge {
+  flex: 0 1 auto;
+  max-width: 108px;
+  margin-left: auto;
+  opacity: 0.95;
+}
+
+.message-contact.selected .message-contact-host-badge {
+  background: color-mix(in srgb, var(--button-ink, #fff) 18%, transparent);
+  border-color: color-mix(in srgb, var(--button-ink, #fff) 34%, transparent);
+  color: var(--button-ink, #fff);
 }
 
 :root:is([data-shell-theme="dark"], [data-theme=default], [data-theme=black], [data-theme=space], [data-theme=midnight], [data-theme=sage])
-  .message-cloud-mark {
-  color: #67e8f9;
+  .message-contact.selected .message-contact-host-badge.is-remote {
+  background: color-mix(in srgb, #22d3ee 20%, transparent);
+  border-color: color-mix(in srgb, #67e8f9 42%, transparent);
+  color: #a5f3fc;
 }
 
 /* --- Storage Summary Card (used in GroupHub, ConversationControls, ChannelEngineEditor, EmployeeProfile) --- */
@@ -217,37 +262,7 @@
   font-size: 11px;
 }
 
-.message-runtime-control .session-directory-wrap {
-  display: flex;
-  flex-direction: column;
-  align-items: stretch;
-  gap: 8px;
-  min-width: 0;
-  width: 100%;
-  max-width: none;
-}
-
-.message-runtime-control .session-directory-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.message-runtime-control .session-directory-wrap .storage-summary-path {
-  padding: 7px 9px;
-  white-space: normal;
-  overflow: visible;
-  text-overflow: clip;
-  max-width: none;
-}
-
-.message-runtime-control .session-directory-wrap .storage-migrate-trigger {
-  min-height: 30px;
-  padding: 4px 10px;
-  font-size: 11.5px;
-}
+/* Runtime modal styles live in styles/runtime-settings.css. */
 
 /* --- Storage Location Picker --- */
 .storage-location-picker {

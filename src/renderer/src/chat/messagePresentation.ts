@@ -22,8 +22,15 @@ export function messageGroups(items:Groupable[]):Map<string,BubbleGroup>{
   }))
 }
 
-/** Long text and illustrated reports share one reading measure; brief replies stay compact. */
-export const messageLayout=(text:string)=>text.trim().length>160||text.includes('\n')?'reading':'compact'
+/** Long text and illustrated reports share one reading measure; brief replies & photo-grid captions stay compact. */
+export const messageLayout=(text:string)=>{
+  if(/!\[[^\]]*\]\(attachment:[^)]+\)/i.test(text)){
+    const proseLines=text.replace(/!\[[^\]]*\]\(attachment:[^)]+\)/gi,'').split('\n').map(line=>line.trim()).filter(Boolean)
+    const proseLength=proseLines.reduce((sum,line)=>sum+line.length,0)
+    return proseLength>160||proseLines.length>3?'reading':'compact'
+  }
+  return text.trim().length>160||text.includes('\n')?'reading':'compact'
+}
 
 type MotionMessage={id:string;outgoing:boolean;text?:string}
 type SendOrigin={box:DOMRect;text:string;time:number}

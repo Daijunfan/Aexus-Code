@@ -1,11 +1,13 @@
 import '../styles/library-native.css';
+import '../styles/settings-library-craft.css';
 import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { MessageWallpaper, wallpaperColors, wallpaperIsDark } from '../chat/MessageWallpaper';
 import { assetTitle } from '../../../shared/asset-presentation';
 import type { AssetNode, AssetTree } from '../../../shared/asset-schema';
 import type { ChannelView } from '../../../shared/channels';
 import { isBotChannel, type ChatGroupView } from '../../../shared/chat-groups';
 import type { HubNavigationIntent } from '../../../shared/hub-entity';
-import type { LibraryItemOrder, LibraryOrderSection } from '../../../shared/preferences';
+import type { LibraryCategory, LibraryItemOrder } from '../../../shared/preferences';
 import type {
   LibraryDomainSummary,
   LibraryFileHighlight,
@@ -23,13 +25,14 @@ import { emitAmbientFeedback } from '../chat/ambientFeedback';
 import { askBotWithContext } from '../chat/askBotWithContext';
 import { handleTelegramRippleClick, handleTelegramRipplePointerDown } from '../chat/telegramRipple';
 import { interfaceLanguage } from '../i18n';
+import { LibraryCategoryModal } from '../library/LibraryCategoryModal';
 import { LibraryDropOverlay } from '../library/LibraryDropOverlay';
 import type { LibraryListTableHandle } from '../library/LibraryListTable';
 import { LibraryModals } from '../library/LibraryModals';
 import { LibrarySearchResults, type LibrarySearchResultsHandle } from '../library/LibrarySearchResults';
 import type { LibraryShelfGridHandle } from '../library/LibraryShelfGrid';
 import { LibraryShelfStage, type SavedClipItem } from '../library/LibraryShelfStage';
-import { LibrarySidebar } from '../library/LibrarySidebar';
+import { LibrarySidebar, type ActiveLibraryCategoryId } from '../library/LibrarySidebar';
 import { LibraryTopbar } from '../library/LibraryTopbar';
 import {
   clearLibraryWorkspaceCaches,
@@ -77,6 +80,7 @@ import {
   type Crumb,
   type DocumentViewTarget,
   type InspectTarget,
+  type RemoteHostSummary,
   type ShelfFolderCard,
 } from '../library/libraryViewModel';
 import {
@@ -169,6 +173,17 @@ function libraryItemOrderEqual(a?: LibraryItemOrder, b?: LibraryItemOrder): bool
   );
 }
 
+function libraryCategoriesEqual(a?: readonly LibraryCategory[], b?: readonly LibraryCategory[]): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i].id !== b[i].id || a[i].name !== b[i].name || !stringListEqual(a[i].itemIds, b[i].itemIds)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function librarySessionsKey(sessions: Store['sessions']): string {
   return sessions
     .filter((s) => !s.deleting)
@@ -199,7 +214,16 @@ const LibraryViewInner = memo(function LibraryViewInner({
 }: LibraryViewProps & { lang: ReturnType<typeof interfaceLanguage> }) {
   const initialPrefs = useMemo(() => loadLibraryPrefs(), []);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(initialPrefs.sidebarCollapsed);
-  const [messagesSectionSignal, setMessagesSectionSignal] = useState(0);
+  const [activeCategoryId, setActiveCategoryId] = useState<ActiveLibraryCategoryId>(() =>
+    view.librarySection === 'hosts' || view.libraryHostId ? 'hosts' : 'all',
+  );
+  const [localCategories, setLocalCategories] = useState<LibraryCategory[] | null>(null);
+  const [categoryModal, setCategoryModal] = useState<{
+    open: boolean;
+    mode: 'create' | 'edit';
+    category?: LibraryCategory | null;
+    initialItemIds?: string[];
+  }>({ open: false, mode: 'create' });
   const [quickLook, setQuickLook] = useState<{ files: AssetNode[]; initialIndex: number } | null>(null);
 
   const isLibraryViewTarget =
@@ -285,6 +309,29 @@ const LibraryViewInner = memo(function LibraryViewInner({
   const [localItemOrder, setLocalItemOrder] = useState<LibraryItemOrder | null>(null);
   const [overview, setOverview] = useState<OverviewData | null>(null);
   const [overviewLoading, setOverviewLoading] = useState(false);
+
+  useEffect(() => {
+    setLocalCategories(null);
+  }, [store.preferences?.libraryCategories]);
+
+  const effectiveCategories = useMemo<LibraryCategory[]>(
+    () => localCategories ?? store.preferences?.libraryCategories ?? [],
+    [localCategories, store.preferences?.libraryCategories],
+  );
+
+  useEffect(() => {
+    if (
+      activeCategoryId !== 'all' &&
+      activeCategoryId !== 'hosts' &&
+      activeCategoryId !== 'workspaces' &&
+      activeCategoryId !== 'groups' &&
+      activeCategoryId !== 'channels' &&
+      activeCategoryId !== 'saved-clips' &&
+      !effectiveCategories.some((c) => c.id === activeCategoryId)
+    ) {
+      setActiveCategoryId('all');
+    }
+  }, [activeCategoryId, effectiveCategories]);
 
   const cloudHostsRef = useRef(cloudHosts);
   cloudHostsRef.current = cloudHosts;
@@ -1119,8 +1166,10 @@ const LibraryViewInner = memo(function LibraryViewInner({
                   ? 'root'
                   : undefined);
         if (folderId) {
-          if (folderId.startsWith('channel:') || folderId.startsWith('group:')) {
-            setMessagesSectionSignal((n) => n + 1);
+          if (folderId.startsWith('channel:')) {
+            setActiveCategoryId('channels');
+          } else if (folderId.startsWith('group:')) {
+            setActiveCategoryId('groups');
           }
           navigateToFolder(folderId, ref.title || folderId);
         }
@@ -1189,8 +1238,10 @@ const LibraryViewInner = memo(function LibraryViewInner({
       if (isLibraryViewTarget) lastAppliedDeepLinkKeyRef.current = deepLinkKey;
       setDocumentTarget(null);
       setInspectTarget(null);
-      if (pendingFolder.folderId.startsWith('channel:') || pendingFolder.folderId.startsWith('group:')) {
-        setMessagesSectionSignal((n) => n + 1);
+      if (pendingFolder.folderId.startsWith('channel:')) {
+        setActiveCategoryId('channels');
+      } else if (pendingFolder.folderId.startsWith('group:')) {
+        setActiveCategoryId('groups');
       }
       navigateToFolderRef.current(pendingFolder.folderId, pendingFolder.label || pendingFolder.folderId);
       return;
@@ -1245,8 +1296,10 @@ const LibraryViewInner = memo(function LibraryViewInner({
         consumePendingTargetFolder();
         armSuppressTrailingViewChange('files');
       }
-      if (detail.folderId.startsWith('channel:') || detail.folderId.startsWith('group:')) {
-        setMessagesSectionSignal((n) => n + 1);
+      if (detail.folderId.startsWith('channel:')) {
+        setActiveCategoryId('channels');
+      } else if (detail.folderId.startsWith('group:')) {
+        setActiveCategoryId('groups');
       }
       navigateToFolderRef.current(detail.folderId, detail.label || detail.folderId);
     };
@@ -1461,6 +1514,9 @@ const LibraryViewInner = memo(function LibraryViewInner({
 
   const hostNameFor = useCallback(
     (hostId: string): string | null => {
+      if (hostId === 'local') {
+        return lt('This Mac', '本机 Mac');
+      }
       const listed = cloudHosts.find((host) => host.id === hostId);
       if (listed?.name) return listed.name;
       return null;
@@ -1619,6 +1675,46 @@ const LibraryViewInner = memo(function LibraryViewInner({
     [hydratedRootCounts, overviewCountsByRoot],
   );
 
+  const cloudHostsById = useMemo(
+    () => new Map(cloudHosts.map((host) => [host.id, host])),
+    [cloudHosts],
+  );
+
+  const resolveRemoteHostForNode = useCallback(
+    (node?: AssetNode | null, explicitHost?: CloudHost | null): RemoteHostSummary | undefined => {
+      if (explicitHost) {
+        return {
+          id: explicitHost.id,
+          name: explicitHost.name,
+          os: explicitHost.os,
+          distribution: explicitHost.distribution || explicitHost.status?.environment?.distribution,
+          address: explicitHost.host,
+          connected: explicitHost.status?.connected,
+          cloudHost: explicitHost,
+        };
+      }
+      if (!node) return undefined;
+      if (node.host?.kind === 'remote' || node.storage === 'remote') {
+        const hostId = node.host?.id || '';
+        const matched = hostId ? cloudHostsById.get(hostId) : undefined;
+        return {
+          id: matched?.id || hostId || 'remote',
+          name: matched?.name || node.host?.name || lt('Cloud Host', '云主机'),
+          os: matched?.os || node.host?.os,
+          distribution:
+            matched?.distribution ||
+            matched?.status?.environment?.distribution ||
+            node.host?.distribution,
+          address: matched?.host,
+          connected: matched?.status?.connected,
+          cloudHost: matched,
+        };
+      }
+      return undefined;
+    },
+    [cloudHostsById],
+  );
+
   const unifiedShelfCards = useMemo<ShelfFolderCard[]>(() => {
     const cards: ShelfFolderCard[] = [];
     const rawWorkspaces: ShelfFolderCard[] = [];
@@ -1637,13 +1733,17 @@ const LibraryViewInner = memo(function LibraryViewInner({
       } else if (child.id.startsWith('employee:')) {
         const empId = child.id.slice('employee:'.length);
         const emp = employeesById.get(empId);
+        const remoteHost = resolveRemoteHostForNode(child);
         rawWorkspaces.push({
           id: child.id,
           title: emp?.title || assetTitle(child),
-          subtitle: child.host?.kind === 'remote' ? child.host.name : lt('Local Mac', '本机工作区'),
+          subtitle: remoteHost
+            ? lt(`Cloud · ${remoteHost.name}`, `云端 · ${remoteHost.name}`)
+            : lt('Local Mac', '本机工作区'),
           count: resolveRootCardCount(child.id, child.fileCount),
           variety: 'employee',
           section: 'workspaces',
+          remoteHost,
           employeeId: empId,
           node: child,
         });
@@ -1651,44 +1751,59 @@ const LibraryViewInner = memo(function LibraryViewInner({
     }
     cards.push(...sortCardsByOrder(rawWorkspaces, effectiveItemOrder?.workspaces));
 
-    const rawMessages: ShelfFolderCard[] = [];
+    const rawGroups: ShelfFolderCard[] = [];
+    const rawChannels: ShelfFolderCard[] = [];
     const groupsById = new Map(chatGroups.map((item) => [item.id, item]));
     const channelsById = new Map(channels.map((item) => [item.id, item]));
     const messagesBranch = assetsTree?.children?.find((n) => n.id === 'messages');
     for (const grp of messagesBranch?.children?.find((n) => n.id === 'groups')?.children ?? []) {
       const groupId = grp.id.startsWith('group:') ? grp.id.slice('group:'.length) : grp.id;
       const group = groupsById.get(groupId);
+      // Cloud Bots (OpenAI Dot & Grok Bots) never have local working folders in Library.
+      if (group?.bot) continue;
       const isChannel = isBotChannel(group);
-      rawMessages.push({
+      const remoteHost = resolveRemoteHostForNode(grp);
+      const card: ShelfFolderCard = {
         id: grp.id,
         title: group?.name || assetTitle(grp),
-        subtitle: isChannel
-          ? lt('Channel shared files', '频道共享文件')
-          : lt('Group shared files', '群组共享文件'),
+        subtitle: remoteHost
+          ? isChannel
+            ? lt(`Cloud Channel · ${remoteHost.name}`, `云端频道 · ${remoteHost.name}`)
+            : lt(`Cloud Group · ${remoteHost.name}`, `云端群组 · ${remoteHost.name}`)
+          : isChannel
+            ? lt('Channel shared files', '频道共享文件')
+            : lt('Group shared files', '群组共享文件'),
         count: resolveRootCardCount(grp.id, grp.fileCount),
         variety: isChannel ? 'channel' : 'group',
-        section: 'messages',
+        section: isChannel ? 'channels' : 'groups',
+        remoteHost,
         group,
         node: grp,
-      });
+      };
+      if (isChannel) rawChannels.push(card);
+      else rawGroups.push(card);
     }
     for (const ch of messagesBranch?.children?.find((n) => n.id === 'channels')?.children ?? []) {
       const channelId = ch.id.startsWith('channel:') ? ch.id.slice('channel:'.length) : ch.id;
       const channel = channelsById.get(channelId);
-      rawMessages.push({
+      const remoteHost = resolveRemoteHostForNode(ch);
+      rawChannels.push({
         id: ch.id,
         title: channel?.name || assetTitle(ch),
-        subtitle: lt('Channel media & posts', '频道文件与归档'),
+        subtitle: remoteHost
+          ? lt(`Cloud Channel · ${remoteHost.name}`, `云端频道 · ${remoteHost.name}`)
+          : lt('Channel media & posts', '频道文件与归档'),
         count: resolveRootCardCount(ch.id, ch.fileCount),
         variety: 'channel',
-        section: 'messages',
+        section: 'channels',
+        remoteHost,
         channel,
         node: ch,
       });
     }
     const directFolder = messagesBranch?.children?.find((n) => n.id === 'direct');
     if (directFolder && (directFolder.children?.length ?? 0) > 0) {
-      rawMessages.push({
+      rawGroups.push({
         id: 'direct',
         title: lt('Private Chat Attachments', '私聊附件库'),
         subtitle: lt(
@@ -1697,11 +1812,43 @@ const LibraryViewInner = memo(function LibraryViewInner({
         ),
         count: resolveRootCardCount('direct', directFolder.fileCount),
         variety: 'direct',
-        section: 'messages',
+        section: 'groups',
         node: directFolder,
       });
     }
-    cards.push(...sortCardsByOrder(rawMessages, effectiveItemOrder?.messages));
+    cards.push(...sortCardsByOrder(rawGroups, effectiveItemOrder?.messages));
+    cards.push(...sortCardsByOrder(rawChannels, effectiveItemOrder?.messages));
+
+    // Always include Local Mac (Core host) at the top of Hosts & Devices
+    const localHostNode = assetsTree?.children
+      ?.find((n) => n.id === 'hosts')
+      ?.children?.find((n) => n.id === 'host:local');
+    const localHostOs =
+      localHostNode?.host?.os ??
+      (typeof navigator !== 'undefined' && /win/i.test(navigator.platform)
+        ? 'windows'
+        : typeof navigator !== 'undefined' && /linux/i.test(navigator.platform)
+          ? 'linux'
+          : 'macos');
+    cards.push({
+      id: 'host:local',
+      title:
+        localHostOs === 'macos'
+          ? lt('This Mac', '本机 Mac')
+          : localHostOs === 'windows'
+            ? lt('This PC', '本机 Windows')
+            : lt('This Machine', '本机'),
+      subtitle:
+        localHostOs === 'macos'
+          ? lt('Local Mac · Home directory', '本机 · macOS 主目录')
+          : lt(`Local machine · ${localHostOs}`, `本机 · ${localHostOs}`),
+      meta: '~',
+      variety: 'host',
+      section: 'hosts',
+      isLocalHost: true,
+      localHostOs,
+      node: localHostNode,
+    });
 
     for (const host of cloudHosts) {
       cards.push({
@@ -1711,20 +1858,12 @@ const LibraryViewInner = memo(function LibraryViewInner({
         meta: host.defaultDirectory || '~',
         variety: 'host',
         section: 'hosts',
+        remoteHost: resolveRemoteHostForNode(undefined, host),
         host,
       });
     }
     return cards;
-  }, [assetsTree, channels, chatGroups, cloudHosts, effectiveItemOrder, employeesById, lang, resolveRootCardCount]);
-
-  const workspaceCards = useMemo(
-    () => unifiedShelfCards.filter((c) => c.section === 'workspaces'),
-    [unifiedShelfCards],
-  );
-  const messageCards = useMemo(
-    () => unifiedShelfCards.filter((c) => c.section === 'messages'),
-    [unifiedShelfCards],
-  );
+  }, [assetsTree, channels, chatGroups, cloudHosts, effectiveItemOrder, employeesById, lang, resolveRemoteHostForNode, resolveRootCardCount]);
 
   const openDepsRef = useRef<OpenTargetDeps>(null as unknown as OpenTargetDeps);
   openDepsRef.current = {
@@ -1817,6 +1956,30 @@ const LibraryViewInner = memo(function LibraryViewInner({
     [assetsTree, currentFolderId, folderEntries],
   );
 
+  const activeRemoteHost = useMemo<RemoteHostSummary | null>(() => {
+    if (
+      isRootCategory ||
+      currentFolderId === 'saved-clips' ||
+      currentFolderId === 'host:local' ||
+      currentFolderId.startsWith('host:local|')
+    ) {
+      return null;
+    }
+    const rootId = currentFolderId.split('|')[0];
+    if (rootId.startsWith('host:')) {
+      const hostId = rootId.slice(5);
+      const matched = cloudHostsById.get(hostId);
+      if (matched) return resolveRemoteHostForNode(undefined, matched) ?? null;
+    }
+    const rootNode = findNodeInTree(assetsTree, rootId);
+    return (
+      resolveRemoteHostForNode(currentTreeNode) ??
+      resolveRemoteHostForNode(rootNode) ??
+      null
+    );
+  }, [assetsTree, cloudHostsById, currentFolderId, currentTreeNode, isRootCategory, resolveRemoteHostForNode]);
+  mutationDepsRef.current.remoteHostName = activeRemoteHost?.name;
+
   const canWriteCurrentFolder = useMemo(() => {
     if (isRootCategory) return false;
     if (currentFolderId === 'saved-clips' || currentFolderId.startsWith('published:')) {
@@ -1871,11 +2034,57 @@ const LibraryViewInner = memo(function LibraryViewInner({
 
   const pageHeaderInfo = useMemo<PageHeaderInfo>(() => {
     if (currentFolderId === 'root') {
+      const customCat = effectiveCategories.find((c) => c.id === activeCategoryId);
+      if (customCat) {
+        return {
+          title: customCat.name,
+          subtitle: lt(
+            `${englishCount(customCat.itemIds.length, 'space')} in this category`,
+            `自定义分类 · 共 ${customCat.itemIds.length} 项空间与主机`,
+          ),
+        };
+      }
+      if (activeCategoryId === 'hosts') {
+        return {
+          title: lt('Hosts & Devices', '主机与设备'),
+          subtitle: lt(
+            'Browse This Mac and remote SSH cloud hosts in one place.',
+            '统一浏览本机 Mac 与所有 SSH 云主机目录，管理凭据与员工访问授权。',
+          ),
+        };
+      }
+      if (activeCategoryId === 'workspaces') {
+        return {
+          title: lt('Workspaces', '工作空间'),
+          subtitle: lt(
+            'Team shared workspace and individual AI employee coding workspaces.',
+            '团队共享空间与每位 AI 员工的独立工作区。',
+          ),
+        };
+      }
+      if (activeCategoryId === 'groups') {
+        return {
+          title: lt('Groups', '群组目录'),
+          subtitle: lt(
+            'Shared project folders for local AI employee collaboration groups.',
+            '本地 AI 员工协作群组的共享项目目录与私聊附件库。',
+          ),
+        };
+      }
+      if (activeCategoryId === 'channels') {
+        return {
+          title: lt('Channels', '频道归档'),
+          subtitle: lt(
+            'Published channel files, media caches, and archived documents.',
+            '各频道发布的文件、媒体缓存与归档资料。',
+          ),
+        };
+      }
       return {
         title: lt('Library', '资料库'),
         subtitle: lt(
-          'Unified employee workspaces, shared files, conversation vaults, and SSH cloud hosts.',
-          '统一管理员工工作空间、团队共享文件、会话附件与 SSH 云主机目录。',
+          'This Mac, SSH cloud hosts, employee workspaces, and conversation vaults.',
+          '统一管理本机 Mac、SSH 云主机、员工工作空间与会话资料。',
         ),
       };
     }
@@ -1890,11 +2099,17 @@ const LibraryViewInner = memo(function LibraryViewInner({
     }
     if (currentFolderId === 'hosts') {
       return {
-        title: lt('Cloud Hosts', '云主机目录'),
+        title: lt('Hosts & Devices', '主机与设备'),
         subtitle: lt(
-          'Browse remote SSH servers as folders and manage host credentials & employee permissions.',
-          '以文件夹方式浏览远端 SSH 服务器目录，并管理主机凭据与员工访问授权。',
+          'Browse This Mac and remote SSH servers as folders and manage host credentials & permissions.',
+          '统一浏览本机 Mac 与远端 SSH 服务器目录，并管理主机凭据与员工访问授权。',
         ),
+      };
+    }
+    if (currentFolderId === 'host:local' || currentFolderId.startsWith('host:local|')) {
+      return {
+        title: resolveCrumbLabel(currentCrumb),
+        subtitle: lt('Local Mac · Direct filesystem access', '本机 Mac · 本地文件系统目录'),
       };
     }
     if (currentFolderId.startsWith('host:')) {
@@ -1907,23 +2122,45 @@ const LibraryViewInner = memo(function LibraryViewInner({
     }
     return {
       title: resolveCrumbLabel(currentCrumb),
-      subtitle: lt(
-        `${englishCount(folderEntries.length, 'item')} in this folder`,
-        `当前目录共 ${folderEntries.length} 项内容`,
-      ),
+      subtitle: activeRemoteHost
+        ? lt(
+            `Cloud · ${activeRemoteHost.name} · ${englishCount(folderEntries.length, 'item')} in this folder`,
+            `云端 · ${activeRemoteHost.name} · 当前目录共 ${folderEntries.length} 项内容`,
+          )
+        : lt(
+            `${englishCount(folderEntries.length, 'item')} in this folder`,
+            `当前目录共 ${folderEntries.length} 项内容`,
+          ),
     };
-  }, [cloudHosts, currentCrumb, currentFolderId, folderEntries.length, lang, resolveCrumbLabel]);
+  }, [activeCategoryId, activeRemoteHost, cloudHosts, currentCrumb, currentFolderId, effectiveCategories, folderEntries.length, lang, resolveCrumbLabel]);
 
   const displayedRootCards = useMemo(() => {
-    if (currentFolderId === 'hosts') return unifiedShelfCards.filter((c) => c.variety === 'host');
+    if (currentFolderId === 'hosts' || activeCategoryId === 'hosts') {
+      return unifiedShelfCards.filter((c) => c.section === 'hosts');
+    }
+    if (activeCategoryId === 'workspaces') {
+      return unifiedShelfCards.filter((c) => c.section === 'workspaces');
+    }
+    if (activeCategoryId === 'groups') {
+      return unifiedShelfCards.filter((c) => c.section === 'groups');
+    }
+    if (activeCategoryId === 'channels') {
+      return unifiedShelfCards.filter((c) => c.section === 'channels');
+    }
+    const customCat = effectiveCategories.find((c) => c.id === activeCategoryId);
+    if (customCat) {
+      const allowed = new Set(customCat.itemIds);
+      return unifiedShelfCards.filter((c) => allowed.has(c.id));
+    }
     return unifiedShelfCards;
-  }, [currentFolderId, unifiedShelfCards]);
+  }, [activeCategoryId, currentFolderId, effectiveCategories, unifiedShelfCards]);
 
   const activeHostInFolder = useMemo(() => {
+    if (activeRemoteHost?.cloudHost) return activeRemoteHost.cloudHost;
     if (!currentFolderId.startsWith('host:')) return null;
     const hostId = currentFolderId.split('|')[0].slice(5);
     return cloudHosts.find((h) => h.id === hostId) ?? null;
-  }, [cloudHosts, currentFolderId]);
+  }, [activeRemoteHost, cloudHosts, currentFolderId]);
 
   const activeEmployeeInFolder = useMemo(() => {
     if (!currentFolderId.startsWith('employee:')) return null;
@@ -1967,63 +2204,87 @@ const LibraryViewInner = memo(function LibraryViewInner({
   const onOpenHostModal = useCallback((host?: CloudHost | null) => setHostModal({ open: true, host }), []);
   const onOpenAddHost = useCallback(() => setHostModal({ open: true, host: null }), []);
   const onOpenStorageModal = useCallback(() => setStorageModalOpen(true), []);
-  const onReorderHosts = useCallback(
-    async (hostIds: string[]): Promise<boolean> => {
-      const previous = cloudHostsRef.current;
-      const byId = new Map(previous.map((h) => [h.id, h]));
-      const supplied = new Set(hostIds);
-      const optimistic = [
-        ...hostIds.flatMap((id) => (byId.has(id) ? [byId.get(id)!] : [])),
-        ...previous.filter((h) => !supplied.has(h.id)),
-      ];
-      setCloudHosts(optimistic);
+  const persistCategories = useCallback(
+    async (next: LibraryCategory[]) => {
+      const previous = localCategories ?? storeRef.current.preferences?.libraryCategories ?? [];
+      setLocalCategories(next);
       try {
-        const saved = await api.call<CloudHost[]>('host.reorder', { hostIds });
-        if (Array.isArray(saved)) setCloudHosts(saved);
-        return true;
+        await api.call('settings.set', { libraryCategories: next });
       } catch (err) {
-        setCloudHosts(previous);
-        showToast((err as Error).message);
-        return false;
+        setLocalCategories(previous);
+        showToast(err instanceof Error ? err.message : String(err));
+        throw err;
       }
     },
-    [showToast],
+    [localCategories, showToast],
   );
-  const reorderSectionItems = useCallback(
-    async (section: LibraryOrderSection, itemIds: string[]): Promise<boolean> => {
-      const seen = new Set<string>();
-      const normalized = itemIds.filter(
-        (id) => typeof id === 'string' && id.length > 0 && !seen.has(id) && (seen.add(id), true),
+  const handleSelectCategory = useCallback(
+    (categoryId: ActiveLibraryCategoryId) => {
+      setActiveCategoryId(categoryId);
+      setSearchQuery('');
+      setSearchResult(null);
+      if (categoryId === 'saved-clips') {
+        navigateToFolder('saved-clips', lt('Saved Clips', '已收藏情报'));
+        return;
+      }
+      if (categoryId === 'hosts') {
+        handleExpandHosts();
+        navigateToFolder('hosts', lt('Hosts & Devices', '主机与设备'));
+        return;
+      }
+      const customCat = effectiveCategories.find((c) => c.id === categoryId);
+      navigateToFolder(
+        'root',
+        customCat ? customCat.name : lt('All Spaces', '全部空间'),
       );
-      const previousStored = storeRef.current.preferences?.libraryItemOrder?.[section];
-      const merged = [
-        ...normalized,
-        ...(previousStored ?? []).filter((id) => !seen.has(id)),
-      ];
-      setLocalItemOrder((prev) => ({ ...(prev ?? {}), [section]: merged }));
-      try {
-        await api.call('settings.set', { libraryItemOrder: { [section]: merged } });
-        return true;
-      } catch (err) {
-        setLocalItemOrder((prev) => {
-          if (!prev) return null;
-          const next = { ...prev };
-          delete next[section];
-          return Object.keys(next).length ? next : null;
-        });
-        showToast((err as Error).message);
-        return false;
+    },
+    [effectiveCategories, handleExpandHosts, navigateToFolder],
+  );
+  const handleCreateCategory = useCallback((initialItemIds?: string[]) => {
+    setCategoryModal({ open: true, mode: 'create', category: null, initialItemIds });
+  }, []);
+  const handleEditCategory = useCallback((category: LibraryCategory) => {
+    setCategoryModal({ open: true, mode: 'edit', category });
+  }, []);
+  const handleSaveCategory = useCallback(
+    async (category: LibraryCategory) => {
+      const current = localCategories ?? storeRef.current.preferences?.libraryCategories ?? [];
+      const exists = current.some((c) => c.id === category.id);
+      const next = exists
+        ? current.map((c) => (c.id === category.id ? category : c))
+        : [...current, category];
+      await persistCategories(next);
+      setActiveCategoryId(category.id);
+      navigateToFolder('root', category.name);
+    },
+    [localCategories, navigateToFolder, persistCategories],
+  );
+  const handleDeleteCategory = useCallback(
+    async (categoryId: string) => {
+      const current = localCategories ?? storeRef.current.preferences?.libraryCategories ?? [];
+      const next = current.filter((c) => c.id !== categoryId);
+      await persistCategories(next);
+      if (activeCategoryId === categoryId) {
+        setActiveCategoryId('all');
+        navigateToFolder('root', lt('All Spaces', '全部空间'));
       }
     },
-    [showToast],
+    [activeCategoryId, localCategories, navigateToFolder, persistCategories],
   );
-  const onReorderWorkspaces = useCallback(
-    (itemIds: string[]) => reorderSectionItems('workspaces', itemIds),
-    [reorderSectionItems],
-  );
-  const onReorderMessages = useCallback(
-    (itemIds: string[]) => reorderSectionItems('messages', itemIds),
-    [reorderSectionItems],
+  const handleToggleItemInCategory = useCallback(
+    (categoryId: string, itemId: string) => {
+      const current = localCategories ?? storeRef.current.preferences?.libraryCategories ?? [];
+      const next = current.map((cat) => {
+        if (cat.id !== categoryId) return cat;
+        const has = cat.itemIds.includes(itemId);
+        return {
+          ...cat,
+          itemIds: has ? cat.itemIds.filter((id) => id !== itemId) : [...cat.itemIds, itemId],
+        };
+      });
+      void persistCategories(next).catch(() => {});
+    },
+    [localCategories, persistCategories],
   );
   const onToggleSidebar = useCallback(() => {
     setSidebarCollapsed((prev) => {
@@ -2073,7 +2334,10 @@ const LibraryViewInner = memo(function LibraryViewInner({
     (channelId: string) => void act('view.open', { kind: 'news', channelId }),
     [act],
   );
-  const onOpenMkdir = useCallback(() => setFolderDialog({ kind: 'mkdir', initialValue: '' }), []);
+  const onOpenMkdir = useCallback(
+    () => setFolderDialog({ kind: 'mkdir', initialValue: '', remoteHostName: activeRemoteHost?.name }),
+    [activeRemoteHost?.name],
+  );
   const onTriggerUpload = useCallback(() => uploadInputRef.current?.click(), []);
   const onEditHost = useCallback((host: CloudHost) => setHostModal({ open: true, host }), []);
   const onHostPermissions = useCallback(
@@ -2081,11 +2345,35 @@ const LibraryViewInner = memo(function LibraryViewInner({
     [],
   );
   const onRenameEntry = useCallback(
-    (entry: AssetNode) => setFolderDialog({ kind: 'rename', node: entry, initialValue: entry.name }),
-    [],
+    (entry: AssetNode) => {
+      const remoteName =
+        entry.host?.kind === 'remote' ? entry.host.name : activeRemoteHost?.name;
+      setFolderDialog({ kind: 'rename', node: entry, initialValue: entry.name, remoteHostName: remoteName });
+    },
+    [activeRemoteHost?.name],
   );
   const onOpenEntry = useCallback((entry: AssetNode) => void openAssetNode(entry), [openAssetNode]);
-  const onTrashEntry = useCallback((entry: AssetNode) => void trashNodeMutation(entry, mutationDepsRef.current), []);
+  const onTrashEntry = useCallback(
+    (entry: AssetNode) => {
+      const isRemoteEntry =
+        entry.storage === 'remote' || entry.host?.kind === 'remote' || Boolean(activeRemoteHost);
+      if (isRemoteEntry) {
+        const remoteName =
+          (entry.host?.kind === 'remote' ? entry.host.name : undefined) ||
+          activeRemoteHost?.name ||
+          lt('Cloud Host', '云主机');
+        setFolderDialog({
+          kind: 'trash-remote',
+          node: entry,
+          initialValue: entry.name,
+          remoteHostName: remoteName,
+        });
+        return;
+      }
+      void trashNodeMutation(entry, mutationDepsRef.current);
+    },
+    [activeRemoteHost],
+  );
 
   const onQuickLookClose = useCallback(
     (lastId: string | null) => {
@@ -2140,15 +2428,21 @@ const LibraryViewInner = memo(function LibraryViewInner({
   const onCloseAccessDialog = useCallback(() => setAccessDialog(null), []);
   const onRefreshCatalogsModal = useCallback(() => void refreshCatalogs(true), [refreshCatalogs]);
 
+  const activeLibTheme =
+    store.preferences?.viewAppearance?.library?.theme ?? store.preferences?.theme ?? '';
+  const libThemeDark =
+    store.preferences?.shellTheme === 'system'
+      ? typeof document !== 'undefined' && document.documentElement.dataset.shellTheme === 'dark'
+      : ['default', 'black', 'space', 'midnight', 'sage'].includes(activeLibTheme);
+  const wp = store.preferences?.messageWallpaper;
+  const wallpaperPalette = wallpaperColors(wp, libThemeDark);
+  const customWpDark = wallpaperIsDark(wallpaperPalette, libThemeDark);
+
   return (
     <section
       className={`library-view${sidebarCollapsed ? ' is-sidebar-collapsed' : ''}`}
-      data-tone={
-        store.preferences?.shellTheme === 'dark' ||
-        (typeof document !== 'undefined' && document.documentElement.dataset.shellTheme === 'dark')
-          ? 'dark'
-          : 'light'
-      }
+      data-tone={libThemeDark ? 'dark' : 'light'}
+      data-wallpaper-tone={wallpaperPalette.length ? (customWpDark ? 'dark' : 'light') : undefined}
       data-view-frozen={!active ? 'true' : undefined}
       style={!active ? { contain: 'layout style paint' } : undefined}
       aria-label={lt('Library', '资源库')}
@@ -2163,6 +2457,7 @@ const LibraryViewInner = memo(function LibraryViewInner({
         handleTelegramRippleClick(event, '.library-nav-row, .library-file-card, .library-folder-card');
       }}
     >
+      <MessageWallpaper settings={wp} dark={libThemeDark} />
       <input
         ref={uploadInputRef}
         type="file"
@@ -2180,25 +2475,28 @@ const LibraryViewInner = memo(function LibraryViewInner({
         hasReturnTo={!embeddedInSettings && Boolean(view.returnTo)}
         hasActiveSubView={Boolean(documentTarget || inspectTarget)}
         currentFolderId={currentFolderId}
-        rootCardCount={unifiedShelfCards.length}
-        workspaceCards={workspaceCards}
-        messageCards={messageCards}
+        allCards={unifiedShelfCards}
         savedClipCount={savedClips.length || undefined}
         onExpandHosts={handleExpandHosts}
         cloudHosts={cloudHosts}
         employeesById={employeesById}
         overview={overview}
         storageSegments={storageSegments}
-        messagesSectionSignal={messagesSectionSignal}
+        activeCategoryId={activeCategoryId}
+        customCategories={effectiveCategories}
+        onSelectCategory={handleSelectCategory}
+        onCreateCategory={handleCreateCategory}
+        onEditCategory={handleEditCategory}
+        onDeleteCategory={(id) => void handleDeleteCategory(id)}
+        onToggleItemInCategory={handleToggleItemInCategory}
         onBackToConversation={onBackToConversation}
         onCollapseSidebar={onCollapseSidebar}
         onNavigateToFolder={navigateToFolder}
         onOpenAccess={onOpenAccess}
         onOpenHostModal={onOpenHostModal}
+        onEditHost={onEditHost}
+        onHostPermissions={onHostPermissions}
         onOpenStorageModal={onOpenStorageModal}
-        onReorderWorkspaces={onReorderWorkspaces}
-        onReorderMessages={onReorderMessages}
-        onReorderHosts={onReorderHosts}
       />
 
       <LibraryDropOverlay
@@ -2315,6 +2613,7 @@ const LibraryViewInner = memo(function LibraryViewInner({
                 activeGroupInFolder={activeGroupInFolder}
                 activeChannelInFolder={activeChannelInFolder}
                 activeHostInFolder={activeHostInFolder}
+                activeRemoteHost={activeRemoteHost}
                 cloudHosts={cloudHosts}
                 employeesById={employeesById}
                 channelsById={channelsById}
@@ -2374,6 +2673,18 @@ const LibraryViewInner = memo(function LibraryViewInner({
         onQuickLookOpenFull={onQuickLookOpenFull}
         onQuickLookClose={onQuickLookClose}
       />
+
+      <LibraryCategoryModal
+        open={categoryModal.open}
+        mode={categoryModal.mode}
+        initialCategory={categoryModal.category}
+        initialItemIds={categoryModal.initialItemIds}
+        allCards={unifiedShelfCards}
+        employeesById={employeesById}
+        onClose={() => setCategoryModal((prev) => ({ ...prev, open: false }))}
+        onSave={handleSaveCategory}
+        onDelete={handleDeleteCategory}
+      />
     </section>
   );
 }, (prev, next) => {
@@ -2388,10 +2699,17 @@ const LibraryViewInner = memo(function LibraryViewInner({
     prev.store.preferences?.shellTheme === next.store.preferences?.shellTheme &&
     prev.store.preferences?.theme === next.store.preferences?.theme &&
     prev.store.preferences?.themeColor === next.store.preferences?.themeColor &&
+    prev.store.preferences?.viewAppearance?.library?.theme === next.store.preferences?.viewAppearance?.library?.theme &&
+    prev.store.preferences?.viewAppearance?.library?.themeColor === next.store.preferences?.viewAppearance?.library?.themeColor &&
+    prev.store.preferences?.messageWallpaper === next.store.preferences?.messageWallpaper &&
     prev.navigationIntent?.intentId === next.navigationIntent?.intentId &&
     libraryItemOrderEqual(
       prev.store.preferences?.libraryItemOrder,
       next.store.preferences?.libraryItemOrder,
+    ) &&
+    libraryCategoriesEqual(
+      prev.store.preferences?.libraryCategories,
+      next.store.preferences?.libraryCategories,
     ) &&
     librarySessionsKey(prev.store.sessions) === librarySessionsKey(next.store.sessions)
   );

@@ -7,6 +7,7 @@ import { withOriginalExtension } from './libraryViewModel';
 
 export type MutationDeps = {
   currentFolderId: string;
+  remoteHostName?: string;
   loadCurrentFolder: () => Promise<void>;
   refreshCatalogs: (force?: boolean) => Promise<void>;
   loadOverview: (refresh?: boolean) => Promise<void>;
@@ -34,7 +35,14 @@ export async function uploadToCurrentFolderMutation(
     await deps.loadCurrentFolder();
     void deps.refreshCatalogs(true);
     void deps.loadOverview();
-    deps.showToast(lt('Files uploaded', '文件上传完成'));
+    deps.showToast(
+      deps.remoteHostName
+        ? lt(
+            `Uploaded to cloud host "${deps.remoteHostName}"`,
+            `已上传至云端主机「${deps.remoteHostName}」`,
+          )
+        : lt('Files uploaded', '文件上传完成'),
+    );
   } catch (err) {
     deps.showToast(err instanceof Error ? err.message : String(err));
   } finally {
@@ -47,6 +55,19 @@ export async function submitFolderDialogMutation(
   rawValue: string,
   deps: MutationDeps,
 ): Promise<void> {
+  if (dialog.kind === 'trash-remote' && dialog.node) {
+    deps.setBusyAction(true);
+    try {
+      await trashNodeMutation(dialog.node, {
+        ...deps,
+        remoteHostName: dialog.remoteHostName ?? deps.remoteHostName,
+      });
+      deps.setFolderDialog(null);
+    } finally {
+      deps.setBusyAction(false);
+    }
+    return;
+  }
   const name = rawValue.trim();
   if (!name) return;
   if (name === '.' || name === '..' || /[\\/]/.test(name)) {
@@ -61,6 +82,7 @@ export async function submitFolderDialogMutation(
   const renameNode = dialog.kind === 'rename' ? dialog.node : undefined;
   const renameName =
     renameNode && !renameNode.directory ? withOriginalExtension(name, renameNode.name) : name;
+  const targetRemote = dialog.remoteHostName ?? deps.remoteHostName;
   deps.setBusyAction(true);
   try {
     if (dialog.kind === 'mkdir') {
@@ -69,6 +91,14 @@ export async function submitFolderDialogMutation(
       const targetPath = baseRel ? `${baseRel}/${name}` : name;
       await api.call('assets.file', { id: assetRoot, operation: 'mkdir', path: targetPath });
       invalidateLibraryFolderCache(deps.currentFolderId);
+      if (targetRemote) {
+        deps.showToast(
+          lt(
+            `Created folder on cloud host "${targetRemote}"`,
+            `已在云端主机「${targetRemote}」创建文件夹`,
+          ),
+        );
+      }
     } else if (dialog.kind === 'rename' && renameNode) {
       const assetRoot = renameNode.location?.asset || renameNode.id.split('|')[0];
       const oldPath = renameNode.location?.path || renameNode.name;
@@ -76,6 +106,14 @@ export async function submitFolderDialogMutation(
       const nextPath = slash >= 0 ? `${oldPath.slice(0, slash)}/${renameName}` : renameName;
       await api.call('assets.file', { id: assetRoot, operation: 'move', path: oldPath, to: nextPath });
       invalidateLibraryAssetRoot(assetRoot);
+      if (targetRemote) {
+        deps.showToast(
+          lt(
+            `Renamed on cloud host "${targetRemote}"`,
+            `已在云端主机「${targetRemote}」重命名`,
+          ),
+        );
+      }
     }
     deps.setFolderDialog(null);
     await deps.loadCurrentFolder();
@@ -100,8 +138,15 @@ export async function trashNodeMutation(node: AssetNode, deps: MutationDeps): Pr
     await deps.loadCurrentFolder();
     void deps.refreshCatalogs(true);
     void deps.loadOverview();
+    const remoteLabel =
+      deps.remoteHostName || (node.host?.kind === 'remote' ? node.host.name : undefined);
     deps.showToast(
-      lt(`Moved "${node.name}" to trash`, `已将「${node.name}」移入回收站`),
+      remoteLabel
+        ? lt(
+            `Moved "${node.name}" to trash on cloud host "${remoteLabel}"`,
+            `已在云端主机「${remoteLabel}」将「${node.name}」移入回收站`,
+          )
+        : lt(`Moved "${node.name}" to trash`, `已将「${node.name}」移入回收站`),
       res?.id
         ? () => {
             void api

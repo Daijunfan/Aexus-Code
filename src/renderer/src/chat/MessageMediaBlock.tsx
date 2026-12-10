@@ -121,6 +121,7 @@ function defaultCellAspect(preset: MediaGalleryPreset, cols: number): string | u
 export type MessageMediaBlockProps = {
   paths: string[]
   options?: MediaStyleOptions
+  lightboxCaptions?: (string | undefined)[]
   dimensions?: Record<string, ImageDim>
   inline?: boolean
   placement?: 'before' | 'after'
@@ -136,6 +137,7 @@ export type MessageMediaBlockProps = {
 export const MessageMediaBlock = memo(function MessageMediaBlock({
   paths,
   options,
+  lightboxCaptions,
   dimensions,
   inline = false,
   placement,
@@ -175,9 +177,9 @@ export const MessageMediaBlock = memo(function MessageMediaBlock({
         channel,
         path,
         messageId,
-        caption: options?.captions?.[i] || options?.caption || fallbackCaption,
+        caption: options?.captions?.[i] || lightboxCaptions?.[i] || options?.caption || fallbackCaption,
       })),
-    [worker, employee, group, channel, paths, messageId, options?.captions, options?.caption, fallbackCaption],
+    [worker, employee, group, channel, paths, messageId, options?.captions, lightboxCaptions, options?.caption, fallbackCaption],
   )
 
   const galleryValue = useMemo(() => inherited ?? { images: items }, [inherited, items])

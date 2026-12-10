@@ -13,18 +13,12 @@ import { EmployeePortrait } from './EmployeePortrait'
 import { EngineMark } from './EngineMark'
 import { Icon } from './Icon'
 import { ModelSelect, type ModelCatalogSnapshot } from './ModelSelect'
+import { isCloudEmployee, shortTailPath, stripTrailingSlashes } from '../../../shared/employee-host'
 import { useCatalog } from './useCatalog'
 
 const wording = (en: string, zh: string) => (interfaceLanguage() === 'zh-CN' ? zh : en)
 
-const normalizePath = (value?: string) => (value ?? '').trim().replace(/[\\/]+$/, '')
-
-function shortTailPath(raw?: string): string {
-  if (!raw) return ''
-  const parts = raw.replace(/[\\/]+$/, '').split(/[\\/]/).filter(Boolean)
-  if (parts.length <= 2) return raw
-  return `…/${parts[parts.length - 1]}`
-}
+const normalizePath = stripTrailingSlashes
 
 type CloneTier = 'native' | 'native-seeded' | 'portable'
 
@@ -113,7 +107,7 @@ function CloneEmployeeFormInner({
 }) {
   useI18n()
 
-  const sourceIsCloud = source.workspaceMode === 'cloud' || Boolean(source.hostId) || source.kind === 'cloud-native-worker'
+  const sourceIsCloud = isCloudEmployee(source)
   const sourceKind: EmployeeKind = source.kind ?? 'worker'
 
   const [title, setTitle] = useState(() => uiText('{0} Copy', [source.title]))

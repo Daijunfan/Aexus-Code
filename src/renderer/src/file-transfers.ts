@@ -1,7 +1,8 @@
 import {api} from './api'
 import {uploadBrowserFile,dropBrowserFiles} from './web/files'
 import {FILE_DRAG_TYPE,type FileLocation,type TransferJob} from '../../shared/transfers'
-export const hasFileDrop=(data:DataTransfer)=>data.types.includes(FILE_DRAG_TYPE)||data.types.includes('Files')
+import {isOutboundImageDragActive} from './chat/nativeImageDrag'
+export const hasFileDrop=(data:DataTransfer)=>!isOutboundImageDragActive()&&(data.types.includes(FILE_DRAG_TYPE)||data.types.includes('Files'))
 let copiedFile:FileLocation|undefined
 export function dragFile(data:DataTransfer,from:FileLocation){data.effectAllowed='copyMove';data.setData(FILE_DRAG_TYPE,JSON.stringify(from))}
 export function copyFile(from:FileLocation){copiedFile=from}

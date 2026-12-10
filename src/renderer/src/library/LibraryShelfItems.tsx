@@ -1,9 +1,10 @@
 import { memo, type CSSProperties, type ReactNode } from 'react';
-import { Eye, FolderOpen } from 'lucide-react';
+import { Cloud, Eye, FolderOpen } from 'lucide-react';
 import type { AssetNode } from '../../../shared/asset-schema';
 import type { CloudHost } from '../../../shared/remote';
 import type { Store } from '../../../shared/types';
 import { api } from '../api';
+import { BotGroupAvatar } from '../components/bots/BotGroupAvatar';
 import { ChannelAvatar } from '../components/ChannelAvatar';
 import { EmployeePortrait } from '../components/EmployeePortrait';
 import { GroupAvatar } from '../components/GroupAvatar';
@@ -299,20 +300,23 @@ export const RootFolderCardItem = memo(function RootFolderCardItem({
   onHostPermissions: (host: CloudHost) => void;
 }) {
   useI18n();
-  const hostState = card.host?.status
-    ? card.host.status.connected
-      ? 'online'
-      : 'offline'
-    : 'unknown';
+  const hostState = card.isLocalHost
+    ? 'online'
+    : card.host?.status
+      ? card.host.status.connected
+        ? 'online'
+        : 'offline'
+      : 'unknown';
 
   return (
     <div
       role="button"
       tabIndex={0}
-      className={`library-folder-card${isSelected ? ' is-selected' : ''}`}
+      className={`library-folder-card${isSelected ? ' is-selected' : ''}${card.remoteHost && !card.host ? ' is-remote-space' : ''}`}
       data-nav-card="true"
       data-nav-id={card.id}
       data-folder-kind={card.variety}
+      data-storage-scope={card.remoteHost ? 'remote' : 'local'}
       data-channel-platform={card.channel?.kind || undefined}
       data-folder-id={card.id}
       onFocus={() => onSelect(card.id)}
@@ -337,6 +341,10 @@ export const RootFolderCardItem = memo(function RootFolderCardItem({
               color={employee.color}
             />
           </LibrarySculptedFolder>
+        ) : card.group?.bot ? (
+          <LibrarySculptedFolder emblemKind="avatar">
+            <BotGroupAvatar group={card.group} />
+          </LibrarySculptedFolder>
         ) : card.group && sessionStore ? (
           <LibrarySculptedFolder emblemKind="avatar">
             <GroupAvatar group={card.group} store={sessionStore} />
@@ -349,6 +357,10 @@ export const RootFolderCardItem = memo(function RootFolderCardItem({
               name={card.channel.name}
             />
           </LibrarySculptedFolder>
+        ) : card.isLocalHost ? (
+          <LibrarySculptedFolder emblemKind="os">
+            {renderHostOSIcon({ os: card.localHostOs || 'macos', name: card.title })}
+          </LibrarySculptedFolder>
         ) : card.host ? (
           <LibrarySculptedFolder emblemKind="os">
             {renderHostOSIcon(card.host)}
@@ -360,7 +372,7 @@ export const RootFolderCardItem = memo(function RootFolderCardItem({
         )}
       </div>
 
-      {card.host && <span className="library-host-dot" data-state={hostState} />}
+      {(card.host || card.isLocalHost) && <span className="library-host-dot" data-state={hostState} />}
 
       <ShelfCardActions
         card={card}
@@ -372,7 +384,26 @@ export const RootFolderCardItem = memo(function RootFolderCardItem({
       <span className="library-card-subtitle">{card.subtitle}</span>
       {(card.variety !== 'shared' || card.count !== undefined) && (
         <div className="library-card-meta">
-          {card.variety !== 'shared' && <span>{localizedVariety(card.variety)}</span>}
+          {card.remoteHost && !card.host ? (
+            <span
+              className="library-card-remote-chip"
+              title={lt(
+                `Operates directly on cloud host "${card.remoteHost.name}"`,
+                `直接操作云端主机「${card.remoteHost.name}」上的文件`,
+              )}
+            >
+              <Cloud size={11} aria-hidden="true" />
+              <span>{lt(`Cloud · ${card.remoteHost.name}`, `云端 · ${card.remoteHost.name}`)}</span>
+            </span>
+          ) : (
+            card.variety !== 'shared' && (
+              <span>
+                {card.isLocalHost
+                  ? lt('Local Host', '本机设备')
+                  : localizedVariety(card.variety)}
+              </span>
+            )
+          )}
           {card.count !== undefined && <span className="library-card-count">{card.count}</span>}
         </div>
       )}

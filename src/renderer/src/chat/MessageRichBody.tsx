@@ -2,6 +2,7 @@ import { memo, useCallback, useMemo } from 'react'
 import {
   messageImageIndices,
   parseMessageImageRef,
+  segmentMessageWithInlineGalleries,
 } from '../../../shared/message-inline-images'
 import {
   layoutBlockImageIndices,
@@ -137,9 +138,53 @@ export const MessageRichBody = memo(
       )
     }
 
-    // Mode 2: Standard Markdown text (with optional enhanced inline `attachment:...` refs) + loose media (`before` or `after`)
+    // Mode 2: Standard Markdown text (with auto-grouped consecutive inline galleries + enhanced inline `attachment:...` refs) + loose media (`before` or `after`)
+    const coalescedSegments = useMemo(
+      () => (layout?.blocks?.length ? null : segmentMessageWithInlineGalleries(text, layout)),
+      [text, layout],
+    )
+
     const hasText = Boolean(text.trim())
-    const textNode = hasText ? (
+    const textNode = coalescedSegments ? (
+      <div className="message-layout-blocks" data-layout-mode="inline-galleries">
+        {coalescedSegments.map((seg, index) => {
+          if (seg.kind === 'markdown') {
+            return (
+              <RichMessageText
+                key={`md:${index}`}
+                className="text"
+                text={seg.text}
+                quoteText
+                stateKey={`${source.messageId ?? 'body'}:g${index}`}
+                renderImage={renderImage}
+              />
+            )
+          }
+          const resolvedPaths: string[] = []
+          const resolvedCaptions: (string | undefined)[] = []
+          seg.indices.forEach((imgIdx, pos) => {
+            const p = paths[imgIdx]
+            if (typeof p === 'string' && p.length > 0) {
+              resolvedPaths.push(p)
+              resolvedCaptions.push(seg.captions[pos])
+            }
+          })
+          if (!resolvedPaths.length) return null
+          return (
+            <MessageMediaBlock
+              key={`gallery:${index}`}
+              {...source}
+              paths={resolvedPaths}
+              options={layout?.gallery}
+              lightboxCaptions={resolvedCaptions}
+              dimensions={dimensions}
+              fallbackCaption={text}
+              stateScope={`inline-gallery:${index}`}
+            />
+          )
+        })}
+      </div>
+    ) : hasText ? (
       <RichMessageText
         className="text"
         text={text}

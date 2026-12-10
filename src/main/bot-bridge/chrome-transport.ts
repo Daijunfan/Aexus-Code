@@ -4,11 +4,11 @@ import path from 'node:path'
 import { APP_HOME } from '../../shared/core-paths'
 import { SingleFlight } from '../single-flight'
 import type { BotBinding, BotFile, BotProvider } from '../../shared/bot-workers'
-import type { ChatComposerChoice } from '../../shared/chats'
+import type { ChatComposerChoice } from '../../shared/bot-skills'
 import { BOT_BROWSER_HOMES, botBrowserUrl } from '../../shared/bot-browser'
-import { ensureChatsRuntime } from '../chats'
-import { withProviderSend } from '../chats/provider-send'
-import type { RelayBotOperation } from '../chats/relay-protocol'
+import { ensureBotRuntime } from './bot-runtime'
+import { withProviderSend } from './provider-send'
+import type { RelayBotOperation } from './relay-protocol'
 import type {
   BotTransport,
   BotTransportDirectoryItem,
@@ -39,7 +39,7 @@ export function browserUnavailable(message: string, code = 'BOT_CHROME_UNSUPPORT
 }
 
 async function chromeBridge() {
-  const { extBridge } = await ensureChatsRuntime()
+  const { extBridge } = await ensureBotRuntime()
   if (!extBridge.connected) {
     throw browserUnavailable(
       'Connect the Aexus Chrome extension and sign in to Dot or Grok.',
@@ -307,7 +307,7 @@ export class ChromeBotTransport implements BotTransport {
 
   async isReady(_platform: BotProvider): Promise<boolean> {
     try {
-      const { extBridge } = await ensureChatsRuntime()
+      const { extBridge } = await ensureBotRuntime()
       return extBridge.connected
     } catch {
       return false

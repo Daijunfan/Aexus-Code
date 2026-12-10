@@ -7,32 +7,33 @@ import {consumeHubRouteTarget,useHubRouteTarget} from '../navigation/hubActivity
 import {createRefreshQueue,retainEqual} from '../snapshot'
 import {DraftExternalStore,type LocalDraft} from '../state/draftStore'
 import {mergeOrder,sameOrder,pinnedFirst} from '../../../shared/messenger-order'
-import {EMPTY_MESSENGER,hasDraftContent,draftStorageArgs,messageKey,type MessengerState,type MessengerProfile,type ConversationPreferences,type MessagePreferences,type MessageDraft,type ForwardDraftInput} from '../../../shared/messenger'
+import {EMPTY_MESSENGER,hasDraftContent,draftStorageArgs,messageKey,type CategoryScope,type MessengerState,type MessengerProfile,type ConversationPreferences,type MessagePreferences,type MessageDraft,type ForwardDraftInput} from '../../../shared/messenger'
+import {getWebClientId} from '../web/clientId'
 
 export type MessageTarget={conversation:string;id:string;quote?:MessageQuote}
 export type ReplyDestination=MessageTarget&{text:string;images:number}
 export type DirectoryState={scope:'all'|'favorites'|'archive';categoryId?:string;query:string}
 const DEFAULT_DIRECTORY:DirectoryState={scope:'all',query:''}
-const directoryKey=()=>'aexus-bot-message-directory-'+(api.mode==='web'?sessionStorage.getItem('aexus-bot-client'):'desktop')
-function rememberedDirectory():DirectoryState{
+const directoryKey=(prefix='aexus-bot-message-directory-')=>prefix+(api.mode==='web'?getWebClientId():'desktop')
+function rememberedDirectory(prefix?:string):DirectoryState{
  try{
-  const value=JSON.parse(localStorage.getItem(directoryKey())??'{}')
+  const value=JSON.parse(localStorage.getItem(directoryKey(prefix))??'{}')
   const categoryId=typeof value.categoryId==='string'?value.categoryId:typeof value.folderId==='string'?value.folderId:Array.isArray(value.folderIds)?value.folderIds.filter((id:unknown)=>typeof id==='string').at(-1):undefined
   return {scope:categoryId?'all':['all','favorites','archive'].includes(value.scope)?value.scope:'all',categoryId,query:typeof value.query==='string'?value.query:''}
  }catch{return DEFAULT_DIRECTORY}
 }
 
-/** Local Message sidebar directory state — kept out of App-root MessengerContext so category/search clicks never re-render App, HomeView, Conversation, Library, or Mission. */
-export function useMessengerDirectory(){
- const [directory,setDirectory]=useState<DirectoryState>(rememberedDirectory)
+/** Local sidebar directory state — kept out of App-root MessengerContext so category/search clicks never re-render App, HomeView, Conversation, or Library. */
+export function useMessengerDirectory(storagePrefix='aexus-bot-message-directory-'){
+ const [directory,setDirectory]=useState<DirectoryState>(()=>rememberedDirectory(storagePrefix))
  const updateDirectory=useCallback((patch:Partial<DirectoryState>)=>setDirectory(previous=>{
   const next={...previous,...patch}
   return next.scope===previous.scope&&next.categoryId===previous.categoryId&&next.query===previous.query?previous:next
  }),[])
  useEffect(()=>{
-  const timer=setTimeout(()=>{try{localStorage.setItem(directoryKey(),JSON.stringify(directory))}catch{}},140)
+  const timer=setTimeout(()=>{try{localStorage.setItem(directoryKey(storagePrefix),JSON.stringify(directory))}catch{}},140)
   return()=>clearTimeout(timer)
- },[directory])
+ },[directory,storagePrefix])
  return {directory,updateDirectory}
 }
 
@@ -121,9 +122,9 @@ function useMessengerInternal(enabled:boolean){
  const message=useCallback((conversation:string,id:string,patch:MessagePreferences)=>mutate('messenger.message',{conversation,id,patch}),[mutate])
  const reorder=useCallback(async(scope:string,order:string[]|null,expectedOrder:string[])=>{
   try{accept(await api.call<MessengerState>('messenger.reorder',{scope,order,expectedOrder}));setError('');return true}
-  catch(cause){const message=(cause as Error).message;try{const current=await api.call<MessengerState>('messenger.state');accept(current);const saved=current.orders?.[scope]??[];if(order===null?!saved.length:sameOrder(scope==='categories'?mergeOrder(saved,order):pinnedFirst(mergeOrder(saved,order),key=>!!current.conversations[key]?.pinned),saved)){setError('');return true}}catch{}setError(message);return false}
+  catch(cause){const message=(cause as Error).message;try{const current=await api.call<MessengerState>('messenger.state');accept(current);const saved=current.orders?.[scope]??[];const isCategoryOrder=scope==='categories'||scope==='news:categories';if(order===null?!saved.length:sameOrder(isCategoryOrder?mergeOrder(saved,order):pinnedFirst(mergeOrder(saved,order),key=>!!current.conversations[key]?.pinned),saved)){setError('');return true}}catch{}setError(message);return false}
  },[accept])
- const saveFolder=useCallback(async(values:{id:string;name:string;conversations:string[];expectedRevision:number;include?:import('../../../shared/message-categories').CategoryInclude|null;excluded?:string[]})=>{const next=await api.call<MessengerState>('messenger.folder-save',values);accept(next);setError('');return next},[accept])
+ const saveFolder=useCallback(async(values:{id:string;name:string;conversations:string[];expectedRevision:number;include?:import('../../../shared/message-categories').CategoryInclude|null;excluded?:string[];scope?:CategoryScope})=>{const next=await api.call<MessengerState>('messenger.folder-save',values);accept(next);setError('');return next},[accept])
  const deleteFolder=useCallback(async(id:string,expectedRevision:number)=>{const next=await api.call<MessengerState>('messenger.folder-delete',{id,expectedRevision});accept(next);setError('');return next},[accept])
  const saveForward=useCallback(async(value:ForwardDraftInput|null,expectedClientMessageId?:string)=>{const next=await api.call<MessengerState>('messenger.forward-draft',{value,expectedClientMessageId});accept(next);return next.pendingForward},[accept])
  const flushDrafts=useCallback(async()=>{

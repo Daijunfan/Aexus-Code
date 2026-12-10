@@ -580,6 +580,7 @@ export function LibraryDocumentViewer({
               className="file-preview-image"
               alt={target.name}
               src={previewSrc}
+              draggable={false}
               style={{ maxWidth: '100%', borderRadius: 8, boxShadow: '0 4px 18px rgba(0,0,0,0.12)' }}
             />
           </div>

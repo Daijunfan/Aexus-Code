@@ -59,10 +59,6 @@ fs.mkdirSync(path.join(root,'build'),{recursive:true})
 fs.writeFileSync(path.join(root,'build/DISTRIBUTION.json'),JSON.stringify({version:pkg.version,platform:process.platform,arch:process.arch,candidate:development,plugins:JSON.parse(fs.readFileSync(path.join(root,'plugins.lock.json'),'utf8')).plugins,pendingReviews:review.reviews.filter(item=>item.status!=='approved').map(item=>item.id)},null,2)+'\n')
 run(process.execPath,['scripts/build-icon.mjs'])
 run(process.execPath,['scripts/build-avatar-portraits.mjs'])
-if(platform==='mac'){
-  fs.mkdirSync(path.join(root,'build/chats-ax'),{recursive:true})
-  run('/usr/bin/swiftc',['-O','resources/chats-ax/main.swift','-o','build/chats-ax/aexus-chats-ax'])
-}
 // A private candidate bypasses only pending redistribution reviews, not portability.
 run(process.execPath,['scripts/build-plugins.mjs','--release'])
 run('npx',['--no-install','electron-vite','build'],{AEXUS_BOT_RELEASE:'1'})
@@ -88,11 +84,21 @@ if(platform==='win'){
   nativeOptions.push('--config.npmRebuild=false')
 }
 // Packaging never publishes implicitly when CI is set; publication is a separate action.
-run('npx',['--no-install','electron-builder','--'+platform,'--publish','never',...nativeOptions,...(directory?['--dir']:[])])
 if(platform==='mac'&&development){
+  // Stage unpacked .app first, run our surgical Mach-O-only sequential ad-hoc signer, then
+  // package the already-signed .app into .dmg/.zip (when not --dir) so Apple Silicon never
+  // receives unsigned Mach-O binaries inside the installer.
+  run('npx',['--no-install','electron-builder','--mac','--publish','never',...nativeOptions,'--dir'])
   const appName=pkg.productName+'.app'
-  const builtApp=path.join(root,'release',process.arch==='arm64'?'mac-arm64':'mac',appName)
+  const archDir=path.join(root,'release',process.arch==='arm64'?'mac-arm64':'mac')
+  const builtApp=path.join(archDir,appName)
   if(fs.existsSync(builtApp)){
     signMacAppSafely(builtApp,path.join(root,'build/entitlements.mac.plist'))
   }
+  if(!directory&&fs.existsSync(builtApp)){
+    run('npx',['--no-install','electron-builder','--mac','--publish','never',...nativeOptions,'--prepackaged',builtApp])
+    fs.rmSync(archDir,{recursive:true,force:true})
+  }
+}else{
+  run('npx',['--no-install','electron-builder','--'+platform,'--publish','never',...nativeOptions,...(directory?['--dir']:[])])
 }

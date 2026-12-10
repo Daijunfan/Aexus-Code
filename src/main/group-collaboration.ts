@@ -7,13 +7,13 @@ import {groupHistoryRequest} from './group-history'
 import {createHash,randomUUID} from 'node:crypto'
 import {join} from 'node:path'
 import {atomicJson,readJson,readJsonImmutable} from './atomic-file'
-import {catalog,indexFile,directory,messagesReadOnly,emitChatChange} from './chat-group-store'
+import {catalog,indexFile,directory,messagesReadOnly,saveChatMessages,emitChatChange} from './chat-group-store'
 import {requireConversation,controlChanged,auditConversation} from './conversation-policy'
 import {requestContext} from './request-context'
 import {readStore} from './store'
 import {SingleFlight} from './single-flight'
 import {GROUP_COLORS,groupDetails,groupMessagePolicy,type GroupTopic,type GroupPoll,type GroupChecklist,type ChecklistItem} from '../shared/group-collaboration'
-import {canReadGroupMessage,projectGroupQuote,visibleGroupMessages} from './group-visibility'
+import {canReadGroupMessage,effectiveGroupMessagePolicy,groupMessagePreview,projectGroupQuote,visibleGroupMessages} from './group-visibility'
 import {isAppAdministrator,requireAppAdministrator} from './application-authority'
 import {effectiveChatMute,isBotChannel,type ChatGroup,type ChatMessage} from '../shared/chat-groups'
 import type {PrincipalRef} from '../shared/management'
@@ -121,8 +121,34 @@ export async function groupCollaborationRequest(command:string,args:Record<strin
  }
  if(op==='details-update'){
   current(id,true);revision(args.expectedRevision,details.revision);const patch={...args.patch};if(patch.permissions)patch.permissions={...details.permissions,...patch.permissions};if(patch.slowModeSeconds>0&&patch.slowModeSeconds<1||patch.autoDeleteSeconds>0&&patch.autoDeleteSeconds<60)throw Error('Auto-delete must be at least one minute')
-  if(patch.messagePolicy){requireAppAdministrator();patch.messagePolicy=groupMessagePolicy({...details.messagePolicy,...patch.messagePolicy})}
-  const store=catalog(),target=store.groups.find(g=>g.id===id)!;if(patch.name!==undefined){target.name=text(patch.name,80);delete patch.name}target.details={...details,...patch,revision:details.revision+1};target.revision++;target.updatedAt=Date.now();atomicJson(indexFile,store,true);emitChatChange(id);controlChanged('group:'+id);auditConversation('group:'+id,'profile',{fields:Object.keys(args.patch)});return groupOverview(id)
+  if(args.applyToExisting!==undefined&&args.applyToExisting!==false){
+   requireAppAdministrator()
+   if(args.patch?.messagePolicy?.employeeMessages===undefined)throw Error('applyToExisting requires patch.messagePolicy.employeeMessages')
+  }
+  if(patch.messagePolicy){requireAppAdministrator();patch.messagePolicy=groupMessagePolicy({...effectiveGroupMessagePolicy(group),...patch.messagePolicy})}
+  let updatedMessages=0
+  const store=catalog(),target=store.groups.find(g=>g.id===id)!
+  if(args.applyToExisting===true&&patch.messagePolicy){
+   const employeeScope=patch.messagePolicy.employeeMessages,rows=messagesReadOnly(id)
+   const nextRows=rows.map(message=>{
+    if(message.author.kind!=='agent')return message
+    if(employeeScope==='everyone'){
+     if(message.audience===undefined)return message
+     updatedMessages++
+     const {audience:_audience,...rest}=message
+     return rest
+    }
+    if(Array.isArray(message.audience)&&message.audience.length===0)return message
+    updatedMessages++
+    return {...message,audience:[]}
+   })
+   if(updatedMessages){
+    saveChatMessages(id,nextRows,'sync')
+    const last=nextRows.at(-1)
+    if(last)target.lastMessage=groupMessagePreview(last)
+   }
+  }
+  if(patch.name!==undefined){target.name=text(patch.name,80);delete patch.name}target.details={...details,...patch,revision:details.revision+1};target.revision++;target.updatedAt=Date.now();atomicJson(indexFile,store,true);emitChatChange(id);controlChanged('group:'+id);auditConversation('group:'+id,'profile',{fields:Object.keys(args.patch),...(args.applyToExisting===true?{applyToExisting:true,updatedMessages}:{})});return groupOverview(id)
  }
  if(op==='member-tag'){
   const principal=actor(),employee=args.employee??(principal.kind==='agent'?principal.employeeId:undefined);if(!employee||!value.members.includes(employee))throw Error('Choose a current group member');if(principal.kind!=='agent'||principal.employeeId!==employee)current(id,true)

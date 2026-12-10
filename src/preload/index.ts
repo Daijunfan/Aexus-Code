@@ -1,6 +1,7 @@
 import { contextBridge, ipcRenderer,webUtils } from 'electron'
 import type { IpcRendererEvent } from 'electron'
 import type { Request, Response } from '../shared/protocol'
+import type { NativeImageDragEndEvent, NativeImageDragPrepareRequest, NativeImageDragPrepareResult, NativeImageDragRequest } from '../shared/native-drag'
 
 function on(channel: string, handler: (payload: any) => void) {
   const listener = (_e: IpcRendererEvent, payload: unknown) => handler(payload)
@@ -23,5 +24,9 @@ contextBridge.exposeInMainWorld('agents', {
   onEvent: (handler: (event: any) => void) => on('api:event', handler),
   onUiRequest: (handler: (request: any) => void) => on('ui:request', handler),
   answerUi: (answer: unknown) => ipcRenderer.send('ui:response', answer),
-  openExternal: (url: string) => ipcRenderer.invoke('shell:openExternal', url)
+  openExternal: (url: string) => ipcRenderer.invoke('shell:openExternal', url),
+  prepareImageDrag: (request: NativeImageDragPrepareRequest): Promise<NativeImageDragPrepareResult> =>
+    ipcRenderer.invoke('desktop:prepare-image-drag', request),
+  startImageDrag: (request: NativeImageDragRequest) => ipcRenderer.send('desktop:start-image-drag', request),
+  onImageDragEnd: (handler: (event: NativeImageDragEndEvent) => void) => on('desktop:image-drag-end', handler)
 })

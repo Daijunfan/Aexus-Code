@@ -170,11 +170,11 @@ export function chatHistory(args:Record<string,any>){
  if(args.topicId)validateTopic(group.id,args.topicId)
  const idx=chatMessageIndex(group.id)
  const source=args.topicId?(idx.byTopic.get(args.topicId)??[]):idx.messages,actor=requestContext().principal
- const filtered=actor.kind==='operator'?source:source.filter(message=>canReadGroupMessage(message,actor))
+ const filtered=isAppAdministrator(actor)?source:source.filter(message=>canReadGroupMessage(message,actor))
  let pageRaw:readonly ChatMessage[],nextBefore:number|null
  if(args.around!==undefined){
   let index=-1
-  if(actor.kind==='agent'){
+  if(!isAppAdministrator(actor)){
    index=filtered.findIndex(message=>message.id===args.around)
   }else if(args.topicId){
    const target=idx.byId.get(args.around)
@@ -196,10 +196,51 @@ export function chatHistory(args:Record<string,any>){
  }
  if(!pageRaw.length)return {messages:[],nextBefore}
  const visibleCounts=new Map<string,number>()
- if(actor.kind==='agent')for(const message of filtered)if(message.replyTo)visibleCounts.set(message.replyTo,(visibleCounts.get(message.replyTo)??0)+1)
- const counts=actor.kind==='operator'?idx.replyCounts:visibleCounts
+ if(!isAppAdministrator(actor))for(const message of filtered)if(message.replyTo)visibleCounts.set(message.replyTo,(visibleCounts.get(message.replyTo)??0)+1)
+ const counts=isAppAdministrator(actor)?idx.replyCounts:visibleCounts
  const annotation=groupContentAnnotations(group)
  return {messages:pageRaw.map(message=>({...projectGroupQuote(group.id,message,actor),...annotation(message.id),...(counts.has(message.id)?{replyCount:counts.get(message.id)}:{})})),nextBefore}
+}
+export function chatSearch(args:Record<string,any>){
+ authorize('chat.search');validateApiArguments('chat.search',args);fields(args,['id','query','authorId','hasMedia','topicId','before','limit'])
+ const group=requireGroupReadOnly(args.id,true),limit=args.limit??30,before=args.before??Infinity
+ if(!Number.isInteger(limit)||limit<1||limit>100||before!==Infinity&&(!Number.isSafeInteger(before)||before<1))throw Error('Invalid search cursor or limit (1–100)')
+ const needle=typeof args.query==='string'?args.query.trim().toLocaleLowerCase():''
+ const authorId=typeof args.authorId==='string'&&args.authorId.trim()?args.authorId.trim():undefined
+ const hasMedia=args.hasMedia as 'any'|'image'|'file'|undefined
+ if(!needle&&!authorId&&!hasMedia)throw Error('Provide query, authorId, or hasMedia (or use chat.history)')
+ if(args.topicId)validateTopic(group.id,args.topicId)
+ const idx=chatMessageIndex(group.id),source=args.topicId?(idx.byTopic.get(args.topicId)??[]):idx.messages,actor=requestContext().principal
+ const visible=isAppAdministrator(actor)?source:source.filter(message=>canReadGroupMessage(message,actor))
+ const matches=visible.filter(message=>{
+  if(message.deletedAt)return false
+  if(authorId){
+   const actual=message.author.kind==='operator'?'operator':message.author.employeeId
+   if(actual!==authorId)return false
+  }
+  if(hasMedia){
+   const atts=message.attachments??[]
+   if(hasMedia==='any'&&!atts.length&&!(message.visualCards?.length))return false
+   if(hasMedia==='image'&&!atts.some(file=>file.kind==='image'))return false
+   if(hasMedia==='file'&&!atts.some(file=>file.kind==='file'))return false
+  }
+  if(needle){
+   const inText=(message.text??'').toLocaleLowerCase().includes(needle)
+   const inAuthor=(message.authorName??'').toLocaleLowerCase().includes(needle)
+   const inFiles=(message.attachments??[]).some(file=>file.name.toLocaleLowerCase().includes(needle)||file.path.toLocaleLowerCase().includes(needle))
+   const inCards=(message.visualCards??[]).some(card=>(card.title??'').toLocaleLowerCase().includes(needle)||(card.subtitle??'').toLocaleLowerCase().includes(needle))
+   if(!inText&&!inAuthor&&!inFiles&&!inCards)return false
+  }
+  return true
+ })
+ const scoped=before===Infinity?matches:matches.filter(message=>message.sequence<before)
+ const pageRaw=scoped.slice(-limit),nextBefore=scoped.length>pageRaw.length?pageRaw[0].sequence:null
+ if(!pageRaw.length)return {messages:[],total:matches.length,nextBefore}
+ const visibleCounts=new Map<string,number>()
+ if(!isAppAdministrator(actor))for(const message of visible)if(message.replyTo)visibleCounts.set(message.replyTo,(visibleCounts.get(message.replyTo)??0)+1)
+ const counts=isAppAdministrator(actor)?idx.replyCounts:visibleCounts
+ const annotation=groupContentAnnotations(group)
+ return {messages:pageRaw.map(message=>({...projectGroupQuote(group.id,message,actor),...annotation(message.id),...(counts.has(message.id)?{replyCount:counts.get(message.id)}:{})})),total:matches.length,nextBefore}
 }
 function authorEquals(a:PrincipalRef,b:PrincipalRef){return a.kind===b.kind&&(a.kind==='operator'||b.kind==='agent'&&a.employeeId===b.employeeId)}
 function messageKey(value:unknown){
@@ -249,7 +290,7 @@ async function appendMessage(group:ChatGroup,args:Record<string,any>,targets:str
  const audience=groupMessageAudience(group,principal,targets)
  const authorCard=callerEmployee()
  const authorVisual=authorCard?{authorAvatar:authorCard.avatar??(authorCard.engine==='codex'?'robot':'cat'),...(authorCard.color?{authorColor:authorCard.color}:{})}:{}
- const message:ChatMessage={id:'gm_'+randomUUID(),sequence:(all.at(-1)?.sequence??0)+1,createdAt:Date.now(),author:principal,authorName:authorCard?.title??'You',...authorVisual,text,...(audience!==undefined?{audience}:{}),...(groupDetails(group.details,group.id).autoDeleteSeconds?{expiresAt:Date.now()+groupDetails(group.details,group.id).autoDeleteSeconds*1000}:{}),...(topicId?{topicId}:{}),...card,...(attachments.length?{attachments}:{}),...(layout?{layout}:{}),kind,mentions:broadcast?[]:targets,...(broadcast?{broadcast:true as const}:{}),...(acknowledgment?{acknowledgmentOf:args.replyTo}:{}),deliveries:project(group).memberIds.filter(id=>(principal.kind!=='agent'||id!==principal.employeeId)&&(audience===undefined||audience.includes(id))).map(employeeId=>({employeeId,mode:workTargets.includes(employeeId)?'work':'awareness',status:'pending'})),replyTo:args.replyTo,...(args.crossReply?{reply:args.crossReply}:{}),...(quote?{replyQuote:quote}:{}),clientMessageId,fingerprint}
+ const message:ChatMessage={id:'gm_'+randomUUID(),sequence:(all.at(-1)?.sequence??0)+1,createdAt:Date.now(),author:principal,authorName:authorCard?.title??'You',...authorVisual,text,...(audience!==undefined?{audience}:{}),...(groupDetails(group.details,group.id).autoDeleteSeconds?{expiresAt:Date.now()+groupDetails(group.details,group.id).autoDeleteSeconds*1000}:{}),...(topicId?{topicId}:{}),...card,...(attachments.length?{attachments}:{}),...(layout?{layout}:{}),kind,mentions:broadcast?[]:targets,...(broadcast?{broadcast:true as const}:{}),...(acknowledgment?{acknowledgmentOf:args.replyTo}:{}),deliveries:isBotChannel(group)?[]:project(group).memberIds.filter(id=>(principal.kind!=='agent'||id!==principal.employeeId)&&(audience===undefined||audience.includes(id))).map(employeeId=>({employeeId,mode:workTargets.includes(employeeId)?'work':'awareness',status:'pending'})),replyTo:args.replyTo,...(args.crossReply?{reply:args.crossReply}:{}),...(quote?{replyQuote:quote}:{}),clientMessageId,fingerprint}
  await saveChatMessagesAsync(group.id,[...all,message])
  if(principal.kind==='agent')recordGroupReply(principal.employeeId,{groupId:group.id,messageId:message.id,sequence:message.sequence,topicId:message.topicId})
  mutateGroup(group.id,value=>{value.lastMessage=groupMessagePreview(message);if(principal.kind==='agent'){value.topicIncoming??={general:value.lastIncomingSequence};value.topicIncoming[message.topicId??'general']=message.sequence;value.lastIncomingSequence=message.sequence}})
@@ -329,7 +370,7 @@ export async function postChatMessage(args:Record<string,any>,acknowledgment=fal
  }
  for(const id of explicitMentions)if(!projected.memberIds.includes(id))throw Error('Mentioned employee is not a group member: '+id)
  let workTargets:string[]=[]
- if(!group.bot&&explicitMentions.length&&kind!=='message'&&!acknowledgment&&groupMessageAudience(group,principal,explicitMentions)?.length!==0){
+ if(!group.bot&&!isBotChannel(group)&&explicitMentions.length&&kind!=='message'&&!acknowledgment&&groupMessageAudience(group,principal,explicitMentions)?.length!==0){
   const senderCanRelay=principal.kind==='operator'||(!!senderCard&&employeeReady(senderCard)&&(isAppAdministrator(principal)||effectiveChatMute(group,principal.employeeId)===undefined))
   if(senderCanRelay){
    const idx=chatMessageIndex(group.id)
@@ -362,7 +403,13 @@ export async function postChatMessage(args:Record<string,any>,acknowledgment=fal
    const caller=requestContext()
    for(const targetId of workTargets){
     try{
-     delegations.set(targetId,delegationFor(targetId,caller))
+     if(principal.kind==='agent'&&!canControl(principal,targetId)){
+      const relayDelegation:Delegation={requestedBy:principal,requestId:caller.requestId,credentialHash:caller.credentialHash,groupRelay:{groupId:group.id,messageId:message.id,employeeId:targetId}}
+      validateDelegation(relayDelegation,targetId)
+      delegations.set(targetId,relayDelegation)
+     }else{
+      delegations.set(targetId,delegationFor(targetId,caller))
+     }
     }catch(error){
      failedTargets.add(targetId)
      recordChatDelivery(targetId,{groupId:group.id,messageId:message.id},{status:'failed',error:(error as Error).message})
@@ -448,7 +495,7 @@ export async function publishGroupVisual(
   kind,
   mentions:[],
   ...(audience!==undefined?{audience}:{}),
-  deliveries:audience===undefined?project(group).memberIds.filter(id=>principal.kind!=='agent'||id!==principal.employeeId).map(employeeId=>({employeeId,mode:'awareness',status:'pending'})):[],
+  deliveries:!isBotChannel(group)&&audience===undefined?project(group).memberIds.filter(id=>principal.kind!=='agent'||id!==principal.employeeId).map(employeeId=>({employeeId,mode:'awareness',status:'pending'})):[],
   clientMessageId,
   fingerprint,
  }
@@ -537,7 +584,8 @@ export function chatTaskPrompt(context:ChatTaskContext|undefined,employeeId:stri
  const reassignMeta=delivery?.reassignedFrom?{reassignedFrom:delivery.reassignedFrom,...(delivery.reassignNote?{reassignNote:delivery.reassignNote}:{})}:undefined
  const rawAck=chatAcknowledgmentPolicy(context,employeeId)
  const acknowledgment=options?.steered&&!rawAck.acknowledged?{...rawAck,acknowledged:true}:rawAck
- const base='from [group: '+group.name+']\n[Group request]\n'+JSON.stringify({conversationType:'group',conversationId:group.id,groupId:group.id,groupName:group.name,messageId:message.id,sequence:message.sequence,sender:message.authorName,author:message.author,createdAt:message.createdAt,broadcast:!!message.broadcast,topicId:message.topicId??'general',...(options?.steered?{steered:true}:{}),...(message.pollId?{interactive:{command:'chat.poll-get',args:{id:group.id,pollId:message.pollId},voteCommand:'chat.poll-vote'}}:{}),...(message.checklistId?{interactive:{command:'chat.checklist-get',args:{id:group.id,checklistId:message.checklistId},updateCommand:'chat.checklist-check'}}:{}),addressedTo,directlyAddressed:addressedTo.includes(employeeId),acknowledgment,...(reassignMeta?{reassignment:reassignMeta}:{}),...(reply?{replyTo:message.replyTo,reply}:{})})+'\n'+text+(delivery?.reassignNote?`\n[Handoff note]: ${delivery.reassignNote}`:'')
+ const workReplyMeta=delivery?.mode==='work'&&!acknowledgment.muted?{replyTool:'aexus_bot_discussion_post',replyNote:'silent-only applies only to the read receipt; publish your visible group reply via aexus_bot_discussion_post or chat.post'}:{}
+ const base='from [group: '+group.name+']\n[Group request]\n'+JSON.stringify({conversationType:'group',conversationId:group.id,groupId:group.id,groupName:group.name,messageId:message.id,sequence:message.sequence,sender:message.authorName,author:message.author,createdAt:message.createdAt,broadcast:!!message.broadcast,topicId:message.topicId??'general',...(options?.steered?{steered:true}:{}),...(message.pollId?{interactive:{command:'chat.poll-get',args:{id:group.id,pollId:message.pollId},voteCommand:'chat.poll-vote'}}:{}),...(message.checklistId?{interactive:{command:'chat.checklist-get',args:{id:group.id,checklistId:message.checklistId},updateCommand:'chat.checklist-check'}}:{}),addressedTo,directlyAddressed:addressedTo.includes(employeeId),acknowledgment,...workReplyMeta,...(reassignMeta?{reassignment:reassignMeta}:{}),...(reply?{replyTo:message.replyTo,reply}:{})})+'\n'+text+(delivery?.reassignNote?`\n[Handoff note]: ${delivery.reassignNote}`:'')
  if(reading)return base
  return base
 }

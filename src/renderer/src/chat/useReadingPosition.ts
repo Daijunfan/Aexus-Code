@@ -1,13 +1,16 @@
 import {useCallback,useLayoutEffect,useRef,useState,type RefObject} from 'react'
 import {api} from '../api'
+import {BoundedLru} from '../utils/boundedLru'
+import {getWebClientId} from '../web/clientId'
 import type {MessageViewportHandle} from './MessageViewport'
 
 export type ReadingPosition={following:boolean;messageId?:string;offset?:number;scrollTop?:number}
-const positions=new Map<string,ReadingPosition>(),writes=new Map<string,ReturnType<typeof setTimeout>>()
-const storageKey=(identity:string)=>'aexus-reading-position-'+(api.mode==='web'?sessionStorage.getItem('aexus-bot-client'):'desktop')+':'+identity
+const positions=new BoundedLru<string,ReadingPosition>(256),writes=new Map<string,ReturnType<typeof setTimeout>>()
+const storageKey=(identity:string)=>'aexus-reading-position-'+(api.mode==='web'?getWebClientId()||'web':'desktop')+':'+identity
 export function readingPosition(identity?:string){
  if(!identity)return
- if(positions.has(identity))return positions.get(identity)
+ const cached=positions.get(identity)
+ if(cached)return cached
  try{const value=JSON.parse(localStorage.getItem(storageKey(identity))??'null');if(value&&typeof value.following==='boolean'&&(value.following||(typeof value.messageId==='string'&&Number.isFinite(value.offset))||Number.isFinite(value.scrollTop))){positions.set(identity,value);return value as ReadingPosition}}catch{}
 }
 function flush(identity:string){clearTimeout(writes.get(identity));writes.delete(identity);const value=positions.get(identity);if(value)try{localStorage.setItem(storageKey(identity),JSON.stringify(value))}catch{}}

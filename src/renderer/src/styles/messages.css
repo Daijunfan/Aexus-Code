@@ -326,10 +326,8 @@ html[data-web-connection="true"] .app.in-messages{padding-bottom:20px}
 .message-category-chip,.message-category-all{display:flex;align-items:center;flex:none;box-sizing:border-box;height:32px;border:1px solid var(--border-soft);border-radius:16px;background:var(--bg-alt);color:var(--fg-dim);font:inherit;font-size:12px;transition:background-color .15s,color .15s,border-color .15s}
 .message-category-chip{max-width:165px;overflow:hidden}
 .message-category-chip>button{display:flex;align-items:center;height:30px;min-width:0;padding:0;border:0;background:transparent;color:inherit;font:inherit;cursor:pointer}
-.message-category-chip>.message-category-select{padding-left:12px;flex:1}
+.message-category-chip>.message-category-select{padding:0 12px;flex:1}
 .message-category-select>span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.message-category-chip>.message-category-options{justify-content:center;flex:none;width:25px;opacity:.65}
-.message-category-options .icon{width:13px;height:13px}
 .message-category-chip:hover,.message-category-all:hover{border-color:color-mix(in srgb,var(--accent) 35%,var(--border))}
 .message-category-chip[data-selected=true],.message-category-all[aria-pressed=true]{background:color-mix(in srgb,var(--accent) 16%,var(--bg-elev));border-color:color-mix(in srgb,var(--accent) 60%,var(--border));color:var(--accent)}
 .message-category-chip:has(>button:focus-visible){outline:2px solid var(--accent);outline-offset:-2px}

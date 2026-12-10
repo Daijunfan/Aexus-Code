@@ -740,6 +740,31 @@ export function setPreferences(patch: PreferencesPatch): Preferences {
       }
     }
   }
+  if (patch.libraryCategories !== undefined) {
+    const cats = patch.libraryCategories
+    if (!Array.isArray(cats) || cats.length > 60)
+      throw Error('libraryCategories must be an array of at most 60 categories')
+    const seenCat = new Set<string>()
+    for (const cat of cats) {
+      if (!cat || typeof cat !== 'object' || Array.isArray(cat))
+        throw Error('Each library category must be an object')
+      if (typeof cat.id !== 'string' || !cat.id.trim() || cat.id.length > 80)
+        throw Error('Library category requires a valid id')
+      if (typeof cat.name !== 'string' || !cat.name.trim() || cat.name.length > 80)
+        throw Error('Library category requires a name')
+      if (seenCat.has(cat.id)) throw Error(`Duplicate library category id: ${cat.id}`)
+      seenCat.add(cat.id)
+      if (!Array.isArray(cat.itemIds) || cat.itemIds.length > 1000)
+        throw Error('Library category itemIds must be a bounded string array')
+      const seenItem = new Set<string>()
+      for (const itemId of cat.itemIds) {
+        if (typeof itemId !== 'string' || !itemId.trim() || itemId.length > 200)
+          throw Error('Library category itemIds must contain non-empty IDs')
+        if (seenItem.has(itemId)) throw Error(`Duplicate item in library category ${cat.id}: ${itemId}`)
+        seenItem.add(itemId)
+      }
+    }
+  }
   const appearance = patch.viewAppearance
   if (appearance !== undefined) {
     if (
@@ -748,7 +773,7 @@ export function setPreferences(patch: PreferencesPatch): Preferences {
       Array.isArray(appearance) ||
       Object.keys(appearance).some((view) => !PRESENTATION_VIEWS.includes(view as any))
     )
-      throw Error('Choose Chats, Bots or News appearance')
+      throw Error('Choose Library, Bots or Channels appearance')
     for (const change of Object.values(appearance)) {
       if (
         !change ||

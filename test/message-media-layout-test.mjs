@@ -13,6 +13,7 @@ import {
   messageImageLabels,
   parseMessageImageRef,
   remapMessageImages,
+  segmentMessageWithInlineGalleries,
   validateMessageImages,
 } from '../src/shared/message-inline-images.ts'
 import { plainMessagePreview } from '../src/shared/messenger.ts'
@@ -181,4 +182,52 @@ import { imageDimensions } from '../src/main/image-dimensions.ts'
   assert.ok(textOnly.includes('猫头鹰'))
 }
 
-console.log('PASS message-media-layout-test: dimensions, schema validation, inline syntax, blocks, presets, remap & preview')
+// 4. Shorthand string layouts, preset aliases & flat layout objects
+{
+  assert.deepEqual(validateMessageLayout('grid-3x3', 9), { gallery: { preset: 'grid-3x3' } })
+  assert.deepEqual(validateMessageLayout('3x3', 9), { gallery: { preset: 'grid-3x3' } })
+  assert.deepEqual(validateMessageLayout('9-grid', 9), { gallery: { preset: 'grid-3x3' } })
+  assert.deepEqual(validateMessageLayout('2x2', 4), { gallery: { preset: 'grid-2x2' } })
+  assert.deepEqual(validateMessageLayout('grid-2x3', 6), { gallery: { preset: 'grid', columns: 3 } })
+  assert.deepEqual(validateMessageLayout('album', 5), { gallery: { preset: 'auto' } })
+  assert.deepEqual(
+    validateMessageLayout({ preset: 'grid-2x2', placement: 'before', aspect: '1:1', captions: ['A', 'B', 'C', 'D'] }, 4),
+    { placement: 'before', gallery: { preset: 'grid-2x2', aspect: '1:1', captions: ['A', 'B', 'C', 'D'] } },
+  )
+  assert.throws(() => validateMessageLayout('bogus-preset', 4), /Invalid layout preset/)
+}
+
+// 5. Auto-grouping consecutive plain inline attachment images into unified gallery segments
+{
+  const stackedMd = [
+    '换一批新的日本照片：',
+    '',
+    '![樱花石板路](attachment:1)',
+    '',
+    '![雪中三重塔](attachment:2)',
+    '',
+    '![银杏并木](attachment:3)',
+    '',
+    '![日式便当](attachment:4)',
+    '',
+    '![皮卡丘展柜](attachment:5)',
+    '',
+    '均来自 Telegram「HiKARi 光」',
+  ].join('\n')
+  const segs = segmentMessageWithInlineGalleries(stackedMd)
+  assert.ok(segs && segs.length === 3, 'Should split into intro markdown + 5-image gallery + footer markdown')
+  assert.equal(segs[0].kind, 'markdown')
+  assert.equal(segs[1].kind, 'gallery')
+  assert.deepEqual(segs[1].indices, [0, 1, 2, 3, 4])
+  assert.deepEqual(segs[1].captions, ['樱花石板路', '雪中三重塔', '银杏并木', '日式便当', '皮卡丘展柜'])
+  assert.equal(segs[2].kind, 'markdown')
+
+  // Explicit stack preset opts out of auto-grouping
+  assert.equal(segmentMessageWithInlineGalleries(stackedMd, { gallery: { preset: 'stack' } }), null)
+  // Single lone image does not coalesce
+  assert.equal(segmentMessageWithInlineGalleries('主图：\n\n![单图](attachment:1)\n\n说明'), null)
+  // Explicit single-image size opts out of auto-grouping
+  assert.equal(segmentMessageWithInlineGalleries('![a](attachment:1?size=sm)\n\n![b](attachment:2?size=sm)'), null)
+}
+
+console.log('PASS message-media-layout-test: dimensions, schema validation, inline syntax, blocks, presets, remap, shorthand & auto-grouping')

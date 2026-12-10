@@ -33,7 +33,7 @@ import {
   writeRemoteClonedContext,
 } from './clone-remote'
 import { seedTargetNativeSession, supportsNativeSessionSeeding } from './clone-seeders'
-import { cloudHostTarget, getCloudHost } from './cloud-hosts'
+import { cloudHostDisplayName, cloudHostTarget, getCloudHost } from './cloud-hosts'
 import { checkCloudNative } from './cloud-native'
 import { copyDirectHistory, deleteDirectHistory } from './direct-messages'
 import { defaultEmployeeModel, engineModels } from './engine-models'
@@ -102,14 +102,7 @@ export type ClonePreviewResult = {
 
 const COPY_EXCLUDED_ARTIFACTS = [CLONED_CONTEXT_DIR_NAME, '.DS_Store', '.git/index.lock'] as const
 
-function hostDisplayName(hostId?: string, fallbackHost?: string): string | undefined {
-  if (!hostId) return fallbackHost
-  try {
-    return getCloudHost(hostId).name
-  } catch {
-    return fallbackHost ?? hostId
-  }
-}
+const hostDisplayName = cloudHostDisplayName
 
 function computeNativeForkBlockReason(params: {
   source: StoredSession

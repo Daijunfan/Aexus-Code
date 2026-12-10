@@ -55,19 +55,14 @@ export {
 const EXIT_MS = 190;
 
 const BOTTOM_OBSTACLE_SELECTOR = [
-  '.chats-board-composer-wrap',
-  '.chats-board-composer',
-  '.chats-composer',
   '.group-composer',
   '.message-composer',
   '.employee-workbench .composer',
   '.conversation-dialog .composer',
   '.composer',
   '.composer-floating-rail',
-  '.chats-jump-latest',
   '.message-jump-latest:not([data-visible="false"])',
   '.channel-jump-latest[data-visible="true"]',
-  '.chats-inline-edit',
   '.message-reply-preview',
   '.group-reply-preview',
   '.composer-reply-bar',
@@ -100,28 +95,6 @@ function resolveActiveStage(): HTMLElement | null {
       layout.querySelector<HTMLElement>('.library-view:not([hidden]) > .library-content') ??
       layout.querySelector<HTMLElement>('.library-view:not([hidden])')
     );
-  }
-  if (view === 'chats') {
-    const chatsRoot = layout.querySelector<HTMLElement>('.chats-view:not([hidden])');
-    if (chatsRoot) {
-      const candidates = [
-        '.chats-board-subpage:not([hidden]) .chats-board-stage',
-        '.chats-board-subpage:not([hidden]) .chats-board-main',
-        '.chats-dot-grok-subpage:not([hidden]) .dot-grok-stage',
-        '.chats-web-subpage:not([hidden]) .chats-stage',
-        '.chats-web-subpage:not([hidden]) .chats-main',
-        '.chats-board-main',
-        '.chats-board-stage',
-        '.dot-grok-stage',
-        '.chats-stage',
-        '.chats-main',
-      ];
-      for (const selector of candidates) {
-        const match = chatsRoot.querySelector<HTMLElement>(selector);
-        if (match && match.getBoundingClientRect().width > 0) return match;
-      }
-      return chatsRoot;
-    }
   }
   if (view === 'news') {
     const newsStage = layout.querySelector<HTMLElement>('.news-view:not([hidden]) > .message-stage');

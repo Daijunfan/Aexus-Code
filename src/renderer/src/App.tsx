@@ -4,6 +4,7 @@ import type { MessageAvatarState } from './components/MessageListAvatar'
 import { AmbientFeedbackIsland } from './components/AmbientFeedbackIsland'
 import { GlobalStorageMigrationMonitor } from './components/StorageMigrationModal'
 import { dismissAmbientFeedbackByKey, emitAmbientFeedback } from './chat/ambientFeedback'
+import { installGlobalNativeImageDrag } from './chat/nativeImageDrag'
 import { useHubQuickPeek } from './navigation/hubActivityStore'
 import { AudioPlaybackProvider, useAudioPlayback } from './chat/AudioPlayback'
 import { AudioDock } from './chat/AudioDock'
@@ -28,20 +29,22 @@ import { DEFAULT_PREFERENCES, isDarkThemeId, mergePreferences, readableLinkColor
 import { VIEW_MUTATIONS } from '../../shared/app-views'
 import type { ViewState } from '../../shared/view'
 
-let cachedChatsView: ComponentType<any> | null = null
+let cachedLibraryView: ComponentType<any> | null = null
 let cachedChannelConversation: ComponentType<any> | null = null
 let cachedBotChannelConversation: ComponentType<any> | null = null
 let cachedGroupConversation: ComponentType<any> | null = null
+let cachedDotGrokConversation: ComponentType<any> | null = null
 
-let chatsPromise: Promise<{ default: ComponentType<any> }> | null = null
+let libraryPromise: Promise<{ default: ComponentType<any> }> | null = null
 let channelPromise: Promise<{ default: ComponentType<any> }> | null = null
 let botChannelPromise: Promise<{ default: ComponentType<any> }> | null = null
 let groupPromise: Promise<{ default: ComponentType<any> }> | null = null
+let dotGrokPromise: Promise<{ default: ComponentType<any> }> | null = null
 
-const loadChatsView = () =>
-  (chatsPromise ??= import('./components/chats/ChatsView').then((m) => {
-    cachedChatsView = m.ChatsView
-    return { default: m.ChatsView }
+const loadLibraryView = () =>
+  (libraryPromise ??= import('./components/LibraryView').then((m) => {
+    cachedLibraryView = m.LibraryView
+    return { default: m.LibraryView }
   }))
 const loadChannelConversation = () =>
   (channelPromise ??= import('./components/ChannelConversation').then((m) => {
@@ -58,11 +61,17 @@ const loadGroupConversation = () =>
     cachedGroupConversation = m.GroupConversation
     return { default: m.GroupConversation }
   }))
+const loadDotGrokConversation = () =>
+  (dotGrokPromise ??= import('./components/bots/DotGrokConversation').then((m) => {
+    cachedDotGrokConversation = m.DotGrokConversation
+    return { default: m.DotGrokConversation }
+  }))
 
-const LazyChatsView = lazy(loadChatsView)
+const LazyLibraryView = lazy(loadLibraryView)
 const LazyChannelConversation = lazy(loadChannelConversation)
 const LazyBotChannelConversation = lazy(loadBotChannelConversation)
 const LazyGroupConversation = lazy(loadGroupConversation)
+const LazyDotGrokConversation = lazy(loadDotGrokConversation)
 const LazyForwardMessageDialog = lazy(() =>
   import('./components/ForwardMessageDialog').then((m) => ({ default: m.ForwardMessageDialog })),
 )
@@ -158,6 +167,7 @@ const ViewedPrivateConversation = memo(function ViewedPrivateConversation(
 function AppContent() {
   useI18n()
   useEffect(() => api.rendererReady(), [])
+  useEffect(() => installGlobalNativeImageDrag(), [])
 
   const messengerActions = useMessengerActions()!
   const [store, setStore] = useState<Store>({ sessions: [] })
@@ -304,10 +314,18 @@ function AppContent() {
 
   const embeddedAgentConversation = view.kind === 'conversation' && view.returnTo?.kind === 'messages'
   const standaloneConversation =
-    view.kind === 'conversation' && (view.returnTo?.kind === 'news' || view.returnTo?.kind === 'library' || view.returnTo?.kind === 'chats')
-  const chatsActive = presentation === 'chats' && !standaloneConversation
+    view.kind === 'conversation' && (view.returnTo?.kind === 'news' || view.returnTo?.kind === 'library')
+  const libraryActive = presentation === 'library' && !standaloneConversation
   const newsActive = presentation === 'news' && !standaloneConversation
   const inMessageView = presentation === 'messages' && !standaloneConversation
+  const [nativeWebViewAvailable, setNativeWebViewAvailable] = useState(false)
+  useEffect(() => {
+    if (api.mode === 'web') return
+    void api
+      .call<{ nativeWebViewAvailable?: boolean }>('bot.webview-status')
+      .then((res) => setNativeWebViewAvailable(Boolean(res?.nativeWebViewAvailable)))
+      .catch(() => {})
+  }, [])
 
   const serverViewRevisionRef = useRef(-1)
   const lastConfirmedViewRef = useRef<ViewState>({ kind: 'messages', revision: 0 })
@@ -451,16 +469,15 @@ function AppContent() {
   storeRef.current = store
   const viewRef = useRef(view)
   viewRef.current = view
-  const lastChatsNavRef = useRef<Pick<ViewState, 'chatsSubpage' | 'chatId'>>({})
-  if (view.kind === 'chats') {
-    lastChatsNavRef.current = {
-      chatsSubpage: view.chatsSubpage,
-      chatId: view.chatsSubpage === 'dot-grok' ? view.chatId : lastChatsNavRef.current.chatId,
+  const lastLibraryNavRef = useRef<Pick<ViewState, 'librarySection' | 'libraryHostId'>>({})
+  if (view.kind === 'library') {
+    lastLibraryNavRef.current = {
+      librarySection: view.librarySection,
+      libraryHostId: view.libraryHostId,
     }
-  } else if (view.kind === 'conversation' && view.returnTo?.kind === 'chats') {
-    lastChatsNavRef.current = {
-      chatsSubpage: view.returnTo.chatsSubpage,
-      chatId: view.returnTo.chatId,
+  } else if (view.kind === 'conversation' && view.returnTo?.kind === 'library') {
+    lastLibraryNavRef.current = {
+      librarySection: view.returnTo.librarySection,
     }
   }
   const lastMessageNavRef = useRef<Pick<ViewState, 'employee' | 'chatId'>>({})
@@ -515,7 +532,7 @@ function AppContent() {
           const nextVa = incomingVa
             ? {
                 ...prevVa,
-                ...(incomingVa.chats ? { chats: { ...(prevVa.chats ?? {}), ...incomingVa.chats } } : {}),
+                ...(incomingVa.library ? { library: { ...(prevVa.library ?? {}), ...incomingVa.library } } : {}),
                 ...(incomingVa.messages ? { messages: { ...(prevVa.messages ?? {}), ...incomingVa.messages } } : {}),
                 ...(incomingVa.news ? { news: { ...(prevVa.news ?? {}), ...incomingVa.news } } : {}),
               }
@@ -546,21 +563,26 @@ function AppContent() {
       if (prevView.kind !== 'employee' && prevView.kind !== 'clone' && prevView.kind !== 'plugin') {
         if (cmd === 'view.select' && typeof args?.id === 'string' && !args.toggleNavigation) {
           const modeId = args.id
-          const requestedSubpage =
-            args.chatsSubpage === 'web' || args.chatsSubpage === 'dot-grok' || args.chatsSubpage === 'board'
-              ? args.chatsSubpage
+          const requestedSection =
+            args.librarySection === 'overview' ||
+            args.librarySection === 'files' ||
+            args.librarySection === 'search' ||
+            args.librarySection === 'hosts'
+              ? args.librarySection
               : undefined
-          if (modeId === 'chats' && (prevView.kind !== 'chats' || (requestedSubpage && prevView.chatsSubpage !== requestedSubpage))) {
+          if (modeId === 'library' && (prevView.kind !== 'library' || (requestedSection && prevView.librarySection !== requestedSection))) {
             appliedOptimistic = true
-            const nextSubpage = requestedSubpage ?? lastChatsNavRef.current.chatsSubpage ?? 'web'
             showView({
               ...prevView,
-              kind: 'chats',
-              chatsSubpage: nextSubpage,
+              kind: 'library',
+              librarySection: requestedSection ?? lastLibraryNavRef.current.librarySection ?? prevView.librarySection ?? 'files',
+              libraryHostId: lastLibraryNavRef.current.libraryHostId,
               employee: undefined,
-              chatId: nextSubpage === 'dot-grok' ? lastChatsNavRef.current.chatId : undefined,
+              chatId: undefined,
               channelId: undefined,
               sourceId: undefined,
+              settings: undefined,
+              returnTo: undefined,
             })
           } else if (modeId === 'news' && prevView.kind !== 'news') {
             appliedOptimistic = true
@@ -577,7 +599,7 @@ function AppContent() {
             const rawSavedChatId = lastMessageNavRef.current.chatId
             const rawSavedGroup = rawSavedChatId ? chatCatalogGroupsRef.current.find((g) => g.id === rawSavedChatId) : undefined
             const safeSavedChatId =
-              rawSavedChatId && !rawSavedGroup?.bot && !isBotChannel(rawSavedGroup)
+              rawSavedChatId && !isBotChannel(rawSavedGroup)
                 ? rawSavedChatId
                 : undefined
             showView({
@@ -589,74 +611,27 @@ function AppContent() {
               sourceId: undefined,
             })
           }
-        } else if (cmd === 'view.open' && args?.kind === 'chats') {
-          const nextSubpage =
-            args.chatsSubpage === 'web' || args.chatsSubpage === 'dot-grok' || args.chatsSubpage === 'board'
-              ? args.chatsSubpage
-              : typeof args.chatId === 'string'
-                ? 'dot-grok'
-                : lastChatsNavRef.current.chatsSubpage ?? 'web'
-          const nextChatId = typeof args.chatId === 'string' ? args.chatId : undefined
-          if (
-            prevView.kind !== 'chats' ||
-            prevView.chatsSubpage !== nextSubpage ||
-            prevView.chatId !== nextChatId
-          ) {
-            appliedOptimistic = true
-            showView({
-              ...prevView,
-              kind: 'chats',
-              chatsSubpage: nextSubpage,
-              employee: undefined,
-              chatId: nextChatId,
-              channelId: undefined,
-              sourceId: undefined,
-              details: false,
-              tools: undefined,
-              settings: undefined,
-              returnTo: undefined,
-            })
-          }
         } else if (
           cmd === 'view.open' &&
           (args?.kind === 'library' || (args?.kind === 'settings' && args?.settings === 'library'))
         ) {
           const section =
             (args.librarySection as ViewState['librarySection']) ??
-            prevView.librarySection ??
-            'files'
-          const returnTo =
-            prevView.kind === 'chats'
-              ? {
-                  kind: 'chats' as const,
-                  ...(prevView.chatsSubpage ? { chatsSubpage: prevView.chatsSubpage } : {}),
-                  ...(prevView.chatId ? { chatId: prevView.chatId } : {}),
-                }
-              : prevView.kind === 'news'
-                ? {
-                    kind: 'news' as const,
-                    ...(prevView.chatId ? { chatId: prevView.chatId } : {}),
-                    ...(prevView.channelId
-                      ? { channelId: prevView.channelId, ...(prevView.sourceId ? { sourceId: prevView.sourceId } : {}) }
-                      : {}),
-                  }
-                : prevView.kind === 'messages'
-                  ? {
-                      kind: 'messages' as const,
-                      employee: prevView.employee,
-                      ...(prevView.chatId ? { chatId: prevView.chatId } : {}),
-                    }
-                  : prevView.returnTo
+            (typeof args.libraryHostId === 'string' ? 'hosts' : prevView.librarySection ?? 'files')
           const nextView: ViewState = {
             ...prevView,
-            kind: 'settings',
-            settings: 'library',
+            kind: 'library',
+            settings: undefined,
             librarySection: section,
             libraryHostId: typeof args.libraryHostId === 'string' ? args.libraryHostId : undefined,
             libraryQuery: typeof args.libraryQuery === 'string' ? args.libraryQuery : undefined,
+            employee: undefined,
+            chatId: undefined,
+            channelId: undefined,
+            sourceId: undefined,
             details: false,
             tools: undefined,
-            returnTo,
+            returnTo: undefined,
           }
           if (!sameViewExceptRevision(prevView, nextView)) {
             appliedOptimistic = true
@@ -690,26 +665,8 @@ function AppContent() {
           const nextEmployee = typeof args.employee === 'string' ? args.employee : undefined
           const nextChatId = typeof args.chatId === 'string' ? args.chatId : undefined
           const targetGroup = nextChatId ? chatCatalogGroupsRef.current.find((g) => g.id === nextChatId) : undefined
-          const isBotTarget = !!targetGroup?.bot
           const isChannelTarget = isBotChannel(targetGroup)
-          if (isBotTarget) {
-            if (prevView.kind !== 'chats' || prevView.chatsSubpage !== 'dot-grok' || prevView.chatId !== nextChatId) {
-              appliedOptimistic = true
-              showView({
-                ...prevView,
-                kind: 'chats',
-                chatsSubpage: 'dot-grok',
-                chatId: nextChatId,
-                employee: undefined,
-                channelId: undefined,
-                sourceId: undefined,
-                details: false,
-                tools: undefined,
-                settings: undefined,
-                returnTo: undefined,
-              })
-            }
-          } else if (isChannelTarget) {
+          if (isChannelTarget) {
             if (prevView.kind !== 'news' || prevView.chatId !== nextChatId) {
               appliedOptimistic = true
               showView({
@@ -747,28 +704,22 @@ function AppContent() {
           if (card && employeeReady(card)) {
             appliedOptimistic = true
             const returnTo =
-              prevView.kind === 'chats'
-                ? {
-                    kind: 'chats' as const,
-                    ...(prevView.chatsSubpage ? { chatsSubpage: prevView.chatsSubpage } : {}),
-                    ...(prevView.chatId ? { chatId: prevView.chatId } : {}),
-                  }
-                : prevView.kind === 'library'
-                  ? { kind: 'library' as const, librarySection: prevView.librarySection }
-                  : prevView.kind === 'news'
+              prevView.kind === 'library'
+                ? { kind: 'library' as const, librarySection: prevView.librarySection }
+                : prevView.kind === 'news'
+                  ? {
+                      kind: 'news' as const,
+                      ...(prevView.channelId
+                        ? { channelId: prevView.channelId, ...(prevView.sourceId ? { sourceId: prevView.sourceId } : {}) }
+                        : {}),
+                    }
+                  : prevView.kind === 'messages'
                     ? {
-                        kind: 'news' as const,
-                        ...(prevView.channelId
-                          ? { channelId: prevView.channelId, ...(prevView.sourceId ? { sourceId: prevView.sourceId } : {}) }
-                          : {}),
+                        kind: 'messages' as const,
+                        employee: prevView.employee,
+                        ...(prevView.chatId ? { chatId: prevView.chatId } : {}),
                       }
-                    : prevView.kind === 'messages'
-                      ? {
-                          kind: 'messages' as const,
-                          employee: prevView.employee,
-                          ...(prevView.chatId ? { chatId: prevView.chatId } : {}),
-                        }
-                      : prevView.returnTo
+                    : prevView.returnTo
             showView({
               ...prevView,
               kind: 'conversation',
@@ -785,28 +736,22 @@ function AppContent() {
         } else if (cmd === 'view.open' && args?.kind === 'settings' && prevView.kind !== 'settings') {
           appliedOptimistic = true
           const returnTo =
-            prevView.kind === 'chats'
-              ? {
-                  kind: 'chats' as const,
-                  ...(prevView.chatsSubpage ? { chatsSubpage: prevView.chatsSubpage } : {}),
-                  ...(prevView.chatId ? { chatId: prevView.chatId } : {}),
-                }
-              : prevView.kind === 'library'
-                ? { kind: 'library' as const, librarySection: prevView.librarySection }
-                : prevView.kind === 'news'
+            prevView.kind === 'library'
+              ? { kind: 'library' as const, librarySection: prevView.librarySection }
+              : prevView.kind === 'news'
+                ? {
+                    kind: 'news' as const,
+                    ...(prevView.channelId
+                      ? { channelId: prevView.channelId, ...(prevView.sourceId ? { sourceId: prevView.sourceId } : {}) }
+                      : {}),
+                  }
+                : prevView.kind === 'messages'
                   ? {
-                      kind: 'news' as const,
-                      ...(prevView.channelId
-                        ? { channelId: prevView.channelId, ...(prevView.sourceId ? { sourceId: prevView.sourceId } : {}) }
-                        : {}),
+                      kind: 'messages' as const,
+                      employee: prevView.employee,
+                      ...(prevView.chatId ? { chatId: prevView.chatId } : {}),
                     }
-                  : prevView.kind === 'messages'
-                    ? {
-                        kind: 'messages' as const,
-                        employee: prevView.employee,
-                        ...(prevView.chatId ? { chatId: prevView.chatId } : {}),
-                      }
-                    : prevView.returnTo
+                  : prevView.returnTo
           showView({
             ...prevView,
             kind: 'settings',
@@ -816,19 +761,10 @@ function AppContent() {
         } else if (cmd === 'view.close') {
           appliedOptimistic = true
           const rt = prevView.returnTo
-          if (rt?.kind === 'chats') {
+          if (rt?.kind === 'library') {
             showView({
               revision: prevView.revision,
-              kind: 'chats',
-              ...(rt.chatsSubpage ? { chatsSubpage: rt.chatsSubpage } : {}),
-              ...(rt.chatId ? { chatId: rt.chatId } : {}),
-              ...(prevView.shared ? { shared: prevView.shared } : {}),
-            })
-          } else if (rt?.kind === 'library') {
-            showView({
-              revision: prevView.revision,
-              kind: 'settings',
-              settings: 'library',
+              kind: 'library',
               librarySection: rt.librarySection ?? 'files',
               ...(prevView.shared ? { shared: prevView.shared } : {}),
             })
@@ -965,12 +901,7 @@ function AppContent() {
       setSelectedCardId(activeEmployeeCard.id)
       return
     }
-    if (
-      view.kind === 'chats' ||
-      view.kind === 'library' ||
-      view.kind === 'news' ||
-      (view.kind === 'settings' && view.settings === 'library')
-    ) {
+    if (view.kind === 'library' || view.kind === 'news') {
       if (selectedCardId && store.sessions.some((c) => c.id === selectedCardId && !c.deleting) && viewedSession.current === null) {
         return
       }
@@ -1036,13 +967,13 @@ function AppContent() {
   const audioDockElement = useMemo(() => <AudioDock />, [])
 
   // Mount on first visit so drafts, reading position and pending sends survive view switches.
-  const [chatsMounted, setChatsMounted] = useState(chatsActive)
+  const [libraryMounted, setLibraryMounted] = useState(libraryActive)
   const [messageMounted, setMessageMounted] = useState(inMessageView)
   const [newsMounted, setNewsMounted] = useState(newsActive)
 
   useEffect(() => {
-    if (chatsActive) setChatsMounted(true)
-  }, [chatsActive])
+    if (libraryActive) setLibraryMounted(true)
+  }, [libraryActive])
 
   useEffect(() => {
     if (inMessageView) setMessageMounted(true)
@@ -1052,7 +983,7 @@ function AppContent() {
     if (newsActive) setNewsMounted(true)
   }, [newsActive])
 
-  const showChats = chatsActive || chatsMounted
+  const showLibrary = libraryActive || libraryMounted
   const showMessage = inMessageView || messageMounted
   const showNews = newsActive || newsMounted
   const viewFallback = useMemo(() => <div style={{ flex: 1, minWidth: 0, minHeight: 0, background: 'var(--bg)' }} />, [])
@@ -1073,11 +1004,9 @@ function AppContent() {
   const handleSelectGroup = useCallback(
     (id: string) => {
       const target = chatCatalogGroupsRef.current.find((group) => group.id === id)
-      return target?.bot
-        ? act('view.open', { kind: 'chats', chatsSubpage: 'dot-grok', chatId: id })
-        : isBotChannel(target)
-          ? act('view.open', { kind: 'news', chatId: id })
-          : act('view.open', { kind: 'messages', chatId: id })
+      return isBotChannel(target)
+        ? act('view.open', { kind: 'news', chatId: id })
+        : act('view.open', { kind: 'messages', chatId: id })
     },
     [act],
   )
@@ -1088,13 +1017,9 @@ function AppContent() {
   )
   const handlePrivateFromGroup = useCallback((id: string) => void act('view.open', { kind: 'messages', employee: id }), [act])
 
-  const agentGroups = useMemo(() => chatCatalog.groups.filter((group) => !group.bot && !isBotChannel(group)), [chatCatalog.groups])
+  const botsGroups = useMemo(() => chatCatalog.groups.filter((group) => !isBotChannel(group)), [chatCatalog.groups])
   const botChannels = useMemo(() => chatCatalog.groups.filter((group) => isBotChannel(group)), [chatCatalog.groups])
-  const groupUnread = useMemo(() => agentGroups.filter((group) => group.unread).length, [agentGroups])
-  const dotGrokUnread = useMemo(
-    () => chatCatalog.groups.filter((group) => Boolean(group.bot) && group.unread).length,
-    [chatCatalog.groups],
-  )
+  const groupUnread = useMemo(() => botsGroups.filter((group) => group.unread).length, [botsGroups])
   const onAudioReveal = useCallback(
     (track: { conversation: string; messageId: string }) => {
       messengerActions.setLibrary(null)
@@ -1130,27 +1055,28 @@ function AppContent() {
   const rawMessageGroup = retainedMessageNav.chatId
     ? chatCatalog.groups.find((group) => group.id === retainedMessageNav.chatId)
     : undefined
-  const activeGroup = rawMessageGroup && !rawMessageGroup.bot && !isBotChannel(rawMessageGroup) ? rawMessageGroup : undefined
+  const activeGroup = rawMessageGroup && !isBotChannel(rawMessageGroup) ? rawMessageGroup : undefined
   useEffect(() => {
-    if (view.kind === 'messages' && rawMessageGroup?.bot) {
-      void act('view.open', { kind: 'messages' })
-    } else if (view.kind === 'messages' && isBotChannel(rawMessageGroup)) {
+    if (view.kind === 'messages' && isBotChannel(rawMessageGroup)) {
       void act('view.open', { kind: 'news', chatId: rawMessageGroup!.id })
     }
-  }, [view.kind, rawMessageGroup?.bot, rawMessageGroup?.kind, rawMessageGroup?.id, act])
+  }, [view.kind, rawMessageGroup?.kind, rawMessageGroup?.id, act])
 
   const channelCompRef = useRef<ComponentType<any> | null>(null)
   const botChannelCompRef = useRef<ComponentType<any> | null>(null)
   const groupCompRef = useRef<ComponentType<any> | null>(null)
-  const chatsCompRef = useRef<ComponentType<any> | null>(null)
+  const dotGrokCompRef = useRef<ComponentType<any> | null>(null)
+  const libraryCompRef = useRef<ComponentType<any> | null>(null)
   if (activeChannel && !channelCompRef.current) channelCompRef.current = cachedChannelConversation ?? LazyChannelConversation
   if (activeBotChannel && !botChannelCompRef.current) botChannelCompRef.current = cachedBotChannelConversation ?? LazyBotChannelConversation
-  if (activeGroup && !groupCompRef.current) groupCompRef.current = cachedGroupConversation ?? LazyGroupConversation
-  if (showChats && !chatsCompRef.current) chatsCompRef.current = cachedChatsView ?? LazyChatsView
+  if (activeGroup && !activeGroup.bot && !groupCompRef.current) groupCompRef.current = cachedGroupConversation ?? LazyGroupConversation
+  if (activeGroup?.bot && !dotGrokCompRef.current) dotGrokCompRef.current = cachedDotGrokConversation ?? LazyDotGrokConversation
+  if (showLibrary && !libraryCompRef.current) libraryCompRef.current = cachedLibraryView ?? LazyLibraryView
   const ChannelComp = channelCompRef.current ?? LazyChannelConversation
   const BotChannelComp = botChannelCompRef.current ?? LazyBotChannelConversation
   const GroupComp = groupCompRef.current ?? LazyGroupConversation
-  const ChatsComp = chatsCompRef.current ?? LazyChatsView
+  const DotGrokComp = dotGrokCompRef.current ?? LazyDotGrokConversation
+  const LibraryComp = libraryCompRef.current ?? LazyLibraryView
 
   const newsStageChild = useMemo(() => {
     if (retainedNewsNav.chatId) {
@@ -1215,15 +1141,29 @@ function AppContent() {
     if (retainedMessageNav.chatId) {
       return activeGroup ? (
         <Suspense fallback={viewFallback}>
-          <GroupComp
-            key={retainedMessageNav.chatId}
-            group={activeGroup}
-            store={store}
-            sessions={sessions}
-            drafts={groupDrafts.current}
-            onBack={closeConversation}
-            onPrivate={handlePrivateFromGroup}
-          />
+          {activeGroup.bot ? (
+            <DotGrokComp
+              key={retainedMessageNav.chatId}
+              active={inMessageView}
+              nativeWebViewAvailable={nativeWebViewAvailable}
+              group={activeGroup}
+              store={store}
+              sessions={sessions}
+              drafts={groupDrafts.current}
+              onBack={closeConversation}
+              onPrivate={handlePrivateFromGroup}
+            />
+          ) : (
+            <GroupComp
+              key={retainedMessageNav.chatId}
+              group={activeGroup}
+              store={store}
+              sessions={sessions}
+              drafts={groupDrafts.current}
+              onBack={closeConversation}
+              onPrivate={handlePrivateFromGroup}
+            />
+          )}
         </Suspense>
       ) : (
         <div className="message-welcome">
@@ -1240,6 +1180,8 @@ function AppContent() {
     conversationNode,
     retainedMessageNav.chatId,
     activeGroup,
+    inMessageView,
+    nativeWebViewAvailable,
     store,
     sessions,
     chatCatalog.ready,
@@ -1247,6 +1189,7 @@ function AppContent() {
     closeConversation,
     handlePrivateFromGroup,
     viewFallback,
+    DotGrokComp,
     GroupComp,
   ])
 
@@ -1257,7 +1200,7 @@ function AppContent() {
           <div
             ref={appRef}
             className={`app in-office ${view.pluginId ? 'in-plugin' : ''} ${inMessageView ? 'in-messages' : ''}`}
-            data-mounted-views={[showChats && 'chats', showMessage && 'messages', showNews && 'news'].filter(Boolean).join(',')}
+            data-mounted-views={[showLibrary && 'library', showMessage && 'messages', showNews && 'news'].filter(Boolean).join(',')}
           >
             <AudioDockShellObserver appRef={appRef} />
             <MessengerShellState appRef={appRef} />
@@ -1270,20 +1213,13 @@ function AppContent() {
               view={view}
               act={act}
             >
-              {showChats && (
-                <Suspense fallback={chatsActive ? viewFallback : null}>
-                  <ChatsComp
-                    active={chatsActive}
+              {showLibrary && (
+                <Suspense fallback={libraryActive ? viewFallback : null}>
+                  <LibraryComp
+                    active={libraryActive}
                     store={store}
+                    view={view}
                     act={act}
-                    chatsSubpage={lastChatsNavRef.current.chatsSubpage}
-                    chatId={lastChatsNavRef.current.chatId}
-                    groups={chatCatalog.groups}
-                    sessions={sessions}
-                    groupDrafts={groupDrafts.current}
-                    dotGrokUnread={dotGrokUnread}
-                    onRefreshCatalogs={handleRefreshCatalogs}
-                    onOpenEmployee={handlePrivateFromGroup}
                   />
                 </Suspense>
               )}
@@ -1291,10 +1227,10 @@ function AppContent() {
                 <MessageView
                   active={inMessageView}
                   store={store}
-                  groups={agentGroups}
+                  groups={botsGroups}
                   groupError={chatCatalog.error}
                   onRefresh={handleRefreshCatalogs}
-                  groupId={activeGroup?.id ?? (rawMessageGroup?.bot || isBotChannel(rawMessageGroup) ? undefined : retainedMessageNav.chatId)}
+                  groupId={activeGroup?.id ?? (isBotChannel(rawMessageGroup) ? undefined : retainedMessageNav.chatId)}
                   onGroup={handleSelectGroup}
                   sessions={sessions}
                   selectedId={retainedMessageNav.employee}
@@ -1326,7 +1262,7 @@ function AppContent() {
             </HomeView>
             {standaloneAgentConversation && conversationNode}
             <GroupContentHost store={store} />
-            <ForwardDialogHost store={store} groups={agentGroups} />
+            <ForwardDialogHost store={store} groups={botsGroups} />
             <AmbientFeedbackIsland />
             <GlobalStorageMigrationMonitor
               onMigrated={() => {

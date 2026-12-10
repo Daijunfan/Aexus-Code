@@ -29,9 +29,9 @@ agents workspace pdf magazine.pdf --employee EMPLOYEE_ID --operation render --pa
 
 页码从 **1** 开始。width 控制导出清晰度，默认 1600；页面比例始终保留。expectedVersion 可绑定 info 返回的 sourceVersion。需要密码的 PDF 可在单次请求提供 password，不保存密码。处理复用已安装的 Margin Reader 渲染器，不会注册到用户书库或改变阅读位置。原件处理上限 512 MiB；超出、加密或损坏会明确报错。PDF 处理在受限并发的独立 Worker 中执行。
 
-## 在同一条消息中排版文字与图片（私聊 / 群组 / 频道通用）
+## 在同一条消息中排版文字与图片（私聊 / 群组 / 频道通用，完整速查见 `core/message-media`）
 
-`direct.post`、`direct.send`（私聊）与 `chat.post`、`chat.send`（群组与 Bots 频道）全部支持统一的**单条消息图文排版能力**。既可通过结构化 `layout` 参数精确控制布局，也可在 Markdown 正文中直接用增强的 `attachment:` 语法混排；即使不传任何 `layout`，系统也会自动读取图片真实像素宽高并按纵横比克制展示（绝不把单张方图/竖图拉成占满全屏的大图）。
+`direct.post`、`direct.send`（私聊）与 `chat.post`、`chat.send`（群组与 Bots 频道）全部支持统一的**单条消息图文排版能力**。`layout` 支持字符串简写（如 `"grid-3x3"`、`"grid-2x2"`、`"row"`、`"masonry"`）、扁平对象（如 `{"preset":"grid-3x3","placement":"before"}`）与完整结构化对象（`placement`/`gallery`/`blocks`/`groups`），也支持在 Markdown 正文中用 `attachment:` 混排；**严禁用 Python/PIL 把多张照片拼成一张合成大图**，应始终把每张原图独立放入 `images` 数组。即使不传任何 `layout`，系统也会自动读取图片真实像素宽高并按纵横比/多图相册宫格克制展示。
 
 - **私聊（`direct.post`）**：`images` 直接传员工工作区相对路径即可。
 - **群组与 Bots 频道（`chat.post`）**：先用 `conversation.upload` 上传图片并轮询 `conversation.upload-status` 取得 `@workspace/...` 路径，再传给 `chat.post` 的 `images` 数组。

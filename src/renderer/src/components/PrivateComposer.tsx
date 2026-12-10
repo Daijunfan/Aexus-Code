@@ -1,3 +1,4 @@
+import { isOutboundImageDragActive } from '../chat/nativeImageDrag'
 import {
   memo,
   useCallback,
@@ -623,12 +624,17 @@ export const PrivateComposer = memo(function PrivateComposer({
     <div
       className="composer"
       onDragOver={(event) => {
+        if (isOutboundImageDragActive()) return
         if (Array.from(event.dataTransfer.items).some((item) => item.kind === 'file')) {
           event.preventDefault()
           event.dataTransfer.dropEffect = liveActive ? 'copy' : 'none'
         }
       }}
       onDrop={(event) => {
+        if (isOutboundImageDragActive()) {
+          event.preventDefault()
+          return
+        }
         const droppedFiles = Array.from(event.dataTransfer.files)
         if (droppedFiles.length) {
           event.preventDefault()
@@ -898,6 +904,7 @@ export const PrivateComposer = memo(function PrivateComposer({
           )}
           <ComposerActions
             busy={active.busy}
+            hasDraft={Boolean(input.trim() || images.length || files.length)}
             disabled={
               !liveActive ||
               !!sendPending[privateDraftKey(employee.id)] ||

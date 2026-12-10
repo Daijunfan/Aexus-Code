@@ -6,9 +6,9 @@ import path from 'node:path'
 import { gunzipSync } from 'node:zlib'
 import { APP_HOME, DEFAULT_APP_HOME } from '../../shared/core-paths'
 import type { BotBinding, BotFile, BotProvider } from '../../shared/bot-workers'
-import type { ChatComposerChoice } from '../../shared/chats'
-import { getNativeWebHost } from '../chats/native-host'
-import { withProviderSend } from '../chats/provider-send'
+import type { ChatComposerChoice } from '../../shared/bot-skills'
+import { getNativeWebHost } from './native-host'
+import { withProviderSend } from './provider-send'
 import type {
   BotStreamEvent,
   BotTransport,
@@ -450,6 +450,9 @@ type GrokBotAgentRaw = {
   avatarShape?: string
   avatarColor?: string
   avatarUrl?: string
+  avatarImageUrl?: string
+  profileImageUrl?: string
+  avatar?: { shape?: string; color?: string; url?: string; imageUrl?: string }
   role?: string
   isMain?: boolean
   kind?: string | number
@@ -950,6 +953,21 @@ export class GrokBotNativeTransport implements BotTransport {
       ? [...new Set(a.memberAgentIds.map((m) => String(m || '').trim()).filter(Boolean))]
       : []
     const updatedAtMs = Number(a.updatedAtMs)
+    const resolvedShape =
+      (typeof a.avatarShape === 'string' && a.avatarShape.trim()) ||
+      (typeof a.avatar?.shape === 'string' && a.avatar.shape.trim()) ||
+      ''
+    const resolvedColor =
+      (typeof a.avatarColor === 'string' && a.avatarColor.trim()) ||
+      (typeof a.avatar?.color === 'string' && a.avatar.color.trim()) ||
+      ''
+    const resolvedAvatarUrl =
+      (typeof a.avatarUrl === 'string' && a.avatarUrl.trim()) ||
+      (typeof a.avatarImageUrl === 'string' && a.avatarImageUrl.trim()) ||
+      (typeof a.profileImageUrl === 'string' && a.profileImageUrl.trim()) ||
+      (typeof a.avatar?.url === 'string' && a.avatar.url.trim()) ||
+      (typeof a.avatar?.imageUrl === 'string' && a.avatar.imageUrl.trim()) ||
+      ''
     return {
       nativeId: id,
       messagingId: id,
@@ -958,9 +976,9 @@ export class GrokBotNativeTransport implements BotTransport {
       url: `https://grok.com/?agent=${encodeURIComponent(id)}`,
       ...(typeof a.description === 'string' && a.description ? { description: a.description } : {}),
       ...(typeof a.title === 'string' && a.title.trim() ? { title: a.title.trim() } : {}),
-      ...(typeof a.avatarShape === 'string' && a.avatarShape.trim() ? { grokShape: a.avatarShape.trim() } : {}),
-      ...(typeof a.avatarColor === 'string' && a.avatarColor.trim() ? { grokColor: a.avatarColor.trim() } : {}),
-      ...(typeof a.avatarUrl === 'string' && a.avatarUrl.trim() ? { avatarUrl: a.avatarUrl.trim() } : {}),
+      ...(resolvedShape ? { grokShape: resolvedShape } : {}),
+      ...(resolvedColor ? { grokColor: resolvedColor } : {}),
+      ...(resolvedAvatarUrl ? { avatarUrl: resolvedAvatarUrl } : {}),
       ...(isRoom ? { members } : {}),
       ...(a.role === 'main' || a.isMain ? { primary: true } : {}),
       canManage: a.viewerCanManage !== false && a.viewerIsOwner !== false,

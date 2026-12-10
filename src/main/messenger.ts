@@ -180,11 +180,12 @@ export async function messengerRequest(command:string,args:Record<string,any>={}
    if(Object.keys(args).some(key=>!['scope','order','expectedOrder'].includes(key))||!orderScope(args.scope)||args.order!==null&&!validOrder(args.order)||args.expectedOrder!==undefined&&!validOrder(args.expectedOrder))throw Error('Invalid conversation order')
    const scope=args.scope,folder=state.categories?.find(value=>value.id===scope)
    if(scope.startsWith('mf_')&&!folder)throw Error('Unknown conversation folder')
+   const isCategoryOrder=scope==='categories'||scope==='news:categories'
    if(args.order!==null)for(const key of args.order){
-    if(scope==='categories'){if(key!=='all'&&!state.categories?.some(value=>value.id===key))throw Error('Unknown conversation category')}
+    if(isCategoryOrder){if(key!=='all'&&!state.categories?.some(value=>value.id===key))throw Error('Unknown conversation category')}
     else {const entry=listIdentity(key);if(folder&&!inCategory(folder,entry as import('../shared/message-categories').CategoryEntry))throw Error('Conversation is not in this category')}
    }
-   const current=state.orders?.[scope]??[],merged=args.order===null?[]:mergeOrder(current,args.order),next=scope==='categories'?merged:pinnedFirst(merged,key=>!!state.conversations[key]?.pinned)
+   const current=state.orders?.[scope]??[],merged=args.order===null?[]:mergeOrder(current,args.order),next=isCategoryOrder?merged:pinnedFirst(merged,key=>!!state.conversations[key]?.pinned)
    if(next.length>10000)throw Error('Choose up to 10000 conversation positions')
    if(sameOrder(current,next))return state
    if(args.expectedOrder!==undefined&&!sameOrder(current,args.expectedOrder))throw Error('Order changed in another window. Try dragging again.')
@@ -215,16 +216,19 @@ export async function messengerRequest(command:string,args:Record<string,any>={}
    if(!Array.isArray(args.conversations)||args.conversations.length>2000)throw Error('Choose up to 2000 conversations')
    const builtinPreset=typeof args.id==='string'?builtinMessageCategoryPreset(args.id):undefined
    if(args.id!==undefined&&(typeof args.id!=='string'||(!/^mf_[a-f0-9-]{36}$/.test(args.id)&&!builtinPreset)))throw Error('Invalid conversation folder ID')
-   if(Object.keys(args).some(key=>!['id','name','conversations','expectedRevision','include','excluded'].includes(key)))throw Error('Unknown category field')
+   if(Object.keys(args).some(key=>!['id','name','conversations','expectedRevision','include','excluded','scope'].includes(key)))throw Error('Unknown category field')
+   if(args.scope!==undefined&&args.scope!=='bots'&&args.scope!=='channels')throw Error('Invalid category scope')
    const conversations=[...new Set<string>(args.conversations.map((value:unknown)=>listIdentity(value).key))].sort(),folders=state.folders??=[]
    const existing=args.id===undefined?undefined:folders.find(folder=>folder.id===args.id)
    const include=categoryRule(args.include===undefined?(existing?existing.include:builtinPreset?.include):args.include) as import('../shared/message-categories').CategoryInclude|undefined,excludedInput=args.excluded??existing?.excluded??[]
+   const presetScope=builtinPreset&&'scope' in builtinPreset?builtinPreset.scope:undefined
+   const folderScope=(args.scope??existing?.scope??presetScope) as import('../shared/messenger').CategoryScope|undefined
    if(!Array.isArray(excludedInput)||excludedInput.length>2000||excludedInput.some((key:unknown)=>typeof key!=='string'||!/^(employee|group|channel|source):[a-zA-Z0-9_-]+$/.test(key)))throw Error('Invalid category exclusions')
    const excluded=[...new Set<string>(excludedInput)].sort()
-   if(existing&&existing.name===args.name.trim()&&existing.include===include&&JSON.stringify(existing.excluded??[])===JSON.stringify(excluded)&&JSON.stringify([...existing.conversations].sort())===JSON.stringify(conversations))return state
+   if(existing&&existing.name===args.name.trim()&&existing.include===include&&existing.scope===folderScope&&JSON.stringify(existing.excluded??[])===JSON.stringify(excluded)&&JSON.stringify([...existing.conversations].sort())===JSON.stringify(conversations))return state
    if(args.id!==undefined&&!existing&&!builtinPreset&&args.expectedRevision!==0)throw Error('Unknown conversation folder')
    if(args.expectedRevision!==undefined&&args.expectedRevision!==(existing?.revision??0))throw Error('Folder changed; reload before saving')
-   const value={id:existing?.id??args.id??'mf_'+randomUUID(),name:args.name.trim(),conversations,revision:(existing?.revision??0)+1,...(include?{include}:{}),...(excluded.length?{excluded}:{})}
+   const value={id:existing?.id??args.id??'mf_'+randomUUID(),name:args.name.trim(),conversations,revision:(existing?.revision??0)+1,...(include?{include}:{}),...(excluded.length?{excluded}:{}),...(folderScope?{scope:folderScope}:{})}
    state.folders=existing?folders.map(folder=>folder.id===existing.id?value:folder):[...folders,value]
    return write(state)
   }
@@ -233,7 +237,7 @@ export async function messengerRequest(command:string,args:Record<string,any>={}
    const folder=state.folders?.find(folder=>folder.id===args.id);if(!folder)throw Error('Unknown conversation folder')
    if(args.expectedRevision!==undefined&&args.expectedRevision!==folder.revision)throw Error('Folder changed; reload before saving')
    state.folders=state.folders!.filter(value=>value.id!==folder.id)
-   if(state.orders){delete state.orders[folder.id];if(state.orders.categories)state.orders.categories=state.orders.categories.filter(id=>id!==folder.id)}
+   if(state.orders){delete state.orders[folder.id];if(state.orders.categories)state.orders.categories=state.orders.categories.filter(id=>id!==folder.id);if(state.orders['news:categories'])state.orders['news:categories']=state.orders['news:categories'].filter(id=>id!==folder.id)}
    return write(state)
   }
   case 'messenger.conversation':{

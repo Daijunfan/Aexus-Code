@@ -1,7 +1,7 @@
 import { memo, useEffect, useRef, useState } from 'react';
 import type { AssetNode, AssetPreview } from '../../../shared/asset-schema';
 import { api } from '../api';
-import { sliceUtf16Safe } from './libraryText';
+import { truncateUtf16Safe } from './libraryText';
 
 const PHOTO_FILE_RE = /\.(png|jpe?g|webp|gif|avif|bmp|svg)$/i;
 const TEXT_CARD_PREVIEW_RE =
@@ -208,14 +208,14 @@ function fetchFilePreviewCached(cacheKey: string, assetId: string): Promise<Cach
 export function fileFormatBadge(entry: AssetNode): string {
   const name = entry.name || '';
   if (name.startsWith('.') && name.indexOf('.', 1) === -1) {
-    return sliceUtf16Safe(name, 6, 1).toUpperCase() || 'CONF';
+    return truncateUtf16Safe(name, 6, 1).toUpperCase() || 'CONF';
   }
   const dot = name.lastIndexOf('.');
   if (dot > 0 && dot < name.length - 1) {
     const ext = name.slice(dot + 1).toUpperCase();
     if (ext === 'MARKDOWN') return 'MD';
     if (ext === 'JPEG') return 'JPG';
-    return sliceUtf16Safe(ext, 6);
+    return truncateUtf16Safe(ext, 6);
   }
   if (entry.kind === 'code') return 'CODE';
   if (entry.kind === 'image') return 'IMG';
@@ -351,7 +351,7 @@ export const LibraryFileThumbnail = memo(function LibraryFileThumbnail({
         ) : state === 'pending' ? (
           <span className="library-list-cell-thumb-shimmer" aria-hidden="true" />
         ) : (
-          <span className="library-list-cell-thumb-tag">{sliceUtf16Safe(badge, 4)}</span>
+          <span className="library-list-cell-thumb-tag">{truncateUtf16Safe(badge, 4)}</span>
         )}
       </div>
     );

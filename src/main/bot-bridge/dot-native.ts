@@ -5,9 +5,9 @@ import path from 'node:path'
 import WebSocket from 'ws'
 import { DEFAULT_APP_HOME } from '../../shared/core-paths'
 import type { BotBinding, BotFile, BotProvider } from '../../shared/bot-workers'
-import type { ChatComposerChoice } from '../../shared/chats'
-import { getNativeWebHost, type NativeWebSocketHandle } from '../chats/native-host'
-import { beginVendorSendSlot } from '../chats/provider-send'
+import type { ChatComposerChoice } from '../../shared/bot-skills'
+import { getNativeWebHost, type NativeWebSocketHandle } from './native-host'
+import { beginVendorSendSlot } from './provider-send'
 import type {
   BotStreamEvent,
   BotTransport,

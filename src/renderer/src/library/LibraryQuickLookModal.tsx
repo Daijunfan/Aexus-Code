@@ -2,6 +2,7 @@ import '../styles/library-modals.css';
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import type { AssetNode, AssetPreview } from '../../../shared/asset-schema';
+import { imageDragAttrs } from '../chat/nativeImageDrag';
 import { api } from '../api';
 import { emitAmbientFeedback } from '../chat/ambientFeedback';
 import { Icon } from '../components/Icon';
@@ -10,7 +11,7 @@ import { translate as uiText, useI18n } from '../i18n';
 import { activeDialog, useDialogFocus } from '../office/useDialogFocus';
 import { peekFilePreview } from './LibraryFileThumbnail';
 import { rememberInspectorPrefill } from './libraryCache';
-import { formatBytes, formatRelativeTime, isLibrarySurfaceActive, libraryPortalRoot, sliceUtf16Safe } from './libraryText';
+import { formatBytes, formatRelativeTime, isLibrarySurfaceActive, libraryPortalRoot, truncateUtf16Safe } from './libraryText';
 
 const PHOTO_EXT_RE = /\.(png|jpe?g|webp|gif|avif|bmp|svg)$/i;
 const AUDIO_EXT_RE = /\.(mp3|wav|m4a|ogg|aac|flac)$/i;
@@ -151,7 +152,7 @@ async function loadQuickLookPreview(entry: AssetNode): Promise<PreviewState> {
           const limit = 24000;
           const state: PreviewState = {
             kind: 'text',
-            content: res.content.length > limit ? sliceUtf16Safe(res.content, limit) : res.content,
+            content: res.content.length > limit ? truncateUtf16Safe(res.content, limit) : res.content,
             truncated: res.content.length > limit,
           };
           rememberQuickLookPreview(key, state);
@@ -650,6 +651,11 @@ export function LibraryQuickLookModal({
                   src={preview.src}
                   alt={entry.name}
                   data-zoom={imageZoom}
+                  {...imageDragAttrs({
+                    name: entry.name,
+                    location: entry.location,
+                    enabled: isPhotoEntry && imageZoom === 'fit',
+                  })}
                   onClick={toggleImageZoom}
                   onLoad={(e) => {
                     const img = e.currentTarget;

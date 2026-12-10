@@ -1,7 +1,7 @@
 import type { BotBinding, BotFile, BotProvider } from '../../shared/bot-workers'
-import type { ChatComposerChoice } from '../../shared/chats'
-import { ensureChatsRuntime } from '../chats'
-import { getNativeWebHost } from '../chats/native-host'
+import type { ChatComposerChoice } from '../../shared/bot-skills'
+import { ensureBotRuntime } from './bot-runtime'
+import { getNativeWebHost } from './native-host'
 import {
   botPage,
   browserBotDirectory,
@@ -95,7 +95,7 @@ export async function syncBotChromeAuth(
 
   const work = (async (): Promise<BotChromeAuthSyncResult> => {
     try {
-      const rt = await ensureChatsRuntime().catch(() => null)
+      const rt = await ensureBotRuntime().catch(() => null)
       const extBridge = rt?.extBridge
       if (!extBridge?.connected || typeof extBridge.getCookies !== 'function') {
         return { ok: false, providerId, imported: 0, skipped: 0, failed: 0, authenticated: false }

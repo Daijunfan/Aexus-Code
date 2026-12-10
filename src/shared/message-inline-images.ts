@@ -2,8 +2,12 @@ import {unified} from 'unified'
 import remarkParse from 'remark-parse'
 import {parseInlineMediaQuery,type MediaStyleOptions,type MessageLayout} from './message-layout.ts'
 
-type Node={type:string;url?:string;alt?:string;identifier?:string;children?:Node[];position?:{start:{offset?:number};end:{offset?:number}}}
+type Node={type:string;url?:string;alt?:string;value?:string;identifier?:string;children?:Node[];position?:{start:{offset?:number};end:{offset?:number}}}
 const parser=unified().use(remarkParse)
+
+export type InlineMessageSegment=
+  |{kind:'markdown';text:string}
+  |{kind:'gallery';indices:number[];captions:(string|undefined)[]}
 
 export type ParsedMessageImageRef={
   /** 0-based indices into `images` */
@@ -193,4 +197,95 @@ export function remapMessageImages(text:string,offset:number|null,layout?:Messag
   }).filter((value):value is {start:number;end:number;value:string}=>!!value)
   for(const edit of edits.sort((a,b)=>b.start-a.start))text=text.slice(0,edit.start)+edit.value+text.slice(edit.end)
   return text
+}
+
+/**
+ * Coalesce consecutive plain inline `![alt](attachment:N)` images (separated only by
+ * whitespace or blank lines, with no prose in between) into unified multi-image gallery
+ * segments so Markdown multi-photo replies automatically render as a clean Telegram-style
+ * grid/album instead of giant vertical 1-by-1 stacks.
+ *
+ * Returns `null` when no coalescing is needed (fast path for standard single-image or prose text).
+ */
+export function segmentMessageWithInlineGalleries(
+  text:string,
+  layout?:MessageLayout,
+):InlineMessageSegment[]|null{
+  if(!/attachment:/i.test(text)||layout?.gallery?.preset==='stack')return null
+  const root=parser.parse(text) as Node
+  const children=root.children??[]
+  if(!children.length)return null
+
+  const definitions=new Map<string,string>()
+  const collectDefs=(node:Node)=>{
+    if(node.type==='definition'&&node.identifier&&node.url)definitions.set(node.identifier,node.url)
+    node.children?.forEach(collectDefs)
+  }
+  collectDefs(root)
+
+  const extractPlainImageRun=(node:Node):{index:number;alt?:string}[]|null=>{
+    if(node.type!=='paragraph'||!node.children?.length)return null
+    const items:{index:number;alt?:string}[]=[]
+    for(const child of node.children){
+      if(child.type==='text'){
+        if((child.value??'').trim()!=='')return null
+        continue
+      }
+      if(child.type==='break')continue
+      if(child.type==='image'||child.type==='imageReference'){
+        const url=child.url??definitions.get(child.identifier??'')??''
+        const ref=parseMessageImageRef(url,layout)
+        if(!ref||ref.groupName||ref.indices.length!==1)return null
+        const opts=ref.options
+        if(opts?.preset||opts?.size||opts?.maxWidth||opts?.maxHeight||opts?.align)return null
+        items.push({index:ref.indices[0],alt:child.alt?.trim()||undefined})
+        continue
+      }
+      return null
+    }
+    return items.length?items:null
+  }
+
+  const segments:InlineMessageSegment[]=[]
+  let mdStart=0
+  let runItems:{index:number;alt?:string}[]=[]
+  let runStart=-1
+  let runEnd=-1
+  let coalesced=false
+
+  const flushRun=()=>{
+    if(runItems.length>=2&&runStart>=0&&runEnd>=runStart){
+      const before=text.slice(mdStart,runStart)
+      if(before.trim())segments.push({kind:'markdown',text:before})
+      segments.push({
+        kind:'gallery',
+        indices:runItems.map(item=>item.index),
+        captions:runItems.map(item=>item.alt),
+      })
+      mdStart=runEnd
+      coalesced=true
+    }
+    runItems=[]
+    runStart=-1
+    runEnd=-1
+  }
+
+  for(const child of children){
+    const start=child.position?.start.offset
+    const end=child.position?.end.offset
+    const extracted=start!==undefined&&end!==undefined?extractPlainImageRun(child):null
+    if(extracted){
+      if(runStart<0)runStart=start!
+      runEnd=end!
+      runItems.push(...extracted)
+    }else{
+      flushRun()
+    }
+  }
+  flushRun()
+
+  if(!coalesced)return null
+  const tail=text.slice(mdStart)
+  if(tail.trim())segments.push({kind:'markdown',text:tail})
+  return segments
 }

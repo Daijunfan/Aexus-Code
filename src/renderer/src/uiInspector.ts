@@ -22,7 +22,6 @@ function isVisible(el: Element): boolean {
 /** A structured description of the current screen. */
 function snapshot(): UiSnapshot {
   const inSession = !!document.querySelector('.conversation-dialog')
-  const inChats = [...document.querySelectorAll('.chats-view')].some(isVisible)
   const inLibrary = [...document.querySelectorAll('.library-view')].some(isVisible)
   const inNews = [...document.querySelectorAll('.news-view')].some(isVisible)
   const cards = [...document.querySelectorAll('.message-contact[data-employee]')].map((el) => ({
@@ -39,7 +38,7 @@ function snapshot(): UiSnapshot {
   }
 
   const base: UiSnapshot = {
-    view: inSession ? 'session' : inLibrary ? 'library' : inChats ? 'chats' : inNews ? 'news' : 'messages',
+    view: inSession ? 'session' : inLibrary ? 'library' : inNews ? 'news' : 'messages',
     cards,
     counts
   }

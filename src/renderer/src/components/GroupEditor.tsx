@@ -11,14 +11,15 @@ import {ConversationControls} from './ConversationControls'
 import {EmployeePortrait} from './EmployeePortrait'
 import {Icon} from './Icon'
 import {MessageWorkspace,MessageWorkspaceNav} from './MessageWorkspace'
+import {resolveEmployeeHost,stripTrailingSlashes} from '../../../shared/employee-host'
+import {EmployeeHostBadge} from './StorageHostBadge'
 import {StorageFolderFields} from './StorageFolderFields'
-import {useCatalog} from './useCatalog'
-import type {CloudHost} from '../../../shared/remote'
+import {useCloudHosts} from './useCloudHosts'
 import type {StorageFolderInput} from '../../../shared/storage-folder'
 import '../styles/group-chat.css'
 import '../styles/creation-forms.css'
 
-const normalizeDir=(value?:string)=>(value??'').trim().replace(/[\\/]+$/,'')
+const normalizeDir=stripTrailingSlashes
 
 type Props={store:Store;group?:ChatGroupView;kind?:ChatGroupKind;onClose:()=>void;onSaved:(group:ChatGroupView)=>void}
 /** Existing groups save each management action through their own Core policy. */
@@ -38,11 +39,11 @@ function GroupCreation({store,kind='group',onClose,onSaved}:Props){
  const initialSelectedRef=useRef<string[]|null>(null)
  if(initialSelectedRef.current===null)initialSelectedRef.current=isChannel?defaultChannelPublishers(store):[]
  const [storage,setStorage]=useState<StorageFolderInput>({mode:'create'}),[name,setName]=useState(''),[selected,setSelected]=useState<string[]>(initialSelectedRef.current),[owner,setOwner]=useState(''),[query,setQuery]=useState(''),[busy,setBusy]=useState(false),[discard,setDiscard]=useState(false),[error,setError]=useState('')
- const {value:hosts}=useCatalog<CloudHost>('host.list',!!storage.hostId,event=>event.channel==='store:changed'||event.channel==='hosts:changed')
+ const {hosts,hostById}=useCloudHosts(true)
  const selectionChanged=selected.length!==initialSelectedRef.current.length||selected.some((id,index)=>id!==initialSelectedRef.current![index])
  const exitState=useRef({dirty:false,busy});exitState.current={dirty:!!name.trim()||selectionChanged||JSON.stringify(storage)!=='{"mode":"create"}',busy};useBeforeUnloadGuard(()=>!completed.current&&(exitState.current.dirty||exitState.current.busy))
  useEffect(()=>onPluginFlush(async()=>{if(!completed.current&&(exitState.current.dirty||exitState.current.busy)){setError('Finish or cancel group creation before leaving.');throw Error('Finish or cancel group creation before leaving.')}}),[])
- const cards=store.sessions.filter(card=>!card.deleting),shown=cards.filter(card=>[card.title,card.cwd].join(' ').toLocaleLowerCase().includes(query.toLocaleLowerCase())),ownerId=selected.includes(owner)?owner:selected[0]??''
+ const cards=store.sessions.filter(card=>!card.deleting),needle=query.trim().toLocaleLowerCase(),shown=cards.filter(card=>{if(!needle)return true;const hi=resolveEmployeeHost(card,hostById);return [card.title,card.cwd,hi.isCloud?'cloud 云端':'local 本机',hi.hostName].filter(Boolean).join(' ').toLocaleLowerCase().includes(needle)}),ownerId=selected.includes(owner)?owner:selected[0]??''
  const close=()=>{if(inFlight.current)return;if(exitState.current.dirty)setDiscard(true);else onClose()}
  const save=async()=>{if(inFlight.current)return;inFlight.current=true;setBusy(true);setError('');try{const customFolder=storage.mode==='create'?storage.folderName?.trim()||undefined:undefined,selectedHost=storage.hostId?hosts.find(host=>host.id===storage.hostId):undefined,omitDefaultRemoteDir=storage.mode==='create'&&Boolean(storage.hostId)&&Boolean(selectedHost?.defaultDirectory)&&normalizeDir(storage.directory)===normalizeDir(selectedHost?.defaultDirectory),effectiveDirectory=omitDefaultRemoteDir?undefined:storage.directory?.trim()||undefined,values={name:name.trim(),kind,members:selected,ownerId,storage:{mode:storage.mode,...(storage.hostId?{hostId:storage.hostId}:{}),...(effectiveDirectory?{directory:effectiveDirectory}:{}),...(customFolder?{folderName:customFolder}:{})}},signature=JSON.stringify(values);if(signature!==attempt.current.signature)attempt.current={signature,id:crypto.randomUUID()};const result=await api.call<ChatGroupView>('chat.create',{...values,clientRequestId:attempt.current.id});completed.current=true;onSaved(result)}catch(cause){setError((cause as Error).message)}finally{inFlight.current=false;setBusy(false)}}
  const channelSubtitle=selected.length>0?t(selected.length===1?'{0} publisher posts independently':'{0} publishers post independently',[selected.length]):t('Publishers post independently')
@@ -55,7 +56,7 @@ function GroupCreation({store,kind='group',onClose,onSaved}:Props){
 
     <div className="group-member-heading"><strong>{t(isChannel?'Publishers':'Members')}</strong><span>{selected.length} / 200</span><button type="button" disabled={busy||!selected.length} onClick={()=>setSelected([])}>{t('Clear')}</button></div>
     <label className="management-search"><Icon name="search"/><input aria-label={t(isChannel?'Search publishers':'Search group members')} placeholder={t('Search employees')} value={query} onChange={event=>setQuery(event.target.value)}/></label>
-    <div className="group-member-options group-creation-members">{shown.map(card=><label key={card.id} data-selected={selected.includes(card.id)}><input type="checkbox" checked={selected.includes(card.id)} disabled={busy||!selected.includes(card.id)&&selected.length>=200} onChange={()=>setSelected(previous=>previous.includes(card.id)?previous.filter(id=>id!==card.id):[...previous,card.id])}/><EmployeePortrait employeeId={card.id} avatar={card.avatar} color={card.color}/><span><strong>{card.title}</strong><small>{card.role||engineDefinition(card.engine).label}</small></span>{ownerId===card.id&&<em className="conversation-role-badge owner"><Icon name="star-full"/>{t(isChannel?'Channel owner':'Group owner')}</em>}</label>)}{!shown.length&&<p>{t('No employees match your search.')}</p>}</div>
+    <div className="group-member-options group-creation-members">{shown.map(card=><label key={card.id} data-selected={selected.includes(card.id)}><input type="checkbox" checked={selected.includes(card.id)} disabled={busy||!selected.includes(card.id)&&selected.length>=200} onChange={()=>setSelected(previous=>previous.includes(card.id)?previous.filter(id=>id!==card.id):[...previous,card.id])}/><EmployeePortrait employeeId={card.id} avatar={card.avatar} color={card.color}/><span><strong style={{display:'inline-flex',alignItems:'center',gap:6,flexWrap:'wrap'}}>{card.title}<EmployeeHostBadge employee={card} hosts={hostById} size="xs"/></strong><small>{card.role||engineDefinition(card.engine).label}</small></span>{ownerId===card.id&&<em className="conversation-role-badge owner"><Icon name="star-full"/>{t(isChannel?'Channel owner':'Group owner')}</em>}</label>)}{!shown.length&&<p>{t('No employees match your search.')}</p>}</div>
     </section>
     <section className="group-create-storage-page" hidden={step!=='storage'}>
     <StorageFolderFields entityKind={isChannel?'bot-channel':'group'} value={storage} onChange={setStorage} name={name} disabled={busy}/><small className="workspace-note">{t(isChannel?'Channel publishers share the files in this folder; employee workspaces stay unchanged.':'All group members share the files in this folder; employee workspaces stay unchanged.')}</small>

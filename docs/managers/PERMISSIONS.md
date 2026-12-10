@@ -162,11 +162,11 @@ Message 的右键菜单复用原有 Core 授权；移除悬浮操作条不改变
 
 ## 群聊与共享视图
 
-用户或 Secretary 可在群高级设置中配置新消息的可见范围。员工汇报可仅对用户和作者可见。用户消息可只发给显式 `@` 的员工，`@all` 覆盖当前成员。收件人在发出时确定，既有消息保留原范围。Core 在群历史、引用、导出和上下文使用同一可见性检查。共享工作区独立于消息的可见范围。
+用户或 Secretary 可在群/频道高级设置中配置新消息的可见范围。普通群默认 `everyone`，Bot 频道（`kind: "channel"`）默认 `employeeMessages: "user-and-author"`（仅用户、Secretary 与原作者可见）。用户消息可只发给显式 `@` 的员工，`@all` 覆盖当前成员。收件人在发出时确定，既有消息默认保留原范围；仅当用户或 Secretary 在 `chat.details-update` 中同时提供 `patch.messagePolicy.employeeMessages` 与 `applyToExisting: true` 时，才同步更新既有员工消息的可见范围。Bot 频道开启 `employeeMessages: "everyone"` 后，成员可按需通过 `chat.history` / `conversation.entry` / `conversation.download` / `chat.file` 读取同行发布内容与附件，但频道发文不会向同行自动推送 awareness/work 唤醒。Core 在群历史、引用、导出和上下文使用同一可见性检查。共享工作区独立于消息的可见范围。
 
-群成员可读取本群消息、共享上下文并在未禁言时发布。群组 Owner/Admin 管理成员和禁言，Owner 解散群组，用户保留恢复入口；Aexus 职位不授予群内治理或他人私聊权限。
+群成员可读取本群消息、共享上下文并在未禁言时发布；`chat.search` 仅在当前成员所属群/频道及可见消息范围内执行只读检索，不跨群、不暴露隐藏的 `audience: []` 条目，也不授予 `messenger.search` 全局权限。原生工具 `aexus_bot_api` 返回单张图片（`chat.file` / `conversation.file` `operation:"image"`、`workspace.image`、`channel.image`）时沿用原授权与 10 MB 上限，仅改变输出为原生视觉图像块，不扩大读取范围。群组 Owner/Admin 管理成员和禁言，Owner 解散群组，用户保留恢复入口；Aexus 职位不授予群内治理或他人私聊权限。
 
-`chat.send`、`chat.post` 投递到发送时的全部当前成员，Agent 作者不接收自己的发文。用户消息的 mentions 与同群回复原作者确定工作对象；未指定对象时全员处理。员工只能向其控制权限内的显式 mentions 分配工作，其余成员接收上下文。`chat.post` 不分配正式工作。
+`chat.send`、`chat.post` 投递到发送时的全部当前成员（Bot 频道发文不向同行自动派发投递），Agent 作者不接收自己的发文。用户消息的 mentions 与同群回复原作者确定工作对象；未指定对象时全员处理。`chat.send` 中员工只能向其控制权限内的显式 mentions 分配工作；普通群 `chat.post`（及 `aexus_bot_discussion_post`）支持受 `MAX_AGENT_RELAY_DEPTH` 限制的同群普通 `employee` 互 `@` 接力（使用受限 `groupRelay` 委托，逐次复核双方在群、未禁言且目标为普通 `employee`，不授予 `session.send`、私聊或跨群控制权；对未控管理职级或超过深度上限仍降级为 awareness）。
 
 全员在各自原生会话与 FIFO 中阅读。Core 校验凭据和成员资格后记录接收/已读；awareness 表示知悉，work 随后执行任务。公开发言使用明确的 `chat.post` 或讨论工具；原生会话输出只属于员工完整原生会话，不会自动成为私聊或群聊消息。给用户私聊使用 `direct.post`。发言不改变员工控制权限或工作区范围。
 

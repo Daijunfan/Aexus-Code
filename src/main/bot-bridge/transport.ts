@@ -1,5 +1,5 @@
 import type { BotBinding, BotFile, BotLiveState, BotProvider } from '../../shared/bot-workers'
-import type { ChatComposerChoice } from '../../shared/chats'
+import type { ChatComposerChoice } from '../../shared/bot-skills'
 
 export type BotStreamEventKind = 'thinking' | 'delta' | 'message' | 'status' | 'done' | 'error'
 

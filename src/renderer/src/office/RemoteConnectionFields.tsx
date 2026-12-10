@@ -1,15 +1,14 @@
-import {translate as uiText,useI18n,interfaceLocale,interfaceLanguage} from '../i18n'
+import {translate as uiText,useI18n} from '../i18n'
 import {Icon} from '../components/Icon'
 import {AppSelect} from '../components/AppSelect'
 import {useState} from 'react'
-import {useCatalog} from '../components/useCatalog'
-import type {CloudHost} from '../../../shared/remote'
+import {useCloudHosts} from '../components/useCloudHosts'
 import type {TeamSettings} from '../../../shared/types'
 import {api} from '../api'
 export function RemoteConnectionFields({value,onChange,directoryLabel='Folder'}:{value:TeamSettings;onChange:(settings:TeamSettings)=>void;directoryLabel?:string}){
   useI18n()
 
-  const {value:hosts,ready,loading,error:hostsError,refresh:load}=useCatalog<CloudHost>('host.list',true,event=>event.channel==='store:changed')
+  const {hosts,ready,loading,error:hostsError,refresh:load}=useCloudHosts(true)
   const [message,setMessage]=useState(''),[busy,setBusy]=useState(false)
   const [listing,setListing]=useState<{path:string;entries:{name:string;path:string}[]}|null>(null)
   const directory=value.directory??value.remote?.directory??''

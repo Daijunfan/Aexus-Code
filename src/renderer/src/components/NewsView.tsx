@@ -3,7 +3,8 @@ import {GroupAvatar} from './GroupAvatar'
 import '../styles/message-send.css'
 import '../styles/messages.css'
 import {formatMessageClock,formatMessageDateTime,formatShortMonthDay} from '../message-time'
-import type {SocialElement} from '../../../shared/message-categories'
+import {conversationCategories,inCategory,isChannelCategory,type CategoryEntry,type SocialElement} from '../../../shared/message-categories'
+import {ConversationFolders} from './ConversationFolders'
 import {useCatalog} from './useCatalog'
 import {useSortableList} from '../chat/useSortableList'
 import {handleTelegramRippleClick,handleTelegramRipplePointerDown} from '../chat/telegramRipple'
@@ -11,10 +12,10 @@ import {playMessageMotion} from '../chat/surfaceMotion'
 import {mergeOrder,orderedKeys,pinnedFirst} from '../../../shared/messenger-order'
 import {MessageWallpaper,wallpaperColors,wallpaperIsDark} from '../chat/MessageWallpaper'
 import {translate as uiText,useI18n} from '../i18n'
-import {useMessengerActions,useMessengerMeta,type MessengerActions,type MessengerMeta} from './useMessenger'
+import {useMessengerActions,useMessengerDirectory,useMessengerMeta,type MessengerActions,type MessengerMeta} from './useMessenger'
 import {MessageMenu,messageContextAnchor} from './MessageMenu'
 import {hasVisibleModalDialog} from './TeamViews'
-import {conversationKey,plainMessagePreview,type ConversationPreferences} from '../../../shared/messenger'
+import {conversationKey,plainMessagePreview,type ConversationFolder,type ConversationPreferences} from '../../../shared/messenger'
 import {lazy,memo,Suspense,useCallback,useEffect,useMemo,useRef,useState,type MouseEvent as ReactMouseEvent,type ReactNode} from 'react'
 import {defaultRangeExtractor,useVirtualizer} from '@tanstack/react-virtual'
 import type {Session,Store,StoredSession} from '../../../shared/types'
@@ -29,10 +30,13 @@ import {openHubEntity} from '../navigation/hubRouter'
 import {clientModSymbol,isImeComposing,isPrimaryModEvent} from '../utils/clientPlatform'
 
 const ChannelSourcesDialog=lazy(()=>import('./ChannelSourcesDialog').then(m=>({default:m.ChannelSourcesDialog})))
+const ConversationFolderEditor=lazy(()=>import('./CategoryEditor').then(m=>({default:m.ConversationFolderEditor})))
+const ConversationCategoryMembership=lazy(()=>import('./CategoryEditor').then(m=>({default:m.ConversationCategoryMembership})))
 const GroupEditor=lazy(()=>import('./GroupEditor').then(m=>({default:m.GroupEditor})))
 const StorageMigrationModal=lazy(()=>import('./StorageMigrationModal').then(m=>({default:m.StorageMigrationModal})))
 
 const NEWS_SIDEBAR_COLLAPSED_KEY='aexus.news.sidebarCollapsed'
+const NEWS_DIRECTORY_STORAGE_PREFIX='aexus-bot-news-directory-'
 const EMPTY_PREFS:ConversationPreferences={}
 const EMPTY_BOT_CHANNELS:ChatGroupView[]=[]
 const EMPTY_SESSIONS:Session[]=[]
@@ -45,6 +49,12 @@ type NewsEntry=
   |{kind:'bot-channel';id:string;key:string;at:number;group:ChatGroupView}
   |{kind:'source';id:string;key:string;channelId:string;platform:string;enabled:boolean;source:SocialElement;at:number;channel:ChannelView}
   |{kind:'channel';id:string;key:string;platform:ChannelView['kind'];sourceCount:number;at:number;channel:ChannelView}
+
+const toCategoryEntry=(entry:NewsEntry):CategoryEntry=>entry.kind==='bot-channel'
+  ?{key:entry.key,kind:'group',chatKind:'channel'}
+  :entry.kind==='source'
+    ?{key:entry.key,kind:'source',platform:entry.platform,enabled:entry.enabled,channelId:entry.channelId}
+    :{key:entry.key,kind:'channel',platform:entry.platform,sourceCount:entry.sourceCount}
 
 type NewsRowProps={
   active:boolean
@@ -175,9 +185,11 @@ const NewsViewInner=memo(function NewsViewInner({
   const stageRef=useRef<HTMLDivElement>(null)
   const search=useRef<HTMLInputElement>(null)
   const [sidebarCollapsed,setSidebarCollapsed]=useState<boolean>(()=>{try{return typeof localStorage!=='undefined'&&localStorage.getItem(NEWS_SIDEBAR_COLLAPSED_KEY)==='1'}catch{return false}})
-  const [query,setQuery]=useState('')
-  const [scope,setScope]=useState<'all'|'favorites'|'archive'>('all')
+  const {directory,updateDirectory:patchDirectory}=useMessengerDirectory(NEWS_DIRECTORY_STORAGE_PREFIX)
+  const {scope,categoryId,query}=directory
   const [unreadOnly,setUnreadOnly]=useState(false)
+  const [folderEditor,setFolderEditor]=useState<'new'|{initialKey:string}|ConversationFolder|null>(null)
+  const [organizeKey,setOrganizeKey]=useState<string|null>(null)
   const [channelManager,setChannelManager]=useState<{channelId?:string;initialSection?:'settings'|'deployment'|'connection'|'create'}|null>(null)
   const [newBotChannelOpen,setNewBotChannelOpen]=useState(false)
   const [editingBotChannel,setEditingBotChannel]=useState<ChatGroupView|null>(null)
@@ -186,6 +198,10 @@ const NewsViewInner=memo(function NewsViewInner({
   const [listMenu,setListMenu]=useState<{x:number;y:number}|null>(null)
   const [context,setContext]=useState<ReturnType<typeof messageContextAnchor>&{key:string;owner:HTMLElement|null}|null>(null)
   const [error,setError]=useState('')
+  const chooseScope=useCallback((next:'all'|'favorites'|'archive')=>{patchDirectory({scope:next,categoryId:undefined});setListMenu(null)},[patchDirectory])
+  const chooseCategory=useCallback((id?:string)=>{patchDirectory({scope:'all',categoryId:id});setListMenu(null)},[patchDirectory])
+  const chooseAllCategory=useCallback(()=>chooseCategory(undefined),[chooseCategory])
+  const openCreateCategory=useCallback(()=>setFolderEditor('new'),[])
 
   const activeKey=chatId?conversationKey('group',chatId):channelId?(sourceId?'source:'+sourceId:conversationKey('channel',channelId)):''
   const hasSelection=Boolean(channelId||chatId)
@@ -208,7 +224,7 @@ const NewsViewInner=memo(function NewsViewInner({
     const wasActive=prevActiveRef.current
     prevActiveRef.current=active
     if(!active&&wasActive){
-      setAddMenu(null);setListMenu(null);setContext(null);setChannelManager(null);setNewBotChannelOpen(false);setEditingBotChannel(null);setMigratingTarget(null)
+      setAddMenu(null);setListMenu(null);setContext(null);setFolderEditor(null);setOrganizeKey(null);setChannelManager(null);setNewBotChannelOpen(false);setEditingBotChannel(null);setMigratingTarget(null)
     }
   },[active])
 
@@ -310,23 +326,38 @@ const NewsViewInner=memo(function NewsViewInner({
     )
   },[botChannels,social,channels,meta.state.conversations])
 
+  const botChannelKeys=useMemo(()=>new Set(botChannels.map(group=>conversationKey('group',group.id))),[botChannels])
+  const folders=useMemo(()=>(meta.state.categories??conversationCategories(meta.state.folders)).filter(folder=>isChannelCategory(folder,botChannelKeys)),[meta.state.categories,meta.state.folders,botChannelKeys])
+  const activeFolder=scope==='all'?folders.find(folder=>folder.id===categoryId):undefined
+  const allInbox=scope==='all'&&!activeFolder
+  useEffect(()=>{if(meta.ready&&categoryId&&!folders.some(folder=>folder.id===categoryId))patchDirectory({categoryId:undefined,scope:'all'})},[meta.ready,categoryId,folders,patchDirectory])
+
   const archived=useMemo(()=>catalog.filter(entry=>meta.state.conversations[entry.key]?.archived),[catalog,meta.state.conversations])
-  useEffect(()=>{if(scope==='archive'&&!archived.length)setScope('all')},[scope,archived.length])
+  useEffect(()=>{if(meta.ready&&scope==='archive'&&!archived.length)patchDirectory({scope:'all'})},[meta.ready,scope,archived.length,patchDirectory])
   useEffect(()=>{if(scope==='archive'&&unreadOnly)setUnreadOnly(false)},[scope,unreadOnly])
 
-  const unreadKeys=useMemo(()=>{
-    const set=new Set<string>()
+  const categoryUnread=useMemo(()=>{
+    const unreadKeys=new Set<string>()
     for(const entry of catalog){
       const prefs=meta.state.conversations[entry.key]
       if(prefs?.archived)continue
       if(entry.kind==='bot-channel'){
-        if(prefs?.unread||entry.group.unread)set.add(entry.key)
+        if(prefs?.unread||entry.group.unread)unreadKeys.add(entry.key)
       }else if(prefs?.unread||(entry.channel.unreadCount??0)>0){
-        set.add(entry.key)
+        unreadKeys.add(entry.key)
       }
     }
-    return set
-  },[catalog,meta.state.conversations])
+    const counts:Record<string,number>={}
+    for(const folder of folders){
+      let total=0
+      for(const entry of catalog){
+        if(unreadKeys.has(entry.key)&&inCategory(folder,toCategoryEntry(entry)))total++
+      }
+      counts[folder.id]=total
+    }
+    return {all:unreadKeys.size,counts,unreadKeys}
+  },[catalog,folders,meta.state.conversations])
+  const unreadKeys=categoryUnread.unreadKeys
 
   const needle=query.trim().toLocaleLowerCase()
   const searchHaystackByKey=useMemo(()=>{
@@ -347,18 +378,19 @@ const NewsViewInner=memo(function NewsViewInner({
     return map
   },[catalog])
 
-  const orderingScope=`news:${scope}`
+  const orderingScope=activeFolder?.id??`news:${scope}`
   const savedOrder=meta.state.orders?.[orderingScope]??[]
   const byKey=useMemo(()=>new Map(catalog.map(entry=>[entry.key,entry])),[catalog])
   const orderingKeys=useMemo(()=>pinnedFirst(
     orderedKeys(
       catalog
-        .filter(entry=>scope==='archive'?meta.state.conversations[entry.key]?.archived:scope==='favorites'?!meta.state.conversations[entry.key]?.archived&&meta.state.conversations[entry.key]?.favorite:!meta.state.conversations[entry.key]?.archived)
+        .filter(entry=>(scope==='archive'?meta.state.conversations[entry.key]?.archived:scope==='favorites'?!meta.state.conversations[entry.key]?.archived&&meta.state.conversations[entry.key]?.favorite:activeFolder?true:!meta.state.conversations[entry.key]?.archived)&&(!activeFolder||inCategory(activeFolder,toCategoryEntry(entry))))
         .map(entry=>entry.key),
       savedOrder,
     ),
     key=>!!meta.state.conversations[key]?.pinned,
-  ),[catalog,scope,savedOrder,meta.state.conversations])
+  ),[catalog,scope,activeFolder,savedOrder,meta.state.conversations])
+  const activeUnreadCount=scope==='archive'?0:activeFolder?(categoryUnread.counts[activeFolder.id]??0):scope==='favorites'?orderingKeys.filter(key=>unreadKeys.has(key)).length:categoryUnread.all
 
   const visibleEntries=useMemo(()=>orderingKeys.map(key=>byKey.get(key)!).filter(entry=>{
     if(!entry)return false
@@ -373,7 +405,7 @@ const NewsViewInner=memo(function NewsViewInner({
     keys:entryKeys,
     identity:sortIdentity,
     axis:'y',
-    disabled:!active||!meta.ready||unreadOnly||!!context||!!listMenu||!!addMenu||!!channelManager||newBotChannelOpen||!!editingBotChannel||!!migratingTarget,
+    disabled:!active||!meta.ready||unreadOnly||!!context||!!listMenu||!!addMenu||!!folderEditor||!!organizeKey||!!channelManager||newBotChannelOpen||!!editingBotChannel||!!migratingTarget,
     animate:active&&meta.ready,
     label:key=>{
       const e=byKey.get(key)
@@ -575,7 +607,7 @@ const NewsViewInner=memo(function NewsViewInner({
             aria-label={isZh?'搜索频道与订阅源':'Search channels'}
             placeholder={isZh?'搜索频道…':'Search channels…'}
             value={query}
-            onChange={event=>setQuery(event.target.value)}
+            onChange={event=>patchDirectory({query:event.target.value})}
             onKeyDown={event=>{
               if(isImeComposing(event))return
               if(event.key==='Enter'&&query.trim()&&displayEntries.length){
@@ -584,21 +616,39 @@ const NewsViewInner=memo(function NewsViewInner({
                 handleRowClick(firstEntry,preferences(firstEntry.key))
               }else if(event.key==='Escape'){
                 event.preventDefault()
-                if(query)setQuery('')
+                if(query)patchDirectory({query:''})
                 else if(unreadOnly)setUnreadOnly(false)
                 else search.current?.blur()
               }
             }}
           />
-          {query&&<button type="button" aria-label={uiText('Clear search')} onClick={event=>{event.preventDefault();setQuery('');search.current?.focus()}}><Icon name="close"/></button>}
-          {scope!=='archive'&&(unreadKeys.size>0||unreadOnly)&&<button type="button" className="message-unread-filter" data-unread-filter="true" aria-pressed={unreadOnly} aria-label={isZh?'仅看未读频道':'Filter unread channels'} title={isZh?'仅看未读频道':'Filter unread channels'} onClick={event=>{event.preventDefault();event.stopPropagation();setUnreadOnly(v=>!v)}}><i className="message-unread-filter-dot" aria-hidden="true"/><span>{unreadKeys.size>0?compactUnreadLabel(unreadKeys.size):(isZh?'未读':'Unread')}</span></button>}
+          {query&&<button type="button" aria-label={uiText('Clear search')} onClick={event=>{event.preventDefault();patchDirectory({query:''});search.current?.focus()}}><Icon name="close"/></button>}
+          {scope!=='archive'&&(activeUnreadCount>0||unreadOnly)&&<button type="button" className="message-unread-filter" data-unread-filter="true" aria-pressed={unreadOnly} aria-label={isZh?'仅看未读频道':'Filter unread channels'} title={isZh?'仅看未读频道':'Filter unread channels'} onClick={event=>{event.preventDefault();event.stopPropagation();setUnreadOnly(v=>!v)}}><i className="message-unread-filter-dot" aria-hidden="true"/><span>{unreadOnly?(activeUnreadCount>0?`${isZh?'未读':'Unread'} ${compactUnreadLabel(activeUnreadCount)}`:(isZh?'未读':'Unread')):compactUnreadLabel(activeUnreadCount)}</span></button>}
         </label>
 
+        <ConversationFolders
+          folders={folders}
+          selectedId={activeFolder?.id}
+          allSelected={allInbox}
+          allUnread={categoryUnread.all}
+          unreadCounts={categoryUnread.counts}
+          orderScope="news:categories"
+          idPrefix="news-folder"
+          allLabel={uiText('All channels')}
+          groupLabel={uiText('Channel categories')}
+          onSelect={chooseCategory}
+          onAll={chooseAllCategory}
+          onCreate={openCreateCategory}
+          onEdit={setFolderEditor}
+        />
+
         {scope==='archive'
-          ?<div className="message-archive-heading"><button type="button" aria-label={uiText('Back to inbox')} onClick={()=>setScope('all')}><Icon name="arrow-left"/></button><span><strong>{isZh?'已归档频道':'Archived channels'}</strong><small>{isZh?'恢复频道至频道列表':'Restore any channel to Channels'}</small></span><b>{archived.length}</b></div>
-          :scope==='all'&&archived.length>0
-            ?<button type="button" className="message-archive-entry" aria-label={isZh?'已归档频道':'Archived channels'} onClick={()=>setScope('archive')}><span className="message-archive-icon"><Icon name="archive"/></span><span><strong>{isZh?'已归档频道':'Archived channels'}</strong><small>{isZh?`${archived.length} 个已归档频道`:`${archived.length} archived channels`}</small></span><b>{archived.length}</b><Icon name="chevron-right"/></button>
-            :null}
+          ?<div className="message-archive-heading"><button type="button" aria-label={uiText('Back to inbox')} onClick={()=>chooseScope('all')}><Icon name="arrow-left"/></button><span><strong>{isZh?'已归档频道':'Archived channels'}</strong><small>{isZh?'恢复频道至频道列表':'Restore any channel to Channels'}</small></span><b>{archived.length}</b></div>
+          :scope==='favorites'
+            ?<div className="message-archive-heading"><button type="button" aria-label={uiText('Back to inbox')} onClick={()=>chooseScope('all')}><Icon name="arrow-left"/></button><span><strong>{uiText('Favorites')}</strong><small>{isZh?'已加星标的频道':'Starred channels'}</small></span><b>{visibleEntries.length}</b></div>
+            :allInbox&&archived.length>0
+              ?<button type="button" className="message-archive-entry" aria-label={isZh?'已归档频道':'Archived channels'} onClick={()=>chooseScope('archive')}><span className="message-archive-icon"><Icon name="archive"/></span><span><strong>{isZh?'已归档频道':'Archived channels'}</strong><small>{isZh?`${archived.length} 个已归档频道`:`${archived.length} archived channels`}</small></span><b>{archived.length}</b><Icon name="chevron-right"/></button>
+              :null}
 
         {(error||socialError||meta.error)&&<p className="message-list-error" role="alert">{error||socialError||meta.error}</p>}
         <span className="message-sort-status" role="status" aria-live="polite">{sorting.announcement}</span>
@@ -619,10 +669,10 @@ const NewsViewInner=memo(function NewsViewInner({
           })()}
 
           {!visibleEntries.length&&<div className="message-no-results hub-empty-state">
-            <Icon name={unreadOnly?'pass':'radio-tower'}/>
-            <strong>{unreadOnly?(isZh?'全部频道已读':'All channels caught up'):catalog.length?(isZh?'未找到匹配频道':'No channels found'):(isZh?'暂无频道':'No channels yet')}</strong>
-            <p>{unreadOnly?(isZh?'当前没有未读的频道更新。':'No unread channel updates remain.'):catalog.length?(isZh?'尝试其他关键词或查看全部频道。':'Try another keyword or clear search.'):(isZh?'点击上方 + 新建 Bot 频道或添加订阅源。':'Use + above to create a Bot channel or add a feed.')}</p>
-            {unreadOnly?<button type="button" onClick={()=>setUnreadOnly(false)}>{isZh?'显示全部频道':'Show all channels'}</button>:catalog.length?<button type="button" onClick={()=>{setQuery('');setScope('all')}}>{isZh?'显示全部频道':'Show all channels'}</button>:<button type="button" onClick={()=>setNewBotChannelOpen(true)}><Icon name="megaphone"/> {isZh?'新建频道':'New channel'}</button>}
+            <Icon name={unreadOnly?'pass':activeFolder?'folder':'radio-tower'}/>
+            <strong>{unreadOnly?(activeFolder&&categoryUnread.all>0?(isZh?'当前分类暂无未读频道':'No unread in this category'):(isZh?'全部频道已读':'All channels caught up')):activeFolder&&!needle?uiText('No channels in this category'):catalog.length?(isZh?'未找到匹配频道':'No channels found'):(isZh?'暂无频道':'No channels yet')}</strong>
+            <p>{unreadOnly?(activeFolder&&categoryUnread.all>0?(isZh?'其他分类还有未读频道，可切换至“全部”查看。':'Other categories still have unread channels.'):(isZh?'当前没有未读的频道更新。':'No unread channel updates remain.')):activeFolder&&!needle?(isZh?'可编辑此分类自由勾选任意社交媒体或员工频道。':'Edit this category to include any social media or employee channels.'):catalog.length?(isZh?'尝试其他关键词或查看全部频道。':'Try another keyword or clear search.'):(isZh?'点击上方 + 新建 Bot 频道或添加订阅源。':'Use + above to create a Bot channel or add a feed.')}</p>
+            {unreadOnly?(activeFolder&&categoryUnread.all>0?<button type="button" onClick={chooseAllCategory}>{isZh?'查看全部未读':'Show all unread'}</button>:<button type="button" onClick={()=>setUnreadOnly(false)}>{isZh?'显示全部频道':'Show all channels'}</button>):activeFolder&&!needle?<button type="button" onClick={()=>setFolderEditor(activeFolder)}>{uiText('Add channels')}</button>:catalog.length?<button type="button" onClick={()=>{patchDirectory({query:'',scope:'all',categoryId:undefined})}}>{isZh?'显示全部频道':'Show all channels'}</button>:<button type="button" onClick={()=>setNewBotChannelOpen(true)}><Icon name="megaphone"/> {isZh?'新建频道':'New channel'}</button>}
           </div>}
         </div>
       </aside>
@@ -639,14 +689,19 @@ const NewsViewInner=memo(function NewsViewInner({
         <button role="menuitem" onClick={()=>{setListMenu(null);toggleSidebar()}}><Icon name={sidebarCollapsed?'layout-sidebar-left':'layout-sidebar-left-off'}/>{sidebarCollapsed?(isZh?'展开侧边栏':'Expand sidebar'):(isZh?`收起侧边栏 (${clientModSymbol()}\\)`:`Collapse sidebar (${clientModSymbol()}\\)`)}</button>
         {scope!=='archive'&&<button role="menuitemcheckbox" aria-checked={unreadOnly} onClick={()=>{setListMenu(null);setUnreadOnly(v=>!v)}}><Icon name="mail"/>{isZh?'仅看未读频道':'Unread channels only'}</button>}
         <hr/>
-        {scope!=='all'&&<button role="menuitem" onClick={()=>{setListMenu(null);setScope('all');void refreshSocial();onRefresh?.()}}><Icon name="arrow-left"/>{uiText('Back to inbox')}</button>}
-        <button role="menuitem" onClick={()=>{setListMenu(null);setScope('favorites')}}><Icon name="star"/>{uiText('Favorites')}</button>
-        {scope==='all'&&archived.length>0&&<button role="menuitem" onClick={()=>{setListMenu(null);setScope('archive')}}><Icon name="archive"/>{uiText('Archived')}</button>}
+        {(scope!=='all'||!!activeFolder||unreadOnly)&&<button role="menuitem" onClick={()=>{setUnreadOnly(false);chooseScope('all');void refreshSocial();onRefresh?.()}}><Icon name="arrow-left"/>{uiText('Back to inbox')}</button>}
+        <button role="menuitem" onClick={()=>chooseScope('favorites')}><Icon name="star"/>{uiText('Favorites')}</button>
+        {allInbox&&archived.length>0&&<button role="menuitem" onClick={()=>chooseScope('archive')}><Icon name="archive"/>{uiText('Archived')}</button>}
         {savedOrder.length>0&&<button role="menuitem" onClick={()=>resetOrder(orderingScope)}><Icon name="history"/>{uiText('Restore recent conversation order')}</button>}
+        {!!meta.state.orders?.['news:categories']?.length&&<button role="menuitem" onClick={()=>resetOrder('news:categories')}><Icon name="list-ordered"/>{uiText('Restore category order')}</button>}
+        <hr/>
+        <button role="menuitem" onClick={()=>{setListMenu(null);setFolderEditor('new')}}><Icon name="add"/>{uiText('Create category')}</button>
+        {activeFolder&&<button role="menuitem" onClick={()=>{setListMenu(null);setFolderEditor(activeFolder)}}><Icon name="edit"/>{uiText('Edit category')}</button>}
       </MessageMenu>}
 
       {context&&<MessageMenu anchor={context} owner={context.owner} label={isZh?'频道操作':'Channel actions'} onClose={()=>setContext(null)}>
         <span className="messenger-menu-label">{isZh?'频道':'CHANNEL'}</span>
+        <button role="menuitem" onClick={()=>{const key=context.key;setContext(null);setOrganizeKey(key)}}><Icon name="tag"/>{isZh?'加入分类':'Add to category'}</button>
         {contextEntry?.kind==='bot-channel'&&<>
           <button role="menuitem" onClick={()=>{setContext(null);setEditingBotChannel(contextEntry.group)}}><Icon name="settings-gear"/>{uiText('Manage channel')}</button>
           <button role="menuitem" onClick={()=>{const g=contextEntry.group;setContext(null);setMigratingTarget({entityKind:'bot-channel',entityId:g.id,entityName:g.name,expectedRevision:g.revision,current:{kind:g.storage?.kind??'local',hostId:g.storage?.hostId,hostName:g.storage?.hostId?hostNameById.get(g.storage.hostId):undefined,directory:g.storage?.directory??''}})}}><Icon name="arrow-swap"/>{uiText('Migrate storage…')}</button>
@@ -666,6 +721,8 @@ const NewsViewInner=memo(function NewsViewInner({
         <button role="menuitem" onClick={()=>update([context.key],{archived:!preferences(context.key).archived})}><Icon name="archive"/>{preferences(context.key).archived?uiText('Move to inbox'):uiText('Archive conversation')}</button>
       </MessageMenu>}
 
+      {active&&folderEditor&&<Suspense fallback={null}><ConversationFolderEditor categoryScope="channels" folder={folderEditor==='new'||'initialKey' in folderEditor?undefined:folderEditor} initialConversationKey={typeof folderEditor==='object'&&'initialKey' in folderEditor?folderEditor.initialKey:undefined} conversations={catalog.map(entry=>entry.kind==='bot-channel'?{key:entry.key,title:entry.group.name,kind:'group' as const,chatKind:'channel' as const,description:`${uiText('Employees')} · ${uiText(entry.group.members.length===1?'{0} publisher':'{0} publishers',[entry.group.members.length])}`,avatar:<GroupAvatar group={entry.group} store={store}/>,archived:preferences(entry.key).archived}:entry.kind==='source'?{key:entry.key,title:entry.channel.name,kind:'source' as const,platform:entry.platform,enabled:entry.enabled,description:`${channelPlatform(entry.source.platform)} · ${entry.source.locator}`,avatar:<ChannelAvatar kind={entry.channel.kind} avatar={entry.channel.avatar} name={entry.channel.name} social/>,archived:preferences(entry.key).archived}:{key:entry.key,title:entry.channel.name,kind:'channel' as const,platform:entry.platform,description:`${uiText('Social Media')} · ${uiText(entry.channel.kind==='reddit'?'{0} sources':entry.channel.sourceCount===1?'{0} author':'{0} authors',[entry.channel.sourceCount])}`,avatar:<ChannelAvatar kind={entry.channel.kind} avatar={entry.channel.avatar} name={entry.channel.name}/>,archived:preferences(entry.key).archived})} onClose={()=>setFolderEditor(null)} onSaved={id=>{const creating=folderEditor==='new'||(typeof folderEditor==='object'&&'initialKey' in folderEditor);setFolderEditor(null);if(creating)chooseCategory(id)}}/></Suspense>}
+      {active&&organizeKey&&(()=>{const entry=byKey.get(organizeKey);if(!entry)return null;const item=entry.kind==='bot-channel'?{key:entry.key,title:entry.group.name,kind:'group' as const,chatKind:'channel' as const,description:uiText(entry.group.members.length===1?'{0} publisher':'{0} publishers',[entry.group.members.length]),avatar:<GroupAvatar group={entry.group} store={store}/>,archived:preferences(entry.key).archived}:entry.kind==='source'?{key:entry.key,title:entry.channel.name,kind:'source' as const,platform:entry.platform,enabled:entry.enabled,description:`${channelPlatform(entry.source.platform)} · ${entry.source.locator}`,avatar:<ChannelAvatar kind={entry.channel.kind} avatar={entry.channel.avatar} name={entry.channel.name} social/>,archived:preferences(entry.key).archived}:{key:entry.key,title:entry.channel.name,kind:'channel' as const,platform:entry.platform,description:uiText(entry.channel.kind==='reddit'?'{0} sources':entry.channel.sourceCount===1?'{0} author':'{0} authors',[entry.channel.sourceCount]),avatar:<ChannelAvatar kind={entry.channel.kind} avatar={entry.channel.avatar} name={entry.channel.name}/>,archived:preferences(entry.key).archived};return <Suspense fallback={null}><ConversationCategoryMembership categoryScope="channels" conversation={item} folders={folders} onClose={()=>setOrganizeKey(null)} onCreate={()=>{const key=organizeKey;setOrganizeKey(null);setFolderEditor({initialKey:key})}}/></Suspense>})()}
       {active&&channelManager&&<Suspense fallback={null}><ChannelSourcesDialog channelId={channelManager.channelId} initialSection={channelManager.initialSection} onClose={()=>{setChannelManager(null);onRefresh?.()}}/></Suspense>}
       {active&&newBotChannelOpen&&<Suspense fallback={null}><GroupEditor kind="channel" store={store} onClose={()=>setNewBotChannelOpen(false)} onSaved={group=>{setNewBotChannelOpen(false);onRefresh?.();void onBotChannel?.(group.id)}}/></Suspense>}
       {active&&editingBotChannel&&<Suspense fallback={null}><GroupEditor group={editingBotChannel} store={store} onClose={()=>setEditingBotChannel(null)} onSaved={()=>{setEditingBotChannel(null);onRefresh?.()}}/></Suspense>}

@@ -4,7 +4,7 @@ import { useDialogFocus } from '../office/useDialogFocus'
 import { isClientMac, isImeComposing } from '../utils/clientPlatform'
 import { Icon } from './Icon'
 
-type ActiveHubPresentation = 'chats' | 'messages' | 'news'
+type ActiveHubPresentation = 'library' | 'messages' | 'news'
 
 type ShortcutRow = {
   id: string
@@ -25,7 +25,7 @@ function detectPresentation(explicit?: ActiveHubPresentation): ActiveHubPresenta
   if (explicit) return explicit
   if (typeof document !== 'undefined') {
     const raw = document.documentElement.dataset.presentation
-    if (raw === 'chats' || raw === 'messages' || raw === 'news') return raw
+    if (raw === 'library' || raw === 'messages' || raw === 'news') return raw
   }
   return 'messages'
 }
@@ -102,7 +102,7 @@ export function ShortcutCheatsheetModal({
         matchesViews: [],
         rows: [
           { id: 'cmdk', label: uiText('Global search & commands'), keys: [mod, 'K'], keywords: 'spotlight omni search find jump' },
-          { id: 'view-chats', label: uiText('Switch to Chats'), keys: [mod, '1'], keywords: 'chats web ai dot grok' },
+          { id: 'view-library', label: uiText('Switch to Library'), keys: [mod, '1'], keywords: 'library files workspace hosts storage' },
           { id: 'view-bots', label: uiText('Switch to Bots'), keys: [mod, '2'], keywords: 'chat messages groups' },
           { id: 'view-news', label: uiText('Switch to Channels'), keys: [mod, '3'], keywords: 'channels feeds news' },
           { id: 'nav-back', label: uiText('Navigate back'), keys: [mod, '['], keywords: 'history previous alt left' },
@@ -153,8 +153,8 @@ export function ShortcutCheatsheetModal({
       },
     ]
 
-    if (presentation === 'chats') {
-      return [baseGroups[0], baseGroups[2], baseGroups[1], baseGroups[3]]
+    if (presentation === 'library') {
+      return [baseGroups[3], baseGroups[0], baseGroups[2], baseGroups[1]]
     }
     if (presentation === 'news') {
       return [baseGroups[1], baseGroups[0], baseGroups[2], baseGroups[3]]
@@ -182,9 +182,9 @@ export function ShortcutCheatsheetModal({
   if (!open) return null
 
   const activeViewLabelEn =
-    presentation === 'chats' ? 'Chats' : presentation === 'news' ? 'Channels' : 'Bots'
+    presentation === 'library' ? 'Library' : presentation === 'news' ? 'Channels' : 'Bots'
   const activeViewLabelZh =
-    presentation === 'chats' ? uiText('Chats') : presentation === 'news' ? uiText('Channels') : uiText('Bots')
+    presentation === 'library' ? uiText('Library') : presentation === 'news' ? uiText('Channels') : uiText('Bots')
 
   return (
     <div

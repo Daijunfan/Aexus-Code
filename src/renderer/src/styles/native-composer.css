@@ -306,5 +306,38 @@
   opacity: 1;
   color: #7c3aed;
 }
-.native-composer-trigger { font-size: 18px; font-weight: 650; font-family: inherit; }
+.native-composer-trigger {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--fg-dim, #64748b);
+  font-size: 15px;
+  font-weight: 650;
+  font-family: inherit;
+  line-height: 1;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease, transform 120ms ease;
+}
+.native-composer-trigger:hover,
+.native-composer-trigger[data-open='true'] {
+  background: color-mix(in srgb, var(--accent, #526dc3) 12%, transparent);
+  color: var(--accent, #526dc3);
+}
+.native-composer-trigger:active {
+  transform: scale(0.94);
+}
+.native-composer-divider {
+  flex: 0 0 auto;
+  width: 1px;
+  height: 16px;
+  margin: 0 2px;
+  background: color-mix(in srgb, var(--border-soft, rgba(148, 163, 184, 0.28)) 85%, transparent);
+}
 .group-compose-box:has(.native-composer-options) { position: relative; }

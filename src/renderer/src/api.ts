@@ -1,5 +1,6 @@
 import {createWebApi} from './web/transport'
 import type { Request } from '../../shared/protocol'
+import type { NativeImageDragEndEvent, NativeImageDragPrepareRequest, NativeImageDragPrepareResult, NativeImageDragRequest } from '../../shared/native-drag'
 import {VIEW_MUTATIONS} from '../../shared/app-views'
 
 export type AgentsApi = {
@@ -13,6 +14,9 @@ export type AgentsApi = {
   onUiRequest(handler: (request: { id: string; op: string; args: Record<string, unknown> }) => void): () => void
   answerUi(answer: { id: string; data?: unknown; error?: string }): void
   openExternal(url: string): Promise<void>
+  prepareImageDrag?(request: NativeImageDragPrepareRequest): Promise<NativeImageDragPrepareResult>
+  startImageDrag?(request: NativeImageDragRequest): void
+  onImageDragEnd?(handler: (event: NativeImageDragEndEvent) => void): () => void
 }
 declare global { interface Window { agents: AgentsApi } }
 const desktop=window.agents

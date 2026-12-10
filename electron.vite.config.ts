@@ -2,27 +2,10 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { defineConfig, externalizeDepsPlugin } from 'electron-vite'
 import react from '@vitejs/plugin-react'
+import { stubDeadEmojiMartPlugin } from './scripts/vite-shared'
 
 const APP_VERSION = JSON.parse(readFileSync(resolve(__dirname, 'package.json'), 'utf8')).version as string
 
-function stubDeadEmojiMartPlugin() {
-  const STUB_MART = '\0stub:emoji-mart'
-  const STUB_DATA = '\0stub:emoji-mart-data'
-  return {
-    name: 'stub-dead-emoji-mart',
-    enforce: 'pre' as const,
-    resolveId(id: string) {
-      if (id === 'emoji-mart') return STUB_MART
-      if (id === '@emoji-mart/data') return STUB_DATA
-      return null
-    },
-    load(id: string) {
-      if (id === STUB_MART) return 'export const Picker = function Picker() { return null }; export const init = () => {}; export default { Picker, init };'
-      if (id === STUB_DATA) return 'export default { categories: [], emojis: {}, aliases: {}, sheet: { cols: 0, rows: 0 } };'
-      return null
-    },
-  }
-}
 
 function rendererManualChunks(id: string): string | undefined {
   if (id.includes('vite/preload-helper') || id.includes('commonjsHelpers')) return 'vendor-react'

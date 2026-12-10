@@ -23,6 +23,7 @@
   },
   "include": [
     "electron.vite.config.ts",
+    "src/shared/**/*",
     "src/main/**/*",
     "src/preload/**/*",
     "src/renderer/src/**/*"

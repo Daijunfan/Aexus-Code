@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { cpSync, existsSync, mkdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { WORKSPACE_FILE_PREFIX } from '../../shared/conversation-workspaces'
 import { DIRECT_ATTACHMENT_PREFIX, DIRECT_UPLOAD_PREFIX } from '../../shared/direct-messages'
@@ -181,6 +182,9 @@ export function fileEndpoint(ref: FileLocation, destination: boolean): FileEndpo
   }
   if (ref.worker) return workerFileEndpoint(ref.worker, ref.path)
   if (ref.hostId) {
+    if (ref.hostId === 'local') {
+      return { root: homedir(), path: ref.path || '.' }
+    }
     const target = cloudHostTarget(ref.hostId)
     return { root: target.directory, path: ref.path || '.', remote: target }
   }

@@ -21,18 +21,17 @@ import type {FileEndpoint} from './transfers'
 import {SingleFlight} from './single-flight'
 import {removeIndexedConversation} from './message-index-client'
 import {emitCoreEvent} from './core-events'
-import {botPage,isNativeBotTransportReady,remoteBots,remoteBotStatuses,remoteComposerOptions,remoteCreate,remoteMessages,remoteRead,remoteSend,remoteStop,remoteUpload,prepareRemote,watchRemote,type RemoteBot,type RemoteMessage,type RemoteWatch} from './bot-bridge/client'
+import {botPage,isNativeBotTransportReady,remoteBots,remoteBotStatuses,remoteComposerOptions,remoteCreate,remoteMessages,remoteRead,remoteSend,remoteStop,remoteUpload,prepareRemote,syncBotChromeAuth,watchRemote,type RemoteBot,type RemoteMessage,type RemoteWatch} from './bot-bridge/client'
 import type {BotStreamEvent} from './bot-bridge/transport'
 import {manageBotRequest} from './bot-management'
 import {getView,setView} from './presentation'
 import type {NativeBotProfile} from '../shared/bot-management'
-import type {ChatComposerChoice,ChatSkillRef} from '../shared/chats'
-import {packPromptWithSkills,unpackPackedSkillsPrompt} from '../shared/chats-skills'
-import {getChatsRuntime} from './chats'
+import type {ChatComposerChoice,ChatSkillRef} from '../shared/bot-skills'
+import {packPromptWithSkills,unpackPackedSkillsPrompt} from '../shared/bot-skills'
+import {ensureBotRuntime,ensureFreshBotWebViewAuth,getBotRuntime,readNativeClipboardImage} from './bot-bridge/bot-runtime'
 import {BOT_BROWSER_HOMES,botBrowserUrl} from '../shared/bot-browser'
-import {ensureChatsRuntime} from './chats'
-import {getNativeWebHost} from './chats/native-host'
-import {cachedComposerChoices,saveComposerChoices} from './chats/composer-cache'
+import {getNativeWebHost,validateNativeUrl} from './bot-bridge/native-host'
+import {cachedComposerChoices,saveComposerChoices} from './bot-bridge/composer-cache'
 
 const hash=(v:unknown)=>createHash('sha256').update(JSON.stringify(v)).digest('hex')
 const flights=new SingleFlight<any>(),watches=new Map<string,RemoteWatch>(),watchRetryTimers=new Map<string,ReturnType<typeof setTimeout>>(),watchRetryAttempts=new Map<string,number>(),syncing=new Set<string>()
@@ -294,7 +293,7 @@ async function receive(id:string,message:RemoteMessage,bootstrap=false){
   if(message.authorName?.trim())return message.authorName.trim()
   return group.name
  })()
- const enrichedIncomingSkills=unpackedIncoming.hadPackedSkills?(()=>{try{return getChatsRuntime().skills.enrichRefs(unpackedIncoming.skills)}catch{return unpackedIncoming.skills}})():undefined
+ const enrichedIncomingSkills=unpackedIncoming.hadPackedSkills?(()=>{try{return getBotRuntime().skills.enrichRefs(unpackedIncoming.skills)}catch{return unpackedIncoming.skills}})():undefined
  const entry:ChatMessage=matched??{id:'gm_'+randomUUID(),sequence:(all.at(-1)?.sequence??0)+1,createdAt:message.createdAt,author:message.role==='user'?{kind:'operator'}:{kind:'agent',employeeId:id},authorName:resolvedAuthorName,text:normalizedIncomingText,...(enrichedIncomingSkills?.length?{skills:enrichedIncomingSkills}:{}),kind:'message',mentions:[],deliveries:[],clientMessageId:'remote:'+message.id,fingerprint:message.revision}
  entry.text=message.role==='user'&&matched?.skills?.length?matched.text:normalizedIncomingText;if(enrichedIncomingSkills?.length&&!entry.skills?.length)entry.skills=enrichedIncomingSkills;entry.authorName=resolvedAuthorName;entry.attachments=attachments;entry.bot={...matched?.bot,generating:message.generating,remoteId:message.id,revision:message.revision,version:message.version,files,requestId:message.requestId,turnId:message.turnId,...(message.authorAgentId?{authorAgentId:message.authorAgentId}:{}),...(message.role==='user'?{delivery:'accepted' as const}:{})}
  let isBackfill=false
@@ -612,6 +611,14 @@ export async function stopBotWorkers(){
 }
 export async function botRequest(command:string,args:Record<string,any>):Promise<any>{
  if(command==='bot.list')return listBots(args.includeRemoved===true)
+ if(command==='bot.skill-list'){
+  const rt=await ensureBotRuntime()
+  return {skills:rt.skills.list({query:typeof args.query==='string'?args.query:undefined,category:typeof args.category==='string'?args.category:undefined})}
+ }
+ if(command==='bot.skill-get'){
+  const rt=await ensureBotRuntime()
+  return rt.skills.get(String(args.id))
+ }
  requireAppAdministrator()
  if(command==='bot.stop'){
   const group=requireBot(args.id)
@@ -704,7 +711,7 @@ export async function botRequest(command:string,args:Record<string,any>):Promise
   return botPage(provider,args.url??BOT_BROWSER_HOMES[provider],'inspect',{match:args.match})
  }
  if(command==='bot.browser-reload'){
-  const {extBridge}=await ensureChatsRuntime()
+  const {extBridge}=await ensureBotRuntime()
   if(!extBridge.connected)throw Error('Connect the Aexus Chrome extension first.')
   return extBridge.reloadExtension()
  }
@@ -714,7 +721,7 @@ export async function botRequest(command:string,args:Record<string,any>):Promise
   const provider:BotProvider=group?.bot!.provider??args.provider
   if(provider!=='dots'&&provider!=='grok')throw Error('Choose Dot or Grok.')
   const url=botBrowserUrl(provider,group?.bot!.browserUrl??BOT_BROWSER_HOMES[provider])
-  const {extBridge}=await ensureChatsRuntime()
+  const {extBridge}=await ensureBotRuntime()
   if(!extBridge.connected){
    const nativeHost=getNativeWebHost()
    if(nativeHost?.isAvailable()){
@@ -750,10 +757,10 @@ export async function botRequest(command:string,args:Record<string,any>):Promise
   return updated
  }
  if(command==='bot.delete'){
-  const removed=removedBots();if(removed[args.id]){cancelGroupPersist(String(args.id));const cur=getView();if(cur.chatId===args.id)setView({kind:'chats',chatsSubpage:'dot-grok',shared:cur.shared});return {removed:true,id:args.id}}
+  const removed=removedBots();if(removed[args.id]){cancelGroupPersist(String(args.id));const cur=getView();if(cur.chatId===args.id)setView({kind:'messages',shared:cur.shared});return {removed:true,id:args.id}}
   const g=requireBot(args.id),store=catalog();removed[g.id]={group:g,removedAt:Date.now()};atomicJson(removedFile,removed,true)
   clearWatchRetry(g.id);watches.get(g.id)?.close();watches.delete(g.id);flushGroupIfNotInFlight(g.id);cancelGroupPersist(g.id);store.groups=store.groups.filter(item=>item.id!==g.id);atomicJson(indexFile,store,true);removeIndexedConversation('group:'+g.id);emitChatChange(g.id);controlChanged('group:'+g.id)
-  const cur=getView();if(cur.chatId===g.id)setView({kind:'chats',chatsSubpage:'dot-grok',shared:cur.shared})
+  const cur=getView();if(cur.chatId===g.id)setView({kind:'messages',shared:cur.shared})
   return {removed:true,id:g.id}
  }
  if(command==='bot.restore'){
@@ -820,6 +827,104 @@ export async function botRequest(command:string,args:Record<string,any>):Promise
    await syncMessages(g.id);await connect(g.id);return botGroup(g.id)
   })
  }
+ if(command==='bot.webview-status'){
+  const host=getNativeWebHost()
+  return {nativeWebViewAvailable:Boolean(host?.isAvailable()),activeWebView:host?.getActiveViewState()??null}
+ }
+ if(command==='bot.webview-attach'){
+  const host=getNativeWebHost()
+  if(!host?.isAvailable())throw Object.assign(Error('In-app web view requires the desktop app.'),{code:'NATIVE_WEBVIEW_UNAVAILABLE',status:503})
+  const bot=requireBot(String(args.id))
+  const providerId=(args.providerId as string|undefined)??(bot.bot?.provider==='grok'?'grokbot':'dots')
+  const rawUrl=(args.url as string|undefined)??bot.bot?.browserUrl
+  const allowLoopback=process.env.AEXUS_BOT_TEST_ALLOW_LOOPBACK_WEBVIEW==='1'||process.env.AEXUS_BOT_HIDDEN==='1'
+  let safeUrl:string|undefined
+  if(rawUrl){
+   const checked=validateNativeUrl(String(rawUrl),providerId,{allowLoopback})
+   if(!checked.ok||!checked.normalized)throw Object.assign(Error(checked.reason||'Invalid provider URL.'),{code:'INVALID_NATIVE_URL',status:400})
+   safeUrl=checked.normalized
+  }
+  await ensureFreshBotWebViewAuth(providerId).catch(()=>{})
+  const state=await host.attachView({key:'bot:'+String(args.id),target:'bot',id:String(args.id),providerId,url:safeUrl,bounds:args.bounds})
+  emitCoreEvent({channel:'bot:changed',payload:{kind:'webview',activeWebView:state}})
+  return state
+ }
+ if(command==='bot.webview-bounds'){
+  const host=getNativeWebHost()
+  if(!host?.isAvailable())return null
+  return await host.setBounds({x:args.x,y:args.y,width:args.width,height:args.height})
+ }
+ if(command==='bot.webview-detach'){
+  const host=getNativeWebHost()
+  if(!host?.isAvailable())return {detached:false}
+  const result=await host.detachView(args.key)
+  emitCoreEvent({channel:'bot:changed',payload:{kind:'webview',activeWebView:host.getActiveViewState()}})
+  return result
+ }
+ if(command==='bot.webview-navigate'){
+  const host=getNativeWebHost()
+  if(!host?.isAvailable())throw Object.assign(Error('In-app web view is unavailable.'),{code:'NATIVE_WEBVIEW_UNAVAILABLE',status:503})
+  const active=host.getActiveViewState()
+  const key=args.key??active?.key
+  if(!key)throw Error('No active web view to navigate; pass --key or attach a view first.')
+  const providerId=active&&active.key===key?active.providerId:undefined
+  const allowLoopback=process.env.AEXUS_BOT_TEST_ALLOW_LOOPBACK_WEBVIEW==='1'||process.env.AEXUS_BOT_HIDDEN==='1'
+  const checked=validateNativeUrl(String(args.url),providerId,{allowLoopback})
+  if(!checked.ok||!checked.normalized)throw Object.assign(Error(checked.reason||'Invalid provider URL.'),{code:'INVALID_NATIVE_URL',status:400})
+  return await host.navigateView(String(key),checked.normalized)
+ }
+ if(command==='bot.auth-status'){
+  const host=getNativeWebHost()
+  const now=new Date().toISOString()
+  const requested=args.providerId as string|undefined
+  const list=requested?[requested]:['dots','grokbot']
+  const providers:Record<string,unknown>={}
+  for(const pid of list){
+   providers[pid]=host?.isAvailable()?await host.getAuthStatus(pid):{providerId:pid,authenticated:false,state:'unavailable',checkedAt:now,detail:'In-app browser is unavailable in headless mode.'}
+  }
+  return {available:Boolean(host?.isAvailable()),providers}
+ }
+ if(command==='bot.auth-open'){
+  const host=getNativeWebHost()
+  if(!host?.isAvailable())throw Object.assign(Error('In-app sign-in requires the desktop app.'),{code:'NATIVE_WEBVIEW_UNAVAILABLE',status:503})
+  const providerId=String(args.providerId)
+  const allowLoopback=process.env.AEXUS_BOT_TEST_ALLOW_LOOPBACK_WEBVIEW==='1'||process.env.AEXUS_BOT_HIDDEN==='1'
+  let safeUrl:string|undefined
+  if(args.url){
+   const checked=validateNativeUrl(String(args.url),providerId,{allowLoopback})
+   if(!checked.ok||!checked.normalized)throw Object.assign(Error(checked.reason||'Invalid provider URL.'),{code:'INVALID_NATIVE_URL',status:400})
+   safeUrl=checked.normalized
+  }
+  return await host.openAuthWindow(providerId,safeUrl)
+ }
+ if(command==='bot.sync-chrome-auth'){
+  const requested=args.providerId as string|undefined
+  const platforms:Array<'dots'|'grok'>=requested==='grok'||requested==='grokbot'?['grok']:requested==='dots'||requested==='chatgpt'?['dots']:['dots','grok']
+  const results=await Promise.all(platforms.map(p=>syncBotChromeAuth(p,{force:true})))
+  const host=getNativeWebHost()
+  const nativeAuth:Record<string,unknown>={}
+  if(host?.isAvailable()){
+   for(const pid of ['dots','grokbot'] as const)nativeAuth[pid]=await host.getAuthStatus(pid).catch(()=>null)
+  }
+  emitCoreEvent({channel:'bot:changed',payload:{kind:'auth',providerId:requested,at:Date.now()}})
+  return {ok:true as const,results,nativeAuth}
+ }
+ if(command==='bot.clipboard-image'){
+  const image=await readNativeClipboardImage()
+  return {ok:true as const,image}
+ }
+ if(command==='bot.skill-save'){
+  const rt=await ensureBotRuntime()
+  const saved=rt.skills.save({id:args.id?String(args.id):undefined,slug:String(args.slug),name:String(args.name),description:typeof args.description==='string'?args.description:undefined,instructions:String(args.instructions),icon:args.icon,accent:args.accent,category:typeof args.category==='string'?args.category:undefined,pinned:typeof args.pinned==='boolean'?args.pinned:undefined,expectedRevision:args.expectedRevision})
+  emitCoreEvent({channel:'bot:changed',payload:{kind:'skills',skillId:saved.id,at:Date.now()}})
+  return saved
+ }
+ if(command==='bot.skill-delete'){
+  const rt=await ensureBotRuntime()
+  const deleted=rt.skills.delete(String(args.id))
+  emitCoreEvent({channel:'bot:changed',payload:{kind:'skills',skillId:deleted.id,at:Date.now()}})
+  return deleted
+ }
  throw Error('Unknown bot command')
 }
 function sourceFor(group:ChatGroup,value:string):FileEndpoint{
@@ -838,7 +943,7 @@ export async function sendBotMessage(args:Record<string,any>,internalOpts?:{asse
  const attachedSkills:ChatSkillRef[]|undefined=Array.isArray(args.skills)&&args.skills.length
   ?args.skills
   :Array.isArray(args.skillIds)&&args.skillIds.length
-   ?getChatsRuntime().skills.resolveRefs(args.skillIds)
+   ?getBotRuntime().skills.resolveRefs(args.skillIds)
    :undefined
  if(typeof text!=='string'||text.length>64000||!text.trim()&&!images.length&&!files.length||images.length+files.length>16)throw Error('Provide text, images or files (at most 16)')
  if(typeof key!=='string'||!key.trim()||key.length>160)throw Error('Provide a stable clientMessageId')

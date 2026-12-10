@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type DragEvent } from 'react'
 import { translate as uiText, useI18n } from '../i18n';
 import { Icon } from '../components/Icon';
 import { emitAmbientFeedback } from './ambientFeedback';
+import { isOutboundImageDragActive } from './nativeImageDrag';
 
 function hasDraggedFiles(dt: DataTransfer | null): boolean {
   if (!dt) return false;
@@ -47,7 +48,7 @@ export function useChatFileDrop({
 
   const onDragEnter = useCallback(
     (event: DragEvent) => {
-      if (!enabled || !hasDraggedFiles(event.dataTransfer)) return;
+      if (!enabled || isOutboundImageDragActive() || !hasDraggedFiles(event.dataTransfer)) return;
       event.preventDefault();
       depthRef.current += 1;
       updateDragging(true);
@@ -57,7 +58,7 @@ export function useChatFileDrop({
 
   const onDragOver = useCallback(
     (event: DragEvent) => {
-      if (!enabled || !hasDraggedFiles(event.dataTransfer)) return;
+      if (!enabled || isOutboundImageDragActive() || !hasDraggedFiles(event.dataTransfer)) return;
       event.preventDefault();
       event.dataTransfer.dropEffect = 'copy';
       if (!draggingRef.current) updateDragging(true);
@@ -67,7 +68,7 @@ export function useChatFileDrop({
 
   const onDragLeave = useCallback(
     (event: DragEvent) => {
-      if (!enabled) return;
+      if (!enabled || isOutboundImageDragActive()) return;
       if (!hasDraggedFiles(event.dataTransfer) && !draggingRef.current) return;
       depthRef.current = Math.max(0, depthRef.current - 1);
       if (depthRef.current === 0) updateDragging(false);
@@ -77,6 +78,11 @@ export function useChatFileDrop({
 
   const onDrop = useCallback(
     (event: DragEvent) => {
+      if (isOutboundImageDragActive()) {
+        reset();
+        event.preventDefault();
+        return;
+      }
       const files = Array.from(event.dataTransfer?.files ?? []);
       reset();
       if (!enabled || !files.length) return;

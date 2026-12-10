@@ -1,3 +1,4 @@
+import { escapeRegExp } from '../shared/text'
 import { summarize } from '../shared/transcript'
 import type { Block, Item } from '../shared/types'
 
@@ -94,10 +95,6 @@ export function truncateChars(text: string, maxChars: number): string {
   return wellFormedUtf16(
     `${text.slice(0, head)}\n… [${text.length - head - tail} chars omitted] …\n${tail > 0 ? text.slice(-tail) : ''}`,
   )
-}
-
-function escapeRegExp(literal: string): string {
-  return literal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
 function normalizeRootPath(raw: string): string {

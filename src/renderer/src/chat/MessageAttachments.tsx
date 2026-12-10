@@ -127,7 +127,7 @@ export function MessageFile({conversation,file,onRemove,messageId}:{messageId?:s
  return <div className={'message-file-wrap'+(kind?' has-media':'')+(thumbSrc?' has-thumb':'')+(unavailable?' is-unavailable':'')}>
   {kind&&!unavailable&&!conversation.startsWith('worker:')&&<MessageMedia key={conversation+'/'+file.path} conversation={conversation} messageId={messageId} path={file.path} name={name} kind={kind}/>}
   {thumbSrc&&<button type="button" className="message-file-thumb" disabled={busy||unavailable} title={canOpenLocally?uiText('Open {0}',[name]):uiText('Download {0}',[name])} onClick={primaryAction}>
-   <img src={thumbSrc} alt={name} loading="lazy"/>
+   <img src={thumbSrc} alt={name} loading="lazy" draggable={false}/>
    <span className="message-file-thumb-badge">{extension.slice(0,5)}</span>
    <span className="message-file-thumb-cta"><Icon name={canOpenLocally?'link-external':'cloud-download'}/><span>{canOpenLocally?uiText('Open'):uiText('Download')}</span></span>
   </button>}

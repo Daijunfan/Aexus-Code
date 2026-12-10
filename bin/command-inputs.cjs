@@ -19,6 +19,7 @@ exports.commandInput = (command, argv, parse, jsonArgument) => {
     result[name] = type === 'boolean-value' ? input === true || input === 'true' : type === 'number' ? Number(input) : type === 'boolean' ? !!input
       : type === 'nullable-text' ? (input === 'null' ? null : String(input))
       : type === 'number-or-text' ? (typeof input==='string'&&input.startsWith('"')?jsonArgument(input):/^-?\d+(?:\.\d+)?(?:e[+-]?\d+)?$/i.test(String(input))?Number(input):input)
+      : type === 'json-or-text' ? (typeof input==='string'&&/^[\s{"@[]/.test(input)?jsonArgument(input):String(input))
       : type === 'json' ? jsonArgument(input) : input
   }
   return result

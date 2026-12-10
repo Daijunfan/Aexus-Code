@@ -1,4 +1,5 @@
 import { formatMessageClock, formatMessageDateTime, formatShortMonthDay } from '../message-time'
+import { imageDragAttrs } from '../chat/nativeImageDrag'
 import { ChannelDocument } from './ChannelDocument'
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Bookmark, Bot, Check, Copy, ExternalLink, MoreHorizontal, Play } from 'lucide-react'
@@ -141,6 +142,7 @@ export function ChannelImage({
   onRelease,
   fallback,
   maxEdge = 1280,
+  noDrag = false,
 }: {
   channelId: string
   postId: string
@@ -150,6 +152,7 @@ export function ChannelImage({
   onRelease?: () => void
   fallback?: ReactNode
   maxEdge?: number
+  noDrag?: boolean
 }) {
   const imageKey = `${channelId}:${postId}:${mediaId}:${maxEdge}`
   const box = useRef<HTMLSpanElement>(null)
@@ -254,6 +257,11 @@ export function ChannelImage({
           src={currentSrc}
           alt={alt}
           decoding="async"
+          {...imageDragAttrs({
+            name: alt || mediaId,
+            location: { channel: channelId, path: `${postId}/${mediaId}` },
+            enabled: !noDrag,
+          })}
           onError={() => {
             invalidateChannelImageCache(channelId)
             release.current?.()
@@ -612,6 +620,7 @@ export const ChannelNewsCard = memo(function ChannelNewsCard({
           mediaId={post.avatarMediaId}
           alt=""
           maxEdge={96}
+          noDrag
           fallback={
             <ChannelAvatar
               social
@@ -779,7 +788,7 @@ export const ChannelNewsCard = memo(function ChannelNewsCard({
                     file={file}
                     preview={
                       file.thumbnailMediaId ? (
-                        <ChannelImage channelId={owner.channelId} postId={owner.id} mediaId={file.thumbnailMediaId} alt="" />
+                        <ChannelImage channelId={owner.channelId} postId={owner.id} mediaId={file.thumbnailMediaId} alt="" noDrag />
                       ) : undefined
                     }
                     onSaved={() =>
@@ -1010,7 +1019,7 @@ export const ChannelNewsCard = memo(function ChannelNewsCard({
                   file={file}
                   preview={
                     file.thumbnailMediaId ? (
-                      <ChannelImage channelId={owner.channelId} postId={owner.id} mediaId={file.thumbnailMediaId} alt="" />
+                      <ChannelImage channelId={owner.channelId} postId={owner.id} mediaId={file.thumbnailMediaId} alt="" noDrag />
                     ) : undefined
                   }
                   onSaved={() =>

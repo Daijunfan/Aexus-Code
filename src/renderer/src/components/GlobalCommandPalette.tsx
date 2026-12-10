@@ -1,8 +1,6 @@
 import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { ChannelView } from '../../../shared/channels';
 import { isBotChannel, type ChatGroupView } from '../../../shared/chat-groups';
-import type { ChatCharacterSummary, ChatProviderId, WebAiChatGroupView } from '../../../shared/chats';
-import { getProviderProfile, getProviderShortLabel } from '../../../shared/chats-capabilities';
 import type { HubSearchItem, HubSearchResult, HubSearchScope } from '../../../shared/hub-agent';
 import type { LibrarySearchItem, LibrarySearchResponse } from '../../../shared/library-api';
 import { plainMessagePreview, type MessengerMessage, type MessengerResults } from '../../../shared/messenger';
@@ -15,20 +13,20 @@ import {
 } from '../../../shared/preferences';
 import { employeeReady, type Session, type Store, type StoredSession } from '../../../shared/types';
 import type { ViewState } from '../../../shared/view';
+import { formatHostLabel, resolveEmployeeHost } from '../../../shared/employee-host';
 import { api } from '../api';
 import { emitAmbientFeedback, type AmbientFeedbackInput } from '../chat/ambientFeedback';
 import { handleTelegramRippleClick, handleTelegramRipplePointerDown } from '../chat/telegramRipple';
 import { useSelectionMotion } from '../chat/useSelectionMotion';
 import { sliceUtf16Safe } from '../chat/utf16Safe';
 import { interfaceLanguage, interfaceLocale, translate as uiText, useI18n } from '../i18n';
-import { useHubContextActions, dispatchChatsSubpageIntent } from '../navigation/hubActivityStore';
+import { useHubContextActions } from '../navigation/hubActivityStore';
 import { openHubEntity } from '../navigation/hubRouter';
 import { CanvasMotion } from '../office/motion';
 import { useSessionSummaries } from '../state/sessionStore';
 import { clientModSymbol, isClientMac, isImeComposing } from '../utils/clientPlatform';
 import { botProviderLabel } from './BotAvatar';
 import { ChannelAvatar } from './ChannelNewsCard';
-import { WebAiProviderAvatar } from './chats/WebAiProviderAvatar';
 import { Icon } from './Icon';
 import { MessageListAvatar, useMessageAvatarMotion } from './MessageListAvatar';
 
@@ -65,7 +63,6 @@ type CommandItem = {
   employee?: StoredSession;
   employeeState?: 'idle' | 'working' | 'attention';
   channel?: ChannelView;
-  webAiProvider?: ChatProviderId;
   /** Pre-scored relevance from Core `hub.search` (or fallback omni-search). */
   backendScore?: number;
   /** Exclude ephemeral deep-search hits from persisted MRU if desired. */
@@ -101,31 +98,6 @@ export function warmCommandPaletteIndexes(): void {
 const MRU_STORAGE_KEY = 'aexus.commandPalette.mru.v1';
 const MAX_MRU_STORED = 8;
 const MAX_MRU_VISIBLE = 4;
-
-/** Cached Web AI chat catalog so reopening Cmd+K shows Web AI chats immediately while refreshing. */
-let cachedWebAiCharacters: ChatCharacterSummary[] = [];
-let cachedWebAiGroups: WebAiChatGroupView[] = [];
-
-function focusWebAiChatInDom(kind: 'character' | 'group', id: string): void {
-  if (typeof document === 'undefined' || !id) return;
-  const attr = kind === 'character' ? 'data-character-id' : 'data-group-id';
-  const escaped =
-    typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
-      ? CSS.escape(id)
-      : id.replace(/["\\]/g, '\\$&');
-  const selector = `.chats-view:not([hidden]) .chats-web-subpage:not([hidden]) [${attr}="${escaped}"] > .chats-character-open`;
-  let attempts = 0;
-  const tryClick = () => {
-    const btn = document.querySelector<HTMLButtonElement>(selector);
-    if (btn) {
-      btn.click();
-      return;
-    }
-    attempts += 1;
-    if (attempts < 40) requestAnimationFrame(tryClick);
-  };
-  requestAnimationFrame(tryClick);
-}
 
 function localizeHubSubtitle(raw: string | undefined, isZh: boolean): string | undefined {
   if (!raw) return undefined;
@@ -567,10 +539,6 @@ const SpotlightRow = memo(function SpotlightRow({
               name={item.channel.name}
             />
           </span>
-        ) : item.webAiProvider ? (
-          <span className="spotlight-avatar">
-            <WebAiProviderAvatar providerId={item.webAiProvider} size={24} />
-          </span>
         ) : item.swatch ? (
           <span className="spotlight-swatch" style={{ background: item.swatch }} />
         ) : item.emoji ? (
@@ -641,8 +609,6 @@ function GlobalCommandPaletteContent({
   const [activeIndex, setActiveIndex] = useState(0);
   const [hubHits, setHubHits] = useState<HubSearchItem[]>([]);
   const [remoteSearching, setRemoteSearching] = useState(false);
-  const [webAiCharacters, setWebAiCharacters] = useState<ChatCharacterSummary[]>(() => cachedWebAiCharacters);
-  const [webAiGroups, setWebAiGroups] = useState<WebAiChatGroupView[]>(() => cachedWebAiGroups);
   const [overflowBottom, setOverflowBottom] = useState(false);
   const [mruIds, setMruIds] = useState<string[]>(() => loadMruIds());
   const isZh = interfaceLanguage() === 'zh-CN';
@@ -719,22 +685,7 @@ function GlobalCommandPaletteContent({
     previousFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const frame = requestAnimationFrame(() => inputRef.current?.focus());
 
-    let active = true;
-    void api
-      .call<{ characters?: ChatCharacterSummary[]; groups?: WebAiChatGroupView[] }>('chats.list')
-      .then((res) => {
-        if (!active || !res) return;
-        const nextChars = Array.isArray(res.characters) ? res.characters : [];
-        const nextGroups = Array.isArray(res.groups) ? res.groups : [];
-        cachedWebAiCharacters = nextChars;
-        cachedWebAiGroups = nextGroups;
-        setWebAiCharacters(nextChars);
-        setWebAiGroups(nextGroups);
-      })
-      .catch(() => {});
-
     return () => {
-      active = false;
       cancelAnimationFrame(frame);
       if (scopeRafRef.current !== null) {
         cancelAnimationFrame(scopeRafRef.current);
@@ -875,6 +826,8 @@ function GlobalCommandPaletteContent({
       const needsApproval = Boolean(live?.approvals?.length);
       const working = Boolean(live?.busy || live?.acknowledging);
       const ready = employeeReady(card);
+      const hostInfo = resolveEmployeeHost(card);
+      const hostTag = formatHostLabel(hostInfo, { isZh, includeCloudPrefix: true });
       list.push({
         id: `emp:${card.id}`,
         section: 'people',
@@ -882,10 +835,11 @@ function GlobalCommandPaletteContent({
         subtitle: [
           card.managementRole === 'secretary' ? uiText('Secretary') : card.group || uiText('Employee'),
           card.engine,
+          hostTag,
         ]
           .filter(Boolean)
           .join(' · '),
-        keywords: `${card.title} ${card.group ?? ''} ${card.engine} ${card.managementRole ?? ''} employee chat dm`,
+        keywords: `${card.title} ${card.group ?? ''} ${card.engine} ${card.model ?? ''} ${hostTag} ${hostInfo.hostName ?? ''} ${hostInfo.isCloud ? 'cloud 云端' : 'local 本机'} ${card.managementRole ?? ''} employee chat dm`,
         badge: needsApproval
           ? uiText('Needs approval')
           : working
@@ -911,66 +865,7 @@ function GlobalCommandPaletteContent({
       });
     }
 
-    // 1.5 Web AI chats & groups (`chats.list`)
-    for (const char of webAiCharacters) {
-      const profile = getProviderProfile(char.providerId);
-      const providerLabel = getProviderShortLabel(profile, isZh);
-      const displayName =
-        isZh && char.name === profile.shortLabel && profile.shortLabelZh ? profile.shortLabelZh : char.name;
-      const snippetRaw = char.lastAssistantPreview?.replace(/[*`#_]+/g, '').trim() || char.lastPrompt?.trim() || '';
-      const snippet = snippetRaw
-        ? snippetRaw.length > 90
-          ? `${sliceUtf16Safe(snippetRaw, 0, 90)}…`
-          : snippetRaw
-        : undefined;
-      list.push({
-        id: `webai:${char.id}`,
-        section: 'people',
-        title: displayName,
-        subtitle: [providerLabel, uiText('Web AI'), char.model].filter(Boolean).join(' · '),
-        snippet,
-        keywords: `${char.name} ${displayName} ${profile.label} ${profile.shortLabel} ${profile.shortLabelZh ?? ''} ${char.providerId} ${char.model ?? ''} ${snippetRaw} web ai chats 网页 对话`,
-        webAiProvider: char.providerId,
-        badge: uiText('Web AI'),
-        feedback: {
-          icon: 'comment-discussion',
-          tone: 'info',
-          label: uiText('Opened {0}', [displayName]),
-          durationMs: 1600,
-        },
-        run: () => {
-          onClose();
-          dispatchChatsSubpageIntent({ subpage: 'web' });
-          void act('view.open', { kind: 'chats', chatsSubpage: 'web' });
-          focusWebAiChatInDom('character', char.id);
-        },
-      });
-    }
-    for (const webGroup of webAiGroups) {
-      list.push({
-        id: `webgrp:${webGroup.id}`,
-        section: 'people',
-        title: webGroup.name,
-        subtitle: `${uiText('{0} members', [webGroup.memberIds.length])} · ${uiText('Web AI')}`,
-        keywords: `${webGroup.name} web ai group chats 网页 群组`,
-        icon: 'organization',
-        badge: uiText('Web AI'),
-        feedback: {
-          icon: 'organization',
-          tone: 'info',
-          label: uiText('Opened {0}', [webGroup.name]),
-          durationMs: 1600,
-        },
-        run: () => {
-          onClose();
-          dispatchChatsSubpageIntent({ subpage: 'web' });
-          void act('view.open', { kind: 'chats', chatsSubpage: 'web' });
-          focusWebAiChatInDom('group', webGroup.id);
-        },
-      });
-    }
-
-    // 2. Groups (agent groups -> Bots, g.bot -> Chats -> Dot & Grok)
+    // 2. Groups (agent groups & Cloud Bots -> Bots, bot channels -> Channels)
     for (const group of groups) {
       if (group.bot) {
         const providerTitle = botProviderLabel(group.bot.provider);
@@ -979,20 +874,19 @@ function GlobalCommandPaletteContent({
           section: 'people',
           title: group.name,
           subtitle: `${providerTitle} · ${uiText('Cloud Bots')}`,
-          keywords: `${group.name} ${providerTitle} cloud bots dot grok chats 云端机器人`,
-          icon: 'robot',
+          keywords: `${group.name} ${providerTitle} cloud bots dot grok bots 云端机器人`,
+          icon: 'hubot',
           badge: group.unread ? uiText('Unread') : uiText('Cloud Bots'),
           badgeTone: group.unread ? 'accent' : undefined,
           feedback: {
-            icon: 'robot',
+            icon: 'hubot',
             tone: 'info',
             label: uiText('Opened {0}', [group.name]),
             durationMs: 1600,
           },
           run: () => {
             onClose();
-            dispatchChatsSubpageIntent({ subpage: 'dot-grok', botGroupId: group.id });
-            void act('view.open', { kind: 'chats', chatsSubpage: 'dot-grok', chatId: group.id });
+            void act('view.open', { kind: 'messages', chatId: group.id });
           },
         });
         continue;
@@ -1070,7 +964,7 @@ function GlobalCommandPaletteContent({
     }
 
     return list.map(indexCommandItem);
-  }, [store.sessions, sessionStatusSignature, webAiCharacters, webAiGroups, groups, channels, onClose, act, isZh]);
+  }, [store.sessions, sessionStatusSignature, groups, channels, onClose, act, isZh]);
 
   const contextActionItems = useMemo<CommandItem[]>(
     () =>
@@ -1190,40 +1084,22 @@ function GlobalCommandPaletteContent({
     }
     list.push(
       {
-        id: 'nav:chats',
-        section: 'navigation',
-        title: uiText('Chats'),
-        subtitle: uiText('Web AI, Cloud Bots & Board'),
-        keywords: 'chats web ai cloud bots board gemini chatgpt grok deepseek claude dot',
-        icon: 'comment-discussion',
-        shortcut: `${modKey}1`,
-        feedback: {
-          icon: 'comment-discussion',
-          tone: 'info',
-          label: uiText('Switched to {0}', [uiText('Chats')]),
-          durationMs: 1500,
-        },
-        run: () => {
-          onClose();
-          void act('view.select', { id: 'chats' });
-        },
-      },
-      {
         id: 'nav:library',
         section: 'navigation',
         title: uiText('Library'),
         subtitle: uiText('Files, Saved Clips & Cloud Hosts'),
-        keywords: 'library files saved clips hosts workspaces settings',
+        keywords: 'library files saved clips hosts workspaces storage',
         icon: 'library',
+        shortcut: `${modKey}1`,
         feedback: {
           icon: 'library',
           tone: 'info',
-          label: uiText('Opened {0}', [uiText('Library')]),
+          label: uiText('Switched to {0}', [uiText('Library')]),
           durationMs: 1500,
         },
         run: () => {
           onClose();
-          void act('view.open', { kind: 'settings', settings: 'library', librarySection: 'files' });
+          void act('view.select', { id: 'library' });
         },
       },
       {

@@ -47,7 +47,7 @@ export const MessageCodeBlock=memo(function MessageCodeBlock({text,language='',s
  const [wrap,setWrap]=useMessageRowState('code-wrap:'+stateKey,false),[highlight,setHighlight]=useState(()=>loadedSyntax),clipboard=useMessageCopy(text)
  const [highlightedText,setHighlightedText]=useState(text)
  const lastUpdateRef=useRef(0)
- useEffect(()=>{if(loadedSyntax){setHighlight(loadedSyntax);return}let alive=true;void (syntaxLibrary??=import('highlight.js/lib/common').then(module=>loadedSyntax=module.default)).then(value=>{if(alive)setHighlight(value)}).catch(()=>{});return()=>{alive=false}},[])
+ useEffect(()=>{if(loadedSyntax){setHighlight(loadedSyntax);return}let alive=true;void (syntaxLibrary??=import('highlight.js/lib/common').then(module=>loadedSyntax=module.default).catch(error=>{syntaxLibrary=undefined;throw error})).then(value=>{if(alive)setHighlight(value)}).catch(()=>{});return()=>{alive=false}},[])
  useEffect(()=>{
   if(text===highlightedText)return
   const now=Date.now()

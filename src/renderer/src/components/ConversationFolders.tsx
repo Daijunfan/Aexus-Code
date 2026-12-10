@@ -10,18 +10,20 @@ import {useSortableList} from '../chat/useSortableList'
 import {useSelectionMotion} from '../chat/useSelectionMotion'
 import {handleTelegramRippleClick,handleTelegramRipplePointerDown} from '../chat/telegramRipple'
 import {isImeComposing} from '../utils/clientPlatform'
+import '../styles/message-categories.css'
 
 const compactBadge=(count:number)=>count>=1000?`${(count/1000).toFixed(count>=10000?0:1).replace(/\.0$/,'')}K`:String(count)
 const EMPTY_CATEGORY_ORDER:string[]=[]
 
-export const ConversationFolders=memo(function ConversationFolders({folders,selectedId,allSelected,allUnread=0,unreadCounts,onSelect,onAll,onCreate,onEdit}:{folders:ConversationFolder[];selectedId?:string;allSelected:boolean;allUnread?:number;unreadCounts?:Record<string,number>;onSelect:(id:string)=>void;onAll:()=>void;onCreate:()=>void;onEdit:(folder:ConversationFolder)=>void}){
+export const ConversationFolders=memo(function ConversationFolders({folders,selectedId,allSelected,allUnread=0,unreadCounts,orderScope='categories',idPrefix='message-folder',allLabel,groupLabel,onSelect,onAll,onCreate,onEdit}:{folders:ConversationFolder[];selectedId?:string;allSelected:boolean;allUnread?:number;unreadCounts?:Record<string,number>;orderScope?:'categories'|'news:categories';idPrefix?:string;allLabel?:string;groupLabel?:string;onSelect:(id:string)=>void;onAll:()=>void;onCreate:()=>void;onEdit:(folder:ConversationFolder)=>void}){
  const {language}=useI18n()
  const actions=useMessengerActions()!,meta=useMessengerMeta()!,[menu,setMenu]=useState<{id:string;x:number;y:number}|null>(null),[error,setError]=useState(''),[deleting,setDeleting]=useState(false)
- const savedOrder=meta.state.orders?.categories??EMPTY_CATEGORY_ORDER
+ const rawSavedOrder=meta.state.orders?.[orderScope]??EMPTY_CATEGORY_ORDER
+ const savedOrder=useMemo(()=>rawSavedOrder.map(id=>id==='type:private'?'type:local':id),[rawSavedOrder])
  const byId=useMemo(()=>new Map(folders.map(folder=>[folder.id,folder])),[folders])
  const orderedCategoryKeys=useMemo(()=>orderedKeys([...byId.keys()],savedOrder),[byId,savedOrder])
  const displayCategoryName=(folder:ConversationFolder)=>{const preset=builtinMessageCategoryPreset(folder.id);return preset&&folder.name===preset.name?uiText(folder.name):folder.name}
- const sorting=useSortableList({keys:orderedCategoryKeys,identity:'categories',axis:'x',disabled:!meta.ready||!!menu||deleting,animate:meta.ready,label:id=>{const folder=byId.get(id);return folder?displayCategoryName(folder):id},save:order=>actions.reorder('categories',order,savedOrder)}),tabs=sorting.root
+ const sorting=useSortableList({keys:orderedCategoryKeys,identity:orderScope,axis:'x',disabled:!meta.ready||!!menu||deleting,animate:meta.ready,label:id=>{const folder=byId.get(id);return folder?displayCategoryName(folder):id},save:order=>actions.reorder(orderScope,order,rawSavedOrder)}),tabs=sorting.root
  const motionIdentity=useMemo(()=>{
   if(!selectedId)return `:${language}:${sorting.keys.map(id=>id+'='+(byId.get(id)?.name??'')).join(',')}`
   const selectedIndex=sorting.keys.indexOf(selectedId)
@@ -47,19 +49,20 @@ export const ConversationFolders=memo(function ConversationFolders({folders,sele
   ro?.observe(el)
   return()=>{if(raf)cancelAnimationFrame(raf);el.removeEventListener('scroll',schedule);ro?.disconnect()}
  },[tabs,sorting.keys.length,language])
- useEffect(()=>{if(!selectedId||sorting.phase==='dragging')return;const frame=requestAnimationFrame(()=>document.getElementById('message-folder-'+selectedId)?.scrollIntoView({block:'nearest',inline:'nearest',behavior:'instant'}));return()=>cancelAnimationFrame(frame)},[selectedId,folders.length])
+ useEffect(()=>{if(!selectedId||sorting.phase==='dragging')return;const frame=requestAnimationFrame(()=>document.getElementById(`${idPrefix}-${selectedId}`)?.scrollIntoView({block:'nearest',inline:'nearest',behavior:'instant'}));return()=>cancelAnimationFrame(frame)},[selectedId,folders.length,idPrefix])
  const current=folders.find(folder=>folder.id===menu?.id)
  const open=(folder:ConversationFolder,button:HTMLElement)=>{const box=button.getBoundingClientRect();setError('');setMenu({id:folder.id,x:box.left,y:box.bottom+6})}
- const remove=async()=>{if(!current||deleting)return;setDeleting(true);setError('');try{await actions.deleteFolder(current.id,current.revision);setMenu(null);document.getElementById('message-folder-add')?.focus()}catch(cause){setError((cause as Error).message)}finally{setDeleting(false)}}
+ const remove=async()=>{if(!current||deleting)return;setDeleting(true);setError('');try{await actions.deleteFolder(current.id,current.revision);setMenu(null);document.getElementById(`${idPrefix}-add`)?.focus()}catch(cause){setError((cause as Error).message)}finally{setDeleting(false)}}
  const move=(event:React.KeyboardEvent,index:number)=>{if(isImeComposing(event)||event.altKey||!['ArrowLeft','ArrowRight','Home','End'].includes(event.key))return;event.preventDefault();const ids=sorting.keys,next=event.key==='Home'?0:event.key==='End'?ids.length-1:(index+(event.key==='ArrowRight'?1:-1)+ids.length)%ids.length;const button=tabs.current?.querySelectorAll<HTMLButtonElement>('.message-category-select')[next];button?.focus();button?.scrollIntoView({block:'nearest',inline:'nearest'})}
+ const resolvedAllLabel=allLabel??uiText('All conversations')
+ const resolvedGroupLabel=groupLabel??uiText('Conversation categories')
  return <div className="message-category-bar" onPointerDownCapture={event=>handleTelegramRipplePointerDown(event,'.message-category-all, .message-category-select')} onClickCapture={event=>handleTelegramRippleClick(event,'.message-category-all, .message-category-select')}>
- <button className="message-category-all" type="button" aria-label={uiText('All conversations')} title={uiText('All conversations')} aria-pressed={allSelected} onClick={onAll}><span>{uiText('All')}</span>{allUnread>0&&<i className="message-category-badge" aria-hidden="true">{compactBadge(allUnread)}</i>}</button>
- <div ref={tabs} {...sorting.bindings} className="message-category-tabs message-sortable" role="group" aria-label={uiText('Conversation categories')} aria-busy={sorting.phase==='saving'} onWheel={event=>{const target=event.currentTarget;if(target.scrollWidth>target.clientWidth&&Math.abs(event.deltaY)>Math.abs(event.deltaX)){target.scrollLeft+=event.deltaY}}}>
+ <button className="message-category-all" type="button" aria-label={resolvedAllLabel} title={resolvedAllLabel} aria-pressed={allSelected} onClick={onAll}><span>{uiText('All')}</span>{allUnread>0&&<i className="message-category-badge" aria-hidden="true">{compactBadge(allUnread)}</i>}</button>
+ <div ref={tabs} {...sorting.bindings} className="message-category-tabs message-sortable" role="group" aria-label={resolvedGroupLabel} aria-busy={sorting.phase==='saving'} onWheel={event=>{const target=event.currentTarget;if(target.scrollWidth>target.clientWidth&&Math.abs(event.deltaY)>Math.abs(event.deltaX)){target.scrollLeft+=event.deltaY}}}>
   {sorting.keys.map((id,index)=>{const folder=byId.get(id)!,builtin=isBuiltinMessageCategory(id),title=displayCategoryName(folder),count=unreadCounts?.[id]??0,isSelected=selectedId===id;return <div className="message-category-chip" data-sort-key={id} data-builtin={builtin||undefined} key={id} data-selected={isSelected} onContextMenu={event=>{event.preventDefault();open(folder,event.currentTarget)}}>
-   <button type="button" className="message-category-select" data-sort-start id={'message-folder-'+id} aria-pressed={isSelected} aria-keyshortcuts="Alt+ArrowLeft Alt+ArrowRight" aria-description={uiText('Drag to reorder. On touch screens, hold before dragging.')} title={title} onClick={()=>onSelect(id)} onKeyDown={event=>{if(isImeComposing(event))return;if(event.key==='ArrowDown'&&!event.altKey){event.preventDefault();open(folder,event.currentTarget)}else move(event,index)}}><span>{title}</span>{count>0&&<i className="message-category-badge" aria-hidden="true">{compactBadge(count)}</i>}</button>
-   {(!builtin||isSelected)&&<button type="button" className="message-category-options" aria-label={uiText('Category options for {0}',[title])} title={uiText('Category options for {0}',[title])} aria-haspopup="menu" onClick={event=>open(folder,event.currentTarget)}><Icon name="ellipsis"/></button>}
+   <button type="button" className="message-category-select" data-sort-start id={`${idPrefix}-${id}`} aria-pressed={isSelected} aria-keyshortcuts="Alt+ArrowLeft Alt+ArrowRight" aria-description={uiText('Drag to reorder. On touch screens, hold before dragging.')} title={title} onClick={()=>onSelect(id)} onKeyDown={event=>{if(isImeComposing(event))return;if(event.key==='ArrowDown'&&!event.altKey){event.preventDefault();open(folder,event.currentTarget)}else move(event,index)}}><span>{title}</span>{count>0&&<i className="message-category-badge" aria-hidden="true">{compactBadge(count)}</i>}</button>
   </div>})}
- </div><span className="message-sort-status" role="status" aria-live="polite">{sorting.announcement}</span><button id="message-folder-add" className="message-category-add" aria-label={uiText('Create category')} title={uiText('Create category')} onClick={onCreate}><Icon name="add"/></button>
+ </div><span className="message-sort-status" role="status" aria-live="polite">{sorting.announcement}</span><button id={`${idPrefix}-add`} className="message-category-add" aria-label={uiText('Create category')} title={uiText('Create category')} onClick={onCreate}><Icon name="add"/></button>
  {menu&&current&&<MessageMenu anchor={menu} label={uiText('Category options')} onClose={()=>setMenu(null)}><span className="messenger-menu-label">{displayCategoryName(current)}</span><button role="menuitem" disabled={deleting} onClick={()=>{setMenu(null);onEdit(current)}}><Icon name="edit"/>{uiText('Edit category')}</button>{!isBuiltinMessageCategory(current.id)&&<><button role="menuitem" disabled={deleting} onClick={()=>void remove()}><Icon name="trash"/>{uiText('Delete category')}</button><small className="messenger-menu-note">{uiText('Conversations remain when a category is deleted.')}</small></>}{error&&<p className="message-folder-error" role="alert">{uiText(error)}</p>}</MessageMenu>}
  </div>
 })

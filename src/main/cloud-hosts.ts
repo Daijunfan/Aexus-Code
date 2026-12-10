@@ -65,6 +65,14 @@ export function reorderCloudHosts(hostIds:unknown):CloudHost[]{
   if(!unchanged)save(next)
   return next.map(publicHost)
 }
+export function findCloudHost(id?:string):CloudHost|undefined{
+  if(!id)return undefined
+  try{return getCloudHost(id)}catch{return undefined}
+}
+export function cloudHostDisplayName(hostId?:string,fallback?:string):string|undefined{
+  if(!hostId)return fallback
+  return findCloudHost(hostId)?.name??fallback??hostId
+}
 export function cloudHostTarget(id:string,directoryOverride?:string):RemoteTarget{
   const host=getCloudHost(id)
   if(host.vm&&host.vm.access!=='ssh')throw new Error('虚拟机尚无已配置 SSH 管理入口；当前 access='+host.vm.access+'，不能冒充已连接主机')

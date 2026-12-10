@@ -85,10 +85,19 @@ receipt; changed content with that key is rejected.
 
 ### Employee publication: `direct.post`
 
-`direct.post {text?,images?,files?,replyTo?,replyQuote?,clientMessageId}` is an
+`direct.post {text?,images?,files?,layout?,replyTo?,replyQuote?,clientMessageId}` is an
 authenticated employee's explicit message to the user as itself. It supports
-combined or separate text, images and files, at most 16 attachments, and requires a
-stable `clientMessageId` (1–160 characters).
+combined or separate text, images, files, and rich single-message multi-image
+layouts without a fixed 16-attachment cap, and requires a stable
+`clientMessageId` (1–160 characters).
+
+- For multi-image grids (2×2, 3×3 / nine-grid, 3-up rows, albums, etc.), ALWAYS pass
+  each original image as a separate path in `images` and set `layout` (e.g.
+  `layout: "grid-3x3"`, `layout: "grid-2x2"`, `layout: { preset: "row", columns: 3, placement: "before" }`,
+  or inline `![caption](attachment:1-9?preset=grid-3x3)`). NEVER stitch multiple photos
+  into one composite collage image with Python/PIL. Multiple images without `attachment:`
+  refs (or consecutive inline `![alt](attachment:N)` lines) render as an interactive
+  multi-photo grid automatically. See `core/message-media` for full examples.
 
 - Different `clientMessageId` values create separate messages, so an employee may
   send several text, image and file messages in sequence.

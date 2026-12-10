@@ -4,6 +4,7 @@ import {
   Bookmark,
   CheckCircle2,
   Circle,
+  Cloud,
   ExternalLink,
   Radio,
   Layers,
@@ -27,6 +28,7 @@ import {
   englishCount,
   renderHostOSIcon,
   resolveHostOSKind,
+  type RemoteHostSummary,
   type ShelfFolderCard,
 } from './libraryViewModel';
 
@@ -92,6 +94,7 @@ export type LibraryShelfStageProps = {
   activeGroupInFolder?: ChatGroupView | null;
   activeChannelInFolder?: ChannelView | null;
   activeHostInFolder: CloudHost | null;
+  activeRemoteHost?: RemoteHostSummary | null;
   cloudHosts: CloudHost[];
   employeesById: Map<string, StoredSession>;
   channelsById?: Map<string, ChannelView>;
@@ -141,6 +144,7 @@ export const LibraryShelfStage = memo(function LibraryShelfStage({
   activeGroupInFolder,
   activeChannelInFolder,
   activeHostInFolder,
+  activeRemoteHost,
   cloudHosts,
   employeesById,
   channelsById,
@@ -662,6 +666,10 @@ export const LibraryShelfStage = memo(function LibraryShelfStage({
               <span className="library-header-os-icon" data-host-os={resolveHostOSKind(activeHostInFolder)}>
                 {renderHostOSIcon(activeHostInFolder)}
               </span>
+            ) : currentFolderId === 'host:local' || currentFolderId.startsWith('host:local|') ? (
+              <span className="library-header-os-icon" data-host-os="macos">
+                {renderHostOSIcon({ os: 'macos', name: lt('This Mac', '本机 Mac') })}
+              </span>
             ) : null}
             <div className="library-page-header-text">
               <h1 className="library-page-header-title is-subfolder">{pageHeaderInfo.title}</h1>
@@ -727,6 +735,46 @@ export const LibraryShelfStage = memo(function LibraryShelfStage({
           </div>
         </div>
       </header>
+
+      {activeRemoteHost && (
+        <div
+          className="library-remote-cloud-banner"
+          role="status"
+          data-remote-cloud-banner="true"
+          data-remote-host-id={activeRemoteHost.id}
+        >
+          <span className="library-remote-cloud-banner-icon" aria-hidden="true">
+            {activeRemoteHost.os ? renderHostOSIcon(activeRemoteHost) : <Cloud size={15} />}
+          </span>
+          <div className="library-remote-cloud-banner-copy">
+            <strong>
+              <Cloud size={13} aria-hidden="true" />
+              <span>
+                {lt(
+                  `Remote Cloud Host · ${activeRemoteHost.name}${activeRemoteHost.address ? ` (${activeRemoteHost.address})` : ''}`,
+                  `云端实时操作 · ${activeRemoteHost.name}${activeRemoteHost.address ? ` (${activeRemoteHost.address})` : ''}`,
+                )}
+              </span>
+            </strong>
+            <span>
+              {lt(
+                `Creating, uploading, renaming, or deleting files here modifies cloud host "${activeRemoteHost.name}" directly.`,
+                `当前目录位于云端主机「${activeRemoteHost.name}」；在此处的新建、上传、重命名与删除会直接修改远程服务器文件。`,
+              )}
+            </span>
+          </div>
+          {activeRemoteHost.cloudHost && (
+            <button
+              type="button"
+              className="library-remote-cloud-banner-btn"
+              onClick={() => onEditHost(activeRemoteHost.cloudHost!)}
+            >
+              <Icon name="settings-gear" />
+              <span>{lt('Host Config', '主机配置')}</span>
+            </button>
+          )}
+        </div>
+      )}
 
       {folderError ? (
         <div className="library-folder-error">

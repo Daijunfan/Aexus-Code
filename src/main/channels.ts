@@ -1,4 +1,5 @@
 import {knowledgeSource} from '../shared/knowledge-sources'
+import {safeJsonParse} from '../shared/text'
 import {CHANNEL_FETCH_APIS} from '../shared/channel-fetch'
 import {CHANNEL_FILTER_FIELDS,normalizeChannelFilter} from '../shared/channel-filter'
 import {appendChannelFilters,validateChannelSources} from './channel-filters'
@@ -194,12 +195,12 @@ function channelView(row:Row):ChannelView{
  const postCount=Number(counts.count??0)+remote.reduce((n,value)=>n+value.total,0)
  const savedCount=Number(counts.saved??0)+remote.reduce((n,value)=>n+value.saved,0)
  const useRemoteLast=Boolean(latest&&(!last||latest.last.published_at>last.published_at||(latest.last.published_at===last.published_at&&cmpBin(String(latest.last.id),String(last.id))>0)))
- const localSub=last?.telegram?JSON.parse(last.telegram).subscriberCount:undefined
- const archSub=latest?.last.telegram?JSON.parse(latest.last.telegram).subscriberCount:undefined
+ const localSub=safeJsonParse<{subscriberCount?:number}>(last?.telegram,{}).subscriberCount
+ const archSub=safeJsonParse<{subscriberCount?:number}>(latest?.last.telegram,{}).subscriberCount
  const remoteSubscribers=useRemoteLast?(archSub??localSub):(localSub??archSub)
  const storage=effectiveChannelStorage(row.id,row.name).storage
  const lastExcerpt=useRemoteLast?compactPostExcerpt(latest.last.excerpt??latest.last.body):compactPostExcerpt(last?.body)
- return {...(remoteSubscribers!==undefined?{subscriberCount:remoteSubscribers}:{}),...record(row),storage,...readSummary(row.id,now),...(lastMessage?{lastMessage:{id:lastMessage.id,text:lastMessage.text,createdAt:lastMessage.created_at,authorName:lastMessage.author_name,author:JSON.parse(lastMessage.author)}}:{}),...(customAvatar?{avatar:customAvatar}:avatar?{avatar:{sourceId:avatar.id,sha256:avatar.sha256}}:{}),sourceCount:Number(one('SELECT COUNT(*) AS count FROM sources WHERE channel_id=? AND enabled=1',row.id)!.count),postCount,savedCount,...(useRemoteLast?{lastPost:{id:latest.last.id,title:latest.last.title,...(lastExcerpt?{excerpt:lastExcerpt}:{}),publishedAt:latest.last.published_at,sourceName:latest.name}}:last?{lastPost:{id:last.id,title:last.title,...(lastExcerpt?{excerpt:lastExcerpt}:{}),publishedAt:last.published_at,sourceName:last.name}}:{})}
+ return {...(remoteSubscribers!==undefined?{subscriberCount:remoteSubscribers}:{}),...record(row),storage,...readSummary(row.id,now),...(lastMessage?{lastMessage:{id:lastMessage.id,text:lastMessage.text,createdAt:lastMessage.created_at,authorName:lastMessage.author_name,author:safeJsonParse(lastMessage.author,{kind:'operator' as const})}}:{}),...(customAvatar?{avatar:customAvatar}:avatar?{avatar:{sourceId:avatar.id,sha256:avatar.sha256}}:{}),sourceCount:Number(one('SELECT COUNT(*) AS count FROM sources WHERE channel_id=? AND enabled=1',row.id)!.count),postCount,savedCount,...(useRemoteLast?{lastPost:{id:latest.last.id,title:latest.last.title,...(lastExcerpt?{excerpt:lastExcerpt}:{}),publishedAt:latest.last.published_at,sourceName:latest.name}}:last?{lastPost:{id:last.id,title:last.title,...(lastExcerpt?{excerpt:lastExcerpt}:{}),publishedAt:last.published_at,sourceName:last.name}}:{})}
 }
 function createChannel(name:string,kind:ChannelRecord['kind']='custom',explicitId?:string){
  const now=Date.now(),id=explicitId??('nc_'+randomUUID());run('INSERT INTO channels(id,name,kind,created_at,updated_at) VALUES(?,?,?,?,?)',id,name,kind,now,now);return channelRow(id)
@@ -454,13 +455,13 @@ export function listChannels():ChannelRecord[]{
   for(let i=0;i<rows.length;i++){
    const row=rows[i]
    const chId=String(row.id)
-   const rawAdmins=row.admin_ids==='[]'?[]:(JSON.parse(row.admin_ids) as string[]).filter(id=>existing.has(id))
-   const memberIds=!row.mem_member_ids||row.mem_member_ids==='[]'?rawAdmins:[...new Set<string>([...(JSON.parse(row.mem_member_ids) as string[]),...rawAdmins])].filter(id=>existing.has(id))
+   const rawAdmins=row.admin_ids==='[]'?[]:safeJsonParse<string[]>(row.admin_ids,[]).filter(id=>existing.has(id))
+   const memberIds=!row.mem_member_ids||row.mem_member_ids==='[]'?rawAdmins:[...new Set<string>([...safeJsonParse<string[]>(row.mem_member_ids,[]),...rawAdmins])].filter(id=>existing.has(id))
    const ownerId=row.mem_owner_id&&memberIds.includes(row.mem_owner_id)?String(row.mem_owner_id):null
    const adminIds=ownerId&&!rawAdmins.includes(ownerId)?[...rawAdmins,ownerId]:rawAdmins
-   const readerIds=row.read_employee_ids?(row.read_employee_ids==='[]'?[]:(JSON.parse(row.read_employee_ids) as string[]).filter(id=>existing.has(id))):memberIds
+   const readerIds=row.read_employee_ids?(row.read_employee_ids==='[]'?[]:safeJsonParse<string[]>(row.read_employee_ids,[]).filter(id=>existing.has(id))):memberIds
    if(!adminPrincipal&&!canDiscoverChannel(row.id,principal))continue
-   const parsedEngine=row.engine_config?JSON.parse(row.engine_config):{kind:'external',location:'unconfigured'}
+   const parsedEngine=safeJsonParse<any>(row.engine_config,{kind:'external',location:'unconfigured'})
    const fullEngine=parsedEngine.kind==='employees'?{kind:'employees' as const,employeeIds:rawAdmins}:parsedEngine
    const base:ChannelRecord={memberIds,adminIds,ownerId,readerIds,id:chId,name:row.name,kind:row.kind,createdAt:row.created_at,updatedAt:row.updated_at,revision:row.revision,engine:fullEngine}
    if(!adminPrincipal){
@@ -477,7 +478,7 @@ export function listChannels():ChannelRecord[]{
      if(sha)tgAvatar={sourceId:sid,sha256:sha}
     }
    }
-   const localSub=row.last_post_telegram?JSON.parse(row.last_post_telegram).subscriberCount:undefined
+   const localSub=safeJsonParse<{subscriberCount?:number}>(row.last_post_telegram,{}).subscriberCount
    const storage=parseChannelStorage(row.storage_config,hostNameMap)??effectiveChannelStorage(chId,String(row.name)).storage
    const localExcerpt=compactPostExcerpt(row.last_post_body)
    const view:ChannelView={
@@ -486,7 +487,7 @@ export function listChannels():ChannelRecord[]{
     storage,
     unreadCount:Number(row.unread_count??0),
     ...(row.first_unread_id?{firstUnread:{id:String(row.first_unread_id),kind:(row.first_unread_kind==='message'?'message':'news') as 'news'|'message'}}:{}),
-    ...(row.last_msg_id&&row.last_msg_author?{lastMessage:{id:String(row.last_msg_id),text:String(row.last_msg_text??''),createdAt:Number(row.last_msg_created_at??0),authorName:String(row.last_msg_author_name??''),author:JSON.parse(row.last_msg_author)}}:{}),
+    ...(row.last_msg_id&&row.last_msg_author?{lastMessage:{id:String(row.last_msg_id),text:String(row.last_msg_text??''),createdAt:Number(row.last_msg_created_at??0),authorName:String(row.last_msg_author_name??''),author:safeJsonParse<any>(row.last_msg_author,undefined)}}:{}),
     ...(customAvatar?{avatar:customAvatar}:tgAvatar?{avatar:tgAvatar}:{}),
     sourceCount:Number(row.enabled_source_count??0),
     postCount:Number(row.active_post_count??0),
@@ -506,16 +507,16 @@ export function listChannels():ChannelRecord[]{
  const storageByChannel=adminPrincipal?listAllChannelStorage():undefined
  const visible:{row:Row;base:ChannelRecord}[]=[]
  for(const row of rows){
-  const rawAdmins=(JSON.parse(row.admin_ids) as string[]).filter(id=>existing.has(id))
+  const rawAdmins=safeJsonParse<string[]>(row.admin_ids,[]).filter(id=>existing.has(id))
   const savedMem=membershipByChannel.get(String(row.id))
-  const memberIds=[...new Set<string>([...(savedMem?JSON.parse(savedMem.member_ids):[]),...rawAdmins])].filter(id=>existing.has(id))
+  const memberIds=[...new Set<string>([...safeJsonParse<string[]>(savedMem?.member_ids,[]),...rawAdmins])].filter(id=>existing.has(id))
   const ownerId=savedMem?.owner_id&&memberIds.includes(savedMem.owner_id)?String(savedMem.owner_id):null
   const adminIds=[...new Set([...rawAdmins,...(ownerId?[ownerId]:[])])]
   const accessRow=readAccessByChannel.get(String(row.id))
-  const readerIds=(accessRow?(JSON.parse(accessRow.employee_ids) as string[]):memberIds).filter(id=>existing.has(id))
+  const readerIds=(accessRow?safeJsonParse<string[]>(accessRow.employee_ids,[]):memberIds).filter(id=>existing.has(id))
   if(!adminPrincipal&&!canDiscoverChannel(row.id,principal))continue
   const storedCfg=engineByChannel.get(String(row.id))
-  const parsedEngine=storedCfg?JSON.parse(storedCfg):{kind:'external',location:'unconfigured'}
+  const parsedEngine=safeJsonParse<any>(storedCfg,{kind:'external',location:'unconfigured'})
   const fullEngine=parsedEngine.kind==='employees'?{kind:'employees' as const,employeeIds:rawAdmins}:parsedEngine
   visible.push({row,base:{memberIds,adminIds,ownerId,readerIds,id:row.id,name:row.name,kind:row.kind,createdAt:row.created_at,updatedAt:row.updated_at,revision:row.revision,engine:fullEngine}})
  }
@@ -551,8 +552,8 @@ export function listChannels():ChannelRecord[]{
   const postCount=Number(postStat?.count??0)+remote.reduce((n,value)=>n+value.total,0)
   const savedCount=Number(postStat?.saved??0)+remote.reduce((n,value)=>n+value.saved,0)
   const useRemoteLast=Boolean(latest&&(!postStat||latest.last.published_at>postStat.published_at||(latest.last.published_at===postStat.published_at&&cmpBin(String(latest.last.id),String(postStat.id))>0)))
-  const localSub=postStat?.telegram?JSON.parse(postStat.telegram).subscriberCount:undefined
-  const archSub=latest?.last.telegram?JSON.parse(latest.last.telegram).subscriberCount:undefined
+  const localSub=safeJsonParse<{subscriberCount?:number}>(postStat?.telegram,{}).subscriberCount
+  const archSub=safeJsonParse<{subscriberCount?:number}>(latest?.last.telegram,{}).subscriberCount
   const remoteSubscribers=useRemoteLast?(archSub??localSub):(localSub??archSub)
   const u=unreadByChannel.get(chId)
   const firstArch=remote.flatMap(s=>s.firstUnread?[s.firstUnread]:[]).sort((a,b)=>a.published_at-b.published_at||cmpBin(String(a.id),String(b.id)))[0]
@@ -565,7 +566,7 @@ export function listChannels():ChannelRecord[]{
    ...base,
    storage,
    ...readSum,
-   ...(lastMsg?{lastMessage:{id:lastMsg.id,text:lastMsg.text,createdAt:lastMsg.created_at,authorName:lastMsg.author_name,author:JSON.parse(lastMsg.author)}}:{}),
+   ...(lastMsg?{lastMessage:{id:lastMsg.id,text:lastMsg.text,createdAt:lastMsg.created_at,authorName:lastMsg.author_name,author:safeJsonParse<any>(lastMsg.author,undefined)}}:{}),
    ...(customAvatar?{avatar:customAvatar}:singleTgSrc&&nativeSha?{avatar:{sourceId:String(singleTgSrc.id),sha256:nativeSha}}:{}),
    sourceCount:chSources.reduce((n,s)=>n+(s.enabled?1:0),0),
    postCount,
@@ -590,7 +591,7 @@ export function listChannelSources(args:{channelId?:string;plugin?:string;includ
 }
 function sourceInfo(args:Record<string,any>){
  fields(args,['id']);const row=sourceRow(args.id);requireChannelSourceReader(row.channel_id,row.id)
- const summary=archiveSources.get(row.id),local=one("SELECT COUNT(*) total,MAX(published_at) last_at FROM posts WHERE source_id=? AND state='active'",row.id)!,latest=summary?.last,telegram=latest?.telegram?JSON.parse(latest.telegram):undefined
+ const summary=archiveSources.get(row.id),local=one("SELECT COUNT(*) total,MAX(published_at) last_at FROM posts WHERE source_id=? AND state='active'",row.id)!,latest=summary?.last,telegram=safeJsonParse<any>(latest?.telegram,undefined)
  return {...source(row),channelName:channelRow(row.channel_id).name,postCount:Number(summary?.total??local.total),...((latest?.published_at??local.last_at)!==null?{lastPublishedAt:latest?.published_at??local.last_at}:{}),...(telegram?.subscriberCount!==undefined?{subscriberCount:telegram.subscriberCount}:{}),canManage:isAppAdministrator()}
 }
 export function queryChannelPosts(args:Record<string,any>={}):ChannelPostPage{
@@ -859,7 +860,7 @@ async function mediaRegister(args:Record<string,any>,collector:ChannelCollector)
  run('INSERT OR REPLACE INTO media(id,post_id,source_id,media_key,name,mime_type,bytes,sha256,file,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?)',id,item.id,src.id,key,name,args.mimeType,args.bytes,args.sha256,id+'.'+extension,Number.MAX_SAFE_INTEGER)
  return {media:media(one('SELECT * FROM media WHERE id=?',id)!),duplicate:false}
 }
-function collectorRecord(row:Row):ChannelCollector{return {id:row.id,name:row.name,sourceIds:JSON.parse(row.source_ids),createdAt:row.created_at,...(row.revoked_at!==null?{revokedAt:row.revoked_at}:{})}}
+function collectorRecord(row:Row):ChannelCollector{return {id:row.id,name:row.name,sourceIds:safeJsonParse<string[]>(row.source_ids,[]),createdAt:row.created_at,...(row.revoked_at!==null?{revokedAt:row.revoked_at}:{})}}
 function addCollector(args:Record<string,any>):{collector:ChannelCollector;token:string}{
  fields(args,['name','sourceIds','channelId']);const name=text(args.name,'collector name')
  if(args.channelId!==undefined){
@@ -1074,7 +1075,7 @@ export function channelFileEndpoint(ref:Partial<ChannelFileRef>):import('./trans
   return {...cloud,name:doc.name,mimeType:doc.mimeType,bytes:doc.bytes}
  }
  const id=ref.postId??parts?.[0],mediaId=ref.mediaId??parts?.[1],post=livePost(id)
- if(post.channel_id!==resolvedChannelId||!mediaId||!(JSON.parse(post.media_ids).includes(mediaId)||post.avatar_media_id===mediaId))throw fail('Image is not published in this channel item','MEDIA_SCOPE_MISMATCH',403)
+ if(post.channel_id!==resolvedChannelId||!mediaId||!(safeJsonParse<string[]>(post.media_ids,[]).includes(mediaId)||post.avatar_media_id===mediaId))throw fail('Image is not published in this channel item','MEDIA_SCOPE_MISMATCH',403)
  const asset=one('SELECT * FROM media WHERE id=? AND post_id=?',mediaId,post.id);if(!asset)throw fail('News image is unavailable','MEDIA_NOT_FOUND',404)
  if(!hasEphemeralChannelEntryAccess(resolvedChannelId,post.id))requireChannelSourceReader(resolvedChannelId,post.source_id)
  // Per-channel dedicated storage (Local or Cloud Host) takes precedence when materialized
@@ -1179,7 +1180,7 @@ export function pruneChannelNews(now=Date.now()){
  const expired=all("SELECT p.*,s.channel_id FROM posts p JOIN sources s ON s.id=p.source_id WHERE p.state='active' AND p.saved_at IS NULL AND p.expires_at<=?",now)
  for(const row of expired)expire(row,'expired',now)
  for(const asset of all('SELECT m.*,p.state,p.saved_at,p.expires_at AS post_expiry,p.media_ids,p.avatar_media_id FROM media m LEFT JOIN posts p ON p.id=m.post_id')){
-  const referenced=asset.state==='active'&&(asset.saved_at!==null||asset.post_expiry>now)&&(JSON.parse(asset.media_ids).includes(asset.id)||asset.avatar_media_id===asset.id)
+  const referenced=asset.state==='active'&&(asset.saved_at!==null||asset.post_expiry>now)&&(safeJsonParse<string[]>(asset.media_ids,[]).includes(asset.id)||asset.avatar_media_id===asset.id)
   if(!referenced&&asset.expires_at<=now){
    fs.rmSync(path.join(mediaDirectory,asset.file),{force:true})
    const loc=getAssetLocation('media',String(asset.id))
@@ -1223,7 +1224,7 @@ export async function pruneChannelNewsAsync(now=Date.now(),gen=channelLifecycleG
   }
   for(const cid of expiredChannels)recomputeChannelStats(cid,now)
   for(const asset of all('SELECT m.*,p.state,p.saved_at,p.expires_at AS post_expiry,p.media_ids,p.avatar_media_id FROM media m LEFT JOIN posts p ON p.id=m.post_id')){
-   const referenced=asset.state==='active'&&(asset.saved_at!==null||asset.post_expiry>now)&&(JSON.parse(asset.media_ids).includes(asset.id)||asset.avatar_media_id===asset.id)
+   const referenced=asset.state==='active'&&(asset.saved_at!==null||asset.post_expiry>now)&&(safeJsonParse<string[]>(asset.media_ids,[]).includes(asset.id)||asset.avatar_media_id===asset.id)
    if(!referenced&&asset.expires_at<=now){filesToDelete.push(path.join(mediaDirectory,asset.file));queueChannelAssetDelete(String(asset.id));run('DELETE FROM media WHERE id=?',asset.id)}
   }
   run("DELETE FROM posts WHERE state IN ('deleted','expired') AND forget_at<=?",now)

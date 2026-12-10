@@ -18,6 +18,7 @@ import { MessageRichBody } from '../chat/MessageRichBody'
 import { MessageVisualCards } from '../chat/MessageVisualCard'
 import { isPreviewableDocument, MessageFile, useAttachmentThumbnail } from '../chat/MessageAttachments'
 import { MessageGalleryContext, messageGalleryItems } from '../chat/MessageImage'
+import { imageDragAttrs } from '../chat/nativeImageDrag'
 import { readGalleryImage } from '../chat/MessageImageViewer'
 import { MessageDate } from '../chat/MessageActions'
 import { useMessageCopy } from '../chat/useMessageCopy'
@@ -37,6 +38,7 @@ import { GroupAvatar } from './GroupAvatar'
 import { GroupEditor } from './GroupEditor'
 import { GroupHub } from './GroupHub'
 import { EmployeePortrait } from './EmployeePortrait'
+import { EmployeeHostBadge } from './StorageHostBadge'
 import { MessageAuthorAvatar, resolveChannelPublisherFallback } from './MessageIdentity'
 import { BoardColumnsControl, ChannelViewSwitch } from './ChannelPostFeed'
 import { postExcerpt, type ChannelFeedView } from './channel-post-model'
@@ -246,6 +248,10 @@ const BotChannelCoverImage = memo(function BotChannelCoverImage({
           src={src}
           alt={alt}
           loading="lazy"
+          {...imageDragAttrs({
+            name: path.split(/[\\/]/).at(-1) || alt || 'image',
+            location: path.startsWith('@bot/') ? undefined : { group: groupId, path },
+          })}
           onError={() => {
             coverImageCache.delete(`${groupId}\n${path}`)
             setSrc('')
@@ -510,7 +516,7 @@ const BotChannelPostCard = memo(function BotChannelPostCard({
               <BotChannelCoverImage groupId={group.id} path={cover} alt={displayHeading || authorName} />
             ) : docThumb ? (
               <>
-                <img className="bot-channel-board-thumb" src={docThumb} alt={previewFile?.name || displayHeading || authorName} loading="lazy" />
+                <img className="bot-channel-board-thumb" src={docThumb} alt={previewFile?.name || displayHeading || authorName} loading="lazy" draggable={false} />
                 {docExt && <span className="bot-channel-doc-badge">{docExt}</span>}
               </>
             ) : (
@@ -2223,6 +2229,9 @@ export const BotChannelConversation = memo(function BotChannelConversation({
               <div className="channel-identity-copy">
                 <div className="channel-identity-line">
                   <strong>{activeSinglePublisher ? activeSinglePublisher.title : group.name}</strong>
+                  {activeSinglePublisher?.card && (
+                    <EmployeeHostBadge employee={activeSinglePublisher.card} hosts={hosts} size="xs" />
+                  )}
                   {group.storage?.kind === 'remote' && (
                     <span
                       className="channel-header-host-pill"
@@ -2457,7 +2466,11 @@ export const BotChannelConversation = memo(function BotChannelConversation({
                   ? uiText('Try another phrase.')
                   : savedOnly
                     ? uiText('Bookmark a post to keep it here.')
-                    : uiText('Channel · Publishers post independently without seeing each other’s messages')}
+                    : uiText(
+                        group.details?.messagePolicy?.employeeMessages === 'everyone'
+                          ? 'Channel · Publishers post independently and can read each other’s published messages'
+                          : 'Channel · Publishers post independently without seeing each other’s messages',
+                      )}
               </p>
               {!loading && (selectedMembers.length > 0 || query || savedOnly) && (
                 <button

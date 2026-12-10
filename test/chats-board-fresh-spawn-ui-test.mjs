@@ -68,7 +68,7 @@ try {
   const gptMultiBoard = await call('chats.board-save', {
     name: 'GPT 多发 · Extra High',
     description: '同时新建 3 个 ChatGPT 聊天会话（Extra High · 聊天模式 · 保留 Pro 配额）',
-    accent: 'emerald',
+    accent: 'slate',
     pinned: true,
     defaultSlots: [{ providerId: 'chatgpt', mode: 'chat', count: 3, model: 'gpt-5', effort: 'extra_high' }],
   })
@@ -127,7 +127,8 @@ try {
   // Verify ZERO existing-session pickers exist anywhere in Board!
   assert.equal(await web.page.locator('[data-board-sidebar-available]').count(), 0, 'Web: Available existing sessions deck must NOT exist')
   assert.equal(await web.page.locator('[data-board-launchpad-all-existing]').count(), 0, 'Web: Use all existing chats CTA must NOT exist')
-  await expect(web.page.locator('[data-board-sidebar-slots="true"]')).toBeVisible()
+  // Unified Chats sidebar is strictly one single list (no second docked Board sessions/slots drawer)
+  await expect(web.page.locator('[data-board-sidebar-slots="true"]')).toHaveCount(0)
   await expect(web.page.locator('[data-board-gpt-guard="true"]')).toBeVisible()
   await expect(web.page.locator('[data-board-dock-safety="true"]')).toBeVisible()
   await web.page.waitForTimeout(250)
@@ -153,7 +154,8 @@ try {
   // Verify ZERO existing-session pickers in Desktop!
   assert.equal(await page.locator('[data-board-sidebar-available]').count(), 0, 'Desktop: Available existing sessions deck must NOT exist')
   assert.equal(await page.locator('[data-board-launchpad-all-existing]').count(), 0, 'Desktop: Use all existing chats CTA must NOT exist')
-  await expect(page.locator('[data-board-sidebar-slots="true"]')).toBeVisible()
+  // Unified Chats sidebar is strictly one single list (no second docked Board sessions/slots drawer)
+  await expect(page.locator('[data-board-sidebar-slots="true"]')).toHaveCount(0)
   await expect(page.locator('[data-board-gpt-guard="true"]')).toBeVisible()
   await expect(page.locator('[data-board-dock-safety="true"]')).toBeVisible()
 

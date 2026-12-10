@@ -5,13 +5,11 @@ import type { ViewState } from '../shared/view'
 import { atomicJson, readJsonImmutable } from './atomic-file'
 import { currentClientId } from './request-context'
 
-type ChatsLocation = Pick<ViewState, 'chatsSubpage' | 'chatId'> & { kind: 'chats' }
 type MessageLocation = Pick<ViewState, 'employee' | 'chatId'> & { kind: 'messages' }
 type NewsLocation = Pick<ViewState, 'channelId' | 'sourceId' | 'chatId'> & { kind: 'news' }
 type LibraryLocation = Pick<ViewState, 'librarySection' | 'libraryHostId'>
 
 const views = new Map<string, ViewState>()
-const chatsFile = join(APP_HOME, 'chats-navigation.json')
 const messageFile = join(APP_HOME, 'message-navigation.json')
 const newsFile = join(APP_HOME, 'news-navigation.json')
 const libraryFile = join(APP_HOME, 'library-navigation.json')
@@ -61,17 +59,6 @@ const isLibraryMap = (value: unknown): value is Record<string, LibraryLocation> 
       (view.libraryHostId === undefined || typeof view.libraryHostId === 'string'),
   )
 
-const isChatsMap = (value: unknown): value is Record<string, ChatsLocation> =>
-  !!value &&
-  typeof value === 'object' &&
-  !Array.isArray(value) &&
-  Object.values(value).every(
-    (view: any) =>
-      view?.kind === 'chats' &&
-      (view.chatsSubpage === undefined || ['web', 'dot-grok', 'board'].includes(view.chatsSubpage)) &&
-      (view.chatId === undefined || typeof view.chatId === 'string'),
-  )
-
 const isMessageMap = (value: unknown): value is Record<string, MessageLocation> =>
   !!value &&
   typeof value === 'object' &&
@@ -97,7 +84,6 @@ const isNewsMap = (value: unknown): value is Record<string, NewsLocation> =>
   )
 
 const libraries = () => readCachedMap<LibraryLocation>(libraryFile, isLibraryMap)
-const chats = () => readCachedMap<ChatsLocation>(chatsFile, isChatsMap)
 const messages = () => readCachedMap<MessageLocation>(messageFile, isMessageMap)
 const news = () => readCachedMap<NewsLocation>(newsFile, isNewsMap)
 
@@ -115,8 +101,8 @@ export const getView = (): ViewState => {
   }
 }
 
-export const getChatsView = (): Omit<ViewState, 'revision'> =>
-  chats()[currentClientId() ?? 'desktop'] ?? { kind: 'chats' }
+export const getLibraryView = (): LibraryLocation =>
+  libraries()[currentClientId() ?? 'desktop'] ?? { librarySection: 'files' }
 
 export const getMessagesView = (): Omit<ViewState, 'revision'> =>
   messages()[currentClientId() ?? 'desktop'] ?? { kind: 'messages' }
@@ -136,7 +122,7 @@ export function setView(next: Omit<ViewState, 'revision'>): ViewState {
   }
 
   if (
-    (value.kind === 'library' || (value.kind === 'settings' && value.settings === 'library')) &&
+    value.kind === 'library' &&
     (value.librarySection !== before.librarySection || value.libraryHostId !== before.libraryHostId)
   ) {
     const saved = libraries()
@@ -146,25 +132,6 @@ export function setView(next: Omit<ViewState, 'revision'>): ViewState {
         ...saved,
         [id]: { librarySection: nextSection, libraryHostId: value.libraryHostId },
       })
-    }
-  }
-  if (value.kind === 'chats') {
-    const saved = chats()
-    const prev = saved[id]
-    const nextSubpage = value.chatsSubpage ?? prev?.chatsSubpage ?? 'web'
-    const nextChatId = nextSubpage === 'dot-grok' ? value.chatId : prev?.chatId
-    if (
-      !prev ||
-      prev.kind !== 'chats' ||
-      prev.chatsSubpage !== nextSubpage ||
-      prev.chatId !== nextChatId
-    ) {
-      saved[id] = {
-        kind: 'chats',
-        chatsSubpage: nextSubpage,
-        ...(nextChatId ? { chatId: nextChatId } : {}),
-      }
-      writeCachedMap(chatsFile, saved)
     }
   }
   if (value.kind === 'messages') {

@@ -62,9 +62,11 @@ export class SessionExternalStore {
     if (this.inFlightGapRecovery.has(sessionId)) return
     const fetcher =
       this.snapshotFetcher ??
-      (typeof window !== 'undefined' && typeof (window as any).agents?.call === 'function'
-        ? (sid: string) => (window as any).agents.call('session.snapshot', { id: sid }) as Promise<Session | undefined>
-        : undefined)
+      (attachedTransport
+        ? (sid: string) => attachedTransport!.call<Session | undefined>('session.snapshot', { id: sid })
+        : typeof window !== 'undefined' && typeof window.agents?.call === 'function'
+          ? (sid: string) => window.agents.call<Session | undefined>('session.snapshot', { id: sid })
+          : undefined)
     if (!fetcher) return
     this.inFlightGapRecovery.add(sessionId)
     void fetcher(sessionId)
@@ -397,16 +399,40 @@ export class SessionExternalStore {
 
 export const sessionStore = new SessionExternalStore()
 
+type DeltaTransport = {
+  call<T = unknown>(cmd: 'session.snapshot', args: { id: string }): Promise<T>
+  onEvent(handler: (event: { channel: string; payload: unknown }) => void): () => void
+}
+
+let attachedTransport: DeltaTransport | null = null
+let detachDeltaListener: (() => void) | null = null
+
 /**
- * Subscribe the singleton `sessionStore` to `session:delta` IPC / WebSocket events
- * automatically in renderer environments so incremental deltas apply immediately.
+ * Bind `sessionStore` to the normalized renderer `api` transport (idempotent).
+ * Avoids import-order coupling on `window.agents` in Web mode while keeping
+ * `sessionStore.ts` safe to bundle in plain Node tests without `window`.
  */
-if (typeof window !== 'undefined' && typeof (window as any).agents?.onEvent === 'function') {
-  ;(window as any).agents.onEvent((event: { channel?: string; payload?: unknown }) => {
+export function attachSessionDeltaTransport(transport: DeltaTransport): () => void {
+  if (attachedTransport === transport && detachDeltaListener) return detachDeltaListener
+  detachDeltaListener?.()
+  attachedTransport = transport
+  const off = transport.onEvent((event) => {
     if (event?.channel === 'session:delta' && event.payload) {
       sessionStore.applyDelta(event.payload as SessionDeltaEvent)
     }
   })
+  detachDeltaListener = () => {
+    off()
+    if (attachedTransport === transport) {
+      attachedTransport = null
+      detachDeltaListener = null
+    }
+  }
+  return detachDeltaListener
+}
+
+if (typeof window !== 'undefined' && typeof window.agents?.onEvent === 'function' && typeof window.agents?.call === 'function') {
+  attachSessionDeltaTransport(window.agents)
 }
 
 export function useSessionSummaries(): Session[] {

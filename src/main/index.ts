@@ -1,7 +1,10 @@
 import {mediaResponse} from './media-response'
 import {setFileOpener,setFileRevealer} from './file-reveal'
 import {closeMediaClient,mediaAvailable} from './media'
-import {operatorContext} from './authorization'
+import {operatorContext,withCaller} from './authorization'
+import {fileEndpoint} from './domains/shared-helpers'
+import {createNativeFileDragManager} from './native-file-drag'
+import {downloadChunk,downloadInfo} from './uploads'
 import {openExternalUrl,setExternalOpener} from './external'
 import {attachPluginDesktop} from './plugins/desktop'
 import {closePluginWindows} from './plugins/windows'
@@ -12,8 +15,8 @@ import { Readable } from 'node:stream'
 import {getPreferences, readStoreReadOnly} from './store'
 import {presentationForView} from '../shared/preferences'
 import { offscreenRenderPool } from './offscreen-render-pool'
-import { ElectronNativeWebHost } from './chats/electron-host'
-import { setNativeWebHost } from './chats/native-host'
+import { ElectronNativeWebHost } from './bot-bridge/electron-host'
+import { setNativeWebHost } from './bot-bridge/native-host'
 import { startRuntime, wakeRuntime } from './runtime'
 import { setVisualHtmlRenderer, type VisualHtmlRenderOptions, type VisualHtmlRenderResult } from './visual-capture'
 import { handleRequest, setUiHandler, setViewGuard } from './server'
@@ -413,10 +416,47 @@ ipcMain.handle('shell:openExternal', async (event, url: string) => {
   await openExternalUrl(url)
 })
 
+const dragCacheUid = typeof process.getuid === 'function' ? String(process.getuid()) : 'user'
+const nativeFileDrag = createNativeFileDragManager({
+  cacheRoot: join(app.getPath('temp'), `aexus-bot-drag-${dragCacheUid}`),
+  resolveEndpoint: (location) => withCaller(operatorContext(), () => fileEndpoint(location, false)),
+  readEndpointBytes: async (endpoint, maxBytes) =>
+    withCaller(operatorContext(), async () => {
+      const info = await downloadInfo(endpoint)
+      if (!Number.isFinite(info.bytes) || info.bytes <= 0 || info.bytes > maxBytes) {
+        throw new Error('Image exceeds maximum drag size')
+      }
+      const chunks: Buffer[] = []
+      let offset = 0
+      while (offset < info.bytes) {
+        const part = await downloadChunk(endpoint, offset, info.modifiedAt)
+        const buf = Buffer.from(part.data, 'base64')
+        if (!buf.length) break
+        chunks.push(buf)
+        offset += buf.length
+        if (offset > maxBytes) throw new Error('Image exceeds maximum drag size')
+      }
+      return Buffer.concat(chunks)
+    }),
+  iconFactory: nativeImage,
+})
+ipcMain.handle('desktop:prepare-image-drag', async (event, request) => {
+  if (!trusted(event)) throw new Error('Untrusted IPC sender')
+  return nativeFileDrag.prepare(request)
+})
+ipcMain.on('desktop:start-image-drag', (event, request) => {
+  if (!trusted(event)) return
+  const result = nativeFileDrag.start(event.sender, request)
+  // On macOS, beginDraggingSessionWithItems is non-blocking; only notify renderer immediately on failure.
+  if (!result.ok && !event.sender.isDestroyed()) {
+    event.sender.send('desktop:image-drag-end', result)
+  }
+})
+
 setFileRevealer(file=>shell.showItemInFolder(file))
 setFileOpener(file=>shell.openPath(file))
 
-const INSTANT_VIEW_KINDS = new Set(['chats', 'messages', 'news', 'settings'])
+const INSTANT_VIEW_KINDS = new Set(['library', 'messages', 'news', 'settings'])
 
 setViewGuard(async (nextKind) => {
   if (!mainWindow || !rendererReady(mainWindow.webContents)) return
@@ -732,6 +772,7 @@ app.on('before-quit', event => {
     setNativeWebHost(null)
     nativeWebHost=undefined
     offscreenRenderPool.dispose()
+    nativeFileDrag.dispose()
     releaseAppSuspensionBlocker()
     pluginDesktop?.dispose();quitting=true;app.quit()
     setTimeout(()=>app.exit(0),500).unref?.()

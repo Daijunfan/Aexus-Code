@@ -200,11 +200,11 @@
       "docs/CONVERSATION_CONTROLS.md",
       "docs/MESSAGE_COLLABORATION.md",
       "docs/MESSAGE_EXPERIENCE.md",
+      "docs/MESSAGE_MEDIA.md",
       "docs/MAGAZINE_READING.md",
       "docs/AGENT_CONTEXT.md",
       "docs/AVATARS.md",
       "docs/BOT_WORKERS.md",
-      "docs/CHATS_API.md",
       "docs/VISUAL_AND_STORAGE_API.md",
       "docs/FILES_WORKBENCH.md",
       "docs/releases/0.57.0.zh-CN.md",
@@ -229,7 +229,6 @@
       "category": "public.app-category.developer-tools",
       "identity": null,
       "icon": "build/icon.icns",
-      "extraResources": [{ "from": "build/chats-ax", "to": "chats-ax" }],
       "extendInfo": {
         "NSMicrophoneUsageDescription": "仅在你点击录音后使用麦克风。Recording starts only when you choose to record.",
         "NSCameraUsageDescription": "允许网页聊天在你同意后使用摄像头。"

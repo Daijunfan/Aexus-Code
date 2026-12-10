@@ -554,8 +554,8 @@ export function EmployeeForm({
               <StorageHostBadge
                 location={cloudSelected ? 'remote' : 'local'}
                 hostId={employee.hostId}
-                hostName={selectedHost?.name ?? employee.remote?.host}
-                os={selectedHost?.os}
+                hostName={selectedHost?.name ?? employee.nativeOrigin?.host ?? employee.remote?.host}
+                os={selectedHost?.os ?? employee.nativeOrigin?.os}
                 distribution={selectedHost?.distribution}
                 executionKind={employee.kind ?? 'worker'}
                 path={employee.cwd}
@@ -902,8 +902,8 @@ export function EmployeeForm({
             current={{
               kind: cloudSelected ? 'remote' : 'local',
               hostId: employee.hostId,
-              hostName: selectedHost?.name ?? employee.remote?.host,
-              os: selectedHost?.os,
+              hostName: selectedHost?.name ?? employee.nativeOrigin?.host ?? employee.remote?.host,
+              os: selectedHost?.os ?? employee.nativeOrigin?.os,
               directory: employee.cwd,
               executionKind: employee.kind ?? 'worker',
             }}

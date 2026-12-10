@@ -122,9 +122,10 @@ export const LibraryShelfGrid = memo(
         return [{ key: props.currentFolderId, label: '', cards: props.displayedRootCards }];
       }
       const defs: Array<{ key: ShelfFolderCard['section']; label: string }> = [
-        { key: 'workspaces', label: lt('Workspaces', '工作空间') },
-        { key: 'messages', label: lt('Chats & Channels', '会话与频道') },
-        { key: 'hosts', label: lt('Cloud Hosts', '云主机') },
+        { key: 'hosts', label: lt('Hosts & Devices', '主机与设备') },
+        { key: 'workspaces', label: lt('Workspaces', '员工工作区') },
+        { key: 'groups', label: lt('Groups', '群组目录') },
+        { key: 'channels', label: lt('Channels', '频道归档') },
       ];
       return defs
         .map((def) => ({

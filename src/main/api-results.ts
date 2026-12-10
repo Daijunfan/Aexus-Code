@@ -19,14 +19,28 @@ function page(id:string,result:{text:string;command:string},offset:number,limit:
  while(JSON.stringify({ok:true,data:value}).length>18_000){end=offset+Math.floor((end-offset)*0.75);value=makePage()}
  return value
 }
+type InlineImagePayload={mimeType:string;data:string;kind?:string;[key:string]:unknown}
+export function isInlineImagePayload(value:unknown):value is InlineImagePayload{
+ if(!value||typeof value!=='object'||Array.isArray(value))return false
+ const record=value as Record<string,unknown>
+ return record.kind!=='workspace-pdf-page'&&record.kind!=='channel-messages'&&
+  typeof record.data==='string'&&record.data.length>0&&
+  typeof record.mimeType==='string'&&/^image\/(png|jpeg|gif|webp)$/i.test(record.mimeType)
+}
 export function boundedApiResult(context:RequestContext,command:string,value:unknown):unknown{
- const result=value as {data?:ChannelFetchPage|WorkspacePdfImage},channel=result?.data
- if(channel?.kind==='workspace-pdf-page'){const {data,...page}=channel;const metadata={...result,data:page};return {...result,nativeMetadata:boundTextResult(context,command,metadata)}}
- if(channel?.kind==='channel-messages'&&channel.mode==='images'){
+ const result=value as {data?:ChannelFetchPage|WorkspacePdfImage|InlineImagePayload},channel=result?.data
+ if(channel?.kind==='workspace-pdf-page'){const {data,...page}=channel as WorkspacePdfImage;const metadata={...result,data:page};return {...result,nativeMetadata:boundTextResult(context,command,metadata)}}
+ if(channel?.kind==='channel-messages'&&(channel as ChannelFetchPage).mode==='images'){
   // Page the text metadata separately while nativeToolResult still emits every original image.
-  const metadata={...result,data:{...channel,messages:channel.messages.map(message=>({...message,images:message.images?.map(({data,...image})=>image)}))}}
+  const pageData=channel as ChannelFetchPage
+  const metadata={...result,data:{...pageData,messages:pageData.messages.map(message=>({...message,images:message.images?.map(({data,...image})=>image)}))}}
   const bounded=boundTextResult(context,command,metadata)
   return bounded===metadata?value:{...result,nativeMetadata:bounded}
+ }
+ if(isInlineImagePayload(channel)){
+  const {data:_data,...imageMeta}=channel
+  const metadata={...result,data:imageMeta}
+  return {...result,nativeMetadata:boundTextResult(context,command,metadata)}
  }
  return boundTextResult(context,command,value)
 }

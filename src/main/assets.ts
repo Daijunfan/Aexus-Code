@@ -3,6 +3,7 @@ import {assetHost,localAssetHost} from './asset-hosts'
 import {channelEngine} from './channel-engines'
 import {getChannelStorage} from './channel-storage'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import {APP_HOME} from '../shared/core-paths'
 import {directoryName} from '../shared/directory-names'
@@ -24,7 +25,7 @@ import {assetIndex} from './asset-index'
 import {invalidateLibraryOverview} from './library'
 
 type Call=(command:string,args:Record<string,unknown>)=>Promise<any>
-export type AssetMount={host?:AssetHost;id:string;name:string;label:string;root:string;scope:Omit<FileLocation,'path'>;owner:AssetOwner;remote?:boolean;lazyRemote?:boolean;readOnly?:boolean;participantIds?:string[];members?:Record<string,string>;memberOwners?:Record<string,AssetOwner>;kind?:string}
+export type AssetMount={host?:AssetHost;id:string;name:string;label:string;root:string;scope:Omit<FileLocation,'path'>;owner:AssetOwner;remote?:boolean;lazyRemote?:boolean;lazyLocal?:boolean;readOnly?:boolean;participantIds?:string[];members?:Record<string,string>;memberOwners?:Record<string,AssetOwner>;kind?:string}
 const operator=requireAppAdministrator
 const folder=(id:string,name:string,children:AssetNode[]=[]):AssetNode=>({id,name,directory:true,locked:true,children})
 const mountNode=(mount:AssetMount):AssetNode=>({...folder(mount.id,mount.name),host:mount.host,label:mount.label,kind:mount.kind,storage:mount.remote?'remote':'local',owner:mount.owner,readOnly:mount.readOnly,location:{asset:mount.id,path:'.'},children:undefined})
@@ -88,11 +89,13 @@ export function assetCatalog(){
   return add({id:ref,name:workspace.folderName,label:item.name,root:workspace.root,scope:{conversation:ref},...(workspace.storage?.kind==='remote'?{remote:true,host:assetHost({mode:'cloud',hostId:workspace.storage.hostId})}:{}),owner:{view:'Messages',label:item.name,conversation:ref,conversationName:item.name},kind,...(kind==='group'?{participantIds:workspace.members.map(member=>member.employeeId)}:{}),members:Object.fromEntries(workspace.members.filter(member=>member.directory).map(member=>[member.directory!,member.employeeId])),memberOwners:Object.fromEntries(workspace.members.filter(member=>member.directory).map(member=>[member.directory!,{view:'Messages',label:item.name+' / '+member.name,conversation:ref,conversationName:item.name,employee:member.employeeId,employeeName:member.name,avatar:sessionById.get(member.employeeId)?.avatar,color:sessionById.get(member.employeeId)?.color}]))})
  }
  const aliasedChannelIds=new Set(all('SELECT alias FROM channel_aliases').map(row=>String(row.alias)))
- const groups=catalog().groups.map(item=>{const node=conversation('group',item);const published=add({id:'published:group:'+item.id,name:'Published',label:item.name+' / Published',root:groupMediaPath(item.id),scope:{group:item.id},kind:'published',owner:{view:'Messages',label:item.name,conversation:'group:'+item.id},readOnly:true});published.external=true;node.children=[published];return node}),channels=all('SELECT id,name FROM channels').filter(item=>!aliasedChannelIds.has(String(item.id))||hasLegacyChannelWorkspaceFiles(String(item.id))).map(item=>conversation('channel',{id:String(item.id),name:String(item.name)}))
+ const groups=catalog().groups.filter(item=>!item.bot).map(item=>{const node=conversation('group',item);const published=add({id:'published:group:'+item.id,name:'Published',label:item.name+' / Published',root:groupMediaPath(item.id),scope:{group:item.id},kind:'published',owner:{view:'Messages',label:item.name,conversation:'group:'+item.id},readOnly:true});published.external=true;node.children=[published];return node}),channels=all('SELECT id,name FROM channels').filter(item=>!aliasedChannelIds.has(String(item.id))||hasLegacyChannelWorkspaceFiles(String(item.id))).map(item=>conversation('channel',{id:String(item.id),name:String(item.name)}))
  const directNodes=store.sessions.filter(card=>!card.deleting&&fs.existsSync(directMediaRoot(card.id))).map(card=>add({id:'published:direct:'+card.id,name:card.title,label:card.title+' (Private chat media)',root:directMediaRoot(card.id),scope:{},kind:'published',owner:{view:'Messages',label:card.title+' / Private chat',employee:card.id,employeeName:card.title,avatar:card.avatar,color:card.color},readOnly:true}))
- const hostNodes=listCloudHosts().filter(host=>!host.vm||host.vm.access==='ssh').map(host=>add({id:'host:'+host.id,name:host.name,label:`${host.name} (${host.host})`,root:host.defaultDirectory,scope:{hostId:host.id},kind:'cloud-host',owner:{view:'Hosts',label:host.name},host:{id:host.id,name:host.name,kind:'remote',os:host.os,distribution:host.distribution},remote:true,lazyRemote:true}))
+ const localHost=localAssetHost(),localHome=os.homedir(),localHostName=process.platform==='darwin'?'This Mac':process.platform==='win32'?'This PC':'This Machine'
+ const localHostNode=add({id:'host:local',name:localHostName,label:`${localHostName} (${localHome})`,root:localHome,scope:{hostId:'local'},kind:'local-host',owner:{view:'Hosts',label:localHostName},host:{...localHost,id:'local',name:localHostName},remote:false,lazyRemote:true,lazyLocal:true})
+ const hostNodes=[localHostNode,...listCloudHosts().filter(host=>!host.vm||host.vm.access==='ssh').map(host=>add({id:'host:'+host.id,name:host.name,label:`${host.name} (${host.host})`,root:host.defaultDirectory,scope:{hostId:host.id},kind:'cloud-host',owner:{view:'Hosts',label:host.name},host:{id:host.id,name:host.name,kind:'remote',os:host.os,distribution:host.distribution},remote:true,lazyRemote:true}))]
  const messageFolders=[folder('groups','Groups',groups),folder('channels','Channels',channels),...(directNodes.length?[folder('direct','Private Chats',directNodes)]:[])]
- const value={tree:folder('root','Workspaces',[folder('agents','Agents',agents),folder('messages','Messages',messageFolders),folder('hosts','Cloud Hosts',hostNodes)]),mounts}
+ const value={tree:folder('root','Workspaces',[folder('agents','Agents',agents),folder('messages','Messages',messageFolders),folder('hosts','Hosts',hostNodes)]),mounts}
  cachedCatalogEntry={key:cacheKey,value}
  return value
 }
@@ -100,6 +103,7 @@ export function assetLocation(id:string,value?:string){
  operator();const parsed=assetReference(id,value);id=parsed.asset;value=parsed.path;const store=readStore()
  if(id==='shared')return {shared:true,path:value}
  if(id.startsWith('published:direct:')){const empId=id.slice(17),root=directMediaRoot(empId);if(!fs.existsSync(root))throw Error('Private media folder no longer exists');return {local:true,path:workspacePath(root,value)}}
+ if(id==='host:local')return {hostId:'local',path:value}
  if(id.startsWith('host:')){const hostId=id.slice(5);getCloudHost(hostId);return {hostId,path:value}}
  if(id.startsWith('published:group:'))return {group:id.slice(16),path:value}
  if(id.startsWith('published:channel:')){
@@ -278,8 +282,13 @@ export async function assetRequest(command:string,args:Record<string,any>,call:C
   const offset=args.offset??0,limit=args.limit??500,prefix=extra.slice(offset,offset+limit),physicalOffset=Math.max(0,offset-extra.length),physicalLimit=Math.max(1,limit-prefix.length)
   let result:any
   try{
-   if(mount.remote){const data=await call('assets.file',{id,operation:'list',path:value,hidden:args.hidden}),items=data.entries.filter((entry:any)=>!skip.includes(entry.path));result={entries:items.slice(physicalOffset,physicalOffset+physicalLimit),total:items.length}}
-   else result=await assetIndex.children(id,{path:value,hidden:args.hidden,offset:physicalOffset,limit:physicalLimit,exclude:skip,sort:args.sort})
+   if(mount.remote||mount.lazyLocal){
+    const data=await call('assets.file',{id,operation:'list',path:value,hidden:args.hidden})
+    let items=data.entries.filter((entry:any)=>!skip.includes(entry.path))
+    if(args.sort==='modified')items=items.sort((a:any,b:any)=>Number(!!b.directory)-Number(!!a.directory)||(b.modifiedAt??0)-(a.modifiedAt??0)||a.name.localeCompare(b.name))
+    else if(args.sort==='size')items=items.sort((a:any,b:any)=>Number(!!b.directory)-Number(!!a.directory)||(b.bytes??0)-(a.bytes??0)||a.name.localeCompare(b.name))
+    result={entries:items.slice(physicalOffset,physicalOffset+physicalLimit),total:items.length}
+   }else result=await assetIndex.children(id,{path:value,hidden:args.hidden,offset:physicalOffset,limit:physicalLimit,exclude:skip,sort:args.sort})
   }catch(error){if(!mount.remote&&!fs.existsSync(mount.root)&&value==='.')result={entries:[],total:0};else throw error}
   const entries:AssetNode[]=result.entries.map((entry:any)=>{const owner=mount.memberOwners?.[entry.path.split('/')[0]]??mount.owner;return {id:assetNodeId(id,entry.path),name:entry.name,label:mount.memberOwners?.[entry.path]?.employeeName,directory:entry.directory,kind:entry.directory?(mount.members?.[entry.path]?'member':undefined):assetFileKind(entry.name),locked:!!mount.members?.[entry.path]||!!mount.readOnly,readOnly:mount.readOnly,host:mount.host,storage:mount.remote?'remote':'local',symlink:entry.symlink,bytes:entry.bytes,modifiedAt:entry.modifiedAt,location:{asset:id,path:entry.path},owner}})
   const total=extra.length+result.total
@@ -296,6 +305,8 @@ export async function assetRequest(command:string,args:Record<string,any>,call:C
   if(id.startsWith('published:direct:')){
    if(!['list','read','image','info','chunk'].includes(operation))throw Error('This collection is read-only')
    fs.mkdirSync(mount.root,{recursive:true});result=workspaceFiles(mount.root,operation==='image'?'read-image':operation==='info'?'copy-info':operation==='chunk'?'copy-read':operation,{...parameters,length:262144})
+  }else if(id==='host:local'){
+   result=workspaceFiles(mount.root,operation==='image'?'read-image':operation==='info'?'copy-info':operation==='chunk'?'copy-read':operation,{...parameters,length:262144})
   }else if(id.startsWith('host:')){
    result=await call('host.files',{id:id.slice(5),operation,...parameters})
   }
@@ -316,7 +327,7 @@ async function browseAssets(args:Record<string,any>,catalog:Catalog,scope:QueryS
  }
  await assetIndex.prepare(catalog.mounts,inventory)
  if(root==='root'){
-  const candidates=catalog.mounts.flatMap(mount=>scope.employee?(mount.kind!=='published'&&mount.kind!=='cloud-host'?[...(mount.owner.employee===scope.employee||mount.kind==='group'&&scope.sharedConversations.includes(mount.owner.conversation!)?[mountNode(mount)]:[]),...memberNodes(mount).filter(node=>node.owner?.employee===scope.employee)]:[]):mount.kind==='published'||(mount.kind==='cloud-host'&&scope.view!=='Hosts')?[]:[mountNode(mount)])
+  const candidates=catalog.mounts.flatMap(mount=>scope.employee?(mount.kind!=='published'&&mount.kind!=='cloud-host'&&mount.kind!=='local-host'?[...(mount.owner.employee===scope.employee||mount.kind==='group'&&scope.sharedConversations.includes(mount.owner.conversation!)?[mountNode(mount)]:[]),...memberNodes(mount).filter(node=>node.owner?.employee===scope.employee)]:[]):mount.kind==='published'||((mount.kind==='cloud-host'||mount.kind==='local-host')&&scope.view!=='Hosts')?[]:[mountNode(mount)])
   const matching=candidates.filter(node=>owns(node.owner,scope)&&(!scope.host||node.host?.id===scope.host)).sort((a,b)=>(a.owner?.view??'').localeCompare(b.owner?.view??'')||assetTitleForSort(a).localeCompare(assetTitleForSort(b)))
   const [entries,status]=await Promise.all([assetIndex.counts(matching.slice(offset,offset+limit),args.hidden,scope),assetIndex.status()])
   return {entries,total:matching.length,nextOffset:offset+limit<matching.length?offset+limit:null,parent:folder('root','Your file library'),breadcrumbs:[{id:'root',name:'All spaces'}],indexing:status.indexing,errors:status.errors}

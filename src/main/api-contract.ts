@@ -33,6 +33,7 @@ export function validateApiArguments(command:string,args:Record<string,unknown>)
  throw apiError('INVALID_ARGUMENTS',command,'Invalid or forbidden arguments: they do not match the published schema; no operation was dispatched',{
   issues,fields:Object.keys((definition.inputSchema.properties??{}) as object),
   ...(command==='chat.create'?{hint:'Provide name and members when creating a group conversation.'}:{}),
+  ...(['direct.post','direct.send','chat.post','chat.send'].includes(command)&&issues?.some(issue=>issue.path.startsWith('/args/layout'))?{hint:'layout accepts a preset shorthand string ("grid-3x3", "grid-2x2", "row", "hero", "masonry", "strip", "auto"), a flat object ({ preset, columns, placement, captions }), or { placement, gallery, blocks, groups }. Read core/message-media for examples.'}:{}),
   ...(command.startsWith('session.')?{hint:'Use employee for a stable employee ID where supported, or id for a live session ID. Read session.status to obtain sessionId. Message content uses text, not prompt.'}:{}),
   recovery:{command:'api.describe',args:{command}}
  })

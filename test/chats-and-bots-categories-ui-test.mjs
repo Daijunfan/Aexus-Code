@@ -213,9 +213,18 @@ try {
   const rail = dPage.locator('.chats-category-row[data-chats-category-scope="all"]')
   await expect(rail).toBeVisible({ timeout: 12_000 })
 
-  // Assert single row (NO .chats-mode-row, ONLY 1 .chats-category-row)
+  // Assert single row (NO .chats-mode-row, ONLY 1 .chats-category-row) and ZERO inline edit ('...') buttons inside pills
   assert.equal(await dPage.locator('.chats-mode-row').count(), 0, 'Desktop: must have ZERO .chats-mode-row')
   assert.equal(await dPage.locator('.chats-category-row').count(), 1, 'Desktop: must have exactly ONE .chats-category-row')
+  assert.equal(await rail.locator('.chats-category-chip-more').count(), 0, 'Chats: must have ZERO inline ... edit buttons inside category pills')
+  await rail.locator('[data-chats-subpage="web"]').click()
+  await dPage.waitForTimeout(180)
+  assert.equal(await rail.locator('.chats-category-chip button').count(), await rail.locator('.chats-category-chip').count(), 'Chats: each category chip must contain strictly 1 button (no inline edit trigger)')
+  const webPad = await rail.locator('[data-chats-subpage="web"]').evaluate((el) => {
+    const cs = getComputedStyle(el)
+    return [parseFloat(cs.paddingLeft), parseFloat(cs.paddingRight)]
+  })
+  assert.ok(Math.abs(webPad[0] - webPad[1]) < 0.5, `Chats selected pill padding must be symmetrical, got ${webPad}`)
 
   // In "All", verify Web AI chats, Web AI group, Cloud Bots, AND Boards are ALL together in ONE unified sidebar!
   await rail.locator('.chats-category-all').click()
@@ -241,6 +250,10 @@ try {
   const gptPill = rail.locator('.chats-category-pill', { hasText: 'gpt' })
   await expect(gptPill).toHaveAttribute('data-selected', 'true')
   await expect(gptPill.locator('small')).toHaveText('4')
+  assert.equal(await rail.locator('.chats-category-chip-more').count(), 0, 'Chats custom selected pill must have ZERO inline ... button')
+  assert.equal(await rail.locator('.chats-category-chip button').count(), await rail.locator('.chats-category-chip').count(), 'Chats custom category chip must contain strictly 1 button')
+  await dPage.waitForTimeout(200)
+  await rail.screenshot({ path: path.join(SHOT_DIR, `${TAG}-07-chats-bar-closeup-gpt-light.png`) })
   await expect(dPage.locator('.chats-unified-list')).toContainText('GPT Multi-Send')
   await expect(dPage.locator('.chats-unified-list')).toContainText('GPT Strategy')
   await expect(dPage.locator('.chats-unified-list')).toContainText(dotGroup.name)
@@ -342,8 +355,39 @@ try {
   await expect(membershipDialog).toHaveCount(0)
 
   // Click Groups tab -> verify BOTH Core Team (group) AND Alice (private chat) are inside Groups!
-  const groupsChip = dPage.locator('.message-category-bar [data-sort-key="type:groups"] .message-category-select')
+  const botsBar = dPage.locator('.message-category-bar')
+  const privateChip = botsBar.locator('[data-sort-key="type:private"] .message-category-select')
+  await privateChip.click()
+  await dPage.waitForTimeout(200)
+  assert.equal(await botsBar.locator('.message-category-options').count(), 0, 'Bots: must have ZERO inline ... edit buttons inside category pills')
+  assert.equal(await botsBar.locator('.message-category-chip button').count(), await botsBar.locator('.message-category-chip').count(), 'Bots: each category chip must contain strictly 1 button')
+  const privPad = await privateChip.evaluate((el) => {
+    const cs = getComputedStyle(el)
+    return [parseFloat(cs.paddingLeft), parseFloat(cs.paddingRight)]
+  })
+  assert.ok(Math.abs(privPad[0] - privPad[1]) < 0.5, `Bots selected pill padding must be symmetrical, got ${privPad}`)
+  await botsBar.screenshot({ path: path.join(SHOT_DIR, `${TAG}-08-bots-bar-closeup-private-light.png`) })
+
+  // Create a custom Bots category to verify custom pills also have zero inline ... buttons and symmetrical padding
+  await dPage.locator('#message-folder-add').click()
+  const botCatDialog = dPage.getByRole('dialog', { name: 'Create category', exact: true })
+  await botCatDialog.locator('[name="conversation-folder-name"]').fill('Research')
+  await botCatDialog.getByRole('checkbox', { name: 'Include Alice', exact: true }).check()
+  await botCatDialog.getByRole('button', { name: 'Create category', exact: true }).click()
+  await expect(botCatDialog).toHaveCount(0)
+  await dPage.waitForTimeout(200)
+  assert.equal(await botsBar.locator('.message-category-options').count(), 0, 'Bots custom category must have ZERO inline ... button')
+  assert.equal(await botsBar.locator('.message-category-chip button').count(), await botsBar.locator('.message-category-chip').count(), 'Bots custom chip must have strictly 1 button')
+  await botsBar.screenshot({ path: path.join(SHOT_DIR, `${TAG}-09-bots-bar-closeup-custom-light.png`) })
+  // Right-click custom category -> Delete category
+  await botsBar.locator('.message-category-select', { hasText: 'Research' }).click({ button: 'right' })
+  await dPage.getByRole('menuitem', { name: 'Delete category', exact: true }).click()
+  await expect(botsBar.locator('.message-category-select', { hasText: 'Research' })).toHaveCount(0)
+
+  const groupsChip = botsBar.locator('[data-sort-key="type:groups"] .message-category-select')
   await groupsChip.click()
+  await dPage.waitForTimeout(180)
+  assert.equal(await botsBar.locator('.message-category-options').count(), 0, 'Bots Groups selected pill must have ZERO inline ... button')
   await expect(dPage.locator(`.message-contacts [data-conversation-key="group:${botGroup.id}"]`)).toBeVisible()
   await expect(dPage.locator(`.message-contacts [data-conversation-key="employee:${emp1.id}"]`)).toBeVisible()
   await expect(dPage.locator(`.message-contacts [data-conversation-key="employee:${emp2.id}"]`)).toHaveCount(0)

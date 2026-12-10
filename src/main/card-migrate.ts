@@ -38,7 +38,7 @@ import {
   type WorkspaceMemoryFile,
 } from './clone-context'
 import { readRemoteWorkspaceMemory, rollbackRemoteCloneWorkspace, writeRemoteClonedContext } from './clone-remote'
-import { cloudHostTarget, getCloudHost, listCloudHosts } from './cloud-hosts'
+import { cloudHostDisplayName, cloudHostTarget, getCloudHost, listCloudHosts } from './cloud-hosts'
 import { checkCloudNative } from './cloud-native'
 import { materializeLegacyDirectAttachments } from './direct-messages'
 import { engineModels } from './engine-models'
@@ -105,14 +105,7 @@ function principalOwnerKey(): string {
   return p.kind === 'operator' ? 'operator' : p.employeeId
 }
 
-function hostNameFor(hostId?: string, fallback?: string): string | undefined {
-  if (!hostId) return fallback
-  try {
-    return getCloudHost(hostId).name
-  } catch {
-    return fallback ?? hostId
-  }
-}
+const hostNameFor = cloudHostDisplayName
 
 function sameEndpointLocation(a: MigrationEndpoint, b: MigrationEndpoint): boolean {
   if (a.kind !== b.kind) return false

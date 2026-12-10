@@ -42,6 +42,16 @@ export function LibraryDialogs({
 
   if (!folderDialog) return null;
 
+  const isTrashRemote = folderDialog.kind === 'trash-remote';
+  const isRemoteDir = Boolean(folderDialog.node?.directory);
+  const dialogTitle = isTrashRemote
+    ? isRemoteDir
+      ? lt('Delete Remote Folder', '删除云端文件夹')
+      : lt('Delete Remote File', '删除云端文件')
+    : folderDialog.kind === 'mkdir'
+      ? lt('New Folder', '新建文件夹')
+      : lt('Rename', '重命名');
+
   return createPortal(
     <div
       className="library-modal-backdrop"
@@ -59,20 +69,15 @@ export function LibraryDialogs({
         className="library-modal-card library-folder-dialog"
         role="dialog"
         aria-modal="true"
-        aria-label={
-          folderDialog.kind === 'mkdir'
-            ? lt('New Folder', '新建文件夹')
-            : lt('Rename', '重命名')
-        }
+        data-library-dialog-kind={folderDialog.kind}
+        aria-label={dialogTitle}
         onSubmit={(e) => {
           e.preventDefault();
           void onSubmitFolderDialog(folderDialog, folderValue);
         }}
       >
         <div className="library-folder-dialog-header">
-          <h2>
-            {folderDialog.kind === 'mkdir' ? lt('New Folder', '新建文件夹') : lt('Rename', '重命名')}
-          </h2>
+          <h2>{dialogTitle}</h2>
           <button
             type="button"
             className="library-folder-dialog-close"
@@ -83,33 +88,59 @@ export function LibraryDialogs({
             ×
           </button>
         </div>
-        <input
-          autoFocus
-          required
-          placeholder={
-            folderDialog.kind === 'mkdir'
-              ? lt('Folder name', '文件夹名称')
-              : lt('New name', '新名称')
-          }
-          value={folderValue}
-          onFocus={(e) => {
-            if (folderDialog.kind === 'rename' && !folderDialog.node?.directory) {
-              const dot = e.target.value.lastIndexOf('.');
-              if (dot > 0) {
-                e.target.setSelectionRange(0, dot);
-                return;
-              }
+        {folderDialog.remoteHostName && (
+          <div className="library-dialog-remote-notice" data-remote-dialog-notice="true">
+            <span>
+              {lt(
+                `Cloud host: ${folderDialog.remoteHostName} — changes apply directly to the remote server`,
+                `云端主机：${folderDialog.remoteHostName} · 该操作将直接作用于远程服务器`,
+              )}
+            </span>
+          </div>
+        )}
+        {isTrashRemote ? (
+          <p className="library-dialog-confirm-copy">
+            {lt(
+              `Move "${folderDialog.node?.name || folderDialog.initialValue}" to trash on cloud host "${folderDialog.remoteHostName || 'Remote'}"?`,
+              `确定将「${folderDialog.node?.name || folderDialog.initialValue}」移入云端主机「${folderDialog.remoteHostName || '云端'}」的回收站吗？`,
+            )}
+          </p>
+        ) : (
+          <input
+            autoFocus
+            required
+            placeholder={
+              folderDialog.kind === 'mkdir'
+                ? lt('Folder name', '文件夹名称')
+                : lt('New name', '新名称')
             }
-            e.target.select();
-          }}
-          onChange={(e) => setFolderValue(e.target.value)}
-        />
+            value={folderValue}
+            onFocus={(e) => {
+              if (folderDialog.kind === 'rename' && !folderDialog.node?.directory) {
+                const dot = e.target.value.lastIndexOf('.');
+                if (dot > 0) {
+                  e.target.setSelectionRange(0, dot);
+                  return;
+                }
+              }
+              e.target.select();
+            }}
+            onChange={(e) => setFolderValue(e.target.value)}
+          />
+        )}
         <div className="library-folder-dialog-actions">
-          <button type="button" className="btn" onClick={onCloseFolderDialog}>
+          <button type="button" className="btn" disabled={busyAction} onClick={onCloseFolderDialog}>
             {lt('Cancel', '取消')}
           </button>
-          <button type="submit" className="btn primary" disabled={busyAction || !folderValue.trim()}>
-            {lt('Confirm', '确认')}
+          <button
+            type="submit"
+            className={`btn ${isTrashRemote ? 'danger' : 'primary'}`}
+            data-library-dialog-confirm="true"
+            disabled={busyAction || (!isTrashRemote && !folderValue.trim())}
+          >
+            {isTrashRemote
+              ? lt('Delete on Cloud Host', '确认云端删除')
+              : lt('Confirm', '确认')}
           </button>
         </div>
       </form>

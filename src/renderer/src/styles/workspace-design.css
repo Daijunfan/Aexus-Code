@@ -94,7 +94,7 @@
 .team-content>.team-subviews [role=tab][aria-selected=true],.plan-view-tabs>button[aria-selected=true],.plan-view-tabs>button[aria-selected=true]:hover{background:var(--accent);border-color:var(--accent);color:var(--button-ink);box-shadow:none}
 .team-content>.team-subviews [role=tab][aria-selected=true]>.codicon,.plan-view-tabs>button[aria-selected=true]>.codicon{color:inherit}
 .board-category-bar .message-category-all[aria-pressed=true],.board-category-bar .message-category-chip[data-selected=true]{background:var(--accent);border-color:var(--accent);color:var(--button-ink)}
-.board-category-bar .message-category-chip[data-selected=true] :is(.message-category-select,.message-category-options){color:var(--button-ink)}
+.board-category-bar .message-category-chip[data-selected=true] .message-category-select{color:var(--button-ink)}
 .board-roster-row[data-focused=true]{--fg:var(--button-ink);--fg-dim:var(--button-ink);--fg-faint:var(--button-ink);background:var(--accent);border-color:var(--accent);color:var(--button-ink)}
 
 .board-roster-row[data-focused=true] .board-roster-status[data-working=true]{background:var(--button-ink);box-shadow:0 0 0 3px color-mix(in srgb,var(--button-ink) 18%,transparent)}
@@ -103,7 +103,6 @@
 .plan-view .plan-filter-bar{background:var(--bg-elev);border-radius:12px;padding:8px 12px}
 .plan-view .plan-pagination{background:var(--bg-elev);border-radius:8px;padding:6px 10px}
 
-.board-category-bar .message-category-chip[data-selected=true] .message-category-options:hover{background:color-mix(in srgb,var(--button-ink) 15%,transparent);color:var(--button-ink)}
 .agent-board-panel,.workers-view .worker-board-panel{border-radius:20px}
 
 .message-sidebar{container:message-directory / inline-size}

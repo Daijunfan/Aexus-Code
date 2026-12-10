@@ -102,7 +102,6 @@ export function installApp({source,target='/Applications/Aexus Bot.app',home=pro
         path.join(repoRoot,'out'),
         path.join(repoRoot,'dist'),
         path.join(repoRoot,'build','cli'),
-        path.join(repoRoot,'build','chats-ax'),
         path.join(repoRoot,'build','plugins'),
         path.join(repoRoot,'artifacts','cache'),
       ]){

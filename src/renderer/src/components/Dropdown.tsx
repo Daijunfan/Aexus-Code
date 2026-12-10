@@ -26,7 +26,7 @@ export function Dropdown({
   const picker=useRef<HTMLDivElement>(null),[placement,setPlacement]=useState({minWidth:width,maxWidth:width,marginLeft:0})
   useLayoutEffect(()=>{
     const el=picker.current;if(!open||!el)return
-    const surface=el.closest('.conversation-dialog')
+    const surface=el.closest('.conversation-dialog, .message-workspace')
     const place=()=>{
       const box=el.getBoundingClientRect(),bounds=surface?.getBoundingClientRect(),scale=el.offsetWidth?box.width/el.offsetWidth:1
       const left=Math.max(8,(bounds?.left??0)+8),right=Math.min(innerWidth-8,(bounds?.right??innerWidth)-8),size=Math.min(Math.max(width*scale,box.width),right-left)

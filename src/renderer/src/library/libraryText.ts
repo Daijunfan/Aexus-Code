@@ -75,10 +75,10 @@ export function alignUtf16Index(str: string, rawIndex: number, preferForward = f
 }
 
 /**
- * UTF-16 surrogate-pair-safe string slice/truncation so boundary lone surrogates
- * are never produced.
+ * UTF-16 surrogate-pair-safe length-bounded truncation (`maxLen` first, optional `start`).
+ * Distinct from `chat/utf16Safe.ts`'s `sliceUtf16Safe(text, start, end)` index-slice API.
  */
-export function sliceUtf16Safe(str: string, maxLen: number, start = 0): string {
+export function truncateUtf16Safe(str: string, maxLen: number, start = 0): string {
   if (typeof str !== 'string' || !str) return '';
   if (!Number.isFinite(maxLen) || maxLen <= 0) return '';
   const len = str.length;

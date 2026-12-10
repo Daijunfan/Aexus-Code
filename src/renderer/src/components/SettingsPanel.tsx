@@ -12,6 +12,7 @@ import { LibraryAccessDialog } from './LibraryAccessDialog'
 import { CloudHostModal } from '../library/CloudHostModal'
 import { api } from '../api'
 import { logoutWeb } from '../web/transport'
+import { resolveEmployeeHost } from '../../../shared/employee-host'
 import type { CloudHost } from '../../../shared/remote'
 import { isClientMac } from '../utils/clientPlatform'
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
@@ -43,14 +44,12 @@ import {
 } from '../../../shared/preferences'
 import '../styles/view-preferences.css'
 import '../styles/creation-forms.css'
-import '../styles/settings-library-craft.css'
 import '../styles/settings-studio.css'
 
-const LazyLibraryView = lazy(() => import('./LibraryView').then((m) => ({ default: m.LibraryView })))
 const LazySchedulesView = lazy(() => import('./SettingsSchedulesView').then((m) => ({ default: m.SettingsSchedulesView })))
 
-const viewLabels: Record<PresentationView, string> = { chats: 'Chats', messages: 'Bots', news: 'Channels' }
-const viewIcons: Record<PresentationView, string> = { chats: 'comment-discussion', messages: 'robot', news: 'broadcast' }
+const viewLabels: Record<PresentationView, string> = { library: 'Library', messages: 'Bots', news: 'Channels' }
+const viewIcons: Record<PresentationView, string> = { library: 'library', messages: 'robot', news: 'broadcast' }
 const neutralThemes = THEMES.filter((theme) => !COLOR_THEMES.some((color) => color === theme))
 type EmployeeDefaults = Pick<Preferences, 'defaultPermissionMode' | 'employeeWorkspacesRoot'>
 const employeeDefaults: EmployeeDefaults = {
@@ -89,10 +88,9 @@ export function SettingsPanel({
   const [hostModal, setHostModal] = useState<{ open: boolean; host?: CloudHost | null }>({ open: false })
   const [hostAccessOpen, setHostAccessOpen] = useState<{ open: boolean; hostId?: string }>({ open: false })
   const [licenseText, setLicenseText] = useState<string | null>(null)
-  const [mode, setMode] = useState<'appearance' | 'schedules' | 'library'>(() =>
-    currentView.settings === 'library' ? 'library' : currentView.settings === 'schedules' ? 'schedules' : 'appearance',
+  const [mode, setMode] = useState<'appearance' | 'schedules'>(() =>
+    currentView.settings === 'schedules' ? 'schedules' : 'appearance',
   )
-  const [manualLibraryTab, setManualLibraryTab] = useState(false)
   const [activeSection, setActiveSection] = useState<SectionId>('appearance')
   const modeRef = useRef(mode)
   modeRef.current = mode
@@ -103,8 +101,7 @@ export function SettingsPanel({
   const licenseSection = useRef<HTMLDetailsElement>(null)
 
   useEffect(() => {
-    setManualLibraryTab(false)
-    setMode(currentView.settings === 'library' ? 'library' : currentView.settings === 'schedules' ? 'schedules' : 'appearance')
+    setMode(currentView.settings === 'schedules' ? 'schedules' : 'appearance')
   }, [currentView.settings, currentView.revision])
 
   useEffect(() => {
@@ -407,20 +404,14 @@ export function SettingsPanel({
   }
 
   const openGeneralSettings = () => {
-    setManualLibraryTab(false)
     setMode('appearance')
     setActiveSection('appearance')
     body.current?.scrollTo({ top: 0, behavior: 'instant' })
   }
   const openSchedulesTab = () => {
-    setManualLibraryTab(false)
     setMode('schedules')
   }
-  const openLibraryTab = () => {
-    setManualLibraryTab(true)
-    setMode('library')
-  }
-  const totalTabs = 3
+  const totalTabs = 2
   const moveTab = (event: React.KeyboardEvent, index: number) => {
     if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
     event.preventDefault()
@@ -432,10 +423,8 @@ export function SettingsPanel({
           : (index + (event.key === 'ArrowRight' ? 1 : -1) + totalTabs) % totalTabs
     if (next === 0) {
       openGeneralSettings()
-    } else if (next === 1) {
-      openSchedulesTab()
     } else {
-      openLibraryTab()
+      openSchedulesTab()
     }
     tabs.current?.querySelectorAll<HTMLButtonElement>('[role=tab]')[next]?.focus()
   }
@@ -470,10 +459,6 @@ export function SettingsPanel({
     : uiText('Ctrl + to zoom in, Ctrl − to zoom out, Ctrl 0 to reset. Applies to text, controls and terminals.')
   const zoomPercent = Math.round(((draft.pageZoom - 0.75) / (1.5 - 0.75)) * 100)
   const previewAvatars = useMemo(() => enabledCharacters.slice(0, 5), [enabledCharacters])
-
-  const libraryViewProp = manualLibraryTab
-    ? { ...currentView, settings: undefined, librarySection: undefined, libraryHostId: undefined, libraryQuery: undefined }
-    : currentView
 
   return (
     <div
@@ -530,7 +515,7 @@ export function SettingsPanel({
             className="settings-view-tabs"
             role="tablist"
             aria-label={uiText('Settings')}
-            style={{ gridTemplateColumns: 'repeat(3, minmax(96px, auto))' }}
+            style={{ gridTemplateColumns: 'repeat(2, minmax(110px, auto))' }}
           >
             <button
               id="settings-tab-general"
@@ -559,20 +544,6 @@ export function SettingsPanel({
             >
               <Icon name="clock" />
               <span>{uiText('Schedules')}</span>
-            </button>
-            <button
-              id="settings-tab-library"
-              data-settings-tab="library"
-              type="button"
-              role="tab"
-              aria-controls="settings-library-panel"
-              aria-selected={mode === 'library'}
-              tabIndex={mode === 'library' ? 0 : -1}
-              onClick={openLibraryTab}
-              onKeyDown={(event) => moveTab(event, 2)}
-            >
-              <Icon name="library" />
-              <span>{uiText('Library')}</span>
             </button>
           </div>
 
@@ -646,23 +617,6 @@ export function SettingsPanel({
                 store={store}
                 keepBackgroundTasksRunning={draft.keepBackgroundTasksRunning}
                 onToggleBackgroundTasks={(enabled) => auto.update({ keepBackgroundTasksRunning: enabled })}
-              />
-            </Suspense>
-          </div>
-        ) : mode === 'library' ? (
-          <div
-            id="settings-library-panel"
-            className="settings-library-host"
-            role="tabpanel"
-            aria-labelledby="settings-tab-library"
-          >
-            <Suspense fallback={null}>
-              <LazyLibraryView
-                store={store}
-                view={libraryViewProp}
-                act={act}
-                active={true}
-                embeddedInSettings={true}
               />
             </Suspense>
           </div>
@@ -782,7 +736,7 @@ export function SettingsPanel({
                       </span>
                       <div>
                         <h3>{uiText('Color scheme')}</h3>
-                        <p>{uiText('Applies across Chats, Bots, and Channels')}</p>
+                        <p>{uiText('Applies across Library, Bots, and Channels')}</p>
                       </div>
                     </div>
                     <div className="settings-card-actions">
@@ -1292,49 +1246,89 @@ export function SettingsPanel({
                             <span>{uiText(hostsLoading ? 'Refreshing…' : 'Refresh')}</span>
                           </button>
                         </div>
-                        {hostsLoading && cloudHosts.length === 0 ? (
-                          <div className="settings-hosts-empty">{uiText('Loading cloud hosts…')}</div>
-                        ) : cloudHosts.length === 0 ? (
-                          <div className="settings-hosts-empty">
-                            <Icon name="server" />
-                            <span>{uiText('No cloud hosts configured yet.')}</span>
-                          </div>
-                        ) : (
-                          <ul className="settings-cloud-hosts-list">
-                            {cloudHosts.map((host) => (
-                              <li key={host.id} className="settings-cloud-host-row" data-settings-host-id={host.id}>
-                                <span
-                                  className={`settings-host-dot${host.status?.connected ? ' is-connected' : ''}`}
-                                  aria-hidden="true"
-                                />
-                                <div className="settings-host-meta">
-                                  <strong>{host.name}</strong>
-                                  <small>
-                                    {host.host}
-                                    {host.port && host.port !== 22 ? `:${host.port}` : ''} · {host.os}
-                                    {host.status?.connected ? ` · ${uiText('Connected')}` : ''}
-                                  </small>
+                        {(() => {
+                          const activeEmployees = store.sessions.filter((c) => !c.deleting)
+                          const localCount = activeEmployees.filter((c) => !resolveEmployeeHost(c, cloudHosts).isCloud).length
+                          const countByHostId = new Map<string, number>()
+                          for (const c of activeEmployees) {
+                            const info = resolveEmployeeHost(c, cloudHosts)
+                            if (info.isCloud && info.hostId) {
+                              countByHostId.set(info.hostId, (countByHostId.get(info.hostId) ?? 0) + 1)
+                            }
+                          }
+                          const isZhHosts = language === 'zh-CN'
+                          return (
+                            <>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', marginBottom: 8 }}>
+                                <span className="settings-host-emp-count">
+                                  <Icon name="device-desktop" />
+                                  <span>
+                                    {isZhHosts ? `本机 · ${localCount} 名员工` : `Local · ${localCount} ${localCount === 1 ? 'employee' : 'employees'}`}
+                                  </span>
+                                </span>
+                                <span className={`settings-host-emp-count${activeEmployees.length - localCount > 0 ? ' has-workers' : ''}`}>
+                                  <Icon name="server" />
+                                  <span>
+                                    {isZhHosts
+                                      ? `云端 · ${activeEmployees.length - localCount} 名员工`
+                                      : `Cloud · ${activeEmployees.length - localCount} ${activeEmployees.length - localCount === 1 ? 'employee' : 'employees'}`}
+                                  </span>
+                                </span>
+                              </div>
+                              {hostsLoading && cloudHosts.length === 0 ? (
+                                <div className="settings-hosts-empty">{uiText('Loading cloud hosts…')}</div>
+                              ) : cloudHosts.length === 0 ? (
+                                <div className="settings-hosts-empty">
+                                  <Icon name="server" />
+                                  <span>{uiText('No cloud hosts configured yet.')}</span>
                                 </div>
-                                <div className="settings-cloud-host-actions">
-                                  <button
-                                    type="button"
-                                    className="settings-secondary-btn"
-                                    onClick={() => setHostAccessOpen({ open: true, hostId: host.id })}
-                                  >
-                                    {uiText('Permissions')}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="settings-secondary-btn"
-                                    onClick={() => setHostModal({ open: true, host })}
-                                  >
-                                    {uiText('Configure')}
-                                  </button>
-                                </div>
-                              </li>
-                            ))}
-                          </ul>
-                        )}
+                              ) : (
+                                <ul className="settings-cloud-hosts-list">
+                                  {cloudHosts.map((host) => {
+                                    const empCount = countByHostId.get(host.id) ?? 0
+                                    return (
+                                      <li key={host.id} className="settings-cloud-host-row" data-settings-host-id={host.id}>
+                                        <span
+                                          className={`settings-host-dot${host.status?.connected ? ' is-connected' : ''}`}
+                                          aria-hidden="true"
+                                        />
+                                        <div className="settings-host-meta">
+                                          <strong style={{ display: 'inline-flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
+                                            <span>{host.name}</span>
+                                            <span className={`settings-host-emp-count${empCount > 0 ? ' has-workers' : ''}`}>
+                                              {isZhHosts ? `${empCount} 名员工` : `${empCount} ${empCount === 1 ? 'employee' : 'employees'}`}
+                                            </span>
+                                          </strong>
+                                          <small>
+                                            {host.host}
+                                            {host.port && host.port !== 22 ? `:${host.port}` : ''} · {host.os}
+                                            {host.status?.connected ? ` · ${uiText('Connected')}` : ''}
+                                          </small>
+                                        </div>
+                                        <div className="settings-cloud-host-actions">
+                                          <button
+                                            type="button"
+                                            className="settings-secondary-btn"
+                                            onClick={() => setHostAccessOpen({ open: true, hostId: host.id })}
+                                          >
+                                            {uiText('Permissions')}
+                                          </button>
+                                          <button
+                                            type="button"
+                                            className="settings-secondary-btn"
+                                            onClick={() => setHostModal({ open: true, host })}
+                                          >
+                                            {uiText('Configure')}
+                                          </button>
+                                        </div>
+                                      </li>
+                                    )
+                                  })}
+                                </ul>
+                              )}
+                            </>
+                          )
+                        })()}
                       </div>
                     )}
                   </div>

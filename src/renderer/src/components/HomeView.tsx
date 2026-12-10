@@ -9,7 +9,7 @@ import { hubEntityKey, hubEntitySummaryLabel, type HubEntityRef } from '../../..
 import { employeeReady, type Session, type Store, type StoredSession } from '../../../shared/types'
 import type { PluginDescriptor } from '../../../shared/plugins'
 import { api } from '../api'
-import type { ChatsSubpage, ViewState } from '../../../shared/view'
+import type { ViewState } from '../../../shared/view'
 import { mergePreferences, presentationForView } from '../../../shared/preferences'
 import { ApplicationLauncher } from './ApplicationLauncher'
 import { useDialogFocus } from '../office/useDialogFocus'
@@ -41,7 +41,7 @@ const EmployeeForm = lazy(() => import('../office/OfficeForms').then((m) => ({ d
 type Action = (cmd: string, args?: Record<string, unknown>, propagateError?: boolean) => Promise<any>
 
 type NavTarget =
-  | { kind: 'chats'; chatsSubpage?: ChatsSubpage; chatId?: string }
+  | { kind: 'library'; librarySection?: ViewState['librarySection']; libraryHostId?: string }
   | { kind: 'messages'; employee?: string; chatId?: string }
   | { kind: 'news'; channelId?: string; sourceId?: string; chatId?: string }
   | { kind: 'hub'; ref: HubEntityRef; crossJump?: boolean }
@@ -50,13 +50,11 @@ const MAX_NAV_HISTORY = 30
 const MODAL_EXIT_MS = 135
 
 function extractNavTarget(view: ViewState): NavTarget | null {
-  if (view.kind === 'chats') {
-    const chatsSubpage: ChatsSubpage =
-      view.chatsSubpage === 'dot-grok' || view.chatsSubpage === 'board' ? view.chatsSubpage : 'web'
+  if (view.kind === 'library') {
     return {
-      kind: 'chats',
-      chatsSubpage,
-      ...(chatsSubpage === 'dot-grok' && view.chatId ? { chatId: view.chatId } : {}),
+      kind: 'library',
+      librarySection: view.librarySection ?? 'files',
+      ...(view.libraryHostId ? { libraryHostId: view.libraryHostId } : {}),
     }
   }
   if (view.kind === 'messages') {
@@ -79,10 +77,8 @@ function extractNavTarget(view: ViewState): NavTarget | null {
 
 function navTargetKey(target: NavTarget): string {
   if (target.kind === 'hub') return `hub:${hubEntityKey(target.ref)}`
-  if (target.kind === 'chats') {
-    const subpage: ChatsSubpage =
-      target.chatsSubpage === 'dot-grok' || target.chatsSubpage === 'board' ? target.chatsSubpage : 'web'
-    return subpage === 'dot-grok' && target.chatId ? `chats:${subpage}:${target.chatId}` : `chats:${subpage}`
+  if (target.kind === 'library') {
+    return `library:${target.librarySection ?? 'files'}:${target.libraryHostId ?? ''}`
   }
   if (target.kind === 'news') {
     if (target.chatId) return `news:bot:${target.chatId}`
@@ -93,7 +89,7 @@ function navTargetKey(target: NavTarget): string {
   return 'messages:root'
 }
 
-function navTargetDomain(target: NavTarget): 'chats' | 'library' | 'messages' | 'news' {
+function navTargetDomain(target: NavTarget): 'library' | 'messages' | 'news' {
   if (target.kind === 'hub') {
     if (target.ref.kind === 'library') return 'library'
     if (target.ref.channelId || target.ref.conversation.startsWith('channel:')) return 'news'
@@ -193,9 +189,9 @@ export const HomeView = memo(function HomeView({
   const inSettings = view.kind === 'settings'
   const inSettingsRef = useRef(inSettings)
   inSettingsRef.current = inSettings
-  const inSettingsLibrary = view.kind === 'settings' && view.settings === 'library'
-  const inSettingsLibraryRef = useRef(inSettingsLibrary)
-  inSettingsLibraryRef.current = inSettingsLibrary
+  const inLibraryView = view.kind === 'library'
+  const inLibraryViewRef = useRef(inLibraryView)
+  inLibraryViewRef.current = inLibraryView
   const libraryNavRef = useRef({ canBack: false, canForward: false })
   const lastNavWasLibraryRef = useRef(false)
   const navSnapshotRef = useRef<{
@@ -297,9 +293,7 @@ export const HomeView = memo(function HomeView({
   const syncNavState = useCallback(() => {
     const { entries, index } = navHistoryRef.current
     const settingsOpen = inSettingsRef.current || Boolean(document.querySelector('.view-preferences-panel'))
-    const inLibrary =
-      inSettingsLibraryRef.current ||
-      Boolean(document.querySelector('.view-preferences-panel[data-settings-mode="library"] .settings-library-host'))
+    const inLibrary = !settingsOpen && inLibraryViewRef.current
     const canBack = index > 0 || (inLibrary && libraryNavRef.current.canBack) || settingsOpen
     const canForward =
       (index >= 0 && index < entries.length - 1) || (inLibrary && libraryNavRef.current.canForward)
@@ -356,7 +350,7 @@ export const HomeView = memo(function HomeView({
 
   useEffect(() => {
     syncNavState()
-  }, [activeMode, inSettings, inSettingsLibrary, syncNavState])
+  }, [activeMode, inSettings, inLibraryView, syncNavState])
 
   // Listen for fine-grained HubEntityRef location reports from Library (documents/pages) & Mission (pages/schedules).
   useEffect(() => {
@@ -478,7 +472,8 @@ export const HomeView = memo(function HomeView({
     syncNavState()
   }, [
     view.kind,
-    view.chatsSubpage,
+    view.librarySection,
+    view.libraryHostId,
     view.employee,
     view.chatId,
     view.channelId,
@@ -491,14 +486,8 @@ export const HomeView = memo(function HomeView({
       if (target.kind === 'hub') {
         return hubEntitySummaryLabel(target.ref, language === 'zh-CN')
       }
-      if (target.kind === 'chats') {
-        if (target.chatsSubpage === 'dot-grok') {
-          return target.chatId ? (groups.find((g) => g.id === target.chatId)?.name ?? uiText('Cloud Bots')) : uiText('Cloud Bots')
-        }
-        if (target.chatsSubpage === 'board') {
-          return uiText('Board')
-        }
-        return uiText('Chats')
+      if (target.kind === 'library') {
+        return uiText('Library')
       }
       if (target.kind === 'news') {
         if (target.chatId) {
@@ -534,9 +523,7 @@ export const HomeView = memo(function HomeView({
     (delta: -1 | 1) => {
       const state = navHistoryRef.current
       const settingsPanel = document.querySelector<HTMLElement>('.view-preferences-panel')
-      const inLibrary =
-        inSettingsLibraryRef.current ||
-        Boolean(document.querySelector('.view-preferences-panel[data-settings-mode="library"] .settings-library-host'))
+      const inLibrary = !settingsPanel && !inSettingsRef.current && inLibraryViewRef.current
       if (inLibrary) {
         const allowLibraryStep =
           delta < 0
@@ -568,18 +555,12 @@ export const HomeView = memo(function HomeView({
 
       if (target.kind === 'hub') {
         void openHubEntity(target.ref, { mode: 'jump', recordHistory: false })
-      } else if (target.kind === 'chats') {
-        if (target.chatsSubpage === 'dot-grok') {
-          void act('view.open', {
-            kind: 'chats',
-            chatsSubpage: 'dot-grok',
-            ...(target.chatId ? { chatId: target.chatId } : {}),
-          })
-        } else if (target.chatsSubpage === 'board') {
-          void act('view.select', { id: 'chats', chatsSubpage: 'board' })
-        } else {
-          void act('view.select', { id: 'chats', chatsSubpage: 'web' })
-        }
+      } else if (target.kind === 'library') {
+        void act('view.open', {
+          kind: 'library',
+          librarySection: target.librarySection ?? 'files',
+          ...(target.libraryHostId ? { libraryHostId: target.libraryHostId } : {}),
+        })
       } else if (target.kind === 'news') {
         if (target.chatId) {
           void act('view.open', {
@@ -684,14 +665,6 @@ export const HomeView = memo(function HomeView({
         if (isEditableKeyboardTarget(event.target)) return
         const delta: -1 | 1 = event.key === '[' ? -1 : 1
         if (settingsPanel) {
-          const isSettingsLib = settingsPanel.dataset.settingsMode === 'library'
-          if (
-            isSettingsLib &&
-            !window.dispatchEvent(new CustomEvent('shell:history-hotkey', { cancelable: true, detail: { delta } }))
-          ) {
-            event.preventDefault()
-            return
-          }
           if (delta === -1) {
             event.preventDefault()
             closeSettingsCleanly()
@@ -712,14 +685,6 @@ export const HomeView = memo(function HomeView({
         if (el?.closest('[data-sort-start], [aria-keyshortcuts*="Alt+Arrow"]')) return
         const delta: -1 | 1 = event.key === 'ArrowLeft' ? -1 : 1
         if (settingsPanel) {
-          const isSettingsLib = settingsPanel.dataset.settingsMode === 'library'
-          if (
-            isSettingsLib &&
-            !window.dispatchEvent(new CustomEvent('shell:history-hotkey', { cancelable: true, detail: { delta } }))
-          ) {
-            event.preventDefault()
-            return
-          }
           if (delta === -1) {
             event.preventDefault()
             closeSettingsCleanly()
@@ -849,13 +814,11 @@ export const HomeView = memo(function HomeView({
   const handleCloseShortcuts = useCallback(() => closeShortcuts(), [closeShortcuts])
 
   const returnLabel =
-    view.returnTo?.kind === 'chats'
-      ? 'Back to Chats'
-      : view.returnTo?.kind === 'library'
-        ? 'Back to Library'
-        : view.returnTo?.kind === 'news'
-          ? 'Back to Channels'
-          : 'Back to Bots'
+    view.returnTo?.kind === 'library'
+      ? 'Back to Library'
+      : view.returnTo?.kind === 'news'
+        ? 'Back to Channels'
+        : 'Back to Bots'
 
   useDialogFocus('.office-panel', !!panel || !!cloning)
   const lastEmployee =

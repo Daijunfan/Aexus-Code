@@ -1,6 +1,7 @@
 import '../styles/bots-command-craft.css'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { Block, Item, Session, StoredSession } from '../../../shared/types'
+import { formatHostLabel, resolveEmployeeHost } from '../../../shared/employee-host'
 import { ENGINE_DEFINITIONS, engineDefinition } from '../../../shared/engines'
 import { api } from '../api'
 import { Icon } from '../components/Icon'
@@ -365,6 +366,9 @@ export function AgentLivePeekDrawer({
               <small>
                 {liveSession?.busy ? presence.detail || uiText('Thinking now') : uiText('Idle')}
                 {employee?.engine ? ` · ${engineDefinition(employee.engine).label}` : ''}
+                {employee
+                  ? ` · ${formatHostLabel(resolveEmployeeHost(employee), { isZh: interfaceLanguage() === 'zh-CN', includeCloudPrefix: true })}`
+                  : ''}
               </small>
             </div>
           </div>

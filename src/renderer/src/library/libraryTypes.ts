@@ -21,9 +21,10 @@ export type AccessDialogState = {
 } | null;
 
 export type FolderDialogState = {
-  kind: 'mkdir' | 'rename';
+  kind: 'mkdir' | 'rename' | 'trash-remote';
   node?: AssetNode;
   initialValue: string;
+  remoteHostName?: string;
 } | null;
 
 export type ToastState = {

@@ -42,7 +42,7 @@ export async function openClaude(context:EngineStart){
     catch(error){return {isError:true,content:[{type:'text' as const,text:(error as Error).message}]}}
   }
   const discussion=createSdkMcpServer({name:'aexus_bot',tools:[
-    tool(DISCUSSION_TOOL.name,DISCUSSION_TOOL.description,{conversationType:z.enum(['group']),conversationId:z.string(),messageId:z.string(),text:z.string().min(1).max(2000)},invoke(invokeDiscussionTool)),
+    tool(DISCUSSION_TOOL.name,DISCUSSION_TOOL.description,{conversationType:z.enum(['group']),conversationId:z.string(),messageId:z.string(),text:z.string().min(1).max(2000),mentions:z.array(z.string().min(1)).max(200).optional()},invoke(invokeDiscussionTool)),
     tool(DOCUMENTATION_TOOL.name,DOCUMENTATION_TOOL.description,{operation:z.enum(['identity','index','document','describe']),document:z.string().optional(),command:z.string().optional()},invoke(invokeDocumentationTool)),
     tool(API_TOOL.name,API_TOOL.description,{command:z.string().min(1),args:z.object({}).passthrough().optional()},invoke(invokeApiTool))
   ]})

@@ -207,15 +207,12 @@
  font-size:11px;
  font-weight:550;
 }
-.message-sidebar .message-category-chip[data-builtin=true]>.message-category-select{
- padding:0 6.5px;
+.message-sidebar .message-category-chip>.message-category-select{
+ padding:0 10px;
  font-size:11px;
 }
-.message-sidebar .message-category-chip[data-builtin=true][data-selected=true]>.message-category-select{
- padding:0 2px 0 8px;
-}
-.message-sidebar .message-category-chip:not([data-builtin=true])>.message-category-select{
- padding:0 2px 0 8px;
+.message-sidebar .message-category-chip[data-builtin=true]>.message-category-select{
+ padding:0 9px;
 }
 .message-sidebar .message-category-chip>button{
  height:100%;
@@ -271,8 +268,7 @@
 @media(min-width:1101px){
  .message-sidebar .message-category-tabs{padding:0;}
  .message-sidebar .message-category-tabs[data-overflow-right="true"]{padding-right:16px;}
- .message-sidebar .message-category-chip[data-builtin=true]>.message-category-select{padding:0 6.5px;gap:3px;font-size:11px;}
- .message-sidebar .message-category-chip[data-builtin=true][data-selected=true]>.message-category-select{padding:0 2px 0 8px;}
+ .message-sidebar .message-category-chip[data-builtin=true]>.message-category-select{padding:0 9px;gap:3px;font-size:11px;}
  .message-sidebar .message-category-add{width:26px;height:26px;}
 }
 /* 3. Conversation List Rows: High-Density Telegram 2-Line Rows, Water Ripple & Tactile Press */

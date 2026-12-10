@@ -173,7 +173,8 @@ export function AssetGallery({
     [error, setError] = useState(''),
     [size, setSizeState] = useState(() => {
       try {
-        const n = Number(localStorage.getItem('avalon.file-icon-size'));
+        const raw = localStorage.getItem('aexus.file-icon-size') ?? localStorage.getItem('avalon.file-icon-size');
+        const n = Number(raw);
         return n >= 130 && n <= 230 ? n : 170;
       } catch {
         return 170;
@@ -187,7 +188,7 @@ export function AssetGallery({
   const setSize = (n: number) => {
     setSizeState(n);
     try {
-      localStorage.setItem('avalon.file-icon-size', String(n));
+      localStorage.setItem('aexus.file-icon-size', String(n));
     } catch {
       /* Ignore storage failure. */
     }

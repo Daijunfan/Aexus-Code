@@ -3,7 +3,6 @@ import {SnapshotEncoder,snapshotCommand} from '../../shared/snapshot-wire'
 import {apiReadOnly} from '../../shared/api-effects'
 import {mediaResponse} from '../media-response'
 import {mediaAvailable,closeMedia} from '../media'
-import {resolveChatsAttachment} from '../chats'
 import {Readable as NodeReadable,pipeline} from 'node:stream'
 import {rendererDirectory} from '../resources'
 import http from 'node:http'
@@ -121,7 +120,7 @@ export async function startWebServer(options:Options={}){
         if(!['GET','HEAD','POST','OPTIONS'].includes(req.method??''))throw failure('Unsupported method',405)
         if(req.method==='POST')throw failure('Plugin RPC requires the authenticated parent Core channel',403)
         res.setHeader('access-control-allow-origin',req.headers.origin??origin)
-        res.setHeader('vary','Origin');res.setHeader('access-control-allow-methods','GET, HEAD, POST, OPTIONS')
+        res.setHeader('vary','Origin');res.setHeader('access-control-allow-methods','GET, HEAD, OPTIONS')
         res.setHeader('access-control-allow-headers','content-type')
         if(req.method==='OPTIONS'){res.writeHead(204);res.end();return}
         if(url.pathname===`/${pluginId}/_agents-bridge.js`){res.writeHead(200,{'content-type':'application/javascript; charset=utf-8','cache-control':'no-store'});res.end(pluginBridge(pluginId));return}
@@ -152,7 +151,7 @@ export async function startWebServer(options:Options={}){
       if(url.pathname.startsWith('/api/')){
         const requestId=String(req.headers['x-request-id']??randomUUID())
         if(!/^[\w-]{1,100}$/.test(requestId))throw failure('Invalid request ID')
-        if((url.pathname==='/api/download'||url.pathname.startsWith('/api/media/')||url.pathname.startsWith('/api/chats-attachments/'))&&['GET','HEAD'].includes(req.method??'')&&!req.headers['x-agents-client'])req.headers['x-agents-client']=url.searchParams.get('client')??''
+        if((url.pathname==='/api/download'||url.pathname.startsWith('/api/media/'))&&['GET','HEAD'].includes(req.method??'')&&!req.headers['x-agents-client'])req.headers['x-agents-client']=url.searchParams.get('client')??''
         const current=auth.context(req,requestId)
         if(url.pathname.startsWith('/api/media/')){
           const id=url.pathname.slice('/api/media/'.length),grant=mediaSessions.get(id)
@@ -162,16 +161,6 @@ export async function startWebServer(options:Options={}){
           res.setHeader('cross-origin-resource-policy','same-origin');res.writeHead(response.status,Object.fromEntries(response.headers))
           if(!response.body){res.end();return}
           const source=NodeReadable.fromWeb(response.body as any);trackStream(res,valid,()=>{source.destroy();res.end()});pipeAuthorized(source,res,valid);return
-        }
-        if(url.pathname.startsWith('/api/chats-attachments/')&&(req.method==='GET'||req.method==='HEAD')){
-          if(!isAppAdministrator(current.context.principal))throw failure('Only the user or Secretary may read Chats attachments',403)
-          const storedName=decodeURIComponent(url.pathname.slice('/api/chats-attachments/'.length))
-          let resolved:{fullPath:string;mimeType:string;name:string}
-          try{resolved=resolveChatsAttachment(storedName,{allowAbsolute:false})}catch{throw failure('Attachment not found',404)}
-          const data=fs.readFileSync(resolved.fullPath)
-          res.writeHead(200,{'content-type':resolved.mimeType,'content-length':String(data.length),'cache-control':'no-store','x-content-type-options':'nosniff','cross-origin-resource-policy':'same-origin'})
-          if(req.method==='HEAD')res.end();else res.end(data)
-          return
         }
         if(url.pathname==='/api/download'&&req.method==='GET'){
           if(!isAppAdministrator(current.context.principal))throw failure('Only the user may download a file',403)
@@ -201,7 +190,7 @@ export async function startWebServer(options:Options={}){
         const pluginView=request.cmd==='plugin.call'&&request.args?.viewId?grants.get(String(request.args.viewId)):undefined
         if(request.cmd==='plugin.call'&&request.args?.viewId&&(!pluginView||pluginView.session!==current.session||pluginView.clientId!==current.context.clientId||pluginView.plugin!==request.args.id||pluginView.workspace!==request.args.workspace||!pluginWindows().some(view=>view.id===request.args!.viewId)))throw failure('Plugin view does not belong to this authenticated client',403)
         if(url.pathname==='/api/follow'){
-          if(!['session.follow','chats.follow','bot.follow'].includes(request.cmd))throw failure('Only session.follow, chats.follow or bot.follow is allowed here')
+          if(!['session.follow','bot.follow'].includes(request.cmd))throw failure('Only session.follow or bot.follow is allowed here')
           const token=req.headers.authorization?.replace(/^Bearer /,'')??fs.readFileSync(path.join(APP_HOME,'control.token'),'utf8').trim()
           const upstream=net.connect(SOCKET_PATH)
           const valid=()=>{try{if(current.session)return auth.valid(current.session);authenticate(token);return true}catch{return false}}
@@ -241,13 +230,13 @@ export async function startWebServer(options:Options={}){
       if(!actual.startsWith(base+path.sep))throw failure('Resource outside renderer',403)
       const csp="default-src 'self'; script-src 'self'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' https: data: blob:; media-src 'self' blob:; font-src 'self' data:; connect-src 'self'; frame-src 'self'; frame-ancestors 'none'; base-uri 'self'; object-src 'none'"
       res.writeHead(200,{'content-type':mime[path.extname(file)]??'application/octet-stream','cache-control':file.endsWith('index.html')?'no-cache':'public, max-age=3600','x-content-type-options':'nosniff','content-security-policy':csp})
-      if(req.method==='HEAD')res.end();else pipeline(fs.createReadStream(file),res,()=>res.destroy())
+      if(req.method==='HEAD')res.end();else pipeline(fs.createReadStream(file),res,err=>{if(err&&!res.destroyed)res.destroy()})
     }catch(error){if(!res.headersSent)json(res,{ok:false,error:(error as Error).message,code:(error as any).code??'REQUEST_FAILED'},(error as any).status??400);else res.destroy()}
   })
   server.requestTimeout=30000;server.headersTimeout=10000
   server.on('connection',socket=>{sockets.add(socket);socket.on('close',()=>sockets.delete(socket))})
   const wss=new WebSocketServer({noServer:true,maxPayload:2*1024*1024})
-  const WS_COALESCE_MS=50
+  const WS_COALESCE_MS=16
   const WS_RING_CAPACITY=512
   const WS_SOFT_BACKPRESSURE_BYTES=2*1024*1024
   const WS_HARD_BACKPRESSURE_BYTES=16*1024*1024
@@ -267,7 +256,14 @@ export async function startWebServer(options:Options={}){
     if(channel==='session:patch'&&payload?.sessionId)return 'session:patch:'+payload.sessionId
     if((channel==='session:message'||channel==='session:codex'||channel==='session:agent')&&payload?.sessionId)return channel+':'+payload.sessionId
     if(channel==='terminal:data'&&payload?.id)return 'terminal:data:'+payload.id
+    if(channel==='bot:stream'&&(payload?.kind==='delta'||payload?.kind==='chunk')&&payload?.botId){
+      return `bot:stream:${payload.kind}:${payload.botId}:${payload.messageId ?? ''}`
+    }
     return null
+  }
+  const isStreamBarrier=(channel:string,payload:any):boolean=>{
+    if(channel==='bot:stream'&&payload?.kind&&payload.kind!=='delta'&&payload.kind!=='chunk')return true
+    return false
   }
   const isSheddableChannel=(channel:string)=>channel==='session:message'||channel==='session:codex'||channel==='session:agent'||channel==='session:context-event'||channel==='terminal:data'
   server.on('upgrade',(req,socket,head)=>{
@@ -323,6 +319,8 @@ export async function startWebServer(options:Options={}){
           }
         }
         const enqueue=(channel:string,payload:any,seq:number)=>{
+          const barrier=isStreamBarrier(channel,payload)
+          if(barrier&&queue.length>0)flush()
           const key=coalesceKey(channel,payload)
           if(key&&keyIndex.has(key)){
             const idx=keyIndex.get(key)!
@@ -335,6 +333,16 @@ export async function startWebServer(options:Options={}){
               queue[idx]={channel,payload:{...payload,resync:true},seq}
             }else if(channel==='session:patch'&&prev.payload?.closed){
               queue[idx]={channel,payload:prev.payload,seq}
+            }else if(channel==='bot:stream'&&(payload?.kind==='delta'||payload?.kind==='chunk')){
+              queue[idx]={
+                channel,
+                payload:{
+                  ...prev.payload,
+                  ...payload,
+                  ...(typeof prev.payload?.delta==='string'&&typeof payload?.delta==='string'?{delta:prev.payload.delta+payload.delta}:{}),
+                },
+                seq,
+              }
             }else{
               queue[idx]={channel,payload,seq}
             }
@@ -342,7 +350,17 @@ export async function startWebServer(options:Options={}){
             if(key)keyIndex.set(key,queue.length)
             queue.push({channel,payload,seq})
           }
-          if(!flushTimer){flushTimer=setTimeout(flush,WS_COALESCE_MS);flushTimer.unref()}
+          // Leading-edge flush for immediate 0ms streaming feedback when idle, plus barrier flushes for terminal events.
+          if(barrier||(!flushTimer&&ws.bufferedAmount<WS_SOFT_BACKPRESSURE_BYTES)){
+            flush()
+            if(!barrier&&!flushTimer){
+              flushTimer=setTimeout(flush,WS_COALESCE_MS)
+              flushTimer.unref()
+            }
+          }else if(!flushTimer){
+            flushTimer=setTimeout(flush,WS_COALESCE_MS)
+            flushTimer.unref()
+          }
         }
         const baselineSeq=eventSeq
         send({type:'ready',seq:baselineSeq})

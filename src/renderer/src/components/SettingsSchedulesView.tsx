@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { ChannelView } from '../../../shared/channels'
 import { isBotChannel, type ChatGroupView } from '../../../shared/chat-groups'
+import { formatHostLabel, resolveEmployeeHost } from '../../../shared/employee-host'
 import type { ScheduleRule, ScheduleRun, ScheduledJob } from '../../../shared/scheduler'
 import type { Engine, Store } from '../../../shared/types'
 import { api } from '../api'
@@ -8,6 +9,8 @@ import { interfaceLanguage, translate as uiText, useI18n } from '../i18n'
 import { AppSelect } from './AppSelect'
 import { EmployeePortrait } from './EmployeePortrait'
 import { Icon } from './Icon'
+import { EmployeeHostBadge } from './StorageHostBadge'
+import { useCloudHosts } from './useCloudHosts'
 import '../styles/settings-schedules.css'
 
 type StatusFilter = 'all' | 'active' | 'paused'
@@ -174,6 +177,8 @@ export function SettingsSchedulesView({
   onToggleBackgroundTasks?: (enabled: boolean) => void
 }) {
   useI18n()
+  const isZh = interfaceLanguage() === 'zh-CN'
+  const { hostById } = useCloudHosts(true)
   const isMacDesktop = api.platform === 'macos'
   const quitShortcut = isMacDesktop ? '⌘Q' : 'Ctrl+Q'
   const fullQuitShortcut = isMacDesktop ? '⌥⌘Q' : 'Alt+Ctrl+Q'
@@ -753,6 +758,7 @@ export function SettingsSchedulesView({
                           </div>
                           <div className="schedule-row-sub">
                             <span>{emp?.title ?? job.action.employeeId}</span>
+                            {emp && <EmployeeHostBadge employee={emp} hosts={hostById} size="xs" />}
                             <span className="schedule-model-chip">
                               {[job.action.engine, job.action.model, job.action.effort ? effortLabel(job.action.effort) : ''].filter(Boolean).join(' · ')}
                             </span>
@@ -814,7 +820,7 @@ export function SettingsSchedulesView({
                   >
                     {employees.map((emp) => (
                       <option key={emp.id} value={emp.id}>
-                        {emp.title} ({emp.engine})
+                        {emp.title} ({emp.engine} · {formatHostLabel(resolveEmployeeHost(emp, hostById), { isZh })})
                       </option>
                     ))}
                   </AppSelect>
@@ -1082,7 +1088,10 @@ export function SettingsSchedulesView({
                 </div>
                 <div className="schedule-meta-tile">
                   <small>{tr('Executor & model', '执行员工与模型')}</small>
-                  <strong>{selectedEmp?.title ?? selectedJob.action.employeeId}</strong>
+                  <strong style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                    <span>{selectedEmp?.title ?? selectedJob.action.employeeId}</span>
+                    {selectedEmp && <EmployeeHostBadge employee={selectedEmp} hosts={hostById} size="xs" />}
+                  </strong>
                   <span>{[selectedJob.action.engine, selectedJob.action.model, selectedJob.action.effort ? effortLabel(selectedJob.action.effort) : ''].filter(Boolean).join(' · ')}</span>
                 </div>
                 <div className="schedule-meta-tile">

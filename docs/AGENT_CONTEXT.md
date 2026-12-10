@@ -44,7 +44,8 @@
 | --- | --- |
 | 真实身份与职位范围 | 文档工具 `identity` |
 | 私聊、群组、引用与投递 | `core/message-collaboration`、`core/group-collaboration` |
-| 私聊/群组/频道单消息图文排版（`layout`、四/九宫格、一排多图、文前/文后、图文交替）与外刊 PDF | `core/magazine-reading` |
+| 私聊/群组/频道多图与宫格排版（`layout:"grid-3x3"`/`"grid-2x2"`、一排多图、文前/文后、图文交替；禁止拼合成大图） | `core/message-media` |
+| 外刊 PDF 阅读与原页导出 | `core/magazine-reading` |
 | 工作区、共享附件和本地/云端下载 | `core/conversation-workspaces` |
 | Dot/Grok 委派与后台连接 | `core/bot-workers` |
 | 权限、原生批准与执行主机 | `core/permissions` |

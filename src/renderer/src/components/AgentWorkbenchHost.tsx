@@ -9,6 +9,8 @@ import { EngineMark } from './EngineMark'
 import { Icon } from './Icon'
 import { MessageProfile } from './MessageView'
 import { SessionTitle } from './SessionTitle'
+import { EmployeeHostBadge } from './StorageHostBadge'
+import { useCloudHosts } from './useCloudHosts'
 
 const EmployeeProfile = lazy(() => import('./EmployeeProfile').then((m) => ({ default: m.EmployeeProfile })))
 const EngineTools = lazy(() => import('./EngineTools').then((m) => ({ default: m.EngineTools })))
@@ -47,6 +49,7 @@ export const AgentWorkbenchToolbar = memo(function AgentWorkbenchToolbar({
 }: AgentWorkbenchToolbarProps) {
   useI18n()
   const isZh = interfaceLanguage() === 'zh-CN'
+  const { hostById } = useCloudHosts(Boolean(employee.hostId))
   const cloneBusy = active.busy || !!active.approvals?.length || !!active.pendingMessages?.length
   return (
     <header className="toolbar employee-details-toolbar">
@@ -65,17 +68,13 @@ export const AgentWorkbenchToolbar = memo(function AgentWorkbenchToolbar({
       <span className="session-heading">
         <EngineMark engine={active.engine} size={20} />
         <SessionTitle title={employee.title ?? active.title} />
-        <small className="execution-badge" title={[employee.remote?.host, employee.cwd].filter(Boolean).join(' · ')}>
-          {employee.workspaceMode === 'cloud' || employee.hostId || employee.kind === 'cloud-native-worker'
-            ? employee.remote?.host
-              ? `${isZh ? '云端' : 'Cloud'} · ${employee.remote.host}`
-              : isZh
-                ? '云端'
-                : 'Cloud'
-            : isZh
-              ? '本机'
-              : 'This device'}
-        </small>
+        <EmployeeHostBadge
+          employee={employee}
+          hosts={hostById}
+          size="sm"
+          showMode
+          className="execution-badge"
+        />
       </span>
       <button
         className="employee-details"

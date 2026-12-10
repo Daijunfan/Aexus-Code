@@ -18,6 +18,53 @@ export const MEDIA_GALLERY_PRESETS = [
 ] as const
 export type MediaGalleryPreset = (typeof MEDIA_GALLERY_PRESETS)[number]
 
+const PRESET_ALIAS_MAP: Record<string, { preset: MediaGalleryPreset; columns?: number }> = {
+  '2x2': { preset: 'grid-2x2' },
+  '4-grid': { preset: 'grid-2x2' },
+  'four-grid': { preset: 'grid-2x2' },
+  quad: { preset: 'grid-2x2' },
+  '3x3': { preset: 'grid-3x3' },
+  '9-grid': { preset: 'grid-3x3' },
+  'nine-grid': { preset: 'grid-3x3' },
+  'grid-2': { preset: 'grid', columns: 2 },
+  'grid-3': { preset: 'grid', columns: 3 },
+  'grid-2x3': { preset: 'grid', columns: 3 },
+  'grid-3x2': { preset: 'grid', columns: 3 },
+  '6-grid': { preset: 'grid', columns: 3 },
+  'six-grid': { preset: 'grid', columns: 3 },
+  'grid-4': { preset: 'grid', columns: 4 },
+  album: { preset: 'auto' },
+  gallery: { preset: 'auto' },
+  carousel: { preset: 'strip' },
+  filmstrip: { preset: 'strip' },
+  'side-by-side': { preset: 'compare' },
+  vertical: { preset: 'stack' },
+}
+
+export const MEDIA_GALLERY_PRESET_INPUTS = [
+  ...MEDIA_GALLERY_PRESETS,
+  ...(Object.keys(PRESET_ALIAS_MAP) as (keyof typeof PRESET_ALIAS_MAP)[]),
+] as const
+
+function normalizePresetValue(
+  value: unknown,
+  field: string,
+): { preset: MediaGalleryPreset; defaultColumns?: number } | undefined {
+  if (value === undefined) return undefined
+  if (typeof value !== 'string') {
+    throw Error(`Invalid layout ${field}: choose one of ${MEDIA_GALLERY_PRESETS.join(', ')}`)
+  }
+  const trimmed = value.trim().toLowerCase()
+  if ((MEDIA_GALLERY_PRESETS as readonly string[]).includes(trimmed)) {
+    return { preset: trimmed as MediaGalleryPreset }
+  }
+  const alias = PRESET_ALIAS_MAP[trimmed]
+  if (alias) {
+    return { preset: alias.preset, defaultColumns: alias.columns }
+  }
+  throw Error(`Invalid layout ${field}: choose one of ${MEDIA_GALLERY_PRESETS.join(', ')}`)
+}
+
 export const MEDIA_SIZE_PRESETS = ['auto', 'xs', 'sm', 'md', 'lg', 'full'] as const
 export type MediaSizePreset = (typeof MEDIA_SIZE_PRESETS)[number]
 
@@ -83,9 +130,9 @@ export type MessageLayout = {
 
 const STYLE_PROPERTIES: Record<string, unknown> = {
   preset: {
-    enum: [...MEDIA_GALLERY_PRESETS],
+    enum: [...MEDIA_GALLERY_PRESET_INPUTS],
     description:
-      'Gallery layout: auto, single, row (1 horizontal row e.g. 3-up), grid, grid-2x2 (4-grid), grid-3x3 (9-grid), hero (lead image + supporting row), masonry, strip (horizontal scroll strip), stack (vertical editorial stack), compare (side-by-side comparison)',
+      'Gallery layout: auto (smart multi-photo album), single, row (1 horizontal row e.g. 3-up), grid, grid-2x2 (4-grid; alias 2x2/4-grid), grid-3x3 (9-grid; alias 3x3/9-grid), grid-2x3/6-grid (3-col 6-grid), hero (lead image + supporting row), masonry (natural aspect ratios), strip (horizontal scroll strip), stack (vertical editorial stack), compare (side-by-side)',
   },
   columns: {
     type: 'integer',
@@ -178,25 +225,37 @@ const MEDIA_LAYOUT_BLOCK_SCHEMA = objectSchema(
   ['kind', 'images'],
 )
 
-export const MESSAGE_LAYOUT_SCHEMA = objectSchema({
-  placement: {
-    enum: [...MEDIA_PLACEMENTS],
-    description: 'Place loose images before ("before") or after ("after", default) the message text',
-  },
-  gallery: objectSchema(STYLE_PROPERTIES),
-  blocks: {
-    type: 'array',
-    minItems: 1,
-    maxItems: 80,
-    items: { oneOf: [TEXT_BLOCK_SCHEMA, MEDIA_LAYOUT_BLOCK_SCHEMA] },
-    description: 'Ordered sequence of interleaved text and media blocks rendered inside this single message',
-  },
-  groups: {
-    type: 'object',
-    additionalProperties: MEDIA_BLOCK_SCHEMA,
-    description: 'Named inline media groups referenced from Markdown text via ![caption](attachment:group:NAME)',
-  },
-})
+export const MESSAGE_LAYOUT_SCHEMA = {
+  description:
+    'Optional visual layout for attached images. Accepts either a preset shorthand string (e.g. "grid-3x3", "grid-2x2", "row", "hero", "masonry", "strip", "auto"), a flat style object (e.g. { preset: "grid-3x3", placement: "before", captions: [...] }), or the full structured object ({ placement, gallery, blocks, groups }). Always attach original separate images in `images` rather than stitching a single collage image.',
+  oneOf: [
+    {
+      type: 'string',
+      enum: [...MEDIA_GALLERY_PRESET_INPUTS],
+      description: 'Quick gallery preset shorthand, e.g. "grid-3x3" (nine-grid), "grid-2x2" (four-grid), "row", "hero", "masonry", "strip", "compare", "stack", "auto".',
+    },
+    objectSchema({
+      placement: {
+        enum: [...MEDIA_PLACEMENTS],
+        description: 'Place loose images before ("before") or after ("after", default) the message text',
+      },
+      gallery: objectSchema(STYLE_PROPERTIES),
+      blocks: {
+        type: 'array',
+        minItems: 1,
+        maxItems: 80,
+        items: { oneOf: [TEXT_BLOCK_SCHEMA, MEDIA_LAYOUT_BLOCK_SCHEMA] },
+        description: 'Ordered sequence of interleaved text and media blocks rendered inside this single message',
+      },
+      groups: {
+        type: 'object',
+        additionalProperties: MEDIA_BLOCK_SCHEMA,
+        description: 'Named inline media groups referenced from Markdown text via ![caption](attachment:group:NAME)',
+      },
+      ...STYLE_PROPERTIES,
+    }),
+  ],
+}
 
 const STYLE_KEYS = new Set(Object.keys(STYLE_PROPERTIES))
 const GROUP_NAME_RE = /^[a-zA-Z0-9_-]{1,48}$/
@@ -226,10 +285,11 @@ function validateStyleOptions(raw: unknown, context: string): MediaStyleOptions 
     if (!STYLE_KEYS.has(key)) throw Error(`Unknown ${context} field: ${key}`)
   }
   const out: MediaStyleOptions = {}
-  const preset = checkEnum(obj.preset, MEDIA_GALLERY_PRESETS, `${context}.preset`)
-  if (preset !== undefined) out.preset = preset
+  const presetInfo = normalizePresetValue(obj.preset, `${context}.preset`)
+  if (presetInfo !== undefined) out.preset = presetInfo.preset
   const columns = checkIntRange(obj.columns, 1, 6, `${context}.columns`)
   if (columns !== undefined) out.columns = columns
+  else if (presetInfo?.defaultColumns !== undefined) out.columns = presetInfo.defaultColumns
   const size = checkEnum(obj.size, MEDIA_SIZE_PRESETS, `${context}.size`)
   if (size !== undefined) out.size = size
   const maxWidth = checkIntRange(obj.maxWidth, 120, 840, `${context}.maxWidth`)
@@ -297,21 +357,46 @@ function validateMediaSpec(raw: unknown, imageCount: number, context: string, al
 /** Validate and normalize an optional `MessageLayout` against the message's deduplicated image count. */
 export function validateMessageLayout(raw: unknown, imageCount: number): MessageLayout | undefined {
   if (raw === undefined || raw === null) return undefined
+  if (typeof raw === 'string') {
+    const presetInfo = normalizePresetValue(raw, 'preset')!
+    return {
+      gallery: {
+        preset: presetInfo.preset,
+        ...(presetInfo.defaultColumns !== undefined ? { columns: presetInfo.defaultColumns } : {}),
+      },
+    }
+  }
   if (typeof raw !== 'object' || Array.isArray(raw)) {
-    throw Error('layout must be a JSON object')
+    throw Error('layout must be a preset string (e.g. "grid-3x3") or a JSON object')
   }
   const obj = raw as Record<string, unknown>
+  const flatStyle: Record<string, unknown> = {}
   for (const key of Object.keys(obj)) {
-    if (!['placement', 'gallery', 'blocks', 'groups'].includes(key)) {
-      throw Error(`Unknown layout field: ${key}`)
+    if (['placement', 'gallery', 'blocks', 'groups'].includes(key)) continue
+    if (STYLE_KEYS.has(key)) {
+      flatStyle[key] = obj[key]
+      continue
     }
+    throw Error(`Unknown layout field: ${key}`)
   }
   const out: MessageLayout = {}
   const placement = checkEnum(obj.placement, MEDIA_PLACEMENTS, 'placement')
   if (placement !== undefined) out.placement = placement
 
-  if (obj.gallery !== undefined) {
-    const gallery = validateStyleOptions(obj.gallery, 'layout.gallery')
+  const hasFlatStyle = Object.keys(flatStyle).length > 0
+  if (obj.gallery !== undefined || hasFlatStyle) {
+    const mergedRaw =
+      obj.gallery !== undefined && hasFlatStyle
+        ? (() => {
+            if (!obj.gallery || typeof obj.gallery !== 'object' || Array.isArray(obj.gallery)) {
+              throw Error('layout.gallery must be an object')
+            }
+            return { ...flatStyle, ...(obj.gallery as Record<string, unknown>) }
+          })()
+        : obj.gallery !== undefined
+          ? obj.gallery
+          : flatStyle
+    const gallery = validateStyleOptions(mergedRaw, 'layout.gallery')
     if (Object.keys(gallery).length) out.gallery = gallery
   }
 

@@ -10,6 +10,7 @@
 .group-advanced-settings label small{font-size:11px;line-height:1.5;color:var(--fg-dim)}
 .group-advanced-settings label input{flex:none;margin:2px 0 0;accent-color:var(--accent)}
 .group-advanced-settings fieldset:disabled label{cursor:default}
+.group-advanced-settings fieldset>button{justify-self:start;margin-top:2px}
 .group-audience-note{display:flex;align-items:center;gap:5px;padding:0 3px 5px;color:var(--fg-dim);font-size:11px;line-height:1.4}
 .group-policy-switches > label{display:flex;align-items:center;justify-content:space-between;gap:16px}
 .group-policy-switches > label > span{flex:1 1 auto;min-width:0}

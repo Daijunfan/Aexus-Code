@@ -127,7 +127,7 @@
 }
 
 .library-modal-backdrop {
-  position: fixed; inset: 0; z-index: 1200; display: grid; place-items: center; padding: 20px; background: rgba(15, 23, 42, 0.24); backdrop-filter: blur(5px); -webkit-backdrop-filter: blur(5px);
+  position: fixed; inset: 0; z-index: 1200; display: grid; place-items: center; padding: 20px; background: rgba(15, 23, 42, 0.24); backdrop-filter: blur(5px); -webkit-backdrop-filter: blur(5px); -webkit-app-region: no-drag;
 }
 
 :root:is([data-shell-theme="dark"],[data-theme=default],[data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) .library-modal-backdrop {
@@ -160,6 +160,44 @@
 
 .library-modal-backdrop .library-folder-dialog-actions {
   display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px;
+}
+
+.library-modal-backdrop .library-dialog-remote-notice {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-bottom: 12px;
+  padding: 8px 11px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, #d97706 34%, transparent);
+  background: color-mix(in srgb, #f59e0b 12%, var(--bg-alt));
+  color: #b45309;
+  font-size: 11.5px;
+  font-weight: 580;
+  line-height: 1.4;
+}
+
+:root[data-shell-theme='dark'] .library-modal-backdrop .library-dialog-remote-notice {
+  border-color: color-mix(in srgb, #fbbf24 32%, transparent);
+  background: color-mix(in srgb, #f59e0b 14%, transparent);
+  color: #fcd34d;
+}
+
+.library-modal-backdrop .library-dialog-confirm-copy {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--fg);
+}
+
+.library-modal-backdrop .library-folder-dialog .btn.danger {
+  background: #dc2626;
+  border-color: #b91c1c;
+  color: #fff;
+}
+
+.library-modal-backdrop .library-folder-dialog .btn.danger:hover:not(:disabled) {
+  background: #b91c1c;
 }
 
 /* Unified Tier-M Settings Sub-Modal Standard: exact 720×640 across Cloud Host, Access, Storage */
