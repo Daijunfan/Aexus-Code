@@ -15,7 +15,7 @@ const target = join(root, '.build', 'aexus-bot');
 
 export function stageAexusBot(dev = false): void {
 	const subtree = join(root, 'aexus-bot');
-	const source = existsSync(subtree) ? subtree : resolve(process.env.AEXUS_BOT_SOURCE_DIR || join(root, '../Aexus-Bot'));
+	const source = process.env.AEXUS_BOT_SOURCE_DIR ? resolve(process.env.AEXUS_BOT_SOURCE_DIR) : subtree;
 	const script = join(source, 'scripts', 'stage-embedded-server.mjs');
 	if (!existsSync(script)) {
 		if (dev && !existsSync(subtree) && !process.env.AEXUS_BOT_SOURCE_DIR) {
