@@ -1,3 +1,4 @@
+@layer views {
 .group-advanced-settings{display:grid;gap:16px}
 .group-advanced-settings>p{margin:0;color:var(--fg-dim);line-height:1.6}
 .group-advanced-settings fieldset{display:grid;gap:7px;min-width:0;margin:0;padding:0;border:0}
@@ -16,8 +17,9 @@
 .group-policy-switches > label > span{flex:1 1 auto;min-width:0}
 .group-policy-switches > label > .app-select,
 .group-policy-switches > label > select{flex:0 0 auto;width:150px}
-:root .message-workspace.conversation-controls-dialog .message-workspace-navigation.conversation-control-tabs{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;gap:4px}
-:root .message-workspace.conversation-controls-dialog .message-workspace-navigation.conversation-control-tabs::-webkit-scrollbar{display:none}
-:root .message-workspace.conversation-controls-dialog .message-workspace-navigation.conversation-control-tabs>button{flex:0 0 auto;white-space:nowrap}
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])) .message-workspace.conversation-controls-dialog .message-workspace-navigation.conversation-control-tabs{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;gap:4px}
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])) .message-workspace.conversation-controls-dialog .message-workspace-navigation.conversation-control-tabs::-webkit-scrollbar{display:none}
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])) .message-workspace.conversation-controls-dialog .message-workspace-navigation.conversation-control-tabs>button{flex:0 0 auto;white-space:nowrap}
 .conversation-controls-dialog .conversation-control-body button.conversation-member-identity{border:0;border-radius:6px;background:transparent;padding:2px 4px;min-height:0;text-align:left;color:var(--fg)}
 .conversation-controls-dialog .conversation-control-body button.conversation-member-identity:hover:enabled{border-color:transparent;background:var(--bg-hover);color:var(--fg)}
+}

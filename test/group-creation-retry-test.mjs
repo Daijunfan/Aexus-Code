@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import {fixtureCore} from './fixtures/headless-core.mjs'
 const f=await fixtureCore(),call=async(cmd,args={},token=null)=>{const r=await f.request(token,cmd,args);assert.ok(r.ok,r.error);return r.data}
 try{
- await call('group.add',{name:'Creation'});const employee=await f.create('Owner','Creation'),other=await f.create('Member','Creation'),args={name:'Review group',members:[employee.id,other.id],ownerId:employee.id,clientRequestId:'group-create-stable'}
+ const employee=await f.create('Owner'),other=await f.create('Member'),args={name:'Review group',members:[employee.id,other.id],ownerId:employee.id,clientRequestId:'group-create-stable'}
  const first=await f.cli('chat','create','--name',args.name,'--members',JSON.stringify(args.members),'--owner-id',employee.id,'--client-request-id',args.clientRequestId),retry=await call('chat.create',args)
  assert.equal(first.id,retry.id);assert.equal(first.creation,undefined);assert.equal(first.ownerId,employee.id);assert.equal((await call('chat.list')).length,1)
  assert.equal((await f.request(null,'chat.create',{...args,name:'Changed settings'})).ok,false)

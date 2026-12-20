@@ -2,15 +2,14 @@ import type { BotBinding, BotFile, BotProvider } from '../../shared/bot-workers'
 import type { ChatComposerChoice } from '../../shared/bot-skills'
 import { ensureBotRuntime } from './bot-runtime'
 import { getNativeWebHost } from './native-host'
+import { CHROME_RELAY_AUTH_REQUIRED, isChromeRelayAuthRequiredError } from './relay-protocol'
 import {
   botPage,
   browserBotDirectory,
   browserUnavailable,
-  chromeBotOperations,
   chromeBotTransport,
   chromeConnectionIdentity,
   readChromeAttachmentRange,
-  toChromeRemoteMessages,
   type BrowserBot,
 } from './chrome-transport'
 import { dotNativeTransport } from './dot-native'
@@ -56,6 +55,55 @@ export type BotChromeAuthSyncResult = {
   authenticated: boolean
   state?: string
   throttled?: boolean
+  errorCode?: string
+  error?: string
+}
+
+function normalizeRelayAuthError(error: unknown): unknown {
+  if (error instanceof Error && isChromeRelayAuthRequiredError(error)) {
+    const tagged = error as Error & { code?: string; status?: number }
+    if (tagged.code !== CHROME_RELAY_AUTH_REQUIRED) {
+      tagged.code = CHROME_RELAY_AUTH_REQUIRED
+    }
+    if (typeof tagged.status !== 'number') {
+      tagged.status = 401
+    }
+  }
+  return error
+}
+
+async function withRelayAuthNormalization<T>(work: () => Promise<T>): Promise<T> {
+  try {
+    return await work()
+  } catch (err) {
+    throw normalizeRelayAuthError(err)
+  }
+}
+
+export function readBridgeAuthRequiredMessage(extBridge: unknown): string | null {
+  if (!extBridge || typeof extBridge !== 'object') return null
+  const candidate = extBridge as {
+    authRequired?: unknown
+    lastAuthError?: unknown
+    authError?: unknown
+    listenError?: unknown
+  }
+  if (typeof candidate.lastAuthError === 'string' && candidate.lastAuthError.trim()) {
+    return candidate.lastAuthError.trim()
+  }
+  if (typeof candidate.authError === 'string' && candidate.authError.trim()) {
+    return candidate.authError.trim()
+  }
+  if (candidate.authRequired === true) {
+    return 'Chrome extension pairing authentication is required.'
+  }
+  if (
+    typeof candidate.listenError === 'string' &&
+    isChromeRelayAuthRequiredError({ message: candidate.listenError })
+  ) {
+    return candidate.listenError
+  }
+  return null
 }
 
 const BOT_CHROME_AUTH_COOLDOWN_MS = 20_000
@@ -98,6 +146,20 @@ export async function syncBotChromeAuth(
       const rt = await ensureBotRuntime().catch(() => null)
       const extBridge = rt?.extBridge
       if (!extBridge?.connected || typeof extBridge.getCookies !== 'function') {
+        const authMessage = readBridgeAuthRequiredMessage(extBridge)
+        if (authMessage) {
+          return {
+            ok: false,
+            providerId,
+            imported: 0,
+            skipped: 0,
+            failed: 0,
+            authenticated: false,
+            state: CHROME_RELAY_AUTH_REQUIRED,
+            errorCode: CHROME_RELAY_AUTH_REQUIRED,
+            error: authMessage,
+          }
+        }
         return { ok: false, providerId, imported: 0, skipped: 0, failed: 0, authenticated: false }
       }
       botChromeAuthSyncLastAt.set(platform, Date.now())
@@ -120,7 +182,20 @@ export async function syncBotChromeAuth(
         authenticated: auth.authenticated,
         state: auth.state,
       }
-    } catch {
+    } catch (err) {
+      if (isChromeRelayAuthRequiredError(err)) {
+        return {
+          ok: false,
+          providerId,
+          imported: 0,
+          skipped: 0,
+          failed: 0,
+          authenticated: false,
+          state: CHROME_RELAY_AUTH_REQUIRED,
+          errorCode: CHROME_RELAY_AUTH_REQUIRED,
+          error: (err as Error).message || 'Chrome extension pairing authentication is required.',
+        }
+      }
       return { ok: false, providerId, imported: 0, skipped: 0, failed: 0, authenticated: false }
     } finally {
       botChromeAuthSyncFlights.delete(platform)
@@ -175,25 +250,27 @@ export async function isNativeBotTransportReady(
 }
 
 export async function remoteBots(provider: BotProvider, opts?: { fresh?: boolean }): Promise<RemoteBot[]> {
-  const transport = await selectBotTransport(provider)
-  const items = await transport.directory(provider, opts)
-  const isNative = transport.id !== chromeBotTransport.id
-  return items.map((item) => ({
-    id: item.messagingId,
-    nativeId: item.nativeId,
-    provider,
-    name: item.name,
-    kind: item.kind,
-    browserUrl: item.url,
-    ...(item.members?.length ? { participantIds: [...item.members] } : item.kind === 'group' ? { participantIds: [] } : {}),
-    ...(item.grokShape ? { grokShape: item.grokShape } : {}),
-    ...(item.grokColor ? { grokColor: item.grokColor } : {}),
-    ...(item.avatarUrl ? { avatarUrl: item.avatarUrl } : {}),
-    ...(item.title ? { title: item.title } : {}),
-    ...(item.description ? { description: item.description } : {}),
-    ...(item.primary ? { primary: true } : {}),
-    ...(isNative ? { transport: 'native' as const } : {}),
-  }))
+  return await withRelayAuthNormalization(async () => {
+    const transport = await selectBotTransport(provider)
+    const items = await transport.directory(provider, opts)
+    const isNative = transport.id !== chromeBotTransport.id
+    return items.map((item) => ({
+      id: item.messagingId,
+      nativeId: item.nativeId,
+      provider,
+      name: item.name,
+      kind: item.kind,
+      browserUrl: item.url,
+      ...(item.members?.length ? { participantIds: [...item.members] } : item.kind === 'group' ? { participantIds: [] } : {}),
+      ...(item.grokShape ? { grokShape: item.grokShape } : {}),
+      ...(item.grokColor ? { grokColor: item.grokColor } : {}),
+      ...(item.avatarUrl ? { avatarUrl: item.avatarUrl } : {}),
+      ...(item.title ? { title: item.title } : {}),
+      ...(item.description ? { description: item.description } : {}),
+      ...(item.primary ? { primary: true } : {}),
+      ...(isNative ? { transport: 'native' as const } : {}),
+    }))
+  })
 }
 
 export async function remoteBotStatuses(provider: BotProvider, agentIds: string[]) {
@@ -245,8 +322,10 @@ export async function remoteCreate(
 }
 
 export async function prepareRemote(binding: BotBinding): Promise<void> {
-  const transport = await selectBotTransport(binding.provider, binding)
-  await transport.surface(binding)
+  await withRelayAuthNormalization(async () => {
+    const transport = await selectBotTransport(binding.provider, binding)
+    await transport.surface(binding)
+  })
 }
 
 export async function remoteMessages(
@@ -255,8 +334,10 @@ export async function remoteMessages(
   reuseOnly = false,
   repairIds?: Set<string>,
 ): Promise<RemoteMessage[]> {
-  const transport = await selectBotTransport(binding.provider, binding)
-  return await transport.history(binding, known, reuseOnly, repairIds)
+  return await withRelayAuthNormalization(async () => {
+    const transport = await selectBotTransport(binding.provider, binding)
+    return await transport.history(binding, known, reuseOnly, repairIds)
+  })
 }
 
 export async function remoteSend(
@@ -267,18 +348,24 @@ export async function remoteSend(
   replyTo?: string,
   selections?: ChatComposerChoice[],
 ): Promise<{ id: string; accepted: true }> {
-  const transport = await selectBotTransport(binding.provider, binding)
-  return await transport.send(binding, text, requestId, files, replyTo, selections)
+  return await withRelayAuthNormalization(async () => {
+    const transport = await selectBotTransport(binding.provider, binding)
+    return await transport.send(binding, text, requestId, files, replyTo, selections)
+  })
 }
 
 export async function remoteStop(binding: BotBinding): Promise<{ stopped: boolean }> {
-  const transport = await selectBotTransport(binding.provider, binding)
-  return await transport.stop(binding)
+  return await withRelayAuthNormalization(async () => {
+    const transport = await selectBotTransport(binding.provider, binding)
+    return await transport.stop(binding)
+  })
 }
 
 export async function remoteUpload(binding: BotBinding, source: UploadSource): Promise<string> {
-  const transport = await selectBotTransport(binding.provider, binding)
-  return await transport.upload(binding, source)
+  return await withRelayAuthNormalization(async () => {
+    const transport = await selectBotTransport(binding.provider, binding)
+    return await transport.upload(binding, source)
+  })
 }
 
 export async function remoteComposerOptions(
@@ -287,8 +374,10 @@ export async function remoteComposerOptions(
   query = '',
   refresh = false,
 ): Promise<ChatComposerChoice[]> {
-  const transport = await selectBotTransport(binding.provider, binding)
-  return await transport.composerOptions(binding, trigger, query, refresh)
+  return await withRelayAuthNormalization(async () => {
+    const transport = await selectBotTransport(binding.provider, binding)
+    return await transport.composerOptions(binding, trigger, query, refresh)
+  })
 }
 
 export async function remoteRead(
@@ -297,111 +386,21 @@ export async function remoteRead(
   offset: number,
   length: number,
 ): Promise<{ data: Buffer; totalSize: number; mimeType?: string; name?: string }> {
-  const transport = await selectBotTransport(binding.provider, binding)
-  if (transport.id !== chromeBotTransport.id) {
-    const full = await transport.readAttachment(binding, file)
-    const start = Math.max(0, offset)
-    const end = Math.min(full.bytes.length, start + Math.max(0, length))
-    return {
-      data: full.bytes.subarray(start, end),
-      totalSize: full.bytes.length,
-      mimeType: full.mimeType,
-      name: full.name,
-    }
-  }
-  return await readChromeAttachmentRange(binding, file, offset, length)
-}
-
-function startChromePollingWatch(
-  binding: BotBinding,
-  onMessage: (m: RemoteMessage) => Promise<void>,
-  onLost: () => void,
-): RemoteWatch {
-  if (!binding.browserUrl) {
-    throw browserUnavailable(
-      'Link the exact official Bot conversation on the Chats → Cloud Bots page.',
-      'BOT_CHROME_LINK_REQUIRED',
-    )
-  }
-  const url = binding.browserUrl
-  const seen = new Map<string, string>()
-  let stopped = false
-  let polling = false
-  let timer: ReturnType<typeof setTimeout> | undefined
-  let rapidUntil = 0
-  let sentId: string | undefined
-
-  const schedule = (delay: number) => {
-    clearTimeout(timer)
-    timer = setTimeout(() => void poll(), delay)
-    timer.unref()
-  }
-
-  const poll = async () => {
-    polling = true
-    try {
-      if (!chromeBotOperations.has(url)) {
-        const rapid = Date.now() < rapidUntil
-        const current = await botPage<
-          | Array<{
-              id: string
-              role: 'user' | 'assistant'
-              text: string
-              createdAt?: number
-              files: Array<{ id: string; name: string; mimeType?: string }>
-            }>
-          | {
-              rows: Array<{
-                id: string
-                role: 'user' | 'assistant'
-                text: string
-                createdAt?: number
-                files: Array<{ id: string; name: string; mimeType?: string }>
-              }>
-              generating: boolean
-            }
-        >(binding.provider, url, 'history', {
-          confirmedLink: binding.browserLinkConfirmed === true,
-          reuseOnly: true,
-          live: rapid,
-          withStatus: true,
-        })
-        const rows = toChromeRemoteMessages(current)
-        const sentIndex = rows.findIndex((row) => row.id === sentId)
-        if (!Array.isArray(current) && current.generating) {
-          rapidUntil = Math.max(rapidUntil, Date.now() + 3800)
-        }
-        for (const [index, row] of rows.entries()) {
-          if (stopped) return
-          if (seen.get(row.id) === row.revision || (!row.text && !row.files.length)) continue
-          if (row.role === 'assistant' && sentIndex >= 0 && index > sentIndex) {
-            rapidUntil = Math.max(rapidUntil, Date.now() + 3800)
-          }
-          seen.set(row.id, row.revision)
-          await onMessage(row)
-        }
+  return await withRelayAuthNormalization(async () => {
+    const transport = await selectBotTransport(binding.provider, binding)
+    if (transport.id !== chromeBotTransport.id) {
+      const full = await transport.readAttachment(binding, file)
+      const start = Math.max(0, offset)
+      const end = Math.min(full.bytes.length, start + Math.max(0, length))
+      return {
+        data: full.bytes.subarray(start, end),
+        totalSize: full.bytes.length,
+        mimeType: full.mimeType,
+        name: full.name,
       }
-    } catch {
-      if (!stopped) onLost()
-      return
-    } finally {
-      polling = false
     }
-    if (!stopped) schedule(Date.now() < rapidUntil ? 175 : 2500)
-  }
-
-  schedule(2500)
-  return {
-    close: () => {
-      stopped = true
-      clearTimeout(timer)
-    },
-    wake: (id) => {
-      sentId = id
-      rapidUntil = Date.now() + 180000
-      if (!polling && !stopped) schedule(0)
-    },
-  }
+    return await readChromeAttachmentRange(binding, file, offset, length)
+  })
 }
 
 export function watchRemote(
@@ -431,60 +430,64 @@ export function watchRemote(
         return
       }
 
-      if (transport.id !== chromeBotTransport.id) {
-        const stopNative = (await transport.watch(binding, {
-          knownIds,
-          signal: abortController.signal,
-          onStream,
-          onMessages: (messages) => {
-            // Serialize incoming message batches FIFO so concurrent frames never race persistence.
-            messageChain = messageChain
-              .then(async () => {
-                for (const msg of messages) {
-                  if (stopped) return
-                  await onMessage(msg)
-                }
-              })
-              .catch(() => {})
-          },
-          onError: () => {
-            // Native transports self-recover with exponential backoff + catchUp(); do NOT kill the watch.
-          },
-        })) as (() => void) & { ready?: Promise<void>; wake?: (sentId: string) => void }
-        if (stopped) {
-          stopNative()
-          resolveReady()
-          return
-        }
-        innerClose = stopNative
-        if (typeof stopNative.wake === 'function') {
-          innerWake = stopNative.wake
-          if (pendingWakeId) {
-            stopNative.wake(pendingWakeId)
-            pendingWakeId = undefined
+      const stopWatch = (await transport.watch(binding, {
+        knownIds,
+        signal: abortController.signal,
+        onStream,
+        onMessages: (messages) => {
+          // Serialize incoming message batches FIFO so concurrent frames never race persistence.
+          messageChain = messageChain
+            .then(async () => {
+              for (const msg of messages) {
+                if (stopped) return
+                await onMessage(msg)
+              }
+            })
+            .catch(() => {})
+        },
+        onError: (err) => {
+          normalizeRelayAuthError(err)
+          if (isChromeRelayAuthRequiredError(err)) {
+            onStream?.({
+              botId: binding.remoteId,
+              kind: 'error',
+              status: CHROME_RELAY_AUTH_REQUIRED,
+              error: err.message || 'Chrome extension pairing authentication is required.',
+              timestamp: Date.now(),
+            })
           }
-        }
-        if (stopNative.ready) {
-          await stopNative.ready.catch(() => {})
-        }
-        resolveReady()
-        return
-      }
+          // Both native and Chrome polling transports self-recover with exponential backoff; do NOT kill the watch.
+        },
+      })) as (() => void) & { ready?: Promise<void>; wake?: (sentId: string) => void }
 
-      const chromeWatch = startChromePollingWatch(binding, onMessage, onLost)
       if (stopped) {
-        chromeWatch.close()
+        stopWatch()
         resolveReady()
         return
       }
-      innerClose = chromeWatch.close
-      innerWake = chromeWatch.wake
-      if (pendingWakeId) {
-        chromeWatch.wake(pendingWakeId)
-        pendingWakeId = undefined
+      innerClose = stopWatch
+      if (typeof stopWatch.wake === 'function') {
+        innerWake = stopWatch.wake
+        if (pendingWakeId) {
+          stopWatch.wake(pendingWakeId)
+          pendingWakeId = undefined
+        }
+      }
+      if (stopWatch.ready) {
+        await stopWatch.ready.catch(() => {})
       }
       resolveReady()
-    } catch {
+    } catch (err) {
+      normalizeRelayAuthError(err)
+      if (!stopped && isChromeRelayAuthRequiredError(err)) {
+        onStream?.({
+          botId: binding.remoteId,
+          kind: 'error',
+          status: CHROME_RELAY_AUTH_REQUIRED,
+          error: (err as Error).message || 'Chrome extension pairing authentication is required.',
+          timestamp: Date.now(),
+        })
+      }
       resolveReady()
       if (!stopped) onLost()
     }

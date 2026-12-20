@@ -13,8 +13,8 @@ import {
 } from '../chat/ambientFeedback';
 import { motionAllowed, playMessageMotion, springEase } from '../chat/surfaceMotion';
 import { handleTelegramRippleClick, handleTelegramRipplePointerDown } from '../chat/telegramRipple';
-import { api } from '../api';
 import { translate as uiText, useI18n } from '../i18n';
+import { resolveScopedRoot, useHostRuntime } from '../runtime/hostContext';
 import { Icon } from './Icon';
 
 export type ExtendedAmbientFeedbackInput = AmbientFeedbackInput & {
@@ -81,14 +81,14 @@ function isElementVisiblyRendered(el: HTMLElement): boolean {
   return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0';
 }
 
-function resolveActiveStage(): HTMLElement | null {
+function resolveActiveStage(scopedRoot: HTMLElement, isEmbedded: boolean): HTMLElement | null {
   const standalone =
-    document.querySelector<HTMLElement>('.conversation-layer:not([hidden]):not([inert]) .employee-workbench') ??
-    document.querySelector<HTMLElement>('.conversation-layer:not([hidden]):not([inert]) .conversation-dialog');
+    scopedRoot.querySelector<HTMLElement>('.conversation-layer:not([hidden]):not([inert]) .employee-workbench') ??
+    scopedRoot.querySelector<HTMLElement>('.conversation-layer:not([hidden]):not([inert]) .conversation-dialog');
   if (standalone && standalone.getBoundingClientRect().width > 0) return standalone;
 
-  const layout = document.querySelector<HTMLElement>('.office-layout');
-  if (!layout) return null;
+  const layout = scopedRoot.querySelector<HTMLElement>('.office-layout');
+  if (!layout) return isEmbedded && scopedRoot !== document.documentElement ? scopedRoot : null;
   const view = layout.dataset.activeView;
   if (view === 'library') {
     return (
@@ -104,11 +104,44 @@ function resolveActiveStage(): HTMLElement | null {
   }
   const msgStage = layout.querySelector<HTMLElement>('.message-view:not([hidden]) > .message-stage');
   if (msgStage && msgStage.getBoundingClientRect().width > 0) return msgStage;
-  return layout.querySelector<HTMLElement>('.message-view:not([hidden])');
+  return (
+    layout.querySelector<HTMLElement>('.message-view:not([hidden])') ??
+    (isEmbedded && scopedRoot !== document.documentElement ? scopedRoot : null)
+  );
+}
+
+function resolvePositionContainingBlockRect(
+  hostEl: HTMLElement,
+  scopedRoot: HTMLElement,
+): { left: number; top: number; right: number; bottom: number } | null {
+  const pos = getComputedStyle(hostEl).position;
+  if (pos === 'absolute') {
+    const cb = (hostEl.offsetParent as HTMLElement | null) ?? scopedRoot;
+    const r = cb.getBoundingClientRect();
+    return { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
+  }
+  if (pos === 'fixed') {
+    for (let anc = hostEl.parentElement; anc && anc !== document.documentElement; anc = anc.parentElement) {
+      const cs = getComputedStyle(anc);
+      const contain = cs.contain || '';
+      if (
+        /\b(layout|paint|content|strict)\b/.test(contain) ||
+        (cs.transform && cs.transform !== 'none') ||
+        (cs.filter && cs.filter !== 'none') ||
+        (cs.perspective && cs.perspective !== 'none') ||
+        (cs.backdropFilter && cs.backdropFilter !== 'none')
+      ) {
+        const r = anc.getBoundingClientRect();
+        return { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
+      }
+    }
+  }
+  return null;
 }
 
 export function AmbientFeedbackIsland() {
   useI18n();
+  const hostRuntime = useHostRuntime();
   const [item, setItem] = useState<AmbientFeedbackItem | null>(null);
   const [queueCount, setQueueCount] = useState(0);
   const [phase, setPhase] = useState<'enter' | 'exit'>('enter');
@@ -200,7 +233,7 @@ export function AmbientFeedbackIsland() {
         springEase,
       );
     }
-  }, [item?.id]);
+  }, [hostRuntime.mode, hostRuntime.rootElement, item?.id]);
 
   // Center relative to active content stage & dynamically clear active composers ONLY while item !== null.
   useLayoutEffect(() => {
@@ -257,7 +290,10 @@ export function AmbientFeedbackIsland() {
     function updatePosition() {
       const currentHost = hostRef.current;
       if (!currentHost) return;
-      const stage = resolveActiveStage();
+      const scopedRoot = resolveScopedRoot(currentHost ?? hostRuntime.rootElement);
+      const isEmbedded =
+        hostRuntime.mode === 'embedded' || scopedRoot.dataset.hostMode === 'embedded';
+      const stage = resolveActiveStage(scopedRoot, isEmbedded);
       if (!stage) {
         syncObservers(null, []);
         delete currentHost.dataset.placement;
@@ -279,10 +315,76 @@ export function AmbientFeedbackIsland() {
       ).filter(isElementVisiblyRendered);
       syncObservers(stage, activeObstacles);
 
-      const zoom =
-        api.mode === 'web'
-          ? parseFloat(document.documentElement.style.zoom || '1') || 1
-          : 1;
+      const rawZoom = parseFloat(scopedRoot.style.zoom || getComputedStyle(scopedRoot).zoom || '1');
+      const zoom = Number.isFinite(rawZoom) && rawZoom > 0 ? rawZoom : 1;
+
+      if (isEmbedded && scopedRoot !== document.documentElement) {
+        const containerRect = scopedRoot.getBoundingClientRect();
+        if (containerRect.width <= 0 || containerRect.height <= 0) return;
+        const cLeft = containerRect.left / zoom;
+        const cTop = containerRect.top / zoom;
+        const cRight = containerRect.right / zoom;
+        const cBottom = containerRect.bottom / zoom;
+        const cWidth = containerRect.width / zoom;
+
+        const sLeft = Math.max(cLeft, rect.left / zoom);
+        const sRight = Math.min(cRight, rect.right / zoom);
+        const sTop = Math.max(cTop, rect.top / zoom);
+        const sBottom = Math.min(cBottom, rect.bottom / zoom);
+        const stageWidth = Math.max(0, sRight - sLeft);
+        const stageHeight = Math.max(0, sBottom - sTop);
+
+        let minObstacleTop = cBottom;
+        for (const obstacle of activeObstacles) {
+          const oRect = obstacle.getBoundingClientRect();
+          if (oRect.width <= 0 || oRect.height <= 0) continue;
+          const oTop = oRect.top / zoom;
+          const oBottom = oRect.bottom / zoom;
+          if (oBottom <= sTop || oTop >= cBottom + 4) continue;
+          if (oTop < sTop + stageHeight * 0.35) continue;
+          if (oTop < minObstacleTop) minObstacleTop = oTop;
+        }
+
+        const hasObstacle = minObstacleTop < cBottom;
+        const bottomClearance = hasObstacle ? Math.max(24, cBottom - minObstacleTop + 14) : 24;
+        const headerRect = scopedRoot.querySelector<HTMLElement>('.company-header')?.getBoundingClientRect();
+        const headerBottom = headerRect ? headerRect.bottom / zoom : cTop + 54;
+        const tightBottom =
+          hasObstacle &&
+          (bottomClearance > Math.min(250, stageHeight * 0.44) ||
+            cBottom - bottomClearance - 44 < Math.max(headerBottom + 24, sTop + stageHeight * 0.44));
+
+        const cbRaw = resolvePositionContainingBlockRect(currentHost, scopedRoot);
+        const cbLeft = cbRaw ? cbRaw.left / zoom : 0;
+        const cbTop = cbRaw ? cbRaw.top / zoom : 0;
+        const cbRight = cbRaw ? cbRaw.right / zoom : window.innerWidth / zoom;
+        const cbBottom = cbRaw ? cbRaw.bottom / zoom : window.innerHeight / zoom;
+
+        if (tightBottom) {
+          const targetTop = Math.min(cBottom - 44, Math.max(headerBottom + 10, sTop + 10, cTop + 10));
+          const targetRightEdge = Math.min(cRight - 14, Math.max(cLeft + 174, sRight - 14));
+          currentHost.dataset.placement = 'top-right';
+          currentHost.style.top = `${Math.round(targetTop - cbTop)}px`;
+          currentHost.style.right = `${Math.round(Math.max(0, cbRight - targetRightEdge))}px`;
+          currentHost.style.removeProperty('bottom');
+          currentHost.style.removeProperty('left');
+          currentHost.style.maxWidth = `${Math.round(Math.max(160, Math.min(440, stageWidth - 28, cWidth - 28)))}px`;
+        } else {
+          const maxW = Math.max(160, Math.min(520, stageWidth - 28, cWidth - 28));
+          const halfGuard = Math.min(maxW / 2, Math.max(14, cWidth / 2 - 14));
+          const rawCenter = sLeft + stageWidth / 2;
+          const targetCenter = Math.max(cLeft + halfGuard, Math.min(cRight - halfGuard, rawCenter));
+          const targetBottomEdge = Math.max(cTop + 44, cBottom - bottomClearance);
+          delete currentHost.dataset.placement;
+          currentHost.style.removeProperty('top');
+          currentHost.style.removeProperty('right');
+          currentHost.style.bottom = `${Math.round(cbBottom - targetBottomEdge)}px`;
+          currentHost.style.left = `${Math.round(targetCenter - cbLeft)}px`;
+          currentHost.style.maxWidth = `${Math.round(maxW)}px`;
+        }
+        return;
+      }
+
       const viewportW = window.innerWidth / zoom;
       const viewportH = window.innerHeight / zoom;
       const stageTop = rect.top / zoom;
@@ -302,7 +404,7 @@ export function AmbientFeedbackIsland() {
 
       const hasObstacle = minObstacleTop < viewportH;
       const bottomClearance = hasObstacle ? Math.max(24, viewportH - minObstacleTop + 14) : 24;
-      const headerRect = document.querySelector<HTMLElement>('.company-header')?.getBoundingClientRect();
+      const headerRect = scopedRoot.querySelector<HTMLElement>('.company-header')?.getBoundingClientRect();
       const headerBottom = headerRect ? headerRect.bottom / zoom : 54;
       const tightBottom =
         hasObstacle &&
@@ -328,7 +430,9 @@ export function AmbientFeedbackIsland() {
     }
 
     updatePosition();
-    const layout = document.querySelector<HTMLElement>('.office-layout');
+    const initialScopedRoot = resolveScopedRoot(host ?? hostRuntime.rootElement);
+    if (initialScopedRoot !== document.documentElement) ro.observe(initialScopedRoot);
+    const layout = initialScopedRoot.querySelector<HTMLElement>('.office-layout');
     if (layout) ro.observe(layout);
     const chatsView = layout?.querySelector<HTMLElement>('.chats-view');
     const mo = layout
@@ -355,7 +459,7 @@ export function AmbientFeedbackIsland() {
       observedObstacles.clear();
       window.removeEventListener('resize', scheduleUpdate);
     };
-  }, [item?.id]);
+  }, [hostRuntime.mode, hostRuntime.rootElement, item?.id]);
 
   if (!item) return null;
 

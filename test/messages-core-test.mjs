@@ -5,13 +5,12 @@ import {fixtureCore} from './fixtures/headless-core.mjs'
 const f=await fixtureCore()
 const rpc=async(auth,cmd,args={})=>{const result=await f.request(auth,cmd,args);assert.ok(result.ok,result.error);return result.data}
 try{
- await f.cli('group','add','Studio');await f.cli('group','add','Other')
- const lead=await f.create('Lead','Studio','manager'),a=await f.create('Aster','Studio'),b=await f.create('Other','Other'),gt=await f.create('Governor','Other','governor')
+ const lead=await f.create('Lead','manager'),a=await f.create('Aster'),b=await f.create('Other'),gt=await f.create('Governor','governor')
  const manager=await f.token(lead.id),worker=await f.token(a.id),governor=await f.token(gt.id)
  const before=await f.cli('session','list'),runtimeBefore=(await f.cli('session','status')).filter(c=>c.sessionId).length
  const inbox=await f.cli('session','inbox');assert.equal(inbox.length,4);assert.ok(inbox.every(c=>!c.hasMessages&&!c.unread&&!c.text))
  assert.deepEqual((await f.call(worker,'session','inbox')).map(c=>c.employeeId),[a.id])
- assert.deepEqual(new Set((await f.call(manager,'session','inbox')).map(c=>c.employeeId)),new Set([lead.id,a.id]))
+ assert.deepEqual(new Set((await f.call(manager,'session','inbox')).map(c=>c.employeeId)),new Set([lead.id,a.id,b.id]))
  assert.equal((await f.call(governor,'session','inbox')).length,4)
  assert.equal((await f.request(worker,'view.open',{kind:'messages',employee:a.id})).ok,false)
  await f.cli('view','open','messages');assert.equal((await f.cli('view','get')).kind,'messages')

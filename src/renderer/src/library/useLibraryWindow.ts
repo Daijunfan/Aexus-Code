@@ -1,17 +1,47 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useVirtualizer } from '@tanstack/react-virtual';
 import type { LibraryViewMode } from './libraryTypes';
 
-export const LIBRARY_VIRTUALIZE_THRESHOLD = 120;
-const GRID_CARD_MIN_WIDTH = 184;
+export const LIBRARY_VIRTUALIZE_THRESHOLD = 48;
+
+const SUBFOLDER_GRID_CARD_MIN_WIDTH = 184;
+const ROOT_GRID_CARD_MIN_WIDTH = 262;
 const GRID_GAP = 12;
-const GRID_ROW_HEIGHT = 260;
-const GRID_ROW_PITCH = GRID_ROW_HEIGHT + GRID_GAP;
+const SUBFOLDER_GRID_ROW_HEIGHT = 260;
+const ROOT_GRID_ROW_HEIGHT_ESTIMATE = 96;
+const SECTION_HEADER_HEIGHT_ESTIMATE = 36;
+const GRID_TOP_SCROLL_GUARD = 78;
 const GRID_OVERSCAN_ROWS = 5;
 
-const LIST_ROW_HEIGHT_FALLBACK = 39;
+const LIST_ROW_HEIGHT_FALLBACK = 41;
 const LIST_HEADER_HEIGHT = 33;
 const LIST_OVERSCAN_ROWS = 10;
-const HYSTERESIS_ROWS = 2;
+
+export type LibraryGridSection = {
+  key: string;
+  label: string;
+  count: number;
+};
+
+export type LibraryVirtualRow =
+  | {
+      kind: 'section-header';
+      key: string;
+      sectionKey: string;
+      label: string;
+      count: number;
+    }
+  | {
+      kind: 'items';
+      key: string;
+      startIndex: number;
+      endIndex: number;
+    };
+
+export type RenderedLibraryVirtualRow = {
+  rowIndex: number;
+  row: LibraryVirtualRow;
+};
 
 export type LibraryWindowState = {
   virtualized: boolean;
@@ -20,294 +50,363 @@ export type LibraryWindowState = {
   endIndex: number;
   topSpacerPx: number;
   bottomSpacerPx: number;
+  renderedRows: readonly RenderedLibraryVirtualRow[];
+  measureRow: (node: Element | null) => void;
   ensureIndexVisible: (index: number) => void;
 };
+
+function resolveGridColumns(contentEl: HTMLElement, minCardWidth: number): number | null {
+  const width = contentEl.clientWidth;
+  if (width <= 0) return null;
+  if (typeof getComputedStyle === 'function') {
+    const template = getComputedStyle(contentEl).gridTemplateColumns.trim();
+    if (template && template !== 'none') {
+      const tracks = template.split(/\s+/).filter(Boolean);
+      if (tracks.length > 0 && tracks.every((token) => token.endsWith('px'))) {
+        return tracks.length;
+      }
+    }
+  }
+  return Math.max(1, Math.floor((width + GRID_GAP) / (minCardWidth + GRID_GAP)));
+}
+
+function computeOffsetInScrollContainer(
+  contentEl: HTMLElement,
+  scrollEl: HTMLElement | null,
+): number {
+  if (scrollEl) {
+    const contentRect = contentEl.getBoundingClientRect();
+    const scrollRect = scrollEl.getBoundingClientRect();
+    if (contentRect.width > 0 || contentRect.height > 0 || scrollRect.height > 0) {
+      return Math.max(
+        0,
+        Math.round(contentRect.top - scrollRect.top - scrollEl.clientTop + scrollEl.scrollTop),
+      );
+    }
+  }
+  return Math.max(0, contentEl.offsetTop);
+}
 
 export function useLibraryWindow({
   enabled,
   itemCount,
+  itemKeys,
   viewMode,
+  isRootGrid = false,
+  sections,
+  showSectionHeaders = false,
   scrollContainerRef,
-  gridRef,
-  listTableRef,
+  contentRef,
 }: {
   enabled: boolean;
   itemCount: number;
+  itemKeys?: readonly string[];
   viewMode: LibraryViewMode;
-  scrollContainerRef: React.RefObject<HTMLDivElement | null>;
-  gridRef: React.RefObject<HTMLDivElement | null>;
-  listTableRef: React.RefObject<HTMLTableElement | null>;
+  isRootGrid?: boolean;
+  sections?: readonly LibraryGridSection[];
+  showSectionHeaders?: boolean;
+  scrollContainerRef?: React.RefObject<HTMLDivElement | null>;
+  contentRef: React.RefObject<HTMLElement | null>;
 }): LibraryWindowState {
   const virtualized = enabled && itemCount > LIBRARY_VIRTUALIZE_THRESHOLD;
 
-  const metricsRef = useRef({
-    columns: 4,
-    viewportHeight: 600,
-    gridOffsetTop: 88,
-    listRowHeight: LIST_ROW_HEIGHT_FALLBACK,
-    scrollTop: 0,
-  });
-
-  const computeWindowRange = useCallback(
-    (
-      prev: {
-        virtualized: boolean;
-        viewMode: LibraryViewMode;
-        columns: number;
-        itemCount: number;
-        startRow: number;
-        endRow: number;
-      } | null,
-      forceReslice = false,
-    ) => {
-      const m = metricsRef.current;
-      const cols = viewMode === 'grid' ? Math.max(1, m.columns) : 1;
-      if (!virtualized) {
-        return {
-          virtualized: false,
-          viewMode,
-          columns: cols,
-          itemCount,
-          startRow: 0,
-          endRow: itemCount,
-        };
-      }
-      const totalRows = viewMode === 'grid' ? Math.ceil(itemCount / cols) : itemCount;
-      const overscan = viewMode === 'grid' ? GRID_OVERSCAN_ROWS : LIST_OVERSCAN_ROWS;
-      let visStartRow = 0;
-      let visEndRow = totalRows;
-      if (viewMode === 'grid') {
-        const relTop = Math.max(0, m.scrollTop - m.gridOffsetTop);
-        const relBottom = Math.max(0, m.scrollTop + m.viewportHeight - m.gridOffsetTop);
-        visStartRow = Math.max(0, Math.floor(relTop / GRID_ROW_PITCH));
-        visEndRow = Math.min(totalRows, Math.ceil(relBottom / GRID_ROW_PITCH));
-      } else {
-        visStartRow = Math.max(
-          0,
-          Math.floor(Math.max(0, m.scrollTop - LIST_HEADER_HEIGHT) / m.listRowHeight),
-        );
-        visEndRow = Math.min(
-          totalRows,
-          Math.ceil((m.scrollTop + m.viewportHeight) / m.listRowHeight),
-        );
-      }
-
-      if (
-        !forceReslice &&
-        prev &&
-        prev.virtualized &&
-        prev.viewMode === viewMode &&
-        prev.columns === cols &&
-        prev.itemCount === itemCount
-      ) {
-        const nearTop = visStartRow < prev.startRow + HYSTERESIS_ROWS && prev.startRow > 0;
-        const nearBottom = visEndRow > prev.endRow - HYSTERESIS_ROWS && prev.endRow < totalRows;
-        if (!nearTop && !nearBottom && visStartRow >= prev.startRow && visEndRow <= prev.endRow) {
-          return prev;
-        }
-      }
-
-      const startRow = Math.max(0, visStartRow - overscan);
-      const endRow = Math.min(totalRows, visEndRow + overscan);
-      if (
-        prev &&
-        prev.virtualized === virtualized &&
-        prev.viewMode === viewMode &&
-        prev.columns === cols &&
-        prev.itemCount === itemCount &&
-        prev.startRow === startRow &&
-        prev.endRow === endRow
-      ) {
-        return prev;
-      }
-      return { virtualized, viewMode, columns: cols, itemCount, startRow, endRow };
-    },
-    [itemCount, viewMode, virtualized],
+  const [columns, setColumns] = useState(isRootGrid ? 3 : 4);
+  const [listHeaderHeight, setListHeaderHeight] = useState(LIST_HEADER_HEIGHT);
+  const [scrollMargin, setScrollMargin] = useState(
+    viewMode === 'grid' ? 88 : LIST_HEADER_HEIGHT,
   );
 
-  const [windowRange, setWindowRange] = useState(() => computeWindowRange(null, true));
-
-  const syncWindowRange = useCallback(
-    (forceReslice = false) => {
-      setWindowRange((prev) => computeWindowRange(prev, forceReslice));
-    },
-    [computeWindowRange],
-  );
-
-  useEffect(() => {
-    syncWindowRange(true);
-  }, [syncWindowRange]);
+  const minCardWidth = isRootGrid ? ROOT_GRID_CARD_MIN_WIDTH : SUBFOLDER_GRID_CARD_MIN_WIDTH;
 
   const measureGeometry = useCallback(() => {
-    const scrollEl = scrollContainerRef.current;
-    if (!scrollEl) return;
-    const cur = metricsRef.current;
-    const viewportHeight = scrollEl.clientHeight || 600;
-    let columns = cur.columns;
-    let gridOffsetTop = cur.gridOffsetTop;
-    let listRowHeight = cur.listRowHeight;
-
-    if (viewMode === 'grid' && gridRef.current) {
-      const gridEl = gridRef.current;
-      const width = gridEl.clientWidth;
-      if (width > 0) {
-        columns = Math.max(1, Math.floor((width + GRID_GAP) / (GRID_CARD_MIN_WIDTH + GRID_GAP)));
+    const contentEl = contentRef.current;
+    if (!contentEl) return;
+    const scrollEl = scrollContainerRef?.current ?? null;
+    if (viewMode === 'grid') {
+      const nextCols = resolveGridColumns(contentEl, minCardWidth);
+      if (nextCols !== null) {
+        setColumns((prev) => (prev === nextCols ? prev : nextCols));
       }
-      gridOffsetTop = gridEl.offsetTop;
-    } else if (viewMode === 'list' && listTableRef.current) {
-      const firstRow = listTableRef.current.querySelector<HTMLTableRowElement>(
-        'tbody tr:not(.library-list-spacer)',
-      );
-      if (firstRow) {
-        const h = Math.round(firstRow.getBoundingClientRect().height);
-        if (h >= 24 && h <= 80) listRowHeight = h;
-      }
+      const nextOffset = computeOffsetInScrollContainer(contentEl, scrollEl);
+      setScrollMargin((prev) => (prev === nextOffset ? prev : nextOffset));
+    } else {
+      const thead = contentEl.querySelector('thead');
+      const rawHead = thead ? Math.round(thead.getBoundingClientRect().height) : 0;
+      const nextHead = rawHead >= 20 && rawHead <= 80 ? rawHead : LIST_HEADER_HEIGHT;
+      const tableOffset = computeOffsetInScrollContainer(contentEl, scrollEl);
+      const nextMargin = tableOffset + nextHead;
+      setListHeaderHeight((prev) => (prev === nextHead ? prev : nextHead));
+      setScrollMargin((prev) => (prev === nextMargin ? prev : nextMargin));
     }
+  }, [contentRef, minCardWidth, scrollContainerRef, viewMode]);
 
-    const scrollTop = scrollEl.scrollTop;
-    if (
-      cur.columns === columns &&
-      cur.viewportHeight === viewportHeight &&
-      cur.gridOffsetTop === gridOffsetTop &&
-      cur.listRowHeight === listRowHeight &&
-      cur.scrollTop === scrollTop
-    ) {
-      return;
-    }
-    metricsRef.current = { columns, viewportHeight, gridOffsetTop, listRowHeight, scrollTop };
-    syncWindowRange(false);
-  }, [gridRef, listTableRef, scrollContainerRef, syncWindowRange, viewMode]);
+  useLayoutEffect(() => {
+    if (!enabled) return;
+    measureGeometry();
+  }, [enabled, itemCount, measureGeometry, viewMode]);
 
   useEffect(() => {
-    if (!virtualized) return;
-    measureGeometry();
+    if (!enabled || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => {
+      measureGeometry();
+    });
+    if (scrollContainerRef?.current) ro.observe(scrollContainerRef.current);
+    if (contentRef.current) ro.observe(contentRef.current);
+    return () => ro.disconnect();
+  }, [contentRef, enabled, measureGeometry, scrollContainerRef, viewMode]);
 
-    const scrollEl = scrollContainerRef.current;
-    if (!scrollEl) return;
+  const effectiveCols = viewMode === 'grid' ? Math.max(1, columns) : 1;
 
-    let rafId = 0;
-    const onScroll = () => {
-      if (rafId) return;
-      rafId = window.requestAnimationFrame(() => {
-        rafId = 0;
-        const nextTop = scrollEl.scrollTop;
-        if (metricsRef.current.scrollTop !== nextTop) {
-          metricsRef.current = { ...metricsRef.current, scrollTop: nextTop };
-          syncWindowRange(false);
-        }
-      });
-    };
-
-    scrollEl.addEventListener('scroll', onScroll, { passive: true });
-
-    let resizeObserver: ResizeObserver | null = null;
-    if (typeof ResizeObserver !== 'undefined') {
-      resizeObserver = new ResizeObserver(() => {
-        measureGeometry();
-      });
-      resizeObserver.observe(scrollEl);
-      if (viewMode === 'grid' && gridRef.current) {
-        resizeObserver.observe(gridRef.current);
-      }
+  const { virtualRows, entryToRow } = useMemo(() => {
+    if (!virtualized || itemCount <= 0) {
+      return {
+        virtualRows: [] as LibraryVirtualRow[],
+        entryToRow: new Int32Array(0),
+      };
     }
 
-    return () => {
-      if (rafId) window.cancelAnimationFrame(rafId);
-      scrollEl.removeEventListener('scroll', onScroll);
-      resizeObserver?.disconnect();
-    };
-  }, [gridRef, measureGeometry, scrollContainerRef, syncWindowRange, viewMode, virtualized]);
+    const rows: LibraryVirtualRow[] = [];
+    const mapping = new Int32Array(itemCount);
+
+    if (viewMode === 'list') {
+      for (let i = 0; i < itemCount; i += 1) {
+        rows.push({
+          kind: 'items',
+          key: `list:${itemKeys?.[i] ?? i}`,
+          startIndex: i,
+          endIndex: i + 1,
+        });
+        mapping[i] = i;
+      }
+      return { virtualRows: rows, entryToRow: mapping };
+    }
+
+    if (sections && sections.length > 0) {
+      let cursor = 0;
+      for (const sec of sections) {
+        if (sec.count <= 0) continue;
+        if (showSectionHeaders) {
+          rows.push({
+            kind: 'section-header',
+            key: `head:${sec.key}`,
+            sectionKey: sec.key,
+            label: sec.label,
+            count: sec.count,
+          });
+        }
+        for (let offset = 0; offset < sec.count; offset += effectiveCols) {
+          const start = cursor + offset;
+          const end = Math.min(itemCount, cursor + Math.min(sec.count, offset + effectiveCols));
+          const rowIdx = rows.length;
+          const leadKey = itemKeys?.[start] ?? start;
+          rows.push({
+            kind: 'items',
+            key: `sec:${sec.key}:${leadKey}:${effectiveCols}`,
+            startIndex: start,
+            endIndex: end,
+          });
+          for (let k = start; k < end; k += 1) {
+            mapping[k] = rowIdx;
+          }
+        }
+        cursor += sec.count;
+      }
+      return { virtualRows: rows, entryToRow: mapping };
+    }
+
+    const gridRowCount = Math.ceil(itemCount / effectiveCols);
+    for (let r = 0; r < gridRowCount; r += 1) {
+      const start = r * effectiveCols;
+      const end = Math.min(itemCount, start + effectiveCols);
+      const leadKey = itemKeys?.[start] ?? start;
+      rows.push({
+        kind: 'items',
+        key: `grid:${leadKey}:${effectiveCols}`,
+        startIndex: start,
+        endIndex: end,
+      });
+      for (let k = start; k < end; k += 1) {
+        mapping[k] = r;
+      }
+    }
+    return { virtualRows: rows, entryToRow: mapping };
+  }, [effectiveCols, itemCount, itemKeys, sections, showSectionHeaders, viewMode, virtualized]);
+
+  const rowCount = virtualRows.length;
+  const defaultCardRowHeight = isRootGrid
+    ? ROOT_GRID_ROW_HEIGHT_ESTIMATE
+    : SUBFOLDER_GRID_ROW_HEIGHT;
+  const gap = viewMode === 'grid' ? GRID_GAP : 0;
+  const overscan = viewMode === 'grid' ? GRID_OVERSCAN_ROWS : LIST_OVERSCAN_ROWS;
+  const scrollPaddingStart = viewMode === 'list' ? listHeaderHeight : GRID_TOP_SCROLL_GUARD;
+
+  const estimateRowSize = useCallback(
+    (rowIdx: number) => {
+      const row = virtualRows[rowIdx];
+      if (row?.kind === 'section-header') return SECTION_HEADER_HEIGHT_ESTIMATE;
+      return viewMode === 'grid' ? defaultCardRowHeight : LIST_ROW_HEIGHT_FALLBACK;
+    },
+    [defaultCardRowHeight, viewMode, virtualRows],
+  );
+
+  const getItemKey = useCallback(
+    (rowIdx: number) => virtualRows[rowIdx]?.key ?? rowIdx,
+    [virtualRows],
+  );
+
+  const virtualizer = useVirtualizer({
+    count: rowCount,
+    getScrollElement: () => scrollContainerRef?.current ?? null,
+    estimateSize: estimateRowSize,
+    getItemKey,
+    gap,
+    overscan,
+    scrollMargin,
+    scrollPaddingStart,
+    scrollPaddingEnd: 8,
+    enabled: virtualized,
+  });
+
+  const virtualizerRef = useRef(virtualizer);
+  virtualizerRef.current = virtualizer;
+
+  useEffect(() => {
+    if (virtualized) {
+      virtualizerRef.current.measure();
+    }
+  }, [virtualized, scrollMargin, effectiveCols]);
+
+  const measureRow = useCallback((node: Element | null) => {
+    virtualizerRef.current.measureElement(node);
+  }, []);
 
   const ensureIndexVisible = useCallback(
     (index: number) => {
-      const scrollEl = scrollContainerRef.current;
-      if (!scrollEl || !virtualized) return;
-      const cur = metricsRef.current;
+      if (!virtualized || itemCount <= 0 || rowCount <= 0) return;
       const clamped = Math.max(0, Math.min(itemCount - 1, index));
-
-      let itemTop = 0;
-      let itemBottom = 0;
-      if (viewMode === 'grid') {
-        const cols = Math.max(1, cur.columns);
-        const row = Math.floor(clamped / cols);
-        itemTop = cur.gridOffsetTop + row * GRID_ROW_PITCH;
-        itemBottom = itemTop + GRID_ROW_HEIGHT;
-      } else {
-        itemTop = LIST_HEADER_HEIGHT + clamped * cur.listRowHeight;
-        itemBottom = itemTop + cur.listRowHeight;
+      let targetRow = entryToRow[clamped] ?? 0;
+      if (clamped === 0 && targetRow === 1 && virtualRows[0]?.kind === 'section-header') {
+        targetRow = 0;
       }
-
-      const viewTop = scrollEl.scrollTop;
-      const viewBottom = viewTop + scrollEl.clientHeight;
-      let nextTop: number | null = null;
-      if (itemTop < viewTop + (viewMode === 'list' ? LIST_HEADER_HEIGHT : 8)) {
-        nextTop = Math.max(0, itemTop - (viewMode === 'list' ? LIST_HEADER_HEIGHT : 8));
-      } else if (itemBottom > viewBottom - 8) {
-        nextTop = Math.max(0, itemBottom - scrollEl.clientHeight + 8);
-      }
-
-      if (nextTop !== null && nextTop !== viewTop) {
-        scrollEl.scrollTop = nextTop;
-        metricsRef.current = { ...cur, scrollTop: nextTop };
-        syncWindowRange(false);
-      }
+      virtualizerRef.current.scrollToIndex(targetRow, { align: 'auto' });
     },
-    [itemCount, scrollContainerRef, syncWindowRange, viewMode, virtualized],
+    [entryToRow, itemCount, rowCount, virtualRows, virtualized],
   );
 
-  if (!virtualized) {
-    return {
-      virtualized: false,
-      columns: metricsRef.current.columns,
-      startIndex: 0,
-      endIndex: itemCount,
-      topSpacerPx: 0,
-      bottomSpacerPx: 0,
-      ensureIndexVisible,
-    };
-  }
+  const virtualItems = virtualized ? virtualizer.getVirtualItems() : [];
+  const totalSize = virtualized ? virtualizer.getTotalSize() : 0;
 
-  const effectiveRange =
-    windowRange.virtualized === virtualized &&
-    windowRange.viewMode === viewMode &&
-    windowRange.itemCount === itemCount
-      ? windowRange
-      : computeWindowRange(null, true);
+  return useMemo<LibraryWindowState>(() => {
+    if (!virtualized || rowCount === 0) {
+      return {
+        virtualized: false,
+        columns: effectiveCols,
+        startIndex: 0,
+        endIndex: itemCount,
+        topSpacerPx: 0,
+        bottomSpacerPx: 0,
+        renderedRows: [],
+        measureRow,
+        ensureIndexVisible,
+      };
+    }
 
-  if (viewMode === 'grid') {
-    const columns = Math.max(1, effectiveRange.columns);
-    const totalRows = Math.ceil(itemCount / columns);
-    const startRow = Math.min(totalRows, Math.max(0, effectiveRange.startRow));
-    const endRow = Math.min(totalRows, Math.max(startRow, effectiveRange.endRow));
-    const startIndex = Math.min(itemCount, startRow * columns);
-    const endIndex = Math.min(itemCount, endRow * columns);
-    const topSpacerPx = startRow > 0 ? startRow * GRID_ROW_PITCH - GRID_GAP : 0;
-    const bottomSpacerPx = endRow < totalRows ? (totalRows - endRow) * GRID_ROW_PITCH - GRID_GAP : 0;
+    if (virtualItems.length === 0) {
+      const fallbackEndRow = Math.min(rowCount, overscan * 2 + 8);
+      const renderedRows: RenderedLibraryVirtualRow[] = [];
+      let startIndex = itemCount;
+      let endIndex = 0;
+      for (let i = 0; i < fallbackEndRow; i += 1) {
+        const row = virtualRows[i];
+        renderedRows.push({ rowIndex: i, row });
+        if (row.kind === 'items') {
+          startIndex = Math.min(startIndex, row.startIndex);
+          endIndex = Math.max(endIndex, row.endIndex);
+        }
+      }
+      if (startIndex > endIndex) startIndex = 0;
+
+      let bottomHeight = 0;
+      for (let i = fallbackEndRow; i < rowCount; i += 1) {
+        bottomHeight += estimateRowSize(i);
+        if (i < rowCount - 1) bottomHeight += gap;
+      }
+
+      return {
+        virtualized: true,
+        columns: effectiveCols,
+        startIndex,
+        endIndex,
+        topSpacerPx: 0,
+        bottomSpacerPx: Math.max(0, bottomHeight),
+        renderedRows,
+        measureRow,
+        ensureIndexVisible,
+      };
+    }
+
+    const renderedRows: RenderedLibraryVirtualRow[] = [];
+    let startIndex = itemCount;
+    let endIndex = 0;
+    for (const vi of virtualItems) {
+      const row = virtualRows[vi.index];
+      if (!row) continue;
+      renderedRows.push({ rowIndex: vi.index, row });
+      if (row.kind === 'items') {
+        startIndex = Math.min(startIndex, row.startIndex);
+        endIndex = Math.max(endIndex, row.endIndex);
+      }
+    }
+    if (startIndex > endIndex) {
+      startIndex = 0;
+      endIndex = 0;
+    }
+
+    const firstRow = virtualItems[0];
+    const lastRow = virtualItems[virtualItems.length - 1];
+    const startRow = Math.max(0, firstRow.index);
+    const endRow = Math.min(rowCount, lastRow.index + 1);
+
+    const rawTop = Math.max(0, firstRow.start - scrollMargin);
+    const rawBottom = Math.max(0, totalSize - (lastRow.end - scrollMargin));
+    const topSpacerPx =
+      startRow > 0
+        ? viewMode === 'grid'
+          ? Math.max(0, rawTop - GRID_GAP)
+          : rawTop
+        : 0;
+    const bottomSpacerPx =
+      endRow < rowCount
+        ? viewMode === 'grid'
+          ? Math.max(0, rawBottom - GRID_GAP)
+          : rawBottom
+        : 0;
 
     return {
       virtualized: true,
-      columns,
+      columns: effectiveCols,
       startIndex,
       endIndex,
       topSpacerPx,
       bottomSpacerPx,
+      renderedRows,
+      measureRow,
       ensureIndexVisible,
     };
-  }
-
-  const rowHeight = metricsRef.current.listRowHeight;
-  const startRow = Math.min(itemCount, Math.max(0, effectiveRange.startRow));
-  const endRow = Math.min(itemCount, Math.max(startRow, effectiveRange.endRow));
-  const topSpacerPx = startRow * rowHeight;
-  const bottomSpacerPx = Math.max(0, (itemCount - endRow) * rowHeight);
-
-  return {
-    virtualized: true,
-    columns: 1,
-    startIndex: startRow,
-    endIndex: endRow,
-    topSpacerPx,
-    bottomSpacerPx,
+  }, [
+    effectiveCols,
     ensureIndexVisible,
-  };
+    estimateRowSize,
+    gap,
+    itemCount,
+    measureRow,
+    overscan,
+    rowCount,
+    scrollMargin,
+    totalSize,
+    viewMode,
+    virtualItems,
+    virtualRows,
+    virtualized,
+  ]);
 }

@@ -1,294 +1,50 @@
-import { formatMessageClock, formatMessageDateTime, formatShortMonthDay } from '../message-time'
-import { imageDragAttrs } from '../chat/nativeImageDrag'
-import { ChannelDocument } from './ChannelDocument'
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { Bookmark, Bot, Check, Copy, ExternalLink, MoreHorizontal, Play } from 'lucide-react'
-import { RichMessageText } from '../chat/RichMessageText'
-import { useMessageCopy } from '../chat/useMessageCopy'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { ChannelPost, ChannelStorage, ChannelView } from '../../../shared/channels'
 import type { HubContextSource, HubPostSynthesis } from '../../../shared/hub-agent'
-import type { GalleryImage } from '../../../shared/messenger'
 import type { StoredSession } from '../../../shared/types'
 import { api } from '../api'
-import { MessageImageViewer } from '../chat/MessageImageViewer'
-import { interfaceLanguage, interfaceLocale, translate as uiText, useI18n } from '../i18n'
-import { openChannelFolderInLibrary } from '../library/openChannelInLibrary'
-import { Icon } from './Icon'
-import { ChannelPostActions, type OpenChannelActionsMenu } from './ChannelPostActions'
-import { useMessengerActions } from './useMessenger'
-import { useMessageOwner, useMessageRowState } from '../chat/MessageViewport'
 import { emitAmbientFeedback } from '../chat/ambientFeedback'
 import { askBotWithContext } from '../chat/askBotWithContext'
-import { HubBotPopover, setCachedPostSynthesis, usePostSynthesis } from './HubBotDispatcher'
-import { InlineBotSynthesisCard } from './InlineBotSynthesisCard'
-import { ProvenancePill } from './ProvenancePill'
-import { ChannelAvatar, avatarInitials, cachedChannelImage, channelPlatform, formatChannelAuthor, invalidateChannelImageCache, parseXAuthor } from './ChannelAvatar'
+import { MessageImageViewer } from '../chat/MessageImageViewer'
+import { useMessageOwner, useMessageRowState } from '../chat/MessageViewport'
+import { useMessageCopy } from '../chat/useMessageCopy'
+import { interfaceLanguage, translate as uiText, useI18n } from '../i18n'
+import { openChannelFolderInLibrary } from '../library/openChannelInLibrary'
+import { useEmployeesMap } from '../state/appStore'
 import { stripDuplicateLeadingHeading, titleDuplicatesBodyStart } from './channel-post-model'
-import { CHANNEL_MEDIA_INVALIDATE_EVENT } from './StorageMigrationModal'
+import { channelPlatform, formatChannelAuthor, parseXAuthor } from './ChannelAvatar'
+import {
+  ChannelEditorialLayout,
+  ChannelXTweetLayout,
+  type ChannelCardSharedProps,
+} from './ChannelNewsCardLayouts'
+import { ChannelPostActions, type OpenChannelActionsMenu } from './ChannelPostActions'
+import {
+  buildChannelGalleryItems,
+  ChannelAuthorAvatarNode,
+  ChannelPhotoGrid,
+  extractYouTubeDuration,
+  filterChannelPostPhotos,
+  formatChannelRelativeTime,
+  readChannelImage,
+} from './channels/ChannelNewsMedia'
+import { HubBotPopover, setCachedPostSynthesis, usePostSynthesis } from './HubBotDispatcher'
+import { useMessengerActions } from './useMessenger'
+
 export { ChannelAvatar, avatarInitials, channelPlatform, formatChannelAuthor, parseXAuthor } from './ChannelAvatar'
+export { ChannelImage, readChannelImage } from './channels/ChannelNewsMedia'
 
-function formatDurationSeconds(totalSeconds: number): string | null {
-  if (!Number.isFinite(totalSeconds) || totalSeconds <= 0) return null
-  const secs = Math.floor(totalSeconds)
-  const h = Math.floor(secs / 3600)
-  const m = Math.floor((secs % 3600) / 60)
-  const s = secs % 60
-  if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
-  return `${m}:${String(s).padStart(2, '0')}`
-}
-
-function parseIsoDuration(iso: string): string | null {
-  const match = /^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$/i.exec(iso.trim())
-  if (!match) return null
-  const h = Number(match[1] ?? 0)
-  const m = Number(match[2] ?? 0)
-  const s = Number(match[3] ?? 0)
-  return formatDurationSeconds(h * 3600 + m * 60 + s)
-}
-
-function extractYouTubeDuration(post: ChannelPost): string | null {
-  if (post.plugin !== 'youtube') return null
-  const meta = post as ChannelPost & {
-    duration?: string | number
-    durationSeconds?: number
-    videoDuration?: string
-    youtube?: { duration?: string | number; durationSeconds?: number }
+function resolveSafeExternalHref(rawHref: string | undefined): string | null {
+  if (!rawHref) return null
+  const trimmed = rawHref.trim()
+  if (!trimmed) return null
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:' && parsed.protocol !== 'mailto:') return null
+    return trimmed
+  } catch {
+    return null
   }
-  const candidates: Array<string | number | undefined> = [
-    meta.youtube?.durationSeconds,
-    meta.youtube?.duration,
-    meta.durationSeconds,
-    meta.duration,
-    meta.videoDuration,
-  ]
-  for (const candidate of candidates) {
-    if (typeof candidate === 'number') {
-      const formatted = formatDurationSeconds(candidate)
-      if (formatted) return formatted
-    } else if (typeof candidate === 'string' && candidate.trim()) {
-      const trimmed = candidate.trim()
-      if (/^\d{1,2}:\d{2}(?::\d{2})?$/.test(trimmed)) return trimmed
-      const iso = parseIsoDuration(trimmed)
-      if (iso) return iso
-      if (/^\d+$/.test(trimmed)) {
-        const formatted = formatDurationSeconds(Number(trimmed))
-        if (formatted) return formatted
-      }
-    }
-  }
-  const text = `${post.title ?? ''}\n${post.body ?? ''}`
-  const labeledMatch = /(?:duration|length|runtime|时长)\s*[:：]\s*(\d{1,2}:\d{2}(?::\d{2})?|PT(?:\d+H)?(?:\d+M)?(?:\d+S)?)/i.exec(text)
-  if (labeledMatch) {
-    return /^\d/.test(labeledMatch[1]) ? labeledMatch[1] : parseIsoDuration(labeledMatch[1])
-  }
-  const bracketMatch = /[\[(](\d{1,2}:\d{2}(?::\d{2})?)[\])]/.exec(post.title ?? '')
-  if (bracketMatch) return bracketMatch[1]
-  return null
-}
-
-const numberFormatCache = new Map<string, Intl.NumberFormat>()
-function formatCompactViews(views: number) {
-  const locale = interfaceLocale()
-  let fmt = numberFormatCache.get(locale)
-  if (!fmt) {
-    fmt = new Intl.NumberFormat(locale, { notation: 'compact', maximumFractionDigits: 1 })
-    numberFormatCache.set(locale, fmt)
-  }
-  return fmt.format(views)
-}
-
-const channelImageListeners = new Map<Element, (visible: boolean) => void>()
-let channelImageObserver: IntersectionObserver | undefined
-function watchChannelImage(element: Element, update: (visible: boolean) => void) {
-  channelImageObserver ??= new IntersectionObserver(
-    (entries) => {
-      for (const entry of entries) channelImageListeners.get(entry.target)?.(entry.isIntersecting)
-    },
-    { rootMargin: '240px' },
-  )
-  channelImageListeners.set(element, update)
-  channelImageObserver.observe(element)
-  return () => {
-    channelImageObserver?.unobserve(element)
-    channelImageListeners.delete(element)
-    if (!channelImageListeners.size) {
-      channelImageObserver?.disconnect()
-      channelImageObserver = undefined
-    }
-  }
-}
-
-export async function readChannelImage(channelId: string, postId: string, mediaId: string, maxEdge?: number) {
-  return cachedChannelImage(channelId + ':' + postId + ':' + mediaId + ':' + (maxEdge ?? 0), () =>
-    api.call<{ data: string; mimeType: string }>('channel.image', {
-      channelId,
-      postId,
-      mediaId,
-      ...(maxEdge ? { maxEdge } : {}),
-    }),
-  )
-}
-
-/**
- * Lazy-loads published local media when entering the viewport, and retains its bounded LRU `src`
- * across scroll-out/scroll-in so fast 120Hz scrolling never flashes placeholder icons or re-runs fade animations.
- */
-export function ChannelImage({
-  channelId,
-  postId,
-  mediaId,
-  alt,
-  onReady,
-  onRelease,
-  fallback,
-  maxEdge = 1280,
-  noDrag = false,
-}: {
-  channelId: string
-  postId: string
-  mediaId: string
-  alt: string
-  onReady?: (src: string) => void
-  onRelease?: () => void
-  fallback?: ReactNode
-  maxEdge?: number
-  noDrag?: boolean
-}) {
-  const imageKey = `${channelId}:${postId}:${mediaId}:${maxEdge}`
-  const box = useRef<HTMLSpanElement>(null)
-  const [visible, setVisible] = useState(false)
-  const [attempt, setAttempt] = useState(0)
-  const [image, setImage] = useState<{ key: string; src: string; failed: boolean }>({
-    key: imageKey,
-    src: '',
-    failed: false,
-  })
-  const ready = useRef(onReady)
-  const release = useRef(onRelease)
-  ready.current = onReady
-  release.current = onRelease
-
-  const currentSrc = image.key === imageKey ? image.src : ''
-  const currentFailed = image.key === imageKey && image.failed
-
-  useEffect(() => {
-    const el = box.current
-    if (!el) return
-    return watchChannelImage(el, (isIntersecting) => {
-      setVisible((prev) => prev || isIntersecting)
-    })
-  }, [])
-
-  useEffect(() => {
-    const offEvent = api.onEvent((event) => {
-      if (
-        event.channel === 'client:connected' ||
-        event.channel === 'hosts:changed' ||
-        (event.channel === 'channel:changed' &&
-          (!event.payload.channelIds?.length || event.payload.channelIds.includes(channelId)))
-      ) {
-        setImage((prev) => {
-          if (prev.key === imageKey && prev.failed) {
-            setAttempt((n) => n + 1)
-            return { key: imageKey, src: '', failed: false }
-          }
-          return prev
-        })
-      }
-    })
-    const onInvalidate = (ev: Event) => {
-      const detail = (ev as CustomEvent<{ entityId?: string }>).detail
-      if (!detail?.entityId || detail.entityId === channelId) {
-        invalidateChannelImageCache(channelId)
-        setImage({ key: imageKey, src: '', failed: false })
-        setAttempt((n) => n + 1)
-      }
-    }
-    window.addEventListener(CHANNEL_MEDIA_INVALIDATE_EVENT, onInvalidate)
-    return () => {
-      offEvent()
-      window.removeEventListener(CHANNEL_MEDIA_INVALIDATE_EVENT, onInvalidate)
-    }
-  }, [imageKey, channelId])
-
-  useEffect(() => {
-    return () => {
-      release.current?.()
-    }
-  }, [imageKey])
-
-  useEffect(() => {
-    if (image.key !== imageKey) {
-      setImage({ key: imageKey, src: '', failed: false })
-    }
-    if (!visible) return
-    if (image.key === imageKey && (image.src || image.failed)) return
-    let alive = true
-    void readChannelImage(channelId, postId, mediaId, maxEdge)
-      .then((value) => {
-        if (alive) {
-          setImage({ key: imageKey, src: value, failed: false })
-          ready.current?.(value)
-        }
-      })
-      .catch(() => {
-        if (alive) setImage({ key: imageKey, src: '', failed: true })
-      })
-    return () => {
-      alive = false
-    }
-  }, [imageKey, channelId, postId, mediaId, maxEdge, visible, attempt, image.key, image.src, image.failed])
-
-  const state = currentSrc ? 'ready' : currentFailed ? 'error' : visible ? 'loading' : 'idle'
-
-  if (currentFailed && fallback !== undefined) {
-    return <>{fallback}</>
-  }
-
-  return (
-    <span
-      ref={box}
-      className={'channel-local-image' + (currentFailed ? ' unavailable' : '')}
-      data-state={state}
-      aria-busy={state === 'loading' || undefined}
-    >
-      {currentSrc ? (
-        <img
-          src={currentSrc}
-          alt={alt}
-          decoding="async"
-          {...imageDragAttrs({
-            name: alt || mediaId,
-            location: { channel: channelId, path: `${postId}/${mediaId}` },
-            enabled: !noDrag,
-          })}
-          onError={() => {
-            invalidateChannelImageCache(channelId)
-            release.current?.()
-            setImage({ key: imageKey, src: '', failed: true })
-          }}
-        />
-      ) : currentFailed ? (
-        <button
-          type="button"
-          className="channel-image-retry"
-          aria-label={uiText('Retry loading image')}
-          title={uiText('Retry loading image')}
-          onClick={(event) => {
-            event.stopPropagation()
-            invalidateChannelImageCache(channelId)
-            setImage({ key: imageKey, src: '', failed: false })
-            setAttempt((n) => n + 1)
-          }}
-        >
-          <Icon name="warning" />
-          {maxEdge > 96 && <span>{uiText('Retry')}</span>}
-        </button>
-      ) : (
-        <Icon name="file-media" />
-      )}
-    </span>
-  )
 }
 
 export const ChannelNewsCard = memo(function ChannelNewsCard({
@@ -309,7 +65,7 @@ export const ChannelNewsCard = memo(function ChannelNewsCard({
   threadConnectBottom = false,
   unread,
   synthesis: propSynthesis,
-  sessions,
+  sessions: propSessions,
 }: {
   post: ChannelPost
   postMode?: boolean
@@ -332,6 +88,11 @@ export const ChannelNewsCard = memo(function ChannelNewsCard({
 }) {
   useI18n()
   const isZh = interfaceLanguage() === 'zh-CN'
+  const employeesMap = useEmployeesMap()
+  const sessions = useMemo(
+    () => propSessions ?? Array.from(employeesMap.values()),
+    [propSessions, employeesMap],
+  )
   const entries = album ?? [post]
   const documents = entries.flatMap((entry) => (entry.files ?? []).map((file) => ({ post: entry, file })))
   const telegram =
@@ -435,39 +196,12 @@ export const ChannelNewsCard = memo(function ChannelNewsCard({
     }
   }
 
-  const photos = post.media.filter(
-    (media) =>
-      media.id !== post.avatarMediaId &&
-      !post.files?.some((file) => file.thumbnailMediaId === media.id) &&
-      media.mimeType.startsWith('image/'),
-  )
-  const items: GalleryImage[] = photos.map((media) => ({
-    path: media.id + '/' + media.name,
-    messageId: post.id,
-    caption: post.title || post.body,
-  }))
+  const photos = useMemo(() => filterChannelPostPhotos(post), [post])
+  const items = useMemo(() => buildChannelGalleryItems(post, photos), [post, photos])
   const xAuthor = post.plugin === 'x' ? parseXAuthor(post.authorName || post.sourceName, post.authorUrl) : null
   const author = xAuthor ? xAuthor.displayName : formatChannelAuthor(post.plugin, post.authorName || post.sourceName)
   const identity = post.sourceAvatar ?? sourceAvatar
-  const age = Math.max(0, Math.floor((Date.now() - post.publishedAt) / 60000))
-  const relative =
-    age < 1
-      ? isZh
-        ? '刚刚'
-        : uiText('now')
-      : age < 60
-        ? isZh
-          ? `${age}分钟前`
-          : `${age}m`
-        : age < 1440
-          ? isZh
-            ? `${Math.floor(age / 60)}小时前`
-            : `${Math.floor(age / 60)}h`
-          : age < 1440 * 7
-            ? isZh
-              ? `${Math.floor(age / 1440)}天前`
-              : `${Math.floor(age / 1440)}d`
-            : formatShortMonthDay(post.publishedAt)
+  const relative = formatChannelRelativeTime(post.publishedAt, isZh)
   const handle =
     post.plugin === 'x'
       ? xAuthor?.handle
@@ -475,7 +209,8 @@ export const ChannelNewsCard = memo(function ChannelNewsCard({
           post.plugin === 'youtube' ? /youtube\.com\/@([^/?#]+)/ : /(?:x\.com|twitter\.com)\/@?([^/?#]+)/,
         )?.[1]
   const showHandle = Boolean(handle && author.toLowerCase() !== ('@' + handle).toLowerCase())
-  const community = post.plugin === 'reddit' && post.sourceName ? formatChannelAuthor('reddit', post.sourceName) : undefined
+  const community =
+    post.plugin === 'reddit' && post.sourceName ? formatChannelAuthor('reddit', post.sourceName) : undefined
   const showCommunity = !!community && community.toLowerCase() !== author.toLowerCase()
   const mediaIds = JSON.stringify(photos.map((media) => media.id))
   const galleryPhoto = gallery?.mediaIds === mediaIds ? photos[gallery.index] : undefined
@@ -520,7 +255,6 @@ export const ChannelNewsCard = memo(function ChannelNewsCard({
     !post.body.trim() &&
     (!post.title?.trim() || documents.some((item) => item.file.name === post.title?.trim()))
   const hasImages = photos.length > 0
-
   const isXTweet = post.plugin === 'x' && !isPureDocumentPost
   const isYouTube = post.plugin === 'youtube'
   const isReddit = post.plugin === 'reddit'
@@ -602,103 +336,81 @@ export const ChannelNewsCard = memo(function ChannelNewsCard({
   }
 
   const openOriginalPost = async () => {
-    if (!post.url) return
+    const safeUrl = resolveSafeExternalHref(post.url)
+    if (!safeUrl) return
     setError('')
     try {
-      await api.call('external.open', { url: post.url })
+      await api.openExternal(safeUrl)
     } catch (cause) {
       if (alive.current) setError((cause as Error).message)
     }
   }
 
-  const avatarNode = (
-    <span className="channel-author-avatar">
-      {post.plugin !== 'telegram' && post.avatarMediaId ? (
-        <ChannelImage
-          channelId={post.channelId}
-          postId={post.id}
-          mediaId={post.avatarMediaId}
-          alt=""
-          maxEdge={96}
-          noDrag
-          fallback={
-            <ChannelAvatar
-              social
-              kind={post.plugin}
-              avatar={identity?.sourceId === post.sourceId ? identity : undefined}
-              name={author}
-            />
-          }
-        />
-      ) : (
-        <ChannelAvatar
-          social
-          kind={post.plugin}
-          avatar={identity?.sourceId === post.sourceId ? identity : undefined}
-          name={author}
-        />
-      )}
-    </span>
+  const avatarNode = <ChannelAuthorAvatarNode post={post} author={author} identity={identity} />
+  const photoGrid = (
+    <ChannelPhotoGrid
+      post={post}
+      photos={photos}
+      fullContent={fullContent}
+      postMode={postMode}
+      isYouTube={isYouTube}
+      youtubeDuration={youtubeDuration}
+      downloadingMedia={downloadingMedia}
+      savedMedia={savedMedia}
+      imagesRef={images}
+      buttonsRef={buttons}
+      onOpenGallery={(index) => setGallery({ index, mediaIds })}
+      onDownloadMedia={(mediaId) => void downloadMediaToFolder(mediaId)}
+    />
   )
 
-  const photoGrid = hasImages && (
-    <div className="channel-news-images" data-count={Math.min(photos.length, 4)}>
-      {(fullContent ? photos : photos.slice(0, 4)).map((media, index) => (
-        <div key={media.id} className="channel-news-image-tile">
-          <button
-            type="button"
-            className="channel-news-image-open"
-            ref={(element) => {
-              if (element) buttons.current.set(media.id, element)
-              else buttons.current.delete(media.id)
-            }}
-            aria-label={uiText('Preview {0}', [media.name])}
-            onClick={() => setGallery({ index, mediaIds })}
-          >
-            <ChannelImage
-              channelId={post.channelId}
-              postId={post.id}
-              mediaId={media.id}
-              alt={media.name}
-              maxEdge={postMode && post.plugin === 'youtube' ? 960 : 1280}
-              onReady={(src) => images.current.set(media.id, src)}
-              onRelease={() => images.current.delete(media.id)}
-            />
-            {isYouTube && index === 0 && (
-              <>
-                <span className="youtube-play-overlay" aria-hidden="true">
-                  <span className="youtube-play-circle">
-                    <Play size={22} fill="currentColor" strokeWidth={1.5} />
-                  </span>
-                </span>
-                <span className="youtube-video-badge" aria-hidden="true">
-                  {youtubeDuration ?? 'YouTube'}
-                </span>
-              </>
-            )}
-            {!fullContent && index === 3 && photos.length > 4 && (
-              <span className="channel-image-more">+{photos.length - 4}</span>
-            )}
-          </button>
-          <button
-            type="button"
-            className={'channel-photo-download' + (savedMedia[media.id] ? ' is-saved' : '')}
-            data-photo-download={media.id}
-            disabled={!!downloadingMedia[media.id]}
-            aria-label={uiText(savedMedia[media.id] ? 'Open in Library' : 'Save image to channel folder')}
-            title={uiText(savedMedia[media.id] ? 'Open channel folder in Library' : 'Save image to channel folder')}
-            onClick={(event) => {
-              event.stopPropagation()
-              if (savedMedia[media.id]) void openChannelFolderInLibrary(post.channelId)
-              else void downloadMediaToFolder(media.id)
-            }}
-          >
-            <Icon name={downloadingMedia[media.id] ? 'loading' : savedMedia[media.id] ? 'folder-library' : 'cloud-download'} />
-          </button>
-        </div>
-      ))}
-    </div>
-  )
+  const sharedProps: ChannelCardSharedProps = {
+    post,
+    isZh,
+    author,
+    handle,
+    showHandle,
+    community,
+    showCommunity,
+    relative,
+    channelName,
+    inPlatformChannel,
+    platformDisplayName,
+    unread,
+    showHeading,
+    displayBody,
+    fullContent,
+    expanded,
+    documents,
+    channelStorage,
+    photoGrid,
+    avatarNode,
+    visibleSynthesis,
+    cachedSynthesis,
+    hasProvenance,
+    isPureDocumentPost,
+    isYouTube,
+    isReddit,
+    externalActionLabel,
+    savingBookmark,
+    copiedTweet,
+    error,
+    askBotBtnRef,
+    onAuthor,
+    onChanged,
+    onOpenMenu: (button) => openMenuRef.current?.(button),
+    onExpand: () => void expand(),
+    onDismissSynthesis: (id) => {
+      setDismissedSynthesisId(id)
+      if (cachedSynthesis?.id === id) {
+        setCachedPostSynthesis(post.id, null)
+      }
+    },
+    onOpenBotPopover: openBotPopover,
+    onToggleBookmark: () => void toggleBookmark(),
+    onCopyText: () => void copyTweetText(),
+    onOpenOriginal: () => void openOriginalPost(),
+  }
 
   return (
     <article
@@ -720,471 +432,9 @@ export const ChannelNewsCard = memo(function ChannelNewsCard({
       style={{ position: 'relative' }}
     >
       {isXTweet ? (
-        <div className="x-tweet-layout">
-          <div className="x-tweet-gutter">
-            <button
-              type="button"
-              className="x-tweet-avatar-btn"
-              aria-label={uiText('Author information {0}', [author])}
-              onClick={() => onAuthor(post.sourceId)}
-            >
-              {avatarNode}
-            </button>
-            {threadConnectBottom && <span className="x-thread-connector" aria-hidden="true" />}
-          </div>
-          <div className="x-tweet-main">
-            <header className="x-tweet-header">
-              <button
-                type="button"
-                className="channel-author x-tweet-author"
-                aria-label={uiText('Author information {0}', [author])}
-                onClick={() => onAuthor(post.sourceId)}
-              >
-                <strong className="x-tweet-name">{author}</strong>
-                {showHandle && <span className="x-tweet-handle">@{handle}</span>}
-                <span className="x-tweet-dot" aria-hidden="true">·</span>
-                <time
-                  className="x-tweet-time"
-                  dateTime={new Date(post.publishedAt).toISOString()}
-                  title={formatMessageDateTime(post.publishedAt, true)}
-                >
-                  {relative}
-                </time>
-                {!inPlatformChannel && channelName && channelName !== author && (
-                  <span className="channel-platform-badge" data-platform={post.plugin}>
-                    {channelPlatform(post.plugin)}
-                  </span>
-                )}
-              </button>
-              <span className="x-tweet-header-end">
-                {unread && <span className="x-tweet-unread-dot" aria-label={isZh ? '未读' : 'Unread'} title={isZh ? '未读' : 'Unread'} />}
-                <button
-                  type="button"
-                  className="x-tweet-more-btn"
-                  data-channel-more={post.id}
-                  aria-haspopup="menu"
-                  aria-label={uiText('Article actions')}
-                  title={uiText('Article actions')}
-                  onClick={(event) => {
-                    event.stopPropagation()
-                    openMenuRef.current?.(event.currentTarget)
-                  }}
-                >
-                  <MoreHorizontal size={16} />
-                </button>
-              </span>
-            </header>
-
-            {showHeading && <h2 className="x-tweet-title">{post.title}</h2>}
-            {!!documents.length && (
-              <div className="channel-news-documents">
-                {documents.map(({ post: owner, file }) => (
-                  <ChannelDocument
-                    key={owner.id + '/' + file.id}
-                    postId={owner.id}
-                    channelId={owner.channelId}
-                    channelName={channelName}
-                    channelStorage={channelStorage}
-                    file={file}
-                    preview={
-                      file.thumbnailMediaId ? (
-                        <ChannelImage channelId={owner.channelId} postId={owner.id} mediaId={file.thumbnailMediaId} alt="" noDrag />
-                      ) : undefined
-                    }
-                    onSaved={() =>
-                      owner.id === post.id && void api.call<ChannelPost>('channel.post', { id: post.id }).then(onChanged)
-                    }
-                  />
-                ))}
-              </div>
-            )}
-            {displayBody && (
-              <>
-                <RichMessageText
-                  quoteText
-                  className={
-                    'channel-news-body x-tweet-body' +
-                    (!fullContent && !expanded && displayBody.length > 700 ? ' collapsed' : '')
-                  }
-                  text={displayBody}
-                  images={false}
-                />
-                {!fullContent && displayBody.length > 700 && (
-                  <button className="channel-read-more x-tweet-read-more" aria-expanded={expanded} onClick={() => void expand()}>
-                    {uiText(expanded ? 'Show less' : 'Read more')}
-                    <Icon name={expanded ? 'chevron-up' : 'chevron-down'} />
-                  </button>
-                )}
-              </>
-            )}
-            {photoGrid}
-
-            {visibleSynthesis && (
-              <InlineBotSynthesisCard
-                synthesis={visibleSynthesis}
-                post={post}
-                defaultCollapsed={visibleSynthesis.status === 'done' && !cachedSynthesis}
-                onDismiss={() => {
-                  setDismissedSynthesisId(visibleSynthesis.id)
-                  if (cachedSynthesis?.id === visibleSynthesis.id) {
-                    setCachedPostSynthesis(post.id, null)
-                  }
-                }}
-              />
-            )}
-
-            <div
-              className="x-tweet-actions"
-              role="toolbar"
-              aria-label={isZh ? '推文操作' : 'Post actions'}
-            >
-              <button
-                ref={askBotBtnRef}
-                type="button"
-                className="x-tweet-action-btn"
-                data-channel-ask-bot={post.id}
-                data-channel-action="ask-bot"
-                data-hub-action="ask-bot"
-                data-triage-action="ask-bot"
-                aria-label={isZh ? '问 Bot (B)' : 'Ask Bot (B)'}
-                title={isZh ? '问 Bot (B)' : 'Ask Bot (B)'}
-                onClick={(event) => {
-                  event.stopPropagation()
-                  openBotPopover()
-                }}
-              >
-                <Bot size={15} />
-                <span>{isZh ? '问 Bot' : 'Ask Bot'}</span>
-              </button>
-              <button
-                type="button"
-                className={'x-tweet-action-btn' + (post.saved ? ' is-saved' : '')}
-                data-channel-bookmark={post.id}
-                data-channel-action="save"
-                data-triage-action="bookmark"
-                data-active={post.saved ? 'true' : undefined}
-                aria-pressed={post.saved}
-                disabled={savingBookmark}
-                aria-label={isZh ? '收藏 (S)' : 'Save (S)'}
-                title={isZh ? (post.saved ? '取消收藏 (S)' : '收藏推文 (S)') : post.saved ? 'Remove bookmark (S)' : 'Save (S)'}
-                onClick={(event) => {
-                  event.stopPropagation()
-                  void toggleBookmark()
-                }}
-              >
-                <Bookmark size={15} fill={post.saved ? 'currentColor' : 'none'} />
-                <span>{post.saved ? (isZh ? '已收藏' : 'Saved') : isZh ? '收藏' : 'Save'}</span>
-              </button>
-              <button
-                type="button"
-                className={'x-tweet-action-btn' + (copiedTweet ? ' is-copied' : '')}
-                aria-label={isZh ? '复制内容' : 'Copy text'}
-                title={isZh ? '复制推文内容' : 'Copy post text'}
-                onClick={(event) => {
-                  event.stopPropagation()
-                  void copyTweetText()
-                }}
-              >
-                {copiedTweet ? <Check size={14} /> : <Copy size={14} />}
-                <span>{copiedTweet ? (isZh ? '已复制' : 'Copied') : isZh ? '复制' : 'Copy'}</span>
-              </button>
-              {post.url && (
-                <button
-                  type="button"
-                  className="x-tweet-action-btn is-link"
-                  aria-label={isZh ? '在 X 查看原文' : 'Open on X'}
-                  title={post.url}
-                  onClick={(event) => {
-                    event.stopPropagation()
-                    void openOriginalPost()
-                  }}
-                >
-                  <ExternalLink size={14} />
-                  <span>{isZh ? '原文' : 'X'}</span>
-                </button>
-              )}
-            </div>
-
-            {error && (
-              <p className="channel-inline-error" role="alert">
-                {uiText(error)}
-              </p>
-            )}
-          </div>
-        </div>
+        <ChannelXTweetLayout {...sharedProps} threadConnectBottom={threadConnectBottom} />
       ) : (
-        <>
-          {/* Clean resting editorial header */}
-          <header className="channel-editorial-header">
-            <button
-              className="channel-author"
-              aria-label={uiText('Author information {0}', [isReddit && community ? community : author])}
-              onClick={() => onAuthor(post.sourceId)}
-            >
-              {avatarNode}
-              <span>
-                {isReddit && community ? (
-                  <>
-                    <strong className="reddit-community-heading">
-                      <span className="reddit-subreddit-pill">{community}</span>
-                    </strong>
-                    <small style={{ display: 'inline-flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
-                      {showCommunity && (
-                        <>
-                          <span>{author.startsWith('u/') ? author : `u/${author}`}</span>
-                          <b>·</b>
-                        </>
-                      )}
-                      <time dateTime={new Date(post.publishedAt).toISOString()} title={formatMessageDateTime(post.publishedAt, true)}>
-                        {relative}
-                      </time>
-                      {!inPlatformChannel && (
-                        <span className="channel-platform-badge" data-platform={post.plugin}>
-                          {platformDisplayName}
-                        </span>
-                      )}
-                    </small>
-                  </>
-                ) : (
-                  <>
-                    <strong style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                      {author}
-                    </strong>
-                    <small style={{ display: 'inline-flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
-                      {channelName && channelName !== author && <span>{channelName}</span>}
-                      {showCommunity && (
-                        <>
-                          {channelName && channelName !== author && <b>·</b>}
-                          <span>{community}</span>
-                        </>
-                      )}
-                      {!showCommunity && showHandle && (
-                        <>
-                          {channelName && channelName !== author && <b>·</b>}
-                          <span>@{handle}</span>
-                        </>
-                      )}
-                      {(channelName || showCommunity || showHandle) && <b>·</b>}
-                      <time dateTime={new Date(post.publishedAt).toISOString()} title={formatMessageDateTime(post.publishedAt, true)}>
-                        {relative}
-                      </time>
-                      {!inPlatformChannel && (
-                        <span className="channel-platform-badge" data-platform={post.plugin}>
-                          {platformDisplayName}
-                        </span>
-                      )}
-                    </small>
-                  </>
-                )}
-              </span>
-            </button>
-            <span className="channel-editorial-header-end">
-              {unread && (
-                <span
-                  className="x-tweet-unread-dot"
-                  aria-label={isZh ? '未读' : 'Unread'}
-                  title={isZh ? '未读' : 'Unread'}
-                />
-              )}
-              {!isPureDocumentPost && (
-                <button
-                  type="button"
-                  className="x-tweet-more-btn"
-                  data-channel-more={post.id}
-                  aria-haspopup="menu"
-                  aria-label={uiText('Article actions')}
-                  title={uiText('Article actions')}
-                  onClick={(event) => {
-                    event.stopPropagation()
-                    openMenuRef.current?.(event.currentTarget)
-                  }}
-                >
-                  <MoreHorizontal size={16} />
-                </button>
-              )}
-            </span>
-          </header>
-
-          {fullContent && photoGrid}
-          {showHeading && <h2>{post.title}</h2>}
-          {!!documents.length && (
-            <div className="channel-news-documents">
-              {documents.map(({ post: owner, file }) => (
-                <ChannelDocument
-                  key={owner.id + '/' + file.id}
-                  postId={owner.id}
-                  channelId={owner.channelId}
-                  channelName={channelName}
-                  channelStorage={channelStorage}
-                  file={file}
-                  preview={
-                    file.thumbnailMediaId ? (
-                      <ChannelImage channelId={owner.channelId} postId={owner.id} mediaId={file.thumbnailMediaId} alt="" noDrag />
-                    ) : undefined
-                  }
-                  onSaved={() =>
-                    owner.id === post.id && void api.call<ChannelPost>('channel.post', { id: post.id }).then(onChanged)
-                  }
-                />
-              ))}
-            </div>
-          )}
-          {displayBody && (
-            <>
-              <RichMessageText
-                quoteText
-                className={'channel-news-body' + (!fullContent && !expanded && displayBody.length > 700 ? ' collapsed' : '')}
-                text={displayBody}
-                images={false}
-              />
-              {!fullContent && displayBody.length > 700 && (
-                <button className="channel-read-more" aria-expanded={expanded} onClick={() => void expand()}>
-                  {uiText(expanded ? 'Show less' : 'Read more')}
-                  <Icon name={expanded ? 'chevron-up' : 'chevron-down'} />
-                </button>
-              )}
-            </>
-          )}
-          {!fullContent && photoGrid}
-          {post.plugin === 'telegram' && (
-            <div className="telegram-document-bottom">
-              <div className="telegram-original-reactions">
-                {telegram?.reactions?.map((reaction) => (
-                  <span key={reaction.emoji}>
-                    <span>{reaction.emoji}</span>
-                    {formatCompactViews(reaction.count)}
-                  </span>
-                ))}
-              </div>
-              <span className="telegram-original-stats">
-                {telegram?.views !== undefined && (
-                  <>
-                    <Icon name="eye" />
-                    {formatCompactViews(telegram.views)}
-                  </>
-                )}
-                <time dateTime={new Date(post.publishedAt).toISOString()}>{formatMessageClock(post.publishedAt)}</time>
-              </span>
-            </div>
-          )}
-
-          {/* Resting-state Bot Summary Strip or expanded InlineBotSynthesisCard */}
-          {visibleSynthesis && (
-            <InlineBotSynthesisCard
-              synthesis={visibleSynthesis}
-              post={post}
-              defaultCollapsed={visibleSynthesis.status === 'done' && !cachedSynthesis}
-              onDismiss={() => {
-                setDismissedSynthesisId(visibleSynthesis.id)
-                if (cachedSynthesis?.id === visibleSynthesis.id) {
-                  setCachedPostSynthesis(post.id, null)
-                }
-              }}
-            />
-          )}
-
-          {/* Already-transferred items show clickable ProvenancePill badges */}
-          {hasProvenance && (
-            <div
-              className="channel-editorial-provenance"
-              style={{
-                display: 'flex',
-                flexWrap: 'wrap',
-                alignItems: 'center',
-                gap: 6,
-                marginTop: 8,
-              }}
-            >
-              {post.saved && (
-                <ProvenancePill
-                  compact
-                  entity={{ kind: 'library', section: 'saved-clips', title: post.title || author }}
-                  label={uiText('Saved Clips')}
-                />
-              )}
-            </div>
-          )}
-
-          {!isPureDocumentPost && (
-            <div
-              className="channel-card-actions x-tweet-actions"
-              role="toolbar"
-              aria-label={isZh ? '文章操作' : 'Post actions'}
-            >
-              <button
-                ref={askBotBtnRef}
-                type="button"
-                className="x-tweet-action-btn"
-                data-channel-ask-bot={post.id}
-                data-channel-action="ask-bot"
-                data-hub-action="ask-bot"
-                data-triage-action="ask-bot"
-                aria-label={isZh ? '问 Bot (B)' : 'Ask Bot (B)'}
-                title={isZh ? '问 Bot (B)' : 'Ask Bot (B)'}
-                onClick={(event) => {
-                  event.stopPropagation()
-                  openBotPopover()
-                }}
-              >
-                <Bot size={15} />
-                <span>{isZh ? '问 Bot' : 'Ask Bot'}</span>
-              </button>
-              <button
-                type="button"
-                className={'x-tweet-action-btn' + (post.saved ? ' is-saved' : '')}
-                data-channel-bookmark={post.id}
-                data-channel-action="save"
-                data-triage-action="bookmark"
-                data-active={post.saved ? 'true' : undefined}
-                aria-pressed={post.saved}
-                disabled={savingBookmark}
-                aria-label={isZh ? '收藏 (S)' : 'Save (S)'}
-                title={isZh ? (post.saved ? '取消收藏 (S)' : '收藏文章 (S)') : post.saved ? 'Remove bookmark (S)' : 'Save (S)'}
-                onClick={(event) => {
-                  event.stopPropagation()
-                  void toggleBookmark()
-                }}
-              >
-                <Bookmark size={15} fill={post.saved ? 'currentColor' : 'none'} />
-                <span>{post.saved ? (isZh ? '已收藏' : 'Saved') : isZh ? '收藏' : 'Save'}</span>
-              </button>
-              <button
-                type="button"
-                className={'x-tweet-action-btn' + (copiedTweet ? ' is-copied' : '')}
-                aria-label={isZh ? '复制内容' : 'Copy text'}
-                title={isZh ? '复制文章内容' : 'Copy post text'}
-                onClick={(event) => {
-                  event.stopPropagation()
-                  void copyTweetText()
-                }}
-              >
-                {copiedTweet ? <Check size={14} /> : <Copy size={14} />}
-                <span>{copiedTweet ? (isZh ? '已复制' : 'Copied') : isZh ? '复制' : 'Copy'}</span>
-              </button>
-              {post.url && (
-                <button
-                  type="button"
-                  className={'x-tweet-action-btn is-link' + (isYouTube ? ' is-youtube-watch' : '')}
-                  aria-label={externalActionLabel}
-                  title={post.url}
-                  onClick={(event) => {
-                    event.stopPropagation()
-                    void openOriginalPost()
-                  }}
-                >
-                  {isYouTube ? <Play size={13} fill="currentColor" /> : <ExternalLink size={14} />}
-                  <span>{externalActionLabel}</span>
-                </button>
-              )}
-            </div>
-          )}
-
-          {error && (
-            <p className="channel-inline-error" role="alert">
-              {uiText(error)}
-            </p>
-          )}
-        </>
+        <ChannelEditorialLayout {...sharedProps} telegram={telegram} />
       )}
 
       {botPopoverOpen && (
@@ -1213,7 +463,11 @@ export const ChannelNewsCard = memo(function ChannelNewsCard({
               },
               prepareReply: messengerActions?.prepareReply
                 ? (to, reply, textOnly) =>
-                    messengerActions.prepareReply(to, { conversation: reply.conversation, id: reply.id }, textOnly ?? true)
+                    messengerActions.prepareReply(
+                      to,
+                      { conversation: reply.conversation, id: reply.id },
+                      textOnly ?? true,
+                    )
                 : undefined,
             })
           }}

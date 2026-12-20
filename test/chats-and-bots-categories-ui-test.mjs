@@ -108,8 +108,8 @@ try {
   const initialCats = await runCli('chats', 'category-list')
   assert.deepEqual(
     initialCats.unified.map((c) => c.id),
-    ['type:web', 'type:dot-grok', 'type:board'],
-    'Unified categories must start with editable built-in Web AI, Cloud Bots, and Board presets',
+    ['type:web', 'type:board'],
+    'Unified categories must start with editable built-in Web AI and Board presets',
   )
 
   const cliSaved = await runCli(
@@ -163,7 +163,7 @@ try {
   await runCli('chats', 'category-delete', cliSaved.category.id)
   assert.deepEqual(
     (await runCli('chats', 'category-list')).unified.map((c) => c.id),
-    ['type:web', 'type:dot-grok', 'type:board'],
+    ['type:web', 'type:board'],
   )
   checks.push('Core + CLI unified chats.category-{list,save,assign,delete} contract verified (cross-kind mixing, editable builtins, conflict checks)')
 
@@ -226,15 +226,15 @@ try {
   })
   assert.ok(Math.abs(webPad[0] - webPad[1]) < 0.5, `Chats selected pill padding must be symmetrical, got ${webPad}`)
 
-  // In "All", verify Web AI chats, Web AI group, Cloud Bots, AND Boards are ALL together in ONE unified sidebar!
+  // In "All", verify Web AI chats, Web AI group and Boards are ALL together in ONE unified sidebar!
   await rail.locator('.chats-category-all').click()
   await expect(dPage.locator('.chats-unified-list')).toContainText('GPT Multi-Send')
   await expect(dPage.locator('.chats-unified-list')).toContainText('GPT Strategy')
   await expect(dPage.locator('.chats-unified-list')).toContainText('GPT Research Group')
-  await expect(dPage.locator('.chats-unified-list')).toContainText(dotGroup.name)
-  await expect(dPage.locator('.chats-unified-list')).toContainText(grokGroup.name)
+  await expect(dPage.locator('.chats-unified-list')).not.toContainText(dotGroup.name)
+  await expect(dPage.locator('.chats-unified-list')).not.toContainText(grokGroup.name)
 
-  // Create unified "gpt" category mixing Web AI chats + Web AI group + Dot Cloud Bot + GPT Multi-Send Board!
+  // Create unified "gpt" category mixing Web AI chats + Web AI group + GPT Multi-Send Board!
   const addBtn = rail.locator('[data-chats-category-add="true"]')
   await addBtn.click()
   const dialog = dPage.locator('.chats-category-workspace')
@@ -243,38 +243,35 @@ try {
   await dialog.getByRole('checkbox', { name: 'Include GPT Multi-Send', exact: true }).check()
   await dialog.getByRole('checkbox', { name: 'Include GPT Strategy', exact: true }).check()
   await dialog.getByRole('checkbox', { name: 'Include GPT Research Group', exact: true }).check()
-  await dialog.getByRole('checkbox', { name: `Include ${dotGroup.name}`, exact: true }).check()
+  await expect(dialog.getByRole('checkbox', { name: `Include ${dotGroup.name}`, exact: true })).toHaveCount(0)
   await dialog.getByRole('button', { name: 'Create category', exact: true }).click()
   await expect(dialog).toHaveCount(0)
 
   const gptPill = rail.locator('.chats-category-pill', { hasText: 'gpt' })
   await expect(gptPill).toHaveAttribute('data-selected', 'true')
-  await expect(gptPill.locator('small')).toHaveText('4')
+  await expect(gptPill.locator('small')).toHaveText('3')
   assert.equal(await rail.locator('.chats-category-chip-more').count(), 0, 'Chats custom selected pill must have ZERO inline ... button')
   assert.equal(await rail.locator('.chats-category-chip button').count(), await rail.locator('.chats-category-chip').count(), 'Chats custom category chip must contain strictly 1 button')
   await dPage.waitForTimeout(200)
   await rail.screenshot({ path: path.join(SHOT_DIR, `${TAG}-07-chats-bar-closeup-gpt-light.png`) })
   await expect(dPage.locator('.chats-unified-list')).toContainText('GPT Multi-Send')
   await expect(dPage.locator('.chats-unified-list')).toContainText('GPT Strategy')
-  await expect(dPage.locator('.chats-unified-list')).toContainText(dotGroup.name)
+  await expect(dPage.locator('.chats-unified-list')).not.toContainText(dotGroup.name)
   await expect(dPage.locator('.chats-unified-list')).not.toContainText('Gemini Notes')
   await expect(dPage.locator('.chats-unified-list')).not.toContainText(grokGroup.name)
 
-  // Click Board -> Cloud Bot -> Web AI chat ALL INSIDE "gpt", verifying category stays "gpt" while right stage switches!
+  // Click Board -> Web AI chat ALL INSIDE "gpt", verifying category stays "gpt" while right stage switches!
   await dPage.locator(`[data-board-item="${boardA.id}"]`).click()
   await expect(dPage.locator('#chats-panel-board')).toBeVisible()
   await expect(gptPill).toHaveAttribute('data-selected', 'true')
   await dPage.waitForTimeout(250)
   await dPage.screenshot({ path: path.join(SHOT_DIR, `${TAG}-01-chats-unified-gpt-board-light.png`) })
 
-  await dPage.locator(`.chats-unified-list [data-chat="${dotGroup.id}"]`).click()
-  await expect(dPage.locator('#chats-panel-dot-grok')).toBeVisible()
-  await expect(gptPill).toHaveAttribute('data-selected', 'true')
-
+  await expect(dPage.locator('#chats-panel-dot-grok, #chats-tab-dot-grok')).toHaveCount(0)
   await dPage.locator(`.chats-unified-list [data-character-id="${gpt1.id}"]`).click()
   await expect(dPage.locator('#chats-panel-web')).toBeVisible()
   await expect(gptPill).toHaveAttribute('data-selected', 'true')
-  checks.push('Desktop Chats: unified "gpt" category mixes Board + Web AI + Web Group + Cloud Bot and switches stages without leaving category')
+  checks.push('Desktop Chats: unified "gpt" category mixes Board + Web AI + Web Group and switches stages without leaving category')
 
   // Create "gemini" and "grok" unified categories too
   await addBtn.click()
@@ -286,7 +283,7 @@ try {
 
   await addBtn.click()
   await dialog.locator('[name="chats-category-name"]').fill('grok')
-  await dialog.getByRole('checkbox', { name: `Include ${grokGroup.name}`, exact: true }).check()
+  await expect(dialog.getByRole('checkbox', { name: `Include ${grokGroup.name}`, exact: true })).toHaveCount(0)
   await dialog.getByRole('checkbox', { name: 'Include Gemini + Grok Lab', exact: true }).check()
   await dialog.getByRole('button', { name: 'Create category', exact: true }).click()
   await expect(dialog).toHaveCount(0)
@@ -315,7 +312,7 @@ try {
   await dialog.getByRole('checkbox', { name: 'gpt', exact: true }).check()
   await dialog.getByRole('button', { name: 'Done', exact: true }).click()
   await expect(dialog).toHaveCount(0)
-  await expect(gptPill.locator('small')).toHaveText('5')
+  await expect(gptPill.locator('small')).toHaveText('4')
   checks.push('Desktop Chats: right-clicking a Web AI row in unified sidebar opens context menu -> Organize conversation and updates gpt count')
 
   // Switch to Dark + ZH and capture unified Chats!

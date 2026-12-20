@@ -8,6 +8,7 @@ import type { ChatComposerChoice } from '../../shared/bot-skills'
 import { BOT_BROWSER_HOMES, botBrowserUrl } from '../../shared/bot-browser'
 import { ensureBotRuntime } from './bot-runtime'
 import { withProviderSend } from './provider-send'
+import { bindAbortSignal } from './watch-loop'
 import type { RelayBotOperation } from './relay-protocol'
 import type {
   BotTransport,
@@ -35,12 +36,37 @@ const savingPhotos = new SingleFlight<void>()
 const FILE_LIMIT = 20 * 1024 * 1024
 
 export function browserUnavailable(message: string, code = 'BOT_CHROME_UNSUPPORTED') {
-  return Object.assign(Error(message), { code, status: code === 'BOT_CHROME_REQUIRED' ? 503 : 409 })
+  const status = code === 'BOT_CHROME_REQUIRED' ? 503 : code === 'CHROME_RELAY_AUTH_REQUIRED' ? 401 : 409
+  return Object.assign(Error(message), { code, status })
+}
+
+export function mapChromeRelayAuthError(cause: unknown): Error | null {
+  if (!cause) return null
+  const code = (cause as { code?: unknown })?.code
+  const closeCode = (cause as { closeCode?: unknown })?.closeCode
+  const msg = String((cause as Error)?.message || cause || '')
+  if (
+    code === 'CHROME_RELAY_AUTH_REQUIRED' ||
+    closeCode === 1008 ||
+    /CHROME_RELAY_AUTH_REQUIRED|Relay authentication failed|Relay authentication required|mutual authentication required|\b1008\b/i.test(msg)
+  ) {
+    return browserUnavailable(
+      'Pair the Aexus Chrome extension with the current Aexus Bot pairing token and reconnect.',
+      'CHROME_RELAY_AUTH_REQUIRED',
+    )
+  }
+  return null
 }
 
 async function chromeBridge() {
   const { extBridge } = await ensureBotRuntime()
   if (!extBridge.connected) {
+    if (extBridge.lastAuthError === 'CHROME_RELAY_AUTH_REQUIRED') {
+      throw browserUnavailable(
+        'Pair the Aexus Chrome extension with the current Aexus Bot pairing token and reconnect.',
+        'CHROME_RELAY_AUTH_REQUIRED',
+      )
+    }
     throw browserUnavailable(
       'Connect the Aexus Chrome extension and sign in to Dot or Grok.',
       'BOT_CHROME_REQUIRED',
@@ -128,6 +154,8 @@ export async function botPage<T>(
       try {
         return operation === 'send' ? await withProviderSend(provider, perform) : await perform()
       } catch (cause) {
+        const authErr = mapChromeRelayAuthError(cause)
+        if (authErr) throw authErr
         if ((cause as Error).message.includes('Unknown RPC method')) {
           if (operation === 'inspect') return (await inspectInstalledExtension(bridge, url)) as T
           throw browserUnavailable(
@@ -422,17 +450,21 @@ export class ChromeBotTransport implements BotTransport {
     const seen = new Map<string, string>()
     let stopped = false
     let polling = false
+    let errorCount = 0
+    let lastErrorAt = 0
     let timer: ReturnType<typeof setTimeout> | undefined
     let rapidUntil = 0
     let sentId: string | undefined
 
     const schedule = (delay: number) => {
+      if (stopped) return
       clearTimeout(timer)
       timer = setTimeout(() => void poll(), delay)
-      timer.unref()
+      timer.unref?.()
     }
 
     const poll = async () => {
+      if (stopped) return
       polling = true
       try {
         if (!operations.has(url)) {
@@ -443,6 +475,7 @@ export class ChromeBotTransport implements BotTransport {
             live: rapid,
             withStatus: true,
           })
+          errorCount = 0
           const rows = toRemoteMessages(current)
           const sentIndex = rows.findIndex((row) => row.id === sentId)
           if (!Array.isArray(current) && current.generating) {
@@ -461,26 +494,41 @@ export class ChromeBotTransport implements BotTransport {
           if (fresh.length) options.onMessages?.(fresh)
         }
       } catch (err) {
-        if (!stopped) options.onError?.(err as Error)
+        if (!stopped) {
+          errorCount += 1
+          const now = Date.now()
+          if (errorCount === 1 || now - lastErrorAt >= 10_000) {
+            lastErrorAt = now
+            options.onError?.(err as Error)
+          }
+          schedule(Math.min(30_000, 2_500 * 2 ** Math.min(errorCount, 4)))
+        }
         return
       } finally {
         polling = false
       }
-      if (!stopped) schedule(Date.now() < rapidUntil ? 175 : 2500)
+      if (!stopped) schedule(Date.now() < rapidUntil ? 175 : 2_500)
     }
 
-    schedule(2500)
-    const cleanup = () => {
-      stopped = true
-      clearTimeout(timer)
-    }
-    if (options.signal) {
-      if (options.signal.aborted) {
-        cleanup()
-        return cleanup
-      }
-      options.signal.addEventListener('abort', cleanup, { once: true })
-    }
+    schedule(2_500)
+    let unbindAbort = () => {}
+    const cleanup = Object.assign(
+      () => {
+        if (stopped) return
+        stopped = true
+        unbindAbort()
+        clearTimeout(timer)
+      },
+      {
+        wake: (id: string) => {
+          if (stopped) return
+          sentId = id
+          rapidUntil = Date.now() + 180_000
+          if (!polling) schedule(0)
+        },
+      },
+    )
+    unbindAbort = bindAbortSignal(options.signal, cleanup)
     return cleanup
   }
 }

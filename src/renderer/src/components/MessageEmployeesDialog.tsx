@@ -5,6 +5,7 @@ import { rolePolicy } from '../../../shared/roles'
 import { employeeReady, type Store, type StoredSession } from '../../../shared/types'
 import { api } from '../api'
 import { interfaceLanguage, translate as uiText, useI18n } from '../i18n'
+import { useAvatarCatalog, useEmployeesMap } from '../state/appStore'
 import { EmployeePortrait } from './EmployeePortrait'
 import { Icon } from './Icon'
 import { MessageWorkspace } from './MessageWorkspace'
@@ -29,7 +30,7 @@ export function MessageEmployeesDialog({
   onMigrate,
   onRemove,
 }: {
-  store: Store
+  store?: Store
   onClose: () => void
   onNew: () => void
   onOpen: (card: StoredSession) => void
@@ -39,12 +40,17 @@ export function MessageEmployeesDialog({
   onRemove: (card: StoredSession) => void
 }) {
   useI18n()
+  useAvatarCatalog()
+  const employeesMap = useEmployeesMap()
   const isZh = interfaceLanguage() === 'zh-CN'
   const [query, setQuery] = useState('')
   const [hostFilter, setHostFilter] = useState<string>('all')
   const { hostById } = useCloudHosts(true)
 
-  const activeCards = useMemo(() => store.sessions.filter((card) => !card.deleting), [store.sessions])
+  const activeCards = useMemo(
+    () => (store?.sessions ?? Array.from(employeesMap.values())).filter((card) => !card.deleting),
+    [store?.sessions, employeesMap],
+  )
 
   const hostFilters = useMemo<HostFilterOption[]>(() => {
     const groups = new Map<string, HostFilterOption>()

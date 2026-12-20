@@ -1,9 +1,9 @@
+import {randomUUID} from 'node:crypto'
 import {workerFeatures,acpWorkerOptions,workerPublicData} from './worker-tools'
 import {activeModel,supportsFast,fastTier} from '../../shared/engine-commands'
 import type {WorkerPermissionMode,WorkerSettings,WorkerRuntimeInfo} from '../../shared/worker-controls'
 import type {ImageInput} from '../../shared/types'
 import {nativeWorkerEnv} from '../native-worker-env'
-import path from 'node:path'
 import spawn from 'cross-spawn'
 import type {ChildProcess,ChildProcessWithoutNullStreams} from 'node:child_process'
 import type {Engine,ModelInfo} from '../../shared/types'
@@ -14,6 +14,7 @@ import {runCodexTurn,nativeModel,type SandboxMode} from '../codex'
 import {forkNativeCodexWorker,startNativeCodexSession,nativeCodexRequest,closeNativeCodexSession,hasNativeCodexSession} from '../codex-native'
 import {nativeAcpClient} from './acp-client'
 import {clineClient,type AcpPermission} from './cline-client'
+import {tryNotifyRpc} from './jsonl-rpc-client'
 import {acpModels,modelValue,discoverNativeAcp,normalizeEffort,acpEffortId,acpBuildMode} from './opencode-runtime'
 import {deepseekModel} from './deepseek-config'
 import {piClient} from './pi-client'
@@ -48,7 +49,8 @@ async function openCodexWorker(c:Context):Promise<WorkerRuntime>{
   const sandbox:SandboxMode=c.permissionMode==='bypassPermissions'?'danger-full-access':c.permissionMode==='acceptEdits'?'workspace-write':['read-only','workspace-write','danger-full-access'].includes(config.sandbox_mode)?config.sandbox_mode:'read-only'
   base.effort=c.effort||config.model_reasoning_effort
   const nativeDefaultModel=config.model||models.find(model=>model.isDefault)?.value
-  return {inspect:async section=>{if(section==='config')return workerPublicData(config);const methods:Record<string,[string,Record<string,unknown>]>={skills:['skills/list',{cwds:[c.cwd],forceReload:true}],mcp:['mcpServerStatus/list',{limit:100}],account:['account/read',{refreshToken:false}],usage:['account/rateLimits/read',{}]};const request=methods[section];if(!request)throw Error('Native section is unavailable');let result=await nativeCodexRequest(id,...request);if(section==='skills')result={data:(result.data??[]).flatMap((row:any)=>row.skills??[]).filter((skill:any)=>skill.enabled),errors:(result.data??[]).flatMap((row:any)=>row.errors??[])};return workerPublicData(result)},background:async(processId,stop=false)=>{if(!resumeId)return {data:[]};if(stop&&processId){const own=await nativeCodexRequest(id,'thread/backgroundTerminals/list',{});if(!(own.data??own.terminals??[]).some((row:any)=>String(row.processId)===processId))throw Error('Background process does not belong to this Worker')}return nativeCodexRequest(id,stop?processId?'thread/backgroundTerminals/terminate':'thread/backgroundTerminals/clean':'thread/backgroundTerminals/list',processId?{processId}:{})},fork:title=>forkNativeCodexWorker(id,title,c.cwd),steer:text=>nativeCodexRequest(id,'turn/steer',{input:[{type:'text',text}]}),configure:async changes=>{if(changes.nativeOptions&&Object.keys(changes.nativeOptions).length)throw Error('Codex settings use the named model, effort, plan, Fast and permissions controls');if(changes.planMode!==undefined)c.planMode=changes.planMode;if(changes.fastMode!==undefined)c.fastMode=changes.fastMode;if(changes.model!==undefined)base.model=changes.model||undefined;if(changes.effort!==undefined)base.effort=changes.effort||config.model_reasoning_effort;features.fast=supportsFast('codex',activeModel(models,base.model||nativeDefaultModel));c.info({features,model:base.model||nativeDefaultModel,effort:base.effort,planMode:!!c.planMode,fastMode:c.fastMode??['priority','fast'].includes(config.service_tier)})},connected:()=>hasNativeCodexSession(id),send:(prompt,signal,images)=>runCodexTurn({...base,resumeId,prompt,images,signal,planMode:!!c.planMode,serviceTier:c.fastMode===undefined?config.service_tier??undefined:c.fastMode?fastTier(activeModel(models,base.model||nativeDefaultModel))?.id:'default',sandbox,approvalPolicy:c.permissionMode==='bypassPermissions'?'never':c.permissionMode==='acceptEdits'?'on-request':config.approval_policy??'on-request'}),interrupt:()=>nativeCodexRequest(id,'turn/interrupt'),close:async()=>{try{if(resumeId&&hasNativeCodexSession(id))await nativeCodexRequest(id,'thread/unsubscribe')}catch{}finally{await closeNativeCodexSession(id)}}}
+  let activeSend=false
+  return {inspect:async section=>{if(section==='config')return workerPublicData(config);const methods:Record<string,[string,Record<string,unknown>]>={skills:['skills/list',{cwds:[c.cwd],forceReload:true}],mcp:['mcpServerStatus/list',{limit:100}],account:['account/read',{refreshToken:false}],usage:['account/rateLimits/read',{}]};const request=methods[section];if(!request)throw Error('Native section is unavailable');let result=await nativeCodexRequest(id,...request);if(section==='skills')result={data:(result.data??[]).flatMap((row:any)=>row.skills??[]).filter((skill:any)=>skill.enabled),errors:(result.data??[]).flatMap((row:any)=>row.errors??[])};return workerPublicData(result)},background:async(processId,stop=false)=>{if(!resumeId)return {data:[]};if(stop&&processId){const own=await nativeCodexRequest(id,'thread/backgroundTerminals/list',{});if(!(own.data??own.terminals??[]).some((row:any)=>String(row.processId)===processId))throw Error('Background process does not belong to this Worker')}return nativeCodexRequest(id,stop?processId?'thread/backgroundTerminals/terminate':'thread/backgroundTerminals/clean':'thread/backgroundTerminals/list',processId?{processId}:{})},fork:title=>forkNativeCodexWorker(id,title,c.cwd),steer:text=>nativeCodexRequest(id,'turn/steer',{input:[{type:'text',text}]}),configure:async changes=>{if(changes.nativeOptions&&Object.keys(changes.nativeOptions).length)throw Error('Codex settings use the named model, effort, plan, Fast and permissions controls');if(changes.planMode!==undefined)c.planMode=changes.planMode;if(changes.fastMode!==undefined)c.fastMode=changes.fastMode;if(changes.model!==undefined)base.model=changes.model||undefined;if(changes.effort!==undefined)base.effort=changes.effort||config.model_reasoning_effort;features.fast=supportsFast('codex',activeModel(models,base.model||nativeDefaultModel));c.info({features,model:base.model||nativeDefaultModel,effort:base.effort,planMode:!!c.planMode,fastMode:c.fastMode??['priority','fast'].includes(config.service_tier)})},connected:()=>hasNativeCodexSession(id),async send(prompt,signal,images){if(activeSend)throw Error('A worker turn is already in progress; steer or wait for completion');activeSend=true;try{await runCodexTurn({...base,resumeId,prompt,images,signal,planMode:!!c.planMode,serviceTier:c.fastMode===undefined?config.service_tier??undefined:c.fastMode?fastTier(activeModel(models,base.model||nativeDefaultModel))?.id:'default',sandbox,approvalPolicy:c.permissionMode==='bypassPermissions'?'never':c.permissionMode==='acceptEdits'?'on-request':config.approval_policy??'on-request'})}finally{activeSend=false}},interrupt:()=>nativeCodexRequest(id,'turn/interrupt'),close:async()=>{try{if(resumeId&&hasNativeCodexSession(id))await nativeCodexRequest(id,'thread/unsubscribe')}catch{}finally{await closeNativeCodexSession(id)}}}
  }catch(error){await closeNativeCodexSession(id);throw error}
 }
 async function openAcpWorker(c:Context):Promise<WorkerRuntime>{
@@ -90,7 +92,7 @@ async function openAcpWorker(c:Context):Promise<WorkerRuntime>{
    const models=c.engine==='cline'?((client as Awaited<ReturnType<typeof clineClient>>).native&&(client as any).models.length?(client as any).models.map((model:any)=>({value:model.id,displayName:model.name??model.id,description:'Native configuration'})):(session.models?.availableModels??[]).map((model:any)=>({value:model.modelId,displayName:model.name??model.modelId,description:'Native configuration'}))):acpModels(c.engine as NativeAcpEngine,session,true)
    const features=workerFeatures(c.engine);c.info({features,commands,configOptions:acpWorkerOptions(session),planMode:(session.configOptions?.find((option:any)=>option.id==='mode')?.currentValue??session.modes?.currentModeId)==='plan',nativeSessionId:sessionId,models,model:c.model||(c.engine==='deepseek'&&selected?deepseekModel(selected):selected)||(client as any).model,effort:effort===undefined?undefined:normalizeEffort(effort)})
   };publish()
-  const cancel=()=>client.notify('session/cancel',{sessionId})
+  const cancel=()=>{tryNotifyRpc(client,'session/cancel',{sessionId})}
   const settings=async(changes:WorkerSettings)=>{
    const previous=session.configOptions?.map((option:any)=>({id:option.id,value:option.currentValue}))??[],previousMode=session.modes?.currentModeId
    try{
@@ -104,7 +106,8 @@ async function openAcpWorker(c:Context):Promise<WorkerRuntime>{
     if(changes.model!==undefined)c.model=changes.model||undefined;if(changes.effort!==undefined)c.effort=changes.effort||undefined;publish()
    }catch(error){for(const option of previous)try{await configure(option.id,option.value)}catch{};if(c.engine==='cline'&&previousMode)try{await client.call('session/set_mode',{sessionId,modeId:previousMode});session.modes={...session.modes,currentModeId:previousMode}}catch{};publish();throw error}
   }
-  return {inspect:async section=>section==='config'?{configOptions:acpWorkerOptions(session),modes:session.modes}:section==='skills'?{data:commands,note:'Native commands reported by this connection'}:section==='usage'?{note:'Usage is shown when reported by this native engine'}:Promise.reject(Error('This native protocol does not expose '+section)),connected:()=>client.alive(),configure:settings,async send(text,signal,images=[]){turn++;block=0;tools.clear();signal.addEventListener('abort',cancel,{once:true});try{signal.throwIfAborted();const attachment=c.engine==='cline'?(client as Awaited<ReturnType<typeof clineClient>>).stageImages(images):undefined;const result=await client.call('session/prompt',{sessionId,prompt:[{type:'text',text:[text,attachment?.marker].filter(Boolean).join('\n\n')},...(c.engine==='cline'?[]:images.map(image=>({type:'image',data:image.data,mimeType:image.mimeType})))]},0);if(result.stopReason!=='cancelled')attachment?.verify();if(['cancelled','refusal'].includes(result.stopReason))throw Error(result.stopReason)}finally{signal.removeEventListener('abort',cancel)}},interrupt:async()=>cancel(),close:()=>client.close()}
+  let activeSend=false
+  return {inspect:async section=>section==='config'?{configOptions:acpWorkerOptions(session),modes:session.modes}:section==='skills'?{data:commands,note:'Native commands reported by this connection'}:section==='usage'?{note:'Usage is shown when reported by this native engine'}:Promise.reject(Error('This native protocol does not expose '+section)),connected:()=>client.alive(),configure:settings,async send(text,signal,images=[]){if(activeSend)throw Error('A worker turn is already in progress; steer or wait for completion');activeSend=true;turn++;block=0;tools.clear();signal.addEventListener('abort',cancel,{once:true});try{signal.throwIfAborted();const attachment=c.engine==='cline'?(client as Awaited<ReturnType<typeof clineClient>>).stageImages(images):undefined;const result=await client.call('session/prompt',{sessionId,prompt:[{type:'text',text:[text,attachment?.marker].filter(Boolean).join('\n\n')},...(c.engine==='cline'?[]:images.map(image=>({type:'image',data:image.data,mimeType:image.mimeType})))]},0);if(result.stopReason!=='cancelled')attachment?.verify();if(['cancelled','refusal'].includes(result.stopReason))throw Error(result.stopReason)}finally{activeSend=false;signal.removeEventListener('abort',cancel)}},interrupt:async()=>{cancel()},close:()=>client.close()}
  }catch(error){await client.close();throw error}
 }
 async function openPiWorker(c:Context):Promise<WorkerRuntime>{
@@ -151,19 +154,123 @@ async function openPiWorker(c:Context):Promise<WorkerRuntime>{
   }
   await configure({model:c.model,effort:c.effort,nativeOptions:c.nativeOptions})
   const abort=()=>{void client.call('abort').catch(()=>{});finish?.(Error('Interrupted'))}
-  return {fork:async title=>{if(!current.sessionFile)throw Error('Send a task before forking');const fork=piClient({nativeWorker:true,cwd:c.cwd,directory:c.directory,sessionFile:current.sessionFile,model:current.model?.id,onProcess:c.onProcess,onNativeUI});try{const result=await fork.call('clone');if(result.cancelled)throw Error('Native Pi cancelled the fork');await fork.call('set_session_name',{name:title});const next=await fork.call('get_state');if(!next.sessionId||!next.sessionFile||next.sessionId===current.sessionId)throw Error('Pi did not create an independent context');return {nativeSessionId:next.sessionId,sessionFile:next.sessionFile}}finally{await fork.close()}},inspect:async section=>section==='usage'?client.call('get_session_stats'):section==='skills'?{data:commands}:section==='config'?client.call('get_state'):Promise.reject(Error('Pi RPC does not expose '+section)),steer:text=>client.call('steer',{message:text}),connected:()=>client.alive(),configure,async send(text,signal,images=[]){turn++;message=0;const settled=new Promise<void>((resolve,reject)=>{finish=error=>error?reject(error):resolve()});signal.addEventListener('abort',abort,{once:true});try{signal.throwIfAborted();if(/^\/compact(?:\s|$)/.test(text)){await client.call('compact',{customInstructions:text.slice(8).trim()||undefined},0);finish?.()}else await client.call('prompt',{message:text,images:images.map(image=>({type:'image',mimeType:image.mimeType,data:image.data}))});await settled}finally{finish=undefined;signal.removeEventListener('abort',abort)}},interrupt:()=>client.call('abort'),close:async()=>{finish?.(Error('Worker stopped'));await client.close()}}
+  let activeSend=false,activeTurn:Promise<void>|undefined
+  return {fork:async title=>{if(!current.sessionFile)throw Error('Send a task before forking');const fork=piClient({nativeWorker:true,cwd:c.cwd,directory:c.directory,sessionFile:current.sessionFile,model:current.model?.id,onProcess:c.onProcess,onNativeUI});try{const result=await fork.call('clone');if(result.cancelled)throw Error('Native Pi cancelled the fork');await fork.call('set_session_name',{name:title});const next=await fork.call('get_state');if(!next.sessionId||!next.sessionFile||next.sessionId===current.sessionId)throw Error('Pi did not create an independent context');return {nativeSessionId:next.sessionId,sessionFile:next.sessionFile}}finally{await fork.close()}},inspect:async section=>section==='usage'?client.call('get_session_stats'):section==='skills'?{data:commands}:section==='config'?client.call('get_state'):Promise.reject(Error('Pi RPC does not expose '+section)),steer:async text=>{if(!client.alive())throw Error('Pi worker not alive');if(!activeSend||!finish)throw Error('The native Worker turn already ended');return client.call('steer',{message:text})},connected:()=>client.alive(),configure,async send(text,signal,images=[]){if(activeSend)throw Error('A worker turn is already in progress; steer or wait for completion');activeSend=true;turn++;message=0;const settled=new Promise<void>((resolve,reject)=>{finish=error=>error?reject(error):resolve()});activeTurn=settled.catch(()=>{});signal.addEventListener('abort',abort,{once:true});try{signal.throwIfAborted();if(/^\/compact(?:\s|$)/.test(text)){await client.call('compact',{customInstructions:text.slice(8).trim()||undefined},0);finish?.()}else await client.call('prompt',{message:text,images:images.map(image=>({type:'image',mimeType:image.mimeType,data:image.data}))});await settled}finally{finish=undefined;activeTurn=undefined;activeSend=false;signal.removeEventListener('abort',abort)}},interrupt:async()=>{const p=client.call('abort').catch(()=>{});finish?.(Error('Interrupted'));await p;await activeTurn},close:async()=>{finish?.(Error('Worker stopped'));await client.close()}}
  }catch(error){await client.close();throw error}
 }
 async function openClaudeWorker(c:Context):Promise<WorkerRuntime>{
- const {query}=await loadClaudeSdk(),id='worker:'+c.id,input=new AsyncQueue<any>();let finish:((error?:Error)=>void)|undefined,dead=false;let models:ModelInfo[]=[];const features=workerFeatures('claude');features.fork=!c.remote;const tasks=new Map<string,any>(),terminalCommands=new Set<string>();let commands:import('../../shared/types').SlashCommand[]=[]
+ const {query}=await loadClaudeSdk(),id='worker:'+c.id;let input=new AsyncQueue<any>(),finish:((error?:Error)=>void)|undefined,dead=false,closing=false,turnEnding=false,hadPulledUnconfirmedSteer=false,sessionToken=0;let models:ModelInfo[]=[];const features=workerFeatures('claude');features.fork=!c.remote;const tasks=new Map<string,any>(),terminalCommands=new Set<string>();let commands:import('../../shared/types').SlashCommand[]=[]
+ const confirmedSteerUuids=new Set<string>(),pendingSteers=new Map<any,{uuid:string;resolve:()=>void;reject:(error:Error)=>void}>()
+ const confirmSteerUuid=(uuid:string)=>{
+  confirmedSteerUuids.add(uuid)
+  for(const [steerItem,entry] of [...pendingSteers.entries()]){
+   if(entry.uuid===uuid){pendingSteers.delete(steerItem);entry.resolve()}
+  }
+ }
+ const rejectUnconsumedSteers=(reason:string)=>{
+  for(const [steerItem,entry] of [...pendingSteers.entries()]){
+   pendingSteers.delete(steerItem)
+   const removed=input.remove(item=>item===steerItem)
+   if(entry.uuid&&confirmedSteerUuids.has(entry.uuid)){entry.resolve();continue}
+   if(!removed)hadPulledUnconfirmedSteer=true
+   entry.reject(Error(reason))
+  }
+ }
  const publishCommands=()=>c.info({commands:commands.filter(command=>!terminalCommands.has(command.name))})
- const options=buildOptions({cwd:c.cwd,nativeRemote:c.remote??undefined,model:c.model,resume:c.nativeSessionId,permissionMode:c.permissionMode,effort:c.effort as any})
- if(!c.remote)options.spawnClaudeCodeProcess=options=>{const child=spawn(options.command,options.args,{cwd:options.cwd,env:nativeWorkerEnv(options.env,true),signal:options.signal,stdio:['pipe','pipe','pipe'],windowsHide:true,detached:process.platform!=='win32'});c.onProcess(child);return child as ChildProcessWithoutNullStreams}
  const workerApprove=approvalHandler(id,c.changed)
- const session=query({prompt:input,options:{...options,canUseTool:async(tool,toolInput,ctx)=>{if(c.permissionMode==='bypassPermissions'&&!c.planMode&&tool!=='AskUserQuestion')return {behavior:'allow',updatedInput:toolInput};return workerApprove(tool,toolInput,ctx)},onElicitation:elicitationHandler(id,c.changed)}})
- const consuming=(async()=>{try{for await(const event of session){if(event.type==='system'&&(event as any).session_id){c.nativeSessionId=(event as any).session_id;c.info({nativeSessionId:c.nativeSessionId})};if(event.type==='system'&&(event as any).subtype==='init'){const init=event as any;for(const name of init.terminal_slash_commands??[])terminalCommands.add(name);commands=[...new Map([...(init.slash_commands??[]).map((name:string)=>({name,description:'Native Claude command',argumentHint:''})),...commands].map(command=>[command.name,command])).values()];publishCommands();if(init.model){c.model??=init.model;features.fast=supportsFast('claude',activeModel(models,c.model));c.info({features,model:c.model})}}if(event.type==='system'&&(event as any).subtype==='commands_changed'){commands=(event as any).commands;publishCommands()};if(event.type==='system'&&['task_started','task_progress','task_notification'].includes((event as any).subtype)){const task=event as any;if(task.subtype==='task_notification')tasks.delete(task.task_id);else tasks.set(task.task_id,{processId:task.task_id,command:task.description??task.task_id,cwd:c.cwd})}if('fast_mode_state' in event){c.fastMode=event.fast_mode_state!=='off';c.info({fastMode:c.fastMode,fastModeState:String(event.fast_mode_state),fastModeDisabledReason:(event as any).fast_mode_disabled_reason})}if(event.type==='system'&&(event as any).subtype==='init'&&'effort' in event){c.effort=(event as any).effort??undefined;c.info({effort:c.effort})}if(event.type==='result')c.info({usage:{...(event as any).usage,totalCostUsd:(event as any).total_cost_usd}});c.event(event,'claude');if(event.type==='result')finish?.(event.subtype==='success'?undefined:Error((event as any).errors?.join('\n')??event.subtype))}}catch(error){finish?.(error as Error)}finally{dead=true;finish?.(Error('Native Claude connection closed'))}})()
+ const createSession=(resumeId:string|undefined,queue:AsyncQueue<any>)=>{
+  const token=++sessionToken
+  const onDead=()=>{if(token===sessionToken){dead=true;turnEnding=true;rejectUnconsumedSteers('Claude worker closed')}}
+  const options=buildOptions({cwd:c.cwd,nativeRemote:c.remote??undefined,model:c.model,resume:resumeId,permissionMode:c.planMode?'plan':c.permissionMode,effort:c.effort as any,onProcessExit:onDead})
+  if(!c.remote)options.spawnClaudeCodeProcess=spawnOptions=>{const child=spawn(spawnOptions.command,spawnOptions.args,{cwd:spawnOptions.cwd,env:nativeWorkerEnv(spawnOptions.env,true),signal:spawnOptions.signal,stdio:['pipe','pipe','pipe'],windowsHide:true,detached:process.platform!=='win32'});child.once('exit',onDead);child.once('close',onDead);c.onProcess(child);return child as ChildProcessWithoutNullStreams}
+  return query({prompt:queue,options:{...options,canUseTool:async(tool,toolInput,ctx)=>{if(c.permissionMode==='bypassPermissions'&&!c.planMode&&tool!=='AskUserQuestion')return {behavior:'allow',updatedInput:toolInput};return workerApprove(tool,toolInput,ctx)},onElicitation:elicitationHandler(id,c.changed)}})
+ }
+ let session=createSession(c.nativeSessionId,input)
+ const consuming=(async()=>{
+  try{
+   while(!closing&&!dead){
+    let recycled=false
+    const currentSession=session
+    for await(const event of currentSession){
+     if(event.type==='system'&&(event as any).session_id){c.nativeSessionId=(event as any).session_id;c.info({nativeSessionId:c.nativeSessionId})}
+     if(event.type==='system'&&(event as any).subtype==='init'){const init=event as any;for(const name of init.terminal_slash_commands??[])terminalCommands.add(name);commands=[...new Map([...(init.slash_commands??[]).map((name:string)=>({name,description:'Native Claude command',argumentHint:''})),...commands].map(command=>[command.name,command])).values()];publishCommands();if(init.model){c.model??=init.model;features.fast=supportsFast('claude',activeModel(models,c.model));c.info({features,model:c.model})}}
+     if(event.type==='system'&&(event as any).subtype==='commands_changed'){commands=(event as any).commands;publishCommands()}
+     if(event.type==='system'&&['task_started','task_progress','task_notification'].includes((event as any).subtype)){const task=event as any;if(task.subtype==='task_notification')tasks.delete(task.task_id);else tasks.set(task.task_id,{processId:task.task_id,command:task.description??task.task_id,cwd:c.cwd})}
+     if('fast_mode_state' in event){c.fastMode=event.fast_mode_state!=='off';c.info({fastMode:c.fastMode,fastModeState:String(event.fast_mode_state),fastModeDisabledReason:(event as any).fast_mode_disabled_reason})}
+     if(event.type==='system'&&(event as any).subtype==='init'&&'effort' in event){c.effort=(event as any).effort??undefined;c.info({effort:c.effort})}
+     if(!('parent_tool_use_id' in event&&(event as any).parent_tool_use_id)){
+      const echoed=event as {type?:string;uuid?:string;user_message_uuid?:string;user_message_uuids?:string[]}
+      if(echoed.type==='user'&&typeof echoed.uuid==='string'&&echoed.uuid)confirmSteerUuid(echoed.uuid)
+      if(typeof echoed.user_message_uuid==='string'&&echoed.user_message_uuid)confirmSteerUuid(echoed.user_message_uuid)
+      if(Array.isArray(echoed.user_message_uuids)){for(const uuid of echoed.user_message_uuids){if(typeof uuid==='string'&&uuid)confirmSteerUuid(uuid)}}
+     }
+     if(event.type==='result'){
+      turnEnding=true
+      rejectUnconsumedSteers('The native Worker turn already ended')
+      c.info({usage:{...(event as any).usage,totalCostUsd:(event as any).total_cost_usd}})
+      c.event(event,'claude')
+      confirmedSteerUuids.clear()
+      const shouldRecycle=hadPulledUnconfirmedSteer&&!closing&&!dead
+      hadPulledUnconfirmedSteer=false
+      const done=finish
+      finish=undefined
+      if(shouldRecycle){
+       const oldInput=input,oldSession=session,nextInput=new AsyncQueue<any>()
+       input=nextInput
+       try{
+        session=createSession(c.nativeSessionId,nextInput)
+        if(c.thinking!==undefined)void session.setMaxThinkingTokens?.(c.thinking?null:0,c.thinking?'summarized':null)?.catch?.(()=>{})
+        if(c.fastMode!==undefined)void session.applyFlagSettings?.({fastMode:c.fastMode})?.catch?.(()=>{})
+       }finally{
+        try{oldInput.close()}catch{}
+        try{oldSession.close()}catch{}
+       }
+       done?.(event.subtype==='success'?undefined:Error((event as any).errors?.join('\n')??event.subtype))
+       recycled=true
+       break
+      }
+      done?.(event.subtype==='success'?undefined:Error((event as any).errors?.join('\n')??event.subtype))
+      continue
+     }
+     c.event(event,'claude')
+    }
+    if(!recycled)break
+   }
+  }catch(error){
+   turnEnding=true
+   rejectUnconsumedSteers('Claude worker closed')
+   finish?.(error as Error)
+  }finally{
+   dead=true
+   turnEnding=true
+   rejectUnconsumedSteers('Claude worker closed')
+   pendingSteers.clear()
+   confirmedSteerUuids.clear()
+   finish?.(Error('Native Claude connection closed'))
+  }
+ })()
  try{
   models=claudeModelCatalog(await session.supportedModels());commands=await session.supportedCommands();features.fast=supportsFast('claude',activeModel(claudeModelCatalog(models),c.model));if(c.planMode)await session.setPermissionMode('plan');if(c.thinking!==undefined)await session.setMaxThinkingTokens(c.thinking?null:0,c.thinking?'summarized':null);if(c.fastMode!==undefined)await session.applyFlagSettings({fastMode:c.fastMode});c.info({features,commands:commands.filter(command=>!terminalCommands.has(command.name)),models:claudeModelCatalog(models),model:c.model,planMode:!!c.planMode,thinking:c.thinking,fastMode:c.fastMode})
-  return {inspect:async section=>section==='skills'?{data:(await session.supportedCommands()).filter(command=>!terminalCommands.has(command.name))}:section==='mcp'?{data:await session.mcpServerStatus()}:section==='account'?workerPublicData(await session.accountInfo()):section==='config'?{model:c.model,permissionMode:c.permissionMode,planMode:c.planMode,thinking:c.thinking,fastMode:c.fastMode}:section==='usage'?{note:'Native session usage is updated after each turn; /usage is available as a native command'}:Promise.reject(Error('Native section is unavailable')),background:async(processId,stop=false)=>{if(stop)for(const key of processId?[processId]:[...tasks.keys()]){if(!tasks.has(key))throw Error('Background task does not belong to this Worker');await session.stopTask(key);tasks.delete(key)}return {data:[...tasks.values()]}},fork:async title=>{if(c.remote)throw Error('Native Claude fork is unavailable on this remote transport');const nativeId=c.nativeSessionId;if(!nativeId)throw Error('Send a task before forking');const result=await(await loadClaudeSdk()).forkSession(nativeId,{title});return {nativeSessionId:result.sessionId}},steer:async text=>{if(!finish)throw Error('The native Worker turn already ended');input.push({type:'user',message:{role:'user',content:text},parent_tool_use_id:null,session_id:''})},configure:async changes=>{if(changes.nativeOptions&&Object.keys(changes.nativeOptions).length)throw Error('Use the named Claude configuration controls');if(changes.planMode!==undefined){await session.setPermissionMode(changes.planMode?'plan':c.permissionMode);c.planMode=changes.planMode}if(changes.thinking!==undefined){await session.setMaxThinkingTokens(changes.thinking?null:0,changes.thinking?'summarized':null);c.thinking=changes.thinking}if(changes.fastMode!==undefined){await session.applyFlagSettings({fastMode:changes.fastMode});c.fastMode=changes.fastMode}if(changes.model!==undefined)await session.setModel(changes.model||undefined);if(changes.effort!==undefined)await session.applyFlagSettings({effortLevel:claudeWireEffort(deepSeekProvider(c.cwd),changes.model||c.model,changes.effort as any)??null} as Parameters<typeof session.applyFlagSettings>[0]);if(changes.model!==undefined)c.model=changes.model||undefined;if(changes.effort!==undefined)c.effort=changes.effort||undefined;features.fast=supportsFast('claude',activeModel(claudeModelCatalog(models),c.model));c.info({features,model:c.model,effort:c.effort,planMode:!!c.planMode,thinking:c.thinking,fastMode:c.fastMode})},connected:()=>!dead,async send(text,signal,images=[]){if(dead)throw Error('Native Claude connection is closed');const abort=()=>void session.interrupt().catch(()=>{});const settled=new Promise<void>((resolve,reject)=>{finish=error=>error?reject(error):resolve()});signal.addEventListener('abort',abort,{once:true});try{signal.throwIfAborted();input.push({type:'user',message:{role:'user',content:images.length?[...(text?[{type:'text',text}]:[]),...images.map(image=>({type:'image',source:{type:'base64',media_type:image.mimeType,data:image.data}}))]:text},parent_tool_use_id:null,session_id:''});await settled}finally{signal.removeEventListener('abort',abort);finish=undefined}},interrupt:()=>session.interrupt(),close:async()=>{input.close();session.close();await consuming}}
- }catch(error){input.close();session.close();await consuming;throw error}
+  let activeSend=false
+  return {inspect:async section=>section==='skills'?{data:(await session.supportedCommands()).filter(command=>!terminalCommands.has(command.name))}:section==='mcp'?{data:await session.mcpServerStatus()}:section==='account'?workerPublicData(await session.accountInfo()):section==='config'?{model:c.model,permissionMode:c.permissionMode,planMode:c.planMode,thinking:c.thinking,fastMode:c.fastMode}:section==='usage'?{note:'Native session usage is updated after each turn; /usage is available as a native command'}:Promise.reject(Error('Native section is unavailable')),background:async(processId,stop=false)=>{if(stop)for(const key of processId?[processId]:[...tasks.keys()]){if(!tasks.has(key))throw Error('Background task does not belong to this Worker');await session.stopTask(key);tasks.delete(key)}return {data:[...tasks.values()]}},fork:async title=>{if(c.remote)throw Error('Native Claude fork is unavailable on this remote transport');const nativeId=c.nativeSessionId;if(!nativeId)throw Error('Send a task before forking');const result=await(await loadClaudeSdk()).forkSession(nativeId,{title});return {nativeSessionId:result.sessionId}},steer:async text=>{
+   if(dead||closing)throw Error('Claude worker closed')
+   if(!activeSend||!finish||turnEnding)throw Error('The native Worker turn already ended')
+   const uuid=randomUUID()
+   const steerItem={type:'user',uuid,message:{role:'user',content:text},parent_tool_use_id:null,session_id:c.nativeSessionId??''}
+   const queue=input
+   await new Promise<void>((resolve,reject)=>{
+    if(dead||closing||!activeSend||!finish||turnEnding||queue!==input){
+     reject(Error(dead||closing?'Claude worker closed':'The native Worker turn already ended'))
+     return
+    }
+    if(confirmedSteerUuids.has(uuid)){resolve();return}
+    pendingSteers.set(steerItem,{
+     uuid,
+     resolve:()=>{pendingSteers.delete(steerItem);resolve()},
+     reject:err=>{pendingSteers.delete(steerItem);reject(err)}
+    })
+    queue.push(steerItem)
+   })
+  },configure:async changes=>{if(changes.nativeOptions&&Object.keys(changes.nativeOptions).length)throw Error('Use the named Claude configuration controls');if(changes.planMode!==undefined){await session.setPermissionMode(changes.planMode?'plan':c.permissionMode);c.planMode=changes.planMode}if(changes.thinking!==undefined){await session.setMaxThinkingTokens(changes.thinking?null:0,c.thinking?'summarized':null);c.thinking=changes.thinking}if(changes.fastMode!==undefined){await session.applyFlagSettings({fastMode:changes.fastMode});c.fastMode=changes.fastMode}if(changes.model!==undefined)await session.setModel(changes.model||undefined);if(changes.effort!==undefined)await session.applyFlagSettings({effortLevel:claudeWireEffort(deepSeekProvider(c.cwd),changes.model||c.model,changes.effort as any)??null} as Parameters<typeof session.applyFlagSettings>[0]);if(changes.model!==undefined)c.model=changes.model||undefined;if(changes.effort!==undefined)c.effort=changes.effort||undefined;features.fast=supportsFast('claude',activeModel(claudeModelCatalog(models),c.model));c.info({features,model:c.model,effort:c.effort,planMode:!!c.planMode,thinking:c.thinking,fastMode:c.fastMode})},connected:()=>!dead,async send(text,signal,images=[]){if(dead||closing)throw Error('Native Claude connection is closed');if(activeSend)throw Error('A worker turn is already in progress; steer or wait for completion');activeSend=true;turnEnding=false;hadPulledUnconfirmedSteer=false;const abort=()=>{turnEnding=true;rejectUnconsumedSteers('The native Worker turn already ended');void session.interrupt().catch(()=>{})};const settled=new Promise<void>((resolve,reject)=>{finish=error=>error?reject(error):resolve()});signal.addEventListener('abort',abort,{once:true});try{signal.throwIfAborted();input.push({type:'user',message:{role:'user',content:images.length?[...(text?[{type:'text',text}]:[]),...images.map(image=>({type:'image',source:{type:'base64',media_type:image.mimeType,data:image.data}}))]:text},parent_tool_use_id:null,session_id:c.nativeSessionId??''});await settled}finally{signal.removeEventListener('abort',abort);turnEnding=true;rejectUnconsumedSteers('The native Worker turn already ended');finish=undefined;activeSend=false}},interrupt:async()=>{turnEnding=true;rejectUnconsumedSteers('The native Worker turn already ended');await session.interrupt().catch(()=>{})},close:async()=>{closing=true;dead=true;turnEnding=true;rejectUnconsumedSteers('Claude worker closed');input.close();session.close();await consuming}}
+ }catch(error){closing=true;dead=true;turnEnding=true;rejectUnconsumedSteers('Claude worker closed');input.close();session.close();await consuming;throw error}
 }

@@ -1,8 +1,8 @@
 import {join} from 'node:path'
 import {randomUUID,createHash} from 'node:crypto'
 import {APP_HOME} from '../shared/protocol'
-import type {ChatQuestion,QuestionSpec} from '../shared/chat-questions'
-import type {Delegation,PrincipalRef,RequestContext} from '../shared/management'
+import type {ChatQuestion} from '../shared/chat-questions'
+import type {Delegation,RequestContext} from '../shared/management'
 import {atomicJson,readJson} from './atomic-file'
 import {onStoreChange,readStoreReadOnly} from './store'
 import {requestContext,authorize,canReadEmployee,withCaller,validateDelegation,registerDelegationValidator} from './authorization'
@@ -10,9 +10,11 @@ import {credentialActive} from './agent-access'
 import {requireConversation} from './conversation-policy'
 import {postDirectMessage,linkDirectQuestion} from './direct-messages'
 import {postChatMessage} from './chat-groups'
-import {messages,saveChatMessages,emitChatChange} from './chat-group-store'
+import {patchGroupMessageField} from './chat-group-store'
 import {getLive,listLive,startSession,enqueueMessage} from './sessions'
 import {apiReadOnly} from '../shared/api-effects'
+
+export const MAX_RESOLVED_QUESTIONS=500
 
 type Saved=ChatQuestion&{credentialHash?:string;originTaskId?:string;fingerprint:string;resume?:'claimed'|'queued'|'waiter'|'not-needed'}
 const file=join(APP_HOME,'chat-questions.json'),creating=new Set<string>(),waiters=new Map<string,Set<()=>void>>()
@@ -20,6 +22,45 @@ let state:{version:1;questions:Saved[]}|undefined,timer:ReturnType<typeof setTim
 const questionFingerprint=(value:Record<string,any>,scope=true)=>createHash('sha256').update(JSON.stringify([value.conversation,value.question,value.options.map((option:any)=>[option.id,option.label]),value.timeoutSeconds,value.fallback?[value.fallback.optionId,value.fallback.text??null]:null,...(scope?[value.missionId??null]:[])])).digest('hex')
 const person=(id:string)=>readStoreReadOnly().sessions.find(card=>card.id===id&&!card.deleting)
 function data(){if(serviceError)throw Error(serviceError);return state??=readJson(file,()=>({version:1 as const,questions:[] as Saved[]}),value=>(value as any)?.version===1&&Array.isArray((value as any)?.questions)&&(value as {questions:Saved[]}).questions.every(item=>typeof item.id==='string'&&item.id.startsWith('question_')&&typeof item.authorId==='string'&&typeof item.conversation==='string'&&typeof item.question==='string'&&Array.isArray(item.options)&&item.options.every(option=>typeof option.id==='string'&&typeof option.label==='string')&&['pending','answered','decided','cancelled'].includes(item.status)&&Number.isSafeInteger(item.revision)&&(item.deadline===null||Number.isFinite(item.deadline))))}
+
+function activeQuestionReplyIds():Set<string>{
+ const ids=new Set<string>()
+ for(const {id} of listLive()){
+  const live=getLive(id)
+  if(!live)continue
+  const activeId=live.currentTask?.delegation?.questionReply?.id
+  if(activeId)ids.add(activeId)
+  for(const entry of live.pendingMessages??[]){
+   const qId=entry.delegation?.questionReply?.id
+   if(qId)ids.add(qId)
+  }
+ }
+ return ids
+}
+
+export function pruneResolvedQuestions(maxResolved=MAX_RESOLVED_QUESTIONS):number{
+ const store=data()
+ let resolvedCount=0
+ for(const q of store.questions){
+  if(q.status!=='pending')resolvedCount++
+ }
+ if(resolvedCount<=maxResolved)return 0
+ const protectedIds=activeQuestionReplyIds()
+ const prunable:Array<{id:string;createdAt:number}>=[]
+ for(const q of store.questions){
+  if(q.status==='pending')continue
+  if(creating.has(q.id)||waiters.has(q.id)||protectedIds.has(q.id))continue
+  if((q.status==='answered'||q.status==='decided')&&!q.resume&&!q.deliveryError)continue
+  prunable.push({id:q.id,createdAt:q.createdAt})
+ }
+ const excess=resolvedCount-maxResolved
+ if(excess<=0||!prunable.length)return 0
+ prunable.sort((a,b)=>a.createdAt-b.createdAt)
+ const dropIds=new Set(prunable.slice(0,excess).map(item=>item.id))
+ if(!dropIds.size)return 0
+ store.questions=store.questions.filter(q=>!dropIds.has(q.id))
+ return dropIds.size
+}
 
 function clearQuestionTimer(){
  if(timer){
@@ -55,7 +96,7 @@ function reconcilePendingQuestions(){
  try{
   const activeAuthors=new Set(readStoreReadOnly().sessions.filter(card=>!card.deleting).map(card=>card.id))
   const now=Date.now()
-  for(const item of data().questions){
+  for(const item of [...data().questions]){
    if(item.status!=='pending')continue
    if(!activeAuthors.has(item.authorId)){item.status='cancelled';item.revision++;item.deliveryError='Question author was removed';save(item);continue}
    if(item.deadline!==null&&item.deadline<=now){try{validateAuthor(item);const answer=choice(item,item.fallback?.optionId,item.fallback?.text);settle(item,{...answer,at:Date.now(),by:'timeout'})}catch(error){item.deliveryError=(error as Error).message;item.deadline=null;item.revision++;save(item)}}
@@ -69,7 +110,13 @@ function reconcilePendingQuestions(){
  }
 }
 
-function save(item:Saved){try{atomicJson(file,data(),true)}catch(error){serviceError='Saved question storage is unavailable: '+(error as Error).message;running=false;clearQuestionTimer();throw Error(serviceError)}emit('question:changed',{id:item.id,conversation:item.conversation,employee:item.authorId,status:item.status});for(const resolve of waiters.get(item.id)??[])resolve();scheduleQuestionTimer()}
+function save(item:Saved,sync:boolean|'background'='background'){
+ pruneResolvedQuestions()
+ try{atomicJson(file,data(),true,sync)}catch(error){serviceError='Saved question storage is unavailable: '+(error as Error).message;running=false;clearQuestionTimer();throw Error(serviceError)}
+ emit('question:changed',{id:item.id,conversation:item.conversation,employee:item.authorId,status:item.status})
+ for(const resolve of waiters.get(item.id)??[])resolve()
+ scheduleQuestionTimer()
+}
 function readable(item:ChatQuestion,principal=requestContext().principal){
  if(item.conversation==='employee:'+item.authorId){if(canReadEmployee(principal,item.authorId))return;throw Error('Private questions are visible only to their author and the real user')}
  requireConversation(item.conversation,'read',principal)
@@ -111,7 +158,8 @@ function settle(item:Saved,answer:NonNullable<ChatQuestion['answer']>){
 }
 export function startQuestions(broadcast:typeof emit){
  emit=broadcast;serviceError='';try{data()}catch(error){serviceError='Cannot start saved questions: '+(error as Error).message;console.error(serviceError);return}running=true
- for(const item of data().questions)if(item.resume==='claimed'&&!item.deliveryError){item.deliveryError='Service stopped during continuation delivery. The saved answer is retained; it was not replayed.';save(item)}
+ for(const item of [...data().questions])if(item.resume==='claimed'&&!item.deliveryError){item.deliveryError='Service stopped during continuation delivery. The saved answer is retained; it was not replayed.';save(item)}
+ if(pruneResolvedQuestions()>0){try{atomicJson(file,data(),true,'background')}catch{}}
  unsubscribeStore?.()
  unsubscribeStore=onStoreChange(()=>{if(running&&!serviceError&&data().questions.some(q=>q.status==='pending'))reconcilePendingQuestions()})
  reconcilePendingQuestions()
@@ -149,7 +197,10 @@ export async function questionRequest(method:string,args:Record<string,any>){
    const publication=item.conversation.startsWith('employee:')?await postDirectMessage({text:item.question,clientMessageId:'question:'+item.id}):await postChatMessage({id:item.conversation.slice(6),text:Array.from(item.question).slice(0,1800).join(''),kind:'question',clientMessageId:'question:'+item.id})
    item.messageId=publication.id
    if(item.conversation.startsWith('employee:'))linkDirectQuestion(authorId,item.messageId,item.id)
-   else{const groupId=item.conversation.slice(6),history=messages(groupId),message=history.find(message=>message.id===item.messageId);if(message){message.questionId=item.id;saveChatMessages(groupId,history,'coalesced');emitChatChange(groupId,item.messageId)}}
+   else{
+    const groupId=item.conversation.slice(6)
+    patchGroupMessageField(groupId,item.messageId,message=>message.questionId===item.id?null:{...message,questionId:item.id})
+   }
    save(item);if(item.status!=='pending')item.resume='waiter';return publicQuestion(item)
   }catch(error){item.deliveryError=(error as Error).message;save(item);throw error}finally{creating.delete(item.id)}
  }

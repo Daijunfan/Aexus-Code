@@ -10,7 +10,6 @@
  *    falls back cleanly on empty HTTP 200 direct stream, isolates `getConnectors` DOM probe to `chatgpt:pool`,
  *    seeds `lastNodeByConversation` on `readConversation`, and infers `remoteConversationId` on `store.create`.
  */
-import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import http from 'node:http'
@@ -153,10 +152,10 @@ try {
 import assert from 'node:assert/strict'
 import path from 'node:path'
 import { app, BrowserWindow } from 'electron'
-import { ElectronNativeWebHost } from ${JSON.stringify(path.join(root, 'src/main/chats/electron-host.ts'))}
+import { ElectronNativeWebHost } from ${JSON.stringify(path.join(root, 'src/main/bot-bridge/electron-host.ts'))}
 import { ChatGptNativeDriver } from ${JSON.stringify(path.join(root, 'src/main/chats/native/chatgpt-driver.ts'))}
 import { ChatCharacterStore } from ${JSON.stringify(path.join(root, 'src/main/chats/store.ts'))}
-import type { NativeNetworkTapEvent, NativeWebHost } from ${JSON.stringify(path.join(root, 'src/main/chats/native-host.ts'))}
+import type { NativeNetworkTapEvent, NativeWebHost } from ${JSON.stringify(path.join(root, 'src/main/bot-bridge/native-host.ts'))}
 
 const BASE_URL = process.env.TEST_BASE_URL!
 const TEMP_DIR = process.env.TEST_TEMP_DIR!

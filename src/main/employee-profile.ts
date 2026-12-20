@@ -2,7 +2,8 @@ import {canDiscoverChannel} from './channel-access'
 import {groupRole} from '../shared/conversation-controls'
 import {conversationMuted} from './conversation-policy'
 import {authorize,requestContext,isAppAdministrator} from './authorization'
-import {readStore} from './store'
+import {readStoreReadOnly} from './store'
+import {employeeIndex} from './employee-index'
 import {catalog} from './chat-group-store'
 import {all} from './channel-store'
 import {effectiveChatMute} from '../shared/chat-groups'
@@ -18,7 +19,7 @@ export async function employeeProfile(args:Record<string,unknown>):Promise<Emplo
  const {id,offset=0,limit=12}=args
  if(typeof id!=='string'||!id||!Number.isSafeInteger(offset)||Number(offset)<0||!Number.isSafeInteger(limit)||Number(limit)<1||Number(limit)>100)throw Error('Choose an employee ID, nonnegative offset and limit 1–100')
  authorize('card.profile',args,id)
- const store=readStore(),card=store.sessions.find(card=>card.id===id&&!card.deleting)
+ const store=readStoreReadOnly(),found=employeeIndex().get(id),card=found&&!found.deleting?found:undefined
  if(!card)throw Error('Employee no longer exists')
  const principal=requestContext().principal,admin=isAppAdministrator(),settings=employeeSettings(store,card)
  const registeredHost=findCloudHost(card.hostId)

@@ -5,8 +5,8 @@ import { authorize, callerEmployee, requestContext } from '../authorization'
 import { ensureChannelContent, loadChannelAsset, loadChannelPosts } from '../channel-content'
 import { getAssetLocation, getChannelStorage, sha256Buffer } from '../channel-storage'
 import { getChannelPost } from '../channels'
-import { resolveSafePath } from '../fs/path-guard'
-import { readStore } from '../store'
+import { resolveSafePath, safeLstat, writeFileNoFollowSync } from '../fs/path-guard'
+import { readStoreReadOnly } from '../store'
 import { remoteFiles } from '../tunnel'
 import { executionEmployee } from '../workspaces'
 import { captureChannelPost } from './capture-channel'
@@ -52,7 +52,7 @@ export async function archiveChannelMedia(args: {
   ].join('\n')
 
   if (!caller) throw Error('workspace destination requires an employee caller')
-  const resolved = executionEmployee(readStore(), caller)
+  const resolved = executionEmployee(readStoreReadOnly(), caller)
   const slug = `${Date.now()}-${posts[0].id.slice(0, 10)}`
 
   if (resolved.remote) {
@@ -127,13 +127,16 @@ export async function archiveChannelMedia(args: {
   if (!root) throw Error('Employee has no local workspace root')
   const destDir = resolveSafePath(root, folderName)
   fs.mkdirSync(destDir, { recursive: true })
-  const mdPath = path.join(destDir, `${slug}.md`)
-  fs.writeFileSync(mdPath, markdownBrief, 'utf8')
+  const mdPath = resolveSafePath(destDir, `${slug}.md`)
+  writeFileNoFollowSync(mdPath, markdownBrief, 0o600)
   savedFiles.push(path.relative(root, mdPath))
-  if (snapshotCapture && fs.existsSync(snapshotCapture.filePath)) {
-    const snapDest = path.join(destDir, `${slug}-snapshot.png`)
-    fs.copyFileSync(snapshotCapture.filePath, snapDest)
-    savedFiles.push(path.relative(root, snapDest))
+  if (snapshotCapture) {
+    const snapStat = safeLstat(snapshotCapture.filePath)
+    if (snapStat && !snapStat.isSymbolicLink() && snapStat.isFile()) {
+      const snapDest = resolveSafePath(destDir, `${slug}-snapshot.png`)
+      writeFileNoFollowSync(snapDest, fs.readFileSync(snapshotCapture.filePath), 0o600)
+      savedFiles.push(path.relative(root, snapDest))
+    }
   }
   for (const post of posts) {
     const images = (post.media ?? []).filter((m) => m.id !== post.avatarMediaId && m.mimeType.startsWith('image/'))
@@ -149,9 +152,9 @@ export async function archiveChannelMedia(args: {
       try {
         const img = await loadChannelAsset(media.id)
         if (img?.data?.length) {
-          const ext = img.mimeType.split('/')[1]?.replace('jpeg', 'jpg') || 'png'
-          const outPath = path.join(destDir, `${slug}-${post.id.slice(0, 6)}-${idx + 1}.${ext}`)
-          fs.writeFileSync(outPath, img.data)
+          const ext = (img.mimeType.split('/')[1]?.replace('jpeg', 'jpg') || 'png').replace(/[^a-zA-Z0-9]/g, '') || 'png'
+          const outPath = resolveSafePath(destDir, `${slug}-${post.id.slice(0, 6)}-${idx + 1}.${ext}`)
+          writeFileNoFollowSync(outPath, img.data, 0o600)
           savedFiles.push(path.relative(root, outPath))
         }
       } catch {}

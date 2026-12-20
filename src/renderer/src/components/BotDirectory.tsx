@@ -3,6 +3,7 @@ import type {BotCatalog,NativeBotSummary} from '../../../shared/bot-management'
 import type {BotBinding,BotProvider} from '../../../shared/bot-workers'
 import type {ChatGroupView} from '../../../shared/chat-groups'
 import {api} from '../api'
+import {resolveScopedRoot,useHostRuntime} from '../runtime/hostContext'
 import {createRefreshQueue,retainEqual} from '../snapshot'
 import {translate as t} from '../i18n'
 import {buildOfficialGroupCellMask,computeOfficialGroupCluster} from '../assets/bots/grok-avatar-utils'
@@ -136,6 +137,7 @@ export function NativeBotAvatar({
 
 type DirectorySubscriber={
  isActive:()=>boolean
+ getRoot:()=>Element|null|undefined
  notify:()=>void
 }
 
@@ -145,9 +147,14 @@ let cachedBotLoading=true
 let cachedBotCheckedAt=0
 let moduleListenerBound=false
 const directorySubscribers=new Set<DirectorySubscriber>()
-const directoryVisible=()=>!document.hidden&&document.documentElement.dataset.windowHidden!=='true'
-const directoryFocused=()=>directoryVisible()&&document.hasFocus()
-const canRefreshDirectory=()=>directoryVisible()&&[...directorySubscribers].some(subscriber=>subscriber.isActive())
+const directoryVisible=(el?:Element|null)=>{
+ if(typeof document==='undefined')return true
+ if(document.hidden)return false
+ const root=resolveScopedRoot(el)
+ return root.dataset.windowHidden!=='true'&&root.dataset.hostVisible!=='false'
+}
+const directoryFocused=(el?:Element|null)=>directoryVisible(el)&&document.hasFocus()
+const canRefreshDirectory=()=>[...directorySubscribers].some(subscriber=>subscriber.isActive()&&directoryVisible(subscriber.getRoot()))
 
 function isValidBotCatalog(value:unknown):value is BotCatalog{
  if(!value||typeof value!=='object')return false
@@ -200,11 +207,15 @@ function ensureBotDirectoryListener(){
 }
 
 /** Metadata only. No histories, connections, model turns or remote mutations on listing. */
-export function useNativeBotDirectory(surfaceActive=true){
+export function useNativeBotDirectory(surfaceActive=true,scopeEl?:Element|null){
  ensureBotDirectoryListener()
+ const host=useHostRuntime()
+ const effectiveActive=surfaceActive&&host.visible
  const [,setVersion]=useState(0)
- const surfaceRef=useRef(surfaceActive)
- surfaceRef.current=surfaceActive
+ const surfaceRef=useRef(effectiveActive)
+ surfaceRef.current=effectiveActive
+ const rootRef=useRef<Element|null|undefined>(scopeEl??host.rootElement)
+ rootRef.current=scopeEl??host.rootElement
  const frozenRef=useRef<{catalog:BotCatalog|null;loading:boolean;error:string}>({
   catalog:cachedBotCatalog,
   loading:cachedBotLoading,
@@ -214,15 +225,16 @@ export function useNativeBotDirectory(surfaceActive=true){
  useEffect(()=>{
   const subscriber:DirectorySubscriber={
    isActive:()=>surfaceRef.current,
+   getRoot:()=>rootRef.current,
    notify:()=>setVersion(v=>v+1),
   }
   directorySubscribers.add(subscriber)
-  if(surfaceRef.current&&!cachedBotCheckedAt&&directoryVisible()){
+  if(surfaceRef.current&&!cachedBotCheckedAt&&directoryVisible(rootRef.current)){
    void runSharedBotRefresh()
   }
   const focus=()=>{
    if(!surfaceRef.current)return
-   if(directoryFocused()&&Date.now()-cachedBotCheckedAt>30_000){
+   if(directoryFocused(rootRef.current)&&Date.now()-cachedBotCheckedAt>30_000){
     void runSharedBotRefresh()
    }
   }
@@ -233,19 +245,19 @@ export function useNativeBotDirectory(surfaceActive=true){
   }
  },[])
 
- const wasActiveRef=useRef(surfaceActive)
+ const wasActiveRef=useRef(effectiveActive)
  useEffect(()=>{
-  const becameActive=!wasActiveRef.current&&surfaceActive
-  wasActiveRef.current=surfaceActive
-  if(surfaceActive&&(becameActive||!cachedBotCheckedAt)&&directoryVisible()){
+  const becameActive=!wasActiveRef.current&&effectiveActive
+  wasActiveRef.current=effectiveActive
+  if(effectiveActive&&(becameActive||!cachedBotCheckedAt)&&directoryVisible(rootRef.current)){
    void runSharedBotRefresh()
   }
- },[surfaceActive])
+ },[effectiveActive])
 
- const resolved=surfaceActive
+ const resolved=effectiveActive
   ?{catalog:cachedBotCatalog,loading:cachedBotLoading,error:cachedBotError}
   :frozenRef.current
- if(surfaceActive){
+ if(effectiveActive){
   frozenRef.current=resolved
  }
 

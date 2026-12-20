@@ -18,6 +18,7 @@ export type BotRuntime = {
 
 let activeRuntime: BotRuntime | null = null
 let startupPromise: Promise<BotRuntime> | null = null
+let runtimeListening = false
 
 function parsePort(raw: unknown, fallback: number): number {
   if (raw === undefined || raw === null || raw === '') return fallback
@@ -34,16 +35,17 @@ function resolveBotRootDir(): string {
 
 export function startBotRuntime(): Promise<BotRuntime> {
   if (startupPromise) return startupPromise
+  if (activeRuntime && runtimeListening) return Promise.resolve(activeRuntime)
 
-  const rootDir = resolveBotRootDir()
-  const skills = new ChatSkillStore(rootDir)
-  const extBridge = new ExtensionBridgeServer()
-  const runtime: BotRuntime = {
-    rootDir,
-    skills,
-    extBridge,
-    boundExtPort: 0,
-  }
+  const runtime: BotRuntime = activeRuntime ?? (() => {
+    const rootDir = resolveBotRootDir()
+    return {
+      rootDir,
+      skills: new ChatSkillStore(rootDir),
+      extBridge: new ExtensionBridgeServer(),
+      boundExtPort: 0,
+    }
+  })()
   activeRuntime = runtime
 
   const host = process.env.AEXUS_BOT_CHATS_EXT_HOST || DEFAULT_BOT_EXT_HOST
@@ -54,8 +56,9 @@ export function startBotRuntime(): Promise<BotRuntime> {
 
   startupPromise = (async () => {
     if (!disableExt) {
-      runtime.boundExtPort = await extBridge.listen(host, port, '/ext-ws')
+      runtime.boundExtPort = await runtime.extBridge.listen(host, port, '/ext-ws')
     }
+    runtimeListening = true
     return runtime
   })()
 
@@ -63,7 +66,7 @@ export function startBotRuntime(): Promise<BotRuntime> {
 }
 
 export async function ensureBotRuntime(): Promise<BotRuntime> {
-  if (activeRuntime && !startupPromise) return activeRuntime
+  if (activeRuntime && runtimeListening && !startupPromise) return activeRuntime
   if (startupPromise) return startupPromise
   return startBotRuntime()
 }
@@ -82,11 +85,37 @@ export function getBotRuntime(): BotRuntime {
   return activeRuntime
 }
 
+export function getExtensionPairingToken(): string | null {
+  const bridge = (activeRuntime ?? getBotRuntime()).extBridge as ExtensionBridgeServer & {
+    pairingToken?: unknown
+  }
+  if (typeof bridge.pairingToken === 'string' && bridge.pairingToken.trim()) {
+    return bridge.pairingToken.trim()
+  }
+  try {
+    const tokenFile = path.join(resolveBotRootDir(), 'ext-bridge-token.json')
+    if (!fs.existsSync(tokenFile)) return null
+    const parsed = JSON.parse(fs.readFileSync(tokenFile, 'utf8'))
+    const candidate =
+      typeof parsed === 'string'
+        ? parsed
+        : typeof parsed?.token === 'string'
+          ? parsed.token
+          : typeof parsed?.pairingToken === 'string'
+            ? parsed.pairingToken
+            : null
+    return candidate && candidate.trim() ? candidate.trim() : null
+  } catch {
+    return null
+  }
+}
+
 export async function stopBotRuntime(): Promise<void> {
   const pending = startupPromise
   const current = activeRuntime
   startupPromise = null
   activeRuntime = null
+  runtimeListening = false
   if (pending) {
     await pending.catch(() => {})
   }
@@ -180,8 +209,8 @@ export async function readNativeClipboardImage(): Promise<{
       const ext = path.extname(filePath).toLowerCase()
       const mimeType = CLIPBOARD_IMAGE_EXT_MIME[ext]
       if (mimeType && fs.existsSync(filePath)) {
-        const stat = fs.statSync(filePath)
-        if (stat.isFile() && stat.size > 0 && stat.size <= MAX_CLIPBOARD_IMAGE_BYTES) {
+        const stat = fs.lstatSync(filePath)
+        if (!stat.isSymbolicLink() && stat.isFile() && stat.size > 0 && stat.size <= MAX_CLIPBOARD_IMAGE_BYTES) {
           const buf = fs.readFileSync(filePath)
           return {
             name: path.basename(filePath) || `pasted-image${ext}`,

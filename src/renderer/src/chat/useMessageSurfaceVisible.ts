@@ -1,7 +1,8 @@
 import { useLayoutEffect, useRef, useState, type RefObject } from 'react'
+import { resolveScopedPortalContainer, resolveScopedRoot } from '../runtime/hostContext'
 
 export function isPresentationMismatch(el: Element): boolean {
-  const pres = document.documentElement.dataset.presentation
+  const pres = resolveScopedRoot(el).dataset.presentation
   if (!pres) return false
   if (el.closest('.news-view')) return pres !== 'news'
   if (el.closest('.message-view')) return pres !== 'messages'
@@ -15,19 +16,28 @@ export function computeMessageSurfaceVisible(
 ): boolean {
   if (!explicitActive || typeof document === 'undefined') return false
   if (!el) {
-    const pres = document.documentElement.dataset.presentation
+    const root = resolveScopedRoot(null)
+    if (root.dataset.hostVisible === 'false') return false
+    const pres = root.dataset.presentation
     if (
       pres &&
       pres !== 'messages' &&
       !standaloneConversation &&
-      !document.querySelector('.conversation-layer:not([hidden]):not([inert])')
+      !root.querySelector('.conversation-layer:not([hidden]):not([inert])')
     ) {
       return false
     }
     return true
   }
-  if (!el.isConnected || el.closest('[hidden], [inert], [data-view-frozen="true"]')) return false
-  for (let cur: Element | null = el; cur; cur = cur.parentElement) {
+  const root = resolveScopedRoot(el)
+  if (root.dataset.hostVisible === 'false') return false
+  if (
+    !el.isConnected ||
+    el.closest('[hidden], [inert], [data-view-frozen="true"], [data-host-visible="false"]')
+  ) {
+    return false
+  }
+  for (let cur: Element | null = el; cur && cur !== root.parentElement; cur = cur.parentElement) {
     if (cur instanceof HTMLElement && cur.style.display === 'none') return false
   }
   if (isPresentationMismatch(el)) return false
@@ -99,23 +109,24 @@ export function useMessageSurfaceState(
         if (rafId) cancelAnimationFrame(rafId)
       }
     }
-    const docObserver = new MutationObserver(syncAndConfirmNextFrame)
-    docObserver.observe(document.documentElement, {
+    let cursor: HTMLElement | null = (containerRef?.current as HTMLElement | null) ?? trackedEl
+    const root = resolveScopedRoot(cursor)
+    const rootObserver = new MutationObserver(syncAndConfirmNextFrame)
+    rootObserver.observe(root, {
       attributes: true,
-      attributeFilter: ['data-presentation'],
+      attributeFilter: ['data-presentation', 'data-host-visible', 'hidden', 'inert', 'style'],
     })
     const ancestorObserver = new MutationObserver(syncAndConfirmNextFrame)
-    let cursor: HTMLElement | null = (containerRef?.current as HTMLElement | null) ?? trackedEl
-    while (cursor && cursor !== document.body && cursor !== document.documentElement) {
+    while (cursor && cursor !== root && cursor !== document.body && cursor !== document.documentElement) {
       ancestorObserver.observe(cursor, {
         attributes: true,
-        attributeFilter: ['hidden', 'inert', 'data-view-frozen', 'style'],
+        attributeFilter: ['hidden', 'inert', 'data-view-frozen', 'data-host-visible', 'style'],
       })
       cursor = cursor.parentElement
     }
     return () => {
       if (rafId) cancelAnimationFrame(rafId)
-      docObserver.disconnect()
+      rootObserver.disconnect()
       ancestorObserver.disconnect()
     }
   }, [containerRef, trackedEl, explicitActive, standaloneConversation])
@@ -133,40 +144,70 @@ export function useIsMessageSurfaceVisible(
 
 export function isSurfaceNodeActive(el: Element | null | undefined): boolean {
   if (!el || !el.isConnected) return false
-  if (el.closest('[hidden], [inert], [data-view-frozen="true"]')) return false
-  for (let cur: Element | null = el; cur; cur = cur.parentElement) {
+  const root = resolveScopedRoot(el)
+  if (root.dataset.hostVisible === 'false') return false
+  if (el.closest('[hidden], [inert], [data-view-frozen="true"], [data-host-visible="false"]')) return false
+  for (let cur: Element | null = el; cur && cur !== root.parentElement; cur = cur.parentElement) {
     if (cur instanceof HTMLElement && cur.style.display === 'none') return false
   }
   if (isPresentationMismatch(el)) return false
   return true
 }
 
-export function hasVisibleModalDialog(exclude?: Element | null): boolean {
+export function hasVisibleModalDialog(exclude?: Element | null, scopeEl?: Element | null): boolean {
   if (typeof document === 'undefined') return false
-  for (const el of document.querySelectorAll<HTMLElement>('[aria-modal="true"]')) {
-    if (!el.isConnected) continue
-    if (exclude && (el === exclude || exclude.contains(el))) continue
-    if (el.closest('[hidden], [inert], [data-view-frozen="true"], [aria-hidden="true"]')) continue
-    if (isPresentationMismatch(el)) continue
-    let hiddenByCss = false
-    for (let cur: HTMLElement | null = el; cur; cur = cur.parentElement) {
-      const style = getComputedStyle(cur)
-      if (style.display === 'none' || style.visibility === 'hidden') {
-        hiddenByCss = true
-        break
+  const anchor = scopeEl ?? exclude ?? null
+  const root = resolveScopedRoot(anchor)
+  const portal = resolveScopedPortalContainer(anchor)
+  const containers = new Set<ParentNode>([root])
+  if (portal && !root.contains(portal)) containers.add(portal)
+  for (const container of containers) {
+    for (const el of container.querySelectorAll<HTMLElement>('[aria-modal="true"]')) {
+      if (!el.isConnected) continue
+      if (exclude && (el === exclude || exclude.contains(el))) continue
+      if (
+        el.closest(
+          '[hidden], [inert], [data-view-frozen="true"], [data-host-visible="false"], [aria-hidden="true"]',
+        )
+      ) {
+        continue
       }
+      if (isPresentationMismatch(el)) continue
+      let hiddenByCss = false
+      for (let cur: HTMLElement | null = el; cur; cur = cur.parentElement) {
+        const style = getComputedStyle(cur)
+        if (style.display === 'none' || style.visibility === 'hidden') {
+          hiddenByCss = true
+          break
+        }
+      }
+      if (!hiddenByCss) return true
     }
-    if (!hiddenByCss) return true
   }
   return false
 }
 
-export function hasVisibleFloatingMenu(): boolean {
+export function hasVisibleFloatingMenu(scopeEl?: Element | null): boolean {
   if (typeof document === 'undefined') return false
-  for (const el of document.querySelectorAll<HTMLElement>('.messenger-menu, .app-select-menu')) {
-    if (!el.isConnected || el.closest('[hidden], [inert], [data-view-frozen="true"], [aria-hidden="true"]')) continue
-    const style = getComputedStyle(el)
-    if (style.display !== 'none' && style.visibility !== 'hidden' && el.getBoundingClientRect().height > 0) return true
+  const root = resolveScopedRoot(scopeEl)
+  const portal = resolveScopedPortalContainer(scopeEl)
+  const containers = new Set<ParentNode>([root])
+  if (portal && !root.contains(portal)) containers.add(portal)
+  for (const container of containers) {
+    for (const el of container.querySelectorAll<HTMLElement>('.messenger-menu, .app-select-menu')) {
+      if (
+        !el.isConnected ||
+        el.closest(
+          '[hidden], [inert], [data-view-frozen="true"], [data-host-visible="false"], [aria-hidden="true"]',
+        )
+      ) {
+        continue
+      }
+      const style = getComputedStyle(el)
+      if (style.display !== 'none' && style.visibility !== 'hidden' && el.getBoundingClientRect().height > 0) {
+        return true
+      }
+    }
   }
   return false
 }

@@ -1,3 +1,4 @@
+@layer views {
 /* Category controls leave the conversation list close to the page heading. */
 .message-sidebar{padding-top:0}
 .message-sidebar .message-list-heading{padding:12px 18px 8px;min-height:50px;box-sizing:border-box}
@@ -14,7 +15,7 @@
 .category-presets>button>.codicon{font-size:19px;color:var(--accent)}
 .category-presets>button[aria-pressed=true]{border-color:var(--accent);background:color-mix(in srgb,var(--accent) 9%,var(--bg-elev));color:var(--accent)}
 .category-presets>button:hover{border-color:var(--accent)}
-.conversation-folder-editor{width:min(650px,calc(100vw - 30px))}
+.conversation-folder-editor{width:min(650px,calc(var(--aexus-vw, var(--web-vw, 100vw)) - 30px))}
 .conversation-folder-editor>header{justify-content:flex-start;gap:16px;margin-bottom:14px}
 .conversation-folder-editor>header>.employee-back{border:0;background:transparent;flex:none;min-width:60px;width:auto;height:40px}
 .conversation-folder-editor>header>div{flex:1;min-width:0}
@@ -38,3 +39,4 @@
 .message-sidebar .message-list-caption{padding-top:3px;padding-bottom:4px;min-height:24px}
 .message-sidebar .message-category-bar{margin-bottom:3px}
 .category-editor-mark{display:grid;place-items:center;flex:none;width:40px;height:40px;border:1px solid var(--border);border-radius:12px;background:var(--bg-alt);color:var(--accent);font-size:23px}
+}

@@ -1,3 +1,4 @@
+import {createHistoryWriter} from './history-writer'
 import {removeIndexedConversation} from './message-index-client'
 import {fileVersion,ReadCache} from './read-cache'
 import type {MessageAttachment} from '../shared/message-attachments'
@@ -14,18 +15,12 @@ import {
   atomicWriteSerializedJson,
   clearBackgroundSync,
   invalidateCachedJsonFile,
-  isKnownValidJsonVersion,
-  markValidJsonVersion,
   readJson,
   readJsonImmutable,
-  recordValidatedJsonWrite,
-  registerFlushHook,
-  scheduleBackgroundSync,
 } from './atomic-file'
 import { apply, applyCodex, applyAgent, renderTranscript,uid } from '../shared/transcript'
 import type { Block, Item, Session, MessageReply } from '../shared/types'
-import fs, { mkdirSync, rmSync } from 'node:fs'
-import { randomUUID } from 'node:crypto'
+import fs, { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { APP_HOME } from '../shared/protocol'
 
@@ -81,8 +76,12 @@ type CardTranscriptRecord = {
 const cardRecords = new Map<string, CardTranscriptRecord>()
 const cardGenerations = new Map<string, number>()
 const lastDeletedCardGen = new Map<string, number>()
-const pendingSaveTimers = new Map<string, ReturnType<typeof setTimeout>>()
-const inFlightWrites = new Map<string, Promise<void>>()
+const transcriptWriter = createHistoryWriter({
+  writeSync: (id, record) => writeCardTranscriptSync(id, record.items),
+  records: cardRecords, file: transcriptFilePath, serialize: record => serializeTranscriptItems(record.items),
+  generation: currentGeneration, deleted: isCardDeleted, deletedSince: wasCardDeletedSince,
+})
+const { timers: pendingSaveTimers, inFlight: inFlightWrites, cancel: cancelPendingSaveTimer, schedule: scheduleCardSaveByCardId } = transcriptWriter
 let dirEnsuredFor: string | null = null
 let nextCardMemRevision = 0
 
@@ -148,14 +147,6 @@ function syncCardItemsFromSession(sessionId: string, items: Item[]): void {
   setAuthoritativeCardItems(cardId, items, false, undefined, prev?.generation ?? currentGeneration(cardId))
 }
 
-function cancelPendingSaveTimer(cardId: string): void {
-  const timer = pendingSaveTimers.get(cardId)
-  if (timer) {
-    clearTimeout(timer)
-    pendingSaveTimers.delete(cardId)
-  }
-}
-
 function writeCardTranscriptSync(cardId: string, items: readonly Item[]): void {
   cancelPendingSaveTimer(cardId)
   const gen = bumpGeneration(cardId)
@@ -175,149 +166,7 @@ function writeCardTranscriptSync(cardId: string, items: readonly Item[]): void {
   pruneCleanCardRecords()
 }
 
-async function runSingleAsyncCardWritePass(cardId: string): Promise<boolean> {
-  if (isCardDeleted(cardId)) return false
-  const rec = cardRecords.get(cardId)
-  if (!rec || !rec.dirty) return false
-  const targetItems = rec.items
-  const targetRev = rec.memRevision
-  const gen = rec.generation
-  if (gen !== currentGeneration(cardId) || isCardDeleted(cardId)) {
-    return !isCardDeleted(cardId) && Boolean(cardRecords.get(cardId)?.dirty) && !pendingSaveTimers.has(cardId)
-  }
-  ensureTranscriptDirectory()
-  const file = transcriptFilePath(cardId)
-  const contents = serializeTranscriptItems(targetItems)
-  const temp = `${file}.${randomUUID()}.tmp`
-  const old = `${file}.previous`
-  const oldTemp = `${old}.${randomUUID()}.tmp`
-  try {
-    if (fs.existsSync(file) && fs.lstatSync(file).isSymbolicLink()) {
-      throw Error('Refusing a state-file symlink')
-    }
-    // Pre-writeFile generation & deletion check
-    if (gen !== currentGeneration(cardId) || isCardDeleted(cardId)) {
-      return !isCardDeleted(cardId) && Boolean(cardRecords.get(cardId)?.dirty) && !pendingSaveTimers.has(cardId)
-    }
-    await fs.promises.writeFile(temp, contents, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
-    // Post-writeFile generation & deletion check
-    if (gen !== currentGeneration(cardId) || isCardDeleted(cardId)) {
-      return !isCardDeleted(cardId) && Boolean(cardRecords.get(cardId)?.dirty) && !pendingSaveTimers.has(cardId)
-    }
-    if (fs.existsSync(file)) {
-      const oldVer = fileVersion(file)
-      let validPrevious = isKnownValidJsonVersion(file, oldVer)
-      if (!validPrevious && oldVer !== 'missing') {
-        try {
-          const currentBytes = await fs.promises.readFile(file, 'utf8')
-          JSON.parse(currentBytes)
-          markValidJsonVersion(file, oldVer)
-          validPrevious = true
-        } catch {
-          validPrevious = false
-        }
-      }
-      if (gen !== currentGeneration(cardId) || isCardDeleted(cardId)) {
-        return !isCardDeleted(cardId) && Boolean(cardRecords.get(cardId)?.dirty) && !pendingSaveTimers.has(cardId)
-      }
-      if (validPrevious) {
-        try {
-          await fs.promises.link(file, oldTemp)
-        } catch {
-          await fs.promises.copyFile(file, oldTemp, fs.constants.COPYFILE_EXCL)
-        }
-        if (gen !== currentGeneration(cardId) || isCardDeleted(cardId)) {
-          if (isCardDeleted(cardId)) await fs.promises.rm(old, { force: true }).catch(() => {})
-          return !isCardDeleted(cardId) && Boolean(cardRecords.get(cardId)?.dirty) && !pendingSaveTimers.has(cardId)
-        }
-        await fs.promises.rename(oldTemp, old)
-        if (isCardDeleted(cardId)) {
-          invalidateCachedJsonFile(file)
-          await fs.promises.rm(file, { force: true }).catch(() => {})
-          await fs.promises.rm(old, { force: true }).catch(() => {})
-          return false
-        }
-      }
-    }
-    // Pre-rename generation & deletion check
-    if (gen !== currentGeneration(cardId) || isCardDeleted(cardId)) {
-      return !isCardDeleted(cardId) && Boolean(cardRecords.get(cardId)?.dirty) && !pendingSaveTimers.has(cardId)
-    }
-    await fs.promises.rename(temp, file)
-    // Post-rename generation & deletion re-verification (100% anti-zombie guard)
-    if (isCardDeleted(cardId)) {
-      invalidateCachedJsonFile(file)
-      await fs.promises.rm(file, { force: true }).catch(() => {})
-      await fs.promises.rm(old, { force: true }).catch(() => {})
-      return false
-    }
-    if (gen !== currentGeneration(cardId)) {
-      const latestAfterRace = cardRecords.get(cardId)
-      if (wasCardDeletedSince(cardId, gen) && (!latestAfterRace || latestAfterRace.dirty)) {
-        invalidateCachedJsonFile(file)
-        await fs.promises.rm(file, { force: true }).catch(() => {})
-        await fs.promises.rm(old, { force: true }).catch(() => {})
-      }
-      if (latestAfterRace) {
-        if (latestAfterRace.dirty) {
-          return !pendingSaveTimers.has(cardId)
-        }
-        if (fileVersion(file) !== latestAfterRace.diskVer) {
-          latestAfterRace.dirty = true
-          return true
-        }
-      }
-      return false
-    }
-    scheduleBackgroundSync(file)
-    const newVer = fileVersion(file)
-    recordValidatedJsonWrite(file, newVer, contents)
-    const latest = cardRecords.get(cardId)
-    if (latest && currentGeneration(cardId) === gen && !isCardDeleted(cardId)) {
-      latest.diskVer = newVer
-      if (latest.memRevision === targetRev && latest.items === targetItems) {
-        latest.dirty = false
-      } else if (latest.dirty && !pendingSaveTimers.has(cardId)) {
-        return true
-      }
-    }
-    return false
-  } catch (error) {
-    console.error('[Transcript async save]', cardId, (error as Error).message)
-    return false
-  } finally {
-    await fs.promises.rm(temp, { force: true }).catch(() => {})
-    await fs.promises.rm(oldTemp, { force: true }).catch(() => {})
-  }
-}
-
-async function performAsyncCardWrite(cardId: string): Promise<void> {
-  while (await runSingleAsyncCardWritePass(cardId)) {}
-}
-
-function enqueueAsyncCardWrite(cardId: string): Promise<void> {
-  const previousFlight = inFlightWrites.get(cardId) ?? Promise.resolve()
-  const run = previousFlight
-    .catch(() => {})
-    .then(() => performAsyncCardWrite(cardId))
-    .finally(() => {
-      if (inFlightWrites.get(cardId) === run) inFlightWrites.delete(cardId)
-    })
-  inFlightWrites.set(cardId, run)
-  return run
-}
-
 const TRANSCRIPT_COALESCE_MS = 16
-
-function scheduleCardSaveByCardId(cardId: string, delayMs = TRANSCRIPT_COALESCE_MS): void {
-  if (pendingSaveTimers.has(cardId)) return
-  const timer = setTimeout(() => {
-    pendingSaveTimers.delete(cardId)
-    enqueueAsyncCardWrite(cardId)
-  }, delayMs)
-  timer.unref?.()
-  pendingSaveTimers.set(cardId, timer)
-}
 
 function resolveCardIdForPersist(id: string): string | undefined {
   const mapped = cards.get(id)
@@ -348,79 +197,45 @@ export function scheduleTranscriptSave(id: string, delayMs = TRANSCRIPT_COALESCE
   scheduleCardSaveByCardId(cardId, delayMs)
 }
 
-/** Flush pending timer-buffered transcript synchronously only when no async write is currently in flight. */
 export function flushTranscriptIfNotInFlight(id: string): void {
-  const cardId = resolveCardIdForPersist(id) ?? id
-  if (inFlightWrites.has(cardId) || isCardDeleted(cardId)) return
-  const rec = cardRecords.get(cardId)
-  if (rec?.dirty) writeCardTranscriptSync(cardId, rec.items)
+  transcriptWriter.flushIfIdle(resolveCardIdForPersist(id) ?? id)
 }
 
-/** Synchronously flush all dirty / pending coalesced transcripts to disk (for emergency exit hooks). */
-export function flushPendingTranscriptSavesSync(targetCardId?: string): void {
-  if (targetCardId) {
-    const resolved = resolveCardIdForPersist(targetCardId) ?? targetCardId
-    cancelPendingSaveTimer(resolved)
-    if (isCardDeleted(resolved)) return
-    const rec = cardRecords.get(resolved)
-    if (rec?.dirty) writeCardTranscriptSync(resolved, rec.items)
-    return
-  }
-  for (const cardId of [...pendingSaveTimers.keys()]) cancelPendingSaveTimer(cardId)
-  for (const [cardId, rec] of [...cardRecords.entries()]) {
-    if (rec.dirty && !isCardDeleted(cardId)) writeCardTranscriptSync(cardId, rec.items)
-  }
+export function flushPendingTranscriptSavesSync(id?: string): void {
+  transcriptWriter.flushSync(id ? resolveCardIdForPersist(id) ?? id : undefined)
 }
 
-/** Immediately fire all pending transcript timers and await all inFlightWrites to complete on disk. */
-export async function flushAllPendingTranscripts(): Promise<void> {
-  while (true) {
-    for (const cardId of [...pendingSaveTimers.keys()]) {
-      cancelPendingSaveTimer(cardId)
-      if (!isCardDeleted(cardId) && cardRecords.get(cardId)?.dirty) {
-        enqueueAsyncCardWrite(cardId)
-      }
-    }
-    for (const [cardId, rec] of [...cardRecords.entries()]) {
-      if (rec.dirty && !isCardDeleted(cardId) && !inFlightWrites.has(cardId)) {
-        enqueueAsyncCardWrite(cardId)
-      }
-    }
-    if (inFlightWrites.size === 0 && pendingSaveTimers.size === 0) break
-    await Promise.allSettled([...inFlightWrites.values()])
-  }
-}
-
+export const flushAllPendingTranscripts = transcriptWriter.flush
 export const flushTranscripts = flushAllPendingTranscripts
 export const flushPendingTranscripts = flushAllPendingTranscripts
 
-registerFlushHook(() => flushPendingTranscriptSavesSync())
 
 function readCardTranscriptAuthoritative(cardId: string, readonlyView: boolean): Item[] {
   const file = transcriptFilePath(cardId)
+  let curVer: string | undefined
+  const getVer = () => (curVer ??= fileVersion(file))
   if (isCardDeleted(cardId)) {
     if (inFlightWrites.has(cardId)) return []
-    if (fileVersion(file) === 'missing') return []
+    if (getVer() === 'missing') return []
     reviveTranscriptCache(cardId)
   }
   const cached = cardRecords.get(cardId)
   if (cached) {
     if (cached.dirty) return readonlyView ? cached.items : structuredClone(cached.items)
-    const curVer = fileVersion(file)
-    if (curVer === cached.diskVer) {
+    if (getVer() === cached.diskVer) {
       return readonlyView ? cached.items : structuredClone(cached.items)
     }
     cardRecords.delete(cardId)
   }
-  const curVer = fileVersion(file)
+  const ver = getVer()
   if (readonlyView) {
     const immutable = readJsonImmutable<Item[]>(file, () => [], Array.isArray)
-    if (curVer !== 'missing') {
+    if (ver !== 'missing') {
       for (let i = 0; i < immutable.length; i++) serializeItem(immutable[i])
       cardRecords.set(cardId, {
         items: immutable as Item[],
         dirty: false,
-        diskVer: curVer,
+        diskVer: ver,
         memRevision: ++nextCardMemRevision,
         generation: currentGeneration(cardId),
       })
@@ -429,7 +244,7 @@ function readCardTranscriptAuthoritative(cardId: string, readonlyView: boolean):
     return immutable as Item[]
   }
   const loaded = readJson<Item[]>(file, () => [], Array.isArray)
-  if (curVer !== 'missing') {
+  if (ver !== 'missing') {
     for (let i = 0; i < loaded.length; i++) serializeItem(loaded[i])
   }
   return loaded
@@ -438,8 +253,10 @@ function readCardTranscriptAuthoritative(cardId: string, readonlyView: boolean):
 export function restoreTranscript(id: string, cardId: string, engine: import('../shared/types').Engine): void {
   const s = { ...empty(id), engine }
   const file = transcriptFilePath(cardId)
+  let curVer: string | undefined
+  const getVer = () => (curVer ??= fileVersion(file))
   if (isCardDeleted(cardId)) {
-    if (inFlightWrites.has(cardId) || fileVersion(file) === 'missing') {
+    if (inFlightWrites.has(cardId) || getVer() === 'missing') {
       bumpGeneration(cardId)
       s.items = []
       conversations.set(id, s)
@@ -449,11 +266,11 @@ export function restoreTranscript(id: string, cardId: string, engine: import('..
     reviveTranscriptCache(cardId)
   }
   const rec = cardRecords.get(cardId)
-  if (rec && (rec.dirty || fileVersion(file) === rec.diskVer)) {
+  if (rec && (rec.dirty || getVer() === rec.diskVer)) {
     s.items = [...rec.items]
   } else {
     const loaded = readJson<Item[]>(file, () => [], Array.isArray)
-    const ver = fileVersion(file)
+    const ver = getVer()
     for (let i = 0; i < loaded.length; i++) serializeItem(loaded[i])
     if (ver !== 'missing') {
       cardRecords.set(cardId, {
@@ -720,10 +537,6 @@ export function cancelTranscriptPersist(id: string): number {
 export function deleteTranscriptFileSafe(id: string): void {
   const cardId = cards.get(id) ?? id
   void removeIndexedConversation('employee:' + cardId)
-  cancelPendingSaveTimer(cardId)
-  const file = transcriptFilePath(cardId)
-  const old = `${file}.previous`
-  invalidateCachedJsonFile(file)
   const gen = bumpGeneration(cardId)
   lastDeletedCardGen.set(cardId, gen)
   cardRecords.delete(cardId)
@@ -740,24 +553,7 @@ export function deleteTranscriptFileSafe(id: string): void {
       }
     }
   }
-  rmSync(file, { force: true })
-  rmSync(old, { force: true })
-  const inflight = inFlightWrites.get(cardId)
-  if (inflight) {
-    const cleanup = inflight
-      .catch(() => {})
-      .then(async () => {
-        if (isCardDeleted(cardId)) {
-          invalidateCachedJsonFile(file)
-          await fs.promises.rm(file, { force: true }).catch(() => {})
-          await fs.promises.rm(old, { force: true }).catch(() => {})
-        }
-      })
-      .finally(() => {
-        if (inFlightWrites.get(cardId) === cleanup) inFlightWrites.delete(cardId)
-      })
-    inFlightWrites.set(cardId, cleanup)
-  }
+  transcriptWriter.remove(cardId)
 }
 
 export function reviveTranscriptCache(id: string): number {

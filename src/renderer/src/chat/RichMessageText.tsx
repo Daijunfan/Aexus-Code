@@ -1,7 +1,7 @@
 import {remarkMessageInline} from '../../../shared/message-inline-format'
 import {hubEntityDomain,isHubEntityUri,parseHubEntityUri} from '../../../shared/hub-entity'
 import {translate as t} from '../i18n'
-import {createContext,memo,useContext,useMemo,useState,type ComponentProps,type ReactNode} from 'react'
+import {createContext,memo,useContext,useMemo,useRef,useState,type ComponentProps,type ReactNode} from 'react'
 import Markdown,{defaultUrlTransform,type ExtraProps} from 'react-markdown'
 import {isMessageImageUrl} from '../../../shared/message-inline-images'
 import remarkGfm from 'remark-gfm'
@@ -9,8 +9,8 @@ import remarkMath from 'remark-math'
 import remarkParse from 'remark-parse'
 import {unified} from 'unified'
 import {api} from '../api'
-import {Icon} from '../components/Icon'
 import {openHubQuickPeek} from '../navigation/hubActivityStore'
+import {useHostRuntime} from '../runtime/hostContext'
 import {MessageCodeBlock} from './MessageCodeBlock'
 import {MathFormula} from './MathFormula'
 import {BoundedLru} from '../utils/boundedLru'
@@ -18,14 +18,37 @@ import '../styles/rich-message-text.css'
 
 const REMARK_PLUGINS=[remarkGfm,remarkMath,remarkMessageInline]
 const PLAIN_PROSE_UNSAFE=/[*_`~[\]()<>\\$#|!&\n\t+]/
-const PLAIN_PROSE_URL=/(?:https?|mailto|aexus|mission|mininotion):|www\./i
+const PLAIN_PROSE_URL=/(?:https?|mailto|file|aexus|mission|mininotion):|www\./i
 const PLAIN_PROSE_LIST=/^\s*(?:\d+\.|[-])\s/
 const MAX_CACHEABLE_MARKDOWN_LENGTH=80_000
 const STREAM_SPLIT_MIN_LENGTH=480
 const REF_DEFINITION_OR_FOOTNOTE_RE=/^\s*\[[^\]]+\]:\s+|\[\^/m
+const LIST_ITEM_START_RE=/^(?:[-*+]|\d+[.)])\s/
 
 const mathDelimiterCache=new BoundedLru<string,string>(1500)
 const richMarkdownTreeCache=new BoundedLru<string,ReactNode>(1500)
+const recentTailTreeCache=new BoundedLru<string,ReactNode>(64)
+const finalizedSegmentsCache=new BoundedLru<string,StreamSegment[]>(256)
+
+const perfStats={
+  fullParses:0,
+  segmentParses:0,
+  mathParses:0,
+  splitCalls:0,
+  splitLinesScanned:0,
+}
+
+export function getRichMarkdownPerfStats(){
+  return {...perfStats}
+}
+
+export function resetRichMarkdownPerfStats(){
+  perfStats.fullParses=0
+  perfStats.segmentParses=0
+  perfStats.mathParses=0
+  perfStats.splitCalls=0
+  perfStats.splitLinesScanned=0
+}
 
 type MarkdownNode={type:string;position?:{start:{offset?:number};end:{offset?:number}};children?:MarkdownNode[]}
 const delimiterParser=unified().use(remarkParse).use(remarkGfm).use(remarkMath)
@@ -37,6 +60,7 @@ export function mathMarkdown(text:string):string{
     const cached=mathDelimiterCache.get(text)
     if(cached!==undefined)return cached
   }
+  perfStats.mathParses++
   const protectedRanges:[number,number][]=[]
   const visit=(node:MarkdownNode)=>{
     if(['code','inlineCode','html','link','image','definition','math','inlineMath'].includes(node.type)){
@@ -57,28 +81,97 @@ export function mathMarkdown(text:string):string{
   return adapted
 }
 
-type StreamSegment={raw:string;offset:number;frozen:boolean}
+export type StreamSegment={raw:string;offset:number;frozen:boolean}
+
+export type StreamSplitCursor={
+  text:string
+  frozenSegments:StreamSegment[]
+  scanFrom:number
+  hasRefOrFootnote:boolean
+  lastSegments:StreamSegment[]
+}
+
+export function createStreamSplitCursor():StreamSplitCursor{
+  return {
+    text:'',
+    frozenSegments:[],
+    scanFrom:0,
+    hasRefOrFootnote:false,
+    lastSegments:[],
+  }
+}
+
+const defaultSplitCursor=createStreamSplitCursor()
 
 /**
  * Splits streaming Markdown into closed, top-level prefix blocks + active tail block
- * so completed paragraphs/code blocks hit `richMarkdownTreeCache` in O(1) instead of O(L^2) re-parsing.
+ * using an incremental prefix boundary cursor so each new streaming token chunk scans
+ * only the active tail in O(tail) rather than re-scanning settled prefix blocks.
  */
-export function splitStreamingMarkdown(text:string):StreamSegment[]{
-  if(text.length<STREAM_SPLIT_MIN_LENGTH||REF_DEFINITION_OR_FOOTNOTE_RE.test(text)){
-    return [{raw:text,offset:0,frozen:false}]
+export function splitStreamingMarkdown(text:string,cursor:StreamSplitCursor=defaultSplitCursor):StreamSegment[]{
+  perfStats.splitCalls++
+  if(cursor.text===text&&cursor.lastSegments.length>0){
+    return cursor.lastSegments
   }
-  const segments:StreamSegment[]=[]
-  let segStart=0
-  let pos=0
+
+  if(text.length<STREAM_SPLIT_MIN_LENGTH){
+    const single=[{raw:text,offset:0,frozen:false}]
+    cursor.text=text
+    cursor.frozenSegments=[]
+    cursor.scanFrom=0
+    cursor.hasRefOrFootnote=REF_DEFINITION_OR_FOOTNOTE_RE.test(text)
+    cursor.lastSegments=single
+    return single
+  }
+
+  const canResume=
+    cursor.text.length>0&&
+    text.length>=cursor.text.length&&
+    cursor.scanFrom<=cursor.text.length&&
+    text.startsWith(cursor.text)
+
+  if(canResume){
+    if(cursor.hasRefOrFootnote){
+      const single=[{raw:text,offset:0,frozen:false}]
+      cursor.text=text
+      cursor.lastSegments=single
+      return single
+    }
+    const tailCheckStart=Math.max(0,cursor.text.length-80)
+    const lineAlignedStart=tailCheckStart===0?0:text.lastIndexOf('\n',tailCheckStart)+1
+    if(REF_DEFINITION_OR_FOOTNOTE_RE.test(text.slice(lineAlignedStart))){
+      const single=[{raw:text,offset:0,frozen:false}]
+      cursor.text=text
+      cursor.frozenSegments=[]
+      cursor.scanFrom=0
+      cursor.hasRefOrFootnote=true
+      cursor.lastSegments=single
+      return single
+    }
+  }else if(REF_DEFINITION_OR_FOOTNOTE_RE.test(text)){
+    const single=[{raw:text,offset:0,frozen:false}]
+    cursor.text=text
+    cursor.frozenSegments=[]
+    cursor.scanFrom=0
+    cursor.hasRefOrFootnote=true
+    cursor.lastSegments=single
+    return single
+  }
+
+  const frozenSegments:StreamSegment[]=canResume?cursor.frozenSegments.slice():[]
+  let segStart=canResume?cursor.scanFrom:0
+  let pos=segStart
   let fenceChar:''|'`'|'~'=''
   let fenceLen=0
   let inDollarMath=false
   let inBracketMath=false
   let prevWasBlank=false
   let blankRunStart=-1
+  let segBlockKind:''|'list'|'blockquote'|'other'=''
   const len=text.length
 
   while(pos<len){
+    perfStats.splitLinesScanned++
     const nl=text.indexOf('\n',pos)
     const lineEnd=nl===-1?len:nl
     const hasCr=lineEnd>pos&&text.charCodeAt(lineEnd-1)===13
@@ -105,12 +198,28 @@ export function splitStreamingMarkdown(text:string):StreamSegment[]{
         blankRunStart=pos
       }
     }else{
-      // Safe boundary: after >=1 blank line, outside fences/math, next block starts at column 0 and is not a setext underline.
-      if(prevWasBlank&&blankRunStart>segStart&&line.charCodeAt(0)!==32&&line.charCodeAt(0)!==9&&!/^(?:=+|-+)\s*$/.test(trimmed)){
-        segments.push({raw:text.slice(segStart,blankRunStart),offset:segStart,frozen:true})
+      const nextIsList=LIST_ITEM_START_RE.test(line)
+      const nextIsQuote=line.charCodeAt(0)===62
+      const continuesLooseBlock=(segBlockKind==='list'&&nextIsList)||(segBlockKind==='blockquote'&&nextIsQuote)
+      // Safe boundary: after >=1 blank line, outside fences/math/loose-lists, next block starts at column 0 and is not a setext underline.
+      if(
+        prevWasBlank&&
+        blankRunStart>segStart&&
+        !continuesLooseBlock&&
+        line.charCodeAt(0)!==32&&
+        line.charCodeAt(0)!==9&&
+        !/^(?:=+|-+)\s*$/.test(trimmed)
+      ){
+        frozenSegments.push({raw:text.slice(segStart,blankRunStart),offset:segStart,frozen:true})
         segStart=pos
+        segBlockKind=''
       }
       prevWasBlank=false
+      if(!segBlockKind){
+        segBlockKind=nextIsList?'list':nextIsQuote?'blockquote':'other'
+      }else if(!nextIsList&&!nextIsQuote&&line.charCodeAt(0)!==32&&line.charCodeAt(0)!==9){
+        segBlockKind='other'
+      }
       const openFence=/^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line)
       if(openFence){
         const ch=openFence[1][0] as '`'|'~'
@@ -130,7 +239,12 @@ export function splitStreamingMarkdown(text:string):StreamSegment[]{
     pos=nl+1
   }
 
-  segments.push({raw:text.slice(segStart),offset:segStart,frozen:false})
+  const segments:StreamSegment[]=[...frozenSegments,{raw:text.slice(segStart),offset:segStart,frozen:false}]
+  cursor.text=text
+  cursor.frozenSegments=frozenSegments
+  cursor.scanFrom=segStart
+  cursor.hasRefOrFootnote=false
+  cursor.lastSegments=segments
   return segments
 }
 
@@ -144,9 +258,59 @@ type RichRenderEnv={
 }
 const RichRenderContext=createContext<RichRenderEnv>({stateKey:'body',baseOffset:0,images:true,markdown:''})
 
+function resolveSafeExternalHref(rawHref:string|undefined):string|null{
+  if(!rawHref)return null
+  const trimmed=rawHref.trim()
+  if(!trimmed)return null
+  try{
+    const parsed=new URL(trimmed)
+    if(parsed.protocol!=='http:'&&parsed.protocol!=='https:'&&parsed.protocol!=='mailto:')return null
+    return trimmed
+  }catch{
+    return null
+  }
+}
+
+export function parseEditorFileHref(rawHref:string|undefined):{path:string;line?:number}|null{
+  if(!rawHref)return null
+  const trimmed=rawHref.trim()
+  if(!trimmed||!/^file:/i.test(trimmed))return null
+  try{
+    const parsed=new URL(trimmed)
+    if(parsed.protocol!=='file:')return null
+    if(parsed.hostname!==''&&parsed.hostname!=='localhost')return null
+    let filePath=decodeURIComponent(parsed.pathname)
+    if(/^\/[A-Za-z]:\//.test(filePath))filePath=filePath.slice(1)
+    let line:number|undefined
+    if(parsed.hash){
+      const hashMatch=/^#(?:L)?(\d+)(?:C\d+|-\d+|-L\d+)?$/i.exec(parsed.hash)
+      if(hashMatch){
+        const n=Number(hashMatch[1])
+        if(Number.isInteger(n)&&n>0)line=n
+      }
+    }
+    if(line===undefined){
+      const suffixMatch=/^(.*[^/\\]):(\d+)(?::\d+)?$/.exec(filePath)
+      if(suffixMatch&&!/^[A-Za-z]$/.test(suffixMatch[1])){
+        const n=Number(suffixMatch[2])
+        if(Number.isInteger(n)&&n>0){
+          filePath=suffixMatch[1]
+          line=n
+        }
+      }
+    }
+    if(!filePath||/[\u0000-\u001f]/.test(filePath))return null
+    return line!==undefined?{path:filePath,line}:{path:filePath}
+  }catch{
+    return null
+  }
+}
+
 // Stable module-level components allow parsed Markdown element trees to be cached across virtualized remounts.
 function MessageAnchor({href,title,children}:ComponentProps<'a'>){
   const {onOpenLink}=useContext(RichRenderContext)
+  const host=useHostRuntime()
+  const openInEditor=host.callbacks.onOpenFileInEditor
   if(href&&isHubEntityUri(href)){
     const parsed=parseHubEntityUri(href)
     if(parsed){
@@ -187,17 +351,43 @@ function MessageAnchor({href,title,children}:ComponentProps<'a'>){
       )
     }
   }
-  if(href&&/^https?:\/\//i.test(href)){
+  const editorTarget=openInEditor&&href?parseEditorFileHref(href):null
+  if(openInEditor&&editorTarget){
     return (
       <a
         href={href}
-        title={title}
-        className="aexus-inline-link is-external"
-        data-link-kind="external"
+        title={title??editorTarget.path}
+        className="aexus-inline-link is-inapp"
+        data-link-kind="editor-file"
+        data-editor-path={editorTarget.path}
+        data-editor-line={editorTarget.line}
         onClick={event=>{
           event.preventDefault()
-          if(onOpenLink)onOpenLink(href)
-          else void api.call('external.open',{url:href})
+          event.stopPropagation()
+          openInEditor(editorTarget)
+        }}
+      >
+        {children}
+      </a>
+    )
+  }
+  const safeHref=resolveSafeExternalHref(href)
+  if(safeHref){
+    const openExternal=(event:{preventDefault:()=>void})=>{
+      event.preventDefault()
+      if(onOpenLink)onOpenLink(safeHref)
+      else void api.openExternal(safeHref).catch(()=>{})
+    }
+    return (
+      <a
+        href={safeHref}
+        title={title}
+        rel="noreferrer"
+        className="aexus-inline-link is-external"
+        data-link-kind="external"
+        onClick={openExternal}
+        onAuxClick={event=>{
+          if(event.button===1)openExternal(event)
         }}
       >
         {children}
@@ -244,64 +434,114 @@ const STATIC_COMPONENTS={
   pre:MessagePre,
   span:MessageSpan,
 }
+const isAllowedEditorFileUrl=(url:string)=>parseEditorFileHref(url)!==null
 const transformUrlDefault=(url:string,key:string)=>key==='href'&&isHubEntityUri(url)?url.trim():defaultUrlTransform(url)
+const transformUrlEditor=(url:string,key:string)=>key==='href'&&(isHubEntityUri(url)||isAllowedEditorFileUrl(url))?url.trim():defaultUrlTransform(url)
 const transformUrlWithInlineImages=(url:string,key:string)=>key==='src'&&isMessageImageUrl(url)?url:key==='href'&&isHubEntityUri(url)?url.trim():defaultUrlTransform(url)
+const transformUrlWithInlineImagesAndEditor=(url:string,key:string)=>key==='src'&&isMessageImageUrl(url)?url:key==='href'&&(isHubEntityUri(url)||isAllowedEditorFileUrl(url))?url.trim():defaultUrlTransform(url)
 
-const StreamingSegmentView=memo(function StreamingSegmentView({raw,offset,frozen,stateKey,images,onOpenLink,renderImage}:{raw:string;offset:number;frozen:boolean;stateKey:string;images:boolean;onOpenLink?:(url:string)=>void;renderImage?:(url:string,alt:string)=>ReactNode}){
+const StreamingSegmentView=memo(function StreamingSegmentView({raw,offset,frozen,stateKey,images,allowEditorFiles,onOpenLink,renderImage}:{raw:string;offset:number;frozen:boolean;stateKey:string;images:boolean;allowEditorFiles:boolean;onOpenLink?:(url:string)=>void;renderImage?:(url:string,alt:string)=>ReactNode}){
   const markdown=useMemo(()=>mathMarkdown(raw),[raw])
   const hasRenderImage=Boolean(renderImage)
   const env=useMemo<RichRenderEnv>(()=>({stateKey,baseOffset:offset,images,markdown,onOpenLink,renderImage}),[stateKey,offset,images,markdown,onOpenLink,renderImage])
   const tree=useMemo(()=>{
-    const canCache=frozen&&markdown.length<=MAX_CACHEABLE_MARKDOWN_LENGTH
-    const cacheKey=(hasRenderImage?'1\u0000':'0\u0000')+markdown
-    if(canCache){
-      const cached=richMarkdownTreeCache.get(cacheKey)
-      if(cached!==undefined)return cached
+    const cacheableLen=markdown.length<=MAX_CACHEABLE_MARKDOWN_LENGTH
+    const cacheKey=(hasRenderImage?'1':'0')+(allowEditorFiles?'1\u0000':'0\u0000')+markdown
+    if(cacheableLen){
+      const cached=richMarkdownTreeCache.get(cacheKey)??recentTailTreeCache.get(cacheKey)
+      if(cached!==undefined){
+        if(frozen)richMarkdownTreeCache.set(cacheKey,cached)
+        return cached
+      }
     }
+    perfStats.segmentParses++
     const built=Markdown({
       remarkPlugins:REMARK_PLUGINS,
-      urlTransform:hasRenderImage?transformUrlWithInlineImages:transformUrlDefault,
+      urlTransform:hasRenderImage?(allowEditorFiles?transformUrlWithInlineImagesAndEditor:transformUrlWithInlineImages):(allowEditorFiles?transformUrlEditor:transformUrlDefault),
       components:STATIC_COMPONENTS,
       children:markdown,
     })
-    if(canCache)richMarkdownTreeCache.set(cacheKey,built)
+    if(cacheableLen){
+      if(frozen)richMarkdownTreeCache.set(cacheKey,built)
+      else recentTailTreeCache.set(cacheKey,built)
+    }
     return built
-  },[frozen,hasRenderImage,markdown])
+  },[frozen,hasRenderImage,allowEditorFiles,markdown])
   return <RichRenderContext.Provider value={env}>{tree}</RichRenderContext.Provider>
 })
 
 /** Shared display only: callers retain the original text for copy, save and forwarding. */
 export const RichMessageText=memo(function RichMessageText({text,className='',images=true,onOpenLink,quoteText=false,stateKey='body',streaming=false,renderImage}:{text:string;className?:string;images?:boolean;onOpenLink?:(url:string)=>void;quoteText?:boolean;stateKey?:string;streaming?:boolean;renderImage?:(url:string,alt:string)=>ReactNode}){
+  const host=useHostRuntime()
+  const allowEditorFiles=Boolean(host.callbacks.onOpenFileInEditor)
+  const splitCursorRef=useRef<StreamSplitCursor|null>(null)
+  if(!splitCursorRef.current)splitCursorRef.current=createStreamSplitCursor()
+  const hadStreamingRef=useRef(false)
+
   const trimmed=text.trim()
   const isPlainProse=!renderImage&&!streaming&&trimmed.length>0&&!PLAIN_PROSE_UNSAFE.test(trimmed)&&!PLAIN_PROSE_URL.test(trimmed)&&!PLAIN_PROSE_LIST.test(trimmed)
-  const markdown=useMemo(()=>streaming||isPlainProse?text:mathMarkdown(text),[text,streaming,isPlainProse])
+
+  const streamingSegments=useMemo(()=>{
+    if(!streaming)return null
+    return splitStreamingMarkdown(text,splitCursorRef.current!)
+  },[streaming,text])
+
+  if(streaming){
+    hadStreamingRef.current=true
+  }
+
+  // Reuse settled streaming block trees upon streaming -> !streaming completion (and remounts) without re-parsing full text.
+  const finalizedSegments=useMemo(()=>{
+    if(streaming||isPlainProse)return null
+    if(text.length<=MAX_CACHEABLE_MARKDOWN_LENGTH){
+      const cachedFinal=finalizedSegmentsCache.get(text)
+      if(cachedFinal)return cachedFinal
+    }
+    if(!hadStreamingRef.current)return null
+    const cur=splitCursorRef.current!
+    const segs=cur.text===text&&cur.lastSegments.length>0?cur.lastSegments:splitStreamingMarkdown(text,cur)
+    if(segs.length<=1)return null
+    const frozenAll=segs.map(seg=>seg.frozen?seg:{...seg,frozen:true})
+    if(text.length<=MAX_CACHEABLE_MARKDOWN_LENGTH){
+      finalizedSegmentsCache.set(text,frozenAll)
+    }
+    return frozenAll
+  },[streaming,isPlainProse,text])
+
+  const useSegmentedView=Boolean((streaming&&streamingSegments)||(!streaming&&finalizedSegments))
+  const markdown=useMemo(()=>useSegmentedView||isPlainProse?text:mathMarkdown(text),[text,useSegmentedView,isPlainProse])
   const hasRenderImage=Boolean(renderImage)
   const env=useMemo<RichRenderEnv>(()=>({stateKey,baseOffset:0,images,markdown,onOpenLink,renderImage}),[stateKey,images,markdown,onOpenLink,renderImage])
-  const streamingSegments=useMemo(()=>streaming?splitStreamingMarkdown(text):null,[streaming,text])
   const renderedTree=useMemo(()=>{
-    if(isPlainProse||streaming)return null
+    if(isPlainProse||useSegmentedView)return null
     const canCache=markdown.length<=MAX_CACHEABLE_MARKDOWN_LENGTH
-    const cacheKey=(hasRenderImage?'1\u0000':'0\u0000')+markdown
+    const cacheKey=(hasRenderImage?'1':'0')+(allowEditorFiles?'1\u0000':'0\u0000')+markdown
     if(canCache){
-      const cached=richMarkdownTreeCache.get(cacheKey)
-      if(cached!==undefined)return cached
+      const cached=richMarkdownTreeCache.get(cacheKey)??recentTailTreeCache.get(cacheKey)
+      if(cached!==undefined){
+        richMarkdownTreeCache.set(cacheKey,cached)
+        return cached
+      }
     }
+    perfStats.fullParses++
     const tree=Markdown({
       remarkPlugins:REMARK_PLUGINS,
-      urlTransform:hasRenderImage?transformUrlWithInlineImages:transformUrlDefault,
+      urlTransform:hasRenderImage?(allowEditorFiles?transformUrlWithInlineImagesAndEditor:transformUrlWithInlineImages):(allowEditorFiles?transformUrlEditor:transformUrlDefault),
       components:STATIC_COMPONENTS,
       children:markdown,
     })
     if(canCache)richMarkdownTreeCache.set(cacheKey,tree)
     return tree
-  },[isPlainProse,streaming,hasRenderImage,markdown])
+  },[isPlainProse,useSegmentedView,hasRenderImage,allowEditorFiles,markdown])
+
   if(isPlainProse){
     return <div className={'rich-message-text markdown '+className} data-quote-text={quoteText||undefined}><p>{trimmed}</p></div>
   }
-  if(streaming&&streamingSegments){
+  const activeSegments=streaming?streamingSegments:finalizedSegments
+  if(activeSegments){
     return (
       <div className={'rich-message-text markdown '+className} data-quote-text={quoteText||undefined}>
-        {streamingSegments.map(seg=>(
+        {activeSegments.map(seg=>(
           <StreamingSegmentView
             key={seg.offset}
             raw={seg.raw}
@@ -309,6 +549,7 @@ export const RichMessageText=memo(function RichMessageText({text,className='',im
             frozen={seg.frozen}
             stateKey={stateKey}
             images={images}
+            allowEditorFiles={allowEditorFiles}
             onOpenLink={onOpenLink}
             renderImage={renderImage}
           />

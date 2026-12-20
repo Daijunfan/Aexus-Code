@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import crypto from 'node:crypto'
+import fs from 'node:fs'
 import http from 'node:http'
+import nodePath from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 export const BRAIN_PROVIDERS = [
@@ -64,6 +66,8 @@ export class MockExtWsClient {
     autoReconnect = true,
     reconnectDelayMs = 60,
     heartbeatIntervalMs = 15_000,
+    authToken = null,
+    tokenFile = null,
   } = {}) {
     this.port = port
     this.host = host
@@ -71,6 +75,13 @@ export class MockExtWsClient {
     this.autoReconnect = autoReconnect
     this.reconnectDelayMs = reconnectDelayMs
     this.heartbeatIntervalMs = heartbeatIntervalMs
+    this.authToken = typeof authToken === 'string' && authToken.trim() ? authToken.trim() : null
+    this.tokenFile =
+      typeof tokenFile === 'string' && tokenFile.trim()
+        ? tokenFile.trim()
+        : process.env.AEXUS_BOT_HOME
+          ? nodePath.join(process.env.AEXUS_BOT_HOME, 'chats-web', 'ext-bridge-token.json')
+          : null
 
     this.ws = null
     this.closed = false
@@ -190,6 +201,32 @@ export class MockExtWsClient {
     })
   }
 
+  _resolvePairingToken() {
+    if (this.authToken) return this.authToken
+    const candidate =
+      this.tokenFile ||
+      (process.env.AEXUS_BOT_HOME
+        ? nodePath.join(process.env.AEXUS_BOT_HOME, 'chats-web', 'ext-bridge-token.json')
+        : null)
+    if (!candidate) return null
+    try {
+      if (!fs.existsSync(candidate)) return null
+      const raw = fs.readFileSync(candidate, 'utf8').trim()
+      if (!raw) return null
+      try {
+        const parsed = JSON.parse(raw)
+        if (typeof parsed?.token === 'string' && parsed.token.trim()) {
+          return parsed.token.trim()
+        }
+      } catch {
+        if (!raw.includes('\n')) return raw
+      }
+    } catch {
+      return null
+    }
+    return null
+  }
+
   _openSocket() {
     if (this.closed || this.ws) return
     if (typeof WebSocket !== 'function') {
@@ -201,13 +238,7 @@ export class MockExtWsClient {
     ws.addEventListener('open', () => {
       if (this.ws !== ws || this.closed) {
         try { ws.close() } catch {}
-        return
       }
-      this.connected = true
-      this._sendJson({ type: 'hello', client: 'brain-chrome-extension', version: '1.0.0' })
-      this._startHeartbeat()
-      const waiters = this.connectWaiters.splice(0)
-      for (const w of waiters) w.resolve()
     })
 
     ws.addEventListener('message', (event) => {
@@ -217,6 +248,30 @@ export class MockExtWsClient {
       } catch {
         return
       }
+      if (msg?.type === 'challenge' && typeof msg.serverNonce === 'string') {
+        if (this.ws !== ws || this.closed) return
+        const clientNonce = crypto.randomBytes(16).toString('hex')
+        const token = this._resolvePairingToken()
+        const authProof = token
+          ? crypto.createHmac('sha256', token).update(`client:${msg.serverNonce}:${clientNonce}`, 'utf8').digest('hex')
+          : undefined
+        this._sendJson({
+          type: 'hello',
+          client: 'brain-chrome-extension',
+          version: '1.0.0',
+          clientNonce,
+          ...(authProof ? { authProof } : {}),
+        })
+        return
+      }
+      if (msg?.type === 'helloAck') {
+        if (this.ws !== ws || this.closed) return
+        this.connected = true
+        this._startHeartbeat()
+        const waiters = this.connectWaiters.splice(0)
+        for (const w of waiters) w.resolve()
+        return
+      }
       this._handleRpc(msg).catch((err) => {
         if (msg && msg.id !== undefined) {
           this._sendJson({ id: msg.id, ok: false, error: err?.message || String(err) })
@@ -224,16 +279,22 @@ export class MockExtWsClient {
       })
     })
 
-    ws.addEventListener('close', () => {
+    ws.addEventListener('close', (event) => {
       if (this.ws === ws) {
         this.ws = null
       }
-      if (this.connected && !ws._disconnectCounted) {
+      const wasConnected = this.connected
+      if (wasConnected && !ws._disconnectCounted) {
         ws._disconnectCounted = true
         this.disconnectCount += 1
       }
       this.connected = false
       this._stopHeartbeat()
+      if (!wasConnected && !this.closed && !this.autoReconnect && this.connectWaiters.length > 0) {
+        const waiters = this.connectWaiters.splice(0)
+        const err = new Error(`MockExtWsClient closed before helloAck (code=${event?.code ?? 'unknown'})`)
+        for (const w of waiters) w.reject(err)
+      }
       if (!this.closed && this.autoReconnect) {
         clearTimeout(this.reconnectTimer)
         this.reconnectTimer = setTimeout(() => this._openSocket(), this.reconnectDelayMs)
@@ -382,6 +443,7 @@ export class MockExtWsClient {
           providerId: def ? def.id : null,
           url: params.url || def?.url || 'about:blank',
           currentModel: def ? def.models[0] : null,
+          surfaceMode: def && (def.id === 'gemini' || def.id === 'grok') ? 'chat' : undefined,
           activeTools: new Set(),
           responses: [],
           history: [],
@@ -403,6 +465,9 @@ export class MockExtWsClient {
           tab.providerId = 'gemini'
         }
         const def = PROVIDER_MAP.get(tab.providerId) || PROVIDER_MAP.get('gemini')
+        if (tab.providerId !== prevProviderId) {
+          tab.surfaceMode = def.id === 'gemini' || def.id === 'grok' ? 'chat' : undefined
+        }
         if (tab.providerId !== prevProviderId || !tab.currentModel || !def.models.includes(tab.currentModel)) {
           tab.currentModel = def.models[0]
           tab.activeTools.clear()
@@ -439,6 +504,18 @@ export class MockExtWsClient {
         result = { reloading: true }
         break
       }
+      case 'setConfig': {
+        result = { ok: true }
+        break
+      }
+      case 'getCookies': {
+        result = { cookies: [], count: 0 }
+        break
+      }
+      case 'openBotPage': {
+        result = { opened: true }
+        break
+      }
       case 'tabOp': {
         try {
           const data = await this._handleTabOp(params.tabId, params.op, params.params || {})
@@ -466,6 +543,7 @@ export class MockExtWsClient {
         providerId: def.id,
         url: adapter?.url || def.url,
         currentModel: def.models[0],
+        surfaceMode: def.id === 'gemini' || def.id === 'grok' ? 'chat' : undefined,
         activeTools: new Set(),
         responses: [],
         history: [],
@@ -476,6 +554,7 @@ export class MockExtWsClient {
     } else if (adapter?.id && PROVIDER_MAP.has(adapter.id) && tab.providerId !== adapter.id) {
       const def = PROVIDER_MAP.get(adapter.id)
       tab.providerId = def.id
+      tab.surfaceMode = def.id === 'gemini' || def.id === 'grok' ? 'chat' : undefined
       if (!tab.currentModel || !def.models.includes(tab.currentModel)) {
         tab.currentModel = def.models[0]
       }
@@ -483,6 +562,7 @@ export class MockExtWsClient {
       const providerId = inferProviderFromUrl(tab.url, adapter?.id, { fallback: 'gemini' })
       const def = PROVIDER_MAP.get(providerId) || PROVIDER_MAP.get('gemini')
       tab.providerId = def.id
+      tab.surfaceMode = def.id === 'gemini' || def.id === 'grok' ? 'chat' : undefined
       if (!tab.currentModel) tab.currentModel = def.models[0]
     }
     return tab
@@ -548,6 +628,8 @@ export class MockExtWsClient {
           url: tab.url,
           title: def.name,
           bodyText: '',
+          singleSubmit: true,
+          ...(tab.surfaceMode ? { surfaceMode: tab.surfaceMode } : {}),
           hasTurnstile: false,
           hasInput: true,
           matchedInput: 'div[contenteditable="true"]',
@@ -623,6 +705,10 @@ export class MockExtWsClient {
 
       case 'toggleTool': {
         const needle = String(params.toolIdOrName || '').toLowerCase()
+        if ((tab.providerId === 'gemini' && needle === 'task') || (tab.providerId === 'grok' && needle === 'builder')) {
+          tab.surfaceMode = params.enabled === false ? 'chat' : needle
+          return { ok: true, surfaceMode: tab.surfaceMode }
+        }
         const resolved = def.tools.find((id) => {
           const meta = TOOL_METADATA[id]
           return id.toLowerCase() === needle || meta?.name?.toLowerCase() === needle
@@ -630,8 +716,14 @@ export class MockExtWsClient {
         if (!resolved) {
           throw new Error(`Unsupported tool "${params.toolIdOrName}" for provider ${tab.providerId}`)
         }
-        if (tab.activeTools.has(resolved)) tab.activeTools.delete(resolved)
-        else tab.activeTools.add(resolved)
+        if (typeof params.enabled === 'boolean') {
+          if (params.enabled) tab.activeTools.add(resolved)
+          else tab.activeTools.delete(resolved)
+        } else if (tab.activeTools.has(resolved)) {
+          tab.activeTools.delete(resolved)
+        } else {
+          tab.activeTools.add(resolved)
+        }
         const tools = def.tools.map((toolId) => ({
           ...(TOOL_METADATA[toolId] || { id: toolId, name: toolId, icon: 'wrench' }),
           active: tab.activeTools.has(toolId),
@@ -652,7 +744,7 @@ export class MockExtWsClient {
       case 'extractHistory': {
         const convs = this.chromeConversations.get(tab.providerId) || []
         const found = convs.find((c) => c.url === tab.url)
-        if (found && Array.isArray(found.history)) {
+        if (tab.turnSeq === 0 && found && Array.isArray(found.history)) {
           return structuredClone(found.history)
         }
         return structuredClone(tab.history)
@@ -731,6 +823,28 @@ export class MockExtWsClient {
         }
       }
 
+      case 'waitForResponse': {
+        const snap = await this._handleTabOp(tabId, 'responseSnapshot', params)
+        const revision = `tab-${tab.tabId}:${tab.turnSeq}:${tab.activeRun?.polls ?? 0}:${(snap?.lastText || '').length}:${snap?.isGenerating ? 1 : 0}`
+        if (params.after && params.after === revision) {
+          const delayMs = Math.min(120, Math.max(25, Number(params.waitMs) || 80))
+          await new Promise((resolve) => {
+            const timer = setTimeout(() => {
+              this.pendingTimers.delete(timer)
+              resolve()
+            }, delayMs)
+            timer.unref?.()
+            this.pendingTimers.add(timer)
+          })
+        }
+        return { revision, snapshot: snap }
+      }
+      case 'stopGenerating': {
+        if (tab.activeRun && !tab.activeRun.done) {
+          tab.activeRun.done = true
+        }
+        return { stopped: true }
+      }
       case 'responseSnapshot': {
         const run = tab.activeRun
         if (run && !run.done) {
@@ -851,6 +965,7 @@ async function runSelfTest() {
   let nextId = 1
   const pending = new Map()
   const receivedControl = []
+  const selfTestToken = crypto.randomBytes(32).toString('hex')
 
   const srv = http.createServer()
   srv.on('upgrade', (req, socket) => {
@@ -863,6 +978,8 @@ async function runSelfTest() {
     )
     activeSocket = socket
     buf = Buffer.alloc(0)
+    const serverNonce = crypto.randomBytes(32).toString('hex')
+    socket.write(encodeFrame(JSON.stringify({ type: 'challenge', serverNonce, protocolVersion: 1 })))
     socket.on('data', (chunk) => {
       buf = Buffer.concat([buf, chunk])
       while (buf.length >= 2) {
@@ -891,6 +1008,18 @@ async function runSelfTest() {
         }
         if (opcode === 0x1) {
           const msg = JSON.parse(payload.toString('utf8'))
+          if (msg.type === 'hello') {
+            const expectedProof = crypto
+              .createHmac('sha256', selfTestToken)
+              .update(`client:${serverNonce}:${msg.clientNonce}`, 'utf8')
+              .digest('hex')
+            assert.equal(msg.authProof, expectedProof, 'MockExtWsClient must compute valid HMAC authProof')
+            const serverProof = crypto
+              .createHmac('sha256', selfTestToken)
+              .update(`server:${msg.clientNonce}:${serverNonce}`, 'utf8')
+              .digest('hex')
+            socket.write(encodeFrame(JSON.stringify({ type: 'helloAck', protocolVersion: 1, serverNonce, serverProof })))
+          }
           if (msg.type) receivedControl.push(msg)
           else if (msg.id && pending.has(msg.id)) {
             const p = pending.get(msg.id)
@@ -911,7 +1040,7 @@ async function runSelfTest() {
       activeSocket.write(encodeFrame(JSON.stringify({ id, method, params })))
     })
 
-  const client = new MockExtWsClient({ port, heartbeatIntervalMs: 80 })
+  const client = new MockExtWsClient({ port, heartbeatIntervalMs: 80, authToken: selfTestToken })
   try {
     await client.connect()
     await new Promise((r) => setTimeout(r, 120))

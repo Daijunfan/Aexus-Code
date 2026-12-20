@@ -2,12 +2,15 @@ import {MotionStrip} from '../chat/MotionStrip'
 import {translate as uiText,useI18n} from '../i18n'
 import {useEffect,useRef,useState} from 'react'
 import {useMessenger} from './useMessenger'
-import {hasVisibleModalDialog,isSurfaceNodeActive} from './TeamViews'
+import {hasVisibleFloatingMenu,hasVisibleModalDialog,isSurfaceNodeActive} from '../chat/useMessageSurfaceVisible'
+import {isEmbeddedKeyInScope} from '../office/useDialogFocus'
+import {resolveScopedPortalContainer,resolveScopedRoot,useHostRuntime} from '../runtime/hostContext'
 import {Icon} from './Icon'
 import {isImeComposing} from '../utils/clientPlatform'
 
 export function MessageSelectionBar({conversation,messages}:{conversation:string;messages:{id:string;text:string;author?:string;images?:string[]}[];sourceTitle?:string}){
   useI18n()
+  const host=useHostRuntime()
 
  const messenger=useMessenger()!,selection=messenger.selection,[copy,setCopy]=useState(''),[busy,setBusy]=useState(false),barAnchorRef=useRef<HTMLButtonElement>(null)
  useEffect(()=>{if(!copy)return;const timer=setTimeout(()=>setCopy(''),1800);return()=>clearTimeout(timer)},[copy])
@@ -16,12 +19,17 @@ export function MessageSelectionBar({conversation,messages}:{conversation:string
   if(!active)return
   const key=(event:KeyboardEvent)=>{
    if(event.key!=='Escape'||event.defaultPrevented||isImeComposing(event))return
-   if(!isSurfaceNodeActive(barAnchorRef.current))return
-   if(hasVisibleModalDialog()||document.querySelector('.messenger-menu,.app-select-menu'))return
+   const anchor=barAnchorRef.current
+   if(host.visible===false||!isSurfaceNodeActive(anchor))return
+   const scopeRoot=host.rootElement??resolveScopedRoot(anchor)
+   const portalRoot=host.portalContainer??resolveScopedPortalContainer(anchor??scopeRoot)
+   const hostModal=anchor?.closest<HTMLElement>('[aria-modal="true"]')??null
+   if(!isEmbeddedKeyInScope(event,scopeRoot,portalRoot,Boolean(hostModal)))return
+   if(hasVisibleModalDialog(hostModal,anchor)||hasVisibleFloatingMenu(anchor))return
    event.preventDefault();event.stopImmediatePropagation();messenger.setSelection(null)
   }
   window.addEventListener('keydown',key,true);return()=>window.removeEventListener('keydown',key,true)
- },[active,messenger.setSelection])
+ },[active,messenger.setSelection,host.visible,host.rootElement,host.portalContainer])
  if(!active)return null
  const selected=messages.filter(message=>selection.ids.includes(message.id)),text=selected.map(message=>message.text).filter(Boolean).join('\n\n'),images=selected.reduce((total,message)=>total+(message.images?.length??0),0)
  const update=async(patch:{saved?:boolean;hidden?:boolean})=>{setBusy(true);if(await messenger.messages(conversation,selection.ids,patch))messenger.setSelection(null);setBusy(false)}

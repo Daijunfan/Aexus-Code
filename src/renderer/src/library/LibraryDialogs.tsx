@@ -2,7 +2,8 @@ import '../styles/library-modals.css';
 import { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useDialogFocus } from '../office/useDialogFocus';
-import { libraryPortalRoot, lt, useI18n } from './libraryText';
+import { usePortalContainer } from '../runtime/hostContext';
+import { lt, useI18n } from './libraryText';
 import type { FolderDialogState } from './libraryTypes';
 
 export type LibraryDialogsProps = {
@@ -19,6 +20,7 @@ export function LibraryDialogs({
   onSubmitFolderDialog,
 }: LibraryDialogsProps) {
   useI18n();
+  const portalContainer = usePortalContainer();
   const [folderValue, setFolderValue] = useState('');
 
   useEffect(() => {
@@ -145,6 +147,6 @@ export function LibraryDialogs({
         </div>
       </form>
     </div>,
-    libraryPortalRoot(),
+    portalContainer,
   );
 }

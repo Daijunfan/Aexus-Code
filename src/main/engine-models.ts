@@ -12,8 +12,8 @@ import {cloudDirectory} from './workspaces'
 import {type Engine,type EmployeeKind,type ModelInfo} from '../shared/types'
 import {allCodexModels} from './codex'
 import {withCodexSessionApi} from './native-sessions'
-import {deepSeekProvider,deepSeekModels,deepSeekModel,claudeModelCatalog,rememberLocalClaudeModels} from './claude-provider'
-import {childEnv,resolveBinary} from './exec'
+import {claudeModelCatalog,rememberLocalClaudeModels} from './claude-provider'
+import {childEnv} from './exec'
 import {spawnRemoteAgent} from './remote-agent-process'
 import {nativeClaudeSettings,nativeCodexSettings} from './engines/native-config'
 
@@ -44,7 +44,6 @@ export async function engineModels(engine:Engine,kind:EmployeeKind='worker',host
   if(engine==='cline'||engine==='pi'){if(kind==='cloud-native-worker')throw Error('Use kind:worker for Cline/Pi cloud workspaces through Tunnel; cloud-native execution is not supported');return {models:(await (engine==='cline'?discoverCline():discoverPi())).models,defaultModel:defaultEmployeeModel(engine)}}
   if(kind==='cloud-native-worker'&&!hostId)throw Error('请先选择已注册的云主机')
   const remote=kind==='cloud-native-worker'?resolveRemoteModelTarget(hostId!,remoteDir):undefined
-  const provider=engine==='claude'&&!remote?deepSeekProvider():undefined
   let models:ModelInfo[]
   if(engine==='codex')models=await withCodexSessionApi(allCodexModels,remote?{nativeRemote:remote}:{})
   else{

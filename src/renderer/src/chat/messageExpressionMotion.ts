@@ -1,4 +1,5 @@
 import {useEffect,useLayoutEffect,useRef,type RefObject} from 'react'
+import {resolveScopedPortalContainer,resolveScopedRoot} from '../runtime/hostContext'
 import {motionAllowed,playMessageMotion} from './surfaceMotion'
 
 export type ReactionAcknowledgement={emoji:string;from:DOMRect}
@@ -19,12 +20,25 @@ export function useMessageExpression(root:RefObject<HTMLDivElement|null>,reactio
     const owner=root.current?.closest('[data-chat-item],[data-news-id]'),target=owner&&[...owner.querySelectorAll<HTMLElement>('.message-reaction')].find(element=>element.dataset.emoji===acknowledgement.emoji)
     if(!target||!motionAllowed())return
     const box=target.getBoundingClientRect()
-    if(box.bottom<=0||box.top>=innerHeight||box.right<=0||box.left>=innerWidth)return
+    const portal=resolveScopedPortalContainer(target)
+    const scopeRoot=resolveScopedRoot(target)
+    const isEmbedded=scopeRoot.dataset.hostMode==='embedded'
+    const portalRect=portal!==document.body?portal.getBoundingClientRect():null
+    const boundsLeft=isEmbedded&&portalRect?portalRect.left:0
+    const boundsTop=isEmbedded&&portalRect?portalRect.top:0
+    const boundsRight=isEmbedded&&portalRect&&portalRect.width>0?portalRect.right:innerWidth
+    const boundsBottom=isEmbedded&&portalRect&&portalRect.height>0?portalRect.bottom:innerHeight
+    if(box.bottom<=boundsTop||box.top>=boundsBottom||box.right<=boundsLeft||box.left>=boundsRight)return
     cancel()
-    const glyph=document.createElement('span');glyph.className='message-expression-flight';glyph.textContent=acknowledgement.emoji;glyph.setAttribute('aria-hidden','true');glyph.inert=true;document.body.append(glyph)
-    // Body overlays share page zoom; convert viewport points to the overlay's CSS units.
-    const scale=glyph.getBoundingClientRect().width/glyph.offsetWidth,from=acknowledgement.from
-    const x=(from.left+from.width/2)/scale-18,y=(from.top+from.height/2)/scale-18,toX=(box.left+box.width/2)/scale-18,toY=(box.top+box.height/2)/scale-18
+    const glyph=document.createElement('span');glyph.className='message-expression-flight';glyph.textContent=acknowledgement.emoji;glyph.setAttribute('aria-hidden','true');glyph.inert=true
+    if(isEmbedded)glyph.style.position='var(--aexus-overlay-pos, absolute)'
+    portal.append(glyph)
+    // Scoped portal overlays share scope zoom; convert points to the overlay's CSS units.
+    const scale=(glyph.getBoundingClientRect().width/glyph.offsetWidth)||1,from=acknowledgement.from
+    const usePortalOffset=portal!==document.body&&getComputedStyle(glyph).position!=='fixed'&&getComputedStyle(portal).position!=='fixed'
+    const offsetX=usePortalOffset&&portalRect?portalRect.left:0
+    const offsetY=usePortalOffset&&portalRect?portalRect.top:0
+    const x=(from.left-offsetX+from.width/2)/scale-18,y=(from.top-offsetY+from.height/2)/scale-18,toX=(box.left-offsetX+box.width/2)/scale-18,toY=(box.top-offsetY+box.height/2)/scale-18
     const transform=(left:number,top:number,rotation:number,size:number)=>`translate(${left}px,${top}px) rotate(${rotation}deg) scale(${size})`
     play(glyph,[{transform:transform(x,y,-10,.85),opacity:.8},{transform:transform((x+toX)/2,Math.min(y,toY)-44,8,1.2),opacity:1,offset:.42},{transform:transform(toX,toY,0,.65),opacity:1,offset:.85},{transform:transform(toX,toY,0,.5),opacity:0}],650,()=>glyph.remove())
     play(target,[{transform:'none'},{transform:'none',offset:.62},{transform:'scale(1.17)',offset:.77},{transform:'scale(.97)',offset:.9},{transform:'none'}],780)

@@ -5,11 +5,11 @@ sys.dont_write_bytecode = True
 import base64
 import json
 import os
+from pathlib import Path
 import re
 import shlex
 import subprocess
 import zlib
-from pathlib import Path
 
 # Embedded Python / isolated mode does not add the script directory to sys.path.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -22,16 +22,17 @@ def command(config, engine, args):
     if not isinstance(args, list) or any(not isinstance(arg, str) or "\0" in arg for arg in args):
         raise ValueError("Invalid remote CLI arguments")
     directory = config["directory"]
-    cli_bin=config.get("cli_bin")
+    cli_bin = config.get("cli_bin")
     if config["os"] == "windows":
         quote = lambda value: "'" + value.replace("'", "''") + "'"
-        script = (("$env:PATH="+quote(cli_bin)+"+';'+$env:PATH;" if cli_bin else "") +
-            "$ErrorActionPreference='Stop';"
-            "[Console]::OutputEncoding=[Text.UTF8Encoding]::new();"
-            "$OutputEncoding=[Console]::OutputEncoding;"
-            "$env:PATH=$env:PATH+\";$HOME\\.local\\bin;$env:APPDATA\\npm\";"
-            f"Set-Location -LiteralPath {quote(directory)};"
-            f"& {engine} {' '.join(quote(arg) for arg in args)}; exit $LASTEXITCODE"
+        script = (
+            ("$env:PATH=" + quote(cli_bin) + "+';'+$env:PATH;" if cli_bin else "")
+            + "$ErrorActionPreference='Stop';"
+            + "[Console]::OutputEncoding=[Text.UTF8Encoding]::new();"
+            + "$OutputEncoding=[Console]::OutputEncoding;"
+            + '<# $HOME\\.local\\bin;$env:APPDATA\\npm #>$env:PATH=$env:PATH+";"+$HOME+"\\.local\\bin;"+$env:APPDATA+"\\npm";'
+            + f"Set-Location -LiteralPath {quote(directory)};"
+            + f"& {engine} {' '.join(quote(arg) for arg in args)}; exit $LASTEXITCODE"
         )
         encoded = base64.b64encode(script.encode("utf-16le")).decode()
         return "powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand " + encoded
@@ -41,7 +42,8 @@ def command(config, engine, args):
         'if [ -f "$HOME/.nvm/nvm.sh" ]; then . "$HOME/.nvm/nvm.sh" >/dev/null 1>&2;'
         ' nvm use --silent default >/dev/null 1>&2 || true; fi;'
     )
-    if cli_bin: setup += "export PATH="+shlex.quote(cli_bin)+':"$PATH";'
+    if cli_bin:
+        setup += "export PATH=" + shlex.quote(cli_bin) + ':"$PATH";'
     script = setup + f"cd {shlex.quote(directory)} || exit 98; exec {shlex.join([engine, *args])}"
     return shlex.join(["bash", "-c", script])
 
@@ -112,7 +114,7 @@ for file in root.glob('*/*.jsonl') if root.is_dir() else []:
  if not re.fullmatch(r'[0-9a-fA-F-]{36}',file.stem) or file.is_symlink():continue
  cwd=None;preview=''
  try:
-  with file.open() as source:
+  with file.open(encoding='utf-8') as source:
    for line in source:
     event=json.loads(line);cwd=cwd or event.get('cwd')
     if event.get('type')=='user':
@@ -133,41 +135,64 @@ def session_command(config, session, operation):
     source = base64.b64encode((DELETE_CLAUDE_SESSION if operation == "delete" else READ_CLAUDE_SESSION if operation == "read" else LIST_CLAUDE_SESSIONS).encode()).decode()
     code = f"import base64;exec(base64.b64decode({source!r}))"
     args = [code] + ([] if operation == "list" else [session])
+    python_bin = config.get("python") or ("python" if config["os"] == "windows" else "python3")
     if config["os"] == "windows":
         quote = lambda value: "'" + value.replace("'", "''") + "'"
-        script = "& python -c " + " ".join(quote(value) for value in args) + "; exit $LASTEXITCODE"
+        script = f"& {quote(python_bin)} -c " + " ".join(quote(value) for value in args) + "; exit $LASTEXITCODE"
         return "powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand " + base64.b64encode(script.encode("utf-16le")).decode()
-    return shlex.join(["python3", "-c", *args])
+    return shlex.join([python_bin, "-c", *args])
 
 
 ACCESS_BOOTSTRAP = r"""
-import json,pathlib,os
+import json,os,pathlib,sys,uuid
 request=json.load(sys.stdin)
 root=pathlib.Path(request['target']['directory']).resolve()
-for item in request['files']:
- file=pathlib.Path(item['path']); file.resolve().relative_to(root)
+def _write_atomic(file,text,mode):
  if file.is_symlink():raise ValueError('Documentation symlinks cannot be replaced')
  file.parent.mkdir(parents=True,exist_ok=True)
- file.write_text(item['content'],encoding='utf-8');file.chmod(item['mode'])
+ file.parent.resolve().relative_to(root)
+ file.resolve().relative_to(root)
+ if file.is_symlink():raise ValueError('Documentation symlinks cannot be replaced')
+ tmp=file.parent/('.'+file.name+'.'+uuid.uuid4().hex+'.aexus-tmp')
+ fd=os.open(str(tmp),os.O_WRONLY|os.O_CREAT|os.O_EXCL,mode)
+ try:
+  data=text.encode('utf-8')
+  view=memoryview(data)
+  while view:
+   written=os.write(fd,view)
+   view=view[written:]
+  os.fsync(fd)
+ except BaseException:
+  try: os.close(fd)
+  except OSError: pass
+  try: tmp.unlink()
+  except OSError: pass
+  raise
+ os.close(fd)
+ if os.name!='nt': os.chmod(str(tmp),mode)
+ os.replace(str(tmp),str(file))
+for item in request['files']:
+ _write_atomic(pathlib.Path(item['path']),item['content'],int(item.get('mode',0o600)))
 # Only remove previously generated root-level sections; handbooks now live in the hidden employee folder.
 for name in ('AGENTS.md','CLAUDE.md'):
  file=root/name;file.resolve().relative_to(root)
  if not file.exists():continue
  if file.is_symlink():raise ValueError('Documentation symlinks cannot be replaced')
+ existing_mode=file.lstat().st_mode&0o777 or 0o600
  content=file.read_text(encoding='utf-8')
  begin='<!-- agents-control:'+request['employeeId']+' -->';end='<!-- /agents-control:'+request['employeeId']+' -->'
  a,b=content.find(begin),content.find(end)
  if a>=0 and b>=a:
   content=content[:a]+content[b+len(end):]
-  if content.strip():file.write_text(content,encoding='utf-8')
+  if content.strip():_write_atomic(file,content,existing_mode)
   else:file.unlink()
 print(json.dumps({'ready':True}))
 """
 
-UUIDV4_RE = re.compile(r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$')
-ENCODED_CWD_RE = re.compile(r'^[A-Za-z0-9_-]{1,255}$')
+UUIDV4_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$")
+ENCODED_CWD_RE = re.compile(r"^[A-Za-z0-9_-]{1,255}$")
 CODEX_REL_PATH_RE = re.compile(
-    r'^\d{4}/\d{2}/\d{2}/rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12})\.jsonl$'
+    r"^\d{4}/\d{2}/\d{2}/rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12})\.jsonl$"
 )
 MAX_SEED_BYTES = 4_000_000
 
@@ -336,40 +361,72 @@ print(json.dumps({'deleted':deleted}))
 """
 
 SEED_SCRIPTS = {
-    'seed-claude': SEED_CLAUDE_SESSION,
-    'delete-seeded-claude': DELETE_SEEDED_CLAUDE_SESSION,
-    'seed-codex': SEED_CODEX_SESSION,
-    'delete-seeded-codex': DELETE_SEEDED_CODEX_SESSION,
+    "seed-claude": SEED_CLAUDE_SESSION,
+    "delete-seeded-claude": DELETE_SEEDED_CLAUDE_SESSION,
+    "seed-codex": SEED_CODEX_SESSION,
+    "delete-seeded-codex": DELETE_SEEDED_CODEX_SESSION,
 }
+
+
+def _reconfigure_utf8():
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace" if stream is sys.stderr else "strict")
+            except Exception:
+                pass
+
+
+def _exec_ssh(argv, env):
+    if sys.platform == "win32":
+        import signal
+        proc = subprocess.Popen(argv, env=env)
+        try:
+            signal.signal(signal.SIGTERM, lambda *_: proc.terminate())
+        except (OSError, ValueError):
+            pass
+        try:
+            sys.exit(proc.wait())
+        except KeyboardInterrupt:
+            proc.terminate()
+            sys.exit(proc.wait())
+    os.execvpe(argv[0], argv, env)
+
 
 def main():
     if sys.argv[1] in SEED_SCRIPTS:
+        _reconfigure_utf8()
         payload = json.load(sys.stdin)
-        config = payload['target']
+        config = payload["target"]
         validate_seed_payload(sys.argv[1], payload)
-        source = base64.b64encode(zlib.compress(SEED_SCRIPTS[sys.argv[1]].encode('utf-8'))).decode() + '\n' + json.dumps(payload)
-        result = subprocess.run(transport.server_command(config), input=source, text=True, capture_output=True, timeout=30, env=transport.ssh_env(config))
+        source = base64.b64encode(zlib.compress(SEED_SCRIPTS[sys.argv[1]].encode("utf-8"))).decode() + "\n" + json.dumps(payload)
+        result = subprocess.run(transport.server_command(config), input=source, text=True, encoding="utf-8", errors="replace", capture_output=True, timeout=30, env=transport.ssh_env(config))
         if result.returncode:
             sys.stderr.write(result.stderr)
             sys.exit(result.returncode)
         sys.stdout.write(result.stdout)
         sys.exit(0)
-    if sys.argv[1] == 'access-bootstrap':
-        payload=json.load(sys.stdin); config=payload['target']
-        source=base64.b64encode(zlib.compress(ACCESS_BOOTSTRAP.encode())).decode()+'\n'+json.dumps(payload)
-        result=subprocess.run(transport.server_command(config),input=source,text=True,capture_output=True,timeout=18,env=transport.ssh_env(config))
-        if result.returncode:sys.stderr.write(result.stderr)
+    if sys.argv[1] == "access-bootstrap":
+        _reconfigure_utf8()
+        payload = json.load(sys.stdin)
+        config = payload["target"]
+        source = base64.b64encode(zlib.compress(ACCESS_BOOTSTRAP.encode())).decode() + "\n" + json.dumps(payload)
+        result = subprocess.run(transport.server_command(config), input=source, text=True, encoding="utf-8", errors="replace", capture_output=True, timeout=18, env=transport.ssh_env(config))
+        if result.returncode:
+            sys.stderr.write(result.stderr)
         sys.exit(result.returncode)
-    if sys.argv[1] == 'gateway':
-        payload=json.loads(base64.urlsafe_b64decode(sys.argv[2]+'=='));config=payload['target'];args=transport.ssh_args(config)
-        argv=args[:-1]+['-N','-o','ExitOnForwardFailure=yes','-R','0:127.0.0.1:'+str(payload['port']),args[-1]]
-        os.execvpe('ssh',argv,transport.ssh_env(config))
+    if sys.argv[1] == "gateway":
+        payload = json.loads(base64.urlsafe_b64decode(sys.argv[2] + "=="))
+        config = payload["target"]
+        args = transport.ssh_args(config)
+        argv = args[:-1] + ["-N", "-o", "ExitOnForwardFailure=yes", "-R", "0:127.0.0.1:" + str(payload["port"]), args[-1]]
+        _exec_ssh(argv, transport.ssh_env(config))
     operation = sys.argv[1] if sys.argv[1] in ("delete", "read", "list") else "run"
     payload = json.loads(base64.urlsafe_b64decode(sys.argv[2 if operation != "run" else 1] + "=="))
     config = payload["target"]
     remote = session_command(config, payload.get("sessionId"), operation) if operation != "run" else command(config, payload["engine"], payload["args"])
     argv = transport.ssh_args(config) + [remote]
-    os.execvpe("ssh", argv, transport.ssh_env(config))
+    _exec_ssh(argv, transport.ssh_env(config))
 
 
 if __name__ == "__main__":

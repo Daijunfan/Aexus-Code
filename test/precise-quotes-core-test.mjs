@@ -15,7 +15,7 @@ assert.throws(()=>validateQuote('😀',{text:'\ud83d',offset:0}),/no longer matc
 assert.throws(()=>validateQuote(source,{text:'Repeat this.',offset:-1}),/valid text offset/)
 const f=await fixtureCore(),rpc=async(cmd,args)=>{const result=await f.request(null,cmd,args);assert.ok(result.ok,result.error);return result.data}
 try{
- await f.cli('group','add','Studio');const a=await f.create('Aster','Studio'),b=await f.create('Rowan','Studio')
+ const a=await f.create('Aster'),b=await f.create('Rowan')
  fs.writeFileSync(path.join(f.control,a.id+'.reply.txt'),source);await f.cli('session','send','--employee',a.id,'--text','Original source.');await f.until(async()=>!(await f.status(a.id)).busy,'source completed')
  const original=(await f.cli('session','transcript','--employee',a.id)).items.at(-1),live=(await f.status(a.id)).sessionId
  await f.cli('session','close',live)

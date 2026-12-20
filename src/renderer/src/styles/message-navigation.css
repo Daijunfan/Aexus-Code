@@ -1,6 +1,7 @@
+@layer views {
 /* The inbox stays generous; compact windows keep enough room for the conversation. */
-@media(min-width:1101px){.message-view{grid-template-columns:var(--app-sidebar-width,clamp(304px,26vw,352px)) minmax(0,1fr)}}
-@media(min-width:761px) and (max-width:1100px){.message-view{grid-template-columns:var(--app-sidebar-width,clamp(304px,26vw,352px)) minmax(0,1fr)}}
+@media(min-width:1101px){.message-view{grid-template-columns:var(--app-sidebar-width,clamp(304px,calc(var(--aexus-vw, var(--web-vw, 100vw)) * 0.26),352px)) minmax(0,1fr)}}
+@media(min-width:761px) and (max-width:1100px){.message-view{grid-template-columns:var(--app-sidebar-width,clamp(304px,calc(var(--aexus-vw, var(--web-vw, 100vw)) * 0.26),352px)) minmax(0,1fr)}}
 .message-view .message-contacts .message-contact[data-sort-start]{cursor:pointer}
 [data-selection-motion]{position:relative;isolation:isolate}
 .message-selection-glider{display:block;position:absolute;top:0;left:0;box-sizing:border-box;pointer-events:none;z-index:0;border-radius:inherit;background:var(--bg-elev);transform-origin:0 0}
@@ -34,10 +35,10 @@
 :is(.message-view,.chats-view .dot-grok-stage) [data-floating-messages] .group-composer>footer{pointer-events:none}
 :is(.message-view,.chats-view .dot-grok-stage) [data-floating-messages] .group-composer>footer>*{pointer-events:auto}
 :is(.message-view,.chats-view .dot-grok-stage) [data-floating-messages] :is(.message-thread-header,.group-live-situation-bar,.group-filter-bar,.message-pin-strip,.message-saved-strip,.message-selection-bar,.conversation-search,.group-topics,.group-topic-bar,.group-context-note,.pending-questions,.agent-requests,.conversation-repair,.session-opening,.message-read-error){position:relative;z-index:4}
-:root :is(.message-view,.chats-view .dot-grok-stage) [data-floating-messages] .message-pin-strip{width:100%;max-width:none;height:38px;min-height:38px;max-height:none;margin:0;padding:0 16px;border-radius:0;border:0;border-bottom:1px solid var(--border-soft);background:color-mix(in srgb,var(--bg-elev) 84%,transparent);backdrop-filter:blur(18px) saturate(1.25);-webkit-backdrop-filter:blur(18px) saturate(1.25);box-shadow:none}
-:root :is(.message-view,.chats-view .dot-grok-stage) [data-floating-messages] .message-pin-strip .message-pin-preview{flex:1;min-width:0}
-:root :is(.message-view,.chats-view .dot-grok-stage) [data-floating-messages] .message-selection-bar{width:100%;max-width:none;margin:0;border-radius:0;background:color-mix(in srgb,var(--message-accent) 10%,color-mix(in srgb,var(--bg-elev) 84%,transparent));border-bottom:1px solid var(--border-soft);backdrop-filter:blur(18px) saturate(1.25);-webkit-backdrop-filter:blur(18px) saturate(1.25);box-shadow:none}
-:root :is(.message-view,.chats-view .dot-grok-stage) [data-floating-messages] .conversation-search{background:color-mix(in srgb,var(--bg-elev) 84%,transparent);backdrop-filter:blur(18px) saturate(1.25);-webkit-backdrop-filter:blur(18px) saturate(1.25)}
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])) :is(.message-view,.chats-view .dot-grok-stage) [data-floating-messages] .message-pin-strip{width:100%;max-width:none;height:38px;min-height:38px;max-height:none;margin:0;padding:0 16px;border-radius:0;border:0;border-bottom:1px solid var(--border-soft);background:color-mix(in srgb,var(--bg-elev) 84%,transparent);backdrop-filter:blur(18px) saturate(1.25);-webkit-backdrop-filter:blur(18px) saturate(1.25);box-shadow:none}
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])) :is(.message-view,.chats-view .dot-grok-stage) [data-floating-messages] .message-pin-strip .message-pin-preview{flex:1;min-width:0}
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])) :is(.message-view,.chats-view .dot-grok-stage) [data-floating-messages] .message-selection-bar{width:100%;max-width:none;margin:0;border-radius:0;background:color-mix(in srgb,var(--message-accent) 10%,color-mix(in srgb,var(--bg-elev) 84%,transparent));border-bottom:1px solid var(--border-soft);backdrop-filter:blur(18px) saturate(1.25);-webkit-backdrop-filter:blur(18px) saturate(1.25);box-shadow:none}
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])) :is(.message-view,.chats-view .dot-grok-stage) [data-floating-messages] .conversation-search{background:color-mix(in srgb,var(--bg-elev) 84%,transparent);backdrop-filter:blur(18px) saturate(1.25);-webkit-backdrop-filter:blur(18px) saturate(1.25)}
 /* Keep hover quick-actions inside top bubble edge so they never obscure the previous bubble's timestamp or read receipt. */
 .message-view .message-stage :is(.turn,.group-message) .message-actions{top:4px;right:8px}
 /* Pinned root message slot in Thread Drawer so the original message stays visible and unclipped on compact viewports. */
@@ -50,7 +51,7 @@
 .message-workspace.group-thread-panel .group-thread-root-pin>.group-message-withdrawn{margin:0}
 /* Permanent withdraw confirmation dialog */
 .office-panel-wrap.message-withdraw-layer{z-index:10070}
-.office-panel.message-withdraw-dialog{width:min(420px,calc(100vw - 32px));padding:22px 24px;display:flex;flex-direction:column;gap:12px}
+.office-panel.message-withdraw-dialog{width:min(420px,calc(var(--aexus-vw, var(--web-vw, 100vw)) - 32px));padding:22px 24px;display:flex;flex-direction:column;gap:12px}
 .office-panel.message-withdraw-dialog h2{margin:0;font-size:16.5px;font-weight:650;letter-spacing:-.25px;color:var(--fg)}
 .office-panel.message-withdraw-dialog p{margin:0;font-size:13px;line-height:1.6;color:var(--fg-dim)}
 .office-panel.message-withdraw-dialog .message-withdraw-preview{padding:10px 12px;border-radius:11px;background:color-mix(in srgb,var(--bg-alt) 85%,transparent);border:1px solid var(--border-soft);font-size:12.5px;line-height:1.5;color:var(--fg);max-height:92px;overflow:hidden;text-overflow:ellipsis;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow-wrap:anywhere}
@@ -65,3 +66,4 @@
 .message-view .channel-conversation[data-feed-view] .channel-feed{--message-read-inset:inherit;--message-read-bottom-inset:inherit}
 .message-view .channel-conversation .channel-reader-controls{z-index:6}
 @media(prefers-reduced-motion:reduce){.channel-source-chip,.message-category-chip,.channel-all-sources,.message-category-all{transition:none;transform:none}}
+}

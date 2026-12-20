@@ -5,7 +5,7 @@ import spawn from 'cross-spawn'
 import {isEngine,isNativeAcp,type EngineId} from '../../shared/engines'
 import {childEnv} from '../exec'
 import {terminateTree} from '../platform'
-import {claudeUserSettings,deepSeekProvider,deepSeekPicker} from '../claude-provider'
+import {claudeUserSettings} from '../claude-provider'
 import {engineProcessEnvironment} from './configuration'
 import {assertEngineExecutable} from './registry'
 

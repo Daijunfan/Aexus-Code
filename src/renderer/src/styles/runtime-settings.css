@@ -1,8 +1,9 @@
+@layer views {
 /* High-density macOS / Linear-style Conversation Settings & Employee Directory surfaces. */
 
-:root .message-workspace.message-workspace.message-runtime-settings {
-  width: min(568px, calc(100vw - 32px));
-  max-height: min(88dvh, 760px);
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])) .message-workspace.message-workspace.message-runtime-settings {
+  width: min(568px, calc(var(--aexus-vw, var(--web-vw, 100vw)) - 32px));
+  max-height: min(calc(var(--aexus-vh, var(--web-vh, 100dvh)) * 0.88), 760px);
 }
 
 .message-workspace.message-runtime-settings .message-workspace-content {
@@ -30,7 +31,7 @@
   background: color-mix(in srgb, #0891b2 6%, var(--bg-elev));
 }
 
-:root:is([data-shell-theme="dark"], [data-theme="default"], [data-theme="black"], [data-theme="space"], [data-theme="midnight"], [data-theme="sage"])
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):is([data-shell-theme="dark"], [data-theme="default"], [data-theme="black"], [data-theme="space"], [data-theme="midnight"], [data-theme="sage"])
   .runtime-summary-strip.is-remote {
   border-color: color-mix(in srgb, #22d3ee 26%, var(--border-soft));
   background: color-mix(in srgb, #22d3ee 8%, var(--bg-elev));
@@ -131,7 +132,7 @@
   /* Never set overflow:hidden here so Dropdown popups float freely over adjacent rows. */
 }
 
-:root:is([data-shell-theme="dark"], [data-theme="default"], [data-theme="black"], [data-theme="space"], [data-theme="midnight"], [data-theme="sage"])
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):is([data-shell-theme="dark"], [data-theme="default"], [data-theme="black"], [data-theme="space"], [data-theme="midnight"], [data-theme="sage"])
   .runtime-group-card {
   background: color-mix(in srgb, var(--bg-elev) 72%, var(--bg-alt));
 }
@@ -197,7 +198,7 @@
   color: #0e7490;
 }
 
-:root:is([data-shell-theme="dark"], [data-theme="default"], [data-theme="black"], [data-theme="space"], [data-theme="midnight"], [data-theme="sage"])
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):is([data-shell-theme="dark"], [data-theme="default"], [data-theme="black"], [data-theme="space"], [data-theme="midnight"], [data-theme="sage"])
   .runtime-row-icon.is-remote {
   background: color-mix(in srgb, #22d3ee 14%, var(--bg-elev));
   color: #67e8f9;
@@ -552,7 +553,7 @@
   color: #0e7490;
 }
 
-:root:is([data-shell-theme="dark"], [data-theme="default"], [data-theme="black"], [data-theme="space"], [data-theme="midnight"], [data-theme="sage"])
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):is([data-shell-theme="dark"], [data-theme="default"], [data-theme="black"], [data-theme="space"], [data-theme="midnight"], [data-theme="sage"])
   .employee-host-filter-pill.is-remote[aria-pressed="true"] {
   background: color-mix(in srgb, #22d3ee 16%, var(--bg-elev));
   border-color: color-mix(in srgb, #22d3ee 40%, var(--border));
@@ -657,9 +658,10 @@
   color: color-mix(in srgb, #0e7490 85%, var(--fg));
 }
 
-:root:is([data-shell-theme="dark"], [data-theme="default"], [data-theme="black"], [data-theme="space"], [data-theme="midnight"], [data-theme="sage"])
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):is([data-shell-theme="dark"], [data-theme="default"], [data-theme="black"], [data-theme="space"], [data-theme="midnight"], [data-theme="sage"])
   .settings-host-emp-count.has-workers {
   border-color: color-mix(in srgb, #22d3ee 28%, var(--border-soft));
   background: color-mix(in srgb, #22d3ee 12%, var(--bg-elev));
   color: #67e8f9;
+}
 }

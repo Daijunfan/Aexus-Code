@@ -2,12 +2,15 @@ import crypto from 'node:crypto'
 import { formatBytes } from '../../shared/format/bytes'
 import type { MessageVisualCard, VisualCardJumpTarget } from '../../shared/visual-cards'
 import type { CaptureRegion } from '../../shared/visual-capture'
-import { authorize, isAppAdministrator, requestContext } from '../authorization'
-import { getChannel, listChannels } from '../channels'
+import { authorize, callerEmployee, isAppAdministrator, requestContext } from '../authorization'
+import { requireChannelReader } from '../channel-access'
+import { fetchChannelMessages } from '../channel-fetch'
+import { listChannels } from '../channels'
+import { catalogReadOnly } from '../chat-group-store'
 import { listChatGroups, readChatMessages } from '../chat-groups'
 import { libraryOverview } from '../library'
 import { listLive } from '../sessions'
-import { readStore } from '../store'
+import { readStoreReadOnly } from '../store'
 import { captureChannelPost } from './capture-channel'
 import { captureEmployeeState } from './capture-workbench'
 import { deliverVisualToConversation, persistCapture, renderVisualPng, saveCaptureRecord } from './renderer'
@@ -29,19 +32,23 @@ export async function captureAppView(args: {
   authorize('capture.view', args)
   const principal = requestContext().principal
   const admin = isAppAdministrator(principal)
+  const targetId = typeof args.targetId === 'string' && args.targetId.trim() ? args.targetId.trim() : undefined
 
   // Non-Secretary Supervisors (Manager/Governor) can only capture managed business panels;
   // full global views & arbitrary region crops belong to Secretary/User!
   if (!admin) {
-    if (args.region) throw Error('Custom rectangular region capture requires Secretary or User authority')
-    if (!['employee', 'group', 'channel', 'news'].includes(args.view)) {
-      throw Error('Global view capture across Library/Messages/Hosts requires Secretary or User authority')
+    if (args.region) throw Error('Forbidden: Custom rectangular region capture requires Secretary or User authority')
+    if (!['employee', 'group', 'channel'].includes(args.view)) {
+      throw Error('Forbidden: Global view capture across Library/Messages/News/Hosts requires Secretary or User authority')
+    }
+    if (!targetId) {
+      throw Error('Forbidden: non-admin capture.view requires a non-empty targetId')
     }
   }
 
-  if (args.view === 'employee' && args.targetId) {
+  if (args.view === 'employee' && targetId) {
     return captureEmployeeState({
-      employee: args.targetId,
+      employee: targetId,
       region: args.region,
       scrollStitch: args.scrollStitch,
       theme: args.theme,
@@ -50,9 +57,16 @@ export async function captureAppView(args: {
       sendTo: args.sendTo,
     })
   }
-  if (args.view === 'channel' && args.targetId) {
-    return captureChannelPost({
-      channelId: args.targetId,
+  if (args.view === 'channel' && targetId) {
+    requireChannelReader(targetId)
+    let postIds: string[] | undefined
+    if (!admin) {
+      const fetched = await fetchChannelMessages('channel.fetch-text', { id: targetId, limit: 3 })
+      postIds = fetched.messages.map((m) => m.id)
+      if (!postIds.length) throw Error('No channel posts found to capture')
+    }
+    const captured = await captureChannelPost({
+      ...(postIds ? { postIds } : { channelId: targetId }),
       view: 'posts',
       region: args.region,
       scrollStitch: args.scrollStitch,
@@ -61,11 +75,12 @@ export async function captureAppView(args: {
       annotation: args.annotation,
       sendTo: args.sendTo,
     })
+    return { ...captured, offscreen: true, foregroundUntouched: true }
   }
 
   const theme = args.theme === 'dark' ? 'dark' : 'light'
   const width = Math.max(360, Math.min(1920, Number(args.width ?? 1120)))
-  const store = readStore()
+  const store = readStoreReadOnly()
   const titleMap: Record<string, string> = {
     library: 'Library · 统一资料与存储视图',
     messages: 'Bots · 全局会话视图',
@@ -81,6 +96,9 @@ export async function captureAppView(args: {
   let jump: VisualCardJumpTarget | undefined
 
   if (args.view === 'library' || args.view === 'hosts') {
+    if (!admin) {
+      throw Error('Forbidden: Global view capture across Library/Messages/News/Hosts requires Secretary or User authority')
+    }
     const overview = await libraryOverview()
     summaryRows.push(
       { label: '总存储体积', value: formatBytes(overview.totalBytes) },
@@ -91,12 +109,23 @@ export async function captureAppView(args: {
       bodyLines.push(`${d.name}: ${formatBytes(d.bytes)} · ${d.fileCount} 文件`)
     }
     jump = { kind: 'library-section', section: args.view === 'hosts' ? 'hosts' : 'overview', label: '打开 Library' }
-  } else if (args.view === 'group' && args.targetId) {
-    const msgs = readChatMessages(args.targetId).slice(-8)
+  } else if (args.view === 'group' && targetId) {
+    const group = catalogReadOnly().groups.find((g) => g.id === targetId)
+    if (!group) throw Error(`Unknown chat group: ${targetId}`)
+    if (!admin) {
+      const caller = callerEmployee(principal)
+      if (!caller || !group.memberIds.includes(caller.id) || group.bannedIds?.includes(caller.id)) {
+        throw Error('Forbidden: not a member of this chat group')
+      }
+    }
+    const msgs = readChatMessages(group.id).filter((m) => !m.deletedAt).slice(-8)
     summaryRows.push({ label: '群聊消息', value: String(msgs.length) })
     for (const m of msgs) bodyLines.push(`[${m.authorName}] ${m.text.slice(0, 140)}`)
-    jump = { kind: 'group-chat', groupId: args.targetId, label: '打开群聊' }
+    jump = { kind: 'group-chat', groupId: group.id, label: '打开群聊' }
   } else {
+    if (!admin) {
+      throw Error('Forbidden: Global view summary capture requires Secretary or User authority')
+    }
     const live = listLive()
     const groups = listChatGroups()
     const channels = listChannels()
@@ -153,7 +182,7 @@ export async function captureAppView(args: {
     rendered.width,
     rendered.height,
     rendered.renderer,
-    { view: args.view, targetId: args.targetId ?? null, component: args.component ?? null, region: args.region ?? null, scrollStitch: Boolean(args.scrollStitch), privacy: Boolean(args.privacy) },
+    { view: args.view, targetId: targetId ?? null, component: args.component ?? null, region: args.region ?? null, scrollStitch: Boolean(args.scrollStitch), privacy: Boolean(args.privacy) },
     jump,
   )
 
@@ -172,7 +201,7 @@ export async function captureAppView(args: {
         metrics: summaryRows.map((r) => ({ label: r.label, value: r.value })),
         images: [{ captureId: record.captureId, width: record.width, height: record.height, jump }],
         jump,
-        source: { provider: 'workbench', refId: args.targetId ?? args.view, capturedAt: record.createdAt },
+        source: { provider: 'workbench', refId: targetId ?? args.view, capturedAt: record.createdAt },
         createdAt: Date.now(),
       }
     }

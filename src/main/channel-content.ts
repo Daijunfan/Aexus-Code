@@ -188,7 +188,7 @@ function acceptArchiveRows(value:{rows:{table:string;row:Row}[];readStates?:Row[
  if(value.readStates?.length)transaction(()=>{for(const row of value.readStates!)run('INSERT INTO channel_user_reads VALUES(?,?) ON CONFLICT(entry_id) DO UPDATE SET read_at=excluded.read_at',row.entry_id,row.read_at)})
 }
 export async function channelArchivePage(args:Record<string,any>){await ensureChannelContent();const page=await channelStorageRpc<any>('posts-page',args);acceptArchiveRows(page);trimChannelContent(new Set(page.postIds));return page as {postIds:string[];total:number;nextCursor:string|null}}
-export async function channelArchiveTimeline(args:Record<string,any>){await ensureChannelContent();const page=await channelStorageRpc<any>('timeline-page',args);acceptArchiveRows(page);trimChannelContent(new Set(page.postIds));return page}
+export async function channelArchiveTimeline(args:Record<string,any>){await ensureChannelContent();const page=await channelStorageRpc<any>('timeline-page',args);acceptArchiveRows(page);const protectedIds=new Set<string>(Array.isArray(page.postIds)?page.postIds:(Array.isArray(page.entries)?page.entries.filter((entry:any)=>entry?.kind!=='message').map((entry:any)=>String(entry.id)):[]));trimChannelContent(protectedIds);return page}
 export async function loadChannelPost(id:string){
  if(!channelStorageSettings())return
  if(one('SELECT id FROM posts WHERE id=?',id)){absentPosts.delete(id);touched.set(id,Date.now());return}

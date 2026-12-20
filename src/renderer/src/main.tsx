@@ -1,18 +1,14 @@
 import React from 'react'
-import { installDesktopQuitNotice } from './desktopQuit'
 import { createRoot } from 'react-dom/client'
-import App from './App'
-import { CollaborationProvider } from './components/ChatQuestions'
-import { installTransientScrollbars } from './scrollbars'
-import { installGlobalTelegramRipple } from './chat/telegramRipple'
+import { installDesktopQuitNotice } from './desktopQuit'
 import { api } from './api'
-import { attachSessionDeltaTransport } from './state/sessionStore'
-import { WebGate } from './web/Gate'
-import './web/web.css'
 import { installUiInspector } from './uiInspector'
+import { AexusBotRoot, type AexusBotHandle, type AexusBotHostConfig } from './runtime/AexusBotRoot'
+import './web/web.css'
 
 // 4-Layer CSS Architecture: @layer reset, tokens, surfaces, views
 import './styles/tokens.css'
+import './styles/standalone-reset.css'
 import './styles/base.css'
 import './styles/surfaces.css'
 import './styles/session.css'
@@ -21,29 +17,80 @@ import './styles/panels.css'
 import './styles/themes.css'
 import './styles/workbench.css'
 
-// Lets the CLI inspect what is on screen, so tests can assert rendering.
-document.documentElement.dataset.clientMode = api.mode
-attachSessionDeltaTransport(api)
-installDesktopQuitNotice()
-installTransientScrollbars()
-installGlobalTelegramRipple()
-installUiInspector((a) => api.answerUi(a))
+type Theme = 'light' | 'dark'
 
-createRoot(document.getElementById('root')!).render(
-  <React.StrictMode>
-    {api.mode === 'web' ? (
-      <WebGate>
-        <CollaborationProvider>
-          <App />
-        </CollaborationProvider>
-      </WebGate>
-    ) : (
-      <CollaborationProvider>
-        <App />
-      </CollaborationProvider>
-    )}
-  </React.StrictMode>,
-)
+declare global {
+  interface Window {
+    __aexusHostControl?: {
+      setTheme(theme: Theme): void
+      setVisible(visible: boolean): void
+      getStatus(): { ready: boolean; dirty: boolean; url: string }
+    }
+  }
+}
+
+const params = new URLSearchParams(location.search)
+const embedded = ['1', 'true'].includes(params.get('embed') ?? '')
+const theme = params.get('theme')
+const initialTheme = theme === 'dark' || theme === 'light' ? theme : undefined
+const html = document.documentElement
+
+function applyTheme(value: Theme) {
+  html.style.removeProperty('background')
+  html.dataset.shellTheme = value
+  html.dataset.theme = value === 'dark' ? 'black' : 'white'
+}
+
+html.dataset.clientMode = api.mode
+if (initialTheme) applyTheme(initialTheme)
+
+const root = createRoot(document.getElementById('root')!)
+if (embedded) {
+  const ref = React.createRef<AexusBotHandle>()
+  let host: AexusBotHostConfig = {
+    mode: 'embedded',
+    hostTheme: initialTheme,
+    chrome: { showWindowHeader: false, showTrafficLights: false, showGlobalSearch: true },
+    shortcuts: {
+      captureCommandPalette: true,
+      captureHistory: true,
+      captureZoom: false,
+      captureSettings: true,
+    },
+  }
+  // Reconcile the same mounted surface so hiding Work never discards drafts.
+  const render = () => root.render(
+    <React.StrictMode>
+      <AexusBotRoot ref={ref} host={host} />
+    </React.StrictMode>,
+  )
+  window.__aexusHostControl = {
+    setTheme(value) {
+      if (value !== 'dark' && value !== 'light') return
+      applyTheme(value)
+      if (host.hostTheme === value) return
+      host = { ...host, hostTheme: value }
+      render()
+    },
+    setVisible(visible) {
+      if (host.visible === visible) return
+      host = { ...host, visible }
+      render()
+    },
+    getStatus() {
+      return { ready: !!ref.current, dirty: ref.current?.hasDirtyState() ?? false, url: location.href }
+    },
+  }
+  render()
+} else {
+  installDesktopQuitNotice()
+  installUiInspector((a) => api.answerUi(a))
+  root.render(
+    <React.StrictMode>
+      <AexusBotRoot host={{ mode: 'standalone', hostTheme: initialTheme }} />
+    </React.StrictMode>,
+  )
+}
 
 import './styles/shared.css'
 import './styles/company-views.css'

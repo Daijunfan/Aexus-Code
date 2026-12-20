@@ -1,5 +1,5 @@
 import {Turn} from '../chat/Chat'
-import {translate as uiText,useI18n,interfaceLocale,interfaceLanguage} from '../i18n'
+import {translate as uiText,useI18n} from '../i18n'
 import {AppSelect} from './AppSelect'
 import {useEffect,useState,type ReactNode} from 'react'
 import {Icon} from './Icon'

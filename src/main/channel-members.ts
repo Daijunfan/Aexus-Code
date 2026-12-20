@@ -1,5 +1,5 @@
 import {one,run,canonicalChannelId} from './channel-store'
-import {readStore} from './store'
+import {activeEmployeeIds} from './employee-index'
 
 /** A missing membership row is a legacy channel: its existing publishers remain Admins. */
 export function channelOffices(id:string){
@@ -7,7 +7,7 @@ export function channelOffices(id:string){
  const channel=one('SELECT admin_ids FROM channels WHERE id=?',id)
  if(!channel)throw Error('Unknown news channel')
  const saved=one('SELECT owner_id,member_ids FROM channel_membership WHERE channel_id=?',id)
- const existing=new Set(readStore().sessions.filter(card=>!card.deleting).map(card=>card.id))
+ const existing=activeEmployeeIds()
  const adminIds=(JSON.parse(channel.admin_ids) as string[]).filter(id=>existing.has(id))
  const memberIds=[...new Set<string>([...(saved?JSON.parse(saved.member_ids):[]),...adminIds])].filter(id=>existing.has(id))
  const ownerId=saved?.owner_id&&memberIds.includes(saved.owner_id)?String(saved.owner_id):null

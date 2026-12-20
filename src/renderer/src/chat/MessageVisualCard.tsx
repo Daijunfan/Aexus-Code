@@ -9,6 +9,7 @@ import { useMessenger } from '../components/useMessenger'
 import { interfaceLanguage, translate as uiText, useI18n } from '../i18n'
 import { recordHubHistoryLocation } from '../navigation/hubActivityStore'
 import { openHubEntity, prefetchHubEntityPreview } from '../navigation/hubRouter'
+import { useHostRuntime } from '../runtime/hostContext'
 import { emitAmbientFeedback } from './ambientFeedback'
 import { MessageImage } from './MessageImage'
 
@@ -52,29 +53,18 @@ function isPeekableJump(jump: VisualCardJumpTarget | undefined): boolean {
   return false
 }
 
-function summarizeCardDigest(card: VisualCardData): string {
-  const parts: string[] = []
-  if (card.summary?.trim()) parts.push(card.summary.trim())
-  if (card.metrics?.length) {
-    parts.push(
-      card.metrics
-        .slice(0, 6)
-        .map((m) => `${m.label}: ${m.value}${m.hint ? ` (${m.hint})` : ''}`)
-        .join(' · '),
-    )
+
+function resolveSafeExternalHref(rawHref: string | undefined): string | null {
+  if (!rawHref) return null
+  const trimmed = rawHref.trim()
+  if (!trimmed) return null
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:' && parsed.protocol !== 'mailto:') return null
+    return trimmed
+  } catch {
+    return null
   }
-  for (const block of (card.blocks ?? []).slice(0, 8)) {
-    if (block.kind === 'heading' || block.kind === 'paragraph' || block.kind === 'callout' || block.kind === 'quote') {
-      if (block.text.trim()) parts.push(block.text.trim())
-    } else if (block.kind === 'checklist') {
-      const items = block.items
-        .slice(0, 6)
-        .map((it) => `${it.checked ? '[x]' : '[ ]'} ${it.text}`)
-        .join('\n')
-      if (items) parts.push(items)
-    }
-  }
-  return parts.join('\n\n').trim()
 }
 
 async function performCardJump(
@@ -111,9 +101,11 @@ async function performCardJump(
       }
       recordAfterOpen()
       return
-    case 'external-notion':
-      await api.call('external.open', { url: jump.url })
+    case 'external-notion': {
+      const safeUrl = resolveSafeExternalHref(jump.url)
+      if (safeUrl) await api.openExternal(safeUrl).catch(() => {})
       return
+    }
     case 'employee-chat':
       await api.call('view.open', { kind: jump.workbench ? 'conversation' : 'messages', employee: jump.employeeId })
       recordAfterOpen()
@@ -123,7 +115,11 @@ async function performCardJump(
       recordAfterOpen()
       return
     case 'library-section':
-      await api.call('view.open', { kind: 'library', librarySection: jump.section === 'hosts' ? 'hosts' : 'files' })
+      await api.call('view.open', {
+        kind: 'settings',
+        settings: 'library',
+        librarySection: jump.section === 'hosts' ? 'hosts' : 'files',
+      })
       recordAfterOpen()
       emitReturnToast()
       return
@@ -266,6 +262,8 @@ function VisualCardItem({
 }) {
   useI18n()
   const isZh = interfaceLanguage() === 'zh-CN'
+  const host = useHostRuntime()
+  const openInEditor = host.callbacks.onOpenFileInEditor
   const messenger = useMessenger()
   const [expanded, setExpanded] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -428,10 +426,32 @@ function VisualCardItem({
 
         {approval && (
           <div className={`vc-approval-box is-${approval.status ?? 'pending'}`} data-storage-request-id={approval.requestId}>
-            <div className="vc-approval-path" title={approval.targetPath}>
-              <Icon name="folder-opened" />
-              <code>{approval.targetPath}</code>
-            </div>
+            {openInEditor && approval.targetPath ? (
+              <button
+                type="button"
+                className="vc-approval-path"
+                data-visual-open-editor="true"
+                title={approval.targetPath}
+                aria-label={`${isZh ? '在编辑器中打开' : 'Open in Editor'}: ${approval.targetPath}`}
+                style={{
+                  width: '100%',
+                  padding: 0,
+                  border: 0,
+                  background: 'transparent',
+                  textAlign: 'left',
+                  cursor: 'pointer',
+                }}
+                onClick={() => openInEditor({ path: approval.targetPath })}
+              >
+                <Icon name="folder-opened" />
+                <code>{approval.targetPath}</code>
+              </button>
+            ) : (
+              <div className="vc-approval-path" title={approval.targetPath}>
+                <Icon name="folder-opened" />
+                <code>{approval.targetPath}</code>
+              </div>
+            )}
             {approval.status === 'pending' ? (
               <div className="vc-approval-actions">
                 <button

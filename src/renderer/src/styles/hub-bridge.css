@@ -1,3 +1,4 @@
+@layer views {
 /* Commercial-grade 120Hz Cross-View Hub Bridge Styles */
 
 .hub-provenance-pill {
@@ -108,7 +109,7 @@
 /* --- Non-Destructive 120Hz Quick Peek Slide-Over Drawer --- */
 
 .hub-peek-backdrop {
-  position: fixed;
+  position: var(--aexus-overlay-pos, fixed);
   inset: 0;
   z-index: 440;
   display: flex;
@@ -133,8 +134,8 @@
   position: relative;
   display: flex;
   flex-direction: column;
-  width: min(432px, calc(100vw - 24px));
-  max-height: calc(100dvh - 24px);
+  width: min(432px, calc(var(--aexus-vw, var(--web-vw, 100vw)) - 24px));
+  max-height: calc(var(--aexus-vh, var(--web-vh, 100dvh)) - 24px);
   border-radius: 20px;
   border: 1px solid var(--border, rgba(128, 128, 128, 0.22));
   background-color: var(--bg-elev, var(--bg));
@@ -160,9 +161,9 @@
   opacity: 0;
 }
 
-html[data-client-mode="web"] .hub-peek-drawer {
-  max-width: calc(100vw / var(--page-zoom, 1) - 24px);
-  max-height: calc(100dvh / var(--page-zoom, 1) - 24px);
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"]))[data-client-mode="web"] .hub-peek-drawer {
+  max-width: calc(var(--aexus-vw, var(--web-vw, 100vw)) - 24px);
+  max-height: calc(var(--aexus-vh, var(--web-vh, 100dvh)) - 24px);
 }
 
 .hub-peek-header {
@@ -492,4 +493,5 @@ html[data-client-mode="web"] .hub-peek-drawer {
   .hub-peek-primary-jump:active {
     transform: none !important;
   }
+}
 }

@@ -1,3 +1,4 @@
+@layer views {
 .native-composer-options {
   position: absolute;
   z-index: 12;
@@ -5,8 +6,8 @@
   inset-block-end: calc(100% + 8px);
   display: flex;
   flex-direction: column;
-  width: min(464px, calc(100vw - 24px));
-  max-height: min(340px, 48dvh);
+  width: min(464px, calc(var(--aexus-vw, var(--web-vw, 100vw)) - 24px));
+  max-height: min(340px, calc(var(--aexus-vh, var(--web-vh, 100dvh)) * 0.48));
   overflow: hidden;
   padding: 4px;
   color: var(--fg);
@@ -18,7 +19,7 @@
   box-shadow: 0 12px 36px -8px rgba(15, 23, 42, 0.18), 0 2px 8px rgba(15, 23, 42, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.88);
 }
 
-:root:is([data-shell-theme="dark"],[data-theme=default],[data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) .native-composer-options,
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):is([data-shell-theme="dark"],[data-theme=default],[data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) .native-composer-options,
 .chats-view[data-theme='dark'] .native-composer-options {
   background: color-mix(in srgb, var(--bg-elev, #282a32) 97%, transparent);
   border-color: rgba(255, 255, 255, 0.13);
@@ -77,11 +78,11 @@
 .native-composer-group-title.is-cloud {
   color: #0369a1;
 }
-:root:is([data-shell-theme="dark"],[data-theme=default],[data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) .native-composer-group-title.is-local,
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):is([data-shell-theme="dark"],[data-theme=default],[data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) .native-composer-group-title.is-local,
 .chats-view[data-theme='dark'] .native-composer-group-title.is-local {
   color: #c4b5fd;
 }
-:root:is([data-shell-theme="dark"],[data-theme=default],[data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) .native-composer-group-title.is-cloud,
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):is([data-shell-theme="dark"],[data-theme=default],[data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) .native-composer-group-title.is-cloud,
 .chats-view[data-theme='dark'] .native-composer-group-title.is-cloud {
   color: #7dd3fc;
 }
@@ -105,13 +106,13 @@
   color: #0369a1;
   border: 1px solid rgba(2, 132, 199, 0.28);
 }
-:root:is([data-shell-theme="dark"],[data-theme=default],[data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) .native-composer-source-pill.is-local,
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):is([data-shell-theme="dark"],[data-theme=default],[data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) .native-composer-source-pill.is-local,
 .chats-view[data-theme='dark'] .native-composer-source-pill.is-local {
   background: rgba(167, 139, 250, 0.2);
   color: #ddd6fe;
   border-color: rgba(167, 139, 250, 0.38);
 }
-:root:is([data-shell-theme="dark"],[data-theme=default],[data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) .native-composer-source-pill.is-cloud,
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):is([data-shell-theme="dark"],[data-theme=default],[data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) .native-composer-source-pill.is-cloud,
 .chats-view[data-theme='dark'] .native-composer-source-pill.is-cloud {
   background: rgba(56, 189, 248, 0.18);
   color: #bae6fd;
@@ -151,12 +152,12 @@
   background: rgba(2, 132, 199, 0.12);
   color: #0369a1 !important;
 }
-:root:is([data-shell-theme="dark"],[data-theme=default],[data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) .native-composer-item-badge.is-local,
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):is([data-shell-theme="dark"],[data-theme=default],[data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) .native-composer-item-badge.is-local,
 .chats-view[data-theme='dark'] .native-composer-item-badge.is-local {
   background: rgba(167, 139, 250, 0.22);
   color: #ede9fe !important;
 }
-:root:is([data-shell-theme="dark"],[data-theme=default],[data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) .native-composer-item-badge.is-cloud,
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):is([data-shell-theme="dark"],[data-theme=default],[data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) .native-composer-item-badge.is-cloud,
 .chats-view[data-theme='dark'] .native-composer-item-badge.is-cloud {
   background: rgba(56, 189, 248, 0.2);
   color: #e0f2fe !important;
@@ -262,17 +263,17 @@
   color: #0369a1;
   white-space: nowrap;
 }
-:root:is([data-shell-theme="dark"],[data-theme=default],[data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) .native-composer-chip,
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):is([data-shell-theme="dark"],[data-theme=default],[data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) .native-composer-chip,
 .chats-view[data-theme='dark'] .native-composer-chip {
   background: color-mix(in srgb, #0ea5e9 18%, #16263d);
   border-color: rgba(56, 189, 248, 0.42);
   color: #e0f2fe;
 }
-:root:is([data-shell-theme="dark"],[data-theme=default],[data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) .native-composer-chip-label,
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):is([data-shell-theme="dark"],[data-theme=default],[data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) .native-composer-chip-label,
 .chats-view[data-theme='dark'] .native-composer-chip-label {
   color: #bae6fd;
 }
-:root:is([data-shell-theme="dark"],[data-theme=default],[data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) .native-composer-chip-origin,
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):is([data-shell-theme="dark"],[data-theme=default],[data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) .native-composer-chip-origin,
 .chats-view[data-theme='dark'] .native-composer-chip-origin {
   background: rgba(56, 189, 248, 0.22);
   color: #e0f2fe;
@@ -281,30 +282,16 @@
 .native-composer-chip button { display: grid; place-items: center; width: 18px; height: 18px; border-radius: 999px; border: 0; padding: 0; background: transparent; color: var(--fg-dim); cursor: pointer; }
 .native-composer-chip button:hover { background: rgba(2, 132, 199, 0.18); color: var(--fg); }
 .native-composer-chip button :is(svg, .codicon) { width: 11px; height: 11px; font-size: 11px; }
-.chats-sent-mentions { display:flex; flex-wrap:wrap; gap:5px; margin-bottom:6px; white-space:normal; }
-.chats-sent-mentions .native-composer-chip { padding-inline-end:8px; }
-.chats-sent-mentions small { color:inherit; font-weight:650; }
 .native-composer-skill-action.is-save-draft {
   background: color-mix(in srgb, #7c3aed 12%, var(--bg-elev, #ffffff));
   border-color: color-mix(in srgb, #7c3aed 34%, transparent);
   color: #6d28d9;
 }
-:root:is([data-shell-theme="dark"],[data-theme=default],[data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) .native-composer-skill-action.is-save-draft,
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):is([data-shell-theme="dark"],[data-theme=default],[data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) .native-composer-skill-action.is-save-draft,
 .chats-view[data-theme='dark'] .native-composer-skill-action.is-save-draft {
   background: rgba(167, 139, 250, 0.22);
   border-color: rgba(167, 139, 250, 0.44);
   color: #ede9fe;
-}
-.chats-board-shared-save-skill {
-  flex-shrink: 0;
-  margin-left: auto;
-  width: 24px;
-  height: 24px;
-  opacity: 0.72;
-}
-.chats-board-shared-save-skill:hover {
-  opacity: 1;
-  color: #7c3aed;
 }
 .native-composer-trigger {
   flex: 0 0 auto;
@@ -341,3 +328,4 @@
   background: color-mix(in srgb, var(--border-soft, rgba(148, 163, 184, 0.28)) 85%, transparent);
 }
 .group-compose-box:has(.native-composer-options) { position: relative; }
+}

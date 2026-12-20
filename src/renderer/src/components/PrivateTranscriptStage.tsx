@@ -36,7 +36,8 @@ export type PrivateTranscriptProps = {
   active: Session
   employee: StoredSession
   liveActive?: Session
-  store: Store
+  /** @deprecated Consumes appStore selectors directly */
+  store?: Store
   dateMarkers: Map<string, number>
   unreadEntry: { key?: string; id?: string }
   hiddenMessages: Record<string, { hidden?: boolean } | undefined>

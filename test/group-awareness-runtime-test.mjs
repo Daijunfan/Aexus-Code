@@ -16,8 +16,7 @@ try{
  await build({entryPoints:[path.join(root,'src/main/daemon.ts')],outfile:entry,bundle:true,platform:'node',format:'cjs',target:'node22',packages:'external',define:{__AGENTS_PROJECT_ROOT__:JSON.stringify(root)},logLevel:'silent'})
  f=await fixtureCore({CODEX_BIN:codex,AC_CHAT_ACK_MANUAL:'1'},entry)
  const rpc=async(cmd,args={},auth=null)=>{const result=await f.request(auth,cmd,args);assert.ok(result.ok,result.error);return result.data}
- await f.cli('group','add','Awareness studio')
- const a=await f.create('Primary','Awareness studio'),b=await f.create('Observer','Awareness studio'),c=await f.create('Peer','Awareness studio'),people=[a,b,c]
+ const a=await f.create('Primary'),b=await f.create('Observer'),c=await f.create('Peer'),people=[a,b,c]
  const group=await rpc('chat.create',{name:'Shared awareness',members:people.map(p=>p.id)}),tokens=new Map(await Promise.all(people.map(async p=>[p.id,await f.token(p.id)])))
  const file=(p,suffix)=>path.join(f.control,p.id+suffix),answer=(p,text)=>{fs.rmSync(file(p,'.ack-tool.json'),{force:true});fs.rmSync(file(p,'.ack-fail'),{force:true});fs.writeFileSync(file(p,'.ack-output.txt'),String(text??'null'))},hold=p=>fs.writeFileSync(file(p,'.hold-ack'),''),release=p=>fs.rmSync(file(p,'.hold-ack'),{force:true})
  const phases=p=>fs.existsSync(file(p,'-phases.jsonl'))?fs.readFileSync(file(p,'-phases.jsonl'),'utf8').trim().split('\n').filter(Boolean).map(line=>JSON.parse(line)):[]
@@ -48,7 +47,7 @@ try{
  await unchanged(b);await unchanged(c);assert.equal(work(a).length,baseline.get(a.id).works+1)
  for(const p of [b,c])assert.equal((await readContexts(p,targeted.id)).length,1,'awareness records exactly one read context in Team')
  const primaryTarget=(await transcript(a)).items.filter(item=>item.role==='user'&&item.context?.origin?.messageId===targeted.id)
- assert.equal(primaryTarget.filter(item=>item.context.phase==='work').length,1,'the formal target records one work context');assert.equal(primaryTarget.filter(item=>item.context.phase==='read').length,1,'the same target input records one read context')
+ assert.equal(primaryTarget.filter(item=>item.context.phase==='work').length,1,'the formal target records one work context');assert.equal(primaryTarget.filter(item=>item.context.phase==='read').length,0,'direct work must not start a second reading turn')
  assert.equal((await status(b)).currentTask,undefined);assert.equal((await status(c)).currentTask,undefined)
  for(const p of [b,c]){const ack=phases(p).find(value=>value.phase==='ack'&&value.text.includes(targeted.id));assert.equal(ack.thread,baseline.get(p.id).thread);assert.deepEqual(ack.environments,[]);assert.ok(ack.text.includes(targeted.text),'unmentioned members receive the complete message');const context=JSON.parse(ack.text.split('[Group request]\n')[1].split('\n')[0]);assert.deepEqual(context.author,targeted.author);assert.deepEqual(context.addressedTo,[a.id]);assert.equal(context.directlyAddressed,false);assert.equal(context.acknowledgment.mode,'awareness')}
  assert.equal((await history()).messages.length,1,'silent ACKs add no public messages')
@@ -124,7 +123,7 @@ try{
  release(b);await rpc('session.send',{employee:b.id,text:'Private task after closing awareness'})
  await f.until(async()=>privateMessage(work(b).at(-1).text)==='Private task after closing awareness'&&!(await status(b)).busy,'reopen after awareness close')
  assert.equal(work(b).at(-1).thread,baseline.get(b.id).thread)
- const governor=await f.create('Aware governor','Awareness studio','governor');people.push(governor);answer(governor,null)
+ const governor=await f.create('Aware governor','governor');people.push(governor);answer(governor,null)
  await rpc('chat.update',{id:group.id,members:people.map(p=>p.id)})
  hold(governor);const globalNotice=await post(a,'Shared context does not require a Governor work view.','governor-awareness')
  await f.until(async()=>{const s=await status(governor);return s.acknowledging&&s.currentTask?.chat?.messageId===globalNotice.id},'Governor awareness')

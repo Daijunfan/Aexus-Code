@@ -1,11 +1,12 @@
 import type { ReactNode } from 'react';
 import { assetTitle } from '../../../shared/asset-presentation';
-import type { AssetNode } from '../../../shared/asset-schema';
+import type { AssetNode, AssetTree } from '../../../shared/asset-schema';
 import type { ChannelView } from '../../../shared/channels';
-import type { ChatGroupView } from '../../../shared/chat-groups';
+import { isBotChannel, type ChatGroupView } from '../../../shared/chat-groups';
 import { directoryName } from '../../../shared/directory-names';
 import { escapeRegExp } from '../../../shared/text';
 import type { LibraryDomainId, LibrarySearchDomain } from '../../../shared/library-api';
+import type { LibraryItemOrder } from '../../../shared/preferences';
 import type { CloudHost } from '../../../shared/remote';
 import type { Store } from '../../../shared/types';
 import { interfaceLanguage } from '../i18n';
@@ -67,6 +68,7 @@ export type InspectTarget = {
 };
 
 export type DocumentViewTarget = {
+  version?: string;
   assetId: string;
   assetRoot: string;
   path: string;
@@ -238,15 +240,15 @@ export function withOriginalExtension(input: string, originalName: string): stri
 export function localizedVariety(variety: FolderVariety): string {
   switch (variety) {
     case 'employee':
-      return lt('Employee Workspace', '员工工作空间');
+      return lt('Workspace', '工作区');
     case 'shared':
-      return lt('Shared Workspace', '共享空间');
+      return lt('Shared', '共享空间');
     case 'group':
-      return lt('Group Chat', '群组会话');
+      return lt('Group', '群组');
     case 'channel':
       return lt('Channel', '频道');
     case 'direct':
-      return lt('Private Chat', '私聊');
+      return lt('Private', '私聊');
     case 'host':
       return lt('SSH Host', 'SSH 主机');
     default:
@@ -420,4 +422,170 @@ export function resolveSubfolderEmployee(
     }
   }
   return { employee: null, isMemberSubfolder: false };
+}
+
+export function buildUnifiedShelfCards({
+  assetsTree,
+  channels,
+  chatGroups,
+  cloudHosts,
+  effectiveItemOrder,
+  employeesById,
+  resolveRemoteHostForNode,
+  resolveRootCardCount,
+}: {
+  assetsTree: AssetTree | null;
+  channels: ChannelView[];
+  chatGroups: ChatGroupView[];
+  cloudHosts: CloudHost[];
+  effectiveItemOrder: LibraryItemOrder | undefined;
+  employeesById: Map<string, Store['sessions'][number]>;
+  resolveRemoteHostForNode: (node?: AssetNode | null, explicitHost?: CloudHost | null) => RemoteHostSummary | undefined;
+  resolveRootCardCount: (id: string, nodeCount?: number) => number | undefined;
+}): ShelfFolderCard[] {
+  const cards: ShelfFolderCard[] = [];
+  const rawWorkspaces: ShelfFolderCard[] = [];
+  const agentsBranch = assetsTree?.children?.find((n) => n.id === 'agents');
+  for (const child of agentsBranch?.children ?? []) {
+    if (child.id === 'shared') {
+      rawWorkspaces.push({
+        id: 'shared',
+        title: lt('Shared Workspace', '团队共享空间'),
+        subtitle: lt('Cross-agent shared files', '全体员工共享文件目录'),
+        count: resolveRootCardCount('shared', child.fileCount),
+        variety: 'shared',
+        section: 'workspaces',
+        node: child,
+      });
+    } else if (child.id.startsWith('employee:')) {
+      const empId = child.id.slice('employee:'.length);
+      const emp = employeesById.get(empId);
+      const remoteHost = resolveRemoteHostForNode(child);
+      rawWorkspaces.push({
+        id: child.id,
+        title: emp?.title || assetTitle(child),
+        subtitle: remoteHost
+          ? lt(`Cloud · ${remoteHost.name}`, `云端 · ${remoteHost.name}`)
+          : lt('Local Mac', '本机工作区'),
+        count: resolveRootCardCount(child.id, child.fileCount),
+        variety: 'employee',
+        section: 'workspaces',
+        remoteHost,
+        employeeId: empId,
+        node: child,
+      });
+    }
+  }
+  cards.push(...sortCardsByOrder(rawWorkspaces, effectiveItemOrder?.workspaces));
+
+  const rawGroups: ShelfFolderCard[] = [];
+  const rawChannels: ShelfFolderCard[] = [];
+  const groupsById = new Map(chatGroups.map((item) => [item.id, item]));
+  const channelsMap = new Map(channels.map((item) => [item.id, item]));
+  const messagesBranch = assetsTree?.children?.find((n) => n.id === 'messages');
+  for (const grp of messagesBranch?.children?.find((n) => n.id === 'groups')?.children ?? []) {
+    const groupId = grp.id.startsWith('group:') ? grp.id.slice('group:'.length) : grp.id;
+    const group = groupsById.get(groupId);
+    if (group?.bot) continue;
+    const isChannel = isBotChannel(group);
+    const remoteHost = resolveRemoteHostForNode(grp);
+    const card: ShelfFolderCard = {
+      id: grp.id,
+      title: group?.name || assetTitle(grp),
+      subtitle: remoteHost
+        ? isChannel
+          ? lt(`Cloud Channel · ${remoteHost.name}`, `云端频道 · ${remoteHost.name}`)
+          : lt(`Cloud Group · ${remoteHost.name}`, `云端群组 · ${remoteHost.name}`)
+        : isChannel
+          ? lt('Channel shared files', '频道共享文件')
+          : lt('Group shared files', '群组共享文件'),
+      count: resolveRootCardCount(grp.id, grp.fileCount),
+      variety: isChannel ? 'channel' : 'group',
+      section: isChannel ? 'channels' : 'groups',
+      remoteHost,
+      group,
+      node: grp,
+    };
+    if (isChannel) rawChannels.push(card);
+    else rawGroups.push(card);
+  }
+  for (const ch of messagesBranch?.children?.find((n) => n.id === 'channels')?.children ?? []) {
+    const channelId = ch.id.startsWith('channel:') ? ch.id.slice('channel:'.length) : ch.id;
+    const channel = channelsMap.get(channelId);
+    const remoteHost = resolveRemoteHostForNode(ch);
+    rawChannels.push({
+      id: ch.id,
+      title: channel?.name || assetTitle(ch),
+      subtitle: remoteHost
+        ? lt(`Cloud Channel · ${remoteHost.name}`, `云端频道 · ${remoteHost.name}`)
+        : lt('Channel media & posts', '频道文件与归档'),
+      count: resolveRootCardCount(ch.id, ch.fileCount),
+      variety: 'channel',
+      section: 'channels',
+      remoteHost,
+      channel,
+      node: ch,
+    });
+  }
+  const directFolder = messagesBranch?.children?.find((n) => n.id === 'direct');
+  if (directFolder && (directFolder.children?.length ?? 0) > 0) {
+    rawGroups.push({
+      id: 'direct',
+      title: lt('Private Chat Attachments', '私聊附件库'),
+      subtitle: lt(
+        `${englishCount(directFolder.children!.length, 'conversation')}`,
+        `${directFolder.children!.length} 个私聊会话附件`,
+      ),
+      count: resolveRootCardCount('direct', directFolder.fileCount),
+      variety: 'direct',
+      section: 'groups',
+      node: directFolder,
+    });
+  }
+  cards.push(...sortCardsByOrder(rawGroups, effectiveItemOrder?.messages));
+  cards.push(...sortCardsByOrder(rawChannels, effectiveItemOrder?.messages));
+
+  const localHostNode = assetsTree?.children
+    ?.find((n) => n.id === 'hosts')
+    ?.children?.find((n) => n.id === 'host:local');
+  const localHostOs =
+    localHostNode?.host?.os ??
+    (typeof navigator !== 'undefined' && /win/i.test(navigator.platform)
+      ? 'windows'
+      : typeof navigator !== 'undefined' && /linux/i.test(navigator.platform)
+        ? 'linux'
+        : 'macos');
+  cards.push({
+    id: 'host:local',
+    title:
+      localHostOs === 'macos'
+        ? lt('This Mac', '本机 Mac')
+        : localHostOs === 'windows'
+          ? lt('This PC', '本机 Windows')
+          : lt('This Machine', '本机'),
+    subtitle:
+      localHostOs === 'macos'
+        ? lt('Local Mac · Home directory', '本机 · macOS 主目录')
+        : lt(`Local machine · ${localHostOs}`, `本机 · ${localHostOs}`),
+    meta: '~',
+    variety: 'host',
+    section: 'hosts',
+    isLocalHost: true,
+    localHostOs,
+    node: localHostNode,
+  });
+
+  for (const host of cloudHosts) {
+    cards.push({
+      id: `host:${host.id}`,
+      title: host.name,
+      subtitle: `${host.host} · ${host.os}`,
+      meta: host.defaultDirectory || '~',
+      variety: 'host',
+      section: 'hosts',
+      remoteHost: resolveRemoteHostForNode(undefined, host),
+      host,
+    });
+  }
+  return cards;
 }

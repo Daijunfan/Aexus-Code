@@ -8,11 +8,11 @@ import type {RemoteLaunch} from '../tunnel'
 import {childEnv} from '../exec'
 import {agentEnvironment} from '../agent-access'
 import {employeeInstructions} from '../plugins/documents'
-import {readStore} from '../store'
+import {readStoreReadOnly} from '../store'
 import {CLOUD_TOOLS,cloudClaudeSettings,cloudToolAllowed} from '../scope'
 import {spawnRemoteAgent} from '../remote-agent-process'
 import {spawnEmployeeProcess} from '../agent-process-isolation'
-import {deepSeekProvider,deepSeekModel,deepSeekEffort,claudeProviderPicker,claudeWireEffort} from '../claude-provider'
+import {deepSeekProvider,claudeWireEffort} from '../claude-provider'
 import {engineExecutable} from './executable'
 import {engineProcessEnvironment} from './configuration'
 export function buildOptions(args: {
@@ -34,9 +34,14 @@ export function buildOptions(args: {
   remoteAdmin?: boolean
   fastMode?: boolean
   effort?: EffortLevel
+  onProcessExit?: (code: number | null, signal: NodeJS.Signals | null) => void
 }): Options {
-  const env={...engineProcessEnvironment('claude',childEnv(args.cwd,args.workRoot)),...(args.employeeId?agentEnvironment(args.employeeId):{})}
-  const instructions=args.employeeId?employeeInstructions(readStore().sessions.find(card=>card.id===args.employeeId)!,readStore()):''
+  const needsLocalAgentToken=Boolean(args.employeeId&&!args.nativeRemote&&!args.remoteLaunch)
+  const baseEnv=childEnv(args.cwd,args.workRoot)
+  const env={...engineProcessEnvironment('claude',baseEnv),...(needsLocalAgentToken?agentEnvironment(args.employeeId!,baseEnv.PATH):{})}
+  const store=args.employeeId?readStoreReadOnly():undefined
+  const employeeCard=store&&args.employeeId?store.sessions.find(card=>card.id===args.employeeId):undefined
+  const instructions=store&&employeeCard?employeeInstructions(employeeCard,store):''
   const opts: Options = {
     cwd: args.cwd,
     // Packaged apps get a minimal PATH, so point the SDK at the real CLI
@@ -59,12 +64,12 @@ export function buildOptions(args: {
   opts.allowDangerouslySkipPermissions = true
   // The CLI is identity-scoped in Core. Preapproving this entrypoint also keeps
   // an already-open Employee usable after promotion, without approving arbitrary Bash.
-  if(args.employeeId&&!args.remoteLaunch&&!args.nativeRemote)opts.allowedTools=['Bash(agents *)']
+  if(args.employeeId&&!args.remoteLaunch)opts.allowedTools=['Bash(agents *)']
   if(args.remoteLaunch){
     const launch=args.remoteLaunch,cloudSettings=cloudClaudeSettings()
     Object.assign(opts,{cwd:launch.cwd,permissionMode:'acceptEdits',tools:[],mcpServers:{tunnel:launch.server},strictMcpConfig:true,allowedTools:CLOUD_TOOLS,settingSources:[],env:{...cloudSettings.env,...env},settings:{permissions:cloudSettings.permissions},
       disallowedTools:['Bash','PowerShell','Read','Write','Edit','Glob','Grep','NotebookEdit','Agent','Task','Skill','WebFetch','WebSearch','EnterWorktree','ExitWorktree'],
-      systemPrompt:{type:'preset',preset:'claude_code',snapshot:false,append:[launch.instructions,args.employeeId?employeeInstructions(readStore().sessions.find(card=>card.id===args.employeeId)!,readStore()):''].filter(Boolean).join('\n\n')},allowDangerouslySkipPermissions:false,
+      systemPrompt:{type:'preset',preset:'claude_code',snapshot:false,append:[launch.instructions,instructions].filter(Boolean).join('\n\n')},allowDangerouslySkipPermissions:false,
       hooks:{PreToolUse:[{hooks:[async(input:any)=>{
         if(args.isAcknowledging?.()||args.isInitializing?.()||[DISCUSSION_TOOL.name,DOCUMENTATION_TOOL.name,API_TOOL.name].some(name=>input.tool_name==='mcp__aexus_bot__'+name))return {hookSpecificOutput:{hookEventName:'PreToolUse',permissionDecision:!args.isAcknowledging?.()&&(input.tool_name==='mcp__aexus_bot__'+DOCUMENTATION_TOOL.name||!args.isInitializing?.()&&[DISCUSSION_TOOL.name,API_TOOL.name].some(name=>input.tool_name==='mcp__aexus_bot__'+name))?'allow':'deny',permissionDecisionReason:args.isAcknowledging?.()?'No tools are available during private context reading':args.isInitializing?.()?'Only the documentation tool is available during initialization':'Documentation discovery is read-only; publication requires an active shared response stage'}}
         const planning=args.isPlanning?.()??args.planMode
@@ -73,17 +78,29 @@ export function buildOptions(args: {
       }]}]}})
   }
   if(args.fastMode!==undefined)opts.settings={...(typeof opts.settings==='object'?opts.settings:{}),fastMode:args.fastMode}
-  if(args.employeeId&&readStore().sessions.find(card=>card.id===args.employeeId)?.accessMode==='isolated')opts.settings={...(typeof opts.settings==='object'?opts.settings:{}),sandbox:{enabled:false}}
+  if(employeeCard?.accessMode==='isolated')opts.settings={...(typeof opts.settings==='object'?opts.settings:{}),sandbox:{enabled:false}}
+  const watchProcess = <T extends import('node:child_process').ChildProcess>(child: T): T => {
+    if (args.onProcessExit) {
+      let notified = false
+      const notify = (code: number | null, signal: NodeJS.Signals | null) => {
+        if (notified) return
+        notified = true
+        args.onProcessExit!(code, signal)
+      }
+      child.once('exit', notify)
+      child.once('close', notify)
+    }
+    return child
+  }
   if(args.nativeRemote){
     opts.pathToClaudeCodeExecutable='claude'
     opts.env={}
-    opts.spawnClaudeCodeProcess=options=>spawnRemoteAgent(args.nativeRemote!,'claude',options.args,options.signal,args.employeeId)
+    opts.spawnClaudeCodeProcess=options=>watchProcess(spawnRemoteAgent(args.nativeRemote!,'claude',options.args,options.signal,args.employeeId))
   }
   const provider=args.nativeRemote?undefined:deepSeekProvider(args.remote?undefined:args.cwd)
   if(provider){
     opts.effort=claudeWireEffort(provider,args.model,args.effort) as Options['effort']
   }
-  if(args.employeeId){if(!args.nativeRemote)opts.spawnClaudeCodeProcess=options=>spawnEmployeeProcess(args.employeeId,options.command,options.args,{cwd:options.cwd,env:engineProcessEnvironment('claude',options.env),signal:options.signal});opts.disallowedTools=[...new Set([...(opts.disallowedTools??[]),'Agent','Task'])]}
+  if(args.employeeId){if(!args.nativeRemote)opts.spawnClaudeCodeProcess=options=>watchProcess(spawnEmployeeProcess(args.employeeId,options.command,options.args,{cwd:options.cwd,env:engineProcessEnvironment('claude',options.env),signal:options.signal}));opts.disallowedTools=[...new Set([...(opts.disallowedTools??[]),'Agent','Task'])]}
   return opts
 }
-

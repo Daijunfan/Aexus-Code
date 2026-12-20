@@ -17,8 +17,8 @@ async function readPdf(local:FileEndpoint,args:Record<string,any>){
  if(active>=2)await new Promise<void>(resolve=>waiting.push(resolve));else active++
  try{
   if(closed)throw Error('PDF service is closed')
-  const file=workspacePath(local.root,local.path),stat=fs.statSync(file)
-  if(!stat.isFile()||stat.size>512*1024*1024)throw Error('Choose a PDF up to 512 MiB')
+  const file=workspacePath(local.root,local.path),stat=fs.lstatSync(file)
+  if(stat.isSymbolicLink()||!stat.isFile()||stat.size>512*1024*1024)throw Error('Choose a PDF up to 512 MiB')
   const workerPath=previewWorkerPath(),signal=requestContext().signal
   signal?.throwIfAborted()
   return await new Promise<any>((resolve,reject)=>{
@@ -26,7 +26,7 @@ async function readPdf(local:FileEndpoint,args:Record<string,any>){
    workers.add(worker);worker.stdout.resume();worker.stderr.resume();let done=false
    const finish=(error:Error|null,value?:unknown)=>{if(done)return;done=true;clearTimeout(timer);signal?.removeEventListener('abort',abort);workers.delete(worker);void worker.terminate().then(()=>error?reject(error):resolve(value),reject)}
    const abort=()=>finish(Error('PDF request cancelled')),timer=setTimeout(()=>finish(Error('PDF processing timed out')),120000);timer.unref();signal?.addEventListener('abort',abort,{once:true})
-   worker.once('message',value=>{try{if(value.error)finish(Error(value.error.message));else if(stamp(fs.statSync(file))!==stamp(stat))finish(Error('PDF changed while reading; try again'));else finish(null,value.result)}catch(error){finish(error as Error)}})
+   worker.once('message',value=>{try{if(value.error)finish(Error(value.error.message));else{const current=fs.lstatSync(file);if(current.isSymbolicLink()||stamp(current)!==stamp(stat))finish(Error('PDF changed while reading; try again'));else finish(null,value.result)}}catch(error){finish(error as Error)}})
    worker.once('error',error=>finish(error));worker.once('exit',()=>finish(Error('PDF renderer stopped')))
   })
  }finally{const next=waiting.shift();if(next)next();else active--}

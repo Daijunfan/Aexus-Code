@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useRef, useState } from 'react'
 import type { BotBinding, BotProvider } from '../../../../shared/bot-workers'
 import { api } from '../../api'
+import { resolveScopedPortalContainer, resolveScopedRoot, useHostRuntime } from '../../runtime/hostContext'
 import { BotAvatar } from '../BotAvatar'
 import { Icon } from '../Icon'
 
@@ -22,15 +23,29 @@ export type BotEmbeddedViewProps = {
 const BLOCKING_OVERLAY_SELECTOR =
   '.spotlight-backdrop, .cmdk-backdrop, .message-workspace-overlay, .message-image-overlay, .voice-recorder-overlay, .group-editor-overlay, .hub-peek-backdrop, .hub-peek-drawer, .messenger-menu:not([aria-hidden="true"]), .app-select-menu:not([aria-hidden="true"]), .slash-palette, .native-composer-options, .chats-skill-modal-backdrop, .chats-skill-inspect-backdrop, [role="dialog"]:not([aria-hidden="true"]):not([data-state="closed"]), [role="alertdialog"]:not([aria-hidden="true"])'
 
-function hasBlockingDomOverlay(hostEl: HTMLElement | null): boolean {
+function hasBlockingDomOverlay(hostEl: HTMLElement | null, portalEl?: HTMLElement | null): boolean {
   if (typeof document === 'undefined') return false
-  for (const node of document.querySelectorAll<HTMLElement>(BLOCKING_OVERLAY_SELECTOR)) {
-    if (!node.isConnected) continue
-    if (hostEl && hostEl.contains(node)) continue
-    if (node.closest('[hidden], [inert], [aria-hidden="true"], [data-view-frozen="true"], [data-phase="exit"]')) continue
-    const style = getComputedStyle(node)
-    if (style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0') {
-      return true
+  const scopedRoot = resolveScopedRoot(hostEl)
+  const scopedPortal = portalEl ?? resolveScopedPortalContainer(hostEl)
+  const containers = new Set<ParentNode>([scopedRoot])
+  if (scopedPortal && !scopedRoot.contains(scopedPortal)) {
+    containers.add(scopedPortal)
+  }
+  for (const container of containers) {
+    for (const node of container.querySelectorAll<HTMLElement>(BLOCKING_OVERLAY_SELECTOR)) {
+      if (!node.isConnected) continue
+      if (hostEl && hostEl.contains(node)) continue
+      if (
+        node.closest(
+          '[hidden], [inert], [aria-hidden="true"], [data-view-frozen="true"], [data-host-visible="false"], [data-phase="exit"]',
+        )
+      ) {
+        continue
+      }
+      const style = getComputedStyle(node)
+      if (style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0') {
+        return true
+      }
     }
   }
   return false
@@ -38,7 +53,8 @@ function hasBlockingDomOverlay(hostEl: HTMLElement | null): boolean {
 
 function measureBounds(el: HTMLElement): { x: number; y: number; width: number; height: number } | null {
   const rect = el.getBoundingClientRect()
-  const cssZoom = parseFloat(getComputedStyle(document.documentElement).zoom) || 1
+  const scopedRoot = resolveScopedRoot(el)
+  const cssZoom = parseFloat(scopedRoot.style.zoom || getComputedStyle(scopedRoot).zoom) || 1
   const x = Math.round(rect.left * cssZoom)
   const y = Math.round(rect.top * cssZoom)
   const width = Math.round(rect.width * cssZoom)
@@ -61,12 +77,14 @@ export const BotEmbeddedView = memo(function BotEmbeddedView({
   onBackToNative,
   onSynced,
 }: BotEmbeddedViewProps) {
+  const hostRuntime = useHostRuntime()
   const hostRef = useRef<HTMLDivElement>(null)
   const attachedRef = useRef(false)
   const lastBoundsRef = useRef<string>('')
   const onSyncedRef = useRef(onSynced)
   onSyncedRef.current = onSynced
   const [domBlocked, setDomBlocked] = useState(false)
+  const [domHostHidden, setDomHostHidden] = useState(false)
   const [loading, setLoading] = useState(false)
   const [syncingChrome, setSyncingChrome] = useState(false)
   const [liveUrl, setLiveUrl] = useState(url || '')
@@ -79,28 +97,50 @@ export const BotEmbeddedView = memo(function BotEmbeddedView({
   useEffect(() => {
     if (!active || !nativeSupported) {
       setDomBlocked(false)
+      setDomHostHidden(false)
       return
     }
     const check = () => {
-      const blocked = hasBlockingDomOverlay(hostRef.current)
+      const anchor = hostRef.current ?? hostRuntime.rootElement
+      const scopedRoot = resolveScopedRoot(anchor)
+      const hostHidden = scopedRoot.dataset.hostVisible === 'false'
+      setDomHostHidden((prev) => (prev === hostHidden ? prev : hostHidden))
+      const blocked = hasBlockingDomOverlay(hostRef.current, hostRuntime.portalContainer)
       setDomBlocked((prev) => (prev === blocked ? prev : blocked))
     }
     check()
     const observer = new MutationObserver(check)
-    observer.observe(document.body, {
+    const observeOpts: MutationObserverInit = {
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ['hidden', 'inert', 'aria-hidden', 'aria-modal', 'data-phase', 'class', 'style'],
-    })
+      attributeFilter: [
+        'hidden',
+        'inert',
+        'aria-hidden',
+        'aria-modal',
+        'data-phase',
+        'data-host-visible',
+        'class',
+        'style',
+      ],
+    }
+    const anchor = hostRef.current ?? hostRuntime.rootElement
+    const scopedRoot = resolveScopedRoot(anchor)
+    const scopedPortal = hostRuntime.portalContainer ?? resolveScopedPortalContainer(anchor)
+    observer.observe(scopedRoot, observeOpts)
+    if (scopedPortal && !scopedRoot.contains(scopedPortal)) {
+      observer.observe(scopedPortal, observeOpts)
+    }
     window.addEventListener('shell:overlay-open', check)
     return () => {
       observer.disconnect()
       window.removeEventListener('shell:overlay-open', check)
     }
-  }, [active, nativeSupported])
+  }, [active, hostRuntime.portalContainer, hostRuntime.rootElement, nativeSupported])
 
-  const shouldAttach = active && nativeSupported && !overlayBlocked && !domBlocked
+  const shouldAttach =
+    active && hostRuntime.visible && !domHostHidden && nativeSupported && !overlayBlocked && !domBlocked
 
   const detach = useCallback(() => {
     if (!attachedRef.current) return
@@ -116,6 +156,13 @@ export const BotEmbeddedView = memo(function BotEmbeddedView({
     }
     const host = hostRef.current
     if (!host) return
+    if (
+      resolveScopedRoot(host).dataset.hostVisible === 'false' ||
+      hasBlockingDomOverlay(host, hostRuntime.portalContainer)
+    ) {
+      detach()
+      return
+    }
 
     let cancelled = false
     let rafId = 0
@@ -192,7 +239,7 @@ export const BotEmbeddedView = memo(function BotEmbeddedView({
       document.removeEventListener('visibilitychange', onVisibility)
       detach()
     }
-  }, [shouldAttach, id, providerId, url, detach])
+  }, [shouldAttach, hostRuntime.portalContainer, id, providerId, url, detach])
 
   const handleReload = () => {
     const targetUrl = liveUrl || url || ''

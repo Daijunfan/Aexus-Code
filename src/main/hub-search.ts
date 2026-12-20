@@ -1,4 +1,5 @@
 import { performance } from 'node:perf_hooks'
+import { isBotChannel, type ChatGroupView } from '../shared/chat-groups'
 import type {
   HubSearchItem,
   HubSearchQuery,
@@ -9,7 +10,8 @@ import type { MessengerMessage, MessengerResults } from '../shared/messenger'
 import { plainMessagePreview } from '../shared/messenger'
 import { requireAppAdministrator } from './authorization'
 import { channelRequest } from './channels'
-import { queryLibrarySearchIndexFast, type FastLibraryIndexHit } from './library/search'
+import { listChatGroups } from './chat-groups'
+import { queryLibrarySearchIndexForHub, type FastLibraryIndexHit } from './library/search'
 import { messengerRequest } from './messenger'
 
 export type HubSearchChannelEntry = {
@@ -23,25 +25,62 @@ export type HubSearchChannelEntry = {
 
 export type HubSearchDeps = {
   authorize?: () => void
-  searchMessages?: (query: string, limit: number) => Promise<MessengerMessage[]>
-  listChannels?: () => Promise<HubSearchChannelEntry[]> | HubSearchChannelEntry[]
-  searchLibraryIndex?: (query: string, limit: number) => Promise<FastLibraryIndexHit[]> | FastLibraryIndexHit[]
+  searchMessages?: (query: string, limit: number, signal?: AbortSignal) => Promise<MessengerMessage[]>
+  listChannels?: (signal?: AbortSignal) => Promise<HubSearchChannelEntry[]> | HubSearchChannelEntry[]
+  listBotChannels?: (signal?: AbortSignal) => Promise<ChatGroupView[]> | ChatGroupView[]
+  searchLibraryIndex?: (
+    query: string,
+    limit: number,
+    signal?: AbortSignal,
+  ) => Promise<FastLibraryIndexHit[]> | FastLibraryIndexHit[]
+  signal?: AbortSignal
+  subqueryTimeoutMs?: number
+  libraryTimeoutMs?: number
 }
 
 const DEFAULT_LIMIT = 36
 const MAX_LIMIT = 80
-const SUBQUERY_TIMEOUT_MS = 180
+export const SUBQUERY_TIMEOUT_MS = 180
+export const LIBRARY_COLD_START_TIMEOUT_MS = 1200
 
-function withSoftTimeout<T>(task: Promise<T>, fallback: T, timeoutMs = SUBQUERY_TIMEOUT_MS): Promise<T> {
+export function withSoftTimeout<T>(
+  taskFactory: (signal: AbortSignal) => Promise<T> | T,
+  fallback: T,
+  timeoutMs = SUBQUERY_TIMEOUT_MS,
+  parentSignal?: AbortSignal,
+): Promise<T> {
+  const controller = new AbortController()
+  if (parentSignal?.aborted) {
+    controller.abort(parentSignal.reason)
+    return Promise.resolve(fallback)
+  }
+  let onParentAbort: (() => void) | undefined
+  if (parentSignal) {
+    onParentAbort = () => controller.abort(parentSignal.reason)
+    parentSignal.addEventListener('abort', onParentAbort, { once: true })
+  }
   let timer: ReturnType<typeof setTimeout> | undefined
+  let settled = false
+  const taskPromise = Promise.resolve()
+    .then(() => taskFactory(controller.signal))
+    .catch(() => fallback)
+
   return Promise.race([
-    task.catch(() => fallback),
+    taskPromise,
     new Promise<T>((resolve) => {
-      timer = setTimeout(() => resolve(fallback), timeoutMs)
-      timer.unref?.()
+      timer = setTimeout(() => {
+        if (!settled) {
+          controller.abort(new Error(`Hub search subquery timed out after ${timeoutMs}ms`))
+        }
+        resolve(fallback)
+      }, timeoutMs)
     }),
   ]).finally(() => {
+    settled = true
     if (timer) clearTimeout(timer)
+    if (parentSignal && onParentAbort) {
+      parentSignal.removeEventListener('abort', onParentAbort)
+    }
   })
 }
 
@@ -54,21 +93,70 @@ function scoreTextMatch(title: string, needle: string, baseScore: number): numbe
   return baseScore
 }
 
-function defaultSearchMessages(query: string, limit: number): Promise<MessengerMessage[]> {
-  return Promise.resolve(
-    messengerRequest('messenger.search', { query, limit }) as Promise<MessengerResults> | MessengerResults,
+export function defaultSearchMessages(
+  query: string,
+  limit: number,
+  signal?: AbortSignal,
+): Promise<MessengerMessage[]> {
+  if (signal?.aborted) return Promise.resolve([])
+  const pending = Promise.resolve(
+    messengerRequest('messenger.search', { query, limit }, signal) as
+      | Promise<MessengerResults>
+      | MessengerResults,
   )
-    .then((res) => (Array.isArray(res?.messages) ? res.messages : []))
+    .then((res) => (signal?.aborted || !Array.isArray(res?.messages) ? [] : res.messages))
     .catch(() => [])
+  if (!signal) return pending
+  return new Promise<MessengerMessage[]>((resolve) => {
+    const onAbort = () => resolve([])
+    if (signal.aborted) {
+      resolve([])
+      return
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    void pending.then((rows) => {
+      signal.removeEventListener('abort', onAbort)
+      resolve(rows)
+    })
+  })
 }
 
-function defaultListChannels(): HubSearchChannelEntry[] {
+function defaultListChannels(signal?: AbortSignal): HubSearchChannelEntry[] {
+  if (signal?.aborted) return []
   try {
     const raw = channelRequest('channel.list', {}) as HubSearchChannelEntry[] | undefined
-    return Array.isArray(raw) ? raw : []
+    return signal?.aborted || !Array.isArray(raw) ? [] : raw
   } catch {
     return []
   }
+}
+
+function defaultListBotChannels(signal?: AbortSignal): ChatGroupView[] {
+  if (signal?.aborted) return []
+  try {
+    const raw = listChatGroups({}) as ChatGroupView[] | undefined
+    return signal?.aborted || !Array.isArray(raw) ? [] : raw.filter((group) => isBotChannel(group))
+  } catch {
+    return []
+  }
+}
+
+function parentFolderFromAssetNodeId(assetNodeId: string): string {
+  const pipeIdx = assetNodeId.indexOf('|')
+  if (pipeIdx < 0) return assetNodeId
+  const assetRoot = assetNodeId.slice(0, pipeIdx)
+  const encodedRel = assetNodeId.slice(pipeIdx + 1)
+  if (!encodedRel) return assetRoot
+  try {
+    const rel = decodeURIComponent(encodedRel)
+    const slashIdx = rel.lastIndexOf('/')
+    if (slashIdx > 0) {
+      return `${assetRoot}|${encodeURIComponent(rel.slice(0, slashIdx))}`
+    }
+  } catch {
+    // Fall back to asset root if path cannot be decoded.
+  }
+  return assetRoot
 }
 
 function scopeIncludes(scope: HubSearchScope, target: Exclude<HubSearchScope, 'all'>): boolean {
@@ -77,8 +165,8 @@ function scopeIncludes(scope: HubSearchScope, target: Exclude<HubSearchScope, 'a
 
 /**
  * Unified cross-domain omni-search for `⌘K` (`hub.search`).
- * Concurrently queries message/channel search and SQLite WAL library index,
- * returning ranked `HubSearchItem[]` with `entityRef`.
+ * Concurrently queries message/channel search and worker-backed SQLite WAL library index,
+ * cancelling timed-out subqueries cleanly via `AbortSignal`.
  */
 export async function runHubSearch(
   deps: HubSearchDeps | undefined,
@@ -92,6 +180,15 @@ export async function runHubSearch(
   }
 
   const query = String(rawQuery?.query ?? '').trim()
+  const parentSignal = deps?.signal
+  if (parentSignal?.aborted) {
+    return {
+      query,
+      items: [],
+      tookMs: Math.max(0, Math.round((performance.now() - startedAt) * 100) / 100),
+    }
+  }
+
   const needle = query.toLowerCase()
   const scope: HubSearchScope = rawQuery?.scope ?? 'all'
   const limit = Math.max(1, Math.min(MAX_LIMIT, Number(rawQuery?.limit ?? DEFAULT_LIMIT) || DEFAULT_LIMIT))
@@ -99,29 +196,51 @@ export async function runHubSearch(
 
   const searchMessages = deps?.searchMessages ?? defaultSearchMessages
   const listChannels = deps?.listChannels ?? defaultListChannels
-  const searchLibraryIndex = deps?.searchLibraryIndex ?? queryLibrarySearchIndexFast
+  const listBotChannels = deps?.listBotChannels ?? defaultListBotChannels
+  const searchLibraryIndex = deps?.searchLibraryIndex ?? queryLibrarySearchIndexForHub
+  const subTimeout = deps?.subqueryTimeoutMs ?? SUBQUERY_TIMEOUT_MS
+  const libTimeout = deps?.libraryTimeoutMs ?? LIBRARY_COLD_START_TIMEOUT_MS
 
   const wantMessages = scopeIncludes(scope, 'messages')
   const wantChannels = scopeIncludes(scope, 'channels')
   const wantLibrary = scopeIncludes(scope, 'library')
 
-  const [messagesRes, channelsRes, libraryIdxRes] = await Promise.all([
+  const [messagesRes, channelsRes, botChannelsRes, libraryIdxRes] = await Promise.all([
     wantMessages || wantChannels
-      ? withSoftTimeout(
-          query ? searchMessages(query, perDomainLimit) : Promise.resolve([]),
-          [] as MessengerMessage[],
-        )
+      ? query
+        ? withSoftTimeout(
+            (signal) => searchMessages(query, perDomainLimit, signal),
+            [] as MessengerMessage[],
+            subTimeout,
+            parentSignal,
+          )
+        : Promise.resolve([] as MessengerMessage[])
       : Promise.resolve([] as MessengerMessage[]),
     wantChannels
-      ? withSoftTimeout(Promise.resolve().then(() => listChannels()), [] as HubSearchChannelEntry[])
+      ? withSoftTimeout((signal) => listChannels(signal), [] as HubSearchChannelEntry[], subTimeout, parentSignal)
       : Promise.resolve([] as HubSearchChannelEntry[]),
+    wantMessages || wantChannels
+      ? withSoftTimeout((signal) => listBotChannels(signal), [] as ChatGroupView[], subTimeout, parentSignal)
+      : Promise.resolve([] as ChatGroupView[]),
     wantLibrary
       ? withSoftTimeout(
-          Promise.resolve().then(() => searchLibraryIndex(query, perDomainLimit)),
+          (signal) => searchLibraryIndex(query, perDomainLimit, signal),
           [] as FastLibraryIndexHit[],
+          libTimeout,
+          parentSignal,
         )
       : Promise.resolve([] as FastLibraryIndexHit[]),
   ])
+
+  if (parentSignal?.aborted) {
+    return {
+      query,
+      items: [],
+      tookMs: Math.max(0, Math.round((performance.now() - startedAt) * 100) / 100),
+    }
+  }
+
+  const botChannelIds = new Set(botChannelsRes.filter((g) => isBotChannel(g)).map((g) => g.id))
 
   const items: HubSearchItem[] = []
   const seenIds = new Set<string>()
@@ -133,13 +252,16 @@ export async function runHubSearch(
 
   // 1. Messages & Channel posts from messenger.search
   for (const msg of messagesRes) {
-    const isChannel = msg.conversation.startsWith('channel:')
+    const isLegacyChannel = msg.conversation.startsWith('channel:')
+    const groupId = msg.conversation.startsWith('group:') ? msg.conversation.slice('group:'.length) : undefined
+    const isBotChan = Boolean(groupId && botChannelIds.has(groupId))
+    const isChannel = isLegacyChannel || isBotChan
     const itemScope: Exclude<HubSearchScope, 'all'> = isChannel ? 'channels' : 'messages'
     if (!scopeIncludes(scope, itemScope)) continue
     const preview =
       plainMessagePreview(msg.text || '') || msg.news?.title || msg.files?.[0]?.name || 'Message'
     const title = preview.length > 100 ? `${preview.slice(0, 99)}…` : preview
-    const channelId = isChannel ? msg.conversation.slice('channel:'.length) : undefined
+    const channelId = isLegacyChannel ? msg.conversation.slice('channel:'.length) : undefined
     pushUnique({
       id: `msg:${msg.conversation}:${msg.id}`,
       scope: itemScope,
@@ -158,29 +280,50 @@ export async function runHubSearch(
     })
   }
 
-  // 2. Channels directory (instant match by channel name / kind)
-  for (const ch of channelsRes) {
-    if (!ch?.id || !ch?.name) continue
-    const hay = `${ch.name} ${ch.kind ?? ''}`.toLowerCase()
-    if (needle && !hay.includes(needle)) continue
-    pushUnique({
-      id: `channel:${ch.id}`,
-      scope: 'channels',
-      title: ch.name,
-      subtitle: ch.kind ? `Channel · ${ch.kind}` : 'Channel',
-      updatedAt: ch.updatedAt,
-      score: scoreTextMatch(ch.name, needle, 78),
-      entityRef: {
-        kind: 'chat',
-        conversation: `channel:${ch.id}`,
-        channelId: ch.id,
+  // 2. Bot Channels & legacy channels directory (instant match by channel name)
+  if (wantChannels) {
+    for (const group of botChannelsRes) {
+      if (!isBotChannel(group) || !group.name) continue
+      const hay = `${group.name} channel 频道`.toLowerCase()
+      if (needle && !hay.includes(needle)) continue
+      pushUnique({
+        id: `bchn:${group.id}`,
+        scope: 'channels',
+        title: group.name,
+        subtitle: 'Channel',
+        updatedAt: group.lastMessage?.createdAt ?? group.updatedAt,
+        score: scoreTextMatch(group.name, needle, 82),
+        entityRef: {
+          kind: 'chat',
+          conversation: `group:${group.id}`,
+          title: group.name,
+        },
+      })
+    }
+    for (const ch of channelsRes) {
+      if (!ch?.id || !ch?.name) continue
+      const hay = `${ch.name} ${ch.kind ?? ''}`.toLowerCase()
+      if (needle && !hay.includes(needle)) continue
+      pushUnique({
+        id: `channel:${ch.id}`,
+        scope: 'channels',
         title: ch.name,
-      },
-    })
+        subtitle: ch.kind ? `Channel · ${ch.kind}` : 'Channel',
+        updatedAt: ch.updatedAt,
+        score: scoreTextMatch(ch.name, needle, 78),
+        entityRef: {
+          kind: 'chat',
+          conversation: `channel:${ch.id}`,
+          channelId: ch.id,
+          title: ch.name,
+        },
+      })
+    }
   }
 
   // 3. Library SQLite WAL index hits
   for (const hit of libraryIdxRes) {
+    const parentFolderId = parentFolderFromAssetNodeId(hit.assetNodeId)
     pushUnique({
       id: `lib:${hit.id}`,
       scope: 'library',
@@ -192,7 +335,9 @@ export async function runHubSearch(
       entityRef: {
         kind: 'library',
         section: 'files',
-        folderId: hit.assetNodeId,
+        folderId: parentFolderId,
+        assetPath: hit.assetNodeId,
+        filePath: hit.assetNodeId,
         title: hit.title,
       },
     })

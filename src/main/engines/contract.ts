@@ -5,10 +5,12 @@ import type {RemoteLaunch} from '../tunnel'
 import type {DeepSeekProvider} from '../claude-provider'
 export type EngineDriver={
   send(text:string,images:ImageInput[],taskId?:string):void
+  /** Must reject if the session is closed, not running a turn, or the turn is already ending/closed rather than silently dropping input. */
   steer(text:string):Promise<void>
   interrupt():Promise<void>
   close():Promise<void>
   whenIdle():Promise<void>
+  isAlive?():boolean
   setModel(model?:string):Promise<void>
   setPlan(enabled:boolean):Promise<void>
   setPermission(mode:PermissionMode):Promise<void>
@@ -27,6 +29,7 @@ export type EngineHost={
   rememberTerminalCommands:(id:string,names:string[])=>void
   sessionInfo:(id:string)=>SessionInfo|undefined
   dispatchQueued:(state:Live,id:string)=>void
+  onEnded?:(id:string,reason?:string)=>void
 }
 export type EngineStart={
   args:StartArgs;card?:StoredSession;kind:EmployeeKind;engine:StoredSession['engine'];cardId:string;sessionId:string

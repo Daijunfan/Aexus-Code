@@ -1,9 +1,22 @@
 type Binding={source:{id:string};prefix:string}
 /** Parameterized index predicates. Membership lists are resolved by Core, not supplied by a client. */
-export function assetIndexQuery(args:Record<string,any>,sources:{id:string;remote?:boolean;host?:{id:string}}[],bindings:Map<string,Binding>){
+export function assetIndexQuery(
+ args:Record<string,any>,
+ sources:{id:string;remote?:boolean;host?:{id:string}}[],
+ bindings:Map<string,Binding>,
+ options:{ftsTable?:string}={},
+){
  const clauses:string[]=[],values:any[]=[]
  if(!args.hidden)clauses.push('hidden=0')
- if(args.query){clauses.push("(name LIKE ? ESCAPE '!' OR path LIKE ? ESCAPE '!' OR owner LIKE ? ESCAPE '!')");const needle='%'+String(args.query).replace(/[!%_]/g,'!$&')+'%';values.push(needle,needle,needle)}
+ if(args.query){
+  const needleLower=String(args.query).toLowerCase()
+  if(options.ftsTable&&Array.from(needleLower).length>=3&&!needleLower.includes('\0')&&!/[\r\n]/.test(needleLower)){
+   clauses.push(`rowid IN (SELECT rowid FROM ${options.ftsTable} WHERE ${options.ftsTable} MATCH ?)`)
+   values.push('"'+needleLower.replaceAll('"','""')+'"')
+  }
+  clauses.push('instr(search_lower,?)>0')
+  values.push(needleLower)
+ }
  if(args.view){clauses.push("json_extract(owner,'$.view')=?");values.push(args.view)}
  if(args.conversation){clauses.push("json_extract(owner,'$.conversation')=?");values.push(args.conversation)}
  const shared=()=>{const ids:string[]=args.sharedConversations??[];return {sql:ids.length?"(json_extract(owner,'$.employee') IS NULL AND json_extract(owner,'$.conversation') IN ("+ids.map(()=>'?').join(',')+'))':'0',values:ids}}

@@ -4,6 +4,24 @@
   "client": "aexus-chats-chrome-extension",
   "path": "/ext-ws",
   "capabilities": ["responseWatch", "responsePush", "reuseBotTab", "copilotConversation", "cookieExport"],
+  "handshake": {
+    "authMode": "hmac-sha256",
+    "challengeType": "challenge",
+    "helloType": "hello",
+    "ackType": "helloAck",
+    "helloFields": [
+      "client",
+      "version",
+      "protocolVersion",
+      "implementation",
+      "capabilities",
+      "clientNonce",
+      "authNonce",
+      "authProof",
+      "authToken"
+    ],
+    "ackFields": ["protocolVersion", "serverNonce", "serverProof"]
+  },
   "methods": {
     "ping": 5000,
     "setConfig": 5000,

@@ -1,3 +1,4 @@
+@layer surfaces {
 /* ---------- session header ---------- */ 
 
 .back {
@@ -275,7 +276,7 @@
 /* ---------- menus ---------- */ 
 
 .scrim {
-  position: fixed;
+  position: var(--aexus-overlay-pos, fixed);
   inset: 0;
   z-index: 15;
 }
@@ -298,8 +299,8 @@
   overflow-y: auto;
 }
 
-:root:is([data-shell-theme="dark"],[data-theme=default],[data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) .menu,
-:root:is([data-shell-theme="dark"],[data-theme=default],[data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) .engine-menu {
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):is([data-shell-theme="dark"],[data-theme=default],[data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) .menu,
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):is([data-shell-theme="dark"],[data-theme=default],[data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) .engine-menu {
   background: color-mix(in srgb, var(--bg-elev, #282a32) 80%, transparent);
   border-color: rgba(255, 255, 255, 0.12);
   box-shadow: 0 18px 48px -10px rgba(0, 0, 0, 0.58), 0 2px 10px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.08);
@@ -375,3 +376,4 @@
 
 .slash-trigger { border:0;background:none;color:var(--fg-dim);cursor:pointer;font:inherit;font-size:12px;padding:0 8px 0 0; }
 .menu.commands .menu-item { display:flex;width:100%;box-sizing:border-box;gap:12px; }
+}

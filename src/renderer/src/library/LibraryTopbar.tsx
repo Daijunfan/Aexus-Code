@@ -5,10 +5,10 @@ import {
   FolderPlus,
   LayoutGrid,
   List,
+  MessageSquare,
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
-  Radio,
   Search,
   Settings,
   Upload,
@@ -40,7 +40,7 @@ export type LibraryTopbarProps = {
   onSearchKeyDown: (e: React.KeyboardEvent<HTMLInputElement>) => void;
   onClearSearch: () => void;
   onViewModeChange: (mode: LibraryViewMode) => void;
-  onOpenChannelFeed: (channelId: string) => void;
+  onOpenInBots: (target: { kind: 'employee' | 'group'; id: string }) => void;
   onOpenHostSettings: (host: CloudHost) => void;
   onOpenMkdir: () => void;
   onTriggerUpload: () => void;
@@ -68,7 +68,7 @@ export const LibraryTopbar = memo(function LibraryTopbar({
   onSearchKeyDown,
   onClearSearch,
   onViewModeChange,
-  onOpenChannelFeed,
+  onOpenInBots,
   onOpenHostSettings,
   onOpenMkdir,
   onTriggerUpload,
@@ -77,6 +77,12 @@ export const LibraryTopbar = memo(function LibraryTopbar({
   useI18n();
 
   const isSavedClips = currentFolderId === 'saved-clips';
+  const rootNodeId = currentFolderId.split('|')[0];
+  const botsTarget = rootNodeId.startsWith('employee:')
+    ? { kind: 'employee' as const, id: rootNodeId.slice('employee:'.length) }
+    : rootNodeId.startsWith('group:')
+      ? { kind: 'group' as const, id: rootNodeId.slice('group:'.length) }
+      : null;
 
   return (
     <header className="library-shelf-topbar">
@@ -192,17 +198,17 @@ export const LibraryTopbar = memo(function LibraryTopbar({
           </button>
         </div>
 
-        {currentFolderId.startsWith('channel:') && (
+        {botsTarget && (
           <button
             type="button"
             className="library-topbar-action"
-            data-open-channel-feed="true"
-            title={lt('Open Channel', '打开频道')}
-            aria-label={lt('Open Channel', '打开频道')}
-            onClick={() => onOpenChannelFeed(currentFolderId.split('|')[0].slice('channel:'.length))}
+            data-open-in-bots="true"
+            title={lt('Open in Bots', '在 Bots 中打开')}
+            aria-label={lt('Open in Bots', '在 Bots 中打开')}
+            onClick={() => onOpenInBots(botsTarget)}
           >
-            <Radio size={14} aria-hidden="true" />
-            <span>{lt('Open Channel', '打开频道')}</span>
+            <MessageSquare size={14} aria-hidden="true" />
+            <span>{lt('Open in Bots', '在 Bots 中打开')}</span>
           </button>
         )}
 

@@ -33,7 +33,7 @@ export async function assetInfo(id:string,call:(command:string,args:Record<strin
   await end.validate?.('copy-info',{path:end.path})
   const stat=end.remote?await remoteFiles('asset-info-'+id,end.remote,'copy-info',{path:end.path,...(end.allowManagedChannel?{allowManagedChannel:true}:{})}):workspaceFiles(end.root,'copy-info',{path:end.path})
   return withCaller(context,()=>{const current=resolve(assetLocation(ref.asset,ref.path),false);if(current.root!==end.root||JSON.stringify(current.remote)!==JSON.stringify(end.remote))throw Error('Storage changed while loading information; refresh the item')
-   return {...projected,verified:end.remote?'remote':'local',exists:stat.exists,modifiedAt:stat.modifiedAt,...(!node.directory?{bytes:stat.bytes}:{}),...(!end.remote&&stat.exists?{createdAt:fs.statSync(physicalPath).birthtimeMs}:{})}
+   return {...projected,verified:end.remote?'remote':'local',exists:stat.exists,modifiedAt:stat.modifiedAt,...(!node.directory?{bytes:stat.bytes}:{}),...(!end.remote&&stat.exists?{createdAt:fs.lstatSync(physicalPath).birthtimeMs}:{})}
   })
  }catch(error){return {...projected,verified:'metadata',note:(error as Error).message}}finally{if(end.remote)closeRemote('asset-info-'+id)}
 }

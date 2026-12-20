@@ -88,7 +88,8 @@ export async function forwardMessages(args:Record<string,any>,call:(command:stri
  return active.run(key,async()=>{try{
   const images:string[]=[],files:string[]=[]
   for(const attachment of attachments){
-    const info=await call('transfer.download-info',{from:attachment.from}),upload=await call('messenger.upload-begin',{conversation:args.to,name:info.name??attachment.path.split(/[\\/]/).at(-1),bytes:info.bytes})
+    const fallbackName=('name' in attachment&&typeof attachment.name==='string'&&attachment.name)?attachment.name:attachment.path.split(/[\\/]/).at(-1)
+    const info=await call('transfer.download-info',{from:attachment.from}),upload=await call('messenger.upload-begin',{conversation:args.to,name:info.name??fallbackName,bytes:info.bytes})
     try{
       let offset=0
       while(offset<info.bytes){const chunk=await call('transfer.download-chunk',{from:attachment.from,offset,modifiedAt:info.modifiedAt});if(!chunk.bytes)throw Error('Attachment ended during forwarding');await call('transfer.upload-chunk',{id:upload.id,offset,data:chunk.data});offset+=chunk.bytes}

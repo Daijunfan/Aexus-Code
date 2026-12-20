@@ -10,7 +10,6 @@ const rpc=async(command,args={},token=null)=>{const r=await f.request(token,comm
 const deny=async(command,args,token)=>{const r=await f.request(token,command,args);assert.equal(r.ok,false,command+' unexpectedly allowed');return r}
 const pass=text=>{checks.push(text);console.log('PASS '+text)}
 try{
- await rpc('group.add',{name:'Access fixtures'})
  const people=[];for(const role of ['employee','employee','manager','governor','secretary','secretary'])people.push(await f.create(role+' '+people.length,'Access fixtures',role))
  const [a,b,manager,governor,secretary,peer]=people,tokens=await Promise.all(people.map(p=>f.token(p.id))),[aToken,bToken,managerToken,governorToken,secretaryToken]=tokens
  const sources=[];for(const plugin of ['x','youtube','telegram'])sources.push(await rpc('channel.source-add',{plugin,locator:'@accessfixture'+plugin,name:plugin==='telegram'?'科技圈在花频道':plugin+' source'}))

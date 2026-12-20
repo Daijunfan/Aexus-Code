@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { translate as uiText, useI18n } from '../i18n'
 import { useDialogFocus } from '../office/useDialogFocus'
+import { resolveScopedPortalContainer, resolveScopedRoot, useHostRuntime } from '../runtime/hostContext'
 import { isClientMac, isImeComposing } from '../utils/clientPlatform'
 import { Icon } from './Icon'
 
-type ActiveHubPresentation = 'library' | 'messages' | 'news'
+type ActiveHubPresentation = 'library' | 'messages'
 
 type ShortcutRow = {
   id: string
@@ -14,18 +15,28 @@ type ShortcutRow = {
 }
 
 type ShortcutGroup = {
-  id: 'global' | 'triage' | 'messages' | 'library'
+  id: 'global' | 'messages' | 'library'
   title: string
   icon: string
   matchesViews: readonly ActiveHubPresentation[]
   rows: ShortcutRow[]
 }
 
-function detectPresentation(explicit?: ActiveHubPresentation): ActiveHubPresentation {
+function detectPresentation(
+  explicit: ActiveHubPresentation | undefined,
+  rootElement: HTMLElement | null,
+  portalContainer: HTMLElement | null,
+): ActiveHubPresentation {
   if (explicit) return explicit
   if (typeof document !== 'undefined') {
-    const raw = document.documentElement.dataset.presentation
-    if (raw === 'library' || raw === 'messages' || raw === 'news') return raw
+    const scopedRoot = rootElement ?? resolveScopedRoot(null)
+    const settingsPanel =
+      scopedRoot.querySelector<HTMLElement>('.view-preferences-panel') ??
+      portalContainer?.querySelector<HTMLElement>('.view-preferences-panel') ??
+      null
+    if (settingsPanel?.dataset.settingsMode === 'library') return 'library'
+    const raw = scopedRoot.dataset.presentation
+    if (raw === 'library') return 'library'
   }
   return 'messages'
 }
@@ -41,14 +52,19 @@ export function ShortcutCheatsheetModal({
   onClose: () => void
   activeView?: ActiveHubPresentation
 }) {
+  const host = useHostRuntime()
+  const hostRef = useRef(host)
+  hostRef.current = host
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
   const { language } = useI18n()
   const isZh = language === 'zh-CN'
   const bi = (en: string, zh: string) => (isZh ? zh : en)
   const mod = isClientMac() ? '⌘' : 'Ctrl'
 
   const [query, setQuery] = useState('')
+  const dialogRef = useRef<HTMLElement>(null)
   const filterInputRef = useRef<HTMLInputElement>(null)
-  const previousFocusRef = useRef<HTMLElement | null>(null)
 
   useDialogFocus('.shortcuts-dialog', open && !closing, undefined, '[data-shortcuts-filter="true"]')
 
@@ -60,14 +76,53 @@ export function ShortcutCheatsheetModal({
 
   useEffect(() => {
     if (!open || closing) return
-    previousFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
-    const frame = requestAnimationFrame(() => filterInputRef.current?.focus({ preventScroll: true }))
     const onKeyDown = (event: KeyboardEvent) => {
-      if (isImeComposing(event)) return
+      const currentHost = hostRef.current
+      if (currentHost.visible === false || isImeComposing(event)) return
+      const anchor = dialogRef.current ?? filterInputRef.current
+      const scopeRoot = currentHost.rootElement ?? resolveScopedRoot(anchor)
+      const portalRoot = currentHost.portalContainer ?? resolveScopedPortalContainer(anchor)
+      if (
+        scopeRoot &&
+        scopeRoot !== document.documentElement &&
+        (scopeRoot.dataset.hostVisible === 'false' ||
+          Boolean(scopeRoot.closest('[data-host-visible="false"]')))
+      ) {
+        return
+      }
+      if (currentHost.mode === 'embedded') {
+        const hasRealRoot = Boolean(scopeRoot && scopeRoot !== document.documentElement)
+        const hasRealPortal = Boolean(
+          portalRoot && portalRoot !== document.body && portalRoot !== document.documentElement,
+        )
+        const inEmbeddedNode = (node: Node | null): boolean =>
+          Boolean(
+            node &&
+              node !== document.body &&
+              node !== document.documentElement &&
+              ((hasRealRoot && scopeRoot.contains(node)) ||
+                (hasRealPortal && portalRoot.contains(node)) ||
+                dialogRef.current?.contains(node)),
+          )
+        const targetNode = event.target instanceof Node ? event.target : null
+        const activeEl = document.activeElement
+        const isTopLevelNode = (node: Node | null): boolean =>
+          !node || node === document || node === document.body || node === document.documentElement
+        const targetInScope = inEmbeddedNode(targetNode)
+        const activeInScope = isTopLevelNode(targetNode) && inEmbeddedNode(activeEl)
+        if (!targetInScope && !activeInScope) {
+          const allowBodyEscape =
+            event.key === 'Escape' &&
+            Boolean(dialogRef.current?.isConnected) &&
+            isTopLevelNode(targetNode) &&
+            isTopLevelNode(activeEl)
+          if (!allowBodyEscape) return
+        }
+      }
       if (event.key === 'Escape') {
         event.preventDefault()
         event.stopPropagation()
-        onClose()
+        onCloseRef.current()
         return
       }
       if (
@@ -84,14 +139,11 @@ export function ShortcutCheatsheetModal({
     }
     window.addEventListener('keydown', onKeyDown, true)
     return () => {
-      cancelAnimationFrame(frame)
       window.removeEventListener('keydown', onKeyDown, true)
-      const prev = previousFocusRef.current
-      if (prev?.isConnected) prev.focus({ preventScroll: true })
     }
-  }, [open, closing, onClose])
+  }, [open, closing])
 
-  const presentation = open ? detectPresentation(activeView) : 'messages'
+  const presentation = open ? detectPresentation(activeView, host.rootElement, host.portalContainer) : 'messages'
 
   const orderedGroups = useMemo<ShortcutGroup[]>(() => {
     const baseGroups: ShortcutGroup[] = [
@@ -102,26 +154,12 @@ export function ShortcutCheatsheetModal({
         matchesViews: [],
         rows: [
           { id: 'cmdk', label: uiText('Global search & commands'), keys: [mod, 'K'], keywords: 'spotlight omni search find jump' },
-          { id: 'view-library', label: uiText('Switch to Library'), keys: [mod, '1'], keywords: 'library files workspace hosts storage' },
-          { id: 'view-bots', label: uiText('Switch to Bots'), keys: [mod, '2'], keywords: 'chat messages groups' },
-          { id: 'view-news', label: uiText('Switch to Channels'), keys: [mod, '3'], keywords: 'channels feeds news' },
+          { id: 'open-library', label: bi('Open Library (in Settings)', '打开资源库（设置中）'), keys: [mod, '⇧', 'L'], keywords: 'library files workspace hosts storage 资源库' },
+          { id: 'open-settings', label: uiText('Settings'), keys: [mod, ','], keywords: 'settings preferences schedules library 设置' },
           { id: 'nav-back', label: uiText('Navigate back'), keys: [mod, '['], keywords: 'history previous alt left' },
           { id: 'nav-fwd', label: uiText('Navigate forward'), keys: [mod, ']'], keywords: 'history next alt right' },
           { id: 'zen', label: uiText('Toggle focus mode'), keys: [mod, '⇧', '\\'], keywords: 'zen distraction free fullscreen' },
           { id: 'help', label: uiText('Keyboard shortcuts'), keys: [mod, '/'], keywords: 'help cheatsheet ?' },
-        ],
-      },
-      {
-        id: 'triage',
-        title: bi('Channels', '频道操作'),
-        icon: 'radio-tower',
-        matchesViews: ['news'],
-        rows: [
-          { id: 'jk', label: bi('Next / previous channel card', '下一张 / 上一张频道卡片'), keys: ['J', 'K'], keywords: 'feed scroll post news' },
-          { id: 'open-post', label: bi('Open or expand focused post', '打开详情或展开全文'), keys: ['Enter', 'O'], keywords: 'detail read more' },
-          { id: 'peek-post', label: bi('Quick Peek focused post', '原位侧滑速览情报'), keys: ['Space'], keywords: 'drawer preview peek' },
-          { id: 'save-post', label: bi('Bookmark channel article', '收藏 / 取消收藏频道文章'), keys: ['S'], keywords: 'star saved clips' },
-          { id: 'ask-bot', label: bi('Ask Bot to analyze post', '交由 Bot 深度解读'), keys: ['B'], keywords: 'ai assistant quote analyze' },
         ],
       },
       {
@@ -142,7 +180,7 @@ export function ShortcutCheatsheetModal({
         id: 'library',
         title: uiText('Library'),
         icon: 'library',
-        matchesViews: [],
+        matchesViews: ['library'],
         rows: [
           { id: 'quick-look', label: uiText('Quick Look selected file'), keys: ['Space'], keywords: 'preview pdf image asset' },
           { id: 'prov-peek', label: bi('Preview or open source link', '预览或跳转来源链接'), keys: [bi('Click', '单击'), `${mod}+Click`], keywords: 'aexus trace source backlink' },
@@ -154,12 +192,9 @@ export function ShortcutCheatsheetModal({
     ]
 
     if (presentation === 'library') {
-      return [baseGroups[3], baseGroups[0], baseGroups[2], baseGroups[1]]
+      return [baseGroups[2], baseGroups[0], baseGroups[1]]
     }
-    if (presentation === 'news') {
-      return [baseGroups[1], baseGroups[0], baseGroups[2], baseGroups[3]]
-    }
-    return [baseGroups[2], baseGroups[0], baseGroups[1], baseGroups[3]]
+    return [baseGroups[1], baseGroups[0], baseGroups[2]]
   }, [isZh, mod, presentation])
 
   const normalizedQuery = query.trim().toLowerCase()
@@ -181,10 +216,8 @@ export function ShortcutCheatsheetModal({
 
   if (!open) return null
 
-  const activeViewLabelEn =
-    presentation === 'library' ? 'Library' : presentation === 'news' ? 'Channels' : 'Bots'
-  const activeViewLabelZh =
-    presentation === 'library' ? uiText('Library') : presentation === 'news' ? uiText('Channels') : uiText('Bots')
+  const activeViewLabelEn = presentation === 'library' ? 'Library' : 'Bots'
+  const activeViewLabelZh = presentation === 'library' ? uiText('Library') : uiText('Bots')
 
   return (
     <div
@@ -195,13 +228,18 @@ export function ShortcutCheatsheetModal({
       }}
     >
       <section
+        ref={dialogRef}
         className="shortcuts-dialog"
         data-phase={closing ? 'exit' : undefined}
         data-active-presentation={presentation}
         role="dialog"
         aria-modal={closing ? undefined : true}
         aria-label={uiText('Keyboard shortcuts')}
-        style={{ width: 'min(740px, calc(100vw - 32px))', height: 'auto', maxHeight: 'min(640px, 100%)' }}
+        style={{
+          width: 'min(740px, calc(var(--aexus-vw, var(--web-vw, 100vw)) - 32px))',
+          height: 'auto',
+          maxHeight: 'min(640px, 100%)',
+        }}
       >
         <header className="shortcuts-header" style={{ flexWrap: 'wrap', gap: 10 }}>
           <span className="shortcuts-title">
@@ -347,8 +385,8 @@ export function ShortcutCheatsheetModal({
                       <div key={row.id} className="shortcuts-row" style={{ padding: '2.5px 6px' }}>
                         <dt>{row.label}</dt>
                         <dd>
-                          {row.keys.map((key) => (
-                            <kbd key={key}>{key}</kbd>
+                          {row.keys.map((key, idx) => (
+                            <kbd key={`${key}-${idx}`}>{key}</kbd>
                           ))}
                         </dd>
                       </div>

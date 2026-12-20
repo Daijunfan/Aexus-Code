@@ -60,7 +60,7 @@ function assertLegacyDirectoryIdle(legacyDir: string): void {
         `const s=require('node:net').connect(process.argv[1]);s.on('connect',()=>process.exit(0));s.on('error',()=>process.exit(1));setTimeout(()=>process.exit(2),1000)`,
         socket,
       ],
-      { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, timeout: 2000, stdio: 'ignore' },
+      { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, timeout: 2000, stdio: 'ignore', windowsHide: true },
     )
     if (probe.status !== 1) {
       throw new Error(`检测到旧服务仍在监听 ${socket}，请先停止旧版服务再重启以完成向 ~/.aexus-bot 的平滑迁移`)

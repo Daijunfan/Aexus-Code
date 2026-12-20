@@ -11,31 +11,31 @@ const root=path.resolve(import.meta.dirname,'..'),temp=fs.realpathSync(fs.mkdtem
 fs.symlinkSync(path.join(root,'node_modules'),path.join(temp,'node_modules'),'dir');fs.mkdirSync(out,{recursive:true});let f
 const report={passed:false,checks,providerCalls:0}
 try{
- for(const value of ['company','messages','plan',undefined])assert.equal(messageSourceView(value),value)
+ for(const value of ['library','messages','news','company','plan',undefined])assert.equal(messageSourceView(value),value)
  for(const value of [null,'Company','message','',{},['messages'],false])assert.throws(()=>messageSourceView(value),/sourceView/)
  const previous={text:'Same intent',clientMessageId:'frozen',viewId:'team-view',sourceView:'company'}
  assert.equal(reuseDraft({text:' Same intent '},previous).sourceView,'company');assert.equal(reuseDraft({text:'Same intent'},previous).clientMessageId,'frozen');assert.equal(reuseDraft({text:'Changed intent'},previous).sourceView,undefined);assert.notEqual(reuseDraft({text:'Changed intent'},previous).clientMessageId,'frozen')
  const entry=path.join(temp,'daemon.cjs');await build({entryPoints:[path.join(root,'src/main/daemon.ts')],outfile:entry,bundle:true,platform:'node',format:'cjs',packages:'external',define:{__AGENTS_PROJECT_ROOT__:JSON.stringify(root)},logLevel:'silent'});f=await fixtureCore({},entry)
  const rpc=async(cmd,args={},auth=null)=>{const value=await f.request(auth,cmd,args);assert.ok(value.ok,cmd+': '+value.error);return value.data},deny=async(cmd,args,pattern,auth=null)=>{const value=await f.request(auth,cmd,args);assert.equal(value.ok,false,cmd);if(pattern)assert.match(value.error,pattern);return value}
- const users=async id=>(await rpc('session.transcript',{employee:id})).items.filter(item=>item.role==='user'),hold=id=>fs.writeFileSync(path.join(f.control,id+'.hold-user'),''),release=id=>fs.rmSync(path.join(f.control,id+'.hold-user'),{force:true}),work=id=>JSON.parse(fs.readFileSync(path.join(f.control,id+'-work.json'),'utf8')).text,source=text=>{const match=text.match(/\[Aexus message source\]\n([^\n]+)/);return match?({Team:'company',Message:'messages',Mission:'plan'})[JSON.parse(match[1]).view]:undefined}
+ const users=async id=>(await rpc('session.transcript',{employee:id})).items.filter(item=>item.role==='user'),hold=id=>fs.writeFileSync(path.join(f.control,id+'.hold-user'),''),release=id=>fs.rmSync(path.join(f.control,id+'.hold-user'),{force:true}),work=id=>JSON.parse(fs.readFileSync(path.join(f.control,id+'-work.json'),'utf8')).text,source=text=>{const match=text.match(/\[Aexus message source\]\n([^\n]+)/);return match?({Agent:'company',Bots:'messages',Mission:'plan',Library:'library',News:'news'})[JSON.parse(match[1]).view]:undefined}
  const idle=id=>f.until(async()=>{const value=await f.status(id);return !value.busy&&(!value.sessionId||!(await rpc('session.queue',{id:value.sessionId})).length)},'native idle')
- await rpc('group.add',{name:'Source context'});const people={};for(const role of ['secretary','manager','governor','employee'])people[role]=await f.create(role,'Source context',role)
- const taskView=await rpc('team-view.create',{name:'Independent target scope',teams:['Source context']})
- for(const [role,person] of Object.entries(people))for(const origin of ['company','messages','plan']){
-  const text='SOURCE_'+role+'_'+origin,args={employee:person.id,text,sourceView:origin,clientMessageId:text,...(role==='governor'?{viewId:taskView.id}:{})};hold(person.id)
+ const people={};for(const role of ['secretary','manager','governor','employee'])people[role]=await f.create(role,role)
+ for(const [role,person] of Object.entries(people))for(const origin of ['library','messages','news','company','plan']){
+  const text='SOURCE_'+role+'_'+origin,args={employee:person.id,text,sourceView:origin,clientMessageId:text};hold(person.id)
   const receipt=await rpc('session.send',args);await f.until(()=>fs.existsSync(path.join(f.control,person.id+'-work.json'))&&work(person.id).includes(text),'captured native source')
-  assert.equal(source(work(person.id)),origin);assert.ok(!work(person.id).includes('[Aexus context update]'));const task=(await f.status(person.id)).currentTask;assert.equal(task.sourceView,origin);assert.equal(task.viewId,role==='governor'?taskView.id:undefined)
+  assert.equal(source(work(person.id)),origin);const task=(await f.status(person.id)).currentTask;assert.equal(task.sourceView,origin);assert.equal(task.viewId,undefined)
   if(origin==='messages')assert.ok(work(person.id).includes('"conversationType":"private"')&&work(person.id).includes('"replyVia":"direct.post"'))
+  else assert.ok(work(person.id).includes('"replyVia":"native"'))
   assert.ok(!work(person.id).includes('delivery contract'))
   assert.equal((await rpc('session.enqueue',args)).messageId,receipt.messageId);await deny('session.send',{...args,sourceView:origin==='company'?'messages':'company'},/different private message/)
   const item=(await users(person.id)).find(item=>item.text===text);assert.equal(item.sourceView,origin);assert.deepEqual(item.author,{kind:'operator'});assert.equal(item.text,text);assert.equal((await users(person.id)).filter(item=>item.text===text).length,1)
   release(person.id);await idle(person.id)
  }
- checks.push('All four roles receive independent Company/Messages/Plan context in actual native input; raw history, authors and Governor target view remain intact; changed-origin retries reject without duplicate work')
+ checks.push('All four roles receive independent Library/Bots/News and legacy context in actual native input; raw history and authors remain intact without changing execution scope; changed-origin retries reject without duplicate work')
  const person=people.secretary,worker=people.employee,block={employee:person.id,text:'SOURCE_QUEUE_BLOCKER',sourceView:'company'};hold(person.id);await rpc('session.send',block)
  const queued=await rpc('session.enqueue',{employee:person.id,text:'QUEUED_MESSAGES_ORIGIN',sourceView:'messages',clientMessageId:'queued-source'}),sessionId=(await f.status(person.id)).sessionId
  assert.equal((await rpc('session.queue',{id:sessionId})).find(item=>item.id===queued.queueId).sourceView,'messages')
- await rpc('view.select',{id:'plan'});release(person.id);await idle(person.id);assert.equal(source(work(person.id)),'messages');assert.equal((await users(person.id)).find(item=>item.text==='QUEUED_MESSAGES_ORIGIN').sourceView,'messages')
+ await rpc('view.select',{id:'news'});release(person.id);await idle(person.id);assert.equal(source(work(person.id)),'messages');assert.equal((await users(person.id)).find(item=>item.text==='QUEUED_MESSAGES_ORIGIN').sourceView,'messages')
  await rpc('view.select',{id:'messages'});await rpc('session.send',{employee:person.id,text:'NO_SOURCE_IS_UNKNOWN',clientMessageId:'unknown-source'});await idle(person.id);assert.equal(source(work(person.id)),'company');assert.equal((await users(person.id)).find(item=>item.text==='NO_SOURCE_IS_UNKNOWN').sourceView,undefined)
  await deny('session.send',{employee:person.id,text:'NO_SOURCE_IS_UNKNOWN',clientMessageId:'unknown-source',sourceView:'company'},/different private message/)
  const secretaryToken=await f.token(person.id),workerToken=await f.token(worker.id);await rpc('session.send',{employee:worker.id,text:'DELEGATION_DOES_NOT_INHERIT_SCREEN'},secretaryToken);await idle(worker.id);assert.equal(source(work(worker.id)),'company');assert.deepEqual((await users(worker.id)).at(-1).author,{kind:'agent',employeeId:person.id})

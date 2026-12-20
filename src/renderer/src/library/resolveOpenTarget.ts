@@ -3,6 +3,7 @@ import type { ChannelDownloadResult } from '../../../shared/channels';
 import type { LibrarySearchItem } from '../../../shared/library-api';
 import type { CloudHost } from '../../../shared/remote';
 import { api } from '../api';
+import { openHubEntity } from '../navigation/hubRouter';
 import { invalidateLibraryAssetRoot } from './libraryCache';
 import { lt } from './libraryText';
 import type { ShowToastFn } from './libraryTypes';
@@ -173,16 +174,9 @@ export async function openAssetNodeTarget(node: AssetNode, deps: OpenTargetDeps)
 export async function openSearchHitTarget(hit: LibrarySearchItem, deps: OpenTargetDeps): Promise<void> {
   if (hit.domain === 'conversations') {
     deps.clearSearch();
-    if (hit.employeeId) {
-      await deps.act('view.open', { kind: 'messages', employee: hit.employeeId });
-      return;
-    }
-    if (hit.conversation?.startsWith('group:')) {
-      await deps.act('view.open', { kind: 'messages', chatId: hit.conversation.slice(6) });
-      return;
-    }
-    if (hit.conversation?.startsWith('channel:')) {
-      await deps.act('view.open', { kind: 'messages', channelId: hit.conversation.slice(8) });
+    const conversation = hit.conversation || (hit.employeeId && 'employee:' + hit.employeeId);
+    if (conversation) {
+      await openHubEntity({ kind: 'chat', conversation, messageId: hit.messageId });
       return;
     }
   }

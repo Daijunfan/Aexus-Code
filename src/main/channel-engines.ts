@@ -4,7 +4,7 @@ import {createHash,randomUUID} from 'node:crypto'
 import {isIP} from 'node:net'
 import type {ChannelEngine,ChannelEngineInput,ChannelCollector,ChannelAvatarInput,ChannelConnection,ChannelSettings} from '../shared/channels'
 import {all,one,run,canonicalChannelId,type Row} from './channel-store'
-import {readStore} from './store'
+import {readStoreReadOnly} from './store'
 import {requestContext,isAppAdministrator} from './authorization'
 import {validatedChannelImage} from './channel-avatars'
 import {
@@ -26,7 +26,7 @@ import {
 const fail=(message:string,code='INVALID_CHANNEL_ENGINE',status=400)=>Object.assign(Error(message),{code,status})
 const text=(value:unknown,label:string,max=500)=>{if(typeof value!=='string'||!value.trim()||value.length>max)throw fail('Provide a valid '+label);return value.trim()}
 const fields=(value:Record<string,unknown>,keys:string[])=>{for(const key of Object.keys(value))if(value[key]!==undefined&&!keys.includes(key))throw fail('Unknown engine field: '+key)}
-const members=(id:string)=>{const row=one('SELECT admin_ids FROM channels WHERE id=?',id);if(!row)throw fail('Unknown news channel','CHANNEL_NOT_FOUND',404);const existing=new Set(readStore().sessions.filter(card=>!card.deleting).map(card=>card.id));return (JSON.parse(row.admin_ids) as string[]).filter(id=>existing.has(id))}
+const members=(id:string)=>{const row=one('SELECT admin_ids FROM channels WHERE id=?',id);if(!row)throw fail('Unknown news channel','CHANNEL_NOT_FOUND',404);const existing=new Set(readStoreReadOnly().sessions.filter(card=>!card.deleting).map(card=>card.id));return (JSON.parse(row.admin_ids) as string[]).filter(id=>existing.has(id))}
 
 /** Missing configuration is a legacy external connection, not a fabricated localhost deployment. */
 export function channelEngine(id:string):ChannelEngine{
@@ -66,7 +66,7 @@ export function storeChannelEngine(id:string,engine:ChannelEngineInput|ChannelEn
 export function syncEmployeeSources(id:string){
  const engine=channelEngine(id);if(engine.kind!=='employees')return
  run("UPDATE sources SET enabled=0 WHERE channel_id=? AND plugin='employee'",id)
- const store=readStore(),now=Date.now()
+ const store=readStoreReadOnly(),now=Date.now()
  for(const employeeId of engine.employeeIds){
   const employee=store.sessions.find(card=>card.id===employeeId)!,target='employee:'+id+':'+employeeId,sourceId='ns_'+createHash('sha256').update(target).digest('hex')
   run("INSERT INTO sources(id,plugin,target_id,locator,name,enabled,poll_seconds,channel_id,created_at,updated_at) VALUES(?,'employee',?,?,?,1,0,?,?,?) ON CONFLICT(plugin,target_id) DO UPDATE SET enabled=1,name=excluded.name,updated_at=excluded.updated_at",sourceId,target,'employee:'+employeeId,employee.title,id,now,now)

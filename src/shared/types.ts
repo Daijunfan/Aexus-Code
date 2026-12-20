@@ -203,7 +203,7 @@ export type Store = {
 
 /** One rendered piece of an assistant turn. */
 export type Block =
-  | { kind: 'text'; text: string;id?:string }
+  | { kind: 'text'; text: string;id?:string;phase?:'commentary'|'partial_answer'|'final_answer' }
   | { kind: 'thinking'; text: string; done: boolean;id?:string }
   | {
       kind: 'tool'

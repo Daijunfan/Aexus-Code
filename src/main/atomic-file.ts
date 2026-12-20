@@ -1,11 +1,12 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import {randomUUID} from 'node:crypto'
-import {ReadCache,fileVersion} from './read-cache'
+import {ReadCache,fileVersion,fileVersionFromLstat} from './read-cache'
 
-const validatedJson=new ReadCache<true>(512,64*1024)
+const validatedJson=new ReadCache<true>(4096,256*1024)
 type CachedJsonRecord={rawText?:string;parsed?:unknown;bytes:number;validators:WeakSet<Function>}
-const parsedJsonCache=new ReadCache<CachedJsonRecord>(96,48*1024*1024)
+// Keep small ledgers across a full inbox scan while retaining the existing byte budget.
+const parsedJsonCache=new ReadCache<CachedJsonRecord>(2048,48*1024*1024)
 const textSize=(text:string)=>Buffer.byteLength(text)
 const defaultValid=()=>true
 
@@ -22,11 +23,18 @@ export function deepFreeze<T>(value:T):T{
 
 const pendingAsyncFsync=new Map<string,ReturnType<typeof setTimeout>>()
 const flushHooks=new Set<()=>void>()
+const invalidationHooks=new Set<(file:string)=>void>()
 
 /** Register a synchronous pre-shutdown flush hook for coalesced in-memory writers. */
 export function registerFlushHook(fn:()=>void):()=>void{
   flushHooks.add(fn)
   return ()=>{flushHooks.delete(fn)}
+}
+
+/** Register an invalidation listener invoked whenever a cached JSON file is invalidated. */
+export function registerJsonInvalidationHook(fn:(file:string)=>void):()=>void{
+  invalidationHooks.add(fn)
+  return ()=>{invalidationHooks.delete(fn)}
 }
 
 export function scheduleBackgroundSync(file:string):void{
@@ -58,6 +66,9 @@ export function invalidateCachedJsonFile(file:string):void{
   clearBackgroundSync(prev)
   validatedJson.delete(prev)
   parsedJsonCache.delete(prev)
+  for(const hook of invalidationHooks){
+    try{hook(file)}catch{}
+  }
 }
 
 /** Flush any pending coalesced writes and background datasync operations synchronously before shutdown. */
@@ -84,7 +95,7 @@ export function atomicWrite(
   options: { mode?: number; dirMode?: number; fsync?: boolean | 'background'; allowSymlink?: boolean } = {},
 ) {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: options.dirMode ?? 0o700 })
-  if (!options.allowSymlink && fs.existsSync(file) && fs.lstatSync(file).isSymbolicLink()) {
+  if (!options.allowSymlink && fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) {
     throw Error('Refusing to overwrite symlink: ' + file)
   }
   const temp = `${file}.${randomUUID()}.tmp`
@@ -119,8 +130,9 @@ export function atomicWriteSerializedJson(
   preparsedFrozen?:unknown,
 ):string{
   fs.mkdirSync(path.dirname(file),{recursive:true,mode:0o700})
-  if(fs.existsSync(file)&&fs.lstatSync(file).isSymbolicLink())throw Error('Refusing a state-file symlink')
-  const temp=file+'.'+randomUUID()+'.tmp',old=file+'.previous',oldTemp=old+'.'+randomUUID()+'.tmp'
+  const initialStat=fs.lstatSync(file,{bigint:true,throwIfNoEntry:false})
+  if(initialStat?.isSymbolicLink())throw Error('Refusing a state-file symlink')
+  const temp=file+'.'+randomUUID()+'.tmp',old=file+'.previous',oldTemp=previous&&initialStat?old+'.'+randomUUID()+'.tmp':''
   try{
     const fd=fs.openSync(temp,'wx',0o600)
     try{
@@ -130,18 +142,13 @@ export function atomicWriteSerializedJson(
         fs.fsyncSync(fd)
       }
     }finally{fs.closeSync(fd)}
-    if(previous&&fs.existsSync(file)){
-      const oldVer=fileVersion(file)
-      validatedJson.get(
-        file,
-        oldVer,
-        ()=>{
-          const current=fs.readFileSync(file,'utf8')
-          JSON.parse(current)
-          return true
-        },
-        ()=>1,
-      )
+    if(previous&&initialStat){
+      const oldVer=fileVersionFromLstat(file,initialStat)
+      if(!isKnownValidJsonVersion(file,oldVer)){
+        const current=fs.readFileSync(file,'utf8')
+        JSON.parse(current)
+        validatedJson.set(file,oldVer,true,1)
+      }
       try{fs.linkSync(file,oldTemp)}catch{fs.copyFileSync(file,oldTemp,fs.constants.COPYFILE_EXCL)}
       fs.renameSync(oldTemp,old)
     }
@@ -156,7 +163,10 @@ export function atomicWriteSerializedJson(
       parsedJsonCache.set(file,newVer,{rawText:contentsWithNewline,parsed:undefined,bytes,validators:new WeakSet()},bytes)
     }
     return newVer
-  }finally{fs.rmSync(temp,{force:true});fs.rmSync(oldTemp,{force:true})}
+  }finally{
+    fs.rmSync(temp,{force:true})
+    if(oldTemp)fs.rmSync(oldTemp,{force:true})
+  }
 }
 
 /** Record an async atomic JSON write's resulting version in validation & lazy-parse caches. */
@@ -173,7 +183,7 @@ export function recordValidatedJsonWrite(file:string,newVer:string,contentsWithN
 
 /** Check whether `(file, ver)` is already known to contain valid JSON without reading bytes. */
 export function isKnownValidJsonVersion(file:string,ver:string):boolean{
-  return validatedJson.has(file,ver)
+  return validatedJson.has(file,ver)||parsedJsonCache.has(file,ver)
 }
 
 /** Mark `(file, ver)` as validated JSON. */

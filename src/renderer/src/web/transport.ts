@@ -1,5 +1,6 @@
 import { translate as uiText } from '../i18n'
 import type { AgentsApi } from '../api'
+import type { FileLocation } from '../../../shared/transfers'
 import { showPlugin, closePlugin, applyPluginState, synchronizePluginWindows } from './windows'
 import { chooseServerFolder } from './folders'
 import { flushPlugins } from '../plugins'
@@ -13,6 +14,8 @@ export type WebConnectionState = {
   error?: string
 }
 
+const MAX_CONFLICT_ROTATIONS = 6
+
 let csrf = ''
 let connection: WebConnectionState = { authenticated: false, connected: false, checking: true }
 let socket: WebSocket | undefined
@@ -20,27 +23,130 @@ let retry: ReturnType<typeof setTimeout> | undefined
 let webApi: AgentsApi | undefined
 let connectedBefore = false
 let lastEventSeq = 0
+let lastServerEpoch = ''
 let reconnectAttempt = 0
+let conflictRotateAttempt = 0
 let reconnectInflight = false
 
 const events = new Set<(event: Event) => void>()
 const ui = new Set<(request: any) => void>()
 const stateListeners = new Set<(state: WebConnectionState) => void>()
+const clientIdListeners = new Set<(clientId: string) => void>()
 
-const lifecycle = (window as any).agentsDesktopLifecycle as
-  | {
-      ready: () => void
-      onRequest: (fn: (value: any) => void) => () => void
-      answer: (value: any) => void
-      onVisibility: (fn: (value: any) => void) => () => void
+const lifecycle =
+  typeof window !== 'undefined'
+    ? ((window as any).agentsDesktopLifecycle as
+        | {
+            ready: () => void
+            onRequest: (fn: (value: any) => void) => () => void
+            answer: (value: any) => void
+            onVisibility: (fn: (value: any) => void) => () => void
+          }
+        | undefined)
+    : undefined
+
+function readStoredClientId(): string | null {
+  try {
+    return typeof sessionStorage !== 'undefined' ? sessionStorage.getItem('aexus-bot-client') : null
+  } catch {
+    return null
+  }
+}
+
+function writeStoredClientId(value: string): void {
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.setItem('aexus-bot-client', value)
     }
-  | undefined
+  } catch {
+    // Ignore storage quota or sandboxed storage errors
+  }
+}
 
-let clientId = sessionStorage.getItem('aexus-bot-client') ?? crypto.randomUUID()
-sessionStorage.setItem('aexus-bot-client', clientId)
+let clientId = readStoredClientId() ?? crypto.randomUUID()
+writeStoredClientId(clientId)
+
+export function getWebClientId(): string {
+  return clientId || readStoredClientId() || ''
+}
+
+export function onWebClientIdChange(fn: (clientId: string) => void): () => void {
+  clientIdListeners.add(fn)
+  return () => {
+    clientIdListeners.delete(fn)
+  }
+}
+
+function notifyClientIdChange(nextClientId: string): void {
+  for (const listener of [...clientIdListeners]) {
+    try {
+      listener(nextClientId)
+    } catch {
+      // Isolate listener errors from transport reconnect flow
+    }
+  }
+}
+
+export function nextEventSeqOnMessage(
+  currentSeq: number,
+  message: { type?: string; channel?: string; payload?: any; seq?: unknown; epoch?: unknown },
+  currentEpoch = '',
+): number {
+  const seq = message?.seq
+  if (typeof seq !== 'number' || !Number.isFinite(seq) || seq < 0) return currentSeq
+  const epochChanged =
+    typeof message.epoch === 'string' &&
+    message.epoch.length > 0 &&
+    currentEpoch.length > 0 &&
+    message.epoch !== currentEpoch
+  if (epochChanged) {
+    return seq
+  }
+  if (message.type === 'ready') {
+    if (seq < currentSeq) {
+      // Core server restarted (new eventSeq epoch); reset client cursor to server baseline.
+      return seq
+    }
+    return seq > currentSeq ? seq : currentSeq
+  }
+  if (message.channel === 'store:changed' && message.payload?.resync === true) {
+    return seq
+  }
+  return seq > currentSeq ? seq : currentSeq
+}
+
+export function getWebTransportDebugState(): {
+  lastEventSeq: number
+  lastServerEpoch: string
+  reconnectAttempt: number
+  conflictRotateAttempt: number
+  hasPendingRetry: boolean
+  connected: boolean
+  authenticated: boolean
+  clientId: string
+} {
+  return {
+    lastEventSeq,
+    lastServerEpoch,
+    reconnectAttempt,
+    conflictRotateAttempt,
+    hasPendingRetry: retry !== undefined,
+    connected: connection.connected,
+    authenticated: connection.authenticated,
+    clientId,
+  }
+}
+
+if (typeof window !== 'undefined') {
+  ;(window as any).__aexusWebTransportDebug = getWebTransportDebugState
+}
 
 function update(patch: Partial<WebConnectionState>): void {
   const authChanged = patch.authenticated !== undefined && patch.authenticated !== connection.authenticated
+  if (patch.authenticated === false) {
+    lastEventSeq = 0
+    lastServerEpoch = ''
+  }
   connection = { ...connection, ...patch }
   if (authChanged) {
     for (const listener of events) {
@@ -51,6 +157,24 @@ function update(patch: Partial<WebConnectionState>): void {
   for (const listener of stateListeners) listener(connection)
 }
 
+function dropLocalAuthState(extraPatch?: Partial<WebConnectionState>): void {
+  csrf = ''
+  lastEventSeq = 0
+  lastServerEpoch = ''
+  reconnectAttempt = 0
+  conflictRotateAttempt = 0
+  const activeSocket = socket
+  socket = undefined
+  try {
+    activeSocket?.close()
+  } catch {
+    // Ignore close errors on torn-down sockets
+  }
+  clearTimeout(retry)
+  retry = undefined
+  update({ authenticated: false, connected: false, error: undefined, ...extraPatch })
+}
+
 export function onWebState(listener: (state: WebConnectionState) => void): () => void {
   stateListeners.add(listener)
   listener(connection)
@@ -59,16 +183,60 @@ export function onWebState(listener: (state: WebConnectionState) => void): () =>
   }
 }
 
+export function buildWebDownloadUrl(
+  from: FileLocation | { asset?: string; path: string; [key: string]: unknown } | string | URL,
+): string {
+  const activeClient = getWebClientId()
+  const base = typeof location !== 'undefined' ? location.href : 'http://localhost/'
+  if (typeof from === 'string' || from instanceof URL) {
+    const url = new URL(from instanceof URL ? from.href : from, base)
+    if (activeClient) url.searchParams.set('client', activeClient)
+    return url.href
+  }
+  const url = new URL('/api/download', base)
+  url.searchParams.set('from', JSON.stringify(from))
+  if (activeClient) url.searchParams.set('client', activeClient)
+  return url.href
+}
+
+export async function fetchWebAuthorized(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
+  const response = await fetch(input instanceof URL ? input.href : input, {
+    credentials: 'same-origin',
+    ...init,
+  })
+  if (response.status === 401) {
+    dropLocalAuthState()
+  }
+  return response
+}
+
+export async function downloadWebAsset(from: {
+  asset?: string
+  path: string
+  [key: string]: unknown
+}): Promise<Uint8Array> {
+  const response = await fetchWebAuthorized(buildWebDownloadUrl(from))
+  if (!response.ok) {
+    throw Object.assign(new Error(`HTTP ${response.status}`), { status: response.status })
+  }
+  return new Uint8Array(await response.arrayBuffer())
+}
+
 async function request(url: string, options: RequestInit = {}): Promise<any> {
   const response = await fetch(url, { ...options, credentials: 'same-origin' })
   let reply: any
   try {
     reply = await response.json()
   } catch {
+    if (response.status === 401) {
+      dropLocalAuthState()
+    }
     throw Error(uiText('The Core returned an invalid response'))
   }
   if (!response.ok || reply.ok === false) {
-    if (response.status === 401) update({ authenticated: false, connected: false })
+    if (response.status === 401) {
+      dropLocalAuthState()
+    }
     throw Object.assign(Error(reply.error ?? uiText('Request failed')), {
       code: reply.code,
       status: response.status,
@@ -77,8 +245,9 @@ async function request(url: string, options: RequestInit = {}): Promise<any> {
   return reply.data
 }
 
-function dispatchIncomingEvent(item: { channel: string; payload: any; seq?: number }): void {
-  if (typeof item.seq === 'number' && item.seq > lastEventSeq) lastEventSeq = item.seq
+function dispatchIncomingEvent(item: { channel: string; payload: any; seq?: number; epoch?: string }): void {
+  lastEventSeq = nextEventSeqOnMessage(lastEventSeq, item, lastServerEpoch)
+  if (typeof item.epoch === 'string' && item.epoch) lastServerEpoch = item.epoch
   if (item.channel === 'plugin:windows' && webApi) synchronizePluginWindows(item.payload, webApi)
   for (const listener of events) listener(item)
 }
@@ -88,16 +257,25 @@ async function probeAndConnect(): Promise<void> {
   if (socket?.readyState === WebSocket.OPEN || socket?.readyState === WebSocket.CONNECTING) return
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return
   reconnectInflight = true
+  let bootstrapOk = false
   try {
     const data = await request('/api/bootstrap')
+    if (!connection.authenticated) return
     csrf = data.csrf
     update({ authenticated: true, server: data.server })
+    bootstrapOk = true
   } catch {
-    // Bootstrap turns expired/restarted server sessions into a login prompt. No task is replayed.
+    // 401 transitions connection.authenticated -> false in request().
+    // Transient network/5xx errors keep authenticated === true and schedule backoff below.
   } finally {
     reconnectInflight = false
   }
-  if (connection.authenticated) connect()
+  if (!connection.authenticated) return
+  if (bootstrapOk) {
+    connect()
+  } else {
+    scheduleReconnect()
+  }
 }
 
 function scheduleReconnect(): void {
@@ -117,6 +295,7 @@ export function reconnectWebNow(): void {
   clearTimeout(retry)
   retry = undefined
   reconnectAttempt = 0
+  conflictRotateAttempt = 0
   void probeAndConnect()
 }
 
@@ -143,6 +322,7 @@ function connect(): void {
   url.searchParams.set('client', clientId)
   url.searchParams.set('batch', '1')
   if (lastEventSeq > 0) url.searchParams.set('since', String(lastEventSeq))
+  if (lastServerEpoch) url.searchParams.set('epoch', lastServerEpoch)
   const current = new WebSocket(url)
   socket = current
   current.onmessage = (event) => {
@@ -154,7 +334,9 @@ function connect(): void {
     }
     if (value.type === 'ready') {
       reconnectAttempt = 0
-      if (typeof value.seq === 'number' && value.seq > lastEventSeq) lastEventSeq = value.seq
+      conflictRotateAttempt = 0
+      lastEventSeq = nextEventSeqOnMessage(lastEventSeq, value, lastServerEpoch)
+      if (typeof value.epoch === 'string' && value.epoch) lastServerEpoch = value.epoch
       const reconnect = connectedBefore
       connectedBefore = true
       update({ connected: true, error: undefined })
@@ -163,7 +345,8 @@ function connect(): void {
       }
     } else if (value.type === 'events' && Array.isArray(value.events)) {
       for (const item of value.events) dispatchIncomingEvent(item)
-      if (typeof value.seq === 'number' && value.seq > lastEventSeq) lastEventSeq = value.seq
+      lastEventSeq = nextEventSeqOnMessage(lastEventSeq, value, lastServerEpoch)
+      if (typeof value.epoch === 'string' && value.epoch) lastServerEpoch = value.epoch
     } else if (value.type === 'event') {
       dispatchIncomingEvent(value)
     } else if (value.type === 'ui:request') {
@@ -175,16 +358,32 @@ function connect(): void {
     socket = undefined
     update({ connected: false })
     if (event.code === 4001) {
-      csrf = ''
-      lastEventSeq = 0
-      reconnectAttempt = 0
-      update({ authenticated: false })
+      dropLocalAuthState()
       return
     }
     if (event.code === 4000) {
+      if (!connection.authenticated) return
+      if (conflictRotateAttempt >= MAX_CONFLICT_ROTATIONS) {
+        clearTimeout(retry)
+        retry = undefined
+        update({
+          connected: false,
+          error: uiText('Unable to establish a unique Web client session. Click reconnect to retry.'),
+        })
+        return
+      }
       clientId = crypto.randomUUID()
-      sessionStorage.setItem('aexus-bot-client', clientId)
-      connect()
+      writeStoredClientId(clientId)
+      notifyClientIdChange(clientId)
+      clearTimeout(retry)
+      const delay =
+        Math.min(15000, 250 * Math.pow(2, conflictRotateAttempt)) + Math.floor(Math.random() * 200)
+      conflictRotateAttempt++
+      reconnectAttempt++
+      retry = setTimeout(() => {
+        retry = undefined
+        if (connection.authenticated) connect()
+      }, delay)
       return
     }
     if (connection.authenticated) {
@@ -203,12 +402,16 @@ export function initializeWeb(): Promise<void> {
       update({ authenticated: true, checking: false, server: data.server })
       connect()
     } catch {
-      update({ authenticated: false, checking: false })
+      dropLocalAuthState({ checking: false })
     }
   })())
 }
 
 export async function loginWeb(token: string): Promise<void> {
+  clearTimeout(retry)
+  retry = undefined
+  reconnectAttempt = 0
+  conflictRotateAttempt = 0
   const result = await request('/api/login', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -221,13 +424,20 @@ export async function loginWeb(token: string): Promise<void> {
 }
 
 export async function logoutWeb(): Promise<void> {
-  await flushPlugins()
-  await request('/api/logout', { method: 'POST', headers: headers(), body: '{}' })
-  csrf = ''
-  socket?.close()
-  clearTimeout(retry)
-  retry = undefined
-  update({ authenticated: false, connected: false })
+  try {
+    try {
+      await flushPlugins()
+    } catch {
+      // Do not trap sign-out if a plugin or dirty editor fails to flush while offline.
+    }
+    try {
+      await request('/api/logout', { method: 'POST', headers: headers(), body: '{}' })
+    } catch {
+      // Local auth state is still cleared in finally when server is unreachable.
+    }
+  } finally {
+    dropLocalAuthState()
+  }
 }
 
 const headers = () => ({
@@ -314,7 +524,9 @@ export function createWebApi(): AgentsApi {
     },
     async openExternal(value) {
       const url = new URL(value)
-      if (!['http:', 'https:'].includes(url.protocol)) throw Error('Only HTTP(S) links are supported')
+      if (!['http:', 'https:', 'mailto:'].includes(url.protocol)) {
+        throw Error('Only HTTP(S) or mailto links are supported')
+      }
       window.open(url.href, '_blank', 'noopener,noreferrer')
     },
   }

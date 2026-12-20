@@ -5,7 +5,7 @@ import assert from 'node:assert/strict'
 import {fixtureCore} from './fixtures/headless-core.mjs'
 const f=await fixtureCore(),rpc=async(cmd,args={},token=null)=>{const r=await f.request(token,cmd,args);assert.ok(r.ok,cmd+': '+r.error);return r.data},deny=async(cmd,args={},token=null)=>{const r=await f.request(token,cmd,args);assert.equal(r.ok,false,cmd+' must reject');return r}
 try{
- await f.cli('group','add','Readers');const reader=await f.create('Reader','Readers'),token=await f.token(reader.id),source=await rpc('channel.source-add',{plugin:'x',locator:'@batchfixture'}),id=source.channelId
+ const reader=await f.create('Reader'),token=await f.token(reader.id),source=await rpc('channel.source-add',{plugin:'x',locator:'@batchfixture'}),id=source.channelId
  const access=await rpc('channel.access',{id});await rpc('channel.access',{id,employeeIds:[reader.id],expectedRevision:access.revision})
  const ids=[];for(let i=0;i<110;i++)ids.push((await rpc('channel.publish',{sourceId:source.id,externalId:'count-'+i,publishedAt:Date.now()-i,title:'Frontier '+i,body:'Full source '+i})).id)
  const page=await rpc('channel.fetch-text',{id,limit:100},token),next=await rpc('channel.fetch-text',{id,limit:100,cursor:page.nextCursor},token)

@@ -3,8 +3,8 @@ import {createPortal} from 'react-dom'
 import {translate as t,useI18n} from '../i18n'
 import {useDialogFocus} from '../office/useDialogFocus'
 import {useSurfaceMotion} from '../chat/surfaceMotion'
-import {isSurfaceNodeActive} from './TeamViews'
-import {hasVisibleFloatingMenu} from '../chat/useMessageSurfaceVisible'
+import {hasVisibleFloatingMenu,isSurfaceNodeActive} from '../chat/useMessageSurfaceVisible'
+import {resolveScopedRoot,useHostRootElement,usePortalContainer} from '../runtime/hostContext'
 import {Icon} from './Icon'
 import '../styles/message-workspace.css'
 
@@ -13,16 +13,19 @@ export type MessageWorkspaceNavLayout='sidebar'|'tabs'
 
 type Props=Omit<HTMLAttributes<HTMLElement>,'title'|'children'>&{title:string;label?:string;subtitle?:string;icon?:string|ReactNode;className?:string;style?:CSSProperties;closeLabel?:string;onClose:()=>void;closeDisabled?:boolean;busy?:boolean;dirty?:boolean;compact?:boolean;size?:MessageWorkspaceSize;navLayout?:MessageWorkspaceNavLayout;navigation?:ReactNode;actions?:ReactNode;footer?:ReactNode;scroll?:boolean;initialFocus?:string;children:ReactNode}
 
-function isWorkspaceHostActive(hostParent:HTMLElement|null|undefined):boolean{
+function isWorkspaceHostActive(hostParent:HTMLElement|null|undefined,scopeRoot?:HTMLElement|null):boolean{
  if(typeof document==='undefined')return false
+ const root=scopeRoot??resolveScopedRoot(hostParent)
+ if(root.dataset.hostVisible==='false')return false
  if(hostParent)return isSurfaceNodeActive(hostParent)
- const presentation=document.documentElement.dataset.presentation
+ const presentation=root.dataset.presentation
  return !presentation||presentation==='messages'
 }
 
 /** One predictable surface for Message tools. Feature state and Core policy stay with the caller. */
 export function MessageWorkspace({title,label=title,subtitle,icon='comment-discussion',className='',style,closeLabel,onClose,closeDisabled=false,busy=false,dirty=false,compact=false,size,navLayout='sidebar',navigation,actions,footer,scroll=true,initialFocus,children,...attributes}:Props){
  useI18n()
+ const portalTarget=usePortalContainer(),hostRoot=useHostRootElement()
  const resolvedSize:MessageWorkspaceSize=size??(compact?'md':'xl')
  const isCompactChrome=resolvedSize!=='xl'
  const id='message-workspace-'+useId().replace(/:/g,''),surface=useSurfaceMotion<HTMLElement>('dialog')
@@ -30,13 +33,16 @@ export function MessageWorkspace({title,label=title,subtitle,icon='comment-discu
  const openerRef=useRef<HTMLElement|null>(typeof document!=='undefined'?document.activeElement as HTMLElement|null:null)
  const onCloseRef=useRef(onClose);onCloseRef.current=onClose
  const closedBySurfaceRef=useRef(false)
- const initialPresentationRef=useRef<string|undefined>(typeof document!=='undefined'?document.documentElement.dataset.presentation:undefined)
+ const initialPresentationRef=useRef<string|undefined>(undefined)
+ const capturedInitialRef=useRef(false)
  const [surfaceActive,setSurfaceActive]=useState(true)
  useLayoutEffect(()=>{
+  const scopeRoot=hostRoot??resolveScopedRoot(hostProbeRef.current)
+  if(!capturedInitialRef.current){capturedInitialRef.current=true;initialPresentationRef.current=scopeRoot.dataset.presentation}
   const check=()=>{
    const hostParent=hostProbeRef.current?.parentElement
-   const presentation=typeof document!=='undefined'?document.documentElement.dataset.presentation:undefined
-   const activeNow=isWorkspaceHostActive(hostParent)&&!(hostParent&&!hostParent.closest('.message-view')&&initialPresentationRef.current&&presentation&&presentation!==initialPresentationRef.current)
+   const presentation=scopeRoot.dataset.presentation
+   const activeNow=isWorkspaceHostActive(hostParent,scopeRoot)&&!(hostParent&&!hostParent.closest('.message-view')&&initialPresentationRef.current&&presentation&&presentation!==initialPresentationRef.current)
    setSurfaceActive(activeNow)
    if(!activeNow&&!closedBySurfaceRef.current){
     closedBySurfaceRef.current=true
@@ -48,15 +54,15 @@ export function MessageWorkspace({title,label=title,subtitle,icon='comment-discu
   check()
   const observer=typeof MutationObserver!=='undefined'?new MutationObserver(check):null
   if(observer&&typeof document!=='undefined'){
-   observer.observe(document.documentElement,{attributes:true,attributeFilter:['data-presentation']})
-   for(let cur:HTMLElement|null=hostProbeRef.current?.parentElement??null;cur&&cur!==document.documentElement;cur=cur.parentElement){
+   observer.observe(scopeRoot,{attributes:true,attributeFilter:['data-presentation','data-host-visible']})
+   for(let cur:HTMLElement|null=hostProbeRef.current?.parentElement??null;cur&&cur!==scopeRoot&&cur!==document.documentElement;cur=cur.parentElement){
     observer.observe(cur,{attributes:true,attributeFilter:['hidden','inert','data-view-frozen','style']})
    }
   }
   return()=>{
    observer?.disconnect()
   }
- },[])
+ },[hostRoot])
  useDialogFocus(
   '#'+id,
   surfaceActive,
@@ -71,15 +77,17 @@ export function MessageWorkspace({title,label=title,subtitle,icon='comment-discu
   if(!surfaceActive)return
   const key=(event:KeyboardEvent)=>{
    if(event.key!=='Escape'||event.defaultPrevented||event.isComposing||event.keyCode===229)return
-   if(!isWorkspaceHostActive(hostProbeRef.current?.parentElement))return
+   const scopeRoot=hostRoot??resolveScopedRoot(hostProbeRef.current)
+   if(!isWorkspaceHostActive(hostProbeRef.current?.parentElement,scopeRoot))return
    if(surface.current?.querySelector('.picker .ctl.open, .picker > .menu')||hasVisibleFloatingMenu())return
-   if(document.querySelector('.cmdk-backdrop, .spotlight-backdrop:not([hidden]), .spotlight-dialog[aria-modal="true"], .shortcuts-dialog[aria-modal="true"]'))return
-   const top=[...document.querySelectorAll<HTMLElement>('[aria-modal="true"]')].filter(el=>isSurfaceNodeActive(el)&&!el.closest('[aria-hidden="true"]')&&getComputedStyle(el).visibility!=='hidden'&&el.getBoundingClientRect().height>0).at(-1)
+   const queryInScope=<T extends Element>(sel:string):T[]=>{const out=[...scopeRoot.querySelectorAll<T>(sel)];if(portalTarget&&!scopeRoot.contains(portalTarget))for(const item of portalTarget.querySelectorAll<T>(sel))if(!out.includes(item))out.push(item);return out}
+   if(queryInScope('.cmdk-backdrop, .spotlight-backdrop:not([hidden]), .spotlight-dialog[aria-modal="true"], .shortcuts-dialog[aria-modal="true"]').length>0)return
+   const top=queryInScope<HTMLElement>('[aria-modal="true"]').filter(el=>isSurfaceNodeActive(el)&&!el.closest('[aria-hidden="true"]')&&getComputedStyle(el).visibility!=='hidden'&&el.getBoundingClientRect().height>0).at(-1)
    if(top?.id!==id)return
    event.preventDefault();event.stopPropagation();if(!busy&&!closeDisabled)onClose()
   }
   window.addEventListener('keydown',key);return()=>window.removeEventListener('keydown',key)
- },[surfaceActive,id,busy,closeDisabled,onClose])
+ },[surfaceActive,id,busy,closeDisabled,onClose,hostRoot,portalTarget])
  return <><span ref={hostProbeRef} hidden data-workspace-host-probe="true" aria-hidden="true"/>{surfaceActive?createPortal(<div className="message-workspace-overlay">
   <div className="message-workspace-backdrop" onClick={close}/>
   <section {...attributes} ref={surface} id={id} data-size={resolvedSize} data-nav-layout={navLayout} className={'message-workspace '+className+' is-size-'+resolvedSize+(isCompactChrome?' is-compact':'')+(navLayout==='tabs'?' has-tabs-nav':'')} style={style} role="dialog" aria-modal="true" aria-label={label} aria-busy={busy}>
@@ -95,7 +103,7 @@ export function MessageWorkspace({title,label=title,subtitle,icon='comment-discu
    </div>
    {footer&&<footer className="message-workspace-footer">{footer}</footer>}
   </section>
- </div>,document.body):null}</>
+ </div>,portalTarget):null}</>
 }
 
 export type MessageWorkspaceSection={id:string;label:string;icon:string|ReactNode;count?:number}

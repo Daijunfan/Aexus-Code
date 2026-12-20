@@ -9,11 +9,19 @@ import {quoteShape} from '../shared/message-quotes'
 import {atomicJson,readJson} from './atomic-file'
 import {authorize,requestContext} from './authorization'
 import {assertEmployeeReady} from './initialization-state'
-import {readStore} from './store'
+import {readStoreReadOnly} from './store'
 
 export type PrivateSendReceipt={sent:true;status:'accepted'|'queued';employeeId:string;clientMessageId:string;messageId?:string;queueId?:string;id?:string}
 type Receipt={principal:PrincipalRef;clientMessageId:string;fingerprint:string;sourceView?:MessageSourceView|null;phase:'preparing'|'rejected'|'queued'|'dispatching'|'accepted'|'interrupted';boot:string;createdAt:number;messageId?:string;queueId?:string;error?:string}
-export type PrivateSendAttempt={readonly directMessageId?:string;readonly queueId?:string;queued:(id:string)=>void;dispatching:(id:string)=>void;accepted:(id:string)=>void;failed:(error:unknown)=>void;interrupted:(reason:string)=>void}
+export type PrivateSendReceiptPhase=Receipt['phase']
+export type PrivateSendAttempt={readonly directMessageId?:string;readonly queueId?:string;readonly phase?:PrivateSendReceiptPhase;queued:(id:string)=>void;dispatching:(id:string)=>void;accepted:(id:string)=>void;failed:(error:unknown)=>void;interrupted:(reason:string)=>void}
+export const isPrivateSendInterruptedError=(error:unknown):boolean=>(error as {code?:string})?.code==='PRIVATE_SEND_INTERRUPTED'
+export function markPreDispatchSendError<T>(error:T,committed=false):T{
+ if(error&&(typeof error==='object'||typeof error==='function')){
+  Object.defineProperty(error,'nativeDispatchCommitted',{value:committed,enumerable:false,configurable:true})
+ }
+ return error
+}
 type QueueCheck=(employeeId:string,queueId:string)=>boolean
 const boot=randomUUID(),active=new SingleFlight<PrivateSendReceipt>()
 const failure=(message:string,code:'PRIVATE_SEND_UNCERTAIN'|'PRIVATE_SEND_INTERRUPTED')=>Object.assign(Error(message),{code})
@@ -25,7 +33,7 @@ const identify=(employeeId:string,clientMessageId:unknown)=>{
  return {employeeId,clientMessageId,principal,key,activeKey:employeeId+'/'+key}
 }
 function readable(employeeId:string){
- if(!readStore().sessions.some(card=>card.id===employeeId&&!card.deleting))throw Error('Unknown employee conversation')
+ if(!readStoreReadOnly().sessions.some(card=>card.id===employeeId&&!card.deleting))throw Error('Unknown employee conversation')
  authorize('session.send',{id:employeeId},employeeId);assertEmployeeReady(employeeId)
 }
 function confirmation(employeeId:string,record:Receipt,queued:QueueCheck):PrivateSendReceipt{
@@ -59,10 +67,23 @@ export async function withPrivateSendReceipt(employeeId:string,args:Record<strin
  save({})
  const attempt:PrivateSendAttempt={
   get queueId(){return record.queueId},
+  get phase(){return record.phase},
   queued:queueId=>save({phase:'queued',queueId}),
   dispatching:messageId=>save({phase:'dispatching',messageId}),
   accepted:messageId=>save({phase:'accepted',messageId}),
-  failed:error=>{if(record.phase==='accepted'||record.phase==='interrupted')return;save({phase:record.phase==='preparing'?'rejected':record.phase==='queued'?'interrupted':'dispatching',error:String((error as Error)?.message??error).slice(0,1000)})},
+  failed:error=>{
+   if(record.phase==='accepted'||record.phase==='interrupted')return
+   const preCommit=(error as {nativeDispatchCommitted?:boolean})?.nativeDispatchCommitted===false
+   const nextPhase:Receipt['phase']=
+    record.phase==='preparing'
+     ? 'rejected'
+     : record.phase==='queued'
+      ? 'interrupted'
+      : record.phase==='dispatching'&&preCommit
+       ? (record.queueId?'interrupted':'rejected')
+       : 'dispatching'
+   save({phase:nextPhase,error:String((error as Error)?.message??error).slice(0,1000)})
+  },
   interrupted:reason=>{if(record.phase==='preparing'||record.phase==='queued')save({phase:'interrupted',error:reason})}
  }
  const promise=active.run(identity.activeKey,async()=>{try{await work(attempt);return confirmation(employeeId,record,queued)}catch(error){attempt.failed(error);throw error}})

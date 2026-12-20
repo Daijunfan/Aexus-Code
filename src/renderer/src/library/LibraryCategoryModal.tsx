@@ -1,12 +1,18 @@
+import '../styles/library-modals.css';
+import '../styles/settings-library-craft.css';
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Check, Search, Trash2, X } from 'lucide-react';
 import type { LibraryCategory } from '../../../shared/preferences';
 import type { Store } from '../../../shared/types';
+import { hasVisibleFloatingMenu } from '../chat/useMessageSurfaceVisible';
 import { BotGroupAvatar } from '../components/bots/BotGroupAvatar';
 import { ChannelAvatar } from '../components/ChannelAvatar';
 import { EmployeePortrait } from '../components/EmployeePortrait';
 import { GroupAvatar } from '../components/GroupAvatar';
 import { Icon } from '../components/Icon';
+import { activeDialog, isEmbeddedKeyInScope, useDialogFocus } from '../office/useDialogFocus';
+import { resolveScopedRoot, useHostRuntime, usePortalContainer } from '../runtime/hostContext';
 import { lt, useI18n } from './libraryText';
 import { renderHostOSIcon, varietyIcon, type ShelfFolderCard } from './libraryViewModel';
 
@@ -36,12 +42,23 @@ export const LibraryCategoryModal = memo(function LibraryCategoryModal({
   onDelete,
 }: LibraryCategoryModalProps) {
   useI18n();
+  const host = useHostRuntime();
+  const portalContainer = usePortalContainer();
   const [name, setName] = useState('');
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [query, setQuery] = useState('');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
+  const formRef = useRef<HTMLFormElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+
+  useDialogFocus(
+    '.library-category-modal',
+    open,
+    undefined,
+    '[data-library-category-name="true"]',
+    formRef,
+  );
 
   const sessionStore = useMemo(
     () => ({ sessions: Array.from(employeesById.values()) }),
@@ -55,21 +72,58 @@ export const LibraryCategoryModal = memo(function LibraryCategoryModal({
     setQuery('');
     setError('');
     setSaving(false);
-    const frame = requestAnimationFrame(() => inputRef.current?.focus());
-    return () => cancelAnimationFrame(frame);
-  }, [open, initialCategory, initialItemIds]);
+    const scopeRoot = host.rootElement ?? resolveScopedRoot(formRef.current);
+    if (host.visible !== false && scopeRoot?.dataset?.hostVisible !== 'false') {
+      const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+      const inExternalSibling =
+        scopeRoot?.dataset?.hostMode === 'embedded' &&
+        activeEl &&
+        activeEl !== document.documentElement &&
+        !(activeEl instanceof HTMLElement && activeEl.tagName === 'BODY') &&
+        !scopeRoot.contains(activeEl) &&
+        !portalContainer?.contains(activeEl);
+      if (!inExternalSibling) {
+        inputRef.current?.focus({ preventScroll: true });
+      }
+    }
+  }, [open, initialCategory, initialItemIds, host.rootElement, host.visible, portalContainer]);
 
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        onClose();
+      if (
+        event.key !== 'Escape' ||
+        event.defaultPrevented ||
+        event.isComposing ||
+        event.keyCode === 229 ||
+        saving
+      ) {
+        return;
       }
+      if (host.visible === false) return;
+      const dialogEl = formRef.current;
+      const scopeRoot = host.rootElement ?? resolveScopedRoot(dialogEl);
+      const portalRoot = host.portalContainer ?? portalContainer;
+      const topDialog = activeDialog(dialogEl ?? scopeRoot);
+      const isTopModal = Boolean(dialogEl?.isConnected && (!topDialog || topDialog === dialogEl));
+      if (!isEmbeddedKeyInScope(event, scopeRoot, portalRoot, isTopModal)) return;
+      if (topDialog && dialogEl && topDialog !== dialogEl) return;
+      if (hasVisibleFloatingMenu(dialogEl ?? scopeRoot)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      onClose();
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, onClose]);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [
+    open,
+    saving,
+    onClose,
+    host.visible,
+    host.rootElement,
+    host.portalContainer,
+    portalContainer,
+  ]);
 
   const filteredCards = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -128,7 +182,7 @@ export const LibraryCategoryModal = memo(function LibraryCategoryModal({
     }
   };
 
-  return (
+  return createPortal(
     <div
       className="library-modal-backdrop library-category-modal-backdrop"
       role="presentation"
@@ -137,6 +191,7 @@ export const LibraryCategoryModal = memo(function LibraryCategoryModal({
       }}
     >
       <form
+        ref={formRef}
         className="library-category-modal"
         role="dialog"
         aria-modal="true"
@@ -220,7 +275,7 @@ export const LibraryCategoryModal = memo(function LibraryCategoryModal({
                     ) : card.host ? (
                       renderHostOSIcon(card.host)
                     ) : emp ? (
-                      <EmployeePortrait employeeId={emp.id} avatar={emp.avatar} color={emp.color} />
+                      <EmployeePortrait employeeId={emp.id} engine={emp.engine} avatar={emp.avatar} color={emp.color} />
                     ) : card.group?.bot ? (
                       <BotGroupAvatar group={card.group} />
                     ) : card.group ? (
@@ -290,6 +345,7 @@ export const LibraryCategoryModal = memo(function LibraryCategoryModal({
           </div>
         </footer>
       </form>
-    </div>
+    </div>,
+    portalContainer,
   );
 });

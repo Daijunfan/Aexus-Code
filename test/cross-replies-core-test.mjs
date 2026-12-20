@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import {fixtureCore} from './fixtures/headless-core.mjs'
 const f=await fixtureCore(),rpc=async(cmd,args)=>{const result=await f.request(null,cmd,args);assert.ok(result.ok,result.error);return result.data},rpcAs=async(token,cmd,args)=>{const result=await f.request(token,cmd,args);assert.ok(result.ok,result.error);return result.data},history=async id=>(await f.cli('session','transcript','--employee',id)).items
 try{
- await f.cli('group','add','Studio');const a=await f.create('Aster','Studio'),b=await f.create('Rowan','Studio'),manager=await f.create('Lead','Studio','manager'),governor=await f.create('Governor','Studio','governor'),at=await f.token(a.id)
+ const a=await f.create('Aster'),b=await f.create('Rowan'),manager=await f.create('Lead','manager'),governor=await f.create('Governor','governor'),at=await f.token(a.id)
  // Team keeps the native answer; Message references resolve only against published Direct rows.
  fs.writeFileSync(path.join(f.control,a.id+'.reply.txt'),'A **clear** thought is worth sharing.');await f.cli('session','send','--employee',a.id,'--text','Start the source.');await f.until(async()=>!(await f.status(a.id)).busy,'source reply')
  const published=await rpcAs(at,'direct.post',{text:'A **clear** thought is worth sharing.',clientMessageId:'cross-source'}),original={id:published.id},source='employee:'+a.id,quote={text:'clear thought',offset:2}

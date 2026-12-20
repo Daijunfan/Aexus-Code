@@ -1,6 +1,6 @@
 import {join} from 'node:path'
 import {atomicJson,readJson} from './atomic-file'
-import {reconcileGroupUnread,catalog,catalogReadOnly,directory,indexFile,messagesReadOnly,saveChatMessages,emitChatChange} from './chat-group-store'
+import {reconcileGroupUnread,catalogReadOnly,directory,messagesReadOnly,mutateCatalogGroup,saveChatMessages,emitChatChange} from './chat-group-store'
 import {requireConversation,auditConversation} from './conversation-policy'
 import {requestContext} from './request-context'
 import {groupDetails} from '../shared/group-collaboration'
@@ -9,7 +9,7 @@ import {canReadGroupMessage,groupMessagePreview,projectGroupQuote,visibleGroupMe
 
 type Removal={message:ChatMessage;deletedAt:number;revision:number;reason:'manual'|'retention';restoredAt?:number}
 const file=(id:string)=>join(directory,id+'-removed.json')
-function refreshPreview(id:string){const store=catalog(),group=store.groups.find(value=>value.id===id),all=messagesReadOnly(id),last=all.at(-1);if(group&&last){reconcileGroupUnread(group,all);group.lastMessage=groupMessagePreview(last);group.revision++;group.updatedAt=Date.now();atomicJson(indexFile,store,true,'background');emitChatChange(id)}}
+function refreshPreview(id:string){const all=messagesReadOnly(id),last=all.at(-1);if(last&&mutateCatalogGroup(id,group=>{reconcileGroupUnread(group,all);group.lastMessage=groupMessagePreview(last);group.revision++;group.updatedAt=Date.now()}))emitChatChange(id)}
 const ledger=(id:string)=>readJson<Record<string,Removal>>(file(id),()=>({}))
 function authority(group:ChatGroup,message:ChatMessage){const principal=requestContext().principal;if(principal.kind==='agent'&&!(message.author.kind==='agent'&&message.author.employeeId===principal.employeeId))requireConversation('group:'+group.id,'admin')}
 export function requireGroupExport(conversation:string){if(!conversation.startsWith('group:'))return;const current=requireConversation(conversation);if(groupDetails(current.group?.details,current.id).protectedContent)throw Error('Content protection is enabled in this group. Disable it in Group settings before exporting, forwarding or downloading.')}

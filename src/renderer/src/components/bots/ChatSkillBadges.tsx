@@ -2,6 +2,7 @@ import { memo, useCallback, useEffect, useState, type CSSProperties } from 'reac
 import { createPortal } from 'react-dom'
 import type { ChatSkill, ChatSkillRef } from '../../../../shared/bot-skills'
 import { skillAccentHex } from '../../../../shared/bot-skills'
+import { usePortalContainer } from '../../runtime/hostContext'
 import { Icon } from '../Icon'
 import '../../styles/chats-skills.css'
 
@@ -86,6 +87,7 @@ export const ChatSkillBadges = memo(function ChatSkillBadges({
   compact?: boolean
   theme?: 'light' | 'dark'
 }) {
+  const portalContainer = usePortalContainer()
   const [inspecting, setInspecting] = useState<ChatSkillRef | null>(null)
   const [copied, setCopied] = useState(false)
 
@@ -156,7 +158,7 @@ export const ChatSkillBadges = memo(function ChatSkillBadges({
       </div>
 
       {inspecting &&
-        typeof document !== 'undefined' &&
+        portalContainer &&
         createPortal(
           <div
             className="chats-skill-inspect-backdrop"
@@ -224,7 +226,7 @@ export const ChatSkillBadges = memo(function ChatSkillBadges({
               </footer>
             </div>
           </div>,
-          document.body,
+          portalContainer,
         )}
     </>
   )

@@ -14,9 +14,14 @@ import {
 import { requireAppAdministrator } from './application-authority'
 import { catalogReadOnly as chatGroupsReadOnly } from './chat-group-store'
 import { cloudHostTarget } from './cloud-hosts'
-import { readStore } from './store'
+import { readStoreReadOnly } from './store'
 import { closeRemote, remoteFiles } from './tunnel'
-import { defaultLocalEntityRoot, entityBucketSubdir, invalidateWorkspacePathCache } from './workspaces'
+import {
+  assertSafeStorageDirectoryPath,
+  defaultLocalEntityRoot,
+  entityBucketSubdir,
+  invalidateWorkspacePathCache,
+} from './workspaces'
 
 /**
  * Normalize top-level shorthand (`hostId`, `storageDir`, `folderName`) or nested `storage`
@@ -132,15 +137,27 @@ export async function prepareGroupStorage(
     }
   }
 
-  const defaultParent = defaultLocalEntityRoot(readStore(), entityKind)
+  const defaultParent = defaultLocalEntityRoot(readStoreReadOnly(), entityKind)
   const parent = input?.directory ?? defaultParent
-  if (!path.isAbsolute(parent)) throw Error('Choose an absolute folder on the Core host')
+  if (!path.isAbsolute(parent) || /[\0\r\n]/.test(parent)) {
+    throw Error('Choose an absolute folder on the Core host')
+  }
+  assertSafeStorageDirectoryPath(parent, {
+    label: 'Group storage',
+    rawInputPath: parent,
+    allowHomeRoot: mode === 'create',
+  })
   if (!input?.directory) fs.mkdirSync(defaultParent, { recursive: true, mode: 0o700 })
-  const stat = fs.lstatSync(parent)
-  if (!stat.isDirectory() || stat.isSymbolicLink()) {
+  const stat = fs.lstatSync(parent, { throwIfNoEntry: false })
+  if (!stat || !stat.isDirectory() || stat.isSymbolicLink()) {
     throw Error('Choose an existing physical parent folder')
   }
   const realParent = fs.realpathSync(parent)
+  assertSafeStorageDirectoryPath(realParent, {
+    label: 'Group storage',
+    rawInputPath: parent,
+    allowHomeRoot: mode === 'create',
+  })
 
   if (mode === 'bind') {
     return { kind: 'local', directory: realParent } satisfies GroupStorage
@@ -166,6 +183,11 @@ export async function prepareGroupStorage(
   }
 
   const directory = path.join(realParent, folderName)
+  assertSafeStorageDirectoryPath(directory, {
+    label: 'Group storage',
+    rawInputPath: directory,
+    allowHomeRoot: false,
+  })
   if (fs.existsSync(directory)) {
     throw Error('Folder already exists. Use the existing-folder option.')
   }

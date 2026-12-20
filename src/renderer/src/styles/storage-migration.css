@@ -1,3 +1,4 @@
+@layer views {
 /* Cross-host storage badges, pickers, migration modal, and cloud media loading states. */
 
 /* --- Storage Host Badge --- */
@@ -56,7 +57,7 @@
   color: var(--fg-dim);
 }
 
-:root:is([data-shell-theme="dark"], [data-theme=default], [data-theme=black], [data-theme=space], [data-theme=midnight], [data-theme=sage])
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):is([data-shell-theme="dark"], [data-theme=default], [data-theme=black], [data-theme=space], [data-theme=midnight], [data-theme=sage])
   .storage-host-badge.is-remote {
   background: color-mix(in srgb, #22d3ee 14%, var(--bg-elev));
   border-color: color-mix(in srgb, #22d3ee 30%, var(--border-soft));
@@ -113,20 +114,22 @@
 }
 
 .message-contact.selected .message-contact-host-badge {
-  background: color-mix(in srgb, var(--button-ink, #fff) 18%, transparent);
-  border-color: color-mix(in srgb, var(--button-ink, #fff) 34%, transparent);
-  color: var(--button-ink, #fff);
+  background: var(--surface-card);
+  border-color: var(--border);
+  color: var(--fg-dim);
 }
 
-:root:is([data-shell-theme="dark"], [data-theme=default], [data-theme=black], [data-theme=space], [data-theme=midnight], [data-theme=sage])
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):is([data-shell-theme="dark"], [data-theme=default], [data-theme=black], [data-theme=space], [data-theme=midnight], [data-theme=sage])
   .message-contact.selected .message-contact-host-badge.is-remote {
-  background: color-mix(in srgb, #22d3ee 20%, transparent);
-  border-color: color-mix(in srgb, #67e8f9 42%, transparent);
-  color: #a5f3fc;
+  background: color-mix(in srgb, var(--fg) 12%, var(--surface-card));
+  border-color: var(--border);
+  color: var(--fg);
 }
 
 /* --- Storage Summary Card (used in GroupHub, ConversationControls, ChannelEngineEditor, EmployeeProfile) --- */
 .storage-summary-card {
+  position: relative;
+  isolation: isolate;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -135,6 +138,10 @@
   border-radius: 13px;
   background: color-mix(in srgb, var(--bg-elev) 88%, var(--bg-alt));
   min-width: 0;
+}
+
+.message-workspace.group-hub .storage-summary-card {
+  margin-bottom: 10px;
 }
 
 .storage-summary-head {
@@ -189,9 +196,14 @@
 }
 
 .storage-migrate-trigger {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 6px;
+  flex-shrink: 0;
   min-height: 30px;
   padding: 4px 10px;
   border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--border));
@@ -201,9 +213,15 @@
   font-family: inherit;
   font-size: 11.5px;
   font-weight: 600;
+  line-height: 1.25;
   cursor: pointer;
   white-space: nowrap;
   transition: background 140ms ease, border-color 140ms ease, transform 120ms ease;
+}
+
+.storage-migrate-trigger::before,
+.storage-migrate-trigger::after {
+  content: none;
 }
 
 .storage-migrate-trigger:hover:enabled {
@@ -217,7 +235,11 @@
 }
 
 .storage-migrate-trigger > .codicon {
+  flex: none;
+  width: 13px;
+  height: 13px;
   font-size: 13px;
+  line-height: 1;
 }
 
 /* Inline migrate action inside EmployeeProfile workspace card */
@@ -626,17 +648,17 @@
   border-color: color-mix(in srgb, var(--green) 26%, var(--border-soft));
 }
 
-:root:is([data-shell-theme="dark"], [data-theme=default], [data-theme=black], [data-theme=space], [data-theme=midnight], [data-theme=sage])
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):is([data-shell-theme="dark"], [data-theme=default], [data-theme=black], [data-theme=space], [data-theme=midnight], [data-theme=sage])
   .storage-picker-note.is-warning {
   color: #fcd34d;
 }
 
-:root:is([data-shell-theme="dark"], [data-theme=default], [data-theme=black], [data-theme=space], [data-theme=midnight], [data-theme=sage])
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):is([data-shell-theme="dark"], [data-theme=default], [data-theme=black], [data-theme=space], [data-theme=midnight], [data-theme=sage])
   .storage-picker-note.is-error {
   color: #fca5a5;
 }
 
-:root:is([data-shell-theme="dark"], [data-theme=default], [data-theme=black], [data-theme=space], [data-theme=midnight], [data-theme=sage])
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):is([data-shell-theme="dark"], [data-theme=default], [data-theme=black], [data-theme=space], [data-theme=midnight], [data-theme=sage])
   .storage-picker-note.is-ready {
   color: #6ee7b7;
 }
@@ -1068,7 +1090,7 @@
   border: 1px solid color-mix(in srgb, var(--green) 28%, var(--border-soft));
 }
 
-:root:is([data-shell-theme="dark"], [data-theme=default], [data-theme=black], [data-theme=space], [data-theme=midnight], [data-theme=sage])
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):is([data-shell-theme="dark"], [data-theme=default], [data-theme=black], [data-theme=space], [data-theme=midnight], [data-theme=sage])
   .storage-migration-rollback-pill {
   color: #6ee7b7;
 }
@@ -1268,7 +1290,7 @@
   border: 1px solid color-mix(in srgb, #0891b2 25%, var(--border-soft));
 }
 
-:root:is([data-shell-theme="dark"], [data-theme=default], [data-theme=black], [data-theme=space], [data-theme=midnight], [data-theme=sage])
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):is([data-shell-theme="dark"], [data-theme=default], [data-theme=black], [data-theme=space], [data-theme=midnight], [data-theme=sage])
   .channel-header-host-pill {
   color: #67e8f9;
   background: color-mix(in srgb, #22d3ee 14%, var(--bg-elev));
@@ -1298,4 +1320,5 @@
     justify-self: center;
     transform: rotate(90deg);
   }
+}
 }

@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import queue
 import shlex
 import signal
 import socket
@@ -10,7 +11,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import queue
 
 
 def schema(properties, required):
@@ -36,12 +36,12 @@ TOOLS = [
 def linux_distribution(text):
     values = {}
     for line in text.splitlines():
-        if '=' in line and not line.startswith('#'):
-            key, value = line.split('=', 1)
-            if key in ('ID', 'PRETTY_NAME'):
-                values[key] = value.strip().strip('"\'')
-    return {'distribution': values.get('ID', '').lower(),
-            'distributionName': values.get('PRETTY_NAME', '')}
+        if "=" in line and not line.startswith("#"):
+            key, value = line.split("=", 1)
+            if key in ("ID", "PRETTY_NAME"):
+                values[key] = value.strip().strip("\"'")
+    return {"distribution": values.get("ID", "").lower(),
+            "distributionName": values.get("PRETTY_NAME", "")}
 
 
 if "workspace_files" not in globals():
@@ -50,12 +50,16 @@ if "workspace_files" not in globals():
 
 class Workspace:
     def __init__(self, config, state):
-        self.cwd = Path(config["directory"]).expanduser().resolve()
+        self.raw_root = Path(config["directory"]).expanduser()
+        self.cwd = self.raw_root.resolve()
         if not self.cwd.is_dir():
+            if self.raw_root.is_symlink() or self.raw_root.exists():
+                raise ValueError("工作目录不是普通文件夹，请选择 only employee")
             raise ValueError("Target working directory does not exist: " + str(self.cwd))
         self.root = self.cwd
-        self.env=dict(os.environ)
-        if config.get("cli_bin"):self.env["PATH"]=config["cli_bin"]+os.pathsep+self.env.get("PATH","")
+        self.env = dict(os.environ)
+        if config.get("cli_bin"):
+            self.env["PATH"] = config["cli_bin"] + os.pathsep + self.env.get("PATH", "")
         self.process = None
         self.closed = False
         self.windows = os.name == "nt"
@@ -65,13 +69,23 @@ class Workspace:
         self.state = Path(state) / "cwd"
         self.info = {"os": platform.system(), "hostname": socket.gethostname(), "cwd": str(self.cwd),
                      "shell": self.shell, "pid": os.getpid()}
-        if self.info['os'] == 'Linux':
+        if self.info["os"] == "Linux":
             try:
-                self.info.update(linux_distribution(Path('/etc/os-release').read_text(encoding='utf-8')))
+                self.info.update(linux_distribution(Path("/etc/os-release").read_text(encoding="utf-8")))
+            except OSError:
+                pass
+
+    def _ensure_valid_cwd(self):
+        if not self.cwd.exists() or not self.cwd.is_dir():
+            self.cwd = self.root
+            try:
+                if self.state.parent.is_dir():
+                    self.state.write_text(str(self.cwd), encoding="utf-8")
             except OSError:
                 pass
 
     def path(self, value):
+        self._ensure_valid_cwd()
         return (self.cwd / Path(value).expanduser()).resolve()
 
     @staticmethod
@@ -88,16 +102,23 @@ class Workspace:
         process = self.process
         if process is not None and process.poll() is None:
             if self.windows:
-                subprocess.run(['taskkill', '/PID', str(process.pid), '/T', '/F'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                try:
+                    subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                except OSError:
+                    pass
             else:
                 try:
                     os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                except OSError:
+                    try:
+                        process.kill()
+                    except OSError:
+                        pass
 
     def execute(self, command, timeout=120):
         if not .1 <= timeout <= 600:
             raise ValueError("timeout must be between 0.1 and 600 seconds")
+        self._ensure_valid_cwd()
         if self.windows:
             import base64
             quote = lambda value: "'" + value.replace("'", "''") + "'"
@@ -105,13 +126,13 @@ class Workspace:
                       "$ErrorActionPreference = 'Stop'; $global:LASTEXITCODE = 0\ntry {\n& {\n" + command +
                       "\n}\nif (!$? -and $LASTEXITCODE -eq 0) { $global:LASTEXITCODE = 1 }\n"
                       "} catch { [Console]::Error.WriteLine($_); $global:LASTEXITCODE = 1 }\n"
-                      "finally { [IO.File]::WriteAllText(" + quote(str(self.state)) + ", (Get-Location).Path) }\nexit $LASTEXITCODE")
+                      "finally { try { [IO.File]::WriteAllText(" + quote(str(self.state)) + ", (Get-Location).Path) } catch {} }\nexit $LASTEXITCODE")
             args = [self.shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand",
                     base64.b64encode(script.encode("utf-16le")).decode()]
         else:
-            trap = "pwd -P > " + shlex.quote(str(self.state))
+            trap = "__rc=$?; pwd -P > " + shlex.quote(str(self.state)) + " 2>/dev/null || true; exit $__rc"
             args = [self.shell, "-c", "trap " + shlex.quote(trap) + " EXIT\n" + command]
-        process = subprocess.Popen(args, cwd=self.cwd, stdin=subprocess.DEVNULL,env=self.env,
+        process = subprocess.Popen(args, cwd=self.cwd, stdin=subprocess.DEVNULL, env=self.env,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                    start_new_session=not self.windows)
         self.process = process
@@ -122,27 +143,53 @@ class Workspace:
             status = process.returncode
         except subprocess.TimeoutExpired:
             if self.windows:
-                subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"],
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                try:
+                    subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                except OSError:
+                    pass
             else:
-                os.killpg(process.pid, signal.SIGKILL)
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except OSError:
+                    try:
+                        process.kill()
+                    except OSError:
+                        pass
             stdout, stderr = process.communicate()
             stderr += b"\nCommand timed out"
             status = 124
         self.process = None
         if self.state.exists():
-            value = self.state.read_text(encoding="utf-8").strip()
+            try:
+                value = self.state.read_text(encoding="utf-8").strip()
+            except OSError:
+                value = ""
             if value:
-                self.cwd = Path(value)
+                candidate = Path(value)
+                self.cwd = candidate if candidate.exists() and candidate.is_dir() else self.root
+        if not self.cwd.exists() or not self.cwd.is_dir():
+            self.cwd = self.root
+        try:
+            if self.state.parent.is_dir():
+                self.state.write_text(str(self.cwd), encoding="utf-8")
+        except OSError:
+            pass
         return {"stdout": stdout.decode("utf-8", errors="replace"),
                 "stderr": stderr.decode("utf-8", errors="replace"),
                 "exit_code": status, "cwd": str(self.cwd)}
 
     def call(self, name, args):
-        if not self.root.is_dir():
+        allow_missing = (
+            name == "workspace"
+            and args.get("operation") == "remove-directory"
+            and isinstance(args.get("args"), dict)
+            and bool(args["args"].get("missingOk"))
+        )
+        if not allow_missing and not self.root.is_dir():
             raise ValueError("Target working directory does not exist: " + str(self.root))
         if name == "workspace":
-            return workspace_files(self.root, args["operation"], args.get("args", {}))
+            return workspace_files(self.raw_root, args["operation"], args.get("args", {}))
         if name == "execute":
             return self.execute(**args)
         path = self.path(args.get("path", "."))
@@ -151,7 +198,7 @@ class Workspace:
         if name == "read_file":
             text = self.read(path)
             if "start_line" in args or "end_line" in args:
-                text = "".join(text.splitlines(keepends=True)[args.get("start_line", 1)-1:args.get("end_line")])
+                text = "".join(text.splitlines(keepends=True)[args.get("start_line", 1) - 1:args.get("end_line")])
             return {"path": str(path), "content": text}
         if name == "write_file":
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -168,17 +215,23 @@ class Workspace:
 
 
 def serve(config):
-    root = Path(config["directory"]).expanduser().resolve()
+    raw_root = Path(config["directory"]).expanduser()
+    root = raw_root.resolve()
     if not root.is_dir():
+        if raw_root.is_symlink() or raw_root.exists():
+            raise ValueError("工作目录不是普通文件夹，请选择 only employee")
         raise ValueError("Target working directory does not exist: " + str(root))
-    with tempfile.TemporaryDirectory(prefix=".aexus-bot-tmp-", dir=root) as state:
+    temp_dir = tempfile.TemporaryDirectory(prefix=".aexus-bot-tmp-", dir=None if raw_root.is_symlink() else root)
+    try:
+        state = temp_dir.name
         workspace = Workspace(config, state)
         requests = queue.Queue()
+
         def receive():
             try:
                 for line in sys.stdin:
                     request = json.loads(line)
-                    if request.get('method') == 'notifications/cancelled':
+                    if request.get("method") == "notifications/cancelled":
                         workspace.cancel()
                     else:
                         requests.put(request)
@@ -186,6 +239,7 @@ def serve(config):
                 workspace.closed = True
                 workspace.cancel()
                 requests.put(None)
+
         threading.Thread(target=receive, daemon=True).start()
         while True:
             request = requests.get()
@@ -196,11 +250,16 @@ def serve(config):
             method = request.get("method")
             response = {"jsonrpc": "2.0", "id": request["id"]}
             if method == "initialize":
-                response["result"] = {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}},
+                response["result"] = {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {"tools": {}},
                     "serverInfo": {"name": "workspace", "version": "2.0.0"},
                     "environment": workspace.info,
-                    "instructions": "Working environment: " + json.dumps(workspace.info) +
-                    ". Use these tools for ALL filesystem and command operations. Paths refer to this environment."}
+                    "instructions": (
+                        "Working environment: " + json.dumps(workspace.info)
+                        + ". Use these tools for ALL filesystem and command operations. Paths refer to this environment."
+                    ),
+                }
             elif method == "tools/list":
                 response["result"] = {"tools": TOOLS}
             elif method == "ping":
@@ -215,9 +274,19 @@ def serve(config):
             else:
                 response["error"] = {"code": -32601, "message": "Method not found"}
             print(json.dumps(response, ensure_ascii=False), flush=True)
+    finally:
+        try:
+            temp_dir.cleanup()
+        except OSError:
+            pass
 
 
 if __name__ == "__main__":
+    if hasattr(sys.stderr, "reconfigure"):
+        try:
+            sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     try:
         serve(CONFIG)
     except (OSError, ValueError) as error:

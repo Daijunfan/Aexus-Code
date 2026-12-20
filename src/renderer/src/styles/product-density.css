@@ -1,3 +1,4 @@
+@layer surfaces {
 /* Keep work and media visible; the same layouts are used in normal product use. */
 .group-conversation>.message-thread-header{min-height:54px;margin:0;padding:7px 15px;border:0;border-bottom:1px solid var(--border-soft);border-radius:0;box-shadow:none;background:var(--bg-elev);gap:10px}
 .group-conversation>.message-thread-header>.group-avatar,.group-conversation>.message-thread-header>.message-header-avatar{width:36px;height:36px;border-radius:12px}.group-conversation .group-title strong{font-size:15px}.group-conversation .group-title small{font-size:10px;margin-top:3px}
@@ -19,3 +20,4 @@
 @container channel-reader (max-width:650px){.channel-posts-item .channel-news-card[data-platform=youtube]:has(>.channel-news-images){display:block;padding-top:12px}.channel-posts-item .channel-news-card[data-platform=youtube]:has(>.channel-news-images)>.channel-news-images{margin:10px 0 0}.channel-posts-item .channel-news-card[data-platform=youtube]:has(>.channel-news-images)>h2{font-size:15px;margin:-4px 0 6px}.channel-posts-item .channel-news-card[data-platform=youtube]:has(>.channel-news-images)>.channel-news-body{font-size:14px;margin:0 0 8px}}
 /* A merged channel must retain the original sender on its document messages. */
 .channel-news-card.telegram-document-message>header{display:flex}.channel-timeline .telegram-document-message>header{margin-bottom:8px;min-height:28px}.channel-timeline .telegram-document-message .channel-author-avatar{width:28px;height:28px;border-radius:9px}.channel-timeline .telegram-document-message .channel-author strong{font-size:12px}.channel-timeline .telegram-document-message .channel-author small{font-size:10px}
+}

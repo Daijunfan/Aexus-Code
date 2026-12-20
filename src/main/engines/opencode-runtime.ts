@@ -5,6 +5,7 @@ import {randomUUID} from 'node:crypto'
 import {APP_HOME} from '../../shared/protocol'
 import {nativeSessionRefs,type ModelInfo,type SlashCommand} from '../../shared/types'
 import {nativeAcpClient} from './acp-client'
+import {tryNotifyRpc} from './jsonl-rpc-client'
 import {codeConfig} from './opencode-config'
 import type {NativeAcpEngine} from '../../shared/engines'
 import {deepseekModel} from './deepseek-config'
@@ -48,10 +49,14 @@ export async function openNativeAcp(context:EngineStart){
  if(context.remote||context.nativeRemote)throw Error(engine+' requires a Core-local workspace; remote execution will not fall back to the Mac')
  if(card?.accessMode==='isolated')throw Error(engine+' ACP does not yet support strict process isolation; choose a separately isolated OS account')
  const directory=path.join(APP_HOME,'agent-access',cardId,engine),state=engineState(context,{model:args.model||(engine==='deepseek'||engine==='antigravity'?undefined:codeConfig(engine).model)}),bridge=await openDiscussionMcp(state,true),approve=approvalHandler(sessionId,()=>host.emit('session:changed',{sessionId}))
- let client:ReturnType<typeof nativeAcpClient>,settings:any,turnId='',block=0,acceptUpdates=false,textSeen=false,receiptTaskId:string|undefined,receiptRead=false,commands:SlashCommand[]=[]
- const tools=new Map<string,{name:string;input:unknown}>()
- const markRead=()=>{if(receiptTaskId&&!receiptRead&&state.running){receiptRead=true;host.emit('session:receipt',{sessionId,taskId:receiptTaskId,stage:'read'})}}
- const createClient=(mode=state.permissionMode)=>nativeAcpClient({engine,cwd,directory,employeeId:cardId,permissionMode:mode,onPermission:async request=>{
+  let client:ReturnType<typeof nativeAcpClient>,settings:any,turnId='',block=0,acceptUpdates=false,textSeen=false,receiptTaskId:string|undefined,receiptRead=false,commands:SlashCommand[]=[],closing=false,swappingClient=false
+  const tools=new Map<string,{name:string;input:unknown}>()
+  const markRead=()=>{if(receiptTaskId&&!receiptRead&&state.running){receiptRead=true;host.emit('session:receipt',{sessionId,taskId:receiptTaskId,stage:'read'})}}
+  const createClient=(mode=state.permissionMode)=>nativeAcpClient({engine,cwd,directory,employeeId:cardId,permissionMode:mode,onExit:info=>{
+   if(!info.unexpected||closing||swappingClient||state.running)return
+   state.ended=true;cancelApprovals(sessionId);void bridge.close().catch(()=>{})
+   if(host.isOpen(sessionId))host.onEnded?.(sessionId,info.error)
+  },onPermission:async request=>{
   markRead();const tool=request.toolCall,coreTool=/aexus_bot_(documentation|api|discussion)/.test(tool.title??''),readOnly=['read','search','think'].includes(tool.kind??'')
   let allow=false
   if(state.running&&!state.acknowledging){
@@ -98,18 +103,20 @@ export async function openNativeAcp(context:EngineStart){
   patchSession(cardId,{nativeSessions:[...(card?nativeSessionRefs(card):[]).filter(ref=>ref.engine!==engine||ref.id!==reference.id),reference],model:state.model,effort:state.effort,thinking:false})
   const unsupported=(feature:string)=>Promise.reject(Error(engine+' ACP does not expose '+feature))
   state.driver={
+   isAlive(){return !state.ended&&!closing&&client.alive()},
    send(text,images,taskId){
+    if(state.ended||closing||!client.alive())throw Error(engine+' ACP session closed; reopening required')
     if(engine==='deepseek'&&images.length)throw Error('DeepSeek Harness ACP does not advertise image input')
     receiptTaskId=taskId;receiptRead=false;state.running=true;state.abort=new AbortController();turnId=randomUUID();block=0;tools.clear();textSeen=false;acceptUpdates=true;host.rememberMeta(sessionId,{busy:true});host.emit('session:turn-start',{sessionId})
     state.finished=(async()=>{let error:string|undefined
      try{const result=await client.call('session/prompt',{sessionId:state.sessionId,prompt:[{type:'text',text},...images.map(image=>({type:'image',data:image.data,mimeType:image.mimeType}))]},0);if(result.stopReason==='cancelled')throw Error('Interrupted');if(result.stopReason==='refusal')throw Error('The native engine declined this request');if(!textSeen&&!tools.size&&!state.acknowledging)throw Error(engine+' returned no assistant response')}
-     catch(cause){error=client.redact((cause as Error).message);if(host.isOpen(sessionId))host.emit('session:error',{sessionId,message:error})}
-     finally{acceptUpdates=false;state.running=false;state.abort=undefined;cancelApprovals(sessionId);host.rememberMeta(sessionId,{busy:false});host.emit('session:result',{sessionId,success:!error,error});host.emit('session:turn-end',{sessionId});if(host.isOpen(sessionId))host.dispatchQueued(state,sessionId)}
+     catch(cause){error=client.redact((cause as Error).message)}
+     finally{acceptUpdates=false;state.running=false;state.abort=undefined;cancelApprovals(sessionId);host.rememberMeta(sessionId,{busy:false});if(!closing&&!swappingClient&&!client.alive()){state.ended=true;void bridge.close().catch(()=>{});if(host.isOpen(sessionId))host.onEnded?.(sessionId,error||engine+' ACP exited unexpectedly')}else if(!closing){if(error&&host.isOpen(sessionId))host.emit('session:error',{sessionId,message:error});if(host.isOpen(sessionId)){host.emit('session:result',{sessionId,success:!error,error});host.emit('session:turn-end',{sessionId});host.dispatchQueued(state,sessionId)}}}
     })()
    },
    steer(){return unsupported('steering; enqueue the next task instead')},
-   async interrupt(){if(state.running){state.abort?.abort();client.notify('session/cancel',{sessionId:state.sessionId});await state.finished}},
-   async close(){acceptUpdates=false;state.abort?.abort();try{if(engine==='deepseek'||engine==='antigravity'){if(state.running)client.notify('session/cancel',{sessionId:state.sessionId});await client.call('session/close',{sessionId:state.sessionId},10000)}}finally{await client.close();await bridge.close();await state.finished}},
+   async interrupt(){if(state.running){state.abort?.abort();tryNotifyRpc(client,'session/cancel',{sessionId:state.sessionId});await state.finished}},
+   async close(){closing=true;state.ended=true;acceptUpdates=false;state.abort?.abort();try{if((engine==='deepseek'||engine==='antigravity')&&client.alive()){if(state.running)tryNotifyRpc(client,'session/cancel',{sessionId:state.sessionId});await client.call('session/close',{sessionId:state.sessionId},10000).catch(()=>{})}}finally{await client.close();await bridge.close();await state.finished}},
    async whenIdle(){await state.finished},
    async setModel(model){await configure('model',model??(engine==='deepseek'||engine==='antigravity'?nativeModel(engine,option(settings,'model').currentValue):codeConfig(engine).model)??option(settings,'model').currentValue);host.rememberMeta(sessionId,{models:acpModels(engine,settings)})},
    async setPlan(enabled){if(engine==='deepseek')throw Error('DeepSeek Harness ACP does not expose plan mode');await configure('mode',enabled?'plan':acpBuildMode(engine))},
@@ -117,10 +124,13 @@ export async function openNativeAcp(context:EngineStart){
     if(mode==='auto'||engine==='deepseek'&&mode==='plan')throw Error('This adapter does not provide the requested permission mode')
     if(engine!=='deepseek')return
     if(state.running)throw Error('Wait for the current task before changing DeepSeek permissions')
-    await client.call('session/close',{sessionId:state.sessionId});await client.close();client=createClient(mode)
-    await client.call('initialize',initialize);settings=await client.call('session/resume',{sessionId:state.sessionId,cwd,mcpServers:[{type:'http',name:'aexus-bot',url:bridge.url,headers:[]}]})
-    if(state.model)await configure('model',state.model);if(state.effort)await setEffort(state.effort)
-    host.rememberMeta(sessionId,{models:acpModels(engine,settings)})
+    swappingClient=true
+    try{
+     await client.call('session/close',{sessionId:state.sessionId});await client.close();client=createClient(mode)
+     await client.call('initialize',initialize);settings=await client.call('session/resume',{sessionId:state.sessionId,cwd,mcpServers:[{type:'http',name:'aexus-bot',url:bridge.url,headers:[]}]})
+     if(state.model)await configure('model',state.model);if(state.effort)await setEffort(state.effort)
+     host.rememberMeta(sessionId,{models:acpModels(engine,settings)})
+    }finally{swappingClient=false}
    },
    async setThinking(enabled){if(enabled)throw Error('Use native reasoning effort for this engine')},
    async setEffort(effort){await setEffort(effort)},

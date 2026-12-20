@@ -1,3 +1,4 @@
+@layer views {
 :is(.rich-message-text, .chats-markdown) .rich-math {
   max-width: 100%;
   overflow-x: auto;
@@ -15,3 +16,4 @@
 :is(.rich-message-text, .chats-markdown) .rich-math .katex-error { display: inline-block; white-space: pre; }
 :is(.rich-message-text, .chats-markdown) .rich-math .katex-display { margin: 0; }
 :is(.rich-message-text, .chats-markdown) .rich-math .katex-display > .katex { text-align: left; }
+}

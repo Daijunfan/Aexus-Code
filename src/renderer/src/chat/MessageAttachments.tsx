@@ -12,6 +12,7 @@ import {STORAGE_MIGRATION_EVENT} from '../../../shared/storage-migration'
 import {downloadFile,openLocalFile,revealFile} from '../file-actions'
 import {bytesToBase64 as base64} from '../utils/base64'
 import {onPluginFlush} from '../plugins'
+import {resolveScopedPortalContainer,resolveScopedRoot} from '../runtime/hostContext'
 
 type Upload={id:string;conversation:string;composerKey:string;onReady:(conversation:string,path:string,kind:'image'|'file')=>void;file:File;progress:number;state:'queued'|'uploading'|'failed';error?:string;controller:AbortController}
 let uploading=0
@@ -157,11 +158,20 @@ function animateChipExit(target:HTMLElement|null){
  if(!target||!motionAllowed())return
  const rect=target.getBoundingClientRect()
  if(!rect.width||!rect.height)return
- const scale=parseFloat(getComputedStyle(document.documentElement).zoom)||1
+ const scopeRoot=resolveScopedRoot(target)
+ const portal=resolveScopedPortalContainer(target)
+ const isEmbedded=scopeRoot.dataset.hostMode==='embedded'
+ const portalPositioned=isEmbedded&&portal.tagName!=='BODY'&&getComputedStyle(portal).position!=='static'
+ const scale=isEmbedded
+  ?(scopeRoot.contains(portal)?(parseFloat(scopeRoot.style.zoom)||parseFloat(getComputedStyle(scopeRoot).zoom)||1):(parseFloat(getComputedStyle(portal).zoom)||1))
+  :((parseFloat(getComputedStyle(document.documentElement).zoom)||1)*(scopeRoot!==document.documentElement?(parseFloat(getComputedStyle(scopeRoot).zoom)||1):1))
+ const portalRect=portalPositioned?portal.getBoundingClientRect():null
+ const left=(rect.left-(portalRect?.left??0))/scale
+ const top=(rect.top-(portalRect?.top??0))/scale
  const ghost=target.cloneNode(true) as HTMLElement
  ghost.inert=true;ghost.setAttribute('aria-hidden','true');ghost.dataset.attachmentExit='true'
- Object.assign(ghost.style,{position:'fixed',left:rect.left/scale+'px',top:rect.top/scale+'px',width:rect.width/scale+'px',height:rect.height/scale+'px',margin:'0',pointerEvents:'none',zIndex:'10040',animation:'none'})
- document.body.append(ghost)
+ Object.assign(ghost.style,{position:portalPositioned?'absolute':'fixed',left:left+'px',top:top+'px',width:rect.width/scale+'px',height:rect.height/scale+'px',margin:'0',pointerEvents:'none',zIndex:'10040',animation:'none'})
+ portal.append(ghost)
  playMessageMotion(ghost,[{opacity:1,transform:'scale(1)'},{opacity:0,transform:'translateY(4px) scale(.86)'}],140,()=>ghost.remove(),springEase)
 }
 export function DraftFiles({conversation,images,files,onRemove}:{conversation:string;images:string[];files:string[];onRemove:(path:string)=>void}){

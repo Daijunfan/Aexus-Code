@@ -2,7 +2,6 @@ import {nativeClaudeSettings,claudeConfigRoot,nativeJson} from './engines/native
 import {engineProcessEnvironment,usesNativeConfiguration} from './engines/configuration'
 import fs from 'node:fs'
 import path from 'node:path'
-import os from 'node:os'
 import type {Options} from '@anthropic-ai/claude-agent-sdk'
 import type {EffortLevel,ModelInfo} from '../shared/types'
 

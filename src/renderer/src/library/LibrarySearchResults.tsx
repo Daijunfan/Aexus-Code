@@ -131,6 +131,11 @@ export const LibrarySearchResults = memo(
         </div>
 
         {items.map((item, index) => {
+          const subtitle = localizedSearchSubtitle(item.subtitle);
+          const snippet = item.snippet === item.title ? '' : item.snippet;
+          const detail = item.domain === 'conversations'
+            ? [subtitle, snippet].filter(Boolean).join(' · ')
+            : item.snippet || subtitle;
           const hitHost = item.hostId ? cloudHosts.find((h) => h.id === item.hostId) : undefined;
           return (
             <button
@@ -162,10 +167,7 @@ export const LibrarySearchResults = memo(
                   {highlightMatches(localizedSearchTitle(item.title), searchQuery)}
                 </strong>
                 <span className="library-search-hit-snippet">
-                  {highlightMatches(
-                    item.snippet || localizedSearchSubtitle(item.subtitle),
-                    searchQuery,
-                  )}
+                  {highlightMatches(detail, searchQuery)}
                 </span>
               </span>
               <span className="library-search-hit-meta">

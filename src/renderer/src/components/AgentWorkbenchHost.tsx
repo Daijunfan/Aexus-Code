@@ -2,8 +2,8 @@ import { lazy, memo, Suspense, type ReactNode } from 'react'
 import type { Session, Store, StoredSession } from '../../../shared/types'
 import type { ViewState } from '../../../shared/view'
 import { api } from '../api'
-import { interfaceLanguage, translate as uiText, useI18n } from '../i18n'
 import { AgentLivePeekDrawer } from '../chat/AgentLivePeekDrawer'
+import { interfaceLanguage, translate as uiText, useI18n } from '../i18n'
 import { BackButton } from './BackButton'
 import { EngineMark } from './EngineMark'
 import { Icon } from './Icon'
@@ -157,7 +157,8 @@ export type AgentWorkbenchHostProps = {
   employee: StoredSession
   active: Session
   liveActive?: Session
-  store: Store
+  /** @deprecated Consumes appStore selectors directly */
+  store?: Store
   view: ViewState
   editingEmployee: boolean
   deletingEmployee: string | null
@@ -277,7 +278,7 @@ export const AgentWorkbenchOverlays = memo(function AgentWorkbenchOverlays({
       {surfaceVisible && messageMode && livePeekOpen && (
         <AgentLivePeekDrawer
           employeeId={employee.id}
-          employees={store.sessions}
+          employees={store?.sessions}
           sessions={liveActive ? [liveActive] : []}
           onOpenWorkbench={() => onOpenWorkspace()}
           onClose={onCloseLivePeek}

@@ -1,4 +1,4 @@
-import {objectSchema,nonemptySchema,booleanSchema} from './api-schema.ts'
+import {objectSchema,nonemptySchema} from './api-schema.ts'
 const id=nonemptySchema,version={type:'integer',minimum:0},target=objectSchema({id,expectedRevision:version},['id','expectedRevision'])
 export const GROUP_HISTORY_COMMANDS=[
  {name:'chat.message-trash',cli:{positionals:['id']},args:'ID --messages JSON',summary:'Remove 1–200 group messages for everyone using edit revisions. Authors remove their own; Owner/Admin may remove any. Recoverable, no user files or native tasks deleted.',gui:'Remove group messages',inputSchema:objectSchema({id,messages:{type:'array',items:target,minItems:1,maxItems:200}},['id','messages'])},

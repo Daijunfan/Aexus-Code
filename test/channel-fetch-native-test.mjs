@@ -24,7 +24,6 @@ try{
  const rpc=async(cmd,args={})=>{const value=await f.request(null,cmd,args);assert.ok(value.ok,value.error);return value.data}
  await rpc('engine.configure',{engine:'claude',patch:{path:process.execPath,sdkPath:sdk}})
  writeNativeProfiles(f.env,{engines:['cline','pi']})
- await rpc('group.add',{name:'Native readers'})
  const src=await rpc('channel.source-add',{plugin:'x',locator:'@nativefetch',name:'Native original author'}),pixel='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aP+kAAAAASUVORK5CYII=',publishedAt=Date.now()-1000
  const image=(await rpc('channel.media-put',{sourceId:src.id,externalId:'native-news',publishedAt,mediaKey:'photo',name:'native.png',mimeType:'image/png',data:pixel})).media
  const post=await rpc('channel.publish',{sourceId:src.id,externalId:'native-news',publishedAt,title:'Native LLM story',body:'Full synthetic text with its original image.',mediaIds:[image.id]})
@@ -33,7 +32,7 @@ try{
  await rpc('channel.publish',{sourceId:src.id,externalId:'caption-only',publishedAt:captionTime,title:'Caption-only fixture',body:caption,mediaIds:[captionMedia.id]})
  let piContent
  for(const engine of ['codex','claude','cline','pi']){
-  const card=await rpc('card.create',{title:engine+' reader',group:'Native readers',engine,model:engine==='codex'?'gpt-6-luna':engine==='claude'?'fixture-claude':'deepseek-flash'});await f.ready(card.id)
+  const card=await rpc('card.create',{title:engine+' reader',engine,model:engine==='codex'?'gpt-6-luna':engine==='claude'?'fixture-claude':'deepseek-flash'});await f.ready(card.id)
   const grant=await rpc('channel.access',{id:src.channelId});await rpc('channel.access',{id:src.channelId,employeeIds:[...grant.employeeIds,card.id],expectedRevision:grant.revision})
   const {sessionId}=await rpc('session.open',{cardId:card.id});await rpc('config.permission',{id:sessionId,mode:'dontAsk'})
   const requestFile=path.join(f.control,card.id+'.fetch-request.json'),output=path.join(f.control,card.id+'-fetch-result.json')

@@ -280,6 +280,8 @@ Current group conversation offices (Owner/Admin/Member) are independent of Aexus
 
 `conversation.entry/download/download-status` provides full stored published content and a verified copy into the caller's own Aexus execution workspace by default (or its explicit company workspace ID), never a peer's private workspace. `conversation.download-local` is limited to the user or Secretary and writes to an explicitly chosen absolute Mac/Core-host path, refusing an existing file unless overwrite is explicit. Group members may then edit the personal copy and use `conversation.upload` to create (never overwrite) or update a shared file with `expectedVersion`; group files are limited to 2 GiB and message images to 10 MiB. Uploading never publishes a message: use explicit `chat.post` with `@workspace/…` paths. Receipts are durable, deduplicate identical retries, and an interrupted request is not replayed after restart. See [MESSAGE_COLLABORATION.md](../../docs/MESSAGE_COLLABORATION.md) for these separate contracts. See [CONVERSATION_CONTROLS.md](../../docs/CONVERSATION_CONTROLS.md) for the current, detailed boundary.
 
+`conversation.file-open` is available to the user and Secretary. It requires the exact current file version and never grants a group member the right to change the user's view or read another workspace.
+
 ## Asset center
 
 `assets.tree`, `assets.children`, `assets.search`, `assets.locate`, `assets.file` and `assets.naming`
@@ -287,7 +289,10 @@ are available to the user and Secretary. File operations reuse current workspace
 index metadata does not grant file authority. Published files are read-only.
 Employees cannot mutate conversation originals or peer folders, or use an asset
 reference to bypass those restrictions. Directory migration requires a current
-preview and rejects busy affected employees and active transfers.
+preview and rejects busy affected employees and active transfers. Naming plans
+cover writable workspace roots. A Library host listing alone never authorizes
+renaming the Mac home or a cloud host's default directory. A bound group or
+channel storage directory and its ancestors keep their names.
 
 `workspace.reveal` is available to the user and Secretary and resolves the same file scopes as transfers.
 It reveals local Core-host paths only after scope and symlink validation. Remote
@@ -362,18 +367,23 @@ Messages 私聊是独立已发布账本，只显示显式 `direct.send`/`direct.
 
 ## 外部 Worker 与监控程序
 
+Chats 在用户设备的应用数据目录保留本地会话和附件。网页登录由用户在内置网页或已连接的浏览器内完成，刷新连接不会转移登录凭据。
+
+`chats.workflow-*` 和网页连接器设置仅限用户和 Secretary。模板预览、保存与实际提交是独立操作。输入框中的 @ 提示词只填入草稿，@ 工作流只打开预览。员工的会话或 Board 授权不会授予工作流管理权限，委托发送不会自动选用会话保存的连接器。工作流为单个服务指定的网页应用不会授予其他服务或后续普通单聊，不改变账号的授权范围。首次绑定网站应用仍由账号持有人在网站完成。
+
 Web AI 会话通过 `chats.access` 逐会话授权，由用户或 Secretary 设置。普通员工、Manager 和 Governor 默认无权访问。`read` 包含列表可见性、历史、搜索、轮次及该轮次的附件读取。`send` 还允许通过 `chats.request` 提交文本，并允许取消本人提交的请求。常规员工的返回数据省略浏览器会话地址、服务器文件路径、其他人的请求标识与授权清单。新开、分叉或从 Chrome 重新关联会话需要重新授权。用户与 Secretary 可通过 `chats.remote-open-batch` 跨多个 LLM 厂商一次批量导入远端会话，并通过 `chats.delete --ids` 批量删除会话。
 
 Multi-AI Board 通过独立的 `chats.board-access` 逐 Board 授权，由用户或 Secretary 设置，与 1:1 Web AI 会话授权（`chats.access`）、Cloud Bot 授权（`bot.access`）及私有员工会话（`direct.*` / `session.*`）**完全隔离、互不继承**：
 - 即使某员工对 Board 内的每一个网页端会话（或 Cloud Bot）都分别拥有单聊 `read`/`send` 授权，也绝不因此获得该 Board 的可见性、读取或发送权限；必须经 `chats.board-access` 对该 Board 单独授权。
 - 反之，获得某 Board `read`/`send` 授权的员工只能通过 `chats.board-list`、`chats.board-get`、`chats.board-history`、`chats.board-turn` 及 `chats.board-request` / `chats.board-request-status` / `chats.board-request-cancel` 操作该 Board（返回脱敏投影），**绝不获得**该 Board 内任何单个 1:1 网页会话、任何私有员工或未单独授权的 Cloud Bot 的直接访问权。
+- 所有 `chats.board-engine-*` 命令（包括查看、预览、事件注入和停止）仅供用户与 Secretary 调用。普通员工的 Board 授权不包含引擎权限。保存或重新启用引擎时记录操作者，触发和实际提交前重新检查其权限。权限失效或 Board 配置在等待中变化时停止发送。规则可将标题和上一轮回复发给其他选定成员，启用前请核对输入范围及目标。引擎仅解释固定字段，不执行脚本。
 - Board 管理操作（`chats.board-save`、`chats.board-delete`、`chats.board-member-add`、`chats.board-member-remove`、`chats.board-access`、`chats.board-send`、`chats.board-quick-send`、`chats.board-stop`、`chats.board-turn-save`、`chats.board-clear-history`、`chats.board-synthesize`）及本地技能增删改（`chats.skill-save`、`chats.skill-delete`）均仅向用户与 Secretary 开放；普通员工可只读查询技能库与平台云原生模式（`chats.skill-list`、`chats.skill-get`、`chats.provider-modes`）并在获权会话或 Board 的 `chats.request` / `chats.board-request` 中通过 `--skill-ids` 挂载本地技能，但绝不能自建会话或绕过授权。移除 Board 成员或删除 Board 不删除底层 1:1 会话或 Cloud Bot，撤销 `chats.board-access` 立即生效并阻断排队请求。完整契约见 [docs/CHATS_API.md](../../docs/CHATS_API.md)（`api.docs core/chats`）。
 
 Chats 群组的列表、成员管理和发送限用户与 Secretary。Core 给每个成员建立专属网页会话，每次只向当前成员发送用户的消息及附件，成员之间没有回复转发。群组会话不出现在普通角色目录中。
 
 Board 附件复制操作 `chats.attachment-to-bot` 仅用户与 Secretary 可调用。来源必须是 Chats 暂存附件的 UUID，目标必须是已连接的 Cloud Bot 会话。复制仍走目标会话原有的上传和访问校验。
 
-回复文档保存操作 `chats.reply-document` 仅用户和 Secretary 可调用，来源必须是指定 Chats 回合对应网页原回复的文档。已保存文件沿用 `chats.attachment-read`，读取权限来自该回合所属的会话授权。
+回复文档保存操作 `chats.reply-document` 仅用户和 Secretary 可调用，来源必须是指定 Chats 回合对应网页原回复的文档。首次导出只在明确请求时打开临时页面，核对会话、问题与文档，不接受调用者传入任意下载地址。已保存文件沿用 `chats.attachment-read`，读取权限来自该回合所属的会话授权。回复内嵌图片也沿用该轮次的授权。图片预览与最终附件分离，同图复用存储不增加其他会话的访问权限。
 
 工作台 Claude 账号目录 `chats.claude-accounts` 仅用户和 Secretary 可读，返回账号 ID、显示名称及工作台公布的图片连接状态。选择绑定账号沿用 `chats.create` 的权限；已获会话发送授权的员工只能沿用该会话绑定。
 

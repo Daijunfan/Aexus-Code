@@ -13,6 +13,7 @@ import {
   type ChatSkillIconId,
   type ChatSkillStarterTemplate,
 } from '../../../../shared/bot-skills'
+import { usePortalContainer } from '../../runtime/hostContext'
 import { Icon } from '../Icon'
 import type { SaveChatSkillInput } from './useChatSkills'
 import '../../styles/chats-skills.css'
@@ -48,6 +49,7 @@ export const ChatsSkillModal = memo(function ChatsSkillModal({
   onPickSkill,
   onClose,
 }: ChatsSkillModalProps) {
+  const portalContainer = usePortalContainer()
   const [search, setSearch] = useState('')
   const [editingId, setEditingId] = useState<string | 'new'>(() => {
     if (initialMode === 'create' || initialDraft) return 'new'
@@ -590,5 +592,5 @@ export const ChatsSkillModal = memo(function ChatsSkillModal({
     </div>
   )
 
-  return typeof document !== 'undefined' ? createPortal(modalNode, document.body) : modalNode
+  return portalContainer ? createPortal(modalNode, portalContainer) : modalNode
 })

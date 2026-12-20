@@ -1,4 +1,4 @@
-import {readStore,updateStore} from './store'
+import {readStoreReadOnly,updateStore} from './store'
 import {operatorContext,withCaller} from './authorization'
 import {withInitializer,pendingInitialization,readyInitialization} from './initialization-state'
 import {initializationPrompt,ensureEmployeeBootstrap} from './plugins/documents'
@@ -13,18 +13,18 @@ const active=new Map<string,{controller:AbortController;done:Promise<void>}>()
 const CONCURRENCY=2,TIMEOUT_MS=180000
 let started=false,stopping=false
 function save(id:string,attemptId:string,patch:Partial<EmployeeInitialization>){
-  const card=readStore().sessions.find(card=>card.id===id&&!card.deleting)
+  const card=readStoreReadOnly().sessions.find(card=>card.id===id&&!card.deleting)
   if(!card||card.initialization?.attemptId!==attemptId)return false
   updateStore(store=>{const current=store.sessions.find(card=>card.id===id)!;current.initialization={...current.initialization!,...patch}})
   return true
 }
 export function queueEmployeeInitialization(id:string){
-  const store=readStore(),card=store.sessions.find(card=>card.id===id&&!card.deleting)
+  const store=readStoreReadOnly(),card=store.sessions.find(card=>card.id===id&&!card.deleting)
   if(card?.initialization?.status==='pending')queued.add(id)
   if(started&&!stopping)setImmediate(drain)
 }
 export function retryEmployeeInitialization(id:string,options:{model?:string;effort?:EffortLevel;skipProbe?:boolean}={}){
-  const card=readStore().sessions.find(card=>card.id===id&&!card.deleting)
+  const card=readStoreReadOnly().sessions.find(card=>card.id===id&&!card.deleting)
   if(!card)throw Error('Unknown employee')
   if(options.model!==undefined&&(typeof options.model!=='string'||!options.model.trim()))throw Error('model must be a model ID')
   if(options.effort!==undefined&&!EFFORT_LEVELS.some(level=>level.value===options.effort))throw Error('Invalid effort')
@@ -39,12 +39,12 @@ export function retryEmployeeInitialization(id:string,options:{model?:string;eff
       if(options.effort!==undefined)current.effort=options.effort
       current.initialization=readyInitialization({mode:'degraded',docsVerified:false})
     })
-    return {id,initialization:readStore().sessions.find(item=>item.id===id)!.initialization}
+    return {id,initialization:readStoreReadOnly().sessions.find(item=>item.id===id)!.initialization}
   }
   if(!card.initialization||card.initialization.status==='ready')return {id,initialization:card.initialization??readyInitialization()}
   if(card.initialization.status==='failed')updateStore(store=>{const current=store.sessions.find(card=>card.id===id)!;if(options.model!==undefined)current.model=options.model.trim();if(options.effort!==undefined)current.effort=options.effort;current.initialization=pendingInitialization()})
   queueEmployeeInitialization(id)
-  return {id,initialization:readStore().sessions.find(card=>card.id===id)!.initialization}
+  return {id,initialization:readStoreReadOnly().sessions.find(card=>card.id===id)!.initialization}
 }
 function drain(){
   if(!started||stopping)return
@@ -52,18 +52,19 @@ function drain(){
     if(active.size>=CONCURRENCY)return
     queued.delete(id)
     if(active.has(id))continue
-    const store=readStore(),card=store.sessions.find(card=>card.id===id&&!card.deleting)
+    const store=readStoreReadOnly(),card=store.sessions.find(card=>card.id===id&&!card.deleting)
     if(card?.initialization?.status!=='pending')continue
     const attempt=card.initialization.attemptId,controller=new AbortController()
     const timer=setTimeout(()=>controller.abort(Error('初始化预热超时，已自动放行，可直接进入对话。')),TIMEOUT_MS)
+    timer.unref?.()
     const done=Promise.resolve().then(()=>withCaller(operatorContext(),()=>withInitializer(id,async()=>{
       if(!save(id,attempt,{status:'running',startedAt:Date.now(),error:undefined,warning:undefined}))return
       try{
-        const latest=readStore(),employee=latest.sessions.find(card=>card.id===id)!,freshNative=employee.kind==='cloud-native-worker'&&!employee.threadId&&!employee.claudeSessionId&&!employee.clonedFrom&&employee.nativeOwnership!=='external'
+        const latest=readStoreReadOnly(),employee=latest.sessions.find(card=>card.id===id)!,freshNative=employee.kind==='cloud-native-worker'&&!employee.threadId&&!employee.claudeSessionId&&!employee.clonedFrom&&employee.nativeOwnership!=='external'
         ensureEmployeeBootstrap(employee,latest)
         const outcome=await runPrivateInitialization(id,initializationPrompt(employee,latest),controller.signal)
         controller.signal.throwIfAborted()
-        const initialized=readStore().sessions.find(card=>card.id===id)
+        const initialized=readStoreReadOnly().sessions.find(card=>card.id===id)
         save(id,attempt,{
           status:'ready',
           mode:outcome.docsVerified?'probe':'degraded',
@@ -93,7 +94,7 @@ function drain(){
 /** Pending jobs never started may resume; interrupted running jobs degrade cleanly to ready. */
 export function startInitializations(){
   started=true;stopping=false
-  const store=readStore()
+  const store=readStoreReadOnly()
   for(const card of store.sessions){
     if(card.deleting)continue
     if(card.initialization?.status==='running'){

@@ -10,7 +10,7 @@ const f=await fixtureCore(),out=path.resolve(process.env.AEXUS_BOT_TEST_ARTIFACT
 fs.mkdirSync(out,{recursive:true})
 const rpc=async(cmd,args={},token=null)=>{const result=await f.request(token,cmd,args);assert.ok(result.ok,cmd+': '+result.error);return result.data},denied=async(cmd,args,token)=>{const result=await f.request(token,cmd,args);assert.equal(result.ok,false,cmd+' must fail');return result.error}
 try{
- await f.cli('group','add','Reading team');const reader=await f.create('Reader','Reading team'),peer=await f.create('Peer','Reading team'),token=await f.token(reader.id),other=await f.token(peer.id),payload=magazinePdf(),pdfPath=path.join(reader.cwd,'Atlas Weekly.pdf');fs.writeFileSync(pdfPath,payload)
+ const reader=await f.create('Reader'),peer=await f.create('Peer'),token=await f.token(reader.id),other=await f.token(peer.id),payload=magazinePdf(),pdfPath=path.join(reader.cwd,'Atlas Weekly.pdf');fs.writeFileSync(pdfPath,payload)
  const info=await rpc('workspace.pdf',{employee:reader.id,path:'Atlas Weekly.pdf'},token);assert.equal(info.pageCount,6);assert.equal(typeof info.sourceVersion,'string')
  assert.equal((await f.call(token,'workspace','pdf','Atlas Weekly.pdf','--employee',reader.id,'--operation','info')).pageCount,6)
  const first=await rpc('workspace.pdf',{employee:reader.id,path:'Atlas Weekly.pdf',operation:'text',page:1,limit:4},token);assert.equal(first.nextPage,5);assert.match(first.pages[2].text,/Reading a figure/)

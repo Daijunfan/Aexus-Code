@@ -1,3 +1,4 @@
+@layer views {
 /* Company employee chat: semantic, low-saturation controls; Messages keeps its own surface. */
 .conversation-layer{--workbench-teal:color-mix(in srgb,#438777 75%,var(--fg));--workbench-violet:color-mix(in srgb,#8773ad 75%,var(--fg));--workbench-gold:color-mix(in srgb,#a77c40 75%,var(--fg))}
 .app .conversation-layer .conversation-dialog{border-radius:20px;border:1px solid var(--border-soft);overflow:hidden;box-shadow:0 18px 70px #111b291c}
@@ -118,7 +119,7 @@
  
  animation:workbench-backdrop-fade 160ms ease both;
 }
-:root:is([data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) .employee-workbench .employee-files[data-explorer-overlay=true]>.explorer-backdrop{
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):is([data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) .employee-workbench .employee-files[data-explorer-overlay=true]>.explorer-backdrop{
  background:rgba(0,0,0,.46);
 }
 .employee-workbench .employee-files[data-explorer-overlay=true] .file-list,
@@ -126,7 +127,7 @@
  box-shadow:10px 0 32px -6px rgba(15,23,42,.22),inset -1px 0 0 color-mix(in srgb,var(--fg) 8%,var(--border));
  animation:workbench-drawer-slide 190ms cubic-bezier(.22,1,.36,1) both;
 }
-:root:is([data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) .employee-workbench .employee-files[data-explorer-overlay=true] .file-list{
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):is([data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) .employee-workbench .employee-files[data-explorer-overlay=true] .file-list{
  box-shadow:14px 0 40px -6px rgba(0,0,0,.62),inset -1px 0 0 rgba(255,255,255,.08);
 }
 
@@ -327,7 +328,8 @@
   transition:none!important;
  }
 }
-html[data-window-hidden=true] .employee-workbench *{
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"]))[data-window-hidden=true] .employee-workbench *{
  animation:none!important;
  transition:none!important;
+}
 }

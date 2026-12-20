@@ -9,7 +9,7 @@ import {
   getVendorSendMetrics,
   sampleVendorSendGapMs,
   withProviderSend,
-} from '../src/main/chats/provider-send.ts'
+} from '../src/main/bot-bridge/provider-send.ts'
 
 _resetVendorSendRateLimiterForTest()
 
@@ -121,3 +121,24 @@ assert.equal(metrics.baseGapMs, 510)
 assert.equal(metrics.jitterMs, 10)
 assert.ok(metrics.vendors.google.recent.length >= 2)
 console.log('PASS abort safety, failure isolation, and telemetry verified!')
+
+// Cancelling the last waiter must not detach the still-active submitter.
+{
+const cancelled = new AbortController()
+let release, started
+const entered = new Promise(resolve => { started = resolve })
+const held = new Promise(resolve => { release = resolve })
+const first = withProviderSend('chatgpt', async () => { started(); await held })
+await entered
+const skipped = withProviderSend('dots', async () => assert.fail('cancelled send'), cancelled.signal)
+cancelled.abort()
+await assert.rejects(skipped, {name:'AbortError'})
+const third = withProviderSend('dots', async () => performance.now())
+await new Promise(resolve => setTimeout(resolve, 570))
+const beforeRelease = performance.now()
+release()
+await first
+const after = await third
+assert.ok(after - beforeRelease >= MIN_VENDOR_SEND_GAP_MS)
+console.log('PASS cancelled waiter preserves predecessor and gap', after - beforeRelease)
+}

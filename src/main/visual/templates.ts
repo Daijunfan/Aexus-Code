@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { CHANNEL_PLATFORM_NAMES, type ChannelPost } from '../../shared/channels'
 import type { MessageVisualCard, VisualCardBlock } from '../../shared/visual-cards'
-import type { CaptureHighlight, CaptureRegion } from '../../shared/visual-capture'
+import type { CaptureHighlight } from '../../shared/visual-capture'
 import { applicationRoot } from '../resources'
 
 export function esc(text: unknown): string {
@@ -186,18 +186,6 @@ export function buildSocialPostHtml(
   return `<!doctype html><html><head><meta charset="utf-8"><style>${baseThemeCss(options.theme)}</style></head><body><div class="canvas-shell">${annotationBar}${cardsHtml}${highlightOverlay}</div></body></html>`
 }
 
-type FallbackSpec = {
-  title: string
-  subtitle?: string
-  badge?: string
-  theme: 'light' | 'dark'
-  width: number
-  lines: string[]
-  images?: string[]
-  annotation?: string
-  highlight?: CaptureHighlight
-  region?: CaptureRegion
-}
 
 
 // Helper exported for visual-cards.ts to render rich card snapshots consistently

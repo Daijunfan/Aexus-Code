@@ -78,7 +78,10 @@ const pass = (msg) => {
 // ---------------------------------------------------------------------------
 {
   const cases = JSON.parse(fs.readFileSync(path.join(root, 'test/fixtures/cli-input-cases.json'), 'utf8'))
-  const migrationCases = cases.slice(-10)
+  const migrationCases = cases.filter(({expected,args}) =>
+    /^(card|chat|channel)\.(migrate|migrate-status|storage-info)$/.test(expected.cmd) ||
+    (['chat.create', 'channel.create'].includes(expected.cmd) && args.includes('--host')),
+  )
   assert.equal(migrationCases.length, 10)
   for (const item of migrationCases) {
     const res = spawnSync(process.execPath, [path.join(root, 'bin/agents'), ...item.args, '--json'], {
@@ -91,7 +94,7 @@ const pass = (msg) => {
     const actual = JSON.parse(res.stdout)
     assert.deepEqual(actual, item.expected, `CLI parse mismatch for: ${item.args.join(' ')}`)
   }
-  pass('All 9 new CLI parse-only contracts (card/chat/channel migrate, migrate-status, storage-info, --host/--local)')
+  pass('All 10 CLI parse-only contracts (card/chat/channel migrate, migrate-status, storage-info, --host/--local)')
 }
 
 // ---------------------------------------------------------------------------
@@ -209,6 +212,12 @@ try {
 
   const group1 = await rpc('chat.create', { name: '新闻简报群', members: [expert1.id] })
   const botChan1 = await rpc('chat.create', { name: '每日新闻简报', kind: 'channel', members: [expert1.id] })
+  // A dry run on a newly registered host must not depend on a previously created bucket.
+  for (const [room,bucket] of [[group1,'groups'],[botChan1,'bot-channels']]) {
+    const preview = await rpc('chat.migrate', {id:room.id,hostId:hostA.id,dryRun:true})
+    assert.equal(path.dirname(preview.to.directory),path.join(hostAPath,bucket))
+    assert.equal(fs.existsSync(path.join(hostAPath,bucket)),false)
+  }
   const cloudChan = await rpc('chat.create', {
     name: '金融投研简报',
     kind: 'channel',
@@ -300,6 +309,15 @@ try {
   )
 
   // Dry-run Local -> Cloud Host A
+  // A local native-cloud binding used to pass dry-run and then fail on first use.
+  for (const hostId of [null, '']) {
+    const invalid = {id:expert1.id,hostId,kind:'cloud-native-worker'}
+    assert.match(await deny('card.migrate',{...invalid,dryRun:true}), /Cloud Native Worker/)
+    const preview=await rpc('card.clone-preview',invalid)
+    assert.equal(preview.targetEngineReady,false)
+    assert.match(preview.targetEngineError,/Cloud Native Worker/)
+    assert.match(await deny('card.clone',{...invalid,title:'Impossible native target'}),/Cloud Native Worker/)
+  }
   const empDry = await rpc('card.migrate', { id: expert1.id, hostId: hostA.id, dryRun: true })
   assert.equal(empDry.dryRun, true)
   assert.equal(empDry.from.kind, 'local')

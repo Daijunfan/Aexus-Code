@@ -1,79 +1,120 @@
-import {MESSAGE_REPLY_GUIDANCE} from '../../shared/message-source'
-import { retireRootInstructions,provisionWorkspace } from './workspace-provision'
-import { writeWindowsCompanyLauncher,writeWindowsPluginLauncher } from './windows-launchers'
+import { retireRootInstructions, provisionWorkspace } from './workspace-provision'
+import { writeWindowsCompanyLauncher, writeWindowsPluginLauncher } from './windows-launchers'
 import { applicationRoot } from '../resources'
 import { APP_HOME } from '../../shared/protocol'
 import fs from 'node:fs'
 import path from 'node:path'
-import { requirePlugin,pluginFile } from './registry'
-import { employeeSettings,type TeamSettings,type Store,type StoredSession } from '../../shared/types'
-import { readStore } from '../store'
+import { requirePlugin, pluginFile } from './registry'
+import { employeeSettings, type TeamSettings, type Store, type StoredSession } from '../../shared/types'
+import { readStoreReadOnly } from '../store'
 import { employeeRoot } from '../workspaces'
 import { ensureApiDocuments } from '../api-documents'
-import { hasGlobalRole,assertManagementKind } from '../../shared/management'
-import { rolePolicy,roleDescription } from '../../shared/roles'
-export {provisionWorkspace} from './workspace-provision'
+import { hasGlobalRole, assertManagementKind } from '../../shared/management'
+export { provisionWorkspace } from './workspace-provision'
 
-const quote=(text:string)=>`'${text.replace(/'/g,"'\\''")}'`
-export const ROUTER_PROMPT='你是 Aexus Bot 的员工。首次进入原生会话时用 aexus_bot_documentation 读取 identity 和 index；身份变化时只刷新 identity。按任务用 document / describe 查询具体文档或参数，不加载整套手册。Library（含文件浏览、书签与云主机管理）、Bots（私聊、群聊与原生工作台）和 News（订阅动态与频道）是应用主视图；云主机先用 host.resources 发现授权，外部插件内容先用 plugin.resources 发现授权。正式工作用 aexus_bot_api，以真实身份执行；权限由 Core 逐次检查。云主机使用 host.*，频道动态使用 channel.*，群/Bot 频道共享文件与附件下载使用 conversation.files / conversation.entry / conversation.download / conversation.copy，细节按需查文档。回复按本条来源和用户明确要求决定，不继承上一条来源。原生会话和 CLI 使用原生正文；私聊使用 direct.post；群聊与频道使用 chat.post（纯文本群回复可用 aexus_bot_discussion_post）。跨会话发送仅按用户明确要求；仅 awareness 静默阅读不发言、不派生工作；收到 mode:"work" 群任务时，acknowledgment.required:"silent-only" 仅指已读回执静默，工作完成后应调用 aexus_bot_discussion_post 或 chat.post 在群内公开回复。不要将内部路由或消息 ID 当作答复。发多张图或宫格（二/三/四/六/九宫格、一排多图、画廊、图文混排）时，必须把每张原图作为独立路径传给 direct.post / chat.post 的 images 数组，并用 layout 排版（如 layout:"grid-3x3" / "grid-2x2" / "grid-2x3" / {preset:"row",columns:3,placement:"before"}，或正文中 ![图注](attachment:1-9?preset=grid-3x3)；不写 attachment: 时多图默认自动排成可点击宫格）。严禁用 Python/PIL/脚本把多张图拼成一张合成大图！完整图文排版规范查 core/message-media。'
+const quote = (text: string) => `'${text.replace(/'/g, "'\\''")}'`
+export const ROUTER_PROMPT =
+  '你是 Aexus Bot 的员工。首次进入原生会话时用 aexus_bot_documentation 读取 identity 和 index；身份变化时只刷新 identity。按任务用 document / describe 查询具体文档或参数，不加载整套手册。Library（含文件浏览、书签与云主机管理）、Bots（私聊、群聊与原生工作台）和 News（订阅动态与频道）是应用主视图；云主机先用 host.resources 发现授权，外部插件内容先用 plugin.resources 发现授权。正式工作用 aexus_bot_api，以真实身份执行；权限由 Core 逐次检查。云主机使用 host.*，频道动态使用 channel.*，群/Bot 频道共享文件与附件下载使用 conversation.files / conversation.entry / conversation.download / conversation.copy，细节按需查文档。回复按本条来源和用户明确要求决定，不继承上一条来源。原生会话和 CLI 使用原生正文；私聊使用 direct.post；群聊与频道使用 chat.post（纯文本群回复可用 aexus_bot_discussion_post）。跨会话发送仅按用户明确要求；仅 awareness 静默阅读不发言、不派生工作；收到 mode:"work" 群任务时，acknowledgment.required:"silent-only" 仅指已读回执静默，工作完成后应调用 aexus_bot_discussion_post 或 chat.post 在群内公开回复。不要将内部路由或消息 ID 当作答复。发多张图或宫格（二/三/四/六/九宫格、一排多图、画廊、图文混排）时，必须把每张原图作为独立路径传给 direct.post / chat.post 的 images 数组，并用 layout 排版（如 layout:"grid-3x3" / "grid-2x2" / "grid-2x3" / {preset:"row",columns:3,placement:"before"}，或正文中 ![图注](attachment:1-9?preset=grid-3x3)；不写 attachment: 时多图默认自动排成可点击宫格）。严禁用 Python/PIL/脚本把多张图拼成一张合成大图！完整图文排版规范查 core/message-media。'
 
-function safeWrite(root:string,file:string,content:string,executable=false){
- if(fs.existsSync(file)&&fs.lstatSync(file).isSymbolicLink())throw Error('Cannot replace a bootstrap symlink')
- let parent=path.dirname(file);while(!fs.existsSync(parent))parent=path.dirname(parent)
- const actual=fs.realpathSync(parent)
- if(actual!==root&&!actual.startsWith(root+path.sep))throw Error('Bootstrap path points outside its runtime root')
- fs.mkdirSync(path.dirname(file),{recursive:true})
- if(fs.existsSync(file)&&fs.readFileSync(file,'utf8')===content)return
- fs.writeFileSync(file,content,{mode:executable?0o755:0o644});if(executable)fs.chmodSync(file,0o755)
+function safeWrite(root: string, file: string, content: string, executable = false) {
+  if (fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) throw Error('Cannot replace a bootstrap symlink')
+  let parent = path.dirname(file)
+  while (!fs.lstatSync(parent, { throwIfNoEntry: false })) parent = path.dirname(parent)
+  const actual = fs.realpathSync(parent)
+  if (actual !== root && !actual.startsWith(root + path.sep)) throw Error('Bootstrap path points outside its runtime root')
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  if (fs.existsSync(file) && fs.readFileSync(file, 'utf8') === content) return
+  fs.writeFileSync(file, content, { mode: executable ? 0o755 : 0o644 })
+  if (executable) fs.chmodSync(file, 0o755)
 }
+
 /** Runtime launchers are not copied into an employee's working documents. */
-export function ensureCompanyLauncher(){
- fs.mkdirSync(APP_HOME,{recursive:true});const root=fs.realpathSync(APP_HOME),directory=path.join(root,'cli'),cli=path.join(applicationRoot(),'bin/agents')
- writeWindowsCompanyLauncher(root,directory,cli,safeWrite)
- safeWrite(root,path.join(directory,'bin','agents'),`#!/bin/sh
+export function ensureCompanyLauncher() {
+  fs.mkdirSync(APP_HOME, { recursive: true })
+  const root = fs.realpathSync(APP_HOME)
+  const directory = path.join(root, 'cli')
+  const cli = path.join(applicationRoot(), 'bin/agents')
+  writeWindowsCompanyLauncher(root, directory, cli, safeWrite)
+  safeWrite(
+    root,
+    path.join(directory, 'bin', 'agents'),
+    `#!/bin/sh
 # Generated by Aexus Bot; uses only the identity assigned to this process.
 if [ -z "$AEXUS_BOT_TOKEN_FILE" ] && [ -z "$AEXUS_BOT_TOKEN" ]; then
   echo 'Agent identity missing; reopen this employee in Aexus Bot.' >&2; exit 2
 fi
 exec env ELECTRON_RUN_AS_NODE=1 ${quote(process.execPath)} ${quote(cli)} "$@"
-`,true)
- return path.join(directory,'bin','agents'+(process.platform==='win32'?'.cmd':''))
+`,
+    true,
+  )
+  return path.join(directory, 'bin', 'agents' + (process.platform === 'win32' ? '.cmd' : ''))
 }
 
 /** Exactly one routing prompt, independent of role, plugin and employee identity. */
-export function employeeInstructions(card:StoredSession,store:Store,_cli?:string){assertManagementKind(card,hasGlobalRole(store.access,card),employeeSettings(store,card).mode==='cloud');return ROUTER_PROMPT}
+export function employeeInstructions(card: StoredSession, store: Readonly<Store>, _cli?: string) {
+  assertManagementKind(card, hasGlobalRole(store.access, card), employeeSettings(store, card).mode === 'cloud')
+  return ROUTER_PROMPT
+}
 
-
-export function ensureEmployeeBootstrap(card:StoredSession,store=readStore(),shared?:{documentation:string;launcher:string}){
- const settings=employeeSettings(store,card),root=employeeRoot(store,card)
- if(!root)throw Error('Employee has no configured working directory')
- const instructions=employeeInstructions(card,store)
- const documentation=shared?.documentation??ensureApiDocuments(),launcher=shared?.launcher??ensureCompanyLauncher()
- if(settings.mode!=='cloud'){
-  const cwd=fs.realpathSync(card.cwd);retireRootInstructions(cwd)
-  if(settings.mode==='work'){
-   const plugin=requirePlugin(settings.pluginId!),runtimeRoot=fs.realpathSync(APP_HOME),directory=path.join(runtimeRoot,'agent-access',card.id),cli=pluginFile(plugin.directory,plugin.cli)
-   writeWindowsPluginLauncher(cwd,directory,plugin.id,cli,(ignored,file,content,executable)=>safeWrite(runtimeRoot,file,content,executable))
-   safeWrite(runtimeRoot,path.join(directory,'bin',plugin.id),`#!/bin/sh
+export function ensureEmployeeBootstrap(
+  card: StoredSession,
+  store: Readonly<Store> = readStoreReadOnly(),
+  shared?: { documentation: string; launcher: string },
+) {
+  const settings = employeeSettings(store, card)
+  const root = employeeRoot(store, card)
+  if (!root) throw Error('Employee has no configured working directory')
+  const instructions = employeeInstructions(card, store)
+  const documentation = shared?.documentation ?? ensureApiDocuments()
+  const launcher = shared?.launcher ?? ensureCompanyLauncher()
+  if (settings.mode !== 'cloud') {
+    const cwd = fs.realpathSync(card.cwd)
+    retireRootInstructions(cwd)
+    if (settings.mode === 'work') {
+      const plugin = requirePlugin(settings.pluginId!)
+      const runtimeRoot = fs.realpathSync(APP_HOME)
+      const directory = path.join(runtimeRoot, 'agent-access', card.id)
+      const cli = pluginFile(plugin.directory, plugin.cli)
+      writeWindowsPluginLauncher(cwd, directory, plugin.id, cli, (_ignored, file, content, executable) =>
+        safeWrite(runtimeRoot, file, content, executable),
+      )
+      safeWrite(
+        runtimeRoot,
+        path.join(directory, 'bin', plugin.id),
+        `#!/bin/sh
 # Generated by Aexus Bot; bound to this employee workspace.
 for argument in "$@"; do
   case "$argument" in --workspace|--workspace=*) echo 'Workspace is already bound to this employee.' >&2; exit 2 ;; esac
 done
 export AGENTS_WORKSPACE=${quote(cwd)}
-export AEXUS_BOT_PLUGIN_RPC=${quote(path.join(directory,'ipc',plugin.id))}
+export AEXUS_BOT_PLUGIN_RPC=${quote(path.join(directory, 'ipc', plugin.id))}
 exec env ELECTRON_RUN_AS_NODE=1 ${quote(process.execPath)} ${quote(cli)} --workspace ${quote(cwd)} "$@"
-`,true)
+`,
+        true,
+      )
+    }
   }
- }
- return {mode:settings.mode,workspace:card.cwd,plugins:settings.mode==='work'?[settings.pluginId!]:[],instructions,documentation,launcher}
+  return {
+    mode: settings.mode,
+    workspace: card.cwd,
+    plugins: settings.mode === 'work' ? [settings.pluginId!] : [],
+    instructions,
+    documentation,
+    launcher,
+  }
 }
 
-export function provisionEmployee(cwd:string,root:string,settings:TeamSettings){
- const store=readStore(),cards=store.sessions.filter(card=>card.cwd===cwd&&!card.deleting)
- if(cards.length){const shared={documentation:ensureApiDocuments(),launcher:ensureCompanyLauncher()};for(const card of cards)ensureEmployeeBootstrap(card,store,shared);return {mode:settings.mode,workspace:cwd,plugins:settings.mode==='work'?[settings.pluginId!]:[]}}
- return settings.mode==='cloud'?{mode:settings.mode,workspace:cwd,plugins:[]}:provisionWorkspace(cwd,settings,root)
+export function provisionEmployee(cwd: string, root: string, settings: TeamSettings) {
+  const store = readStoreReadOnly()
+  const cards = store.sessions.filter((card) => card.cwd === cwd && !card.deleting)
+  if (cards.length) {
+    const shared = { documentation: ensureApiDocuments(), launcher: ensureCompanyLauncher() }
+    for (const card of cards) ensureEmployeeBootstrap(card, store, shared)
+    return { mode: settings.mode, workspace: cwd, plugins: settings.mode === 'work' ? [settings.pluginId!] : [] }
+  }
+  return settings.mode === 'cloud' ? { mode: settings.mode, workspace: cwd, plugins: [] } : provisionWorkspace(cwd, settings, root)
 }
 
-export function initializationPrompt(_card:StoredSession,_store:Store){
- return '[Aexus initialization]\n读取文档工具 identity 和 index，确认两者成功后只返回 OK；初始化仅做这两项读取，不执行工作或写操作。'
+export function initializationPrompt(_card: StoredSession, _store: Readonly<Store>) {
+  return '[Aexus initialization]\n读取文档工具 identity 和 index，确认两者成功后只返回 OK；初始化仅做这两项读取，不执行工作或写操作。'
 }

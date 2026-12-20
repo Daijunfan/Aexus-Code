@@ -468,7 +468,7 @@ const wrapperCjs = path.join(buildTmp, 'mock-daemon.cjs')
 fs.writeFileSync(
   wrapperTs,
   `
-import { setNativeWebHost, type NativeWebHost, type NativeAuthStatus, type NativeNetworkTapEvent } from ${JSON.stringify(path.join(root, 'src/main/chats/native-host.ts'))}
+import { setNativeWebHost, type NativeWebHost, type NativeAuthStatus, type NativeNetworkTapEvent } from ${JSON.stringify(path.join(root, 'src/main/bot-bridge/native-host.ts'))}
 import { startRuntime } from ${JSON.stringify(path.join(root, 'src/main/runtime.ts'))}
 
 const MOCK_BASE = process.env.TEST_PROTOCOL_BASE_URL || ''

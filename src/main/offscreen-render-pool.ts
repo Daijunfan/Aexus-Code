@@ -21,6 +21,19 @@ const DEFAULT_MAX_CONCURRENT = Math.max(
 )
 
 /**
+ * Only `about:blank` and inline `data:text/html` visual payloads are permitted for
+ * page-initiated navigations/redirects inside offscreen visual render windows.
+ * Rejects `http://`, `https://`, `file://`, `javascript:`, and arbitrary schemes.
+ */
+export function isAllowedOffscreenUrl(rawUrl: string): boolean {
+  if (typeof rawUrl !== 'string') return false
+  const trimmed = rawUrl.trim()
+  if (trimmed === 'about:blank' || trimmed.startsWith('about:blank#')) return true
+  if (/^data:text\/html(?:[;,]|$)/i.test(trimmed)) return true
+  return false
+}
+
+/**
  * Bounded offscreen Chromium window pool + concurrency semaphore for PDF export
  * and HTML-to-PNG visual card rendering. Prevents spawning unbounded Chromium
  * renderer processes under concurrent multi-Agent load and avoids cold-start
@@ -52,6 +65,10 @@ export class OffscreenRenderPool {
     }
   }
 
+  stats(): OffscreenRenderPoolStats {
+    return this.getStats()
+  }
+
   private createWindow(width: number, height: number, backgroundColor: string): BrowserWindow {
     this.createdTotal += 1
     const win = new BrowserWindow({
@@ -65,9 +82,24 @@ export class OffscreenRenderPool {
         sandbox: true,
         contextIsolation: true,
         nodeIntegration: false,
+        webSecurity: true,
+        allowRunningInsecureContent: false,
+        webviewTag: false,
         spellcheck: false,
         backgroundThrottling: false,
       },
+    })
+    win.webContents.setWindowOpenHandler?.(() => ({ action: 'deny' }))
+    win.webContents.on?.('will-navigate', (event, url) => {
+      if (!isAllowedOffscreenUrl(url)) event.preventDefault()
+    })
+    win.webContents.on?.('will-redirect', (event, url) => {
+      if (!isAllowedOffscreenUrl(url)) event.preventDefault()
+    })
+    win.webContents.on?.('will-frame-navigate', (details) => {
+      if (!details.isMainFrame && !isAllowedOffscreenUrl(details.url)) {
+        details.preventDefault()
+      }
     })
     return win
   }
@@ -176,6 +208,10 @@ export class OffscreenRenderPool {
     }
   }
 
+  reopen(): void {
+    this.disposed = false
+  }
+
   dispose(): void {
     this.disposed = true
     while (this.idle.length > 0) {
@@ -187,6 +223,10 @@ export class OffscreenRenderPool {
       const next = this.waiters.shift()
       if (next) next()
     }
+  }
+
+  close(): void {
+    this.dispose()
   }
 }
 

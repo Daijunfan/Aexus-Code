@@ -1,18 +1,33 @@
-import fs from 'node:fs';
 import path from 'node:path';
-import { type LibraryDomainId, type LibraryDomainSummary, type LibraryFileHighlight, type LibraryOverview } from '../../shared/library-api';
+import {
+  type LibraryDomainId,
+  type LibraryDomainSummary,
+  type LibraryFileHighlight,
+  type LibraryOverview,
+} from '../../shared/library-api';
 import { APP_HOME } from '../../shared/core-paths';
 import { requireAppAdministrator } from '../authorization';
 import { listCloudHosts } from '../cloud-hosts';
 import { directStorageAsync } from '../direct-messages';
 import { sharedDirectory } from '../shared-directory';
 import { readStoreReadOnly } from '../store';
-import { collectDomainRoots, DIRECT_STORAGE_TTL_MS, insertBounded, MAX_HIGHLIGHT_CANDIDATES, OVERVIEW_TTL_MS, scanDirectory, yieldToEventLoop } from './scan';
+import {
+  collectDomainRootsAsync,
+  DIRECT_STORAGE_TTL_MS,
+  insertBounded,
+  invalidateDomainRootsCache,
+  LOCAL_SCAN_CONCURRENCY,
+  mapWithConcurrency,
+  MAX_HIGHLIGHT_CANDIDATES,
+  OVERVIEW_TTL_MS,
+  scanDirectory,
+  type DomainRootDescriptor,
+  type WalkResult,
+} from './scan';
+import { invalidateLibrarySearchIndex } from './search-index';
 
 let overviewCache: { at: number; value: LibraryOverview } | null = null;
 let inFlightOverview: Promise<LibraryOverview> | null = null;
-// Newest search wins: a keystroke makes stale walks and content reads stop.
-let latestSearchToken = 0;
 let directStorageCache: {
   at: number;
   ledgerBytes: number;
@@ -20,9 +35,10 @@ let directStorageCache: {
   messageCount: number;
 } | null = null;
 
-
 export function invalidateLibraryOverview(): void {
   overviewCache = null;
+  invalidateDomainRootsCache();
+  invalidateLibrarySearchIndex();
 }
 
 export async function libraryOverview(options: { refresh?: boolean } = {}): Promise<LibraryOverview> {
@@ -44,7 +60,7 @@ export async function libraryOverview(options: { refresh?: boolean } = {}): Prom
 }
 
 async function buildLibraryOverview(refresh: boolean): Promise<LibraryOverview> {
-  const { descriptors, privateCount, groupCount } = collectDomainRoots();
+  const { descriptors, privateCount, groupCount } = await collectDomainRootsAsync({ refresh });
   const hosts = listCloudHosts();
 
   const domainBytes: Record<LibraryDomainId, number> = {
@@ -63,20 +79,36 @@ async function buildLibraryOverview(refresh: boolean): Promise<LibraryOverview> 
   };
   const remoteCounts: Partial<Record<LibraryDomainId, number>> = {};
   const kindMap = new Map<string, { count: number; bytes: number }>();
-  // Bounded top-N instead of accumulating every scanned file (tens of
-  // thousands) and sorting the full set at the end.
   const recentHighlights: LibraryFileHighlight[] = [];
   const largestHighlights: LibraryFileHighlight[] = [];
 
+  const localDescriptors: DomainRootDescriptor[] = [];
   for (const desc of descriptors) {
     if (desc.remote) {
       remoteCounts[desc.domain] = (remoteCounts[desc.domain] ?? 0) + 1;
-      continue;
+    } else {
+      localDescriptors.push(desc);
     }
-    const scanned = await scanDirectory(desc.root, {
-      maxFiles: 600,
-      collectFiles: true,
-    });
+  }
+
+  const store = readStoreReadOnly();
+  const activeCards = store.sessions.filter((c) => !c.deleting);
+
+  // Scan local domain roots with bounded concurrency (4 roots at a time) concurrently with direct chat storage totals.
+  const [scannedList, privateTotals] = await Promise.all([
+    mapWithConcurrency<DomainRootDescriptor, WalkResult>(localDescriptors, LOCAL_SCAN_CONCURRENCY, (desc) =>
+      scanDirectory(desc.root, {
+        maxFiles: 600,
+        collectFiles: true,
+      }),
+    ),
+    privateChatStorageTotals(activeCards, refresh),
+  ]);
+
+  for (let i = 0; i < localDescriptors.length; i++) {
+    const desc = localDescriptors[i];
+    const scanned = scannedList[i];
+    if (!scanned) continue;
     domainBytes[desc.domain] += scanned.totalBytes;
     domainFiles[desc.domain] += scanned.fileCount;
 
@@ -113,9 +145,6 @@ async function buildLibraryOverview(refresh: boolean): Promise<LibraryOverview> 
   }
 
   // Add decoupled private chat message ledgers & staging uploads without touching employee workspaces
-  const store = readStoreReadOnly();
-  const activeCards = store.sessions.filter((c) => !c.deleting);
-  const privateTotals = await privateChatStorageTotals(activeCards, refresh);
   domainBytes.privateChats += privateTotals.ledgerBytes + privateTotals.uploadStagingBytes;
   const privateMessageCount = privateTotals.messageCount;
 
@@ -220,24 +249,22 @@ async function privateChatStorageTotals(
   if (!refresh && directStorageCache && Date.now() - directStorageCache.at < DIRECT_STORAGE_TTL_MS) {
     return directStorageCache;
   }
+  const perCard = await mapWithConcurrency(cards, LOCAL_SCAN_CONCURRENCY, async (card) => {
+    try {
+      return await directStorageAsync({ employee: card.id });
+    } catch {
+      return null;
+    }
+  });
   let ledgerBytes = 0;
   let uploadStagingBytes = 0;
   let messageCount = 0;
-  let index = 0;
-  for (const card of cards) {
-    try {
-      const info = await directStorageAsync({ employee: card.id });
-      ledgerBytes += info.ledgerBytes;
-      uploadStagingBytes += info.uploadStagingBytes;
-      // mediaBytes already accounted for in published:direct:<id>; staging is
-      // counted separately because it is not yet published.
-      messageCount += info.messageCount;
-    } catch {
-      /* Ignore unreadable direct storage. */
-    }
-    if (++index % 10 === 0) await yieldToEventLoop();
+  for (const info of perCard) {
+    if (!info) continue;
+    ledgerBytes += info.ledgerBytes;
+    uploadStagingBytes += info.uploadStagingBytes;
+    messageCount += info.messageCount;
   }
   directStorageCache = { at: Date.now(), ledgerBytes, uploadStagingBytes, messageCount };
   return directStorageCache;
 }
-

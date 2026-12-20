@@ -5,8 +5,7 @@ import {fixtureCore} from './fixtures/headless-core.mjs'
 const f=await fixtureCore(),transcript=id=>f.cli('session','transcript','--employee',id),input=id=>JSON.parse(fs.readFileSync(path.join(f.control,id+'-user.json'),'utf8')).text
 const rpc=async(cmd,args)=>{const result=await f.request(null,cmd,args);assert.ok(result.ok,result.error);return result.data}
 try{
- await f.cli('group','add','Studio');await f.cli('group','add','Other')
- const a=await f.create('Aster','Studio'),b=await f.create('Rowan','Other'),manager=await f.create('Lead','Studio','manager'),managerToken=await f.token(manager.id)
+ const a=await f.create('Aster'),b=await f.create('Rowan','manager'),manager=await f.create('Lead','manager'),managerToken=await f.token(manager.id)
  // Initialization now owns a native session; close it before seeding a dormant legacy history.
  await f.cli('session','close',(await f.status(a.id)).sessionId)
  const directory=path.join(f.env.AEXUS_BOT_HOME,'transcripts');fs.mkdirSync(directory,{recursive:true})

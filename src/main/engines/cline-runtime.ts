@@ -9,9 +9,8 @@ import os from 'node:os'
 import { randomUUID } from 'node:crypto'
 import { openTunnelTools } from '../tunnel'
 import { clineClient,type AcpPermission } from './cline-client'
+import { tryNotifyRpc } from './jsonl-rpc-client'
 import type { EngineStart,EngineDriver } from './contract'
-import type { Live } from '../sessions'
-import { sandboxFor } from './session-support'
 import { patchSession } from '../store'
 import { APP_HOME } from '../../shared/protocol'
 import { approvalHandler,cancelApprovals } from '../approvals'
@@ -34,7 +33,7 @@ export async function openCline(context:EngineStart){
   const state=engineState(context,{model:args.model||processProvider('cline').model})
   let receiptTaskId:string|undefined,receiptRead=false
   const markRead=()=>{if(receiptTaskId&&!receiptRead&&state.running){receiptRead=true;emit('session:receipt',{sessionId,taskId:receiptTaskId,stage:'read'})}}
-  let turnId='',textBlock=0,acceptUpdates=false,textSeen=false,reasoningSeen=false,toolSeen=false,nativeSaved=!!card?.clineSessionId
+  let turnId='',textBlock=0,acceptUpdates=false,textSeen=false,reasoningSeen=false,toolSeen=false,nativeSaved=!!card?.clineSessionId,closing=false
   // ACP session/new is only an in-memory handle. Native history starts with the first turn.
   const rememberNative=()=>{if(!nativeSaved&&state.sessionId){patchSession(cardId,{clineSessionId:state.sessionId});nativeSaved=true}}
   const launch=context.remoteLaunch,tunnel=launch?await openTunnelTools(launch):undefined,approved=new Map<string,number>()
@@ -59,7 +58,11 @@ export async function openCline(context:EngineStart){
     return {outcome:option?{outcome:'selected',optionId:option.optionId}:{outcome:'cancelled'}}
   }
   let client:Awaited<ReturnType<typeof clineClient>>
-  try{client=await clineClient({cwd:launch?.cwd??cwd,remoteLaunch:launch,mcpBridge:{tools:[...(tunnel?.tools??[]),DISCUSSION_TOOL,DOCUMENTATION_TOOL,API_TOOL],close:()=>tunnel?.close(),call:async(name,input,signal,callId)=>{
+  try{client=await clineClient({onExit:info=>{
+    if(!info.unexpected||closing||state.running)return
+    state.ended=true;tunnel?.close();cancelApprovals(sessionId)
+    if(isOpen(sessionId))host.onEnded?.(sessionId,info.error)
+  },cwd:launch?.cwd??cwd,remoteLaunch:launch,mcpBridge:{tools:[...(tunnel?.tools??[]),DISCUSSION_TOOL,DOCUMENTATION_TOOL,API_TOOL],close:()=>tunnel?.close(),call:async(name,input,signal,callId)=>{
     if((name===DISCUSSION_TOOL.name||name===DOCUMENTATION_TOOL.name||name===API_TOOL.name)){const result=await (name===DISCUSSION_TOOL.name?invokeDiscussionTool:name===API_TOOL.name?invokeApiTool:invokeDocumentationTool)(state,input,String(callId??''),state.abort?AbortSignal.any([state.abort.signal,signal]):signal);return nativeToolResult(result)}
     const key=signature(name,input),count=approved.get(key)??0
     if(!state.running||!state.abort||state.abort.signal.aborted||!count)throw Error('Tunnel operation has no matching Core approval')
@@ -83,19 +86,21 @@ export async function openCline(context:EngineStart){
     if(state.model)await client.call('session/set_config_option',{sessionId:state.sessionId,configId:'model',value:state.model})
     const unsupported=(name:string)=>Promise.reject(Error('Cline ACP does not support '+name))
     state.driver={
+      isAlive(){return !state.ended&&!closing&&client.alive()},
       send(text,images,taskId){
+        if(state.ended||closing||!client.alive())throw Error('Cline session connection closed; reopening required')
         receiptTaskId=taskId;receiptRead=false
         const attachment=client.stageImages(images)
         const prompt=[text,attachment?.marker].filter(Boolean).join('\n\n')
         state.running=true;state.abort=new AbortController();turnId=randomUUID();textBlock=0;textSeen=false;reasoningSeen=false;toolSeen=false;acceptUpdates=true;rememberMeta(sessionId,{busy:true});emit('session:turn-start',{sessionId})
         state.finished=(async()=>{let error:string|undefined
-          try{const result=await client.call('session/prompt',{sessionId:state.sessionId,prompt:[{type:'text',text:prompt}]},0);if(result.stopReason!=='cancelled')attachment?.verify();if(reasoningSeen&&!client.managedReasoning)throw Error('Cline returned reasoning despite Thinking off');if(result.stopReason!=='cancelled'&&!textSeen&&!toolSeen&&!state.acknowledging)throw Error('Cline returned no assistant response');if(result.stopReason==='cancelled')throw Error('Interrupted')}catch(cause){error=client.redact(String((cause as Error).message));if(isOpen(sessionId))emit('session:error',{sessionId,message:error})}
-          finally{approved.clear();acceptUpdates=false;state.running=false;state.abort=undefined;cancelApprovals(sessionId);rememberMeta(sessionId,{busy:false});emit('session:result',{sessionId,success:!error,error});emit('session:turn-end',{sessionId});if(isOpen(sessionId))dispatchQueued(state,sessionId)}
+          try{const result=await client.call('session/prompt',{sessionId:state.sessionId,prompt:[{type:'text',text:prompt}]},0);if(result.stopReason!=='cancelled')attachment?.verify();if(reasoningSeen&&!client.managedReasoning)throw Error('Cline returned reasoning despite Thinking off');if(result.stopReason!=='cancelled'&&!textSeen&&!toolSeen&&!state.acknowledging)throw Error('Cline returned no assistant response');if(result.stopReason==='cancelled')throw Error('Interrupted')}catch(cause){error=client.redact(String((cause as Error).message))}
+          finally{approved.clear();acceptUpdates=false;state.running=false;state.abort=undefined;cancelApprovals(sessionId);rememberMeta(sessionId,{busy:false});if(!closing&&!client.alive()){state.ended=true;tunnel?.close();if(isOpen(sessionId))host.onEnded?.(sessionId,error||'Cline connection ended unexpectedly')}else if(!closing){if(error&&isOpen(sessionId))emit('session:error',{sessionId,message:error});if(isOpen(sessionId)){emit('session:result',{sessionId,success:!error,error});emit('session:turn-end',{sessionId});dispatchQueued(state,sessionId)}}}
         })()
       },
       steer(){return unsupported('steering; enqueue the next task instead')},
-      async interrupt(){if(state.running){state.abort?.abort();client.notify('session/cancel',{sessionId:state.sessionId});await state.finished}},
-      async close(){acceptUpdates=false;state.abort?.abort();tunnel?.close();await client.close();await state.finished},
+      async interrupt(){if(state.running){state.abort?.abort();tryNotifyRpc(client,'session/cancel',{sessionId:state.sessionId});await state.finished}},
+      async close(){closing=true;state.ended=true;acceptUpdates=false;state.abort?.abort();tunnel?.close();await client.close();await state.finished},
       async whenIdle(){await state.finished},
       async setModel(model){await client.call('session/set_config_option',{sessionId:state.sessionId,configId:'model',value:model||processProvider('cline').model})},
       async setPlan(enabled){await client.call('session/set_mode',{sessionId:state.sessionId,modeId:enabled?'plan':'act'})},

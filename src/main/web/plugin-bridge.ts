@@ -1,5 +1,9 @@
-/** A sandboxed plugin has no Core cookie/CSRF token. Its parent brokers declared RPC through Core. */
-export function pluginBridge(token:string){return `(()=>{
+/**
+ * A sandboxed plugin has no Core cookie or CSRF token.
+ * Its parent document brokers declared RPC calls through Core over a dedicated MessageChannel.
+ */
+export function pluginBridge(token: string): string {
+  return `(()=>{
 const token=${JSON.stringify(token)},original=window.fetch.bind(window);
 window.fetch=async(input,options)=>{
  const request=new Request(input,options),url=new URL(request.url);
@@ -16,4 +20,5 @@ window.fetch=async(input,options)=>{
   window.parent.postMessage({type:url.pathname.endsWith('/host-rpc')?'agents-plugin:host-rpc':'agents-plugin:rpc',token,request:rpc},'*',[channel.port2]);
  });
 };
-})();`}
+})();`
+}

@@ -5,7 +5,7 @@ import { createRequire } from 'node:module'
 import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
-import { randomUUID } from 'node:crypto'
+import { createHmac, randomUUID } from 'node:crypto'
 import { promisify } from 'node:util'
 import { WebSocket } from 'ws'
 import { fixtureCore } from './fixtures/headless-core.mjs'
@@ -135,16 +135,31 @@ try {
   let heldGeminiCatalog
   let holdGeminiCatalog = false
 
+  const bridgePairingToken = JSON.parse(
+    fs.readFileSync(path.join(f.env.AEXUS_BOT_HOME, 'chats-web', 'ext-bridge-token.json'), 'utf8'),
+  ).token
+
   extWs = new WebSocket(`ws://127.0.0.1:${status0.extensionPort}/ext-ws`)
   sockets.push(extWs)
-  await new Promise((resolve, reject) => {
-    extWs.once('open', resolve)
+
+  const extWsAcked = new Promise((resolve, reject) => {
     extWs.once('error', reject)
+    extWs.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString('utf8'))
+      if (msg?.type === 'helloAck') resolve()
+    })
   })
-  extWs.send(JSON.stringify({ type: 'hello', client: 'mock-ext', version: '1.0.0' }))
 
   extWs.on('message', (raw) => {
     const req = JSON.parse(raw.toString('utf8'))
+    if (req?.type === 'challenge') {
+      const clientNonce = randomUUID().replace(/-/g, '')
+      const authProof = createHmac('sha256', bridgePairingToken)
+        .update(`client:${req.serverNonce}:${clientNonce}`, 'utf8')
+        .digest('hex')
+      extWs.send(JSON.stringify({ type: 'hello', client: 'mock-ext', version: '1.0.0', clientNonce, authProof }))
+      return
+    }
     if (!req.id || !req.method) return
     const reply = (ok, resultOrErr) => {
       if (extWs.readyState === WebSocket.OPEN) {
@@ -209,6 +224,7 @@ try {
               url: st.url,
               title: p.adapter?.name || 'ChatGPT',
               bodyText: '',
+              singleSubmit: true,
               hasTurnstile: false,
               hasInput: true,
               hasLoginPrompt: false,
@@ -231,7 +247,7 @@ try {
               currentUrl: st.url,
             },
           })
-          if (holdGeminiCatalog && p.adapter?.id === 'gemini' && p.probeToolMenu) heldGeminiCatalog = sendMeta
+          if (holdGeminiCatalog && p.adapter?.id === 'gemini') heldGeminiCatalog = sendMeta
           else sendMeta()
         } else if (op === 'readModels') {
           reply(true, {
@@ -256,28 +272,40 @@ try {
           st.stopped = false
           st.url = `https://chatgpt.com/c/tab-${st.tabId}`
           reply(true, { ok: true, data: { ok: true, remainingTextLen: 0 } })
-        } else if (op === 'responseSnapshot') {
+        } else if (op === 'responseSnapshot' || op === 'waitForResponse') {
           st.polls += 1
+          let snap
           if (st.count === 0) {
-            reply(true, { ok: true, data: { count: 0, lastText: '', isGenerating: false, url: st.url } })
+            snap = { count: 0, lastText: '', isGenerating: false, url: st.url }
           } else if (st.stopped) {
-            reply(true, { ok: true, data: { count: st.count, lastText: 'Partial stopped text', isGenerating: false, livePhase: '', url: st.url } })
+            snap = { count: st.count, lastText: 'Partial stopped text', isGenerating: false, livePhase: '', url: st.url }
           } else if (st.slow) {
-            reply(true, { ok: true, data: { count: st.count, lastText: `Slow partial ${st.polls}`, isGenerating: true, livePhase: '正在深度推理思考…', url: st.url } })
+            snap = { count: st.count, lastText: `Slow partial ${st.polls}`, isGenerating: true, livePhase: '正在深度推理思考…', url: st.url }
           } else {
             const done = st.polls >= 15
             const partial = st.polls < 3 ? 'Working' : `Reply from tab ${st.tabId}: ${st.prompt}.`
-            reply(true, {
-              ok: true,
-              data: {
-                count: st.count,
-                lastText: partial,
-                isGenerating: !done,
-                livePhase: done ? '' : '正在生成…',
-                url: st.url,
-              },
-            })
+            snap = {
+              count: st.count,
+              lastText: partial,
+              isGenerating: !done,
+              livePhase: done ? '' : '正在生成…',
+              url: st.url,
+            }
           }
+          const payload =
+            op === 'waitForResponse'
+              ? { ok: true, data: { revision: `${st.count}:${st.polls}:${snap.lastText.length}`, snapshot: snap } }
+              : { ok: true, data: snap }
+          const delayMs =
+            op === 'waitForResponse'
+              ? !snap.isGenerating && p.after
+                ? Math.min(120, Math.max(25, Number(p.waitMs) || 80))
+                : st.slow && st.polls > 1
+                  ? 40
+                  : 0
+              : 0
+          if (delayMs > 0) setTimeout(() => reply(true, payload), delayMs).unref()
+          else reply(true, payload)
         } else if (op === 'stopGenerating') {
           st.stopped = true
           stopCalls.push(st.tabId)
@@ -305,6 +333,7 @@ try {
     }
   })
 
+  await extWsAcked
   await f.until(async () => {
     const s = await f.cli('chats', 'status')
     return s.extensionConnected && s.providers.find((p) => p.id === 'chatgpt')?.status === 'unchecked'
@@ -445,8 +474,113 @@ try {
   assert.match(charBAfterDisc.rounds.at(-1).error, /disconnected/i)
   pass(`half-open extension disconnect settles active round to error promptly (${settleMs}ms)`)
 
-  // 4. Fixture provider: Fork, Parallel async send + chats.follow (Unix socket + Web /api/follow + WS /api/events), Attachments, New Chat
-  const fix1 = await f.cli('chats', 'create', '--name', 'Fix Prime', '--provider-id', 'fixture')
+  // 4. Reconnect Mock Extension (ext2) and verify Fork, Parallel async send + chats.follow (Unix socket + Web /api/follow + WS /api/events), Attachments, Fast/Slow follow, Delegation & New Chat
+  const ext2 = new WebSocket(`ws://127.0.0.1:${status0.extensionPort}/ext-ws`)
+  sockets.push(ext2)
+  let resolveExt2Ack
+  const ext2Acked = new Promise((resolve, reject) => {
+    resolveExt2Ack = resolve
+    ext2.once('error', reject)
+  })
+  const tabs2 = new Map()
+  let nextTab2 = 500
+  ext2.on('message', (raw) => {
+    const req = JSON.parse(raw.toString('utf8'))
+    if (req?.type === 'challenge') {
+      const clientNonce = randomUUID().replace(/-/g, '')
+      const authProof = createHmac('sha256', bridgePairingToken)
+        .update(`client:${req.serverNonce}:${clientNonce}`, 'utf8')
+        .digest('hex')
+      ext2.send(JSON.stringify({ type: 'hello', client: 'mock-ext-2', version: '1.0.0', clientNonce, authProof }))
+      return
+    }
+    if (req?.type === 'helloAck') {
+      resolveExt2Ack()
+      return
+    }
+    if (!req.id || !req.method) return
+    const reply = (ok, result) => {
+      if (ext2.readyState === WebSocket.OPEN) ext2.send(JSON.stringify({ id: req.id, ok, result }))
+    }
+    if (req.method === 'createTab') {
+      const tabId = nextTab2++
+      tabs2.set(tabId, { tabId, url: req.params.url || 'about:blank', prompt: '', fileNames: [], count: 0, polls: 0, slow: false, urlSlow: false })
+      reply(true, { tabId, windowId: 2 })
+    } else if (req.method === 'navigateTab') {
+      const st = tabs2.get(req.params.tabId)
+      if (st) st.url = req.params.url
+      reply(true, { ok: true, url: req.params.url })
+    } else if (req.method === 'closeTab') {
+      tabs2.delete(req.params.tabId)
+      reply(true, { ok: true })
+    } else if (req.method === 'cleanupTabs') {
+      tabs2.clear()
+      reply(true, { ok: true })
+    } else if (req.method === 'tabOp') {
+      const st = tabs2.get(req.params.tabId)
+      const op = req.params.op
+      const p = req.params.params || {}
+      if (!st) return reply(true, { ok: false, error: 'Tab missing' })
+      if (op === 'inspectPage') {
+        const isGem = String(st.url || '').includes('gemini.google.com')
+        reply(true, { ok: true, data: { url: st.url, title: isGem ? 'Google Gemini' : 'ChatGPT', bodyText: '', singleSubmit: true, ...(isGem ? { surfaceMode: 'chat' } : {}), hasTurnstile: false, hasInput: true, hasLoginPrompt: false, hasLoggedInMarker: true, hasLocalStorageAuth: true, readyState: 'complete' } })
+      } else if (op === 'injectAndSubmit') {
+        st.prompt = p.prompt || ''
+        st.fileNames = Array.isArray(p.files) ? p.files.map((file) => file?.name).filter(Boolean) : []
+        st.polls = 0
+        st.count += 1
+        st.urlSlow = st.url.includes('slow')
+        st.slow = st.prompt.includes('[[slow]]') || st.urlSlow
+        if (st.url === 'https://gemini.google.com/app' || st.url === 'https://gemini.google.com/app/') {
+          st.url = `https://gemini.google.com/app/c/tab-${st.tabId}`
+        }
+        reply(true, { ok: true, data: { ok: true, remainingTextLen: 0 } })
+      } else if (op === 'responseSnapshot' || op === 'waitForResponse') {
+        st.polls += 1
+        const snap =
+          st.count === 0
+            ? { count: 0, lastText: '', isGenerating: false, url: st.url }
+            : (() => {
+                const targetPolls = st.urlSlow ? 35 : st.slow ? 8 : 3
+                const done = st.polls >= targetPolls
+                const fileSuffix = st.fileNames.length ? ` [${st.fileNames.join(',')}]` : ''
+                return {
+                  count: st.count,
+                  lastText: done ? `Done ${st.tabId}${fileSuffix}.` : `Part ${st.polls}`,
+                  isGenerating: !done,
+                  livePhase: done ? '' : '生成中…',
+                  url: st.url,
+                }
+              })()
+        const payload =
+          op === 'waitForResponse'
+            ? { ok: true, data: { revision: `${st.count}:${st.polls}:${snap.lastText.length}`, snapshot: snap } }
+            : { ok: true, data: snap }
+        const delayMs =
+          op === 'waitForResponse'
+            ? !snap.isGenerating && p.after
+              ? Math.min(120, Math.max(25, Number(p.waitMs) || 80))
+              : st.urlSlow
+                ? 80
+                : st.slow
+                  ? 40
+                  : 15
+            : 0
+        if (delayMs > 0) setTimeout(() => reply(true, payload), delayMs).unref()
+        else reply(true, payload)
+      } else if (op === 'getUrl') {
+        reply(true, { ok: true, data: st.url })
+      } else {
+        reply(true, { ok: true, data: {} })
+      }
+    } else {
+      reply(true, { ok: true })
+    }
+  })
+  await ext2Acked
+  await f.until(async () => (await f.cli('chats', 'status')).extensionConnected === true, 'ext2 connected')
+
+  const fix1 = await f.cli('chats', 'create', '--name', 'Fix Prime', '--provider-id', 'gemini')
   await f.cli('chats', 'send', '--characters', JSON.stringify([fix1.id]), '--prompt', 'Round one prompt')
   await f.cli('chats', 'send', '--characters', JSON.stringify([fix1.id]), '--prompt', 'Round two prompt')
   const fix1Full = await f.cli('chats', 'get', fix1.id)
@@ -564,64 +698,6 @@ try {
 
   // True fast vs slow single-character chats.follow (--character without --run-id) using mock extension tabs
   {
-    const ext2 = new WebSocket(`ws://127.0.0.1:${status0.extensionPort}/ext-ws`)
-    sockets.push(ext2)
-    await new Promise((resolve, reject) => {
-      ext2.once('open', resolve)
-      ext2.once('error', reject)
-    })
-    ext2.send(JSON.stringify({ type: 'hello', client: 'mock-ext-2', version: '1.0.0' }))
-    const tabs2 = new Map()
-    let nextTab2 = 500
-    ext2.on('message', (raw) => {
-      const req = JSON.parse(raw.toString('utf8'))
-      if (!req.id || !req.method) return
-      const reply = (ok, result) => {
-        if (ext2.readyState === WebSocket.OPEN) ext2.send(JSON.stringify({ id: req.id, ok, result }))
-      }
-      if (req.method === 'createTab') {
-        const tabId = nextTab2++
-        tabs2.set(tabId, { tabId, url: req.params.url || 'about:blank', prompt: '', count: 0, polls: 0, slow: false })
-        reply(true, { tabId, windowId: 2 })
-      } else if (req.method === 'navigateTab') {
-        const st = tabs2.get(req.params.tabId)
-        if (st) st.url = req.params.url
-        reply(true, { ok: true, url: req.params.url })
-      } else if (req.method === 'closeTab') {
-        tabs2.delete(req.params.tabId)
-        reply(true, { ok: true })
-      } else if (req.method === 'cleanupTabs') {
-        tabs2.clear()
-        reply(true, { ok: true })
-      } else if (req.method === 'tabOp') {
-        const st = tabs2.get(req.params.tabId)
-        const op = req.params.op
-        const p = req.params.params || {}
-        if (!st) return reply(true, { ok: false, error: 'Tab missing' })
-        if (op === 'inspectPage') {
-          reply(true, { ok: true, data: { url: st.url, title: 'ChatGPT', bodyText: '', hasTurnstile: false, hasInput: true, hasLoginPrompt: false, hasLoggedInMarker: true, hasLocalStorageAuth: true, readyState: 'complete' } })
-        } else if (op === 'injectAndSubmit') {
-          st.prompt = p.prompt || ''
-          st.polls = 0
-          st.count += 1
-          st.slow = st.prompt.includes('[[slow]]') || st.url.includes('slow')
-          reply(true, { ok: true, data: { ok: true, remainingTextLen: 0 } })
-        } else if (op === 'responseSnapshot') {
-          st.polls += 1
-          if (st.count === 0) return reply(true, { ok: true, data: { count: 0, lastText: '', isGenerating: false, url: st.url } })
-          const done = st.slow ? st.polls >= 35 : st.polls >= 3
-          reply(true, { ok: true, data: { count: st.count, lastText: done ? `Done ${st.tabId}.` : `Part ${st.polls}`, isGenerating: !done, livePhase: done ? '' : '生成中…', url: st.url } })
-        } else if (op === 'getUrl') {
-          reply(true, { ok: true, data: st.url })
-        } else {
-          reply(true, { ok: true, data: {} })
-        }
-      } else {
-        reply(true, { ok: true })
-      }
-    })
-    await f.until(async () => (await f.cli('chats', 'status')).extensionConnected === true, 'ext2 connected')
-
     const cFast = await f.cli('chats', 'create', '--name', 'FastOne', '--provider-id', 'chatgpt', '--session-url', 'https://chatgpt.com/c/fast')
     const cSlow = await f.cli('chats', 'create', '--name', 'SlowOne', '--provider-id', 'chatgpt', '--session-url', 'https://chatgpt.com/c/slow')
     const batch = await f.cli('chats', 'send', '--characters', JSON.stringify([cFast.id, cSlow.id]), '--prompt', 'batch race', '--async')
@@ -647,7 +723,6 @@ try {
     assert.match(answer.reply, /^Done /)
     const matching = [...tabs2.values()].filter(tab => tab.prompt === prompt)
     assert.deepEqual(matching.map(tab => [tab.url, tab.count]), [['https://chatgpt.com/c/fast', 2]])
-    ext2.close()
     pass('authorized employee sends and reads a reply through the Chrome extension protocol in the exact linked conversation')
   }
 
@@ -679,13 +754,14 @@ try {
 
   const secStatus = await f.call(secToken, 'chats', 'status')
   assert.ok(secStatus.extensionPort > 0)
-  const secChar = await f.call(secToken, 'chats', 'create', '--name', 'SecChar', '--provider-id', 'fixture')
+  const secChar = await f.call(secToken, 'chats', 'create', '--name', 'SecChar', '--provider-id', 'gemini')
   const secSend = await f.call(secToken, 'chats', 'send', '--characters', JSON.stringify([secChar.id]), '--prompt', 'Secretary run')
   assert.equal(secSend.results[0].ok, true)
   const secFork = await f.call(secToken, 'chats', 'fork', secChar.id, '--name', 'SecFork')
   assert.equal(secFork.forkedFromId, secChar.id)
   await f.call(secToken, 'chats', 'delete', secFork.id)
   await f.call(secToken, 'chats', 'delete', secChar.id)
+  ext2.close()
   pass('Secretary and operator have parity on Chats administration, while other roles are denied')
 
   // 6. Startup recovery of interrupted 'streaming' round across Core restart

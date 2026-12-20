@@ -1,12 +1,13 @@
 import type { BotBinding, BotFile, BotLiveState, BotProvider } from '../../shared/bot-workers'
 import type { ChatComposerChoice } from '../../shared/bot-skills'
 
-export type BotStreamEventKind = 'thinking' | 'delta' | 'message' | 'status' | 'done' | 'error'
+export type BotStreamEventKind = 'thinking' | 'delta' | 'chunk' | 'message' | 'status' | 'done' | 'error'
 
 export type BotStreamEvent = {
   botId: string
   kind: BotStreamEventKind
   text?: string
+  delta?: string
   messageId?: string
   status?: string
   error?: string
@@ -58,6 +59,8 @@ export type BotTransportMessage = {
   visibleTimestamp?: boolean
   authorName?: string
   authorAgentId?: string
+  toAgent?: string
+  fromAgent?: string
   requestId?: string
   turnId?: string
   files: BotFile[]

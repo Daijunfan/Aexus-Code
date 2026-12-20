@@ -52,10 +52,12 @@ export function channelTimeline(args:Record<string,any>):ChannelTimeline{
   const orderedRaw=newsIds.map(id=>rawById.get(id)).filter((row):row is Row=>!!row)
   for(const post of projectChannelPosts(orderedRaw))postsById.set(post.id,post)
  }
- const entries:ChannelTimelineEntry[]=ordered.map(row=>{
-  if(row.kind==='message')return {kind:'message',id:row.id,time:row.time,message:getChannelMessage(id,row.id)}
-  const {saved:_saved,savedAt:_savedAt,...post}=postsById.get(String(row.id))!
-  return {kind:'news',id:row.id,time:row.time,post}
+ const entries:ChannelTimelineEntry[]=ordered.flatMap((row):ChannelTimelineEntry[]=>{
+  if(row.kind==='message')return [{kind:'message',id:row.id,time:row.time,message:getChannelMessage(id,row.id)}]
+  const found=postsById.get(String(row.id))
+  if(!found)return []
+  const {saved:_saved,savedAt:_savedAt,...post}=found
+  return [{kind:'news',id:row.id,time:row.time,post}]
  })
  return {entries,nextCursor:rows.length>limit&&last?Buffer.from(JSON.stringify([1,id,kind,beforeEntry,last.time,last.id])).toString('base64url'):null,order:'chronological'}
 }

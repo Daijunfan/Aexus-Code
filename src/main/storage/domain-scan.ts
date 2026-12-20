@@ -7,10 +7,10 @@ import type { MessageVisualCard } from '../../shared/visual-cards'
 import { authorize } from '../authorization'
 import { all as queryChannels } from '../channel-store'
 import { listAllChannelStorage } from '../channel-storage'
-import { catalog as chatCatalog } from '../chat-group-store'
+import { catalogReadOnly as chatCatalog } from '../chat-group-store'
 import { cloudHostTarget, listCloudHosts } from '../cloud-hosts'
 import { sharedDirectory } from '../shared-directory'
-import { readStore } from '../store'
+import { readStoreReadOnly } from '../store'
 import { executeRemote } from '../tunnel'
 import { deliverVisualToConversation } from '../visual-capture'
 import { formatBytes, localEmployeeWorkspace, localGroupStorageRoot } from './guard'
@@ -26,7 +26,7 @@ export async function storageScan(args: {
   publishTo?: { conversation: string; text?: string; clientMessageId?: string }
 } = {}) {
   authorize('storage.scan', args)
-  const store = readStore()
+  const store = readStoreReadOnly()
   const top = args.top ?? 15
   const staleCutoffMs = Date.now() - Math.max(1, Number(args.staleDays ?? 14)) * 86400_000
   const selected = new Set<LibraryDomainId>(

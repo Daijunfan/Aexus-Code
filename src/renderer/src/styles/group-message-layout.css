@@ -1,3 +1,4 @@
+@layer views {
 /* Keep author identity outside the paper surface; the existing bubble owns all message actions. */
 .group-message-row{--group-portrait-size:34px;--group-portrait-gap:9px;display:flex;align-items:flex-end;gap:var(--group-portrait-gap);width:100%;min-width:0;margin:0 0 14px;box-sizing:border-box}
 .group-message-row.is-outgoing{flex-direction:row-reverse}
@@ -28,4 +29,5 @@
  .group-message-row{--group-portrait-size:32px;--group-portrait-gap:8px;margin-bottom:12px}
  .group-message-row>.message-author-avatar{border-radius:12px}
  .group-message-row:is([data-bubble-group=first],[data-bubble-group=middle]):not(:has([data-message-layout=reading])){margin-bottom:4px}
+}
 }

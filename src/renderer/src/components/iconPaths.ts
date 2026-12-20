@@ -1,6 +1,7 @@
 import type { ComponentType, SVGProps } from 'react'
 import type { LucideIcon } from 'lucide-react'
 import {
+  Activity,
   Archive,
   ArrowDown,
   ArrowLeft,
@@ -18,6 +19,7 @@ import {
   BookOpen,
   Bookmark,
   Bot,
+  BotMessageSquare,
   Braces,
   CalendarDays,
   Check,
@@ -132,7 +134,6 @@ import {
   Server,
   Settings,
   Shapes,
-  Shield,
   ShieldCheck,
   SlidersHorizontal,
   Smile,
@@ -325,6 +326,8 @@ export const iconSpecs: Record<string, IconSpec> = {
   'debug-disconnect': s(Unplug),
   terminal: s(Terminal),
   robot: s(Bot),
+  hubot: s(BotMessageSquare),
+  pulse: s(Activity),
   tools: s(Wrench),
   'git-compare': s(GitCompare),
   'git-merge': s(GitMerge),

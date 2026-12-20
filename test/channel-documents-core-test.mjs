@@ -35,7 +35,7 @@ try{
   assert.equal((await rpc('channel.file-download',{postId:post.id,fileId:file.id})).state,'completed')
  }
  ok(fs.readFileSync(path.join(workspace.root,'annual.pdf'),'utf8')==='User-owned original','download never overwrites a user file with the same name')
- await f.cli('group','add','Permissions');const employee=await f.create('Reader','Permissions'),token=await f.token(employee.id)
+ const employee=await f.create('Reader'),token=await f.token(employee.id)
  ok((await f.request(token,'channel.file-download',{postId:post.id,fileId:files[0].id})).ok===false,'an Agent cannot initiate the human download operation')
  assert.equal((await f.request(null,'channel.publish',{...args,externalId:'bad',files:[{...files[0],sha256:'../secrets'}]})).ok,false)
  const damaged={...files[2],id:'damaged',bytes:files[2].bytes+1};const bad=await rpc('channel.publish',{...args,externalId:'bad-size',files:[damaged]})

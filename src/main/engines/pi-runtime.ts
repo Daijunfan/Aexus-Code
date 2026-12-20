@@ -9,9 +9,7 @@ import { randomUUID } from 'node:crypto'
 import { openTunnelTools } from '../tunnel'
 import { piClient } from './pi-client'
 import type { EngineStart,EngineDriver } from './contract'
-import type { Live } from '../sessions'
-import { sandboxFor } from './session-support'
-import { patchSession,readStore } from '../store'
+import { patchSession,readStoreReadOnly } from '../store'
 import { activateClonedContextFallback } from '../employee-context'
 import { APP_HOME } from '../../shared/protocol'
 import { approvalHandler,cancelApprovals } from '../approvals'
@@ -35,10 +33,14 @@ export async function openPi(context:EngineStart){
   const approve=approvalHandler(sessionId,()=>emit('session:changed',{sessionId}))
   let receiptTaskId:string|undefined,receiptRead=false
   const markRead=()=>{if(receiptTaskId&&!receiptRead&&state.running){receiptRead=true;emit('session:receipt',{sessionId,taskId:receiptTaskId,stage:'read'})}}
-  let turnId='',message=0,finish:(()=>void)|undefined,failure:string|undefined,textSeen=false
+  let turnId='',message=0,finish:((error?:Error)=>void)|undefined,failure:string|undefined,textSeen=false,closing=false,registered=false,processFailed=false
   const tunnel=context.remoteLaunch?await openTunnelTools(context.remoteLaunch):undefined
   const approved=new Map<string,string>()
-  const client=piClient({api:{tool:API_TOOL,call:(input,callId)=>invokeApiTool(state,input,callId,state.abort?.signal)},documentation:{tool:DOCUMENTATION_TOOL,call:(input,callId)=>invokeDocumentationTool(state,input,callId,state.abort?.signal)},discussion:{tool:DISCUSSION_TOOL,call:(input,callId)=>invokeDiscussionTool(state,input,callId,state.abort?.signal)},cwd:context.remoteLaunch?.cwd??cwd,remoteLaunch:context.remoteLaunch,tunnelTools:tunnel?.tools,onTunnelCall:async request=>{
+  const client=piClient({onExit:info=>{
+    if(!info.unexpected||closing||state.running||state.ended||!registered)return
+    state.ended=true;tunnel?.close();cancelApprovals(sessionId)
+    if(isOpen(sessionId))host.onEnded?.(sessionId,info.error)
+  },api:{tool:API_TOOL,call:(input,callId)=>invokeApiTool(state,input,callId,state.abort?.signal)},documentation:{tool:DOCUMENTATION_TOOL,call:(input,callId)=>invokeDocumentationTool(state,input,callId,state.abort?.signal)},discussion:{tool:DISCUSSION_TOOL,call:(input,callId)=>invokeDiscussionTool(state,input,callId,state.abort?.signal)},cwd:context.remoteLaunch?.cwd??cwd,remoteLaunch:context.remoteLaunch,tunnelTools:tunnel?.tools,onTunnelCall:async request=>{
     const signature=JSON.stringify([request.toolName,request.input]);if(!state.running||state.abort?.signal.aborted||!tunnel||approved.get(request.toolCallId)!==signature)throw Error('Tunnel operation has no matching Core approval')
     approved.delete(request.toolCallId);return tunnel.call(request.toolName.slice('tunnel__'.length),request.input,state.abort?.signal)
   },directory,workRoot:context.workRoot,employeeId:cardId,model:state.model,sessionFile:card?.piSessionFile,onPermission:async request=>{
@@ -56,6 +58,19 @@ export async function openPi(context:EngineStart){
     if(state.permissionMode==='dontAsk')return false
     return (await approve(request.toolName,request.input,{signal:state.abort?.signal??new AbortController().signal,toolUseID:request.toolCallId,requestId:request.toolCallId,title:'Pi: '+request.toolName}))?.behavior==='allow'?allow():false
   },onEvent:event=>{
+    if(event.type==='process_error'){
+      if(closing||state.ended)return
+      const reason=client.redact(String(event.error||'Pi connection ended unexpectedly'))
+      if(!state.running){
+        if(!registered)return
+        processFailed=true;state.ended=true;tunnel?.close();cancelApprovals(sessionId);void client.close().catch(()=>{})
+        if(isOpen(sessionId))host.onEnded?.(sessionId,reason)
+        return
+      }
+      processFailed=true;state.abort?.abort();tunnel?.close();failure=reason;void client.close().catch(()=>{});finish?.(Error(reason))
+      return
+    }
+    if(event.type==='agent_settled'){finish?.();return}
     if(!state.running||!isOpen(sessionId))return
     const send=(e:unknown)=>emit('session:agent',{sessionId,event:e})
     if(event.type==='message_start'&&event.message?.role==='assistant')message++
@@ -72,8 +87,6 @@ export async function openPi(context:EngineStart){
     }
     if(event.type==='tool_execution_start'){markRead();send({kind:'tool-start',id:event.toolCallId,name:event.toolName,command:JSON.stringify(event.args)})}
     if(event.type==='tool_execution_end')send({kind:'tool-end',id:event.toolCallId,name:event.toolName,output:JSON.stringify(event.result),exitCode:event.isError?1:0})
-    if(event.type==='process_error'){state.abort?.abort();tunnel?.close();failure=client.redact(event.error)}
-    if(event.type==='agent_settled'||event.type==='process_error')finish?.()
   }})
   try{
     const current=await client.call('get_state'),catalog=await client.call('get_available_models')
@@ -81,19 +94,21 @@ export async function openPi(context:EngineStart){
     state.sessionId=current.sessionId;patchSession(cardId,{piSessionId:current.sessionId,piSessionFile:current.sessionFile,piConfigRoot:directory,model:state.model})
     const unsupported=(name:string)=>Promise.reject(Error('Pi adapter does not support '+name))
     state.driver={
+      isAlive(){return !state.ended&&!closing&&!processFailed&&client.alive()},
       send(text,images,taskId){
+        if(state.ended||closing||processFailed||!client.alive())throw Error('Pi session connection closed; reopening required')
         receiptTaskId=taskId;receiptRead=false
         if(images.length)throw Error('This Pi adapter supports text input only')
         state.running=true;state.abort=new AbortController();turnId=randomUUID();message=0;failure=undefined;textSeen=false
-        const settled=new Promise<void>(resolve=>{finish=resolve});rememberMeta(sessionId,{busy:true});emit('session:turn-start',{sessionId})
+        const settled=new Promise<void>((resolve,reject)=>{finish=error=>error?reject(error):resolve()});settled.catch(()=>{});rememberMeta(sessionId,{busy:true});emit('session:turn-start',{sessionId})
         state.finished=(async()=>{
-          try{await client.call('prompt',{message:text});if(taskId)emit('session:receipt',{sessionId,taskId,stage:'delivered'});await settled;if(!failure&&!textSeen&&!state.acknowledging)throw Error('Pi returned no assistant response')}catch(error){failure=client.redact(String((error as Error).message))}
-          finally{approved.clear();finish=undefined;state.running=false;state.abort=undefined;cancelApprovals(sessionId);if(failure)emit('session:error',{sessionId,message:failure});rememberMeta(sessionId,{busy:false});emit('session:result',{sessionId,success:!failure,error:failure});emit('session:turn-end',{sessionId});if(isOpen(sessionId))dispatchQueued(state,sessionId)}
+          try{await client.call('prompt',{message:text});if(taskId&&!processFailed)emit('session:receipt',{sessionId,taskId,stage:'delivered'});await settled;if(!failure&&!textSeen&&!state.acknowledging)throw Error('Pi returned no assistant response')}catch(error){failure=client.redact(String((error as Error).message))}
+          finally{approved.clear();finish=undefined;state.running=false;state.abort=undefined;cancelApprovals(sessionId);rememberMeta(sessionId,{busy:false});if(!closing&&(processFailed||!client.alive())){state.ended=true;tunnel?.close();if(isOpen(sessionId))host.onEnded?.(sessionId,failure||'Pi connection ended unexpectedly')}else if(!closing){if(failure&&isOpen(sessionId))emit('session:error',{sessionId,message:failure});if(isOpen(sessionId)){emit('session:result',{sessionId,success:!failure,error:failure});emit('session:turn-end',{sessionId});dispatchQueued(state,sessionId)}}}
         })()
       },
-      async steer(text){if(!state.running)throw Error('当前没有运行中的 Pi 回合');await client.call('steer',{message:text})},
-      async interrupt(){if(state.running){failure='Interrupted';state.abort?.abort();await client.call('abort');await state.finished}},
-      async close(){state.abort?.abort();tunnel?.close();finish?.();await client.close();await state.finished},
+      async steer(text){if(closing||state.ended||processFailed||!client.alive()||!state.running||!finish)throw Error('当前没有运行中的 Pi 回合');await client.call('steer',{message:text})},
+      async interrupt(){if(state.running){failure='Interrupted';state.abort?.abort();await client.call('abort').catch(()=>{});await state.finished}},
+      async close(){closing=true;state.ended=true;state.abort?.abort();tunnel?.close();finish?.();await client.close();await state.finished},
       async whenIdle(){await state.finished},
       async setModel(model){await client.call('set_model',{provider:client.provider,modelId:model||client.model});if(provider.thinkingLevel)await client.call('set_thinking_level',{level:provider.thinkingLevel})},
       setPlan(){return unsupported('Plan mode')},async setPermission(mode){if(mode==='auto')throw Error('This adapter does not provide a permission classifier')},
@@ -101,12 +116,12 @@ export async function openPi(context:EngineStart){
       async setEffort(effort){if(effort)throw Error('Pi uses Thinking off')},
       async setFast(enabled){if(enabled)throw Error('Pi does not support Fast mode')},background(){return unsupported('background process control')}
     } satisfies EngineDriver
-    register(sessionId,state);rememberMeta(sessionId,{engine:'pi',cwd,model:state.model,permissionMode,thinking:(provider.thinkingLevel??current.thinkingLevel??'off')!=='off',thinkingSupported:false,thinkingManaged:client.managedReasoning,planMode:false,fastMode:false,commands:[],models:modelsFrom(catalog.models,client),piSessionId:state.sessionId!,busy:false})
+    registered=true;register(sessionId,state);rememberMeta(sessionId,{engine:'pi',cwd,model:state.model,permissionMode,thinking:(provider.thinkingLevel??current.thinkingLevel??'off')!=='off',thinkingSupported:false,thinkingManaged:client.managedReasoning,planMode:false,fastMode:false,commands:[],models:modelsFrom(catalog.models,client),piSessionId:state.sessionId!,busy:false})
     return {sessionId,cwd,engine:'pi' as const}
   }catch(error){
     tunnel?.close();await client.close()
     if(card?.piSessionFile&&activateClonedContextFallback(cardId)){
-      return openPi({...context,card:readStore().sessions.find(c=>c.id===cardId)})
+      return openPi({...context,card:readStoreReadOnly().sessions.find(c=>c.id===cardId)})
     }
     throw error
   }

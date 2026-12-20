@@ -10,7 +10,7 @@ const rpc=async(cmd,args={},token=null)=>{const value=await f.request(token,cmd,
 const deny=async(cmd,args,token)=>assert.equal((await f.request(token,cmd,args)).ok,false,cmd+' must reject')
 const pass=text=>{checks.push(text);console.log('PASS '+text)}
 try{
- await f.cli('group','add','Subscription QA');const secretary=await f.create('Secretary','Subscription QA','secretary'),employee=await f.create('Reader','Subscription QA'),st=await f.token(secretary.id),et=await f.token(employee.id)
+ const secretary=await f.create('Secretary','secretary'),employee=await f.create('Reader'),st=await f.token(secretary.id),et=await f.token(employee.id)
  const sources=[]
  for(const [plugin,locator,alias] of [['telegram','@fixture_news','https://t.me/s/Fixture_News?utm_source=fixture'],['x','@fixtureauthor','https://x.com/FixtureAuthor?lang=en'],['youtube','@fixturechannel','https://www.youtube.com/@FixtureChannel/videos'],['zhihu','https://daily.zhihu.com/','https://daily.zhihu.com/?source=fixture'],['linkedin','https://www.linkedin.com/company/FixtureResearch','https://uk.linkedin.com/company/fixtureresearch/posts/?lang=en'],['reddit','r/MachineLearning','https://old.reddit.com/r/machinelearning/new/?sort=new']]){
   const source=await f.call(st,'channel','source-add','--data',JSON.stringify({plugin,locator,name:'Fixture '+plugin}));sources.push(source)

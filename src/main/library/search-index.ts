@@ -1,41 +1,78 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
+import { type DatabaseSync, type StatementSync } from 'node:sqlite'
+import { Worker } from 'node:worker_threads'
 import { assetFileKind } from '../../shared/asset-presentation'
-import { APP_HOME } from '../../shared/core-paths'
-import { buildHybridQueryTerms, tokenizeHybridSearchText } from '../message-index'
-import { buildSnippet, SKIP_DIRS, TEXT_EXTENSIONS, yieldToEventLoop, type DomainRootDescriptor } from './scan'
+import { tokenizeHybridSearchText } from '../message-index'
+import { applicationRoot } from '../resources'
+import {
+  LOCAL_SCAN_CONCURRENCY,
+  mapWithConcurrency,
+  SKIP_DIRS,
+  TEXT_EXTENSIONS,
+  yieldToEventLoop,
+  type DomainRootDescriptor,
+} from './scan'
+import {
+  BATCH_COMMIT_SIZE,
+  executeLibrarySearchSql,
+  LARGE_ROOT_STALE_MS,
+  librarySearchIndexPath,
+  MAX_CACHED_STATEMENTS,
+  MAX_CONTENT_BYTES,
+  MAX_INDEXED_FILES_PER_ROOT,
+  MAX_STORED_CONTENT_CHARS,
+  MAX_TOKEN_SOURCE_CHARS,
+  openLibrarySearchDb,
+  SMALL_ROOT_STALE_MS,
+  UPSERT_LIBRARY_FILE_SQL,
+  type IndexedLibraryHit,
+  type IndexedLibraryQueryArgs,
+  type PendingLibraryUpsert,
+} from './search-schema'
 
-const SCHEMA_VERSION = 1
-const MAX_INDEXED_FILES_PER_ROOT = 50_000
-const MAX_CONTENT_BYTES = 512 * 1024
-const MAX_STORED_CONTENT_CHARS = 131_072
-const MAX_TOKEN_SOURCE_CHARS = 65_536
-const BATCH_COMMIT_SIZE = 120
-
-export type IndexedLibraryHit = {
-  rootId: string
-  relPath: string
-  name: string
-  kind: string
-  bytes: number
-  modifiedAt: number
-  snippet?: string
-  line?: number
-  matchedName: boolean
-  matchedContent: boolean
-  score: number
+export {
+  LARGE_ROOT_STALE_MS,
+  librarySearchIndexPath,
+  SMALL_ROOT_STALE_MS,
+  type IndexedLibraryHit,
+  type IndexedLibraryQueryArgs,
 }
 
-export function librarySearchIndexPath(): string {
-  return path.join(APP_HOME, 'cache', 'library-search-index.sqlite')
-}
+const WORKER_DRAIN_TIMEOUT_MS = 5_000
+const WORKER_CLOSE_ACK_TIMEOUT_MS = 3_000
 
 let db: DatabaseSync | null = null
+const statements = new Map<string, StatementSync>()
 let lifecycleGen = 0
 let closing = false
 let closePromise: Promise<void> | null = null
 const rootSyncState = new Map<string, { lastSyncAt: number; fileCount: number; inFlight?: Promise<void> }>()
+
+// Worker client state
+let worker: Worker | null = null
+let terminatingWorker: Worker | null = null
+let workerSeq = 0
+let cancelSeq = 0
+const workerPending = new Map<number, { resolve: (value: any) => void; reject: (error: Error) => void }>()
+const workerActive = new Set<Promise<unknown>>()
+
+function statement(conn: DatabaseSync, sql: string): StatementSync {
+  let stmt = statements.get(sql)
+  if (!stmt) {
+    stmt = conn.prepare(sql)
+    if (statements.size >= MAX_CACHED_STATEMENTS) {
+      const oldest = statements.keys().next().value
+      if (oldest !== undefined) statements.delete(oldest)
+    }
+    statements.set(sql, stmt)
+  }
+  return stmt
+}
+
+export function getLibrarySearchStatementCacheSize(): number {
+  return statements.size
+}
 
 function isSyncAborted(runGen: number, expectedConn?: DatabaseSync): boolean {
   if (closing || runGen !== lifecycleGen) return true
@@ -43,15 +80,18 @@ function isSyncAborted(runGen: number, expectedConn?: DatabaseSync): boolean {
   return false
 }
 
-function finalizeCloseDb(): void {
+function finalizeCloseDb(checkpoint = true): void {
   rootSyncState.clear()
+  statements.clear()
   const conn = db
   db = null
   if (!conn) return
-  try {
-    conn.exec('PRAGMA wal_checkpoint(TRUNCATE)')
-  } catch {
-    /* best effort on shutdown */
+  if (checkpoint) {
+    try {
+      conn.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+    } catch {
+      /* best effort on shutdown */
+    }
   }
   try {
     conn.close()
@@ -62,78 +102,180 @@ function finalizeCloseDb(): void {
 
 function openDb(): DatabaseSync {
   if (db) return db
-  const file = librarySearchIndexPath()
-  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
-  if (fs.existsSync(file) && fs.lstatSync(file).isSymbolicLink()) {
-    throw Error('Refusing a library search index symlink')
-  }
-  const conn = new DatabaseSync(file)
-  conn.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA busy_timeout=3000; PRAGMA wal_autocheckpoint=1000;')
-  const version = Number((conn.prepare('PRAGMA user_version').get() as { user_version: number } | undefined)?.user_version ?? 0)
-  if (version !== SCHEMA_VERSION) {
-    conn.exec(`
-      DROP TRIGGER IF EXISTS lib_files_ai;
-      DROP TRIGGER IF EXISTS lib_files_ad;
-      DROP TRIGGER IF EXISTS lib_files_au;
-      DROP TABLE IF EXISTS lib_tok;
-      DROP TABLE IF EXISTS lib_tri;
-      DROP TABLE IF EXISTS files;
-      DROP TABLE IF EXISTS roots;
-      CREATE TABLE roots (
-        root_id TEXT PRIMARY KEY,
-        root_path TEXT NOT NULL,
-        synced_at INTEGER NOT NULL,
-        file_count INTEGER NOT NULL
-      );
-      CREATE TABLE files (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        root_id TEXT NOT NULL,
-        rel_path TEXT NOT NULL,
-        name TEXT NOT NULL,
-        name_lower TEXT NOT NULL,
-        rel_lower TEXT NOT NULL,
-        kind TEXT NOT NULL,
-        bytes INTEGER NOT NULL,
-        mtime_ms REAL NOT NULL,
-        content_indexed INTEGER NOT NULL DEFAULT 0,
-        content_text TEXT NOT NULL DEFAULT '',
-        search_blob TEXT NOT NULL DEFAULT '',
-        tokens TEXT NOT NULL DEFAULT '',
-        UNIQUE(root_id, rel_path)
-      );
-      CREATE INDEX idx_lib_files_root ON files(root_id);
-      CREATE INDEX idx_lib_files_mtime ON files(root_id, mtime_ms DESC);
-      CREATE VIRTUAL TABLE lib_tok USING fts5(
-        tokens,
-        content='files',
-        content_rowid='id',
-        tokenize='unicode61 remove_diacritics 2'
-      );
-      CREATE VIRTUAL TABLE lib_tri USING fts5(
-        search_blob,
-        content='files',
-        content_rowid='id',
-        tokenize='trigram case_sensitive 0'
-      );
-      CREATE TRIGGER lib_files_ai AFTER INSERT ON files BEGIN
-        INSERT INTO lib_tok(rowid, tokens) VALUES (new.id, new.tokens);
-        INSERT INTO lib_tri(rowid, search_blob) VALUES (new.id, new.search_blob);
-      END;
-      CREATE TRIGGER lib_files_ad AFTER DELETE ON files BEGIN
-        INSERT INTO lib_tok(lib_tok, rowid, tokens) VALUES ('delete', old.id, old.tokens);
-        INSERT INTO lib_tri(lib_tri, rowid, search_blob) VALUES ('delete', old.id, old.search_blob);
-      END;
-      CREATE TRIGGER lib_files_au AFTER UPDATE ON files BEGIN
-        INSERT INTO lib_tok(lib_tok, rowid, tokens) VALUES ('delete', old.id, old.tokens);
-        INSERT INTO lib_tri(lib_tri, rowid, search_blob) VALUES ('delete', old.id, old.search_blob);
-        INSERT INTO lib_tok(rowid, tokens) VALUES (new.id, new.tokens);
-        INSERT INTO lib_tri(rowid, search_blob) VALUES (new.id, new.search_blob);
-      END;
-      PRAGMA user_version = ${SCHEMA_VERSION};
-    `)
-  }
+  const conn = openLibrarySearchDb()
   db = conn
   return conn
+}
+
+function resolveWorkerEntryPath(): string {
+  const sibling = path.join(__dirname, 'library-search-worker.js')
+  if (fs.existsSync(sibling)) return sibling
+  return path.join(applicationRoot(), 'out/main/library-search-worker.js')
+}
+
+function ensureWorker(): Worker {
+  if (worker) return worker
+  const next = new Worker(resolveWorkerEntryPath())
+  worker = next
+  const failAll = (error: Error) => {
+    if (worker !== next) return
+    worker = null
+    for (const req of workerPending.values()) req.reject(error)
+    workerPending.clear()
+  }
+  next.on('error', failAll)
+  next.on('exit', (code) => {
+    if (worker !== next) return
+    worker = null
+    if (!workerPending.size) return
+    const err =
+      terminatingWorker === next
+        ? Error('Library search worker closed')
+        : Error(`Library search worker stopped (${code})`)
+    for (const req of workerPending.values()) req.reject(err)
+    workerPending.clear()
+  })
+  next.on('message', ({ id, result, error }) => {
+    const req = workerPending.get(id)
+    if (!req) return
+    workerPending.delete(id)
+    if (!workerPending.size) next.unref()
+    if (error) req.reject(Error(error))
+    else req.resolve(result)
+  })
+  next.unref()
+  return next
+}
+
+function trackWorkerPromise<T>(promise: Promise<T>): Promise<T> {
+  workerActive.add(promise)
+  void promise.finally(() => workerActive.delete(promise)).catch(() => {})
+  return promise
+}
+
+function workerCall<T = unknown>(
+  operation: string,
+  args: Record<string, unknown> = {},
+  expectedGen = lifecycleGen,
+  options?: { signal?: AbortSignal; cancelToken?: number; generation?: number },
+): Promise<T> {
+  if (operation !== 'close' && (closing || expectedGen !== lifecycleGen)) {
+    return Promise.reject(Error('Library search index is closing'))
+  }
+  if (options?.signal?.aborted) {
+    return Promise.reject(options.signal.reason ?? Error('Aborted'))
+  }
+  const target = ensureWorker()
+  const id = ++workerSeq
+  target.ref()
+  const rawPromise = new Promise<T>((resolve, reject) => {
+    workerPending.set(id, { resolve, reject })
+    try {
+      target.postMessage({ id, operation, args })
+    } catch (error) {
+      workerPending.delete(id)
+      if (!workerPending.size) target.unref()
+      reject(error as Error)
+    }
+  })
+  if (operation !== 'close') trackWorkerPromise(rawPromise)
+
+  const signal = options?.signal
+  if (!signal) return rawPromise
+
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      if (worker === target) {
+        try {
+          target.postMessage({
+            id: ++workerSeq,
+            operation: 'cancel',
+            args: {
+              ...(options?.cancelToken !== undefined ? { cancelToken: options.cancelToken } : {}),
+              ...(options?.generation !== undefined ? { generation: options.generation } : {}),
+            },
+          })
+        } catch {
+          /* ignore post errors on teardown */
+        }
+      }
+      reject(signal.reason ?? Error('Aborted'))
+    }
+    if (signal.aborted) {
+      onAbort()
+      return
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    rawPromise.then(
+      (val) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(val)
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(err)
+      },
+    )
+  })
+}
+
+export function invalidateLibrarySearchIndex(): void {
+  for (const entry of rootSyncState.values()) {
+    entry.lastSyncAt = 0
+  }
+  if (db) {
+    try {
+      statement(db, 'UPDATE roots SET synced_at = 1 WHERE synced_at > 1').run()
+    } catch {
+      /* ignore */
+    }
+  }
+  if (worker && !closing) {
+    void workerCall('invalidate').catch(() => {})
+  }
+}
+
+async function closeWorkerCleanly(): Promise<void> {
+  const deadline = Date.now() + WORKER_DRAIN_TIMEOUT_MS
+  while (workerActive.size > 0) {
+    const waitMs = deadline - Date.now()
+    if (waitMs <= 0) break
+    const batch = [...workerActive]
+    let drainTimer: NodeJS.Timeout | undefined
+    await Promise.race([
+      Promise.allSettled(batch),
+      new Promise<void>((resolve) => {
+        drainTimer = setTimeout(resolve, waitMs)
+        drainTimer.unref?.()
+      }),
+    ]).finally(() => {
+      if (drainTimer) clearTimeout(drainTimer)
+    })
+    if (Date.now() >= deadline) break
+  }
+  if (!worker) return
+  const target = worker
+  let ackTimer: NodeJS.Timeout | undefined
+  await Promise.race([
+    workerCall('close').catch(() => {}),
+    new Promise<void>((resolve) => {
+      ackTimer = setTimeout(resolve, WORKER_CLOSE_ACK_TIMEOUT_MS)
+      ackTimer.unref?.()
+    }),
+  ]).finally(() => {
+    if (ackTimer) clearTimeout(ackTimer)
+  })
+  terminatingWorker = target
+  try {
+    await target.terminate()
+  } finally {
+    if (terminatingWorker === target) terminatingWorker = null
+  }
+  if (worker === target) {
+    worker = null
+    for (const req of workerPending.values()) req.reject(Error('Library search worker closed'))
+    workerPending.clear()
+  }
 }
 
 export async function closeLibrarySearchIndex(): Promise<void> {
@@ -147,9 +289,9 @@ export async function closeLibrarySearchIndex(): Promise<void> {
   for (const state of rootSyncState.values()) {
     if (state.inFlight) initialPending.push(state.inFlight)
   }
-  if (initialPending.length === 0) {
+  if (initialPending.length === 0 && !worker && workerActive.size === 0) {
     try {
-      finalizeCloseDb()
+      finalizeCloseDb(true)
     } finally {
       closing = false
     }
@@ -165,7 +307,13 @@ export async function closeLibrarySearchIndex(): Promise<void> {
         if (pending.length === 0) break
         await Promise.allSettled(pending)
       }
-      finalizeCloseDb()
+      if (worker || workerActive.size > 0) {
+        // Close main-thread reader connection first so the worker owns the final WAL checkpoint & SHM unlink.
+        finalizeCloseDb(false)
+        await closeWorkerCleanly()
+      } else {
+        finalizeCloseDb(true)
+      }
     } finally {
       closePromise = null
       closing = false
@@ -175,38 +323,9 @@ export async function closeLibrarySearchIndex(): Promise<void> {
   await drain
 }
 
-type PendingUpsert = {
-  rootId: string
-  relPath: string
-  name: string
-  nameLower: string
-  relLower: string
-  kind: string
-  bytes: number
-  mtimeMs: number
-  contentIndexed: number
-  contentText: string
-  searchBlob: string
-  tokens: string
-}
-
-function flushUpsertBatch(conn: DatabaseSync, batch: PendingUpsert[], runGen: number): void {
+function flushUpsertBatch(conn: DatabaseSync, batch: PendingLibraryUpsert[], runGen: number): void {
   if (!batch.length || isSyncAborted(runGen, conn)) return
-  const stmt = conn.prepare(`
-    INSERT INTO files(root_id, rel_path, name, name_lower, rel_lower, kind, bytes, mtime_ms, content_indexed, content_text, search_blob, tokens)
-    VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(root_id, rel_path) DO UPDATE SET
-      name = excluded.name,
-      name_lower = excluded.name_lower,
-      rel_lower = excluded.rel_lower,
-      kind = excluded.kind,
-      bytes = excluded.bytes,
-      mtime_ms = excluded.mtime_ms,
-      content_indexed = excluded.content_indexed,
-      content_text = excluded.content_text,
-      search_blob = excluded.search_blob,
-      tokens = excluded.tokens
-  `)
+  const stmt = statement(conn, UPSERT_LIBRARY_FILE_SQL)
   conn.exec('BEGIN IMMEDIATE')
   try {
     for (const row of batch) {
@@ -227,7 +346,9 @@ function flushUpsertBatch(conn: DatabaseSync, batch: PendingUpsert[], runGen: nu
     }
     conn.exec('COMMIT')
   } catch (error) {
-    try { conn.exec('ROLLBACK') } catch {}
+    try {
+      conn.exec('ROLLBACK')
+    } catch {}
     throw error
   }
 }
@@ -250,11 +371,13 @@ async function performRootSync(
   if (!rootExists) {
     conn.exec('BEGIN IMMEDIATE')
     try {
-      conn.prepare('DELETE FROM files WHERE root_id = ?').run(desc.assetId)
-      conn.prepare('DELETE FROM roots WHERE root_id = ?').run(desc.assetId)
+      statement(conn, 'DELETE FROM files WHERE root_id = ?').run(desc.assetId)
+      statement(conn, 'DELETE FROM roots WHERE root_id = ?').run(desc.assetId)
       conn.exec('COMMIT')
     } catch (error) {
-      try { conn.exec('ROLLBACK') } catch {}
+      try {
+        conn.exec('ROLLBACK')
+      } catch {}
       throw error
     }
     if (!isSyncAborted(runGen, conn)) {
@@ -263,14 +386,14 @@ async function performRootSync(
     return
   }
 
-  const existingRows = conn
-    .prepare('SELECT rel_path, mtime_ms, bytes FROM files WHERE root_id = ?')
-    .all(desc.assetId) as Array<{ rel_path: string; mtime_ms: number; bytes: number }>
+  const existingRows = statement(conn, 'SELECT rel_path, mtime_ms, bytes FROM files WHERE root_id = ?').all(
+    desc.assetId,
+  ) as Array<{ rel_path: string; mtime_ms: number; bytes: number }>
   const existing = new Map<string, { mtimeMs: number; bytes: number }>()
   for (const row of existingRows) existing.set(row.rel_path, { mtimeMs: row.mtime_ms, bytes: row.bytes })
 
   const seen = new Set<string>()
-  const batch: PendingUpsert[] = []
+  const batch: PendingLibraryUpsert[] = []
   const stack: Array<{ dir: string; rel: string; hidden: boolean }> = [{ dir: desc.root, rel: '', hidden: false }]
   let visited = 0
   let processed = 0
@@ -335,7 +458,9 @@ async function performRootSync(
         }
         if (isSyncAborted(runGen, conn)) return
         const searchBlob = `${nameLower}\n${relLower}\n${contentText.toLowerCase()}`
-        const tokens = tokenizeHybridSearchText(`${entry.name} ${relPath} ${contentText.slice(0, MAX_TOKEN_SOURCE_CHARS)}`)
+        const tokens = tokenizeHybridSearchText(
+          `${entry.name} ${relPath} ${contentText.slice(0, MAX_TOKEN_SOURCE_CHARS)}`,
+        )
         batch.push({
           rootId: desc.assetId,
           relPath,
@@ -373,15 +498,18 @@ async function performRootSync(
   conn.exec('BEGIN IMMEDIATE')
   try {
     if (removed.length) {
-      const del = conn.prepare('DELETE FROM files WHERE root_id = ? AND rel_path = ?')
+      const del = statement(conn, 'DELETE FROM files WHERE root_id = ? AND rel_path = ?')
       for (const relPath of removed) del.run(desc.assetId, relPath)
     }
-    conn
-      .prepare('INSERT INTO roots(root_id, root_path, synced_at, file_count) VALUES(?, ?, ?, ?) ON CONFLICT(root_id) DO UPDATE SET root_path = excluded.root_path, synced_at = excluded.synced_at, file_count = excluded.file_count')
-      .run(desc.assetId, desc.root, Date.now(), seen.size)
+    statement(
+      conn,
+      'INSERT INTO roots(root_id, root_path, synced_at, file_count) VALUES(?, ?, ?, ?) ON CONFLICT(root_id) DO UPDATE SET root_path = excluded.root_path, synced_at = excluded.synced_at, file_count = excluded.file_count',
+    ).run(desc.assetId, desc.root, Date.now(), seen.size)
     conn.exec('COMMIT')
   } catch (error) {
-    try { conn.exec('ROLLBACK') } catch {}
+    try {
+      conn.exec('ROLLBACK')
+    } catch {}
     throw error
   }
   if (!isSyncAborted(runGen, conn)) {
@@ -389,7 +517,25 @@ async function performRootSync(
   }
 }
 
-/** Ensure local roots are indexed incrementally. Small/new roots sync before returning; huge already-indexed roots refresh in the background. */
+/** Fast synchronous check whether any local root has never been indexed (or moved) yet. */
+export function hasUnsyncedLocalRoots(descriptors: DomainRootDescriptor[]): boolean {
+  if (closing) return false
+  const localDescriptors = descriptors.filter((d) => !d.remote && Boolean(d.root))
+  if (!localDescriptors.length) return false
+  const conn = openDb()
+  const checkStmt = statement(conn, 'SELECT root_path, synced_at FROM roots WHERE root_id = ?')
+  for (const desc of localDescriptors) {
+    const mem = rootSyncState.get(desc.assetId)
+    if (mem && !mem.inFlight && mem.lastSyncAt > 0) continue
+    const persisted = checkStmt.get(desc.assetId) as { root_path: string; synced_at: number } | undefined
+    if (!persisted || persisted.root_path !== desc.root || !persisted.synced_at) {
+      return true
+    }
+  }
+  return false
+}
+
+/** In-process incremental root sync (retains direct fs.promises compatibility for deterministic unit tests). */
 export async function syncLocalRoots(descriptors: DomainRootDescriptor[]): Promise<{ indexing: boolean }> {
   if (closing) return { indexing: false }
   const localDescriptors = descriptors.filter((d) => !d.remote && Boolean(d.root))
@@ -399,25 +545,27 @@ export async function syncLocalRoots(descriptors: DomainRootDescriptor[]): Promi
   if (isSyncAborted(runGen, conn)) return { indexing: false }
   const now = Date.now()
   let backgroundIndexing = false
+  const checkStmt = statement(conn, 'SELECT synced_at, file_count, root_path FROM roots WHERE root_id = ?')
+  const foregroundJobs: Promise<void>[] = []
+
   for (const desc of localDescriptors) {
     if (isSyncAborted(runGen, conn)) return { indexing: false }
     const mem = rootSyncState.get(desc.assetId)
     if (mem?.inFlight) {
       if (mem.fileCount === 0) {
-        await mem.inFlight
-        if (isSyncAborted(runGen, conn)) return { indexing: false }
+        foregroundJobs.push(mem.inFlight)
       } else {
         backgroundIndexing = true
       }
       continue
     }
-    const persisted = conn.prepare('SELECT synced_at, file_count, root_path FROM roots WHERE root_id = ?').get(desc.assetId) as
+    const persisted = checkStmt.get(desc.assetId) as
       | { synced_at: number; file_count: number; root_path: string }
       | undefined
     const pathChanged = persisted && persisted.root_path !== desc.root
     const lastSyncAt = pathChanged ? 0 : Math.max(mem?.lastSyncAt ?? 0, persisted?.synced_at ?? 0)
     const fileCount = pathChanged ? 0 : (mem?.fileCount ?? persisted?.file_count ?? 0)
-    const staleMs = fileCount > 8000 ? 15_000 : 1_500
+    const staleMs = fileCount > 8000 ? LARGE_ROOT_STALE_MS : SMALL_ROOT_STALE_MS
     if (persisted && !pathChanged && now - lastSyncAt < staleMs) continue
 
     if (isSyncAborted(runGen, conn)) return { indexing: false }
@@ -427,140 +575,132 @@ export async function syncLocalRoots(descriptors: DomainRootDescriptor[]): Promi
     })
     rootSyncState.set(desc.assetId, { lastSyncAt, fileCount, inFlight: job })
     if (!persisted || pathChanged || fileCount <= 8000) {
-      await job
-      if (isSyncAborted(runGen, conn)) return { indexing: false }
+      foregroundJobs.push(job)
     } else {
       backgroundIndexing = true
       void job.catch(() => {})
     }
   }
+
+  if (foregroundJobs.length) {
+    await Promise.all(foregroundJobs)
+    if (isSyncAborted(runGen, conn)) return { indexing: false }
+  }
   return { indexing: backgroundIndexing }
 }
 
-const ftsQuote = (term: string) => '"' + term.replace(/"/g, '""') + '"'
+/** Worker-backed non-blocking root sync with bounded concurrency and cancellation support. */
+export async function syncLocalRootsAsync(
+  descriptors: DomainRootDescriptor[],
+  options: { signal?: AbortSignal; force?: boolean; isCancelled?: () => boolean } = {},
+): Promise<{ indexing: boolean; syncedCount: number }> {
+  if (closing || options.signal?.aborted || options.isCancelled?.()) {
+    return { indexing: false, syncedCount: 0 }
+  }
+  const localDescriptors = descriptors.filter((d) => !d.remote && Boolean(d.root))
+  if (!localDescriptors.length) return { indexing: false, syncedCount: 0 }
 
-export function queryIndexedLocalRoots(args: {
-  rootIds: string[]
-  query: string
-  includeFiles: boolean
-  includeContent: boolean
-  kind?: string
-  minBytes?: number
-  maxBytes?: number
-  updatedAfter?: number
-  limit: number
-}): IndexedLibraryHit[] {
+  const runGen = lifecycleGen
+  const cancelToken = ++cancelSeq
+  let syncedCount = 0
+
+  await mapWithConcurrency(
+    localDescriptors,
+    LOCAL_SCAN_CONCURRENCY,
+    async (desc) => {
+      if (closing || runGen !== lifecycleGen || options.signal?.aborted || options.isCancelled?.()) return
+      try {
+        const res = await workerCall<{ synced: boolean; fileCount: number }>(
+          'syncRoot',
+          {
+            assetId: desc.assetId,
+            root: desc.root,
+            force: options.force === true,
+            cancelToken,
+          },
+          runGen,
+          { signal: options.signal, cancelToken },
+        )
+        if (res?.synced) syncedCount++
+      } catch (error) {
+        if (options.signal?.aborted || closing || runGen !== lifecycleGen) return
+        throw error
+      }
+    },
+    () => closing || runGen !== lifecycleGen || Boolean(options.signal?.aborted) || Boolean(options.isCancelled?.()),
+  )
+
+  return { indexing: false, syncedCount }
+}
+
+/** Worker-backed non-blocking FTS5 + instr query with generation cancellation. */
+export async function queryIndexedLocalRootsAsync(
+  args: IndexedLibraryQueryArgs,
+  options: { signal?: AbortSignal; generation?: number } = {},
+): Promise<IndexedLibraryHit[]> {
+  if (!args.rootIds.length || closing || options.signal?.aborted) return []
+  const runGen = lifecycleGen
+  const cancelToken = ++cancelSeq
+  try {
+    return await workerCall<IndexedLibraryHit[]>(
+      'query',
+      {
+        ...args,
+        ...(options.generation !== undefined ? { generation: options.generation } : {}),
+        cancelToken,
+      },
+      runGen,
+      { signal: options.signal, cancelToken, generation: options.generation },
+    )
+  } catch (error) {
+    if (options.signal?.aborted || closing || runGen !== lifecycleGen) return []
+    throw error
+  }
+}
+
+/** Worker-backed query returning coldStart & staleness metadata in a single worker round-trip. */
+export async function queryIndexedLocalRootsWithMetaAsync(
+  args: IndexedLibraryQueryArgs,
+  checkRoots: Array<{ rootId: string; rootPath: string }>,
+  options: { signal?: AbortSignal; generation?: number } = {},
+): Promise<{ hits: IndexedLibraryHit[]; coldStart: boolean; anyStale: boolean }> {
+  if (!args.rootIds.length || closing || options.signal?.aborted) {
+    return { hits: [], coldStart: false, anyStale: false }
+  }
+  const runGen = lifecycleGen
+  const cancelToken = ++cancelSeq
+  try {
+    return await workerCall<{ hits: IndexedLibraryHit[]; coldStart: boolean; anyStale: boolean }>(
+      'query',
+      {
+        ...args,
+        checkRoots,
+        withMeta: true,
+        ...(options.generation !== undefined ? { generation: options.generation } : {}),
+        cancelToken,
+      },
+      runGen,
+      { signal: options.signal, cancelToken, generation: options.generation },
+    )
+  } catch (error) {
+    if (options.signal?.aborted || closing || runGen !== lifecycleGen) {
+      return { hits: [], coldStart: false, anyStale: false }
+    }
+    throw error
+  }
+}
+
+export async function removeIndexedLibraryRootAsync(rootId: string): Promise<void> {
+  if (!rootId || closing) return
+  rootSyncState.delete(rootId)
+  if (!worker && !fs.existsSync(librarySearchIndexPath())) return
+  const runGen = lifecycleGen
+  await workerCall('removeRoot', { rootId }, runGen).catch(() => {})
+}
+
+/** Fast synchronous read-only WAL query (with cached prepared statements). */
+export function queryIndexedLocalRoots(args: IndexedLibraryQueryArgs): IndexedLibraryHit[] {
   if (!args.rootIds.length || closing) return []
   const conn = openDb()
-  const needle = args.query.trim().toLowerCase()
-  const placeholders = args.rootIds.map(() => '?').join(',')
-  const where: string[] = [`f.root_id IN (${placeholders})`]
-  const params: Array<string | number> = [...args.rootIds]
-  if (args.kind && args.kind !== 'all') {
-    where.push('f.kind = ?')
-    params.push(args.kind)
-  }
-  if (args.minBytes !== undefined) {
-    where.push('f.bytes >= ?')
-    params.push(args.minBytes)
-  }
-  if (args.maxBytes !== undefined) {
-    where.push('f.bytes <= ?')
-    params.push(args.maxBytes)
-  }
-  if (args.updatedAfter !== undefined) {
-    where.push('f.mtime_ms >= ?')
-    params.push(args.updatedAfter)
-  }
-
-  const candidateLimit = Math.max(args.limit * 4, 240)
-  let rows: Array<{
-    root_id: string
-    rel_path: string
-    name: string
-    name_lower: string
-    rel_lower: string
-    kind: string
-    bytes: number
-    mtime_ms: number
-    content_indexed: number
-    content_text: string
-  }>
-
-  if (!needle) {
-    if (!args.includeFiles) return []
-    rows = conn
-      .prepare(
-        `SELECT f.root_id, f.rel_path, f.name, f.name_lower, f.rel_lower, f.kind, f.bytes, f.mtime_ms, f.content_indexed, '' AS content_text
-         FROM files f
-         WHERE ${where.join(' AND ')}
-         ORDER BY f.mtime_ms DESC
-         LIMIT ?`,
-      )
-      .all(...params, candidateLimit) as typeof rows
-  } else {
-    const terms = buildHybridQueryTerms(args.query)
-    const hasCjk = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]/.test(args.query)
-    let joinSql = ''
-    const queryParams: Array<string | number> = []
-    if (terms.length) {
-      joinSql = 'JOIN lib_tok ON lib_tok.rowid = f.id'
-      where.push('lib_tok MATCH ?')
-      queryParams.push(terms.map(ftsQuote).join(' AND '))
-    } else if (!hasCjk && Array.from(needle).length >= 3) {
-      joinSql = 'JOIN lib_tri ON lib_tri.rowid = f.id'
-      where.push('lib_tri MATCH ?')
-      queryParams.push(ftsQuote(needle))
-    }
-    where.push('instr(f.search_blob, ?) > 0')
-    queryParams.push(needle)
-    rows = conn
-      .prepare(
-        `SELECT f.root_id, f.rel_path, f.name, f.name_lower, f.rel_lower, f.kind, f.bytes, f.mtime_ms, f.content_indexed, f.content_text
-         FROM files f
-         ${joinSql}
-         WHERE ${where.join(' AND ')}
-         ORDER BY f.mtime_ms DESC
-         LIMIT ?`,
-      )
-      .all(...params, ...queryParams, candidateLimit) as typeof rows
-  }
-
-  const hits: IndexedLibraryHit[] = []
-  for (const row of rows) {
-    const matchedName = !needle || row.name_lower.includes(needle) || row.rel_lower.includes(needle)
-    let snippet: string | undefined
-    let line: number | undefined
-    let matchedContent = false
-    if (needle && args.includeContent && row.content_indexed && row.content_text) {
-      const hit = buildSnippet(row.content_text, needle)
-      if (hit) {
-        matchedContent = true
-        snippet = hit.snippet
-        line = hit.line
-      }
-    }
-    if ((!args.includeFiles || !matchedName) && (!args.includeContent || !matchedContent)) continue
-    const nameScore = !needle
-      ? Math.round(row.mtime_ms / 1e9)
-      : row.name_lower === needle
-        ? 100
-        : row.name_lower.includes(needle)
-          ? 75
-          : 45
-    hits.push({
-      rootId: row.root_id,
-      relPath: row.rel_path,
-      name: row.name,
-      kind: row.kind,
-      bytes: row.bytes,
-      modifiedAt: row.mtime_ms,
-      snippet,
-      line,
-      matchedName,
-      matchedContent,
-      score: Math.max(matchedName ? nameScore : 0, matchedContent ? 82 : 0),
-    })
-  }
-  return hits
+  return executeLibrarySearchSql(conn, statement, args)
 }

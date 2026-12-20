@@ -1,6 +1,7 @@
 import type {AgentsApi} from '../api'
 import type {FileLocation} from '../../../shared/transfers'
 import {bytesToBase64 as base64} from '../utils/base64'
+import {buildWebDownloadUrl,getWebClientId} from './transport'
 const join=(a:string,b:string)=>[a==='.'?'':a,b].filter(Boolean).join('/')
 export async function uploadBrowserFile(api:AgentsApi,file:File,to:FileLocation){
   const upload=await api.call<{id:string;chunkBytes:number}>('transfer.upload-begin',{to,name:file.name,bytes:file.size})
@@ -31,8 +32,7 @@ export async function dropBrowserFiles(api:AgentsApi,data:DataTransfer,to:FileLo
   return results
 }
 export function downloadBrowserFile(from:FileLocation){
-  const client=sessionStorage.getItem('aexus-bot-client')
+  const client=getWebClientId()
   if(!client)throw Error('Browser session is not ready')
-  const url=new URL('/api/download',location.href);url.searchParams.set('from',JSON.stringify(from));url.searchParams.set('client',client)
-  const link=document.createElement('a');link.href=url.href;link.download=from.path.split(/[\\/]/).at(-1)??'download';link.rel='noreferrer';link.click()
+  const link=document.createElement('a');link.href=buildWebDownloadUrl(from);link.download=from.path.split(/[\\/]/).at(-1)??'download';link.rel='noreferrer';link.click()
 }

@@ -7,12 +7,12 @@ import {groupHistoryRequest} from './group-history'
 import {createHash,randomUUID} from 'node:crypto'
 import {join} from 'node:path'
 import {atomicJson,readJson,readJsonImmutable} from './atomic-file'
-import {catalog,indexFile,directory,messagesReadOnly,saveChatMessages,emitChatChange} from './chat-group-store'
+import {directory,messagesReadOnly,mutateCatalogGroup,saveChatMessages,emitChatChange} from './chat-group-store'
 import {requireConversation,controlChanged,auditConversation} from './conversation-policy'
 import {requestContext} from './request-context'
-import {readStore} from './store'
+import {readStoreReadOnly} from './store'
 import {SingleFlight} from './single-flight'
-import {GROUP_COLORS,groupDetails,groupMessagePolicy,type GroupTopic,type GroupPoll,type GroupChecklist,type ChecklistItem} from '../shared/group-collaboration'
+import {groupDetails,groupMessagePolicy,type GroupTopic,type GroupPoll,type GroupChecklist,type ChecklistItem} from '../shared/group-collaboration'
 import {canReadGroupMessage,effectiveGroupMessagePolicy,groupMessagePreview,projectGroupQuote,visibleGroupMessages} from './group-visibility'
 import {isAppAdministrator,requireAppAdministrator} from './application-authority'
 import {effectiveChatMute,isBotChannel,type ChatGroup,type ChatMessage} from '../shared/chat-groups'
@@ -37,7 +37,7 @@ function createMemberNameResolver(){
  let employeeNames:Map<string,string>|undefined
  return (principal:PrincipalRef):string=>{
   if(principal.kind==='operator')return 'You'
-  employeeNames??=new Map(readStore().sessions.filter(card=>!card.deleting).map(card=>[card.id,card.title]))
+  employeeNames??=new Map(readStoreReadOnly().sessions.filter(card=>!card.deleting).map(card=>[card.id,card.title]))
   return employeeNames.get(principal.employeeId)??'Former member'
  }
 }
@@ -45,7 +45,7 @@ function editable(id:string,createdBy:PrincipalRef){if(!same(actor(),createdBy))
 function revision(expected:unknown,actual:number){if(expected!==actual)throw Error('Group content changed; reload before saving')}
 function instant(value:unknown,future=false){if(typeof value!=='string'||!/(Z|[+-]\d\d:\d\d)$/.test(value))throw Error('Use an ISO time with a timezone');const at=Date.parse(value);if(!Number.isFinite(at)||future&&at<=Date.now())throw Error('Choose a valid future time');return at}
 function text(value:unknown,max:number){if(typeof value!=='string'||!value.trim()||value.trim().length>max)throw Error('Choose text up to '+max+' characters');return value.trim()}
-function writeDetails(group:ChatGroup,patch:Record<string,any>){const store=catalog(),target=store.groups.find(g=>g.id===group.id)!;target.details={...groupDetails(target.details,target.id),...patch,revision:groupDetails(target.details,target.id).revision+1};target.revision++;target.updatedAt=Date.now();atomicJson(indexFile,store,true);emitChatChange(group.id);controlChanged('group:'+group.id);return target}
+function writeDetails(group:ChatGroup,patch:Record<string,any>){const target=mutateCatalogGroup(group.id,g=>{g.details={...groupDetails(g.details,g.id),...patch,revision:groupDetails(g.details,g.id).revision+1};g.revision++;g.updatedAt=Date.now()},true)!;emitChatChange(group.id);controlChanged('group:'+group.id);return target}
 export function groupOverview(id:string){const value=current(id),details=groupDetails(value.group!.details,id),state=dataReadOnly(value.group!),all=visibleGroupMessages(id).filter(message=>!message.deletedAt);return {id,name:value.name,details,actorRole:requireConversation('group:'+id).role(actor().kind==='agent'?(actor() as {employeeId:string}).employeeId:'')??(actor().kind==='operator'?'operator':null),canManage:(()=>{try{current(id,true);return true}catch{return false}})(),canManageMessagePolicy:isAppAdministrator(),memberCount:value.members.length,messageCount:all.length,topicCount:state.topics.filter(t=>!t.archived).length}}
 export function requireGroupPosting(group:ChatGroup,args:Record<string,any>){
  const details=groupDetails(group.details,group.id),principal=actor();let admin=true;try{current(group.id,true)}catch{admin=false}
@@ -127,7 +127,7 @@ export async function groupCollaborationRequest(command:string,args:Record<strin
   }
   if(patch.messagePolicy){requireAppAdministrator();patch.messagePolicy=groupMessagePolicy({...effectiveGroupMessagePolicy(group),...patch.messagePolicy})}
   let updatedMessages=0
-  const store=catalog(),target=store.groups.find(g=>g.id===id)!
+  let updatedLastPreview:ChatGroup['lastMessage']
   if(args.applyToExisting===true&&patch.messagePolicy){
    const employeeScope=patch.messagePolicy.employeeMessages,rows=messagesReadOnly(id)
    const nextRows=rows.map(message=>{
@@ -145,10 +145,19 @@ export async function groupCollaborationRequest(command:string,args:Record<strin
    if(updatedMessages){
     saveChatMessages(id,nextRows,'sync')
     const last=nextRows.at(-1)
-    if(last)target.lastMessage=groupMessagePreview(last)
+    if(last)updatedLastPreview=groupMessagePreview(last)
    }
   }
-  if(patch.name!==undefined){target.name=text(patch.name,80);delete patch.name}target.details={...details,...patch,revision:details.revision+1};target.revision++;target.updatedAt=Date.now();atomicJson(indexFile,store,true);emitChatChange(id);controlChanged('group:'+id);auditConversation('group:'+id,'profile',{fields:Object.keys(args.patch),...(args.applyToExisting===true?{applyToExisting:true,updatedMessages}:{})});return groupOverview(id)
+  const nextName=patch.name!==undefined?text(patch.name,80):undefined
+  if(patch.name!==undefined)delete patch.name
+  mutateCatalogGroup(id,target=>{
+   if(updatedLastPreview)target.lastMessage=updatedLastPreview
+   if(nextName!==undefined)target.name=nextName
+   target.details={...details,...patch,revision:details.revision+1}
+   target.revision++
+   target.updatedAt=Date.now()
+  },true)
+  emitChatChange(id);controlChanged('group:'+id);auditConversation('group:'+id,'profile',{fields:Object.keys(args.patch),...(args.applyToExisting===true?{applyToExisting:true,updatedMessages}:{})});return groupOverview(id)
  }
  if(op==='member-tag'){
   const principal=actor(),employee=args.employee??(principal.kind==='agent'?principal.employeeId:undefined);if(!employee||!value.members.includes(employee))throw Error('Choose a current group member');if(principal.kind!=='agent'||principal.employeeId!==employee)current(id,true)

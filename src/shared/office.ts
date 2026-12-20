@@ -90,7 +90,8 @@ export const DEFAULT_AVATAR = 'fate-saber-chibi' as const
 export const isRetiredGrokAvatar = (value?: string) => value === 'grok-bot'
 // Retired Claude avatar IDs remain valid for saved employees; omit them only from the picker.
 export type SpriteAvatar = AtlasAvatar|ClaudeAvatar|AnimeAvatar
-export const isSpriteAvatar=(value?:string):value is SpriteAvatar=>isAtlasAvatar(value)||CLAUDE_AVATARS.some(id=>id===value)||isAnimeAvatar(value)
+const spriteIds=new Set<string>([...OFFICIAL_AVATARS,...COMMUNITY_AVATARS,...CLAUDE_AVATARS,...ANIME_AVATARS])
+export const isSpriteAvatar=(value?:string):value is SpriteAvatar=>value!==undefined&&spriteIds.has(value)
 // Historical generic IDs resolve to their existing companion; named sprite IDs stay unchanged.
 export const LEGACY_AVATARS = {cat:'marmalade',fox:'voltcoin',rabbit:'woodi',panda:'inky',penguin:'woodi',robot:'byte',cloud:'wondercube'} as const
 export const AVATARS = [...OFFICIAL_AVATARS,...CLAUDE_AVATARS,...COMMUNITY_AVATARS,...ANIME_AVATARS,'cat','fox','rabbit','panda','penguin','robot','cloud'] as const

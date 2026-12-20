@@ -1,6 +1,6 @@
 import {AsyncLocalStorage} from 'node:async_hooks'
 import {randomUUID} from 'node:crypto'
-import {readStore,transactStore,STORE_NO_WRITE} from './store'
+import {readStoreReadOnly,transactStore,STORE_NO_WRITE} from './store'
 import {employeeReady,type EmployeeInitialization} from '../shared/types'
 
 // The bypass is private to the Core job. JSON arguments and Agent credentials cannot select it.
@@ -43,13 +43,13 @@ export class EmployeeInitializationError extends Error {
 }
 export function assertEmployeeReady(id?:string){
   if(!id||isInitializer(id))return
-  const card=readStore().sessions.find(value=>value.id===id)
+  const card=readStoreReadOnly().sessions.find(value=>value.id===id)
   if(card&&!employeeReady(card))throw new EmployeeInitializationError(card.initialization?.status==='failed')
 }
 // Status queries and lifecycle recovery remain available; interaction never queues behind onboarding.
 export function assertInitializationRequest(command:string,id?:string){
   if(!id)return
-  if(['card.update','config.engine'].includes(command)&&readStore().sessions.find(card=>card.id===id)?.initialization?.status==='failed')return
+  if(['card.update','config.engine'].includes(command)&&readStoreReadOnly().sessions.find(card=>card.id===id)?.initialization?.status==='failed')return
   if(['card.profile','session.list','session.status','session.info','session.search','card.initialize','card.remove'].includes(command))return
   if(command.startsWith('session.')||command.startsWith('config.')||command.startsWith('commands.')||command.startsWith('approval.')||command.startsWith('card.')||command==='engine.inspect'||command==='engine.skill'||command==='management.global'||command.startsWith('terminal.'))assertEmployeeReady(id)
 }

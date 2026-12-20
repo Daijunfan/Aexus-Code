@@ -1,7 +1,8 @@
 import {temporaryFile} from './file-snapshots'
 import {downloadInfo} from './uploads'
 import {isAppAdministrator} from './application-authority'
-import fs from 'node:fs'
+import {pruneDiskCacheDir,writeAtomicCacheFile} from './cache-lru'
+import type fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -109,14 +110,20 @@ function inferFormat(name:string,rawFormat:string):string{
  if(TEXTLESS_CODE_RE.test(base))return 'sh'
  return ''
 }
+export const PREVIEW_DISK_CACHE_LIMITS={maxBytes:256*1024*1024,maxFiles:2500} as const
+export function previewDiskCacheRoot():string{return path.join(APP_HOME,'preview-cache')}
 function previewDiskCacheFile(filename:string,format:string):string{
  const digest=createHash('sha256').update(['v3',filename,format].join('|')).digest('hex')
- return path.join(APP_HOME,'preview-cache',digest.slice(0,2),`${digest}.json`)
+ return path.join(previewDiskCacheRoot(),digest.slice(0,2),`${digest}.json`)
 }
 async function readDiskPreview(cacheFile:string,expectedVersion:string):Promise<AssetPreview|null>{
  try{
+  const st=await fsp.lstat(cacheFile)
+  if(!st.isFile()||st.isSymbolicLink())return null
   const parsed=JSON.parse(await fsp.readFile(cacheFile,'utf8'))
   if(!parsed||parsed.kind!=='image'||typeof parsed.data!=='string'||parsed.version!==expectedVersion)return null
+  const now=new Date()
+  void fsp.utimes(cacheFile,now,now).catch(()=>{})
   return {
    kind:'image',
    mimeType:typeof parsed.mimeType==='string'?parsed.mimeType:'image/png',
@@ -131,11 +138,8 @@ async function readDiskPreview(cacheFile:string,expectedVersion:string):Promise<
 async function writeDiskPreview(cacheFile:string,value:AssetPreview):Promise<void>{
  if(value.kind!=='image'||!value.data||!value.version)return
  try{
-  const dir=path.dirname(cacheFile)
-  await fsp.mkdir(dir,{recursive:true,mode:0o700})
-  const tmp=`${cacheFile}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2,7)}.tmp`
-  await fsp.writeFile(tmp,JSON.stringify(value),{mode:0o600})
-  await fsp.rename(tmp,cacheFile)
+  await writeAtomicCacheFile(cacheFile,JSON.stringify(value),0o600)
+  void pruneDiskCacheDir(previewDiskCacheRoot(),PREVIEW_DISK_CACHE_LIMITS).catch(()=>{})
  }catch{/* Read-only or transient cache write errors never fail preview responses. */}
 }
 function remember(key:string,value:AssetPreview){cacheBytes-=cache.get(key)?.data?.length??0;cache.set(key,value);cacheBytes+=value.data?.length??0;while(cache.size>180||cacheBytes>28*1024*1024){const oldest=cache.keys().next().value!;cacheBytes-=cache.get(oldest)?.data?.length??0;cache.delete(oldest)}}
@@ -163,14 +167,15 @@ async function previewEndpoint(end:FileEndpoint,format:string,allowRemote=false)
  }
  if(!PREVIEW_FORMATS.has(format))return fallback('No preview for this file type')
  let filename:string,stat:fs.Stats
- try{filename=workspacePath(end.root,end.path);stat=fs.lstatSync(filename)}catch{return fallback('Source is no longer readable')}
+ try{filename=workspacePath(end.root,end.path);stat=await fsp.lstat(filename)}catch{return fallback('Source is no longer readable')}
  if(!stat.isFile()||stat.isSymbolicLink()||stat.size>PREVIEW_MAX_LOCAL_BYTES)return fallback('Preview size or file type limit')
  if(['png','jpg','jpeg','gif','webp'].includes(format)&&stat.size<=1024*1024){
   const stamp=version(stat),key=['img',filename,stamp,format].join('|')
   if(cache.has(key)){const value=cache.get(key)!;cache.delete(key);cache.set(key,value);return value}
   await end.validate?.('copy-info',{path:end.path})
   const image=workspaceFiles(end.root,'read-image',{path:end.path})
-  if(version(fs.statSync(filename))!==stamp)return fallback('File changed; refresh to load its cover')
+  const afterStat=await fsp.lstat(filename).catch(()=>null)
+  if(!afterStat||afterStat.isSymbolicLink()||version(afterStat)!==stamp)return fallback('File changed; refresh to load its cover')
   const value:AssetPreview={kind:'image',mimeType:image.mimeType,data:image.data,version:stamp}
   remember(key,value)
   return value
@@ -184,7 +189,8 @@ async function previewEndpoint(end:FileEndpoint,format:string,allowRemote=false)
  const diskCached=await readDiskPreview(diskFile,stamp)
  if(diskCached){
   try{
-   if(version(fs.statSync(filename))===stamp){remember(key,diskCached);return diskCached}
+   const currentStat=await fsp.lstat(filename)
+   if(!currentStat.isSymbolicLink()&&version(currentStat)===stamp){remember(key,diskCached);return diskCached}
   }catch{return fallback('Source is no longer readable')}
  }
  if(pending.has(key))return pending.get(key)!
@@ -192,7 +198,8 @@ async function previewEndpoint(end:FileEndpoint,format:string,allowRemote=false)
   try{
    const message=await runPreviewJob(workerPath,{workspace:end.root,filename:end.path,format,expectedVersion:stamp,page:1})
    await end.validate?.('copy-info',{path:end.path})
-   if(version(fs.statSync(filename))!==stamp)return fallback('File changed; refresh to load its cover')
+   const postStat=await fsp.lstat(filename).catch(()=>null)
+   if(!postStat||postStat.isSymbolicLink()||version(postStat)!==stamp)return fallback('File changed; refresh to load its cover')
    const result=message?.result
    if(!result||result.kind!=='image'||result.mimeType!=='image/png'||result.contentBase64.length>PREVIEW_MAX_BASE64_LENGTH)return fallback(message?.error?.message??'Preview unavailable')
    const value:AssetPreview={kind:'image',mimeType:result.mimeType,data:result.contentBase64,width:result.width,height:result.height,pageCount:result.pageCount,version:stamp}

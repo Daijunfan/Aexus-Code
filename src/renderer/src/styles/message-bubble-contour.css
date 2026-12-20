@@ -1,81 +1,27 @@
-/* The glass and its one-pixel rim follow the same contour through the tail.
-   Only the decoration is clipped; message controls can extend past the bubble. */
-@supports (clip-path: shape(from 0 0, hline to 100%, vline to 100%, close)) {
-  :is(.private-message-row, .group-message-row).is-outgoing,
-  .chats-view .chats-outgoing .chats-prompt-bubble {
-    --bubble-frame-left: -1px;
-    --bubble-frame-right: -12px;
-    --bubble-frame-flip: -1;
-  }
+/* Flat monochrome workbench message cards: 10px radius, crisp 1px hairline border, no speech tails or glass blur. */
+@layer views {
+.message-view .message-stage :is(.turn.assistant, .turn.user .bubble, .group-message) {
+  border-radius: 10px !important;
+  border: 1px solid var(--border-soft);
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  box-shadow: none !important;
+  font-size: 13px;
+  line-height: 1.55;
+}
 
-  .dot-grok-stage,
-  .chats-view .chats-focus-scroll,
-  .chats-view .chats-grid-shared-prompt {
-    --bubble-top-radius: 18px;
-    --bubble-far-radius: 18px;
-  }
+.message-view .message-stage :is(.turn.assistant, .group-message.from-employee) {
+  background: var(--surface-card);
+  border-color: var(--border-soft);
+}
 
-  :is(
-    :is(.message-view .message-stage, .chats-view .dot-grok-stage)
-    :is(.turn, .group-message):not([data-emoji-count], [data-sticker=true]):is(
-      [data-message-layout=reading], :not([data-bubble-group=first], [data-bubble-group=middle])
-    ),
-    .chats-view .chats-focus-scroll .chats-assistant-reply,
-    .chats-view .chats-outgoing .chats-prompt-bubble
-  ) {
-    &:has(> .message-bubble-tail), &.user > .bubble:has(> .message-bubble-tail) {
-      isolation: isolate;
-      border-color: transparent;
-      background: transparent;
-      backdrop-filter: none;
-      -webkit-backdrop-filter: none;
-      box-shadow: 0 4px 16px -4px rgb(15 23 42 / 8%);
+.message-view .message-stage :is(.turn.user .bubble, .group-message.from-user) {
+  background: var(--user-bubble);
+  border-color: var(--border);
+}
 
-      > .message-bubble-tail {
-        --near: var(--bubble-top-radius, 18px);
-        --far: var(--bubble-far-radius, 16px);
-        --perimeter:
-          arc to calc(11px + var(--near)) 0 of var(--near) cw,
-          hline to calc(100% - var(--far)), arc to 100% var(--far) of var(--far) cw,
-          vline to calc(100% - var(--far)), arc to calc(100% - var(--far)) 100% of var(--far) cw,
-          hline to 1.5px,
-          curve to 1px calc(100% - 1.5px) with .3px 100% / .1px calc(100% - 1.1px),
-          curve to 11px calc(100% - 18px) with 7px calc(100% - 4px) / 11px calc(100% - 10px),
-          close;
-        position: absolute;
-        inset: -1px var(--bubble-frame-right, -1px) -1px var(--bubble-frame-left, -12px);
-        z-index: -1;
-        width: auto;
-        height: auto;
-        transform: scaleX(var(--bubble-frame-flip, 1));
-        background: var(--bubble-fill);
-        backdrop-filter: blur(18px) saturate(1.25) brightness(1.02);
-        -webkit-backdrop-filter: blur(18px) saturate(1.25) brightness(1.02);
-        clip-path: shape(from 11px var(--near), var(--perimeter));
-        pointer-events: none;
-
-        > svg { display: none; }
-        &::after {
-          content: '';
-          position: absolute;
-          inset: 0;
-          background: var(--bubble-edge);
-          clip-path: shape(evenodd from 11px var(--near), var(--perimeter),
-            move to 12px var(--near),
-            arc to calc(11px + var(--near)) 1px of calc(var(--near) - 1px) cw,
-            hline to calc(100% - var(--far)),
-            arc to calc(100% - 1px) var(--far) of calc(var(--far) - 1px) cw,
-            vline to calc(100% - var(--far)),
-            arc to calc(100% - var(--far)) calc(100% - 1px) of calc(var(--far) - 1px) cw,
-            hline to 2.4px,
-            curve to 12px calc(100% - 18px) with 8.2px calc(100% - 4px) / 12px calc(100% - 10px),
-            close);
-        }
-      }
-    }
-  }
-
-  .chats-view[data-theme='dark'] :is(.dot-grok-stage .group-message, .chats-focus-scroll .chats-assistant-reply, .chats-outgoing .chats-prompt-bubble):has(> .message-bubble-tail) {
-    box-shadow: 0 4px 16px -4px rgb(0 0 0 / 34%);
-  }
+.message-view .message-stage :is(.turn .markdown, .group-message .markdown) {
+  font-size: 13px;
+  line-height: 1.55;
+}
 }

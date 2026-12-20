@@ -14,7 +14,7 @@ try{
  await build({entryPoints:[path.join(root,'src/main/daemon.ts')],outfile:entry,bundle:true,platform:'node',format:'cjs',packages:'external',define:{__AGENTS_PROJECT_ROOT__:JSON.stringify(root)},logLevel:'silent'})
  f=await fixtureCore({},entry)
  const rpc=async(cmd,args={},token=null)=>{const result=await f.request(token,cmd,args);assert.ok(result.ok,result.error);return result.data},reject=async(args,token=null)=>{const before=await rpc('messenger.state'),result=await f.request(token,'messenger.reorder',args);assert.equal(result.ok,false);assert.deepEqual(await rpc('messenger.state'),before);return result}
- await f.cli('group','add','Ordering');const a=await f.create('Editor','Ordering'),secretary=await f.create('Secretary','Ordering','secretary'),token=await f.token(a.id),secretaryToken=await f.token(secretary.id)
+ const a=await f.create('Editor'),secretary=await f.create('Secretary','secretary'),token=await f.token(a.id),secretaryToken=await f.token(secretary.id)
  const group=await rpc('chat.create',{name:'Discussion',members:[a.id,secretary.id]}),sources=[]
  for(const plugin of ['telegram','x','youtube'])sources.push(await rpc('channel.source-add',{plugin,locator:plugin==='youtube'?'@orderfixture':'orderfixture',name:plugin}))
  const refs=['employee:'+a.id,'group:'+group.id,...sources.map(source=>'channel:'+source.channelId)]

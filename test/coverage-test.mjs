@@ -51,24 +51,24 @@ const renderer = rendererFiles.map((f) => readFileSync(f, 'utf8')).join('\n')
 // ---- what the terminal exposes ----
 
 const domainFiles = readdirSync(join(ROOT,'src/main/domains')).filter(name=>name.endsWith('.ts')).map(name=>'domains/'+name)
-const server = ['server.ts','channels.ts','conversation-workspaces.ts','bot-workers.ts','bot-management.ts','script-monitors.ts',...readdirSync(join(ROOT,'src/main/commands')).filter(name=>name.endsWith('.ts')).map(name=>'commands/'+name),...domainFiles].map(file=>readFileSync(join(ROOT,'src','main',file),'utf8')).join('\n')
+const server = ['server.ts','server-follow.ts','channels.ts','conversation-workspaces.ts','bot-workers.ts','bot-management.ts','script-monitors.ts',...readdirSync(join(ROOT,'src/main/commands')).filter(name=>name.endsWith('.ts')).map(name=>'commands/'+name),...domainFiles].map(file=>readFileSync(join(ROOT,'src','main',file),'utf8')).join('\n')
 const domainSource = domainFiles.map(file=>readFileSync(join(ROOT,'src','main',file),'utf8')).join('\n')
 const cli = readFileSync(join(ROOT, 'bin', 'agents'), 'utf8')
 const protocol = readFileSync(join(ROOT, 'src', 'shared', 'api-registry.ts'), 'utf8')
 
 // Most commands are `case 'x.y':`, but streaming ones are `if (req.cmd === 'x.y')`.
 const {MESSAGE_COLLABORATION_APIS}=await import('../src/shared/message-collaboration.ts')
-if(!server.includes('return messageCollaborationRequest(req.cmd,a,fileEndpoint)'))throw Error('Message collaboration is not dispatched by Core')
+if(!/return\s+messageCollaborationRequest\s*\(\s*req\.cmd\s*,\s*a\s*,\s*fileEndpoint\s*\)/.test(server))throw Error('Message collaboration is not dispatched by Core')
 const {CONVERSATION_CONTROL_APIS}=await import('../src/shared/conversation-control-schema.ts')
-if(!server.includes('CONVERSATION_CONTROL_APIS.has(req.cmd)')||!server.includes('return conversationControlRequest(req.cmd,a)'))throw Error('Conversation controls are not dispatched by Core')
+if(!/CONVERSATION_CONTROL_APIS\.has\s*\(\s*req\.cmd\s*\)/.test(server)||!/return\s+conversationControlRequest\s*\(\s*req\.cmd\s*,\s*a\s*\)/.test(server))throw Error('Conversation controls are not dispatched by Core')
 const {CHANNEL_FETCH_APIS}=await import('../src/shared/channel-fetch.ts')
-if(!server.includes('CHANNEL_FETCH_APIS.has(command)')||!server.includes('return fetchChannelMessages(command,args)'))throw Error('Channel fetch APIs are not dispatched by Core')
+if(!/CHANNEL_FETCH_APIS\.has\s*\(\s*command\s*\)/.test(server)||!/return\s+fetchChannelMessages\s*\(\s*command\s*,\s*args\s*\)/.test(server))throw Error('Channel fetch APIs are not dispatched by Core')
 const {QUESTION_COMMANDS}=await import('../src/shared/chat-questions.ts')
-if(!server.includes("return questionRequest(req.cmd.slice(9),a)"))throw Error('Question dispatch is missing')
+if(!/return\s+questionRequest\s*\(\s*req\.cmd\.slice\s*\(\s*9\s*\)\s*,\s*a\s*\)/.test(server))throw Error('Question dispatch is missing')
 const {GROUP_COLLABORATION_APIS}=await import('../src/shared/group-collaboration.ts'),{MESSAGE_STICKER_APIS}=await import('../src/shared/message-stickers.ts')
-if(!server.includes('return groupCollaborationRequest(command,a,')||!server.includes('return stickerRequest(req.cmd,a)'))throw Error('Group collaboration or sticker dispatch is missing')
+if(!/return\s+groupCollaborationRequest\s*\(\s*command\s*,\s*a\s*,/.test(server)||!/return\s+stickerRequest\s*\(\s*req\.cmd\s*,\s*a\s*\)/.test(server))throw Error('Group collaboration or sticker dispatch is missing')
 const {WORKER_CONTROL_APIS}=await import('../src/shared/worker-controls.ts')
-if(!server.includes('WORKER_CONTROL_APIS.has(req.cmd)')||!server.includes('return workerControlRequest(req.cmd,a)'))throw Error('Worker controls are not dispatched by Core')
+if(!/WORKER_CONTROL_APIS\.has\s*\(\s*req\.cmd\s*\)/.test(server)||!/return\s+workerControlRequest\s*\(\s*req\.cmd\s*,\s*a\s*\)/.test(server))throw Error('Worker controls are not dispatched by Core')
 const serverCommands = new Set([
   ...WORKER_CONTROL_APIS,
   ...GROUP_COLLABORATION_APIS,...MESSAGE_STICKER_APIS,
@@ -76,8 +76,8 @@ const serverCommands = new Set([
   ...CHANNEL_FETCH_APIS,
   ...CONVERSATION_CONTROL_APIS,...MESSAGE_COLLABORATION_APIS,
   ...[...server.matchAll(/case '([a-z][a-z-]*\.[a-z][a-zA-Z-]*)'/g)].map((m) => m[1]),
-  ...[...server.matchAll(/(?:req\.cmd|command)\s*===\s*'([a-z][a-z-]*\.[a-z][a-zA-Z-]*)'/g)].map((m) => m[1]),
-  ...[...domainSource.matchAll(/^\s*'([a-z][a-z-]*\.[a-z][a-zA-Z-]*)'\s*:/gm)].map((m) => m[1])
+  ...[...server.matchAll(/(?:req\.cmd|command|cmd)\s*===\s*'([a-z][a-z-]*\.[a-z][a-zA-Z-]*)'/g)].map((m) => m[1]),
+  ...[...domainSource.matchAll(/^\s*'(status|[a-z][a-z-]*\.[a-z][a-zA-Z-]*)'\s*:/gm)].map((m) => m[1])
 ])
 const cliCommands = new Set(
   [...[...cli.matchAll(/case '([a-z][a-z-]*\.[a-z][a-z-]*)'/g)].map((m) => m[1]),...Object.keys(JSON.parse(readFileSync(join(ROOT,'bin/command-inputs.json'),'utf8')))]
@@ -147,7 +147,7 @@ const REQUIRED = [
   ['moving a card between departments', /onMove\(/, 'card.move'],
   ['reordering by dragging', /onReorder\(/, 'card.move'],
   ['adding a department', /onAddGroup/, 'group.add'],
-  ['removing a department', /onDeleteGroup/, 'group.remove'],
+  ['removing a chat group', /onDeleteGroup/, 'chats.group-delete'],
   ['sending a message', /void send\(\)/, 'session.send'],
   ['stopping a turn', /void stop\(\)/, 'session.interrupt'],
   ['toggling thinking', /toggleThinking/, 'config.thinking'],

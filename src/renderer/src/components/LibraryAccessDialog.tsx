@@ -4,6 +4,7 @@ import type { PluginGrant, PluginResource, PluginRights } from '../../../shared/
 import { api } from '../api';
 import { translate as uiText, useI18n } from '../i18n';
 import { useDialogFocus } from '../office/useDialogFocus';
+import { usePortalContainer } from '../runtime/hostContext';
 import { Icon } from './Icon';
 
 type ResourceItem = PluginResource & { active?: boolean };
@@ -73,6 +74,7 @@ export function LibraryAccessDialog({
   onSaved?: () => void;
 }) {
   useI18n();
+  const portalContainer = usePortalContainer();
   useDialogFocus('.library-access-dialog', true);
 
   const [resources, setResources] = useState<ResourceItem[]>([]);
@@ -511,6 +513,6 @@ export function LibraryAccessDialog({
         </footer>
       </section>
     </div>,
-    document.body,
+    portalContainer,
   );
 }

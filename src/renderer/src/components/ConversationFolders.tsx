@@ -23,6 +23,19 @@ export const ConversationFolders=memo(function ConversationFolders({folders,sele
  const byId=useMemo(()=>new Map(folders.map(folder=>[folder.id,folder])),[folders])
  const orderedCategoryKeys=useMemo(()=>orderedKeys([...byId.keys()],savedOrder),[byId,savedOrder])
  const displayCategoryName=(folder:ConversationFolder)=>{const preset=builtinMessageCategoryPreset(folder.id);return preset&&folder.name===preset.name?uiText(folder.name):folder.name}
+ const chipCategoryLabel=(folder:ConversationFolder)=>{
+  const preset=builtinMessageCategoryPreset(folder.id)
+  if(preset&&folder.name===preset.name&&'shortName' in preset){
+   if(language==='zh-CN'){
+    if(preset.id==='type:local')return '本地'
+    if(preset.id==='type:outsource')return '云端'
+    if(preset.id==='type:groups')return '群组'
+    if(preset.id==='type:bot-channels')return '频道'
+   }
+   return preset.shortName
+  }
+  return displayCategoryName(folder)
+ }
  const sorting=useSortableList({keys:orderedCategoryKeys,identity:orderScope,axis:'x',disabled:!meta.ready||!!menu||deleting,animate:meta.ready,label:id=>{const folder=byId.get(id);return folder?displayCategoryName(folder):id},save:order=>actions.reorder(orderScope,order,rawSavedOrder)}),tabs=sorting.root
  const motionIdentity=useMemo(()=>{
   if(!selectedId)return `:${language}:${sorting.keys.map(id=>id+'='+(byId.get(id)?.name??'')).join(',')}`
@@ -59,8 +72,8 @@ export const ConversationFolders=memo(function ConversationFolders({folders,sele
  return <div className="message-category-bar" onPointerDownCapture={event=>handleTelegramRipplePointerDown(event,'.message-category-all, .message-category-select')} onClickCapture={event=>handleTelegramRippleClick(event,'.message-category-all, .message-category-select')}>
  <button className="message-category-all" type="button" aria-label={resolvedAllLabel} title={resolvedAllLabel} aria-pressed={allSelected} onClick={onAll}><span>{uiText('All')}</span>{allUnread>0&&<i className="message-category-badge" aria-hidden="true">{compactBadge(allUnread)}</i>}</button>
  <div ref={tabs} {...sorting.bindings} className="message-category-tabs message-sortable" role="group" aria-label={resolvedGroupLabel} aria-busy={sorting.phase==='saving'} onWheel={event=>{const target=event.currentTarget;if(target.scrollWidth>target.clientWidth&&Math.abs(event.deltaY)>Math.abs(event.deltaX)){target.scrollLeft+=event.deltaY}}}>
-  {sorting.keys.map((id,index)=>{const folder=byId.get(id)!,builtin=isBuiltinMessageCategory(id),title=displayCategoryName(folder),count=unreadCounts?.[id]??0,isSelected=selectedId===id;return <div className="message-category-chip" data-sort-key={id} data-builtin={builtin||undefined} key={id} data-selected={isSelected} onContextMenu={event=>{event.preventDefault();open(folder,event.currentTarget)}}>
-   <button type="button" className="message-category-select" data-sort-start id={`${idPrefix}-${id}`} aria-pressed={isSelected} aria-keyshortcuts="Alt+ArrowLeft Alt+ArrowRight" aria-description={uiText('Drag to reorder. On touch screens, hold before dragging.')} title={title} onClick={()=>onSelect(id)} onKeyDown={event=>{if(isImeComposing(event))return;if(event.key==='ArrowDown'&&!event.altKey){event.preventDefault();open(folder,event.currentTarget)}else move(event,index)}}><span>{title}</span>{count>0&&<i className="message-category-badge" aria-hidden="true">{compactBadge(count)}</i>}</button>
+  {sorting.keys.map((id,index)=>{const folder=byId.get(id)!,builtin=isBuiltinMessageCategory(id),title=displayCategoryName(folder),label=chipCategoryLabel(folder),count=unreadCounts?.[id]??0,isSelected=selectedId===id;return <div className="message-category-chip" data-sort-key={id} data-builtin={builtin||undefined} key={id} data-selected={isSelected} onContextMenu={event=>{event.preventDefault();open(folder,event.currentTarget)}}>
+   <button type="button" className="message-category-select" data-sort-start id={`${idPrefix}-${id}`} aria-pressed={isSelected} aria-label={title} aria-keyshortcuts="Alt+ArrowLeft Alt+ArrowRight" aria-description={uiText('Drag to reorder. On touch screens, hold before dragging.')} title={title} onClick={()=>onSelect(id)} onKeyDown={event=>{if(isImeComposing(event))return;if(event.key==='ArrowDown'&&!event.altKey){event.preventDefault();open(folder,event.currentTarget)}else move(event,index)}}><span>{label}</span>{count>0&&<i className="message-category-badge" aria-hidden="true">{compactBadge(count)}</i>}</button>
   </div>})}
  </div><span className="message-sort-status" role="status" aria-live="polite">{sorting.announcement}</span><button id={`${idPrefix}-add`} className="message-category-add" aria-label={uiText('Create category')} title={uiText('Create category')} onClick={onCreate}><Icon name="add"/></button>
  {menu&&current&&<MessageMenu anchor={menu} label={uiText('Category options')} onClose={()=>setMenu(null)}><span className="messenger-menu-label">{displayCategoryName(current)}</span><button role="menuitem" disabled={deleting} onClick={()=>{setMenu(null);onEdit(current)}}><Icon name="edit"/>{uiText('Edit category')}</button>{!isBuiltinMessageCategory(current.id)&&<><button role="menuitem" disabled={deleting} onClick={()=>void remove()}><Icon name="trash"/>{uiText('Delete category')}</button><small className="messenger-menu-note">{uiText('Conversations remain when a category is deleted.')}</small></>}{error&&<p className="message-folder-error" role="alert">{uiText(error)}</p>}</MessageMenu>}

@@ -4,7 +4,7 @@ import { initializeWeb, onWebState, loginWeb, logoutWeb, reconnectWebNow } from 
 import { isImeComposing } from '../utils/clientPlatform'
 import companyIcon from '../../../../app_icon.png'
 
-export function WebGate({ children }: { children: ReactNode }) {
+export function WebGate({ children, embedded = false }: { children: ReactNode; embedded?: boolean }) {
   useI18n()
 
   const [state, setState] = useState({ authenticated: false, checking: true, connected: false })
@@ -62,6 +62,8 @@ export function WebGate({ children }: { children: ReactNode }) {
     }
   }
 
+  if (embedded && state.checking && !opened) return null
+
   return (
     <>
       {opened && children}
@@ -73,23 +75,42 @@ export function WebGate({ children }: { children: ReactNode }) {
           data-quiet={isQuietConnected ? 'true' : undefined}
           data-has-error={error ? 'true' : undefined}
         >
-          <span className="web-connection-pill" onClick={!state.connected ? reconnectWebNow : undefined}>
-            <i className="web-connection-dot" aria-hidden="true" />
-            <span className="web-connection-label">
-              {state.connected
-                ? uiText('Connected to Core')
-                : uiText('Reconnecting · Work continues on the Core host')}
+          {state.connected ? (
+            <span className="web-connection-pill">
+              <i className="web-connection-dot" aria-hidden="true" />
+              <span className="web-connection-label">{uiText('Connected to Core')}</span>
             </span>
-          </span>
-          <button
-            type="button"
-            className="web-signout-btn"
-            tabIndex={isQuietConnected ? -1 : 0}
-            disabled={busy}
-            onClick={() => void signOut()}
-          >
-            {uiText('Sign out')}
-          </button>
+          ) : (
+            <button
+              type="button"
+              className="web-connection-pill"
+              aria-label={`${uiText('Reconnect')} · ${uiText('Reconnecting · Work continues on the Core host')}`}
+              style={{
+                padding: 0,
+                border: 0,
+                background: 'transparent',
+                color: 'inherit',
+                font: 'inherit',
+              }}
+              onClick={reconnectWebNow}
+            >
+              <i className="web-connection-dot" aria-hidden="true" />
+              <span className="web-connection-label">
+                {uiText('Reconnecting · Work continues on the Core host')}
+              </span>
+            </button>
+          )}
+          {!embedded && (
+            <button
+              type="button"
+              className="web-signout-btn"
+              tabIndex={isQuietConnected ? -1 : 0}
+              disabled={busy}
+              onClick={() => void signOut()}
+            >
+              {uiText('Sign out')}
+            </button>
+          )}
           {error && (
             <div className="web-session-error" role="alert">
               <span>{uiText(error)}</span>

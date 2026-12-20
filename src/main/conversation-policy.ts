@@ -1,10 +1,11 @@
 import {groupDetails} from '../shared/group-collaboration'
 import {isAppAdministrator} from './application-authority'
 import {channelOffices,saveChannelOffices} from './channel-members'
-import {catalog,indexFile} from './chat-group-store'
+import {activeEmployeeIds} from './employee-index'
+import {catalog,catalogReadOnly,indexFile} from './chat-group-store'
 import {atomicJson} from './atomic-file'
 import {one,all,run,changed,transaction,canonicalChannelId} from './channel-store'
-import {readStore} from './store'
+import {readStoreReadOnly} from './store'
 import {requestContext} from './request-context'
 import type {PrincipalRef} from '../shared/management'
 import type {ChatGroup} from '../shared/chat-groups'
@@ -17,10 +18,10 @@ export function controlChanged(conversation:string){notify(conversation)}
 export function conversationIdentity(value:unknown){
  if(typeof value!=='string'||!/^(group|channel):[a-zA-Z0-9_-]+$/.test(value))throw Error('Choose a group:ID or channel:ID conversation')
  const [kind,originalId]=value.split(':');const id=kind==='channel'?canonicalChannelId(originalId):originalId;value=kind+':'+id
- const group=kind==='group'?catalog().groups.find(group=>group.id===id):undefined
+ const group=kind==='group'?catalogReadOnly().groups.find(group=>group.id===id):undefined
  const channel=kind==='channel'?one('SELECT id,name,admin_ids,revision FROM channels WHERE id=?',id):undefined
  if(!group&&!channel)throw Error('Conversation no longer exists')
- const existing=new Set(readStore().sessions.filter(card=>!card.deleting).map(card=>card.id))
+ const existing=activeEmployeeIds()
  const offices=group??channelOffices(id)
  const members=offices.memberIds.filter(id=>existing.has(id)),ownerId=offices.ownerId&&members.includes(offices.ownerId)?offices.ownerId:null
  const controls=channel?one('SELECT * FROM channel_conversation_controls WHERE channel_id=?',id):undefined
@@ -59,12 +60,12 @@ export function auditConversation(conversation:string,action:string,details:Reco
 export function conversationPolicy(value:unknown):ConversationPolicy{return projectPolicy(requireConversation(value))}
 function projectPolicy(current:ReturnType<typeof conversationIdentity>):ConversationPolicy{
  const principal=requestContext().principal,role=principal.kind==='operator'?'operator':current.role(principal.employeeId)??null,admin=isAppAdministrator(principal)||['operator','owner','admin'].includes(role??'')
- const cards=readStore().sessions
+ const cards=readStoreReadOnly().sessions
  return {conversation:current.conversation,name:current.name,kind:current.kind,...(current.group?.kind?{chatKind:current.group.kind}:{}),revision:current.revision,policyRevision:current.policyRevision,...(current.group?{profileRevision:groupDetails(current.group.details,current.id).revision}:{}),ownerId:current.ownerId,silent:current.silent,mutes:current.mutes,actorRole:role,members:current.members.map(id=>({id,name:cards.find(card=>card.id===id)!.title,role:current.role(id)!,mutedUntil:conversationMuted(current.conversation,id)})),allowedActions:current.kind==='channel'||current.group?.bot?[]:[...(admin?['members','roles','mute','silence','notices','audit']:[]),...((isAppAdministrator(principal)||role==='owner')?['transfer-owner',...(current.kind==='group'?['delete-group']:[])]:[])]}
 }
 export function changeConversationRole(args:Record<string,any>){
- const current=requireConversation(args.conversation,'admin'),principal=requestContext().principal,id=args.employee,role=args.role
- if(!['owner','admin','member'].includes(role)||typeof id!=='string'||!readStore().sessions.some(card=>card.id===id&&!card.deleting))throw Error('Choose an existing Agent and Owner, Admin or Member')
+ const current=requireConversation(args.conversation,'admin'),id=args.employee,role=args.role
+ if(!['owner','admin','member'].includes(role)||typeof id!=='string'||!readStoreReadOnly().sessions.some(card=>card.id===id&&!card.deleting))throw Error('Choose an existing Agent and Owner, Admin or Member')
  if(current.group){
   if(!current.members.includes(id))throw Error('Add this employee to the group before assigning an office')
   if(role==='owner')requireConversation(args.conversation,'owner')
@@ -95,7 +96,7 @@ export function moderateConversation(args:Record<string,any>,silence=false){
 
 export function changeConversationMember(args:Record<string,any>){
  const current=requireConversation(args.conversation,'admin'),id=args.employee
- if(!['add','remove'].includes(args.action)||typeof id!=='string'||!readStore().sessions.some(card=>card.id===id&&!card.deleting))throw Error('Choose an existing employee and add or remove')
+ if(!['add','remove'].includes(args.action)||typeof id!=='string'||!readStoreReadOnly().sessions.some(card=>card.id===id&&!card.deleting))throw Error('Choose an existing employee and add or remove')
  if(args.action==='remove'&&id===current.ownerId)throw Error('Transfer ownership before removing the Owner')
  if(args.action==='add'&&current.group?.bannedIds?.includes(id))throw Error('Unban this employee before adding membership')
  if(args.action==='add'&&!current.members.includes(id)&&current.members.length>=200)throw Error('A conversation supports up to 200 members')

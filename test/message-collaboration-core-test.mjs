@@ -19,8 +19,7 @@ const policy=(conversation,token)=>rpc('conversation.policy',{conversation},toke
 const office=async(conversation,employee,role,token)=>rpc('conversation.role',{conversation,employee,role,expectedRevision:(await policy(conversation,token)).revision},token)
 const member=async(conversation,employee,action,token)=>rpc('conversation.member',{conversation,employee,action,expectedRevision:(await policy(conversation,token)).revision},token)
 try{
- await rpc('group.add',{name:'Editorial'});await rpc('group.add',{name:'Elsewhere'})
- const owner=await f.create('Aster','Editorial'),admin=await f.create('Rowan','Editorial','manager'),secretary=await f.create('Mira','Editorial','secretary'),reader=await f.create('Reader','Editorial'),outside=await f.create('Outside','Elsewhere')
+ const owner=await f.create('Aster'),admin=await f.create('Rowan','manager'),secretary=await f.create('Mira','secretary'),reader=await f.create('Reader'),outside=await f.create('Outside')
  const ot=await f.token(owner.id),at=await f.token(admin.id),st=await f.token(secretary.id),rt=await f.token(reader.id),xt=await f.token(outside.id)
  const group=await rpc('chat.create',{name:'Reading room',members:[owner.id,admin.id,secretary.id,reader.id],ownerId:owner.id}),g='group:'+group.id
  const source=await rpc('channel.source-add',{plugin:'telegram',targetId:'collaboration-fixture',locator:'periodical-fixture',name:'Periodical library'}),channelId=source.channelId,c='channel:'+channelId
@@ -31,7 +30,7 @@ try{
  for(const command of ['conversation.member','conversation.role','conversation.mute'])await deny(command,{conversation:c,employee:reader.id,action:'add',role:'admin',member:'all',muted:true,expectedRevision:1},st)
  await deny('channel.context',{id:channelId},xt);await deny('workspace.catalog',{employee:reader.id},xt)
  const audit=await rpc('conversation.audit',{conversation:g,limit:2},ot);assert.equal(audit.rows.length,2);assert.ok(audit.nextBefore)
- const cat=await rpc('workspace.catalog',{},rt);assert.deepEqual(new Set(cat.workspaces.map(w=>w.id)),new Set(['company:'+reader.id]));assert.ok(cat.workspaces.every(w=>w.employeeId===reader.id))
+ const cat=await rpc('workspace.catalog',{},rt);assert.deepEqual(new Set(cat.workspaces.map(w=>w.id)),new Set(['workspace:'+reader.id]));assert.ok(cat.workspaces.every(w=>w.employeeId===reader.id))
  assert.deepEqual((await rpc('channel.get',{id:channelId},rt)).memberIds,[])
  pass('Group offices and scoped audit remain independent of Company roles; channel reading grants do not create group members or workspaces.')
  const rw=await rpc('conversation.workspace',{conversation:g},rt);assert.equal(rw.memberDirectory,undefined);const notes='Notes'
@@ -55,8 +54,10 @@ try{
  const full=await rpc('conversation.entry',{conversation:c,id:post.id},rt);assert.equal(full.entry.body,'Full text and https://example.org/article');assert.equal(full.attachments.length,2);assert.equal(full.links.length,2);assert.equal((await rpc('channel.image',{channelId,postId:post.id,mediaId:image.id},rt)).data,png)
  await deny('conversation.entry',{conversation:g,id:post.id},rt)
  const download=async(attachmentId,workspace,key,token=rt,extra={})=>{const job=await rpc('conversation.download',{conversation:c,entryId:post.id,attachmentId,clientRequestId:key,...(workspace?{workspace}:{}),...extra},token);const done=await f.until(async()=>{const s=await rpc('conversation.download-status',{id:job.id},token);return !['running','queued'].includes(s.state)&&s},'attachment copy');assert.equal(done.state,'completed',done.error);return done}
- const copy=await download('document:magazine',undefined,'own-message');assert.equal(copy.workspace,'company:'+reader.id);assert.ok(inside(reader.cwd,copy.absolutePath));assert.ok(fs.readFileSync(copy.absolutePath).equals(bytes));assert.ok(!fs.existsSync(path.join(rw.root,doc.name)))
+ const copy=await download('document:magazine',undefined,'own-message');assert.equal(copy.workspace,'workspace:'+reader.id);assert.ok(inside(reader.cwd,copy.absolutePath));assert.ok(fs.readFileSync(copy.absolutePath).equals(bytes));assert.ok(!fs.existsSync(path.join(rw.root,doc.name)))
  const company=await download('document:magazine','company:'+reader.id,'own-company');assert.ok(fs.readFileSync(company.absolutePath).equals(bytes));assert.ok(inside(reader.cwd,company.absolutePath))
+ const canonicalRetry=await rpc('conversation.download',{conversation:c,entryId:post.id,attachmentId:'document:magazine',clientRequestId:'own-company',workspace:'workspace:'+reader.id},rt)
+ assert.equal(canonicalRetry.id,company.id,'same assigned workspace under either spelling')
  const duplicate=await rpc('conversation.download',{conversation:c,entryId:post.id,attachmentId:'document:magazine',clientRequestId:'own-message'},rt);assert.equal(duplicate.id,copy.id)
  await deny('conversation.download-status',{id:copy.id},st);await deny('conversation.download',{conversation:c,entryId:post.id,attachmentId:'document:magazine',clientRequestId:'escape',workspace:'company:'+secretary.id},rt)
  const second=await download('document:magazine',undefined,'second-copy');assert.notEqual(second.absolutePath,copy.absolutePath)

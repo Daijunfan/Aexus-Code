@@ -15,10 +15,10 @@ try{
  if(apiFile&&fs.existsSync(apiFile)){try{const response=await nativeTool('aexus_bot_api',JSON.parse(fs.readFileSync(apiFile,'utf8')));const envelope=acp?JSON.parse(response.result.content[0].text):response.result;note('api-result',envelope);finish('RAW_NATIVE_ONLY_AFTER_API')}catch(error){note('api-result',{ok:false,error:error.message});finish('RAW_NATIVE_ONLY_ERROR')}return}
  `+marker)
  const binary=path.join(temp,'api-fixture.cjs');fs.writeFileSync(binary,fixture,{mode:0o755});f=await fixtureCore({CLINE_BIN:binary,PI_BIN:binary})
- const rpc=async(cmd,args={})=>{const r=await f.request(null,cmd,args);assert.ok(r.ok,r.error);return r.data};await rpc('group.add',{name:'Private transports'})
+ const rpc=async(cmd,args={})=>{const r=await f.request(null,cmd,args);assert.ok(r.ok,r.error);return r.data}
  for(const engine of ['cline','pi']){
   writeNativeProfiles(f.env,{engines:[engine]})
-  const card=await rpc('card.create',{title:engine,group:'Private transports',engine});await f.ready(card.id);const session=(await rpc('session.open',{cardId:card.id})).sessionId
+  const card=await rpc('card.create',{title:engine,engine});await f.ready(card.id);const session=(await rpc('session.open',{cardId:card.id})).sessionId
   const request=path.join(f.control,card.id+'.api-request.json'),result=path.join(f.control,card.id+'-api-result.json')
   const publish=async label=>{fs.rmSync(result,{force:true});fs.writeFileSync(request,JSON.stringify({command:'direct.post',args:{text:label,clientMessageId:label}}));await rpc('session.send',{id:session,text:'TRANSPORT_REPLY'});await f.until(()=>fs.existsSync(result),'native API result');await f.until(async()=>!(await f.status(card.id)).busy,'settled');const answer=JSON.parse(fs.readFileSync(result));assert.equal(answer.ok,true,answer.error);assert.ok(answer.data.id.startsWith('dm_'));return answer.data}
   await publish(engine+'-ask')

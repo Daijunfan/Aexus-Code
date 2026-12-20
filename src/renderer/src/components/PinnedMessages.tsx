@@ -1,4 +1,4 @@
-import {translate as uiText,useI18n,interfaceLocale,interfaceLanguage} from '../i18n'
+import {translate as uiText,useI18n} from '../i18n'
 import {useEffect,useState} from 'react'
 import {api} from '../api'
 import {createRefreshQueue} from '../snapshot'

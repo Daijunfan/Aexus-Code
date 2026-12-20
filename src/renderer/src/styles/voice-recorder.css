@@ -1,12 +1,13 @@
+@layer views {
 .message-record-voice{display:grid;place-items:center;flex:none;width:36px;height:44px;align-self:flex-end;padding:0;border:0;border-radius:11px;background:transparent;color:var(--accent);cursor:pointer}
 .message-record-voice .codicon{font-size:22px}
 .message-record-voice:hover{background:var(--bg-elev);color:var(--accent)}
 .message-record-voice:disabled{opacity:.35;cursor:default}
-.voice-recorder-overlay{position:fixed;inset:0;z-index:10065;display:grid;place-items:center;padding:20px;color:var(--fg)}
+.voice-recorder-overlay{position:var(--aexus-overlay-pos, fixed);inset:0;z-index:10065;display:grid;place-items:center;padding:20px;color:var(--fg)}
 .voice-recorder-backdrop{position:absolute;inset:0;background:rgba(15,23,42,.24);backdrop-filter:blur(5px);-webkit-backdrop-filter:blur(5px)}
-:root:is([data-shell-theme="dark"],[data-theme=default],[data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) .voice-recorder-backdrop{background:rgba(2,6,23,.52)}
-.voice-recorder-dialog{position:relative;width:min(460px,100%);height:auto;max-height:min(84dvh,720px);overflow:auto;border:1px solid var(--surface-border-subtle,color-mix(in srgb,var(--fg) 8%,var(--border-soft)));border-radius:20px;background:color-mix(in srgb,var(--bg-elev,#ffffff) 84%,transparent);backdrop-filter:blur(24px) saturate(1.35);-webkit-backdrop-filter:blur(24px) saturate(1.35);box-shadow:var(--shadow-modal,0 28px 72px -14px rgba(15,23,42,.28),0 4px 16px rgba(15,23,42,.08)),var(--surface-specular,inset 0 1px 0 rgba(255,255,255,.78));outline:none}
-:root:is([data-shell-theme="dark"],[data-theme=default],[data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) .voice-recorder-dialog{border-color:var(--surface-border-subtle,rgba(255,255,255,.12));box-shadow:var(--shadow-modal,0 32px 80px -14px rgba(0,0,0,.72),0 6px 20px rgba(0,0,0,.36)),var(--surface-specular,inset 0 1px 0 rgba(255,255,255,.08))}
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):is([data-shell-theme="dark"],[data-theme=default],[data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) .voice-recorder-backdrop{background:rgba(2,6,23,.52)}
+.voice-recorder-dialog{position:relative;width:min(460px,100%);height:auto;max-height:min(calc(var(--aexus-vh, var(--web-vh, 100dvh)) * 0.84),720px);overflow:auto;border:1px solid var(--surface-border-subtle,color-mix(in srgb,var(--fg) 8%,var(--border-soft)));border-radius:20px;background:color-mix(in srgb,var(--bg-elev,#ffffff) 84%,transparent);backdrop-filter:blur(24px) saturate(1.35);-webkit-backdrop-filter:blur(24px) saturate(1.35);box-shadow:var(--shadow-modal,0 28px 72px -14px rgba(15,23,42,.28),0 4px 16px rgba(15,23,42,.08)),var(--surface-specular,inset 0 1px 0 rgba(255,255,255,.78));outline:none}
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):is([data-shell-theme="dark"],[data-theme=default],[data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) .voice-recorder-dialog{border-color:var(--surface-border-subtle,rgba(255,255,255,.12));box-shadow:var(--shadow-modal,0 32px 80px -14px rgba(0,0,0,.72),0 6px 20px rgba(0,0,0,.36)),var(--surface-specular,inset 0 1px 0 rgba(255,255,255,.08))}
 .voice-recorder-dialog>header{display:flex;justify-content:space-between;align-items:center;gap:14px;padding:24px 26px 0}
 .voice-recorder-dialog header span{font-size:9px;font-weight:600;letter-spacing:1.6px;color:var(--fg-dim)}
 .voice-recorder-dialog h2{margin:7px 0 0;font-size:24px;line-height:1.4;letter-spacing:-.6px;font-weight:600;color:var(--fg)}
@@ -50,7 +51,7 @@
 }
 @media (max-width:600px) {
   .voice-recorder-overlay{padding:14px}
-  .voice-recorder-dialog{border-radius:20px;max-height:calc(100vh - 28px)}
+  .voice-recorder-dialog{border-radius:20px;max-height:calc(var(--aexus-vh, var(--web-vh, 100dvh)) - 28px)}
   .voice-recorder-dialog>header{padding:20px 20px 0}
   .voice-recorder-body{padding:22px 20px 16px}
   .voice-recorder-dialog>footer{padding:14px 12px;gap:5px}
@@ -66,3 +67,4 @@
 }
 
 .voice-recorder-dialog button:disabled{opacity:.4;cursor:default;transform:none}
+}

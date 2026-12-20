@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import {fixtureCore} from './fixtures/headless-core.mjs'
 const f=await fixtureCore(),rpc=async(cmd,args={})=>{const value=await f.request(null,cmd,args);assert.ok(value.ok,value.error);return value.data},rpcAs=async(token,cmd,args={})=>{const value=await f.request(token,cmd,args);assert.ok(value.ok,value.error);return value.data}
 try{
- await f.cli('group','add','Studio');const a=await f.create('Aster','Studio'),b=await f.create('Rowan','Studio'),at=await f.token(a.id)
+ const a=await f.create('Aster'),b=await f.create('Rowan'),at=await f.token(a.id)
  // Native Team output is not forwardable; only published Direct messages are Message sources.
  fs.writeFileSync(path.join(f.control,a.id+'.reply.txt'),'NATIVE_ONLY_FORWARD_SENTINEL')
  await f.cli('session','send','--employee',a.id,'--text','Explain the decision');await f.until(async()=>!(await f.status(a.id)).busy,'source reply')

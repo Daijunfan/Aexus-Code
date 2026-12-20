@@ -52,6 +52,7 @@ export function installEngine(engine:EngineId,confirmed:boolean){
   const changed=()=>emitCoreEvent({channel:'engine:install',payload:{...job}})
   entry.done=(async()=>{
     const timer=setTimeout(()=>controller.abort(Error('安装超过 5 分钟，已停止')),300000)
+    timer.unref?.()
     try{
       const executable=await downloadPackage(plan,directory,controller,job,changed)
       if(plan.runtime==='node')await installNodeDependencies(directory,controller,job,changed,plan)

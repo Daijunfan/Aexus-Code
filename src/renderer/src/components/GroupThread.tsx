@@ -1,4 +1,4 @@
-import {useMessageMotion} from '../chat/messagePresentation'
+import {useMessageMotion} from '../chat/useMessageMotion'
 import {MessageRichBody} from '../chat/MessageRichBody'
 import {isOutboundImageDragActive} from '../chat/nativeImageDrag'
 import {ChatQuestionCard} from './ChatQuestions'
@@ -11,7 +11,6 @@ import {api} from '../api'
 import {createRefreshQueue} from '../snapshot'
 import {translate as t,useI18n} from '../i18n'
 import {formatMessageDateTime} from '../message-time'
-import {BlockView} from '../chat/Chat'
 import {useAttachmentUploads,DraftFiles,AttachmentTransfers,MessageFile} from '../chat/MessageAttachments'
 import {MessageImages,MessageGalleryContext,messageGalleryItems} from '../chat/MessageImage'
 import {VoiceRecorder} from '../chat/VoiceRecorder'
@@ -26,7 +25,7 @@ import {MessageWorkspace} from './MessageWorkspace'
 import '../styles/group-thread.css'
 
 type Thread={canReply:boolean;topicArchived:boolean;root:ChatMessage;replies:ChatMessage[];total:number;nextBefore:number|null}
-type Props={group:ChatGroupView;messageId:string;store:Store;onClose:()=>void}
+type Props={group:ChatGroupView;messageId:string;store?:Store;onClose:()=>void}
 export function GroupThread(props:Props){
  const [initial,setInitial]=useState<Thread|null>(null),[error,setError]=useState(''),[retry,setRetry]=useState(0)
  useEffect(()=>{let alive=true;void api.call<Thread>('chat.thread',{id:props.group.id,messageId:props.messageId,limit:100}).then(value=>{if(alive){setInitial(value);setError('')}}).catch(cause=>alive&&setError(cause.message));return()=>{alive=false}},[props.group.id,props.messageId,retry])

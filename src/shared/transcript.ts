@@ -177,10 +177,11 @@ export function applyAgent(s: Session, ev: any): Session {
       const text = String(ev.text ?? '').trim()
       if (!text) return s
       const streamed=ev.id?blocks.findIndex(b=>b.kind==='text'&&b.id===ev.id):-1
-      if(streamed>=0){blocks[streamed]={kind:'text',id:ev.id,text};return commit()}
-      // Codex repeats the final message verbatim at the end of a turn.
-      if (blocks.some((b) => b.kind === 'text' && b.text.trim() === text)) return s
-      blocks.push({ kind: 'text', text })
+      const block:Block={kind:'text',text,...(ev.id?{id:ev.id}:{}),...(ev.phase?{phase:ev.phase}:{})}
+      if(streamed>=0){blocks[streamed]=block;return commit()}
+      // A final answer may repeat commentary verbatim. Keep the phase boundary.
+      if (blocks.some((b) => b.kind === 'text' && b.phase===ev.phase && b.text.trim() === text)) return s
+      blocks.push(block)
       return commit()
     }
     case 'reasoning': {

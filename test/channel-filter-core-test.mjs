@@ -27,8 +27,7 @@ try{
   d4After:Date.parse('2026-11-04T15:45:00+08:00'),
   youtube:Date.parse('2026-11-04T16:00:00+08:00')
  }
- await rpc('group.add',{name:'Filter readers'})
- const employee=await f.create('Filter reader','Filter readers','employee'),secretary=await f.create('Filter Secretary','Filter readers','secretary')
+ const employee=await f.create('Filter reader'),secretary=await f.create('Filter Secretary','secretary')
  const employeeToken=await f.token(employee.id),secretaryToken=await f.token(secretary.id)
  const telegramA=await rpc('channel.source-add',{plugin:'telegram',locator:'@zaihua',name:'在花频道'})
  const telegramB=await rpc('channel.source-add',{plugin:'telegram',locator:'@lingyi',name:'另一频道'})

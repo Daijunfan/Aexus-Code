@@ -1,21 +1,9 @@
 import fs from 'node:fs'
-import path, { dirname, posix, resolve, win32 } from 'node:path'
-import { assertEngineWorkspace, engineDefinition, isEngine, isNativeAcp } from '../shared/engines'
-import { assertManagementKind } from '../shared/management'
+import { dirname, resolve } from 'node:path'
 import type { RemoteTarget } from '../shared/remote'
 import { storageFolderName } from '../shared/storage-folder'
-import {
-  employeeSettings,
-  nativeSessionRefs,
-  type CloneContextMode,
-  type ClonedContextState,
-  type EffortLevel,
-  type EmployeeKind,
-  type Engine,
-  type PermissionMode,
-  type StoredSession,
-} from '../shared/types'
-import { authorize, callerEmployee, isAppAdministrator, isGlobal, requestContext } from './authorization'
+import { employeeSettings, nativeSessionRefs, type ClonedContextState, type StoredSession } from '../shared/types'
+import { authorize, isAppAdministrator } from './authorization'
 import {
   CLONED_CONTEXT_DIR_NAME,
   buildPortableContextPack,
@@ -32,393 +20,43 @@ import {
   rollbackRemoteCloneWorkspace,
   writeRemoteClonedContext,
 } from './clone-remote'
-import { seedTargetNativeSession, supportsNativeSessionSeeding } from './clone-seeders'
-import { cloudHostDisplayName, cloudHostTarget, getCloudHost } from './cloud-hosts'
-import { checkCloudNative } from './cloud-native'
+import { seedTargetNativeSession } from './clone-seeders'
+import { cloudHostDisplayName } from './cloud-hosts'
 import { copyDirectHistory, deleteDirectHistory } from './direct-messages'
-import { defaultEmployeeModel, engineModels } from './engine-models'
-import { assertEngineExecutable } from './engines/registry'
+import {
+  buildCloneEndpoint,
+  cleanupCopiedExcludedArtifacts,
+  planClone,
+  previewEmployeeClone,
+  validateAndPrepareCloneSettings,
+  type CloneArgs,
+  type ClonePreviewArgs,
+  type ClonePreviewResult,
+} from './employees-clone-plan'
+import { isInside } from './fs/path-guard'
 import { hostRights } from './host-access'
 import { readyInitialization } from './initialization-state'
+import { isSameHostPath } from './migration-job'
 import { deleteNativeSessions, forkEmployeeContext } from './native-sessions'
 import { ensureEmployeeBootstrap, provisionEmployee } from './plugins/documents'
 import { newSessionId, reserveEmployee } from './sessions'
-import { transferMigrationDirectory, type MigrationEndpoint } from './storage-migration'
-import { employeeFields, getPreferences, patchSession, readStore } from './store'
+import { transferMigrationDirectory } from './storage-migration'
+import { patchSession, readStoreReadOnly } from './store'
 import { copyTranscript, deleteTranscript, seedTranscript } from './transcripts'
-import { checkRemote, hostConnectionId, remoteFiles, resolveEmployeeWorkspace } from './tunnel'
+import { hostConnectionId, resolveEmployeeWorkspace } from './tunnel'
 import {
   centralizedWorkspacesRoot,
   employeeRoot,
   executionEmployee,
-  inside,
   invalidateWorkspacePathCache,
 } from './workspaces'
 
-export type CloneArgs = {
-  title: string
-  folderName?: string
-  cwd?: string
-  directoryMode?: 'default' | 'bind'
-  engine?: Engine
-  kind?: EmployeeKind
-  hostId?: string | null
-  remoteDir?: string
-  model?: string | null
-  effort?: EffortLevel | 'default' | null
-  thinking?: boolean
-  permissionMode?: PermissionMode
-  accessMode?: 'trusted' | 'isolated'
-  contextMode?: CloneContextMode
-  includeWorkspaceMemory?: boolean
-  copyWorkspaceFiles?: boolean
-}
-
-export type ClonePreviewArgs = {
-  engine?: Engine
-  kind?: EmployeeKind
-  hostId?: string | null
-  remoteDir?: string
-  title?: string
-  folderName?: string
-  directoryMode?: 'default' | 'bind'
-  cwd?: string
-  includeWorkspaceMemory?: boolean
-}
-
-export type ClonePreviewResult = {
-  messageCount: number
-  historySource: 'transcript' | 'native' | 'direct' | 'empty'
-  workspaceMemoryFiles: string[]
-  recommendedMode: 'native' | 'native-seeded' | 'portable'
-  supportsNativeSeeding: boolean
-  targetHostReachable: boolean
-  targetEngineReady: boolean
-  targetEngineError?: string
-  defaultTargetCwd?: string
-  requiresTrustedAccess?: boolean
-  warnings: string[]
-}
-
-const COPY_EXCLUDED_ARTIFACTS = [CLONED_CONTEXT_DIR_NAME, '.DS_Store', '.git/index.lock'] as const
-
-const hostDisplayName = cloudHostDisplayName
-
-function computeNativeForkBlockReason(params: {
-  source: StoredSession
-  sourceConfig: ReturnType<typeof employeeSettings>
-  sourceKind: EmployeeKind
-  targetEngine: Engine
-  sameEngine: boolean
-  sameHost: boolean
-  sameKind: boolean
-}): string | undefined {
-  const { source, sourceConfig, sourceKind, targetEngine, sameEngine, sameHost, sameKind } = params
-  if (!sameEngine) {
-    return 'Native fork requires the same Coding Agent engine'
-  }
-  if (!sameHost || !sameKind) {
-    return 'Native fork requires the same execution host and worker kind'
-  }
-  if (!engineDefinition(targetEngine).capabilities.clone) {
-    return `${engineDefinition(targetEngine).label} does not support native session cloning`
-  }
-  if (sourceKind === 'cloud-native-worker' && source.engine === 'claude') {
-    return '云端 Claude Code 会话克隆尚未提供可靠的原生复制接口；原会话保持不变'
-  }
-  if (source.nativeConfigRoot) {
-    return 'Isolated native-history cloning is not supported by the current adapter'
-  }
-  if (
-    sourceConfig.mode === 'cloud' &&
-    sourceKind !== 'cloud-native-worker' &&
-    source.engine === 'codex' &&
-    source.threadId &&
-    source.codexExecution !== 'native-v1'
-  ) {
-    return '请先打开原员工完成云端会话迁移，再克隆'
-  }
-  return undefined
-}
-
-function buildCloneEndpoint(params: {
-  isCloud: boolean
-  cwd: string
-  hostId?: string
-  hostName?: string
-  remote?: RemoteTarget
-}): MigrationEndpoint {
-  if (params.isCloud && params.hostId && params.remote) {
-    const paths = params.remote.os === 'windows' ? win32 : posix
-    const dir = paths.resolve(params.cwd)
-    const parent = paths.dirname(dir)
-    const base = paths.basename(dir)
-    return {
-      kind: 'remote',
-      directory: dir,
-      parentDirectory: parent,
-      folderName: base,
-      hostId: params.hostId,
-      hostName: params.hostName,
-      remote: { ...params.remote, directory: dir },
-      parentRemote: { ...params.remote, directory: parent },
-    }
-  }
-  const dir = fs.existsSync(params.cwd) ? fs.realpathSync(params.cwd) : resolve(params.cwd)
-  return {
-    kind: 'local',
-    directory: dir,
-    parentDirectory: dirname(dir),
-    folderName: path.basename(dir),
-  }
-}
-
-async function cleanupCopiedExcludedArtifacts(params: {
-  targetIsCloud: boolean
-  cwd: string
-  targetHostId?: string
-  targetRemote?: RemoteTarget
-}): Promise<void> {
-  if (!params.targetIsCloud) {
-    for (const rel of COPY_EXCLUDED_ARTIFACTS) {
-      const full = path.join(params.cwd, rel)
-      try {
-        if (fs.existsSync(full) && !fs.lstatSync(full).isSymbolicLink()) {
-          fs.rmSync(full, { recursive: true, force: true })
-        }
-      } catch {
-        /* best effort */
-      }
-    }
-    return
-  }
-  if (!params.targetHostId || !params.targetRemote) return
-  const connId = hostConnectionId(params.targetHostId)
-  const targetRemote = { ...params.targetRemote, directory: params.cwd }
-  for (const rel of COPY_EXCLUDED_ARTIFACTS) {
-    try {
-      await remoteFiles(connId, targetRemote, 'delete', { path: rel })
-    } catch {
-      /* absent or non-removable */
-    }
-  }
-}
-
-/**
- * Preview clone context availability, recommended continuity tier, workspace memory files,
- * and target host/engine readiness without mutating any state or creating an employee.
- */
-export async function previewEmployeeClone(id: string, args: ClonePreviewArgs = {}): Promise<ClonePreviewResult> {
-  const store = readStore()
-  const stored = store.sessions.find((c) => c.id === id && !c.deleting)
-  if (!stored) throw new Error('Unknown employee')
-  const source = executionEmployee(store, stored)
-  const sourceConfig = employeeSettings(store, source)
-  const sourceKind: EmployeeKind = source.kind ?? 'worker'
-  const sourceHostId = sourceConfig.mode === 'cloud' ? sourceConfig.hostId : undefined
-
-  if (args.engine !== undefined && !isEngine(args.engine)) {
-    throw new Error('Unknown engine')
-  }
-  if (args.kind !== undefined && !['worker', 'cloud-native-worker'].includes(args.kind)) {
-    throw new Error('Only Local or Cloud Native Worker employees are supported')
-  }
-
-  const targetEngine: Engine = args.engine ?? source.engine
-  const explicitLocal = args.hostId === null || args.hostId === ''
-  const explicitHostId = typeof args.hostId === 'string' && args.hostId.trim() ? args.hostId.trim() : undefined
-  const targetHostId = explicitLocal ? undefined : (explicitHostId ?? sourceHostId)
-
-  const targetWorkspaceMode: 'local' | 'cloud' | 'work' = targetHostId
-    ? 'cloud'
-    : !explicitLocal && sourceConfig.mode === 'work'
-      ? 'work'
-      : 'local'
-  const targetSettingsMode: 'build' | 'cloud' | 'work' =
-    targetWorkspaceMode === 'local' ? 'build' : targetWorkspaceMode
-  const targetKind: EmployeeKind =
-    args.kind ??
-    (targetWorkspaceMode !== 'cloud'
-      ? 'worker'
-      : sourceKind === 'cloud-native-worker' && (targetEngine === 'codex' || targetEngine === 'claude')
-        ? 'cloud-native-worker'
-        : 'worker')
-
-  const sourceModeNormalized = sourceConfig.mode === 'build' ? 'local' : sourceConfig.mode
-  const sameHost = targetWorkspaceMode === sourceModeNormalized && targetHostId === sourceHostId
-  const sameEngine = targetEngine === source.engine
-  const sameKind = targetKind === sourceKind
-  const targetRemoteDir =
-    targetWorkspaceMode === 'cloud'
-      ? args.remoteDir?.trim() || (sameHost ? sourceConfig.directory : undefined)
-      : undefined
-
-  const warnings: string[] = []
-  const principal = requestContext().principal
-  const requiresTrustedAccess =
-    source.accessMode === 'isolated' && (targetWorkspaceMode === 'cloud' || isNativeAcp(targetEngine))
-
-  // Extract history count and source accurately (including native/cloud-native fallback).
-  const extracted = await extractSourceHistory(source)
-  const messageCount = extracted.items.filter((item) => item.role === 'user' || item.role === 'assistant').length
-
-  // Discover workspace memory files (respecting cloud host read authorization).
-  const workspaceMemoryFiles: string[] = []
-  if (args.includeWorkspaceMemory !== false) {
-    if (sourceConfig.mode === 'cloud' && sourceHostId && source.remote) {
-      if (isAppAdministrator(principal) || hostRights(sourceHostId, principal).read) {
-        const remoteMem = await readRemoteWorkspaceMemoryWithWarnings({
-          connId: hostConnectionId(sourceHostId),
-          remote: source.remote,
-          cwd: source.cwd,
-          remoteBase: source.remoteRoot ?? sourceConfig.directory ?? source.cwd,
-        })
-        workspaceMemoryFiles.push(...remoteMem.files.map((f) => f.relativePath))
-        warnings.push(...remoteMem.warnings)
-      } else {
-        warnings.push('Host read authorization is required to inspect workspace memory on the source cloud host')
-      }
-    } else if (sourceConfig.mode !== 'cloud') {
-      workspaceMemoryFiles.push(...readLocalWorkspaceMemory(source.cwd).map((f) => f.relativePath))
-    }
-  }
-
-  // Compute recommended tier.
-  const nativeForkBlockReason = computeNativeForkBlockReason({
-    source,
-    sourceConfig,
-    sourceKind,
-    targetEngine,
-    sameEngine,
-    sameHost,
-    sameKind,
-  })
-  const canNativeSeed = supportsNativeSessionSeeding(targetEngine, targetKind, targetWorkspaceMode)
-  const recommendedMode: 'native' | 'native-seeded' | 'portable' = !nativeForkBlockReason
-    ? 'native'
-    : canNativeSeed
-      ? 'native-seeded'
-      : 'portable'
-
-  // Probe target host reachability and engine readiness.
-  let targetHostReachable = targetWorkspaceMode !== 'cloud'
-  let targetEngineReady = true
-  let targetEngineError: string | undefined
-
-  try {
-    assertEngineWorkspace(targetEngine, targetSettingsMode, targetKind)
-    assertManagementKind({ kind: targetKind, managementRole: 'employee' }, false, targetWorkspaceMode === 'cloud')
-  } catch (error) {
-    targetEngineReady = false
-    targetEngineError = (error as Error).message
-  }
-
-  if (targetEngineReady) {
-    if (targetWorkspaceMode === 'cloud') {
-      if (!targetHostId) {
-        targetHostReachable = false
-        targetEngineReady = false
-        targetEngineError = '请先选择已注册的云主机'
-      } else {
-        try {
-          getCloudHost(targetHostId)
-          const targetRemote = cloudHostTarget(targetHostId, targetRemoteDir)
-          if (targetKind === 'cloud-native-worker') {
-            try {
-              await checkCloudNative(targetHostId, targetEngine, targetRemoteDir)
-              targetHostReachable = true
-              targetEngineReady = true
-            } catch (error) {
-              const message = (error as Error).message
-              targetEngineReady = false
-              targetEngineError = message
-              targetHostReachable = !/ssh|timed?\s*out|unreachable|refused|connect|host|tunnel/i.test(message)
-            }
-          } else {
-            try {
-              await checkRemote(targetRemote)
-              targetHostReachable = true
-            } catch (error) {
-              targetHostReachable = false
-              warnings.push(`Cloud host reachability check failed: ${(error as Error).message}`)
-            }
-            try {
-              await assertEngineExecutable(targetEngine)
-              targetEngineReady = true
-            } catch (error) {
-              targetEngineReady = false
-              targetEngineError = (error as Error).message
-            }
-          }
-        } catch (error) {
-          targetHostReachable = false
-          targetEngineReady = false
-          targetEngineError = (error as Error).message
-        }
-      }
-    } else {
-      try {
-        await assertEngineExecutable(targetEngine)
-        targetEngineReady = true
-      } catch (error) {
-        targetEngineReady = false
-        targetEngineError = (error as Error).message
-      }
-    }
-  }
-
-  // Best-effort default target workspace path preview.
-  let defaultTargetCwd: string | undefined
-  try {
-    const previewTitle = args.title?.trim() || `${source.title} Copy`
-    const previewMode = args.directoryMode ?? (args.cwd?.trim() ? 'bind' : 'default')
-    const previewReq =
-      targetWorkspaceMode === 'cloud' && targetHostId
-        ? {
-            title: previewTitle,
-            folderName: args.folderName?.trim() || undefined,
-            cwd: args.cwd?.trim() || undefined,
-            directoryMode: previewMode,
-            workspaceMode: 'cloud' as const,
-            hostId: targetHostId,
-            remoteDir: targetRemoteDir,
-            ...(sameHost && previewMode === 'bind' ? { id: source.id } : {}),
-          }
-        : targetWorkspaceMode === 'work'
-          ? {
-              title: previewTitle,
-              folderName: args.folderName?.trim() || undefined,
-              cwd: args.cwd?.trim() || undefined,
-              directoryMode: previewMode,
-              id: source.id,
-            }
-          : {
-              title: previewTitle,
-              folderName: args.folderName?.trim() || undefined,
-              cwd: args.cwd?.trim() || undefined,
-              directoryMode: previewMode,
-              workspaceMode: 'local' as const,
-              hostId: null,
-            }
-    const previewResolved = await resolveEmployeeWorkspace(store, { ...previewReq, preview: true })
-    defaultTargetCwd = previewResolved.cwd
-  } catch {
-    /* non-fatal preview */
-  }
-
-  return {
-    messageCount,
-    historySource: messageCount > 0 ? extracted.sourceUsed : 'empty',
-    workspaceMemoryFiles,
-    recommendedMode,
-    supportsNativeSeeding: canNativeSeed,
-    targetHostReachable,
-    targetEngineReady,
-    ...(targetEngineError ? { targetEngineError } : {}),
-    ...(defaultTargetCwd ? { defaultTargetCwd } : {}),
-    ...(requiresTrustedAccess ? { requiresTrustedAccess: true } : {}),
-    warnings,
-  }
+export {
+  cleanupCopiedExcludedArtifacts,
+  previewEmployeeClone,
+  type CloneArgs,
+  type ClonePreviewArgs,
+  type ClonePreviewResult,
 }
 
 /**
@@ -430,13 +68,10 @@ export async function previewEmployeeClone(id: string, args: ClonePreviewArgs = 
  */
 export async function cloneEmployee(id: string, args: CloneArgs) {
   const targetId = newSessionId()
-  const release = reserveEmployee(id, 'clone:' + targetId)
 
   let cwd: string | undefined
   let created = false
   let native: Partial<StoredSession> = {}
-  let targetWorkspaceMode: 'local' | 'cloud' | 'work' = 'local'
-  let targetHostId: string | undefined
   let resolvedRemote: RemoteTarget | undefined
   let resolvedRemoteRoot: string | undefined
   let writtenRemoteContextDir: string | undefined
@@ -448,254 +83,63 @@ export async function cloneEmployee(id: string, args: CloneArgs) {
   let seededRollback: (() => Promise<void>) | undefined
   let stagedTransferRollback: (() => Promise<void>) | undefined
 
-  const store = readStore()
-  const stored = store.sessions.find((c) => c.id === id)!
-  const source = executionEmployee(store, stored)
-  const sourceConfig = employeeSettings(store, source)
-  const sourceKind: EmployeeKind = source.kind ?? 'worker'
-  const sourceHostId = sourceConfig.mode === 'cloud' ? sourceConfig.hostId : undefined
-  const sourceHostName = sourceHostId ? hostDisplayName(sourceHostId, source.remote?.host) : undefined
+  const planned = planClone(id, args)
+  const {
+    store,
+    stored,
+    source,
+    sourceConfig,
+    sourceKind,
+    sourceHostId,
+    targetEngine,
+    targetHostId,
+    targetKind,
+    targetWorkspaceMode,
+    sameHost,
+    workspaceRequest,
+  } = planned
+  const { directoryMode: mode, folderName: cleanFolderName } = workspaceRequest
+  const sourceHostName = sourceHostId ? cloudHostDisplayName(sourceHostId, source.remote?.host) : undefined
 
+  const release = reserveEmployee(id, 'clone:' + targetId)
   try {
-    if ((args as Record<string, unknown>).remote !== undefined) {
-      throw new Error('请先在 Cloud Hosts 中登记云主机，再通过 hostId 绑定员工')
-    }
-    employeeFields({ title: args.title })
-    const title = args.title?.trim()
-    if (!title) throw new Error('请填写克隆员工的名称')
-    if (args.thinking !== undefined && typeof args.thinking !== 'boolean') {
-      throw new Error('thinking must be a boolean; CLI uses --thinking on|off')
-    }
-    if (args.includeWorkspaceMemory !== undefined && typeof args.includeWorkspaceMemory !== 'boolean') {
-      throw new Error('includeWorkspaceMemory must be a boolean')
-    }
-    if (args.copyWorkspaceFiles !== undefined && typeof args.copyWorkspaceFiles !== 'boolean') {
-      throw new Error('copyWorkspaceFiles must be a boolean')
-    }
-    if (args.accessMode !== undefined && !['trusted', 'isolated'].includes(args.accessMode)) {
-      throw new Error('Invalid process access mode')
-    }
-    if (
-      args.contextMode !== undefined &&
-      !['auto', 'native', 'native-seeded', 'portable'].includes(args.contextMode)
-    ) {
-      throw new Error('contextMode must be auto, native, native-seeded, or portable')
-    }
-    if (
-      args.permissionMode !== undefined &&
-      !['default', 'acceptEdits', 'plan', 'auto', 'dontAsk', 'bypassPermissions'].includes(args.permissionMode)
-    ) {
-      throw new Error('Invalid engine permission mode')
-    }
-    if (args.kind !== undefined && !['worker', 'cloud-native-worker'].includes(args.kind)) {
-      throw new Error('Only Local or Cloud Native Worker employees are supported')
-    }
-    if (args.engine !== undefined && !isEngine(args.engine)) {
-      throw new Error('Unknown engine')
-    }
-
-    const includeWorkspaceMemory = args.includeWorkspaceMemory ?? true
-    const copyWorkspaceFiles = args.copyWorkspaceFiles === true
-
-    const targetEngine: Engine = args.engine ?? source.engine
-    const explicitLocal = args.hostId === null || args.hostId === ''
-    const explicitHostId = typeof args.hostId === 'string' && args.hostId.trim() ? args.hostId.trim() : undefined
-    targetHostId = explicitLocal ? undefined : (explicitHostId ?? sourceHostId)
-
-    if (targetHostId) {
-      targetWorkspaceMode = 'cloud'
-    } else if (!explicitLocal && sourceConfig.mode === 'work') {
-      targetWorkspaceMode = 'work'
-    } else {
-      targetWorkspaceMode = 'local'
-    }
-
-    const targetSettingsMode: 'build' | 'cloud' | 'work' =
-      targetWorkspaceMode === 'local' ? 'build' : targetWorkspaceMode
-    const targetKind: EmployeeKind =
-      args.kind ??
-      (targetWorkspaceMode !== 'cloud'
-        ? 'worker'
-        : sourceKind === 'cloud-native-worker' && (targetEngine === 'codex' || targetEngine === 'claude')
-          ? 'cloud-native-worker'
-          : 'worker')
-
-    const sourceModeNormalized = sourceConfig.mode === 'build' ? 'local' : sourceConfig.mode
-    const sameHost = targetWorkspaceMode === sourceModeNormalized && targetHostId === sourceHostId
-    const sameEngine = targetEngine === source.engine
-    const sameKind = targetKind === sourceKind
-    const sameRuntime = sameEngine && sameHost && sameKind
-
-    const targetRemoteDir =
-      targetWorkspaceMode === 'cloud'
-        ? args.remoteDir?.trim() || (sameHost ? sourceConfig.directory : undefined)
-        : undefined
-
-    // Validate engine/workspace/kind boundaries before any side effects.
-    assertEngineWorkspace(targetEngine, targetSettingsMode, targetKind)
-    assertManagementKind({ kind: targetKind, managementRole: 'employee' }, false, targetWorkspaceMode === 'cloud')
-
-    // Validate host registration & per-host authorization for non-appAdministrator agents (e.g. Governor).
-    const principal = requestContext().principal
-    let targetHostName: string | undefined
-    if (targetHostId) {
-      const host = getCloudHost(targetHostId)
-      targetHostName = host.name
-      cloudHostTarget(targetHostId, targetRemoteDir)
-      if (!isAppAdministrator(principal) && !hostRights(targetHostId, principal).write) {
-        throw new Error('Host write authorization required to clone an employee onto this cloud host')
-      }
-    }
-    const canReadSourceHost = !sourceHostId || isAppAdministrator(principal) || hostRights(sourceHostId, principal).read
-    if (args.includeWorkspaceMemory === true && !canReadSourceHost) {
-      throw new Error('Host read authorization required to include workspace memory from the source cloud host')
-    }
-    if (copyWorkspaceFiles && !canReadSourceHost) {
-      throw new Error('Host read authorization required to copy workspace files from the source cloud host')
-    }
-
-    // Fail closed for strict isolation: never silently downgrade isolated -> trusted.
-    const requestedAccessMode = args.accessMode ?? source.accessMode ?? 'trusted'
-    const effectiveAccessMode = isGlobal(principal)
-      ? requestedAccessMode
-      : (callerEmployee(principal)!.accessMode ?? 'trusted')
-    if (effectiveAccessMode === 'isolated' && (targetWorkspaceMode === 'cloud' || isNativeAcp(targetEngine))) {
-      throw new Error(
-        'Strict isolated execution is not supported on this target engine or cloud host; explicitly pass accessMode="trusted" to downgrade',
-      )
-    }
-
-    // Local path confinement for non-global callers (defense-in-depth, matching card.create).
-    const cleanCwdInput = args.cwd?.trim() || undefined
-    if (!isGlobal(principal) && targetWorkspaceMode === 'local' && cleanCwdInput) {
-      const root = centralizedWorkspacesRoot(store)
-      const candidate = resolve(root, cleanCwdInput)
-      if (!inside(root, candidate)) {
-        throw new Error('Manager-created workspace must stay inside the unified workspaces root')
-      }
-    }
-
-    // Determine 3-tier continuity mode: native fork -> native-seeded -> portable.
-    const nativeForkBlockReason = computeNativeForkBlockReason({
-      source,
-      sourceConfig,
-      sourceKind,
-      targetEngine,
-      sameEngine,
-      sameHost,
-      sameKind,
-    })
-    const canNativeSeed = supportsNativeSessionSeeding(targetEngine, targetKind, targetWorkspaceMode)
-
-    const requestedContextMode: CloneContextMode = args.contextMode ?? 'auto'
-    let resolvedMode: 'native' | 'native-seeded' | 'portable'
-    if (requestedContextMode === 'native') {
-      if (nativeForkBlockReason) throw new Error(nativeForkBlockReason)
-      resolvedMode = 'native'
-    } else if (requestedContextMode === 'native-seeded') {
-      if (!canNativeSeed) {
-        throw new Error(`${engineDefinition(targetEngine).label} (${targetKind}) does not support native session seeding`)
-      }
-      resolvedMode = 'native-seeded'
-    } else if (requestedContextMode === 'portable') {
-      resolvedMode = 'portable'
-    } else {
-      resolvedMode = !nativeForkBlockReason ? 'native' : canNativeSeed ? 'native-seeded' : 'portable'
-    }
-
-    // Probe target cloud host before provisioning.
-    if (targetKind === 'cloud-native-worker') {
-      await checkCloudNative(targetHostId!, targetEngine, targetRemoteDir)
-    } else if (targetWorkspaceMode === 'cloud' && targetHostId) {
-      await checkRemote(cloudHostTarget(targetHostId, targetRemoteDir))
-    }
-
-    // Resolve target model, effort, thinking, and permission settings safely for target engine/host.
-    const explicitModel = typeof args.model === 'string' && args.model.trim() ? args.model.trim() : undefined
-    let model: string | undefined
-    if (explicitModel) {
-      model = explicitModel
-    } else if (args.model === null) {
-      model =
-        targetKind === 'cloud-native-worker'
-          ? (await engineModels(targetEngine, targetKind, targetHostId, undefined, targetRemoteDir)).defaultModel
-          : defaultEmployeeModel(targetEngine, targetKind)
-    } else if (sameRuntime) {
-      model = source.model
-    } else if (targetKind === 'cloud-native-worker') {
-      model = (await engineModels(targetEngine, targetKind, targetHostId, undefined, targetRemoteDir)).defaultModel
-    } else {
-      model = defaultEmployeeModel(targetEngine, targetKind)
-    }
-
-    const effort: EffortLevel | undefined =
-      targetEngine === 'cline' || targetEngine === 'pi'
-        ? undefined
-        : args.effort !== undefined
-          ? args.effort === 'default' || args.effort === null
-            ? undefined
-            : args.effort
-          : sameRuntime
-            ? source.effort
-            : undefined
-
-    const thinking =
-      targetEngine === 'claude' ? (args.thinking ?? (sameRuntime ? (source.thinking ?? false) : false)) : false
-
-    let permissionMode: PermissionMode =
-      args.permissionMode ?? source.permissionMode ?? getPreferences().defaultPermissionMode ?? 'bypassPermissions'
-    if (permissionMode === 'plan' && !engineDefinition(targetEngine).capabilities.plan) {
-      permissionMode = 'default'
-    }
-    const planMode = sameRuntime && engineDefinition(targetEngine).capabilities.plan ? (source.planMode ?? false) : false
-    const fastMode = sameRuntime && (targetEngine === 'codex' || targetEngine === 'claude') ? (source.fastMode ?? false) : false
-    const remoteAdmin =
-      sameRuntime && targetWorkspaceMode === 'cloud' && targetKind === 'worker' && targetEngine === 'codex'
-        ? (source.remoteAdmin ?? false)
-        : false
-
-    // Resolve & provision target workspace (preview first, then create/bind).
-    // Only pass id: source.id on same-host bind mode so default mode never collides with source.cwd.
-    const mode = args.directoryMode ?? (cleanCwdInput ? 'bind' : 'default')
-    const cleanFolderName = args.folderName?.trim() || undefined
-    const workspaceRequest =
-      targetWorkspaceMode === 'cloud'
-        ? {
-            title,
-            folderName: cleanFolderName,
-            cwd: cleanCwdInput,
-            directoryMode: mode,
-            workspaceMode: 'cloud' as const,
-            hostId: targetHostId!,
-            remoteDir: targetRemoteDir,
-            ...(sameHost && mode === 'bind' ? { id: source.id } : {}),
-          }
-        : targetWorkspaceMode === 'work'
-          ? {
-              title,
-              folderName: cleanFolderName,
-              cwd: cleanCwdInput,
-              directoryMode: mode,
-              id: source.id,
-            }
-          : {
-              title,
-              folderName: cleanFolderName,
-              cwd: cleanCwdInput,
-              directoryMode: mode,
-              workspaceMode: 'local' as const,
-              hostId: null,
-            }
+    const validated = await validateAndPrepareCloneSettings(planned, args)
+    const {
+      title,
+      includeWorkspaceMemory,
+      copyWorkspaceFiles,
+      principal,
+      targetHostName,
+      canReadSourceHost,
+      effectiveAccessMode,
+      requestedContextMode,
+      model,
+      effort,
+      thinking,
+      permissionMode,
+      planMode,
+      fastMode,
+    } = validated
+    let resolvedMode = validated.resolvedMode
 
     await resolveEmployeeWorkspace(store, { ...workspaceRequest, preview: true })
-    const resolved = await resolveEmployeeWorkspace(readStore(), { ...workspaceRequest, preview: false })
+    const resolved = await resolveEmployeeWorkspace(readStoreReadOnly(), { ...workspaceRequest, preview: false })
     cwd = resolved.cwd
     resolvedRemote = resolved.remote
     resolvedRemoteRoot = resolved.remoteRoot
     created = mode === 'default'
 
     const clonedAt = Date.now()
-    const sameFolderBound = sameHost && Boolean(cwd && source.cwd && cwd === source.cwd)
+    const sameFolderBound =
+      sameHost &&
+      Boolean(
+        cwd &&
+          source.cwd &&
+          (targetWorkspaceMode === 'cloud'
+            ? isSameHostPath(cwd, source.cwd, resolvedRemote?.os)
+            : isInside(cwd, source.cwd, { allowEqual: true, realpath: true }) &&
+              isInside(source.cwd, cwd, { allowEqual: true, realpath: true })),
+      )
     const warnings: string[] = []
     let workspaceFilesCopied = false
 
@@ -989,7 +433,7 @@ export async function cloneEmployee(id: string, args: CloneArgs) {
     }
 
     // Re-verify source immutability and caller authorization right before committing state.
-    const latest = readStore()
+    const latest = readStoreReadOnly()
     const current = latest.sessions.find((c) => c.id === id)
     if (
       !current ||
@@ -1043,7 +487,7 @@ export async function cloneEmployee(id: string, args: CloneArgs) {
       permissionMode,
       planMode,
       fastMode,
-      remoteAdmin,
+      remoteAdmin: false,
       ...(targetEngine === 'codex' && targetWorkspaceMode === 'cloud' && targetKind !== 'cloud-native-worker'
         ? { codexExecution: 'native-v1' as const }
         : {}),
@@ -1063,7 +507,7 @@ export async function cloneEmployee(id: string, args: CloneArgs) {
     }
     ensureEmployeeBootstrap(cloned, latest)
     patchSession(targetId, cloned)
-    const hydrated = readStore()
+    const hydrated = readStoreReadOnly()
     return executionEmployee(hydrated, hydrated.sessions.find((c) => c.id === targetId)!)
   } catch (error) {
     // Atomic rollback: only newly created clone resources are cleaned up; source is never mutated.
@@ -1102,7 +546,7 @@ export async function cloneEmployee(id: string, args: CloneArgs) {
         }
         if (created) {
           try {
-            const currentStore = readStore()
+            const currentStore = readStoreReadOnly()
             const canonicalCwd = fs.existsSync(cwd) ? fs.realpathSync(cwd) : resolve(cwd)
             const centralRoot = centralizedWorkspacesRoot(currentStore)
             const canonicalCentral = fs.existsSync(centralRoot) ? fs.realpathSync(centralRoot) : resolve(centralRoot)

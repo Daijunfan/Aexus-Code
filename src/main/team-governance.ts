@@ -5,13 +5,25 @@ import { APP_HOME } from '../shared/protocol'
 import { formatBytes as fmtBytes } from '../shared/format/bytes'
 import type { MessageVisualCard } from '../shared/visual-cards'
 import { approvalsFor } from './approvals'
-import { authorize, requireAppAdministrator } from './authorization'
+import { authorize, callerEmployee, requestContext, requireAppAdministrator } from './authorization'
 import { channelAccess, channelReaderIds } from './channel-access'
 import { listChannels } from './channels'
 import { listCloudHosts } from './cloud-hosts'
 import { hostAccess, hostResources } from './host-access'
 import { findLiveByCardId, queuedMessages, sessionSnapshot } from './sessions'
-import { readStore } from './store'
+import {
+  findMatchingApproval,
+  markApprovalClaimed,
+  pruneExpiredApprovals,
+  readApprovals,
+  releaseApprovalClaim,
+  saveApprovals,
+  syncApprovalCardInChat,
+  withApprovalLock,
+} from './storage/approvals'
+import { resolveSafePath } from './storage/guard'
+import { executeCandidatesCleanup } from './storage/scanner'
+import { readStoreReadOnly } from './store'
 import { captureEmployeeState, deliverVisualToConversation } from './visual-capture'
 
 function quickDirSize(root: string, maxFiles = 2000): number {
@@ -52,7 +64,7 @@ export async function teamRadar(args: {
 } = {}) {
   authorize('team.radar', args)
   requireAppAdministrator()
-  const store = readStore()
+  const store = readStoreReadOnly()
   const stuckMs = Math.max(1, Number(args.stuckMinutes ?? 10)) * 60_000
   const now = Date.now()
 
@@ -234,8 +246,8 @@ export async function governanceMatrix(args: {
       return { updated: true, module: 'channel', resourceId: args.resourceId, result: updated }
     }
     if (mod === 'host') {
-      const current = hostAccess({})
-      const updated = hostAccess({
+      const current = await hostAccess({})
+      const updated = await hostAccess({
         updates: [{ employeeId: args.employee, resourceId: args.resourceId, read, write, create }],
         expectedRevision: current.revision,
       })
@@ -244,7 +256,7 @@ export async function governanceMatrix(args: {
   }
 
   // Read unified matrix
-  const store = readStore()
+  const store = readStoreReadOnly()
   const employees = store.sessions
     .filter((c) => !c.deleting && (!args.employee || c.id === args.employee))
     .map((c) => ({ id: c.id, title: c.title, managementRole: c.managementRole ?? 'employee' }))
@@ -260,7 +272,7 @@ export async function governanceMatrix(args: {
   }
   if (mod === 'all' || mod === 'host') {
     const res = hostResources()
-    const acc = hostAccess({})
+    const acc = await hostAccess({})
     matrix.host = {
       revision: acc.revision,
       hostCount: listCloudHosts().length,
@@ -272,7 +284,7 @@ export async function governanceMatrix(args: {
   return { employees, matrix, generatedAt: Date.now() }
 }
 
-export function governanceRecycle(args: {
+export async function governanceRecycle(args: {
   scope?: 'all' | 'stale-channel-media' | 'abandoned-uploads' | 'archived-employees'
   staleDays?: number
   dryRun?: boolean
@@ -283,21 +295,23 @@ export function governanceRecycle(args: {
   const scope = args.scope ?? 'all'
   const dryRun = args.dryRun !== false
   const staleCutoff = Date.now() - Math.max(1, Number(args.staleDays ?? 14)) * 86400_000
-  const store = readStore()
+  const store = readStoreReadOnly()
   const liveEmpIds = new Set(store.sessions.filter((c) => !c.deleting).map((c) => c.id))
 
   const findings: Array<{ category: string; path: string; bytes: number; safeAutoClean: boolean; reason: string }> = []
 
   // 1. Abandoned upload staging older than 24h
+  const uploadRoot = path.join(APP_HOME, 'direct', 'uploads')
   if (scope === 'all' || scope === 'abandoned-uploads') {
-    const uploadRoot = path.join(APP_HOME, 'direct', 'uploads')
-    if (fs.existsSync(uploadRoot)) {
+    if (fs.existsSync(uploadRoot) && !fs.lstatSync(uploadRoot).isSymbolicLink()) {
       for (const empDir of fs.readdirSync(uploadRoot)) {
         const fullEmp = path.join(uploadRoot, empDir)
-        if (!fs.statSync(fullEmp).isDirectory()) continue
+        const empSt = fs.lstatSync(fullEmp, { throwIfNoEntry: false })
+        if (!empSt || empSt.isSymbolicLink() || !empSt.isDirectory()) continue
         for (const sub of fs.readdirSync(fullEmp)) {
           const fullSub = path.join(fullEmp, sub)
-          const st = fs.statSync(fullSub)
+          const st = fs.lstatSync(fullSub, { throwIfNoEntry: false })
+          if (!st || st.isSymbolicLink()) continue
           if (st.mtimeMs < Date.now() - 86400_000) {
             findings.push({
               category: 'abandoned-uploads',
@@ -313,12 +327,14 @@ export function governanceRecycle(args: {
   }
 
   // 2. Orphaned direct storage belonging to deleted employees
+  const mediaRoot = path.join(APP_HOME, 'direct', 'media')
   if (scope === 'all' || scope === 'archived-employees') {
-    const mediaRoot = path.join(APP_HOME, 'direct', 'media')
-    if (fs.existsSync(mediaRoot)) {
+    if (fs.existsSync(mediaRoot) && !fs.lstatSync(mediaRoot).isSymbolicLink()) {
       for (const empId of fs.readdirSync(mediaRoot)) {
         if (liveEmpIds.has(empId)) continue
         const full = path.join(mediaRoot, empId)
+        const st = fs.lstatSync(full, { throwIfNoEntry: false })
+        if (!st || st.isSymbolicLink()) continue
         findings.push({
           category: 'archived-employees',
           path: full,
@@ -331,13 +347,13 @@ export function governanceRecycle(args: {
   }
 
   // 3. Stale temporary visual captures older than staleDays
+  const capFiles = path.join(APP_HOME, 'captures', 'files')
   if (scope === 'all' || scope === 'stale-channel-media') {
-    const capFiles = path.join(APP_HOME, 'captures', 'files')
-    if (fs.existsSync(capFiles)) {
+    if (fs.existsSync(capFiles) && !fs.lstatSync(capFiles).isSymbolicLink()) {
       for (const name of fs.readdirSync(capFiles)) {
         const full = path.join(capFiles, name)
-        const st = fs.statSync(full)
-        if (st.isFile() && st.mtimeMs < staleCutoff) {
+        const st = fs.lstatSync(full, { throwIfNoEntry: false })
+        if (st && !st.isSymbolicLink() && st.isFile() && st.mtimeMs < staleCutoff) {
           findings.push({
             category: 'stale-channel-media',
             path: full,
@@ -358,16 +374,140 @@ export function governanceRecycle(args: {
   let freedBytes = 0
   let removedCount = 0
   const blockedNeedingApproval: typeof findings = []
+  const unsafeItems: typeof findings = []
+
   for (const item of findings) {
-    if (!item.safeAutoClean && !args.approvalId) {
-      blockedNeedingApproval.push(item)
+    if (!item.safeAutoClean) {
+      unsafeItems.push(item)
       continue
     }
     try {
-      fs.rmSync(item.path, { recursive: true, force: true })
+      const safeRoot = item.category === 'abandoned-uploads' ? uploadRoot : capFiles
+      const rel = path.relative(safeRoot, item.path)
+      const safeTarget = resolveSafePath(safeRoot, rel)
+      if (fs.lstatSync(safeTarget, { throwIfNoEntry: false })?.isSymbolicLink()) continue
+      fs.rmSync(safeTarget, { recursive: true, force: true })
       freedBytes += item.bytes
       removedCount++
     } catch {}
+  }
+
+  if (unsafeItems.length) {
+    if (!args.approvalId) {
+      blockedNeedingApproval.push(...unsafeItems)
+    } else {
+      const principal = requestContext().principal
+      const caller = callerEmployee(principal)
+      await withApprovalLock(() => {
+        const state = readApprovals()
+        if (pruneExpiredApprovals(state)) {
+          saveApprovals(state)
+        }
+        const candidateReq = state.requests.find((r) => r.id === args.approvalId && r.status === 'approved')
+        const reqDomain = candidateReq?.domain === 'employees' ? 'employees' : 'privateChats'
+        const matchedItems: Array<{ item: (typeof findings)[number]; safePath: string }> = []
+        let matchedRequest: typeof candidateReq
+
+        for (const item of unsafeItems) {
+          let safePath: string
+          try {
+            if (!fs.existsSync(mediaRoot) || fs.lstatSync(mediaRoot).isSymbolicLink()) {
+              blockedNeedingApproval.push(item)
+              continue
+            }
+            const itemSt = fs.lstatSync(item.path, { throwIfNoEntry: false })
+            if (!itemSt || itemSt.isSymbolicLink()) {
+              blockedNeedingApproval.push(item)
+              continue
+            }
+            safePath = resolveSafePath(mediaRoot, path.basename(item.path))
+          } catch {
+            blockedNeedingApproval.push(item)
+            continue
+          }
+
+          let matchTargetPath = safePath
+          let matchPaths: string[] | undefined
+          if (candidateReq?.mode === 'targets') {
+            const reqPathReal = fs.existsSync(candidateReq.targetPath)
+              ? fs.realpathSync(candidateReq.targetPath)
+              : path.resolve(candidateReq.targetPath)
+            const safePathReal = fs.existsSync(safePath) ? fs.realpathSync(safePath) : path.resolve(safePath)
+            const relFromReq = path.relative(reqPathReal, safePathReal)
+            if (
+              relFromReq &&
+              relFromReq !== '..' &&
+              !relFromReq.startsWith(`..${path.sep}`) &&
+              !path.isAbsolute(relFromReq)
+            ) {
+              matchTargetPath = reqPathReal
+              matchPaths = [relFromReq]
+            } else {
+              matchTargetPath = safePath
+              matchPaths = [path.basename(safePath)]
+            }
+          }
+
+          const match = findMatchingApproval(state, {
+            approvalId: args.approvalId,
+            domain: reqDomain,
+            targetPath: matchTargetPath,
+            actorEmployeeId: caller?.id,
+            mode: candidateReq?.mode === 'targets' ? 'targets' : 'empty-dir',
+            recoverable: true,
+            ...(matchPaths ? { paths: matchPaths } : {}),
+            allowDirectoryGrant: false,
+          })
+          if (match.request) {
+            matchedRequest = match.request
+            matchedItems.push({ item, safePath })
+          } else {
+            blockedNeedingApproval.push(item)
+          }
+        }
+
+        if (!matchedRequest || !matchedItems.length) return
+
+        markApprovalClaimed(matchedRequest.id)
+        const claimedAt = Date.now()
+        matchedRequest.status = 'executed'
+        delete matchedRequest.expiresAt
+        matchedRequest.revision++
+        matchedRequest.updatedAt = claimedAt
+        matchedRequest.execution = { at: claimedAt, by: principal, removedFiles: 0, freedBytes: 0 }
+        saveApprovals(state)
+
+        try {
+          const candidates = matchedItems.flatMap(({ item, safePath }) => {
+            const st = fs.lstatSync(safePath, { throwIfNoEntry: false })
+            if (!st || st.isSymbolicLink()) return []
+            return [
+              {
+                fullPath: safePath,
+                relPath: path.basename(safePath),
+                bytes: item.bytes,
+                fileCount: 1,
+                isDirectory: st.isDirectory(),
+                category: 'archived-employees',
+              },
+            ]
+          })
+          const exec = executeCandidatesCleanup(mediaRoot, matchedRequest.domain, candidates, {
+            recoverable: matchedRequest.recoverable,
+            ownerEmployeeId: caller?.id,
+          })
+          freedBytes += exec.freedBytes
+          removedCount += candidates.length
+          const completedAt = Date.now()
+          matchedRequest.updatedAt = completedAt
+          matchedRequest.execution = { at: completedAt, by: principal, ...exec }
+          saveApprovals(state)
+          syncApprovalCardInChat(matchedRequest)
+        } finally {
+          releaseApprovalClaim(matchedRequest.id)
+        }
+      })
+    }
   }
 
   return {

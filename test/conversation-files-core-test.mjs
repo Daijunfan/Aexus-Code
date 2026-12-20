@@ -24,8 +24,11 @@ try{
  await rpc('chat.post',{id:group.id,text:'First version caption',files:[p],clientMessageId:'first'},at)
  await rpc('chat.post',{id:group.id,text:'A later review with the same shared file',files:[p],clientMessageId:'second'},bt)
  await rpc('chat.post',{id:group.id,text:'Notes',files:[q],clientMessageId:'third'},at)
- const hash=()=>createHash('sha256').update(fs.readFileSync(path.join(f.env.AEXUS_BOT_HOME,'chats',group.id+'.json'))).digest('hex')
- await f.until(async()=>(await rpc('chat.history',{id:group.id})).messages.every(m=>m.deliveries.every(d=>['completed','failed','interrupted'].includes(d.status))),'awareness settled')
+ const ledger=path.join(f.env.AEXUS_BOT_HOME,'chats',group.id+'.json')
+ const hash=()=>createHash('sha256').update(fs.readFileSync(ledger)).digest('hex')
+ // A terminal delivery is visible in memory before its coalesced disk write finishes.
+ const settled=messages=>messages.length===3&&messages.every(m=>m.deliveries.every(d=>['completed','failed','interrupted'].includes(d.status)))
+ await f.until(async()=>settled((await rpc('chat.history',{id:group.id})).messages)&&settled(JSON.parse(fs.readFileSync(ledger,'utf8'))),'awareness persisted')
  const historyHash=hash(),files=await rpc('conversation.files',{conversation},at)
  assert.equal(files.total,2);assert.equal(files.files.find(f=>f.path===p).referenceCount,2);assert.equal(files.files.find(f=>f.path===p).name,name)
  assert.equal((await rpc('conversation.files',{conversation,query:'中文'})).total,1)

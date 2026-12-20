@@ -1,189 +1,87 @@
-import { createHash } from 'node:crypto'
 import fs from 'node:fs'
-import { homedir } from 'node:os'
-import path, { dirname, posix, resolve, win32 } from 'node:path'
-import {
-  allocateUniqueSlug,
-  allocateUniqueSlugSync,
-  employeeFolderSlug,
-  RESERVED_WORKSPACE_CONTAINERS,
-  RESERVED_WORKSPACE_CONTAINER_SET,
-} from '../shared/directory-names'
+import { resolve } from 'node:path'
+import { allocateUniqueSlug, allocateUniqueSlugSync, employeeFolderSlug, RESERVED_WORKSPACE_CONTAINER_SET } from '../shared/directory-names'
 import { assertEngineWorkspace, isNativeAcp } from '../shared/engines'
 import { assertManagementKind, hasGlobalRole } from '../shared/management'
 import type { RemoteTarget } from '../shared/remote'
 import { rolePolicy } from '../shared/roles'
 import { storageFolderName } from '../shared/storage-folder'
 import type { StorageMigrationPlan, StorageMigrationProgress } from '../shared/storage-migration'
-import {
-  employeeSettings,
-  nativeSessionRefs,
-  type ClonedContextState,
-  type EmployeeKind,
-  type StoredSession,
-} from '../shared/types'
+import { employeeSettings, nativeSessionRefs, type ClonedContextState, type EmployeeKind, type Item, type Store, type StoredSession } from '../shared/types'
 import { assetIndex } from './asset-index'
 import { invalidateAssetCatalog } from './assets'
 import { authorize, callerEmployee, isAppAdministrator, isGlobal, requestContext, withCaller } from './authorization'
-import { catalogReadOnly as chatGroupsReadOnly } from './chat-group-store'
 import {
-  CLONED_CONTEXT_DIR_NAME,
-  buildPortableContextPack,
-  deleteClonedContext,
-  extractSourceHistory,
-  readLocalWorkspaceMemory,
-  rollbackLocalClonedContext,
-  writeClonedContextPrompt,
-  writeLocalClonedContext,
+  CLONED_CONTEXT_DIR_NAME, buildPortableContextPack, deleteClonedContext, extractSourceHistory,
+  readLocalWorkspaceMemory, rollbackLocalClonedContext, writeClonedContextPrompt, writeLocalClonedContext,
   type WorkspaceMemoryFile,
 } from './clone-context'
 import { readRemoteWorkspaceMemory, rollbackRemoteCloneWorkspace, writeRemoteClonedContext } from './clone-remote'
-import { cloudHostDisplayName, cloudHostTarget, getCloudHost, listCloudHosts } from './cloud-hosts'
+import { cloudHostDisplayName, cloudHostTarget, getCloudHost } from './cloud-hosts'
 import { checkCloudNative } from './cloud-native'
 import { materializeLegacyDirectAttachments } from './direct-messages'
 import { engineModels } from './engine-models'
+import { isInside } from './fs/path-guard'
 import { hostRights } from './host-access'
 import { invalidateLibraryOverview } from './library'
+import { assertConfinedLocalPath, hashMigrationFingerprint, hostPathApi, normalizeHostPath, resolveHostPath, sameRemoteHostIdentity } from './migration-job'
 import { ensureEmployeeBootstrap, provisionEmployee } from './plugins/documents'
 import { closeRemoteAgentAccess } from './remote-agent-access'
 import { reconcileSchedules } from './scheduler/service'
 import { closeSession, listLive, reserveEmployee, sessionSnapshot } from './sessions'
 import {
-  acquireEntityMigrationLock,
-  attachMigrationPromise,
-  awaitMigrationJob,
-  buildStorageLocationSummary,
-  cancelMigrationJob,
-  cleanupMigrationSource,
-  createMigrationJob,
-  findMigrationByClientRequest,
-  finishMigrationControl,
-  listMigrationJobsForEntity,
-  probeMigrationTarget,
-  readMigrationJob,
-  scanMigrationSource,
-  toPublicProgress,
-  transferMigrationDirectory,
-  updateMigrationJob,
-  writeMigrationBackup,
-  type MigrationEndpoint,
-  type StagedMigrationTransfer,
+  acquireEntityMigrationLock, attachMigrationPromise, awaitMigrationJob, buildDryRunMigrationPlan,
+  buildLocalMigrationEndpoint, buildRemoteMigrationEndpoint, buildStorageLocationSummary,
+  createMigrationJob, findMigrationByClientRequest, finishMigrationControl, handleEntityMigrationStatus,
+  migrationLocation, probeMigrationTarget, runPostCommitSourceCleanup, scanMigrationSource,
+  toPublicProgress, transferMigrationDirectory, updateMigrationJob, validateTargetProbeForMode,
+  writeMigrationBackup, type MigrationEndpoint, type StagedMigrationTransfer,
 } from './storage-migration'
-import { enqueueStoreWrite, readStore, transactStore } from './store'
+import { enqueueStoreWrite, readStoreReadOnly, transactStore } from './store'
 import { closeEmployeeTerminals } from './terminals'
 import { appendTranscriptNotice, transcriptItemsReadOnly } from './transcripts'
 import { closeRemote, hostConnectionId, pingRemote, remoteFiles } from './tunnel'
 import {
-  centralizedWorkspacesRoot,
-  cloudDirectory,
-  cloudRelative,
-  employeeWorkspace,
-  executionEmployee,
-  inside,
-  invalidateWorkspacePathCache,
+  centralizedWorkspacesRoot, cloudDirectory, employeeDestination, employeeWorkspace,
+  executionEmployee, invalidateWorkspacePathCache, protectedMigrationPaths,
 } from './workspaces'
 
 export type CardMigrateArgs = {
-  id: string
-  hostId?: string | null
-  kind?: EmployeeKind
-  remoteDir?: string
-  cwd?: string
-  folderName?: string
-  directoryMode?: 'default' | 'bind'
-  model?: string | null
-  accessMode?: 'trusted' | 'isolated'
-  keepSource?: boolean
-  preserveContext?: boolean
-  dryRun?: boolean
-  wait?: boolean
-  clientRequestId?: string
+  id: string; hostId?: string | null; kind?: EmployeeKind; remoteDir?: string; cwd?: string; folderName?: string
+  directoryMode?: 'default' | 'bind'; model?: string | null; accessMode?: 'trusted' | 'isolated'
+  keepSource?: boolean; preserveContext?: boolean; dryRun?: boolean; wait?: boolean; clientRequestId?: string
 }
 
-function principalOwnerKey(): string {
+const principalOwnerKey = () => {
   const p = requestContext().principal
   return p.kind === 'operator' ? 'operator' : p.employeeId
 }
 
-const hostNameFor = cloudHostDisplayName
-
-function sameEndpointLocation(a: MigrationEndpoint, b: MigrationEndpoint): boolean {
-  if (a.kind !== b.kind) return false
-  if (a.kind === 'local') {
-    const ca = fs.existsSync(a.directory) ? fs.realpathSync(a.directory) : resolve(a.directory)
-    const cb = fs.existsSync(b.directory) ? fs.realpathSync(b.directory) : resolve(b.directory)
-    return ca === cb
-  }
-  const paths = a.remote?.os === 'windows' ? win32 : posix
-  return a.hostId === b.hostId && paths.resolve(a.directory) === paths.resolve(b.directory)
-}
-
-function endpointsOverlap(a: MigrationEndpoint, b: MigrationEndpoint): boolean {
-  if (a.kind !== b.kind) return false
-  if (a.kind === 'local') {
-    const ca = fs.existsSync(a.directory) ? fs.realpathSync(a.directory) : resolve(a.directory)
-    const cb = fs.existsSync(b.directory) ? fs.realpathSync(b.directory) : resolve(b.directory)
-    if (ca === cb) return false
-    return inside(ca, cb) || inside(cb, ca)
-  }
-  if (a.hostId !== b.hostId) return false
-  const paths = a.remote?.os === 'windows' ? win32 : posix
-  const ca = paths.resolve(a.directory)
-  const cb = paths.resolve(b.directory)
-  if (ca === cb) return false
-  const relAB = paths.relative(ca, cb)
-  const relBA = paths.relative(cb, ca)
-  const aContainsB = !paths.isAbsolute(relAB) && relAB !== '..' && !relAB.startsWith('..' + paths.sep)
-  const bContainsA = !paths.isAbsolute(relBA) && relBA !== '..' && !relBA.startsWith('..' + paths.sep)
-  return aContainsB || bContainsA
-}
-
-function collectProtectedSourcePaths(source: MigrationEndpoint, migratingEmployeeId: string): string[] {
-  const store = readStore()
-  const protectedPaths: string[] = []
-  if (source.kind === 'local') {
-    const central = centralizedWorkspacesRoot(store)
-    protectedPaths.push(central)
-    for (const container of RESERVED_WORKSPACE_CONTAINERS) {
-      protectedPaths.push(path.join(central, container))
+export function collectUsedCloudEmployeePaths(
+  store: Readonly<Store>, targetHostId: string, baseTarget: RemoteTarget, excludeEmployeeId?: string,
+): Set<string> {
+  const used = new Set<string>()
+  const targetRef = { hostId: targetHostId, remote: baseTarget }
+  for (const c of store.sessions) {
+    if (c.deleting || c.id === excludeEmployeeId || !c.cwd) continue
+    const cfg = employeeSettings(store, c)
+    if (cfg.mode !== 'cloud') continue
+    let remote = cfg.remote ?? undefined
+    if (!remote && cfg.hostId) { try { remote = cloudHostTarget(cfg.hostId) } catch {} }
+    if (sameRemoteHostIdentity({ hostId: cfg.hostId, remote }, targetRef)) {
+      used.add(normalizeHostPath(c.cwd, baseTarget.os ?? remote?.os))
     }
-    for (const card of store.sessions) {
-      if (card.deleting || card.id === migratingEmployeeId) continue
-      if (employeeSettings(store, card).mode !== 'cloud') protectedPaths.push(card.cwd)
-    }
-    for (const grp of chatGroupsReadOnly().groups) {
-      if (grp.storage?.kind === 'local' && grp.storage.directory) protectedPaths.push(grp.storage.directory)
-    }
-    for (const host of listCloudHosts()) {
-      for (const file of [host.identityFile, host.knownHosts, host.sshConfig]) {
-        if (!file) continue
-        const resolved = file.startsWith('~/') ? path.join(homedir(), file.slice(2)) : file
-        protectedPaths.push(resolved)
-      }
-    }
-    return protectedPaths
   }
-
-  for (const card of store.sessions) {
-    if (card.deleting || card.id === migratingEmployeeId) continue
-    const cfg = employeeSettings(store, card)
-    if (cfg.mode === 'cloud' && cfg.hostId === source.hostId) protectedPaths.push(card.cwd)
-  }
-  for (const grp of chatGroupsReadOnly().groups) {
-    if (grp.storage?.kind === 'remote' && grp.storage.hostId === source.hostId) protectedPaths.push(grp.storage.directory)
-  }
-  return protectedPaths
+  return used
 }
 
 async function resolveMigrationPlan(args: CardMigrateArgs) {
-  const store = readStore()
+  const store = readStoreReadOnly()
   const stored = store.sessions.find((c) => c.id === args.id && !c.deleting)
   if (!stored) throw Error('Unknown employee')
 
   const principal = requestContext().principal
   authorize('card.migrate', { id: stored.id }, stored.id)
-
-  // Secretary records are user-managed; only the real operator may migrate a Secretary (and only local <-> local).
   if (rolePolicy(stored.managementRole).userManaged && principal.kind !== 'operator') {
     throw Error('Only the user may migrate a Secretary workspace')
   }
@@ -192,47 +90,21 @@ async function resolveMigrationPlan(args: CardMigrateArgs) {
   const sourceConfig = employeeSettings(store, source)
   const sourceKind: EmployeeKind = source.kind ?? 'worker'
   const sourceHostId = sourceConfig.mode === 'cloud' ? sourceConfig.hostId : undefined
-  const sourceHostName = sourceHostId ? hostNameFor(sourceHostId, source.remote?.host) : undefined
+  const sourceHostName = sourceHostId ? cloudHostDisplayName(sourceHostId, source.remote?.host) : undefined
   const sourceModeNormalized = sourceConfig.mode === 'cloud' ? 'cloud' : 'local'
 
-  if (args.kind !== undefined && !['worker', 'cloud-native-worker'].includes(args.kind)) {
-    throw Error('Only Local or Cloud Native Worker employees are supported')
-  }
-  if (args.directoryMode !== undefined && !['default', 'bind'].includes(args.directoryMode)) {
-    throw Error('directoryMode must be default or bind')
-  }
-  if (args.accessMode !== undefined && !['trusted', 'isolated'].includes(args.accessMode)) {
-    throw Error('Invalid process access mode')
-  }
+  if (args.directoryMode !== undefined && !['default', 'bind'].includes(args.directoryMode)) throw Error('directoryMode must be default or bind')
+  if (args.accessMode !== undefined && !['trusted', 'isolated'].includes(args.accessMode)) throw Error('Invalid process access mode')
 
-  const explicitLocal = args.hostId === null || args.hostId === ''
-  const explicitHostId = typeof args.hostId === 'string' && args.hostId.trim() ? args.hostId.trim() : undefined
-  const targetHostId = explicitLocal ? undefined : (explicitHostId ?? sourceHostId)
-  const targetWorkspaceMode: 'local' | 'cloud' = targetHostId ? 'cloud' : 'local'
-  const targetSettingsMode: 'build' | 'cloud' = targetWorkspaceMode === 'cloud' ? 'cloud' : 'build'
-
-  const targetKind: EmployeeKind =
-    args.kind ??
-    (targetWorkspaceMode !== 'cloud'
-      ? 'worker'
-      : sourceKind === 'cloud-native-worker' && (source.engine === 'codex' || source.engine === 'claude')
-        ? 'cloud-native-worker'
-        : 'worker')
-
-  assertEngineWorkspace(source.engine, targetSettingsMode, targetKind)
-  assertManagementKind(
-    { ...stored, kind: targetKind },
-    hasGlobalRole(store.access, stored),
-    targetWorkspaceMode === 'cloud',
-  )
+  const { targetHostId, targetKind } = employeeDestination(sourceHostId, sourceKind, source.engine, args)
+  const targetWorkspaceMode: 'cloud' | 'local' = targetHostId ? 'cloud' : 'local'
+  assertEngineWorkspace(source.engine, targetHostId ? 'cloud' : 'build', targetKind)
+  assertManagementKind({ ...stored, kind: targetKind }, hasGlobalRole(store.access, stored), targetWorkspaceMode === 'cloud')
 
   const keepSource = args.keepSource === true
-
-  // Host authorization for non-admin callers (Governor).
   let targetHostName: string | undefined
   if (targetHostId) {
-    const host = getCloudHost(targetHostId)
-    targetHostName = host.name
+    targetHostName = getCloudHost(targetHostId).name
     if (!isAppAdministrator(principal) && !hostRights(targetHostId, principal).write) {
       throw Error('Host write authorization required to migrate an employee onto this cloud host')
     }
@@ -240,60 +112,33 @@ async function resolveMigrationPlan(args: CardMigrateArgs) {
   if (sourceHostId && !isAppAdministrator(principal)) {
     const srcRights = hostRights(sourceHostId, principal)
     if (!srcRights.read || (!keepSource && !srcRights.write)) {
-      throw Error(
-        keepSource
-          ? 'Host read authorization required on the source cloud host'
-          : 'Host write authorization required on the source cloud host to remove the old folder (or pass keepSource=true)',
-      )
+      throw Error(keepSource ? 'Host read authorization required on the source cloud host' : 'Host write authorization required on the source cloud host to remove the old folder (or pass keepSource=true)')
     }
   }
 
-  // Fail closed for strict isolation.
-  const requestedAccessMode = args.accessMode ?? stored.accessMode ?? 'trusted'
-  const effectiveAccessMode = isGlobal(principal)
-    ? requestedAccessMode
-    : (callerEmployee(principal)!.accessMode ?? 'trusted')
-  if (effectiveAccessMode === 'isolated' && (targetWorkspaceMode === 'cloud' || isNativeAcp(source.engine))) {
-    throw Error(
-      'Strict isolated execution is not supported on this target engine or cloud host; explicitly pass accessMode="trusted" to downgrade',
-    )
+  const callerMode = (principal.kind === 'agent' ? callerEmployee(principal) : undefined)?.accessMode ?? 'trusted'
+  const sourceMode = stored.accessMode ?? 'trusted'
+  if (!isAppAdministrator(principal) && (callerMode === 'isolated' || sourceMode === 'isolated') && args.accessMode === 'trusted') {
+    throw Error('Only the user or Secretary may downgrade an isolated employee to trusted execution')
+  }
+  const effectiveAccessMode: 'trusted' | 'isolated' =
+    callerMode === 'isolated' || (!isAppAdministrator(principal) && sourceMode === 'isolated')
+      ? 'isolated'
+      : isGlobal(principal) ? (args.accessMode ?? sourceMode) : callerMode
+  if (effectiveAccessMode === 'isolated' && (targetWorkspaceMode === 'cloud' || isNativeAcp(source.engine) || process.platform !== 'darwin' || !fs.existsSync('/usr/bin/sandbox-exec'))) {
+    throw Error('Strict isolated execution is not supported on this target engine or cloud host; explicitly pass accessMode="trusted" to downgrade')
   }
 
-  // Build source endpoint.
-  let sourceEndpoint: MigrationEndpoint
-  if (sourceConfig.mode === 'cloud' && sourceHostId && source.remote) {
-    const paths = source.remote.os === 'windows' ? win32 : posix
-    const srcDir = paths.resolve(source.cwd)
-    const srcParent = paths.dirname(srcDir)
-    const srcBase = paths.basename(srcDir)
-    sourceEndpoint = {
-      kind: 'remote',
-      directory: srcDir,
-      parentDirectory: srcParent,
-      folderName: srcBase,
-      hostId: sourceHostId,
-      hostName: sourceHostName,
-      remote: { ...source.remote, directory: srcDir },
-      parentRemote: { ...source.remote, directory: srcParent },
-    }
-  } else {
-    const srcDir = fs.existsSync(source.cwd) ? fs.realpathSync(source.cwd) : resolve(source.cwd)
-    sourceEndpoint = {
-      kind: 'local',
-      directory: srcDir,
-      parentDirectory: dirname(srcDir),
-      folderName: path.basename(srcDir),
-    }
-  }
+  const sourceEndpoint: MigrationEndpoint =
+    sourceConfig.mode === 'cloud' && sourceHostId && source.remote
+      ? buildRemoteMigrationEndpoint(sourceHostId, sourceHostName, source.remote, source.cwd)
+      : buildLocalMigrationEndpoint(fs.existsSync(source.cwd) ? fs.realpathSync(source.cwd) : resolve(source.cwd))
 
-  // Build target endpoint.
   const cleanCwd = args.cwd?.trim() || undefined
   const cleanFolderName = args.folderName?.trim() || undefined
   const cleanRemoteDir = args.remoteDir?.trim() || undefined
   const dirMode: 'default' | 'bind' = args.directoryMode ?? (cleanCwd ? 'bind' : 'default')
-  if (dirMode === 'bind' && cleanFolderName) {
-    throw Error('folderName applies only when directoryMode is default')
-  }
+  if (dirMode === 'bind' && cleanFolderName) throw Error('folderName applies only when directoryMode is default')
 
   let targetEndpoint: MigrationEndpoint
   let resolvedRemoteRoot: string | undefined
@@ -301,21 +146,12 @@ async function resolveMigrationPlan(args: CardMigrateArgs) {
 
   if (targetWorkspaceMode === 'local') {
     const centralRoot = centralizedWorkspacesRoot(store)
-    if (!isGlobal(principal) && cleanCwd) {
-      const cand = resolve(centralRoot, cleanCwd)
-      if (!inside(centralRoot, cand)) {
-        throw Error('Migrated local workspace must stay inside the unified workspaces root')
-      }
+    if (!isAppAdministrator(principal) && cleanCwd) {
+      assertConfinedLocalPath(centralRoot, cleanCwd, 'Migrated local workspace must stay inside the unified workspaces root')
     }
     if (dirMode === 'bind') {
       if (!cleanCwd) throw Error('Provide cwd when directoryMode is bind')
-      const previewPath = employeeWorkspace(store, cleanCwd, stored.id, 'preview', 'existing')
-      targetEndpoint = {
-        kind: 'local',
-        directory: previewPath,
-        parentDirectory: dirname(previewPath),
-        folderName: path.basename(previewPath),
-      }
+      targetEndpoint = buildLocalMigrationEndpoint(employeeWorkspace(store, cleanCwd, stored.id, 'preview', 'existing'))
     } else {
       const activeLocal = new Set(
         store.sessions
@@ -324,164 +160,77 @@ async function resolveMigrationPlan(args: CardMigrateArgs) {
       )
       const folder = cleanFolderName
         ? storageFolderName(cleanFolderName)
-        : allocateUniqueSlugSync(
-            employeeFolderSlug(stored.title),
-            (cand) => {
-              const full = resolve(centralRoot, cand)
-              return activeLocal.has(full) || fs.existsSync(full)
-            },
-            stored.id,
-          )
+        : allocateUniqueSlugSync(employeeFolderSlug(stored.title), (cand) => {
+            const full = resolve(centralRoot, cand)
+            return activeLocal.has(full) || fs.existsSync(full)
+          }, stored.id)
       const full = resolve(centralRoot, folder)
       employeeWorkspace(store, full, stored.id, 'preview', 'create')
-      targetEndpoint = {
-        kind: 'local',
-        directory: full,
-        parentDirectory: centralRoot,
-        folderName: folder,
-      }
+      targetEndpoint = { kind: 'local', directory: full, parentDirectory: centralRoot, folderName: folder }
     }
   } else {
     const baseTarget = cloudHostTarget(targetHostId!, cleanRemoteDir || undefined)
-    const paths = baseTarget.os === 'windows' ? win32 : posix
-    const hostBaseDir = paths.resolve(baseTarget.directory)
-    const usedOnHost = new Set(
-      store.sessions
-        .filter((c) => !c.deleting && c.id !== stored.id && employeeSettings(store, c).hostId === targetHostId)
-        .map((c) => paths.resolve(c.cwd)),
-    )
+    const paths = hostPathApi(baseTarget.os)
+    const hostBaseDir = resolveHostPath(baseTarget.directory, baseTarget.os)
+    const usedOnHost = collectUsedCloudEmployeePaths(store, targetHostId!, baseTarget, stored.id)
 
     if (dirMode === 'bind') {
       const requested = cleanCwd || cleanRemoteDir
       if (!requested) throw Error('Provide cwd or remoteDir when directoryMode is bind')
       const cfg = { mode: 'cloud' as const, hostId: targetHostId!, directory: hostBaseDir, remote: baseTarget }
-      const full = paths.isAbsolute(requested) ? paths.resolve(requested) : cloudDirectory(cfg, requested)
-      if (usedOnHost.has(full)) {
-        throw Error('Target cloud folder is already owned by another employee')
-      }
-      const parentDir = paths.dirname(full)
-      const baseName = paths.basename(full)
-      resolvedRemoteRoot = cleanRemoteDir ? hostBaseDir : parentDir
-      resolvedTargetRemote = { ...baseTarget, directory: full }
-      targetEndpoint = {
-        kind: 'remote',
-        directory: full,
-        parentDirectory: parentDir,
-        folderName: baseName,
-        hostId: targetHostId!,
-        hostName: targetHostName,
-        remote: resolvedTargetRemote,
-        parentRemote: { ...baseTarget, directory: parentDir },
-      }
+      const full = paths.isAbsolute(requested) ? resolveHostPath(requested, baseTarget.os) : resolveHostPath(cloudDirectory(cfg, requested), baseTarget.os)
+      if (usedOnHost.has(normalizeHostPath(full, baseTarget.os))) throw Error('Target cloud folder is already owned by another employee')
+      resolvedRemoteRoot = cleanRemoteDir ? hostBaseDir : paths.dirname(full)
+      targetEndpoint = buildRemoteMigrationEndpoint(targetHostId!, targetHostName, baseTarget, full)
+      resolvedTargetRemote = targetEndpoint.remote
     } else {
       const connId = hostConnectionId(targetHostId!)
       const folder = cleanFolderName
         ? storageFolderName(cleanFolderName)
-        : await allocateUniqueSlug(
-            employeeFolderSlug(stored.title),
-            async (cand) => {
-              if (RESERVED_WORKSPACE_CONTAINER_SET.has(cand)) return true
-              const full = paths.resolve(hostBaseDir, cand)
-              if (usedOnHost.has(full)) return true
-              try {
-                const info = await remoteFiles(connId, baseTarget, 'copy-info', { path: cand })
-                return Boolean(info?.exists)
-              } catch {
-                return false
-              }
-            },
-            stored.id,
-          )
-      const full = paths.resolve(hostBaseDir, folder)
-      if (usedOnHost.has(full)) {
-        throw Error('Target cloud folder is already owned by another employee')
-      }
+        : await allocateUniqueSlug(employeeFolderSlug(stored.title), async (cand) => {
+            if (RESERVED_WORKSPACE_CONTAINER_SET.has(cand)) return true
+            const full = resolveHostPath(paths.join(hostBaseDir, cand), baseTarget.os)
+            if (usedOnHost.has(normalizeHostPath(full, baseTarget.os))) return true
+            try { return Boolean((await remoteFiles(connId, baseTarget, 'copy-info', { path: cand }))?.exists) } catch { return false }
+          }, stored.id)
+      const full = resolveHostPath(paths.join(hostBaseDir, folder), baseTarget.os)
+      if (usedOnHost.has(normalizeHostPath(full, baseTarget.os))) throw Error('Target cloud folder is already owned by another employee')
       resolvedRemoteRoot = hostBaseDir
-      resolvedTargetRemote = { ...baseTarget, directory: full }
-      targetEndpoint = {
-        kind: 'remote',
-        directory: full,
-        parentDirectory: hostBaseDir,
-        folderName: folder,
-        hostId: targetHostId!,
-        hostName: targetHostName,
-        remote: resolvedTargetRemote,
-        parentRemote: { ...baseTarget, directory: hostBaseDir },
-      }
+      targetEndpoint = buildRemoteMigrationEndpoint(targetHostId!, targetHostName, baseTarget, full, { ...baseTarget, directory: hostBaseDir })
+      resolvedTargetRemote = targetEndpoint.remote
     }
   }
 
-  const sameLocation = sameEndpointLocation(sourceEndpoint, targetEndpoint)
-  if (sameLocation && targetKind === sourceKind) {
-    throw Error('Employee is already using this execution host, kind, and workspace folder')
-  }
-  if (endpointsOverlap(sourceEndpoint, targetEndpoint)) {
-    throw Error('Target folder cannot be inside or contain the current workspace folder')
-  }
+  const location = migrationLocation(sourceEndpoint, targetEndpoint)
+  const sameLocation = location === 'same'
+  if (sameLocation && targetKind === sourceKind) throw Error('Employee is already using this execution host, kind, and workspace folder')
+  if (location === 'nested') throw Error('Target folder cannot be inside or contain the current workspace folder')
 
-  // Validate connectivity & cloud-native engine readiness in preflight.
-  if (sourceEndpoint.kind === 'remote' && sourceEndpoint.remote) {
-    await pingRemote(sourceEndpoint.remote)
-  }
-  if (targetEndpoint.kind === 'remote' && targetEndpoint.parentRemote) {
-    await pingRemote(targetEndpoint.parentRemote)
-  }
-  if (targetKind === 'cloud-native-worker' && targetHostId) {
-    await checkCloudNative(targetHostId, source.engine, cleanRemoteDir)
-  }
+  if (sourceEndpoint.kind === 'remote' && sourceEndpoint.remote) await pingRemote(sourceEndpoint.remote)
+  if (targetEndpoint.kind === 'remote' && targetEndpoint.parentRemote) await pingRemote(targetEndpoint.parentRemote)
+  if (targetKind === 'cloud-native-worker' && targetHostId) await checkCloudNative(targetHostId, source.engine, cleanRemoteDir)
 
-  // Resolve target model cleanly.
   const explicitModel = typeof args.model === 'string' && args.model.trim() ? args.model.trim() : undefined
-  let resolvedModel: string | undefined = stored.model
-  if (explicitModel) {
-    resolvedModel = explicitModel
-  } else if (args.model === null && targetKind === 'cloud-native-worker' && targetHostId) {
-    resolvedModel = (await engineModels(source.engine, targetKind, targetHostId, undefined, cleanRemoteDir)).defaultModel
-  }
+  const resolvedModel = explicitModel ?? (args.model === null && targetKind === 'cloud-native-worker' && targetHostId
+    ? (await engineModels(source.engine, targetKind, targetHostId, undefined, cleanRemoteDir)).defaultModel
+    : stored.model)
 
   const fromSummary = buildStorageLocationSummary({
-    kind: sourceEndpoint.kind,
-    directory: sourceEndpoint.directory,
-    hostId: sourceHostId,
-    hostName: sourceHostName,
-    os: sourceEndpoint.remote?.os,
-    executionKind: sourceKind,
-    managed: sourceModeNormalized === 'local' ? inside(centralizedWorkspacesRoot(store), sourceEndpoint.directory) : true,
+    kind: sourceEndpoint.kind, directory: sourceEndpoint.directory, hostId: sourceHostId, hostName: sourceHostName,
+    os: sourceEndpoint.remote?.os, executionKind: sourceKind,
+    managed: sourceModeNormalized === 'local' ? isInside(centralizedWorkspacesRoot(store), sourceEndpoint.directory, { realpath: true }) : true,
   })
   const toSummary = buildStorageLocationSummary({
-    kind: targetEndpoint.kind,
-    directory: targetEndpoint.directory,
-    hostId: targetHostId,
-    hostName: targetHostName,
-    os: targetEndpoint.remote?.os,
-    executionKind: targetKind,
-    managed: dirMode === 'default',
+    kind: targetEndpoint.kind, directory: targetEndpoint.directory, hostId: targetHostId, hostName: targetHostName,
+    os: targetEndpoint.remote?.os, executionKind: targetKind, managed: dirMode === 'default',
   })
 
   return {
-    stored,
-    source,
-    sourceConfig,
-    sourceKind,
-    sourceHostId,
-    sourceHostName,
-    sourceEndpoint,
-    targetWorkspaceMode,
-    targetHostId,
-    targetHostName,
-    targetKind,
-    targetEndpoint,
-    resolvedRemoteRoot,
-    resolvedTargetRemote,
-    dirMode,
-    cleanFolderName,
-    effectiveAccessMode,
-    resolvedModel,
-    keepSource,
-    preserveContext: args.preserveContext !== false,
-    sameLocationKindSwitchOnly: sameLocation && targetKind !== sourceKind,
-    fromSummary,
-    toSummary,
+    stored, source, sourceConfig, sourceKind, sourceHostId, sourceHostName, sourceEndpoint,
+    targetWorkspaceMode, targetHostId, targetHostName, targetKind, targetEndpoint,
+    resolvedRemoteRoot, resolvedTargetRemote, dirMode, cleanFolderName, effectiveAccessMode,
+    resolvedModel, keepSource, preserveContext: args.preserveContext !== false,
+    sameLocationKindSwitchOnly: sameLocation && targetKind !== sourceKind, fromSummary, toSummary,
   }
 }
 
@@ -490,138 +239,64 @@ export async function migrateEmployee(
 ): Promise<StorageMigrationPlan | { job: StorageMigrationProgress; employee?: StoredSession }> {
   const caller = requestContext()
   const ownerKey = principalOwnerKey()
-
-  // Stable request fingerprint computed from input arguments BEFORE resolving auto-slugged paths,
-  // so idempotent retries after completion do not collide with the newly created target folder.
-  const fingerprint = createHash('sha256')
-    .update(
-      JSON.stringify([
-        args.id,
-        typeof args.hostId === 'string' && args.hostId.trim() ? args.hostId.trim() : null,
-        args.kind ?? null,
-        args.cwd?.trim() || null,
-        args.remoteDir?.trim() || null,
-        args.folderName?.trim() || null,
-        args.directoryMode ?? null,
-        args.model ?? null,
-        args.accessMode ?? null,
-        args.keepSource === true,
-        args.preserveContext !== false,
-      ]),
-    )
-    .digest('hex')
+  const fingerprint = hashMigrationFingerprint([
+    args.id, typeof args.hostId === 'string' && args.hostId.trim() ? args.hostId.trim() : null,
+    args.kind ?? null, args.cwd?.trim() || null, args.remoteDir?.trim() || null, args.folderName?.trim() || null,
+    args.directoryMode ?? null, args.model ?? null, args.accessMode ?? null, args.keepSource === true, args.preserveContext !== false,
+  ])
 
   if (!args.dryRun && args.clientRequestId) {
-    const existing = findMigrationByClientRequest(ownerKey, 'employee', args.clientRequestId)
+    const existing = findMigrationByClientRequest(ownerKey, 'employee', args.clientRequestId, fingerprint)
     if (existing) {
-      if (existing.fingerprint !== fingerprint) {
-        throw Error('clientRequestId already used with different migration parameters')
-      }
-      if (args.wait !== false && existing.status === 'running') {
-        const awaited = await awaitMigrationJob(existing.jobId)
-        const hydrated = readStore()
-        const emp = hydrated.sessions.find((c) => c.id === existing.entityId)
-        return {
-          job: toPublicProgress(awaited ?? existing),
-          ...(emp ? { employee: executionEmployee(hydrated, emp) } : {}),
-        }
-      }
-      const hydrated = readStore()
+      const settled = args.wait !== false && existing.status === 'running' ? ((await awaitMigrationJob(existing.jobId)) ?? existing) : existing
+      const hydrated = readStoreReadOnly()
       const emp = hydrated.sessions.find((c) => c.id === existing.entityId)
-      return {
-        job: toPublicProgress(existing),
-        ...(existing.status === 'completed' && emp ? { employee: executionEmployee(hydrated, emp) } : {}),
-      }
+      return { job: toPublicProgress(settled), ...(settled.status === 'completed' && emp ? { employee: executionEmployee(hydrated, emp) } : {}) }
     }
   }
 
   const plan = await resolveMigrationPlan(args)
+  const targetMode = plan.dirMode === 'bind' ? 'bind' : 'create'
 
   if (args.dryRun) {
     const [scan, probe] = await Promise.all([
       scanMigrationSource(plan.sourceEndpoint, { preserveTrash: false, strictLinks: false }),
       probeMigrationTarget(plan.targetEndpoint),
     ])
-    if (!plan.sameLocationKindSwitchOnly) {
-      if (plan.dirMode === 'default' && probe.exists) {
-        throw Error('Target folder already exists; choose a different folderName or directoryMode="bind"')
-      }
-      if (plan.dirMode === 'bind' && (!probe.exists || !probe.isDir || probe.symlink)) {
-        throw Error('Target existing folder does not exist or is not a physical directory')
-      }
-    }
-    const warning =
-      probe.freeBytes !== undefined && scan.bytes > 0 && probe.freeBytes < scan.bytes * 1.1
-        ? `Target host free space (${probe.freeBytes} bytes) may be insufficient for workspace (${scan.bytes} bytes)`
-        : undefined
-    return {
-      dryRun: true,
-      entityKind: 'employee',
-      entityId: plan.stored.id,
-      entityName: plan.stored.title,
-      from: plan.fromSummary,
-      to: plan.toSummary,
-      estimatedFiles: scan.files,
-      estimatedBytes: scan.bytes,
-      ...(probe.freeBytes !== undefined ? { targetFreeBytes: probe.freeBytes } : {}),
-      ...(warning ? { warning } : {}),
-    }
+    if (!plan.sameLocationKindSwitchOnly) validateTargetProbeForMode(probe, targetMode, 'directoryMode="bind"')
+    return buildDryRunMigrationPlan({
+      entityKind: 'employee', entityId: plan.stored.id, entityName: plan.stored.title,
+      from: plan.fromSummary, to: plan.toSummary, scan, probe, label: 'workspace',
+    })
   }
 
-  // Pre-validate target directory state before spawning background work.
   if (!plan.sameLocationKindSwitchOnly) {
-    const probe = await probeMigrationTarget(plan.targetEndpoint)
-    if (plan.dirMode === 'default' && probe.exists) {
-      throw Error('Target folder already exists; choose a different folderName or directoryMode="bind"')
-    }
-    if (plan.dirMode === 'bind' && (!probe.exists || !probe.isDir || probe.symlink)) {
-      throw Error('Target existing folder does not exist or is not a physical directory')
-    }
+    validateTargetProbeForMode(await probeMigrationTarget(plan.targetEndpoint), targetMode, 'directoryMode="bind"')
   }
 
-  // Synchronously acquire entity lock + employee reservation so busy conflicts fail fast!
   const { job, controller } = createMigrationJob({
-    owner: ownerKey,
-    entityKind: 'employee',
-    entityId: plan.stored.id,
-    entityName: plan.stored.title,
-    from: plan.fromSummary,
-    to: plan.toSummary,
-    keepSource: plan.keepSource,
-    clientRequestId: args.clientRequestId,
-    fingerprint,
+    owner: ownerKey, entityKind: 'employee', entityId: plan.stored.id, entityName: plan.stored.title,
+    from: plan.fromSummary, to: plan.toSummary, keepSource: plan.keepSource, clientRequestId: args.clientRequestId, fingerprint,
   })
 
-  let releaseEntityLock: (() => void) | undefined
-  let releaseEmployee: (() => void) | undefined
+  let releaseEntityLock: (() => void) | undefined, releaseEmployee: (() => void) | undefined
   try {
     releaseEntityLock = acquireEntityMigrationLock('employee', plan.stored.id, job.jobId)
     releaseEmployee = reserveEmployee(plan.stored.id, `migrate:${job.jobId}`)
   } catch (error) {
-    releaseEmployee?.()
-    releaseEntityLock?.()
-    updateMigrationJob(job.jobId, {
-      stage: 'failed',
-      status: 'failed',
-      error: (error as Error).message,
-      rolledBack: true,
-    }, true)
+    releaseEmployee?.(); releaseEntityLock?.()
+    updateMigrationJob(job.jobId, { stage: 'failed', status: 'failed', error: (error as Error).message, rolledBack: true }, true)
     finishMigrationControl(job.jobId)
     throw error
   }
 
   const runPromise = withCaller(caller, async () => {
     const signal = controller.signal
-    let staged: StagedMigrationTransfer | undefined
-    let committed = false
-    let wroteCorePrompt = false
-    let writtenLocalContextDir: string | undefined
-    let createdLocalContextBaseDir = false
-    let writtenRemoteContextDir: string | undefined
-    let finalCwd: string | undefined
+    let staged: StagedMigrationTransfer | undefined, committed = false, wroteCorePrompt = false
+    let writtenLocalContextDir: string | undefined, createdLocalContextBaseDir = false
+    let writtenRemoteContextDir: string | undefined, finalCwd: string | undefined
 
     try {
-      // Phase 1: Quiesce live sessions, terminals, tunnels, and legacy DM attachments.
       updateMigrationJob(job.jobId, { stage: 'quiescing' }, true)
       signal.throwIfAborted()
       for (const live of listLive()) {
@@ -636,142 +311,74 @@ export async function migrateEmployee(
       await materializeLegacyDirectAttachments(plan.stored.id)
       signal.throwIfAborted()
 
-      // Phase 2: Scan source directory.
       updateMigrationJob(job.jobId, { stage: 'scanning' }, true)
       const scan = await scanMigrationSource(plan.sourceEndpoint, { preserveTrash: false, strictLinks: false, signal })
       updateMigrationJob(job.jobId, { filesTotal: scan.files, bytesTotal: scan.bytes }, true)
       signal.throwIfAborted()
 
-      // Phase 3: Extract portable context before changing anything on disk.
-      let pack: ReturnType<typeof buildPortableContextPack> | undefined
-      let extractedItems: import('../shared/types').Item[] = []
-      let workspaceMemory: WorkspaceMemoryFile[] = []
+      let extractedItems: Item[] = [], workspaceMemory: WorkspaceMemoryFile[] = []
       const migratedAt = Date.now()
+      const makePack = (archiveDir: string, targetCwd: string) => buildPortableContextPack({
+        source: plan.source, sourceHostName: plan.sourceHostName, targetId: plan.stored.id, targetTitle: plan.stored.title,
+        targetEngine: plan.stored.engine, targetKind: plan.targetKind, targetHostId: plan.targetHostId, targetHostName: plan.targetHostName,
+        targetCwd, sameFolderBound: plan.sameLocationKindSwitchOnly, clonedAt: migratedAt, items: extractedItems, workspaceMemory, archiveDir,
+      })
+
+      let pack: ReturnType<typeof buildPortableContextPack> | undefined
       if (plan.preserveContext) {
-        const extracted = await extractSourceHistory(plan.source)
-        extractedItems = extracted.items
+        extractedItems = (await extractSourceHistory(plan.source)).items
         if (plan.sourceEndpoint.kind === 'remote' && plan.sourceHostId && plan.source.remote) {
           workspaceMemory = await readRemoteWorkspaceMemory({
-            connId: hostConnectionId(plan.sourceHostId),
-            remote: plan.source.remote,
-            cwd: plan.source.cwd,
-            remoteBase: plan.source.remoteRoot ?? plan.sourceConfig.directory ?? plan.source.cwd,
+            connId: hostConnectionId(plan.sourceHostId), remote: plan.source.remote,
+            cwd: plan.source.cwd, remoteBase: plan.source.remoteRoot ?? plan.sourceConfig.directory ?? plan.source.cwd,
           })
         } else if (plan.sourceEndpoint.kind === 'local') {
           workspaceMemory = readLocalWorkspaceMemory(plan.source.cwd)
         }
-        pack = buildPortableContextPack({
-          source: plan.source,
-          sourceHostName: plan.sourceHostName,
-          targetId: plan.stored.id,
-          targetTitle: plan.stored.title,
-          targetEngine: plan.stored.engine,
-          targetKind: plan.targetKind,
-          targetHostId: plan.targetHostId,
-          targetHostName: plan.targetHostName,
-          targetCwd: plan.targetEndpoint.directory,
-          sameFolderBound: plan.sameLocationKindSwitchOnly,
-          clonedAt: migratedAt,
-          items: extractedItems,
-          workspaceMemory,
-          archiveDir: CLONED_CONTEXT_DIR_NAME,
-        })
+        pack = makePack(CLONED_CONTEXT_DIR_NAME, plan.targetEndpoint.directory)
       }
 
-      // Phase 4: Transfer files into target staging directory.
       if (!plan.sameLocationKindSwitchOnly) {
         updateMigrationJob(job.jobId, { stage: 'transferring' }, true)
         staged = await transferMigrationDirectory({
-          jobId: job.jobId,
-          source: plan.sourceEndpoint,
-          target: plan.targetEndpoint,
-          mode: plan.dirMode === 'bind' ? 'bind' : 'create',
-          preserveTrash: false,
-          strictLinks: false,
-          signal,
-          onProgress: (prog) => {
-            updateMigrationJob(job.jobId, {
-              filesDone: prog.filesDone,
-              filesTotal: prog.filesTotal,
-              bytesDone: prog.bytesDone,
-              bytesTotal: prog.bytesTotal,
-              currentFile: prog.currentFile,
-              speedBytesPerSec: prog.speedBytesPerSec,
-            })
-          },
+          jobId: job.jobId, source: plan.sourceEndpoint, target: plan.targetEndpoint, mode: targetMode,
+          preserveTrash: false, strictLinks: false, signal, onProgress: (prog) => updateMigrationJob(job.jobId, prog),
         })
-
-        // Phase 5: Verify manifest integrity.
         updateMigrationJob(job.jobId, {
-          stage: 'verifying',
-          filesDone: staged.files,
-          filesTotal: staged.files,
-          bytesDone: staged.bytes,
-          bytesTotal: staged.bytes,
-          currentFile: undefined,
+          stage: 'verifying', filesDone: staged.files, filesTotal: staged.files,
+          bytesDone: staged.bytes, bytesTotal: staged.bytes, currentFile: undefined,
         }, true)
         signal.throwIfAborted()
       }
 
-      // Phase 6: Atomic promote + portable context + store commit.
       updateMigrationJob(job.jobId, { stage: 'switching' }, true)
       writeMigrationBackup(job.jobId, {
-        version: 1,
-        entityKind: 'employee',
-        jobId: job.jobId,
-        createdAt: migratedAt,
-        employee: plan.stored,
-        from: plan.fromSummary,
-        to: plan.toSummary,
+        version: 1, entityKind: 'employee', jobId: job.jobId, createdAt: migratedAt,
+        employee: plan.stored, from: plan.fromSummary, to: plan.toSummary,
       })
 
       finalCwd = staged ? await staged.promote() : plan.targetEndpoint.directory
 
-      // Write portable context pack into migrated workspace if needed.
       let archiveDir: string | undefined
       if (pack?.hasContent) {
         if (plan.targetWorkspaceMode === 'cloud' && plan.targetHostId && plan.resolvedTargetRemote) {
           const remoteWritten = await writeRemoteClonedContext({
-            connId: hostConnectionId(plan.targetHostId),
-            remote: { ...plan.resolvedTargetRemote, directory: finalCwd },
-            cwd: finalCwd,
-            remoteBase: plan.resolvedRemoteRoot ?? finalCwd,
-            files: pack.files,
+            connId: hostConnectionId(plan.targetHostId), remote: { ...plan.resolvedTargetRemote, directory: finalCwd },
+            cwd: finalCwd, remoteBase: plan.resolvedRemoteRoot ?? finalCwd, files: pack.files,
           })
-          writtenRemoteContextDir = remoteWritten.contextDirRelative
-          archiveDir = remoteWritten.contextDirRelative
+          writtenRemoteContextDir = archiveDir = remoteWritten.contextDirRelative
         } else {
           const localWritten = writeLocalClonedContext(finalCwd, plan.stored.id, pack.files)
-          writtenLocalContextDir = localWritten.contextDirRelative
+          writtenLocalContextDir = archiveDir = localWritten.contextDirRelative
           createdLocalContextBaseDir = localWritten.createdBaseDir
-          archiveDir = localWritten.contextDirRelative
         }
-        if (archiveDir && archiveDir !== CLONED_CONTEXT_DIR_NAME) {
-          pack = buildPortableContextPack({
-            source: plan.source,
-            sourceHostName: plan.sourceHostName,
-            targetId: plan.stored.id,
-            targetTitle: plan.stored.title,
-            targetEngine: plan.stored.engine,
-            targetKind: plan.targetKind,
-            targetHostId: plan.targetHostId,
-            targetHostName: plan.targetHostName,
-            targetCwd: finalCwd,
-            sameFolderBound: plan.sameLocationKindSwitchOnly,
-            clonedAt: migratedAt,
-            items: extractedItems,
-            workspaceMemory,
-            archiveDir,
-          })
-        }
+        if (archiveDir && archiveDir !== CLONED_CONTEXT_DIR_NAME) pack = makePack(archiveDir, finalCwd)
         writeClonedContextPrompt(plan.stored.id, pack.inlinePrompt)
         wroteCorePrompt = true
       }
 
-      // Re-verify caller authorization and source immutability right before atomic store swap.
       authorize('card.migrate', { id: plan.stored.id }, plan.stored.id)
-      const latestCheck = readStore()
-      const currentCard = latestCheck.sessions.find((c) => c.id === plan.stored.id && !c.deleting)
+      const currentCard = readStoreReadOnly().sessions.find((c) => c.id === plan.stored.id && !c.deleting)
       if (!currentCard || currentCard.cwd !== plan.stored.cwd || currentCard.hostId !== plan.stored.hostId) {
         throw Error('Employee workspace changed concurrently during migration; rolled back safely')
       }
@@ -780,30 +387,17 @@ export async function migrateEmployee(
       const lastTranscriptId = transcript[transcript.length - 1]?.id
       const migrationContext: ClonedContextState | undefined = pack?.hasContent
         ? {
-            mode: 'portable',
-            sourceEmployeeId: plan.stored.id,
-            sourceTitle: plan.stored.title,
-            sourceEngine: plan.stored.engine,
-            sourceKind: plan.sourceKind,
+            mode: 'portable', sourceEmployeeId: plan.stored.id, sourceTitle: plan.stored.title,
+            sourceEngine: plan.stored.engine, sourceKind: plan.sourceKind,
             ...(plan.sourceHostId ? { sourceHostId: plan.sourceHostId, sourceHostName: plan.sourceHostName } : {}),
-            clonedAt: migratedAt,
-            messageCount: pack.messageCount,
+            clonedAt: migratedAt, messageCount: pack.messageCount,
             ...(lastTranscriptId ? { boundaryItemId: lastTranscriptId } : {}),
-            ...(archiveDir ? { archiveDir } : {}),
-            pendingInjection: true,
+            ...(archiveDir ? { archiveDir } : {}), pendingInjection: true,
           }
         : undefined
-
-      const nativeOrigin =
-        plan.targetKind === 'cloud-native-worker' && plan.resolvedTargetRemote
-          ? {
-              kind: 'cloud' as const,
-              hostId: plan.targetHostId!,
-              host: plan.resolvedTargetRemote.host,
-              os: plan.resolvedTargetRemote.os,
-              directory: finalCwd,
-            }
-          : undefined
+      const nativeOrigin = plan.targetKind === 'cloud-native-worker' && plan.resolvedTargetRemote
+        ? { kind: 'cloud' as const, hostId: plan.targetHostId!, host: plan.resolvedTargetRemote.host, os: plan.resolvedTargetRemote.os, directory: finalCwd }
+        : undefined
 
       const updatedStore = await enqueueStoreWrite(() =>
         transactStore((draft) => {
@@ -812,43 +406,29 @@ export async function migrateEmployee(
           const prev = draft.sessions[idx]
           const archivedNative = nativeSessionRefs(prev)
           const next: StoredSession = {
-            ...prev,
-            kind: plan.targetKind,
-            workspaceMode: plan.targetWorkspaceMode,
-            cwd: finalCwd!,
-            directoryMode: plan.dirMode,
-            accessMode: plan.effectiveAccessMode,
+            ...prev, kind: plan.targetKind, workspaceMode: plan.targetWorkspaceMode, cwd: finalCwd!,
+            directoryMode: plan.dirMode, accessMode: plan.effectiveAccessMode,
             ...(plan.resolvedModel !== undefined ? { model: plan.resolvedModel } : {}),
             ...(archivedNative.length ? { nativeSessions: archivedNative } : {}),
             ...(plan.targetWorkspaceMode === 'cloud' && plan.targetHostId ? { hostId: plan.targetHostId } : {}),
             ...(plan.targetWorkspaceMode === 'cloud' && plan.resolvedRemoteRoot ? { remoteRoot: plan.resolvedRemoteRoot } : {}),
             ...(plan.cleanFolderName ? { folderName: storageFolderName(plan.cleanFolderName) } : {}),
-            ...(plan.targetKind === 'worker' && plan.targetWorkspaceMode === 'cloud' && prev.engine === 'codex'
-              ? { codexExecution: 'native-v1' as const }
-              : {}),
+            ...(plan.targetKind === 'worker' && plan.targetWorkspaceMode === 'cloud' && prev.engine === 'codex' ? { codexExecution: 'native-v1' as const } : {}),
             ...(nativeOrigin ? { nativeOrigin } : {}),
             ...(migrationContext ? { clonedContext: migrationContext } : {}),
             remoteAdmin: false,
           }
-          // Strip stale host/plugin/native fields cleanly.
           if (plan.targetWorkspaceMode !== 'cloud') {
-            delete next.hostId
-            delete next.remoteRoot
-            delete next.remote
-            delete next.codexExecution
+            delete next.hostId; delete next.remoteRoot; delete next.remote; delete next.codexExecution
           } else {
             next.remote = undefined
             if (plan.targetKind === 'cloud-native-worker' || prev.engine !== 'codex') delete next.codexExecution
           }
           if (!nativeOrigin) delete next.nativeOrigin
           if (!plan.cleanFolderName) delete next.folderName
-          delete next.pluginId
-          delete next.threadId
-          delete next.claudeSessionId
-          delete next.clineSessionId
-          delete next.piSessionId
-          delete next.nativeOwnership
-          delete next.instructionContext
+          delete next.pluginId; delete next.threadId; delete next.claudeSessionId; delete next.clineSessionId; delete next.clineConfigRoot
+          delete next.piSessionId; delete next.piSessionFile; delete next.piConfigRoot; delete next.nativeConfigRoot; delete next.nativeOwnership; delete next.instructionContext
+          if (!plan.sameLocationKindSwitchOnly) delete next.clonedFrom
           if (!migrationContext) delete next.clonedContext
           draft.sessions[idx] = next
         }).store,
@@ -861,68 +441,40 @@ export async function migrateEmployee(
       }
       ensureEmployeeBootstrap(updatedCard, updatedStore)
 
-      // Append transparent migration notice to Core transcript (best-effort post-commit).
       const fromLabel = plan.sourceHostId ? `${plan.sourceHostName || plan.sourceHostId} (${plan.sourceKind})` : 'Local Mac'
       const toLabel = plan.targetHostId ? `${plan.targetHostName || plan.targetHostId} (${plan.targetKind})` : 'Local Mac'
       try {
         appendTranscriptNotice(plan.stored.id, {
-          role: 'notice',
-          id: `mig_${job.jobId}`,
-          createdAt: migratedAt,
-          tone: 'info',
+          role: 'notice', id: `mig_${job.jobId}`, createdAt: migratedAt, tone: 'info',
           text: `Workspace migrated from ${fromLabel} (${plan.sourceEndpoint.directory}) to ${toLabel} (${finalCwd}).`,
         })
-      } catch {
-        /* non-fatal audit notice */
-      }
+      } catch {}
 
-      invalidateWorkspacePathCache(plan.sourceEndpoint.directory)
-      invalidateWorkspacePathCache(finalCwd)
-      invalidateAssetCatalog()
-      assetIndex.invalidate()
-      invalidateLibraryOverview()
-      reconcileSchedules()
+      invalidateWorkspacePathCache(plan.sourceEndpoint.directory); invalidateWorkspacePathCache(finalCwd)
+      invalidateAssetCatalog(); assetIndex.invalidate(); invalidateLibraryOverview(); reconcileSchedules()
 
-      // Phase 7: Post-commit old source cleanup (non-fatal if cleanup encounters transient error).
-      let warning: string | undefined
-      let reclaimedSourceBytes = 0
-      let leftoverSourcePath: string | undefined
-      if (!plan.keepSource && !plan.sameLocationKindSwitchOnly) {
-        updateMigrationJob(job.jobId, { stage: 'cleaning', to: { ...plan.toSummary, directory: finalCwd } }, true)
-        try {
-          const protectedPaths = collectProtectedSourcePaths(plan.sourceEndpoint, plan.stored.id)
-          const cleaned = await cleanupMigrationSource(plan.sourceEndpoint, protectedPaths)
-          if (cleaned.removed) reclaimedSourceBytes = staged?.bytes ?? scan.bytes
-        } catch (cleanErr) {
-          warning = `Migration committed, but old folder cleanup failed (${plan.sourceEndpoint.directory}): ${(cleanErr as Error).message}`
-          leftoverSourcePath = plan.sourceEndpoint.directory
-        }
-      }
+      const cleanRes = !plan.keepSource && !plan.sameLocationKindSwitchOnly
+        ? await runPostCommitSourceCleanup({
+            jobId: job.jobId, toSummary: plan.toSummary, finalDirectory: finalCwd, sourceEndpoint: plan.sourceEndpoint,
+            protectedPaths: protectedMigrationPaths(readStoreReadOnly(), plan.sourceEndpoint, { employee: plan.stored.id }),
+            expectedBytes: staged?.bytes ?? scan.bytes,
+          })
+        : { reclaimedSourceBytes: 0 }
 
-      return updateMigrationJob(
-        job.jobId,
-        {
-          stage: 'completed',
-          status: 'completed',
-          to: { ...plan.toSummary, directory: finalCwd },
-          reclaimedSourceBytes,
-          ...(warning ? { warning } : {}),
-          ...(leftoverSourcePath ? { leftoverSourcePath } : {}),
-        },
-        true,
-      )
+      return updateMigrationJob(job.jobId, {
+        stage: 'completed', status: 'completed', to: { ...plan.toSummary, directory: finalCwd },
+        reclaimedSourceBytes: cleanRes.reclaimedSourceBytes,
+        ...(cleanRes.warning ? { warning: cleanRes.warning } : {}),
+        ...(cleanRes.leftoverSourcePath ? { leftoverSourcePath: cleanRes.leftoverSourcePath } : {}),
+      }, true)
     } catch (error) {
       if (!committed) {
         if (wroteCorePrompt) deleteClonedContext(plan.stored.id)
         if (finalCwd && plan.dirMode === 'bind') {
           if (plan.targetWorkspaceMode === 'cloud' && plan.targetHostId && plan.resolvedTargetRemote && writtenRemoteContextDir) {
             await rollbackRemoteCloneWorkspace({
-              connId: hostConnectionId(plan.targetHostId),
-              remote: { ...plan.resolvedTargetRemote, directory: finalCwd },
-              cwd: finalCwd,
-              remoteBase: plan.resolvedRemoteRoot ?? finalCwd,
-              createdWorkspaceDir: false,
-              contextDirRelative: writtenRemoteContextDir,
+              connId: hostConnectionId(plan.targetHostId), remote: { ...plan.resolvedTargetRemote, directory: finalCwd },
+              cwd: finalCwd, remoteBase: plan.resolvedRemoteRoot ?? finalCwd, createdWorkspaceDir: false, contextDirRelative: writtenRemoteContextDir,
             }).catch(() => {})
           } else if (writtenLocalContextDir) {
             rollbackLocalClonedContext(finalCwd, writtenLocalContextDir, createdLocalContextBaseDir)
@@ -931,54 +483,25 @@ export async function migrateEmployee(
         await staged?.rollback().catch(() => {})
       }
       const cancelled = signal.aborted
-      return updateMigrationJob(
-        job.jobId,
-        {
-          stage: cancelled ? 'cancelled' : 'failed',
-          status: cancelled ? 'cancelled' : 'failed',
-          error: (error as Error).message,
-          rolledBack: !committed,
-        },
-        true,
-      )
+      return updateMigrationJob(job.jobId, {
+        stage: cancelled ? 'cancelled' : 'failed', status: cancelled ? 'cancelled' : 'failed',
+        error: (error as Error).message, rolledBack: !committed,
+      }, true)
     } finally {
-      releaseEmployee?.()
-      releaseEntityLock?.()
-      finishMigrationControl(job.jobId)
+      releaseEmployee?.(); releaseEntityLock?.(); finishMigrationControl(job.jobId)
     }
   })
 
   attachMigrationPromise(job.jobId, runPromise)
+  if (args.wait === false) return { job: toPublicProgress(job) }
 
-  if (args.wait === false) {
-    return { job: toPublicProgress(job) }
-  }
   const finalJob = await runPromise
-  if (finalJob.status === 'failed' || finalJob.status === 'cancelled') {
-    throw Error(finalJob.error || `Employee migration ${finalJob.status}`)
-  }
-  const hydrated = readStore()
+  if (finalJob.status === 'failed' || finalJob.status === 'cancelled') throw Error(finalJob.error || `Employee migration ${finalJob.status}`)
+  const hydrated = readStoreReadOnly()
   const emp = hydrated.sessions.find((c) => c.id === plan.stored.id)
-  return {
-    job: toPublicProgress(finalJob),
-    ...(emp ? { employee: executionEmployee(hydrated, emp) } : {}),
-  }
+  return { job: toPublicProgress(finalJob), ...(emp ? { employee: executionEmployee(hydrated, emp) } : {}) }
 }
 
-export function cardMigrationStatus(args: {
-  jobId?: string
-  id?: string
-  entityId?: string
-  cancel?: boolean
-}): StorageMigrationProgress | { jobs: StorageMigrationProgress[] } {
-  const ownerKey = principalOwnerKey()
-  const admin = isAppAdministrator()
-  const jobId = args.jobId ?? args.id
-  if (!jobId) {
-    return { jobs: listMigrationJobsForEntity(ownerKey, admin, 'employee', args.entityId) }
-  }
-  if (args.cancel) {
-    return cancelMigrationJob(jobId, ownerKey, admin, 'employee')
-  }
-  return toPublicProgress(readMigrationJob(jobId, ownerKey, admin, 'employee'))
+export function cardMigrationStatus(args: { jobId?: string; id?: string; entityId?: string; cancel?: boolean }): StorageMigrationProgress | { jobs: StorageMigrationProgress[] } {
+  return handleEntityMigrationStatus(args, principalOwnerKey(), isAppAdministrator(), 'employee')
 }

@@ -9,7 +9,8 @@ import type {
 } from '../../../shared/library-api';
 import { Icon } from '../components/Icon';
 import { useDialogFocus } from '../office/useDialogFocus';
-import { formatBytes, formatRelativeTime, isLibrarySurfaceActive, libraryPortalRoot, lt, useI18n } from './libraryText';
+import { usePortalContainer } from '../runtime/hostContext';
+import { formatBytes, formatRelativeTime, isLibrarySurfaceActive, lt, useI18n } from './libraryText';
 
 const DOMAIN_COLORS: Record<LibraryDomainId, string> = {
   employees: '#4c7ef3',
@@ -57,6 +58,7 @@ export function StorageBreakdownModal({
   onClose: () => void;
 }) {
   const { language, t } = useI18n();
+  const portalContainer = usePortalContainer();
   useDialogFocus('.storage-breakdown-modal-card', open);
 
   useEffect(() => {
@@ -319,6 +321,6 @@ export function StorageBreakdownModal({
         </footer>
       </section>
     </div>,
-    libraryPortalRoot(),
+    portalContainer,
   );
 }

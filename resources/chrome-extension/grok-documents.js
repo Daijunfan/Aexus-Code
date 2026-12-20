@@ -88,6 +88,13 @@
     }, 5000);
     if (!download) throw Error('Grok 文档预览未提供下载按钮。');
 
+    // Electron saves the verified page's download in the dedicated partition.
+    if (globalThis.__AEXUS_EMBEDDED_CHATS__) {
+      checkThread();
+      download.click();
+      return;
+    }
+
     // Keep a reference to the native export while its page creates and revokes the download URL.
     // Match the anchor and use the Blob directly so the page's network policy stays in effect.
     const prototype = HTMLAnchorElement.prototype;

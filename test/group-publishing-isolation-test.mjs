@@ -6,8 +6,7 @@ import {fixtureCore} from './fixtures/headless-core.mjs'
 const f=await fixtureCore(),out=path.join(f.root,'artifacts/group-conversation-fix'),checks=[]
 const rpc=async(cmd,args={},auth=null)=>{const result=await f.request(auth,cmd,args);assert.ok(result.ok,result.error);return result.data}
 try{
- await f.cli('group','add','Greeting studio');await f.cli('group','add','Other team')
- const a=await f.create('Alex','Greeting studio','manager'),b=await f.create('Alex','Other team'),c=await f.create('Observer','Greeting studio'),people=[a,b,c],tokens=new Map(await Promise.all(people.map(async p=>[p.id,await f.token(p.id)])))
+ const a=await f.create('Alex','manager'),b=await f.create('Alex'),c=await f.create('Observer'),people=[a,b,c],tokens=new Map(await Promise.all(people.map(async p=>[p.id,await f.token(p.id)])))
  const group=await rpc('chat.create',{name:'Good morning room',members:people.map(p=>p.id)}),history=()=>rpc('chat.history',{id:group.id,limit:100}),transcript=p=>rpc('session.transcript',{employee:p.id}),states=()=>Promise.all(people.map(p=>f.status(p.id)))
  const directItems=async p=>(await rpc('direct.history',{employee:p.id,limit:500})).items
  const contexts=async(p,phase,messageId)=>(await transcript(p)).items.filter(item=>item.role==='user'&&item.context?.phase===phase&&item.context.origin?.messageId===messageId)
@@ -26,7 +25,7 @@ try{
  let messages=(await history()).messages;assert.equal(messages.length,4);assert.equal(messages[0].text,'Good morning')
  for(const p of people){
   assert.equal(messages.filter(m=>m.author.kind==='agent'&&m.author.employeeId===p.id).length,1);assert.notEqual((await f.status(p.id)).lastReply.id,baseline.get(p.id).reply.id)
-  assert.equal((await contexts(p,'work',sent.id)).length,1,'formal group work records one work context in Team');assert.equal((await contexts(p,'read',sent.id)).length,1,'the same input records one read context in Team')
+  assert.equal((await contexts(p,'work',sent.id)).length,1,'formal group work records one work context in Team');assert.equal((await contexts(p,'read',sent.id)).length,0,'direct work must not start a second reading turn')
   assert.ok((await transcript(p)).text.includes('Complete private work log'),'native work output stays in Team');assert.deepEqual(await directItems(p),[],'group work never writes a Direct message')
   assert.equal((await rpc('session.list')).sessions.find(s=>s.id===p.id).threadId,baseline.get(p.id).native)
  }

@@ -4,11 +4,13 @@ import {createPortal} from 'react-dom'
 import {resolveEmployeeHost} from '../../../shared/employee-host'
 import type {StoredSession} from '../../../shared/types'
 import {useDialogFocus} from '../office/useDialogFocus'
+import {usePortalContainer} from '../runtime/hostContext'
 import {EmployeeHostBadge} from './StorageHostBadge'
 import {useCloudHosts} from './useCloudHosts'
 
 export function EmployeeDeleteDialog({employee,employees,onRemove,onCancel}:{employee?:StoredSession;employees?:StoredSession[];onRemove:(deleteWorkspace:boolean)=>Promise<void>;onCancel:()=>void}){
   useI18n()
+  const portalTarget=usePortalContainer()
 
   const [busy,setBusy]=useState(false),[error,setError]=useState('')
   const busyRef=useRef(false)
@@ -51,5 +53,5 @@ export function EmployeeDeleteDialog({employee,employees,onRemove,onCancel}:{emp
         <button ref={cancel} type="button" className="btn" disabled={busy} onClick={onCancel}>{uiText("Cancel")}</button>
       </div>
     </section>
-  </div>,document.body)
+  </div>,portalTarget)
 }

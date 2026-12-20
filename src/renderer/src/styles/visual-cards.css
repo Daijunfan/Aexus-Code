@@ -1,3 +1,4 @@
+@layer views {
 /* Rich Interactive Visual Cards inside Message Private & Group Bubbles */
 .message-visual-cards{
  display:flex;
@@ -353,7 +354,7 @@
 .vc-jump-btn:hover{filter:brightness(1.03)}
 .vc-jump-btn:active{transform:scale(.96)}
 
-:root:is([data-theme=default],[data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) .message-visual-card{
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):is([data-theme=default],[data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) .message-visual-card{
  border-color:rgba(255,255,255,.11);
  box-shadow:0 12px 32px -10px rgba(0,0,0,.5);
 }
@@ -486,7 +487,7 @@ a.aexus-inline-link:hover{text-decoration-color:currentColor}
  text-align:center;
  color:var(--fg-dim);
 }
-:root:is([data-shell-theme="dark"],[data-theme=default],[data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) .hub-empty-state{
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):is([data-shell-theme="dark"],[data-theme=default],[data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) .hub-empty-state{
  border-color:color-mix(in srgb,var(--accent) 28%,rgba(255,255,255,.14));
  background:color-mix(in srgb,var(--bg-elev) 86%,transparent);
  box-shadow:0 16px 42px -12px rgba(0,0,0,.48);
@@ -513,4 +514,5 @@ a.aexus-inline-link:hover{text-decoration-color:currentColor}
 @media(prefers-reduced-motion:reduce){
  .vc-jump-btn,.hub-provenance-pill,a.aexus-provenance-link,.hub-flow-btn{transition:none}
  .vc-jump-btn:active,.hub-provenance-pill:hover,.hub-provenance-pill:active,a.aexus-provenance-link:hover,a.aexus-provenance-link:active,.hub-flow-btn:active{transform:none}
+}
 }

@@ -1,6 +1,7 @@
 import {useEffect,useRef,useState,type RefObject} from 'react'
 import type {ChannelReadEntry,ChannelReadState,ChannelAcknowledgment} from '../../../shared/channels'
 import {api} from '../api'
+import {resolveScopedPortalContainer,resolveScopedRoot} from '../runtime/hostContext'
 import {createRefreshQueue} from '../snapshot'
 
 const MAX_RECENT_READING=24
@@ -61,15 +62,16 @@ export function useChannelReading(id:string,root:RefObject<HTMLDivElement|null>,
   const area=root.current,observed=new Set<HTMLElement>(),near=new Set<HTMLElement>(),since=new Map<string,number>()
   let disposed=false,sending=false,timer:ReturnType<typeof setTimeout>|undefined,scrollTimer:ReturnType<typeof setTimeout>|undefined,frame=0,lastScrollCheck=-SCROLL_THROTTLE_MS
   const visible=(marker:HTMLElement,viewport:DOMRect,covered:number,winHeight:number)=>{
-   if(marker.closest('[hidden]'))return false
+   if(marker.closest('[hidden],[inert],[data-view-frozen="true"],[data-host-visible="false"]'))return false
    const box=marker.getBoundingClientRect()
    if(!box.width||!box.height||box.top<viewport.top+covered||box.bottom>viewport.bottom+1||box.top<0||box.bottom>winHeight)return false
    const hit=document.elementFromPoint(Math.max(viewport.left+1,Math.min(viewport.right-1,box.left+box.width/2)),box.top+box.height/2)
    return !!hit&&area.contains(hit)
   }
+  const scopedRoot=resolveScopedRoot(area)
   const check=()=>{
    clearTimeout(timer);timer=undefined;if(disposed||sending)return
-   if(document.visibilityState!=='visible'||!document.hasFocus()){since.clear();return}
+   if(document.visibilityState!=='visible'||!document.hasFocus()||scopedRoot.dataset.hostVisible==='false'||scopedRoot.dataset.windowHidden==='true'){since.clear();return}
    const viewport=area.getBoundingClientRect()
    if(!viewport.height)return
    const headerBox=area.parentElement?.querySelector<HTMLElement>('.channel-reader-header')?.getBoundingClientRect()
@@ -97,8 +99,10 @@ export function useChannelReading(id:string,root:RefObject<HTMLDivElement|null>,
   const intersection=new IntersectionObserver(changes=>{for(const change of changes){const marker=change.target as HTMLElement;if(change.isIntersecting)near.add(marker);else{near.delete(marker);since.delete(marker.dataset.channelRead!)}}scheduleScroll()},{root:area,threshold:[0,1]})
   const observe=()=>{const markers=new Set(area.querySelectorAll<HTMLElement>('[data-channel-read]'));for(const marker of observed)if(!markers.has(marker)){intersection.unobserve(marker);observed.delete(marker);near.delete(marker)}for(const marker of markers)if(!observed.has(marker)){observed.add(marker);intersection.observe(marker)}schedule()}
   const content=new MutationObserver(observe);content.observe(area,{childList:true,subtree:true});observe()
-  const overlay=new MutationObserver(schedule);overlay.observe(document.body,{childList:true})
+  const portalTarget=resolveScopedPortalContainer(area)
+  const overlay=new MutationObserver(schedule);if(portalTarget)overlay.observe(portalTarget,{childList:true})
   const areaObserver=new MutationObserver(schedule);areaObserver.observe(area,{attributes:true,attributeFilter:['hidden','inert','aria-hidden']})
+  areaObserver.observe(scopedRoot,{attributes:true,attributeFilter:['data-host-visible','data-window-hidden','hidden','inert']})
   if(area.parentElement)areaObserver.observe(area.parentElement,{attributes:true,attributeFilter:['style','hidden','inert','aria-hidden']})
   const resize=new ResizeObserver(schedule);resize.observe(area)
   const off=api.onEvent(event=>{if(event.channel==='desktop:visibility'){since.clear();schedule()}})

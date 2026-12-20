@@ -1,4 +1,5 @@
 import { interfaceLanguage, useI18n } from '../i18n';
+import { resolveScopedPortalContainer, resolveScopedRoot } from '../runtime/hostContext';
 
 /** Re-exported so Library components re-render when the interface language changes. */
 export { useI18n };
@@ -108,13 +109,18 @@ function isHiddenOrFrozenSurfaceNode(el: Element): boolean {
   if (
     el.hasAttribute('hidden') ||
     el.hasAttribute('inert') ||
-    el.getAttribute('data-view-frozen') === 'true'
+    el.getAttribute('data-view-frozen') === 'true' ||
+    el.getAttribute('data-host-visible') === 'false'
   ) {
     return true;
   }
   if (typeof el.closest === 'function') {
-    if (el.closest('[hidden], [inert], [data-view-frozen="true"]')) return true;
+    if (el.closest('[hidden], [inert], [data-view-frozen="true"], [data-host-visible="false"]')) {
+      return true;
+    }
   }
+  const root = resolveScopedRoot(el);
+  if (root?.dataset?.hostVisible === 'false') return true;
   return false;
 }
 
@@ -124,13 +130,24 @@ export function isLibrarySurfaceActive(el?: Element | null, activeProp?: boolean
   if (el) {
     if (el.isConnected === false || isHiddenOrFrozenSurfaceNode(el)) return false;
     const scopedView = typeof el.closest === 'function' ? el.closest('.library-view') : null;
-    if (scopedView) return true;
+    if (scopedView) return !isHiddenOrFrozenSurfaceNode(scopedView);
   }
+  const activeEl = document.activeElement instanceof Element ? document.activeElement : null;
+  const scopedRoot = resolveScopedRoot(el ?? activeEl);
+  const isEmbedded =
+    document.documentElement?.dataset?.aexusEmbedded === 'true' ||
+    scopedRoot?.dataset?.hostMode === 'embedded';
+  if (isEmbedded && scopedRoot?.dataset?.hostVisible === 'false') {
+    return false;
+  }
+  const queryContainer: ParentNode | null = isEmbedded
+    ? scopedRoot
+    : document.documentElement ?? scopedRoot;
   const views =
-    typeof document.querySelectorAll === 'function'
-      ? Array.from(document.querySelectorAll('.library-view'))
-      : typeof document.querySelector === 'function'
-        ? [document.querySelector('.library-view')].filter((v): v is Element => Boolean(v))
+    queryContainer && typeof queryContainer.querySelectorAll === 'function'
+      ? Array.from(queryContainer.querySelectorAll('.library-view'))
+      : queryContainer && typeof queryContainer.querySelector === 'function'
+        ? [queryContainer.querySelector('.library-view')].filter((v): v is Element => Boolean(v))
         : [];
   if (views.length > 0) {
     return views.some((view) => view.isConnected !== false && !isHiddenOrFrozenSurfaceNode(view));
@@ -140,16 +157,26 @@ export function isLibrarySurfaceActive(el?: Element | null, activeProp?: boolean
 
 export function libraryPortalRoot(anchor?: Element | null): HTMLElement {
   if (anchor && typeof anchor.closest === 'function') {
+    if (anchor.closest('.view-preferences-panel')) {
+      return resolveScopedPortalContainer(anchor);
+    }
     const scoped = anchor.closest('.library-view') as HTMLElement | null;
-    if (scoped && !scoped.closest('.view-preferences-panel')) return scoped;
+    if (scoped && !isHiddenOrFrozenSurfaceNode(scoped)) return scoped;
   }
   if (typeof document !== 'undefined') {
+    const activeEl = document.activeElement instanceof Element ? document.activeElement : null;
+    if (activeEl?.closest?.('.view-preferences-panel')) {
+      return resolveScopedPortalContainer(anchor ?? activeEl);
+    }
+    const searchRoot = resolveScopedRoot(anchor ?? activeEl);
     const view =
-      typeof document.querySelector === 'function'
-        ? (document.querySelector('.library-view') as HTMLElement | null)
+      searchRoot && typeof searchRoot.querySelector === 'function'
+        ? (searchRoot.querySelector('.library-view') as HTMLElement | null)
         : null;
-    if (view && !view.closest('.view-preferences-panel')) return view;
-    return document.body;
+    if (view && !view.closest('.view-preferences-panel') && !isHiddenOrFrozenSurfaceNode(view)) {
+      return view;
+    }
+    return resolveScopedPortalContainer(anchor ?? searchRoot);
   }
   return null as unknown as HTMLElement;
 }

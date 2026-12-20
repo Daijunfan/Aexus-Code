@@ -9,8 +9,7 @@ const deny=async(token,cmd,args={})=>{const value=await f.request(token,cmd,args
 const history=async(id,token=null)=>(await rpc(token,'direct.history',{employee:id,limit:500})).items
 const inbox=async id=>(await f.cli('session','inbox')).find(item=>item.employeeId===id)
 try{
- await f.cli('group','add','Studio');await f.cli('group','add','Engineering')
- const a=await f.create('Aster','Studio'),b=await f.create('Rowan','Studio'),c=await f.create('Cedar','Engineering'),m=await f.create('Manager','Studio','manager'),s=await f.create('Secretary','Studio','secretary')
+ const a=await f.create('Aster'),b=await f.create('Rowan'),c=await f.create('Cedar'),m=await f.create('Manager','manager'),s=await f.create('Secretary','secretary')
  const at=await f.token(a.id),bt=await f.token(b.id),mt=await f.token(m.id),st=await f.token(s.id)
  const identities=store=>store.sessions.map(({id,cwd,engine,threadId,claudeSessionId,group})=>({id,cwd,engine,threadId,claudeSessionId,group})),originalIdentities=identities(await f.cli('session','list'));fs.writeFileSync(path.join(a.cwd,'identity-keep.txt'),'original workspace file')
  const png=await sharp({create:{width:3,height:2,channels:3,background:'#336699'}}).png().toBuffer(),changed=await sharp({create:{width:5,height:2,channels:3,background:'#aa3311'}}).png().toBuffer()
@@ -67,7 +66,7 @@ try{
  await deny(bt,'direct.send',{employee:a.id,text:'spoof',clientMessageId:'spoof-peer'})
  await deny(mt,'direct.send',{employee:a.id,text:'spoof',clientMessageId:'spoof-manager'})
  await deny(mt,'direct.acknowledge',{employee:a.id,messageId:p1.id});await deny(bt,'direct.history',{employee:a.id})
- await rpc(mt,'direct.history',{employee:a.id});await deny(mt,'direct.history',{employee:c.id})
+ await rpc(mt,'direct.history',{employee:a.id});await rpc(mt,'direct.history',{employee:c.id});await deny(mt,'direct.history',{employee:s.id})
  const managerOwn=await rpc(mt,'direct.post',{text:'MANAGER_OWN_PRIVATE',clientMessageId:'manager-own'})
  const managerHistory=await rpc(mt,'direct.history',{employee:m.id});assert.ok(managerHistory.items.some(item=>item.id===managerOwn.id));assert.ok(!managerHistory.items.some(item=>item.id===p1.id))
  await deny(st,'direct.post',{employee:a.id,text:'spoof-secretary',clientMessageId:'spoof-secretary'})
@@ -107,6 +106,12 @@ try{
  await rpc(st,'direct.acknowledge',{employee:a.id,messageId:newer.id});summary=await inbox(a.id);assert.equal(summary.unread,false);assert.equal(summary.readSequence,ah[5].directSequence)
  // Restart preserves identities, media and private data without replaying work.
  await f.until(async()=>(await f.cli('session','status')).every(item=>!item.busy),'all work settled')
+ const beforeRestart=identities(await f.cli('session','list'))
+ // The first native turn can bind a previously empty thread ID. Existing bindings cannot change.
+ for(const [i,card] of originalIdentities.entries()){
+  const current=beforeRestart[i]
+  assert.deepEqual(current,{...card,threadId:card.threadId??current.threadId,claudeSessionId:card.claudeSessionId??current.claudeSessionId})
+ }
  const ledgerFile=path.join(f.env.AEXUS_BOT_HOME,'direct',a.id+'.json'),ledgerBefore=fs.readFileSync(ledgerFile,'utf8');assert.ok(JSON.parse(ledgerBefore).entries.every(entry=>!Object.hasOwn(entry,'imageNames')),'Image names are a read projection, not a ledger migration')
  const finalA=await rpc(null,'direct.history',{employee:a.id,limit:500}),finalB=await rpc(null,'direct.history',{employee:b.id,limit:500}),transcriptCount=(await f.cli('session','transcript',a.id)).items.length
  assert.equal(fs.readFileSync(ledgerFile,'utf8'),ledgerBefore,'Projecting original image names does not rewrite the immutable ledger')
@@ -114,7 +119,7 @@ try{
  assert.deepEqual(await rpc(null,'direct.history',{employee:a.id,limit:500}),finalA);assert.deepEqual(await rpc(null,'direct.history',{employee:b.id,limit:500}),finalB)
  assert.equal((await f.cli('session','transcript',a.id)).items.length,transcriptCount,'restart starts no automatic work');assert.equal((await f.status(a.id)).busy,false)
  assert.equal((await rpc(null,'transfer.download-info',{from:{employee:a.id,path:fileRef}})).bytes,infoBefore.bytes)
- assert.deepEqual(identities(await f.cli('session','list')),originalIdentities);assert.equal(fs.readFileSync(path.join(a.cwd,'identity-keep.txt'),'utf8'),'original workspace file');for(const reference of [imageRef,userImageRef]){assert.equal(Buffer.from((await rpc(null,'workspace.image',{employee:a.id,path:reference})).data,'base64').equals(png),true);assert.equal((await rpc(null,'transfer.download-info',{from:{employee:a.id,path:reference}})).name,'photo.png')}
+ assert.deepEqual(identities(await f.cli('session','list')),beforeRestart);assert.equal(fs.readFileSync(path.join(a.cwd,'identity-keep.txt'),'utf8'),'original workspace file');for(const reference of [imageRef,userImageRef]){assert.equal(Buffer.from((await rpc(null,'workspace.image',{employee:a.id,path:reference})).data,'base64').equals(png),true);assert.equal((await rpc(null,'transfer.download-info',{from:{employee:a.id,path:reference}})).name,'photo.png')}
  const report={test:'direct-messages-core',status:'passed',employees:5,cases:['native-and-group-isolation','explicit-user-input','agent-media-identity','auth-and-management-bounds','secretary-manage-without-spoof','idempotent-and-concurrent-posts','immutable-attachments','original-image-names-with-opaque-paths','user-and-assistant-name-projections','identity-preserved','cursor-and-stale-ack','restart-preserves-data'],fixture:{imageBytes:png.length,fileBytes:infoBefore.bytes}}
  const artifact=process.env.AEXUS_BOT_TEST_ARTIFACTS?path.join(process.env.AEXUS_BOT_TEST_ARTIFACTS,'core-result.json'):path.join(f.root,'artifacts','explicit-private-messages','core-result.json');fs.mkdirSync(path.dirname(artifact),{recursive:true});fs.writeFileSync(artifact,JSON.stringify(report,null,2))
  console.log('PASS direct messages Core: native/group isolation, explicit user input with auto-enqueue, own-identity agent media, auth/spoof/Manager bounds, Secretary management, concurrent idempotency, immutable @direct copies, cursor/stale ack, restart preservation')

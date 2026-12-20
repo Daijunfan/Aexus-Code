@@ -581,7 +581,8 @@ export async function launchIsolatedApp({
     page.setDefaultTimeout(30_000)
     page.on('pageerror', (err) => errors.push(`pageerror: ${err.message}`))
     await page.emulateMedia({ reducedMotion })
-    await page.locator('.company-navigation').waitFor({ state: 'visible', timeout: 30_000 })
+    await page.locator('.company-header').waitFor({ state: 'visible', timeout: 30_000 })
+    await page.locator('.office-layout').waitFor({ state: 'visible', timeout: 30_000 })
     if (seedResult?.channels?.pendingPosts?.length) {
       await seedChannelPostsInPage(page, seedResult.channels)
     }
@@ -831,7 +832,6 @@ export async function auditViewportGeometry(page, label, extraSelectors = []) {
         const hr = header.getBoundingClientRect()
         const regions = [
           ['.company-launcher', document.querySelector('.company-launcher')],
-          ['.company-navigation', document.querySelector('.company-navigation')],
           ['.company-header-right', document.querySelector('.company-header-right')],
         ].filter(([, el]) => isVisibleEl(el))
 
@@ -1008,7 +1008,8 @@ export async function auditWcagContrast(page, label, options = {}) {
           probe.style.pointerEvents = 'none'
           probe.style.color = fgCss
           probe.style.backgroundColor = bgCss
-          document.documentElement.appendChild(probe)
+          const tokenHost = document.querySelector('.aexus-bot-root') || document.documentElement
+          tokenHost.appendChild(probe)
           const cs = getComputedStyle(probe)
           const fg = toRgbaNorm(cs.color)
           const bg = toRgbaNorm(cs.backgroundColor)

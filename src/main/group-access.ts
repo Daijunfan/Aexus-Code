@@ -6,7 +6,7 @@ import {atomicJson,readJson} from './atomic-file'
 import {catalog,directory,indexFile,emitChatChange} from './chat-group-store'
 import {requireConversation,auditConversation,controlChanged} from './conversation-policy'
 import {isAppAdministrator} from './application-authority'
-import {readStore} from './store'
+import {readStoreReadOnly} from './store'
 import {requestContext} from './request-context'
 import type {ChatGroup} from '../shared/chat-groups'
 import type {PrincipalRef} from '../shared/management'
@@ -18,7 +18,7 @@ const file=(id:string)=>join(directory,id+'-invites.json'),state=(id:string)=>{c
 const publicInvite=({key,fingerprint,credentialHash,...invite}:Invite)=>({...invite,available:!invite.revokedAt&&(!invite.expiresAt||invite.expiresAt>Date.now())&&(!invite.useLimit||invite.used<invite.useLimit)})
 function valid(invite:Invite|undefined,group:ChatGroup):asserts invite is Invite{if(!invite||!publicInvite(invite).available)throw Error('This invitation is expired, revoked or full');if(invite.createdBy.kind==='agent'&&invite.credentialHash&&!credentialActive(invite.createdBy.employeeId,invite.credentialHash))throw Error('Invitation creator credential was revoked');try{requireConversation('group:'+group.id,'admin',invite.createdBy)}catch{requireConversation('group:'+group.id,'read',invite.createdBy);if(!groupDetails(group.details,group.id).permissions.addMembers)throw Error('Invitation creator no longer has permission')}}
 function save(id:string,value:State){atomicJson(file(id),value,true);controlChanged('group:'+id)}
-function member(group:ChatGroup,id:string){if(!readStore().sessions.some(card=>card.id===id&&!card.deleting))throw Error('Choose an existing employee');if(group.bannedIds?.includes(id))throw Error('This employee is banned from the group');if(!group.memberIds.includes(id)&&group.memberIds.length>=200)throw Error('A group supports up to 200 employees')}
+function member(group:ChatGroup,id:string){if(!readStoreReadOnly().sessions.some(card=>card.id===id&&!card.deleting))throw Error('Choose an existing employee');if(group.bannedIds?.includes(id))throw Error('This employee is banned from the group');if(!group.memberIds.includes(id)&&group.memberIds.length>=200)throw Error('A group supports up to 200 employees')}
 function add(group:ChatGroup,id:string,inviteId:string){member(group,id);const store=catalog(),current=store.groups.find(value=>value.id===group.id)!;if(current.memberIds.includes(id))return;current.memberIds.push(id);current.joinReceipts??=[];current.joinReceipts.push({inviteId,employeeId:id});current.policyRevision=(current.policyRevision??1)+1;current.revision++;current.updatedAt=Date.now();atomicJson(indexFile,store,true);emitChatChange(group.id);controlChanged('group:'+group.id);auditConversation('group:'+group.id,'invite-join',{employee:id})}
 export function groupAccessRequest(command:string,args:Record<string,any>){
  const group=catalog().groups.find(value=>value.id===args.id);if(!group||group.bot)throw Error('Unknown local group')
@@ -48,7 +48,7 @@ export function groupAccessRequest(command:string,args:Record<string,any>){
   request.state=decision;request.revision++;request.decidedAt=Date.now();request.decidedBy=principal;save(group.id,data);auditConversation('group:'+group.id,'join-decide',{requestId:request.id,decision});return request
  }
  if(command==='chat.ban'){
-  const id=args.employee;if(id===group.ownerId&&args.banned)throw Error('Transfer ownership before banning the Owner');if(!readStore().sessions.some(card=>card.id===id&&!card.deleting))throw Error('Choose an existing employee')
+  const id=args.employee;if(id===group.ownerId&&args.banned)throw Error('Transfer ownership before banning the Owner');if(!readStoreReadOnly().sessions.some(card=>card.id===id&&!card.deleting))throw Error('Choose an existing employee')
   const store=catalog(),current=store.groups.find(value=>value.id===group.id)!,bans=new Set(current.bannedIds??[]);if(args.banned)bans.add(id);else bans.delete(id);current.bannedIds=[...bans];if(args.banned){current.memberIds=current.memberIds.filter(value=>value!==id);current.adminIds=current.adminIds?.filter(value=>value!==id);if(current.mutes)delete current.mutes[id]}current.policyRevision=(current.policyRevision??1)+1;current.revision++;current.updatedAt=Date.now();atomicJson(indexFile,store,true);emitChatChange(group.id);controlChanged('group:'+group.id);auditConversation('group:'+group.id,'ban',{employee:id,banned:args.banned});return {employee:id,banned:args.banned}
  }
  throw Error('Unknown group invitation operation')

@@ -41,7 +41,8 @@ globalThis.aexusNativeComposer = (() => {
     return dedup;
   };
   const NOISE_LABEL_RE = /^(?:close|back|settings|manage(?:\s+apps)?|browse(?:\s+(?:skills|apps|gpts))?|explore(?:\s+gpts)?|see\s+all.*|view\s+all.*|feedback|dictate|read\s+aloud|move\s+to\s+project|model|关闭|返回|设置|管理|浏览(?:技能|应用)?|查看所有.*|查看全部.*|反馈|听写|朗读|移至项目|模型)$/i;
-  const itemKey = choice => JSON.stringify([choice.label, choice.kind, choice.origin]);
+  const normalizedLabel = label => /^djf[-_](mac|gpu)$/i.test(label) ? label.toLowerCase().replace('_','-') : label;
+  const itemKey = choice => JSON.stringify([normalizedLabel(choice.label), choice.kind, choice.origin]);
   const assertPage = url => { if (location.href !== url) throw Error('The native composer changed conversations.'); };
 
   const setCaret = (el, all = false) => {
@@ -146,7 +147,7 @@ globalThis.aexusNativeComposer = (() => {
     let kind = 'tool';
     if (/\bapps?\b|connector|plugins?|extensions?|应用|插件|关联应用|扩展/i.test(section)) {
       kind = 'app';
-    } else if (/skill|技能|gems?/i.test(section) || (trigger === '@' && looksLikeSkillSlug)) {
+    } else if (/skill|技能|gems?/i.test(section) || (trigger === '@' && looksLikeSkillSlug && !/^djf[-_](mac|gpu)$/i.test(label))) {
       kind = 'skill';
     } else if (trigger === '@') {
       kind = 'app';
@@ -323,7 +324,8 @@ globalThis.aexusNativeComposer = (() => {
       if (node.closest(itemSelector + ',' + panelSelector)) return false;
       const lbl = labelOf(node).toLowerCase().replace(/^@/, '');
       const aria = clean(node.getAttribute('aria-label')).toLowerCase();
-      return lbl === key || lbl.includes(key) || (aria && aria.includes(key));
+      const matches = value => normalizedLabel(value.replace(/^(?:remove|移除|取消)\s*@?/, '').trim()) === normalizedLabel(key);
+      return matches(lbl) || matches(aria);
     });
   }
 
@@ -373,7 +375,7 @@ globalThis.aexusNativeComposer = (() => {
           ? await (isGrok() ? grokSkillsMenu : appMenu)(el, choice.query, expectedPageUrl)
           : await discover(el, choice.trigger, choice.query, expectedPageUrl);
         const exact = matches.filter(({ item }) => itemKey(item) === itemKey(choice));
-        if (exact.length === 0) throw Error(`The native picker could not find ${choice.label}. Select it again.`);
+        if (exact.length !== 1) throw Error(`The native picker could not find ${choice.label}. Select it again.`);
         exact[0].option.click();
         await sleep(150);
         assertPage(expectedPageUrl);

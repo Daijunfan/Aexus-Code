@@ -18,6 +18,12 @@ export class AsyncQueue<T> {
     if(this.waiter){const resolve=this.waiter;this.waiter=null;resolve({value:item,done:false})}
     else this.items.push(item)
   }
+  remove(predicate:(item:T)=>boolean):boolean {
+    const index=this.items.findIndex(predicate)
+    if(index<0)return false
+    this.items.splice(index,1)
+    return true
+  }
   close() {
     this.closed=true
     if(this.waiter){const resolve=this.waiter;this.waiter=null;resolve({value:undefined as never,done:true})}

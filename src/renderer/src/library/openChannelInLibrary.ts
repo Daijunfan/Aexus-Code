@@ -97,7 +97,7 @@ export async function openChannelFolderInLibrary(channelId: string, channelName?
       }),
     );
   }
-  await api.call('view.open', { kind: 'library', librarySection: 'files' });
+  await api.call('view.open', { kind: 'settings', settings: 'library', librarySection: 'files' });
   recordHubHistoryLocation({
     kind: 'library',
     section: 'files',

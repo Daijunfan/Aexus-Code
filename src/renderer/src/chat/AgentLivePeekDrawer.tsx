@@ -7,17 +7,30 @@ import { api } from '../api'
 import { Icon } from '../components/Icon'
 import { MessageListAvatar } from '../components/MessageListAvatar'
 import { interfaceLanguage, translate as uiText, useI18n } from '../i18n'
+import { useEmployeesMap } from '../state/appStore'
+import { useSessionSummaries } from '../state/sessionStore'
 import { isImeComposing } from '../utils/clientPlatform'
+import { isEmbeddedKeyInScope } from '../office/useDialogFocus'
+import {
+  resolveScopedPortalContainer,
+  resolveScopedRoot,
+  useHostRuntime,
+} from '../runtime/hostContext'
 import { BlockView } from './Chat'
-import { hasVisibleModalDialog, isSurfaceNodeActive, useIsMessageSurfaceVisible } from './useMessageSurfaceVisible'
+import {
+  hasVisibleFloatingMenu,
+  hasVisibleModalDialog,
+  isSurfaceNodeActive,
+  useIsMessageSurfaceVisible,
+} from './useMessageSurfaceVisible'
 import { resolveSessionPresence } from './LivePresenceBar'
 import { emitAmbientFeedback } from './ambientFeedback'
 import { playMessageMotion } from './surfaceMotion'
 
 type Props = {
   employeeId: string
-  employees: StoredSession[]
-  sessions: Session[]
+  employees?: StoredSession[]
+  sessions?: Session[]
   groupMembers?: string[]
   onSelectEmployee?: (id: string) => void
   onOpenPrivate?: (id: string) => void
@@ -27,8 +40,8 @@ type Props = {
 
 export function AgentLivePeekDrawer({
   employeeId,
-  employees,
-  sessions,
+  employees: propEmployees,
+  sessions: propSessions,
   groupMembers,
   onSelectEmployee,
   onOpenPrivate,
@@ -36,7 +49,14 @@ export function AgentLivePeekDrawer({
   onClose,
 }: Props) {
   useI18n()
-  const isZh = interfaceLanguage() === 'zh-CN'
+  const host = useHostRuntime()
+  const employeesMap = useEmployeesMap()
+  const liveSessions = useSessionSummaries()
+  const employees = useMemo(
+    () => propEmployees ?? Array.from(employeesMap.values()),
+    [propEmployees, employeesMap],
+  )
+  const sessions = propSessions ?? liveSessions
   const [tab, setTab] = useState<'tools' | 'stream'>('tools')
   const [items, setItems] = useState<Item[]>([])
   const [loading, setLoading] = useState(true)
@@ -186,13 +206,19 @@ export function AgentLivePeekDrawer({
   useEffect(() => {
     if (!surfaceVisible) return
     const onKey = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented || isImeComposing(event)) return
+      if (host.visible === false) return
+      const scopeAnchor = drawerRef.current ?? rootRef.current
+      if (!isSurfaceNodeActive(rootRef.current)) return
+      const scopedRoot = host.rootElement ?? resolveScopedRoot(scopeAnchor)
+      const scopedPortal =
+        host.portalContainer ?? resolveScopedPortalContainer(scopeAnchor ?? scopedRoot)
+      if (!isEmbeddedKeyInScope(event, scopedRoot, scopedPortal, Boolean(scopeAnchor?.isConnected))) {
+        return
+      }
       if (
-        event.key === 'Escape' &&
-        !event.defaultPrevented &&
-        !isImeComposing(event) &&
-        isSurfaceNodeActive(rootRef.current) &&
-        !hasVisibleModalDialog(rootRef.current) &&
-        !document.querySelector('.messenger-menu,.app-select-menu')
+        !hasVisibleModalDialog(rootRef.current, scopeAnchor) &&
+        !hasVisibleFloatingMenu(scopeAnchor)
       ) {
         event.preventDefault()
         event.stopPropagation()
@@ -201,7 +227,13 @@ export function AgentLivePeekDrawer({
     }
     window.addEventListener('keydown', onKey, true)
     return () => window.removeEventListener('keydown', onKey, true)
-  }, [surfaceVisible, requestClose])
+  }, [
+    surfaceVisible,
+    requestClose,
+    host.visible,
+    host.rootElement,
+    host.portalContainer,
+  ])
 
   useEffect(() => {
     stickToBottomRef.current = true

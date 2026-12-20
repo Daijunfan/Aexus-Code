@@ -5,7 +5,7 @@ import assert from 'node:assert/strict'
 import {fixtureCore} from './fixtures/headless-core.mjs'
 const f=await fixtureCore(),rpc=async(cmd,args={},token=null)=>{const r=await f.request(token,cmd,args);assert.ok(r.ok,cmd+': '+r.error);return r.data},deny=async(cmd,args={},token=null)=>{const r=await f.request(token,cmd,args);assert.equal(r.ok,false,cmd+' must reject');return r}
 try{
- await f.cli('group','add','Readers');const reader=await f.create('Reader','Readers'),manager=await f.create('Manager','Readers','manager'),secretary=await f.create('Secretary','Readers','secretary'),rt=await f.token(reader.id),mt=await f.token(manager.id),st=await f.token(secretary.id)
+ const reader=await f.create('Reader'),manager=await f.create('Manager','manager'),secretary=await f.create('Secretary','secretary'),rt=await f.token(reader.id),mt=await f.token(manager.id),st=await f.token(secretary.id)
  const source=await rpc('channel.source-add',{plugin:'telegram',locator:'reading_access_fixture'}),id=source.channelId,conversation='channel:'+id
  assert.deepEqual(await rpc('channel.list',{},rt),[]);assert.deepEqual(await rpc('channel.list',{},mt),[]);assert.equal((await rpc('channel.list',{},st)).length,1)
  const grant=await rpc('channel.access',{id});await rpc('channel.access',{id,employeeIds:[reader.id],expectedRevision:grant.revision},st)

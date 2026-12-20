@@ -208,7 +208,12 @@ export const tests = [
       assert.equal((await h.cli('chats', 'status')).mode, 'waiting_extension')
 
       const { MockExtWsClient } = await import('./fixtures/mock-ext-ws.mjs')
-      h.mockExt = new MockExtWsClient({ port: h.extPort, autoReconnect: true, reconnectDelayMs: 60 })
+      h.mockExt = new MockExtWsClient({
+        port: h.extPort,
+        autoReconnect: true,
+        reconnectDelayMs: 60,
+        tokenFile: path.join(h.home, 'chats-web', 'ext-bridge-token.json'),
+      })
       h.mockExt.setProviderAuth('doubao', 'challenge_blocked')
       h.mockExt.setProviderAuth('kimi', 'unauthenticated')
       await h.mockExt.connect({ timeoutMs: 3_000 })

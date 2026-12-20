@@ -138,7 +138,7 @@ export function MessageViewport<T extends{id:string}>({items,scrollRef,apiRef,re
     setMargin(previous=>Math.abs(previous-next)<.5?previous:next)
     return
    }
-   const box=scroll.getBoundingClientRect(),scale=box.height/parseFloat(getComputedStyle(scroll).height)||1,next=(element.getBoundingClientRect().top-box.top)/scale+scroll.scrollTop-scroll.clientTop
+   const box=scroll.getBoundingClientRect(),scale=box.height/scroll.offsetHeight||1,next=(element.getBoundingClientRect().top-box.top)/scale+scroll.scrollTop-scroll.clientTop
    setMargin(previous=>Math.abs(previous-next)<.5?previous:next)
   }
   measure();const observer=new ResizeObserver(measure);observer.observe(element);observer.observe(scroll)
@@ -194,6 +194,25 @@ export function MessageViewport<T extends{id:string}>({items,scrollRef,apiRef,re
    if(signal?.aborted||!currentIndices.current.has(id)||!scrollRef.current)return Promise.resolve(null)
    return new Promise(resolve=>{
     let frame=0,frames=0,done=false,stable=0,startedIndex:number|undefined,last:number[]|undefined
+    let cachedFallbackInsets:{top:number;bottom:number}|null=null
+    const readScrollInsets=(scroll:HTMLDivElement):{top:number;bottom:number}=>{
+     const chromeRoot=scroll.closest<HTMLElement>('[data-floating-messages]')
+     if(chromeRoot){
+      const t=parseFloat(chromeRoot.style.getPropertyValue('--message-read-inset'))
+      const b=parseFloat(chromeRoot.style.getPropertyValue('--message-read-bottom-inset'))
+      if(Number.isFinite(t)||Number.isFinite(b)){
+       return {top:Number.isFinite(t)?t:0,bottom:Number.isFinite(b)?b:0}
+      }
+     }
+     if(!cachedFallbackInsets){
+      const style=getComputedStyle(scroll)
+      cachedFallbackInsets={
+       top:parseFloat(style.getPropertyValue('--message-read-inset'))||0,
+       bottom:parseFloat(style.getPropertyValue('--message-read-bottom-inset'))||0,
+      }
+     }
+     return cachedFallbackInsets
+    }
     const release=enabled?pin(id):()=>{}
     const finish=(node:HTMLElement|null)=>{if(done)return;done=true;cancelAnimationFrame(frame);signal?.removeEventListener('abort',cancel);if(navigation.current?.cancel===cancel)navigation.current=null;release();resolve(node)}
     const cancel=()=>{if(enabled&&alive.current&&scrollRef.current)virtual.scrollToOffset(scrollRef.current.scrollTop/(scaleRef.current||1));finish(null)}
@@ -212,10 +231,10 @@ export function MessageViewport<T extends{id:string}>({items,scrollRef,apiRef,re
      const message=wrapper?.matches('[data-chat-item]')?wrapper:wrapper?.querySelector<HTMLElement>('[data-chat-item]')
      if(wrapper&&!message){finish(null);return}
      if(wrapper&&message){
-      const rect=(offset===undefined?wrapper:message).getBoundingClientRect(),box=scroll.getBoundingClientRect(),style=getComputedStyle(scroll),scale=box.height/parseFloat(style.height)||1,top=box.top+(scroll.clientTop+(offset===undefined?parseFloat(style.getPropertyValue('--message-read-inset'))||0:0))*scale,bottom=box.top+(scroll.clientTop+scroll.clientHeight-(offset===undefined?parseFloat(style.getPropertyValue('--message-read-bottom-inset'))||0:0))*scale,position=[rect.top,rect.height,scroll.scrollTop]
+      const rect=(offset===undefined?wrapper:message).getBoundingClientRect(),box=scroll.getBoundingClientRect(),insets=readScrollInsets(scroll),scale=box.height/scroll.offsetHeight||1,top=box.top+(scroll.clientTop+(offset===undefined?insets.top:0))*scale,bottom=box.top+(scroll.clientTop+scroll.clientHeight-(offset===undefined?insets.bottom:0))*scale,position=[rect.top,rect.height,scroll.scrollTop]
       stable=last&&position.every((value,index)=>Math.abs(value-last![index])<.5)?stable+1:0;last=position
       if(stable>=2){
-       const remembered=offset!==undefined&&offset<=-rect.height/scale?(parseFloat(getComputedStyle(scroll).getPropertyValue('--message-read-inset'))||0):offset
+       const remembered=offset!==undefined&&offset<=-rect.height/scale?insets.top:offset
        const inset=remembered===undefined?0:Math.min(remembered,(bottom-top)/scale-24)*scale
        const delta=block==='start'?rect.top-top-inset:block==='end'?rect.bottom-bottom:block==='center'?(rect.top+rect.bottom-top-bottom)/2:rect.top<top&&rect.bottom>bottom?0:rect.top<top?rect.top-top:rect.bottom>bottom?rect.bottom-bottom:0
        const maxScroll=Math.max(0,scroll.scrollHeight-scroll.clientHeight)

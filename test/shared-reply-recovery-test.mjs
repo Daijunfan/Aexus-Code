@@ -5,7 +5,7 @@ import path from 'node:path'
 import {fixtureCore} from './fixtures/headless-core.mjs'
 const f=await fixtureCore(),rpc=async(cmd,args={})=>{const r=await f.request(null,cmd,args);assert.ok(r.ok,r.error);return r.data}
 try{
- await rpc('group.add',{name:'Private routing'});const writer=await f.create('Writer','Private routing'),reader=await f.create('Reader','Private routing')
+ const writer=await f.create('Writer'),reader=await f.create('Reader')
  fs.writeFileSync(path.join(f.control,writer.id+'.reply.txt'),'The private answer is 359.5.')
  const group=await rpc('chat.create',{name:'Explicit publication only',members:[writer.id,reader.id]})
  const request=await rpc('chat.send',{id:group.id,text:'Calculate this and answer me privately.',mentions:[writer.id]})

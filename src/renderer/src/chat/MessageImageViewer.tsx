@@ -7,7 +7,8 @@ import {translate as uiText,useI18n} from '../i18n'
 import {Icon} from '../components/Icon'
 import {api} from '../api'
 import {revealFile} from '../file-actions'
-import {useDialogFocus} from '../office/useDialogFocus'
+import {isEmbeddedKeyInScope,useDialogFocus} from '../office/useDialogFocus'
+import {resolveScopedPortalContainer,resolveScopedRoot,useHostRuntime,usePortalContainer} from '../runtime/hostContext'
 import {isSurfaceNodeActive} from './useMessageSurfaceVisible'
 import {motionAllowed,playMessageMotion} from './surfaceMotion'
 import {emitAmbientFeedback} from './ambientFeedback'
@@ -21,6 +22,8 @@ type Gesture={kind:'pan'|'swipe';start:Point;offset:Point;time:number}|{kind:'pi
 /** One ordered gallery, bounded nearby reads, and a return transition to the selected photo. */
 export function MessageImageViewer({items:initialItems,initialIndex,initialSrc,history,origin,onClose,onReveal,onSaveToChannel,onOpenLibrary,prepareClose,readImage=readGalleryImage}:{items:GalleryImage[];initialIndex:number;initialSrc:string;history?:GalleryQuery;prepareClose?:(item:GalleryImage)=>Promise<void>;onReveal?:(image:GalleryImage)=>void;onSaveToChannel?:(image:GalleryImage)=>Promise<void>;onOpenLibrary?:()=>void;origin:(item:GalleryImage)=>HTMLButtonElement|null;onClose:()=>void;readImage?:(item:GalleryImage)=>Promise<string>}){
  useI18n()
+ const host=useHostRuntime()
+ const portalTarget=usePortalContainer()
  const overlay=useRef<HTMLDivElement>(null),viewport=useRef<HTMLDivElement>(null),photo=useRef<HTMLImageElement>(null),closing=useRef(false),entered=useRef(false),direction=useRef(0),animations=useRef(new Set<Animation>())
  const gallery=useGalleryHistory(initialItems,initialIndex,history),{images:items,index}=gallery.page
  const [zoom,setZoom]=useState(1),[offset,setOffset]=useState<Point>({x:0,y:0}),[swipe,setSwipe]=useState<Point>({x:0,y:0}),[dragging,setDragging]=useState(false),[dimensions,setDimensions]=useState(''),[attempt,setAttempt]=useState(0),[savingChannel,setSavingChannel]=useState<Record<string,boolean>>({}),[savedChannel,setSavedChannel]=useState<Record<string,boolean>>({}),[saveErrors,setSaveErrors]=useState<Record<string,string>>({}),[copiedImage,setCopiedImage]=useState(false)
@@ -38,7 +41,7 @@ export function MessageImageViewer({items:initialItems,initialIndex,initialSrc,h
    setSaveErrors(prev=>({...prev,[key]:(cause as Error).message||String(cause)}))
   }
  }
- useDialogFocus('.message-image-overlay:not([data-message-image-exit]) .message-image-dialog',true,()=>{const el=origin(items[index]);return el&&isSurfaceNodeActive(el)?el:document.createElement('span')})
+ useDialogFocus('.message-image-overlay:not([data-message-image-exit]) .message-image-dialog',true,()=>{const el=origin(items[index]);return el&&isSurfaceNodeActive(el)?el:document.createElement('span')},undefined,overlay)
  const play=(el:Element,frames:Keyframe[],duration:number,done?:()=>void)=>{let animation:Animation|undefined;animation=playMessageMotion(el,frames,duration,()=>{if(animation)animations.current.delete(animation);done?.()});if(animation)animations.current.add(animation)}
  const settle=()=>{for(const animation of animations.current)if(animation.playState==='running')animation.finish()}
  useEffect(()=>{
@@ -51,7 +54,11 @@ export function MessageImageViewer({items:initialItems,initialIndex,initialSrc,h
  const pageScale=()=>{const area=viewport.current;return area?area.getBoundingClientRect().width/area.offsetWidth:1}
  const thumbnailTransform=()=>{
   const el=photo.current,area=viewport.current,source=origin(item)?.getBoundingClientRect()
-  if(!el?.offsetWidth||!el.offsetHeight||!area?.offsetWidth||!source||source.bottom<=0||source.top>=innerHeight||source.right<=0||source.left>=innerWidth)return null
+  if(!el?.offsetWidth||!el.offsetHeight||!area?.offsetWidth||!source)return null
+  const scopeRoot=resolveScopedRoot(area)
+  const portalPositioned=portalTarget.tagName!=='BODY'&&getComputedStyle(portalTarget).position!=='static'
+  const boundsRect=scopeRoot.dataset.hostMode==='embedded'?(portalPositioned?portalTarget.getBoundingClientRect():(overlay.current?.getBoundingClientRect()??scopeRoot.getBoundingClientRect())):{left:0,top:0,right:innerWidth,bottom:innerHeight}
+  if(source.bottom<=boundsRect.top||source.top>=boundsRect.bottom||source.right<=boundsRect.left||source.left>=boundsRect.right)return null
   const box=area.getBoundingClientRect(),factor=pageScale(),x=(source.left+source.width/2-box.left-box.width/2)/factor,y=(source.top+source.height/2-box.top-box.height/2)/factor
   return `translate(${x}px,${y}px) scale(${source.width/el.offsetWidth/factor},${source.height/el.offsetHeight/factor})`
  }
@@ -62,8 +69,22 @@ export function MessageImageViewer({items:initialItems,initialIndex,initialSrc,h
    const originEl=origin(item);if(originEl&&isSurfaceNodeActive(originEl))originEl.scrollIntoView({block:'nearest',inline:'nearest',behavior:'instant'})
    if(!motionAllowed())return
    // Closing releases the real dialog immediately. Only an inert snapshot animates.
+   const nodeRect=node.getBoundingClientRect()
    const transform=thumbnailTransform(),copy=node.cloneNode(true) as HTMLDivElement,copyPhoto=copy.querySelector<HTMLImageElement>('.message-image-viewport>img:not([data-gallery-exit])')
-   copy.inert=true;copy.setAttribute('aria-hidden','true');copy.dataset.messageImageExit='true';copy.style.pointerEvents='none';document.body.append(copy)
+   const exitHost=resolveScopedPortalContainer(node)??portalTarget
+   const scopeRoot=resolveScopedRoot(node)
+   const isEmbedded=scopeRoot.dataset.hostMode==='embedded'
+   const exitHostPositioned=isEmbedded&&exitHost.tagName!=='BODY'&&getComputedStyle(exitHost).position!=='static'
+   copy.inert=true;copy.setAttribute('aria-hidden','true');copy.dataset.messageImageExit='true';copy.style.pointerEvents='none'
+   if(exitHostPositioned){
+    const exitRect=exitHost.getBoundingClientRect()
+    const scale=scopeRoot.contains(exitHost)?(parseFloat(scopeRoot.style.zoom)||parseFloat(getComputedStyle(scopeRoot).zoom)||1):(parseFloat(getComputedStyle(exitHost).zoom)||1)
+    Object.assign(copy.style,{position:'absolute',inset:'auto',left:(nodeRect.left-exitRect.left)/scale+'px',top:(nodeRect.top-exitRect.top)/scale+'px',width:nodeRect.width/scale+'px',height:nodeRect.height/scale+'px'})
+   }else{
+    const scale=parseFloat(getComputedStyle(exitHost).zoom)||1
+    Object.assign(copy.style,{position:'fixed',inset:'auto',left:nodeRect.left/scale+'px',top:nodeRect.top/scale+'px',width:nodeRect.width/scale+'px',height:nodeRect.height/scale+'px'})
+   }
+   exitHost.append(copy)
    if(copyPhoto)playMessageMotion(copyPhoto,[{transform:photo.current?getComputedStyle(photo.current).transform:'none',opacity:1},{transform:transform??`translate(${offset.x}px,${offset.y}px) scale(${zoom*.96})`,opacity:transform?1:0}],250)
    playMessageMotion(copy,[{opacity:1},{opacity:0}],250,()=>copy.remove())
   }finally{onClose();after?.()}
@@ -87,10 +108,14 @@ export function MessageImageViewer({items:initialItems,initialIndex,initialSrc,h
  useEffect(()=>{if(overlay.current)play(overlay.current,[{opacity:0},{opacity:1}],200);return()=>{for(const animation of animations.current)animation.cancel();cache.current.clear()}},[])
  useEffect(()=>{
   const key=(event:KeyboardEvent)=>{
-   if(event.key==='Escape'){event.preventDefault();event.stopImmediatePropagation();close()}
+   if(host.visible===false)return
+   const scopeRoot=host.rootElement??resolveScopedRoot(overlay.current)
+   const portalRoot=host.portalContainer??portalTarget
+   if(!isEmbeddedKeyInScope(event,scopeRoot,portalRoot,Boolean(overlay.current?.isConnected)))return
+   if(event.key==='Escape'){event.preventDefault();event.stopImmediatePropagation();void close()}
    else if(['+','=','-','0','ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Home','End'].includes(event.key)){event.preventDefault();event.stopImmediatePropagation();if(event.key==='0')changeZoom(1);else if(event.key==='Home'||event.key==='End')navigate(event.key==='Home'?'first':'last');else if(event.key==='-'||event.key==='+'||event.key==='=')changeZoom(zoom+(event.key==='-'?-.5:.5));else if(zoom===1&&(event.key==='ArrowLeft'||event.key==='ArrowRight'))navigate(event.key==='ArrowLeft'?'previous':'next');else if(zoom>1)setOffset(clampOffset({x:offset.x+(event.key==='ArrowLeft'?60:event.key==='ArrowRight'?-60:0),y:offset.y+(event.key==='ArrowUp'?60:event.key==='ArrowDown'?-60:0)}))}
   };window.addEventListener('keydown',key,true);return()=>window.removeEventListener('keydown',key,true)
- },[items,index,zoom,offset,swipe,gallery.loading,gallery.ready])
+ },[items,index,zoom,offset,swipe,gallery.loading,gallery.ready,host.visible,host.rootElement,host.portalContainer,portalTarget])
  useEffect(()=>{const area=viewport.current;if(!area)return;const wheel=(event:WheelEvent)=>{if(event.ctrlKey||event.metaKey){event.preventDefault();changeZoom(zoom+(event.deltaY<0?.25:-.25),{x:event.clientX,y:event.clientY})}else if(zoom>1){event.preventDefault();setOffset(current=>clampOffset({x:current.x-event.deltaX/pageScale(),y:current.y-event.deltaY/pageScale()}))}else if(Math.abs(event.deltaX)>Math.abs(event.deltaY)&&Math.abs(event.deltaX)>25){event.preventDefault();const now=Date.now(),quiet=now-wheelLast.current>180;wheelLast.current=now;if(quiet)navigate(event.deltaX>0?'next':'previous')}};area.addEventListener('wheel',wheel,{passive:false});return()=>area.removeEventListener('wheel',wheel)},[items,index,zoom,offset,gallery.loading,gallery.ready])
  const pointerDown=(event:React.PointerEvent<HTMLDivElement>)=>{
   if(closing.current||event.button!==0||(event.target as HTMLElement).closest('button')||!src||event.pointerType==='mouse'&&zoom===1)return
@@ -158,5 +183,5 @@ export function MessageImageViewer({items:initialItems,initialIndex,initialSrc,h
    {items.length>1&&<nav className="message-gallery-filmstrip" aria-label={uiText('Gallery thumbnails')}>{nearby.map(({item,index:position})=>{const id=galleryKey(item),thumbName=item.name??item.path.split(/[\\/]/).at(-1)??'Photo';return <button key={id} className={position===index?'selected':''} disabled={gallery.loading&&gallery.ready} aria-current={position===index?'true':undefined} aria-label={uiText('Show image {0}: {1}',[gallery.page.offset+position+1,thumbName])} onClick={()=>navigate(position)}>{images[id]&&!errors[id]?<img src={images[id]} alt="" {...imageDragAttrs({name:thumbName,location:dragLocationFor(item),enabled:api.mode!=='web'})}/>:<Icon name="file-media"/>}<span>{gallery.page.offset+position+1}</span></button>})}</nav>}
    <footer><span>{uiText('Double-click to zoom · Drag to explore')}</span><div className="message-image-zoom" role="toolbar" aria-label={uiText('Image zoom')}><button aria-label={uiText('Zoom out')} title={uiText('Zoom out')} disabled={zoom===1||!src} onClick={()=>changeZoom(zoom-.5)}><Icon name="remove"/></button><output aria-label={uiText('Zoom level')}>{Math.round(zoom*100)}%</output><button aria-label={uiText('Zoom in')} title={uiText('Zoom in')} disabled={zoom===4||!src} onClick={()=>changeZoom(zoom+.5)}><Icon name="add"/></button><i/><button className="message-image-fit" aria-label={uiText('Fit image')} title={uiText('Fit image')} onClick={()=>changeZoom(1)}><Icon name="screen-full"/></button></div><span className="message-image-key">{gallery.page.total>1?'← → · ':''}Esc · {uiText('Close')}</span></footer>
   </section>
- </div>,document.body)
+ </div>,portalTarget)
 }

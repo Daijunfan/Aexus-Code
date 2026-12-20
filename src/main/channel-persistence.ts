@@ -9,9 +9,16 @@ let disk:DatabaseSync|undefined,mem:DatabaseSync|undefined,depth=0,loading=false
 let metadataFlushTimer:ReturnType<typeof setTimeout>|undefined
 let checkpointTimer:ReturnType<typeof setTimeout>|undefined
 const metadataDirty=new Set<string>()
-const tablePrimaryKeys=new Map<string,string>()
+const tablePrimaryKeys=new Map<string,string[]>()
 const COALESCED_TABLES=new Set(['metadata','collector_activity','collector_sync'])
-const canCoalesceDirty=()=>metadataDirty.size>0&&[...metadataDirty].every(table=>COALESCED_TABLES.has(table))
+const CASCADED_CHILDREN:Record<string,readonly string[]>={
+ channels:['channel_read_access','channel_conversation_controls','channel_access_rules','channel_storage'],
+ collectors:['collector_sync'],
+}
+// Only heartbeats and the transient view revision can wait. Source order, settings
+// and configuration revisions are user-visible writes even in the metadata table.
+const canCoalesceDirty=(memory:DatabaseSync)=>[...metadataDirty].every(table=>COALESCED_TABLES.has(table))&&
+ !prep(memory,"SELECT 1 FROM meta_dirty WHERE table_name='metadata' AND row_key<>'revision' LIMIT 1").get()
 
 function clearMetadataFlush(){if(metadataFlushTimer){clearTimeout(metadataFlushTimer);metadataFlushTimer=undefined}}
 function clearCheckpointTimer(){if(checkpointTimer){clearTimeout(checkpointTimer);checkpointTimer=undefined}}
@@ -30,6 +37,16 @@ export function flushChannelMetadataNow(memory?:DatabaseSync){
 }
 export function compactChannelDatabase(pages=200){
  schedulePassiveCheckpoint(pages)
+}
+export function checkpointChannelWal(mode:'PASSIVE'|'TRUNCATE'='TRUNCATE'):boolean{
+ if(!disk||disk.isTransaction)return false
+ try{
+  flushPendingMetadata()
+  disk.exec(`PRAGMA wal_checkpoint(${mode})`)
+  return true
+ }catch{
+  return false
+ }
 }
 export function clearDiskSourceAvatarBlobs(sourceIds:string[]){
  if(!disk||!sourceIds.length)return
@@ -80,6 +97,17 @@ function insert(target:DatabaseSync,table:string,row:Record<string,any>){
  const keys=Object.keys(row)
  prep(target,'INSERT OR REPLACE INTO '+quoted(table)+'('+keys.map(quoted).join(',')+') VALUES('+keys.map(()=>'?').join(',')+')').run(...keys.map(key=>row[key]))
 }
+function upsert(target:DatabaseSync,table:string,pks:string[],row:Record<string,any>){
+ const keys=Object.keys(row)
+ const nonPk=keys.filter(k=>!pks.includes(k))
+ const conflict=pks.map(quoted).join(',')
+ const action=nonPk.length?'DO UPDATE SET '+nonPk.map(k=>`${quoted(k)}=excluded.${quoted(k)}`).join(','):'DO NOTHING'
+ try{
+  prep(target,'INSERT INTO '+quoted(table)+'('+keys.map(quoted).join(',')+') VALUES('+keys.map(()=>'?').join(',')+') ON CONFLICT('+conflict+') '+action).run(...keys.map(key=>row[key]))
+ }catch{
+  insert(target,table,row)
+ }
+}
 export function memoryChannelDatabase(persistent:DatabaseSync){
  disk=persistent
  tablePrimaryKeys.clear()
@@ -93,8 +121,7 @@ export function memoryChannelDatabase(persistent:DatabaseSync){
  const tables=schema.filter(row=>row.type==='table')
  for(const row of tables){
   if(migrated&&CHANNEL_CONTENT_KEYS[row.name])continue
-  const limit=migrated&&(CHANNEL_CONTENT_KEYS[row.name]||row.name==='channel_user_reads')?' LIMIT '+(row.name==='channel_user_reads'?1000:384):''
-  for(const value of persistent.prepare('SELECT * FROM '+quoted(row.name)+limit).all()){
+  for(const value of persistent.prepare('SELECT * FROM '+quoted(row.name)).all()){
    insert(memory,row.name,value)
   }
  }
@@ -102,88 +129,104 @@ export function memoryChannelDatabase(persistent:DatabaseSync){
  for(const [table,key] of Object.entries(CHANNEL_CONTENT_KEYS))for(const [operation,alias] of [['INSERT','NEW'],['UPDATE','NEW'],['DELETE','OLD']]){
   memory.exec(`CREATE TEMP TRIGGER dirty_${table}_${operation} AFTER ${operation} ON ${table} BEGIN INSERT INTO content_dirty(table_name,item_key) VALUES('${table}',${alias}.${key}) ON CONFLICT(table_name,item_key) DO UPDATE SET sequence=(SELECT COALESCE(MAX(sequence),0)+1 FROM content_dirty); END;`)
  }
- // Incremental row-level dirty tracking for ALL single-PK metadata tables (replaces DELETE + full-table reinsert).
+ // Incremental row-level dirty tracking for single-PK and composite-PK metadata tables (replaces DELETE + full-table reinsert).
  memory.exec('CREATE TEMP TABLE meta_dirty(table_name TEXT NOT NULL,row_key TEXT NOT NULL,PRIMARY KEY(table_name,row_key))')
  for(const row of tables){
   if(CHANNEL_CONTENT_KEYS[row.name])continue
   const cols=memory.prepare('PRAGMA table_info('+quoted(row.name)+')').all() as {name:string;pk:number}[]
-  const pks=cols.filter(c=>Number(c.pk)>0)
-  if(pks.length===1){
-   const pk=pks[0].name
-   tablePrimaryKeys.set(row.name,pk)
-   for(const [operation,alias] of [['INSERT','NEW'],['UPDATE','NEW'],['DELETE','OLD']]){
-    const safeTrigger=`meta_dirty_${row.name.replace(/[^a-zA-Z0-9_]/g,'_')}_${operation}`
-    memory.exec(`CREATE TEMP TRIGGER ${safeTrigger} AFTER ${operation} ON ${quoted(row.name)} BEGIN INSERT INTO meta_dirty(table_name,row_key) VALUES('${row.name.replaceAll("'","''")}',CAST(${alias}.${quoted(pk)} AS TEXT)) ON CONFLICT(table_name,row_key) DO NOTHING; END;`)
-   }
+  const pks=cols.filter(c=>Number(c.pk)>0).sort((a,b)=>Number(a.pk)-Number(b.pk)).map(c=>c.name)
+  if(pks.length>=1){
+   tablePrimaryKeys.set(row.name,pks)
+   const keyExpr=(alias:string)=>pks.length===1?`CAST(${alias}.${quoted(pks[0])} AS TEXT)`:`json_array(${pks.map(pk=>`${alias}.${quoted(pk)}`).join(',')})`
+   const safeTable=row.name.replaceAll("'","''")
+   const trigBase=`meta_dirty_${row.name.replace(/[^a-zA-Z0-9_]/g,'_')}`
+   memory.exec(`CREATE TEMP TRIGGER ${trigBase}_INSERT AFTER INSERT ON ${quoted(row.name)} BEGIN INSERT INTO meta_dirty(table_name,row_key) VALUES('${safeTable}',${keyExpr('NEW')}) ON CONFLICT(table_name,row_key) DO NOTHING; END;`)
+   memory.exec(`CREATE TEMP TRIGGER ${trigBase}_UPDATE AFTER UPDATE ON ${quoted(row.name)} BEGIN INSERT INTO meta_dirty(table_name,row_key) VALUES('${safeTable}',${keyExpr('OLD')}),('${safeTable}',${keyExpr('NEW')}) ON CONFLICT(table_name,row_key) DO NOTHING; END;`)
+   memory.exec(`CREATE TEMP TRIGGER ${trigBase}_DELETE AFTER DELETE ON ${quoted(row.name)} BEGIN INSERT INTO meta_dirty(table_name,row_key) VALUES('${safeTable}',${keyExpr('OLD')}) ON CONFLICT(table_name,row_key) DO NOTHING; END;`)
   }
  }
  persistent.exec('PRAGMA foreign_keys=OFF;')
  return memory
 }
-export function metadataMutation(memory:DatabaseSync,sql:string){
+export function metadataMutation<T>(memory:DatabaseSync,sql:string,execute:()=>T):T{
  const table=sql.match(/^\s*(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|UPDATE|DELETE\s+FROM)\s+["`]?([a-z_]+)/i)?.[1]
- if(!table||CHANNEL_CONTENT_KEYS[table]||table==='content_dirty'||table==='meta_dirty'||loading)return
- metadataDirty.add(table)
- if(depth)return
- // Coalesce high-frequency metadata/collector heartbeats on a 500ms timer, while
- // flushing user read receipts (`channel_user_reads`) and schema/config tables immediately.
- if(canCoalesceDirty()){scheduleMetadataFlush(memory);return}
- clearMetadataFlush()
- flushMetadata(memory)
+ if(memory!==mem||!table||CHANNEL_CONTENT_KEYS[table]||table==='content_dirty'||table==='meta_dirty'||loading)return execute()
+ const write=()=>{
+  const result=execute()
+  metadataDirty.add(table)
+  return result
+ }
+ return depth?write():metadataTransaction(memory,write)
 }
 function flushMetadata(memory:DatabaseSync){
  if(!disk||!metadataDirty.size)return
+ for(const parent of [...metadataDirty]){
+  const children=CASCADED_CHILDREN[parent]
+  if(!children)continue
+  for(const child of children){
+   if(!metadataDirty.has(child)&&prep(memory,'SELECT 1 FROM meta_dirty WHERE table_name=? LIMIT 1').get(child)){
+    metadataDirty.add(child)
+   }
+  }
+ }
  disk.exec('BEGIN IMMEDIATE')
  try{
   for(const table of metadataDirty){
-   const pk=tablePrimaryKeys.get(table)
-   if(pk){
+   const pks=tablePrimaryKeys.get(table)
+   if(pks&&pks.length>=1){
     const dirtyKeys=prep(memory,'SELECT row_key FROM meta_dirty WHERE table_name=?').all(table) as {row_key:string}[]
     if(dirtyKeys.length){
-     const selectMem=prep(memory,'SELECT * FROM '+quoted(table)+' WHERE CAST('+quoted(pk)+' AS TEXT)=?')
-     const deleteDisk=prep(disk,'DELETE FROM '+quoted(table)+' WHERE CAST('+quoted(pk)+' AS TEXT)=?')
+     const whereClause=pks.map(pk=>quoted(pk)+'=?').join(' AND ')
+     const selectMem=prep(memory,'SELECT * FROM '+quoted(table)+' WHERE '+whereClause)
+     const deleteDisk=prep(disk,'DELETE FROM '+quoted(table)+' WHERE '+whereClause)
+     const toUpsert:Record<string,any>[]=[]
      for(const {row_key} of dirtyKeys){
-      const row=selectMem.get(row_key) as Record<string,any>|undefined
-      if(row)insert(disk,table,row)
-      else deleteDisk.run(row_key)
+      const keyValues=pks.length===1?[row_key]:(JSON.parse(row_key) as any[])
+      const row=selectMem.get(...keyValues) as Record<string,any>|undefined
+      if(row)toUpsert.push(row)
+      else deleteDisk.run(...keyValues)
      }
-     prep(memory,'DELETE FROM meta_dirty WHERE table_name=?').run(table)
+     for(const row of toUpsert)upsert(disk,table,pks,row)
     }
     continue
    }
-   // Fallback for composite-key or keyless tables.
+   // Fallback for keyless tables.
    disk.exec('DELETE FROM '+quoted(table))
    for(const row of prep(memory,'SELECT * FROM '+quoted(table)).all())insert(disk,table,row)
   }
   disk.exec('COMMIT')
-  metadataDirty.clear()
  }catch(error){
-  disk.exec('ROLLBACK')
+  if(disk.isTransaction)disk.exec('ROLLBACK')
   throw error
  }
+ // Keep the retry keys until the disk transaction has actually succeeded.
+ for(const table of metadataDirty)prep(memory,'DELETE FROM meta_dirty WHERE table_name=?').run(table)
+ metadataDirty.clear()
 }
-export function metadataTransaction(memory:DatabaseSync,work:()=>any){
+export function metadataTransaction<T>(memory:DatabaseSync,work:()=>T):T{
  const previous=new Set(metadataDirty)
  const nested=depth>0
  const savepoint=`meta_tx_${depth}`
  if(nested)memory.exec(`SAVEPOINT ${savepoint}`)
  else memory.exec('BEGIN IMMEDIATE')
  depth++
- let value:any
  try{
-  value=work()
+  const value=work()
   if(nested)memory.exec(`RELEASE SAVEPOINT ${savepoint}`)
-  else memory.exec('COMMIT')
+  else{
+   // A failed save must not leave a new grant or revision visible in Core.
+   if(metadataDirty.size){
+    if(canCoalesceDirty(memory))scheduleMetadataFlush(memory)
+    else{flushMetadata(memory);clearMetadataFlush()}
+   }
+   memory.exec('COMMIT')
+  }
+  return value
  }catch(error){
   if(nested){try{memory.exec(`ROLLBACK TO SAVEPOINT ${savepoint}`);memory.exec(`RELEASE SAVEPOINT ${savepoint}`)}catch{}}
   else{try{memory.exec('ROLLBACK')}catch{}}
   metadataDirty.clear();for(const table of previous)metadataDirty.add(table);throw error
  }finally{depth--}
- if(!depth&&metadataDirty.size){
-  if(canCoalesceDirty())scheduleMetadataFlush(memory)
-  else{clearMetadataFlush();flushMetadata(memory)}
- }
- return value
 }
 export function hasContentChanges(memory:DatabaseSync):boolean{return !!prep(memory,'SELECT 1 FROM content_dirty LIMIT 1').get()}
 export function contentChanges(memory:DatabaseSync,limit?:number):ContentChange[]{

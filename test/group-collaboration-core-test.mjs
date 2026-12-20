@@ -13,7 +13,7 @@ try{
  const entry=path.join(temp,'daemon.cjs');await build({entryPoints:[path.join(root,'src/main/daemon.ts')],outfile:entry,bundle:true,platform:'node',format:'cjs',packages:'external',define:{__AGENTS_PROJECT_ROOT__:JSON.stringify(root)},logLevel:'silent'})
  f=await fixtureCore({},entry)
  const rpc=async(command,args={},token=null)=>{const result=await f.request(token,command,args);assert.ok(result.ok,result.error);return result.data},deny=async(command,args,token=null)=>{const r=await f.request(token,command,args);assert.equal(r.ok,false,command+' should fail');return r.error},pass=message=>{checks.push(message);console.log('PASS '+message)}
- await rpc('group.add',{name:'Project'});const a=await f.create('Alice','Project'),b=await f.create('Blake','Project'),c=await f.create('Cara','Project'),outsider=await f.create('Outside','Project'),ta=await f.token(a.id),tb=await f.token(b.id),to=await f.token(outsider.id)
+ const a=await f.create('Alice'),b=await f.create('Blake'),c=await f.create('Cara'),outsider=await f.create('Outside'),ta=await f.token(a.id),tb=await f.token(b.id),to=await f.token(outsider.id)
  const group=await rpc('chat.create',{name:'Design group',members:[a.id,b.id,c.id],ownerId:a.id,clientRequestId:'group-test'})
  await deny('chat.details',{id:group.id},to);let info=await rpc('chat.details',{id:group.id});await deny('chat.details-update',{id:group.id,patch:{description:'not allowed'},expectedRevision:info.details.revision},tb)
  await rpc('chat.post',{id:group.id,text:'ordinary update',clientMessageId:'old-message'},ta)

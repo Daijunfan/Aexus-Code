@@ -21,7 +21,7 @@
 import assert from 'node:assert/strict'
 import { performance } from 'node:perf_hooks'
 import { E2EChatsHarness } from './e2e-chats/fixtures/e2e-chats-harness.mjs'
-import { packPromptWithSkills, unpackPackedSkillsPrompt } from '../src/shared/chats-skills.ts'
+import { packPromptWithSkills, unpackPackedSkillsPrompt } from '../src/shared/bot-skills.ts'
 
 // ---------------------------------------------------------------------------
 // Part A: Pure round-trip unit checks on Skill wire-packing & escaping

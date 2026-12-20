@@ -1,11 +1,36 @@
-import {createContext,memo,useContext} from 'react'
+import { memo } from 'react'
 import '../styles/avatar-surfaces.css'
-import type {AvatarKind} from '../../../shared/office'
-import {MessageListAvatar,type MessageAvatarState} from './MessageListAvatar'
+import type { AvatarKind } from '../../../shared/office'
+import type { Engine } from '../../../shared/types'
+import { EmployeeEngineContext, MessageListAvatar, type MessageAvatarState } from './MessageListAvatar'
 
-/** Presentation state only; the employee ID keeps shared artwork from sharing task state. */
-export const CharacterActivityContext=createContext<Record<string,MessageAvatarState>>({})
-export const EmployeePortrait=memo(function EmployeePortrait({avatar,color,large=false,employeeId,state}:{avatar?:AvatarKind;color?:string;large?:boolean;employeeId?:string;state?:MessageAvatarState}){
- const activity=useContext(CharacterActivityContext)
- return <MessageListAvatar avatar={avatar} color={color} state={state??(employeeId?activity[employeeId]:undefined)??'idle'} className={`message-avatar employee-portrait${large?' large':''}`}/>
+export { EmployeeEngineContext }
+
+export const EmployeePortrait = memo(function EmployeePortrait({
+  avatar,
+  color,
+  large = false,
+  employeeId,
+  engine,
+  state,
+  className = '',
+}: {
+  avatar?: AvatarKind
+  color?: string
+  large?: boolean
+  employeeId?: string
+  engine?: Engine
+  state?: MessageAvatarState
+  className?: string
+}) {
+  return (
+    <MessageListAvatar
+      employeeId={employeeId}
+      engine={engine}
+      avatar={avatar}
+      color={color}
+      state={state ?? 'idle'}
+      className={`message-avatar employee-portrait${large ? ' large' : ''}${className ? ` ${className}` : ''}`}
+    />
+  )
 })

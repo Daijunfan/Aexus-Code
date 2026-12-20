@@ -21,6 +21,7 @@ export function beginEngineLogin(engine:string){
     if(match)value.url=match[0];emit()
   }
   const timer=setTimeout(()=>{value.state='failed';value.error='登录超时，请重新开始';terminateTree(child,true);emit()},600000)
+  timer.unref?.()
   jobs.set(value.id,{value,child,timer})
   child.stdout?.on('data',append);child.stderr?.on('data',append)
   child.once('error',error=>{clearTimeout(timer);value.state='failed';value.error=error.message;emit()})

@@ -1,4 +1,5 @@
 import {imageDimensions} from './image-dimensions'
+import {canonicalizePath,safeLstat,writeFileNoFollowSync} from './fs/path-guard'
 import fs from 'node:fs'
 import path from 'node:path'
 import {createHash,randomUUID} from 'node:crypto'
@@ -32,19 +33,43 @@ export function directoryDestination(root:string,value:string,folder=false){
 }
 
 export function workspacePath(root:string,value='.',write=false) {
+  if(typeof value==='string'&&value.includes('\0'))throw new Error('文件路径超出工作目录')
   value=directoryPath(root,value)
-  const file=path.resolve(root,value),part=path.relative(root,file)
+  if(value.includes('\0'))throw new Error('文件路径超出工作目录')
+  const resolvedRoot=path.resolve(root),file=path.resolve(resolvedRoot,value),part=path.relative(resolvedRoot,file)
   if(part==='..'||part.startsWith('..'+path.sep)||path.isAbsolute(part))throw new Error('文件路径超出工作目录')
-  let parent=file;while(!fs.existsSync(parent))parent=path.dirname(parent)
-  const real=fs.realpathSync(parent)
-  let canonicalRoot=root
+  let canonicalRoot:string
   try{
-    let rootAnchor=root,suffix=''
-    while(!fs.existsSync(rootAnchor)){suffix=path.join(path.basename(rootAnchor),suffix);rootAnchor=path.dirname(rootAnchor)}
-    canonicalRoot=suffix?path.join(fs.realpathSync(rootAnchor),suffix):fs.realpathSync(rootAnchor)
-  }catch{}
-  if(real!==canonicalRoot&&!real.startsWith(canonicalRoot+path.sep))throw new Error('软链接指向工作目录外部')
-  if(write&&(!part||part.split(path.sep).includes('.aexus-bot')))throw new Error('不能修改工作目录本身或宿主管理文件')
+    canonicalRoot=canonicalizePath(resolvedRoot)
+  }catch{
+    throw new Error('软链接指向工作目录外部')
+  }
+  const segments=part?part.split(/[\\/]+/).filter(Boolean):[]
+  if(write&&(!part||segments.some(seg=>seg.toLowerCase()==='.aexus-bot')))throw new Error('不能修改工作目录本身或宿主管理文件')
+  const rootStat=safeLstat(resolvedRoot)
+  if(rootStat?.isSymbolicLink()){
+    try{fs.realpathSync(resolvedRoot)}catch{throw new Error('软链接指向工作目录外部')}
+  }
+  let cursor=resolvedRoot
+  for(let i=0;i<segments.length;i++){
+    cursor=path.join(cursor,segments[i])
+    const lstat=safeLstat(cursor)
+    if(!lstat)break
+    if(lstat.isSymbolicLink()){
+      if(write&&i===segments.length-1)throw new Error('软链接指向工作目录外部')
+      let target:string
+      try{target=fs.realpathSync(cursor)}catch{throw new Error('软链接指向工作目录外部')}
+      if(target!==canonicalRoot&&!target.startsWith(canonicalRoot+path.sep))throw new Error('软链接指向工作目录外部')
+      if(write){
+        const relTarget=path.relative(canonicalRoot,target)
+        if(!relTarget||relTarget.split(/[\\/]+/).some(seg=>seg.toLowerCase()==='.aexus-bot'))throw new Error('不能修改工作目录本身或宿主管理文件')
+      }
+    }else{
+      let real:string
+      try{real=fs.realpathSync(cursor)}catch{throw new Error('软链接指向工作目录外部')}
+      if(real!==canonicalRoot&&!real.startsWith(canonicalRoot+path.sep))throw new Error('软链接指向工作目录外部')
+    }
+  }
   return file
 }
 const hash=(value:Buffer)=>createHash('sha256').update(value).digest('hex')
@@ -111,14 +136,27 @@ export function workspaceFiles(root:string,operation:string,args:Record<string,a
   }
   if(operation==='write') {
     if(args.hash&&(!fs.existsSync(file)||hash(fs.readFileSync(file))!==args.hash))throw new Error('文件已被其他操作修改，请重新读取后保存')
-    if(args.create&&fs.existsSync(file))throw new Error('同名文件已存在')
+    if(args.create&&safeLstat(file))throw new Error('同名文件已存在')
+    const writeSafe=(payload:string|Uint8Array)=>{
+      fs.mkdirSync(path.dirname(file),{recursive:true})
+      try{
+        writeFileNoFollowSync(file,payload,undefined,{exclusive:Boolean(args.create)})
+      }catch(err){
+        const code=(err as NodeJS.ErrnoException)?.code
+        if(code==='EEXIST')throw new Error('同名文件已存在')
+        if(code==='ELOOP')throw new Error('软链接指向工作目录外部')
+        throw err
+      }
+      invalidateWorkspacePathCache(path.dirname(file))
+      return {path:args.path,saved:true}
+    }
     if(args.contentBase64!==undefined){
       if(typeof args.contentBase64!=='string'||args.contentBase64.length>14*1024*1024)throw new Error('图片不能超过 10 MB')
       const bytes=Buffer.from(args.contentBase64,'base64')
       if(bytes.length>10*1024*1024||!imageMime(bytes))throw new Error('请选择 10 MB 以内的 PNG、JPEG、GIF 或 WebP 图片')
-      fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,bytes,{flag:args.create?'wx':'w'});invalidateWorkspacePathCache(path.dirname(file));return {path:args.path,saved:true}
+      return writeSafe(bytes)
     }
-    fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,String(args.content??''));invalidateWorkspacePathCache(path.dirname(file));return {path:args.path,saved:true}
+    return writeSafe(String(args.content??''))
   }
   if(operation==='mkdir'){fs.mkdirSync(file,{recursive:false});invalidateWorkspacePathCache(file);return {path:args.path,created:true}}
   if(operation==='move') {

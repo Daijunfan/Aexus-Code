@@ -1,18 +1,21 @@
 import {MotionStrip} from './MotionStrip'
-import {translate as uiText,useI18n,interfaceLocale,interfaceLanguage} from '../i18n'
+import {translate as uiText,useI18n} from '../i18n'
 import {useEffect,useMemo,useRef,useState,type RefObject} from 'react'
 import {useMessenger} from '../components/useMessenger'
 import {hasVisibleModalDialog} from './useMessageSurfaceVisible'
 import {Icon} from '../components/Icon'
+import {resolveScopedPortalContainer,resolveScopedRoot} from '../runtime/hostContext'
 
 function isConversationSurfaceActive(host:HTMLElement|null|undefined):boolean{
   if(!host||!host.isConnected)return false
-  if(host.closest('[hidden], [inert], [data-view-frozen="true"]'))return false
-  for(let cur:HTMLElement|null=host;cur;cur=cur.parentElement){
+  const scopedRoot=resolveScopedRoot(host)
+  if(scopedRoot.dataset.hostVisible==='false')return false
+  if(host.closest('[hidden], [inert], [data-view-frozen="true"], [data-host-visible="false"]'))return false
+  for(let cur:HTMLElement|null=host;cur&&cur!==scopedRoot.parentElement;cur=cur.parentElement){
     if(cur.style.display==='none')return false
   }
   if(host.closest('.message-view')){
-    const presentation=document.documentElement.dataset.presentation
+    const presentation=scopedRoot.dataset.presentation
     if(presentation&&presentation!=='messages')return false
   }
   return true
@@ -32,9 +35,15 @@ export function ConversationSearch({open,onOpen,items,transcript,onNavigate,onRe
   const toggle=useRef(onOpen);toggle.current=onOpen
   useEffect(()=>{
     const key=(event:KeyboardEvent)=>{
-      if(!isConversationSurfaceActive(transcript.current))return
-      if((event.metaKey||event.ctrlKey)&&event.key.toLowerCase()==='f'&&!hasVisibleModalDialog()){event.preventDefault();toggle.current(true);input.current?.select()}
-      if(open&&event.key==='Escape'&&!event.isComposing&&event.keyCode!==229&&!hasVisibleModalDialog()&&!document.querySelector('.message-image-dialog,.messenger-menu,.app-select-menu')){event.preventDefault();event.stopImmediatePropagation();toggle.current(false)}
+      const hostEl=transcript.current
+      if(!isConversationSurfaceActive(hostEl))return
+      if((event.metaKey||event.ctrlKey)&&event.key.toLowerCase()==='f'&&!hasVisibleModalDialog(undefined,hostEl)){event.preventDefault();toggle.current(true);input.current?.select()}
+      if(open&&event.key==='Escape'&&!event.isComposing&&event.keyCode!==229&&!hasVisibleModalDialog(undefined,hostEl)){
+        const scopedRoot=resolveScopedRoot(hostEl)
+        const scopedPortal=resolveScopedPortalContainer(hostEl)
+        const hasFloating=Boolean(scopedRoot.querySelector('.message-image-dialog,.messenger-menu,.app-select-menu'))||Boolean(scopedPortal&&!scopedRoot.contains(scopedPortal)&&scopedPortal.querySelector('.message-image-dialog,.messenger-menu,.app-select-menu'))
+        if(!hasFloating){event.preventDefault();event.stopImmediatePropagation();toggle.current(false)}
+      }
     }
     window.addEventListener('keydown',key,true)
     return()=>window.removeEventListener('keydown',key,true)

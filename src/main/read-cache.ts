@@ -1,10 +1,35 @@
 import fs from 'node:fs'
 
+const stampStat=(stat:fs.BigIntStats)=>`${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`
+
+export function fileVersionFromLstat(file:string,stat:fs.BigIntStats|undefined):string {
+  if(!stat)return 'missing'
+  if(!stat.isSymbolicLink())return stampStat(stat)
+  const target=fs.statSync(file,{bigint:true,throwIfNoEntry:false})
+  return target?stampStat(stat)+':'+stampStat(target):'missing'
+}
+
 /** Detect replacement, in-place edits, removals and retargeted symlinks without reading bytes. */
 export function fileVersion(file:string):string {
-  const stamp=(stat:fs.BigIntStats)=>`${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`
-  try{const stat=fs.lstatSync(file,{bigint:true});return stamp(stat)+(stat.isSymbolicLink()?':'+stamp(fs.statSync(file,{bigint:true})): '')}
-  catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return 'missing';throw error}
+  return fileVersionFromLstat(file,fs.lstatSync(file,{bigint:true,throwIfNoEntry:false}))
+}
+
+export async function fileVersionAsync(file:string):Promise<string> {
+  let stat:fs.BigIntStats
+  try{
+    stat=await fs.promises.lstat(file,{bigint:true})
+  }catch(error){
+    if((error as NodeJS.ErrnoException).code==='ENOENT')return 'missing'
+    throw error
+  }
+  if(!stat.isSymbolicLink())return stampStat(stat)
+  try{
+    const target=await fs.promises.stat(file,{bigint:true})
+    return stampStat(stat)+':'+stampStat(target)
+  }catch(error){
+    if((error as NodeJS.ErrnoException).code==='ENOENT')return 'missing'
+    throw error
+  }
 }
 
 /** Bounded derived data only. Callers must recheck authorization before consulting a cache. */
@@ -28,22 +53,22 @@ export class ReadCache<T> {
     this.bytes=0
   }
   set(key:string,version:unknown,value:T,bytes:number):void {
-    const old=this.entries.get(key)
-    if(old){this.entries.delete(key);this.bytes-=old.bytes}
+    this.delete(key)
     if(bytes<=this.maxBytes){
       this.entries.set(key,{version,value,bytes});this.bytes+=bytes
-      while(this.entries.size>this.maxEntries||this.bytes>this.maxBytes){const first=this.entries.keys().next().value!;this.bytes-=this.entries.get(first)!.bytes;this.entries.delete(first)}
+      while(this.entries.size>this.maxEntries||this.bytes>this.maxBytes)this.delete(this.entries.keys().next().value!)
     }
   }
   get(key:string,version:unknown,load:()=>T,size:(value:T)=>number):T {
     const old=this.entries.get(key)
-    if(old){this.entries.delete(key);this.bytes-=old.bytes}
-    if(old&&old.version===version){this.entries.set(key,old);this.bytes+=old.bytes;return old.value}
-    const value=load(),bytes=size(value)
-    if(bytes<=this.maxBytes){
-      this.entries.set(key,{version,value,bytes});this.bytes+=bytes
-      while(this.entries.size>this.maxEntries||this.bytes>this.maxBytes){const first=this.entries.keys().next().value!;this.bytes-=this.entries.get(first)!.bytes;this.entries.delete(first)}
+    if(old&&old.version===version){
+      this.entries.delete(key)
+      this.entries.set(key,old)
+      return old.value
     }
+    if(old)this.delete(key)
+    const value=load()
+    this.set(key,version,value,size(value))
     return value
   }
 }

@@ -12,7 +12,7 @@ await build({entryPoints:[path.join(root,'src/main/daemon.ts')],outfile:entry,bu
 const f=await fixtureCore({},entry),checks=[],report={passed:false,checks,paidModelCalls:0,productionDataUsed:false}
 const rpc=async(command,args={},token=null)=>{const result=await f.request(token,command,args);assert.ok(result.ok,command+': '+result.error);return result.data},deny=async(command,args,token)=>{const result=await f.request(token,command,args);assert.equal(result.ok,false,command+' must reject');return result.error},note=text=>{checks.push(text);console.log('PASS '+text)}
 try{
- await f.cli('group','add','Office');const employees=[]
+ const employees=[]
  for(const role of ['employee','manager','governor','secretary'])employees.push(await f.create(role+' person','Office',role))
  const [owner,admin,member,secretary]=employees,tokens=await Promise.all(employees.map(card=>f.token(card.id)))
  const timeBundle=path.join(temp,'notice-time.cjs');await build({entryPoints:[path.join(root,'src/main/conversation-notice-time.ts')],outfile:timeBundle,bundle:true,platform:'node',format:'cjs',packages:'external',logLevel:'silent'});const {noticeRule,noticePreview}=createRequire(import.meta.url)(timeBundle)
@@ -37,7 +37,7 @@ try{
  await rpc('conversation.role',{conversation,employee:member.id,role:'admin',expectedRevision:p.revision},tokens[1]);p=await policy(tokens[1]);await rpc('conversation.role',{conversation,employee:member.id,role:'member',expectedRevision:p.revision},tokens[1])
  await deny('conversation.role',{conversation,employee:owner.id,role:'member',expectedRevision:(await policy(tokens[1])).revision},tokens[1]);await deny('conversation.role',{conversation,employee:admin.id,role:'owner',expectedRevision:(await policy(tokens[1])).revision},tokens[1]);await deny('chat.delete',{id:group.id},tokens[1])
  await deny('session.send',{employee:secretary.id,text:'Group role cannot grant Company control'},tokens[0]);await deny('schedule.create',{spec:{name:'No escalation',action:{type:'agent',employeeId:secretary.id,prompt:'Must not run'},afterSeconds:3600,enabled:false}},tokens[0])
- const outsider=await f.create('Outside secretary','Office','secretary'),outside=await f.token(outsider.id);assert.equal((await rpc('conversation.policy',{conversation},outside)).actorRole,null);assert.equal((await rpc('chat.get',{id:group.id},outside)).id,group.id)
+ const outsider=await f.create('Outside secretary','secretary'),outside=await f.token(outsider.id);assert.equal((await rpc('conversation.policy',{conversation},outside)).actorRole,null);assert.equal((await rpc('chat.get',{id:group.id},outside)).id,group.id)
  assert.equal((await rpc('chat.list',{},outside)).some(item=>item.id===group.id),true)
  note('Independent offices: Governor/Manager do not inherit group offices; Secretary has global application authority; actual Owner/Admin moderate and appoint Admins; Owner protected and Admin cannot dissolve or acquire Company/Plan authority.')
  const mute=async(memberId,muted,extra={})=>rpc('conversation.mute',{conversation,member:memberId,muted,expectedRevision:(await policy(tokens[1])).revision,...extra},tokens[1])

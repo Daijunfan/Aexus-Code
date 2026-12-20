@@ -5,7 +5,7 @@ import {fixtureCore} from './fixtures/headless-core.mjs'
 const f=await fixtureCore(),ref=id=>'employee:'+id
 const rpc=async(cmd,args={})=>{const r=await f.request(null,cmd,args);assert.ok(r.ok,r.error);return r.data}
 try{
- await f.cli('group','add','Studio');const a=await f.create('Aster','Studio'),b=await f.create('Rowan','Studio'),g=await f.create('Governor','Studio','governor')
+ const a=await f.create('Aster'),b=await f.create('Rowan'),g=await f.create('Governor','governor')
  // Native output stays Team-only; Message rows come from the published Direct ledger.
  fs.writeFileSync(path.join(f.control,a.id+'.reply.txt'),'A native answer that must stay out of Messages.')
  await f.cli('session','send','--employee',a.id,'--text','RAW_NATIVE_MESSENGER_SENTINEL');await f.until(async()=>!(await f.status(a.id)).busy,'native reply')

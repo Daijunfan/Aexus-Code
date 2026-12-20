@@ -1,13 +1,10 @@
 @layer surfaces {
   /* Core shell containers (preserved from retired office.css without mascot/room rules) */
-  button,
-  input,
-  select,
-  textarea {
+  :where(:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"]))) :where(button, input, select, textarea) {
     font: inherit;
   }
 
-  button {
+  :where(:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"]))) button {
     cursor: pointer;
   }
 
@@ -43,16 +40,12 @@
     transform: scale(0.97);
   }
 
-  button:focus-visible,
-  input:focus-visible,
-  select:focus-visible,
-  textarea:focus-visible {
+  :where(:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"]))) :where(button, input, select, textarea):focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 2px;
   }
 
-  input,
-  select {
+  :where(:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"]))) :where(input, select) {
     color: var(--fg);
   }
 
@@ -86,21 +79,10 @@
     z-index: 10;
   }
 
-  .company-brand {
-    display: flex;
-    align-items: center;
-    gap: 14px;
-    font: 600 18px/1.3 var(--font-sans);
-    letter-spacing: -0.4px;
-    color: var(--fg);
-  }
-
-  .company-brand small {
-    display: block;
-    margin-top: 5px;
-    font: 8px/1.3 var(--font-mono);
-    letter-spacing: 1.9px;
-    color: var(--fg-faint);
+  .company-header[data-embedded-toolbar="true"] {
+    -webkit-app-region: no-drag;
+    padding-left: 12px;
+    padding-right: 12px;
   }
 
   .brand-symbol {
@@ -110,13 +92,6 @@
     object-fit: contain;
     border-radius: 7px;
     flex-shrink: 0;
-  }
-
-  .company-actions {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    -webkit-app-region: no-drag;
   }
 
   .eyebrow {
@@ -397,19 +372,19 @@
     background: color-mix(in srgb, var(--accent) 72%, transparent);
   }
 
-  html[data-split-resizing="horizontal"],
-  html[data-split-resizing="horizontal"] * {
+  :is(.aexus-bot-root, :root:not([data-aexus-embedded="true"]))[data-split-resizing="horizontal"],
+  :is(.aexus-bot-root, :root:not([data-aexus-embedded="true"]))[data-split-resizing="horizontal"] * {
     cursor: col-resize !important;
     user-select: none !important;
   }
 
-  html[data-split-resizing="vertical"],
-  html[data-split-resizing="vertical"] * {
+  :is(.aexus-bot-root, :root:not([data-aexus-embedded="true"]))[data-split-resizing="vertical"],
+  :is(.aexus-bot-root, :root:not([data-aexus-embedded="true"]))[data-split-resizing="vertical"] * {
     cursor: row-resize !important;
     user-select: none !important;
   }
 
-  html[data-split-resizing] iframe {
+  :is(.aexus-bot-root, :root:not([data-aexus-embedded="true"]))[data-split-resizing] iframe {
     pointer-events: none !important;
   }
 

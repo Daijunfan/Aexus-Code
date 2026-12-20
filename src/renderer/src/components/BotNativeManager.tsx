@@ -6,6 +6,7 @@ import type {BotCatalog,NativeBotProfile,NativeBotSummary,NativeBotAction} from 
 import {api} from '../api'
 import {translate as t,useI18n} from '../i18n'
 import {useDialogFocus} from '../office/useDialogFocus'
+import {usePortalContainer} from '../runtime/hostContext'
 import {GROK_OFFICIAL_COLORS,GROK_OFFICIAL_SHAPES,resolveOfficialGrokAppearance} from '../assets/bots/grok-avatar-utils'
 import {Icon} from './Icon'
 import {GrokAvatar} from './GrokAvatar'
@@ -131,6 +132,7 @@ export function NativeBotManager({
  initialConnections?:ChatGroup[]
 }){
  const {language}=useI18n()
+ const portalContainer=usePortalContainer()
  const isZh=language==='zh-CN'
  const formId=useId(),targetOpened=useRef(false)
  const [catalog,setCatalog]=useState<BotCatalog|null>(initialCatalog??null),[connections,setConnections]=useState<(ChatGroup&{removed?:boolean})[]>(initialConnections??[]),[loading,setLoading]=useState(!initialCatalog),[error,setError]=useState(''),[notice,setNotice]=useState('')
@@ -343,6 +345,6 @@ export function NativeBotManager({
   {access&&<BotAccessDialog id={access.id} name={access.name} onClose={()=>setAccess(null)} onRefresh={onRefresh}/>}
   {local&&<BotConnectionDialog {...local} onClose={()=>setLocal(null)} onSaved={()=>{setLocal(null);void refresh();onRefresh?.()}}/>}
   {appearance&&<BotAppearanceDialog id={appearance} onClose={()=>setAppearance(null)}/>}
- </div>,document.body)}
+ </div>,portalContainer)}
  </>
 }

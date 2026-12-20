@@ -6,7 +6,8 @@ import { api } from '../api';
 import { AppSelect } from '../components/AppSelect';
 import { Icon } from '../components/Icon';
 import { useDialogFocus } from '../office/useDialogFocus';
-import { isLibrarySurfaceActive, libraryPortalRoot, lt, useI18n } from './libraryText';
+import { usePortalContainer } from '../runtime/hostContext';
+import { lt, useI18n } from './libraryText';
 
 type HostOs = 'linux' | 'macos' | 'windows';
 
@@ -94,6 +95,7 @@ export function CloudHostModal({
   onOpenAccess?: (hostId: string) => void;
 }) {
   useI18n();
+  const portalContainer = usePortalContainer();
   useDialogFocus('.cloud-host-modal-card', open);
 
   const [draft, setDraft] = useState<HostDraft>(() => (host ? hostToDraft(host) : emptyDraft()));
@@ -118,14 +120,15 @@ export function CloudHostModal({
   useEffect(() => {
     if (!open) return;
     const onKey = (event: KeyboardEvent) => {
-      if (!isLibrarySurfaceActive()) return;
+      if (event.defaultPrevented) return;
       if (event.key === 'Escape' && !event.isComposing && event.keyCode !== 229 && !saving) {
         event.preventDefault();
+        event.stopPropagation();
         onClose();
       }
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
   }, [open, saving, onClose]);
 
   if (!open) return null;
@@ -474,6 +477,6 @@ export function CloudHostModal({
         </form>
       </section>
     </div>,
-    libraryPortalRoot(),
+    portalContainer,
   );
 }

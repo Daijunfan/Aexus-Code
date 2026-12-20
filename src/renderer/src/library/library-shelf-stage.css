@@ -1,3 +1,5 @@
+@layer reset, tokens, surfaces, views;
+@layer views {
 /* Library Shelf Stage & Saved Clips styles (uses global design tokens) */
 
 .library-page-header-row {
@@ -276,4 +278,14 @@
   display: flex;
   justify-content: center;
   padding: 6px 0 30px;
+}
+
+.library-view .library-shelf-grid.is-root-shelf {
+  grid-template-columns: repeat(auto-fill, minmax(262px, 1fr));
+}
+
+.library-view .library-shelf-grid.is-root-virtualized > .library-folder-card,
+.library-view .library-list-table.is-virtualized tbody tr {
+  content-visibility: visible;
+}
 }

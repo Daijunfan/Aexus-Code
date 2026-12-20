@@ -1,4 +1,5 @@
-.channel-profile-dialog:not(.message-workspace){position:relative;width:min(410px,calc(100vw - 32px));box-sizing:border-box;padding:22px 20px 16px;border:1px solid var(--surface-border-subtle,var(--border-soft));border-radius:var(--radius-xl,20px);background:var(--surface-glass-strong,var(--bg-elev));backdrop-filter:blur(22px) saturate(165%);-webkit-backdrop-filter:blur(22px) saturate(165%);box-shadow:var(--shadow-modal),var(--surface-specular);color:var(--fg);text-align:center;max-height:calc(100vh - 40px);overflow:auto}
+@layer views {
+.channel-profile-dialog:not(.message-workspace){position:relative;width:min(410px,calc(var(--aexus-vw, var(--web-vw, 100vw)) - 32px));box-sizing:border-box;padding:22px 20px 16px;border:1px solid var(--surface-border-subtle,var(--border-soft));border-radius:var(--radius-xl,20px);background:var(--surface-glass-strong,var(--bg-elev));backdrop-filter:blur(22px) saturate(165%);-webkit-backdrop-filter:blur(22px) saturate(165%);box-shadow:var(--shadow-modal),var(--surface-specular);color:var(--fg);text-align:center;max-height:calc(var(--aexus-vh, var(--web-vh, 100dvh)) - 40px);overflow:auto}
 .channel-profile-close{position:absolute;right:12px;top:12px;display:grid;place-items:center;width:30px;height:30px;border:0;border-radius:50%;color:var(--fg-dim);background:var(--bg-alt);cursor:pointer}
 .channel-profile-avatar{display:flex;align-items:center;justify-content:center;width:64px;height:64px;margin:2px auto 10px;border-radius:50%;overflow:hidden;background:color-mix(in srgb,var(--bg-alt) 78%,transparent);border:1px solid var(--surface-border-subtle,var(--border-soft));box-shadow:0 4px 14px rgba(15,23,42,.08)}
 .channel-profile-avatar>.channel-avatar,.channel-profile-avatar>.channel-local-image{width:64px;height:64px;border-radius:50%}
@@ -17,3 +18,4 @@
 .channel-profile-dialog:not(.message-workspace) button:hover{color:var(--accent);background:var(--bg-hover)}
 .channel-profile-dialog [role=alert]{color:var(--red);font-size:12px;margin:4px 0 0}
 @media(max-width:480px){.channel-profile-dialog dl{grid-template-columns:1fr}}
+}

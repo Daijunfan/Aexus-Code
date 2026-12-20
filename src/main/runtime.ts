@@ -1,3 +1,4 @@
+import { startChatsRuntime, stopChatsRuntime } from './chats'
 import {closeConversationDownloads} from './conversation-attachments'
 import {closeWorkspacePdfs} from './workspace-pdf'
 import {startGroupRetention,stopGroupRetention} from './group-history'
@@ -7,7 +8,7 @@ import {startScriptMonitors,stopScriptMonitors} from './script-monitors'
 import {startScheduler,stopScheduler,reconcileSchedules,wakeScheduler,notifyScheduleEvent,notifySessionSchedule} from './scheduler/service'
 import {catalogReadOnly as chatStoredGroupsReadOnly,chatMessageIndex,flushAllPendingChatGroups} from './chat-group-store'
 import {startBotWorkers,stopBotWorkers} from './bot-workers'
-import {startBotRuntime,stopBotRuntime} from './bot-bridge/bot-runtime'
+import {stopBotRuntime} from './bot-bridge/bot-runtime'
 import {ensureChannelContent} from './channel-content'
 import {channelStorageSettings,closeChannelStorageTransport} from './channel-storage-transport'
 import {closeChannelStoragePool} from './channel-storage'
@@ -32,7 +33,7 @@ import {closeInstallations} from './engines/installer'
 import {closeEngineLogins} from './engines/login'
 import {exposeClaudeSdk} from './engines/claude-sdk'
 import {ensureHomeMigrated} from './home-migration'
-import {acquireRuntimeLock} from './runtime-lock'
+import {acquireRuntimeLock,acquireRuntimeLockAsync} from './runtime-lock'
 import {publishReply,beginReplyTurn,endReplyTurn,recordDirectReply,acknowledgeDirectReply} from './reply-receipts'
 import {flushAllPendingDirectMessages,setDirectEmitter,setDirectReplyHandlers,setDirectClearHandler,recordDirectReceipt} from './direct-messages'
 import {flushAllPendingTranscripts,recordNativeInput,scheduleTranscriptSave,transcriptItemsReadOnly} from './transcripts'
@@ -47,7 +48,7 @@ import {ensureCompanyLauncher,ensureEmployeeBootstrap} from './plugins/documents
 import {initializeManagement} from './management'
 import {closeTransfers} from './transfers'
 import {onPluginWindows,closePluginWindows} from './plugins/windows'
-import { getLive,sessionSnapshot,setEmitter, closeAll,revokeInvalidDelegations } from './sessions'
+import { getLive,rememberMeta,sessionSnapshot,setEmitter, closeAll,revokeInvalidDelegations } from './sessions'
 import { flushBackgroundSyncsSync } from './atomic-file'
 import { onStoreChange } from './store'
 import { onViewChange } from './presentation'
@@ -59,6 +60,7 @@ import {closeRemoteFiles} from './tunnel'
 import { conversation,markTurnEnd, markTurnStart, recordClaude, recordCodex, recordAgent, recordUser, recordOutboundReceipt, recordError } from './transcripts'
 
 const FRAME_COALESCE_MS = 16
+const CRASH_OUTCOME_WINDOW_MS = 10_000
 
 const STREAM_COALESCE_CHANNELS = new Set([
   'session:message',
@@ -136,6 +138,11 @@ export function mergeStoreChangesLossless(earlier: StoreChanges, later: StoreCha
   }
 }
 
+function storeEventRevision(storeRevision: number, changes: StoreChanges): number {
+  if (changes.revision === changes.baseRevision && changes.fields.length > 0) return 0
+  return storeRevision
+}
+
 /** Wake background schedulers and remote channel sync immediately after host resume/unlock. */
 export function wakeRuntime() {
   wakeScheduler()
@@ -144,10 +151,17 @@ export function wakeRuntime() {
   }
 }
 
+export type StartRuntimeOptions = { releaseLock?: () => void }
+export type StopRuntime = (saved?: () => void) => Promise<void>
+
 /** One event stream for the CLI, persistence, and the optional desktop shell. */
-export function startRuntime(notify: (channel: string, payload: any) => void = () => {}) {
+export function startRuntime(
+  notify: (channel: string, payload: any) => void = () => {},
+  options?: StartRuntimeOptions,
+): StopRuntime {
   ensureHomeMigrated()
-  const releaseLock=acquireRuntimeLock()
+  const releaseLock = options?.releaseLock ?? acquireRuntimeLock()
+  try {
   startChannels()
   const stopExports=startChannelExports()
   const refreshIngress=()=>void syncChannelIngress().catch(error=>{console.error('[Channel ingress]',error.message);publishEvent('channel:status',channelIngressStatus())})
@@ -158,10 +172,11 @@ export function startRuntime(notify: (channel: string, payload: any) => void = (
   setWorkerEmitter(id=>publishEvent('workers:changed',{id}))
   setChatEmitter((id,editedMessageId,messageId,kind)=>{
     publishEvent('chat:changed',{id,...(editedMessageId?{editedMessageId}:{}),...(messageId?{messageId}:{}),...(kind?{kind}:{})})
+    if(kind&&kind!=='published')return
     const lookupId=messageId??editedMessageId
     const idx=lookupId?chatMessageIndex(id):undefined
     const entry=lookupId&&idx?idx.byId.get(lookupId):undefined
-    if(entry&&!entry.deletedAt&&!entry.bot?.delivery&&(!kind||kind==='published')){
+    if(entry&&!entry.deletedAt&&!entry.bot?.delivery){
       notifyScheduleEvent({type:'message.received',conversation:'group:'+id,id:entry.id+':'+(entry.editRevision??0),messageId:entry.id,sequence:entry.sequence},entry.author.kind==='agent'?entry.author.employeeId:undefined)
     }
     if(kind==='published'&&entry&&entry.author.kind==='agent'&&!entry.notice&&!entry.deletedAt){
@@ -297,21 +312,129 @@ export function startRuntime(notify: (channel: string, payload: any) => void = (
     publishFollowerEvent(channel, payload)
   }
 
+  const isPendingSteerQueuedOrRouting = (
+    st: NonNullable<ReturnType<typeof getLive>>,
+    card: string,
+    ctx: import('../shared/chat-groups').SharedTaskContext,
+  ): boolean => {
+    if (
+      st.pendingMessages?.some(
+        (m) =>
+          m.chat &&
+          ('groupId' in m.chat && 'groupId' in ctx
+            ? m.chat.groupId === ctx.groupId && m.chat.messageId === ctx.messageId
+            : 'channelId' in m.chat &&
+              'channelId' in ctx &&
+              m.chat.channelId === ctx.channelId &&
+              m.chat.entryId === ctx.entryId),
+      )
+    ) {
+      return true
+    }
+    if ('groupId' in ctx) {
+      const msg = chatMessageIndex(ctx.groupId).byId.get(ctx.messageId)
+      const del = msg?.deliveries.find((d) => d.employeeId === card)
+      if (del && (del.status === 'pending' || del.status === 'routing' || del.status === 'queued')) return true
+    }
+    return false
+  }
+
+  const settlePendingSteeredChats = (
+    st: NonNullable<ReturnType<typeof getLive>>,
+    card: string,
+    patch: { status: 'completed' | 'failed' | 'interrupted'; error?: string; fromSessionEnd?: boolean },
+    sessionDead: boolean,
+  ) => {
+    if (!st.pendingSteeredChats?.length) return
+    const remaining: typeof st.pendingSteeredChats = []
+    for (const pendingChat of st.pendingSteeredChats) {
+      if (!sessionDead && isPendingSteerQueuedOrRouting(st, card, pendingChat)) {
+        remaining.push(pendingChat)
+        continue
+      }
+      if (patch.status === 'failed') {
+        ;(st.lastFailedSteeredChats ??= []).push(pendingChat)
+      }
+      updateChatDelivery(card, pendingChat, patch)
+    }
+    st.pendingSteeredChats = remaining.length ? remaining : undefined
+  }
+
   const broadcast = (channel: string, payload: any) => {
     const id = payload?.sessionId
     if (id) {
       const state=getLive(id),cardId=payload.cardId??state?.cardId
+      const finishingTaskId=payload?.taskId??state?.currentTask?.messageId
       if (payload && cardId && payload.cardId === undefined) payload.cardId = cardId
       if(cardId&&channel==='session:turn-start'&&state?.currentTask&&!state.privateInitialization&&!state.acknowledging)beginReplyTurn(cardId,state.currentTask.messageId)
-      if(cardId&&channel==='session:turn-start'&&!state?.privateInitialization){setManagementTask(cardId,state?.currentTask);updateChatDelivery(cardId,state?.currentTask?.chat,{status:'running',sessionId:id,taskId:state?.currentTask?.messageId})}
-      if(cardId&&['session:turn-end','session:error','session:interrupted','session:closed'].includes(channel)){
-        const deliveryPatch={status:(channel==='session:turn-end'?'completed':channel==='session:error'?'failed':'interrupted') as 'completed'|'failed'|'interrupted',...(channel==='session:error'?{error:String(payload.message)}:{})}
+      if(cardId&&channel==='session:turn-start'&&!state?.privateInitialization){
+        setManagementTask(cardId,state?.currentTask)
+        updateChatDelivery(cardId,state?.currentTask?.chat,{status:'running',sessionId:id,...(!state?.driverSendInProgress&&state?.currentTask?.messageId?{taskId:state.currentTask.messageId}:{})})
+      }
+      if(cardId&&channel==='session:result'&&payload?.success===false){
+        const errText=String(payload.error??'Engine task failed')
+        const sessionDead=Boolean(state?.ended||state?.driver.isAlive?.()===false)
+        const status:'interrupted'|'failed'=sessionDead||/aborted|interrupted/i.test(errText)?'interrupted':'failed'
+        const deliveryPatch={status,error:errText,...(sessionDead?{fromSessionEnd:true}:{}) }
         const taskId=state?.currentTask?.messageId
-        if(state&&taskId&&(state.lastTurnOutcome?.taskId!==taskId||state.lastTurnOutcome.status==='completed')){
-          state.lastTurnOutcome={taskId,status:deliveryPatch.status,...(deliveryPatch.error?{error:deliveryPatch.error}:{})}
+        if(state&&taskId&&(state.lastTurnOutcome?.taskId!==taskId||state.lastTurnOutcome?.status==='completed')){
+          state.lastTurnOutcome={taskId,status,error:errText,at:Date.now()}
         }
         if(state?.currentTask?.chat)updateChatDelivery(cardId,state.currentTask.chat,deliveryPatch)
-        if(state?.steeredChats?.length){for(const steeredChat of state.steeredChats)updateChatDelivery(cardId,steeredChat,deliveryPatch);state.steeredChats=undefined}
+        if(state){
+          if(status!=='failed')state.lastFailedSteeredChats=undefined
+          if(state.steeredChats?.length){
+            if(status==='failed')state.lastFailedSteeredChats=[...(state.lastFailedSteeredChats??[]),...state.steeredChats]
+            for(const steeredChat of state.steeredChats)updateChatDelivery(cardId,steeredChat,deliveryPatch)
+            state.steeredChats=undefined
+          }
+          settlePendingSteeredChats(state,cardId,deliveryPatch,sessionDead)
+        }
+      }
+      if(cardId&&['session:turn-end','session:error','session:interrupted','session:closed','session:end'].includes(channel)){
+        const taskId=payload?.taskId??state?.currentTask?.messageId
+        const alreadyFailedThisTurn=channel==='session:turn-end'&&Boolean(state&&state.lastTurnOutcome&&state.lastTurnOutcome.status!=='completed'&&(taskId?state.lastTurnOutcome.taskId===taskId:!state.currentTask))
+        if(!alreadyFailedThisTurn){
+          const sessionDead=channel==='session:closed'||channel==='session:end'||(channel==='session:error'&&Boolean(state?.ended||state?.driver.isAlive?.()===false))
+          const status:'completed'|'failed'|'interrupted'=channel==='session:turn-end'?'completed':channel==='session:error'&&!sessionDead?'failed':'interrupted'
+          const activeOrRecentCrash=Boolean(
+            state&&(
+              state.running||
+              state.acknowledging||
+              (taskId&&(!state.lastTurnOutcome||(state.lastTurnOutcome.taskId===taskId&&state.lastTurnOutcome.status!=='completed'&&Date.now()-(state.lastTurnOutcome.at??0)<CRASH_OUTCOME_WINDOW_MS)))
+            )
+          )
+          const deliveryPatch={
+            status,
+            ...(channel==='session:error'?{error:String(payload.message)}:channel==='session:end'||channel==='session:closed'?{error:String(payload?.message??'Employee session connection ended')}:{}),
+            ...(sessionDead&&status==='interrupted'?{fromSessionEnd:true}:{}),
+          }
+          if(state&&taskId&&(state.lastTurnOutcome?.taskId!==taskId||state.lastTurnOutcome?.status==='completed'||(status==='interrupted'&&state.lastTurnOutcome?.status==='failed'))){
+            state.lastTurnOutcome={taskId,status:deliveryPatch.status,...(deliveryPatch.error?{error:deliveryPatch.error}:{}),at:Date.now()}
+          }
+          if(status==='completed'&&state)state.lastFailedSteeredChats=undefined
+          if(state?.currentTask?.chat)updateChatDelivery(cardId,state.currentTask.chat,deliveryPatch)
+          if(state?.steeredChats?.length){
+            if(status==='failed')state.lastFailedSteeredChats=[...(state.lastFailedSteeredChats??[]),...state.steeredChats]
+            else state.lastFailedSteeredChats=undefined
+            for(const steeredChat of state.steeredChats)updateChatDelivery(cardId,steeredChat,deliveryPatch)
+            state.steeredChats=undefined
+          }else if(sessionDead&&status==='interrupted'&&state?.lastFailedSteeredChats?.length){
+            if(activeOrRecentCrash){
+              for(const steeredChat of state.lastFailedSteeredChats)updateChatDelivery(cardId,steeredChat,deliveryPatch)
+            }
+            state.lastFailedSteeredChats=undefined
+          }
+          if(state)settlePendingSteeredChats(state,cardId,deliveryPatch,sessionDead)
+        }else if(state&&state.lastTurnOutcome){
+          const fallbackPatch={status:state.lastTurnOutcome.status,...(state.lastTurnOutcome.error?{error:state.lastTurnOutcome.error}:{})}
+          if(state.steeredChats?.length){
+            if(fallbackPatch.status==='failed')state.lastFailedSteeredChats=[...(state.lastFailedSteeredChats??[]),...state.steeredChats]
+            for(const steeredChat of state.steeredChats)updateChatDelivery(cardId,steeredChat,fallbackPatch)
+            state.steeredChats=undefined
+          }
+          settlePendingSteeredChats(state,cardId,fallbackPatch,Boolean(state.ended||state.driver.isAlive?.()===false))
+        }
       }
       if(cardId&&channel==='session:turn-end'&&!state?.privateInitialization&&!state?.acknowledging&&state?.currentTask)notifySessionSchedule(cardId,state.currentTask.messageId,id)
       if(cardId&&['session:turn-end','session:interrupted','session:error','session:closed','session:end'].includes(channel))setManagementTask(cardId)
@@ -336,18 +459,26 @@ export function startRuntime(notify: (channel: string, payload: any) => void = (
         if(cardId&&task&&task.messageId===payload.taskId&&task.chat)updateChatDelivery(cardId,task.chat,{deliveredAt:Date.now()})
       }
       if (channel === 'session:turn-start') markTurnStart(id)
-      if (channel === 'session:turn-end' || channel === 'session:interrupted') markTurnEnd(id)
+      if (channel === 'session:turn-end' || channel === 'session:interrupted' || channel === 'session:end' || channel === 'session:closed') markTurnEnd(id)
       if (channel === 'session:error') recordError(id, payload.message)
       if (['session:user', 'session:turn-end', 'session:interrupted', 'session:error'].includes(channel)) scheduleTranscriptSave(id)
       if(channel==='session:turn-end'&&!conversation(id).error){const state=getLive(id);if(state&&!state.privateInitialization&&!state.acknowledging){const items=transcriptItemsReadOnly(id) as Item[];publishReply(state.cardId,items,state.currentTask?.messageId)}}
-      if(cardId&&['session:turn-end','session:interrupted','session:error','session:closed','session:end'].includes(channel)){endReplyTurn(cardId,state?.currentTask?.messageId);queueMicrotask(()=>wakeScheduler())}
+      if(cardId&&['session:turn-end','session:interrupted','session:error','session:closed','session:end'].includes(channel)){
+        endReplyTurn(cardId,finishingTaskId)
+        const liveState=getLive(id)??state
+        if(liveState&&!liveState.privateInitialization&&!liveState.acknowledging&&liveState.currentTask&&(!finishingTaskId||liveState.currentTask.messageId===finishingTaskId)){
+          liveState.currentTask=undefined
+          if(channel!=='session:closed')rememberMeta(id,{currentTask:undefined})
+        }
+        queueMicrotask(()=>wakeScheduler())
+      }
       if (channel === 'session:closed') {
         clearSessionPatchTimer(id)
         flushSessionStreamFrames(id, false)
         sessionPatchSignatures.delete(id)
         publishEvent('session:patch', { sessionId: id, cardId, closed: true })
       } else if (
-        ['session:turn-start', 'session:turn-end', 'session:interrupted', 'session:error', 'session:changed', 'session:meta', 'session:resolved', 'session:user', 'session:receipt'].includes(channel)
+        ['session:turn-start', 'session:turn-end', 'session:interrupted', 'session:error', 'session:end', 'session:changed', 'session:meta', 'session:resolved', 'session:user', 'session:receipt'].includes(channel)
       ) {
         if (SESSION_BARRIER_CHANNELS.has(channel)) {
           flushSessionStreamFrames(id, true)
@@ -369,14 +500,14 @@ export function startRuntime(notify: (channel: string, payload: any) => void = (
 
   // 16ms Leading + Trailing coalescer for store:changed with lossless StoreChanges union
   let storeFrameTimer: ReturnType<typeof setTimeout> | undefined
-  let pendingStoreEvent: { store: Store; changes: StoreChanges } | undefined
+  let pendingStoreEvent: { revision: number; changes: StoreChanges } | undefined
   const armStoreCooldown = () => {
     storeFrameTimer = setTimeout(() => {
       storeFrameTimer = undefined
       if (pendingStoreEvent) {
         const next = pendingStoreEvent
         pendingStoreEvent = undefined
-        broadcast('store:changed', { ...next.store, changes: next.changes })
+        broadcast('store:changed', { revision: next.revision, changes: next.changes })
         armStoreCooldown()
       }
     }, FRAME_COALESCE_MS)
@@ -390,23 +521,49 @@ export function startRuntime(notify: (channel: string, payload: any) => void = (
       revokeInvalidDelegations()
       pruneManagementActivity()
     }
+    const storeRevision = store.revision ?? 0
     if (!storeFrameTimer) {
-      broadcast('store:changed', { ...store, changes })
+      broadcast('store:changed', { revision: storeEventRevision(storeRevision, changes), changes })
       armStoreCooldown()
       return
     }
-    pendingStoreEvent = pendingStoreEvent
-      ? { store, changes: mergeStoreChangesLossless(pendingStoreEvent.changes, changes) }
-      : { store, changes }
+    const mergedChanges = pendingStoreEvent
+      ? mergeStoreChangesLossless(pendingStoreEvent.changes, changes)
+      : changes
+    pendingStoreEvent = {
+      revision: storeEventRevision(storeRevision, mergedChanges),
+      changes: mergedChanges,
+    }
   })
   const unwindows=onPluginWindows(windows=>broadcast('plugin:windows',windows))
   const unview = onViewChange((state,clientId) => publishEvent('view:changed',state,clientId))
-  startServer(() => {if(channelStorageSettings())void ensureChannelContent().catch(error=>console.error('[Channel storage]',error.message));startInitializations();startScheduler(broadcast);startQuestions(broadcast);startBotWorkers();void startBotRuntime().catch(error=>console.error('[Bot runtime]',error));startScriptMonitors(notifyScheduleEvent,()=>{reconcileSchedules(false);publishEvent('monitor:changed',{})});startConversationNotices(broadcast);startGroupRetention()})
+  let stoppingRuntime = false
+  let serverListening = false
+  let resolveServerListening: (() => void) | undefined
+  const serverListeningPromise = new Promise<void>((resolve) => {
+    resolveServerListening = resolve
+  })
+  startServer(() => {
+    serverListening = true
+    resolveServerListening?.()
+    if (stoppingRuntime) return
+    if(channelStorageSettings())void ensureChannelContent().catch(error=>console.error('[Channel storage]',error.message));startInitializations();startScheduler(broadcast);startQuestions(broadcast);startBotWorkers();void startChatsRuntime(publishEvent).catch(error=>console.error('[Web conversations]',error));startScriptMonitors(notifyScheduleEvent,()=>{reconcileSchedules(false);publishEvent('monitor:changed',{})});startConversationNotices(broadcast);startGroupRetention()
+  })
   return async (saved?:()=>void) => {
+    stoppingRuntime = true
     // Save guards run before teardown. After they pass, cancel every producer
     // before awaiting drains: those drains may themselves be waiting on an engine.
     await closePluginWindows()
     saved?.()
+    if (!serverListening) {
+      await Promise.race([
+        serverListeningPromise,
+        new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, 500)
+          t.unref?.()
+        }),
+      ])
+    }
     setDesktopEvent(()=>{})
     stopQuestions();stopConversationNotices();stopGroupRetention();stopExports()
     setConversationPolicyEmitter(()=>{});setConversationFilesEmitter(()=>{})
@@ -416,7 +573,7 @@ export function startRuntime(notify: (channel: string, payload: any) => void = (
       storeFrameTimer = undefined
     }
     pendingStoreEvent = undefined
-    const producers=[stopBotWorkers(),stopBotRuntime(),stopScriptMonitors(),stopInitializations(),stopScheduler()]
+    const producers=[stopBotWorkers(),stopChatsRuntime().finally(stopBotRuntime),stopScriptMonitors(),stopInitializations(),stopScheduler()]
     await Promise.all([...producers,closeWorkers(),closeAll(),closeTerminals()])
     // A producer already inside a dispatch may have opened a session while the
     // first close was in flight. No producers remain after the drain above.
@@ -444,5 +601,22 @@ export function startRuntime(notify: (channel: string, payload: any) => void = (
     await Promise.all([flushAllPendingTranscripts(), flushAllPendingChatGroups(), flushAllPendingDirectMessages()])
     flushBackgroundSyncsSync()
     setChatEmitter(()=>{});setMessengerEmitter(()=>{});setChannelsEmitter(()=>{});releaseLock()
+  }
+  } catch (error) {
+    releaseLock()
+    throw error
+  }
+}
+
+export async function startRuntimeAsync(
+  notify: (channel: string, payload: any) => void = () => {},
+): Promise<StopRuntime> {
+  ensureHomeMigrated()
+  const releaseLock = await acquireRuntimeLockAsync()
+  try {
+    return startRuntime(notify, { releaseLock })
+  } catch (error) {
+    releaseLock()
+    throw error
   }
 }

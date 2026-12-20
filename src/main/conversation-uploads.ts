@@ -1,4 +1,3 @@
-import fs from 'node:fs'
 import path from 'node:path'
 import {createHash} from 'node:crypto'
 import {APP_HOME} from '../shared/protocol'
@@ -7,27 +6,66 @@ import type {FileLocation,TransferJob} from '../shared/transfers'
 import type {FileEndpoint} from './transfers'
 import {startTransfer,getTransfer,cancelTransfer} from './transfers'
 import {conversationFileEndpoint,workspaceForMember,sharedFileIO} from './conversation-workspaces'
-import {workspaceFiles,workspacePath} from './files'
-import {fileVersion} from './read-cache'
 import {authorize,isAppAdministrator,requestContext,withCaller} from './authorization'
 import {atomicJson,readJson} from './atomic-file'
 import {downloadInfo} from './uploads'
 import {assertGroupNotMigrating} from './storage-migration'
 
 type Receipt={id:string;owner:string;fingerprint:string;conversation:string;source:FileLocation;path:string;publishedPath:string;name:string;transferId?:string;state:TransferJob['state']|'preparing'|'interrupted';bytes:number;totalBytes:number;version?:string;error?:string;createdAt:number}
+type PersistedUploadState={state:Receipt['state'];bytes:number;version?:string;error?:string;at:number}
+
+const PROGRESS_PERSIST_INTERVAL_MS=500
 const directory=path.join(APP_HOME,'conversation-uploads'),owner=()=>{const p=requestContext().principal;return p.kind==='operator'?'operator':p.employeeId}
 const hash=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)).digest('hex')
 const location=(id:string)=>{if(!/^cu_[a-f0-9]{64}$/.test(id))throw Error('Invalid shared upload ID');return path.join(directory,id+'.json')}
-const save=(job:Receipt)=>atomicJson(location(job.id),job,true)
+const isTerminalState=(state:Receipt['state'])=>!['preparing','queued','running'].includes(state)
+const activeUploads=new Map<string,Receipt>()
+const persistedUploads=new Map<string,PersistedUploadState>()
+
+function persistUpload(job:Receipt,force=false):void{
+ const terminal=isTerminalState(job.state)
+ const now=Date.now()
+ const prev=persistedUploads.get(job.id)
+ if(!force&&prev){
+  const stateChanged=job.state!==prev.state||job.version!==prev.version||job.error!==prev.error
+  const bytesChanged=job.bytes!==prev.bytes
+  if(!stateChanged&&!bytesChanged)return
+  if(!terminal&&!stateChanged&&bytesChanged&&now-prev.at<PROGRESS_PERSIST_INTERVAL_MS)return
+ }
+ // Reserve synchronous fsync + .previous rotation for terminal transitions;
+ // intermediate progress writes use non-fsync atomic renames.
+ atomicJson(location(job.id),job,terminal,terminal)
+ persistedUploads.set(job.id,{state:job.state,bytes:job.bytes,version:job.version,error:job.error,at:now})
+}
+
 const publicJob=({owner:_,fingerprint:__,transferId:___,...job}:Receipt)=>job
+
 function refresh(job:Receipt){
  if(!['preparing','queued','running'].includes(job.state))return job
- try{if(!job.transferId)throw Error('No accepted transfer');const live=getTransfer(job.transferId);job.state=live.state;job.bytes=live.bytes;job.totalBytes=live.totalBytes;job.error=live.error}
- catch{job.state='interrupted';job.error='Core restarted; this upload was not replayed. Inspect the shared file before starting a new request.'}
- save(job);return job
+ const beforeState=job.state,beforeBytes=job.bytes,beforeVersion=job.version,beforeError=job.error
+ const tracked=persistedUploads.has(job.id)
+ try{
+  if(!job.transferId)throw Error('No accepted transfer')
+  const live=getTransfer(job.transferId)
+  job.state=live.state
+  job.bytes=live.bytes
+  job.totalBytes=live.totalBytes
+  job.error=live.error
+ }catch{
+  job.state='interrupted'
+  job.error='Core restarted; this upload was not replayed. Inspect the shared file before starting a new request.'
+ }
+ if(tracked){
+  persistUpload(job)
+ }else if(job.state!==beforeState||job.bytes!==beforeBytes||job.version!==beforeVersion||job.error!==beforeError){
+  persistUpload(job,true)
+  if(isTerminalState(job.state)&&!activeUploads.has(job.id))persistedUploads.delete(job.id)
+ }
+ return job
 }
+
 export function sharedUploadStatus(args:{id:string;cancel?:boolean}){
- const job=readJson<Receipt|undefined>(location(args.id),()=>undefined)
+ const job=activeUploads.get(args.id)??readJson<Receipt|undefined>(location(args.id),()=>undefined)
  if(!job||!isAppAdministrator()&&job.owner!==owner())throw Error('Unknown shared upload for this caller')
  conversationFileEndpoint(job.conversation,job.path,true)
  if(args.cancel&&job.transferId&&['queued','running'].includes(job.state))cancelTransfer(job.transferId)
@@ -46,8 +84,8 @@ export async function uploadSharedFile(args:Record<string,any>,resolve:(ref:File
  const principal=requestContext().principal,employee=args.from.employee===undefined||args.from.employee==='self'?(principal.kind==='agent'?principal.employeeId:undefined):args.from.employee
  if(!employee||!isAppAdministrator()&&principal.kind==='agent'&&employee!==principal.employeeId)throw Error('Uploads may read only your own personal workspace')
  const target=conversationFileEndpoint(args.conversation,args.path,true),workspace=workspaceForMember(args.conversation),relative=target.path,parts=relative.split('/')
- if(!relative||parts.some(p=>p==='.aexus-bot'||p.startsWith('.agents-transfer-'))||workspace.members.some(member=>member.directory===relative))throw Error('Choose a file, not a managed member workspace')
- const id='cu_'+hash([owner(),args.clientRequestId]),fingerprint=hash([args.conversation,employee,args.from.path,relative,args.expectedVersion??null]),previous=readJson<Receipt|undefined>(location(id),()=>undefined)
+ if(!relative||parts.some(p=>['.aexus-bot','.margin-reader','.aexus-channel'].includes(p.toLowerCase())||p.toLowerCase().startsWith('.agents-transfer-'))||workspace.members.some(member=>member.directory===relative))throw Error('Choose a file, not a managed member workspace')
+ const id='cu_'+hash([owner(),args.clientRequestId]),fingerprint=hash([args.conversation,employee,args.from.path,relative,args.expectedVersion??null]),previous=activeUploads.get(id)??readJson<Receipt|undefined>(location(id),()=>undefined)
  if(previous){if(previous.fingerprint!==fingerprint)throw Error('Upload request ID already used with different arguments');return publicJob(refresh(previous))}
  const existing=await sharedFileIO(target,'copy-info',{path:relative}),version=existing.version??'missing'
  if(existing.exists&&(!existing.regular||existing.symlink))throw Error('Only a regular shared file can be replaced')
@@ -58,7 +96,7 @@ export async function uploadSharedFile(args:Record<string,any>,resolve:(ref:File
  const sourceInfo=await downloadInfo(source)
  if(sourceInfo.bytes>2*1024*1024*1024)throw Error('Files must be at most 2 GiB')
  // A remote preflight yields; a concurrent retry may already have accepted this key.
- const accepted=readJson<Receipt|undefined>(location(id),()=>undefined)
+ const accepted=activeUploads.get(id)??readJson<Receipt|undefined>(location(id),()=>undefined)
  if(accepted){if(accepted.fingerprint!==fingerprint)throw Error('Upload request ID already used with different arguments');return publicJob(refresh(accepted))}
  conversationFileEndpoint(args.conversation,relative,true)
  if(((await sharedFileIO(conversationFileEndpoint(args.conversation,relative,true),'copy-info',{path:relative})).version??'missing')!==version)throw Error('Shared file changed during upload preflight')
@@ -73,11 +111,35 @@ export async function uploadSharedFile(args:Record<string,any>,resolve:(ref:File
   if(args.expectedVersion!==undefined?stamp!==args.expectedVersion:stamp!=='missing')throw Error('Shared file changed while uploading; the newer file was not overwritten')
   const staged=await sharedFileIO(current,'copy-info',{path:String(input.path)});if(!staged.regular||staged.symlink)throw Error('Choose a regular source file to upload')
   await sharedFileIO(current,args.expectedVersion!==undefined?'copy-replace':'copy-commit',{path:String(input.path),to:relative,...(args.expectedVersion!==undefined?{expectedVersion:args.expectedVersion}:{})})
-  job.version=(await sharedFileIO(current,'copy-info',{path:current.path})).version;save(job);return {path:relative}
+  job.version=(await sharedFileIO(current,'copy-info',{path:current.path})).version;persistUpload(job,true);return {path:relative}
  })
- save(job)
- try{const transfer=startTransfer(from,{conversation:args.conversation,path:parent},source,destination);job.transferId=transfer.id;job.state=transfer.state;save(job)}
- catch(error){job.state='failed';job.error=(error as Error).message;save(job);throw error}
- void (async()=>{while(['queued','running'].includes(job.state)){await new Promise(r=>setTimeout(r,100));const current=getTransfer(job.transferId!);job.totalBytes=current.totalBytes;refresh(job)}})().catch(error=>console.error('[Shared upload receipt]',error.message))
+ activeUploads.set(job.id,job)
+ try{
+  const transfer=startTransfer(from,{conversation:args.conversation,path:parent},source,destination)
+  job.transferId=transfer.id
+  job.state=transfer.state
+  job.bytes=transfer.bytes
+  job.totalBytes=transfer.totalBytes
+  persistUpload(job,true)
+ }catch(error){
+  activeUploads.delete(job.id)
+  job.state='failed'
+  job.error=(error as Error).message
+  persistUpload(job,true)
+  persistedUploads.delete(job.id)
+  throw error
+ }
+ void (async()=>{
+  try{
+   while(['queued','running'].includes(job.state)){
+    await new Promise(r=>setTimeout(r,100))
+    refresh(job)
+   }
+  }finally{
+   if(isTerminalState(job.state))persistUpload(job)
+   activeUploads.delete(job.id)
+   persistedUploads.delete(job.id)
+  }
+ })().catch(error=>console.error('[Shared upload receipt]',error.message))
  return publicJob(job)
 }

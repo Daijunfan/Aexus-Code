@@ -4,11 +4,25 @@ import type { LibraryDomainId } from './library-api'
 
 export type StorageCleanupMode = 'cache' | 'targets' | 'empty-dir'
 
+export type StorageDirectoryGrant = {
+  id: string
+  domain: LibraryDomainId
+  targetPath: string
+  executorEmployeeId?: string
+  mode?: StorageCleanupMode
+  paths?: string[]
+  recoverable?: boolean
+  grantedAt: number
+  expiresAt?: number
+  requestId: string
+}
+
 export type StorageApprovalRequest = {
   id: string
   revision: number
   createdAt: number
   updatedAt: number
+  expiresAt?: number
   status: 'pending' | 'approved' | 'denied' | 'executed' | 'expired'
   requestedBy: import('./management').PrincipalRef
   executorEmployeeId?: string
@@ -16,6 +30,7 @@ export type StorageApprovalRequest = {
   targetPath: string
   relativePath?: string
   mode: StorageCleanupMode
+  paths?: string[]
   recoverable: boolean
   grantScope?: 'once' | 'directory'
   reason?: string

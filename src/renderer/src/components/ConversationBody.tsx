@@ -1,4 +1,4 @@
-import {lazy,Suspense,type ReactNode} from 'react'
+import {lazy,Suspense} from 'react'
 import type {EmployeeWorkbenchProps} from './EmployeeWorkbench'
 
 const LazyEmployeeWorkbench=lazy(()=>import('./EmployeeWorkbench'))

@@ -202,14 +202,7 @@ export function fetchLibraryCatalog(
       return chatGroups;
     })
     .catch((): ChatGroupView[] => []);
-  const pChannels = api
-    .call<ChannelView[]>('channel.list', {})
-    .then((channelsRes) => {
-      const channels = Array.isArray(channelsRes) ? channelsRes : [];
-      applyPatch({ channels });
-      return channels;
-    })
-    .catch((): ChannelView[] => []);
+  const pChannels: Promise<ChannelView[]> = Promise.resolve([]);
 
   const req: Promise<LibraryCatalogSnapshot> = Promise.all([pTree, pHosts, pGroups, pChannels])
     .then(([tree, cloudHosts, chatGroups, channels]): LibraryCatalogSnapshot | Promise<LibraryCatalogSnapshot> => {

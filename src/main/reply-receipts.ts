@@ -1,8 +1,8 @@
 import {isAppAdministrator} from './application-authority'
 import {createHash} from 'node:crypto'
-import {readStore,transactStore,STORE_NO_WRITE} from './store'
+import {readStoreReadOnly,transactStore,STORE_NO_WRITE,type Store} from './store'
 import {employeeReady,type Item,type GroupReplyReference} from '../shared/types'
-import {catalog,messages,advanceGroupRead} from './chat-group-store'
+import {catalogReadOnly,messagesReadOnly,advanceGroupRead} from './chat-group-store'
 import {advanceDirectRead,directSummary} from './direct-messages'
 import type {DirectReplyReference} from '../shared/direct-messages'
 
@@ -15,8 +15,8 @@ export function endReplyTurn(employeeId:string,taskId?:string){if(!taskId||turns
 export function recordGroupReply(employeeId:string,reference:GroupReplyReference){const turn=turns.get(employeeId);if(turn)turn.groupReply=reference}
 export function recordDirectReply(employeeId:string,reference:DirectReplyReference){const turn=turns.get(employeeId);if(turn)turn.directReply=reference}
 /** Apply the group watermark to one already-read store snapshot; the caller commits once. */
-function markGroupRepliesRead(store:ReturnType<typeof readStore>,groupId:string,sequence:number,topicId?:string,exactIds?:string[]){
- const history=messages(groupId);let changed=false
+function markGroupRepliesRead(store:Store,groupId:string,sequence:number,topicId?:string,exactIds?:string[]){
+ const history=messagesReadOnly(groupId);let changed=false
  for(const card of store.sessions){const reply=card.lastReply,reference=reply?.groupReply;if(card.deleting||!reply||reply.readAt||reference?.groupId!==groupId||reference.sequence>sequence)continue
   if(!history.some(message=>message.id===reference.messageId&&message.sequence===reference.sequence&&(!topicId||(message.topicId??'general')===topicId)&&(!exactIds||exactIds.includes(message.id))&&message.author.kind==='agent'&&message.author.employeeId===card.id))continue
   card.lastReply={...reply,readAt:Date.now()};if(reply.directReply)advanceDirectRead(card.id,reply.directReply);changed=true
@@ -29,7 +29,7 @@ export function acknowledgeDirectReply(employeeId:string,reference:DirectReplyRe
   if(!card||!reply?.directReply||reply.directReply.sequence>reference.sequence)return STORE_NO_WRITE
   let changed=false
   if(!reply.readAt){card.lastReply={...reply,readAt:Date.now()};changed=true}
-  if(reply.groupReply&&catalog().groups.some(g=>g.id===reply.groupReply!.groupId)){
+  if(reply.groupReply&&catalogReadOnly().groups.some(g=>g.id===reply.groupReply!.groupId)){
    advanceGroupRead(reply.groupReply.groupId,reply.groupReply.sequence,reply.groupReply.topicId??'general')
    if(markGroupRepliesRead(store,reply.groupReply.groupId,reply.groupReply.sequence,reply.groupReply.topicId??'general'))changed=true
   }
@@ -64,7 +64,7 @@ export function publishReply(employeeId:string,items:Item[],turnKey?:string){
     const card=store.sessions.find(card=>card.id===employeeId&&!card.deleting)
     if(!card||!employeeReady(card))return STORE_NO_WRITE
     if(card.lastReply?.id===id)return STORE_NO_WRITE
-    const alreadyRead=groupReply&&catalog().groups.some(group=>group.id===groupReply.groupId&&(Math.max(group.readSequence,group.topicRead?.[groupReply.topicId??'general']??0)>=groupReply.sequence||group.readMessageIds?.includes(groupReply.messageId)))||directReply&&directSummary(employeeId).readSequence>=directReply.sequence
+    const alreadyRead=groupReply&&catalogReadOnly().groups.some(group=>group.id===groupReply.groupId&&(Math.max(group.readSequence,group.topicRead?.[groupReply.topicId??'general']??0)>=groupReply.sequence||group.readMessageIds?.includes(groupReply.messageId)))||directReply&&directSummary(employeeId).readSequence>=directReply.sequence
     card.lastReply={id,itemId:answer!.itemId,text,createdAt:Date.now(),...(groupReply?{groupReply}:{}),...(directReply?{directReply}:{}),...(alreadyRead?{readAt:Date.now()}:{})}
     return true
   })
@@ -74,15 +74,15 @@ export function publishReply(employeeId:string,items:Item[],turnKey?:string){
 export function acknowledgeReply(employeeId:string,replyId:string){
   if(!isAppAdministrator())throw Error('Only the user or Secretary may acknowledge a reply')
   if(typeof replyId!=='string'||!replyId)throw Error('replyId is required')
-  const initial=readStore(),initialCard=initial.sessions.find(card=>card.id===employeeId&&!card.deleting)
+  const initial=readStoreReadOnly(),initialCard=initial.sessions.find(card=>card.id===employeeId&&!card.deleting)
   if(!initialCard)throw Error('Unknown employee')
   if(!initialCard.lastReply||initialCard.lastReply.id!==replyId)return {acknowledged:false,replyId:initialCard.lastReply?.id}
   if(initialCard.lastReply.directReply)advanceDirectRead(employeeId,initialCard.lastReply.directReply)
   const reference=initialCard.lastReply.groupReply
-  if(reference&&catalog().groups.some(group=>group.id===reference.groupId)&&messages(reference.groupId).some(message=>message.id===reference.messageId&&message.sequence===reference.sequence&&message.author.kind==='agent'&&message.author.employeeId===employeeId)){
+  if(reference&&catalogReadOnly().groups.some(group=>group.id===reference.groupId)&&messagesReadOnly(reference.groupId).some(message=>message.id===reference.messageId&&message.sequence===reference.sequence&&message.author.kind==='agent'&&message.author.employeeId===employeeId)){
    advanceGroupRead(reference.groupId,reference.sequence,reference.topicId??'general')
    acknowledgeGroupReplies(reference.groupId,reference.sequence,reference.topicId??'general')
-   const current=readStore().sessions.find(card=>card.id===employeeId)!.lastReply!
+   const current=readStoreReadOnly().sessions.find(card=>card.id===employeeId)!.lastReply!
    return {acknowledged:true,replyId,readAt:current.readAt}
   }
   const {store}=transactStore(store=>{

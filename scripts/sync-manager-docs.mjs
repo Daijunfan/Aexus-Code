@@ -32,6 +32,7 @@ const files=new Map([['commands.json',JSON.stringify(commands,null,2)+'\n'],['AP
 if(read('docs/managers/AGENTS.md')!==read('docs/managers/CLAUDE.md'))throw Error('Manager agent instructions must match across engines')
 for(const name of files.keys())if(fs.existsSync(path.join(root,'Agents-Managers',name)))throw Error('Manager Team root must not contain documentation: '+name)
 for(const [name,content] of files){const file=path.join(destination,name);if(check){if(!fs.existsSync(file)||fs.readFileSync(file,'utf8')!==content)throw Error('Manager documentation is stale: '+name)}else fs.writeFileSync(file,content)}
-const cliFile=path.join(root,'bin/command-inputs.json'),cliContent=JSON.stringify(compileCliInputs(CLI_COMMANDS),null,2)+'\n'
+const formatCompactCliInputs=entries=>`{\n${Object.entries(entries).map(([key,val])=>`  ${JSON.stringify(key)}: ${JSON.stringify(val)}`).join(',\n')}\n}\n`
+const cliFile=path.join(root,'bin/command-inputs.json'),cliContent=formatCompactCliInputs(compileCliInputs(CLI_COMMANDS))
 if(check){if(!fs.existsSync(cliFile)||fs.readFileSync(cliFile,'utf8')!==cliContent)throw Error('CLI input contracts are stale')}else fs.writeFileSync(cliFile,cliContent)
 console.log(`${check?'Verified':'Generated'} Manager documentation and ${commands.length} CLI entries`)

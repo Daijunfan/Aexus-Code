@@ -1,3 +1,4 @@
+@layer views {
 .channel-access-dialog .message-workspace-mark > .channel-avatar {
   width: 30px;
   height: 30px;
@@ -102,7 +103,7 @@
 .channel-access-people {
   flex: 1;
   min-height: 54px;
-  max-height: min(340px, 44dvh);
+  max-height: min(340px, calc(var(--aexus-vh, var(--web-vh, 100dvh)) * 0.44));
   overflow-y: auto;
   overscroll-behavior: contain;
   border-top: 1px solid var(--surface-border-subtle, var(--border-soft));
@@ -178,4 +179,5 @@
   .channel-access-person > .message-avatar { width: 28px; height: 28px; }
   .channel-access-choices { grid-column: 2; justify-self: start; flex-wrap: wrap; }
   .channel-access-choices > button { min-height: 28px; }
+}
 }

@@ -9,6 +9,21 @@ import type {ChannelEvent,ChannelPost,ChannelMedia,ChannelDocument} from '../sha
 import type {HubAgentPresetId,HubPostSynthesis} from '../shared/hub-agent'
 import {withoutSummaryHeading} from '../shared/channel-filter'
 export const directory=path.join(APP_HOME,'channels'),mediaDirectory=path.join(directory,'media')
+export const DEFAULT_MAX_UNSAVED_POSTS_PER_CHANNEL=50_000
+let maxUnsavedPostsOverride:number|null|undefined
+export function setMaxUnsavedPostsPerChannel(cap:number|null|undefined):void{
+ maxUnsavedPostsOverride=cap
+}
+export function getMaxUnsavedPostsPerChannel():number|null{
+ if(maxUnsavedPostsOverride!==undefined)return maxUnsavedPostsOverride
+ const raw=process.env.AEXUS_BOT_MAX_UNSAVED_POSTS_PER_CHANNEL
+ if(raw!==undefined&&raw.trim()!==''){
+  const parsed=Number(raw)
+  if(Number.isSafeInteger(parsed)&&parsed>=1)return parsed
+  if(parsed===0)return null
+ }
+ return DEFAULT_MAX_UNSAVED_POSTS_PER_CHANNEL
+}
 export type Row=Record<string,any>
 export const archiveSources=new Map<string,Row>(),archiveAvatars=new Map<string,{sha256:string;name:string;mimeType:string;bytes:number}>()
 let connection:DatabaseSync|undefined,emit:(event:ChannelEvent)=>void=()=>{}
@@ -92,7 +107,8 @@ export function db(){
   CREATE INDEX IF NOT EXISTS channel_migrations_req ON channel_migrations(client_request_id);
  `);
  connection=memoryChannelDatabase(connection)
- connection.exec('UPDATE posts SET expires_at=9007199254740991 WHERE state=\'active\';UPDATE media SET expires_at=9007199254740991;')
+ statementCache.clear() // Prepared statements belong to the connection that compiled them.
+ connection.exec("UPDATE posts SET expires_at=9007199254740991 WHERE state='active' AND (expires_at IS NULL OR expires_at<=0);UPDATE media SET expires_at=9007199254740991 WHERE expires_at IS NULL OR expires_at<=0;")
  connection.exec(`
   CREATE TEMP TRIGGER IF NOT EXISTS stats_channel_insert AFTER INSERT ON channels BEGIN
    INSERT OR IGNORE INTO channel_stats(channel_id,enabled_source_count,active_post_count,saved_post_count,unread_count,updated_at) VALUES(NEW.id,0,0,0,0,NEW.created_at);
@@ -116,10 +132,26 @@ export function db(){
 export const one=(sql:string,...values:SQLInputValue[])=>stmt(sql).get(...values) as Row|undefined
 export const all=(sql:string,...values:SQLInputValue[])=>stmt(sql).all(...values) as Row[]
 export const canonicalChannelId=(id:string)=>String(one('SELECT channel_id FROM channel_aliases WHERE alias=?',id)?.channel_id??id)
-export const run=(sql:string,...values:SQLInputValue[])=>{const memory=db(),result=stmt(sql).run(...values);metadataMutation(memory,sql);return result}
+export const run=(sql:string,...values:SQLInputValue[])=>metadataMutation(db(),sql,()=>stmt(sql).run(...values))
 export const revision=(key='revision')=>Number(one('SELECT value FROM metadata WHERE key=?',key)!.value)
 export function transaction<T>(work:()=>T):T{return metadataTransaction(db(),work)}
-export function changed(kind:ChannelEvent['kind'],details:Omit<ChannelEvent,'kind'|'revision'>={}){run("UPDATE metadata SET value=CAST(value AS INTEGER)+1 WHERE key='revision'");const content=['posts','messages','reads','avatars','source-order','syntheses'].includes(kind);if(!content)run("UPDATE metadata SET value=CAST(value AS INTEGER)+1 WHERE key='config_revision'");emit({kind,revision:revision(content?'revision':'config_revision'),...details})}
+const advanceConfig=()=>run("UPDATE metadata SET value=CAST(value AS INTEGER)+1 WHERE key IN ('revision','config_revision')")
+// Save a user configuration and its collector revision together. No listener
+// should receive the change (or see a new revision) before both are durable.
+export function changeChannelConfig(kind:'sources'|'channels'|'settings',write:()=>string[]|void){
+ const channelIds=transaction(()=>{
+  const ids=write()
+  advanceConfig()
+  return ids
+ })
+ emit({kind,revision:revision('config_revision'),...(channelIds?{channelIds}:{})})
+}
+export function changed(kind:ChannelEvent['kind'],details:Omit<ChannelEvent,'kind'|'revision'>={}){
+ const content=['posts','messages','reads','avatars','source-order','syntheses'].includes(kind)
+ if(content)run("UPDATE metadata SET value=CAST(value AS INTEGER)+1 WHERE key='revision'")
+ else advanceConfig()
+ emit({kind,revision:revision(content?'revision':'config_revision'),...details})
+}
 
 const channelFailure=(message:string,code:string,status:number)=>Object.assign(Error(message),{code,status})
 const channelKey=(id:unknown)=>{if(typeof id!=='string'||!id.trim()||id!==id.trim())throw Error('Provide a valid post ID');return id}
@@ -130,17 +162,31 @@ function channelIsRemoteStorage(channelId:unknown):boolean{
  if(!row?.config)return false
  try{return JSON.parse(String(row.config))?.kind==='remote'}catch{return false}
 }
-export function projectChannelDocuments(row:Row){
+export function projectChannelDocuments(row:Row,existsCache=new Map<string,boolean>()){
+ const docs=row.remote_files&&row.remote_files!=='[]'?(JSON.parse(row.remote_files) as ChannelDocument[]):[]
+ if(!docs.length)return []
+ const importsByKey=new Map<string,string>()
+ for(const item of all('SELECT file_id,sha256,path FROM channel_file_imports WHERE post_id=?',row.id)){
+  importsByKey.set(`${item.file_id}\n${item.sha256}`,String(item.path))
+ }
+ if(!importsByKey.size)return docs
  const isRemote=channelIsRemoteStorage(row.channel_id)
- return (JSON.parse(row.remote_files??'[]') as ChannelDocument[]).map(file=>{
-  const saved=one('SELECT path FROM channel_file_imports WHERE post_id=? AND file_id=? AND sha256=?',row.id,file.id,file.sha256??'')
-  if(!saved)return file
+ const remoteLocByKey=new Map<string,string>()
+ if(isRemote){
+  const assetKeys=docs.map(file=>`file_import:${row.id}:${file.id}`)
+  for(const loc of all('SELECT asset_key,storage_rel FROM channel_asset_locations WHERE asset_key IN (SELECT value FROM json_each(?))',JSON.stringify(assetKeys))){
+   remoteLocByKey.set(String(loc.asset_key),String(loc.storage_rel))
+  }
+ }
+ const fileExists=(target:string)=>{let ok=existsCache.get(target);if(ok===undefined){ok=fs.existsSync(target);existsCache.set(target,ok)}return ok}
+ return docs.map(file=>{
+  const savedPath=importsByKey.get(`${file.id}\n${file.sha256??''}`)
+  if(!savedPath)return file
   if(isRemote){
-   const loc=one('SELECT storage_rel FROM channel_asset_locations WHERE asset_key=?',`file_import:${row.id}:${file.id}`)
-   const rel=loc?.storage_rel?String(loc.storage_rel):(path.isAbsolute(String(saved.path))?path.basename(String(saved.path)):String(saved.path))
+   const rel=remoteLocByKey.get(`file_import:${row.id}:${file.id}`)??(path.isAbsolute(savedPath)?path.basename(savedPath):savedPath)
    return {...file,savedPath:rel}
   }
-  return {...file,...(fs.existsSync(saved.path)?{savedPath:path.basename(saved.path)}:{})}
+  return {...file,...(fileExists(savedPath)?{savedPath:path.basename(savedPath)}:{})}
  })
 }
 function assembleChannelPost(row:Row,documents:ChannelDocument[],files:Row[],avatarSha256?:string):ChannelPost{
@@ -148,17 +194,10 @@ function assembleChannelPost(row:Row,documents:ChannelDocument[],files:Row[],ava
  return {...(source.telegram?{telegram:JSON.parse(source.telegram)}:{}),...(documents.length?{files:documents}:{}),...(avatarSha256?{sourceAvatar:{sourceId:source.source_id,sha256:avatarSha256}}:{}),id:source.id,sourceId:source.source_id,externalId:source.external_id,channelId:source.channel_id,appLink:formatNewsPostUri(source.channel_id,source.id),sourceName:source.source_name,plugin:source.plugin,title:source.title,body:source.body,...(source.url?{url:source.url}:{}),...(source.author_name?{authorName:source.author_name}:{}),...(source.author_url?{authorUrl:source.author_url}:{}),...(source.avatar_media_id?{avatarMediaId:source.avatar_media_id}:{}),publishedAt:source.published_at,receivedAt:source.received_at,updatedAt:source.updated_at,expiresAt:source.expires_at,contentHash:source.content_hash,saved:source.saved_at!==null,...(source.saved_at!==null?{savedAt:source.saved_at}:{}),media:files.map(channelMedia)}
 }
 export function projectChannelPost(row:Row):ChannelPost{
- const documents=projectChannelDocuments(row)
- const ids=JSON.parse(row.media_ids) as string[]
- let files:Row[]=[]
- if(ids.length===1){const single=one('SELECT * FROM media WHERE id=? AND post_id=?',ids[0],row.id);if(single)files=[single]}
- else if(ids.length>1){const byId=new Map(all('SELECT * FROM media WHERE post_id=?',row.id).map(item=>[String(item.id),item]));files=ids.map(id=>byId.get(id)).filter((value):value is Row=>!!value)}
- const avatar=one('SELECT sha256 FROM source_avatars WHERE source_id=?',row.source_id)??archiveAvatars.get(row.source_id)
- return assembleChannelPost(row,documents,files,avatar?.sha256)
+ return projectChannelPosts([row])[0]
 }
 export function projectChannelPosts(rows:Row[]):ChannelPost[]{
  if(!rows.length)return []
- if(rows.length===1)return [projectChannelPost(rows[0])]
  const mediaPostIds:string[]=[],filePostIds:string[]=[],sourceIds=new Set<string>()
  const parsedMediaIds=new Map<string,string[]>(),parsedDocs=new Map<string,ChannelDocument[]>()
  for(const row of rows){
@@ -185,15 +224,24 @@ export function projectChannelPosts(rows:Row[]):ChannelPost[]{
   for(const item of all('SELECT post_id,file_id,sha256,path FROM channel_file_imports WHERE post_id IN (SELECT value FROM json_each(?))',JSON.stringify(filePostIds))){
    importsByKey.set(`${item.post_id}\n${item.file_id}\n${item.sha256}`,String(item.path))
   }
-  const channelIds=[...new Set(rows.filter(r=>parsedDocs.get(r.id)?.length).map(r=>String(r.channel_id)))]
-  if(channelIds.length){
-   for(const st of all('SELECT channel_id,config FROM channel_storage WHERE channel_id IN (SELECT value FROM json_each(?))',JSON.stringify(channelIds))){
-    try{if(JSON.parse(String(st.config))?.kind==='remote')remoteChannels.add(String(st.channel_id))}catch{}
+  if(importsByKey.size){
+   const channelIds=[...new Set(rows.filter(r=>parsedDocs.get(r.id)?.length).map(r=>String(r.channel_id)))]
+   if(channelIds.length){
+    for(const st of all('SELECT channel_id,config FROM channel_storage WHERE channel_id IN (SELECT value FROM json_each(?))',JSON.stringify(channelIds))){
+     try{if(JSON.parse(String(st.config))?.kind==='remote')remoteChannels.add(String(st.channel_id))}catch{}
+    }
    }
-  }
-  if(remoteChannels.size){
-   for(const loc of all("SELECT asset_key,storage_rel FROM channel_asset_locations WHERE kind='file_import' AND channel_id IN (SELECT value FROM json_each(?))",JSON.stringify([...remoteChannels]))){
-    remoteLocByKey.set(String(loc.asset_key),String(loc.storage_rel))
+   if(remoteChannels.size){
+    const remoteAssetKeys:string[]=[]
+    for(const row of rows){
+     if(!remoteChannels.has(String(row.channel_id)))continue
+     for(const doc of parsedDocs.get(row.id)??[])remoteAssetKeys.push(`file_import:${row.id}:${doc.id}`)
+    }
+    if(remoteAssetKeys.length){
+     for(const loc of all('SELECT asset_key,storage_rel FROM channel_asset_locations WHERE asset_key IN (SELECT value FROM json_each(?))',JSON.stringify(remoteAssetKeys))){
+      remoteLocByKey.set(String(loc.asset_key),String(loc.storage_rel))
+     }
+    }
    }
   }
  }
@@ -223,10 +271,7 @@ export function projectChannelPosts(rows:Row[]):ChannelPost[]{
 export const postSelect='SELECT p.*,s.channel_id,s.name AS source_name,s.plugin FROM posts p JOIN sources s ON s.id=p.source_id'
 export function liveChannelPost(id:unknown){const row=one(postSelect+' WHERE p.id=?',channelKey(id));if(!row)throw channelFailure('Unknown news item','POST_NOT_FOUND',404);if(row.state!=='active'||row.saved_at===null&&row.expires_at<=Date.now())throw channelFailure('This news item was deleted or expired','POST_GONE',410);return row}
 
-/** Backfill materialized channel_stats in a single batch SQL pass on DB open/migration. */
-export function backfillChannelStats(target?:DatabaseSync,now=Date.now()):void{
- const database=target??db()
- database.prepare(`
+const BACKFILL_CHANNEL_STATS_SQL=`
   INSERT OR REPLACE INTO channel_stats(
    channel_id,enabled_source_count,active_post_count,saved_post_count,unread_count,
    first_unread_id,first_unread_kind,last_post_id,last_post_title,last_post_at,
@@ -296,35 +341,68 @@ export function backfillChannelStats(target?:DatabaseSync,now=Date.now()):void{
   LEFT JOIN post_agg pa ON pa.channel_id=c.id
   LEFT JOIN unread_agg ua ON ua.channel_id=c.id
   LEFT JOIN msg_agg ma ON ma.channel_id=c.id
- `).run(now,now,now)
+ `
+
+/** Backfill materialized channel_stats in a single batch SQL pass on DB open/migration. */
+export function backfillChannelStats(target?:DatabaseSync,now=Date.now()):void{
+ if(!target||target===connection){stmt(BACKFILL_CHANNEL_STATS_SQL).run(now,now,now);return}
+ target.prepare(BACKFILL_CHANNEL_STATS_SQL).run(now,now,now)
 }
 
-/** Recompute materialized stats for a single channel (used on head/tail removal or channel consolidation). */
-export function recomputeChannelStats(channelId:string,now=Date.now()):void{
- const src=stmt('SELECT COALESCE(SUM(CASE WHEN enabled=1 THEN 1 ELSE 0 END),0) AS n FROM sources WHERE channel_id=?').get(channelId) as Row
- const counts=stmt("SELECT COUNT(*) AS active_count,COALESCE(SUM(CASE WHEN p.saved_at IS NOT NULL THEN 1 ELSE 0 END),0) AS saved_count FROM posts p JOIN sources s ON s.id=p.source_id WHERE s.channel_id=? AND p.state='active' AND (p.saved_at IS NOT NULL OR p.expires_at>?)").get(channelId,now) as Row
- const lastPost=stmt("SELECT p.id,p.title,p.published_at,s.name AS source_name FROM posts p JOIN sources s ON s.id=p.source_id WHERE s.channel_id=? AND p.state='active' AND (p.saved_at IS NOT NULL OR p.expires_at>?) ORDER BY p.published_at DESC,p.id DESC LIMIT 1").get(channelId,now) as Row|undefined
- const unread=stmt("SELECT id,kind,COUNT(*) OVER() AS count FROM (SELECT p.id,'news' AS kind,p.published_at AS time FROM posts p JOIN sources s ON s.id=p.source_id LEFT JOIN channel_user_reads r ON r.entry_id=p.id WHERE s.channel_id=? AND p.state='active' AND (p.saved_at IS NOT NULL OR p.expires_at>?) AND r.entry_id IS NULL UNION ALL SELECT m.id,'message' AS kind,m.created_at AS time FROM channel_messages m LEFT JOIN channel_user_reads r ON r.entry_id=m.id WHERE m.channel_id=? AND json_extract(m.author,'$.kind')='agent' AND r.entry_id IS NULL) ORDER BY time ASC,id COLLATE BINARY ASC LIMIT 1").get(channelId,now,channelId) as Row|undefined
- const lastMsg=stmt('SELECT id FROM channel_messages WHERE channel_id=? ORDER BY sequence DESC LIMIT 1').get(channelId) as Row|undefined
- stmt(`INSERT OR REPLACE INTO channel_stats(
+const RECOMPUTE_CHANNEL_STATS_SQL=`
+ INSERT OR REPLACE INTO channel_stats(
   channel_id,enabled_source_count,active_post_count,saved_post_count,unread_count,
   first_unread_id,first_unread_kind,last_post_id,last_post_title,last_post_at,
   last_post_source_name,last_msg_id,updated_at
- ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
-  channelId,
-  Number(src?.n??0),
-  Number(counts?.active_count??0),
-  Number(counts?.saved_count??0),
-  Number(unread?.count??0),
-  unread?.id??null,
-  unread?.kind??null,
-  lastPost?.id??null,
-  lastPost?.title??null,
-  lastPost?.published_at??null,
-  lastPost?.source_name??null,
-  lastMsg?.id??null,
-  now
  )
+ WITH
+  active_posts AS (
+   SELECT
+    p.id,p.title,p.published_at,s.name AS source_name,
+    COUNT(*) OVER () AS active_count,
+    SUM(CASE WHEN p.saved_at IS NOT NULL THEN 1 ELSE 0 END) OVER () AS saved_count,
+    ROW_NUMBER() OVER (ORDER BY p.published_at DESC,p.id DESC) AS rn
+   FROM posts p JOIN sources s ON s.id=p.source_id
+   WHERE s.channel_id=?1 AND p.state='active' AND (p.saved_at IS NOT NULL OR p.expires_at>?2)
+  ),
+  last_post AS (
+   SELECT active_count,saved_count,id,title,published_at,source_name
+   FROM active_posts WHERE rn=1
+  ),
+  unread AS (
+   SELECT id,kind,COUNT(*) OVER () AS count
+   FROM (
+    SELECT p.id,'news' AS kind,p.published_at AS time
+    FROM posts p JOIN sources s ON s.id=p.source_id
+    LEFT JOIN channel_user_reads r ON r.entry_id=p.id
+    WHERE s.channel_id=?1 AND p.state='active' AND (p.saved_at IS NOT NULL OR p.expires_at>?2) AND r.entry_id IS NULL
+    UNION ALL
+    SELECT m.id,'message' AS kind,m.created_at AS time
+    FROM channel_messages m
+    LEFT JOIN channel_user_reads r ON r.entry_id=m.id
+    WHERE m.channel_id=?1 AND json_extract(m.author,'$.kind')='agent' AND r.entry_id IS NULL
+   )
+   ORDER BY time ASC,id COLLATE BINARY ASC LIMIT 1
+  )
+ SELECT
+  ?1,
+  COALESCE((SELECT SUM(CASE WHEN enabled=1 THEN 1 ELSE 0 END) FROM sources WHERE channel_id=?1),0),
+  COALESCE((SELECT active_count FROM last_post),0),
+  COALESCE((SELECT saved_count FROM last_post),0),
+  COALESCE((SELECT count FROM unread),0),
+  (SELECT id FROM unread),
+  (SELECT kind FROM unread),
+  (SELECT id FROM last_post),
+  (SELECT title FROM last_post),
+  (SELECT published_at FROM last_post),
+  (SELECT source_name FROM last_post),
+  (SELECT id FROM channel_messages WHERE channel_id=?1 ORDER BY sequence DESC LIMIT 1),
+  ?2
+`
+
+/** Recompute materialized stats for a single channel (used on head/tail removal or channel consolidation). */
+export function recomputeChannelStats(channelId:string,now=Date.now()):void{
+ stmt(RECOMPUTE_CHANNEL_STATS_SQL).run(channelId,now)
 }
 
 function entryTimeForStats(entryId:string,kind:string):number|null{

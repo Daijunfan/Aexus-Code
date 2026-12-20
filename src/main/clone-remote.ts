@@ -7,7 +7,7 @@ import {
   WORKSPACE_MEMORY_CANDIDATES,
   redactSecrets,
 } from './clone-context'
-import { readStore } from './store'
+import { readStoreReadOnly } from './store'
 import { remoteFiles } from './tunnel'
 
 export type RemoteMemoryFile = { relativePath: string; content: string }
@@ -69,7 +69,7 @@ function normalizeRelativeFilePath(raw: string): string {
     throw new Error('Remote context path escapes workspace')
   }
   const parts = normalized.split('/')
-  if (parts.some((part) => !part || part === '.' || part === '..' || part === '.aexus-bot')) {
+  if (parts.some((part) => !part || part === '.' || part === '..' || part.toLowerCase() === '.aexus-bot')) {
     throw new Error('Remote context path uses a forbidden segment')
   }
   return normalized
@@ -106,7 +106,7 @@ function truncateUtf8ToBytes(text: string, maxBytes: number): string {
 }
 
 function protectedHostPaths(remote: RemoteTarget): string[] {
-  const store = readStore()
+  const store = readStoreReadOnly()
   const hostPort = remote.port ?? 22
   return store.sessions
     .filter((card) => {

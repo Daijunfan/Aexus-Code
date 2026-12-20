@@ -3,6 +3,7 @@ import type {MessageQuote} from '../../../shared/message-quotes'
 import {createContext,createElement,useCallback,useContext,useEffect,useMemo,useRef,useState,useSyncExternalStore,type ReactNode} from 'react'
 import {onPluginFlush} from '../plugins'
 import {api} from '../api'
+import {useHostRuntime} from '../runtime/hostContext'
 import {consumeHubRouteTarget,useHubRouteTarget} from '../navigation/hubActivityStore'
 import {createRefreshQueue,retainEqual} from '../snapshot'
 import {DraftExternalStore,type LocalDraft} from '../state/draftStore'
@@ -23,16 +24,77 @@ function rememberedDirectory(prefix?:string):DirectoryState{
  }catch{return DEFAULT_DIRECTORY}
 }
 
+type IdleStorageJob={cancel:()=>void;flush:()=>void}
+const pendingStorageJobs=new Map<string,IdleStorageJob>()
+const lastPersistedSignatures=new Map<string,string>()
+let unloadHookInstalled=false
+
+function flushAllPendingStorageJobs(){
+ for(const job of [...pendingStorageJobs.values()])job.flush()
+}
+
+function scheduleDeferredLocalStorage(storageKey:string,signature:string,serialize:()=>string):()=>void{
+ if(lastPersistedSignatures.get(storageKey)===signature&&!pendingStorageJobs.has(storageKey)){
+  return ()=>{}
+ }
+ pendingStorageJobs.get(storageKey)?.cancel()
+ if(!unloadHookInstalled&&typeof window!=='undefined'){
+  unloadHookInstalled=true
+  window.addEventListener('pagehide',flushAllPendingStorageJobs)
+ }
+ let done=false
+ let idleId:number|undefined
+ let timerId:ReturnType<typeof setTimeout>|undefined
+ const run=()=>{
+  if(done)return
+  done=true
+  pendingStorageJobs.delete(storageKey)
+  if(lastPersistedSignatures.get(storageKey)===signature)return
+  try{
+   localStorage.setItem(storageKey,serialize())
+   lastPersistedSignatures.set(storageKey,signature)
+  }catch{}
+ }
+ const cancel=()=>{
+  if(done)return
+  done=true
+  pendingStorageJobs.delete(storageKey)
+  if(idleId!==undefined&&typeof cancelIdleCallback==='function')cancelIdleCallback(idleId)
+  if(timerId!==undefined)clearTimeout(timerId)
+ }
+ timerId=setTimeout(()=>{
+  timerId=undefined
+  if(typeof requestIdleCallback==='function'){
+   idleId=requestIdleCallback(()=>run(),{timeout:600})
+  }else{
+   run()
+  }
+ },250)
+ pendingStorageJobs.set(storageKey,{cancel,flush:()=>{if(idleId!==undefined&&typeof cancelIdleCallback==='function')cancelIdleCallback(idleId);if(timerId!==undefined)clearTimeout(timerId);run()}})
+ return cancel
+}
+
+function directorySignature(d:DirectoryState):string{
+ return `${d.scope}\u0000${d.categoryId??''}\u0000${d.query}`
+}
+
 /** Local sidebar directory state — kept out of App-root MessengerContext so category/search clicks never re-render App, HomeView, Conversation, or Library. */
 export function useMessengerDirectory(storagePrefix='aexus-bot-message-directory-'){
  const [directory,setDirectory]=useState<DirectoryState>(()=>rememberedDirectory(storagePrefix))
+ const mountedRef=useRef(false)
  const updateDirectory=useCallback((patch:Partial<DirectoryState>)=>setDirectory(previous=>{
   const next={...previous,...patch}
   return next.scope===previous.scope&&next.categoryId===previous.categoryId&&next.query===previous.query?previous:next
  }),[])
  useEffect(()=>{
-  const timer=setTimeout(()=>{try{localStorage.setItem(directoryKey(storagePrefix),JSON.stringify(directory))}catch{}},140)
-  return()=>clearTimeout(timer)
+  const key=directoryKey(storagePrefix)
+  const sig=directorySignature(directory)
+  if(!mountedRef.current){
+   mountedRef.current=true
+   lastPersistedSignatures.set(key,sig)
+   return
+  }
+  return scheduleDeferredLocalStorage(key,sig,()=>JSON.stringify(directory))
  },[directory,storagePrefix])
  return {directory,updateDirectory}
 }
@@ -61,13 +123,25 @@ type RememberedChannelView={view:'conversation'|'board'|'posts';sourceIds:string
 function useMessengerInternal(enabled:boolean){
  const [attachmentRequest,setAttachmentRequest]=useState<{id:string;conversation:string;files:File[]}|null>(null)
  const [channelViews,setChannelViews]=useState<Record<string,RememberedChannelView>>(()=>{try{const saved=JSON.parse(localStorage.getItem(directoryKey()+'-feeds')??'{}')??{};return Object.fromEntries(Object.entries(saved).map(([key,value])=>{const entry=value as RememberedChannelView&{source?:string};const cols=typeof entry.boardColumns==='number'&&Number.isInteger(entry.boardColumns)&&entry.boardColumns>=1&&entry.boardColumns<=8?entry.boardColumns:null;return [key,{view:entry.view==='posts'&&!entry.version?'board':entry.view,sourceIds:entry.sourceIds??(entry.source?[entry.source.slice(entry.source.indexOf(':')+1)]:[]),previousSourceIds:entry.previousSourceIds??[],postsScale:entry.postsScale,viewScales:entry.viewScales,boardColumns:cols,version:3}]}))}catch{return {}}})
+ const channelViewsMountedRef=useRef(false)
+ const channelViewsRevRef=useRef(0)
  useEffect(()=>{
-  const timer=setTimeout(()=>{try{localStorage.setItem(directoryKey()+'-feeds',JSON.stringify(channelViews))}catch{}},160)
-  return()=>clearTimeout(timer)
+  const key=directoryKey()+'-feeds'
+  if(!channelViewsMountedRef.current){
+   channelViewsMountedRef.current=true
+   lastPersistedSignatures.set(key,'init:0')
+   return
+  }
+  const sig='rev:'+(++channelViewsRevRef.current)
+  return scheduleDeferredLocalStorage(key,sig,()=>JSON.stringify(channelViews))
  },[channelViews])
  const rememberChannelView=useCallback((key:string,value:Partial<RememberedChannelView>)=>setChannelViews(previous=>{
   const current:RememberedChannelView=previous[key]??{view:'conversation',sourceIds:key.startsWith('source:')?[key.slice('source:'.length)]:[]}
-  return {...previous,[key]:{...current,...value,viewScales:value.viewScales?{...current.viewScales,...value.viewScales}:current.viewScales,version:3}}
+  const nextViewScales=value.viewScales?retainEqual(current.viewScales,{...current.viewScales,...value.viewScales}):current.viewScales
+  const candidate:RememberedChannelView={...current,...value,viewScales:nextViewScales,version:3}
+  const retained=retainEqual(previous[key],candidate)
+  if(retained===previous[key])return previous
+  return {...previous,[key]:retained}
  }),[])
 
  const [replyTarget,setReplyTarget]=useState<ReplyDestination|null>(null),[replyIntent,setReplyIntent]=useState<{conversation:string;source:MessageTarget;reply:MessageReply;textOnly?:boolean}|null>(null)
@@ -81,6 +155,10 @@ function useMessengerInternal(enabled:boolean){
  const draftStoreRef=useRef<DraftExternalStore|null>(null)
  if(!draftStoreRef.current)draftStoreRef.current=new DraftExternalStore()
  const draftStore=draftStoreRef.current
+ const {mode,registerDirtyCheck}=useHostRuntime()
+ useEffect(()=>{
+  if(mode==='embedded')return registerDirtyCheck(()=>Object.values(draftStore.getAll()).some(hasDraftContent))
+ },[mode,registerDirtyCheck,draftStore])
 
  const messagesListeners=useRef(new Set<()=>void>())
  const profileListeners=useRef(new Set<()=>void>())
@@ -116,7 +194,65 @@ function useMessengerInternal(enabled:boolean){
  const getDraft=useCallback((conversation:string)=>{const value=pendingDrafts.current.get(conversation);if(!value)return serverState.current.drafts[conversation];const {expectedClientMessageId:_,...draft}=value;return hasDraftContent(draft)?draft:undefined},[])
  const accept=useCallback((next:MessengerState)=>{if(next.revision>=serverState.current.revision)serverState.current=retainEqual(serverState.current,next);projectMeta();setReady(true)},[projectMeta])
  const refresh=useMemo(()=>createRefreshQueue(async()=>{try{accept(await api.call<MessengerState>('messenger.state'));setError('')}catch(cause){setError((cause as Error).message)}}),[accept])
- useEffect(()=>{if(!enabled)return;void refresh();const off=api.onEvent(event=>{if(event.channel==='client:connected')void refresh();else if(event.channel==='messenger:changed'){if(typeof event.payload?.revision==='number'&&event.payload.revision<=serverState.current.revision)return;void refresh()}});return off},[enabled,refresh])
+ const applyMessengerDelta=useCallback((payload:any):boolean=>{
+  if(!payload||typeof payload!=='object')return false
+  const rev=payload.revision
+  const cur=serverState.current
+  if(typeof rev!=='number'||rev!==cur.revision+1)return false
+  const convId=typeof payload.conversationId==='string'?payload.conversationId:typeof payload.conversation==='string'?payload.conversation:undefined
+  const convPatch=payload.conversationPatch??payload.patch
+  if(convId&&convPatch&&typeof convPatch==='object'&&!Array.isArray(convPatch)&&!payload.messageId&&!payload.draft){
+   const nextState:MessengerState={
+    ...cur,
+    revision:rev,
+    conversations:{...cur.conversations,[convId]:{...cur.conversations[convId],...convPatch}},
+   }
+   accept(nextState)
+   return true
+  }
+  if(convId&&typeof payload.messageId==='string'&&payload.messagePatch&&typeof payload.messagePatch==='object'){
+   const mKey=messageKey(convId,payload.messageId)
+   const nextState:MessengerState={
+    ...cur,
+    revision:rev,
+    messages:{...cur.messages,[mKey]:{...cur.messages[mKey],...payload.messagePatch}},
+   }
+   accept(nextState)
+   return true
+  }
+  if(typeof payload.draftKey==='string'&&('draft' in payload)){
+   const nextDrafts={...cur.drafts}
+   if(payload.draft&&hasDraftContent(payload.draft))nextDrafts[payload.draftKey]=payload.draft
+   else delete nextDrafts[payload.draftKey]
+   accept({...cur,revision:rev,drafts:nextDrafts})
+   return true
+  }
+  return false
+ },[accept])
+ useEffect(()=>{
+  if(!enabled)return
+  let coalesceTimer:ReturnType<typeof setTimeout>|undefined
+  const scheduleRefresh=()=>{
+   if(coalesceTimer)return
+   coalesceTimer=setTimeout(()=>{coalesceTimer=undefined;void refresh()},40)
+  }
+  void refresh()
+  const off=api.onEvent(event=>{
+   if(event.channel==='client:connected'){
+    clearTimeout(coalesceTimer);coalesceTimer=undefined
+    void refresh()
+   }else if(event.channel==='messenger:changed'){
+    const rev=event.payload?.revision
+    if(typeof rev==='number'&&rev<=serverState.current.revision)return
+    if(applyMessengerDelta(event.payload))return
+    scheduleRefresh()
+   }
+  })
+  return()=>{
+   off()
+   clearTimeout(coalesceTimer)
+  }
+ },[enabled,refresh,applyMessengerDelta])
  const mutate=useCallback(async(command:string,args:Record<string,unknown>)=>{try{const next=await api.call<MessengerState>(command,args);accept(next);setError('');return true}catch(cause){setError((cause as Error).message);return false}},[accept])
  const conversations=useCallback((ids:string[],patch:ConversationPreferences)=>mutate('messenger.conversation',{conversations:ids,patch}),[mutate])
  const message=useCallback((conversation:string,id:string,patch:MessagePreferences)=>mutate('messenger.message',{conversation,id,patch}),[mutate])

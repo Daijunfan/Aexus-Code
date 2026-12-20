@@ -1,3 +1,4 @@
+@layer views {
 .native-input-context { display:flex;flex-direction:column;gap:3px;min-width:0;max-width:100%;font-size:11px;line-height:1.45;color:var(--fg-dim); }
 .native-input-context-head { display:flex;align-items:center;gap:6px;min-width:0;max-width:100%; }
 .native-input-context-source { min-width:0;max-width:100%;padding:1px 6px;overflow:hidden;border:1px solid var(--border-soft);border-radius:5px;background:var(--bg-alt);color:var(--fg-dim);font:11px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;text-overflow:ellipsis;white-space:nowrap; }
@@ -15,3 +16,4 @@
 .native-task-input>summary:focus-visible{outline:2px solid var(--accent);outline-offset:3px;border-radius:4px}
 
 .direct-delivery{display:block;margin-top:5px;color:var(--fg-dim);font-size:11px}.direct-delivery[data-state=failed],.direct-delivery[data-state=interrupted]{color:var(--danger,#b74545)}.direct-delivery span{display:block;max-width:42ch;overflow-wrap:anywhere}
+}

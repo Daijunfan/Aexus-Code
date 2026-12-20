@@ -32,7 +32,7 @@ export async function assetWorkbenchFixture(application,extra={}){
   const document=Buffer.from('Original cloud document 原文'),hash=crypto.createHash('sha256').update(document).digest('hex');fs.mkdirSync(path.join(remote,hash.slice(0,2)),{recursive:true});fs.writeFileSync(path.join(remote,hash.slice(0,2),hash),document)
   const cloudPost=await rpc('channel.publish',{sourceId:source.id,externalId:'cloud-document',publishedAt:Date.now(),title:'Source document',body:'File fixture',files:[{id:'doc',name:'cloud-source.txt',mimeType:'text/plain',bytes:document.length,sha256:hash}]})
   await rpc('channel.save',{id:cloudPost.id,saved:true})
-  await rpc('assets.file',{id:'plan:exports',operation:'write',path:'weekly-review.md',content:'# Plan output',create:true})
+  await rpc('assets.file',{id:'shared',operation:'write',path:'Documents/weekly-review.md',content:'# Plan output',create:true})
   const legacy=path.join(f.env.AEXUS_BOT_HOME,'chats','media',group.id);fs.mkdirSync(legacy,{recursive:true});fs.writeFileSync(path.join(legacy,'legacy.png'),image)
   const settled=async(args={})=>{await rpc('assets.search',{refresh:true,limit:1});return f.until(async()=>{const page=await rpc('assets.search',{limit:500,...args});return !page.indexing&&page},'asset indexing')}
   return {...f,root,temp,shared,remote,rpc,a,b,remoteWorker,host,group,conversation,workspace,member,peer,source,channel,channelWorkspace,post,mediaId:upload.media.id,image,cloudPost,document,settled,close:async()=>{await f.close();fs.rmSync(temp,{recursive:true,force:true})}}

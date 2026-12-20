@@ -151,16 +151,24 @@ export const AVATAR_CATALOG=[...new Set(AVATARS.map(currentAvatar))].map(id=>{
   const nameEn=style==='chibi'?`${characterEn} · Chibi`:style==='anime'?`${characterEn} · Original`:characterEn
   return {id,name:AVATAR_LABELS[id],nameEn,characterId,character:role?.name??AVATAR_LABELS[id],characterEn,family,style,aliases,legacyIds:Object.entries(LEGACY_AVATARS).filter(([,target])=>target===id).map(([key])=>key),color:SPRITE_COLORS[id],selectable:SELECTABLE_AVATARS.some(value=>value===id)}
 })
+const descriptions=new Map(AVATAR_CATALOG.map(item=>[item.id,item]))
 export type AvatarDescription=typeof AVATAR_CATALOG[number]
 export type AvatarCatalogEntry=AvatarDescription&{enabled:boolean;status:'active'|'archived';displayId:AvatarKind;assignedCount:number;usageCount:number;inUse:boolean;revision:number}
 export function localizedAvatarName(item:Pick<AvatarDescription,'id'|'name'>&{nameEn?:string},lang?:string):string{
   if(lang==='zh-CN'||lang?.toLowerCase().startsWith('zh'))return item.name
   if(item.nameEn)return item.nameEn
-  const match=AVATAR_CATALOG.find(entry=>entry.id===item.id)
+  const match=descriptions.get(item.id)
   if(match?.nameEn)return match.nameEn
   return item.name.replace(/\s*·\s*可爱版$/,' · Chibi').replace(/\s*·\s*原作风格$/,' · Original')
 }
-const searchNames=(item:AvatarDescription)=>[item.id,item.name,item.nameEn,item.characterId,item.character,item.characterEn,...item.aliases,...item.legacyIds].flatMap(name=>[name,...styleNames[item.style].map(style=>name+style)]).map(normalize)
+const names=new Map<AvatarDescription,string[]>()
+function searchNames(item:AvatarDescription){
+  const cached=names.get(item)
+  if(cached)return cached
+  const result=[item.id,item.name,item.nameEn,item.characterId,item.character,item.characterEn,...item.aliases,...item.legacyIds].flatMap(name=>[name,...styleNames[item.style].map(style=>name+style)]).map(normalize)
+  names.set(item,result)
+  return result
+}
 export function listAvatars(options:{query?:string;style?:string;all?:boolean;enabled?:readonly AvatarKind[]}={}){
   if(options.query!==undefined&&typeof options.query!=='string')throw Error('query must be text')
   const query=normalize(options.query??''),style=styleValue(options.style)
@@ -187,7 +195,7 @@ export function resolveAvatar(input:AvatarSelection,enabled:readonly AvatarKind[
   if(!enabled.includes(currentAvatar(selected)))throw Error('Character is archived; query avatar.list --all and ask the user or Secretary to enable it with avatar.update')
   return selected
 }
-export function avatarDescription(id:AvatarKind){return AVATAR_CATALOG.find(item=>item.id===currentAvatar(id))??AVATAR_CATALOG.find(item=>item.id===DEFAULT_AVATAR)!}
+export function avatarDescription(id:AvatarKind){return descriptions.get(currentAvatar(id))!}
 export function employeeAppearance(card:{avatar?:AvatarKind;engine:string;role?:string}){
   const appearance=avatarDescription(card.avatar??(card.engine==='codex'?'robot':'cat'))
   return {avatar:appearance.id,avatarName:appearance.name,character:appearance.character,avatarStyle:appearance.style,profession:card.role??''}

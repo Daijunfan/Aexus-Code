@@ -1,9 +1,10 @@
+import { BotGroupAvatar } from './bots/BotGroupAvatar'
+import { botProviderLabel } from './BotAvatar'
 import { GroupAvatar } from './GroupAvatar'
-import { translate as uiText, useI18n } from '../i18n'
+import { interfaceLanguage, translate as uiText, useI18n } from '../i18n'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { Store } from '../../../shared/types'
 import { employeeReady } from '../../../shared/types'
-import type { ChannelView } from '../../../shared/channels'
 import { isBotChannel, type ChatGroupView } from '../../../shared/chat-groups'
 import {
   conversationKey,
@@ -19,6 +20,7 @@ import { Icon } from './Icon'
 import { MessageWorkspace } from './MessageWorkspace'
 import { api } from '../api'
 import { isImeComposing, isPrimaryModEvent } from '../utils/clientPlatform'
+import { useAvatarCatalog, useEmployeesMap } from '../state/appStore'
 
 const LAST_HUB_BOT_KEY = 'aexus.hub.lastAskBotId'
 
@@ -39,8 +41,14 @@ function rememberPreferredBotId(destination: string): void {
   } catch {}
 }
 
-export function ForwardMessageDialog({ store, groups }: { store: Store; groups: ChatGroupView[] }) {
+export function ForwardMessageDialog({ store: propStore, groups }: { store?: Store; groups: ChatGroupView[] }) {
   useI18n()
+  useAvatarCatalog()
+  const employeesMap = useEmployeesMap()
+  const sessions = useMemo(
+    () => propStore?.sessions ?? Array.from(employeesMap.values()),
+    [propStore?.sessions, employeesMap],
+  )
   const messenger = useMessenger()!
   const reply = messenger.replyTarget
   const requested = useRef(messenger.forward)
@@ -68,7 +76,7 @@ export function ForwardMessageDialog({ store, groups }: { store: Store; groups: 
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [status, setStatus] = useState<ForwardStatus | null>(null)
-  const [channelTitle, setChannelTitle] = useState<string>('')
+  const isZh = interfaceLanguage() === 'zh-CN'
 
   const latest = useRef(draft)
   const dirty = useRef(!reply && !saved)
@@ -146,26 +154,6 @@ export function ForwardMessageDialog({ store, groups }: { store: Store; groups: 
   }, [check, reply, draft.attempted])
 
   const sourceConversation = reply?.conversation ?? (draft.messages.length === 1 ? draft.messages[0]?.conversation : undefined)
-  const sourceChannelId = sourceConversation?.startsWith('channel:') ? sourceConversation.slice('channel:'.length) : ''
-
-  useEffect(() => {
-    if (!sourceChannelId) {
-      setChannelTitle('')
-      return
-    }
-    let active = true
-    void api
-      .call<ChannelView[]>('channel.list')
-      .then((list) => {
-        if (!active || !Array.isArray(list)) return
-        const found = list.find((ch) => ch.id === sourceChannelId)
-        setChannelTitle(found?.name ?? '')
-      })
-      .catch(() => {})
-    return () => {
-      active = false
-    }
-  }, [sourceChannelId])
 
   const target = draft.to ?? ''
   const locked = !reply && draft.attempted
@@ -174,7 +162,7 @@ export function ForwardMessageDialog({ store, groups }: { store: Store; groups: 
 
   const people = useMemo(() => {
     const normalizedQuery = query.toLowerCase()
-    const filtered = store.sessions.filter(
+    const filtered = sessions.filter(
       (card) =>
         !card.deleting &&
         employeeReady(card) &&
@@ -187,7 +175,7 @@ export function ForwardMessageDialog({ store, groups }: { store: Store; groups: 
       const bRank = b.id === preferredBotId ? 0 : b.managementRole === 'secretary' ? 1 : 2
       return aRank - bRank
     })
-  }, [store.sessions, reply, query, preferredBotId])
+  }, [sessions, reply, query, preferredBotId])
 
   const matchingGroups = useMemo(
     () =>
@@ -200,17 +188,21 @@ export function ForwardMessageDialog({ store, groups }: { store: Store; groups: 
     [groups, reply, query],
   )
 
+  const targetGroup = target.startsWith('group:')
+    ? groups.find((group) => target === 'group:' + group.id)
+    : undefined
+
   const targetName = target.startsWith('group:')
-    ? groups.find((group) => target === 'group:' + group.id)?.name
-    : store.sessions.find((card) => target === 'employee:' + card.id)?.title
+    ? targetGroup?.name
+    : (propStore ? propStore.sessions.find((card) => target === 'employee:' + card.id)?.title : employeesMap.get(target.slice('employee:'.length))?.title)
 
   const sourceName = sourceConversation
     ? sourceConversation.startsWith('employee:')
-      ? store.sessions.find((card) => card.id === sourceConversation.slice('employee:'.length))?.title
+      ? (propStore ? propStore.sessions.find((card) => card.id === sourceConversation.slice('employee:'.length))?.title : employeesMap.get(sourceConversation.slice('employee:'.length))?.title)
       : sourceConversation.startsWith('group:')
         ? groups.find((group) => group.id === sourceConversation.slice('group:'.length))?.name
         : sourceConversation.startsWith('channel:')
-          ? channelTitle || uiText('Channel')
+          ? uiText('Channel')
           : undefined
     : undefined
 
@@ -450,7 +442,7 @@ export function ForwardMessageDialog({ store, groups }: { store: Store; groups: 
                 aria-pressed={target === conversationKey('employee', card.id)}
                 onClick={() => update({ to: conversationKey('employee', card.id) })}
               >
-                <EmployeePortrait employeeId={card.id} avatar={card.avatar} color={card.color} />
+                <EmployeePortrait employeeId={card.id} engine={card.engine} avatar={card.avatar} color={card.color} />
                 <span>
                   <strong>{card.title}</strong>
                   <small>
@@ -460,30 +452,42 @@ export function ForwardMessageDialog({ store, groups }: { store: Store; groups: 
                 <Icon name={target === conversationKey('employee', card.id) ? 'pass-filled' : 'circle-outline'} />
               </button>
             ))}
-            {matchingGroups.map((group) => (
-              <button
-                key={group.id}
-                disabled={busy || (!!reply && images > 0 && !draft.textOnly && !reply.quote)}
-                aria-pressed={target === conversationKey('group', group.id)}
-                onClick={() => update({ to: conversationKey('group', group.id) })}
-              >
-                <GroupAvatar group={group} store={store} />
-                <span>
-                  <strong>{group.name}</strong>
-                  <small>
-                    {reply && images > 0 && !draft.textOnly && !reply.quote
-                      ? uiText('Choose a text-only quote')
-                      : uiText(
-                          group.members.length === 1
-                            ? '{0} member · Review recipients before sending'
-                            : '{0} members · Review recipients before sending',
-                          [group.members.length],
-                        )}
-                  </small>
-                </span>
-                <Icon name={target === conversationKey('group', group.id) ? 'pass-filled' : 'circle-outline'} />
-              </button>
-            ))}
+            {matchingGroups.map((group) => {
+              const cloudBotSubtitle = group.bot
+                ? `${botProviderLabel(group.bot.provider)} · ${
+                    group.bot.kind === 'group'
+                      ? isZh
+                        ? '云端群组'
+                        : 'Cloud Group'
+                      : uiText('Cloud Bot')
+                  }`
+                : null
+              return (
+                <button
+                  key={group.id}
+                  disabled={busy || (!!reply && images > 0 && !draft.textOnly && !reply.quote)}
+                  aria-pressed={target === conversationKey('group', group.id)}
+                  onClick={() => update({ to: conversationKey('group', group.id) })}
+                >
+                  {group.bot ? <BotGroupAvatar group={group} /> : <GroupAvatar group={group} store={propStore} />}
+                  <span>
+                    <strong>{group.name}</strong>
+                    <small>
+                      {reply && images > 0 && !draft.textOnly && !reply.quote
+                        ? uiText('Choose a text-only quote')
+                        : cloudBotSubtitle ??
+                          uiText(
+                            group.members.length === 1
+                              ? '{0} member · Review recipients before sending'
+                              : '{0} members · Review recipients before sending',
+                            [group.members.length],
+                          )}
+                    </small>
+                  </span>
+                  <Icon name={target === conversationKey('group', group.id) ? 'pass-filled' : 'circle-outline'} />
+                </button>
+              )
+            })}
             {!people.length && !matchingGroups.length && (
               <div className="message-destination-empty">
                 <Icon name="search" />
@@ -533,16 +537,24 @@ export function ForwardMessageDialog({ store, groups }: { store: Store; groups: 
       {!locked && (
         <p className="message-forward-note">
           {reply
-            ? uiText(
-                target.startsWith('group:')
-                  ? 'Your reply and quoted text will be visible in this group. Review the kept draft before sending.'
-                  : 'Your destination draft is kept. Nothing is sent until you review it and press Send.',
-              )
-            : target.startsWith('group:')
-              ? uiText('This sends the selected content to every current group member.')
+            ? targetGroup?.bot
+              ? isZh
+                ? '回复与引用将保留在该云端机器人会话草稿中，确认后再发送。'
+                : 'Your reply and quoted text will be kept as a draft in this Cloud Bot conversation until you press Send.'
               : uiText(
-                  'This sends the selected content to the employee’s existing conversation. Busy employees receive it in their queue.',
-                )}
+                  target.startsWith('group:')
+                    ? 'Your reply and quoted text will be visible in this group. Review the kept draft before sending.'
+                    : 'Your destination draft is kept. Nothing is sent until you review it and press Send.',
+                )
+            : targetGroup?.bot
+              ? isZh
+                ? `此操作会将所选内容发送到 ${targetGroup.name}（${botProviderLabel(targetGroup.bot.provider)} · ${targetGroup.bot.kind === 'group' ? '云端群组' : '云端机器人'}）。`
+                : `This sends the selected content to ${targetGroup.name} (${botProviderLabel(targetGroup.bot.provider)} · ${targetGroup.bot.kind === 'group' ? 'Cloud Group' : 'Cloud Bot'}).`
+              : target.startsWith('group:')
+                ? uiText('This sends the selected content to every current group member.')
+                : uiText(
+                    'This sends the selected content to the employee’s existing conversation. Busy employees receive it in their queue.',
+                  )}
         </p>
       )}
       {!reply && (

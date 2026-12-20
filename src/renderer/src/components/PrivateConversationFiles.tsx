@@ -8,6 +8,7 @@ import {translate as t,interfaceLocale,useI18n} from '../i18n'
 import {createRefreshQueue} from '../snapshot'
 import {formatMessageDateTime} from '../message-time'
 import {useDialogFocus} from '../office/useDialogFocus'
+import {usePortalContainer} from '../runtime/hostContext'
 import {MessageImageViewer,type GalleryImage} from '../chat/MessageImageViewer'
 import {AppSelect} from './AppSelect'
 import {ConversationDownload} from './ConversationDownload'
@@ -22,6 +23,7 @@ function formatPrivateStorageStats(storage:DirectStorageInfo){
 
 export function ClearPrivateHistoryDialog({employeeId,employeeTitle,workspacePath,initialScope='all',onClose,onCleared}:{employeeId:string;employeeTitle:string;workspacePath?:string;initialScope?:'all'|'files';onClose:()=>void;onCleared?:(result:DirectClearResult)=>void}){
  useI18n()
+ const portalTarget=usePortalContainer()
  const [scope,setScope]=useState<'all'|'files'>(initialScope)
  const [storage,setStorage]=useState<DirectStorageInfo|null>(null)
  const [busy,setBusy]=useState(false),[error,setError]=useState('')
@@ -65,7 +67,7 @@ export function ClearPrivateHistoryDialog({employeeId,employeeTitle,workspacePat
     <button type="button" className="danger" disabled={busy} onClick={()=>void confirm()}>{t(busy?'Clearing…':scope==='files'?'Clear files only':'Clear messages and files')}</button>
    </footer>
   </section>
- </div>,document.body)
+ </div>,portalTarget)
 }
 
 export function PrivateConversationFiles({employeeId,employeeTitle,workspacePath,query,author,onAuthor,onMessage}:{employeeId:string;employeeTitle:string;workspacePath?:string;query:string;author:string;onAuthor:(value:string)=>void;onMessage:(id:string)=>Promise<void>}){

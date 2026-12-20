@@ -1,24 +1,32 @@
-import {nativeWorkerEnv} from '../native-worker-env'
-import {protocolJson} from '../protocol-lines'
 import type {ChildProcess} from 'node:child_process'
 import {nativePiConnection,copyNativeConnection} from './native-config'
 import {nativeToolResult} from '../native-tool-result'
 import fs from 'node:fs'
 import path from 'node:path'
-import {StringDecoder} from 'node:string_decoder'
-import spawn from 'cross-spawn'
-import {spawnEmployeeProcess} from '../agent-process-isolation'
-import {terminateTree} from '../platform'
 import {childEnv} from '../exec'
 import {engineExecutable} from './executable'
 import {engineProcessEnvironment,processProvider} from './configuration'
 import {atomicJson} from '../atomic-file'
 import type {RemoteLaunch} from '../tunnel'
 import {preparePiTunnel,type TunnelTool,type TunnelToolCall} from './pi-tunnel'
+import {createJsonlRpcClient,type JsonlRpcCodec,type JsonlRpcExitInfo} from './jsonl-rpc-client'
 
 type CoreTool={tool:{name:string;description:string;inputSchema:Record<string,unknown>};call:(input:unknown,callId:string)=>Promise<unknown>}
 
-export function piClient(options:{nativeWorker?:boolean;onProcess?:(child:ChildProcess)=>void;discussion?:CoreTool;documentation?:CoreTool;api?:CoreTool;cwd:string;directory:string;workRoot?:string;employeeId?:string;sessionFile?:string;model?:string;remoteLaunch?:RemoteLaunch;tunnelTools?:TunnelTool[];onTunnelCall?:(request:TunnelToolCall)=>Promise<unknown>;env?:NodeJS.ProcessEnv;onEvent?:(event:any)=>void;onNativeUI?:(request:any)=>Promise<Record<string,unknown>>;onPermission?:(request:{toolName:string;toolCallId:string;input:Record<string,unknown>})=>Promise<boolean>}){
+const piRpcCodec:JsonlRpcCodec<string>={
+  nextId:sequence=>String(sequence),
+  encodeCall:(id,type,params)=>({id,type,...params}),
+  decodeResponse(message,hasPending,redact){
+    if(message?.type==='response'&&typeof message.id==='string'&&hasPending(message.id)){
+      return message.success
+        ?{matched:true,id:message.id,ok:true,result:message.data}
+        :{matched:true,id:message.id,ok:false,error:Error(redact(message.error??'Pi request failed'))}
+    }
+    return {matched:false}
+  }
+}
+
+export function piClient(options:{nativeWorker?:boolean;onProcess?:(child:ChildProcess)=>void;onError?:(error:Error)=>void;onExit?:(info:JsonlRpcExitInfo)=>void;sigtermDelayMs?:number;discussion?:CoreTool;documentation?:CoreTool;api?:CoreTool;cwd:string;directory:string;workRoot?:string;employeeId?:string;sessionFile?:string;model?:string;remoteLaunch?:RemoteLaunch;tunnelTools?:TunnelTool[];onTunnelCall?:(request:TunnelToolCall)=>Promise<unknown>;env?:NodeJS.ProcessEnv;onEvent?:(event:any)=>void;onNativeUI?:(request:any)=>Promise<Record<string,unknown>>;onPermission?:(request:{toolName:string;toolCallId:string;input:Record<string,unknown>})=>Promise<boolean>}){
   fs.mkdirSync(options.directory,{recursive:true,mode:0o700})
   const provider=processProvider('pi'),modelsFile=path.join(options.directory,'models.json')
   const native=provider.native?nativePiConnection():undefined
@@ -37,48 +45,90 @@ export function piClient(options:{nativeWorker?:boolean;onProcess?:(child:ChildP
   const discussion=path.join(options.directory,'company-discussion.mjs')
   if(coreTools.length)fs.writeFileSync(discussion,`export default function(pi){for(const {tool,title} of ${JSON.stringify(coreTools.map(item=>({tool:item.descriptor.tool,title:item.title})))} ){pi.registerTool({name:tool.name,label:tool.name,description:tool.description,parameters:tool.inputSchema,async execute(toolCallId,input,signal,_update,ctx){if(signal?.aborted)throw Error('Interrupted');const reply=await ctx.ui.input(title,JSON.stringify({toolCallId,input}));if(reply===undefined||signal?.aborted)throw Error('Core tool cancelled');const value=JSON.parse(reply);if(value.isError)throw Error(value.error);return {content:value.content??[{type:'text',text:JSON.stringify(value.result)}],details:undefined}}});}}\n`,{mode:0o600})
   const env={...engineProcessEnvironment('pi',childEnv(options.cwd,options.workRoot)),...options.env,PI_CODING_AGENT_DIR:options.directory}
-  const secrets=Object.entries(env).filter(([k,v])=>/key|token|password/i.test(k)&&v&&v.length>8).map(([,v])=>v!).concat(native?.apiKey?[native.apiKey]:[])
-  const redact=(text:string)=>secrets.reduce((value,secret)=>value.replaceAll(secret,'[redacted]'),text)
   const args=['--mode','rpc','--provider',provider.provider,'--model',options.model||provider.model,...(provider.thinkingLevel?['--thinking',provider.thinkingLevel]:[]),'--session-dir',path.join(options.directory,'sessions'),'--no-approve','--extension',policy,...(coreTools.length?['--extension',discussion]:[]),...(options.remoteLaunch?['--no-builtin-tools','--no-context-files','--system-prompt',options.remoteLaunch.instructions,'--extension',preparePiTunnel(options.directory,options.tunnelTools??[],coreTools.map(item=>item.descriptor.tool.name))]:[]),...(options.sessionFile?['--session',options.sessionFile]:[])]
-  const processOptions={cwd:options.cwd,env:options.nativeWorker?nativeWorkerEnv(env):env,stdio:['pipe','pipe','pipe'] as ['pipe','pipe','pipe'],windowsHide:true,detached:process.platform!=='win32'}
-  const child=options.employeeId?spawnEmployeeProcess(options.employeeId,engineExecutable('pi'),args,processOptions):spawn(engineExecutable('pi'),args,processOptions)
-  options.onProcess?.(child)
-  let sequence=0,stderr='',closed=false,buffer='';const decoder=new StringDecoder('utf8')
-  const pending=new Map<string,{resolve:(value:any)=>void;reject:(error:Error)=>void;timer:ReturnType<typeof setTimeout>}>()
-  const fail=(error:Error)=>{for(const value of pending.values()){clearTimeout(value.timer);value.reject(error)}pending.clear()}
-  child.stdin?.on('error',error=>fail(Error(redact(error.message))))
-  child.stderr?.on('data',data=>stderr=redact(stderr+String(data)).slice(-4096))
-  child.once('error',error=>fail(Error(redact(error.message))))
-  const exited=new Promise<void>(resolve=>child.once('close',code=>{closed=true;const error='Pi exited ('+code+'): '+stderr;fail(Error(error));options.onEvent?.({type:'process_error',error});resolve()}))
-  const send=(value:unknown)=>{if(closed||!child.stdin?.writable)throw Error('Pi connection is closed');child.stdin.write(protocolJson(value)+'\n')}
-  const consume=(line:string)=>{
-    let message:any
-    try{message=JSON.parse(line)}catch{fail(Error('Pi emitted invalid RPC JSON'));return}
-    if(message.type==='response'&&pending.has(message.id)){
-      const value=pending.get(message.id)!;pending.delete(message.id);clearTimeout(value.timer)
-      message.success?value.resolve(message.data):value.reject(Error(redact(message.error??'Pi request failed')))
-    }else if(message.type==='extension_ui_request'){
-      const coreTool=message.method==='input'?coreTools.find(item=>item.title===message.title)?.descriptor:undefined
-      if(coreTool){
-        void Promise.resolve().then(()=>{const request=JSON.parse(message.placeholder);if(typeof request.toolCallId!=='string')throw Error('Core tool call ID required');return coreTool.call(request.input,request.toolCallId)}).then(result=>{if(!closed){const content=nativeToolResult(result).content;send({type:'extension_ui_response',id:message.id,value:JSON.stringify(content.some(item=>item.type==='image')?{content}:{result})})}}).catch(error=>{if(!closed)send({type:'extension_ui_response',id:message.id,value:JSON.stringify({isError:true,error:redact(String(error))})})})
-      }else if(message.method==='input'&&message.title==='Aexus Tunnel'){
-        void Promise.resolve().then(()=>{if(!options.onTunnelCall)throw Error('Tunnel is unavailable');return options.onTunnelCall(JSON.parse(message.placeholder))}).then(result=>{if(!closed)send({type:'extension_ui_response',id:message.id,value:JSON.stringify(result)})}).catch(error=>{if(!closed)send({type:'extension_ui_response',id:message.id,value:JSON.stringify({isError:true,content:[{type:'text',text:redact(String(error))}]})})})
-      }else if(message.method==='confirm'&&message.title==='Aexus tool permission'){
-        let request:any;try{request=JSON.parse(message.message)}catch{send({type:'extension_ui_response',id:message.id,cancelled:true});return}
-        void (options.onPermission?.(request)??Promise.resolve(false)).then(confirmed=>{if(!closed)send({type:'extension_ui_response',id:message.id,confirmed})}).catch(()=>{if(!closed)send({type:'extension_ui_response',id:message.id,cancelled:true})})
-      }else if(['select','confirm','input','editor'].includes(message.method)){
-        void (options.onNativeUI?.(message)??Promise.resolve({cancelled:true})).then(value=>{if(!closed)send({type:'extension_ui_response',id:message.id,...value})}).catch(()=>{if(!closed)send({type:'extension_ui_response',id:message.id,cancelled:true})})
+
+  let closing=false
+  let rpc!:ReturnType<typeof createJsonlRpcClient>
+  rpc=createJsonlRpcClient({
+    label:'Pi',
+    command:engineExecutable('pi'),
+    args,
+    cwd:options.cwd,
+    env,
+    nativeWorker:options.nativeWorker,
+    employeeId:options.employeeId,
+    secrets:native?.apiKey?[native.apiKey]:[],
+    closedMessage:'Pi connection is closed',
+    invalidJsonMessage:'Pi emitted invalid RPC JSON',
+    // Allow stdin EOF to trigger clean Pi shutdown before escalating to SIGTERM -> SIGKILL.
+    sigtermDelayMs:options.sigtermDelayMs??1200,
+    sigkillDelayMs:Math.max(2000,(options.sigtermDelayMs??1200)+1000),
+    codec:piRpcCodec,
+    onProcess:options.onProcess,
+    onError:error=>{
+      if(closing)return
+      const raw=error.message||String(error)
+      const message=rpc?rpc.redact(raw):raw
+      options.onError?.(error)
+      options.onEvent?.({type:'process_error',error:message})
+    },
+    onExit:info=>{
+      if(info.unexpected&&!closing)options.onEvent?.({type:'process_error',error:info.error})
+      options.onExit?.(info)
+    },
+    onMessage:(message,helpers)=>{
+      const safeSend=(payload:unknown)=>{
+        if(helpers.trySendRaw){helpers.trySendRaw(payload);return}
+        if(!helpers.isClosed()){try{helpers.sendRaw(payload)}catch{}}
+      }
+      const formatError=(error:unknown)=>{try{return String(error)}catch{return 'Unknown error'}}
+      if(message.type==='extension_ui_request'){
+        const coreTool=message.method==='input'?coreTools.find(item=>item.title===message.title)?.descriptor:undefined
+        if(coreTool){
+          void Promise.resolve()
+            .then(()=>{const request=JSON.parse(message.placeholder);if(typeof request.toolCallId!=='string')throw Error('Core tool call ID required');return coreTool.call(request.input,request.toolCallId)})
+            .then(result=>{
+              if(helpers.isClosed())return undefined
+              const content=nativeToolResult(result).content
+              return {type:'extension_ui_response',id:message.id,value:JSON.stringify(content.some(item=>item.type==='image')?{content}:{result})}
+            })
+            .then(
+              payload=>{if(payload)safeSend(payload)},
+              error=>{safeSend({type:'extension_ui_response',id:message.id,value:JSON.stringify({isError:true,error:helpers.redact(formatError(error))})})}
+            )
+        }else if(message.method==='input'&&message.title==='Aexus Tunnel'){
+          void Promise.resolve()
+            .then(()=>{if(!options.onTunnelCall)throw Error('Tunnel is unavailable');return options.onTunnelCall(JSON.parse(message.placeholder))})
+            .then(result=>helpers.isClosed()?undefined:{type:'extension_ui_response',id:message.id,value:JSON.stringify(result)})
+            .then(
+              payload=>{if(payload)safeSend(payload)},
+              error=>{safeSend({type:'extension_ui_response',id:message.id,value:JSON.stringify({isError:true,content:[{type:'text',text:helpers.redact(formatError(error))}]})})}
+            )
+        }else if(message.method==='confirm'&&message.title==='Aexus tool permission'){
+          let request:any;try{request=JSON.parse(message.message)}catch{safeSend({type:'extension_ui_response',id:message.id,cancelled:true});return}
+          void Promise.resolve()
+            .then(()=>options.onPermission?options.onPermission(request):false)
+            .then(
+              confirmed=>{safeSend({type:'extension_ui_response',id:message.id,confirmed})},
+              ()=>{safeSend({type:'extension_ui_response',id:message.id,cancelled:true})}
+            )
+        }else if(['select','confirm','input','editor'].includes(message.method)){
+          void Promise.resolve()
+            .then(()=>options.onNativeUI?options.onNativeUI(message):{cancelled:true})
+            .then(
+              value=>{safeSend({type:'extension_ui_response',id:message.id,...value})},
+              ()=>{safeSend({type:'extension_ui_response',id:message.id,cancelled:true})}
+            )
+        }else options.onEvent?.(message)
       }else options.onEvent?.(message)
-    }else options.onEvent?.(message)
-  }
-  // Pi framing is LF-only; Unicode line/paragraph separators are valid JSON text.
-  child.stdout?.on('data',chunk=>{buffer+=decoder.write(chunk);let end:number;while((end=buffer.indexOf('\n'))>=0){const line=buffer.slice(0,end).replace(/\r$/,'');buffer=buffer.slice(end+1);if(line)consume(line)}})
+    }
+  })
+
   return {
-    alive:()=>!closed&&child.exitCode==null&&child.signalCode==null,
+    alive:rpc.alive,
     ...provider,
-    call(type:string,params:Record<string,unknown>={},timeout=30000):Promise<any>{return new Promise((resolve,reject)=>{const id=String(++sequence),timer=setTimeout(()=>{pending.delete(id);reject(Error('Pi '+type+' timed out'))},timeout);pending.set(id,{resolve,reject,timer});try{send({id,type,...params})}catch(error){pending.delete(id);clearTimeout(timer);reject(error)}})},
-    // Late tool replies must stop before stdin ends, not after the process exits.
-    async close(){if(closed)return;closed=true;child.stdin?.end();const timer=setTimeout(()=>terminateTree(child,true),2000);try{await exited}finally{clearTimeout(timer)}},
-    redact
+    call:rpc.call,
+    close:()=>{closing=true;return rpc.close()},
+    redact:rpc.redact
   }
 }

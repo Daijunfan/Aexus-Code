@@ -2,7 +2,10 @@ import { useCallback, useContext, useMemo, useState } from 'react'
 import { LivePresenceBar, botPresenceEntry } from '../../chat/LivePresenceBar'
 import type { BotBinding } from '../../../../shared/bot-workers'
 import type { ChatGroupView, ChatMessage } from '../../../../shared/chat-groups'
+import type { Session, Store } from '../../../../shared/types'
 import { translate as uiText, useI18n } from '../../i18n'
+import { useAvatarCatalog, useEmployeesMap, usePreferencesSlice } from '../../state/appStore'
+import { useSessionSummaries } from '../../state/sessionStore'
 import { BotAvatar, botProviderLabel } from '../BotAvatar'
 import { ConnectedBotsContext, NativeBotDirectoryContext, NativeBotManageContext } from '../BotDirectory'
 import { BotIssueNotice } from '../BotIssueNotice'
@@ -18,12 +21,18 @@ import { BotGroupAvatar } from './BotGroupAvatar'
 import { BotEmbeddedView } from './BotEmbeddedView'
 
 export function DotGrokConversation({
+  store: _deprecatedStore,
+  sessions: _deprecatedSessions,
   active = true,
   nativeWebViewAvailable = false,
   parentOverlayOpen = false,
   onLinkChrome,
   ...props
-}: GroupConversationProps & {
+}: Omit<GroupConversationProps, 'store' | 'sessions'> & {
+  /** @deprecated Consumes appStore selectors directly */
+  store?: Store
+  /** @deprecated Consumes sessionStore selectors directly */
+  sessions?: Session[]
   active?: boolean
   nativeWebViewAvailable?: boolean
   parentOverlayOpen?: boolean
@@ -31,6 +40,11 @@ export function DotGrokConversation({
 }) {
   const { language } = useI18n()
   const zh = language === 'zh-CN'
+  usePreferencesSlice()
+  useEmployeesMap()
+  useAvatarCatalog()
+  useSessionSummaries()
+
   const manageNative = useContext(NativeBotManageContext)
   const nativeDirectory = useContext(NativeBotDirectoryContext)
   const connectedBots = useContext(ConnectedBotsContext)
@@ -51,7 +65,6 @@ export function DotGrokConversation({
     [nativeDirectory, props.group.id, bot.provider, bot.nativeId, bot.remoteId],
   )
 
-  // Resolve a specific member bot's binding (official shape, color, avatar photo) for group messages & live presence!
   const resolveMemberBinding = useCallback(
     (fallbackBot: BotBinding, authorAgentId?: string, authorName?: string): { binding: BotBinding; name?: string } => {
       if (fallbackBot.kind !== 'group') {

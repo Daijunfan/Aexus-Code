@@ -1,4 +1,4 @@
-import {translate as uiText,useI18n,interfaceLocale,interfaceLanguage} from '../i18n'
+import {translate as uiText,useI18n} from '../i18n'
 export function SessionTitle({title,onOpen}:{title:string;onOpen?:()=>void}) {
   useI18n()
 

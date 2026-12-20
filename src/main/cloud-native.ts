@@ -1,12 +1,13 @@
 import path from 'node:path'
-import {readStore} from './store'
+import {readStoreReadOnly} from './store'
 import {employeeSettings,type Engine,type NativeOrigin,type StoredSession,type Item} from '../shared/types'
 import {cloudHostTarget,getCloudHost} from './cloud-hosts'
 import {remoteFiles,hostConnectionId} from './tunnel'
 import {remoteAgentCommand,readRemoteClaudeSession,listRemoteClaudeSessions} from './remote-agent-process'
 import {withCodexSessionApi} from './native-sessions'
-import {cloudDirectory} from './workspaces'
+import {cloudDirectory,isRemotePathInside,normalizeRemotePath,sameRemotePath} from './workspaces'
 import type {RemoteTarget} from '../shared/remote'
+export {isRemotePathInside,normalizeRemotePath,sameRemotePath}
 
 function resolveCloudNativeDirectory(hostId:string,directory?:string):RemoteTarget{
   const trimmed=directory?.trim()
@@ -19,11 +20,11 @@ function resolveCloudNativeDirectory(hostId:string,directory?:string):RemoteTarg
 }
 
 export function cloudNativeTarget(card:StoredSession):{target:RemoteTarget;origin:NativeOrigin}{
-  const settings=employeeSettings(readStore(),card),hostId=settings.hostId??card.hostId
+  const settings=employeeSettings(readStoreReadOnly(),card),hostId=settings.hostId??card.hostId
   const remote=settings.remote??(hostId?cloudHostTarget(hostId,card.remoteRoot??card.cwd):undefined)
   if(card.kind!=='cloud-native-worker'||settings.mode!=='cloud'||!hostId||!remote)throw new Error('Cloud Native Worker 必须绑定已注册的云主机')
   const target={...remote,directory:card.cwd},origin:NativeOrigin={kind:'cloud',hostId,host:remote.host,os:remote.os,directory:card.cwd}
-  if(card.nativeOrigin&&JSON.stringify(card.nativeOrigin)!==JSON.stringify(origin))throw new Error('云主机身份已变化；旧原生会话不会连接到另一台主机')
+  if(card.nativeOrigin&&(card.nativeOrigin.kind!==origin.kind||card.nativeOrigin.hostId!==origin.hostId||card.nativeOrigin.host!==origin.host||card.nativeOrigin.os!==origin.os||!sameRemotePath(remote.os,card.nativeOrigin.directory,origin.directory)))throw new Error('云主机身份已变化；旧原生会话不会连接到另一台主机')
   return {target,origin}
 }
 
@@ -137,9 +138,17 @@ export async function checkCloudNative(hostId: string, engine: Engine, directory
 }
 
 export async function listCloudNativeSessions(hostId:string,engine:Engine,directory?:string){
-  const target=cloudHostTarget(hostId,directory),settings={mode:'cloud' as const,hostId,directory:target.directory,remote:target}
-  await checkCloudNative(hostId,engine,target.directory)
-  const inScope=(cwd:string|null|undefined)=>{if(!cwd)return false;try{return directory?cloudDirectory(settings,cwd)===cwd:true}catch{return false}}
+  const hasExplicitDirectory=Boolean(directory?.trim())
+  const target=resolveCloudNativeDirectory(hostId,directory)
+  const checked=await checkCloudNative(hostId,engine,directory)
+  const inScope=(cwd:string|null|undefined)=>{
+    if(!cwd?.trim())return false
+    if(!hasExplicitDirectory)return true
+    return (
+      isRemotePathInside(target.os,target.directory,cwd,{allowEqual:true})||
+      isRemotePathInside(target.os,checked.directory,cwd,{allowEqual:true})
+    )
+  }
   if(engine==='codex'){
     const result=await withCodexSessionApi(call=>call('thread/list',{limit:100}),{nativeRemote:target})
     return {sessions:(result.data??[]).filter((thread:any)=>inScope(thread.cwd)).map((thread:any)=>({id:thread.id,cwd:thread.cwd,preview:String(thread.name??thread.preview??''),updatedAt:thread.updatedAt,engine}))}
@@ -153,11 +162,11 @@ export async function readCloudNativeSession(card:StoredSession,sessionId:string
   const {target}=cloudNativeTarget(card)
   if(card.engine==='claude'){
     const result=await readRemoteClaudeSession(target,sessionId)
-    if(result.cwd!==card.cwd)throw new Error('原生会话工作目录与该员工不一致；请绑定到同一目录')
+    if(!sameRemotePath(target.os,result.cwd,card.cwd))throw new Error('原生会话工作目录与该员工不一致；请绑定到同一目录')
     return result.items.map((item,index)=>item.role==='user'?{role:'user',id:`native-u-${index}`,text:item.text}:{role:'assistant',id:`native-a-${index}`,blocks:[{kind:'text',text:item.text}]})
   }
   const result=await withCodexSessionApi(call=>call('thread/read',{threadId:sessionId,includeTurns:true}),{nativeRemote:target})
-  if(result.thread?.cwd!==card.cwd)throw new Error('原生会话工作目录与该员工不一致；请绑定到同一目录')
+  if(!sameRemotePath(target.os,result.thread?.cwd,card.cwd))throw new Error('原生会话工作目录与该员工不一致；请绑定到同一目录')
   const items:Item[]=[]
   for(const turn of result.thread.turns??[])for(const item of turn.items??[]){
     if(item.type==='userMessage'){

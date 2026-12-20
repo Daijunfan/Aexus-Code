@@ -1,3 +1,17 @@
+import path from 'node:path'
+import { DEFAULT_APP_HOME } from '../../shared/core-paths'
+
+export function isUsingIsolatedTestHome(): boolean {
+  if (process.env.AEXUS_BOT_DISABLE_LOCAL_APP_CREDS === '1') return true
+  const envHome = process.env.AEXUS_BOT_HOME?.trim()
+  if (!envHome) return false
+  try {
+    return path.resolve(envHome) !== path.resolve(DEFAULT_APP_HOME)
+  } catch {
+    return true
+  }
+}
+
 export type NativeProviderKey = 'dots' | 'grokbot' | 'chatgpt' | 'grok'
 
 export type NativeAuthState =
@@ -54,6 +68,7 @@ export type NativeStreamResponseMeta = {
   statusText: string
   url: string
   headers: Record<string, string>
+  errorBodyText?: string
 }
 
 export type NativeViewBounds = {
@@ -278,6 +293,8 @@ export interface NativeWebHost {
   getPartitionName(providerId: string): string
   ensureView(key: string, providerId: string, url?: string): Promise<NativeViewHandle>
   destroyView(key: string): Promise<void>
+  downloadChatDocument?(key: string, name: string, click: () => Promise<void>): Promise<Uint8Array>
+  executeChatDom?<T>(key: string, script: string): Promise<T>
   executeInView<T = unknown>(key: string, script: string): Promise<T>
   executeInSubframes?<T = unknown>(
     key: string,
@@ -333,6 +350,7 @@ export interface NativeWebHost {
     providerId: string,
     url?: string,
   ): Promise<{ opened: boolean; providerId: string; url: string; auth?: NativeAuthStatus }>
+  onAuthChange?(listener: (providerId: string) => void): () => void
   dispose(): Promise<void> | void
 }
 

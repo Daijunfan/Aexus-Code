@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import fs from 'node:fs'
-import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { createRequire } from 'node:module'
@@ -114,7 +113,12 @@ export class E2EChatsHarness {
     if (this.closed) return this
 
     if (withExt) {
-      this.mockExt = new MockExtWsClient({ port: this.extPort, autoReconnect: true, reconnectDelayMs: 60 })
+      this.mockExt = new MockExtWsClient({
+        port: this.extPort,
+        autoReconnect: true,
+        reconnectDelayMs: 60,
+        tokenFile: this.home ? path.join(this.home, 'chats-web', 'ext-bridge-token.json') : null,
+      })
       this.mockExt.bots = this.mockBots
       if (strictExt) {
         await this.mockExt.connect({ timeoutMs: 3_000 })

@@ -16,7 +16,8 @@ const line=text=>write('\r\x1b[2K'+text+'\n')
 const send=value=>{if(!child.stdin.writable)throw Error('DeepSeek Harness has exited');child.stdin.write(JSON.stringify(value)+'\n')}
 const call=(method,params={})=>new Promise((resolve,reject)=>{const id=++counter,timer=method==='session/prompt'?undefined:setTimeout(()=>{pending.delete(id);reject(Error('DeepSeek '+method+' timed out'))},30000);pending.set(id,{resolve:value=>{clearTimeout(timer);resolve(value)},reject:error=>{clearTimeout(timer);reject(error)}});try{send({jsonrpc:'2.0',id,method,params})}catch(error){pending.get(id).reject(error);pending.delete(id)}})
 const choices=id=>(configuration.find(option=>option.id===id)?.options??[]).flatMap(option=>option.options??[option])
-const name=value=>{try{return JSON.parse(value).join('/')}catch{return value}}
+const parseOptionPair=value=>{if(typeof value!=='string')return undefined;try{const parsed=JSON.parse(value);return Array.isArray(parsed)?parsed[1]:undefined}catch{return undefined}}
+const name=value=>{if(typeof value!=='string')return String(value??'');try{const parsed=JSON.parse(value);return Array.isArray(parsed)?parsed.join('/'):value}catch{return value}}
 const update=value=>{
  if(value.sessionUpdate==='config_option_update')configuration=value.configOptions
  else if(value.sessionUpdate==='agent_message_chunk'&&value.content?.type==='text')write(value.content.text)
@@ -68,7 +69,7 @@ terminal.on('line',async input=>{
   if(input===':models'){line(choices('model').map(option=>name(option.value)).join('\n'));terminal.prompt();return}
   if(input.startsWith(':model ')||input.startsWith(':effort ')){
    if(busy)throw Error('Wait for the current task before changing configuration')
-   const model=input.startsWith(':model '),id=model?'model':'reasoning_effort',selected=input.slice(input.indexOf(' ')+1).trim(),matches=choices(id).filter(option=>model?name(option.value)===selected||JSON.parse(option.value)[1]===selected:option.value===selected||selected==='none'&&option.value==='off')
+   const model=input.startsWith(':model '),id=model?'model':'reasoning_effort',selected=input.slice(input.indexOf(' ')+1).trim(),matches=choices(id).filter(option=>model?name(option.value)===selected||parseOptionPair(option.value)===selected||option.value===selected:option.value===selected||selected==='none'&&option.value==='off')
    if(matches.length!==1)throw Error('Choose an available native option; use :models to list models')
    configuration=(await call('session/set_config_option',{sessionId:session,configId:id,value:matches[0].value})).configOptions;line('Updated '+id);terminal.prompt();return
   }

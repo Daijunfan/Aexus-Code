@@ -11,7 +11,7 @@ export type PluginWindowDriver = {
 let driver:PluginWindowDriver|undefined
 const windows=new Map<string,PluginWindowState>(),opening=new Map<string,Promise<PluginWindowState>>(),closing=new Map<string,Promise<{closed:boolean}>>()
 const listeners=new Set<(windows:PluginWindowState[])=>void>()
-export function setPluginWindowDriver(value:PluginWindowDriver){driver=value}
+export function setPluginWindowDriver(value:PluginWindowDriver|undefined):void{driver=value}
 export function pluginWindows(){return [...windows.values()].map(state=>({...state,bounds:state.bounds?{...state.bounds}:undefined}))}
 export function onPluginWindows(listener:(windows:PluginWindowState[])=>void){listeners.add(listener);return()=>{listeners.delete(listener)}}
 function changed(){for(const listener of listeners)listener(pluginWindows())}

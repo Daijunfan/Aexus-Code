@@ -7,7 +7,7 @@ import {fixtureCore} from './fixtures/headless-core.mjs'
 
 const f=await fixtureCore(),checks=[],rpc=async(cmd,args={},token=null)=>{const value=await f.request(token,cmd,args);assert.ok(value.ok,cmd+': '+value.error);return value.data},pass=label=>{checks.push(label);console.log('PASS '+label)}
 try{
- await rpc('group.add',{name:'Readers'});const employees=[]
+ const employees=[]
  for(const role of ['employee','manager','governor','secretary'])employees.push(await f.create(role+' reader','Readers',role))
  const tokens=await Promise.all(employees.map(card=>f.token(card.id)))
  const a=await rpc('channel.source-add',{plugin:'x',locator:'@textreader',name:'Reader author'}),b=await rpc('channel.source-add',{plugin:'x',locator:'@otherreader',name:'Second author'}),other=await rpc('channel.source-add',{plugin:'youtube',locator:'@reader',name:'Other platform'})

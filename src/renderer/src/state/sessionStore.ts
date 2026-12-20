@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from 'react'
+import { useCallback, useSyncExternalStore } from 'react'
 import type { Block, Item, Session } from '../../../shared/types'
 import type { SessionDeltaEvent } from '../../../shared/session-delta'
 import { retainEqual } from '../snapshot'
@@ -405,34 +405,60 @@ type DeltaTransport = {
 }
 
 let attachedTransport: DeltaTransport | null = null
-let detachDeltaListener: (() => void) | null = null
+let rawDetachDeltaListener: (() => void) | null = null
+let isImplicitModuleBind = false
+const activeAttachmentTokens = new Set<symbol>()
 
-/**
- * Bind `sessionStore` to the normalized renderer `api` transport (idempotent).
- * Avoids import-order coupling on `window.agents` in Web mode while keeping
- * `sessionStore.ts` safe to bundle in plain Node tests without `window`.
- */
-export function attachSessionDeltaTransport(transport: DeltaTransport): () => void {
-  if (attachedTransport === transport && detachDeltaListener) return detachDeltaListener
-  detachDeltaListener?.()
-  attachedTransport = transport
-  const off = transport.onEvent((event) => {
-    if (event?.channel === 'session:delta' && event.payload) {
-      sessionStore.applyDelta(event.payload as SessionDeltaEvent)
-    }
-  })
-  detachDeltaListener = () => {
-    off()
-    if (attachedTransport === transport) {
-      attachedTransport = null
-      detachDeltaListener = null
-    }
+function handleSessionDeltaEvent(event: { channel: string; payload: unknown }): void {
+  if (event?.channel === 'session:delta' && event.payload) {
+    sessionStore.applyDelta(event.payload as SessionDeltaEvent)
   }
-  return detachDeltaListener
 }
 
-if (typeof window !== 'undefined' && typeof window.agents?.onEvent === 'function' && typeof window.agents?.call === 'function') {
-  attachSessionDeltaTransport(window.agents)
+/**
+ * Bind `sessionStore` to the normalized renderer `api` transport (StrictMode-safe & ref-counted).
+ * Avoids import-order coupling on `window.agents` in Web/embedded modes while keeping
+ * `sessionStore.ts` safe to bundle in plain Node tests without `window` and leaving zero
+ * leaked `onEvent` listeners when `<AexusBotRoot>` unmounts.
+ */
+export function attachSessionDeltaTransport(transport: DeltaTransport): () => void {
+  const token = Symbol('session-delta-transport')
+  const needRebind =
+    isImplicitModuleBind ||
+    attachedTransport !== transport ||
+    rawDetachDeltaListener === null
+
+  if (needRebind) {
+    rawDetachDeltaListener?.()
+    isImplicitModuleBind = false
+    attachedTransport = transport
+    rawDetachDeltaListener = transport.onEvent(handleSessionDeltaEvent)
+  }
+
+  activeAttachmentTokens.add(token)
+
+  let disposed = false
+  return () => {
+    if (disposed) return
+    disposed = true
+    activeAttachmentTokens.delete(token)
+    if (activeAttachmentTokens.size === 0) {
+      rawDetachDeltaListener?.()
+      rawDetachDeltaListener = null
+      attachedTransport = null
+      isImplicitModuleBind = false
+    }
+  }
+}
+
+if (
+  typeof window !== 'undefined' &&
+  typeof window.agents?.onEvent === 'function' &&
+  typeof window.agents?.call === 'function'
+) {
+  isImplicitModuleBind = true
+  attachedTransport = window.agents
+  rawDetachDeltaListener = window.agents.onEvent(handleSessionDeltaEvent)
 }
 
 export function useSessionSummaries(): Session[] {
@@ -440,17 +466,42 @@ export function useSessionSummaries(): Session[] {
 }
 
 export function useSessionById(sessionId: string | undefined): Session | undefined {
-  return useSyncExternalStore(
-    (listener) => sessionStore.subscribeSession(sessionId, listener),
-    () => sessionStore.getById(sessionId),
-    () => sessionStore.getById(sessionId),
+  const subscribe = useCallback(
+    (listener: () => void) => sessionStore.subscribeSession(sessionId, listener),
+    [sessionId],
   )
+  const getSnapshot = useCallback(() => sessionStore.getById(sessionId), [sessionId])
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
 }
 
 export function useSessionByCardId(cardId: string | undefined): Session | undefined {
-  return useSyncExternalStore(
-    (listener) => sessionStore.subscribeCard(cardId, listener),
-    () => sessionStore.getByCardId(cardId),
-    () => sessionStore.getByCardId(cardId),
+  const subscribe = useCallback(
+    (listener: () => void) => sessionStore.subscribeCard(cardId, listener),
+    [cardId],
   )
+  const getSnapshot = useCallback(() => sessionStore.getByCardId(cardId), [cardId])
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
+}
+
+/**
+ * Granular selector subscribing to a single live session by either `sessionId` or employee `cardId`.
+ */
+export function useSessionSlice(id: string | undefined): Session | undefined {
+  const subscribe = useCallback(
+    (listener: () => void) => {
+      if (!id) return () => {}
+      const offSession = sessionStore.subscribeSession(id, listener)
+      const offCard = sessionStore.subscribeCard(id, listener)
+      return () => {
+        offSession()
+        offCard()
+      }
+    },
+    [id],
+  )
+  const getSnapshot = useCallback(
+    () => sessionStore.getById(id) ?? sessionStore.getByCardId(id),
+    [id],
+  )
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
 }

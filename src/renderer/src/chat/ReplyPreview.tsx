@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from 'react'
 import { createPortal } from 'react-dom'
 import type { MessageReply } from '../../../shared/types'
 import { plainMessagePreview } from '../../../shared/messenger'
 import { interfaceLanguage, translate as uiText, useI18n } from '../i18n'
 import { stripDuplicateLeadingHeading } from '../components/channel-post-model'
 import { Icon } from '../components/Icon'
+import { resolveScopedPortalContainer, resolveScopedRoot, usePortalContainer } from '../runtime/hostContext'
 import { MotionStrip } from './MotionStrip'
 import { sliceUtf16Safe } from './utf16Safe'
 
@@ -42,9 +43,11 @@ export function replyAuthor(reply: MessageReply, employeeName: string, names: Re
 function isReplyAnchorSurfaceActive(el: HTMLElement | null): boolean {
   if (!el || !el.isConnected || typeof document === 'undefined') return false
   if (document.visibilityState === 'hidden') return false
-  if (el.closest('[hidden], [inert], [data-view-frozen="true"]')) return false
+  const scopeRoot = resolveScopedRoot(el)
+  if (scopeRoot.dataset.hostVisible === 'false') return false
+  if (el.closest('[hidden], [inert], [data-view-frozen="true"], [data-host-visible="false"]')) return false
   if (el.closest('.message-view')) {
-    const pres = document.documentElement.dataset.presentation
+    const pres = scopeRoot.dataset.presentation
     if (pres && pres !== 'messages') return false
   }
   return true
@@ -67,6 +70,7 @@ export function ReplyPreview({
   onCancel?: () => void
 }) {
   useI18n()
+  const portalTarget = usePortalContainer()
   const isZh = interfaceLanguage() === 'zh-CN'
   const triggerRef = useRef<HTMLButtonElement>(null)
   const hoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -122,15 +126,16 @@ export function ReplyPreview({
     window.addEventListener('blur', dismiss)
     document.addEventListener('visibilitychange', checkSurface)
 
+    const scopeRoot = resolveScopedRoot(triggerRef.current)
     const observer =
       typeof MutationObserver !== 'undefined' ? new MutationObserver(checkSurface) : null
     if (observer) {
-      observer.observe(document.documentElement, {
+      observer.observe(scopeRoot, {
         attributes: true,
-        attributeFilter: ['data-presentation'],
+        attributeFilter: ['data-presentation', 'data-host-visible'],
       })
       let cursor: HTMLElement | null = triggerRef.current
-      while (cursor && cursor !== document.body && cursor !== document.documentElement) {
+      while (cursor && cursor !== scopeRoot && cursor !== document.body && cursor !== document.documentElement) {
         observer.observe(cursor, {
           attributes: true,
           attributeFilter: ['hidden', 'inert', 'data-view-frozen'],
@@ -228,13 +233,15 @@ export function ReplyPreview({
       ? createPortal(
           <ReplyHoverCard
             anchor={hoverRect}
+            anchorEl={triggerRef.current}
+            portalTarget={portalTarget}
             author={author}
             originTitle={isCrossConversation ? reply?.conversationTitle : undefined}
             excerpt={rawFullExcerpt}
             isQuote={Boolean(reply?.quote)}
             isZh={isZh}
           />,
-          document.body,
+          portalTarget,
         )
       : null
 
@@ -316,17 +323,48 @@ export function ReplyPreview({
   )
 }
 
-function readHoverViewportMetrics(): { cssZoom: number; visualW: number; visualH: number } {
+function readHoverViewportMetrics(
+  anchorEl?: Element | null,
+  portalTarget?: HTMLElement | null,
+): {
+  cssZoom: number
+  visualW: number
+  visualH: number
+  offsetX: number
+  offsetY: number
+  isEmbedded: boolean
+  scopeRoot: HTMLElement
+} {
+  const scopeRoot = resolveScopedRoot(anchorEl)
+  const isEmbedded = scopeRoot.dataset.hostMode === 'embedded'
+  if (isEmbedded) {
+    const portalEl = portalTarget ?? resolveScopedPortalContainer(anchorEl ?? scopeRoot)
+    const box = (portalEl !== document.body ? portalEl : scopeRoot).getBoundingClientRect()
+    const cssZoom = parseFloat(scopeRoot.style.zoom) || parseFloat(getComputedStyle(scopeRoot).zoom) || 1
+    return {
+      cssZoom,
+      visualW: box.width > 0 ? box.width : window.innerWidth,
+      visualH: box.height > 0 ? box.height : window.innerHeight,
+      offsetX: box.left,
+      offsetY: box.top,
+      isEmbedded: true,
+      scopeRoot,
+    }
+  }
   const docEl = document.documentElement
-  const cssZoom = parseFloat(getComputedStyle(docEl).zoom) || 1
+  const cssZoom =
+    (parseFloat(getComputedStyle(docEl).zoom) || 1) *
+    (scopeRoot !== docEl ? parseFloat(getComputedStyle(scopeRoot).zoom) || 1 : 1)
   const visualW =
     docEl.clientWidth > 0 ? Math.min(window.innerWidth, docEl.clientWidth * cssZoom) : window.innerWidth
   const visualH = window.innerHeight
-  return { cssZoom, visualW, visualH }
+  return { cssZoom, visualW, visualH, offsetX: 0, offsetY: 0, isEmbedded: false, scopeRoot }
 }
 
 function ReplyHoverCard({
   anchor,
+  anchorEl,
+  portalTarget,
   author,
   originTitle,
   excerpt,
@@ -334,6 +372,8 @@ function ReplyHoverCard({
   isZh,
 }: {
   anchor: DOMRect
+  anchorEl: HTMLElement | null
+  portalTarget: HTMLElement
   author: string
   originTitle?: string
   excerpt: string
@@ -341,50 +381,56 @@ function ReplyHoverCard({
   isZh: boolean
 }) {
   const cardRef = useRef<HTMLDivElement>(null)
-  const { cssZoom: renderCssZoom, visualW: renderVisualW } = readHoverViewportMetrics()
+  const { cssZoom: renderCssZoom, visualW: renderVisualW, isEmbedded } = readHoverViewportMetrics(anchorEl, portalTarget)
   const [pos, setPos] = useState<{ left: number; top: number }>(() => {
-    const { cssZoom, visualW } = readHoverViewportMetrics()
+    const { cssZoom, visualW, offsetX, offsetY } = readHoverViewportMetrics(anchorEl, portalTarget)
     const estVisualW = Math.min(368 * cssZoom, Math.max(80, visualW - 16))
     const maxVisualLeft = Math.max(10, Math.floor((visualW - 10 - estVisualW) * 100) / 100)
-    const visualLeft = Math.max(10, Math.min(maxVisualLeft, anchor.left))
-    const visualTop = Math.max(10, anchor.top - 110 * cssZoom)
+    const visualLeft = Math.max(10, Math.min(maxVisualLeft, anchor.left - offsetX))
+    const visualTop = Math.max(10, anchor.top - offsetY - 110 * cssZoom)
     return { left: visualLeft / cssZoom, top: visualTop / cssZoom }
   })
 
   useLayoutEffect(() => {
     const el = cardRef.current
     if (!el) return
-    const { cssZoom, visualW, visualH } = readHoverViewportMetrics()
+    const { cssZoom, visualW, visualH, offsetX, offsetY, scopeRoot } = readHoverViewportMetrics(anchorEl, portalTarget)
     const rect = el.getBoundingClientRect()
     const maxAllowedVisualW = Math.min(368 * cssZoom, Math.max(80, visualW - 16))
     const cardVisualW = Math.min(maxAllowedVisualW, Math.max(rect.width, (el.offsetWidth || 320) * cssZoom))
     const cardVisualH = Math.max(rect.height, (el.offsetHeight || 110) * cssZoom)
 
+    const anchorLeft = anchor.left - offsetX
+    const anchorTop = anchor.top - offsetY
+    const anchorBottom = anchor.bottom - offsetY
+
     const maxVisualLeft = Math.max(10, Math.floor((visualW - 10 - cardVisualW) * 100) / 100)
-    const visualLeft = Math.max(10, Math.min(maxVisualLeft, anchor.left))
+    const visualLeft = Math.max(10, Math.min(maxVisualLeft, anchorLeft))
     const gap = 8 * cssZoom
-    const placeAbove = anchor.top - cardVisualH - gap >= 10
+    const placeAbove = anchorTop - cardVisualH - gap >= 10
     let visualTop = placeAbove
-      ? anchor.top - cardVisualH - gap
-      : Math.max(10, Math.min(visualH - cardVisualH - 10, anchor.bottom + gap))
+      ? anchorTop - cardVisualH - gap
+      : Math.max(10, Math.min(visualH - cardVisualH - 10, anchorBottom + gap))
     // Avoid colliding with any active ambient feedback pill/toast sitting near the composer.
-    const toast = document.querySelector<HTMLElement>(
+    const toast = scopeRoot.querySelector<HTMLElement>(
       '.ambient-feedback-pill, .ambient-feedback-host .ambient-feedback-pill, .ambient-feedback-toast, .hub-ambient-toast, [data-ambient-feedback]',
     )
     if (toast) {
       const tr = toast.getBoundingClientRect()
-      if (tr.width > 0 && tr.height > 0 && visualTop + cardVisualH > tr.top - gap && visualTop < tr.bottom + gap) {
-        const lifted = tr.top - cardVisualH - gap
+      const trTop = tr.top - offsetY
+      const trBottom = tr.bottom - offsetY
+      if (tr.width > 0 && tr.height > 0 && visualTop + cardVisualH > trTop - gap && visualTop < trBottom + gap) {
+        const lifted = trTop - cardVisualH - gap
         if (lifted >= 10) {
           visualTop = lifted
         } else {
-          const lowered = tr.bottom + gap
+          const lowered = trBottom + gap
           if (lowered + cardVisualH <= visualH - 10) visualTop = lowered
         }
       }
     }
     setPos({ left: visualLeft / cssZoom, top: visualTop / cssZoom })
-  }, [anchor])
+  }, [anchor, anchorEl, portalTarget])
 
   const clipped = excerpt.length > 380 ? `${sliceUtf16Safe(excerpt, 0, 379)}…` : sliceUtf16Safe(excerpt, 0, 380)
   const inlineMaxWidth =
@@ -397,6 +443,7 @@ function ReplyHoverCard({
       style={{
         left: pos.left,
         top: pos.top,
+        ...(isEmbedded ? { position: 'var(--aexus-overlay-pos, absolute)' as CSSProperties['position'] } : {}),
         ...(inlineMaxWidth !== undefined ? { maxWidth: inlineMaxWidth } : {}),
       }}
       aria-hidden="true"

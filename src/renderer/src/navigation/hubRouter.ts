@@ -1,5 +1,6 @@
 import type { ChannelPost } from '../../../shared/channels'
 import type { MessageQuote } from '../../../shared/message-quotes'
+import { plainMessagePreview, type MessengerMessage, type MessengerResults } from '../../../shared/messenger'
 import {
   formatHubEntityUri,
   hubEntityDomain,
@@ -128,6 +129,19 @@ const PREVIEW_TTL_MS = 25_000
 const previewCache = new Map<string, HubEntityPreview>()
 const inflightPreviews = new Map<string, Promise<HubEntityPreview>>()
 let globalEntityListenerBound = false
+let hubEntityListenerRefCount = 0
+
+function onHubOpenEntity(event: Event): void {
+  const detail = (event as CustomEvent<HubOpenEntityEventDetail | undefined>).detail
+  if (!detail) return
+  const targetRef = detail.ref ?? (detail.uri ? parseHubEntityUri(detail.uri) : null)
+  if (!targetRef) return
+  void openHubEntity(targetRef, {
+    mode: detail.mode,
+    openSplit: detail.openSplit,
+    origin: detail.origin,
+  })
+}
 
 function trimText(value: unknown, maxLen = 6000): string {
   if (typeof value !== 'string') return ''
@@ -311,20 +325,20 @@ async function loadHubEntityPreviewUncached(ref: HubEntityRef): Promise<HubEntit
 
   if (ref.section === 'saved-clips') {
     const saved = await api
-      .call<{ posts?: ChannelPost[] }>('channel.posts', { saved: true, limit: 8 })
+      .call<MessengerResults>('messenger.search', { filter: 'saved', limit: 8 })
       .catch(() => null)
-    const posts = Array.isArray(saved?.posts) ? saved.posts : []
-    const clipSummary = posts
-      .map((p) => {
-        const t = trimText(p.title || p.body, 110)
+    const messages: MessengerMessage[] = Array.isArray(saved?.messages) ? saved.messages : []
+    const clipSummary = messages
+      .map((m) => {
+        const t = trimText(plainMessagePreview(m.text || '') || m.files?.[0]?.name || '', 110)
         return t ? `• ${t}` : ''
       })
       .filter(Boolean)
       .join('\n')
     return {
       title: fallbackTitle,
-      subtitle: isZh ? 'Library · 已收藏情报' : 'Library · Saved Clips',
-      meta: isZh ? `${posts.length} 条收藏情报` : `${posts.length} saved clips`,
+      subtitle: isZh ? 'Bots · 已收藏消息' : 'Bots · Saved Messages',
+      meta: isZh ? `${messages.length} 条收藏消息` : `${messages.length} saved messages`,
       excerpt: summarizeExcerpt(clipSummary, 420) || undefined,
       body: clipSummary || undefined,
       domain,
@@ -440,26 +454,16 @@ export async function openHubEntity(ref: HubEntityRef, options?: OpenHubEntityOp
     const sep = resolvedRef.conversation.indexOf(':')
     const prefix = sep > 0 ? resolvedRef.conversation.slice(0, sep) : 'employee'
     const rawId = sep > 0 ? resolvedRef.conversation.slice(sep + 1) : resolvedRef.conversation
-    if (!isInbox && prefix === 'channel') {
-      await api
-        .call('view.open', {
-          kind: 'news',
-          channelId: rawId,
-          ...(resolvedRef.sourceId ? { sourceId: resolvedRef.sourceId } : {}),
-        })
-        .catch(() => {})
-    } else {
-      await api
-        .call('view.open', {
-          kind: 'messages',
-          ...(isInbox
-            ? {}
-            : prefix === 'group'
-              ? { chatId: rawId }
-              : { employee: rawId }),
-        })
-        .catch(() => {})
-    }
+    await api
+      .call('view.open', {
+        kind: 'messages',
+        ...(isInbox || prefix === 'channel'
+          ? {}
+          : prefix === 'group'
+            ? { chatId: rawId }
+            : { employee: rawId }),
+      })
+      .catch(() => {})
   } else if (resolvedRef.kind === 'library') {
     const viewSection =
       resolvedRef.section === 'hosts'
@@ -471,7 +475,8 @@ export async function openHubEntity(ref: HubEntityRef, options?: OpenHubEntityOp
             : 'files'
     await api
       .call('view.open', {
-        kind: 'library',
+        kind: 'settings',
+        settings: 'library',
         librarySection: viewSection,
         ...(resolvedRef.hostId ? { libraryHostId: resolvedRef.hostId } : {}),
         ...(resolvedRef.query ? { libraryQuery: resolvedRef.query } : {}),
@@ -509,20 +514,21 @@ export async function openHubEntityUri(uri: string, options?: OpenHubEntityOptio
   return true
 }
 
-function ensureGlobalHubEntityEventListener(): void {
-  if (globalEntityListenerBound || typeof window === 'undefined') return
-  globalEntityListenerBound = true
-  window.addEventListener(HUB_OPEN_ENTITY_EVENT, (event: Event) => {
-    const detail = (event as CustomEvent<HubOpenEntityEventDetail | undefined>).detail
-    if (!detail) return
-    const targetRef = detail.ref ?? (detail.uri ? parseHubEntityUri(detail.uri) : null)
-    if (!targetRef) return
-    void openHubEntity(targetRef, {
-      mode: detail.mode,
-      openSplit: detail.openSplit,
-      origin: detail.origin,
-    })
-  })
+export function installGlobalHubEntityEventListener(): () => void {
+  if (typeof window === 'undefined') return () => {}
+  hubEntityListenerRefCount++
+  if (!globalEntityListenerBound) {
+    globalEntityListenerBound = true
+    window.addEventListener(HUB_OPEN_ENTITY_EVENT, onHubOpenEntity)
+  }
+  let disposed = false
+  return () => {
+    if (disposed) return
+    disposed = true
+    hubEntityListenerRefCount = Math.max(0, hubEntityListenerRefCount - 1)
+    if (hubEntityListenerRefCount === 0 && globalEntityListenerBound) {
+      globalEntityListenerBound = false
+      window.removeEventListener(HUB_OPEN_ENTITY_EVENT, onHubOpenEntity)
+    }
+  }
 }
-
-ensureGlobalHubEntityEventListener()

@@ -1,4 +1,3 @@
-import fs from 'node:fs'
 import path from 'node:path'
 import assert from 'node:assert/strict'
 import {fixtureCore} from './fixtures/headless-core.mjs'
@@ -6,7 +5,7 @@ import {directEntry,directImage,writeDirectLedger} from './fixtures/direct-ledge
 const f=await fixtureCore(),rpc=async(cmd,args={},token=null)=>{const result=await f.request(token,cmd,args);assert.ok(result.ok,result.error);return result.data},png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l9sAAAAASUVORK5CYII=','base64')
 const cursor=image=>({conversation:image.group?'group:'+image.group:'employee:'+image.employee,messageId:image.messageId,path:image.path}),key=image=>JSON.stringify(cursor(image))
 try{
- await f.cli('group','add','Studio');const a=await f.create('Aster','Studio'),b=await f.create('Rowan','Studio'),manager=await f.create('Lead','Studio','manager'),group=await rpc('chat.create',{name:'Archive',members:[a.id,b.id]}),ref='group:'+group.id,paths=[]
+ const a=await f.create('Aster'),b=await f.create('Rowan'),manager=await f.create('Lead','manager'),group=await rpc('chat.create',{name:'Archive',members:[a.id,b.id]}),ref='group:'+group.id,paths=[]
  for(const name of ['one.png','two.png']){const up=await rpc('messenger.upload-begin',{conversation:ref,name,bytes:png.length});await rpc('transfer.upload-chunk',{id:up.id,offset:0,data:png.toString('base64')});paths.push((await rpc('transfer.upload-commit',{id:up.id})).destination)}
  const sources=[],expected=[];for(let i=0;i<130;i++){const images=i%2?paths:paths.slice(0,1),message=await rpc('chat.post',{kind:'message',id:group.id,text:(i%2?'Blue':'Green')+' study '+i,images,clientMessageId:'history-'+i});sources.push(message);expected.push(...images.map(path=>({group:group.id,messageId:message.id,path,caption:message.text})))}
  let page=await f.cli('messenger','gallery','--conversation',ref,'--direction','first','--limit','17');assert.equal(page.total,195);assert.equal(page.images.length,17);assert.equal(page.offset,0);const through=page.through,all=[...page.images]

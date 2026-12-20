@@ -1,0 +1,64 @@
+@layer views {
+dialog.board-engine {
+  --be-fill: color-mix(in srgb, var(--fg) 4%,var(--bg));
+  --be-tint: color-mix(in srgb, var(--accent) 10%,var(--bg));
+  width:min(840px,calc(var(--aexus-vw, var(--web-vw, 100vw)) - 36px)); height:min(760px,calc(var(--aexus-vh, var(--web-vh, 100dvh)) - 54px));
+  max-width:none; max-height:none; box-sizing:border-box; padding:0; margin:auto;
+  border:1px solid var(--border-soft); border-radius:21px; background:var(--bg);
+  color:var(--fg); overflow:hidden; font:inherit; font-size:13px; box-shadow:0 24px 90px #12193535;
+}
+.board-engine[open] { display:flex; flex-direction:column }
+.board-engine::backdrop { background:#14203950; backdrop-filter:blur(6px) }
+.board-engine :is(header,footer,nav,.be-line,.be-vars,.be-notice) { display:flex; align-items:center; gap:8px; flex-wrap:wrap }
+.board-engine > :is(header,nav,footer,.be-notice) { padding:12px 18px; flex:none }
+.board-engine > nav { border-block:1px solid var(--border-soft); padding-block:8px }
+.board-engine header div,.board-engine nav span,.be-line strong,.board-engine footer input { flex:1; min-width:0 }
+.board-engine nav span { color:var(--fg-dim); font-variant-numeric:tabular-nums; text-align:right }
+.board-engine h2 { font-size:16px; margin:0 0 3px }
+.board-engine small { color:var(--fg-dim); font-size:12px; line-height:1.55; overflow-wrap:anywhere }
+.board-engine header small { display:block; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+.be-mark { display:grid; place-items:center; width:38px;height:38px;border-radius:12px;background:var(--be-tint);color:var(--accent) }
+.board-engine button { display:inline-flex;align-items:center;justify-content:center;gap:6px;font:inherit;color:var(--fg);background:transparent;border:1px solid transparent;border-radius:9px;padding:6px 10px;cursor:pointer;white-space:nowrap }
+.board-engine button:hover:not(:disabled), .board-engine button[aria-pressed=true] { color:var(--accent);background:var(--be-tint) }
+.board-engine button:disabled { cursor:default;opacity:.5 }
+.board-engine button.be-primary { background:var(--accent);color:white }
+.board-engine button.be-primary:hover:not(:disabled) { background:color-mix(in srgb,var(--accent) 89%,black);color:white }
+.board-engine .be-power span { width:28px;height:16px;background:var(--fg-faint);border-radius:10px;display:flex;align-items:center;padding:2px;box-sizing:border-box }
+.board-engine .be-power span::before { content:'';width:12px;height:12px;background:white;border-radius:50% }
+.board-engine .be-power[aria-checked=true] span { background:var(--accent);justify-content:flex-end }
+.board-engine .be-main { display:flex; flex:1; min-height:0; min-width:0 }
+.board-engine aside { background:var(--be-fill); width:200px; flex:none; overflow:auto; border-right:1px solid var(--border-soft);padding:12px;box-sizing:border-box }
+.board-engine aside button { display:flex; flex-direction:column; gap:3px; align-items:start; padding:10px; text-align:left; width:100%; margin-bottom:5px }
+.board-engine aside button strong { max-width:100%;overflow:hidden;text-overflow:ellipsis }
+.board-engine aside button:last-child { flex-direction:row; align-items:center; color:var(--accent); border:1px dashed var(--border-soft) }
+.board-engine .be-scroll { display:flex; flex-direction:column; gap:14px; min-width:0; flex:1; padding:18px; overflow:auto;overscroll-behavior:contain }
+.board-engine .be-scroll>* { flex:none }
+.board-engine label { color:var(--fg-dim);font-size:12px; display:grid;gap:5px;flex:1;min-width:100px }
+.board-engine label.be-check { display:flex;align-items:center;flex:none;min-width:auto;padding-top:16px }
+.board-engine input:not([type=checkbox]),.board-engine textarea,.board-engine select {
+  height:auto; font:inherit; font-size:13px; background:var(--be-fill);border:1px solid var(--border-soft);border-radius:9px;padding:8px 10px;color:var(--fg);min-width:0;outline:none;box-sizing:border-box;
+}
+.board-engine textarea { resize:vertical; width:100%; line-height:1.55; background:var(--bg) }
+.board-engine :is(input,textarea,select):focus { border-color:var(--accent); box-shadow:0 0 0 3px var(--be-tint) }
+.board-engine article { display:flex;flex-direction:column; gap:9px;border:1px solid var(--border-soft);border-radius:15px;padding:14px }
+.board-engine article p { margin:0; white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.6 }
+.board-engine .be-vars { gap:5px }
+.board-engine .be-vars button { font:12px ui-monospace,monospace;color:var(--accent);background:var(--be-tint);padding:4px 7px }
+.board-engine .be-code textarea { flex:1;min-height:160px;resize:none;font:12.5px/1.6 ui-monospace,monospace;tab-size:2 }
+.board-engine [role=alert],.board-engine .be-danger { color:var(--danger,#c1423a);overflow-wrap:anywhere }
+.board-engine footer { border-top:1px solid var(--border-soft) }
+.board-engine footer button { border-color:var(--border-soft) }
+.board-engine .be-primary span { max-width:13ch;overflow:hidden;text-overflow:ellipsis }
+@container chats-board-stage (max-width:1120px) {
+  .be-trigger .chats-board-btn-label { display:none }
+}
+@media(max-width:690px){
+  .board-engine .be-main {flex-direction:column}
+  .board-engine aside {display:flex;gap:6px;overflow-x:auto; width:auto;padding:6px;border:0}
+  .board-engine aside button {width:auto;flex:none;margin:0;padding:7px 10px}
+  .board-engine .be-scroll {padding:12px}
+  .board-engine footer input {flex-basis:100%}
+  .board-engine nav span {font-size:11px}
+  .board-engine > :is(header,nav,footer) {padding:8px 10px}
+}
+}

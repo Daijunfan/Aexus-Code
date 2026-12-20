@@ -19,12 +19,29 @@ type SharedEntry<T>={
   staleWhileInactive?:boolean
 }
 
+const EMPTY_ARGS:Record<string,unknown>={}
 const EMPTY_SNAPSHOT:Snapshot<never>={value:[],ready:false,loading:true,error:''}
 const activeCatalogs=new Map<string,SharedEntry<any>>()
+
+export function canonicalCatalogQuery(args?:Record<string,unknown>):string{
+  if(!args||args===EMPTY_ARGS)return ''
+  const keys=Object.keys(args)
+  if(keys.length===0)return ''
+  const sorted=keys.length>1?keys.slice().sort():keys
+  let parts=''
+  for(let i=0;i<sorted.length;i++){
+    const k=sorted[i]
+    const v=args[k]
+    if(v===undefined)continue
+    parts+=(parts?',':'')+JSON.stringify(k)+':'+JSON.stringify(v)
+  }
+  return parts?'{'+parts+'}':''
+}
 
 function getOrCreateEntry<T>(key:string,command:string,query:string):SharedEntry<T>{
   const existing=activeCatalogs.get(key) as SharedEntry<T>|undefined
   if(existing)return existing
+  const callArgs:Record<string,unknown>=query?(JSON.parse(query) as Record<string,unknown>):EMPTY_ARGS
   const subscribers=new Set<Subscriber<T>>()
   const publish=()=>{
     const snap=entry.snapshot
@@ -40,7 +57,7 @@ function getOrCreateEntry<T>(key:string,command:string,query:string):SharedEntry
   const runRefresh=createRefreshQueue(async()=>{
     if(!activeCatalogs.has(key))return
     try{
-      const result=await api.call<T[]>(command,JSON.parse(query))
+      const result=await api.call<T[]>(command,callArgs)
       if(!Array.isArray(result))throw Error('Invalid catalog response')
       if(!activeCatalogs.has(key))return
       entry.staleWhileInactive=false
@@ -106,9 +123,9 @@ function getOrCreateEntry<T>(key:string,command:string,query:string):SharedEntry
 }
 
 /** Shared query lifecycle, not a shared permission cache. Each catalog owns its API. */
-export function useCatalog<T>(command:string,enabled:boolean,matches:(event:Event)=>boolean,delay=40,args:Record<string,unknown>={},active=true){
-  const query=JSON.stringify(args)
-  const key=`${command}\u0000${query}`
+export function useCatalog<T>(command:string,enabled:boolean,matches:(event:Event)=>boolean,delay=40,args:Record<string,unknown>=EMPTY_ARGS,active=true){
+  const query=canonicalCatalogQuery(args)
+  const key=query?`${command}\u0000${query}`:command
   const initial=enabled?activeCatalogs.get(key)?.snapshot as Snapshot<T>|undefined:undefined
   const [snapshot,setSnapshot]=useState<Snapshot<T>>(()=>initial??(EMPTY_SNAPSHOT as Snapshot<T>))
   const filter=useRef(matches);filter.current=matches

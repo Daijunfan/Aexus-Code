@@ -5,6 +5,11 @@ import { api } from '../api'
 import { interfaceLanguage, translate as uiText } from '../i18n'
 import { openHubEntity } from '../navigation/hubRouter'
 import { activeDialog } from '../office/useDialogFocus'
+import {
+  resolveScopedPortalContainer,
+  resolveScopedRoot,
+  useHostRuntime,
+} from '../runtime/hostContext'
 import { isImeComposing } from '../utils/clientPlatform'
 import { emitAmbientFeedback } from './ambientFeedback'
 import { askBotWithContext, type AskBotWithContextInput } from './askBotWithContext'
@@ -74,11 +79,61 @@ function hasActiveTextSelection(): boolean {
   return Boolean(selection && !selection.isCollapsed && selection.toString().trim().length > 0)
 }
 
-function hasBlockingChannelOverlay(): boolean {
+const queryActiveDialog: (scopeEl?: Element | null) => HTMLElement | undefined = activeDialog
+
+function hasBlockingChannelOverlay(sectionEl?: HTMLElement | null): boolean {
   if (typeof document === 'undefined') return false
-  if (activeDialog() || hasVisibleFloatingMenu()) return true
-  const overlay = document.querySelector<HTMLElement>(BLOCKING_OVERLAY_SELECTOR)
-  return Boolean(overlay && isSurfaceNodeActive(overlay))
+  const root = resolveScopedRoot(sectionEl)
+  const portal = resolveScopedPortalContainer(sectionEl)
+  const dialog = queryActiveDialog(sectionEl)
+  if (dialog) {
+    const inScopedContainers =
+      root === document.documentElement ||
+      root.contains(dialog) ||
+      Boolean(portal && portal !== document.body && portal.contains(dialog))
+    if (inScopedContainers) return true
+  }
+  if (hasVisibleFloatingMenu(sectionEl)) return true
+  const containers: ParentNode[] = [root]
+  if (portal && !root.contains(portal)) containers.push(portal)
+  for (const container of containers) {
+    const overlays = container.querySelectorAll<HTMLElement>(BLOCKING_OVERLAY_SELECTOR)
+    for (let i = 0; i < overlays.length; i += 1) {
+      if (isSurfaceNodeActive(overlays[i])) return true
+    }
+  }
+  return false
+}
+
+function isTriageEventInEmbeddedScope(
+  event: KeyboardEvent,
+  anchorEl: HTMLElement | null | undefined,
+  explicitEmbedded?: boolean,
+  explicitPortal?: HTMLElement | null,
+): boolean {
+  if (typeof document === 'undefined') return false
+  const scopeRoot = resolveScopedRoot(anchorEl)
+  if (!scopeRoot) return false
+  if (scopeRoot.dataset.hostVisible === 'false') return false
+  const isEmbedded =
+    explicitEmbedded === true ||
+    scopeRoot.dataset.hostMode === 'embedded' ||
+    (scopeRoot !== document.documentElement &&
+      document.documentElement.dataset.aexusEmbedded === 'true')
+  if (!isEmbedded) return true
+  const portal = explicitPortal ?? resolveScopedPortalContainer(anchorEl ?? scopeRoot)
+  const isTopDoc = (node: Node | null): boolean =>
+    !node || node === document || node === document.body || node === document.documentElement
+  const inScope = (node: Node | null): boolean =>
+    Boolean(
+      node &&
+        !isTopDoc(node) &&
+        (scopeRoot.contains(node) ||
+          (portal && portal !== document.body && portal.contains(node))),
+    )
+  const targetNode = event.target instanceof Node ? event.target : null
+  if (!isTopDoc(targetNode)) return inScope(targetNode)
+  return inScope(document.activeElement)
 }
 
 function queryVisibleCards(feedEl: HTMLElement): HTMLElement[] {
@@ -373,11 +428,13 @@ async function runCardAction(
 
 export function triageChannelKeydown(event: KeyboardEvent, ctx: ChannelTriageRuntimeContext): boolean {
   const feedEl = ctx.feedEl
-  if (!feedEl || !isSurfaceNodeActive(ctx.sectionEl ?? feedEl)) return false
+  const anchorEl = ctx.sectionEl ?? feedEl
+  if (!feedEl || !isSurfaceNodeActive(anchorEl)) return false
+  if (!isTriageEventInEmbeddedScope(event, anchorEl)) return false
   if (event.defaultPrevented || isImeComposing(event)) return false
   if (event.metaKey || event.ctrlKey || event.altKey) return false
   if (isEditableTriageTarget(event.target)) return false
-  if (hasBlockingChannelOverlay()) return false
+  if (hasBlockingChannelOverlay(anchorEl)) return false
 
   if (event.key === 'Escape') {
     if (clearChannelKeyboardFocus(feedEl, ctx.focusedPostIdRef)) {
@@ -487,10 +544,12 @@ export function ensureGlobalChannelKeyboardTriage(): () => void {
     let activeSection: HTMLElement | null = null
     for (let i = 0; i < sections.length; i += 1) {
       const candidate = sections[i]
-      if (isSurfaceNodeActive(candidate)) {
-        activeSection = candidate
-        break
-      }
+      const scopeRoot = resolveScopedRoot(candidate)
+      if (scopeRoot?.dataset.hostVisible === 'false') continue
+      if (!isSurfaceNodeActive(candidate)) continue
+      if (!isTriageEventInEmbeddedScope(event, candidate)) continue
+      activeSection = candidate
+      break
     }
     if (!activeSection || activeSection.dataset.channelTriageHook === 'true') return
 
@@ -537,6 +596,9 @@ export function useChannelKeyboardTriage(
   targetOrOptions: RefObject<HTMLElement | null> | ChannelKeyboardTriageOptions,
   maybeOptions?: Omit<ChannelKeyboardTriageOptions, 'containerRef'>,
 ): ChannelKeyboardTriageHandle {
+  const host = useHostRuntime()
+  const hostRef = useRef(host)
+  hostRef.current = host
   const options = normalizeHookArgs(targetOrOptions, maybeOptions)
   const focusedPostIdRef = useRef<string | null>(null)
   const latestOptionsRef = useRef(options)
@@ -562,7 +624,7 @@ export function useChannelKeyboardTriage(
     [resolveFeed],
   )
 
-  const enabled = (options.enabled ?? true) && (options.active ?? true)
+  const enabled = (options.enabled ?? true) && (options.active ?? true) && host.visible !== false
 
   useEffect(() => {
     focusedPostIdRef.current = null
@@ -583,12 +645,24 @@ export function useChannelKeyboardTriage(
     }
 
     const onKeyDown = (event: KeyboardEvent) => {
+      const currentHost = hostRef.current
+      if (currentHost.visible === false) return
       const opts = latestOptionsRef.current
       if ((opts.enabled ?? true) === false || (opts.active ?? true) === false) return
       const currentFeed = resolveFeed()
       if (!currentFeed) return
       const currentSection =
         opts.sectionRef?.current ?? currentFeed.closest<HTMLElement>('.channel-conversation') ?? currentFeed
+      if (
+        !isTriageEventInEmbeddedScope(
+          event,
+          currentHost.rootElement ?? currentSection,
+          currentHost.mode === 'embedded',
+          currentHost.portalContainer,
+        )
+      ) {
+        return
+      }
 
       triageChannelKeydown(event, {
         feedEl: currentFeed,

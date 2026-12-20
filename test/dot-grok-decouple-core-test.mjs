@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { createHmac, randomBytes } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { WebSocket } from 'ws'
@@ -13,10 +14,21 @@ let f, chrome
 try {
   f = await fixtureCore({ AEXUS_BOT_CHATS_EXT_PORT: '0' })
   const { extensionPort } = await f.cli('chats', 'status')
+  const pairingToken = JSON.parse(
+    fs.readFileSync(path.join(f.env.AEXUS_BOT_HOME, 'chats-web', 'ext-bridge-token.json'), 'utf8'),
+  ).token
   chrome = new WebSocket(`ws://127.0.0.1:${extensionPort}/ext-ws`)
-  await new Promise((resolve, reject) => { chrome.once('open', resolve); chrome.once('error', reject) })
   chrome.on('message', payload => {
-    const { id, method, params } = JSON.parse(payload)
+    const msg = JSON.parse(payload)
+    if (msg?.type === 'challenge') {
+      const clientNonce = randomBytes(16).toString('hex')
+      const authProof = createHmac('sha256', pairingToken)
+        .update(`client:${msg.serverNonce}:${clientNonce}`, 'utf8')
+        .digest('hex')
+      chrome.send(JSON.stringify({ type: 'hello', client: 'fixture-chrome', version: '1.0.0', clientNonce, authProof }))
+      return
+    }
+    const { id, method, params } = msg
     if (id === undefined) return
     let result = {}
     if (method === 'botPage') {
@@ -25,7 +37,7 @@ try {
     }
     chrome.send(JSON.stringify({ id, ok: true, result }))
   })
-  chrome.send(JSON.stringify({ type: 'hello', client: 'fixture-chrome', version: '1.0.0' }))
+  await new Promise((resolve, reject) => { chrome.once('open', resolve); chrome.once('error', reject) })
   await f.until(async () => (await f.cli('chats', 'status')).extensionConnected, 'Chrome connected')
   const rpc = async (token, cmd, args = {}) => {
     const reply = await f.request(token, cmd, args)

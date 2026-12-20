@@ -22,7 +22,7 @@ import { requirePlugin } from '../plugins/registry'
 import { openPluginWindow } from '../plugins/windows'
 import { getLibraryView, getMessagesView, getNewsView, getView, setView } from '../presentation'
 import { listLive } from '../sessions'
-import { getPreferences, readStore, setPreferences } from '../store'
+import { getPreferences, readStoreReadOnly, setPreferences } from '../store'
 import { centralizedWorkspacesRoot } from '../workspaces'
 import { pluginWorkspace } from './shared-helpers'
 
@@ -42,13 +42,16 @@ function channelIdentity(id: unknown): { id: string; kind: string } {
 export const viewsUiDomain: DomainModule = {
   name: 'views-ui',
   handlers: {
-    'status': () => ({
-      running: true,
-      home: APP_HOME,
-      workspacesRoot: centralizedWorkspacesRoot(readStore()),
-      live: listLive().length,
-      stored: readStore().sessions.length,
-    }),
+    'status': () => {
+      const store = readStoreReadOnly()
+      return {
+        running: true,
+        home: APP_HOME,
+        workspacesRoot: centralizedWorkspacesRoot(store),
+        live: listLive().length,
+        stored: store.sessions.length,
+      }
+    },
     'system.info': () => ({
       ...runtimeInfo(),
       clientId: requestContext().clientId,
@@ -97,19 +100,47 @@ export const viewsUiDomain: DomainModule = {
       if (a.librarySection !== undefined && mode.id !== 'library') {
         throw Error('Library sections belong to Library')
       }
+      if (a.chatsSubpage !== undefined && mode.id !== 'chats') throw Error('Subpages belong to Chats')
       const current = getView()
+      if (mode.id === 'chats') {
+        await beforeViewChange('messages')
+        return setView({ kind: 'messages', shared: getView().shared })
+      }
       if (mode.id === 'library') {
         const nextSection = a.librarySection as ViewState['librarySection'] | undefined
-        if (current.kind === 'library' && (!nextSection || current.librarySection === nextSection)) {
+        if (
+          current.kind === 'settings' &&
+          current.settings === 'library' &&
+          (!nextSection || current.librarySection === nextSection)
+        ) {
           return current
         }
-        await beforeViewChange('library')
+        await beforeViewChange('settings')
         const saved = getLibraryView()
+        const returnTo =
+          current.kind === 'messages'
+            ? {
+                kind: 'messages' as const,
+                employee: current.employee,
+                ...(current.chatId ? { chatId: current.chatId } : {}),
+              }
+            : current.kind === 'news'
+              ? {
+                  kind: 'news' as const,
+                  ...(current.channelId ? { channelId: current.channelId } : {}),
+                  ...(current.sourceId ? { sourceId: current.sourceId } : {}),
+                  ...(current.chatId ? { chatId: current.chatId } : {}),
+                }
+              : current.kind === 'settings'
+                ? current.returnTo
+                : { kind: 'messages' as const }
         return setView({
-          kind: 'library',
+          kind: 'settings',
+          settings: 'library',
           librarySection: nextSection ?? saved.librarySection ?? 'files',
           libraryHostId: saved.libraryHostId,
           shared: getView().shared,
+          returnTo,
         })
       }
       await beforeViewChange(mode.id)
@@ -118,13 +149,12 @@ export const viewsUiDomain: DomainModule = {
         try {
           if (saved.employee) {
             recoverFailedInitialization(saved.employee)
-            if (!readStore().sessions.some((card) => card.id === saved.employee && !card.deleting && employeeReady(card))) {
+            if (!readStoreReadOnly().sessions.some((card) => card.id === saved.employee && !card.deleting && employeeReady(card))) {
               return setView({ kind: 'messages' })
             }
           }
           if (saved.chatId) {
-            const group = getChatGroup(saved.chatId)
-            if (isBotChannel(group)) saved.chatId = undefined
+            getChatGroup(saved.chatId)
           }
           return setView({ kind: 'messages', employee: saved.employee, chatId: saved.chatId, shared: saved.shared })
         } catch {
@@ -136,32 +166,28 @@ export const viewsUiDomain: DomainModule = {
         try {
           if (saved.chatId) {
             const group = getChatGroup(saved.chatId)
-            if (isBotChannel(group)) {
-              return setView({ kind: 'news', chatId: group.id, shared: saved.shared })
-            }
-            delete saved.chatId
+            return setView({ kind: 'messages', chatId: group.id, shared: saved.shared })
           }
-          if (saved.sourceId) saved.channelId = socialIdentity('source:' + saved.sourceId).channelId
-          if (saved.channelId) {
-            const channel = channelIdentity(saved.channelId)
-            saved.channelId = channel.id
-            if (['youtube', 'x', 'telegram'].includes(channel.kind)) delete saved.sourceId
-          }
-          return setView({ kind: 'news', channelId: saved.channelId, sourceId: saved.sourceId, shared: saved.shared })
+          return setView({ kind: 'messages', shared: saved.shared })
         } catch {
-          return setView({ kind: 'news' })
+          return setView({ kind: 'messages' })
         }
       }
       throw Error('Unknown application view')
     },
     'view.get': () => getView(),
     'view.open': async ({ args: a, s, beforeViewChange }) => {
-      const kind = a.kind as ViewState['kind']
-      const store = readStore()
-      if (!['library', 'employee', 'conversation', 'initialization', 'settings', 'plugin', 'clone', 'messages', 'news'].includes(kind)) {
+      // Older clients opened channel and source links from Messages.
+      const kind: ViewState['kind'] = a.kind === 'messages' && (a.channelId !== undefined || a.sourceId !== undefined) ? 'news' : a.kind
+      const store = readStoreReadOnly()
+      if (!['chats', 'library', 'employee', 'conversation', 'initialization', 'settings', 'plugin', 'clone', 'messages', 'news'].includes(kind)) {
         throw new Error('Unknown view kind')
       }
-      // Legacy callers requesting { kind: 'settings', settings: 'library' } smoothly route to the top-level Library view.
+      if (a.chatsSubpage !== undefined && (kind !== 'chats' || !['web','board','dot-grok'].includes(a.chatsSubpage))) throw Error('Choose a Chats subpage')
+      if (kind === 'chats') {
+        await beforeViewChange('messages')
+        return setView({ kind: 'messages', ...(a.chatId ? { chatId: a.chatId } : {}) })
+      }
       const isLibraryTarget = kind === 'library' || (kind === 'settings' && a.settings === 'library')
       if (a.librarySection !== undefined && (!isLibraryTarget || !['overview', 'files', 'search', 'hosts'].includes(a.librarySection))) {
         throw Error('Choose overview, files, search or hosts for Library')
@@ -204,29 +230,44 @@ export const viewsUiDomain: DomainModule = {
         const card = store.sessions.find((c) => c.id === a.employee)!
         if (card.pluginId !== pluginId) throw new Error('员工不属于当前插件')
       }
-      const resolvedKind: ViewState['kind'] = isLibraryTarget ? 'library' : chatTargetBotChannel ? 'news' : kind
+      const resolvedKind: ViewState['kind'] =
+        kind === 'library'
+          ? 'settings'
+          : chatTargetBotChannel || (kind === 'news' && !a.channelId && !a.sourceId)
+            ? 'messages'
+            : kind
       await beforeViewChange(resolvedKind)
       if (kind === 'plugin') {
         await openPluginWindow(s(pluginId), pluginWorkspace({ id: pluginId }))
         return setView({ kind: 'plugin', pluginId })
       }
       const previous = getView()
+      const explicitReturnTo =
+        a.returnTo && typeof a.returnTo === 'object' && typeof a.returnTo.kind === 'string' && a.returnTo.kind !== 'library'
+          ? a.returnTo
+          : undefined
       const returnTo = !['library', 'messages', 'news', 'plugin'].includes(resolvedKind)
-        ? previous.kind === 'library'
-          ? { kind: 'library' as const, librarySection: previous.librarySection }
-          : previous.kind === 'news'
-            ? {
-                kind: 'news' as const,
-                ...(previous.chatId ? { chatId: previous.chatId } : {}),
-                ...(previous.channelId ? { channelId: previous.channelId, ...(previous.sourceId ? { sourceId: previous.sourceId } : {}) } : {}),
-              }
-            : previous.kind === 'messages'
-              ? {
-                  kind: 'messages' as const,
-                  employee: previous.employee,
-                  ...(previous.chatId ? { chatId: previous.chatId } : {}),
-                }
-              : previous.returnTo
+        ? explicitReturnTo ??
+          (previous.kind === 'chats'
+            ? { kind: 'chats' as const, chatsSubpage: previous.chatsSubpage, chatId: previous.chatId }
+            : previous.kind === 'library'
+              ? previous.returnTo && previous.returnTo.kind !== 'library'
+                ? previous.returnTo
+                : { kind: 'messages' as const }
+              : previous.kind === 'news'
+                ? {
+                    kind: 'news' as const,
+                    ...(previous.chatId ? { chatId: previous.chatId } : {}),
+                    ...(previous.channelId ? { channelId: previous.channelId } : {}),
+                    ...(previous.sourceId ? { sourceId: previous.sourceId } : {}),
+                  }
+                : previous.kind === 'messages'
+                  ? {
+                      kind: 'messages' as const,
+                      employee: previous.employee,
+                      ...(previous.chatId ? { chatId: previous.chatId } : {}),
+                    }
+                  : previous.returnTo)
         : undefined
       return setView({
         kind: resolvedKind,
@@ -240,7 +281,8 @@ export const viewsUiDomain: DomainModule = {
                     ? undefined
                     : previous.libraryHostId,
               ...(a.libraryQuery !== undefined ? { libraryQuery: a.libraryQuery } : {}),
-              settings: undefined,
+              ...(a.libraryDocument !== undefined ? { libraryDocument: a.libraryDocument } : {}),
+              settings: 'library',
             }
           : { settings: a.settings }),
         name: a.name,
@@ -258,30 +300,16 @@ export const viewsUiDomain: DomainModule = {
       await beforeViewChange()
       const view = getView()
       const back = view.returnTo
+      if (back?.kind === 'chats') return setView(back)
       if (back?.kind === 'library') {
-        return setView({ kind: 'library', librarySection: back.librarySection ?? 'files' })
+        return setView({ kind: 'messages' })
       }
       if (back?.kind === 'news') {
-        if (back.chatId) {
-          try {
-            const group = getChatGroup(back.chatId)
-            if (isBotChannel(group)) return setView({ kind: 'news', chatId: group.id })
-          } catch {}
-        }
-        let channelId: string | undefined
-        let channelKind: string | undefined
-        if (back.channelId) {
-          try {
-            const channel = channelIdentity(back.channelId)
-            channelId = channel.id
-            channelKind = channel.kind
-          } catch {}
-        }
         return setView({
           kind: 'news',
-          ...(channelId
-            ? { channelId, ...(back.sourceId && !['youtube', 'x', 'telegram'].includes(channelKind ?? '') ? { sourceId: back.sourceId } : {}) }
-            : {}),
+          ...(back.channelId ? { channelId: back.channelId } : {}),
+          ...(back.sourceId ? { sourceId: back.sourceId } : {}),
+          ...(back.chatId ? { chatId: back.chatId } : {}),
         })
       }
       if (back) {
@@ -294,10 +322,11 @@ export const viewsUiDomain: DomainModule = {
         }
         return setView({
           kind: 'messages',
-          employee: readStore().sessions.some((card) => card.id === back.employee && !card.deleting) ? back.employee : undefined,
+          employee: readStoreReadOnly().sessions.some((card) => card.id === back.employee && !card.deleting) ? back.employee : undefined,
           ...(hasChat ? { chatId: back.chatId } : {}),
         })
       }
+      if (view.kind === 'news' && (view.channelId || view.sourceId || view.chatId)) return setView({ kind: 'news' })
       return setView({ kind: 'messages', ...(view.pluginId ? { pluginId: view.pluginId } : {}) })
     },
     'view.tools': async ({ args: a, beforeViewChange }) => {

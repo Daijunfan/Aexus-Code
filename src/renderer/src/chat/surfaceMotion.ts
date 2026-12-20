@@ -9,7 +9,7 @@ import {
   type ReactNode,
   type RefObject,
 } from 'react'
-import { api } from '../api'
+import type { AgentsApi } from '../api'
 
 export type SurfaceMotion = 'menu' | 'file-menu' | 'panel' | 'dialog' | 'strip' | 'toast'
 export const messageEase = 'cubic-bezier(.2,.9,.24,1)'
@@ -24,11 +24,21 @@ const reducedMotionMedia =
 
 export const prefersReducedMotion = () => Boolean(reducedMotionMedia?.matches)
 
-export const isOsWindowHidden = () =>
-  typeof document !== 'undefined' &&
-  (Boolean(document.hidden) || document.documentElement.dataset.windowHidden === 'true')
+let scopedRootEl: HTMLElement | null = null
+const scopeStack: Array<{ token: symbol; el: HTMLElement }> = []
 
-export const motionAllowed = () => !isOsWindowHidden() && !prefersReducedMotion()
+export const isOsWindowHidden = (el?: Element | null): boolean => {
+  if (typeof document === 'undefined') return false
+  if (document.hidden) return true
+  const nearestRoot = (el?.closest?.('.aexus-bot-root') as HTMLElement | null) ?? scopedRootEl
+  if (nearestRoot) {
+    if (nearestRoot.dataset.windowHidden === 'true') return true
+    if (nearestRoot.dataset.hostMode === 'embedded') return false
+  }
+  return document.documentElement?.dataset?.windowHidden === 'true'
+}
+
+export const motionAllowed = (el?: Element | null) => !isOsWindowHidden(el) && !prefersReducedMotion()
 
 export function inheritSurfacePalette(element: HTMLElement, owner: HTMLElement) {
   const style = getComputedStyle(owner)
@@ -71,45 +81,161 @@ export function playViewReveal(element: HTMLElement, done?: () => void) {
 
 const motionListeners = new Set<() => void>()
 let removeMotionListeners: (() => void) | undefined
+let activeAttrObserver: MutationObserver | null = null
+
 const notifyMotion = () => {
   for (const notify of motionListeners) notify()
 }
 
-const setWindowHiddenAttr = (hidden: boolean) => {
-  if (typeof document === 'undefined') return
-  const wasHidden = document.documentElement.dataset.windowHidden === 'true'
-  if (hidden) document.documentElement.dataset.windowHidden = 'true'
-  else delete document.documentElement.dataset.windowHidden
-  if (wasHidden !== hidden) notifyMotion()
+function rebindMotionAttrObserver(): void {
+  if (!activeAttrObserver || typeof document === 'undefined') return
+  activeAttrObserver.disconnect()
+  const observeTarget = scopedRootEl ?? document.documentElement
+  if (observeTarget) {
+    activeAttrObserver.observe(observeTarget, {
+      attributes: true,
+      attributeFilter: ['data-window-hidden'],
+    })
+  }
 }
 
-if (typeof window !== 'undefined') {
-  api.onEvent((event) => {
-    if (event.channel === 'desktop:visibility' && typeof event.payload?.visible === 'boolean') {
-      setWindowHiddenAttr(!event.payload.visible)
+export function setSurfaceMotionScopeElement(el: HTMLElement | null): () => void {
+  if (!el) {
+    if (scopeStack.length === 0 && scopedRootEl !== null) {
+      scopedRootEl = null
+      rebindMotionAttrObserver()
+      notifyMotion()
+    }
+    return () => {}
+  }
+  const token = Symbol('surface-motion-scope')
+  scopeStack.push({ token, el })
+  const prev = scopedRootEl
+  scopedRootEl = el
+  if (prev !== scopedRootEl) {
+    rebindMotionAttrObserver()
+    notifyMotion()
+  }
+  let disposed = false
+  return () => {
+    if (disposed) return
+    disposed = true
+    const idx = scopeStack.findIndex((entry) => entry.token === token)
+    if (idx !== -1) {
+      scopeStack.splice(idx, 1)
+    }
+    const next = scopeStack.length > 0 ? scopeStack[scopeStack.length - 1]!.el : null
+    if (scopedRootEl !== next) {
+      scopedRootEl = next
+      rebindMotionAttrObserver()
+      notifyMotion()
+    }
+  }
+}
+
+function shouldMirrorWindowHiddenToDocument(target: HTMLElement | null): boolean {
+  if (typeof document === 'undefined' || !document.documentElement) return false
+  if (document.documentElement.dataset.aexusEmbedded === 'true') return false
+  if (!target || target === document.documentElement) return true
+  return target.dataset.hostMode === 'standalone'
+}
+
+export function attachSurfaceMotionTransport(
+  transport: Pick<AgentsApi, 'onEvent'>,
+  rootEl?: HTMLElement | null,
+): () => void {
+  const releaseScope = rootEl ? setSurfaceMotionScopeElement(rootEl) : null
+  let wroteTargetHidden = false
+  let mirroredDocHidden = false
+
+  const applyVisibility = (hidden: boolean) => {
+    if (typeof document === 'undefined') return
+    const target = rootEl ?? scopedRootEl
+    let changed = false
+
+    if (target && target !== document.documentElement) {
+      const wasTargetHidden = target.dataset.windowHidden === 'true'
+      if (hidden) {
+        target.dataset.windowHidden = 'true'
+        wroteTargetHidden = true
+      } else {
+        delete target.dataset.windowHidden
+        wroteTargetHidden = false
+      }
+      if (wasTargetHidden !== hidden) changed = true
+    }
+
+    if (shouldMirrorWindowHiddenToDocument(target)) {
+      const docEl = document.documentElement
+      const wasDocHidden = docEl.dataset.windowHidden === 'true'
+      if (hidden) {
+        docEl.dataset.windowHidden = 'true'
+        mirroredDocHidden = true
+      } else {
+        delete docEl.dataset.windowHidden
+        mirroredDocHidden = false
+      }
+      if (wasDocHidden !== hidden) changed = true
+    }
+
+    if (changed) notifyMotion()
+  }
+
+  const off = transport.onEvent((event) => {
+    if (event?.channel === 'desktop:visibility' && typeof event.payload?.visible === 'boolean') {
+      applyVisibility(!event.payload.visible)
     }
   })
+
+  let disposed = false
+  return () => {
+    if (disposed) return
+    disposed = true
+    off()
+    const target = rootEl ?? scopedRootEl
+    let changed = false
+    if (wroteTargetHidden && target && target.dataset.windowHidden === 'true') {
+      delete target.dataset.windowHidden
+      changed = true
+    }
+    if (
+      mirroredDocHidden &&
+      typeof document !== 'undefined' &&
+      document.documentElement?.dataset.windowHidden === 'true'
+    ) {
+      delete document.documentElement.dataset.windowHidden
+      changed = true
+    }
+    releaseScope?.()
+    if (changed) notifyMotion()
+  }
 }
 
 const subscribeMotion = (listener: () => void) => {
   motionListeners.add(listener)
   if (!removeMotionListeners && typeof document !== 'undefined') {
     const onVis = () => {
-      if (!document.hidden && document.documentElement.dataset.windowHidden === 'true') {
-        delete document.documentElement.dataset.windowHidden
+      if (!document.hidden) {
+        if (scopedRootEl?.dataset.windowHidden === 'true') {
+          delete scopedRootEl.dataset.windowHidden
+        }
+        if (
+          shouldMirrorWindowHiddenToDocument(scopedRootEl) &&
+          document.documentElement?.dataset.windowHidden === 'true'
+        ) {
+          delete document.documentElement.dataset.windowHidden
+        }
       }
       notifyMotion()
     }
-    const attrObserver =
+    activeAttrObserver =
       typeof MutationObserver !== 'undefined' ? new MutationObserver(() => notifyMotion()) : null
-    attrObserver?.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ['data-window-hidden'],
-    })
+    rebindMotionAttrObserver()
     reducedMotionMedia?.addEventListener('change', notifyMotion)
     document.addEventListener('visibilitychange', onVis)
     removeMotionListeners = () => {
-      attrObserver?.disconnect()
+      activeAttrObserver?.disconnect()
+      activeAttrObserver = null
       reducedMotionMedia?.removeEventListener('change', notifyMotion)
       document.removeEventListener('visibilitychange', onVis)
     }
@@ -142,14 +268,14 @@ export function playMessageMotion(
   done?: () => void,
   easing: string = messageEase,
 ): Animation | undefined {
-  if (!motionAllowed() || typeof element.animate !== 'function') {
+  if (!motionAllowed(element) || typeof element.animate !== 'function') {
     done?.()
     return undefined
   }
   const animation = element.animate(frames, { duration, easing, fill: 'none' })
   let cleaned = false
   const finish = () => {
-    if (isOsWindowHidden() || prefersReducedMotion()) animation.finish()
+    if (isOsWindowHidden(element) || prefersReducedMotion()) animation.finish()
   }
   const clean = () => {
     if (cleaned) return
@@ -241,7 +367,7 @@ export function Presence({
 export function exitSurface(node: HTMLElement, kind?: SurfaceMotion) {
   if (!node || !node.isConnected) return
   node.dataset.state = 'closed'
-  if (!motionAllowed() || typeof node.animate !== 'function') return
+  if (!motionAllowed(node) || typeof node.animate !== 'function') return
   const resolvedKind = kind ?? (node.dataset.messageSurface as SurfaceMotion | undefined)
   const toTransform =
     resolvedKind === 'file-menu'

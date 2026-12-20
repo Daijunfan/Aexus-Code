@@ -2,18 +2,19 @@ import fs from 'node:fs'
 import path from 'node:path'
 import type { LibraryDomainId } from '../../shared/library-api'
 import { APP_HOME } from '../../shared/protocol'
-import { catalog as chatCatalog } from '../chat-group-store'
+import type { Store } from '../../shared/types'
+import { catalogReadOnly as chatCatalog } from '../chat-group-store'
 import { directMediaRoot } from '../direct-messages'
-import { isInside, resolveSafePath } from '../fs/path-guard'
+import { isInside } from '../fs/path-guard'
 import { sharedDirectory } from '../shared-directory'
-import { readStore } from '../store'
+import { readStoreReadOnly } from '../store'
 import { centralizedWorkspacesRoot } from '../workspaces'
 
 export { formatBytes } from '../../shared/format/bytes'
 export { resolveSafePath } from '../fs/path-guard'
 
 export function insideOrEqual(root: string, candidate: string): boolean {
-  return isInside(root, candidate, { allowEqual: true })
+  return isInside(root, candidate, { allowEqual: true, realpath: true })
 }
 
 export function localEmployeeWorkspace(card: { id: string; cwd?: string; kind?: string }): string | undefined {
@@ -22,7 +23,7 @@ export function localEmployeeWorkspace(card: { id: string; cwd?: string; kind?: 
   return card.cwd
 }
 
-export function requireWorkspaceRoot(_store: ReturnType<typeof readStore>, card: { id: string; cwd?: string; kind?: string }): string {
+export function requireWorkspaceRoot(_store: Readonly<Store>, card: { id: string; cwd?: string; kind?: string }): string {
   const root = localEmployeeWorkspace(card)
   if (!root) throw Error(`Employee ${card.id} has no local workspace root`)
   return root
@@ -30,7 +31,7 @@ export function requireWorkspaceRoot(_store: ReturnType<typeof readStore>, card:
 
 /** IRON SECURITY LAW: prevent any Employee from touching another employee's workspace or private storage. */
 export function assertNotOtherEmployeePath(targetPath: string, actorEmployeeId?: string): void {
-  const store = readStore()
+  const store = readStoreReadOnly()
   const resolved = fs.existsSync(targetPath) ? fs.realpathSync(targetPath) : path.resolve(targetPath)
   for (const card of store.sessions) {
     if (card.deleting) continue
@@ -78,7 +79,7 @@ export function domainRootForPath(domain: LibraryDomainId, targetPath: string): 
     const chatsRoot = path.join(APP_HOME, 'chats')
     const channelsRoot = path.join(APP_HOME, 'channels')
     const convGroupsRoot = path.join(APP_HOME, 'conversation-workspaces', 'group')
-    const workspacesRoot = centralizedWorkspacesRoot(readStore())
+    const workspacesRoot = centralizedWorkspacesRoot(readStoreReadOnly())
     const managedBuckets = ['groups', 'bot-channels', 'channels'].map((sub) => path.join(workspacesRoot, sub))
     const abs = fs.existsSync(targetPath) ? fs.realpathSync(targetPath) : path.resolve(targetPath)
     if (fs.existsSync(channelsRoot) && insideOrEqual(fs.realpathSync(channelsRoot), abs)) return channelsRoot
@@ -95,7 +96,7 @@ export function domainRootForPath(domain: LibraryDomainId, targetPath: string): 
     return chatsRoot
   }
   if (domain === 'employees') {
-    const store = readStore()
+    const store = readStoreReadOnly()
     const abs = fs.existsSync(targetPath) ? fs.realpathSync(targetPath) : path.resolve(targetPath)
     for (const emp of store.sessions.filter((c) => !c.deleting)) {
       const ws = localEmployeeWorkspace(emp)

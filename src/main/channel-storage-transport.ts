@@ -1,6 +1,6 @@
 import {randomUUID} from 'node:crypto'
 import type {ChannelCollector} from '../shared/channels'
-import {one,run} from './channel-store'
+import {all,one,run} from './channel-store'
 import {requireAppAdministrator} from './authorization'
 import {cloudHostTarget} from './cloud-hosts'
 
@@ -9,6 +9,24 @@ type Job={id:string;operation:string;args:Record<string,any>;collector:string;st
 const jobs=new Map<string,Job>(),listeners=new Set<()=>void>()
 const fail=(text:string,code='CHANNEL_STORAGE_UNAVAILABLE',status=503)=>Object.assign(Error(text),{code,status})
 export function channelStorageSettings():ChannelStorageSettings|undefined{const value=one("SELECT value FROM metadata WHERE key='content_storage'")?.value;return value?{...JSON.parse(value),retentionDays:null,platformCapacityBytes:{telegram:1e12,x:1e12,youtube:1e12,zhihu:1e12,linkedin:1e12,reddit:1e12}}:undefined}
+export function isHostReferencedByChannelStorage(hostId:string):boolean{
+ const target=typeof hostId==='string'?hostId.trim():''
+ if(!target)return false
+ if(channelStorageSettings()?.hostId===target)return true
+ for(const row of all('SELECT config FROM channel_storage')){
+  try{
+   const parsed=JSON.parse(String(row.config))
+   if(parsed?.kind==='remote'&&typeof parsed.hostId==='string'&&parsed.hostId.trim()===target)return true
+  }catch{}
+ }
+ for(const row of all('SELECT config FROM channel_engines')){
+  try{
+   const parsed=JSON.parse(String(row.config))
+   if(parsed?.kind==='external'&&typeof parsed.fileStorage?.hostId==='string'&&parsed.fileStorage.hostId.trim()===target)return true
+  }catch{}
+ }
+ return false
+}
 export function configureChannelStorage(patch?:Record<string,any>){
  requireAppAdministrator()
  if(patch){

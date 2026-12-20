@@ -98,7 +98,13 @@ rl.on('line',line=>{
         if(hidden){
           event('item/completed',{threadId:thread,turnId:turn,item:{id:'reading-commentary',type:'agentMessage',text:'PRIVATE_INIT_READING_COMMENTARY'}})
         }
-        event('item/completed',{threadId:thread,turnId:turn,item:{id:'answer',type:'agentMessage',text:ack?ackText:hidden?(fs.existsSync(path.join(control,employee+'.bad-ok'))?'NOT_READY':'OK'):(fs.existsSync(path.join(control,employee+'.reply.txt'))?fs.readFileSync(path.join(control,employee+'.reply.txt'),'utf8'):'VISIBLE_REPLY')}})
+        const tagged=!hidden&&!ack&&fs.existsSync(path.join(control,employee+'.tagged-answer'))
+        if(tagged){
+          event('item/agentMessage/delta',{threadId:thread,turnId:turn,itemId:'progress',delta:'Private progress'})
+          event('item/completed',{threadId:thread,turnId:turn,item:{id:'progress',type:'agentMessage',phase:'commentary',text:'Private progress'}})
+          event('item/completed',{threadId:thread,turnId:turn,item:{id:'partial',type:'agentMessage',phase:'partial_answer',text:'Unfinished draft'}})
+        }
+        event('item/completed',{threadId:thread,turnId:turn,item:{id:'answer',type:'agentMessage',...(tagged?{phase:'final_answer'}:{}),text:ack?ackText:hidden?(fs.existsSync(path.join(control,employee+'.bad-ok'))?'NOT_READY':'OK'):(fs.existsSync(path.join(control,employee+'.reply.txt'))?fs.readFileSync(path.join(control,employee+'.reply.txt'),'utf8'):'VISIBLE_REPLY')}})
         event('turn/completed',{threadId:thread,turn:{id:turn,status:'completed'}})
       }
       void (ack?acknowledgmentText(text,active).then(value=>{ackText=value}):hidden?initialize(active):readWorkDocument(text)).then(async()=>{

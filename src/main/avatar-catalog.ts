@@ -2,9 +2,9 @@ import {DEMON_AVATARS} from '../shared/demon-slayer-avatars'
 import {KARA_AVATARS} from '../shared/garden-of-sinners-avatars'
 import {ANIME_COLLECTION,ANIME_COLLECTION_EDITION,AVATAR_CATALOG,displayAvatar,distributePortraits,enabledAvatarIds,listAvatars,type AvatarCatalogState} from '../shared/avatars'
 import {AVATARS,DEFAULT_AVATAR,SELECTABLE_AVATARS,isAnimeAvatar,currentAvatar,type AvatarKind} from '../shared/office'
-import {readStore,transactStore,STORE_NO_WRITE} from './store'
+import {readStoreReadOnly,transactStore,STORE_NO_WRITE} from './store'
 
-export const activeAvatarIds=()=>enabledAvatarIds(readStore().avatarCatalog)
+export const activeAvatarIds=()=>enabledAvatarIds(readStoreReadOnly().avatarCatalog)
 export function migrateAvatarCollection(){
  transactStore(store=>{
   const catalog=store.avatarCatalog
@@ -39,7 +39,7 @@ export function migrateAvatarCollection(){
 
 export function avatarCatalog(args:{id?:string;query?:string;style?:string;status?:string;all?:boolean}={}){
  if(args.id&&!AVATARS.includes(args.id as AvatarKind))return []
- const store=readStore(),enabled=enabledAvatarIds(store.avatarCatalog),revision=store.avatarCatalog?.revision??0
+ const store=readStoreReadOnly(),enabled=enabledAvatarIds(store.avatarCatalog),revision=store.avatarCatalog?.revision??0
  const status=args.status??(args.all?'all':'active')
  if(!['active','archived','all'].includes(status))throw Error('status must be active, archived or all')
  const assigned=new Map<string,number>(),usage=new Map<string,number>()

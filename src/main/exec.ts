@@ -1,4 +1,4 @@
-import {engineConfiguration} from './engines/configuration'
+import { engineConfiguration } from './engines/configuration'
 import { existsSync, openSync, readSync, closeSync } from 'node:fs'
 import { join, dirname, basename, resolve, delimiter } from 'node:path'
 import { homedir } from 'node:os'
@@ -13,21 +13,104 @@ const EXTRA_DIRS = [
   join(homedir(), '.local', 'bin'),
   join(homedir(), '.bun', 'bin'),
   '/opt/homebrew/bin',
-  '/usr/local/bin'
+  '/usr/local/bin',
 ]
 
 const NODE_DIRS = [
   join(homedir(), '.local', 'node-current', 'bin'),
   join(homedir(), '.nvm', 'current', 'bin'),
   '/opt/homebrew/bin',
-  '/usr/local/bin'
+  '/usr/local/bin',
 ]
 
+/** Core identity & routing variables stripped by default from spawned children. */
+export const STRIPPED_CORE_ENV_KEYS = [
+  'AGENTS_WORKSPACE',
+  'AGENTS_TEAM_ROOT',
+  'AEXUS_BOT_PLUGIN_RPC',
+  'AEXUS_BOT_TOKEN',
+  'AEXUS_BOT_TOKEN_FILE',
+  'AEXUS_BOT_EMPLOYEE',
+  'AEXUS_BOT_SOCKET',
+  'AEXUS_BOT_PORT',
+  'AEXUS_BOT_URL',
+  'AEXUS_BOT_ALLOW_INSECURE',
+  'AEXUS_BOT_CLIENT',
+] as const
+
+/** Exact cloud, SCM, and non-engine credential keys stripped from ambient child processes. */
+export const STRIPPED_SECRET_ENV_KEYS = [
+  'GOOGLE_API_KEY',
+  'GITHUB_TOKEN',
+  'GH_TOKEN',
+  'GITLAB_TOKEN',
+  'GL_TOKEN',
+  'NPM_TOKEN',
+  'SLACK_BOT_TOKEN',
+  'SLACK_APP_TOKEN',
+  'SLACK_TOKEN',
+  'SLACK_SIGNING_SECRET',
+] as const
+
+/** Prefix/regex families for cloud, SCM, and AI provider credentials. */
+export const STRIPPED_CLOUD_SCM_SECRET_PATTERNS: readonly RegExp[] = [
+  /^AWS_/,
+  /^AZURE_/,
+  /^GEMINI_/,
+  /^GOOGLE_API_KEY$/,
+  /^OPENROUTER_/,
+  /^GROQ_/,
+  /^XAI_/,
+  /^GITHUB_TOKEN$/,
+  /^GH_TOKEN$/,
+  /^GITLAB_TOKEN$/,
+  /^GL_TOKEN$/,
+  /^NPM_TOKEN$/,
+  /^SLACK_/,
+  /^NOTION_/,
+]
+
+/** Full secret env pattern list including Core tokens and all engine/cloud/SCM secrets. */
+export const STRIPPED_SECRET_ENV_PATTERNS: readonly RegExp[] = [
+  /^AGENTS_/,
+  /^AEXUS_/,
+  /^ANTHROPIC_/,
+  /^CLAUDE_/,
+  /^OPENAI_/,
+  /^GEMINI_/,
+  /^GOOGLE_API_KEY$/,
+  /^DEEPSEEK_/,
+  /^CLINE_/,
+  /^PI_/,
+  /^OPENROUTER_/,
+  /^GROQ_/,
+  /^XAI_/,
+  /^AWS_/,
+  /^AZURE_/,
+  /^GITHUB_TOKEN$/,
+  /^GH_TOKEN$/,
+  /^GITLAB_TOKEN$/,
+  /^GL_TOKEN$/,
+  /^NPM_TOKEN$/,
+  /^SLACK_/,
+  /^NOTION_/,
+]
+
+const STRIPPED_CORE_SET = new Set<string>(STRIPPED_CORE_ENV_KEYS)
+const STRIPPED_SECRET_KEY_SET = new Set<string>(STRIPPED_SECRET_ENV_KEYS)
+
+export function isCloudOrScmSecretEnvKey(name: string): boolean {
+  return (
+    STRIPPED_SECRET_KEY_SET.has(name) ||
+    STRIPPED_CLOUD_SCM_SECRET_PATTERNS.some((pattern) => pattern.test(name))
+  )
+}
+
 /** True for wrappers that delegate to another CLI rather than being the CLI. */
-function isShim(path: string): boolean {
+function isShim(filePath: string): boolean {
   let fd: number | undefined
   try {
-    fd = openSync(path, 'r')
+    fd = openSync(filePath, 'r')
     const bytes = Buffer.alloc(400)
     const count = readSync(fd, bytes, 0, bytes.length, 0)
     const head = bytes.toString('utf8', 0, count)
@@ -49,32 +132,81 @@ export function resolveBinary(name: string, override?: string): string {
 
   const dirs = [...(process.env.PATH ?? '').split(delimiter), ...EXTRA_DIRS].filter(Boolean)
   for (const dir of dirs) {
-    for(const suffix of process.platform==='win32'?['.exe','.cmd','.bat','']:['']){
-      const candidate=join(dir,name+suffix)
-      if(existsSync(candidate)&&!isShim(candidate))return candidate
+    for (const suffix of process.platform === 'win32' ? ['.exe', '.cmd', '.bat', ''] : ['']) {
+      const candidate = join(dir, name + suffix)
+      if (existsSync(candidate) && !isShim(candidate)) return candidate
     }
   }
   return name
 }
 
 /** A local Manager employee can reach the host CLI from any nested workspace. */
-export function managerCliRoot(cwd?:string,workRoot?:string):string|undefined {
-  if(cwd&&!workRoot)for(let folder=resolve(cwd);;folder=dirname(folder)){
-    if(basename(folder)==='Agents-Managers'&&existsSync(join(folder,'.aexus-bot-manager')))return folder
-    if(dirname(folder)===folder)break
+export function managerCliRoot(cwd?: string, workRoot?: string): string | undefined {
+  if (cwd && !workRoot) {
+    for (let folder = resolve(cwd); ; folder = dirname(folder)) {
+      if (basename(folder) === 'Agents-Managers' && existsSync(join(folder, '.aexus-bot-manager'))) {
+        return folder
+      }
+      if (dirname(folder) === folder) break
+    }
   }
   return undefined
 }
 
-/** Environment for a spawned CLI, with node made available when we can find it. */
-export function childEnv(cwd?: string,workRoot?:string): NodeJS.ProcessEnv {
-  const path = process.env.PATH ?? ''
-  const parts = path.split(delimiter).filter(Boolean)
-  const codex=engineConfiguration('codex'),binary=codex.path??codex.managedPath
-  const helpers=binary?[join(dirname(binary),'../path')].filter(dir=>existsSync(dir)):[]
+/** Environment for a spawned CLI, with node made available and ambient cloud/SCM secrets stripped. */
+export function childEnv(
+  cwd?: string,
+  workRoot?: string,
+  extra?: NodeJS.ProcessEnv,
+): NodeJS.ProcessEnv {
+  const rawPath = process.env.PATH ?? ''
+  const parts = rawPath.split(delimiter).filter(Boolean)
+  const codex = engineConfiguration('codex')
+  const binary = codex.path ?? codex.managedPath
+  const helpers = binary ? [join(dirname(binary), '../path')].filter((dir) => existsSync(dir)) : []
   const missing = NODE_DIRS.filter((d) => existsSync(join(d, 'node')) && !parts.includes(d))
-  const manager=managerCliRoot(cwd,workRoot)&&cwd&&existsSync(join(cwd,'.aexus-bot','bin','agents'))?join(cwd,'.aexus-bot','bin'):undefined
-  const env={...process.env}
-  for(const key of ['AGENTS_WORKSPACE','AGENTS_TEAM_ROOT','AEXUS_BOT_PLUGIN_RPC','AEXUS_BOT_TOKEN','AEXUS_BOT_TOKEN_FILE','AEXUS_BOT_EMPLOYEE','AEXUS_BOT_SOCKET','AEXUS_BOT_PORT','AEXUS_BOT_URL','AEXUS_BOT_ALLOW_INSECURE','AEXUS_BOT_CLIENT'])delete env[key]
-  return { ...env, ...(workRoot&&cwd?{AGENTS_WORKSPACE:cwd}:{}), PATH: [...(workRoot&&cwd?[join(cwd,'.aexus-bot','bin')]:[]),...(manager?[manager]:[]),...helpers,...missing, ...parts].join(delimiter) }
+  const manager =
+    managerCliRoot(cwd, workRoot) && cwd && existsSync(join(cwd, '.aexus-bot', 'bin', 'agents'))
+      ? join(cwd, '.aexus-bot', 'bin')
+      : undefined
+
+  const env: NodeJS.ProcessEnv = {}
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value === undefined) continue
+    if (STRIPPED_CORE_SET.has(key) || isCloudOrScmSecretEnvKey(key)) continue
+    env[key] = value
+  }
+
+  const workBins: string[] = []
+  if (workRoot && cwd) {
+    workBins.push(join(cwd, '.aexus-bot', 'bin'))
+    if (workRoot !== cwd && existsSync(join(workRoot, '.aexus-bot', 'bin'))) {
+      workBins.push(join(workRoot, '.aexus-bot', 'bin'))
+    }
+  } else if (workRoot) {
+    workBins.push(join(workRoot, '.aexus-bot', 'bin'))
+  }
+
+  const mergedPath = [
+    ...workBins,
+    ...(manager ? [manager] : []),
+    ...helpers,
+    ...missing,
+    ...parts,
+  ].join(delimiter)
+
+  const result: NodeJS.ProcessEnv = {
+    ...env,
+    ...(workRoot && cwd ? { AGENTS_WORKSPACE: cwd } : {}),
+    PATH: mergedPath,
+  }
+
+  if (extra) {
+    for (const [key, value] of Object.entries(extra)) {
+      if (value === undefined) delete result[key]
+      else result[key] = value
+    }
+  }
+
+  return result
 }

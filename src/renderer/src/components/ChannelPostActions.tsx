@@ -6,6 +6,7 @@ import { selectedQuote } from '../chat/quoteTextRange'
 import { MESSAGE_REACTIONS, messageKey } from '../../../shared/messenger'
 import { api } from '../api'
 import { interfaceLanguage, translate as uiText, useI18n } from '../i18n'
+import { resolveScopedRoot, useHostRuntime } from '../runtime/hostContext'
 import { openChannelFolderInLibrary } from '../library/openChannelInLibrary'
 import { downloadBrowserFile } from '../web/files'
 import { useMessageOwner } from '../chat/MessageViewport'
@@ -20,6 +21,19 @@ import { emitAmbientFeedback } from '../chat/ambientFeedback'
 import { askBotWithContext } from '../chat/askBotWithContext'
 
 export type OpenChannelActionsMenu = (trigger: HTMLElement) => void
+
+function resolveSafeExternalHref(rawHref: string | undefined): string | null {
+  if (!rawHref) return null
+  const trimmed = rawHref.trim()
+  if (!trimmed) return null
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:' && parsed.protocol !== 'mailto:') return null
+    return trimmed
+  } catch {
+    return null
+  }
+}
 
 /** Cards and full articles share the same context actions and canonical content. */
 export const ChannelPostActions = memo(function ChannelPostActions({
@@ -38,6 +52,7 @@ export const ChannelPostActions = memo(function ChannelPostActions({
   onRegisterOpenMenu?: (openFn: OpenChannelActionsMenu | null) => void
 }) {
   useI18n()
+  const host = useHostRuntime()
   const isZh = interfaceLanguage() === 'zh-CN'
   const root = useRef<HTMLDivElement>(null)
   const alive = useRef(true)
@@ -176,11 +191,9 @@ export const ChannelPostActions = memo(function ChannelPostActions({
     })
 
   const ensureMessagesView = () => {
-    if (
-      typeof document !== 'undefined' &&
-      document.documentElement.dataset.presentation &&
-      document.documentElement.dataset.presentation !== 'messages'
-    ) {
+    if (typeof document === 'undefined') return
+    const scopedRoot = resolveScopedRoot(root.current ?? host.rootElement)
+    if (scopedRoot.dataset.presentation && scopedRoot.dataset.presentation !== 'messages') {
       void api.call('view.open', { kind: 'messages' }).catch(() => {})
     }
   }
@@ -424,7 +437,12 @@ export const ChannelPostActions = memo(function ChannelPostActions({
             <button
               role="menuitem"
               disabled={busy}
-              onClick={() => void run(() => api.call('external.open', { url: post.url }))}
+              onClick={() =>
+                void run(async () => {
+                  const safeUrl = resolveSafeExternalHref(post.url)
+                  if (safeUrl) await api.openExternal(safeUrl)
+                })
+              }
             >
               <Icon name="link-external" />
               {uiText('Original')}

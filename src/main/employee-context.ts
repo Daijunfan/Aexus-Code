@@ -4,7 +4,8 @@ import {isNativeAcp} from '../shared/engines'
 import {AGENT_CONTEXT_REVISION} from '../shared/message-source'
 import {APP_HOME} from '../shared/core-paths'
 import {ROUTER_PROMPT} from './plugins/documents'
-import {readStore,patchSession} from './store'
+import {patchSession} from './store'
+import {employeeIndex} from './employee-index'
 import {readClonedContextPrompt,deleteClonedContext,CLONED_CONTEXT_DIR_NAME} from './clone-context'
 import {createHash} from 'node:crypto'
 import path from 'node:path'
@@ -33,9 +34,14 @@ function buildClonedContextFallback(card:StoredSession){
  return `[Prior Conversation Memory]\nRefer to \`${archive}/context.md\` and \`${archive}/transcript.json\` in your workspace for earlier conversation history and workspace notes. Continue the work seamlessly from where it left off.\n[End of Prior Conversation Memory]`
 }
 
+function activeCard(cardId:string):StoredSession|undefined{
+ const card=employeeIndex().get(cardId)
+ return card&&!card.deleting?card:undefined
+}
+
 /** Check whether a newly-seeded or native-forked cloned session can transparently fall back to its continuity prompt. */
 export function canActivateClonedContextFallback(cardId:string):boolean{
- const card=readStore().sessions.find(c=>c.id===cardId&&!c.deleting)
+ const card=activeCard(cardId)
  const ctx=card?.clonedContext as ExtendedClonedContext|undefined
  if(!ctx)return false
  return (ctx.mode==='native-seeded'||ctx.mode==='native')&&ctx.hasFallbackPrompt===true&&!ctx.consumedAt&&!ctx.pendingInjection
@@ -43,7 +49,7 @@ export function canActivateClonedContextFallback(cardId:string):boolean{
 
 /** Flip a failed native-seeded/native resume onto a fresh session with the seamless continuity prompt queued. */
 export function activateClonedContextFallback(cardId:string,state?:Live):boolean{
- const card=readStore().sessions.find(c=>c.id===cardId&&!c.deleting)
+ const card=activeCard(cardId)
  const ctx=card?.clonedContext as ExtendedClonedContext|undefined
  if(!card||!ctx)return false
  if((ctx.mode!=='native-seeded'&&ctx.mode!=='native')||ctx.hasFallbackPrompt!==true||ctx.consumedAt||ctx.pendingInjection)return false
@@ -71,7 +77,7 @@ export function activateClonedContextFallback(cardId:string,state?:Live):boolean
 
 /** Read the fallback continuity prompt when a runtime retries turn 1 inline on a fresh session. */
 export function prepareInlineClonedContextFallback(cardId:string,state?:Live):string|undefined{
- const card=readStore().sessions.find(c=>c.id===cardId&&!c.deleting)
+ const card=activeCard(cardId)
  if(!card?.clonedContext)return undefined
  const prompt=(readClonedContextPrompt(card.id)??'').trim()||buildClonedContextFallback(card)
  fallbackInFlight.add(card.id)
@@ -85,7 +91,7 @@ export function clearInlineClonedContextFallback(cardId:string){
 
 /** Fixed instructions belong to the native conversation, not every user message or Core process. */
 export function employeeContextPrompt(state:Live,text:string,taskId?:string,options?:{includeClonedContext?:boolean}){
- const card=readStore().sessions.find(card=>card.id===state.cardId&&!card.deleting)
+ const card=activeCard(state.cardId)
  if(!card)throw Error('Employee no longer exists')
  const current=nativeId(state,card),previous=card.instructionContext,native=previous?.nativeId===current?previous:undefined
  const pendingCandidate:PendingInstructions={revision,identity:identity(card),taskId}
@@ -124,14 +130,14 @@ export function employeeContextPrompt(state:Live,text:string,taskId?:string,opti
 
 /** Mark the current native thread as having verified identity/index context (e.g. after a verified probe). */
 export function markEmployeeContextVerified(state:Live){
- const card=readStore().sessions.find(card=>card.id===state.cardId&&!card.deleting),id=card&&nativeId(state,card)
+ const card=activeCard(state.cardId),id=card&&nativeId(state,card)
  if(card&&id)try{patchSession(card.id,{instructionContext:{nativeId:id,revision,identity:identity(card)}})}catch(error){console.error('[Agent context delivery cache]',(error as Error).message)}
 }
 
 /** Persist only after the engine acknowledges input or completes a successful turn. */
 export function confirmEmployeeContext(state:Live,pending=state.pendingInstructions){
  if(!pending||state.acknowledging||pending.taskId!==state.currentTask?.messageId)return
- const card=readStore().sessions.find(card=>card.id===state.cardId&&!card.deleting),id=card&&nativeId(state,card)
+ const card=activeCard(state.cardId),id=card&&nativeId(state,card)
  if(card&&id&&identity(card)===pending.identity)try{patchSession(card.id,{instructionContext:{nativeId:id,revision:pending.revision,identity:pending.identity}})}catch(error){console.error('[Agent context delivery cache]',(error as Error).message)}
  if(state.pendingInstructions===pending)state.pendingInstructions=undefined
 }
@@ -139,7 +145,7 @@ export function confirmEmployeeContext(state:Live,pending=state.pendingInstructi
 /** Clear one-shot cloned memory handoff ONLY after the first real work turn completes successfully. */
 export function confirmClonedContext(state:Live,pending=state.pendingClonedContext){
  if(state.acknowledging||state.privateInitialization)return
- const card=readStore().sessions.find(card=>card.id===state.cardId&&!card.deleting)
+ const card=activeCard(state.cardId)
  const ctx=card?.clonedContext as ExtendedClonedContext|undefined
  if(!card||!ctx)return
  const id=nativeId(state,card)
@@ -170,7 +176,7 @@ export function confirmClonedContext(state:Live,pending=state.pendingClonedConte
 export function clearPendingClonedContext(cardId:string,state?:Live){
  if(state)state.pendingClonedContext=undefined
  fallbackInFlight.delete(cardId)
- const card=readStore().sessions.find(card=>card.id===cardId&&!card.deleting)
+ const card=activeCard(cardId)
  const ctx=card?.clonedContext as ExtendedClonedContext|undefined
  if(card&&ctx&&(ctx.pendingInjection||ctx.hasFallbackPrompt)){
   try{

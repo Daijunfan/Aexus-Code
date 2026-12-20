@@ -1,3 +1,4 @@
+import type { SavedWorkflow } from '../../../../shared/chat-workflows'
 import { useCallback, useContext, useEffect, useId, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type RefObject } from 'react'
 import type { BotBinding } from '../../../../shared/bot-workers'
 import type { ChatComposerChoice, ChatComposerTrigger, ChatSkill, ChatSkillRef } from '../../../../shared/bot-skills'
@@ -99,17 +100,21 @@ export function useNativeComposerPicker({
   selections,
   update,
   autoRefresh = true,
+  workflows,
+  onPickWorkflow,
   localSkills,
   selectedSkills = [],
   onPickSkill,
   allowLocalAt = false,
 }: {
-  target?: { id: string; binding?: string | null; command: 'bot.composer-options' }
+  target?: { id: string; binding?: string | null; command: 'bot.composer-options' | 'chats.composer-options' }
   input: RefObject<HTMLTextAreaElement | null>
   text: string
   selections: ChatComposerChoice[]
   update: (text: string, selections: ChatComposerChoice[]) => void
   autoRefresh?: boolean
+  workflows?: SavedWorkflow[]
+  onPickWorkflow?: (workflow:SavedWorkflow)=>void
   localSkills?: readonly ChatSkill[]
   selectedSkills?: readonly ChatSkillRef[]
   onPickSkill?: (skill: ChatSkill) => void
@@ -148,17 +153,22 @@ export function useNativeComposerPicker({
       open && catalogKey
         ? ready?.filter(
             (item) =>
-              (item.label.toLowerCase().includes(query.toLowerCase()) ||
+              (item.label.toLowerCase().replaceAll('_','-').includes(query.toLowerCase().replaceAll('_','-')) ||
                 (item.description || '').toLowerCase().includes(query.toLowerCase())) &&
               !selections.some((choice) => choiceKey(choice) === choiceKey(item)),
           ) ?? []
         : [],
     [open, catalogKey, ready, query, selections],
   )
-  const totalCount = skillChoices.length + choices.length
+  const workflowChoices = open && trigger === '@' && supportsLocalAt
+    ? (workflows ?? []).filter(w=>w.name.toLowerCase().includes(query.toLowerCase())) : []
+  const localCount = skillChoices.length + workflowChoices.length
+  const totalCount = localCount + choices.length
   const clampedActive = totalCount > 0 ? Math.min(active, totalCount - 1) : 0
   const selectedSkill = clampedActive < skillChoices.length ? skillChoices[clampedActive] : undefined
-  const selected = !selectedSkill ? choices[clampedActive - skillChoices.length] ?? choices[0] : undefined
+  const selectedWorkflow = workflowChoices[clampedActive - skillChoices.length]
+  const selected = clampedActive >= localCount ? choices[clampedActive - localCount] : undefined
+  const [refreshId,reload] = useState(0)
   const refreshing = Boolean(catalogKey && menuKey && job?.key === menuKey && !job.error)
 
   useEffect(() => {
@@ -169,12 +179,12 @@ export function useNativeComposerPicker({
         if (stale) return
         setCatalog(previous => {
           const current = previous?.key === catalogKey ? previous.items : {}
-          return current[trig] ? previous : { key: catalogKey, items: { ...current, [trig]: items } }
+          return { key: catalogKey, items: { ...current, [trig]: items } }
         })
       })
     }
     return () => { stale = true }
-  }, [catalogKey, command, id])
+  }, [catalogKey, command, id, refreshId])
 
   const refreshTrigger = useCallback(async (targetTrigger: ChatComposerTrigger, targetQuery = '') => {
     if (!catalogKey || !id || !command) return
@@ -209,11 +219,11 @@ export function useNativeComposerPicker({
 
   // Auto-load live Chrome native options the very first time the user opens @ or / if cache is empty.
   useEffect(() => {
-    if (!autoRefresh || !open || !menuKey || !trigger || !ready || ready.length > 0 || refreshing) return
+    if (!autoRefresh || !open || !menuKey || !trigger || !ready || ready.length > 0 || refreshing || localCount) return
     if (autoRefreshedKeys.current.has(menuKey)) return
     autoRefreshedKeys.current.add(menuKey)
     void refreshTrigger(trigger, '')
-  }, [autoRefresh, open, menuKey, trigger, ready, refreshing, refreshTrigger])
+  }, [autoRefresh, open, menuKey, trigger, ready, refreshing, refreshTrigger, localCount])
 
   const cachedFor = useCallback(
     (trig: ChatComposerTrigger): ChatComposerChoice[] =>
@@ -239,6 +249,19 @@ export function useNativeComposerPicker({
     requestAnimationFrame(() => {
       input.current?.focus({ preventScroll: true })
       input.current?.setSelectionRange(prefix.length, prefix.length)
+    })
+  }
+
+  function pickWorkflow(item: SavedWorkflow) {
+    const start = startOfQuery - query.length - 1
+    const insert = item.kind === 'prompt' ? item.template : ''
+    update(text.slice(0,start) + insert + text.slice(startOfQuery),selections)
+    setDismissed(key)
+    setCursor(start+insert.length)
+    if (item.kind === 'workflow') onPickWorkflow?.(item)
+    else requestAnimationFrame(()=>{
+      input.current?.focus({preventScroll:true})
+      input.current?.setSelectionRange(start+insert.length,start+insert.length)
     })
   }
 
@@ -280,8 +303,9 @@ export function useNativeComposerPicker({
       const next = (clampedActive + (event.key === 'ArrowDown' ? 1 : -1) + totalCount) % totalCount
       setActive(next)
       document.getElementById(`${listId}-${next}`)?.scrollIntoView({ block: 'nearest' })
-    } else if ((selectedSkill || selected) && !event.shiftKey && (event.key === 'Tab' || event.key === 'Enter')) {
-      if (selectedSkill) pickSkill(selectedSkill)
+    } else if ((selectedSkill || selectedWorkflow || selected) && !event.shiftKey && (event.key === 'Tab' || event.key === 'Enter')) {
+      if (selectedWorkflow) pickWorkflow(selectedWorkflow)
+      else if (selectedSkill) pickSkill(selectedSkill)
       else if (selected) pick(selected)
     } else if (allowFallback || ready || !catalogKey || event.shiftKey || event.key !== 'Enter') {
       return false
@@ -297,6 +321,10 @@ export function useNativeComposerPicker({
     listId,
     selected,
     selectedSkill,
+    selectedWorkflow,
+    pickWorkflow,
+    reload:()=>reload(n=>n+1),
+    workflowChoices,
     skillChoices,
     choices,
     hasRemoteTarget: Boolean(catalogKey),
@@ -393,7 +421,7 @@ export function NativeComposerOptions({
   const label = isSlash
     ? isZh ? `${cloudPrefix} 原生指令 (/)` : `${cloudPrefix} Commands (/)`
     : picker.hasRemoteTarget
-      ? isZh ? '通用 Skill · 云端 @' : 'Skills & Cloud @'
+      ? isZh ? '本地内容与网页应用' : 'Saved items & apps'
       : isZh ? '本软件 · 通用 Skill' : 'Universal @Skills'
   const refreshLabel = nativeEngine ? (isZh ? '同步云端' : 'Sync Cloud') : (isZh ? '同步云端' : 'Sync Cloud')
 
@@ -499,6 +527,18 @@ export function NativeComposerOptions({
         ))}
       </div>
     )}
+    {!!picker.workflowChoices.length && <div className="native-composer-group is-local-skills" data-at-source="workflows">
+      <div className="native-composer-group-title is-local">{isZh ? '工作流与提示词' : 'Workflows & prompts'}</div>
+      {picker.workflowChoices.map((item,index)=><button key={item.id} type="button" role="option"
+        id={`${picker.listId}-${picker.skillChoices.length+index}`} data-flow-option={item.id}
+        aria-selected={picker.selectedWorkflow===item} className="is-local-skill-option"
+        onMouseDown={e=>e.preventDefault()} onClick={()=>picker.pickWorkflow(item)}>
+        <span className="native-composer-skill-orb"><Icon name={item.kind==='prompt'?'edit':'layers'}/></span>
+        <span className="native-composer-option-copy"><strong>{item.name}</strong>
+          <span className="native-composer-option-desc">{item.template.slice(0,90)}</span></span>
+        <small className="native-composer-item-badge is-local">{item.kind==='prompt'?(isZh?'插入草稿':'Insert'):(isZh?'预览':'Preview')}</small>
+      </button>)}
+    </div>}
     {grouped.map((group) => (
       <div
         key={group.kind}
@@ -510,7 +550,7 @@ export function NativeComposerOptions({
           <span className="native-composer-source-pill is-cloud">{isZh ? '云端原生' : 'Cloud Native'}</span>
         </div>
         {group.items.map(({ item, memberBinding }) => {
-          const flatIndex = picker.skillChoices.length + picker.choices.indexOf(item)
+          const flatIndex = picker.skillChoices.length + picker.workflowChoices.length + picker.choices.indexOf(item)
           const description =
             memberBinding && (item.description === 'Grok Bot member' || item.description === 'Grok Bot 群成员')
               ? (isZh ? 'Grok Bot 群成员' : 'Grok Bot member')
@@ -560,7 +600,7 @@ export function NativeComposerOptions({
       </div>
     ))}
     </div>
-    {!picker.skillChoices.length && !picker.choices.length && !picker.error && <p role="status">{picker.refreshing
+    {!picker.skillChoices.length && !picker.workflowChoices.length && !picker.choices.length && !picker.error && <p role="status">{picker.refreshing
       ? (isZh ? '正在读取云端原生插件与技能列表…' : 'Reading live cloud-native apps & skills…')
       : picker.loading ? (isZh ? '正在加载…' : 'Loading…')
       : isAt && onOpenSkillModal

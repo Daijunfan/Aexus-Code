@@ -8,7 +8,7 @@ const history=async id=>(await rpc('session.transcript',{employee:id})).items,di
 const idle=async id=>f.until(async()=>!(await f.status(id)).busy,'attachment turn')
 const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l9sAAAAASUVORK5CYII=','base64')
 try{
- await f.cli('group','add','Studio');const a=await f.create('Aster','Studio'),b=await f.create('Rowan','Studio'),c=await f.create('Outside','Studio'),token=await f.token(a.id),other=await f.token(c.id)
+ const a=await f.create('Aster'),b=await f.create('Rowan'),c=await f.create('Outside'),token=await f.token(a.id),other=await f.token(c.id)
  const bytes=Buffer.from('Design brief · 设计说明\n'.repeat(22000)),privateRef='employee:'+a.id,privatePath=await upload(privateRef,'Design brief.txt',bytes)
  // A private Message source is a published Direct row, not session.send output.
  const sent=await rpc('direct.send',{employee:a.id,files:[privatePath],clientMessageId:'attach-file-user'});assert.ok(sent.sent);await idle(a.id)

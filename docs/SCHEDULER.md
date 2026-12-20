@@ -5,6 +5,8 @@ Core 内置宿主机级调度引擎，同时支持**时间驱动**（一次性�
 - **权限**：`Secretary`（及用户）可为自己及全部下级员工创建、修改、暂停、恢复、删除、触发、查看调度任务；`Governor` / `Manager` 可在各自管理范围内调度；普通 `Employee` 可管理本人任务。
 - **前提**：涉及频道/新闻事件监听时，目标员工必须具备对应频道的读权限（Secretary 可用 `channel.access` 授予）。
 
+为 Bots 发布频道指定 `action.groupId` 和 `action.model` 后，任务遇到限流只重试该模型。重试耗尽会记录失败，不会改用模型列表中的其他供应商或档位。
+
 ## 1. CLI / API 命令总览
 
 通过 `aexus-bot schedule <subcommand>` 或 `aexus-bot api call schedule.<subcommand> --args JSON` 调用：
@@ -154,3 +156,7 @@ Core 内置宿主机级调度引擎，同时支持**时间驱动**（一次性�
 时间驱动任务与事件驱动任务可在同一员工上自由共存、互不干扰。
 
 为 `action.groupId` 指定一个含执行员工的本地群组，可将完成的正文按员工身份发布进群。可见范围由该群高级设置决定。带附件的任务可在运行中按 Core 提供的 `clientMessageId` 使用 `chat.post` 显式发布。Core 识别此回执并避免再发一份正文。
+
+### 只发布经过校稿的正文
+
+带有 `action.groupId` 的任务可选用 `action.requirePost: true`。执行员工必须用本次任务提供的 `schedule:run_…` 消息键向指定群或频道显式发布。Core 只认同一员工、同一目的地、同一消息键的回执。重试复用原键。缺少回执时任务失败，工作记录、进度和未过审的正文都留在原生会话。默认的自动发布模式不变，带有阶段标记的 Codex 回复只取最终答复。

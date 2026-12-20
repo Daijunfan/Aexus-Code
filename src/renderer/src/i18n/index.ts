@@ -4,14 +4,21 @@ import {zhCN} from './zh-CN'
 const sourceKeys=new Map<string,string>();for(const [key,value] of Object.entries(zhCN))if(!sourceKeys.has(value))sourceKeys.set(value,key)
 const listeners=new Set<()=>void>()
 let language:InterfaceLanguage=DEFAULT_PREFERENCES.language
-try{const cached=localStorage.getItem('aexus-bot-language');if(LANGUAGES.includes(cached as InterfaceLanguage))language=cached as InterfaceLanguage}catch{}
-document.documentElement.lang=language
-export function setInterfaceLanguage(value:InterfaceLanguage){
+try{const cached=typeof localStorage!=='undefined'?localStorage.getItem('aexus-bot-language'):null;if(LANGUAGES.includes(cached as InterfaceLanguage))language=cached as InterfaceLanguage}catch{}
+export function setInterfaceLanguage(value:InterfaceLanguage,targetEl?:HTMLElement|null){
  if(!LANGUAGES.includes(value))return
- document.documentElement.lang=value
+ if(targetEl!==undefined){
+  if(targetEl&&targetEl.lang!==value)targetEl.lang=value
+ }else if(typeof document!=='undefined'){
+  if(document.documentElement.dataset.aexusEmbedded==='true'){
+   for(const root of document.querySelectorAll<HTMLElement>('.aexus-bot-root'))if(root.lang!==value)root.lang=value
+  }else if(document.documentElement.lang!==value){
+   document.documentElement.lang=value
+  }
+ }
  if(value===language)return
  language=value
- try{localStorage.setItem('aexus-bot-language',value)}catch{}
+ try{if(typeof localStorage!=='undefined')localStorage.setItem('aexus-bot-language',value)}catch{}
  for(const listener of listeners)listener()
 }
 export const interfaceLanguage=()=>language

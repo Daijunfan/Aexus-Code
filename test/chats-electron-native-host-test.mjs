@@ -112,7 +112,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import { app, BrowserWindow } from 'electron'
-import { ElectronNativeWebHost } from ${JSON.stringify(path.join(root, 'src/main/chats/electron-host.ts'))}
+import { ElectronNativeWebHost } from ${JSON.stringify(path.join(root, 'src/main/bot-bridge/electron-host.ts'))}
 
 const AEXUS_HOME = process.env.AEXUS_BOT_HOME!
 const BASE_URL = process.env.TEST_LOCAL_BASE!

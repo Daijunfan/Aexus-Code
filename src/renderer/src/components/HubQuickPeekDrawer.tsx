@@ -7,30 +7,22 @@ import {
   useState,
   type CSSProperties,
   type PointerEvent as ReactPointerEvent,
-  type ReactNode,
 } from 'react'
 import { createPortal } from 'react-dom'
 import {
   ArrowUpRight,
-  Bookmark,
-  BookmarkX,
-  Bot,
-  ExternalLink,
   GripVertical,
-  Library,
   Loader2,
   MessageSquare,
   Pin,
   PinOff,
-  Radio,
   X,
 } from 'lucide-react'
-import type { ChannelPost } from '../../../shared/channels'
+import { plainMessagePreview, type MessengerMessage, type MessengerResults } from '../../../shared/messenger'
 import {
   hubEntityDomain,
   hubEntityKey,
   hubEntitySummaryLabel,
-  isHubEntityUri,
   type HubEntityRef,
 } from '../../../shared/hub-entity'
 import { api } from '../api'
@@ -38,7 +30,6 @@ import { emitAmbientFeedback } from '../chat/ambientFeedback'
 import { askBotWithContext } from '../chat/askBotWithContext'
 import { hasVisibleModalDialog } from '../chat/useMessageSurfaceVisible'
 import { interfaceLanguage, translate as uiText, useI18n } from '../i18n'
-import { formatMessageClock, formatMessageDateTime, formatShortMonthDay } from '../message-time'
 import {
   closeHubSplit,
   fetchHubEntityPreview,
@@ -52,173 +43,16 @@ import {
   type HubNavigationOrigin,
 } from '../navigation/hubRouter'
 import { isImeComposing } from '../utils/clientPlatform'
-import { channelPlatform, formatChannelAuthor } from './ChannelAvatar'
-import { postExcerpt } from './channel-post-model'
-import { ProvenancePill } from './ProvenancePill'
+import { resolveScopedRoot, useHostRootElement, usePortalContainer } from '../runtime/hostContext'
+import { entityContextPills, HubQuickPeekBody, renderDomainIcon } from './HubQuickPeekBody'
 
 const EXIT_DURATION_MS = 165
 const DEFAULT_PINNED_WIDTH_RATIO = 0.42
 
-function renderInlineWithProvenance(
-  line: string,
-  origin: HubNavigationOrigin | undefined,
-): ReactNode[] {
-  const linkRe = /\[([^\]]+)\]\(([^)\s]+)\)/g
-  const parts: ReactNode[] = []
-  let lastIndex = 0
-  let match: RegExpExecArray | null
-  let keyIdx = 0
-
-  while ((match = linkRe.exec(line)) !== null) {
-    if (match.index > lastIndex) {
-      parts.push(line.slice(lastIndex, match.index))
-    }
-    const linkText = match[1].replace(/^↗\s*/, '').trim()
-    const href = match[2].trim()
-    if (isHubEntityUri(href)) {
-      parts.push(
-        <ProvenancePill
-          key={`pill-${keyIdx++}`}
-          uri={href}
-          label={linkText || undefined}
-          origin={origin}
-          compact
-        />,
-      )
-    } else if (/^https?:\/\//i.test(href)) {
-      const safeHref = href
-      parts.push(
-        <button
-          key={`ext-${keyIdx++}`}
-          type="button"
-          className="hub-peek-external-link"
-          onClick={() => void api.call('external.open', { url: safeHref }).catch(() => {})}
-        >
-          <span>{linkText || safeHref}</span>
-          <ExternalLink size={12} strokeWidth={1.8} />
-        </button>,
-      )
-    } else {
-      parts.push(match[0])
-    }
-    lastIndex = match.index + match[0].length
-  }
-
-  if (lastIndex < line.length) {
-    parts.push(line.slice(lastIndex))
-  }
-  return parts.length > 0 ? parts : [line]
-}
-
-function renderSplitBody(
-  raw: string | undefined,
-  origin: HubNavigationOrigin | undefined,
-): ReactNode {
-  if (!raw || !raw.trim()) return null
-  const lines = raw.replace(/\r\n?/g, '\n').split('\n')
-  const nodes: ReactNode[] = []
-  let idx = 0
-  let keySeq = 0
-
-  while (idx < lines.length) {
-    const line = lines[idx]
-    const trimmed = line.trim()
-
-    if (!trimmed) {
-      idx += 1
-      continue
-    }
-
-    if (trimmed.startsWith('```')) {
-      const codeLines: string[] = []
-      idx += 1
-      while (idx < lines.length && !lines[idx].trim().startsWith('```')) {
-        codeLines.push(lines[idx])
-        idx += 1
-      }
-      if (idx < lines.length) idx += 1
-      nodes.push(
-        <pre key={`code-${keySeq++}`}>
-          <code>{codeLines.join('\n')}</code>
-        </pre>,
-      )
-      continue
-    }
-
-    const headingMatch = /^(#{1,4})\s+(.+)$/.exec(trimmed)
-    if (headingMatch) {
-      const level = headingMatch[1].length
-      const content = renderInlineWithProvenance(headingMatch[2], origin)
-      nodes.push(
-        level <= 2 ? (
-          <h3 key={`h-${keySeq++}`}>{content}</h3>
-        ) : (
-          <h4 key={`h-${keySeq++}`}>{content}</h4>
-        ),
-      )
-      idx += 1
-      continue
-    }
-
-    if (trimmed.startsWith('>')) {
-      const quoteLines: string[] = []
-      while (idx < lines.length && lines[idx].trim().startsWith('>')) {
-        quoteLines.push(lines[idx].replace(/^\s*>\s?/, ''))
-        idx += 1
-      }
-      nodes.push(
-        <blockquote key={`q-${keySeq++}`}>
-          {renderInlineWithProvenance(quoteLines.join('\n'), origin)}
-        </blockquote>,
-      )
-      continue
-    }
-
-    const paraLines: string[] = [line]
-    idx += 1
-    while (
-      idx < lines.length &&
-      lines[idx].trim() &&
-      !lines[idx].trim().startsWith('```') &&
-      !lines[idx].trim().startsWith('>') &&
-      !/^#{1,4}\s+/.test(lines[idx].trim())
-    ) {
-      paraLines.push(lines[idx])
-      idx += 1
-    }
-    nodes.push(
-      <p key={`p-${keySeq++}`}>
-        {renderInlineWithProvenance(paraLines.join('\n'), origin)}
-      </p>,
-    )
-  }
-
-  return <div className="hub-peek-content">{nodes}</div>
-}
-
-function renderDomainIcon(ref: HubEntityRef): ReactNode {
-  if (ref.kind === 'chat') {
-    if (ref.channelId || ref.conversation.startsWith('channel:')) return <Radio size={13} strokeWidth={1.9} />
-    return <MessageSquare size={13} strokeWidth={1.9} />
-  }
-  return <Library size={13} strokeWidth={1.9} />
-}
-
-function entityContextPills(ref: HubEntityRef, isZh: boolean): string[] {
-  const pills: string[] = []
-  if (ref.kind === 'library') {
-    if (ref.section === 'saved-clips') pills.push(isZh ? '已收藏情报' : 'Saved Clips')
-    else if (ref.section) pills.push(ref.section)
-  } else if (ref.kind === 'chat') {
-    if (ref.conversation.startsWith('channel:')) pills.push(isZh ? '情报原帖' : 'Channel Post')
-    else if (ref.conversation.startsWith('group:')) pills.push(isZh ? '协作组' : 'Group')
-    else pills.push('Bot')
-  }
-  return pills
-}
-
 export function HubSplitStage() {
   useI18n()
+  const portalTarget = usePortalContainer()
+  const hostRoot = useHostRootElement()
   const isZh = interfaceLanguage() === 'zh-CN'
   const splitState = useHubSplitState()
   const activeRef = splitState.open ? splitState.ref : null
@@ -233,7 +67,7 @@ export function HubSplitStage() {
   const [loading, setLoading] = useState(false)
   const [resizing, setResizing] = useState(false)
   const [busyAction, setBusyAction] = useState<'ask' | null>(null)
-  const [savedClips, setSavedClips] = useState<ChannelPost[]>([])
+  const [savedClips, setSavedClips] = useState<MessengerMessage[]>([])
   const [savedClipsLoading, setSavedClipsLoading] = useState(false)
   const [clipBusy, setClipBusy] = useState<Record<string, 'ask' | 'unsave'>>({})
   const drawerRef = useRef<HTMLElement | null>(null)
@@ -319,8 +153,8 @@ export function HubSplitStage() {
     const loadClips = async (initial = false) => {
       if (initial) setSavedClipsLoading(true)
       try {
-        const res = await api.call<{ posts?: ChannelPost[] }>('channel.posts', { saved: true, limit: 24 })
-        if (alive) setSavedClips(Array.isArray(res?.posts) ? res.posts : [])
+        const res = await api.call<MessengerResults>('messenger.search', { filter: 'saved', limit: 24 })
+        if (alive) setSavedClips(Array.isArray(res?.messages) ? res.messages : [])
       } catch {
         if (alive && initial) setSavedClips([])
       } finally {
@@ -329,7 +163,7 @@ export function HubSplitStage() {
     }
     void loadClips(true)
     const off = api.onEvent((event) => {
-      if (event.channel === 'channel:changed' && !['reads', 'messages', 'avatars', 'source-order'].includes(event.payload.kind)) {
+      if (event.channel === 'chat:changed' || event.channel === 'direct:changed' || event.channel === 'messenger:changed') {
         void loadClips(false)
       }
     })
@@ -339,7 +173,6 @@ export function HubSplitStage() {
     }
   }, [isSavedClips, entityKey])
 
-  // Keyboard Esc closes the split stage only when unpinned.
   useEffect(() => {
     if (!activeRef || splitState.pinned) return
     const onKeyDown = (event: KeyboardEvent) => {
@@ -360,8 +193,11 @@ export function HubSplitStage() {
     event.stopPropagation()
     setResizing(true)
     const onMove = (moveEvent: PointerEvent) => {
-      const vw = Math.max(320, window.innerWidth)
-      const nextRatio = (vw - moveEvent.clientX) / vw
+      const scopeEl = hostRoot ?? resolveScopedRoot(drawerRef.current ?? portalTarget)
+      const box = scopeEl.dataset.hostMode === 'embedded' ? scopeEl.getBoundingClientRect() : null
+      const vw = Math.max(320, box && box.width > 0 ? box.width : window.innerWidth)
+      const rightEdge = box && box.width > 0 ? box.right : window.innerWidth
+      const nextRatio = (rightEdge - moveEvent.clientX) / vw
       setHubSplitWidth(nextRatio)
     }
     const onUp = () => {
@@ -377,59 +213,58 @@ export function HubSplitStage() {
 
   const ref: HubEntityRef | null = activeRef ?? renderedRef
   const origin = activeRef ? activeOrigin : renderedOrigin
-  const showingSavedClips = ref?.kind === 'library' && ref.section === 'saved-clips'
+  const showingSavedClips = Boolean(ref?.kind === 'library' && ref.section === 'saved-clips')
 
-  const handleOpenSavedClip = (post: ChannelPost) => {
-    const author = formatChannelAuthor(post.plugin, post.authorName || post.sourceName)
+  const handleOpenSavedClip = (msg: MessengerMessage) => {
+    const previewText = plainMessagePreview(msg.text || '') || msg.files?.[0]?.name || msg.conversationTitle
     void openHubEntity(
       {
         kind: 'chat',
-        conversation: 'channel:' + post.channelId,
-        channelId: post.channelId,
-        sourceId: post.sourceId,
-        messageId: post.id,
-        title: post.title?.trim() || author,
+        conversation: msg.conversation,
+        messageId: msg.id,
+        title: msg.conversationTitle || previewText,
       },
       { mode: 'jump', origin },
     )
   }
 
-  const handleAskBotSavedClip = async (post: ChannelPost) => {
-    if (clipBusy[post.id]) return
-    const author = formatChannelAuthor(post.plugin, post.authorName || post.sourceName)
-    const title = post.title?.trim() || author
-    setClipBusy((prev) => ({ ...prev, [post.id]: 'ask' }))
+  const handleAskBotSavedClip = async (msg: MessengerMessage) => {
+    const clipKey = `${msg.conversation}/${msg.id}`
+    if (clipBusy[clipKey]) return
+    const title = msg.conversationTitle || msg.author
+    setClipBusy((prev) => ({ ...prev, [clipKey]: 'ask' }))
     try {
       await askBotWithContext({
         title,
-        text: [post.title, post.body].filter(Boolean).join('\n\n').trim() || title,
-        url: post.url || undefined,
+        text: msg.text.trim() || plainMessagePreview(msg.text || '') || title,
         sourceRef: {
           kind: 'chat',
-          conversation: 'channel:' + post.channelId,
-          channelId: post.channelId,
-          sourceId: post.sourceId,
-          messageId: post.id,
+          conversation: msg.conversation,
+          messageId: msg.id,
           title,
         },
-        channelPost: post,
         origin,
       })
     } finally {
       setClipBusy((prev) => {
         const next = { ...prev }
-        delete next[post.id]
+        delete next[clipKey]
         return next
       })
     }
   }
 
-  const handleUnsaveClip = async (post: ChannelPost) => {
-    if (clipBusy[post.id]) return
-    setClipBusy((prev) => ({ ...prev, [post.id]: 'unsave' }))
+  const handleUnsaveClip = async (msg: MessengerMessage) => {
+    const clipKey = `${msg.conversation}/${msg.id}`
+    if (clipBusy[clipKey]) return
+    setClipBusy((prev) => ({ ...prev, [clipKey]: 'unsave' }))
     try {
-      await api.call('channel.save', { id: post.id, saved: false })
-      setSavedClips((prev) => prev.filter((item) => item.id !== post.id))
+      await api.call('messenger.message', {
+        conversation: msg.conversation,
+        id: msg.id,
+        patch: { saved: false },
+      })
+      setSavedClips((prev) => prev.filter((item) => !(item.conversation === msg.conversation && item.id === msg.id)))
       emitAmbientFeedback({
         icon: 'bookmark',
         tone: 'info',
@@ -438,7 +273,7 @@ export function HubSplitStage() {
     } finally {
       setClipBusy((prev) => {
         const next = { ...prev }
-        delete next[post.id]
+        delete next[clipKey]
         return next
       })
     }
@@ -461,7 +296,9 @@ export function HubSplitStage() {
             : 'Library · Files & Clips'
     const viewName = uiText(domain === 'bots' ? 'Bots' : domain === 'news' ? 'Channels' : 'Library')
     const currentPresentation =
-      typeof document !== 'undefined' ? document.documentElement.dataset.presentation : undefined
+      typeof document !== 'undefined'
+        ? (hostRoot ?? resolveScopedRoot(portalTarget)).dataset.presentation
+        : undefined
     const inSameDomain =
       (splitState.sourceDomain !== undefined && splitState.sourceDomain === domain) ||
       (domain === 'news' && currentPresentation === 'news') ||
@@ -479,7 +316,7 @@ export function HubSplitStage() {
     const bodyText = preview?.body || preview?.excerpt || ('quote' in ref && ref.quote ? ref.quote : '')
     const contextPills = entityContextPills(ref, isZh)
     return { domain, domainLabel, viewName, openFullLabel, inSameDomain, title, bodyText, contextPills }
-  }, [ref, preview, isZh, splitState.sourceDomain])
+  }, [ref, preview, isZh, splitState.sourceDomain, hostRoot, portalTarget])
 
   if (!ref || !derived || typeof document === 'undefined') return null
 
@@ -498,9 +335,9 @@ export function HubSplitStage() {
   const drawerStyle: CSSProperties = splitState.pinned
     ? {
         pointerEvents: 'auto',
-        width: `clamp(320px, ${widthPct}, 72vw)`,
-        height: '100dvh',
-        maxHeight: '100dvh',
+        width: `clamp(320px, ${widthPct}, calc(var(--aexus-vw, 100vw) * 0.72))`,
+        height: 'var(--aexus-vh, 100dvh)',
+        maxHeight: 'var(--aexus-vh, 100dvh)',
         borderRadius: '14px 0 0 14px',
         borderRight: 'none',
         borderTop: 'none',
@@ -508,7 +345,7 @@ export function HubSplitStage() {
         transition: resizing ? 'none' : undefined,
       }
     : {
-        width: `clamp(360px, ${widthPct}, calc(100vw - 24px))`,
+        width: `clamp(360px, ${widthPct}, calc(var(--aexus-vw, 100vw) - 24px))`,
         transition: resizing ? 'none' : undefined,
       }
 
@@ -645,165 +482,23 @@ export function HubSplitStage() {
           </div>
         </header>
 
-        <div className="hub-peek-body">
-          <h2 className="hub-peek-title">{derived.title}</h2>
-
-          {(preview?.subtitle ||
-            preview?.authorName ||
-            preview?.meta ||
-            preview?.url ||
-            derived.contextPills.length > 0) && (
-            <div className="hub-peek-meta-row">
-              {derived.contextPills.map((pill, i) => (
-                <span key={`ctx-${i}`} className="hub-peek-tag">
-                  {pill}
-                </span>
-              ))}
-              {preview?.subtitle && <span>{preview.subtitle}</span>}
-              {preview?.authorName &&
-                preview.authorName !== preview.subtitle &&
-                preview.authorName !== derived.title && (
-                  <span>· {preview.authorName}</span>
-                )}
-              {showingSavedClips ? (
-                <span>· {isZh ? `${savedClips.length} 条收藏情报` : `${savedClips.length} saved clips`}</span>
-              ) : (
-                preview?.meta && <span>· {preview.meta}</span>
-              )}
-              {preview?.url && /^https?:\/\//i.test(preview.url) && (
-                <button
-                  type="button"
-                  className="hub-peek-external-link"
-                  onClick={() => void api.call('external.open', { url: preview.url! }).catch(() => {})}
-                >
-                  <span>{isZh ? '查看原文' : 'Source Link'}</span>
-                  <ExternalLink size={12} strokeWidth={1.8} />
-                </button>
-              )}
-            </div>
-          )}
-
-          {quoteHighlight && (
-            <div className="hub-peek-quote-highlight">
-              {quoteHighlight}
-            </div>
-          )}
-
-          {showingSavedClips ? (
-            savedClipsLoading && savedClips.length === 0 ? (
-              <div className="hub-peek-skeleton" aria-busy="true">
-                <div className="hub-peek-skeleton-line" style={{ width: '92%' }} />
-                <div className="hub-peek-skeleton-line" style={{ width: '84%' }} />
-                <div className="hub-peek-skeleton-line" style={{ width: '68%' }} />
-              </div>
-            ) : savedClips.length > 0 ? (
-              <div className="hub-saved-clips-list" role="list" aria-label={isZh ? '已收藏情报列表' : 'Saved clips'}>
-                {savedClips.map((post) => {
-                  const author = formatChannelAuthor(post.plugin, post.authorName || post.sourceName)
-                  const excerpt = postExcerpt(post.body, post.title)
-                  const cardTitle = post.title?.trim() || excerpt.slice(0, 96) || author
-                  const showExcerpt = Boolean(excerpt && excerpt !== cardTitle)
-                  const date = new Date(post.publishedAt)
-                  const timeLabel =
-                    date.toDateString() === new Date().toDateString()
-                      ? formatMessageClock(post.publishedAt)
-                      : formatShortMonthDay(date)
-                  const busy = clipBusy[post.id]
-                  return (
-                    <article key={post.id} className="hub-saved-clip-card" role="listitem" data-saved-clip-id={post.id}>
-                      <button
-                        type="button"
-                        className="hub-saved-clip-open"
-                        onClick={() => handleOpenSavedClip(post)}
-                        title={isZh ? '在频道中打开' : 'Open in Channel'}
-                      >
-                        <div className="hub-saved-clip-meta">
-                          <span className="hub-saved-clip-platform" data-platform={post.plugin}>
-                            {channelPlatform(post.plugin)}
-                          </span>
-                          <span className="hub-saved-clip-author">{author}</span>
-                          <time
-                            className="hub-saved-clip-time"
-                            dateTime={date.toISOString()}
-                            title={formatMessageDateTime(post.publishedAt, true)}
-                          >
-                            {timeLabel}
-                          </time>
-                        </div>
-                        <h3 className="hub-saved-clip-title">{cardTitle}</h3>
-                        {showExcerpt && <p className="hub-saved-clip-excerpt">{excerpt}</p>}
-                      </button>
-                      <div className="hub-saved-clip-actions">
-                        <button
-                          type="button"
-                          className="hub-saved-clip-btn"
-                          disabled={!!busy}
-                          onClick={() => void handleAskBotSavedClip(post)}
-                          title={isZh ? '交由 Bot 解读' : 'Ask Bot'}
-                        >
-                          {busy === 'ask' ? (
-                            <Loader2 size={12} strokeWidth={2} className="spin" />
-                          ) : (
-                            <Bot size={12} strokeWidth={2} />
-                          )}
-                          <span>{isZh ? '问 Bot' : 'Ask Bot'}</span>
-                        </button>
-                        <button
-                          type="button"
-                          className="hub-saved-clip-btn is-danger"
-                          disabled={!!busy}
-                          onClick={() => void handleUnsaveClip(post)}
-                          title={isZh ? '取消收藏' : 'Unsave'}
-                        >
-                          {busy === 'unsave' ? (
-                            <Loader2 size={12} strokeWidth={2} className="spin" />
-                          ) : (
-                            <BookmarkX size={12} strokeWidth={2} />
-                          )}
-                          <span>{isZh ? '取消收藏' : 'Unsave'}</span>
-                        </button>
-                      </div>
-                    </article>
-                  )
-                })}
-              </div>
-            ) : (
-              <div className="hub-saved-clips-empty">
-                <Bookmark size={22} strokeWidth={1.7} />
-                <strong>{isZh ? '暂无已收藏情报' : 'No saved clips yet'}</strong>
-                <p>
-                  {isZh
-                    ? '在任意频道卡片点击「收藏」即可保存本地副本，随时在此快速查阅。'
-                    : 'Click Save on any channel post to keep a local clip here for quick review.'}
-                </p>
-              </div>
-            )
-          ) : loading && !derived.bodyText ? (
-            <div className="hub-peek-skeleton" aria-busy="true">
-              <div className="hub-peek-skeleton-line" style={{ width: '92%' }} />
-              <div className="hub-peek-skeleton-line" style={{ width: '84%' }} />
-              <div className="hub-peek-skeleton-line" style={{ width: '68%' }} />
-            </div>
-          ) : derived.bodyText ? (
-            renderSplitBody(derived.bodyText, origin)
-          ) : (
-            <p className="hub-peek-meta-row">
-              {isZh
-                ? '点击下方按钮直接进入目标视图定位具体段落或上下文。'
-                : 'Open in target view below to inspect the full interactive context.'}
-            </p>
-          )}
-
-          {!!preview?.tags?.length && (
-            <div className="hub-peek-tags">
-              {preview.tags.map((tag, i) => (
-                <span key={i} className="hub-peek-tag">
-                  #{tag}
-                </span>
-              ))}
-            </div>
-          )}
-        </div>
+        <HubQuickPeekBody
+          isZh={isZh}
+          title={derived.title}
+          bodyText={derived.bodyText}
+          contextPills={derived.contextPills}
+          preview={preview}
+          origin={origin}
+          quoteHighlight={quoteHighlight}
+          showingSavedClips={showingSavedClips}
+          savedClips={savedClips}
+          savedClipsLoading={savedClipsLoading}
+          loading={loading}
+          clipBusy={clipBusy}
+          onOpenSavedClip={handleOpenSavedClip}
+          onAskBotSavedClip={(msg) => void handleAskBotSavedClip(msg)}
+          onUnsaveClip={(msg) => void handleUnsaveClip(msg)}
+        />
 
         <footer className="hub-peek-footer">
           <div className="hub-flow-actions">
@@ -835,7 +530,7 @@ export function HubSplitStage() {
         </footer>
       </aside>
     </div>,
-    document.body,
+    portalTarget,
   )
 }
 

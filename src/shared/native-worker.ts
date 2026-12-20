@@ -1,6 +1,6 @@
 import {WORKER_CONTROL_COMMANDS,WORKER_PERMISSION_MODES,type WorkerPermissionMode,type WorkerConfigOption,type WorkerFeatures} from './worker-controls.ts'
 import {objectSchema,nonemptySchema} from './api-schema.ts'
-import type {Engine,Item,ModelInfo,Approval,Store} from './types'
+import type {Engine,Item,ModelInfo,Approval} from './types'
 
 /** Worker is an independent native runtime with no role prompt, onboarding or private chat history. */
 export type NativeWorkerDraft={text:string;images?:string[];files?:string[];revision:number}

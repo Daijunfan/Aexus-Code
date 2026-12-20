@@ -2,6 +2,8 @@ import { remoteTarget } from '../../shared/remote'
 import { employeeSettings } from '../../shared/types'
 import { isAppAdministrator } from '../application-authority'
 import { authorize, canReadHostCredentials, requestContext } from '../authorization'
+import { closeChannelStoragePool } from '../channel-storage'
+import { isHostReferencedByChannelStorage } from '../channel-storage-transport'
 import { catalog as groupStorageCatalog } from '../chat-group-store'
 import {
   checkCloudHost,
@@ -27,17 +29,24 @@ import {
   openHostTerminal,
   requireHostTerminal,
 } from '../host-connections'
-import { readStore, updateStore } from '../store'
+import { readStoreReadOnly, updateStore } from '../store'
 import { closeTerminal, inputTerminal, resizeTerminal, waitTerminalOutput } from '../terminals'
-import { checkRemote, closeRemote, executeRemote, hostConnectionId, remoteFiles } from '../tunnel'
+import { checkRemote, closeRemote, closeRemoteForHost, executeRemote, remoteFiles } from '../tunnel'
 import { invalidateCloudNativeProbeCache } from '../cloud-native'
 import { executionEmployee } from '../workspaces'
 import { closeForWorkspaceChange } from './shared-helpers'
 
+function assertHostNotReferencedByChannelStorage(hostId: string): void {
+  if (isHostReferencedByChannelStorage(hostId)) {
+    throw new Error('Cloud host stores channel files or archive media')
+  }
+}
+
 export const cloudHostsDomain: DomainModule = {
   name: 'cloud-hosts',
   handlers: {
-    'host.fingerprints': async ({ args: a, s }) => (await cloudHostFingerprints(s(a.id))).map(({ line: _line, ...key }) => key),
+    'host.fingerprints': async ({ args: a, s }) =>
+      (await cloudHostFingerprints(s(a.id))).map(({ line: _line, ...key }) => key),
     'host.trust': async ({ args: a, s, handleRequest }) => {
       assertHostIdle(s(a.id))
       return handleRequest({
@@ -58,7 +67,8 @@ export const cloudHostsDomain: DomainModule = {
       return output
     },
     'host.terminal-input': ({ args: a, s }) => inputTerminal(requireHostTerminal(s(a.id), s(a.terminal)), s(a.data ?? '')),
-    'host.terminal-resize': ({ args: a, s }) => resizeTerminal(requireHostTerminal(s(a.id), s(a.terminal)), Number(a.cols), Number(a.rows)),
+    'host.terminal-resize': ({ args: a, s }) =>
+      resizeTerminal(requireHostTerminal(s(a.id), s(a.terminal)), Number(a.cols), Number(a.rows)),
     'host.terminal-close': ({ args: a, s }) => closeTerminal(requireHostTerminal(s(a.id), s(a.terminal))),
     'host.exec': ({ args: a, s }) =>
       executeRemote(cloudHostTarget(s(a.id), a.directory), s(a.command), a.timeout === undefined ? 120 : Number(a.timeout)),
@@ -90,7 +100,11 @@ export const cloudHostsDomain: DomainModule = {
       return remoteFiles('host-files-' + s(a.id), target, opMap[op] ?? op, params)
     },
     'host.get': ({ args: a, s }) => getCloudHost(s(a.id)),
-    'host.credentials': ({ args: a, s }) => cloudHostCredentials(s(a.id), isAppAdministrator() && a.files !== false),
+    'host.credentials': ({ args: a, s }) => {
+      const hostId = s(a.id)
+      if (!canReadHostCredentials(hostId)) throw new Error('无权读取此云主机凭据')
+      return cloudHostCredentials(hostId, isAppAdministrator() && a.files !== false)
+    },
     'host.create': ({ args: a, publishEvent }) => {
       const host = createCloudHost(a)
       const caller = requestContext().principal
@@ -100,40 +114,51 @@ export const cloudHostsDomain: DomainModule = {
       return host
     },
     'host.update': async ({ args: a, s, publishEvent }) => {
-      assertHostIdle(s(a.id))
-      const store = readStore()
-      const bound = store.sessions.filter((card) => !card.deleting && employeeSettings(store, card).hostId === a.id)
-      const candidate = validateCloudHostPatch(s(a.id), a.patch ?? {})
+      const hostId = s(a.id)
+      assertHostIdle(hostId)
+      const previousHost = getCloudHost(hostId)
+      const store = readStoreReadOnly()
+      const bound = store.sessions.filter((card) => !card.deleting && employeeSettings(store, card).hostId === hostId)
+      const candidate = validateCloudHostPatch(hostId, a.patch ?? {})
       if (bound.some((card) => card.kind === 'cloud-native-worker')) {
-        const previous = getCloudHost(s(a.id))
-        if (['host', 'os', 'port', 'identityFile', 'sshConfig', 'jump'].some((key) => JSON.stringify((previous as any)[key] ?? null) !== JSON.stringify((candidate as any)[key] ?? null))) {
+        if (
+          ['host', 'os', 'port', 'identityFile', 'sshConfig', 'jump'].some(
+            (key) => JSON.stringify((previousHost as any)[key] ?? null) !== JSON.stringify((candidate as any)[key] ?? null),
+          )
+        ) {
           throw new Error('Cloud Native Worker 正在使用此主机；不能把原生会话改绑到另一台主机')
         }
       }
       for (const card of bound) remoteTarget({ ...candidate, directory: employeeSettings(store, card).directory })
       for (const card of bound) await closeForWorkspaceChange(card.id)
-      const host = updateCloudHost(s(a.id), a.patch ?? {})
-      for (const group of groupStorageCatalog().groups.filter((group) => group.storage?.hostId === a.id)) {
+      const host = updateCloudHost(hostId, a.patch ?? {})
+      for (const group of groupStorageCatalog().groups.filter((group) => group.storage?.hostId === hostId)) {
         closeRemote('group-files-' + group.id)
       }
-      closeRemote(hostConnectionId(s(a.id)))
-      invalidateCloudNativeProbeCache(s(a.id))
+      closeChannelStoragePool(hostId)
+      closeRemoteForHost(hostId, previousHost, host)
+      invalidateCloudNativeProbeCache(hostId)
       updateStore(() => {})
       publishEvent('hosts:changed', {})
       return host
     },
     'host.remove': async ({ args: a, s, publishEvent }) => {
-      const storedGroups = groupStorageCatalog().groups.filter((group) => group.storage?.hostId === a.id)
-      if (storedGroups.length) throw Error('Cloud host stores group files: ' + storedGroups.map((group) => group.name).join(', '))
-      const store = readStore()
-      const bound = store.sessions.filter((card) => !card.deleting && employeeSettings(store, card).hostId === a.id)
+      const hostId = s(a.id)
+      const storedGroups = groupStorageCatalog().groups.filter((group) => group.storage?.hostId === hostId)
+      if (storedGroups.length) {
+        throw Error('Cloud host stores group files: ' + storedGroups.map((group) => group.name).join(', '))
+      }
+      assertHostNotReferencedByChannelStorage(hostId)
+      const store = readStoreReadOnly()
+      const bound = store.sessions.filter((card) => !card.deleting && employeeSettings(store, card).hostId === hostId)
       if (bound.length) throw new Error('云主机仍被员工绑定：' + bound.map((card) => card.title).join('、'))
-      assertHostIdle(s(a.id))
-      await closeHostTerminals(s(a.id))
-      const result = removeCloudHost(s(a.id))
-      closeRemote('host-' + s(a.id))
-      closeRemote(hostConnectionId(s(a.id)))
-      invalidateCloudNativeProbeCache(s(a.id))
+      assertHostIdle(hostId)
+      const previousHost = getCloudHost(hostId)
+      await closeHostTerminals(hostId)
+      const result = removeCloudHost(hostId)
+      closeChannelStoragePool(hostId)
+      closeRemoteForHost(hostId, previousHost)
+      invalidateCloudNativeProbeCache(hostId)
       publishEvent('hosts:changed', {})
       return result
     },
@@ -154,11 +179,12 @@ export const cloudHostsDomain: DomainModule = {
       return { path: result.root, entries: result.entries.filter((entry: any) => entry.directory) }
     },
     'remote.check': ({ args: a, s }) => {
-      const employee = a.employee ? readStore().sessions.find((c) => c.id === a.employee) : undefined
+      const store = a.employee ? readStoreReadOnly() : undefined
+      const employee = a.employee ? store!.sessions.find((c) => c.id === a.employee) : undefined
       if (a.employee && !employee) throw new Error('Unknown employee')
       return checkRemote(
         employee
-          ? executionEmployee(readStore(), employee).remote
+          ? executionEmployee(store!, employee).remote
           : a.hostId
             ? cloudHostTarget(s(a.hostId), a.remoteDir ?? a.directory)
             : a.remote,

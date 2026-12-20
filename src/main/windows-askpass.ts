@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import {execFileSync} from 'node:child_process'
-import {createHash} from 'node:crypto'
+import {createHash,randomUUID} from 'node:crypto'
 import {APP_HOME,SOCKET_PATH} from '../shared/protocol'
 import {applicationRoot} from './resources'
 import {atomicJson} from './atomic-file'
@@ -17,12 +17,28 @@ export function windowsAskpass(hostId:string){
     const system=process.env.SystemRoot??'C:\\Windows'
     const csc=['Framework64','Framework'].map(name=>path.join(system,'Microsoft.NET',name,'v4.0.30319','csc.exe')).find(file=>fs.existsSync(file))
     if(!csc)throw Error('Windows OpenSSH password login requires the Windows .NET Framework compiler. Use an SSH key until it is installed; no unknown host is trusted automatically.')
-    const stage=binary+'.building.exe'
-    try{execFileSync(csc,['/nologo','/target:exe','/reference:System.Web.Extensions.dll','/out:'+stage,source],{timeout:30000,windowsHide:true,stdio:'pipe'});fs.renameSync(stage,binary)}finally{fs.rmSync(stage,{force:true})}
+    const stage=`${binary}.${process.pid}.${randomUUID()}.building.exe`
+    try{
+      execFileSync(csc,['/nologo','/target:exe','/reference:System.Web.Extensions.dll','/out:'+stage,source],{timeout:30000,windowsHide:true,stdio:'pipe'})
+      try{fs.renameSync(stage,binary)}catch(err){if(!fs.existsSync(binary))throw err}
+    }finally{fs.rmSync(stage,{force:true})}
   }
   const helper=path.join(directory,'askpass-'+hostId+'-'+hash+'.exe')
-  if(!fs.existsSync(helper))fs.copyFileSync(binary,helper,fs.constants.COPYFILE_EXCL)
+  if(!fs.existsSync(helper)){
+    try{fs.copyFileSync(binary,helper,fs.constants.COPYFILE_EXCL)}
+    catch(err){if((err as NodeJS.ErrnoException).code!=='EEXIST'||!fs.existsSync(helper))throw err}
+  }
   const config=helper+'.json'
-  if(!fs.existsSync(config))atomicJson(config,{endpoint:SOCKET_PATH,tokenFile:path.join(APP_HOME,'control.token'),hostId})
+  const desired={endpoint:SOCKET_PATH,tokenFile:path.join(APP_HOME,'control.token'),hostId}
+  let needsConfigWrite=true
+  if(fs.existsSync(config)){
+    try{
+      const current=JSON.parse(fs.readFileSync(config,'utf8'))
+      needsConfigWrite=current?.endpoint!==desired.endpoint||current?.tokenFile!==desired.tokenFile||current?.hostId!==desired.hostId
+    }catch{
+      needsConfigWrite=true
+    }
+  }
+  if(needsConfigWrite)atomicJson(config,desired)
   return helper
 }

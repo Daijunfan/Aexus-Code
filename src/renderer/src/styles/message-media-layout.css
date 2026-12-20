@@ -1,3 +1,4 @@
+@layer views {
 /* ==========================================================================
    Unified Rich Message Media Layout System
    Applies identically across Private Chat (Direct), Groups, Bot Channels,
@@ -553,4 +554,5 @@
   .message-media-tile > .message-photo > img {
     transition: none;
   }
+}
 }

@@ -1,13 +1,11 @@
 // Real collector HTTP ingress, isolated Core/native fixture and synthetic bytes only.
-import fs from 'node:fs'
-import path from 'node:path'
 import net from 'node:net'
 import assert from 'node:assert/strict'
 import {fixtureCore} from './fixtures/headless-core.mjs'
 const f=await fixtureCore(),rpc=async(cmd,args={},token=null)=>{const r=await f.request(token,cmd,args);assert.ok(r.ok,cmd+': '+r.error);return r.data},deny=async(cmd,args={},token=null)=>assert.equal((await f.request(token,cmd,args)).ok,false,cmd)
 const png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg=='
 try{
- await f.cli('group','add','Readers');const a=await f.create('Aster','Readers'),token=await f.token(a.id)
+ const a=await f.create('Aster'),token=await f.token(a.id)
  for(const args of [{name:'No employee engine',engine:{kind:'employees',employeeIds:[a.id]}},{name:'Missing remote address',engine:{kind:'external',name:'Remote',location:'remote'}},{name:'Unsafe endpoint',engine:{kind:'external',name:'Remote',location:'remote',host:'203.0.113.10',endpoint:'http://example.test'}}])await deny('channel.create',args)
  const before=await rpc('channel.collectors');await deny('channel.create',{name:'Atomic invalid avatar',engine:{kind:'external',location:'local',name:'Discarded'},avatar:{name:'bad.png',mimeType:'image/png',data:'not-base64'}});assert.deepEqual(await rpc('channel.list'),[]);assert.deepEqual(await rpc('channel.collectors'),before)
  const remote=await rpc('channel.create',{name:'Remote desk',engine:{kind:'external',location:'remote',name:'Remote collector',host:'203.0.113.10',endpoint:'https://collector.example.test/api/channels/collector'},avatar:{name:'desk.png',mimeType:'image/png',data:png}}),local=await rpc('channel.create',{name:'Local desk',engine:{kind:'external',location:'local',name:'Local collector'}})

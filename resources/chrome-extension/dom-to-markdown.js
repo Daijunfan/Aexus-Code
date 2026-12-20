@@ -50,14 +50,9 @@
       if (!response.ok) throw Error('Original image is unavailable');
       const blob = await response.blob();
       if (!blob.size || blob.size > 16 * 1024 * 1024) throw Error('Original image exceeds preview size');
-      let mime = blob.type.split(';')[0].toLowerCase();
+      let mime = sniffImageMime(new Uint8Array(await blob.slice(0, 16).arrayBuffer()), blob.type);
       if (!/^image\/(?:png|jpeg|webp|gif|avif)$/.test(mime)) {
-        const bytes = new Uint8Array(await blob.slice(0, 12).arrayBuffer());
-        if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) mime = 'image/png';
-        else if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) mime = 'image/jpeg';
-        else if (String.fromCharCode(...bytes.slice(0, 4)) === 'RIFF' && String.fromCharCode(...bytes.slice(8, 12)) === 'WEBP') mime = 'image/webp';
-        else if (String.fromCharCode(...bytes.slice(0, 4)) === 'GIF8') mime = 'image/gif';
-        else throw Error('Unsupported generated image format');
+        throw Error('Unsupported generated image format');
       }
       state.data = await new Promise((resolve, reject) => {
         const reader = new FileReader();
@@ -418,8 +413,360 @@
     };
   };
 
+  function sniffImageMime(bytes, contentType = '') {
+    const headerMime = String(contentType || '').split(';')[0].trim().toLowerCase();
+    if (/^image\/(?:png|jpeg|jpg|webp|gif|avif|bmp|svg\+xml)$/.test(headerMime)) {
+      return headerMime === 'image/jpg' ? 'image/jpeg' : headerMime;
+    }
+    if (bytes && bytes.length >= 12) {
+      if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return 'image/png';
+      if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg';
+      if (
+        String.fromCharCode(...bytes.slice(0, 4)) === 'RIFF' &&
+        String.fromCharCode(...bytes.slice(8, 12)) === 'WEBP'
+      ) {
+        return 'image/webp';
+      }
+      if (String.fromCharCode(...bytes.slice(0, 4)) === 'GIF8') return 'image/gif';
+      if (String.fromCharCode(...bytes.slice(4, 12)).includes('ftypavif')) return 'image/avif';
+    }
+    return '';
+  }
+
+  function abortableSleep(ms, signal) {
+    if (!signal) return new Promise((resolve) => setTimeout(resolve, ms));
+    signal.throwIfAborted();
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        signal.removeEventListener('abort', cancelled);
+        resolve();
+      }, ms);
+      const cancelled = () => {
+        clearTimeout(timer);
+        reject(signal.reason);
+      };
+      signal.addEventListener('abort', cancelled, { once: true });
+    });
+  }
+
+  function waitForDomCondition(check, maxMs = 600, signal, opts = {}) {
+    signal?.throwIfAborted();
+    try {
+      const immediate = check();
+      if (immediate) return Promise.resolve(opts.booleanResult ? true : immediate);
+    } catch {}
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const finish = (value) => {
+        if (settled) return;
+        settled = true;
+        observer.disconnect();
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', cancel);
+        if (opts.throwOnAbort && signal?.aborted) reject(signal.reason);
+        else resolve(opts.booleanResult ? Boolean(value) : value);
+      };
+      const observer = new MutationObserver(() => {
+        try {
+          const val = check();
+          if (val) finish(val);
+        } catch {}
+      });
+      if (document?.body) {
+        observer.observe(document.body, {
+          childList: true,
+          subtree: true,
+          attributes: true,
+          characterData: true,
+        });
+      }
+      const timer = setTimeout(() => {
+        try {
+          finish(check() || null);
+        } catch {
+          finish(null);
+        }
+      }, maxMs);
+      const cancel = () => finish(null);
+      signal?.addEventListener('abort', cancel, { once: true });
+    });
+  }
+
+  function isVisible(el) {
+    if (!el || typeof el.getBoundingClientRect !== 'function') return false;
+    const r = el.getBoundingClientRect();
+    if (r.width === 0 && r.height === 0) return false;
+    const s = window.getComputedStyle(el);
+    return s.display !== 'none' && s.visibility !== 'hidden' && s.opacity !== '0';
+  }
+
+  function geminiControlVisible(el) {
+    if (!el || el.closest?.('[aria-hidden="true"], [hidden], [inert]')) return false;
+    return typeof el.checkVisibility === 'function'
+      ? el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })
+      : isVisible(el);
+  }
+
+  function findFirstVisible(selectors = [], opts = {}) {
+    if (!Array.isArray(selectors)) return null;
+    const gemini = opts.gemini === true;
+    for (const sel of selectors) {
+      try {
+        for (const el of document.querySelectorAll(sel)) {
+          if (isVisible(el) && (!gemini || geminiControlVisible(el))) return { el, selector: sel };
+        }
+      } catch {}
+    }
+    return null;
+  }
+
+  function readInputText(el) {
+    if (!el) return '';
+    const isCE = el.getAttribute?.('contenteditable') === 'true' || Boolean(el.isContentEditable);
+    const raw = isCE ? el.innerText || el.textContent || '' : el.value || '';
+    const placeholder = (el.getAttribute?.('data-placeholder') || el.getAttribute?.('placeholder') || '').trim();
+    const cleaned = String(raw).replace(/\u200b|\ufeff/g, '').trim();
+    if (placeholder && cleaned === placeholder) return '';
+    return cleaned;
+  }
+
+  function realisticClick(el) {
+    if (!el) return;
+    const r = el.getBoundingClientRect();
+    const cx = r.left + r.width / 2;
+    const cy = r.top + r.height / 2;
+    const common = { bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy, button: 0 };
+    try {
+      el.dispatchEvent(new PointerEvent('pointerover', { ...common, pointerType: 'mouse' }));
+      el.dispatchEvent(new MouseEvent('mouseover', common));
+      el.dispatchEvent(new PointerEvent('pointerdown', { ...common, pointerType: 'mouse', buttons: 1 }));
+      el.dispatchEvent(new MouseEvent('mousedown', { ...common, buttons: 1 }));
+      el.focus?.();
+      el.dispatchEvent(new PointerEvent('pointerup', { ...common, pointerType: 'mouse', buttons: 0 }));
+      el.dispatchEvent(new MouseEvent('mouseup', { ...common, buttons: 0 }));
+    } catch {}
+    el.click();
+  }
+
+  function dispatchEnter(el, metaKey = false) {
+    if (!el) return;
+    const ev = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, metaKey, ctrlKey: false, bubbles: true, cancelable: true };
+    el.focus?.();
+    el.dispatchEvent(new KeyboardEvent('keydown', ev));
+    el.dispatchEvent(new KeyboardEvent('keypress', ev));
+    el.dispatchEvent(new KeyboardEvent('keyup', ev));
+  }
+
+  function buildFileDataTransfer(files = []) {
+    const dt = new DataTransfer();
+    let allImages = true;
+    for (const f of files) {
+      const mime = f.mimeType || 'application/octet-stream';
+      if (!mime.startsWith('image/')) allImages = false;
+      const bin = atob(f.base64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      dt.items.add(new File([bytes], f.name, { type: mime, lastModified: Date.now() }));
+    }
+    return { dt, allImages };
+  }
+
+  async function mountLazyFileInput(adapter = {}, opts = {}) {
+    if (document.querySelector('input[type="file"]')) return;
+    const triggers = adapter?.uploadTriggerSelectors || [];
+    if (!triggers.length) return;
+    const signal = opts.signal;
+    const interceptNativePicker = opts.interceptNativePicker !== false;
+    const origClick = HTMLInputElement.prototype.click;
+    let intercepted = false;
+    if (interceptNativePicker) {
+      HTMLInputElement.prototype.click = function () {
+        if (this && this.type === 'file') {
+          intercepted = true;
+          return;
+        }
+        return origClick.apply(this, arguments);
+      };
+    }
+    try {
+      const trig = findFirstVisible(triggers, { gemini: adapter?.id === 'gemini' })?.el;
+      if (!trig) return;
+      realisticClick(trig);
+      const mounted = await waitForDomCondition(
+        () => Boolean(document.querySelector('input[type="file"]')) || intercepted,
+        480,
+        signal,
+        { booleanResult: true, throwOnAbort: Boolean(signal) },
+      );
+      if (!mounted && Array.isArray(adapter?.uploadMenuItemNames) && adapter.uploadMenuItemNames.length > 0) {
+        const menuNames = adapter.uploadMenuItemNames.map((n) => String(n).toLowerCase());
+        const item = Array.from(
+          document.querySelectorAll('[role="menuitem"], [role="option"], .cdk-overlay-pane button, [data-radix-popper-content-wrapper] button, button, li'),
+        ).find((el) => {
+          if (!isVisible(el)) return false;
+          const txt = (el.innerText || el.textContent || el.getAttribute('aria-label') || '').trim().toLowerCase();
+          return menuNames.some((n) => txt === n || txt.includes(n));
+        });
+        if (item) {
+          realisticClick(item);
+          await waitForDomCondition(
+            () => Boolean(document.querySelector('input[type="file"]')) || intercepted,
+            520,
+            signal,
+            { booleanResult: true, throwOnAbort: Boolean(signal) },
+          );
+        }
+      }
+      if (interceptNativePicker || document.querySelector('input[type="file"]')) {
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }));
+        await abortableSleep(60, signal);
+      }
+    } catch (err) {
+      if (signal?.aborted) throw err;
+    } finally {
+      if (interceptNativePicker) {
+        HTMLInputElement.prototype.click = origClick;
+      }
+    }
+  }
+
+  async function injectPromptValue(el, prompt, opts = {}) {
+    if (!el || !prompt) return;
+    const signal = opts.signal;
+    const isReady = typeof opts.isReady === 'function' ? opts.isReady : () => Boolean(readInputText(el));
+    const preferPasteFirst = opts.preferPasteFirst === true;
+    const isCE = el.getAttribute?.('contenteditable') === 'true' || Boolean(el.isContentEditable);
+
+    if (!isCE) {
+      const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+      if (setter) setter.call(el, prompt);
+      else el.value = prompt;
+      el.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, cancelable: true, inputType: 'insertText', data: prompt }));
+      el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: prompt }));
+      el.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: prompt }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      el.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true, key: ' ', code: 'Space' }));
+      if (opts.waitAfterNativeMs) {
+        await waitForDomCondition(isReady, opts.waitAfterNativeMs, signal, { booleanResult: true, throwOnAbort: Boolean(signal) });
+      }
+      return;
+    }
+
+    const hadExisting = readInputText(el).length > 0;
+    const placeCaretInside = () => {
+      const sel = window.getSelection();
+      const range = document.createRange();
+      const inner = el.querySelector('p') || el;
+      if (hadExisting) {
+        range.selectNodeContents(el);
+      } else {
+        range.selectNodeContents(inner);
+        range.collapse(false);
+      }
+      sel.removeAllRanges();
+      sel.addRange(range);
+    };
+
+    const tryPaste = async () => {
+      let pasteHandled = false;
+      try {
+        el.focus?.();
+        placeCaretInside();
+        if (hadExisting && preferPasteFirst) document.execCommand('delete', false);
+        const dt = new DataTransfer();
+        dt.setData('text/plain', prompt);
+        const pasteEv = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt });
+        el.dispatchEvent(pasteEv);
+        pasteHandled = Boolean(pasteEv.defaultPrevented || readInputText(el));
+      } catch {}
+      if (pasteHandled) {
+        await waitForDomCondition(isReady, 160, signal, { booleanResult: true, throwOnAbort: Boolean(signal) });
+      }
+    };
+
+    const tryExecInsert = async () => {
+      try {
+        el.focus?.();
+        const curText = readInputText(el);
+        if (!curText || !curText.includes(prompt.slice(0, 6))) {
+          placeCaretInside();
+          if (hadExisting && !preferPasteFirst) document.execCommand('delete', false);
+          document.execCommand('insertText', false, prompt);
+          el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: prompt }));
+        }
+      } catch {}
+      await waitForDomCondition(isReady, 160, signal, { booleanResult: true, throwOnAbort: Boolean(signal) });
+    };
+
+    if (preferPasteFirst) {
+      await tryPaste();
+      if (!readInputText(el) || !isReady()) await tryExecInsert();
+    } else {
+      await tryExecInsert();
+      if (!readInputText(el)) {
+        try {
+          el.focus?.();
+          el.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, cancelable: true, inputType: 'insertText', data: prompt }));
+        } catch {}
+        await abortableSleep(100, signal);
+      }
+      if (!readInputText(el)) await tryPaste();
+    }
+
+    if (!readInputText(el)) {
+      try {
+        el.classList.remove('ql-blank');
+        const p = document.createElement('p');
+        p.textContent = prompt;
+        el.replaceChildren(p);
+        const sel = window.getSelection();
+        const range = document.createRange();
+        range.selectNodeContents(p);
+        range.collapse(false);
+        sel.removeAllRanges();
+        sel.addRange(range);
+        el.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, cancelable: true, inputType: 'insertText', data: prompt }));
+        el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: prompt }));
+        el.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: prompt }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        el.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true, key: ' ', code: 'Space' }));
+      } catch {}
+      await waitForDomCondition(() => Boolean(readInputText(el)), 180, signal, { booleanResult: true, throwOnAbort: Boolean(signal) });
+    }
+  }
+
+  async function waitForUploadsSettled(maxWaitMs = 9000, signal) {
+    const deadline = Date.now() + maxWaitMs;
+    await abortableSleep(700, signal);
+    while (Date.now() < deadline) {
+      signal?.throwIfAborted();
+      const body = (document.body?.innerText || '').slice(-1200);
+      const uploading =
+        /Uploading…|Uploading\.\.\.|正在上传|上传中/.test(body) ||
+        Boolean(document.querySelector('button[aria-label*="when the upload finishes" i], button[aria-label*="上传中"]'));
+      if (!uploading) break;
+      await abortableSleep(400, signal);
+    }
+  }
+
   const domToMarkdown = (root, rich = false) => extractRichInternal(root, rich).markdown;
 
   globalThis.aexusRelayMarkdown = domToMarkdown;
   globalThis.aexusRelayExtractRich = (root) => extractRichInternal(root, true);
+  globalThis.aexusRelayDom = {
+    sniffImageMime,
+    abortableSleep,
+    waitForDomCondition,
+    isVisible,
+    geminiControlVisible,
+    findFirstVisible,
+    readInputText,
+    realisticClick,
+    dispatchEnter,
+    buildFileDataTransfer,
+    mountLazyFileInput,
+    injectPromptValue,
+    waitForUploadsSettled,
+  };
 })();

@@ -14,8 +14,61 @@ type Connection=ChatGroup&{removed?:boolean}
 type NativeIdentity=Pick<NativeBotProfile,'provider'|'nativeId'|'messagingId'>
 type Dependencies={connections:()=>Connection[];connect:(profile:NativeBotProfile)=>Promise<ChatGroup>;archive:(profile:NativeIdentity)=>Promise<void>;updated:(profile:NativeBotProfile)=>void}
 type SavedCatalog={account:string;checkedAt:number;complete:boolean;items:NativeBotProfile[]}
-type Mutation={fingerprint:string;state:'dispatching'|'uncertain'|'rejected'|'complete';result?:unknown;target?:NativeIdentity}
-const mutationFile=path.join(APP_HOME,'native-bot-mutations.json'),reads=new SingleFlight<SavedCatalog>(),queues=new Map<string,Promise<unknown>>()
+export type Mutation={
+ fingerprint:string
+ state:'dispatching'|'uncertain'|'rejected'|'complete'
+ result?:unknown
+ target?:NativeIdentity
+ createdAt?:number
+ updatedAt?:number
+}
+export const MUTATION_TERMINAL_TTL_MS=7*24*60*60*1000
+export const MAX_MUTATION_RECORDS=500
+export const EMERGENCY_MAX_MUTATION_RECORDS=2000
+const resolveMutationFile=()=>path.join(process.env.AEXUS_BOT_HOME||APP_HOME,'native-bot-mutations.json')
+const reads=new SingleFlight<SavedCatalog>(),queues=new Map<string,Promise<unknown>>()
+
+function isTerminalMutation(entry:Mutation|undefined):boolean{
+ return Boolean(entry&&(entry.state==='complete'||entry.state==='rejected'))
+}
+function mutationTimestamp(entry:Mutation|undefined):number{
+ const ts=entry?.updatedAt??entry?.createdAt??0
+ return typeof ts==='number'&&Number.isFinite(ts)?ts:0
+}
+export function pruneMutationRecords(records:Record<string,Mutation>,now=Date.now(),preserveKey?:string):Record<string,Mutation>{
+ for(const [key,entry] of Object.entries(records)){
+  if(key===preserveKey)continue
+  if(!entry||typeof entry!=='object'){
+   delete records[key]
+   continue
+  }
+  if(isTerminalMutation(entry)&&now-mutationTimestamp(entry)>MUTATION_TERMINAL_TTL_MS){
+   delete records[key]
+  }
+ }
+ let total=Object.keys(records).length
+ if(total>MAX_MUTATION_RECORDS){
+  const terminals=Object.entries(records)
+   .filter(([key,entry])=>key!==preserveKey&&isTerminalMutation(entry))
+   .sort((a,b)=>mutationTimestamp(a[1])-mutationTimestamp(b[1]))
+  for(const [key] of terminals){
+   if(total<=MAX_MUTATION_RECORDS)break
+   delete records[key]
+   total-=1
+  }
+ }
+ if(total>EMERGENCY_MAX_MUTATION_RECORDS){
+  const uncertains=Object.entries(records)
+   .filter(([key,entry])=>key!==preserveKey&&entry?.state==='uncertain')
+   .sort((a,b)=>mutationTimestamp(a[1])-mutationTimestamp(b[1]))
+  for(const [key] of uncertains){
+   if(total<=EMERGENCY_MAX_MUTATION_RECORDS)break
+   delete records[key]
+   total-=1
+  }
+ }
+ return records
+}
 const canonical=(value:any):any=>Array.isArray(value)?value.map(canonical):value&&typeof value==='object'?Object.fromEntries(Object.keys(value).sort().map(key=>[key,canonical(value[key])])):value
 const hash=(value:unknown)=>createHash('sha256').update(JSON.stringify(canonical(value))).digest('hex')
 const same=(a:string[],b:string[])=>JSON.stringify(a.slice().sort())===JSON.stringify(b.slice().sort())
@@ -54,16 +107,30 @@ async function refreshAfterMutation<T extends object>(provider:BotProvider,accou
 async function durable<T>(provider:BotProvider,requestId:string,parameters:unknown,work:()=>Promise<T>,target?:NativeIdentity):Promise<T>{
  const account=await nativeAccountKeyAsync(provider),principal=requestContext().principal,key=hash([principal,provider,requestId]),fingerprint=hash([account,parameters])
  return serial('request:'+key,async()=>{
+  const mutationFile=resolveMutationFile()
   await guard(provider,account);const records=readJson<Record<string,Mutation>>(mutationFile,()=>({})),previous=records[key]
   if(previous){if(previous.fingerprint!==fingerprint)throw Error('Native request ID already used with different parameters');if(previous.state==='complete')return previous.result as T;if(previous.state!=='rejected')throw Object.assign(Error('The previous native request has an unknown outcome. Refresh the native directory before taking another action; it was not replayed.'),{code:'NATIVE_BOT_UNCERTAIN'})}
-  records[key]={fingerprint,state:'dispatching',...(target?{target:{provider:target.provider,nativeId:target.nativeId,messagingId:target.messagingId}}:{})};atomicJson(mutationFile,records,true)
-  try{const result=await work();await guard(provider,account);const latest=readJson<Record<string,Mutation>>(mutationFile,()=>({}));latest[key]={...latest[key],fingerprint,state:'complete',result};atomicJson(mutationFile,latest,true);return result}
-  catch(error){const latest=readJson<Record<string,Mutation>>(mutationFile,()=>({})),status=(error as any).status;latest[key]={...latest[key],fingerprint,state:status>=400&&status<500&&status!==409?'rejected':'uncertain'};atomicJson(mutationFile,latest,true);if(latest[key].state==='uncertain'&&error instanceof Error)Object.assign(error,{code:'NATIVE_BOT_UNCERTAIN'});throw error}
+  const startedAt=Date.now(),createdAt=previous?.createdAt??startedAt
+  records[key]={fingerprint,state:'dispatching',createdAt,updatedAt:startedAt,...(target?{target:{provider:target.provider,nativeId:target.nativeId,messagingId:target.messagingId}}:{})}
+  pruneMutationRecords(records,startedAt,key);atomicJson(mutationFile,records,true)
+  try{
+   const result=await work();await guard(provider,account)
+   const completedAt=Date.now(),latest=readJson<Record<string,Mutation>>(mutationFile,()=>({})),cur=latest[key]
+   latest[key]={...cur,fingerprint,state:'complete',result,createdAt:cur?.createdAt??createdAt,updatedAt:completedAt}
+   pruneMutationRecords(latest,completedAt,key);atomicJson(mutationFile,latest,true);return result
+  }catch(error){
+   const failedAt=Date.now(),latest=readJson<Record<string,Mutation>>(mutationFile,()=>({})),status=(error as any)?.status,cur=latest[key]
+   const nextState:Mutation['state']=status>=400&&status<500&&status!==409?'rejected':'uncertain'
+   latest[key]={...cur,fingerprint,state:nextState,createdAt:cur?.createdAt??createdAt,updatedAt:failedAt}
+   pruneMutationRecords(latest,failedAt,key);atomicJson(mutationFile,latest,true)
+   if(nextState==='uncertain'&&error instanceof Error)Object.assign(error,{code:'NATIVE_BOT_UNCERTAIN'});throw error
+  }
  })
 }
 async function previousMutation(provider:BotProvider,requestId:string,parameters:Record<string,any>,deps:Dependencies){
  const account=await nativeAccountKeyAsync(provider),key=hash([requestContext().principal,provider,requestId])
  await queues.get('request:'+key)?.catch(()=>{})
+ const mutationFile=resolveMutationFile()
  const records=readJson<Record<string,Mutation>>(mutationFile,()=>({})),previous=records[key]
  if(!previous)return
  await guard(provider,account);if(previous.fingerprint!==hash([account,parameters]))throw Error('Native request ID already used with different parameters')
@@ -81,7 +148,11 @@ async function previousMutation(provider:BotProvider,requestId:string,parameters
   }
  }
  await guard(provider,account)
- if(result!==undefined){const latest=readJson<Record<string,Mutation>>(mutationFile,()=>({}));latest[key]={...previous,state:'complete',result};atomicJson(mutationFile,latest,true);return {result}}
+ if(result!==undefined){
+  const resolvedAt=Date.now(),latest=readJson<Record<string,Mutation>>(mutationFile,()=>({})),cur=latest[key]??previous
+  latest[key]={...cur,state:'complete',result,createdAt:cur.createdAt??resolvedAt,updatedAt:resolvedAt}
+  pruneMutationRecords(latest,resolvedAt,key);atomicJson(mutationFile,latest,true);return {result}
+ }
  throw Object.assign(Error('The previous native request has an unknown outcome. Refresh the directory before continuing; it was not replayed.'),{code:'NATIVE_BOT_UNCERTAIN'})
 }
 

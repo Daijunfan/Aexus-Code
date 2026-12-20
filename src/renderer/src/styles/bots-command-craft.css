@@ -1,3 +1,4 @@
+@layer views {
 /* Bots View Multi-Agent Command Craft:
    - Group Top Live Situation Bar (upgraded LivePresenceBar)
    - Right-Side Lightweight Live Tool Peek Drawer
@@ -31,7 +32,7 @@
   font-size: 13px;
 }
 
-:root:is([data-shell-theme="dark"], [data-theme=default], [data-theme=black], [data-theme=space], [data-theme=midnight], [data-theme=sage])
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):is([data-shell-theme="dark"], [data-theme=default], [data-theme=black], [data-theme=space], [data-theme=midnight], [data-theme=sage])
   .group-filter-empty {
   border-color: rgba(255, 255, 255, 0.12);
   background: color-mix(in srgb, var(--bg-elev) 86%, transparent);
@@ -62,7 +63,7 @@
   }
 }
 
-/* 1. Group Top Live Situation Bar (Floating Glass Island matching .message-thread-header) */
+/* 1. Group Top Live Situation Bar (Flat Aexus-Code Hairline Strip) */
 .group-live-situation-bar {
   position: relative;
   z-index: 6;
@@ -70,27 +71,23 @@
   align-items: center;
   gap: 8px;
   width: min(780px, calc(100% - 32px));
-  margin: 2px auto 8px;
+  margin: 6px auto 6px;
   box-sizing: border-box;
-  padding: 6px 10px 6px 12px;
-  border-radius: 999px;
-  border: 1px solid rgba(255, 255, 255, 0.64);
-  background: linear-gradient(
-    180deg,
-    color-mix(in srgb, var(--bg-elev) 78%, transparent),
-    color-mix(in srgb, var(--bg-elev) 72%, transparent)
-  );
-  backdrop-filter: blur(20px) saturate(1.28) brightness(1.03);
-  -webkit-backdrop-filter: blur(20px) saturate(1.28) brightness(1.03);
-  box-shadow: 0 6px 20px -6px rgba(15, 23, 42, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.82);
+  padding: 5px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-card);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  box-shadow: none;
   overflow: hidden;
 }
 
-:root:is([data-shell-theme="dark"],[data-theme=default],[data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) .group-live-situation-bar,
-:root:is([data-shell-theme="dark"],[data-theme=default],[data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) .group-filter-bar {
-  background: color-mix(in srgb, var(--bg-elev, #282a32) 80%, transparent);
-  border-color: rgba(255, 255, 255, 0.12);
-  box-shadow: 0 10px 28px -8px rgba(0, 0, 0, 0.5), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):is([data-shell-theme="dark"],[data-theme=default],[data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) .group-live-situation-bar,
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):is([data-shell-theme="dark"],[data-theme=default],[data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) .group-filter-bar {
+  background: var(--surface-card);
+  border-color: var(--border);
+  box-shadow: none;
 }
 
 .situation-bar-lead {
@@ -98,18 +95,18 @@
   align-items: center;
   gap: 6px;
   font-size: 11.5px;
-  font-weight: 650;
+  font-weight: 600;
   color: var(--fg);
   white-space: nowrap;
   flex: none;
 }
 
 .situation-live-dot {
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
   background: #22c55e;
-  box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.22);
+  box-shadow: 0 0 0 2px rgba(34, 197, 94, 0.22);
   flex: none;
 }
 
@@ -123,7 +120,7 @@
   overflow-y: hidden;
   scrollbar-width: none;
   overscroll-behavior-x: contain;
-  padding: 1px 2px;
+  padding: 1px 0;
 }
 
 .situation-capsules::-webkit-scrollbar {
@@ -134,40 +131,38 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 29px;
+  height: 24px;
   max-width: 100%;
   min-width: 0;
-  padding: 0 10px 0 4px;
-  border-radius: 999px;
-  border: 1px solid color-mix(in srgb, var(--capsule-accent, var(--accent)) 35%, var(--border));
-  background: color-mix(in srgb, var(--capsule-accent, var(--accent)) 10%, var(--bg-elev));
+  padding: 0 8px 0 5px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface-sidebar);
   color: var(--fg);
   font: inherit;
   font-size: 11.5px;
   cursor: pointer;
   white-space: nowrap;
   flex: 0 0 auto;
-  transition: transform 0.12s ease, border-color 0.14s ease, background 0.14s ease, box-shadow 0.14s ease;
-  animation: bots-craft-pulse 2.2s ease-in-out infinite;
+  transition: border-color 0.14s ease, background 0.14s ease;
 }
 
 .situation-agent-capsule:hover {
-  transform: translateY(-1px);
-  border-color: var(--capsule-accent, var(--accent));
-  background: color-mix(in srgb, var(--capsule-accent, var(--accent)) 16%, var(--bg-elev));
+  border-color: var(--fg-dim);
+  background: var(--bg-hover);
 }
 
 .situation-agent-capsule.is-active {
-  border-color: var(--capsule-accent, var(--accent));
-  background: color-mix(in srgb, var(--capsule-accent, var(--accent)) 20%, var(--bg-elev));
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--capsule-accent, var(--accent)) 26%, transparent);
+  border-color: var(--fg);
+  background: var(--bg-selected, var(--bg-hover));
+  box-shadow: none;
 }
 
 .situation-agent-avatar {
-  width: 21px;
-  height: 21px;
+  width: 16px;
+  height: 16px;
   border-radius: 0;
-  overflow: visible;
+  overflow: hidden;
   background: transparent !important;
   border: 0 !important;
   box-shadow: none !important;
@@ -177,9 +172,16 @@
   flex: none;
 }
 
-.situation-agent-avatar > * {
-  width: 100%;
-  height: 100%;
+.situation-agent-avatar > *,
+.situation-agent-avatar .employee-portrait,
+.situation-agent-avatar .engine-mark,
+.situation-agent-avatar svg {
+  width: 16px !important;
+  height: 16px !important;
+  min-width: 16px;
+  min-height: 16px;
+  max-width: 16px;
+  max-height: 16px;
   border-radius: 0 !important;
   background: transparent !important;
   border: 0 !important;
@@ -187,7 +189,7 @@
 }
 
 .situation-agent-name {
-  font-weight: 650;
+  font-weight: 600;
   color: var(--fg);
   max-width: 150px;
   overflow: hidden;
@@ -197,7 +199,7 @@
 
 .situation-agent-phase {
   font-size: 10.5px;
-  font-weight: 550;
+  font-weight: 500;
   color: var(--fg-dim);
   max-width: 120px;
   overflow: hidden;
@@ -209,11 +211,11 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  height: 27px;
-  padding: 0 10px;
-  border-radius: 999px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 6px;
   border: 1px solid rgba(239, 68, 68, 0.34);
-  background: color-mix(in srgb, #ef4444 10%, var(--bg-elev));
+  background: color-mix(in srgb, #ef4444 10%, var(--surface-card));
   color: #dc2626;
   font: inherit;
   font-size: 11px;
@@ -275,7 +277,7 @@
 
 .agent-peek-drawer {
   pointer-events: auto;
-  width: min(432px, 44vw);
+  width: min(432px, calc(var(--aexus-vw, var(--web-vw, 100vw)) * 0.44));
   min-width: 310px;
   max-width: calc(100% - 24px);
   height: 100%;
@@ -290,7 +292,7 @@
   color: var(--fg);
 }
 
-:root:is([data-theme=default],[data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) .agent-peek-drawer {
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):is([data-theme=default],[data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) .agent-peek-drawer {
   background: var(--bg-elev);
   border-color: rgba(255, 255, 255, 0.12);
   box-shadow: -16px 12px 48px -6px rgba(0, 0, 0, 0.56), inset 0 1px 0 rgba(255, 255, 255, 0.08);
@@ -674,7 +676,7 @@
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  html:not([data-window-hidden='true']) .receipt-capsule-mode-tag > .codicon-loading {
+  :is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):not([data-window-hidden='true']) .receipt-capsule-mode-tag > .codicon-loading {
     animation: receipt-progress-spin 900ms linear infinite;
   }
 }
@@ -811,9 +813,9 @@
   outline-offset: 2px;
 }
 
-:root:is([data-shell-theme="dark"],[data-theme=dark],[data-theme=default],[data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) .receipt-capsule-steer-all,
-:root:is([data-shell-theme="dark"],[data-theme=dark],[data-theme=default],[data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) .receipt-row-btn.is-steer,
-:root:is([data-shell-theme="dark"],[data-theme=dark],[data-theme=default],[data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) .group-steer-btn {
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):is([data-shell-theme="dark"],[data-theme=dark],[data-theme=default],[data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) .receipt-capsule-steer-all,
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):is([data-shell-theme="dark"],[data-theme=dark],[data-theme=default],[data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) .receipt-row-btn.is-steer,
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):is([data-shell-theme="dark"],[data-theme=dark],[data-theme=default],[data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) .group-steer-btn {
   border-color: color-mix(in srgb, var(--message-accent, var(--accent)) 52%, rgba(255, 255, 255, 0.16));
   background: color-mix(in srgb, var(--message-accent, var(--accent)) 20%, var(--bg-elev));
   color: color-mix(in srgb, var(--message-accent, var(--accent)) 76%, #ffffff);
@@ -848,7 +850,7 @@
 
 /* Reassign Member Picker Popover */
 .receipt-reassign-menu {
-  width: min(256px, calc(100vw - 24px));
+  width: min(256px, calc(var(--aexus-vw, var(--web-vw, 100vw)) - 24px));
   border-radius: 13px;
   border: 1px solid rgba(255, 255, 255, 0.62);
   background: color-mix(in srgb, var(--bg-elev, #ffffff) 78%, transparent);
@@ -857,7 +859,7 @@
   box-shadow: 0 12px 36px -8px rgba(15, 23, 42, 0.18), 0 2px 8px rgba(15, 23, 42, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.82);
 }
 
-:root:is([data-shell-theme="dark"],[data-theme=default],[data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) .receipt-reassign-menu {
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):is([data-shell-theme="dark"],[data-theme=default],[data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) .receipt-reassign-menu {
   background: color-mix(in srgb, var(--bg-elev, #282a32) 80%, transparent);
   border-color: rgba(255, 255, 255, 0.12);
   box-shadow: 0 18px 48px -10px rgba(0, 0, 0, 0.58), 0 2px 10px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.08);
@@ -1025,9 +1027,9 @@
 }
 
 .group-playbook-menu {
-  position: fixed;
+  position: var(--aexus-overlay-pos, fixed);
   z-index: 220;
-  width: min(312px, calc(100vw - 24px));
+  width: min(312px, calc(var(--aexus-vw, var(--web-vw, 100vw)) - 24px));
   padding: 5px;
   border-radius: 13px;
   border: 1px solid var(--border, rgba(15, 23, 42, 0.14));
@@ -1041,7 +1043,7 @@
   color: var(--fg);
 }
 
-:root:is([data-shell-theme="dark"],[data-theme=dark],[data-theme=default],[data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) .group-playbook-menu {
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):is([data-shell-theme="dark"],[data-theme=dark],[data-theme=default],[data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) .group-playbook-menu {
   background: #1e2028;
   border-color: rgba(255, 255, 255, 0.14);
   box-shadow: 0 18px 48px -10px rgba(0, 0, 0, 0.68), 0 2px 10px rgba(0, 0, 0, 0.36);
@@ -1112,7 +1114,7 @@
   box-shadow: 0 0 0 2px var(--bg-elev);
 }
 
-html[data-window-hidden='true'] .situation-agent-capsule,
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"]))[data-window-hidden='true'] .situation-agent-capsule,
 .message-view[hidden] .situation-agent-capsule,
 [hidden] .situation-agent-capsule {
   animation-play-state: paused !important;
@@ -1131,4 +1133,5 @@ html[data-window-hidden='true'] .situation-agent-capsule,
   .receipt-capsule:hover {
     transform: none !important;
   }
+}
 }

@@ -1,6 +1,5 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { randomUUID } from 'node:crypto'
 import type { PluginRuntime } from '../../shared/plugins'
 import { atomicWrite } from '../atomic-file'
 import { PluginEventJournal } from './event-journal'

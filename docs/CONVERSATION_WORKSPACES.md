@@ -48,14 +48,14 @@ Channel news feeds use reading grants, without new employee membership or person
 
 The group header has one **Shared files** entry, opening the existing Media / Files / Links library. There is no second folder-browser entry or per-employee group-folder selector. The Files manager includes completed uploads, published files/images and retained files inside old subdirectories. Paths, versions and message provenance come from Core; files with no message have no fabricated sender or message ID. Topic/sender filters exclude unknown provenance.
 
-`conversation.files` returns unique current paths, exact versions, sizes, preview IDs and recoverable trash. A path shared in several messages appears once with its reference count. `assets.preview` uses Margin Reader’s bounded preview worker for local PDF/image/text thumbnails; other unselected remote assets are never fetched automatically. Legacy published attachments receive valid preview IDs too. Images open in the existing image viewer.
+`conversation.files` returns unique current paths, exact versions, sizes, preview IDs and recoverable trash. A path shared in several messages appears once with its reference count. `assets.preview` uses the bounded asset preview worker for local PDF/image/text thumbnails; other unselected remote assets are never fetched automatically. Legacy published attachments receive valid preview IDs too. Images open in the existing image viewer.
 
 ```sh
 agents conversation files group:GROUP_ID --sort name --json
 agents conversation file-open group:GROUP_ID --path '@workspace/Paper.pdf' --version CURRENT_VERSION --json
 ```
 
-`conversation.file-open` is available to the user/Secretary. It rechecks current group access, exact version and regular PDF identity, invokes Margin Reader’s public `document.open`, then opens/focuses its existing plugin window. Local originals open in place. For registered-host storage, bounded preview scratch space is deleted after cover generation, and a PDF is fetched on demand into a tracked reading cache. Reader-close releases unchanged cached originals while preserving annotations and locally edited files. This does not mirror the group, request Save As, change the main conversation, or grant plugin rights to group members. Margin Reader’s reading state lives in its own protected `.margin-reader` metadata. The original PDF is retained.
+`conversation.file-open` opens a current group PDF for the user or Secretary. Use a path and version from `conversation.files`. Both workspace PDFs and visible published attachments open in the built-in Library viewer on the requesting client. The result contains `document` with the asset reference, version, page count and size. The viewer uses authenticated file reads and checks the version again when loading. It does not create a new library copy or an unauthenticated file URL. The embedded reader limits inline PDFs to 64 MiB. Use `view.close` to return to the conversation. Employee file permissions and read receipts are unchanged.
 
 ## Edits and recoverable removal
 

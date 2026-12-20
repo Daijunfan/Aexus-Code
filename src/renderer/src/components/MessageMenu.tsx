@@ -1,7 +1,8 @@
 import {inheritSurfacePalette,useSurfaceMotion} from '../chat/surfaceMotion'
-import {useEffect,useLayoutEffect,useRef,useState,type ReactNode} from 'react'
+import {useEffect,useLayoutEffect,useRef,useState,type CSSProperties,type ReactNode} from 'react'
 import {createPortal} from 'react-dom'
 import {activeDialog,dialogFocusables} from '../office/useDialogFocus'
+import {resolveScopedRoot,usePortalContainer} from '../runtime/hostContext'
 
 export const messageContextAnchor=(event:Pick<MouseEvent,'clientX'|'clientY'|'currentTarget'|'target'>)=>{
  const target=event.currentTarget instanceof HTMLElement?event.currentTarget:event.target instanceof Element?event.target.closest<HTMLElement>('.bubble,[data-chat-item],article'):null
@@ -13,7 +14,7 @@ export function selectedMessageText(owner:Element){const selection=getSelection(
 
 function isMenuAnchorVisible(el:HTMLElement|null|undefined):boolean{
  if(!el||!el.isConnected)return false
- if(el.closest('[hidden], [inert], [data-view-frozen="true"]'))return false
+ if(el.closest('[hidden], [inert], [data-view-frozen="true"], [data-host-visible="false"]'))return false
  for(let cur:HTMLElement|null=el;cur;cur=cur.parentElement){
   if(cur.style.display==='none')return false
  }
@@ -21,8 +22,10 @@ function isMenuAnchorVisible(el:HTMLElement|null|undefined):boolean{
 }
 function isMenuSurfaceActive(el:HTMLElement|null|undefined):boolean{
  if(!isMenuAnchorVisible(el))return false
+ const scopeRoot=resolveScopedRoot(el)
+ if(scopeRoot.dataset.hostVisible==='false')return false
  if(el!.closest('.message-view')){
-  const presentation=document.documentElement.dataset.presentation
+  const presentation=scopeRoot.dataset.presentation
   if(presentation&&presentation!=='messages')return false
  }
  return true
@@ -30,7 +33,8 @@ function isMenuSurfaceActive(el:HTMLElement|null|undefined):boolean{
 
 /** Shared pointer/keyboard menu for conversation and message actions. */
 export function MessageMenu({anchor,onClose,label,children,className='',motion='menu',nativeKeys=false,role='menu',trigger,owner,busy=false}:{anchor:{x:number;y:number;originX?:number;originY?:number};onClose:()=>void;label:string;children:ReactNode;className?:string;motion?:'menu'|'file-menu';nativeKeys?:boolean;role?:'menu'|'dialog';trigger?:HTMLElement|null;owner?:HTMLElement|null;busy?:boolean}){
- const previous=useRef(document.activeElement as HTMLElement),root=useSurfaceMotion<HTMLDivElement>(motion),[point,setPoint]=useState({...anchor,scale:1}),close=useRef(onClose);close.current=onClose
+ const portalTarget=usePortalContainer()
+ const previous=useRef(document.activeElement as HTMLElement),root=useSurfaceMotion<HTMLDivElement>(motion),[point,setPoint]=useState({x:anchor.x,y:anchor.y,scale:1,viewWidth:typeof window!=='undefined'?innerWidth:1024,viewHeight:typeof window!=='undefined'?innerHeight:768,offsetX:0,offsetY:0,isEmbedded:false}),close=useRef(onClose);close.current=onClose
  const mountHitRef=useRef<HTMLElement|null>(null)
  if(mountHitRef.current===null&&!trigger&&!owner&&typeof document!=='undefined'){
   const prev=previous.current
@@ -45,33 +49,44 @@ export function MessageMenu({anchor,onClose,label,children,className='',motion='
   const el=root.current;if(!el)return
   if(owner){owner.dataset.messageContext='true';inheritSurfacePalette(el,owner)}
   const place=()=>{
-   const scale=parseFloat(getComputedStyle(document.documentElement).zoom)||1,width=el.offsetWidth,height=el.offsetHeight,viewWidth=innerWidth/scale,viewHeight=innerHeight/scale
-   let x=anchor.x/scale,y=anchor.y/scale
-   if(anchor.originX!==undefined&&x+width>viewWidth-8)x=(anchor.originX-4)/scale-width
-   if(anchor.originY!==undefined&&y+height>viewHeight-8)y=(anchor.originY-4)/scale-height
-   setPoint({x:Math.max(8,Math.min(x,viewWidth-width-8)),y:Math.max(8,Math.min(y,viewHeight-height-8)),scale})
+   const scopeRoot=resolveScopedRoot(hostAnchor??portalTarget)
+   const isEmbedded=scopeRoot.dataset.hostMode==='embedded'
+   const scale=isEmbedded
+    ?(parseFloat(scopeRoot.style.zoom)||parseFloat(getComputedStyle(scopeRoot).zoom)||1)
+    :((parseFloat(getComputedStyle(document.documentElement).zoom)||1)*(scopeRoot!==document.documentElement?(parseFloat(getComputedStyle(scopeRoot).zoom)||1):1))
+   const portalRect=isEmbedded&&portalTarget!==document.body?portalTarget.getBoundingClientRect():null
+   const offsetX=portalRect?portalRect.left:0,offsetY=portalRect?portalRect.top:0
+   const width=el.offsetWidth,height=el.offsetHeight
+   const viewWidth=((portalRect&&portalRect.width>0?portalRect.width:innerWidth)/scale)
+   const viewHeight=((portalRect&&portalRect.height>0?portalRect.height:innerHeight)/scale)
+   let x=(anchor.x-offsetX)/scale,y=(anchor.y-offsetY)/scale
+   if(anchor.originX!==undefined&&x+width>viewWidth-8)x=(anchor.originX-offsetX-4)/scale-width
+   if(anchor.originY!==undefined&&y+height>viewHeight-8)y=(anchor.originY-offsetY-4)/scale-height
+   setPoint({x:Math.max(8,Math.min(x,viewWidth-width-8)),y:Math.max(8,Math.min(y,viewHeight-height-8)),scale,viewWidth,viewHeight,offsetX,offsetY,isEmbedded})
   }
   place();const resize=new ResizeObserver(place);resize.observe(el);window.addEventListener('resize',place)
   const first=el.querySelector<HTMLElement>('input:not(:disabled):not([hidden]):not([type=hidden]),textarea:not(:disabled):not([hidden])')??el.querySelector<HTMLElement>('button[aria-checked=true]:not(:disabled)')??el.querySelector<HTMLElement>('button:not(:disabled)');first?.focus({preventScroll:true})
   return()=>{resize.disconnect();window.removeEventListener('resize',place);if(owner)delete owner.dataset.messageContext;if(el.contains(document.activeElement)){const target=trigger??previous.current;if(isMenuSurfaceActive(target))target!.focus({preventScroll:true})}}
- },[anchor,owner,trigger])
+ },[anchor,owner,trigger,hostAnchor,portalTarget])
  useEffect(()=>{
-  const initialPresentation=typeof document!=='undefined'?document.documentElement.dataset.presentation:undefined
+  const scopeRoot=typeof document!=='undefined'?resolveScopedRoot(hostAnchor??portalTarget):null
+  const initialPresentation=scopeRoot?.dataset.presentation
   const checkSurface=()=>{
-   if(initialPresentation!==undefined&&document.documentElement.dataset.presentation!==initialPresentation){close.current();return}
+   if(scopeRoot?.dataset.hostVisible==='false'){close.current();return}
+   if(initialPresentation!==undefined&&scopeRoot?.dataset.presentation!==initialPresentation){close.current();return}
    if(hostAnchor&&!isMenuAnchorVisible(hostAnchor))close.current()
   }
-  if(typeof document!=='undefined'&&hostAnchor&&!isMenuAnchorVisible(hostAnchor)){close.current();return}
+  if(typeof document!=='undefined'&&(scopeRoot?.dataset.hostVisible==='false'||(hostAnchor&&!isMenuAnchorVisible(hostAnchor)))){close.current();return}
   const onOverlayOpen=()=>close.current()
   const observer=typeof MutationObserver!=='undefined'?new MutationObserver(checkSurface):null
-  if(observer&&typeof document!=='undefined'){
-   observer.observe(document.documentElement,{attributes:true,attributeFilter:['data-presentation']})
-   for(let cur:HTMLElement|null=hostAnchor;cur&&cur!==document.documentElement;cur=cur.parentElement){
+  if(observer&&scopeRoot){
+   observer.observe(scopeRoot,{attributes:true,attributeFilter:['data-presentation','data-host-visible']})
+   for(let cur:HTMLElement|null=hostAnchor;cur&&cur!==scopeRoot&&cur!==document.documentElement;cur=cur.parentElement){
     observer.observe(cur,{attributes:true,attributeFilter:['hidden','inert','data-view-frozen']})
    }
   }
   // Nested pickers are portals too. Ownership follows aria-controls, not the body.
-  const nested=()=>[...root.current?.querySelectorAll<HTMLElement>('[aria-expanded=true][aria-controls]')??[]].flatMap(control=>{const popup=document.getElementById(control.getAttribute('aria-controls')!);return popup?[{control,popup}]:[]})
+  const nested=()=>[...root.current?.querySelectorAll<HTMLElement>('[aria-expanded=true][aria-controls]')??[]].flatMap(control=>{const id=control.getAttribute('aria-controls')!,esc=typeof CSS!=='undefined'&&typeof CSS.escape==='function'?CSS.escape(id):id,popup=portalTarget?.querySelector<HTMLElement>('#'+esc)??scopeRoot?.querySelector<HTMLElement>('#'+esc)??document.getElementById(id);return popup?[{control,popup}]:[]})
   const owns=(target:Node)=>!!root.current?.contains(target)||!!trigger?.contains(target)||nested().some(({popup})=>popup.contains(target))
   const outside=(event:Event)=>{if(!owns(event.target as Node))close.current()}
   const scroll=(event:Event)=>{if(!root.current?.contains(event.target as Node)&&!nested().some(({popup})=>popup.contains(event.target as Node)))close.current()}
@@ -87,6 +102,6 @@ export function MessageMenu({anchor,onClose,label,children,className='',motion='
   }
   window.addEventListener('shell:overlay-open',onOverlayOpen);document.addEventListener('pointerdown',outside,true);document.addEventListener('focusin',outside);document.addEventListener('wheel',scroll,{capture:true,passive:true});document.addEventListener('touchmove',scroll,{capture:true,passive:true});window.addEventListener('keydown',key,true)
   return()=>{observer?.disconnect();window.removeEventListener('shell:overlay-open',onOverlayOpen);document.removeEventListener('pointerdown',outside,true);document.removeEventListener('focusin',outside);document.removeEventListener('wheel',scroll,true);document.removeEventListener('touchmove',scroll,true);window.removeEventListener('keydown',key,true)}
- },[trigger,owner,hostAnchor,nativeKeys])
- return createPortal(<div ref={root} className={`messenger-menu ${className}`} data-message-context-menu={owner?'true':undefined} role={role} aria-label={label} aria-busy={busy||undefined} style={{left:point.x,top:point.y,maxWidth:innerWidth/point.scale-16,maxHeight:innerHeight/point.scale-16,transformOrigin:`${Math.max(0,(anchor.originX??anchor.x)/point.scale-point.x)}px ${Math.max(0,(anchor.originY??anchor.y)/point.scale-point.y)}px`}} onClick={event=>event.stopPropagation()} onContextMenu={event=>event.preventDefault()}>{children}</div>,document.body)
+ },[trigger,owner,hostAnchor,nativeKeys,portalTarget])
+ return createPortal(<div ref={root} className={`messenger-menu ${className}`} data-message-context-menu={owner?'true':undefined} role={role} aria-label={label} aria-busy={busy||undefined} style={{left:point.x,top:point.y,maxWidth:point.viewWidth-16,maxHeight:point.viewHeight-16,transformOrigin:`${Math.max(0,((anchor.originX??anchor.x)-point.offsetX)/point.scale-point.x)}px ${Math.max(0,((anchor.originY??anchor.y)-point.offsetY)/point.scale-point.y)}px`,...(point.isEmbedded?{position:'var(--aexus-overlay-pos, absolute)' as CSSProperties['position']}:{})}} onClick={event=>event.stopPropagation()} onContextMenu={event=>event.preventDefault()}>{children}</div>,portalTarget)
 }

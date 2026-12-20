@@ -7,6 +7,10 @@ type Catalog = Partial<Record<ChatComposerTrigger, ChatComposerChoice[]>>
 const file = join(APP_HOME, 'chats-web', 'composer-options.json')
 const read = () => readJsonImmutable<Record<string, Catalog>>(file, () => ({}))
 
+export function hasComposerCatalog(scope: string, trigger: ChatComposerTrigger) {
+  return read()[scope]?.[trigger] !== undefined
+}
+
 export function cachedComposerChoices(scope: string, trigger: ChatComposerTrigger, query = '') {
   const term = query.trim().toLowerCase()
   return (read()[scope]?.[trigger] ?? []).filter(choice => choice.label.toLowerCase().includes(term))

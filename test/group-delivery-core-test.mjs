@@ -24,7 +24,7 @@ try{
  const directItems=async employee=>(await rpc('direct.history',{employee,limit:500})).items
  const teamItems=async employee=>(await f.cli('session','transcript',employee)).items
  const contexts=(items,phase,messageId)=>items.filter(item=>item.role==='user'&&item.context?.phase===phase&&item.context.origin?.messageId===messageId)
- await f.cli('group','add','Studio');const a=await f.create('Aster','Studio'),b=await f.create('Rowan','Studio'),c=await f.create('Later member','Studio'),manager=await f.create('Manager','Studio','manager'),governor=await f.create('Governor','Studio','governor')
+ const a=await f.create('Aster'),b=await f.create('Rowan'),c=await f.create('Later member'),manager=await f.create('Manager','manager'),governor=await f.create('Governor','governor')
  const tokens=new Map();for(const employee of [a,b,c,manager,governor])tokens.set(employee.id,await f.token(employee.id))
  const holdAck=(...employees)=>{for(const employee of employees)fs.writeFileSync(path.join(f.control,employee+'.hold-ack'),'')},releaseAck=employee=>fs.rmSync(path.join(f.control,employee+'.hold-ack'),{force:true})
  const group=await f.cli('chat','create','--name','Delivery room','--members',JSON.stringify([a.id,b.id])),history=()=>rpc('chat.history',{id:group.id,limit:100}),message=id=>history().then(value=>value.messages.find(item=>item.id===id)),delivery=(id,employee)=>message(id).then(value=>value.deliveries.find(item=>item.employeeId===employee)),context=(id,employee)=>rpc('chat.context',{id:group.id,messageId:id},tokens.get(employee))
@@ -34,6 +34,9 @@ try{
  // A genuine pre-upgrade persisted record remains nonrouting on retry; new post calls do notify.
  await f.stop();const legacy={id:'gm_'+randomUUID(),sequence:1,createdAt:Date.now(),author:{kind:'operator'},authorName:'You',text:'Legacy reference',kind:'message',mentions:[],deliveries:[],clientMessageId:'legacy-note',fingerprint:createHash('sha256').update(JSON.stringify(['Legacy reference',[],'message',null,null])).digest('hex')};fs.writeFileSync(path.join(f.env.AEXUS_BOT_HOME,'chats',group.id+'.json'),JSON.stringify([legacy]));await f.start()
  assert.deepEqual(await rpc('chat.send',{id:group.id,text:legacy.text,clientMessageId:'legacy-note'}),legacy,'old records are never retroactively dispatched')
+ for(const patch of [{text:'changed'},{mentions:[a.id]},{mode:'steer'}]){
+  await deny('chat.send',{id:group.id,text:legacy.text,clientMessageId:'legacy-note',...patch},null,/different content/)
+ }
  const plain=await rpc('chat.post',{id:group.id,kind:'message',text:'A published reference for everyone',clientMessageId:'public-note'});assert.deepEqual(plain.deliveries.map(value=>[value.employeeId,value.mode]),[[a.id,'awareness'],[b.id,'awareness']]);await complete(plain.id)
  for(const employee of [a,b]){
   const items=await teamItems(employee.id),reads=contexts(items,'read',plain.id)
@@ -45,7 +48,10 @@ try{
 
  holdAck(a.id,b.id);const broadcastArgs={id:group.id,text:'BROADCAST_TO_CURRENT_MEMBERS',clientMessageId:'broadcast-once'},broadcast=await rpc('chat.send',broadcastArgs)
  assert.equal(broadcast.broadcast,true);assert.deepEqual(broadcast.mentions,[]);assert.deepEqual(broadcast.deliveries.map(item=>[item.employeeId,item.mode]),[[a.id,'work'],[b.id,'work']])
- const firstPolicy=(await context(broadcast.id,a.id)).acknowledgment;assert.equal(firstPolicy.required,'silent-only');assert.equal(firstPolicy.acknowledged,false);assert.equal((await delivery(broadcast.id,a.id)).readAt,undefined)
+ await complete(broadcast.id)
+ const firstPolicy=(await context(broadcast.id,a.id)).acknowledgment
+ assert.equal(firstPolicy.required,'silent-only')
+ assert.equal(firstPolicy.acknowledged,true,'direct work acknowledges on dispatch without waiting for a separate reading turn')
  const beforeAck=await rpc('chat.get',{id:group.id}),beforeCount=(await history()).messages.length,ack=await readReceipt(broadcast.id,a.id)
  assert.equal(ack.acknowledged,true);assert.ok(ack.readAt>=ack.deliveredAt);assert.equal(ack.ackMessageId,undefined);assert.deepEqual(await readReceipt(broadcast.id,a.id),ack)
  assert.equal((await history()).messages.length,beforeCount);const afterAck=await rpc('chat.get',{id:group.id});assert.equal(afterAck.lastIncomingSequence,beforeAck.lastIncomingSequence);assert.equal(afterAck.readSequence,beforeAck.readSequence);assert.deepEqual(afterAck.lastMessage,beforeAck.lastMessage)
@@ -54,7 +60,7 @@ try{
  for(const employee of [a,b]){
   const items=await teamItems(employee.id)
   assert.equal(contexts(items,'work',broadcast.id).length,1,'formal group work records exactly one work context')
-  assert.equal(contexts(items,'read',broadcast.id).length,1,'the shared reading records exactly one read context')
+  assert.equal(contexts(items,'read',broadcast.id).length,0,'work requires no separate read context')
   assert.deepEqual(await directItems(employee.id),[],'group work never writes a Direct message')
  }
  await rpc('chat.update',{id:group.id,members:[a.id,b.id,c.id]});const again=await rpc('chat.send',broadcastArgs);assert.deepEqual(again.deliveries.map(item=>item.employeeId),[a.id,b.id]);assert.equal((await f.cli('session','transcript',c.id)).items.filter(item=>item.role==='user').length,0)
@@ -65,7 +71,7 @@ try{
  holdAck(a.id,b.id,c.id);const target=await rpc('chat.send',{id:group.id,text:'TARGETED_REQUEST',mentions:[a.id],clientMessageId:'targeted-once'});assert.deepEqual(target.mentions,[a.id]);assert.deepEqual(target.deliveries.map(item=>[item.employeeId,item.mode]),[[a.id,'work'],[b.id,'awareness'],[c.id,'awareness']]);assert.equal((await context(target.id,a.id)).acknowledgment.required,'silent-only')
  const firstRead=await readReceipt(target.id,a.id);const acknowledgment=await visible(target.id,a.id,'target-ack'),read=await delivery(target.id,a.id);assert.equal(read.ackMessageId,acknowledgment.id);assert.equal(read.readAt,firstRead.readAt);assert.deepEqual(acknowledgment.deliveries.map(item=>[item.employeeId,item.mode]),[[b.id,'awareness'],[c.id,'awareness']])
  for(const employee of [b,c])await readReceipt(target.id,employee.id);await complete(target.id);await complete(acknowledgment.id);assert.equal((await visible(target.id,a.id,'target-ack')).id,acknowledgment.id);assert.equal((await readReceipt(target.id,a.id)).readAt,read.readAt)
- const targetItemsA=await teamItems(a.id);assert.equal(contexts(targetItemsA,'work',target.id).length,1);assert.equal(contexts(targetItemsA,'read',target.id).length,1)
+ const targetItemsA=await teamItems(a.id);assert.equal(contexts(targetItemsA,'work',target.id).length,1);assert.equal(contexts(targetItemsA,'read',target.id).length,0)
  for(const employee of [b,c]){const items=await teamItems(employee.id);assert.equal(contexts(items,'read',target.id).length,1);assert.equal(contexts(items,'work',target.id).length,0);assert.deepEqual(await directItems(employee.id),[])}
  const reply=await rpc('chat.send',{id:group.id,text:'REPLY_CONVERSATION_UNION',replyTo:acknowledgment.id,mentions:[b.id],clientMessageId:'reply-union'});assert.deepEqual(reply.deliveries.map(item=>[item.employeeId,item.mode]),[[a.id,'work'],[b.id,'work'],[c.id,'awareness']]);await complete(reply.id)
  const prompt=JSON.parse(fs.readFileSync(path.join(f.control,a.id+'-work.json'),'utf8')).text;assert.ok(prompt.includes(acknowledgment.text));assert.ok(prompt.includes(a.id),'Core supplies the actual reply author, not a guessed display-name match')

@@ -81,18 +81,19 @@ try {
 
   // 5. All 24 MIME entries (23 extensions + application/octet-stream fallback)
   const expectedExts = [
-    '.png', '.jpg', '.jpeg', '.webp', '.gif', '.svg',
+    '.png', '.jpg', '.jpeg', '.webp', '.gif', '.avif', '.svg',
     '.pdf', '.txt', '.md', '.json', '.csv', '.js', '.ts',
     '.py', '.swift', '.html', '.css', '.xml', '.zip',
     '.doc', '.docx', '.xlsx', '.pptx',
   ]
-  assert.equal(Object.keys(chats.MIME_MAP).length, 23)
+  assert.equal(chats.guessMimeType('result.avif'), 'image/avif')
+  assert.deepEqual(Object.keys(chats.MIME_MAP).sort(),expectedExts.slice().sort())
   for (const ext of expectedExts) {
     const mime = chats.guessMimeType(`sample${ext}`)
     assert.notEqual(mime, 'application/octet-stream', `Expected specific MIME for ${ext}`)
   }
   assert.equal(chats.guessMimeType('sample.unknownbin'), 'application/octet-stream')
-  console.log('PASS all 24 MIME entries verified (23 extensions + octet-stream fallback)')
+  console.log('PASS 24 MIME entries and octet-stream fallback verified')
 
   // 6. Config isolation & resolveExtensionDir (zero hardcoded Brain paths or personal emails)
   const prevHome = process.env.AEXUS_BOT_HOME

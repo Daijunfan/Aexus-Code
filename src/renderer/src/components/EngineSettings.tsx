@@ -4,6 +4,7 @@ import {useEffect,useRef,useState} from 'react'
 import {api} from '../api'
 import {isOsWindowHidden} from '../chat/surfaceMotion'
 import {isSurfaceNodeActive} from '../chat/useMessageSurfaceVisible'
+import {resolveScopedRoot,useHostRuntime} from '../runtime/hostContext'
 import type {EngineProviderCatalog} from '../../../shared/engine-providers'
 import type {EngineHealth,EngineId} from '../../../shared/engines'
 type Descriptor={engine:EngineId;label:string;target:string;configuration:{inheritNative?:boolean;path?:string;baseUrl?:string;model?:string;hasApiKey:boolean}}
@@ -48,6 +49,9 @@ export function EngineSettings(){
 }
 function EngineCard({descriptor,refreshTick}:{descriptor:Descriptor;refreshTick:number}){
   useI18n()
+  const host=useHostRuntime()
+  const hostVisibleRef=useRef(host.visible);hostVisibleRef.current=host.visible
+  const hostRootRef=useRef(host.rootElement);hostRootRef.current=host.rootElement
 
   const [health,setHealth]=useState<EngineHealth>(),[checking,setChecking]=useState(false),[error,setError]=useState('')
   const [editing,setEditing]=useState(false),[executable,setExecutable]=useState(descriptor.configuration.path??'')
@@ -63,7 +67,7 @@ function EngineCard({descriptor,refreshTick}:{descriptor:Descriptor;refreshTick:
   useEffect(()=>{
     if(job?.state!=='running')return
     let active=true,pending=false
-    const canPoll=()=>!document.hidden&&document.documentElement.dataset.windowHidden!=='true'&&!isOsWindowHidden()&&(!cardRef.current||isSurfaceNodeActive(cardRef.current))
+    const canPoll=()=>{if(document.hidden||!hostVisibleRef.current)return false;const scopedRoot=resolveScopedRoot(cardRef.current??hostRootRef.current);if(scopedRoot.dataset.windowHidden==='true'||scopedRoot.dataset.hostVisible==='false')return false;if(scopedRoot===document.documentElement&&isOsWindowHidden())return false;return !cardRef.current||isSurfaceNodeActive(cardRef.current)}
     const pollJob=()=>{if(pending||!canPoll())return;pending=true;void api.call('engine.install-status',{id:job.id}).then(value=>{if(active){setJob(value);if(value.state==='succeeded')setExecutable('');if(value.state!=='running')void check(true)}}).catch(cause=>{if(active)setError(cause.message)}).finally(()=>{pending=false})}
     const timer=setInterval(pollJob,1500)
     document.addEventListener('visibilitychange',pollJob)
@@ -72,7 +76,7 @@ function EngineCard({descriptor,refreshTick}:{descriptor:Descriptor;refreshTick:
   useEffect(()=>{
     if(login?.state!=='running')return
     let active=true,pending=false
-    const canPoll=()=>!document.hidden&&document.documentElement.dataset.windowHidden!=='true'&&!isOsWindowHidden()&&(!cardRef.current||isSurfaceNodeActive(cardRef.current))
+    const canPoll=()=>{if(document.hidden||!hostVisibleRef.current)return false;const scopedRoot=resolveScopedRoot(cardRef.current??hostRootRef.current);if(scopedRoot.dataset.windowHidden==='true'||scopedRoot.dataset.hostVisible==='false')return false;if(scopedRoot===document.documentElement&&isOsWindowHidden())return false;return !cardRef.current||isSurfaceNodeActive(cardRef.current)}
     const pollLogin=()=>{if(pending||!canPoll())return;pending=true;void api.call('engine.login-status',{id:login.id}).then(value=>{if(active){setLogin(value);if(value.state!=='running')void check(true)}}).catch(cause=>{if(active)setError(cause.message)}).finally(()=>{pending=false})}
     const timer=setInterval(pollLogin,1500)
     document.addEventListener('visibilitychange',pollLogin)

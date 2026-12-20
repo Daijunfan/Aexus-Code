@@ -1,8 +1,8 @@
 import {controlChanged} from './conversation-policy'
 import {revokeEphemeralChannelAccess} from './channel-content-policy'
-import {all,one,run,canonicalChannelId,transaction,changed} from './channel-store'
+import {all,one,run,canonicalChannelId,changeChannelConfig} from './channel-store'
 import {channelMemberIds} from './channel-members'
-import {readStore} from './store'
+import {activeEmployeeIds,employeeIndex} from './employee-index'
 import {isAppAdministrator,requireAppAdministrator} from './application-authority'
 import {requestContext} from './request-context'
 import type {ChannelAccess,ChannelAccessGrant,ChannelAccessLevel} from '../shared/channels'
@@ -11,7 +11,7 @@ import type {PrincipalRef} from '../shared/management'
 export function channelReaderIds(id:string){
  id=canonicalChannelId(id)
  const row=one('SELECT employee_ids FROM channel_read_access WHERE channel_id=?',id)
- const existing=new Set(readStore().sessions.filter(card=>!card.deleting).map(card=>card.id))
+ const existing=activeEmployeeIds()
  return (row?JSON.parse(row.employee_ids):channelMemberIds(id)).filter((employee:string)=>existing.has(employee)) as string[]
 }
 
@@ -47,10 +47,25 @@ export function readableChannelSources(id:string,requested?:string[],principal:P
  id=canonicalChannelId(id)
  const {root,overrides}=sourcePolicy(id,principal)
  const sources=all('SELECT id FROM sources WHERE channel_id=?',id).map(row=>String(row.id))
- const scope=requested??sources
- const visible=scope.filter(source=>(overrides.get(source)??root)!=='none')
- if(requested&&(visible.length!==requested.length||requested.some(source=>!sources.includes(source)))||!visible.length&&root==='none')throw accessError()
+ const visible=(requested??sources).filter(source=>(overrides.get(source)??root)!=='none')
+ if(!visible.length&&root==='none')throw accessError()
+ if(requested){
+  const members=new Set(sources)
+  if(visible.length!==requested.length||requested.some(source=>!members.has(source)))throw accessError()
+ }
  return visible
+}
+
+// Only zero, one or several candidates matter. Recheck the chosen source at publication.
+export function writableSourceCandidates(id:string){
+ id=canonicalChannelId(id)
+ const {root,overrides}=sourcePolicy(id,requestContext().principal)
+ const writable=root==='write'
+ const exceptions=[...overrides].filter(([source,level])=>source&&((level==='write')!==writable)).map(([source])=>source)
+ const ids=JSON.stringify(exceptions)
+ if(writable)return all('SELECT id FROM sources WHERE channel_id=? AND enabled=1 AND id NOT IN (SELECT value FROM json_each(?)) LIMIT 2',id,ids)
+ // Start with the explicit grants so SQLite can seek by source ID instead of scanning the channel.
+ return all('SELECT s.id FROM json_each(?) g CROSS JOIN sources s ON s.id=g.value WHERE s.enabled=1 AND s.channel_id=? LIMIT 2',ids,id)
 }
 
 export function filterReadableNewsSources<T extends {channel_id:string;id:string}>(rows:T[],principal:PrincipalRef=requestContext().principal){
@@ -72,12 +87,13 @@ export function requireDiscoverableChannel(id:string){if(!canDiscoverChannel(id)
 
 function explicitGrants(id:string){
  const root=channelReaderIds(id)
- const employees=new Set(readStore().sessions.filter(card=>!card.deleting&&card.managementRole!=='secretary').map(card=>card.id))
+ const employees=employeeIndex()
+ const eligible=(id:string)=>{const card=employees.get(id);return card&&!card.deleting&&card.managementRole!=='secretary'}
  const rows=all("SELECT a.* FROM channel_access_rules a LEFT JOIN sources s ON s.id=a.source_id AND s.channel_id=a.channel_id WHERE a.channel_id=? AND (a.source_id='' OR s.id IS NOT NULL) ORDER BY a.source_id,a.employee_id",id)
  const writers=new Set(rows.filter(row=>row.source_id===''&&row.level==='write').map(row=>row.employee_id))
  return [
-  ...root.filter(employee=>employees.has(employee)).map((employeeId):ChannelAccessGrant=>({employeeId,level:writers.has(employeeId)?'write':'read'})),
-  ...rows.filter(row=>row.source_id&&employees.has(row.employee_id)).map((row):ChannelAccessGrant=>({employeeId:row.employee_id,sourceId:row.source_id,level:row.level})),
+  ...root.filter(eligible).map((employeeId):ChannelAccessGrant=>({employeeId,level:writers.has(employeeId)?'write':'read'})),
+  ...rows.filter(row=>row.source_id&&eligible(row.employee_id)).map((row):ChannelAccessGrant=>({employeeId:row.employee_id,sourceId:row.source_id,level:row.level})),
  ]
 }
 
@@ -88,7 +104,7 @@ export function channelAccess(args:{id:string;employeeIds?:string[];grants?:Chan
  if(args.employeeIds!==undefined||args.grants!==undefined){
   if(args.employeeIds!==undefined&&args.grants!==undefined)throw Error('Choose employeeIds or grants')
   if(args.expectedRevision!==current.revision)throw Error('Channel changed; reload before saving')
-  const previous=explicitGrants(id),cards=new Map(readStore().sessions.filter(card=>!card.deleting).map(card=>[card.id,card]))
+  const previous=explicitGrants(id),cards=employeeIndex()
   const legacyLevels=new Map(previous.filter(grant=>!grant.sourceId).map(grant=>[grant.employeeId,grant.level]))
   const next=args.grants??[
    ...(args.employeeIds??[]).map((employeeId):ChannelAccessGrant=>({employeeId,level:legacyLevels.get(employeeId)??'read'})),
@@ -98,7 +114,7 @@ export function channelAccess(args:{id:string;employeeIds?:string[];grants?:Chan
   const byScope=new Map<string,Set<string>>(),grants:ChannelAccessGrant[]=[]
   for(const grant of next){
    const card=cards.get(grant.employeeId),scope=grant.sourceId??''
-   if(!card)throw Error('Unknown employee: '+grant.employeeId)
+   if(!card||card.deleting)throw Error('Unknown employee: '+grant.employeeId)
    if(scope&&!sources.has(scope))throw Error('Source does not belong to this channel')
    if(!['read','write',...(scope?['none']:[])].includes(grant.level))throw Error('Invalid channel access level')
    if(card.managementRole==='secretary')continue
@@ -107,16 +123,17 @@ export function channelAccess(args:{id:string;employeeIds?:string[];grants?:Chan
    seen.add(grant.employeeId);byScope.set(scope,seen);grants.push(grant)
   }
   const readers=grants.filter(grant=>!grant.sourceId).map(grant=>grant.employeeId),now=Date.now()
-  transaction(()=>{
+  changeChannelConfig('channels',()=>{
    run('INSERT INTO channel_read_access VALUES(?,?) ON CONFLICT(channel_id) DO UPDATE SET employee_ids=excluded.employee_ids',id,JSON.stringify(readers))
    run('DELETE FROM channel_access_rules WHERE channel_id=?',id)
    for(const grant of grants)if(grant.sourceId||grant.level==='write')run('INSERT INTO channel_access_rules VALUES(?,?,?,?)',id,grant.sourceId??'',grant.employeeId,grant.level)
    run('UPDATE channels SET revision=revision+1,updated_at=? WHERE id=?',now,id)
    run('INSERT INTO conversation_audit(conversation,actor,action,details,created_at) VALUES(?,?,?,?,?)','channel:'+id,JSON.stringify(requestContext().principal),'access',JSON.stringify({grants}),now)
+   return [id]
   })
-  const adminIds=[...cards.values()].filter(card=>card.managementRole==='secretary').map(card=>card.id)
+  const adminIds=[...cards.values()].filter(card=>!card.deleting&&card.managementRole==='secretary').map(card=>card.id)
   revokeEphemeralChannelAccess(id,(employee,sourceId)=>adminIds.includes(employee)||(sourceId?channelSourceLevel(id,sourceId,{kind:'agent',employeeId:employee})!=='none':readers.includes(employee)))
-  changed('channels',{channelIds:[id]});controlChanged('channel:'+id)
+  controlChanged('channel:'+id)
  }
  return {id,employeeIds:channelReaderIds(id),revision:Number(one('SELECT revision FROM channels WHERE id=?',id)!.revision),automaticRoles:['secretary'],grants:explicitGrants(id)}
 }

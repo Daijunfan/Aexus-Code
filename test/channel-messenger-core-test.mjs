@@ -1,6 +1,4 @@
 // Canonical news-only Messenger projection; isolated Core and synthetic publications.
-import fs from 'node:fs'
-import path from 'node:path'
 import assert from 'node:assert/strict'
 import {fixtureCore} from './fixtures/headless-core.mjs'
 const f=await fixtureCore(),rpc=async(cmd,args={},token=null)=>{const r=await f.request(token,cmd,args);assert.ok(r.ok,cmd+': '+r.error);return r.data},deny=async(cmd,args={},token=null)=>{const r=await f.request(token,cmd,args);assert.equal(r.ok,false,cmd+' must reject');return r}
@@ -19,8 +17,8 @@ try{
  assert.equal((await rpc('channel.history',{id:source.channelId})).messages.length,0);assert.equal((await rpc('channel.posts',{channelId:source.channelId})).total,130)
  await f.stop();await f.start();assert.equal((await rpc('messenger.search',{conversation:ref})).total,1);assert.equal((await rpc('messenger.search',{conversation:ref,filter:'saved'})).messages[0].id,oldest.id);assert.equal((await rpc('messenger.state')).messages['news:'+oldest.id].reaction,'🎉');await rpc('messenger.message',{conversation:ref,id:oldest.id,patch:{reaction:''}});assert.equal((await rpc('messenger.state')).messages['news:'+oldest.id].reaction,'')
  await rpc('messenger.message',{conversation:ref,id:oldest.id,patch:{saved:false}});assert.equal((await rpc('channel.post',{id:oldest.id})).saved,false)
- await f.cli('group','add','Readers');const employee=await f.create('Reader','Readers'),token=await f.token(employee.id);await deny('messenger.search',{conversation:ref},token);await deny('messenger.message',{conversation:ref,id:oldest.id,patch:{reaction:'❤️'}},token)
- const secretary=await f.create('Secretary','Readers','secretary'),secretaryToken=await f.token(secretary.id);await f.call(secretaryToken,'messenger','message',ref,oldest.id,'--patch',JSON.stringify({reaction:'❤️'}));assert.equal((await rpc('messenger.state')).messages['news:'+oldest.id].reaction,'❤️')
+ const employee=await f.create('Reader'),token=await f.token(employee.id);await deny('messenger.search',{conversation:ref},token);await deny('messenger.message',{conversation:ref,id:oldest.id,patch:{reaction:'❤️'}},token)
+ const secretary=await f.create('Secretary','secretary'),secretaryToken=await f.token(secretary.id);await f.call(secretaryToken,'messenger','message',ref,oldest.id,'--patch',JSON.stringify({reaction:'❤️'}));assert.equal((await rpc('messenger.state')).messages['news:'+oldest.id].reaction,'❤️')
  assert.deepEqual((await rpc('direct.history',{employee:employee.id})).items,[]);assert.deepEqual(await rpc('schedule.list'),[])
  console.log('PASS channel Messenger: complete news-only search and pagination, no user discussion, exact references and cross-channel isolation, Save authority, saved-only disk persistence and no employee tasks')
 }finally{await f.close()}

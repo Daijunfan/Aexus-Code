@@ -22,7 +22,8 @@ export async function exportChannelPost(id:string){
  try{
   if(post.media.length)await fs.mkdir(path.join(folder,'images'))
   for(const [index,media] of post.media.entries()){
-   const file=channelFileEndpoint({channelId:post.channelId,postId:post.id,mediaId:media.id}),name=String(index+1).padStart(2,'0')+'-'+safeName(media.name)
+   channelFileEndpoint({channelId:post.channelId,postId:post.id,mediaId:media.id})
+   const name=String(index+1).padStart(2,'0')+'-'+safeName(media.name)
    await fs.writeFile(path.join(folder,'images',name),(await loadChannelAsset(media.id)).data);images.push('images/'+name)
   }
   const markdown=['# '+post.title.replace(/\s+/g,' ').trim(),post.sourceName+' · '+new Date(post.publishedAt).toISOString(),post.url?'[Original source]('+post.url+')':'',post.body,...images.map((file,index)=>'!['+post.media[index].name.replace(/[\[\]\r\n]/g,' ')+'](<'+file.split('/').map(encodeURIComponent).join('/')+'>)')].filter(Boolean).join('\n\n')+'\n'

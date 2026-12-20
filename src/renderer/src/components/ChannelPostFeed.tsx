@@ -1,5 +1,6 @@
 import {formatMessageClock,formatMessageDateTime,formatShortMonthDay} from '../message-time'
-import {memo,useCallback,useEffect,useLayoutEffect,useMemo,useRef,useState,type CSSProperties} from 'react'
+import {memo,useCallback,useEffect,useLayoutEffect,useMemo,useRef,useState,type CSSProperties,type RefObject} from 'react'
+import {useVirtualizer} from '@tanstack/react-virtual'
 import type {ChannelPost,ChannelView} from '../../../shared/channels'
 import {translate as uiText,useI18n} from '../i18n'
 import {useSelectionMotion} from '../chat/useSelectionMotion'
@@ -120,7 +121,24 @@ export function ChannelViewSwitch({value,onChange}:{value:ChannelFeedView;onChan
  </div>
 }
 
-export function ChannelPostFeed({posts,sourceAvatar,columns=null,onOpen,onAuthor,onChanged}:{posts:readonly ChannelPost[];sourceAvatar?:ChannelView['avatar'];columns?:number|null;onOpen:(post:ChannelPost)=>void;onAuthor:(id:string)=>void;onChanged:(id:string,post:ChannelPost|null)=>void}){
+const BOARD_GRID_VIRTUALIZE_THRESHOLD = 48
+const BOARD_CARD_MIN_WIDTH = 208
+const BOARD_COLUMN_GAP = 18
+
+function findScrollParent(el:HTMLElement|null):HTMLElement|null{
+ if(!el)return null
+ const explicitFeed=el.closest<HTMLElement>('.channel-feed')
+ if(explicitFeed)return explicitFeed
+ let cur=el.parentElement
+ while(cur&&cur!==document.body&&cur!==document.documentElement){
+  const style=typeof getComputedStyle==='function'?getComputedStyle(cur):null
+  if(style&&/(auto|scroll|overlay)/.test(style.overflowY||style.overflow))return cur
+  cur=cur.parentElement
+ }
+ return typeof document!=='undefined'&&document.scrollingElement instanceof HTMLElement?document.scrollingElement:null
+}
+
+export function ChannelPostFeed({posts,sourceAvatar,columns=null,scrollRef,onOpen,onAuthor,onChanged}:{posts:readonly ChannelPost[];sourceAvatar?:ChannelView['avatar'];columns?:number|null;scrollRef?:RefObject<HTMLElement|null>;onOpen:(post:ChannelPost)=>void;onAuthor:(id:string)=>void;onChanged:(id:string,post:ChannelPost|null)=>void}){
  useI18n()
  const shown=useMemo(()=>newestPosts(posts),[posts]),grid=useRef<HTMLDivElement>(null),spanCache=useRef(new WeakMap<HTMLElement,number>())
  const observerRef=useRef<ResizeObserver|null>(null),observedCardsRef=useRef<Set<HTMLElement>>(new Set())
@@ -128,9 +146,86 @@ export function ChannelPostFeed({posts,sourceAvatar,columns=null,onOpen,onAuthor
  const handleOpen=useCallback((post:ChannelPost)=>callbacksRef.current.onOpen(post),[])
  const handleAuthor=useCallback((sourceId:string)=>callbacksRef.current.onAuthor(sourceId),[])
  const handleChanged=useCallback((id:string,post:ChannelPost|null)=>callbacksRef.current.onChanged(id,post),[])
+ const [measuredCols,setMeasuredCols]=useState(columns??3)
+ const [scrollEl,setScrollEl]=useState<HTMLElement|null>(()=>scrollRef?.current??null)
+ const shouldVirtualize=shown.length>BOARD_GRID_VIRTUALIZE_THRESHOLD
 
- // Persistent single ResizeObserver + rAF-coalesced DOM writes across the feed's lifetime.
  useLayoutEffect(()=>{
+  const next=scrollRef?.current??(shouldVirtualize?findScrollParent(grid.current):null)
+  if(next!==scrollEl)setScrollEl(next)
+ },[scrollEl,scrollRef,shouldVirtualize,shown.length])
+
+ useLayoutEffect(()=>{
+  if(!shouldVirtualize)return
+  const el=grid.current
+  if(!el)return
+  const syncCols=()=>{
+   if(columns&&columns>0){
+    setMeasuredCols(columns)
+    return
+   }
+   const tpl=typeof getComputedStyle==='function'?getComputedStyle(el).gridTemplateColumns.trim():''
+   const tracks=tpl&&tpl!=='none'?tpl.split(/\s+/).filter(Boolean):[]
+   if(tracks.length>0&&tracks.every(t=>t.endsWith('px'))){
+    setMeasuredCols(prev=>prev===tracks.length?prev:tracks.length)
+    return
+   }
+   const w=el.clientWidth
+   if(w>0){
+    const next=Math.max(1,Math.floor((w+BOARD_COLUMN_GAP)/(BOARD_CARD_MIN_WIDTH+BOARD_COLUMN_GAP)))
+    setMeasuredCols(prev=>prev===next?prev:next)
+   }
+  }
+  syncCols()
+  if(typeof ResizeObserver==='undefined')return
+  const ro=new ResizeObserver(syncCols)
+  ro.observe(el)
+  return()=>ro.disconnect()
+ },[columns,shouldVirtualize])
+
+ const effectiveCols=Math.max(1,columns??measuredCols)
+ const rowCount=shouldVirtualize?Math.ceil(shown.length/effectiveCols):0
+
+ const rowVirtualizer=useVirtualizer({
+  count:rowCount,
+  getScrollElement:()=>scrollEl??scrollRef?.current??findScrollParent(grid.current),
+  getItemKey:rowIdx=>`${effectiveCols}:${shown[rowIdx*effectiveCols]?.id??rowIdx}`,
+  estimateSize:()=>280,
+  overscan:4,
+  enabled:shouldVirtualize,
+ })
+ const virtualizerRef=useRef(rowVirtualizer)
+ virtualizerRef.current=rowVirtualizer
+
+ useEffect(()=>{
+  if(shouldVirtualize)virtualizerRef.current.measure()
+ },[effectiveCols,shouldVirtualize])
+
+ const virtualRows=shouldVirtualize?rowVirtualizer.getVirtualItems():[]
+ const totalSize=shouldVirtualize?rowVirtualizer.getTotalSize():0
+
+ const {renderedRows,topSpacerPx,bottomSpacerPx}=useMemo(()=>{
+  if(!shouldVirtualize)return {renderedRows:[] as number[],topSpacerPx:0,bottomSpacerPx:0}
+  if(virtualRows.length===0){
+   const capRows=Math.min(rowCount,12)
+   return {
+    renderedRows:Array.from({length:capRows},(_,idx)=>idx),
+    topSpacerPx:0,
+    bottomSpacerPx:Math.max(0,(rowCount-capRows)*280),
+   }
+  }
+  const first=virtualRows[0]
+  const last=virtualRows[virtualRows.length-1]
+  return {
+   renderedRows:virtualRows.map(vr=>vr.index),
+   topSpacerPx:Math.max(0,first.start),
+   bottomSpacerPx:Math.max(0,totalSize-last.end),
+  }
+ },[rowCount,shouldVirtualize,totalSize,virtualRows])
+
+ // Persistent single ResizeObserver + rAF-coalesced DOM writes across the feed's lifetime (non-virtualized <= 48 posts).
+ useLayoutEffect(()=>{
+  if(shouldVirtualize)return
   const cache=spanCache.current
   const observed=observedCardsRef.current
   const pendingSpans=new Map<HTMLElement,number>()
@@ -162,14 +257,18 @@ export function ChannelPostFeed({posts,sourceAvatar,columns=null,onOpen,onAuthor
    if(rafId!==0)cancelAnimationFrame(rafId)
    pendingSpans.clear()
    observer.disconnect()
+   for(const card of observed){
+    if(card.parentElement)card.parentElement.style.gridRowEnd=''
+   }
    observed.clear()
    observerRef.current=null
   }
- },[])
+ },[shouldVirtualize])
 
  // Row-first masonry keeps chronological DOM/keyboard order; re-measure synchronously on new mounts or column count change.
  const prevColumnsRef=useRef<number|null>(columns)
  useLayoutEffect(()=>{
+  if(shouldVirtualize)return
   const root=grid.current,observer=observerRef.current
   if(!root||!observer)return
   const columnsChanged=prevColumnsRef.current!==columns
@@ -203,18 +302,43 @@ export function ChannelPostFeed({posts,sourceAvatar,columns=null,onOpen,onAuthor
    cache.set(card,span)
    row.style.gridRowEnd='span '+span
   }
- },[shown,columns])
+ },[shown,columns,shouldVirtualize])
+
+ const renderCard=(post:ChannelPost)=><ChannelPostCard key={post.id} post={post} sourceAvatar={sourceAvatar} onOpenPost={handleOpen} onAuthor={handleAuthor} onChangedPost={handleChanged}/>
 
  return <div className="channel-post-browser">
   <div
    ref={grid}
    className="channel-post-grid"
+   data-virtualized={shouldVirtualize?'true':undefined}
    data-custom-columns={columns?String(columns):undefined}
-   style={columns?({'--board-columns':String(columns)} as CSSProperties):undefined}
+   style={{...(columns?{'--board-columns':String(columns)}:{}),...(shouldVirtualize?{gridAutoRows:'auto'}:{})} as CSSProperties}
    role="list"
    aria-label={uiText('Board')}
   >
-   {shown.map(post=><ChannelPostCard key={post.id} post={post} sourceAvatar={sourceAvatar} onOpenPost={handleOpen} onAuthor={handleAuthor} onChangedPost={handleChanged}/>)}
+   {shouldVirtualize?(
+    <>
+     {topSpacerPx>0&&<div style={{gridColumn:'1 / -1',height:topSpacerPx,pointerEvents:'none'}} aria-hidden="true"/>}
+     {renderedRows.map(rowIdx=>{
+      const rowCards=shown.slice(rowIdx*effectiveCols,(rowIdx+1)*effectiveCols)
+      return (
+       <div
+        key={`${effectiveCols}:${rowCards[0]?.id??rowIdx}`}
+        ref={rowVirtualizer.measureElement}
+        data-index={rowIdx}
+        data-board-virtual-row={rowIdx}
+        role="presentation"
+        style={{gridColumn:'1 / -1',display:'grid',gridTemplateColumns:`repeat(${effectiveCols}, minmax(0, 1fr))`,columnGap:'inherit',alignItems:'start'}}
+       >
+        {rowCards.map(renderCard)}
+       </div>
+      )
+     })}
+     {bottomSpacerPx>0&&<div style={{gridColumn:'1 / -1',height:bottomSpacerPx,pointerEvents:'none'}} aria-hidden="true"/>}
+    </>
+   ):(
+    shown.map(renderCard)
+   )}
   </div>
  </div>
 }

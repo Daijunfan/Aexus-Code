@@ -1,15 +1,17 @@
 import { readFileSync } from 'node:fs'
 import { pluginResourceRights } from '../../shared/plugin-access'
-import { isAppAdministrator } from '../application-authority'
+import { isAppAdministrator, requireAppAdministrator } from '../application-authority'
 import { requestContext } from '../authorization'
 import type { DomainModule } from '../core/dispatch/types'
 import { pluginAccess, pluginAccessEntry, pluginScope } from '../plugins/access'
 import { provisionWorkspace } from '../plugins/documents'
-import { installPlugin, listPlugins, pluginFile, requirePlugin } from '../plugins/registry'
+import { installPlugin, listPlugins, pluginFile, requirePlugin, setPluginInstallAuthorizer } from '../plugins/registry'
 import { callPlugin, closePluginView, openPluginView, pluginRuntime } from '../plugins/runtime'
 import { dismissPluginWindow, modePluginWindow, openPluginWindow, placePluginWindow, pluginWindows } from '../plugins/windows'
 import { setView } from '../presentation'
 import { pluginWorkspace, workspaceContext } from './shared-helpers'
+
+setPluginInstallAuthorizer(requireAppAdministrator)
 
 async function handlePluginAccessOrResources(cmd: string, a: Record<string, any>, s: (v: unknown) => string) {
   const root = pluginWorkspace(a)
@@ -54,6 +56,7 @@ export const pluginsDomain: DomainModule = {
       }
     },
     'plugin.install': ({ args: a, s }) => {
+      requireAppAdministrator()
       const plugin = installPlugin(s(a.path))
       return { plugin, workspaces: [] }
     },

@@ -4,9 +4,8 @@ import type { ChatGroupView } from '../../../shared/chat-groups'
 import type { Session, StoredSession } from '../../../shared/types'
 import { BotAvatar, botProviderLabel } from '../components/BotAvatar'
 import { Icon } from '../components/Icon'
-import { MessageListAvatar, useMessageAvatarMotion } from '../components/MessageListAvatar'
+import { MessageListAvatar } from '../components/MessageListAvatar'
 import { hasVisibleModalDialog, isSurfaceNodeActive, useIsMessageSurfaceVisible } from './useMessageSurfaceVisible'
-import { CanvasMotion } from '../office/motion'
 import { translate as uiText, useI18n } from '../i18n'
 
 export type PresencePhase = 'reading' | 'thinking' | 'tool' | 'replying' | 'waiting'
@@ -101,11 +100,9 @@ export function GroupLiveSituationBar({
   onInterruptAll?: () => void
 }) {
   useI18n()
-  const animate = useMessageAvatarMotion()
   if (!entries.length) return null
 
   return (
-    <CanvasMotion.Provider value={animate}>
       <div
         className="group-live-situation-bar"
         data-group-situation-bar="true"
@@ -139,10 +136,11 @@ export function GroupLiveSituationBar({
                 <span className="situation-agent-avatar" aria-hidden="true">
                   {entry.employee ? (
                     <MessageListAvatar
+                      employeeId={entry.employee.id}
+                      engine={entry.employee.engine}
                       avatar={entry.employee.avatar}
                       color={entry.employee.color}
                       state="working"
-                      continuous
                     />
                   ) : null}
                 </span>
@@ -165,7 +163,6 @@ export function GroupLiveSituationBar({
           </button>
         )}
       </div>
-    </CanvasMotion.Provider>
   )
 }
 
@@ -183,7 +180,6 @@ export function LivePresenceBar({
   onOpenWorkbench?: () => void
 }) {
   useI18n()
-  const animate = useMessageAvatarMotion()
   const [expanded, setExpanded] = useState(false)
   const wrapRef = useRef<HTMLDivElement>(null)
   const surfaceVisible = useIsMessageSurfaceVisible(wrapRef)
@@ -255,12 +251,10 @@ export function LivePresenceBar({
       : 'live-presence-wrap group-thinking-members'
 
   return (
-    <CanvasMotion.Provider value={animate}>
       <div
         ref={wrapRef}
         className={containerClass}
         data-presence-mode={mode}
-        data-animate={animate}
         data-typing-employee={mode === 'private' ? primary.id : undefined}
         role="status"
         aria-live="polite"
@@ -290,10 +284,11 @@ export function LivePresenceBar({
                       <span className="live-presence-popover-avatar" aria-hidden="true">
                         {entry.employee ? (
                           <MessageListAvatar
+                            employeeId={entry.employee.id}
+                            engine={entry.employee.engine}
                             avatar={entry.employee.avatar}
                             color={entry.employee.color}
                             state="working"
-                            continuous
                           />
                         ) : entry.bot ? (
                           <BotAvatar provider={entry.bot.provider} bot={entry.bot} state="working" />
@@ -396,10 +391,11 @@ export function LivePresenceBar({
               >
                 {entry.employee ? (
                   <MessageListAvatar
+                    employeeId={entry.employee.id}
+                    engine={entry.employee.engine}
                     avatar={entry.employee.avatar}
                     color={entry.employee.color}
                     state="working"
-                    continuous
                   />
                 ) : entry.bot ? (
                   <BotAvatar
@@ -433,7 +429,6 @@ export function LivePresenceBar({
           )}
         </button>
       </div>
-    </CanvasMotion.Provider>
   )
 }
 

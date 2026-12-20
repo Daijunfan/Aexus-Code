@@ -22,6 +22,7 @@ export function engineCapabilities(engine:EngineId){
   return {engine,...definition,workspaceModes:isNativeAcp(engine)?['build','work']:['build','cloud','work'],employeeKinds:processAdapter?['worker']:['worker','cloud-native-worker'],cloudWorkerTransport:isNativeAcp(engine)?null:engine==='codex'?'remote-exec':'mcp-tunnel'}
 }
 export function assertEngineWorkspace(engine:EngineId,mode:'build'|'cloud'|'work',kind='worker'){
+  if(kind==='cloud-native-worker'&&mode!=='cloud')throw Error('Cloud Native Worker 必须绑定已注册的云主机')
   if(isNativeAcp(engine)&&mode==='cloud')throw Error(`${ENGINE_DEFINITIONS[engine].label} currently requires a Core-local workspace; select Local workspace in this cloud Team`)
   if(isNativeAcp(engine)&&kind!=='worker')throw Error(`${ENGINE_DEFINITIONS[engine].label} currently supports kind:worker on the Core host only`)
   if(engine!=='codex'&&engine!=='claude'){

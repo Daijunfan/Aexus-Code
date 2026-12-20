@@ -65,22 +65,52 @@ export function inWindow(window: ScheduleWindow | null | undefined, at: number):
   const day = overnight && time < window.end ? now.subtract({ days: 1 }).dayOfWeek : now.dayOfWeek
   return (!window.days || window.days.includes(day)) && (overnight ? time >= window.start || time < window.end : time >= window.start && time < window.end)
 }
+function resolveZonedClock(date: Temporal.PlainDate, clockTime: string, timeZone: string) {
+  const target = date.toPlainDateTime(clockTime)
+  const earlier = target.toZonedDateTime(timeZone, { disambiguation: 'earlier' })
+  const later = target.toZonedDateTime(timeZone, { disambiguation: 'later' })
+  const isGap = !later.toPlainDateTime().equals(target) || !earlier.toPlainDateTime().equals(target)
+  if (isGap) {
+    const transition = earlier.getTimeZoneTransition('next')
+    const clamped =
+      transition &&
+      transition.epochMilliseconds > earlier.epochMilliseconds &&
+      transition.epochMilliseconds <= later.epochMilliseconds
+        ? transition.epochMilliseconds
+        : later.epochMilliseconds
+    return { isGap: true as const, instants: [clamped] }
+  }
+  return {
+    isGap: false as const,
+    instants:
+      earlier.epochMilliseconds === later.epochMilliseconds
+        ? [earlier.epochMilliseconds]
+        : [earlier.epochMilliseconds, later.epochMilliseconds],
+  }
+}
+
 /** Current window deadline; caller first verifies inWindow. */
 export function windowEnd(window: ScheduleWindow, at: number): number {
   const now = local(at, window.timezone), time = now.toPlainTime().toString().slice(0, 5)
   let date = now.toPlainDate()
   if (window.start > window.end && time >= window.start) date = date.add({ days: 1 })
-  return date.toZonedDateTime({ timeZone: window.timezone, plainTime: window.end }).epochMilliseconds
+  const { instants } = resolveZonedClock(date, window.end, window.timezone)
+  for (const end of instants) {
+    if (end > at) return end
+  }
+  return instants[instants.length - 1]
 }
 
 /** Start of the next allowed window. Zoned arithmetic handles DST and calendar days. */
-function nextWindow(window: ScheduleWindow, after: number): number {
+export function nextWindow(window: ScheduleWindow, after: number): number {
   const date = local(after, window.timezone).toPlainDate()
   for (let offset = 0; offset <= 8; offset++) {
     const day = date.add({ days: offset })
     if (window.days && !window.days.includes(day.dayOfWeek)) continue
-    const start = day.toZonedDateTime({ timeZone: window.timezone, plainTime: window.start }).epochMilliseconds
-    if (start > after) return start
+    const { isGap, instants } = resolveZonedClock(day, window.start, window.timezone)
+    for (const start of instants) {
+      if (start > after && (!isGap || inWindow(window, start))) return start
+    }
   }
   throw new Error('No matching schedule window')
 }

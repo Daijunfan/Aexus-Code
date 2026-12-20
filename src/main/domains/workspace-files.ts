@@ -14,14 +14,14 @@ import { workspaceFiles } from '../files'
 import { ensureEmployeeBootstrap, provisionWorkspace } from '../plugins/documents'
 import { assertNotRemoving, listLive, sessionInfo } from '../sessions'
 import { sharedDirectory } from '../shared-directory'
-import { readStore } from '../store'
+import { readStoreReadOnly } from '../store'
 import { closeTerminal, inputTerminal, listTerminals, openTerminal, readTerminal, resizeTerminal } from '../terminals'
 import { cancelTransfer, getTransfer, listTransfers, startTransfer } from '../transfers'
 import { remoteFiles } from '../tunnel'
 import { abortUpload, beginUpload, commitUpload, downloadChunk, downloadInfo, saveDownload, uploadChunk } from '../uploads'
 import { workspacePdf } from '../workspace-pdf'
 import { employeeWorkspace, executionEmployee, suggestStoragePath } from '../workspaces'
-import { closeForWorkspaceChange, fileEndpoint, workspaceContext } from './shared-helpers'
+import { assertSafeLocalDestination, closeForWorkspaceChange, fileEndpoint, workspaceContext } from './shared-helpers'
 
 async function handleAssetQuery(cmd: string, a: Record<string, any>, s: (v: unknown) => string, handleRequest: (req: { cmd: string; args?: Record<string, any> }) => Promise<any>) {
   if (cmd === 'assets.file') {
@@ -64,7 +64,7 @@ async function handleWorkspaceFileOp(cmd: string, a: Record<string, any>) {
     if (a.employee) throw Error('共享文件夹不能同时指定员工')
     return workspaceFiles(sharedDirectory(), cmd === 'workspace.image' ? 'read-image' : cmd.split('.')[1], a)
   }
-  const store = readStore()
+  const store = readStoreReadOnly()
   const saved = a.employee ? store.sessions.find((c) => c.id === a.employee) : undefined
   const card = saved ? executionEmployee(store, saved) : undefined
   if (card?.remote) return remoteFiles(card.id, card.remote, cmd === 'workspace.image' ? 'read-image' : cmd.split('.')[1], a)
@@ -76,16 +76,21 @@ export const workspaceFilesDomain: DomainModule = {
   handlers: {
     'shared.info': () => ({ path: sharedDirectory() }),
     'transfer.download-save': async ({ args: a, s, askRenderer }) => {
+      const source = fileEndpoint(a.from, false)
       let targetPath = a.path
       let overwrite = a.overwrite === true
       if (targetPath === undefined) {
-        const source = fileEndpoint(a.from, false)
+        if (requestContext().principal.kind !== 'operator') {
+          throw Error('Secretary must specify an explicit download destination path')
+        }
         const selected = (await askRenderer('save-file', { name: source.name ?? basename(s(a.from?.path)) })) as { path: string | null }
         targetPath = selected.path
         overwrite = true
         if (!targetPath) return { saved: false }
       }
-      return saveDownload(fileEndpoint(a.from, false), s(targetPath), overwrite)
+      const destination = s(targetPath)
+      assertSafeLocalDestination(destination)
+      return saveDownload(source, destination, overwrite)
     },
     'transfer.upload-begin': ({ args: a, s }) => beginUpload(a.to, fileEndpoint(a.to, true), s(a.name), Number(a.bytes)),
     'transfer.upload-chunk': ({ args: a, s }) => uploadChunk(s(a.id), Number(a.offset), s(a.data)),
@@ -127,7 +132,7 @@ export const workspaceFilesDomain: DomainModule = {
     'assets.locate': ({ cmd, args: a, s, handleRequest }) => handleAssetQuery(cmd, a, s, handleRequest),
     'assets.file': ({ cmd, args: a, s, handleRequest }) => handleAssetQuery(cmd, a, s, handleRequest),
     'workspace.reveal': ({ args: a }) => revealWorkspaceFile(fileEndpoint(a.from, false)),
-    'workspace.suggest': ({ args: a }) => suggestStoragePath(readStore(), a),
+    'workspace.suggest': ({ args: a }) => suggestStoragePath(readStoreReadOnly(), a),
     'workspace.choose': ({ args: a, askRenderer }) => askRenderer('choose-folder', { path: a.path }),
     'workspace.pdf': ({ args: a }) => workspacePdf(a, fileEndpoint),
     'workspace.image': ({ cmd, args: a }) => handleWorkspaceFileOp(cmd, a),
@@ -147,7 +152,7 @@ export const workspaceFilesDomain: DomainModule = {
           : provisionWorkspace(context.root, context.settings)
     },
     'terminal.open': ({ args: a }) => {
-      const store = readStore()
+      const store = readStoreReadOnly()
       const card = store.sessions.find((c) => c.id === a.employee)
       if (!card) throw new Error('Unknown employee')
       assertNotRemoving(card.id)

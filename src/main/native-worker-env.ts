@@ -1,10 +1,67 @@
 import path from 'node:path'
-import {childEnv} from './exec'
+import { childEnv, STRIPPED_SECRET_ENV_PATTERNS } from './exec'
 
-/** Preserve the user's native configuration/auth; remove only controller identity/routing. */
-export function nativeWorkerEnv(base:NodeJS.ProcessEnv=childEnv(),sdk=false):NodeJS.ProcessEnv{
- const env={...base}
- for(const key of Object.keys(env))if(/^(AGENTS_|AEXUS_)/.test(key)||['CLAUDECODE','CODEX_INTERNAL_ORIGINATOR_OVERRIDE','CODEX_THREAD_ID'].includes(key)||!sdk&&['ELECTRON_RUN_AS_NODE','CLAUDE_CODE_ENTRYPOINT'].includes(key))delete env[key]
- env.PATH=env.PATH?.split(path.delimiter).filter(part=>!/(^|[/\\])\.aexus-bot([/\\]|$)|[/\\]\.aexus-bot[/\\](cli|agent-access)([/\\]|$)/i.test(part)).join(path.delimiter)
- return env
+/** Non-secret engine profile directory / mode config keys needed by Graphical Worker subprocesses. */
+const ALLOWED_WORKER_RUNTIME_CONFIG_KEYS = new Set<string>([
+  'PI_CODING_AGENT_DIR',
+  'CLINE_DIR',
+  'CLINE_DATA_DIR',
+  'CLINE_SESSION_BACKEND_MODE',
+  'CLINE_PROVIDER',
+  'CLINE_MODEL',
+  'CLINE_LOG_ENABLED',
+  'CLAUDE_CONFIG_DIR',
+])
+
+const STRIPPED_WORKER_CONTROLLER_KEYS = new Set<string>([
+  'CLAUDECODE',
+  'CODEX_INTERNAL_ORIGINATOR_OVERRIDE',
+  'CODEX_THREAD_ID',
+])
+
+const STRIPPED_NON_SDK_KEYS = new Set<string>([
+  'ELECTRON_RUN_AS_NODE',
+  'CLAUDE_CODE_ENTRYPOINT',
+])
+
+/**
+ * Isolated environment for script monitors, terminals, and Graphical Workers:
+ * strips all Core tokens (`AGENTS_*`, `AEXUS_*`) and all provider/cloud/SCM secrets.
+ */
+export function nativeWorkerEnv(base?: NodeJS.ProcessEnv, sdk = false): NodeJS.ProcessEnv {
+  const source = base ? ('PATH' in base ? base : { ...childEnv(), ...base }) : childEnv()
+  const env: NodeJS.ProcessEnv = { ...source }
+
+  for (const key of Object.keys(env)) {
+    if (env[key] === undefined) {
+      delete env[key]
+      continue
+    }
+    if (STRIPPED_WORKER_CONTROLLER_KEYS.has(key) || (!sdk && STRIPPED_NON_SDK_KEYS.has(key))) {
+      delete env[key]
+      continue
+    }
+    if (sdk && key === 'CLAUDE_CODE_ENTRYPOINT') {
+      continue
+    }
+    if (ALLOWED_WORKER_RUNTIME_CONFIG_KEYS.has(key)) {
+      continue
+    }
+    if (STRIPPED_SECRET_ENV_PATTERNS.some((pattern) => pattern.test(key))) {
+      delete env[key]
+    }
+  }
+
+  if (env.PATH) {
+    env.PATH = env.PATH.split(path.delimiter)
+      .filter(
+        (part) =>
+          !/(^|[/\\])\.aexus-bot([/\\]|$)|[/\\]\.aexus-bot[/\\](cli|agent-access)([/\\]|$)/i.test(
+            part,
+          ),
+      )
+      .join(path.delimiter)
+  }
+
+  return env
 }

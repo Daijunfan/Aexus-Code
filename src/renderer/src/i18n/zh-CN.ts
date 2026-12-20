@@ -150,7 +150,7 @@ export const zhCN:Record<string,string> = {
   "Use an existing folder": "使用已有文件夹",
   "Choose a storage folder": "请选择存储文件夹",
 
-  "Opening in Aexus Study…": "正在资料库精读台中打开…",
+  "Opening in Library…": "正在资料库中打开…",
   "Shared file": "共享文件",
   "Notes for this task": "任务规划备注",
   "Add an employee in Team to create a task.": "请先在 Team 中添加员工，再创建任务。",
@@ -4828,6 +4828,12 @@ export const zhCN:Record<string,string> = {
   // Round 3 complete localization coverage
   "Web AI": "网页 AI",
   "Cloud Bots": "云端机器人",
+  "Cloud Bot": "云端机器人",
+  "Talk privately with an AI employee, collaborate in a group, or chat with OpenAI Dot & Grok Cloud Bots.": "与 AI 员工私聊、在群组里协作，或与 OpenAI Dot 和 Grok 云端机器人对话。",
+  "Talk privately with an AI employee, collaborate in a group, follow Bot channels, or chat with OpenAI Dot & Grok Cloud Bots.": "与 AI 员工私聊、在团队群组中协作、通过频道接收定时推送，或直接对话 OpenAI Dot 与 Grok 云端机器人。",
+  "Remote administration": "远程管理",
+  "Role / Description": "岗位与职责",
+  "Describe this employee’s responsibilities or specialty…": "描述这名员工的职责或专长…",
   "Local Bots": "本地机器人",
   "{0} failed": "{0} 项失败",
   "Delivered · {0} failed": "已送达 · {0} 项失败",
@@ -4902,4 +4908,6 @@ export const zhCN:Record<string,string> = {
   "Channel categories": "频道分类",
   "No channels in this category": "该分类下暂无频道",
   "Add channels": "添加频道",
+  "Failed to save file": "保存文件失败",
+  "Unable to establish a unique Web client session. Click reconnect to retry.": "无法建立唯一的网页客户端会话，请点击重新连接重试。",
 }

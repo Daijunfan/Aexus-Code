@@ -1,8 +1,9 @@
 import { randomInt } from 'node:crypto'
 import { setTimeout as sleep } from 'node:timers/promises'
+import type { ChatProviderId } from '../../shared/chats'
 import type { BotProvider } from '../../shared/bot-workers'
 
-export type RateLimitedProvider = BotProvider | 'grokbot' | 'chatgpt' | 'grok'
+export type RateLimitedProvider = ChatProviderId | BotProvider | 'grokbot'
 
 /**
  * Hard safety floor for consecutive message submissions to the SAME LLM vendor.
@@ -15,6 +16,10 @@ export const VENDOR_SEND_BASE_MS = MIN_VENDOR_SEND_GAP_MS + VENDOR_SEND_JITTER_M
 
 const CANONICAL_VENDORS: Record<string, string> = {
   chatgpt: 'openai',
+  gemini: 'google',
+  aistudio: 'google',
+  claude: 'anthropic',
+  claude_code: 'anthropic',
   dots: 'openai',
   grok: 'xai',
   grokbot: 'xai',
@@ -27,7 +32,7 @@ export function canonicalSendVendor(provider: RateLimitedProvider | string): str
 
 /**
  * Sample a jittered send gap: 510ms ± 10ms = [500ms, 520ms].
- * Guarantees >= MIN_VENDOR_SEND_GAP_MS (500ms) while adding ±10ms anti-fingerprint jitter.
+ * Guarantees >= MIN_VENDOR_SEND_GAP_MS (500ms) including timer rounding.
  */
 export function sampleVendorSendGapMs(): number {
   const jitter = randomInt(-VENDOR_SEND_JITTER_MS, VENDOR_SEND_JITTER_MS + 1)
@@ -52,6 +57,21 @@ function recordVendorDispatch(vendor: string, at: number, gapMs: number | null, 
   list.push({ at, gapMs, targetGapMs })
   if (list.length > 32) list.splice(0, list.length - 32)
   vendorRecentGaps.set(vendor, list)
+}
+
+/** Cancelling a waiter leaves the promise representing its predecessor intact. */
+export function waitForPredecessor(previous: Promise<void>, signal?: AbortSignal): Promise<void> {
+  if (!signal) return previous
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) return reject(abortError(signal))
+    const onAbort = () => reject(abortError(signal))
+    signal.addEventListener('abort', onAbort, { once: true })
+    void previous.then(() => {
+      signal.removeEventListener('abort', onAbort)
+      if (signal.aborted) reject(abortError(signal))
+      else resolve()
+    })
+  })
 }
 
 async function waitUntilMonotonic(deadline: number, signal?: AbortSignal): Promise<void> {
@@ -92,7 +112,7 @@ export type VendorSendSlotHandle = {
 
 /**
  * Acquire an exclusive, chronologically-spaced submission slot for a canonical LLM vendor and hold
- * the per-vendor queue until `release()` is called (or `maxHoldMs` elapses).
+ * the per-vendor queue until `release()` is called.
  *
  * Holding through dispatch initiation (HTTP request headers / DOM Send click) prevents cold-start
  * latency on Request #1 from collapsing the server-observed arrival gap below 500ms when Request #2
@@ -109,7 +129,6 @@ export function beginVendorSendSlot(
   const vendor = canonicalSendVendor(provider)
   const enteredAt = performance.now()
   const previous = vendorQueues.get(vendor) ?? Promise.resolve()
-  const maxHoldMs = Math.max(250, opts?.maxHoldMs ?? 2000)
 
   let releaseQueue!: () => void
   const current = new Promise<void>((resolve) => {
@@ -117,6 +136,10 @@ export function beginVendorSendSlot(
   })
   const tail = previous.then(() => current)
   vendorQueues.set(vendor, tail)
+  // An aborted waiter may resolve its own promise while its predecessor is still submitting.
+  void tail.then(() => {
+    if (vendorQueues.get(vendor) === tail) vendorQueues.delete(vendor)
+  })
 
   let released = false
   let holdTimer: ReturnType<typeof setTimeout> | undefined
@@ -134,28 +157,11 @@ export function beginVendorSendSlot(
       }
     }
     releaseQueue()
-    if (vendorQueues.get(vendor) === tail) {
-      vendorQueues.delete(vendor)
-    }
   }
 
   const run = async (): Promise<VendorSendSlotHandle> => {
     try {
-      if (signal) {
-        await new Promise<void>((resolve, reject) => {
-          if (signal.aborted) return reject(abortError(signal))
-          const onAbort = () => reject(abortError(signal))
-          signal.addEventListener('abort', onAbort, { once: true })
-          void previous.then(() => {
-            signal.removeEventListener('abort', onAbort)
-            if (signal.aborted) reject(abortError(signal))
-            else resolve()
-          })
-        })
-      } else {
-        await previous
-      }
-
+      await waitForPredecessor(previous, signal)
       if (signal?.aborted) throw abortError(signal)
       const prevAt = vendorLastDispatchAt.get(vendor)
       let targetGapMs: number | null = null
@@ -171,8 +177,10 @@ export function beginVendorSendSlot(
       const actualGapMs = prevAt !== undefined ? dispatchedAt - prevAt : null
       recordVendorDispatch(vendor, dispatchedAt, actualGapMs, targetGapMs)
 
-      holdTimer = setTimeout(() => finishQueue(true), maxHoldMs)
-      if (typeof holdTimer.unref === 'function') holdTimer.unref()
+      if (opts?.maxHoldMs && opts.maxHoldMs > 0) {
+        holdTimer = setTimeout(() => finishQueue(true), opts.maxHoldMs)
+        holdTimer.unref?.()
+      }
 
       return {
         receipt: {
@@ -217,68 +225,14 @@ export function withProviderSend<T>(
   signal?: AbortSignal,
   _opts?: { skipGap?: boolean },
 ): Promise<T> {
-  if (signal?.aborted) {
-    return Promise.reject(abortError(signal))
-  }
-  const vendor = canonicalSendVendor(provider)
-  const previous = vendorQueues.get(vendor) ?? Promise.resolve()
-
-  let releaseQueue!: () => void
-  const current = new Promise<void>((resolve) => {
-    releaseQueue = resolve
-  })
-  const tail = previous.then(() => current)
-  vendorQueues.set(vendor, tail)
-
-  const run = async (): Promise<T> => {
+  return beginVendorSendSlot(provider, signal).then(async slot => {
     try {
-      if (signal) {
-        await new Promise<void>((resolve, reject) => {
-          if (signal.aborted) return reject(abortError(signal))
-          const onAbort = () => reject(abortError(signal))
-          signal.addEventListener('abort', onAbort, { once: true })
-          void previous.then(() => {
-            signal.removeEventListener('abort', onAbort)
-            if (signal.aborted) reject(abortError(signal))
-            else resolve()
-          })
-        })
-      } else {
-        await previous
-      }
-
       if (signal?.aborted) throw abortError(signal)
-      const prevAt = vendorLastDispatchAt.get(vendor)
-      let targetGapMs: number | null = null
-      if (prevAt !== undefined) {
-        targetGapMs = sampleVendorSendGapMs()
-        const deadline = prevAt + targetGapMs
-        if (performance.now() < deadline) {
-          await waitUntilMonotonic(deadline, signal)
-        }
-      }
-      if (signal?.aborted) throw abortError(signal)
-      const dispatchedAt = performance.now()
-      const actualGapMs = prevAt !== undefined ? dispatchedAt - prevAt : null
-      recordVendorDispatch(vendor, dispatchedAt, actualGapMs, targetGapMs)
-      try {
-        return await submit()
-      } finally {
-        // Also advance the floor to submission completion so slow DOM clicks never let the next send crowd in.
-        const doneAt = performance.now()
-        if (doneAt > (vendorLastDispatchAt.get(vendor) ?? 0)) {
-          vendorLastDispatchAt.set(vendor, doneAt)
-        }
-      }
+      return await submit()
     } finally {
-      releaseQueue()
-      if (vendorQueues.get(vendor) === tail) {
-        vendorQueues.delete(vendor)
-      }
+      slot.release()
     }
-  }
-
-  return run()
+  })
 }
 
 /** Diagnostic snapshot of per-vendor rate-limit telemetry (read-only). */

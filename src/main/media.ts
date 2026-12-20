@@ -1,5 +1,7 @@
 import {isAppAdministrator} from './application-authority'
 import {randomUUID} from 'node:crypto'
+import {workspacePath} from './files'
+import {safeLstat} from './fs/path-guard'
 import {requestContext} from './request-context'
 import {downloadInfo,downloadChunk} from './uploads'
 import {fileMime} from '../shared/message-attachments'
@@ -7,7 +9,12 @@ import {mediaKind,type MediaInfo} from '../shared/media'
 import type {FileEndpoint} from './transfers'
 const previews=new Map<string,{info:MediaInfo;owner:string;target:FileEndpoint;resolve:()=>FileEndpoint}>(),TTL=8*60*60*1000
 const owner=()=>{const context=requestContext();if(!isAppAdministrator(context.principal))throw Error('Only the user or Secretary may preview media');return context.principal.kind==='agent'?'agent:'+context.principal.employeeId+':'+(context.clientId??'cli'):context.clientId??'cli'}
-const get=(id:string)=>{const value=previews.get(id);if(!value||value.owner!==owner()||value.info.expiresAt<=Date.now())throw Error('Media preview expired or belongs to another client');if(JSON.stringify(value.resolve())!==JSON.stringify(value.target))throw Error('Media workspace changed; reopen the preview');return value}
+function assertLocalRegularMedia(target:FileEndpoint):void{
+ if(target.remote||target.read)return
+ const full=workspacePath(target.root,target.path),st=safeLstat(full)
+ if(!st||st.isSymbolicLink()||!st.isFile())throw Error('Choose a regular media file')
+}
+const get=(id:string)=>{const value=previews.get(id);if(!value||value.owner!==owner()||value.info.expiresAt<=Date.now())throw Error('Media preview expired or belongs to another client');if(JSON.stringify(value.resolve())!==JSON.stringify(value.target))throw Error('Media workspace changed; reopen the preview');assertLocalRegularMedia(value.target);return value}
 function supportedHeader(bytes:Buffer,mime:string){
  if(mime==='audio/wav')return bytes.toString('ascii',0,4)==='RIFF'&&bytes.toString('ascii',8,12)==='WAVE'
  if(mime==='audio/flac')return bytes.toString('ascii',0,4)==='fLaC'
@@ -21,6 +28,7 @@ function supportedHeader(bytes:Buffer,mime:string){
 export async function openMedia(resolve:()=>FileEndpoint):Promise<MediaInfo>{
  const target=resolve(),client=owner(),mimeType=fileMime(target.name??target.path),kind=mediaKind(mimeType)
  if(!kind)throw Error('Choose a supported audio or video file')
+ assertLocalRegularMedia(target)
  for(const [id,value] of previews)if(value.info.expiresAt<=Date.now())previews.delete(id)
  if([...previews.values()].filter(value=>value.owner===client).length>=64)throw Error('Close an existing media preview before opening another')
  const metadata=await downloadInfo(target)

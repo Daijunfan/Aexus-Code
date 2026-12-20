@@ -13,8 +13,14 @@ ROOT = Path(__file__).resolve().parent
 
 
 def ssh_args(config):
-    args = ["ssh", "-T", "-o", "BatchMode=no" if config.get("askpass") else "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
-            "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=2"]
+    args = [
+        "ssh", "-T",
+        "-o", "BatchMode=no" if config.get("askpass") else "BatchMode=yes",
+        "-o", "StrictHostKeyChecking=yes",
+        "-o", "ConnectTimeout=10",
+        "-o", "ServerAliveInterval=15",
+        "-o", "ServerAliveCountMax=2",
+    ]
     for field, flag in (("port", "-p"), ("user", "-l"), ("proxy_jump", "-J"),
                         ("identity_file", "-i"), ("ssh_config", "-F")):
         if config.get(field):
@@ -24,28 +30,31 @@ def ssh_args(config):
     if config.get("identity_file"):
         args += ["-o", "IdentitiesOnly=yes"]
     if config.get("known_hosts"):
-        args += ["-o", "UserKnownHostsFile=" + config["known_hosts"]]
+        known_hosts = str(config["known_hosts"])
+        if any(ch in known_hosts for ch in ('"', "\r", "\n", "\0")):
+            raise ValueError("Invalid known_hosts path")
+        args += ["-o", f'UserKnownHostsFile="{known_hosts}"']
     return args + [config["host"]]
 
 
 def ssh_env(config):
     env = os.environ.copy()
     if config.get("askpass"):
-        env.update(SSH_ASKPASS=config["askpass"], SSH_ASKPASS_REQUIRE="force", DISPLAY="aexus-bot")
+        env["SSH_ASKPASS"] = config["askpass"]
+        env["SSH_ASKPASS_REQUIRE"] = "force"
+        if not env.get("DISPLAY"):
+            env["DISPLAY"] = "aexus-bot"
     return env
 
 
 def server_command(config):
     code = ("import sys,base64,zlib;sys.stdin.reconfigure(encoding='utf-8');"
             "sys.stdout.reconfigure(encoding='utf-8');"
+            "sys.stderr.reconfigure(encoding='utf-8',errors='replace');"
             "exec(zlib.decompress(base64.b64decode(sys.stdin.readline())))")
-    python = config.get("python", "python" if config["os"] == "windows" else "python3")
+    python = config.get("python") or ("python" if config["os"] == "windows" else "python3")
     if config["os"] == "windows":
-        # The fixed bootstrap contains no shell expansions or double quotes.
-        # Let either Windows OpenSSH default shell launch Python directly.
-        if not config.get("python"):
-            return ssh_args(config) + ['python -c "' + code + '"']
-        # PowerShell's encoded bootstrap avoids quoting through Windows OpenSSH/cmd.
+        # PowerShell's encoded bootstrap avoids quoting bugs across Windows OpenSSH/cmd/PowerShell.
         quote = lambda s: "'" + s.replace("'", "''") + "'"
         script = "& " + quote(python) + " -c " + quote(code) + "; exit $LASTEXITCODE"
         encoded = base64.b64encode(script.encode("utf-16le")).decode()
@@ -56,8 +65,9 @@ def server_command(config):
 def source_line(config):
     target = {k: config[k] for k in ("directory", "os", "shell", "cli_bin") if k in config}
     source = "import json\nCONFIG=json.loads(" + repr(json.dumps(target)) + ")\n"
-    source += (ROOT / "workspace_files.py").read_text(encoding='utf-8') + "\n"
-    source += (ROOT / "remote.py").read_text(encoding='utf-8')
+    source += (ROOT / "workspace_files.py").read_text(encoding="utf-8") + "\n"
+    source += (ROOT / "workspace_transfer.py").read_text(encoding="utf-8") + "\n"
+    source += (ROOT / "remote.py").read_text(encoding="utf-8")
     return base64.b64encode(zlib.compress(source.encode())).decode() + "\n"
 
 
@@ -65,6 +75,7 @@ def serve(config):
     process = subprocess.Popen(server_command(config), stdin=subprocess.PIPE, env=ssh_env(config))
     process.stdin.write(source_line(config).encode())
     process.stdin.flush()
+
     def pump():
         try:
             # A child may fail while the host keeps stdin open. Raw reads avoid
@@ -79,6 +90,7 @@ def serve(config):
             pass
         finally:
             process.stdin.close()
+
     threading.Thread(target=pump, daemon=True).start()
     try:
         return process.wait()
@@ -90,18 +102,18 @@ def serve(config):
 def doctor(config, details=False):
     request = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
                "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "tunnel-doctor", "version": "2"}}}
-    result = subprocess.run(server_command(config), input=source_line(config)+json.dumps(request)+"\n", capture_output=True, text=True, timeout=20, env=ssh_env(config))
+    result = subprocess.run(server_command(config), input=source_line(config) + json.dumps(request) + "\n", capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20, env=ssh_env(config))
     if result.returncode:
         raise RuntimeError(result.stderr.strip() or "SSH tool server failed")
     response = json.loads(result.stdout)
-    return ({'info': response['result']['instructions'],
-             'environment': response['result'].get('environment', {})}
-            if details else response['result']['instructions'])
+    return ({"info": response["result"]["instructions"],
+             "environment": response["result"].get("environment", {})}
+            if details else response["result"]["instructions"])
 
 
 def ping(config):
     result = subprocess.run(ssh_args(config) + ["echo __AEXUS_BOT_ALIVE__"],
-                            capture_output=True, text=True, timeout=20, env=ssh_env(config))
+                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20, env=ssh_env(config))
     if result.returncode or "__AEXUS_BOT_ALIVE__" not in result.stdout.splitlines():
         raise RuntimeError(result.stderr.strip() or "SSH connection failed")
     return {"connected": True}

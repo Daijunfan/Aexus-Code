@@ -10,7 +10,7 @@ function walk(directory,result){
   for(const entry of fs.readdirSync(directory,{withFileTypes:true})){
     if(excluded.has(entry.name)||entry.name==='.DS_Store'||entry.name.startsWith('._')||entry.name.endsWith('.tsbuildinfo')||entry.name.startsWith('.env')&&entry.name!=='.env.example')continue
     const file=path.join(directory,entry.name)
-    if(entry.isSymbolicLink())continue
+    if(entry.isSymbolicLink()||file===path.join(root,'resources/library-reader/ui/vendor'))continue
     if(entry.isDirectory())walk(file,result)
     else if(entry.isFile())result.push(file)
   }

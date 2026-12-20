@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import os from 'node:os'
 import path from 'node:path'
 import { APP_HOME, DEFAULT_APP_HOME } from '../shared/core-paths'
+import { isUsingIsolatedTestHome } from './bot-bridge/native-host'
 
 export const BACKGROUND_LAUNCH_AGENT_LABEL = 'com.aexusbot.app.background'
 
@@ -19,16 +20,6 @@ export type BackgroundLaunchAgentStatus = {
   installed: boolean
   label: string
   plistPath: string
-}
-
-function isIsolatedTestHome(): boolean {
-  const envHome = process.env.AEXUS_BOT_HOME?.trim()
-  if (!envHome) return false
-  try {
-    return path.resolve(envHome) !== path.resolve(DEFAULT_APP_HOME)
-  } catch {
-    return true
-  }
 }
 
 function xmlEscape(value: string): string {
@@ -84,7 +75,7 @@ function isEligibleProductionApp(executablePath: string, allowInTest?: boolean):
   if (process.env.AEXUS_BOT_HEADLESS === '1' || process.env.AEXUS_BOT_HIDDEN === '1' || process.env.AEXUS_BOT_OFFSCREEN === '1') {
     return false
   }
-  if (isIsolatedTestHome()) return false
+  if (isUsingIsolatedTestAppHome()) return false
   // Only register LaunchAgent for an actually installed macOS Application bundle (never dev/release copies).
   return executablePath.startsWith('/Applications/') && executablePath.includes('.app/Contents/MacOS/')
 }
@@ -176,5 +167,5 @@ export function syncBackgroundLaunchAgent(
 }
 
 export function isUsingIsolatedTestAppHome(): boolean {
-  return path.resolve(APP_HOME) !== path.resolve(DEFAULT_APP_HOME) || isIsolatedTestHome()
+  return path.resolve(APP_HOME) !== path.resolve(DEFAULT_APP_HOME) || isUsingIsolatedTestHome()
 }

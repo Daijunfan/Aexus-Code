@@ -6,6 +6,19 @@ import { interfaceLanguage, translate as uiText, useI18n } from '../i18n'
 import { AppSelect } from './AppSelect'
 import { Icon } from './Icon'
 
+function resolveSafeExternalHref(rawHref: string | undefined): string | null {
+  if (!rawHref) return null
+  const trimmed = rawHref.trim()
+  if (!trimmed) return null
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:' && parsed.protocol !== 'mailto:') return null
+    return trimmed
+  } catch {
+    return null
+  }
+}
+
 function summarizeApprovalInput(input: Record<string, unknown> | undefined): { kind: 'code' | 'text'; value: string } | null {
   if (!input || typeof input !== 'object') return null
   const codeKeys = ['command', 'cmd', 'script', 'file_path', 'filePath', 'path', 'targetPath', 'url']
@@ -150,7 +163,11 @@ export function AgentApproval({
           <button
             type="button"
             className="approval-link-btn"
-            onClick={() => void api.call('external.open', { url: approval.url }).catch((e) => setError(e.message))}
+            onClick={() => {
+              const safeUrl = resolveSafeExternalHref(approval.url)
+              if (!safeUrl) return
+              void api.openExternal(safeUrl).catch((e) => setError((e as Error).message))
+            }}
           >
             <Icon name="link-external" />
             <span>{label('Open authorization page', '打开授权页面')}</span>

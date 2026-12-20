@@ -7,12 +7,13 @@ import { handleTelegramRippleClick, handleTelegramRipplePointerDown } from '../c
 import { translate as uiText, useI18n } from '../i18n';
 import { useHubActivities, type HubLiveActivity } from '../navigation/hubActivityStore';
 import { openHubEntity } from '../navigation/hubRouter';
+import { useEmployeesMap } from '../state/appStore';
 import { useSessionSummaries } from '../state/sessionStore';
 import { isImeComposing } from '../utils/clientPlatform';
-import { OPEN_STORAGE_MIGRATION_EVENT } from './StorageMigrationModal';
+import { OPEN_STORAGE_MIGRATION_EVENT } from './storage/storageMigrationTracker';
 import { Icon } from './Icon';
-import { PortraitImage } from './PortraitImage';
-import { hasVisibleModalDialog } from './TeamViews';
+import { EmployeePortrait } from './EmployeePortrait';
+import { hasVisibleModalDialog } from '../chat/useMessageSurfaceVisible';
 
 type Action = (cmd: string, args?: Record<string, unknown>) => Promise<any>;
 
@@ -30,17 +31,19 @@ function phaseLabel(entry: ActiveEntry): string {
 }
 
 export const GlobalActivityPill = memo(function GlobalActivityPill({
-  store,
+  store: _deprecatedStore,
   sessions: propSessions,
   view,
   act,
 }: {
-  store: Store;
+  /** @deprecated Unused internally; GlobalActivityPill reads `useEmployeesMap()` directly. */
+  store?: Store;
   sessions?: Session[];
   view: ViewState;
   act: Action;
 }) {
   const { language } = useI18n();
+  const sliceEmployeesMap = useEmployeesMap();
   const liveSessions = useSessionSummaries();
   const sessions = propSessions ?? liveSessions;
   const hubActivities = useHubActivities();
@@ -58,12 +61,11 @@ export const GlobalActivityPill = memo(function GlobalActivityPill({
   );
 
   const entries = useMemo<ActiveEntry[]>(() => {
-    const byId = new Map(store.sessions.filter((c) => !c.deleting).map((c) => [c.id, c]));
     const list: ActiveEntry[] = [];
     for (const session of sessions) {
       const id = session.cardId ?? session.id;
-      const employee = byId.get(id);
-      if (!employee) continue;
+      const employee = sliceEmployeesMap.get(id);
+      if (!employee || employee.deleting) continue;
       const needsApproval = Boolean(session.approvals?.length);
       const active = Boolean(session.busy || session.acknowledging || needsApproval);
       if (!active) continue;
@@ -81,7 +83,7 @@ export const GlobalActivityPill = memo(function GlobalActivityPill({
     }
     list.sort((a, b) => Number(b.needsApproval) - Number(a.needsApproval));
     return list;
-  }, [store.sessions, sessions, language]);
+  }, [sliceEmployeesMap, sessions, language]);
 
   const activeConversation =
     view.kind === 'messages'
@@ -151,7 +153,8 @@ export const GlobalActivityPill = memo(function GlobalActivityPill({
     if (!prev) return;
     for (const [id, prevEntry] of prev.entries()) {
       if (current.has(id)) continue;
-      const stillExists = store.sessions.some((c) => c.id === id && !c.deleting);
+      const emp = sliceEmployeesMap.get(id);
+      const stillExists = Boolean(emp && !emp.deleting);
       if (!stillExists) continue;
       const targetConversation = prevEntry.groupId ? `group:${prevEntry.groupId}` : `employee:${id}`;
       if (isViewingTarget(id, prevEntry.groupId) || modalOpen) continue;
@@ -173,7 +176,7 @@ export const GlobalActivityPill = memo(function GlobalActivityPill({
         },
       });
     }
-  }, [entries, store.sessions, activeConversation, view.kind, view.employee, view.chatId, view.channelId, act]);
+  }, [entries, sliceEmployeesMap, activeConversation, view.kind, view.employee, view.chatId, view.channelId, act]);
 
   const totalActiveCount = entries.length + activeHubItems.length;
 
@@ -300,7 +303,7 @@ export const GlobalActivityPill = memo(function GlobalActivityPill({
           <span className="global-activity-avatars" aria-hidden="true">
             {entries.slice(0, 3).map((entry) => (
               <span key={entry.id} className="global-activity-avatar">
-                <PortraitImage avatar={entry.employee.avatar} color={entry.employee.color} />
+                <EmployeePortrait employeeId={entry.employee.id} engine={entry.employee.engine} avatar={entry.employee.avatar} color={entry.employee.color} />
               </span>
             ))}
           </span>
@@ -341,7 +344,7 @@ export const GlobalActivityPill = memo(function GlobalActivityPill({
                 onClick={() => jumpTo(entry)}
               >
                 <span className="global-activity-row-avatar" aria-hidden="true">
-                  <PortraitImage avatar={entry.employee.avatar} color={entry.employee.color} />
+                  <EmployeePortrait employeeId={entry.employee.id} engine={entry.employee.engine} avatar={entry.employee.avatar} color={entry.employee.color} />
                 </span>
                 <span className="global-activity-row-copy">
                   <strong>{entry.employee.title}</strong>

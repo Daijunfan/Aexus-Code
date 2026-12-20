@@ -24,6 +24,10 @@ export function remoteTarget(value:unknown):RemoteTarget|null {
   }
   if(input.port!==undefined&&input.port!==''){const port=Number(input.port);if(!Number.isInteger(port)||port<1||port>65535)throw new Error('SSH 端口必须在 1–65535 之间');result.port=port}
   for(const key of ['identityFile','knownHosts','sshConfig','jump'] as const)if(input[key])result[key]=String(input[key]).trim()
+  for(const key of ['identityFile','knownHosts','sshConfig'] as const){
+    const file=result[key]
+    if(file&&(/[\0\r\n]/.test(file)||file.startsWith('-')))throw new Error('无效的 SSH 文件路径')
+  }
   if(result.jump&&(!/^(?:[\w.-]+@)?[\w[\].:-]+$/.test(result.jump)||result.jump.startsWith('-')))throw new Error('无效的跳板机地址')
   return result
 }
