@@ -14,6 +14,8 @@ import { ITelemetryService } from '../../telemetry/common/telemetry.js';
 import { WindowUtilityProcess } from '../../utilityProcess/electron-main/utilityProcess.js';
 import { IWindowsMainService } from '../../windows/electron-main/windows.js';
 import { IConfigurationService } from '../../configuration/common/configuration.js';
+import { IEnvironmentMainService } from '../../environment/electron-main/environmentMainService.js';
+import { IAntigravityHubDaemonService } from '../../ade/node/antigravityHubDaemon.js';
 
 export class ExtensionHostStarter extends Disposable implements IDisposable, IExtensionHostStarter {
 
@@ -30,6 +32,8 @@ export class ExtensionHostStarter extends Disposable implements IDisposable, IEx
 		@IWindowsMainService private readonly _windowsMainService: IWindowsMainService,
 		@ITelemetryService private readonly _telemetryService: ITelemetryService,
 		@IConfigurationService private readonly _configurationService: IConfigurationService,
+		@IEnvironmentMainService private readonly _environmentMainService: IEnvironmentMainService,
+		@IAntigravityHubDaemonService private readonly _antigravityHubDaemonService: IAntigravityHubDaemonService,
 	) {
 		super();
 
@@ -111,8 +115,26 @@ export class ExtensionHostStarter extends Disposable implements IDisposable, IEx
 		if (this._configurationService.getValue<boolean>('extensions.supportNodeGlobalNavigator')) {
 			args.push('--supportGlobalNavigator');
 		}
+		let env = opts.env;
+		if (
+			this._antigravityHubDaemonService &&
+			!this._environmentMainService.extensionTestsLocationURI &&
+			process.env['AEXUS_DISABLE_PERSISTENT_AGY_HUB'] !== '1' &&
+			this._configurationService.getValue<boolean>('aexus.ade.persistentAntigravityHub') !== false &&
+			!env['ANTIGRAVITY_SERVER_URL']?.trim() &&
+			!this._configurationService.getValue<string>('antigravity.serverUrl')?.trim()
+		) {
+			const hub = await this._antigravityHubDaemonService.ensureRunning(env);
+			if (hub) {
+				env = { ...env, ANTIGRAVITY_SERVER_URL: hub.serverUrl };
+			}
+		}
+		if (this._shutdown) {
+			throw canceled();
+		}
 		extHost.start({
 			...opts,
+			env,
 			type: 'extensionHost',
 			name: 'extension-host',
 			entryPoint: 'vs/workbench/api/node/extensionHostProcess',

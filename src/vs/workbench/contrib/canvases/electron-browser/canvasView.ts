@@ -168,7 +168,7 @@ export class CanvasView extends Disposable {
 		parent.appendChild(this.element);
 		this._register(toDisposable(() => this.element.remove()));
 
-		this.host = this._register(instantiationService.createInstance(WebContentsViewHost, targetWindow, () => focusWebContentsViewContainer(this.container)));
+		this.host = this._register(instantiationService.createInstance(WebContentsViewHost, targetWindow, () => focusWebContentsViewContainer(this.container), undefined));
 		this.heldFrame = $('.session-canvas-held-frame');
 		this.heldFrame.setAttribute('aria-hidden', 'true');
 		this.frozenFrame = $('.session-canvas-frozen-frame');

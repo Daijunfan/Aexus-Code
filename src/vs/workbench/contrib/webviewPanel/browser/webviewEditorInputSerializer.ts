@@ -30,6 +30,7 @@ export interface SerializedWebview {
 	readonly state: any;
 	readonly iconPath: SerializedIconPath | undefined;
 	readonly group?: number;
+	readonly agentSessionResource?: UriComponents;
 }
 
 export interface DeserializedWebview {
@@ -43,6 +44,7 @@ export interface DeserializedWebview {
 	readonly state: any;
 	readonly iconPath: WebviewIconPath | undefined;
 	readonly group?: number;
+	readonly agentSessionResource?: UriComponents;
 }
 
 export class WebviewEditorInputSerializer implements IEditorSerializer {
@@ -75,7 +77,7 @@ export class WebviewEditorInputSerializer implements IEditorSerializer {
 		serializedEditorInput: string
 	): WebviewInput {
 		const data = this.fromJson(JSON.parse(serializedEditorInput));
-		return this._webviewWorkbenchService.openRevivedWebview({
+		const input = this._webviewWorkbenchService.openRevivedWebview({
 			webviewInitInfo: {
 				providedViewType: data.providedId,
 				origin: data.origin,
@@ -90,6 +92,8 @@ export class WebviewEditorInputSerializer implements IEditorSerializer {
 			state: data.state,
 			group: data.group
 		});
+		input.agentSessionResource = URI.revive(data.agentSessionResource);
+		return input;
 	}
 
 	protected fromJson(data: SerializedWebview): DeserializedWebview {
@@ -106,6 +110,7 @@ export class WebviewEditorInputSerializer implements IEditorSerializer {
 	protected toJson(input: WebviewInput): SerializedWebview {
 		return {
 			origin: input.webview.origin,
+			agentSessionResource: input.agentSessionResource,
 			viewType: input.viewType,
 			providedId: input.providerId,
 			title: input.getName(),

@@ -6,6 +6,7 @@
 import assert from 'assert';
 import { setFullscreen } from '../../../../../base/browser/browser.js';
 import { CodeWindow, mainWindow } from '../../../../../base/browser/window.js';
+import { IAction } from '../../../../../base/common/actions.js';
 import { Emitter, Event } from '../../../../../base/common/event.js';
 import { DisposableStore, toDisposable } from '../../../../../base/common/lifecycle.js';
 import { mock } from '../../../../../base/test/common/mock.js';
@@ -24,6 +25,7 @@ import { isMacintosh, isWeb } from '../../../../../base/common/platform.js';
 import { getMenuBarVisibility, hasNativeMenu } from '../../../../../platform/window/common/window.js';
 import { CustomMenubarControl } from '../../../../browser/parts/titlebar/menubarControl.js';
 import { BrowserTitlebarPart } from '../../../../browser/parts/titlebar/titlebarPart.js';
+import { TitleBarLeadingActionsGroup } from '../../../../browser/parts/titlebar/titlebarActions.js';
 import { WindowTitle } from '../../../../browser/parts/titlebar/windowTitle.js';
 import { IEditorPartOptions } from '../../../../common/editor.js';
 import { MODERN_UI_INACTIVE_SHELL_BACKGROUND, MODERN_UI_SHELL_BACKGROUND, TITLE_BAR_ACTIVE_BACKGROUND, TITLE_BAR_INACTIVE_BACKGROUND } from '../../../../common/theme.js';
@@ -242,6 +244,44 @@ suite('Workbench - Titlebar Part', () => {
 	const store = ensureNoDisposablesAreLeakedInTestSuite();
 
 	const updateTitleBarToolBarOverflow = Reflect.get(BrowserTitlebarPart.prototype, 'updateTitleBarToolBarOverflow') as (this: BrowserTitlebarPart) => void;
+
+	test('Work preserves the Build edge and removes Build controls from both toolbar and overflow', () => {
+		const part = Object.create(BrowserTitlebarPart.prototype) as BrowserTitlebarPart;
+		const root = mainWindow.document.createElement('div');
+		const view = { activeView: 'build' };
+		const leading = [{ id: 'aexus.agentEngines.secretaryDocs' }, { id: 'workbench.action.aexus.showPlugins' }];
+		let edge = 304;
+		let actions: string[] = [];
+		Object.assign(part, {
+			workViewService: view,
+			element: root, rootContainer: root, rightContent: root, centerContent: root, actionToolBarElement: root,
+			actionOverflow: { maxItems: 4 },
+			layoutService: { getContainer: () => ({ getBoundingClientRect: () => ({ left: edge }) }) },
+			configurationService: { getValue: () => ActivityBarPosition.HIDDEN },
+			editorGroupsContainer: { partOptions: {} },
+			editorActionsChangeDisposable: store.add(new DisposableStore()),
+			globalToolbarMenu: { getActions: () => [[TitleBarLeadingActionsGroup, leading], ['other', [{ id: 'other' }]]] },
+			layoutToolbarMenu: { getActions: () => [['navigation', [{ id: 'toggleSidebar' }]]] },
+			actionToolBar: { setActions: (primary: IAction[], secondary: IAction[]) => actions = [...primary, ...secondary].map(a => a.id) },
+		});
+		const refresh = () => Reflect.get(part, 'createActionToolBarMenus').call(part, {});
+		refresh();
+		updateTitleBarToolBarOverflow.call(part);
+		const build = actions;
+		assert.ok(build.includes('toggleSidebar') && build.includes(GLOBAL_ACTIVITY_ID) && build.includes('other'));
+		view.activeView = 'work';
+		edge = 174;
+		refresh();
+		updateTitleBarToolBarOverflow.call(part);
+		assert.strictEqual(root.style.getPropertyValue('--editor-start'), '304px');
+		assert.deepStrictEqual(actions, leading.map(item => item.id));
+		view.activeView = 'build';
+		refresh();
+		assert.deepStrictEqual(actions, build);
+		assert.strictEqual(root.style.getPropertyValue('--editor-start'), '304px');
+		updateTitleBarToolBarOverflow.call(part);
+		assert.strictEqual(root.style.getPropertyValue('--editor-start'), '174px');
+	});
 
 	test('hides optional toolbar groups in priority order', () => {
 		let rootClientWidth = 130;

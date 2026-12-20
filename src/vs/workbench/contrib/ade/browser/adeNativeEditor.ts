@@ -1,0 +1,230 @@
+/*---------------------------------------------------------------------------------------------
+ *  Copyright (c) Microsoft Corporation. All rights reserved.
+ *  Licensed under the MIT License. See License.txt in the project root for license information.
+ *--------------------------------------------------------------------------------------------*/
+
+import { generateUuid } from '../../../../base/common/uuid.js';
+import { Schemas } from '../../../../base/common/network.js';
+import { URI } from '../../../../base/common/uri.js';
+import { localize } from '../../../../nls.js';
+import { AEXUS_SSH_SCHEME } from '../../../../platform/ade/common/adeCloudHosts.js';
+import { ADE_ENGINE_EXTENSIONS, AdeEngineId } from '../../../../platform/ade/common/adeModels.js';
+import { ICommandService } from '../../../../platform/commands/common/commands.js';
+import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
+import { INotificationService } from '../../../../platform/notification/common/notification.js';
+import { EditorInput } from '../../../common/editor/editorInput.js';
+import { IEditorGroupsService } from '../../../services/editor/common/editorGroupsService.js';
+import { IEditorService } from '../../../services/editor/common/editorService.js';
+import { IExtensionService } from '../../../services/extensions/common/extensions.js';
+import { IWorkspaceContextService } from '../../../../platform/workspace/common/workspace.js';
+import { IProjectNavigationService } from '../../files/browser/projectNavigationService.js';
+import { WebviewInput } from '../../webviewPanel/browser/webviewEditorInput.js';
+import { openPiEditor } from './adePiEditor.js';
+import { adeBi } from '../common/adeLocalization.js';
+import { normalizeAdeShortEngineId } from '../common/ade.js';
+
+// Plugin panels have their own URIs. Remember the actual editor, without
+// persisting a second copy of its transcript or taking ownership of its turn.
+const bindings = new WeakMap<EditorInput, URI>();
+function bindSession(editor: EditorInput, resource: URI): void {
+	if (editor instanceof WebviewInput) { editor.agentSessionResource = resource; }
+	else { bindings.set(editor, resource); }
+}
+
+const panelViews = new Map([
+	['antigravity', 'antigravity.panel'],
+	['cline', 'claude-dev.SidebarProvider'],
+	['dsh', 'dsh.panel'],
+]);
+
+export function nativeSessionResource(editor: EditorInput | undefined): URI | undefined {
+	if (!editor) { return undefined; }
+	if ((editor.typeId === 'workbench.input.adeExtensionWebview' || editor.typeId === 'workbench.input.adeRemote') && 'sessionResource' in editor && URI.isUri(editor.sessionResource)) { return editor.sessionResource; }
+	const bound = editor instanceof WebviewInput ? editor.agentSessionResource : bindings.get(editor);
+	if (bound) { return bound; }
+	const uri = editor.resource;
+	if (uri?.scheme === 'openai-codex' && uri.authority === 'route' && uri.path.startsWith('/local/')) {
+		return URI.from({ scheme: 'aexus-codex', path: uri.path.slice('/local'.length) });
+	}
+	return undefined;
+}
+
+export function codexEditorResource(id?: string): URI {
+	return URI.from({ scheme: 'openai-codex', authority: 'route', path: id ? `/local/${id}` : '/extension/panel/new', fragment: id ? '' : generateUuid() });
+}
+
+interface NativeTarget {
+	readonly resource: URI;
+	readonly nativeId?: string;
+	readonly label?: string;
+	readonly provisional?: boolean;
+	readonly unmaterialized?: boolean;
+	readonly secretary?: boolean;
+	readonly nativeUnsupported?: boolean;
+	readonly projectUri?: URI;
+}
+
+const REMOTE_NATIVE_UNSUPPORTED_TTL_MS = 5 * 60 * 1000;
+const remoteNativeUnsupportedUntil = new Map<string, number>();
+
+export function markRemoteNativeUnsupported(alias: string): void {
+	const key = alias.trim().toLowerCase();
+	if (key) {
+		remoteNativeUnsupportedUntil.set(key, Date.now() + REMOTE_NATIVE_UNSUPPORTED_TTL_MS);
+	}
+}
+
+export function isRemoteNativeUnsupported(alias: string): boolean {
+	const key = alias.trim().toLowerCase();
+	if (!key) { return false; }
+	const until = remoteNativeUnsupportedUntil.get(key);
+	if (until === undefined) { return false; }
+	if (Date.now() >= until) {
+		remoteNativeUnsupportedUntil.delete(key);
+		return false;
+	}
+	return true;
+}
+
+export function clearRemoteNativeUnsupportedForTest(): void {
+	remoteNativeUnsupportedUntil.clear();
+}
+
+export function nativeRemoteRequest(folder: URI, engine: string, id?: string): URI {
+	return URI.from({ scheme: 'aexus-native', authority: 'aexus+' + folder.authority, path: folder.path, query: engine, fragment: id });
+}
+
+export async function openRemoteConversation(instantiation: IInstantiationService, request: URI): Promise<void> {
+	const workspace = instantiation.invokeFunction(accessor => accessor.get(IWorkspaceContextService)).getWorkspace();
+	const folder = workspace.folders.find(f => f.uri.scheme === Schemas.vscodeRemote && f.uri.authority === request.authority && f.uri.path === request.path);
+	if (!folder || !request.authority.startsWith('aexus+')) { throw new Error('The remote project does not match the requested conversation.'); }
+	const engine = normalizeAdeShortEngineId(request.query);
+	const id = request.fragment;
+	const target = id ? { resource: URI.from({ scheme: 'aexus-' + engine, path: '/' + id }), nativeId: id } : undefined;
+	await openNativeEditor(instantiation, engine, folder.uri, target);
+}
+
+export async function openNativeEditor(
+	instantiation: IInstantiationService, engineId: string, project?: URI, target?: NativeTarget, isCurrent?: () => boolean,
+): Promise<boolean> {
+	const engine = normalizeAdeShortEngineId(engineId);
+	const extensionId = ADE_ENGINE_EXTENSIONS[engine as AdeEngineId];
+	if (!extensionId || target?.secretary) { return false; }
+
+	const { editors, groups, commands, extensions, projects, notifications } = instantiation.invokeFunction(accessor => ({
+		editors: accessor.get(IEditorService), groups: accessor.get(IEditorGroupsService), commands: accessor.get(ICommandService), extensions: accessor.get(IExtensionService),
+		projects: accessor.get(IProjectNavigationService), notifications: accessor.get(INotificationService),
+	}));
+
+	const info = target && (!target.nativeId || !project || target.provisional)
+		? await commands.executeCommand<NativeTarget | undefined>('aexus.agentEngines.info', target.resource) : undefined;
+	if (isCurrent && !isCurrent()) { return true; }
+	const folder = project ?? URI.revive(info?.projectUri);
+	if (info?.secretary) { return false; }
+	if (!folder) { throw new Error(localize('nativeMissingFolder', "Cannot open the session without its project.")); }
+	const id = info?.unmaterialized || target?.unmaterialized ? undefined : info?.nativeId ?? target?.nativeId;
+	if (target && !info && !target.nativeId) { throw new Error(localize('nativeMissingId', "Could not resolve this conversation's native ID.")); }
+
+	if (folder.scheme === AEXUS_SSH_SCHEME) {
+		const alias = folder.authority;
+		if (isRemoteNativeUnsupported(alias)) {
+			return false;
+		}
+		const sshCtx = await commands.executeCommand<{ readonly os?: string } | undefined>('aexus.ade.getCloudHostSshContext', alias).catch(() => undefined);
+		if (isCurrent && !isCurrent()) { return true; }
+		if (sshCtx?.os === 'windows') {
+			// Windows SSH hosts do not run the POSIX aexus-code-server; open directly in
+			// Aexus Code's built-in ChatEditorInput which natively supports Windows SSH.
+			return false;
+		}
+		await commands.executeCommand('_aexus.openRemoteTab', nativeRemoteRequest(folder, engine, id), target?.resource, target?.label ?? info?.label);
+		return true;
+	}
+	if (engine === 'antigravity' && target && id && folder.scheme === Schemas.file) {
+		const agyInfo = info ?? await commands.executeCommand<NativeTarget | undefined>('aexus.agentEngines.info', target.resource).catch(() => undefined);
+		if (isCurrent && !isCurrent()) { return true; }
+		if (agyInfo?.nativeUnsupported) {
+			// antigravity-cli conversations live in ~/.gemini/antigravity-cli and cannot be opened
+			// by google.google-antigravity's --app_data_dir=antigravity hub; fall back to ChatEditorInput.
+			return false;
+		}
+	}
+	const extension = await extensions.getExtension(extensionId);
+	if (folder.scheme === Schemas.vscodeRemote && extension?.extensionLocation.scheme !== Schemas.vscodeRemote) {
+		notifications.error(localize('missingRemoteNativeAgent', "Install or enable {0} on the remote host to open this conversation.", extensionId));
+		return true;
+	}
+	if (!extension) {
+		notifications.warn(localize('missingNativeAgent', "Install or enable {0} to open this conversation.", extensionId));
+		if (!isCurrent) { await commands.executeCommand('workbench.extensions.search', '@id:' + extensionId); }
+		return true;
+	}
+	if (folder) { projects.bindCodingAgentProject(extensionId, folder); }
+	await extensions.activateById(extension.identifier, { extensionId: extension.identifier, startup: false, activationEvent: 'onStartupFinished' });
+
+	if (isCurrent && !isCurrent()) { return true; }
+	// A deferred page tab may finish resolving while its page menu is open.
+	// Stay on the current page: only reuse an editor already open in a visible current-page group.
+	const reveal = { pinned: true, preserveFocus: !!isCurrent };
+	const currentPageGroups = groups.groups.filter(g => !(g as { readonly pageHidden?: boolean }).pageHidden);
+	const previousGroup = target && currentPageGroups.find(g => g.editors.some(editor => nativeSessionResource(editor)?.toString() === target.resource.toString()));
+	const previous = target && previousGroup?.editors.find(editor => nativeSessionResource(editor)?.toString() === target.resource.toString());
+	if (previous && previousGroup && !(engine === 'pi' && previous.typeId === 'workbench.input.adeExtensionWebview')) {
+		await previousGroup.openEditor(previous, reveal);
+		return true;
+	}
+
+	if (engine === 'pi') {
+		const file = id ? await commands.executeCommand<string | undefined>('aexus.agentEngines.piSessionFile', id) : undefined;
+		if (id && !file) { throw new Error(adeBi('Pi session file not found.', '找不到该 Pi 会话的历史文件。')); }
+		const panel = await openPiEditor(instantiation, file, isCurrent);
+		if (target) { bindSession(panel, target.resource); }
+		return true;
+	}
+
+	if (engine === 'codex') {
+		// Use the same custom editor route as the built-in "New Codex Panel"
+		// action and the extension's local conversation links.
+		if (id && folder?.scheme !== Schemas.vscodeRemote) {
+			await commands.executeCommand('aexus.agentEngines.prepareCodexImages', id)
+				.catch(error => console.warn('Unable to recover Codex clipboard images', error));
+		}
+		if (isCurrent && !isCurrent()) { return true; }
+		const pane = await editors.openEditor({ resource: codexEditorResource(id), options: { ...reveal, override: 'chatgpt.conversationEditor' } });
+		if (pane?.input && target) { bindSession(pane.input, target.resource); }
+		return true;
+	}
+
+	if (engine === 'claude') {
+		await commands.executeCommand('claude-vscode.primaryEditor.open', id);
+	} else if (engine === 'kilo') {
+		await commands.executeCommand('kilo-code.new.openInTab');
+		if (id) { notifications.status(adeBi('Select this conversation from Kilo Code history.', '请从 Kilo Code 历史列表选择该会话。')); }
+	} else if (engine === 'opencode' && folder) {
+		// The remote extension API presents its workspace as a file URI. A string
+		// command argument does not get the URI transformation applied to it.
+		const localFolder = folder.scheme === Schemas.vscodeRemote ? folder.with({ scheme: Schemas.file, authority: '' }) : folder;
+		const workspace = { workspaceId: localFolder.toString(), dir: localFolder.fsPath };
+		if (id) { await commands.executeCommand('opencode-ui.openSessionById', workspace, id); }
+		else { await commands.executeCommand('opencode-ui.newSessionAndOpen', workspace); }
+	} else {
+		const view = panelViews.get(engine);
+		if (!view) { return false; }
+		const { AdeExtensionWebviewEditorInput } = await import('./adeSessionEditor.js');
+		if (isCurrent && !isCurrent()) { return true; }
+		const input = instantiation.createInstance(AdeExtensionWebviewEditorInput, engine, view, extensionId, engineId, {
+			projectId: folder?.toString(), session: target?.resource.toString(), nativeId: id,
+			label: target?.label || info?.label, draft: target ? undefined : generateUuid(),
+		});
+		await editors.openEditor(input, reveal);
+		if (id && engine !== 'antigravity') {
+			notifications.status(localize('nativePickHistory', "Select this conversation from {0} history.", input.getName()));
+		}
+		return true;
+	}
+	const active = editors.activeEditor;
+	if (active instanceof WebviewInput && active.webview.extension?.id.value.toLowerCase() === extensionId) {
+		active.agentSessionResource = target?.resource;
+	}
+	return true;
+}

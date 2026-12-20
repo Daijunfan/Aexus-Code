@@ -187,6 +187,18 @@ export class EditorPart extends Part<IEditorPartMemento> implements IEditorPart,
 	private readonly groupViews = new Map<GroupIdentifier, IEditorGroupView>();
 	private mostRecentActiveGroups: GroupIdentifier[] = [];
 
+	// Keep editor inputs, undo stacks and the native split layout alive across page switches.
+	showGroupSet(ids: ReadonlySet<GroupIdentifier>): void {
+		if (this.gridWidget.hasMaximizedView()) { this.gridWidget.exitMaximizedView(); }
+		for (const group of this.groups) {
+			group.pageHidden = !ids.has(group.id);
+			if (!group.pageHidden && !this.gridWidget.isViewVisible(group)) { this.gridWidget.setViewVisible(group, true); }
+		}
+		for (const group of this.groups) {
+			if (group.pageHidden && this.gridWidget.isViewVisible(group)) { this.gridWidget.setViewVisible(group, false); }
+		}
+	}
+
 	protected readonly container = $('.content');
 
 	readonly scopedInstantiationService: IInstantiationService;
@@ -760,6 +772,8 @@ export class EditorPart extends Part<IEditorPartMemento> implements IEditorPart,
 		// Track focus
 		const groupDisposables = new DisposableStore();
 		groupDisposables.add(groupView.onDidFocus(() => {
+			// A webview can acknowledge focus after its page has already been hidden.
+			if (groupView.pageHidden) { return; }
 			this.doSetGroupActive(groupView);
 
 			this._onDidFocus.fire();
@@ -912,7 +926,7 @@ export class EditorPart extends Part<IEditorPartMemento> implements IEditorPart,
 		// Activate next group if the removed one was active
 		if (this._activeGroup === groupView) {
 			const mostRecentlyActiveGroups = this.getGroups(GroupsOrder.MOST_RECENTLY_ACTIVE);
-			const nextActiveGroup = mostRecentlyActiveGroups[1]; // [0] will be the current group we are about to dispose
+			const nextActiveGroup = mostRecentlyActiveGroups.find(g => g !== groupView && !g.pageHidden) ?? mostRecentlyActiveGroups[1];
 			this.doSetGroupActive(nextActiveGroup);
 		}
 

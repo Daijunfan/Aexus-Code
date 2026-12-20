@@ -1033,7 +1033,12 @@ export class ChatListWidget extends Disposable {
 		if (this._viewModel !== viewModel) {
 			this.clearScrollHeightReservation();
 		}
+		const wasSticky = this.isTreeStickyScrollEnabled();
 		this._viewModel = viewModel;
+		const sticky = this.isTreeStickyScrollEnabled();
+		if (wasSticky !== sticky) {
+			this._tree.updateOptions({ enableStickyScroll: sticky });
+		}
 		this._renderedState = undefined;
 		this._renderer.updateViewModel(viewModel);
 	}
@@ -1271,6 +1276,7 @@ export class ChatListWidget extends Disposable {
 
 	private isTreeStickyScrollEnabled(): boolean {
 		return this._useTreeHierarchy
+			&& !this._viewModel?.sessionResource.scheme.startsWith('aexus-')
 			&& this.configurationService.getValue<boolean>(PROMPT_TIMELINE_STICKY_SCROLL_SETTING) === true
 			&& this.configurationService.getValue<boolean>(ChatConfiguration.ExperimentalStickyScrollEnabled) === true;
 	}

@@ -3,14 +3,12 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
+import { RunOnceScheduler } from '../../../../base/common/async.js';
 import { Disposable, MutableDisposable } from '../../../../base/common/lifecycle.js';
 import { isMacintosh } from '../../../../base/common/platform.js';
 import { localize } from '../../../../nls.js';
 import {
-	ADE_DAILY_BILLING_STORAGE_KEY,
-	ADE_SESSION_BILLING_STORAGE_KEY,
 	getAdeDailyBilling,
-	hydrateAdeBillingFromStorage,
 	onDidUpdateAdeBilling,
 } from '../../../../platform/ade/common/adeBillingStore.js';
 import { IAdeCloudHost, IAdeCloudHostBackendService } from '../../../../platform/ade/common/adeCloudHosts.js';
@@ -22,15 +20,16 @@ import {
 	resolveModelTokenPricingRate,
 } from '../../../../platform/ade/common/adeModelPricing.js';
 import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
-import { IStorageService, StorageScope } from '../../../../platform/storage/common/storage.js';
 import { IWorkbenchContribution, registerWorkbenchContribution2, WorkbenchPhase } from '../../../common/contributions.js';
 import { IStatusbarEntry, IStatusbarEntryAccessor, IStatusbarService, StatusbarAlignment } from '../../../services/statusbar/browser/statusbar.js';
-import { IAdeProjectsService } from '../common/ade.js';
+import { IChatSessionsService } from '../../chat/common/chatSessionsService.js';
+import { AdeChatBillingContribution } from './adeChatBilling.js';
 import { onDidUpdateAdeSessionUsage } from './adeContextUsageTracker.js';
 import {
 	AEXUS_COMPLETION_CHIME_CONFIG_KEY,
 	AEXUS_NEXT_PENDING_SESSION_COMMAND_ID,
 	AEXUS_TOGGLE_COMPLETION_CHIME_COMMAND_ID,
+	pendingSessions,
 } from './adeOmniJump.js';
 
 export const ADE_TELEMETRY_HUD_CONTRIB_ID = 'workbench.contrib.adeTelemetryHud';
@@ -106,6 +105,8 @@ export function computeAgentFinOpsMetrics(input: IAgentFinOpsCalculationInput): 
 
 export interface IAdeTelemetryHudSnapshot {
 	readonly todaySpendUsd: number;
+	readonly unpricedTurns?: number;
+	readonly estimatedTurns?: number;
 	readonly cacheSavedUsd: number;
 	readonly hostLabel?: string;
 	readonly gpuUtilPct?: number;
@@ -120,7 +121,10 @@ export interface IAdeTelemetryHudSnapshot {
  * `Today $X.XX (Cache saved $Y.YY) · 无法识别该模型 · Host GPU% · RTT`
  */
 export function formatTelemetryHudPillText(snapshot: IAdeTelemetryHudSnapshot): string {
-	const spend = formatFinOpsUsd(snapshot.todaySpendUsd);
+	const amount = formatFinOpsUsd(snapshot.todaySpendUsd, { estimated: !!snapshot.estimatedTurns, compact: true });
+	const spend = snapshot.unpricedTurns
+		? snapshot.todaySpendUsd > 0 ? localize('adePartialTotal', "{0} (partial)", amount) : localize('adeUnknownTotal', "Rate unavailable")
+		: amount;
 	const cachePart = snapshot.cacheSavedUsd > 0
 		? ` (Cache saved ${formatFinOpsUsd(snapshot.cacheSavedUsd)})`
 		: '';
@@ -205,25 +209,20 @@ export class AdeTelemetryHudContribution extends Disposable implements IWorkbenc
 
 	constructor(
 		@IStatusbarService private readonly statusbarService: IStatusbarService,
-		@IAdeProjectsService private readonly projectsService: IAdeProjectsService,
+		@IChatSessionsService sessions: IChatSessionsService,
 		@IConfigurationService private readonly configurationService: IConfigurationService,
 		@IAdeCloudHostBackendService private readonly cloudHostService: IAdeCloudHostBackendService,
-		@IStorageService storageService: IStorageService,
 	) {
 		super();
 
-		if (storageService) {
-			hydrateAdeBillingFromStorage(
-				storageService.get(ADE_SESSION_BILLING_STORAGE_KEY, StorageScope.APPLICATION),
-				storageService.get(ADE_DAILY_BILLING_STORAGE_KEY, StorageScope.APPLICATION),
-			);
-		}
+		const midnight = this._register(new RunOnceScheduler(() => {
+			this.updateStatusBar();
+			scheduleMidnight();
+		}, 0));
+		const scheduleMidnight = () => midnight.schedule(new Date().setHours(24, 0, 0, 0) - Date.now());
+		scheduleMidnight();
 
-		this._register(this.projectsService.onDidChange(kind => {
-			if (kind !== 'selection' && kind !== 'order') {
-				this.updateStatusBar();
-			}
-		}));
+		this._register(sessions.onDidChangeSessionItems(() => this.updateStatusBar()));
 		this._register(onDidUpdateAdeSessionUsage(() => this.updateStatusBar()));
 		this._register(onDidUpdateAdeBilling(() => this.updateStatusBar()));
 		this._register(this.configurationService.onDidChangeConfiguration(e => {
@@ -264,29 +263,9 @@ export class AdeTelemetryHudContribution extends Disposable implements IWorkbenc
 		}
 	}
 
-	private getPendingCount(): number {
-		let count = 0;
-		for (const agent of this.projectsService.agents) {
-			if (agent.status === 'pending' || agent.unread) {
-				count++;
-			}
-		}
-		return count;
-	}
-
 	private getUnrecognizedModels(): string[] {
 		const overrides = this.getPricingOverrides();
 		const found = new Set<string>();
-		for (const agent of this.projectsService.agents) {
-			const model = (agent.model ?? '').trim();
-			if (!model) {
-				continue;
-			}
-			const resolved = resolveModelTokenPricingRate(model, agent.engine, overrides, agent.effort);
-			if (!resolved.recognized && resolved.unrecognizedModel) {
-				found.add(resolved.unrecognizedModel);
-			}
-		}
 		for (const model of getAdeDailyBilling().unrecognizedModels) {
 			const resolved = resolveModelTokenPricingRate(model, undefined, overrides);
 			if (!resolved.recognized && resolved.unrecognizedModel) {
@@ -297,13 +276,15 @@ export class AdeTelemetryHudContribution extends Disposable implements IWorkbenc
 	}
 
 	updateStatusBar(): void {
-		const pendingCount = this.getPendingCount();
+		const pendingCount = pendingSessions.size;
 		const chimeMuted = this.configurationService.getValue<boolean>(AEXUS_COMPLETION_CHIME_CONFIG_KEY) === false;
 		const unrecognizedModels = this.getUnrecognizedModels();
 		const daily = getAdeDailyBilling();
 
 		const snapshot: IAdeTelemetryHudSnapshot = {
 			todaySpendUsd: daily.totalCostUsd,
+			unpricedTurns: daily.unpricedTurns,
+			estimatedTurns: daily.estimatedTurns,
 			cacheSavedUsd: daily.cacheSavedUsd,
 			hostLabel: this.hostTelemetry.hostLabel,
 			gpuUtilPct: this.hostTelemetry.gpuUtilPct,
@@ -319,9 +300,12 @@ export class AdeTelemetryHudContribution extends Disposable implements IWorkbenc
 			"Aexus Telemetry HUD — Click to {0} completion chime",
 			chimeMuted ? 'unmute' : 'mute',
 		);
-		const hudTooltip = unrecognizedModels.length > 0
-			? `${baseTooltip}\n${localize('adeTelemetryUnrecognizedModelTip', "Unrecognized model(s): {0} (configure in aexus.ade.finOps.modelPricingOverrides)", unrecognizedModels.join(', '))}`
-			: baseTooltip;
+		const hudTooltip = [
+			baseTooltip,
+			daily.estimatedTurns ? localize('adeEstimatedTurnCount', "Estimated cost for {0} turn(s)", daily.estimatedTurns) : undefined,
+			daily.unpricedTurns ? localize('adeUnpricedTurnCount', "The total excludes {0} turn(s) with unavailable prices.", daily.unpricedTurns) : undefined,
+			unrecognizedModels.length ? localize('adeTelemetryUnrecognizedModelTip', "Unrecognized model(s): {0} (configure in aexus.ade.finOps.modelPricingOverrides)", unrecognizedModels.join(', ')) : undefined,
+		].filter(Boolean).join('\n');
 		const hudProps: IStatusbarEntry = {
 			name: localize('adeTelemetryHudName', "Aexus Telemetry HUD"),
 			text: hudText,
@@ -367,5 +351,6 @@ export function registerAdeTelemetryHudContribution(): void {
 		return;
 	}
 	telemetryHudRegistered = true;
+	registerWorkbenchContribution2(AdeChatBillingContribution.ID, AdeChatBillingContribution, WorkbenchPhase.BlockRestore);
 	registerWorkbenchContribution2(AdeTelemetryHudContribution.ID, AdeTelemetryHudContribution, WorkbenchPhase.AfterRestored);
 }

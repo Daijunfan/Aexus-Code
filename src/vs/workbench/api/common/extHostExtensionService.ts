@@ -376,29 +376,21 @@ export abstract class AbstractExtHostExtensionService extends Disposable impleme
 		return tst;
 	}
 
-	private _deactivate(extensionId: ExtensionIdentifier): Promise<void> {
-		let result = Promise.resolve(undefined);
-
-		if (!this._readyToRunExtensions.isOpen()) {
-			return result;
-		}
-
-		if (!this._activator.isActivated(extensionId)) {
-			return result;
+	private async _deactivate(extensionId: ExtensionIdentifier): Promise<void> {
+		if (!this._readyToRunExtensions.isOpen() || !this._activator.isActivated(extensionId)) {
+			return;
 		}
 
 		const extension = this._activator.getActivatedExtension(extensionId);
 		if (!extension) {
-			return result;
+			return;
 		}
 
-		// call deactivate if available
+		// An async deactivate can still use its subscriptions (e.g. output
+		// channels) while flushing state. Hosts retain their shutdown deadline.
 		try {
 			if (typeof extension.module.deactivate === 'function') {
-				result = Promise.resolve(extension.module.deactivate()).then(undefined, (err) => {
-					this._logService.error(err);
-					return Promise.resolve(undefined);
-				});
+				await extension.module.deactivate();
 			}
 		} catch (err) {
 			this._logService.error(`An error occurred when deactivating the extension '${extensionId.value}':`);
@@ -412,8 +404,6 @@ export abstract class AbstractExtHostExtensionService extends Disposable impleme
 			this._logService.error(`An error occurred when disposing the subscriptions for extension '${extensionId.value}':`);
 			this._logService.error(err);
 		}
-
-		return result;
 	}
 
 	// --- impl

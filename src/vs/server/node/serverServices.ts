@@ -107,6 +107,8 @@ import { IMcpGalleryManifestService } from '../../platform/mcp/common/mcpGallery
 import { McpGalleryManifestIPCService } from '../../platform/mcp/common/mcpGalleryManifestServiceIpc.js';
 import { SANDBOX_HELPER_CHANNEL_NAME, SandboxHelperChannel } from '../../platform/sandbox/common/sandboxHelperIpc.js';
 import { SandboxHelperService } from '../../platform/sandbox/node/sandboxHelper.js';
+import { AntigravityHubDaemonService, IAntigravityHubDaemonService } from '../../platform/ade/node/antigravityHubDaemon.js';
+import { getResolvedShellEnv } from '../../platform/shell/node/shellEnv.js';
 
 const eventPrefix = 'monacoworkbench';
 
@@ -249,6 +251,21 @@ export async function setupServerServices(connectionToken: ServerConnectionToken
 		shutdownWithoutDelay: !!args['remote-auto-shutdown-without-delay'],
 	}, process.exit);
 	services.set(IServerLifetimeService, serverLifetimeService);
+
+	const antigravityHubDaemonService = new AntigravityHubDaemonService(logService);
+	services.set(IAntigravityHubDaemonService, antigravityHubDaemonService);
+	if (
+		process.env['AEXUS_DISABLE_PERSISTENT_AGY_HUB'] !== '1' &&
+		configurationService.getValue<boolean>('aexus.ade.persistentAntigravityHub') !== false &&
+		!process.env['ANTIGRAVITY_SERVER_URL']?.trim() &&
+		!configurationService.getValue<string>('antigravity.serverUrl')?.trim()
+	) {
+		// Pre-warm the detached Antigravity hub with the user's shell environment (proxy/PATH)
+		// so the first remote Antigravity tab attaches immediately without cold auth latency.
+		void getResolvedShellEnv(configurationService, logService, environmentService.args, process.env)
+			.then(shellEnv => antigravityHubDaemonService.ensureRunning({ ...process.env, ...shellEnv }))
+			.catch(() => { /* best effort pre-warm */ });
+	}
 
 	// ---- Agent host wiring -------------------------------------------------
 	//

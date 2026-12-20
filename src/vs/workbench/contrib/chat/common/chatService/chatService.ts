@@ -426,6 +426,8 @@ export interface IChatWarningMessage {
 }
 
 export interface IChatInfoMessage {
+	/** An acknowledged user follow-up, kept separate from the assistant's output. */
+	readonly steeringMessage?: string;
 	content: IMarkdownString;
 	kind: 'info';
 }
@@ -2265,6 +2267,7 @@ export interface IChatService {
 	 * Removes a pending request from the session's queue.
 	 */
 	removePendingRequest(sessionResource: URI, requestId: string): void;
+	editPendingRequest(sessionResource: URI, requestId: string, message: string): void;
 	/** Correlates a remotely consumed queue entry with its actual request, without canceling its submission. */
 	consumePendingRequest(sessionResource: URI, pendingRequestId: string, requestId: string): void;
 	/**

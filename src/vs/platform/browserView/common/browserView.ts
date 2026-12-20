@@ -338,6 +338,7 @@ export interface IBrowserViewCreateOptions extends IBrowserViewCreationContext {
 	readonly associatedResource?: UriComponents;
 	readonly initialUrl?: string;
 	readonly openSource?: IntegratedBrowserOpenSource;
+	readonly backgroundThrottling?: boolean;
 }
 
 export function isBrowserViewAssociatedResourceNavigation(associatedResource: URI, target: string): boolean {

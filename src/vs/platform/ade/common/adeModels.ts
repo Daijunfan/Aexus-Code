@@ -18,6 +18,17 @@ export const ADE_REGISTERED_ENGINES = [
 
 export type AdeEngineId = (typeof ADE_REGISTERED_ENGINES)[number];
 
+export const ADE_ENGINE_EXTENSIONS: Readonly<Record<AdeEngineId, string>> = {
+	codex: 'openai.chatgpt',
+	antigravity: 'google.google-antigravity',
+	claude: 'anthropic.claude-code',
+	opencode: 'zgy.opencode-vscode-ui',
+	kilo: 'kilocode.kilo-code',
+	cline: 'saoudrizwan.claude-dev',
+	dsh: 'fengze233.dsh-vscode-panel',
+	pi: 'yesho.pi-coding-agent-vscode',
+};
+
 export class EngineProbeArgumentError extends Error {
 	readonly code = 'ERR_INVALID_ARGS';
 }
@@ -29,7 +40,7 @@ export function normalizeAdeEngineId(raw: string): AdeEngineId {
 	}
 	const found = ADE_REGISTERED_ENGINES.find(engine => engine === id);
 	if (!found) {
-		throw new EngineProbeArgumentError(`不支持的引擎标识: ${raw}（可用引擎: ${ADE_REGISTERED_ENGINES.join(', ')}）`);
+		throw new EngineProbeArgumentError(`Unsupported engine: ${raw} (available: ${ADE_REGISTERED_ENGINES.join(', ')})`);
 	}
 	return found;
 }

@@ -48,6 +48,9 @@ export class WebviewInput extends EditorInput {
 
 	private readonly _resourceId = generateUuid();
 
+	// The panel URI is generated anew when the editor is restored.
+	agentSessionResource?: URI;
+
 	private _webviewTitle: string;
 	private _iconPath?: WebviewIconPath;
 	private _group?: GroupIdentifier;
@@ -166,6 +169,7 @@ export class WebviewInput extends EditorInput {
 		}
 		this._hasTransferred = true;
 		other._webview = this._webview;
+		other.agentSessionResource = this.agentSessionResource;
 		return other;
 	}
 

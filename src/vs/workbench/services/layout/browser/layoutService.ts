@@ -748,6 +748,7 @@ export interface IWorkbenchLayoutService extends ILayoutService {
 }
 
 export function shouldShowCustomTitleBar(configurationService: IConfigurationService, window: Window, menuBarToggled?: boolean): boolean {
+	if (isWeb && window.location.hostname === '127.0.0.1' && new URLSearchParams(window.location.search).has('aexusSession')) { return false; }
 	if (!hasCustomTitlebar(configurationService)) {
 		return false;
 	}

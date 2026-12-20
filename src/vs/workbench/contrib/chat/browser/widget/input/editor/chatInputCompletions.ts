@@ -4,6 +4,8 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { coalesce } from '../../../../../../../base/common/arrays.js';
+import { raceTimeout } from '../../../../../../../base/common/async.js';
+import { AEXUS_SSH_SCHEME } from '../../../../../../../platform/ade/common/adeCloudHosts.js';
 import { decodeBase64 } from '../../../../../../../base/common/buffer.js';
 import { CancellationToken, CancellationTokenSource } from '../../../../../../../base/common/cancellation.js';
 import { Codicon } from '../../../../../../../base/common/codicons.js';
@@ -12,7 +14,7 @@ import { isPatternInWord } from '../../../../../../../base/common/filters.js';
 import { Disposable, DisposableStore, toDisposable } from '../../../../../../../base/common/lifecycle.js';
 import { ResourceSet } from '../../../../../../../base/common/map.js';
 import { Schemas } from '../../../../../../../base/common/network.js';
-import { basename } from '../../../../../../../base/common/resources.js';
+import { basename, isEqualOrParent, joinPath, relativePath } from '../../../../../../../base/common/resources.js';
 import { ThemeIcon } from '../../../../../../../base/common/themables.js';
 import { assertType } from '../../../../../../../base/common/types.js';
 import { URI } from '../../../../../../../base/common/uri.js';
@@ -29,7 +31,7 @@ import { ILanguageFeaturesService } from '../../../../../../../editor/common/ser
 import { IOutlineModelService } from '../../../../../../../editor/contrib/documentSymbols/browser/outlineModel.js';
 import { localize } from '../../../../../../../nls.js';
 import { Action2, registerAction2 } from '../../../../../../../platform/actions/common/actions.js';
-import { CommandsRegistry } from '../../../../../../../platform/commands/common/commands.js';
+import { CommandsRegistry, ICommandService } from '../../../../../../../platform/commands/common/commands.js';
 import { IConfigurationService } from '../../../../../../../platform/configuration/common/configuration.js';
 import { FileKind, IFileService } from '../../../../../../../platform/files/common/files.js';
 import { IInstantiationService, ServicesAccessor } from '../../../../../../../platform/instantiation/common/instantiation.js';
@@ -45,6 +47,7 @@ import { IEditorService } from '../../../../../../services/editor/common/editorS
 import { IHistoryService } from '../../../../../../services/history/common/history.js';
 import { LifecyclePhase } from '../../../../../../services/lifecycle/common/lifecycle.js';
 import { ISearchService } from '../../../../../../services/search/common/search.js';
+import { IAdeProjectsService, isStandaloneAgentSessionResource } from '../../../../../ade/common/ade.js';
 import { McpPromptArgumentPick } from '../../../../../mcp/browser/mcpPromptArgumentPick.js';
 import { IMcpPrompt, IMcpPromptMessage, IMcpServer, IMcpService, McpResourceURI } from '../../../../../mcp/common/mcpTypes.js';
 import { MAX_CHAT_FILE_COMPLETION_RESULTS, searchFilesAndFolders } from '../../../../../search/browser/searchChatContext.js';
@@ -158,7 +161,7 @@ export class SlashCommandCompletions extends Disposable {
 				let forkSupported = false;
 				if (isAgentHostBackedWidget(widget) && slashCommands.some(command => command.command === 'fork')) {
 					try {
-						forkSupported = !!(await this.chatSessionsService.getOrCreateChatSession(sessionResource, _token)).forkSession;
+						forkSupported = !!(await raceTimeout(this.chatSessionsService.getOrCreateChatSession(sessionResource, _token).catch(() => undefined), 250))?.forkSession;
 					} catch (error) {
 						this.logService.error(error, 'Failed to determine whether the chat session supports forking');
 					}
@@ -316,7 +319,10 @@ export class SlashCommandCompletions extends Disposable {
 				}
 
 				const currentSessionType = getChatSessionType(widget.viewModel.model.sessionResource);
-				const promptCommands = await this.harnessService.getSlashCommands(widget.viewModel.model.sessionResource, token);
+				const promptCommands = await raceTimeout(
+					this.harnessService.getSlashCommands(widget.viewModel.model.sessionResource, token).catch(() => []),
+					250,
+				) ?? [];
 				if (promptCommands.length === 0) {
 					return null;
 				}
@@ -404,7 +410,7 @@ export class SlashCommandCompletions extends Disposable {
 	}
 }
 
-Registry.as<IWorkbenchContributionsRegistry>(WorkbenchExtensions.Workbench).registerWorkbenchContribution(SlashCommandCompletions, LifecyclePhase.Eventually);
+Registry.as<IWorkbenchContributionsRegistry>(WorkbenchExtensions.Workbench).registerWorkbenchContribution(SlashCommandCompletions, LifecyclePhase.Restored);
 
 export class AgentCompletions extends Disposable {
 	constructor(
@@ -436,6 +442,10 @@ export class AgentCompletions extends Disposable {
 					return;
 				}
 
+				// A locked engine command is only meaningful at the start of the request.
+				if (widget.lockedAgentId && !agentHostSession && !isEmptyUpToCompletionWord(model, range)) {
+					return;
+				}
 				const usedAgent = this.getCurrentAgentForWidget(widget);
 				if (!usedAgent || usedAgent.command || (agentHostSession && (usedAgent.agent.isCore || usedAgent.agent.isDefault || this.chatSessionsService.getChatSessionContribution(usedAgent.agent.id)))) {
 					// Only one allowed
@@ -722,7 +732,7 @@ export class AgentCompletions extends Disposable {
 		return { label: agentLabel, isDupe };
 	}
 }
-Registry.as<IWorkbenchContributionsRegistry>(WorkbenchExtensions.Workbench).registerWorkbenchContribution(AgentCompletions, LifecyclePhase.Eventually);
+Registry.as<IWorkbenchContributionsRegistry>(WorkbenchExtensions.Workbench).registerWorkbenchContribution(AgentCompletions, LifecyclePhase.Restored);
 
 interface AssignSelectedAgentActionArgs {
 	agent: IChatAgentData;
@@ -958,9 +968,10 @@ export class BuiltinDynamicCompletions extends Disposable {
 		@IEditorService private readonly editorService: IEditorService,
 		@IConfigurationService private readonly configurationService: IConfigurationService,
 		@ICodeEditorService private readonly codeEditorService: ICodeEditorService,
-		@IChatAgentService private readonly chatAgentService: IChatAgentService,
+		@ICommandService private readonly commands: ICommandService,
 		@IInstantiationService private readonly instantiationService: IInstantiationService,
 		@IChatSessionsService private readonly chatSessionsService: IChatSessionsService,
+		@IFileService private readonly fileService: IFileService,
 	) {
 		super();
 
@@ -1017,12 +1028,10 @@ export class BuiltinDynamicCompletions extends Disposable {
 
 			const result: CompletionList = { suggestions: [] };
 
-			// If locked to an agent that doesn't support file attachments, skip
-			if (widget.lockedAgentId) {
-				const agent = this.chatAgentService.getAgent(widget.lockedAgentId);
-				if (agent && !agent.capabilities?.supportsFileAttachments) {
-					return result;
-				}
+			// The widget merges participant and session-provider capabilities. A native
+			// engine can declare file support on the provider alone.
+			if (widget.lockedAgentId && !widget.attachmentCapabilities.supportsFileAttachments) {
+				return result;
 			}
 			await this.addFileAndFolderEntries(widget, result, range, token);
 			return result;
@@ -1030,7 +1039,7 @@ export class BuiltinDynamicCompletions extends Disposable {
 		}, fileWordPattern);
 
 		// Selection completion
-		this.registerVariableCompletions('selection', ({ widget, range }, token) => {
+		this.registerVariableCompletions('selection', async ({ widget, range }, token) => {
 			if (!widget.supportsFileReferences) {
 				return;
 			}
@@ -1050,6 +1059,8 @@ export class BuiltinDynamicCompletions extends Disposable {
 				return;
 			}
 
+			const project = await this.completionProject(widget);
+			if (token.isCancellationRequested || (project && !isEqualOrParent(currentResource, project))) { return; }
 			const typedLeader = range.varWord?.word?.charAt(0) === chatAgentLeader ? chatAgentLeader : chatVariableLeader;
 			const basename = this.labelService.getUriBasenameLabel(currentResource);
 			const text = `${typedLeader}file:${basename}:${currentSelection.startLineNumber}-${currentSelection.endLineNumber}`;
@@ -1077,7 +1088,7 @@ export class BuiltinDynamicCompletions extends Disposable {
 		});
 
 		// Symbol completions
-		this.registerVariableCompletions('symbol', ({ widget, range, position, model }, token) => {
+		this.registerVariableCompletions('symbol', async ({ widget, range, position, model }, token) => {
 			if (!widget.supportsFileReferences) {
 				return null;
 			}
@@ -1085,44 +1096,61 @@ export class BuiltinDynamicCompletions extends Disposable {
 			const result: CompletionList = { suggestions: [] };
 			const range2 = computeCompletionRanges(model, position, new RegExp(`[${escapeForCharClass(chatVariableLeader)}${escapeForCharClass(chatAgentLeader)}][^\\s]*`, 'g'), true);
 			if (range2) {
-				this.addSymbolEntries(widget, result, range2, token);
+				this.addSymbolEntries(widget, await this.completionProject(widget), result, range2, token);
 			}
 
 			return result;
 		}, BuiltinDynamicCompletions.VariableNameDef, true);
 
 		// Session Reference completion
-		const sessionWordPattern = new RegExp(`${chatVariableLeader}[^\\s]*`, 'g');
+		const sessionWordPattern = fileWordPattern;
 		this.registerVariableCompletions('sessionReference', async ({ widget, range }, token) => {
 			if (widget.location !== ChatAgentLocation.Chat) {
 				return;
 			}
 
 			const typedWord = range.varWord?.word ?? '';
-			const sessionPrefix = `${chatVariableLeader}session`;
+			const resource = widget.viewModel?.model.sessionResource;
+			const aexus = resource && isStandaloneAgentSessionResource(resource);
+			const leader = typedWord.startsWith(chatAgentLeader) ? chatAgentLeader : chatVariableLeader;
+			if (leader === chatAgentLeader && !aexus) { return; }
+			const sessionPrefix = `${leader}session`;
 			const result: CompletionList = { suggestions: [] };
 
 			if (typedWord.toLowerCase().startsWith(`${sessionPrefix}:`)) {
-				// User has typed #session: — fetch all sessions and show them inline
-				const allSessions: { title: string; sessionResource: URI; lastMessageDate: number; icon: ThemeIcon }[] = [];
-
-				const sessionProviderFilter = [AgentSessionProviders.Local, AgentSessionProviders.Background, AgentSessionProviders.AgentHostCopilot];
-				for await (const group of this.chatSessionsService.getChatSessionItems(sessionProviderFilter, token)) {
-					if (token.isCancellationRequested) {
-						return;
-					}
-					const providerIcon = getAgentSessionProviderIcon(group.chatSessionType);
-					for (const item of group.items) {
+				// Query only after an explicit session prefix. Bare @ still prioritizes files.
+				const allSessions: { title: string; sessionResource: URI; lastMessageDate: number; icon?: ThemeIcon; iconPath?: ThemeIcon | URI; detail?: string }[] = [];
+				if (aexus) {
+					const entries = await this.commands.executeCommand<{ resource: URI; projectUri: URI; engineId: string; label: string; updated?: number }[]>('aexus.agentEngines.catalog');
+					if (token.isCancellationRequested) { return; }
+					for (const entry of entries ?? []) {
+						const uri = URI.revive(entry.resource);
+						const engine = this.chatSessionsService.getChatSessionContribution(entry.engineId);
 						allSessions.push({
-							title: item.label,
-							sessionResource: item.resource,
-							lastMessageDate: item.timing.lastRequestEnded ?? item.timing.created,
-							icon: item.iconPath ?? providerIcon,
+							iconPath: engine?.icon,
+							title: entry.label.replace(/\s+/g, ' ').trim(), sessionResource: uri, lastMessageDate: entry.updated ?? 0,
+							detail: `${engine?.displayName ?? entry.engineId.replace(/^aexus-/, '')} · ${basename(URI.revive(entry.projectUri))} · ${uri.path.slice(-5)}`,
 						});
+					}
+				} else {
+					const sessionProviderFilter = [AgentSessionProviders.Local, AgentSessionProviders.Background, AgentSessionProviders.AgentHostCopilot];
+					for await (const group of this.chatSessionsService.getChatSessionItems(sessionProviderFilter, token)) {
+						if (token.isCancellationRequested) {
+							return;
+						}
+						const providerIcon = getAgentSessionProviderIcon(group.chatSessionType);
+						for (const item of group.items) {
+							allSessions.push({
+								title: item.label,
+								sessionResource: item.resource,
+								lastMessageDate: item.timing.lastRequestEnded ?? item.timing.created,
+								icon: item.iconPath ?? providerIcon,
+							});
+						}
 					}
 				}
 
-				const currentSessionResource = widget.viewModel?.sessionResource;
+				const currentSessionResource = resource;
 				const filteredSessions = allSessions
 					.filter(s => !currentSessionResource || s.sessionResource.toString() !== currentSessionResource.toString())
 					.sort((a, b) => b.lastMessageDate - a.lastMessageDate);
@@ -1131,8 +1159,10 @@ export class BuiltinDynamicCompletions extends Disposable {
 					const text = `${sessionPrefix}:${session.title}`;
 					const dateStr = new Date(session.lastMessageDate).toLocaleString();
 					result.suggestions.push({
-						label: { label: session.title, description: dateStr },
-						filterText: `${sessionPrefix}:${session.title}`,
+						label: { label: session.title, description: session.detail ?? dateStr },
+						iconPath: session.iconPath,
+						documentation: session.detail ? session.sessionResource.toString() : undefined,
+						filterText: session.detail ? `${text} ${session.detail}` : text,
 						insertText: range.varWord?.endColumn === range.replace.endColumn ? `${text} ` : text,
 						range,
 						kind: CompletionItemKind.Text,
@@ -1151,7 +1181,7 @@ export class BuiltinDynamicCompletions extends Disposable {
 			} else {
 				// User typed # or #s etc — show single #session entry that inserts #session: and re-triggers suggest
 				result.suggestions.push({
-					label: { label: sessionPrefix, description: localize('session.description', 'Attach a chat session') },
+					label: { label: sessionPrefix, description: aexus ? localize('aexus.session.description', 'Reference a session by title and URI') : localize('session.description', 'Attach a chat session') },
 					filterText: sessionPrefix,
 					insertText: `${sessionPrefix}:`,
 					range,
@@ -1161,7 +1191,7 @@ export class BuiltinDynamicCompletions extends Disposable {
 				});
 			}
 			return result;
-		}, sessionWordPattern);
+		}, sessionWordPattern, false, [':']);
 
 		this._register(CommandsRegistry.registerCommand(BuiltinDynamicCompletions.addReferenceCommand, (_services, arg) => {
 			assertType(arg instanceof ReferenceArgument);
@@ -1221,16 +1251,35 @@ export class BuiltinDynamicCompletions extends Disposable {
 		}));
 	}
 
-	private cacheKey?: { key: string; time: number };
+	private sessionInfo?: { resource: URI; request: Promise<{ projectUri: URI; secretary?: boolean } | undefined> };
+
+	private async completionProject(widget: IChatWidget): Promise<URI | undefined> {
+		const resource = widget.viewModel?.model.sessionResource;
+		if (!resource || !isStandaloneAgentSessionResource(resource)) { return; }
+		if (this.sessionInfo?.resource.toString() !== resource.toString()) {
+			const request = this.commands.executeCommand<{ projectUri: URI; secretary?: boolean }>('aexus.agentEngines.info', resource);
+			this.sessionInfo = { resource, request };
+		}
+		const info = await this.sessionInfo.request;
+		if (info?.secretary) {
+			// Resolve the current project on every trigger; the secretary stays open across project switches.
+			return this.instantiationService.invokeFunction(accessor => accessor.get(IAdeProjectsService).selectedProject?.uri);
+		}
+		return URI.revive(info?.projectUri);
+	}
 
 	private async addFileAndFolderEntries(widget: IChatWidget, result: CompletionList, info: { insert: Range; replace: Range; varWord: IWordAtPosition | null }, token: CancellationToken) {
 
 		const typedLeader = info.varWord?.word?.charAt(0) === chatAgentLeader ? chatAgentLeader : chatVariableLeader;
+		if (/^[@#]session:/i.test(info.varWord?.word ?? '')) { return; }
+		const project = await this.completionProject(widget);
+		if (token.isCancellationRequested) { return; }
+		const roots = project ? [project] : this.workspaceContextService.getWorkspace().folders.map(f => f.uri).filter(uri => uri.scheme !== AEXUS_SSH_SCHEME);
 
 		const makeCompletionItem = (resource: URI, kind: FileKind, description?: string, boostPriority?: boolean): CompletionItem => {
 			const basename = this.labelService.getUriBasenameLabel(resource);
 			const text = `${typedLeader}file:${basename}`;
-			const uriLabel = this.labelService.getUriLabel(resource, { relative: true });
+			const uriLabel = (project && relativePath(project, resource)) || this.labelService.getUriLabel(resource, { relative: true });
 			const labelDescription = description
 				? localize('fileEntryDescription', '{0} ({1})', uriLabel, description)
 				: uriLabel;
@@ -1238,8 +1287,8 @@ export class BuiltinDynamicCompletions extends Disposable {
 			const sortText = boostPriority ? ' ' : '!';
 
 			return {
-				label: { label: basename, description: labelDescription },
-				filterText: `${basename} ${typedLeader}${basename} ${uriLabel}`,
+				label: { label: basename, description: labelDescription === basename ? undefined : labelDescription },
+				filterText: `${basename} ${typedLeader}${basename} ${typedLeader}${uriLabel}`,
 				insertText: info.varWord?.endColumn === info.replace.endColumn ? `${text} ` : text,
 				range: info,
 				kind: kind === FileKind.FILE ? CompletionItemKind.File : CompletionItemKind.Folder,
@@ -1268,7 +1317,7 @@ export class BuiltinDynamicCompletions extends Disposable {
 		// always take the last N items
 		for (const [i, item] of this.historyService.getHistory().entries()) {
 			const resource = isDiffEditorInput(item) ? item.modified.resource : item.resource;
-			if (!resource || seen.has(resource) || !this.instantiationService.invokeFunction(accessor => isSupportedChatFileScheme(accessor, resource.scheme))) {
+			if (!resource || (project && !isEqualOrParent(resource, project)) || seen.has(resource) || !this.instantiationService.invokeFunction(accessor => isSupportedChatFileScheme(accessor, resource.scheme))) {
 				// ignore editors without a resource
 				continue;
 			}
@@ -1290,15 +1339,13 @@ export class BuiltinDynamicCompletions extends Disposable {
 			}
 		}
 
-		// SEARCH
-		// use file search when having a pattern
-		if (pattern) {
-
-			const cacheKey = this.updateCacheKey();
-			const workspaces = this.workspaceContextService.getWorkspace().folders.map(folder => folder.uri);
-
-			for (const workspace of workspaces) {
-				const { folders, files } = await searchFilesAndFolders(workspace, pattern, true, token, cacheKey.key, this.configurationService, this.searchService, MAX_CHAT_FILE_COMPLETION_RESULTS);
+		// A virtual SSH folder has no local search provider. Resolve only the typed
+		// path segment, never scan other projects or remote hosts in the background.
+		if (pattern && project?.scheme !== AEXUS_SSH_SCHEME) {
+			for (const workspace of roots) {
+				// File-search cache hits re-filter paths as plain text. These queries
+				// are globs, so reusing the same pattern would drop valid matches.
+				const { folders, files } = await searchFilesAndFolders(workspace, pattern, true, token, undefined, this.configurationService, this.searchService, MAX_CHAT_FILE_COMPLETION_RESULTS);
 				for (const file of files) {
 					if (!seen.has(file)) {
 						result.suggestions.push(makeCompletionItem(file, FileKind.FILE));
@@ -1312,6 +1359,43 @@ export class BuiltinDynamicCompletions extends Disposable {
 					}
 				}
 			}
+		} else if (result.suggestions.length < 12) {
+			const skipNames = new Set(['.git', 'node_modules', '.DS_Store', 'target', 'out', 'out-vscode', 'out-build', '.targets']);
+			const directories = roots.filter(uri => uri.scheme === Schemas.file).slice(0, 8);
+			if (project?.scheme === AEXUS_SSH_SCHEME) {
+				const path = info.varWord?.word.slice(1) ?? '';
+				const directory = joinPath(project, path.slice(0, Math.max(0, path.lastIndexOf('/'))));
+				if (isEqualOrParent(directory, project)) { directories.push(directory); }
+			}
+			const resolved = await Promise.all(directories.map(uri => this.fileService.resolve(uri).catch(() => undefined)));
+			const entries: { resource: URI; kind: FileKind; name: string }[] = [];
+			for (const stat of resolved) {
+				if (token.isCancellationRequested || !stat?.children) {
+					continue;
+				}
+				for (const child of stat.children) {
+					if ((child.name.startsWith('.') && !pattern?.startsWith('.')) || skipNames.has(child.name) || seen.has(child.resource)) {
+						continue;
+					}
+					entries.push({
+						resource: child.resource,
+						kind: child.isDirectory ? FileKind.FOLDER : FileKind.FILE,
+						name: child.name,
+					});
+				}
+			}
+			entries.sort((a, b) => (a.kind === b.kind ? a.name.localeCompare(b.name) : a.kind === FileKind.FILE ? -1 : 1));
+			for (const entry of entries) {
+				if (pattern) {
+					const query = pattern.slice(pattern.lastIndexOf('/') + 1);
+					if (!isPatternInWord(query, 0, query.length, entry.name.toLowerCase(), 0, entry.name.length)) { continue; }
+				}
+				if (result.suggestions.length >= (pattern ? MAX_CHAT_FILE_COMPLETION_RESULTS : 24)) {
+					break;
+				}
+				seen.add(entry.resource);
+				result.suggestions.push(makeCompletionItem(entry.resource, entry.kind));
+			}
 		}
 
 		// mark results as incomplete because further typing might yield
@@ -1319,7 +1403,7 @@ export class BuiltinDynamicCompletions extends Disposable {
 		result.incomplete = true;
 	}
 
-	private addSymbolEntries(widget: IChatWidget, result: CompletionList, info: { insert: Range; replace: Range; varWord: IWordAtPosition | null }, token: CancellationToken) {
+	private addSymbolEntries(widget: IChatWidget, project: URI | undefined, result: CompletionList, info: { insert: Range; replace: Range; varWord: IWordAtPosition | null }, token: CancellationToken) {
 		const timeoutMs = 100;
 		const stopwatch = new StopWatch();
 
@@ -1357,6 +1441,7 @@ export class BuiltinDynamicCompletions extends Disposable {
 
 		const symbolsToAdd: { symbol: DocumentSymbol; uri: URI }[] = [];
 		for (const outlineModel of this.outlineService.getCachedModels()) {
+			if (project && !isEqualOrParent(outlineModel.uri, project)) { continue; }
 			const symbols = outlineModel.asListOfDocumentSymbols();
 			for (const symbol of symbols) {
 				symbolsToAdd.push({ symbol, uri: outlineModel.uri });
@@ -1376,31 +1461,13 @@ export class BuiltinDynamicCompletions extends Disposable {
 		result.incomplete = !!pattern || timedOut;
 	}
 
-	private updateCacheKey() {
-		if (this.cacheKey && Date.now() - this.cacheKey.time > 60000) {
-			this.searchService.clearCache(this.cacheKey.key);
-			this.cacheKey = undefined;
-		}
-
-		if (!this.cacheKey) {
-			this.cacheKey = {
-				key: generateUuid(),
-				time: Date.now()
-			};
-		}
-
-		this.cacheKey.time = Date.now();
-
-		return this.cacheKey;
-	}
-
 	private cmdAddReference(arg: ReferenceArgument) {
 		// invoked via the completion command
 		arg.widget.getContrib<ChatDynamicVariableModel>(ChatDynamicVariableModel.ID)?.addReference(arg.variable);
 	}
 }
 
-Registry.as<IWorkbenchContributionsRegistry>(WorkbenchExtensions.Workbench).registerWorkbenchContribution(BuiltinDynamicCompletions, LifecyclePhase.Eventually);
+Registry.as<IWorkbenchContributionsRegistry>(WorkbenchExtensions.Workbench).registerWorkbenchContribution(BuiltinDynamicCompletions, LifecyclePhase.Restored);
 
 class ToolCompletions extends Disposable {
 
@@ -1508,4 +1575,4 @@ class ToolCompletions extends Disposable {
 	}
 }
 
-Registry.as<IWorkbenchContributionsRegistry>(WorkbenchExtensions.Workbench).registerWorkbenchContribution(ToolCompletions, LifecyclePhase.Eventually);
+Registry.as<IWorkbenchContributionsRegistry>(WorkbenchExtensions.Workbench).registerWorkbenchContribution(ToolCompletions, LifecyclePhase.Restored);

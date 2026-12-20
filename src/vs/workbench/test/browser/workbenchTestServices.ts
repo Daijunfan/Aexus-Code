@@ -61,7 +61,6 @@ import { ContextKeyValue, IContextKeyService } from '../../../platform/contextke
 import { IWorkbenchModeService } from '../../services/workbenchMode/common/workbenchMode.js';
 import { WorkbenchModeService } from '../../services/workbenchMode/browser/workbenchModeService.js';
 import { IProjectNavigationService, ProjectNavigationService } from '../../contrib/files/browser/projectNavigationService.js';
-import { IAetherConnection } from '../../../platform/ade/common/aetherTransport.js';
 import { IAdeProjectsService } from '../../contrib/ade/common/ade.js';
 import { AdeProjectsService } from '../../contrib/ade/browser/adeProjectsService.js';
 import { IProjectTerminalService, ProjectTerminalService } from '../../contrib/terminal/browser/projectTerminalService.js';
@@ -415,9 +414,6 @@ export function workbenchInstantiationService(
 	instantiationService.stub(IDefaultAccountService, DefaultAccountService);
 
 	instantiationService.stub(IProjectNavigationService, disposables.add(instantiationService.createInstance(ProjectNavigationService)));
-	instantiationService.stub(IAetherConnection, {
-		channel: { listen: () => Event.None, call: async <T>() => ({ projects: [], workspaces: [] } as T) },
-	});
 	instantiationService.stub(IAdeProjectsService, disposables.add(instantiationService.createInstance(AdeProjectsService)));
 	instantiationService.stub(IProjectTerminalService, disposables.add(instantiationService.createInstance(ProjectTerminalService)));
 	return instantiationService;

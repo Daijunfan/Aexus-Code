@@ -1149,11 +1149,13 @@ have to be updated for changes to the rules above, or to support more deeply nes
 	height: 16px;
 }
 
+.interactive-item-container .header .aexus-response-avatar .avatar,
 .interactive-item-container.interactive-item-compact .header .avatar {
 	width: 18px;
 	height: 18px;
 }
 
+.interactive-item-container .header .aexus-response-avatar .avatar .icon,
 .interactive-item-container.interactive-item-compact .header .avatar .icon {
 	width: 16px;
 	height: 16px;
@@ -5161,6 +5163,97 @@ have to be updated for changes to the rules above, or to support more deeply nes
 	.request-hover {
 		top: -17px !important;
 	}
+}
+
+.interactive-session .codex-queue:not(:empty) {
+	display: flex;
+	flex-direction: column;
+	gap: 1px;
+	max-height: min(30dvh, 196px);
+	overflow: auto;
+	margin: 0 1px 5px;
+	border-radius: var(--chat-input-radius);
+}
+
+.interactive-session .codex-queue:empty { display: none; }
+.interactive-session .codex-queue-row {
+	display: flex;
+	align-items: center;
+	gap: 4px;
+	flex: none;
+	min-height: 32px;
+	padding: 2px 6px;
+	box-sizing: border-box;
+	border-radius: var(--vscode-cornerRadius-medium, 6px);
+	color: var(--vscode-descriptionForeground);
+	background: color-mix(in srgb, var(--vscode-input-background) 58%, transparent);
+}
+
+.interactive-session .codex-queue-row:is(:hover, :focus-within) { background: var(--vscode-input-background); }
+.interactive-session .codex-queue-row.drop-before { box-shadow: inset 0 2px var(--vscode-focusBorder); }
+.interactive-session .codex-queue-row.drop-after { box-shadow: inset 0 -2px var(--vscode-focusBorder); }
+.interactive-session .codex-queue-row button {
+	height: 24px;
+	min-width: 0;
+	border: 0;
+	border-radius: 5px;
+	padding: 0 3px;
+	background: transparent;
+	color: inherit;
+	cursor: pointer;
+}
+.interactive-session .codex-queue-row button.codicon { flex: 0 0 22px; font-size: 14px; }
+.interactive-session .codex-queue-row button.codicon:hover { background: var(--vscode-toolbar-hoverBackground); color: var(--vscode-foreground); }
+.interactive-session .codex-queue-row .codex-queue-preview {
+	flex: 1;
+	text-align: left;
+	color: var(--vscode-foreground);
+	font: inherit;
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+.interactive-session .codex-queue-row.expanded .codex-queue-preview {
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+	height: auto;
+	max-height: 110px;
+	line-height: 20px;
+	overflow-y: auto;
+}
+.interactive-session .codex-queue-row .chat-codex-steer {
+	flex: none;
+	padding-inline: 8px;
+	font-size: 12px;
+	font-weight: 500;
+	color: var(--vscode-foreground);
+	background: var(--vscode-toolbar-hoverBackground);
+	border-radius: 12px;
+}
+.interactive-session .codex-queue-row .chat-codex-steer:hover { background: var(--vscode-toolbar-activeBackground); }
+.interactive-session .codex-queue-row[aria-busy] { pointer-events: none; opacity: .65; }
+.interactive-session .codex-queue-row > img { object-fit: cover; border-radius: 4px; }
+.interactive-session .codex-queue-row:only-child .codex-queue-grip { display: none; }
+.interactive-session .codex-queue-grip { cursor: grab; touch-action: none; font-size: 13px; opacity: .6; }
+.interactive-session .codex-queue-edit {
+	flex: 1;
+	min-width: 0;
+	font: inherit;
+	color: var(--vscode-input-foreground);
+	background: var(--vscode-input-background);
+	resize: vertical;
+}
+
+.interactive-session .chat-codex-steered {
+	width: fit-content;
+	max-width: 90%;
+	margin: 10px 0 10px auto;
+	padding: 7px 12px;
+	border-radius: 12px 12px 3px 12px;
+	background: var(--vscode-chat-requestBubbleBackground);
+	color: var(--vscode-foreground);
+	overflow-wrap: anywhere;
+	white-space: pre-wrap;
 }
 
 /* Drag handle for reordering pending messages */

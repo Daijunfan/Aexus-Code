@@ -1,0 +1,40 @@
+.monaco-workbench .part.editor .editor-group-container .ade-page-switch {
+	display: inline-flex;
+	flex-shrink: 0;
+	align-items: center;
+	justify-content: center;
+	width: 24px;
+	height: 23px;
+	margin-inline: 3px;
+	padding: 0;
+	border: 0;
+	border-radius: 5px;
+	color: var(--vscode-icon-foreground);
+	background: transparent;
+	font: inherit;
+	cursor: pointer;
+}
+
+.monaco-workbench .part.editor :is(.editor-toolbars, .editor-group-container-toolbar):has(> .ade-page-switch) > :not(.ade-page-switch) {
+	display: none;
+}
+
+.monaco-workbench .part.editor .editor-group-container .ade-page-switch:hover {
+	background: var(--vscode-toolbar-hoverBackground);
+}
+
+.monaco-workbench .part.editor > .content .editor-group-container.empty > .editor-group-container-toolbar:has(> .ade-page-switch) {
+	display: flex;
+	align-items: center;
+	justify-content: flex-end;
+	padding-right: 5px;
+}
+
+.ade-page-retry {
+	display: block;
+	margin: 12px auto;
+	border: none;
+	background: transparent;
+	color: var(--vscode-textLink-foreground);
+	cursor: pointer;
+}

@@ -29,6 +29,11 @@ import { IPathService } from '../../../../../services/path/common/pathService.js
 import { equalsIgnoreCase } from '../../../../../../base/common/strings.js';
 import { IWorkspaceTrustManagementService } from '../../../../../../platform/workspace/common/workspaceTrust.js';
 import { AGENT_HOST_SCHEME } from '../../../../../../platform/agentHost/common/agentHostUri.js';
+import { AEXUS_SSH_SCHEME } from '../../../../../../platform/ade/common/adeCloudHosts.js';
+
+function isNonScannableWorkspaceScheme(scheme: string): boolean {
+	return scheme === AGENT_HOST_SCHEME || scheme === AEXUS_SSH_SCHEME;
+}
 
 /**
  * Maximum recursion depth when traversing subdirectories for instruction files.
@@ -72,12 +77,9 @@ export class PromptFilesLocator {
 	}
 
 	protected getWorkspaceFolders(): readonly IWorkspaceFolder[] {
-		// Agent host workspace folders surface customizations through AHP
-		// (session state + findAgentSkills), not via filesystem scanning.
-		// Including them here would issue a `resourceList` JSON-RPC per
-		// configured location for every nonexistent `.github` / `.claude`
-		// folder on the remote.
-		return this.workspaceService.getWorkspace().folders.filter(f => f.uri.scheme !== AGENT_HOST_SCHEME);
+		// Skip remote virtual workspace folders (agent host and aexus-ssh) so slash/prompt
+		// discovery never stalls issuing sequential RPC/SSH probes per nonexistent folder.
+		return this.workspaceService.getWorkspace().folders.filter(f => !isNonScannableWorkspaceScheme(f.uri.scheme));
 	}
 
 	protected getWorkspaceFolder(resource: URI): IWorkspaceFolder | undefined {
@@ -106,7 +108,7 @@ export class PromptFilesLocator {
 
 	public async getWorkspaceFolderRoots(includeParents: boolean, logger?: Logger, root?: URI): Promise<URI[]> {
 		const workspaceFolders = root
-			? root.scheme === AGENT_HOST_SCHEME ? [] : [{ uri: root }]
+			? isNonScannableWorkspaceScheme(root.scheme) ? [] : [{ uri: root }]
 			: this.getWorkspaceFolders();
 		if (includeParents) {
 			const roots = new ResourceSet();

@@ -361,7 +361,7 @@ export class Menu extends ActionBar {
 	trigger(index: number): void {
 		if (index <= this.viewItems.length && index >= 0) {
 			const item = this.viewItems[index];
-			if (item instanceof SubmenuMenuActionViewItem) {
+			if (item instanceof SubmenuMenuActionViewItem && !(item._action instanceof MenuActionWithSubmenu)) {
 				super.focus(index);
 				item.open(true);
 			} else if (item instanceof BaseMenuActionViewItem) {
@@ -534,9 +534,11 @@ class BaseMenuActionViewItem extends BaseActionViewItem {
 					this.onClick(e);
 				}
 
-				// In all other cases, set timeout to allow context menu cancellation to trigger
-				// otherwise the action will destroy the menu and a second context menu
-				// will still trigger for right click.
+				// A primary click on macOS must transfer focus before the next keystroke.
+				else if (isMacintosh && e.button === 0 && !e.ctrlKey) {
+					queueMicrotask(() => this.onClick(e));
+				}
+				// Defer secondary clicks so they cannot reopen the context menu.
 				else {
 					setTimeout(() => {
 						this.onClick(e);
@@ -583,6 +585,10 @@ class BaseMenuActionViewItem extends BaseActionViewItem {
 
 		// Adds mouse up listener to actually run the action
 		this.runOnceToEnableMouseUp.schedule();
+		if (this.action instanceof MenuActionWithSubmenu) {
+			// Page rows open from a click, after the originating mouseup.
+			this.runOnceToEnableMouseUp.flush();
+		}
 
 		this.updateClass();
 		this.updateLabel();
@@ -773,6 +779,15 @@ class BaseMenuActionViewItem extends BaseActionViewItem {
 	}
 }
 
+/** A normal menu action with additional choices on secondary click or Right Arrow. */
+export class MenuActionWithSubmenu extends SubmenuAction {
+	constructor(private readonly primary: IAction, actions: readonly IAction[]) {
+		super(primary.id, primary.label, actions, primary.class, primary.checked);
+	}
+
+	override async run(): Promise<void> { await this.primary.run(); }
+}
+
 class SubmenuMenuActionViewItem extends BaseMenuActionViewItem {
 	private mysubmenu: Menu | null = null;
 	private submenuContainer: HTMLElement | undefined;
@@ -795,7 +810,7 @@ class SubmenuMenuActionViewItem extends BaseMenuActionViewItem {
 		this.expandDirection = submenuOptions && submenuOptions.expandDirection !== undefined ? submenuOptions.expandDirection : { horizontal: HorizontalDirection.Right, vertical: VerticalDirection.Below };
 
 		this.showScheduler = new RunOnceScheduler(() => {
-			if (this.mouseOver) {
+			if (this.mouseOver && !(this.action instanceof MenuActionWithSubmenu)) {
 				this.cleanupExistingSubmenu(false);
 				this.createSubmenu(false);
 			}
@@ -821,13 +836,27 @@ class SubmenuMenuActionViewItem extends BaseMenuActionViewItem {
 			this.item.tabIndex = 0;
 			this.item.setAttribute('aria-haspopup', 'true');
 			this.updateAriaExpanded('false');
-			this.submenuIndicator = append(this.item, $('span.submenu-indicator' + ThemeIcon.asCSSSelector(Codicon.menuSubmenu)));
-			this.submenuIndicator.setAttribute('aria-hidden', 'true');
+			if (!(this.action instanceof MenuActionWithSubmenu)) {
+				this.submenuIndicator = append(this.item, $('span.submenu-indicator' + ThemeIcon.asCSSSelector(Codicon.menuSubmenu)));
+				this.submenuIndicator.setAttribute('aria-hidden', 'true');
+			}
+		}
+
+		if (this.action instanceof MenuActionWithSubmenu) {
+			this._register(addDisposableListener(this.element, EventType.CONTEXT_MENU, e => {
+				if (this.submenuContainer?.contains(e.target as Node)) { return; }
+				EventHelper.stop(e, true);
+				this.open(true);
+			}, true));
+			// A secondary mouse-up must never also run the primary action.
+			this._register(addDisposableListener(this.element, EventType.MOUSE_UP, e => {
+				if (e.button === 2 || (isMacintosh && e.ctrlKey)) { EventHelper.stop(e, true); }
+			}, true));
 		}
 
 		this._register(addDisposableListener(this.element, EventType.KEY_UP, e => {
 			const event = new StandardKeyboardEvent(e);
-			if (event.equals(KeyCode.RightArrow) || event.equals(KeyCode.Enter)) {
+			if (event.equals(KeyCode.RightArrow) || (event.equals(KeyCode.Enter) && !(this.action instanceof MenuActionWithSubmenu))) {
 				EventHelper.stop(e, true);
 
 				this.createSubmenu(true);
@@ -838,7 +867,7 @@ class SubmenuMenuActionViewItem extends BaseMenuActionViewItem {
 			const event = new StandardKeyboardEvent(e);
 
 			if (getActiveElement() === this.item) {
-				if (event.equals(KeyCode.RightArrow) || event.equals(KeyCode.Enter)) {
+				if (event.equals(KeyCode.RightArrow) || (event.equals(KeyCode.Enter) && !(this.action instanceof MenuActionWithSubmenu))) {
 					EventHelper.stop(e, true);
 				}
 			}
@@ -890,6 +919,11 @@ class SubmenuMenuActionViewItem extends BaseMenuActionViewItem {
 	}
 
 	override onClick(e: EventLike): void {
+		if (this.action instanceof MenuActionWithSubmenu) {
+			super.onClick(e);
+			return;
+		}
+
 		// stop clicking from trying to run an action
 		EventHelper.stop(e, true);
 

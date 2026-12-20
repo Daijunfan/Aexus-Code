@@ -13,13 +13,14 @@ import { ICommandService } from '../../../../../../platform/commands/common/comm
 import { IClipboardService } from '../../../../../../platform/clipboard/common/clipboardService.js';
 import { IFileDialogService, IOpenDialogOptions } from '../../../../../../platform/dialogs/common/dialogs.js';
 import { INotificationService } from '../../../../../../platform/notification/common/notification.js';
-import { IQuickInputService } from '../../../../../../platform/quickinput/common/quickInput.js';
+import { IQuickInputService, IQuickPickItem } from '../../../../../../platform/quickinput/common/quickInput.js';
 import { IWorkspace, IWorkspaceContextService, IWorkspaceFolder } from '../../../../../../platform/workspace/common/workspace.js';
-import { AgentContextValuePick, ClipboardImageContextValuePick, FileContextValuePick, GitHubContextValuePick, shouldShowOpenEditorsContext } from '../../../browser/actions/chatContext.js';
+import { AgentContextValuePick, ClipboardImageContextValuePick, FileContextValuePick, GitHubContextValuePick, SessionReferenceContextPickerPick, shouldShowOpenEditorsContext } from '../../../browser/actions/chatContext.js';
 import { IChatAttachmentResolveService } from '../../../browser/attachments/chatAttachmentResolveService.js';
-import { ChatContextPickService } from '../../../browser/attachments/chatContextPickService.js';
+import { ChatContextPickService, isChatContextPickerPickItem } from '../../../browser/attachments/chatContextPickService.js';
 import { IChatWidget } from '../../../browser/chat.js';
 import { ChatInputPart } from '../../../browser/widget/input/chatInputPart.js';
+import { IChatSessionsService } from '../../../common/chatSessionsService.js';
 import { AUTO_RAW_MODEL_ID, ILanguageModelChatMetadata, ILanguageModelChatMetadataAndIdentifier } from '../../../common/languageModels.js';
 import { IChatRequestVariableEntry } from '../../../common/attachments/chatVariableEntries.js';
 import { IGitRepository, IGitService } from '../../../../git/common/gitService.js';
@@ -537,6 +538,49 @@ suite('ChatContext', () => {
 			],
 			commandRepository: docsRoot,
 		});
+	});
+
+	test('Aexus session attachments use the catalog, exclude self and preserve the selected URI', async () => {
+		const command = new TestCommandService();
+		const current = URI.parse('aexus-codex:/current');
+		const other = URI.parse('aexus-claude:/other-12345678');
+		const projectUri = URI.file('/projects/Example').toJSON();
+		command.result = [
+			{ resource: URI.parse('aexus-codex:/old'), engineId: 'aexus-codex', projectUri, label: 'Old', updated: 1 },
+			{ resource: current.toJSON(), engineId: 'aexus-codex', projectUri, label: 'Current', updated: 3 },
+			{ resource: other.toJSON(), engineId: 'aexus-claude', projectUri, label: ' New\n topic ', updated: 2 },
+		];
+		const picker = new SessionReferenceContextPickerPick(upcastPartial<IChatSessionsService>({
+			getChatSessionContribution: () => upcastPartial<NonNullable<ReturnType<IChatSessionsService['getChatSessionContribution']>>>({ displayName: 'Claude Code', icon: URI.parse('test:/claude.svg') }),
+		}), upcastPartial({}), upcastPartial({}), command);
+		const { picks } = picker.asPicker(upcastPartial<IChatWidget>(widgetWithSession(current)));
+		assert(typeof picks !== 'function');
+		const items = await picks;
+		assert.strictEqual(command.command?.id, 'aexus.agentEngines.catalog');
+		assert.deepStrictEqual(items.map(item => item.label), ['New topic', 'Old']);
+		const first = items[0];
+		assert(isChatContextPickerPickItem(first));
+		const row: IQuickPickItem = first;
+		assert.ok(row.detail?.startsWith('Claude Code · '));
+		assert.ok(row.detail?.endsWith(' · Example'));
+		assert.strictEqual(row.iconPath?.dark.path, '/claude.svg');
+		assert.strictEqual(row.description, '12345678');
+		assert.ok(String(row.tooltip).includes(other.toString()));
+		assert.deepStrictEqual(first.asAttachment(), { kind: 'sessionReference', id: other.toString(), name: 'New topic', value: other });
+	});
+
+	test('non-Aexus session attachments still use the chat session providers', async () => {
+		const command = new TestCommandService();
+		const resource = URI.parse('copilotcli:/other');
+		const picker = new SessionReferenceContextPickerPick(upcastPartial<IChatSessionsService>({
+			async *getChatSessionItems() {
+				yield { chatSessionType: 'copilotcli', items: [{ resource, label: 'Other', timing: { created: 1, lastRequestStarted: undefined, lastRequestEnded: undefined } }] };
+			},
+		}), upcastPartial({}), upcastPartial({}), command);
+		const { picks } = picker.asPicker(upcastPartial<IChatWidget>(widgetWithSession(URI.parse('copilotcli:/current'))));
+		assert(typeof picks !== 'function');
+		assert.deepStrictEqual((await picks).map(item => item.label), ['Other']);
+		assert.strictEqual(command.command, undefined);
 	});
 
 	test('orders sessions before GitHub context picks', () => {

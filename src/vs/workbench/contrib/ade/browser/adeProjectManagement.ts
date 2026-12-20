@@ -25,8 +25,24 @@ import { IWorkbenchEnvironmentService } from '../../../services/environment/comm
 import { IWorkingCopyFileService } from '../../../services/workingCopy/common/workingCopyFileService.js';
 import { IWorkspaceEditingService } from '../../../services/workspaces/common/workspaceEditing.js';
 import { IProjectNavigationService } from '../../files/browser/projectNavigationService.js';
-import { IAdeEditorService, IAdeProject, IAdeProjectsService } from '../common/ade.js';
+import { IAdeProject, IAdeProjectsService } from '../common/ade.js';
 import { IAdeSessionsService } from './adeSessionsService.js';
+
+export async function switchAgentProject(accessor: ServicesAccessor, extensionId: string, target: URI): Promise<void> {
+	const context = accessor.get(IWorkspaceContextService);
+	const projects = accessor.get(IAdeProjectsService);
+	const navigation = accessor.get(IProjectNavigationService);
+	const editing = accessor.get(IWorkspaceEditingService);
+	const uri = removeTrailingPathSeparator(URI.revive(target));
+	const folder = context.getWorkspaceFolder(uri);
+	if (!folder) {
+		await editing.addFolders([{ uri }]);
+	}
+	const project = folder?.uri ?? uri;
+	navigation.selectProject(project);
+	navigation.bindCodingAgentProject(extensionId, project);
+	projects.selectProject(project);
+}
 
 function tryGetService<T>(accessor: ServicesAccessor, identifier: ServiceIdentifier<T>): T | undefined {
 	try {
@@ -98,7 +114,7 @@ export interface IReconcileIdeWorkspaceOptions {
 const workspaceReconcileSequencers = new WeakMap<IAdeProjectsService, Sequencer>();
 
 /**
- * Reconciles the active IDE workspace folders with the authoritative profile project catalog.
+ * Reconciles the active IDE workspace with the shared folder catalog.
  * Serialized per projects service instance so concurrent ADE/IDE mutations never race.
  */
 export async function reconcileIdeWorkspaceWithCatalog(options: IReconcileIdeWorkspaceOptions): Promise<void> {
@@ -148,7 +164,11 @@ export async function reconcileIdeWorkspaceWithCatalog(options: IReconcileIdeWor
 			.filter(folder => !desiredUris.has(uriIdentity.extUri.getComparisonKey(folder.uri)))
 			.map(folder => folder.uri);
 
-		if (toAdd.length === 0 && toRemove.length === 0) {
+		const renamed = currentFolders.filter(folder => {
+			const match = desiredUris.get(uriIdentity.extUri.getComparisonKey(folder.uri));
+			return match && match.name !== folder.name;
+		});
+		if (toAdd.length === 0 && toRemove.length === 0 && !renamed.length) {
 			return;
 		}
 
@@ -172,17 +192,17 @@ export async function reconcileIdeWorkspaceWithCatalog(options: IReconcileIdeWor
 					&& typeof workspaceEditing.createAndEnterWorkspace === 'function'
 				) {
 					const projectWorkspace = joinPath(dirname(environmentService.untitledWorkspacesHome), 'Projects', workspace.id, 'projects.code-workspace');
-					await workspaceEditing.createAndEnterWorkspace(orderedDesired, projectWorkspace).catch(() => { });
+					await workspaceEditing.createAndEnterWorkspace(orderedDesired, projectWorkspace);
 					return;
 				}
 			}
 
-			if (toRemove.length > 0) {
-				await workspaceEditing.removeFolders(toRemove, true).catch(() => { });
+			for (const folder of renamed) {
+				const desired = desiredUris.get(uriIdentity.extUri.getComparisonKey(folder.uri))!;
+				await workspaceEditing.updateFolders(folder.index, 1, [desired], true);
 			}
-			if (toAdd.length > 0) {
-				await workspaceEditing.addFolders(toAdd, true).catch(() => { });
-			}
+			if (toRemove.length > 0) { await workspaceEditing.removeFolders(toRemove, true); }
+			if (toAdd.length > 0) { await workspaceEditing.addFolders(toAdd, true); }
 		};
 
 		if (typeof projects.runWithSuppressedWorkspaceSync === 'function') {
@@ -237,19 +257,12 @@ export async function syncRemoveProjectsFromIdeWorkspace(
 	await workspaceEditing.removeFolders(inWorkspace, true).catch(() => { });
 }
 
-/** Removes one or more workspace folders from both ADE and IDE without deleting files on disk. */
+/** Removing a project updates both lists and keeps its files and sessions. */
 export async function removeProjectsSynchronized(accessor: ServicesAccessor, rawTargets?: URI | readonly URI[]): Promise<URI[]> {
 	const projects = accessor.get(IAdeProjectsService);
-	const editors = accessor.get(IAdeEditorService);
-	const navigation = accessor.get(IProjectNavigationService);
 	const uriIdentity = accessor.get(IUriIdentityService);
 	const quickInput = accessor.get(IQuickInputService);
-	const fileService = tryGetService(accessor, IFileService);
 	const contextService = tryGetService(accessor, IWorkspaceContextService);
-	const workspaceEditing = tryGetService(accessor, IWorkspaceEditingService);
-	const environmentService = tryGetService(accessor, IWorkbenchEnvironmentService);
-	const dialogs = tryGetService(accessor, IDialogService);
-	const sessions = tryGetService(accessor, IAdeSessionsService);
 
 	const targets = await resolveTargetProjectUris(
 		rawTargets,
@@ -258,7 +271,7 @@ export async function removeProjectsSynchronized(accessor: ServicesAccessor, raw
 		contextService,
 		quickInput,
 		uriIdentity,
-		localize('adeSelectProjectToRemove', "Select a workspace folder to remove"),
+		localize('adeSelectProjectToRemove', "Select a project to remove"),
 	);
 	if (targets.length === 0) {
 		return [];
@@ -266,41 +279,6 @@ export async function removeProjectsSynchronized(accessor: ServicesAccessor, raw
 
 	const actuallyRemoved: URI[] = [];
 	for (const targetUri of targets) {
-		const folderPages = projects.getProjectPagesForFolder(targetUri);
-		const projectAgents = projects.agents.filter(agent => uriIdentity.extUri.isEqual(agent.projectUri, targetUri));
-		if (dialogs && folderPages.length > 0) {
-			const projectName = projects.getProjectName(targetUri);
-			const confirm = await dialogs.confirm({
-				type: 'warning',
-				message: localize('adeConfirmRemoveFolderWithPages', "Remove folder '{0}' and its {1} Project page(s)?", projectName, folderPages.length),
-				detail: localize(
-					'adeConfirmRemoveFolderWithPagesDetail',
-					"Removing this folder will close and remove {0} Project page(s) and {1} employee session(s) mounted under it. Source files on disk are kept.",
-					folderPages.length,
-					projectAgents.length,
-				),
-				primaryButton: localize('adeConfirmRemoveProjectBtn', "&&Remove Folder"),
-			});
-			if (!confirm.confirmed) {
-				continue;
-			}
-		}
-		for (const member of projectAgents) {
-			if (member.session) {
-				const rawHost = member.host?.trim();
-				const hostAlias = rawHost
-					? (rawHost.toLowerCase() === 'local' ? undefined : rawHost)
-					: (member.projectUri.scheme === AEXUS_SSH_SCHEME ? member.projectUri.authority : undefined);
-				await sessions?.stop?.(member.session, hostAlias ? { hostAlias } : undefined).catch(() => undefined);
-			}
-		}
-		for (const page of folderPages) {
-			await editors.closeProjectPageEditors(page.projectId);
-		}
-		await editors.closeAgents(projectAgents);
-		if (navigation.focusedProject && uriIdentity.extUri.isEqual(navigation.focusedProject.uri, targetUri)) {
-			navigation.goHome();
-		}
 		if (projects.removeWorkspaceFolderAsync) {
 			await projects.removeWorkspaceFolderAsync(targetUri);
 		} else {
@@ -309,9 +287,6 @@ export async function removeProjectsSynchronized(accessor: ServicesAccessor, raw
 		actuallyRemoved.push(targetUri);
 	}
 
-	if (actuallyRemoved.length > 0) {
-		await reconcileIdeWorkspaceWithCatalog({ projects, contextService, workspaceEditing, environmentService, fileService, uriIdentity });
-	}
 	return actuallyRemoved;
 }
 
@@ -371,7 +346,6 @@ export async function deleteProjectsWithModePrompt(
 	options?: { readonly permanent?: boolean },
 ): Promise<void> {
 	const projects = accessor.get(IAdeProjectsService);
-	const editors = accessor.get(IAdeEditorService);
 	const sessions = accessor.get(IAdeSessionsService);
 	const navigation = accessor.get(IProjectNavigationService);
 	const uriIdentity = accessor.get(IUriIdentityService);
@@ -403,15 +377,10 @@ export async function deleteProjectsWithModePrompt(
 	for (const targetUri of targets) {
 		const wsFolder = contextService?.getWorkspace().folders.find(folder => uriIdentity.extUri.isEqual(folder.uri, targetUri));
 		const projectName = wsFolder?.name ?? projects.getProjectName(targetUri);
-		const folderPages = projects.getProjectPagesForFolder(targetUri);
-		const projectAgents = projects.agents.filter(agent => uriIdentity.extUri.isEqual(agent.projectUri, targetUri));
 		const canUseTrash = !options?.permanent
 			&& fileService.hasCapability(targetUri, FileSystemProviderCapabilities.Trash)
 			&& Boolean(configurationService.getValue<boolean>('files.enableTrash'));
 
-		const sessionLine = folderPages.length > 0
-			? localize('deleteFolderPagesLine', "Project pages in this folder: {0} ({1} employee session(s))", folderPages.length, projectAgents.length)
-			: localize('deleteProjectNoSessionLine', "No ADE Project pages in this folder; engine history will still be checked.");
 		const displayTarget = formatProjectDisplayPath(targetUri);
 		const filesEffect = canUseTrash
 			? localize('deleteFilesTrashDesc', "Moves '{0}' to Trash on disk", displayTarget)
@@ -426,10 +395,9 @@ export async function deleteProjectsWithModePrompt(
 				message: localize('adeDeleteProjectPromptMessage', "How would you like to delete folder '{0}'?", projectName),
 				detail: [
 					displayTarget,
-					sessionLine,
 					'',
-					localize('adeDeleteOptionSessions', "• Delete All Sessions: Deletes all Project pages and Coding Agent sessions for this folder and removes it from ADE and IDE (files on disk are kept)."),
-					localize('adeDeleteOptionBoth', "• Delete Sessions and Files: Deletes all Project pages and sessions, {0}, and removes it from ADE and IDE.", filesEffect),
+					localize('adeDeleteOptionSessions', "• Delete All Sessions: Deletes all Coding Agent sessions for this folder and removes it from ADE (files on disk are kept)."),
+					localize('adeDeleteOptionBoth', "• Delete Sessions and Files: Deletes all sessions, {0}, and removes it from ADE and IDE.", filesEffect),
 				].join('\n'),
 				buttons: [
 					{
@@ -452,7 +420,6 @@ export async function deleteProjectsWithModePrompt(
 				message: localize('ideDeleteProjectPromptMessage', "How would you like to delete folder '{0}'?", projectName),
 				detail: [
 					displayTarget,
-					sessionLine,
 					'',
 					localize('ideDeleteOptionFiles', "• Delete All Files: {0} and removes it from IDE and ADE (Coding Agent session histories are kept).", filesEffect),
 					localize('ideDeleteOptionBoth', "• Delete All Files and Sessions: {0}, deletes all Coding Agent sessions for this folder, and removes it from IDE and ADE.", filesEffect),
@@ -499,23 +466,6 @@ export async function deleteProjectsWithModePrompt(
 			}
 		}
 
-		// Always stop active runs and close open editors first; defer irreversible session deletion until
-		// after disk deletion succeeds so canceling or failing disk deletion never wipes sessions!
-		for (const member of projectAgents) {
-			if (member.session) {
-				const rawHost = member.host?.trim();
-				const hostAlias = rawHost
-					? (rawHost.toLowerCase() === 'local' ? undefined : rawHost)
-					: (member.projectUri.scheme === AEXUS_SSH_SCHEME ? member.projectUri.authority : undefined);
-				await sessions.stop?.(member.session, hostAlias ? { hostAlias } : undefined).catch(() => undefined);
-			}
-		}
-
-		for (const page of folderPages) {
-			await editors.closeProjectPageEditors(page.projectId);
-		}
-		await editors.closeAgents(projectAgents);
-
 		if (shouldDeleteFiles) {
 			const deletedOk = await deleteProjectFolderOnDisk(
 				targetUri,
@@ -532,15 +482,10 @@ export async function deleteProjectsWithModePrompt(
 		}
 
 		if (shouldDeleteSessions) {
-			for (const member of projectAgents) {
-				if (member.session) {
-					await sessions.delete(member.session).catch(() => { });
-				}
-			}
-			await sessions.deleteProjectSessions?.(targetUri).catch(() => 0);
+			await sessions.deleteProjectSessions?.(targetUri);
 		}
 
-		if (navigation.focusedProject && uriIdentity.extUri.isEqual(navigation.focusedProject.uri, targetUri)) {
+		if (sourceMode === 'ide' && navigation.focusedProject && uriIdentity.extUri.isEqual(navigation.focusedProject.uri, targetUri)) {
 			navigation.goHome();
 		}
 		if (projects.removeWorkspaceFolderAsync) {
@@ -551,7 +496,7 @@ export async function deleteProjectsWithModePrompt(
 		removedUris.push(targetUri);
 	}
 
-	if (removedUris.length > 0) {
-		await reconcileIdeWorkspaceWithCatalog({ projects, contextService, workspaceEditing, environmentService, fileService, uriIdentity });
+	if (sourceMode === 'ide' && removedUris.length > 0) {
+		await syncRemoveProjectsFromIdeWorkspace(removedUris, contextService, workspaceEditing, environmentService, uriIdentity);
 	}
 }

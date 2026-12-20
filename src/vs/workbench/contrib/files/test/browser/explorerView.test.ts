@@ -8,6 +8,7 @@ import { DeferredPromise, timeout } from '../../../../../base/common/async.js';
 import { Emitter, Event } from '../../../../../base/common/event.js';
 import { ensureNoDisposablesAreLeakedInTestSuite, toResource } from '../../../../../base/test/common/utils.js';
 import { ExplorerItem } from '../../common/explorerModel.js';
+import { IAdeSessionsService } from '../../../ade/browser/adeSessionsService.js';
 import { ExplorerView, getContext, shouldPreserveWorkspaceNameCase } from '../../browser/views/explorerView.js';
 import { listInvalidItemForeground } from '../../../../../platform/theme/common/colorRegistry.js';
 import { CompressedNavigationController, ExplorerDataSource, ExplorerFindProvider, FileDragAndDrop, FilesFilter, FilesRenderer, FileSorter, ICompressedNavigationController } from '../../browser/views/explorerViewer.js';
@@ -106,6 +107,7 @@ suite('Files - ExplorerView', () => {
 				onDidChangeLocation: Event.None,
 				getViewLocationById: () => ViewContainerLocation.Sidebar,
 			});
+			instantiationService.stub(IAdeSessionsService, { onDidChangeSessions: Event.None });
 			instantiationService.stub(IExplorerService, {
 				roots: [root],
 				registerView: () => { },

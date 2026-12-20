@@ -12,7 +12,7 @@ import { KeyCode } from '../../../base/common/keyCodes.js';
 import { IConfigurationService } from '../../configuration/common/configuration.js';
 import { HoverAction, HoverPosition, HoverWidget as BaseHoverWidget, getHoverAccessibleViewHint } from '../../../base/browser/ui/hover/hoverWidget.js';
 import { Widget } from '../../../base/browser/ui/widget.js';
-import { AnchorAlignment, AnchorPosition } from '../../../base/browser/ui/contextview/contextview.js';
+import { AnchorAlignment, AnchorPosition, getPickerAnchor } from '../../../base/browser/ui/contextview/contextview.js';
 import { IMarkdownRendererService } from '../../markdown/browser/markdownRenderer.js';
 import { isMarkdownString } from '../../../base/common/htmlContent.js';
 import { localize } from '../../../nls.js';
@@ -49,6 +49,7 @@ export class HoverWidget extends Widget implements IHoverWidget {
 	private readonly _hoverContainer: HTMLElement;
 	private readonly _target: IHoverTarget;
 	private readonly _clippingElement: HTMLElement | undefined;
+	private readonly _anchorElement: HTMLElement | undefined;
 	private readonly _anchorAlignment: AnchorAlignment;
 	private readonly _linkHandler: ((url: string) => void) | undefined;
 
@@ -125,6 +126,7 @@ export class HoverWidget extends Widget implements IHoverWidget {
 
 		this._target = 'targetElements' in options.target ? options.target : new ElementHoverTarget(options.target);
 		this._clippingElement = options.position?.clippingElement;
+		this._anchorElement = options.position?.anchorElement;
 		this._anchorAlignment = options.position?.anchorAlignment ?? AnchorAlignment.LEFT;
 
 		if (options.style) {
@@ -390,7 +392,7 @@ export class HoverWidget extends Widget implements IHoverWidget {
 		};
 
 		const targetBounds = this._target.targetElements.map(e => getZoomAccountedBoundingClientRect(e));
-		let { top, right, bottom, left } = targetBounds[0];
+		let { top, right, bottom, left } = this._anchorElement ? getZoomAccountedBoundingClientRect(this._anchorElement) : targetBounds[0];
 		if (this._clippingElement) {
 			const clip = getZoomAccountedBoundingClientRect(this._clippingElement);
 			const visible = {
@@ -402,6 +404,15 @@ export class HoverWidget extends Widget implements IHoverWidget {
 			// Keep the whole target when none of it is visible
 			if (visible.left <= visible.right && visible.top <= visible.bottom) {
 				({ top, right, bottom, left } = visible);
+			}
+		}
+		const field = getPickerAnchor(this._target.targetElements[0]);
+		const bounds = field && getZoomAccountedBoundingClientRect(field);
+		if (bounds) {
+			this._hover.containerDomNode.style.maxWidth = Math.max(1, bounds.right - bounds.left - 4) + 'px';
+			if (!this._anchorElement) {
+				top = bounds.top - 6;
+				bottom = bounds.bottom + 6;
 			}
 		}
 		const width = right - left;
@@ -458,6 +469,9 @@ export class HoverWidget extends Widget implements IHoverWidget {
 
 		this.computeXCordinate(targetRect);
 		this.computeYCordinate(targetRect);
+		if (bounds) {
+			this._x = Math.max(bounds.left, Math.min(this._x, bounds.right - this._hover.containerDomNode.offsetWidth));
+		}
 
 		if (this._hoverPointer) {
 			// reset

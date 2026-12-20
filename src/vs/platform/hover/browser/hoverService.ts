@@ -10,7 +10,7 @@ import { IHoverService } from './hover.js';
 import { IContextMenuService } from '../../contextview/browser/contextView.js';
 import { IInstantiationService } from '../../instantiation/common/instantiation.js';
 import { HoverWidget } from './hoverWidget.js';
-import { ContextView, ContextViewDOMPosition, IDelegate } from '../../../base/browser/ui/contextview/contextview.js';
+import { ContextView, ContextViewDOMPosition, getPickerAnchor, IDelegate } from '../../../base/browser/ui/contextview/contextview.js';
 import { Disposable, DisposableStore, IDisposable, toDisposable } from '../../../base/common/lifecycle.js';
 import { addDisposableListener, EventType, getActiveElement, isAncestorOfActiveElement, isAncestor, getWindow, isHTMLElement, isEditableElement } from '../../../base/browser/dom.js';
 import { IKeybindingService } from '../../keybinding/common/keybinding.js';
@@ -379,6 +379,15 @@ export class HoverService extends Disposable implements IHoverService {
 
 	private _showHover(result: ICreateHoverResult, options: IHoverOptions, focus?: boolean) {
 		const { hover, lastFocusedElementBeforeOpen, store } = result;
+		// Moving a field under a stationary pointer during layout can start a
+		// delayed tooltip after the field's picker has already taken focus.
+		const trigger = isHTMLElement(options.target) ? options.target : options.target.targetElements[0];
+		if (!focus && getPickerAnchor(trigger) && getActiveElement()?.closest('.quick-input-widget, .action-widget')) {
+			hover.dispose();
+			store.dispose();
+			return;
+		}
+
 
 		// Check if the target is inside an existing hover (nesting scenario)
 		const containingHoverIndex = this._getContainingHoverIndex(options.target);

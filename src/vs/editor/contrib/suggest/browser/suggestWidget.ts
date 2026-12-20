@@ -116,6 +116,7 @@ export class SuggestWidget implements IDisposable {
 	private _completionModel?: CompletionModel;
 	private _cappedHeight?: { wanted: number; capped: number };
 	private _forceRenderingAbove: boolean = false;
+	private _anchor?: HTMLElement;
 	private _explainMode: boolean = false;
 	private _measureContext?: CanvasRenderingContext2D | null;
 	private _fitContentWidth?: { model: CompletionModel; width: number };
@@ -809,6 +810,14 @@ export class SuggestWidget implements IDisposable {
 			}
 			return;
 		}
+		// A fixed overflow widget can be hosted outside the editor's pane. Keep
+		// suggestions aligned with their input even when the caret moves or wraps.
+		if (this._anchor) {
+			const rect = this._anchor.getBoundingClientRect();
+			const node = this.element.domNode;
+			node.style.left = rect.left + 'px';
+			node.style.top = (position === ContentWidgetPositionPreference.ABOVE ? rect.top - node.offsetHeight - 6 : rect.bottom + 6) + 'px';
+		}
 		if (this._state === State.Empty || this._state === State.Loading) {
 			// no special positioning when widget isn't showing list
 			return;
@@ -836,7 +845,9 @@ export class SuggestWidget implements IDisposable {
 		}
 
 		let height = size.height;
-		let width = size.width;
+		const anchor = this._anchor?.getBoundingClientRect();
+		const maxWidth = anchor ? Math.max(0, Math.floor(anchor.width) - info.borderHeight) : bodyBox.width - info.borderHeight - 2 * info.horizontalPadding;
+		let width = Math.min(size.width, maxWidth);
 
 		// status bar
 		this._status.element.style.height = `${info.itemHeight}px`;
@@ -844,19 +855,15 @@ export class SuggestWidget implements IDisposable {
 		if (this._state === State.Empty || this._state === State.Loading) {
 			// showing a message only
 			height = info.itemHeight + info.borderHeight;
-			width = info.defaultSize.width / 2;
+			width = Math.min(info.defaultSize.width / 2, maxWidth);
 			this.element.enableSashes(false, false, false, false);
 			this.element.minSize = this.element.maxSize = new dom.Dimension(width, height);
-			this._contentWidget.setPreference(ContentWidgetPositionPreference.BELOW);
+			this._contentWidget.setPreference(anchor && anchor.top > height + 6 ? ContentWidgetPositionPreference.ABOVE : ContentWidgetPositionPreference.BELOW);
 
 		} else {
 			// showing items
 
 			// width math
-			const maxWidth = bodyBox.width - info.borderHeight - 2 * info.horizontalPadding;
-			if (width > maxWidth) {
-				width = maxWidth;
-			}
 			let preferredWidth = this._completionModel ? this._completionModel.stats.pLabelLen * info.typicalHalfwidthCharacterWidth : width;
 
 			if (this.editor.getOption(EditorOption.suggest).fitWidthToDetails && this._completionModel && !this._persistedSize.restore()) {
@@ -872,9 +879,9 @@ export class SuggestWidget implements IDisposable {
 			const minHeight = info.itemHeight + info.statusBarHeight;
 			const editorBox = dom.getDomNodePagePosition(this.editor.getDomNode());
 			const cursorBox = this.editor.getScrolledVisiblePosition(this.editor.getPosition());
-			const cursorBottom = editorBox.top + cursorBox.top + cursorBox.height;
+			const cursorBottom = anchor?.bottom ?? editorBox.top + cursorBox.top + cursorBox.height;
 			const maxHeightBelow = Math.min(bodyBox.height - cursorBottom - info.verticalPadding, fullHeight);
-			const availableSpaceAbove = editorBox.top + cursorBox.top - info.verticalPadding;
+			const availableSpaceAbove = (anchor?.top ?? editorBox.top + cursorBox.top) - info.verticalPadding;
 			const maxHeightAbove = Math.min(availableSpaceAbove, fullHeight);
 			let maxHeight = Math.min(Math.max(maxHeightAbove, maxHeightBelow) + info.borderHeight, fullHeight);
 
@@ -891,8 +898,8 @@ export class SuggestWidget implements IDisposable {
 				height = maxHeight;
 			}
 
-			const forceRenderingAboveRequiredSpace = 150;
-			if ((height > maxHeightBelow && maxHeightAbove > maxHeightBelow) || (this._forceRenderingAbove && availableSpaceAbove > forceRenderingAboveRequiredSpace)) {
+			const forceRenderingAboveRequiredSpace = anchor ? minHeight : 150;
+			if ((height > maxHeightBelow && maxHeightAbove > maxHeightBelow) || ((anchor || this._forceRenderingAbove) && availableSpaceAbove > forceRenderingAboveRequiredSpace)) {
 				this._contentWidget.setPreference(ContentWidgetPositionPreference.ABOVE);
 				this.element.enableSashes(true, true, false, false);
 				maxHeight = maxHeightAbove;
@@ -903,7 +910,7 @@ export class SuggestWidget implements IDisposable {
 			}
 			this.element.preferredSize = new dom.Dimension(preferredWidth, info.defaultSize.height);
 			this.element.maxSize = new dom.Dimension(maxWidth, maxHeight);
-			this.element.minSize = new dom.Dimension(220, minHeight);
+			this.element.minSize = new dom.Dimension(Math.min(220, maxWidth), minHeight);
 
 			// Know when the height was capped to fit and remember
 			// the wanted height for later. This is required when going
@@ -1011,7 +1018,19 @@ export class SuggestWidget implements IDisposable {
 		this._storageService.store('expandSuggestionDocs', value, StorageScope.PROFILE, StorageTarget.USER);
 	}
 
-	forceRenderingAbove() {
+	forceRenderingAbove(anchor?: HTMLElement) {
+		if (anchor && !this._anchor) {
+			this._anchor = anchor;
+			// Resizing the window can move a fixed-width sidebar without
+			// changing the dimensions of the editor inside it.
+			const relayout = () => {
+				if (this._state !== State.Hidden) {
+					this._layout(this._persistedSize.restore());
+				}
+			};
+			this._disposables.add(this.editor.onDidLayoutChange(relayout));
+			this._disposables.add(dom.addDisposableListener(dom.getWindow(anchor), dom.EventType.RESIZE, relayout));
+		}
 		if (!this._forceRenderingAbove) {
 			this._forceRenderingAbove = true;
 			this._layout(this._persistedSize.restore());

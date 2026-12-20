@@ -33,15 +33,22 @@ perf.mark('code/didLoadMainBundle');
 // Enable portable support
 const portable = configurePortable(product);
 
+// Isolated UI runs have no login keychain. Keep their secrets in memory and
+// never ask macOS to create a keychain for a temporary test home.
+const hiddenWindow = process.env['AEXUS_HIDDEN_WINDOW'] === '1';
+if (hiddenWindow && !process.argv.includes('--use-inmemory-secretstorage')) {
+	process.argv.push('--use-inmemory-secretstorage');
+}
 const args = parseCLIArgs();
 // Configure static command line arguments
 perf.mark('code/willConfigureCommandlineSwitches');
 const argvConfig = configureCommandlineSwitchesSync(args);
-if (process.env['AEXUS_HIDDEN_WINDOW'] === '1') {
+if (hiddenWindow) {
 	if (!app.commandLine.hasSwitch('password-store')) {
 		app.commandLine.appendSwitch('password-store', 'basic');
 	}
 	if (process.platform === 'darwin') {
+		app.commandLine.appendSwitch('use-mock-keychain');
 		app.setActivationPolicy?.('accessory');
 		app.dock?.hide();
 		app.whenReady().then(() => {

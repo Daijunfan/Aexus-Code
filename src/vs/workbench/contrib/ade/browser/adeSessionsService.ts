@@ -4,20 +4,28 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { CancellationToken } from '../../../../base/common/cancellation.js';
-import { Event } from '../../../../base/common/event.js';
+import { Emitter, Event } from '../../../../base/common/event.js';
+import { IDisposable } from '../../../../base/common/lifecycle.js';
 import { Schemas } from '../../../../base/common/network.js';
-import { joinPath } from '../../../../base/common/resources.js';
+import { isEqual, joinPath } from '../../../../base/common/resources.js';
 import { ThemeIcon } from '../../../../base/common/themables.js';
 import { URI } from '../../../../base/common/uri.js';
 import { localize } from '../../../../nls.js';
 import { AEXUS_SSH_SCHEME } from '../../../../platform/ade/common/adeCloudHosts.js';
 import { ADE_REGISTERED_ENGINES } from '../../../../platform/ade/common/adeModels.js';
 import { ICommandService } from '../../../../platform/commands/common/commands.js';
-import { createDecorator } from '../../../../platform/instantiation/common/instantiation.js';
+import { EditorActivation } from '../../../../platform/editor/common/editor.js';
+import { createDecorator, IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
 import { isDark } from '../../../../platform/theme/common/theme.js';
 import { IThemeService } from '../../../../platform/theme/common/themeService.js';
 import { IUriIdentityService } from '../../../../platform/uriIdentity/common/uriIdentity.js';
+import { EditorInput } from '../../../common/editor/editorInput.js';
+import { IEditorGroup, IEditorGroupsService } from '../../../services/editor/common/editorGroupsService.js';
+import { IEditorService } from '../../../services/editor/common/editorService.js';
 import { IExtensionService } from '../../../services/extensions/common/extensions.js';
+import { nativeSessionResource, openNativeEditor } from './adeNativeEditor.js';
+import { IChatWidgetService } from '../../chat/browser/chat.js';
+import { ChatEditorInput } from '../../chat/browser/widgetHosts/editor/chatEditorInput.js';
 import { IChatSessionItem, IChatSessionsService } from '../../chat/common/chatSessionsService.js';
 import { IAdeSession, isStandaloneAgentSessionResource, normalizeAdeShortEngineId } from '../common/ade.js';
 
@@ -43,10 +51,162 @@ export interface IAdeEngineProbeResult {
 }
 
 export interface IAdeEngineSession extends IAdeSession {
+	readonly nativeId?: string;
+	readonly provisional?: boolean;
+	readonly running?: boolean;
+	readonly waiting?: boolean;
+	readonly externalTurn?: boolean;
+	readonly parentId?: string;
+	readonly model?: string;
+	readonly agentName?: string;
+	readonly taskId?: string;
+	readonly nativePending?: boolean;
+	readonly wakeAt?: number;
+	readonly secretary?: boolean;
+	readonly customLabel?: boolean;
+	readonly titlePending?: boolean;
 	readonly projectUri: URI;
 	readonly label: string;
 	readonly updated?: number;
 	readonly parentResource?: URI;
+}
+
+// Include the distinguishing suffix even for two sessions with the same title and project.
+export function sessionDeletionTarget(session: Pick<IAdeEngineSession, 'nativeId' | 'resource' | 'projectUri'> & { engineName: string }, host?: string): string {
+	const id = session.nativeId || session.resource.path;
+	return [session.engineName, host, '#' + id.slice(-8)].filter(Boolean).join(' · ') + '\n' + session.projectUri.path;
+}
+
+// A deferred category tab and its native editor represent the same session.
+export function sessionKey(input: EditorInput): string | undefined {
+	if (input.resource?.scheme === 'aexus-page-tab') { return input.resource.query; }
+	return (input instanceof ChatEditorInput ? input.sessionResource : nativeSessionResource(input))?.toString();
+}
+
+export function isGroupOnCurrentPage(group: IEditorGroup): boolean {
+	return !(group as { readonly pageHidden?: boolean }).pageHidden;
+}
+
+/**
+ * Editors backed by third-party single-instance panels (WebviewInput / CustomEditor)
+ * cannot be duplicated across groups without losing sync or duplicating webviews.
+ * Shared-surface editors (AdeExtensionWebviewEditorInput, RemoteAgentInput, ChatEditorInput)
+ * natively share a single live surface/model across multiple pages.
+ */
+export function isSingletonSessionEditor(editor: EditorInput): boolean {
+	if (editor instanceof ChatEditorInput) { return false; }
+	const typeId = editor.typeId;
+	return typeId !== 'workbench.input.adePageTab'
+		&& typeId !== 'workbench.input.adeExtensionWebview'
+		&& typeId !== 'workbench.input.adeRemote';
+}
+
+export function findSessionInGroups(groups: readonly IEditorGroup[], key: string): { group: IEditorGroup; editor: EditorInput } | undefined {
+	let placeholder: { group: IEditorGroup; editor: EditorInput } | undefined;
+	for (const group of groups) {
+		for (const editor of group.editors) {
+			if (sessionKey(editor) !== key) { continue; }
+			if (editor.typeId !== 'workbench.input.adePageTab') {
+				return { group, editor };
+			}
+			placeholder ??= { group, editor };
+		}
+	}
+	return placeholder;
+}
+
+export async function borrowSingletonSessionEditor(
+	instantiation: IInstantiationService,
+	sourceGroup: IEditorGroup,
+	existing: EditorInput,
+	targetGroup: IEditorGroup,
+	session: Pick<IAdeEngineSession, 'resource' | 'label'> & Partial<IAdeEngineSession>,
+	targetIndex?: number,
+): Promise<boolean> {
+	const sourceIndex = sourceGroup.getIndexOfEditor(existing);
+	if (sourceIndex < 0) { return false; }
+	const wasActive = sourceGroup.activeEditor === existing;
+
+	let fullSession: IAdeEngineSession;
+	if (session.projectUri && session.engineId) {
+		fullSession = session as IAdeEngineSession;
+	} else {
+		const info = await instantiation.invokeFunction(accessor => accessor.get(ICommandService).executeCommand<Partial<IAdeEngineSession> | undefined>('aexus.agentEngines.info', session.resource)).catch(() => undefined);
+		fullSession = {
+			...info,
+			...session,
+			resource: session.resource,
+			label: session.label || info?.label || existing.getName(),
+			engineId: session.engineId || info?.engineId || session.resource.scheme,
+			projectUri: session.projectUri ?? (info?.projectUri ? URI.revive(info.projectUri) : URI.from({ scheme: Schemas.file, path: '/' })),
+		};
+	}
+
+	const { AdePageTab } = await import('./adePageTab.js');
+	if (sourceGroup.getIndexOfEditor(existing) < 0) { return false; }
+	const currentSourceIndex = sourceGroup.getIndexOfEditor(existing);
+	const placeholder = instantiation.createInstance(AdePageTab, fullSession);
+	// Insert placeholder BEFORE moving so a single-tab split group on the hidden page is never disposed.
+	await sourceGroup.openEditor(placeholder, {
+		index: currentSourceIndex,
+		pinned: true,
+		inactive: true,
+		preserveFocus: true,
+		activation: EditorActivation.PRESERVE,
+	});
+	sourceGroup.moveEditor(existing, targetGroup, { index: targetIndex, pinned: true });
+	if (wasActive && sourceGroup.getIndexOfEditor(placeholder) >= 0) {
+		await sourceGroup.openEditor(placeholder, {
+			pinned: true,
+			preserveFocus: true,
+			activation: EditorActivation.PRESERVE,
+		});
+	}
+	return true;
+}
+
+export async function openAgentSessionInEditor(
+	instantiation: IInstantiationService,
+	editors: IEditorService,
+	session: Pick<IAdeEngineSession, 'resource' | 'label'> & Partial<IAdeEngineSession>,
+	sessions: IAdeSessionsService | undefined,
+	isCurrent?: () => boolean,
+): Promise<void> {
+	const groupsService = instantiation.invokeFunction(accessor => {
+		try { return accessor.get(IEditorGroupsService); } catch { return undefined; }
+	});
+	const allGroups = groupsService?.groups ?? [];
+	const currentPageGroups = allGroups.filter(isGroupOnCurrentPage);
+	const hiddenPageGroups = allGroups.filter(group => !isGroupOnCurrentPage(group));
+
+	// Only the page loader should turn an existing placeholder into a native editor.
+	if (!isCurrent && isStandaloneAgentSessionResource(session.resource)) {
+		const key = session.resource.toString();
+		// 1. If already open on the current page, reveal it right here without duplicating.
+		const onCurrentPage = findSessionInGroups(currentPageGroups, key);
+		if (onCurrentPage) {
+			await onCurrentPage.group.openEditor(onCurrentPage.editor, { pinned: true });
+			return;
+		}
+		// 2. If a single-instance third-party panel is open on a hidden page, hand it off to
+		//    the current page while leaving a lightweight AdePageTab in its original slot.
+		const onHiddenPage = findSessionInGroups(hiddenPageGroups, key);
+		if (onHiddenPage && isSingletonSessionEditor(onHiddenPage.editor) && groupsService?.activeGroup) {
+			if (await borrowSingletonSessionEditor(instantiation, onHiddenPage.group, onHiddenPage.editor, groupsService.activeGroup, session)) {
+				return;
+			}
+		}
+	}
+	if (sessions?.openNativeEditor && isStandaloneAgentSessionResource(session.resource)
+		&& await sessions.openNativeEditor(session.resource.scheme, session.projectUri, session, isCurrent)) { return; }
+	if (isCurrent && !isCurrent()) { return; }
+	const existingChat = currentPageGroups
+		.flatMap(g => g.editors)
+		.find((editor): editor is ChatEditorInput => editor instanceof ChatEditorInput && isEqual(editor.sessionResource, session.resource));
+	const input = existingChat
+		?? instantiation.createInstance(ChatEditorInput, session.resource, { title: { preferred: session.label } });
+	if (session.customLabel) { input.setTitleOverride(session.label); }
+	await editors.openEditor(input, { pinned: true });
 }
 
 export interface IAdeLiveProcessEntry {
@@ -56,7 +216,11 @@ export interface IAdeLiveProcessEntry {
 }
 
 export interface IAdeLiveStatusResponse {
+	readonly recentUpdates?: Readonly<Record<string, number>>;
 	readonly runningResources?: readonly string[];
+	readonly runningSessions?: readonly IAdeEngineSession[];
+	readonly waitingResources?: readonly string[];
+	readonly waitingSessions?: readonly IAdeEngineSession[];
 	readonly openedResources?: readonly string[];
 	readonly liveProcesses?: readonly IAdeLiveProcessEntry[];
 }
@@ -77,7 +241,17 @@ export const IAdeSessionsService = createDecorator<IAdeSessionsService>('adeSess
 
 export interface IAdeSessionsService {
 	readonly _serviceBrand: undefined;
+	openNativeEditor?(engine: string, project?: URI, target?: Pick<IAdeEngineSession, 'resource'> & Partial<IAdeEngineSession>, isCurrent?: () => boolean): Promise<boolean>;
 	readonly onDidChangeEngines: Event<void>;
+	readonly onDidChangeSessions: Event<void>;
+	readonly onDidUpdateActivity?: Event<readonly IAdeEngineSession[]>;
+	readonly onDidDeleteSession?: Event<URI>;
+	getSessionTitle?(resource: URI): string | undefined;
+	readonly onDidChangeSessionTitle?: Event<URI>;
+	readonly onDidRenameSession?: Event<{ resource: URI; label: string }>;
+	catalog(): Promise<IAdeEngineSession[]>;
+	secretary(engineId: string, fresh?: boolean, resume?: string): Promise<IAdeEngineSession>;
+	secretaries(): Promise<readonly (IAdeEngineSession & { current: boolean })[]>;
 	getIcon(engineId: string): URI | ThemeIcon | undefined;
 	getEngineName(engineId: string): string;
 	getEngines(projectUri?: URI, options?: { readonly forceRefresh?: boolean }): Promise<readonly IAdeEngine[]>;
@@ -89,7 +263,7 @@ export interface IAdeSessionsService {
 	fastLocalScan?(options?: { readonly maxPerEngine?: number; readonly timeoutMs?: number }): Promise<readonly IAdeEngineSession[] | undefined>;
 	fastScanHost?(hostAlias: string, options?: { readonly maxPerEngine?: number; readonly timeoutMs?: number; readonly forceProbe?: boolean }): Promise<IAdeFastScanHostResponse | undefined>;
 	getHistory?(resource: URI): Promise<IAdeSessionHistoryResponse | undefined>;
-	rename(session: IAdeSession, label: string): Promise<void>;
+	rename(session: IAdeSession, label: string): Promise<void | 'pending'>;
 	delete(session: IAdeSession): Promise<void>;
 	stop?(session: IAdeSession, options?: { readonly hostAlias?: string }): Promise<void>;
 	deleteProjectSessions?(projectUri: URI): Promise<number>;
@@ -107,7 +281,7 @@ interface IBuiltinEngine {
 }
 
 function isSupportedContributionType(type: string): boolean {
-	if (type === 'local' || type === 'openai-codex' || type === 'aether-session') {
+	if (type === 'local' || type === 'openai-codex') {
 		return false;
 	}
 	if (type.startsWith('aexus-')) {
@@ -120,6 +294,31 @@ function isSupportedContributionType(type: string): boolean {
 /** Adapts engine-owned sessions to the ADE catalog without owning transcripts or engine configuration. */
 export class AdeSessionsService implements IAdeSessionsService {
 	declare readonly _serviceBrand: undefined;
+	private readonly deleted = new Emitter<URI>();
+	readonly onDidDeleteSession = this.deleted.event;
+	private readonly renamed = new Emitter<{ resource: URI; label: string }>();
+	readonly onDidRenameSession = this.renamed.event;
+	private readonly titleChanged = new Emitter<URI>();
+	readonly onDidChangeSessionTitle = this.titleChanged.event;
+	private readonly pendingTitles = new Map<string, { label: string }>();
+	private titleRevision = 0;
+	private readonly titles = new Map<string, string>();
+	private readonly activity = new Emitter<readonly IAdeEngineSession[]>();
+	readonly onDidUpdateActivity = this.activity.event;
+	private readonly visibleEditorsListener: IDisposable;
+	private readonly restored = new WeakSet<ChatEditorInput>();
+
+	openNativeEditor(engine: string, project?: URI, target?: Pick<IAdeEngineSession, 'resource'> & Partial<IAdeEngineSession>, isCurrent?: () => boolean): Promise<boolean> {
+		return openNativeEditor(this.instantiation, engine, project, target, isCurrent);
+	}
+
+	dispose(): void {
+		this.visibleEditorsListener.dispose();
+		this.activity.dispose();
+		this.deleted.dispose();
+		this.renamed.dispose();
+		this.titleChanged.dispose();
+	}
 
 	constructor(
 		@IChatSessionsService private readonly sessions: IChatSessionsService,
@@ -127,7 +326,78 @@ export class AdeSessionsService implements IAdeSessionsService {
 		@IExtensionService private readonly extensions: IExtensionService,
 		@IUriIdentityService private readonly identity: IUriIdentityService,
 		@IThemeService private readonly themeService: IThemeService,
-	) { }
+		@IEditorService private readonly editors: IEditorService,
+		@IInstantiationService private readonly instantiation: IInstantiationService,
+	) {
+		// IDE and ADE restore independent editor groups. A tab may reappear
+		// with its serialized title after a rename in the other mode.
+		this.visibleEditorsListener = editors.onDidVisibleEditorsChange(() => this.syncTitles());
+		this.syncTitles();
+	}
+
+	getSessionTitle(resource: URI): string | undefined {
+		const key = resource.toString();
+		return this.pendingTitles.get(key)?.label ?? this.titles.get(key);
+	}
+
+	private async restoreNativeEditor(input: ChatEditorInput, resource: URI): Promise<void> {
+		const groupId = this.editors.activeEditorPane?.group.id;
+		const info = await this.commands.executeCommand<IAdeEngineSession>('aexus.agentEngines.info', resource);
+		if (!info || info.secretary || !info.nativeId || ![Schemas.file, AEXUS_SSH_SCHEME].includes(info.projectUri.scheme) || this.editors.activeEditor !== input) { return; }
+		const widget = this.instantiation.invokeFunction(a => a.get(IChatWidgetService)).getWidgetBySessionResource(resource);
+		const busy = () => input.isDirty() || widget?.getInput() || widget?.viewModel?.model.requestInProgress.get() || widget?.viewModel?.model.getPendingRequests().length;
+		if (busy()) { return; }
+		await this.openNativeEditor(resource.scheme, URI.revive(info.projectUri), { ...info, resource });
+		const transferred = info.projectUri.scheme === AEXUS_SSH_SCHEME
+			? this.editors.activeEditor === input
+			: isEqual(nativeSessionResource(this.editors.activeEditor), resource);
+		if (transferred && groupId !== undefined && !busy()) {
+			await this.editors.closeEditor({ editor: input, groupId });
+		}
+	}
+
+	private syncTitles(): void {
+		const active = this.editors.activeEditor;
+		if (active instanceof ChatEditorInput && active.sessionResource && isStandaloneAgentSessionResource(active.sessionResource)
+			&& active.options.restoredTitle && !this.restored.has(active)) {
+			this.restored.add(active);
+			void this.restoreNativeEditor(active, active.sessionResource).catch(error => console.warn('Cannot restore native editor', error));
+		}
+		for (const editor of this.editors.editors) {
+			if (editor instanceof ChatEditorInput && editor.sessionResource) {
+				const title = this.titles.get(editor.sessionResource.toString());
+				if (title) { editor.setTitleOverride(title); }
+			}
+		}
+	}
+
+	get onDidChangeSessions(): Event<void> {
+		return Event.map(this.sessions.onDidChangeSessionItems, () => undefined);
+	}
+
+	async catalog(): Promise<IAdeEngineSession[]> {
+		const revision = this.titleRevision;
+		const rows = await this.commands.executeCommand<IAdeEngineSession[]>('aexus.agentEngines.catalog');
+		for (const session of rows ?? []) {
+			const key = URI.revive(session.resource).toString();
+			// A scan started before a save must not overwrite the confirmed title.
+			if (session.customLabel && (revision === this.titleRevision || !this.titles.has(key))) { this.titles.set(key, session.label); }
+		}
+		this.syncTitles();
+		return (rows ?? []).map(s => ({ ...s, resource: URI.revive(s.resource), projectUri: URI.revive(s.projectUri) }))
+			.sort((a, b) => (b.updated ?? 0) - (a.updated ?? 0));
+	}
+
+	async secretaries(): Promise<readonly (IAdeEngineSession & { current: boolean })[]> {
+		const rows = await this.commands.executeCommand<Array<IAdeEngineSession & { current: boolean }>>('aexus.agentEngines.secretaries');
+		return (rows ?? []).map(s => ({ ...s, resource: URI.revive(s.resource), projectUri: URI.revive(s.projectUri) }));
+	}
+
+	async secretary(engineId: string, fresh = false, resume?: string): Promise<IAdeEngineSession> {
+		const session = await this.commands.executeCommand<IAdeEngineSession>('aexus.agentEngines.secretary', this.normalizeEngineId(engineId), fresh, resume);
+		if (!session) { throw new Error('Secretary unavailable'); }
+		return { ...session, resource: URI.revive(session.resource), projectUri: URI.revive(session.projectUri) };
+	}
 
 	get onDidChangeEngines(): Event<void> {
 		return Event.any(
@@ -295,13 +565,13 @@ export class AdeSessionsService implements IAdeSessionsService {
 		const resolvedEngine = this.normalizeEngineId(engineId);
 		if (resolvedEngine.startsWith('aexus-')) {
 			const attached = await this.commands.executeCommand<IAdeEngineSession>('aexus.agentEngines.attach', resolvedEngine, nativeId, projectUri);
-			if (!attached) {
+			if (!attached || attached.secretary || attached.parentResource || (projectUri && !this.identity.extUri.isEqual(URI.revive(attached.projectUri), projectUri))) {
 				throw new Error(localize('engineSessionNotAttached', "Could not attach conversation {0}.", nativeId));
 			}
-			return { ...attached, resource: URI.revive(attached.resource), parentResource: URI.revive(attached.parentResource), projectUri: URI.revive(attached.projectUri) };
+			return { ...attached, resource: URI.revive(attached.resource), projectUri: URI.revive(attached.projectUri) };
 		}
 		const items = await this.list(resolvedEngine, projectUri);
-		const found = items.find(item => item.resource.path.endsWith(`/${nativeId}`) || item.resource.toString().includes(nativeId));
+		const found = items.find(item => item.resource.path.endsWith(`/${nativeId}`) || item.resource.toString() === nativeId);
 		if (!found) {
 			throw new Error(localize('engineSessionNotAttached', "Could not attach conversation {0}.", nativeId));
 		}
@@ -328,7 +598,13 @@ export class AdeSessionsService implements IAdeSessionsService {
 	}
 
 	async getLiveStatus(): Promise<IAdeLiveStatusResponse | undefined> {
-		return this.commands.executeCommand<IAdeLiveStatusResponse>('aexus.agentEngines.liveStatus').catch(() => undefined);
+		const live = await this.commands.executeCommand<IAdeLiveStatusResponse>('aexus.agentEngines.liveStatus').catch(() => undefined);
+		if (!live) { return undefined; }
+		const revive = (s: IAdeEngineSession) => ({ ...s, resource: URI.revive(s.resource), parentResource: URI.revive(s.parentResource), projectUri: URI.revive(s.projectUri) });
+		const runningSessions = live.runningSessions?.map(revive);
+		const waitingSessions = live.waitingSessions?.map(revive);
+		this.activity.fire([...(runningSessions ?? []), ...(waitingSessions ?? [])]);
+		return { ...live, runningSessions, waitingSessions };
 	}
 
 	async fastLocalScan(options?: { readonly maxPerEngine?: number; readonly timeoutMs?: number }): Promise<readonly IAdeEngineSession[] | undefined> {
@@ -369,16 +645,40 @@ export class AdeSessionsService implements IAdeSessionsService {
 		return this.commands.executeCommand<IAdeSessionHistoryResponse>('aexus.agentEngines.history', resource).catch(() => undefined);
 	}
 
-	async rename(session: IAdeSession, label: string): Promise<void> {
-		if (isStandaloneAgentSessionResource(session.resource)) {
-			await this.commands.executeCommand('aexus.agentEngines.rename', session.resource, label);
+	async rename(session: IAdeSession, label: string): Promise<void | 'pending'> {
+		label = label.trim();
+		// Show the latest submission while the engine saves the title.
+		const key = session.resource.toString();
+		const pending = { label };
+		this.pendingTitles.set(key, pending);
+		this.titleChanged.fire(session.resource);
+		try {
+			const result = isStandaloneAgentSessionResource(session.resource) && await this.commands.executeCommand<boolean | 'pending'>('aexus.agentEngines.rename', session.resource, label);
+			if (result !== true && result !== 'pending') {
+				throw new Error(localize('adeRenameFailed', "The engine did not rename this conversation."));
+			}
+			this.titleRevision++;
+			this.titles.set(key, label);
+			this.syncTitles();
+			this.renamed.fire({ resource: session.resource, label });
+			if (result === 'pending') { return result; }
+		} finally {
+			if (this.pendingTitles.get(key) === pending) {
+				this.pendingTitles.delete(key);
+				this.titleChanged.fire(session.resource);
+			}
 		}
 	}
 
 	async delete(session: IAdeSession): Promise<void> {
-		if (isStandaloneAgentSessionResource(session.resource)) {
-			await this.commands.executeCommand('aexus.agentEngines.delete', session.resource);
+		if (!isStandaloneAgentSessionResource(session.resource) || await this.commands.executeCommand<boolean>('aexus.agentEngines.delete', session.resource) !== true) {
+			throw new Error(localize('adeDeleteFailed', "The engine did not delete this conversation."));
 		}
+		this.titles.delete(session.resource.toString());
+		this.deleted.fire(session.resource);
+		const matches = this.editors.getEditors(0 /* EditorsOrder.MOST_RECENTLY_ACTIVE */).filter(({ editor }) =>
+			sessionKey(editor) === session.resource.toString());
+		if (matches.length) { await this.editors.closeEditors(matches); }
 	}
 
 	async stop(session: IAdeSession, options?: { readonly hostAlias?: string }): Promise<void> {
@@ -392,7 +692,9 @@ export class AdeSessionsService implements IAdeSessionsService {
 			return 0;
 		}
 		await this.extensions.whenInstalledExtensionsRegistered();
-		return (await this.commands.executeCommand<number>('aexus.agentEngines.deleteProjectSessions', projectUri).catch(() => 0)) ?? 0;
+		const count = await this.commands.executeCommand<number>('aexus.agentEngines.deleteProjectSessions', projectUri);
+		if (count === undefined) { throw new Error(localize('adeDeleteProjectFailed', "The engine did not confirm deletion of the project conversations.")); }
+		return count;
 	}
 
 	async getSessionInfo(session: IAdeSession): Promise<{ nativeId?: string; provisional?: boolean; unmaterialized?: boolean; engine?: string } | undefined> {

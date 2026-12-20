@@ -29,6 +29,7 @@ const OVERLAY_DEFINITIONS: ReadonlyArray<{ className: string; type: BrowserOverl
 	{ className: 'monaco-modal-editor-block', type: BrowserOverlayType.Dialog },
 	{ className: 'notifications-center', type: BrowserOverlayType.Notification },
 	{ className: 'notification-toast-container', type: BrowserOverlayType.Notification },
+	{ className: 'aexus-work-view', type: BrowserOverlayType.Unknown },
 	{ className: 'spotlight-overlay', type: BrowserOverlayType.Unknown },
 	{ className: 'part-grid-motion', type: BrowserOverlayType.Unknown },
 	// Context view is very generic, so treat the content as unknown
@@ -57,6 +58,7 @@ export const IBrowserOverlayManager = createDecorator<IBrowserOverlayManager>('b
 export interface IBrowserOverlayInfo {
 	type: BrowserOverlayType;
 	rect: IDomNodePagePosition;
+	isToast?: boolean;
 }
 
 export interface IBrowserOverlayManager {
@@ -287,7 +289,8 @@ export class BrowserOverlayManager extends Disposable implements IBrowserOverlay
 				if (elementAtPoint && overlay.element.contains(elementAtPoint)) {
 					overlappingOverlays.push({
 						type: overlay.type,
-						rect: overlayRect
+						rect: overlayRect,
+						isToast: overlay.element.classList.contains('notification-toast-container'),
 					});
 				}
 			}

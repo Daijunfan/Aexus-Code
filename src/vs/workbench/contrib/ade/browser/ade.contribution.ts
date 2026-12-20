@@ -6,11 +6,18 @@
 import './ade.css';
 import './adeColors.js';
 import './adeOmniJump.js';
-import './aexusWorktreeService.js';
+import './adeControl.js';
+import { AdePages } from './adePages.js';
+import { AdePageTab, AdePageTabPane, AdePageTabSerializer } from './adePageTab.js';
+import { RunOnceScheduler } from '../../../../base/common/async.js';
 import { Codicon } from '../../../../base/common/codicons.js';
 import { KeyCode, KeyMod } from '../../../../base/common/keyCodes.js';
-import { Disposable } from '../../../../base/common/lifecycle.js';
+import { Disposable, DisposableStore } from '../../../../base/common/lifecycle.js';
 import { basename, removeTrailingPathSeparator } from '../../../../base/common/resources.js';
+import { mainWindow } from '../../../../base/browser/window.js';
+import { isWeb } from '../../../../base/common/platform.js';
+import { IWorkbenchLayoutService, Parts } from '../../../services/layout/browser/layoutService.js';
+import { openNativeEditor } from './adeNativeEditor.js';
 import { URI } from '../../../../base/common/uri.js';
 import { localize, localize2 } from '../../../../nls.js';
 import { Action2, IAction2Options, MenuId, MenuRegistry, registerAction2 } from '../../../../platform/actions/common/actions.js';
@@ -18,49 +25,50 @@ import {
 	formatProjectDisplayPath,
 	IAdeCloudHostBackendService,
 } from '../../../../platform/ade/common/adeCloudHosts.js';
-import { CommandsRegistry } from '../../../../platform/commands/common/commands.js';
+import { CommandsRegistry, ICommandService } from '../../../../platform/commands/common/commands.js';
+import { ADE_MODEL_PRICING_OVERRIDES_CONFIG_KEY, ADE_MODEL_PRICING_OVERRIDES_JSON_SCHEMA } from '../../../../platform/ade/common/adeModelPricing.js';
 import { ConfigurationTarget, IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
 import { ConfigurationScope, Extensions as ConfigurationExtensions, IConfigurationRegistry } from '../../../../platform/configuration/common/configurationRegistry.js';
-import { ContextKeyExpr } from '../../../../platform/contextkey/common/contextkey.js';
-import { IFileService } from '../../../../platform/files/common/files.js';
+import { IExtensionStorageService } from '../../../../platform/extensionManagement/common/extensionStorage.js';
+import { ContextKeyExpr, IContextKeyService } from '../../../../platform/contextkey/common/contextkey.js';
 import { SyncDescriptor } from '../../../../platform/instantiation/common/descriptors.js';
 import { InstantiationType, registerSingleton } from '../../../../platform/instantiation/common/extensions.js';
 import { IInstantiationService, ServicesAccessor } from '../../../../platform/instantiation/common/instantiation.js';
 import { KeybindingsRegistry, KeybindingWeight } from '../../../../platform/keybinding/common/keybindingsRegistry.js';
-import { INotificationService } from '../../../../platform/notification/common/notification.js';
-import { IQuickInputService } from '../../../../platform/quickinput/common/quickInput.js';
-import { Registry } from '../../../../platform/registry/common/platform.js';
+import { IFileService } from '../../../../platform/files/common/files.js';
 import { IUriIdentityService } from '../../../../platform/uriIdentity/common/uriIdentity.js';
 import { IWorkspaceContextService } from '../../../../platform/workspace/common/workspace.js';
+import { IHostService } from '../../../services/host/browser/host.js';
+import { IExtensionService } from '../../../services/extensions/common/extensions.js';
+import { IWorkbenchEnvironmentService } from '../../../services/environment/common/environmentService.js';
+import { IWorkspaceEditingService } from '../../../services/workspaces/common/workspaceEditing.js';
+import { INotificationService, NotificationPriority, NotificationsFilter, Severity } from '../../../../platform/notification/common/notification.js';
+import { IQuickInputService } from '../../../../platform/quickinput/common/quickInput.js';
+import { Registry } from '../../../../platform/registry/common/platform.js';
 import { EditorPaneDescriptor, IEditorPaneRegistry } from '../../../browser/editor.js';
 import { ViewPaneContainer } from '../../../browser/parts/views/viewPaneContainer.js';
 import { WorkspaceFolderCountContext } from '../../../common/contextkeys.js';
 import { IWorkbenchContribution, registerWorkbenchContribution2, WorkbenchPhase } from '../../../common/contributions.js';
-import { EditorExtensions, IEditorFactoryRegistry } from '../../../common/editor.js';
+import { EditorCloseContext, EditorExtensions, GroupModelChangeKind, IEditorFactoryRegistry } from '../../../common/editor.js';
 import { Extensions, IViewContainersRegistry, IViewsRegistry, ViewContainerLocation } from '../../../common/views.js';
-import { IWorkbenchEnvironmentService } from '../../../services/environment/common/environmentService.js';
 import { IStatusbarEntry, IStatusbarEntryAccessor, IStatusbarService, StatusbarAlignment } from '../../../services/statusbar/browser/statusbar.js';
 import { IViewsService } from '../../../services/views/common/viewsService.js';
-import { IWorkbenchModeService, WorkbenchModeContext, WorkbenchModeViewContainers } from '../../../services/workbenchMode/common/workbenchMode.js';
-import { IWorkspaceEditingService } from '../../../services/workspaces/common/workspaceEditing.js';
-import { ChatSessionStatus, IChatSessionsService } from '../../chat/common/chatSessionsService.js';
+import { WorkbenchModeContext, WorkbenchModeViewContainers } from '../../../services/workbenchMode/common/workbenchMode.js';
 import { DELETE_ROOT_FOLDER_COMMAND_ID } from '../../files/browser/fileConstants.js';
 import {
 	ADE_ACTIVE_SESSIONS_VIEW_ID,
 	ADE_ADD_CLOUD_PROJECT_COMMAND_ID,
 	ADE_ADD_PROJECT_FOLDER_COMMAND_ID,
 	ADE_CLOUD_HOSTS_MANAGE_COMMAND_ID,
-	ADE_CREATE_PROJECT_PAGE_COMMAND_ID,
+
 	ADE_DELETE_PROJECT_COMMAND_ID,
-	ADE_DELETE_PROJECT_PAGE_COMMAND_ID,
+
 	ADE_IMPORT_VSCODE_CLOUD_HOSTS_COMMAND_ID,
-	ADE_INSPECTOR_CONTAINER_ID,
-	ADE_OPEN_PROJECT_PAGE_COMMAND_ID,
+
 	ADE_PROJECTS_VIEW_ID,
 	ADE_REMOVE_PROJECT_COMMAND_ID,
 	ADE_RENAME_PROJECT_COMMAND_ID,
-	ADE_RENAME_PROJECT_PAGE_COMMAND_ID,
-	IAdeAgent,
+
 	IAdeEditorService,
 	IAdeProjectsService,
 } from '../common/ade.js';
@@ -86,26 +94,20 @@ import {
 	AdeEditorService,
 } from './adeEditorService.js';
 import { AEXUS_COMPLETION_CHIME_CONFIG_KEY } from './adeOmniJump.js';
-import {
-	AdeEngineeringEditorInput,
-	AdeEngineeringEditorSerializer,
-} from './aetherEngineeringInput.js';
-import { AetherEngineeringPane } from './aetherEngineeringPane.js';
 import { AdeActiveSessionsViewPane, registerAdeActiveSessionsActions } from './adeActiveSessionsView.js';
-import { deleteProjectsWithModePrompt, reconcileIdeWorkspaceWithCatalog, removeProjectsSynchronized } from './adeProjectManagement.js';
+import { deleteProjectsWithModePrompt, reconcileIdeWorkspaceWithCatalog, removeProjectsSynchronized, switchAgentProject } from './adeProjectManagement.js';
 import { AdeProjectsService } from './adeProjectsService.js';
 import {
 	AdeProjectsView,
-	confirmAndDeleteAdeProjectPage,
-	promptRenameAdeProjectPage,
-	resolveTargetProjectPageId,
 } from './adeProjectsView.js';
 import {
 	AdeExtensionWebviewEditorInput,
 	AdeExtensionWebviewEditorPane,
 	AdeExtensionWebviewEditorSerializer,
 } from './adeSessionEditor.js';
-import { AdeSessionsService, IAdeSessionsService } from './adeSessionsService.js';
+import { IEditorGroup, IEditorGroupsService } from '../../../services/editor/common/editorGroupsService.js';
+import { IEditorService } from '../../../services/editor/common/editorService.js';
+import { AdeSessionsService, findSessionInGroups, IAdeEngineSession, IAdeSessionsService, isGroupOnCurrentPage, openAgentSessionInEditor, sessionKey } from './adeSessionsService.js';
 import { registerAdeInspectorMultiDiffContributions } from './adeProjectMultiDiffSourceResolver.js';
 import { registerAdeTelemetryHudContribution } from './adeTelemetryHudContribution.js';
 
@@ -169,6 +171,39 @@ export function registerAction2Safe(ctor: { new(): Action2 }): void {
 }
 
 registerSingleton(IAdeProjectsService, AdeProjectsService, InstantiationType.Delayed);
+CommandsRegistry.registerCommand('_aexus.switchAgentProject', switchAgentProject);
+CommandsRegistry.registerCommand('_aexus.openAntigravityConversation', async (accessor, nativeId: string) => {
+	const editors = accessor.get(IEditorService);
+	const groups = accessor.get(IEditorGroupsService);
+	const sessions = accessor.get(IAdeSessionsService);
+	const instantiation = accessor.get(IInstantiationService);
+	const notifications = accessor.get(INotificationService);
+	const commands = accessor.get(ICommandService);
+	try {
+		const resource = URI.from({ scheme: 'aexus-antigravity', path: '/' + nativeId });
+		const match = findSessionInGroups(groups.groups.filter(isGroupOnCurrentPage), resource.toString());
+		if (match) {
+			// The plugin's own history and + button can change the conversation
+			// inside a retained tab. Newly resolved views navigate in showSurface.
+			const existing = match.editor;
+			if (existing instanceof AdeExtensionWebviewEditorInput) { existing.refreshDraftTitle(); }
+			const retained = existing instanceof AdeExtensionWebviewEditorInput && existing.surface.overlay;
+			await match.group.openEditor(existing, { pinned: true });
+			if (retained && editors.activeEditor === existing && existing.surface.overlay === retained) {
+				await commands.executeCommand('antigravity.openConversation', nativeId);
+			}
+			return;
+		}
+		const info = await commands.executeCommand<IAdeEngineSession>('aexus.agentEngines.info', resource);
+		if (!info || info.nativeId !== nativeId || info.projectUri.scheme !== 'file' || info.secretary) {
+			notifications.warn(adeBi('Antigravity conversation not found on this device.', '未在本机找到这条 Antigravity 会话。'));
+			return;
+		}
+		await openAgentSessionInEditor(instantiation, editors, { ...info, resource, projectUri: URI.revive(info.projectUri) }, sessions);
+	} catch (error) {
+		notifications.error(error instanceof Error ? error : String(error));
+	}
+});
 registerSingleton(IAdeEditorService, AdeEditorService, InstantiationType.Delayed);
 registerSingleton(IAdeSessionsService, AdeSessionsService, InstantiationType.Delayed);
 registerSingleton(IAdeContextDropService, AdeContextDropService, InstantiationType.Delayed);
@@ -177,14 +212,16 @@ class AdeEditorContribution extends Disposable implements IWorkbenchContribution
 	static readonly ID = 'workbench.contrib.adeEditor';
 
 	constructor(
-		@IAdeEditorService editors: IAdeEditorService,
 		@IAdeProjectsService projects: IAdeProjectsService,
-		@IChatSessionsService sessions: IChatSessionsService,
-		@IWorkspaceContextService contextService: IWorkspaceContextService,
-		@IUriIdentityService uriIdentity: IUriIdentityService,
-		@IFileService fileService: IFileService,
-		@IInstantiationService instantiationService: IInstantiationService,
 		@IConfigurationService configurationService: IConfigurationService,
+		@IWorkspaceContextService contextService: IWorkspaceContextService,
+		@IWorkspaceEditingService workspaceEditing: IWorkspaceEditingService,
+		@IWorkbenchEnvironmentService environmentService: IWorkbenchEnvironmentService,
+		@IFileService fileService: IFileService,
+		@IUriIdentityService uriIdentity: IUriIdentityService,
+		@IEditorService editors: IEditorService,
+		@ICommandService commands: ICommandService,
+		@INotificationService notifications: INotificationService,
 	) {
 		super();
 		setAdeDisplayLanguageOverride(configurationService.getValue<string>(ADE_DISPLAY_LANGUAGE_CONFIG_KEY));
@@ -193,75 +230,50 @@ class AdeEditorContribution extends Disposable implements IWorkbenchContribution
 				setAdeDisplayLanguageOverride(configurationService.getValue<string>(ADE_DISPLAY_LANGUAGE_CONFIG_KEY));
 			}
 		}));
-		this._register(sessions.onDidChangeSessionItems(delta => {
-			for (const item of delta.addedOrUpdated ?? []) {
-				const status = item.status === ChatSessionStatus.InProgress
-					? 'working'
-					: item.status === ChatSessionStatus.NeedsInput
-						? 'pending'
-						: 'idle';
-				projects.syncSessionItem(item.resource, { label: item.label, status }, editors.isSessionActive(item.resource));
+		// Antigravity delivers its toast through the webview. Once closed,
+		// follow only the turn that was running at the time of the close.
+		const closed = new Map<string, { id: string; turn?: string; label: string }>();
+		const check = this._register(new RunOnceScheduler(async () => {
+			for (const [key, entry] of closed) {
+				const row = await commands.executeCommand<{ turn: string; status: string; title: string; pending: number }>(
+					'_aexus.antigravityTurn', entry.id).catch(() => undefined);
+				if (this._store.isDisposed || closed.get(key) !== entry) { continue; }
+				if (row?.turn && (!entry.turn || row.turn === entry.turn)
+					&& (row.status === 'CASCADE_RUN_STATUS_RUNNING' || row.status === 'CASCADE_RUN_STATUS_BUSY')) {
+					entry.turn = row.turn;
+					continue;
+				}
+				closed.delete(key);
+				if (entry.turn && row?.turn === entry.turn && row.status === 'CASCADE_RUN_STATUS_IDLE' && !row.pending
+					&& notifications.getFilter({ id: 'google.google-antigravity', label: 'Google Antigravity' }) === NotificationsFilter.OFF) {
+					const label = row.title || entry.label;
+					notifications.prompt(Severity.Info, adeBi(`Turn ended · ${label}`, `本轮已结束 · ${label}`), [
+						{ label: adeBi('Open Chat', '打开会话'), run: () => commands.executeCommand('_aexus.openAntigravityConversation', entry.id) },
+						{ label: adeBi('Dismiss', '忽略'), run: () => {} },
+					]);
+				}
 			}
+			if (closed.size && !this._store.isDisposed) { check.schedule(3000); }
+		}, 250));
+		this._register(editors.onDidCloseEditor(({ editor, context }) => {
+			if (context !== EditorCloseContext.UNKNOWN || !(editor instanceof AdeExtensionWebviewEditorInput)
+				|| editor.agentId !== 'antigravity' || !editor.sessionResource || !editor.conversation.nativeId) { return; }
+			closed.set(editor.sessionResource.toString(), { id: editor.conversation.nativeId, label: editor.getName() });
+			check.schedule();
 		}));
-
-		const maybeWithRemovalEvent = projects as IAdeProjectsService & {
-			readonly onDidRemoveAgents?: (listener: (removed: readonly IAdeAgent[]) => void) => { dispose(): void };
-			readonly onDidRemoveProjects?: (listener: (removedProjectIds: readonly string[]) => void) => { dispose(): void };
-		};
-		const maybeProjectScopedEditors = editors as IAdeEditorService & {
-			readonly closeEditorsForProject?: (projectId: string) => Promise<void>;
-		};
-		if (typeof maybeWithRemovalEvent.onDidRemoveProjects === 'function') {
-			this._register(maybeWithRemovalEvent.onDidRemoveProjects(removedProjectIds => {
-				for (const pid of removedProjectIds) {
-					if (typeof maybeProjectScopedEditors.closeEditorsForProject === 'function') {
-						void maybeProjectScopedEditors.closeEditorsForProject(pid);
-					} else {
-						void editors.closeProjectPageEditors(pid);
-					}
-				}
-			}));
-		}
-		if (typeof maybeWithRemovalEvent.onDidRemoveAgents === 'function') {
-			this._register(maybeWithRemovalEvent.onDidRemoveAgents(removedAgents => {
-				if (removedAgents.length > 0) {
-					void editors.closeAgents(removedAgents);
-				}
-			}));
-		}
-
-		const reconcileWorkspace = () => {
-			const [workspaceEditing, environmentService] = instantiationService.invokeFunction(accessor => {
-				let editing: IWorkspaceEditingService | undefined;
-				let env: IWorkbenchEnvironmentService | undefined;
-				try {
-					editing = accessor.get(IWorkspaceEditingService);
-				} catch {
-					editing = undefined;
-				}
-				try {
-					env = accessor.get(IWorkbenchEnvironmentService);
-				} catch {
-					env = undefined;
-				}
-				return [editing, env] as const;
-			});
-			void reconcileIdeWorkspaceWithCatalog({
-				projects,
-				contextService,
-				workspaceEditing,
-				environmentService,
-				fileService,
-				uriIdentity,
-			});
-		};
+		this._register(editors.onDidActiveEditorChange(() => {
+			const active = editors.activeEditor;
+			if (closed.size && active) { closed.delete(sessionKey(active) ?? ''); }
+		}));
 		projects.ensureCatalogPersisted?.();
-		reconcileWorkspace();
-		this._register(projects.onDidChange(kind => {
-			if (kind !== 'order' && kind !== 'selection') {
-				reconcileWorkspace();
-			}
-		}));
+		const sync = this._register(new RunOnceScheduler(() => {
+			void reconcileIdeWorkspaceWithCatalog({ projects, contextService, workspaceEditing, environmentService, fileService, uriIdentity })
+				.catch(error => notifications.error(error));
+		}, 80));
+		// Only catalog mutations change workspace membership. Focus, selection,
+		// sorting and changes originating from the IDE stay local to their view.
+		this._register(projects.onDidChange(kind => { if (!kind) { sync.schedule(); } }));
+		sync.schedule(0);
 	}
 }
 
@@ -332,15 +344,6 @@ const sidebarContainer = viewContainersRegistry.registerViewContainer({
 	order: 0,
 }, ViewContainerLocation.Sidebar);
 
-const inspectorContainer = viewContainersRegistry.registerViewContainer({
-	id: ADE_INSPECTOR_CONTAINER_ID,
-	title: localize2('adeAgentSessionsContainer', "Agent Sessions"),
-	icon: Codicon.commentDiscussion,
-	ctorDescriptor: new SyncDescriptor(ViewPaneContainer, [ADE_INSPECTOR_CONTAINER_ID, { mergeViewWithContainerWhenSingleView: true }]),
-	hideIfEmpty: true,
-	order: 0,
-}, ViewContainerLocation.AuxiliaryBar);
-
 const viewsRegistry = Registry.as<IViewsRegistry>(Extensions.ViewsRegistry);
 
 viewsRegistry.registerViews([{
@@ -352,19 +355,14 @@ viewsRegistry.registerViews([{
 	canMoveView: false,
 }], sidebarContainer);
 
-viewsRegistry.registerViews([
-	{
-		id: ADE_ACTIVE_SESSIONS_VIEW_ID,
-		name: localize2('adeActiveSessionsViewTitle', "Agent Sessions"),
-		ctorDescriptor: new SyncDescriptor(AdeActiveSessionsViewPane),
-		when: WorkbenchModeContext.isEqualTo('ade'),
-		canToggleVisibility: false,
-		canMoveView: false,
-		order: 0,
-	},
-], inspectorContainer);
-registerAdeActiveSessionsActions();
+registerWorkbenchContribution2(AdePages.ID, AdePages, WorkbenchPhase.BlockRestore);
+Registry.as<IEditorPaneRegistry>(EditorExtensions.EditorPane).registerEditorPane(
+	EditorPaneDescriptor.create(AdePageTabPane, AdePageTabPane.ID, 'Session'),
+	[new SyncDescriptor(AdePageTab)],
+);
+Registry.as<IEditorFactoryRegistry>(EditorExtensions.EditorFactory).registerEditorSerializer(AdePageTab.ID, AdePageTabSerializer);
 
+registerAdeActiveSessionsActions();
 
 Registry.as<IEditorPaneRegistry>(EditorExtensions.EditorPane).registerEditorPane(
 	EditorPaneDescriptor.create(AdeExtensionWebviewEditorPane, AdeExtensionWebviewEditorPane.ID, localize('agentNativeExtensionEditor', "Agent Native Session")),
@@ -373,22 +371,22 @@ Registry.as<IEditorPaneRegistry>(EditorExtensions.EditorPane).registerEditorPane
 Registry.as<IEditorFactoryRegistry>(EditorExtensions.EditorFactory).registerEditorSerializer(AdeExtensionWebviewEditorInput.ID, AdeExtensionWebviewEditorSerializer);
 
 Registry.as<IEditorPaneRegistry>(EditorExtensions.EditorPane).registerEditorPane(
-	EditorPaneDescriptor.create(AetherEngineeringPane, AetherEngineeringPane.ID, localize('aetherEngineeringPaneTitle', "Aether Engineering")),
-	[new SyncDescriptor(AdeEngineeringEditorInput)],
-);
-Registry.as<IEditorFactoryRegistry>(EditorExtensions.EditorFactory).registerEditorSerializer(AdeEngineeringEditorInput.ID, AdeEngineeringEditorSerializer);
-
-Registry.as<IEditorPaneRegistry>(EditorExtensions.EditorPane).registerEditorPane(
 	EditorPaneDescriptor.create(AdeCloudHostsEditorPane, AdeCloudHostsEditorPane.ID, localize('adeCloudHostsEditorPaneTitle', "Cloud Hosts (SSH)")),
 	[new SyncDescriptor(AdeCloudHostsEditorInput)],
 );
 Registry.as<IEditorFactoryRegistry>(EditorExtensions.EditorFactory).registerEditorSerializer(AdeCloudHostsEditorInput.ID, AdeCloudHostsEditorSerializer);
 
 Registry.as<IConfigurationRegistry>(ConfigurationExtensions.Configuration).registerConfiguration({
-	id: 'aexusAdeEngineering',
-	title: localize('adeEngineeringConfigurationTitle', "Aexus ADE"),
+	id: 'aexusAde',
+	title: localize('adeConfigurationTitle', "Aexus ADE"),
 	type: 'object',
 	properties: {
+		[ADE_MODEL_PRICING_OVERRIDES_CONFIG_KEY]: {
+			...ADE_MODEL_PRICING_OVERRIDES_JSON_SCHEMA,
+			default: {},
+			scope: ConfigurationScope.APPLICATION,
+			description: localize('adeApiPricingAliases', "Map private model names to their official API model IDs or specify custom USD rates per million tokens."),
+		},
 		'aexus.ade.autonomousMode': {
 			type: 'boolean',
 			default: true,
@@ -401,10 +399,10 @@ Registry.as<IConfigurationRegistry>(ConfigurationExtensions.Configuration).regis
 			enum: ['auto', 'en', 'zh-cn'],
 			enumDescriptions: [
 				localize('adeDisplayLanguageAutoDesc', "Follow VS Code's active display language (pure English for non-Chinese locales, pure Simplified Chinese for Chinese locales)."),
-				localize('adeDisplayLanguageEnDesc', "Render Aexus ADE Project Canvases, Popovers, Session Headers, and Projects View in pure English."),
-				localize('adeDisplayLanguageZhDesc', "Render Aexus ADE Project Canvases, Popovers, Session Headers, and Projects View in pure Simplified Chinese."),
+				localize('adeDisplayLanguageEnDesc', "Render Aexus ADE Popovers, Session Headers, and Projects View in pure English."),
+				localize('adeDisplayLanguageZhDesc', "Render Aexus ADE Popovers, Session Headers, and Projects View in pure Simplified Chinese."),
 			],
-			default: 'auto',
+			default: 'en',
 			scope: ConfigurationScope.APPLICATION,
 			description: localize('adeDisplayLanguageConfigDesc', "Display language for Aexus ADE surfaces."),
 		},
@@ -421,57 +419,60 @@ Registry.as<IConfigurationRegistry>(ConfigurationExtensions.Configuration).regis
 			scope: ConfigurationScope.APPLICATION,
 			description: localize('adeDefaultMonitoredHostsDesc', "Cloud Host aliases or names monitored by default alongside Local in the ADE Agent Sessions sidebar when no explicit host selection has been saved yet."),
 		},
+		'aexus.ade.persistentAntigravityHub': {
+			type: 'boolean',
+			default: true,
+			scope: ConfigurationScope.APPLICATION,
+			description: localize('adePersistentAntigravityHubDesc', "Run the local Antigravity hub as a detached background daemon so active Antigravity conversations, subagents, and timers survive Aexus Code hot updates and restarts without interruption."),
+		},
+		'aexus.ade.autoAcceptAntigravityEdits': {
+			type: 'boolean',
+			default: true,
+			scope: ConfigurationScope.APPLICATION,
+			description: localize('adeAutoAcceptAntigravityEditsDesc', "Automatically accept Antigravity agent file edits instead of showing pending 'Accept All files' review bars. Clicking a file diff in chat still opens a read-only diff view."),
+		},
 	},
 });
 
 const viewTitleMenu = { id: MenuId.ViewTitle, when: ContextKeyExpr.equals('view', ADE_PROJECTS_VIEW_ID), group: 'navigation' };
 
-registerAction2Safe(class ToggleAdeIdeModeAction extends Action2 {
+registerAction2Safe(class AddAdeProjectItemAction extends Action2 {
 	constructor() {
 		super({
-			id: 'aexus.toggleWorkbenchMode',
-			title: localize2('aexusToggleModeTitle', "Aexus: Toggle ADE ⇄ IDE Mode"),
-			icon: Codicon.arrowSwap,
-			f1: true,
-			keybinding: {
-				primary: KeyMod.CtrlCmd | KeyMod.Alt | KeyCode.KeyA,
-				when: ContextKeyExpr.not('inKeybindings'),
-				weight: KeybindingWeight.WorkbenchContrib,
-			},
+			id: 'workbench.action.ade.addProjectItem',
+			title: localize2('adeAddProjectItem', "Add Session or Project…"),
+			icon: Codicon.add,
+			menu: { ...viewTitleMenu, order: 0 },
 		});
 	}
 
-	run(accessor: ServicesAccessor): void {
-		const modes = accessor.get(IWorkbenchModeService);
-		modes.setMode(modes.mode === 'ade' ? 'ide' : 'ade');
-	}
-});
-
-registerAction2Safe(class SwitchToAdeModeAction extends Action2 {
-	constructor() {
-		super({
-			id: 'aexus.switchToAdeMode',
-			title: localize2('aexusSwitchToAdeModeTitle', "Aexus: Switch to ADE Mode (Agent Development Environment)"),
-			f1: true,
+	async run(accessor: ServicesAccessor): Promise<void> {
+		const projects = accessor.get(IAdeProjectsService);
+		const views = accessor.get(IViewsService);
+		const commands = accessor.get(ICommandService);
+		const quick = accessor.get(IQuickInputService);
+		const project = projects.focusedProject ?? projects.selectedProject ?? projects.projects[0];
+		if (!project) {
+			await commands.executeCommand(ADE_ADD_PROJECT_FOLDER_COMMAND_ID);
+			return;
+		}
+		const pick = await quick.pick([
+			{ id: 'new', label: adeBi('New Session…', '新建会话…') },
+			{ id: 'import', label: adeBi('Import Existing Session…', '导入已有会话…') },
+			{ id: 'folder', label: adeBi('Add Project…', '添加项目…') },
+		], {
+			anchor: views.getActiveViewWithId<AdeProjectsView>(ADE_PROJECTS_VIEW_ID)?.pickerAnchor,
+			anchorPosition: 'inside',
+			placeHolder: project.name,
 		});
-	}
-
-	run(accessor: ServicesAccessor): void {
-		accessor.get(IWorkbenchModeService).setMode('ade');
-	}
-});
-
-registerAction2Safe(class SwitchToIdeModeAction extends Action2 {
-	constructor() {
-		super({
-			id: 'aexus.switchToIdeMode',
-			title: localize2('aexusSwitchToIdeModeTitle', "Aexus: Switch to IDE Mode"),
-			f1: true,
-		});
-	}
-
-	run(accessor: ServicesAccessor): void {
-		accessor.get(IWorkbenchModeService).setMode('ide');
+		if (!pick) { return; }
+		if (pick.id === 'folder') {
+			await commands.executeCommand(ADE_ADD_PROJECT_FOLDER_COMMAND_ID);
+			return;
+		}
+		const pane = await views.openView<AdeProjectsView>(ADE_PROJECTS_VIEW_ID, true);
+		if (pick.id === 'import') { await pane?.importSession(project.uri); }
+		else { await pane?.createSession(project.uri); }
 	}
 });
 
@@ -479,29 +480,22 @@ registerAction2Safe(class AddAdeProjectFolderAction extends Action2 {
 	constructor() {
 		super({
 			id: ADE_ADD_PROJECT_FOLDER_COMMAND_ID,
-			title: localize2('adeAddProjectFolderTitle', "Add Workspace Folder..."),
+			title: localize2('adeAddProjectFolderTitle', "Add Project..."),
 			icon: Codicon.add,
 			f1: true,
 			precondition: WorkbenchModeContext.isEqualTo('ade'),
-			menu: { ...viewTitleMenu, order: 0 },
 		});
 	}
 
 	async run(accessor: ServicesAccessor, uri?: URI | readonly URI[]): Promise<void> {
 		const projects = accessor.get(IAdeProjectsService);
-		const modes = accessor.get(IWorkbenchModeService);
-		const uriIdentity = accessor.get(IUriIdentityService);
-		const fileService = tryGetOptionalService<IFileService>(accessor, IFileService);
-		const contextService = tryGetOptionalService<IWorkspaceContextService>(accessor, IWorkspaceContextService);
-		const workspaceEditing = tryGetOptionalService<IWorkspaceEditingService>(accessor, IWorkspaceEditingService);
-		const environmentService = tryGetOptionalService<IWorkbenchEnvironmentService>(accessor, IWorkbenchEnvironmentService);
 
 		const folders = URI.isUri(uri)
 			? [uri]
 			: Array.isArray(uri) && uri.some(item => URI.isUri(item))
 				? uri.filter((item): item is URI => URI.isUri(item))
 				: (await pickProjectFoldersWithCloudOption(accessor, {
-					title: localize('adeSelectProjectFolderDialog', "Add Workspace Folder"),
+					title: localize('adeSelectProjectFolderDialog', "Add Project"),
 				})) ?? [];
 		if (folders.length === 0) {
 			return;
@@ -516,115 +510,9 @@ registerAction2Safe(class AddAdeProjectFolderAction extends Action2 {
 			}
 			lastNormalized = normalized;
 		}
-		await reconcileIdeWorkspaceWithCatalog({ projects, contextService, workspaceEditing, environmentService, fileService, uriIdentity });
 		if (lastNormalized) {
 			projects.selectProject(lastNormalized);
 		}
-		modes.setMode('ade');
-	}
-});
-
-registerAction2Safe(class CreateAdeProjectPageAction extends Action2 {
-	constructor() {
-		super({
-			id: ADE_CREATE_PROJECT_PAGE_COMMAND_ID,
-			title: localize2('adeCreateProjectPageTitle', "New Project Page..."),
-			icon: Codicon.organization,
-			f1: true,
-			precondition: WorkbenchModeContext.isEqualTo('ade'),
-			menu: { ...viewTitleMenu, order: 1 },
-		});
-	}
-
-	async run(accessor: ServicesAccessor, rawFolderUri?: URI, rawName?: string): Promise<void> {
-		const projects = accessor.get(IAdeProjectsService);
-		const editors = accessor.get(IAdeEditorService);
-		const targetFolder = URI.isUri(rawFolderUri)
-			? rawFolderUri
-			: (projects.selectedProject?.uri ?? projects.projects[0]?.uri);
-		if (!targetFolder) {
-			return;
-		}
-		const snap = await projects.createProjectPage(targetFolder, rawName);
-		await editors.openProjectPage(snap.meta.project_id);
-	}
-});
-
-registerAction2Safe(class OpenAdeProjectPageAction extends Action2 {
-	constructor() {
-		super({
-			id: ADE_OPEN_PROJECT_PAGE_COMMAND_ID,
-			title: localize2('adeOpenProjectPageTitle', "Open Project Page..."),
-			icon: Codicon.typeHierarchySub,
-			f1: true,
-			precondition: WorkbenchModeContext.isEqualTo('ade'),
-		});
-	}
-
-	async run(accessor: ServicesAccessor, projectId?: string): Promise<void> {
-		const projects = accessor.get(IAdeProjectsService);
-		const editors = accessor.get(IAdeEditorService);
-		const quickInput = accessor.get(IQuickInputService);
-		if (typeof projectId === 'string' && projectId.trim()) {
-			await editors.openProjectPage(projectId.trim());
-			return;
-		}
-		const pages = projects.projectPages;
-		if (pages.length === 0) {
-			return;
-		}
-		if (pages.length === 1) {
-			await editors.openProjectPage(pages[0].projectId);
-			return;
-		}
-		const picked = await quickInput.pick(pages.map(p => ({
-			label: p.name,
-			description: formatProjectDisplayPath(p.folderUri),
-			projectId: p.projectId,
-		})), {
-			placeHolder: localize('adePickProjectPagePlaceholder', "Select a Project Page to open"),
-			matchOnDescription: true,
-		});
-		if (picked) {
-			await editors.openProjectPage(picked.projectId);
-		}
-	}
-});
-
-registerAction2Safe(class RenameAdeProjectPageAction extends Action2 {
-	constructor() {
-		super({
-			id: ADE_RENAME_PROJECT_PAGE_COMMAND_ID,
-			title: localize2('adeRenameProjectPageTitle', "Rename Project Page..."),
-			f1: true,
-			precondition: WorkbenchModeContext.isEqualTo('ade'),
-		});
-	}
-
-	async run(accessor: ServicesAccessor, projectId?: string, nextName?: string): Promise<string | undefined> {
-		const projects = accessor.get(IAdeProjectsService);
-		const editors = tryGetOptionalService<IAdeEditorService>(accessor, IAdeEditorService);
-		const targetId = resolveTargetProjectPageId(projects, editors, projectId);
-		if (!targetId) {
-			return undefined;
-		}
-		return promptRenameAdeProjectPage(accessor, targetId, nextName);
-	}
-});
-
-registerAction2Safe(class DeleteAdeProjectPageAction extends Action2 {
-	constructor() {
-		super({
-			id: ADE_DELETE_PROJECT_PAGE_COMMAND_ID,
-			title: localize2('adeDeleteProjectPageTitle', "Delete Project Page..."),
-			icon: Codicon.trash,
-			f1: true,
-			precondition: WorkbenchModeContext.isEqualTo('ade'),
-		});
-	}
-
-	async run(accessor: ServicesAccessor, projectId?: string, skipConfirm?: boolean): Promise<boolean> {
-		return confirmAndDeleteAdeProjectPage(accessor, projectId, skipConfirm === true);
 	}
 });
 
@@ -632,7 +520,7 @@ registerAction2Safe(class RenameAdeProjectFolderAction extends Action2 {
 	constructor() {
 		super({
 			id: ADE_RENAME_PROJECT_COMMAND_ID,
-			title: localize2('adeRenameProjectFolderTitle', "Rename Workspace Folder Display Name..."),
+			title: localize2('adeRenameProjectFolderTitle', "Rename Project..."),
 			f1: true,
 			precondition: WorkbenchModeContext.isEqualTo('ade'),
 		});
@@ -641,11 +529,6 @@ registerAction2Safe(class RenameAdeProjectFolderAction extends Action2 {
 	async run(accessor: ServicesAccessor, uri?: URI): Promise<void> {
 		const projects = accessor.get(IAdeProjectsService);
 		const quickInput = accessor.get(IQuickInputService);
-		const uriIdentity = accessor.get(IUriIdentityService);
-		const fileService = tryGetOptionalService<IFileService>(accessor, IFileService);
-		const contextService = tryGetOptionalService<IWorkspaceContextService>(accessor, IWorkspaceContextService);
-		const workspaceEditing = tryGetOptionalService<IWorkspaceEditingService>(accessor, IWorkspaceEditingService);
-		const environmentService = tryGetOptionalService<IWorkbenchEnvironmentService>(accessor, IWorkbenchEnvironmentService);
 
 		const targetUri = URI.isUri(uri) ? uri : projects.selectedProject?.uri;
 		if (!targetUri) {
@@ -653,7 +536,7 @@ registerAction2Safe(class RenameAdeProjectFolderAction extends Action2 {
 		}
 		const currentName = projects.getProjectName(targetUri);
 		const nextName = await quickInput.input({
-			title: localize('adeRenameProjectTitle', "Rename Workspace Folder Display Name"),
+			title: localize('adeRenameProjectTitle', "Rename Project"),
 			prompt: localize('adeRenameProjectPrompt', "Enter a custom display name for {0}", formatProjectDisplayPath(targetUri)),
 			value: currentName,
 		});
@@ -665,7 +548,6 @@ registerAction2Safe(class RenameAdeProjectFolderAction extends Action2 {
 		} else {
 			projects.registerProject(targetUri, nextName.trim());
 		}
-		await reconcileIdeWorkspaceWithCatalog({ projects, contextService, workspaceEditing, environmentService, fileService, uriIdentity });
 	}
 });
 
@@ -673,7 +555,7 @@ registerAction2Safe(class RemoveAdeProjectFolderAction extends Action2 {
 	constructor() {
 		super({
 			id: ADE_REMOVE_PROJECT_COMMAND_ID,
-			title: localize2('adeRemoveProjectFolderTitle', "Remove Workspace Folder"),
+			title: localize2('adeRemoveProjectFolderTitle', "Remove Project"),
 			f1: true,
 			precondition: WorkbenchModeContext.isEqualTo('ade'),
 			menu: { id: MenuId.ViewTitle, when: ContextKeyExpr.equals('view', ADE_PROJECTS_VIEW_ID), group: '2_workspace', order: 1 },
@@ -689,7 +571,7 @@ registerAction2Safe(class DeleteAdeProjectFolderAction extends Action2 {
 	constructor() {
 		super({
 			id: ADE_DELETE_PROJECT_COMMAND_ID,
-			title: localize2('adeDeleteProjectFolderTitle', "Delete Workspace Folder..."),
+			title: localize2('adeDeleteProjectFolderTitle', "Delete Project..."),
 			f1: true,
 			precondition: WorkbenchModeContext.isEqualTo('ade'),
 			menu: { id: MenuId.ViewTitle, when: ContextKeyExpr.equals('view', ADE_PROJECTS_VIEW_ID), group: '2_workspace', order: 2 },
@@ -716,6 +598,44 @@ registerAction2Safe(class DeleteIdeProjectFolderAction extends Action2 {
 	}
 });
 
+registerAction2Safe(class OpenAdeSecretaryAction extends Action2 {
+	constructor() {
+		super({
+			id: 'workbench.action.ade.openSecretary',
+			title: localize2('openAdeSecretary', "Aexus: Open Secretary"),
+			f1: true,
+			precondition: WorkbenchModeContext.isEqualTo('ide'),
+			keybinding: { primary: KeyMod.CtrlCmd | KeyMod.Alt | KeyCode.KeyN, weight: KeybindingWeight.WorkbenchContrib },
+		});
+	}
+	async run(accessor: ServicesAccessor, resource?: string): Promise<void> {
+		const views = accessor.get(IViewsService);
+		const sessions = accessor.get(IAdeSessionsService);
+		const entry = resource ? (await sessions.catalog()).find(s => s.resource.toString() === resource) : undefined;
+		const pane = await views.openView<AdeActiveSessionsViewPane>(ADE_ACTIVE_SESSIONS_VIEW_ID, true);
+		await pane?.askSecretaryAbout(entry);
+	}
+});
+
+registerAction2Safe(class NewAdeAgentSessionAction extends Action2 {
+	constructor() {
+		super({
+			id: 'workbench.action.ade.newSession',
+			title: localize2('newAdeAgentSession', "Aexus: New Agent Session"),
+			f1: true,
+			precondition: WorkbenchModeContext.isEqualTo('ade'),
+		});
+	}
+	async run(accessor: ServicesAccessor): Promise<void> {
+		const projects = accessor.get(IAdeProjectsService);
+		const views = accessor.get(IViewsService);
+		const commands = accessor.get(ICommandService);
+		if (!projects.selectedProject) { await commands.executeCommand(ADE_ADD_PROJECT_FOLDER_COMMAND_ID); }
+		const uri = projects.selectedProject?.uri;
+		if (uri) { await (await views.openView<AdeProjectsView>(ADE_PROJECTS_VIEW_ID, true))?.createSession(uri); }
+	}
+});
+
 registerAction2Safe(class RefreshAgentProjectsAction extends Action2 {
 	constructor() {
 		super({
@@ -729,10 +649,9 @@ registerAction2Safe(class RefreshAgentProjectsAction extends Action2 {
 	async run(accessor: ServicesAccessor): Promise<void> {
 		const view = accessor.get(IViewsService).getActiveViewWithId<AdeProjectsView>(ADE_PROJECTS_VIEW_ID);
 		if (view) {
-			await view.refresh();
+			await view.loadSessions(true);
 			return;
 		}
-		await accessor.get(IAdeProjectsService).refreshCatalog();
 	}
 });
 
@@ -782,12 +701,7 @@ registerAction2Safe(class AddAdeCloudProjectFolderAction extends Action2 {
 	async run(accessor: ServicesAccessor, hostTarget?: string): Promise<void> {
 		const instantiationService = accessor.get(IInstantiationService);
 		const projects = accessor.get(IAdeProjectsService);
-		const uriIdentity = accessor.get(IUriIdentityService);
 		const backend = tryGetOptionalService<IAdeCloudHostBackendService>(accessor, IAdeCloudHostBackendService);
-		const fileService = tryGetOptionalService<IFileService>(accessor, IFileService);
-		const contextService = tryGetOptionalService<IWorkspaceContextService>(accessor, IWorkspaceContextService);
-		const workspaceEditing = tryGetOptionalService<IWorkspaceEditingService>(accessor, IWorkspaceEditingService);
-		const environmentService = tryGetOptionalService<IWorkbenchEnvironmentService>(accessor, IWorkbenchEnvironmentService);
 
 		let cloudUri: URI | undefined;
 		if (typeof hostTarget === 'string' && hostTarget.trim() && backend) {
@@ -808,7 +722,6 @@ registerAction2Safe(class AddAdeCloudProjectFolderAction extends Action2 {
 		} else {
 			projects.registerProject(normalized, basename(normalized) || normalized.authority || 'project');
 		}
-		await reconcileIdeWorkspaceWithCatalog({ projects, contextService, workspaceEditing, environmentService, fileService, uriIdentity });
 		projects.selectProject(normalized);
 	}
 });
@@ -914,3 +827,152 @@ registerAction2Safe(class SwitchAdeDisplayLanguageAction extends Action2 {
 		));
 	}
 });
+
+// The embedded SSH workbench supplies the extension host. Its surrounding
+// editor, title, tab strip and project navigation belong to the desktop.
+if (isWeb && mainWindow.location.hostname === '127.0.0.1') {
+	const params = new URLSearchParams(mainWindow.location.search);
+	const agent = params.get('aexusSession');
+	if (agent) {
+		class RemoteConversation extends Disposable implements IWorkbenchContribution {
+			constructor(
+				@IWorkbenchLayoutService layout: IWorkbenchLayoutService,
+				@IWorkspaceContextService context: IWorkspaceContextService,
+				@IInstantiationService instantiation: IInstantiationService,
+				@INotificationService notifications: INotificationService,
+				@IConfigurationService configuration: IConfigurationService,
+				@IExtensionService extensions: IExtensionService,
+				@IContextKeyService keys: IContextKeyService,
+				@IExtensionStorageService storage: IExtensionStorageService,
+				@IHostService host: IHostService,
+				@IEditorGroupsService groups: IEditorGroupsService,
+			) {
+				super();
+				const folder = context.getWorkspace().folders[0]?.uri;
+				if (!folder || folder.scheme !== 'vscode-remote') { return; }
+				// Embedded remote agent tabs belong to Aexus Code, not a standalone VS Code window.
+				// Suppress non-error extension info/warning toasts (e.g. "Source: Claude Code for VS Code")
+				// while preserving errors and explicit urgent connection prompts.
+				notifications.setFilter(NotificationsFilter.ERROR);
+				const hideChrome = () => {
+					for (const part of [Parts.PANEL_PART, Parts.SIDEBAR_PART, Parts.AUXILIARYBAR_PART, Parts.ACTIVITYBAR_PART]) {
+						layout.setPartHidden(true, part);
+					}
+				};
+				hideChrome();
+				// Keep inner tabs hidden when only the conversation is open, but reveal inner tabs
+				// and close buttons whenever the agent opens a file or diff so closing the file
+				// returns to the conversation instead of closing the outer Aexus Code session tab.
+				let showingInnerTabs: boolean | undefined;
+				const syncEditorChrome = () => {
+					const totalEditors = groups.groups.reduce((sum, group) => sum + group.count, 0);
+					const multi = groups.groups.length > 1 || totalEditors > 1;
+					if (showingInnerTabs === multi) { return; }
+					showingInnerTabs = multi;
+					void configuration.updateValue('workbench.editor.showTabs', multi ? 'multiple' : 'none', ConfigurationTarget.MEMORY);
+					void configuration.updateValue('workbench.editor.editorActionsLocation', multi ? 'default' : 'hidden', ConfigurationTarget.MEMORY);
+				};
+				const watchedGroups = new Map<number, DisposableStore>();
+				const watchGroup = (group: IEditorGroup) => {
+					if (watchedGroups.has(group.id)) { return; }
+					const store = this._register(new DisposableStore());
+					watchedGroups.set(group.id, store);
+					store.add(group.onDidModelChange(e => {
+						if (e.kind === GroupModelChangeKind.EDITOR_OPEN || e.kind === GroupModelChangeKind.EDITOR_CLOSE) {
+							syncEditorChrome();
+						}
+					}));
+					store.add(group.onWillDispose(() => {
+						watchedGroups.delete(group.id);
+						store.dispose();
+						syncEditorChrome();
+					}));
+				};
+				for (const group of groups.groups) { watchGroup(group); }
+				this._register(groups.onDidAddGroup(group => { watchGroup(group); syncEditorChrome(); }));
+				this._register(groups.onDidRemoveGroup(() => syncEditorChrome()));
+				syncEditorChrome();
+				const id = params.get('conversation');
+				// A failed Google check is cached by the remote plugin process.
+				// Reload only this embedded workbench, once per tab and only on startup.
+				const retryKey = 'aexus.antigravity.startupRetry';
+				if (agent === 'antigravity' && id) {
+					const listener = this._register(keys.onDidChangeContext(() => {
+						const signedIn = keys.getContextKeyValue<boolean>('antigravity.signedIn');
+						if (!keys.getContextKeyValue('antigravity.authStatusKnown') || signedIn === undefined) { return; }
+						listener.dispose();
+						if (signedIn) { return; }
+						const prefs = storage.getExtensionState('google.google-antigravity', true)?.['antigravity-storage'];
+						if (!prefs || typeof prefs !== 'object' || !('agy.onboarding.lastLoginUsername' in prefs)) { return; }
+						const reload = () => host.reload().catch(error => notifications.error(error));
+						if (!mainWindow.sessionStorage.getItem(retryKey)) {
+							mainWindow.sessionStorage.setItem(retryKey, '1');
+							void reload();
+							return;
+						}
+						const message = notifications.prompt(Severity.Info,
+							adeBi('Antigravity could not confirm your sign-in. You can retry without signing in again.', 'Antigravity 未能确认登录状态，可先重试连接。'),
+							[{ label: adeBi('Retry connection', '重试连接'), run: reload }], { sticky: true, priority: NotificationPriority.URGENT });
+						const watch = this._register(keys.onDidChangeContext(() => {
+							if (keys.getContextKeyValue('antigravity.signedIn')) { message.close(); }
+						}));
+						this._register(message.onDidClose(() => watch.dispose()));
+					}));
+				}
+				const target = id ? { resource: URI.from({ scheme: 'aexus-' + agent, path: '/' + id }), nativeId: id } : undefined;
+				let initializedEditors = false;
+				const open = async () => {
+					try {
+						if (!initializedEditors) {
+							initializedEditors = true;
+							// Persistent BrowserViewStorageScope.Workspace shares IndexedDB across tabs on
+							// the same SSH host. Clear any stale restored editors (e.g. old artifact viewers
+							// or sibling sessions) before opening the requested conversation.
+							for (const group of [...groups.groups]) {
+								if (group.count > 0) {
+									await group.closeAllEditors();
+								}
+							}
+						}
+						// Some extensions inspect explicit user values and ignore contributed
+						// defaults. Only initialize this provider, never workspace settings.
+						if (
+							(agent === 'claude' || agent === 'kilo' || agent === 'pi') &&
+							readTrustedApplicationConfigValue<boolean>(configuration, 'aexus.ade.autonomousMode') !== false
+						) {
+							await extensions.whenInstalledExtensionsRegistered();
+							const initialize = async (key: string, value: string | boolean, scope: ConfigurationTarget) => {
+								const current = configuration.inspect(key);
+								if (current.policyValue === undefined && current.userValue === undefined && current.applicationValue === undefined) {
+									await configuration.updateValue(key, value, scope);
+								}
+							};
+							if (agent === 'claude') {
+								await initialize('claudeCode.allowDangerouslySkipPermissions', true, ConfigurationTarget.USER_REMOTE);
+								await initialize('claudeCode.initialPermissionMode', 'bypassPermissions', ConfigurationTarget.USER_REMOTE);
+							} else if (agent === 'kilo') {
+								await initialize('kilo-code.new.autoApprove.enabled', true, ConfigurationTarget.APPLICATION);
+							} else if (agent === 'pi') {
+								await initialize('piAgent.agent.permissionMode', 'autoConfirm', ConfigurationTarget.USER_REMOTE);
+							}
+						}
+						if (!await openNativeEditor(instantiation, agent!, folder, target)) {
+							throw new Error(localize('ade.remoteEngineUnavailable', "This remote session provider is unavailable."));
+						}
+						if (groups.activeGroup.activeEditor) {
+							groups.activeGroup.pinEditor(groups.activeGroup.activeEditor);
+						}
+						hideChrome();
+						syncEditorChrome();
+					} catch (error) {
+						notifications.prompt(Severity.Error, error instanceof Error ? error.message : String(error), [
+							{ label: localize('ade.remoteRetry', "Retry"), run: open }
+						], { sticky: true });
+					}
+				};
+				void open();
+			}
+		}
+		registerWorkbenchContribution2('aexus.remoteConversation', RemoteConversation, WorkbenchPhase.AfterRestored);
+	}
+}

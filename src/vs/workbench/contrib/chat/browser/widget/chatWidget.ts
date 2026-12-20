@@ -1750,7 +1750,8 @@ export class ChatWidget extends Disposable implements IChatWidget {
 							location: this.location,
 							isWidgetAgentWelcomeViewContent: this.input?.currentModeKind === ChatModeKind.Agent,
 							onDidSelectQuickStart: quickStart => {
-								this.input.setValue(quickStart.prompt, false);
+								const draft = this.getInput();
+								this.input.setValue(draft ? draft + '\n' + quickStart.prompt : quickStart.prompt, false);
 								this.input.focus();
 							},
 						}
@@ -1854,6 +1855,15 @@ export class ChatWidget extends Disposable implements IChatWidget {
 			const providerIcon = contribution?.icon;
 			const providerTitle = contribution?.welcomeTitle;
 			const providerMessage = contribution?.welcomeMessage;
+
+			if (this._lockedAgent?.id.startsWith('aexus-')) {
+				return {
+					title: this._lockedAgent.displayName,
+					icon: providerIcon ?? Codicon.commentDiscussion,
+					message: localize('aexusChatStart', "Type / for commands or @ to add context."),
+					quickStarts: getChatWelcomeQuickStarts().filter(item => item.icon === Codicon.book || item.icon === Codicon.beaker || item.icon === Codicon.listTree),
+				};
+			}
 
 			// Fallback to default messages if provider doesn't specify
 			const message = providerMessage
@@ -3268,6 +3278,12 @@ export class ChatWidget extends Disposable implements IChatWidget {
 		this.viewModelDisposables.add(this.autoMigratePolicySession(model, archived));
 
 		this.listWidget.setViewModel(this.viewModel);
+		// Keep the return-to-bottom action outside the readable transcript.
+		const destination = model.sessionResource.scheme.startsWith('aexus-') ? this.inputPart.scrollNavigationContainer : this.listWidget.domNode;
+		const jump = this.listWidget.scrollDownButtonDomNode;
+		if (jump.parentElement !== destination) {
+			destination.prepend(jump);
+		}
 		CloudSandboxSessionTrace.get(model)?.record('widgetBound');
 		this.chatOpenDiagnosticsService.mark(model.sessionResource, 'modelAttached');
 		// Armed only once the list is bound, so a render triggered while the
@@ -3385,10 +3401,17 @@ export class ChatWidget extends Disposable implements IChatWidget {
 		const store = new DisposableStore();
 		store.add(Event.runAndSubscribe(this.chatSessionsService.onDidChangeAvailability, () => {
 			// Saved history can bind before its live session contribution registers.
-			if (sessionType !== localChatSessionType && !this._lockedAgent) {
+			// IDE and ADE reuse a single sidebar widget across engine sessions.
+			const switchingEngine = this._lockedAgent?.id.startsWith('aexus-') && this._lockedAgent.id !== sessionType;
+			if (sessionType !== localChatSessionType && (!this._lockedAgent || switchingEngine)) {
 				const contribution = this.chatSessionsService.getChatSessionContribution(sessionType);
 				if (contribution) {
 					this.lockToCodingAgent(contribution.name, contribution.displayName, sessionType, contribution.agentHostProviderId);
+					if (sessionType.startsWith('aexus-')) {
+						this._applyInputPlaceholder();
+					}
+				} else if (switchingEngine) {
+					this.unlockFromCodingAgent();
 				}
 			}
 			const supportsFork = this.chatSessionsService.sessionSupportsFork(model.sessionResource);
@@ -4184,7 +4207,8 @@ export class ChatWidget extends Disposable implements IChatWidget {
 			...requestInputs.attachedContext.asArray(),
 			...resolvedImageVariables,
 		]);
-		const submittedSessionResource = this.viewModel.sessionResource;
+		const submittedViewModel = this.viewModel;
+		const submittedSessionResource = submittedViewModel.sessionResource;
 
 		// For contributed session types, only collect automatic instructions when
 		// the contribution explicitly opts in via autoAttachReferences.
@@ -4242,15 +4266,16 @@ export class ChatWidget extends Disposable implements IChatWidget {
 			return;
 		}
 
-		this.logThinkingStyleUsage('submit');
+		// A reused sidebar may now show a different session. Only the originating
+		// composer owns the accepted text, attachments and post-send focus.
+		if (this.viewModel === submittedViewModel) {
+			this.logThinkingStyleUsage('submit');
+			this.updateChatViewVisibility();
+			this.input.acceptInput(options?.storeToHistory ?? isUserQuery, options?.preserveFocus, forkPromptSourceInput ? true : options?.preserveInput);
 
-		// visibility sync before firing events to hide the welcome view
-		this.updateChatViewVisibility();
-		this.input.acceptInput(options?.storeToHistory ?? isUserQuery, options?.preserveFocus, forkPromptSourceInput ? true : options?.preserveInput);
-
-		if (!options.preserveInput) {
-			// A maintenance command is not the user's goal.
-			this._maybeStartGoalSummary(requestInputs.input);
+			if (!options.preserveInput) {
+				this._maybeStartGoalSummary(requestInputs.input);
+			}
 		}
 
 		const shouldUnlockQueueOrSteeringMessage = shouldUnlockChatPetQueueOrSteeringMessage(isUserQuery, options.queue);
@@ -4280,6 +4305,9 @@ export class ChatWidget extends Disposable implements IChatWidget {
 		if (submittedWithImage) {
 			this.chatPetService.unlockAchievement(ChatPetAchievementIds.ImageRequest);
 		}
+		if (this.viewModel !== submittedViewModel) {
+			return sent.data.responseCreatedPromise;
+		}
 		if (!options.preserveInput) {
 			// Not a user submission; listeners would consume draft state. Also skips editor pinning.
 			this._onDidSubmitAgent.fire({ agent: sent.data.agent, slashCommand: sent.data.slashCommand });
@@ -4298,7 +4326,9 @@ export class ChatWidget extends Disposable implements IChatWidget {
 			// Only start accessibility progress once a real request/response model exists.
 			this.chatAccessibilityService.acceptRequest(submittedSessionResource);
 			sent.data.responseCompletePromise.then(() => {
-				const responses = this.viewModel?.getItems().filter(isResponseVM);
+				const responses = isEqual(this.viewModel?.sessionResource, sent.newSessionResource ?? submittedSessionResource)
+					? this.viewModel?.getItems().filter(isResponseVM)
+					: undefined;
 				const lastResponse = responses?.[responses.length - 1];
 				this.chatAccessibilityService.acceptResponse(lastResponse, submittedSessionResource, options?.isVoiceInput);
 				if (lastResponse?.result?.nextQuestion) {

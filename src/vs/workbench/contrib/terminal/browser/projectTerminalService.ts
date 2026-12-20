@@ -309,11 +309,11 @@ export class ProjectTerminalService extends Disposable implements IProjectTermin
 			const ideProject = this._ide.selectedProject;
 			return ideProject ? this._workspaceTarget(ideProject.uri, ideProject.name) : undefined;
 		}
-		const activeFolderUri = this._adeEditors?.getActiveFolderUri?.();
+		const activeFolderUri = this._ade.focusedProject?.uri ?? this._adeEditors?.getActiveFolderUri?.();
 		if (activeFolderUri) {
 			return this._workspaceTarget(activeFolderUri, this._ade.getProjectName(activeFolderUri));
 		}
-		const project = this._ade.selectedProject ?? this._ide.focusedProject ?? this._ide.selectedProject;
+		const project = this._ade.selectedProject;
 		return project ? this._workspaceTarget(project.uri, project.name) : undefined;
 	}
 

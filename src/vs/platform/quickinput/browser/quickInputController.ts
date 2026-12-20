@@ -39,7 +39,7 @@ import { defaultCheckboxStyles } from '../../theme/browser/defaultStyles.js';
 import { QuickInputTreeController } from './tree/quickInputTreeController.js';
 import { QuickTree } from './tree/quickTree.js';
 import { AnchorAlignment, AnchorPosition, IRect, layout2d } from '../../../base/common/layout.js';
-import { getAnchorRect, IAnchor } from '../../../base/browser/ui/contextview/contextview.js';
+import { abovePickerAnchor, getAnchorRect, getPickerAnchor, IAnchor } from '../../../base/browser/ui/contextview/contextview.js';
 
 const $ = dom.$;
 
@@ -80,6 +80,8 @@ export class QuickInputController extends Disposable {
 	private keyMods: Writeable<IKeyMods> = { ctrlCmd: false, alt: false, shift: false };
 
 	private controller: IQuickInput | null = null;
+	private readonly anchorSize = this._register(new DisposableStore());
+	private pickerAnchor?: HTMLElement;
 	get currentQuickInput() { return this.controller ?? undefined; }
 	private readonly quickInputAnchorSequencer = new Sequencer();
 	private quickInputAnchorScope: { readonly anchor: IQuickInput['anchor']; readonly anchorPosition: IQuickInput['anchorPosition']; consumed: boolean } | undefined;
@@ -753,6 +755,13 @@ export class QuickInputController extends Disposable {
 		const oldController = this.controller;
 		this.controller = controller;
 		oldController?.didHide();
+		this.anchorSize.clear();
+		this.pickerAnchor = controller.anchorPosition === 'above' ? getPickerAnchor(controller.anchor) : undefined;
+		const sizeAnchor = controller.anchorPosition === 'inside' && dom.isHTMLElement(controller.anchor) ? controller.anchor : this.pickerAnchor;
+		if (sizeAnchor) {
+			const observer = this.anchorSize.add(new dom.DisposableResizeObserver('QuickInput.anchor', () => this.updateLayout(), dom.getWindow(sizeAnchor)));
+			this.anchorSize.add(observer.observe(sizeAnchor));
+		}
 
 		// Anchored controllers always render in the window that owns their anchor element.
 		if (dom.isHTMLElement(controller.anchor)) {
@@ -884,6 +893,8 @@ export class QuickInputController extends Disposable {
 		// because focus inside a menu hosted in the container is in a nested shadow root
 		const focusChanged = container && !dom.isAncestor((dom.getShadowRoot(container) ?? container.ownerDocument).activeElement, container);
 		this.controller = null;
+		this.pickerAnchor = undefined;
+		this.anchorSize.clear();
 		this.onHideEmitter.fire();
 		if (container) {
 			if (!container.classList.contains(QUICK_INPUT_OVERLAY_CLASS) && dom.hasParentWithClass(container, QUICK_INPUT_MOTION_ANCESTOR_CLASSES)) {
@@ -1019,16 +1030,31 @@ export class QuickInputController extends Disposable {
 
 			let listHeight = this.dimension && this.dimension.height * 0.4;
 			let overlayAnchor: IRect | undefined;
+			const field = this.pickerAnchor;
+			style.boxSizing = field ? 'border-box' : '';
 
 			// Position
-			if (this.controller?.anchor) {
+			if (this.controller?.anchorPosition === 'inside' && dom.isHTMLElement(this.controller.anchor)) {
+				const target = this.controller.anchor;
+				const bounds = target.getBoundingClientRect();
+				const container = this.layoutService.getContainer(dom.getWindow(target)).getBoundingClientRect();
+				style.boxSizing = 'border-box';
+				style.left = (bounds.left - container.left + 6) + 'px';
+				style.top = (bounds.top - container.top + 6) + 'px';
+				style.right = style.bottom = 'auto';
+				style.width = Math.max(0, bounds.width - 12) + 'px';
+				style.height = '';
+				// The search box and optional title sit above 22px or 44px rows.
+				const room = bounds.height - (this.controller.title ? 90 : 60);
+				listHeight = Math.max(44, Math.floor(Math.min(352, room) / 44) * 44);
+			} else if (this.controller?.anchor) {
 				const target = this.controller.anchor as HTMLElement | IAnchor;
 				const isElement = dom.isHTMLElement(target);
 				const anchorWindow = isElement ? dom.getWindow(target) : dom.getActiveWindow();
 				const container = this.layoutService.getContainer(anchorWindow).getBoundingClientRect();
 				const verticalPadding = 6 + 26 + 16; // Accounts for input box and padding
 
-				let anchor = getAnchorRect(target);
+				let anchor = getAnchorRect(field ? abovePickerAnchor(field) : target);
 				let preferredAnchorPosition = AnchorPosition.ABOVE;
 				let listHeightRatio = 0.2;
 				let maxListHeight = 200;
@@ -1042,7 +1068,7 @@ export class QuickInputController extends Disposable {
 					maxListHeight = Math.min(400, container.bottom - anchor.top - verticalPadding);
 					preferredAnchorPosition = AnchorPosition.BELOW;
 				} else {
-					width = 380;
+					width = field ? Math.min(380, Math.floor(anchor.width)) : 380;
 					preferredAnchorPosition = this.controller.anchorPosition === 'below' ? AnchorPosition.BELOW : AnchorPosition.ABOVE;
 				}
 
@@ -1050,9 +1076,21 @@ export class QuickInputController extends Disposable {
 
 				// Beware:
 				// We need to add some extra pixels to the height to account for the input and padding.
-				const anchorGap = this.controller.anchorPosition === 'overlay' ? 0 : 4;
+				if (field) {
+					// Standard picks occupy 22px; reserve enough room for the native
+					// search box and use whole rows even in a short sidebar.
+					const available = Math.max(22, anchor.top - container.top - (this.titleBarOffset ?? 0) - verticalPadding);
+					listHeight = Math.min(220, Math.floor(available / 22) * 22);
+				}
+				const anchorGap = field || this.controller.anchorPosition === 'overlay' ? 0 : 4;
 				const containerHeight = Math.floor(listHeight) + verticalPadding + anchorGap;
-				const { top, left, right, bottom, anchorAlignment, anchorPosition } = layout2d(container, { width, height: containerHeight }, anchor, { anchorPosition: preferredAnchorPosition });
+				// An embedded picker is absolutely positioned in the workbench,
+				// while its input bounds are measured in viewport coordinates.
+				const viewport = field ? { top: 0, left: 0, height: container.height, width: container.width } : container;
+				if (field) {
+					anchor = { ...anchor, left: anchor.left - container.left, top: anchor.top - container.top };
+				}
+				const { top, left, right, bottom, anchorAlignment, anchorPosition } = layout2d(viewport, { width, height: containerHeight }, anchor, { anchorPosition: preferredAnchorPosition });
 
 				if (anchorAlignment === AnchorAlignment.RIGHT) {
 					style.right = `${right}px`;
@@ -1084,7 +1122,7 @@ export class QuickInputController extends Disposable {
 				this.alignOverlayInput(overlayAnchor);
 			}
 			this.ui.inputBox.layout();
-			this.ui.list.layout(listHeight);
+			this.ui.list.layout(listHeight, !!field || this.controller?.anchorPosition === 'inside');
 			this.ui.tree.layout(listHeight);
 		}
 	}

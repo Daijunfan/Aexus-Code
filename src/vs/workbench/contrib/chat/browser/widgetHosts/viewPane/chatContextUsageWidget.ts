@@ -3,6 +3,8 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
+import { getPickerAnchor } from '../../../../../../base/browser/ui/contextview/contextview.js';
+import { AnchorAlignment } from '../../../../../../base/common/layout.js';
 import './media/chatContextUsageWidget.css';
 import * as dom from '../../../../../../base/browser/dom.js';
 import { EventType, addDisposableListener } from '../../../../../../base/browser/dom.js';
@@ -22,14 +24,13 @@ import { getAdeSessionBilling, onDidUpdateAdeBilling } from '../../../../../../p
 import {
 	ADE_MODEL_PRICING_OVERRIDES_CONFIG_KEY,
 	AdeModelPricingOverrides,
-	formatFinOpsUsd,
 	resolveModelContextWindowTokens,
 } from '../../../../../../platform/ade/common/adeModelPricing.js';
 import { ChatContextKeys } from '../../../common/actions/chatContextKeys.js';
 import { ChatConfiguration } from '../../../common/constants.js';
 import { IChatRequestModel, IChatResponseModel } from '../../../common/model/chatModel.js';
 import { getModelContextWindowTotal, ILanguageModelConfigurationSchema, ILanguageModelsService } from '../../../common/languageModels.js';
-import { extractAexusUsageFromRequest } from './chatBillingUsdWidget.js';
+import { extractAexusUsageFromRequest, formatSessionCost } from './chatBillingUsdWidget.js';
 import { ChatContextUsageDetails, IChatContextUsageData } from './chatContextUsageDetails.js';
 import type { IChatWidget } from '../../chat.js';
 import { StandardKeyboardEvent } from '../../../../../../base/browser/keyboardEvent.js';
@@ -256,12 +257,15 @@ export class ChatContextUsageWidget extends Disposable {
 		return true;
 	}
 
-	private readonly _hoverOptions: Omit<IDelayedHoverOptions, 'content'> = {
-		id: ChatContextUsageWidget._HOVER_ID,
-		appearance: { showPointer: true, compact: true },
-		persistence: { hideOnHover: false },
-		trapFocus: true
-	};
+	private get _hoverOptions(): Omit<IDelayedHoverOptions, 'content'> {
+		return {
+			id: ChatContextUsageWidget._HOVER_ID,
+			appearance: { showPointer: true, compact: true },
+			position: { anchorElement: getPickerAnchor(this.domNode), anchorAlignment: AnchorAlignment.RIGHT },
+			persistence: { hideOnHover: false },
+			trapFocus: true
+		};
+	}
 
 	private _createDetails(): ChatContextUsageDetails | undefined {
 		if (!this._isVisible.get() || !this._currentData.get()) {
@@ -434,16 +438,7 @@ export class ChatContextUsageWidget extends Disposable {
 			&& Number.isFinite(usage.contextUsage.tokenLimit) && usage.contextUsage.tokenLimit > 0
 			? usage.contextUsage : undefined;
 
-		let sessionCostLabel: string | undefined;
-		if (adeBilling) {
-			if (!adeBilling.recognized) {
-				sessionCostLabel = localize('aexusChatRateUnavailable', "Rate unavailable");
-			} else if (adeBilling.isLocalFree) {
-				sessionCostLabel = '$0.00 (Free)';
-			} else {
-				sessionCostLabel = formatFinOpsUsd(adeBilling.totalCostUsd);
-			}
-		}
+		const sessionCostLabel = adeBilling ? formatSessionCost(adeBilling) : undefined;
 
 		if (usage && (contextWindow || reportedContext)) {
 			const maxOutputTokens = contextWindow?.maxOutputTokens;

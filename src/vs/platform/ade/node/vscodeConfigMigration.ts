@@ -3,6 +3,7 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
+import { ADE_ENGINE_EXTENSIONS } from '../common/adeModels.js';
 import type { Database } from '@vscode/sqlite3';
 import * as crypto from 'crypto';
 import { constants as fsConstants, promises as fs } from 'fs';
@@ -11,6 +12,7 @@ import { parse, ParseError, ParseOptions } from '../../../base/common/json.js';
 import { applyEdits, setProperty } from '../../../base/common/jsonEdit.js';
 import * as path from '../../../base/common/path.js';
 import { isMacintosh, isWindows } from '../../../base/common/platform.js';
+import * as semver from '../../../base/common/semver/semver.js';
 import { ILogService } from '../../log/common/log.js';
 
 export interface IDefaultVsCodePaths {
@@ -29,6 +31,7 @@ export interface IMigrateVsCodeStateAndExtensionsOptions {
 	readonly vsCodeExtensionsDir?: string;
 	readonly aexusGlobalStorageDir: string;
 	readonly aexusExtensionsDir: string;
+	readonly matchAgentPluginVersions?: boolean;
 	readonly logService?: ILogService;
 }
 
@@ -107,16 +110,9 @@ const TARGET_STORAGE_EXTENSION_DIRS = [
 ] as const;
 
 const TARGET_CODING_AGENT_EXTENSION_IDS = [
-	'anthropic.claude-code',
-	'openai.chatgpt',
+	...Object.values(ADE_ENGINE_EXTENSIONS),
 	'openai.codex-audio',
-	'kilocode.kilo-code',
-	'zgy.opencode-vscode-ui',
 	'sst-dev.opencode',
-	'saoudrizwan.claude-dev',
-	'fengze233.dsh-vscode-panel',
-	'google.google-antigravity',
-	'yesho.pi-coding-agent-vscode',
 	'ms-vscode-remote.remote-ssh',
 	'ms-vscode-remote.remote-ssh-edit',
 	'ms-vscode.remote-explorer',
@@ -578,9 +574,10 @@ async function copyExtensionDirectory(srcDir: string, dstDir: string, rootDstDir
 	}
 }
 
-async function migrateMissingCodingAgentExtensions(
+export async function migrateCodingAgentExtensions(
 	vsCodeExtensionsDir: string,
 	aexusExtensionsDir: string,
+	matchVersions: boolean,
 	logService?: ILogService,
 ): Promise<string[]> {
 	let vsDirEntries;
@@ -600,13 +597,17 @@ async function migrateMissingCodingAgentExtensions(
 
 	for (const extId of TARGET_CODING_AGENT_EXTENSION_IDS) {
 		const lowerId = extId.toLowerCase();
-		const alreadyInDir = aexusDirEntries.some(entry => entry.isDirectory() && entry.name.toLowerCase().startsWith(`${lowerId}-`));
-		if (alreadyInDir) {
-			continue;
-		}
-
 		const vsRegEntry = vsRegistry.find(entry => entry.identifier?.id?.toLowerCase() === lowerId);
+		const previous = aexusRegistry.findIndex(entry => entry.identifier?.id?.toLowerCase() === lowerId);
 		let relLocation = vsRegEntry?.relativeLocation;
+		const match = matchVersions && Object.values(ADE_ENGINE_EXTENSIONS).includes(lowerId)
+			&& relLocation?.toLowerCase().startsWith(`${lowerId}-`) && vsDirEntries.some(entry => entry.isDirectory() && entry.name === relLocation);
+		const installed = aexusRegistry[previous];
+		if (match && installed && aexusDirEntries.some(entry => entry.isDirectory() && entry.name === installed.relativeLocation)) {
+			// The native plugin supplies its own CLI and model catalog. Keep local upgrades on restart.
+			if (installed.relativeLocation === relLocation || (installed.version && vsRegEntry?.version && semver.gte(installed.version, vsRegEntry.version))) { continue; }
+		}
+		if (!match && aexusDirEntries.some(entry => entry.isDirectory() && entry.name.toLowerCase().startsWith(`${lowerId}-`))) { continue; }
 		if (!relLocation || !vsDirEntries.some(entry => entry.isDirectory() && entry.name === relLocation)) {
 			const candidates = vsDirEntries
 				.filter(entry => entry.isDirectory() && entry.name.toLowerCase().startsWith(`${lowerId}-`))
@@ -625,12 +626,14 @@ async function migrateMissingCodingAgentExtensions(
 		const tempExtDir = path.join(aexusExtensionsDir, `.${relLocation}.${process.pid}.${Date.now()}.${crypto.randomBytes(6).toString('hex')}.tmp`);
 
 		try {
-			await copyExtensionDirectory(srcExtDir, tempExtDir);
-			await fs.rename(tempExtDir, dstExtDir);
-			copiedExtensions.push(extId);
-
-			const alreadyInAexusReg = aexusRegistry.some(entry => entry.identifier?.id?.toLowerCase() === lowerId);
-			if (!alreadyInAexusReg) {
+			// Keep the previous installation intact. Change the profile entry only
+			// after the complete VS Code extension is available at its new path.
+			if (!aexusDirEntries.some(entry => entry.isDirectory() && entry.name === relLocation)) {
+				await copyExtensionDirectory(srcExtDir, tempExtDir);
+				await fs.rename(tempExtDir, dstExtDir);
+				copiedExtensions.push(extId);
+			}
+			if (previous < 0 || match) {
 				let version = vsRegEntry?.version;
 				if (!version) {
 					try {
@@ -643,6 +646,8 @@ async function migrateMissingCodingAgentExtensions(
 				const nextEntry: IExtensionRegistryEntry = vsRegEntry
 					? {
 						...vsRegEntry,
+						// Auto-update preferences belong to the destination profile.
+						metadata: { ...vsRegEntry.metadata, pinned: installed?.metadata?.pinned },
 						relativeLocation: relLocation,
 						location: {
 							...(vsRegEntry.location ?? {}),
@@ -662,7 +667,8 @@ async function migrateMissingCodingAgentExtensions(
 						relativeLocation: relLocation,
 						metadata: { source: 'gallery' },
 					};
-				aexusRegistry.push(nextEntry);
+				if (previous < 0) { aexusRegistry.push(nextEntry); }
+				else { aexusRegistry[previous] = nextEntry; }
 				registryDirty = true;
 			}
 		} catch (error) {
@@ -702,7 +708,7 @@ export async function migrateVsCodeStateAndExtensionsToAexus(
 		copiedStorageFiles += await copyMissingStorageFiles(srcStorageDir, dstStorageDir).catch(() => 0);
 	}
 
-	const copiedExtensions = await migrateMissingCodingAgentExtensions(vsCodeExtensionsDir, options.aexusExtensionsDir, options.logService).catch(error => {
+	const copiedExtensions = await migrateCodingAgentExtensions(vsCodeExtensionsDir, options.aexusExtensionsDir, !!options.matchAgentPluginVersions, options.logService).catch(error => {
 		options.logService?.warn(`[AdeMigration] Failed to migrate missing extensions: ${error}`);
 		return [] as string[];
 	});

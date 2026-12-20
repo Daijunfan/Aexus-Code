@@ -13,8 +13,8 @@ import {
 	resolveModelContextWindowTokens,
 } from './adeModelPricing.js';
 
-export const ADE_SESSION_BILLING_STORAGE_KEY = 'aexus.ade.sessionBilling.v1';
-export const ADE_DAILY_BILLING_STORAGE_KEY = 'aexus.ade.dailyBilling.v1';
+export const ADE_SESSION_BILLING_STORAGE_KEY = 'aexus.ade.sessionBilling.v2';
+export const ADE_DAILY_BILLING_STORAGE_KEY = 'aexus.ade.dailyBilling.v2';
 const MAX_PERSISTED_BILLING_SESSIONS = 512;
 const MAX_COMMITTED_TURN_IDS_PER_SESSION = 64;
 
@@ -24,6 +24,9 @@ export interface IAdeTurnBillingUsage {
 	readonly cacheReadTokens?: number;
 	readonly cacheWriteTokens?: number;
 	readonly totalTokens?: number;
+	readonly cacheWrite1hTokens?: number;
+	readonly cacheWrite12hTokens?: number;
+	readonly steps?: readonly IAdeTurnBillingUsage[];
 	readonly costUsd?: number;
 	readonly estimated?: boolean;
 	readonly model?: string;
@@ -47,6 +50,12 @@ export interface IAdeTurnBillingRecordInput {
 export interface IAdeSessionBillingSummary {
 	readonly sessionKey: string;
 	readonly totalCostUsd: number;
+	readonly unpricedTurns: number;
+	readonly estimatedTurns: number;
+	readonly lastTurnPriced: boolean;
+	readonly lastTurnEstimated: boolean;
+	readonly lastTurnModels: readonly string[];
+	readonly sourceUrl?: string;
 	readonly committedCostUsd: number;
 	readonly lastTurnCostUsd: number;
 	readonly cacheSavedUsd: number;
@@ -75,6 +84,8 @@ export interface IAdeDailyBillingSummary {
 	readonly cacheSavedUsd: number;
 	readonly turnCount: number;
 	readonly unrecognizedModels: readonly string[];
+	readonly unpricedTurns: number;
+	readonly estimatedTurns: number;
 	readonly updatedAt: number;
 }
 
@@ -120,38 +131,23 @@ interface IInternalSessionBillingEntry {
 	unrecognizedModel?: string;
 	updatedAt: number;
 	committedTurnIds: string[];
+	unpricedTurns: number;
+	estimatedTurns: number;
+	lastTurnPriced: boolean;
+	lastTurnModels: readonly string[];
+	sourceUrl?: string;
 	pendingTurn?: IPendingTurnBilling;
 }
 
-interface IPersistedSessionBillingEntry {
-	readonly sessionKey: string;
-	readonly agentKey?: string;
-	readonly committedCostUsd: number;
-	readonly lastTurnCostUsd: number;
-	readonly committedCacheSavedUsd: number;
-	readonly committedInputTokens: number;
-	readonly committedOutputTokens: number;
-	readonly committedCacheReadTokens: number;
-	readonly committedCacheWriteTokens: number;
-	readonly latestContextTokens: number;
-	readonly contextWindowTokens: number;
-	readonly turnCount: number;
-	readonly model?: string;
-	readonly engineId?: string;
-	readonly costSource: IAdeSessionBillingSummary['costSource'];
-	readonly recognized: boolean;
-	readonly isLocalFree: boolean;
-	readonly isEstimated: boolean;
-	readonly unrecognizedModel?: string;
-	readonly updatedAt: number;
-}
+type IPersistedSessionBillingEntry = Omit<IInternalSessionBillingEntry, 'pendingTurn'>;
 
-interface IPersistedDailyBilling {
-	dateKey: string;
-	committedCostUsd: number;
-	committedCacheSavedUsd: number;
-	turnCount: number;
-	unrecognizedModels: string[];
+interface DailySubtotal {
+	cost: number;
+	saved: number;
+	count: number;
+	estimated: number;
+	unpriced: number;
+	unknown: string[];
 	updatedAt: number;
 }
 
@@ -160,18 +156,12 @@ export const onDidUpdateAdeBilling: Event<IAdeBillingUpdateEvent> = _onDidUpdate
 
 const sessionEntries = new Map<string, IInternalSessionBillingEntry>();
 const agentKeyToSessionKey = new Map<string, string>();
-let dailyState: IPersistedDailyBilling = {
-	dateKey: '',
-	committedCostUsd: 0,
-	committedCacheSavedUsd: 0,
-	turnCount: 0,
-	unrecognizedModels: [],
-	updatedAt: 0,
-};
+let dailyDate = '';
+const dailySessions = new Map<string, DailySubtotal>();
 
 function roundUsd(amount: number): number {
 	const safe = Number.isFinite(amount) && amount > 0 ? amount : 0;
-	return Math.round(safe * 1_000_000) / 1_000_000;
+	return Math.round(safe * 1e12) / 1e12;
 }
 
 function safeInt(value: unknown): number {
@@ -197,26 +187,22 @@ export function getLocalBillingDateKey(nowMs: number = Date.now()): string {
 	return `${y}-${m}-${day}`;
 }
 
-function ensureDailyBucket(nowMs: number): IPersistedDailyBilling {
-	const today = getLocalBillingDateKey(nowMs);
-	if (dailyState.dateKey !== today) {
-		dailyState = {
-			dateKey: today,
-			committedCostUsd: 0,
-			committedCacheSavedUsd: 0,
-			turnCount: 0,
-			unrecognizedModels: [],
-			updatedAt: nowMs,
-		};
+function ensureDailyBucket(nowMs: number): void {
+	const date = getLocalBillingDateKey(nowMs);
+	if (!dailyDate || date > dailyDate) {
+		dailyDate = date;
+		dailySessions.clear();
 	}
-	return dailyState;
 }
 
 function toSummary(entry: IInternalSessionBillingEntry): IAdeSessionBillingSummary {
 	const p = entry.pendingTurn;
+	const turnCount = entry.turnCount + (p ? 1 : 0);
+	const unpricedTurns = entry.unpricedTurns + (p && !entry.lastTurnPriced ? 1 : 0);
+	const totalCostUsd = roundUsd(entry.committedCostUsd + (p?.costUsd ?? 0));
 	return {
 		sessionKey: entry.sessionKey,
-		totalCostUsd: roundUsd(entry.committedCostUsd + (p?.costUsd ?? 0)),
+		totalCostUsd,
 		committedCostUsd: roundUsd(entry.committedCostUsd),
 		lastTurnCostUsd: roundUsd(p ? p.costUsd : entry.lastTurnCostUsd),
 		cacheSavedUsd: roundUsd(entry.committedCacheSavedUsd + (p?.cacheSavedUsd ?? 0)),
@@ -226,14 +212,20 @@ function toSummary(entry: IInternalSessionBillingEntry): IAdeSessionBillingSumma
 		totalCacheWriteTokens: entry.committedCacheWriteTokens + (p?.cacheWriteTokens ?? 0),
 		latestContextTokens: p && p.contextTokens > 0 ? p.contextTokens : entry.latestContextTokens,
 		contextWindowTokens: entry.contextWindowTokens,
-		turnCount: entry.turnCount + (p ? 1 : 0),
+		turnCount,
 		model: entry.model,
 		engineId: entry.engineId,
 		rate: entry.rate,
 		costSource: entry.costSource,
-		recognized: entry.recognized,
-		isLocalFree: entry.isLocalFree,
-		isEstimated: p ? p.estimated : entry.isEstimated,
+		recognized: turnCount > unpricedTurns || totalCostUsd > 0,
+		isLocalFree: entry.isLocalFree && !entry.committedCostUsd && !entry.unpricedTurns && !p?.costUsd,
+		isEstimated: entry.estimatedTurns > 0 || !!p?.estimated,
+		estimatedTurns: entry.estimatedTurns + (p?.estimated ? 1 : 0),
+		unpricedTurns,
+		lastTurnPriced: entry.lastTurnPriced,
+		lastTurnEstimated: p?.estimated ?? entry.isEstimated,
+		lastTurnModels: entry.lastTurnModels,
+		sourceUrl: entry.sourceUrl,
 		isStreaming: Boolean(p),
 		unrecognizedModel: entry.unrecognizedModel,
 		updatedAt: entry.updatedAt,
@@ -245,114 +237,87 @@ export function hydrateAdeBillingFromStorage(
 	dailyRaw: string | undefined,
 	nowMs: number = Date.now(),
 ): void {
+	let changed = false;
 	if (sessionRaw) {
 		try {
-			const parsed = JSON.parse(sessionRaw) as Record<string, IPersistedSessionBillingEntry>;
-			if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-				for (const [k, raw] of Object.entries(parsed)) {
-					if (!k || !raw || typeof raw !== 'object' || sessionEntries.has(k)) {
-						continue;
-					}
-					const entry: IInternalSessionBillingEntry = {
-						sessionKey: raw.sessionKey || k,
-						agentKey: raw.agentKey,
-						committedCostUsd: roundUsd(raw.committedCostUsd),
-						lastTurnCostUsd: roundUsd(raw.lastTurnCostUsd),
-						committedCacheSavedUsd: roundUsd(raw.committedCacheSavedUsd),
-						committedInputTokens: safeInt(raw.committedInputTokens),
-						committedOutputTokens: safeInt(raw.committedOutputTokens),
-						committedCacheReadTokens: safeInt(raw.committedCacheReadTokens),
-						committedCacheWriteTokens: safeInt(raw.committedCacheWriteTokens),
-						latestContextTokens: safeInt(raw.latestContextTokens),
-						contextWindowTokens: Math.max(4_096, safeInt(raw.contextWindowTokens) || 200_000),
-						turnCount: safeInt(raw.turnCount),
-						model: typeof raw.model === 'string' && raw.model.trim() ? raw.model.trim() : undefined,
-						engineId: typeof raw.engineId === 'string' && raw.engineId.trim() ? raw.engineId.trim() : undefined,
-						costSource: raw.costSource ?? 'catalog',
-						recognized: raw.recognized !== false,
-						isLocalFree: Boolean(raw.isLocalFree),
-						isEstimated: Boolean(raw.isEstimated),
-						unrecognizedModel: typeof raw.unrecognizedModel === 'string' ? raw.unrecognizedModel : undefined,
-						updatedAt: typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt) ? raw.updatedAt : 0,
-						committedTurnIds: [],
-					};
-					sessionEntries.set(entry.sessionKey, entry);
-					if (entry.agentKey) {
-						agentKeyToSessionKey.set(entry.agentKey, entry.sessionKey);
-					}
+			const sessions = JSON.parse(sessionRaw) as Record<string, IPersistedSessionBillingEntry>;
+			for (const [key, saved] of Object.entries(sessions)) {
+				const current = sessionEntries.get(key);
+				if (!key || saved?.sessionKey !== key || !Array.isArray(saved.committedTurnIds)
+					|| (current && current.turnCount >= saved.turnCount)) {
+					continue;
 				}
+				sessionEntries.set(key, { ...saved, pendingTurn: current?.pendingTurn });
+				if (saved.agentKey) { agentKeyToSessionKey.set(saved.agentKey, key); }
+				changed = true;
 			}
-		} catch {
-			// Ignore malformed storage payload
-		}
+		} catch { /* Ignore malformed local state. */ }
 	}
 
+	ensureDailyBucket(nowMs);
 	if (dailyRaw) {
 		try {
-			const parsed = JSON.parse(dailyRaw) as Partial<IPersistedDailyBilling>;
-			const today = getLocalBillingDateKey(nowMs);
-			if (parsed && typeof parsed === 'object' && parsed.dateKey === today) {
-				const bucket = ensureDailyBucket(nowMs);
-				bucket.committedCostUsd = Math.max(bucket.committedCostUsd, roundUsd(parsed.committedCostUsd ?? 0));
-				bucket.committedCacheSavedUsd = Math.max(bucket.committedCacheSavedUsd, roundUsd(parsed.committedCacheSavedUsd ?? 0));
-				bucket.turnCount = Math.max(bucket.turnCount, safeInt(parsed.turnCount));
-				if (Array.isArray(parsed.unrecognizedModels)) {
-					for (const m of parsed.unrecognizedModels) {
-						if (typeof m === 'string' && m.trim() && !bucket.unrecognizedModels.includes(m.trim())) {
-							bucket.unrecognizedModels.push(m.trim());
-						}
+			const saved = JSON.parse(dailyRaw) as { dateKey: string; sessions: Record<string, DailySubtotal> };
+			if (saved.dateKey === dailyDate) {
+				for (const [key, subtotal] of Object.entries(saved.sessions)) {
+					if (subtotal?.count > (dailySessions.get(key)?.count ?? 0) && Array.isArray(subtotal.unknown)) {
+						dailySessions.set(key, subtotal);
+						changed = true;
 					}
 				}
-				bucket.updatedAt = Math.max(bucket.updatedAt, typeof parsed.updatedAt === 'number' ? parsed.updatedAt : 0);
 			}
-		} catch {
-			// Ignore malformed storage payload
-		}
+		} catch { /* Ignore malformed local state. */ }
 	}
+	if (changed) { _onDidUpdateAdeBilling.fire({ sessionKey: '', isInterim: false }); }
 }
 
 export function serializeAdeSessionBilling(): string {
-	const sorted = [...sessionEntries.values()]
-		.sort((a, b) => b.updatedAt - a.updatedAt)
+	const sessions = [...sessionEntries.values()]
+		.filter(entry => entry.turnCount > 0)
+		.sort((a, b) => b.updatedAt - a.updatedAt || a.sessionKey.localeCompare(b.sessionKey))
 		.slice(0, MAX_PERSISTED_BILLING_SESSIONS);
-	const out: Record<string, IPersistedSessionBillingEntry> = {};
-	for (const entry of sorted) {
-		out[entry.sessionKey] = {
-			sessionKey: entry.sessionKey,
-			...(entry.agentKey ? { agentKey: entry.agentKey } : {}),
-			committedCostUsd: roundUsd(entry.committedCostUsd),
-			lastTurnCostUsd: roundUsd(entry.lastTurnCostUsd),
-			committedCacheSavedUsd: roundUsd(entry.committedCacheSavedUsd),
-			committedInputTokens: entry.committedInputTokens,
-			committedOutputTokens: entry.committedOutputTokens,
-			committedCacheReadTokens: entry.committedCacheReadTokens,
-			committedCacheWriteTokens: entry.committedCacheWriteTokens,
-			latestContextTokens: entry.latestContextTokens,
-			contextWindowTokens: entry.contextWindowTokens,
-			turnCount: entry.turnCount,
-			...(entry.model ? { model: entry.model } : {}),
-			...(entry.engineId ? { engineId: entry.engineId } : {}),
-			costSource: entry.costSource,
-			recognized: entry.recognized,
-			isLocalFree: entry.isLocalFree,
-			isEstimated: entry.isEstimated,
-			...(entry.unrecognizedModel ? { unrecognizedModel: entry.unrecognizedModel } : {}),
-			updatedAt: entry.updatedAt,
-		};
-	}
-	return JSON.stringify(out);
+	return JSON.stringify(Object.fromEntries(sessions.map(entry => [entry.sessionKey, { ...entry, pendingTurn: undefined }])));
 }
 
 export function serializeAdeDailyBilling(nowMs: number = Date.now()): string {
-	const bucket = ensureDailyBucket(nowMs);
-	return JSON.stringify({
-		dateKey: bucket.dateKey,
-		committedCostUsd: roundUsd(bucket.committedCostUsd),
-		committedCacheSavedUsd: roundUsd(bucket.committedCacheSavedUsd),
-		turnCount: bucket.turnCount,
-		unrecognizedModels: bucket.unrecognizedModels,
-		updatedAt: bucket.updatedAt,
-	});
+	ensureDailyBucket(nowMs);
+	return JSON.stringify({ dateKey: dailyDate, sessions: Object.fromEntries([...dailySessions].sort(([a], [b]) => a.localeCompare(b))) });
+}
+
+// A turn can make several API calls. Long-context pricing and model changes
+// apply to each call separately, even when the chat displays a single answer.
+function priceAdeTurn(input: IAdeTurnBillingRecordInput, usage: IAdeTurnBillingUsage) {
+	const model = usage.model || input.model;
+	const steps = usage.steps?.length ? usage.steps : [usage];
+	const models = new Set<string>();
+	let cost = 0;
+	let saved = 0;
+	let estimated = !!usage.estimated;
+	let unpriced = false;
+	let unknown: string | undefined;
+	let last;
+	for (const step of steps) {
+		const actual = step.model || model;
+		if (actual) { models.add(actual); }
+		const counts = normalizeNonCachedInputTokens({
+			...step, inputTokens: safeInt(step.inputTokens), outputTokens: safeInt(step.outputTokens),
+			model: actual, engineId: input.engineId,
+		});
+		const estimate = estimateTokenCostUsd({
+			...counts, cacheWrite1hTokens: step.cacheWrite1hTokens, cacheWrite12hTokens: step.cacheWrite12hTokens,
+			model: actual, engineId: input.engineId, overrides: input.overrides, nowMs: input.nowMs,
+		});
+		last = estimate;
+		if (!estimate.recognized || !counts.totalTokens) {
+			unpriced = true;
+			unknown ??= estimate.unrecognizedModel;
+			continue;
+		}
+		estimated ||= !!step.estimated;
+		cost += estimate.costUsd;
+		saved += counts.cacheReadTokens * Math.max(0, estimate.rate.inputPerMillion - estimate.rate.cacheReadPerMillion) / 1e6;
+	}
+	return { cost: roundUsd(cost), saved: roundUsd(saved), models: [...models], estimated, unpriced, unknown, last: last! };
 }
 
 export function recordAdeTurnBilling(input: IAdeTurnBillingRecordInput): IAdeSessionBillingSummary | undefined {
@@ -385,60 +350,16 @@ export function recordAdeTurnBilling(input: IAdeTurnBillingRecordInput): IAdeSes
 		engineId,
 	});
 	const contextTokens = normalized.totalTokens;
-	const providerCostUsd = typeof usage.costUsd === 'number' && Number.isFinite(usage.costUsd) && usage.costUsd > 0
-		? roundUsd(usage.costUsd)
-		: undefined;
-
-	if (contextTokens <= 0 && providerCostUsd === undefined) {
-		return undefined;
-	}
-
-	const est = estimateTokenCostUsd({
-		inputTokens: normalized.inputTokens,
-		outputTokens: normalized.outputTokens,
-		cacheReadTokens: normalized.cacheReadTokens,
-		cacheWriteTokens: normalized.cacheWriteTokens,
-		totalTokens: contextTokens,
-		model: effectiveModel,
-		engineId,
-		reasoningEffort: input.reasoningEffort,
-		overrides: input.overrides,
-	});
-
-	let turnCostUsd = est.costUsd;
-	let costSource: IAdeSessionBillingSummary['costSource'] = est.isLocalFree
-		? 'local_free'
-		: (!est.recognized
-			? 'unrecognized'
-			: (est.source === 'override' ? 'override' : 'catalog'));
-	let recognized = est.recognized;
-	let isLocalFree = est.isLocalFree;
-	let isEstimated = Boolean(usage.estimated) || est.estimated;
-	let unrecognizedModel = !est.recognized ? est.unrecognizedModel : undefined;
-
-	if (providerCostUsd !== undefined) {
-		turnCostUsd = providerCostUsd;
-		costSource = 'provider';
-		recognized = true;
-		isLocalFree = false;
-		isEstimated = Boolean(usage.estimated);
-		unrecognizedModel = undefined;
-	}
-
-	let turnCacheSavedUsd = 0;
-	if (est.recognized && !est.isLocalFree && normalized.cacheReadTokens > 0) {
-		const uncached = estimateTokenCostUsd({
-			inputTokens: normalized.inputTokens + normalized.cacheReadTokens,
-			outputTokens: normalized.outputTokens,
-			cacheReadTokens: 0,
-			cacheWriteTokens: normalized.cacheWriteTokens,
-			model: effectiveModel,
-			engineId,
-			reasoningEffort: input.reasoningEffort,
-			overrides: input.overrides,
-		});
-		turnCacheSavedUsd = roundUsd(Math.max(0, uncached.costUsd - est.costUsd));
-	}
+	if (!contextTokens && !usage.steps?.length && !usage.costUsd) { return undefined; }
+	const bill = priceAdeTurn(input, usage);
+	const est = bill.last;
+	const turnCostUsd = bill.cost;
+	const turnCacheSavedUsd = bill.saved;
+	const isEstimated = bill.estimated;
+	const unrecognizedModel = bill.unknown;
+	const recognized = !bill.unpriced;
+	const isLocalFree = recognized && est.isLocalFree && !turnCostUsd;
+	const costSource = !recognized ? 'unrecognized' : isLocalFree ? 'local_free' : est.source === 'override' ? 'override' : 'catalog';
 
 	const contextWindowTokens = resolveModelContextWindowTokens(effectiveModel, engineId, input.overrides);
 
@@ -478,6 +399,10 @@ export function recordAdeTurnBilling(input: IAdeTurnBillingRecordInput): IAdeSes
 			unrecognizedModel,
 			updatedAt: nowMs,
 			committedTurnIds: [],
+			unpricedTurns: 0,
+			estimatedTurns: 0,
+			lastTurnPriced: recognized,
+			lastTurnModels: bill.models,
 		};
 		sessionEntries.set(sessionKey, entry);
 	}
@@ -486,17 +411,21 @@ export function recordAdeTurnBilling(input: IAdeTurnBillingRecordInput): IAdeSes
 		entry.agentKey = agentKey;
 		agentKeyToSessionKey.set(agentKey, sessionKey);
 	}
-	entry.model = effectiveModel ?? entry.model;
+	const turnId = input.turnId?.trim();
+	if (turnId && entry.committedTurnIds.includes(turnId)) { return toSummary(entry); }
+	entry.model = bill.models.at(-1) ?? effectiveModel;
+	entry.lastTurnPriced = recognized;
+	entry.lastTurnModels = bill.models;
+	entry.sourceUrl = est.sourceUrl;
 	entry.engineId = engineId ?? entry.engineId;
 	entry.contextWindowTokens = contextWindowTokens;
-	entry.rate = est.recognized ? est.rate : entry.rate;
+	entry.rate = est.recognized ? est.rate : undefined;
 	entry.costSource = costSource;
 	entry.recognized = recognized;
 	entry.isLocalFree = isLocalFree;
 	entry.unrecognizedModel = unrecognizedModel;
 	entry.updatedAt = nowMs;
 
-	const turnId = (input.turnId ?? '').trim() || undefined;
 	if (input.isInterim) {
 		entry.pendingTurn = {
 			turnId,
@@ -510,14 +439,9 @@ export function recordAdeTurnBilling(input: IAdeTurnBillingRecordInput): IAdeSes
 			estimated: isEstimated,
 		};
 	} else {
-		if (turnId && entry.committedTurnIds.includes(turnId)) {
-			// Idempotent replay: clear any stale pending turn without double-billing.
-			if (entry.pendingTurn?.turnId === turnId) {
-				entry.pendingTurn = undefined;
-			}
-			return toSummary(entry);
-		}
 		entry.pendingTurn = undefined;
+		if (isEstimated && (recognized || turnCostUsd > 0)) { entry.estimatedTurns++; }
+		if (!recognized) { entry.unpricedTurns++; }
 		entry.committedCostUsd = roundUsd(entry.committedCostUsd + turnCostUsd);
 		entry.lastTurnCostUsd = turnCostUsd;
 		entry.committedCacheSavedUsd = roundUsd(entry.committedCacheSavedUsd + turnCacheSavedUsd);
@@ -535,14 +459,24 @@ export function recordAdeTurnBilling(input: IAdeTurnBillingRecordInput): IAdeSes
 			}
 		}
 
-		const bucket = ensureDailyBucket(nowMs);
-		bucket.committedCostUsd = roundUsd(bucket.committedCostUsd + turnCostUsd);
-		bucket.committedCacheSavedUsd = roundUsd(bucket.committedCacheSavedUsd + turnCacheSavedUsd);
-		bucket.turnCount += 1;
-		bucket.updatedAt = nowMs;
-		if (unrecognizedModel && !bucket.unrecognizedModels.includes(unrecognizedModel)) {
-			bucket.unrecognizedModels.push(unrecognizedModel);
+		ensureDailyBucket(nowMs);
+		if (dailyDate !== getLocalBillingDateKey(nowMs)) {
+			// A request that started yesterday can finish after today's first turn.
+			_onDidUpdateAdeBilling.fire({ sessionKey, projectId: input.projectId, agentId: input.agentId, isInterim: false });
+			return toSummary(entry);
 		}
+		let subtotal = dailySessions.get(sessionKey);
+		if (!subtotal) {
+			subtotal = { cost: 0, saved: 0, count: 0, estimated: 0, unpriced: 0, unknown: [], updatedAt: nowMs };
+			dailySessions.set(sessionKey, subtotal);
+		}
+		subtotal.cost = roundUsd(subtotal.cost + turnCostUsd);
+		subtotal.saved = roundUsd(subtotal.saved + turnCacheSavedUsd);
+		subtotal.count++;
+		subtotal.updatedAt = nowMs;
+		if (isEstimated && (recognized || turnCostUsd > 0)) { subtotal.estimated++; }
+		if (!recognized) { subtotal.unpriced++; }
+		if (unrecognizedModel && !subtotal.unknown.includes(unrecognizedModel)) { subtotal.unknown.push(unrecognizedModel); }
 	}
 
 	_onDidUpdateAdeBilling.fire({
@@ -594,22 +528,27 @@ export function getAdeAgentBilling(
 }
 
 export function getAdeDailyBilling(nowMs: number = Date.now()): IAdeDailyBillingSummary {
-	const bucket = ensureDailyBucket(nowMs);
-	let pendingCost = 0;
-	let pendingCacheSaved = 0;
+	ensureDailyBucket(nowMs);
+	let cost = 0, saved = 0, turnCount = 0, updatedAt = 0, unpricedTurns = 0, estimatedTurns = 0;
+	const unrecognizedModels = new Set<string>();
+	for (const item of dailySessions.values()) {
+		cost += item.cost;
+		saved += item.saved;
+		turnCount += item.count;
+		unpricedTurns += item.unpriced;
+		estimatedTurns += item.estimated;
+		updatedAt = Math.max(updatedAt, item.updatedAt);
+		for (const id of item.unknown) { unrecognizedModels.add(id); }
+	}
 	for (const entry of sessionEntries.values()) {
-		if (entry.pendingTurn) {
-			pendingCost += entry.pendingTurn.costUsd;
-			pendingCacheSaved += entry.pendingTurn.cacheSavedUsd;
+		if (entry.pendingTurn && getLocalBillingDateKey(entry.updatedAt) === dailyDate) {
+			cost += entry.pendingTurn.costUsd;
+			saved += entry.pendingTurn.cacheSavedUsd;
 		}
 	}
 	return {
-		dateKey: bucket.dateKey,
-		totalCostUsd: roundUsd(bucket.committedCostUsd + pendingCost),
-		cacheSavedUsd: roundUsd(bucket.committedCacheSavedUsd + pendingCacheSaved),
-		turnCount: bucket.turnCount,
-		unrecognizedModels: [...bucket.unrecognizedModels],
-		updatedAt: bucket.updatedAt,
+		dateKey: dailyDate, totalCostUsd: roundUsd(cost), cacheSavedUsd: roundUsd(saved),
+		turnCount, unpricedTurns, estimatedTurns, updatedAt, unrecognizedModels: [...unrecognizedModels],
 	};
 }
 
@@ -639,14 +578,8 @@ export function clearAdeSessionBilling(sessionKey?: string, projectId?: string, 
 export function resetAdeBillingStoreForTests(): void {
 	sessionEntries.clear();
 	agentKeyToSessionKey.clear();
-	dailyState = {
-		dateKey: '',
-		committedCostUsd: 0,
-		committedCacheSavedUsd: 0,
-		turnCount: 0,
-		unrecognizedModels: [],
-		updatedAt: 0,
-	};
+	dailyDate = '';
+	dailySessions.clear();
 }
 
 /**

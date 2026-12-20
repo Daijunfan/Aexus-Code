@@ -98,13 +98,14 @@ export class WebviewEditor extends EditorPane {
 	}
 
 	public override layout(dimension: DOM.Dimension): void {
-		this.setEditorVisible(dimension.width > 0 && dimension.height > 0);
+		this.setEditorVisible(this.isVisible() && dimension.width > 0 && dimension.height > 0);
 		if (this.webview && this._visible) {
 			this.setWebviewAnchorElement(this.webview);
 		}
 	}
 
 	public override focus(): void {
+		if (!this._visible) { return; }
 		super.focus();
 		if (!this._onFocusWindowHandler.value && !isWeb) {
 			// Make sure we restore focus when switching back to a VS Code window
@@ -163,7 +164,7 @@ export class WebviewEditor extends EditorPane {
 		if (input instanceof WebviewInput) {
 			input.updateGroup(this.group.id);
 
-			if (!alreadyOwnsWebview) {
+			if (this._visible && !alreadyOwnsWebview) {
 				this.claimWebview(input);
 			}
 		}

@@ -236,8 +236,7 @@ class ResetZoomAction extends Action2 {
 			keybinding: {
 				when: CONTEXT_BROWSER_FOCUSED,
 				weight: KeybindingWeight.WorkbenchContrib + 75,
-				// Same shortcuts as 'workbench.action.zoomReset'
-				// (note: both workbench and here use Numpad0 instead of Digit0 to avoid conflicts with keybinding to focus sidebar.)
+				// Keep the browser-specific reset scoped to the focused browser editor.
 				primary: KeyMod.CtrlCmd | KeyCode.Numpad0,
 			},
 		});

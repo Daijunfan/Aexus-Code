@@ -342,7 +342,7 @@ export class EditorPanes extends Disposable {
 		show(container);
 
 		// Indicate to editor that it is now visible
-		editorPane.setVisible(true);
+		editorPane.setVisible(!this.groupView.pageHidden);
 
 		// Layout
 		if (this.pagePosition) {

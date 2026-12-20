@@ -173,7 +173,11 @@ export class ItemRenderer implements IListRenderer<CompletionItem, ISuggestionTe
 		};
 
 		const color: string[] = [];
-		if (completion.kind === CompletionItemKind.Color && _completionItemColor.extract(element, color)) {
+		if (completion.iconPath) {
+			data.icon.className = 'icon hide';
+			data.iconContainer.className = 'icon hide';
+			labelOptions.iconPath = completion.iconPath;
+		} else if (completion.kind === CompletionItemKind.Color && _completionItemColor.extract(element, color)) {
 			// special logic for 'color' completion items
 			data.icon.className = 'icon customcolor';
 			data.iconContainer.className = 'icon hide';

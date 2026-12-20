@@ -1,6 +1,6 @@
 # Security Policy & Threat Model
 
-Engineering connects to the independent Aether daemon through a loopback session. The Electron main process starts or attaches to the daemon, and the renderer uses the desktop bridge. Product details for the current wire protocol and signed agent requests live in `docs/API_SPEC.md` in the companion Aexus-Aether checkout. Treat live session URLs and credentials as private when sharing logs. The previous desktop security design is archived at tag `legacy-electron-v1.1.0`.
+Keep session URLs, SSH configuration and credentials private when sharing logs.
 
 ## Non-Destructive SSH Cloud Hosts (`aexus-ssh://`) & Open VSX Isolation
 

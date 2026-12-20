@@ -73,4 +73,14 @@ export interface IPaneCompositePartService {
 	 * Return the last active viewlet id.
 	 */
 	getLastActivePaneCompositeId(viewContainerLocation: ViewContainerLocation): string;
+
+	/**
+	 * Mount or remove a custom top navigation bar on the secondary side bar.
+	 */
+	setAuxiliaryBarHeader?(element: HTMLElement | undefined): void;
+
+	/**
+	 * Show or hide the secondary side bar title area (Row 2) while keeping PartLayout height exact.
+	 */
+	setAuxiliaryBarTitleHidden?(hidden: boolean): void;
 }

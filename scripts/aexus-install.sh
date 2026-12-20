@@ -33,37 +33,50 @@ if [ ! -x "$source_app/Contents/MacOS/Aexus Code" ]; then
 	exit 1
 fi
 
-# Pre-flight source package integrity check BEFORE terminating running app processes or running rsync --delete
+# Validate before preparing an update.
 verify_ide_bin_dir "$source_app/Contents/Resources/app/bin" "source pre-flight"
+
+bot_root="$source_app/Contents/Resources/app/resources/aexus-bot"
+for file in out/main/daemon.js out/renderer/index.html; do
+	if [ ! -s "$bot_root/$file" ]; then
+		echo "Error [source pre-flight]: missing Aexus Bot artifact '$bot_root/$file'." >&2
+		exit 1
+	fi
+done
+ELECTRON_RUN_AS_NODE=1 "$source_app/Contents/MacOS/Aexus Code" -e '
+	for (const name of ["node-pty", "@napi-rs/canvas"]) {
+		require(process.argv[1] + "/node_modules/" + name);
+	}
+' "$bot_root"
 
 keychain_helper="$HOME/.local/share/aexus-code/keychain-access"
 keychain_node="$HOME/.local/share/aexus-code/keychain-storage.node"
-use_keychain_helper=0
 if [ -x "$keychain_helper" ] && [ -f "$keychain_node" ]; then
 	codesign --verify --strict "$keychain_helper"
-	use_keychain_helper=1
 else
 	echo "Info: Optional local keychain helper not found at '$keychain_helper'; skipping Keychain ACL pre-authorization."
 fi
 
-app_process_pattern='[A]exus Code\.app/Contents/'
-if pgrep -f "$app_process_pattern" >/dev/null 2>&1; then
-	pkill -TERM -f "$app_process_pattern" >/dev/null 2>&1 || true
-	for _ in $(seq 1 15); do
-		if ! pgrep -f "$app_process_pattern" >/dev/null 2>&1; then
-			break
+icon_bundle="$PWD/resources/darwin/Aexus Code.icon"
+if [ -d "$icon_bundle" ] && command -v xcrun >/dev/null 2>&1 && xcrun --find actool >/dev/null 2>&1; then
+	icon_tmp="$(mktemp -d "${TMPDIR:-/tmp}/aexus-actool.XXXXXX")"
+	if xcrun actool "$icon_bundle" \
+		--compile "$icon_tmp" \
+		--output-format human-readable-text \
+		--errors \
+		--output-partial-info-plist "$icon_tmp/partial.plist" \
+		--app-icon "Aexus Code" \
+		--include-all-app-icons \
+		--enable-on-demand-resources NO \
+		--development-region en \
+		--target-device mac \
+		--minimum-deployment-target 13.0 \
+		--platform macosx >/dev/null; then
+		if [ -f "$icon_tmp/Assets.car" ]; then
+			cp -f "$icon_tmp/Assets.car" "$source_app/Contents/Resources/Assets.car"
 		fi
-		sleep 0.2
-	done
-	if pgrep -f "$app_process_pattern" >/dev/null 2>&1; then
-		pkill -KILL -f "$app_process_pattern" >/dev/null 2>&1 || true
-		for _ in $(seq 1 10); do
-			if ! pgrep -f "$app_process_pattern" >/dev/null 2>&1; then
-				break
-			fi
-			sleep 0.2
-		done
 	fi
+	rm -rf "$icon_tmp"
 fi
 
 signing_config="$HOME/.config/aexus-code/signing.json"
@@ -75,15 +88,7 @@ else
 	codesign --force --deep --sign - "$source_app"
 fi
 
-rsync -ac --delete "$source_app/" "$target_app/"
-touch "$target_app"
-verify_ide_bin_dir "$target_app/Contents/Resources/app/bin" "target post-install"
-codesign --verify --deep --strict "$target_app"
-
-if [ "$use_keychain_helper" -eq 1 ]; then
-	"$keychain_helper"
-	"$keychain_helper" --check
-fi
+python3 scripts/macos/update.py "$source_app"
 
 lsregister="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 for duplicate_app in "$source_app" "$PWD/.build/electron/Aexus Code.app"; do
@@ -93,5 +98,6 @@ for duplicate_app in "$source_app" "$PWD/.build/electron/Aexus Code.app"; do
 	fi
 done
 rmdir "$build_dir" 2>/dev/null || true
-"$lsregister" -f "$target_app"
-echo "Installed ($ARCH): $target_app"
+mkdir -p "$HOME/.local/bin"
+ln -sfn "$target_app/Contents/Resources/app/bin/code" "$HOME/.local/bin/aexus-code"
+echo "Installer finished ($ARCH): $target_app"

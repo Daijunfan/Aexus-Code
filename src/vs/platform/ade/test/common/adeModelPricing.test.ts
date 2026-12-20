@@ -5,7 +5,6 @@
 
 import assert from 'assert';
 import {
-	ADE_MODEL_PRICING_REGEX_RULES,
 	estimateTokenCostUsd,
 	formatFinOpsCostOrUnrecognized,
 	formatFinOpsUsd,
@@ -14,169 +13,171 @@ import {
 	resolveModelTokenPricingRate,
 } from '../../common/adeModelPricing.js';
 
-suite('ADE Real-API Token Pricing Engine (Regex + Reasoning Effort + Unrecognized Honesty)', () => {
+suite('ADE official API token pricing', () => {
+	const peak = Date.parse('2026-12-11T01:00:00Z');
 
-	test('DeepSeek messy variants, case-insensitivity, proxy prefixes, date suffixes & reasoning effort tiers', () => {
-		// DeepSeek-R1 & deepseek-reasoner ($0.55 in / $0.14 cache / $2.19 out)
-		for (const model of [
-			'DeepSeek-R1',
-			'deepseek-reasoner',
-			'openrouter/deepseek/DEEPSEEK-R1-0528',
-			'volcengine/DeepSeek_R1-250120',
-			'siliconflow/deepseek-r1:thinking',
-			'["deepseek-official","DeepSeek-R1"]',
-		]) {
-			const res = resolveModelTokenPricingRate(model);
-			assert.strictEqual(res.recognized, true, `Expected recognized for ${model}`);
-			assert.strictEqual(res.source, 'catalog');
-			assert.strictEqual(res.rate.inputPerMillion, 0.55, `Expected $0.55 input for ${model}`);
-			assert.strictEqual(res.rate.cacheReadPerMillion, 0.14, `Expected $0.14 cacheRead for ${model}`);
-			assert.strictEqual(res.rate.outputPerMillion, 2.19, `Expected $2.19 output for ${model}`);
-		}
-
-		// DeepSeek V3.2 / Speciale ($0.28 in / $0.028 cache / $0.42 out)
-		for (const model of ['DEEPSEEK_V3.2', 'deepseek-v3.2-speciale', 'bailian/DeepSeek-V3-2']) {
-			const res = resolveModelTokenPricingRate(model);
-			assert.strictEqual(res.recognized, true, `Expected recognized for ${model}`);
-			assert.strictEqual(res.rate.inputPerMillion, 0.28);
-			assert.strictEqual(res.rate.cacheReadPerMillion, 0.028);
-			assert.strictEqual(res.rate.outputPerMillion, 0.42);
-		}
-
-		// DeepSeek V3 / V3.1 / chat: standard ($0.27 / $0.07 / $1.10) vs high reasoning effort ($0.55 / $0.14 / $2.19)
-		const v3Std = resolveModelTokenPricingRate('volcengine/Deepseek-V3-250324', undefined, undefined, 'none');
-		assert.strictEqual(v3Std.recognized, true);
-		assert.strictEqual(v3Std.rate.inputPerMillion, 0.27);
-		assert.strictEqual(v3Std.rate.cacheReadPerMillion, 0.07);
-		assert.strictEqual(v3Std.rate.outputPerMillion, 1.1);
-
-		const chatNone = estimateTokenCostUsd({
-			model: 'deepseek-chat',
-			reasoningEffort: 'none',
-			inputTokens: 1_000_000,
-			outputTokens: 1_000_000,
-		});
-		const chatHigh = estimateTokenCostUsd({
-			model: 'deepseek-chat',
-			reasoningEffort: 'high',
-			inputTokens: 1_000_000,
-			outputTokens: 1_000_000,
-		});
-		assert.strictEqual(chatNone.recognized, true);
-		assert.strictEqual(chatHigh.recognized, true);
-		assert.strictEqual(chatNone.costUsd, 1.37); // 0.27 + 1.10
-		assert.strictEqual(chatHigh.costUsd, 2.74); // 0.55 + 2.19
-		assert.ok(chatHigh.matchRuleId?.endsWith(':reasoning'));
-
-		const chatInlineThink = resolveModelTokenPricingRate('deepseek-v3.1:thinking');
-		assert.strictEqual(chatInlineThink.recognized, true);
-		assert.strictEqual(chatInlineThink.rate.inputPerMillion, 0.55);
-		assert.strictEqual(chatInlineThink.rate.outputPerMillion, 2.19);
-	});
-
-	test('Anthropic Claude families, cache discounts (0.1x / 1.25x) and >200k long-context tier', () => {
-		const opus46 = resolveModelTokenPricingRate('bedrock/us.anthropic.claude-opus-4-6-20260115-v1:0');
-		assert.strictEqual(opus46.recognized, true);
-		assert.strictEqual(opus46.rate.inputPerMillion, 5.0);
-		assert.strictEqual(opus46.rate.outputPerMillion, 25.0);
-		assert.strictEqual(opus46.rate.cacheReadPerMillion, 0.5);
-		assert.strictEqual(opus46.rate.cacheWritePerMillion, 6.25);
-
-		const opus41 = resolveModelTokenPricingRate('anthropic/claude-opus-4-1-20250805');
-		assert.strictEqual(opus41.recognized, true);
-		assert.strictEqual(opus41.rate.inputPerMillion, 15.0);
-		assert.strictEqual(opus41.rate.outputPerMillion, 75.0);
-
-		// Sonnet standard <=200k ($3/$15) vs >200k long-context ($6/$22.5)
-		const sonnetStd = estimateTokenCostUsd({
-			model: 'openrouter/anthropic/Claude-Sonnet-4.5[1m]',
-			inputTokens: 100_000,
-			outputTokens: 10_000,
-			cacheReadTokens: 50_000,
-			cacheWriteTokens: 10_000,
-		});
-		assert.strictEqual(sonnetStd.recognized, true);
-		assert.strictEqual(sonnetStd.appliedLongContextTier, undefined);
-		// 0.1*3 + 0.01*15 + 0.05*0.3 + 0.01*3.75 = 0.3 + 0.15 + 0.015 + 0.0375 = 0.5025
-		assert.strictEqual(sonnetStd.costUsd, 0.5025);
-
-		const sonnetLong = estimateTokenCostUsd({
-			model: 'anthropic/claude-sonnet-4-6[1m]',
-			inputTokens: 150_000,
-			cacheReadTokens: 100_000, // total prompt = 250_000 > 200_000
-			outputTokens: 10_000,
-		});
-		assert.strictEqual(sonnetLong.recognized, true);
-		assert.strictEqual(sonnetLong.appliedLongContextTier, true);
-		// 0.15*6 + 0.1*0.6 + 0.01*22.5 = 0.9 + 0.06 + 0.225 = 1.185
-		assert.strictEqual(sonnetLong.costUsd, 1.185);
-
-		const haiku45 = resolveModelTokenPricingRate('claude-haiku-4-5');
-		const haiku35 = resolveModelTokenPricingRate('claude-3-5-haiku-20241022');
-		const haiku3 = resolveModelTokenPricingRate('claude-3-haiku-20240307');
-		assert.strictEqual(haiku45.rate.inputPerMillion, 1.0);
-		assert.strictEqual(haiku35.rate.inputPerMillion, 0.8);
-		assert.strictEqual(haiku3.rate.inputPerMillion, 0.25);
-	});
-
-	test('OpenAI / Codex, Google Gemini (>200k & non-thinking Flash), Qwen, GLM, Kimi, MiniMax, Grok, Mistral & Llama', () => {
-		const cases: ReadonlyArray<readonly [string, number, number]> = [
-			['openai/GPT-5.4-2026-03', 2.5, 15.0],
-			['azure/gpt-5.3-codex', 1.75, 14.0],
-			['gpt-5-mini', 0.25, 2.0],
-			['gpt-5-nano', 0.05, 0.4],
-			['gpt-4.1-mini', 0.4, 1.6],
-			['gpt-4o-mini', 0.15, 0.6],
-			['o4-mini', 1.1, 4.4],
-			['o3-pro', 20.0, 80.0],
-			['o1-pro', 150.0, 600.0],
-			['codex-mini', 1.5, 6.0],
-			['vertex/google/gemini-3-pro', 1.25, 10.0],
-			['google/gemini-2.5-pro-preview-06-05', 1.25, 10.0],
-			['gemini-2.5-flash-lite', 0.1, 0.4],
-			['alibaba/Qwen3-Coder-480B', 0.3, 1.2],
-			['bailian/qwen3-235b-a22b', 0.7, 2.8],
-			['qwen-turbo', 0.1, 0.3],
-			['qwq-32b', 0.2, 0.6],
-			['zhipu/GLM-4.7', 0.6, 2.2],
-			['zhipu/glm-4.5-air', 0.2, 1.1],
-			['glm-4-flash', 0.01, 0.01],
-			['moonshot/Kimi-K2-Thinking', 0.6, 2.5],
-			['moonshot/moonshot-v1-128k', 0.84, 0.84],
-			['minimax/MiniMax-M2.5', 0.3, 1.2],
-			['x-ai/grok-4', 3.0, 15.0],
-			['x-ai/grok-code-fast-1', 0.2, 1.5],
-			['mistralai/codestral-2501', 0.3, 0.9],
-			['together/meta-llama/Llama-3.3-70B-Instruct', 0.2, 0.6],
+	test('Provider paths, tuples, context tags and snapshots resolve to the official text rates', () => {
+		// USD per million uncached input, cached input and output tokens.
+		const cases: ReadonlyArray<readonly [string, number, number, number]> = [
+			['openai/GPT-6.3-Astra', 8, 0.4, 40],
+			['["openai","gpt-6.2-sol"]', 2, 0.1, 10],
+			['openai/GPT-5.4-2026-03', 2.5, 0.25, 15],
+			['azure/gpt-5.3-codex', 1.75, 0.175, 14],
+			['gpt-5-mini', 0.25, 0.025, 2],
+			['gpt-4o-mini', 0.15, 0.075, 0.6],
+			['o4-mini', 1.1, 0.275, 4.4],
+			['bedrock/us.anthropic.claude-opus-4-6-20260115-v1:0', 5, 0.5, 25],
+			['anthropic/claude-opus-4-1-20250805', 15, 1.5, 75],
+			['openrouter/anthropic/Claude-Sonnet-4.5[1m]', 3, 0.3, 15],
+			['claude-opus-5-5', 4, 0.2, 20],
+			['publishers/google/models/gemini-4-carbon', 4, 0.2, 20],
+			['google/gemini-2.5-pro-preview-06-05', 1.25, 0.125, 10],
+			['gemini-2.5-flash-lite', 0.1, 0.01, 0.4],
+			['["deepseek-official","deepseek-flash[1m]"]', 0.3, 0.006, 1.2],
+			['openrouter/deepseek/DEEPSEEK-V4-FLASH', 0.3, 0.006, 1.2],
+			['deepseek-v4-flash-vision-exp', 0.3, 0.006, 1.2],
+			['deepseek-v4-pro', 1.32, 0.044, 3.96],
+			['alibaba/Qwen3-Coder-Flash', 0.3, 0.06, 1.5],
+			['zhipu/GLM-5.4', 1.4, 0.26, 4.4],
+			['zhipu/glm-4.5-air', 0.2, 0.03, 1.1],
+			['moonshot/Kimi-K3.1-Pro', 2, 0.2, 10],
+			['minimax/MiniMax-M4', 0.8, 0.05, 3.1],
+			['x-ai/grok-4.7', 2, 0.5, 6],
+			['mistralai/mistral-large-4-0', 0.7, 0.07, 2.1],
 		];
-
-		for (const [model, expectedIn, expectedOut] of cases) {
-			const res = resolveModelTokenPricingRate(model);
-			assert.strictEqual(res.recognized, true, `Expected recognized for ${model}`);
-			assert.strictEqual(res.rate.inputPerMillion, expectedIn, `Input mismatch for ${model} (rule=${res.matchRuleId})`);
-			assert.strictEqual(res.rate.outputPerMillion, expectedOut, `Output mismatch for ${model} (rule=${res.matchRuleId})`);
+		for (const [model, input, read, output] of cases) {
+			const result = resolveModelTokenPricingRate(model, undefined, undefined, undefined, 0, peak);
+			assert.strictEqual(result.source, 'catalog', model);
+			assert.ok(result.sourceUrl?.startsWith('https://'), model);
+			const { inputPerMillion, cacheReadPerMillion, outputPerMillion } = result.rate;
+			assert.deepStrictEqual([inputPerMillion, cacheReadPerMillion, outputPerMillion], [input, read, output], model);
 		}
+	});
 
-		// Gemini 2.5 Pro >200k long-context tier ($2.50 / $15.00)
-		const geminiLong = estimateTokenCostUsd({
-			model: 'google/gemini-2.5-pro',
-			inputTokens: 250_000,
-			outputTokens: 100_000,
-		});
-		assert.strictEqual(geminiLong.recognized, true);
-		assert.strictEqual(geminiLong.appliedLongContextTier, true);
-		// 0.25*2.5 + 0.1*15 = 0.625 + 1.5 = 2.125
-		assert.strictEqual(geminiLong.costUsd, 2.125);
+	test('The selected model determines each request price across engine, plan and effort changes', () => {
+		const usage = { engineId: 'aexus-codex', inputTokens: 100_000, outputTokens: 10_000 };
+		for (const [model, cost] of [
+			['gpt-6.3-astra', 1.2], ['gpt-6.2-sol', 0.3], ['openrouter/openai/gpt-5-mini:free', 0.045],
+			['ollama/gpt-5-mini', 0.045], ['gpt-6.3-astra', 1.2],
+		] as const) {
+			const est = estimateTokenCostUsd({ ...usage, model });
+			assert.strictEqual(est.source, 'catalog', model);
+			assert.strictEqual(est.estimated, true);
+			assert.strictEqual(est.costUsd, cost, model);
+		}
+		for (const reasoningEffort of ['none', 'high']) {
+			const est = estimateTokenCostUsd({ ...usage, model: 'gemini-2.5-flash', reasoningEffort });
+			assert.strictEqual(est.costUsd, 0.055);
+		}
+	});
 
-		// Gemini 2.5 Flash thinking vs non-thinking (`none`)
-		const flashThink = resolveModelTokenPricingRate('gemini-2.5-flash', undefined, undefined, 'high');
-		const flashNoThink = resolveModelTokenPricingRate('gemini-2.5-flash', undefined, undefined, 'none');
-		assert.strictEqual(flashThink.rate.inputPerMillion, 0.3);
-		assert.strictEqual(flashThink.rate.outputPerMillion, 2.5);
-		assert.strictEqual(flashNoThink.rate.inputPerMillion, 0.15);
-		assert.strictEqual(flashNoThink.rate.outputPerMillion, 0.6);
+	test('GPT-6.3 Astra counts cache hits once, splits 30m and 12h writes, and switches above 272k input', () => {
+		// https://developers.openai.com/api/docs/models/gpt-6.3-astra
+		const usage = {
+			model: 'gpt-6.3-astra', inputTokens: 262_000, cacheReadTokens: 62_000,
+			cacheWriteTokens: 10_000, cacheWrite12hTokens: 2_000, outputTokens: 10_000, totalTokens: 282_000,
+		};
+		const standard = estimateTokenCostUsd(usage);
+		assert.strictEqual(standard.appliedLongContextTier, undefined);
+		assert.strictEqual(standard.costUsd, 2.1448); // 200k × 8 + 62k × 0.4 + 8k × 10 + 2k × 20 + 10k × 40 per million
+		const exclusive = estimateTokenCostUsd({ ...usage, inputTokens: 200_000 });
+		assert.strictEqual(exclusive.costUsd, standard.costUsd);
 
-		assert.ok(ADE_MODEL_PRICING_REGEX_RULES.length >= 60, 'Expected comprehensive regex rule table');
+		const long = estimateTokenCostUsd({ ...usage, cacheWriteTokens: 10_001, totalTokens: 282_001 });
+		assert.strictEqual(long.appliedLongContextTier, true);
+		assert.strictEqual(long.costUsd, 4.08962); // Long rates apply to the entire request.
+	});
+
+	test('Claude and Kimi split 5m and 1h writes without charging the 1h portion twice', () => {
+		const usage = {
+			inputTokens: 150_000, cacheReadTokens: 100_000, cacheWriteTokens: 10_000,
+			cacheWrite1hTokens: 4_000, outputTokens: 10_000, totalTokens: 270_000,
+		};
+		const sonnet = estimateTokenCostUsd({ ...usage, model: 'anthropic/claude-sonnet-4-6[1m]' });
+		assert.strictEqual(sonnet.appliedLongContextTier, undefined);
+		assert.strictEqual(sonnet.costUsd, 0.6765);
+		assert.strictEqual(estimateTokenCostUsd({ ...usage, model: 'kimi-k3.1-pro' }).costUsd, 0.448);
+	});
+
+	test('Prompt thresholds include cache reads and exclude output, including multi-tier pricing', () => {
+		const cases: ReadonlyArray<readonly [string, number, number, number]> = [
+			['claude-haiku-5-5', 100_000, 0.1, 0.5],
+			['google/gemini-2.5-pro', 200_000, 1.25, 2.5],
+			['grok-4.7', 199_999, 2, 4],
+			['qwen3-coder-flash', 32_000, 0.3, 0.5],
+			['qwen3-coder-flash', 128_000, 0.5, 0.8],
+			['qwen3-coder-flash', 256_000, 0.8, 1.6],
+			['minimax-m3', 512_000, 0.3, 0.6],
+		];
+		for (const [model, threshold, before, after] of cases) {
+			const usage = { model, inputTokens: threshold - 1_000, cacheReadTokens: 1_000, outputTokens: 500 };
+			const at = estimateTokenCostUsd({ ...usage, totalTokens: threshold + 500 });
+			const above = estimateTokenCostUsd({ ...usage, cacheReadTokens: 1_001, totalTokens: threshold + 501 });
+			assert.strictEqual(at.rate.inputPerMillion, before, model);
+			assert.strictEqual(above.rate.inputPerMillion, after, model);
+			assert.strictEqual(above.appliedLongContextTier, true, model);
+		}
+		const gemini = estimateTokenCostUsd({ model: 'google/gemini-2.5-pro', inputTokens: 250_000, outputTokens: 100_000 });
+		assert.strictEqual(gemini.costUsd, 2.125);
+	});
+
+	test('DeepSeek peak pricing follows UTC windows, weekends and Chinese holidays', () => {
+		const usage = { model: 'deepseek-flash[1m]', inputTokens: 100_000, cacheReadTokens: 50_000, outputTokens: 10_000, totalTokens: 110_000 };
+		for (const [when, expected] of [
+			['2026-12-11T00:59:59Z', 0.01365], ['2026-12-11T01:00:00Z', 0.0273],
+			['2026-12-11T04:00:00Z', 0.01365], ['2026-12-11T06:00:00Z', 0.0273],
+			['2026-12-11T10:00:00Z', 0.01365], ['2026-12-12T06:00:00Z', 0.01365],
+			['2026-10-01T06:00:00Z', 0.01365], ['2027-09-15T06:00:00Z', 0.01365],
+		] as const) {
+			assert.strictEqual(estimateTokenCostUsd({ ...usage, nowMs: Date.parse(when) }).costUsd, expected, when);
+		}
+	});
+
+	test('Gemini Flash uses the price on the date of the request', () => {
+		const usage = { model: 'gemini-3.8-flash', inputTokens: 100_000, cacheReadTokens: 50_000, outputTokens: 10_000, totalTokens: 110_000 };
+		assert.strictEqual(estimateTokenCostUsd({ ...usage, nowMs: Date.UTC(2026, 11, 31) }).costUsd, 0.07875);
+		assert.strictEqual(estimateTokenCostUsd({ ...usage, nowMs: Date.UTC(2027, 0, 1) }).costUsd, 0.1575);
+	});
+
+	test('a gateway alias requires an explicit model mapping and inherits its official tiers', () => {
+		const query = { model: 'example/assistant', inputTokens: 300_000, outputTokens: 10_000 };
+		assert.strictEqual(estimateTokenCostUsd(query).recognized, false);
+		const mapped = estimateTokenCostUsd({ ...query, overrides: { 'example/assistant': { officialModel: 'gpt-6.3-astra' } } });
+		assert.strictEqual(mapped.costUsd, 5.4);
+		assert.strictEqual(mapped.source, 'catalog');
+		assert.strictEqual(mapped.appliedLongContextTier, true);
+		assert.strictEqual(formatFinOpsUsd(0.0112, { compact: true }), '$0.0112');
+	});
+
+	test('Missing cache rates and totals without a token breakdown stay unpriced', () => {
+		for (const details of [
+			{ model: 'qwen4-max', cacheReadTokens: 20 },
+			{ model: 'gpt-5.4', cacheWriteTokens: 10 },
+			{ model: 'claude-sonnet-4-6', cacheWriteTokens: 10, cacheWrite12hTokens: 10 },
+			{ model: 'gpt-6.3-astra', totalTokens: 1_000 },
+		]) {
+			const est = estimateTokenCostUsd({ inputTokens: 100, outputTokens: 20, ...details });
+			assert.strictEqual(est.recognized, false, details.model);
+			assert.strictEqual(est.estimated, false, details.model);
+			assert.strictEqual(est.isLocalFree, false, details.model);
+		}
+	});
+
+	test('Context-only overrides preserve official prices and cannot assign a price to an unknown model', () => {
+		const overrides = { '*': { contextWindowTokens: 64_000 } };
+		const usage = { inputTokens: 10_000, outputTokens: 1_000, overrides };
+		const known = estimateTokenCostUsd({ ...usage, model: 'gpt-6.2-sol' });
+		assert.strictEqual(known.source, 'catalog');
+		assert.strictEqual(known.costUsd, 0.03);
+		assert.strictEqual(resolveModelContextWindowTokens('my-model', undefined, overrides), 64_000);
+		assert.strictEqual(estimateTokenCostUsd({ ...usage, model: 'my-model' }).recognized, false);
+
+		const custom = { 'my-model': { inputPerMillion: 1 } };
+		assert.strictEqual(estimateTokenCostUsd({ ...usage, model: 'my-model', overrides: custom }).recognized, false);
+		const partial = estimateTokenCostUsd({ ...usage, model: 'gpt-6.2-sol', overrides: { 'gpt-*': { inputPerMillion: 1 } } });
+		assert.strictEqual(partial.source, 'override');
+		assert.strictEqual(partial.sourceUrl, undefined);
+		assert.strictEqual(partial.costUsd, 0.02);
 	});
 
 	test('Custom /regex/flags user overrides in aexus.ade.finOps.modelPricingOverrides', () => {
@@ -213,7 +214,7 @@ suite('ADE Real-API Token Pricing Engine (Regex + Reasoning Effort + Unrecognize
 		assert.strictEqual(formatFinOpsCostOrUnrecognized(freeEst), 'Free');
 	});
 
-	test('Local and :free models resolve as recognized free ($0.00)', () => {
+	test('Local and free models without an official API rate remain free', () => {
 		for (const model of [
 			'ollama/deepseek-r1:70b',
 			'lmstudio/qwen3-32b',
@@ -235,10 +236,16 @@ suite('ADE Real-API Token Pricing Engine (Regex + Reasoning Effort + Unrecognize
 		}
 	});
 
-	test('CRITICAL — Unrecognized Model Honesty: unknown model never fabricates fallback price', () => {
+	test('An engine or family name alone cannot supply a missing model price', () => {
+		for (const model of [undefined, '', 'auto', 'default', 'gpt-6.3-unknown', 'claude-sonnet-9', 'deepseek-v4-super', 'qwen3-coder-unlisted']) {
+			const unknown = estimateTokenCostUsd({ model, engineId: 'aexus-codex', inputTokens: 10_000, outputTokens: 1_000 });
+			assert.strictEqual(unknown.recognized, false, model);
+			assert.strictEqual(unknown.source, 'unrecognized', model);
+			assert.strictEqual(unknown.sourceUrl, undefined, model);
+		}
 		const est = estimateTokenCostUsd({
 			model: 'my-weird-custom-model-9000',
-			engineId: 'claude', // even with a known engineId, explicit unknown model must NOT fall back to Claude pricing!
+			engineId: 'claude',
 			inputTokens: 1_000_000,
 			outputTokens: 500_000,
 		});
@@ -249,12 +256,23 @@ suite('ADE Real-API Token Pricing Engine (Regex + Reasoning Effort + Unrecognize
 		assert.strictEqual(est.estimated, false);
 		assert.strictEqual(est.unrecognizedModel, 'my-weird-custom-model-9000');
 
-		assert.strictEqual(formatFinOpsCostOrUnrecognized(est), '无法识别该模型');
+		assert.strictEqual(formatFinOpsCostOrUnrecognized(est, { locale: 'zh' }), '无法识别该模型');
 		assert.strictEqual(formatFinOpsCostOrUnrecognized(est, { locale: 'en' }), 'Unrecognized model');
-		assert.strictEqual(formatFinOpsUsd(1.234), '$1.23');
 
-		// Context window resolution still works gracefully for unknown models
 		assert.strictEqual(resolveModelContextWindowTokens('my-weird-custom-model-9000'), 128_000);
 		assert.strictEqual(resolveModelContextWindowTokens('my-weird-custom-model-9000-256k'), 256_000);
+	});
+
+	test('Small token costs retain their value and display separately from zero and free usage', () => {
+		const tiny = estimateTokenCostUsd({ model: 'gpt-6-luna', inputTokens: 1, outputTokens: 0 });
+		assert.strictEqual(tiny.costUsd, 0.0000001);
+		assert.strictEqual(formatFinOpsCostOrUnrecognized(tiny), '<$0.000001');
+		assert.strictEqual(formatFinOpsUsd(0.0001), '$0.0001');
+		assert.strictEqual(formatFinOpsUsd(0.0001, { estimated: true, compact: true }), '~$0.0001');
+		assert.strictEqual(formatFinOpsUsd(0), '$0.00');
+		assert.strictEqual(formatFinOpsUsd(1.234), '$1.23');
+		const free = estimateTokenCostUsd({ model: 'glm-4.7-flash', inputTokens: 10, outputTokens: 5 });
+		assert.strictEqual(free.source, 'catalog');
+		assert.strictEqual(formatFinOpsCostOrUnrecognized(free), 'Free');
 	});
 });

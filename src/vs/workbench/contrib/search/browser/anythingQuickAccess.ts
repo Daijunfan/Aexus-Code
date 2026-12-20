@@ -564,7 +564,7 @@ export class AnythingQuickAccessProvider extends PickerQuickAccessProvider<IAnyt
 					}
 				}
 
-				let additionalPicks = await this.getAdditionalPicks(query, additionalPicksExcludes, Boolean(this.configuration?.includeSymbols), token);
+				let additionalPicks = await this.getAdditionalPicks(query, additionalPicksExcludes, !options.fileSearchDelegate && Boolean(this.configuration?.includeSymbols), token, options);
 				if (options.filter) {
 					additionalPicks = additionalPicks.filter((p) => options.filter?.(p));
 				}

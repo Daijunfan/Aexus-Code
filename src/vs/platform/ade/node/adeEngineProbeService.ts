@@ -1536,7 +1536,7 @@ export class AdeEngineProbeService {
 
 	async resolveCloudAuthority(hostIpOrAlias: string): Promise<{ readonly ip: string; readonly alias: string; readonly os: 'linux' | 'macos' | 'windows' }> {
 		if (!this.cloudHosts) {
-			throw new EngineProbeArgumentError(`未知的远程云主机: ${hostIpOrAlias}`);
+			throw new EngineProbeArgumentError(`Unknown remote host: ${hostIpOrAlias}`);
 		}
 		const needle = hostIpOrAlias.trim();
 		const all = await this.cloudHosts.listHosts();
@@ -1548,7 +1548,7 @@ export class AdeEngineProbeService {
 			|| h.alias.toLowerCase() === needle.toLowerCase(),
 		);
 		if (!matched) {
-			throw new EngineProbeArgumentError(`未知的远程云主机: ${hostIpOrAlias}`);
+			throw new EngineProbeArgumentError(`Unknown remote host: ${hostIpOrAlias}`);
 		}
 		return { ip: matched.hostName, alias: matched.alias, os: matched.os };
 	}
@@ -1595,7 +1595,7 @@ export class AdeEngineProbeService {
 	async probeEngines(hostRaw: string): Promise<readonly AdeEngineId[]> {
 		const trimmed = hostRaw.trim();
 		if (!trimmed) {
-			throw new EngineProbeArgumentError('必须指定 --host <local|ip>');
+			throw new EngineProbeArgumentError('Missing required --host <local|ip> flag');
 		}
 		const isLocal = trimmed === 'local';
 		let canonicalKey = 'local';
@@ -1684,7 +1684,7 @@ export class AdeEngineProbeService {
 	async probeModels(hostRaw: string, engineRaw: string): Promise<IAdeProbedEngineMetadata> {
 		const trimmedHost = hostRaw.trim();
 		if (!trimmedHost) {
-			throw new EngineProbeArgumentError('必须指定 --host <local|ip>');
+			throw new EngineProbeArgumentError('Missing required --host <local|ip> flag');
 		}
 		const engine = normalizeAdeEngineId(engineRaw);
 		const isLocal = trimmedHost === 'local';

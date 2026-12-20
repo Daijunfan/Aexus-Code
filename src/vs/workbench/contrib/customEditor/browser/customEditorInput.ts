@@ -8,7 +8,8 @@ import { CodeWindow } from '../../../../base/browser/window.js';
 import { toAction } from '../../../../base/common/actions.js';
 import { VSBuffer } from '../../../../base/common/buffer.js';
 import { IMarkdownString } from '../../../../base/common/htmlContent.js';
-import { IReference } from '../../../../base/common/lifecycle.js';
+import { generateUuid } from '../../../../base/common/uuid.js';
+import { Disposable, IReference, toDisposable } from '../../../../base/common/lifecycle.js';
 import { CancellationToken } from '../../../../base/common/cancellation.js';
 import { Emitter } from '../../../../base/common/event.js';
 import { Range } from '../../../../editor/common/core/range.js';
@@ -109,6 +110,32 @@ export class CustomEditorInput extends LazilyResolvedWebviewEditorInput {
 
 	public static override readonly typeId = 'workbench.editors.webviewEditor';
 
+	// A new Codex panel keeps its current thread and queue inside the extension.
+	// Its URI still says /new, so restoring that URI alone would start another thread.
+	private static readonly inactivePanels = new Map<string, CustomEditorInput>();
+	readonly panelId?: string;
+
+	retainForModeSwitch() {
+		const id = this.panelId;
+		if (!id) { return Disposable.None; }
+		CustomEditorInput.inactivePanels.set(id, this);
+		return toDisposable(() => {
+			CustomEditorInput.inactivePanels.delete(id);
+			if (!this.editorGroupsService.groups.some(group => group.editors.includes(this))) {
+				this.dispose();
+			}
+		});
+	}
+
+	static retainedPanel(id: string): CustomEditorInput | undefined {
+		return this.inactivePanels.get(id);
+	}
+
+	override dispose(): void {
+		if (this.panelId && CustomEditorInput.inactivePanels.has(this.panelId)) { return; }
+		super.dispose();
+	}
+
 	private readonly _editorResource: URI;
 	public readonly oldResource?: URI;
 	private _defaultDirtyState: boolean | undefined;
@@ -142,6 +169,9 @@ export class CustomEditorInput extends LazilyResolvedWebviewEditorInput {
 	) {
 		super({ providedId: init.viewType, viewType: init.viewType, name: init.preferredName ?? '', iconPath: init.iconPath }, webview, themeService, webviewWorkbenchService);
 		this._editorResource = init.resource;
+		if (init.resource.scheme === 'openai-codex' && init.viewType === 'chatgpt.conversationEditor') {
+			this.panelId = generateUuid();
+		}
 		this.oldResource = options.oldResource;
 		this._defaultDirtyState = options.startsDirty;
 		this._backupId = options.backupId;

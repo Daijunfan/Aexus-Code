@@ -15,11 +15,11 @@ export type AdeResolvedLocale = 'en' | 'zh-cn';
 const _onDidChangeAdeLocale = new Emitter<AdeResolvedLocale>();
 export const onDidChangeAdeLocale: Event<AdeResolvedLocale> = _onDidChangeAdeLocale.event;
 
-let displayLanguageOverride: AdeDisplayLanguageSetting = 'auto';
+let displayLanguageOverride: AdeDisplayLanguageSetting = 'en';
 
 function normalizeDisplayLanguageSetting(raw: unknown): AdeDisplayLanguageSetting {
 	if (typeof raw !== 'string') {
-		return 'auto';
+		return 'en';
 	}
 	const norm = raw.trim().toLowerCase();
 	if (norm === 'zh' || norm === 'zh-cn' || norm === 'zh-hans' || norm === 'zh-tw' || norm === 'zh-hant') {

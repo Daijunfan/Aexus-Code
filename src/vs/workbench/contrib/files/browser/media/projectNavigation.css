@@ -8,8 +8,38 @@
  * Loaded by contrib/files so titlebarpart.css remains free of contrib specifics.
  */
 
-/* Clear macOS native traffic light buttons on left of custom titlebar */
-.monaco-workbench.mac:not(.fullscreen):not(.web) .part.titlebar .project-navigation-toolbar {
+.monaco-workbench .part.titlebar > .titlebar-container.has-center:not(:has(.aexus-view-mode-switch)) > .titlebar-left:has(.aexus-nav-project) {
+	min-width: calc(var(--project-width, 220px) + var(--project-start, 4px));
+}
+
+/* Keep the focused capsule on the same edges as the project tree. */
+.monaco-workbench .part.titlebar .project-navigation-toolbar:has(.aexus-nav-project) {
+	margin-left: var(--project-start, 4px);
+	flex: none;
+}
+.monaco-workbench .part.titlebar .project-navigation-toolbar:has(.aexus-nav-project) .actions-container:not(:empty) {
+	margin-left: 0;
+	width: min(var(--project-width, 220px), 100cqi - var(--project-start, 4px));
+}
+.monaco-workbench .part.titlebar .project-navigation-toolbar .action-item:has(.aexus-nav-project) {
+	flex: 1;
+	min-width: 0;
+}
+.monaco-workbench .part.titlebar .project-navigation-toolbar .action-item > .aexus-nav-project {
+	width: 100%;
+	min-width: 0;
+}
+.monaco-workbench .part.titlebar .project-navigation-toolbar .action-item .aexus-nav-project-name {
+	max-width: none;
+	flex: 1;
+	display: block;
+}
+.monaco-workbench.mac:not(.fullscreen):not(.web) .part.titlebar .project-navigation-toolbar:has(.aexus-nav-project) .actions-container:not(:empty) {
+	padding-left: 74px;
+}
+
+/* Clear macOS native traffic light buttons when only Forward is shown. */
+.monaco-workbench.mac:not(.fullscreen):not(.web) .part.titlebar .project-navigation-toolbar:not(:has(.aexus-nav-project)) {
 	margin-left: 74px;
 }
 

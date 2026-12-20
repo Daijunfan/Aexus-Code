@@ -1,14 +1,12 @@
 # Contributing to Aexus Code
 
-Thank you for contributing to **Aexus Code** — the open-source lightweight cross-host multi-agent orchestrator (`ADE`) & mirror-symmetric `Code - OSS` IDE (`IDE`).
+Thank you for contributing to **Aexus Code**.
 
 For subsystem details and security boundaries, read [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and [`SECURITY.md`](SECURITY.md).
 
-## Working on Engineering
+## Working on ADE
 
-In the Aexus-Aether checkout, run `cargo test --workspace` and `cargo build --workspace --release`. The Aether repository owns orchestration, persistent employee sessions, whiteboards, the web client and SSH worktree execution. Its `integrations/aexus-code-bridge` package supplies the desktop bridge and has its own build and tests.
-
-The desktop implementation lives in [the workbench contribution](src/vs/workbench/contrib/ade/browser/aetherEngineeringPane.ts) and [the process launcher](src/vs/platform/ade/node/aetherdLauncher.ts). Keep [SSH host management](src/vs/platform/ade/node/adeCloudHostService.ts), file review, the mode switch and [independent IDE chat](extensions/aexus-agents/) usable on their own. For maintenance of the previous desktop release, see the contributor guide at tag `legacy-electron-v1.1.0`.
+Keep [SSH hosts](src/vs/platform/ade/node/adeCloudHostService.ts), worktrees and [standalone chat](extensions/aexus-agents/) usable in both modes.
 
 ## Full Workbench Verification Commands
 

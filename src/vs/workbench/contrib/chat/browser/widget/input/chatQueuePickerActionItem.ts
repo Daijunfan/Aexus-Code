@@ -29,7 +29,7 @@ import { IChatSideChatService } from '../../../common/chatSideChatService.js';
 import { ChatConfiguration } from '../../../common/constants.js';
 import { IChatWidgetService } from '../../chat.js';
 import { ChatSubmitAction, type IChatExecuteActionContext } from '../../actions/chatExecuteActions.js';
-import { ChatAskInSideChatAction, ChatQueueMessageAction, ChatSteerWithMessageAction } from '../../actions/chatQueueActions.js';
+import { aexusQueueSession, codexQueueSession, ChatAskInSideChatAction, ChatQueueMessageAction, ChatSteerWithMessageAction } from '../../actions/chatQueueActions.js';
 
 /**
  * Split-button action view item for the queue/steer picker in the chat execute toolbar.
@@ -66,15 +66,19 @@ export class ChatQueuePickerActionItem extends BaseActionViewItem {
 		// Primary action - runs the current default (queue or steer)
 		this._primaryActionAction = this._register(new Action(
 			'chat.queuePickerPrimary',
-			isSteerDefault ? localize('chat.steerWithMessage', "Steer with Message") : localize('chat.queueMessage', "Add to Queue"),
+			isSteerDefault ? this._steerLabel() : localize('chat.queueMessage', "Add to Queue"),
 			ThemeIcon.asClassName(isSteerDefault ? Codicon.newLine : Codicon.add),
 			!!this.contextKeyService.getContextKeyValue(ChatContextKeys.inputHasText.key),
 			() => this._runDefaultAction()
 		));
 		this._primaryAction = this._register(new ActionViewItem(undefined, this._primaryActionAction, { icon: true, label: false }));
 
+		const sessionKeys = new Set(aexusQueueSession.keys());
 		this._register(this.contextKeyService.onDidChangeContext(e => {
 			this._primaryActionAction.enabled = !!this.contextKeyService.getContextKeyValue(ChatContextKeys.inputHasText.key);
+			if (e.affectsSome(sessionKeys)) {
+				this._updatePrimaryAction();
+			}
 		}));
 
 		// Dropdown - action widget with hover descriptions and chevron-down icon
@@ -107,8 +111,15 @@ export class ChatQueuePickerActionItem extends BaseActionViewItem {
 		}));
 	}
 
+	private _steerLabel(): string {
+		if (this.contextKeyService.contextMatchesRules(codexQueueSession)) { return localize('codexSteer', "Steer"); }
+		return this.contextKeyService.contextMatchesRules(aexusQueueSession)
+			? localize('chat.queueNext', "Send Next")
+			: localize('chat.steerWithMessage', "Steer with Message");
+	}
+
 	private _isSteerDefault(): boolean {
-		return this.configurationService.getValue<string>(ChatConfiguration.RequestQueueingDefaultAction) === 'steer';
+		return !this.contextKeyService.contextMatchesRules(aexusQueueSession) && this.configurationService.getValue<string>(ChatConfiguration.RequestQueueingDefaultAction) === 'steer';
 	}
 
 	private _isEffectiveSteer(): boolean {
@@ -119,7 +130,7 @@ export class ChatQueuePickerActionItem extends BaseActionViewItem {
 	private _updatePrimaryAction(): void {
 		const isSteer = this._isEffectiveSteer();
 		this._primaryActionAction.label = isSteer
-			? localize('chat.steerWithMessage', "Steer with Message")
+			? this._steerLabel()
 			: localize('chat.queueMessage', "Add to Queue");
 		this._primaryActionAction.class = ThemeIcon.asClassName(isSteer ? Codicon.newLine : Codicon.add);
 	}
@@ -218,7 +229,7 @@ export class ChatQueuePickerActionItem extends BaseActionViewItem {
 
 		const steerAction: IActionWidgetDropdownAction = {
 			id: ChatSteerWithMessageAction.ID,
-			label: localize('chat.steerWithMessage', "Steer with Message"),
+			label: this._steerLabel(),
 			tooltip: '',
 			enabled: true,
 			checked: isSteerDefault,
@@ -226,7 +237,11 @@ export class ChatQueuePickerActionItem extends BaseActionViewItem {
 			class: undefined,
 			keybinding: steerKeybinding,
 			hover: {
-				content: localize('chat.steerWithMessage.hover', "Send this message at the next opportunity, signaling the current request to yield. The current response will stop and the new message will be sent immediately."),
+				content: this.contextKeyService.contextMatchesRules(codexQueueSession)
+					? localize('codexSteerHint', "Send instructions to the running Codex turn without stopping it.")
+					: this.contextKeyService.contextMatchesRules(aexusQueueSession)
+					? localize('chat.queueNext.hover', "Send after this response, ahead of queued messages. Consecutive priority messages are combined.")
+					: localize('chat.steerWithMessage.hover', "Send this message at the next opportunity, signaling the current request to yield. The current response will stop and the new message will be sent immediately."),
 			},
 			run: () => {
 				this.commandService.executeCommand(ChatSteerWithMessageAction.ID);

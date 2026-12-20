@@ -303,7 +303,7 @@ export function formatLiveCardPreviewText(raw: string, preferTail: boolean, maxC
 }
 
 /**
- * Pure frontend Context Window Usage Coordinator for ADE Project Canvas:
+ * Pure frontend Context Window Usage Coordinator for ADE session view:
  * - Combines Tier 1 exact CLI turn usage, Tier 2 live open `IChatService` streaming deltas,
  *   and Tier 3 lazy cold-start history estimation with `IStorageService` persistence.
  * - Zero backend (`platform/ade/node`) modifications.
@@ -414,7 +414,7 @@ export class AdeProjectContextUsageTracker extends Disposable {
 			overrides,
 		} = params;
 
-		const sessionUri = this.resolveSessionUri(projectId, agentId, sessionResource);
+		const sessionUri = this.resolveSessionUri(sessionResource);
 		const chatModel = sessionUri ? this.chatService?.getSession(sessionUri) : undefined;
 		const hasLiveChatActivity = Boolean(chatModel && chatModel.getRequests().length > 0);
 
@@ -494,8 +494,6 @@ export class AdeProjectContextUsageTracker extends Disposable {
 	}
 
 	private resolveSessionUri(
-		projectId: string,
-		agentId: string,
 		sessionResource?: string | null,
 	): URI | undefined {
 		if (sessionResource && sessionResource.trim()) {
@@ -505,7 +503,7 @@ export class AdeProjectContextUsageTracker extends Disposable {
 				// Fall through
 			}
 		}
-		return URI.from({ scheme: 'aether-session', path: '/' + projectId + '/' + agentId });
+		return undefined;
 	}
 
 	private ensureWatchingChatModel(uriKey: string, model: IChatModel): void {

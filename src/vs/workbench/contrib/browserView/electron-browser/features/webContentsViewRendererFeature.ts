@@ -18,7 +18,7 @@ class WebContentsViewRendererFeature extends BrowserEditorContribution {
 		@IInstantiationService instantiationService: IInstantiationService,
 	) {
 		super(editor);
-		this.host = this._register(instantiationService.createInstance(WebContentsViewHost, editor.window, () => editor.ensureBrowserFocus()));
+		this.host = this._register(instantiationService.createInstance(WebContentsViewHost, editor.window, () => editor.ensureBrowserFocus(), undefined));
 	}
 
 	override get widgets(): readonly IBrowserEditorWidget[] {

@@ -43,7 +43,7 @@ interface IAuxiliaryBarPartConfiguration {
 	showLabels: boolean;
 }
 
-export const DEFAULT_AUXILIARYBAR_WIDTH = 420;
+export const DEFAULT_AUXILIARYBAR_WIDTH = 320;
 
 export class AuxiliaryBarPart extends AbstractPaneCompositePart {
 
@@ -83,6 +83,9 @@ export class AuxiliaryBarPart extends AbstractPaneCompositePart {
 
 	private configuration: IAuxiliaryBarPartConfiguration;
 	private readonly visibleViewContainersTracker: VisibleViewContainersTracker;
+	private customHeaderEl: HTMLElement | undefined;
+	private customHeaderAttached = false;
+	private titleAreaHidden = false;
 
 	constructor(
 		@INotificationService notificationService: INotificationService,
@@ -104,6 +107,7 @@ export class AuxiliaryBarPart extends AbstractPaneCompositePart {
 			Parts.AUXILIARYBAR_PART,
 			{
 				hasTitle: true,
+				titleHeight: () => this.titleAreaHidden ? 0 : undefined,
 				trailingSeparator: true,
 				borderWidth: () => (this.getColor(SIDE_BAR_BORDER) || this.getColor(contrastBorder)) ? 1 : 0,
 			},
@@ -192,6 +196,51 @@ export class AuxiliaryBarPart extends AbstractPaneCompositePart {
 		}
 	}
 
+	override create(parent: HTMLElement): void {
+		super.create(parent);
+		if (this.customHeaderEl && !this.customHeaderAttached) {
+			this.setHeaderArea(this.customHeaderEl);
+			this.customHeaderAttached = true;
+		}
+		parent.classList.toggle('aexus-has-top-nav', !!this.customHeaderEl);
+		parent.classList.toggle('aexus-hide-title-area', this.titleAreaHidden);
+		if (this.titleArea && this.titleAreaHidden) {
+			this.titleArea.style.display = 'none';
+		}
+	}
+
+	setCustomHeaderArea(element: HTMLElement | undefined): void {
+		if (this.customHeaderEl === element) {
+			return;
+		}
+		if (this.customHeaderAttached) {
+			this.customHeaderAttached = false;
+			this.removeHeaderArea();
+		}
+		this.customHeaderEl = element;
+		if (element && this.getContainer()) {
+			// Tear down any built-in composite bar first so headerArea is never double-mounted.
+			this.updateCompositeBar();
+			this.setHeaderArea(element);
+			this.customHeaderAttached = true;
+		} else if (!element && this.getContainer()) {
+			this.updateCompositeBar();
+		}
+		this.getContainer()?.classList.toggle('aexus-has-top-nav', !!element);
+	}
+
+	setTitleAreaHidden(hidden: boolean): void {
+		if (this.titleAreaHidden === hidden) {
+			return;
+		}
+		this.titleAreaHidden = hidden;
+		this.getContainer()?.classList.toggle('aexus-hide-title-area', hidden);
+		if (this.titleArea) {
+			this.titleArea.style.display = hidden ? 'none' : '';
+		}
+		this.relayout();
+	}
+
 	override updateStyles(): void {
 		super.updateStyles();
 
@@ -275,7 +324,7 @@ export class AuxiliaryBarPart extends AbstractPaneCompositePart {
 	}
 
 	protected shouldShowCompositeBar(): boolean {
-		if (this.configuration.position === ActivityBarPosition.HIDDEN) {
+		if (this.customHeaderEl || this.configuration.position === ActivityBarPosition.HIDDEN) {
 			return false;
 		}
 

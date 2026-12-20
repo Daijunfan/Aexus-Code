@@ -13,6 +13,8 @@ import {
 	detectToolErrorInStreamChunk,
 	detectToolErrorInStreamPart,
 	estimateTextTokens,
+	normalizeProviderTokenUsage,
+	withMatchingUsageSteps,
 	type EngineTurnTokenUsage,
 } from '../src/usageTracker.ts';
 
@@ -234,7 +236,9 @@ describe('createTurnInterimUsageTracker (multi-engine live streaming usage)', ()
 			estimated: false,
 		});
 		assert.equal(acc.stepCount, 2);
-		assert.deepEqual(afterStep2, {
+		const { steps, ...totals } = afterStep2;
+		assert.deepEqual(steps?.map(step => step.totalTokens), [2000, 3500]);
+		assert.deepEqual(totals, {
 			inputTokens: 2700,
 			outputTokens: 550,
 			cacheReadTokens: 2100,
@@ -275,5 +279,73 @@ describe('createTurnInterimUsageTracker (multi-engine live streaming usage)', ()
 		assert.equal(delta.inputTokens, 9_000);
 		assert.equal(delta.outputTokens, 600, 'Must subtract 12,000 baseline outputTokens instead of charging 12,600');
 		assert.equal(delta.costUsd, 0.03, 'Must subtract $0.42 baseline costUsd instead of re-charging historical cost');
+	});
+});
+
+describe('provider usage for API pricing', () => {
+	test('OpenAI subtracts both reads and writes from input and includes reasoning in output once', () => {
+		const usage = normalizeProviderTokenUsage({
+			model: 'gpt-6.3-astra',
+			usage: {
+				input_tokens: 12000, output_tokens: 500, total_tokens: 12500,
+				input_tokens_details: {
+					cached_tokens: 4000, cache_write_tokens: 7000,
+					cache_write_tokens_details: { ttl_30m_tokens: 3000, ttl_12h_tokens: 4000 },
+				},
+				output_tokens_details: { reasoning_tokens: 350 },
+			},
+		});
+		assert.deepEqual(usage, {
+			inputTokens: 1000, cacheReadTokens: 4000, cacheWriteTokens: 7000, cacheWrite12hTokens: 4000,
+			outputTokens: 500, totalTokens: 12500, model: 'gpt-6.3-astra', estimated: false,
+		});
+	});
+
+	test('Claude cache write subtypes never increase the number of writes', () => {
+		const usage = normalizeProviderTokenUsage({
+			model: 'deepseek-flash[1m]',
+			usage: {
+				input_tokens: 500, output_tokens: 100, cache_read_input_tokens: 250,
+				cache_creation_input_tokens: 150, cache_creation: { ephemeral_5m_input_tokens: 50, ephemeral_1h_input_tokens: 100 },
+			},
+		});
+		assert.equal(usage?.model, 'deepseek-flash[1m]');
+		assert.equal(usage?.totalTokens, 1000);
+		assert.equal(usage?.cacheWrite1hTokens, 100);
+	});
+
+	test('Pi and OpenCode keep provider and actual model even at zero reported cost', () => {
+		const steps = createMultiStepTurnUsageAccumulator();
+		const pi = normalizeProviderTokenUsage({
+			provider: 'group-openai', model: 'gpt-6', usage: { input: 130000, output: 300, cacheRead: 500, cost: { total: 0 } },
+		}, { model: 'stale' })!;
+		const opencode = normalizeProviderTokenUsage({
+			providerID: 'custom', modelID: 'model-b', cost: 0,
+			tokens: { input: 140000, output: 100, reasoning: 200, cache: { read: 200, write: 100 } },
+		})!;
+		steps.recordStep('1', pi);
+		const agg = steps.recordStep('2', opencode);
+		assert.equal(agg.outputTokens, 600);
+		assert.deepEqual(agg.steps?.map(s => s.model), ['group-openai/gpt-6', 'custom/model-b']);
+		assert.deepEqual(agg.steps?.map(s => s.inputTokens), [130000, 140000]);
+		const { steps: calls, ...result } = agg;
+		assert.deepEqual(withMatchingUsageSteps(result, agg).steps, calls);
+		assert.equal(withMatchingUsageSteps(pi, agg).steps, undefined, 'exclude resumed session history');
+		assert.equal(normalizeProviderTokenUsage({ input: 5, output: 20, reasoning: 15, total: 25 })?.outputTokens, 20);
+	});
+
+	test('ACP, DeepSeek, Codex and Gemini count each cache or thought token once', () => {
+		const samples = [
+			{ usage: { inputTokens: 100, outputTokens: 15, thoughtTokens: 5, cachedReadTokens: 20, cachedWriteTokens: 0, totalTokens: 120 } },
+			{ prompt_tokens: 100, prompt_cache_hit_tokens: 20, prompt_cache_miss_tokens: 80, completion_tokens: 20 },
+			{ tokenUsage: { total: { inputTokens: 100, cachedInputTokens: 20, outputTokens: 20, reasoningOutputTokens: 5, totalTokens: 120 } } },
+			{ usageMetadata: { promptTokenCount: 100, cachedContentTokenCount: 20, candidatesTokenCount: 15, thoughtsTokenCount: 5 } },
+		];
+		for (const sample of samples) {
+			assert.deepEqual(normalizeProviderTokenUsage(sample), {
+				inputTokens: 80, outputTokens: 20, cacheReadTokens: 20, cacheWriteTokens: 0, totalTokens: 120, estimated: false,
+			});
+		}
+		assert.equal(normalizeProviderTokenUsage({ totalTokens: 120 })?.estimated, true);
 	});
 });

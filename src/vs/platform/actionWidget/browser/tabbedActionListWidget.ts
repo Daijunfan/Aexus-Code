@@ -10,6 +10,7 @@ import { ActionBar } from '../../../base/browser/ui/actionbar/actionbar.js';
 import { Button } from '../../../base/browser/ui/button/button.js';
 import { getDefaultHoverDelegate } from '../../../base/browser/ui/hover/hoverDelegateFactory.js';
 import { IListAccessibilityProvider } from '../../../base/browser/ui/list/listWidget.js';
+import { abovePickerAnchor, getPickerAnchor } from '../../../base/browser/ui/contextview/contextview.js';
 import { Menu } from '../../../base/browser/ui/menu/menu.js';
 import { Radio } from '../../../base/browser/ui/radio/radio.js';
 import { DomScrollableElement } from '../../../base/browser/ui/scrollbar/scrollableElement.js';
@@ -279,6 +280,11 @@ export class TabbedActionListWidget extends Disposable {
 	 * If a popup is already visible, it is replaced in place.
 	 */
 	show<T>(options: ITabbedActionListShowOptions<T>): void {
+		const field = getPickerAnchor(options.anchor);
+		const limit = field ? Math.max(1, field.clientWidth - 10) : undefined;
+		if (limit !== undefined && options.width !== undefined) {
+			options = { ...options, width: Math.min(limit, options.width) };
+		}
 		const isSwap = this.isVisible;
 		if (isSwap) {
 			this._swappingTab = true;
@@ -320,7 +326,7 @@ export class TabbedActionListWidget extends Disposable {
 		let listRef: ActionList<T> | undefined;
 
 		this._contextViewService.showContextView({
-			getAnchor: () => options.anchor,
+			getAnchor: () => field ? abovePickerAnchor(field) : options.anchor,
 			render: (container: HTMLElement) => {
 				const renderDisposables = new DisposableStore();
 				const detailsDisposables = renderDisposables.add(new MutableDisposable<DisposableStore>());
@@ -619,11 +625,15 @@ export class TabbedActionListWidget extends Disposable {
 					options.accessibilityProvider,
 					{
 						...listOptions,
-						anchorPosition: this._anchorPosition ?? listOptions?.anchorPosition,
+						...(limit !== undefined && {
+							minWidth: Math.min(limit, listOptions?.minWidth ?? 0),
+							maxWidth: Math.min(limit, listOptions?.maxWidth ?? limit),
+						}),
+						anchorPosition: field ? AnchorPosition.ABOVE : this._anchorPosition ?? listOptions?.anchorPosition,
 						// The tabs are part of the popup, so they have to fit beside the anchor too.
 						getPopupChromeHeight: getChromeHeight,
 					},
-					options.anchor,
+					field ? abovePickerAnchor(field) : options.anchor,
 				));
 				listRef = list;
 				const measureSizing = (sizing: ITabbedActionListBuildResult<T>) => list.computeHeightForItems(sizing.items, sizing.listOptions?.collapsedByDefault, sizing.listOptions) || undefined;

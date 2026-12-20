@@ -10,7 +10,7 @@ import { convertHtmlToMarkdown } from '../../../../../../../base/browser/htmlToM
 import { HierarchicalKind } from '../../../../../../../base/common/hierarchicalKind.js';
 import { Disposable } from '../../../../../../../base/common/lifecycle.js';
 import { revive } from '../../../../../../../base/common/marshalling.js';
-import { Mimes } from '../../../../../../../base/common/mime.js';
+import { getMediaMime, Mimes } from '../../../../../../../base/common/mime.js';
 import { Schemas } from '../../../../../../../base/common/network.js';
 import { basename, joinPath } from '../../../../../../../base/common/resources.js';
 import { URI, UriComponents } from '../../../../../../../base/common/uri.js';
@@ -23,9 +23,10 @@ import { IModelService } from '../../../../../../../editor/common/services/model
 import { IOutlineModelService } from '../../../../../../../editor/contrib/documentSymbols/browser/outlineModel.js';
 import { getDefinitionsAtPosition } from '../../../../../../../editor/contrib/gotoSymbol/browser/goToSymbol.js';
 import { localize } from '../../../../../../../nls.js';
+import { IClipboardService } from '../../../../../../../platform/clipboard/common/clipboardService.js';
 import { IEnvironmentService } from '../../../../../../../platform/environment/common/environment.js';
 import { IFileService } from '../../../../../../../platform/files/common/files.js';
-import { IInstantiationService } from '../../../../../../../platform/instantiation/common/instantiation.js';
+import { IInstantiationService, ServicesAccessor } from '../../../../../../../platform/instantiation/common/instantiation.js';
 import { IConfigurationService } from '../../../../../../../platform/configuration/common/configuration.js';
 import { ILogService } from '../../../../../../../platform/log/common/log.js';
 import { IExtensionService, isProposedApiEnabled } from '../../../../../../services/extensions/common/extensions.js';
@@ -148,6 +149,42 @@ export class PasteImageProvider implements DocumentPasteEditProvider {
 		const edit = createCustomPasteEdit(model, [scaledImageContext], mimeType, this.kind, localize('pastedImageAttachment', 'Pasted Image Attachment'), this.pasteTargetService);
 		return createEditSession(edit);
 	}
+}
+
+// Native edit contexts can expose files alongside a text flavour. Read the
+// files during the paste event, before editor providers negotiate a text edit.
+export function readPastedImages(accessor: ServicesAccessor, e: ClipboardEvent, existing: readonly IChatRequestVariableEntry[]): Promise<IChatRequestVariableEntry[]> | undefined {
+	const data = e.clipboardData;
+	if (!data || e.defaultPrevented || data.types.includes(CHAT_ATTACHMENT_MIME_TYPE)) { return; }
+	const files = Array.from(data.files);
+	const images = files.map(file => ({ file, mime: file.type || getMediaMime(file.name) || '' }))
+		.filter(item => /^image\/(png|jpe?g|webp|gif|bmp|tiff)$/i.test(item.mime));
+	const nativeImage = e.isTrusted && !files.length && (!data.types.length || data.types.some(type => type.startsWith('image/')));
+	if (!images.length && !nativeImage) { return; }
+	const clipboard = accessor.get(IClipboardService);
+	const fileService = accessor.get(IFileService);
+	const folder = joinPath(accessor.get(IEnvironmentService).workspaceStorageHome, 'vscode-chat-images');
+	const inputs = images.length ? images.map(({ file, mime }) => ({
+		mime, bytes: file.arrayBuffer().then(data => new Uint8Array(data)),
+	})) : [{ mime: 'image/png', bytes: clipboard.readImage() }];
+	e.preventDefault();
+	e.stopPropagation();
+	return (async () => {
+		const entries: IChatRequestVariableEntry[] = [];
+		const base = localize('pastedImageName', 'Pasted Image');
+		for (const { mime, bytes } of inputs) {
+			const data = await bytes;
+			if (!data.byteLength) { continue; }
+			const ref = await createFileForMedia(fileService, folder, data, mime);
+			if (!ref) { continue; }
+			const known = [...existing, ...entries];
+			let name = base;
+			for (let i = 2; known.some(a => a.name === name); i++) { name = base + ' ' + i; }
+			const entry = await getImageAttachContext(data, mime, CancellationToken.None, name, ref);
+			if (entry && !known.some(a => a.id === entry.id)) { entries.push(entry); }
+		}
+		return entries;
+	})();
 }
 
 async function getImageAttachContext(data: Uint8Array, mimeType: string, token: CancellationToken, displayName: string, resource: URI): Promise<IChatRequestVariableEntry | undefined> {

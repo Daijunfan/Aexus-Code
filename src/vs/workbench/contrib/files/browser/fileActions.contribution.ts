@@ -5,7 +5,7 @@
 
 import './media/projectNavigation.css';
 import * as nls from '../../../../nls.js';
-import { $, append } from '../../../../base/browser/dom.js';
+import { $, append, DisposableResizeObserver, getWindow } from '../../../../base/browser/dom.js';
 import { BaseActionViewItem, IBaseActionViewItemOptions } from '../../../../base/browser/ui/actionbar/actionViewItems.js';
 import { IAction } from '../../../../base/common/actions.js';
 import { Emitter, Event } from '../../../../base/common/event.js';
@@ -39,7 +39,9 @@ import { Codicon } from '../../../../base/common/codicons.js';
 import { Categories } from '../../../../platform/action/common/actionCommonCategories.js';
 import { URI } from '../../../../base/common/uri.js';
 import { IWorkspaceFolder } from '../../../../platform/workspace/common/workspace.js';
-import { WorkbenchModeContext } from '../../../services/workbenchMode/common/workbenchMode.js';
+import { AdeProjectFocusedContext, IAdeProjectsService } from '../../ade/common/ade.js';
+import { IWorkbenchLayoutService, Parts } from '../../../services/layout/browser/layoutService.js';
+import { IWorkbenchModeService, WorkbenchModeContext } from '../../../services/workbenchMode/common/workbenchMode.js';
 import { IProjectNavigationService, ProjectFocusedContext, ProjectForwardContext } from './projectNavigationService.js';
 
 // Contribute Global Actions
@@ -75,6 +77,10 @@ registerAction2(class EnterProjectAction extends Action2 {
 	}
 });
 
+const focusedInMode = ContextKeyExpr.or(
+	ContextKeyExpr.and(WorkbenchModeContext.isEqualTo('ide'), ProjectFocusedContext),
+	ContextKeyExpr.and(WorkbenchModeContext.isEqualTo('ade'), AdeProjectFocusedContext),
+);
 const CURRENT_PROJECT_ACTION_ID = 'workbench.action.projects.current';
 
 function formatFocusedProjectTarget(uri: URI): string {
@@ -88,13 +94,15 @@ registerAction2(class GoToProjectHomeAction extends Action2 {
 		super({
 			id: 'workbench.action.projects.home',
 			title: nls.localize2('projectHome', "Home"),
-			icon: Codicon.home,
+			icon: Codicon.arrowLeft,
 			f1: true,
-			precondition: ProjectFocusedContext,
+			precondition: focusedInMode,
+			menu: { id: MenuId.TitleBarProjectNavigation, group: 'navigation', order: 0, when: focusedInMode },
 		});
 	}
 	run(accessor: ServicesAccessor): void {
-		accessor.get(IProjectNavigationService).goHome();
+		if (accessor.get(IWorkbenchModeService).mode === 'ade') { accessor.get(IAdeProjectsService).focusProject?.(); }
+		else { accessor.get(IProjectNavigationService).goHome(); }
 	}
 });
 
@@ -104,15 +112,16 @@ registerAction2(class SwitchFocusedProjectAction extends Action2 {
 			id: CURRENT_PROJECT_ACTION_ID,
 			title: nls.localize2('currentProject', "Switch Focused Project"),
 			f1: true,
-			precondition: ProjectFocusedContext,
-			menu: { id: MenuId.TitleBarProjectNavigation, group: 'navigation', order: 1, when: ProjectFocusedContext }
+			precondition: focusedInMode,
+			menu: { id: MenuId.TitleBarProjectNavigation, group: 'navigation', order: 1, when: focusedInMode }
 		});
 	}
 	async run(accessor: ServicesAccessor): Promise<void> {
 		const navigation = accessor.get(IProjectNavigationService);
 		const quickInput = accessor.get(IQuickInputService);
-		const focusedKey = navigation.focusedProject?.uri.toString();
-		const picks: Array<IQuickPickItem & { readonly uri: URI }> = navigation.orderedProjects.map(project => {
+		const ade = accessor.get(IWorkbenchModeService).mode === 'ade' ? accessor.get(IAdeProjectsService) : undefined;
+		const focusedKey = (ade ? ade.focusedProject : navigation.focusedProject)?.uri.toString();
+		const picks: Array<IQuickPickItem & { readonly uri: URI }> = (ade ? ade.projects : navigation.orderedProjects).map(project => {
 			const isRemote = project.uri.scheme === AEXUS_SSH_SCHEME;
 			const isCurrent = project.uri.toString() === focusedKey;
 			return {
@@ -134,7 +143,8 @@ registerAction2(class SwitchFocusedProjectAction extends Action2 {
 			activeItem,
 		});
 		if (picked) {
-			navigation.enterProject(picked.uri);
+			if (ade) { ade.focusProject?.(picked.uri); }
+			else { navigation.enterProject(picked.uri); }
 		}
 	}
 });
@@ -147,7 +157,7 @@ registerAction2(class GoForwardToProjectAction extends Action2 {
 			icon: Codicon.arrowRight,
 			f1: true,
 			precondition: ProjectForwardContext,
-			menu: { id: MenuId.TitleBarProjectNavigation, group: 'navigation', order: 2, when: ProjectForwardContext }
+			menu: { id: MenuId.TitleBarProjectNavigation, group: 'navigation', order: 2, when: ContextKeyExpr.and(WorkbenchModeContext.isEqualTo('ide'), ProjectForwardContext) }
 		});
 	}
 	run(accessor: ServicesAccessor): void {
@@ -164,11 +174,15 @@ class CurrentProjectNavViewItem extends BaseActionViewItem {
 		action: IAction,
 		options: IBaseActionViewItemOptions,
 		@IProjectNavigationService private readonly navigation: IProjectNavigationService,
+		@IAdeProjectsService private readonly ade: IAdeProjectsService,
+		@IWorkbenchModeService private readonly modes: IWorkbenchModeService,
+		@IWorkbenchLayoutService private readonly layout: IWorkbenchLayoutService,
 	) {
 		super(undefined, action, options);
 		this._register(Event.any(
 			this.navigation.onDidChangeProject,
 			this.navigation.onDidChangeProjectOrder,
+			this.ade.onDidChange, this.modes.onDidChangeMode,
 		)(() => this.syncFromNavigation()));
 	}
 
@@ -183,10 +197,27 @@ class CurrentProjectNavViewItem extends BaseActionViewItem {
 		const chevron = append(this.pillEl, $('span.aexus-nav-project-chevron', { 'aria-hidden': 'true' }));
 		chevron.classList.add(...ThemeIcon.asClassNameArray(Codicon.chevronDown));
 		this.syncFromNavigation();
+
+		const win = getWindow(container);
+		const sidebar = this.layout.getContainer(win, Parts.SIDEBAR_PART);
+		const bar = this.layout.getContainer(win, Parts.TITLEBAR_PART);
+		if (sidebar && bar) {
+			const align = () => {
+				const bounds = sidebar.getBoundingClientRect();
+				if (!bounds.width) { bar.style.removeProperty('--project-width'); return; }
+				const toolbar = container.closest<HTMLElement>('.project-navigation-toolbar');
+				const scale = toolbar?.offsetHeight ? toolbar.getBoundingClientRect().height / toolbar.offsetHeight : 1;
+				bar.style.setProperty('--project-width', (bounds.width / scale) + 'px');
+				bar.style.setProperty('--project-start', (bounds.left / scale) + 'px');
+			};
+			const observer = this._register(new DisposableResizeObserver('projectFocus', align, win));
+			this._register(observer.observe(sidebar));
+			this._register(observer.observe(bar));
+		}
 	}
 
 	protected override getTooltip(): string | undefined {
-		const project = this.navigation.focusedProject;
+		const project = this.modes.mode === 'ade' ? this.ade.focusedProject : this.navigation.focusedProject;
 		if (!project) {
 			return nls.localize('switchFocusedProjectTooltipEmpty', "Switch Focused Project");
 		}
@@ -197,7 +228,7 @@ class CurrentProjectNavViewItem extends BaseActionViewItem {
 		if (!this.pillEl || !this.dotEl || !this.nameEl) {
 			return;
 		}
-		const project = this.navigation.focusedProject;
+		const project = this.modes.mode === 'ade' ? this.ade.focusedProject : this.navigation.focusedProject;
 		const isRemote = project?.uri.scheme === AEXUS_SSH_SCHEME;
 		this.pillEl.dataset.remote = String(isRemote);
 		this.pillEl.setAttribute('aria-label', project

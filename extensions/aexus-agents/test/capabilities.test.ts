@@ -82,10 +82,14 @@ function writeCaseFile(cwd: string, relativePath: string, content: string): void
 	fs.writeFileSync(filePath, content);
 }
 
+writeCaseFile(isolatedHome, '.gemini/antigravity/builtin/skills/agy-customizations/SKILL.md', '---\ndescription: Antigravity settings\n---\nHelp');
+
 const skillFilePath = writeWorkspaceFile('.claude/skills/my-skill/SKILL.md', [
 	'---',
 	'name: my-skill',
-	'description: My local skill description',
+	'description: >-',
+	'  My local skill',
+	'  description',
 	'argument-hint: "[topic]"',
 	'---',
 	'# My Skill',
@@ -155,6 +159,7 @@ describe('discoverEngineModels & buildOptionGroupsForSession (8 real engines, ze
 	test('Claude Code replaceBuiltInOptions drops built-in aliases while keeping picker models', async () => {
 		const cwd = createCaseDir('claude-replace');
 		writeCaseFile(cwd, '.claude/settings.json', JSON.stringify({
+			modelSettings: { retired: { supportsImages: true } },
 			modelPicker: {
 				replaceBuiltInOptions: true,
 				options: [
@@ -164,8 +169,20 @@ describe('discoverEngineModels & buildOptionGroupsForSession (8 real engines, ze
 			},
 		}));
 
-		const models = await discoverEngineModels('aexus-claude', cwd);
+		const models = await discoverEngineModels('aexus-claude', cwd, [{ id: 'retired', name: 'Retired' }]);
 		assert.deepEqual(models.map(m => m.id), ['default', 'claude-custom-sonnet', 'claude-custom-opus']);
+	});
+
+	test('Live Pi list excludes offline provider caches and Cline ignores other providers’ previous selections', async () => {
+		const cwd = createCaseDir('active-options');
+		writeCaseFile(cwd, '.pi/models-store.json', JSON.stringify({ offline: { models: [{ id: 'legacy' }] } }));
+		const pi = await discoverEngineModels('aexus-pi', cwd, [{ id: 'team/current', name: 'Current' }]);
+		assert.deepEqual(pi.map(m => m.id), ['default', 'team/current']);
+		writeCaseFile(cwd, '.cline/settings/providers.json', JSON.stringify({
+			lastUsedProvider: 'team', providers: { team: { settings: { model: 'current' } }, retired: { settings: { model: 'legacy' } } },
+		}));
+		const cline = await discoverEngineModels('aexus-cline', cwd);
+		assert.deepEqual(cline.map(m => m.id), ['default', 'current']);
 	});
 
 	test('Codex discovers models_cache.json entries and filters hidden models', async () => {
@@ -215,6 +232,7 @@ describe('discoverSlashCommands & discoverCustomizationFiles (engine-native comm
 		for (const engineId of ENGINE_IDS) {
 			const commands = await discoverSlashCommands(engineId, workspace);
 			const names = commands.map(c => c.name);
+			assert.equal(names.includes('agy-customizations'), engineId === 'aexus-antigravity', engineId + ' engine-specific built-in skills');
 			assert.equal(names.includes('goal'), engineId === 'aexus-antigravity', `${engineId} native goal availability`);
 			assert.equal(names.includes('mission'), false, `${engineId} must not expose legacy /mission`);
 			assert.equal(names.includes('teamwork'), engineId === 'aexus-antigravity', `${engineId} native teamwork availability`);
@@ -222,6 +240,12 @@ describe('discoverSlashCommands & discoverCustomizationFiles (engine-native comm
 				assert.ok(names.includes(localName), `${engineId} must discover ${localName}`);
 			}
 		}
+	});
+
+	test('slash suggestions show the folded skill description and retain the following argument hint', async () => {
+		const skill = (await discoverSlashCommands('aexus-codex', workspace)).find(c => c.name === 'my-skill');
+		assert.equal(skill?.description, 'My local skill description');
+		assert.equal(skill?.argumentHint, '[topic]');
 	});
 
 	test('discoverCustomizationFiles surfaces skills, prompts, agents, instructions, and built-in commands', async () => {

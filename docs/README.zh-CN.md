@@ -25,11 +25,9 @@
   <img src="promo/aexus-01-flagship-command-center-dark.png" width="100%" alt="Aexus Code ADE 指挥中心" />
 </p>
 
-## 当前 main 分支的 Engineering
+## ADE 和 IDE
 
-从项目侧栏打开 Engineering。Aexus-Code 连接独立的 Aether 服务，显示与 Chrome 同步的 Worktree、组织图、事实 DAG 和白板。点击员工会在原生 Chat 侧栏打开会话，支持思考块、工具、文件 Diff 和运行中插话。SSH 主机管理、独立 IDE 聊天和 IDE 切换仍由桌面宿主提供。
-
-本机开发时，将同级 Aexus-Aether 仓库编译出的 `target/release/aether` 放入 PATH，或设置 `AETHER_EXECUTABLE`。旧桌面架构、旧白板命令和对应发布截图归档于 `legacy-electron-v1.1.0`。
+ADE 左侧一个文件夹对应一个项目，点击会话在中央打开。右侧提供跨项目会话监控和全局秘书。IDE 右栏按当前项目筛选。详见 [ADE 与命令行指南](ADE.md)。
 
 ## 快速开始与源码构建
 

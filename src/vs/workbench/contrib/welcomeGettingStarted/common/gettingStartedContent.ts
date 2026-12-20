@@ -214,16 +214,6 @@ export const walkthroughs: GettingStartedWalkthroughContent = [
 					media: { type: 'svg', altText: 'Aexus Code ADE Projects', path: 'learn.svg' },
 				},
 				{
-					id: 'adeCreateProjectPageStep',
-					title: localize('gettingStarted.adeProjectPage.title', "Create or Open a Project Page"),
-					description: localize('gettingStarted.adeProjectPage.description', "Create a Project Page under your workspace folder to orchestrate multi-engine Coding Agents, departments, tickets, and shared whiteboards.\n{0}", Button(localize('adeCreatePageWalkBtn', "New Project Page"), 'command:workbench.action.ade.createProjectPage')),
-					completionEvents: [
-						'onCommand:workbench.action.ade.createProjectPage',
-						'onCommand:workbench.action.ade.openProjectPage'
-					],
-					media: { type: 'svg', altText: 'Aexus Code Project Page', path: 'learn.svg' },
-				},
-				{
 					id: 'pickColorTheme',
 					title: localize('gettingStarted.pickColor.title', "Choose your theme"),
 					description: localize('gettingStarted.pickColor.description.interpolated', "The right theme helps you focus on your code, is easy on your eyes, and is simply more fun to use.\n{0}", Button(localize('titleID', "Browse Color Themes"), 'command:workbench.action.selectTheme')),

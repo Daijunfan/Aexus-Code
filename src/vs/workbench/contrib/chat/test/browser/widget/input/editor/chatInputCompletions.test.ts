@@ -29,7 +29,7 @@ import { WordDistance } from '../../../../../../../../editor/contrib/suggest/bro
 import { IOutlineModelService, OutlineModel } from '../../../../../../../../editor/contrib/documentSymbols/browser/outlineModel.js';
 import { TestCodeEditorService } from '../../../../../../../../editor/test/browser/editorTestServices.js';
 import { withAsyncTestCodeEditor, withTestCodeEditor } from '../../../../../../../../editor/test/browser/testCodeEditor.js';
-import { CommandsRegistry } from '../../../../../../../../platform/commands/common/commands.js';
+import { CommandsRegistry, ICommandService } from '../../../../../../../../platform/commands/common/commands.js';
 import { createTextModel } from '../../../../../../../../editor/test/common/testTextModel.js';
 import { TestConfigurationService } from '../../../../../../../../platform/configuration/test/common/testConfigurationService.js';
 import { IFileService } from '../../../../../../../../platform/files/common/files.js';
@@ -39,6 +39,9 @@ import { NullLogService } from '../../../../../../../../platform/log/common/log.
 import { TestThemeService } from '../../../../../../../../platform/theme/test/common/testThemeService.js';
 import { ISharedWebContentExtractorService } from '../../../../../../../../platform/webContentExtractor/common/webContentExtractor.js';
 import { workbenchInstantiationService } from '../../../../../../../test/browser/workbenchTestServices.js';
+import { IHistoryService } from '../../../../../../../services/history/common/history.js';
+import { ISearchService } from '../../../../../../../services/search/common/search.js';
+import { IAdeProjectsService } from '../../../../../../ade/common/ade.js';
 import { ChatSubmitAction } from '../../../../../browser/actions/chatExecuteActions.js';
 import { ChatAttachmentModel } from '../../../../../browser/attachments/chatAttachmentModel.js';
 import { IChatAttachmentResolveService } from '../../../../../browser/attachments/chatAttachmentResolveService.js';
@@ -128,6 +131,127 @@ suite('BuiltinDynamicCompletions symbols', () => {
 			});
 		});
 	}
+});
+
+suite('Aexus native composer', () => {
+	const store = ensureNoDisposablesAreLeakedInTestSuite();
+
+	test('uses the session folder, follows secretary project changes, and resolves only the selected SSH directory', async () => {
+		const inst = workbenchInstantiationService(undefined, store);
+		const language = new LanguageFeaturesService();
+		const model = store.add(createTextModel('@', null, undefined, URI.from({ scheme: Schemas.vscodeChatInput, path: '/aexus' })));
+		const local = URI.file('/qa/local');
+		const empty = URI.file('/qa/empty');
+		const remote = URI.parse('aexus-ssh://qa/Repo');
+		const projects = inst.get(IAdeProjectsService);
+		for (const project of [local, empty, remote]) { projects.registerProject(project); }
+		projects.selectProject(empty);
+		let current = URI.parse('aexus-codex:/1');
+		const widget = () => upcastDeepPartial<IChatWidget>({
+			location: ChatAgentLocation.Chat, lockedAgentId: current.scheme, supportsFileReferences: true,
+			viewModel: upcastPartial<ChatViewModel>({ model: upcastPartial<IChatModel>({ sessionResource: current }) }), attachmentCapabilities: { supportsFileAttachments: true },
+		});
+		inst.stub(IChatWidgetService, { getWidgetByInputUri: widget });
+		inst.stub(ILanguageFeaturesService, language);
+		inst.stub(IChatSessionsService, new MockChatSessionsService());
+		inst.stub(IOutlineModelService, { getCachedModels: () => [] });
+		inst.stub(ICommandService, {}, 'executeCommand', async (command: string, resource: URI) => {
+			assert.strictEqual(command, 'aexus.agentEngines.info');
+			return { projectUri: local, secretary: resource.path === '/secretary' };
+		});
+		inst.stub(IHistoryService, { getHistory: () => [{ resource: URI.file('/qa/other/hidden.md') }] });
+		inst.stub(ILabelService, { getUriBasenameLabel: uri => uri.path.split('/').at(-1)!, getUriLabel: uri => uri.path });
+		const directories: string[] = [];
+		inst.stub(IFileService, {}, 'resolve', async (resource: URI) => {
+			directories.push(resource.toString());
+			return {
+				children: resource.path === empty.path ? [] : ['Example.md', 'src', '.git'].map(name => ({
+					name, resource: URI.joinPath(resource, name), isDirectory: name !== 'Example.md',
+				}))
+			};
+		});
+		const searches: string[] = [];
+		inst.stub(ISearchService, {}, 'fileSearch', async (query: { folderQueries: { folder: URI }[]; cacheKey?: string }) => {
+			assert.strictEqual(query.cacheKey, undefined, 'repeated glob queries must not use the plain-text file cache');
+			const folder = query.folderQueries[0].folder;
+			searches.push(folder.toString());
+			return { results: [{ resource: URI.joinPath(folder, 'src', 'index.ts') }] };
+		});
+		store.add(inst.createInstance(BuiltinDynamicCompletions));
+		const provider = language.completionProvider.ordered(model).find(p => p._debugDisplayName === 'chatVarCompletions-fileAndFolder')!;
+		async function complete(value: string) {
+			model.setValue(value);
+			const result = await provider.provideCompletionItems(model, new Position(1, value.length + 1), { triggerKind: CompletionTriggerKind.Invoke }, CancellationToken.None);
+			return result?.suggestions.map(s => String((s.command!.arguments![0] as { variable: IDynamicVariable }).variable.data));
+		}
+		for (const engine of ['codex', 'claude']) {
+			current = URI.parse('aexus-' + engine + ':/1');
+			assert.deepStrictEqual(await complete('@'), ['file:///qa/local/Example.md', 'file:///qa/local/src']);
+			assert.deepStrictEqual(await complete('Review @ind'), ['file:///qa/local/src/index.ts']);
+		}
+		current = URI.parse('aexus-codex:/secretary');
+		assert.deepStrictEqual(await complete('@'), []);
+		projects.selectProject(remote);
+		assert.deepStrictEqual(await complete('@src/Ex'), ['aexus-ssh://qa/Repo/src/Example.md']);
+		projects.selectProject(local);
+		assert.deepStrictEqual(await complete('#'), ['file:///qa/local/Example.md', 'file:///qa/local/src']);
+		assert.deepStrictEqual(searches, [local.toString(), local.toString()]);
+		assert.deepStrictEqual(directories, [local, local, empty, URI.joinPath(remote, 'src'), local].map(uri => uri.toString()));
+	});
+
+	test('offers explicit session references by URI without mixing the catalog into bare @', async () => {
+		const inst = workbenchInstantiationService(undefined, store);
+		const language = new LanguageFeaturesService();
+		const model = store.add(createTextModel('@', null, undefined, URI.from({ scheme: Schemas.vscodeChatInput, path: '/aexus' })));
+		const current = URI.parse('aexus-codex:/1');
+		const other = URI.parse('aexus-claude:/1');
+		const widget = upcastDeepPartial<IChatWidget>({ location: ChatAgentLocation.Chat, viewModel: upcastPartial<ChatViewModel>({ model: upcastPartial<IChatModel>({ sessionResource: current }) }) });
+		inst.stub(IChatWidgetService, { getWidgetByInputUri: () => widget });
+		inst.stub(ILanguageFeaturesService, language);
+		inst.stub(IChatSessionsService, new MockChatSessionsService());
+		inst.stub(IOutlineModelService, { getCachedModels: () => [] });
+		let calls = 0;
+		inst.stub(ICommandService, {}, 'executeCommand', async (command: string) => {
+			assert.strictEqual(command, 'aexus.agentEngines.catalog');
+			calls++;
+			return [current, other].map(resource => ({ resource, projectUri: URI.file('/qa'), engineId: resource.scheme, label: 'API review' }));
+		});
+		store.add(inst.createInstance(BuiltinDynamicCompletions));
+		const provider = language.completionProvider.ordered(model).find(p => p._debugDisplayName === 'chatVarCompletions-sessionReference')!;
+		const complete = async (value: string) => {
+			model.setValue(value);
+			return provider.provideCompletionItems(model, new Position(1, value.length + 1), { triggerKind: CompletionTriggerKind.Invoke }, CancellationToken.None);
+		};
+		assert.deepStrictEqual((await complete('@'))?.suggestions.map(s => s.insertText), ['@session:']);
+		assert.strictEqual(calls, 0);
+		for (const leader of ['@', '#']) {
+			const result = await complete(leader + 'session:');
+			assert.strictEqual(result?.suggestions.length, 1);
+			const first = result!.suggestions[0];
+			assert.strictEqual(first.insertText, leader + 'session:API review ');
+			assert.strictEqual(first.documentation, other.toString());
+			assert.strictEqual(String((first.command!.arguments![0] as { variable: IDynamicVariable }).variable.data), other.toString());
+		}
+	});
+
+	test('suggests a locked engine command at the start but leaves inline paths alone', async () => {
+		const language = new LanguageFeaturesService();
+		const model = store.add(createTextModel('/', null, undefined, URI.from({ scheme: Schemas.vscodeChatInput, path: '/aexus' })));
+		const widget = upcastDeepPartial<IChatWidget>({
+			location: ChatAgentLocation.Chat, lockedAgentId: 'aexus-codex',
+			viewModel: upcastPartial<ChatViewModel>({ model: upcastPartial<IChatModel>({ sessionResource: URI.parse('aexus-codex:/1') }) }),
+		});
+		const service = new MockChatWidgetService();
+		service.getWidgetByInputUri = () => widget;
+		store.add(new AgentCompletions(language, service,
+			upcastPartial<IChatAgentService>({ getAgent: () => upcastPartial<IChatAgentData>({ id: 'aexus-codex', slashCommands: [{ name: 'review', description: 'Review changes' }] }) }),
+			upcastPartial<IChatAgentNameService>({}), new MockChatSessionsService()));
+		const provider = language.completionProvider.ordered(model).find(p => p._debugDisplayName === 'chatAgentSubcommand')!;
+		const complete = async () => provider.provideCompletionItems(model, new Position(1, model.getValue().length + 1), { triggerKind: CompletionTriggerKind.Invoke }, CancellationToken.None);
+		assert.deepStrictEqual((await complete())?.suggestions.map(s => s.insertText), ['/review ']);
+		model.setValue('Read /');
+		assert.strictEqual(await complete(), undefined);
+	});
 });
 
 suite('AgentCompletions in agent-host chats', () => {

@@ -22,6 +22,7 @@ import { IKeybindingService } from '../../../../platform/keybinding/common/keybi
 import { IQuickInputService } from '../../../../platform/quickinput/common/quickInput.js';
 import { WindowTitle } from './windowTitle.js';
 import { IEditorGroupsService } from '../../../services/editor/common/editorGroupsService.js';
+import { IWorkbenchModeService } from '../../../services/workbenchMode/common/workbenchMode.js';
 import { IHoverService } from '../../../../platform/hover/browser/hover.js';
 
 export class CommandCenterControl {
@@ -100,6 +101,7 @@ class CommandCenterCenterViewItem extends BaseActionViewItem {
 		@IKeybindingService private _keybindingService: IKeybindingService,
 		@IInstantiationService private _instaService: IInstantiationService,
 		@IEditorGroupsService private _editorGroupService: IEditorGroupsService,
+		@IWorkbenchModeService private readonly _workbenchModeService: IWorkbenchModeService,
 	) {
 		super(undefined, _submenu.actions.find(action => action.id === 'workbench.action.quickOpenWithModes') ?? _submenu.actions[0], options);
 		this._hoverDelegate = options.hoverDelegate ?? getDefaultHoverDelegate('mouse');
@@ -185,7 +187,7 @@ class CommandCenterCenterViewItem extends BaseActionViewItem {
 							const hover = this._store.add(that._hoverService.setupManagedHover(that._hoverDelegate, container, this.getTooltip()));
 
 							// update label & tooltip when window title changes
-							this._store.add(that._windowTitle.onDidChange(() => {
+							this._store.add(Event.any(that._windowTitle.onDidChange, that._workbenchModeService.onDidChangeMode)(() => {
 								hover.update(this.getTooltip());
 								labelElement.textContent = this._getLabel();
 							}));
@@ -210,6 +212,8 @@ class CommandCenterCenterViewItem extends BaseActionViewItem {
 								label = that._windowTitle.getWindowTitle();
 							} else if (that._editorGroupService.partOptions.showTabs === 'none') {
 								label = that._windowTitle.fileName ?? label;
+							} else if (label && that._workbenchModeService.mode === 'ade') {
+								label = localize('label.workspaceSearch', "Search workspace · {0}", label);
 							}
 							if (!label) {
 								label = localize('label.dfl', "Search");

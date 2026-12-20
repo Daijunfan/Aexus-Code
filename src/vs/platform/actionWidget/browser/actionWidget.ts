@@ -4,7 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 import * as dom from '../../../base/browser/dom.js';
 import { ActionBar } from '../../../base/browser/ui/actionbar/actionbar.js';
-import { hasRequiredAncestorClasses, IAnchor } from '../../../base/browser/ui/contextview/contextview.js';
+import { abovePickerAnchor, AnchorAlignment, AnchorPosition, getPickerAnchor, hasRequiredAncestorClasses, IAnchor } from '../../../base/browser/ui/contextview/contextview.js';
 import { IAction } from '../../../base/common/actions.js';
 import { disposableTimeout } from '../../../base/common/async.js';
 import { KeyCode, KeyMod } from '../../../base/common/keyCodes.js';
@@ -96,13 +96,26 @@ export class ActionWidgetService extends Disposable implements IActionWidgetServ
 	}
 
 	show<T>(user: string, supportsPreview: boolean, items: readonly IActionListItem<T>[], delegate: IActionListDelegate<T>, anchor: HTMLElement | StandardMouseEvent | IAnchor, container: HTMLElement | undefined, actionBarActions?: readonly IAction[], accessibilityProvider?: Partial<IListAccessibilityProvider<IActionListItem<T>>>, listOptions?: IActionListOptions, contextViewLayer?: number): void {
+		const field = getPickerAnchor(anchor);
+		const alignRight = field && dom.isHTMLElement(anchor) && anchor.getBoundingClientRect().left > field.getBoundingClientRect().left + field.clientWidth / 2;
+		if (field) {
+			const original = listOptions;
+			const availableWidth = () => Math.min(original?.maxWidth ?? Infinity, Math.max(1, field.clientWidth - 10));
+			listOptions = {
+				...original, anchorPosition: AnchorPosition.ABOVE,
+				get minWidth() { return Math.min(original?.minWidth ?? 0, availableWidth()); },
+				get maxWidth() { return availableWidth(); },
+			};
+			anchor = field;
+		}
 		const visibleContext = ActionWidgetContextKeys.Visible.bindTo(this._contextKeyService);
 		const list = this._instantiationService.createInstance(ActionList, user, supportsPreview, items, delegate, accessibilityProvider, listOptions, anchor);
 		this._contextViewService.showContextView({
-			getAnchor: () => anchor,
+			getAnchor: () => field ? abovePickerAnchor(field) : anchor,
+			anchorAlignment: alignRight ? AnchorAlignment.RIGHT : AnchorAlignment.LEFT,
 			render: (container: HTMLElement) => {
 				visibleContext.set(true);
-				return this._renderWidget(container, list, actionBarActions ?? [], listOptions);
+				return this._renderWidget(container, list, actionBarActions ?? [], listOptions, field);
 			},
 			onHide: (didCancel) => {
 				visibleContext.reset();
@@ -198,7 +211,7 @@ export class ActionWidgetService extends Disposable implements IActionWidgetServ
 		this._list.clear();
 	}
 
-	private _renderWidget(element: HTMLElement, list: ActionList<unknown>, actionBarActions: readonly IAction[], listOptions: IActionListOptions | undefined): IDisposable {
+	private _renderWidget(element: HTMLElement, list: ActionList<unknown>, actionBarActions: readonly IAction[], listOptions: IActionListOptions | undefined, field?: HTMLElement): IDisposable {
 		const widget = document.createElement('div');
 		widget.classList.add('action-widget');
 		const widgetClassNames = list.widgetClassName?.split(/\s+/).filter(Boolean);
@@ -263,6 +276,16 @@ export class ActionWidgetService extends Disposable implements IActionWidgetServ
 
 		const width = this._list.value?.layout(actionBarWidth);
 		widget.style.width = `${width}px`;
+		if (field) {
+			let previous = field.clientWidth;
+			const observer = renderDisposables.add(new dom.DisposableResizeObserver('ActionWidget.anchor', () => {
+				if (field.clientWidth === previous || this._list.value !== list) { return; }
+				previous = field.clientWidth;
+				widget.style.width = list.layout(actionBarWidth) + 'px';
+				this._contextViewService.layout();
+			}, dom.getWindow(field)));
+			renderDisposables.add(observer.observe(field));
+		}
 
 		// Track filter input focus state
 		const filterFocusedContext = ActionWidgetContextKeys.FilterFocused.bindTo(this._contextKeyService);

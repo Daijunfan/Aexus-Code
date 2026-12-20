@@ -22,6 +22,7 @@ import { IInstantiationService,ServicesAccessor } from '../../../../platform/ins
 import { registerSharedProcessRemoteService } from '../../../../platform/ipc/electron-browser/services.js';
 import { ILogService } from '../../../../platform/log/common/log.js';
 import { INativeHostService } from '../../../../platform/native/common/native.js';
+import { INotificationService } from '../../../../platform/notification/common/notification.js';
 import product from '../../../../platform/product/common/product.js';
 import { IWorkspaceTrustRequestService } from '../../../../platform/workspace/common/workspaceTrust.js';
 import { WorkbenchPhase,registerWorkbenchContribution2 } from '../../../common/contributions.js';
@@ -51,7 +52,11 @@ import { registerChatDeveloperActions } from './actions/chatDeveloperActions.js'
 import { registerChatExportZipAction } from './actions/chatExportZip.js';
 import { registerExportAgentTracesDbAction } from './actions/exportAgentTracesDb.js';
 import { registerInstallDictationModelAction } from './actions/installDictationModelAction.js';
-import { confirmSessionShutdown,getChatUnattendedRestartBlocker,getEffectiveSessionShutdownReason,shouldWarnForInFlightSessionShutdown,shouldWarnForSessionShutdown } from './chatLifecycle.js';
+import { IEditorService } from '../../../services/editor/common/editorService.js';
+import { adeBi } from '../../ade/common/adeLocalization.js';
+import { IAdeSessionsService } from '../../ade/browser/adeSessionsService.js';
+import { nativeSessionResource } from '../../ade/browser/adeNativeEditor.js';
+import { hasActiveAexusSession,confirmSessionShutdown,getChatUnattendedRestartBlocker,getEffectiveSessionShutdownReason,shouldWarnForInFlightSessionShutdown,shouldWarnForSessionShutdown } from './chatLifecycle.js';
 import { HoldToVoiceChatInChatViewAction,InlineVoiceChatAction,KeywordActivationContribution,QuickVoiceChatAction,ReadChatResponseAloud,StartVoiceChatAction,StopListeningAction,StopListeningAndSubmitAction,StopReadAloud,StopReadChatItemAloud,VoiceChatInChatViewAction } from './actions/voiceChatActions.js';
 import { OpenWorkspaceInAgentsWindowAction,OpenWorkspaceInAgentsContribution,OpenAgentsWindowAction,OpenChatSessionInAgentsWindowAction,CopilotHarnessIntroductionContribution,ToggleOpenInAgentsWindowTitleBarAction,OpenWorkspaceInAgentsWindowChatTitleAction,OpenWorkspaceInAgentsWindowTitleBarAction,ResetCopilotHarnessIntroductionAction } from './agentSessions/agentSessionsActions.js';
 import { AgentsWindowInvitationContribution } from './agentSessions/agentsWindowInvitation.js';
@@ -80,7 +85,8 @@ class ChatCommandLineHandler extends Disposable {
 		@IWorkbenchLayoutService private readonly layoutService: IWorkbenchLayoutService,
 		@IContextKeyService private readonly contextKeyService: IContextKeyService,
 		@IChatWidgetService private readonly chatWidgetService: IChatWidgetService,
-		@IInstantiationService instantiationService: IInstantiationService,
+		@INotificationService private readonly notificationService: INotificationService,
+		@IInstantiationService private readonly instantiationService: IInstantiationService,
 	) {
 		super();
 
@@ -104,6 +110,12 @@ class ChatCommandLineHandler extends Disposable {
 			this.logService.trace('vscode:openChatSession', sessionUriString);
 
 			const sessionResource = URI.parse(sessionUriString);
+			if (sessionResource.scheme === 'aexus-native') {
+				void import('../../ade/browser/adeNativeEditor.js')
+					.then(({ openRemoteConversation }) => openRemoteConversation(this.instantiationService, sessionResource))
+					.catch(error => this.notificationService.error(error));
+				return;
+			}
 			Promise.resolve(this.chatWidgetService.openSession(sessionResource, ChatViewPaneTarget))
 				.catch(err => this.logService.error('vscode:openChatSession failed', err));
 		};
@@ -194,6 +206,9 @@ class ChatLifecycleHandler extends Disposable {
 		@INativeHostService private readonly nativeHostService: INativeHostService,
 		@IChatService private readonly chatService: IChatService,
 		@IUnattendedRestartService unattendedRestartService: IUnattendedRestartService,
+		@IEditorService private readonly editors: IEditorService,
+		@IAdeSessionsService private readonly adeSessions: IAdeSessionsService,
+		@ICommandService private readonly commandService: ICommandService,
 	) {
 		super();
 
@@ -232,6 +247,35 @@ class ChatLifecycleHandler extends Disposable {
 
 		const windowCount = reason === ShutdownReason.CLOSE ? await this.nativeHostService.getWindowCount() : 0;
 		const effectiveReason = getEffectiveSessionShutdownReason(reason, windowCount, isMacintosh);
+		if (effectiveReason === ShutdownReason.QUIT) {
+			const open = new Set<string>();
+			for (const editor of this.editors.editors) {
+				const resource = nativeSessionResource(editor);
+				if (resource) { open.add(resource.toString()); }
+			}
+			const live = open.size ? await this.adeSessions.getLiveStatus?.() : undefined;
+			const detachedAntigravity = open.size
+				? await this.commandService.executeCommand<boolean>('_aexus.isPersistentAntigravityHubActive').catch(() => false)
+				: false;
+			const surviving = new Set<string>();
+			for (const session of [...(live?.runningSessions ?? []), ...(live?.waitingSessions ?? [])]) {
+				if (session.projectUri?.scheme === 'aexus-ssh'
+					|| (detachedAntigravity && session.resource.scheme === 'aexus-antigravity')) {
+					surviving.add(session.resource.toString());
+				}
+			}
+			const active = [...(live?.runningResources ?? []), ...(live?.waitingResources ?? [])]
+				.filter(uri => !surviving.has(uri));
+			if (hasActiveAexusSession(this.chatService.getPendingRequestSessionTypes(), open, active)) {
+				const { confirmed } = await this.dialogService.confirm({
+					message: adeBi(localize('ade.quitActive', "A session is still active. Quitting may interrupt it."), '会话仍在进行，退出可能会中断任务。'),
+					primaryButton: adeBi(localize('ade.quitAnyway', "Quit Anyway"), '仍要退出'),
+					cancelButton: adeBi(localize('ade.cancelQuit', "Cancel"), '取消'),
+					custom: true,
+				});
+				return !confirmed;
+			}
+		}
 		if (!this.hasSessionThatWillStop(effectiveReason)) {
 			return false;
 		}

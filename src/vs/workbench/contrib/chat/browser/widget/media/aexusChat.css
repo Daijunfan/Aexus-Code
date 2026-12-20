@@ -19,6 +19,28 @@
 	position: static;
 }
 
+/* Agent conversations dock the native navigation button next to usage. */
+.monaco-workbench .interactive-session .chat-context-usage-container .chat-scroll-down.chat-jump-to-latest {
+	position: static;
+	flex: 0 0 22px;
+	width: 22px;
+	max-width: none;
+	height: 20px;
+	margin: 0;
+	padding: 0;
+	gap: 0;
+	border: none;
+	border-radius: 4px;
+	background: transparent;
+	box-shadow: none;
+	backdrop-filter: none;
+	font-size: 0;
+
+	.codicon { font-size: 14px; }
+	&:hover { background: var(--vscode-toolbar-hoverBackground); }
+	.chat-scroll-down-streaming-dot { display: none; }
+}
+
 /* Centered glassmorphic "Jump to latest" pill above the composer. */
 .interactive-session:not(:has(.chat-sticky-progress)) .chat-scroll-down.chat-jump-to-latest {
 	position: absolute;
@@ -126,8 +148,92 @@
 	padding-bottom: 20px;
 }
 
-/* Asymmetric speech-tail request bubble with a quiet 1px hairline (sticky-scroll rows merge bottom radii when partially visible). */
-.monaco-workbench .interactive-session:not(.chat-widget > .interactive-session) .interactive-item-container.interactive-request .value .rendered-markdown {
+/* The editor tab already identifies Codex. Keep the header's actions and
+ * the Secretary's own branded identity in its separate host. */
+.monaco-workbench .part.editor .interactive-session .aexus-codex-response .header .user {
+	display: none;
+}
+
+/* Scale with the user's chat font and zoom. Keep the image row and the
+ * message on the same right edge, including when the images wrap. */
+.monaco-workbench .interactive-session .interactive-item-container.aexus-agent-turn {
+	font-size: calc(1em * 12 / 13);
+	padding-block: 7px;
+
+	&.interactive-response:not(.chat-sticky-progress) {
+		padding-bottom: 12px;
+	}
+
+	&.interactive-response .header .username {
+		font-size: inherit;
+	}
+
+	.value .rendered-markdown,
+	.value .rendered-markdown :is(p, li, pre, code, blockquote, td, th, em, strong, h1, h2, h3, h4, h5, h6) {
+		cursor: text;
+		user-select: text;
+		-webkit-user-select: text;
+	}
+
+	.value .rendered-markdown :is(a, button, [role="button"]) :is(code, span, strong, em) {
+		cursor: pointer;
+	}
+
+	.value > .rendered-markdown > p {
+		text-wrap: pretty;
+
+		&:not(:last-child) {
+			margin-bottom: 0.65em;
+		}
+	}
+
+	&.interactive-request .value {
+		--vscode-chat-requestBubbleHoverBackground: color-mix(in srgb, var(--vscode-foreground) 12%, transparent);
+
+		> .rendered-markdown {
+			background-color: color-mix(in srgb, var(--vscode-foreground) 9%, transparent);
+			border: none;
+			border-radius: 17px;
+			padding: 8px 14px;
+			max-width: min(90%, 640px);
+			line-height: 1.5;
+			box-sizing: border-box;
+
+			:is(h1, h2, h3, h4, h5, h6) {
+				font-size: inherit;
+				line-height: inherit;
+				margin-block: 0.4em;
+			}
+		}
+
+		> .chat-request-attachment-cards.chat-request-image-attachments {
+			margin-bottom: 8px;
+
+			.chat-attached-context-attachment.image-attachment {
+				width: 72px;
+				height: 72px;
+				border-radius: 8px;
+
+				.chat-attached-context-pill-image {
+					border-radius: inherit;
+				}
+			}
+		}
+	}
+}
+
+/* A missing native file still occupies its thumbnail slot. */
+.monaco-workbench .interactive-session .aexus-agent-turn .chat-request-image-attachments .image-attachment.image-unavailable {
+	flex-direction: column;
+	text-align: center;
+	white-space: normal;
+	color: var(--vscode-descriptionForeground);
+	font-size: 11px;
+	line-height: 14px;
+}
+
+/* Request bubble for other chat providers. */
+.monaco-workbench .interactive-session:not(.chat-widget > .interactive-session) .interactive-item-container.interactive-request:not(.aexus-agent-turn) .value .rendered-markdown {
 	border-radius: 14px 14px 4px 14px;
 	padding: 8px 14px;
 	max-width: min(88%, 680px);
@@ -186,7 +292,6 @@
 
 .interactive-session .interactive-response .value .chat-thinking-box {
 	.chat-used-context-list.chat-thinking-collapsible {
-		font-size: var(--vscode-chat-font-size-body-s);
 		color: var(--vscode-descriptionForeground);
 		border-left: 2px solid color-mix(in srgb, var(--vscode-focusBorder, var(--vscode-descriptionForeground)) 38%, transparent);
 		padding-left: 10px;
@@ -212,7 +317,7 @@
 
 /* #region Tool, terminal & file-edit pills, and code blocks */
 
-.interactive-session .chat-codeblock-pill-container .status-indicator-container {
+.interactive-session .interactive-response:not(.chat-persistent-progress) .chat-codeblock-pill-container .status-indicator-container {
 	min-height: 22px;
 	padding: 0 9px;
 	border-radius: 999px;

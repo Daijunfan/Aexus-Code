@@ -195,8 +195,10 @@ export class OverlayLayoutElement implements IDisposable {
 		this.content.style.position = 'fixed';
 		this.content.style.top = 'anchor(top)';
 		this.content.style.left = 'anchor(left)';
-		this.content.style.width = 'anchor-size(width)';
-		this.content.style.height = 'anchor-size(height)';
+		// Hidden editor groups have no anchor box. Never fall back to the
+		// iframe's intrinsic 300 × 150 size at the top of the editor.
+		this.content.style.width = 'anchor-size(width, 0px)';
+		this.content.style.height = 'anchor-size(height, 0px)';
 		this.content.style.pointerEvents = 'auto';
 
 		this._root.style.position = 'absolute';

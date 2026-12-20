@@ -726,8 +726,8 @@
 .ade-glass-select-portal.is-hc-light svg .ade-llm-minimax-stop-0 { stop-color: #881337; }
 .ade-glass-select-portal.is-hc-light svg .ade-llm-minimax-stop-1 { stop-color: #4c1d95; }
 
-.ade-glass-select-portal.is-light-theme svg .ade-llm-openai-ink { fill: #047857; }
-.ade-glass-select-portal.is-hc-light svg .ade-llm-openai-ink { fill: #064e3b; }
+.ade-glass-select-portal.is-light-theme svg .ade-llm-openai-ink { fill: #000000; }
+.ade-glass-select-portal.is-hc-light svg .ade-llm-openai-ink { fill: #000000; }
 .ade-glass-select-portal.is-light-theme svg .ade-llm-anthropic-ink { fill: #c2410c; }
 .ade-glass-select-portal.is-hc-light svg .ade-llm-anthropic-ink { fill: #7c2d12; }
 .ade-glass-select-portal.is-light-theme svg .ade-llm-deepseek-ink { fill: #1d4ed8; }

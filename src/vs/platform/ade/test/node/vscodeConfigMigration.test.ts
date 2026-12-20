@@ -11,7 +11,7 @@ import { parse } from '../../../../base/common/json.js';
 import * as path from '../../../../base/common/path.js';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../base/test/common/utils.js';
 import { applyHttpProxySettingsToEnv, enrichCodingAgentPath } from '../../common/adeEnv.js';
-import { migrateVsCodeSettingsToAexus, migrateVsCodeStateAndExtensionsToAexus, shouldMigrateVsCodeSettingKey } from '../../node/vscodeConfigMigration.js';
+import { migrateCodingAgentExtensions, migrateVsCodeSettingsToAexus, migrateVsCodeStateAndExtensionsToAexus, shouldMigrateVsCodeSettingKey } from '../../node/vscodeConfigMigration.js';
 
 async function withSqliteDb(dbPath: string, mode: number, fn: (db: Database) => Promise<void>): Promise<void> {
 	const sqlite3 = await import('@vscode/sqlite3');
@@ -266,13 +266,13 @@ suite('VSCodeConfigMigration & AdeEnv', () => {
 
 		// Extensions: openai.chatgpt already installed in Aexus (newer version), zgy.opencode-vscode-ui missing in Aexus
 		const vsChatgptDir = path.join(vsExts, 'openai.chatgpt-26.1021.22027-darwin-arm64');
-		const aexusChatgptDir = path.join(aexusExts, 'openai.chatgpt-26.51111.21308-darwin-arm64');
+		const aexusChatgptDir = path.join(aexusExts, 'openai.chatgpt-26.1209.41427-darwin-arm64');
 		const vsOpenCodeDir = path.join(vsExts, 'zgy.opencode-vscode-ui-0.0.7');
 		await fs.mkdir(vsChatgptDir, { recursive: true });
 		await fs.mkdir(aexusChatgptDir, { recursive: true });
 		await fs.mkdir(vsOpenCodeDir, { recursive: true });
 		await fs.writeFile(path.join(vsChatgptDir, 'package.json'), '{"version":"26.1021.22027"}', 'utf8');
-		await fs.writeFile(path.join(aexusChatgptDir, 'package.json'), '{"version":"26.51111.21308"}', 'utf8');
+		await fs.writeFile(path.join(aexusChatgptDir, 'package.json'), '{"version":"26.1209.41427"}', 'utf8');
 		await fs.writeFile(path.join(vsOpenCodeDir, 'package.json'), '{"version":"0.0.7"}', 'utf8');
 		await fs.writeFile(path.join(vsExts, 'extensions.json'), JSON.stringify([
 			{
@@ -291,8 +291,8 @@ suite('VSCodeConfigMigration & AdeEnv', () => {
 		await fs.writeFile(path.join(aexusExts, 'extensions.json'), JSON.stringify([
 			{
 				identifier: { id: 'openai.chatgpt' },
-				version: '26.51111.21308',
-				relativeLocation: 'openai.chatgpt-26.51111.21308-darwin-arm64',
+				version: '26.1209.41427',
+				relativeLocation: 'openai.chatgpt-26.1209.41427-darwin-arm64',
 				location: { $mid: 1, path: aexusChatgptDir, scheme: 'file' },
 			},
 		]), 'utf8');
@@ -335,10 +335,30 @@ suite('VSCodeConfigMigration & AdeEnv', () => {
 		await assert.rejects(() => fs.access(path.join(aexusGlobalStorage, 'saoudrizwan.claude-dev', 'temp.lock')));
 
 		// Existing ChatGPT extension remained untouched; OpenCode UI copied + registered
-		assert.strictEqual(await fs.readFile(path.join(aexusChatgptDir, 'package.json'), 'utf8'), '{"version":"26.51111.21308"}');
+		assert.strictEqual(await fs.readFile(path.join(aexusChatgptDir, 'package.json'), 'utf8'), '{"version":"26.1209.41427"}');
 		assert.strictEqual(await fs.readFile(path.join(aexusExts, 'zgy.opencode-vscode-ui-0.0.7', 'package.json'), 'utf8'), '{"version":"0.0.7"}');
 		const aexusReg = JSON.parse(await fs.readFile(path.join(aexusExts, 'extensions.json'), 'utf8')) as Array<{ identifier: { id: string }; location: { path: string } }>;
 		assert.strictEqual(aexusReg.length, 2);
 		assert.strictEqual(aexusReg.find(e => e.identifier.id === 'zgy.opencode-vscode-ui')?.location.path, path.join(aexusExts, 'zgy.opencode-vscode-ui-0.0.7'));
+
+		// A normal startup must not revert an Aexus upgrade to VS Code's older plugin.
+		assert.deepStrictEqual(await migrateCodingAgentExtensions(vsExts, aexusExts, true), []);
+		assert.deepStrictEqual(JSON.parse(await fs.readFile(path.join(aexusExts, 'extensions.json'), 'utf8')), aexusReg);
+		await assert.rejects(() => fs.access(path.join(aexusExts, path.basename(vsChatgptDir))));
+
+		const next = 'openai.chatgpt-26.1210.10000-darwin-arm64';
+		await fs.mkdir(path.join(vsExts, next));
+		await fs.writeFile(path.join(vsExts, next, 'package.json'), '{"version":"26.1210.10000"}');
+		await fs.writeFile(path.join(vsExts, 'extensions.json'), JSON.stringify([{
+			identifier: { id: 'openai.chatgpt' }, version: '26.1210.10000', relativeLocation: next, metadata: { pinned: true, source: 'gallery' }
+		}]));
+		assert.deepStrictEqual(await migrateCodingAgentExtensions(vsExts, aexusExts, true), ['openai.chatgpt']);
+		const synced = JSON.parse(await fs.readFile(path.join(aexusExts, 'extensions.json'), 'utf8')) as Array<{ identifier: { id: string }; location: { path: string }; metadata: Record<string, unknown> }>;
+		const updated = synced.filter(e => e.identifier.id === 'openai.chatgpt');
+		assert.deepStrictEqual(updated.map(e => e.location.path), [path.join(aexusExts, next)]);
+		assert.deepStrictEqual(updated[0].metadata, { source: 'gallery' });
+		await fs.access(path.join(aexusChatgptDir, 'package.json'));
+		assert.deepStrictEqual(await migrateCodingAgentExtensions(vsExts, aexusExts, true), []);
+
 	});
 });

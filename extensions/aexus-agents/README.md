@@ -10,6 +10,5 @@
 - **Cline** (`cline`): ACP (`cline --acp`) + provider bridging and native history.
 - **Pi** (`pi`): RPC mode (`pi --mode rpc`) + JSONL session lifecycle.
 
-Engineering projects use the independent Aether daemon and its native Chat bridge. The standalone extension supports local and SSH-hosted conversations with each installed engine.
 
 See `resources/NOTICE.md` for icon attributions.

@@ -141,7 +141,7 @@ jobs:
           bash -n scripts/aexus-install.sh
           bash -n scripts/aexus-env.sh
 
-      - name: Verify product.json, desktop entry, Engineering entry points & relative markdown links
+      - name: Verify product.json, desktop entry, ADE workspace and session entry points & relative markdown links
         run: |
           node -e '
             const fs = require("fs");
@@ -192,7 +192,7 @@ jobs:
               }
             }
 
-            for (const f of ["src/vs/workbench/contrib/ade/browser/aetherEngineeringPane.ts", "src/vs/platform/ade/node/aetherdLauncher.ts"]) {
+            for (const f of ["src/vs/workbench/contrib/ade/browser/adeProjectsService.ts", "src/vs/workbench/contrib/ade/browser/adeActiveSessionsView.ts"]) {
               if (!fs.existsSync(f)) missing.push(`missing integration source: ${f}`);
             }
 
@@ -200,5 +200,5 @@ jobs:
               console.error("Integrity failures:\n" + missing.join("\n"));
               process.exit(1);
             }
-            console.log(`Verified product.json (v${product.aexusVersion}, Open VSX), Linux desktop entry, Engineering integration sources, and ${checked} doc links/assets.`);
+            console.log(`Verified product.json (v${product.aexusVersion}, Open VSX), Linux desktop entry, ADE sources, and ${checked} doc links/assets.`);
           '

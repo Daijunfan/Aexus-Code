@@ -3,11 +3,21 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
+import type { IdeSessionsViewPane } from '../../workbenchMode/browser/ideSessionsView.js';
 import './media/adeActiveSessionsView.css';
+import { CancellationToken } from '../../../../base/common/cancellation.js';
+import { MutableDisposable } from '../../../../base/common/lifecycle.js';
+import { ChatAgentLocation } from '../../chat/common/constants.js';
+import { renderSessionTrashIcon } from './adeUiGlyphs.js';
+import { AdeSessionCategories, AdeSessionFilterTab, AdeSessionTier, filterName, ISessionCategory, SESSION_CATEGORIES_KEY, sessionCategoryMenu, SessionFilter, tierDisplayTitle } from './adeSessionCategories.js';
+import { bindSessionReorder } from './sessionReorder.js';
+import { createSidebarChat } from './sidebarChat.js';
 import { asCSSUrl } from '../../../../base/browser/cssValue.js';
-import { $, addDisposableListener, append, clearNode, EventHelper, EventType } from '../../../../base/browser/dom.js';
+import { $, addDisposableListener, append, clearNode, EventHelper, EventType, getWindow } from '../../../../base/browser/dom.js';
 import { IMouseEvent } from '../../../../base/browser/mouseEvent.js';
 import { IAnchor } from '../../../../base/browser/ui/contextview/contextview.js';
+import { reorderSessionCardIds } from '../common/sessionOrder.js';
+import { adeBi } from '../common/adeLocalization.js';
 import { IListRenderer, IListVirtualDelegate } from '../../../../base/browser/ui/list/list.js';
 import { IAction, Separator, toAction } from '../../../../base/common/actions.js';
 import { Delayer, RunOnceScheduler } from '../../../../base/common/async.js';
@@ -15,6 +25,7 @@ import { Codicon } from '../../../../base/common/codicons.js';
 import { Event } from '../../../../base/common/event.js';
 import { KeyCode } from '../../../../base/common/keyCodes.js';
 import { DisposableStore } from '../../../../base/common/lifecycle.js';
+import { clamp } from '../../../../base/common/numbers.js';
 import { isMacintosh } from '../../../../base/common/platform.js';
 import { basename } from '../../../../base/common/resources.js';
 import Severity from '../../../../base/common/severity.js';
@@ -48,79 +59,58 @@ import { IThemeService } from '../../../../platform/theme/common/themeService.js
 import { renderAdeOsIcon, resolveLocalOsIconKind } from '../../../browser/adeOsIcon.js';
 import { IViewPaneOptions, ViewPane } from '../../../browser/parts/views/viewPane.js';
 import { IViewDescriptorService } from '../../../common/views.js';
-import { IEditorService, SIDE_GROUP } from '../../../services/editor/common/editorService.js';
+import { IEditorService } from '../../../services/editor/common/editorService.js';
 import { ChatEditorInput } from '../../chat/browser/widgetHosts/editor/chatEditorInput.js';
-import { IChatService } from '../../chat/common/chatService/chatService.js';
+import { IChatService, IChatModelReference } from '../../chat/common/chatService/chatService.js';
 import {
 	ADE_ACTIVE_SESSIONS_VIEW_ID,
 	ADE_CLOUD_HOSTS_MANAGE_COMMAND_ID,
-	IAdeAgent,
-	IAdeEditorService,
 	IAdeProject,
 	IAdeProjectsService,
-	normalizeAdeShortEngineId,
 } from '../common/ade.js';
 import { AdeProjectContextUsageTracker, onDidUpdateAdeSessionUsage } from './adeContextUsageTracker.js';
-import { AdeExtensionWebviewEditorInput } from './adeSessionEditor.js';
-import { IAdeEngine, IAdeEngineSession, IAdeSessionsService } from './adeSessionsService.js';
+import { agentEnginePick, agentPickerIcon, formatCompactRelativeTime } from './adeSessionPick.js';
+import { nativeSessionResource } from './adeNativeEditor.js';
+import { IAdeEngine, IAdeEngineSession, IAdeSessionsService, openAgentSessionInEditor, sessionDeletionTarget } from './adeSessionsService.js';
 
 const LOCAL_HOST_ID = 'local';
 const STORAGE_KEY_MONITORED_HOSTS = 'aexus.ade.activeSessions.monitoredHosts.v2';
-const STORAGE_KEY_GROUP_MODE = 'aexus.ade.activeSessions.groupMode.v1';
+const STORAGE_KEY_ORDER = 'aexus.ade.globalSessionOrder.v1';
+// Earlier versions implicitly locked every session into manual order after
+// one drag. Start in chronological order but retain the saved ranks.
+const STORAGE_KEY_GROUP_MODE = 'aexus.ade.activeSessions.groupMode.v2';
 const STORAGE_KEY_PINNED = 'aexus.ade.activeSessions.pinned.v1';
 const STORAGE_KEY_CUSTOM_TITLES = 'aexus.ade.activeSessions.customTitles.v1';
-const STORAGE_KEY_SWR_CACHE = 'aexus.ade.activeSessions.swrCache.v2';
+const STORAGE_KEY_SWR_CACHE = 'aexus.ade.activeSessions.swrCache.v3';
 
-const LIVE_POLL_INTERVAL_MS = 6_000;
+const LIVE_POLL_INTERVAL_MS = 1_000;
 const LOCAL_SCAN_MIN_INTERVAL_MS = 20_000;
 const REMOTE_SCAN_MIN_INTERVAL_MS = 60_000;
 const MAX_CACHED_SESSIONS = 240;
 const MAX_SESSIONS_PER_ENGINE = 60;
-const GROUP_ROW_HEIGHT = 24;
-const SESSION_ROW_HEIGHT = 44;
+const SESSION_ROW_HEIGHT = 46;
 const DEFAULT_MONITORED_HOSTS_CONFIG_KEY = 'aexus.ade.defaultMonitoredHosts';
 
 function normalizeHostMatchKey(raw: string | undefined): string {
 	return (raw ?? '').trim().toLowerCase().replace(/[\s_-]+/g, '');
 }
 
-export type AdeSessionTier = 'waiting' | 'running' | 'idle' | 'history';
-export type AdeSessionFilterTab = 'all' | 'running' | 'waiting' | 'idle';
-export type AdeSessionGroupMode = 'status' | 'project';
+export type { AdeSessionFilterTab, AdeSessionTier } from './adeSessionCategories.js';
+export type AdeSessionGroupMode = 'status' | 'manual';
 
-export interface IAdeGlobalSessionEntry {
+export interface IAdeGlobalSessionEntry extends IAdeEngineSession {
 	readonly key: string;
-	readonly engineId: string;
 	readonly engineName: string;
-	readonly resource: URI;
-	readonly projectUri: URI;
 	readonly projectKey: string;
 	readonly projectName: string;
 	readonly hostId: string;
 	readonly hostLabel: string;
 	readonly hostOs?: string;
-	readonly label: string;
 	readonly tier: AdeSessionTier;
 	readonly updated: number;
 	readonly pinned: boolean;
-	readonly openInEditor: boolean;
-	readonly pid?: number;
 	readonly ctxPct?: number;
-	readonly adeAgent?: IAdeAgent;
 }
-
-type ActiveListRow =
-	| {
-		readonly kind: 'group';
-		readonly key: string;
-		readonly label: string;
-		readonly suffix?: string;
-		readonly count: number;
-	}
-	| {
-		readonly kind: 'session';
-		readonly entry: IAdeGlobalSessionEntry;
-	};
 
 interface IPersistedSessionSnapshot {
 	readonly engineId: string;
@@ -133,34 +123,6 @@ interface IPersistedSessionSnapshot {
 
 function localHostDisplayLabel(): string {
 	return isMacintosh ? 'Mac' : localize('adeLocalHost', "Local");
-}
-
-function formatCompactRelativeTime(timestamp: number): string {
-	if (!timestamp || !Number.isFinite(timestamp)) {
-		return '';
-	}
-	const diffSec = Math.max(0, Math.floor((Date.now() - timestamp) / 1000));
-	if (diffSec < 60) {
-		return localize('adeTimeNow', "now");
-	}
-	const diffMin = Math.floor(diffSec / 60);
-	if (diffMin < 60) {
-		return `${diffMin}m`;
-	}
-	const diffHr = Math.floor(diffMin / 60);
-	if (diffHr < 24) {
-		return `${diffHr}h`;
-	}
-	const diffDay = Math.floor(diffHr / 24);
-	if (diffDay < 30) {
-		return `${diffDay}d`;
-	}
-	const diffWeek = Math.floor(diffDay / 7);
-	if (diffWeek < 52) {
-		return `${diffWeek}w`;
-	}
-	const d = new Date(timestamp);
-	return `${d.getFullYear()}/${d.getMonth() + 1}`;
 }
 
 function extractProjectName(uri: URI, fallback?: string): string {
@@ -180,25 +142,111 @@ function extractProjectName(uri: URI, fallback?: string): string {
 	return localize('adeWorkspaceFallback', "Workspace");
 }
 
-function extractSessionNativeId(uri: URI): string | undefined {
-	const raw = (uri.path || '').replace(/^\/+/, '').trim();
-	if (!raw) {
-		return undefined;
-	}
-	const slash = raw.lastIndexOf('/');
-	return slash >= 0 ? raw.slice(slash + 1) : raw;
-}
+const TIER_ORDER: readonly AdeSessionFilterTab[] = ['all', 'running', 'idle'];
 
-function tierDisplayTitle(tier: AdeSessionTier): string {
-	switch (tier) {
-		case 'waiting': return localize('adeTierWaiting', "WAITING FOR INPUT");
-		case 'running': return localize('adeTierRunning', "RUNNING");
-		case 'idle': return localize('adeTierIdle', "IDLE / READY");
-		case 'history': return localize('adeTierHistory', "HISTORY");
-	}
-}
+// All sits outside the scrollable strip. Measure the slots once, before
+// animating siblings, so their movement can't change the drop target.
+function bindFilterReorder(button: HTMLButtonElement, strip: HTMLElement, commit: (index: number) => void): void {
+	const win = getWindow(strip);
+	const tabs = () => Array.from(strip.querySelectorAll('button'));
+	const reorder = (to: number) => {
+		button.remove();
+		strip.insertBefore(button, strip.children[to] ?? null);
+		commit(to);
+		button.focus({ preventScroll: true });
+		button.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+	};
+	button.onkeydown = e => {
+		if (!e.altKey || (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight')) { return; }
+		EventHelper.stop(e, true);
+		const to = tabs().indexOf(button) + (e.key === 'ArrowLeft' ? -1 : 1);
+		if (to >= 0 && strip.children[to]) { reorder(to); }
+	};
+	let dragging = false;
+	button.addEventListener('click', e => {
+		if (dragging && e.detail) { e.stopImmediatePropagation(); }
+	}, true);
+	button.onpointerdown = down => {
+		if (down.button !== 0 || !down.isPrimary) { return; }
+		dragging = false;
+		button.setPointerCapture(down.pointerId);
+		const items = tabs();
+		for (const item of items) {
+			for (const animation of item.getAnimations()) {
+				if (animation.id === 'ade-filter-settle') { animation.cancel(); }
+			}
+		}
+		const from = items.indexOf(button);
+		const bounds = strip.getBoundingClientRect();
+		const startScroll = strip.scrollLeft;
+		const maxScroll = strip.scrollWidth - strip.clientWidth;
+		const slots = items.map(item => item.getBoundingClientRect());
+		const origin = slots[from];
+		const reduced = win.matchMedia('(prefers-reduced-motion: reduce)').matches || !!strip.closest('.monaco-reduce-motion, .reduce-motion');
+		let pointer = down;
+		let to = from;
+		let frame = 0;
+		let lastTime = down.timeStamp;
 
-const TIER_ORDER: readonly AdeSessionTier[] = ['waiting', 'running', 'idle', 'history'];
+		const render = (now: number) => {
+			frame = 0;
+			const speed = clamp((Math.max(0, pointer.clientX - bounds.right + 12) + Math.min(0, pointer.clientX - bounds.left - 12)) / 12, -1, 1);
+			const scroll = strip.scrollLeft;
+			if (speed && maxScroll > 0 && button.isConnected) {
+				strip.scrollLeft = clamp(scroll + speed * Math.min(32, now - lastTime) * .48, 0, maxScroll);
+				if (strip.scrollLeft !== scroll) { frame = win.requestAnimationFrame(render); }
+			}
+			lastTime = now;
+			const x = clamp(pointer.clientX - down.clientX, bounds.left - origin.left, bounds.right - origin.right) + strip.scrollLeft - startScroll;
+			button.style.transform = `translate3d(${x}px, 0, 0) scale(${reduced ? 1 : 1.04})`;
+			const next = clamp(from + Math.round(x / origin.width), 0, items.length - 1);
+			if (to === next) { return; }
+			for (let i = Math.min(from, to, next); i <= Math.max(from, to, next); i++) {
+				if (i === from) { continue; }
+				const dest = i < from && i >= next ? i + 1 : i > from && i <= next ? i - 1 : i;
+				const dx = slots[dest].left - slots[i].left;
+				items[i].style.transform = i === dest ? '' : `translate3d(${dx}px, 0, 0)`;
+			}
+			to = next;
+		};
+		button.onpointermove = e => {
+			if (!dragging) {
+				if (Math.hypot(e.clientX - down.clientX, e.clientY - down.clientY) < 4) { return; }
+				dragging = true;
+				button.classList.add('is-dragging');
+				if (!reduced) { strip.classList.add('is-reordering'); }
+			}
+			pointer = e;
+			if (!frame) { frame = win.requestAnimationFrame(render); }
+		};
+		button.onpointerup = button.onlostpointercapture = e => {
+			button.onpointermove = button.onpointerup = button.onlostpointercapture = null;
+			if (!dragging) { return; }
+			win.cancelAnimationFrame(frame);
+			if (e.type === 'pointerup') {
+				pointer = e;
+				render(e.timeStamp);
+			} else { to = from; }
+			win.cancelAnimationFrame(frame);
+			// Capture the current transforms before committing, even mid-transition.
+			const before = reduced ? [] : items.map(item => item.getBoundingClientRect());
+			strip.classList.remove('is-reordering');
+			button.classList.remove('is-dragging');
+			for (const item of items) { item.style.transform = ''; }
+			if (to !== from) { reorder(to); }
+			const after = before.map((_, i) => items[i].getBoundingClientRect());
+			before.forEach((box, i) => {
+				const dx = box.left + box.width / 2 - after[i].left - after[i].width / 2;
+				const dy = box.top + box.height / 2 - after[i].top - after[i].height / 2;
+				if (i !== from && !dx && !dy) { return; }
+				items[i].animate([
+					{ transform: `translate3d(${dx}px, ${dy}px, 0) scale(${i === from ? 1.04 : 1})`, zIndex: i === from ? 2 : 1 },
+					{ transform: 'none', zIndex: 1 },
+				], { id: 'ade-filter-settle', duration: 170, easing: 'cubic-bezier(.22, 1, .36, 1)' });
+			});
+		};
+	};
+}
 
 function applyEngineIcon(el: HTMLElement, icon: URI | ThemeIcon | undefined): void {
 	if (URI.isUri(icon)) {
@@ -221,42 +269,9 @@ function tryGetService<T>(instantiationService: IInstantiationService, id: Servi
 	});
 }
 
-class ActiveSessionsListDelegate implements IListVirtualDelegate<ActiveListRow> {
-	getHeight(element: ActiveListRow): number {
-		return element.kind === 'group' ? GROUP_ROW_HEIGHT : SESSION_ROW_HEIGHT;
-	}
-	getTemplateId(element: ActiveListRow): string {
-		return element.kind;
-	}
-}
-
-interface IGroupRowTemplate {
-	readonly root: HTMLElement;
-	readonly title: HTMLElement;
-	readonly suffix: HTMLElement;
-	readonly badge: HTMLElement;
-}
-
-class GroupRowRenderer implements IListRenderer<Extract<ActiveListRow, { kind: 'group' }>, IGroupRowTemplate> {
-	readonly templateId = 'group';
-
-	renderTemplate(container: HTMLElement): IGroupRowTemplate {
-		const root = append(container, $('.ade-as-group-row'));
-		const titleWrap = append(root, $('.ade-as-group-title-wrap'));
-		const title = append(titleWrap, $('span.ade-as-group-title'));
-		const suffix = append(titleWrap, $('span.ade-as-group-suffix'));
-		const badge = append(root, $('span.ade-as-group-badge'));
-		return { root, title, suffix, badge };
-	}
-
-	renderElement(element: Extract<ActiveListRow, { kind: 'group' }>, _index: number, templateData: IGroupRowTemplate): void {
-		templateData.title.textContent = element.label;
-		templateData.suffix.textContent = element.suffix ?? '';
-		templateData.suffix.hidden = !element.suffix;
-		templateData.badge.textContent = String(element.count);
-	}
-
-	disposeTemplate(): void { }
+class ActiveSessionsListDelegate implements IListVirtualDelegate<IAdeGlobalSessionEntry> {
+	getHeight(): number { return SESSION_ROW_HEIGHT; }
+	getTemplateId(): string { return 'session'; }
 }
 
 interface ISessionRowTemplate {
@@ -278,12 +293,12 @@ interface ISessionRowCallbacks {
 	readonly isRenaming: (key: string) => boolean;
 	readonly onCommitRename: (entry: IAdeGlobalSessionEntry, nextTitle: string) => void;
 	readonly onCancelRename: () => void;
-	readonly onOpen: (entry: IAdeGlobalSessionEntry, side?: boolean) => void;
+	readonly onDelete: (entry: IAdeGlobalSessionEntry) => void;
 	readonly onStop: (entry: IAdeGlobalSessionEntry) => void;
 	readonly onContextMenu: (entry: IAdeGlobalSessionEntry, anchor: HTMLElement | { x: number; y: number }) => void;
 }
 
-class SessionRowRenderer implements IListRenderer<Extract<ActiveListRow, { kind: 'session' }>, ISessionRowTemplate> {
+class SessionRowRenderer implements IListRenderer<IAdeGlobalSessionEntry, ISessionRowTemplate> {
 	readonly templateId = 'session';
 
 	constructor(private readonly callbacks: ISessionRowCallbacks) { }
@@ -326,9 +341,10 @@ class SessionRowRenderer implements IListRenderer<Extract<ActiveListRow, { kind:
 		};
 	}
 
-	renderElement(element: Extract<ActiveListRow, { kind: 'session' }>, _index: number, t: ISessionRowTemplate): void {
+	renderElement(entry: IAdeGlobalSessionEntry, _index: number, t: ISessionRowTemplate): void {
 		t.rowDisposables.clear();
-		const entry = element.entry;
+		t.root.dataset.sessionKey = entry.key;
+		t.root.dataset.tier = entry.tier;
 		const isRenaming = this.callbacks.isRenaming(entry.key);
 
 		applyEngineIcon(t.engineIcon, this.callbacks.getEngineIcon(entry.engineId));
@@ -354,9 +370,10 @@ class SessionRowRenderer implements IListRenderer<Extract<ActiveListRow, { kind:
 				finished = true;
 				this.callbacks.onCancelRename();
 			};
-			t.rowDisposables.add(addDisposableListener(input, EventType.CLICK, e => EventHelper.stop(e, true)));
-			t.rowDisposables.add(addDisposableListener(input, EventType.MOUSE_DOWN, e => EventHelper.stop(e, true)));
+			t.rowDisposables.add(addDisposableListener(input, EventType.CLICK, e => e.stopPropagation()));
+			t.rowDisposables.add(addDisposableListener(input, EventType.MOUSE_DOWN, e => e.stopPropagation()));
 			t.rowDisposables.add(addDisposableListener(input, EventType.KEY_DOWN, e => {
+				e.stopPropagation();
 				if (e.isComposing || e.keyCode === 229) {
 					return;
 				}
@@ -368,9 +385,14 @@ class SessionRowRenderer implements IListRenderer<Extract<ActiveListRow, { kind:
 					cancel();
 				}
 			}));
-			t.rowDisposables.add(addDisposableListener(input, EventType.BLUR, () => commit()));
+			// Scrolling can blur a recycled row during layout. Finish after the list releases it.
+			t.rowDisposables.add(addDisposableListener(input, EventType.BLUR, () => queueMicrotask(() => {
+				if (input.value.trim() === entry.label) { cancel(); }
+				else { commit(); }
+			})));
 			queueMicrotask(() => {
-				input.focus();
+				if (!input.isConnected) { return; }
+				input.focus({ preventScroll: true });
 				input.select();
 			});
 		} else {
@@ -379,7 +401,15 @@ class SessionRowRenderer implements IListRenderer<Extract<ActiveListRow, { kind:
 			t.titleEl.textContent = entry.label;
 		}
 
-		t.root.title = `${entry.label}\n${entry.engineName} · ${entry.hostLabel} · ${entry.projectName}`;
+		const details = [entry.label, [entry.engineName, entry.model, entry.hostLabel, entry.projectName].filter(Boolean).join(' · ')];
+		if (entry.wakeAt) {
+			details.push(adeBi('Scheduled to resume at ', '定时唤醒时间 ') + new Date(entry.wakeAt).toLocaleTimeString());
+		} else if (entry.nativePending) { details.push(adeBi('The engine reports pending work', '引擎仍有待办任务')); }
+		if (entry.parentResource) {
+			details.push(adeBi('Parent', '父会话') + ' · ' + (entry.parentId || entry.parentResource.path));
+			if (entry.taskId) { details.push(adeBi('Opens the parent conversation', '点击打开父会话')); }
+		}
+		t.root.title = details.join('\n');
 
 		// Sub-line: OS icon (remote hosts) + "Host · Project [· PID]"
 		clearNode(t.subOs);
@@ -391,37 +421,21 @@ class SessionRowRenderer implements IListRenderer<Extract<ActiveListRow, { kind:
 			t.subOs.style.display = 'none';
 		}
 
-		const subParts: string[] = [entry.hostLabel, entry.projectName];
-		if (entry.pid) {
-			subParts.push(`PID ${entry.pid}`);
-		} else if (entry.adeAgent && entry.adeAgent.roleSummary) {
-			subParts.push(entry.adeAgent.roleSummary);
-		}
+		const localWorker = entry.parentResource && entry.hostId === LOCAL_HOST_ID;
+		const subParts = [localWorker ? adeBi('Worker', '子任务') : entry.hostLabel, entry.projectName];
+		if (entry.model && !entry.label.includes(entry.model)) { subParts.push(entry.model); }
+		else if (entry.externalTurn && !entry.parentResource) { subParts.push(localize('adeExternalTurn', "External")); }
 		t.subText.textContent = subParts.join(' · ');
 
 		// Right top status indicator or relative time
 		clearNode(t.statusTop);
 		const relTime = formatCompactRelativeTime(entry.updated);
-		if (entry.tier === 'running') {
-			append(t.statusTop, $('span.ade-as-status-dot.is-running'));
-			append(t.statusTop, $('span.ade-as-status-label.is-running', {}, localize('adeRowRunning', "Running")));
-			if (relTime) {
-				append(t.statusTop, $('span.ade-as-time', {}, `· ${relTime}`));
-			}
-		} else if (entry.tier === 'waiting') {
-			append(t.statusTop, $('span.ade-as-status-dot.is-waiting'));
-			append(t.statusTop, $('span.ade-as-status-label.is-waiting', {}, localize('adeRowWaiting', "Waiting")));
-			if (relTime) {
-				append(t.statusTop, $('span.ade-as-time', {}, `· ${relTime}`));
-			}
-		} else if (entry.tier === 'idle') {
-			append(t.statusTop, $('span.ade-as-status-dot.is-idle'));
-			append(t.statusTop, $('span.ade-as-status-label.is-idle', {}, localize('adeRowIdle', "Idle")));
-			if (relTime) {
-				append(t.statusTop, $('span.ade-as-time', {}, `· ${relTime}`));
-			}
-		} else if (relTime) {
-			append(t.statusTop, $('span.ade-as-time', {}, relTime));
+		append(t.statusTop, $('span.ade-as-status-dot.is-' + entry.tier, { title: tierDisplayTitle(entry.tier) }));
+		if (entry.tier !== 'idle') {
+			append(t.statusTop, $('span.ade-as-status-label.is-' + entry.tier, {}, tierDisplayTitle(entry.tier)));
+		}
+		if (relTime && (entry.tier === 'idle' || Date.now() - entry.updated >= 60_000)) {
+			append(t.statusTop, $('span.ade-as-time', {}, (entry.tier === 'idle' ? '' : '· ') + relTime));
 		}
 
 		// Right bottom context usage badge (e.g. "CTX 12%")
@@ -435,7 +449,7 @@ class SessionRowRenderer implements IListRenderer<Extract<ActiveListRow, { kind:
 
 		// Hover quick actions
 		clearNode(t.hoverActions);
-		if (entry.tier === 'running' || entry.tier === 'waiting') {
+		if (!entry.externalTurn && (entry.tier === 'running' || entry.waiting)) {
 			const stopBtn = append(t.hoverActions, $('button.ade-as-row-btn.is-stop', {
 				type: 'button',
 				title: localize('adeStopSessionBtn', "Stop Session"),
@@ -448,16 +462,20 @@ class SessionRowRenderer implements IListRenderer<Extract<ActiveListRow, { kind:
 			}));
 		}
 
-		const openBtn = append(t.hoverActions, $('button.ade-as-row-btn', {
-			type: 'button',
-			title: localize('adeOpenSessionBtn', "Open in Main Area"),
-			'aria-label': localize('adeOpenSessionAria', "Open session {0} in main area", entry.label),
-		})) as HTMLButtonElement;
-		append(openBtn, $('span.codicon.codicon-go-to-file'));
-		t.rowDisposables.add(addDisposableListener(openBtn, EventType.CLICK, e => {
-			EventHelper.stop(e, true);
-			this.callbacks.onOpen(entry, false);
-		}));
+		if (!isRenaming && !entry.parentResource && !entry.externalTurn && entry.tier === 'idle' && !entry.waiting) {
+			const remove = append(t.hoverActions, $('button.ade-as-row-btn.is-delete', {
+				type: 'button', title: adeBi('Delete Session…', '删除会话…'),
+				'aria-label': adeBi('Delete session “' + entry.label + '”', '删除会话“{0}”', entry.label),
+			}));
+			renderSessionTrashIcon(remove);
+			for (const type of ['pointerdown', EventType.MOUSE_DOWN, EventType.KEY_DOWN]) {
+				t.rowDisposables.add(addDisposableListener(remove, type, e => e.stopPropagation()));
+			}
+			t.rowDisposables.add(addDisposableListener(remove, EventType.CLICK, e => {
+				EventHelper.stop(e, true);
+				this.callbacks.onDelete(entry);
+			}));
+		}
 
 		const moreBtn = append(t.hoverActions, $('button.ade-as-row-btn', {
 			type: 'button',
@@ -486,13 +504,15 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 
 	private progressEl: HTMLElement | undefined;
 	private hostsLabelEl: HTMLElement | undefined;
-	private groupToggleBtnEl: HTMLButtonElement | undefined;
+	private openCategoryBtn?: HTMLButtonElement;
 	private refreshIconEl: HTMLElement | undefined;
-	private readonly filterTabButtons = new Map<AdeSessionFilterTab, HTMLButtonElement>();
+	private filterTabs!: HTMLElement;
+	categories: AdeSessionCategories;
+	private readonly filterTabButtons = new Map<SessionFilter, HTMLButtonElement>();
 	private listBodyEl: HTMLElement | undefined;
 	private listHostEl: HTMLElement | undefined;
 	private emptyEl: HTMLElement | undefined;
-	private list: WorkbenchList<ActiveListRow> | undefined;
+	private list: WorkbenchList<IAdeGlobalSessionEntry> | undefined;
 
 	private readonly searchDebouncer = this._register(new Delayer<void>(70));
 	private readonly livePollScheduler: RunOnceScheduler;
@@ -500,7 +520,6 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 	private readonly usageTracker: AdeProjectContextUsageTracker | undefined;
 
 	private readonly adeProjects: IAdeProjectsService | undefined;
-	private readonly adeEditors: IAdeEditorService | undefined;
 	private readonly adeSessions: IAdeSessionsService | undefined;
 	private readonly cloudHosts: IAdeCloudHostBackendService | undefined;
 	private readonly chatService: IChatService | undefined;
@@ -510,18 +529,37 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 	private monitoredHosts: Set<string> | undefined; // undefined => automatic (local + configured default hosts)
 	private discoveredLocalSessions: IAdeEngineSession[] = [];
 	private discoveredRemoteSessionsByHost = new Map<string, IAdeEngineSession[]>();
-	private liveRunningResources = new Set<string>();
-	private liveOpenedResources = new Set<string>();
-	private livePidBySessionId = new Map<string, number>();
+	private liveActivity = new Map<string, AdeSessionTier>();
+	private liveSessions: readonly IAdeEngineSession[] = [];
 	private readonly openTabFirstSeenAt = new Map<string, number>();
 
 	private pinnedKeys = new Set<string>();
 	private customTitles = new Map<string, string>();
-	private activeFilter: AdeSessionFilterTab = 'all';
+	private activeFilter: SessionFilter = 'all';
+	private manualOrder: string[] = [];
+	private visibleKeys: string[] = [];
+	private chat?: ReturnType<typeof createSidebarChat>;
+	private readonly model = this._register(new MutableDisposable<IChatModelReference>());
+	private listArea!: HTMLElement;
+	private chatArea!: HTMLElement;
+	private chatHost!: HTMLElement;
+	private secretaryButton!: HTMLButtonElement;
+	private projectButton?: HTMLButtonElement;
+	private projectArea?: HTMLElement;
+	private projectPane?: IdeSessionsViewPane;
+	private sessionsButton!: HTMLButtonElement;
+	private chatHeader!: HTMLElement;
+	private chatLoad = 0;
+	private activeResource?: URI;
+	private catalog: IAdeEngineSession[] = [];
+	private secretaryLoad = 0;
+	private openingSecretary = false;
+	private readonly secretaryDrafts = new Map<string, string>();
 	private groupMode: AdeSessionGroupMode = 'status';
 	private searchQuery = '';
 	private renamingKey: string | undefined;
 	private pendingRebuildAfterRename = false;
+	private reordering = false;
 
 	private allEntries: IAdeGlobalSessionEntry[] = [];
 	private isLoading = false;
@@ -529,6 +567,7 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 	private lastRemoteScanAtByHost = new Map<string, number>();
 	private lastLiveStatusSig = '';
 	private livePollSeq = 0;
+	private catalogSeq = 0;
 	private scanGeneration = 0;
 	private forcedScanInFlight = false;
 
@@ -552,7 +591,6 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 		super(options, keybindingService, contextMenuService, configurationService, contextKeyService, viewDescriptorService, instantiationService, openerService, themeService, hoverService);
 
 		this.adeProjects = tryGetService(instantiationService, IAdeProjectsService);
-		this.adeEditors = tryGetService(instantiationService, IAdeEditorService);
 		this.adeSessions = tryGetService(instantiationService, IAdeSessionsService);
 		this.cloudHosts = tryGetService(instantiationService, IAdeCloudHostBackendService);
 		this.chatService = tryGetService(instantiationService, IChatService);
@@ -564,19 +602,28 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 			this._register(this.usageTracker.onDidChange(() => this.scheduleRebuild()));
 		}
 
+		this.categories = this.loadCategories();
+		if (this.storageService) {
+			this._register(this.storageService.onDidChangeValue(StorageScope.PROFILE, SESSION_CATEGORIES_KEY, this._store)(e => {
+				if (!e.external) { return; }
+				this.categories = this.loadCategories();
+				this.activeFilter = this.categories.find(this.currentCategory) ?? 'all';
+				this.refreshCategories(true);
+			}));
+		}
 		this.loadPersistedState();
 
 		this.rebuildScheduler = this._register(new RunOnceScheduler(() => {
-			this.rebuildAndRender();
+			this.rebuildAndRender(true);
 		}, 50));
 
 		this.livePollScheduler = this._register(new RunOnceScheduler(() => {
-			if (this._store.isDisposed || !this.isBodyVisible()) {
+			if (this._store.isDisposed || !this.isBodyVisible() || this.currentTab === 'secretary') {
 				return;
 			}
 			void this.pollLiveStatusOnly().finally(() => {
-				if (!this._store.isDisposed && this.isBodyVisible()) {
-					this.livePollScheduler.schedule(LIVE_POLL_INTERVAL_MS);
+				if (!this._store.isDisposed && this.isBodyVisible() && this.currentTab !== 'secretary') {
+					this.livePollScheduler.schedule(this.currentTab === 'all' && this.liveActivity.size ? LIVE_POLL_INTERVAL_MS : 3000);
 				}
 			});
 		}, LIVE_POLL_INTERVAL_MS));
@@ -592,10 +639,30 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 		}));
 
 		if (this.adeProjects) {
-			this._register(this.adeProjects.onDidChange(() => this.scheduleRebuild()));
+			this._register(this.adeProjects.onDidChange(kind => { if (kind !== 'selection') { this.scheduleRebuild(); } }));
 		}
 		if (this.adeSessions) {
+			if (this.adeSessions.onDidDeleteSession) {
+				this._register(this.adeSessions.onDidDeleteSession(resource => this.forgetSession(resource)));
+			}
+			if (this.adeSessions.onDidChangeSessionTitle) {
+				this._register(this.adeSessions.onDidChangeSessionTitle(() => this.scheduleRebuild()));
+			}
+			if (this.adeSessions.onDidRenameSession) {
+				this._register(this.adeSessions.onDidRenameSession(({ resource, label }) => {
+					this.customTitles.set(resource.toString(), label);
+					this.persistCustomTitles();
+					this.scheduleRebuild();
+				}));
+			}
+			this._register(Event.debounce(this.adeSessions.onDidChangeSessions, () => undefined, 100)(() => {
+				this.lastLiveStatusSig = '';
+				if (this.isBodyVisible()) { void this.pollLiveStatusOnly(); }
+			}));
 			this._register(this.adeSessions.onDidChangeEngines(() => {
+				// Rebind fixed-height rows when the theme changes their icon URI,
+				// even if the session data didn't change.
+				if (this.list && !this.renamingKey) { this.applyFilterAndRenderList(); }
 				if (this.isBodyVisible()) {
 					void this.refreshAll(false);
 				}
@@ -609,7 +676,10 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 		this._register(Event.any(
 			this.editorService.onDidActiveEditorChange,
 			this.editorService.onDidVisibleEditorsChange,
-		)(() => this.scheduleRebuild()));
+		)(() => {
+			this.syncEditorSelection();
+			this.scheduleRebuild();
+		}));
 
 		if (this.chatService) {
 			this._register(this.chatService.onDidSubmitRequest(() => {
@@ -619,7 +689,12 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 		}
 		this._register(onDidUpdateAdeSessionUsage(() => this.scheduleRebuild()));
 		this._register(this.onDidChangeBodyVisibility(visible => {
-			if (visible) {
+			this.chat?.setVisible(visible && !!this.activeResource);
+			this.projectPane?.setVisible(visible && this.currentTab === 'project');
+			if (visible && this.currentTab === 'project') {
+				this.livePollScheduler.schedule(0);
+			} else if (visible && this.currentTab === 'all') {
+				this.lastLiveStatusSig = '';
 				void this.refreshAll(false);
 				this.livePollScheduler.schedule(LIVE_POLL_INTERVAL_MS);
 			} else {
@@ -635,7 +710,8 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 			return;
 		}
 		const rawGroup = this.storageService.get(STORAGE_KEY_GROUP_MODE, StorageScope.PROFILE);
-		if (rawGroup === 'project' || rawGroup === 'status') {
+		this.manualOrder = this.storageService.getObject<string[]>(STORAGE_KEY_ORDER, StorageScope.PROFILE, []);
+		if (rawGroup === 'manual' || rawGroup === 'status') {
 			this.groupMode = rawGroup;
 		}
 		try {
@@ -756,9 +832,58 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 
 	// ── Rendering Shell ──
 
+	protected createProjectPane(): IdeSessionsViewPane | undefined { return undefined; }
+
+	get currentTab(): 'project' | 'all' | 'secretary' {
+		return this.chatArea && !this.chatArea.hidden ? 'secretary' : this.projectArea && !this.projectArea.hidden ? 'project' : 'all';
+	}
+
+	private layoutProject(): void {
+		if (this.projectArea && !this.projectArea.hidden) {
+			this.projectPane?.layoutProject(this.projectArea.clientHeight, this.projectArea.clientWidth);
+		}
+	}
+
 	protected override renderBody(container: HTMLElement): void {
 		super.renderBody(container);
-		const root = append(container, $('.ade-active-sessions-pane'));
+		const shell = append(container, $('.ade-session-shell'));
+		const tabs = append(shell, $('.ade-session-tabs'));
+		this.projectPane = this.createProjectPane();
+		if (this.projectPane) {
+			this.projectButton = append(tabs, $('button.ade-project-tab', { type: 'button', 'aria-pressed': 'true' })) as HTMLButtonElement;
+			this._register(addDisposableListener(this.projectButton, EventType.CLICK, () => this.showProject()));
+			this.projectArea = append(shell, $('.ade-project-area'));
+			this.projectPane.mountProject(this.projectArea, this.projectButton);
+		}
+		const tab = (name: string, icon: string) => {
+			const button = append(tabs, $('button', { type: 'button', 'aria-pressed': 'false', 'aria-label': name, title: name })) as HTMLButtonElement;
+			append(button, $(icon, { 'aria-hidden': 'true' }));
+			append(button, $('span.ade-tab-label', {}, name));
+			return button;
+		};
+		this.sessionsButton = tab(adeBi('All projects', '全部项目'), 'span.codicon.codicon-layers');
+		this.sessionsButton.setAttribute('aria-pressed', String(!this.projectPane));
+		this.secretaryButton = tab(adeBi('Secretary', '秘书'), 'span.ade-secretary-mark');
+		const syncBadge = () => {
+			const engine = this.storageService?.get('aexus.ade.secretary.engine', StorageScope.PROFILE);
+			const icon = this.adeSessions?.getIcon(engine ?? 'aexus-codex');
+			shell.classList.toggle('has-engine-badge', URI.isUri(icon));
+			if (URI.isUri(icon)) { shell.style.setProperty('--ade-secretary-engine', asCSSUrl(icon)); }
+			else { shell.style.removeProperty('--ade-secretary-engine'); }
+		};
+		syncBadge();
+		if (this.adeSessions) { this._register(this.adeSessions.onDidChangeEngines(syncBadge)); }
+		if (this.storageService) { this._register(this.storageService.onDidChangeValue(StorageScope.PROFILE, 'aexus.ade.secretary.engine', this._store)(syncBadge)); }
+		this._register(addDisposableListener(this.sessionsButton, EventType.CLICK, () => this.showSessions()));
+		this._register(addDisposableListener(this.secretaryButton, EventType.CLICK, () => {
+			if (this.activeResource) { this.chat?.focusInput(); }
+			else { void this.openSecretary(); }
+		}));
+		this.chatArea = append(shell, $('.ade-side-conversation.is-secretary'));
+		this.chatArea.hidden = true;
+		this.chatHeader = append(this.chatArea, $('.ade-side-chat-header'));
+		this.chatHost = append(this.chatArea, $('.ade-side-chat-host'));
+		const root = this.listArea = append(shell, $('.ade-active-sessions-pane'));
 
 		// 1. Host Monitor Selector Strip ("N hosts ⌄") + Always-Visible Action Buttons (+, Group, Refresh)
 		const hostsBar = append(root, $('.ade-as-hosts-bar'));
@@ -785,16 +910,12 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 			void this.startNewSessionInteractive();
 		}));
 
-		const groupBtn = append(hostsActions, $('button.ade-as-bar-btn', {
-			type: 'button',
-			'aria-label': localize('adeGroupToggleBarAria', "Toggle Group by Status / Project"),
-		})) as HTMLButtonElement;
-		append(groupBtn, $('span.codicon.codicon-list-tree'));
-		this.groupToggleBtnEl = groupBtn;
-		this.updateGroupToggleButtonState();
-		this._register(addDisposableListener(groupBtn, EventType.CLICK, () => {
-			this.toggleGroupMode();
-		}));
+		this.openCategoryBtn = append(hostsActions, $('button.ade-as-bar-btn.ade-as-open-category', {
+			type: 'button', hidden: true, title: adeBi('Open all in new page', '全部在新主页面打开'),
+		}, $('span.codicon.codicon-layers'), $('span', {}, adeBi('Open page', '打开新页面')))) as HTMLButtonElement;
+		this.openCategoryBtn.onclick = () => {
+			if (typeof this.activeFilter !== 'string') { void this.openCategory(this.activeFilter); }
+		};
 
 		const refreshBtn = append(hostsActions, $('button.ade-as-bar-btn', {
 			type: 'button',
@@ -845,34 +966,10 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 			searchInput.focus();
 		}));
 
-		// 3. Status Filter Tabs ("All (N) | Running (N) | Waiting (N) | Idle (N)") — mounted once to preserve focus
-		const filterTabsEl = append(root, $('.ade-as-filter-tabs', {
-			role: 'group',
-			'aria-label': localize('adeFilterTabsAria', "Filter sessions by status"),
+		this.filterTabs = append(root, $('.ade-as-filter-tabs', {
+			role: 'group', 'aria-label': localize('adeFilterTabsAria', "Filter sessions by status"),
 		}));
-		this.filterTabButtons.clear();
-		const filterTabDefs: readonly { readonly id: AdeSessionFilterTab; readonly label: string }[] = [
-			{ id: 'all', label: localize('adeFilterTabAll', "All") },
-			{ id: 'running', label: localize('adeFilterTabRunning', "Running") },
-			{ id: 'waiting', label: localize('adeFilterTabWaiting', "Waiting") },
-			{ id: 'idle', label: localize('adeFilterTabIdle', "Idle") },
-		];
-		for (const def of filterTabDefs) {
-			const btn = append(filterTabsEl, $('button.ade-as-filter-tab', {
-				type: 'button',
-				'aria-pressed': String(this.activeFilter === def.id),
-			}, def.label)) as HTMLButtonElement;
-			if (this.activeFilter === def.id) {
-				btn.classList.add('is-active');
-			}
-			this.filterTabButtons.set(def.id, btn);
-			this._register(addDisposableListener(btn, EventType.CLICK, () => {
-				if (this.activeFilter !== def.id) {
-					this.activeFilter = def.id;
-					this.applyFilterAndRenderList();
-				}
-			}));
-		}
+		this.renderFilters();
 
 		// 4. Subtle Loading Track
 		this.progressEl = append(root, $('.ade-as-progress'));
@@ -885,16 +982,15 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 		this.emptyEl.hidden = true;
 
 		this.list = this._register(this.instantiationService.createInstance(
-			WorkbenchList<ActiveListRow>,
+			WorkbenchList<IAdeGlobalSessionEntry>,
 			'AdeActiveSessionsList',
 			this.listHostEl,
 			new ActiveSessionsListDelegate(),
 			[
-				new GroupRowRenderer(),
 				new SessionRowRenderer({
 					getEngineIcon: (engineId) => this.adeSessions?.getIcon(engineId),
 					isRenaming: (key) => this.renamingKey === key,
-					onCommitRename: (entry, nextTitle) => this.commitRename(entry, nextTitle),
+					onCommitRename: (entry, nextTitle) => { void this.commitRename(entry, nextTitle); },
 					onCancelRename: () => {
 						this.renamingKey = undefined;
 						if (this.pendingRebuildAfterRename) {
@@ -904,47 +1000,44 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 							this.applyFilterAndRenderList();
 						}
 					},
-					onOpen: (entry, side) => { void this.openSession(entry, side); },
+					onDelete: entry => { void this.deleteSession(entry); },
 					onStop: (entry) => { void this.stopSession(entry); },
 					onContextMenu: (entry, anchor) => this.showRowContextMenu(entry, anchor),
 				}),
 			],
 			{
 				identityProvider: {
-					getId: (row) => row.kind === 'group' ? `g:${row.key}` : `s:${row.entry.key}`,
+					getId: row => row.key,
 				},
 				accessibilityProvider: {
-					getAriaLabel: (row) => row.kind === 'group' ? `${row.label} (${row.count})` : `${row.entry.label} — ${row.entry.hostLabel} ${row.entry.projectName}`,
+					getAriaLabel: (row) => `${row.label} — ${row.hostLabel} ${row.projectName}`,
 					getWidgetAriaLabel: () => localize('adeGlobalSessionsAria', "Agent Sessions"),
 				},
 				multipleSelectionSupport: false,
 				openOnSingleClick: true,
+
 			},
 		));
 
+		bindSessionReorder(this._store, this.listHostEl, this.list, SESSION_ROW_HEIGHT,
+			() => this.renamingKey ? [] : this.visibleKeys,
+			(source, target, after) => this.moveSession(source, target, after),
+			active => {
+				this.reordering = active;
+				if (!active && !this._store.isDisposed) { this.scheduleRebuild(); }
+			},
+		);
 		this._register(this.list.onDidOpen(ev => {
 			const row = ev.element;
-			if (row && row.kind === 'session' && this.renamingKey !== row.entry.key) {
-				void this.openSession(row.entry, ev.sideBySide);
+			if (row && this.renamingKey !== row.key) {
+				void this.openSession(row);
 			}
 		}));
 
 		this._register(this.list.onContextMenu(ev => {
-			if (ev.element && ev.element.kind === 'session') {
+			if (ev.element) {
 				EventHelper.stop(ev.browserEvent, true);
-				this.showRowContextMenu(ev.element.entry, ev.anchor);
-			}
-		}));
-
-		this._register(this.list.onDidScroll(() => {
-			if (this.renamingKey !== undefined) {
-				this.renamingKey = undefined;
-				if (this.pendingRebuildAfterRename) {
-					this.pendingRebuildAfterRename = false;
-					this.rebuildAndRender();
-				} else {
-					this.applyFilterAndRenderList();
-				}
+				this.showRowContextMenu(ev.element, ev.anchor);
 			}
 		}));
 
@@ -952,17 +1045,30 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 			if (this.renamingKey) {
 				return;
 			}
+			if (e.altKey && (e.keyCode === KeyCode.UpArrow || e.keyCode === KeyCode.DownArrow)) {
+				const row = this.list?.getFocusedElements()[0];
+				if (!row) { return; }
+				EventHelper.stop(e, true);
+				const down = e.keyCode === KeyCode.DownArrow;
+				const target = this.visibleKeys[this.visibleKeys.indexOf(row.key) + (down ? 1 : -1)];
+				if (target) { this.moveSession(row.key, target, down); }
+				return;
+			}
 			if (e.keyCode === KeyCode.F2) {
 				const focused = this.list?.getFocusedElements()[0];
-				if (focused && focused.kind === 'session') {
+				if (focused && !focused.parentResource) {
 					EventHelper.stop(e, true);
-					this.renamingKey = focused.entry.key;
+					this.renamingKey = focused.key;
 					this.applyFilterAndRenderList();
 				}
 			}
 		}));
 
 		this.updateHostsBarLabel();
+		if (this.projectPane) {
+			this.showProject();
+			return;
+		}
 		this.rebuildAndRender();
 		if (this.isBodyVisible()) {
 			void this.refreshAll(false);
@@ -972,7 +1078,9 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 
 	protected override layoutBody(height: number, width: number): void {
 		super.layoutBody(height, width);
-		if (this.list && this.listBodyEl) {
+		this.layoutProject();
+		if (this.activeResource) { this.layoutChat(); }
+		if (this.list && this.listBodyEl && !this.listArea.hidden) {
 			const bodyHeight = Math.max(0, this.listBodyEl.clientHeight || (height - 96));
 			this.list.layout(bodyHeight, width);
 		}
@@ -980,23 +1088,31 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 
 	// ── Public Header Command Handlers ──
 
-	public toggleGroupMode(): void {
-		this.groupMode = this.groupMode === 'status' ? 'project' : 'status';
-		this.storageService?.store(STORAGE_KEY_GROUP_MODE, this.groupMode, StorageScope.PROFILE, StorageTarget.USER);
-		this.updateGroupToggleButtonState();
-		this.applyFilterAndRenderList();
+	get visibleSessions(): readonly string[] { return this.visibleKeys; }
+
+	moveSession(source: string, target: string, after: boolean): void {
+		if (source === target || !this.visibleKeys.includes(source) || !this.visibleKeys.includes(target)) {
+			throw new Error('Move requires two different visible sessions');
+		}
+		const order = this.allEntries.map(e => e.key);
+		this.manualOrder = reorderSessionCardIds(order, source, target, after);
+		this.storageService?.store(STORAGE_KEY_ORDER, this.manualOrder, StorageScope.PROFILE, StorageTarget.MACHINE);
+		if (this.pinnedKeys.has(target)) { this.pinnedKeys.add(source); }
+		else { this.pinnedKeys.delete(source); }
+		this.persistPinned();
+		this.setGroupMode('manual');
+		const index = this.visibleKeys.indexOf(source);
+		if (index >= 0) { this.list?.setFocus([index]); this.list?.reveal(index); }
 	}
 
-	private updateGroupToggleButtonState(): void {
-		if (!this.groupToggleBtnEl) {
-			return;
-		}
-		const byProject = this.groupMode === 'project';
-		this.groupToggleBtnEl.classList.toggle('is-active', byProject);
-		this.groupToggleBtnEl.setAttribute('aria-pressed', String(byProject));
-		this.groupToggleBtnEl.title = byProject
-			? localize('adeGroupModeProjectTip', "Grouped by Project — click to group by Status")
-			: localize('adeGroupModeStatusTip', "Grouped by Status — click to group by Project");
+	public toggleGroupMode(): void {
+		this.setGroupMode(this.groupMode === 'status' ? 'manual' : 'status');
+	}
+
+	private setGroupMode(mode: AdeSessionGroupMode): void {
+		this.groupMode = mode;
+		this.storageService?.store(STORAGE_KEY_GROUP_MODE, mode, StorageScope.PROFILE, StorageTarget.MACHINE);
+		this.rebuildAndRender();
 	}
 
 	public getGroupMode(): AdeSessionGroupMode {
@@ -1010,7 +1126,7 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 	}
 
 	public async refreshAll(force = true): Promise<void> {
-		if (this._store.isDisposed) {
+		if (this._store.isDisposed || (!force && this.currentTab !== 'all')) {
 			return;
 		}
 		// Never let a background non-forced refresh (e.g. theme/engine event) cancel an in-flight forced SSH scan
@@ -1031,6 +1147,7 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 
 			// Run live status, fast local scan, and per-host remote scans independently so each streams into the UI immediately
 			await Promise.allSettled([
+				this.refreshSessionCatalog(),
 				this.pollLiveStatusOnly(),
 				this.scanLocalSessions(force, gen),
 				this.scanRemoteHostSessions(force, gen),
@@ -1038,7 +1155,7 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 			if (this._store.isDisposed || gen !== this.scanGeneration) {
 				return;
 			}
-			this.rebuildAndRender();
+			this.rebuildAndRender(!force);
 			this.persistSwrCache();
 		} finally {
 			if (!this._store.isDisposed && gen === this.scanGeneration) {
@@ -1064,8 +1181,9 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 				project: p,
 			}));
 			const chosenProj = await this.quickInputService.pick(picks, {
+				anchor: this.listArea, anchorPosition: 'inside',
 				title: localize('adeNewSessionPickProjectTitle', "New Agent Session — Select Project"),
-				placeHolder: localize('adeNewSessionPickProjectPh', "Choose a local or remote project folder"),
+				placeHolder: localize('adeNewSessionPickProjectPh', "Choose a project"),
 				matchOnDescription: true,
 			});
 			if (this._store.isDisposed || !chosenProj) {
@@ -1091,17 +1209,11 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 			return;
 		}
 
-		type EnginePick = IQuickPickItem & { readonly engine: IAdeEngine };
-		const enginePicks: EnginePick[] = engines.map(eng => ({
-			label: eng.name,
-			description: eng.description,
-			engine: eng,
-			iconClass: ThemeIcon.isThemeIcon(eng.icon) ? ThemeIcon.asClassName(eng.icon) : undefined,
-			iconPath: URI.isUri(eng.icon) ? { dark: eng.icon, light: eng.icon } : undefined,
-		}));
+		const enginePicks = engines.map(agentEnginePick);
 		const chosenEng = await this.quickInputService.pick(enginePicks, {
+			anchor: this.listArea, anchorPosition: 'inside',
 			title: localize('adeNewSessionPickEngineTitle', "New Session in {0}", targetProject.name),
-			placeHolder: localize('adeNewSessionPickEnginePh', "Select an AI Coding Agent engine"),
+			placeHolder: localize('adeNewSessionPickEnginePh', "Select an engine"),
 			matchOnDescription: true,
 		});
 		if (this._store.isDisposed || !chosenEng) {
@@ -1109,6 +1221,7 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 		}
 
 		try {
+			if (this.adeSessions.openNativeEditor && await this.adeSessions.openNativeEditor(chosenEng.engine.id, targetProject.uri)) { return; }
 			const created = await this.adeSessions.create(chosenEng.engine.id, targetProject.uri);
 			if (this._store.isDisposed) {
 				return;
@@ -1130,10 +1243,7 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 				this.discoveredLocalSessions = [optimisticSession, ...this.discoveredLocalSessions.filter(s => s.resource.toString() !== created.resource.toString())];
 			}
 			this.rebuildAndRender();
-			const input = this.instantiationService.createInstance(ChatEditorInput, created.resource, {
-				title: { preferred: created.label || chosenEng.engine.name },
-			});
-			await this.editorService.openEditor(input, { pinned: true });
+			await this.openSession(optimisticSession);
 			if (!this._store.isDisposed) {
 				void this.refreshAll(false);
 			}
@@ -1150,6 +1260,7 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 		this.isLoading = loading;
 		this.progressEl?.classList.toggle('is-loading', loading);
 		this.refreshIconEl?.classList.toggle('codicon-modifier-spin', loading);
+		if (!loading && this.emptyEl && !this.emptyEl.hidden) { this.applyFilterAndRenderList(); }
 	}
 
 	private async refreshHostsAndSessions(forceRemote: boolean): Promise<void> {
@@ -1296,9 +1407,10 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 		}
 
 		const picked = await this.quickInputService.pick(items, {
+			anchor: this.listBodyEl, anchorPosition: 'inside',
 			canPickMany: true,
 			title: localize('adeMonitorHostsTitle', "Monitored Hosts"),
-			placeHolder: localize('adeMonitorHostsPh', "Select which hosts to show sessions from"),
+			placeHolder: localize('adeMonitorHostsPh', "Select hosts"),
 			matchOnDescription: true,
 		});
 		if (this._store.isDisposed || !picked) {
@@ -1315,36 +1427,61 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 		void this.refreshAll(true);
 	}
 
+	// The fast scan is capped per engine. Live polls must never discard a
+	// slower full catalogue response, even if their signatures are identical.
+	private async refreshSessionCatalog(): Promise<void> {
+		if (!this.adeSessions || this.activeResource) { return; }
+		const seq = ++this.catalogSeq;
+		const catalog = await this.adeSessions.catalog();
+		if (this._store.isDisposed || seq !== this.catalogSeq) { return; }
+		this.catalog = catalog;
+		this.scheduleRebuild();
+	}
+
 	private async pollLiveStatusOnly(): Promise<void> {
-		if (this._store.isDisposed || !this.adeSessions?.getLiveStatus) {
+		if (this._store.isDisposed || this.currentTab === 'secretary' || !this.adeSessions?.getLiveStatus) {
 			return;
 		}
 		const seq = ++this.livePollSeq;
 		try {
 			const live = await this.adeSessions.getLiveStatus();
-			if (this._store.isDisposed || seq !== this.livePollSeq) {
+			if (this._store.isDisposed || this.activeResource || seq !== this.livePollSeq) {
 				return;
 			}
 			if (live && typeof live === 'object') {
-				const running = [...(live.runningResources ?? [])].sort();
-				const opened = [...(live.openedResources ?? [])].sort();
-				const procs = [...(live.liveProcesses ?? [])]
-					.map(p => `${p.engine}:${p.pid}:${p.sessionId ?? ''}`)
-					.sort();
-				const sig = `${running.join(',')}|${opened.join(',')}|${procs.join(',')}`;
-				if (sig === this.lastLiveStatusSig) {
+				const active = [...(live.runningSessions ?? []), ...(live.waitingSessions ?? [])];
+				if (this.currentTab === 'project') {
+					const times = new Map(Object.entries(live.recentUpdates ?? {}));
+					for (const s of active) {
+						const key = s.resource.toString();
+						times.set(key, Math.max(times.get(key) ?? 0, s.updated ?? 0));
+					}
+					this.projectPane?.updateSessionTimes(times);
 					return;
 				}
-				this.lastLiveStatusSig = sig;
-				this.liveRunningResources = new Set(running);
-				this.liveOpenedResources = new Set(opened);
-				this.livePidBySessionId.clear();
-				for (const proc of live.liveProcesses ?? []) {
-					if (proc.sessionId) {
-						this.livePidBySessionId.set(proc.sessionId, proc.pid);
-					}
+				const activity = new Map<string, AdeSessionTier>();
+				for (const resource of live.runningResources ?? []) { activity.set(resource, 'running'); }
+				for (const session of live.runningSessions ?? []) { activity.set(session.resource.toString(), 'running'); }
+				for (const resource of live.waitingResources ?? []) { activity.set(resource, 'idle'); }
+				for (const session of live.waitingSessions ?? []) { activity.set(session.resource.toString(), 'idle'); }
+				const sig = JSON.stringify([live.recentUpdates, [...activity].sort(), active.map(s =>
+					[s.resource.toString(), s.label, s.externalTurn, s.parentResource?.toString(), s.model, s.nativePending, s.wakeAt, s.updated])]);
+				if (sig === this.lastLiveStatusSig) { return; }
+				const refreshCatalog = [...this.liveActivity.keys()].some(key => !activity.has(key));
+				// Apply timestamp-only changes locally, without fetching the entire catalogue per message.
+				if (live.recentUpdates && !refreshCatalog) {
+					const times = live.recentUpdates;
+					this.catalog = this.catalog.map(session => {
+						const updated = times[session.resource.toString()];
+						return updated > (session.updated ?? 0) ? { ...session, updated } : session;
+					});
 				}
+				this.liveSessions = active;
+				this.liveActivity = activity;
+				this.lastLiveStatusSig = sig;
 				this.scheduleRebuild();
+				// Completed external turns may now be part of saved history.
+				if (refreshCatalog) { await this.refreshSessionCatalog(); }
 			}
 		} catch {
 			// Extension may still be activating; keep rendering from local workbench services
@@ -1371,7 +1508,7 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 				if (force || revived.length > 0 || this.discoveredLocalSessions.length === 0) {
 					this.discoveredLocalSessions = [...revived];
 				}
-				this.rebuildAndRender();
+				this.rebuildAndRender(!force);
 				return;
 			}
 		} catch {
@@ -1399,7 +1536,7 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 		if (force || flat.length > 0 || this.discoveredLocalSessions.length === 0) {
 			this.discoveredLocalSessions = flat;
 		}
-		this.rebuildAndRender();
+		this.rebuildAndRender(!force);
 	}
 
 	private async scanRemoteHostSessions(force: boolean, gen: number): Promise<void> {
@@ -1437,7 +1574,7 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 				if (revived.length > 0 || resp?.ok) {
 					this.discoveredRemoteSessionsByHost.set(hostAlias, revived);
 				}
-				this.rebuildAndRender();
+				this.rebuildAndRender(!force);
 			} catch {
 				// Keep existing cached sessions for this host; leave lastRemoteScanAtByHost unset so next refresh retries
 			}
@@ -1446,10 +1583,11 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 
 	// ── Unified Session Merging & Tier Classification (Not Scoped to Any Project!) ──
 
-	private rebuildAndRender(): void {
+	private rebuildAndRender(background = false): void {
 		if (this._store.isDisposed) {
 			return;
 		}
+		if (this.reordering) { return; }
 		if (this.renamingKey !== undefined) {
 			this.pendingRebuildAfterRename = true;
 			return;
@@ -1457,23 +1595,12 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 		const monitored = this.getEffectiveMonitoredHostIds();
 		const byKey = new Map<string, IAdeGlobalSessionEntry>();
 
-		// Inspect currently open editor tabs to mark open / live sessions
-		const openSessionUris = new Set<string>();
-		for (const editor of this.editorService.editors) {
-			if (editor instanceof ChatEditorInput && editor.sessionResource) {
-				openSessionUris.add(editor.sessionResource.toString());
-			} else if (editor instanceof AdeExtensionWebviewEditorInput && editor.resource) {
-				openSessionUris.add(editor.resource.toString());
-			}
-		}
-
-		const resolveChatModelState = (resource: URI): { running: boolean; waiting: boolean } => {
+		const sessionTier = (resource: URI, key: string): AdeSessionTier => {
 			const model = this.chatService?.getSession(resource);
-			if (!model) {
-				return { running: false, waiting: false };
-			}
-			const running = Boolean(model.requestInProgress.get());
-			return { running, waiting: false };
+			if (model?.getRequests().at(-1)?.response?.isPendingConfirmation.get()) { return 'idle'; }
+			// Submitting a prompt proves that a turn is outstanding, not that
+			// the underlying engine has begun processing it.
+			return this.liveActivity.get(key) ?? 'idle';
 		};
 
 		const resolveHostMeta = (projectUri: URI, explicitHost?: string): { hostId: string; hostLabel: string; hostOs?: string } => {
@@ -1504,137 +1631,54 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 				byKey.set(entry.key, entry);
 				return;
 			}
-			// Prefer higher-priority live tier (waiting > running > idle > history)
-			const rank = (t: AdeSessionTier) => t === 'waiting' ? 3 : t === 'running' ? 2 : t === 'idle' ? 1 : 0;
-			const bestTier = rank(entry.tier) >= rank(existing.tier) ? entry.tier : existing.tier;
-			// Preserve authoritative ADE Agent metadata when merging a raw discovered session sharing the same resource key
-			const authoritative = existing.adeAgent && !entry.adeAgent ? existing : entry;
-			const secondary = authoritative === existing ? entry : existing;
 			byKey.set(entry.key, {
-				...secondary,
-				...authoritative,
-				tier: bestTier,
+				...existing,
+				...entry,
 				updated: Math.max(existing.updated, entry.updated),
-				openInEditor: existing.openInEditor || entry.openInEditor,
-				pid: authoritative.pid ?? secondary.pid,
-				ctxPct: authoritative.ctxPct ?? secondary.ctxPct,
-				adeAgent: authoritative.adeAgent ?? secondary.adeAgent,
+				ctxPct: entry.ctxPct ?? existing.ctxPct,
 			});
 		};
-
-		// 1. ADE Agents across ALL projects (not filtered by selected project!)
-		for (const agent of this.adeProjects?.agents ?? []) {
-			const resUri = agent.session.resource;
-			const key = resUri.toString();
-			const hostMeta = resolveHostMeta(agent.projectUri, agent.host);
-			const modelState = resolveChatModelState(resUri);
-			const extRunning = this.liveRunningResources.has(key);
-			const isOpen = openSessionUris.has(key) || this.liveOpenedResources.has(key);
-			const nativeId = extractSessionNativeId(resUri);
-			const matchedPid = nativeId ? this.livePidBySessionId.get(nativeId) : undefined;
-
-			let tier: AdeSessionTier = 'history';
-			if (agent.status === 'pending' || modelState.waiting) {
-				tier = 'waiting';
-			} else if (agent.status === 'working' || modelState.running || extRunning || matchedPid) {
-				tier = 'running';
-			} else if (isOpen || agent.sessionStarted) {
-				tier = 'idle';
-			}
-
-			const ctxSnap = this.usageTracker?.resolveAgentUsage({
-				projectId: agent.projectId,
-				agentId: agent.id,
-				engine: agent.engine,
-				model: agent.model,
-				sessionStarted: agent.sessionStarted,
-				sessionResource: agent.session.resource?.toString(),
-				nativeSessionId: nativeId && !nativeId.startsWith('ade-') ? nativeId : undefined,
-				liveChatState: agent.status,
-			});
-
-			const engineId = agent.session.engineId || `aexus-${normalizeAdeShortEngineId(agent.engine)}`;
-			const projectName = this.adeProjects?.getProjectName(agent.projectUri) || extractProjectName(agent.projectUri);
-			const label = this.customTitles.get(key) || agent.label;
-			let updatedAt = ctxSnap?.updatedAt ?? 0;
-			if (!updatedAt && isOpen) {
-				let firstSeen = this.openTabFirstSeenAt.get(key);
-				if (firstSeen === undefined) {
-					firstSeen = Date.now();
-					this.openTabFirstSeenAt.set(key, firstSeen);
-				}
-				updatedAt = firstSeen;
-			}
-
-			upsert({
-				key,
-				engineId,
-				engineName: this.adeSessions?.getEngineName(engineId) ?? agent.engine,
-				resource: resUri,
-				projectUri: agent.projectUri,
-				projectKey: agent.projectUri.toString(),
-				projectName,
-				hostId: hostMeta.hostId,
-				hostLabel: hostMeta.hostLabel,
-				hostOs: hostMeta.hostOs,
-				label,
-				tier,
-				updated: updatedAt,
-				pinned: this.pinnedKeys.has(key),
-				openInEditor: isOpen,
-				pid: matchedPid,
-				ctxPct: ctxSnap && ctxSnap.percent > 0 ? Math.round(ctxSnap.percent) : undefined,
-				adeAgent: agent,
-			});
-		}
 
 		// 2. All discovered local + remote native sessions across ALL projects
 		const allDiscovered: IAdeEngineSession[] = [
 			...this.discoveredLocalSessions,
+			...this.catalog,
 			...Array.from(this.discoveredRemoteSessionsByHost.values()).flat(),
+			...this.liveSessions,
 		];
+		const projectNames = new Map<string, string>();
 		for (const sess of allDiscovered) {
 			const key = sess.resource.toString();
 			const hostMeta = resolveHostMeta(sess.projectUri);
-			const modelState = resolveChatModelState(sess.resource);
-			const extRunning = this.liveRunningResources.has(key);
-			const isOpen = openSessionUris.has(key) || this.liveOpenedResources.has(key);
-			const nativeId = extractSessionNativeId(sess.resource);
-			const matchedPid = nativeId ? this.livePidBySessionId.get(nativeId) : undefined;
-
-			let tier: AdeSessionTier = 'history';
-			if (modelState.waiting) {
-				tier = 'waiting';
-			} else if (modelState.running || extRunning || matchedPid) {
-				tier = 'running';
-			} else if (isOpen) {
-				tier = 'idle';
+			const tier = sessionTier(sess.resource, key);
+			const projectKey = sess.projectUri.toString();
+			let projectName = projectNames.get(projectKey);
+			if (!projectName) {
+				projectName = this.adeProjects?.getProjectName(sess.projectUri) || extractProjectName(sess.projectUri);
+				projectNames.set(projectKey, projectName);
 			}
-
-			const projectName = this.adeProjects?.getProjectName(sess.projectUri) || extractProjectName(sess.projectUri);
-			const label = this.customTitles.get(key) || sess.label || this.adeSessions?.getEngineName(sess.engineId) || sess.engineId;
+			const label = this.adeSessions?.getSessionTitle?.(sess.resource) || this.customTitles.get(key) || sess.label || this.adeSessions?.getEngineName(sess.engineId) || sess.engineId;
 
 			upsert({
+				...sess,
+				waiting: this.liveActivity.get(key) === 'idle',
 				key,
-				engineId: sess.engineId,
 				engineName: this.adeSessions?.getEngineName(sess.engineId) ?? sess.engineId,
-				resource: sess.resource,
-				projectUri: sess.projectUri,
-				projectKey: sess.projectUri.toString(),
+				projectKey,
 				projectName,
 				hostId: hostMeta.hostId,
 				hostLabel: hostMeta.hostLabel,
 				hostOs: hostMeta.hostOs,
 				label,
+				customLabel: sess.customLabel || this.customTitles.has(key),
 				tier,
 				updated: sess.updated ?? 0,
 				pinned: this.pinnedKeys.has(key),
-				openInEditor: isOpen,
-				pid: matchedPid,
 			});
 		}
 
-		// 3. Any open aexus-* ChatEditorInput tabs not yet in discovered list
+		// Include open editor tabs before their first catalog entry arrives.
+		const openSessionUris = new Set<string>();
 		for (const editor of this.editorService.editors) {
 			if (!(editor instanceof ChatEditorInput) || !editor.sessionResource) {
 				continue;
@@ -1644,13 +1688,12 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 				continue;
 			}
 			const key = resUri.toString();
+			openSessionUris.add(key);
 			if (byKey.has(key)) {
 				continue;
 			}
 			const engineId = resUri.scheme;
-			const modelState = resolveChatModelState(resUri);
-			const extRunning = this.liveRunningResources.has(key);
-			const tier: AdeSessionTier = modelState.waiting ? 'waiting' : (modelState.running || extRunning ? 'running' : 'idle');
+			const tier = sessionTier(resUri, key);
 			const fallbackProj = URI.file('/');
 			const hostMeta = resolveHostMeta(fallbackProj);
 
@@ -1671,11 +1714,10 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 				hostId: hostMeta.hostId,
 				hostLabel: hostMeta.hostLabel,
 				hostOs: hostMeta.hostOs,
-				label: this.customTitles.get(key) || editor.getName() || engineId,
+				label: this.adeSessions?.getSessionTitle?.(resUri) || this.customTitles.get(key) || editor.getName() || engineId,
 				tier,
 				updated: firstSeen,
 				pinned: this.pinnedKeys.has(key),
-				openInEditor: true,
 			});
 		}
 		for (const seenKey of [...this.openTabFirstSeenAt.keys()]) {
@@ -1685,14 +1727,19 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 		}
 
 		const entries = [...byKey.values()];
+		const rank = this.groupMode === 'manual' ? new Map(this.manualOrder.map((key, index) => [key, index])) : undefined;
 		entries.sort((a, b) => {
 			if (a.pinned !== b.pinned) {
 				return a.pinned ? -1 : 1;
 			}
-			return b.updated - a.updated || a.label.localeCompare(b.label);
+			if (rank) {
+				const delta = (rank.get(a.key) ?? rank.size) - (rank.get(b.key) ?? rank.size);
+				if (delta) { return delta; }
+			}
+			return b.updated - a.updated || a.key.localeCompare(b.key);
 		});
 		this.allEntries = entries;
-		this.applyFilterAndRenderList();
+		this.applyFilterAndRenderList(background);
 	}
 
 	private matchesSearch(entry: IAdeGlobalSessionEntry, q: string): boolean {
@@ -1701,111 +1748,202 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 		}
 		return entry.label.toLowerCase().includes(q)
 			|| entry.projectName.toLowerCase().includes(q)
+			|| !!entry.model?.toLowerCase().includes(q)
+			|| !!entry.parentId?.toLowerCase().includes(q)
+			|| !!entry.nativeId?.toLowerCase().includes(q)
 			|| entry.engineName.toLowerCase().includes(q)
 			|| entry.hostLabel.toLowerCase().includes(q)
 			|| entry.projectUri.path.toLowerCase().includes(q)
 			|| entry.projectUri.fsPath.toLowerCase().includes(q);
 	}
 
-	private renderFilterTabs(counts: { all: number; running: number; waiting: number; idle: number }): void {
-		const defs: readonly { readonly id: AdeSessionFilterTab; readonly label: string; readonly count: number }[] = [
-			{ id: 'all', label: localize('adeFilterTabAll', "All"), count: counts.all },
-			{ id: 'running', label: localize('adeFilterTabRunning', "Running"), count: counts.running },
-			{ id: 'waiting', label: localize('adeFilterTabWaiting', "Waiting"), count: counts.waiting },
-			{ id: 'idle', label: localize('adeFilterTabIdle', "Idle"), count: counts.idle },
-		];
-		for (const def of defs) {
-			const btn = this.filterTabButtons.get(def.id);
-			if (!btn) {
-				continue;
+	private loadCategories(): AdeSessionCategories {
+		return new AdeSessionCategories(this.storageService, structure => this.refreshCategories(structure));
+	}
+
+	get categoryEntries(): readonly IAdeGlobalSessionEntry[] { return this.allEntries; }
+
+	get currentCategory(): string { return filterName(this.activeFilter); }
+
+	private refreshCategories(structure: boolean): void {
+		if (!this.categories.order.includes(this.activeFilter)) { this.activeFilter = 'all'; }
+		if (!this.filterTabs) { return; }
+		if (structure) { this.renderFilters(); }
+		this.applyFilterAndRenderList(true);
+	}
+
+	showCategory(name: string): void {
+		this.showList(false, this.categories.resolve(name));
+	}
+
+	private renderFilters(): void {
+		clearNode(this.filterTabs);
+		this.filterTabButtons.clear();
+		const strip = $('.ade-as-filter-strip');
+		const win = getWindow(this.filterTabs);
+		let snapTimer: number | undefined;
+		strip.onwheel = e => {
+			if (e.deltaY && !e.deltaX && !e.ctrlKey && strip.scrollWidth > strip.clientWidth) {
+				e.preventDefault();
+				// Let small wheel deltas accumulate before snapping to a whole tab.
+				strip.style.scrollSnapType = 'none';
+				strip.scrollLeft += e.deltaY;
+				win.clearTimeout(snapTimer);
+				snapTimer = win.setTimeout(() => strip.style.scrollSnapType = '', 120);
 			}
-			const text = def.count > 0 ? `${def.label} (${def.count})` : def.label;
-			if (btn.textContent !== text) {
-				btn.textContent = text;
+		};
+		for (const filter of this.categories.order) {
+			const btn = append(filter === 'all' ? this.filterTabs : strip, $('button.ade-as-filter-tab', {
+				type: 'button', 'data-tier': typeof filter === 'string' ? filter : 'category',
+			}, $('span', {}, tierDisplayTitle(filter)))) as HTMLButtonElement;
+			this.filterTabButtons.set(filter, btn);
+			btn.onclick = () => {
+				if (this.activeFilter === filter) { return; }
+				this.activeFilter = filter;
+				this.applyFilterAndRenderList();
+				if (this.list) { this.list.scrollTop = 0; }
+				btn.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+			};
+			if (filter !== 'all') {
+				bindFilterReorder(btn, strip, to => this.categories.move(filter, to + 1, true));
 			}
-			const isActive = this.activeFilter === def.id;
-			btn.classList.toggle('is-active', isActive);
-			btn.setAttribute('aria-pressed', String(isActive));
+			if (typeof filter !== 'string') {
+				btn.oncontextmenu = e => {
+					EventHelper.stop(e, true);
+					this.contextMenuService.showContextMenu({
+						getAnchor: () => btn,
+						getActions: () => [
+							toAction({ id: 'ade.category.open', label: adeBi('Open all in new page', '全部在新主页面打开'), run: () => this.openCategory(filter) }),
+							new Separator(),
+							toAction({ id: 'ade.category.projects', label: adeBi('Add Projects…', '添加项目…'), run: () => this.addProjects(filter) }),
+							toAction({ id: 'ade.category.sessions', label: adeBi('Manage Sessions…', '管理会话…'), run: () => this.manageCategory(filter) }),
+							toAction({ id: 'ade.category.rename', label: adeBi('Rename Category…', '重命名分类…'), run: () => this.editCategory(filter) }),
+							new Separator(),
+							toAction({ id: 'ade.category.delete', label: adeBi('Delete Category…', '删除分类…'), run: () => this.deleteCategory(filter) }),
+						],
+					});
+				};
+			}
+		}
+		append(this.filterTabs, strip);
+		const title = adeBi('New Category…', '新建分类…');
+		const add = append(this.filterTabs, $('button.ade-as-bar-btn.codicon.codicon-add', { type: 'button', title, 'aria-label': title }));
+		add.onclick = () => this.editCategory();
+		this.revealFilter();
+		if (this.listBodyEl?.clientHeight) { this.list?.layout(this.listBodyEl.clientHeight); }
+	}
+
+	private revealFilter(): void {
+		this.filterTabButtons.get(this.activeFilter)?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+	}
+
+	private async editCategory(category?: ISessionCategory): Promise<void> {
+		const name = (await this.quickInputService.input({
+			anchor: this.listBodyEl, anchorPosition: 'inside',
+			title: category ? adeBi('Rename Category', '重命名分类') : adeBi('New Category', '新建分类'),
+			placeHolder: adeBi('Category name', '分类名称'), value: category?.name,
+			validateInput: async value => this.categories.validate(value, category),
+		}))?.trim();
+		if (!name || this._store.isDisposed) { return; }
+		const item = this.categories.edit(name, category);
+		if (!category) {
+			this.filterTabButtons.get(item)?.click();
+			await this.addProjects(item);
 		}
 	}
 
-	private applyFilterAndRenderList(): void {
-		const q = this.searchQuery.trim().toLowerCase();
-		let allN = 0, runN = 0, waitN = 0, idleN = 0;
-		const searched: IAdeGlobalSessionEntry[] = [];
+	private openCategory(category: ISessionCategory) {
+		return this.commandService.executeCommand('aexus.ade.control', ['category', 'open', category.name]);
+	}
+
+	private async addProjects(category: ISessionCategory): Promise<void> {
+		const projects = new Map<string, { label: string; description: string; keys: string[] }>();
 		for (const entry of this.allEntries) {
-			if (!this.matchesSearch(entry, q)) {
-				continue;
-			}
-			allN++;
-			if (entry.tier === 'running') { runN++; }
-			else if (entry.tier === 'waiting') { waitN++; }
-			else if (entry.tier === 'idle') { idleN++; }
-			searched.push(entry);
+			const project = projects.get(entry.projectKey) ?? { label: entry.projectName, description: entry.hostLabel, keys: [] };
+			project.keys.push(entry.key);
+			projects.set(entry.projectKey, project);
 		}
-		this.renderFilterTabs({ all: allN, running: runN, waiting: waitN, idle: idleN });
-
-		const filtered = searched.filter(e => {
-			switch (this.activeFilter) {
-				case 'all': return true;
-				case 'running': return e.tier === 'running';
-				case 'waiting': return e.tier === 'waiting';
-				case 'idle': return e.tier === 'idle';
-			}
+		if (!projects.size) { return; }
+		const workspace = new Set(this.adeProjects?.projects.map(p => p.uri.toString()));
+		const items = [...projects].sort(([a], [b]) => Number(workspace.has(b)) - Number(workspace.has(a)))
+			.map(([, p]) => ({ ...p, description: p.description + ' · ' + p.keys.length }));
+		const selected = await this.quickInputService.pick(items, {
+			title: category.name, canPickMany: true, matchOnDescription: true,
+			placeHolder: adeBi('Add current sessions from projects (Esc to skip)', '添加所选项目的现有会话（Esc 跳过）'),
 		});
+		if (selected?.length && !this._store.isDisposed) { this.categories.update(category, 'add', selected.flatMap(p => p.keys)); }
+	}
 
-		const rows: ActiveListRow[] = [];
-		if (this.groupMode === 'status') {
-			const byTier = new Map<AdeSessionTier, IAdeGlobalSessionEntry[]>();
-			for (const tier of TIER_ORDER) {
-				byTier.set(tier, []);
-			}
-			for (const entry of filtered) {
-				byTier.get(entry.tier)!.push(entry);
-			}
-			const nonEmptyTiers = TIER_ORDER.filter(t => (byTier.get(t)?.length ?? 0) > 0);
-			for (const tier of nonEmptyTiers) {
-				const items = byTier.get(tier)!;
-				if (nonEmptyTiers.length > 1 || this.activeFilter === 'all') {
-					rows.push({
-						kind: 'group',
-						key: `tier:${tier}`,
-						label: tierDisplayTitle(tier),
-						count: items.length,
-					});
-				}
-				for (const entry of items) {
-					rows.push({ kind: 'session', entry });
-				}
-			}
-		} else {
-			// Group by Project (cross-host, showing host suffix)
-			const byProj = new Map<string, { name: string; host: string; items: IAdeGlobalSessionEntry[]; maxUpdated: number }>();
-			for (const entry of filtered) {
-				let bucket = byProj.get(entry.projectKey);
-				if (!bucket) {
-					bucket = { name: entry.projectName, host: entry.hostLabel, items: [], maxUpdated: 0 };
-					byProj.set(entry.projectKey, bucket);
-				}
-				bucket.items.push(entry);
-				if (entry.updated > bucket.maxUpdated) {
-					bucket.maxUpdated = entry.updated;
-				}
-			}
-			const sortedGroups = [...byProj.entries()].sort((a, b) => b[1].maxUpdated - a[1].maxUpdated || a[1].name.localeCompare(b[1].name));
-			for (const [projKey, bucket] of sortedGroups) {
-				rows.push({
-					kind: 'group',
-					key: `proj:${projKey}`,
-					label: bucket.name,
-					suffix: bucket.host,
-					count: bucket.items.length,
-				});
-				for (const entry of bucket.items) {
-					rows.push({ kind: 'session', entry });
-				}
-			}
+	private async manageCategory(category: ISessionCategory): Promise<void> {
+		const keys = new Set(category.keys);
+		const items = this.allEntries.map(entry => ({
+			key: entry.key, label: entry.label, description: [entry.engineName, entry.projectName, entry.hostLabel].join(' · '),
+			picked: keys.has(entry.key),
+		}));
+		const picked = await this.quickInputService.pick(items, {
+			anchor: this.listBodyEl, anchorPosition: 'inside', title: category.name, canPickMany: true,
+			placeHolder: adeBi('Choose sessions for this category', '勾选要加入此分类的会话'), matchOnDescription: true,
+		});
+		if (!picked || this._store.isDisposed) { return; }
+		// Retain members of offline or unmonitored hosts.
+		for (const item of items) { keys.delete(item.key); }
+		for (const item of picked) { keys.add(item.key); }
+		this.categories.update(category, 'set', [...keys]);
+	}
+
+	private async deleteCategory(category: ISessionCategory): Promise<void> {
+		const result = await this.dialogService.confirm({
+			message: adeBi('Delete category “' + category.name + '”?', '删除分类“' + category.name + '”？'),
+			detail: adeBi('All sessions will be kept.', '所有会话都会保留。'),
+			primaryButton: adeBi('Delete', '删除'),
+		});
+		if (!result.confirmed || this._store.isDisposed) { return; }
+		this.categories.delete(category);
+	}
+
+	private applyFilterAndRenderList(background = false): void {
+		if (this.openCategoryBtn) {
+			this.openCategoryBtn.hidden = typeof this.activeFilter === 'string' || !this.activeFilter.keys.length;
 		}
+		const q = this.searchQuery.trim().toLowerCase();
+		const searched = q ? this.allEntries.filter(entry => this.matchesSearch(entry, q)) : this.allEntries;
+		const counts = { all: searched.length, running: 0, idle: 0 };
+		const searchedKeys = this.filterTabButtons.size > 3 ? new Set<string>() : undefined;
+		for (const entry of searched) {
+			counts[entry.tier]++;
+			searchedKeys?.add(entry.key);
+		}
+		for (const [id, btn] of this.filterTabButtons) {
+			const selected = this.activeFilter === id;
+			const count = typeof id === 'string' ? counts[id] : id.keys.reduce((n, key) => n + (searchedKeys?.has(key) ? 1 : 0), 0);
+			const text = tierDisplayTitle(id) + ' (' + count + ')';
+			btn.dataset.count = String(count);
+			btn.setAttribute('aria-label', text);
+			btn.title = text;
+			btn.classList.toggle('is-active', selected);
+			btn.setAttribute('aria-pressed', String(selected));
+		}
+		if (this.reordering) { return; }
+		const members = typeof this.activeFilter === 'string' ? undefined : new Set(this.activeFilter.keys);
+		const rows = this.activeFilter === 'all' ? searched : searched.filter(entry => members ? members.has(entry.key) : this.activeFilter === entry.tier);
+		const list = this.list;
+		let start = 0;
+		let suffix = 0;
+		if (background && list?.length) {
+			// A single live timestamp should not replace thousands of unchanged
+			// rows or disturb focus on controls belonging to other sessions.
+			const same = (row: IAdeGlobalSessionEntry, old: IAdeGlobalSessionEntry) =>
+				row.key === old.key && row.label === old.label && row.tier === old.tier && row.waiting === old.waiting && row.pinned === old.pinned
+				&& row.model === old.model && row.nativePending === old.nativePending && row.wakeAt === old.wakeAt && row.parentId === old.parentId
+				&& (row.updated === old.updated || formatCompactRelativeTime(row.updated) === formatCompactRelativeTime(old.updated))
+				&& row.externalTurn === old.externalTurn && row.projectName === old.projectName
+				&& row.hostLabel === old.hostLabel && row.hostOs === old.hostOs && row.ctxPct === old.ctxPct;
+			const common = Math.min(rows.length, list.length);
+			while (start < common && same(rows[start], list.element(start))) { start++; }
+			if (start === rows.length && start === list.length) { return; }
+			while (start + suffix < common && same(rows[rows.length - suffix - 1], list.element(list.length - suffix - 1))) { suffix++; }
+		}
+		this.visibleKeys = rows.map(row => row.key);
 
 		if (this.emptyEl && this.listHostEl) {
 			const isEmpty = rows.length === 0;
@@ -1813,42 +1951,316 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 			this.listHostEl.style.visibility = isEmpty ? 'hidden' : 'visible';
 			if (isEmpty) {
 				clearNode(this.emptyEl);
-				const msg = this.isLoading
+				const category = typeof this.activeFilter === 'string' ? undefined : this.activeFilter;
+				const alternative = TIER_ORDER.find(tier => counts[tier]);
+				const msg = this.isLoading && !q
 					? localize('adeSessionsLoadingMsg', "Scanning sessions across monitored hosts...")
-					: q
-						? localize('adeSessionsNoSearchMatch', "No sessions match \"{0}\".", this.searchQuery.trim())
-						: this.activeFilter !== 'all'
-							? localize('adeSessionsNoFilterMatch', "No {0} sessions right now.", this.activeFilter)
-							: localize('adeSessionsEmptyMsg', "No agent sessions found yet. Start a new session to begin.");
+					: q && !alternative ? localize('adeSessionsNoSearchMatch', "No sessions match \"{0}\".", this.searchQuery.trim())
+						: q ? localize('adeSessionsNoMatchInTab', "No matches in {0}.", tierDisplayTitle(this.activeFilter))
+							: category ? adeBi('No sessions in this category yet.', '此分类还没有会话。')
+								: localize('adeSessionsNoFilterMatch', "No {0} sessions right now.", tierDisplayTitle(this.activeFilter).toLowerCase());
+				append(this.emptyEl, $('span.ade-as-empty-icon.codicon.' + (q ? 'codicon-search' : 'codicon-comment-discussion'), { 'aria-hidden': 'true' }));
 				append(this.emptyEl, $('.ade-as-empty-text', {}, msg));
-				if (!this.isLoading) {
+				if (!this.isLoading || q) {
 					const cta = append(this.emptyEl, $('button.ade-as-empty-cta', { type: 'button' })) as HTMLButtonElement;
-					append(cta, $('span.codicon.codicon-add'));
-					append(cta, $('span', {}, localize('adeStartSessionCta', "Start Session")));
-					cta.onclick = () => { void this.startNewSessionInteractive(); };
+					if (category && !q) {
+						cta.textContent = adeBi('Manage Sessions…', '管理会话…');
+						cta.onclick = () => this.manageCategory(category);
+					} else if (alternative) {
+						cta.textContent = tierDisplayTitle(alternative) + ' (' + counts[alternative] + ')';
+						cta.onclick = () => this.filterTabButtons.get(alternative)?.click();
+					} else if (q) {
+						cta.textContent = localize('adeClearSearch', "Clear search");
+						cta.onclick = () => this.showList(false, this.activeFilter);
+					} else {
+						append(cta, $('span.codicon.codicon-add'));
+						append(cta, $('span', {}, localize('adeStartSessionCta', "Start Session")));
+						cta.onclick = () => { void this.startNewSessionInteractive(); };
+					}
 				}
 			}
 		}
 
 		if (this.list) {
 			const scrollTop = this.list.scrollTop;
-			this.list.splice(0, this.list.length, rows);
+			this.list.splice(start, this.list.length - start - suffix, rows.slice(start, rows.length - suffix));
+			this.syncEditorSelection();
 			this.list.scrollTop = Math.min(scrollTop, Math.max(0, this.list.scrollHeight - this.list.renderHeight));
 		}
 	}
 
 	// ── Session Actions & Context Menu ──
 
-	private async openSession(entry: IAdeGlobalSessionEntry, side = false): Promise<void> {
-		if (entry.adeAgent && this.adeEditors) {
-			await this.adeEditors.openAgent(entry.adeAgent.id, { projectId: entry.adeAgent.projectId, side });
-			return;
+	private syncEditorSelection(): void {
+		const list = this.list;
+		if (!list) { return; }
+		const active = this.editorService.activeEditor;
+		const key = (active instanceof ChatEditorInput ? active.sessionResource : nativeSessionResource(active))?.toString();
+		let index = -1;
+		for (let i = 0; key && i < list.length; i++) {
+			const row = list.element(i);
+			if (row.key === key) { index = i; break; }
 		}
-		const input = this.instantiationService.createInstance(ChatEditorInput, entry.resource, {
-			title: { preferred: entry.label },
-		});
-		await this.editorService.openEditor(input, { pinned: true }, side ? SIDE_GROUP : undefined);
+		if ((list.getSelection()[0] ?? -1) !== index) { list.setSelection(index < 0 ? [] : [index]); }
+	}
+
+	private layoutChat(): void {
+		if (this.chatHost.clientWidth && this.chatHost.clientHeight) {
+			this.chat?.layout(this.chatHost.clientHeight, this.chatHost.clientWidth);
+		}
+	}
+
+	get currentSession(): URI | undefined { return this.activeResource; }
+
+	setPinned(key: string, pinned: boolean): void {
+		if (pinned) { this.pinnedKeys.add(key); }
+		else { this.pinnedKeys.delete(key); }
+		this.persistPinned();
 		this.rebuildAndRender();
+	}
+
+	private rememberSecretaryDraft(): void {
+		if (!this.chat || !this.activeResource || !this.model.value) { return; }
+		const draft = this.chat.getInput();
+		const key = this.activeResource.toString();
+		if (draft.trim()) { this.secretaryDrafts.set(key, draft); }
+		else { this.secretaryDrafts.delete(key); }
+	}
+
+	showProject(resource?: URI): void {
+		if (!this.projectPane) { return; }
+		this.showList(true);
+		if (resource) { void this.projectPane.focusProject(resource); }
+		this.layoutProject();
+	}
+
+	showSessions(filter?: AdeSessionFilterTab): void {
+		this.showList(false, filter);
+	}
+
+	private setProjectActive(active: boolean): void {
+		if (this.projectArea) { this.projectArea.hidden = !active; }
+		this.projectButton?.setAttribute('aria-pressed', String(active));
+		this.projectPane?.setProjectActive(active);
+		this.projectPane?.setVisible(active && this.isBodyVisible());
+	}
+
+	private showList(project: boolean, filter?: SessionFilter): void {
+		this.rememberSecretaryDraft();
+		if (filter) {
+			this.activeFilter = filter;
+			if (this.list) { this.list.scrollTop = 0; }
+			const input = this.listArea.querySelector<HTMLInputElement>('input.ade-as-search-input');
+			if (input) { input.value = ''; input.dispatchEvent(new window.Event('input')); }
+		}
+		this.secretaryLoad++;
+		this.chatLoad++;
+		this.activeResource = undefined;
+		this.chat?.setModel(undefined);
+		this.chat?.setVisible(false);
+		this.model.clear();
+		this.chatArea.hidden = true;
+		this.listArea.hidden = project;
+		this.secretaryButton.setAttribute('aria-pressed', 'false');
+		this.sessionsButton.setAttribute('aria-pressed', String(!project));
+		this.setProjectActive(project);
+		if (project) { this.livePollScheduler.schedule(0); return; }
+		this.livePollScheduler.schedule(LIVE_POLL_INTERVAL_MS);
+		this.rebuildAndRender();
+		this.list?.layout(this.listBodyEl?.clientHeight, this.listArea.clientWidth);
+		this.revealFilter();
+		void this.refreshAll(false);
+	}
+
+	async openSecretary(engine?: string, fresh = false, resume?: string): Promise<IAdeEngineSession | undefined> {
+		if (!this.adeSessions || this.openingSecretary) { return; }
+		this.openingSecretary = true;
+		if (!this.activeResource) {
+			this.setProjectActive(false);
+			this.livePollScheduler.cancel();
+			this.listArea.hidden = true;
+			this.sessionsButton.setAttribute('aria-pressed', 'false');
+			this.secretaryButton.setAttribute('aria-pressed', 'true');
+			this.chatArea.hidden = false;
+			clearNode(this.chatHeader);
+			append(this.chatHeader, $('span.codicon.codicon-loading.codicon-modifier-spin', { 'aria-hidden': 'true' }));
+		}
+		this.secretaryButton.setAttribute('aria-busy', 'true');
+		const preferred = engine || this.storageService?.get('aexus.ade.secretary.engine', StorageScope.PROFILE);
+		const load = ++this.secretaryLoad;
+		try {
+			const engines = preferred ? [] : await this.adeSessions.getEngines();
+			const id = preferred ?? engines.find(e => e.id === 'aexus-codex')?.id ?? engines.find(e => e.id.startsWith('aexus-'))?.id;
+			if (!id) { throw new Error('Install an agent engine to use Secretary.'); }
+			const session = await this.adeSessions.secretary(id, fresh, resume);
+			if (load !== this.secretaryLoad || this._store.isDisposed) { return; }
+			await this.showSecretary(session);
+			return session;
+		} catch (error) {
+			this.notificationService.error(String(error));
+			return undefined;
+		} finally {
+			this.openingSecretary = false;
+			if (!this._store.isDisposed && !this.activeResource && this.currentTab === 'secretary') { this.showSessions(); }
+			this.secretaryButton.removeAttribute('aria-busy');
+		}
+	}
+
+	async askSecretaryAbout(session?: IAdeEngineSession): Promise<void> {
+		if (!this.activeResource) {
+			if (!await this.openSecretary()) { return; }
+		}
+		if (!this.chat) { return; }
+		if (session) {
+			const draft = this.chat.getInput();
+			const target = session.taskId && session.parentResource || session.resource;
+			const name = this.allEntries.find(row => row.resource.toString() === target.toString())?.label ?? session.label;
+			this.chat.attachmentModel.addContext({ kind: 'sessionReference', id: target.toString(), name, value: target });
+			const prompt = session.taskId
+				? adeBi(`Check the status of task ${session.taskId}.`, `请查看任务 ${session.taskId} 的进展。`)
+				: adeBi('Review the latest progress of the attached session.', '请查看所附会话的最新进展。');
+			if (!draft.endsWith(prompt)) { this.chat.setInput(draft ? draft + '\n' + prompt : prompt); }
+		}
+		this.chat.focusInput();
+	}
+
+	private get secretaryPickerAnchor(): HTMLElement {
+		const area = this.chatHost.querySelector<HTMLElement>('.chat-welcome-view-container');
+		if (area?.clientHeight) { return area; }
+		return this.chatHost.querySelector<HTMLElement>('.interactive-list') ?? this.chatHost;
+	}
+
+	private async pickSecretaryHistory(): Promise<void> {
+		this.rememberSecretaryDraft();
+		const sessions = await this.adeSessions?.secretaries() ?? [];
+		const items = sessions.flatMap(session => {
+			const key = session.resource.toString();
+			const active = this.activeResource?.toString() === key;
+			const draft = this.secretaryDrafts.get(key);
+			const untitled = session.label === 'Secretary · ' + this.adeSessions?.getEngineName(session.engineId);
+			if (!active && untitled && !draft && !session.running && !session.waiting) { return []; }
+			const title = untitled ? adeBi('New conversation', '新对话') : session.label;
+			const time = session.updated ? formatCompactRelativeTime(session.updated) : '';
+			return [{
+				label: draft ? adeBi('Draft · ', '草稿 · ') + draft.trim().replace(/\s+/g, ' ').slice(0, 72) : title,
+				...agentPickerIcon(this.adeSessions?.getIcon(session.engineId)),
+				buttons: [{ iconClass: ThemeIcon.asClassName(Codicon.edit), tooltip: adeBi('Rename session', '重命名会话') }],
+				detail: [this.adeSessions?.getEngineName(session.engineId), active && adeBi('Current', '当前'), session.running && tierDisplayTitle('running'), session.waiting && tierDisplayTitle('idle'), time].filter(Boolean).join(' · '),
+				session,
+			}];
+		});
+		const pick = await this.quickInputService.pick(items, {
+			anchor: this.secretaryPickerAnchor, anchorPosition: 'inside',
+			placeHolder: adeBi('Search secretary history', '搜索各引擎的秘书对话'),
+			matchOnDetail: true,
+			activeItem: items.find(item => item.session.resource.toString() === this.activeResource?.toString()),
+			onDidTriggerItemButton: async ({ item }) => {
+				const name = await this.quickInputService.input({
+					anchor: this.secretaryPickerAnchor, anchorPosition: 'inside',
+					value: item.session.label, prompt: adeBi('Session name', '会话名称'),
+				});
+				if (!name?.trim()) { return; }
+				try { await this.adeSessions?.rename(item.session, name); }
+				catch (error) { this.notificationService.error(error instanceof Error ? error : String(error)); }
+			},
+		});
+		if (pick && pick.session.resource.toString() !== this.activeResource?.toString()) {
+			await this.openSecretary(pick.session.engineId, false, pick.session.resource.toString());
+		}
+	}
+
+	private async openSession(entry: IAdeEngineSession): Promise<void> {
+		this.adeProjects?.selectProject(entry.projectUri);
+		const owner = entry.taskId && entry.parentResource;
+		const target = owner ? this.allEntries.find(row => row.key === owner.toString()) ?? { resource: owner, label: entry.projectUri.path.split('/').pop() || entry.label } : entry;
+		await openAgentSessionInEditor(this.instantiationService, this.editorService, target, this.adeSessions);
+	}
+
+	private async showSecretary(entry: IAdeEngineSession): Promise<void> {
+		if (!this.chatService) { throw new Error('Chat unavailable'); }
+		this.secretaryLoad++;
+		this.rememberSecretaryDraft();
+		const generation = ++this.chatLoad;
+		this.chat?.setModel(undefined);
+		this.model.clear();
+		this.activeResource = entry.resource;
+		this.setProjectActive(false);
+		this.livePollScheduler.cancel();
+		this.listArea.hidden = true;
+		this.chatArea.hidden = false;
+		this.secretaryButton.setAttribute('aria-pressed', 'true');
+		this.sessionsButton.setAttribute('aria-pressed', 'false');
+		clearNode(this.chatHeader);
+		const back = append(this.chatHeader, $('button.codicon.codicon-arrow-left', { title: 'Back to sessions', 'aria-label': 'Back to sessions' }));
+		back.onclick = () => this.showSessions();
+		this.storageService?.store('aexus.ade.secretary.engine', entry.engineId, StorageScope.PROFILE, StorageTarget.USER);
+		const engineName = this.adeSessions?.getEngineName(entry.engineId) ?? entry.engineId;
+		const switchLabel = adeBi('Switch secretary engine', '切换秘书引擎');
+		const choose = append(this.chatHeader, $('button.ade-secretary-engine', { type: 'button', title: switchLabel + ' · ' + engineName, 'aria-label': switchLabel }));
+		append(choose, $('span.ade-secretary-mark', { 'aria-hidden': 'true' }));
+		append(choose, $('span.ade-side-title', {}, engineName));
+		append(choose, $('span.codicon.codicon-chevron-down'));
+		choose.onclick = async () => {
+			const engines = await this.adeSessions?.probeEnginesForProject?.();
+			const choices = (engines?.allEngines ?? []).filter(e => e.id.startsWith('aexus-')).map(e => ({
+				...agentPickerIcon(e.icon), label: e.name, id: e.id,
+				description: e.id === entry.engineId ? adeBi('Current', '当前') : e.available ? '' : adeBi('Not installed', '未安装'),
+			}));
+			const pick = await this.quickInputService.pick(choices, {
+				anchor: this.secretaryPickerAnchor, anchorPosition: 'inside', activeItem: choices.find(e => e.id === entry.engineId),
+				placeHolder: adeBi('Choose a secretary engine', '选择秘书引擎'),
+			});
+			if (pick && pick.id !== entry.engineId) { await this.openSecretary(pick.id); }
+		};
+		const historyLabel = adeBi('Secretary history', '秘书历史会话');
+		const history = append(this.chatHeader, $('button.codicon.codicon-history', { type: 'button', title: historyLabel, 'aria-label': historyLabel }));
+		history.onclick = () => void this.pickSecretaryHistory();
+		const fresh = append(this.chatHeader, $('button.codicon.codicon-add', { title: 'New secretary conversation', 'aria-label': 'New secretary conversation' }));
+		fresh.onclick = () => void this.openSecretary(entry.engineId, true);
+		if (!this.chat) {
+			this.chat = createSidebarChat(this._store, this.instantiationService, this.contextKeyService, this.id, this.chatHost);
+			this._register(this.chat.onDidChangeEmptyState(() => this.renderSecretaryWelcome()));
+		}
+		this.chat.setVisible(this.isBodyVisible());
+		this.layoutChat();
+		const ref = await this.chatService.acquireOrLoadSession(entry.resource, ChatAgentLocation.Chat, CancellationToken.None, 'ADE sidebar').catch(error => {
+			if (generation === this.chatLoad && !this._store.isDisposed) { this.showSessions(); this.notificationService.error(String(error)); }
+			return undefined;
+		});
+		if (generation !== this.chatLoad || this._store.isDisposed) { ref?.dispose(); return; }
+		if (!ref) { this.showSessions(); throw new Error('Session unavailable'); }
+		this.model.value = ref;
+		this.chat.setModel(ref.object);
+		const draft = this.secretaryDrafts.get(entry.resource.toString());
+		if (draft && !this.chat.getInput()) { this.chat.setInput(draft); }
+		this.renderSecretaryWelcome();
+		this.layoutChat();
+		this.chat.focusInput();
+	}
+
+	private renderSecretaryWelcome(): void {
+		const widget = this.chat;
+		if (!widget || !this.model.value || !widget.isEmpty()) { return; }
+		const host = this.chatHost.querySelector<HTMLElement>('.chat-welcome-view-container');
+		if (!host || host.querySelector('.ade-secretary-welcome')) { return; }
+		const welcome = append(host, $('.ade-secretary-welcome'));
+		append(welcome, $('span.ade-secretary-mark', { 'aria-hidden': 'true' }));
+		append(welcome, $('h3', {}, adeBi('Aexus Secretary', 'Aexus 秘书')));
+		for (const [icon, label, prompt] of [
+			['pulse', adeBi('Summarize active sessions', '汇总运行中的会话'), adeBi('Summarize running sessions and flag any idle tasks that need my input.', '汇总所有项目中运行的会话，标出空闲会话中需要我处理的事项。')],
+			['comment-add', adeBi('Start a project session', '新建项目会话'), adeBi('Create a session in the current project to ', '在当前项目里新建一个会话，帮我')],
+			['arrow-swap', adeBi('Relay a message', '跨项目传话'), adeBi('Relay a message from ', '帮我把这条消息转达给')],
+		]) {
+			const button = append(welcome, $('button', { type: 'button', title: prompt }));
+			append(button, $('span.codicon.codicon-' + icon, { 'aria-hidden': 'true' }));
+			append(button, $('span.ade-secretary-action-label', {}, label));
+			append(button, $('span.codicon.codicon-arrow-right', { 'aria-hidden': 'true' }));
+			button.onclick = () => {
+				const draft = widget.getInput();
+				widget.setInput(draft ? draft + '\n' + prompt : prompt);
+				widget.focusInput();
+			};
+		}
 	}
 
 	private async stopSession(entry: IAdeGlobalSessionEntry): Promise<void> {
@@ -1869,11 +2281,8 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 			}
 			this.livePollSeq++;
 			this.lastLiveStatusSig = '';
-			this.liveRunningResources.delete(entry.key);
-			const nativeId = extractSessionNativeId(entry.resource);
-			if (nativeId) {
-				this.livePidBySessionId.delete(nativeId);
-			}
+			this.liveActivity.delete(entry.key);
+			this.liveSessions = this.liveSessions.filter(s => s.resource.toString() !== entry.key);
 			this.rebuildAndRender();
 		} catch (err) {
 			if (!this._store.isDisposed) {
@@ -1882,67 +2291,60 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 		}
 	}
 
-	private commitRename(entry: IAdeGlobalSessionEntry, rawTitle: string): void {
+	private async commitRename(entry: IAdeGlobalSessionEntry, rawTitle: string): Promise<void> {
 		const trimmed = rawTitle.trim();
 		this.renamingKey = undefined;
 		this.pendingRebuildAfterRename = false;
-		if (trimmed && trimmed !== entry.label) {
-			this.customTitles.set(entry.key, trimmed);
-			this.persistCustomTitles();
-			if (this.adeSessions?.rename) {
-				void this.adeSessions.rename({ engineId: entry.engineId, resource: entry.resource }, trimmed).catch(() => undefined);
-			}
+		if (!trimmed || trimmed === entry.label || !this.adeSessions) { this.rebuildAndRender(); return; }
+		try {
+			const saving = this.adeSessions.rename(entry, trimmed);
+			this.rebuildAndRender();
+			await saving;
+		} catch (error) {
+			this.notificationService.error(error instanceof Error ? error : String(error));
 		}
+	}
+
+	// A deletion can originate in Projects, the global list or the CLI.
+	private forgetSession(resource: URI): void {
+		const key = resource.toString();
+		const keep = (session: IAdeEngineSession) => session.resource.toString() !== key;
+		this.catalogSeq++;
+		this.catalog = this.catalog.filter(keep);
+		this.liveSessions = this.liveSessions.filter(keep);
+		this.discoveredLocalSessions = this.discoveredLocalSessions.filter(keep);
+		for (const [host, list] of this.discoveredRemoteSessionsByHost) {
+			this.discoveredRemoteSessionsByHost.set(host, list.filter(keep));
+		}
+		this.livePollSeq++;
+		this.scanGeneration++;
+		this.forcedScanInFlight = false;
+		this.lastLiveStatusSig = '';
+		this.liveActivity.delete(key);
+		if (this.pinnedKeys.delete(key)) { this.persistPinned(); }
+		if (this.customTitles.delete(key)) { this.persistCustomTitles(); }
+		this.categories.forget(key);
+		this.manualOrder = this.manualOrder.filter(id => id !== key);
+		this.storageService?.store(STORAGE_KEY_ORDER, this.manualOrder, StorageScope.PROFILE, StorageTarget.MACHINE);
+		this.persistSwrCache();
+		if (this.activeResource?.toString() === key) { this.showSessions(); }
+		else if (this.isBodyVisible()) { void this.refreshAll(false); }
 		this.rebuildAndRender();
 	}
 
 	private async deleteSession(entry: IAdeGlobalSessionEntry): Promise<void> {
 		const confirm = await this.dialogService.confirm({
 			type: Severity.Warning,
-			message: localize('adeDeleteSessionConfirm', "Delete session \"{0}\"?", entry.label),
-			detail: localize('adeDeleteSessionDetail', "This will permanently remove the session from {0}.", entry.hostLabel),
-			primaryButton: localize('adeDeleteBtn', "Delete"),
+			message: adeBi(localize('adeDeleteSessionConfirm', "Delete session \"{0}\"?", entry.label), '彻底删除“{0}”？', entry.label),
+			detail: sessionDeletionTarget(entry, entry.hostLabel) + '\n'
+				+ adeBi(localize('adeDeleteSessionDetail', "This will permanently remove the session from {0}.", entry.hostLabel), '原始会话记录将一并删除，此操作无法撤销。'),
+			primaryButton: adeBi(localize('adeDeleteBtn', "Delete"), '彻底删除'),
 		});
 		if (this._store.isDisposed || !confirm.confirmed) {
 			return;
 		}
 		try {
-			if (this.adeSessions) {
-				await this.adeSessions.delete({ engineId: entry.engineId, resource: entry.resource });
-			}
-			if (this._store.isDisposed) {
-				return;
-			}
-			this.discoveredLocalSessions = this.discoveredLocalSessions.filter(s => s.resource.toString() !== entry.key);
-			for (const [host, list] of this.discoveredRemoteSessionsByHost.entries()) {
-				this.discoveredRemoteSessionsByHost.set(host, list.filter(s => s.resource.toString() !== entry.key));
-			}
-			this.livePollSeq++;
-			this.lastLiveStatusSig = '';
-			this.liveRunningResources.delete(entry.key);
-			this.liveOpenedResources.delete(entry.key);
-			const nativeId = extractSessionNativeId(entry.resource);
-			if (nativeId) {
-				this.livePidBySessionId.delete(nativeId);
-			}
-			const matchingEditors = this.editorService.getEditors(0 /* EditorsOrder.MOST_RECENTLY_ACTIVE */).filter(id => {
-				if (id.editor.resource?.toString() === entry.key) {
-					return true;
-				}
-				return id.editor instanceof ChatEditorInput && id.editor.sessionResource?.toString() === entry.key;
-			});
-			if (matchingEditors.length > 0) {
-				await this.editorService.closeEditors(matchingEditors).catch(() => undefined);
-				if (this._store.isDisposed) {
-					return;
-				}
-			}
-			this.pinnedKeys.delete(entry.key);
-			this.customTitles.delete(entry.key);
-			this.persistPinned();
-			this.persistCustomTitles();
-			this.rebuildAndRender();
-			this.persistSwrCache();
+			await this.adeSessions?.delete({ engineId: entry.engineId, resource: entry.resource });
 		} catch (err) {
 			if (!this._store.isDisposed) {
 				this.notificationService.error(localize('adeDeleteSessionFailed', "Failed to delete session: {0}", err instanceof Error ? err.message : String(err)));
@@ -1957,39 +2359,35 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 		const actions: IAction[] = [
 			toAction({
 				id: 'ade.as.open',
-				label: localize('adeCtxOpenMain', "Open in Main Area"),
-				run: () => this.openSession(entry, false),
-			}),
-			toAction({
-				id: 'ade.as.openSide',
-				label: localize('adeCtxOpenSide', "Open to the Side"),
-				run: () => this.openSession(entry, true),
+				label: entry.taskId ? adeBi('Open Parent Conversation', '打开父会话') : adeBi('Open in Editor', '在主区打开'),
+				run: () => this.openSession(entry),
 			}),
 			new Separator(),
 			toAction({
-				id: 'ade.as.pin',
-				label: entry.pinned ? localize('adeCtxUnpin', "Unpin Session") : localize('adeCtxPin', "Pin to Top"),
-				run: () => {
-					if (entry.pinned) {
-						this.pinnedKeys.delete(entry.key);
-					} else {
-						this.pinnedKeys.add(entry.key);
-					}
-					this.persistPinned();
-					this.rebuildAndRender();
-				},
+				id: 'ade.as.secretary',
+				label: adeBi('Ask Secretary About This Session…', '让秘书跟进此会话…'),
+				run: () => this.askSecretaryAbout(entry),
 			}),
 			toAction({
+				id: 'ade.as.pin',
+				label: entry.pinned ? localize('adeCtxUnpin', "Unpin Session") : localize('adeCtxPin', "Pin to Top"),
+				run: () => this.setPinned(entry.key, !entry.pinned),
+			}),
+		];
+		actions.push(sessionCategoryMenu(this.instantiationService, entry.key));
+
+		if (!entry.parentResource) {
+			actions.push(toAction({
 				id: 'ade.as.rename',
 				label: localize('adeCtxRename', "Rename..."),
 				run: () => {
 					this.renamingKey = entry.key;
 					this.applyFilterAndRenderList();
 				},
-			}),
-		];
+			}));
+		}
 
-		if (entry.tier === 'running' || entry.tier === 'waiting') {
+		if (!entry.externalTurn && (entry.tier === 'running' || entry.waiting)) {
 			actions.push(
 				new Separator(),
 				toAction({
@@ -2011,15 +2409,12 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 			);
 		}
 
-		if (!entry.adeAgent) {
-			actions.push(
-				new Separator(),
-				toAction({
-					id: 'ade.as.delete',
-					label: localize('adeCtxDelete', "Delete Session..."),
-					run: () => this.deleteSession(entry),
-				}),
-			);
+		if (!entry.parentResource) {
+			actions.push(new Separator(), toAction({
+				id: 'ade.as.delete',
+				label: localize('adeCtxDelete', "Delete Session..."),
+				run: () => this.deleteSession(entry),
+			}));
 		}
 
 		this.contextMenuService.showContextMenu({

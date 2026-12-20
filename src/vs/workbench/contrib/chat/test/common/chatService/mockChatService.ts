@@ -142,6 +142,7 @@ export class MockChatService implements IChatService {
 	setYieldRequested(_sessionResource: URI): void { }
 
 	removePendingRequest(_sessionResource: URI, _requestId: string): void { }
+	editPendingRequest(_sessionResource: URI, _requestId: string, _message: string): void { }
 
 	consumePendingRequest(_sessionResource: URI, _pendingRequestId: string, _requestId: string): void { }
 

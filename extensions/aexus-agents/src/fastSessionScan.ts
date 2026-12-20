@@ -297,7 +297,7 @@ def clean_text(val):
 
 # 1. Claude
 cl_files = []
-cl_root = os.path.join(HOME, '.claude', 'projects')
+cl_root = os.path.join(os.environ.get('CLAUDE_CONFIG_DIR') or os.path.join(HOME, '.claude'), 'projects')
 if os.path.isdir(cl_root):
     for d in os.listdir(cl_root):
         dp = os.path.join(cl_root, d)
@@ -384,7 +384,7 @@ for mt, ct, fp in cx_files[:MAX_N]:
 
 # 3. Pi
 pi_files = []
-pi_root = os.path.join(HOME, '.pi', 'agent', 'sessions')
+pi_root = os.path.join(os.environ.get('PI_CODING_AGENT_DIR') or os.path.join(HOME, '.pi', 'agent'), 'sessions')
 if os.path.isdir(pi_root):
     for root, _, files in os.walk(pi_root):
         for name in files:
@@ -396,22 +396,23 @@ if os.path.isdir(pi_root):
                 except Exception: pass
 pi_files.sort(key=lambda x: x[0], reverse=True)
 for mt, ct, fp in pi_files[:MAX_N]:
-    sid = cwd = ulabel = None
-    for ln in head_tail_lines(fp, 24*1024, 0)[:40]:
-        if not ln: continue
+    sid = cwd = ulabel = name = None
+    for ln in head_tail_lines(fp):
+        if not ln or (sid and cwd and ulabel and '"session_info"' not in ln): continue
         try: ev = json.loads(ln)
         except Exception: continue
         tp = ev.get('type')
         if tp == 'session':
             sid = sid or ev.get('id')
             cwd = cwd or ev.get('cwd')
+        elif tp == 'session_info':
+            name = str(ev.get('name') or '').strip()
         elif not ulabel and tp == 'message':
             msg = ev.get('message') or {}
             if msg.get('role') == 'user':
                 t = clean_text(msg.get('content'))
                 if t: ulabel = t
-        if sid and cwd and ulabel: break
-    emit('pi', sid, cwd, ulabel, ct * 1000, mt * 1000, fp)
+    emit('pi', sid, cwd, name or ulabel, ct * 1000, mt * 1000, fp)
 
 # 4. OpenCode & Kilo SQLite (respects XDG_DATA_HOME and Windows LOCALAPPDATA, URL-encoded URI)
 db_candidates = [
@@ -571,12 +572,12 @@ function buildWindowsFastScanPowerShellScript(maxPerEngine: number): string {
 		`$max=${maxPerEngine}`,
 		`function Emit($eng,$id,$cwd,$lbl,$cr,$up,$fp){ if(-not $id -or -not $cwd){return}; $o=@{engine=$eng;id=$id;cwd=$cwd;label=$lbl;created=[long]$cr;updated=[long]$up;file=$fp}|ConvertTo-Json -Compress; Write-Output ("__S__:"+$o) }`,
 		`function Read-Head($path,$n){ $out=@(); $fs=$null; $sr=$null; try{ $fs=[System.IO.FileStream]::new($path,[System.IO.FileMode]::Open,[System.IO.FileAccess]::Read,[System.IO.FileShare]::ReadWrite); $sr=[System.IO.StreamReader]::new($fs,[System.Text.Encoding]::UTF8,$true); while($out.Count -lt $n -and -not $sr.EndOfStream){ $out+=$sr.ReadLine() } }finally{ if($sr){ $sr.Dispose() }; if($fs){ $fs.Dispose() } }; return $out }`,
-		`$clDir=Join-Path $env:USERPROFILE '.claude\\projects'`,
-		`if(Test-Path $clDir){ Get-ChildItem -Path $clDir -Directory | ForEach-Object { Get-ChildItem -Path $_.FullName -Filter '*.jsonl' -File } | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First $max | ForEach-Object { $f=$_; $id=$null;$cwd=$null;$lbl=$null; foreach($ln in (Read-Head $f.FullName 60)){ if(-not $ln){continue}; try{$j=$ln|ConvertFrom-Json}catch{continue}; if(-not $id -and $j.sessionId){$id=$j.sessionId}; if(-not $cwd -and $j.cwd){$cwd=$j.cwd}; if($j.type -eq 'custom-title' -and $j.customTitle){$lbl=$j.customTitle}; if(-not $lbl -and $j.type -eq 'user' -and -not $j.isMeta -and $j.message -and $j.message.content){ $c=$j.message.content; if($c -is [string]){ $s=$c.Trim(); if($s -and -not $s.StartsWith('<')){$lbl=$s.Substring(0,[Math]::Min(80,$s.Length))} } } }; if(-not $id){$id=[System.IO.Path]::GetFileNameWithoutExtension($f.Name)}; if(-not $lbl){$lbl='Claude Session '+$id.Substring(0,[Math]::Min(8,$id.Length))}; $up=[DateTimeOffset]::new($f.LastWriteTimeUtc).ToUnixTimeMilliseconds(); $cr=[DateTimeOffset]::new($f.CreationTimeUtc).ToUnixTimeMilliseconds(); Emit 'claude' $id $cwd $lbl $cr $up $f.FullName } }`,
+		`$clDir=if($env:CLAUDE_CONFIG_DIR){ Join-Path $env:CLAUDE_CONFIG_DIR 'projects' }else{ Join-Path $env:USERPROFILE '.claude\\projects' }`,
+		`if(Test-Path $clDir){ Get-ChildItem -Path $clDir -Directory | ForEach-Object { Get-ChildItem -Path $_.FullName -Filter '*.jsonl' -File } | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First $max | ForEach-Object { $f=$_; $id=$null;$cwd=$null;$lbl=$null; foreach($ln in (@(Read-Head $f.FullName 60) + @(Get-Content -LiteralPath $f.FullName -Tail 30 -Encoding UTF8 | Where-Object { $_.Contains('"custom-title"') }))){ if(-not $ln){continue}; try{$j=$ln|ConvertFrom-Json}catch{continue}; if(-not $id -and $j.sessionId){$id=$j.sessionId}; if(-not $cwd -and $j.cwd){$cwd=$j.cwd}; if($j.type -eq 'custom-title' -and $j.customTitle){$lbl=$j.customTitle}; if(-not $lbl -and $j.type -eq 'user' -and -not $j.isMeta -and $j.message -and $j.message.content){ $c=$j.message.content; if($c -is [string]){ $s=$c.Trim(); if($s -and -not $s.StartsWith('<')){$lbl=$s.Substring(0,[Math]::Min(80,$s.Length))} } } }; if(-not $id){$id=[System.IO.Path]::GetFileNameWithoutExtension($f.Name)}; if(-not $lbl){$lbl='Claude Session '+$id.Substring(0,[Math]::Min(8,$id.Length))}; $up=[DateTimeOffset]::new($f.LastWriteTimeUtc).ToUnixTimeMilliseconds(); $cr=[DateTimeOffset]::new($f.CreationTimeUtc).ToUnixTimeMilliseconds(); Emit 'claude' $id $cwd $lbl $cr $up $f.FullName } }`,
 		`$cxDir=Join-Path $env:USERPROFILE '.codex\\sessions'`,
 		`if(Test-Path $cxDir){ Get-ChildItem -Path $cxDir -Filter '*.jsonl' -Recurse -File | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First $max | ForEach-Object { $f=$_; $id=$null;$cwd=$null;$lbl=$null; foreach($ln in (Read-Head $f.FullName 40)){ if(-not $ln){continue}; try{$j=$ln|ConvertFrom-Json}catch{continue}; if($j.type -eq 'session_meta' -and $j.payload){ if(-not $id){$id=$j.payload.id}; if(-not $cwd){$cwd=$j.payload.cwd} }; if(-not $lbl -and $j.type -eq 'event_msg' -and $j.payload -and $j.payload.type -eq 'user_message' -and $j.payload.message){ $s=([string]$j.payload.message).Trim(); if($s -and -not $s.StartsWith('<')){$lbl=$s.Substring(0,[Math]::Min(80,$s.Length))} }; if($id -and $cwd -and $lbl){break} }; if($id -and $cwd){ if(-not $lbl){$lbl='Codex Session '+$id.Substring(0,[Math]::Min(8,$id.Length))}; $up=[DateTimeOffset]::new($f.LastWriteTimeUtc).ToUnixTimeMilliseconds(); $cr=[DateTimeOffset]::new($f.CreationTimeUtc).ToUnixTimeMilliseconds(); Emit 'codex' $id $cwd $lbl $cr $up $f.FullName } } }`,
-		`$piDir=Join-Path $env:USERPROFILE '.pi\\agent\\sessions'`,
-		`if(Test-Path $piDir){ Get-ChildItem -Path $piDir -Filter '*.jsonl' -Recurse -File | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First $max | ForEach-Object { $f=$_; $id=$null;$cwd=$null;$lbl=$null; foreach($ln in (Read-Head $f.FullName 40)){ if(-not $ln){continue}; try{$j=$ln|ConvertFrom-Json}catch{continue}; if($j.type -eq 'session'){ if(-not $id){$id=$j.id}; if(-not $cwd){$cwd=$j.cwd} }; if(-not $lbl -and $j.type -eq 'message' -and $j.message -and $j.message.role -eq 'user' -and $j.message.content){ $c=$j.message.content; if($c -is [string]){ $s=$c.Trim(); if($s -and -not $s.StartsWith('<')){$lbl=$s.Substring(0,[Math]::Min(80,$s.Length))} } }; if($id -and $cwd -and $lbl){break} }; if($id -and $cwd){ if(-not $lbl){$lbl='Pi Session '+$id.Substring(0,[Math]::Min(8,$id.Length))}; $up=[DateTimeOffset]::new($f.LastWriteTimeUtc).ToUnixTimeMilliseconds(); $cr=[DateTimeOffset]::new($f.CreationTimeUtc).ToUnixTimeMilliseconds(); Emit 'pi' $id $cwd $lbl $cr $up $f.FullName } } }`,
+		`$piDir=if($env:PI_CODING_AGENT_DIR){ Join-Path $env:PI_CODING_AGENT_DIR 'sessions' }else{ Join-Path $env:USERPROFILE '.pi\\agent\\sessions' }`,
+		`if(Test-Path $piDir){ Get-ChildItem -Path $piDir -Filter '*.jsonl' -Recurse -File | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First $max | ForEach-Object { $f=$_; $id=$null;$cwd=$null;$lbl=$null; $name=$null; foreach($ln in (@(Read-Head $f.FullName 40) + @(Get-Content -LiteralPath $f.FullName -Tail 30 -Encoding UTF8 | Where-Object { $_.Contains('"session_info"') }))){ if(-not $ln){continue}; try{$j=$ln|ConvertFrom-Json}catch{continue}; if($j.type -eq 'session_info'){ $name=([string]$j.name).Trim() }; if($j.type -eq 'session'){ if(-not $id){$id=$j.id}; if(-not $cwd){$cwd=$j.cwd} }; if(-not $lbl -and $j.type -eq 'message' -and $j.message -and $j.message.role -eq 'user' -and $j.message.content){ $c=$j.message.content; if($c -is [string]){ $s=$c.Trim(); if($s -and -not $s.StartsWith('<')){$lbl=$s.Substring(0,[Math]::Min(80,$s.Length))} } } }; if($id -and $cwd){ if($name){$lbl=$name}; if(-not $lbl){$lbl='Pi Session '+$id.Substring(0,[Math]::Min(8,$id.Length))}; $up=[DateTimeOffset]::new($f.LastWriteTimeUtc).ToUnixTimeMilliseconds(); $cr=[DateTimeOffset]::new($f.CreationTimeUtc).ToUnixTimeMilliseconds(); Emit 'pi' $id $cwd $lbl $cr $up $f.FullName } } }`,
 	].join('; ');
 }
 

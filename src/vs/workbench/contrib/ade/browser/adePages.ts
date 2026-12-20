@@ -1,0 +1,431 @@
+import './media/adePages.css';
+import { $ } from '../../../../base/browser/dom.js';
+import { AnchorAlignment } from '../../../../base/browser/ui/contextview/contextview.js';
+import { Separator, SubmenuAction, toAction } from '../../../../base/common/actions.js';
+import { RunOnceScheduler, Sequencer } from '../../../../base/common/async.js';
+import { Disposable, DisposableStore } from '../../../../base/common/lifecycle.js';
+import { basename } from '../../../../base/common/resources.js';
+import { IMenuService, MenuId } from '../../../../platform/actions/common/actions.js';
+import { CommandsRegistry } from '../../../../platform/commands/common/commands.js';
+import { ContextMenuService } from '../../../../platform/contextview/browser/contextMenuService.js';
+import { MenuActionWithSubmenu } from '../../../../base/browser/ui/menu/menu.js';
+import { EditorActivation } from '../../../../platform/editor/common/editor.js';
+import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
+import { INotificationService } from '../../../../platform/notification/common/notification.js';
+import { IQuickInputService } from '../../../../platform/quickinput/common/quickInput.js';
+import { IStorageService, StorageScope, StorageTarget } from '../../../../platform/storage/common/storage.js';
+import { MainEditorPart } from '../../../browser/parts/editor/editorPart.js';
+import { IWorkbenchContribution } from '../../../common/contributions.js';
+import { GroupModelChangeKind } from '../../../common/editor.js';
+import { EditorInput } from '../../../common/editor/editorInput.js';
+import { GroupDirection, IEditorGroup, IEditorGroupsService } from '../../../services/editor/common/editorGroupsService.js';
+import { IEditorService } from '../../../services/editor/common/editorService.js';
+import { adeBi } from '../common/adeLocalization.js';
+import { AdePageTab } from './adePageTab.js';
+import { borrowSingletonSessionEditor, IAdeEngineSession, IAdeSessionsService, isSingletonSessionEditor, openAgentSessionInEditor, sessionKey } from './adeSessionsService.js';
+
+const key = 'aexus.mainPages.v1';
+interface Page { name: string; groups: number[]; active: number }
+
+export class AdePages extends Disposable implements IWorkbenchContribution {
+	static readonly ID = 'aexus.mainPages';
+	private readonly part: MainEditorPart;
+	private readonly menus: ContextMenuService;
+	private readonly button = $('button.ade-page-switch', { type: 'button', 'aria-haspopup': 'menu' },
+		$('span.codicon.codicon-more'));
+	private pages: Page[] = [];
+	private current!: Page;
+	private creating = false;
+	private readonly renderSoon = this._register(new RunOnceScheduler(() => this.render(), 0));
+	private readonly loadSoon = this._register(new RunOnceScheduler(() => this.loadTab(), 30));
+	private readonly categories = new Sequencer();
+	private readonly deduplicate = this._register(new RunOnceScheduler(() => this.removeDuplicates(), 0));
+	private readonly opening = new Set<EditorInput>();
+
+	constructor(
+		@IEditorGroupsService groups: IEditorGroupsService,
+		@IEditorService private readonly editors: IEditorService,
+		@IStorageService private readonly storage: IStorageService,
+		@IInstantiationService private readonly factory: IInstantiationService,
+		@IAdeSessionsService private readonly sessions: IAdeSessionsService,
+		@IQuickInputService private readonly quick: IQuickInputService,
+		@IMenuService private readonly menuService: IMenuService,
+		@INotificationService private readonly notifications: INotificationService,
+	) {
+		super();
+		// Native OS menus do not deliver secondary clicks on their items.
+		this.menus = this._register(factory.createInstance(ContextMenuService));
+		this.part = groups.mainPart as MainEditorPart;
+		if (this.part instanceof MainEditorPart) {
+			void this.part.whenReady.then(() => this.init());
+		}
+	}
+
+	private init(): void {
+		const part = this.part;
+		const saved = this.storage.getObject<Page[]>(key, StorageScope.WORKSPACE, []);
+		for (const page of saved) {
+			page.groups = page.groups.filter(id => part.getGroup(id));
+			if (page.groups.length) { this.pages.push(page); }
+		}
+		const active = part.activeGroup.id;
+		if (!this.pages.length) { this.pages.push({ name: adeBi('Main', '主页'), groups: [], active }); }
+		this.current = this.owner(active) ?? this.pages[0];
+		for (const group of part.groups) {
+			if (!this.owner(group.id)) { this.current.groups.push(group.id); }
+			this.watch(group);
+		}
+		this.current.active = active;
+		this.button.onmousedown = e => { e.preventDefault(); e.stopPropagation(); };
+		this.button.onclick = e => { e.stopPropagation(); this.menu(this.button); };
+		this._register(part.onDidChangeEditorPartOptions(() => this.renderSoon.schedule()));
+		this._register(part.onDidAddGroup(group => {
+			this.watch(group);
+			if (!this.creating) { this.current.groups.push(group.id); this.save(); }
+		}));
+		this._register(part.onDidChangeActiveGroup(group => {
+			const page = this.owner(group.id);
+			if (!page) { return; }
+			const changed = this.current !== page;
+			this.current = page;
+			page.active = group.id;
+			if (changed) { this.show(); }
+			this.save();
+			this.loadSoon.schedule();
+		}));
+		this._register(part.onDidRemoveGroup(group => {
+			const page = this.owner(group.id);
+			if (!page) { return; }
+			page.groups = page.groups.filter(id => id !== group.id);
+			if (!page.groups.length) { this.pages.splice(this.pages.indexOf(page), 1); }
+			if (this.pages.length) {
+				this.current = this.owner(part.activeGroup.id) ?? this.pages[0];
+				this.show();
+				this.save();
+			}
+		}));
+		this._register(part.onDidChangeGroupMaximized(maximized => {
+			if (!maximized && this.pages.length > 1) { this.show(); }
+		}));
+		this._register(CommandsRegistry.registerCommand('aexus.pages', (_accessor, verb: string, name?: string, value?: string, rows?: IAdeEngineSession[]) => this.run(verb, name, value, rows)));
+		this.updateGroups();
+		if (this.pages.length > 1) { this.show(); }
+		this.render();
+		void part.whenRestored.then(() => {
+			this.deduplicate.schedule();
+			this.loadSoon.schedule();
+		});
+	}
+
+	private watch(group: IEditorGroup): void {
+		const store = new DisposableStore();
+		store.add(group.onDidModelChange(e => {
+			if (e.kind === GroupModelChangeKind.EDITOR_OPEN) { this.deduplicate.schedule(); }
+			if (e.kind === GroupModelChangeKind.EDITOR_OPEN || e.kind === GroupModelChangeKind.EDITOR_CLOSE) { this.renderSoon.schedule(); }
+		}));
+		store.add(group.onDidActiveEditorChange(() => this.loadSoon.schedule()));
+		store.add(group.onWillDispose(() => store.dispose()));
+	}
+
+	private updateGroups(): void {
+		for (const page of this.pages) {
+			for (const id of page.groups) {
+				const group = this.part.getGroup(id);
+				if (group) { group.keepEmpty = page.groups.length === 1; }
+			}
+		}
+	}
+
+	private save(): void {
+		this.updateGroups();
+		this.storage.store(key, this.pages, StorageScope.WORKSPACE, StorageTarget.MACHINE);
+		this.renderSoon.schedule();
+	}
+
+	private show(): void { this.part.showGroupSet(new Set(this.current.groups)); }
+	private owner(id: number) { return this.pages.find(p => p.groups.includes(id)); }
+	private group(page: Page) { return this.part.getGroup(page.active) ?? this.part.getGroup(page.groups[0])!; }
+	private tabs(page: Page) {
+		return page.groups.flatMap(id => this.part.getGroup(id)?.editors.map(editor => ({ id, editor })) ?? []);
+	}
+
+	private select(page: Page): void {
+		const group = this.group(page);
+		this.part.activateGroup(group, true);
+		group.focus();
+	}
+
+	private create(title = adeBi('Page', '页面'), background = false): Page {
+		let name = title.trim() || adeBi('Page', '页面');
+		for (let n = 2; this.pages.some(p => p.name === name); n++) { name = title.trim() + ' ' + n; }
+		this.creating = true;
+		let group: IEditorGroup;
+		try { group = this.part.addGroup(this.part.activeGroup, GroupDirection.RIGHT); }
+		finally { this.creating = false; }
+		const page = { name, groups: [group.id], active: group.id };
+		this.pages.push(page);
+		if (background) { this.show(); this.save(); } else { this.select(page); }
+		return page;
+	}
+
+	private rename(page: Page, value: string): void {
+		const name = value.trim();
+		if (!name || this.pages.some(p => p !== page && p.name === name)) { throw new Error(adeBi('Choose a unique page name.', '请使用不重复的页面名称。')); }
+		page.name = name;
+		this.save();
+	}
+
+	private async close(page: Page): Promise<void> {
+		if (this.pages.length === 1 || !this.pages.includes(page)) { return; }
+		for (const id of [...page.groups]) {
+			const group = this.part.getGroup(id);
+			if (!group || !await group.closeAllEditors()) { return; }
+			if (this.part.getGroup(id)?.isEmpty) { this.part.removeGroup(id); }
+		}
+	}
+
+	private reorder(source: Page, target: Page): void {
+		const index = this.pages.indexOf(target);
+		this.pages.splice(this.pages.indexOf(source), 1);
+		this.pages.splice(index, 0, source);
+		this.save();
+	}
+
+	private async moveActive(page: Page): Promise<void> {
+		const group = this.part.activeGroup;
+		const editor = group.activeEditor;
+		if (!editor || page === this.current) { return; }
+		const key = sessionKey(editor);
+		const duplicate = key && this.tabs(page).find(tab => sessionKey(tab.editor) === key);
+		if (duplicate) {
+			const target = this.part.getGroup(duplicate.id)!;
+			if (editor instanceof AdePageTab) {
+				await group.closeEditor(editor);
+				await target.openEditor(duplicate.editor);
+			} else {
+				group.moveEditor(editor, target, { index: target.getIndexOfEditor(duplicate.editor), pinned: true });
+				await target.closeEditor(duplicate.editor);
+			}
+			page.active = target.id;
+		} else {
+			group.moveEditor(editor, this.group(page), { pinned: true });
+		}
+		this.select(page);
+	}
+
+	private async collectProject(project?: string): Promise<void> {
+		const open = this.tabs(this.current);
+		const catalog = new Map((await this.sessions.catalog()).map(row => [row.resource.toString(), row]));
+		const choices = new Map<string, { label: string; description: string; tabs: typeof open }>();
+		for (const tab of open) {
+			const row = tab.editor instanceof AdePageTab ? tab.editor.session : catalog.get(sessionKey(tab.editor) ?? '');
+			if (!row) { continue; }
+			const uri = row.projectUri.toString();
+			const choice = choices.get(uri) ?? { label: basename(row.projectUri), description: uri, tabs: [] };
+			choice.tabs.push(tab);
+			choices.set(uri, choice);
+		}
+		if (!choices.size) { throw new Error(adeBi('No project sessions on this page.', '当前页面没有项目会话。')); }
+		const choice = project ? choices.get(project) : await this.quick.pick([...choices.values()], { placeHolder: adeBi('Move open sessions for a project to a new page', '选择项目，将已打开的会话移到新页面') });
+		if (!choice) { if (project) { throw new Error('Use an open project URI'); } return; }
+		const page = this.create(choice.label);
+		for (const { id, editor } of choice.tabs) {
+			this.part.getGroup(id)?.moveEditor(editor, this.group(page), { pinned: true, preserveFocus: true });
+		}
+		this.select(page);
+	}
+
+	private openSessionsOnPage(page: Page) {
+		const open = new Map<string, { id: number; editor: EditorInput }>();
+		for (const tab of this.tabs(page)) {
+			const key = sessionKey(tab.editor);
+			if (!key) { continue; }
+			const existing = open.get(key);
+			if (!existing || (existing.editor instanceof AdePageTab && !(tab.editor instanceof AdePageTab))) {
+				open.set(key, tab);
+			}
+		}
+		return open;
+	}
+
+	private findSingletonOnOtherPages(currentPage: Page, uri: string): { id: number; editor: EditorInput } | undefined {
+		for (const page of this.pages) {
+			if (page === currentPage) { continue; }
+			for (const tab of this.tabs(page)) {
+				if (sessionKey(tab.editor) === uri && isSingletonSessionEditor(tab.editor)) {
+					return tab;
+				}
+			}
+		}
+		return undefined;
+	}
+
+	// During lazy loading the real editor can appear before its placeholder closes.
+	private listedTabs(page: Page) {
+		const tabs = this.tabs(page);
+		if (!this.opening.size) { return tabs; }
+		const resolved = new Set(tabs.filter(({ editor }) => !(editor instanceof AdePageTab)).map(({ editor }) => sessionKey(editor)));
+		return tabs.filter(({ editor }) => !(editor instanceof AdePageTab) || !resolved.has(sessionKey(editor)));
+	}
+
+	// Allow the same session to stay open across multiple pages; only deduplicate
+	// redundant placeholders or duplicate tabs within the same page.
+	private async removeDuplicates(): Promise<void> {
+		for (const page of this.pages) {
+			const open = this.openSessionsOnPage(page);
+			for (const { id, editor } of this.tabs(page)) {
+				const key = sessionKey(editor);
+				const keep = key && open.get(key);
+				if (!keep || this.opening.has(editor) || editor.isDirty()) { continue; }
+				if (keep.id === id && keep.editor === editor) { continue; }
+				if (!(editor instanceof AdePageTab)) { continue; }
+				await this.part.getGroup(id)?.closeEditor(editor, { preserveFocus: true });
+			}
+		}
+	}
+
+	private async openCategory(name: string, rows: IAdeEngineSession[], background: boolean): Promise<void> {
+		if (!rows.length) { throw new Error(adeBi('No available sessions in this category.', '该分类没有可打开的会话。')); }
+		const existing = this.pages.find(p => p.name === name);
+		const page = existing ?? this.create(name, background);
+		const onPage = this.openSessionsOnPage(page);
+		const missing = rows.filter(row => !onPage.has(row.resource.toString()));
+		if (!background && existing) { this.select(page); }
+		if (!missing.length) { return; }
+		const target = this.group(page);
+		await target.openEditors(missing.map(session => ({
+			editor: this.factory.createInstance(AdePageTab, session),
+			options: { pinned: true, preserveFocus: background, activation: background ? EditorActivation.PRESERVE : undefined },
+		})));
+	}
+
+	private async loadTab(): Promise<void> {
+		const group = this.part.activeGroup;
+		const tab = group.activeEditor;
+		if (!(tab instanceof AdePageTab) || this.opening.has(tab)) { return; }
+		const index = group.getIndexOfEditor(tab);
+		this.opening.add(tab);
+		try {
+			const uri = sessionKey(tab);
+			const page = this.owner(group.id) ?? this.current;
+			// 1. If already resolved on this same page, reveal it and close this placeholder.
+			const onSamePage = uri && this.openSessionsOnPage(page).get(uri);
+			if (onSamePage && onSamePage.editor !== tab) {
+				await this.part.getGroup(onSamePage.id)?.openEditor(onSamePage.editor, { pinned: true });
+				await group.closeEditor(tab, { preserveFocus: true });
+				return;
+			}
+			// 2. If a single-instance panel (Claude/Codex/Pi/OpenCode/Kilo) is live on another page,
+			//    borrow it seamlessly while leaving a lightweight placeholder on that hidden page.
+			const otherSingleton = uri && this.findSingletonOnOtherPages(page, uri);
+			if (otherSingleton) {
+				const sourceGroup = this.part.getGroup(otherSingleton.id);
+				if (sourceGroup && await borrowSingletonSessionEditor(this.factory, sourceGroup, otherSingleton.editor, group, tab.session, index)) {
+					await group.closeEditor(tab, { preserveFocus: true });
+					return;
+				}
+			}
+			// 3. Otherwise open (or attach to the shared live surface for Antigravity/Remote/Chat/Cline/DSH).
+			await openAgentSessionInEditor(this.factory, this.editors, tab.session, this.sessions, () => this.part.activeGroup === group && group.activeEditor === tab);
+			const actual = group.editors.find(e => !(e instanceof AdePageTab) && sessionKey(e) === uri);
+			if (actual) {
+				group.moveEditor(actual, group, { index, pinned: true });
+				await group.closeEditor(tab);
+			}
+		} catch (error) {
+			this.notifications.error(error instanceof Error ? error : String(error));
+		} finally {
+			this.opening.delete(tab);
+			this.deduplicate.schedule();
+		}
+	}
+
+	private async run(verb: string, name?: string, value?: string, rows?: IAdeEngineSession[]) {
+		const page = this.pages.find(p => p.name === name);
+		switch (verb) {
+			case 'list': break;
+			case 'new': this.create(name); break;
+			case 'project': await this.collectProject(name); break;
+			case 'category': await this.categories.queue(() => this.openCategory(name!, rows!, value === '--background')); break;
+			case 'retry': return this.loadTab();
+			default:
+				if (!page) { throw new Error('Choose a page from page list'); }
+				switch (verb) {
+					case 'switch': this.select(page); break;
+					case 'rename': this.rename(page, value ?? ''); break;
+					case 'move': await this.moveActive(page); break;
+					case 'close':
+						if (value !== '--yes') { throw new Error('Page close requires --yes'); }
+						await this.close(page);
+						break;
+					case 'reorder': {
+						const target = this.pages.find(p => p.name === value);
+						if (!target) { throw new Error('Choose a target page'); }
+						this.reorder(page, target);
+						break;
+					}
+					default: throw new Error('Unknown page command');
+				}
+		}
+		return this.pages.map(p => ({
+			name: p.name, active: p === this.current,
+			tabs: this.listedTabs(p).map(({ editor }) => ({ title: editor.getName(), uri: sessionKey(editor) ?? editor.resource?.toString() })),
+		}));
+	}
+
+	private async promptName(page: Page) {
+		const value = await this.quick.input({ value: page.name, prompt: adeBi('Page name', '页面名称'),
+			validateInput: async text => !text.trim() || this.pages.some(p => p !== page && p.name === text.trim()) ? adeBi('Choose a unique page name.', '请使用不重复的页面名称。') : undefined });
+		if (value) { this.rename(page, value); }
+	}
+
+	private menu(anchor: HTMLElement): void {
+		const page = this.current;
+		const others = this.pages.filter(p => p !== page);
+		const index = this.pages.indexOf(page);
+		const group = this.part.activeGroup;
+		const store = new DisposableStore();
+		const context = { groupId: group.id };
+		const editor = group.createEditorActions(store, MenuId.EditorTitle, { useEditorTitleMenu: true }).actions;
+		const layout = group.createEditorActions(store, MenuId.EditorTitleLayout).actions;
+		const empty = group.isEmpty ? this.menuService.getMenuActions(MenuId.EmptyEditorGroupContext, group.scopedContextKeyService, { arg: context }).map(([, actions]) => actions) : [];
+		this.menus.showContextMenu({
+			getAnchor: () => anchor,
+			getMenuClassName: () => 'ade-pages-menu',
+			anchorAlignment: AnchorAlignment.RIGHT,
+			getActionsContext: () => context,
+			onHide: () => store.dispose(),
+			getActions: () => Separator.join([
+				...this.pages.map(p => new MenuActionWithSubmenu(toAction({
+					id: 'page.switch.' + p.active, label: p.name + '  ·  ' + this.listedTabs(p).length,
+					checked: page === p, run: () => this.select(p),
+				}), [
+					toAction({ id: 'page.rename', label: adeBi('Rename page…', '重命名页面…'), run: () => this.promptName(p) }),
+					toAction({ id: 'page.delete', label: adeBi('Delete page only · Keep sessions', '仅删除页面，保留会话'), enabled: this.pages.length > 1, run: () => this.close(p) }),
+				])),
+				new Separator(),
+				toAction({ id: 'page.new', label: adeBi('New page', '新建主页面'), run: () => { this.create(); } }),
+				toAction({ id: 'page.collect', label: adeBi('Move project sessions to new page…', '按项目移到新页面…'), run: () => this.collectProject() }),
+				...(others.length && this.part.activeGroup.activeEditor ? [new SubmenuAction('page.move', adeBi('Move active tab to', '将当前标签移到'),
+					others.map(p => toAction({ id: 'page.move.' + p.active, label: p.name, run: () => this.moveActive(p) })))] : []),
+				new Separator(),
+				toAction({ id: 'page.rename', label: adeBi('Rename page…', '重命名页面…'), run: () => this.promptName(page) }),
+				...(others.length ? [
+					toAction({ id: 'page.left', label: adeBi('Move page left', '页面前移'), enabled: index > 0, run: () => this.reorder(page, this.pages[index - 1]) }),
+					toAction({ id: 'page.right', label: adeBi('Move page right', '页面后移'), enabled: index < this.pages.length - 1, run: () => this.reorder(page, this.pages[index + 1]) }),
+					toAction({ id: 'page.close', label: adeBi('Close page', '关闭页面'), run: () => this.close(page) }),
+				] : []),
+			], editor.primary, layout.primary, editor.secondary, layout.secondary, ...empty),
+		});
+	}
+
+	private render(): void {
+		const group = this.part.activeGroup;
+		const toolbar = group.element.querySelector(group.isEmpty ? ':scope > .editor-group-container-toolbar' : ':scope > .title .editor-toolbars');
+		if (!toolbar) { return; }
+		if (this.button.parentElement !== toolbar) { toolbar.prepend(this.button); }
+		const label = adeBi('Pages and editor actions', '主页面和编辑器操作') + ' · ' + this.current.name;
+		this.button.title = label;
+		this.button.setAttribute('aria-label', label);
+	}
+}

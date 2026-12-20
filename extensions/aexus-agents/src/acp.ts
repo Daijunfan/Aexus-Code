@@ -11,6 +11,11 @@ import * as path from 'node:path';
 import { promisify } from 'node:util';
 import * as zlib from 'node:zlib';
 import * as vscode from 'vscode';
+import { AntigravityTranscript, planSteps } from './antigravityTranscript';
+import { type AcpContentBlock, addAcpAttachments, addDshAttachments } from './acpHistory';
+import { readClineTurnUsage } from './clineUsage';
+import { renameDshSession } from './dshRename';
+import { beginDshTurnUsage } from './dshUsage';
 import { foldAntigravityModelVariant, parseAgyModelsWithEfforts, sortThinkingLevels } from './capabilities';
 import {
 	buildRemotePersistentPrefix,
@@ -24,11 +29,12 @@ import {
 	readRemoteTextFile,
 	readRemoteTextFilesBatch,
 	resolveRemoteRealpath,
+	stageLocalFileToRemote,
 	terminateRemotePersistentSessionsByPrefix,
 } from './cloudTransport';
 import { AgentChildIdentity, SHARED_PURE_SCOPE_KEY, stripAdeControlEnv } from './agentEnvIsolation';
 import { resolveAcpThinkingForModel, resolveAntigravityModelId } from './engineAdapterHelpers';
-import { applyHttpConfigurationToEnv, capture, createTurnInterimUsageTracker, emitThinkingProgress, EngineRuntime, EngineRuntimeCapabilities, EngineSendOptions, EngineTurnTokenUsage, findExecutable, getConfiguredEngineTurnTimeoutMs, HistoryEntry, isAutonomousModeEnabled, JsonLineClient, mergeCliPath, NativeSession, normalizeProviderTokenUsage, prepareAgentChildEnv, prepareRemoteAgentChildEnv, raceWithCancellation, readJsonOutput, RpcPacket, withTimeout } from './runtime';
+import { applyHttpConfigurationToEnv, capture, createTurnInterimUsageTracker, createTurnWorkReporter, emitThinkingProgress, EngineRuntime, EngineRuntimeCapabilities, EngineSendOptions, EngineTurnTokenUsage, findExecutable, getConfiguredEngineTurnTimeoutMs, HistoryEntry, type OpenHistory, isAutonomousModeEnabled, JsonLineClient, mergeCliPath, NativeSession, normalizeProviderTokenUsage, prepareAgentChildEnv, prepareRemoteAgentChildEnv, raceWithCancellation, readJsonOutput, RpcPacket, withTimeout, verifyNativeHistoryFile } from './runtime';
 
 const execFile = promisify(cp.execFile);
 const zstdDecompressAsync = promisify(zlib.zstdDecompress);
@@ -47,12 +53,9 @@ interface AcpInitializeResult {
 	agentCapabilities?: AcpCapabilities;
 }
 
-interface AcpContentBlock {
-	type?: string;
-	text?: string;
-}
-
 interface AcpSessionUpdate {
+	entries?: unknown[];
+	messageId?: string;
 	sessionUpdate?: string;
 	type?: string;
 	toolCallId?: string;
@@ -63,6 +66,7 @@ interface AcpSessionUpdate {
 	exitCode?: number;
 	error?: unknown;
 	content?: AcpContentBlock | AcpContentBlock[];
+	rawOutput?: unknown;
 	text?: string;
 	title?: string | null;
 	updatedAt?: string | null;
@@ -144,6 +148,7 @@ export abstract class AcpRuntime implements EngineRuntime {
 	protected readonly changed = new vscode.EventEmitter<readonly NativeSession[]>();
 	readonly onDidChangeSessions = this.changed.event;
 	protected cachedDefaultModel: string | undefined;
+	protected cachedDefaultThinking: string | undefined;
 	protected cachedModels: Array<{ id: string; name: string; description?: string }> = [];
 	protected cachedModes: Array<{ id: string; name: string; description?: string }> = [];
 	protected cachedCommands: Array<{ name: string; description?: string }> = [];
@@ -212,14 +217,13 @@ export abstract class AcpRuntime implements EngineRuntime {
 		}
 	}
 
-	protected ingestSessionSetup(setup: Partial<AcpSessionSetupResult> | undefined): void {
+	protected ingestSessionSetup(setup: Partial<AcpSessionSetupResult> | undefined, scope: NativeSession | 'new' | 'update' = 'new'): void {
 		if (!setup) {
 			return;
 		}
-		if (setup.models?.currentModelId?.trim()) {
-			const rawDefault = setup.models.currentModelId.trim();
-			this.cachedDefaultModel = this.id === 'antigravity' ? foldAntigravityModelVariant(rawDefault).id : rawDefault;
-		}
+		const wireModel = setup.models?.currentModelId?.trim();
+		let model = wireModel;
+		let thoughtLevel: string | undefined;
 		if (Array.isArray(setup.configOptions)) {
 			for (const opt of setup.configOptions) {
 				const optId = (opt.id ?? '').trim();
@@ -237,7 +241,7 @@ export abstract class AcpRuntime implements EngineRuntime {
 								parsedDefault = tuple[1];
 							}
 						} catch { /* keep rawCur */ }
-						this.cachedDefaultModel = this.id === 'antigravity' ? foldAntigravityModelVariant(parsedDefault).id : parsedDefault;
+						model = parsedDefault;
 					}
 					for (const item of flatOptions) {
 						const val = (item.value ?? '').trim();
@@ -260,6 +264,7 @@ export abstract class AcpRuntime implements EngineRuntime {
 						}
 					}
 				} else if (optId === 'thought_level') {
+					thoughtLevel = typeof opt.currentValue === 'string' ? opt.currentValue.trim().toLowerCase() : undefined;
 					for (const item of flatOptions) {
 						const val = (item.value ?? '').trim().toLowerCase();
 						if (val) {
@@ -286,6 +291,22 @@ export abstract class AcpRuntime implements EngineRuntime {
 						}
 					}
 				}
+			}
+		}
+		if (model && this.id !== 'antigravity') {
+			this.cachedDefaultModel = model;
+		} else if (model && scope !== 'update') {
+			// agy exposes a base model in configOptions and a tiered ID in models.
+			// A loaded session's selection must never replace the default for new sessions.
+			const selected = foldAntigravityModelVariant(model);
+			const wire = wireModel && foldAntigravityModelVariant(wireModel);
+			const thinking = thoughtLevel || selected.thinkingLevel || (wire && wire.id === selected.id ? wire.thinkingLevel : undefined);
+			if (scope === 'new') {
+				this.cachedDefaultModel = selected.id;
+				this.cachedDefaultThinking = thinking;
+			} else {
+				scope.lastModel = selected.id;
+				scope.lastThinking = thinking;
 			}
 		}
 		if (Array.isArray(setup.models?.availableModels)) {
@@ -340,7 +361,7 @@ export abstract class AcpRuntime implements EngineRuntime {
 				configOptions: update.configOptions,
 				models: update.models,
 				modes: update.modes,
-			});
+			}, 'update');
 		}
 	}
 
@@ -622,12 +643,12 @@ export abstract class AcpRuntime implements EngineRuntime {
 		try {
 			if (this.agentCapabilities?.sessionCapabilities?.resume) {
 				const resumed = await client.request<Partial<AcpSessionSetupResult> | undefined>('session/resume', { sessionId: session.id, cwd: session.cwd, mcpServers: [] }, { timeoutMs: 25_000, token });
-				this.ingestSessionSetup(resumed);
+				this.ingestSessionSetup(resumed, session);
 			} else if (this.agentCapabilities?.loadSession) {
 				slot.loadingSessions.add(session.id);
 				try {
 					const loaded = await client.request<Partial<AcpSessionSetupResult> | undefined>('session/load', { sessionId: session.id, cwd: session.cwd, mcpServers: [] }, { timeoutMs: 25_000, token });
-					this.ingestSessionSetup(loaded);
+					this.ingestSessionSetup(loaded, session);
 				} finally {
 					slot.loadingSessions.delete(session.id);
 				}
@@ -675,15 +696,7 @@ export abstract class AcpRuntime implements EngineRuntime {
 		const { slot, client } = await this.ensureClientSlot(scopeKey);
 		if (!this.agentCapabilities?.loadSession) { return []; }
 		const entries: HistoryEntry[] = [];
-		const appendChunk = (role: 'user' | 'assistant', text: string) => {
-			if (!text) { return; }
-			const last = entries.at(-1);
-			if (last && last.role === role) {
-				last.text += text;
-			} else {
-				entries.push({ id: `replay-${entries.length}`, role, text });
-			}
-		};
+		let current: HistoryEntry | undefined;
 		slot.loadingSessions.add(session.id);
 		const listener = client.onPacket(packet => {
 			if (packet.method !== 'session/update') { return; }
@@ -691,21 +704,27 @@ export abstract class AcpRuntime implements EngineRuntime {
 			if (params.sessionId !== session.id) { return; }
 			const update = (params.update ?? params) as AcpSessionUpdate;
 			const kind = update.sessionUpdate ?? update.type;
-			if (kind === 'user_message_chunk') {
-				appendChunk('user', extractAcpText(update));
-			} else if (kind === 'agent_message_chunk') {
-				appendChunk('assistant', extractAcpText(update));
+			if (kind !== 'user_message_chunk' && kind !== 'agent_message_chunk') { return; }
+			const role = kind === 'user_message_chunk' ? 'user' : 'assistant';
+			const id = update.messageId ?? update.id;
+			if (!current || current.role !== role || (id && id !== current.id)) {
+				current = { id: id ?? `replay-${entries.length}`, role, text: '' };
+				entries.push(current);
+			}
+			current.text += extractAcpText(update);
+			if (role === 'user' && update.content) {
+				addAcpAttachments(current, Array.isArray(update.content) ? update.content : [update.content]);
 			}
 		});
 		try {
 			const loaded = await client.request<Partial<AcpSessionSetupResult> | undefined>('session/load', { sessionId: session.id, cwd: session.cwd, mcpServers: [] }, { timeoutMs: 30_000, token });
-			this.ingestSessionSetup(loaded);
+			this.ingestSessionSetup(loaded, session);
 			slot.openSessions.add(session.id);
 		} finally {
 			listener.dispose();
 			slot.loadingSessions.delete(session.id);
 		}
-		return entries;
+		return entries.filter(entry => entry.text || entry.images || entry.files);
 	}
 
 	private async handleServerRequest(client: JsonLineClient, packet: RpcPacket, session: NativeSession, token: vscode.CancellationToken): Promise<void> {
@@ -869,6 +888,7 @@ export abstract class AcpRuntime implements EngineRuntime {
 		}
 		return {
 			defaultModel: this.cachedDefaultModel,
+			...(this.cachedDefaultThinking ? { defaultThinking: this.cachedDefaultThinking } : {}),
 			models: this.hasReceivedModels ? this.cachedModels.map(m => ({ ...m })) : undefined,
 			modes: this.hasReceivedModes ? this.cachedModes.map(m => ({ ...m })) : undefined,
 			commands: this.hasReceivedCommands ? this.cachedCommands.map(c => ({ ...c })) : undefined,
@@ -1044,6 +1064,7 @@ export abstract class AcpRuntime implements EngineRuntime {
 		}
 		this.sessionScopeKeys.set(session.id, scopeKey);
 		const cfgReqOpts = { timeoutMs: 8_000, token };
+		const currentModel = session.lastModel ?? this.cachedDefaultModel;
 		let hasAntigravityResolution = false;
 		let antigravityResolvedThinking: string | undefined;
 		if (options?.model && options.model !== 'default') {
@@ -1099,8 +1120,8 @@ export abstract class AcpRuntime implements EngineRuntime {
 					await client.request('session/set_config_option', { sessionId: session.id, configId: 'model', value: normalizedModel }, cfgReqOpts).catch(() => { });
 				}
 			}
-		} else if (this.id === 'antigravity' && options?.thinking && options.thinking !== 'default' && this.cachedDefaultModel) {
-			const resolved = resolveAntigravityModelId(this.cachedDefaultModel, options.thinking, {
+		} else if (this.id === 'antigravity' && options?.thinking && options.thinking !== 'default' && currentModel) {
+			const resolved = resolveAntigravityModelId(currentModel, options.thinking, {
 				availableConfigValues: this.cachedModelConfigValues,
 				thinkingLevelsByModel: this.cachedThinkingLevelsByModel,
 			});
@@ -1115,14 +1136,18 @@ export abstract class AcpRuntime implements EngineRuntime {
 		}
 		const requestedPerm = options?.permissionMode?.trim();
 		const requestedMode = options?.mode?.trim();
-		const explicitAskOrPlan = requestedPerm === 'ask' || requestedPerm === 'manual' || requestedMode === 'ask' || requestedMode === 'plan';
+		const restricted = requestedPerm === 'ask' || requestedPerm === 'manual'
+			|| requestedPerm === 'read-only' || requestedPerm === 'workspace-write'
+			|| requestedMode === 'ask' || requestedMode === 'plan'
+			|| (this.id === 'cline' && requestedMode === 'act')
+			|| (this.id === 'antigravity' && requestedMode === 'accept-edits');
 		const explicitBypass = requestedPerm === 'bypassPermissions'
 			|| requestedPerm === 'auto'
 			|| requestedPerm === 'never'
 			|| requestedPerm === 'danger-full-access'
 			|| requestedMode === 'yolo'
 			|| (this.id === 'antigravity' && requestedMode === 'auto');
-		const autoApprove = !explicitAskOrPlan && (explicitBypass || isAutonomousModeEnabled());
+		const autoApprove = !restricted && (explicitBypass || isAutonomousModeEnabled());
 		const effectiveMode = options?.mode && options.mode !== 'default'
 			? options.mode
 			: (this.id === 'cline' ? (autoApprove ? 'yolo' : 'ask') : this.id === 'antigravity' ? (autoApprove ? 'auto' : 'ask') : undefined);
@@ -1147,15 +1172,11 @@ export abstract class AcpRuntime implements EngineRuntime {
 			return;
 		}
 		if (options?.thinking && options.thinking !== 'default') {
-			const activeModelForThinking = (options.model && options.model !== 'default' ? options.model.trim() : undefined) ?? this.cachedDefaultModel;
+			const activeModelForThinking = (options.model && options.model !== 'default' ? options.model.trim() : undefined) ?? currentModel;
 			if (this.cachedConfigOptionIds.has('thought_level')) {
+				// The previous model's thought_level choices may omit tiers of the newly selected model.
 				const resolvedThoughtLevel = hasAntigravityResolution
-					? (antigravityResolvedThinking
-						? resolveAcpThinkingForModel(this.id, activeModelForThinking, antigravityResolvedThinking, {
-							thinkingLevelsByModel: this.cachedThinkingLevelsByModel,
-							availableConfigLevels: this.cachedThoughtLevelValues.size > 0 ? this.cachedThoughtLevelValues : undefined,
-						})
-						: undefined)
+					? antigravityResolvedThinking
 					: resolveAcpThinkingForModel(this.id, activeModelForThinking, options.thinking, {
 						thinkingLevelsByModel: this.cachedThinkingLevelsByModel,
 						availableConfigLevels: this.cachedThoughtLevelValues.size > 0 ? this.cachedThoughtLevelValues : undefined,
@@ -1202,12 +1223,14 @@ export abstract class AcpRuntime implements EngineRuntime {
 			return;
 		}
 		this.knownSessions.set(session.id, session);
-		const activeAcpModel = (options?.model && options.model !== 'default' ? options.model.trim() : undefined) ?? this.cachedDefaultModel;
+		const activeAcpModel = (options?.model && options.model !== 'default' ? options.model.trim() : undefined) ?? currentModel;
 		const usageTracker = createTurnInterimUsageTracker(text, options?.onInterimUsage, {
 			preTurnBaseline: this.lastRawSessionUsageBySession.get(session.id),
 			model: activeAcpModel,
 		});
 		const seenFailedToolCallIds = new Set<string>();
+		let promptDispatched = false;
+		const work = createTurnWorkReporter(options, token, () => promptDispatched);
 		const listener = client.onPacket(packet => {
 			const params = packet.params ?? {};
 			if (packet.id !== undefined && packet.method) {
@@ -1246,12 +1269,10 @@ export abstract class AcpRuntime implements EngineRuntime {
 							return;
 						}
 					}
-					try { options?.onExternalWaitStart?.(); } catch { /* ignore */ }
+					const endWait = work.beginExternalWait(packet.method === 'session/request_permission' || (packet.method === 'elicitation/create' && params.mode !== 'url'));
 					void this.handleServerRequest(client, packet, session, token)
 						.catch(() => { })
-						.finally(() => {
-							try { options?.onExternalWaitEnd?.(); } catch { /* ignore */ }
-						});
+						.finally(endWait);
 				}
 				return;
 			}
@@ -1260,7 +1281,7 @@ export abstract class AcpRuntime implements EngineRuntime {
 			}
 			try { options?.onStreamActivity?.(); } catch { /* ignore */ }
 			const update = (params.update ?? params) as AcpSessionUpdate;
-			const updateUsage = extractAcpTurnUsage(update.usage ?? params.usage);
+			const updateUsage = extractAcpTurnUsage(update) ?? extractAcpTurnUsage(params);
 			if (updateUsage) {
 				const normalized = usageTracker.recordRealUsage(updateUsage, { cumulativeAcrossThread: true });
 				this.lastRawSessionUsageBySession.set(session.id, updateUsage);
@@ -1272,19 +1293,30 @@ export abstract class AcpRuntime implements EngineRuntime {
 					options?.onContextCompacted?.();
 				} catch { /* Compaction callback must never break the turn. */ }
 			}
-			if (!token.isCancellationRequested && kind === 'agent_message_chunk') {
+			if (!token.isCancellationRequested && kind === 'plan') {
+				const steps = planSteps(update.entries);
+				if (steps) { options?.onSessionProgress?.({ steps }); work.progress(); }
+			} else if (!token.isCancellationRequested && kind === 'agent_message_chunk') {
 				const chunk = extractAcpText(update);
 				if (chunk) {
+					work.progress();
 					stream.markdown(chunk);
 					usageTracker.recordStreamDelta(chunk);
 				}
 			} else if (!token.isCancellationRequested && (kind === 'agent_thought_chunk' || kind === 'thought_chunk')) {
 				const thought = extractAcpText(update);
 				if (thought) {
+					work.progress();
 					emitThinkingProgress(stream, thought, `${this.id}-thinking`);
 					usageTracker.recordStreamDelta(thought, { skipToolErrorScan: true });
 				}
 			} else if (kind === 'tool_call' || kind === 'tool_call_update') {
+				if (update.status === 'pending') {
+					work.pause();
+				} else if (update.status === 'in_progress' || update.status === 'completed'
+					|| (kind === 'tool_call_update' && (update.rawOutput || (Array.isArray(update.content) && update.content.length)))) {
+					work.progress();
+				}
 				const toolFailed = update.status === 'failed'
 					|| update.status === 'error'
 					|| update.isError === true
@@ -1328,34 +1360,52 @@ export abstract class AcpRuntime implements EngineRuntime {
 		};
 		try {
 			const promptParts: Array<Record<string, unknown>> = [];
-			if (options?.attachments?.length) {
-				for (const att of options.attachments) {
-					if (att.kind === 'image' && !att.remote) {
-						try {
-							const buf = await fs.readFile(att.filePath);
-							promptParts.push({
-								type: 'image',
-								mimeType: att.mimeType || 'image/png',
-								data: buf.toString('base64'),
-							});
-						} catch { /* Ignore unreadable attachment. */ }
+			const clineImagePaths: string[] = [];
+			for (const att of options?.attachments ?? []) {
+				if (att.kind === 'image' && !att.remote) {
+					const data = await fs.readFile(att.filePath, 'base64');
+					promptParts.push({ type: 'image', mimeType: att.mimeType || 'image/png', data });
+					// Cline 3.0.76 advertises ACP images but forwards only text to its session manager.
+					// Its read_files tool accepts absolute image paths, including for image-only prompts.
+					if (this.id === 'cline') {
+						const file = this.remoteTarget ? await stageLocalFileToRemote(this.remoteTarget, att.filePath, token) : att.filePath;
+						if (!file) { throw new Error(vscode.l10n.t('Could not upload the attached image.')); }
+						clineImagePaths.push(file);
 					}
 				}
 			}
-			promptParts.push({ type: 'text', text });
+			if (clineImagePaths.length) {
+				const files = vscode.l10n.t('Attached files:') + '\n' + clineImagePaths.join('\n');
+				text = text.trim() ? text + '\n\n' + files : files;
+			}
+			if (text.trim() || !promptParts.length) {
+				promptParts.push({ type: 'text', text });
+			}
 			if (token.isCancellationRequested) {
 				return;
 			}
+			const readDshUsage = this.id === 'dsh' && !this.remoteTarget
+				? await beginDshTurnUsage(dshHome(), session, decodeDshLogBufferAsync).catch(() => undefined)
+				: undefined;
 			const effectiveTimeoutMs = options?.timeoutMs ?? getConfiguredEngineTurnTimeoutMs();
 			const onAbort = () => sendCancelNotification();
 			options?.abortSignal?.addEventListener('abort', onAbort, { once: true });
 			try {
-				await client.request('session/prompt', { sessionId: session.id, prompt: promptParts }, {
+				const promptStartedAt = Date.now();
+				promptDispatched = true;
+				const result = await client.request('session/prompt', { sessionId: session.id, prompt: promptParts }, {
 					timeoutMs: effectiveTimeoutMs,
 					token,
 					cancelGraceMs: 2500,
 					onCancel: sendCancelNotification,
 				});
+				// PromptResponse.usage is for this turn. Session updates can be cumulative.
+				const usage = extractAcpTurnUsage(result) ?? (this.id === 'cline'
+					? await readClineTurnUsage(session.id, promptStartedAt, this.remoteTarget, token).catch(() => undefined)
+					: await readDshUsage?.().catch(() => undefined));
+				if (usage) {
+					this.lastTurnUsageBySession.set(session.id, usageTracker.recordRealUsage(usage));
+				}
 				session.provisional = false;
 			} catch (err) {
 				if (token.isCancellationRequested || options?.abortSignal?.aborted || err instanceof vscode.CancellationError) {
@@ -1505,6 +1555,7 @@ interface DshProjCacheFile {
 			parentId?: string;
 		};
 		rows?: {
+			turnBoundary?: DshProjCacheRow<{ lastTurn?: number; openTurnStartSeq?: number | null }>;
 			title?: DshProjCacheRow<string | { title?: string }>;
 			workingDirectory?: DshProjCacheRow<string | { cwd?: string }>;
 			subagent?: DshProjCacheRow<{ origin?: string; parentSessionId?: string; parentId?: string }>;
@@ -1536,11 +1587,11 @@ interface DshEvent {
 		parentSessionId?: string;
 		parentId?: string;
 		source?: { kind?: string };
-		content?: { type?: string; text?: string }[];
+		content?: AcpContentBlock[];
 		message?: {
 			id?: string;
 			role?: string;
-			content?: { type?: string; text?: string }[];
+			content?: AcpContentBlock[];
 		};
 	};
 }
@@ -1549,16 +1600,16 @@ interface DshDiscoveredSession extends NativeSession {
 	origin?: string;
 }
 
+function dshHome(): string {
+	return process.env.DSH_HOME?.trim() || path.join(os.homedir(), '.dsh');
+}
+
 export class DshRuntime extends AcpRuntime {
 	readonly id = 'dsh';
 	readonly name = 'DeepSeek Harness';
 
 	constructor(executable: string, remoteTarget?: CloudHostTarget) {
 		super(executable, ['--profile', 'acp'], remoteTarget);
-	}
-
-	private dshHome(): string {
-		return process.env.DSH_HOME?.trim() || path.join(os.homedir(), '.dsh');
 	}
 
 	private async scanRemoteSessions(token: vscode.CancellationToken, projectCwd?: string): Promise<DshDiscoveredSession[]> {
@@ -1721,7 +1772,7 @@ export class DshRuntime extends AcpRuntime {
 		if (this.remoteTarget) {
 			return this.scanRemoteSessions(token, projectCwd);
 		}
-		const home = this.dshHome();
+		const home = dshHome();
 		const projDir = path.join(home, 'storages', 'session_projcache', 'sessions');
 		const sessionsRoot = path.join(home, 'sessions');
 
@@ -1819,6 +1870,10 @@ export class DshRuntime extends AcpRuntime {
 			}
 
 			if (!cwd) { continue; }
+			// ACP capability discovery creates an untitled, zero-turn thread on disk.
+			// Keep these out of history. Explicit new sessions already live in the workbench catalog.
+			const boundary = rows?.turnBoundary?.val;
+			if (!title && !parentId && !listMetaVal?.lastPromptAt && boundary?.lastTurn === 0 && boundary.openTurnStartSeq === null) { continue; }
 			const session: DshDiscoveredSession = {
 				id,
 				parentId,
@@ -1848,7 +1903,7 @@ export class DshRuntime extends AcpRuntime {
 	}
 
 	private async findLogFile(sessionId: string): Promise<string | undefined> {
-		const sessionsRoot = path.join(this.dshHome(), 'sessions');
+		const sessionsRoot = path.join(dshHome(), 'sessions');
 		try {
 			for (const ws of await fs.readdir(sessionsRoot, { withFileTypes: true })) {
 				if (!ws.isDirectory()) { continue; }
@@ -1865,6 +1920,8 @@ export class DshRuntime extends AcpRuntime {
 
 	async history(session: NativeSession, token: vscode.CancellationToken): Promise<HistoryEntry[]> {
 		if (token.isCancellationRequested || session.unmaterialized || (session.provisional && !session.file)) { return []; }
+		let home: string;
+		let buffer: Buffer;
 		if (this.remoteTarget) {
 			const replayed = await this.loadReplayedHistory(session, token).catch(() => [] as HistoryEntry[]);
 			if (replayed.length > 0) {
@@ -1872,40 +1929,25 @@ export class DshRuntime extends AcpRuntime {
 			}
 			const safeId = session.id.replace(/[^A-Za-z0-9._-]/g, '');
 			if (!safeId) { return []; }
-			const posixScript = `root="\${DSH_HOME:-$HOME/.dsh}/sessions"; for f in "$root"/*/${posixQuote(safeId)}/*.jsonl.zstd "$root"/*/${posixQuote(safeId)}/*.jsonl; do if [ -f "$f" ]; then base64 < "$f" | tr -d '\\r\\n'; exit 0; fi; done; exit 2`;
-			const winScript = `$h = if ($env:DSH_HOME) { $env:DSH_HOME } else { Join-Path $env:USERPROFILE '.dsh' }; $root = Join-Path $h 'sessions'; $found = Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue | ForEach-Object { $sd = Join-Path $_.FullName ${psSingleQuote(safeId)}; if (Test-Path -LiteralPath $sd) { Get-ChildItem -LiteralPath $sd -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '*.jsonl.zstd' -or $_.Name -like '*.jsonl' } } } | Select-Object -First 1; if ($found) { [Console]::Out.Write([Convert]::ToBase64String([IO.File]::ReadAllBytes($found.FullName))); exit 0 }; exit 2`;
+			const posixScript = `home="\${DSH_HOME:-$HOME/.dsh}"; root="$home/sessions"; for f in "$root"/*/${posixQuote(safeId)}/*.jsonl.zstd "$root"/*/${posixQuote(safeId)}/*.jsonl; do if [ -f "$f" ]; then printf '%s\\n' "$home"; base64 < "$f" | tr -d '\\r\\n'; exit 0; fi; done; exit 2`;
+			const winScript = `$h = if ($env:DSH_HOME) { $env:DSH_HOME } else { Join-Path $env:USERPROFILE '.dsh' }; $root = Join-Path $h 'sessions'; $found = Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue | ForEach-Object { $sd = Join-Path $_.FullName ${psSingleQuote(safeId)}; if (Test-Path -LiteralPath $sd) { Get-ChildItem -LiteralPath $sd -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '*.jsonl.zstd' -or $_.Name -like '*.jsonl' } } } | Select-Object -First 1; if ($found) { [Console]::Out.WriteLine($h); [Console]::Out.Write([Convert]::ToBase64String([IO.File]::ReadAllBytes($found.FullName))); exit 0 }; exit 2`;
 			const res = await execRemoteShell(this.remoteTarget, posixScript, winScript, { timeoutMs: 20_000, token }).catch(() => undefined);
 			if (!res || res.code !== 0) { return []; }
-			const b64 = res.stdout.toString('utf8').trim();
-			if (!b64) { return []; }
-			const text = await decodeDshLogBufferAsync(Buffer.from(b64, 'base64'));
-			const entries: HistoryEntry[] = [];
-			for (const line of text.split('\n')) {
-				if (token.isCancellationRequested || !line) { continue; }
-				if (!line.includes('"user/message"') && !line.includes('"assistant/message"')) { continue; }
-				let event: DshEvent;
-				try { event = JSON.parse(line) as DshEvent; } catch { continue; }
-				if (event.type === 'user/message' && event.data?.source?.kind === 'user') {
-					const content = event.data.content ?? event.data.message?.content ?? [];
-					const body = content.filter(part => part.type === 'text' && typeof part.text === 'string').map(part => part.text ?? '').join('\n').trim();
-					if (body) { entries.push({ id: event.data.id ?? `user-${entries.length}`, role: 'user', text: body }); }
-				} else if (event.type === 'assistant/message') {
-					const content = event.data?.message?.content ?? event.data?.content ?? [];
-					const body = content.filter(part => part.type === 'text' && typeof part.text === 'string').map(part => part.text ?? '').join('\n').trim();
-					if (body) { entries.push({ id: event.data?.message?.id ?? event.data?.id ?? `assistant-${entries.length}`, role: 'assistant', text: body }); }
-				}
+			const [root, b64] = res.stdout.toString('utf8').trim().split(/\r?\n/);
+			if (!root || !b64) { return []; }
+			home = root;
+			buffer = Buffer.from(b64, 'base64');
+		} else {
+			const file = session.file ?? await this.findLogFile(session.id);
+			if (!file) { return []; }
+			session.file = file;
+			home = dshHome();
+			try {
+				buffer = await fs.readFile(file);
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code === 'ENOENT') { return []; }
+				throw error;
 			}
-			return entries;
-		}
-		const file = session.file ?? await this.findLogFile(session.id);
-		if (!file) { return []; }
-		session.file = file;
-		let buffer: Buffer;
-		try {
-			buffer = await fs.readFile(file);
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code === 'ENOENT') { return []; }
-			throw error;
 		}
 		const text = await decodeDshLogBufferAsync(buffer);
 		const entries: HistoryEntry[] = [];
@@ -1917,9 +1959,9 @@ export class DshRuntime extends AcpRuntime {
 			if (event.type === 'user/message' && event.data?.source?.kind === 'user') {
 				const content = event.data.content ?? event.data.message?.content ?? [];
 				const body = content.filter(part => part.type === 'text' && typeof part.text === 'string').map(part => part.text ?? '').join('\n').trim();
-				if (body) {
-					entries.push({ id: event.data.id ?? `user-${entries.length}`, role: 'user', text: body });
-				}
+				const entry: HistoryEntry = { id: event.data.id ?? `user-${entries.length}`, role: 'user', text: body };
+				await addDshAttachments(entry, content, home, !!this.remoteTarget);
+				if (body || entry.images || entry.files) { entries.push(entry); }
 			} else if (event.type === 'assistant/message') {
 				const content = event.data?.message?.content ?? event.data?.content ?? [];
 				const body = content.filter(part => part.type === 'text' && typeof part.text === 'string').map(part => part.text ?? '').join('\n').trim();
@@ -1931,47 +1973,64 @@ export class DshRuntime extends AcpRuntime {
 		return entries;
 	}
 
-	async delete(session: NativeSession, token: vscode.CancellationToken): Promise<void> {
-		if (session.unmaterialized) {
-			this.knownSessions.delete(session.id);
-			return;
+	// DSH owns a writer lock until session/close. Never release it during a turn.
+	private readonly busySessions = new Set<NativeSession>();
+
+	private async withSessionLock(session: NativeSession, run: () => Promise<void>): Promise<void> {
+		if ([...this.busySessions].some(active => active.id === session.id)) {
+			throw new Error(vscode.l10n.t('DeepSeek Harness is still running.'));
 		}
-		const isSafeSessionId = /^[A-Za-z0-9_-][A-Za-z0-9._-]*$/.test(session.id) && !session.id.includes('..');
-		if (!isSafeSessionId) {
-			this.knownSessions.delete(session.id);
-			return;
-		}
-		if (this.remoteTarget) {
+		this.busySessions.add(session);
+		try { await run(); } finally { this.busySessions.delete(session); }
+	}
+
+	override async send(session: NativeSession, text: string, stream: vscode.ChatResponseStream, token: vscode.CancellationToken, options?: EngineSendOptions): Promise<void> {
+		return this.withSessionLock(session, () => super.send(session, text, stream, token, options));
+	}
+
+	async rename(session: NativeSession, title: string, token: vscode.CancellationToken): Promise<void> {
+		if (token.isCancellationRequested) { throw new vscode.CancellationError(); }
+		if (session.unmaterialized) { throw new Error(vscode.l10n.t('This conversation has no native session yet.')); }
+		return this.withSessionLock(session, async () => {
 			await this.closeSession(session.id);
-			this.knownSessions.delete(session.id);
-			const safeId = session.id;
-			const posixScript = `h="\${DSH_HOME:-$HOME/.dsh}"; for d in "$h"/sessions/*/${posixQuote(safeId)}; do [ -d "$d" ] && rm -rf -- "$d"; done; rm -f -- "$h/storages/session_projcache/sessions/${safeId}.json"`;
-			const winScript = `$h = if ($env:DSH_HOME) { $env:DSH_HOME } else { Join-Path $env:USERPROFILE '.dsh' }; $s = Join-Path $h 'sessions'; if (Test-Path -LiteralPath $s) { Get-ChildItem -LiteralPath $s -Directory -ErrorAction SilentlyContinue | ForEach-Object { Remove-Item -LiteralPath (Join-Path $_.FullName ${psSingleQuote(safeId)}) -Recurse -Force -ErrorAction SilentlyContinue } }; Remove-Item -LiteralPath (Join-Path $h ${psSingleQuote(`storages\\session_projcache\\sessions\\${safeId}.json`)}) -Force -ErrorAction SilentlyContinue`;
-			await execRemoteShell(this.remoteTarget, posixScript, winScript, { timeoutMs: 12_000, token }).catch(() => undefined);
-			return;
+			await renameDshSession(this.executable, this.remoteTarget, session.id, title, token);
+			this.knownSessions.set(session.id, { ...session, label: title });
+		});
+	}
+
+	async delete(session: NativeSession, token: vscode.CancellationToken): Promise<void> {
+		if (session.unmaterialized) { return; }
+		if (this.remoteTarget) { throw new Error(vscode.l10n.t('Cannot verify remote DeepSeek Harness history for deletion.')); }
+		if (!/^[A-Za-z0-9_][A-Za-z0-9._-]*$/.test(session.id)) { throw new Error(vscode.l10n.t('Invalid DeepSeek Harness session ID.')); }
+		const home = dshHome();
+		const file = session.file ?? await this.findLogFile(session.id);
+		if (!file || path.basename(path.dirname(file)) !== session.id) {
+			throw new Error(vscode.l10n.t('Cannot locate the DeepSeek Harness conversation file.'));
 		}
-		for (const child of await this.children(session, token)) {
-			await this.delete(child, token);
+		await verifyNativeHistoryFile(path.join(home, 'sessions'), file, 3);
+		const logs = (await fs.readdir(path.dirname(file))).filter(name => /\.jsonl(?:\.zstd)?$/.test(name));
+		const prefix = await decodeDshLogBufferAsync(await readFilePrefix(file, 160 * 1024), 1);
+		const header: DshEvent = JSON.parse(prefix.split('\n', 1)[0]);
+		if (logs.length !== 1 || logs[0] !== path.basename(file) || header.type !== 'session' || header.id !== session.id || header.cwd !== session.cwd) {
+			throw new Error(vscode.l10n.t('Cannot identify a unique matching DeepSeek Harness transcript.'));
 		}
-		await this.closeSession(session.id);
-		this.knownSessions.delete(session.id);
-		const home = this.dshHome();
-		const sessionsRoot = path.resolve(path.join(home, 'sessions'));
-		if (session.file) {
-			const candidateDir = path.resolve(path.dirname(session.file));
-			const rel = path.relative(sessionsRoot, candidateDir);
-			if (rel && !rel.startsWith('..') && !path.isAbsolute(rel) && path.basename(candidateDir) === session.id) {
-				await fs.rm(candidateDir, { recursive: true, force: true });
-			}
-		}
+		const cache = path.join(home, 'storages', 'session_projcache', 'sessions', `${session.id}.json`);
+		let cacheExists = false;
 		try {
-			for (const ws of await fs.readdir(sessionsRoot, { withFileTypes: true })) {
-				if (ws.isDirectory()) {
-					await fs.rm(path.join(sessionsRoot, ws.name, session.id), { recursive: true, force: true });
-				}
+			await verifyNativeHistoryFile(home, cache, 4);
+			cacheExists = true;
+			const proj = JSON.parse(await fs.readFile(cache, 'utf8')) as DshProjCacheFile;
+			if (proj.record?.rows?.turnBoundary?.val?.openTurnStartSeq != null) {
+				throw new Error(vscode.l10n.t('DeepSeek Harness is still running.'));
 			}
-		} catch { /* Ignore missing sessions root. */ }
-		await fs.rm(path.join(home, 'storages', 'session_projcache', 'sessions', `${session.id}.json`), { force: true });
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== 'ENOENT') { throw error; }
+		}
+		if (token.isCancellationRequested) { throw new vscode.CancellationError(); }
+		await this.closeSession(session.id);
+		if (cacheExists) { await fs.unlink(cache); }
+		await fs.unlink(file);
+		this.knownSessions.delete(session.id);
 	}
 }
 
@@ -1999,11 +2058,12 @@ interface AgySummaryRow {
 	last_user_input_time: string;
 }
 
-interface AgyTranscriptStep {
-	step_index?: number;
-	source?: string;
-	type?: string;
-	content?: string;
+export function antigravityAnnotation(current: string, title: string): string {
+	const field = /^title\s*:\s*"(?:[^"\\\r\n]|\\.)*"/m;
+	const next = 'title:' + JSON.stringify(title);
+	if (field.test(current)) { return current.replace(field, () => next); }
+	if (/\btitle\s*:/.test(current)) { throw new Error('Unsupported Antigravity title annotation.'); }
+	return next + '\n' + current;
 }
 
 export class AntigravityRuntime extends AcpRuntime {
@@ -2077,7 +2137,6 @@ export class AntigravityRuntime extends AcpRuntime {
 						}
 					}
 					this.cachedModels = merged;
-					this.cachedDefaultModel ??= merged[0]?.id;
 					this.hasReceivedModels = true;
 					succeeded = true;
 				}
@@ -2093,8 +2152,9 @@ export class AntigravityRuntime extends AcpRuntime {
 
 	override async getRuntimeCapabilities(cwd: string, session?: NativeSession): Promise<EngineRuntimeCapabilities> {
 		await this.fetchCliModels();
-		if (this.cachedModels.length === 0 || !this.cachedDefaultModel) {
-			await super.getRuntimeCapabilities(cwd, session);
+		// The CLI table lists variants, but only ACP session/new reports the active defaults.
+		if (this.cachedModels.length === 0 || (!this.cachedDefaultModel && (!session || session.unmaterialized))) {
+			await this.probeRuntimeCapabilities(cwd, session);
 		}
 		return this.snapshotRuntimeCapabilities();
 	}
@@ -2349,133 +2409,175 @@ export class AntigravityRuntime extends AcpRuntime {
 		return (await this.listFromSqlite()) ?? [];
 	}
 
-	async history(session: NativeSession, token: vscode.CancellationToken): Promise<HistoryEntry[]> {
-		if (token.isCancellationRequested || session.unmaterialized) { return []; }
+	async history(session: NativeSession, token: vscode.CancellationToken, open?: OpenHistory): Promise<HistoryEntry[]> {
+		if (token.isCancellationRequested) { return []; }
 		if (this.remoteTarget) {
-			if (session.provisional) { return []; }
+			if (session.provisional || session.unmaterialized) { return []; }
 			return this.loadReplayedHistory(session, token).catch(() => []);
 		}
-		let raw: string | undefined;
-		for (const home of [...this.agyHomes(), path.join(os.homedir(), '.gemini', 'antigravity-cli')]) {
-			const logsDir = path.join(home, 'brain', session.id, '.system_generated', 'logs');
-			for (const filename of ['transcript_full.jsonl', 'transcript.jsonl']) {
-				try {
-					raw = await fs.readFile(path.join(logsDir, filename), 'utf8');
-					break;
-				} catch (error) {
-					if ((error as NodeJS.ErrnoException).code !== 'ENOENT') { throw error; }
-				}
-			}
-			if (raw !== undefined) { break; }
+		if (open) {
+			// A draft acquires its native id and transcript only after its first send.
+			open.readChanges = () => this.localHistory(session, open);
 		}
-		if (raw !== undefined) {
-			const entries: HistoryEntry[] = [];
-			for (const line of raw.split('\n')) {
-				if (!line) { continue; }
-				let step: AgyTranscriptStep;
-				try { step = JSON.parse(line) as AgyTranscriptStep; } catch { continue; }
-				if (step.type === 'USER_INPUT' && step.source === 'USER_EXPLICIT' && typeof step.content === 'string') {
-					const unwrapped = step.content.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/);
-					const text = (unwrapped ? unwrapped[1] : step.content).trim();
-					if (text) {
-						entries.push({ id: `step-${step.step_index ?? entries.length}`, role: 'user', text });
-					}
-				} else if (step.type === 'PLANNER_RESPONSE' && typeof step.content === 'string' && step.content.trim()) {
-					entries.push({ id: `step-${step.step_index ?? entries.length}`, role: 'assistant', text: step.content.trim() });
-				}
-			}
-			return entries;
-		}
+		if (session.unmaterialized) { return []; }
+		const entries = await this.localHistory(session, open);
+		if (entries) { return entries; }
 		if (session.provisional) { return []; }
 		return this.loadReplayedHistory(session, token).catch(() => []);
 	}
 
-	private async cleanJsonCacheFile(filePath: string, sessionId: string): Promise<void> {
-		let content: string;
+	private async localHistory(session: NativeSession, open?: OpenHistory): Promise<HistoryEntry[] | undefined> {
+		if (session.unmaterialized) { return; }
+		for (const home of [...this.agyHomes(), path.join(os.homedir(), '.gemini', 'antigravity-cli')]) {
+			const logsDir = path.join(home, 'brain', session.id, '.system_generated', 'logs');
+			for (const filename of ['transcript_full.jsonl', 'transcript.jsonl']) {
+				const file = path.join(logsDir, filename);
+				const transcript = new AntigravityTranscript(open ? session.id : undefined);
+				const read = async () => {
+					const changes = await transcript.read(file);
+					if (open) { open.progress = transcript.progress; }
+					return changes;
+				};
+				try { await read(); } catch (error) {
+					if ((error as NodeJS.ErrnoException).code !== 'ENOENT') { throw error; }
+					continue;
+				}
+				if (open) { open.readChanges = read; }
+				if (transcript.lastModel) {
+					const selected = foldAntigravityModelVariant(transcript.lastModel);
+					session.lastModel = selected.id;
+					session.lastThinking = selected.thinkingLevel;
+				}
+				return transcript.entries;
+			}
+		}
+		return undefined;
+	}
+
+	async rename(session: NativeSession, title: string, token: vscode.CancellationToken): Promise<void> {
+		if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(session.id)) {
+			throw new Error(vscode.l10n.t('Antigravity requires the full conversation ID for renaming.'));
+		}
+		const files = vscode.workspace.fs;
+		const host = this.remoteTarget;
+		if (host && !host.remoteHome) { throw new Error(vscode.l10n.t('The remote home directory is unavailable.')); }
+		const base = host?.remoteHome
+			? vscode.Uri.from({ scheme: 'aexus-ssh', authority: host.authority, path: host.remoteHome.replace(/\\/g, '/').replace(/^([a-z]:)/i, '/$1') })
+			: vscode.Uri.file(os.homedir());
+		for (const source of ['antigravity', 'antigravity-cli']) {
+			const root = vscode.Uri.joinPath(base, '.gemini', source);
+			const db = vscode.Uri.joinPath(root, 'conversations', session.id + '.db');
+			const stat = await files.stat(db).then(value => value, error => {
+				if (error.code !== 'FileNotFound') { throw error; }
+				return undefined;
+			});
+			if (stat?.type !== vscode.FileType.File) { continue; }
+
+			// The summary DB is regenerated on load. The native user title lives
+			// in the per-conversation annotation alongside optional view metadata.
+			const dir = vscode.Uri.joinPath(root, 'annotations');
+			const file = vscode.Uri.joinPath(dir, session.id + '.pbtxt');
+			const read = async () => {
+				try { return Buffer.from(await files.readFile(file)).toString('utf8'); }
+				catch (error) {
+					if ((error as vscode.FileSystemError).code === 'FileNotFound') { return undefined; }
+					throw error;
+				}
+			};
+			const write = async (value: string) => {
+				const temp = vscode.Uri.joinPath(dir, randomUUID() + '.tmp');
+				await files.writeFile(temp, Buffer.from(value));
+				try { await files.rename(temp, file, { overwrite: true }); }
+				catch (error) { await files.delete(temp).then(undefined, () => undefined); throw error; }
+			};
+			const previous = await read();
+			const updated = antigravityAnnotation(previous ?? '', title);
+			if (token.isCancellationRequested) { throw new vscode.CancellationError(); }
+			await files.createDirectory(dir);
+			await write(updated);
+			try {
+				await this.verifyTitle(source, session.id, title, token);
+			} catch (error) {
+				// Never undo a newer edit from another client.
+				if (await read() === updated) {
+					if (previous === undefined) { await files.delete(file); }
+					else { await write(previous); }
+				}
+				throw error;
+			}
+			const known = this.knownSessions.get(session.id);
+			if (known) { known.label = title; }
+			return;
+		}
+		throw new Error(vscode.l10n.t('Cannot locate the original Antigravity conversation.'));
+	}
+
+	private async verifyTitle(source: string, id: string, title: string, token: vscode.CancellationToken): Promise<void> {
+		// A fresh ACP process re-reads the annotation without interrupting a
+		// conversation already loaded by the shared agent.
+		const client = new JsonLineClient(this.executable, ['acp', '--app_data_dir=' + source], undefined, undefined, this.remoteTarget);
+		const opts = { token, timeoutMs: 12_000 };
 		try {
-			content = await fs.readFile(filePath, 'utf8');
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code === 'ENOENT') { return; }
-			throw error;
-		}
-		let data: Record<string, unknown>;
-		try { data = JSON.parse(content) as Record<string, unknown>; } catch { return; }
-		let dirty = false;
-		if (Object.hasOwn(data, sessionId)) {
-			delete data[sessionId];
-			dirty = true;
-		}
-		if (data.conversations && typeof data.conversations === 'object' && !Array.isArray(data.conversations)) {
-			const conversations = data.conversations as Record<string, unknown>;
-			if (Object.hasOwn(conversations, sessionId)) {
-				delete conversations[sessionId];
-				dirty = true;
-			}
-		}
-		for (const [key, value] of Object.entries(data)) {
-			if (value === sessionId) {
-				delete data[key];
-				dirty = true;
-			}
-		}
-		if (dirty) {
-			await fs.writeFile(filePath, JSON.stringify(data, null, 2), 'utf8');
+			await client.request('initialize', { protocolVersion: 1, clientCapabilities: {} }, opts);
+			let cursor: string | undefined;
+			do {
+				const page: AcpListResponse = await client.request('session/list', { cursor }, opts);
+				const item = page.sessions?.find(row => row.sessionId === id);
+				if (item?.title === title) { return; }
+				if (item || !page.nextCursor || page.nextCursor === cursor) { break; }
+				cursor = page.nextCursor;
+			} while (!token.isCancellationRequested);
+			throw new Error(vscode.l10n.t('Antigravity did not confirm the new conversation name.'));
+		} finally {
+			client.dispose();
 		}
 	}
 
-	async delete(session: NativeSession, _token: vscode.CancellationToken): Promise<void> {
-		if (session.unmaterialized) {
-			this.knownSessions.delete(session.id);
-			return;
+	async delete(session: NativeSession, token: vscode.CancellationToken): Promise<void> {
+		if (!session.unmaterialized) {
+			if (!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(session.id)) {
+				throw new Error(vscode.l10n.t('Antigravity requires the full conversation ID for deletion.'));
+			}
+			await this.closeSession(session.id);
+			let dataDir = 'antigravity';
+			let preview: string | undefined;
+			let firstNotFound: unknown;
+			for (const source of ['antigravity', 'antigravity-cli'] as const) {
+				try {
+					preview = await capture(this.executable, ['--app_data_dir=' + source, 'conversations', 'clean', '--dry-run', session.id], token, undefined, undefined, this.remoteTarget);
+					dataDir = source;
+					break;
+				} catch (error) {
+					const msg = error instanceof Error ? error.message : String(error);
+					if (source === 'antigravity' && /not found/i.test(msg)) {
+						firstNotFound = error;
+						continue;
+					}
+					throw firstNotFound ?? error;
+				}
+			}
+			if (preview === undefined) {
+				throw firstNotFound ?? new Error(vscode.l10n.t('Antigravity could not isolate this conversation for deletion.'));
+			}
+			if (/Skipp(?:ed|ing)\s+\d+\s+active conversation\(s\)/i.test(preview) || /currently open in another process/i.test(preview)) {
+				throw new Error(vscode.l10n.t('This Antigravity conversation is currently open in another process. Close it there and try again.'));
+			}
+			const withSubagents = /Matched 1 main conversation\(s\) and (\d+) subagent\(s\)/.exec(preview);
+			const expectedCount = withSubagents
+				? (new RegExp(`^\\s*${session.id}\\b`, 'm').test(preview) ? 1 + Number(withSubagents[1]) : 0)
+				: (preview.includes(session.id) && /Matched 1 conversation\(s\)/.test(preview) ? 1 : 0);
+			if (expectedCount < 1) {
+				throw new Error(vscode.l10n.t('Antigravity could not isolate this conversation for deletion.'));
+			}
+			const output = await capture(this.executable, ['--app_data_dir=' + dataDir, 'conversations', 'clean', '--yes', session.id], token, undefined, undefined, this.remoteTarget);
+			if (/Skipped \d+ conversation\(s\) that became active before deletion/i.test(output)) {
+				throw new Error(vscode.l10n.t('This Antigravity conversation is currently open in another process. Close it there and try again.'));
+			}
+			if (!new RegExp(`Deleted ${expectedCount} conversation\\(s\\)`).test(output) || /\b[1-9]\d*\s+conversation\(s\)\s+failed/i.test(output)) {
+				throw new Error(vscode.l10n.t('Antigravity did not confirm deletion of this conversation.'));
+			}
 		}
-		await this.closeSession(session.id);
 		this.knownSessions.delete(session.id);
-		if (this.remoteTarget) {
-			if (/^[0-9a-f-]+$/i.test(session.id)) {
-				const safeId = session.id;
-				const posixCleanup = [
-					`for root in "$HOME/.gemini/antigravity" "$HOME/.gemini/antigravity-cli" "$HOME/.antigravity"; do`,
-					`  [ -d "$root" ] || continue`,
-					`  rm -rf -- "$root/conversations/${safeId}.db" "$root/conversations/${safeId}.db-wal" "$root/conversations/${safeId}.db-shm" "$root/conversations/${safeId}.pb" "$root/brain/${safeId}" 2>/dev/null || true`,
-					`  if [ -f "$root/conversation_summaries.db" ]; then`,
-					`    if command -v sqlite3 >/dev/null 2>&1; then sqlite3 -bail "$root/conversation_summaries.db" "DELETE FROM conversation_summaries WHERE conversation_id = '${safeId}';" 2>/dev/null || true`,
-					`    elif command -v python3 >/dev/null 2>&1; then python3 -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute('DELETE FROM conversation_summaries WHERE conversation_id=?',(sys.argv[2],)); c.commit(); c.close()" "$root/conversation_summaries.db" '${safeId}' 2>/dev/null || true; fi`,
-					`  fi`,
-					`done`,
-				].join('\n');
-				const winCleanup = [
-					`$roots = @((Join-Path $env:USERPROFILE '.gemini\\antigravity'), (Join-Path $env:USERPROFILE '.gemini\\antigravity-cli'), (Join-Path $env:USERPROFILE '.antigravity'))`,
-					`foreach ($r in $roots) {`,
-					`  if (Test-Path -LiteralPath $r) {`,
-					`    Remove-Item -LiteralPath (Join-Path $r 'conversations\\${safeId}.db'), (Join-Path $r 'conversations\\${safeId}.db-wal'), (Join-Path $r 'conversations\\${safeId}.db-shm'), (Join-Path $r 'conversations\\${safeId}.pb'), (Join-Path $r 'brain\\${safeId}') -Recurse -Force -ErrorAction SilentlyContinue`,
-					`  }`,
-					`}`,
-				].join('; ');
-				await execRemoteShell(this.remoteTarget, posixCleanup, winCleanup, { timeoutMs: 12_000 }).catch(() => undefined);
-			}
-			return;
-		}
-		const isSafeId = /^[A-Za-z0-9_-][A-Za-z0-9._-]*$/.test(session.id) && !session.id.includes('..');
-		if (!isSafeId) { return; }
-		const sqliteBin = await this.resolveSqliteExecutable();
-		const sqliteEnv = stripAdeControlEnv(process.env);
-		for (const root of this.agyHomes()) {
-			const convBase = path.join(root, 'conversations', session.id);
-			await Promise.all([
-				fs.rm(`${convBase}.db`, { force: true, maxRetries: 3, retryDelay: 100 }),
-				fs.rm(`${convBase}.db-wal`, { force: true, maxRetries: 3, retryDelay: 100 }),
-				fs.rm(`${convBase}.db-shm`, { force: true, maxRetries: 3, retryDelay: 100 }),
-				fs.rm(path.join(root, 'brain', session.id), { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }),
-			]);
-			const dbPath = path.join(root, 'conversation_summaries.db');
-			if (/^[0-9a-f-]+$/i.test(session.id)) {
-				await execFile(sqliteBin, ['-cmd', '.timeout 3000', '-bail', dbPath, `DELETE FROM conversation_summaries WHERE conversation_id = '${session.id}';`], { windowsHide: true, env: sqliteEnv, timeout: 10_000, maxBuffer: 4 * 1024 * 1024 }).catch(() => { });
-			}
-			await Promise.all([
-				this.cleanJsonCacheFile(path.join(root, 'cache', 'conversation_metadata.json'), session.id),
-				this.cleanJsonCacheFile(path.join(root, 'cache', 'last_conversations.json'), session.id),
-			]);
-		}
 	}
 }
 
@@ -2514,14 +2616,9 @@ interface ClineHistoryItem {
 	};
 }
 
-interface ClineMessageBlock {
-	type?: string;
-	text?: string;
-}
-
 interface ClineStoredMessage {
 	role?: string;
-	content?: string | ClineMessageBlock[];
+	content?: string | AcpContentBlock[];
 }
 
 function unwrapClineUserInput(raw: string): string {
@@ -2606,7 +2703,7 @@ export class ClineRuntime extends AcpRuntime {
 		const updated = (item.updatedAt ? Date.parse(item.updatedAt) : undefined) || (item.endedAt ? Date.parse(item.endedAt) : undefined) || created;
 		const parentId = item.parentSessionId ?? item.metadata?.parentSessionId;
 		const cleanedPrompt = unwrapClineUserInput(item.prompt ?? '').trim();
-		const rawTitle = item.metadata?.title || cleanedPrompt;
+		const rawTitle = item.metadata?.title?.trim() || cleanedPrompt.split('\n')[0].slice(0, 100);
 		const fallbackCwd = this.remoteTarget
 			? (this.remoteTarget.remoteHome || (this.remoteTarget.os === 'windows' ? 'C:\\' : '/'))
 			: os.homedir();
@@ -2620,7 +2717,7 @@ export class ClineRuntime extends AcpRuntime {
 			parentId,
 			readOnly: !!item.isSubagent || !!parentId,
 			cwd: item.cwd || item.workspaceRoot || fallbackCwd,
-			label: rawTitle.split('\n')[0].slice(0, 100) || vscode.l10n.t('Cline Session {0}', item.sessionId.slice(0, 8)),
+			label: rawTitle || vscode.l10n.t('Cline Session {0}', item.sessionId.slice(0, 8)),
 			created: Number.isFinite(created) ? created : Date.now(),
 			updated: Number.isFinite(updated) ? updated : Date.now(),
 			file: item.messagesPath || fallbackFile,
@@ -2668,23 +2765,16 @@ export class ClineRuntime extends AcpRuntime {
 		for (const msg of messages) {
 			if (msg.role !== 'user' && msg.role !== 'assistant') { continue; }
 			if (msg.role === 'user') {
-				let text = '';
-				if (typeof msg.content === 'string') {
-					text = unwrapClineUserInput(msg.content);
-				} else if (Array.isArray(msg.content)) {
-					const tagged = msg.content.find(part => part.type === 'text' && typeof part.text === 'string' && /<user_input[^>]*>/.test(part.text));
-					if (tagged?.text) {
-						text = unwrapClineUserInput(tagged.text);
-					} else {
-						const hasToolResult = msg.content.some(part => part.type === 'tool_result');
-						if (!hasToolResult) {
-							text = unwrapClineUserInput(msg.content.filter(part => part.type === 'text' && typeof part.text === 'string').map(part => part.text ?? '').join('\n'));
-						}
-					}
-				}
-				if (text) {
-					entries.push({ id: `msg-${entries.length}`, role: 'user', text });
-				}
+				const parts = Array.isArray(msg.content) ? msg.content : [];
+				const texts = parts.flatMap(part => part.type === 'text' && typeof part.text === 'string' ? [part.text] : []);
+				const tagged = texts.filter(value => /<user_input[^>]*>/.test(value));
+				if (!tagged.length && parts.some(part => part.type === 'tool_result')) { continue; }
+				const text = tagged.length
+					? tagged.map(unwrapClineUserInput).join('\n')
+					: unwrapClineUserInput(typeof msg.content === 'string' ? msg.content : texts.join('\n'));
+				const entry: HistoryEntry = { id: `msg-${entries.length}`, role: 'user', text };
+				addAcpAttachments(entry, parts);
+				if (text || entry.images || entry.files) { entries.push(entry); }
 			} else {
 				const text = typeof msg.content === 'string'
 					? msg.content.trim()
@@ -2697,37 +2787,22 @@ export class ClineRuntime extends AcpRuntime {
 		return entries;
 	}
 
+	async rename(session: NativeSession, title: string, token: vscode.CancellationToken): Promise<void> {
+		if (session.unmaterialized) { throw new Error(vscode.l10n.t('This conversation has no native session yet.')); }
+		await capture(this.executable, ['history', 'update', '--session-id', session.id, `--title=${title}`], token, undefined, undefined, this.remoteTarget);
+		const saved = (await this.fetchHistoryItems(token)).find(item => item.sessionId === session.id);
+		if (!saved || saved.metadata?.title !== title) {
+			throw new Error(vscode.l10n.t('{0} did not save the conversation title.', this.name));
+		}
+		this.toNativeSession(saved);
+	}
+
 	async delete(session: NativeSession, token: vscode.CancellationToken): Promise<void> {
-		if (session.unmaterialized) {
-			this.knownSessions.delete(session.id);
-			return;
+		if (!session.unmaterialized) {
+			if (!/^[A-Za-z0-9_][A-Za-z0-9._-]*$/.test(session.id)) { throw new Error(vscode.l10n.t('Invalid Cline session ID.')); }
+			await this.closeSession(session.id);
+			await capture(this.executable, ['history', 'delete', '--session-id', session.id], token, undefined, undefined, this.remoteTarget);
 		}
-		await this.closeSession(session.id);
 		this.knownSessions.delete(session.id);
-		if (!session.provisional) {
-			try {
-				await capture(this.executable, ['history', 'delete', '--session-id', session.id], token, undefined, undefined, this.remoteTarget);
-			} catch (error) {
-				const message = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
-				if (!message.includes('not found') && !message.includes('does not exist') && !message.includes('no session')) {
-					throw error;
-				}
-			}
-		}
-		const isSafeSessionId = /^[A-Za-z0-9_-][A-Za-z0-9._-]*$/.test(session.id) && !session.id.includes('..');
-		if (!isSafeSessionId) {
-			return;
-		}
-		if (this.remoteTarget) {
-			const safeId = session.id;
-			await execRemoteShell(
-				this.remoteTarget,
-				`rm -rf -- "\${CLINE_DIR:-$HOME/.cline}/data/sessions/${safeId}"`,
-				`$h = if ($env:CLINE_DIR) { $env:CLINE_DIR } else { Join-Path $env:USERPROFILE '.cline' }; Remove-Item -LiteralPath (Join-Path $h ${psSingleQuote(`data\\sessions\\${safeId}`)}) -Recurse -Force -ErrorAction SilentlyContinue`,
-				{ timeoutMs: 12_000, token },
-			).catch(() => undefined);
-			return;
-		}
-		await fs.rm(path.join(this.clineDataDir(), 'sessions', session.id), { recursive: true, force: true });
 	}
 }

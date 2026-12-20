@@ -253,7 +253,7 @@ class SplitPane extends Disposable implements IGridView {
 		}));
 
 		this._register(dom.addDisposableListener(this.element, dom.EventType.KEY_DOWN, (e: KeyboardEvent) => {
-			if (this._reconnectBannerVisible && e.key === 'Enter') {
+			if (this._reconnectBannerVisible && e.key === 'Enter' && !this._reconnectBanner.contains(e.target as Node)) {
 				e.preventDefault();
 				e.stopPropagation();
 				this._triggerSshReconnect(false);
@@ -452,9 +452,11 @@ class SplitPane extends Disposable implements IGridView {
 	}
 
 	private _setReconnectBannerVisible(visible: boolean): void {
+		if (this._reconnectBannerVisible === visible) { return; }
 		this._reconnectBannerVisible = visible;
 		this._reconnectBanner.hidden = !visible;
 		this.element.classList.toggle('has-reconnect-banner', visible);
+		this.layout(this._lastWidth, this._lastHeight);
 	}
 
 	private _triggerSshReconnect(withTmuxResume: boolean): void {
@@ -573,7 +575,10 @@ class SplitPane extends Disposable implements IGridView {
 		}
 		this._pendingLayout = false;
 		const headerOffset = this._showHeader ? Constants.PaneHeaderHeight : 0;
-		const bodyHeight = Math.max(32, height - headerOffset);
+		// The SSH action row wraps in narrow panes. Use the space remaining
+		// after flex layout, and avoid measuring ordinary terminal resizes.
+		const bodyHeight = this._reconnectBannerVisible ? this._bodyElement.clientHeight : Math.max(32, height - headerOffset);
+		if (!bodyHeight) { return; }
 		this.instance.layout({ width, height: bodyHeight });
 	}
 

@@ -6,6 +6,7 @@
 import assert from 'assert';
 import sinon from 'sinon';
 import { $, append, registerWindow } from '../../../../base/browser/dom.js';
+import { registerPickerAnchor } from '../../../../base/browser/ui/contextview/contextview.js';
 import { ObjectTree } from '../../../../base/browser/ui/tree/objectTree.js';
 import { unthemedInboxStyles } from '../../../../base/browser/ui/inputbox/inputBox.js';
 import { unthemedButtonStyles } from '../../../../base/browser/ui/button/button.js';
@@ -660,6 +661,39 @@ suite('QuickInput', () => { // https://github.com/microsoft/vscode/issues/147543
 				inert: false,
 			},
 		});
+	});
+
+	test('constrains anchored pickers to their input across resizes and leaves global search unchanged', () => {
+		fixture.style.cssText = 'position:relative;width:840px;height:580px';
+		controller.layout({ width: 840, height: 580 }, 0);
+		const owner = append(fixture, $('div'));
+		const field = append(owner, $('div'));
+		field.style.cssText = 'position:absolute;right:14px;bottom:24px;width:285px;height:78px';
+		const button = append(field, $('button'));
+		store.add(registerPickerAnchor(owner, field));
+		const picker = store.add(controller.createQuickPick());
+		picker.anchor = button;
+		picker.anchorPosition = 'above';
+		picker.items = Array.from({ length: 20 }, (_, i) => ({ label: 'File ' + i }));
+		picker.show();
+		const popup = fixture.querySelector<HTMLElement>('.quick-input-widget')!;
+		const check = () => {
+			const input = field.getBoundingClientRect();
+			const menu = popup.getBoundingClientRect();
+			assert.ok(menu.left >= input.left - 1 && menu.right <= input.right + 1, JSON.stringify({ menu, input }));
+			assert.ok(Math.abs(input.top - menu.bottom - 6) <= 1, JSON.stringify({ menu, input }));
+			assert.ok(menu.width > 200 && menu.height > 100);
+		};
+		check();
+		field.style.width = '232px';
+		fixture.style.width = '720px';
+		controller.layout({ width: 720, height: 580 }, 0);
+		check();
+		picker.hide();
+		const global = store.add(controller.createQuickPick());
+		global.show();
+		assert.ok(popup.getBoundingClientRect().width > 380);
+		global.hide();
 	});
 
 	test('positions an anchored picker below its anchor when requested', () => {

@@ -133,6 +133,7 @@ export class SuggestController implements IEditorContribution {
 	get onWillInsertSuggestItem() { return this._onWillInsertSuggestItem.event; }
 
 	private _wantsForceRenderingAbove = false;
+	private _suggestAnchor?: HTMLElement;
 
 
 	constructor(
@@ -212,8 +213,8 @@ export class SuggestController implements IEditorContribution {
 				ctxCanResolve.set(Boolean(item.provider.resolveCompletionItem) || Boolean(item.completion.documentation) || item.completion.detail !== item.completion.label);
 			}));
 
-			if (this._wantsForceRenderingAbove) {
-				widget.forceRenderingAbove();
+			if (this._wantsForceRenderingAbove || this._suggestAnchor) {
+				widget.forceRenderingAbove(this._suggestAnchor);
 			}
 
 			return widget;
@@ -744,9 +745,10 @@ export class SuggestController implements IEditorContribution {
 		this.widget.value.resetPersistedSize();
 	}
 
-	forceRenderingAbove() {
+	forceRenderingAbove(anchor?: HTMLElement) {
+		this._suggestAnchor = anchor ?? this._suggestAnchor;
 		if (this.widget.isInitialized) {
-			this.widget.value.forceRenderingAbove();
+			this.widget.value.forceRenderingAbove(this._suggestAnchor);
 		} else {
 			// Defer this until the widget is created
 			this._wantsForceRenderingAbove = true;

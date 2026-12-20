@@ -146,7 +146,7 @@ suite('Workbench shell, working sets and context drop', () => {
 		assert.deepStrictEqual(groupKeys, ['pinned', 'today', 'week', 'older']);
 	});
 
-	test('ensureComfortableIdeAuxiliaryBarWidth expands cramped width to 420px, clamps to 45% on narrow windows, and preserves wider widths', () => {
+	test('ensureComfortableIdeAuxiliaryBarWidth expands cramped width to 320px, clamps to 45% on narrow windows, and preserves default and wider widths', () => {
 		const resizes: Array<{ part: Parts; dx: number; dy: number }> = [];
 		const makeLayout = (width: number, windowWidth: number, visible = true) => ({
 			mainContainerDimension: { width: windowWidth, height: 900 },
@@ -155,16 +155,19 @@ suite('Workbench shell, working sets and context drop', () => {
 			resizePart: (part: Parts, dx: number, dy: number) => resizes.push({ part, dx, dy }),
 		}) as unknown as IWorkbenchLayoutService;
 
-		assert.strictEqual(ensureComfortableIdeAuxiliaryBarWidth(makeLayout(300, 1440)), true);
-		assert.deepStrictEqual(resizes.pop(), { part: Parts.AUXILIARYBAR_PART, dx: 120, dy: 0 });
+		assert.strictEqual(ensureComfortableIdeAuxiliaryBarWidth(makeLayout(240, 1440)), true);
+		assert.deepStrictEqual(resizes.pop(), { part: Parts.AUXILIARYBAR_PART, dx: 80, dy: 0 });
 
-		assert.strictEqual(ensureComfortableIdeAuxiliaryBarWidth(makeLayout(300, 800)), true);
-		assert.deepStrictEqual(resizes.pop(), { part: Parts.AUXILIARYBAR_PART, dx: 60, dy: 0 });
+		assert.strictEqual(ensureComfortableIdeAuxiliaryBarWidth(makeLayout(240, 600)), true);
+		assert.deepStrictEqual(resizes.pop(), { part: Parts.AUXILIARYBAR_PART, dx: 30, dy: 0 });
+
+		assert.strictEqual(ensureComfortableIdeAuxiliaryBarWidth(makeLayout(320, 1440)), false);
+		assert.strictEqual(resizes.length, 0);
 
 		assert.strictEqual(ensureComfortableIdeAuxiliaryBarWidth(makeLayout(520, 1440)), false);
 		assert.strictEqual(resizes.length, 0);
 
-		assert.strictEqual(ensureComfortableIdeAuxiliaryBarWidth(makeLayout(300, 1440, false)), false);
+		assert.strictEqual(ensureComfortableIdeAuxiliaryBarWidth(makeLayout(240, 1440, false)), false);
 		assert.strictEqual(resizes.length, 0);
 	});
 
@@ -479,6 +482,10 @@ suite('Workbench shell, working sets and context drop', () => {
 			computeVerticalCardDragLayout(cards, 1, 100),
 			{ toIndex: 1, shifts: [0, 0, 0, 0], targetOffsetY: 0 },
 		);
+
+		// Pointer movement is clamped at the first and last card centers.
+		assert.strictEqual(computeVerticalCardDragLayout(cards, 3, cards[0].centerY).toIndex, 0);
+		assert.strictEqual(computeVerticalCardDragLayout(cards, 0, cards[3].centerY).toIndex, 3);
 
 		// 2. Drag down across one sibling (s-1 past s-2 -> toIndex=1, s-2 shifts up by -46)
 		assert.deepStrictEqual(

@@ -5,6 +5,7 @@
 
 import { decodeBase64, VSBuffer } from '../../../../base/common/buffer.js';
 import { joinPath } from '../../../../base/common/resources.js';
+import { generateUuid } from '../../../../base/common/uuid.js';
 import { URI } from '../../../../base/common/uri.js';
 import { IFileService } from '../../../../platform/files/common/files.js';
 import { ILogService } from '../../../../platform/log/common/log.js';
@@ -118,7 +119,7 @@ export async function createFileForMedia(fileService: IFileService, imagesFolder
 	}
 
 	const ext = mimeType.split('/')[1] || 'png';
-	const filename = `image-${Date.now()}.${ext}`;
+	const filename = `image-${Date.now()}.${generateUuid()}.${ext}`;
 	const fileUri = joinPath(imagesFolder, filename);
 
 	const buffer = VSBuffer.wrap(dataTransfer);

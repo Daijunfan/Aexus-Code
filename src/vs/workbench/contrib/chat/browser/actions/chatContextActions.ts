@@ -29,7 +29,9 @@ import { IKeybindingService } from '../../../../../platform/keybinding/common/ke
 import { KeybindingWeight } from '../../../../../platform/keybinding/common/keybindingsRegistry.js';
 import { IListService } from '../../../../../platform/list/browser/listService.js';
 import { ILogService } from '../../../../../platform/log/common/log.js';
-import { AnythingQuickAccessProviderRunOptions } from '../../../../../platform/quickinput/common/quickAccess.js';
+import { dirname, isEqualOrParent, relativePath } from '../../../../../base/common/resources.js';
+import { ISearchService, QueryType } from '../../../../services/search/common/search.js';
+import { IAnythingQuickAccessProviderRunOptions } from '../../../search/common/search.js';
 import { IQuickInputService, IQuickPickItem, IQuickPickItemWithResource, QuickPickItem } from '../../../../../platform/quickinput/common/quickInput.js';
 import { resolveCommandsContext } from '../../../../browser/parts/editor/editorCommandsContext.js';
 import { ResourceContextKey } from '../../../../common/contextkeys.js';
@@ -47,7 +49,7 @@ import { ChatContextKeys } from '../../common/actions/chatContextKeys.js';
 import { IChatRequestVariableEntry, OmittedState } from '../../common/attachments/chatVariableEntries.js';
 import { CHAT_ATTACH_CONTEXT_ACTION_ID, ChatAgentLocation, isSupportedChatFileScheme } from '../../common/constants.js';
 import { IChatWidget, IChatWidgetService, IQuickChatService } from '../chat.js';
-import { IChatContextPickerItem, IChatContextPickService, IChatContextValueItem, isChatContextPickerPickItem } from '../attachments/chatContextPickService.js';
+import { getAttachmentProject, IChatContextPickerItem, IChatContextPickService, IChatContextValueItem, isChatContextPickerPickItem } from '../attachments/chatContextPickService.js';
 import { IChatExecuteActionContext } from './chatExecuteActions.js';
 import { IChatAttachmentResolveService } from '../attachments/chatAttachmentResolveService.js';
 import { isQuickChat } from '../widget/chatWidget.js';
@@ -547,6 +549,7 @@ export class AttachContextAction extends Action2 {
 			return;
 		}
 
+		const project = getAttachmentProject(widget, instantiationService);
 		const quickPickItems: IContextPickItemItem[] = [];
 
 		for (const item of contextPickService.items) {
@@ -564,18 +567,26 @@ export class AttachContextAction extends Action2 {
 			});
 		}
 
-		instantiationService.invokeFunction(this._show.bind(this), widget, quickPickItems, context?.placeholder, anchor);
+		instantiationService.invokeFunction(this._show.bind(this), widget, quickPickItems, context?.placeholder, anchor, undefined, await project);
 	}
 
-	private _show(accessor: ServicesAccessor, widget: IChatWidget, additionPicks: IContextPickItemItem[] | undefined, placeholder?: string, anchor?: HTMLElement, quickInputServiceOverride?: IQuickInputService) {
+	private _show(accessor: ServicesAccessor, widget: IChatWidget, additionPicks: IContextPickItemItem[] | undefined, placeholder?: string, anchor?: HTMLElement, quickInputServiceOverride?: IQuickInputService, project?: URI) {
 		const quickInputService = quickInputServiceOverride ?? accessor.get(IQuickInputService);
 		const quickChatService = accessor.get(IQuickChatService);
 		const instantiationService = accessor.get(IInstantiationService);
 		const commandService = accessor.get(ICommandService);
 
-		const providerOptions: AnythingQuickAccessProviderRunOptions = {
+		const search = project?.scheme === Schemas.file ? accessor.get(ISearchService) : undefined;
+		const providerOptions: IAnythingQuickAccessProviderRunOptions = {
+			fileSearchDelegate: project ? {
+				search: (filePattern, token) => search
+					? search.fileSearch({ type: QueryType.File, folderQueries: [{ folder: project }], filePattern, sortByScore: true, maxResults: 100 }, token)
+					: Promise.resolve({ results: [], messages: [] }),
+				getItemDescription: file => relativePath(project, dirname(file)) || undefined,
+			} : undefined,
 			filter: (pick) => {
 				if (isIQuickPickItemWithResource(pick) && pick.resource) {
+					if (project && !isEqualOrParent(pick.resource, project)) { return false; }
 					return instantiationService.invokeFunction(accessor => isSupportedChatFileScheme(accessor, pick.resource!.scheme));
 				}
 				return true;
@@ -595,7 +606,7 @@ export class AttachContextAction extends Action2 {
 
 					if (!isDone) {
 						// restart picker when sub-picker didn't return anything
-						instantiationService.invokeFunction(this._show.bind(this), widget, additionPicks, placeholder, anchor, quickInputServiceOverride);
+						instantiationService.invokeFunction(this._show.bind(this), widget, additionPicks, placeholder, anchor, quickInputServiceOverride, project);
 						return;
 					}
 

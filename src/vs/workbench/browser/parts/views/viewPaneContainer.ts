@@ -52,6 +52,8 @@ MenuRegistry.appendMenuItem(MenuId.ViewContainerTitle, {
 
 export interface IViewPaneContainerOptions extends IPaneViewOptions {
 	mergeViewWithContainerWhenSingleView: boolean;
+	/** Align the bottom of a full-height view with the adjacent editor. */
+	readonly alignWithEditor?: boolean;
 }
 
 interface IViewPaneItem {
@@ -634,7 +636,7 @@ export class ViewPaneContainer<MementoType extends object = object> extends Comp
 			// border so the visible gap lines up with the horizontal margins.
 			// Exception: when the panel is at the TOP, its bottom faces the editor
 			// card, so the tighter inner card gap is sufficient.
-			const bottomGap = !this.layoutService.isFloatingPanelsEnabled() ? 0
+			const bottomGap = this.options.alignWithEditor || !this.layoutService.isFloatingPanelsEnabled() ? 0
 				: (this.viewDescriptorService.getViewContainerLocation(this.viewContainer) === ViewContainerLocation.Panel
 					&& this.layoutService.getPanelPosition() === Position.TOP) ? 1
 					: getFloatingPanelMargin(this.layoutService) + 1;

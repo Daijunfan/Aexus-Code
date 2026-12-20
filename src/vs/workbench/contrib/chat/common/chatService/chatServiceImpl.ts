@@ -11,6 +11,7 @@ import { IStringDictionary } from '../../../../../base/common/collections.js';
 import { toErrorMessage } from '../../../../../base/common/errorMessage.js';
 import { BugIndicatingError, CancellationError, ErrorNoTelemetry, isCancellationError, onUnexpectedError } from '../../../../../base/common/errors.js';
 import { Emitter, Event } from '../../../../../base/common/event.js';
+import { encodeBase64, VSBuffer } from '../../../../../base/common/buffer.js';
 import { MarkdownString } from '../../../../../base/common/htmlContent.js';
 import { Iterable } from '../../../../../base/common/iterator.js';
 import { Disposable, DisposableResourceMap, DisposableStore, IDisposable, MutableDisposable, toDisposable } from '../../../../../base/common/lifecycle.js';
@@ -29,6 +30,7 @@ import { localize } from '../../../../../nls.js';
 import { IConfigurationService } from '../../../../../platform/configuration/common/configuration.js';
 import { ICommandService } from '../../../../../platform/commands/common/commands.js';
 import { IInstantiationService } from '../../../../../platform/instantiation/common/instantiation.js';
+import { INotificationService } from '../../../../../platform/notification/common/notification.js';
 import { ILogService } from '../../../../../platform/log/common/log.js';
 import { Progress } from '../../../../../platform/progress/common/progress.js';
 import { IStorageService, StorageScope, StorageTarget } from '../../../../../platform/storage/common/storage.js';
@@ -242,6 +244,7 @@ export class ChatService extends Disposable implements IChatService {
 
 	private readonly _sessionModels: ChatModelStore;
 	private readonly _pendingRequests = this._register(new DisposableResourceMap<CancellableRequest>());
+	private readonly steeringCodexRequests = new Set<string>();
 	private readonly _queuedRequestDeferreds = new Map<string, DeferredPromise<ChatSendResult>>();
 	/** Pending requests that are synthetic streamed-turn trackers (not real in-flight requests). */
 	private readonly _syntheticPendingRequests = new WeakSet<CancellableRequest>();
@@ -1594,9 +1597,14 @@ export class ChatService extends Disposable implements IChatService {
 		const deferred = new DeferredPromise<ChatSendResult>();
 		this._queuedRequestDeferreds.set(requestModel.id, deferred);
 
-		model.addPendingRequest(requestModel, options.queue ?? ChatRequestQueueKind.Queued, { ...options, queue: undefined });
+		const steerNow = sessionResource.scheme === 'aexus-codex' && options.queue === ChatRequestQueueKind.Steering
+			&& !options.isSystemInitiated && !options.pauseQueue && !!model.lastRequest?.response?.isInProgress;
+		const kind = steerNow ? ChatRequestQueueKind.Queued : options.queue ?? ChatRequestQueueKind.Queued;
+		model.addPendingRequest(requestModel, kind, { ...options, queue: undefined });
 
-		if (options.queue === ChatRequestQueueKind.Steering) {
+		if (steerNow) {
+			void this.sendPendingRequestImmediately(sessionResource, requestModel.id);
+		} else if (options.queue === ChatRequestQueueKind.Steering) {
 			this.setYieldRequested(sessionResource);
 		}
 
@@ -2478,7 +2486,9 @@ export class ChatService extends Disposable implements IChatService {
 	 * Multiple consecutive steering requests are combined into a single request.
 	 */
 	private processNextPendingRequest(model: ChatModel): void {
-		if (model.isInputBlocked.get()) {
+		// A turn can complete before the acknowledgement for turn/steer arrives.
+		// Never drain an in-flight follow-up into a second turn.
+		if (model.isInputBlocked.get() || model.getPendingRequests().some(p => this.steeringCodexRequests.has(p.request.id))) {
 			return;
 		}
 		// Agent host sessions delegate queue management to the server.
@@ -2828,7 +2838,23 @@ export class ChatService extends Disposable implements IChatService {
 		}
 	}
 
+	editPendingRequest(sessionResource: URI, requestId: string, message: string): void {
+		const model = this._sessionModels.get(sessionResource);
+		if (!model || !message.trim() || this.steeringCodexRequests.has(requestId)) { return; }
+		model.replacePendingRequests(model.getPendingRequests().map(entry => {
+			if (entry.request.id !== requestId || entry.request.message.text === message) { return entry; }
+			const { request, sendOptions } = entry;
+			const parsed = this.parseChatRequest(sessionResource, message, sendOptions.location ?? model.initialLocation, sendOptions);
+			return { ...entry, request: new ChatRequestModel({
+				session: model, message: parsed, variableData: request.variableData, attachedContext: request.attachedContext,
+				timestamp: request.timestamp, modeInfo: request.modeInfo, modelId: request.modelId,
+				restoredId: request.id, version: request.version + 1,
+			}) };
+		}));
+	}
+
 	removePendingRequest(sessionResource: URI, requestId: string): void {
+		if (this.steeringCodexRequests.has(requestId)) { return; }
 		const model = this._sessionModels.get(sessionResource) as ChatModel | undefined;
 		if (model) {
 			model.removePendingRequest(requestId);
@@ -2996,6 +3022,38 @@ export class ChatService extends Disposable implements IChatService {
 		}
 	}
 
+	private async steerCodexRequest(model: ChatModel, target: IChatPendingRequest, active: ChatRequestModel): Promise<void> {
+		const request = target.request;
+		if (this.steeringCodexRequests.has(request.id)) { return; }
+		this.steeringCodexRequests.add(request.id);
+		try {
+			const refs = request.variableData.variables.map(variable => {
+				if (variable.kind === 'image' && variable.value instanceof Uint8Array) {
+					return { id: variable.id, name: variable.name, mimeType: variable.mimeType ?? 'image/png',
+						image: encodeBase64(VSBuffer.wrap(variable.value)) };
+				}
+				return { id: variable.id, name: variable.name, value: IChatRequestVariableEntry.toUri(variable) };
+			});
+			const accepted = await this.commandService.executeCommand<boolean>('aexus.agentEngines.steer', model.sessionResource, request.message.text, refs);
+			if (!accepted) { throw new Error(localize('codexTurnUnavailable', "Codex has no active turn ready to steer.")); }
+			this.consumePendingRequest(model.sessionResource, request.id, active.id);
+			model.removePendingRequest(request.id);
+			if (active.response?.isInProgress) {
+				const label = request.message.text || request.variableData.variables.map(v => v.name).join(', ');
+				model.acceptResponseProgress(active, { kind: 'info', content: new MarkdownString(), steeringMessage: label });
+			}
+		} catch (error) {
+			if (model.getPendingRequests().some(p => p.request.id === request.id)) {
+				const reason = error instanceof Error ? error.message : String(error);
+				this.instantiationService.invokeFunction(a => a.get(INotificationService)).warn(
+					localize('codexSteerFailed', "Could not steer Codex. The message is still queued. {0}", reason));
+			}
+		} finally {
+			this.steeringCodexRequests.delete(request.id);
+			if (!this._pendingRequests.has(model.sessionResource)) { this.processPendingRequests(model.sessionResource); }
+		}
+	}
+
 	async sendPendingRequestImmediately(sessionResource: URI, requestId: string): Promise<void> {
 		const model = this._sessionModels.get(sessionResource) as ChatModel | undefined;
 		if (!model || model.isInputBlocked.get()) {
@@ -3005,6 +3063,16 @@ export class ChatService extends Disposable implements IChatService {
 		const pendingRequests = model.getPendingRequests();
 		const target = pendingRequests.find(r => r.request.id === requestId);
 		if (!target) {
+			return;
+		}
+
+		if (sessionResource.scheme === 'aexus-codex' && !target.sendOptions.isSystemInitiated) {
+			const active = model.lastRequest;
+			if (active?.response?.isInProgress) {
+				await this.steerCodexRequest(model, target, active);
+			} else {
+				this.processPendingRequests(sessionResource);
+			}
 			return;
 		}
 

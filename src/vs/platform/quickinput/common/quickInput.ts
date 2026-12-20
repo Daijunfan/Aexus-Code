@@ -213,10 +213,11 @@ export interface IPickOptions<T extends IQuickPickItem> {
 
 	/**
 	 * Placement of the quick input relative to {@link anchor}.
+	 * `'inside'` keeps the picker within the supplied panel element.
 	 * `'overlay'` positions the input box directly on top of the anchor (which must be an HTMLElement)
 	 * and auto-sizes its width to match. Defaults to `'above'`.
 	 */
-	anchorPosition?: 'above' | 'below' | 'overlay';
+	anchorPosition?: 'above' | 'below' | 'overlay' | 'inside';
 
 	onKeyMods?: (keyMods: IKeyMods) => void;
 	onDidFocus?: (entry: T) => void;
@@ -273,10 +274,11 @@ export interface IInputOptions {
 
 	/**
 	 * Placement of the quick input relative to {@link anchor}.
+	 * `'inside'` keeps the picker within the supplied panel element.
 	 * `'overlay'` positions the input box directly on top of the anchor (which must be an HTMLElement)
 	 * and auto-sizes its width to match. Defaults to `'above'`.
 	 */
-	anchorPosition?: 'above' | 'overlay';
+	anchorPosition?: 'above' | 'overlay' | 'inside';
 }
 
 export enum QuickInputHideReason {
@@ -392,10 +394,11 @@ export interface IQuickInput extends IDisposable {
 
 	/**
 	 * Placement of the quick input relative to {@link anchor}.
+	 * `'inside'` keeps the picker within the supplied panel element.
 	 * `'overlay'` positions the input box directly on top of the anchor (which must be an HTMLElement)
 	 * and auto-sizes its width to match. Defaults to `'above'`.
 	 */
-	anchorPosition?: 'above' | 'below' | 'overlay';
+	anchorPosition?: 'above' | 'below' | 'overlay' | 'inside';
 
 	/**
 	 * Shows the quick input.

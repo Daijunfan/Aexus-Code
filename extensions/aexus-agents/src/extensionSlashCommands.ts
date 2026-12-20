@@ -322,7 +322,7 @@ export function createSlashCommandHandlers(deps: SlashCommandHandlerDeps) {
 		const eng = resolvedEng?.engine;
 		if (eng?.executeCommand) {
 			const normalizedRuntimeCmd = cmd === 'smol' ? 'compact' : cmd;
-			const handledByRuntime = await eng.executeCommand(record, normalizedRuntimeCmd, argText, stream, token, toSendOptions(cfg, {}));
+			const handledByRuntime = await eng.executeCommand(record, normalizedRuntimeCmd, argText, stream, token, toSendOptions(engineType, cfg, {}));
 			if (handledByRuntime) {
 				await deps.save();
 				return true;

@@ -12,6 +12,7 @@ import { combinedDisposable } from '../../../base/common/lifecycle.js';
 import { Schemas, matchesScheme } from '../../../base/common/network.js';
 import Severity from '../../../base/common/severity.js';
 import { URI } from '../../../base/common/uri.js';
+import { isKnownCodingAgentId } from '../../services/extensions/common/codingAgentExtensions.js';
 import { TextEditorCursorStyle } from '../../../editor/common/config/editorOptions.js';
 import { score, targetsNotebooks } from '../../../editor/common/languageSelector.js';
 import * as languageConfiguration from '../../../editor/common/languages/languageConfiguration.js';
@@ -250,7 +251,7 @@ export function createApiFactoryAndRegisterActors(accessor: ServicesAccessor): I
 	const extHostWebviews = rpcProtocol.set(ExtHostContext.ExtHostWebviews, new ExtHostWebviews(rpcProtocol, initData.remote, extHostWorkspace, extHostLogService, extHostApiDeprecation));
 	const extHostWebviewPanels = rpcProtocol.set(ExtHostContext.ExtHostWebviewPanels, new ExtHostWebviewPanels(rpcProtocol, extHostWebviews, extHostWorkspace));
 	const extHostCustomEditors = rpcProtocol.set(ExtHostContext.ExtHostCustomEditors, new ExtHostCustomEditors(rpcProtocol, extHostDocuments, extensionStoragePaths, extHostWebviews, extHostWebviewPanels));
-	const extHostWebviewViews = rpcProtocol.set(ExtHostContext.ExtHostWebviewViews, new ExtHostWebviewViews(rpcProtocol, extHostWebviews));
+	const extHostWebviewViews = rpcProtocol.set(ExtHostContext.ExtHostWebviewViews, new ExtHostWebviewViews(rpcProtocol, extHostWebviews, extHostStorage, extHostConfiguration));
 	const extHostTesting = rpcProtocol.set(ExtHostContext.ExtHostTesting, accessor.get(IExtHostTesting));
 	const extHostUriOpeners = rpcProtocol.set(ExtHostContext.ExtHostUriOpeners, new ExtHostUriOpeners(rpcProtocol));
 	const extHostProfileContentHandlers = rpcProtocol.set(ExtHostContext.ExtHostProfileContentHandlers, new ExtHostProfileContentHandlers(rpcProtocol));
@@ -414,6 +415,20 @@ export function createApiFactoryAndRegisterActors(accessor: ServicesAccessor): I
 				}, undefined, undefined, extension);
 			},
 			executeCommand<T>(id: string, ...args: unknown[]): Thenable<T> {
+				// Route the extension's Open Chat action to the owning editor. The
+				// editor itself calls the original command via ICommandService.
+				if (id === 'antigravity.openConversation' && extension.identifier.value.toLowerCase() === 'google.google-antigravity'
+					&& initData.uiKind === UIKind.Desktop && !initData.remote.isRemote && typeof args[0] === 'string' && args[0]) {
+					return extHostCommands.executeCommand<T>('_aexus.openAntigravityConversation', args[0]);
+				}
+				// A native agent sees a single project even when its host has many roots.
+				// Scope its implicit folder switch to that project. Explicit window options
+				// and workspace-file opens keep VS Code's normal behavior.
+				if (id === 'vscode.openFolder' && args.length === 1 && URI.isUri(args[0]) && args[0].scheme === Schemas.file
+					&& !args[0].path.toLowerCase().endsWith('.code-workspace') && isKnownCodingAgentId(extension.identifier)
+					&& (extHostWorkspace.getWorkspaceFolders()?.length ?? 0) > 1) {
+					return extHostCommands.executeCommand<T>('_aexus.switchAgentProject', extension.identifier.value, args[0]);
+				}
 				return extHostCommands.executeCommand<T>(id, ...args);
 			},
 			getCommands(filterInternal: boolean = false): Thenable<string[]> {

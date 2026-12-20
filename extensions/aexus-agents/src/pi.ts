@@ -28,16 +28,21 @@ import {
 import { readPiModelsJson, readPiSettings, sortThinkingLevels } from './capabilities';
 import { resolvePiThinkingLevelForModel } from './engineAdapterHelpers';
 import { LineByteAccumulator } from './lineByteAccumulator';
-import { SHARED_PURE_SCOPE_KEY, createTurnInterimUsageTracker, EngineAttachment, EngineRuntime, EngineRuntimeCapabilities, EngineSendOptions, EngineTurnTokenUsage, emitThinkingProgress, getConfiguredEngineTurnTimeoutMs, HistoryEntry, isAutonomousModeEnabled, NativeSession, prepareAgentChildEnv, prepareRemoteAgentChildEnv, raceWithCancellation, REMOTE_REATTACH_BACKOFFS_MS, spawnEngine, stopEngine, stopEngineWithFallback, waitForBackoffOrResume, withTimeout } from './runtime';
+import { SHARED_PURE_SCOPE_KEY, createTurnInterimUsageTracker, createTurnWorkReporter, EngineAttachment, EngineRuntime, EngineRuntimeCapabilities, EngineSendOptions, EngineTurnTokenUsage, emitThinkingProgress, getConfiguredEngineTurnTimeoutMs, HistoryEntry, isAutonomousModeEnabled, NativeSession, prepareAgentChildEnv, prepareRemoteAgentChildEnv, raceWithCancellation, REMOTE_REATTACH_BACKOFFS_MS, spawnEngine, stopEngine, stopEngineWithFallback, waitForBackoffOrResume, withTimeout, verifyNativeHistoryFile } from './runtime';
 import { createMultiStepTurnUsageAccumulator, normalizeProviderTokenUsage } from './usageTracker';
 
 interface PiContentPart {
 	type?: string;
 	text?: string;
+	mimeType?: string;
+	data?: string;
 }
 
 interface PiEntry {
 	type: string;
+	provider?: string;
+	modelId?: string;
+	thinkingLevel?: string;
 	id?: string;
 	parentId?: string | null;
 	cwd?: string;
@@ -51,6 +56,26 @@ interface PiEntry {
 	};
 }
 
+// Pi appends session_info after the messages. Never stop at the first user prompt
+// when resolving the most recent name, including an explicit clear.
+async function readPiTitle(file: string, size: number, fallback?: string): Promise<string | undefined> {
+	const length = Math.min(size, 128 * 1024);
+	const handle = await fs.open(file, 'r');
+	try {
+		const buffer = Buffer.allocUnsafe(length);
+		const { bytesRead } = await handle.read(buffer, 0, length, size - length);
+		const tail = buffer.subarray(0, bytesRead);
+		if (!tail.includes('"session_info"')) { return fallback; }
+		for (const line of tail.toString('utf8').split('\n').reverse()) {
+			if (!line.includes('"session_info"')) { continue; }
+			let entry: PiEntry;
+			try { entry = JSON.parse(line); } catch { continue; }
+			if (entry.type === 'session_info') { return entry.name?.trim(); }
+		}
+		return fallback;
+	} finally { await handle.close(); }
+}
+
 interface PiRpcPacket {
 	type?: string;
 	id?: string;
@@ -61,6 +86,8 @@ interface PiRpcPacket {
 	is_error?: boolean;
 	exitCode?: number;
 	toolCallId?: string;
+	partialResult?: unknown;
+	result?: unknown;
 	data?: Record<string, unknown>;
 	name?: string;
 	toolName?: string;
@@ -70,7 +97,7 @@ interface PiRpcPacket {
 	placeholder?: string;
 	prefill?: string;
 	options?: string[];
-	messages?: { role?: string; usage?: unknown; model?: string; provider?: string; stopReason?: string; errorMessage?: string }[];
+	messages?: { id?: string; role?: string; usage?: unknown; model?: string; provider?: string; stopReason?: string; errorMessage?: string }[];
 	finalError?: string;
 	assistantMessageEvent?: {
 		type?: string;
@@ -84,6 +111,18 @@ interface PiRpcPacket {
 
 function extractPiTurnUsage(value: unknown): EngineTurnTokenUsage | undefined {
 	return normalizeProviderTokenUsage(value);
+}
+
+function reportPiWork(packet: PiRpcPacket, work: ReturnType<typeof createTurnWorkReporter>): void {
+	const event = packet.assistantMessageEvent;
+	if (packet.type === 'auto_retry_start') {
+		work.pause();
+	} else if (packet.type === 'tool_execution_start' || (packet.type === 'tool_execution_update' && packet.partialResult)
+		|| (packet.type === 'tool_execution_end' && packet.result)
+		|| packet.type === 'auto_compaction_start'
+		|| (packet.type === 'message_update' && event?.delta && (event.type === 'text_delta' || event.type === 'thinking_delta' || event.type === 'toolcall_delta'))) {
+		work.progress();
+	}
 }
 
 interface PiModelInfo { id: string; name: string; description?: string }
@@ -304,9 +343,22 @@ function piMessageText(content: string | PiContentPart[] | undefined): string {
 		return content;
 	}
 	if (Array.isArray(content)) {
-		return content.filter(part => part.type === 'text' && typeof part.text === 'string').map(part => part.text ?? '').join('\n');
+		const text = content.filter(part => part.type === 'text' && typeof part.text === 'string').map(part => part.text ?? '').join('\n');
+		// Pi appends conversion and resize hints to the text block before saving the prompt.
+		const offset = text.lastIndexOf('\n\n');
+		if (offset >= 0 && content.some(part => part.type === 'image') && text.slice(offset + 2).split('\n').every(line =>
+			/^\[Image converted from image\/[\w.+-]+ to image\/[\w.+-]+\.\]$/.test(line)
+			|| /^\[Image: original \d+x\d+, displayed at \d+x\d+\. Multiply coordinates by \d+\.\d+ to map to original image\.\]$/.test(line))) {
+			return text.slice(0, offset);
+		}
+		return text;
 	}
 	return '';
+}
+
+function piImages(content: PiContentPart[]): string[] {
+	return content.filter(part => part.type === 'image' && part.mimeType?.startsWith('image/') && part.data)
+		.map(part => `data:${part.mimeType};base64,${part.data}`);
 }
 
 export { encodePiProjectSlug };
@@ -393,7 +445,7 @@ export class PiRuntime implements EngineRuntime {
 	private readonly syntheticHistoryBySession = new Map<string, HistoryEntry[]>();
 
 	private appendSyntheticHistory(sessionId: string, entry: HistoryEntry): void {
-		if (!entry.text.trim()) {
+		if (!entry.text.trim() && !entry.images?.length) {
 			return;
 		}
 		let list = this.syntheticHistoryBySession.get(sessionId);
@@ -1071,7 +1123,7 @@ export class PiRuntime implements EngineRuntime {
 		return path.join(agentDir, 'sessions');
 	}
 
-	private parseSessionHistoryContent(content: string): HistoryEntry[] {
+	private parseSessionHistoryContent(content: string, session: NativeSession): HistoryEntry[] {
 		const byId = new Map<string, PiEntry>();
 		const ordered: PiEntry[] = [];
 		for (const rawLine of content.split('\n')) {
@@ -1107,12 +1159,18 @@ export class PiRuntime implements EngineRuntime {
 
 		const history: HistoryEntry[] = [];
 		for (const entry of branch) {
+			if (entry.type === 'model_change' && entry.modelId) {
+				session.lastModel = entry.provider && !entry.modelId.includes('/') ? `${entry.provider}/${entry.modelId}` : entry.modelId;
+			}
+			if (entry.type === 'thinking_level_change' && entry.thinkingLevel) { session.lastThinking = entry.thinkingLevel; }
 			if (entry.type !== 'message') { continue; }
 			const role = entry.message?.role;
 			if (role !== 'user' && role !== 'assistant') { continue; }
-			const text = piMessageText(entry.message?.content).trim();
-			if (text) {
-				history.push({ id: entry.id, role, text });
+			const content = entry.message?.content;
+			const text = piMessageText(content).trim();
+			const images = role === 'user' && Array.isArray(content) ? piImages(content) : [];
+			if (text || images.length) {
+				history.push({ id: entry.id, role, text, ...(images.length ? { images } : {}) });
 			}
 		}
 		return history;
@@ -1189,7 +1247,7 @@ export class PiRuntime implements EngineRuntime {
 			`                    sid = str(ev["id"])`,
 			`                    if ev.get("cwd"): cwd = str(ev["cwd"])`,
 			`                    if isinstance(ev.get("timestamp"), str): created_ts = ev["timestamp"]`,
-			`                elif t == "session_info" and isinstance(ev.get("name"), str) and ev["name"].strip():`,
+			`                elif t == "session_info" and isinstance(ev.get("name"), str):`,
 			`                    sname = ev["name"].strip()`,
 			`                elif not raw_user and t == "message":`,
 			`                    msg = ev.get("message")`,
@@ -1206,7 +1264,7 @@ export class PiRuntime implements EngineRuntime {
 			`                        if b'"session_info"' not in raw: continue`,
 			`                        try: ev = json.loads(raw.decode("utf-8", "replace"))`,
 			`                        except Exception: continue`,
-			`                        if isinstance(ev, dict) and ev.get("type") == "session_info" and isinstance(ev.get("name"), str) and ev["name"].strip():`,
+			`                        if isinstance(ev, dict) and ev.get("type") == "session_info" and isinstance(ev.get("name"), str):`,
 			`                            sname = ev["name"].strip()`,
 			`    except OSError: continue`,
 			`    eff_cwd = (canonical_cwd if (in_target_slug and canonical_cwd) else cwd)`,
@@ -1229,6 +1287,7 @@ export class PiRuntime implements EngineRuntime {
 			`  [ -f "$f" ] || continue`,
 			`  printf '__AEX_PI_F__\\t%s\\t%s\\n' "$m" "$f"`,
 			`  head -n 60 -- "$f" 2>/dev/null || true`,
+			`  tail -c 131072 -- "$f" | grep -F '"session_info"' || true`,
 			`done`,
 		].join('\n');
 		const winSlugFilter = targetSlugs.length > 0
@@ -1242,6 +1301,7 @@ export class PiRuntime implements EngineRuntime {
 			`    $ms = [int64]([DateTimeOffset]$_.LastWriteTimeUtc).ToUnixTimeMilliseconds()`,
 			`    Write-Output ("__AEX_PI_F__" + [char]9 + $ms + [char]9 + $_.FullName)`,
 			`    Get-Content -LiteralPath $_.FullName -TotalCount 60 -Encoding UTF8 -ErrorAction SilentlyContinue`,
+			`    Get-Content -LiteralPath $_.FullName -Tail 30 -Encoding UTF8 -ErrorAction SilentlyContinue | Where-Object { $_.Contains('"session_info"') }`,
 			`  }`,
 			`}`,
 		].join('; ');
@@ -1321,7 +1381,7 @@ export class PiRuntime implements EngineRuntime {
 					const parsed = Date.parse(entry.timestamp);
 					if (Number.isFinite(parsed)) { created = parsed; }
 				}
-			} else if (entry.type === 'session_info' && typeof entry.name === 'string' && entry.name.trim()) {
+			} else if (entry.type === 'session_info' && typeof entry.name === 'string') {
 				sessionName = entry.name.trim();
 			} else if (!firstUserText && entry.type === 'message' && entry.message?.role === 'user') {
 				const rawMsg = piMessageText(entry.message.content).trim();
@@ -1359,7 +1419,7 @@ export class PiRuntime implements EngineRuntime {
 			}
 		}
 
-		const files: { file: string; mtimeMs: number; birthtimeMs: number }[] = [];
+		const files: { file: string; mtimeMs: number; birthtimeMs: number; size: number }[] = [];
 		for (const group of groups) {
 			if (token.isCancellationRequested) { break; }
 			const groupPath = path.join(root, group);
@@ -1373,7 +1433,7 @@ export class PiRuntime implements EngineRuntime {
 					try {
 						const stat = await fs.stat(filePath);
 						if (stat.isFile()) {
-							files.push({ file: filePath, mtimeMs: stat.mtimeMs, birthtimeMs: stat.birthtimeMs });
+							files.push({ file: filePath, mtimeMs: stat.mtimeMs, birthtimeMs: stat.birthtimeMs, size: stat.size });
 						}
 					} catch { /* Ignore broken symlink or transient file. */ }
 				}
@@ -1392,10 +1452,12 @@ export class PiRuntime implements EngineRuntime {
 			const input = createReadStream(candidate.file, { encoding: 'utf8', highWaterMark: 32 * 1024 });
 			const rl = readline.createInterface({ input, crlfDelay: Infinity });
 			let scannedLines = 0;
+			let scannedBytes = 0;
 			try {
 				for await (const rawLine of rl) {
 					if (token.isCancellationRequested) { break; }
-					if ((id && cwd && (sessionName || firstUserText)) || ++scannedLines > 120) { break; }
+					if ((id && cwd && firstUserText && scannedBytes >= 32 * 1024) || ++scannedLines > 120) { break; }
+					scannedBytes += Buffer.byteLength(rawLine) + 1;
 					const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
 					if (!line) { continue; }
 					if (!line.includes('"session') && (firstUserText || !line.includes('"user"'))) { continue; }
@@ -1408,7 +1470,7 @@ export class PiRuntime implements EngineRuntime {
 							const parsed = Date.parse(entry.timestamp);
 							if (Number.isFinite(parsed)) { created = parsed; }
 						}
-					} else if (entry.type === 'session_info' && typeof entry.name === 'string' && entry.name.trim()) {
+					} else if (entry.type === 'session_info' && typeof entry.name === 'string') {
 						sessionName = entry.name.trim();
 					} else if (!firstUserText && entry.type === 'message' && entry.message?.role === 'user') {
 						const rawMsg = piMessageText(entry.message.content).trim();
@@ -1416,6 +1478,9 @@ export class PiRuntime implements EngineRuntime {
 							firstUserText = rawMsg.split('\n')[0].slice(0, 100);
 						}
 					}
+				}
+				if (scannedBytes < candidate.size && !token.isCancellationRequested) {
+					sessionName = await readPiTitle(candidate.file, candidate.size, sessionName);
 				}
 			} catch {
 				continue;
@@ -1471,7 +1536,7 @@ export class PiRuntime implements EngineRuntime {
 					}
 				}
 				if (content !== undefined) {
-					diskHistory = this.parseSessionHistoryContent(content);
+					diskHistory = this.parseSessionHistoryContent(content, session);
 				}
 			}
 		}
@@ -1520,7 +1585,8 @@ export class PiRuntime implements EngineRuntime {
 				const resolve = pending.get(packet.id);
 				if (resolve) {
 					pending.delete(packet.id);
-					resolve(packet.success ? packet.data : undefined);
+					// Commands such as set_session_name return success without a data field.
+					resolve(packet.success ? packet.data ?? {} : undefined);
 				}
 			}
 		});
@@ -1678,7 +1744,7 @@ export class PiRuntime implements EngineRuntime {
 		const load = (async (): Promise<EngineRuntimeCapabilities> => {
 			const [configured, rpcResults] = await Promise.all([
 				this.readConfiguredPiModels(cwd),
-				this.runRpc(cwd, [], [{ type: 'get_available_models' }, { type: 'get_commands' }], 8000),
+				this.runRpc(cwd, ['--no-session'], [{ type: 'get_available_models' }, { type: 'get_commands' }], 8000),
 			]);
 			const [models, commands] = rpcResults;
 			const rpcCatalog = models !== undefined ? modelCatalogEntries(models) : undefined;
@@ -1696,15 +1762,8 @@ export class PiRuntime implements EngineRuntime {
 				mergedThinking[modelId] = [...levels];
 				this.thinkingLevelsByModel[modelId] = [...levels];
 			}
-			const mergedModels: PiModelInfo[] = [];
-			const seen = new Set<string>();
-			for (const entry of [...configured.models, ...rpcModels]) {
-				if (!seen.has(entry.id)) {
-					seen.add(entry.id);
-					mergedModels.push({ ...entry });
-				}
-			}
-			const parsedModels = mergedModels.length > 0 ? mergedModels : (models !== undefined ? [] : undefined);
+			// Pi's model store also holds catalogs from providers that are no longer active.
+			const parsedModels = rpcModels.length ? rpcModels : configured.models.length ? configured.models : models !== undefined ? [] : undefined;
 			const parsedCommands = commands !== undefined ? commandEntries(commands) : undefined;
 			const value: EngineRuntimeCapabilities = {
 				defaultModel: configured.defaultModel,
@@ -1742,10 +1801,8 @@ export class PiRuntime implements EngineRuntime {
 			if (!isImage || attachment.remote) {
 				continue;
 			}
-			try {
-				const data = await fs.readFile(attachment.filePath);
-				images.push({ type: 'image', mimeType: attachment.mimeType || 'image/png', data: data.toString('base64') });
-			} catch { /* Skip attachments that cannot be read. */ }
+			const data = await fs.readFile(attachment.filePath, 'base64');
+			images.push({ type: 'image', mimeType: attachment.mimeType || 'image/png', data });
 		}
 		return images;
 	}
@@ -2025,7 +2082,7 @@ export class PiRuntime implements EngineRuntime {
 		}
 	}
 
-	async reattachIfRunning(session: NativeSession, stream: vscode.ChatResponseStream, token: vscode.CancellationToken, _options?: EngineSendOptions): Promise<'reattached' | 'not_running'> {
+	async reattachIfRunning(session: NativeSession, stream: vscode.ChatResponseStream, token: vscode.CancellationToken, options?: EngineSendOptions): Promise<'reattached' | 'not_running'> {
 		if (!this.remoteTarget || this.remoteTarget.os === 'windows' || token.isCancellationRequested) {
 			return 'not_running';
 		}
@@ -2037,6 +2094,7 @@ export class PiRuntime implements EngineRuntime {
 		}
 		const customEnv: NodeJS.ProcessEnv = {};
 		const remotePersistentId = liveOrUnread.id;
+		const work = createTurnWorkReporter(options, token);
 		this.trackPersistentId(session.id, remotePersistentId);
 		let stdoutBytesReceived = 0;
 		let sawAgentEnd = false;
@@ -2082,6 +2140,7 @@ export class PiRuntime implements EngineRuntime {
 						if (!line) { return; }
 						let packet: PiRpcPacket;
 						try { packet = JSON.parse(line) as PiRpcPacket; } catch { return; }
+						if (stdoutBytesReceived > liveOrUnread.outBytes) { reportPiWork(packet, work); }
 						if (packet.type === 'agent_start' || packet.type === 'turn_start') {
 							clearEndTimer();
 						} else if (packet.type === 'auto_retry_start') {
@@ -2167,6 +2226,7 @@ export class PiRuntime implements EngineRuntime {
 					break;
 				}
 				const backoffMs = REMOTE_REATTACH_BACKOFFS_MS[attempt] ?? 60_000;
+				work.pause();
 				stream.progress(vscode.l10n.t('SSH connection interrupted; reattaching to persistent remote Pi session…'));
 				await waitForBackoffOrResume(backoffMs, token);
 				if (token.isCancellationRequested) { break; }
@@ -2250,6 +2310,7 @@ export class PiRuntime implements EngineRuntime {
 		const stepUsageAccumulator = createMultiStepTurnUsageAccumulator();
 		let currentStepSeq = 0;
 		let promptDispatched = false;
+		const work = createTurnWorkReporter(options, token, () => promptDispatched);
 		let activePiToolsCount = 0;
 		let turnError: string | undefined;
 		let segmentMarkdown = '';
@@ -2269,6 +2330,7 @@ export class PiRuntime implements EngineRuntime {
 			cancellationToken: token,
 			onStreamProgress: (msg: string) => {
 				if (!token.isCancellationRequested && !driver.settled) {
+					work.pause();
 					stream.progress(msg);
 				}
 			},
@@ -2302,6 +2364,7 @@ export class PiRuntime implements EngineRuntime {
 					return;
 				}
 				try { options?.onStreamActivity?.(); } catch { /* ignore */ }
+				reportPiWork(packet, work);
 
 				if (packet.type === 'tool_execution_end') {
 					if (activePiToolsCount > 0) {
@@ -2333,7 +2396,7 @@ export class PiRuntime implements EngineRuntime {
 				}
 
 				const messageObj = asRecord(packet.message);
-				const packetUsage = extractPiTurnUsage(packet.usage ?? packet.tokens ?? packet.data?.usage ?? messageObj ?? packet.data);
+				const packetUsage = extractPiTurnUsage(messageObj) ?? extractPiTurnUsage(packet) ?? extractPiTurnUsage(packet.data);
 				if (packetUsage && promptDispatched && packet.type !== 'agent_end') {
 					const stepId = typeof messageObj?.id === 'string' && messageObj.id
 						? messageObj.id
@@ -2372,57 +2435,22 @@ export class PiRuntime implements EngineRuntime {
 					const requestedPerm = options?.permissionMode?.trim();
 					const explicitBypass = requestedPerm === 'bypassPermissions' || requestedPerm === 'auto' || requestedPerm === 'never' || requestedPerm === 'danger-full-access';
 					const autoApprove = requestedPerm !== 'ask' && requestedPerm !== 'manual' && (explicitBypass || isAutonomousModeEnabled());
-					if (!autoApprove) {
-						try { options?.onExternalWaitStart?.(); } catch { /* ignore */ }
-					}
+					const endWait = !autoApprove ? work.beginExternalWait(['confirm', 'select', 'input', 'editor'].includes(packet.method ?? '')) : undefined;
 					void this.handleUiRequest(slot.child, packet, session, token, autoApprove)
 						.catch(() => { })
-						.finally(() => {
-							if (!autoApprove) {
-								try { options?.onExternalWaitEnd?.(); } catch { /* ignore */ }
-							}
-						});
+						.finally(endWait);
 				} else if (packet.type === 'agent_end' && Array.isArray(packet.messages)) {
 					if (promptDispatched) {
-						let sumIn = 0;
-						let sumOut = 0;
-						let sumCacheRead = 0;
-						let sumCacheWrite = 0;
-						let sumTotal = 0;
-						let sumCost = 0;
-						let hasCost = false;
-						let detectedModel: string | undefined;
+						// agent_end replays the completed messages. Rebuild instead of adding the stream twice.
+						const completed = createMultiStepTurnUsageAccumulator();
 						for (const msg of packet.messages) {
-							if (msg.role !== 'assistant') {
-								continue;
-							}
-							const msgUsage = extractPiTurnUsage(msg);
-							if (msgUsage) {
-								sumIn += msgUsage.inputTokens;
-								sumOut += msgUsage.outputTokens;
-								sumCacheRead += msgUsage.cacheReadTokens ?? 0;
-								sumCacheWrite += msgUsage.cacheWriteTokens ?? 0;
-								sumTotal += msgUsage.totalTokens;
-								if (msgUsage.costUsd !== undefined) {
-									sumCost += msgUsage.costUsd;
-									hasCost = true;
-								}
-								if (msgUsage.model) {
-									detectedModel = msgUsage.model;
-								}
+							const usage = msg.role === 'assistant' && extractPiTurnUsage(msg);
+							if (usage) {
+								completed.recordStep(msg.id ?? '', usage);
 							}
 						}
-						if (sumTotal > 0) {
-							const agg: EngineTurnTokenUsage = {
-								inputTokens: sumIn,
-								outputTokens: sumOut,
-								cacheReadTokens: sumCacheRead,
-								cacheWriteTokens: sumCacheWrite,
-								totalTokens: sumTotal,
-								...(hasCost ? { costUsd: Math.round(sumCost * 1_000_000) / 1_000_000 } : {}),
-								...(detectedModel ? { model: detectedModel } : {}),
-								estimated: false,
-							};
+						const agg = completed.getAggregatedUsage();
+						if (agg) {
 							const normalized = usageTracker.recordRealUsage(agg, { cumulativeAcrossThread: false });
 							this.lastRawSessionUsageBySession.set(session.id, agg);
 							this.lastTurnUsageBySession.set(session.id, normalized);
@@ -2540,7 +2568,7 @@ export class PiRuntime implements EngineRuntime {
 			slot.activeTurn = driver;
 			slot.backendTurnActive = true;
 			promptDispatched = true;
-			this.appendSyntheticHistory(session.id, { role: 'user', text });
+			this.appendSyntheticHistory(session.id, { role: 'user', text, ...(images.length ? { images: piImages(images) } : {}) });
 
 			try {
 				if (shouldSteerInPlace) {
@@ -2629,53 +2657,55 @@ export class PiRuntime implements EngineRuntime {
 		}
 	}
 
-	async delete(session: NativeSession, token: vscode.CancellationToken): Promise<void> {
-		this.killGenBySession.set(session.id, (this.killGenBySession.get(session.id) ?? 0) + 1);
-		for (const inflightKey of [...this.daemonInflight.keys()]) {
-			if (inflightKey.endsWith(`::${session.id}`)) {
-				this.daemonInflight.delete(inflightKey);
+	private async verifyLocalTranscript(session: NativeSession, file: string): Promise<void> {
+		await verifyNativeHistoryFile(this.sessionsDir(), file, 2);
+		const input = createReadStream(file);
+		const lines = readline.createInterface({ input, crlfDelay: Infinity });
+		try {
+			const first = await lines[Symbol.asyncIterator]().next();
+			const header: PiEntry = JSON.parse(first.value ?? '{}');
+			if (header.type !== 'session' || header.id !== session.id || header.cwd !== session.cwd) {
+				throw new Error(vscode.l10n.t('The Pi transcript does not match this conversation.'));
 			}
+		} finally { lines.close(); input.destroy(); }
+	}
+
+	async rename(session: NativeSession, title: string, token: vscode.CancellationToken): Promise<void> {
+		if (token.isCancellationRequested) { throw new vscode.CancellationError(); }
+		const name = title.replace(/[\r\n]+/g, ' ').trim();
+		if (!name) { throw new Error(vscode.l10n.t('The session name cannot be empty.')); }
+		const file = (!this.remoteTarget && session.file) || (await this.list(token, session.cwd)).find(item => item.id === session.id)?.file;
+		if (!file?.endsWith('.jsonl')) { throw new Error(vscode.l10n.t('Cannot locate the Pi conversation file.')); }
+		if (!this.remoteTarget) { await this.verifyLocalTranscript(session, file); }
+		if (token.isCancellationRequested) { throw new vscode.CancellationError(); }
+		const command = { type: 'set_session_name', name };
+		const live = this.findLiveSlotForSession(session.id);
+		if (live) {
+			await this.sendSlotCommand(live, command);
+		} else {
+			const [result] = await this.runRpc(session.cwd, ['--session', file], [command], 20_000, token);
+			if (!result) { throw new Error(vscode.l10n.t('Pi could not rename this session.')); }
 		}
+		// A worker may have accepted an in-memory name before its first disk flush.
+		const persisted = this.remoteTarget
+			? (await this.list(token, session.cwd)).find(item => item.id === session.id)?.label
+			: await readPiTitle(file, (await fs.stat(file)).size);
+		if (persisted !== name) { throw new Error(vscode.l10n.t('Pi did not save the new session name.')); }
+	}
+
+	async delete(session: NativeSession, token: vscode.CancellationToken): Promise<void> {
+		if (this.remoteTarget) { throw new Error(vscode.l10n.t('Cannot verify remote Pi history for deletion.')); }
+		if (this.findLiveSlotForSession(session.id)?.activeTurn) { throw new Error(vscode.l10n.t('Pi is still running.')); }
+		const file = session.file ?? (await this.list(token, session.cwd)).find(item => item.id === session.id)?.file;
+		if (!file && session.provisional && !this.syntheticHistoryBySession.has(session.id)) { return; }
+		if (!file?.endsWith('.jsonl')) { throw new Error(vscode.l10n.t('Cannot locate the Pi conversation file.')); }
+		await this.verifyLocalTranscript(session, file);
+		await this.killSession(session);
+		await fs.unlink(file);
 		this.toolModes.delete(session.id);
 		this.lastTurnUsageBySession.delete(session.id);
 		this.lastRawSessionUsageBySession.delete(session.id);
 		this.syntheticHistoryBySession.delete(session.id);
-		for (const [slotKey, slot] of [...this.daemonSlots.entries()]) {
-			if (slot.sessionId === session.id) {
-				this.destroyDaemonSlot(slotKey, 'SIGTERM', true);
-			}
-		}
-		this.sessionSlotKeys.delete(session.id);
-		const active = this.running.get(session.id);
-		if (active) {
-			for (const child of active) { stopEngine(child); }
-			this.running.delete(session.id);
-		}
-		const file = session.file ?? (!session.provisional ? (await this.list(token)).find(item => item.id === session.id)?.file : undefined);
-		if (file) {
-			if (this.remoteTarget) {
-				const normFile = file.replace(/\\/g, '/');
-				const isSafeRemotePiFile = (normFile.includes('/.pi/agent/sessions/') || normFile.includes('/pi/agent/sessions/'))
-					&& normFile.endsWith('.jsonl')
-					&& !normFile.includes('/../')
-					&& !normFile.endsWith('/..');
-				if (isSafeRemotePiFile) {
-					await execRemoteShell(
-						this.remoteTarget,
-						`rm -f -- ${posixQuote(file)}`,
-						`Remove-Item -LiteralPath ${psSingleQuote(file)} -Force -ErrorAction SilentlyContinue`,
-						{ timeoutMs: 10_000, token },
-					).catch(() => undefined);
-				}
-			} else {
-				const sessionsRoot = path.resolve(this.sessionsDir());
-				const resolvedFile = path.resolve(file);
-				const rel = path.relative(sessionsRoot, resolvedFile);
-				if (rel && !rel.startsWith('..') && !path.isAbsolute(rel) && resolvedFile.endsWith('.jsonl')) {
-					await fs.rm(resolvedFile, { force: true });
-				}
-			}
-		}
 	}
 
 	dispose(): void {

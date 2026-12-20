@@ -15,6 +15,17 @@
 	opacity: 0.3;
 }
 
+.explorer-folders-view .monaco-tl-contents {
+	display: flex;
+	align-items: center;
+	font-size: 12.5px;
+}
+
+.explorer-folders-view .project-root {
+	font-weight: 600;
+	margin-left: 7px;
+}
+
 .explorer-folders-view .explorer-item,
 .explorer-folders-view .editor-group {
 	height: 22px;
@@ -88,8 +99,21 @@
 	background-color: var(--vscode-list-dropBackground);
 }
 
-.explorer-folders-view .explorer-item.align-nest-icon-with-parent-icon {
-	margin-left: var(--vscode-explorer-align-offset-margin-left);
+.explorer-folders-view.align-icons-and-twisties .explorer-item.folder-icon::before {
+	content: var(--vscode-icon-folder-content);
+	font-family: var(--vscode-icon-folder-font-family);
+	font-size: 15px;
+	width: 15px;
+	padding-right: 7px;
+	color: var(--vscode-icon-foreground);
+}
+
+.explorer-folders-view.align-icons-and-twisties .monaco-list-row[aria-expanded="true"] .explorer-item.folder-icon::before {
+	content: var(--vscode-icon-folder-opened-content);
+}
+
+.monaco-workbench .explorer-folders-view .monaco-tl-indent {
+	left: 6px;
 }
 
 .monaco-workbench.linux .explorer-folders-view .explorer-item .monaco-inputbox,
@@ -118,4 +142,26 @@
 
 .monaco-workbench.context-menu-visible .explorer-folders-view.highlight .monaco-list-row {
 	outline: none !important;
+}
+
+.monaco-workbench .explorer-session {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	min-width: 0;
+	height: 100%;
+	padding-inline: 6px;
+}
+
+.monaco-workbench .explorer-session > span:first-child {
+	flex: none;
+	width: 18px;
+	height: 18px;
+	background: center / contain no-repeat;
+}
+
+.monaco-workbench .explorer-session > span:last-child {
+	overflow: hidden;
+	white-space: nowrap;
+	text-overflow: ellipsis;
 }

@@ -437,7 +437,8 @@ export class ChatViewModel extends Disposable implements IChatViewModel {
 			items = items.slice(-this._options.maxVisibleItems);
 		}
 
-		const pendingRequests = this._model.getPendingRequests().filter(pending => !pending.request.isRequestHiddenFromTranscript);
+		const pendingRequests = this._model.getPendingRequests().filter(pending => !pending.request.isRequestHiddenFromTranscript
+			&& (this._model.sessionResource.scheme !== 'aexus-codex' || pending.request.isSystemInitiated));
 		const handoffs = this._model.pendingRequestHandoffs.get().filter(request =>
 			!request.isHiddenFromTranscript && !request.isRequestHiddenFromTranscript
 			&& !pendingRequests.some(pending => pending.request.id === request.id));

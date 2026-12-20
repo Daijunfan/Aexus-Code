@@ -33,21 +33,36 @@ import {
 	EngineRuntime,
 	EngineSendOptions,
 	EngineTurnTokenUsage,
+	HistoryEntry,
 	estimateTextTokens,
 	isAutonomousModeEnabled,
 	NativeSession,
 } from './runtime';
 
 export interface RecordEntry extends NativeSession {
+	secretary?: boolean;
+	secretaryTemplate?: string;
+	archivedSecretary?: boolean;
 	engine: string;
 	initialTitle?: string;
 	customLabel?: boolean;
+	/** A draft title to write once the engine assigns its durable session ID. */
+	pendingTitle?: string;
 	resourceId?: string;
 	nativeId?: string;
 	sessionConfig?: SessionConfigState;
 	cloudProjectUri?: string;
 	/** Transient in-memory guard while a session is inside `prepareSession()` / `send()` (never persisted to `state.vscdb`). */
 	preparingOrSending?: boolean;
+}
+
+/** Native CLIs can rediscover internal sessions without the extension's secretary flag. */
+export function isProjectSession(record: RecordEntry): boolean {
+	if (record.secretary) { return false; }
+	if (record.cloudProjectUri) { return true; }
+	const cwd = record.cwd.replaceAll('\\', '/').replace(/\/+$/, '');
+	return !/\/User\/(?:profiles\/[^/]+\/)?globalStorage\/aexus\.aexus-agents\/secretary$/.test(cwd)
+		&& !/^\/(?:private\/)?tmp\/AexusEngineCheck-[A-Za-z0-9]{6}\/Sandbox$/.test(cwd);
 }
 
 export interface EngineDefinition {
@@ -163,7 +178,7 @@ function detectImageMimeFromBytes(bytes: Uint8Array): string | undefined {
 
 const API_SAFE_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif']);
 
-async function materializeBinaryImageAttachment(binary: ChatReferenceBinaryDataLike): Promise<{ filePath: string; mimeType: string } | undefined> {
+async function materializeBinaryImageAttachment(binary: ChatReferenceBinaryDataLike, imageDir?: string): Promise<{ filePath: string; mimeType: string } | undefined> {
 	const fallbackMime = binary.mimeType.trim().toLowerCase().split(';')[0] || 'image/png';
 	if (binary.reference instanceof vscode.Uri && binary.reference.scheme === 'file' && binary.reference.fsPath) {
 		const refExt = path.extname(binary.reference.fsPath).toLowerCase();
@@ -194,7 +209,7 @@ async function materializeBinaryImageAttachment(binary: ChatReferenceBinaryDataL
 		const effectiveMime = detectImageMimeFromBytes(bytes) ?? fallbackMime;
 		const ext = EXT_BY_IMAGE_MIME[effectiveMime] ?? '.png';
 		const hash = crypto.createHash('sha256').update(bytes).digest('hex').slice(0, 16);
-		const dir = path.join(os.tmpdir(), 'aexus-chat-images');
+		const dir = imageDir ?? path.join(os.tmpdir(), 'aexus-chat-images');
 		await fs.mkdir(dir, { recursive: true, mode: 0o700 });
 		const targetPath = path.join(dir, `img-${hash}${ext}`);
 		try {
@@ -238,20 +253,23 @@ export function resolveDefaultSandboxForEngine(autonomous: boolean): string {
 	return autonomous ? 'danger-full-access' : 'workspace-write';
 }
 
-export function withSafeDefaultConfig(engineType: EngineId, cfg: SessionConfigState): SessionConfigState {
+export function withSessionDefaults(engineType: EngineId, cfg: SessionConfigState): SessionConfigState {
 	const autonomous = isAutonomousModeEnabled();
-	if (autonomous) {
-		return cfg;
+	const resolved = { ...cfg };
+	if (!cfg.mode || cfg.mode === 'default') {
+		const manual = cfg.permissionMode === 'ask' || cfg.permissionMode === 'manual';
+		resolved.mode = resolveDefaultModeForEngine(engineType, autonomous && !manual);
 	}
-	const defaultMode = resolveDefaultModeForEngine(engineType, false);
-	const defaultPerm = resolveDefaultPermissionsForEngine(engineType, false);
-	const defaultSandbox = resolveDefaultSandboxForEngine(false);
-	return {
-		...cfg,
-		...(defaultMode && (!cfg.mode || cfg.mode === 'default') ? { mode: defaultMode } : {}),
-		...((!cfg.permissionMode || cfg.permissionMode === 'default') ? { permissionMode: defaultPerm } : {}),
-		...(engineType === 'aexus-codex' && (!cfg.sandboxMode || cfg.sandboxMode === 'default') ? { sandboxMode: defaultSandbox } : {}),
-	};
+	// Cline and Antigravity control approvals through their mode picker.
+	const modeOnly = engineType === 'aexus-cline' || engineType === 'aexus-antigravity';
+	if (!modeOnly && (!cfg.permissionMode || cfg.permissionMode === 'default')) {
+		const restricted = engineType === 'aexus-dsh' && (cfg.mode === 'plan' || cfg.mode === 'ask');
+		resolved.permissionMode = resolveDefaultPermissionsForEngine(engineType, autonomous && !restricted);
+	}
+	if (engineType === 'aexus-codex' && (!cfg.sandboxMode || cfg.sandboxMode === 'default')) {
+		resolved.sandboxMode = resolveDefaultSandboxForEngine(autonomous);
+	}
+	return resolved;
 }
 
 export function recordProjectUri(record: RecordEntry): vscode.Uri {
@@ -348,29 +366,40 @@ export function toSessionOptionsRecord(groups: readonly vscode.ChatSessionProvid
 	return out;
 }
 
-export function toSendOptions(cfg: SessionConfigState | undefined, extra: {
+export function toSendOptions(engineType: EngineId, config: SessionConfigState, extra: {
 	attachments?: readonly EngineAttachment[];
+	onSteerReady?: EngineSendOptions['onSteerReady'];
+	onRawOutput?: (delta: string) => void;
 	onInterimUsage?: (cumulativeTurnUsage: EngineTurnTokenUsage) => void;
 	onContextCompacted?: () => void;
 	abortSignal?: AbortSignal;
 	timeoutMs?: number;
 	onStreamActivity?: () => void;
+	onSessionProgress?: EngineSendOptions['onSessionProgress'];
+	onWorkProgress?: () => void;
+	onWorkPaused?: () => void;
 	onExternalWaitStart?: () => void;
 	onExternalWaitEnd?: () => void;
 }): EngineSendOptions {
+	const cfg = withSessionDefaults(engineType, config);
 	return {
-		model: cfg?.model && cfg.model !== 'default' ? cfg.model : undefined,
-		thinking: cfg?.thinking && cfg.thinking !== 'default' ? cfg.thinking : undefined,
-		mode: cfg?.mode && cfg.mode !== 'default' ? cfg.mode : undefined,
-		permissionMode: cfg?.permissionMode && cfg.permissionMode !== 'default' ? cfg.permissionMode : undefined,
-		sandboxMode: cfg?.sandboxMode && cfg.sandboxMode !== 'default' ? cfg.sandboxMode : undefined,
-		webSearch: cfg?.webSearch,
+		model: cfg.model && cfg.model !== 'default' ? cfg.model : undefined,
+		thinking: cfg.thinking && cfg.thinking !== 'default' ? cfg.thinking : undefined,
+		mode: cfg.mode && cfg.mode !== 'default' ? cfg.mode : undefined,
+		permissionMode: cfg.permissionMode && cfg.permissionMode !== 'default' ? cfg.permissionMode : undefined,
+		sandboxMode: cfg.sandboxMode && cfg.sandboxMode !== 'default' ? cfg.sandboxMode : undefined,
+		webSearch: cfg.webSearch,
 		attachments: extra.attachments,
+		onSteerReady: extra.onSteerReady,
+		onRawOutput: extra.onRawOutput,
 		onInterimUsage: extra.onInterimUsage,
 		onContextCompacted: extra.onContextCompacted,
 		abortSignal: extra.abortSignal,
 		timeoutMs: extra.timeoutMs,
 		onStreamActivity: extra.onStreamActivity,
+		onSessionProgress: extra.onSessionProgress,
+		onWorkProgress: extra.onWorkProgress,
+		onWorkPaused: extra.onWorkPaused,
 		onExternalWaitStart: extra.onExternalWaitStart,
 		onExternalWaitEnd: extra.onExternalWaitEnd,
 	};
@@ -378,7 +407,7 @@ export function toSendOptions(cfg: SessionConfigState | undefined, extra: {
 
 export function resolveCompletedTurnUsage(engine: EngineRuntime, sessionId: string, promptText: string, replyText: string, startedAt: number): EngineTurnTokenUsage {
 	const reported = engine.consumeLastTurnUsage?.(sessionId);
-	if (reported && reported.totalTokens > 0) {
+	if (reported && reported.inputTokens + reported.outputTokens + (reported.cacheReadTokens ?? 0) + (reported.cacheWriteTokens ?? 0) > 0) {
 		return reported;
 	}
 	const inputTokens = estimateTextTokens(promptText);
@@ -390,16 +419,48 @@ export function resolveCompletedTurnUsage(engine: EngineRuntime, sessionId: stri
 		cacheWriteTokens: 0,
 		totalTokens: inputTokens + outputTokens,
 		durationMs: Math.max(0, Date.now() - startedAt),
+		...(reported?.model ? { model: reported.model } : {}),
 		estimated: true,
 	};
+}
+
+// Registered commands arrive separately. A typed template may instead be in
+// the prompt itself, with a tab or a line break before its arguments.
+export function parseSlashRequest(request: Pick<vscode.ChatRequest, 'prompt' | 'command'>) {
+	const text = request.prompt.trim();
+	const command = request.command?.trim().toLowerCase();
+	if (command) { return { command, args: text }; }
+	const match = /^\/([\p{L}\p{N}_][\p{L}\p{N}\p{M}_.:-]*)(?=\s|$)/u.exec(text);
+	return { command: match?.[1].toLowerCase(), args: match ? text.slice(match[0].length).trim() : text };
+}
+
+// Older sends wrote a file list into the prompt, sometimes twice. Only
+// restore complete, path-only sections generated by the composer.
+export function restoreHistoryAttachments(turn: HistoryEntry): HistoryEntry {
+	const files = new Set(turn.files);
+	const images = [...(turn.images ?? [])];
+	const hasImageData = images.length > 0;
+	const text = turn.text.replace(/(?:^|\r?\n\r?\n)(?:Attached files:|附加文件：)\r?\n([^\r\n]+(?:\r?\n[^\r\n]+)*)(?=\r?\n\r?\n|$)/g, (section, lines: string) => {
+		const paths = lines.split(/\r?\n/).map(line => line.replace(/^- /, '').trim());
+		if (!paths.every(file => path.isAbsolute(file) || path.win32.isAbsolute(file))) { return section; }
+		for (const file of paths) {
+			if (IMAGE_MIME_BY_EXT[path.extname(file).toLowerCase()]) {
+				if (!hasImageData && !images.includes(file)) { images.push(file); }
+			} else { files.add(file); }
+		}
+		return '';
+	});
+	return { ...turn, text, images, files: [...files] };
 }
 
 export async function extractAttachmentsAndRefs(
 	references: readonly vscode.ChatPromptReference[],
 	cloudTarget?: CloudHostTarget,
-): Promise<{ attachments: EngineAttachment[]; fileLines: string[] }> {
+	imageDir?: string,
+): Promise<{ attachments: EngineAttachment[]; fileLines: string[]; sessionLines: string[] }> {
 	const attachments: EngineAttachment[] = [];
 	const fileLines: string[] = [];
+	const sessionLines: string[] = [];
 	const seenPaths = new Set<string>();
 	for (const ref of references) {
 		if (isChatReferenceBinaryData(ref.value)) {
@@ -407,14 +468,20 @@ export async function extractAttachmentsAndRefs(
 			if (!normalizedMime.startsWith('image/')) {
 				continue;
 			}
-			const materialized = await materializeBinaryImageAttachment(ref.value);
-			if (!materialized || seenPaths.has(materialized.filePath)) {
-				continue;
-			}
+			const materialized = await materializeBinaryImageAttachment(ref.value, imageDir);
+			if (!materialized) { throw new Error(vscode.l10n.t('Could not read the attached image. Please attach it again.')); }
+			if (seenPaths.has(materialized.filePath)) { continue; }
 			seenPaths.add(materialized.filePath);
 			attachments.push({ kind: 'image', filePath: materialized.filePath, mimeType: materialized.mimeType, remote: false });
 		} else if (ref.value instanceof vscode.Uri) {
-			if (ref.value.scheme === CLOUD_PROJECT_SCHEME && cloudTarget && normalizeCloudAuthority(ref.value.authority) === cloudTarget.authority) {
+			if (ref.value.scheme.startsWith('aexus-') && ENGINE_ALIASES[ref.value.scheme]) {
+				// A selected session conveys identity only. No history is read or forwarded.
+				const uri = ref.value.toString();
+				if (!seenPaths.has(uri)) { sessionLines.push(`${ref.name} (${uri})`); }
+				seenPaths.add(uri);
+			} else if (ref.value.scheme === CLOUD_PROJECT_SCHEME && !cloudTarget) {
+				fileLines.push(ref.value.toString());
+			} else if (ref.value.scheme === CLOUD_PROJECT_SCHEME && cloudTarget && normalizeCloudAuthority(ref.value.authority) === cloudTarget.authority) {
 				const remotePath = toRemoteNativePath(ref.value.path || '/', cloudTarget.os, cloudTarget.remoteHome);
 				if (seenPaths.has(remotePath)) {
 					continue;
@@ -422,8 +489,15 @@ export async function extractAttachmentsAndRefs(
 				seenPaths.add(remotePath);
 				const ext = path.posix.extname(ref.value.path || '').toLowerCase();
 				const imageMime = IMAGE_MIME_BY_EXT[ext];
-				attachments.push({ kind: imageMime ? 'image' : 'file', filePath: remotePath, mimeType: imageMime, remote: true });
-				fileLines.push(remotePath);
+				if (imageMime) {
+					const resource = ref.value;
+					const image = await materializeBinaryImageAttachment({ mimeType: imageMime, data: () => vscode.workspace.fs.readFile(resource) }, imageDir);
+					if (!image) { throw new Error(vscode.l10n.t('Could not read the attached image. Please attach it again.')); }
+					attachments.push({ kind: 'image', ...image, remote: false });
+				} else {
+					attachments.push({ kind: 'file', filePath: remotePath, remote: true });
+					fileLines.push(remotePath);
+				}
 			} else if (ref.value.scheme === 'file') {
 				const fsPath = ref.value.fsPath;
 				if (seenPaths.has(fsPath)) {
@@ -434,9 +508,6 @@ export async function extractAttachmentsAndRefs(
 				const imageMime = IMAGE_MIME_BY_EXT[ext];
 				if (imageMime) {
 					attachments.push({ kind: 'image', filePath: fsPath, mimeType: imageMime, remote: false });
-					if (!cloudTarget) {
-						fileLines.push(fsPath);
-					}
 				} else if (!cloudTarget) {
 					attachments.push({ kind: 'file', filePath: fsPath, remote: false });
 					fileLines.push(fsPath);
@@ -455,7 +526,7 @@ export async function extractAttachmentsAndRefs(
 			}
 		}
 	}
-	return { attachments, fileLines };
+	return { attachments, fileLines, sessionLines };
 }
 
 export function buildSlashHelpMarkdown(

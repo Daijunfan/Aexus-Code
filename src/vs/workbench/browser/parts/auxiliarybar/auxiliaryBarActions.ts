@@ -277,6 +277,7 @@ class ToggleMaximizedAuxiliaryBar extends Action2 {
 				id: MenuId.AuxiliaryBarTitle,
 				group: 'navigation',
 				order: 1,
+				when: ContextKeyExpr.not('aexusAuxiliaryHasTopNav'),
 			}
 		});
 	}

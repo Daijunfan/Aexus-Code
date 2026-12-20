@@ -20,6 +20,7 @@ import { IStorageService } from '../../../../platform/storage/common/storage.js'
 import { IMenubarData, IMenubarMenu, IMenubarKeybinding, IMenubarMenuItemSubmenu, IMenubarMenuItemAction, MenubarMenuItem } from '../../../../platform/menubar/common/menubar.js';
 import { IMenubarService } from '../../../../platform/menubar/electron-browser/menubar.js';
 import { INativeHostService } from '../../../../platform/native/common/native.js';
+import { AexusWorkViewContext, workViewGlobalCommands } from '../../../services/workView/common/workView.js';
 import { IHostService } from '../../../services/host/browser/host.js';
 import { IPreferencesService } from '../../../services/preferences/common/preferences.js';
 import { ICommandService } from '../../../../platform/commands/common/commands.js';
@@ -56,6 +57,19 @@ export class NativeMenubarControl extends MenubarControl {
 		})();
 
 		this.registerListeners();
+		const workViewKey = new Set([AexusWorkViewContext.key]);
+		this._register(contextKeyService.onDidChangeContext(e => {
+			if (e.affectsSome(workViewKey)) {
+				this.doUpdateMenubar();
+			}
+		}));
+	}
+
+	protected override onDidChangeWindowFocus(hasFocus: boolean): void {
+		super.onDidChangeWindowFocus(hasFocus);
+		if (hasFocus) {
+			this.doUpdateMenubar();
+		}
 	}
 
 	protected override setupMainMenu(): void {
@@ -189,6 +203,11 @@ export class NativeMenubarControl extends MenubarControl {
 	private getMenubarKeybinding(id: string): IMenubarKeybinding | undefined {
 		const binding = this.keybindingService.lookupKeybinding(id);
 		if (!binding) {
+			return undefined;
+		}
+
+		// Electron menu accelerators bypass WebContentsViewHost's key event gate.
+		if (AexusWorkViewContext.getValue(this.contextKeyService) && (!workViewGlobalCommands.has(id) || binding.getUserSettingsLabel() === 'cmd+w')) {
 			return undefined;
 		}
 

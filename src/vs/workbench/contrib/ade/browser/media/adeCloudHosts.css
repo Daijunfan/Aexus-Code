@@ -1212,6 +1212,9 @@
 
 .monaco-workbench .ade-ch-console .ade-ch-empty-actions {
 	display: flex;
+	max-width: 100%;
+	flex-wrap: wrap;
+	justify-content: center;
 	gap: 8px;
 	margin-top: 8px;
 }
@@ -1647,7 +1650,14 @@
 
 @container ade-ch (max-width: 520px) {
 	.monaco-workbench .ade-ch-console .ade-ch-header {
+		flex-wrap: wrap;
 		padding: 6px 12px 5px;
+	}
+
+	.monaco-workbench .ade-ch-console .ade-ch-header-actions {
+		flex-wrap: wrap;
+		max-width: 100%;
+		margin-left: auto;
 	}
 
 	.monaco-workbench .ade-ch-console .ade-ch-kpi-strip {
@@ -1657,6 +1667,11 @@
 
 	.monaco-workbench .ade-ch-console .ade-ch-toolbar {
 		padding: 5px 12px 6px;
+	}
+
+	.monaco-workbench .ade-ch-console .ade-ch-os-filter,
+	.monaco-workbench .ade-ch-console .ade-ch-status-filter {
+		flex-wrap: wrap;
 	}
 
 	.monaco-workbench .ade-ch-console .ade-ch-os-chip,
@@ -1683,8 +1698,28 @@
 }
 
 @container ade-ch (max-width: 440px) {
+	.monaco-workbench .ade-ch-console .ade-ch-empty-hero {
+		margin-top: 8px;
+		padding: 12px 8px;
+	}
+
+	.monaco-workbench .ade-ch-console .ade-ch-empty-actions .ade-ch-btn {
+		max-width: 100%;
+		height: auto;
+		min-height: 28px;
+		white-space: normal;
+	}
+
 	.monaco-workbench .ade-ch-console .ade-ch-kpi + .ade-ch-kpi::before {
 		display: none;
+	}
+}
+
+@container ade-ch (max-width: 240px) {
+	.monaco-workbench .ade-ch-console .ade-ch-header,
+	.monaco-workbench .ade-ch-console .ade-ch-toolbar,
+	.monaco-workbench .ade-ch-console .ade-ch-main {
+		padding-inline: 6px;
 	}
 }
 

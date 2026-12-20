@@ -3,6 +3,7 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
+import { getWindow } from '../../../../base/browser/dom.js';
 import { ILayoutService } from '../../../../platform/layout/browser/layoutService.js';
 import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
 import { IThemeService } from '../../../../platform/theme/common/themeService.js';
@@ -40,10 +41,22 @@ export class QuickInputService extends BaseQuickInputService {
 	}
 
 	protected override createController(): QuickInputController {
-		return super.createController(this.layoutService, {
+		const controller = super.createController(this.layoutService, {
 			ignoreFocusOut: () => !this.configurationService.getValue('workbench.quickOpen.closeOnFocusLost'),
 			backKeybindingLabel: () => this.keybindingService.lookupKeybinding('workbench.action.quickInputBack')?.getLabel() || undefined,
 		});
+		this._register(controller.onShow(() => {
+			// Zoom can change the viewport while an embedded view owns focus.
+			if (!controller.currentQuickInput?.anchor) {
+				const container = controller.container;
+				const window = getWindow(container);
+				controller.layout({
+					width: Math.min(container.clientWidth, window.innerWidth),
+					height: Math.min(container.clientHeight, window.innerHeight),
+				}, this.layoutService.activeContainerOffset.quickPickTop);
+			}
+		}));
+		return controller;
 	}
 }
 

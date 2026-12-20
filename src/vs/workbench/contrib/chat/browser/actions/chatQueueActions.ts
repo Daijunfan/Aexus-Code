@@ -32,7 +32,13 @@ const queuingActionsPresent = ContextKeyExpr.and(
 	ChatContextKeys.editingRequestType.notEqualsTo(ChatContextKeys.EditingRequestType.Sent),
 );
 
-const steerIsDefault = ContextKeyExpr.equals(`config.${ChatConfiguration.RequestQueueingDefaultAction}`, 'steer');
+// Enter queues individual follow-ups. Explicit steering is native on Codex.
+export const codexQueueSession = ChatContextKeys.chatSessionType.isEqualTo('aexus-codex');
+export const aexusQueueSession = ContextKeyExpr.regex(ChatContextKeys.chatSessionType.key, /^aexus-/);
+const steerIsDefault = ContextKeyExpr.and(
+	aexusQueueSession.negate(),
+	ContextKeyExpr.equals(`config.${ChatConfiguration.RequestQueueingDefaultAction}`, 'steer'),
+)!;
 const queueIsDefault = steerIsDefault.negate();
 
 // The effective default respects the editing context: when editing a queued/steer
@@ -317,7 +323,8 @@ export class ChatSendPendingImmediatelyAction extends Action2 {
 				order: 3,
 				when: ContextKeyExpr.and(
 					ChatContextKeys.isRequest,
-					ChatContextKeys.isPendingRequest
+					ChatContextKeys.isPendingRequest,
+					codexQueueSession.negate()
 				)
 			}]
 		});

@@ -10,6 +10,7 @@ import * as os from 'node:os';
 import { Readable } from 'node:stream';
 import { pathToFileURL } from 'node:url';
 import * as vscode from 'vscode';
+import { addHistoryAttachment } from './acpHistory';
 import {
 	buildRemotePersistentPrefix,
 	CloudHostTarget,
@@ -26,12 +27,12 @@ import {
 import { AgentChildIdentity, SHARED_PURE_SCOPE_KEY } from './agentEnvIsolation';
 import { clampThinkingLevelForModel, resolveSupportedThinkingLevelsForModel, sortThinkingLevels } from './capabilities';
 import { sanitizeSensitiveErrorText } from './engineAdapterHelpers';
-import { capture, createTurnInterimUsageTracker, EngineAttachment, EngineRuntime, EngineRuntimeCapabilities, EngineSendOptions, EngineTurnTokenUsage, emitThinkingProgress, getConfiguredEngineTurnTimeoutMs, HistoryEntry, isAutonomousModeEnabled, NativeSession, prepareAgentChildEnv, prepareRemoteAgentChildEnv, raceWithCancellation, readJsonOutput, spawnEngine, stopEngine, stopEngineWithFallback, withTimeout } from './runtime';
+import { capture, createTurnInterimUsageTracker, createTurnWorkReporter, EngineAttachment, EngineRuntime, EngineRuntimeCapabilities, EngineSendOptions, EngineTurnTokenUsage, emitThinkingProgress, getConfiguredEngineTurnTimeoutMs, HistoryEntry, isAutonomousModeEnabled, NativeSession, prepareAgentChildEnv, prepareRemoteAgentChildEnv, raceWithCancellation, readJsonOutput, spawnEngine, stopEngine, stopEngineWithFallback, withTimeout } from './runtime';
 import { createMultiStepTurnUsageAccumulator, normalizeProviderTokenUsage } from './usageTracker';
 
 interface KiloSession { id: string; parentID?: string; directory: string; title: string; time?: { created: number; updated: number }; created?: number; updated?: number; share?: { url?: string } }
 interface KiloSessionListItem { id: string; directory: string; title: string; created: number; updated: number }
-interface KiloPart { id: string; type: string; text?: string; sessionID?: string; tool?: string; cost?: number; tokens?: KiloTokens; state?: { status?: string; title?: string } }
+interface KiloPart { id: string; type: string; text?: string; synthetic?: boolean; mime?: string; url?: string; source?: { path?: string }; sessionID?: string; messageID?: string; tool?: string; cost?: number; tokens?: KiloTokens; state?: { status?: string; title?: string } }
 interface KiloErrorPayload {
 	name?: string;
 	message?: string;
@@ -386,10 +387,11 @@ function extractMcpServers(value: unknown): Array<{ name: string; status: string
 	}
 	return servers;
 }
-interface KiloTokens { input?: number; output?: number; total?: number; cache?: { read?: number; write?: number } }
+interface KiloTokens { input?: number; output?: number; reasoning?: number; total?: number; cache?: { read?: number; write?: number } }
 interface KiloEventData {
 	id?: string;
 	sessionID?: string;
+	status?: { type?: string };
 	messageID?: string;
 	partID?: string;
 	delta?: string;
@@ -750,45 +752,31 @@ abstract class SharedServerRuntime implements EngineRuntime {
 	}
 
 	private async messageParts(text: string, attachments?: readonly EngineAttachment[]): Promise<object[]> {
-		const parts: object[] = [{ type: 'text', text }];
+		const parts: object[] = text.trim() || !attachments?.length ? [{ type: 'text', text }] : [];
 		for (const attachment of attachments ?? []) {
-			const isImage = attachment.kind === 'image' || Boolean(attachment.mimeType?.startsWith('image/'));
-			if (this.remoteTarget) {
-				if (isImage && !attachment.remote) {
-					try {
-						const data = (await fs.readFile(attachment.filePath)).toString('base64');
-						if (data) {
-							parts.push({ type: 'file', mime: attachment.mimeType || 'image/png', url: `data:${attachment.mimeType || 'image/png'};base64,${data}` });
-							continue;
-						}
-					} catch { /* Fall back to text reference. */ }
-				}
-				if (attachment.rangeText) {
-					parts.push({ type: 'text', text: `${attachment.filePath}\n${attachment.rangeText}` });
-				} else if (attachment.remote) {
-					parts.push({ type: 'file', mime: attachment.mimeType || (isImage ? 'image/png' : 'text/plain'), url: remotePathToFileUrl(attachment.filePath, this.remoteTarget.os) });
-				} else {
-					parts.push({ type: 'text', text: attachment.filePath });
-				}
-				continue;
-			}
-			if (isImage) {
-				parts.push({ type: 'file', mime: attachment.mimeType || 'image/png', url: pathToFileURL(attachment.filePath).href });
+			const isImage = attachment.kind === 'image' || attachment.mimeType?.startsWith('image/');
+			const mime = attachment.mimeType || (isImage ? 'image/png' : 'text/plain');
+			if (isImage && !attachment.remote) {
+				const data = await fs.readFile(attachment.filePath, 'base64');
+				parts.push({ type: 'file', mime, url: `data:${mime};base64,${data}` });
 			} else if (attachment.rangeText) {
 				parts.push({ type: 'text', text: `${attachment.filePath}\n${attachment.rangeText}` });
+			} else if (this.remoteTarget && !attachment.remote) {
+				parts.push({ type: 'text', text: attachment.filePath });
 			} else {
-				parts.push({ type: 'file', mime: attachment.mimeType || 'text/plain', url: pathToFileURL(attachment.filePath).href });
+				const url = this.remoteTarget ? remotePathToFileUrl(attachment.filePath, this.remoteTarget.os) : pathToFileURL(attachment.filePath).href;
+				parts.push({ type: 'file', mime, url });
 			}
 		}
 		return parts;
 	}
 
-	private reportToolProgress(stream: vscode.ChatResponseStream, part: KiloPart, seen: Set<string>): void {
+	private reportToolProgress(stream: vscode.ChatResponseStream, part: KiloPart, seen: Set<string>, work: ReturnType<typeof createTurnWorkReporter>): void {
 		if (!part.tool || !part.id) {
 			return;
 		}
 		const status = part.state?.status ?? 'running';
-		if (status !== 'running' && status !== 'pending') {
+		if (status !== 'running' && status !== 'pending' && status !== 'completed') {
 			return;
 		}
 		const key = `${part.id}:${status}`;
@@ -796,6 +784,12 @@ abstract class SharedServerRuntime implements EngineRuntime {
 			return;
 		}
 		seen.add(key);
+		if (status === 'completed') { work.progress(); return; }
+		if (status === 'pending' || part.tool === 'task' || part.tool === 'question') {
+			work.pause();
+		} else if (part.state?.status === 'running') {
+			work.progress();
+		}
 		stream.progress(vscode.l10n.t('{0} is running {1}…', this.name, part.tool));
 	}
 
@@ -1186,9 +1180,21 @@ abstract class SharedServerRuntime implements EngineRuntime {
 		}
 		try {
 			const messages = await this.request<KiloMessage[]>(`/session/${encodeURIComponent(session.id)}/message`, session.cwd, 'GET', undefined, signal, serverKey);
-			return messages.flatMap((message): HistoryEntry[] => message.info.role === 'user' || message.info.role === 'assistant'
-				? [{ id: message.info.id, role: message.info.role, text: message.parts.filter(part => part.type === 'text').map(part => part.text ?? '').join('\n') }]
-				: []);
+			return messages.flatMap(({ info, parts }): HistoryEntry[] => {
+				if (info.role !== 'user' && info.role !== 'assistant') { return []; }
+				// OpenCode adds synthetic Read calls and file contents alongside the original file part.
+				const hasFiles = info.role === 'user' && parts.some(part => part.type === 'file');
+				const text = parts.filter(part => part.type === 'text' && !(hasFiles && part.synthetic)).map(part => part.text ?? '').join('\n');
+				const entry: HistoryEntry = { id: info.id, role: info.role, text };
+				if (hasFiles) {
+					for (const part of parts) {
+						if (part.type !== 'file') { continue; }
+						const uri = part.url?.startsWith('data:') && !part.url.startsWith('data:image/') ? part.source?.path : part.url ?? part.source?.path;
+						addHistoryAttachment(entry, uri, part.mime);
+					}
+				}
+				return [entry];
+			});
 		} finally {
 			dispose();
 		}
@@ -1356,7 +1362,9 @@ abstract class SharedServerRuntime implements EngineRuntime {
 			throw new Error(vscode.l10n.t('{0} could not open its response stream.', this.name));
 		}
 		let streamed = false;
-		const parts = new Map<string, string>();
+		let promptDispatched = false;
+		const work = createTurnWorkReporter(options, token, () => promptDispatched && !abort.signal.aborted);
+		const parts = new Map<string, { type: string; length: number }>();
 		const roles = new Map<string, string>();
 		const reportedTools = new Set<string>();
 		const reasoningText = new Map<string, string>();
@@ -1371,10 +1379,12 @@ abstract class SharedServerRuntime implements EngineRuntime {
 			if (text.startsWith(previous)) {
 				reasoningText.set(partId, text);
 				if (text.length > previous.length) {
+					work.progress();
 					emitThinkingProgress(stream, text.slice(previous.length), `${this.id}-thinking`);
 				}
 			} else if (!previous.startsWith(text)) {
 				reasoningText.set(partId, text);
+				work.progress();
 				emitThinkingProgress(stream, text, `${this.id}-thinking`);
 			}
 		};
@@ -1439,22 +1449,21 @@ abstract class SharedServerRuntime implements EngineRuntime {
 					}
 					if (data && sessionId && (event.type === 'permission.asked' || event.type === 'question.asked') && this.belongsTo(sessionId, session.id)) {
 						const targetSession = this.knownSessions.get(sessionId) ?? session;
-						const skipExternalWait = desc.autoApprove;
-						if (!skipExternalWait) {
-							try { options?.onExternalWaitStart?.(); } catch { /* ignore */ }
-						}
+						const endWait = desc.autoApprove ? undefined : work.beginExternalWait();
 						void this.answer(event, data, targetSession, token, desc.autoApprove, desc.key, desc.identity)
 							.catch(() => { })
-							.finally(() => {
-								if (!skipExternalWait) {
-									try { options?.onExternalWaitEnd?.(); } catch { /* ignore */ }
-								}
-							});
+							.finally(endWait);
 					}
 					if (!data || sessionId !== session.id) { continue; }
+					if (event.type === 'session.status' && data.status?.type === 'retry') { work.pause(); }
 					if (event.type === 'message.updated' && data.info?.role) { roles.set(data.info.id, data.info.role); }
 					if (event.type === 'message.part.updated' && data.part) {
-						parts.set(data.part.id, data.part.type);
+						const previous = parts.get(data.part.id)?.length ?? 0;
+						const length = data.part.text?.length ?? 0;
+						if (data.part.type === 'text' && length > previous && !data.part.synthetic && roles.get(data.part.messageID!) === 'assistant') {
+							work.progress();
+						}
+						parts.set(data.part.id, { type: data.part.type, length: Math.max(previous, length) });
 						if (data.part.type === 'tool') {
 							if (data.part.state?.status === 'error' || data.part.state?.status === 'failed') {
 								const partKey = data.part.id || undefined;
@@ -1473,18 +1482,21 @@ abstract class SharedServerRuntime implements EngineRuntime {
 									}
 								}
 							}
-							this.reportToolProgress(stream, data.part, reportedTools);
+							this.reportToolProgress(stream, data.part, reportedTools, work);
 						} else if (data.part.type === 'reasoning' && data.part.text) {
 							emitReasoningSnapshot(data.part.id, data.part.text);
 						}
 					}
 					if (event.type === 'message.part.delta' && data.field === 'text' && data.delta && roles.get(data.messageID!) === 'assistant') {
-						const partType = parts.get(data.partID!);
-						if (partType === 'text') {
+						const part = parts.get(data.partID!);
+						if (part?.type === 'text') {
+							part.length += data.delta.length;
+							work.progress();
 							streamed = true;
 							stream.markdown(data.delta);
 							usageTracker.recordStreamDelta(data.delta);
-						} else if (partType === 'reasoning') {
+						} else if (part?.type === 'reasoning') {
+							work.progress();
 							emitReasoningDelta(data.partID!, data.delta);
 							usageTracker.recordStreamDelta(data.delta, { skipToolErrorScan: true });
 						}
@@ -1534,6 +1546,7 @@ abstract class SharedServerRuntime implements EngineRuntime {
 
 			let result: KiloMessage;
 			try {
+				promptDispatched = true;
 				result = await this.request<KiloMessage>(`/session/${encodeURIComponent(session.id)}/message`, session.cwd, 'POST', payloadBase, abort.signal, desc.key, desc.identity, desc.autoApprove);
 			} catch (err) {
 				const status = (err as { httpStatus?: number } | undefined)?.httpStatus;
@@ -1593,7 +1606,7 @@ abstract class SharedServerRuntime implements EngineRuntime {
 				const resolvedModelStr = formatKiloModelId(result.info.providerID ?? model?.providerID, result.info.modelID ?? model?.modelID) ?? requestedModelStr;
 				const resultUsage = turnUsageFromKiloTokens(result.info.tokens, result.info.cost, resolvedModelStr);
 				if (resultUsage) {
-					const aggregated = stepUsageAccumulator.recordStep(result.info.id || '__kilo_final', resultUsage);
+					const aggregated = stepUsageAccumulator.recordStep(result.info.id || '__kilo_step', resultUsage);
 					const normalized = usageTracker.recordRealUsage(aggregated, { cumulativeAcrossThread: false });
 					this.lastTurnUsageBySession.set(session.id, normalized);
 				}
@@ -1629,25 +1642,38 @@ abstract class SharedServerRuntime implements EngineRuntime {
 		}
 	}
 
+	async rename(session: NativeSession, title: string, token: vscode.CancellationToken): Promise<void> {
+		if (token.isCancellationRequested) { throw new vscode.CancellationError(); }
+		if (session.unmaterialized) { throw new Error(vscode.l10n.t('This conversation has no native session yet.')); }
+		const route = `/session/${encodeURIComponent(session.id)}`;
+		const serverKey = this.sessionServerKeys.get(session.id) ?? SHARED_PURE_SERVER_KEY;
+		const { signal, dispose } = this.cancellationSignal(token);
+		try {
+			await this.request(route, session.cwd, 'PATCH', { title }, signal, serverKey);
+			const saved = await this.request<KiloSession>(route, session.cwd, 'GET', undefined, signal, serverKey);
+			if (saved?.id !== session.id || saved.title !== title) {
+				throw new Error(vscode.l10n.t('{0} did not save the conversation title.', this.name));
+			}
+			this.session(saved);
+		} finally {
+			dispose();
+		}
+	}
+
 	async delete(session: NativeSession, token: vscode.CancellationToken): Promise<void> {
 		if (session.unmaterialized) {
 			this.knownSessions.delete(session.id);
 			return;
 		}
+		// Native deletion cascades to children, so only delete a verified leaf.
+		if ((await this.children(session, token)).length) {
+			throw new Error(vscode.l10n.t('{0} would also delete native child sessions. Delete those separately first.', this.name));
+		}
+		if (token.isCancellationRequested) { throw new vscode.CancellationError(); }
 		const serverKey = this.sessionServerKeys.get(session.id) ?? SHARED_PURE_SERVER_KEY;
 		const slot = this.servers.get(serverKey);
-		try {
-			if (slot?.endpoint) {
-				await this.request(`/session/${encodeURIComponent(session.id)}`, session.cwd, 'DELETE', undefined, undefined, serverKey, slot.identity, slot.autoApprove);
-			} else {
-				await capture(this.executable, ['session', 'delete', session.id], token, undefined, undefined, this.remoteTarget);
-			}
-		} catch (error) {
-			const message = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
-			if (!message.includes('404') && !message.includes('not found') && !message.includes('does not exist')) {
-				throw error;
-			}
-		}
+		const deleted = await this.request<boolean | undefined>(`/session/${encodeURIComponent(session.id)}`, session.cwd, 'DELETE', undefined, undefined, serverKey, slot?.identity, slot?.autoApprove);
+		if (deleted === false) { throw new Error(vscode.l10n.t('{0} did not delete the conversation.', this.name)); }
 		this.sessionServerKeys.delete(session.id);
 		if (!isSharedPureServerKey(serverKey) && slot) {
 			slot.tunnel?.dispose();
@@ -1659,11 +1685,6 @@ abstract class SharedServerRuntime implements EngineRuntime {
 			this.servers.delete(serverKey);
 		}
 		this.knownSessions.delete(session.id);
-		for (const [id, entry] of [...this.knownSessions.entries()]) {
-			if (entry.parentId === session.id) {
-				this.knownSessions.delete(id);
-			}
-		}
 	}
 
 	dispose(): void {
@@ -1688,6 +1709,7 @@ export class KiloRuntime extends SharedServerRuntime {
 
 	async list(token: vscode.CancellationToken, _projectCwd?: string): Promise<NativeSession[]> {
 		const output = await capture(this.executable, ['session', 'list', '--all', '--format', 'json'], token, undefined, undefined, this.remoteTarget);
+		if (!output.trim()) { return []; }
 		return readJsonOutput<KiloSessionListItem[]>(output).map(item => {
 			const entry: NativeSession = { id: item.id, cwd: item.directory, label: item.title, created: item.created, updated: item.updated };
 			this.knownSessions.set(entry.id, entry);

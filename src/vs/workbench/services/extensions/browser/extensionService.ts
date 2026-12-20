@@ -3,6 +3,7 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
+import { ADE_ENGINE_EXTENSIONS, ADE_REGISTERED_ENGINES } from '../../../../platform/ade/common/adeModels.js';
 import { mainWindow } from '../../../../base/browser/window.js';
 import { Schemas } from '../../../../base/common/network.js';
 import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
@@ -150,7 +151,16 @@ export class ExtensionService extends AbstractExtensionService implements IExten
 		]);
 
 		if (remoteExtensions.length) {
-			emitter.emitOne(new RemoteExtensions(remoteExtensions));
+			// An embedded remote tab hosts exactly one provider. Other agents'
+			// language and startup activations otherwise block its extension host.
+			const params = new URLSearchParams(mainWindow.location.search);
+			const agent = mainWindow.location.hostname === '127.0.0.1' && params.has('aexusViewId')
+				? ADE_REGISTERED_ENGINES.find(id => id === params.get('aexusSession')) : undefined;
+			const providers = Object.values(ADE_ENGINE_EXTENSIONS);
+			emitter.emitOne(new RemoteExtensions(agent ? remoteExtensions.filter(extension =>
+				!providers.includes(ExtensionIdentifier.toKey(extension.identifier))
+				|| ExtensionIdentifier.equals(extension.identifier, ADE_ENGINE_EXTENSIONS[agent])
+			) : remoteExtensions));
 		}
 		emitter.emitOne(new LocalExtensions(localExtensions));
 	}

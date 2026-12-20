@@ -1087,8 +1087,8 @@ export class WebviewElement extends Disposable implements IWebviewElement, Webvi
 		this._webviewFindWidget?.reveal(undefined, animated);
 	}
 
-	public hideFind(animated = true) {
-		this._webviewFindWidget?.hide(animated);
+	public hideFind(animated = true, restoreFocus = true) {
+		this._webviewFindWidget?.hide(animated, restoreFocus);
 	}
 
 	public runFindAction(previous: boolean) {

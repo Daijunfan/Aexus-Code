@@ -62,7 +62,7 @@ suite('Project terminal targets', () => {
 		};
 	}
 
-	test('synchronizes unified workspace project selection across IDE and ADE without retargeting existing launches', () => {
+	test('keeps IDE and ADE project selection independent without retargeting existing launches', () => {
 		const { terminals, ide, ade, modes } = setup();
 		ide.selectProject(URI.file('/projects/Alpha'));
 		const initial = terminals.getLaunchConfig(terminals.currentProject!);
@@ -79,10 +79,26 @@ suite('Project terminal targets', () => {
 		}, {
 			initial: '/projects/Alpha',
 			ade: 'Beta',
-			ide: 'Beta',
+			ide: 'Alpha',
 			adeProjects: ['Alpha', 'Beta'],
 			initialTitle: 'Alpha · Local',
 		});
+	});
+
+	test('each mode returns home without leaving the other focused project', () => {
+		const { terminals, ide, ade, modes } = setup();
+		ide.enterProject(URI.file('/projects/Alpha'));
+		ade.focusProject(URI.file('/projects/Beta'));
+		modes.setMode('ade');
+		assert.strictEqual(terminals.currentProject?.name, 'Beta');
+		modes.setMode('ide');
+		assert.strictEqual(terminals.currentProject?.name, 'Alpha');
+		ide.goHome();
+		assert.strictEqual(ade.focusedProject?.name, 'Beta');
+		ide.goForward();
+		ade.focusProject();
+		assert.strictEqual(ide.focusedProject?.name, 'Alpha');
+		assert.strictEqual(ade.focusedProject, undefined);
 	});
 
 	test('persists distinct SSH host and project pairs without storing authentication', () => {
@@ -173,7 +189,7 @@ suite('Project terminal targets', () => {
 		]);
 	});
 
-	test('opens terminals in the active Engineering folder and preserves the configured SSH alias', async () => {
+	test('opens terminals in the active ADE folder and preserves the configured SSH alias', async () => {
 		const host = createCloudHostFixture({ id: 'host-build', name: 'Build host', alias: 'Build-Linux', hostName: '192.0.2.10', user: 'build', os: 'linux' });
 		const { services, ade, modes } = setup([host]);
 		modes.setMode('ade');

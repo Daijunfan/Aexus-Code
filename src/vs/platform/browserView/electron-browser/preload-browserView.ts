@@ -84,8 +84,9 @@ function init() {
 			return;
 		}
 
-		// Never handle Insert (or Help, which can be emitted by Ctrl+Insert on Mac) as keybindings.
-		if (event.key === 'Insert' || event.key === 'Help') {
+		// Chromium can report Cmd/Ctrl+Numpad0 as Insert. Keep physical Insert and Help native.
+		const isModifiedNumpad0 = event.code === 'Numpad0' && (event.metaKey || event.ctrlKey);
+		if (event.key === 'Help' || (event.key === 'Insert' && !isModifiedNumpad0)) {
 			return;
 		}
 

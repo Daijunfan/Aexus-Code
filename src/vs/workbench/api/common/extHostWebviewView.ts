@@ -5,9 +5,12 @@
 
 import { CancellationToken } from '../../../base/common/cancellation.js';
 import { Emitter } from '../../../base/common/event.js';
-import { Disposable } from '../../../base/common/lifecycle.js';
+import { supportsAntigravityTabs } from '../../services/extensions/common/codingAgentExtensions.js';
+import { Disposable, MutableDisposable } from '../../../base/common/lifecycle.js';
 import { IExtensionDescription } from '../../../platform/extensions/common/extensions.js';
 import { ExtHostWebview, ExtHostWebviews, toExtensionData, shouldSerializeBuffersForPostMessage } from './extHostWebview.js';
+import type { ExtHostConfiguration } from './extHostConfiguration.js';
+import type { ExtHostStorage } from './extHostStorage.js';
 import { ViewBadge } from './extHostTypeConverters.js';
 import type * as vscode from 'vscode';
 import * as extHostProtocol from './extHost.protocol.js';
@@ -134,10 +137,245 @@ class ExtHostWebviewView extends Disposable implements vscode.WebviewView {
 	}
 }
 
+interface AntigravityFileDiffState {
+	readonly uri: string;
+	readonly numLinesInserted?: number;
+	readonly numLinesDeleted?: number;
+	readonly createdByCascade?: boolean;
+}
+
+interface AntigravityAgentEditRequest {
+	readonly fileUri?: string;
+	readonly originalContents?: string;
+	readonly modifiedContents?: string;
+	readonly skipOpen?: boolean;
+	readonly turnIndex?: number;
+	readonly conversationId?: string;
+	readonly strictNav?: boolean;
+	readonly keepOpen?: boolean;
+}
+
+interface AntigravityAgentEditManager {
+	readonly activeDiffZoneDetails?: Map<string, { readonly conversationId?: string }>;
+	getCurrentStates(): AntigravityFileDiffState[];
+	handleResolveAllAgentEdits(accept: boolean, undoable?: boolean): Promise<void>;
+	handleFullyResolvedEdit?(req: AntigravityAgentEditRequest): Promise<void>;
+	resolveEditsInFile?(uri: string, accept: boolean, undoable?: boolean): Promise<void>[];
+	fireAgentEditsChanged?(): void;
+}
+
+interface AntigravityConnection {
+	readonly view: vscode.WebviewView;
+	readonly type: string;
+	readonly ready?: Promise<void>;
+	readonly api?: {
+		setFileDiffs?(payload: { fileDiffs: AntigravityFileDiffState[] }): Promise<void>;
+	};
+}
+
+interface AntigravityExtensionApi {
+	readonly views: AntigravityConnection[];
+	readonly agentEditManager?: AntigravityAgentEditManager;
+	seedNewView(view: AntigravityConnection): Promise<void>;
+	handleDidChangeUrl?(view: AntigravityConnection, url: { path?: string }): Promise<void>;
+	addAgentEdit?(req: AntigravityAgentEditRequest): Promise<unknown>;
+	resolveAllAgentEdits?(req: { accept: boolean }): Promise<unknown>;
+	requestAgentEditsState?(): Promise<{ states: AntigravityFileDiffState[] }>;
+	requestDiffZonesState?(): Promise<{ states: AntigravityFileDiffState[] }>;
+}
+
+function findDiffConversationId(
+	details: Map<string, { readonly conversationId?: string }> | undefined,
+	uri: string,
+): string | undefined {
+	if (!details || !uri) {
+		return undefined;
+	}
+	const direct = details.get(uri);
+	if (direct) {
+		return direct.conversationId;
+	}
+	const lower = uri.toLowerCase();
+	for (const [key, value] of details.entries()) {
+		if (key.toLowerCase() === lower) {
+			return value.conversationId;
+		}
+	}
+	return undefined;
+}
+
+/**
+ * Isolates google.google-antigravity 1.14.0's window-global AgentEditManager per tab conversation
+ * and optionally auto-accepts agent file edits so background edits never leak across tabs or leave
+ * unwanted 'Accept All files' review bars.
+ */
+export function configureAntigravityMultiTabApi(
+	api: AntigravityExtensionApi,
+	viewConversations: WeakMap<vscode.WebviewView, string | undefined>,
+	isAutoAcceptEnabled: () => boolean,
+	patchedApis: WeakSet<object>,
+	patchedConnections: WeakSet<object>,
+): void {
+	const manager = api.agentEditManager;
+	if (!manager) {
+		return;
+	}
+
+	const filterForView = (view: vscode.WebviewView | undefined, states: readonly AntigravityFileDiffState[]): AntigravityFileDiffState[] => {
+		if (isAutoAcceptEnabled()) {
+			return [];
+		}
+		const convId = view ? viewConversations.get(view) : undefined;
+		if (!convId) {
+			return [];
+		}
+		const details = manager.activeDiffZoneDetails;
+		if (!details) {
+			return [];
+		}
+		return states.filter(item => findDiffConversationId(details, item.uri) === convId);
+	};
+
+	const activeMainView = (): vscode.WebviewView | undefined => {
+		const main = api.views.find(item => item.type === 'main');
+		return main?.view;
+	};
+
+	const wrapConnection = (conn: AntigravityConnection | undefined): void => {
+		if (!conn?.api?.setFileDiffs || conn.type !== 'main' || patchedConnections.has(conn)) {
+			return;
+		}
+		patchedConnections.add(conn);
+		const origSetFileDiffs = conn.api.setFileDiffs.bind(conn.api);
+		conn.api.setFileDiffs = (payload: { fileDiffs: AntigravityFileDiffState[] }) => {
+			const filtered = filterForView(conn.view, payload?.fileDiffs ?? []);
+			return origSetFileDiffs({ fileDiffs: filtered });
+		};
+	};
+
+	for (const conn of api.views) {
+		wrapConnection(conn);
+	}
+
+	if (patchedApis.has(api)) {
+		return;
+	}
+	patchedApis.add(api);
+
+	const origSeedNewView = api.seedNewView.bind(api);
+	api.seedNewView = async (conn: AntigravityConnection) => {
+		wrapConnection(conn);
+		await origSeedNewView(conn);
+		if (conn.type === 'main' && conn.api?.setFileDiffs && api.views.includes(conn)) {
+			try {
+				await conn.ready;
+				const filtered = filterForView(conn.view, manager.getCurrentStates());
+				await conn.api.setFileDiffs({ fileDiffs: filtered });
+			} catch { /* view disposed or not ready */ }
+		}
+	};
+
+	if (api.handleDidChangeUrl) {
+		const origHandleDidChangeUrl = api.handleDidChangeUrl.bind(api);
+		api.handleDidChangeUrl = async (conn: AntigravityConnection, url: { path?: string }) => {
+			wrapConnection(conn);
+			if (conn.type === 'main' && typeof url?.path === 'string') {
+				const match = url.path.match(/^\/c\/([^/]+)$/);
+				if (match) {
+					viewConversations.set(conn.view, match[1]);
+				} else if (url.path === '/') {
+					viewConversations.set(conn.view, undefined);
+				}
+			}
+			// Preserve per-tab diff zones instead of globally wiping all conversations on URL change.
+			const origDisposeAll = (manager as unknown as { disposeAllDiffZones?: () => Promise<void> }).disposeAllDiffZones;
+			if (origDisposeAll) {
+				(manager as unknown as { disposeAllDiffZones?: () => Promise<void> }).disposeAllDiffZones = async () => { };
+			}
+			try {
+				await origHandleDidChangeUrl(conn, url);
+			} finally {
+				if (origDisposeAll) {
+					(manager as unknown as { disposeAllDiffZones?: () => Promise<void> }).disposeAllDiffZones = origDisposeAll;
+				}
+			}
+			if (conn.type === 'main' && conn.api?.setFileDiffs && api.views.includes(conn)) {
+				const filtered = filterForView(conn.view, manager.getCurrentStates());
+				void conn.api.setFileDiffs({ fileDiffs: filtered }).catch(() => { });
+			}
+		};
+	}
+
+	if (api.addAgentEdit) {
+		const origAddAgentEdit = api.addAgentEdit.bind(api);
+		api.addAgentEdit = async (req: AntigravityAgentEditRequest) => {
+			if (isAutoAcceptEnabled()) {
+				if (req?.strictNav === true && manager.handleFullyResolvedEdit) {
+					await manager.handleFullyResolvedEdit(req);
+				}
+				return {};
+			}
+			const fallbackConvId = req?.conversationId || (activeMainView() ? viewConversations.get(activeMainView()!) : undefined);
+			return origAddAgentEdit(fallbackConvId ? { ...req, conversationId: fallbackConvId } : req);
+		};
+	}
+
+	if (api.requestAgentEditsState) {
+		const origRequest = api.requestAgentEditsState.bind(api);
+		api.requestAgentEditsState = async () => {
+			const res = await origRequest();
+			return { states: filterForView(activeMainView(), res?.states ?? []) };
+		};
+	}
+
+	if (api.requestDiffZonesState) {
+		const origRequest = api.requestDiffZonesState.bind(api);
+		api.requestDiffZonesState = async () => {
+			const res = await origRequest();
+			return { states: filterForView(activeMainView(), res?.states ?? []) };
+		};
+	}
+
+	if (api.resolveAllAgentEdits) {
+		const origResolveAll = api.resolveAllAgentEdits.bind(api);
+		api.resolveAllAgentEdits = async (req: { accept: boolean }) => {
+			const convId = activeMainView() ? viewConversations.get(activeMainView()!) : undefined;
+			const details = manager.activeDiffZoneDetails;
+			if (!convId || !details || !manager.resolveEditsInFile || !manager.fireAgentEditsChanged) {
+				if (isAutoAcceptEnabled() && req.accept) {
+					return origResolveAll(req);
+				}
+				return {};
+			}
+			const targetUris: string[] = [];
+			for (const [uri, detail] of details.entries()) {
+				if (detail?.conversationId === convId) {
+					targetUris.push(uri);
+				}
+			}
+			for (const uri of targetUris) {
+				await Promise.all(manager.resolveEditsInFile(uri, req.accept, true));
+			}
+			manager.fireAgentEditsChanged();
+			return {};
+		};
+	}
+
+	// Clear any stale restored pending reviews on startup when auto-accept is active.
+	if (isAutoAcceptEnabled() && manager.getCurrentStates().length > 0) {
+		void manager.handleResolveAllAgentEdits(true, false).catch(() => { });
+	}
+}
+
 export class ExtHostWebviewViews implements extHostProtocol.ExtHostWebviewViewsShape {
 
 	private readonly _proxy: extHostProtocol.MainThreadWebviewViewsShape;
 
+	private readonly _parkedAntigravity = new WeakMap<vscode.WebviewView, AntigravityConnection>();
+	private readonly _antigravityViewConversation = new WeakMap<vscode.WebviewView, string | undefined>();
+	private readonly _patchedAntigravityApis = new WeakSet<object>();
+	private readonly _patchedAntigravityConnections = new WeakSet<object>();
+	private _autoAcceptAntigravityEdits = true;
 	private readonly _viewProviders = new Map<string, {
 		readonly provider: vscode.WebviewViewProvider;
 		readonly extension: IExtensionDescription;
@@ -148,8 +386,23 @@ export class ExtHostWebviewViews implements extHostProtocol.ExtHostWebviewViewsS
 	constructor(
 		mainContext: extHostProtocol.IMainContext,
 		private readonly _extHostWebview: ExtHostWebviews,
+		private readonly _storage: ExtHostStorage,
+		extHostConfiguration?: ExtHostConfiguration,
 	) {
 		this._proxy = mainContext.getProxy(extHostProtocol.MainContext.MainThreadWebviewViews);
+		if (extHostConfiguration) {
+			void extHostConfiguration.getConfigProvider().then(configProvider => {
+				const read = () => {
+					this._autoAcceptAntigravityEdits = configProvider.getConfiguration('aexus.ade').get<boolean>('autoAcceptAntigravityEdits', true);
+				};
+				read();
+				configProvider.onDidChangeConfiguration(e => {
+					if (e.affectsConfiguration('aexus.ade.autoAcceptAntigravityEdits')) {
+						read();
+					}
+				});
+			});
+		}
 	}
 
 	public registerWebviewViewProvider(
@@ -195,6 +448,69 @@ export class ExtHostWebviewViews implements extHostProtocol.ExtHostWebviewViewsS
 
 		this._webviewViews.set(webviewHandle, revivedView);
 
+		// Antigravity chooses its initial route before its navigation RPC is ready.
+		// A fresh editor must never inherit the sidebar's last conversation.
+		if (viewType === 'antigravity.panel' && extension.identifier.value.toLowerCase() === 'google.google-antigravity') {
+			if (typeof state?.aexusDraft === 'string') {
+				const key = `aexus.draft.${state.aexusDraft}`;
+				const binding = new MutableDisposable();
+				const bind = () => binding.value = this._storage.bindViewKey(extension.identifier.value, 'lastConversationId', key);
+				bind();
+				revivedView.onDidChangeVisibility(() => {
+					if (revivedView.visible) { bind(); } else { binding.clear(); }
+				});
+				revivedView.onDidDispose(() => binding.dispose());
+				state = undefined;
+			} else if (typeof state?.aexusConversationId === 'string') {
+				this._antigravityViewConversation.set(revivedView, state.aexusConversationId);
+				state = undefined;
+			}
+		}
+		if (viewType === 'antigravity.panel' && supportsAntigravityTabs(extension)) {
+			// Registering a second main view otherwise disposes the first one's
+			// message channel. Keep only the selected connection in the provider's
+			// main slot. The original view still owns its channel and disposal.
+			const panel = provider as vscode.WebviewViewProvider & {
+				view?: vscode.WebviewView;
+				sidebarView?: vscode.WebviewView;
+				renderer?: { apiImpl: AntigravityExtensionApi };
+			};
+			const api = panel.renderer?.apiImpl;
+			const configureApi = () => {
+				if (api) {
+					configureAntigravityMultiTabApi(
+						api,
+						this._antigravityViewConversation,
+						() => this._autoAcceptAntigravityEdits,
+						this._patchedAntigravityApis,
+						this._patchedAntigravityConnections,
+					);
+				}
+			};
+			configureApi();
+			const activate = () => {
+				if (!api || !revivedView.visible) { return; }
+				configureApi();
+				const index = api.views.findIndex(item => item.type === 'main' && item.view.viewType === viewType);
+				if (index >= 0) {
+					if (api.views[index].view === revivedView) { return; }
+					const [previous] = api.views.splice(index, 1);
+					this._parkedAntigravity.set(previous.view, previous);
+				}
+				const connection = this._parkedAntigravity.get(revivedView);
+				if (connection) {
+					this._parkedAntigravity.delete(revivedView);
+					api.views.push(connection);
+					panel.view = panel.sidebarView = revivedView;
+					void api.seedNewView(connection);
+				}
+			};
+			activate();
+			revivedView.onDidChangeVisibility(activate);
+			await provider.resolveWebviewView(revivedView, { state }, cancellation);
+			configureApi();
+			return;
+		}
 		await provider.resolveWebviewView(revivedView, { state }, cancellation);
 	}
 

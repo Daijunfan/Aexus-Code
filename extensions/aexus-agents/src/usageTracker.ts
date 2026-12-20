@@ -9,6 +9,11 @@ export interface EngineTurnTokenUsage {
 	readonly outputTokens: number;
 	readonly cacheReadTokens?: number;
 	readonly cacheWriteTokens?: number;
+	/** Longer-lived writes are subsets of cacheWriteTokens. */
+	readonly cacheWrite1hTokens?: number;
+	readonly cacheWrite12hTokens?: number;
+	/** Distinct model calls that make up this turn, never extra tokens. */
+	readonly steps?: readonly EngineTurnTokenUsage[];
 	readonly totalTokens: number;
 	/** Measured engine/system initialization tokens (grey context segment). */
 	readonly contextInitTokens?: number;
@@ -209,7 +214,7 @@ function readUsageModelString(record: Record<string, unknown>): string | undefin
 	const topProvider = typeof record.provider === 'string' && record.provider.trim()
 		? record.provider.trim()
 		: (typeof record.providerID === 'string' && record.providerID.trim() ? record.providerID.trim() : undefined);
-	for (const key of ['model', 'modelId', 'model_id', 'modelID']) {
+	for (const key of ['model', 'modelId', 'model_id', 'modelID', 'modelVersion', 'model_version']) {
 		const val = record[key];
 		if (typeof val === 'string' && val.trim() && val.trim().toLowerCase() !== 'default') {
 			const m = val.trim();
@@ -333,6 +338,7 @@ export function normalizeProviderTokenUsage(
 
 	const inclusiveFlatCacheRead = readFiniteNonNegativeNumber(
 		record,
+		'cachedReadTokens',
 		'cachedInputTokens',
 		'cached_input_tokens',
 		'cached_tokens',
@@ -346,6 +352,17 @@ export function normalizeProviderTokenUsage(
 	const cacheReadTokens = exclusiveCacheRead ?? inclusiveFlatCacheRead ?? nestedDetailsCacheRead ?? 0;
 	const schemaIsInclusive = exclusiveCacheRead === undefined && (inclusiveFlatCacheRead !== undefined || nestedDetailsCacheRead !== undefined);
 
+	const creation = record.cache_creation as Record<string, unknown> | undefined;
+	const cacheWrite1hTokens = readFiniteNonNegativeNumber(record, 'cacheWrite1hTokens', 'cacheCreationEphemeral1hInputTokens')
+		?? (creation && readFiniteNonNegativeNumber(creation, 'ephemeral_1h_input_tokens')) ?? 0;
+	const cacheWrite5mTokens = readFiniteNonNegativeNumber(record, 'cacheCreationEphemeral5mInputTokens')
+		?? (creation && readFiniteNonNegativeNumber(creation, 'ephemeral_5m_input_tokens')) ?? 0;
+	const details = inputDetails ?? promptDetails;
+	const writeDetails = (details?.cache_write_tokens_details ?? details?.cacheWriteTokensDetails) as Record<string, unknown> | undefined;
+	const cacheWrite12hTokens = readFiniteNonNegativeNumber(record, 'cacheWrite12hTokens')
+		?? (writeDetails && readFiniteNonNegativeNumber(writeDetails, 'ttl_12h_tokens', 'ttl12hTokens')) ?? 0;
+	const includedWrites = readFiniteNonNegativeNumber(record, 'cachedWriteTokens')
+		?? (details && readFiniteNonNegativeNumber(details, 'cache_write_tokens', 'cacheWriteTokens', 'cache_creation_tokens', 'cacheCreationTokens'));
 	const cacheWriteTokens = readFiniteNonNegativeNumber(
 		record,
 		'cache_creation_input_tokens',
@@ -355,9 +372,8 @@ export function normalizeProviderTokenUsage(
 		'cacheWrite',
 	)
 		?? (cacheObj ? readFiniteNonNegativeNumber(cacheObj, 'write') : undefined)
-		?? (inputDetails ? readFiniteNonNegativeNumber(inputDetails, 'cache_creation_tokens', 'cacheCreationTokens') : undefined)
-		?? (promptDetails ? readFiniteNonNegativeNumber(promptDetails, 'cache_creation_tokens', 'cacheCreationTokens') : undefined)
-		?? 0;
+		?? includedWrites
+		?? (cacheWrite1hTokens + cacheWrite5mTokens);
 
 	const explicitDeepSeekMiss = readFiniteNonNegativeNumber(record, 'prompt_cache_miss_tokens');
 	const rawInput = readFiniteNonNegativeNumber(
@@ -381,7 +397,7 @@ export function normalizeProviderTokenUsage(
 	);
 	const geminiCandidates = readFiniteNonNegativeNumber(record, 'candidatesTokenCount', 'candidates_token_count');
 	const geminiThoughts = readFiniteNonNegativeNumber(record, 'thoughtsTokenCount', 'thoughts_token_count') ?? 0;
-	const outputTokens = directOutput ?? (geminiCandidates !== undefined ? geminiCandidates + geminiThoughts : 0);
+	let outputTokens = directOutput ?? ((geminiCandidates ?? 0) + geminiThoughts);
 
 	const reportedTotal = readFiniteNonNegativeNumber(
 		record,
@@ -392,29 +408,21 @@ export function normalizeProviderTokenUsage(
 		'total_token_count',
 	) ?? 0;
 
-	let nonCachedInput: number;
-	if (explicitDeepSeekMiss !== undefined) {
-		nonCachedInput = explicitDeepSeekMiss;
-	} else if (exclusiveCacheRead !== undefined) {
-		// Explicitly exclusive cache schema (`cache_read_input_tokens`, `cacheReadTokens`, `cacheRead`, `cache.read`):
-		// `rawInput` is already non-cached regardless of `reportedTotal` or provider hints (#123 #2b/#2c).
-		nonCachedInput = rawInput;
-	} else if (cacheReadTokens > 0 && rawInput >= cacheReadTokens) {
-		const inclusiveCandidate = rawInput + outputTokens + cacheWriteTokens;
-		const exclusiveCandidate = inclusiveCandidate + cacheReadTokens;
-		if (reportedTotal > 0) {
-			if (reportedTotal >= exclusiveCandidate) {
-				nonCachedInput = rawInput;
-			} else if (inclusiveCandidate <= reportedTotal && reportedTotal < exclusiveCandidate) {
-				nonCachedInput = rawInput - cacheReadTokens;
-			} else {
-				nonCachedInput = (hints?.inputIncludesCacheRead ?? schemaIsInclusive) ? rawInput - cacheReadTokens : rawInput;
-			}
-		} else {
-			nonCachedInput = (hints?.inputIncludesCacheRead ?? schemaIsInclusive) ? rawInput - cacheReadTokens : rawInput;
-		}
-	} else {
-		nonCachedInput = rawInput;
+	// Anthropic, Pi and OpenCode already separate cache reads/writes from input.
+	// OpenAI details and Gemini cache counts are subsets of the prompt.
+	const includedReads = (hints?.inputIncludesCacheRead ?? schemaIsInclusive) && exclusiveCacheRead === undefined ? cacheReadTokens : 0;
+	const includedCache = includedReads + (includedWrites ?? 0);
+	const allSeparate = rawInput + outputTokens + cacheReadTokens + cacheWriteTokens;
+	const nonCachedInput = explicitDeepSeekMiss ?? (rawInput >= includedCache && reportedTotal < allSeparate
+		? rawInput - includedCache
+		: rawInput);
+
+	// OpenCode separates reasoning from visible output. ACP agents can report
+	// thoughts either way. OpenAI and Claude output counts already include them.
+	const reasoning = readFiniteNonNegativeNumber(record, 'reasoning', 'thoughtTokens') ?? 0;
+	const beforeReasoning = nonCachedInput + cacheReadTokens + cacheWriteTokens + outputTokens;
+	if (reasoning > 0 && (!reportedTotal || reportedTotal >= beforeReasoning + reasoning)) {
+		outputTokens += reasoning;
 	}
 
 	const componentSum = nonCachedInput + outputTokens + cacheReadTokens + cacheWriteTokens;
@@ -428,11 +436,13 @@ export function normalizeProviderTokenUsage(
 		outputTokens,
 		cacheReadTokens,
 		cacheWriteTokens,
+		...(cacheWrite1hTokens ? { cacheWrite1hTokens: Math.min(cacheWriteTokens, cacheWrite1hTokens) } : {}),
+		...(cacheWrite12hTokens ? { cacheWrite12hTokens: Math.min(cacheWriteTokens, cacheWrite12hTokens) } : {}),
 		totalTokens,
 		...(outerDurationMs !== undefined ? { durationMs: outerDurationMs } : {}),
 		...(outerCostUsd !== undefined ? { costUsd: outerCostUsd } : {}),
 		...(outerModel ? { model: outerModel } : {}),
-		estimated: false,
+		estimated: totalTokens > componentSum,
 	};
 }
 
@@ -463,6 +473,8 @@ export function createMultiStepTurnUsageAccumulator(): MultiStepTurnUsageAccumul
 		let outputTokens = 0;
 		let cacheReadTokens = 0;
 		let cacheWriteTokens = 0;
+		let cacheWrite1hTokens = 0;
+		let cacheWrite12hTokens = 0;
 		let hasCache = false;
 		let totalTokens = 0;
 		let costUsd = 0;
@@ -470,7 +482,7 @@ export function createMultiStepTurnUsageAccumulator(): MultiStepTurnUsageAccumul
 		let durationMs = 0;
 		let hasDuration = false;
 		let model: string | undefined;
-		let allEstimated = true;
+		let estimated = false;
 		let maxToolErrors = 0;
 		let anyToolError = false;
 
@@ -481,6 +493,8 @@ export function createMultiStepTurnUsageAccumulator(): MultiStepTurnUsageAccumul
 				hasCache = true;
 				cacheReadTokens += Math.max(0, u.cacheReadTokens ?? 0);
 				cacheWriteTokens += Math.max(0, u.cacheWriteTokens ?? 0);
+				cacheWrite1hTokens += u.cacheWrite1hTokens ?? 0;
+				cacheWrite12hTokens += u.cacheWrite12hTokens ?? 0;
 			}
 			totalTokens += Math.max(
 				u.totalTokens,
@@ -497,9 +511,7 @@ export function createMultiStepTurnUsageAccumulator(): MultiStepTurnUsageAccumul
 			if (u.model) {
 				model = u.model;
 			}
-			if (u.estimated !== true) {
-				allEstimated = false;
-			}
+			estimated ||= u.estimated === true;
 			if (u.hadToolError || (u.toolErrorCount ?? 0) > 0) {
 				anyToolError = true;
 				maxToolErrors = Math.max(maxToolErrors, u.toolErrorCount ?? 1);
@@ -515,7 +527,10 @@ export function createMultiStepTurnUsageAccumulator(): MultiStepTurnUsageAccumul
 			...(hasDuration ? { durationMs } : {}),
 			...(model ? { model } : {}),
 			...(anyToolError ? { hadToolError: true, ...(maxToolErrors > 0 ? { toolErrorCount: maxToolErrors } : {}) } : {}),
-			estimated: allEstimated,
+			...(cacheWrite1hTokens ? { cacheWrite1hTokens } : {}),
+			...(cacheWrite12hTokens ? { cacheWrite12hTokens } : {}),
+			...(steps.size > 1 ? { steps: [...steps.values()] } : {}),
+			estimated,
 		};
 	};
 
@@ -570,6 +585,24 @@ export function createMultiStepTurnUsageAccumulator(): MultiStepTurnUsageAccumul
 			return steps.size;
 		},
 	};
+}
+
+/** Result totals remain authoritative when streaming snapshots are incomplete. */
+export function withMatchingUsageSteps(result: EngineTurnTokenUsage, aggregate: EngineTurnTokenUsage | undefined): EngineTurnTokenUsage {
+	if (!aggregate || aggregate.totalTokens <= 0) {
+		return result;
+	}
+	if (result.totalTokens <= 0) {
+		return { ...result, ...aggregate };
+	}
+	if (result.inputTokens !== aggregate.inputTokens || result.outputTokens !== aggregate.outputTokens
+		|| (result.cacheReadTokens ?? 0) !== (aggregate.cacheReadTokens ?? 0)
+		|| (result.cacheWriteTokens ?? 0) !== (aggregate.cacheWriteTokens ?? 0)
+		|| (result.cacheWrite1hTokens ?? 0) !== (aggregate.cacheWrite1hTokens ?? 0)
+		|| (result.cacheWrite12hTokens ?? 0) !== (aggregate.cacheWrite12hTokens ?? 0)) {
+		return result;
+	}
+	return { ...result, model: aggregate.model ?? result.model, steps: aggregate.steps };
 }
 
 export interface TurnInterimUsageTracker {
@@ -692,6 +725,8 @@ export function createTurnInterimUsageTracker(
 					outputTokens,
 					...(rawUsage.cacheReadTokens !== undefined || baseline.cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
 					...(rawUsage.cacheWriteTokens !== undefined || baseline.cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
+					...(rawUsage.cacheWrite1hTokens !== undefined ? { cacheWrite1hTokens: computeDeltaCounter(rawUsage.cacheWrite1hTokens, baseline.cacheWrite1hTokens) } : {}),
+					...(rawUsage.cacheWrite12hTokens !== undefined ? { cacheWrite12hTokens: computeDeltaCounter(rawUsage.cacheWrite12hTokens, baseline.cacheWrite12hTokens) } : {}),
 					totalTokens,
 					...(deltaCostUsd !== undefined ? { costUsd: deltaCostUsd } : {}),
 				};

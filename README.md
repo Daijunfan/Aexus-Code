@@ -25,11 +25,9 @@
   <img src="docs/promo/aexus-01-flagship-command-center-dark.png" width="100%" alt="Aexus Code ADE Command Center" />
 </p>
 
-## Engineering on main
+## ADE and IDE
 
-Open a project’s Engineering page in the desktop sidebar. Aexus Code connects to an independent Aether process. Desktop and browser share the same worktrees, topology, fact DAG and boards. Selecting an employee opens the native Chat sidebar with streaming thoughts, tools, file diffs and in-turn messages. The IDE continues to provide SSH host management, standalone chat and workbench mode switching.
-
-For a source checkout, build the sibling Aexus-Aether repository and place its `target/release/aether` on PATH or set `AETHER_EXECUTABLE`. The previous desktop protocol, command reference and release screenshots are available in the `legacy-electron-v1.1.0` tag.
+Each local or SSH folder is one ADE project. Open a project session in the editor, monitor all sessions in the right sidebar, or ask the global secretary to create a session and relay a request. IDE keeps its folder-specific session list. Run `aexus-code ade help` on macOS. See the [ADE and CLI guide](docs/ADE.md).
 
 ## Quick Start: Download or Build from Source
 

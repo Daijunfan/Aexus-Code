@@ -38,6 +38,7 @@ suite('ElectronWebviewElement', () => {
 			setIgnoreMenuShortcuts: async () => { },
 			findInFrame: async (...args) => { calls.push({ command: 'findInFrame', args }); },
 			stopFindInFrame: async (...args) => { calls.push({ command: 'stopFindInFrame', args }); },
+			hasUnsentDraft: async () => false,
 		};
 		const channel = ProxyChannel.fromService(service, store.add(new DisposableStore()));
 		instantiationService.stub(IMainProcessService, {

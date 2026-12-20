@@ -32,6 +32,8 @@
 				"commands": [
 					{ "name": "compact", "description": "%cmdCompact%" },
 					{ "name": "fork", "description": "Fork the current conversation into a new branch" },
+					{ "name": "review", "description": "Review uncommitted changes or provide review instructions" },
+					{ "name": "status", "description": "Show session and engine status" },
 					{ "name": "plan", "description": "%cmdPlan%" },
 					{ "name": "clear", "description": "%cmdClear%" },
 					{ "name": "model", "description": "%cmdModel%" },

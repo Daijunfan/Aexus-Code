@@ -66,6 +66,17 @@ import { getEditorTransferVetoDetail } from './editorTransferVeto.js';
 
 export class EditorGroupView extends Themable implements IEditorGroupView {
 
+	keepEmpty = false;
+
+	private _pageHidden = false;
+	get pageHidden(): boolean { return this._pageHidden; }
+	set pageHidden(hidden: boolean) {
+		if (this._pageHidden === hidden) { return; }
+		this._pageHidden = hidden;
+		// Webviews live outside the grid. A hidden group may never get a zero-size layout.
+		this.editorPane.setVisible(!hidden);
+	}
+
 	//#region factory
 
 	static createNew(editorPartsView: IEditorPartsView, groupsView: IEditorGroupsView, groupsLabel: string, groupIndex: number, instantiationService: IInstantiationService, options?: IEditorGroupViewOptions): IEditorGroupView {
@@ -919,7 +930,7 @@ export class EditorGroupView extends Themable implements IEditorGroupView {
 	private onDidVisibilityChange(visible: boolean): void {
 
 		// Forward to active editor pane
-		this.editorPane.setVisible(visible);
+		this.editorPane.setVisible(visible && !this.pageHidden);
 	}
 
 	private onDidGainFocus(): void {
@@ -1672,10 +1683,10 @@ export class EditorGroupView extends Themable implements IEditorGroupView {
 		// optimization, this group (if active) would first trigger a active editor change
 		// event because it became empty, only to then trigger another one when the next
 		// group gets active.
-		const closeEmptyGroup = this.groupsView.partOptions.closeEmptyGroups;
+		const closeEmptyGroup = !this.keepEmpty && this.groupsView.partOptions.closeEmptyGroups;
 		if (closeEmptyGroup && this.active && this.count === 1) {
 			const mostRecentlyActiveGroups = this.groupsView.getGroups(GroupsOrder.MOST_RECENTLY_ACTIVE);
-			const nextActiveGroup = mostRecentlyActiveGroups[1]; // [0] will be the current one, so take [1]
+			const nextActiveGroup = mostRecentlyActiveGroups.find(g => g !== this && !g.pageHidden);
 			if (nextActiveGroup) {
 				if (restoreFocus) {
 					nextActiveGroup.focus();
@@ -2047,7 +2058,7 @@ export class EditorGroupView extends Themable implements IEditorGroupView {
 			// If the group is empty and the request is to close all editors, we still close
 			// the editor group is the related setting to close empty groups is enabled for
 			// a convenient way of removing empty editor groups for the user.
-			if (this.groupsView.partOptions.closeEmptyGroups) {
+			if (!this.keepEmpty && this.groupsView.partOptions.closeEmptyGroups) {
 				this.groupsView.removeGroup(this);
 			}
 

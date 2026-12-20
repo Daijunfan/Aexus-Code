@@ -17,6 +17,7 @@ import { IConfigurationService } from '../../platform/configuration/common/confi
 import { ILogService } from '../../platform/log/common/log.js';
 import { IRemoteExtensionHostStartParams } from '../../platform/remote/common/remoteAgentConnection.js';
 import { getResolvedShellEnv } from '../../platform/shell/node/shellEnv.js';
+import { IAntigravityHubDaemonService } from '../../platform/ade/node/antigravityHubDaemon.js';
 import { IExtensionHostStatusService } from './extensionHostStatusService.js';
 import { getNLSConfiguration } from './remoteLanguagePacks.js';
 import { IServerEnvironmentService } from './serverEnvironmentService.js';
@@ -124,7 +125,8 @@ export class ExtensionHostConnection extends Disposable {
 		@IServerEnvironmentService private readonly _environmentService: IServerEnvironmentService,
 		@ILogService private readonly _logService: ILogService,
 		@IExtensionHostStatusService private readonly _extensionHostStatusService: IExtensionHostStatusService,
-		@IConfigurationService private readonly _configurationService: IConfigurationService
+		@IConfigurationService private readonly _configurationService: IConfigurationService,
+		@IAntigravityHubDaemonService private readonly _antigravityHubDaemonService: IAntigravityHubDaemonService
 	) {
 		super();
 		this._canSendSocket = (!isWindows || !this._environmentService.args['socket-path']);
@@ -259,6 +261,18 @@ export class ExtensionHostConnection extends Disposable {
 
 			const env = await buildUserEnvironment(startParams.env, true, startParams.language, this._environmentService, this._logService, this._configurationService);
 			removeDangerousEnvVariables(env);
+
+			if (
+				process.env['AEXUS_DISABLE_PERSISTENT_AGY_HUB'] !== '1' &&
+				this._configurationService.getValue<boolean>('aexus.ade.persistentAntigravityHub') !== false &&
+				!env['ANTIGRAVITY_SERVER_URL']?.trim() &&
+				!this._configurationService.getValue<string>('antigravity.serverUrl')?.trim()
+			) {
+				const hub = await this._antigravityHubDaemonService.ensureRunning(env);
+				if (hub) {
+					env['ANTIGRAVITY_SERVER_URL'] = hub.serverUrl;
+				}
+			}
 
 			let extHostNamedPipeServer: net.Server | null;
 

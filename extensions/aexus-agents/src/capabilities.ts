@@ -28,6 +28,7 @@ export type EngineId = 'aexus-claude' | 'aexus-codex' | 'aexus-kilo' | 'aexus-op
 export interface SessionConfigState {
 	model?: string;
 	thinking?: string;
+	thinkingByModel?: Record<string, string>;
 	mode?: string;
 	permissionMode?: string;
 	sandboxMode?: string;

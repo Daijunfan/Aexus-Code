@@ -6,6 +6,7 @@
 import './media/adeCloudHosts.css';
 import { $, addDisposableListener, append, clearNode, Dimension, EventType, getActiveElement, isHTMLElement } from '../../../../base/browser/dom.js';
 import { StandardKeyboardEvent } from '../../../../base/browser/keyboardEvent.js';
+import { mainWindow } from '../../../../base/browser/window.js';
 import { toAction } from '../../../../base/common/actions.js';
 import { disposableTimeout } from '../../../../base/common/async.js';
 import { CancellationToken } from '../../../../base/common/cancellation.js';
@@ -39,21 +40,17 @@ import { ICommandService } from '../../../../platform/commands/common/commands.j
 import { IContextMenuService } from '../../../../platform/contextview/browser/contextView.js';
 import { IDialogService, IFileDialogService } from '../../../../platform/dialogs/common/dialogs.js';
 import { IEditorOptions } from '../../../../platform/editor/common/editor.js';
-import { IFileService } from '../../../../platform/files/common/files.js';
 import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
 import { INotificationService } from '../../../../platform/notification/common/notification.js';
 import { IQuickInputService } from '../../../../platform/quickinput/common/quickInput.js';
 import { IStorageService, StorageScope, StorageTarget } from '../../../../platform/storage/common/storage.js';
 import { ITelemetryService } from '../../../../platform/telemetry/common/telemetry.js';
 import { IThemeService } from '../../../../platform/theme/common/themeService.js';
-import { IUriIdentityService } from '../../../../platform/uriIdentity/common/uriIdentity.js';
-import { IWorkspaceContextService } from '../../../../platform/workspace/common/workspace.js';
 import { EditorPane } from '../../../browser/parts/editor/editorPane.js';
 import { IEditorOpenContext, IEditorSerializer } from '../../../common/editor.js';
 import { EditorInput } from '../../../common/editor/editorInput.js';
 import { IEditorGroup } from '../../../services/editor/common/editorGroupsService.js';
-import { IWorkbenchEnvironmentService } from '../../../services/environment/common/environmentService.js';
-import { IWorkspaceEditingService } from '../../../services/workspaces/common/workspaceEditing.js';
+import { IWorkbenchLayoutService, Parts } from '../../../services/layout/browser/layoutService.js';
 import {
 	ADE_ADD_CLOUD_PROJECT_COMMAND_ID,
 	ADE_CLOUD_HOSTS_SCHEME,
@@ -61,7 +58,6 @@ import {
 } from '../common/ade.js';
 import { browseRemoteFolderOnCloudHost } from './adeCloudHostFileSystemProvider.js';
 import { AdeGlassSelect } from './adeGlassSelect.js';
-import { reconcileIdeWorkspaceWithCatalog } from './adeProjectManagement.js';
 import { asAdeProjectsSelectionRouting } from './adeProjectsService.js';
 
 export class AdeCloudHostsEditorInput extends EditorInput {
@@ -460,9 +456,26 @@ const SORT_STORAGE_KEY = 'ade.cloudHosts.sort';
 const FLASH_DURATION_MS = 1600;
 const BANNER_AUTO_DISMISS_MS = 6000;
 const TEST_ALL_CONCURRENCY = 3;
+const NARROW_WINDOW_WIDTH = 720;
+const MIN_STUDIO_WIDTH = 320;
 
 export class AdeCloudHostsEditorPane extends EditorPane {
 	static readonly ID = 'workbench.editor.adeCloudHosts';
+
+	static makeRoom(layout: IWorkbenchLayoutService): void {
+		// On wider windows, recheck the editor after hiding Sessions so Projects can stay open.
+		for (const part of [Parts.AUXILIARYBAR_PART, Parts.SIDEBAR_PART] as const) {
+			if (layout.mainContainerDimension.width >= NARROW_WINDOW_WIDTH && layout.getSize(Parts.EDITOR_PART).width >= MIN_STUDIO_WIDTH) {
+				break;
+			}
+			if (layout.isVisible(part)) {
+				layout.setPartHidden(true, part);
+			}
+		}
+	}
+
+	// Leave room for the primary sidebar in a 360px window.
+	override get minimumWidth(): number { return 180; }
 
 	private rootEl!: HTMLElement;
 	private headerCountEl!: HTMLElement;
@@ -524,17 +537,25 @@ export class AdeCloudHostsEditorPane extends EditorPane {
 		@IDialogService private readonly dialogService: IDialogService,
 		@IFileDialogService private readonly fileDialogService: IFileDialogService,
 		@INotificationService private readonly notificationService: INotificationService,
-		@IUriIdentityService private readonly uriIdentity: IUriIdentityService,
-		@IFileService private readonly fileService: IFileService,
-		@IWorkspaceContextService private readonly contextService: IWorkspaceContextService,
-		@IWorkspaceEditingService private readonly workspaceEditing: IWorkspaceEditingService,
-		@IWorkbenchEnvironmentService private readonly environmentService: IWorkbenchEnvironmentService,
 		@IInstantiationService private readonly instantiationService: IInstantiationService,
 		@IClipboardService private readonly clipboardService: IClipboardService,
 		@IContextMenuService private readonly contextMenuService: IContextMenuService,
 		@IQuickInputService private readonly quickInputService: IQuickInputService,
+		@IWorkbenchLayoutService layout: IWorkbenchLayoutService,
 	) {
 		super(AdeCloudHostsEditorPane.ID, group, telemetryService, themeService, chStorage);
+		let lastWidth = layout.mainContainerDimension.width;
+		this._register(layout.onDidLayoutMainContainer(({ width }) => {
+			// Only shrinking the window can trigger this, never a manual sidebar toggle.
+			const previous = lastWidth;
+			lastWidth = width;
+			if (width >= previous || width >= NARROW_WINDOW_WIDTH || !this.isVisible() || this.window !== mainWindow) {
+				return;
+			}
+			if (previous >= NARROW_WINDOW_WIDTH || layout.getSize(Parts.EDITOR_PART).width < MIN_STUDIO_WIDTH) {
+				AdeCloudHostsEditorPane.makeRoom(layout);
+			}
+		}));
 		this._register({
 			dispose: () => {
 				for (const refs of this.cards.values()) {
@@ -1653,14 +1674,6 @@ export class AdeCloudHostsEditorPane extends EditorPane {
 		const folderName = basename(normalized) || host.name;
 		this.adeProjects.registerProject(normalized, folderName);
 		await this.backend.recordRecentDirectory(host.id, normalized.path);
-		await reconcileIdeWorkspaceWithCatalog({
-			projects: this.adeProjects,
-			contextService: this.contextService,
-			workspaceEditing: this.workspaceEditing,
-			environmentService: this.environmentService,
-			fileService: this.fileService,
-			uriIdentity: this.uriIdentity,
-		});
 		this.adeProjects.selectProject(normalized);
 		this.notificationService.info(localize('adeChAddedCloudProjectToast', "Added Cloud Host project '{0}' ({1}:{2}).", folderName, host.alias, normalized.path));
 	}

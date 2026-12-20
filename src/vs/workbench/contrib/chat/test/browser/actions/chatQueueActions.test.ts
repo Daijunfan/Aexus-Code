@@ -50,11 +50,12 @@ suite('Queue/Steer keybinding resolution', () => {
 		return new KeybindingResolver(items, [], () => { });
 	}
 
-	function lookupForConfig(defaultAction: 'steer' | 'queue', preparing = false) {
+	function lookupForConfig(defaultAction: 'steer' | 'queue', preparing = false, sessionType = '') {
 		const config = new TestConfigurationService({ [ChatConfiguration.RequestQueueingDefaultAction]: defaultAction });
 		const ctxService = new ContextKeyService(config);
 		// Simulate the chat input being focused with a request in progress, like the picker does.
 		const overlay = ctxService.createOverlay([
+			[ChatContextKeys.chatSessionType.key, sessionType],
 			[ChatContextKeys.inputHasText.key, true],
 			[ChatContextKeys.inChatInput.key, true],
 			[ChatContextKeys.requestInProgress.key, true],
@@ -80,6 +81,14 @@ suite('Queue/Steer keybinding resolution', () => {
 		const { result, dispose } = lookupForConfig('queue');
 		disposables.add(toDisposable(() => dispose()));
 		assert.deepStrictEqual(result, { queue: 'Enter', steer: 'alt+Enter' });
+	});
+
+	test('Aexus engines queue Enter follow-ups individually even with the native steer default', () => {
+		for (const sessionType of ['aexus-codex', 'aexus-claude', 'aexus-pi']) {
+			const { result, dispose } = lookupForConfig('steer', false, sessionType);
+			disposables.add(toDisposable(() => dispose()));
+			assert.deepStrictEqual(result, { queue: 'Enter', steer: 'alt+Enter' });
+		}
 	});
 
 	test('preparation disables Enter and Alt+Enter queueing for either default', () => {

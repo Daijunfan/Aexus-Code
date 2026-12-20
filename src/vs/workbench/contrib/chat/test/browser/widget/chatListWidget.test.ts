@@ -1575,6 +1575,31 @@ suite('ChatListWidget', () => {
 		disposables.dispose();
 	});
 
+	test('Aexus transcripts scroll past the prompt even with legacy tree stickiness enabled', async () => {
+		const { disposables, model, widget, container } = createWidget({}, configuration => {
+			configuration.setUserConfiguration(PROMPT_TIMELINE_STICKY_SCROLL_SETTING, true);
+			configuration.setUserConfiguration(ChatConfiguration.ExperimentalStickyScrollEnabled, true);
+			configuration.setUserConfiguration('workbench.tree.enableStickyScroll', true);
+		}, false, undefined, undefined, URI.parse('aexus-codex:/long-chat'));
+		const text = 'Review the full report. '.repeat(8);
+		const request = model.addRequest({
+			text, parts: [new ChatRequestTextPart(new OffsetRange(0, text.length), new Range(1, 1, 1, text.length + 1), text)]
+		}, { variables: [] }, 0);
+		model.acceptResponseProgress(request, { kind: 'markdownContent', content: new MarkdownString('Response paragraph.\n\n'.repeat(60)) });
+		request.response!.complete();
+		widget.refresh();
+		widget.layout(300, 500);
+		await waitForStableLayout(widget);
+		widget.scrollTop = 640;
+		await nextFrame();
+		await nextFrame();
+		assert.ok(widget.scrollTop > 300);
+		assert.ok(container.querySelector('.interactive-response'));
+		assert.strictEqual(container.querySelector('.monaco-tree-sticky-row'), null);
+		assert.strictEqual(widget.stickyScrollDomNode, undefined);
+		disposables.dispose();
+	});
+
 	test('shows sticky requests that have never entered the render window', async () => {
 		const { disposables, model, viewModel, container, widget } = createWidget({}, configurationService => {
 			configurationService.setUserConfiguration(PROMPT_TIMELINE_STICKY_SCROLL_SETTING, true);

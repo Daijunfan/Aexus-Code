@@ -20,7 +20,7 @@ import { WorkbenchModeContext } from '../../../../services/workbenchMode/common/
 import { workbenchInstantiationService } from '../../../../test/browser/workbenchTestServices.js';
 import { TestContextService } from '../../../../test/common/workbenchTestServices.js';
 import '../../browser/fileActions.contribution.js';
-import { IProjectNavigationService, ProjectNavigationService } from '../../browser/projectNavigationService.js';
+import { IProjectNavigationService, ProjectFocusedContext, ProjectNavigationService } from '../../browser/projectNavigationService.js';
 import { ExplorerFolderContext, ExplorerRootContext } from '../../common/files.js';
 
 suite('Project Focus and titlebar navigation', () => {
@@ -62,7 +62,7 @@ suite('Project Focus and titlebar navigation', () => {
 		const toolbar = store.add(instantiation.createInstance(MenuWorkbenchToolBar, element, MenuId.TitleBarProjectNavigation, {}));
 		const state = () => ({
 			titlebarHome: !!element.querySelector('.codicon-home'),
-			focused: Boolean(context.getContextKeyValue<boolean>('projectFocused')),
+			focused: Boolean(context.getContextKeyValue<boolean>(ProjectFocusedContext.key)),
 			forward: !!element.querySelector('.codicon-arrow-right'),
 			project: navigation.focusedProject?.name,
 		});
@@ -76,9 +76,18 @@ suite('Project Focus and titlebar navigation', () => {
 		await run('workbench.action.projects.enter', beta);
 		await run('workbench.action.projects.home');
 		await run('workbench.action.projects.enter', alpha);
-		modeKey.set('ade');
+		const switchMode = async (mode: 'ade' | 'ide') => {
+			const changed = Event.toPromise(toolbar.onDidChangeMenuItems);
+			modeKey.set(mode);
+			await changed;
+		};
+		await switchMode('ade');
 		states.push(state());
+		await switchMode('ide');
 		await run('workbench.action.projects.home');
+		await switchMode('ade');
+		assert.strictEqual(state().forward, false);
+		await switchMode('ide');
 		await run('workbench.action.projects.forward');
 		assert.deepStrictEqual({ states, projects: workspace.folders.map(folder => folder.name) }, {
 			states: [

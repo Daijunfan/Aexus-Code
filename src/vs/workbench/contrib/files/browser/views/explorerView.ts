@@ -5,8 +5,9 @@
 
 import * as nls from '../../../../../nls.js';
 import { URI } from '../../../../../base/common/uri.js';
-import { Sequencer } from '../../../../../base/common/async.js';
+import { RunOnceScheduler, Sequencer } from '../../../../../base/common/async.js';
 import * as perf from '../../../../../base/common/performance.js';
+import { toAction } from '../../../../../base/common/actions.js';
 import { WorkbenchActionExecutedEvent, WorkbenchActionExecutedClassification } from '../../../../../base/common/actions.js';
 import { memoize } from '../../../../../base/common/decorators.js';
 import { IFilesConfiguration, ExplorerFolderContext, FilesExplorerFocusedContext, ExplorerFocusedContext, ExplorerRootContext, ExplorerResourceReadonlyContext, ExplorerResourceCut, ExplorerResourceMoveableToTrash, ExplorerCompressedFocusContext, ExplorerCompressedFirstFocusContext, ExplorerCompressedLastFocusContext, ExplorerResourceAvailableEditorIdsContext, VIEW_ID, ExplorerResourceWritableContext, ViewHasSomeCollapsibleRootItemContext, FoldersViewVisibleContext, ExplorerResourceParentReadOnlyContext, ExplorerFindProviderActive } from '../../common/files.js';
@@ -17,6 +18,8 @@ import { isUntitledWorkspace, IWorkspace, IWorkspaceContextService, WorkbenchSta
 import { IConfigurationService, IConfigurationChangeEvent } from '../../../../../platform/configuration/common/configuration.js';
 import { IKeybindingService } from '../../../../../platform/keybinding/common/keybinding.js';
 import { IInstantiationService, ServicesAccessor } from '../../../../../platform/instantiation/common/instantiation.js';
+import { IQuickInputService } from '../../../../../platform/quickinput/common/quickInput.js';
+import { adeBi } from '../../../ade/common/adeLocalization.js';
 import { IProgressService, ProgressLocation } from '../../../../../platform/progress/common/progress.js';
 import { IContextMenuService } from '../../../../../platform/contextview/browser/contextView.js';
 import { IContextKeyService, IContextKey, ContextKeyExpr } from '../../../../../platform/contextkey/common/contextkey.js';
@@ -26,7 +29,11 @@ import { DelayedDragHandler } from '../../../../../base/browser/dnd.js';
 import { IEditorService, SIDE_GROUP, ACTIVE_GROUP } from '../../../../services/editor/common/editorService.js';
 import { IViewPaneOptions, ViewPane } from '../../../../browser/parts/views/viewPane.js';
 import { ILabelService } from '../../../../../platform/label/common/label.js';
-import { ExplorerDelegate, ExplorerDataSource, FilesRenderer, ICompressedNavigationController, FilesFilter, FileSorter, FileDragAndDrop, ExplorerCompressionDelegate, isCompressedFolderName, ExplorerFindProvider } from './explorerViewer.js';
+import { ProjectIcons } from '../../../ade/browser/adeProjectIcon.js';
+import { IAdeSessionsService, openAgentSessionInEditor } from '../../../ade/browser/adeSessionsService.js';
+import { sessionCategoryMenu } from '../../../ade/browser/adeSessionCategories.js';
+import { ADE_SESSION_TREE_KEY, AdeSessionSelection } from '../../../ade/browser/adeSessionTree.js';
+import { SessionExplorerItem, ExplorerDelegate, ExplorerDataSource, FilesRenderer, ICompressedNavigationController, FilesFilter, FileSorter, FileDragAndDrop, ExplorerCompressionDelegate, isCompressedFolderName, ExplorerFindProvider } from './explorerViewer.js';
 import { IThemeService } from '../../../../../platform/theme/common/themeService.js';
 import { IWorkbenchThemeService } from '../../../../services/themes/common/workbenchThemeService.js';
 import { ITreeContextMenuEvent, TreeVisibility } from '../../../../../base/browser/ui/tree/tree.js';
@@ -458,7 +465,8 @@ export class ExplorerView extends ViewPane implements IExplorerView {
 		const focusedItems = this.tree.getFocusedPart() === AbstractTreePart.StickyScroll ?
 			this.tree.getStickyScrollFocus() :
 			this.tree.getFocus();
-		const context = getContext(focusedItems, this.tree.getSelection(), respectMultiSelection, this.renderer);
+		if (focusedItems[0] instanceof SessionExplorerItem) { return []; }
+		const context = getContext(focusedItems, this.tree.getSelection().filter(item => !(item instanceof SessionExplorerItem)), respectMultiSelection, this.renderer);
 		const focusedProject = this.projectNavigationService.focusedProject;
 		return !context.length && !respectMultiSelection && focusedProject ? [this.explorerService.findClosestRoot(focusedProject.uri)!] : context;
 	}
@@ -529,7 +537,8 @@ export class ExplorerView extends ViewPane implements IExplorerView {
 		this.findProvider = this.instantiationService.createInstance(ExplorerFindProvider, this.filter, () => this.tree);
 
 		const updateWidth = (stat: ExplorerItem) => this.tree.updateWidth(stat);
-		this.renderer = this.instantiationService.createInstance(FilesRenderer, container, explorerLabels, this.findProvider.highlightTree, updateWidth);
+		const projectIcons = this._register(new ProjectIcons(this.instantiationService, this.storageService));
+		this.renderer = this.instantiationService.createInstance(FilesRenderer, explorerLabels, this.findProvider.highlightTree, updateWidth, projectIcons);
 		this._register(this.renderer);
 
 		this._register(createFileIconThemableTreeContainerScope(container, this.themeService));
@@ -545,8 +554,12 @@ export class ExplorerView extends ViewPane implements IExplorerView {
 
 		const getFileNestingSettings = (item?: ExplorerItem) => this.configurationService.getValue<IFilesConfiguration>({ resource: item?.root.resource }).explorer.fileNesting;
 
+		const source = this.instantiationService.createInstance(ExplorerDataSource, this.filter, this.findProvider);
+		const sessions = this.instantiationService.invokeFunction(accessor => accessor.get(IAdeSessionsService));
+		const selected = (item: ExplorerItem) => this.tree.getSelection().includes(item) &&
+			(!this.projectNavigationService.followExplorerSelection || this.uriIdentityService.extUri.isEqual(this.projectNavigationService.selectedProject?.uri, item.resource));
 		this.tree = this.instantiationService.createInstance(WorkbenchCompressibleAsyncDataTree<ExplorerItem | ExplorerItem[], ExplorerItem, FuzzyScore>, 'FileExplorer', container, new ExplorerDelegate(), new ExplorerCompressionDelegate(), [this.renderer],
-			this.instantiationService.createInstance(ExplorerDataSource, this.filter, this.findProvider), {
+			source, {
 			compressionEnabled: isCompressionEnabled(),
 			accessibilityProvider: this.renderer,
 			identityProvider,
@@ -571,6 +584,7 @@ export class ExplorerView extends ViewPane implements IExplorerView {
 			sorter: this.instantiationService.createInstance(FileSorter),
 			dnd: this.instantiationService.createInstance(FileDragAndDrop, (item) => this.isItemCollapsed(item)),
 			collapseByDefault: (e) => {
+				if (e instanceof SessionExplorerItem) { return e.node.collapsed; }
 				if (e instanceof ExplorerItem) {
 					if (e.hasNests && getFileNestingSettings(e).expand) {
 						return false;
@@ -582,26 +596,16 @@ export class ExplorerView extends ViewPane implements IExplorerView {
 				return true;
 			},
 			autoExpandCompressedChildren: true,
-			expandOnlyOnTwistieClick: (e: unknown) => {
-				if (e instanceof ExplorerItem) {
-					if (e.isRoot) {
-						return false;
-					}
-					if (e.hasNests) {
-						return true;
-					}
-					else if (this.configurationService.getValue<'singleClick' | 'doubleClick'>('workbench.tree.expandMode') === 'doubleClick') {
-						return true;
-					}
-				}
-				return false;
-			},
-			stickyScrollToggleOnClick: (e: ExplorerItem) => e.isRoot || (!e.hasNests && this.configurationService.getValue<'singleClick' | 'doubleClick'>('workbench.tree.expandMode') !== 'doubleClick'),
+			defaultIndent: 4,
+			expandOnlyOnTwistieClick: item => item instanceof ExplorerItem && item.isRoot && !selected(item),
+			stickyScrollToggleOnClick: item => !(item instanceof ExplorerItem && item.isRoot) || selected(item),
 			paddingBottom: ExplorerDelegate.ITEM_HEIGHT,
 			overrideStyles: this.getLocationBasedColors().listOverrideStyles,
 			findProvider: this.findProvider,
 		});
 		this._register(this.tree);
+		this.tree.updateOptions({ indent: 12 });
+		this._register(projectIcons.onDidChange(() => this.tree.rerender()));
 		this._register(this.themeService.onDidColorThemeChange(() => this.tree.rerender()));
 
 		// Bind configuration
@@ -618,10 +622,31 @@ export class ExplorerView extends ViewPane implements IExplorerView {
 		ExplorerFocusedContext.bindTo(this.tree.contextKeyService);
 
 		// Update resource context based on focused element
+		this._register(this.projectNavigationService.onDidChangeContents(async uri => {
+			source.invalidateSessions();
+			await this.setProjectExpanded(uri, true, true);
+		}));
+		const refreshSessions = this._register(new RunOnceScheduler(() => {
+			for (const root of this.explorerService.roots) {
+				if (this.projectNavigationService.showsSessions(root.resource) && this.tree.hasNode(root) && !this.tree.isCollapsed(root)) {
+					void this.tree.updateChildren(root, true, true);
+				}
+			}
+		}, 150));
+		const selection = new AdeSessionSelection(this.storageService);
+		this._register(Event.any(sessions.onDidChangeSessions, Event.signal(sessions.onDidRenameSession ?? Event.None), selection.onDidChange, this.storageService.onDidChangeValue(StorageScope.PROFILE, ADE_SESSION_TREE_KEY, this._store))(() => {
+			source.invalidateSessions();
+			refreshSessions.schedule();
+		}));
+		const follow = (item: ExplorerItem) => {
+			if (this.projectNavigationService.followExplorerSelection) {
+				this.projectNavigationService.selectProject(item.root.resource);
+			}
+		};
 		this._register(this.tree.onDidChangeFocus(e => this.onFocusChanged(e.elements)));
 		this._register(this.tree.onDidChangeSelection(e => {
 			if (e.browserEvent && e.elements[0]) {
-				this.projectNavigationService.selectProject(e.elements[0].root.resource);
+				follow(e.elements[0]);
 			}
 		}));
 		this._register(this.tree.onMouseClick(e => {
@@ -632,7 +657,7 @@ export class ExplorerView extends ViewPane implements IExplorerView {
 						this.tree.setSelection([e.element]);
 					}
 				}
-				this.projectNavigationService.selectProject(e.element.root.resource);
+				follow(e.element);
 			}
 		}));
 		this.onFocusChanged([]);
@@ -642,7 +667,13 @@ export class ExplorerView extends ViewPane implements IExplorerView {
 			if (!element) {
 				return;
 			}
-			this.projectNavigationService.selectProject(element.root.resource);
+			follow(element);
+			if (element instanceof SessionExplorerItem) {
+				if (DOM.isKeyboardEvent(e.browserEvent) || e.editorOptions.pinned) {
+					await openAgentSessionInEditor(this.instantiationService, this.editorService, element.node.session, sessions);
+				}
+				return;
+			}
 			// Do not react if the user is expanding selection via keyboard.
 			// Check if the item was previously also selected, if yes the user is simply expanding / collapsing current selection #66589.
 			const shiftDown = DOM.isKeyboardEvent(e.browserEvent) && e.browserEvent.shiftKey;
@@ -673,6 +704,9 @@ export class ExplorerView extends ViewPane implements IExplorerView {
 
 		this._register(this.tree.onDidChangeCollapseState(e => {
 			const element = e.node.element?.element;
+			if (element instanceof SessionExplorerItem) {
+				void source.setSessionCollapsed(element.node.key, e.node.collapsed);
+			}
 			if (element) {
 				const navigationControllers = this.renderer.getCompressedNavigationController(Array.isArray(element) ? element[0] : element);
 				navigationControllers?.forEach(controller => controller.updateCollapsed(e.node.collapsed));
@@ -736,12 +770,43 @@ export class ExplorerView extends ViewPane implements IExplorerView {
 		}
 	}
 
+	async setProjectExpanded(uri: URI, expand: boolean, refresh = false): Promise<void> {
+		const root = this.explorerService.findClosestRoot(uri);
+		if (!root || !this.tree.hasNode(root)) { return; }
+		if (refresh) { await this.tree.updateChildren(root, true, true); }
+		if (expand) { await this.tree.expand(root); }
+		else { this.tree.collapse(root); }
+	}
+
 	private async onContextMenu(e: ITreeContextMenuEvent<ExplorerItem>): Promise<void> {
 		if (DOM.isEditableElement(e.browserEvent.target as HTMLElement)) {
 			return;
 		}
 
 		const stat = e.element;
+		if (stat instanceof SessionExplorerItem) {
+			const uri = stat.node.key;
+			this.contextMenuService.showContextMenu({
+				getAnchor: () => e.anchor,
+				getActions: () => [
+					toAction({ id: 'session.open', label: nls.localize('openSession', "Open Session"), run: () => this.commandService.executeCommand('aexus.ade.control', ['session', 'open', uri]) }),
+					toAction({
+						id: 'session.rename', label: adeBi('Rename…', '重命名…'),
+						run: async () => {
+							const sessions = this.instantiationService.invokeFunction(a => a.get(IAdeSessionsService));
+							const quick = this.instantiationService.invokeFunction(a => a.get(IQuickInputService));
+							const value = sessions.getSessionTitle?.(stat.resource) ?? stat.name;
+							const name = (await quick.input({ anchor: this.tree.getHTMLElement(), anchorPosition: 'inside', value, prompt: adeBi('Session name', '会话名称') }))?.trim();
+							if (name && name !== value) { await sessions.rename(stat.node.session, name); }
+						},
+					}),
+					sessionCategoryMenu(this.instantiationService, uri),
+					toAction({ id: 'session.ask', label: nls.localize('askSecretary', "Ask Secretary About This Session…"), run: () => this.commandService.executeCommand('workbench.action.ade.openSecretary', uri) }),
+					toAction({ id: 'session.hide', label: nls.localize('hideSession', "Remove from Project Tree"), run: () => new AdeSessionSelection(this.storageService).remove(stat.resource, true) }),
+				],
+			});
+			return;
+		}
 		if (stat && !this.tree.getSelection().includes(stat)) {
 			// Do not forward the keyboard event: selecting the context-menu target must not open it.
 			this.tree.setSelection([stat]);
@@ -947,6 +1012,7 @@ export class ExplorerView extends ViewPane implements IExplorerView {
 
 		// Expand all stats in the parent chain.
 		let item: ExplorerItem | null = this.explorerService.findClosestRoot(resource);
+		if (item && this.projectNavigationService.showsSessions(item.resource)) { return; }
 
 		while (item && item.resource.toString() !== resource.toString()) {
 			try {

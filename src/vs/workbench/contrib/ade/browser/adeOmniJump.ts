@@ -19,9 +19,11 @@ import { IQuickInputService, IQuickPickItem, IQuickPickSeparator } from '../../.
 import { IWorkspaceContextService } from '../../../../platform/workspace/common/workspace.js';
 import { IWorkbenchContribution, registerWorkbenchContribution2, WorkbenchPhase } from '../../../common/contributions.js';
 import { IEditorService, SIDE_GROUP } from '../../../services/editor/common/editorService.js';
-import { IWorkbenchModeService } from '../../../services/workbenchMode/common/workbenchMode.js';
+import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
+import { IAdeSessionsService, openAgentSessionInEditor } from './adeSessionsService.js';
+import { ChatSessionStatus, IChatSessionsService } from '../../chat/common/chatSessionsService.js';
 import { ITerminalService } from '../../terminal/browser/terminal.js';
-import { AdeAgentStatus, formatLevelLabel, IAdeAgent, IAdeEditorService, IAdeProjectsService } from '../common/ade.js';
+import { IAdeEditorService, IAdeProjectsService } from '../common/ade.js';
 
 export const AEXUS_OMNI_JUMP_COMMAND_ID = 'aexus.omniJump';
 export const AEXUS_NEXT_PENDING_SESSION_COMMAND_ID = 'aexus.nextPendingSession';
@@ -29,7 +31,7 @@ export const AEXUS_TOGGLE_COMPLETION_CHIME_COMMAND_ID = 'aexus.ade.toggleComplet
 export const AEXUS_COMPLETION_CHIME_CONFIG_KEY = 'aexus.ade.completionChime';
 
 interface IOmniJumpItem extends IQuickPickItem {
-	readonly kind: 'agent' | 'page' | 'host' | 'folder' | 'terminal' | 'editor';
+	readonly kind: 'host' | 'folder' | 'terminal' | 'editor';
 	readonly run: (side: boolean) => Promise<void> | void;
 }
 
@@ -64,7 +66,7 @@ function buildOmniJumpItems(
 ): (IOmniJumpItem | IQuickPickSeparator)[] {
 	const trimmed = query.trim();
 	const prefix = trimmed[0];
-	const hasExplicitPrefix = prefix === '@' || prefix === '#' || prefix === '$' || prefix === '~' || prefix === '>' || prefix === '/';
+	const hasExplicitPrefix = prefix === '$' || prefix === '~' || prefix === '>' || prefix === '/';
 	const items: (IOmniJumpItem | IQuickPickSeparator)[] = [];
 
 	const addSection = (label: string, sectionItems: IOmniJumpItem[]) => {
@@ -74,35 +76,6 @@ function buildOmniJumpItems(
 		items.push({ type: 'separator', label });
 		items.push(...sectionItems);
 	};
-
-	// @ Agents
-	if ((!hasExplicitPrefix || prefix === '@') && projects && editors) {
-		const agentItems: IOmniJumpItem[] = projects.agents.map(agent => {
-			const page = projects.getProjectPage(agent.projectId);
-			const statusTag = agent.status === 'pending' ? '$(bell-dot) ' : agent.status === 'working' ? '$(loading~spin) ' : '';
-			return {
-				kind: 'agent',
-				label: `@${agent.label}`,
-				description: `${statusTag}${formatLevelLabel(agent.level)}${page ? ` · ${page.name}` : ''}`,
-				detail: agent.roleSummary || undefined,
-				iconClass: ThemeIcon.asClassName(Codicon.robot),
-				run: side => editors.openAgent(agent.id, { projectId: agent.projectId, side }),
-			};
-		});
-		addSection(localize('omniJumpAgents', "@ Agents"), agentItems);
-	}
-
-	// # Project Pages / Whiteboards
-	if ((!hasExplicitPrefix || prefix === '#') && projects && editors) {
-		const pageItems: IOmniJumpItem[] = projects.projectPages.map(page => ({
-			kind: 'page',
-			label: `#${page.name}`,
-			description: formatProjectDisplayPath(page.folderUri),
-			iconClass: ThemeIcon.asClassName(Codicon.typeHierarchySub),
-			run: side => editors.openProjectPage(page.projectId, { side }),
-		}));
-		addSection(localize('omniJumpPages', "# Canvases & Whiteboards"), pageItems);
-	}
 
 	// $ Cloud Hosts
 	if ((!hasExplicitPrefix || prefix === '$') && hosts.length > 0 && editors?.openCloudHosts) {
@@ -116,7 +89,7 @@ function buildOmniJumpItems(
 		addSection(localize('omniJumpHosts', "$ Cloud Hosts"), hostItems);
 	}
 
-	// ~ Workspace Folders / Worktrees
+	// ~ Projects
 	if (!hasExplicitPrefix || prefix === '~') {
 		const seen = new Set<string>();
 		const folderItems: IOmniJumpItem[] = [];
@@ -133,10 +106,6 @@ function buildOmniJumpItems(
 				iconClass: ThemeIcon.asClassName(uri.scheme === 'file' ? Codicon.folder : Codicon.remote),
 				run: () => {
 					projects?.selectProject(uri);
-					const pages = projects?.getProjectPagesForFolder(uri) ?? [];
-					if (pages[0] && editors) {
-						void editors.openProjectPage(pages[0].projectId);
-					}
 				},
 			});
 		};
@@ -146,7 +115,7 @@ function buildOmniJumpItems(
 		for (const wf of workspaceContext.getWorkspace().folders) {
 			pushFolder(wf.name, wf.uri);
 		}
-		addSection(localize('omniJumpWorktrees', "~ Workspaces & Worktrees"), folderItems);
+		addSection(localize('omniJumpProjects', "~ Projects"), folderItems);
 	}
 
 	// > Terminals
@@ -194,7 +163,7 @@ registerAction2(class AdeOmniJumpAction extends Action2 {
 	constructor() {
 		super({
 			id: AEXUS_OMNI_JUMP_COMMAND_ID,
-			title: localize2('aexusOmniJumpTitle', "Aexus: Omni-Jump (@agents, #canvases, $hosts, ~worktrees, >terminals, /files)"),
+			title: localize2('aexusOmniJumpTitle', "Aexus: Omni-Jump ($hosts, ~projects, >terminals, /files)"),
 			category: localize2('aexusCategory', "Aexus"),
 			f1: true,
 			keybinding: {
@@ -219,7 +188,7 @@ registerAction2(class AdeOmniJumpAction extends Action2 {
 
 		const disposables = new DisposableStore();
 		const picker = disposables.add(quickInputService.createQuickPick<IOmniJumpItem>({ useSeparators: true }));
-		picker.placeholder = localize('omniJumpPlaceholder', "Jump to @agent, #canvas, $host, ~worktree, >terminal, /file (Enter: open · Alt+Enter: side split)");
+		picker.placeholder = localize('omniJumpPlaceholder', "Jump to $host, ~project, >terminal, /file (Enter: open · Alt+Enter: side split)");
 		picker.matchOnDescription = true;
 		picker.matchOnDetail = true;
 
@@ -256,7 +225,7 @@ registerAction2(class AdeNextPendingSessionAction extends Action2 {
 	constructor() {
 		super({
 			id: AEXUS_NEXT_PENDING_SESSION_COMMAND_ID,
-			title: localize2('aexusNextPendingSessionTitle', "Aexus: Jump to Next Pending / Completed Session"),
+			title: localize2('aexusNextPendingSessionTitle', "Aexus: Jump to Next Pending Session"),
 			category: localize2('aexusCategory', "Aexus"),
 			f1: true,
 			keybinding: {
@@ -267,15 +236,8 @@ registerAction2(class AdeNextPendingSessionAction extends Action2 {
 	}
 
 	async run(accessor: ServicesAccessor): Promise<void> {
-		const projects = accessor.get(IAdeProjectsService);
-		const editors = accessor.get(IAdeEditorService);
-		const modes = accessor.get(IWorkbenchModeService);
 		const notifications = accessor.get(INotificationService);
-
-		const candidates: IAdeAgent[] = [
-			...projects.agents.filter(a => a.status === 'pending'),
-			...projects.agents.filter(a => a.status !== 'pending' && a.unread),
-		];
+		const candidates = [...pendingSessions.values()];
 		if (candidates.length === 0) {
 			lastPendingCursorIndex = 0;
 			notifications.status(
@@ -286,22 +248,8 @@ registerAction2(class AdeNextPendingSessionAction extends Action2 {
 		}
 		const idx = ((lastPendingCursorIndex % candidates.length) + candidates.length) % candidates.length;
 		const target = candidates[idx];
-		// Pending items stay in the list after markRead(), so advance cursor only for them;
-		// unread-only items drop out of candidates, so keeping idx lands on the next unread item.
-		if (target.status === 'pending') {
-			lastPendingCursorIndex = (idx + 1) % candidates.length;
-		} else {
-			lastPendingCursorIndex = idx;
-		}
-		if (modes.mode !== 'ade') {
-			modes.setMode('ade');
-			await modes.whenModeTransitionIdle?.();
-			if (String(modes.mode) !== 'ade') {
-				return;
-			}
-		}
-		projects.markRead(target.id, target.projectId);
-		await editors.openAgent(target.id, { projectId: target.projectId });
+		lastPendingCursorIndex = (idx + 1) % candidates.length;
+		await openAgentSessionInEditor(accessor.get(IInstantiationService), accessor.get(IEditorService), { resource: target, label: target.path }, accessor.get(IAdeSessionsService));
 	}
 });
 
@@ -361,47 +309,43 @@ export function playSoftCompletionChime(): boolean {
 	}
 }
 
-export class AdeCompletionChimeContribution extends Disposable implements IWorkbenchContribution {
-	static readonly ID = 'workbench.contrib.adeCompletionChime';
-	private readonly prevStatusByKey = new Map<string, AdeAgentStatus | undefined>();
+export const pendingSessions = new Map<string, URI>();
 
+export class AdeCompletionChimeContribution extends Disposable implements IWorkbenchContribution {
 	constructor(
-		@IAdeProjectsService private readonly projects: IAdeProjectsService,
-		@IConfigurationService private readonly configurationService: IConfigurationService,
+		@IChatSessionsService sessions: IChatSessionsService,
+		@IConfigurationService configuration: IConfigurationService,
 	) {
 		super();
-		for (const agent of this.projects.agents) {
-			this.prevStatusByKey.set(`${agent.projectId}\0${agent.id}`, agent.status);
-		}
-		this._register(this.projects.onDidChange(kind => {
-			if (kind !== 'selection' && kind !== 'order') {
-				this.checkTransitions();
+		const running = new Set<string>();
+		this._register(sessions.onDidChangeSessionItems(delta => {
+			for (const resource of delta.removed ?? []) {
+				running.delete(resource.toString());
+				pendingSessions.delete(resource.toString());
+			}
+			let completed = false;
+			for (const item of delta.addedOrUpdated ?? []) {
+				if (!item.resource.scheme.startsWith('aexus-')) {
+					continue;
+				}
+				const key = item.resource.toString();
+				if (item.status === ChatSessionStatus.InProgress) {
+					running.add(key);
+				} else if (running.delete(key)) {
+					completed = true;
+				}
+				if (item.status === ChatSessionStatus.NeedsInput) {
+					pendingSessions.set(key, item.resource);
+				} else {
+					pendingSessions.delete(key);
+				}
+			}
+			if (completed && configuration.getValue<boolean>(AEXUS_COMPLETION_CHIME_CONFIG_KEY) !== false) {
+				playSoftCompletionChime();
 			}
 		}));
 	}
-
-	private checkTransitions(): void {
-		const enabled = this.configurationService.getValue<boolean>(AEXUS_COMPLETION_CHIME_CONFIG_KEY) !== false;
-		let shouldChime = false;
-		const liveKeys = new Set<string>();
-		for (const agent of this.projects.agents) {
-			const key = `${agent.projectId}\0${agent.id}`;
-			liveKeys.add(key);
-			const prev = this.prevStatusByKey.get(key);
-			if (prev === 'working' && (agent.status === 'idle' || agent.status === 'pending')) {
-				shouldChime = true;
-			}
-			this.prevStatusByKey.set(key, agent.status);
-		}
-		for (const key of this.prevStatusByKey.keys()) {
-			if (!liveKeys.has(key)) {
-				this.prevStatusByKey.delete(key);
-			}
-		}
-		if (shouldChime && enabled) {
-			playSoftCompletionChime();
-		}
-	}
+	static readonly ID = 'workbench.contrib.adeCompletionChime';
 }
 
 registerWorkbenchContribution2(AdeCompletionChimeContribution.ID, AdeCompletionChimeContribution, WorkbenchPhase.AfterRestored);

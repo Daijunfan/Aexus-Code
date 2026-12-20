@@ -44,6 +44,7 @@ export interface CustomDocumentBackupData extends IWorkingCopyBackupMeta {
 }
 
 interface SerializedCustomEditor extends SerializedWebview {
+	readonly panelId?: string;
 	readonly editorResource: UriComponents;
 	readonly dirty: boolean;
 	readonly backupId?: string;
@@ -72,6 +73,7 @@ export class CustomEditorInputSerializer extends WebviewEditorInputSerializer {
 		const data: SerializedCustomEditor = {
 			...this.toJson(input),
 			editorResource: input.resource.toJSON(),
+			panelId: input.panelId,
 			dirty,
 			backupId: dirty ? input.backupId : undefined,
 		};
@@ -95,14 +97,21 @@ export class CustomEditorInputSerializer extends WebviewEditorInputSerializer {
 		_instantiationService: IInstantiationService,
 		serializedEditorInput: string
 	): CustomEditorInput {
-		const data = this.fromJson(JSON.parse(serializedEditorInput));
+		const saved: SerializedCustomEditor = JSON.parse(serializedEditorInput);
+		const data = this.fromJson(saved);
+		const panel = saved.panelId && CustomEditorInput.retainedPanel(saved.panelId);
+		if (panel && panel.viewType === data.viewType && isEqual(panel.resource, data.editorResource)) {
+			if (typeof data.group === 'number') { panel.updateGroup(data.group); }
+			return panel;
+		}
 
 		const webview = reviveWebview(this._webviewService, data);
 		const customInput = this._instantiationService.createInstance(CustomEditorInput, {
 			resource: data.editorResource,
 			viewType: data.viewType,
 			webviewTitle: data.title,
-			preferredName: undefined,
+			// Inactive Codex conversations are restored lazily. The path is a thread ID.
+			preferredName: data.editorResource.scheme === 'openai-codex' ? data.title : undefined,
 			iconPath: data.iconPath,
 		}, webview, { startsDirty: data.dirty, backupId: data.backupId });
 		if (typeof data.group === 'number') {

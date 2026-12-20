@@ -942,7 +942,10 @@ export class MacLinuxKeyboardMapper implements IKeyboardMapper {
 			code = ScanCode.Enter;
 		}
 
-		const keyCode = keyboardEvent.keyCode;
+		// Chromium can report the physical keypad zero as Insert. Preserve a distinct Cmd+Insert.
+		const commandZero = this._OS === OperatingSystem.Macintosh && code === ScanCode.Numpad0
+			&& keyboardEvent.metaKey && !keyboardEvent.ctrlKey && !keyboardEvent.altKey && !keyboardEvent.shiftKey;
+		const keyCode = commandZero && keyboardEvent.keyCode === KeyCode.Insert ? KeyCode.Numpad0 : keyboardEvent.keyCode;
 
 		if (
 			(keyCode === KeyCode.LeftArrow)

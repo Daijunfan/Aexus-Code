@@ -20,6 +20,8 @@ import { realpathSync } from '../../../base/node/pfs.js';
 import { ExtHostConsoleForwarder } from './extHostConsoleForwarder.js';
 import { ExtHostDiskFileSystemProvider } from './extHostDiskFileSystemProvider.js';
 import nodeModule from 'node:module';
+import { createHash } from 'node:crypto';
+import { pathToFileURL } from 'node:url';
 import { assertType } from '../../../base/common/types.js';
 import { generateUuid } from '../../../base/common/uuid.js';
 import { BidirectionalMap } from '../../../base/common/map.js';
@@ -204,6 +206,28 @@ export class ExtHostExtensionService extends AbstractExtHostExtensionService {
 			}
 			if (mode === 'esm') {
 				r = <T>await import(module.toString(true));
+			} else if (extensionId === 'openai.chatgpt' && extension?.version === '26.1209.41427') {
+				// The queue requests every older page even on a resumed thread.
+				// That blocks Steer and automatic delivery on thread/items/list,
+				// which older rollouts may not support. Reuse the live history,
+				// retaining full recovery for disconnected or unconfirmed turns.
+				// Only adapt the known entry point in memory.
+				const entry = pathToFileURL(module.fsPath).href;
+				const hook = nodeModule.registerHooks({
+					load(url, context, nextLoad) {
+						const result = nextLoad(url, context);
+						const source = result.source;
+						if (url !== entry || typeof source !== 'string' || createHash('sha256').update(source).digest('hex') !== '7bc09b5214230a0f601a08e2eadc4bf3c1a1dbd4ee581a34d59a6080cc9fb485') {
+							return result;
+						}
+						return { ...result, source: source.replace(
+							'loadMessageHistory:async m=>{await e.getCompleteConversationTurns(m)}',
+							'loadMessageHistory:async m=>{const thread=e.getConversation(m);if(thread?.resumeState!=="resumed"||thread.unconfirmedTurnSubmissions?.length)await e.getCompleteConversationTurns(m)}'
+						) };
+					}
+				});
+				try { r = <T>require(module.fsPath); }
+				finally { hook.deregister(); }
 			} else {
 				r = <T>require(module.fsPath);
 			}

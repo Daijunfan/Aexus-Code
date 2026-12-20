@@ -832,6 +832,47 @@ rl.on('line', (line) => {
 		}
 	});
 
+	test('Codex steers the existing thread and turn without interrupting or starting another turn', async () => {
+		const bundle = await loadRuntimeBundle();
+		const dir = createTempDir('aexus-codex-steer-');
+		const logPath = path.join(dir, 'calls.jsonl');
+		const executable = createExecutableNodeScript(dir, 'codex', `
+const send = obj => process.stdout.write(JSON.stringify(obj) + '\\n');
+require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+	const { id, method, params } = JSON.parse(line);
+	const reply = result => send({ id, result });
+	if (method.startsWith('turn/')) require('node:fs').appendFileSync(${JSON.stringify(logPath)}, line + '\\n');
+	if (method === 'initialize') reply({ codexHome: process.cwd() });
+	else if (method === 'thread/start') reply({ thread: { id: 'active-thread', cwd: params.cwd } });
+	else if (method === 'turn/start') reply({ turn: { id: 'active-turn', status: 'inProgress', items: [] } });
+	else if (method === 'turn/steer') {
+		reply({ turnId: 'active-turn' });
+		send({ method: 'turn/completed', params: { threadId: 'active-thread', turn: { id: 'active-turn', status: 'completed', items: [] } } });
+	} else if (id !== undefined) reply({ data: [] });
+});
+`);
+		const runtime = new bundle.CodexRuntime(executable);
+		const cts = bundle.vscodeMock.createCts();
+		const session = { id: 'pending', cwd: dir, label: 'Codex', created: Date.now(), updated: Date.now(), provisional: true, unmaterialized: true };
+		try {
+			let steering: Promise<void> | undefined;
+			await runtime.send(session, 'first', { markdown() { }, progress() { } }, cts.token, {
+				onSteerReady: (send: (message: string, attachments: unknown[]) => Promise<void>) => {
+					steering = send('clarification', [{ kind: 'image', filePath: '/fixture.png' }]);
+				},
+			});
+			await steering;
+			const calls = fs.readFileSync(logPath, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+			assert.deepEqual(calls.map(c => c.method), ['turn/start', 'turn/steer']);
+			assert.deepEqual(calls[1].params, {
+				threadId: 'active-thread', expectedTurnId: 'active-turn',
+				input: [{ type: 'text', text: 'clarification', text_elements: [] }, { type: 'localImage', path: '/fixture.png' }],
+			});
+		} finally {
+			runtime.dispose();
+		}
+	});
+
 	test('CodexRuntime clamps unsupported effort from model/list BEFORE calling turn/start', async () => {
 		const bundle = await loadRuntimeBundle();
 		const dir = createTempDir('aexus-codex-clamp-');
@@ -1050,7 +1091,16 @@ process.exit(0);
 				: (thinkingUpdate?.value as { id?: string } | undefined)?.id;
 			assert.equal(updatedThinkingId, 'high', 'switching gemini-4-neon (xhigh) -> gemini-4-carbon MUST auto-clamp thinking to high');
 
-
+			// The lower maximum is local to Carbon. Switching back must recover
+			// the choice for Neon, even after editing Carbon's own preference.
+			await provider.provideHandleOptionsChange(sessionUri, [{ optionId: 'thinking', value: 'low' }], cts.token);
+			for (const [model, expected] of [['gemini-4-neon', 'xhigh'], ['gemini-4-carbon', 'low']]) {
+				await provider.provideHandleOptionsChange(sessionUri, [{ optionId: 'model', value: model }], cts.token);
+				const reopened = await provider.provideChatSessionContent(sessionUri, cts.token);
+				const thinking = reopened.options?.thinking;
+				assert.equal(typeof thinking === 'string' ? thinking : thinking?.id, expected);
+				reopened.dispose();
+			}
 
 			// Switch model to fixed-profile gemini-pro-orchestrator -> thinking auto-clamps to 'default'
 			await provider.provideHandleOptionsChange(sessionUri, [{ optionId: 'model', value: 'gemini-pro-orchestrator' }], cts.token);

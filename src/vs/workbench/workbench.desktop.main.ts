@@ -175,6 +175,7 @@ import './contrib/webview/electron-browser/webview.contribution.js';
 
 // Browser
 import './contrib/browserView/electron-browser/browserView.contribution.js';
+import './contrib/workView/electron-browser/workView.contribution.js';
 import './contrib/canvases/electron-browser/editorCanvases.contribution.js';
 
 // Splash
@@ -212,8 +213,7 @@ import './contrib/emergencyAlert/electron-browser/emergencyAlert.contribution.js
 import './contrib/mcp/electron-browser/mcp.contribution.js';
 
 // ADE
-import './contrib/ade/electron-browser/aetherCloudHosts.contribution.js';
-import './contrib/ade/electron-browser/aetherDesktop.contribution.js';
+import './contrib/ade/electron-browser/adeCloudHosts.contribution.js';
 
 // Policy Export
 import './contrib/policyExport/electron-browser/policyExport.contribution.js';

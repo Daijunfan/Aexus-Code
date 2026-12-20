@@ -9,6 +9,7 @@ import { pauseCSSAnimationsWhenHidden } from '../../../../../../base/browser/ani
 import { DEFAULT_FONT_FAMILY } from '../../../../../../base/browser/fonts.js';
 import { IHistoryNavigationWidget } from '../../../../../../base/browser/history.js';
 import { hasModifierKeys, StandardKeyboardEvent } from '../../../../../../base/browser/keyboardEvent.js';
+import { registerPickerAnchor } from '../../../../../../base/browser/ui/contextview/contextview.js';
 import { IActionViewItem } from '../../../../../../base/browser/ui/actionbar/actionbar.js';
 import { ActionViewItem, BaseActionViewItem, IActionViewItemOptions } from '../../../../../../base/browser/ui/actionbar/actionViewItems.js';
 import * as aria from '../../../../../../base/browser/ui/aria/aria.js';
@@ -135,6 +136,9 @@ import { isVoiceSessionActiveForInput, IVoiceSessionController } from '../../voi
 import { AgentSessionProviders, AgentSessionTarget, getAgentSessionProvider } from '../../agentSessions/agentSessions.js';
 import { getAgentSessionPullRequestContextValue } from '../../agentSessions/agentSessionsModel.js';
 import { IAgentSessionsService } from '../../agentSessions/agentSessionsService.js';
+import { INotificationService } from '../../../../../../platform/notification/common/notification.js';
+import { CodexQueue } from './codexQueue.js';
+import { readPastedImages } from './editor/chatPasteProviders.js';
 import { ChatAttachmentModel } from '../../attachments/chatAttachmentModel.js';
 import { IChatAttachmentWidgetInstance, IChatAttachmentWidgetRegistry } from '../../attachments/chatAttachmentWidgetRegistry.js';
 import { DefaultChatAttachmentWidget, ElementChatAttachmentWidget, FileAttachmentWidget, ImageAttachmentWidget, BrowserViewAttachmentWidget, NotebookCellOutputChatAttachmentWidget, PasteAttachmentWidget, PromptFileAttachmentWidget, PromptTextAttachmentWidget, SCMHistoryItemAttachmentWidget, SCMHistoryItemChangeAttachmentWidget, SCMHistoryItemChangeRangeAttachmentWidget, TerminalCommandAttachmentWidget, ToolSetOrToolItemAttachmentWidget } from '../../attachments/chatAttachmentWidgets.js';
@@ -189,6 +193,8 @@ import { IAgentHostConnectionsService } from '../../../../../../platform/agentHo
 import { createAgentPickerInAttachContext, IModePickerDelegate, ModePickerActionItem } from './modePickerActionItem.js';
 import { IPermissionPickerDelegate, PermissionPickerActionItem } from './permissionPickerActionItem.js';
 import { SessionTypePickerActionItem } from './sessionTargetPickerActionItem.js';
+import { AexusSessionProgress } from './aexusSessionProgress.js';
+import { ChatPlanQuotaWidget } from '../../widgetHosts/viewPane/chatPlanQuotaWidget.js';
 import { ChatBillingUsdWidget } from '../../widgetHosts/viewPane/chatBillingUsdWidget.js';
 import { ChatContextUsageWidget } from '../../widgetHosts/viewPane/chatContextUsageWidget.js';
 import { Target } from '../../../common/promptSyntax/promptTypes.js';
@@ -625,10 +631,16 @@ export class ChatInputPart extends Disposable implements IHistoryNavigationWidge
 
 	private contextUsageWidget?: ChatContextUsageWidget;
 	private billingUsdWidget?: ChatBillingUsdWidget;
+	private planQuotaWidget?: ChatPlanQuotaWidget;
+	private sessionProgress?: AexusSessionProgress;
 	private contextUsageWidgetContainer!: HTMLElement;
 	private contextUsageWidgetHome!: HTMLElement;
 	private inputEditorTrailingSpace = 0;
 	private readonly _contextUsageDisposables = this._register(new MutableDisposable<DisposableStore>());
+
+	get scrollNavigationContainer(): HTMLElement {
+		return this.contextUsageWidgetContainer;
+	}
 
 	get inputContainerElement(): HTMLElement | undefined {
 		return this.inputContainer;
@@ -2751,6 +2763,8 @@ export class ChatInputPart extends Disposable implements IHistoryNavigationWidge
 	setVisible(visible: boolean): void {
 		this._notificationHostVisible.set(visible, undefined);
 		this._onDidChangeVisibility.fire(visible);
+		this.sessionProgress?.setVisible(visible);
+		if (visible) { void this.planQuotaWidget?.load(); }
 	}
 
 	/** If consumers are busy generating the chat input, returns the promise resolved when they finish */
@@ -3269,11 +3283,15 @@ export class ChatInputPart extends Disposable implements IHistoryNavigationWidge
 
 	private registerChatSessionPickerListeners(): void {
 		// A history-backed chat can open before its live session contribution is registered.
-		this._register(this.chatSessionsService.onDidChangeAvailability(() => this.refreshChatSessionPickers()));
+		this._register(this.chatSessionsService.onDidChangeAvailability(() => {
+			this.refreshChatSessionPickers();
+			this.planQuotaWidget?.update(this.getCurrentSessionResource());
+		}));
 		this._register(this.chatSessionsService.onDidChangeSessionOptions(e => {
 			const sessionResource = this._widget?.viewModel?.model.sessionResource;
 			if (sessionResource && isEqual(sessionResource, e.sessionResource)) {
 				this.refreshChatSessionPickers();
+				void this.planQuotaWidget?.load();
 			}
 		}));
 		this._register(this.chatSessionsService.onDidChangeOptionGroups(chatSessionType => {
@@ -3577,6 +3595,8 @@ export class ChatInputPart extends Disposable implements IHistoryNavigationWidge
 		this._contextUsageDisposables.clear();
 
 		const model = this._widget?.viewModel?.model;
+		this.planQuotaWidget?.update(model?.sessionResource);
+		this.sessionProgress?.update(model?.sessionResource);
 		if (!model || !this.contextUsageWidget) {
 			this.billingUsdWidget?.update(undefined, undefined);
 			return;
@@ -3600,6 +3620,7 @@ export class ChatInputPart extends Disposable implements IHistoryNavigationWidge
 
 		store.add(model.onDidChange(e => {
 			if (e.kind === 'addRequest') {
+				this.sessionProgress?.update(model.sessionResource);
 				if (e.replacedRequest) {
 					previousResponseListeners.deleteAndDispose(e.replacedRequest.id);
 				}
@@ -3627,6 +3648,8 @@ export class ChatInputPart extends Disposable implements IHistoryNavigationWidge
 				this.contextUsageWidget?.updateSessionCost(model.sessionCost);
 				this.billingUsdWidget?.update(model.sessionResource, model.lastRequest);
 			} else if (e.kind === 'completedRequest') {
+				this.sessionProgress?.update(model.sessionResource);
+				void this.planQuotaWidget?.load();
 				this.contextUsageWidget?.update(model.lastRequest);
 				this.billingUsdWidget?.update(model.sessionResource, model.lastRequest);
 			}
@@ -3902,8 +3925,15 @@ export class ChatInputPart extends Disposable implements IHistoryNavigationWidge
 		this.followupsContainer = elements.followupsContainer;
 		const inputAndSideToolbar = elements.inputAndSideToolbar; // The chat input and toolbar to the right
 		this.inputAndSideToolbar = inputAndSideToolbar;
+		this._register(autorun(reader => {
+			const model = this._currentSessionModelObservable.read(reader);
+			if (model?.sessionResource.scheme === 'aexus-codex') {
+				reader.store.add(this.instantiationService.createInstance(CodexQueue, inputAndSideToolbar, model));
+			}
+		}));
 		const inputContainer = elements.inputContainer; // The chat editor, attachments, and toolbars
 		this.inputContainer = inputContainer;
+		this._register(registerPickerAnchor(this.container, inputContainer));
 		dom.append(inputContainer, dom.$('.chat-input-working-border', { 'aria-hidden': 'true' }));
 		dom.append(inputContainer, dom.$('.chat-input-working-border.chat-input-working-border-glow', { 'aria-hidden': 'true' }));
 		this._workingBorderAnimations.value = pauseCSSAnimationsWhenHidden(inputContainer, {
@@ -3939,6 +3969,8 @@ export class ChatInputPart extends Disposable implements IHistoryNavigationWidge
 			this.dictationOnboardingService,
 		));
 		this.chatGoalBannerContainer = elements.chatGoalBannerContainer;
+		this.sessionProgress = this._register(this.instantiationService.createInstance(AexusSessionProgress));
+		this.chatGoalBannerContainer.before(this.sessionProgress.domNode);
 		this.contextUsageWidgetContainer = elements.contextUsageWidgetContainer;
 		this.statusToolbarContainer = elements.statusToolbarContainer;
 		this.contextUsageWidgetHome = this.options.renderStyle === 'compact' ? toolbarsContainer : this.secondaryToolbarContainer;
@@ -3956,6 +3988,8 @@ export class ChatInputPart extends Disposable implements IHistoryNavigationWidge
 			this._modelConfigStore.onDidChange,
 		);
 		this.contextUsageWidgetContainer.appendChild(this.contextUsageWidget.domNode);
+		this.planQuotaWidget = this._register(this.instantiationService.createInstance(ChatPlanQuotaWidget));
+		this.contextUsageWidgetContainer.appendChild(this.planQuotaWidget.domNode);
 		this.billingUsdWidget = this._register(this.instantiationService.createInstance(ChatBillingUsdWidget));
 		this.contextUsageWidgetContainer.appendChild(this.billingUsdWidget.domNode);
 
@@ -4037,7 +4071,21 @@ export class ChatInputPart extends Disposable implements IHistoryNavigationWidge
 		this._register(bindChatInputInlineSuggestions(this._inputEditor, this.configurationService));
 		this._register(bindSandboxPlaceholder(this._inputEditor, () => (!this.inline && this.options.inputPlaceholder) || widget.viewModel?.inputPlaceholder, this.sandboxToggleChecked));
 		this.updateInputEditorFontFamily();
-		this._register(addDisposableListener(this._inputEditorElement, dom.EventType.PASTE, e => this.handleTerminalCommandPaste(e), true));
+		this._register(addDisposableListener(this._inputEditorElement, dom.EventType.PASTE, e => {
+			const session = this.getCurrentSessionResource();
+			if (session?.scheme.startsWith('aexus-')) {
+				const images = this.instantiationService.invokeFunction(readPastedImages, e, this._attachmentModel.attachments);
+				if (images) {
+					void images.then(entries => {
+						if (!this._store.isDisposed && session.toString() === this.getCurrentSessionResource()?.toString() && entries.length) {
+							this._attachmentModel.addContext(...entries);
+						}
+					}).catch(error => this.instantiationService.invokeFunction(a => a.get(INotificationService)).error(error));
+					return;
+				}
+			}
+			this.handleTerminalCommandPaste(e);
+		}, true));
 
 		const getWidget = () => this._widget;
 		this._inlineAttachments = this._register(this.instantiationService.createInstance(ChatInlineAttachments, this._inputEditor, this._attachmentModel, {
@@ -4091,7 +4139,7 @@ export class ChatInputPart extends Disposable implements IHistoryNavigationWidge
 		this._register(Event.any(this.speechToTextService.onDidChangeState, this.speechToTextService.onDidChangePreparingModel, onDidChangeDictationEditor)(updateDictationContextKeys));
 		updateDictationContextKeys();
 
-		SuggestController.get(this._inputEditor)?.forceRenderingAbove();
+		SuggestController.get(this._inputEditor)?.forceRenderingAbove(inputContainer);
 		options.overflowWidgetsDomNode?.classList.add('hideSuggestTextIcons');
 		this._inputEditorElement.classList.add('hideSuggestTextIcons');
 
@@ -4392,6 +4440,8 @@ export class ChatInputPart extends Disposable implements IHistoryNavigationWidge
 				this.updateChatSessionPickerContainer();
 			}
 		}));
+		this.updateContextUsageWidget();
+
 		this.executeToolbar = this._register(this.instantiationService.createInstance(MenuWorkbenchToolBar, toolbarsContainer, this.options.menus.executeToolbar, {
 			telemetrySource: this.options.menus.telemetrySource,
 			menuOptions: {

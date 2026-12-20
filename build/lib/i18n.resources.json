@@ -35,6 +35,10 @@
 			"project": "vscode-workbench"
 		},
 		{
+			"name": "vs/workbench/contrib/workView",
+			"project": "vscode-workbench"
+		},
+		{
 			"name": "vs/workbench/api/common",
 			"project": "vscode-workbench"
 		},

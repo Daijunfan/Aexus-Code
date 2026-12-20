@@ -177,6 +177,13 @@ export function sanitizeSensitiveErrorText(raw: string): string {
 		.replace(/\b((?:api[_-]?key|access[_-]?token|authorization|secret|token)\s*[=:]\s*)(['"]?)([^\s"',;}{]{8,})\2/gi, '$1$2[REDACTED]$2');
 }
 
+export function isBlockingClaudeTool(block: { name?: string; input?: unknown }): boolean {
+	const input = block.input as { block?: boolean; run_in_background?: boolean } | undefined;
+	return block.name === 'AskUserQuestion' || block.name === 'ExitPlanMode'
+		|| (block.name === 'TaskOutput' && input?.block !== false)
+		|| ((block.name === 'Agent' || block.name === 'Task') && !input?.run_in_background);
+}
+
 export function isOversizedClaudeUserEchoLine(line: string, minChars = 65_536): boolean {
 	if (line.length < minChars) {
 		return false;

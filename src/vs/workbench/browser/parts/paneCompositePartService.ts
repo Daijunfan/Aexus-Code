@@ -27,6 +27,7 @@ export class PaneCompositePartService extends Disposable implements IPaneComposi
 	readonly onDidPaneCompositeClose: Event<{ composite: IPaneComposite; viewContainerLocation: ViewContainerLocation }>;
 
 	private readonly paneCompositeParts = new Map<ViewContainerLocation, IPaneCompositePart>();
+	private readonly auxiliaryBarPart: AuxiliaryBarPart;
 
 	constructor(
 		@IInstantiationService instantiationService: IInstantiationService,
@@ -36,6 +37,7 @@ export class PaneCompositePartService extends Disposable implements IPaneComposi
 		const panelPart = instantiationService.createInstance(PanelPart);
 		const sideBarPart = instantiationService.createInstance(SidebarPart);
 		const auxiliaryBarPart = instantiationService.createInstance(AuxiliaryBarPart);
+		this.auxiliaryBarPart = auxiliaryBarPart;
 
 		this.paneCompositeParts.set(ViewContainerLocation.Panel, panelPart);
 		this.paneCompositeParts.set(ViewContainerLocation.Sidebar, sideBarPart);
@@ -94,6 +96,14 @@ export class PaneCompositePartService extends Disposable implements IPaneComposi
 
 	getLastActivePaneCompositeId(viewContainerLocation: ViewContainerLocation): string {
 		return this.getPartByLocation(viewContainerLocation).getLastActivePaneCompositeId();
+	}
+
+	setAuxiliaryBarHeader(element: HTMLElement | undefined): void {
+		this.auxiliaryBarPart.setCustomHeaderArea(element);
+	}
+
+	setAuxiliaryBarTitleHidden(hidden: boolean): void {
+		this.auxiliaryBarPart.setTitleAreaHidden(hidden);
 	}
 
 	private getPartByLocation(viewContainerLocation: ViewContainerLocation): IPaneCompositePart {

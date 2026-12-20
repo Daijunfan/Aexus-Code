@@ -4,7 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import * as fs from 'node:fs/promises';
-import { createReadStream } from 'node:fs';
+import { constants, createReadStream } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import * as readline from 'node:readline';
@@ -28,15 +28,15 @@ import {
 	terminateRemotePersistentSessionsByPrefix,
 } from './cloudTransport';
 import { isBuiltInAnthropicClaudeModelId, readClaudeSettings } from './capabilities';
-import { isClaudeEffortRejectedError, isOversizedClaudeUserEchoLine, mapClaudeEffortArg as mapClaudeEffortArgHelper, mapClaudeThinkingTokens as mapClaudeThinkingTokensHelper, sanitizeSensitiveErrorText, truncateToolPreview } from './engineAdapterHelpers';
+import { isBlockingClaudeTool, isClaudeEffortRejectedError, isOversizedClaudeUserEchoLine, mapClaudeEffortArg as mapClaudeEffortArgHelper, mapClaudeThinkingTokens as mapClaudeThinkingTokensHelper, sanitizeSensitiveErrorText, truncateToolPreview } from './engineAdapterHelpers';
 import { LineByteAccumulator } from './lineByteAccumulator';
-import { capture, emitThinkingProgress, EngineAttachment, EngineRuntime, EngineRuntimeCapabilities, EngineSendOptions, EngineThinkingLevel, EngineTurnTokenUsage, HistoryEntry, isAutonomousModeEnabled, NativeSession, prepareAgentChildEnv, prepareRemoteAgentChildEnv, raceWithCancellation, REMOTE_REATTACH_BACKOFFS_MS, spawnEngine, stopEngine, stopEngineWithFallback, waitForBackoffOrResume } from './runtime';
-import { createMultiStepTurnUsageAccumulator, normalizeProviderTokenUsage } from './usageTracker';
+import { capture, createTurnWorkReporter, emitThinkingProgress, EngineAttachment, EngineRuntime, EngineRuntimeCapabilities, EngineSendOptions, EngineThinkingLevel, EngineTurnTokenUsage, HistoryEntry, isAutonomousModeEnabled, NativeSession, prepareAgentChildEnv, prepareRemoteAgentChildEnv, raceWithCancellation, REMOTE_REATTACH_BACKOFFS_MS, spawnEngine, stopEngine, stopEngineWithFallback, waitForBackoffOrResume, verifyNativeHistoryFile } from './runtime';
+import { createMultiStepTurnUsageAccumulator, normalizeProviderTokenUsage, withMatchingUsageSteps } from './usageTracker';
 
 const claudeRemoteHistoryCache = new Map<string, { readonly sig: string; readonly file: string; readonly entries: HistoryEntry[] }>();
 
 interface ContentPart { type: string; text?: string; source?: { type: 'base64'; media_type: string; data: string } }
-interface ContentBlock { type: string; text?: string; thinking?: string; id?: string; name?: string; input?: unknown; tool_use_id?: string; is_error?: boolean; content?: unknown }
+interface ContentBlock extends ContentPart { thinking?: string; id?: string; name?: string; input?: unknown; tool_use_id?: string; is_error?: boolean; content?: unknown }
 interface UsagePayload { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number; total_tokens?: number }
 export interface ClaudeEvent {
 	type: string;
@@ -47,12 +47,15 @@ export interface ClaudeEvent {
 	agentId?: string;
 	uuid?: string;
 	isMeta?: boolean;
+	isReplay?: boolean;
+	isApiErrorMessage?: boolean;
 	cwd?: string;
 	timestamp?: string;
 	customTitle?: string;
 	agentName?: string;
 	message?: { content: string | ContentBlock[]; usage?: UsagePayload; model?: string };
-	event?: { type: string; delta?: { type?: string; text?: string; thinking?: string }; content_block?: ContentBlock };
+	event?: { type: string; delta?: { type?: string; text?: string; thinking?: string; partial_json?: string }; content_block?: ContentBlock };
+	estimated_tokens_delta?: number;
 	request_id?: string;
 	request?: { subtype: string; tool_name: string; input: object };
 	tool_use_result?: unknown;
@@ -70,6 +73,7 @@ export interface ClaudeEvent {
 	duration_ms?: number;
 	num_turns?: number;
 	usage?: UsagePayload;
+	modelUsage?: Record<string, unknown>;
 }
 
 export function extractClaudeErrorDetail(
@@ -423,6 +427,15 @@ async function readClaudeHeadTailLines(filePath: string, fileSize: number): Prom
 		]);
 		const headLines = headBuf.subarray(0, headRes.bytesRead).toString('utf8').split(/\r?\n/);
 		const tailLines = tailBuf.subarray(0, tailRes.bytesRead).toString('utf8').split(/\r?\n/).slice(1);
+		// A first prompt containing an inline image can span both samples, hiding the session ID.
+		const partial = headLines.at(-1);
+		if (partial?.includes('"image"') && partial.includes('"user"') && !tailLines.some(line => line.includes('"sessionId"'))) {
+			const input = createReadStream(filePath, { start: headBuf.lastIndexOf(0x0a) + 1 });
+			const lines = readline.createInterface({ input, crlfDelay: Infinity });
+			try {
+				for await (const line of lines) { headLines[headLines.length - 1] = line; break; }
+			} finally { lines.close(); input.destroy(); }
+		}
 		return [...headLines, ...tailLines];
 	} finally {
 		await fh.close();
@@ -452,15 +465,26 @@ export class ClaudeRuntime implements EngineRuntime {
 		return this.remoteTarget?.os === 'windows' ? '.claude' : '$HOME/.claude';
 	}
 
-	private parseTranscriptLines(lines: Iterable<string>): HistoryEntry[] {
+	private async parseTranscriptLines(lines: Iterable<string> | AsyncIterable<string>, token: vscode.CancellationToken): Promise<HistoryEntry[]> {
 		const history: HistoryEntry[] = [];
-		for (const line of lines) {
-			if (!line) { continue; }
+		for await (const line of lines) {
+			if (token.isCancellationRequested) { break; }
+			if (!line.includes('"user"') && !line.includes('"assistant"')) { continue; }
 			let event: ClaudeEvent;
 			try { event = JSON.parse(line) as ClaudeEvent; } catch { continue; }
+			if (event.type !== 'user' && event.type !== 'assistant') { continue; }
 			const text = messageText(event);
-			if (text && (event.type === 'user' || event.type === 'assistant')) {
-				history.push({ id: event.uuid, role: event.type, text, isSystemInitiated: event.isMeta });
+			const content = event.message?.content;
+			const images: string[] = [];
+			if (event.type === 'user' && Array.isArray(content)) {
+				for (const { type, source } of content) {
+					if (type === 'image' && source?.type === 'base64' && source.media_type?.startsWith('image/') && source.data) {
+						images.push(`data:${source.media_type};base64,${source.data}`);
+					}
+				}
+			}
+			if (text || images.length) {
+				history.push({ id: event.uuid, role: event.type, text, isSystemInitiated: event.isMeta, ...(images.length ? { images } : {}) });
 			}
 		}
 		return history;
@@ -614,6 +638,7 @@ export class ClaudeRuntime implements EngineRuntime {
 			`  [ -f "$f" ] || continue`,
 			`  printf '__AEX_CLAUDE_F__\\t%s\\t%s\\n' "$m" "$f"`,
 			`  head -n 80 -- "$f" 2>/dev/null || true`,
+			`  tail -c 32768 -- "$f" | grep -F '"custom-title"' || true`,
 			`done`,
 		].join('\n');
 
@@ -933,13 +958,11 @@ export class ClaudeRuntime implements EngineRuntime {
 					`        if role not in ("user", "assistant"): continue`,
 					`        msg = ev.get("message")`,
 					`        content = msg.get("content") if isinstance(msg, dict) else None`,
-					`        text = ""`,
-					`        if isinstance(content, str): text = content`,
-					`        elif isinstance(content, list):`,
-					`            text = "\\n".join(p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text" and isinstance(p.get("text"), str))`,
-					`        if text:`,
-					`            entries.append({"id": ev.get("uuid"), "role": role, "text": text, "isSystemInitiated": bool(ev.get("isMeta"))})`,
-					`lines = ["__AEX_PATH__:" + target] + ["__AEX_HIST__\\t" + json.dumps(item, ensure_ascii=False) for item in entries[-400:]]`,
+					`        if isinstance(content, list):`,
+					`            content = [p for p in content if isinstance(p, dict) and (p.get("type") == "text" or (role == "user" and p.get("type") == "image"))]`,
+					`        if content and isinstance(content, (str, list)):`,
+					`            entries.append({"uuid": ev.get("uuid"), "type": role, "message": {"content": content}, "isMeta": ev.get("isMeta")})`,
+					`lines = ["__AEX_PATH__:" + target] + [json.dumps(item, ensure_ascii=False) for item in entries[-400:]]`,
 					`payload = ("\\n".join(lines) + "\\n").encode("utf-8")`,
 					`if len(payload) >= 4096:`,
 					`    sys.stdout.buffer.write(f"__AEX_STAT__:{sig}:gz\\n".encode("utf-8"))`,
@@ -981,20 +1004,12 @@ export class ClaudeRuntime implements EngineRuntime {
 						textOut = rawBuf.toString('utf8');
 					}
 					if (textOut !== undefined) {
-						const out: HistoryEntry[] = [];
-						for (const line of textOut.split(/\r?\n/)) {
-							if (line.startsWith('__AEX_PATH__:')) {
-								session.file = line.slice('__AEX_PATH__:'.length).trim() || session.file;
-							} else if (line.startsWith('__AEX_HIST__\t')) {
-								try {
-									const parsed = JSON.parse(line.slice('__AEX_HIST__\t'.length)) as { id?: string; role?: 'user' | 'assistant'; text?: string; isSystemInitiated?: boolean };
-									if (parsed.text && (parsed.role === 'user' || parsed.role === 'assistant')) {
-										out.push({ id: parsed.id, role: parsed.role, text: parsed.text, isSystemInitiated: parsed.isSystemInitiated || undefined });
-									}
-								} catch { /* ignore */ }
-							}
+						const lines = textOut.split(/\r?\n/);
+						if (lines[0]?.startsWith('__AEX_PATH__:')) {
+							session.file = lines[0].slice('__AEX_PATH__:'.length).trim() || session.file;
 						}
-						if (nextSig) {
+						const out = await this.parseTranscriptLines(lines, token);
+						if (nextSig && !token.isCancellationRequested) {
 							if (claudeRemoteHistoryCache.size >= 64) {
 								const oldest = claudeRemoteHistoryCache.keys().next().value;
 								if (oldest !== undefined) {
@@ -1013,7 +1028,7 @@ export class ClaudeRuntime implements EngineRuntime {
 			if (session.file) {
 				const raw = await readRemoteFileCached(this.remoteTarget, session.file, { timeoutMs: 20_000, token });
 				if (raw !== undefined) {
-					return this.parseTranscriptLines(raw.split(/\r?\n/));
+					return this.parseTranscriptLines(raw.split(/\r?\n/), token);
 				}
 			}
 			if (!safeId) { return []; }
@@ -1028,24 +1043,15 @@ export class ClaudeRuntime implements EngineRuntime {
 				session.file = allLines[0].slice('__AEX_PATH__:'.length).trim() || session.file;
 				allLines.shift();
 			}
-			return this.parseTranscriptLines(allLines);
+			return this.parseTranscriptLines(allLines, token);
 		}
 		const file = session.file ?? (await this.list(token)).find(item => item.id === session.id)?.file;
 		if (!file) { throw new Error(vscode.l10n.t('This Claude Code conversation is no longer available.')); }
 		const input = createReadStream(file);
 		const lines = readline.createInterface({ input, crlfDelay: Infinity });
-		const history: HistoryEntry[] = [];
 		try {
-			for await (const line of lines) {
-				if (token.isCancellationRequested) { break; }
-				if (!line.includes('"user"') && !line.includes('"assistant"')) { continue; }
-				let event: ClaudeEvent;
-				try { event = JSON.parse(line) as ClaudeEvent; } catch { continue; }
-				const text = messageText(event);
-				if (text && (event.type === 'user' || event.type === 'assistant')) { history.push({ id: event.uuid, role: event.type, text, isSystemInitiated: event.isMeta }); }
-			}
+			return await this.parseTranscriptLines(lines, token);
 		} finally { lines.close(); input.destroy(); }
-		return history;
 	}
 
 	private mapClaudeThinkingTokens(
@@ -1087,22 +1093,15 @@ export class ClaudeRuntime implements EngineRuntime {
 	}
 
 	private async buildUserMessage(text: string, attachments?: readonly EngineAttachment[]): Promise<string | ContentPart[]> {
-		const fileNotes: string[] = [];
 		const images: ContentPart[] = [];
 		for (const attachment of attachments ?? []) {
 			if (attachment.kind === 'image' && !attachment.remote) {
-				try {
-					const data = (await fs.readFile(attachment.filePath)).toString('base64');
-					if (data) {
-						images.push({ type: 'image', source: { type: 'base64', media_type: attachment.mimeType?.trim() || imageMimeType(attachment.filePath), data } });
-						continue;
-					}
-				} catch { /* Fall back to a path reference when the image cannot be read. */ }
+				const data = await fs.readFile(attachment.filePath, 'base64');
+				images.push({ type: 'image', source: { type: 'base64', media_type: attachment.mimeType?.trim() || imageMimeType(attachment.filePath), data } });
 			}
-			fileNotes.push(attachment.rangeText ? `- ${attachment.filePath} (${attachment.rangeText})` : `- ${attachment.filePath}`);
 		}
-		const fullText = fileNotes.length ? `${text}\n\n${vscode.l10n.t('Attached files:')}\n${fileNotes.join('\n')}` : text;
-		return images.length === 0 ? fullText : [{ type: 'text', text: fullText }, ...images];
+		if (!images.length) { return text; }
+		return text.trim() ? [{ type: 'text', text }, ...images] : images;
 	}
 
 	private recordInit(sessionId: string, event: ClaudeEvent): void {
@@ -1429,6 +1428,7 @@ export class ClaudeRuntime implements EngineRuntime {
 			customEnv: {},
 			remotePersistentId: liveOrUnread.id,
 			attachOnly: true,
+			replayBytes: liveOrUnread.outBytes,
 			bypassPermissions,
 			stream,
 			token,
@@ -1447,6 +1447,7 @@ export class ClaudeRuntime implements EngineRuntime {
 			readonly customEnv: NodeJS.ProcessEnv;
 			readonly remotePersistentId?: string;
 			readonly attachOnly?: boolean;
+			readonly replayBytes?: number;
 			readonly userLinePayload?: string;
 			readonly bypassPermissions: boolean;
 			readonly stream: vscode.ChatResponseStream;
@@ -1469,6 +1470,7 @@ export class ClaudeRuntime implements EngineRuntime {
 		let lastInterimReportAt = 0;
 		let lastInterimReportedTotal = 0;
 		let stdoutBytesReceived = 0;
+		const work = createTurnWorkReporter(options, token, () => !sawResult && stdoutBytesReceived > (params.replayBytes ?? 0));
 		let activeChild: ReturnType<typeof spawnEngine> | undefined;
 		const seenToolUses = new Set<string>();
 		let structuredToolErrorCount = 0;
@@ -1524,6 +1526,10 @@ export class ClaudeRuntime implements EngineRuntime {
 					try { event = JSON.parse(line) as ClaudeEvent; } catch { return; }
 					try { options?.onStreamActivity?.(); } catch { /* Activity hook must never break the turn. */ }
 					const fromChild = typeof event.parent_tool_use_id === 'string';
+					if (!fromChild && event.type === 'system') {
+						if (event.subtype === 'api_retry') { work.pause(); }
+						if (event.subtype === 'thinking_tokens' && (event.estimated_tokens_delta ?? 0) > 0) { work.progress(); }
+					}
 					if (event.type === 'user') {
 						let matchedBlockError = false;
 						if (Array.isArray(event.message?.content)) {
@@ -1531,6 +1537,7 @@ export class ClaudeRuntime implements EngineRuntime {
 								if (!fromChild && block && block.type === 'tool_result' && typeof block.tool_use_id === 'string' && block.tool_use_id) {
 									if (activeClaudeToolIds.delete(block.tool_use_id)) {
 										try { options?.onExternalWaitEnd?.(); } catch { /* External-wait hook must never break the turn. */ }
+										if (!event.isReplay && !block.is_error && block.content) { work.progress(); }
 									}
 								}
 								if (block && block.type === 'tool_result' && block.is_error === true) {
@@ -1567,6 +1574,10 @@ export class ClaudeRuntime implements EngineRuntime {
 					if (!fromChild && !token.isCancellationRequested && event.type === 'stream_event') {
 						drainActiveClaudeTools();
 						const delta = event.event?.delta;
+						if ((delta?.type === 'text_delta' && delta.text) || (delta?.type === 'thinking_delta' && delta.thinking)
+							|| (delta?.type === 'input_json_delta' && delta.partial_json)) {
+							work.progress();
+						}
 						if (delta?.type === 'text_delta' && delta.text) {
 							wroteText = true;
 							stream.markdown(delta.text);
@@ -1587,6 +1598,13 @@ export class ClaudeRuntime implements EngineRuntime {
 					if (!fromChild && event.type === 'assistant') {
 						drainActiveClaudeTools();
 						const allContent = event.message?.content;
+						if (!event.error && !event.is_error && !event.isApiErrorMessage && !event.isReplay) {
+							if (Array.isArray(allContent) && allContent.some(block => block.type === 'tool_use' && isBlockingClaudeTool(block))) {
+								work.pause();
+							} else if (typeof allContent === 'string' ? allContent : allContent?.some(block => block.text || block.thinking || (block.type === 'tool_use' && block.name))) {
+								work.progress();
+							}
+						}
 						if (Array.isArray(allContent) && !token.isCancellationRequested) {
 							for (const block of allContent) {
 								if (block && block.type === 'tool_use') {
@@ -1647,22 +1665,34 @@ export class ClaudeRuntime implements EngineRuntime {
 						}
 						const allow = vscode.l10n.t('Allow Once');
 						const previewInput = truncateToolPreview(JSON.stringify(request.input ?? {}), 240);
-						try { options?.onExternalWaitStart?.(); } catch { /* ignore */ }
+						const endWait = work.beginExternalWait();
 						void Promise.resolve(vscode.window.showQuickPick([allow, vscode.l10n.t('Deny')], { title: vscode.l10n.t('Claude Code requests permission'), placeHolder: `${session.cwd}: ${request.tool_name}: ${previewInput}`, ignoreFocusOut: true }, token)).then(result => {
 							const targetChild = activeChild;
 							if (targetChild && !targetChild.stdin.destroyed) {
 								targetChild.stdin.write(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: event.request_id, response: result === allow ? { behavior: 'allow', updatedInput: request.input } : { behavior: 'deny', message: vscode.l10n.t('Denied by the user.') } } }) + '\n');
 							}
-						}).catch(() => undefined).finally(() => {
-							try { options?.onExternalWaitEnd?.(); } catch { /* ignore */ }
-						});
+						}).catch(() => undefined).finally(endWait);
 					}
 					if (!fromChild && event.type === 'result') {
 						drainActiveClaudeTools();
 						sawResult = true;
 						this.recordUsage(session.id, event);
-						const resultModel = event.model ?? this.initBySession.get(session.id)?.model ?? (options?.model && options.model !== 'default' ? options.model : undefined);
-						this.lastTurnUsageBySession.set(session.id, turnUsageFromPayload(event.usage, numberOrUndefined(event.duration_ms), numberOrUndefined(event.total_cost_usd), resultModel, structuredToolErrorCount));
+						const streamed = stepUsageAccumulator.getAggregatedUsage();
+						const resultModel = event.model ?? streamed?.model ?? this.initBySession.get(session.id)?.model ?? (options?.model && options.model !== 'default' ? options.model : undefined);
+						const result = turnUsageFromPayload(event.usage, numberOrUndefined(event.duration_ms), numberOrUndefined(event.total_cost_usd), resultModel, structuredToolErrorCount);
+						let usage = withMatchingUsageSteps(result, streamed);
+						// A resumed CLI may include prior turns in modelUsage. Only accept a matching breakdown.
+						if (result.totalTokens > 0 && !usage.steps && event.modelUsage) {
+							const byModel = createMultiStepTurnUsageAccumulator();
+							for (const [model, payload] of Object.entries(event.modelUsage)) {
+								const entry = normalizeProviderTokenUsage(payload, { model });
+								if (entry) {
+									byModel.recordStep(model, entry);
+								}
+							}
+							usage = withMatchingUsageSteps(usage, byModel.getAggregatedUsage());
+						}
+						this.lastTurnUsageBySession.set(session.id, usage);
 						if (event.is_error) {
 							resultEventSnapshot = { result: event.result, errors: event.errors, error: event.error };
 							resultError = extractClaudeErrorDetail(
@@ -1790,6 +1820,7 @@ export class ClaudeRuntime implements EngineRuntime {
 					break;
 				}
 				const backoffMs = REMOTE_REATTACH_BACKOFFS_MS[attachAttempt] ?? 60_000;
+				work.pause();
 				stream.progress(vscode.l10n.t('SSH connection interrupted; reattaching to persistent remote Claude session…'));
 				await waitForBackoffOrResume(backoffMs, token);
 				if (token.isCancellationRequested) {
@@ -1889,7 +1920,7 @@ export class ClaudeRuntime implements EngineRuntime {
 				bypassPermissions,
 				stream,
 				token,
-				options,
+				options: { ...options, model: effectiveModel },
 			});
 			if (!sawResult && interimUsage && !this.lastTurnUsageBySession.has(session.id)) {
 				const fallbackModel = modelOverride ?? this.initBySession.get(session.id)?.model;
@@ -2290,58 +2321,71 @@ export class ClaudeRuntime implements EngineRuntime {
 		}
 	}
 
+	private async verifiedLocalTranscriptLines(session: NativeSession, file: string): Promise<string[]> {
+		const root = path.join(this.configDir(), 'projects');
+		if (path.basename(file) !== `${session.id}.jsonl`) {
+			throw new Error(vscode.l10n.t('Cannot locate the Claude Code conversation file.'));
+		}
+		await verifyNativeHistoryFile(root, file, 2);
+		const lines = await readClaudeHeadTailLines(file, (await fs.stat(file)).size);
+		const cwd = await fs.realpath(session.cwd).catch(() => path.resolve(session.cwd));
+		const matches = lines.some(line => {
+			let event: ClaudeEvent;
+			try { event = JSON.parse(line); } catch { return false; }
+			return event.sessionId === session.id && (event.cwd === session.cwd || event.cwd === cwd);
+		});
+		if (!matches) { throw new Error(vscode.l10n.t('The Claude Code transcript does not match this conversation.')); }
+		return lines;
+	}
+
+	async rename(session: NativeSession, title: string, token: vscode.CancellationToken): Promise<void> {
+		if (token.isCancellationRequested) { throw new vscode.CancellationError(); }
+		const customTitle = title.trim();
+		if (!customTitle) { throw new Error(vscode.l10n.t('The session name cannot be empty.')); }
+		// This is the append-only record used by the Claude Agent SDK's renameSession.
+		const line = JSON.stringify({ type: 'custom-title', customTitle, sessionId: session.id }) + '\n';
+		const file = (!this.remoteTarget && session.file) || (await this.list(token, session.cwd)).find(item => item.id === session.id)?.file;
+		if (!file || (this.remoteTarget && path.win32.basename(file) !== `${session.id}.jsonl`)) {
+			throw new Error(vscode.l10n.t('Cannot locate the Claude Code conversation file.'));
+		}
+		if (this.remoteTarget) {
+			const posix = [
+				`f=${posixQuote(file)}`,
+				`[ -s "$f" ] && [ -f "$f" ] && [ ! -L "$f" ] && [ ! -L "\${f%/*}" ] || exit 2`,
+				`IFS= read -r line || exit 1`,
+				`if [ -n "$(tail -c 1 -- "$f")" ]; then printf '\\n%s\\n' "$line"; else printf '%s\\n' "$line"; fi >> "$f"`,
+			].join('\n');
+			const windows = [
+				`$ErrorActionPreference = 'Stop'`,
+				`$f = Get-Item -LiteralPath ${psSingleQuote(file)}`,
+				`if (!$f.Length -or (($f.Attributes -bor $f.Directory.Attributes) -band [IO.FileAttributes]::ReparsePoint)) { exit 2 }`,
+				`$s = [IO.File]::Open($f.FullName, 'Open', 'Read', 'ReadWrite')`,
+				`try { [void]$s.Seek(-1, 'End'); $prefix = if ($s.ReadByte() -ne 10) { [char]10 } else { '' } } finally { $s.Dispose() }`,
+				`$line = [Console]::In.ReadToEnd(); if (!$line) { exit 1 }`,
+				`[IO.File]::AppendAllText($f.FullName, [string]$prefix + $line, $utf8)`,
+			].join('; ');
+			const result = await execRemoteShell(this.remoteTarget, posix, windows, { stdin: line, token });
+			if (result.code !== 0) { throw new Error(result.stderr || vscode.l10n.t('Failed to rename the Claude Code session.')); }
+			return;
+		}
+		const lines = await this.verifiedLocalTranscriptLines(session, file);
+		if (token.isCancellationRequested) { throw new vscode.CancellationError(); }
+		await fs.appendFile(file, lines.at(-1) === '' ? line : '\n' + line, { flag: constants.O_WRONLY | constants.O_APPEND });
+		claudeLocalMetaCache.delete(file);
+	}
+
 	async delete(session: NativeSession, token: vscode.CancellationToken): Promise<void> {
+		if (this.runningBySession.get(session.id)?.size) { throw new Error(vscode.l10n.t('Claude Code is still running.')); }
+		if (this.remoteTarget) { throw new Error(vscode.l10n.t('Cannot verify remote Claude Code history for deletion.')); }
+		const file = session.file ?? (await this.list(token, session.cwd)).find(item => item.id === session.id)?.file;
+		if (!file && session.provisional && !await hasLocalClaudeTranscript(session.id, session.cwd, this.configDir())) { return; }
+		if (!file) { throw new Error(vscode.l10n.t('Cannot locate the Claude Code conversation file.')); }
+		await this.verifiedLocalTranscriptLines(session, file);
+		await fs.unlink(file);
+		claudeLocalMetaCache.delete(file);
 		this.initBySession.delete(session.id);
 		this.usageBySession.delete(session.id);
 		this.lastTurnUsageBySession.delete(session.id);
-		const configDir = this.configDir();
-		const projectsRoot = path.resolve(configDir, 'projects');
-		const resolveSafeLocalProjectFile = (candidate: string | undefined): string | undefined => {
-			if (!candidate) { return undefined; }
-			const resolved = path.resolve(candidate);
-			const rel = path.relative(projectsRoot, resolved);
-			return rel && !rel.startsWith('..') && !path.isAbsolute(rel) ? resolved : undefined;
-		};
-		if (!this.remoteTarget && session.readOnly && session.file) {
-			const safeFile = resolveSafeLocalProjectFile(session.file);
-			if (safeFile) {
-				await fs.rm(safeFile, { force: true });
-				await fs.rm(safeFile.replace(/\.jsonl$/, '.meta.json'), { force: true });
-			}
-			return;
-		}
-		const isValidId = /^[A-Za-z0-9_-][A-Za-z0-9._-]*$/.test(session.id) && !session.id.includes('..');
-		if (!isValidId) { return; }
-		if (this.remoteTarget) {
-			const safeId = session.id;
-			// Only delete by validated session ID under $CLAUDE_CONFIG_DIR/projects (never raw unvalidated session.file)
-			const posixParts = [
-				`cfg="\${CLAUDE_CONFIG_DIR:-$HOME/.claude}"`,
-				`for f in "$cfg"/projects/*/${posixQuote(`${safeId}.jsonl`)}; do [ -e "$f" ] && rm -f -- "$f"; done`,
-				`for d in "$cfg"/projects/*/${posixQuote(safeId)}; do [ -d "$d" ] && rm -rf -- "$d"; done`,
-				`rm -rf -- "$cfg/session-env/${safeId}" "$cfg/file-history/${safeId}"`,
-			].join('\n');
-			const winParts = [
-				`$base = if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { Join-Path $env:USERPROFILE '.claude' }`,
-				`$proj = Join-Path $base 'projects'; if (Test-Path -LiteralPath $proj) { Get-ChildItem -LiteralPath $proj -Directory -ErrorAction SilentlyContinue | ForEach-Object { Remove-Item -LiteralPath (Join-Path $_.FullName ${psSingleQuote(`${safeId}.jsonl`)}) -Force -ErrorAction SilentlyContinue; Remove-Item -LiteralPath (Join-Path $_.FullName ${psSingleQuote(safeId)}) -Recurse -Force -ErrorAction SilentlyContinue } }`,
-				`Remove-Item -LiteralPath (Join-Path $base ${psSingleQuote(`session-env\\${safeId}`)}) -Recurse -Force -ErrorAction SilentlyContinue`,
-				`Remove-Item -LiteralPath (Join-Path $base ${psSingleQuote(`file-history\\${safeId}`)}) -Recurse -Force -ErrorAction SilentlyContinue`,
-			].join('; ');
-			await execRemoteShell(this.remoteTarget, posixParts, winParts, { timeoutMs: 12_000, token }).catch(() => undefined);
-			return;
-		}
-		const rawFile = session.file ?? (!session.provisional ? (await this.list(token)).find(item => item.id === session.id)?.file : undefined);
-		const safeFile = resolveSafeLocalProjectFile(rawFile);
-		if (safeFile) {
-			await fs.rm(safeFile, { force: true });
-			const siblingDir = path.resolve(path.dirname(safeFile), session.id);
-			const sibRel = path.relative(projectsRoot, siblingDir);
-			if (sibRel && !sibRel.startsWith('..') && !path.isAbsolute(sibRel)) {
-				await fs.rm(siblingDir, { recursive: true, force: true });
-			}
-		}
-		await fs.rm(path.join(configDir, 'session-env', session.id), { recursive: true, force: true });
-		await fs.rm(path.join(configDir, 'file-history', session.id), { recursive: true, force: true });
 	}
 
 	dispose(): void {

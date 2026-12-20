@@ -20,6 +20,11 @@ export function getWorkspaceIndependentSessionTypes(extensions: readonly IExtens
 	}));
 }
 
+// This version exposes the per-view connections used by the editor adapter.
+export function supportsAntigravityTabs(extension: IExtensionDescription): boolean {
+	return ExtensionIdentifier.equals(extension.identifier, 'google.google-antigravity') && extension.version === '1.14.0';
+}
+
 const knownCodingAgentIds = new ExtensionIdentifierSet([
 	'anthropic.claude-code',
 	'openai.chatgpt',

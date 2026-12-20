@@ -91,6 +91,8 @@ export function getConfiguredEngineIdleStallTimeoutMs(): number | undefined {
 
 export interface NativeSession {
 	id: string;
+	lastModel?: string;
+	lastThinking?: EngineThinkingLevel;
 	parentId?: string;
 	cwd: string;
 	label: string;
@@ -100,6 +102,15 @@ export interface NativeSession {
 	provisional?: boolean;
 	unmaterialized?: boolean;
 	readOnly?: boolean;
+}
+
+/** Reject stale or redirected file hints before touching an engine's native history. */
+export async function verifyNativeHistoryFile(root: string, file: string, depth: number): Promise<void> {
+	const rel = path.relative(root, file);
+	if (path.isAbsolute(rel) || rel.startsWith('..') || rel.split(path.sep).length !== depth
+		|| path.join(await fs.realpath(root), rel) !== await fs.realpath(file) || !(await fs.lstat(file)).isFile()) {
+		throw new Error(vscode.l10n.t('Cannot verify the native conversation file.'));
+	}
 }
 
 export type EngineThinkingLevel = 'off' | 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'extra-high' | 'max' | string;
@@ -113,6 +124,7 @@ export interface EngineAttachment {
 }
 
 export interface EngineSendOptions {
+	readonly onSessionProgress?: (progress: import('./sessionActivity').SessionProgress) => void;
 	readonly model?: string;
 	readonly thinking?: EngineThinkingLevel;
 	readonly mode?: string;
@@ -120,18 +132,54 @@ export interface EngineSendOptions {
 	readonly sandboxMode?: string;
 	readonly webSearch?: string;
 	readonly attachments?: readonly EngineAttachment[];
+	/** Send a follow-up to this exact turn without opening another request or interrupting it. */
+	readonly onSteerReady?: (steer: (text: string, attachments: readonly EngineAttachment[]) => Promise<void>) => void;
+	/** Unfiltered reply deltas for engines that hide control messages in the UI. */
+	readonly onRawOutput?: (delta: string) => void;
 	readonly onInterimUsage?: (cumulativeTurnUsage: EngineTurnTokenUsage) => void;
 	readonly onContextCompacted?: () => void;
 	readonly preferReattach?: boolean;
 	readonly abortSignal?: AbortSignal;
 	readonly timeoutMs?: number;
+	/** Watchdog activity includes control packets and heartbeats. */
 	readonly onStreamActivity?: () => void;
+	/** Only new model output or actual tool execution in the current turn. */
+	readonly onWorkProgress?: () => void;
+	/** A blocked turn stays paused until the next work event. */
+	readonly onWorkPaused?: () => void;
 	readonly onExternalWaitStart?: () => void;
 	readonly onExternalWaitEnd?: () => void;
 }
 
+export function createTurnWorkReporter(options: EngineSendOptions | undefined, token: vscode.CancellationToken, isLive = () => true) {
+	let pendingInput = 0;
+	const report = (callback?: () => void) => {
+		if (callback && !token.isCancellationRequested && !options?.abortSignal?.aborted && isLive()) {
+			try { callback(); } catch { /* Activity reporting must not interrupt the turn. */ }
+		}
+	};
+	return {
+		progress() { if (!pendingInput) { report(options?.onWorkProgress); } },
+		pause() { report(options?.onWorkPaused); },
+		// Only requests awaiting input block progress. Regular tools also use
+		// the watchdog's external wait hooks while actively executing.
+		beginExternalWait(interactive = true) {
+			if (interactive) {
+				pendingInput++;
+				report(options?.onWorkPaused);
+			}
+			try { options?.onExternalWaitStart?.(); } catch { /* ignore */ }
+			return () => {
+				if (interactive) { pendingInput--; }
+				try { options?.onExternalWaitEnd?.(); } catch { /* ignore */ }
+			};
+		},
+	};
+}
+
 export interface EngineRuntimeCapabilities {
 	readonly defaultModel?: string;
+	readonly defaultThinking?: EngineThinkingLevel;
 	readonly models?: Array<{ id: string; name: string; description?: string }>;
 	readonly thinkingLevelsByModel?: Readonly<Record<string, readonly string[]>>;
 	readonly modes?: Array<{ id: string; name: string; description?: string }>;
@@ -139,13 +187,29 @@ export interface EngineRuntimeCapabilities {
 }
 
 export interface HistoryEntry {
+	/** Presentation-only background task event, never a prompt or tool output. */
+	task?: { id: string; name: string; status: string };
+	images?: string[];
+	files?: string[];
 	id?: string;
 	role: 'user' | 'assistant';
 	text: string;
 	isSystemInitiated?: boolean;
 }
 
+/** Per-open history cursor. Never persisted in the native session catalogue. */
+export interface OpenHistory {
+	progress?: import('./sessionActivity').SessionProgress;
+	readChanges?: () => Promise<HistoryEntry[] | undefined>;
+}
+
+export interface NativeQueueItem {
+	readonly id: string;
+	readonly text: string;
+}
+
 export interface EngineRuntime extends vscode.Disposable {
+	threadQueue?(threadId: string, append?: string): Promise<NativeQueueItem[]>;
 	readonly id: string;
 	readonly name: string;
 	readonly remoteTarget?: CloudHostTarget;
@@ -154,7 +218,7 @@ export interface EngineRuntime extends vscode.Disposable {
 	children?(session: NativeSession, token: vscode.CancellationToken): Promise<NativeSession[]>;
 	create(cwd: string): Promise<NativeSession>;
 	prepareSession?(session: NativeSession, options?: EngineSendOptions, token?: vscode.CancellationToken): Promise<void>;
-	history(session: NativeSession, token: vscode.CancellationToken): Promise<HistoryEntry[]>;
+	history(session: NativeSession, token: vscode.CancellationToken, open?: OpenHistory): Promise<HistoryEntry[]>;
 	send(session: NativeSession, text: string, stream: vscode.ChatResponseStream, token: vscode.CancellationToken, options?: EngineSendOptions): Promise<void>;
 	reattachIfRunning?(session: NativeSession, stream: vscode.ChatResponseStream, token: vscode.CancellationToken, options?: EngineSendOptions): Promise<'reattached' | 'not_running'>;
 	getRuntimeCapabilities?(cwd: string, session?: NativeSession): Promise<EngineRuntimeCapabilities>;
@@ -164,6 +228,8 @@ export interface EngineRuntime extends vscode.Disposable {
 	/** Obliterates the session daemon / remote persistent process tree (`killTree: true`) when the user deletes a session. */
 	killSession?(session: NativeSession): Promise<void>;
 	consumeLastTurnUsage?(sessionId: string): EngineTurnTokenUsage | undefined;
+	/** Resolve only after the original engine has persisted the requested title. */
+	rename?(session: NativeSession, title: string, token: vscode.CancellationToken): Promise<void>;
 	delete(session: NativeSession, token: vscode.CancellationToken): Promise<void>;
 }
 

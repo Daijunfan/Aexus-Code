@@ -68,7 +68,7 @@ export class ExtensionMemento implements vscode.Memento {
 	get<T>(key: string): T | undefined;
 	get<T>(key: string, defaultValue: T): T;
 	get<T>(key: string, defaultValue?: T): T {
-		let value = this._value![key];
+		let value = this._value![this._shared ? key : this._storage.workspaceKey(this._id, key)];
 		if (typeof value === 'undefined') {
 			value = defaultValue;
 		}
@@ -76,6 +76,7 @@ export class ExtensionMemento implements vscode.Memento {
 	}
 
 	update(key: string, value: any): Promise<void> {
+		if (!this._shared) { key = this._storage.workspaceKey(this._id, key); }
 		if (value !== null && typeof value === 'object') {
 			// Prevent the value from being as-is for until we have
 			// received the change event from the main side by emulating

@@ -429,3 +429,18 @@ div.chat-welcome-view:has(> .chat-welcome-view-icon.aexus-emblem) > .chat-welcom
 	color: var(--vscode-foreground);
 	overflow-wrap: anywhere;
 }
+
+/* Native provider welcome on both editor and narrow chat surfaces. */
+.chat-welcome-view:has(> .chat-welcome-view-icon.custom-icon):has(.chat-welcome-view-quick-starts) {
+	box-sizing: border-box;
+	width: min(100%, 480px);
+	gap: 6px;
+	.chat-welcome-view-icon { width: 40px; }
+	.chat-welcome-view-title { font-size: 17px; }
+	.chat-welcome-view-message { margin: 0; text-align: center; }
+	.chat-welcome-view-message p { margin: 0; }
+	.chat-welcome-view-quick-starts { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; margin-top: 10px; }
+	.chat-welcome-view-quick-start { align-items: center; padding: 6px 9px; border-radius: 6px; }
+	.chat-welcome-view-quick-start > .codicon { margin: 0; }
+	.chat-welcome-view-quick-start-group { display: none; }
+}

@@ -13,17 +13,18 @@ import { ILabelService } from '../../../../platform/label/common/label.js';
 import { IWorkbenchContribution } from '../../../common/contributions.js';
 import { getExcludes, IFileQuery, ISearchComplete, ISearchConfiguration, ISearchService, QueryType, VIEW_ID } from '../../../services/search/common/search.js';
 import { IViewsService } from '../../../services/views/common/viewsService.js';
-import { IChatContextPickerItem, IChatContextPickerPickItem, IChatContextPickService, IChatContextValueItem, picksWithPromiseFn } from '../../chat/browser/attachments/chatContextPickService.js';
+import { getAttachmentProject, IChatContextPickerItem, IChatContextPickerPickItem, IChatContextPickService, IChatContextValueItem, picksWithPromiseFn } from '../../chat/browser/attachments/chatContextPickService.js';
 import { IChatRequestVariableEntry, ISymbolVariableEntry } from '../../chat/common/attachments/chatVariableEntries.js';
 import { SearchContext } from '../common/constants.js';
 import { SearchView } from './searchView.js';
 import { CancellationToken } from '../../../../base/common/cancellation.js';
-import { basename, dirname, joinPath, relativePath } from '../../../../base/common/resources.js';
+import { basename, dirname, isEqualOrParent, joinPath, relativePath } from '../../../../base/common/resources.js';
 import { compare } from '../../../../base/common/strings.js';
 import { URI } from '../../../../base/common/uri.js';
 import { ILanguageService } from '../../../../editor/common/languages/language.js';
 import { getIconClasses } from '../../../../editor/common/services/getIconClasses.js';
 import { IModelService } from '../../../../editor/common/services/model.js';
+import { AEXUS_SSH_SCHEME } from '../../../../platform/ade/common/adeCloudHosts.js';
 import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
 import { FileKind, FileType, IFileService } from '../../../../platform/files/common/files.js';
 import { IWorkspaceContextService } from '../../../../platform/workspace/common/workspace.js';
@@ -146,7 +147,7 @@ class SymbolsContextPickerPick implements IChatContextPickerItem {
 	}
 }
 
-class FilesAndFoldersPickerPick implements IChatContextPickerItem {
+export class FilesAndFoldersPickerPick implements IChatContextPickerItem {
 
 	readonly type = 'pickerPick';
 	readonly label = localize('chatContext.folder', 'Files & Folders...');
@@ -165,22 +166,37 @@ class FilesAndFoldersPickerPick implements IChatContextPickerItem {
 		@IInstantiationService private readonly _instantiationService: IInstantiationService,
 	) { }
 
-	asPicker() {
-
+	asPicker(widget: IChatWidget) {
+		const project = getAttachmentProject(widget, this._instantiationService);
 		return {
 			placeholder: localize('chatContext.attach.files.placeholder', "Search file or folder by name"),
 			picks: picksWithPromiseFn(async (value, token) => {
+				const root = await project;
+				if (token.isCancellationRequested || (project && !root)) {
+					return [];
+				}
 
-				const workspaces = this._workspaceService.getWorkspace().folders.map(folder => folder.uri);
+				// SSH projects have no file search provider. Resolve only the requested directory.
+				if (root && (!value || root.scheme === AEXUS_SSH_SCHEME)) {
+					const slash = value.lastIndexOf('/');
+					const directory = slash < 0 ? root : joinPath(root, value.slice(0, slash));
+					if (!isEqualOrParent(directory, root)) {
+						return [];
+					}
+					const { children } = await this._fileService.resolve(directory);
+					const pattern = fuzzyMatchingGlobPattern(value.slice(slash + 1));
+					return (children ?? []).filter(child => glob.match(pattern, child.name, { ignoreCase: true }))
+						.map(child => this._createPickItem(child.resource, child.isDirectory ? FileKind.FOLDER : FileKind.FILE, root));
+				}
 
-				const defaultItems: IChatContextPickerPickItem[] = [];
-				(await getTopLevelFolders(workspaces, this._fileService)).forEach(uri => defaultItems.push(this._createPickItem(uri, FileKind.FOLDER)));
-				this._historyService.getHistory()
-					.filter(a => a.resource && this._instantiationService.invokeFunction(accessor => isSupportedChatFileScheme(accessor, a.resource!.scheme)))
-					.slice(0, 30)
-					.forEach(uri => defaultItems.push(this._createPickItem(uri.resource!, FileKind.FILE)));
-
+				const workspaces = root ? [root] : this._workspaceService.getWorkspace().folders.map(folder => folder.uri);
 				if (value === '') {
+					const defaultItems: IChatContextPickerPickItem[] = [];
+					(await getTopLevelFolders(workspaces, this._fileService)).forEach(uri => defaultItems.push(this._createPickItem(uri, FileKind.FOLDER)));
+					this._historyService.getHistory()
+						.filter(a => a.resource && this._instantiationService.invokeFunction(accessor => isSupportedChatFileScheme(accessor, a.resource!.scheme)))
+						.slice(0, 30)
+						.forEach(uri => defaultItems.push(this._createPickItem(uri.resource!, FileKind.FILE)));
 					return defaultItems;
 				}
 
@@ -198,10 +214,10 @@ class FilesAndFoldersPickerPick implements IChatContextPickerItem {
 					);
 
 					for (const folder of folders) {
-						result.push(this._createPickItem(folder, FileKind.FOLDER));
+						result.push(this._createPickItem(folder, FileKind.FOLDER, root));
 					}
 					for (const file of files) {
-						result.push(this._createPickItem(file, FileKind.FILE));
+						result.push(this._createPickItem(file, FileKind.FILE, root));
 					}
 				}));
 
@@ -212,10 +228,10 @@ class FilesAndFoldersPickerPick implements IChatContextPickerItem {
 		};
 	}
 
-	private _createPickItem(resource: URI, kind: FileKind): IChatContextPickerPickItem {
+	private _createPickItem(resource: URI, kind: FileKind, root?: URI): IChatContextPickerPickItem {
 		return {
 			label: basename(resource),
-			description: this._labelService.getUriLabel(dirname(resource), { relative: true }),
+			description: root ? relativePath(root, dirname(resource)) || undefined : this._labelService.getUriLabel(dirname(resource), { relative: true }),
 			iconClasses: getIconClasses(this._modelService, this._languageService, resource, kind),
 			asAttachment: () => {
 				return {

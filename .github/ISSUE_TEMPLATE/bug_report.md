@@ -1,6 +1,6 @@
 ---
 name: Bug Report
-about: Report a reproducible bug in Aexus Code (Engineering, IDE chat, or Cloud Hosts)
+about: Report a reproducible bug in Aexus Code (ADE, IDE chat, or Cloud Hosts)
 title: "[Bug]: "
 labels: bug
 ---
@@ -14,9 +14,9 @@ A clear, concise description of the issue.
 - **Workbench Mode**: `ADE` / `IDE`
 - **Coding Agent Engine(s)**: (e.g., Claude Code, Codex, Antigravity, Kilo Code, OpenCode, DeepSeek Harness, Cline, Pi)
 
-## Engineering diagnostics (`aether status`)
+## Workbench diagnostics
 ```text
-Paste relevant CLI JSON output or Developer Tools console logs here (paths redacted if preferred)
+Paste relevant Developer Tools console logs here (paths redacted if preferred)
 ```
 
 ## Steps to Reproduce

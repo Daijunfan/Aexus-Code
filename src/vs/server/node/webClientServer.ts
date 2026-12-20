@@ -65,7 +65,7 @@ export async function serveFile(filePath: string, cacheControl: CacheControl, lo
 				return void res.end();
 			}
 		} else if (cacheControl === CacheControl.NO_EXPIRY) {
-			responseHeaders['Cache-Control'] = 'public, max-age=31536000';
+			responseHeaders['Cache-Control'] = 'public, max-age=31536000, immutable';
 		} else if (cacheControl === CacheControl.NO_CACHING) {
 			responseHeaders['Cache-Control'] = 'no-store';
 		}
@@ -75,7 +75,21 @@ export async function serveFile(filePath: string, cacheControl: CacheControl, lo
 		// Create the stream first and wait for it to open before sending
 		// headers so that errors (e.g. ENOENT race) can still produce a
 		// proper 404 response instead of aborting a half-sent 200.
-		const fileStream = createReadStream(filePath);
+		// A cloud tab has an isolated cache. Prefer the precompressed workbench
+		// bundle when the installed server ships it, never user content.
+		let source = filePath;
+		if (cacheControl === CacheControl.NO_EXPIRY && /(?:\/workbench\.(js|css)|\/nls\.messages\.js)$/.test(filePath)) {
+			responseHeaders['Vary'] = 'Accept-Encoding';
+			if (req.headers['accept-encoding']?.split(',').some(value => value.trim() === 'gzip')) {
+				const compressed = await promises.stat(filePath + '.gz').catch(() => undefined);
+				// Allow 1s tolerance because gzip -k / tar extraction can truncate sub-second mtime precision.
+				if (compressed && compressed.mtimeMs + 1000 >= stat.mtimeMs) {
+					source += '.gz';
+					responseHeaders['Content-Encoding'] = 'gzip';
+				}
+			}
+		}
+		const fileStream = createReadStream(source);
 		await new Promise<void>((resolve, reject) => {
 			fileStream.on('error', reject);
 			fileStream.on('open', () => {
@@ -160,6 +174,7 @@ export function createWorkbenchContentSecurityPolicy(scriptNonce: string, nlsBas
 export class WebClientServer {
 
 	private readonly _webExtensionResourceUrlTemplate: URI | undefined;
+	private _staticVersionTagPromise: Promise<string> | undefined;
 
 	constructor(
 		private readonly _connectionToken: ServerConnectionToken,
@@ -216,7 +231,9 @@ export class WebClientServer {
 		// Strip the this._staticRoute from the path
 		const normalizedPathname = decodeURIComponent(resourcePath); // support paths that are uri-encoded (e.g. spaces => %20)
 
-		const filePath = join(APP_ROOT, normalizedPathname); // join also normalizes the path
+		// Strip optional cache-busting build tag (/v-<8hex>/...) before resolving against APP_ROOT.
+		const strippedPathname = normalizedPathname.replace(/^\/v-[a-f0-9]{8}(?=\/)/, '');
+		const filePath = join(APP_ROOT, strippedPathname); // join also normalizes the path
 		if (!isEqualOrParent(filePath, APP_ROOT, !isLinux)) {
 			return serveError(req, res, 400, `Bad request.`);
 		}
@@ -294,6 +311,29 @@ export class WebClientServer {
 		res.writeHead(200, responseHeaders);
 		const buffer = await streamToBuffer(context.stream);
 		return void res.end(buffer.buffer);
+	}
+
+	private _getStaticVersionTag(): Promise<string> {
+		if (!this._environmentService.isBuilt) {
+			return Promise.resolve('');
+		}
+		if (!this._staticVersionTagPromise) {
+			this._staticVersionTagPromise = (async () => {
+				try {
+					const targets = [
+						join(APP_ROOT, 'out', 'vs', 'code', 'browser', 'workbench', 'workbench.js'),
+						join(APP_ROOT, 'out', 'vs', 'code', 'browser', 'workbench', 'workbench.css'),
+						join(APP_ROOT, 'out', 'nls.messages.js'),
+					];
+					const stats = await Promise.all(targets.map(p => promises.stat(p).catch(() => undefined)));
+					const sig = stats.map(s => s ? `${s.size}:${Math.trunc(s.mtimeMs)}` : '0').join('|');
+					return 'v-' + crypto.createHash('sha256').update(sig).digest('hex').slice(0, 8);
+				} catch {
+					return '';
+				}
+			})();
+		}
+		return this._staticVersionTagPromise;
 	}
 
 	/**
@@ -379,7 +419,10 @@ export class WebClientServer {
 			this._logService.trace(`[WebClientServer] Request URL: ${req.url}, basePath: ${basePath}, remoteAuthority: ${remoteAuthority}`);
 		}
 
-		const staticRoute = posix.join(basePath, this._productPath, STATIC_PATH);
+		const staticVersionTag = await this._getStaticVersionTag();
+		const staticRoute = staticVersionTag
+			? posix.join(basePath, this._productPath, STATIC_PATH, staticVersionTag)
+			: posix.join(basePath, this._productPath, STATIC_PATH);
 		const callbackRoute = posix.join(basePath, this._productPath, CALLBACK_PATH);
 		const webExtensionRoute = posix.join(basePath, this._productPath, WEB_EXTENSION_PATH);
 
@@ -413,7 +456,12 @@ export class WebClientServer {
 			} catch (err) {/* Ignore Error */ }
 		}
 
+		// Use the matching local Webview frontend for embedded Aexus sessions.
+		const port = Number(parsedUrl.searchParams.get('aexusViewPort'));
+		const inline = /^127\.0\.0\.1:\d+$/.test(remoteAuthority) && parsedUrl.searchParams.has('aexusSession') && Number.isInteger(port) && port > 1024 && port <= 65535;
 		const workbenchWebConfiguration = {
+			webviewEndpoint: inline ? (parsedUrl.searchParams.get('aexusSession') === 'antigravity'
+				? `http://localhost:${port}/{{uuid}}/` : `http://{{uuid}}.localhost:${port}/`) : undefined,
 			remoteAuthority,
 			serverBasePath: basePath,
 			_wrapWebWorkerExtHostInIframe,
@@ -476,7 +524,9 @@ export class WebClientServer {
 			return void res.end('Not found');
 		}
 
-		const cspDirectives = createWorkbenchContentSecurityPolicy(scriptNonce, WORKBENCH_NLS_BASE_URL, remoteAuthority, useTestResolver);
+		const policy = createWorkbenchContentSecurityPolicy(scriptNonce, WORKBENCH_NLS_BASE_URL, remoteAuthority, useTestResolver);
+		const cspDirectives = inline ? policy.replace('frame-src ', `frame-src http://localhost:${port} http://*.localhost:${port} `)
+			.replace('connect-src ', `connect-src http://127.0.0.1:${port} `) : policy;
 
 		const headers: http.OutgoingHttpHeaders = {
 			'Content-Type': 'text/html',

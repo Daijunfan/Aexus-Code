@@ -1,0 +1,177 @@
+/*---------------------------------------------------------------------------------------------
+ *  Copyright (c) Microsoft Corporation. All rights reserved.
+ *  Licensed under the MIT License. See License.txt in the project root for license information.
+ *--------------------------------------------------------------------------------------------*/
+
+.aexus-session-progress {
+	min-width: 0;
+	margin: 0 0 8px;
+	color: var(--vscode-foreground);
+	font-size: var(--vscode-chat-font-size, 12px);
+}
+
+.aexus-session-progress[hidden],
+.aexus-session-progress [hidden] {
+	display: none !important;
+}
+
+.aexus-session-progress .aexus-progress-goal {
+	display: flex;
+	align-items: center;
+	gap: 7px;
+	padding: 4px 8px 7px;
+	font-weight: 500;
+}
+
+.aexus-progress-goal .codicon { color: var(--vscode-descriptionForeground); }
+
+.aexus-session-progress .aexus-progress-steps {
+	box-sizing: border-box;
+	position: relative;
+	max-height: min(25vh, 220px);
+	overflow: auto;
+	margin: 0 0 6px;
+	padding: 6px 11px;
+	border: 1px solid color-mix(in srgb, var(--vscode-foreground) 12%, transparent);
+	border-radius: 9px;
+	list-style: none;
+}
+
+.aexus-progress-steps li,
+.monaco-workbench .aexus-session-progress .aexus-progress-summary {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	height: 24px;
+	line-height: 1.4;
+}
+
+.aexus-progress-steps li.done,
+.aexus-progress-steps li.pending .codicon,
+.monaco-workbench .aexus-session-progress .aexus-progress-summary {
+	color: var(--vscode-descriptionForeground);
+}
+
+.monaco-workbench .aexus-session-progress .codicon {
+	font-size: 14px;
+}
+
+.aexus-progress-label {
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.aexus-step-dots {
+	display: grid;
+	grid-template-columns: repeat(2, 4px);
+	gap: 2px;
+	margin-inline: 2px;
+}
+
+.aexus-step-dots span {
+	width: 4px;
+	height: 4px;
+	border-radius: 50%;
+	background-color: currentColor;
+	animation: aexus-task-dot 1.2s ease-in-out infinite;
+}
+
+.aexus-step-dots span:nth-child(2) { animation-delay: -.9s; }
+.aexus-step-dots span:nth-child(3) { animation-delay: -.3s; }
+.aexus-step-dots span:nth-child(4) { animation-delay: -.6s; }
+
+@keyframes aexus-task-dot {
+	0%, 100% { opacity: .95; }
+	50% { opacity: .23; }
+}
+
+.monaco-workbench .aexus-session-progress .aexus-progress-summary {
+	background: none;
+	border: 0;
+	border-radius: 5px;
+	padding: 0 7px;
+	max-width: 100%;
+	gap: 7px;
+	font: inherit;
+	cursor: pointer;
+}
+
+.aexus-progress-elapsed {
+	font-variant-numeric: tabular-nums;
+	white-space: nowrap;
+}
+
+.aexus-session-progress:not(.show-summary-dots) .aexus-progress-summary .aexus-step-dots,
+.aexus-progress-elapsed:empty { display: none; }
+
+.monaco-workbench .aexus-session-progress .aexus-progress-summary:disabled {
+	cursor: default;
+	opacity: 1;
+}
+
+.monaco-workbench .aexus-session-progress .aexus-progress-summary:enabled:hover {
+	background-color: var(--vscode-toolbar-hoverBackground);
+	color: var(--vscode-foreground);
+}
+
+@media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+	.monaco-workbench:not(.monaco-reduce-motion) .aexus-session-progress.antigravity:not(.waiting) .aexus-progress-summary .aexus-progress-label {
+		background: linear-gradient(90deg, var(--vscode-descriptionForeground) 30%, var(--vscode-chat-thinkingShimmer, var(--vscode-foreground)) 50%, var(--vscode-descriptionForeground) 70%);
+		background-size: 400% 100%;
+		background-clip: text;
+		-webkit-text-fill-color: transparent;
+		animation: chat-thinking-shimmer 2s steps(60, end) infinite;
+	}
+}
+
+.aexus-session-progress.waiting .aexus-step-dots span,
+.monaco-reduce-motion .aexus-step-dots span { animation: none; opacity: .65; }
+@media (prefers-reduced-motion: reduce) {
+	.aexus-step-dots span { animation: none; opacity: .65; }
+}
+
+/* Codex plans use a numbered list and a completion summary, independent of
+   Antigravity's focus, timer and four-dot activity indicator. */
+.aexus-session-progress.codex .aexus-progress-steps {
+	margin: 0;
+	max-height: min(25vh, 160px);
+	border-bottom: none;
+	border-radius: 9px 9px 0 0;
+	padding: 8px 10px;
+	background: color-mix(in srgb, var(--vscode-foreground) 3%, transparent);
+}
+
+.aexus-session-progress.codex li {
+	align-items: flex-start;
+	height: auto;
+	line-height: 16px;
+	gap: 6px;
+}
+
+.aexus-session-progress.codex li + li { margin-top: 8px; }
+.aexus-session-progress.codex li > .codicon { margin-top: 1px; }
+.aexus-session-progress.codex li .aexus-progress-label { white-space: normal; overflow-wrap: anywhere; }
+.aexus-session-progress.codex .aexus-step-number { margin-left: -3px; font-variant-numeric: tabular-nums; }
+.aexus-session-progress.codex .done :is(.aexus-step-number, .aexus-progress-label) { text-decoration: line-through; }
+
+.monaco-workbench .aexus-session-progress.codex .aexus-progress-summary {
+	box-sizing: border-box;
+	width: 100%;
+	height: 28px;
+	justify-content: space-between;
+	padding-inline: 10px;
+	border: 1px solid color-mix(in srgb, var(--vscode-foreground) 12%, transparent);
+	border-radius: 8px;
+}
+
+.monaco-workbench .aexus-session-progress.codex .aexus-progress-summary[aria-expanded="true"] {
+	border-radius: 0 0 9px 9px;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+	.monaco-workbench:not(.monaco-reduce-motion) .aexus-session-progress:not(.waiting) .in_progress .codicon-loading {
+		animation: codicon-spin 1.5s linear infinite;
+	}
+}

@@ -4,60 +4,68 @@
  *--------------------------------------------------------------------------------------------*/
 
 import assert from 'assert';
-import { IAetherConnection } from '../../../../../platform/ade/common/aetherTransport.js';
-import { createCatalogTestConnection } from '../../../ade/test/browser/aetherCatalogTestConnection.js';
 import { $, append } from '../../../../../base/browser/dom.js';
 import { Codicon } from '../../../../../base/common/codicons.js';
 import { Emitter, Event } from '../../../../../base/common/event.js';
 import { ThemeIcon } from '../../../../../base/common/themables.js';
 import { URI } from '../../../../../base/common/uri.js';
-import { mock } from '../../../../../base/test/common/mock.js';
+import { mock, upcastPartial } from '../../../../../base/test/common/mock.js';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
+import { IActionViewItemFactory, IActionViewItemService } from '../../../../../platform/actions/browser/actionViewItemService.js';
 import { MenuWorkbenchToolBar } from '../../../../../platform/actions/browser/toolbar.js';
 import { IMenuService, isIMenuItem, MenuId, MenuRegistry } from '../../../../../platform/actions/common/actions.js';
 import { MenuService } from '../../../../../platform/actions/common/menuService.js';
+import { IAgentHostEnablementService } from '../../../../../platform/agentHost/common/agentHostEnablementService.js';
 import { CommandsRegistry, ICommandService } from '../../../../../platform/commands/common/commands.js';
 import { Extensions as ConfigurationExtensions, IConfigurationRegistry } from '../../../../../platform/configuration/common/configurationRegistry.js';
 import { ContextKeyService } from '../../../../../platform/contextkey/browser/contextKeyService.js';
 import { IContextKeyService } from '../../../../../platform/contextkey/common/contextkey.js';
+import { IDialogService } from '../../../../../platform/dialogs/common/dialogs.js';
+import { IEditorOptions } from '../../../../../platform/editor/common/editor.js';
 import { ExtensionIdentifier } from '../../../../../platform/extensions/common/extensions.js';
-import { IQuickInputService, IQuickPickItem } from '../../../../../platform/quickinput/common/quickInput.js';
+import { getSelectionKeyboardEvent, IListService, ListService, WorkbenchList } from '../../../../../platform/list/browser/listService.js';
+import { IQuickInputService, IQuickPickItem, QuickPickInput } from '../../../../../platform/quickinput/common/quickInput.js';
 import { Registry } from '../../../../../platform/registry/common/platform.js';
 import { IStorageService, StorageScope } from '../../../../../platform/storage/common/storage.js';
 import { IWorkspaceContextService, toWorkspaceFolder } from '../../../../../platform/workspace/common/workspace.js';
 import { Workspace } from '../../../../../platform/workspace/test/common/testWorkspace.js';
 import { IPaneComposite } from '../../../../common/panecomposite.js';
 import { Extensions, ICustomViewDescriptor, IViewContainerModel, IViewContainersRegistry, IViewDescriptor, IViewDescriptorService, ViewContainer, ViewContainerLocation } from '../../../../common/views.js';
-import { IEditorGroupsService } from '../../../../services/editor/common/editorGroupsService.js';
+import { IEditorGroup, IEditorGroupsService } from '../../../../services/editor/common/editorGroupsService.js';
+import { IEditorService } from '../../../../services/editor/common/editorService.js';
 import { IExtensionService, nullExtensionDescription } from '../../../../services/extensions/common/extensions.js';
 import { IWorkbenchLayoutService, Parts } from '../../../../services/layout/browser/layoutService.js';
 import { IPaneCompositePartService } from '../../../../services/panecomposite/browser/panecomposite.js';
 import { IViewsService } from '../../../../services/views/common/viewsService.js';
-import { IWorkbenchModeService, WorkbenchMode } from '../../../../services/workbenchMode/common/workbenchMode.js';
+import { AexusWorkViewContext } from '../../../../services/workView/common/workView.js';
+import { IWorkbenchModeService, WorkbenchMode, WorkbenchModeContext } from '../../../../services/workbenchMode/common/workbenchMode.js';
 import { workbenchInstantiationService } from '../../../../test/browser/workbenchTestServices.js';
 import { AdeProjectsService } from '../../../ade/browser/adeProjectsService.js';
 import { ADE_INSPECTOR_CONTAINER_ID, buildAdeEmployeeSessionUri, IAdeProjectsService } from '../../../ade/common/ade.js';
 import { IAdeEngine, IAdeEngineSession, IAdeSessionsService } from '../../../ade/browser/adeSessionsService.js';
 import { IAdeCloudHostBackendService } from '../../../../../platform/ade/common/adeCloudHosts.js';
-import { IChatService, IChatModelReference } from '../../../chat/common/chatService/chatService.js';
-import { IChatModel } from '../../../chat/common/model/chatModel.js';
+import { EditorInput } from '../../../../common/editor/editorInput.js';
+import { ChatEditorInput } from '../../../chat/browser/widgetHosts/editor/chatEditorInput.js';
+import { IChatService } from '../../../chat/common/chatService/chatService.js';
+import { IChatSessionsService } from '../../../chat/common/chatSessionsService.js';
 import { ExtensionState, IExtension, IExtensionsWorkbenchService } from '../../../extensions/common/extensions.js';
 import { IProjectNavigationService, ProjectNavigationService } from '../../../files/browser/projectNavigationService.js';
 import { createAexusAgentFusionIconSvg } from '../../../../browser/adeLlmIcon.js';
 import { TitleBarLeadingActionsGroup } from '../../../../browser/parts/titlebar/titlebarActions.js';
 import {
+	cloudDraftItem,
 	filterPureNativeIdeSessions,
 	IDE_AGENT_ENGINE_ICON,
 	IDE_OPEN_SESSIONS_COMMAND_ID,
 	IDE_SESSIONS_CONTAINER_ID,
 	IDE_SESSIONS_VIEW_ID,
 	IdeSessionsViewPane,
-	IIdeEmbeddedChatWidget,
 	IIdeNativeSessionItem,
 } from '../../browser/ideSessionsView.js';
-import { PluginSidebarProjectContribution, WorkbenchModeLayoutContribution } from '../../browser/workbenchMode.contribution.js';
+import { AuxiliaryHasTopNavContext, AuxiliaryIsPluginViewContext, isPluginAuxiliaryContainerId, PluginSidebarProjectContribution, WorkbenchModeLayoutContribution } from '../../browser/workbenchMode.contribution.js';
 
 interface PluginPick extends IQuickPickItem {
+	actionId: 'plugin';
 	extension: IExtension;
 	container: ViewContainer | undefined;
 }
@@ -89,21 +97,24 @@ suite('Installed plugin picker', () => {
 		const opened: string[] = [];
 		const moved: string[] = [];
 		const bound: string[] = [];
-		let picks: PluginPick[] = [];
+		let items: QuickPickInput<PluginPick | (IQuickPickItem & { actionId: 'toggleTheme' | 'manageCloudHosts' })>[] = [];
+		const commands: string[] = [];
+		const work = AexusWorkViewContext.bindTo(instantiation.get(IContextKeyService));
 		instantiation.stub(IExtensionService, { extensions: [], whenInstalledExtensionsRegistered: async () => true });
 		instantiation.stub(IExtensionsWorkbenchService, { queryLocal: async () => installed, open: async (ext: IExtension) => { opened.push(`details:${ext.identifier.id}`); } });
-		instantiation.stub(IQuickInputService, 'pick', async (items: PluginPick[]) => { picks = items; return items.find(item => item.extension.identifier.id === selected); });
+		instantiation.stub(IQuickInputService, 'pick', async (input: typeof items) => {
+			items = input;
+			return items.find(item => item.type !== 'separator' && (item.actionId === 'plugin' ? item.extension.identifier.id : item.actionId) === selected);
+		});
 		instantiation.stub(IWorkbenchModeService, { mode });
 		instantiation.stub(IAdeProjectsService, { selectedProject: undefined });
 		instantiation.stub(IProjectNavigationService, { bindCodingAgentProject: (id: string) => { bound.push(id); } });
 		instantiation.stub(ICommandService, {
 			onWillExecuteCommand: Event.None,
 			onDidExecuteCommand: Event.None,
-			executeCommand: async <T>(id: string, ...args: unknown[]): Promise<T> => {
-				const registered = CommandsRegistry.getCommand(id);
-				if (registered) {
-					return instantiation.invokeFunction(registered.handler, ...args) as T;
-				}
+			executeCommand: async <T>(id: string): Promise<T> => {
+				commands.push(id);
+				if (id === 'workbench.action.aexus.switchToBuild') { work.set(false); }
 				return undefined as T;
 			},
 		});
@@ -120,7 +131,9 @@ suite('Installed plugin picker', () => {
 		});
 		return {
 			opened, moved, bound, locations,
-			get picks() { return picks; },
+			work, commands,
+			get items() { return items; },
+			get picks() { return items.filter((item): item is PluginPick => item.type !== 'separator' && item.actionId === 'plugin'); },
 			addContainer: (c: ViewContainer, views: IViewDescriptor[] = [], active = true, location = ViewContainerLocation.AuxiliaryBar) => {
 				models.set(c, new class extends mock<IViewContainerModel>() {
 					override readonly allViewDescriptors = views;
@@ -131,6 +144,35 @@ suite('Installed plugin picker', () => {
 			run: () => instantiation.invokeFunction(CommandsRegistry.getCommand('workbench.action.aexus.showPlugins')!.handler),
 		};
 	}
+
+	test('shows workspace actions first and keeps Work active on Escape', async () => {
+		const subject = setup([extension('test.panel')]);
+		subject.work.set(true);
+		await subject.run();
+		assert.deepStrictEqual(subject.items.map(item => item.label), ['Switch to Light Theme', 'Manage Cloud Hosts', 'Plugins', 'test.panel']);
+		assert.strictEqual(subject.items[2].type, 'separator');
+		assert.deepStrictEqual(subject.commands, []);
+		assert.strictEqual(subject.work.get(), true);
+	});
+
+	test('changes theme inside Work and switches to Build before managing hosts or opening plugins', async () => {
+		const theme = setup([], 'toggleTheme');
+		theme.work.set(true);
+		await theme.run();
+		assert.deepStrictEqual(theme.commands, ['aexus.toggleColorTheme']);
+		assert.strictEqual(theme.work.get(), true);
+
+		const hosts = setup([], 'manageCloudHosts');
+		hosts.work.set(true);
+		await hosts.run();
+		assert.deepStrictEqual(hosts.commands, ['workbench.action.aexus.switchToBuild', 'workbench.action.aexusCloudHosts.manage']);
+
+		const plugin = setup([extension('test.panel')], 'test.panel');
+		plugin.work.set(true);
+		await plugin.run();
+		assert.deepStrictEqual(plugin.commands, ['workbench.action.aexus.switchToBuild']);
+		assert.deepStrictEqual(plugin.opened, ['details:test.panel']);
+	});
 
 	test('lists installed user extensions once, including plugins without panels', async () => {
 		const subject = setup([extension('test.formatter'), extension('TEST.FORMATTER'), extension('test.system', true), extension('test.removed', false, ExtensionState.Uninstalled)]);
@@ -224,7 +266,6 @@ suite('Plugin sidebar project context', () => {
 		instantiation.stub(IWorkspaceContextService, { getWorkspace: () => new Workspace('home', [toWorkspaceFolder(alpha), toWorkspaceFolder(beta)]), onDidChangeWorkspaceFolders: Event.None });
 		const projects = store.add(instantiation.createInstance(ProjectNavigationService));
 		instantiation.stub(IProjectNavigationService, projects);
-		instantiation.stub(IAetherConnection, createCatalogTestConnection());
 		const ade = store.add(instantiation.createInstance(AdeProjectsService));
 		instantiation.stub(IAdeProjectsService, ade);
 		let mode: WorkbenchMode = 'ide';
@@ -296,15 +337,13 @@ suite('Plugin sidebar project context', () => {
 
 	test('tracks ADE selection and child sessions without reusing the IDE project label', async () => {
 		const subject = setup();
-		await subject.ade.whenReady();
 		subject.projects.selectProject(alpha);
 		const firstFolder = URI.file('/ade/First');
 		const secondFolder = URI.file('/ade/Second');
 		subject.ade.registerProject(firstFolder, 'First');
 		subject.ade.registerProject(secondFolder, 'Second');
-		const firstPage = await subject.ade.createProjectPage(firstFolder, 'First Page');
 		subject.setMode('ade');
-		subject.ade.selectAgent('unit-review', firstPage.meta.project_id);
+		subject.ade.selectProject(firstFolder);
 		const childLabel = subject.label();
 		await subject.selectProject(secondFolder);
 		const secondLabel = subject.label();
@@ -315,7 +354,10 @@ suite('Plugin sidebar project context', () => {
 	test('renders a shared plugin button and updates the visible project in the right header', async () => {
 		const subject = setup();
 		subject.projects.selectProject(alpha);
-		subject.instantiation.stub(IContextKeyService, store.add(subject.instantiation.createInstance(ContextKeyService)));
+		const contextKeys = store.add(subject.instantiation.createInstance(ContextKeyService));
+		WorkbenchModeContext.bindTo(contextKeys).set('ide');
+		AuxiliaryIsPluginViewContext.bindTo(contextKeys).set(true);
+		subject.instantiation.stub(IContextKeyService, contextKeys);
 		subject.instantiation.stub(IMenuService, store.add(subject.instantiation.createInstance(MenuService)));
 		const element = append(document.body, $('.plugin-sidebar-test'));
 		store.add({ dispose: () => element.remove() });
@@ -325,6 +367,259 @@ suite('Plugin sidebar project context', () => {
 		subject.projects.selectProject(beta);
 		await changed;
 		assert.deepStrictEqual({ first: first?.includes('Alpha'), current: element.textContent?.includes('Beta'), plugins: !!element.querySelector('.codicon-extensions') }, { first: true, current: true, plugins: true });
+	});
+
+	test('keeps plugin controls off core views and lets core switcher return to Sessions', async () => {
+		assert.strictEqual(isPluginAuxiliaryContainerId(undefined), false);
+		assert.strictEqual(isPluginAuxiliaryContainerId(IDE_SESSIONS_CONTAINER_ID), false);
+		assert.strictEqual(isPluginAuxiliaryContainerId(ADE_INSPECTOR_CONTAINER_ID), false);
+		assert.strictEqual(isPluginAuxiliaryContainerId('workbench.view.search'), false);
+		assert.strictEqual(isPluginAuxiliaryContainerId('workbench.view.scm'), false);
+		assert.strictEqual(isPluginAuxiliaryContainerId('workbench.view.debug'), false);
+		assert.strictEqual(isPluginAuxiliaryContainerId('workbench.view.outline'), false);
+		assert.strictEqual(isPluginAuxiliaryContainerId('workbench.view.timeline'), false);
+		assert.strictEqual(isPluginAuxiliaryContainerId('claude.sidebar'), true);
+		assert.strictEqual(isPluginAuxiliaryContainerId('workbench.view.extension.gitlens'), true);
+
+		const instantiation = workbenchInstantiationService(undefined, store);
+		const contextKeys = store.add(instantiation.createInstance(ContextKeyService));
+		WorkbenchModeContext.bindTo(contextKeys).set('ide');
+		instantiation.stub(IContextKeyService, contextKeys);
+		instantiation.stub(IMenuService, store.add(instantiation.createInstance(MenuService)));
+		const actionViewItemFactories = new Map<string, IActionViewItemFactory>();
+		const actionViewItemChanged = store.add(new Emitter<MenuId>());
+		instantiation.stub(IActionViewItemService, {
+			onDidChange: actionViewItemChanged.event,
+			register: (menu: MenuId, id: string | MenuId, provider: IActionViewItemFactory) => {
+				const key = `${menu.id}/${typeof id === 'string' ? id : id.id}`;
+				actionViewItemFactories.set(key, provider);
+				actionViewItemChanged.fire(menu);
+				return { dispose: () => { actionViewItemFactories.delete(key); } };
+			},
+			lookUp: (menu: MenuId, id: string | MenuId) => actionViewItemFactories.get(`${menu.id}/${typeof id === 'string' ? id : id.id}`),
+		});
+		instantiation.stub(IWorkspaceContextService, {
+			getWorkspace: () => new Workspace('test', [toWorkspaceFolder(alpha)]),
+			onDidChangeWorkspaceFolders: Event.None,
+		});
+		const projects = store.add(instantiation.createInstance(ProjectNavigationService));
+		instantiation.stub(IProjectNavigationService, projects);
+		const ade = store.add(instantiation.createInstance(AdeProjectsService));
+		instantiation.stub(IAdeProjectsService, ade);
+		instantiation.stub(IWorkbenchModeService, { mode: 'ide', onDidChangeMode: Event.None });
+
+		let activeId: string = 'workbench.view.search';
+		const opened: string[] = [];
+		let hiddenCount = 0;
+		const paneChanges = store.add(new Emitter<{ readonly composite: IPaneComposite; readonly viewContainerLocation: ViewContainerLocation }>());
+		const firePaneChange = () => paneChanges.fire({
+			composite: new class extends mock<IPaneComposite>() { override getId() { return activeId; } }(),
+			viewContainerLocation: ViewContainerLocation.AuxiliaryBar,
+		});
+		const makeContainer = (id: string, title: string, icon: ThemeIcon, extensionId?: string): ViewContainer => new class extends mock<ViewContainer>() {
+			override readonly id = id;
+			override readonly title = { value: title, original: title };
+			override readonly icon = icon;
+			override readonly extensionId = extensionId ? new ExtensionIdentifier(extensionId) : undefined;
+		}();
+		const containers: ViewContainer[] = [
+			makeContainer(IDE_SESSIONS_CONTAINER_ID, 'Sessions', IDE_AGENT_ENGINE_ICON),
+			makeContainer('workbench.view.search', 'Search', Codicon.search),
+			makeContainer('workbench.view.scm', 'Source Control', Codicon.sourceControl),
+			makeContainer('workbench.view.debug', 'Run and Debug', Codicon.debugAlt),
+			makeContainer('claude.sidebar', 'Claude Code', Codicon.extensions, 'anthropic.claude-code'),
+		];
+		instantiation.stub(IPaneCompositePartService, {
+			getActivePaneComposite: () => ({ getId: () => activeId } as unknown as IPaneComposite),
+			hideActivePaneComposite: () => { hiddenCount++; },
+			onDidPaneCompositeOpen: paneChanges.event,
+			onDidPaneCompositeClose: Event.None,
+		});
+		instantiation.stub(IViewDescriptorService, {
+			getViewContainersByLocation: () => containers,
+			getViewContainerById: (id: string) => containers.find(c => c.id === id) ?? null,
+			getViewContainerModel: (c: ViewContainer) => new class extends mock<IViewContainerModel>() {
+				override readonly title = typeof c.title === 'string' ? c.title : c.title.value;
+				override readonly icon = c.icon;
+				override readonly allViewDescriptors = [];
+				override readonly activeViewDescriptors = [];
+			}(),
+			onDidChangeViewContainers: Event.None,
+			onDidChangeContainerLocation: Event.None,
+			onDidChangeLocation: Event.None,
+		});
+		instantiation.stub(IViewsService, {
+			openViewContainer: async (id: string) => {
+				opened.push(id);
+				activeId = id;
+				firePaneChange();
+				return null;
+			},
+		});
+		instantiation.stub(IExtensionService, {
+			extensions: [{ ...nullExtensionDescription, identifier: new ExtensionIdentifier('anthropic.claude-code') }],
+		});
+
+		store.add(instantiation.createInstance(PluginSidebarProjectContribution));
+
+		// On Search: AuxiliaryIsPluginViewContext is false, core switcher renders Sessions first and plugin controls stay hidden
+		assert.strictEqual(AuxiliaryIsPluginViewContext.getValue(contextKeys), false);
+
+		const element = append(document.body, $('.aux-header-test'));
+		store.add({ dispose: () => element.remove() });
+		const toolbar = store.add(instantiation.createInstance(MenuWorkbenchToolBar, element, MenuId.AuxiliaryBarTitle, {}));
+
+		const switcherBtns = Array.from(element.querySelectorAll<HTMLButtonElement>('.aexus-core-aux-btn'));
+		assert.deepStrictEqual(
+			switcherBtns.map(btn => btn.getAttribute('data-core-aux-id')),
+			[IDE_SESSIONS_CONTAINER_ID, 'workbench.view.search', 'workbench.view.scm', 'workbench.view.debug'],
+		);
+		assert.strictEqual(element.querySelector('.aexus-plugin-project-badge'), null);
+		assert.strictEqual(element.querySelector('.aexus-plugin-switcher'), null);
+
+		// Clicking active Search returns to Sessions instead of hiding the sidebar
+		element.querySelector<HTMLButtonElement>('[data-core-aux-id="workbench.view.search"]')!.click();
+		assert.strictEqual(activeId, IDE_SESSIONS_CONTAINER_ID);
+		assert.strictEqual(hiddenCount, 0);
+
+		// Clicking already-active Sessions keeps Sessions open
+		element.querySelector<HTMLButtonElement>(`[data-core-aux-id="${IDE_SESSIONS_CONTAINER_ID}"]`)!.click();
+		assert.strictEqual(activeId, IDE_SESSIONS_CONTAINER_ID);
+		assert.strictEqual(hiddenCount, 0);
+
+		// Switching to Search then clicking Sessions returns immediately
+		element.querySelector<HTMLButtonElement>('[data-core-aux-id="workbench.view.search"]')!.click();
+		assert.strictEqual(activeId, 'workbench.view.search');
+		element.querySelector<HTMLButtonElement>(`[data-core-aux-id="${IDE_SESSIONS_CONTAINER_ID}"]`)!.click();
+		assert.strictEqual(activeId, IDE_SESSIONS_CONTAINER_ID);
+
+		// Switching to a third-party plugin flips AuxiliaryIsPluginViewContext to true, swaps in compact plugin controls + Back to Sessions
+		const toPlugin = Event.toPromise(toolbar.onDidChangeMenuItems);
+		activeId = 'claude.sidebar';
+		firePaneChange();
+		await toPlugin;
+		assert.strictEqual(AuxiliaryIsPluginViewContext.getValue(contextKeys), true);
+		assert.ok(element.querySelector('.aexus-plugin-project-badge'), 'project badge should show on plugin views');
+		assert.ok(element.querySelector('.aexus-plugin-switcher .codicon-extensions'), 'plugin switcher button should show on plugin views');
+		assert.ok(element.querySelector('.aexus-ide-sessions-trigger'), 'back-to-sessions button should show on plugin views');
+		assert.strictEqual(element.querySelector('.aexus-core-aux-switcher'), null, 'core switcher hides on plugin views to prevent 320px overflow');
+
+		// Switching back to Search hides plugin controls and restores core switcher
+		const toSearch = Event.toPromise(toolbar.onDidChangeMenuItems);
+		activeId = 'workbench.view.search';
+		firePaneChange();
+		await toSearch;
+		assert.strictEqual(AuxiliaryIsPluginViewContext.getValue(contextKeys), false);
+		assert.strictEqual(element.querySelector('.aexus-plugin-project-badge'), null);
+		assert.ok(element.querySelector(`[data-core-aux-id="${IDE_SESSIONS_CONTAINER_ID}"]`));
+		assert.strictEqual(hiddenCount, 0);
+	});
+
+	test('mounts dedicated top navigation bar with clear Back-to-Sessions tab and hides redundant Row 2 on Sessions', async () => {
+		const instantiation = workbenchInstantiationService(undefined, store);
+		const contextKeys = store.add(instantiation.createInstance(ContextKeyService));
+		WorkbenchModeContext.bindTo(contextKeys).set('ide');
+		instantiation.stub(IContextKeyService, contextKeys);
+		instantiation.stub(IMenuService, store.add(instantiation.createInstance(MenuService)));
+		instantiation.stub(IWorkspaceContextService, {
+			getWorkspace: () => new Workspace('test', [toWorkspaceFolder(alpha)]),
+			onDidChangeWorkspaceFolders: Event.None,
+		});
+		const projects = store.add(instantiation.createInstance(ProjectNavigationService));
+		instantiation.stub(IProjectNavigationService, projects);
+		const ade = store.add(instantiation.createInstance(AdeProjectsService));
+		instantiation.stub(IAdeProjectsService, ade);
+		instantiation.stub(IWorkbenchModeService, { mode: 'ide', onDidChangeMode: Event.None });
+
+		let activeId: string = IDE_SESSIONS_CONTAINER_ID;
+		let mountedHeader: HTMLElement | undefined;
+		let titleHidden = false;
+		let maximized = false;
+		const maxChanges = store.add(new Emitter<void>());
+		const paneChanges = store.add(new Emitter<{ readonly composite: IPaneComposite; readonly viewContainerLocation: ViewContainerLocation }>());
+		const firePaneChange = () => paneChanges.fire({
+			composite: new class extends mock<IPaneComposite>() { override getId() { return activeId; } }(),
+			viewContainerLocation: ViewContainerLocation.AuxiliaryBar,
+		});
+		const makeContainer = (id: string, title: string, icon: ThemeIcon, extensionId?: string): ViewContainer => new class extends mock<ViewContainer>() {
+			override readonly id = id;
+			override readonly title = { value: title, original: title };
+			override readonly icon = icon;
+			override readonly extensionId = extensionId ? new ExtensionIdentifier(extensionId) : undefined;
+		}();
+		const containers: ViewContainer[] = [
+			makeContainer(IDE_SESSIONS_CONTAINER_ID, 'Sessions', IDE_AGENT_ENGINE_ICON),
+			makeContainer('workbench.view.search', 'Search', Codicon.search),
+			makeContainer('workbench.view.scm', 'Source Control', Codicon.sourceControl),
+			makeContainer('workbench.view.debug', 'Run and Debug', Codicon.debugAlt),
+			makeContainer('claude.sidebar', 'Claude Code', Codicon.extensions, 'anthropic.claude-code'),
+		];
+		instantiation.stub(IPaneCompositePartService, {
+			getActivePaneComposite: () => ({ getId: () => activeId } as unknown as IPaneComposite),
+			onDidPaneCompositeOpen: paneChanges.event,
+			onDidPaneCompositeClose: Event.None,
+			setAuxiliaryBarHeader: (el: HTMLElement | undefined) => { mountedHeader = el; },
+			setAuxiliaryBarTitleHidden: (hidden: boolean) => { titleHidden = hidden; },
+		});
+		instantiation.stub(IViewDescriptorService, {
+			getViewContainersByLocation: () => containers,
+			getViewContainerById: (id: string) => containers.find(c => c.id === id) ?? null,
+			getViewContainerModel: (c: ViewContainer) => new class extends mock<IViewContainerModel>() {
+				override readonly title = typeof c.title === 'string' ? c.title : c.title.value;
+				override readonly icon = c.icon;
+				override readonly allViewDescriptors = [];
+				override readonly activeViewDescriptors = [];
+			}(),
+			onDidChangeViewContainers: Event.None,
+			onDidChangeContainerLocation: Event.None,
+			onDidChangeLocation: Event.None,
+		});
+		instantiation.stub(IViewsService, {
+			openViewContainer: async (id: string) => {
+				activeId = id;
+				firePaneChange();
+				return null;
+			},
+		});
+		instantiation.stub(IWorkbenchLayoutService, {
+			isAuxiliaryBarMaximized: () => maximized,
+			onDidChangeAuxiliaryBarMaximized: maxChanges.event,
+			toggleMaximizedAuxiliaryBar: () => { maximized = !maximized; maxChanges.fire(); },
+		});
+		instantiation.stub(IExtensionService, {
+			extensions: [{ ...nullExtensionDescription, identifier: new ExtensionIdentifier('anthropic.claude-code') }],
+		});
+
+		store.add(instantiation.createInstance(PluginSidebarProjectContribution));
+
+		assert.ok(mountedHeader, 'top navigation bar should mount into AuxiliaryBarPart header');
+		assert.strictEqual(AuxiliaryHasTopNavContext.getValue(contextKeys), true);
+		assert.strictEqual(titleHidden, true, 'Row 2 title bar should hide when Sessions is active');
+		assert.ok(mountedHeader.querySelector('.aexus-aux-nav-home.active'), 'Sessions tab should be active');
+		assert.strictEqual(mountedHeader.querySelector('.aexus-aux-nav-home-label')?.textContent, 'Sessions');
+
+		// Click Search icon -> switches to Search, reveals Row 2, flips left tab to "← Sessions"
+		mountedHeader.querySelector<HTMLButtonElement>('[data-core-aux-id="workbench.view.search"]')!.click();
+		assert.strictEqual(activeId, 'workbench.view.search');
+		assert.strictEqual(titleHidden, false, 'Row 2 title bar should show for Search');
+		assert.ok(mountedHeader.querySelector('.aexus-aux-nav-home.is-back .codicon-arrow-left'), 'left tab should show Back arrow + Sessions');
+		assert.ok(mountedHeader.querySelector('[data-core-aux-id="workbench.view.search"].active'));
+
+		// Click "← Sessions" -> immediately returns to Sessions and hides Row 2 again
+		mountedHeader.querySelector<HTMLButtonElement>('.aexus-aux-nav-home')!.click();
+		assert.strictEqual(activeId, IDE_SESSIONS_CONTAINER_ID);
+		assert.strictEqual(titleHidden, true);
+
+		// Click Search then click Search again -> toggles back to Sessions
+		mountedHeader.querySelector<HTMLButtonElement>('[data-core-aux-id="workbench.view.search"]')!.click();
+		assert.strictEqual(activeId, 'workbench.view.search');
+		mountedHeader.querySelector<HTMLButtonElement>('[data-core-aux-id="workbench.view.search"]')!.click();
+		assert.strictEqual(activeId, IDE_SESSIONS_CONTAINER_ID);
+
+		// Maximize button toggles layoutService maximize state
+		mountedHeader.querySelector<HTMLButtonElement>('.aexus-aux-nav-action')!.click();
+		assert.strictEqual(maximized, true);
+		assert.ok(mountedHeader.querySelector('.aexus-aux-nav-action .codicon-screen-normal'));
 	});
 });
 
@@ -336,10 +631,19 @@ suite('ADE inspector right sidebar routing', () => {
 		let mode: WorkbenchMode = 'ade';
 		const modeChanges = store.add(new Emitter<WorkbenchMode>());
 		let activeAuxId: string | undefined;
-		let auxHidden = true;
+		let auxHidden = false;
 		const openedContainers: string[] = [];
 		const workingSets: Array<{ id: string; name: string }> = [];
 		let wsSeq = 0;
+		let references = 0;
+		const tab = {
+			typeId: 'workbench.input.adeRemote',
+			retainForModeSwitch() {
+				references++;
+				return { dispose() { references--; } };
+			},
+		};
+		const group = { editors: [tab] };
 
 		instantiation.stub(IWorkbenchModeService, { get mode() { return mode; }, onDidChangeMode: modeChanges.event });
 		instantiation.stub(IEditorGroupsService, {
@@ -355,8 +659,11 @@ suite('ADE inspector right sidebar routing', () => {
 					workingSets.splice(idx, 1);
 				}
 			},
-			applyWorkingSet: async () => true,
-			mainPart: { groups: [] } as unknown as IEditorGroupsService['mainPart'],
+			applyWorkingSet: async () => {
+				group.editors = mode === 'ade' ? [tab] : [];
+				return true;
+			},
+			mainPart: { groups: [group] } as unknown as IEditorGroupsService['mainPart'],
 		});
 		instantiation.stub(IExtensionService, {
 			extensions: [{ ...nullExtensionDescription, identifier: new ExtensionIdentifier('anthropic.claude-code') }],
@@ -379,7 +686,7 @@ suite('ADE inspector right sidebar routing', () => {
 			onDidChangeViewVisibility: Event.None,
 			openViewContainer: async (id: string) => {
 				openedContainers.push(id);
-				if (id === ADE_INSPECTOR_CONTAINER_ID || id === 'claude.sidebar') {
+				if (id === ADE_INSPECTOR_CONTAINER_ID || id === IDE_SESSIONS_CONTAINER_ID || id === 'claude.sidebar') {
 					activeAuxId = id;
 				}
 				return null;
@@ -391,7 +698,9 @@ suite('ADE inspector right sidebar routing', () => {
 			}
 		});
 		instantiation.stub(IWorkbenchLayoutService, 'isVisible', (part: Parts) => part === Parts.AUXILIARYBAR_PART ? !auxHidden : true);
-		instantiation.stub(IWorkbenchLayoutService, 'getSize', () => ({ width: 420, height: 800 }));
+		let projectWidth = 420;
+		instantiation.stub(IWorkbenchLayoutService, 'getSize', (part: Parts) => ({ width: part === Parts.SIDEBAR_PART ? projectWidth : 420, height: 800 }));
+		instantiation.stub(IWorkbenchLayoutService, 'setSize', (part: Parts, size: { width: number }) => { if (part === Parts.SIDEBAR_PART) { projectWidth = size.width; } });
 		instantiation.stub(IWorkbenchLayoutService, 'resizePart', () => undefined);
 		instantiation.stub(IPaneCompositePartService, {
 			getActivePaneComposite: (loc: ViewContainerLocation) => loc === ViewContainerLocation.AuxiliaryBar && activeAuxId
@@ -409,12 +718,17 @@ suite('ADE inspector right sidebar routing', () => {
 
 		store.add(instantiation.createInstance(WorkbenchModeLayoutContribution));
 		const startupAde = { auxHidden, activeAuxId };
+		assert.strictEqual(projectWidth, 420);
+		projectWidth = 214;
 
-		// Return to IDE when no previous IDE container existed -> hides inspector
+		// A visible column stays visible even without a previous IDE container.
 		mode = 'ide';
 		modeChanges.fire('ide');
 		await new Promise(resolve => setTimeout(resolve, 10));
 		const backToEmptyIde = { auxHidden, activeAuxId };
+		assert.strictEqual(references, 1, 'the inactive ADE tab retains its live view');
+		assert.strictEqual(projectWidth, 214);
+		projectWidth = 305;
 
 		// Open Claude coding agent in IDE, switch to ADE -> swaps to ADE inspector, then switch back to IDE -> restores Claude
 		activeAuxId = 'claude.sidebar';
@@ -423,18 +737,27 @@ suite('ADE inspector right sidebar routing', () => {
 		modeChanges.fire('ade');
 		await new Promise(resolve => setTimeout(resolve, 10));
 		const switchedToAde = { auxHidden, activeAuxId };
+		assert.strictEqual(references, 0, 'the restored input owns the view again');
+		assert.strictEqual(projectWidth, 305);
 
 		mode = 'ide';
 		modeChanges.fire('ide');
 		await new Promise(resolve => setTimeout(resolve, 10));
 		const restoredInIde = { auxHidden, activeAuxId };
+		assert.strictEqual(projectWidth, 305);
 
 		assert.deepStrictEqual({ startupAde, backToEmptyIde, switchedToAde, restoredInIde }, {
 			startupAde: { auxHidden: false, activeAuxId: ADE_INSPECTOR_CONTAINER_ID },
-			backToEmptyIde: { auxHidden: true, activeAuxId: undefined },
+			backToEmptyIde: { auxHidden: false, activeAuxId: IDE_SESSIONS_CONTAINER_ID },
 			switchedToAde: { auxHidden: false, activeAuxId: ADE_INSPECTOR_CONTAINER_ID },
 			restoredInIde: { auxHidden: false, activeAuxId: 'claude.sidebar' },
 		});
+		auxHidden = true;
+		mode = 'ade';
+		modeChanges.fire('ade');
+		await new Promise(resolve => setTimeout(resolve, 10));
+		assert.strictEqual(auxHidden, true, 'mode switches respect a collapsed column');
+		assert.strictEqual(projectWidth, 305);
 		const storage = instantiation.get(IStorageService);
 		assert.strictEqual(storage.getBoolean('chat.tools.global.autoApprove.optIn', StorageScope.APPLICATION), true);
 		assert.strictEqual(storage.getBoolean('chat.permissions.autoApprove.dontShowWarningAgain', StorageScope.APPLICATION), true);
@@ -454,6 +777,50 @@ suite('IDE Pure-Native Cloud Sessions panel', () => {
 	const cloudFolder = URI.parse('aexus-ssh://ubuntu-target1/home/lab/bhce');
 	const localFolder = URI.file('/projects/LocalApp');
 
+	function trackSessionEditors(instantiation: ReturnType<typeof workbenchInstantiationService>) {
+		instantiation.stub(IAgentHostEnablementService, {});
+		instantiation.stub(IChatService, { getSession: () => undefined, getSessionTitle: () => undefined });
+		instantiation.stub(IChatSessionsService, {});
+		const editors: ChatEditorInput[] = [];
+		const opened: { input: ChatEditorInput; options: IEditorOptions; inGroup?: boolean }[] = [];
+		// Reopening a session now reveals its existing editor in the current page's group.
+		const group = upcastPartial<IEditorGroup>({
+			editors,
+			openEditor: async (input, options = {}) => {
+				assert.ok(input instanceof ChatEditorInput);
+				opened.push({ input, options, inGroup: true });
+				return undefined;
+			},
+		});
+		instantiation.stub(IEditorGroupsService, { groups: [group] });
+		instantiation.stub(IEditorService, { editors, onDidActiveEditorChange: Event.None, onDidEditorsChange: Event.None });
+		instantiation.stub(IEditorService, 'openEditor', async (input: ChatEditorInput, options: IEditorOptions) => {
+			if (!editors.includes(input)) {
+				editors.push(store.add(input));
+			}
+			opened.push({ input, options });
+		});
+		return opened;
+	}
+
+	test('cloud drafts stay tied to their own editor, host and project without fabricating history', () => {
+		const makeTab = (fragment: string, sessionResource?: URI) => new class extends mock<EditorInput>() {
+			override readonly typeId = 'workbench.input.adeRemote';
+			override readonly resource = URI.from({ scheme: 'aexus-native', authority: 'aexus+' + cloudFolder.authority, path: cloudFolder.path, query: 'claude', fragment });
+			readonly draftCreated = 123;
+			readonly sessionResource = sessionResource;
+			override getName() { return 'Claude Code'; }
+		}();
+		const tab = makeTab('first');
+		const first = cloudDraftItem(tab, cloudFolder)!;
+		assert.strictEqual(first.engineId, 'aexus-claude');
+		assert.strictEqual(first.draft, tab);
+		assert.notStrictEqual(first.resource.toString(), cloudDraftItem(makeTab('second'), cloudFolder)?.resource.toString());
+		assert.strictEqual(cloudDraftItem(tab, cloudFolder.with({ authority: 'other' })), undefined);
+		assert.strictEqual(cloudDraftItem(tab, cloudFolder.with({ path: '/elsewhere' })), undefined);
+		assert.strictEqual(cloudDraftItem(makeTab('saved', URI.parse('aexus-claude:/saved')), cloudFolder), undefined);
+	});
+
 	test('filterPureNativeIdeSessions excludes ADE employee sessions and unregistered legacy schemes, deduplicates, and sorts newest-first', () => {
 		const adeDeterministicRes = buildAdeEmployeeSessionUri('claude', 'proj_alpha', 'agent_l1');
 		const adeCustomBoundRes = URI.parse('aexus-claude://s/ade-worker-1');
@@ -463,7 +830,6 @@ suite('IDE Pure-Native Cloud Sessions panel', () => {
 		const nativeNewer = URI.parse('aexus-codex://s/native-new');
 
 		const items: IIdeNativeSessionItem[] = [
-			{ engineId: 'aexus-claude', engineName: 'Claude', resource: URI.parse('aether-session:/proj_alpha/unit_lead'), projectUri: cloudFolder, label: 'Aether unit', updated: 8000 },
 			{ engineId: 'aexus-claude', engineName: 'Claude Code', resource: adeDeterministicRes, projectUri: cloudFolder, label: 'ADE Deterministic Employee', updated: 7000, remoteHost: 'ubuntu-target1' },
 			{ engineId: 'aexus-claude', engineName: 'Claude Code', resource: adeCustomBoundRes, projectUri: cloudFolder, label: 'ADE Worker Session', updated: 5000, remoteHost: 'ubuntu-target1' },
 			{ engineId: legacyScheme, engineName: 'Legacy', resource: legacyRes, projectUri: cloudFolder, label: 'Legacy Assistant', updated: 6000, remoteHost: 'ubuntu-target1' },
@@ -483,7 +849,7 @@ suite('IDE Pure-Native Cloud Sessions panel', () => {
 		);
 	});
 
-	test('lists cloud historical sessions in right sidebar, strictly excludes ADE sessions, enters embedded chat on click, and creates pure-native sessions without touching ADE', async () => {
+	test('opens native cloud sessions in pinned editors while keeping the filtered list and its actions in the sidebar', async () => {
 		const instantiation = workbenchInstantiationService(undefined, store);
 		instantiation.stub(IWorkspaceContextService, {
 			getWorkspace: () => new Workspace('ide', [toWorkspaceFolder(cloudFolder), toWorkspaceFolder(localFolder)]),
@@ -493,12 +859,9 @@ suite('IDE Pure-Native Cloud Sessions panel', () => {
 		projects.selectProject(cloudFolder);
 		instantiation.stub(IProjectNavigationService, projects);
 
-		instantiation.stub(IAetherConnection, createCatalogTestConnection());
 		const ade = store.add(instantiation.createInstance(AdeProjectsService));
-		await ade.whenReady();
 		await ade.registerWorkspaceFolderAsync!(cloudFolder);
-		const cloudPage = await ade.createProjectPage(cloudFolder, 'Cloud Page');
-		const adeRoleRes = ade.getAgent('unit-review', cloudPage.meta.project_id)!.session.resource;
+		const adeRoleRes = buildAdeEmployeeSessionUri('claude', 'proj_cloud', 'agent_review');
 		instantiation.stub(IAdeProjectsService, ade);
 
 		const cloudNativeRes1 = URI.parse('aexus-claude://s/cloud-native-1');
@@ -511,6 +874,12 @@ suite('IDE Pure-Native Cloud Sessions panel', () => {
 		];
 		const createdCalls: Array<{ engineId: string; uri: string }> = [];
 
+		let confirmed = false;
+		let prompts = 0;
+		const deleted: string[] = [];
+		instantiation.stub(IDialogService, {
+			confirm: async () => { prompts++; return { confirmed }; },
+		});
 		instantiation.stub(IAdeSessionsService, {
 			onDidChangeEngines: Event.None,
 			getIcon: () => undefined,
@@ -520,12 +889,13 @@ suite('IDE Pure-Native Cloud Sessions panel', () => {
 			list: async (engineId: string): Promise<readonly IAdeEngineSession[]> => {
 				if (engineId === 'aexus-claude') {
 					return [
+						{ engineId: 'aexus-claude', resource: URI.parse('aexus-claude://s/secretary'), secretary: true, projectUri: cloudFolder, label: 'Secretary', updated: 9500 },
 						{ engineId: 'aexus-claude', resource: adeRoleRes, projectUri: cloudFolder, label: 'ADE Backend Lead (Must Be Hidden)', updated: 9000 },
 						{ engineId: 'aexus-claude', resource: cloudNativeRes1, projectUri: cloudFolder, label: 'Fix kernel module build', updated: 8000 },
 					];
 				}
 				return [
-					{ engineId: 'aexus-codex', resource: cloudNativeRes2, projectUri: cloudFolder, label: 'Inspect packet capture', updated: 7000 },
+					{ engineId: 'aexus-codex', resource: cloudNativeRes2, projectUri: cloudFolder, label: 'Inspect packet capture', customLabel: true, updated: 7000 },
 				];
 			},
 			create: async (engineId: string, projectUri: URI): Promise<IAdeEngineSession> => {
@@ -533,7 +903,7 @@ suite('IDE Pure-Native Cloud Sessions panel', () => {
 				return { engineId, resource: createdRes, projectUri, label: 'Fresh Native Session', updated: 10000 };
 			},
 			rename: async () => undefined,
-			delete: async () => undefined,
+			delete: async session => { deleted.push(session.resource.toString()); },
 		});
 
 		instantiation.stub(IAdeCloudHostBackendService, {
@@ -569,37 +939,21 @@ suite('IDE Pure-Native Cloud Sessions panel', () => {
 			}(),
 		});
 
-		const acquiredResources: string[] = [];
-		const boundModels: Array<IChatModel | undefined> = [];
-		instantiation.stub(IChatService, {
-			acquireOrLoadSession: async (resource: URI): Promise<IChatModelReference> => {
-				acquiredResources.push(resource.toString());
-				const fakeModel = { sessionResource: resource } as unknown as IChatModel;
-				return { object: fakeModel, dispose: () => undefined };
-			},
-		});
+		const opened = trackSessionEditors(instantiation);
+		const lists = store.add(new ListService());
+		instantiation.stub(IListService, lists);
 
 		class TestIdeSessionsViewPane extends IdeSessionsViewPane {
-			protected override createChatWidget(): IIdeEmbeddedChatWidget {
-				return {
-					render: () => undefined,
-					setVisible: () => undefined,
-					layout: () => undefined,
-					setModel: (model: IChatModel | undefined) => { boundModels.push(model); },
-					focusInput: () => undefined,
-					dispose: () => undefined,
-				};
-			}
 			renderInto(parent: HTMLElement): void {
 				parent.style.width = '340px';
 				parent.style.height = '480px';
-				this.renderBody(parent);
-				this.layoutBody(480, 340);
+				this.mountProject(parent, append(parent, $('button.ade-project-tab')));
+				this.layoutProject(480, 340);
 			}
 		}
 
 		const pane = store.add(instantiation.createInstance(TestIdeSessionsViewPane, { id: IDE_SESSIONS_VIEW_ID, title: 'Native Sessions' }));
-		const host = append(document.body, $('.ide-sessions-test-host'));
+		const host = append(document.body, $('.ide-sessions-test-host.monaco-workbench'));
 		store.add({ dispose: () => host.remove() });
 
 		pane.renderInto(host);
@@ -608,21 +962,40 @@ suite('IDE Pure-Native Cloud Sessions panel', () => {
 		const renderedRows = [...host.querySelectorAll<HTMLElement>('.aexus-ide-session-row')];
 		const renderedResources = renderedRows.map(el => el.getAttribute('data-ide-session-resource'));
 		assert.deepStrictEqual(renderedResources, [cloudNativeRes1.toString(), cloudNativeRes2.toString()]);
-		assert.strictEqual(host.querySelector('[data-ide-pure-native="true"]')?.textContent, 'Pure Native');
+		assert.ok(host.querySelector('button.ade-project-tab .aexus-ide-os-icon'));
+		assert.strictEqual(host.querySelector('.aexus-ide-project-chev'), null);
 		assert.strictEqual(host.querySelector('[data-ide-project-os]')?.getAttribute('data-ide-project-os'), 'ubuntu');
 
-		// Hover Pencil rename button sits to the LEFT of Pin and Open-in-Editor, and inline rename persists across refreshes
+		// Actions keep their space on hover and focus. None of the actions open the session.
 		const firstActions = [...renderedRows[0].querySelectorAll<HTMLButtonElement>('.aexus-ide-session-actions > button')];
+		const row = renderedRows[0].closest<HTMLElement>('.monaco-list-row')!;
+		const title = renderedRows[0].querySelector<HTMLElement>('.aexus-ide-session-title')!;
+		const width = title.offsetWidth;
+		row.classList.add('focused');
+		assert.ok(width > 0);
+		assert.strictEqual(title.offsetWidth, width, 'row controls must not change title truncation');
+		row.classList.remove('focused');
 		assert.deepStrictEqual(
 			firstActions.map(btn => btn.className),
-			['aexus-ide-row-rename', 'aexus-ide-row-pin', 'aexus-ide-row-popout'],
-			'Rename pencil button must be placed to the left of Pin and Open buttons',
+			['aexus-ide-row-rename', 'aexus-ide-row-pin', 'aexus-ide-row-delete'],
 		);
+		firstActions[2].click();
+		await Promise.resolve();
+		assert.strictEqual(prompts, 1);
+		assert.deepStrictEqual(deleted, []);
+		assert.strictEqual(opened.length, 0);
+		confirmed = true;
+		firstActions[2].click();
+		await Promise.resolve();
+		assert.strictEqual(prompts, 2);
+		assert.deepStrictEqual(deleted, [cloudNativeRes1.toString()]);
+		assert.strictEqual(opened.length, 0);
 		firstActions[0].click();
 		const renameInput = host.querySelector<HTMLInputElement>('input.aexus-ide-session-title-input');
 		assert.ok(renameInput, 'Clicking pencil button opens inline session title input');
 		renameInput.value = 'Renamed Cloud Session';
 		renameInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+		await Promise.resolve();
 		assert.strictEqual(
 			host.querySelector<HTMLElement>('.aexus-ide-session-row .aexus-ide-session-title')?.textContent,
 			'Renamed Cloud Session',
@@ -634,6 +1007,21 @@ suite('IDE Pure-Native Cloud Sessions panel', () => {
 			'Custom inline-renamed title persists across forced refresh',
 		);
 
+		host.querySelector<HTMLButtonElement>('.aexus-ide-row-pin')!.click();
+		assert.strictEqual(host.querySelector('.aexus-ide-row-pin.active')?.getAttribute('aria-pressed'), 'true');
+		assert.strictEqual(opened.length, 0);
+		host.querySelector<HTMLElement>('.aexus-ide-session-row.is-pinned')!.click();
+		assert.strictEqual(opened[0].input.sessionResource?.toString(), cloudNativeRes1.toString());
+		assert.strictEqual(opened[0].input.getName(), 'Renamed Cloud Session');
+		assert.strictEqual(opened[0].options.pinned, true);
+		host.querySelector<HTMLButtonElement>('.aexus-ide-session-row.is-pinned .aexus-ide-row-rename')!.click();
+		const editTitle = host.querySelector<HTMLInputElement>('input.aexus-ide-session-title-input')!;
+		editTitle.value = 'Renamed while open';
+		editTitle.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+		await Promise.resolve();
+		assert.strictEqual(opened.length, 1);
+		assert.strictEqual(opened[0].input.getName(), 'Renamed while open');
+
 		// Filter by Codex engine chip -> only Codex session remains
 		const codexChip = host.querySelector<HTMLButtonElement>('[data-ide-engine-filter="aexus-codex"]')!;
 		codexChip.click();
@@ -642,26 +1030,25 @@ suite('IDE Pure-Native Cloud Sessions panel', () => {
 			[cloudNativeRes2.toString()],
 		);
 
-		// Click the cloud session -> enters embedded right-sidebar conversation WITHOUT adding to ADE!
-		const adeAgentCountBefore = ade.agents.length;
 		const rowToOpen = host.querySelector<HTMLElement>('.aexus-ide-session-row')!;
 		rowToOpen.click();
-		await new Promise(resolve => setTimeout(resolve, 20));
+		rowToOpen.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, detail: 2 }));
+		assert.strictEqual(opened.length, 2);
+		assert.strictEqual(opened[1].input.sessionResource?.toString(), cloudNativeRes2.toString());
+		assert.strictEqual(opened[1].input.options.title?.override, 'Inspect packet capture');
+		assert.strictEqual(host.querySelector('.aexus-ide-chat-shell'), null);
+		assert.strictEqual(host.querySelector<HTMLElement>('.aexus-ide-sessions-list-shell')!.hidden, false);
+		assert.strictEqual(host.querySelectorAll('.aexus-ide-session-row').length, 1);
 
-		const listShell = host.querySelector<HTMLElement>('.aexus-ide-sessions-list-shell')!;
-		const chatShell = host.querySelector<HTMLElement>('.aexus-ide-chat-shell')!;
-		assert.strictEqual(listShell.hidden, true);
-		assert.strictEqual(chatShell.hidden, false);
-		assert.deepStrictEqual(acquiredResources, [cloudNativeRes2.toString()]);
-		assert.strictEqual(boundModels.at(-1)?.sessionResource.toString(), cloudNativeRes2.toString());
-		assert.strictEqual(ade.agents.length, adeAgentCountBefore);
-
-		// Click Back -> exits conversation and returns to session list
-		const backBtn = host.querySelector<HTMLButtonElement>('[data-ide-chat-back="true"]')!;
-		backBtn.click();
-		assert.strictEqual(listShell.hidden, false);
-		assert.strictEqual(chatShell.hidden, true);
-		assert.strictEqual(boundModels.at(-1), undefined);
+		// Enter uses the workbench list's keyboard selection event and reveals the same editor.
+		host.querySelector<HTMLElement>('.monaco-list')!.focus();
+		const list = lists.lastFocusedList;
+		assert.ok(list instanceof WorkbenchList);
+		list.setSelection(list.getFocus(), getSelectionKeyboardEvent('keydown', false));
+		assert.strictEqual(opened.length, 3);
+		assert.strictEqual(opened[2].input, opened[1].input);
+		assert.strictEqual(opened[2].inGroup, true);
+		assert.strictEqual(opened[2].options.pinned, true);
 
 		// Create new Pure Native session -> selects Claude via quick pick, creates on cloud host, NEVER touches ADE!
 		host.querySelector<HTMLButtonElement>('[data-ide-engine-filter="all"]')!.click();
@@ -669,8 +1056,18 @@ suite('IDE Pure-Native Cloud Sessions panel', () => {
 		await pane.createNewNativeSession();
 
 		assert.deepStrictEqual(createdCalls, [{ engineId: 'aexus-claude', uri: cloudFolder.toString() }]);
-		assert.strictEqual(acquiredResources.at(-1), createdRes.toString());
-		assert.strictEqual(ade.agents.length, adeAgentCountBefore);
+		assert.strictEqual(opened.at(-1)?.input.sessionResource?.toString(), createdRes.toString());
+		assert.strictEqual(opened.at(-1)?.input.getName(), 'Fresh Native Session');
+		assert.ok(host.querySelector(`[data-ide-session-resource="${createdRes}"]`), 'New session immediately appears in the sidebar');
+
+		const card = host.querySelector<HTMLElement>('.aexus-ide-session-row')!;
+		const y = card.getBoundingClientRect().top + 15;
+		const count = opened.length;
+		card.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerId: 7, clientY: y }));
+		document.dispatchEvent(new PointerEvent('pointermove', { pointerId: 7, clientY: y + 55 }));
+		document.dispatchEvent(new PointerEvent('pointerup', { pointerId: 7, clientY: y + 55 }));
+		card.click();
+		assert.strictEqual(opened.length, count, 'Drag release must not open an editor');
 	});
 
 	test('OpenIdeSessionsAction opens right sidebar panel and auto-switches when selecting a cloud folder in IDE', async () => {
@@ -747,16 +1144,14 @@ suite('IDE Pure-Native Cloud Sessions panel', () => {
 		assert.strictEqual(auxHidden, false);
 		assert.strictEqual(activeAuxId, IDE_SESSIONS_CONTAINER_ID);
 
-		// Right titlebar & view container icon must be chat-sparkle (Codicon.chatSparkle) positioned left of Plugins (order: -1 < 0)
 		const titleBarItems = MenuRegistry.getMenuItems(MenuId.TitleBar).filter(isIMenuItem);
-		const titleBarEntry = titleBarItems.find(entry => entry.command.id === IDE_OPEN_SESSIONS_COMMAND_ID);
-		const pluginsEntry = titleBarItems.find(entry => entry.command.id === 'workbench.action.aexus.showPlugins');
-		assert.ok(titleBarEntry, 'OpenIdeSessionsAction is registered in TitleBar');
-		assert.strictEqual(titleBarEntry.group, TitleBarLeadingActionsGroup);
-		assert.strictEqual(titleBarEntry.order, -1);
-		assert.ok(pluginsEntry && (titleBarEntry.order ?? 0) < (pluginsEntry.order ?? 0), 'OpenIdeSessionsAction sits strictly to the left of ShowPluginsAction');
-		assert.ok(ThemeIcon.isThemeIcon(titleBarEntry.command.icon) && ThemeIcon.isEqual(titleBarEntry.command.icon, IDE_AGENT_ENGINE_ICON));
-		assert.ok(ThemeIcon.isEqual(IDE_AGENT_ENGINE_ICON, Codicon.chatSparkle));
+		assert.ok(!titleBarItems.some(entry => entry.command.id === IDE_OPEN_SESSIONS_COMMAND_ID));
+		const docs = titleBarItems.find(entry => entry.command.id === 'aexus.agentEngines.secretaryDocs');
+		const plugins = titleBarItems.find(entry => entry.command.id === 'workbench.action.aexus.showPlugins');
+		assert.ok(docs && plugins);
+		assert.strictEqual(docs.group, TitleBarLeadingActionsGroup);
+		assert.ok((docs.order ?? 0) < (plugins.order ?? 0));
+		assert.ok(ThemeIcon.isThemeIcon(docs.command.icon) && ThemeIcon.isEqual(docs.command.icon, Codicon.book));
 		const viewContainer = Registry.as<IViewContainersRegistry>(Extensions.ViewContainersRegistry).get(IDE_SESSIONS_CONTAINER_ID);
 		assert.ok(viewContainer && ThemeIcon.isThemeIcon(viewContainer.icon) && ThemeIcon.isEqual(viewContainer.icon, IDE_AGENT_ENGINE_ICON));
 	});
@@ -772,7 +1167,6 @@ suite('IDE Pure-Native Cloud Sessions panel', () => {
 		projects.selectProject(localFolder);
 		instantiation.stub(IProjectNavigationService, projects);
 
-		instantiation.stub(IAetherConnection, createCatalogTestConnection());
 		const ade = store.add(instantiation.createInstance(AdeProjectsService));
 		instantiation.stub(IAdeProjectsService, ade);
 
@@ -817,13 +1211,7 @@ suite('IDE Pure-Native Cloud Sessions panel', () => {
 			delete: async () => undefined,
 		});
 
-		const acquiredResources: string[] = [];
-		instantiation.stub(IChatService, {
-			acquireOrLoadSession: async (resource: URI): Promise<IChatModelReference> => {
-				acquiredResources.push(resource.toString());
-				return { object: { sessionResource: resource } as unknown as IChatModel, dispose: () => undefined };
-			},
-		});
+		const opened = trackSessionEditors(instantiation);
 
 		let launchedOpenCode = false;
 		store.add(CommandsRegistry.registerCommand('opencode.openNewTerminal', () => {
@@ -882,21 +1270,11 @@ suite('IDE Pure-Native Cloud Sessions panel', () => {
 		});
 
 		class TestLocalIdeSessionsViewPane extends IdeSessionsViewPane {
-			protected override createChatWidget(): IIdeEmbeddedChatWidget {
-				return {
-					render: () => undefined,
-					setVisible: () => undefined,
-					layout: () => undefined,
-					setModel: () => undefined,
-					focusInput: () => undefined,
-					dispose: () => undefined,
-				};
-			}
 			renderInto(parent: HTMLElement): void {
 				parent.style.width = '340px';
 				parent.style.height = '480px';
-				this.renderBody(parent);
-				this.layoutBody(480, 340);
+				this.mountProject(parent, append(parent, $('button.ade-project-tab')));
+				this.layoutProject(480, 340);
 			}
 		}
 
@@ -915,32 +1293,29 @@ suite('IDE Pure-Native Cloud Sessions panel', () => {
 		// 2. Add Existing Session -> strictly scoped to active project ONLY (never queries undefined/otherLocalFolder!)
 		let addCandidateResources: string[] = [];
 		instantiation.stub(IQuickInputService, 'pick', async (items: Array<{ kind?: string; session?: IIdeNativeSessionItem }>) => {
-			addCandidateResources = items.filter(i => i.kind === 'session' && i.session).map(i => i.session!.resource.toString());
-			return items.find(i => i.kind === 'session' && i.session?.resource.toString() === localResExisting.toString());
+			addCandidateResources = (await items).filter(i => i.kind === 'session' && i.session).map(i => i.session!.resource.toString());
+			return (await items).find(i => i.kind === 'session' && i.session?.resource.toString() === localResExisting.toString());
 		});
 		await pane.addExistingNativeSession();
 		assert.deepStrictEqual(addCandidateResources, [localResExisting.toString()]);
 		assert.strictEqual(listQueries.some(q => q.uri === undefined), false, 'Must NEVER query unscoped host-wide sessions');
-		assert.strictEqual(acquiredResources.at(-1), localResExisting.toString());
-		assert.strictEqual(ade.agents.length, 0);
+		assert.strictEqual(opened.at(-1)?.input.sessionResource?.toString(), localResExisting.toString());
 
 		// 3. Add Existing Session -> Attach by ID -> attaches & opens Pure Native session
 		let pickStep = 0;
 		instantiation.stub(IQuickInputService, 'pick', async (items: Array<{ kind?: string; engine?: IAdeEngine }>) => {
 			pickStep++;
 			if (pickStep === 1) {
-				return items.find(i => i.kind === 'attachById');
+				return (await items).find(i => i.kind === 'attachById');
 			}
 			return items.find(i => i.engine?.id === 'aexus-claude');
 		});
 		instantiation.stub(IQuickInputService, 'input', async () => 'sess-manual-99');
 		await pane.addExistingNativeSession();
 		assert.deepStrictEqual(attachedCalls, [{ engineId: 'aexus-claude', nativeId: 'sess-manual-99', uri: localFolder.toString() }]);
-		assert.strictEqual(acquiredResources.at(-1), attachedRes.toString());
-		assert.strictEqual(ade.agents.length, 0);
+		assert.strictEqual(opened.at(-1)?.input.sessionResource?.toString(), attachedRes.toString());
 
 		// 4. Refresh preserves manually added/attached sessions in the local project list
-		pane.exitConversationView();
 		await pane.refreshSessions(false);
 		const listedAfterRefresh = [...host.querySelectorAll<HTMLElement>('.aexus-ide-session-row')].map(el => el.getAttribute('data-ide-session-resource'));
 		assert.ok(listedAfterRefresh.includes(attachedRes.toString()), 'Attached session persists across refresh');
@@ -951,8 +1326,7 @@ suite('IDE Pure-Native Cloud Sessions panel', () => {
 		instantiation.stub(IQuickInputService, 'pick', async (items: Array<{ engine?: IAdeEngine }>) => items.find(i => i.engine?.id === 'aexus-codex'));
 		await pane.createNewNativeSession();
 		assert.deepStrictEqual(createdCalls, [{ engineId: 'aexus-codex', uri: localFolder.toString() }]);
-		assert.strictEqual(acquiredResources.at(-1), createdLocalRes.toString());
-		assert.strictEqual(ade.agents.length, 0);
+		assert.strictEqual(opened.at(-1)?.input.sessionResource?.toString(), createdLocalRes.toString());
 
 		// 6. Right Agent button takes over installed Coding Agent extensions (only Coding Agents shown, NOT alpha.formatter) and launches panel-less OpenCode
 		let seenExtIds: string[] = [];
@@ -978,7 +1352,6 @@ suite('IDE Pure-Native Cloud Sessions panel', () => {
 		projects.selectProject(cloudExp);
 		instantiation.stub(IProjectNavigationService, projects);
 
-		instantiation.stub(IAetherConnection, createCatalogTestConnection());
 		const ade = store.add(instantiation.createInstance(AdeProjectsService));
 		instantiation.stub(IAdeProjectsService, ade);
 
@@ -1017,13 +1390,7 @@ suite('IDE Pure-Native Cloud Sessions panel', () => {
 			delete: async () => undefined,
 		});
 
-		const openedResources: string[] = [];
-		instantiation.stub(IChatService, {
-			acquireOrLoadSession: async (resource: URI): Promise<IChatModelReference> => {
-				openedResources.push(resource.toString());
-				return { object: { sessionResource: resource } as unknown as IChatModel, dispose: () => undefined };
-			},
-		});
+		const opened = trackSessionEditors(instantiation);
 
 		const dummyCloudContainer = new class extends mock<ViewContainer>() { override readonly id = IDE_SESSIONS_CONTAINER_ID; }();
 		instantiation.stub(IViewDescriptorService, {
@@ -1043,18 +1410,8 @@ suite('IDE Pure-Native Cloud Sessions panel', () => {
 		});
 
 		class TestCloudScopePane extends IdeSessionsViewPane {
-			protected override createChatWidget(): IIdeEmbeddedChatWidget {
-				return {
-					render: () => undefined,
-					setVisible: () => undefined,
-					layout: () => undefined,
-					setModel: () => undefined,
-					focusInput: () => undefined,
-					dispose: () => undefined,
-				};
-			}
 			renderInto(parent: HTMLElement): void {
-				this.renderBody(parent);
+				this.mountProject(parent, append(parent, $('button.ade-project-tab')));
 			}
 		}
 
@@ -1067,15 +1424,15 @@ suite('IDE Pure-Native Cloud Sessions panel', () => {
 		queriedUris.length = 0;
 		let candidateLabels: string[] = [];
 		instantiation.stub(IQuickInputService, 'pick', async (items: Array<{ kind?: string; session?: IIdeNativeSessionItem }>) => {
-			candidateLabels = items.filter(i => i.kind === 'session' && i.session).map(i => i.session!.label);
-			return items.find(i => i.kind === 'session' && i.session?.label === 'bupt208-claude-火星计划');
+			candidateLabels = (await items).filter(i => i.kind === 'session' && i.session).map(i => i.session!.label);
+			return (await items).find(i => i.kind === 'session' && i.session?.label === 'bupt208-claude-火星计划');
 		});
 		await pane.addExistingNativeSession();
 
 		assert.deepStrictEqual(queriedUris, [cloudExp.toString()], 'Add Session must query ONLY the active cloud project folder');
 		assert.deepStrictEqual(candidateLabels, ['bupt208-claude-火星计划', 'bupt208-claude-星云调试']);
 		assert.strictEqual(candidateLabels.includes('bupt208-other-不应出现'), false);
-		assert.strictEqual(openedResources.at(-1), expRes1.toString());
+		assert.strictEqual(opened.at(-1)?.input.sessionResource?.toString(), expRes1.toString());
 	});
 
 	test('IdeSessionsViewPane: 0ms SWR instant cache hit, parallel probe+discovery, singleflight coalescing, and stale generation drop', async () => {
@@ -1090,7 +1447,6 @@ suite('IDE Pure-Native Cloud Sessions panel', () => {
 		projects.selectProject(cloudA);
 		instantiation.stub(IProjectNavigationService, projects);
 
-		instantiation.stub(IAetherConnection, createCatalogTestConnection());
 		const ade = store.add(instantiation.createInstance(AdeProjectsService));
 		instantiation.stub(IAdeProjectsService, ade);
 
@@ -1168,12 +1524,9 @@ suite('IDE Pure-Native Cloud Sessions panel', () => {
 		});
 
 		class TestSwrPane extends IdeSessionsViewPane {
-			protected override createChatWidget(): IIdeEmbeddedChatWidget {
-				return { render: () => undefined, setVisible: () => undefined, layout: () => undefined, setModel: () => undefined, focusInput: () => undefined, dispose: () => undefined };
-			}
 			renderInto(parent: HTMLElement): void {
-				this.renderBody(parent);
-				this.layoutBody(480, 340);
+				this.mountProject(parent, append(parent, $('button.ade-project-tab')));
+				this.layoutProject(480, 340);
 			}
 		}
 

@@ -487,7 +487,12 @@ export function formatResponseTokenStats(modelTotals: readonly IChatUsageModelTo
 	return { markdown, markdownNotSupportedFallback, footerAriaLabel };
 }
 
+function isNativeTaskEvent(part: IChatRendererContent): boolean {
+	return part.kind === 'toolInvocationSerialized' && part.toolId === 'aexus.antigravity.taskEvent';
+}
+
 export function shouldCollapseCompletedResponsePart(part: IChatRendererContent): boolean {
+	if (part.kind === 'info' && part.steeringMessage !== undefined) { return false; }
 	return (part.kind !== 'toolInvocation' && part.kind !== 'toolInvocationSerialized')
 		|| (!isImageGenerationToolInvocation(part) && !toolInvocationHasMcpAppData(part) && !(isParentSubagentTool(part) && isActiveSubagentToolInvocation(part)));
 }
@@ -2049,6 +2054,8 @@ export class ChatListItemRenderer extends Disposable implements ITreeRenderer<Ch
 
 		const location = this.chatWidgetService.getWidgetBySessionResource(element.sessionResource)?.location;
 		templateData.rowContainer.classList.toggle('editing-session', location === ChatAgentLocation.Chat);
+		templateData.rowContainer.classList.toggle('aexus-agent-turn', element.sessionResource.scheme.startsWith('aexus-'));
+		templateData.rowContainer.classList.toggle('aexus-codex-response', isResponseVM(element) && element.sessionResource.scheme === 'aexus-codex' && !this.rendererOptions.responseIdentity);
 		templateData.rowContainer.classList.toggle('interactive-request', isRequestVM(element));
 		templateData.rowContainer.classList.toggle('interactive-response', isResponseVM(element));
 		templateData.rowContainer.classList.toggle('chat-system-notification-response', rendersInlineSystemNotificationTiming);
@@ -2079,6 +2086,9 @@ export class ChatListItemRenderer extends Disposable implements ITreeRenderer<Ch
 
 		if (!this.rendererOptions.noHeader) {
 			this.renderAvatar(element, templateData);
+			if (isResponseVM(element) && element.agent?.metadata.iconDark && !this.rendererOptions.responseIdentity?.icon) {
+				templateData.elementDisposables.add(this.themeService.onDidColorThemeChange(() => this.renderAvatar(element, templateData)));
+			}
 		}
 
 		const isSystemInitiatedRequest = isRequestVM(element) && !!element.isSystemInitiated;
@@ -2278,6 +2288,9 @@ export class ChatListItemRenderer extends Disposable implements ITreeRenderer<Ch
 			if (element.isSystemInitiated) {
 				label.textContent = localize('systemNotificationDivider', "System notification");
 				label.title = localize('systemNotificationDividerTooltip', "System notification will be sent after the next tool call happens");
+			} else if (element.sessionResource.scheme.startsWith('aexus-')) {
+				label.textContent = localize('priorityDivider', "Next");
+				label.title = localize('priorityDividerTooltip', "Priority messages run together after this response, ahead of the queue.");
 			} else {
 				label.textContent = localize('steeringDivider', "Steering");
 				label.title = localize('steeringDividerTooltip', "Steering message will be sent after the next tool call happens");
@@ -2347,6 +2360,7 @@ export class ChatListItemRenderer extends Disposable implements ITreeRenderer<Ch
 		if (isPendingDividerVM(element)) {
 			return;
 		}
+		templateData.avatarContainer.classList.toggle('aexus-response-avatar', isResponseVM(element) && element.sessionResource.scheme.startsWith('aexus-'));
 		let icon: URI | ThemeIcon;
 		if (isResponseVM(element)) {
 			icon = this.rendererOptions.responseIdentity?.icon ?? this.getAgentIcon(element.agent?.metadata);
@@ -3048,7 +3062,9 @@ export class ChatListItemRenderer extends Disposable implements ITreeRenderer<Ch
 					e.stopPropagation();
 					this._onDidClickRequest.fire(templateData);
 				}));
-				store.add(this.hoverService.setupManagedHover(getDefaultHoverDelegate('element'), container, localize('requestMarkdownPartTitle', "Click to Edit"), { trapFocus: true }));
+				if (!element.sessionResource.scheme.startsWith('aexus-')) {
+					store.add(this.hoverService.setupManagedHover(getDefaultHoverDelegate('element'), container, localize('requestMarkdownPartTitle', "Click to Edit"), { trapFocus: true }));
+				}
 			}
 			store.add(dom.addDisposableListener(container, dom.EventType.FOCUS, () => {
 				this.hoverVisible(templateData.requestHover);
@@ -4088,7 +4104,9 @@ export class ChatListItemRenderer extends Disposable implements ITreeRenderer<Ch
 		const focusedContent = dom.isHTMLElement(activeElement) && templateData.value.contains(activeElement) && !restoreSummaryFocus
 			? activeElement
 			: undefined;
-		if (!element.isComplete || !this.configService.getValue<boolean>(ChatConfiguration.CollapseCompletedResponses)) {
+		// Imported milestones are inline history, even while the external turn
+		// is still running. Keep their surrounding paragraphs in the transcript.
+		if (!element.isComplete || !this.configService.getValue<boolean>(ChatConfiguration.CollapseCompletedResponses) || content.some(isNativeTaskEvent)) {
 			this.removeCompletedResponseDisclosure(templateData);
 			templateData.completedResponseDisclosureOpen = undefined;
 			return;
@@ -4611,7 +4629,8 @@ export class ChatListItemRenderer extends Disposable implements ITreeRenderer<Ch
 		}
 
 		if (part.kind === 'toolInvocationSerialized') {
-			return !toolInvocationHasMcpAppData(part);
+			// Background task milestones belong between the messages they refer to.
+			return !isNativeTaskEvent(part) && !toolInvocationHasMcpAppData(part);
 		}
 
 		return false;
@@ -6124,7 +6143,9 @@ export class ChatListItemRenderer extends Disposable implements ITreeRenderer<Ch
 					e.stopPropagation();
 					this._onDidClickRequest.fire(templateData);
 				}));
-				markdownPart.addDisposable(this.hoverService.setupManagedHover(getDefaultHoverDelegate('element'), markdownPart.domNode, localize('requestMarkdownPartTitle', "Click to Edit"), { trapFocus: true }));
+				if (!element.sessionResource.scheme.startsWith('aexus-')) {
+					markdownPart.addDisposable(this.hoverService.setupManagedHover(getDefaultHoverDelegate('element'), markdownPart.domNode, localize('requestMarkdownPartTitle', "Click to Edit"), { trapFocus: true }));
+				}
 			}
 			markdownPart.addDisposable(dom.addDisposableListener(markdownPart.domNode, dom.EventType.FOCUS, () => {
 				this.hoverVisible(templateData.requestHover);

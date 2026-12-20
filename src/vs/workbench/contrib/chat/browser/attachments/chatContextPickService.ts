@@ -8,11 +8,27 @@ import { derived, IObservable, ObservablePromise } from '../../../../../base/com
 import { compare } from '../../../../../base/common/strings.js';
 import { ThemeIcon } from '../../../../../base/common/themables.js';
 import { isObject } from '../../../../../base/common/types.js';
-import { createDecorator } from '../../../../../platform/instantiation/common/instantiation.js';
+import { URI } from '../../../../../base/common/uri.js';
+import { ICommandService } from '../../../../../platform/commands/common/commands.js';
+import { IAdeProjectsService, isStandaloneAgentSessionResource } from '../../../ade/common/ade.js';
+import { createDecorator, IInstantiationService } from '../../../../../platform/instantiation/common/instantiation.js';
 import { IQuickItem, IQuickPickSeparator } from '../../../../../platform/quickinput/common/quickInput.js';
 import { IChatRequestVariableEntry } from '../../common/attachments/chatVariableEntries.js';
 import { IChatWidget } from '../chat.js';
 
+
+// A secretary follows the selected folder, while a regular conversation keeps
+// its own project even when it is opened beside a different workspace.
+export function getAttachmentProject(widget: IChatWidget, instantiation: IInstantiationService): Promise<URI | undefined> | undefined {
+	const resource = widget.viewModel?.sessionResource;
+	if (!resource || !isStandaloneAgentSessionResource(resource)) { return undefined; }
+	return instantiation.invokeFunction(async accessor => {
+		const commands = accessor.get(ICommandService);
+		const projects = accessor.get(IAdeProjectsService);
+		const info = await commands.executeCommand<{ projectUri: URI; secretary?: boolean }>('aexus.agentEngines.info', resource);
+		return info?.secretary ? projects.selectedProject?.uri : URI.revive(info?.projectUri);
+	});
+}
 
 export interface IChatContextPickerPickItem extends Partial<IQuickItem> {
 	label: string;

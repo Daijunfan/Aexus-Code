@@ -1,0 +1,242 @@
+{
+	"usage": "aexus-code ade [--window ID] <command> [arguments]",
+	"groups": [
+		{
+			"category": "系统",
+			"title": "窗口与引擎",
+			"commands": [
+				["help", "", "查看完整调用说明"],
+				["windows", "", "列出可用的工作台窗口"],
+				["status", "", "查看当前窗口、项目和活动页面"],
+				["engines", "[PROJECT]", "查看项目可用的引擎"],
+				["hosts", "", "列出已配置的主机"]
+			]
+		},
+		{
+			"category": "项目",
+			"title": "项目管理",
+			"commands": [
+				["project list", "", "列出项目和左栏展示方式"],
+				["project add", "PATH", "添加项目目录"],
+				["project select", "PROJECT", "选中项目"],
+				["project rename", "PROJECT NAME", "重命名项目"],
+				["project remove", "PROJECT", "从工作区移除项目"],
+				["project view", "PROJECT files|sessions", "切换文件树和会话树"],
+				["project focus", "PROJECT", "聚焦项目"],
+				["project home", "", "返回项目总览"],
+				["project icon", "PROJECT [ABSOLUTE_IMAGE_PATH|--reset]", "设置或重置项目图标"],
+				["project collapse", "PROJECT", "折叠项目"],
+				["project expand", "PROJECT", "展开项目"],
+				["project move", "PROJECT BEFORE_PROJECT", "移到指定项目前"]
+			]
+		},
+		{
+			"category": "会话",
+			"title": "查询与创建",
+			"commands": [
+				["session list", "[PROJECT]", "列出会话目录"],
+				["session inactive", "", "列出无运行任务且无待办的会话"],
+				["session create", "PROJECT ENGINE [TITLE]", "新建会话"],
+				["session all", "[PROJECT]", "查询全部会话"],
+				["session running", "[PROJECT]", "查询运行中的会话"],
+				["session idle", "[PROJECT]", "查询空闲会话"],
+				["session active", "[PROJECT]", "查询运行中和有待办的会话"],
+				["session waiting", "[PROJECT]", "查询等待中的会话"],
+				["session suspended", "[PROJECT]", "查询等待中的会话，兼容旧名称"],
+				["session workers", "PARENT_URI", "查询原生子任务"]
+			]
+		},
+		{
+			"category": "会话",
+			"title": "导入与层级",
+			"commands": [
+				["session importable", "[PROJECT]", "查找可导入的会话"],
+				["session import", "URI [PROJECT]", "添加到项目侧栏"],
+				["session remove", "URI", "从侧栏移除，保留原会话"],
+				["session tree", "[PROJECT] [--nested]", "读取侧栏层级"],
+				["session children", "URI", "列出直接子会话"],
+				["session create-child", "PARENT_URI ENGINE [TITLE]", "新建下级会话"],
+				["session nest", "URI PARENT_URI", "移动到父会话下"],
+				["session unnest", "URI", "移回项目根层级"],
+				["session move", "URI TARGET_URI before|after", "在侧栏中调整顺序"],
+				["session collapse", "URI", "折叠子树"],
+				["session expand", "URI", "展开子树"],
+				["session attach", "PROJECT ENGINE NATIVE_ID", "按原生 ID 关联已有会话"],
+				["session open", "URI [main]", "在主编辑区打开会话"],
+				["session rename", "URI TITLE", "重命名会话"]
+			]
+		},
+		{
+			"category": "会话",
+			"title": "上下文与通信",
+			"commands": [
+				["session quota", "URI [--refresh]", "查询套餐余额"],
+				["session queue", "CODEX_URI", "查看 Codex 待发送队列"],
+				["session enqueue", "CODEX_URI MESSAGE", "向 Codex 队列追加消息"],
+				["session info", "URI", "查看引擎、主机和会话标识"],
+				["session context", "URI [LIMIT=10] [OFFSET=0]", "分页读取最近消息"],
+				["session history", "URI [LIMIT] [OFFSET]", "分页读取历史记录"],
+				["session share-id", "SOURCE_URI DEST_URI [MESSAGE] [--wait]", "向目标会话分享来源 ID"],
+				["session send", "URI MESSAGE [--wait]", "向会话发送消息"],
+				["session relay", "SOURCE_URI DEST_URI [MESSAGE] [--wait]", "转达消息，省略正文时转达最近回复"]
+			]
+		},
+		{
+			"category": "会话",
+			"title": "会话操作",
+			"commands": [
+				["session pin", "URI", "置顶会话"],
+				["session unpin", "URI", "取消置顶"],
+				["session stop", "URI", "停止当前任务"],
+				["session delete", "URI --yes", "删除会话，需要明确确认"],
+				["session refresh", "[PROJECT]", "刷新会话目录"]
+			]
+		},
+		{
+			"category": "页面与分类",
+			"title": "主页面",
+			"commands": [
+				["page list", "", "查看页面及其标签"],
+				["page new", "[NAME]", "新建页面"],
+				["page switch", "NAME", "切换页面"],
+				["page rename", "NAME NEW_NAME", "重命名页面"],
+				["page close", "NAME --yes", "关闭页面，保留会话记录"],
+				["page project", "PROJECT", "将当前页的项目会话移至新页"],
+				["page move", "TARGET_PAGE", "把当前标签移动到目标页面"],
+				["page reorder", "NAME TARGET_PAGE", "调整主页面顺序"]
+			]
+		},
+		{
+			"category": "页面与分类",
+			"title": "会话分类",
+			"commands": [
+				["category open", "NAME [--background]", "将分类会话集中到主页面，支持后台打开"],
+				["category list", "", "查看分类、顺序和数量"],
+				["category current", "", "查看当前分类"],
+				["category show", "NAME", "切换分类筛选"],
+				["category sessions", "NAME", "列出分类成员"],
+				["category of", "URI", "反查会话所属的分类"],
+				["category create", "NAME [URI...]", "创建分类，可同时添加会话"],
+				["category rename", "NAME NEW_NAME", "重命名分类"],
+				["category delete", "NAME --yes", "删除分类，保留会话"],
+				["category add", "NAME URI...", "批量添加会话"],
+				["category remove", "NAME URI...", "移除指定成员"],
+				["category set", "NAME URI...", "完整替换成员，包含离线会话"],
+				["category clear", "NAME --yes", "清空成员，保留分类"],
+				["category add-projects", "NAME PROJECT... [--recent N]", "按项目添加，支持每个项目只取最近 N 条空闲主会话"],
+				["category move", "NAME TARGET [before|after]", "拖动分类到目标前后"],
+				["category order", "[all NAME...]", "查看或整体替换分类顺序"]
+			]
+		},
+		{
+			"category": "页面与分类",
+			"title": "右侧栏",
+			"commands": [
+				["panel category", "NAME", "显示指定分类"],
+				["panel project", "[PROJECT]", "显示单个项目"],
+				["panel all", "[all|running|idle]", "查看全部项目并按状态筛选"],
+				["panel secretary", "", "打开秘书面板"],
+				["panel group", "status|manual", "切换状态分组或手动排序"],
+				["panel hide", "", "隐藏会话面板"],
+				["panel list", "", "读取当前可见行"],
+				["panel move", "URI TARGET_URI [before|after]", "调整会话的全局手动顺序"]
+			]
+		},
+		{
+			"category": "秘书",
+			"title": "秘书会话",
+			"commands": [
+				["secretary open", "[ENGINE]", "打开当前秘书"],
+				["secretary new", "[ENGINE]", "按已保存的提示词新建秘书"],
+				["secretary ask", "ENGINE MESSAGE [--wait]", "向指定引擎的秘书发送请求"],
+				["secretary list", "", "列出秘书会话"],
+				["secretary resume", "URI", "继续历史会话"],
+				["secretary rename", "URI TITLE", "重命名秘书会话"],
+				["secretary history", "[ENGINE] [LIMIT] [OFFSET]", "分页读取秘书会话记录"],
+				["secretary stop", "[ENGINE]", "停止秘书当前任务"]
+			]
+		},
+		{
+			"category": "编辑与终端",
+			"title": "编辑器",
+			"commands": [
+				["editor list", "", "列出已打开的标签"],
+				["editor open", "PATH [LINE]", "打开文件并定位到行"],
+				["editor read", "[PATH]", "读取文档内容"],
+				["editor create", "PATH", "创建文件"],
+				["editor write", "PATH TEXT", "替换文档内容"],
+				["editor selection", "", "读取编辑器选区"],
+				["editor insert", "TEXT", "替换选区或在光标处插入"],
+				["editor save", "", "保存活动文档"],
+				["editor close", "", "关闭当前编辑器"]
+			]
+		},
+		{
+			"category": "编辑与终端",
+			"title": "终端",
+			"commands": [
+				["terminal list", "", "列出终端和活动状态"],
+				["terminal new", "[PROJECT]", "新建项目终端"],
+				["terminal select", "INDEX", "按索引选中终端"],
+				["terminal send", "TEXT", "向当前终端发送并执行文本"],
+				["terminal close", "", "关闭活动终端"]
+			]
+		},
+		{
+			"category": "系统",
+			"title": "用量与费用",
+			"commands": [
+				["billing today", "", "汇总今日用量和费用"],
+				["billing session", "URI", "查询单个会话的费用"]
+			]
+		},
+		{
+			"category": "系统",
+			"title": "兼容命令",
+			"commands": [
+				["mode", "ide|ade", "切换到单项目或全部项目视图"]
+			]
+		},
+		{
+			"category": "系统",
+			"title": "设置",
+			"commands": [
+				["settings get", "KEY", "读取设置值"],
+				["settings set", "KEY JSON_VALUE", "写入全局设置"],
+				["settings reset", "KEY", "清除全局设置值"]
+			]
+		},
+		{
+			"category": "系统",
+			"title": "扩展",
+			"commands": [
+				["extensions list", "", "查看扩展版本和激活状态"]
+			]
+		},
+		{
+			"category": "系统",
+			"title": "工作台命令",
+			"commands": [
+				["command list", "[FILTER]", "搜索已注册的命令"],
+				["command run", "ID [JSON_ARRAY]", "调用命令并传入 JSON 参数数组"]
+			]
+		}
+	],
+	"notes": [
+		"Category commands also accept the prefix \"session category\". Use names from category list.",
+		"All stays first. Running and Idle can move. Only custom categories can be edited.",
+		"category order with no names reads the order. To replace it, supply every name once, All first.",
+		"add/remove change membership only. set replaces ALL members, including offline ones.",
+		"category show selects a filter. panel list and panel move work on visible rows, with global session order.",
+		"PROJECT is an absolute path, a project URI, a unique name or \".\" for the selected project.",
+		"ENGINE is codex, claude, dsh, antigravity, cline, kilo, opencode or pi.",
+		"Use a single \"-\" argument to read text from stdin. Use {\"$uri\":\"file:///...\"} in command arguments.",
+		"list shows the full catalog. tree shows the project sidebar only.",
+		"import adds a session to its project. remove hides it without deleting the original.",
+		"create, create-child, attach and nest also add their sessions to the sidebar.",
+		"Nesting is visual only. nest moves an existing subtree within its project.",
+		"unnest returns it to the project root. tree includes collapsed descendants.",
+		"Add --nested to omit ungrouped sessions.",
+		"With no relay message the last assistant reply is forwarded. Commands return JSON."
+	]
+}

@@ -17,9 +17,8 @@ configurationRegistry.registerConfiguration({
 	properties: {
 		[PROMPT_TIMELINE_STICKY_SCROLL_SETTING]: {
 			type: 'boolean',
-			default: true,
+			default: false,
 			description: localize('chat.stickyScroll.enabled', "Controls whether the current prompt is pinned to the top of the chat transcript while scrolling."),
-			experiment: { mode: 'startup' },
 		},
 	},
 });

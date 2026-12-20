@@ -556,6 +556,8 @@ export interface CompletionItemRanges {
  * proposed to complete text that is being typed.
  */
 export interface CompletionItem {
+	/** Optional item-specific icon for built-in completion sources. */
+	iconPath?: URI | ThemeIcon;
 	/**
 	 * The label of this completion item. By default
 	 * this is also the text that is inserted when selecting

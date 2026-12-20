@@ -10,7 +10,7 @@ import { IConfirmation, IDialogService } from '../../../../../platform/dialogs/c
 import { ShutdownReason } from '../../../../services/lifecycle/common/lifecycle.js';
 import { AgentSessionProviders } from '../../browser/agentSessions/agentSessions.js';
 import { AgentSessionStatus } from '../../browser/agentSessions/agentSessionsModel.js';
-import { confirmSessionShutdown, getChatUnattendedRestartBlocker, getEffectiveSessionShutdownReason, shouldWarnForInFlightSessionShutdown, shouldWarnForSessionShutdown } from '../../electron-browser/chatLifecycle.js';
+import { hasActiveAexusSession, confirmSessionShutdown, getChatUnattendedRestartBlocker, getEffectiveSessionShutdownReason, shouldWarnForInFlightSessionShutdown, shouldWarnForSessionShutdown } from '../../electron-browser/chatLifecycle.js';
 
 suite('ChatLifecycle', () => {
 	type TestSession = Parameters<typeof shouldWarnForSessionShutdown>[0];
@@ -31,6 +31,14 @@ suite('ChatLifecycle', () => {
 			quit: shouldWarnForSessionShutdown(session, ShutdownReason.QUIT)
 		};
 	}
+
+	test('protects active native tabs and pending Secretary requests without gating unrelated terminal work', () => {
+		const open = new Set(['aexus-codex:/mine']);
+		assert.strictEqual(hasActiveAexusSession([], open, ['aexus-codex:/mine']), true);
+		assert.strictEqual(hasActiveAexusSession(['aexus-claude'], new Set(), []), true);
+		assert.strictEqual(hasActiveAexusSession([], open, ['aexus-codex:/other']), false);
+		assert.strictEqual(hasActiveAexusSession([], open, []), false);
+	});
 
 	test('shouldWarnForSessionShutdown', () => {
 		assert.deepStrictEqual([

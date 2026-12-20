@@ -25,6 +25,7 @@ import { IAdeProjectsService } from '../../../ade/common/ade.js';
 import { IProjectNavigationService, ProjectNavigationService } from '../../../files/browser/projectNavigationService.js';
 import { IProjectTerminalService, ProjectTerminalService } from '../../browser/projectTerminalService.js';
 import { ICreateTerminalOptions, ITerminalConfigurationService, ITerminalGroupService, ITerminalInstance, ITerminalInstanceService, ITerminalService } from '../../browser/terminal.js';
+import '../../browser/media/terminal.css';
 import { TerminalGroup } from '../../browser/terminalGroup.js';
 import { TerminalGridLayoutService } from '../../browser/terminalGridLayoutService.js';
 import { IXtermWebglPoolClient, XtermWebglContextPool } from '../../browser/xterm/xtermTerminal.js';
@@ -224,9 +225,14 @@ suite('Terminal Cockpit Overhaul (P0-A / P1-B)', () => {
 		});
 
 		const hostEl = document.createElement('div');
+		hostEl.classList.add('pane-body', 'integrated-terminal');
 		hostEl.style.width = '800px';
 		hostEl.style.height = '400px';
-		document.body.appendChild(hostEl);
+		const workbench = document.createElement('div');
+		workbench.className = 'monaco-workbench';
+		document.body.appendChild(workbench);
+		workbench.appendChild(hostEl);
+		store.add({ dispose: () => workbench.remove() });
 		store.add({ dispose: () => hostEl.remove() });
 
 		const p1 = createCockpitFakeInstance(nextId++, { name: 'local' }, store);
@@ -279,9 +285,20 @@ suite('Terminal Cockpit Overhaul (P0-A / P1-B)', () => {
 		const visibleBanners = Array.from(hostEl.querySelectorAll<HTMLElement>('.terminal-ssh-reconnect-banner')).filter(b => !b.hidden);
 		assert.strictEqual(visibleBanners.length, 1);
 		const paneEl = visibleBanners[0].closest('.terminal-split-pane') as HTMLElement;
+		const body = paneEl.querySelector<HTMLElement>('.terminal-grid-pane-body')!;
+		for (const width of [800, 560, 1080]) {
+			hostEl.style.width = width + 'px';
+			group.layout(width, 400);
+			const banner = visibleBanners[0].getBoundingClientRect();
+			assert.ok(banner.height > 0 && body.clientHeight > 0);
+			assert.ok(body.getBoundingClientRect().bottom <= banner.top, 'reconnect row must not cover the last terminal line');
+			assert.ok(visibleBanners[0].scrollWidth <= visibleBanners[0].clientWidth + 1);
+		}
+		const disconnectedHeight = body.clientHeight;
 		paneEl.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
 		assert.strictEqual(p2.relaunchCount, 1);
 		assert.strictEqual(visibleBanners[0].hidden, true);
+		assert.ok(body.clientHeight > disconnectedHeight);
 	});
 
 	test('TerminalGridLayoutService parallelizes applyGridLayout while preserving row-major cell order', async () => {

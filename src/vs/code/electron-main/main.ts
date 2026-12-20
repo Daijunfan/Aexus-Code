@@ -143,6 +143,7 @@ class CodeMain {
 					await migrateVsCodeStateAndExtensionsToAexus({
 						aexusGlobalStorageDir: userDataProfilesMainService.defaultProfile.globalStorageHome.with({ scheme: Schemas.file }).fsPath,
 						aexusExtensionsDir: environmentMainService.extensionsPath,
+						matchAgentPluginVersions: !environmentMainService.args['extensions-dir'],
 						logService,
 					}).catch(err => logService.warn(`app#startup(): VS Code config migration skipped: ${err}`));
 				}

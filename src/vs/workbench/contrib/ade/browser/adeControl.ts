@@ -1,0 +1,621 @@
+/*---------------------------------------------------------------------------------------------
+ *  Copyright (c) Microsoft Corporation. All rights reserved.
+ *  Licensed under the MIT License. See License.txt in the project root for license information.
+ *--------------------------------------------------------------------------------------------*/
+
+import { isNative } from '../../../../base/common/platform.js';
+import { IWorkViewService } from '../../../services/workView/common/workView.js';
+import { INotificationService } from '../../../../platform/notification/common/notification.js';
+import { adeBi } from '../common/adeLocalization.js';
+import { CancellationToken } from '../../../../base/common/cancellation.js';
+import { isAbsolute } from '../../../../base/common/path.js';
+import { URI } from '../../../../base/common/uri.js';
+import { getAdeDailyBilling, getAdeSessionBilling } from '../../../../platform/ade/common/adeBillingStore.js';
+import { IAdeCloudHostBackendService } from '../../../../platform/ade/common/adeCloudHosts.js';
+import { normalizeAdeEngineId } from '../../../../platform/ade/common/adeModels.js';
+import { CommandsRegistry, ICommandService } from '../../../../platform/commands/common/commands.js';
+import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
+import { IStorageService, StorageScope } from '../../../../platform/storage/common/storage.js';
+import { IUriIdentityService } from '../../../../platform/uriIdentity/common/uriIdentity.js';
+import { IEditorService } from '../../../services/editor/common/editorService.js';
+import { IViewsService } from '../../../services/views/common/viewsService.js';
+import { VIEW_ID } from '../../files/common/files.js';
+import type { ExplorerView } from '../../files/browser/views/explorerView.js';
+import { IProjectNavigationService } from '../../files/browser/projectNavigationService.js';
+import { nativeSessionResource } from './adeNativeEditor.js';
+import { IChatWidgetService } from '../../chat/browser/chat.js';
+import { ChatEditorInput } from '../../chat/browser/widgetHosts/editor/chatEditorInput.js';
+import { ChatAgentLocation } from '../../chat/common/constants.js';
+import { ChatRequestQueueKind, IChatService } from '../../chat/common/chatService/chatService.js';
+import { ADE_ACTIVE_SESSIONS_VIEW_ID, ADE_ADD_PROJECT_FOLDER_COMMAND_ID, ADE_REMOVE_PROJECT_COMMAND_ID, ADE_RENAME_PROJECT_COMMAND_ID, IAdeProjectsService, normalizeAdeShortEngineId } from '../common/ade.js';
+import { getProjectIcon, setProjectIcon } from './adeProjectIcon.js';
+import { AdeSessionSelection, AdeSessionTree, type SessionNode } from './adeSessionTree.js';
+import { AdeSessionCategories, type AdeSessionTier, filterName, tierDisplayTitle } from './adeSessionCategories.js';
+import type { AdeActiveSessionsViewPane, AdeSessionFilterTab } from './adeActiveSessionsView.js';
+import { IAdeEngineSession, IAdeSessionsService, openAgentSessionInEditor } from './adeSessionsService.js';
+
+async function sessionInventory(sessions: IAdeSessionsService, active?: readonly IAdeEngineSession[]) {
+	if (!active) {
+		const snapshot = await sessions.getLiveStatus?.();
+		if (!snapshot) { throw new Error('Live session status is unavailable.'); }
+		active = [...(snapshot.runningSessions ?? []), ...(snapshot.waitingSessions ?? [])];
+	}
+	const byUri = new Map((await sessions.catalog()).map(row => [row.resource.toString(), row]));
+	for (const row of active) { byUri.set(row.resource.toString(), row); }
+	return [...byUri.values()];
+}
+
+function describe(s: IAdeEngineSession) {
+	return { uri: s.resource.toString(), nativeId: s.nativeId, provisional: !!s.provisional,
+		status: s.running ? 'running' : 'idle',
+		parentUri: s.parentResource?.toString(), parentId: s.parentId, taskId: s.taskId,
+		model: s.model, agentName: s.agentName, external: !!s.externalTurn,
+		wakeAt: s.wakeAt, reason: s.wakeAt ? 'scheduledWake' : s.nativePending ? 'nativePending' : s.running ? 'progress' : s.waiting ? 'awaitingProgress' : undefined,
+		host: s.projectUri.scheme === 'file' ? 'local' : s.projectUri.authority, project: s.projectUri.toString(), engine: s.engineId.slice(6), title: s.label, titlePending: !!s.titlePending, running: !!s.running, suspended: !!s.waiting, updated: s.updated };
+}
+
+function describePosition(node: SessionNode, depth?: number) {
+	return { ...describe(node.session), visualParent: node.parent?.key ?? null, depth, collapsed: node.collapsed, childCount: node.children.length };
+}
+
+function required(value: string | undefined, name: string): string {
+	if (!value?.trim()) { throw new Error('Missing ' + name); }
+	return value;
+}
+
+function historyPage(limit = '10', before = '0') {
+	const count = Number(limit);
+	const offset = Number(before);
+	if (!Number.isInteger(count) || count < 1 || count > 100 || !Number.isSafeInteger(offset) || offset < 0) {
+		throw new Error('Expected 1–100 messages and a non-negative offset');
+	}
+	return { count, offset };
+}
+
+async function send(chat: IChatService, uri: URI, message: string, wait: boolean) {
+	required(message, 'message');
+	const ref = await chat.acquireOrLoadSession(uri, ChatAgentLocation.Chat, CancellationToken.None, 'ADE CLI');
+	if (!ref) { throw new Error('Cannot load ' + uri); }
+	let background = false;
+	try {
+		let result = await chat.sendRequest(uri, message, {
+			location: ChatAgentLocation.Chat, agentIdSilent: uri.scheme,
+			queue: ref.object.requestInProgress.get() ? ChatRequestQueueKind.Queued : undefined,
+		});
+		if (result.kind === 'rejected') { throw new Error(result.reason); }
+		const finish = async () => {
+			while (result.kind === 'queued') { result = await result.deferred; }
+			if (result.kind === 'rejected') { throw new Error(result.reason); }
+			const response = await result.data.responseCreatedPromise;
+			await result.data.responseCompletePromise;
+			if (response.isCanceled) { throw new Error('Turn cancelled'); }
+			if (response.result?.errorDetails) { throw new Error(response.result.errorDetails.message); }
+			return { uri: uri.toString(), status: 'completed', reply: response.response.toString() };
+		};
+		if (wait) { return await finish(); }
+		background = true;
+		const completion = finish().finally(() => ref.dispose());
+		void completion.catch(error => console.warn('ADE background turn', error));
+		return { uri: uri.toString(), status: result.kind };
+	} finally {
+		if (!background) { ref.dispose(); }
+	}
+}
+
+CommandsRegistry.registerCommand('aexus.ade.control', async (accessor, args: string[]) => {
+	const projects = accessor.get(IAdeProjectsService);
+	const notifications = accessor.get(INotificationService);
+	const sessions = accessor.get(IAdeSessionsService);
+	const views = accessor.get(IViewsService);
+	const editors = accessor.get(IEditorService);
+	const factory = accessor.get(IInstantiationService);
+	const navigation = accessor.get(IProjectNavigationService);
+	const chosen = navigation.focusedProject ?? navigation.selectedProject ?? navigation.orderedProjects[0];
+	const currentProject = projects.projects.find(p => p.uri.toString() === chosen?.uri.toString()) ?? projects.selectedProject;
+	const commands = accessor.get(ICommandService);
+	const chat = accessor.get(IChatService);
+	if (args[0] === 'session' && args[1] === 'category') { args = args.slice(1); }
+	if (args[0] === 'panel' && args[1] === 'category') { args = ['category', 'show', ...args.slice(2)]; }
+	const wait = args[0] !== 'category' && args.at(-1) === '--wait';
+	if (wait) { args.pop(); }
+	const [group, verb, first, second, third] = args;
+	const project = (name: string = '.') => {
+		const matches = name === '.' ? [currentProject] :
+			projects.projects.filter(p => p.name === name || p.uri.toString() === name || (p.uri.scheme === 'file' && p.uri.fsPath === name));
+		if (matches.length !== 1 || !matches[0]) { throw new Error('Choose a unique project from project list'); }
+		return matches[0];
+	};
+	const select = (uri: URI) => {
+		if (navigation.focusedProject && navigation.focusedProject.uri.toString() !== uri.toString()) { navigation.goHome(); }
+		navigation.selectProject(uri);
+		projects.selectProject(uri);
+	};
+	const right = async () => {
+		const pane = await views.openView<AdeActiveSessionsViewPane>(ADE_ACTIVE_SESSIONS_VIEW_ID, true);
+		if (!pane) { throw new Error('Cannot open ADE sessions'); }
+		return pane;
+	};
+	switch (group) {
+		case 'billing':
+			if (verb === 'today') { return getAdeDailyBilling(); }
+			if (verb === 'session') { return getAdeSessionBilling(required(first, 'session URI')) ?? null; }
+			break;
+		case 'window': {
+			if (verb !== 'blockers') { break; }
+			const blockers: string[] = [];
+			if (editors.editors.some(e => e.isDirty())) {
+				blockers.push('dirty-editor');
+			}
+			const widgets = accessor.get(IChatWidgetService).getAllWidgets();
+			if (widgets.some(w => w.getInput().trim().length > 0 || w.attachmentModel.attachments.length > 0)) {
+				blockers.push('chat-draft');
+			}
+			if (widgets.some(w => w.viewModel?.model.requestInProgress.get() || (w.viewModel?.model.getPendingRequests().length ?? 0) > 0)) {
+				blockers.push('chat-in-progress');
+			}
+			if (isNative) {
+				blockers.push(...await accessor.get(IWorkViewService).getWorkBlockers());
+			}
+			if (await commands.executeCommand<boolean>('_aexus.hasWebviewDraft').catch(() => false)) {
+				blockers.push('webview-draft');
+			}
+			return blockers;
+		}
+		case 'status': return {
+			category: views.getActiveViewWithId<AdeActiveSessionsViewPane>(ADE_ACTIVE_SESSIONS_VIEW_ID)?.currentCategory,
+			mode: 'ide', tab: views.getActiveViewWithId<AdeActiveSessionsViewPane>(ADE_ACTIVE_SESSIONS_VIEW_ID)?.currentTab ?? 'hidden',
+			project: currentProject?.uri.toString(), projects: projects.projects.length,
+			main: editors.activeEditor instanceof ChatEditorInput ? editors.activeEditor.sessionResource?.toString() : (nativeSessionResource(editors.activeEditor) ?? editors.activeEditor?.resource)?.toString(),
+			right: views.getActiveViewWithId<AdeActiveSessionsViewPane>(ADE_ACTIVE_SESSIONS_VIEW_ID)?.currentSession?.toString(),
+		};
+		case 'mode': {
+			if (verb !== 'ide' && verb !== 'ade') { throw new Error('Expected ide or ade'); }
+			const pane = await right();
+			if (verb === 'ade') { pane.showSessions(); } else { pane.showProject(); }
+			return 'ide';
+		}
+		case 'hosts': return (await accessor.get(IAdeCloudHostBackendService).listHosts()).map(h => ({ alias: h.alias, name: h.name, os: h.os }));
+		case 'engines': return commands.executeCommand('aexus.agentEngines.list', verb ? project(verb).uri : undefined);
+		case 'page':
+			if (!['list', 'new', 'switch', 'rename', 'move', 'reorder', 'close', 'project'].includes(verb)) { throw new Error('Unknown page command'); }
+			return commands.executeCommand('aexus.pages', verb, verb === 'project' ? project(first).uri.toString() : first, second);
+		case 'category': {
+			const pane = views.getViewWithId<AdeActiveSessionsViewPane>(ADE_ACTIVE_SESSIONS_VIEW_ID);
+			const categories = pane?.categories ?? new AdeSessionCategories(accessor.get(IStorageService));
+			// The global list is lazy and stops polling while the Secretary or project tab is open.
+			const displayed = pane?.currentTab === 'all' && pane.categoryEntries.length ? pane.categoryEntries : undefined;
+			const tier = (row: IAdeEngineSession & { tier?: AdeSessionTier }) => row.tier ?? (row.running ? 'running' : 'idle');
+			const order = () => categories.order.map(filterName);
+			const name = () => required(first, 'category name');
+			const custom = () => categories.category(name());
+			switch (verb) {
+				case 'list': {
+					const counts = { all: 0, running: 0, idle: 0 };
+					for (const row of displayed ?? await sessionInventory(sessions)) {
+						counts.all++;
+						counts[tier(row)]++;
+					}
+					return categories.order.map((item, position) => ({
+						name: filterName(item), label: tierDisplayTitle(item), position, fixed: item === 'all',
+						builtin: typeof item === 'string', selected: (pane?.currentCategory ?? 'all') === filterName(item),
+						count: typeof item === 'string' ? counts[item] : item.keys.length,
+					}));
+				}
+				case 'current': return pane?.currentCategory ?? 'all';
+				case 'show': {
+					categories.resolve(name());
+					const view = await right();
+					view.showCategory(name());
+					return view.currentCategory;
+				}
+				case 'order':
+					if (args.length > 2) { categories.reorder(args.slice(2)); }
+					return order();
+				case 'move': {
+					const source = categories.resolve(name());
+					const target = categories.resolve(required(second, 'target category'));
+					if (source === target || (third && third !== 'before' && third !== 'after')) {
+						throw new Error('Choose two different categories and before or after.');
+					}
+					const rest = categories.order.filter(item => item !== source);
+					categories.move(source, rest.indexOf(target) + (third === 'after' ? 1 : 0));
+					return order();
+				}
+				case 'rename': return categories.edit(required(second, 'new name'), custom());
+				case 'delete':
+					if (second !== '--yes') { throw new Error('Category deletion requires --yes'); }
+					categories.delete(custom());
+					return order();
+				case 'clear': {
+					if (second !== '--yes') { throw new Error('Clearing membership requires --yes'); }
+					const item = custom();
+					categories.update(item, 'set', []);
+					return item;
+				}
+				case 'of': {
+					const key = required(first, 'session URI');
+					return categories.custom.filter(item => item.keys.includes(key)).map(filterName);
+				}
+				case 'open': {
+					if (second !== undefined && second !== '--background') { throw new Error('Expected category open NAME [--background]'); }
+					const item = custom();
+					const members = new Set(item.keys);
+					const inventory = displayed ?? await sessionInventory(sessions);
+					const byUri = new Map(inventory.map(row => [row.resource.toString(), row]));
+					const targets = new Map<string, IAdeEngineSession>();
+					for (const row of inventory) {
+						if (!members.delete(row.resource.toString())) { continue; }
+						const target = row.taskId && row.parentResource ? byUri.get(row.parentResource.toString()) ?? row : row;
+						targets.set(target.resource.toString(), target);
+					}
+					if (members.size) {
+						notifications.warn(adeBi(`${members.size} sessions unavailable`, `${members.size} 个会话暂不可用`));
+					}
+					return commands.executeCommand('aexus.pages', 'category', item.name, second, [...targets.values()]);
+				}
+				case 'sessions': {
+					const item = categories.resolve(name());
+					const remaining = new Set(typeof item === 'string' ? [] : item.keys);
+					const rows = [];
+					for (const row of displayed ?? await sessionInventory(sessions)) {
+						if (typeof item === 'string' ? item === 'all' || item === tier(row) : remaining.delete(row.resource.toString())) {
+							rows.push(describe({ ...row, running: tier(row) === 'running' }));
+						}
+					}
+					return [...rows, ...Array.from(remaining, uri => ({ uri, unavailable: true }))];
+				}
+				case 'add-projects': {
+					const item = custom();
+					const recent = args.at(-2) === '--recent' ? Number(args.at(-1)) : undefined;
+					if (recent !== undefined && (!Number.isSafeInteger(recent) || recent < 1)) {
+						throw new Error('Expected --recent followed by a positive count per project.');
+					}
+					const names = args.slice(3, recent === undefined ? undefined : -2);
+					if (!names.length) { throw new Error('Supply at least one project.'); }
+					const uris = new Set(names.map(n => project(n).uri.toString()));
+					const inventory = displayed ?? await sessionInventory(sessions);
+					const keys = [];
+					for (const uri of uris) {
+						let rows = inventory.filter(row => row.projectUri.toString() === uri);
+						if (recent !== undefined) {
+							rows = rows.filter(row => !row.provisional && !row.taskId && !row.parentId && !row.parentResource && tier(row) === 'idle')
+								.sort((a, b) => (b.updated ?? 0) - (a.updated ?? 0)).slice(0, recent);
+						}
+						keys.push(...rows.map(row => row.resource.toString()));
+					}
+					categories.update(item, 'add', keys);
+					return item;
+				}
+				case 'create':
+				case 'add':
+				case 'set':
+				case 'remove': {
+					const keys = args.slice(3);
+					if (verb !== 'create' && !keys.length) { throw new Error('Supply session URIs. Use category clear NAME --yes to empty a category.'); }
+					if (keys.length && verb !== 'remove') {
+						const known = new Set(pane?.categoryEntries.map(row => row.key));
+						if (keys.some(key => !known.has(key))) {
+							for (const row of await sessionInventory(sessions)) { known.add(row.resource.toString()); }
+						}
+						const unknown = keys.find(key => !known.has(key));
+						if (unknown !== undefined) { throw new Error('Unknown session URI: ' + unknown); }
+					}
+					if (verb === 'create') { return categories.edit(name(), undefined, keys); }
+					const item = custom();
+					categories.update(item, verb, keys);
+					return item;
+				}
+			}
+			break;
+		}
+		case 'panel': {
+			if (verb === 'hide') { views.closeView(ADE_ACTIVE_SESSIONS_VIEW_ID); return; }
+			const pane = await right();
+			if (verb === 'project') {
+				const uri = first ? project(first).uri : undefined;
+				if (uri) { select(uri); }
+				pane.showProject(uri);
+				return pane.currentTab;
+			}
+			if (verb === 'secretary') {
+				if (!await pane.openSecretary()) { throw new Error('Secretary unavailable'); }
+				return pane.currentTab;
+			}
+			if (verb === 'list') { return pane.visibleSessions; }
+			if (verb === 'move') {
+				if (third && third !== 'after' && third !== 'before') { throw Error('Expected before or after'); }
+				pane.moveSession(first, second, third === 'after');
+				return pane.visibleSessions;
+			}
+			if ((verb === 'sessions' || verb === 'all') && (!first || ['running', 'suspended', 'waiting', 'idle', 'history', 'inactive', 'all'].includes(first))) {
+				const tab = first === 'running' || first === 'all' ? first : first ? 'idle' : 'all';
+				pane.showSessions(tab as AdeSessionFilterTab);
+				return;
+			}
+			if (verb === 'group' && ['status', 'manual'].includes(first)) {
+				if (pane.getGroupMode() !== first) { pane.toggleGroupMode(); }
+				return pane.getGroupMode();
+			}
+			break;
+		}
+		case 'terminal': {
+			if (verb !== 'new') { break; }
+			const { uri } = project(first);
+			await commands.executeCommand('workbench.action.terminal.new', { cwd: uri });
+			return uri.toString();
+		}
+		case 'project': {
+			if (verb === 'home') { navigation.goHome(); projects.focusProject?.(); return; }
+			if (verb === 'list') {
+				return projects.projects.map(p => ({
+					name: p.name, uri: p.uri.toString(),
+					focused: p.uri.toString() === navigation.focusedProject?.uri.toString(),
+					selected: p.uri.toString() === currentProject?.uri.toString(),
+					view: navigation.showsSessions(p.uri) ? 'sessions' : 'files',
+				}));
+			}
+			required(first, 'project');
+			if (verb === 'add') {
+				const uri = first.startsWith('/') ? URI.file(first) : URI.parse(first, true);
+				if (!['file', 'aexus-ssh'].includes(uri.scheme)) { throw new Error('Expected absolute path or SSH project URI'); }
+				await commands.executeCommand(ADE_ADD_PROJECT_FOLDER_COMMAND_ID, uri);
+				return uri.toString();
+			}
+			const p = project(first);
+			if (verb === 'icon') {
+				const storage = accessor.get(IStorageService);
+				if (second === '--reset') { await factory.invokeFunction(setProjectIcon, p.uri); }
+				else if (second !== undefined) {
+					if (!isAbsolute(second)) { throw new Error('Expected an absolute local image path or --reset'); }
+					await factory.invokeFunction(setProjectIcon, p.uri, URI.file(second));
+				}
+				return { uri: p.uri.toString(), custom: !!getProjectIcon(storage, p.uri) };
+			}
+			if (verb === 'view') {
+				if (second !== 'files' && second !== 'sessions') { throw Error('Expected files or sessions'); }
+				navigation.setShowSessions(p.uri, second === 'sessions');
+				return second;
+			}
+			if (verb === 'focus') { navigation.enterProject(p.uri); projects.focusProject?.(p.uri); }
+			else if (verb === 'select') { select(p.uri); }
+			else if (verb === 'rename') { await commands.executeCommand(ADE_RENAME_PROJECT_COMMAND_ID, p.uri, required(second, 'name')); }
+			else if (verb === 'move') {
+				const before = project(required(second, 'before project')).uri;
+				navigation.moveProjects([p.uri], before, false);
+				projects.moveProjectFolder(p.uri, before, false);
+			}
+			else if (verb === 'expand' || verb === 'collapse') {
+				await views.getActiveViewWithId<ExplorerView>(VIEW_ID)?.setProjectExpanded(p.uri, verb === 'expand');
+				await projects.setFolderCollapsed?.(p.uri, verb === 'collapse');
+			}
+			else if (verb === 'remove') { await commands.executeCommand(ADE_REMOVE_PROJECT_COMMAND_ID, p.uri); }
+			else { break; }
+			return p.uri.toString();
+		}
+		case 'secretary': {
+			if (verb === 'list') { return (await sessions.secretaries()).map(s => ({ ...describe(s), current: s.current })); }
+			if (verb === 'rename') {
+				const entry = (await sessions.secretaries()).find(s => s.resource.toString() === first);
+				if (!entry) { throw Error('Choose a conversation from secretary list'); }
+				const label = required(second, 'title').trim();
+				const result = await sessions.rename(entry, label);
+				return describe({ ...entry, label, titlePending: result === 'pending' });
+			}
+			if (verb === 'resume') {
+				const selected = (await sessions.secretaries()).find(s => s.resource.toString() === first);
+				if (!selected) { throw Error('Choose a conversation from secretary list'); }
+				const restored = await (await right()).openSecretary(selected.engineId, false, first);
+				if (!restored) { throw Error('Could not restore secretary'); }
+				return describe(restored);
+			}
+			const engine = first ? 'aexus-' + normalizeAdeEngineId(normalizeAdeShortEngineId(first)) : undefined;
+			if (verb === 'history' || verb === 'stop') {
+				const current = accessor.get(IStorageService).get('aexus.ade.secretary.engine', StorageScope.PROFILE);
+				const session = (await sessions.secretaries()).find(s => s.engineId === (engine ?? current ?? 'aexus-codex') && s.current);
+				if (!session) { throw Error('No current secretary conversation for this engine'); }
+				if (verb === 'history') {
+					const page = historyPage(second, third);
+					return commands.executeCommand('aexus.agentEngines.history', session.resource, page.count, page.offset);
+				}
+				await chat.cancelCurrentRequestForSession(session.resource, 'ade-cli');
+				return sessions.stop?.(session);
+			}
+			if (!['new', 'open', 'ask'].includes(verb)) { break; }
+			const entry = await (await right()).openSecretary(engine, verb === 'new');
+			if (!entry) { throw new Error('Secretary unavailable'); }
+			return verb === 'ask' ? send(chat, entry.resource, required(second, 'message'), wait) : describe(entry);
+		}
+		case 'session': {
+			const storage = accessor.get(IStorageService);
+			const identity = accessor.get(IUriIdentityService);
+			if (verb === 'refresh' || verb === 'importable') {
+				const uri = first && project(first).uri;
+				if (!uri || uri.scheme === 'file') { await sessions.fastLocalScan?.(); }
+				const hosts = new Set((uri ? [uri] : projects.projects.map(p => p.uri))
+					.filter(p => p.scheme === 'aexus-ssh').map(p => p.authority));
+				const failed: string[] = [];
+				for (const host of hosts) {
+					const result = await sessions.fastScanHost?.(host);
+					if (!result?.ok) { failed.push(host); }
+				}
+				if (failed.length) { throw new Error('Could not refresh SSH hosts: ' + failed.join(', ') + '. Use session list for cached results.'); }
+			}
+			if (['all', 'idle', 'active', 'running', 'suspended', 'waiting', 'workers', 'info'].includes(verb)) {
+				const snapshot = await sessions.getLiveStatus?.();
+				if (!snapshot && verb !== 'info') { throw new Error('Live session status is unavailable.'); }
+				const running = snapshot?.runningSessions ?? [];
+				const waiting = snapshot?.waitingSessions ?? [];
+				const active = [...running, ...waiting];
+				if (verb === 'info') {
+					const match = active.find(s => s.resource.toString() === first);
+					if (match) { return describe(match); }
+					const workers = active.filter(s => s.parentId && s.nativeId === first);
+					if (workers.length === 1) { return describe(workers[0]); }
+				} else if (verb === 'workers') {
+					const owner = required(first, 'parent URI or native ID');
+					return active.filter(s => s.parentResource?.toString() === owner || s.parentId === owner).map(describe);
+				} else {
+					let rows = verb === 'active' ? active : verb === 'running' ? running : waiting;
+					if (verb === 'all' || verb === 'idle') {
+						rows = (await sessionInventory(sessions, active)).filter(s => verb === 'all' || !s.running);
+					}
+					rows = [...rows].sort((a, b) => (b.updated ?? 0) - (a.updated ?? 0));
+					if (!first) { return rows.map(describe); }
+					const matches = rows.filter(s => s.projectUri.toString() === first || s.projectUri.fsPath === first
+						|| s.projectUri.path.split('/').pop() === first);
+					if (new Set(matches.map(s => s.projectUri.toString())).size > 1) { throw new Error('Use a full project URI.'); }
+					if (matches.length) { return matches.map(describe); }
+					const target = project(first).uri;
+					return rows.filter(s => identity.extUri.isEqual(s.projectUri, target)).map(describe);
+				}
+			}
+			const deliver = async (target: IAdeEngineSession, message: string) => {
+				if (target.engineId === 'aexus-codex' && target.externalTurn && (target.running || target.waiting)) {
+					const queued = await commands.executeCommand('aexus.agentEngines.codexQueue', target.resource, required(message, 'message'));
+					return { uri: target.resource.toString(), status: 'queued', queued };
+				}
+				return send(chat, target.resource, message, wait);
+			};
+			const all = await sessions.catalog();
+			if (verb === 'inactive') { return all.filter(s => !s.running && !s.waiting).map(describe); }
+			if (verb === 'list' || verb === 'refresh') {
+				const target = first ? project(first).uri : undefined;
+				return all.filter(s => !target || identity.extUri.isEqual(s.projectUri, target)).map(describe);
+			}
+			const find = (id: string) => {
+				const entry = all.find(s => s.resource.toString() === id);
+				if (entry) { return entry; }
+				const matches = all.filter(s => id && s.nativeId === id);
+				if (matches.length > 1) { throw new Error('Ambiguous native ID. Use a full session URI.'); }
+				if (!matches.length) { throw new Error('Unknown session. Use session refresh PROJECT or session list.'); }
+				return matches[0];
+			};
+			const selection = new AdeSessionSelection(storage);
+			const folders = new Set(projects.projects.map(p => identity.extUri.getComparisonKey(p.uri)));
+			const selected = selection.forExplorer(all, uri => navigation.showsSessions(uri)).filter(s => folders.has(identity.extUri.getComparisonKey(s.projectUri)));
+			const include = async (entry: IAdeEngineSession, parent?: IAdeEngineSession) => {
+				const folder = projects.projects.find(p => identity.extUri.isEqual(p.uri, entry.projectUri)) ?? projects.registerProject(entry.projectUri);
+				selection.add(parent ? [entry, parent] : [entry]);
+				if (folder.collapsed) { await projects.setFolderCollapsed?.(folder.uri, false); }
+			};
+			if (verb === 'importable') {
+				const target = first ? project(first).uri : undefined;
+				const visible = new Set(selected);
+				return all.filter(s => !visible.has(s) && (!target || identity.extUri.isEqual(s.projectUri, target))).map(describe);
+			}
+			if (verb === 'attach' && sessions.attach) {
+				const { uri } = project(required(first, 'project'));
+				const attached = await sessions.attach(required(second, 'engine'), required(third, 'native id'), uri);
+				await include(attached);
+				return describe(attached);
+			}
+			if (verb === 'create' || verb === 'create-child') {
+				const parent = verb === 'create-child' ? find(required(first, 'parent session URI')) : undefined;
+				const uri = parent?.projectUri ?? project(required(first, 'project')).uri;
+				const engine = normalizeAdeEngineId(normalizeAdeShortEngineId(required(second, 'engine')));
+				const created = await sessions.create(engine, uri);
+				await include(created, parent);
+				const result = third ? await sessions.rename(created, third) : undefined;
+				const entry = { ...created, label: third?.trim() || created.label, titlePending: result === 'pending' };
+				if (parent) {
+					const tree = new AdeSessionTree([...selected, parent, entry], storage, identity);
+					tree.move(created.resource.toString(), parent.resource.toString(), 'inside');
+					return describePosition(tree.get(created.resource.toString()));
+				}
+				return describe(entry);
+			}
+			if (['tree', 'children', 'nest', 'unnest', 'move', 'collapse', 'expand'].includes(verb)) {
+				// Include both endpoints only after a successful move. Invalid attempts must
+				// leave the sidebar unchanged and unrelated history must never receive ranks.
+				const moving = verb === 'nest' || verb === 'unnest' || verb === 'move';
+				const source = moving ? find(first) : undefined;
+				const destination = moving && verb !== 'unnest' ? find(required(second, 'target session URI')) : undefined;
+				if (source) { selected.push(source); }
+				if (destination) { selected.push(destination); }
+				const tree = new AdeSessionTree(selected, storage, identity);
+				if (verb === 'tree') {
+					const target = first && first !== '--nested' ? project(first).uri : undefined;
+					const nestedOnly = first === '--nested' || second === '--nested';
+					return tree.rows(target).filter(({ node }) => !nestedOnly || node.parent || node.children.length)
+						.map(({ node, depth }) => describePosition(node, depth));
+				}
+				const node = tree.get(first);
+				switch (verb) {
+					case 'children': return node.children.map(child => describePosition(child));
+					case 'nest': tree.move(first, required(second, 'parent session URI'), 'inside'); break;
+					case 'unnest': tree.move(first, undefined, 'inside'); break;
+					case 'move':
+						if (third !== 'before' && third !== 'after') { throw new Error('Expected before or after'); }
+						tree.move(first, required(second, 'target session URI'), third);
+						break;
+					case 'expand':
+					case 'collapse': tree.setCollapsed(first, verb === 'collapse'); break;
+				}
+				if (source) { await include(source, destination); }
+				return describePosition(node);
+			}
+			const entry = find(first);
+			switch (verb) {
+				case 'import':
+					if (second && !identity.extUri.isEqual(project(second).uri, entry.projectUri)) {
+						throw new Error('This session belongs to a different project.');
+					}
+					await include(entry);
+					return describe(entry);
+				case 'remove':
+					selection.remove(entry.resource, true);
+					return describe(entry);
+				case 'pin':
+				case 'unpin':
+					(await right()).setPinned(entry.resource.toString(), verb === 'pin');
+					return entry.resource.toString();
+				case 'open':
+					// Keep accepting the former 'right' argument from existing scripts.
+					if (second && second !== 'main' && second !== 'right') { throw new Error('Expected main'); }
+					if (navigation.followExplorerSelection) { select(entry.projectUri); }
+					await openAgentSessionInEditor(factory, editors, entry, sessions);
+					return describe(entry);
+				case 'quota': return commands.executeCommand('aexus.agentEngines.planQuota', entry.resource, second === '--refresh');
+				case 'info': return describe(entry);
+				case 'context':
+				case 'history': {
+					const page = historyPage(second, third);
+					const history = await commands.executeCommand<{ messages: { role: string; text: string }[] }>('aexus.agentEngines.history', entry.resource, page.count, page.offset);
+					if (!history) { throw new Error('Session history unavailable.'); }
+					return { ...describe(entry), ...history };
+				}
+				case 'share-id': {
+					const destination = find(second);
+					if (entry === destination) { throw new Error('Choose two different sessions'); }
+					const reference = JSON.stringify({ uri: entry.resource.toString(), nativeId: entry.nativeId, engine: entry.engineId, host: describe(entry).host });
+					return deliver(destination, [third, reference].filter(Boolean).join('\n'));
+				}
+				case 'rename': {
+					const label = required(second, 'title').trim();
+					const result = await sessions.rename(entry, label);
+					return describe({ ...entry, label, titlePending: result === 'pending' });
+				}
+				case 'queue': return commands.executeCommand('aexus.agentEngines.codexQueue', entry.resource);
+				case 'enqueue': return commands.executeCommand('aexus.agentEngines.codexQueue', entry.resource, required(second, 'message'));
+				case 'send': return deliver(entry, second);
+				case 'relay': {
+					const destination = find(second);
+					if (entry === destination) { throw new Error('Choose two different sessions'); }
+					const history = third ? undefined : await sessions.getHistory?.(entry.resource);
+					const message = third ?? (history?.messages as { role: string; text: string }[] | undefined)?.findLast(m => m.role === 'assistant')?.text;
+					return deliver(destination, required(message, 'assistant reply'));
+				}
+				case 'stop':
+					await chat.cancelCurrentRequestForSession(entry.resource, 'ade-cli');
+					await sessions.stop?.(entry);
+					return entry.resource.toString();
+				case 'delete':
+					if (second !== '--yes') { throw new Error('Deletion requires --yes'); }
+					await sessions.delete(entry);
+					selection.remove(entry.resource);
+					return entry.resource.toString();
+			}
+		}
+	}
+	throw new Error('Unknown ADE command. Run help.');
+});

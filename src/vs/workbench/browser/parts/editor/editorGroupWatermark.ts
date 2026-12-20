@@ -3,7 +3,7 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import { $, append, clearNode, h } from '../../../../base/browser/dom.js';
+import { $, append, clearNode, getWindow, h } from '../../../../base/browser/dom.js';
 import { ActionBar, ActionsOrientation } from '../../../../base/browser/ui/actionbar/actionbar.js';
 import { BaseActionViewItem } from '../../../../base/browser/ui/actionbar/actionViewItems.js';
 import { renderIcon } from '../../../../base/browser/ui/iconLabel/iconLabels.js';
@@ -46,20 +46,6 @@ interface WatermarkEntry {
 const showChatContextKey = ContextKeyExpr.and(ContextKeyExpr.equals('chatSetupHidden', false), ContextKeyExpr.equals('chatSetupDisabledInWorkspace', false));
 const isAdeModeContextKey = WorkbenchModeContext.isEqualTo('ade');
 
-const createAdeProjectPage: WatermarkEntry = {
-	text: localize('watermark.adeCreateProjectPage', "New Project Page"),
-	id: 'workbench.action.ade.createProjectPage',
-	icon: registerIcon('watermark-ade-create-project-page', Codicon.add, localize('watermark.adeCreateProjectPageIcon', "Icon for creating an ADE Project Page in the editor watermark.")),
-	allowWithoutKeybinding: true,
-	when: { native: isAdeModeContextKey, web: isAdeModeContextKey },
-};
-const openAdeProjectPage: WatermarkEntry = {
-	text: localize('watermark.adeOpenProjectPage', "Open Project Page"),
-	id: 'workbench.action.ade.openProjectPage',
-	icon: registerIcon('watermark-ade-open-project-page', Codicon.typeHierarchySub, localize('watermark.adeOpenProjectPageIcon', "Icon for opening an ADE Project Page in the editor watermark.")),
-	allowWithoutKeybinding: true,
-	when: { native: isAdeModeContextKey, web: isAdeModeContextKey },
-};
 const addAdeProject: WatermarkEntry = {
 	text: localize('watermark.adeAddProject', "Add Project (Local / Cloud Host)"),
 	id: 'workbench.action.ade.addProjectFolder',
@@ -149,8 +135,20 @@ const otherEntries: WatermarkEntry[] = [
 ];
 
 const adeEntries: WatermarkEntry[] = [
-	createAdeProjectPage,
-	openAdeProjectPage,
+	{
+		text: localize('watermark.adeNewSession', "New Agent Session"),
+		id: 'workbench.action.ade.newSession',
+		icon: Codicon.commentDiscussion,
+		allowWithoutKeybinding: true,
+		when: { native: isAdeModeContextKey, web: isAdeModeContextKey },
+	},
+	{
+		text: localize('watermark.adeSecretary', "Open Secretary"),
+		id: 'workbench.action.ade.openSecretary',
+		icon: Codicon.sparkle,
+		allowWithoutKeybinding: true,
+		when: { native: isAdeModeContextKey, web: isAdeModeContextKey },
+	},
 	addAdeProject,
 	manageAdeCloudHosts,
 	showCommands,
@@ -214,6 +212,14 @@ export class EditorGroupWatermark extends Disposable {
 		append(container, elements.root);
 		this.shortcuts = elements.shortcuts;
 		this.toolbarContainer = elements.toolbarContainer;
+
+		const location = getWindow(container).location;
+		if (isWeb && location.hostname === '127.0.0.1' && new URLSearchParams(location.search).has('aexusSession')) {
+			const status = $('.watermark-container', { role: 'status' });
+			status.append($('span.codicon.codicon-loading.codicon-modifier-spin'), $('span', {}, localize('openingCloudSession', "Opening remote session…")));
+			this.shortcuts.parentElement!.replaceWith(status);
+			return;
+		}
 
 		this._register(this.instantiationService.createInstance(MenuWorkbenchToolBar, this.toolbarContainer, MenuId.EditorGroupWatermarkToolbar, {
 			hiddenItemStrategy: HiddenItemStrategy.NoHide,

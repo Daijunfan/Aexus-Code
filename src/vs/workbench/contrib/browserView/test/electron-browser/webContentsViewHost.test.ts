@@ -43,7 +43,7 @@ suite('WebContentsViewHost', () => {
 		const instantiationService = store.add(new TestInstantiationService());
 		instantiationService.stub(ILogService, new NullLogService());
 		instantiationService.stub(IKeybindingService, new MockKeybindingService());
-		const host = store.add(instantiationService.createInstance(WebContentsViewHost, mainWindow, () => { }));
+		const host = store.add(instantiationService.createInstance(WebContentsViewHost, mainWindow, () => { }, undefined));
 
 		host.setModel(model);
 		host.setVisible(true);
@@ -84,7 +84,7 @@ suite('WebContentsViewHost', () => {
 		const instantiationService = store.add(new TestInstantiationService());
 		instantiationService.stub(ILogService, new NullLogService());
 		instantiationService.stub(IKeybindingService, new MockKeybindingService());
-		const host = store.add(instantiationService.createInstance(WebContentsViewHost, mainWindow, () => { }));
+		const host = store.add(instantiationService.createInstance(WebContentsViewHost, mainWindow, () => { }, undefined));
 
 		host.setModel(model);
 		host.setVisible(true);
@@ -98,5 +98,42 @@ suite('WebContentsViewHost', () => {
 			beforeFrame: [true, false],
 			visibleAfterFrame: false,
 		});
+	});
+
+	test('keeps page visible when ignoreNotificationToasts is true and a notification toast overlaps', () => {
+		let visible = false;
+		const model = upcastPartial<IBrowserViewModel>({
+			url: 'https://example.test',
+			error: undefined,
+			screenshot: undefined,
+			focused: false,
+			get visible() { return visible; },
+			onDidChangeVisibility: Event.None,
+			onDidKeyCommand: Event.None,
+			onDidNavigate: Event.None,
+			onDidChangeLoadingState: Event.None,
+			onWillDispose: Event.None,
+			setVisible: async (value: boolean) => { visible = value; },
+			captureScreenshot: () => new Promise<VSBuffer>(() => { }),
+		});
+		const instantiationService = store.add(new TestInstantiationService());
+		instantiationService.stub(ILogService, new NullLogService());
+		instantiationService.stub(IKeybindingService, new MockKeybindingService());
+
+		const container = mainWindow.document.createElement('div');
+		Object.assign(container.style, { position: 'fixed', left: '0px', top: '0px', width: '400px', height: '400px' });
+		const toast = mainWindow.document.createElement('div');
+		toast.className = 'notification-toast-container';
+		Object.assign(toast.style, { position: 'fixed', left: '200px', top: '200px', width: '200px', height: '100px', zIndex: '2000' });
+		mainWindow.document.body.append(container, toast);
+		store.add({ dispose: () => { container.remove(); toast.remove(); } });
+
+		const host = store.add(instantiationService.createInstance(WebContentsViewHost, mainWindow, () => { }, { ignoreNotificationToasts: true }));
+		host.onContainerCreated(container);
+		host.setModel(model);
+		host.setVisible(true);
+
+		assert.strictEqual(visible, true);
+		assert.strictEqual(host.pauseElement.classList.contains('visible'), false);
 	});
 });

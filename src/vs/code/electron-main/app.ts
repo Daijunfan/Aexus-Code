@@ -28,6 +28,8 @@ import { Client as MessagePortClient } from '../../base/parts/ipc/electron-main/
 import { Server as NodeIPCServer } from '../../base/parts/ipc/node/ipc.net.js';
 import { IProxyAuthService, ProxyAuthService } from '../../platform/native/electron-main/auth.js';
 import { localize } from '../../nls.js';
+import { AEXUS_BOT_CHANNEL_NAME } from '../../platform/aexusBot/common/aexusBot.js';
+import { AexusBotMainService } from '../../platform/aexusBot/electron-main/aexusBotMainService.js';
 import { IBackupMainService } from '../../platform/backup/electron-main/backup.js';
 import { BackupMainService } from '../../platform/backup/electron-main/backupMainService.js';
 import { IConfigurationService } from '../../platform/configuration/common/configuration.js';
@@ -152,9 +154,7 @@ import { McpGatewayChannel } from '../../platform/mcp/node/mcpGatewayChannel.js'
 import { ADE_CLOUD_HOST_BACKEND_CHANNEL_NAME } from '../../platform/ade/common/adeCloudHosts.js';
 import { AdeCloudHostBackendChannel } from '../../platform/ade/common/adeCloudHostsIpc.js';
 import { AdeCloudHostNodeService } from '../../platform/ade/node/adeCloudHostService.js';
-import { AETHER_CHANNEL } from '../../platform/ade/common/aetherTransport.js';
-import { AetherdLauncher } from '../../platform/ade/node/aetherdLauncher.js';
-import { AetherMainChannel } from '../../platform/ade/node/aetherMainChannel.js';
+import { AntigravityHubDaemonService, IAntigravityHubDaemonService } from '../../platform/ade/node/antigravityHubDaemon.js';
 import { IWebContentExtractorService } from '../../platform/webContentExtractor/common/webContentExtractor.js';
 import { NativeWebContentExtractorService } from '../../platform/webContentExtractor/electron-main/webContentExtractorService.js';
 import { AgentNetworkFilterService, IAgentNetworkFilterService } from '../../platform/networkFilter/common/networkFilterService.js';
@@ -230,7 +230,8 @@ export class CodeApplication extends Disposable {
 	private windowsMainService: IWindowsMainService | undefined;
 	private auxiliaryWindowsMainService: IAuxiliaryWindowsMainService | undefined;
 	private nativeHostMainService: INativeHostMainService | undefined;
-	private shutdownAetherOnStartupFailure: (() => Promise<void>) | undefined;
+	private antigravityHubDaemonService: IAntigravityHubDaemonService | undefined;
+	private disposeCloudHostsOnStartupFailure: (() => void) | undefined;
 
 	constructor(
 		private readonly mainProcessNodeIpcServer: NodeIPCServer,
@@ -431,6 +432,11 @@ export class CodeApplication extends Disposable {
 		};
 
 		session.defaultSession.webRequest.onBeforeRequest((details, callback) => {
+			const agyBootstrapRedirect = this.antigravityHubDaemonService?.getBootstrapRedirect(details.url, details.resourceType);
+			if (agyBootstrapRedirect) {
+				return callback({ redirectURL: agyBootstrapRedirect });
+			}
+
 			const uri = URI.parse(details.url);
 			if (uri.scheme === Schemas.vscodeWebview) {
 				if (!isAllowedWebviewRequest(uri, details)) {
@@ -807,7 +813,7 @@ export class CodeApplication extends Disposable {
 			windows = await appInstantiationService.invokeFunction(accessor => this.openFirstWindow(accessor, initialProtocolUrls));
 			mark('code/didOpenFirstWindow');
 		} catch (error) {
-			await this.shutdownAetherOnStartupFailure?.();
+			this.disposeCloudHostsOnStartupFailure?.();
 			throw error;
 		}
 
@@ -1310,6 +1316,11 @@ export class CodeApplication extends Disposable {
 		// Menubar
 		services.set(IMenubarMainService, new SyncDescriptor(MenubarMainService));
 
+		// Persistent Antigravity Hub Daemon (survives hot updates so active sessions are not interrupted)
+		const antigravityHubDaemonService = new AntigravityHubDaemonService(this.logService);
+		this.antigravityHubDaemonService = antigravityHubDaemonService;
+		services.set(IAntigravityHubDaemonService, antigravityHubDaemonService);
+
 		// Extension Host Starter
 		services.set(IExtensionHostStarter, new SyncDescriptor(ExtensionHostStarter));
 
@@ -1462,6 +1473,10 @@ export class CodeApplication extends Disposable {
 		mainProcessElectronServer.registerChannel(ipcBrowserViewChannelName, browserViewChannel);
 		sharedProcessClient.then(client => client.registerChannel(ipcBrowserViewChannelName, browserViewChannel));
 
+		// Owned by the lifecycle shutdown joiner, which outlives channel disposal.
+		const aexusBot = accessor.get(IInstantiationService).createInstance(AexusBotMainService);
+		mainProcessElectronServer.registerChannel(AEXUS_BOT_CHANNEL_NAME, ProxyChannel.fromService(aexusBot, disposables));
+
 		// Browser View Group
 		const browserViewGroupChannel = ProxyChannel.fromService(accessor.get(IBrowserViewGroupMainService), disposables);
 		mainProcessElectronServer.registerChannel(ipcBrowserViewGroupChannelName, browserViewGroupChannel);
@@ -1539,8 +1554,6 @@ export class CodeApplication extends Disposable {
 		const mcpGatewayChannel = this._register(new McpGatewayChannel(mainProcessElectronServer, accessor.get(IMcpGatewayService), accessor.get(ILoggerMainService)));
 		mainProcessElectronServer.registerChannel(McpGatewayChannelName, mcpGatewayChannel);
 
-		// The cloud backend serves both the IDE and Engineering. Keep it alive until
-		// the Aether channel finishes draining, including during a failed startup.
 		const isCustomTestDataDir = Boolean(this.environmentMainService.args['user-data-dir'] || this.environmentMainService.args.extensionTestsPath);
 		const cloudHosts = new AdeCloudHostNodeService({
 			userDataPath: this.environmentMainService.userDataPath,
@@ -1548,25 +1561,12 @@ export class CodeApplication extends Disposable {
 			autoImportOnFirstLoad: !isCustomTestDataDir,
 			logService: this.logService,
 		});
-		let aetherChannel: AetherMainChannel | undefined;
-		let closing: Promise<void> | undefined;
-		const shutdown = () => closing ??= Promise.resolve(aetherChannel?.shutdown()).finally(() => cloudHosts.dispose());
-		const shutdownListener = Event.once(this.lifecycleMainService.onWillShutdown)(e => {
-			this.shutdownAetherOnStartupFailure = undefined;
-			e.join('aetherDaemonShutdown', shutdown());
-		});
-		this.shutdownAetherOnStartupFailure = () => {
+		const shutdownListener = Event.once(this.lifecycleMainService.onWillShutdown)(() => cloudHosts.dispose());
+		this.disposeCloudHostsOnStartupFailure = () => {
 			shutdownListener.dispose();
-			return shutdown();
+			cloudHosts.dispose();
 		};
-
-		const launcher = new AetherdLauncher({
-			executable: process.env['AETHER_EXECUTABLE'],
-			devWebDirectory: process.env['AETHER_WEB_DIR'],
-		});
-		aetherChannel = new AetherMainChannel(launcher, cloudHosts);
 		mainProcessElectronServer.registerChannel(ADE_CLOUD_HOST_BACKEND_CHANNEL_NAME, new AdeCloudHostBackendChannel(cloudHosts));
-		mainProcessElectronServer.registerChannel(AETHER_CHANNEL, aetherChannel);
 
 		// Logger
 		const loggerChannel = this._register(new LoggerChannel(accessor.get(ILoggerMainService)));
@@ -1580,6 +1580,9 @@ export class CodeApplication extends Disposable {
 		// Extension Host Starter
 		const extensionHostStarterChannel = ProxyChannel.fromService(accessor.get(IExtensionHostStarter), disposables);
 		mainProcessElectronServer.registerChannel(ipcExtensionHostStarterChannelName, extensionHostStarterChannel);
+
+		const antigravityHubChannel = ProxyChannel.fromService(accessor.get(IAntigravityHubDaemonService), disposables);
+		mainProcessElectronServer.registerChannel('antigravityHub', antigravityHubChannel);
 
 		// Utility Process Worker
 		const utilityProcessWorkerChannel = ProxyChannel.fromService(accessor.get(IUtilityProcessWorkerMainService), disposables);

@@ -26,10 +26,17 @@ export class ChatErrorContentPart extends Disposable implements IChatContentPart
 	) {
 		super();
 
-		this.domNode = this._register(new ChatErrorWidget(kind, content, renderer)).domNode;
+		if (errorDetails.kind === 'info' && errorDetails.steeringMessage !== undefined) {
+			this.domNode = $('.chat-codex-steered', undefined, errorDetails.steeringMessage);
+		} else {
+			this.domNode = this._register(new ChatErrorWidget(kind, content, renderer)).domNode;
+		}
 	}
 
 	hasSameContent(other: IChatRendererContent): boolean {
+		if (other.kind === 'info' && this.errorDetails.kind === 'info') {
+			return other.steeringMessage === this.errorDetails.steeringMessage;
+		}
 		return other.kind === this.errorDetails.kind;
 	}
 }

@@ -53,42 +53,43 @@ import { IView } from '../../../../base/browser/ui/grid/grid.js';
 import { createInstantHoverDelegate } from '../../../../base/browser/ui/hover/hoverDelegateFactory.js';
 import { IBaseActionViewItemOptions } from '../../../../base/browser/ui/actionbar/actionViewItems.js';
 import { IHoverDelegate } from '../../../../base/browser/ui/hover/hoverDelegate.js';
-import { CommandsRegistry, ICommandService } from '../../../../platform/commands/common/commands.js';
+import { CommandsRegistry } from '../../../../platform/commands/common/commands.js';
 import { safeIntl } from '../../../../base/common/date.js';
 import { IsCompactTitleBarContext, TitleBarVisibleContext } from '../../../common/contextkeys.js';
 import { ServiceCollection } from '../../../../platform/instantiation/common/serviceCollection.js';
 import { WORKBENCH_MENU_MOTION_CLASS, workbenchMenuCloseAnimation } from '../../actions/menuMotion.js';
-import { Radio } from '../../../../base/browser/ui/radio/radio.js';
-import { IWorkbenchModeService } from '../../../services/workbenchMode/common/workbenchMode.js';
-import { isDark } from '../../../../platform/theme/common/theme.js';
+import { IWorkViewService } from '../../../services/workView/common/workView.js';
 import {
 	AEXUS_TOGGLE_COLOR_THEME_COMMAND_ID,
-	createAexusThemeToggleIconSvg,
 	toggleAexusColorTheme,
 } from './aexusThemeToggle.js';
 
-const AEXUS_TITLEBAR_SVG_NS = 'http://www.w3.org/2000/svg';
-
-/**
- * Creates a crisp 16x16 vector Cloud icon for the 1-click Titlebar Cloud Hosts button.
- */
-export function createAexusCloudHostsIconSvg(): SVGSVGElement {
-	const svg = document.createElementNS(AEXUS_TITLEBAR_SVG_NS, 'svg');
-	svg.setAttribute('viewBox', '0 0 18 18');
-	svg.setAttribute('width', '16');
-	svg.setAttribute('height', '16');
-	svg.setAttribute('fill', 'none');
-	svg.setAttribute('stroke', 'currentColor');
-	svg.setAttribute('stroke-width', '1.45');
-	svg.setAttribute('stroke-linecap', 'round');
-	svg.setAttribute('stroke-linejoin', 'round');
-	svg.setAttribute('aria-hidden', 'true');
-
-	const cloud = document.createElementNS(AEXUS_TITLEBAR_SVG_NS, 'path');
-	cloud.setAttribute('d', 'M5.4 13.75h7.35a3.05 3.05 0 0 0 .45-6.06A4.55 4.55 0 0 0 4.4 6.55a2.95 2.95 0 0 0 1 7.2Z');
-	svg.appendChild(cloud);
-
-	return svg;
+export function createWorkspaceViewSwitch(parent: HTMLElement, service: IWorkViewService): IDisposable {
+	const store = new DisposableStore();
+	const tabs = append(parent, $('.aexus-view-mode-switch', { role: 'tablist', 'aria-label': localize('workspaceView', "Workspace View") }));
+	const buttons: HTMLButtonElement[] = [];
+	for (const view of ['build', 'work'] as const) {
+		const button = append(tabs, $<HTMLButtonElement>('button.aexus-view-mode-btn', {
+			type: 'button', role: 'tab', 'data-view-mode': view,
+		}, view === 'build' ? 'Build' : 'Work'));
+		buttons.push(button);
+		const update = () => {
+			const selected = service.activeView === view;
+			button.setAttribute('aria-selected', String(selected));
+			button.tabIndex = selected ? 0 : -1;
+		};
+		update();
+		store.add(service.onDidChangeView(update));
+		store.add(addDisposableListener(button, EventType.CLICK, () => service.setActiveView(view)));
+		store.add(addDisposableListener(button, EventType.KEY_DOWN, event => {
+			if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+				EventHelper.stop(event, true);
+				service.setActiveView(view === 'build' ? 'work' : 'build');
+				buttons[view === 'build' ? 1 : 0].focus();
+			}
+		}));
+	}
+	return store;
 }
 
 export interface ITitleVariable {
@@ -325,6 +326,8 @@ export class BrowserTitlebarPart extends Part implements ITitlebarPart {
 	private lastLayoutDimensions: Dimension | undefined;
 
 	private actionToolBar!: WorkbenchToolBar;
+	private workViewService?: IWorkViewService;
+	private readonly actionOverflow = { maxItems: 12, exempted: [GLOBAL_ACTIVITY_ID, ...EDITOR_CORE_NAVIGATION_COMMANDS] };
 	private readonly actionToolBarDisposable = this._register(new DisposableStore());
 	private readonly editorActionsChangeDisposable = this._register(new DisposableStore());
 	private actionToolBarElement!: HTMLElement;
@@ -366,7 +369,7 @@ export class BrowserTitlebarPart extends Part implements ITitlebarPart {
 		@IBrowserWorkbenchEnvironmentService protected readonly environmentService: IBrowserWorkbenchEnvironmentService,
 		@IInstantiationService instantiationService: IInstantiationService,
 		@IThemeService themeService: IThemeService,
-		@IStorageService private readonly storageService: IStorageService,
+		@IStorageService storageService: IStorageService,
 		@IWorkbenchLayoutService layoutService: IWorkbenchLayoutService,
 		@IContextKeyService protected readonly contextKeyService: IContextKeyService,
 		@IHostService private readonly hostService: IHostService,
@@ -374,7 +377,6 @@ export class BrowserTitlebarPart extends Part implements ITitlebarPart {
 		@IMenuService private readonly menuService: IMenuService,
 		@IKeybindingService private readonly keybindingService: IKeybindingService,
 		@IActionViewItemService private readonly actionViewItemService: IActionViewItemService,
-		@IWorkbenchModeService private readonly workbenchModeService: IWorkbenchModeService,
 	) {
 		super(id, { hasTitle: false }, themeService, storageService, layoutService);
 
@@ -589,71 +591,15 @@ export class BrowserTitlebarPart extends Part implements ITitlebarPart {
 				hoverDelegate: this.hoverDelegate,
 				telemetrySource: 'projectNavigation',
 			}));
-		}
 
-		if (!this.isAuxiliary && hasCustomTitlebar(this.configurationService, this.titleBarStyle)) {
-			const initialMode = this.workbenchModeService.mode;
-			const modeSelector = this._register(new Radio({
-				className: 'segmented',
-				ariaLabel: localize('workbenchMode', "Development Environment"),
-				hoverDelegate: this.hoverDelegate,
-				items: [
-					{ text: localize('ideMode', "IDE"), ariaLabel: localize('ideMode', "IDE"), tooltip: localize('ideModeDescription', "Integrated Development Environment"), isActive: initialMode === 'ide' },
-					{ text: localize('adeMode', "ADE"), ariaLabel: localize('adeMode', "ADE"), tooltip: localize('adeModeDescription', "Agent Development Environment"), isActive: initialMode === 'ade' }
-				]
-			}));
-			this._register(modeSelector.onDidSelect(index => this.workbenchModeService.setMode(index === 0 ? 'ide' : 'ade')));
-			this._register(this.workbenchModeService.onDidChangeMode(mode => {
-				modeSelector.domNode.dataset.mode = mode;
-				modeSelector.setActiveItem(mode === 'ide' ? 0 : 1);
-			}));
-			modeSelector.domNode.classList.add('workbench-mode-switch');
-			modeSelector.domNode.dataset.mode = initialMode;
-			const pendingDot = append(modeSelector.domNode, $('span.aexus-mode-pending-dot', {
-				'aria-hidden': 'true',
-				title: localize('aexusModePendingWork', "Agents active or awaiting input"),
-			}));
-			pendingDot.hidden = true;
-			append(this.centerContent, modeSelector.domNode);
+			const editor = this.instantiationService.invokeFunction(accessor => accessor.get(IEditorGroupsService).mainPart);
+			this._register(editor.onDidLayout(() => this.titleBarToolBarOverflowScheduler.schedule()));
 
-			const commandService = this.instantiationService.invokeFunction(accessor => {
-				try { return accessor.get(ICommandService); } catch { return undefined; }
-			});
-
-			// 1-click Light <-> Dark Color Theme toggle button
-			const themeToggleBtn = append(this.centerContent, $('button.aexus-theme-toggle-btn', {
-				type: 'button',
-			})) as HTMLButtonElement;
-
-			// 1-click Cloud Hosts Studio button (always available in both IDE and ADE modes)
-			const cloudHostsTip = localize('aexusCloudHostsManageTip', "Manage Cloud Hosts (Add / Edit / Delete)");
-			const cloudHostsBtn = append(this.centerContent, $('button.aexus-cloud-hosts-btn', {
-				type: 'button',
-				title: cloudHostsTip,
-				'aria-label': cloudHostsTip,
-			})) as HTMLButtonElement;
-			reset(cloudHostsBtn, createAexusCloudHostsIconSvg());
-
-			const syncThemeToggleBtn = (colorTheme: IColorTheme) => {
-				const currentlyDark = isDark(colorTheme.type);
-				const tip = currentlyDark
-					? localize('aexusSwitchToLightTheme', "Switch to Light Theme")
-					: localize('aexusSwitchToDarkTheme', "Switch to Dark Theme");
-				const mode = currentlyDark ? 'dark' : 'light';
-				themeToggleBtn.dataset.themeMode = mode;
-				themeToggleBtn.title = tip;
-				themeToggleBtn.setAttribute('aria-label', tip);
-				reset(themeToggleBtn, createAexusThemeToggleIconSvg(currentlyDark));
-				cloudHostsBtn.dataset.themeMode = mode;
-			};
-			syncThemeToggleBtn(this.themeService.getColorTheme());
-			this._register(this.themeService.onDidColorThemeChange(syncThemeToggleBtn));
-			this._register(addDisposableListener(themeToggleBtn, EventType.CLICK, () => {
-				void toggleAexusColorTheme(this.themeService, this.configurationService, this.storageService);
-			}));
-			this._register(addDisposableListener(cloudHostsBtn, EventType.CLICK, () => {
-				void commandService?.executeCommand('workbench.action.aexusCloudHosts.manage');
-			}));
+			if (isNative && !this.environmentService.isSessionsWindow) {
+				this.workViewService = this.instantiationService.invokeFunction(accessor => accessor.get(IWorkViewService));
+				this._register(createWorkspaceViewSwitch(this.centerContent, this.workViewService));
+				this._register(this.workViewService.onDidChangeView(() => this.createActionToolBarMenus({})));
+			}
 		}
 
 		// Title
@@ -854,7 +800,7 @@ export class BrowserTitlebarPart extends Part implements ITitlebarPart {
 			orientation: ActionsOrientation.HORIZONTAL,
 			ariaLabel: localize('ariaLabelTitleActions', "Title actions"),
 			getKeyBinding: action => this.getKeybinding(action),
-			overflowBehavior: { maxItems: 12, exempted: [GLOBAL_ACTIVITY_ID, ...EDITOR_CORE_NAVIGATION_COMMANDS] },
+			overflowBehavior: this.actionOverflow,
 			anchorAlignmentProvider: () => AnchorAlignment.RIGHT,
 			dropdownMenuClassName: WORKBENCH_MENU_MOTION_CLASS,
 			dropdownMenuCloseAnimation: workbenchMenuCloseAnimation,
@@ -889,6 +835,13 @@ export class BrowserTitlebarPart extends Part implements ITitlebarPart {
 				);
 				actions.primary.push(...leading.primary);
 				actions.primary.push(new Separator());
+			}
+
+			// Work shares only the leading workspace actions, including in the overflow menu.
+			if (this.workViewService?.activeView === 'work') {
+				this.editorActionsChangeDisposable.clear();
+				this.actionToolBar.setActions(prepareActions(actions.primary), []);
+				return;
 			}
 
 			// --- Editor Actions
@@ -1110,6 +1063,25 @@ export class BrowserTitlebarPart extends Part implements ITitlebarPart {
 	 * Hides optional title bar toolbars when showing them would push the trailing window controls off-screen (#303222).
 	 */
 	private updateTitleBarToolBarOverflow(): void {
+		if (!this.isAuxiliary && this.actionToolBar) {
+			// Keep the last Build edge while the covered editor is being laid out.
+			if (this.workViewService?.activeView !== 'work' || !this.rootContainer.style.getPropertyValue('--editor-start')) {
+				const editor = this.layoutService.getContainer(mainWindow, Parts.EDITOR_PART);
+				const edge = editor?.getBoundingClientRect().left ?? 0;
+				const start = this.preventZoom ? edge * getZoomFactor(mainWindow) : edge;
+				this.rootContainer.style.setProperty('--editor-start', `${start}px`);
+			}
+
+			// Reserve the mode switch and native window controls before fitting toolbar actions.
+			const available = this.rootContainer.clientWidth - this.centerContent.offsetLeft - (this.rightContent.offsetWidth - this.actionToolBarElement.offsetWidth);
+			// Keep room for the two leading actions, the settings gear and overflow.
+			const maxItems = Math.max(this.workViewService ? 4 : 1, Math.min(12, Math.floor((available - 128) / 28)));
+			if (maxItems !== this.actionOverflow.maxItems) {
+				this.actionOverflow.maxItems = maxItems;
+				this.createActionToolBarMenus({});
+			}
+		}
+
 		const centerAdjacentToolBarElement = this.centerAdjacentToolBarElement?.classList.contains('has-no-actions') ? undefined : this.centerAdjacentToolBarElement;
 		const updateToolBarElement = this.updateToolBarElement?.classList.contains('has-no-actions') ? undefined : this.updateToolBarElement;
 
@@ -1186,9 +1158,8 @@ export class MainBrowserTitlebarPart extends BrowserTitlebarPart {
 		@IMenuService menuService: IMenuService,
 		@IKeybindingService keybindingService: IKeybindingService,
 		@IActionViewItemService actionViewItemService: IActionViewItemService,
-		@IWorkbenchModeService workbenchModeService: IWorkbenchModeService,
 	) {
-		super(Parts.TITLEBAR_PART, mainWindow, editorGroupService.mainPart, contextMenuService, configurationService, environmentService, instantiationService, themeService, storageService, layoutService, contextKeyService, hostService, editorService, menuService, keybindingService, actionViewItemService, workbenchModeService);
+		super(Parts.TITLEBAR_PART, mainWindow, editorGroupService.mainPart, contextMenuService, configurationService, environmentService, instantiationService, themeService, storageService, layoutService, contextKeyService, hostService, editorService, menuService, keybindingService, actionViewItemService);
 	}
 }
 
@@ -1223,10 +1194,9 @@ export class AuxiliaryBrowserTitlebarPart extends BrowserTitlebarPart implements
 		@IMenuService menuService: IMenuService,
 		@IKeybindingService keybindingService: IKeybindingService,
 		@IActionViewItemService actionViewItemService: IActionViewItemService,
-		@IWorkbenchModeService workbenchModeService: IWorkbenchModeService,
 	) {
 		const id = AuxiliaryBrowserTitlebarPart.COUNTER++;
-		super(`workbench.parts.auxiliaryTitle.${id}`, getWindow(container), editorGroupsContainer, contextMenuService, configurationService, environmentService, instantiationService, themeService, storageService, layoutService, contextKeyService, hostService, editorService, menuService, keybindingService, actionViewItemService, workbenchModeService);
+		super(`workbench.parts.auxiliaryTitle.${id}`, getWindow(container), editorGroupsContainer, contextMenuService, configurationService, environmentService, instantiationService, themeService, storageService, layoutService, contextKeyService, hostService, editorService, menuService, keybindingService, actionViewItemService);
 	}
 
 	override get preventZoom(): boolean {

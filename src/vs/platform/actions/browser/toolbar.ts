@@ -3,7 +3,8 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import { addDisposableListener, getWindow } from '../../../base/browser/dom.js';
+import { addDisposableListener, getWindow, sharedMutationObserver } from '../../../base/browser/dom.js';
+import { getPickerAnchor } from '../../../base/browser/ui/contextview/contextview.js';
 import { StandardMouseEvent } from '../../../base/browser/mouseEvent.js';
 import { IToolBarOptions, ToggleMenuAction, ToolBar } from '../../../base/browser/ui/toolbar/toolbar.js';
 import { IAction, Separator, SubmenuAction, toAction, WorkbenchActionExecutedClassification, WorkbenchActionExecutedEvent } from '../../../base/common/actions.js';
@@ -12,7 +13,7 @@ import { intersection } from '../../../base/common/collections.js';
 import { BugIndicatingError } from '../../../base/common/errors.js';
 import { Emitter } from '../../../base/common/event.js';
 import { Iterable } from '../../../base/common/iterator.js';
-import { DisposableStore } from '../../../base/common/lifecycle.js';
+import { DisposableStore, MutableDisposable } from '../../../base/common/lifecycle.js';
 import { localize } from '../../../nls.js';
 import { createActionViewItem, getActionBarActions } from './menuEntryActionViewItem.js';
 import { IMenu, IMenuActionOptions, IMenuService, MenuId, MenuItemAction, SubmenuItemAction } from '../common/actions.js';
@@ -362,6 +363,7 @@ export class MenuWorkbenchToolBar extends WorkbenchToolBar {
 	private readonly _onDidChangeMenuItems = this._store.add(new Emitter<this>());
 	get onDidChangeMenuItems() { return this._onDidChangeMenuItems.event; }
 
+	private readonly _deferredRefresh = this._store.add(new MutableDisposable<DisposableStore>());
 	private readonly _menu: IMenu;
 	private readonly _menuOptions: IMenuActionOptions | undefined;
 	private readonly _toolbarOptions: IToolBarRenderOptions | undefined;
@@ -403,9 +405,20 @@ export class MenuWorkbenchToolBar extends WorkbenchToolBar {
 		// update logic
 		this._menu = this._store.add(menuService.createMenu(menuId, contextKeyService, { emitEventsForSubmenuChanges: true, eventDebounceDelay: options?.eventDebounceDelay }));
 
-		this._store.add(this._menu.onDidChange(() => {
+		const update = () => {
 			this._updateToolbar();
 			this._onDidChangeMenuItems.fire(this);
+		};
+		this._store.add(this._menu.onDidChange(() => {
+			// A pending menu update after switching sessions must not dispose
+			// the dropdown that the user just opened.
+			const open = getPickerAnchor(container) && this.getElement().querySelector('[aria-expanded="true"]');
+			if (!open) { update(); return; }
+			if (this._deferredRefresh.value) { return; }
+			const pending = this._deferredRefresh.value = new DisposableStore();
+			pending.add(sharedMutationObserver.observe(open, pending, { attributes: true, attributeFilter: ['aria-expanded'] })(() => {
+				if (open.getAttribute('aria-expanded') !== 'true') { update(); }
+			}));
 		}));
 
 		this._store.add(actionViewService.onDidChange(e => {
@@ -417,6 +430,7 @@ export class MenuWorkbenchToolBar extends WorkbenchToolBar {
 	}
 
 	private _updateToolbar(): void {
+		this._deferredRefresh.clear();
 		const { primary, secondary } = getActionBarActions(
 			this._menu.getActions(this._menuOptions),
 			this._toolbarOptions?.primaryGroup,

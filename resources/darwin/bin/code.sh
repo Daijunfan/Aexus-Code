@@ -31,6 +31,10 @@ fi
 CONTENTS="$APP_PATH/Contents"
 ELECTRON="$CONTENTS/MacOS/@@NAME@@"
 CLI="$CONTENTS/Resources/app/out/cli.js"
+if [ "${1:-}" = "ade" ]; then
+	shift
+	CLI="$CONTENTS/Resources/app/extensions/aexus-agents/bin/ade.cjs"
+fi
 export VSCODE_NODE_OPTIONS=$NODE_OPTIONS
 export VSCODE_NODE_REPL_EXTERNAL_MODULE=$NODE_REPL_EXTERNAL_MODULE
 unset NODE_OPTIONS

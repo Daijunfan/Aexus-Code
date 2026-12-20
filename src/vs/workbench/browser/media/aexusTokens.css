@@ -368,7 +368,7 @@
 
 .monaco-workbench.vs svg .ade-llm-openai-ink,
 .monaco-workbench.hc-light svg .ade-llm-openai-ink {
-	fill: #047857;
+	fill: #000000;
 }
 
 .monaco-workbench.vs svg .ade-llm-anthropic-ink,
@@ -508,7 +508,7 @@
 }
 
 .monaco-workbench.hc-light svg .ade-llm-openai-ink {
-	fill: #064e3b;
+	fill: #000000;
 }
 
 .monaco-workbench.hc-light svg .ade-llm-anthropic-ink {

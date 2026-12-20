@@ -18,6 +18,13 @@
 
 .monaco-workbench .part.sidebar > .title {
 	background-color: var(--vscode-sideBarTitle-background);
+	container: sidebar-title / inline-size;
+}
+
+@container sidebar-title (max-width: 235px) {
+	.monaco-workbench .part.sidebar > .title > .title-actions .action-item {
+		margin-right: 1px;
+	}
 }
 
 .monaco-workbench .part.sidebar > .title > .title-label {

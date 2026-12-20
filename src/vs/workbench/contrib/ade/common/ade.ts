@@ -6,12 +6,12 @@
 import { Event } from '../../../../base/common/event.js';
 import { URI } from '../../../../base/common/uri.js';
 import { ADE_REGISTERED_ENGINES } from '../../../../platform/ade/common/adeModels.js';
+import { RawContextKey } from '../../../../platform/contextkey/common/contextkey.js';
 import { IEditorOptions } from '../../../../platform/editor/common/editor.js';
 import { createDecorator } from '../../../../platform/instantiation/common/instantiation.js';
 import { EditorInput } from '../../../common/editor/editorInput.js';
 import { WorkbenchModeViewContainers } from '../../../services/workbenchMode/common/workbenchMode.js';
 
-export type AdeSessionPhase = 'unstarted' | 'starting' | 'started';
 export function formatLevelLabel(level: number): string { return `L${Math.max(1, Math.floor(level))}`; }
 export interface IAdeWorkspaceFolder {
 	readonly folder_id: string;
@@ -23,25 +23,17 @@ export interface IAdeWorkspaceFolder {
 	readonly created_at: number;
 	readonly updated_at: number;
 }
-export interface IAdeProjectSnapshot { readonly meta: {readonly project_id: string}; }
-
-export type AdeAgentStatus = 'idle' | 'working' | 'pending';
 
 export const ADE_PROJECTS_VIEW_ID = 'workbench.ade.projects';
 export const ADE_INSPECTOR_CONTAINER_ID = WorkbenchModeViewContainers.adeInspector;
 export const ADE_ACTIVE_SESSIONS_VIEW_ID = 'workbench.ade.activeSessions';
 export const ADE_SESSION_SCHEME = 'aexus-agent';
-export const ADE_PROJECT_SCHEME = 'ade-project';
 export const ADE_CLOUD_HOSTS_SCHEME = 'aexus-cloud-hosts';
 
 export const ADE_ADD_PROJECT_FOLDER_COMMAND_ID = 'workbench.action.ade.addProjectFolder';
 export const ADE_REMOVE_PROJECT_COMMAND_ID = 'workbench.action.ade.removeProjectFolder';
 export const ADE_DELETE_PROJECT_COMMAND_ID = 'workbench.action.ade.deleteProjectFolder';
 export const ADE_RENAME_PROJECT_COMMAND_ID = 'workbench.action.ade.renameProjectFolder';
-export const ADE_CREATE_PROJECT_PAGE_COMMAND_ID = 'workbench.action.ade.createProjectPage';
-export const ADE_OPEN_PROJECT_PAGE_COMMAND_ID = 'workbench.action.ade.openProjectPage';
-export const ADE_RENAME_PROJECT_PAGE_COMMAND_ID = 'workbench.action.ade.renameProjectPage';
-export const ADE_DELETE_PROJECT_PAGE_COMMAND_ID = 'workbench.action.ade.deleteProjectPage';
 export const ADE_CLOUD_HOSTS_MANAGE_COMMAND_ID = 'workbench.action.aexusCloudHosts.manage';
 export const ADE_ADD_CLOUD_PROJECT_COMMAND_ID = 'workbench.action.aexusCloudHosts.addProject';
 export const ADE_IMPORT_VSCODE_CLOUD_HOSTS_COMMAND_ID = 'workbench.action.aexusCloudHosts.importFromVSCode';
@@ -138,22 +130,6 @@ export function parseAdeEmployeeSessionUri(uri: URI | undefined): {
 	};
 }
 
-export function buildAdeProjectEditorUri(projectId: string): URI {
-	return URI.from({
-		scheme: ADE_PROJECT_SCHEME,
-		authority: projectId,
-		path: '/',
-	});
-}
-
-export function parseAdeProjectEditorUri(uri: URI | undefined): string | undefined {
-	if (!uri || uri.scheme !== ADE_PROJECT_SCHEME) {
-		return undefined;
-	}
-	const id = (uri.authority || uri.path.replace(/^\/+/, '')).trim();
-	return id || undefined;
-}
-
 /**
  * Workspace Folder item in ADE mode (supports both local `file://` and remote `aexus-ssh://` folders).
  */
@@ -165,100 +141,42 @@ export interface IAdeProject {
 	readonly collapsed?: boolean;
 }
 
-/**
- * Project Page item mounted under a Workspace Folder (1 Folder -> 0..N Project Pages, no upper cap).
- */
-export interface IAdeProjectPageItem {
-	readonly projectId: string;
-	readonly folderId: string;
-	readonly folderUri: URI;
-	readonly name: string;
-	readonly sortOrder: number;
-	readonly createdAt: number;
-	readonly updatedAt: number;
-}
-
 export interface IAdeSession {
 	readonly engineId: string;
 	readonly resource: URI;
 }
 
-export interface IAdeAgent {
-	readonly id: string;
-	readonly projectId: string;
-	readonly parentId?: string;
-	readonly projectUri: URI;
-	readonly worktreePath?: string;
-	readonly label: string;
-	readonly level: number;
-	readonly isTopRole: boolean;
-	readonly roleSummary: string;
-	readonly host: string;
-	readonly engine: string;
-	readonly model: string;
-	readonly effort: string;
-	readonly sessionPhase: AdeSessionPhase;
-	readonly sessionStarted: boolean;
-	readonly status?: AdeAgentStatus;
-	readonly unread?: boolean;
-	readonly session: IAdeSession;
-}
-
+export const AdeProjectFocusedContext = new RawContextKey<boolean>('aexusAdeProjectFocused', false);
 export const IAdeProjectsService = createDecorator<IAdeProjectsService>('adeProjectsService');
 
-export type AdeProjectsChangeKind = 'order' | 'selection';
+export type AdeProjectsChangeKind = 'order' | 'selection' | 'workspace';
 
 export interface IAdeProjectsService {
 	readonly _serviceBrand: undefined;
-	whenReady(): Promise<void>;
 
 	readonly folders: readonly IAdeWorkspaceFolder[];
 	/** Workspace folders registered in ADE mode (compatible with terminal & workbenchMode consumers). */
 	readonly projects: readonly IAdeProject[];
-	/** All Project pages across workspace folders. */
-	readonly projectPages: readonly IAdeProjectPageItem[];
-	readonly agents: readonly IAdeAgent[];
 
 	readonly selectedProject: IAdeProject | undefined;
-	readonly selectedProjectPageId: string | undefined;
-	readonly selectedAgentId: string | undefined;
+	readonly focusedProject?: IAdeProject;
+	focusProject?(uri?: URI): void;
 	readonly onDidChange: Event<AdeProjectsChangeKind | void>;
 
 	getProjectName(projectUri: URI): string;
-	getProjectPagesForFolder(folderUri: URI): readonly IAdeProjectPageItem[];
-	getProjectPage(projectId: string): IAdeProjectPageItem | undefined;
-	getFolderForProjectPage(projectId: string): IAdeProject | undefined;
-	allBoundSessionUris(): ReadonlySet<string>;
 
 	registerProject(uri: URI, name?: string): IAdeProject;
 	registerWorkspaceFolderAsync?(uri: URI, name?: string): Promise<IAdeProject>;
 	migrateCloudHostAlias?(oldAlias: string, newAlias: string): Promise<number> | number;
 	unregisterProject(uri: URI): void;
-	removeProject(uri: URI): readonly IAdeAgent[];
+	removeProject(uri: URI): void;
 	removeWorkspaceFolderAsync?(uri: URI): Promise<void>;
 	moveProjectFolder(sourceUri: URI, targetUri: URI | undefined, after: boolean): void;
 	setFolderCollapsed?(folderUri: URI, collapsed: boolean): Promise<void>;
 	runWithSuppressedWorkspaceSync?<T>(fn: () => Promise<T>): Promise<T>;
 	ensureCatalogPersisted?(): void;
 
-	createProjectPage(folderUri: URI, name?: string): Promise<IAdeProjectSnapshot>;
-	renameProjectPage(projectId: string, name: string): Promise<void>;
-	reorderProjectPage(projectId: string, targetProjectId: string | undefined, after: boolean): Promise<void>;
-	deleteProjectPage(projectId: string): Promise<void>;
-	refreshCatalog(): Promise<void>;
-
 	selectProject(resource: URI): void;
-	selectProjectPage(projectId: string | undefined): void;
-	selectAgent(id: string | undefined, projectId?: string): void;
-	getAgent(id: string, projectId?: string): IAdeAgent | undefined;
-	markRead(id: string, projectId?: string): void;
-	setAgentStatus(id: string, status: AdeAgentStatus, unread?: boolean, projectId?: string): void;
-	syncSessionItem(resource: URI, update: { readonly label?: string; readonly status?: AdeAgentStatus }, isActiveInEditor?: boolean): void;
-}
-
-export interface IAdeProjectOpenOptions {
-	readonly side?: boolean;
-	readonly preferExistingGroup?: boolean;
 }
 
 export const IAdeEditorService = createDecorator<IAdeEditorService>('adeEditorService');
@@ -266,16 +184,8 @@ export const IAdeEditorService = createDecorator<IAdeEditorService>('adeEditorSe
 export interface IAdeEditorService {
 	readonly _serviceBrand: undefined;
 	readonly activeEditor: EditorInput | undefined;
-	getActiveProjectPageId(): string | undefined;
 	getActiveFolderUri(): URI | undefined;
-	getAgentIdForEditor?(editor: EditorInput | undefined): string | undefined;
-	getAgentForEditor?(editor: EditorInput | undefined): { readonly projectId: string; readonly agentId: string } | undefined;
-	isSessionActive(resource: URI): boolean;
-	openProjectPage(projectId: string, options?: IAdeProjectOpenOptions): Promise<void>;
-	closeProjectPageEditors(projectId: string): Promise<void>;
-	openAgent(id: string, options?: { readonly projectId?: string; readonly side?: boolean }): Promise<void>;
 	openCloudHosts?(hostIdOrAlias?: string, options?: { readonly side?: boolean }): Promise<void>;
-	closeAgents(agents: readonly IAdeAgent[]): Promise<void>;
 	openFile(resource: URI, projectUriOrAgentId?: URI | string, options?: IEditorOptions): Promise<void>;
 	openDiff(original: URI, modified: URI, label?: string, projectUri?: URI, options?: IEditorOptions): Promise<void>;
 }

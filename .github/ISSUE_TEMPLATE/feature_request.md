@@ -1,6 +1,6 @@
 ---
 name: Feature Request
-about: Propose a new capability for ADE Project Pages, 45 ade_* CLIs, Cloud Hosts, or Coding Agent adapters
+about: Propose a new capability for ADE workspaces, Cloud Hosts, or Coding Agent adapters
 title: "[Feature]: "
 labels: enhancement
 ---
@@ -9,11 +9,10 @@ labels: enhancement
 Describe the developer workflow bottleneck this feature solves.
 
 ## Proposed Solution
-Describe the desired UX, `ade_*` CLI behavior, or canvas orchestration workflow.
+Describe the desired workspace or session behavior.
 
 ## Category
-- [ ] ADE Project Pages & Bidirectional Canvas
-- [ ] Ticket Bus, Departments & Shared Whiteboards (`ade_*` CLIs)
+- [ ] ADE workspaces and Git worktrees
 - [ ] 4-Quadrant Cross-Host Storage & SSH Cloud Hosts (`aexus-ssh://`)
 - [ ] Native Coding Agent Engine Adapter (8 BYO-CLI Engines)
 - [ ] IDE Mirror Symmetry / Chat Streaming UX

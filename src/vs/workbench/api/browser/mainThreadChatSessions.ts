@@ -4,6 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { raceCancellationError } from '../../../base/common/async.js';
+import { decodeBase64 } from '../../../base/common/buffer.js';
 import { CancellationToken } from '../../../base/common/cancellation.js';
 import { isCancellationError } from '../../../base/common/errors.js';
 import { Emitter } from '../../../base/common/event.js';
@@ -141,8 +142,19 @@ export class ObservableChatSession extends Disposable implements IChatSession {
 		this.history = history.map(turn => {
 			if (turn.type === 'request') {
 				const variables = turn.variableData?.variables.map(v => {
-					const entry = { ...v, value: revive(v.value) };
-					return entry as IChatRequestVariableEntry;
+					const value: unknown = revive(v.value);
+					// Keep image bytes compact in IPC. Rehydrate into the same image
+					// variable used by paste, preview, copy and edit.
+					if (v.id.startsWith('aexus-image:')) {
+						if (URI.isUri(value)) {
+							return { id: v.id, name: v.name, kind: 'image', value: undefined, references: [{ kind: 'reference', reference: value }] } satisfies IChatRequestVariableEntry;
+						}
+						const image = typeof value === 'string' && /^data:(image\/[a-z0-9.+-]+);base64,/i.exec(value);
+						if (image) {
+							return { id: v.id, name: v.name, kind: 'image', mimeType: image[1], isPasted: true, value: decodeBase64(value.slice(image[0].length)).buffer } satisfies IChatRequestVariableEntry;
+						}
+					}
+					return { ...v, value } as IChatRequestVariableEntry;
 				});
 				return {
 					type: 'request' as const, prompt: turn.prompt, participant: turn.participant, command: turn.command,

@@ -3,7 +3,9 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
+import { raceTimeout } from '../../../../base/common/async.js';
 import { CancellationToken } from '../../../../base/common/cancellation.js';
+import { Schemas } from '../../../../base/common/network.js';
 import { CancellationError, isCancellationError, onUnexpectedExternalError } from '../../../../base/common/errors.js';
 import { FuzzyScore } from '../../../../base/common/filters.js';
 import { DisposableStore, IDisposable, isDisposable } from '../../../../base/common/lifecycle.js';
@@ -287,6 +289,11 @@ export async function provideSuggestionItems(
 		onCompletionList(_snippetSuggestSupport, list, sw);
 	})();
 
+	const isChatInput = model.uri.scheme === Schemas.vscodeChatInput;
+	const chatProviderBudgetMs = isChatInput
+		? (context.triggerCharacter === '/' || (position.lineNumber === 1 && /^\s*\//.test(model.getLineContent(1).slice(0, position.column - 1))) ? 300 : 1500)
+		: 0;
+
 	// add suggestions from contributed providers - providers are ordered in groups of
 	// equal score and once a group produces a result the process stops
 	// get provider groups, always add snippet suggestion provider
@@ -308,7 +315,10 @@ export async function provideSuggestionItems(
 			}
 			try {
 				const sw = new StopWatch();
-				const list = await provider.provideCompletionItems(model, position, context, token);
+				const raw = provider.provideCompletionItems(model, position, context, token);
+				const list = chatProviderBudgetMs > 0
+					? await raceTimeout(Promise.resolve(raw), chatProviderBudgetMs)
+					: await raw;
 				didAddResult = onCompletionList(provider, list, sw) || didAddResult;
 			} catch (err) {
 				onUnexpectedExternalError(err);

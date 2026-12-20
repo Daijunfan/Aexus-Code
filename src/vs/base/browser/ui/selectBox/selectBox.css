@@ -4,6 +4,8 @@
  *--------------------------------------------------------------------------------------------*/
 
 .monaco-select-box {
+	appearance: none;
+	-webkit-appearance: none;
 	width: 100%;
 	cursor: pointer;
 	border-radius: var(--vscode-cornerRadius-small);

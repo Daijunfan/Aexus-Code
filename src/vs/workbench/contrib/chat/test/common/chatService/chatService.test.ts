@@ -1445,6 +1445,52 @@ suite('ChatService', () => {
 		await active.data.responseCompletePromise;
 	});
 
+	test('retains a contributed session between queued turns after the sidebar switches away', async () => {
+		const type = 'aexus-codex';
+		const uri = URI.from({ scheme: type, path: '/background-queue' });
+		const sessions = new MockChatSessionsService();
+		testDisposables.add(sessions.registerChatSessionContentProvider(type, {
+			provideChatSessionContent: async resource => ({ sessionResource: resource, history: [], onWillDispose: Event.None, dispose() { } }),
+		}));
+		instantiationService.stub(IChatSessionsService, sessions);
+		const turns: string[] = [];
+		const firstStarted = new DeferredPromise<void>();
+		const release = new DeferredPromise<void>();
+		testDisposables.add(chatAgentService.registerAgent(type, { ...getAgentData(type), isDefault: true }));
+		testDisposables.add(chatAgentService.registerAgentImplementation(type, {
+			async invoke(request) {
+				turns.push(request.message);
+				if (turns.length === 1) { firstStarted.complete(); await release.p; }
+				return {};
+			},
+		}));
+		const service = createChatService();
+		instantiationService.stub(IChatService, service);
+		const ref = await service.acquireOrLoadSession(uri, ChatAgentLocation.Chat, CancellationToken.None);
+		assert.ok(ref);
+		testDisposables.add(ref);
+		const sent = await service.sendRequest(uri, 'first', { agentIdSilent: type });
+		ChatSendResult.assertSent(sent);
+		await firstStarted.p;
+		const next = await service.sendRequest(uri, 'second', { agentIdSilent: type, queue: ChatRequestQueueKind.Queued });
+		const tail = await service.sendRequest(uri, 'third', { agentIdSilent: type, queue: ChatRequestQueueKind.Queued });
+		assert.ok(ChatSendResult.isQueued(next) && ChatSendResult.isQueued(tail));
+		assert.deepStrictEqual(ref.object.getPendingRequests().map(r => r.request.message.text), ['second', 'third']);
+		ref.dispose();
+		await service.waitForModelDisposals();
+		assert.ok(service.getSession(uri));
+		release.complete();
+		await sent.data.responseCompletePromise;
+		for (const item of [next, tail]) {
+			const response = await item.deferred;
+			ChatSendResult.assertSent(response);
+			await response.data.responseCompletePromise;
+		}
+		assert.deepStrictEqual(turns, ['first', 'second', 'third']);
+		await service.waitForModelDisposals();
+		assert.strictEqual(service.getSession(uri), undefined);
+	});
+
 	test('acquireExistingSession keeps model alive for steering request after refs released', async () => {
 		const testService = createChatService();
 		const modelRef = startSessionModel(testService);
@@ -2982,6 +3028,8 @@ suite('ChatService', () => {
 				const pendingPresentation = { isSystemInitiated: pending.request.isSystemInitiated, label: pending.request.systemInitiatedLabel };
 
 				if (reject) {
+					// Rejection requires both the session's own participant and the fallback to be unavailable.
+					instantiationService.stub(IChatAgentService, 'getAgent', () => undefined);
 					instantiationService.stub(IChatAgentService, 'getDefaultAgent', () => undefined);
 				}
 				await service.sendPendingRequestImmediately(sessionResource, pending.request.id);
@@ -4492,7 +4540,7 @@ suite('ChatService', () => {
 		const testService = createChatService();
 
 		// Create a session with non-trivial content to track
-		const ref = testService.startNewLocalSession(ChatAgentLocation.Chat);
+		let ref: IChatModelReference | undefined = testService.startNewLocalSession(ChatAgentLocation.Chat);
 		let model: ChatModel | undefined = ref.object as ChatModel;
 		const sessionResource = model.sessionResource;
 		model.addRequest({ parts: [], text: 'a request' }, { variables: [] }, 0);
@@ -4502,6 +4550,7 @@ suite('ChatService', () => {
 
 		// Dispose the reference and clear the local strong reference
 		ref.dispose();
+		ref = undefined;
 		model = undefined;
 		await testService.waitForModelDisposals();
 
@@ -4514,7 +4563,9 @@ suite('ChatService', () => {
 
 		// Force GC and check weak ref
 		if (typeof globalThis.gc === 'function') {
-			globalThis.gc();
+			// A new WeakRef keeps its target alive through the current job.
+			await timeout(0);
+			await globalThis.gc({ type: 'major', execution: 'async' });
 			// After GC, the weak reference should be cleared
 			assert.strictEqual(weakModel.deref(), undefined, 'Model should be GC\'d after all references released');
 		}

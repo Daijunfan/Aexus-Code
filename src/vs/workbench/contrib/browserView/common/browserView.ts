@@ -438,11 +438,12 @@ export interface IBrowserViewWorkbenchService {
 	createBrowserView(options: IBrowserViewWorkbenchCreateOptions, editorOpenOptions?: IBrowserViewEditorOpenOptions): Promise<BrowserEditorInput>;
 
 	/**
-	 * Creates an unlisted user-owned ephemeral view for embedding outside the browser editor.
+	 * Creates an unlisted user-owned view for embedding outside the browser editor.
+	 * Defaults to an ephemeral session unless `options.session` is provided.
 	 * When `networkOwner` is given, the view uses the network resolved for that owner, and
 	 * fails rather than load from the local network when it cannot use that network.
 	 */
-	createExternalBrowserView(initialUrl: string, openSource?: IntegratedBrowserOpenSource, networkOwner?: IBrowserViewOwner): Promise<IBrowserViewModel>;
+	createExternalBrowserView(initialUrl: string, openSource?: IntegratedBrowserOpenSource, networkOwner?: IBrowserViewOwner, options?: IExternalBrowserViewOptions): Promise<IBrowserViewModel>;
 
 	/**
 	 * Get an existing browser view for the given ID, or create a new one if it doesn't exist.
@@ -459,6 +460,11 @@ export interface IBrowserViewWorkbenchService {
 	 * Clear all storage data for the current workspace browser session
 	 */
 	clearWorkspaceStorage(): Promise<void>;
+}
+
+export interface IExternalBrowserViewOptions {
+	readonly session?: IBrowserViewSessionOptions;
+	readonly backgroundThrottling?: boolean;
 }
 
 export const IBrowserViewCDPService = createDecorator<IBrowserViewCDPService>('browserViewCDPService');

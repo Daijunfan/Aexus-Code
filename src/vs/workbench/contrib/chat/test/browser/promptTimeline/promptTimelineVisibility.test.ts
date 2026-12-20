@@ -4,6 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import assert from 'assert';
+import { URI } from '../../../../../../base/common/uri.js';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../../base/test/common/utils.js';
 import { TestConfigurationService } from '../../../../../../platform/configuration/test/common/testConfigurationService.js';
 import { IChatWidget } from '../../../browser/chat.js';
@@ -17,6 +18,16 @@ suite('PromptTimeline visibility', () => {
 	function widget(location: ChatAgentLocation, rendersInputOnTop: boolean): IChatWidget {
 		return { location, rendersInputOnTop } as unknown as IChatWidget;
 	}
+
+	test('a saved preference cannot re-enable the fallback prompt overlay in an Aexus session', () => {
+		const configuration = new TestConfigurationService({
+			[PROMPT_TIMELINE_STICKY_SCROLL_SETTING]: true,
+			[ChatConfiguration.ExperimentalStickyScrollEnabled]: false,
+		});
+		const chat = widget(ChatAgentLocation.Chat, false);
+		Object.defineProperty(chat, 'viewModel', { value: { sessionResource: URI.parse('aexus-claude:/history') } });
+		assert.strictEqual(isStickyPromptHeaderShown(chat, configuration), false);
+	});
 
 	test('is shown only for enabled transcript hosts that render their input below the transcript', () => {
 		const enabled = new TestConfigurationService({

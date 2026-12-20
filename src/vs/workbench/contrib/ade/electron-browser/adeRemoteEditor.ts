@@ -1,0 +1,622 @@
+/*---------------------------------------------------------------------------------------------
+ *  Copyright (c) Microsoft Corporation. All rights reserved.
+ *  Licensed under the MIT License. See License.txt in the project root for license information.
+ *--------------------------------------------------------------------------------------------*/
+
+import { getZoomFactor, onDidChangeZoomLevel } from '../../../../base/browser/browser.js';
+import { $, append, Dimension, getWindow } from '../../../../base/browser/dom.js';
+import { CancellationToken } from '../../../../base/common/cancellation.js';
+import { Codicon } from '../../../../base/common/codicons.js';
+import { Disposable, DisposableStore, IReference, ReferenceCollection, toDisposable } from '../../../../base/common/lifecycle.js';
+import { URI } from '../../../../base/common/uri.js';
+import { generateUuid } from '../../../../base/common/uuid.js';
+import { localize, localize2 } from '../../../../nls.js';
+import { Action2, MenuId, registerAction2 } from '../../../../platform/actions/common/actions.js';
+import { BrowserViewStorageScope } from '../../../../platform/browserView/common/browserView.js';
+import { CommandsRegistry, ICommandService } from '../../../../platform/commands/common/commands.js';
+import { IEditorOptions } from '../../../../platform/editor/common/editor.js';
+import { SyncDescriptor } from '../../../../platform/instantiation/common/descriptors.js';
+import { IInstantiationService, ServicesAccessor } from '../../../../platform/instantiation/common/instantiation.js';
+import { INotificationService } from '../../../../platform/notification/common/notification.js';
+import { Registry } from '../../../../platform/registry/common/platform.js';
+import { IStorageService } from '../../../../platform/storage/common/storage.js';
+import { ITelemetryService } from '../../../../platform/telemetry/common/telemetry.js';
+import { IThemeService } from '../../../../platform/theme/common/themeService.js';
+import { EditorPaneDescriptor, IEditorPaneRegistry } from '../../../browser/editor.js';
+import { EditorPane } from '../../../browser/parts/editor/editorPane.js';
+import { ActiveEditorContext } from '../../../common/contextkeys.js';
+import { EditorExtensions, IEditorFactoryRegistry, IEditorOpenContext, IEditorSerializer } from '../../../common/editor.js';
+import { EditorInput } from '../../../common/editor/editorInput.js';
+import { IEditorGroup, IEditorGroupsService } from '../../../services/editor/common/editorGroupsService.js';
+import { IEditorService } from '../../../services/editor/common/editorService.js';
+import { IBrowserViewModel, IBrowserViewWorkbenchService } from '../../browserView/common/browserView.js';
+import { focusWebContentsViewContainer, WebContentsViewHost } from '../../browserView/electron-browser/webContentsViewHost.js';
+import { markRemoteNativeUnsupported } from '../browser/adeNativeEditor.js';
+import { IAdeSessionsService, isGroupOnCurrentPage } from '../browser/adeSessionsService.js';
+
+const WARM_REMOTE_VIEW_TTL_MS = 15 * 60 * 1000;
+const MAX_WARM_REMOTE_VIEWS = 6;
+const LIVENESS_CHECK_MIN_INTERVAL_MS = 5 * 1000;
+
+// Mode switches recreate editor inputs. Share the live page and SSH lease
+// between references to the same tab, including its inactive working set.
+class RemoteAgentView extends Disposable {
+	readonly created = Date.now();
+	private handle = generateUuid();
+	private model?: Promise<IBrowserViewModel>;
+	private resolvedModel?: IBrowserViewModel;
+	private connected = false;
+	private lastAliveCheckAt = 0;
+	private aliveCheckInFlight?: Promise<boolean>;
+	private modelStore = this._register(new DisposableStore());
+	private activeOwner?: { releaseSharedModel(): void };
+	private onDidInvalidateCallbacks = new Set<() => void>();
+
+	constructor(
+		private readonly request: URI,
+		@IBrowserViewWorkbenchService private readonly browser: IBrowserViewWorkbenchService,
+		@ICommandService private readonly commands: ICommandService,
+	) { super(); }
+
+	onDidInvalidate(callback: () => void) {
+		this.onDidInvalidateCallbacks.add(callback);
+		return toDisposable(() => this.onDidInvalidateCallbacks.delete(callback));
+	}
+
+	private fireDidInvalidate(): void {
+		for (const cb of [...this.onDidInvalidateCallbacks]) {
+			cb();
+		}
+	}
+
+	claimOwner(owner: { releaseSharedModel(): void }): void {
+		if (this.activeOwner && this.activeOwner !== owner) {
+			this.activeOwner.releaseSharedModel();
+		}
+		this.activeOwner = owner;
+	}
+
+	releaseOwner(owner: { releaseSharedModel(): void }): boolean {
+		if (this.activeOwner && this.activeOwner !== owner) {
+			return false;
+		}
+		this.activeOwner = undefined;
+		return true;
+	}
+
+	getConnectedModel(): IBrowserViewModel | undefined {
+		if (!this.connected || !this.resolvedModel || this.resolvedModel.error) {
+			return undefined;
+		}
+		return this.resolvedModel;
+	}
+
+	async verifyAlive(force = false): Promise<boolean> {
+		if (!this.connected || !this.resolvedModel || this.resolvedModel.error) {
+			return false;
+		}
+		const now = Date.now();
+		if (!force && now - this.lastAliveCheckAt < LIVENESS_CHECK_MIN_INTERVAL_MS) {
+			return true;
+		}
+		if (this.aliveCheckInFlight) {
+			return this.aliveCheckInFlight;
+		}
+		const handle = this.handle;
+		const check = this.commands.executeCommand<boolean>('_aexus.isRemoteViewAlive', handle)
+			.then(alive => {
+				const ok = alive !== false;
+				if (this.handle === handle) {
+					if (ok) {
+						this.lastAliveCheckAt = Date.now();
+					} else {
+						this.resetConnection();
+					}
+				}
+				return ok;
+			})
+			.catch(() => true)
+			.finally(() => {
+				if (this.aliveCheckInFlight === check) {
+					this.aliveCheckInFlight = undefined;
+				}
+			});
+		this.aliveCheckInFlight = check;
+		return check;
+	}
+
+	private resetConnection(): void {
+		this.activeOwner?.releaseSharedModel();
+		this.connected = false;
+		this.resolvedModel = undefined;
+		this.lastAliveCheckAt = 0;
+		this.aliveCheckInFlight = undefined;
+		this.model = undefined;
+		this.modelStore.clear();
+		this.handle = generateUuid();
+		this.fireDidInvalidate();
+	}
+
+	reload(): Promise<IBrowserViewModel> {
+		this.resetConnection();
+		return this.getModel();
+	}
+
+	async getModel(): Promise<IBrowserViewModel> {
+		if (this.model) {
+			if (!this.connected) {
+				return this.model;
+			}
+			const alive = await this.verifyAlive();
+			if (!alive) {
+				this.resetConnection();
+			} else {
+				try {
+					const existing = await this.model;
+					if (!existing.error) {
+						return existing;
+					}
+					this.resetConnection();
+				} catch {
+					this.resetConnection();
+				}
+			}
+		}
+		return this.model ??= this.connect().then(model => {
+			this.connected = true;
+			this.resolvedModel = model;
+			this.lastAliveCheckAt = Date.now();
+			this.modelStore.add(model.onWillDispose(() => {
+				if (this.model) {
+					this.connected = false;
+					this.resolvedModel = undefined;
+					this.lastAliveCheckAt = 0;
+					this.model = undefined;
+					this.fireDidInvalidate();
+				}
+			}));
+			return model;
+		}).catch(error => { this.resetConnection(); throw error; });
+	}
+
+	private async connect(): Promise<IBrowserViewModel> {
+		const handle = this.handle;
+		const endpoint = await this.commands.executeCommand<string>('_aexus.acquireRemoteView', this.request.authority.slice('aexus+'.length), handle);
+		this.modelStore.add(toDisposable(() => { void this.commands.executeCommand('_aexus.releaseRemoteView', handle); }));
+		if (!endpoint) { throw new Error(localize('noRemote', "Remote workspace unavailable.")); }
+		const url = new URL(endpoint);
+		url.searchParams.set('folder', this.request.path);
+		url.searchParams.set('aexusSession', this.request.query);
+		if (this.request.fragment) { url.searchParams.set('conversation', this.request.fragment); }
+		if (this._store.isDisposed) { throw new Error('Closed remote session'); }
+		return this.modelStore.add(await this.browser.createExternalBrowserView(url.href, undefined, undefined, {
+			session: { scope: BrowserViewStorageScope.Workspace, affinity: 'aexus-remote-agent' },
+			backgroundThrottling: false,
+		}));
+	}
+}
+
+const remoteViews = new class extends ReferenceCollection<RemoteAgentView> {
+	protected createReferencedObject(_key: string, request: URI, instantiation: IInstantiationService): RemoteAgentView {
+		return instantiation.createInstance(RemoteAgentView, request);
+	}
+
+	protected destroyReferencedObject(_key: string, view: RemoteAgentView): void {
+		view.dispose();
+	}
+}();
+
+interface IWarmRemoteViewEntry {
+	readonly ref: IReference<RemoteAgentView>;
+	readonly timer: ReturnType<typeof setTimeout>;
+	readonly invalidateListener: ReturnType<RemoteAgentView['onDidInvalidate']>;
+}
+
+const warmRemoteViews = new Map<string, IWarmRemoteViewEntry>();
+
+function evictWarmRemoteView(key: string): void {
+	const entry = warmRemoteViews.get(key);
+	if (!entry) { return; }
+	warmRemoteViews.delete(key);
+	clearTimeout(entry.timer);
+	entry.invalidateListener.dispose();
+	entry.ref.dispose();
+}
+
+function parkWarmRemoteView(key: string, request: URI, instantiation: IInstantiationService): void {
+	evictWarmRemoteView(key);
+	const ref = remoteViews.acquire(key, request, instantiation);
+	const timer = setTimeout(() => evictWarmRemoteView(key), WARM_REMOTE_VIEW_TTL_MS);
+	const invalidateListener = ref.object.onDidInvalidate(() => evictWarmRemoteView(key));
+	warmRemoteViews.set(key, { ref, timer, invalidateListener });
+	while (warmRemoteViews.size > MAX_WARM_REMOTE_VIEWS) {
+		const oldestKey = warmRemoteViews.keys().next().value;
+		if (oldestKey === undefined) { break; }
+		evictWarmRemoteView(oldestKey);
+	}
+}
+
+const prewarmedRemoteHosts = new Set<string>();
+function scheduleRemoteHostPrewarm(alias: string, commands: ICommandService): void {
+	if (!alias || prewarmedRemoteHosts.has(alias)) { return; }
+	prewarmedRemoteHosts.add(alias);
+	setTimeout(() => {
+		void commands.executeCommand('_aexus.prewarmRemoteHost', alias).catch(() => {
+			prewarmedRemoteHosts.delete(alias);
+		});
+	}, 400);
+}
+
+class RemoteAgentInput extends EditorInput {
+	static readonly ID = 'workbench.input.adeRemote';
+	override readonly typeId = RemoteAgentInput.ID;
+	private readonly viewKey: string;
+	private readonly view;
+	get draftCreated(): number { return this.view.object.created; }
+	readonly resource: URI;
+
+	constructor(
+		readonly request: URI,
+		readonly sessionResource: URI | undefined,
+		readonly label: string | undefined,
+		draftId: string | undefined,
+		@IAdeSessionsService private readonly sessions: IAdeSessionsService,
+		@IInstantiationService private readonly instantiation: IInstantiationService,
+	) {
+		super();
+		this.resource = request.fragment ? request : request.with({ fragment: draftId || generateUuid() });
+		this.viewKey = (request.fragment ? 'session:' : 'draft:') + this.resource.toString();
+		this.view = this._register(this.retainForModeSwitch());
+		// Claim any parked warm reference now that this live editor owns a reference.
+		evictWarmRemoteView(this.viewKey);
+		if (sessions.onDidRenameSession && sessionResource) {
+			this._register(sessions.onDidRenameSession(e => {
+				if (e.resource.toString() === sessionResource.toString()) { this._onDidChangeLabel.fire(); }
+			}));
+		}
+	}
+
+	override dispose(): void {
+		if (this.view.object.getConnectedModel()) {
+			// Park a short-lived warm reference before releasing this tab's reference so
+			// closing and reopening a remote session reattaches instantly without cold boot.
+			parkWarmRemoteView(this.viewKey, this.request, this.instantiation);
+		}
+		super.dispose();
+	}
+
+	override matches(other: EditorInput): boolean {
+		return other instanceof RemoteAgentInput && this.viewKey === other.viewKey;
+	}
+
+	override getName(): string {
+		return (this.sessionResource && this.sessions.getSessionTitle?.(this.sessionResource)) || this.label || this.sessions.getEngineName('aexus-' + this.request.query);
+	}
+
+	override getDescription(): string { return this.request.authority.slice('aexus+'.length); }
+	override getIcon() { return this.sessions.getIcon('aexus-' + this.request.query); }
+
+	retainForModeSwitch() {
+		return remoteViews.acquire(this.viewKey, this.request, this.instantiation);
+	}
+
+	getConnectedModel(): IBrowserViewModel | undefined {
+		return this.view.object.getConnectedModel();
+	}
+
+	verifyAlive(force = false): Promise<boolean> {
+		return this.view.object.verifyAlive(force);
+	}
+
+	getModel(): Promise<IBrowserViewModel> {
+		return this.view.object.getModel();
+	}
+
+	reload(): Promise<IBrowserViewModel> {
+		return this.view.object.reload();
+	}
+
+	claimOwner(owner: { releaseSharedModel(): void }): void {
+		this.view.object.claimOwner(owner);
+	}
+
+	releaseOwner(owner: { releaseSharedModel(): void }): boolean {
+		return this.view.object.releaseOwner(owner);
+	}
+}
+
+class RemoteAgentPane extends EditorPane {
+	static readonly ID = 'workbench.editor.adeRemote';
+	private container!: HTMLElement;
+	private loadingOverlay!: HTMLElement;
+	private loadingText!: HTMLElement;
+	private host!: WebContentsViewHost;
+	private model?: IBrowserViewModel;
+	private currentInput?: RemoteAgentInput;
+	private attachVersion = 0;
+	private layoutRafHandle: number | undefined;
+
+	constructor(group: IEditorGroup,
+		@ITelemetryService telemetry: ITelemetryService,
+		@IThemeService theme: IThemeService,
+		@IStorageService storage: IStorageService,
+		@IInstantiationService private readonly instantiation: IInstantiationService,
+		@INotificationService private readonly notifications: INotificationService,
+	) { super(RemoteAgentPane.ID, group, telemetry, theme, storage); }
+
+	protected createEditor(parent: HTMLElement): void {
+		const root = append(parent, $('.browser-root'));
+		root.style.position = 'relative';
+		this.container = append(root, $('.browser-container', { tabIndex: 0 }));
+		this.loadingOverlay = append(root, $('.aexus-remote-loading-overlay'));
+		Object.assign(this.loadingOverlay.style, {
+			position: 'absolute',
+			inset: '0',
+			display: 'none',
+			alignItems: 'center',
+			justifyContent: 'center',
+			gap: '8px',
+			fontSize: '12px',
+			color: 'var(--vscode-descriptionForeground)',
+			backgroundColor: 'var(--vscode-editor-background)',
+			pointerEvents: 'none',
+			zIndex: '2',
+		});
+		const spinner = append(this.loadingOverlay, $('span.codicon.codicon-loading.codicon-modifier-spin'));
+		spinner.style.fontSize = '14px';
+		this.loadingText = append(this.loadingOverlay, $('span'));
+		this._register(onDidChangeZoomLevel(id => {
+			if (id === this.group.windowId) { this.layoutView(); }
+		}));
+		this.host = this._register(this.instantiation.createInstance(
+			WebContentsViewHost,
+			getWindow(parent),
+			() => focusWebContentsViewContainer(this.container),
+			{
+				ignoreNotificationToasts: true,
+				pauseHeading: localize('remoteSession.overlayPauseHeading', "Paused while Notification Center is open"),
+				pauseDetail: localize('remoteSession.overlayPauseDetail', "Close the notification center to return to the session."),
+			}
+		));
+		const placeholder = append(this.container, $('.browser-placeholder-contents'));
+		placeholder.append(this.host.screenshotElement, this.host.pauseElement);
+		this.host.onContainerCreated(this.container);
+		const win = getWindow(parent);
+		if (typeof win.ResizeObserver === 'function') {
+			const observer = new win.ResizeObserver(() => {
+				if (this.model && this.isVisible()) {
+					this.layoutView();
+				}
+			});
+			observer.observe(this.container);
+			this._register(toDisposable(() => observer.disconnect()));
+		}
+	}
+
+	private setLoadingState(visible: boolean, hostAlias?: string): void {
+		if (!this.loadingOverlay) { return; }
+		if (visible) {
+			this.loadingText.textContent = hostAlias
+				? localize('connectingRemoteHost', "Connecting to {0}...", hostAlias)
+				: localize('connectingRemote', "Connecting to remote session...");
+			this.loadingOverlay.style.display = 'flex';
+		} else {
+			this.loadingOverlay.style.display = 'none';
+		}
+	}
+
+	private cancelPendingLayout(): void {
+		if (this.layoutRafHandle !== undefined) {
+			this.window.cancelAnimationFrame(this.layoutRafHandle);
+			this.layoutRafHandle = undefined;
+		}
+	}
+
+	releaseSharedModel(): void {
+		this.attachVersion++;
+		this.cancelPendingLayout();
+		this.setLoadingState(false);
+		this.model = undefined;
+		this.host.setVisible(false, true);
+		this.host.setModel(undefined);
+	}
+
+	reload(): void {
+		if (this.currentInput && this.isVisible()) {
+			void this.attachInput(this.currentInput, CancellationToken.None, true);
+		}
+	}
+
+	private async attachInput(input: RemoteAgentInput, token: CancellationToken, forceReload = false): Promise<void> {
+		const version = ++this.attachVersion;
+		const fastModel = !forceReload ? input.getConnectedModel() : undefined;
+		if (fastModel && !token.isCancellationRequested && this.input === input && !input.isDisposed() && this.isVisible()) {
+			// Synchronous fast path: reveal already-live WebContentsView with 0ms delay,
+			// then verify SSH liveness asynchronously in the background.
+			this.setLoadingState(false);
+			input.claimOwner(this);
+			this.model = fastModel;
+			this.host.setModel(fastModel);
+			this.layoutView();
+			this.host.setVisible(true);
+			void input.verifyAlive().then(alive => {
+				if (!alive && version === this.attachVersion && this.input === input && !input.isDisposed() && this.isVisible()) {
+					void this.attachInput(input, CancellationToken.None, true);
+				}
+			});
+			return;
+		}
+		this.setLoadingState(true, input.getDescription());
+		let model: IBrowserViewModel;
+		try {
+			model = await (forceReload ? input.reload() : input.getModel());
+		} catch (error) {
+			if (version !== this.attachVersion || token.isCancellationRequested || this.input !== input || input.isDisposed()) { return; }
+			this.setLoadingState(false);
+			const message = error instanceof Error ? error.message : String(error);
+			if (/not installed|not supported|windows/i.test(message)) {
+				markRemoteNativeUnsupported(input.request.authority.slice('aexus+'.length));
+			}
+			if (input.sessionResource) {
+				// Gracefully fall back to Aexus Code's built-in ChatEditorInput when a remote
+				// host lacks aexus-code-server (e.g. Windows or plain SSH hosts) instead of
+				// leaving a blank broken tab.
+				const { ChatEditorInput } = await import('../../chat/browser/widgetHosts/editor/chatEditorInput.js');
+				if (version !== this.attachVersion || token.isCancellationRequested || input.isDisposed()) { return; }
+				const index = this.group.getIndexOfEditor(input);
+				const replacement = this.instantiation.createInstance(ChatEditorInput, input.sessionResource, { title: { preferred: input.getName() } });
+				await this.group.openEditor(replacement, { pinned: true, index: index >= 0 ? index : undefined });
+				await this.group.closeEditor(input, { preserveFocus: true });
+				return;
+			}
+			this.notifications.error(message);
+			return;
+		}
+		if (version !== this.attachVersion || token.isCancellationRequested || this.input !== input || input.isDisposed() || !this.isVisible()) {
+			this.setLoadingState(false);
+			return;
+		}
+		this.setLoadingState(false);
+		input.claimOwner(this);
+		this.model = model;
+		this.host.setModel(model);
+		this.layoutView();
+		this.host.setVisible(true);
+	}
+
+	override async setInput(input: RemoteAgentInput, options: IEditorOptions | undefined, context: IEditorOpenContext, token: CancellationToken): Promise<void> {
+		await super.setInput(input, options, context, token);
+		if (this.currentInput && this.currentInput !== input) {
+			if (this.currentInput.releaseOwner(this)) { this.releaseSharedModel(); }
+		}
+		this.currentInput = input;
+		if (this.isVisible()) {
+			await this.attachInput(input, token);
+		}
+	}
+
+	override clearInput(): void {
+		this.attachVersion++;
+		this.cancelPendingLayout();
+		this.setLoadingState(false);
+		const input = this.currentInput;
+		this.currentInput = undefined;
+		if (input?.releaseOwner(this)) {
+			this.releaseSharedModel();
+		} else {
+			this.model = undefined;
+		}
+		super.clearInput();
+	}
+
+	protected override setEditorVisible(visible: boolean): void {
+		super.setEditorVisible(visible);
+		if (visible) {
+			if (this.currentInput) {
+				// Reveal live WebContentsView immediately via fast path, with background SSH liveness verification.
+				void this.attachInput(this.currentInput, CancellationToken.None);
+			} else {
+				this.host?.setVisible(true, false);
+			}
+		} else {
+			this.attachVersion++;
+			this.cancelPendingLayout();
+			this.setLoadingState(false);
+			if (!this.currentInput || this.currentInput.releaseOwner(this)) {
+				this.host?.setVisible(false, true);
+			}
+		}
+	}
+
+	override focus(): void { this.host.tryFocus(); }
+
+	layout(size: Dimension): void {
+		this.container.style.width = size.width + 'px';
+		this.container.style.height = size.height + 'px';
+		this.layoutView();
+	}
+
+	private layoutView(retries = 3): void {
+		if (!this.model) { return; }
+		this.cancelPendingLayout();
+		const { x, y, width, height } = this.container.getBoundingClientRect();
+		if (width <= 0 || height <= 0) {
+			if (retries > 0 && this.isVisible()) {
+				this.layoutRafHandle = this.window.requestAnimationFrame(() => {
+					this.layoutRafHandle = undefined;
+					this.layoutView(retries - 1);
+				});
+			}
+			return;
+		}
+		void this.model.layout({ windowId: this.group.windowId, x, y, width, height, zoomFactor: getZoomFactor(this.window), cornerRadius: 0 });
+		this.host.layout();
+	}
+
+	override dispose(): void {
+		this.cancelPendingLayout();
+		this.setLoadingState(false);
+		super.dispose();
+	}
+}
+
+class RemoteAgentSerializer implements IEditorSerializer {
+	canSerialize(input: EditorInput): boolean { return input instanceof RemoteAgentInput; }
+	serialize(input: RemoteAgentInput): string {
+		return JSON.stringify({ request: input.request, session: input.sessionResource, label: input.label, draftId: input.request.fragment ? undefined : input.resource.fragment });
+	}
+	deserialize(instantiation: IInstantiationService, value: string): EditorInput | undefined {
+		const data = JSON.parse(value);
+		const request = URI.revive(data.request);
+		if (request?.scheme !== 'aexus-native' || !request.authority.startsWith('aexus+')) { return; }
+		const alias = request.authority.slice('aexus+'.length);
+		instantiation.invokeFunction(accessor => scheduleRemoteHostPrewarm(alias, accessor.get(ICommandService)));
+		return instantiation.createInstance(RemoteAgentInput, request, URI.revive(data.session), data.label, data.draftId);
+	}
+}
+
+Registry.as<IEditorPaneRegistry>(EditorExtensions.EditorPane).registerEditorPane(
+	EditorPaneDescriptor.create(RemoteAgentPane, RemoteAgentPane.ID, localize('remoteAgent', "Remote session")),
+	[new SyncDescriptor(RemoteAgentInput)]
+);
+Registry.as<IEditorFactoryRegistry>(EditorExtensions.EditorFactory).registerEditorSerializer(RemoteAgentInput.ID, RemoteAgentSerializer);
+
+registerAction2(class ReloadRemoteAgentSessionAction extends Action2 {
+	constructor() {
+		super({
+			id: 'aexus.remoteAgent.reload',
+			title: localize2('reloadRemoteSession', "Reload Remote Session"),
+			icon: Codicon.refresh,
+			menu: {
+				id: MenuId.EditorTitle,
+				group: 'navigation',
+				order: 0,
+				when: ActiveEditorContext.isEqualTo(RemoteAgentPane.ID),
+			},
+		});
+	}
+
+	run(accessor: ServicesAccessor): void {
+		const pane = accessor.get(IEditorService).activeEditorPane;
+		if (pane instanceof RemoteAgentPane) {
+			pane.reload();
+		}
+	}
+});
+
+CommandsRegistry.registerCommand('_aexus.openRemoteTab', async (accessor, request: URI, session?: URI, label?: string) => {
+	const editors = accessor.get(IEditorService);
+	const groups = accessor.get(IEditorGroupsService);
+	const matchesRemote = (e: EditorInput): e is RemoteAgentInput => e instanceof RemoteAgentInput
+		&& (session ? e.sessionResource?.toString() === session.toString() : !!request.fragment && e.request.toString() === request.toString());
+	for (const group of groups.groups) {
+		if (!isGroupOnCurrentPage(group)) { continue; }
+		const previous = group.editors.find(matchesRemote);
+		if (previous) {
+			await group.openEditor(previous, { pinned: true });
+			return;
+		}
+	}
+	const input = accessor.get(IInstantiationService).createInstance(RemoteAgentInput, request, session, label, undefined);
+	await editors.openEditor(input, { pinned: true });
+});

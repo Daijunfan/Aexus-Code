@@ -135,13 +135,6 @@
 	margin: 0;
 }
 
-.monaco-workbench .ade-projects-tree.file-icon-themable-tree.align-icons-and-twisties .monaco-tl-twistie:not(.force-twistie):not(.collapsible),
-.monaco-workbench .ade-projects-tree.file-icon-themable-tree .align-icon-with-twisty .monaco-tl-twistie:not(.force-twistie):not(.collapsible),
-.monaco-workbench .ade-projects-tree.file-icon-themable-tree.hide-arrows .monaco-tl-twistie:not(.force-twistie) {
-	width: 16px !important;
-	padding-right: 6px !important;
-}
-
 .monaco-workbench .ade-tree-row {
 	display: flex;
 	align-items: center;

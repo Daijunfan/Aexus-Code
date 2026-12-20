@@ -427,7 +427,8 @@ export class Menubar extends Disposable {
 				if (
 					this.windowsMainService.getWindowCount() === 0 || 	// allow to quit when no more windows are open
 					!!BrowserWindow.getFocusedWindow() ||				// allow to quit when window has focus (fix for https://github.com/microsoft/vscode/issues/39191)
-					lastActiveWindow?.win?.isMinimized()				// allow to quit when window has no focus but is minimized (https://github.com/microsoft/vscode/issues/63000)
+					lastActiveWindow?.win?.isMinimized() ||			// minimized window (https://github.com/microsoft/vscode/issues/63000)
+					this.windowsMainService.getWindows().every(w => !w.win?.isVisible()) // hidden windows still count as open on macOS
 				) {
 					const confirmed = await this.confirmBeforeQuit(event);
 					if (confirmed) {

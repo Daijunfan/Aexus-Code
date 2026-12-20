@@ -19,13 +19,17 @@ export const ProjectForwardContext = new RawContextKey<boolean>('aexusIdeProject
 export const IProjectNavigationService = createDecorator<IProjectNavigationService>('projectNavigationService');
 
 export interface IProjectNavigationService {
+	followExplorerSelection: boolean;
+	showsSessions(resource: URI): boolean;
+	setShowSessions(resource: URI, show: boolean): void;
+	readonly onDidChangeContents: Event<URI>;
 	readonly _serviceBrand: undefined;
 	readonly focusedProject: IWorkspaceFolder | undefined;
 	readonly selectedProject: IWorkspaceFolder | undefined;
 	readonly onDidChangeSelectedProject: Event<IWorkspaceFolder | undefined>;
 	readonly codingAgentProjects: ReadonlyMap<string, URI>;
 	readonly onDidBindCodingAgentProject: Event<{ extensionId: string; project: URI }>;
-	bindCodingAgentProject(extensionId: string): void;
+	bindCodingAgentProject(extensionId: string, projectUri?: URI): void;
 	selectProject(resource: URI): void;
 	readonly onDidChangeProject: Event<IWorkspaceFolder | undefined>;
 	readonly orderedProjects: readonly IWorkspaceFolder[];
@@ -39,6 +43,23 @@ export interface IProjectNavigationService {
 
 export class ProjectNavigationService extends Disposable implements IProjectNavigationService {
 	declare readonly _serviceBrand: undefined;
+	followExplorerSelection = true;
+	private readonly contentsEmitter = this._register(new Emitter<URI>());
+	readonly onDidChangeContents = this.contentsEmitter.event;
+
+	private contentsKey(resource: URI): string {
+		return 'aexus.projectSessions.' + this.uriIdentityService.extUri.getComparisonKey(resource);
+	}
+
+	showsSessions(resource: URI): boolean {
+		return this.storageService.getBoolean(this.contentsKey(resource), StorageScope.WORKSPACE, false);
+	}
+
+	setShowSessions(resource: URI, show: boolean): void {
+		this.storageService.store(this.contentsKey(resource), show, StorageScope.WORKSPACE, StorageTarget.MACHINE);
+		this.contentsEmitter.fire(resource);
+	}
+
 	private focusedResource: URI | undefined;
 	private selectedResource: URI | undefined;
 	private forwardResource: URI | undefined;
@@ -138,8 +159,10 @@ export class ProjectNavigationService extends Disposable implements IProjectNavi
 		return this.focusedProject ?? this.contextService.getWorkspace().folders.find(folder => this.uriIdentityService.extUri.isEqual(folder.uri, this.selectedResource));
 	}
 
-	bindCodingAgentProject(extensionId: string): void {
-		const project = this.selectedProject;
+	bindCodingAgentProject(extensionId: string, projectUri?: URI): void {
+		const project = projectUri
+			? this.contextService.getWorkspace().folders.find(folder => this.uriIdentityService.extUri.isEqual(folder.uri, projectUri))
+			: this.selectedProject;
 		extensionId = extensionId.toLowerCase();
 		if (!project || this.uriIdentityService.extUri.isEqual(this.codingAgentProjects.get(extensionId), project.uri)) { return; }
 		this.codingAgentProjects.set(extensionId, project.uri);

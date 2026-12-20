@@ -487,7 +487,10 @@ export class BrowserViewMainService extends Disposable implements IBrowserViewMa
 		if (hasAgentAccess) {
 			this.validateAgentStorageScope(browserSession.storageScope);
 		}
-		const view = this._createNativeBrowserView(id, options.host, options.owner, options.presentation ?? BrowserViewPresentation.Listed, browserSession, URI.revive(options.associatedResource), electronOptions);
+		const mergedElectronOptions = options.backgroundThrottling === undefined
+			? electronOptions
+			: { ...electronOptions, webPreferences: { ...electronOptions?.webPreferences, backgroundThrottling: options.backgroundThrottling } };
+		const view = this._createNativeBrowserView(id, options.host, options.owner, options.presentation ?? BrowserViewPresentation.Listed, browserSession, URI.revive(options.associatedResource), mergedElectronOptions);
 		if (options.initialAudiences) {
 			view.setAudiences(options.initialAudiences);
 		}

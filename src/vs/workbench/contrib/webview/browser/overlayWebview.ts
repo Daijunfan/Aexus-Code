@@ -14,6 +14,7 @@ import { URI } from '../../../../base/common/uri.js';
 import { generateUuid } from '../../../../base/common/uuid.js';
 import { IContextKey, IContextKeyService, IScopedContextKeyService } from '../../../../platform/contextkey/common/contextkey.js';
 import { ExtensionIdentifier } from '../../../../platform/extensions/common/extensions.js';
+import { isKnownCodingAgentId } from '../../../services/extensions/common/codingAgentExtensions.js';
 import { IWorkbenchLayoutService } from '../../../services/layout/browser/layoutService.js';
 import { IOverlayWebview, IWebview, IWebviewElement, IWebviewService, KEYBINDING_CONTEXT_WEBVIEW_FIND_WIDGET_ENABLED, KEYBINDING_CONTEXT_WEBVIEW_FIND_WIDGET_VISIBLE, WebviewContentOptions, WebviewExtensionDescription, WebviewInitInfo, WebviewMessageReceivedEvent, WebviewOptions } from './webview.js';
 
@@ -58,6 +59,7 @@ export class OverlayWebview extends Disposable implements IOverlayWebview {
 	private _overlayLayout: OverlayLayoutElement | undefined;
 
 	private _anchorState: { readonly anchorElement: HTMLElement; readonly clippingContainer?: HTMLElement } | undefined;
+	private _lastAgentBounds: DOMRect | undefined;
 	private _outerEdgePart: Element | undefined;
 	private readonly _outerEdgeObserver = this._register(new MutableDisposable());
 
@@ -184,14 +186,23 @@ export class OverlayWebview extends Disposable implements IOverlayWebview {
 
 		this._owner = undefined;
 		if (this._overlayLayout) {
-			this._overlayLayout.content.style.visibility = 'hidden';
+			const content = this._overlayLayout.content;
+			content.style.visibility = 'hidden';
+			// An unmounted anchor has no size. A 0x0 viewport makes native
+			// virtual lists drop their scroll anchor and remeasure the history.
+			if (this._options.retainContextWhenHidden && this._lastAgentBounds) {
+				content.inert = true;
+				content.style.minWidth = this._lastAgentBounds.width + 'px';
+				content.style.minHeight = this._lastAgentBounds.height + 'px';
+			}
 		}
 
 		if (this._options.retainContextWhenHidden) {
 			// https://github.com/microsoft/vscode/issues/157424
 			// We need to record the current state when retaining context so we can try to showFind() when showing webview again
 			this._shouldShowFindWidgetOnRestore = !!this._findWidgetVisible?.get();
-			this.hideFind(false);
+			// A hidden webview must not reactivate the editor group we just left.
+			this.hideFind(false, false);
 		} else {
 			this._webview.clear();
 			this._webviewEvents.clear();
@@ -221,6 +232,9 @@ export class OverlayWebview extends Disposable implements IOverlayWebview {
 	private _syncOuterEdgeClasses(part: Element | null): void {
 		this.overlayLayout.content.classList.toggle('webview-overlay-modal', part?.classList.contains('modal-editor-part') ?? false);
 		const anchorBounds = this._anchorState?.anchorElement.getBoundingClientRect();
+		if (anchorBounds?.width && anchorBounds.height && this._extension && isKnownCodingAgentId(this._extension.id)) {
+			this._lastAgentBounds = anchorBounds;
+		}
 		const partBounds = part?.getBoundingClientRect();
 		const contentBounds = part && partBounds ? {
 			left: partBounds.left + part.clientLeft,
@@ -312,7 +326,12 @@ export class OverlayWebview extends Disposable implements IOverlayWebview {
 		}
 
 		if (this._overlayLayout) {
-			this._overlayLayout.content.style.visibility = 'visible';
+			const content = this._overlayLayout.content;
+			if (this._lastAgentBounds) {
+				content.style.minWidth = content.style.minHeight = '';
+				content.inert = false;
+			}
+			content.style.visibility = 'visible';
 		}
 	}
 
@@ -417,9 +436,9 @@ export class OverlayWebview extends Disposable implements IOverlayWebview {
 		}
 	}
 
-	hideFind(animated = true) {
+	hideFind(animated = true, restoreFocus = true) {
 		this._findWidgetVisible?.reset();
-		this._webview.value?.hideFind(animated);
+		this._webview.value?.hideFind(animated, restoreFocus);
 	}
 
 	runFindAction(previous: boolean): void { this._webview.value?.runFindAction(previous); }

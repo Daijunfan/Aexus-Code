@@ -63,10 +63,10 @@ export class WebviewFindWidget extends SimpleFindWidget {
 		}
 	}
 
-	public override hide(animated = true) {
+	public override hide(animated = true, restoreFocus = true) {
 		super.hide(animated);
 		this._delegate.stopFind(true);
-		this._delegate.focus();
+		if (restoreFocus) { this._delegate.focus(); }
 	}
 
 	protected _onInputChanged(): boolean {

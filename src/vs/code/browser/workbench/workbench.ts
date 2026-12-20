@@ -619,8 +619,35 @@ function readCookie(name: string): string | undefined {
 	const secretStorageCrypto = secretStorageKeyPath && ServerKeyedAESCrypto.supported()
 		? new ServerKeyedAESCrypto(secretStorageKeyPath) : new TransparentCrypto();
 
+	const params = new URLSearchParams(mainWindow.location.search);
+	const inline = params.has('aexusSession') && mainWindow.location.hostname === '127.0.0.1';
+	const viewPort = params.get('aexusViewPort');
+	const viewId = params.get('aexusViewId');
 	// Create workbench
 	create(mainWindow.document.body, {
+		...(inline && {
+			async resolveExternalUri(uri: URI) {
+				// Extensions such as Antigravity serve their UI on the SSH host's loopback.
+				const match = /^(?:localhost|127\.0\.0\.1):(\d{1,5})$/.exec(uri.authority);
+				if (!match || uri.scheme !== 'http' || !viewId || !viewPort || !/^\d+$/.test(viewPort)) { return uri; }
+				const response = await fetch(`http://127.0.0.1:${viewPort}/forward/${viewId}/${match[1]}`, { method: 'POST' });
+				if (!response.ok) { throw new Error('Unable to connect to the remote extension UI.'); }
+				return uri.with({ authority: '127.0.0.1:' + await response.text() });
+			},
+			configurationDefaults: {
+				'workbench.startupEditor': 'none',
+				'workbench.editor.restoreEditors': false,
+				'workbench.colorTheme': 'Default Dark Modern',
+				'workbench.statusBar.visible': false,
+				'workbench.editor.showTabs': 'none',
+				'workbench.editor.editorActionsLocation': 'hidden',
+				'window.commandCenter': false,
+				'window.menuBarVisibility': 'hidden',
+				'window.customTitleBarVisibility': 'never',
+				'extensions.ignoreRecommendations': true,
+				'telemetry.telemetryLevel': 'off',
+			}
+		}),
 		...config,
 		windowIndicator: config.windowIndicator ?? { label: '$(remote)', tooltip: `${product.nameShort} Web` },
 		settingsSyncOptions: config.settingsSyncOptions ? { enabled: config.settingsSyncOptions.enabled, } : undefined,

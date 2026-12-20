@@ -87,7 +87,10 @@ suite('SuggestWidget', () => {
 		);
 		const widget = store.add(instantiationService.createInstance(SuggestWidget, editor));
 
+		container.style.width = '195px';
+		widget.forceRenderingAbove(container);
 		widget.showSuggestions(completionModel, 0, false, false, false);
+		assert.ok(widget.element.size.width + widget.getLayoutInfo().borderHeight <= container.offsetWidth);
 
 		assert.deepStrictEqual({
 			ownerDocument: widget.element.domNode.ownerDocument === auxiliaryDocument,

@@ -8,6 +8,7 @@ import { localize2 } from '../../../../nls.js';
 import { Action2, registerAction2 } from '../../../../platform/actions/common/actions.js';
 import { IWorkbenchLayoutService, Parts } from '../../../services/layout/browser/layoutService.js';
 import { KeyMod, KeyCode } from '../../../../base/common/keyCodes.js';
+import { isWeb } from '../../../../base/common/platform.js';
 import { ServicesAccessor } from '../../../../platform/instantiation/common/instantiation.js';
 import { KeybindingWeight } from '../../../../platform/keybinding/common/keybindingsRegistry.js';
 import { Categories } from '../../../../platform/action/common/actionCommonCategories.js';
@@ -40,11 +41,11 @@ export class FocusSideBarAction extends Action2 {
 			title: localize2('focusSideBar', 'Focus into Primary Side Bar'),
 			category: Categories.View,
 			f1: true,
-			keybinding: {
+			keybinding: isWeb ? {
 				weight: KeybindingWeight.WorkbenchContrib,
 				when: null,
 				primary: KeyMod.CtrlCmd | KeyCode.Digit0
-			}
+			} : undefined
 		});
 	}
 

@@ -369,6 +369,10 @@ export interface IEditorGroupView extends IDisposable, ISerializableView, IEdito
 
 	readonly groupsView: IEditorGroupsView;
 
+	/** A page must retain at least one group when its last tab closes. */
+	keepEmpty?: boolean;
+	pageHidden?: boolean;
+
 	/**
 	 * A promise that resolves when the group has been restored.
 	 *

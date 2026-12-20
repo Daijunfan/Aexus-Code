@@ -572,7 +572,13 @@ export class ImageAttachmentWidget extends AbstractChatAttachmentWidget {
 
 			// Hydrated attachments need disk bytes so the preview does not fall back to a generic file icon.
 			if (!imageData && resource && omittedState !== OmittedState.Full && omittedState !== OmittedState.ImageLimitExceeded) {
-				void this.loadImageBytes(resource, renderImageElements);
+				void this.loadImageBytes(resource, renderImageElements, () => {
+					this.element.classList.add('image-unavailable');
+					const message = localize('chat.imageUnavailable', "Image unavailable");
+					this.element.title = message;
+					this.element.ariaLabel = message;
+					this.element.replaceChildren(dom.$('span.codicon.codicon-file-media'), dom.$('span', {}, message));
+				});
 			}
 		}
 		this.attachSaveButton(resource, imageData, attachment.name, options.supportsDeletion);

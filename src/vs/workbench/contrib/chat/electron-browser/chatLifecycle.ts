@@ -3,6 +3,7 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
+import { ADE_REGISTERED_ENGINES } from '../../../../platform/ade/common/adeModels.js';
 import { ShutdownReason } from '../../../services/lifecycle/common/lifecycle.js';
 import { isMacintosh } from '../../../../base/common/platform.js';
 import { localize } from '../../../../nls.js';
@@ -40,6 +41,11 @@ export async function confirmSessionShutdown(dialogService: IDialogService, reas
 	}
 
 	return (await dialogService.confirm({ message, detail, custom: true })).confirmed;
+}
+
+export function hasActiveAexusSession(pendingTypes: readonly string[], openTabs: ReadonlySet<string>, active: readonly string[]): boolean {
+	return pendingTypes.some(type => ADE_REGISTERED_ENGINES.some(engine => type === 'aexus-' + engine))
+		|| active.some(resource => openTabs.has(resource));
 }
 
 export function shouldWarnForInFlightSessionShutdown(sessionTypes: readonly string[], reason: ShutdownReason): boolean {

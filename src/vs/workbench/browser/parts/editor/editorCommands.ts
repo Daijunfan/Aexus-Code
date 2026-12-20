@@ -38,7 +38,7 @@ import { EditorGroupLayout, GroupDirection, GroupLocation, GroupsOrder, IEditorG
 import { mainWindow } from '../../../../base/browser/window.js';
 import { IEditorResolverService } from '../../../services/editor/common/editorResolverService.js';
 import { OpenWithEditorPicker } from '../../../services/editor/browser/openWithEditorPicker.js';
-import { IEditorService, SIDE_GROUP } from '../../../services/editor/common/editorService.js';
+import { ACTIVE_GROUP, IEditorService, SIDE_GROUP } from '../../../services/editor/common/editorService.js';
 import { IPathService } from '../../../services/path/common/pathService.js';
 import { ITextFileService } from '../../../services/textfile/common/textfiles.js';
 import { IUntitledTextEditorService } from '../../../services/untitled/common/untitledTextEditorService.js';
@@ -551,7 +551,16 @@ function registerOpenEditorAPICommands(): void {
 
 		const [columnArg, optionsArg] = columnAndOptions ?? [];
 
-		await editorService.openEditor({ resource: URI.from(resource, true), options: { pinned: true, ...optionsArg, override: id } }, columnToEditorGroup(editorGroupsService, configurationService, columnArg));
+		const uri = URI.from(resource, true);
+		// Codex replays openWith for every restored tab without specifying a column.
+		// Resolving an existing custom editor again moves it into the active page
+		// and starts its renderer before the tab is visible.
+		if (id === 'chatgpt.conversationEditor' && uri.scheme === 'openai-codex' && columnArg === ACTIVE_GROUP && optionsArg?.preserveFocus &&
+			editorService.findEditors(uri).some(({ editor }) => editor.editorId === id)) {
+			return;
+		}
+
+		await editorService.openEditor({ resource: uri, options: { pinned: true, ...optionsArg, override: id } }, columnToEditorGroup(editorGroupsService, configurationService, columnArg));
 	});
 
 	// partial, renderer-side API command to open diff editor only supporting

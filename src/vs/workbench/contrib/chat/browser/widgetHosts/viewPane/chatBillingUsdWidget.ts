@@ -3,10 +3,12 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
+import { getPickerAnchor } from '../../../../../../base/browser/ui/contextview/contextview.js';
 import './media/chatContextUsageWidget.css';
 import * as dom from '../../../../../../base/browser/dom.js';
 import { EventType, addDisposableListener } from '../../../../../../base/browser/dom.js';
 import { StandardKeyboardEvent } from '../../../../../../base/browser/keyboardEvent.js';
+import { AnchorAlignment } from '../../../../../../base/common/layout.js';
 import { KeyCode } from '../../../../../../base/common/keyCodes.js';
 import { Disposable, DisposableStore, MutableDisposable } from '../../../../../../base/common/lifecycle.js';
 import { URI } from '../../../../../../base/common/uri.js';
@@ -15,75 +17,27 @@ import {
 	getAdeDailyBilling,
 	getAdeSessionBilling,
 	IAdeSessionBillingSummary,
+	IAdeTurnBillingUsage,
 	onDidUpdateAdeBilling,
 } from '../../../../../../platform/ade/common/adeBillingStore.js';
-import {
-	ADE_MODEL_PRICING_OVERRIDES_CONFIG_KEY,
-	AdeModelPricingOverrides,
-	estimateTokenCostUsd,
-	formatFinOpsUsd,
-	resolveModelContextWindowTokens,
-	resolveModelTokenPricingRate,
-} from '../../../../../../platform/ade/common/adeModelPricing.js';
-import { IConfigurationService } from '../../../../../../platform/configuration/common/configuration.js';
 import { IHoverService } from '../../../../../../platform/hover/browser/hover.js';
 import { IChatRequestModel } from '../../../common/model/chatModel.js';
 
 const $ = dom.$;
-const SVG_NS = 'http://www.w3.org/2000/svg';
+const money = (amount: number) => amount === 0 ? '$0.00' : '$' + amount.toFixed(12).replace(/0+$/, '').replace(/\.$/, '');
 
-function createDollarCoinSvg(sizePx = 13): SVGSVGElement {
-	const svg = document.createElementNS(SVG_NS, 'svg');
-	svg.setAttribute('viewBox', '0 0 16 16');
-	svg.setAttribute('width', String(sizePx));
-	svg.setAttribute('height', String(sizePx));
-	svg.setAttribute('fill', 'none');
-	svg.setAttribute('aria-hidden', 'true');
-	svg.setAttribute('focusable', 'false');
-
-	const circle = document.createElementNS(SVG_NS, 'circle');
-	circle.setAttribute('cx', '8');
-	circle.setAttribute('cy', '8');
-	circle.setAttribute('r', '6.25');
-	circle.setAttribute('stroke', 'currentColor');
-	circle.setAttribute('stroke-width', '1.35');
-	svg.appendChild(circle);
-
-	const stem = document.createElementNS(SVG_NS, 'path');
-	stem.setAttribute('d', 'M8 4.1V11.9');
-	stem.setAttribute('stroke', 'currentColor');
-	stem.setAttribute('stroke-width', '1.25');
-	stem.setAttribute('stroke-linecap', 'round');
-	svg.appendChild(stem);
-
-	const sCurve = document.createElementNS(SVG_NS, 'path');
-	sCurve.setAttribute('d', 'M10.1 6.1C10.1 5.35 9.18 4.9 8 4.9C6.82 4.9 5.95 5.42 5.95 6.2C5.95 7.05 6.9 7.38 8 7.65C9.15 7.92 10.15 8.3 10.15 9.25C10.15 10.15 9.22 10.7 8 10.7C6.75 10.7 5.9 10.18 5.9 9.38');
-	sCurve.setAttribute('stroke', 'currentColor');
-	sCurve.setAttribute('stroke-width', '1.25');
-	sCurve.setAttribute('stroke-linecap', 'round');
-	svg.appendChild(sCurve);
-
-	return svg;
+export function formatSessionCost(summary: IAdeSessionBillingSummary, compact = false): string {
+	if (!summary.recognized) { return '—'; }
+	if (summary.isLocalFree) { return localize('billingFree', "Free"); }
+	const value = summary.totalCostUsd;
+	// Never round a nonzero charge down to zero. The breakdown retains the
+	// estimate marker and exact amount even when the footer reads "<$0.01".
+	if (compact && value > 0 && value < 0.01 && !summary.unpricedTurns) { return '<$0.01'; }
+	const amount = compact && value >= 0.01 ? '$' + value.toFixed(2) : money(value);
+	return (summary.isEstimated ? '~' : '') + amount + (summary.unpricedTurns ? '+' : '');
 }
 
-function formatCompactCount(n: number): string {
-	const safe = Math.max(0, Math.round(Number.isFinite(n) ? n : 0));
-	if (safe >= 1_000_000) {
-		return `${(safe / 1_000_000).toFixed(2).replace(/\.?0+$/, '')}M`;
-	}
-	if (safe >= 1_000) {
-		return `${(safe / 1_000).toFixed(safe >= 100_000 ? 0 : 1).replace(/\.0$/, '')}K`;
-	}
-	return safe.toLocaleString();
-}
-
-export interface IAdeMetadataUsageSnapshot {
-	readonly inputTokens?: number;
-	readonly outputTokens?: number;
-	readonly cacheReadTokens?: number;
-	readonly cacheWriteTokens?: number;
-	readonly totalTokens?: number;
-	readonly model?: string;
+export interface IAdeMetadataUsageSnapshot extends IAdeTurnBillingUsage {
 	readonly engineId?: string;
 	readonly reasoningEffort?: string;
 }
@@ -98,9 +52,7 @@ export function extractAexusUsageFromRequest(request: IChatRequestModel | undefi
 }
 
 /**
- * Compact USD cost indicator placed directly beside {@link ChatContextUsageWidget}
- * in the chat composer toolbar. Displays a dollar-coin icon and real-time cumulative
- * session cost in USD with a rich hover breakdown.
+ * Compact session cost with the precise USD amount in its breakdown.
  */
 export class ChatBillingUsdWidget extends Disposable {
 
@@ -119,7 +71,6 @@ export class ChatBillingUsdWidget extends Disposable {
 
 	constructor(
 		@IHoverService private readonly hoverService: IHoverService,
-		@IConfigurationService private readonly configurationService: IConfigurationService,
 	) {
 		super();
 
@@ -131,18 +82,10 @@ export class ChatBillingUsdWidget extends Disposable {
 		});
 		this.domNode.style.display = 'none';
 
-		const iconEl = append(this.domNode, $('span.usd-icon', { 'aria-hidden': 'true' }));
-		iconEl.appendChild(createDollarCoinSvg(13));
 		this.valueLabel = append(this.domNode, $('span.usd-value', {}, '$0.00'));
 
 		this._register(onDidUpdateAdeBilling(() => {
 			this.refresh();
-		}));
-
-		this._register(this.configurationService.onDidChangeConfiguration(e => {
-			if (e.affectsConfiguration(ADE_MODEL_PRICING_OVERRIDES_CONFIG_KEY)) {
-				this.refresh();
-			}
 		}));
 
 		this.setupHover();
@@ -160,90 +103,9 @@ export class ChatBillingUsdWidget extends Disposable {
 		this.refresh();
 	}
 
-	private getOverrides(): AdeModelPricingOverrides | undefined {
-		return this.configurationService.getValue<AdeModelPricingOverrides>(ADE_MODEL_PRICING_OVERRIDES_CONFIG_KEY);
-	}
-
-	private resolveBillingSummary(): IAdeSessionBillingSummary | undefined {
-		const sessionKey = this._sessionResource?.toString();
-		if (sessionKey) {
-			const stored = getAdeSessionBilling(sessionKey);
-			if (stored) {
-				return stored;
-			}
-		}
-
-		const metaUsage = extractAexusUsageFromRequest(this._lastRequest);
-		const respUsage = this._lastRequest?.response?.usage;
-		if (!metaUsage && !respUsage) {
-			return undefined;
-		}
-		const overrides = this.getOverrides();
-		const model = metaUsage?.model || this._lastRequest?.modelId;
-		const engineId = metaUsage?.engineId || this._sessionResource?.scheme;
-		const inputTokens = Math.max(0, Number(metaUsage?.inputTokens ?? respUsage?.promptTokens ?? 0) || 0);
-		const outputTokens = Math.max(0, Number(metaUsage?.outputTokens ?? respUsage?.completionTokens ?? 0) || 0);
-		const cacheReadTokens = Math.max(0, Number(metaUsage?.cacheReadTokens ?? 0) || 0);
-		const cacheWriteTokens = Math.max(0, Number(metaUsage?.cacheWriteTokens ?? 0) || 0);
-		const totalTokens = Math.max(0, Number(metaUsage?.totalTokens ?? 0) || (inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens));
-		if (totalTokens <= 0) {
-			return undefined;
-		}
-
-		const est = estimateTokenCostUsd({
-			model,
-			engineId,
-			reasoningEffort: metaUsage?.reasoningEffort,
-			overrides,
-			inputTokens,
-			outputTokens,
-			cacheReadTokens,
-			cacheWriteTokens,
-			totalTokens,
-		});
-		let cacheSavedUsd = 0;
-		if (est.recognized && !est.isLocalFree && cacheReadTokens > 0) {
-			const uncached = estimateTokenCostUsd({
-				model,
-				engineId,
-				reasoningEffort: metaUsage?.reasoningEffort,
-				overrides,
-				inputTokens: inputTokens + cacheReadTokens,
-				outputTokens,
-				cacheReadTokens: 0,
-				cacheWriteTokens,
-			});
-			cacheSavedUsd = Math.max(0, Math.round((uncached.costUsd - est.costUsd) * 1_000_000) / 1_000_000);
-		}
-		return {
-			sessionKey: sessionKey ?? 'ephemeral',
-			engineId,
-			model,
-			rate: est.rate,
-			costSource: !est.recognized ? 'unrecognized' : (est.isLocalFree ? 'local_free' : 'catalog'),
-			totalCostUsd: est.costUsd,
-			committedCostUsd: est.costUsd,
-			lastTurnCostUsd: est.costUsd,
-			cacheSavedUsd,
-			totalInputTokens: inputTokens,
-			totalOutputTokens: outputTokens,
-			totalCacheReadTokens: cacheReadTokens,
-			totalCacheWriteTokens: cacheWriteTokens,
-			latestContextTokens: totalTokens,
-			contextWindowTokens: resolveModelContextWindowTokens(model, engineId, overrides),
-			turnCount: 1,
-			recognized: est.recognized,
-			isLocalFree: est.isLocalFree,
-			isEstimated: est.estimated,
-			isStreaming: false,
-			unrecognizedModel: est.unrecognizedModel,
-			updatedAt: Date.now(),
-		};
-	}
-
 	private refresh(): void {
 		const isAexusSession = Boolean(this._sessionResource?.scheme?.startsWith('aexus-'));
-		const summary = this.resolveBillingSummary();
+		const summary = getAdeSessionBilling(this._sessionResource?.toString());
 		this._lastSummary = summary;
 
 		if (!isAexusSession && !summary) {
@@ -251,110 +113,88 @@ export class ChatBillingUsdWidget extends Disposable {
 			return;
 		}
 
-		let displayText = '$0.00';
-		let isUnrecognized = false;
-		let isFree = false;
-		let isActiveCost = false;
-
-		if (summary) {
-			if (!summary.recognized) {
-				isUnrecognized = true;
-				displayText = localize('aexusChatPriceUnavailable', "Rate unavailable");
-			} else if (summary.isLocalFree) {
-				isFree = true;
-				displayText = 'Free';
-			} else {
-				displayText = formatFinOpsUsd(summary.totalCostUsd, { compact: true });
-				isActiveCost = summary.totalCostUsd > 0;
-			}
-		}
-
+		const displayText = summary ? formatSessionCost(summary, true) : this._lastRequest?.response?.isComplete ? '—' : '$0.00';
+		const isUnrecognized = displayText === '—';
 		this.domNode.style.display = '';
 		if (this._lastDisplayText !== displayText) {
 			this._lastDisplayText = displayText;
-			this.valueLabel.textContent = displayText;
+			this.valueLabel.textContent = isUnrecognized ? localize('chatBillingUnavailable', "Cost —") : displayText;
 		}
 		this.domNode.classList.toggle('is-unrecognized', isUnrecognized);
-		this.domNode.classList.toggle('is-free', isFree);
-		this.domNode.classList.toggle('has-cost', isActiveCost);
 		if (isUnrecognized) {
 			this.domNode.removeAttribute('data-usd-cost');
 		} else {
-			this.domNode.setAttribute('data-usd-cost', summary ? summary.totalCostUsd.toFixed(6) : '0');
+			this.domNode.setAttribute('data-usd-cost', summary ? String(summary.totalCostUsd) : '0');
 		}
-		this.domNode.setAttribute('aria-label', localize('chatBillingUsdAriaValue', "Session cost: {0}", displayText));
+		this.domNode.setAttribute('aria-label', localize('chatBillingUsdAriaValue', "Session cost: {0}", summary ? formatSessionCost(summary) : displayText));
 	}
 
 	private buildHoverContent(): HTMLElement {
 		const root = $('.chat-billing-usd-hover');
+		const inputWidth = this.domNode.closest('.interactive-input-part')?.clientWidth;
+		if (inputWidth) { root.style.maxWidth = Math.min(280, inputWidth - 40) + 'px'; }
 		const summary = this._lastSummary;
 		const daily = getAdeDailyBilling();
 
 		const header = append(root, $('.billing-hover-header'));
 		append(header, $('span.billing-hover-title', {}, localize('chatBillingHoverTitle', "Session Cost (USD)")));
 		const totalEl = append(header, $('span.billing-hover-total'));
-		if (summary && !summary.recognized) {
-			totalEl.textContent = localize('aexusChatPriceUnavailableDetail', "No model rate is available for this estimate.");
-			totalEl.classList.add('is-unrecognized');
-		} else if (summary?.isLocalFree) {
-			totalEl.textContent = '$0.00 (Free)';
-		} else {
-			totalEl.textContent = formatFinOpsUsd(summary?.totalCostUsd ?? 0);
-		}
-
+		const total = summary ? formatSessionCost(summary) : this._lastDisplayText;
+		totalEl.textContent = total;
+		totalEl.classList.toggle('is-unrecognized', total === '—');
 		const addRow = (label: string, value: string, extraClass?: string) => {
 			const row = append(root, $('.billing-hover-row'));
 			append(row, $('span.billing-hover-label', {}, label));
 			const valEl = append(row, $('span.billing-hover-value', {}, value));
+			valEl.title = value;
 			if (extraClass) {
 				valEl.classList.add(extraClass);
 			}
 		};
 
+		const note = (value: string) => append(root, $('.billing-hover-note', {}, value));
 		if (summary) {
-			if (summary.model) {
-				const resolved = resolveModelTokenPricingRate(summary.model, summary.engineId, this.getOverrides());
-				const rateObj = summary.rate ?? resolved.rate;
-				const rateSuffix = resolved.recognized && !resolved.isLocalFree && rateObj
-					? ` ($${rateObj.inputPerMillion}/$${rateObj.outputPerMillion})`
-					: '';
-				addRow(localize('chatBillingModel', "Model"), `${summary.model}${rateSuffix}`);
+			addRow(localize('billingTurns', "Turns"), String(summary.turnCount));
+			addRow(localize('chatBillingLastTurn', "Last turn"), summary.lastTurnPriced ? (summary.lastTurnEstimated ? '~' : '') + money(summary.lastTurnCostUsd) : '—');
+			addRow(localize('chatBillingModel', "Last model"), summary.lastTurnModels.join(', ') || localize('billingUnknown', "Unknown"));
+			const rate = summary.rate;
+			if (rate && summary.lastTurnModels.length === 1 && !summary.isLocalFree) {
+				addRow(localize('billingRate', "In / out per 1M"), '$' + rate.inputPerMillion + ' / $' + rate.outputPerMillion);
+				if (!rate.missingReadRate) {
+					addRow(localize('billingRead', "Cache read per 1M"), '$' + rate.cacheReadPerMillion);
+				}
 			}
-			if (summary.recognized && !summary.isLocalFree) {
-				addRow(localize('chatBillingLastTurn', "Last Turn"), formatFinOpsUsd(summary.lastTurnCostUsd));
-			}
-			addRow(
-				localize('chatBillingTokens', "Tokens (In / Out)"),
-				`${formatCompactCount(summary.totalInputTokens)} / ${formatCompactCount(summary.totalOutputTokens)}`,
-			);
-			if (summary.totalCacheReadTokens > 0 || summary.totalCacheWriteTokens > 0) {
-				addRow(
-					localize('chatBillingCache', "Cache (Read / Write)"),
-					`${formatCompactCount(summary.totalCacheReadTokens)} / ${formatCompactCount(summary.totalCacheWriteTokens)}`,
-				);
+			append(root, $('.billing-hover-divider'));
+			addRow(localize('chatBillingTokens', "Session in / out"), summary.totalInputTokens.toLocaleString() + ' / ' + summary.totalOutputTokens.toLocaleString());
+			if (summary.totalCacheReadTokens || summary.totalCacheWriteTokens) {
+				addRow(localize('chatBillingCache', "Cache read / write"), summary.totalCacheReadTokens.toLocaleString() + ' / ' + summary.totalCacheWriteTokens.toLocaleString());
 			}
 			if (summary.cacheSavedUsd > 0) {
-				addRow(localize('chatBillingCacheSaved', "Prompt Cache Saved"), formatFinOpsUsd(summary.cacheSavedUsd), 'is-saved');
+				addRow(localize('chatBillingCacheSaved', "Cache savings"), money(summary.cacheSavedUsd), 'is-saved');
 			}
-			if (!summary.recognized && summary.unrecognizedModel) {
-				const note = append(root, $('.billing-hover-note'));
-				note.textContent = localize(
-					'chatBillingUnrecognizedNote',
-					"Unrecognized model \"{0}\". Configure aexus.ade.finOps.modelPricingOverrides to customize pricing.",
-					summary.unrecognizedModel,
-				);
+			if (summary.unpricedTurns) {
+				note(summary.unpricedTurns === 1
+					? localize('billingMissingOne', "Incomplete total. One turn lacks a published rate or a token breakdown.")
+					: localize('billingMissing', "Incomplete total. {0} turns lack a published rate or a token breakdown.", summary.unpricedTurns));
+			}
+			if (summary.estimatedTurns) {
+				note(summary.estimatedTurns === 1
+					? localize('billingApproxOne', "Estimated token counts for one turn.")
+					: localize('billingApprox', "Estimated token counts for {0} turns.", summary.estimatedTurns));
+			}
+			if (summary.costSource === 'override') {
+				note(localize('billingOverride', "Custom model rates applied."));
+			} else if (!summary.isLocalFree && summary.recognized) {
+				note(localize('billingOfficial', "Standard API token prices. Subscription charges and tool fees are excluded."));
 			}
 		} else {
-			const note = append(root, $('.billing-hover-note'));
-			note.textContent = localize('chatBillingNoTurnsYet', "Send a message to calculate live USD usage for this session.");
+			note(this._lastRequest?.response?.isComplete
+				? localize('chatBillingNoUsage', "No usage breakdown is available for this conversation.")
+				: localize('chatBillingNoTurnsYet', "The cost updates after each reply."));
 		}
-
-		const divider = append(root, $('.billing-hover-divider'));
-		divider.setAttribute('aria-hidden', 'true');
-		addRow(localize('chatBillingTodayTotal', "Today Total (All Sessions)"), formatFinOpsUsd(daily.totalCostUsd));
-		if (daily.cacheSavedUsd > 0) {
-			addRow(localize('chatBillingTodaySaved', "Today Cache Saved"), formatFinOpsUsd(daily.cacheSavedUsd), 'is-saved');
-		}
+		append(root, $('.billing-hover-divider'));
+		const today = (daily.estimatedTurns ? '~' : '') + money(daily.totalCostUsd);
+		addRow(localize('chatBillingTodayTotal', "Today · all sessions"), daily.unpricedTurns ? (daily.totalCostUsd ? today + '+' : '—') : today);
 		return root;
 	}
 
@@ -364,6 +204,7 @@ export class ChatBillingUsdWidget extends Disposable {
 			content: this.buildHoverContent(),
 			target: this.domNode,
 			appearance: { showPointer: true, compact: true },
+			position: { anchorElement: getPickerAnchor(this.domNode), anchorAlignment: AnchorAlignment.RIGHT },
 			persistence: { hideOnHover: false, sticky: true },
 			trapFocus: false,
 		}, true);
@@ -378,6 +219,7 @@ export class ChatBillingUsdWidget extends Disposable {
 			id: ChatBillingUsdWidget._HOVER_ID,
 			content: this.buildHoverContent(),
 			appearance: { showPointer: true, compact: true },
+			position: { anchorElement: getPickerAnchor(this.domNode), anchorAlignment: AnchorAlignment.RIGHT },
 			persistence: { hideOnHover: false },
 		})));
 

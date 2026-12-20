@@ -1,0 +1,13 @@
+{
+	"name": "aexus-remote",
+	"displayName": "Aexus Remote Workspaces",
+	"description": "Runs workspace extensions on the selected SSH host.",
+	"publisher": "aexus",
+	"version": "1.0.0",
+	"license": "MIT",
+	"engines": { "vscode": "^1.146.0" },
+	"extensionKind": ["ui"],
+	"activationEvents": ["onResolveRemoteAuthority:aexus", "onCommand:_aexus.acquireRemoteView", "onCommand:_aexus.prewarmRemoteHost"],
+	"enabledApiProposals": ["resolvers"],
+	"main": "./extension.js"
+}

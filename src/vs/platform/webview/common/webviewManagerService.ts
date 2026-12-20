@@ -41,4 +41,7 @@ export interface IWebviewManagerService {
 
 	/** Requests for unavailable hosts or frames are ignored. */
 	stopFindInFrame(id: WebviewWebContentsId | WebviewWindowId, frameName: string, options: { keepSelection?: boolean }): Promise<void>;
+
+	/** Returns true when any embedded webview or remote view in the window has an unsent text/image draft or very recent typing. */
+	hasUnsentDraft(id: WebviewWindowId): Promise<boolean>;
 }

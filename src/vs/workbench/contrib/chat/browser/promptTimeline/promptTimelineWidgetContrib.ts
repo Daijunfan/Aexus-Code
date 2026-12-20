@@ -49,6 +49,7 @@ export function observePromptTimelineHostWidth(
  */
 export function isStickyPromptHeaderShown(widget: IChatWidget, configurationService: IConfigurationService): boolean {
 	return supportsPromptTimeline(widget)
+		&& !widget.viewModel?.sessionResource.scheme.startsWith('aexus-')
 		&& configurationService.getValue<boolean>(PROMPT_TIMELINE_STICKY_SCROLL_SETTING) === true
 		&& configurationService.getValue<boolean>(ChatConfiguration.ExperimentalStickyScrollEnabled) === false;
 }
@@ -79,6 +80,11 @@ export class PromptTimelineWidgetContrib extends Disposable implements IChatWidg
 			return;
 		}
 
+		this._register(widget.onDidChangeViewModel(() => {
+			if (this.configurationService.getValue<boolean>(PROMPT_TIMELINE_STICKY_SCROLL_SETTING)) {
+				this._update();
+			}
+		}));
 		this._register(this.configurationService.onDidChangeConfiguration(e => {
 			if (e.affectsConfiguration(PROMPT_TIMELINE_DISPLAY_SETTING)
 				|| e.affectsConfiguration(PROMPT_TIMELINE_STICKY_SCROLL_SETTING)

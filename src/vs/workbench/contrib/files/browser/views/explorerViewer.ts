@@ -4,6 +4,10 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { IListAccessibilityProvider } from '../../../../../base/browser/ui/list/listWidget.js';
+import { asCSSUrl } from '../../../../../base/browser/cssValue.js';
+import { IStorageService } from '../../../../../platform/storage/common/storage.js';
+import { IAdeSessionsService } from '../../../ade/browser/adeSessionsService.js';
+import { AdeSessionTree, AdeSessionSelection, SessionNode } from '../../../ade/browser/adeSessionTree.js';
 import * as DOM from '../../../../../base/browser/dom.js';
 import * as glob from '../../../../../base/common/glob.js';
 import { IListVirtualDelegate, ListDragOverEffectPosition, ListDragOverEffectType } from '../../../../../base/browser/ui/list/list.js';
@@ -16,7 +20,6 @@ import { IDisposable, Disposable, dispose, toDisposable, DisposableStore } from 
 import { KeyCode } from '../../../../../base/common/keyCodes.js';
 import { IFileLabelOptions, IResourceLabel, ResourceLabels } from '../../../../browser/labels.js';
 import { ITreeNode, ITreeFilter, TreeVisibility, IAsyncDataSource, ITreeSorter, ITreeDragAndDrop, ITreeDragOverReaction, TreeDragOverBubble } from '../../../../../base/browser/ui/tree/tree.js';
-import { IThemeService } from '../../../../../platform/theme/common/themeService.js';
 import { IConfigurationChangeEvent, IConfigurationService } from '../../../../../platform/configuration/common/configuration.js';
 import { ExplorerFindProviderActive, IFilesConfiguration, UndoConfirmLevel } from '../../common/files.js';
 import { dirname, joinPath, distinctParents, relativePath } from '../../../../../base/common/resources.js';
@@ -26,7 +29,7 @@ import { equals, deepClone } from '../../../../../base/common/objects.js';
 import { posix, relative, sep } from '../../../../../base/common/path.js';
 import { ExplorerItem, NewExplorerItem } from '../../common/explorerModel.js';
 import { compareFileExtensionsDefault, compareFileNamesDefault, compareFileNamesUpper, compareFileExtensionsUpper, compareFileNamesLower, compareFileExtensionsLower, compareFileNamesUnicode, compareFileExtensionsUnicode } from '../../../../../base/common/comparers.js';
-import { CodeDataTransfers, containsDragType } from '../../../../../platform/dnd/browser/dnd.js';
+import { CodeDataTransfers, containsDragType, getPathForFile } from '../../../../../platform/dnd/browser/dnd.js';
 import { fillEditorsDragData } from '../../../../browser/dnd.js';
 import { IInstantiationService } from '../../../../../platform/instantiation/common/instantiation.js';
 import { IDragAndDropData, DataTransfers } from '../../../../../base/browser/dnd.js';
@@ -36,6 +39,7 @@ import { isMacintosh, isWeb } from '../../../../../base/common/platform.js';
 import { IDialogService, getFileNamesMessage } from '../../../../../platform/dialogs/common/dialogs.js';
 import { URI } from '../../../../../base/common/uri.js';
 import { IEditorService } from '../../../../services/editor/common/editorService.js';
+import { PROJECT_ROW_HEIGHT, ProjectIcons } from '../../../ade/browser/adeProjectIcon.js';
 import { IProjectNavigationService } from '../projectNavigationService.js';
 import { findValidPasteFileTarget } from '../fileActions.js';
 import { FuzzyScore, createMatches } from '../../../../../base/common/filters.js';
@@ -73,7 +77,7 @@ import { asCssVariable } from '../../../../../platform/theme/common/colorUtils.j
 
 export class ExplorerDelegate implements IListVirtualDelegate<ExplorerItem> {
 
-	static readonly ITEM_HEIGHT = 22;
+	static readonly ITEM_HEIGHT = PROJECT_ROW_HEIGHT;
 
 	getHeight(element: ExplorerItem): number {
 		return ExplorerDelegate.ITEM_HEIGHT;
@@ -81,6 +85,13 @@ export class ExplorerDelegate implements IListVirtualDelegate<ExplorerItem> {
 
 	getTemplateId(element: ExplorerItem): string {
 		return FilesRenderer.ID;
+	}
+}
+
+export class SessionExplorerItem extends ExplorerItem {
+	constructor(readonly node: SessionNode, readonly position: number, readonly icon: URI | undefined, parent: ExplorerItem,
+		files: IFileService, configuration: IConfigurationService, filesConfiguration: IFilesConfigurationService) {
+		super(node.session.resource, files, configuration, filesConfiguration, parent, false, false, true, true, node.session.label);
 	}
 }
 
@@ -97,8 +108,27 @@ export class ExplorerDataSource implements IAsyncDataSource<ExplorerItem | Explo
 		@IFileService private readonly fileService: IFileService,
 		@IExplorerService private readonly explorerService: IExplorerService,
 		@IWorkspaceContextService private readonly contextService: IWorkspaceContextService,
-		@IFilesConfigurationService private readonly filesConfigService: IFilesConfigurationService
+		@IFilesConfigurationService private readonly filesConfigService: IFilesConfigurationService,
+		@IProjectNavigationService private readonly navigation: IProjectNavigationService,
+		@IAdeSessionsService private readonly sessions: IAdeSessionsService,
+		@IStorageService private readonly storage: IStorageService,
+		@IUriIdentityService private readonly identity: IUriIdentityService,
 	) { }
+
+	private outline?: Promise<AdeSessionTree>;
+
+	invalidateSessions(): void { this.outline = undefined; }
+
+	async setSessionCollapsed(key: string, collapsed: boolean): Promise<void> {
+		(await this.outline)?.setCollapsed(key, collapsed);
+	}
+
+	private sessionItems(parent: ExplorerItem, nodes: SessionNode[]): ExplorerItem[] {
+		return nodes.map((node, index) => {
+			const icon = this.sessions.getIcon(node.session.engineId);
+			return new SessionExplorerItem(node, index, URI.isUri(icon) ? icon : undefined, parent, this.fileService, this.configService, this.filesConfigService);
+		});
+	}
 
 	getParent(element: ExplorerItem): ExplorerItem {
 		if (element.parent) {
@@ -109,6 +139,8 @@ export class ExplorerDataSource implements IAsyncDataSource<ExplorerItem | Explo
 	}
 
 	hasChildren(element: ExplorerItem | ExplorerItem[]): boolean {
+		if (element instanceof SessionExplorerItem) { return element.node.children.length > 0; }
+		if (!Array.isArray(element) && element.isRoot && this.navigation.showsSessions(element.resource)) { return true; }
 		// don't render nest parents as containing children when all the children are filtered out
 		return Array.isArray(element) || element.hasChildren((stat) => this.fileFilter.filter(stat, TreeVisibility.Visible));
 	}
@@ -116,6 +148,15 @@ export class ExplorerDataSource implements IAsyncDataSource<ExplorerItem | Explo
 	getChildren(element: ExplorerItem | ExplorerItem[]): ExplorerItem[] | Promise<ExplorerItem[]> {
 		if (Array.isArray(element)) {
 			return element;
+		}
+
+		if (element instanceof SessionExplorerItem) {
+			return this.sessionItems(element, element.node.children);
+		}
+		if (element.isRoot && this.navigation.showsSessions(element.resource)) {
+			this.outline ??= this.sessions.catalog().then(catalog =>
+				new AdeSessionTree(new AdeSessionSelection(this.storage).forExplorer(catalog, uri => this.navigation.showsSessions(uri)), this.storage, this.identity));
+			return this.outline.then(tree => this.sessionItems(element, tree.forProject(element.resource)));
 		}
 
 		if (this.findProvider.isShowingFilterResults()) {
@@ -829,11 +870,10 @@ export class FilesRenderer implements ICompressibleTreeRenderer<ExplorerItem, Fu
 	readonly onDidChangeActiveDescendant = this._onDidChangeActiveDescendant.event;
 
 	constructor(
-		container: HTMLElement,
 		private labels: ResourceLabels,
 		private highlightTree: IExplorerFindHighlightTree,
 		private updateWidth: (stat: ExplorerItem) => void,
-		@IThemeService private readonly themeService: IThemeService,
+		private readonly projectIcons: ProjectIcons,
 		@IConfigurationService private readonly configurationService: IConfigurationService,
 		@IExplorerService private readonly explorerService: IExplorerService,
 		@ILabelService private readonly labelService: ILabelService,
@@ -842,22 +882,11 @@ export class FilesRenderer implements ICompressibleTreeRenderer<ExplorerItem, Fu
 	) {
 		this.config = this.configurationService.getValue<IFilesConfiguration>();
 
-		const updateOffsetStyles = () => {
-			const indent = this.configurationService.getValue<number>('workbench.tree.indent');
-			const offset = Math.max(22 - indent, 0); // derived via inspection
-			container.style.setProperty(`--vscode-explorer-align-offset-margin-left`, `${offset}px`);
-		};
-
 		this.configListener = this.configurationService.onDidChangeConfiguration(e => {
 			if (e.affectsConfiguration('explorer')) {
 				this.config = this.configurationService.getValue();
 			}
-			if (e.affectsConfiguration('workbench.tree.indent')) {
-				updateOffsetStyles();
-			}
 		});
-
-		updateOffsetStyles();
 	}
 
 	getWidgetAriaLabel(): string {
@@ -898,6 +927,26 @@ export class FilesRenderer implements ICompressibleTreeRenderer<ExplorerItem, Fu
 	renderElement(node: ITreeNode<ExplorerItem, FuzzyScore>, index: number, templateData: IFileTemplateData): void {
 		const stat = node.element;
 		templateData.currentContext = stat;
+
+		if (stat instanceof SessionExplorerItem) {
+			templateData.label.element.style.display = 'none';
+			templateData.contribs.forEach(c => c.setResource(undefined));
+			const row = DOM.append(templateData.container, DOM.$('.explorer-session'));
+			const icon = DOM.append(row, DOM.$('span'));
+			if (stat.icon) { icon.style.backgroundImage = asCSSUrl(stat.icon); }
+			else { icon.className = 'codicon codicon-comment-discussion'; }
+			const label = DOM.append(row, DOM.$('span'));
+			const sessions = this.instantiationService.invokeFunction(a => a.get(IAdeSessionsService));
+			const update = () => { label.textContent = row.title = sessions.getSessionTitle?.(stat.resource) ?? stat.name; };
+			update();
+			if (sessions.onDidChangeSessionTitle) {
+				templateData.elementDisposables.add(sessions.onDidChangeSessionTitle(uri => {
+					if (uri.toString() === stat.node.key) { update(); }
+				}));
+			}
+			templateData.elementDisposables.add(toDisposable(() => row.remove()));
+			return;
+		}
 
 		const editableData = this.explorerService.getEditableData(stat);
 
@@ -991,22 +1040,17 @@ export class FilesRenderer implements ICompressibleTreeRenderer<ExplorerItem, Fu
 			extraClasses.push('cut');
 		}
 
-		// Offset nested children unless folders have both chevrons and icons, otherwise alignment breaks
-		const theme = this.themeService.getFileIconTheme();
-
-		// Hack to always render chevrons for file nests, or else may not be able to identify them.
-		// eslint-disable-next-line no-restricted-syntax
-		const twistieContainer = templateData.container.parentElement?.parentElement?.querySelector('.monaco-tl-twistie');
-		twistieContainer?.classList.toggle('force-twistie', stat.hasNests && theme.hidesExplorerArrows);
-
-		// when explorer arrows are hidden or there are no folder icons, nests get misaligned as they are forced to have arrows and files typically have icons
-		// Apply some CSS magic to get things looking as reasonable as possible.
-		const themeIsUnhappyWithNesting = theme.hasFileIcons && (theme.hidesExplorerArrows || !theme.hasFolderIcons);
-		const realignNestedChildren = stat.nestedParent && themeIsUnhappyWithNesting;
+		if (stat.isRoot) {
+			const icon = this.projectIcons.create(stat.resource);
+			templateData.container.prepend(icon);
+			templateData.elementDisposables.add(toDisposable(() => icon.remove()));
+			extraClasses.push('project-root');
+		}
 		templateData.contribs.forEach(c => c.setResource(stat.resource));
 		templateData.label.setResource({ resource: stat.resource, name: label }, {
 			fileKind: stat.isRoot ? FileKind.ROOT_FOLDER : stat.isDirectory ? FileKind.FOLDER : FileKind.FILE,
-			extraClasses: realignNestedChildren ? [...extraClasses, 'align-nest-icon-with-parent-icon'] : extraClasses,
+			hideIcon: stat.isRoot,
+			extraClasses,
 			fileDecorations: this.config.explorer.decorations,
 			matches: createMatches(filterData),
 			separator: this.labelService.getSeparator(stat.resource.scheme, stat.resource.authority),
@@ -1032,15 +1076,11 @@ export class FilesRenderer implements ICompressibleTreeRenderer<ExplorerItem, Fu
 		const extraClasses = ['explorer-item', 'explorer-item-edited'];
 		const fileKind = stat.isRoot ? FileKind.ROOT_FOLDER : stat.isDirectory ? FileKind.FOLDER : FileKind.FILE;
 
-		const theme = this.themeService.getFileIconTheme();
-		const themeIsUnhappyWithNesting = theme.hasFileIcons && (theme.hidesExplorerArrows || !theme.hasFolderIcons);
-		const realignNestedChildren = stat.nestedParent && themeIsUnhappyWithNesting;
-
 		const labelOptions: IFileLabelOptions = {
 			hidePath: true,
 			hideLabel: true,
 			fileKind,
-			extraClasses: realignNestedChildren ? [...extraClasses, 'align-nest-icon-with-parent-icon'] : extraClasses,
+			extraClasses,
 		};
 
 
@@ -1334,6 +1374,7 @@ export class FilesFilter implements ITreeFilter<ExplorerItem, FuzzyScore> {
 	}
 
 	filter(stat: ExplorerItem, parentVisibility: TreeVisibility): boolean {
+		if (stat instanceof SessionExplorerItem) { return true; }
 		// Add newly visited .gitignore files to the ignore tree
 		if (stat.name === '.gitignore' && this.ignoreTreesPerRoot.has(stat.root.resource.toString())) {
 			this.processIgnoreFile(stat.root.resource.toString(), stat.resource, false);
@@ -1419,6 +1460,7 @@ export class FileSorter implements ITreeSorter<ExplorerItem> {
 	) { }
 
 	compare(statA: ExplorerItem, statB: ExplorerItem): number {
+		if (statA instanceof SessionExplorerItem && statB instanceof SessionExplorerItem) { return statA.position - statB.position; }
 		// Do not sort roots
 		if (statA.isRoot) {
 			if (statB.isRoot) {
@@ -1578,6 +1620,7 @@ export class FileDragAndDrop implements ITreeDragAndDrop<ExplorerItem> {
 	}
 
 	onDragOver(data: IDragAndDropData, target: ExplorerItem | undefined, targetIndex: number | undefined, targetSector: ListViewTargetSector | undefined, originalEvent: DragEvent): boolean | ITreeDragOverReaction {
+		if (target instanceof SessionExplorerItem) { return false; }
 		if (!this.dropEnabled) {
 			return false;
 		}
@@ -1617,15 +1660,34 @@ export class FileDragAndDrop implements ITreeDragAndDrop<ExplorerItem> {
 		return this.handleDragOver(data, target, targetIndex, targetSector, originalEvent);
 	}
 
+	private static shouldReorderSiblings(items: readonly ExplorerItem[], target: ExplorerItem | undefined, targetSector: ListViewTargetSector | undefined, isCopy: boolean): target is ExplorerItem {
+		if (isCopy || !target?.parent || items.length === 0 || items.includes(target)) {
+			return false;
+		}
+		if (!items.every(item => !item.isRoot && item.parent === target.parent)) {
+			return false;
+		}
+		// Only reorder when hovering a sibling file or the top/bottom edge of a sibling folder;
+		// hovering the center of a sibling folder falls through to moving items into that folder.
+		if (target.isDirectory) {
+			return targetSector === ListViewTargetSector.TOP || targetSector === ListViewTargetSector.BOTTOM;
+		}
+		return true;
+	}
+
 	private handleDragOver(data: IDragAndDropData, target: ExplorerItem | undefined, targetIndex: number | undefined, targetSector: ListViewTargetSector | undefined, originalEvent: DragEvent): boolean | ITreeDragOverReaction {
 		const isCopy = originalEvent && ((originalEvent.ctrlKey && !isMacintosh) || (originalEvent.altKey && isMacintosh));
 		if (data instanceof ElementsDragAndDropData) {
 			const items = FileDragAndDrop.getStatsFromDragAndDropData(data);
-			if (!isCopy || items.every(item => item.isRoot)) {
-				const roots = items.length > 0 && items.every(item => item.isRoot);
-				const siblings = !!target?.parent && items.length > 0 && items.every(item => !item.isRoot && item.parent === target.parent);
-				if (!(roots ? !target || target.isRoot : siblings) || items.includes(target!)) { return false; }
+			if (items.length > 0 && items.every(item => item.isRoot)) {
+				if ((target && !target.isRoot) || (target && items.includes(target))) { return false; }
 				const after = !target || targetSector === ListViewTargetSector.BOTTOM || targetSector === ListViewTargetSector.CENTER_BOTTOM;
+				return { accept: true, bubble: TreeDragOverBubble.Down, autoExpand: false, effect: {
+					type: ListDragOverEffectType.Move, position: after ? ListDragOverEffectPosition.After : ListDragOverEffectPosition.Before,
+				} };
+			}
+			if (FileDragAndDrop.shouldReorderSiblings(items, target, targetSector, isCopy)) {
+				const after = targetSector === ListViewTargetSector.BOTTOM || targetSector === ListViewTargetSector.CENTER_BOTTOM;
 				return { accept: true, bubble: TreeDragOverBubble.Down, autoExpand: false, effect: {
 					type: ListDragOverEffectType.Move, position: after ? ListDragOverEffectPosition.After : ListDragOverEffectPosition.Before,
 				} };
@@ -1740,6 +1802,7 @@ export class FileDragAndDrop implements ITreeDragAndDrop<ExplorerItem> {
 	}
 
 	getDragURI(element: ExplorerItem): string | null {
+		if (element instanceof SessionExplorerItem) { return null; }
 		if (this.explorerService.isEditable(element)) {
 			return null;
 		}
@@ -1782,9 +1845,8 @@ export class FileDragAndDrop implements ITreeDragAndDrop<ExplorerItem> {
 				return;
 			}
 			const isCopy = (originalEvent.ctrlKey && !isMacintosh) || (originalEvent.altKey && isMacintosh);
-			if (!isCopy) {
-				const parent = target?.parent;
-				if (!target || !parent || !items.length || items.includes(target) || items.some(item => item.isRoot || item.parent !== parent)) { return; }
+			if (FileDragAndDrop.shouldReorderSiblings(items, target, targetSector, isCopy)) {
+				const parent = target.parent!;
 				const sorter = this.instantiationService.createInstance(FileSorter);
 				const siblings = [...parent.children.values()].sort((a, b) => sorter.compare(a, b));
 				const moving = siblings.filter(item => items.includes(item));
@@ -1816,10 +1878,25 @@ export class FileDragAndDrop implements ITreeDragAndDrop<ExplorerItem> {
 
 			// External file DND (Import/Upload file)
 			if (data instanceof NativeDragAndDropData) {
-				// Use local file import when supported
+				// Use local file import when supported; also capture virtual in-memory files
+				// (e.g. images dragged from browsers, chat apps, or screenshot overlays where
+				// Electron's webUtils.getPathForFile returns an empty string) synchronously
+				// before any async boundary clears DataTransfer.
 				if (!isWeb || (isTemporaryWorkspace(this.contextService.getWorkspace()) && WebFileSystemAccess.supported(mainWindow))) {
-					const fileImport = this.instantiationService.createInstance(ExternalFileImport);
-					await fileImport.import(resolvedTarget, originalEvent, mainWindow);
+					const rawFiles = !isWeb && originalEvent.dataTransfer?.files ? Array.from(originalEvent.dataTransfer.files) : [];
+					const virtualFiles = rawFiles.filter(file => !getPathForFile(file));
+					const hasPathBackedData = isWeb
+						|| rawFiles.some(file => Boolean(getPathForFile(file)))
+						|| Boolean(originalEvent.dataTransfer?.getData(CodeDataTransfers.FILES))
+						|| Boolean(originalEvent.dataTransfer?.getData(DataTransfers.RESOURCES));
+					if (hasPathBackedData) {
+						const fileImport = this.instantiationService.createInstance(ExternalFileImport);
+						await fileImport.import(resolvedTarget, originalEvent, mainWindow);
+					}
+					if (virtualFiles.length > 0) {
+						const browserUpload = this.instantiationService.createInstance(BrowserFileUpload);
+						await browserUpload.upload(resolvedTarget, virtualFiles as unknown as FileList);
+					}
 				}
 				// Otherwise fallback to browser based file upload
 				else {

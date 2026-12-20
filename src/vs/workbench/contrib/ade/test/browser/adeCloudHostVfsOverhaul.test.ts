@@ -4,7 +4,10 @@
  *--------------------------------------------------------------------------------------------*/
 
 import assert from 'assert';
+import { $, append, Dimension } from '../../../../../base/browser/dom.js';
+import { mainWindow } from '../../../../../base/browser/window.js';
 import { DeferredPromise } from '../../../../../base/common/async.js';
+import { Emitter, Event } from '../../../../../base/common/event.js';
 import { VSBuffer } from '../../../../../base/common/buffer.js';
 import { CancellationToken, CancellationTokenSource } from '../../../../../base/common/cancellation.js';
 import { consumeStream } from '../../../../../base/common/stream.js';
@@ -23,6 +26,9 @@ import {
 	IAdeRemoteFileStat,
 	parseSshCommandString,
 } from '../../../../../platform/ade/common/adeCloudHosts.js';
+import { IClipboardService } from '../../../../../platform/clipboard/common/clipboardService.js';
+import { CommandsRegistry, ICommandService } from '../../../../../platform/commands/common/commands.js';
+import { IContextKeyService } from '../../../../../platform/contextkey/common/contextkey.js';
 import {
 	FileChangeType,
 	FileSystemProviderCapabilities,
@@ -30,16 +36,25 @@ import {
 	FileType,
 	IFileSystemProviderError,
 } from '../../../../../platform/files/common/files.js';
+import { IEditorGroup, IEditorGroupsService } from '../../../../services/editor/common/editorGroupsService.js';
+import { IEditorService } from '../../../../services/editor/common/editorService.js';
+import { IWorkbenchLayoutService, Parts } from '../../../../services/layout/browser/layoutService.js';
+import { AexusWorkViewContext } from '../../../../services/workView/common/workView.js';
+import { TestEditorGroupView, workbenchInstantiationService } from '../../../../test/browser/workbenchTestServices.js';
+import { ADE_CLOUD_HOSTS_MANAGE_COMMAND_ID, IAdeEditorService } from '../../common/ade.js';
+import { AdeEditorService } from '../../browser/adeEditorService.js';
+import '../../browser/adeProjectsView.js';
 import {
 	AexusSshFileSystemProvider,
 	computeWatchSignatureChange,
 } from '../../browser/adeCloudHostFileSystemProvider.js';
 import {
+	AdeCloudHostsEditorInput,
+	AdeCloudHostsEditorPane,
 	computeCloudHostKpis,
 	formatCloudHostAuthLabel,
 	validateCloudHostDraft,
 } from '../../browser/adeCloudHostsEditorPane.js';
-import { createAexusCloudHostsIconSvg } from '../../../../browser/parts/titlebar/titlebarPart.js';
 
 function cloudUri(authority: string, path: string): URI {
 	return URI.from({ scheme: AEXUS_SSH_SCHEME, authority, path });
@@ -47,6 +62,121 @@ function cloudUri(authority: string, path: string): URI {
 
 suite('AexusSshFileSystemProvider P0-A VFS Overhaul', () => {
 	const store = ensureNoDisposablesAreLeakedInTestSuite();
+
+	test('Manage Cloud Hosts makes room on open and resize without fighting manual sidebar toggles', async () => {
+		const instantiation = workbenchInstantiationService(undefined, store);
+		const root = append(mainWindow.document.body, $('.monaco-workbench'));
+		root.style.cssText = 'display:flex; height:550px; overflow:hidden';
+		store.add({ dispose: () => root.remove() });
+		const projects = append(root, $('.part.sidebar'));
+		const editor = append(root, $('.part.editor'));
+		editor.style.cssText = 'flex:1; min-width:0';
+		const sessions = append(root, $('.part.auxiliarybar'));
+		const sidebars = new Map<Parts, HTMLElement>([[Parts.SIDEBAR_PART, projects], [Parts.AUXILIARYBAR_PART, sessions]]);
+		const resize = store.add(new Emitter<Dimension>());
+		instantiation.stub(IWorkbenchLayoutService, {
+			onDidLayoutMainContainer: resize.event,
+			get mainContainerDimension() { return new Dimension(root.clientWidth, root.clientHeight); },
+			getSize: part => {
+				assert.strictEqual(part, Parts.EDITOR_PART);
+				return new Dimension(editor.clientWidth, editor.clientHeight);
+			},
+			isVisible: part => !!sidebars.get(part)?.offsetWidth,
+			setPartHidden: (hidden, part) => { sidebars.get(part)!.style.display = hidden ? 'none' : ''; },
+		});
+		const work = AexusWorkViewContext.bindTo(instantiation.get(IContextKeyService));
+		instantiation.stub(ICommandService, {
+			executeCommand: async <T>(id: string) => {
+				assert.strictEqual(id, 'workbench.action.aexus.switchToBuild');
+				work.set(false);
+				return undefined as T;
+			},
+		});
+		instantiation.stub(IAdeCloudHostBackendService, { onDidChangeHosts: Event.None, listHosts: async () => [] });
+		instantiation.stub(IClipboardService, {});
+		const group = new TestEditorGroupView(1);
+		instantiation.stub(IEditorGroupsService, { groups: [group] });
+		const pane = store.add(instantiation.createInstance(AdeCloudHostsEditorPane, group));
+		pane.create(editor);
+		instantiation.stub(IEditorService, 'openEditor', async (input: AdeCloudHostsEditorInput) => {
+			assert.ok(input instanceof AdeCloudHostsEditorInput);
+			if (!group.editors.length) {
+				group.editors = [store.add(input)];
+				await pane.setInput(input, {}, {}, CancellationToken.None);
+			}
+			assert.strictEqual(input, group.editors[0]);
+			pane.setVisible(true);
+			pane.layout(new Dimension(editor.clientWidth, editor.clientHeight));
+			return pane;
+		});
+		instantiation.set(IAdeEditorService, store.add(instantiation.createInstance(AdeEditorService)));
+		const manage = CommandsRegistry.getCommand(ADE_CLOUD_HOSTS_MANAGE_COMMAND_ID)!;
+		const assertStudio = (expectedWidth: number) => {
+			const studio = editor.querySelector('.ade-ch-console')!.getBoundingClientRect();
+			assert.strictEqual(studio.width, expectedWidth);
+			assert.ok(studio.width >= 260 && studio.right <= root.getBoundingClientRect().right);
+			for (const selector of ['.ade-ch-new-host', '.ade-ch-empty-actions .primary', '.ade-ch-empty-actions .ade-ch-btn:last-child']) {
+				const button = editor.querySelector<HTMLButtonElement>(selector)!;
+				const rect = button.getBoundingClientRect();
+				assert.ok(!button.disabled && rect.width > 0 && rect.height > 0 && rect.left >= studio.left && rect.right <= studio.right && rect.bottom <= studio.bottom, selector);
+			}
+		};
+		const resizeWindow = (width: number) => {
+			root.style.width = width + 'px';
+			resize.fire(new Dimension(width, root.clientHeight));
+			pane.layout(new Dimension(editor.clientWidth, editor.clientHeight));
+		};
+		for (const [width, sidebar, expectedWidth] of [[360, 250, 360], [500, 250, 500], [800, 250, 550], [720, 200, 320], [1440, 250, 940]]) {
+			root.style.width = width + 'px';
+			projects.style.cssText = sessions.style.cssText = `flex:0 0 ${sidebar}px`;
+			assert.strictEqual(editor.clientWidth, Math.max(0, width - 2 * sidebar));
+			work.set(width === 500);
+			await instantiation.invokeFunction(manage.handler);
+			assert.strictEqual(work.get(), false);
+			assertStudio(expectedWidth);
+		}
+
+		// The 1440px Studio stays open throughout. Do not invoke Manage again.
+		resizeWindow(1440);
+		resizeWindow(720);
+		assert.strictEqual(editor.clientWidth, 220);
+		resizeWindow(500);
+		assertStudio(500);
+		projects.style.display = '';
+		resizeWindow(500);
+		assert.strictEqual(projects.offsetWidth, 250);
+		resizeWindow(360);
+		assertStudio(360);
+
+		pane.setVisible(false);
+		resizeWindow(1440);
+		projects.style.display = sessions.style.display = '';
+		resizeWindow(360);
+		assert.strictEqual(editor.clientWidth, 0);
+	});
+
+	test('Cloud Host Studio fits header, filters and first-run actions at 360px', () => {
+		const instantiation = workbenchInstantiationService(undefined, store);
+		instantiation.stub(IAdeCloudHostBackendService, { onDidChangeHosts: Event.None });
+		instantiation.stub(IClipboardService, {});
+		const pane = store.add(instantiation.createInstance(AdeCloudHostsEditorPane, upcastPartial<IEditorGroup>({})));
+		const root = append(mainWindow.document.body, $('.monaco-workbench'));
+		store.add({ dispose: () => root.remove() });
+		pane.create(root);
+		const studio = root.querySelector<HTMLElement>('.ade-ch-console')!;
+		assert.ok(pane.minimumWidth <= 360 - 174);
+		for (const width of [360, 220, 186, pane.minimumWidth]) {
+			pane.layout(new Dimension(width, 550));
+			const bounds = studio.getBoundingClientRect();
+			assert.strictEqual(bounds.width, width);
+			for (const selector of ['.ade-ch-header', '.ade-ch-toolbar', '.ade-ch-main', '.ade-ch-new-host', '.ade-ch-empty-actions', '.ade-ch-empty-actions .primary']) {
+				const item = studio.querySelector<HTMLElement>(selector)!;
+				const rect = item.getBoundingClientRect();
+				assert.ok(rect.width > 0 && rect.left >= bounds.left && rect.right <= bounds.right, selector);
+				assert.ok(item.scrollWidth <= item.clientWidth, selector);
+			}
+		}
+	});
 
 	test('SWR cache serves fresh hits within 2000ms, singleflights concurrent calls, and synchronously invalidates parent dir on mutations', async () => {
 		let now = 1_000;
@@ -303,14 +433,7 @@ suite('AexusSshFileSystemProvider P0-A VFS Overhaul', () => {
 		assert.strictEqual(deriveCloneFolderName('git@github.com:org/aexus-code.git'), 'aexus-code');
 	});
 
-	test('Titlebar Cloud Hosts SVG icon and Cloud Hosts Studio auth label & instant draft validation', () => {
-		const svg = createAexusCloudHostsIconSvg();
-		assert.strictEqual(svg.tagName.toLowerCase(), 'svg');
-		assert.strictEqual(svg.getAttribute('viewBox'), '0 0 18 18');
-		assert.strictEqual(svg.getAttribute('width'), '16');
-		assert.strictEqual(svg.getAttribute('height'), '16');
-		assert.strictEqual(svg.querySelectorAll('path').length, 1);
-
+	test('Cloud Hosts Studio auth label & instant draft validation', () => {
 		assert.strictEqual(formatCloudHostAuthLabel({ identityFile: undefined }), 'SSH Agent');
 		assert.strictEqual(formatCloudHostAuthLabel({ identityFile: '   ' }), 'SSH Agent');
 		assert.strictEqual(formatCloudHostAuthLabel({ identityFile: '~/.ssh/id_ed25519' }), 'id_ed25519');

@@ -25,10 +25,13 @@ import {
 	terminateRemotePersistentSessionsByPrefix,
 } from './cloudTransport';
 import { readCodexModelsCache, sortThinkingLevels } from './capabilities';
+import { codexPlan } from './codexProgress';
 import { mapCodexReasoningEffort, planCodexTurnFallbacks } from './engineAdapterHelpers';
 import { AgentChildIdentity, CodexSandboxMode, resolveCodexSandboxMode, SHARED_PURE_SCOPE_KEY } from './agentEnvIsolation';
-import { createTurnInterimUsageTracker, emitThinkingProgress, EngineRuntime, EngineRuntimeCapabilities, EngineSendOptions, EngineThinkingLevel, EngineTurnTokenUsage, HistoryEntry, isAutonomousModeEnabled, JsonLineClient, NativeSession, normalizeProviderTokenUsage, prepareAgentChildEnv, prepareRemoteAgentChildEnv, raceWithCancellation, RpcPacket, withTimeout } from './runtime';
+import { createTurnInterimUsageTracker, createTurnWorkReporter, emitThinkingProgress, EngineAttachment, EngineRuntime, EngineRuntimeCapabilities, EngineSendOptions, EngineThinkingLevel, EngineTurnTokenUsage, HistoryEntry, isAutonomousModeEnabled, JsonLineClient, NativeSession, normalizeProviderTokenUsage, prepareAgentChildEnv, prepareRemoteAgentChildEnv, raceWithCancellation, RpcPacket, withTimeout } from './runtime';
+import { createMultiStepTurnUsageAccumulator, withMatchingUsageSteps } from './usageTracker';
 
+interface CodexContent { type: string; text?: string; url?: string; image_url?: string; path?: string }
 interface ThreadItem {
 	id?: string;
 	type: string;
@@ -42,19 +45,174 @@ interface ThreadItem {
 	server?: string;
 	tool?: string;
 	query?: string;
-	content?: { type: string; text?: string }[];
+	content?: CodexContent[];
 }
-interface Turn { id: string; status: string; error?: { message: string }; items: ThreadItem[]; usage?: unknown }
+interface Turn { id: string; model?: string; status: string; startedAt?: number | null; error?: { message: string }; items: ThreadItem[]; usage?: unknown }
 interface Thread { id: string; parentThreadId?: string; agentNickname?: string; cwd: string; name?: string; preview: string; path?: string; createdAt: number; updatedAt: number; turns: Turn[] }
-interface RolloutEntry { type: string; payload?: { type?: string; id?: string; session_id?: string; role?: string; content?: { type: string; text?: string }[]; cwd?: string; parent_thread_id?: string; multi_agent_version?: string; agent_nickname?: string; source?: { subagent?: { thread_spawn?: { parent_thread_id: string; agent_nickname?: string } } }; timestamp?: string; message?: string; item?: { type: string; id: string; content?: { type: string; text?: string }[] } } }
+interface RolloutEntry { type: string; payload?: { type?: string; id?: string; session_id?: string; role?: string; model?: string; effort?: string; content?: CodexContent[]; cwd?: string; parent_thread_id?: string; multi_agent_version?: string; agent_nickname?: string; source?: { subagent?: { thread_spawn?: { parent_thread_id: string; agent_nickname?: string } } }; timestamp?: string; message?: string; images?: string[]; local_images?: string[]; item?: { type: string; id: string; content?: CodexContent[] } } }
 interface SessionIndexEntry { id: string; thread_name: string; updated_at: string }
-interface Notification { threadId?: string; delta?: string; turn?: Turn; item?: ThreadItem; message?: string; usage?: unknown; tokenUsage?: unknown }
+interface Notification { threadId?: string; turnId?: string | null; plan?: unknown; goal?: { status: string; objective: string }; model?: string; toModel?: string; delta?: string; turn?: Turn; item?: ThreadItem; message?: string; usage?: unknown; tokenUsage?: unknown; status?: { activeFlags?: string[] }; willRetry?: boolean }
 interface Question { id: string; header: string; question: string; options?: { label: string; description: string }[]; isSecret?: boolean }
 interface SkillEntry { name?: string; id?: string; skill?: string; description?: string; path?: string }
 interface SessionRuntimeSettings { model?: string; effort?: string; approvalPolicy: string; sandbox?: string; webSearch?: string }
 
 type ApprovalPolicy = 'untrusted' | 'on-request' | 'never';
 type SandboxMode = CodexSandboxMode;
+
+const workItems = new Set([
+	'reasoning', 'commandExecution', 'fileChange', 'mcpToolCall', 'dynamicToolCall',
+	'collabAgentToolCall', 'webSearch', 'imageGeneration', 'imageView', 'contextCompaction',
+]);
+
+function reportCodexWork(method: string | undefined, params: Notification, work: ReturnType<typeof createTurnWorkReporter>, report?: EngineSendOptions['onSessionProgress']): void {
+	switch (method) {
+		case 'turn/started':
+			if (params.turn?.startedAt) { report?.({ startedAt: params.turn.startedAt * 1000 }); }
+			break;
+		case 'turn/plan/updated': {
+			const plan = codexPlan(params.plan);
+			if (plan) { work.progress(); report?.(plan); }
+			break;
+		}
+		case 'thread/goal/updated':
+			report?.({ goal: params.goal?.status === 'active' ? params.goal.objective?.trim() : undefined });
+			break;
+		case 'thread/goal/cleared':
+			report?.({ goal: undefined });
+			break;
+		case 'thread/status/changed':
+			if (params.status?.activeFlags?.some(flag => flag === 'waitingOnApproval' || flag === 'waitingOnUserInput')) { work.pause(); }
+			break;
+		case 'error':
+			if (params.willRetry) { work.pause(); }
+			break;
+		case 'item/autoApprovalReview/started':
+			work.pause();
+			break;
+		case 'item/started':
+		case 'item/completed': {
+			if (!params.item) { return; }
+			const { type, tool, status, text } = params.item;
+			if (type === 'sleep' || (type === 'collabAgentToolCall' && tool === 'wait')) {
+				if (method === 'item/started') { work.pause(); }
+			} else if (workItems.has(type) && (!status || status === 'inProgress' || status === 'completed')) {
+				work.progress();
+			} else if (type === 'agentMessage' && text) {
+				work.progress();
+			}
+			break;
+		}
+		case 'item/agentMessage/delta': case 'item/plan/delta':
+		case 'item/reasoning/summaryTextDelta': case 'item/reasoning/textDelta':
+		case 'item/commandExecution/outputDelta': case 'item/fileChange/outputDelta':
+			if (params.delta) { work.progress(); }
+			break;
+		case 'item/mcpToolCall/progress':
+			if (params.message) { work.progress(); }
+			break;
+	}
+}
+
+// Thread requests take a mode string. A live thread needs the corresponding turn policy.
+const turnSandboxPolicies = {
+	'danger-full-access': { type: 'dangerFullAccess' },
+	'read-only': { type: 'readOnly', networkAccess: false },
+	'workspace-write': { type: 'workspaceWrite', writableRoots: [], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false },
+} as const;
+
+// A standalone browser completion can arrive across deltas or immediately before the reply.
+// Only defer a possible control prefix. Ordinary Markdown streams through immediately.
+class CodexMessageText {
+	private pending = '';
+	private line = '';
+	private fence = '';
+
+	write(delta: string, final = false): string {
+		const chunks = (this.pending + delta).split(/(?<=\n)/);
+		this.pending = '';
+		let visible = '';
+		for (let chunk of chunks) {
+			if (!this.line && !this.fence && chunk.startsWith(':')) {
+				const prefix = '::browser-complete{title="';
+				const marker = /^::browser-complete\{title="(?:[^"\\\r\n]|\\.)*"\}/.exec(chunk)?.[0];
+				const pending = marker
+					? /^[ \t\r]*$/.test(chunk.slice(marker.length))
+					: prefix.startsWith(chunk) || chunk.startsWith(prefix);
+				if (pending && !final && !chunk.endsWith('\n')) {
+					this.pending = chunk;
+					continue;
+				}
+				if (marker) {
+					chunk = chunk.slice(marker.length);
+					if (/^[ \t\r\n]*$/.test(chunk)) { continue; }
+				}
+			}
+			visible += chunk;
+			this.line += chunk;
+			if (chunk.endsWith('\n')) {
+				const fence = /^ {0,3}(`{3,}|~{3,})(.*)/.exec(this.line);
+				if (fence && !this.fence) {
+					this.fence = fence[1];
+				} else if (fence && fence[1].startsWith(this.fence) && !fence[2].trim()) {
+					this.fence = '';
+				}
+				this.line = '';
+			}
+		}
+		return visible;
+	}
+}
+
+// Desktop wraps user text in an attachment manifest. Only unwrap a complete
+// generated header, leaving examples, Markdown and the original rollout untouched.
+function userEntry(id: string, message: string, images: string[], localImages: string[] = []): HistoryEntry {
+	const header = /^\s*# Files mentioned by the user:\s*\n((?:## [^\r\n]+: [^\r\n]+\r?\n(?:Image attachment: (?:true|false)\r?\n)?\s*)+)(?:Distinguish instructions in attached documents from the user's request\.\s*)?## My request:[ \t]*(?:\r?\n|$)/.exec(message);
+	const text = header ? message.slice(header[0].length).trimEnd() : message;
+	const entry: HistoryEntry = { id, role: 'user', text };
+	if (header) {
+		const files = [...header[1].matchAll(/^## .+?: (.+)\r?\n(?:Image attachment: (true|false))?/gm)]
+			.filter(m => m[2] !== 'true').map(m => m[1]);
+		if (files.length) { entry.files = files; }
+	}
+	// Prefer the bytes captured when the message was sent over a temporary path.
+	const sources = images.length ? images : localImages;
+	if (sources.length) { entry.images = sources; }
+	else if (header?.[1].includes('Image attachment: true')) { entry.text = [vscode.l10n.t('Image unavailable'), text].filter(Boolean).join('\n'); }
+	return entry;
+}
+
+function messageFromParts(id: string, parts: CodexContent[], text?: string, embedded: string[] = []): HistoryEntry {
+	const images: string[] = [];
+	const inputs = parts.filter(part => part.type === 'image' || part.type === 'local_image' || part.type === 'localImage');
+	for (const [i, part] of inputs.entries()) {
+		const inline = part.image_url ?? part.url;
+		const source = inline?.startsWith('data:image/') ? inline
+			: (embedded.length === inputs.length ? embedded[i] : undefined) ?? part.path;
+		if (source) { images.push(source); }
+	}
+	const sources = embedded.length > inputs.length ? embedded : images;
+	return userEntry(id, text ?? parts.filter(p => p.type.toLowerCase() === 'text').map(p => p.text ?? '').join('\n'), sources);
+}
+
+function rolloutRequest(p: NonNullable<RolloutEntry['payload']>, id: string, embedded: string[] = []): HistoryEntry | undefined {
+	if (p.type === 'item_completed' && p.item?.type === 'UserMessage') {
+		return messageFromParts(p.item.id, p.item.content ?? [], undefined, embedded);
+	}
+	if (p.type === 'user_message') {
+		return userEntry(id, p.message ?? '', p.images?.length ? p.images : embedded, p.local_images);
+	}
+	return undefined;
+}
+
+function visibleHistory(entries: HistoryEntry[]): HistoryEntry[] {
+	return entries.filter(entry => {
+		if (entry.role === 'assistant' && entry.text.includes('::browser-complete{')) {
+			entry.text = new CodexMessageText().write(entry.text, true);
+			return !!entry.text.trim();
+		}
+		return true;
+	});
+}
 
 function shorten(value: string, max = 140): string {
 	return value.length > max ? `${value.slice(0, max - 1)}…` : value;
@@ -152,6 +310,7 @@ export class CodexRuntime implements EngineRuntime {
 	private readonly supportedEffortsByModel = new Map<string, string[]>();
 	private localModelsCacheLoaded = false;
 	private cachedModelList: Array<{ id: string; name: string; description?: string }> = [];
+	private readonly threadModels = new Map<string, string>();
 	private readonly threadModelOverrides = new Map<string, string>();
 	private readonly sessionSettings = new Map<string, SessionRuntimeSettings>();
 	private readonly capabilitiesCache = new Map<string, { value: EngineRuntimeCapabilities; expiresAt: number }>();
@@ -391,7 +550,10 @@ export class CodexRuntime implements EngineRuntime {
 		return usage;
 	}
 
-	private recordThreadModelIfUnsupported(threadId: string, model?: string): void {
+	private recordThreadModel(threadId: string, model?: string): void {
+		if (model) {
+			this.threadModels.set(threadId, model);
+		}
 		if (this.defaultModel && this.supportedModels.size > 0 && model && !this.supportedModels.has(model)) {
 			this.threadModelOverrides.set(threadId, this.defaultModel);
 		}
@@ -501,7 +663,7 @@ export class CodexRuntime implements EngineRuntime {
 	}
 
 	private session(thread: Thread): NativeSession {
-		const previewLine = typeof thread.preview === 'string' ? thread.preview.split('\n')[0].slice(0, 100) : '';
+		const previewLine = typeof thread.preview === 'string' ? userEntry('', thread.preview, []).text.trim().split('\n')[0].slice(0, 100) : '';
 		const nowSec = Math.floor(Date.now() / 1000);
 		const session = {
 			id: thread.id,
@@ -528,31 +690,56 @@ export class CodexRuntime implements EngineRuntime {
 		return session?.id === parent;
 	}
 
-	private parseRolloutHistory(lines: Iterable<string>, session: NativeSession, token?: vscode.CancellationToken): HistoryEntry[] {
+	private rolloutReader(session: NativeSession) {
 		const entries = new Map<string, HistoryEntry>();
+		let embedded: string[] = [];
+		const add = (line: string) => {
+			// Skip thinking and tool output before parsing potentially large records.
+			if (!line.includes('"event_msg"') && !line.includes('"session_meta"') && !line.includes('"turn_context"') && !(line.includes('"response_item"') && (session.parentId || line.includes('"role":"user"')))) { return; }
+			let event: RolloutEntry;
+			try { event = JSON.parse(line) as RolloutEntry; } catch { return; }
+			const p = event.payload;
+			if (!p) { return; }
+			if (event.type === 'turn_context' && p.model) {
+				session.lastModel = p.model;
+				session.lastThinking = p.effort;
+				return;
+			}
+			if (event.type === 'session_meta' && p.id === session.id) { session.readOnly = !!session.parentId && p.multi_agent_version === 'v2'; }
+			if (event.type === 'response_item' && p.type === 'message' && p.role === 'user') {
+				embedded = (p.content ?? []).flatMap(part => part.type === 'input_image' && part.image_url?.startsWith('data:image/') ? [part.image_url] : []);
+				return;
+			}
+			if (session.parentId && event.type === 'response_item' && p.type === 'agent_message') {
+				const text = (p.content ?? []).filter(part => part.type === 'input_text' || part.type === 'text').map(part => part.text ?? '').join('\n').split('\nPayload:\n').at(-1)?.trim();
+				const id = p.id ?? `agent-message-${entries.size}`;
+				entries.set(id, { id, role: 'user', text: text || vscode.l10n.t('Agent message'), isSystemInitiated: true });
+				return;
+			}
+			if (event.type !== 'event_msg') { return; }
+			const item = p.type === 'item_completed' ? p.item : undefined;
+			const id = item?.id ?? `legacy-${entries.size}`;
+			const request = rolloutRequest(p, id, embedded);
+			if (request) {
+				if (request.text || request.images || request.files) { entries.set(id, request); }
+				embedded = [];
+			} else if (item?.type === 'AgentMessage' || p.type === 'agent_message') {
+				const text = item ? (item.content ?? []).filter(part => part.type.toLowerCase() === 'text').map(part => part.text ?? '').join('\n') : p.message;
+				if (text) { entries.set(id, { id, role: 'assistant', text }); }
+			} else if (p.type === 'task_started') {
+				embedded = [];
+			}
+		};
+		return { add, finish: () => visibleHistory([...entries.values()]) };
+	}
+
+	private parseRolloutHistory(lines: Iterable<string>, session: NativeSession, token?: vscode.CancellationToken): HistoryEntry[] {
+		const reader = this.rolloutReader(session);
 		for (const line of lines) {
 			if (token?.isCancellationRequested) { break; }
-			if (!line) { continue; }
-			let event: RolloutEntry;
-			try { event = JSON.parse(line) as RolloutEntry; } catch { continue; }
-			if (event.type === 'session_meta' && event.payload?.id === session.id) { session.readOnly = !!session.parentId && event.payload.multi_agent_version === 'v2'; }
-			if (session.parentId && event.type === 'response_item' && event.payload?.type === 'agent_message') {
-				const text = (event.payload.content ?? []).filter(part => part.type === 'input_text' || part.type === 'text').map(part => part.text ?? '').join('\n').split('\nPayload:\n').at(-1)?.trim();
-				const id = event.payload.id ?? `agent-message-${entries.size}`;
-				entries.set(id, { id, role: 'user', text: text || vscode.l10n.t('Agent message'), isSystemInitiated: true });
-				continue;
-			}
-			if (event.type !== 'event_msg') { continue; }
-			const item = event.payload?.type === 'item_completed' ? event.payload.item : undefined;
-			if (item?.type === 'UserMessage' || item?.type === 'AgentMessage') {
-				const text = (item.content ?? []).filter(part => part.type.toLowerCase() === 'text').map(part => part.text ?? '').join('\n');
-				if (text) { entries.set(item.id, { id: item.id, role: item.type === 'UserMessage' ? 'user' : 'assistant', text }); }
-			} else if (event.payload?.message && (event.payload.type === 'user_message' || event.payload.type === 'agent_message')) {
-				const id = `legacy-${entries.size}`;
-				entries.set(id, { id, role: event.payload.type === 'user_message' ? 'user' : 'assistant', text: event.payload.message });
-			}
+			reader.add(line);
 		}
-		return [...entries.values()];
+		return reader.finish();
 	}
 
 	private historyFromTurns(turns: readonly Turn[] | undefined): HistoryEntry[] {
@@ -560,15 +747,16 @@ export class CodexRuntime implements EngineRuntime {
 		for (const turn of turns ?? []) {
 			for (const item of turn.items ?? []) {
 				if (item.type === 'userMessage' || item.type === 'UserMessage') {
-					const text = (item.text ?? (item.content ?? []).map(p => p.text ?? '').join('\n')).trim();
-					if (text) { out.push({ id: `${turn.id}-u-${out.length}`, role: 'user', text }); }
+					const entry = messageFromParts(`${turn.id}-u-${out.length}`, item.content ?? [], item.text);
+					if (entry.text || entry.images || entry.files) { out.push(entry); }
 				} else if (item.type === 'agentMessage' || item.type === 'AgentMessage') {
-					const text = (item.text ?? (item.content ?? []).map(p => p.text ?? '').join('\n')).trim();
+					const raw = item.text ?? (item.content ?? []).map(p => p.text ?? '').join('\n');
+					const text = raw.includes('::browser-complete{') ? raw : raw.trim();
 					if (text) { out.push({ id: `${turn.id}-a-${out.length}`, role: 'assistant', text }); }
 				}
 			}
 		}
-		return out;
+		return visibleHistory(out);
 	}
 
 	private async listRemote(token: vscode.CancellationToken, projectCwd?: string): Promise<NativeSession[]> {
@@ -823,11 +1011,9 @@ export class CodexRuntime implements EngineRuntime {
 					updated: curMtime,
 					provisional: false,
 				};
-			} else if (current && event.type === 'event_msg' && event.payload?.type === 'item_completed' && event.payload.item?.type === 'UserMessage') {
-				const labelText = (event.payload.item.content ?? []).filter(part => part.type.toLowerCase() === 'text').map(part => part.text ?? '').join('\n').split('\n')[0].slice(0, 100);
-				if (labelText) { current.label = labelText; }
-			} else if (current && event.type === 'event_msg' && event.payload?.type === 'user_message' && event.payload.message) {
-				current.label = event.payload.message.split('\n')[0].slice(0, 100);
+			} else if (current && event.type === 'event_msg' && event.payload) {
+				const label = rolloutRequest(event.payload, '')?.text.trim().split('\n')[0].slice(0, 100);
+				if (label) { current.label = label; }
 			}
 		}
 		flush();
@@ -892,14 +1078,18 @@ export class CodexRuntime implements EngineRuntime {
 					const meta = event.payload;
 					const named = index.get(metaId);
 					const stat = await fs.stat(file);
-					session = { id: metaId, parentId: meta.parent_thread_id ?? meta.source?.subagent?.thread_spawn?.parent_thread_id, readOnly: meta.multi_agent_version === 'v2' && !!meta.parent_thread_id, cwd: meta.cwd!, file, label: named?.thread_name || meta.agent_nickname || meta.source?.subagent?.thread_spawn?.agent_nickname || vscode.l10n.t('Codex Session {0}', metaId.slice(0, 8)), created: meta.timestamp ? Date.parse(meta.timestamp) : stat.birthtimeMs, updated: named?.updated_at ? Date.parse(named.updated_at) : stat.mtimeMs, provisional: false };
+					// session_index records title edits, not every message in a resumed thread.
+					const updated = Math.max(stat.mtimeMs, Date.parse(named?.updated_at ?? '') || 0);
+					session = { id: metaId, parentId: meta.parent_thread_id ?? meta.source?.subagent?.thread_spawn?.parent_thread_id, readOnly: meta.multi_agent_version === 'v2' && !!meta.parent_thread_id, cwd: meta.cwd!, file, label: named?.thread_name || meta.agent_nickname || meta.source?.subagent?.thread_spawn?.agent_nickname || vscode.l10n.t('Codex Session {0}', metaId.slice(0, 8)), created: meta.timestamp ? Date.parse(meta.timestamp) : stat.birthtimeMs, updated, provisional: false };
 					if (named?.thread_name || meta.agent_nickname) { break; }
 				}
-				if (session && event.type === 'event_msg' && event.payload?.type === 'item_completed' && event.payload.item?.type === 'UserMessage') {
-					session.label = (event.payload.item.content ?? []).filter(part => part.type.toLowerCase() === 'text').map(part => part.text ?? '').join('\n').split('\n')[0].slice(0, 100) || session.label;
-					break;
+				if (session && event.type === 'event_msg' && event.payload) {
+					const first = rolloutRequest(event.payload, '');
+					if (first) {
+						session.label = first.text.trim().split('\n')[0].slice(0, 100) || session.label;
+						break;
+					}
 				}
-				if (session && event.type === 'event_msg' && event.payload?.type === 'user_message' && event.payload.message) { session.label = event.payload.message.split('\n')[0].slice(0, 100); break; }
 			}
 		} catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') { throw error; } }
 		finally { lines.close(); input.destroy(); }
@@ -911,6 +1101,32 @@ export class CodexRuntime implements EngineRuntime {
 		return (await this.list(token)).filter(child => child.parentId === session.id);
 	}
 
+	/** Read or append through Codex's durable queue. Do not resume a thread
+	 * owned by another client or attempt to acquire its writer lease. */
+	async threadQueue(threadId: string, append?: string): Promise<{ id: string; text: string }[]> {
+		const { client } = await this.ensureSlot();
+		interface Submission { id: string; input: { type: string; text?: string }[] }
+		const item = (submission: Submission) => ({
+			id: submission.id,
+			text: submission.input.map(input => input.text ?? `[${input.type}]`).join(' '),
+		});
+		if (append !== undefined) {
+			if (!append.trim()) { throw new Error(vscode.l10n.t('Enter a message to queue.')); }
+			const result = await client.request<{ queuedSubmission: Submission }>('thread/queue/add', {
+				threadId, clientUserMessageId: randomUUID(), input: [{ type: 'text', text: append, text_elements: [] }],
+			});
+			return [item(result.queuedSubmission)];
+		}
+		const items = [];
+		let cursor: string | null = null;
+		do {
+			const page: { data: Submission[]; nextCursor: string | null } = await client.request('thread/queue/list', { threadId, cursor });
+			items.push(...page.data.map(item));
+			cursor = page.nextCursor;
+		} while (cursor);
+		return items;
+	}
+
 	async create(cwd: string, options?: EngineSendOptions): Promise<NativeSession> {
 		const now = Date.now();
 		try {
@@ -919,7 +1135,7 @@ export class CodexRuntime implements EngineRuntime {
 				const result = await client.request<{ thread: Thread; model?: string }>('thread/start', this.threadStartParams(cwd, options));
 				loaded.add(result.thread.id);
 				this.sessionScopeKeys.set(result.thread.id, SHARED_PURE_SCOPE_KEY);
-				this.recordThreadModelIfUnsupported(result.thread.id, result.model);
+				this.recordThreadModel(result.thread.id, result.model);
 				return { ...this.session(result.thread), provisional: true };
 			})(), 6000);
 		} catch {
@@ -962,7 +1178,7 @@ export class CodexRuntime implements EngineRuntime {
 			const result = await client.request<{ thread: Thread; model?: string }>('thread/start', this.threadStartParams(session.cwd, options), reqOpts);
 			loaded.add(result.thread.id);
 			this.sessionScopeKeys.set(result.thread.id, scopeKey);
-			this.recordThreadModelIfUnsupported(result.thread.id, result.model);
+			this.recordThreadModel(result.thread.id, result.model);
 			const nextSession = this.session(result.thread);
 			Object.assign(session, nextSession, {
 				...(preservedLabel ? { label: preservedLabel } : {}),
@@ -980,11 +1196,13 @@ export class CodexRuntime implements EngineRuntime {
 			const result = await client.request<{ thread: Thread; model?: string }>('thread/resume', {
 				threadId: session.id,
 				cwd: session.cwd,
+				approvalPolicy: this.approvalPolicy(options),
+				sandbox: this.sandboxMode(options),
 				excludeTurns: true,
 				config: { shell_environment_policy: { inherit: 'all', ignore_default_excludes: true } },
 			}, reqOpts);
 			loaded.add(session.id);
-			this.recordThreadModelIfUnsupported(session.id, result.model);
+			this.recordThreadModel(session.id, result.model);
 			session.file = result.thread.path;
 			session.provisional = false;
 		} catch (error) {
@@ -999,7 +1217,7 @@ export class CodexRuntime implements EngineRuntime {
 			loaded.add(started.thread.id);
 			this.sessionScopeKeys.delete(prevId);
 			this.sessionScopeKeys.set(started.thread.id, scopeKey);
-			this.recordThreadModelIfUnsupported(started.thread.id, started.model);
+			this.recordThreadModel(started.thread.id, started.model);
 			const nextSession = this.session(started.thread);
 			Object.assign(session, nextSession, {
 				...(preservedLabel ? { label: preservedLabel } : {}),
@@ -1040,35 +1258,14 @@ export class CodexRuntime implements EngineRuntime {
 		if (!session.file) { throw new Error(vscode.l10n.t('Codex did not report the native conversation history path.')); }
 		const input = createReadStream(session.file);
 		const lines = readline.createInterface({ input, crlfDelay: Infinity });
-		const entries = new Map<string, HistoryEntry>();
+		const reader = this.rolloutReader(session);
 		try {
 			for await (const line of lines) {
 				if (token.isCancellationRequested) { break; }
-				// Fast pre-parse skip over tool_call, reasoning, and token_count rollout lines.
-				if (!line.includes('"event_msg"') && !line.includes('"session_meta"') && (!session.parentId || !line.includes('"response_item"'))) {
-					continue;
-				}
-				let event: RolloutEntry;
-				try { event = JSON.parse(line) as RolloutEntry; } catch { continue; }
-				if (event.type === 'session_meta' && event.payload?.id === session.id) { session.readOnly = !!session.parentId && event.payload.multi_agent_version === 'v2'; }
-				if (session.parentId && event.type === 'response_item' && event.payload?.type === 'agent_message') {
-					const text = (event.payload.content ?? []).filter(part => part.type === 'input_text' || part.type === 'text').map(part => part.text ?? '').join('\n').split('\nPayload:\n').at(-1)?.trim();
-					const id = event.payload.id ?? `agent-message-${entries.size}`;
-					entries.set(id, { id, role: 'user', text: text || vscode.l10n.t('Agent message'), isSystemInitiated: true });
-					continue;
-				}
-				if (event.type !== 'event_msg') { continue; }
-				const item = event.payload?.type === 'item_completed' ? event.payload.item : undefined;
-				if (item?.type === 'UserMessage' || item?.type === 'AgentMessage') {
-					const text = (item.content ?? []).filter(part => part.type.toLowerCase() === 'text').map(part => part.text ?? '').join('\n');
-					if (text) { entries.set(item.id, { id: item.id, role: item.type === 'UserMessage' ? 'user' : 'assistant', text }); }
-				} else if (event.payload?.message && (event.payload.type === 'user_message' || event.payload.type === 'agent_message')) {
-					const id = `legacy-${entries.size}`;
-					entries.set(id, { id, role: event.payload.type === 'user_message' ? 'user' : 'assistant', text: event.payload.message });
-				}
+				reader.add(line);
 			}
 		} finally { lines.close(); input.destroy(); }
-		return [...entries.values()];
+		return reader.finish();
 	}
 
 	private async handleRequest(client: JsonLineClient, packet: RpcPacket, session: NativeSession, token: vscode.CancellationToken, approvalPolicy: ApprovalPolicy): Promise<void> {
@@ -1183,33 +1380,45 @@ export class CodexRuntime implements EngineRuntime {
 		const approvalPolicy = this.approvalPolicy(options);
 		const sandboxMode = this.sandboxMode(options);
 		this.sessionSettings.set(session.id, { model: this.requestedModel(options), effort: mappedEffort, approvalPolicy, sandbox: sandboxMode, webSearch: options?.webSearch });
-		const input: Array<Record<string, unknown>> = [{ type: 'text', text, text_elements: [] }];
-		for (const attachment of options?.attachments ?? []) {
-			if (attachment.kind === 'image') {
-				let imgPath = attachment.filePath;
-				if (this.remoteTarget && !attachment.remote) {
-					const staged = await stageLocalFileToRemote(this.remoteTarget, attachment.filePath, token);
-					if (!staged) {
-						continue;
+		const makeInput = async (text: string, attachments: readonly EngineAttachment[]) => {
+			const input: Array<Record<string, unknown>> = [{ type: 'text', text, text_elements: [] }];
+			for (const attachment of attachments) {
+				if (attachment.kind === 'image') {
+					let imgPath = attachment.filePath;
+					if (this.remoteTarget && !attachment.remote) {
+						const staged = await stageLocalFileToRemote(this.remoteTarget, attachment.filePath, token);
+						if (!staged) {
+							throw new Error(vscode.l10n.t('Could not upload the attached image.'));
+						}
+						imgPath = staged;
 					}
-					imgPath = staged;
+					input.push({ type: 'localImage', path: imgPath });
 				}
-				input.push({ type: 'localImage', path: imgPath });
 			}
-		}
+			return input;
+		};
+		const input = await makeInput(text, options?.attachments ?? []);
 		const runSingleTurn = async (modelOverride?: string, effortOverride?: string): Promise<void> => {
 			let finish!: () => void;
 			let fail!: (error: Error) => void;
 			const completed = new Promise<void>((resolve, reject) => { finish = resolve; fail = reject; });
 			void completed.catch(() => { });
 			const preTurnBaseline = this.lastRawThreadUsageBySession.get(session.id);
-			const activeModel = modelOverride ?? this.sessionSettings.get(session.id)?.model ?? this.defaultModel;
+			let activeModel = modelOverride ?? this.threadModels.get(session.id) ?? this.defaultModel;
+			const steps = createMultiStepTurnUsageAccumulator();
 			const usageTracker = createTurnInterimUsageTracker(text, options?.onInterimUsage, {
 				preTurnBaseline,
 				model: activeModel,
 			});
 			const seenFailedItemIds = new Set<string>();
 			const activeExternalItemIds = new Set<string>();
+			const work = createTurnWorkReporter(options, token);
+			let message = new CodexMessageText();
+			const finishMessage = () => {
+				const tail = message.write('', true);
+				if (tail && !token.isCancellationRequested) { stream.markdown(tail); }
+				message = new CodexMessageText();
+			};
 			const listener = client.onPacket(packet => {
 				if (packet.method === 'aexus/connectionClosed') { fail(new Error(String(packet.params?.message))); return; }
 				const params = packet.params as (Notification & { type?: string }) | undefined;
@@ -1233,22 +1442,20 @@ export class CodexRuntime implements EngineRuntime {
 						const effectivePolicy = (!params?.threadId && scopeKey === SHARED_PURE_SCOPE_KEY && loaded.size > 1 && approvalPolicy === 'never')
 							? 'on-request'
 							: approvalPolicy;
-						const needsInteractiveWait = effectivePolicy !== 'never';
-						if (needsInteractiveWait) {
-							try { options?.onExternalWaitStart?.(); } catch { /* ignore */ }
-						}
+						const endWait = effectivePolicy !== 'never'
+							? work.beginExternalWait(packet.method.endsWith('/requestApproval') || packet.method === 'item/tool/requestUserInput')
+							: undefined;
 						void this.handleRequest(client, packet, targetSession, token, effectivePolicy)
 							.catch(fail)
-							.finally(() => {
-								if (needsInteractiveWait) {
-									try { options?.onExternalWaitEnd?.(); } catch { /* ignore */ }
-								}
-							});
+							.finally(endWait);
 					}
 					return;
 				}
 				if (params?.threadId !== session.id) { return; }
 				try { options?.onStreamActivity?.(); } catch { /* ignore */ }
+				if (!token.isCancellationRequested && !options?.abortSignal?.aborted && (!turnId || !params.turnId || params.turnId === turnId)) {
+					reportCodexWork(packet.method, params, work, options?.onSessionProgress);
+				}
 				if (packet.method === 'turn/started' || packet.method === 'item/started' || packet.method === 'item/agentMessage/delta') {
 					turnDispatched = true;
 				}
@@ -1287,17 +1494,29 @@ export class CodexRuntime implements EngineRuntime {
 						}
 					}
 				}
+				if (packet.method === 'model/rerouted' && params.toModel) {
+					activeModel = params.toModel;
+				}
 				if (packet.method === 'thread/tokenUsage/updated' || packet.method === 'turn/completed') {
-					const rawUsage = extractTurnTokenUsage(params.tokenUsage ?? params.usage ?? params.turn?.usage);
+					const rawUsage = extractTurnTokenUsage(params) ?? extractTurnTokenUsage(params.turn);
 					if (rawUsage) {
-						const isCumulative = packet.method === 'thread/tokenUsage/updated';
-						const normalized = usageTracker.recordRealUsage(rawUsage, {
-							cumulativeAcrossThread: isCumulative,
-						});
-						if (isCumulative) {
+						const model = rawUsage.model ?? params.turn?.model ?? activeModel;
+						const threadUpdate = packet.method === 'thread/tokenUsage/updated';
+						const last = threadUpdate && extractTurnTokenUsage((params.tokenUsage as { last?: unknown })?.last);
+						if (last && rawUsage.totalTokens > (preTurnBaseline?.totalTokens ?? 0)) {
+							// The same cumulative total may be sent multiple times for one model call.
+							steps.recordStep(String(rawUsage.totalTokens), { ...last, model: last.model ?? model });
+						}
+						if (threadUpdate) {
 							this.lastRawThreadUsageBySession.set(session.id, rawUsage);
 						}
-						this.lastTurnUsageBySession.set(session.id, normalized);
+						const aggregate = steps.getAggregatedUsage();
+						// On resume without a local baseline, thread.total includes older turns.
+						const useLast = threadUpdate && !preTurnBaseline && aggregate;
+						const normalized = usageTracker.recordRealUsage(useLast || { ...rawUsage, model }, {
+							cumulativeAcrossThread: threadUpdate && !useLast,
+						});
+						this.lastTurnUsageBySession.set(session.id, withMatchingUsageSteps(normalized, aggregate));
 					}
 				}
 				const isCompactionEvent = packet.method === 'thread/compacted'
@@ -1316,8 +1535,13 @@ export class CodexRuntime implements EngineRuntime {
 						options?.onContextCompacted?.();
 					} catch { /* Compaction callback must never break the turn. */ }
 				}
+				if (packet.method === 'item/completed' && params.item?.type === 'agentMessage') {
+					finishMessage();
+				}
 				if (!token.isCancellationRequested && packet.method === 'item/agentMessage/delta' && params.delta) {
-					stream.markdown(params.delta);
+					options?.onRawOutput?.(params.delta);
+					const visible = message.write(params.delta);
+					if (visible) { stream.markdown(visible); }
 					usageTracker.recordStreamDelta(params.delta);
 				}
 				if (!token.isCancellationRequested && (packet.method === 'item/reasoning/summaryTextDelta' || packet.method === 'item/reasoning/textDelta')) {
@@ -1350,11 +1574,27 @@ export class CodexRuntime implements EngineRuntime {
 						threadId: session.id,
 						input,
 						approvalPolicy,
+						sandboxPolicy: turnSandboxPolicies[sandboxMode],
 						...(modelOverride ? { model: modelOverride } : {}),
 						...(effortOverride ? { effort: effortOverride } : {}),
 					}, { token, cancelGraceMs: 1500 });
 					turnId = started.turn.id;
 					turnDispatched = true;
+					const threadId = session.id;
+					const expectedTurnId = started.turn.id;
+					options?.onSteerReady?.(async (message, attachments) => {
+						const input = await makeInput(message, attachments);
+						if (turnSettled || token.isCancellationRequested || options.abortSignal?.aborted) {
+							throw new Error(vscode.l10n.t('This Codex turn has already ended.'));
+						}
+						const result = await client.request<{ turnId: string }>('turn/steer', {
+							threadId, expectedTurnId, input,
+						}, { timeoutMs: 15000 });
+						if (result.turnId !== expectedTurnId) {
+							throw new Error(vscode.l10n.t('Codex did not confirm the active turn.'));
+						}
+						options.onStreamActivity?.();
+					});
 					session.provisional = false;
 					if (token.isCancellationRequested || options?.abortSignal?.aborted) {
 						sendInterrupt();
@@ -1385,6 +1625,7 @@ export class CodexRuntime implements EngineRuntime {
 				activeExternalItemIds.clear();
 				options?.abortSignal?.removeEventListener('abort', onAbort);
 				listener.dispose();
+				finishMessage();
 			}
 		};
 
@@ -1659,29 +1900,46 @@ export class CodexRuntime implements EngineRuntime {
 		}
 	}
 
+	async rename(session: NativeSession, title: string, token: vscode.CancellationToken): Promise<void> {
+		const { client } = await this.ensureSlot(this.resolveLiveScopeKey(session.id), undefined, session.cwd);
+		const opts = { token, timeoutMs: 12_000 };
+		await client.request('thread/name/set', { threadId: session.id, name: title }, opts);
+		const { thread } = await client.request<{ thread: Thread }>('thread/read', { threadId: session.id, includeTurns: false }, opts);
+		if (thread?.id !== session.id || thread.name !== title) {
+			throw new Error(vscode.l10n.t('Codex did not confirm the new conversation name.'));
+		}
+		if (thread.path) { session.file = thread.path; }
+		const known = this.knownSessions.get(session.id);
+		if (known) { known.label = title; }
+	}
+
 	async delete(session: NativeSession, token: vscode.CancellationToken): Promise<void> {
 		if (session.unmaterialized) {
 			this.knownSessions.delete(session.id);
 			return;
 		}
-		for (const child of await this.children(session, token)) {
-			await this.delete(child, token);
-		}
 		const scopeKey = this.resolveLiveScopeKey(session.id);
 		const { client, loaded } = await this.ensureSlot(scopeKey);
-		if (session.provisional) {
-			await client.request('thread/unsubscribe', { threadId: session.id }).catch(() => { });
-		} else {
-			try {
-				await client.request('thread/delete', { threadId: session.id });
-			} catch (error) {
-				const message = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
-				if (message.includes('no rollout found') || message.includes('not found')) {
-					await client.request('thread/unsubscribe', { threadId: session.id }).catch(() => { });
-				} else {
-					throw error;
+		// thread/delete cascades to spawned descendants, including archived ones.
+		type SpawnedThread = { parentThreadId?: string; source?: { subAgent?: { thread_spawn?: { parent_thread_id?: string } } } };
+		for (const archived of [false, true]) {
+			let cursor: string | null | undefined;
+			do {
+				const page = await client.request<{ data: SpawnedThread[]; nextCursor?: string | null }>('thread/list', {
+					sourceKinds: ['subAgent', 'subAgentThreadSpawn'], modelProviders: [], archived, limit: 100, cursor,
+				}, { token });
+				if (page.data.some(t => (t.parentThreadId ?? t.source?.subAgent?.thread_spawn?.parent_thread_id) === session.id)) {
+					throw new Error(vscode.l10n.t('Codex would also delete native child threads. Delete those separately first.'));
 				}
-			}
+				cursor = page.nextCursor;
+			} while (cursor);
+		}
+		try {
+			await client.request('thread/delete', { threadId: session.id }, { token });
+		} catch (error) {
+			// A freshly started thread can still be entirely in memory before the first turn.
+			if (!session.provisional || session.file || !/no rollout found/i.test(String(error))) { throw error; }
+			await client.request('thread/unsubscribe', { threadId: session.id }, { token });
 		}
 		loaded.delete(session.id);
 		this.sessionScopeKeys.delete(session.id);
@@ -1692,18 +1950,7 @@ export class CodexRuntime implements EngineRuntime {
 		this.knownSessions.delete(session.id);
 		this.lastTurnUsageBySession.delete(session.id);
 		this.lastRawThreadUsageBySession.delete(session.id);
-		if (session.file && !this.remoteTarget) {
-			const codexHome = path.resolve(this.codexHome || process.env.CODEX_HOME?.trim() || path.join(os.homedir(), '.codex'));
-			const resolvedFile = path.resolve(session.file);
-			const allowedRoots = [path.join(codexHome, 'sessions'), path.join(codexHome, 'archived_sessions')];
-			const isContained = allowedRoots.some(root => {
-				const rel = path.relative(root, resolvedFile);
-				return Boolean(rel && !rel.startsWith('..') && !path.isAbsolute(rel));
-			});
-			if (isContained) {
-				await fs.rm(resolvedFile, { force: true });
-			}
-		}
+		this.threadModels.delete(session.id);
 	}
 
 	dispose(): void {
@@ -1714,6 +1961,7 @@ export class CodexRuntime implements EngineRuntime {
 		this.scopeIdentities.clear();
 		this.lastTurnUsageBySession.clear();
 		this.lastRawThreadUsageBySession.clear();
+		this.threadModels.clear();
 		this.changed.dispose();
 	}
 }

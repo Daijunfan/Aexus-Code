@@ -297,6 +297,9 @@ export interface IHoverLifecycleOptions {
 }
 
 export interface IHoverPositionOptions {
+	/** Position relative to a larger control while keeping the original target for hover and focus tracking. */
+	anchorElement?: HTMLElement;
+
 	/**
 	 * Position of the hover. The default is to show above the target. This option will be ignored
 	 * if there is not enough room to layout the hover in the specified position, unless the

@@ -2806,6 +2806,21 @@ suite('ChatWidget - acceptInput submission', () => {
 		});
 	}
 
+	test('switching sidebar sessions while the queue is accepting does not clear the next composer', async () => {
+		const fixture = createSubmissionWidget();
+		const result = new DeferredPromise<ChatSendResult>();
+		const queued = new DeferredPromise<ChatSendResult>();
+		fixture.chatService.sendRequest.returns(result.p);
+		const submitting = fixture.widget.acceptInput('Add to queue', { queue: ChatRequestQueueKind.Queued });
+		await timeout(0);
+		Object.defineProperty(fixture.widget, '_viewModel', { value: createSession(URI.parse('aexus-codex:/another-session')).viewModel });
+		await result.complete({ kind: 'queued', deferred: queued.p });
+		await queued.complete(fixture.sent);
+		await submitting;
+		assert.deepStrictEqual(fixture.acceptedRequests, [fixture.original.model.sessionResource]);
+		assert.strictEqual(fixture.input.acceptInput.callCount, 0);
+	});
+
 	test('does not report preserved-input background requests as user submissions', async () => {
 		const fixture = createSubmissionWidget();
 		await fixture.widget.acceptInput('Background continuation', { preserveInput: true });
@@ -2985,6 +3000,21 @@ suite('ChatWidget - acceptInput submission', () => {
 		assert.deepStrictEqual({ agentAfterOldRegistration, currentAgent, listening: fixture.availabilityChanged.hasListeners() }, {
 			agentAfterOldRegistration: undefined, currentAgent: 'another-agent', listening: false,
 		});
+	});
+
+	test('reused sidebar switches the displayed engine and routes typing to the active agent', async () => {
+		const fixture = createSessionBindingFixture();
+		fixture.widget.lockToCodingAgent('codex', 'Codex', 'aexus-codex');
+		const next = createSession(URI.parse('aexus-claude:/secretary'));
+		let placeholder: string | undefined;
+		Object.defineProperty(next.viewModel, 'setInputPlaceholder', { value: (value: string) => { placeholder = value; } });
+		Object.defineProperty(fixture.widget, '_viewModel', { value: next.viewModel });
+		Object.defineProperty(fixture.widget, '_updateInputPlaceholder', { value: () => { } });
+		fixture.contributions.set('aexus-claude', { type: 'aexus-claude', name: 'claude', displayName: 'Claude Code', description: '', icon: undefined });
+		fixture.bindSession(next.model);
+		assert.strictEqual(placeholder, 'Chat with Claude Code');
+		await fixture.widget.acceptInput('hello', fixture.options);
+		assert.strictEqual(fixture.chatService.sendRequest.firstCall.args[2].agentIdSilent, 'aexus-claude');
 	});
 
 	test('late contributions do not lock local conversations or replace an explicit agent', () => {

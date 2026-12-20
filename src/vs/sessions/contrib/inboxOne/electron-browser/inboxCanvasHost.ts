@@ -80,7 +80,7 @@ class InboxCanvasHost extends Disposable implements IInboxCanvasHost {
 		const placeholder = this.container.appendChild($('.browser-placeholder-contents'));
 		this.message = placeholder.appendChild($('.inbox-evidence-note', { role: 'status' }));
 		const targetWindow = getWindow(parent);
-		this.host = this._register(instantiationService.createInstance(WebContentsViewHost, targetWindow, () => focusWebContentsViewContainer(this.container)));
+		this.host = this._register(instantiationService.createInstance(WebContentsViewHost, targetWindow, () => focusWebContentsViewContainer(this.container), undefined));
 		placeholder.append(this.host.screenshotElement, this.host.pauseElement);
 		this.host.onContainerCreated(this.container);
 		this._register(addDisposableListener(viewport, 'scroll', () => this.layout(), true));

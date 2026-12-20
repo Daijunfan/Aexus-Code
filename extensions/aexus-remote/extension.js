@@ -1,0 +1,470 @@
+/*---------------------------------------------------------------------------------------------
+ *  Copyright (c) Microsoft Corporation. All rights reserved.
+ *  Licensed under the MIT License. See License.txt in the project root for license information.
+ *--------------------------------------------------------------------------------------------*/
+
+'use strict';
+
+const vscode = require('vscode');
+const { spawn, execFile } = require('node:child_process');
+const { createHash, randomBytes } = require('node:crypto');
+const { createServer } = require('node:net');
+const { createInterface } = require('node:readline');
+const { join } = require('node:path');
+
+const IDLE_HOST_TTL_MS = 60 * 60 * 1000;
+
+async function freePort(preferred) {
+	const tryBind = port => new Promise((resolve, reject) => {
+		const server = createServer();
+		server.once('error', reject);
+		server.listen(port, '127.0.0.1', () => {
+			const address = server.address();
+			server.close();
+			if (address && typeof address !== 'string') { resolve(address.port); }
+			else { reject(new Error('Could not allocate a local SSH connection.')); }
+		});
+	});
+	if (Number.isInteger(preferred) && preferred > 1024 && preferred < 65535) {
+		try { return await tryBind(preferred); } catch { /* Fall back to ephemeral port */ }
+	}
+	return tryBind(0);
+}
+
+// Deterministic per-host loopback port so the persistent remote WebContentsView
+// browser session keeps the same origin and reuses HTTP disk cache + V8 code cache
+// for the remote workbench bundle across sessions and restarts.
+function preferredHostPort(alias) {
+	const digest = createHash('sha256').update(String(alias)).digest();
+	return 41000 + (digest.readUInt16BE(0) % 8000);
+}
+
+function shutdownRemote(remote) {
+	try { remote.child.stdin.end(); } catch { /* ignore */ }
+	if (remote.socket) {
+		try {
+			execFile(remote.ssh, ['-S', remote.socket, '-O', 'exit', '--', remote.alias], { windowsHide: true, timeout: 3000 }, () => {
+				try { fs.unlinkSync(remote.socket); } catch { /* ignore */ }
+			});
+		} catch { /* ignore */ }
+	}
+	setTimeout(() => {
+		try {
+			if (remote.child.exitCode === null && !remote.child.killed) {
+				remote.child.kill('SIGTERM');
+			}
+		} catch { /* ignore */ }
+		if (remote.socket) {
+			try { fs.unlinkSync(remote.socket); } catch { /* ignore */ }
+		}
+	}, 1500).unref?.();
+}
+
+const http = require('node:http');
+const fs = require('node:fs');
+// Use the existing SSH connection. Only loopback HTTP services requested
+// by this workbench's asExternalUri resolver are forwarded.
+function probeHttpTunnel(port, timeoutMs = 1500) {
+	return new Promise(resolve => {
+		let settled = false;
+		const finish = ok => {
+			if (!settled) {
+				settled = true;
+				resolve(ok);
+			}
+		};
+		const req = http.get({ host: '127.0.0.1', port, path: '/', agent: false, timeout: timeoutMs }, res => {
+			res.resume();
+			// Any HTTP response (200/302/403) proves the remote server-main.js answered over the SSH Unix socket.
+			finish(typeof res.statusCode === 'number' && res.statusCode > 0);
+		});
+		req.on('timeout', () => { req.destroy(); finish(false); });
+		req.on('error', () => finish(false));
+	});
+}
+
+async function forward(remote, port) {
+	const local = await freePort();
+	await new Promise((resolve, reject) => {
+		execFile(remote.ssh, ['-S', remote.socket, '-O', 'forward', '-L', `127.0.0.1:${local}:127.0.0.1:${port}`, '--', remote.alias],
+			{ windowsHide: true, timeout: 10000 }, error => error ? reject(error) : resolve());
+	});
+	return local;
+}
+
+async function forwardUnixSocket(ssh, ctlSocket, alias, preferredPort, remoteSock) {
+	const tryForward = async port => {
+		await new Promise((resolve, reject) => {
+			execFile(ssh, ['-S', ctlSocket, '-O', 'forward', '-L', `127.0.0.1:${port}:${remoteSock}`, '--', alias],
+				{ windowsHide: true, timeout: 10000 }, error => error ? reject(error) : resolve());
+		});
+		return port;
+	};
+	const primary = await freePort(preferredPort);
+	try {
+		return await tryForward(primary);
+	} catch {
+		const fallback = await freePort(0);
+		return await tryForward(fallback);
+	}
+}
+
+function startAssets(root, host, handle) {
+	const scopes = new Set();
+	const assets = new Map(['index.html', 'service-worker.js', 'fake.html'].map(name =>
+		['/' + name, fs.readFileSync(join(root, 'out/vs/workbench/contrib/webview/browser/pre', name))]));
+	const server = http.createServer(async (req, res) => {
+		const match = /^\/forward\/([a-f0-9-]+)\/(\d{1,5})$/.exec(req.url);
+		if (req.method === 'POST' && match) {
+			const port = Number(match[2]);
+			if (match[1] !== handle || port < 1024 || port > 65535 || req.headers.host !== `127.0.0.1:${server.address().port}`) {
+				res.writeHead(403).end();
+				return;
+			}
+			try {
+				const remote = await host.ready;
+				const origin = `http://127.0.0.1:${remote.port}`;
+				if (req.headers.origin !== origin) { res.writeHead(403).end(); return; }
+				res.setHeader('Access-Control-Allow-Origin', origin);
+				if (!host.ports.has(port)) { host.ports.set(port, forward(remote, port)); }
+				res.end(String(await host.ports.get(port)));
+			} catch {
+				host.ports.delete(port);
+				res.writeHead(502).end();
+			}
+			return;
+		}
+		let file = req.url.split('?')[0];
+		if (req.headers.host === `localhost:${server.address().port}`) {
+			// Antigravity accepts localhost but not its subdomains. Each
+			// tab owns its port and may mount multiple webviews (e.g. chat
+			// panel + artifact/settings custom editors + built-in previews)
+			// bound to this tab's parentOrigin, each isolated by its own path scope.
+			const parts = /^\/([a-v0-9]{52})(\/[^/]+)$/.exec(file);
+			if (parts && parts[2] === '/index.html') {
+				const params = new URL(req.url, 'http://localhost').searchParams;
+				const remote = await host.ready;
+				const extId = params.get('extensionId') || '';
+				const allowedExt = extId === 'google.google-antigravity' || extId.startsWith('vscode.');
+				if (params.get('parentOrigin') === `http://127.0.0.1:${remote.port}` && allowedExt) {
+					scopes.add(parts[1]);
+				} else { res.writeHead(403).end(); return; }
+			}
+			if (!parts || !scopes.has(parts[1])) { res.writeHead(404).end(); return; }
+			file = parts[2];
+		} else if (!/^[a-v0-9]{52}\.localhost:\d+$/.test(req.headers.host || '')) {
+			res.writeHead(404).end();
+			return;
+		}
+		const data = assets.get(file);
+		if (!data) {
+			res.writeHead(404);
+			res.end();
+			return;
+		}
+		res.setHeader('Content-Type', file.endsWith('.js') ? 'application/javascript' : 'text/html');
+		res.end(data);
+	});
+	return new Promise((resolve, reject) => {
+		server.once('error', reject);
+		server.listen(0, '127.0.0.1', () => resolve(server));
+	});
+}
+
+async function connect(alias, inline) {
+	const target = await vscode.commands.executeCommand('aexus.ade.getCloudHostSshContext', alias);
+	if (!target?.alias) { throw vscode.RemoteAuthorityResolverError.NotAvailable('Unknown SSH project host.'); }
+	if (target.os === 'windows') {
+		throw vscode.RemoteAuthorityResolverError.NotAvailable(`Aexus remote native workbench is not supported on Windows host ${alias}.`);
+	}
+	const { commit, aexusVersion } = require(join(vscode.env.appRoot, 'product.json'));
+	if (!/^[a-f0-9]{40}$/.test(commit)) { throw vscode.RemoteAuthorityResolverError.NotAvailable('Missing Aexus server build identifier.'); }
+	const token = randomBytes(32).toString('hex');
+	const ssh = target.sshExecutable || 'ssh';
+	const version = inline ? aexusVersion : commit;
+	if (inline && !/^\d+\.\d+\.\d+$/.test(version)) { throw new Error('Missing Aexus server version.'); }
+
+	if (inline) {
+		const socket = '/tmp/aexus-' + randomBytes(12).toString('hex') + '.ctl';
+		const args = ['-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'ExitOnForwardFailure=yes',
+			'-o', 'ServerAliveInterval=10', '-o', 'ServerAliveCountMax=3', '-o', 'TCPKeepAlive=yes',
+			'-o', 'ControlMaster=yes', '-o', 'ControlPersist=no', '-S', socket];
+		if (target.effectiveSshConfigPath) { args.push('-F', target.effectiveSshConfigPath); }
+		// Reuse a persistent per-version server-main.js daemon (with upstream auto-shutdown)
+		// so reconnects, app restarts, and hot-updates skip cold Node server startup.
+		const launch = `set -e
+umask 077
+root="$HOME/.aexus-code-server/bin/${version}"
+test -x "$root/node" || { echo 'Aexus remote server is not installed' >&2; exit 1; }
+run="$HOME/.aexus-code-server/run/inline-${version}"
+mkdir -p "$run"
+chmod 700 "$run"
+read -r new_token
+stamp=$(stat -c '%Y-%s' "$root/out/server-main.js" 2>/dev/null || stat -f '%m-%z' "$root/out/server-main.js" 2>/dev/null || echo 0)
+sock="$run/server.sock"
+probe_sock() {
+  "$root/node" -e 'const n=require("net"),s=n.connect(process.argv[1],()=>{s.end();process.exit(0)});s.on("error",()=>process.exit(1));setTimeout(()=>process.exit(1),1500)' "$1" 2>/dev/null
+}
+reused=0
+if test -f "$run/server.pid" && test -f "$run/key" && test -S "$sock" && test "$(cat "$run/server.stamp" 2>/dev/null)" = "$stamp"; then
+  oldpid=$(cat "$run/server.pid" 2>/dev/null || true)
+  if test -n "$oldpid" && kill -0 "$oldpid" 2>/dev/null && probe_sock "$sock"; then
+    reused=1
+  fi
+fi
+if test "$reused" -eq 0; then
+  if test -f "$run/server.pid"; then
+    oldpid=$(cat "$run/server.pid" 2>/dev/null || true)
+    test -n "$oldpid" && kill "$oldpid" 2>/dev/null || true
+  fi
+  rm -f "$sock"
+  printf %s "$new_token" > "$run/key"
+  chmod 600 "$run/key"
+  printf %s "$stamp" > "$run/server.stamp"
+  nohup "$root/node" "$root/out/server-main.js" --socket-path="$sock" --connection-token-file="$run/key" --disable-telemetry --disable-experiments --extensions-dir="$HOME/.aexus-code-server/extensions" --server-data-dir="$HOME/.aexus-code-server" </dev/null >>"$run/server.log" 2>&1 &
+  pid=$!
+  printf %s "$pid" > "$run/server.pid"
+  ready=0
+  for _ in $(seq 1 200); do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      tail -n 20 "$run/server.log" >&2 2>/dev/null || true
+      echo 'Aexus remote server exited during startup' >&2
+      exit 1
+    fi
+    if test -S "$sock" && probe_sock "$sock"; then
+      ready=1
+      break
+    fi
+    sleep 0.05
+  done
+  test "$ready" -eq 1 || { echo 'Aexus remote server timed out waiting for socket' >&2; exit 1; }
+fi
+active_token=$(cat "$run/key")
+printf 'AEXUS_READY %s %s\\n' "$sock" "$active_token"
+cat >/dev/null`;
+		const child = spawn(ssh, [...args, '--', target.alias, launch], { windowsHide: true });
+		child.stdin.on('error', () => {});
+		child.stdin.write(token + '\n');
+		return new Promise((resolve, reject) => {
+			let settled = false;
+			let stderrText = '';
+			const fail = (overrideReason) => {
+				if (settled) { return; }
+				settled = true;
+				clearTimeout(timeout);
+				try { child.stdin.end(); } catch { /* ignore */ }
+				try { fs.unlinkSync(socket); } catch { /* ignore */ }
+				const detail = overrideReason || stderrText.trim().split(/\r?\n/).find(line => /not installed/i.test(line)) || stderrText.trim().split(/\r?\n/).slice(-1)[0];
+				const reason = detail
+					? `Cannot start the Aexus remote extension host on ${alias}: ${detail}`
+					: `Cannot start the Aexus remote extension host on ${alias}. Check SSH and the remote server installation.`;
+				reject(vscode.RemoteAuthorityResolverError.NotAvailable(reason));
+			};
+			const timeout = setTimeout(() => fail(), 30000);
+			child.stderr.on('data', chunk => {
+				if (stderrText.length < 2048) { stderrText += String(chunk); }
+			});
+			child.once('error', () => fail());
+			child.once('exit', () => {
+				try { fs.unlinkSync(socket); } catch { /* ignore */ }
+				fail();
+			});
+			createInterface({ input: child.stdout }).on('line', line => {
+				if (settled || !line.startsWith('AEXUS_READY ')) { return; }
+				const parts = line.split(' ');
+				const remoteSock = parts[1];
+				const resolvedToken = parts[2];
+				if (!remoteSock || !resolvedToken) { return; }
+				void forwardUnixSocket(ssh, socket, target.alias, preferredHostPort(alias), remoteSock).then(boundPort => {
+					if (settled) { return; }
+					settled = true;
+					clearTimeout(timeout);
+					resolve({ child, port: boundPort, token: resolvedToken, ssh, socket, alias: target.alias });
+				}, err => {
+					fail(err instanceof Error ? err.message : String(err));
+				});
+			});
+		});
+	}
+
+	const port = await freePort(0);
+	const dir = '/tmp/aexus-' + randomBytes(12).toString('hex');
+	const args = ['-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'ExitOnForwardFailure=yes',
+		'-o', 'ServerAliveInterval=10', '-o', 'ServerAliveCountMax=3', '-o', 'TCPKeepAlive=yes',
+		'-L', `127.0.0.1:${port}:${dir}/server.sock`];
+	if (target.effectiveSshConfigPath) { args.push('-F', target.effectiveSshConfigPath); }
+	const socket = dir + '.ctl';
+	const launch = `set -e
+umask 077
+root="$HOME/.aexus-code-server/bin/${version}"
+test -x "$root/node" || { echo 'Aexus remote server is not installed' >&2; exit 1; }
+mkdir ${dir}
+read -r token
+printf %s "$token" > ${dir}/key
+"$root/node" "$root/out/server-main.js" --socket-path=${dir}/server.sock --connection-token-file=${dir}/key --disable-telemetry --disable-experiments --extensions-dir="$HOME/.aexus-code-server/extensions" --server-data-dir="$HOME/.aexus-code-server" </dev/null &
+pid=$!
+trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; unlink ${dir}/key; if test -S ${dir}/server.sock; then unlink ${dir}/server.sock; fi; rmdir ${dir}' EXIT
+cat >/dev/null`;
+	const child = spawn(ssh, [...args, '--', target.alias, launch], { windowsHide: true });
+	child.stdin.on('error', () => {});
+	child.stdin.write(token + '\n');
+	return new Promise((resolve, reject) => {
+		let stderrText = '';
+		const fail = () => {
+			child.stdin.end();
+			const detail = stderrText.trim().split(/\r?\n/).find(line => /not installed/i.test(line)) || stderrText.trim().split(/\r?\n/).slice(-1)[0];
+			const reason = detail
+				? `Cannot start the Aexus remote extension host on ${alias}: ${detail}`
+				: `Cannot start the Aexus remote extension host on ${alias}. Check SSH and the remote server installation.`;
+			reject(vscode.RemoteAuthorityResolverError.NotAvailable(reason));
+		};
+		const timeout = setTimeout(fail, 30000);
+		child.stderr.on('data', chunk => {
+			if (stderrText.length < 2048) { stderrText += String(chunk); }
+		});
+		child.once('error', () => { clearTimeout(timeout); fail(); });
+		child.once('exit', () => { clearTimeout(timeout); fail(); });
+		createInterface({ input: child.stdout }).on('line', line => {
+			if (line === `Extension host agent listening on ${dir}/server.sock`) {
+				clearTimeout(timeout);
+				resolve({ child, port, token, ssh, socket, alias: target.alias });
+			}
+		});
+	});
+}
+
+exports.activate = function (context) {
+	let connection;
+	const hosts = new Map();
+	const leases = new Map();
+	const disposeHost = host => {
+		host.dead = true;
+		if (host.idleTimer) {
+			clearTimeout(host.idleTimer);
+			host.idleTimer = undefined;
+		}
+		if (hosts.get(host.alias) === host) { hosts.delete(host.alias); }
+		host.ready.then(remote => shutdownRemote(remote), () => {});
+	};
+	const release = handle => {
+		const lease = leases.get(handle);
+		if (!lease) { return; }
+		const { host, assets } = lease;
+		assets.then(server => server.close(), () => {});
+		leases.delete(handle);
+		if (host.dead) {
+			host.users = Math.max(0, host.users - 1);
+			disposeHost(host);
+			return;
+		}
+		if (--host.users <= 0) {
+			host.users = 0;
+			if (!host.idleTimer) {
+				// Keep the SSH tunnel and remote server warm across tab close/reopen and
+				// session switches so reopening a remote agent does not cold-start SSH.
+				host.idleTimer = setTimeout(() => {
+					host.idleTimer = undefined;
+					if (host.users === 0) { disposeHost(host); }
+				}, IDLE_HOST_TTL_MS);
+				host.idleTimer.unref?.();
+			}
+		}
+	};
+	context.subscriptions.push({ dispose() {
+		connection?.stdin.end();
+		for (const handle of [...leases.keys()]) { release(handle); }
+		for (const host of [...hosts.values()]) { disposeHost(host); }
+	} });
+	context.subscriptions.push(vscode.commands.registerCommand('_aexus.isRemoteViewAlive', async handle => {
+		const lease = leases.get(handle);
+		if (!lease || lease.host.dead) { return false; }
+		try {
+			const [remote, assets] = await Promise.all([lease.host.ready, lease.assets]);
+			if (lease.host.dead || remote.child.exitCode !== null || remote.child.killed || !assets.listening) {
+				return false;
+			}
+			// Verify the remote server-main.js actually responds over the forwarded Unix socket
+			// (plain local TCP connect can succeed on ssh -L even after the remote socket dies).
+			return await probeHttpTunnel(remote.port, 1500);
+		} catch {
+			return false;
+		}
+	}));
+	const ensureHost = alias => {
+		let host = hosts.get(alias);
+		if (host?.dead) {
+			disposeHost(host);
+			host = undefined;
+		}
+		if (host?.idleTimer) {
+			clearTimeout(host.idleTimer);
+			host.idleTimer = undefined;
+		}
+		if (!host) {
+			host = { alias, users: 0, dead: false, ports: new Map(), idleTimer: undefined, ready: connect(alias, true) };
+			hosts.set(alias, host);
+			const forget = () => {
+				host.dead = true;
+				if (host.idleTimer) { clearTimeout(host.idleTimer); host.idleTimer = undefined; }
+				if (hosts.get(alias) === host) { hosts.delete(alias); }
+			};
+			host.ready.then(remote => remote.child.once('exit', forget), forget);
+		}
+		return host;
+	};
+	context.subscriptions.push(vscode.commands.registerCommand('_aexus.prewarmRemoteHost', async alias => {
+		if (!alias) { return; }
+		const host = ensureHost(alias);
+		try {
+			await host.ready;
+			host.readyResolved = true;
+		} catch {
+			return;
+		}
+		if (!host.dead && host.users === 0 && !host.idleTimer) {
+			host.idleTimer = setTimeout(() => {
+				host.idleTimer = undefined;
+				if (host.users === 0) { disposeHost(host); }
+			}, IDLE_HOST_TTL_MS);
+			host.idleTimer.unref?.();
+		}
+	}));
+	context.subscriptions.push(vscode.commands.registerCommand('_aexus.releaseRemoteView', release));
+	context.subscriptions.push(vscode.commands.registerCommand('_aexus.acquireRemoteView', async (alias, handle) => {
+		if (!alias || !handle || leases.has(handle)) { throw new Error('Invalid remote editor'); }
+		let host = ensureHost(alias);
+		let reusedExisting = host.readyResolved === true;
+		if (reusedExisting) {
+			const existingRemote = await host.ready.catch(() => undefined);
+			if (!existingRemote || existingRemote.child.exitCode !== null || existingRemote.child.killed || !await probeHttpTunnel(existingRemote.port, 1500)) {
+				disposeHost(host);
+				host = ensureHost(alias);
+			}
+		}
+		host.users++;
+		const assets = startAssets(vscode.env.appRoot, host, handle);
+		leases.set(handle, { host, assets });
+		try {
+			const [remote, local] = await Promise.all([host.ready, assets]);
+			host.readyResolved = true;
+			const url = new URL(`http://127.0.0.1:${remote.port}/`);
+			url.searchParams.set('tkn', remote.token);
+			url.searchParams.set('aexusViewId', handle);
+			url.searchParams.set('aexusViewPort', String(local.address().port));
+			return url.href;
+		} catch (error) {
+			release(handle);
+			throw error;
+		}
+	}));
+	context.subscriptions.push(vscode.workspace.registerRemoteAuthorityResolver('aexus', {
+		async resolve(authority) {
+			const alias = authority.slice('aexus+'.length);
+			if (!authority.startsWith('aexus+') || !alias) { throw vscode.RemoteAuthorityResolverError.NotAvailable('Missing SSH host.'); }
+			connection?.stdin.end();
+			const remote = await connect(alias, false);
+			connection = remote.child;
+			return new vscode.ResolvedAuthority('127.0.0.1', remote.port, remote.token);
+		}
+	}));
+};

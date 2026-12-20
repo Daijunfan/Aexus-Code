@@ -223,6 +223,28 @@ export interface IContextViewProvider {
 	layout(): void;
 }
 
+// A composite input can contain a toolbar with many different dropdowns.
+// Keep their anchors local to the input without changing global pickers.
+const pickerAnchors = new WeakMap<HTMLElement, HTMLElement>();
+
+export function registerPickerAnchor(owner: HTMLElement, anchor: HTMLElement): IDisposable {
+	pickerAnchors.set(owner, anchor);
+	return toDisposable(() => pickerAnchors.delete(owner));
+}
+
+export function getPickerAnchor(target: unknown): HTMLElement | undefined {
+	for (let node: HTMLElement | null = DOM.isHTMLElement(target) ? target : null; node; node = node.parentElement) {
+		const anchor = pickerAnchors.get(node);
+		if (anchor) { return anchor; }
+	}
+	return undefined;
+}
+
+export function abovePickerAnchor(element: HTMLElement): IAnchor {
+	const rect = getAnchorRect(element);
+	return { x: rect.left, y: rect.top - 6, width: rect.width, height: rect.height + 12 };
+}
+
 export function getAnchorRect(anchor: HTMLElement | StandardMouseEvent | IAnchor): IRect {
 	// Get the element's position and size (to anchor the view)
 	if (DOM.isHTMLElement(anchor)) {

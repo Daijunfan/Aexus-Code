@@ -24,6 +24,18 @@ export function focusWebContentsViewContainer(container: HTMLElement): void {
 	container.ownerDocument.getSelection()?.removeAllRanges();
 }
 
+export interface IWebContentsViewHostOptions {
+	/**
+	 * When true, passive notification toasts (`notification-toast-container`) do not hide
+	 * or pause this view, while explicit overlays (menus, dialogs, quick inputs, and the
+	 * notification center) still pause it normally.
+	 */
+	readonly ignoreNotificationToasts?: boolean;
+	readonly pauseHeading?: string;
+	readonly pauseDetail?: string;
+	readonly shouldDispatchKeyCommand?: (event: IBrowserViewKeyDownEvent) => boolean;
+}
+
 /** Native browser content presentation without browser chrome or editor ownership. */
 export class WebContentsViewHost extends Disposable {
 
@@ -47,6 +59,7 @@ export class WebContentsViewHost extends Disposable {
 	constructor(
 		private readonly targetWindow: CodeWindow,
 		private readonly ensureBrowserFocus: () => void,
+		private readonly _options: IWebContentsViewHostOptions | undefined,
 		@ILogService private readonly logService: ILogService,
 		@IKeybindingService private readonly keybindingService: IKeybindingService,
 	) {
@@ -56,8 +69,8 @@ export class WebContentsViewHost extends Disposable {
 		const message = $('.browser-overlay-paused-message');
 		const heading = $('.browser-overlay-paused-heading');
 		const detail = $('.browser-overlay-paused-detail');
-		heading.textContent = localize('browser.overlayPauseHeading.notification', "Paused due to Notification");
-		detail.textContent = localize('browser.overlayPauseDetail.notification', "Dismiss the notification to continue using the browser.");
+		heading.textContent = this._options?.pauseHeading ?? localize('browser.overlayPauseHeading.notification', "Paused due to Notification");
+		detail.textContent = this._options?.pauseDetail ?? localize('browser.overlayPauseDetail.notification', "Dismiss the notification to continue using the browser.");
 		message.appendChild(heading);
 		message.appendChild(detail);
 		this._overlayPauseElement.appendChild(message);
@@ -96,6 +109,9 @@ export class WebContentsViewHost extends Disposable {
 		} else if (!visible && immediate) {
 			// A hide requested earlier in this frame still waits for that frame, so hide now.
 			this._refresh(false, true);
+		} else if (visible && this._model && !this._model.visible) {
+			// Ensure a model that was hidden externally (e.g. shared view handoff or reload) is shown again.
+			this._refresh(false, false);
 		}
 	}
 
@@ -218,7 +234,10 @@ export class WebContentsViewHost extends Disposable {
 		if (!this._container) {
 			return;
 		}
-		const overlays = this._overlayManager.getOverlappingOverlays(this._container);
+		const rawOverlays = this._overlayManager.getOverlappingOverlays(this._container);
+		const overlays = this._options?.ignoreNotificationToasts
+			? rawOverlays.filter(overlay => !overlay.isToast)
+			: rawOverlays;
 		const obscured = overlays.length > 0;
 		this._overlayPauseElement.classList.toggle('show-message', overlays.some(overlay => overlay.type === BrowserOverlayType.Notification));
 		if (obscured !== this._overlayObscured) {
@@ -261,6 +280,9 @@ export class WebContentsViewHost extends Disposable {
 			return;
 		}
 		try {
+			if (this._options?.shouldDispatchKeyCommand && !this._options.shouldDispatchKeyCommand(keyEvent)) {
+				return;
+			}
 			const event = new StandardKeyboardEvent(new KeyboardEvent('keydown', keyEvent));
 			this.keybindingService.dispatchEvent(event, this._container);
 		} catch (error) {

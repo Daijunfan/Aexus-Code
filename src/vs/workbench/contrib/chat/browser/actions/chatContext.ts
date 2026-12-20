@@ -25,6 +25,9 @@ import { IEditorService } from '../../../../services/editor/common/editorService
 import { IHostService } from '../../../../services/host/browser/host.js';
 import { ICopilotHomeService } from '../../../../services/environment/common/copilotHomeService.js';
 import { UntitledTextEditorInput } from '../../../../services/untitled/common/untitledTextEditorInput.js';
+import { agentPickerIcon, sessionPickTime } from '../../../ade/browser/adeSessionPick.js';
+import type { IAdeEngineSession } from '../../../ade/browser/adeSessionsService.js';
+import { isStandaloneAgentSessionResource, normalizeAdeShortEngineId } from '../../../ade/common/ade.js';
 import { FileEditorInput } from '../../../files/browser/editors/fileEditorInput.js';
 import { NotebookEditorInput } from '../../../notebook/common/notebookEditorInput.js';
 import { IChatContextPickService, IChatContextValueItem, IChatContextPickerItem, IChatContextPickerPickItem, IChatContextPicker } from '../attachments/chatContextPickService.js';
@@ -565,7 +568,7 @@ class ScreenshotContextValuePick implements IChatContextValueItem {
 	}
 }
 
-class SessionReferenceContextPickerPick implements IChatContextPickerItem {
+export class SessionReferenceContextPickerPick implements IChatContextPickerItem {
 
 	readonly type = 'pickerPick';
 	readonly icon = Codicon.comment;
@@ -576,6 +579,7 @@ class SessionReferenceContextPickerPick implements IChatContextPickerItem {
 		@IChatSessionsService private readonly _chatSessionsService: IChatSessionsService,
 		@ICopilotHomeService private readonly _copilotHomeService: ICopilotHomeService,
 		@IRemoteAgentHostService private readonly _remoteAgentHostService: IRemoteAgentHostService,
+		@ICommandService private readonly _commandService: ICommandService,
 	) { }
 
 	isEnabled(widget: IChatWidget): boolean {
@@ -588,6 +592,31 @@ class SessionReferenceContextPickerPick implements IChatContextPickerItem {
 		return {
 			placeholder: localize('chatContext.sessions.placeholder', 'Select a session'),
 			picks: (async () => {
+				if (currentSessionResource && isStandaloneAgentSessionResource(currentSessionResource)) {
+					const sessions = await this._commandService.executeCommand<IAdeEngineSession[]>('aexus.agentEngines.catalog');
+					const picks: (IChatContextPickerPickItem & IQuickPickItem)[] = [];
+					for (const session of (sessions ?? []).sort((a, b) => (b.updated ?? 0) - (a.updated ?? 0))) {
+						const resource = URI.revive(session.resource);
+						if (isEqual(resource, currentSessionResource)) {
+							continue;
+						}
+						const label = session.label.replace(/\s+/g, ' ').trim();
+						const engine = this._chatSessionsService.getChatSessionContribution(session.engineId);
+						const project = URI.revive(session.projectUri);
+						picks.push({
+							...agentPickerIcon(engine?.icon),
+							label,
+							description: basename(resource).slice(-8),
+							detail: [engine?.displayName ?? normalizeAdeShortEngineId(session.engineId), sessionPickTime(session.updated), basename(project)].filter(Boolean).join(' · '),
+							tooltip: [label, project.toString(), resource.toString()].join('\n'),
+							asAttachment: () => ({ kind: 'sessionReference', id: resource.toString(), name: label, value: resource }),
+						});
+					}
+					if (!picks.length) {
+						picks.push({ label: localize('chatContext.sessions.empty', 'No other sessions to attach'), disabled: true, asAttachment: () => 'noop' });
+					}
+					return picks;
+				}
 				const picks: { pick: IChatContextPickerPickItem; lastActivity: number }[] = [];
 				const sessionProviderFilter = [AgentSessionProviders.Local, AgentSessionProviders.Background, AgentSessionProviders.AgentHostCopilot];
 				for await (const group of this._chatSessionsService.getChatSessionItems(sessionProviderFilter, CancellationToken.None)) {

@@ -20,6 +20,19 @@ function el(
 	return node;
 }
 
+export function renderSessionTrashIcon(button: HTMLElement): void {
+	const doc = button.ownerDocument;
+	const svg = el(doc, 'svg', {
+		viewBox: '0 0 16 16', width: 16, height: 16, fill: 'none', stroke: 'currentColor',
+		'stroke-width': 1.25, 'stroke-linecap': 'round', 'stroke-linejoin': 'round',
+		'aria-hidden': 'true', 'pointer-events': 'none',
+	});
+	svg.appendChild(el(doc, 'path', {
+		d: 'M2.5 4.5h11 M6 4.5V3a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.5 M3.6 4.5l.8 8A1.7 1.7 0 0 0 6.1 14h3.8a1.7 1.7 0 0 0 1.7-1.5l.8-8 M6.6 7.1l.2 4.2 M9.4 7.1l-.2 4.2',
+	}));
+	button.appendChild(svg);
+}
+
 /**
  * Renders a crisp 13x13 vector brand emblem for each of the 8 coding engines whenever
  * extension URI icons are unavailable.

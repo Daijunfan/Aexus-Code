@@ -4,6 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { MainContext, MainThreadStorageShape, ExtHostStorageShape } from './extHost.protocol.js';
+import { IDisposable, toDisposable } from '../../../base/common/lifecycle.js';
 import { Emitter } from '../../../base/common/event.js';
 import { IExtHostRpcService } from './extHostRpcService.js';
 import { createDecorator } from '../../../platform/instantiation/common/instantiation.js';
@@ -30,6 +31,23 @@ export class ExtHostStorage implements ExtHostStorageShape {
 		private readonly _logService: ILogService
 	) {
 		this._proxy = mainContext.getProxy(MainContext.MainThreadStorage);
+	}
+
+	// A singleton view can remember its active conversation in workspaceState.
+	// Route just that key to the owning editor while the provider is mounted.
+	private readonly viewKeys = new Map<string, { key: string; scopedKey: string }>();
+
+	bindViewKey(extension: string, key: string, scopedKey: string): IDisposable {
+		const binding = { key, scopedKey };
+		this.viewKeys.set(extension, binding);
+		return toDisposable(() => {
+			if (this.viewKeys.get(extension) === binding) { this.viewKeys.delete(extension); }
+		});
+	}
+
+	workspaceKey(extension: string, key: string): string {
+		const binding = this.viewKeys.get(extension);
+		return binding?.key === key ? binding.scopedKey : key;
 	}
 
 	registerExtensionStorageKeysToSync(extension: IExtensionIdWithVersion, keys: string[]): void {

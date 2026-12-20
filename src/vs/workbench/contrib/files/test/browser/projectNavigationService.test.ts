@@ -37,6 +37,16 @@ suite('IDE project navigation', () => {
 		};
 	}
 
+	test('remembers the Explorer content independently for each project', () => {
+		const { service, restore } = setup();
+		service.setShowSessions(alpha, true);
+		const restored = restore();
+		assert.ok(restored.showsSessions(alpha));
+		assert.ok(!restored.showsSessions(beta));
+		restored.setShowSessions(alpha, false);
+		assert.ok(!restore().showsSessions(alpha));
+	});
+
 	test('starts at Home and enters and leaves a project without replacing workspace folders', () => {
 		const { service, workspace, context } = setup();
 		const changes: (string | undefined)[] = [];

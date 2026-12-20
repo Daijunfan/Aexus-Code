@@ -269,7 +269,7 @@ export interface IWebview extends IDisposable {
 	reload(): void;
 
 	showFind(animated?: boolean): void;
-	hideFind(animated?: boolean): void;
+	hideFind(animated?: boolean, restoreFocus?: boolean): void;
 	runFindAction(previous: boolean): void;
 
 	selectAll(): void;
