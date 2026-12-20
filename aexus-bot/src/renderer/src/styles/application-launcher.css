@@ -1,0 +1,54 @@
+/* The global rail is replaced by compact tools in the existing title bar. */
+@layer surfaces {
+.app.in-office{--directory-width:0px}
+.company-launcher{display:flex;align-items:center;justify-self:start;gap:5px;min-width:0;max-width:100%;-webkit-app-region:no-drag}
+.company-launcher[data-traffic-lights=true]{padding-left:max(66px,calc(66px / var(--page-zoom,1)))}
+.company-launcher button{display:grid;place-items:center;flex:none;width:26px;height:26px;padding:2px;border:1px solid transparent;border-radius:7px;background:transparent;color:var(--fg-dim);cursor:pointer}
+.company-launcher button:hover,.company-launcher button[aria-expanded=true],.company-launcher button[data-active=true]{background:var(--bg-hover);color:var(--fg)}
+.company-launcher button:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+.company-launcher .application-settings-trigger,
+.company-launcher .application-library-trigger{
+  width:26px;
+  height:26px;
+  padding:0;
+  border-radius:7px;
+  border:1px solid transparent;
+  background:transparent;
+  color:var(--fg-dim);
+  box-shadow:none;
+  transition:background-color 120ms ease,border-color 120ms ease,color 120ms ease;
+}
+.company-launcher .application-settings-trigger:hover,
+.company-launcher .application-library-trigger:hover{
+  background:var(--bg-hover);
+  border-color:var(--border-soft);
+  color:var(--fg);
+  box-shadow:none;
+}
+.company-launcher .application-settings-trigger:is([aria-expanded=true],[data-active=true]),
+.company-launcher .application-library-trigger:is([aria-expanded=true],[data-active=true]){
+  background:var(--bg-selected,var(--bg-hover));
+  border-color:var(--border);
+  color:var(--fg);
+  box-shadow:none;
+}
+.application-settings-trigger>.codicon,
+.application-library-trigger>.codicon{font-size:14.5px}
+.application-plugins{display:flex;align-items:center;gap:5px;min-width:0;padding-left:9px;border-left:1px solid var(--border-soft)}
+.application-plugins button[aria-pressed=true]{background:color-mix(in srgb,var(--accent) 10%,var(--bg-elev));border-color:color-mix(in srgb,var(--accent) 25%,var(--border-soft))}
+.application-plugins .plugin-generic,.application-menu .plugin-generic{width:22px;height:22px;border-radius:6px}
+.application-plugins .plugin-generic .codicon,.application-menu .plugin-generic .codicon{font-size:14px}
+.application-plugins .plugin-generic svg,.application-menu .plugin-generic svg{width:14px;height:14px}
+.company-launcher .application-plugins-trigger{display:none}.company-launcher .application-plugins-trigger[data-overflow=true]{display:grid}.application-plugins-trigger>.codicon{font-size:20px}
+.application-menu.messenger-menu{width:224px;padding:4px;border-radius:13px;max-height:min(460px,calc(var(--aexus-vh, 100dvh) - 20px));border:1px solid var(--menu-glass-border,color-mix(in srgb,#fff 68%,var(--border)));background:var(--menu-glass-bg,color-mix(in srgb,var(--bg-elev) 78%,transparent));backdrop-filter:var(--menu-glass-blur,blur(26px) saturate(1.45));-webkit-backdrop-filter:var(--menu-glass-blur,blur(26px) saturate(1.45));color:var(--fg);box-shadow:var(--menu-glass-shadow,0 12px 32px rgba(15,23,42,.14),0 2px 8px rgba(15,23,42,.06),inset 0 1px 0 rgba(255,255,255,.72))}
+.application-menu-heading{display:block;padding:4px 9px 3px;font-size:10px;font-weight:600;letter-spacing:.06em;color:var(--fg-faint)}
+.application-menu.messenger-menu>button{min-height:28px;padding:5px 9px;gap:8px;border-radius:7px;font:inherit;font-size:12.5px;line-height:1.3;font-weight:480;cursor:pointer}
+.application-menu>button>span:not(.codicon,.plugin-monogram,.plugin-generic){flex:1;min-width:0;text-overflow:ellipsis;overflow:hidden;white-space:nowrap}
+.application-menu.messenger-menu>button>.codicon{font-size:14.5px;width:15px;color:var(--fg-dim);opacity:.84}.application-menu.messenger-menu>button>.application-menu-trailing{margin-left:auto;font-size:12.5px;color:var(--accent)}
+.application-menu>button:disabled{opacity:.5;cursor:wait}.application-menu>button[aria-checked=true]{color:var(--accent)}.application-menu>button .is-checking{animation:spin 1s linear infinite}
+.application-menu>p[role=alert]{margin:6px 5px;padding:9px;border-radius:8px;background:color-mix(in srgb,var(--red) 8%,var(--bg-elev));color:var(--red);font-size:11px;overflow-wrap:anywhere}
+@media(max-width:900px){.application-plugins{display:none}.company-launcher .application-plugins-trigger{display:grid}.company-launcher{gap:4px}.company-launcher button,.company-launcher .application-settings-trigger{width:30px;height:30px}}
+@media(max-width:600px){.company-header .company-launcher{grid-column:1;grid-row:1}.company-launcher .application-plugins{display:flex;gap:3px;padding-left:5px}.company-launcher .application-plugins-trigger{display:none}.company-launcher{gap:5px}}
+@media(max-width:420px){.company-launcher .application-plugins{display:none}.company-launcher .application-plugins-trigger{display:grid}}
+@media(prefers-reduced-motion:reduce){.application-menu>button .is-checking{animation:none}}
+}

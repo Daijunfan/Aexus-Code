@@ -1,0 +1,69 @@
+@layer views {
+/* The inbox stays generous; compact windows keep enough room for the conversation. */
+@media(min-width:1101px){.message-view{grid-template-columns:var(--app-sidebar-width,clamp(304px,calc(var(--aexus-vw, var(--web-vw, 100vw)) * 0.26),352px)) minmax(0,1fr)}}
+@media(min-width:761px) and (max-width:1100px){.message-view{grid-template-columns:var(--app-sidebar-width,clamp(304px,calc(var(--aexus-vw, var(--web-vw, 100vw)) * 0.26),352px)) minmax(0,1fr)}}
+.message-view .message-contacts .message-contact[data-sort-start]{cursor:pointer}
+[data-selection-motion]{position:relative;isolation:isolate}
+.message-selection-glider{display:block;position:absolute;top:0;left:0;box-sizing:border-box;pointer-events:none;z-index:0;border-radius:inherit;background:var(--bg-elev);transform-origin:0 0}
+.message-selection-glider[hidden]{display:none}
+[data-selection-motion]>.message-category-chip{position:relative;z-index:1}
+.message-category-tabs>.message-selection-glider{border:1px solid color-mix(in srgb,var(--accent) 55%,transparent);border-radius:12px;background:color-mix(in srgb,var(--accent) 12%,var(--bg-elev))}
+.message-category-tabs[data-sorting]>.message-selection-glider{visibility:hidden}
+.message-category-tabs[data-selection-motion]>.message-category-chip[data-selected=true]{border-color:transparent;background:transparent}
+.message-category-chip,.message-category-all{transition:color .18s,background .18s,border-color .18s,transform .22s cubic-bezier(.22,1,.36,1)}
+.channel-source-chip:active,.message-category-chip:active,.channel-all-sources:active,.message-category-all:active{transform:scale(.97)}
+.message-stage button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.group-conversation>.message-thread-header .message-thread-actions>button{width:36px;height:36px;flex:none;padding:0;border:0;border-radius:11px;background:transparent}
+.group-conversation>.message-thread-header .message-thread-actions>button.dot-grok-webview-btn,
+.group-conversation>.message-thread-header .message-thread-actions>button.dot-grok-group-members-btn{width:auto;min-width:unset;padding:0 11px;gap:5px;margin-right:4px;border:1px solid var(--border-soft);border-radius:999px;background:color-mix(in srgb,var(--bg-alt) 85%,transparent);font-size:12px;font-weight:500;color:var(--fg)}
+.group-conversation>.message-thread-header .message-thread-actions>button.dot-grok-webview-btn .codicon,
+.group-conversation>.message-thread-header .message-thread-actions>button.dot-grok-group-members-btn .codicon{font-size:14px}
+.group-conversation>.message-thread-header .message-thread-actions>button.dot-grok-webview-btn.is-active{border-color:color-mix(in srgb,var(--accent) 45%,transparent);background:color-mix(in srgb,var(--accent) 12%,var(--bg-elev));color:var(--accent)}
+.group-conversation>.message-thread-header .message-thread-actions>button:hover,.group-conversation>.message-thread-header .message-thread-actions>button[aria-expanded=true]{background:color-mix(in srgb,var(--message-accent) 10%,transparent);color:var(--message-accent)}
+.group-conversation>.message-thread-header .message-thread-actions .codicon{font-size:19px}
+.message-stage .message-thread-header{border:1px solid rgba(255,255,255,.52);background:color-mix(in srgb,var(--bg-elev) 82%,transparent);backdrop-filter:blur(20px) saturate(1.28);-webkit-backdrop-filter:blur(20px) saturate(1.28);box-shadow:0 3px 14px color-mix(in srgb,var(--accent) 5%,transparent)}
+.message-view .message-stage,.chats-view .dot-grok-stage{--message-read-bottom-inset:28px}
+:is(.message-view,.chats-view .dot-grok-stage) [data-floating-messages]{--message-read-inset:22px;--message-read-bottom-inset:28px;position:relative;isolation:isolate}
+:is(.message-view .message-stage,.chats-view .dot-grok-stage) :is(.transcript,.group-transcript){padding-bottom:calc(var(--message-read-bottom-inset) + 12px)}
+/* Messages flow smoothly behind floating glass controls into progressive top/bottom blur veils. */
+:is(.message-view,.chats-view .dot-grok-stage) [data-floating-messages] :is(.transcript,.group-transcript){position:absolute;inset:0;z-index:0;box-sizing:border-box;padding-top:var(--message-read-inset);padding-bottom:var(--message-read-bottom-inset);scroll-padding-block:var(--message-read-inset) var(--message-read-bottom-inset)}
+:is(.message-view,.chats-view .dot-grok-stage) [data-floating-messages] :is(.transcript,.group-transcript)::before{min-height:var(--message-leading-space,4px)}
+:is(.message-view,.chats-view .dot-grok-stage) [data-floating-messages] .message-chat-body{pointer-events:none}
+:is(.message-view,.chats-view .dot-grok-stage) [data-floating-messages] .message-chat-body>*{pointer-events:auto}
+:is(.message-view,.chats-view .dot-grok-stage) [data-floating-messages] :is(.composer,.group-composer){position:relative;margin-top:auto;z-index:4;pointer-events:none}
+:is(.message-view,.chats-view .dot-grok-stage) [data-floating-messages] :is(.composer,.group-composer)>*{pointer-events:auto}
+:is(.message-view,.chats-view .dot-grok-stage) [data-floating-messages] .group-composer>footer{pointer-events:none}
+:is(.message-view,.chats-view .dot-grok-stage) [data-floating-messages] .group-composer>footer>*{pointer-events:auto}
+:is(.message-view,.chats-view .dot-grok-stage) [data-floating-messages] :is(.message-thread-header,.group-live-situation-bar,.group-filter-bar,.message-pin-strip,.message-saved-strip,.message-selection-bar,.conversation-search,.group-topics,.group-topic-bar,.group-context-note,.pending-questions,.agent-requests,.conversation-repair,.session-opening,.message-read-error){position:relative;z-index:4}
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])) :is(.message-view,.chats-view .dot-grok-stage) [data-floating-messages] .message-pin-strip{width:100%;max-width:none;height:38px;min-height:38px;max-height:none;margin:0;padding:0 16px;border-radius:0;border:0;border-bottom:1px solid var(--border-soft);background:color-mix(in srgb,var(--bg-elev) 84%,transparent);backdrop-filter:blur(18px) saturate(1.25);-webkit-backdrop-filter:blur(18px) saturate(1.25);box-shadow:none}
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])) :is(.message-view,.chats-view .dot-grok-stage) [data-floating-messages] .message-pin-strip .message-pin-preview{flex:1;min-width:0}
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])) :is(.message-view,.chats-view .dot-grok-stage) [data-floating-messages] .message-selection-bar{width:100%;max-width:none;margin:0;border-radius:0;background:color-mix(in srgb,var(--message-accent) 10%,color-mix(in srgb,var(--bg-elev) 84%,transparent));border-bottom:1px solid var(--border-soft);backdrop-filter:blur(18px) saturate(1.25);-webkit-backdrop-filter:blur(18px) saturate(1.25);box-shadow:none}
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])) :is(.message-view,.chats-view .dot-grok-stage) [data-floating-messages] .conversation-search{background:color-mix(in srgb,var(--bg-elev) 84%,transparent);backdrop-filter:blur(18px) saturate(1.25);-webkit-backdrop-filter:blur(18px) saturate(1.25)}
+/* Keep hover quick-actions inside top bubble edge so they never obscure the previous bubble's timestamp or read receipt. */
+.message-view .message-stage :is(.turn,.group-message) .message-actions{top:4px;right:8px}
+/* Pinned root message slot in Thread Drawer so the original message stays visible and unclipped on compact viewports. */
+.message-workspace.group-thread-panel .group-thread-root-pin{flex:none;padding:12px 16px 10px;border-bottom:1px solid var(--border-soft);background:color-mix(in srgb,var(--bg-elev) 94%,var(--bg));max-height:36%;overflow-y:auto}
+.message-workspace.group-thread-panel .group-thread-root-pin>article[data-root=true]{margin:0;padding:11px 13px;border-radius:13px;background:color-mix(in srgb,var(--accent) 7%,color-mix(in srgb,var(--bg-elev) 88%,transparent));border:1px solid color-mix(in srgb,var(--accent) 24%,var(--border-soft))}
+.message-workspace.group-thread-panel .group-thread-root-pin>article[data-root=true]>header{display:flex;align-items:center;gap:10px;margin-bottom:8px}
+.message-workspace.group-thread-panel .group-thread-root-pin>article[data-root=true]>header>div{display:flex;flex-direction:column;min-width:0}
+.message-workspace.group-thread-panel .group-thread-root-pin>article[data-root=true]>header strong{font-size:13px;line-height:1.3}
+.message-workspace.group-thread-panel .group-thread-root-pin>article[data-root=true]>header small{font-size:11px;color:var(--fg-dim)}
+.message-workspace.group-thread-panel .group-thread-root-pin>.group-message-withdrawn{margin:0}
+/* Permanent withdraw confirmation dialog */
+.office-panel-wrap.message-withdraw-layer{z-index:10070}
+.office-panel.message-withdraw-dialog{width:min(420px,calc(var(--aexus-vw, var(--web-vw, 100vw)) - 32px));padding:22px 24px;display:flex;flex-direction:column;gap:12px}
+.office-panel.message-withdraw-dialog h2{margin:0;font-size:16.5px;font-weight:650;letter-spacing:-.25px;color:var(--fg)}
+.office-panel.message-withdraw-dialog p{margin:0;font-size:13px;line-height:1.6;color:var(--fg-dim)}
+.office-panel.message-withdraw-dialog .message-withdraw-preview{padding:10px 12px;border-radius:11px;background:color-mix(in srgb,var(--bg-alt) 85%,transparent);border:1px solid var(--border-soft);font-size:12.5px;line-height:1.5;color:var(--fg);max-height:92px;overflow:hidden;text-overflow:ellipsis;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow-wrap:anywhere}
+.office-panel.message-withdraw-dialog .message-withdraw-footer{display:flex;justify-content:flex-end;gap:8px;margin-top:6px}
+.office-panel.message-withdraw-dialog .message-withdraw-footer>button{padding:8px 14px;border-radius:10px;border:1px solid var(--border);background:color-mix(in srgb,var(--bg-alt) 86%,var(--bg-elev));color:var(--fg);font:inherit;font-size:12.5px;font-weight:500;cursor:pointer}
+.office-panel.message-withdraw-dialog .message-withdraw-footer>button:hover:not(:disabled){background:var(--bg-elev)}
+.office-panel.message-withdraw-dialog .message-withdraw-footer>button[data-danger=true]{border-color:color-mix(in srgb,var(--red,#dc2626) 40%,var(--border));background:color-mix(in srgb,var(--red,#dc2626) 11%,var(--bg-elev));color:var(--red,#dc2626);font-weight:600}
+.office-panel.message-withdraw-dialog .message-withdraw-footer>button[data-danger=true]:hover:not(:disabled){background:color-mix(in srgb,var(--red,#dc2626) 18%,var(--bg-elev))}
+.office-panel.message-withdraw-dialog .message-withdraw-footer>button:disabled{opacity:.55;cursor:default}
+.message-view .channel-conversation[data-feed-view]{--message-read-inset:0px}
+.message-view .channel-conversation[data-feed-view] .channel-reader-header{background:transparent}
+.message-view .channel-conversation[data-feed-view] .channel-feed{--message-read-inset:inherit;--message-read-bottom-inset:inherit}
+.message-view .channel-conversation .channel-reader-controls{z-index:6}
+@media(prefers-reduced-motion:reduce){.channel-source-chip,.message-category-chip,.channel-all-sources,.message-category-all{transition:none;transform:none}}
+}

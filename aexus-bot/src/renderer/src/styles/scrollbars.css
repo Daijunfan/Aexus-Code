@@ -1,0 +1,77 @@
+@layer surfaces {
+/* Commercial-grade overlay scrollbars: whisper-thin, trackless, auto-fading, theme-harmonized. */
+:where(:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"]))) ::-webkit-scrollbar{width:6px;height:6px}
+:where(:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"]))) ::-webkit-scrollbar-track,
+:where(:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"]))) ::-webkit-scrollbar-corner{background:transparent}
+:where(:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"]))) ::-webkit-scrollbar-thumb{
+ border:1.5px solid transparent;
+ border-radius:999px;
+ background:color-mix(in srgb,var(--fg-dim) 22%,transparent);
+ background-clip:padding-box;
+ min-height:28px;
+ transition:background-color .16s ease;
+}
+:where(:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"]))) ::-webkit-scrollbar-thumb:hover{
+ background:color-mix(in srgb,var(--fg-dim) 40%,transparent);
+ background-clip:padding-box;
+}
+:where(:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"]))) ::-webkit-scrollbar-thumb:active{
+ background:color-mix(in srgb,var(--fg-dim) 58%,transparent);
+ background-clip:padding-box;
+}
+:where(:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"]))):is([data-shell-theme="dark"],[data-theme=dark],[data-theme=default],[data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) ::-webkit-scrollbar-thumb,
+.chats-view[data-theme="dark"] ::-webkit-scrollbar-thumb{
+ background:rgba(255,255,255,.16);
+ background-clip:padding-box;
+}
+:where(:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"]))):is([data-shell-theme="dark"],[data-theme=dark],[data-theme=default],[data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) ::-webkit-scrollbar-thumb:hover,
+.chats-view[data-theme="dark"] ::-webkit-scrollbar-thumb:hover{
+ background:rgba(255,255,255,.28);
+ background-clip:padding-box;
+}
+:where(:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"]))):is([data-shell-theme="dark"],[data-theme=dark],[data-theme=default],[data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) ::-webkit-scrollbar-thumb:active,
+.chats-view[data-theme="dark"] ::-webkit-scrollbar-thumb:active{
+ background:rgba(255,255,255,.42);
+ background-clip:padding-box;
+}
+
+/* Modal & popover scrollers stay invisible at rest and reveal on hover or keyboard focus. */
+:is(.spotlight-results,.shortcuts-grid,.global-activity-list,.app-select-menu,.office-panel){
+ &::-webkit-scrollbar{width:5px;height:5px}
+ &::-webkit-scrollbar-track,&::-webkit-scrollbar-corner{background:transparent}
+ &:not(:hover,:focus-within)::-webkit-scrollbar-thumb{
+  background:transparent;
+  background-clip:padding-box;
+ }
+ &:is(:hover,:focus-within)::-webkit-scrollbar-thumb{
+  border:1px solid transparent;
+  border-radius:999px;
+  background:color-mix(in srgb,var(--fg-dim) 32%,transparent);
+  background-clip:padding-box;
+ }
+}
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):is([data-shell-theme="dark"],[data-theme=dark],[data-theme=default],[data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) :is(.spotlight-results,.shortcuts-grid,.global-activity-list,.app-select-menu,.office-panel):is(:hover,:focus-within)::-webkit-scrollbar-thumb{
+ background:rgba(255,255,255,.20);
+ background-clip:padding-box;
+}
+
+/* Bounded panel bars occupy stable space and paint only during an interaction. */
+:is(.scroll-area>:first-child,.file-list,.tool-io,.chat-question textarea,.question-inbox-scroll,.plan-editor-scroll,.plan-editor textarea,.task-composer textarea,.workbench-tab-list,.worker-send-retry p,.file-preview>textarea,.shared-files-list,.shared-file-cover,.shared-file-confirm,.message-library-tabs,.conversation-control-body,.conversation-member-picker>div,.group-hub-body,.group-hub-tabs,.group-profile-form textarea,.group-card-compose-body,.group-card-composer textarea,.group-thread-messages,.group-thread-compose textarea,.group-sticker-grid,.group-sticker-picker>nav,.group-topic-bar,.group-removed-list,.group-creation-body,.group-creation-members,.remote-directory-browser){
+ &::-webkit-scrollbar{width:6px;height:6px}
+ &::-webkit-scrollbar-thumb{border:1.5px solid transparent;border-radius:999px;background:transparent;background-clip:padding-box;transition:background-color .16s ease}
+ &::-webkit-scrollbar-track,&::-webkit-scrollbar-corner{background:transparent}
+ &[data-scroll-active=true]::-webkit-scrollbar-thumb{background:color-mix(in srgb,var(--fg-dim) 44%,transparent);background-clip:padding-box}
+ &[data-scroll-active=true]::-webkit-scrollbar-track{background:transparent}
+ &:not([data-scroll-active=true])::-webkit-scrollbar-thumb,
+ &:not([data-scroll-active=true])::-webkit-scrollbar-thumb:hover{background:transparent;box-shadow:none}
+ &::-webkit-scrollbar-thumb:active{background:color-mix(in srgb,var(--fg-dim) 68%,transparent)!important;background-clip:padding-box}
+}
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):is([data-shell-theme="dark"],[data-theme=dark],[data-theme=default],[data-theme=black],[data-theme=space],[data-theme=midnight],[data-theme=sage]) :is(.scroll-area>:first-child,.file-list,.tool-io,.chat-question textarea,.question-inbox-scroll,.plan-editor-scroll,.plan-editor textarea,.task-composer textarea,.workbench-tab-list,.worker-send-retry p,.file-preview>textarea,.shared-files-list,.shared-file-cover,.shared-file-confirm,.message-library-tabs,.conversation-control-body,.conversation-member-picker>div,.group-hub-body,.group-hub-tabs,.group-profile-form textarea,.group-card-compose-body,.group-card-composer textarea,.group-thread-messages,.group-thread-compose textarea,.group-sticker-grid,.group-sticker-picker>nav,.group-topic-bar,.group-removed-list,.group-creation-body,.group-creation-members,.remote-directory-browser)[data-scroll-active=true]::-webkit-scrollbar-thumb{background:rgba(255,255,255,.26);background-clip:padding-box}
+.scroll-area>.horizontal-scroll-track{opacity:0;pointer-events:none;transition:opacity .16s ease}
+.scroll-area[data-scroll-active=true]>.horizontal-scroll-track{opacity:1;pointer-events:auto}
+@supports not selector(::-webkit-scrollbar){
+ :is(.scroll-area>:first-child,.file-list,.tool-io,.chat-question textarea,.question-inbox-scroll,.plan-editor-scroll,.plan-editor textarea,.task-composer textarea,.workbench-tab-list,.worker-send-retry p,.file-preview>textarea,.shared-files-list,.shared-file-cover,.shared-file-confirm,.message-library-tabs,.conversation-control-body,.conversation-member-picker>div,.group-hub-body,.group-hub-tabs,.group-profile-form textarea,.group-card-compose-body,.group-card-composer textarea,.group-thread-messages,.group-thread-compose textarea,.group-sticker-grid,.group-sticker-picker>nav,.group-topic-bar,.group-removed-list,.group-creation-body,.group-creation-members,.remote-directory-browser){scrollbar-color:transparent transparent}
+ :is(.scroll-area>:first-child,.file-list,.tool-io,.chat-question textarea,.question-inbox-scroll,.plan-editor-scroll,.plan-editor textarea,.task-composer textarea,.workbench-tab-list,.worker-send-retry p,.file-preview>textarea,.shared-files-list,.shared-file-cover,.shared-file-confirm,.message-library-tabs,.conversation-control-body,.conversation-member-picker>div,.group-hub-body,.group-hub-tabs,.group-profile-form textarea,.group-card-compose-body,.group-card-composer textarea,.group-thread-messages,.group-thread-compose textarea,.group-sticker-grid,.group-sticker-picker>nav,.group-topic-bar,.group-removed-list,.group-creation-body,.group-creation-members,.remote-directory-browser)[data-scroll-active=true]{scrollbar-color:var(--fg-dim) transparent}
+}
+@media(prefers-reduced-motion:reduce){.scroll-area>.horizontal-scroll-track{transition:none}}
+}

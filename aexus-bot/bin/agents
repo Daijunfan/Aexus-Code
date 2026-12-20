@@ -1,0 +1,455 @@
+#!/usr/bin/env node
+// The `agents` CLI: drives the running Aexus Bot app over its local
+// socket. Every command maps to the same operation the GUI performs, so this
+// is a faithful remote control rather than a parallel implementation.
+
+const { connect } = require('node:net')
+const { existsSync } = require('node:fs')
+const { join } = require('node:path')
+const { homedir } = require('node:os')
+
+const APP_HOME = process.env.AEXUS_BOT_HOME || join(homedir(), '.aexus-bot')
+const SOCKET = process.env.AEXUS_BOT_SOCKET || require('./platform.cjs').controlEndpoint(APP_HOME)
+
+const useJson = process.argv.includes('--json')
+const argv = process.argv.slice(2).filter((a) => a !== '--json')
+const parseOnly = process.env.AEXUS_BOT_PARSE_ONLY === '1'
+let remoteInputs
+function readInputFile(file) {
+  if(!parseOnly)return require('node:fs').readFileSync(file,'utf8')
+  if(remoteInputs===undefined){
+    const rawStdin=require('node:fs').readFileSync(0,'utf8')
+    remoteInputs=rawStdin.trim()?JSON.parse(rawStdin):{}
+  }
+  if(!Object.prototype.hasOwnProperty.call(remoteInputs,file)||typeof remoteInputs[file]!=='string')throw new Error('Remote input file was not supplied by the remote CLI')
+  return remoteInputs[file]
+}
+
+function die(msg,code) {
+  if (useJson) console.log(JSON.stringify({ ok: false, error: msg, ...(code?{code}:{}) }))
+  else console.error(`error: ${msg}`)
+  process.exit(1)
+}
+
+/** Parse `--flag value`, `--flag=value` pairs and positional args. */
+function parse(args) {
+  const out = { _: [] }
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]
+    if (a.startsWith('--')) {
+      const eq = a.indexOf('=')
+      if (eq > 2) {
+        out[a.slice(2, eq)] = a.slice(eq + 1)
+        continue
+      }
+      const key = a.slice(2)
+      const next = args[i + 1]
+      if (next === undefined || next.startsWith('--')) out[key] = true
+      else {
+        out[key] = next
+        i++
+      }
+    } else out._.push(a)
+  }
+  return out
+}
+
+function remoteFlags(p) {
+  if(p.local)return null
+  if(!p['remote-host']&&!p['remote-dir'])return undefined
+  return {host:p['remote-host'],directory:p['remote-dir'],os:p['remote-os']||'linux',distribution:p['remote-distribution'],port:p['ssh-port'],identityFile:p['ssh-key'],knownHosts:p['known-hosts'],sshConfig:p['ssh-config'],jump:p['ssh-jump']}
+}
+
+function jsonArgument(value) {
+  if (!value || typeof value !== 'string') throw new Error('Expected JSON or @file')
+  return JSON.parse(value.startsWith('@') ? readInputFile(value.slice(1)) : value)
+}
+function layoutArgument(value) {
+  if (!value || typeof value !== 'string') throw new Error('Expected a layout preset name (e.g. grid-3x3) or JSON')
+  const parsed = require('./command-inputs.cjs').parseJsonOrText(value, jsonArgument)
+  return typeof parsed === 'string' ? parsed.trim() : parsed
+}
+/** Presentation is per message, never inferred from the Core's active window. */
+function messageSourceOption(parts) {
+  const index=parts.indexOf('--source-view');if(index<0)return {}
+  const sourceView=parts[index+1]
+  if(!sourceView||sourceView.startsWith('--'))throw Error('--source-view requires a value')
+  if(!['chats','library','messages','news','company','plan'].includes(sourceView))throw Error('--source-view requires messages or plan')
+  parts.splice(index,2);return {sourceView}
+}
+/** Preserve literal message words while consuming only the established send options. */
+function positionalMessage(argv) {
+  const parts=argv.slice(1),input={id:argv[0],...messageSourceOption(parts)}
+  for(const [flag,key,type] of [['images','images','json'],['files','files','file-json'],['reply-to','replyTo','message ID'],['reply-quote','replyQuote','file-json'],['reply-conversation','replyConversation','conversation reference'],['client-message-id','clientMessageId','request ID']]) {
+    const index=parts.indexOf('--'+flag);if(index<0)continue
+    const value=parts[index+1]
+    if(type==='json')input[key]=JSON.parse(value)
+    else if(type==='file-json')input[key]=jsonArgument(value)
+    else {if(!value||flag==='client-message-id'&&value.startsWith('--'))throw Error('--'+flag+' requires a '+type);input[key]=value}
+    parts.splice(index,2)
+  }
+  const textOnly=parts.indexOf('--reply-text-only')
+  if(textOnly>=0){input.replyTextOnly=true;parts.splice(textOnly,1)}
+  return {...input,text:parts.join(' ')}
+}
+
+function send(req, { stream = false } = {}) {
+  if(parseOnly)return new Promise((resolve,reject)=>{process.stdout.write(JSON.stringify(req)+'\n',error=>{if(error)reject(error);else process.exit(0)})})
+  if(process.env.AEXUS_BOT_URL)return require('./http-client.cjs').send(req,{stream,onEvent})
+  return new Promise((resolve, reject) => {
+    if (process.platform!=='win32'&&!process.env.AEXUS_BOT_PORT&&!existsSync(SOCKET)) {
+      reject(new Error('Aexus Bot is not running. Run `agents serve` first.'))
+      return
+    }
+    let auth
+    if(process.env.AEXUS_BOT_EMPLOYEE&&!process.env.AEXUS_BOT_TOKEN&&!process.env.AEXUS_BOT_TOKEN_FILE){reject(new Error('Agent identity missing; reopen this employee'));return}
+    try{auth=process.env.AEXUS_BOT_TOKEN||require('node:fs').readFileSync(process.env.AEXUS_BOT_TOKEN_FILE||join(APP_HOME,'control.token'),'utf8').trim()}catch{reject(new Error('Cannot read control credential; use your assigned Agent CLI channel'));return}
+    req={...req,auth}
+    const sock = connect(process.env.AEXUS_BOT_PORT?{host:'127.0.0.1',port:Number(process.env.AEXUS_BOT_PORT)}:SOCKET)
+    sock.setEncoding('utf8')
+    let buf = ''
+    let first = true
+    sock.on('connect', () => sock.write(JSON.stringify(req) + '\n'))
+    sock.on('data', (chunk) => {
+      buf += chunk.toString()
+      const lines = buf.split('\n')
+      buf = lines.pop() ?? ''
+      for (const line of lines) {
+        if (!line.trim()) continue
+        let msg
+        try {
+          msg = JSON.parse(line)
+        } catch {
+          continue
+        }
+        if (first) {
+          first = false
+          if (!msg.ok) {
+            sock.end()
+            reject(Object.assign(new Error(msg.error),{code:msg.code}))
+            return
+          }
+          if (!stream) {
+            sock.end()
+            resolve(msg.data)
+            return
+          }
+          resolve({ stream: sock, initial: msg.data })
+        } else if (stream) {
+          if (msg.type === 'event') onEvent(msg)
+          else if (msg.type === 'done') sock.end()
+        }
+      }
+    })
+    sock.on('error', (e) => reject(e))
+    sock.once('close', () => {
+      if (first) reject(new Error('Connection interrupted before the response; operation result is unknown. Query the server before repeating a mutation.'))
+    })
+  })
+}
+
+// ---------- output helpers ----------
+
+function table(rows, cols) {
+  if (!rows.length) return '(none)'
+  const widths = cols.map((c) =>
+    Math.max(c.label.length, ...rows.map((r) => String(r[c.key] ?? '').length))
+  )
+  const head = cols.map((c, i) => c.label.padEnd(widths[i])).join('  ')
+  const sep = widths.map((w) => '-'.repeat(w)).join('  ')
+  const body = rows
+    .map((r) => cols.map((c, i) => String(r[c.key] ?? '').padEnd(widths[i])).join('  '))
+    .join('\n')
+  return `${head}\n${sep}\n${body}`
+}
+
+function out(data, human) {
+  if (useJson) console.log(JSON.stringify({ ok: true, data }, null, 2))
+  else console.log(human ? human(data) : JSON.stringify(data, null, 2))
+}
+
+// ---------- commands ----------
+
+const help = (()=>{let commands=[];try{commands=JSON.parse(require('node:fs').readFileSync(join(__dirname,'../docs/managers/commands.json'),'utf8'))}catch{}return ['aexus-bot / agents — Aexus Bot authenticated CLI','','Usage: agents <command> [args] [--json]','Run agents serve for the windowless service.','Run agents auth whoami / api docs for your identity-specific API.','JSON arguments accept an inline object/array or @file.json.','Raw API payload: agents api call COMMAND --args JSON|@file --json (same authenticated endpoint).' ,'',...commands.filter(c=>!c.replacement).map(c=>'  '+c.name.replaceAll('.',' ')+' '+c.args+'\n      '+c.summary)].join('\n')})
+
+let onEvent = (m) => {
+  if (useJson) console.log(JSON.stringify(m.payload))
+  else if (m.channel === 'session:codex') {
+    const e = m.payload.event
+    if (e.kind === 'text') process.stdout.write(e.text)
+    else if (e.kind === 'tool-start') console.log(`\n  $ ${e.command}`)
+    else if (e.kind === 'tool-end') console.log(`  → exit ${e.exitCode}`)
+  } else if (m.channel === 'session:message') {
+    const msg = m.payload.message
+    if (msg.type === 'assistant') {
+      for (const c of msg.message?.content ?? []) {
+        if (c.type === 'text') process.stdout.write(c.text)
+        else if (c.type === 'tool_use') console.log(`\n  ⚙ ${c.name}`)
+      }
+    }
+  } else if (m.channel === 'session:turn-end' || m.channel === 'session:end') {
+    console.log()
+  } else if (m.channel === 'chats:stream') {
+    const p = m.payload || {}
+    if (p.event === 'chunk' && typeof p.delta === 'string') process.stdout.write(p.delta)
+    else if (p.event === 'status' && p.phase) console.log(`\n  [${p.characterId}] ${p.phase}`)
+    else if (p.event === 'done') console.log(`\n[${p.characterId}] done (${p.latencyMs ?? 0}ms)`)
+    else if (p.event === 'error') console.error(`\n[${p.characterId}] error: ${p.error}`)
+    else if (p.event === 'complete') console.log(`\nrun ${p.runId} complete: ${p.completedCount} ok, ${p.failedCount} failed`)
+  } else if (m.channel === 'bot:stream') {
+    const p = m.payload || {}
+    if (p.kind === 'delta' && typeof p.text === 'string') process.stdout.write(p.text)
+    else if (p.kind === 'thinking' && p.text) console.log(`\n  [${p.botId}] thinking: ${p.text}`)
+    else if (p.kind === 'status' && p.status) console.log(`\n  [${p.botId}] ${p.status}`)
+    else if (p.kind === 'message' && typeof p.text === 'string') console.log(`\n${p.text}`)
+    else if (p.kind === 'done') console.log(`\n[${p.botId}] done`)
+    else if (p.kind === 'error') console.error(`\n[${p.botId}] error: ${p.error}`)
+  }
+}
+
+async function main() {
+  const [group, sub, ...rest] = argv
+  if(group==='web'&&sub==='token'){if(parseOnly||process.env.AEXUS_BOT_EMPLOYEE||process.env.AEXUS_BOT_TOKEN||process.env.AEXUS_BOT_TOKEN_FILE)throw Error('Only the local user can read the web access token');const token=require('node:fs').readFileSync(join(APP_HOME,'control.token'),'utf8').trim();return out({token},value=>value.token)}
+  if(parseOnly&&group==='serve')throw new Error('Remote CLI cannot start a host service')
+  if (!group || group === 'help' || group === '--help') {
+    if(parseOnly||process.env.AEXUS_BOT_EMPLOYEE||process.env.AEXUS_BOT_TOKEN||process.env.AEXUS_BOT_TOKEN_FILE||process.env.AEXUS_BOT_PORT){
+      const commands=await send({cmd:'api.list'})
+      out(commands,items=>['Aexus Bot — 当前身份可调用的 CLI',...items.map(c=>'agents '+c.name.replaceAll('.',' ')+' '+c.args+'\n  '+c.summary),'共享文档索引：agents api docs；完整命令目录：agents api list --all'].join('\n'))
+    }else console.log(help())
+    return
+  }
+
+  const call = (cmd, args) => send({ cmd, args })
+
+  if(group==='session'&&rest.includes('--source-view')){if(!['send','enqueue','steer'].includes(sub))throw Error('--source-view is supported by session send, enqueue and steer');messageSourceOption([...rest])}
+  if(group==='session'&&rest.includes('--client-message-id')&&!['send','enqueue'].includes(sub))throw Error('--client-message-id is supported by session send and enqueue')
+  if(group==='session'&&(rest.includes('--reply-to')||rest.includes('--reply-quote')||rest.includes('--reply-conversation')||rest.includes('--reply-text-only'))&&!['send','enqueue'].includes(sub))throw Error('--reply-to / --reply-quote are supported by session send and enqueue')
+  if(group==='session'&&['info','snapshot','transcript','send','steer','follow','interrupt','enqueue','queue','dequeue','open'].includes(sub)&&rest.includes('--employee')){
+    const p=parse(rest);if((p.images!==undefined||p.files!==undefined)&&!['send','enqueue'].includes(sub))throw Error('--images is supported by session send and enqueue');const result=await send({cmd:'session.'+sub,args:{employee:p.employee,clientMessageId:p['client-message-id'],sourceView:p['source-view'],replyTo:p['reply-to'],replyConversation:p['reply-conversation'],replyTextOnly:p['reply-text-only']?true:undefined,replyQuote:p['reply-quote']===undefined?undefined:jsonArgument(p['reply-quote']),images:p.images===undefined?undefined:jsonArgument(p.images),files:p.files===undefined?undefined:jsonArgument(p.files),text:p.text??p._.join(' '),limit:p.limit?Number(p.limit):undefined,thinking:!!p.thinking,raw:!!p.raw,messageId:p['message-id'],expectedMessageId:p['expected-message-id']}},{stream:sub==='follow'});if(sub==='follow'){if(useJson)console.log(JSON.stringify({type:'snapshot',...result.initial}));else if(result.initial.text)console.log(result.initial.text);process.on('SIGINT',()=>{result.stream.end();process.exit(0)});return}return out(result)
+  }
+  const command=`${group}${sub && !sub.startsWith('-') ? '.' + sub : ''}`
+  if(command==='chats.follow'){
+    const p=parse(rest),followArgs={...(p._[0]!==undefined?{runId:p._[0]}:{}),...(p['run-id']!==undefined?{runId:p['run-id']}:{}),...(p.character!==undefined?{characterId:p.character}:{}),...(p['character-id']!==undefined?{characterId:p['character-id']}:{})}
+    const res=await send({cmd:'chats.follow',args:followArgs},{stream:true})
+    if(useJson)console.log(JSON.stringify({type:'snapshot',...res.initial}))
+    else{
+      for(const ev of res.initial.events||[])onEvent({channel:'chats:stream',payload:ev})
+      if(!res.initial.active&&(!res.initial.events||!res.initial.events.length))console.log(`chats.follow: ${res.initial.status}`)
+    }
+    if(res.initial.active){process.on('SIGINT',()=>{res.stream.end();process.exit(0)})}else{res.stream.end()}
+    return
+  }
+  if(command==='bot.follow'){
+    const p=parse(rest),followArgs={...(p._[0]!==undefined?{id:p._[0]}:{}),...(p.id!==undefined?{id:p.id}:{})}
+    const res=await send({cmd:'bot.follow',args:followArgs},{stream:true})
+    if(useJson)console.log(JSON.stringify({type:'snapshot',...res.initial}))
+    else if(!res.initial.active)console.log(`bot.follow: ${res.initial.status||'idle'}`)
+    if(res.initial.active){process.on('SIGINT',()=>{res.stream.end();process.exit(0)})}else{res.stream.end()}
+    return
+  }
+  const humanFormatters={
+    'api.docs':data=>data.markdown,
+    'worker.read':r=>r.output,
+    'terminal.read':r=>r.output,
+    status:d=>`running    ${d.running}\nhome       ${d.home}\nworkspaces ${d.workspacesRoot??''}\nlive       ${d.live}\nstored     ${d.stored}`,
+    'session.open':x=>`${x.sessionId}  open`,
+    'session.info':d=>[`engine      ${d.engine}`,`model       ${d.model??'(default)'}`,`permission  ${d.permissionMode}`,`thinking    ${d.thinkingSupported?(d.thinking?'on':'off'):'n/a'}`,`effort      ${d.effort??'(default)'}`,`speed       ${d.fastMode?'Fast':'Standard'}`,`busy        ${d.busy}`,`models      ${(d.models??[]).map(m=>m.value).join(', ')||'(none)'}`,`commands    ${d.commands?.length??0} available`].join('\n'),
+    'session.export':d=>d.content??JSON.stringify(d),
+    'commands.list':r=>r.length?r.map(c=>`/${c.name}${c.argumentHint?' '+c.argumentHint:''}  —  ${c.description}`).join('\n'):'(no matching commands)',
+    'commands.complete':d=>d.completion,
+    'ui.style':d=>Object.entries(d).map(([k,v])=>`${k.padEnd(10)} ${v}`).join('\n'),
+    'ui.view':d=>{const lines=[`view        ${d.view}`];if(d.view==='messages'||d.view==='news'){lines.push(`cards       ${d.cards.length}`);for(const c of d.cards)lines.push(`  · ${c.title}  [${c.engine}]`)}else if(d.session){const s=d.session;lines.push(`session     ${s.title}`,`engine      ${s.engine}`,`model       ${s.model}`,`permission  ${s.permission}`,`thinking    ${s.thinking}`,`busy        ${s.busy}`,`turns       ${s.turns}`,`back button ${s.hasBackButton?'yes':'NO'}`)}return lines.join('\n')},
+    'ui.text':d=>String(d),
+    'ui.click':d=>`clicked ${d.clicked??rest[0]}`,
+  }
+  const input=require('./command-inputs.cjs').commandInput(command,rest,parse,jsonArgument)
+  if(input!==undefined)return out(await call(command,input),humanFormatters[command])
+  const boolOpt=v=>v===true||String(v)==='true'
+  const migrateHost=(p,flagLabel='--host')=>{const rawHost=p['host-id']??p.host;if(p.local!==undefined&&rawHost!==undefined)throw new Error(`Cannot pass both --local and ${flagLabel}`);return p.local?null:rawHost==='null'?null:rawHost}
+  switch (command) {
+    case 'transfer.upload-chunk': {const p=parse(rest);return out(await call('transfer.upload-chunk',{id:p._[0],offset:Number(p.offset),data:p['data-file']?readInputFile(p['data-file']).trim():p.data}))}
+    case 'view.shared': {if(!['on','off'].includes(rest[0]))throw Error('view shared accepts on|off');return out(await call('view.shared',{enabled:rest[0]==='on'}))}
+    case 'settings.set': {
+      const p=parse(rest),a={};if(p.language!==undefined)a.language=p.language;if(p.theme!==undefined)a.theme=p.theme;if(p['theme-color']!==undefined)a.themeColor=p['theme-color'];if(p['in-app-link-color']!==undefined)a.inAppLinkColor=p['in-app-link-color'];if(p['external-link-color']!==undefined)a.externalLinkColor=p['external-link-color'];if(p['default-permission']!==undefined)a.defaultPermissionMode=p['default-permission'];if(p['employee-workspaces-root']!==undefined)a.employeeWorkspacesRoot=p['employee-workspaces-root'];for(const [key,flag] of [['defaultCodexModel','default-codex-model'],['defaultClaudeModel','default-claude-model'],['defaultClineModel','default-cline-model'],['defaultPiModel','default-pi-model']])if(p[flag]!==undefined)a[key]=p[flag];for(const [key,flag] of [['assetDrawerWidth','asset-drawer-width'],['explorerWidth','explorer-width'],['terminalHeight','terminal-height'],['pageZoom','page-zoom'],['sidebarWidth','sidebar-width']])if(p[flag]!==undefined)a[key]=Number(p[flag]);for(const [key,flag] of [['explorerCollapsed','explorer-collapsed'],['explorerTreeCollapsed','explorer-tree-collapsed'],['keepBackgroundTasksRunning','keep-background-tasks-running']])if(p[flag]!==undefined){if(!['on','off'].includes(p[flag]))throw new Error(`--${flag} accepts on|off`);a[key]=p[flag]==='on'}
+      if(p['message-wallpaper']!==undefined)a.messageWallpaper=jsonArgument(p['message-wallpaper'])
+      if(p['library-item-order']!==undefined)a.libraryItemOrder=jsonArgument(p['library-item-order'])
+      if(p['view-appearance']!==undefined)a.viewAppearance=jsonArgument(p['view-appearance'])
+      if(p.view!==undefined){
+        if(!['chats','library','messages','news'].includes(p.view))throw Error('--view accepts chats, library, messages or news')
+        if(p['view-appearance']!==undefined)throw Error('Choose --view or --view-appearance')
+        if(a.theme===undefined&&a.themeColor===undefined)throw Error('--view requires --theme or --theme-color')
+        a.viewAppearance={[p.view]:{...(a.theme!==undefined?{theme:a.theme}:{}),...(a.themeColor!==undefined?{themeColor:a.themeColor}:{})}};delete a.theme;delete a.themeColor
+      }
+      return out(await call('settings.set',a))
+    }
+    case 'api.list':{const p=parse(rest);if(p.compact!==undefined&&!['true','false'].includes(String(p.compact)))throw Error('--compact accepts true|false');return out(await call('api.list',{...(p.all===true?{all:true}:{}),...(p.prefix!==undefined?{prefix:p.prefix}:{}),...(p.search!==undefined?{search:p.search}:{}),...(p.compact!==undefined?{compact:boolOpt(p.compact)}:{}),...(p.offset!==undefined?{offset:Number(p.offset)}:{}),...(p.limit!==undefined?{limit:Number(p.limit)}:{})}))}
+    case 'api.call':{const p=parse(rest),args=p.args===undefined?{}:jsonArgument(p.args);if(p._.length!==1||!/^[a-z][a-zA-Z0-9.-]*$/.test(p._[0])||!args||typeof args!=='object'||Array.isArray(args)||Object.keys(p).some(key=>!['_','args'].includes(key)))throw Error('Usage: agents api call COMMAND --args JSON|@file');return out(await call(p._[0],args))}
+    case 'management.bind':case 'management.unbind': {
+      const p=parse(rest)
+      if(p._.length>(sub==='unbind'?1:0)||Object.keys(p).some(key=>!['_','employee','manager','json'].includes(key)))throw Error('Use --employee ID [--manager ID], or a relation ID for unbind')
+      return out(await call('management.'+sub,{employee:p.employee,manager:p.manager,...(p._[0]===undefined?{}:{id:p._[0]})}))
+    }
+    case 'management.global':if(!['on','off'].includes(rest[1]))throw Error('Use on or off');return out(await call('management.global',{id:rest[0],enabled:rest[1]==='on'}))
+    case 'view.select': {const p=parse(rest);if(p['toggle-navigation']!==undefined&&typeof p['toggle-navigation']!=='boolean')throw Error('Use --toggle-navigation without a value');return out(await call('view.select',{id:p._[0],chatsSubpage:p.subpage,...(p.section?{librarySection:p.section}:{}),toggleNavigation:p['toggle-navigation']}))}
+    case 'transfer.download-save':{const p=parse(rest);if(!p.path)throw Error('Provide --path on the Core host');return out(await call('transfer.download-save',{from:jsonArgument(p.from),path:p.path,overwrite:!!p.overwrite}))}
+    case 'messenger.draft':{const p=parse(rest),data=jsonArgument(p.data);if(!data||typeof data!=='object'||Array.isArray(data)||'conversation' in data)throw Error('Use a draft object without conversation');if(p.scope!==undefined&&data.scope!==undefined&&p.scope!==data.scope)throw Error('Draft scope options must agree');return out(await call('messenger.draft',{...data,...(p.scope!==undefined?{scope:p.scope}:{}),conversation:p._[0]}))}
+    case 'channel.read-state':case 'channel.acknowledge':{const p=parse(rest);return out(await call('channel.'+sub,{id:p._[0],entryIds:p.entries===undefined?undefined:jsonArgument(p.entries),...(p.all?{all:true}:{}),...(p.source?{sourceId:p.source}:{}),...(p['source-ids']!==undefined?{sourceIds:jsonArgument(p['source-ids'])}:{})}))}
+    case 'channel.message-send':case 'channel.message-post':{const p=parse(rest);if(p.silent!==undefined)throw Error('Silent publication is removed. To remain silent, do not call the publication API');return out(await call('channel.'+sub,{id:p._[0],text:p.file?readInputFile(p.file):p.text,images:p.images===undefined?undefined:jsonArgument(p.images),files:p.files===undefined?undefined:jsonArgument(p.files),replyTo:p['reply-to'],clientMessageId:p['client-message-id'],...(sub==='message-send'?{mentions:p.mentions===undefined?undefined:p.mentions==='all'?'all':jsonArgument(p.mentions)}:{kind:p.kind})}))}
+    case 'channel.source-add':case 'channel.publish':case 'channel.media-put':case 'channel.source-avatar-put': {const p=parse(rest);return out(await call('channel.'+sub,jsonArgument(p.data)))}
+    case 'channel.save': {if(!['on','off'].includes(rest[1]))throw Error('Use channel save POST_ID on|off');return out(await call('channel.save',{id:rest[0],saved:rest[1]==='on'}))}
+    case 'channel.collector-add': {const p=parse(rest);return out(await call('channel.collector-add',{name:p.name,...(p.channel?{channelId:p.channel,...(p.sources!==undefined?{sourceIds:p.sources==='all'?'all':jsonArgument(p.sources)}:{})}:{sourceIds:p.sources===undefined||p.sources==='all'?'all':jsonArgument(p.sources)})}))}
+    case 'channel.migrate': {
+      const p=parse(rest),hostId=migrateHost(p)
+      return out(await call('channel.migrate',{id:p._[0]??p.id??p.channel,...(hostId!==undefined?{hostId}:{}),storageDir:p['storage-dir'],directory:p.directory??p.dir,folderName:p['folder-name'],mode:p.mode,...(p['keep-source']!==undefined?{keepSource:boolOpt(p['keep-source'])}:{}),...(p['materialize-collector-assets']!==undefined?{materializeCollectorAssets:boolOpt(p['materialize-collector-assets'])}:{}),...(p['expected-revision']!==undefined?{expectedRevision:Number(p['expected-revision'])}:{}),...(p['dry-run']!==undefined?{dryRun:boolOpt(p['dry-run'])}:{}),...(p.wait!==undefined?{wait:boolOpt(p.wait)}:{}),clientRequestId:p['client-request-id']}))
+    }
+    case 'channel.migrate-status': {
+      const p=parse(rest),pos=p._[0],jobId=p.job??p['job-id']??(pos&&pos.startsWith('cmig_')?pos:undefined),channelId=p.channel??p['channel-id']??(pos&&!pos.startsWith('cmig_')?pos:undefined)
+      return out(await call('channel.migrate-status',{jobId,id:p.id,channelId,entityId:p['entity-id'],...(p.cancel!==undefined?{cancel:boolOpt(p.cancel)}:{})}))
+    }
+    case 'chat.migrate': {
+      const p=parse(rest),hostId=migrateHost(p)
+      return out(await call('chat.migrate',{id:p._[0]??p.id??p.group,...(hostId!==undefined?{hostId}:{}),storageDir:p['storage-dir'],directory:p.directory??p.dir,folderName:p['folder-name'],mode:p.mode,...(p['keep-source']!==undefined?{keepSource:boolOpt(p['keep-source'])}:{}),...(p['expected-revision']!==undefined?{expectedRevision:Number(p['expected-revision'])}:{}),...(p['dry-run']!==undefined?{dryRun:boolOpt(p['dry-run'])}:{}),...(p.wait!==undefined?{wait:boolOpt(p.wait)}:{}),clientRequestId:p['client-request-id']}))
+    }
+    case 'chat.migrate-status': {
+      const p=parse(rest)
+      return out(await call('chat.migrate-status',{jobId:p.job??p['job-id']??p._[0],id:p.id,entityId:p['entity-id']??p.group,...(p.cancel!==undefined?{cancel:boolOpt(p.cancel)}:{})}))
+    }
+    case 'chat.update': {
+      const p=parse(rest)
+      if(p.patch!==undefined&&(p.name!==undefined||p.members!==undefined))throw Error('Choose either --patch or the --name / --members options')
+      const patch=p.patch!==undefined?jsonArgument(p.patch):{...(p.name!==undefined?{name:p.name}:{}),...(p.members!==undefined?{members:jsonArgument(p.members)}:{})}
+      if(!patch||typeof patch!=='object'||Array.isArray(patch)||'id' in patch)throw Error('Use a group patch without id')
+      if(p.patch===undefined&&!Object.keys(patch).length)throw Error('Provide --name, --members or --patch')
+      if(p['expected-revision']!==undefined){
+        const revision=Number(p['expected-revision'])
+        if(!Number.isSafeInteger(revision)||revision<1||p['expected-revision']===true)throw Error('Provide a positive --expected-revision')
+        if(patch.expectedRevision!==undefined&&patch.expectedRevision!==revision)throw Error('Conflicting expected revisions')
+        patch.expectedRevision=revision
+      }
+      return out(await call('chat.update',{...patch,id:p._[0]}))
+    }
+    case 'chat.edit': {const p=parse(rest);return out(await call('chat.edit',{id:p._[0],messageId:p.message,text:p.file?readInputFile(p.file):p.text,expectedRevision:p['expected-revision']===undefined?undefined:Number(p['expected-revision'])}))}
+    case 'chat.mute': {const p=parse(rest);return out(await call('chat.mute',{id:p._[0],member:p.member,muted:!p.off,durationSeconds:p.for===undefined?undefined:Number(p.for)}))}
+    case 'chat.send':case 'chat.post': {const p=parse(rest);if(p.silent!==undefined)throw Error('Silent publication is removed. To remain silent, do not call chat post');const a={id:p._[0],text:p.file?readInputFile(p.file):p.text,images:p.images===undefined?undefined:jsonArgument(p.images),files:p.files===undefined?undefined:jsonArgument(p.files),layout:p.layout===undefined?undefined:layoutArgument(p.layout),clientMessageId:p['client-message-id'],replyTo:p['reply-to'],replyConversation:p['reply-conversation'],replyTextOnly:p['reply-text-only']?true:undefined,replyQuote:p['reply-quote']===undefined?undefined:jsonArgument(p['reply-quote'])};if(sub==='send'){a.mentions=p.mentions===undefined?[]:p.mentions==='all'?'all':jsonArgument(p.mentions);if(p.mode!==undefined)a.mode=p.mode;if(p['composer-selections']!==undefined)a.composerSelections=jsonArgument(p['composer-selections'])}else{a.kind=p.kind;if(p.mentions!==undefined)a.mentions=jsonArgument(p.mentions)}return out(await call('chat.'+sub,a))}
+    case 'view.open': {
+      const p=parse(rest);return out(await call('view.open',{kind:p._[0],chatsSubpage:p.subpage,...(p.section?{librarySection:p.section}:{}),...(p['host-id']?{libraryHostId:p['host-id']}:{}),...(p.query?{libraryQuery:p.query}:{}),name:p.name,employee:p.employee,chatId:p.chat,channelId:p.channel,sourceId:p.source,pluginId:p.plugin,settings:p._[0]==='settings'&&(p.setting||p.mode==='library')?p.setting??p.mode:p.mode?{mode:p.mode,pluginId:p.plugin,remote:remoteFlags(p)}:undefined,details:!!p.details}))
+    }
+    case 'view.details': return out(await call('view.details',{enabled:rest[0]==='on'}))
+    case 'remote.check': {const p=parse(rest);return out(await call('remote.check',{employee:p.employee,hostId:p['host-id'],directory:p['remote-dir']??p.directory,remote:remoteFlags(p)}))}
+    case 'worker.create': case 'worker.list': case 'worker.input': {
+      const p=parse(rest),a={id:p._[0],employee:p.employee,engine:p.engine,title:p.title,cwd:p.cwd}
+      if(p['client-request-id']!==undefined)a.clientRequestId=p['client-request-id']
+      if(sub==='input'){a.data=(p.file?readInputFile(p.file):p.data??p._[1]??'')+(p.enter?'\r':'');if(p.terminal!==undefined)a.terminal=p.terminal}
+      return out(await call('worker.'+sub,a))
+    }
+    case 'terminal.input': {const p=parse(rest),data=p.file?readInputFile(p.file):p.data??p._[1]??'';return out(await call('terminal.input',{id:p._[0],data:data+(p.enter?'\r':'')}))}
+    case 'workspace.suggest':case 'workspace.choose': {
+      const p=parse(rest),rawHost=p['host-id']??p.host,hostId=p.local?null:rawHost==='null'?null:rawHost
+      return out(await call(`workspace.${sub}`,{title:p.title,folderName:p['folder-name'],entityKind:p['entity-kind'],entityId:p['entity-id'],directoryMode:p['directory-mode'],path:p.path,...(hostId!==undefined?{hostId}:{}),remoteDir:p['remote-dir'],directory:p['remote-dir']??p.directory,mode:p.mode,pluginId:p.plugin,remote:remoteFlags(p)}))
+    }
+    case 'workspace.image':case 'workspace.list':case 'workspace.read':case 'workspace.write':case 'workspace.mkdir':case 'workspace.move':case 'workspace.trash':case 'workspace.restore': {
+      const p=parse(rest),content=p.file?readInputFile(p.file):p.content
+      return out(await call(`workspace.${sub}`,{shared:!!p.shared,employee:p.employee,path:p._[0]??p.path,to:p.to,content,contentBase64:p['base64-file']?readInputFile(p['base64-file']).trim():p['content-base64'],hash:p.hash,create:!!p.create,hidden:!!p.hidden,id:p.id}))
+    }
+    case 'serve': {
+      const p=parse(argv.slice(1));if(p.web)process.env.AEXUS_BOT_WEB='1';for(const [flag,key] of [['host','HOST'],['port','PORT'],['public-url','PUBLIC_URL']])if(p[flag]!==undefined)process.env['AEXUS_BOT_WEB_'+key]=p[flag];if(p['allow-insecure'])process.env.AEXUS_BOT_WEB_ALLOW_INSECURE='1';
+      require(join(__dirname, '..', 'out', 'main', 'daemon.js'))
+      return
+    }
+    case 'plugin.call': {
+      const p=parse(rest),params=p.params?JSON.parse(String(p.params).startsWith('@')?readInputFile(String(p.params).slice(1)):String(p.params)):{}
+      return out(await call('plugin.call',{id:p._[0],method:p._[1],workspace:p.workspace,employee:p.employee,params,raw:p.raw===true}))
+    }
+    case 'plugin.place': {const p=parse(rest),bounds={};for(const key of ['x','y','width','height'])if(p[key]!==undefined)bounds[key]=Number(p[key]);return out(await call('plugin.place',{id:p._[0],bounds}))}
+    case 'session.list': {
+      const p=parse(argv.slice(1)),d=await call('session.list',{live:!!p.live})
+      if(p.live)return out(d,rows=>table(rows,[{key:'id',label:'ID'},{key:'engine',label:'ENGINE'},{key:'busy',label:'BUSY'}]))
+      return out(d,s=>table(s.sessions,[{key:'id',label:'ID'},{key:'engine',label:'ENGINE'},{key:'title',label:'TITLE'},{key:'cwd',label:'WORKSPACE'}]))
+    }
+    case 'session.new': {
+      const p=parse(argv.slice(1)),d=await call('session.new',{engine:p.engine,folderName:p['folder-name'],model:p.model,cwd:p.cwd,directoryMode:p['directory-mode'],hostId:p['host-id'],directory:p['remote-dir'],remote:remoteFlags(p),title:p.title,permissionMode:p.permission,effort:p.effort,thinking:p.thinking===undefined?undefined:p.thinking==='on'})
+      return out(d,x=>`${x.sessionId}  ${x.engine}  ${x.cwd}`)
+    }
+    case 'session.search': return out(await call('session.search',{query:rest.join(' ')}))
+    case 'approval.respond': {const p=parse(rest);return out(await call('approval.respond',{id:p._[0],requestId:p._[1],decision:p._[2],answers:p.answers?JSON.parse(p.answers):undefined,form:p.form?JSON.parse(p.form):undefined}))}
+    case 'session.send': case 'session.enqueue': return out(await call('session.'+sub,positionalMessage(rest)))
+    case 'session.transcript': {
+      const p=parse(argv.slice(1))
+      return out(await call('session.transcript',{id:p._[1]??rest[0],limit:p.limit===undefined?undefined:Number(p.limit),thinking:!!p.thinking}),d=>d.text)
+    }
+    case 'session.follow': {
+      const p=parse(argv.slice(1)),id=p._[1]??rest[0],res=await send({cmd:'session.follow',args:{id,raw:!!p.raw}},{stream:true})
+      if(useJson)console.log(JSON.stringify({type:'snapshot',...res.initial}))
+      else if(res.initial.text)console.log(res.initial.text)
+      process.on('SIGINT',()=>{res.stream.end();process.exit(0)})
+      return
+    }
+    case 'config.remote-admin': {if(!['on','off'].includes(rest[1]))throw new Error('Use on|off');return out(await call('config.remote-admin',{id:rest[0],enabled:rest[1]==='on'}))}
+    case 'config.effort': return out(await call('config.effort',{id:rest[0],effort:rest[1]??'default'}))
+    case 'config.plan': {if(!['on','off'].includes(rest[1]))throw new Error('Use on|off');return out(await call('config.plan',{id:rest[0],enabled:rest[1]==='on'}))}
+    case 'engine.skill': return out(await call('engine.skill',{id:rest[0],name:rest[1],prompt:rest.slice(2).join(' ')}))
+    case 'session.steer': {const parts=rest.slice(1),source=messageSourceOption(parts);return out(await call('session.steer',{id:rest[0],text:parts.join(' '),...source}))}
+    case 'view.tools': return out(await call('view.tools',{section:rest[0]==='off'?null:rest[0]}))
+    case 'config.fast': {if(!['on','off'].includes(rest[1]))throw new Error('Use on|off');return out(await call('config.fast',{id:rest[0],enabled:rest[1]==='on'}))}
+    case 'commands.run': return out(await call('commands.run',{id:rest[0],text:rest.slice(1).join(' ')}))
+    case 'ui.dom': {
+      const p=parse(argv.slice(1)),sel=p.sel||p.selector||'body'
+      return out(await call('ui.dom',{selector:sel}),rows=>rows.map(r=>`${r.visible?'●':'○'} ${r.tag}.${String(r.cls).split(' ')[0]}  ${r.text.slice(0,70)}`).join('\n'))
+    }
+    case 'ui.type': return out(await call('ui.type',{selector:rest[0],value:rest.slice(1).join(' ')}))
+    case 'ui.wait': {
+      const p=parse(argv.slice(1)),sel=p._[1]??p._[0]
+      return out(await call('ui.wait',{selector:sel,timeout:p.timeout}),d=>d.found?'found':'not found')
+    }
+    case 'host.terminal-input': {
+      const p=parse(rest),a={id:p._[0],terminal:p.terminal,session:p.session,directory:p.directory,data:(p.file?readInputFile(p.file):p.data??'')+(p.enter?'\r':'')}
+      for(const key of ['cols','rows','cursor'])if(p[key]!==undefined)a[key]=Number(p[key])
+      if(p['wait-ms']!==undefined)a.waitMs=Number(p['wait-ms'])
+      return out(await call('host.terminal-input',a))
+    }
+    case 'host.exec': {const p=parse(rest);return out(await call('host.exec',{id:p._[0],directory:p.directory,command:p['command-file']?readInputFile(p['command-file']):p.command,timeout:p.timeout?Number(p.timeout):undefined}))}
+    case 'host.create': {const p=parse(rest);return out(await call('host.create',jsonArgument(p.data||'{}')))}
+    case 'host.update': {const p=parse(rest);return out(await call('host.update',{id:p._[0],patch:jsonArgument(p.data||'{}')}))}
+    case 'engine.remote-check': {const p=parse(rest);return out(await call('engine.remote-check',{hostId:p['host-id'],engine:p.engine,directory:p['remote-dir']??p.directory}))}
+    case 'card.rename': return out(await call('card.rename',{cardId:rest[0],title:rest.slice(1).join(' ')}))
+    case 'card.clone-preview':
+    case 'card.clone': {
+      const p=parse(rest)
+      if(p.local!==undefined&&p['host-id']!==undefined)throw new Error('Cannot pass both --local and --host-id')
+      if(p['no-workspace-memory']!==undefined&&p['include-workspace-memory']!==undefined)throw new Error('Cannot pass both --include-workspace-memory and --no-workspace-memory')
+      const flag=value=>value===undefined?undefined:['true','1'].includes(String(value))
+      const target={id:p._[0]??p.id,title:p.title,engine:p.engine,kind:p.kind,hostId:p.local?null:p['host-id'],remoteDir:p['remote-dir'],folderName:p['folder-name'],cwd:p.cwd,directoryMode:p['directory-mode'],includeWorkspaceMemory:p['no-workspace-memory']?false:flag(p['include-workspace-memory'])}
+      if(sub==='clone-preview')return out(await call('card.clone-preview',target))
+      if(p.thinking!==undefined&&!['on','off'].includes(String(p.thinking)))throw new Error('--thinking must be on or off')
+      return out(await call('card.clone',{...target,model:p.model==='default'||p.model==='null'?null:p.model,effort:p.effort,thinking:p.thinking===undefined?undefined:p.thinking==='on',permissionMode:p['permission-mode']??p.permission,accessMode:p['access-mode'],contextMode:p['context-mode'],copyWorkspaceFiles:flag(p['copy-workspace-files'])}))
+    }
+    case 'card.migrate': {
+      const p=parse(rest),hostId=migrateHost(p,'--host-id')
+      const preserveContext=p['no-preserve-context']?false:p['preserve-context']===undefined?undefined:boolOpt(p['preserve-context'])||String(p['preserve-context'])==='1'
+      return out(await call('card.migrate',{id:p._[0]??p.id,...(hostId!==undefined?{hostId}:{}),kind:p.kind,cwd:p.cwd,remoteDir:p['remote-dir'],folderName:p['folder-name'],directoryMode:p['directory-mode'],accessMode:p['access-mode'],...(preserveContext!==undefined?{preserveContext}:{}),...(p['keep-source']!==undefined?{keepSource:boolOpt(p['keep-source'])}:{}),model:p.model==='null'?null:p.model,...(p['dry-run']!==undefined?{dryRun:boolOpt(p['dry-run'])}:{}),...(p.wait!==undefined?{wait:boolOpt(p.wait)}:{}),clientRequestId:p['client-request-id']}))
+    }
+    case 'card.migrate-status': {
+      const p=parse(rest)
+      return out(await call('card.migrate-status',{jobId:p.job??p['job-id']??p._[0],id:p.id,entityId:p['entity-id']??p.employee,...(p.cancel!==undefined?{cancel:boolOpt(p.cancel)}:{})}))
+    }
+    case 'card.initialize': {const p=parse(rest);return out(await call('card.initialize',{id:p._[0],model:p.model,effort:p.effort,...(p['skip-probe']!==undefined?{skipProbe:boolOpt(p['skip-probe'])||String(p['skip-probe'])==='1'}:{})}))}
+    case 'avatar.update': {const p=parse(rest);if(!['true','false'].includes(String(p.enabled)))throw Error('--enabled must be true or false');return out(await call('avatar.update',{id:p._[0],enabled:String(p.enabled)==='true',expectedRevision:p['expected-revision']===undefined?undefined:Number(p['expected-revision'])}))}
+    case 'card.avatar': {const p=parse(rest);return out(await call('card.avatar',{id:p._[0],avatar:p.avatar??p._[1],character:p.character,avatarStyle:p['avatar-style']}))}
+    case 'card.create': {
+      const p=parse(rest)
+      if(p.thinking!==undefined&&!['on','off'].includes(p.thinking))throw new Error('--thinking must be on or off')
+      if(p.kind!==undefined&&!['worker','cloud-native-worker'].includes(p.kind)||p['chat-provider']!==undefined||p['chat-mode']!==undefined||p['chrome-profile']!==undefined)throw new Error('Only Local or Cloud Native Worker employees are supported')
+      return out(await call('card.create',{...p,clientRequestId:p['client-request-id'],thinking:p.thinking===undefined?undefined:p.thinking==='on',permissionMode:p.permission,avatarStyle:p['avatar-style'],folderName:p['folder-name'],managementRole:p['management-role'],accessMode:p['access-mode'],directoryMode:p['directory-mode'],hostId:p['host-id'],remoteDir:p['remote-dir'],remote:p['host-id']?undefined:remoteFlags(p),'client-request-id':undefined,'avatar-style':undefined,'folder-name':undefined,'management-role':undefined,'access-mode':undefined,'directory-mode':undefined,'host-id':undefined,'remote-dir':undefined,permission:undefined,_:undefined}))
+    }
+    case 'card.update': {
+      const p=parse(rest)
+      if(p.kind!==undefined&&!['worker','cloud-native-worker'].includes(p.kind)||p['chat-provider']!==undefined||p['chat-mode']!==undefined||p['chrome-profile']!==undefined)throw new Error('Only Local or Cloud Native Worker employees are supported')
+      return out(await call('card.update',{id:p._[0],patch:{...p,avatarStyle:p['avatar-style'],directoryMode:p['directory-mode'],hostId:p['host-id'],remoteDir:p['remote-dir'],remote:p['host-id']?undefined:remoteFlags(p),'avatar-style':undefined,'directory-mode':undefined,'host-id':undefined,'remote-dir':undefined,_:undefined}}))
+    }
+    case 'card.remove': {const p=parse(rest);if(p['delete-workspace']!==undefined&&p['delete-workspace']!==true)throw Error('--delete-workspace is a flag');return out(await call('card.remove',{...(p._.length===1?{id:p._[0]}:{ids:p._}),deleteWorkspace:p['delete-workspace']===true}))}
+    default:
+      die(`unknown command: ${argv.join(' ')}${useJson?'\nUse agents help or agents api list --json for supported commands.':'\n\n'+help()}`)
+  }
+}
+
+main().catch((e) => die(e.message,e.code))

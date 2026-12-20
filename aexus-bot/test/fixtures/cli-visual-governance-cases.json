@@ -1,0 +1,163 @@
+[
+  {
+    "args": ["capture", "channel-post", "--post-id", "post-1", "--view", "posts", "--theme", "light"],
+    "expected": {
+      "cmd": "capture.channel-post",
+      "args": { "postId": "post-1", "view": "posts", "theme": "light" }
+    }
+  },
+  {
+    "args": ["capture", "employee-state", "--employee", "emp-1", "--theme", "dark"],
+    "expected": {
+      "cmd": "capture.employee-state",
+      "args": { "employee": "emp-1", "theme": "dark" }
+    }
+  },
+  {
+    "args": ["capture", "view", "--view", "library", "--theme", "light"],
+    "expected": {
+      "cmd": "capture.view",
+      "args": { "view": "library", "theme": "light" }
+    }
+  },
+  {
+    "args": ["capture", "read", "cap-1"],
+    "expected": {
+      "cmd": "capture.read",
+      "args": { "captureId": "cap-1" }
+    }
+  },
+  {
+    "args": ["channel", "archive-media", "--post-ids", "[\"post-1\"]", "--destination", "workspace"],
+    "expected": {
+      "cmd": "channel.archive-media",
+      "args": { "postIds": ["post-1"], "destination": "workspace" }
+    }
+  },
+  {
+    "args": ["visual", "notebook-card", "--page-id", "page-1", "--source", "mission-notebook"],
+    "expected": {
+      "cmd": "visual.notebook-card",
+      "args": { "pageId": "page-1", "source": "mission-notebook" }
+    }
+  },
+  {
+    "args": ["visual", "reader-card", "--document-id", "doc-1", "--page", "2"],
+    "expected": {
+      "cmd": "visual.reader-card",
+      "args": { "documentId": "doc-1", "page": 2 }
+    }
+  },
+  {
+    "args": ["visual", "board-card", "--title", "Comparison Board"],
+    "expected": {
+      "cmd": "visual.board-card",
+      "args": { "title": "Comparison Board" }
+    }
+  },
+  {
+    "args": ["notion", "config", "--workspace-name", "My Notion"],
+    "expected": {
+      "cmd": "notion.config",
+      "args": { "workspaceName": "My Notion" }
+    }
+  },
+  {
+    "args": ["notion", "fetch", "--page-id", "notion-page-1"],
+    "expected": {
+      "cmd": "notion.fetch",
+      "args": { "pageId": "notion-page-1" }
+    }
+  },
+  {
+    "args": ["storage", "my-usage", "--scope", "workspace"],
+    "expected": {
+      "cmd": "storage.my-usage",
+      "args": { "scope": "workspace" }
+    }
+  },
+  {
+    "args": ["storage", "my-clean", "--scope", "workspace", "--mode", "cache", "--dry-run", "true"],
+    "expected": {
+      "cmd": "storage.my-clean",
+      "args": { "scope": "workspace", "mode": "cache", "dryRun": true }
+    }
+  },
+  {
+    "args": ["storage", "restore", "trash-1"],
+    "expected": {
+      "cmd": "storage.restore",
+      "args": { "trashId": "trash-1" }
+    }
+  },
+  {
+    "args": ["workspace", "health"],
+    "expected": {
+      "cmd": "workspace.health",
+      "args": {}
+    }
+  },
+  {
+    "args": ["storage", "scan"],
+    "expected": {
+      "cmd": "storage.scan",
+      "args": {}
+    }
+  },
+  {
+    "args": ["storage", "request-clean", "--domain", "shared", "--target-path", "/tmp/shared"],
+    "expected": {
+      "cmd": "storage.request-clean",
+      "args": { "domain": "shared", "targetPath": "/tmp/shared" }
+    }
+  },
+  {
+    "args": ["storage", "approvals", "--status", "pending"],
+    "expected": {
+      "cmd": "storage.approvals",
+      "args": { "status": "pending" }
+    }
+  },
+  {
+    "args": ["storage", "approve", "--request-id", "req-1", "--decision", "approve"],
+    "expected": {
+      "cmd": "storage.approve",
+      "args": { "requestId": "req-1", "decision": "approve" }
+    }
+  },
+  {
+    "args": ["storage", "execute-clean", "req-1"],
+    "expected": {
+      "cmd": "storage.execute-clean",
+      "args": { "requestId": "req-1" }
+    }
+  },
+  {
+    "args": ["storage", "dispatch-clean", "--employee", "emp-1", "--scope", "self-workspace", "--mode", "cache"],
+    "expected": {
+      "cmd": "storage.dispatch-clean",
+      "args": { "employee": "emp-1", "scope": "self-workspace", "mode": "cache" }
+    }
+  },
+  {
+    "args": ["team", "radar"],
+    "expected": {
+      "cmd": "team.radar",
+      "args": {}
+    }
+  },
+  {
+    "args": ["governance", "matrix", "--operation", "read", "--module", "all"],
+    "expected": {
+      "cmd": "governance.matrix",
+      "args": { "operation": "read", "module": "all" }
+    }
+  },
+  {
+    "args": ["governance", "recycle", "--dry-run", "true"],
+    "expected": {
+      "cmd": "governance.recycle",
+      "args": { "dryRun": true }
+    }
+  }
+]

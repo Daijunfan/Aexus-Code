@@ -1,0 +1,558 @@
+@layer views {
+/* ==========================================================================
+   Unified Rich Message Media Layout System
+   Applies identically across Private Chat (Direct), Groups, Bot Channels,
+   and Thread drawers. Prevents oversized single-image blowup while enabling
+   full author-controlled layouts (before/after, interleaved blocks, row,
+   2x2, 3x3, hero, compare, masonry, strip, stack, size/aspect/fit/align).
+   ========================================================================== */
+
+.message-media-block {
+  --media-gap: 4px;
+  --media-radius: 13px;
+  --media-cell-radius: 0px;
+  display: flex;
+  flex-direction: column;
+  width: var(--media-max-w, 360px);
+  max-width: 100%;
+  margin: 8px 0;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.message-media-block:first-child {
+  margin-top: 2px;
+}
+
+.message-media-block:last-child {
+  margin-bottom: 2px;
+}
+
+/* Placement before text gets gentle bottom breathing room */
+.message-media-block[data-media-placement='before'] {
+  margin-top: 2px;
+  margin-bottom: 10px;
+}
+
+/* Inline media blocks rendered inside Markdown paragraphs */
+.message-inline-photo.message-media-block {
+  margin: 10px 0;
+}
+
+/* Horizontal alignment inside wider reading bubbles */
+.message-media-block[data-media-align='left'] {
+  margin-inline-start: 0;
+  margin-inline-end: auto;
+}
+
+.message-media-block[data-media-align='center'] {
+  margin-inline: auto;
+}
+
+.message-media-block[data-media-align='right'] {
+  margin-inline-start: auto;
+  margin-inline-end: 0;
+}
+
+/* Gap variants */
+.message-media-block[data-media-gap='tight'] {
+  --media-gap: 2px;
+}
+
+.message-media-block[data-media-gap='normal'] {
+  --media-gap: 5px;
+}
+
+.message-media-block[data-media-gap='relaxed'] {
+  --media-gap: 9px;
+  --media-cell-radius: 10px;
+}
+
+/* Radius variants */
+.message-media-block[data-media-radius='none'] {
+  --media-radius: 0px;
+  --media-cell-radius: 0px;
+}
+
+.message-media-block[data-media-radius='sm'] {
+  --media-radius: 8px;
+}
+
+.message-media-block[data-media-radius='md'] {
+  --media-radius: 13px;
+}
+
+.message-media-block[data-media-radius='lg'] {
+  --media-radius: 18px;
+}
+
+/* --------------------------------------------------------------------------
+   Single Photo Frame (Aspect-Aware, Compact & Crisp — Never Oversized!)
+   -------------------------------------------------------------------------- */
+.message-media-single-frame {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  border-radius: var(--media-radius);
+  overflow: hidden;
+  border: 1px solid color-mix(in srgb, var(--border-soft) 72%, transparent);
+  background: color-mix(in srgb, var(--bg-alt) 78%, var(--bg-elev));
+  box-shadow: 0 2px 10px -4px rgba(15, 23, 42, 0.1);
+}
+
+.message-media-single-frame > .message-photo {
+  display: block;
+  width: 100%;
+  min-height: 0;
+  margin: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+.message-media-single-frame > .message-photo > img {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-height: var(--media-max-h, 360px);
+  object-fit: var(--media-fit, contain);
+  transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1), filter 160ms ease;
+}
+
+.message-media-single-frame[data-has-aspect='true'] > .message-photo {
+  aspect-ratio: var(--media-aspect);
+}
+
+.message-media-single-frame[data-has-aspect='true'] > .message-photo > img {
+  height: 100%;
+  max-height: none;
+  object-fit: var(--media-fit, cover);
+}
+
+.message-media-single-frame > .message-photo:hover > img {
+  filter: brightness(1.025);
+  transform: scale(1.012);
+}
+
+/* --------------------------------------------------------------------------
+   Unified Multi-Image Grid / Row / 2x2 / 3x3 / Hero / Compare
+   -------------------------------------------------------------------------- */
+.message-media-grid {
+  display: grid;
+  gap: var(--media-gap);
+  width: 100%;
+  border-radius: var(--media-radius);
+  overflow: hidden;
+  background: color-mix(in srgb, var(--border-soft) 32%, var(--bg-elev));
+  border: 1px solid color-mix(in srgb, var(--border-soft) 68%, transparent);
+  box-shadow: 0 2px 10px -4px rgba(15, 23, 42, 0.08);
+}
+
+.message-media-block[data-media-gap='relaxed'] .message-media-grid {
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  overflow: visible;
+}
+
+.message-media-tile {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  position: relative;
+  border-radius: var(--media-cell-radius);
+  overflow: hidden;
+  background: var(--bg-alt);
+}
+
+.message-media-block[data-media-gap='relaxed'] .message-media-tile {
+  border: 1px solid color-mix(in srgb, var(--border-soft) 72%, transparent);
+  box-shadow: 0 2px 8px -4px rgba(15, 23, 42, 0.1);
+}
+
+.message-media-tile > .message-photo {
+  display: block;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  max-width: none;
+  margin: 0;
+  border-radius: 0;
+  background: var(--bg-alt);
+  position: relative;
+  isolation: isolate;
+  aspect-ratio: var(--media-aspect, 1 / 1);
+}
+
+.message-media-tile > .message-photo > img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  max-height: var(--media-tile-max-h, none);
+  object-fit: var(--media-fit, cover);
+  transition: filter 160ms ease, transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.message-media-tile > .message-photo:hover > img {
+  filter: brightness(1.035);
+  transform: scale(1.028);
+}
+
+.message-media-tile > .message-photo:active > img {
+  transform: scale(1.01);
+  filter: brightness(0.96);
+}
+
+.message-media-tile > .message-photo:focus-visible {
+  outline: 3px solid var(--accent);
+  outline-offset: -3px;
+  z-index: 2;
+}
+
+.message-media-tile > .message-photo > span {
+  min-height: 0;
+  height: 100%;
+  font-size: 10px;
+  box-sizing: border-box;
+  padding: 10px;
+}
+
+/* Preset: row / grid / grid-2x2 / grid-3x3 / compare */
+.message-media-grid[data-preset='row'],
+.message-media-grid[data-preset='grid'],
+.message-media-grid[data-preset='grid-2x2'],
+.message-media-grid[data-preset='grid-3x3'],
+.message-media-grid[data-preset='compare'] {
+  grid-template-columns: repeat(var(--media-cols, 3), minmax(0, 1fr));
+}
+
+/* Preset: hero (1 full-width lead + balanced supporting grid below) */
+.message-media-grid[data-preset='hero'] {
+  grid-template-columns: repeat(var(--media-sub-cols, 3), minmax(0, 1fr));
+}
+
+.message-media-grid[data-preset='hero'] > .message-media-tile:first-child {
+  grid-column: 1 / -1;
+}
+
+.message-media-grid[data-preset='hero'] > .message-media-tile:first-child > .message-photo {
+  aspect-ratio: var(--media-hero-aspect, 16 / 9);
+  max-height: var(--media-max-h, 340px);
+}
+
+.message-media-grid[data-preset='hero'] > .message-media-tile:not(:first-child) > .message-photo {
+  aspect-ratio: var(--media-aspect, 4 / 3);
+}
+
+/* Preset: auto (smart Telegram/Apple album grammar for 2..N images) */
+.message-media-grid[data-preset='auto'] {
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  grid-auto-rows: 142px;
+}
+
+.message-media-grid[data-preset='auto'] > .message-media-tile {
+  grid-column: span 2;
+}
+
+.message-media-grid[data-preset='auto'] > .message-media-tile > .message-photo {
+  aspect-ratio: auto;
+  height: 100%;
+}
+
+.message-media-grid[data-preset='auto'][data-photo-count='2'] {
+  grid-template-columns: 1fr 1fr;
+  grid-auto-rows: 196px;
+}
+
+.message-media-grid[data-preset='auto'][data-photo-count='2'] > .message-media-tile {
+  grid-column: auto;
+}
+
+.message-media-grid[data-preset='auto'][data-photo-count='2'][data-all-portrait='true'] {
+  grid-auto-rows: 248px;
+}
+
+.message-media-grid[data-preset='auto'][data-photo-count='3'] {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-auto-rows: 146px;
+}
+
+.message-media-grid[data-preset='auto'][data-photo-count='3'] > .message-media-tile {
+  grid-column: auto;
+}
+
+.message-media-grid[data-preset='auto'][data-photo-count='3'][data-leading-portrait='true'] {
+  grid-template-columns: 1.2fr 1fr;
+  grid-auto-rows: 120px;
+}
+
+.message-media-grid[data-preset='auto'][data-photo-count='3'][data-leading-portrait='true'] > .message-media-tile:first-child {
+  grid-row: span 2;
+}
+
+.message-media-grid[data-preset='auto'][data-photo-count='4'] {
+  grid-template-columns: 1fr 1fr;
+  grid-auto-rows: 176px;
+}
+
+.message-media-grid[data-preset='auto'][data-photo-count='4'] > .message-media-tile {
+  grid-column: auto;
+}
+
+.message-media-grid[data-preset='auto'][data-photo-count='5'][data-leading-portrait='true'] {
+  grid-template-columns: 1.45fr 1fr 1fr;
+  grid-auto-rows: 128px;
+}
+
+.message-media-grid[data-preset='auto'][data-photo-count='5'][data-leading-portrait='true'] > .message-media-tile {
+  grid-column: auto;
+}
+
+.message-media-grid[data-preset='auto'][data-photo-count='5'][data-leading-portrait='true'] > .message-media-tile:first-child {
+  grid-row: span 2;
+}
+
+.message-media-grid[data-preset='auto']:not([data-photo-count='2']):not([data-photo-count='3']):not([data-photo-count='4'])[data-album-remainder='2'] > .message-media-tile:nth-child(-n + 2),
+.message-media-grid[data-preset='auto']:not([data-photo-count='2']):not([data-photo-count='3']):not([data-photo-count='4'])[data-album-remainder='1'] > .message-media-tile:nth-child(-n + 4) {
+  grid-column: span 3;
+}
+
+.message-media-grid[data-preset='auto'][data-photo-count='5'][data-leading-portrait='true'] > .message-media-tile:nth-child(-n + 2) {
+  grid-column: auto;
+}
+
+/* Explicit aspect override on auto preset */
+.message-media-grid[data-preset='auto'][data-explicit-aspect='true'] {
+  grid-auto-rows: auto;
+}
+
+.message-media-grid[data-preset='auto'][data-explicit-aspect='true'] > .message-media-tile > .message-photo {
+  aspect-ratio: var(--media-aspect);
+}
+
+/* --------------------------------------------------------------------------
+   Preset: masonry (Natural aspect ratios, zero cropping)
+   -------------------------------------------------------------------------- */
+.message-media-masonry {
+  display: block;
+  column-count: var(--media-cols, 2);
+  column-gap: var(--media-gap, 6px);
+  width: 100%;
+}
+
+.message-media-masonry > .message-media-tile {
+  display: inline-flex;
+  width: 100%;
+  break-inside: avoid;
+  margin-bottom: var(--media-gap, 6px);
+  border-radius: calc(var(--media-radius) - 2px);
+  border: 1px solid color-mix(in srgb, var(--border-soft) 68%, transparent);
+  background: var(--bg-alt);
+  box-shadow: 0 2px 8px -4px rgba(15, 23, 42, 0.08);
+}
+
+.message-media-masonry > .message-media-tile > .message-photo {
+  aspect-ratio: auto;
+  height: auto;
+}
+
+.message-media-masonry > .message-media-tile > .message-photo > img {
+  height: auto;
+  max-height: var(--media-max-h, 360px);
+  object-fit: var(--media-fit, contain);
+}
+
+/* --------------------------------------------------------------------------
+   Preset: strip (Horizontal filmstrip carousel, saves vertical space)
+   -------------------------------------------------------------------------- */
+.message-media-strip {
+  display: flex;
+  flex-direction: row;
+  gap: var(--media-gap, 7px);
+  overflow-x: auto;
+  overflow-y: hidden;
+  scroll-snap-type: x proximity;
+  padding-bottom: 4px;
+  overscroll-behavior-x: contain;
+}
+
+@supports not selector(::-webkit-scrollbar) {
+  .message-media-strip {
+    scrollbar-width: thin;
+  }
+}
+
+.message-media-strip > .message-media-tile {
+  flex: none;
+  scroll-snap-align: start;
+  width: var(--media-strip-item-w, auto);
+  border-radius: calc(var(--media-radius) - 2px);
+  border: 1px solid color-mix(in srgb, var(--border-soft) 72%, transparent);
+  background: var(--bg-alt);
+  box-shadow: 0 2px 8px -4px rgba(15, 23, 42, 0.09);
+}
+
+.message-media-strip > .message-media-tile > .message-photo {
+  height: var(--media-strip-h, 172px);
+  width: auto;
+  aspect-ratio: var(--media-aspect, auto);
+}
+
+.message-media-strip > .message-media-tile > .message-photo > img {
+  height: var(--media-strip-h, 172px);
+  width: auto;
+  max-width: 300px;
+  min-width: 112px;
+  object-fit: var(--media-fit, cover);
+}
+
+/* --------------------------------------------------------------------------
+   Preset: stack (Vertical editorial stream of individually framed images)
+   -------------------------------------------------------------------------- */
+.message-media-stack {
+  display: flex;
+  flex-direction: column;
+  gap: max(var(--media-gap, 8px), 8px);
+  width: 100%;
+}
+
+.message-media-stack > .message-media-tile {
+  width: 100%;
+  border-radius: var(--media-radius);
+  border: 1px solid color-mix(in srgb, var(--border-soft) 72%, transparent);
+  background: var(--bg-alt);
+  box-shadow: 0 2px 10px -4px rgba(15, 23, 42, 0.08);
+}
+
+.message-media-stack > .message-media-tile > .message-photo {
+  aspect-ratio: var(--media-aspect, auto);
+  height: auto;
+}
+
+.message-media-stack > .message-media-tile > .message-photo > img {
+  width: 100%;
+  height: auto;
+  max-height: var(--media-max-h, 360px);
+  object-fit: var(--media-fit, contain);
+}
+
+/* --------------------------------------------------------------------------
+   Per-Tile & Block Captions
+   -------------------------------------------------------------------------- */
+.message-media-tile-caption {
+  display: block;
+  padding: 5px 8px 6px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--fg-dim);
+  background: color-mix(in srgb, var(--bg-elev) 92%, var(--bg-alt));
+  border-top: 1px solid color-mix(in srgb, var(--border-soft) 60%, transparent);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.message-media-caption {
+  display: block;
+  margin-top: 6px;
+  padding: 0 2px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--fg-dim);
+  overflow-wrap: anywhere;
+}
+
+.message-media-block[data-media-align='center'] > .message-media-caption {
+  text-align: center;
+}
+
+.message-media-block[data-media-align='right'] > .message-media-caption {
+  text-align: right;
+}
+
+/* --------------------------------------------------------------------------
+   Structured Interleaved Layout Container (`layout.blocks`)
+   -------------------------------------------------------------------------- */
+.message-layout-blocks {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.message-layout-blocks > .rich-message-text {
+  margin: 0;
+}
+
+.message-layout-blocks > .message-media-block {
+  margin: 2px 0;
+}
+
+/* --------------------------------------------------------------------------
+   Unified Bubble Width Rules Across Direct User, Direct Assistant, & Groups
+   -------------------------------------------------------------------------- */
+.message-conversation .turn.assistant:has(.message-media-block):not([data-message-layout='reading']),
+.message-conversation .turn.user .bubble:has(.message-media-block):not([data-message-layout='reading']),
+.group-message:has(.message-media-block):not([data-message-layout='reading']) {
+  width: fit-content;
+  max-width: min(90%, 720px);
+}
+
+/* Respect explicit wide layouts even when accompanying text is short */
+.message-conversation .turn.assistant:has(.message-media-block[data-wide='true']),
+.message-conversation .turn.user .bubble:has(.message-media-block[data-wide='true']),
+.group-message:has(.message-media-block[data-wide='true']) {
+  max-width: min(92%, 760px);
+}
+
+/* Compact overrides inside MessageLibrary media grid */
+.media-grid .message-media-block {
+  width: 100%;
+  margin: 0;
+}
+
+.media-grid .message-media-grid[data-preset='auto'] {
+  grid-auto-rows: 65px;
+  border-radius: 11px;
+}
+
+.media-grid .message-media-grid[data-preset='auto'][data-photo-count='2'] {
+  grid-auto-rows: 130px;
+}
+
+/* Responsive adjustments */
+@media (max-width: 600px) {
+  .message-media-block {
+    width: 100%;
+    --media-radius: 11px;
+  }
+
+  .message-media-grid[data-preset='auto'] {
+    grid-auto-rows: 88px;
+  }
+
+  .message-media-grid[data-preset='auto'][data-photo-count='2'] {
+    grid-auto-rows: 148px;
+  }
+
+  .message-media-grid[data-preset='auto'][data-photo-count='3'] {
+    grid-auto-rows: 102px;
+  }
+
+  .message-media-grid[data-preset='auto'][data-photo-count='4'] {
+    grid-auto-rows: 132px;
+  }
+
+  .message-media-masonry {
+    column-count: 2;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .message-media-single-frame > .message-photo > img,
+  .message-media-tile > .message-photo > img {
+    transition: none;
+  }
+}
+}

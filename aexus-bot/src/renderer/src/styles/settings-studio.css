@@ -1,0 +1,2179 @@
+@layer views {
+/* ==========================================================================
+   Global Settings Studio — Flagship macOS Control Center & Unified QC System
+   Locked 1140×820 shell across all 5 tabs; 224px frosted section rail + stage;
+   sculpted grouped cards; zero size jumps; full Light & Dark native parity.
+   ========================================================================== */
+
+/* 1. Locked Full-Viewport Backdrop & Zero-Jump Shell (beats audio-playback.css) */
+.app .office-panel-wrap.settings-panel-wrap,
+.app[data-audio-dock='true'] .office-panel-wrap.settings-panel-wrap {
+  position: var(--aexus-overlay-pos, fixed);
+  inset: 0;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 130;
+  display: grid;
+  place-items: center;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  padding: calc(var(--company-header-height, 50px) + 12px) clamp(12px, calc(var(--aexus-vw, var(--web-vw, 100vw)) * 0.022), 28px) 16px;
+}
+
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"]))[data-client-mode='web'] .app .office-panel-wrap.settings-panel-wrap,
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"]))[data-client-mode='web'] .app[data-audio-dock='true'] .office-panel-wrap.settings-panel-wrap {
+  right: auto;
+  bottom: auto;
+  width: var(--aexus-vw, var(--web-vw, 100vw));
+  height: var(--aexus-vh, var(--web-vh, 100dvh));
+}
+
+.settings-panel-wrap > .panel-backdrop {
+  background: rgba(15, 23, 42, 0.24);
+  backdrop-filter: blur(7px);
+  -webkit-backdrop-filter: blur(7px);
+}
+
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):is([data-shell-theme='dark'], [data-theme='default'], [data-theme='black'], [data-theme='space'], [data-theme='midnight'], [data-theme='sage'])
+  .settings-panel-wrap > .panel-backdrop {
+  background: rgba(2, 6, 23, 0.56);
+}
+
+/* LOCKED UNIFIED DIMENSIONS across appearance / schedules / library — ZERO size jumping! */
+.settings-panel-wrap > .office-panel.view-preferences-panel,
+.settings-panel-wrap > .office-panel.view-preferences-panel[data-settings-mode='appearance'],
+.settings-panel-wrap > .office-panel.view-preferences-panel[data-settings-mode='schedules'],
+.settings-panel-wrap > .office-panel.view-preferences-panel[data-settings-mode='library'] {
+  width: min(1140px, calc(var(--aexus-vw, var(--web-vw, 100vw)) - 32px));
+  height: min(820px, 100%);
+  max-width: 100%;
+  max-height: min(100%, calc(var(--aexus-vh, var(--web-vh, 100dvh)) - 32px));
+  min-width: 0;
+  min-height: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-radius: 20px;
+  border: 1px solid color-mix(in srgb, var(--border) 62%, rgba(255, 255, 255, 0.72));
+  background: color-mix(in srgb, var(--bg-elev, #ffffff) 94%, transparent);
+  backdrop-filter: blur(26px) saturate(1.38);
+  -webkit-backdrop-filter: blur(26px) saturate(1.38);
+  color: var(--fg);
+  box-shadow:
+    0 28px 76px -18px rgba(15, 23, 42, 0.28),
+    0 8px 24px -8px rgba(15, 23, 42, 0.1),
+    inset 0 1px 0 rgba(255, 255, 255, 0.72);
+  container-type: inline-size;
+}
+
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):is([data-shell-theme='dark'], [data-theme='default'], [data-theme='black'], [data-theme='space'], [data-theme='midnight'], [data-theme='sage'])
+  .settings-panel-wrap > .office-panel.view-preferences-panel {
+  border-color: rgba(255, 255, 255, 0.11);
+  background: color-mix(in srgb, var(--bg-elev) 94%, #0b0d12);
+  box-shadow:
+    0 32px 84px -16px rgba(0, 0, 0, 0.68),
+    0 8px 26px -8px rgba(0, 0, 0, 0.44),
+    inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+/* Remove stuck focus outline on mouse click / initial focus without stripping active button shadows */
+.view-preferences-panel button:focus:not(:focus-visible),
+.view-preferences-panel summary:focus:not(:focus-visible),
+.view-preferences-panel .settings-header-title:focus {
+  outline: none;
+}
+
+.view-preferences-panel .btn:hover {
+  filter: none;
+}
+
+.view-preferences-panel button:focus-visible,
+.view-preferences-panel summary:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent) 76%, transparent);
+  outline-offset: 2px;
+}
+
+/* 2. Unified Single-Row 60px Studio Topbar (Identical across all 5 tabs) */
+.view-preferences-panel > header.settings-back-header,
+.view-preferences-panel[data-settings-mode='library'] > header.settings-back-header,
+.view-preferences-panel[data-settings-mode='schedules'] > header.settings-back-header {
+  flex: none;
+  display: grid;
+  grid-template-columns: minmax(120px, 1fr) auto minmax(120px, 1fr);
+  align-items: center;
+  gap: 14px;
+  min-height: 60px;
+  padding: 11px 20px;
+  margin: 0;
+  border-bottom: 1px solid color-mix(in srgb, var(--border-soft) 84%, transparent);
+  background: color-mix(in srgb, var(--bg-elev) 82%, var(--bg-alt));
+}
+
+.settings-header-left {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+  justify-self: start;
+}
+
+.settings-back-header .employee-back {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 32px;
+  min-height: 32px;
+  padding: 0 10px 0 8px;
+  border: 1px solid color-mix(in srgb, var(--border-soft) 92%, transparent);
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--bg-elev) 86%, transparent);
+  color: var(--fg-dim);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 560;
+  cursor: pointer;
+  white-space: nowrap;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, transform 130ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.settings-back-header .employee-back:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--border);
+  color: var(--fg);
+}
+
+.settings-back-header .employee-back:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+.settings-back-header .employee-back > .codicon {
+  font-size: 14px;
+}
+
+.settings-header-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 2px 6px 2px 2px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: default;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.settings-header-title.is-returnable {
+  cursor: pointer;
+  padding: 2px 10px 2px 3px;
+}
+
+.settings-header-title.is-returnable:hover {
+  background: color-mix(in srgb, var(--bg-hover) 88%, transparent);
+  border-color: color-mix(in srgb, var(--border-soft) 95%, transparent);
+}
+
+.settings-header-emblem {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  background: linear-gradient(
+    145deg,
+    color-mix(in srgb, var(--accent) 16%, var(--bg-elev)) 0%,
+    color-mix(in srgb, var(--accent) 8%, var(--bg-alt)) 100%
+  );
+  border: 1px solid color-mix(in srgb, var(--accent) 22%, transparent);
+  color: var(--accent);
+}
+
+.settings-header-emblem > .codicon {
+  font-size: 14.5px;
+}
+
+.view-preferences-panel > header.settings-back-header h2 {
+  flex: none;
+  margin: 0;
+  font-size: 15.5px;
+  font-weight: 680;
+  letter-spacing: -0.02em;
+  color: var(--fg);
+  white-space: nowrap;
+}
+
+/* Integrated Center 2-Tab Segmented Control (Schedules & Library) */
+.view-preferences-panel .settings-view-tabs,
+.view-preferences-panel[data-settings-mode='library'] .settings-view-tabs,
+.view-preferences-panel[data-settings-mode='schedules'] .settings-view-tabs {
+  flex: none;
+  display: inline-grid;
+  grid-template-columns: repeat(2, minmax(112px, auto));
+  gap: 3px;
+  padding: 3px;
+  margin: 0;
+  border: 1px solid color-mix(in srgb, var(--border-soft) 92%, transparent);
+  border-radius: 11px;
+  background: color-mix(in srgb, var(--bg-alt) 86%, var(--bg));
+  justify-self: center;
+}
+
+.view-preferences-panel .settings-view-tabs > button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 30px;
+  min-height: 30px;
+  padding: 0 12px;
+  min-width: 0;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--fg-dim);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 560;
+  white-space: nowrap;
+  cursor: pointer;
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+  transition: background-color 150ms ease, color 150ms ease, border-color 150ms ease, box-shadow 150ms ease, transform 140ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.view-preferences-panel .settings-view-tabs > button > :not(.tg-ripple-layer) {
+  position: relative;
+  z-index: 1;
+}
+
+.view-preferences-panel .settings-view-tabs > button:hover {
+  color: var(--fg);
+  background: color-mix(in srgb, var(--fg) 4%, transparent);
+}
+
+.view-preferences-panel .settings-view-tabs > button:active {
+  transform: scale(0.96);
+}
+
+.view-preferences-panel .settings-view-tabs > button[aria-selected='true'] {
+  background: var(--bg-elev);
+  border-color: color-mix(in srgb, var(--border) 74%, transparent);
+  color: var(--fg);
+  font-weight: 640;
+  box-shadow:
+    0 2px 6px -2px rgba(15, 23, 42, 0.1),
+    0 1px 2px rgba(15, 23, 42, 0.04);
+}
+
+.view-preferences-panel .settings-view-tabs .codicon {
+  font-size: 14px;
+  flex: none;
+}
+
+.view-preferences-panel .settings-view-tabs > button[aria-selected='true'] .codicon {
+  color: var(--accent);
+}
+
+/* Right Status Pill */
+.settings-header-right {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  min-width: 0;
+  justify-self: end;
+}
+
+.view-preferences-panel .settings-save-status,
+.view-preferences-panel .settings-mode-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 230px;
+  min-height: 28px;
+  padding: 4px 11px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--bg-alt) 84%, var(--bg-elev));
+  border: 1px solid color-mix(in srgb, var(--border-soft) 92%, transparent);
+  color: var(--fg-dim);
+  font-size: 11px;
+  font-weight: 550;
+  line-height: 1.3;
+  text-align: left;
+}
+
+.view-preferences-panel .settings-save-status > span,
+.view-preferences-panel .settings-mode-badge > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.view-preferences-panel .settings-save-status > .codicon,
+.view-preferences-panel .settings-mode-badge > .codicon {
+  flex: none;
+  font-size: 13px;
+  color: var(--accent);
+}
+
+.view-preferences-panel .settings-save-status[data-state='pending'] {
+  background: color-mix(in srgb, #f59e0b 11%, var(--bg-elev));
+  border-color: color-mix(in srgb, #f59e0b 32%, var(--border-soft));
+  color: #b45309;
+}
+
+.view-preferences-panel .settings-save-status[data-state='pending'] > .codicon {
+  color: #f59e0b;
+  font-size: 8px;
+}
+
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):is([data-shell-theme='dark'], [data-theme='default'], [data-theme='black'], [data-theme='space'], [data-theme='midnight'], [data-theme='sage'])
+  .view-preferences-panel .settings-save-status[data-state='pending'] {
+  color: #fbbf24;
+}
+
+.view-preferences-panel .settings-save-status[data-state='error'] {
+  background: color-mix(in srgb, var(--red, #dc2626) 10%, var(--bg-elev));
+  border-color: color-mix(in srgb, var(--red, #dc2626) 32%, var(--border-soft));
+  color: color-mix(in srgb, var(--red, #dc2626) 72%, var(--fg));
+}
+
+/* Error Banner */
+.view-preferences-panel .settings-autosave-error {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: none;
+  margin: 0;
+  padding: 9px 20px;
+  border: 0;
+  border-bottom: 1px solid color-mix(in srgb, var(--red, #dc2626) 24%, var(--border-soft));
+  border-radius: 0;
+  background: color-mix(in srgb, var(--red, #dc2626) 8%, var(--bg-elev));
+  color: var(--fg);
+  font-size: 12px;
+}
+
+.view-preferences-panel .settings-autosave-error > .codicon {
+  flex: none;
+  color: var(--red, #dc2626);
+}
+
+.view-preferences-panel .settings-autosave-error > button {
+  flex: none;
+  padding: 4px 10px;
+  border: 1px solid color-mix(in srgb, var(--red, #dc2626) 35%, transparent);
+  border-radius: 7px;
+  background: var(--bg-elev);
+  color: var(--fg);
+  font-size: 11.5px;
+  font-weight: 600;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+/* Seamless Schedules & Library host borders (header already has bottom divider) */
+.view-preferences-panel .settings-schedules-host,
+.view-preferences-panel .settings-library-host {
+  border-top: 0;
+}
+
+/* 3. Two-Column macOS Studio Settings Workbench */
+.settings-workbench {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 224px minmax(0, 1fr);
+  overflow: hidden;
+  background: color-mix(in srgb, var(--bg) 97%, var(--bg-alt));
+}
+
+/* Left Frosted Section Rail (Identical 224px geometry to Library sidebar) */
+.settings-nav-rail {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 14px 10px 18px;
+  border-right: 1px solid color-mix(in srgb, var(--border-soft) 84%, transparent);
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--bg-alt) 78%, var(--bg-elev)) 0%,
+    color-mix(in srgb, var(--bg-alt) 58%, var(--bg)) 100%
+  );
+}
+
+.settings-nav-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.settings-nav-group-title {
+  padding: 4px 10px 5px;
+  font-size: 10.5px;
+  font-weight: 680;
+  letter-spacing: 0.03em;
+  color: var(--fg-faint);
+}
+
+.settings-nav-item {
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  min-height: 33px;
+  padding: 5px 10px;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  background: transparent;
+  color: color-mix(in srgb, var(--fg) 78%, var(--fg-dim));
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 520;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 160ms cubic-bezier(0.22, 1, 0.36, 1), color 150ms ease, border-color 150ms ease, box-shadow 160ms ease, transform 140ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.settings-nav-item > :not(.tg-ripple-layer) {
+  position: relative;
+  z-index: 1;
+}
+
+.settings-nav-item:hover {
+  background: color-mix(in srgb, var(--fg) 5.5%, transparent);
+  color: var(--fg);
+}
+
+.settings-nav-item:active {
+  transform: scale(0.985);
+}
+
+.settings-nav-item.is-active {
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--accent) 13%, var(--bg-elev)) 0%,
+    color-mix(in srgb, var(--accent) 9%, var(--bg-elev)) 100%
+  );
+  border-color: color-mix(in srgb, var(--accent) 22%, transparent);
+  color: var(--accent);
+  font-weight: 620;
+  box-shadow: 0 2px 8px -4px color-mix(in srgb, var(--accent) 28%, transparent);
+}
+
+.settings-nav-item > .codicon {
+  flex: none;
+  font-size: 14.5px;
+  color: var(--fg-dim);
+}
+
+.settings-nav-item.is-active > .codicon {
+  color: var(--accent);
+}
+
+.settings-nav-item > span {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.settings-nav-pill {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--fg) 7%, transparent);
+  color: var(--fg-dim);
+  font-size: 10px;
+  font-weight: 640;
+  font-variant-numeric: tabular-nums;
+}
+
+.settings-nav-item.is-active .settings-nav-pill {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--accent);
+}
+
+.settings-nav-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: #f59e0b;
+  box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.18);
+}
+
+/* Right Spacious Scrollable Stage */
+.view-preferences-panel .settings-scroll-body {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  padding: 22px 28px 36px;
+  scroll-padding-top: 22px;
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--bg-elev) 44%, var(--bg)) 0%,
+    var(--bg) 160px
+  );
+}
+
+.settings-stage-inner {
+  max-width: 820px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+/* 4. Sculpted macOS Settings Cards */
+.view-preferences-panel .settings-card {
+  margin: 0;
+  padding: 18px 20px;
+  border: 1px solid color-mix(in srgb, var(--border-soft) 92%, transparent);
+  border-radius: 16px;
+  background: var(--bg-elev);
+  box-shadow:
+    0 2px 10px -5px rgba(15, 23, 42, 0.07),
+    0 1px 2px rgba(15, 23, 42, 0.03),
+    inset 0 1px 0 rgba(255, 255, 255, 0.65);
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):is([data-shell-theme='dark'], [data-theme='default'], [data-theme='black'], [data-theme='space'], [data-theme='midnight'], [data-theme='sage'])
+  .view-preferences-panel .settings-card {
+  border-color: rgba(255, 255, 255, 0.08);
+  box-shadow:
+    0 4px 16px -6px rgba(0, 0, 0, 0.42),
+    inset 0 1px 0 rgba(255, 255, 255, 0.05);
+}
+
+.view-preferences-panel .settings-section-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.settings-card-title-group {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+}
+
+.settings-card-icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--accent) 11%, var(--bg-alt));
+  border: 1px solid color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--accent);
+}
+
+.settings-card-icon > .codicon {
+  font-size: 15.5px;
+}
+
+.settings-card-title-group h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 660;
+  letter-spacing: -0.015em;
+  color: var(--fg);
+}
+
+.settings-card-title-group p {
+  margin: 2px 0 0;
+  font-size: 11.5px;
+  color: var(--fg-dim);
+  line-height: 1.4;
+}
+
+.settings-card-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+/* Unified Button Grammar Inside Settings */
+.view-preferences-panel .settings-tonal-btn,
+.view-preferences-panel .settings-ghost-btn,
+.view-preferences-panel .settings-secondary-btn,
+.view-preferences-panel .settings-primary-btn {
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 31px;
+  min-height: 31px;
+  padding: 0 12px;
+  border-radius: 9px;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 560;
+  white-space: nowrap;
+  text-decoration: none;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, box-shadow 140ms ease, transform 130ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.view-preferences-panel .settings-tonal-btn > :not(.tg-ripple-layer),
+.view-preferences-panel .settings-ghost-btn > :not(.tg-ripple-layer),
+.view-preferences-panel .settings-secondary-btn > :not(.tg-ripple-layer),
+.view-preferences-panel .settings-primary-btn > :not(.tg-ripple-layer) {
+  position: relative;
+  z-index: 1;
+}
+
+.view-preferences-panel .settings-tonal-btn:active:not(:disabled),
+.view-preferences-panel .settings-ghost-btn:active:not(:disabled),
+.view-preferences-panel .settings-secondary-btn:active:not(:disabled),
+.view-preferences-panel .settings-primary-btn:active:not(:disabled) {
+  transform: scale(0.965);
+}
+
+.view-preferences-panel .settings-tonal-btn {
+  border: 1px solid color-mix(in srgb, var(--accent) 24%, transparent);
+  background: color-mix(in srgb, var(--accent) 10%, var(--bg-elev));
+  color: var(--accent);
+}
+
+.view-preferences-panel .settings-tonal-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 17%, var(--bg-elev));
+  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+}
+
+.view-preferences-panel .settings-ghost-btn,
+.view-preferences-panel .settings-section-heading > button.settings-ghost-btn {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--fg-dim);
+  font-size: 11.5px;
+  text-decoration: none;
+  padding: 0 10px;
+}
+
+.view-preferences-panel .settings-ghost-btn:hover:not(:disabled),
+.view-preferences-panel .settings-section-heading > button.settings-ghost-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--fg) 5.5%, transparent);
+  color: var(--fg);
+}
+
+.view-preferences-panel .settings-secondary-btn {
+  border: 1px solid color-mix(in srgb, var(--border) 86%, transparent);
+  background: var(--bg-elev);
+  color: var(--fg);
+}
+
+.view-preferences-panel .settings-secondary-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--border);
+}
+
+.view-preferences-panel .settings-primary-btn {
+  border: 1px solid transparent;
+  background: var(--accent);
+  color: var(--button-ink, #fff);
+  font-weight: 620;
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--accent) 28%, transparent);
+}
+
+.view-preferences-panel .settings-primary-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 88%, #000);
+}
+
+.view-preferences-panel .settings-primary-btn:disabled,
+.view-preferences-panel .settings-secondary-btn:disabled,
+.view-preferences-panel .settings-tonal-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+  box-shadow: none;
+}
+
+/* 5. Elevated Appearance Live Preview & Balanced Theme Grids */
+.view-preferences-panel .settings-appearance-preview {
+  display: grid;
+  grid-template-columns: minmax(140px, 1fr) minmax(0, 1.35fr);
+  align-items: center;
+  gap: 16px;
+  min-height: 98px;
+  margin: 0 0 18px;
+  padding: 14px 18px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: linear-gradient(135deg, var(--bg) 0%, var(--bg-alt) 100%);
+  color: var(--fg);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16);
+}
+
+.view-preferences-panel .settings-preview-identity > .codicon {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  font-size: 18px;
+}
+
+.view-preferences-panel .settings-preview-identity strong {
+  font-size: 14.5px;
+  font-weight: 680;
+}
+
+.view-preferences-panel .settings-preview-messages {
+  gap: 7px;
+}
+
+.view-preferences-panel .settings-preview-messages > span {
+  padding: 7px 12px;
+  border-radius: 12px 12px 12px 4px;
+  font-size: 12px;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.06);
+}
+
+.view-preferences-panel .settings-preview-messages > span + span {
+  border-radius: 12px 12px 4px 12px;
+}
+
+.settings-swatch-block + .settings-swatch-block {
+  margin-top: 14px;
+}
+
+.view-preferences-panel .settings-theme-group-label {
+  margin: 0 0 8px;
+  color: var(--fg-faint);
+  font-size: 11px;
+  font-weight: 680;
+  letter-spacing: 0.045em;
+  text-transform: uppercase;
+}
+
+.view-preferences-panel .theme-presets.theme-presets-accent {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin: 0;
+}
+
+/* 11 accent themes in 4 cols -> Custom spans 2 cols on row 3 for a 100% flush zero-gap grid! */
+.view-preferences-panel .theme-presets.theme-presets-accent > button[data-theme-option='custom'] {
+  grid-column: span 2;
+}
+
+/* 6 neutral themes -> crisp 3x2 balanced grid with zero awkward trailing gaps! */
+.view-preferences-panel .theme-presets.theme-presets-neutral {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin: 0;
+}
+
+.view-preferences-panel .theme-presets > button {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 38px;
+  min-width: 0;
+  padding: 6px 10px;
+  border: 1px solid color-mix(in srgb, var(--border-soft) 92%, transparent);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--bg-alt) 56%, var(--bg-elev));
+  color: var(--fg-dim);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 540;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, box-shadow 120ms ease, transform 100ms ease;
+}
+
+.view-preferences-panel .theme-presets > button:hover {
+  background: var(--bg-elev);
+  border-color: color-mix(in srgb, var(--accent) 46%, var(--border));
+  color: var(--fg);
+  transform: translateY(-0.5px);
+}
+
+.view-preferences-panel .theme-presets > button:active {
+  transform: scale(0.97);
+}
+
+.view-preferences-panel .theme-presets > button[aria-pressed='true'] {
+  padding: 6px 10px;
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 9%, var(--bg-elev));
+  color: var(--fg);
+  font-weight: 620;
+  box-shadow:
+    0 2px 8px -4px color-mix(in srgb, var(--accent) 32%, transparent),
+    inset 0 0 0 1px color-mix(in srgb, var(--accent) 26%, transparent);
+}
+
+/* Crisp glossy swatches; dual-tone split for Neutral themes so Space/Black/Midnight/Sage are 100% distinct! */
+.view-preferences-panel .settings-color-swatch {
+  display: block;
+  flex: none;
+  width: 20px;
+  height: 20px;
+  border-radius: 7px;
+  border: 1px solid color-mix(in srgb, var(--fg) 16%, transparent);
+  background: var(--accent);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.32);
+}
+
+.view-preferences-panel .settings-color-swatch.sample-white {
+  background: linear-gradient(135deg, #ffffff 0%, #ffffff 55%, #eef2f9 55%, #5b78c7 100%);
+}
+.view-preferences-panel .settings-color-swatch.sample-light {
+  background: linear-gradient(135deg, #f3f4f7 0%, #f3f4f7 55%, #dde2ec 55%, #4a66a8 100%);
+}
+.view-preferences-panel .settings-color-swatch.sample-space {
+  background: linear-gradient(135deg, #272930 0%, #272930 55%, #434652 55%, #aab9ef 100%);
+}
+.view-preferences-panel .settings-color-swatch.sample-black {
+  background: linear-gradient(135deg, #0b0c0f 0%, #0b0c0f 55%, #202229 55%, #d4d8e4 100%);
+}
+.view-preferences-panel .settings-color-swatch.sample-midnight {
+  background: linear-gradient(135deg, #121f38 0%, #121f38 55%, #274068 55%, #7ea7f2 100%);
+}
+.view-preferences-panel .settings-color-swatch.sample-sage {
+  background: linear-gradient(135deg, #1a2826 0%, #1a2826 55%, #324a42 55%, #cad5b7 100%);
+}
+.view-preferences-panel .settings-color-swatch.sample-custom {
+  background: var(--custom-theme-color);
+}
+
+.view-preferences-panel .custom-theme-color {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 12px;
+  padding: 10px 14px;
+  border: 1px solid var(--border-soft);
+  border-radius: 11px;
+  background: color-mix(in srgb, var(--bg-alt) 72%, var(--bg-elev));
+}
+
+.view-preferences-panel .custom-theme-color > span {
+  font-size: 12.5px;
+  font-weight: 560;
+  color: var(--fg);
+}
+
+.view-preferences-panel .custom-theme-color input[type='color'] {
+  width: 34px;
+  height: 28px;
+  padding: 2px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  cursor: pointer;
+}
+
+.view-preferences-panel .custom-theme-color > output {
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: var(--bg-elev);
+  border: 1px solid var(--border-soft);
+  font-family: ui-monospace, SFMono-Regular, monospace;
+  font-size: 11px;
+  color: var(--fg-dim);
+}
+
+/* 6. Wallpaper Card Alignment */
+.view-preferences-panel .wallpaper-settings.settings-card {
+  margin-block: 0;
+  padding: 18px 20px;
+  border-top: 1px solid color-mix(in srgb, var(--border-soft) 92%, transparent);
+}
+
+.view-preferences-panel .wallpaper-editor-grid {
+  grid-template-columns: 236px minmax(0, 1fr);
+  gap: 18px;
+}
+
+.view-preferences-panel .wallpaper-preview {
+  min-height: 204px;
+  border-radius: 14px;
+}
+
+/* 7. Shared Settings — macOS Grouped Inset Rows */
+.view-preferences-panel .settings-shared.settings-card {
+  margin-top: 0;
+  padding: 18px 20px;
+}
+
+.settings-group-rows {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid color-mix(in srgb, var(--border-soft) 90%, transparent);
+  border-radius: 13px;
+  background: color-mix(in srgb, var(--bg-alt) 52%, var(--bg-elev));
+  overflow: hidden;
+}
+
+.settings-group-rows > * + * {
+  border-top: 1px solid color-mix(in srgb, var(--border-soft) 84%, transparent);
+}
+
+.view-preferences-panel .settings-language.settings-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 186px;
+  align-items: center;
+  gap: 16px;
+  margin: 0;
+  padding: 13px 15px;
+  background: transparent;
+}
+
+.settings-row-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.view-preferences-panel .settings-row-copy > label,
+.view-preferences-panel .settings-row-copy > strong {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.view-preferences-panel .settings-row-copy > small {
+  font-size: 11.5px;
+  color: var(--fg-dim);
+  line-height: 1.4;
+}
+
+.view-preferences-panel .settings-language .app-select-trigger {
+  min-height: 34px;
+  padding: 6px 11px;
+  border-radius: 9px;
+  font-size: 12.5px;
+  background: var(--bg-elev);
+}
+
+/* Precision Range Slider Row */
+.view-preferences-panel .settings-range.settings-row-range {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 0;
+  padding: 13px 15px 15px;
+}
+
+.settings-range-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.view-preferences-panel .settings-range-badge {
+  flex: none;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 11%, var(--bg-elev));
+  border: 1px solid color-mix(in srgb, var(--accent) 22%, transparent);
+  color: var(--accent);
+  font-size: 11.5px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+
+.view-preferences-panel .settings-range input[type='range'],
+.view-preferences-panel .settings-range.settings-row-range input[type='range'] {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 6px;
+  margin: 2px 0 0;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: linear-gradient(
+    90deg,
+    var(--accent) 0%,
+    var(--accent) var(--range-pct, 33%),
+    color-mix(in srgb, var(--fg) 14%, transparent) var(--range-pct, 33%),
+    color-mix(in srgb, var(--fg) 14%, transparent) 100%
+  );
+  cursor: pointer;
+}
+
+.view-preferences-panel .settings-range input[type='range']::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #ffffff;
+  border: 2px solid var(--accent);
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.22);
+  transition: transform 120ms ease, box-shadow 120ms ease;
+}
+
+.view-preferences-panel .settings-range input[type='range']::-webkit-slider-thumb:hover {
+  transform: scale(1.12);
+  box-shadow: 0 2px 10px color-mix(in srgb, var(--accent) 44%, rgba(15, 23, 42, 0.24));
+}
+
+.view-preferences-panel .settings-range input[type='range']::-moz-range-track {
+  height: 6px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+}
+
+.view-preferences-panel .settings-range input[type='range']::-moz-range-thumb {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #ffffff;
+  border: 2px solid var(--accent);
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.22);
+}
+
+/* Background Tasks Toggle inside Grouped List (explicit flex-direction:row beats panels.css label column!) */
+.view-preferences-panel .settings-group-rows > label.settings-background-tasks {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin: 0;
+  padding: 13px 15px;
+  border: 0;
+  border-top: 1px solid color-mix(in srgb, var(--border-soft) 84%, transparent);
+  border-radius: 0;
+  background: transparent;
+  text-align: left;
+}
+
+.view-preferences-panel .settings-group-rows > label.settings-background-tasks > span {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+}
+
+.view-preferences-panel .settings-background-tasks input {
+  width: 40px;
+  height: 23px;
+  transition: background-color 180ms ease, border-color 180ms ease;
+}
+
+.view-preferences-panel .settings-background-tasks input::after {
+  inset: 2px auto auto 2px;
+  width: 17px;
+  height: 17px;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.22);
+  transition: transform 200ms cubic-bezier(0.22, 1.12, 0.36, 1), box-shadow 160ms ease;
+}
+
+.view-preferences-panel .settings-background-tasks input:checked::after {
+  transform: translateX(17px);
+}
+
+/* 8. Characters Card with Stacked Live Portrait Cluster */
+.view-preferences-panel .settings-character-library.settings-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin: 0;
+  padding: 16px 20px;
+  background: var(--bg-elev);
+}
+
+.settings-character-left {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-width: 0;
+}
+
+.settings-avatar-cluster {
+  display: flex;
+  align-items: center;
+  flex: none;
+  padding-right: 4px;
+}
+
+.settings-avatar-chip {
+  display: block;
+  width: 34px;
+  height: 34px;
+  border-radius: 0;
+  overflow: visible;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.settings-avatar-chip + .settings-avatar-chip {
+  margin-left: -10px;
+}
+
+.settings-avatar-chip .message-avatar,
+.settings-avatar-chip .employee-portrait {
+  width: 100%;
+  height: 100%;
+  border-radius: 0;
+}
+
+.view-preferences-panel .settings-character-library h3 {
+  margin: 0 0 2px;
+  font-size: 14px;
+  font-weight: 660;
+  color: var(--fg);
+}
+
+.view-preferences-panel .settings-character-library p {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--fg-dim);
+}
+
+/* 9. Sculpted Expandable System Cards (Native <details> Preserved!) */
+.view-preferences-panel details.settings-disclosure.settings-card {
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+}
+
+.view-preferences-panel details.settings-disclosure.settings-card > summary {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 15px 18px 15px 20px;
+  list-style: none;
+  cursor: pointer;
+  user-select: none;
+  transition: background-color 120ms ease;
+}
+
+.view-preferences-panel details.settings-disclosure.settings-card > summary::-webkit-details-marker {
+  display: none;
+}
+
+.view-preferences-panel details.settings-disclosure.settings-card > summary:hover {
+  background: color-mix(in srgb, var(--fg) 2.6%, transparent);
+}
+
+/* Beat view-preferences.css:32 `.settings-disclosure>summary>span:first-child{flex:1}`! */
+.view-preferences-panel details.settings-disclosure.settings-card > summary > .settings-card-icon {
+  flex: none;
+  width: 32px;
+  height: 32px;
+}
+
+.settings-disclosure-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+}
+
+.settings-disclosure-copy > strong {
+  font-size: 14px;
+  font-weight: 650;
+  letter-spacing: -0.015em;
+  color: var(--fg);
+}
+
+.settings-disclosure-copy > small {
+  font-size: 11.5px;
+  font-weight: 420;
+  color: var(--fg-dim);
+}
+
+.settings-pending-pill {
+  flex: none;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: color-mix(in srgb, #f59e0b 14%, var(--bg-elev));
+  border: 1px solid color-mix(in srgb, #f59e0b 32%, transparent);
+  color: #b45309;
+  font-size: 11px;
+  font-weight: 620;
+}
+
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):is([data-shell-theme='dark'], [data-theme='default'], [data-theme='black'], [data-theme='space'], [data-theme='midnight'], [data-theme='sage'])
+  .settings-pending-pill {
+  color: #fbbf24;
+}
+
+.settings-count-pill {
+  flex: none;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 11%, var(--bg-alt));
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+
+.settings-disclosure-chevron {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--bg-alt) 82%, transparent);
+  color: var(--fg-dim);
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), background-color 120ms ease, color 120ms ease;
+}
+
+.view-preferences-panel details.settings-disclosure[open] > summary .settings-disclosure-chevron {
+  transform: rotate(180deg);
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 11%, var(--bg-alt));
+}
+
+.settings-disclosure-body {
+  padding: 16px 20px 18px;
+  border-top: 1px solid color-mix(in srgb, var(--border-soft) 84%, transparent);
+  background: color-mix(in srgb, var(--bg-alt) 38%, var(--bg-elev));
+}
+
+/* Employee Defaults Form Inside Card (overrides legacy dark panels.css inputs!) */
+.settings-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.view-preferences-panel .settings-disclosure .settings-field-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  color: var(--fg);
+}
+
+.view-preferences-panel .settings-disclosure .settings-field-block > span {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.view-preferences-panel .settings-disclosure .settings-field-block > input[type='text'] {
+  width: 100%;
+  height: 36px;
+  padding: 0 11px;
+  border: 1px solid color-mix(in srgb, var(--border) 90%, transparent);
+  border-radius: 9px;
+  background: var(--bg-elev);
+  color: var(--fg);
+  font: inherit;
+  font-size: 12.5px;
+  box-sizing: border-box;
+  outline: none;
+  transition: border-color 130ms ease, box-shadow 130ms ease;
+}
+
+.view-preferences-panel .settings-disclosure .settings-field-block > input[type='text']:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 14%, transparent);
+}
+
+.view-preferences-panel .settings-disclosure .settings-field-block .app-select-trigger {
+  min-height: 36px;
+  padding: 6px 11px;
+  border-radius: 9px;
+  background: var(--bg-elev);
+  font-size: 12.5px;
+}
+
+.view-preferences-panel .settings-disclosure .settings-field-block > small {
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--fg-dim);
+}
+
+.view-preferences-panel .settings-help {
+  margin: 12px 0 0;
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--fg-dim);
+}
+
+.view-preferences-panel .settings-employee-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin: 16px 0 0;
+  padding-top: 14px;
+  border-top: 1px solid color-mix(in srgb, var(--border-soft) 84%, transparent);
+}
+
+.settings-employee-actions-right {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.view-preferences-panel .settings-employee-saved {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin: 0 4px 0 0;
+  font-size: 11.5px;
+  font-weight: 560;
+  color: #15803d;
+}
+
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):is([data-shell-theme='dark'], [data-theme='default'], [data-theme='black'], [data-theme='space'], [data-theme='midnight'], [data-theme='sage'])
+  .view-preferences-panel .settings-employee-saved {
+  color: #4ade80;
+}
+
+.view-preferences-panel .settings-employee-error {
+  margin: 12px 0 0;
+  padding: 9px 12px;
+  border-radius: 9px;
+  border: 1px solid color-mix(in srgb, var(--red, #dc2626) 30%, var(--border-soft));
+  background: color-mix(in srgb, var(--red, #dc2626) 8%, var(--bg-elev));
+  font-size: 12px;
+}
+
+/* 10. Coding Agent Engines Studio Grid (beats web.css:77!) */
+.view-preferences-panel .settings-engines .settings-section {
+  margin: 0;
+}
+
+.view-preferences-panel .settings-engines .settings-section > h3 {
+  display: none;
+}
+
+.view-preferences-panel .settings-engines .workspace-note {
+  margin: 0 0 14px;
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--fg-dim);
+}
+
+.view-preferences-panel .engine-health {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+  gap: 12px;
+  margin: 0;
+}
+
+.view-preferences-panel .engine-health > article {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  padding: 14px 15px;
+  border: 1px solid color-mix(in srgb, var(--border-soft) 92%, transparent);
+  border-radius: 13px;
+  background: var(--bg-elev);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+}
+
+.view-preferences-panel .engine-health > article > header {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin: 0;
+}
+
+.view-preferences-panel .engine-health > article > header > strong {
+  flex: 1;
+  min-width: 0;
+  font-size: 13.5px;
+  font-weight: 660;
+  color: var(--fg);
+}
+
+.view-preferences-panel .engine-status-pill {
+  flex: none;
+  max-width: 195px;
+  padding: 2.5px 9px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  text-align: right;
+  background: color-mix(in srgb, var(--fg) 7%, transparent);
+  color: var(--fg-dim);
+}
+
+.view-preferences-panel .engine-status-pill[data-status='ready'] {
+  background: rgba(34, 197, 94, 0.13);
+  color: #15803d;
+}
+
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):is([data-shell-theme='dark'], [data-theme='default'], [data-theme='black'], [data-theme='space'], [data-theme='midnight'], [data-theme='sage'])
+  .view-preferences-panel .engine-status-pill[data-status='ready'] {
+  color: #4ade80;
+}
+
+.view-preferences-panel .engine-status-pill[data-status='warn'] {
+  background: rgba(245, 158, 11, 0.14);
+  color: #b45309;
+}
+
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):is([data-shell-theme='dark'], [data-theme='default'], [data-theme='black'], [data-theme='space'], [data-theme='midnight'], [data-theme='sage'])
+  .view-preferences-panel .engine-status-pill[data-status='warn'] {
+  color: #fbbf24;
+}
+
+.view-preferences-panel .engine-provider-catalog {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--border-soft) 86%, transparent);
+  background: color-mix(in srgb, var(--bg-alt) 68%, var(--bg-elev));
+  max-height: 230px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+@supports not selector(::-webkit-scrollbar) {
+  .view-preferences-panel .engine-provider-catalog {
+    scrollbar-width: thin;
+  }
+}
+
+.view-preferences-panel .engine-meta-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.view-preferences-panel .engine-meta-strip > small {
+  margin: 0;
+  font-size: 10.5px;
+  line-height: 1.45;
+  color: var(--fg-dim);
+}
+
+.view-preferences-panel .engine-meta-strip > code {
+  display: block;
+  padding: 5px 8px;
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--bg-alt) 82%, var(--bg));
+  border: 1px solid color-mix(in srgb, var(--border-soft) 80%, transparent);
+  color: var(--fg-dim);
+  font-size: 10.5px;
+  word-break: break-all;
+}
+
+.view-preferences-panel .engine-health .actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: auto;
+  padding-top: 6px;
+}
+
+.view-preferences-panel .engine-health .btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 29px;
+  min-height: 29px;
+  padding: 0 10px;
+  border: 1px solid color-mix(in srgb, var(--border) 84%, transparent);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--bg-alt) 52%, var(--bg-elev));
+  color: var(--fg);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 540;
+  cursor: pointer;
+  transition: background-color 110ms ease, border-color 110ms ease, color 110ms ease;
+}
+
+.view-preferences-panel .engine-health .btn:hover:enabled {
+  background: var(--bg-hover);
+  border-color: color-mix(in srgb, var(--accent) 46%, var(--border));
+  color: var(--accent);
+}
+
+.view-preferences-panel .engine-health .btn.primary {
+  background: var(--accent);
+  border-color: transparent;
+  color: var(--button-ink, #fff);
+  font-weight: 600;
+}
+
+.view-preferences-panel .engine-inline-drawer {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px 12px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--border-soft) 92%, transparent);
+  background: color-mix(in srgb, var(--bg-alt) 72%, var(--bg-elev));
+  font-size: 11.5px;
+}
+
+.view-preferences-panel .engine-inline-drawer p {
+  margin: 0;
+  line-height: 1.5;
+  color: var(--fg-dim);
+}
+
+.view-preferences-panel .engine-inline-drawer label {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin: 0;
+  color: var(--fg);
+  font-size: 11.5px;
+  font-weight: 560;
+}
+
+.view-preferences-panel .engine-inline-drawer input:not([type='checkbox']):not([type='color']) {
+  width: 100%;
+  height: 34px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-elev);
+  color: var(--fg);
+  font: inherit;
+  font-size: 12px;
+  box-sizing: border-box;
+  outline: none;
+}
+
+.view-preferences-panel .engine-inline-drawer input:not([type='checkbox']):not([type='color']):focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 14%, transparent);
+}
+
+.engine-drawer-actions {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.engine-test-passed {
+  margin: 0;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: rgba(34, 197, 94, 0.12);
+  color: #15803d;
+  font-size: 11.5px;
+  font-weight: 560;
+}
+
+.view-preferences-panel .engine-error-note {
+  color: #dc2626;
+  font-size: 11.5px;
+}
+
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):is([data-shell-theme='dark'], [data-theme='dark'], [data-theme='default'], [data-theme='black'], [data-theme='space'], [data-theme='midnight'], [data-theme='sage'])
+  .engine-test-passed {
+  color: #4ade80;
+}
+
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):is([data-shell-theme='dark'], [data-theme='dark'], [data-theme='default'], [data-theme='black'], [data-theme='space'], [data-theme='midnight'], [data-theme='sage'])
+  .view-preferences-panel .engine-error-note {
+  color: #f87171;
+}
+
+/* 11. Compute & Cloud Hosts Section */
+.settings-cloud-hosts-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.settings-cloud-hosts-body > .settings-help {
+  margin: 0;
+}
+
+.settings-hosts-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.settings-hosts-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 20px 16px;
+  border: 1px dashed color-mix(in srgb, var(--border) 86%, transparent);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--bg-elev) 66%, transparent);
+  color: var(--fg-dim);
+  font-size: 12px;
+}
+
+.settings-cloud-hosts-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.settings-cloud-host-row {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 11px 14px;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--border-soft) 92%, transparent);
+  background: var(--bg-elev);
+}
+
+.settings-host-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--fg-faint);
+}
+
+.settings-host-dot.is-connected {
+  background: #22c55e;
+  box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.16);
+}
+
+.settings-host-meta {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.settings-host-meta > strong {
+  font-size: 13px;
+  font-weight: 620;
+  color: var(--fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.settings-host-meta > small {
+  font-size: 11px;
+  color: var(--fg-dim);
+  font-family: ui-monospace, SFMono-Regular, monospace;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.settings-cloud-host-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+/* 12. Open-Source License Section */
+.settings-license-raw {
+  margin-top: 12px;
+  border: 1px solid color-mix(in srgb, var(--border-soft) 90%, transparent);
+  border-radius: 11px;
+  background: var(--bg-elev);
+  overflow: hidden;
+}
+
+.settings-license-raw > summary {
+  padding: 10px 14px;
+  font-size: 12px;
+  font-weight: 560;
+  color: var(--accent);
+  cursor: pointer;
+}
+
+.settings-license-raw > pre {
+  margin: 0;
+  max-height: 240px;
+  overflow: auto;
+  white-space: pre-wrap;
+  padding: 12px 14px;
+  border-top: 1px solid var(--border-soft);
+  background: color-mix(in srgb, var(--bg-alt) 68%, var(--bg));
+  color: var(--fg-dim);
+  font-size: 11px;
+  line-height: 1.55;
+}
+
+/* 13. Responsive Grace — Clean Breakpoints with Zero Clipping or Overflow */
+@container (max-width: 680px) {
+  .view-preferences-panel > header.settings-back-header {
+    grid-template-columns: minmax(0, 1fr) auto;
+    row-gap: 10px;
+  }
+  .view-preferences-panel .settings-view-tabs {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    width: 100%;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .view-preferences-panel .settings-view-tabs > button {
+    padding: 0 8px;
+  }
+}
+
+@container (max-width: 820px) {
+  .settings-workbench {
+    grid-template-columns: 1fr;
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+  .settings-nav-rail {
+    flex-direction: row;
+    align-items: center;
+    gap: 6px;
+    padding: 8px 14px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    border-right: 0;
+    border-bottom: 1px solid color-mix(in srgb, var(--border-soft) 84%, transparent);
+  }
+  .settings-nav-group {
+    flex-direction: row;
+    align-items: center;
+    gap: 4px;
+    flex: none;
+  }
+  .settings-nav-group-title {
+    display: none;
+  }
+  .settings-nav-item {
+    width: auto;
+    min-height: 29px;
+    padding: 4px 10px;
+    font-size: 11.5px;
+    flex: none;
+  }
+  .view-preferences-panel .settings-scroll-body {
+    padding: 16px 16px 28px;
+  }
+  .view-preferences-panel .engine-health,
+  .settings-form-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@container (max-width: 580px) {
+  .view-preferences-panel .theme-presets.theme-presets-accent,
+  .view-preferences-panel .theme-presets.theme-presets-neutral {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .view-preferences-panel .wallpaper-editor-grid {
+    grid-template-columns: 1fr;
+  }
+  .view-preferences-panel .settings-language.settings-row {
+    grid-template-columns: 1fr;
+    gap: 8px;
+  }
+  .view-preferences-panel .settings-appearance-preview {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 600px) {
+  .view-preferences-panel .theme-presets > button,
+  .view-preferences-panel .theme-presets > button[aria-pressed='true'] {
+    min-height: 38px;
+    padding: 6px 10px;
+    font-size: 12px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .view-preferences-panel .settings-nav-item,
+  .view-preferences-panel .settings-view-tabs > button,
+  .view-preferences-panel .employee-back,
+  .view-preferences-panel .settings-tonal-btn,
+  .view-preferences-panel .settings-ghost-btn,
+  .view-preferences-panel .settings-secondary-btn,
+  .view-preferences-panel .settings-primary-btn,
+  .view-preferences-panel .theme-presets > button,
+  .view-preferences-panel .settings-background-tasks input,
+  .view-preferences-panel .settings-background-tasks input::after {
+    transition: none !important;
+  }
+  .view-preferences-panel .settings-nav-item:active,
+  .view-preferences-panel .settings-view-tabs > button:active,
+  .view-preferences-panel .employee-back:active,
+  .view-preferences-panel .settings-tonal-btn:active,
+  .view-preferences-panel .settings-ghost-btn:active,
+  .view-preferences-panel .settings-secondary-btn:active,
+  .view-preferences-panel .settings-primary-btn:active,
+  .view-preferences-panel .theme-presets > button:hover,
+  .view-preferences-panel .theme-presets > button:active {
+    transform: none !important;
+  }
+}
+
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"]))[data-window-hidden='true'] .view-preferences-panel * {
+  animation: none !important;
+  transition: none !important;
+}
+
+/* Link colors configuration inside Color Scheme card */
+.view-preferences-panel .settings-link-colors {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 16px;
+  padding-top: 16px;
+  border-top: 1px solid color-mix(in srgb, var(--border-soft) 90%, transparent);
+}
+
+.view-preferences-panel .settings-link-colors-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.view-preferences-panel .settings-link-colors-head .settings-theme-group-label {
+  margin: 0;
+}
+
+.view-preferences-panel .settings-link-reset-btn {
+  border: 0;
+  background: transparent;
+  padding: 2px 6px;
+  border-radius: 6px;
+  color: var(--fg-dim);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 540;
+  cursor: pointer;
+  transition: color 140ms ease, background-color 140ms ease;
+}
+
+.view-preferences-panel .settings-link-reset-btn:hover {
+  color: var(--fg);
+  background: color-mix(in srgb, var(--fg) 6%, transparent);
+}
+
+.view-preferences-panel .settings-link-preview {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 13px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--border-soft) 95%, transparent);
+  background: color-mix(in srgb, var(--bg-alt) 68%, var(--bg-elev));
+}
+
+.view-preferences-panel .settings-link-preview-label {
+  font-size: 11.5px;
+  font-weight: 550;
+  color: var(--fg-dim);
+}
+
+.view-preferences-panel .settings-link-preview-samples {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  font-weight: 540;
+}
+
+.view-preferences-panel .settings-link-sample {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-thickness: 1.25px;
+  text-decoration-color: color-mix(in srgb, currentColor 55%, transparent);
+}
+
+.view-preferences-panel .settings-link-preview-sep {
+  color: var(--fg-faint);
+}
+
+.view-preferences-panel .settings-link-color-row {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 9px 13px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--border-soft) 92%, transparent);
+  background: color-mix(in srgb, var(--bg-elev) 88%, var(--bg-alt));
+}
+
+.view-preferences-panel .settings-link-color-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.view-preferences-panel .settings-link-color-meta > label {
+  margin: 0;
+  display: inline;
+  font-size: 12.5px;
+  font-weight: 580;
+  color: var(--fg);
+  cursor: pointer;
+}
+
+.view-preferences-panel .settings-link-color-meta > code {
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--fg) 6%, transparent);
+  color: var(--fg-dim);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10.5px;
+  line-height: 1.5;
+}
+
+.view-preferences-panel .settings-link-color-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.view-preferences-panel .settings-link-swatches {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.view-preferences-panel .settings-link-swatch {
+  width: 20px;
+  height: 20px;
+  min-width: 20px;
+  padding: 0;
+  border-radius: 999px;
+  border: 2px solid transparent;
+  box-shadow: inset 0 0 0 1px rgba(15, 23, 42, 0.16);
+  cursor: pointer;
+  transition: transform 130ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 130ms ease;
+}
+
+.view-preferences-panel .settings-link-swatch:hover {
+  transform: scale(1.12);
+}
+
+.view-preferences-panel .settings-link-swatch.is-selected {
+  box-shadow:
+    0 0 0 2px var(--bg-elev),
+    0 0 0 3.5px var(--fg);
+}
+
+.view-preferences-panel .settings-link-picker {
+  width: 28px;
+  height: 24px;
+  padding: 2px;
+  border: 1px solid color-mix(in srgb, var(--border) 92%, transparent);
+  border-radius: 7px;
+  background: var(--bg-elev);
+  cursor: pointer;
+}
+
+.view-preferences-panel .settings-link-hex {
+  min-width: 58px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  font-weight: 540;
+  color: var(--fg-dim);
+  text-align: right;
+}
+
+/* Monochrome Appearance Selector (Light / Dark / System) */
+.settings-mono-themes {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  margin-top: 4px;
+}
+
+.settings-mono-theme-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--bg-alt);
+  color: var(--fg);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease, box-shadow 140ms ease;
+}
+
+.settings-mono-theme-card:hover {
+  border-color: var(--fg-dim);
+  background: var(--bg-hover);
+}
+
+.settings-mono-theme-card.is-active {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+  background: var(--bg-elev);
+}
+
+.settings-mono-thumb {
+  display: grid;
+  grid-template-columns: 28% 1fr;
+  height: 62px;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid rgba(128, 128, 134, 0.24);
+}
+
+.settings-mono-thumb .mono-thumb-rail {
+  display: block;
+  height: 100%;
+  border-right: 1px solid rgba(128, 128, 134, 0.2);
+}
+
+.settings-mono-thumb .mono-thumb-main {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 6px;
+  padding: 10px 10px;
+}
+
+.settings-mono-thumb .mono-thumb-line {
+  display: block;
+  height: 5px;
+  border-radius: 999px;
+}
+
+.settings-mono-thumb .mono-thumb-line.is-title { width: 58%; height: 6px; }
+.settings-mono-thumb .mono-thumb-line.is-body { width: 86%; opacity: 0.45; }
+.settings-mono-thumb .mono-thumb-line.is-short { width: 42%; opacity: 0.3; }
+
+.settings-mono-thumb.is-light .mono-thumb-rail { background: #f4f4f5; }
+.settings-mono-thumb.is-light .mono-thumb-main { background: #ffffff; }
+.settings-mono-thumb.is-light .mono-thumb-line { background: #18181b; }
+
+.settings-mono-thumb.is-dark .mono-thumb-rail { background: #181818; }
+.settings-mono-thumb.is-dark .mono-thumb-main { background: #141414; }
+.settings-mono-thumb.is-dark .mono-thumb-line { background: #f4f4f5; }
+
+.settings-mono-thumb.is-system {
+  background: linear-gradient(90deg, #ffffff 50%, #141414 50%);
+}
+.settings-mono-thumb.is-system .mono-thumb-rail { background: #f4f4f5; }
+.settings-mono-thumb.is-system .mono-thumb-main { background: linear-gradient(90deg, #ffffff 30%, #141414 30%); }
+.settings-mono-thumb.is-system .mono-thumb-line { background: #71717a; }
+
+.settings-mono-theme-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding-right: 18px;
+}
+
+.settings-mono-theme-meta > strong {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.settings-mono-theme-meta > small {
+  font-size: 11px;
+  color: var(--fg-dim);
+  line-height: 1.35;
+}
+
+.settings-mono-theme-check {
+  position: absolute;
+  right: 10px;
+  bottom: 11px;
+  display: inline-grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--button-ink);
+  font-size: 11px;
+}
+
+.settings-link-colors-fold {
+  margin-top: 14px;
+  border-top: 1px solid var(--border-soft);
+  padding-top: 10px;
+}
+
+.settings-link-colors-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 560;
+  color: var(--fg-dim);
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+
+.settings-link-colors-summary::-webkit-details-marker {
+  display: none;
+}
+
+.settings-link-colors-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.settings-link-colors-dots > i {
+  display: block;
+  width: 10px;
+  height: 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(128, 128, 134, 0.3);
+}
+}

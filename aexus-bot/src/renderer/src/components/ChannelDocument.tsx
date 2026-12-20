@@ -1,0 +1,35 @@
+import {useEffect,useId,useRef,useState,type ReactNode} from 'react'
+import type {ChannelDocument as Document,ChannelFileStatus,ChannelStorage} from '../../../shared/channels'
+import {attachmentSize} from '../../../shared/message-attachments'
+import {api} from '../api'
+import {downloadFile,openLocalFile,revealFile} from '../file-actions'
+import {translate as uiText} from '../i18n'
+import {openChannelFolderInLibrary} from '../library/openChannelInLibrary'
+import {Icon} from './Icon'
+import {ConversationWorkspace} from './ConversationWorkspace'
+
+export function ChannelDocument({postId,channelId,file,onSaved,preview,channelName,channelStorage}:{postId:string;channelId:string;file:Document;onSaved:()=>void;preview?:ReactNode;channelName?:string;channelStorage?:ChannelStorage}){
+ const [status,setStatus]=useState<ChannelFileStatus>({postId,fileId:file.id,state:file.savedPath?'completed':'not-downloaded',bytes:file.savedPath?file.bytes:0,totalBytes:file.bytes,path:file.savedPath}),[error,setError]=useState(''),[open,setOpen]=useState(false),[starting,setStarting]=useState(false),[downloadingCopy,setDownloadingCopy]=useState(false),requesting=useRef(false)
+ const args={postId,fileId:file.id},pending=['queued','running'].includes(status.state)
+ useEffect(()=>{let alive=true;void api.call<ChannelFileStatus>('channel.file-status',{postId,fileId:file.id}).then(value=>{if(alive)setStatus(value)}).catch(cause=>{if(alive)setError(cause.message)});return()=>{alive=false}},[postId,file.id])
+ useEffect(()=>{
+  if(!pending)return
+  let alive=true
+  const timer=setTimeout(()=>void api.call<ChannelFileStatus>('channel.file-status',args).then(value=>{if(alive){setStatus(value);if(value.state==='completed')onSaved()}}).catch(cause=>{if(alive){setError(cause.message);setStatus(previous=>({...previous,state:'failed'}))}}),250)
+  return()=>{alive=false;clearTimeout(timer)}
+ },[status])
+ const download=async()=>{if(requesting.current||pending)return;requesting.current=true;setStarting(true);setError('');try{const value=await api.call<ChannelFileStatus>('channel.file-download',args);setStatus(value);if(value.state==='completed')onSaved()}catch(cause){setError((cause as Error).message)}finally{requesting.current=false;setStarting(false)}}
+ const isRemote=channelStorage?.kind==='remote',remoteHostLabel=channelStorage?.hostName||uiText('Cloud host')
+ const saved=status.state==='completed',busy=starting||pending,extension=file.name.split('.').at(-1)?.toUpperCase()??'FILE',gradientId=useId()
+ const savedLocation=saved&&status.path?{conversation:'channel:'+channelId,path:status.path}:undefined
+ const downloadLocation=saved&&status.path?{channel:channelId,path:status.path}:undefined
+ const openDirect=async()=>{if(!savedLocation)return;setError('');try{await openLocalFile(savedLocation)}catch(cause){setError((cause as Error).message)}}
+ const revealInFinder=async()=>{if(!savedLocation)return;setError('');try{await revealFile(savedLocation)}catch(cause){setError((cause as Error).message)}}
+ const saveLocalCopy=async()=>{if(!downloadLocation||downloadingCopy)return;setDownloadingCopy(true);setError('');try{await downloadFile(downloadLocation)}catch(cause){setError((cause as Error).message)}finally{setDownloadingCopy(false)}}
+ return <div className="channel-document" data-document-id={file.id} data-state={status.state}>
+  <span className="channel-document-preview">{preview&&(file.thumbnailOrigin!=='generated'||saved)?preview:<svg className="telegram-file-icon" viewBox="0 0 52 64" aria-hidden="true"><defs><linearGradient id={gradientId} x1="26" y1="1" x2="26" y2="63" gradientUnits="userSpaceOnUse"><stop stopColor={extension==='PDF'?'#d94a41':'#5d8bc0'}/><stop offset="1" stopColor={extension==='PDF'?'#b9312b':'#3f6ea0'}/></linearGradient></defs><path d="M9 1h20l15 15v39a8 8 0 0 1-8 8H9a8 8 0 0 1-8-8V9a8 8 0 0 1 8-8Z" fill={`url(#${gradientId})`}/><path d="M29 1v9a6 6 0 0 0 6 6h9Z" fill={extension==='PDF'?'#8f211d':'#2f5884'} fillOpacity=".55"/><path d="M12 33h28" stroke="#ffffff" strokeOpacity=".28" strokeWidth="1.5" strokeLinecap="round"/><text x="26" y="47" textAnchor="middle" fill="white" fontFamily="-apple-system,BlinkMacSystemFont,sans-serif" fontSize="16" fontWeight="500" letterSpacing=".5">{extension.toLowerCase().slice(0,4)}</text></svg>}{!saved&&<button type="button" className="channel-document-download" disabled={busy} aria-label={uiText('Download {0}',[file.name])} title={uiText('Download to channel')} onClick={()=>void download()}><Icon name={busy?'loading':'arrow-down'}/></button>}</span>
+  <span className="channel-document-info"><strong title={file.name}>{file.name}</strong><small>{attachmentSize(file.bytes).replace(' ','')}{saved&&isRemote&&<> · <span className="channel-document-host">{uiText('Stored on {0}',[remoteHostLabel])}</span></>}</small>{pending&&<progress value={status.bytes} max={file.bytes} aria-label={uiText('Download progress')}/>}<small className={!pending&&!error&&!status.error?'channel-document-status':undefined} role={error||status.error?'alert':'status'}>{error||status.error||(pending?uiText(status.phase==='server'?'Retrieving document on server…':isRemote?'Downloading to {0}…':'Downloading to this Mac…',isRemote&&status.phase!=='server'?[remoteHostLabel]:undefined):saved?(isRemote?uiText('Stored on {0}',[remoteHostLabel]):uiText('Saved to channel')):uiText(file.deferred?'Download on request':'Stored on cloud'))}</small></span>
+  <span className="reply-seen-marker" data-channel-read={postId} aria-hidden="true"/>{saved&&savedLocation&&api.mode!=='web'&&!isRemote?<><button type="button" data-file-action="open" aria-label={uiText('Open {0}',[file.name])} title={uiText('Open directly')} onClick={()=>void openDirect()}><Icon name="link-external"/></button><button type="button" data-file-action="reveal" aria-label={uiText('Show {0} in Finder',[file.name])} title={uiText('Show in Finder')} onClick={()=>void revealInFinder()}><Icon name="folder-opened"/></button></>:saved&&downloadLocation&&isRemote?<><button type="button" data-file-action="download" disabled={downloadingCopy} aria-label={uiText('Download {0}',[file.name])} title={uiText('Download copy')} onClick={()=>void saveLocalCopy()}><Icon name={downloadingCopy?'loading':'cloud-download'}/></button><button type="button" aria-label={uiText('Open channel files')} title={uiText('Open channel files')} onClick={()=>setOpen(true)}><Icon name="folder-opened"/></button></>:<button type="button" disabled={busy} aria-label={uiText(saved?'Open channel files':'Download to channel')} title={uiText(saved?'Open channel files':'Download to channel')} onClick={()=>saved?setOpen(true):void download()}><Icon name={saved?'check':busy?'loading':'arrow-down'}/></button>}{saved&&<button type="button" className="channel-document-library" data-open-channel-library={channelId} aria-label={uiText('Open in Library')} title={uiText('Open channel folder in Library')} onClick={()=>void openChannelFolderInLibrary(channelId,channelName)}><Icon name="folder-library"/></button>}
+  {open&&<ConversationWorkspace conversation={'channel:'+channelId} onClose={()=>setOpen(false)}/>}
+ </div>
+}

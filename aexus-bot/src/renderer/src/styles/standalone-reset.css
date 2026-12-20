@@ -1,0 +1,20 @@
+@layer reset {
+  :root {
+    font-synthesis: none;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    overflow: hidden;
+  }
+
+  body {
+    background: var(--bg);
+    color: var(--fg);
+    font: var(--text-base, 13px)/1.55 var(--font-sans, -apple-system, BlinkMacSystemFont, 'SF Pro Text', system-ui, sans-serif);
+    -webkit-font-smoothing: antialiased;
+  }
+}

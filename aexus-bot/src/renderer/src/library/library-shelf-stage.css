@@ -1,0 +1,291 @@
+@layer reset, tokens, surfaces, views;
+@layer views {
+/* Library Shelf Stage & Saved Clips styles (uses global design tokens) */
+
+.library-page-header-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  min-width: 0;
+}
+
+.library-page-header-main {
+  min-width: 0;
+  flex: 1 1 180px;
+}
+
+.library-page-header-identity {
+  min-width: 0;
+  flex: 1 1 200px;
+}
+
+.library-page-header-text {
+  min-width: 0;
+}
+
+.library-page-header-title {
+  margin: 0 0 4px;
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: -0.4px;
+  overflow-wrap: anywhere;
+  color: var(--fg);
+}
+
+.library-page-header-title.is-subfolder {
+  font-size: 21px;
+  letter-spacing: -0.35px;
+}
+
+.library-page-header-subtitle {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--fg-dim);
+}
+
+/* Saved Clips Filter Bar */
+.library-saved-clips-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 14px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-elev, var(--surface, transparent));
+}
+
+.library-saved-clips-filter-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.library-saved-clips-filter-divider {
+  width: 1px;
+  height: 16px;
+  background: var(--border);
+  margin: 0 2px;
+}
+
+.library-saved-clips-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--fg-dim);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.library-saved-clips-chip:hover {
+  color: var(--fg);
+  border-color: var(--accent);
+}
+
+.library-saved-clips-chip.is-active {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.office-panel .library-view .library-saved-clips-select,
+.library-view .library-saved-clips-select,
+.library-saved-clips-select {
+  width: auto;
+  min-width: 132px;
+  max-width: 220px;
+  height: 30px;
+  min-height: 30px;
+  padding: 0 28px 0 10px;
+  line-height: 28px;
+  flex: 0 0 auto;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background-color: var(--bg, transparent);
+  color: var(--fg);
+  font-size: 12px;
+}
+
+.library-saved-clips-count {
+  margin-left: auto;
+  font-size: 11.5px;
+  color: var(--fg-dim);
+}
+
+/* Saved Clips Grid & Cards */
+.library-saved-clips-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  gap: 12px;
+  padding: 4px 0 28px;
+}
+
+.library-saved-clip-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--bg-elev, var(--surface, transparent));
+  transition: border-color 140ms ease, opacity 140ms ease;
+}
+
+.library-saved-clip-card:hover {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+}
+
+.library-saved-clip-card.is-read {
+  opacity: 0.78;
+}
+
+.library-saved-clip-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--fg-dim);
+}
+
+.library-saved-clip-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px 2px 4px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  font-weight: 500;
+  max-width: 65%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg);
+}
+
+.library-saved-clip-avatar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 0;
+  overflow: visible;
+  background: transparent;
+  flex-shrink: 0;
+}
+
+.library-saved-clip-avatar > :is(.employee-portrait, .message-list-avatar, .message-avatar, .channel-avatar) {
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+}
+
+.library-saved-clip-badge-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.library-saved-clip-meta-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.library-saved-clip-platform {
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--fg) 7%, transparent);
+  font-size: 10.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.library-saved-clip-body {
+  min-width: 0;
+}
+
+.library-saved-clip-title {
+  margin: 0 0 6px;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+
+.library-saved-clip-snippet {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--fg-dim);
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
+.library-saved-clip-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.library-saved-clip-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  color: var(--accent);
+  border: none;
+  cursor: pointer;
+}
+
+.library-saved-clip-tag:hover {
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+}
+
+.library-saved-clip-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: auto;
+  padding-top: 4px;
+}
+
+.library-saved-clip-read-btn {
+  margin-left: auto;
+}
+
+.library-folder-load-more {
+  display: flex;
+  justify-content: center;
+  padding: 6px 0 30px;
+}
+
+.library-view .library-shelf-grid.is-root-shelf {
+  grid-template-columns: repeat(auto-fill, minmax(262px, 1fr));
+}
+
+.library-view .library-shelf-grid.is-root-virtualized > .library-folder-card,
+.library-view .library-list-table.is-virtualized tbody tr {
+  content-visibility: visible;
+}
+}

@@ -1,0 +1,11 @@
+@layer views {
+/* Compact frosted-glass thread panel refinements (overrides legacy fragments.css defaults). */
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])) .message-workspace.message-workspace.group-thread-panel{height:min(640px,calc(var(--aexus-vh, var(--web-vh, 100dvh)) * 0.84))}
+.message-workspace.group-thread-panel .group-thread-messages{gap:10px;padding:14px 16px}
+.message-workspace.group-thread-panel .group-thread-messages>article{padding:11px 13px;border-radius:13px;background:color-mix(in srgb,var(--bg-alt) 62%,transparent);border:1px solid color-mix(in srgb,var(--border-soft) 85%,transparent)}
+.message-workspace.group-thread-panel .group-thread-messages>article[data-root=true]{background:color-mix(in srgb,var(--accent) 7%,color-mix(in srgb,var(--bg-elev) 78%,transparent));border-color:color-mix(in srgb,var(--accent) 24%,var(--border-soft))}
+.message-workspace.group-thread-panel .group-thread-empty{padding:28px 16px;gap:8px}
+.message-workspace.group-thread-panel .group-thread-compose{padding:10px 14px;background:transparent}
+.message-workspace.group-thread-panel .group-thread-compose>div:not(.draft-files):not(.attachment-transfers){border-radius:16px;padding:6px 8px;gap:6px;background:color-mix(in srgb,var(--bg-elev) 82%,transparent)}
+.message-workspace.group-thread-panel .group-thread-compose .group-thread-send{width:34px;height:34px;border-radius:11px}
+}

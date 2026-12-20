@@ -1,0 +1,667 @@
+@layer views {
+/* High-density macOS / Linear-style Conversation Settings & Employee Directory surfaces. */
+
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])) .message-workspace.message-workspace.message-runtime-settings {
+  width: min(568px, calc(var(--aexus-vw, var(--web-vw, 100vw)) - 32px));
+  max-height: min(calc(var(--aexus-vh, var(--web-vh, 100dvh)) * 0.88), 760px);
+}
+
+.message-workspace.message-runtime-settings .message-workspace-content {
+  padding: 12px 16px 16px;
+  gap: 11px;
+}
+
+/* Top live runtime / host summary strip — makes execution host unmistakably clear at a glance. */
+.runtime-summary-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 11px;
+  border-radius: 11px;
+  border: 1px solid var(--surface-border-subtle, var(--border-soft));
+  background: color-mix(in srgb, var(--bg-alt) 82%, var(--bg-elev));
+  font-size: 11.5px;
+  color: var(--fg-dim);
+}
+
+.runtime-summary-strip.is-remote {
+  border-color: color-mix(in srgb, #0891b2 26%, var(--border-soft));
+  background: color-mix(in srgb, #0891b2 6%, var(--bg-elev));
+}
+
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):is([data-shell-theme="dark"], [data-theme="default"], [data-theme="black"], [data-theme="space"], [data-theme="midnight"], [data-theme="sage"])
+  .runtime-summary-strip.is-remote {
+  border-color: color-mix(in srgb, #22d3ee 26%, var(--border-soft));
+  background: color-mix(in srgb, #22d3ee 8%, var(--bg-elev));
+}
+
+.runtime-summary-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.runtime-summary-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--fg);
+  font-size: 11.5px;
+  font-weight: 550;
+  white-space: nowrap;
+}
+
+.runtime-summary-chip.is-muted {
+  color: var(--fg-dim);
+  font-weight: 500;
+}
+
+.runtime-summary-sep {
+  color: var(--fg-faint);
+  opacity: 0.7;
+  user-select: none;
+}
+
+.runtime-summary-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 550;
+  color: var(--fg-dim);
+  white-space: nowrap;
+}
+
+.runtime-summary-status > i {
+  width: 6.5px;
+  height: 6.5px;
+  border-radius: 50%;
+  background: #10b981;
+  flex: none;
+}
+
+.runtime-summary-status[data-state="working"] > i {
+  background: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
+.runtime-summary-status[data-state="offline"] > i {
+  background: var(--fg-faint);
+}
+
+/* Grouped inset settings lists */
+.runtime-sections {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  min-width: 0;
+}
+
+.runtime-group {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.runtime-group-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 0;
+  padding: 0 4px;
+  font-size: 10.5px;
+  font-weight: 650;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--fg-faint);
+}
+
+.runtime-group-card {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--surface-border-subtle, var(--border-soft));
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--bg-alt) 78%, var(--bg-elev));
+  min-width: 0;
+  /* Never set overflow:hidden here so Dropdown popups float freely over adjacent rows. */
+}
+
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):is([data-shell-theme="dark"], [data-theme="default"], [data-theme="black"], [data-theme="space"], [data-theme="midnight"], [data-theme="sage"])
+  .runtime-group-card {
+  background: color-mix(in srgb, var(--bg-elev) 72%, var(--bg-alt));
+}
+
+.runtime-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  min-height: 41px;
+  padding: 7px 12px;
+  box-sizing: border-box;
+  min-width: 0;
+  position: relative;
+}
+
+.runtime-row + .runtime-row {
+  border-top: 1px solid color-mix(in srgb, var(--border-soft) 82%, transparent);
+}
+
+.runtime-row.is-stacked {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 7px;
+  padding: 9px 12px;
+}
+
+.runtime-row-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.runtime-row-head .storage-host-badge,
+.message-workspace.message-runtime-settings .storage-host-badge {
+  align-self: center;
+}
+
+.runtime-row-label {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.runtime-row-icon {
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  flex: none;
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--accent) 10%, var(--bg-elev));
+  color: var(--accent);
+}
+
+.runtime-row-icon.is-remote {
+  background: color-mix(in srgb, #0891b2 12%, var(--bg-elev));
+  color: #0e7490;
+}
+
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):is([data-shell-theme="dark"], [data-theme="default"], [data-theme="black"], [data-theme="space"], [data-theme="midnight"], [data-theme="sage"])
+  .runtime-row-icon.is-remote {
+  background: color-mix(in srgb, #22d3ee 14%, var(--bg-elev));
+  color: #67e8f9;
+}
+
+.runtime-row-icon.is-neutral {
+  background: color-mix(in srgb, var(--fg) 7%, var(--bg-elev));
+  color: var(--fg-dim);
+}
+
+.runtime-row-icon > .codicon {
+  font-size: 13px;
+}
+
+.runtime-row-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.runtime-row-text > strong {
+  font-size: 12.5px;
+  font-weight: 580;
+  line-height: 1.3;
+  color: var(--fg);
+}
+
+.runtime-row-text > small {
+  font-size: 10.5px;
+  line-height: 1.35;
+  color: var(--fg-dim);
+}
+
+.runtime-row-control {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.runtime-row-control.is-grow {
+  flex: 0 1 286px;
+  width: min(286px, 58%);
+}
+
+/* Native Dropdown picker inside dense runtime rows */
+.runtime-row-control > .picker {
+  display: flex;
+  justify-content: flex-end;
+  width: 100%;
+  min-width: 124px;
+  max-width: 100%;
+}
+
+.runtime-row-control > .picker > .ctl {
+  width: 100%;
+  max-width: none;
+  min-height: 30px;
+  padding: 4px 10px;
+  gap: 6px;
+  justify-content: space-between;
+  box-sizing: border-box;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-elev);
+  color: var(--fg);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 520;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.runtime-row-control > .picker > .ctl:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
+  background: var(--bg-hover);
+}
+
+.runtime-row-control > .picker > .ctl .ctl-icon {
+  display: inline-flex;
+  color: var(--fg-dim);
+  font-size: 13px;
+}
+
+.runtime-row-control > .picker > .ctl .ctl-label {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.runtime-row-control > .picker > .ctl .caret {
+  font-size: 10px;
+  color: var(--fg-faint);
+}
+
+/* Sleek inline toggle buttons (with subtle switch dot when aria-pressed is set) */
+.runtime-row-control > .toggle,
+.runtime-row-control .runtime-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 28px;
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-elev);
+  color: var(--fg);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 550;
+  line-height: 1.25;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 130ms ease, border-color 130ms ease, color 130ms ease;
+}
+
+.runtime-row-control > .toggle:hover:not(:disabled),
+.runtime-row-control .runtime-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: color-mix(in srgb, var(--accent) 36%, var(--border));
+}
+
+.runtime-row-control > .toggle.on,
+.runtime-row-control > .toggle[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--accent) 12%, var(--bg-elev));
+  border-color: color-mix(in srgb, var(--accent) 40%, var(--border));
+  color: var(--accent);
+}
+
+.runtime-row-control > .toggle > .codicon,
+.runtime-row-control .runtime-btn > .codicon {
+  font-size: 12.5px;
+}
+
+.runtime-row-control .runtime-btn.is-danger {
+  color: var(--red, #dc2626);
+  border-color: color-mix(in srgb, var(--red, #dc2626) 24%, var(--border));
+  background: color-mix(in srgb, var(--red, #dc2626) 5%, var(--bg-elev));
+}
+
+.runtime-row-control .runtime-btn.is-danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--red, #dc2626) 11%, var(--bg-elev));
+  border-color: color-mix(in srgb, var(--red, #dc2626) 44%, var(--border));
+}
+
+.runtime-row-control > .work-permission,
+.runtime-row-control > .ctl-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 28px;
+  padding: 3px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--border-soft);
+  background: color-mix(in srgb, var(--fg) 4%, var(--bg-elev));
+  color: var(--fg-dim);
+  font-size: 11.5px;
+  font-weight: 520;
+  white-space: nowrap;
+}
+
+/* Engine readonly inline pill + clone button */
+.runtime-row-control .engine-readonly-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.runtime-row-control .engine-readonly {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+  padding: 3px 9px;
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+  background: var(--bg-elev);
+  color: var(--fg);
+  font-size: 11.5px;
+  font-weight: 560;
+}
+
+.runtime-row-control .engine-clone-link,
+.runtime-row-head .storage-migrate-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 27px;
+  padding: 3px 9px;
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--border-soft));
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--accent) 9%, var(--bg-elev));
+  color: var(--accent);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 130ms ease, border-color 130ms ease;
+}
+
+.runtime-row-control .engine-clone-link:hover:not(:disabled),
+.runtime-row-head .storage-migrate-trigger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 16%, var(--bg-elev));
+  border-color: var(--accent);
+}
+
+.runtime-row-control .engine-clone-link .codicon,
+.runtime-row-head .storage-migrate-trigger .codicon {
+  font-size: 12.5px;
+}
+
+/* Workspace path bar with inline copy button */
+.runtime-path-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 5px 6px 5px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--border-soft);
+  background: color-mix(in srgb, var(--fg) 4%, var(--bg-elev));
+}
+
+.runtime-path-bar > code {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font: 11px/1.45 var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  color: var(--fg-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  user-select: all;
+}
+
+.runtime-path-copy {
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  flex: none;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--fg-dim);
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.runtime-path-copy:hover {
+  background: var(--bg-elev);
+  border-color: var(--border-soft);
+  color: var(--fg);
+}
+
+.runtime-path-copy.is-copied {
+  color: #10b981;
+}
+
+.runtime-path-copy > .codicon {
+  font-size: 12.5px;
+}
+
+.runtime-note-inline {
+  padding: 6px 12px;
+  font-size: 11px;
+  color: var(--fg-dim);
+}
+
+.runtime-private-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+@media (max-width: 560px) {
+  .runtime-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 7px;
+  }
+  .runtime-row-control,
+  .runtime-row-control.is-grow {
+    width: 100%;
+    flex: none;
+    justify-content: flex-start;
+  }
+}
+
+/* --- Compact Manage Employees directory with host filter pills --- */
+.message-workspace.message-employees-dialog .message-workspace-content {
+  padding: 12px 16px 14px;
+  gap: 9px;
+}
+
+.employee-host-filter-bar {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  flex: none;
+}
+
+.employee-host-filter-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 26px;
+  padding: 3px 9px;
+  border: 1px solid var(--border-soft);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--bg-alt) 82%, var(--bg-elev));
+  color: var(--fg-dim);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 550;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.employee-host-filter-pill:hover {
+  background: var(--bg-hover);
+  color: var(--fg);
+}
+
+.employee-host-filter-pill[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--accent) 12%, var(--bg-elev));
+  border-color: color-mix(in srgb, var(--accent) 38%, var(--border));
+  color: var(--accent);
+  font-weight: 620;
+}
+
+.employee-host-filter-pill.is-remote[aria-pressed="true"] {
+  background: color-mix(in srgb, #0891b2 13%, var(--bg-elev));
+  border-color: color-mix(in srgb, #0891b2 40%, var(--border));
+  color: #0e7490;
+}
+
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):is([data-shell-theme="dark"], [data-theme="default"], [data-theme="black"], [data-theme="space"], [data-theme="midnight"], [data-theme="sage"])
+  .employee-host-filter-pill.is-remote[aria-pressed="true"] {
+  background: color-mix(in srgb, #22d3ee 16%, var(--bg-elev));
+  border-color: color-mix(in srgb, #22d3ee 40%, var(--border));
+  color: #67e8f9;
+}
+
+.employee-host-filter-pill > small {
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.78;
+}
+
+.employee-host-filter-pill > .codicon {
+  font-size: 11.5px;
+}
+
+.message-workspace.message-employees-dialog .message-employees-list {
+  flex: 1;
+  min-height: 0;
+  padding: 0;
+  overflow: auto;
+  border: 1px solid var(--surface-border-subtle, var(--border-soft));
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--bg-alt) 78%, var(--bg-elev));
+}
+
+.message-workspace.message-employees-dialog .message-employee-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 8px 12px;
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  transition: background-color 110ms ease;
+}
+
+.message-workspace.message-employees-dialog .message-employee-row + .message-employee-row {
+  border-top: 1px solid color-mix(in srgb, var(--border-soft) 78%, transparent);
+}
+
+.message-workspace.message-employees-dialog .message-employee-row:hover {
+  background: color-mix(in srgb, var(--bg-hover) 72%, transparent);
+}
+
+.message-workspace.message-employees-dialog .message-employee-open {
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+
+.message-workspace.message-employees-dialog .message-employee-title-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+  font-size: 12.5px;
+  line-height: 1.3;
+}
+
+.message-workspace.message-employees-dialog .message-employee-meta {
+  display: block;
+  font-size: 10.5px;
+  color: var(--fg-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin-top: 1px;
+}
+
+.message-workspace.message-employees-dialog .message-employee-row > button:not(.message-employee-open) {
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
+  padding: 0;
+  border-radius: 7px;
+  display: inline-grid;
+  place-items: center;
+}
+
+/* Cloud Hosts count badge inside Settings -> Compute & Cloud Hosts */
+.settings-host-emp-count {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1.5px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border-soft);
+  background: color-mix(in srgb, var(--fg) 5%, var(--bg-elev));
+  color: var(--fg-dim);
+  font-size: 10.5px;
+  font-weight: 560;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.settings-host-emp-count.has-workers {
+  border-color: color-mix(in srgb, #0891b2 28%, var(--border-soft));
+  background: color-mix(in srgb, #0891b2 9%, var(--bg-elev));
+  color: color-mix(in srgb, #0e7490 85%, var(--fg));
+}
+
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):is([data-shell-theme="dark"], [data-theme="default"], [data-theme="black"], [data-theme="space"], [data-theme="midnight"], [data-theme="sage"])
+  .settings-host-emp-count.has-workers {
+  border-color: color-mix(in srgb, #22d3ee 28%, var(--border-soft));
+  background: color-mix(in srgb, #22d3ee 12%, var(--bg-elev));
+  color: #67e8f9;
+}
+}

@@ -1,0 +1,97 @@
+[
+  {
+    "args": [
+      "view",
+      "select",
+      "messages"
+    ],
+    "expected": {
+      "cmd": "view.select",
+      "args": {
+        "id": "messages"
+      }
+    }
+  },
+  {
+    "args": [
+      "view",
+      "select",
+      "chats"
+    ],
+    "expected": {
+      "cmd": "view.select",
+      "args": {
+        "id": "chats"
+      }
+    }
+  },
+  {
+    "args": [
+      "view",
+      "select",
+      "chats",
+      "--subpage",
+      "dot-grok"
+    ],
+    "expected": {
+      "cmd": "view.select",
+      "args": {
+        "id": "chats",
+        "chatsSubpage": "dot-grok"
+      }
+    }
+  },
+  {
+    "args": [
+      "view",
+      "open",
+      "chats",
+      "--subpage",
+      "dot-grok",
+      "--chat",
+      "cg_1"
+    ],
+    "expected": {
+      "cmd": "view.open",
+      "args": {
+        "kind": "chats",
+        "chatsSubpage": "dot-grok",
+        "chatId": "cg_1",
+        "details": false
+      }
+    }
+  },
+  {
+    "args": [
+      "view",
+      "open",
+      "library",
+      "--section",
+      "hosts"
+    ],
+    "expected": {
+      "cmd": "view.open",
+      "args": {
+        "kind": "library",
+        "librarySection": "hosts",
+        "details": false
+      }
+    }
+  },
+  {
+    "args": [
+      "view",
+      "navigation",
+      "plan",
+      "--expanded",
+      "false"
+    ],
+    "expected": {
+      "cmd": "view.navigation",
+      "args": {
+        "section": "plan",
+        "expanded": false
+      }
+    }
+  }
+]

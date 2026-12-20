@@ -1,0 +1,10 @@
+@layer surfaces {
+.desktop-quit-notice{position:fixed;z-index:2147483646;inset:0;display:flex;align-items:flex-end;justify-content:center;padding:28px;background:color-mix(in srgb,var(--bg,#fff) 28%,transparent);color:var(--fg,#253043);font:13px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;cursor:progress}
+.desktop-quit-card{position:relative;box-sizing:border-box;width:min(440px,100%);padding:17px 20px 17px 46px;border:1px solid var(--border,#d4d9e4);border-radius:16px;background:var(--bg-elev,#fff);box-shadow:0 12px 36px #121a3520}
+.desktop-quit-card strong{display:block;font-size:14px;font-weight:650}.desktop-quit-card p{margin:5px 0 0;color:var(--fg-dim,#596778);white-space:pre-wrap;overflow-wrap:anywhere;max-height:calc(var(--aexus-vh, 100dvh) * 0.3);overflow:auto}
+.desktop-quit-card:before{content:"";position:absolute;top:20px;left:19px;width:13px;height:13px;border:2px solid var(--border,#d4d9e4);border-top-color:var(--accent,#5269b7);border-radius:50%;animation:desktop-quit-spin .8s linear infinite}
+.desktop-quit-notice[data-phase=blocked]{inset:auto 18px 18px;display:block;padding:0;background:none;pointer-events:none;cursor:default}.desktop-quit-notice[data-phase=blocked] .desktop-quit-card{margin:auto;pointer-events:auto;padding-left:20px;border-color:var(--border,#d4d9e4)}.desktop-quit-notice[data-phase=blocked] .desktop-quit-card:before{display:none}.desktop-quit-card button{display:block;margin:12px 0 0 auto;padding:6px 12px;border:1px solid var(--border,#d4d9e4);border-radius:8px;background:var(--bg-alt,#f1f4fa);color:var(--fg,#253043);font:inherit;cursor:pointer}.desktop-quit-card button:focus-visible{outline:2px solid var(--accent,#5269b7);outline-offset:2px}
+@keyframes desktop-quit-spin{to{transform:rotate(360deg)}}@media(prefers-reduced-motion:reduce){.desktop-quit-card:before{animation:none}}
+
+html:not([data-aexus-embedded="true"]) body:has(.plugin-host.dark) .desktop-quit-notice{--fg:#eef0f7;--fg-dim:#b6bdcc;--bg:#171a22;--bg-elev:#222632;--bg-alt:#2b3040;--border:#41495d;--accent:#a5b7f6}
+}

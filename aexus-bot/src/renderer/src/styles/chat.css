@@ -1,0 +1,527 @@
+@layer surfaces {
+/* ---------- transcript ---------- */ 
+
+.transcript {
+  flex: 1;
+  overflow-y: auto;
+  padding: 22px 26px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-height: 0;
+}
+
+.turn.user {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.bubble {
+  background: var(--user-bubble);
+  padding: 9px 13px;
+  border-radius: 10px;
+  max-width: 76%;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.turn.notice {
+  font-size: 12px;
+  color: var(--fg-faint);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.turn.notice::before {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: var(--border-soft);
+}
+
+.turn.notice::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: var(--border-soft);
+}
+
+.turn.notice.error {
+  color: var(--red);
+}
+
+.turn.assistant {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-width: 94%;
+}
+
+.text {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.turn.assistant .markdown { white-space:normal;overflow-wrap:anywhere;line-height:1.7; }
+.turn.assistant .markdown > :first-child { margin-top:0; }
+.turn.assistant .markdown > :last-child { margin-bottom:0; }
+.turn.assistant .markdown p { margin:0 0 .8em; }
+.turn.assistant .markdown h1,.turn.assistant .markdown h2,.turn.assistant .markdown h3,.turn.assistant .markdown h4 { margin:1em 0 .4em;line-height:1.35;font-weight:650; }
+.turn.assistant .markdown h1 { font-size:1.45em; }.turn.assistant .markdown h2 { font-size:1.25em; }.turn.assistant .markdown h3 { font-size:1.1em; }
+.turn.assistant .markdown ul,.turn.assistant .markdown ol { margin:.35em 0 .9em;padding-left:1.7em; }
+.turn.assistant .markdown li { margin:.22em 0; }.turn.assistant .markdown li>p { margin:0; }
+.turn.assistant .markdown blockquote { margin:.8em 0;padding:.2em 0 .2em 1em;border-left:3px solid var(--border);color:var(--fg-dim); }
+.turn.assistant .markdown blockquote p { margin:0; }
+.turn.assistant .markdown code { padding:.12em .35em;border-radius:4px;background:var(--bg-hover);font: .92em/1.5 ui-monospace,SFMono-Regular,Menlo,monospace; }
+.turn.assistant .markdown pre code { padding:0;background:none;font-size:12px; }
+.turn.assistant .markdown table { display:block;max-width:100%;margin:.8em 0;border-collapse:collapse;overflow-x:auto; }
+.turn.assistant .markdown th,.turn.assistant .markdown td { padding:6px 10px;border:1px solid var(--border);text-align:left; }
+.turn.assistant .markdown th { background:var(--bg-alt); }
+.turn.assistant .markdown a { color:var(--accent);text-decoration:underline;text-underline-offset:2px; }
+.turn.assistant .markdown hr { border:0;border-top:1px solid var(--border);margin:1em 0; }
+
+/* ---------- thinking (Claude Desktop / Cherry Studio Frosted Accordion) ---------- */ 
+
+.thinking {
+  border: 1px solid color-mix(in srgb, var(--fg) 7%, var(--border-soft));
+  border-left: 3px solid color-mix(in srgb, var(--accent) 45%, var(--border));
+  border-radius: 11px;
+  padding: 8px 12px;
+  background: color-mix(in srgb, var(--bg-alt) 68%, var(--bg-elev));
+  transition: border-color 180ms ease, background-color 180ms ease, box-shadow 180ms ease;
+}
+
+.thinking:hover {
+  border-color: color-mix(in srgb, var(--accent) 28%, var(--border));
+}
+
+.thinking.streaming {
+  border-left-color: var(--amber);
+  background: linear-gradient(90deg, color-mix(in srgb, var(--amber) 7%, var(--bg-elev)) 0%, color-mix(in srgb, var(--bg-alt) 68%, var(--bg-elev)) 45%);
+}
+
+.thinking-head {
+  all: unset;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  font-size: 12px;
+  font-weight: 560;
+  color: var(--fg-dim);
+  user-select: none;
+}
+
+.thinking-head:hover {
+  color: var(--fg);
+}
+
+.thinking-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.thinking.streaming .thinking-label {
+  color: var(--amber);
+  font-weight: 620;
+}
+
+.thinking.streaming .thinking-label::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--amber);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--amber) 24%, transparent);
+}
+
+.thinking-body {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid color-mix(in srgb, var(--fg) 6%, var(--border-soft));
+  color: var(--fg-dim);
+  font-size: 12.2px;
+  line-height: 1.62;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 300px;
+  overflow-y: auto;
+  opacity: 0.92;
+}
+
+.chev {
+  display: inline-block;
+  color: var(--fg-faint);
+  font-size: 10px;
+  width: 11px;
+  flex: none;
+  text-align: center;
+  transform: rotate(0deg);
+  transition: transform 180ms cubic-bezier(.22, 1, .36, 1), color 140ms ease;
+}
+
+.thinking[data-open="true"] > .thinking-head .chev,
+.tool[data-open="true"] > .tool-head .chev {
+  transform: rotate(90deg);
+  color: var(--fg-dim);
+}
+
+.thinking-body,
+.tool-detail {
+  animation: block-detail-in 170ms cubic-bezier(.22, 1, .36, 1);
+}
+
+@keyframes block-detail-in {
+  from {
+    opacity: 0;
+    transform: translateY(-3px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* Claude Desktop / ChatGPT-grade streaming caret */
+.turn.assistant[data-streaming="true"] .is-streaming > p:last-child::after,
+.turn.assistant[data-streaming="true"] .is-streaming > ul:last-child > li:last-child::after,
+.turn.assistant[data-streaming="true"] .is-streaming > ol:last-child > li:last-child::after,
+.turn.assistant[data-streaming="true"] .is-streaming > blockquote:last-child > p:last-child::after {
+  content: '';
+  display: inline-block;
+  width: 2.5px;
+  height: 1.05em;
+  margin-left: 3px;
+  vertical-align: -0.15em;
+  border-radius: 999px;
+  background: var(--message-accent, var(--accent));
+  animation: stream-caret-pulse 920ms cubic-bezier(.45, .05, .55, .95) infinite;
+}
+
+@keyframes stream-caret-pulse {
+  0%, 100% {
+    opacity: 1;
+    transform: scaleY(1);
+  }
+  50% {
+    opacity: 0.24;
+    transform: scaleY(0.84);
+  }
+}
+
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"]))[data-window-hidden="true"] .turn.assistant[data-streaming="true"] .is-streaming *::after {
+  animation: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chev,
+  .thinking-body,
+  .tool-detail,
+  .turn.assistant[data-streaming="true"] .is-streaming *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+
+.ellipsis::after {
+  content: '';
+  animation: dots 1.3s steps(4, end) infinite;
+}
+
+@keyframes dots {
+  0% {
+    content: '';
+  }
+  25% {
+    content: '.';
+  }
+  50% {
+    content: '..';
+  }
+  75% {
+    content: '...';
+  }
+}
+
+/* ---------- tool call (Cursor / LobeChat Semantic Accent Card) ---------- */ 
+
+.tool {
+  border: 1px solid color-mix(in srgb, var(--fg) 8%, var(--border-soft));
+  border-left: 3px solid color-mix(in srgb, var(--green) 78%, transparent);
+  border-radius: 11px;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--bg-elev) 82%, var(--bg-alt));
+  box-shadow: 0 2px 8px -3px rgba(15, 23, 42, 0.06);
+  transition: border-color 180ms ease, box-shadow 180ms ease, background-color 180ms ease;
+}
+
+.tool:hover {
+  border-color: color-mix(in srgb, var(--fg) 14%, var(--border));
+  box-shadow: 0 6px 16px -6px rgba(15, 23, 42, 0.1);
+}
+
+.tool.running {
+  border-left-color: var(--accent);
+  background: linear-gradient(90deg, color-mix(in srgb, var(--accent) 7%, var(--bg-elev)) 0%, var(--bg-elev) 36%);
+}
+
+.tool.errored {
+  border-left-color: var(--red);
+  border-color: rgba(244, 135, 113, 0.42);
+}
+
+.tool-head {
+  all: unset;
+  cursor: pointer;
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  box-sizing: border-box;
+  padding: 8px 12px;
+  background: transparent;
+  font-size: 12px;
+  width: 100%;
+  transition: background-color 140ms ease;
+}
+
+.tool-head:hover {
+  background: color-mix(in srgb, var(--fg) 4%, transparent);
+}
+
+.status {
+  flex: none;
+  font-size: 11px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  display: inline-grid;
+  place-items: center;
+  background: color-mix(in srgb, currentColor 12%, transparent);
+}
+
+.status.good {
+  color: var(--green);
+}
+
+.status.bad {
+  color: var(--red);
+}
+
+.status.spin {
+  color: var(--accent);
+  animation: spin 1s linear infinite;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.tool-name {
+  color: var(--fg);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11.5px;
+  font-weight: 650;
+  flex: none;
+}
+
+.tool-arg {
+  color: var(--fg-dim);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+}
+
+.tool-elapsed {
+  color: var(--fg-faint);
+  font-size: 10.5px;
+  flex: none;
+}
+
+.tool-detail {
+  border-top: 1px solid var(--border-soft);
+}
+
+.tool-io {
+  margin: 0;
+  padding: 9px 11px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  line-height: 1.55;
+  color: var(--fg);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 300px;
+  overflow-y: auto;
+}
+
+.tool-io.result {
+  border-top: 1px solid var(--border-soft);
+  color: var(--fg-dim);
+}
+
+.tool-io.result.bad {
+  color: var(--red);
+  background: rgba(244, 135, 113, 0.06);
+}
+
+/* ---------- composer ---------- */ 
+
+.composer {
+  flex: none;
+  position: relative;
+  padding: 10px 26px 18px;
+}
+
+.composer-box {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  background: var(--bg-alt);
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  padding: 8px 8px 8px 12px;
+  transition: border-color 0.12s;
+}
+
+.composer-box:focus-within {
+  border-color: var(--accent);
+}
+
+.composer textarea {
+  flex: 1;
+  resize: none;
+  background: transparent;
+  border: none;
+  outline: none;
+  padding: 3px 0;
+  max-height: 220px;
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.composer textarea::placeholder {
+  color: var(--fg-faint);
+}
+
+.send-btn {
+  all: unset;
+  cursor: pointer;
+  flex: none;
+  min-width: 30px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 7px;
+  background: var(--accent);
+  color: #fff;
+  text-align: center;
+  line-height: 30px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.send-btn:hover {
+  filter: brightness(1.12);
+}
+
+.send-btn:disabled {
+  background: color-mix(in srgb, var(--fg) 10%, var(--bg-alt));
+  color: var(--fg-faint);
+  cursor: default;
+  filter: none;
+}
+
+.send-btn.stop {
+  background: var(--bg-hover);
+  color: var(--red);
+  font-size: 12px;
+}
+
+.send-btn.stop:hover {
+  background: color-mix(in srgb, var(--red) 14%, var(--bg-hover));
+}
+
+/* Floating Scroll-to-Latest rail in standalone / embedded Agent Conversation */
+.conversation-dialog .composer > .composer-floating-rail {
+  position: absolute;
+  left: 26px;
+  right: 26px;
+  bottom: calc(100% + 4px);
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  gap: 10px;
+  pointer-events: none;
+  z-index: 8;
+}
+
+.conversation-dialog .composer > .composer-floating-rail > * {
+  pointer-events: auto;
+}
+
+.conversation-dialog .composer > .composer-floating-rail > .message-jump-latest {
+  position: static;
+  left: auto;
+  bottom: auto;
+  transform: none;
+}
+
+.status-line {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-top: 7px;
+  font-size: 11.5px;
+  color: var(--fg-dim);
+}
+
+.spinner {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  border: 1.5px solid var(--border);
+  border-top-color: var(--accent);
+  animation: spin 0.8s linear infinite;
+  flex: none;
+}
+
+.error {
+  color: var(--red);
+  font-size: 12px;
+  white-space: pre-wrap;
+  padding: 8px 11px;
+  background: rgba(244, 135, 113, 0.08);
+  border: 1px solid rgba(244, 135, 113, 0.3);
+  border-radius: 7px;
+}
+
+/* scrollbars */
+
+:where(:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"]))) ::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+:where(:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"]))) ::-webkit-scrollbar-thumb {
+  background: #c8c8ce;
+  border-radius: 5px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+:where(:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"]))) ::-webkit-scrollbar-thumb:hover {
+  background: #b0b0b8;
+  background-clip: content-box;
+}
+
+:where(:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"]))) ::-webkit-scrollbar-track {
+  background: transparent;
+}
+}

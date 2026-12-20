@@ -1,0 +1,15 @@
+/* Compact 38px workbench titlebar aligned with monochrome flat chrome. */
+@layer surfaces {
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"]))[data-presentation] .app.in-office{--company-header-height:38px}
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"]))[data-presentation] .app.in-office .company-header{height:var(--company-header-height);min-height:var(--company-header-height);display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);grid-template-rows:1fr;align-items:center;gap:12px;padding:0 12px;background:var(--surface-canvas);border-bottom:1px solid var(--border-hairline);box-shadow:none}
+.company-header-spacer{min-width:0;height:100%}
+.company-header-right{display:flex;align-items:center;justify-self:end;gap:6px;-webkit-app-region:no-drag}
+.header-theme-toggle{display:inline-grid;place-items:center;flex:none;width:26px;height:26px;padding:0;border:1px solid var(--border-soft);border-radius:7px;background:transparent;color:var(--fg-dim);cursor:pointer;transition:background-color 120ms ease,border-color 120ms ease,color 120ms ease}
+.header-theme-toggle:hover{background:var(--bg-hover);border-color:var(--border);color:var(--fg)}
+.header-theme-toggle:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+.header-spotlight-trigger{height:26px;min-height:26px;padding:0 8px;border-radius:7px;border:1px solid var(--border-soft);background:var(--surface-sidebar);box-shadow:none}
+.header-spotlight-trigger:hover{background:var(--bg-hover);border-color:var(--border)}
+@media(max-width:1050px){:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"]))[data-presentation] .app.in-office .company-header{gap:8px;padding-inline:10px}}
+@media(max-width:600px){:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"]))[data-presentation] .app.in-office{--company-header-height:38px}:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"]))[data-presentation] .app.in-office .company-header{grid-template-columns:auto 1fr auto;gap:6px;padding:0 8px}}
+.company-header[data-embedded-toolbar="true"],:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"]))[data-presentation] .app.in-office .company-header[data-embedded-toolbar="true"]{-webkit-app-region:no-drag;padding-left:12px;padding-right:12px}
+}

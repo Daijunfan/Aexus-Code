@@ -1,0 +1,843 @@
+[
+  {
+    "args": [
+      "channel",
+      "publish-batch",
+      "--items",
+      "[{\"externalId\":\"ext-1\",\"title\":\"Sample\"}]"
+    ],
+    "expected": {
+      "cmd": "channel.publish-batch",
+      "args": {
+        "items": [
+          {
+            "externalId": "ext-1",
+            "title": "Sample"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "args": [
+      "channel",
+      "listSyntheses",
+      "postId-fixture"
+    ],
+    "expected": {
+      "cmd": "channel.listSyntheses",
+      "args": {
+        "postId": "postId-fixture"
+      }
+    }
+  },
+  {
+    "args": [
+      "channel",
+      "saveSynthesis",
+      "--id",
+      "id-fixture",
+      "--post-id",
+      "postId-fixture"
+    ],
+    "expected": {
+      "cmd": "channel.saveSynthesis",
+      "args": {
+        "id": "id-fixture",
+        "postId": "postId-fixture"
+      }
+    }
+  },
+  {
+    "args": [
+      "hub",
+      "search",
+      "query-fixture"
+    ],
+    "expected": {
+      "cmd": "hub.search",
+      "args": {
+        "query": "query-fixture"
+      }
+    }
+  },
+  {
+    "args": [
+      "system",
+      "directories",
+      "--path",
+      "path-fixture"
+    ],
+    "expected": {
+      "cmd": "system.directories",
+      "args": {
+        "path": "path-fixture"
+      }
+    }
+  },
+  {
+    "args": [
+      "engine",
+      "capabilities",
+      "--engine",
+      "codex"
+    ],
+    "expected": {
+      "cmd": "engine.capabilities",
+      "args": {
+        "engine": "codex"
+      }
+    }
+  },
+  {
+    "args": [
+      "engine",
+      "check",
+      "--engine",
+      "codex",
+      "--host-id",
+      "hostId-fixture"
+    ],
+    "expected": {
+      "cmd": "engine.check",
+      "args": {
+        "force": false,
+        "engine": "codex",
+        "hostId": "hostId-fixture"
+      }
+    }
+  },
+  {
+    "args": [
+      "engine",
+      "probe",
+      "--engine",
+      "codex",
+      "--model",
+      "model-fixture"
+    ],
+    "expected": {
+      "cmd": "engine.probe",
+      "args": {
+        "confirm": false,
+        "engine": "codex",
+        "model": "model-fixture"
+      }
+    }
+  },
+  {
+    "args": [
+      "engine",
+      "configure",
+      "--engine",
+      "codex",
+      "--data",
+      "{\"name\":\"Updated\"}"
+    ],
+    "expected": {
+      "cmd": "engine.configure",
+      "args": {
+        "engine": "codex",
+        "patch": {
+          "name": "Updated"
+        }
+      }
+    }
+  },
+  {
+    "args": [
+      "engine",
+      "install-plan",
+      "--engine",
+      "codex"
+    ],
+    "expected": {
+      "cmd": "engine.install-plan",
+      "args": {
+        "confirm": false,
+        "engine": "codex"
+      }
+    }
+  },
+  {
+    "args": [
+      "engine",
+      "install",
+      "--engine",
+      "codex"
+    ],
+    "expected": {
+      "cmd": "engine.install",
+      "args": {
+        "confirm": false,
+        "engine": "codex"
+      }
+    }
+  },
+  {
+    "args": [
+      "engine",
+      "login",
+      "--engine",
+      "codex"
+    ],
+    "expected": {
+      "cmd": "engine.login",
+      "args": {
+        "confirm": false,
+        "engine": "codex"
+      }
+    }
+  },
+  {
+    "args": [
+      "transfer",
+      "upload-begin",
+      "--to",
+      "{\"local\":true,\"path\":\"/tmp/sample.txt\"}",
+      "--name",
+      "name-fixture",
+      "--bytes",
+      "1024"
+    ],
+    "expected": {
+      "cmd": "transfer.upload-begin",
+      "args": {
+        "to": {
+          "local": true,
+          "path": "/tmp/sample.txt"
+        },
+        "name": "name-fixture",
+        "bytes": 1024
+      }
+    }
+  },
+  {
+    "args": [
+      "transfer",
+      "open-local",
+      "--from",
+      "{\"local\":true,\"path\":\"/tmp/sample.txt\"}"
+    ],
+    "expected": {
+      "cmd": "transfer.open-local",
+      "args": {
+        "from": {
+          "local": true,
+          "path": "/tmp/sample.txt"
+        }
+      }
+    }
+  },
+  {
+    "args": [
+      "transfer",
+      "file-thumbnail",
+      "--from",
+      "{\"local\":true,\"path\":\"/tmp/sample.txt\"}"
+    ],
+    "expected": {
+      "cmd": "transfer.file-thumbnail",
+      "args": {
+        "from": {
+          "local": true,
+          "path": "/tmp/sample.txt"
+        }
+      }
+    }
+  },
+  {
+    "args": [
+      "transfer",
+      "download-info",
+      "--from",
+      "{\"local\":true,\"path\":\"/tmp/sample.txt\"}",
+      "--modified-at",
+      "1"
+    ],
+    "expected": {
+      "cmd": "transfer.download-info",
+      "args": {
+        "offset": 0,
+        "from": {
+          "local": true,
+          "path": "/tmp/sample.txt"
+        },
+        "modifiedAt": 1
+      }
+    }
+  },
+  {
+    "args": [
+      "transfer",
+      "download-chunk",
+      "--from",
+      "{\"local\":true,\"path\":\"/tmp/sample.txt\"}",
+      "--modified-at",
+      "1"
+    ],
+    "expected": {
+      "cmd": "transfer.download-chunk",
+      "args": {
+        "offset": 0,
+        "from": {
+          "local": true,
+          "path": "/tmp/sample.txt"
+        },
+        "modifiedAt": 1
+      }
+    }
+  },
+  {
+    "args": [
+      "api",
+      "describe",
+      "schedule.create"
+    ],
+    "expected": {
+      "cmd": "api.describe",
+      "args": {
+        "command": "schedule.create"
+      }
+    }
+  },
+  {
+    "args": [
+      "api",
+      "docs",
+      "core/api"
+    ],
+    "expected": {
+      "cmd": "api.docs",
+      "args": {
+        "document": "core/api"
+      }
+    }
+  },
+  {
+    "args": [
+      "avatar",
+      "list",
+      "--query",
+      "query-fixture",
+      "--style",
+      "style-fixture"
+    ],
+    "expected": {
+      "cmd": "avatar.list",
+      "args": {
+        "all": false,
+        "query": "query-fixture",
+        "style": "style-fixture"
+      }
+    }
+  },
+  {
+    "args": [
+      "management",
+      "topology",
+      "--creator",
+      "creator-fixture"
+    ],
+    "expected": {
+      "cmd": "management.topology",
+      "args": {
+        "creator": "creator-fixture"
+      }
+    }
+  },
+  {
+    "args": [
+      "management",
+      "activity"
+    ],
+    "expected": {
+      "cmd": "management.activity",
+      "args": {}
+    }
+  },
+  {
+    "args": [
+      "management",
+      "request",
+      "--employee",
+      "employee-fixture",
+      "--manager",
+      "manager-fixture"
+    ],
+    "expected": {
+      "cmd": "management.request",
+      "args": {
+        "employee": "employee-fixture",
+        "manager": "manager-fixture"
+      }
+    }
+  },
+  {
+    "args": [
+      "transfer",
+      "start",
+      "--from",
+      "{\"local\":true,\"path\":\"/tmp/sample.txt\"}",
+      "--to",
+      "{\"local\":true,\"path\":\"/tmp/sample.txt\"}"
+    ],
+    "expected": {
+      "cmd": "transfer.start",
+      "args": {
+        "from": {
+          "local": true,
+          "path": "/tmp/sample.txt"
+        },
+        "to": {
+          "local": true,
+          "path": "/tmp/sample.txt"
+        }
+      }
+    }
+  },
+  {
+    "args": [
+      "engine",
+      "models",
+      "--engine",
+      "codex",
+      "--kind",
+      "worker"
+    ],
+    "expected": {
+      "cmd": "engine.models",
+      "args": {
+        "engine": "codex",
+        "kind": "worker"
+      }
+    }
+  },
+  {
+    "args": [
+      "status"
+    ],
+    "expected": {
+      "cmd": "status",
+      "args": {}
+    }
+  },
+  {
+    "args": [
+      "host",
+      "trust",
+      "id-fixture"
+    ],
+    "expected": {
+      "cmd": "host.trust",
+      "args": {
+        "id": "id-fixture"
+      }
+    }
+  },
+  {
+    "args": [
+      "host",
+      "terminal-open",
+      "id-fixture"
+    ],
+    "expected": {
+      "cmd": "host.terminal-open",
+      "args": {
+        "id": "id-fixture"
+      }
+    }
+  },
+  {
+    "args": [
+      "host",
+      "terminal-list",
+      "id-fixture"
+    ],
+    "expected": {
+      "cmd": "host.terminal-list",
+      "args": {
+        "id": "id-fixture"
+      }
+    }
+  },
+  {
+    "args": [
+      "host",
+      "terminal-read",
+      "id-fixture"
+    ],
+    "expected": {
+      "cmd": "host.terminal-read",
+      "args": {
+        "id": "id-fixture"
+      }
+    }
+  },
+  {
+    "args": [
+      "host",
+      "terminal-resize",
+      "id-fixture"
+    ],
+    "expected": {
+      "cmd": "host.terminal-resize",
+      "args": {
+        "id": "id-fixture"
+      }
+    }
+  },
+  {
+    "args": [
+      "host",
+      "terminal-close",
+      "id-fixture"
+    ],
+    "expected": {
+      "cmd": "host.terminal-close",
+      "args": {
+        "id": "id-fixture"
+      }
+    }
+  },
+  {
+    "args": [
+      "host",
+      "list",
+      "--os",
+      "os-fixture",
+      "--distribution",
+      "distribution-fixture"
+    ],
+    "expected": {
+      "cmd": "host.list",
+      "args": {
+        "summary": false,
+        "credentials": false,
+        "os": "os-fixture",
+        "distribution": "distribution-fixture"
+      }
+    }
+  },
+  {
+    "args": [
+      "host",
+      "reorder",
+      "--ids",
+      "[\"host-1\",\"host-2\"]"
+    ],
+    "expected": {
+      "cmd": "host.reorder",
+      "args": {
+        "hostIds": [
+          "host-1",
+          "host-2"
+        ]
+      }
+    }
+  },
+  {
+    "args": [
+      "host",
+      "directories",
+      "id-fixture"
+    ],
+    "expected": {
+      "cmd": "host.directories",
+      "args": {
+        "id": "id-fixture"
+      }
+    }
+  },
+  {
+    "args": [
+      "engine",
+      "remote-sessions",
+      "--host-id",
+      "hostId-fixture",
+      "--engine",
+      "codex"
+    ],
+    "expected": {
+      "cmd": "engine.remote-sessions",
+      "args": {
+        "hostId": "hostId-fixture",
+        "engine": "codex"
+      }
+    }
+  },
+  {
+    "args": [
+      "schedule",
+      "list",
+      "--employee",
+      "employee-fixture",
+      "--source",
+      "source-fixture"
+    ],
+    "expected": {
+      "cmd": "schedule.list",
+      "args": {
+        "employee": "employee-fixture",
+        "source": "source-fixture"
+      }
+    }
+  },
+  {
+    "args": [
+      "schedule",
+      "create",
+      "--spec",
+      "{\"name\":\"Sample Spec\"}",
+      "--client-request-id",
+      "clientRequestId-fixture"
+    ],
+    "expected": {
+      "cmd": "schedule.create",
+      "args": {
+        "spec": {
+          "name": "Sample Spec"
+        },
+        "clientRequestId": "clientRequestId-fixture"
+      }
+    }
+  },
+  {
+    "args": [
+      "schedule",
+      "update",
+      "id-fixture"
+    ],
+    "expected": {
+      "cmd": "schedule.update",
+      "args": {
+        "id": "id-fixture"
+      }
+    }
+  },
+  {
+    "args": [
+      "schedule",
+      "preview",
+      "id-fixture"
+    ],
+    "expected": {
+      "cmd": "schedule.preview",
+      "args": {
+        "id": "id-fixture"
+      }
+    }
+  },
+  {
+    "args": [
+      "schedule",
+      "history",
+      "id-fixture"
+    ],
+    "expected": {
+      "cmd": "schedule.history",
+      "args": {
+        "id": "id-fixture"
+      }
+    }
+  },
+  {
+    "args": [
+      "plugin",
+      "open",
+      "id-fixture"
+    ],
+    "expected": {
+      "cmd": "plugin.open",
+      "args": {
+        "id": "id-fixture"
+      }
+    }
+  },
+  {
+    "args": [
+      "plugin",
+      "view",
+      "id-fixture"
+    ],
+    "expected": {
+      "cmd": "plugin.view",
+      "args": {
+        "id": "id-fixture"
+      }
+    }
+  },
+  {
+    "args": [
+      "workspace",
+      "docs",
+      "--workspace",
+      "workspace-fixture",
+      "--employee",
+      "employee-fixture"
+    ],
+    "expected": {
+      "cmd": "workspace.docs",
+      "args": {
+        "workspace": "workspace-fixture",
+        "employee": "employee-fixture"
+      }
+    }
+  },
+  {
+    "args": [
+      "terminal",
+      "open",
+      "--employee",
+      "employee-fixture",
+      "--cols",
+      "120"
+    ],
+    "expected": {
+      "cmd": "terminal.open",
+      "args": {
+        "employee": "employee-fixture",
+        "cols": 120
+      }
+    }
+  },
+  {
+    "args": [
+      "terminal",
+      "list",
+      "--employee",
+      "employee-fixture"
+    ],
+    "expected": {
+      "cmd": "terminal.list",
+      "args": {
+        "employee": "employee-fixture"
+      }
+    }
+  },
+  {
+    "args": [
+      "terminal",
+      "read",
+      "id-fixture"
+    ],
+    "expected": {
+      "cmd": "terminal.read",
+      "args": {
+        "cursor": 0,
+        "id": "id-fixture"
+      }
+    }
+  },
+  {
+    "args": [
+      "terminal",
+      "resize",
+      "id-fixture",
+      "--cols",
+      "120",
+      "--rows",
+      "40"
+    ],
+    "expected": {
+      "cmd": "terminal.resize",
+      "args": {
+        "id": "id-fixture",
+        "cols": 120,
+        "rows": 40
+      }
+    }
+  },
+  {
+    "args": [
+      "ui",
+      "view"
+    ],
+    "expected": {
+      "cmd": "ui.view",
+      "args": {}
+    }
+  },
+  {
+    "args": [
+      "ui",
+      "text"
+    ],
+    "expected": {
+      "cmd": "ui.text",
+      "args": {}
+    }
+  },
+  {
+    "args": [
+      "ui",
+      "click",
+      "selector-fixture"
+    ],
+    "expected": {
+      "cmd": "ui.click",
+      "args": {
+        "selector": "selector-fixture"
+      }
+    }
+  },
+  {
+    "args": [
+      "ui",
+      "style",
+      "selector-fixture"
+    ],
+    "expected": {
+      "cmd": "ui.style",
+      "args": {
+        "selector": "selector-fixture"
+      }
+    }
+  },
+  {
+    "args": [
+      "ui",
+      "screenshot",
+      "path-fixture"
+    ],
+    "expected": {
+      "cmd": "ui.screenshot",
+      "args": {
+        "privacy": false,
+        "path": "path-fixture"
+      }
+    }
+  },
+  {
+    "args": [
+      "ui",
+      "drag",
+      "selector-fixture"
+    ],
+    "expected": {
+      "cmd": "ui.drag",
+      "args": {
+        "dx": 0,
+        "dy": 0,
+        "zoom": false,
+        "selector": "selector-fixture"
+      }
+    }
+  },
+  {
+    "args": [
+      "ui",
+      "wheel",
+      "selector-fixture"
+    ],
+    "expected": {
+      "cmd": "ui.wheel",
+      "args": {
+        "dx": 0,
+        "dy": 0,
+        "zoom": false,
+        "selector": "selector-fixture"
+      }
+    }
+  }
+]

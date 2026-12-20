@@ -1,0 +1,85 @@
+[
+  {
+    "args": [
+      "worker",
+      "engines"
+    ],
+    "expected": {
+      "cmd": "worker.engines",
+      "args": {}
+    }
+  },
+  {
+    "args": [
+      "worker",
+      "draft",
+      "worker-id",
+      "--text",
+      "Retained draft",
+      "--expected-revision",
+      "2"
+    ],
+    "expected": {
+      "cmd": "worker.draft",
+      "args": {
+        "id": "worker-id",
+        "text": "Retained draft",
+        "expectedRevision": 2
+      }
+    }
+  },
+  {
+    "args": [
+      "settings",
+      "set",
+      "--employee-workspaces-root",
+      "/tmp/aexus-workspaces"
+    ],
+    "expected": {
+      "cmd": "settings.set",
+      "args": {
+        "employeeWorkspacesRoot": "/tmp/aexus-workspaces"
+      }
+    }
+  },
+  {
+    "args": [
+      "workspace",
+      "suggest",
+      "--title",
+      "Local Analyst",
+      "--folder-name",
+      "analyst-folder"
+    ],
+    "expected": {
+      "cmd": "workspace.suggest",
+      "args": {
+        "title": "Local Analyst",
+        "folderName": "analyst-folder"
+      }
+    }
+  },
+  {
+    "args": [
+      "card",
+      "create",
+      "--title",
+      "Cloud Analyst",
+      "--host-id",
+      "host-1",
+      "--remote-dir",
+      "/home/agent/analyst",
+      "--engine",
+      "claude"
+    ],
+    "expected": {
+      "cmd": "card.create",
+      "args": {
+        "title": "Cloud Analyst",
+        "hostId": "host-1",
+        "remoteDir": "/home/agent/analyst",
+        "engine": "claude"
+      }
+    }
+  }
+]

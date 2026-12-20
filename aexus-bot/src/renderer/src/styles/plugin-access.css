@@ -1,0 +1,270 @@
+* { box-sizing: border-box; }
+html, body, #root { height: 100%; margin: 0; font: 13px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+.plugin-host {
+  --bg: #ffffff;
+  --alt: #f5f6fa;
+  --fg: #262b38;
+  --muted: #6c7588;
+  --line: #dfe3ed;
+  --accent: #5269bd;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  color: var(--fg);
+}
+.plugin-host.dark {
+  --bg: #202126;
+  --alt: #292b33;
+  --fg: #eff0f5;
+  --muted: #a0a7b7;
+  --line: #3d424e;
+  --accent: #8399ed;
+}
+.plugin-host > header {
+  height: 34px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--line);
+  font-size: 11px;
+  color: var(--muted);
+}
+.plugin-host button {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--bg) 88%, transparent);
+  color: var(--fg);
+  font: inherit;
+  padding: 6px 12px;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+.plugin-host > header button {
+  padding: 4px 10px;
+  color: var(--accent);
+  font-size: 11px;
+}
+.plugin-host button:disabled { opacity: 0.45; cursor: default; }
+.plugin-host > iframe { width: 100%; flex: 1; min-height: 0; border: 0; background: var(--bg); }
+
+.plugin-access-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  background: rgba(15, 23, 42, 0.24);
+  backdrop-filter: blur(5px);
+  -webkit-backdrop-filter: blur(5px);
+  display: grid;
+  place-items: center;
+  padding: 20px;
+}
+.plugin-host.dark .plugin-access-overlay {
+  background: rgba(2, 6, 23, 0.52);
+}
+
+.plugin-access-dialog {
+  width: min(560px, calc(100vw - 32px));
+  height: auto;
+  max-height: min(82dvh, 680px);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  border: 1px solid color-mix(in srgb, var(--fg) 10%, var(--line));
+  border-radius: 20px;
+  padding: 18px 20px;
+  background: color-mix(in srgb, var(--bg) 84%, transparent);
+  backdrop-filter: blur(24px) saturate(1.35);
+  -webkit-backdrop-filter: blur(24px) saturate(1.35);
+  box-shadow: 0 28px 72px -14px rgba(15, 23, 42, 0.26), 0 4px 16px rgba(15, 23, 42, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.78);
+  overflow: hidden;
+}
+.plugin-host.dark .plugin-access-dialog {
+  border-color: rgba(255, 255, 255, 0.12);
+  box-shadow: 0 32px 80px -14px rgba(0, 0, 0, 0.72), 0 6px 20px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+.plugin-access-dialog > header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--line);
+  flex: none;
+}
+.plugin-access-dialog > header small {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.plugin-access-dialog h1 {
+  font-size: 17px;
+  font-weight: 660;
+  letter-spacing: -0.02em;
+  margin: 2px 0 0;
+}
+.plugin-access-dialog > header button {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  font-size: 18px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+}
+.plugin-access-dialog > header button:hover {
+  background: color-mix(in srgb, var(--fg) 8%, transparent);
+  color: var(--fg);
+}
+.plugin-access-dialog p {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+  margin: 0;
+}
+
+.plugin-access-columns {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 10px;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+.plugin-access-columns > section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-height: 0;
+  min-width: 0;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--alt) 68%, transparent);
+}
+.plugin-access-columns h2 {
+  font-size: 12px;
+  font-weight: 640;
+  margin: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.plugin-access-columns h2 small {
+  color: var(--muted);
+  font-weight: 450;
+}
+.plugin-access-columns > section > input {
+  width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--bg) 84%, transparent);
+  padding: 6px 9px;
+  color: var(--fg);
+  font: inherit;
+  font-size: 12px;
+  outline: 0;
+}
+.plugin-access-columns > section > input:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 14%, transparent);
+}
+
+.plugin-access-resources, .plugin-access-people {
+  min-height: 84px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 4px;
+  background: color-mix(in srgb, var(--bg) 78%, transparent);
+}
+.plugin-access-resources { max-height: 145px; }
+.plugin-access-people { max-height: 230px; }
+
+.plugin-access-resources label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  cursor: pointer;
+  margin: 1px 0;
+}
+.plugin-access-resources label:hover {
+  background: color-mix(in srgb, var(--fg) 5%, transparent);
+}
+.plugin-access-resources label.selected {
+  background: color-mix(in srgb, var(--accent) 13%, var(--bg));
+}
+.plugin-access-dialog input[type=checkbox] {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--accent);
+  flex: none;
+}
+.plugin-access-dialog strong { font-size: 12px; font-weight: 560; }
+.plugin-access-dialog small { display: block; font-size: 10.5px; color: var(--muted); margin-top: 1px; }
+
+.plugin-access-row {
+  display: grid;
+  grid-template-columns: minmax(100px, 1fr) repeat(3, 52px);
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--line);
+}
+.plugin-access-row:last-child { border: 0; }
+.plugin-access-row > input { justify-self: center; }
+.plugin-access-row > span:not(:first-child) { text-align: center; }
+.plugin-access-row.headings {
+  position: sticky;
+  top: 0;
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 650;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  background: var(--alt);
+  border-radius: 6px;
+  padding: 5px 8px;
+}
+
+.plugin-access-hint { font-size: 11px; }
+.plugin-access-dialog footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+  flex: none;
+}
+.plugin-access-dialog button.primary {
+  background: var(--accent);
+  color: #ffffff;
+  border-color: transparent;
+  font-weight: 600;
+}
+.plugin-access-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  color: #d65c64;
+  font-size: 11.5px;
+  margin: 0;
+}
+.plugin-access-error button { font-size: 11px; white-space: nowrap; }
+
+@media (max-width: 620px) {
+  .plugin-access-dialog { padding: 14px 16px; }
+  .plugin-access-resources { max-height: 130px; }
+  .plugin-access-people { max-height: 190px; }
+  .plugin-access-overlay { padding: 10px; }
+}

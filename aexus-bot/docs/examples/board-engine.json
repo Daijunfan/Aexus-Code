@@ -1,0 +1,29 @@
+{
+  "enabled": false,
+  "rules": [
+    {
+      "id": "cores",
+      "trigger": { "kind": "manual" },
+      "steps": [
+        {
+          "template": "比较 {{n}} 核下工作窃取与全局队列的调度开销。",
+          "start": 4,
+          "step": 4,
+          "count": 3,
+          "delaySeconds": 3
+        }
+      ]
+    },
+    {
+      "id": "review",
+      "trigger": { "kind": "signal", "name": "build.ready" },
+      "steps": [
+        { "template": "分析 {{input}} 的内存开销和缓存局部性。" },
+        {
+          "template": "根据上轮结论给出一个可复现的对照实验。\n{{previous}}",
+          "when": { "field": "previous", "op": "contains", "value": "缓存" }
+        }
+      ]
+    }
+  ]
+}

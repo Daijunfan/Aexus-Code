@@ -1,0 +1,27 @@
+/* Flat monochrome workbench message cards: 10px radius, crisp 1px hairline border, no speech tails or glass blur. */
+@layer views {
+.message-view .message-stage :is(.turn.assistant, .turn.user .bubble, .group-message) {
+  border-radius: 10px !important;
+  border: 1px solid var(--border-soft);
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  box-shadow: none !important;
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.message-view .message-stage :is(.turn.assistant, .group-message.from-employee) {
+  background: var(--surface-card);
+  border-color: var(--border-soft);
+}
+
+.message-view .message-stage :is(.turn.user .bubble, .group-message.from-user) {
+  background: var(--user-bubble);
+  border-color: var(--border);
+}
+
+.message-view .message-stage :is(.turn .markdown, .group-message .markdown) {
+  font-size: 13px;
+  line-height: 1.55;
+}
+}

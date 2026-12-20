@@ -1,0 +1,48 @@
+node_modules/
+out/
+release/
+artifacts/
+test-output/
+.dist/
+build/plugins/
+build/cli/
+build/chats-ax/
+build/Source.zip
+resources/library-reader/ui/vendor/
+PlugIns/*/node_modules/
+PlugIns/*/dist/
+PlugIns/*/dist-cli/
+PlugIns/*/dist-plugin/
+PlugIns/*/test-results/
+PlugIns/*/release.noindex/
+PlugIns/*/build/
+PlugIns/*/.local-data/
+PlugIns/*/workspaces/
+PlugIns/*/.aexus-bot/
+PlugIns/*/.tunnel/
+/Agents-Managers/*/
+/Shared/*
+!/Shared/.gitkeep
+/宣传素材*/
+*.tsbuildinfo
+.DS_Store
+__pycache__/
+.pytest_cache/
+.env
+.env.*
+!.env.example
+
+# Legacy local deployment notes; maintained release template lives in docs/deploy.
+/deploy/
+
+# Local promotional libraries and ready-to-publish copies; README captures live in docs/images.
+/promo_avalon_*/
+/publish/
+/Avalon_Live_Views_*.zip
+
+# Local publishing outputs and user-provided visual references are not application source.
+/Marketing/
+/posts/
+
+# Social collectors are maintained in their independent open-source repository.
+/Collectors/

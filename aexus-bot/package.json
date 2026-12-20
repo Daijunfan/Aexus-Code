@@ -1,0 +1,397 @@
+{
+  "name": "aexus-bot",
+  "productName": "Aexus Bot",
+  "version": "0.58.1",
+  "description": "A private AI intelligence team for information gathering, document reading, collaborative analysis and ongoing tasks.",
+  "main": "./out/main/index.js",
+  "author": {
+    "name": "Avalon",
+    "email": "Daijunfan@users.noreply.github.com"
+  },
+  "scripts": {
+    "dev": "electron-vite dev",
+    "build": "electron-vite build",
+    "preview": "electron-vite preview",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "app": "node scripts/package-desktop.mjs --dir --development",
+    "dist": "node scripts/package-desktop.mjs",
+    "test:magazine-integration": "node test/magazine-download-core-test.mjs",
+    "test:cli": "node test/cli-test.mjs",
+    "test:coverage": "node test/coverage-test.mjs",
+    "test": "npm run typecheck && npm run build && npm run test:coverage && npm run test:release-core",
+    "dev:headless": "AEXUS_BOT_HEADLESS=1 electron-vite dev",
+    "test:headless": "node test/run-headless.mjs",
+    "serve": "node bin/agents serve",
+    "test:core": "node test/core-test.mjs",
+    "test:ui": "node test/ui-test.mjs",
+    "test:service": "node test/service-test.mjs",
+    "test:workspaces": "node test/workspace-test.mjs",
+    "build:plugins": "node scripts/build-plugins.mjs",
+    "test:plugins": "node test/plugin-test.mjs && node test/plugin-workspace-location-test.mjs",
+    "test:plugin-ui": "node test/plugin-ui-test.mjs",
+    "test:plugin-live": "node test/plugin-live-test.mjs",
+    "test:plugin-sandbox": "node test/plugin-sandbox-test.cjs",
+    "test:modes": "node test/modes-test.mjs",
+    "test:modes-ui": "node test/modes-ui-test.mjs",
+    "test:directory-repair": "node test/directory-repair-test.mjs",
+    "test:managed": "node test/managed-directories-test.mjs",
+    "test:navigation-ui": "node test/navigation-ui-test.mjs",
+    "test:preferences": "node test/preferences-plugin-ui-test.mjs",
+    "build:icon": "node scripts/build-icon.mjs",
+    "test:interactions": "npm run test:team-seating",
+    "test:employee-lifecycle": "node test/creation-contract-test.mjs && node test/creation-form-ui-test.mjs && node test/employee-remove-workspace-ui-test.mjs && npm run test:bulk-edit",
+    "test:team-lifecycle": "node test/creation-contract-test.mjs && node test/team-lifecycle-ui-test.mjs",
+    "test:team-appearance": "node test/team-appearance-ui-test.mjs && node test/team-header-ui-test.mjs",
+    "test:remote": "python3 -m unittest discover -s Modules/Tunnel/tests -v && node test/remote-terminal-test.mjs && node test/workbench-ui-test.mjs",
+    "test:ssh": "node test/ssh-integration-test.mjs",
+    "test:cli-foundation": "node test/cli-foundation-test.mjs",
+    "test:cloud-teams": "node test/remote-terminal-test.mjs && node test/cloud-migration-test.mjs && node test/workbench-ui-test.mjs",
+    "test:cloud-live": "node test/cloud-host-live-test.mjs",
+    "test:native-execution": "node test/native-execution-test.mjs",
+    "install:mac": "node scripts/install-app.mjs",
+    "test:install": "node test/install-test.mjs",
+    "test:startup": "node test/startup-recovery-test.mjs",
+    "test:plugin-windows": "node test/plugin-window-cli-test.mjs && node test/plugin-window-ui-test.mjs",
+    "test:engine-controls": "node test/engine-controls-test.mjs && node test/engine-controls-ui-test.mjs",
+    "test:employee-features": "node test/employee-clone-test.mjs && node test/approval-stream-test.mjs && node test/employee-features-ui-test.mjs",
+    "test:native-clone": "node test/native-claude-clone-test.mjs && node test/native-execution-test.mjs",
+    "test:pets-ui": "node test/pet-catalog-ui-test.mjs",
+    "test:office-boundaries": "node test/office-boundaries-test.mjs",
+    "test:cloud-hook": "node test/cloud-hook-runtime-test.mjs",
+    "test:cloud-safety-live": "node test/cloud-safety-live-test.mjs",
+    "test:model-catalog": "node test/model-catalog-test.mjs",
+    "test:model-catalog-ui": "node test/model-catalog-ui-test.mjs",
+    "docs:managers": "node scripts/sync-manager-docs.mjs",
+    "test:manager-docs": "node scripts/sync-manager-docs.mjs --check && node test/manager-cli-test.mjs && node test/manager-agent-test.mjs && node test/manager-claude-test.mjs",
+    "test:canvas-stability": "node test/canvas-stability-test.mjs",
+    "test:cloud-hosts": "node test/cloud-hosts-test.mjs && node test/cloud-host-health-test.mjs && node test/cloud-hosts-ui-test.mjs",
+    "test:library": "node test/library-core-test.mjs && node test/library-ui-test.mjs && node test/library-ui-test.mjs --web",
+    "test:cloud-native": "python3 -m unittest Modules/Tunnel/tests/test_agent_process.py && node test/cloud-native-worker-test.mjs && node test/cloud-native-worker-ui-test.mjs",
+    "test:work-scope": "node test/work-scope-startup-test.mjs",
+    "test:cli-utf8": "node test/cli-utf8-test.mjs",
+    "test:transfers": "node test/transfers-test.mjs",
+    "test:shared-ui": "node test/shared-ui-test.mjs",
+    "test:team-views": "node test/team-views-test.mjs && node test/team-views-ui-test.mjs",
+    "test:management": "node test/management-test.mjs && node test/management-provenance-test.mjs && node test/team-removal-permissions-test.mjs && node test/management-state-test.mjs && node test/management-activity-test.mjs && npm run test:governor && node test/agent-isolation-test.mjs && node test/management-ui-test.mjs && node test/isolated-desktop-test.mjs && node test/management-layout-test.mjs && node test/manager-bootstrap-state-test.mjs",
+    "test:management-live": "node test/management-remote-live-test.mjs",
+    "test:management-layout": "node test/management-layout-test.mjs",
+    "test:manager-bootstrap": "node test/manager-bootstrap-engine-test.mjs codex build && node test/manager-bootstrap-engine-test.mjs codex work && node test/manager-bootstrap-engine-test.mjs claude build && node test/manager-bootstrap-engine-test.mjs claude work",
+    "test:manager-acceptance-live": "node test/manager-acceptance-live-test.mjs",
+    "test:initialization": "node test/employee-pristine-test.mjs && node test/creation-form-ui-test.mjs",
+    "test:image-paste": "node test/image-paste-ui-test.mjs && python3 -m unittest Modules/Tunnel/tests/test_workspace_images.py",
+    "test:initialization-engines": "node test/employee-initialization-engine-test.mjs codex build && node test/employee-initialization-engine-test.mjs codex work && node test/employee-initialization-engine-test.mjs claude build && node test/employee-initialization-engine-test.mjs claude work",
+    "test:engine-models": "node test/engine-models-test.mjs",
+    "test:office-layout": "npm run test:team-seating",
+    "test:reply-receipts": "node test/reply-receipts-test.mjs && node test/layout-unread-ui-test.mjs",
+    "test:room-resize": "npm run test:team-seating",
+    "test:manager-authority": "npm run test:governor",
+    "test:governor": "node test/governor-test.mjs && node test/governor-migration-test.mjs && node test/governor-ui-test.mjs",
+    "test:employee-remove-workspace": "node test/employee-remove-workspace-test.mjs && node test/employee-remove-workspace-remote-test.mjs && node test/employee-remove-workspace-ui-test.mjs && python3 -m unittest Modules/Tunnel/tests/test_workspace_removal.py",
+    "test:chat-scroll": "node test/chat-scroll-ui-test.mjs",
+    "test:remote-employee-cli": "node test/remote-employee-cli-test.mjs && node test/manager-local-only-ui-test.mjs",
+    "test:cloud-local-init-live": "node test/cloud-local-initialization-live-test.mjs",
+    "test:mixed-teams": "node test/mixed-team-management-test.mjs && node test/management-test.mjs && node test/management-ui-test.mjs",
+    "test:mixed-teams-live": "node test/mixed-team-management-live-test.mjs",
+    "test:connector-segments": "node test/connector-segments-test.mjs && node test/connector-segments-api-test.mjs && node test/connector-segments-ui-test.mjs",
+    "test:connectors": "node test/connector-api-test.mjs && node test/connector-routing-test.mjs && node test/connector-ui-test.mjs",
+    "test:cross-team": "node test/cross-team-routing-test.mjs && node test/cross-team-ui-test.mjs",
+    "test:task-view": "node test/task-view-test.mjs && node test/task-view-claude-test.mjs",
+    "test:bulk-edit": "node test/bulk-removal-test.mjs && node test/bulk-removal-remote-test.mjs && node test/bulk-edit-ui-test.mjs",
+    "test:governor-removal-live": "node test/governor-removal-live-test.mjs",
+    "test:governor-os-teams": "node test/governor-os-teams-test.mjs",
+    "test:governor-os-teams-live": "node test/governor-os-teams-live-test.mjs",
+    "test:performance": "node test/performance-core-test.mjs && node test/performance-ui-test.mjs",
+    "setup": "node scripts/setup.mjs",
+    "build:server": "node scripts/build-server.mjs",
+    "build:web": "vite build --config vite.web.config.ts",
+    "web": "node bin/agents serve --web",
+    "build:plugins:release": "node scripts/build-plugins.mjs --release",
+    "test:legacy": "npm run build:plugins && npm run typecheck && npm run build && npm run test:coverage && npm run test:cli-foundation && npm run test:engine-controls && npm run test:employee-features && npm run test:plugins && npm run test:cloud-hosts && npm run test:plugin-windows && node test/cloud-migration-test.mjs && npm run test:core && npm run test:workspaces && npm run test:service && npm run test:managed && npm run test:navigation-ui && npm run test:preferences && npm run test:interactions && npm run test:employee-lifecycle && npm run test:team-lifecycle && npm run test:team-appearance && npm run test:team-views && npm run test:remote && npm run test:cloud-native && npm run test:headless && npm run test:ui && npm run test:manager-docs && npm run test:management && npm run test:initialization && npm run test:image-paste && npm run test:office-layout && npm run test:reply-receipts",
+    "test:release-core": "node scripts/run-tests.mjs core",
+    "test:release-ui": "node scripts/run-tests.mjs ui",
+    "test:release-engines": "node scripts/run-tests.mjs engines",
+    "test:web": "node test/web-server-test.mjs && node test/web-ui-test.mjs",
+    "test:foundation": "node test/release-foundation-test.mjs",
+    "release:source": "node scripts/package-source.mjs",
+    "release:check": "node scripts/release-check.mjs",
+    "release:server": "node scripts/package-server.mjs",
+    "dist:mac": "node scripts/package-desktop.mjs --mac",
+    "dist:win": "node scripts/package-desktop.mjs --win",
+    "dist:linux": "node scripts/package-desktop.mjs --linux",
+    "maintainer:engine-downloads": "node scripts/update-engine-downloads.mjs",
+    "test:cloud-workbench": "node test/cloud-workbench-test.mjs && node test/cloud-workbench-ui-test.mjs",
+    "test:cloud-performance": "node test/cloud-workbench-performance-test.mjs",
+    "test:cloud-robustness": "node test/terminal-output-test.mjs && node test/terminal-wait-cancel-test.mjs && node test/cloud-terminal-stress-test.mjs && node test/cloud-connection-lifecycle-test.mjs",
+    "test:slimming": "node scripts/sync-manager-docs.mjs --check && node test/cli-contract-test.mjs && node test/architecture-boundaries-test.mjs && node test/slimming-domains-test.mjs && node test/message-index-test.mjs && node test/message-index-worker-test.mjs && node test/slimming-read-model-test.mjs && node test/api-documents-test.mjs && node test/slimming-performance-test.mjs",
+    "test:native-workers": "node test/worker-conversation-core-test.mjs && node test/worker-removal-core-test.mjs && node test/worker-protocols-core-test.mjs && node test/worker-conversation-ui-test.mjs && node test/worker-conversation-ui-test.mjs --web",
+    "test:channel-feeds": "node test/channel-fetch-api-test.mjs && node test/channel-fetch-native-test.mjs && node test/platform-channel-ui-test.mjs",
+    "test:channel-downloads": "node test/channel-download-library-test.mjs --desktop && node test/channel-download-library-test.mjs",
+    "test:team-board": "node test/team-board-core-test.mjs && node test/team-board-ui-test.mjs && node test/team-board-ui-test.mjs --web",
+    "test:deepseek-harness": "node test/deepseek-harness-core-test.mjs && node test/deepseek-harness-native-test.mjs && node test/deepseek-harness-ui-test.mjs && node test/deepseek-harness-ui-test.mjs --web",
+    "test:characters-fit": "node test/characters-fit-ui-test.mjs && node test/characters-fit-ui-test.mjs --web",
+    "test:product-polish": "node test/web-workspace-stability-test.mjs && node test/work-drafts-core-test.mjs && node test/theme-picker-ui-test.mjs && node test/product-polish-ui-test.mjs && node test/product-polish-ui-test.mjs --web",
+    "test:worker-reliability": "node test/worker-conversation-core-test.mjs && node test/worker-removal-core-test.mjs && node test/worker-protocols-core-test.mjs && node test/worker-conversation-ui-test.mjs && node test/worker-conversation-ui-test.mjs --web",
+    "test:surface-exit": "node test/surface-exit-ui-test.mjs && node test/surface-exit-ui-test.mjs --web",
+    "test:creation-retry": "node test/team-creation-atomic-test.mjs && node test/employee-creation-retry-test.mjs && node test/group-creation-retry-test.mjs",
+    "test:workspace-reconnect": "node test/workspace-reconnect-ui-test.mjs",
+    "test:worker-native-codex": "node test/worker-native-codex-ui-test.mjs",
+    "test:workspace-recovery": "node test/workspace-reconnect-ui-test.mjs && node test/web-client-tabs-ui-test.mjs && node test/workbench-terminal-recovery-ui-test.mjs && node test/team-subview-scope-ui-test.mjs",
+    "test:team-seating": "node test/team-grid-core-test.mjs && node test/team-seating-core-test.mjs && node test/team-grid-ui-test.mjs && node test/team-grid-ui-test.mjs --web",
+    "test:workspace-panels": "node test/workspace-panels-ui-test.mjs && node test/workspace-panels-ui-test.mjs --web",
+    "test:board-categories": "node test/board-categories-core-test.mjs && node test/board-categories-ui-test.mjs && node test/board-categories-ui-test.mjs --web",
+    "test:team-grid": "node test/team-grid-core-test.mjs && node test/team-seating-core-test.mjs && node test/team-grid-ui-test.mjs && node test/team-grid-ui-test.mjs --web",
+    "test:task-queue": "node test/task-queue-ui-test.mjs && node test/task-queue-ui-test.mjs --web",
+    "test:scrollbars": "node test/scrollbar-visibility-ui-test.mjs && node test/scrollbar-visibility-ui-test.mjs --web",
+    "test:worker-native-harness": "node test/worker-native-harness-test.mjs",
+    "test:board-directory": "node test/board-directory-tabs-ui-test.mjs && node test/board-directory-tabs-ui-test.mjs --web",
+    "test:group-collaboration": "node test/group-collaboration-core-test.mjs && node test/group-rebuild-ui-test.mjs && node test/group-rebuild-ui-test.mjs --web",
+    "test:worker-workbench": "node test/worker-workbench-core-test.mjs && node test/worker-workbench-ui-test.mjs && node test/worker-workbench-ui-test.mjs --web",
+    "test:desktop-quit": "node test/desktop-quit-ui-test.mjs",
+    "test:employee-input": "node test/employee-input-performance-ui-test.mjs && node test/employee-input-performance-ui-test.mjs --board && node test/worker-input-performance-ui-test.mjs",
+    "test:disclosure-navigation": "node test/navigation-sequencing-core-test.mjs && node test/disclosure-navigation-core-test.mjs && node test/disclosure-navigation-ui-test.mjs && node test/disclosure-navigation-ui-test.mjs --web",
+    "test:channel-interactions": "node test/channel-interactions-ui-test.mjs && node test/channel-interactions-ui-test.mjs --web && node test/channel-source-filters-ui-test.mjs --web",
+    "test:group-files-reader": "node test/group-files-reader-core-test.mjs && node test/group-files-reader-ui-test.mjs && node test/group-files-reader-ui-test.mjs --web && node test/conversation-files-core-test.mjs",
+    "test:application-launcher": "node test/application-launcher-ui-test.mjs && node test/application-launcher-ui-test.mjs --web",
+    "test:group-storage": "node test/group-storage-naming-core-test.mjs && node test/group-storage-core-test.mjs && node test/group-storage-ui-test.mjs && node test/group-storage-ui-test.mjs --web",
+    "test:concurrency": "node test/snapshot-wire-test.mjs && node test/snapshot-transport-core-test.mjs && node test/atomic-json-cache-test.mjs && node test/store-read-performance-test.mjs && node test/concurrent-streaming-performance-test.mjs",
+    "test:bot-local-hosts": "node test/bot-local-hosts-core-test.mjs && node test/bot-local-hosts-native-test.mjs",
+    "test:message-workspaces": "node test/group-file-rename-core-test.mjs && node test/message-workspaces-ui-test.mjs && node test/message-workspaces-ui-test.mjs --web",
+    "test:bot-management": "node test/bot-management-wire-test.mjs && node test/bot-management-core-test.mjs && node test/bot-management-ui-test.mjs && node test/bot-management-ui-test.mjs --web",
+    "test:agent-context": "node test/agent-context-runtime-test.mjs && node test/agent-context-process-test.mjs && node test/api-documents-test.mjs"
+  },
+  "build": {
+    "appId": "com.aexusbot.app",
+    "productName": "Aexus Bot",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "out/**/*",
+      "resources/preview-worker/**/*",
+      "package.json",
+      "bin/**/*",
+      "API.md",
+      "docs/managers/**/*",
+      "PLUGIN_SPEC.md",
+      "README.md",
+      "examples/plugin-starter/**/*",
+      "THIRD_PARTY_NOTICES.md",
+      "licenses/**/*",
+      "src/renderer/src/assets/engines/**/*",
+      "AGENTS.md",
+      "ENGINE_CAPABILITIES.md",
+      "ARCHITECTURE.md",
+      "PERMISSIONS.md",
+      "LICENSE",
+      "NOTICE",
+      "LICENSING.md",
+      "SECURITY.md",
+      "docs/DEPLOYMENT.md",
+      "docs/CHANNELS.md",
+      "docs/KNOWLEDGE_CHANNELS.md",
+      "docs/LIBRARY.md",
+      "docs/CHATS_API.md",
+      "docs/CHANNEL_FILTERS.md",
+      "engine-downloads.json",
+      "docs/CONVERSATION_WORKSPACES.md",
+      "docs/SECRETARY_API_PARITY.md",
+      "docs/SCHEDULER.md",
+      "docs/CONVERSATION_CONTROLS.md",
+      "docs/MESSAGE_COLLABORATION.md",
+      "docs/MESSAGE_EXPERIENCE.md",
+      "docs/MESSAGE_MEDIA.md",
+      "docs/MAGAZINE_READING.md",
+      "docs/AGENT_CONTEXT.md",
+      "docs/AVATARS.md",
+      "docs/BOT_WORKERS.md",
+      "docs/VISUAL_AND_STORAGE_API.md",
+      "docs/FILES_WORKBENCH.md",
+      "docs/releases/0.57.0.zh-CN.md",
+      "docs/releases/0.58.0.zh-CN.md",
+      "docs/GROUP_COLLABORATION.md"
+    ],
+    "mac": {
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "arm64"
+          ]
+        },
+        {
+          "target": "zip",
+          "arch": [
+            "arm64"
+          ]
+        }
+      ],
+      "category": "public.app-category.developer-tools",
+      "identity": null,
+      "icon": "build/icon.icns",
+      "extendInfo": {
+        "NSMicrophoneUsageDescription": "仅在你点击录音后使用麦克风。Recording starts only when you choose to record.",
+        "NSCameraUsageDescription": "允许网页聊天在你同意后使用摄像头。"
+      },
+      "entitlements": "build/entitlements.mac.plist",
+      "entitlementsInherit": "build/entitlements.mac.plist"
+    },
+    "extraResources": [
+      {
+        "from": "build/DISTRIBUTION.json",
+        "to": "DISTRIBUTION.json"
+      },
+      {
+        "from": "build/plugins",
+        "to": "plugins",
+        "filter": [
+          "**/*"
+        ]
+      },
+      {
+        "from": "build/cli",
+        "to": "cli"
+      },
+      {
+        "from": "resources/chrome-extension",
+        "to": "chrome-extension",
+        "filter": [
+          "**/*"
+        ]
+      },
+      {
+        "from": "resources/news-briefing",
+        "to": "news-briefing",
+        "filter": ["render.py", "README.md"]
+      },
+      {
+        "from": "Modules/Tunnel",
+        "to": "Modules/Tunnel",
+        "filter": [
+          "*.py",
+          "README.md",
+          "profiles/*.example.json",
+          "windows/*.ps1",
+          "windows/*.cs"
+        ]
+      }
+    ],
+    "electronDist": "node_modules/electron/dist",
+    "asarUnpack": [
+      "resources/preview-worker/**/*",
+      "node_modules/@anthropic-ai/claude-agent-sdk-*/**/*",
+      "node_modules/node-pty/**/*",
+      "node_modules/@napi-rs/**/*",
+      "node_modules/pdfjs-dist/**/*",
+      "node_modules/@lingo-reader/**/*",
+      "node_modules/fflate/**/*"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "build/icon.ico"
+    },
+    "linux": {
+      "target": [
+        "AppImage",
+        "deb"
+      ],
+      "category": "Development",
+      "icon": "build/icon.png"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true
+    }
+  },
+  "dependencies": {
+    "@js-temporal/polyfill": "^0.5.1",
+    "@lingo-reader/mobi-parser": "0.4.6",
+    "@napi-rs/canvas": "0.1.100",
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/xterm": "^6.0.0",
+    "ajv": "8.20.0",
+    "cross-spawn": "7.0.6",
+    "fflate": "0.8.3",
+    "iconv-lite": "0.6.3",
+    "jsdom": "26.1.0",
+    "jszip": "^3.10.1",
+    "katex": "0.18.9",
+    "mammoth": "1.12.3",
+    "marked": "15.0.12",
+    "pdfjs-dist": "5.4.624",
+    "react": "^19.1.1",
+    "react-dom": "^19.1.1",
+    "react-markdown": "^10.1.0",
+    "remark-gfm": "^4.0.1",
+    "remark-parse": "11.0.0",
+    "remark-rehype": "11.1.2",
+    "sanitize-html": "2.18.2",
+    "smol-toml": "1.9.1",
+    "tar": "7.5.22",
+    "tiny-pinyin": "1.3.2",
+    "unified": "11.0.5",
+    "word-extractor": "1.0.4",
+    "ws": "^8.21.3",
+    "yaml": "2.9.1",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@anthropic-ai/claude-agent-sdk": "^0.3.272",
+    "@playwright/test": "^1.58.2",
+    "@tanstack/react-virtual": "3.14.13",
+    "@types/cross-spawn": "^6.0.6",
+    "@types/node": "^24.3.0",
+    "@types/react": "^19.1.10",
+    "@types/react-dom": "^19.1.7",
+    "@types/ws": "^8.18.1",
+    "@vitejs/plugin-react": "^5.0.0",
+    "electron": "44.11.3",
+    "electron-builder": "^26.15.3",
+    "electron-vite": "^4.0.0",
+    "emojibase-data": "17.0.0",
+    "esbuild": "0.25.12",
+    "highlight.js": "11.12.0",
+    "lucide-react": "^0.577.0",
+    "pdf-lib": "1.17.1",
+    "remark-math": "6.0.0",
+    "sharp": "0.35.5",
+    "typescript": "^5.9.2",
+    "vite": "^7.1.5"
+  },
+  "overrides": {
+    "minimatch@>=7 <11.0.1": "11.0.1",
+    "katex": "$katex"
+  },
+  "bin": {
+    "agents": "./bin/agents",
+    "anexus": "./bin/anexus",
+    "avalon": "./bin/avalon",
+    "aexus-bot": "./bin/aexus-bot"
+  },
+  "optionalDependencies": {
+    "node-pty": "1.1.0"
+  },
+  "license": "GPL-3.0-only",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "keywords": [
+    "agents",
+    "codex",
+    "claude-agent",
+    "cli",
+    "self-hosted",
+    "electron"
+  ],
+  "homepage": "https://github.com/Daijunfan/Aexus-Bot",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Daijunfan/Aexus-Bot.git"
+  }
+}

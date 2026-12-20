@@ -1,0 +1,63 @@
+{
+  "date": "2026-11-07",
+  "application": "Aexus Bot",
+  "passed": true,
+  "changes": [
+    "Compact single-line calendar entries with time, title and assignee.",
+    "Fixed-height date cells with independent vertical scrolling; all returned entries are rendered.",
+    "Deterministic muted task colors; recurring occurrences keep their task color.",
+    "Day agenda and schedule details remain accessible.",
+    "Grouped date/employee lookups avoid repeated full-list filtering."
+  ],
+  "metrics": {
+    "height": 148,
+    "rowHeight": 23,
+    "scrollHeight": 651,
+    "clientHeight": 107,
+    "visibleRows": 4,
+    "scrollbar": 4,
+    "colors": [
+      "#aa617b",
+      "#358b7b",
+      "#a6753d",
+      "#708447",
+      "#5579b8",
+      "#8c6bb0"
+    ],
+    "rowWrap": false,
+    "overflowX": false
+  },
+  "validation": {
+    "web": true,
+    "hiddenMac": true,
+    "installedMac": true,
+    "installedThumbDrag": true,
+    "headlessWebThumbDrag": "not exercised; native Electron drag, Web wheel/keyboard verified",
+    "sameDayEvents": 25,
+    "neighborScrollUnchanged": true,
+    "dateHeaderPinned": true,
+    "keyboardScroll": true,
+    "bottomEntryOpensCorrectTask": true,
+    "dayAgendaRetained": true,
+    "lightAndDark": true,
+    "schedulesUnchanged": true,
+    "typecheck": true,
+    "languageCoverage": true,
+    "calendarErrorLoadingRecovery": true,
+    "modelCalls": 0,
+    "emptyDatesPermitOuterMonthScroll": true
+  },
+  "installation": {
+    "passed": true,
+    "employeesPreserved": 8,
+    "schedulesPreserved": 5,
+    "nativeConfigurationsPreserved": 11,
+    "nativeSessionsAndWorkspacesPreserved": true,
+    "runtimeRestored": true,
+    "asarSha256": "b4d173424e0153cfedd8a6b37c04f1f9bef74b5c273fa2e941d9080b15cddc72"
+  },
+  "untestedPlatforms": [
+    "Windows desktop",
+    "Linux deployment"
+  ]
+}

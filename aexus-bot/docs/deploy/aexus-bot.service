@@ -1,0 +1,31 @@
+# Example only: create an unprivileged agents account and adjust these paths.
+# Install a verified server candidate and configure authentication before enabling.
+[Unit]
+Description=Aexus Bot Core
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=agents
+Group=agents
+WorkingDirectory=/opt/aexus-bot
+Environment=NODE_ENV=production
+Environment=AEXUS_BOT_HOME=/var/lib/aexus-bot
+Environment=AEXUS_BOT_PROJECTS=/var/lib/aexus-bot-projects
+Environment=AEXUS_BOT_SHARED_DIR=/var/lib/aexus-bot/shared
+# Native engines and their child tools inherit this account's available PATH.
+Environment=PATH=/home/agents/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/node /opt/aexus-bot/bin/agents serve --web --host 127.0.0.1 --port 5151
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=90
+KillMode=control-group
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+# Keep the authenticated listener private. Put HTTPS in front or use SSH -L.
+# This service-account separation is not a per-employee security sandbox.
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,16 @@
+{
+  "version": "0.58.1",
+  "platform": "darwin",
+  "arch": "arm64",
+  "candidate": true,
+  "plugins": [],
+  "pendingReviews": [
+    "official-pet-art",
+    "fate-fan-art",
+    "channel-platform-brand-marks",
+    "titan-fan-art",
+    "hunter-fan-art",
+    "demon-slayer-fan-art",
+    "garden-of-sinners-fan-art"
+  ]
+}

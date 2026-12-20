@@ -1,0 +1,19 @@
+@layer views {
+:is(.rich-message-text, .chats-markdown) .rich-math {
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  white-space: nowrap;
+  overflow-wrap: normal;
+  word-break: normal;
+  overscroll-behavior-x: contain;
+  direction: ltr;
+}
+:is(.rich-message-text, .chats-markdown) .rich-math-inline { display: inline-block; vertical-align: middle; padding: 2px 0; }
+:is(.rich-message-text, .chats-markdown) .rich-math-block { display: block; margin: .8em 0; padding: 6px 2px; }
+:is(.rich-message-text, .chats-markdown) .rich-math .katex { font-size: 1.1em; white-space: nowrap; }
+:is(.rich-message-text, .chats-markdown) .rich-math .text { white-space: nowrap; word-break: normal; overflow-wrap: normal; }
+:is(.rich-message-text, .chats-markdown) .rich-math .katex-error { display: inline-block; white-space: pre; }
+:is(.rich-message-text, .chats-markdown) .rich-math .katex-display { margin: 0; }
+:is(.rich-message-text, .chats-markdown) .rich-math .katex-display > .katex { text-align: left; }
+}

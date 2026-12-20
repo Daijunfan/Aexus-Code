@@ -1,0 +1,25 @@
+@layer views {
+.group-advanced-settings{display:grid;gap:16px}
+.group-advanced-settings>p{margin:0;color:var(--fg-dim);line-height:1.6}
+.group-advanced-settings fieldset{display:grid;gap:7px;min-width:0;margin:0;padding:0;border:0}
+.group-advanced-settings legend{padding:0;margin-bottom:7px;font-size:13px;font-weight:650;color:var(--fg)}
+.group-advanced-settings label{display:flex;align-items:flex-start;gap:10px;padding:10px 12px;border:1px solid var(--border-soft);border-radius:10px;background:var(--bg);cursor:pointer}
+.group-advanced-settings label:has(input:checked){border-color:color-mix(in srgb,var(--accent) 55%,var(--border));background:color-mix(in srgb,var(--accent) 7%,var(--bg-elev))}
+.group-advanced-settings label:has(input:focus-visible){outline:2px solid var(--accent);outline-offset:1px}
+.group-advanced-settings label span{display:grid;gap:2px;min-width:0}
+.group-advanced-settings label strong{font-size:12px;color:var(--fg);font-weight:650}
+.group-advanced-settings label small{font-size:11px;line-height:1.5;color:var(--fg-dim)}
+.group-advanced-settings label input{flex:none;margin:2px 0 0;accent-color:var(--accent)}
+.group-advanced-settings fieldset:disabled label{cursor:default}
+.group-advanced-settings fieldset>button{justify-self:start;margin-top:2px}
+.group-audience-note{display:flex;align-items:center;gap:5px;padding:0 3px 5px;color:var(--fg-dim);font-size:11px;line-height:1.4}
+.group-policy-switches > label{display:flex;align-items:center;justify-content:space-between;gap:16px}
+.group-policy-switches > label > span{flex:1 1 auto;min-width:0}
+.group-policy-switches > label > .app-select,
+.group-policy-switches > label > select{flex:0 0 auto;width:150px}
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])) .message-workspace.conversation-controls-dialog .message-workspace-navigation.conversation-control-tabs{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;gap:4px}
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])) .message-workspace.conversation-controls-dialog .message-workspace-navigation.conversation-control-tabs::-webkit-scrollbar{display:none}
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])) .message-workspace.conversation-controls-dialog .message-workspace-navigation.conversation-control-tabs>button{flex:0 0 auto;white-space:nowrap}
+.conversation-controls-dialog .conversation-control-body button.conversation-member-identity{border:0;border-radius:6px;background:transparent;padding:2px 4px;min-height:0;text-align:left;color:var(--fg)}
+.conversation-controls-dialog .conversation-control-body button.conversation-member-identity:hover:enabled{border-color:transparent;background:var(--bg-hover);color:var(--fg)}
+}

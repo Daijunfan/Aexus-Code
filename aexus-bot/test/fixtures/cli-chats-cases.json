@@ -1,0 +1,142 @@
+[
+  { "args": ["chats", "reply-document", "character", "--round-id", "round", "--file-id", "Story.docx"], "expected": { "cmd": "chats.reply-document", "args": { "id": "character", "roundId": "round", "fileId": "Story.docx" } } },
+  { "args": ["chats", "claude-accounts"], "expected": { "cmd": "chats.claude-accounts", "args": {} } },
+  { "args": ["chats", "create", "--name", "Claude", "--provider-id", "claude_code", "--account-id", "bac"], "expected": { "cmd": "chats.create", "args": { "name": "Claude", "providerId": "claude_code", "accountId": "bac" } } },
+  {
+    "args": ["chats", "status"],
+    "expected": { "cmd": "chats.status", "args": {} }
+  },
+  {
+    "args": ["chats", "sync", "--provider-id", "chatgpt"],
+    "expected": { "cmd": "chats.sync", "args": { "providerId": "chatgpt" } }
+  },
+  {
+    "args": ["chats", "connect-devtools", "--port", "9222"],
+    "expected": { "cmd": "chats.connect-devtools", "args": { "port": 9222 } }
+  },
+  {
+    "args": ["chats", "providers", "--refresh"],
+    "expected": { "cmd": "chats.providers", "args": { "refresh": true } }
+  },
+  {
+    "args": ["chats", "list", "--provider-id", "gemini"],
+    "expected": { "cmd": "chats.list", "args": { "providerId": "gemini" } }
+  },
+  {
+    "args": ["chats", "get", "cc_1"],
+    "expected": { "cmd": "chats.get", "args": { "id": "cc_1" } }
+  },
+  {
+    "args": ["chats", "create", "--name", "Researcher", "--provider-id", "chatgpt", "--model", "gpt-5", "--tools", "[\"think\",\"web_search\"]"],
+    "expected": {
+      "cmd": "chats.create",
+      "args": {
+        "name": "Researcher",
+        "providerId": "chatgpt",
+        "model": "gpt-5",
+        "tools": ["think", "web_search"]
+      }
+    }
+  },
+  {
+    "args": ["chats", "update", "cc_1", "--name", "Renamed", "--model", "gpt-5-mini"],
+    "expected": {
+      "cmd": "chats.update",
+      "args": { "id": "cc_1", "name": "Renamed", "model": "gpt-5-mini" }
+    }
+  },
+  {
+    "args": ["chats", "delete", "cc_1"],
+    "expected": { "cmd": "chats.delete", "args": { "id": "cc_1" } }
+  },
+  {
+    "args": ["chats", "new-chat", "cc_1", "--keep-history"],
+    "expected": { "cmd": "chats.new-chat", "args": { "id": "cc_1", "keepHistory": true } }
+  },
+  {
+    "args": ["chats", "fork", "cc_1", "--round-id", "cr_1", "--name", "Forked"],
+    "expected": {
+      "cmd": "chats.fork",
+      "args": { "id": "cc_1", "roundId": "cr_1", "name": "Forked" }
+    }
+  },
+  {
+    "args": ["chats", "send", "--characters", "[\"cc_1\",\"cc_2\"]", "--prompt", "Compare these approaches", "--new-chat", "--async"],
+    "expected": {
+      "cmd": "chats.send",
+      "args": {
+        "characterIds": ["cc_1", "cc_2"],
+        "prompt": "Compare these approaches",
+        "newChat": true,
+        "async": true
+      }
+    }
+  },
+  {
+    "args": ["chats", "send", "--characters", "[\"cc_1\"]", "--attachments", "[\"att_1\"]"],
+    "expected": {
+      "cmd": "chats.send",
+      "args": {
+        "characterIds": ["cc_1"],
+        "attachments": ["att_1"]
+      }
+    }
+  },
+  {
+    "args": ["chats", "follow", "crun_1"],
+    "expected": { "cmd": "chats.follow", "args": { "runId": "crun_1" } }
+  },
+  {
+    "args": ["chats", "stop", "--run-id", "crun_1", "--character-id", "cc_1"],
+    "expected": {
+      "cmd": "chats.stop",
+      "args": { "runId": "crun_1", "characterId": "cc_1" }
+    }
+  },
+  {
+    "args": ["chats", "history", "cc_1", "--limit", "10"],
+    "expected": { "cmd": "chats.history", "args": { "id": "cc_1", "limit": 10 } }
+  },
+  {
+    "args": ["chats", "models", "--provider-id", "chatgpt", "--refresh"],
+    "expected": {
+      "cmd": "chats.models",
+      "args": { "providerId": "chatgpt", "refresh": true }
+    }
+  },
+  {
+    "args": ["chats", "model-set", "cc_1", "gpt-5"],
+    "expected": {
+      "cmd": "chats.model-set",
+      "args": { "characterId": "cc_1", "model": "gpt-5" }
+    }
+  },
+  {
+    "args": ["chats", "tool-toggle", "cc_1", "think", "--enabled", "true"],
+    "expected": {
+      "cmd": "chats.tool-toggle",
+      "args": { "characterId": "cc_1", "tool": "think", "enabled": true }
+    }
+  },
+  {
+    "args": ["chats", "chrome-sessions", "chatgpt", "--refresh"],
+    "expected": {
+      "cmd": "chats.chrome-sessions",
+      "args": { "providerId": "chatgpt", "refresh": true }
+    }
+  },
+  {
+    "args": ["chats", "chrome-open", "chatgpt", "--url", "https://chatgpt.com/c/abc", "--name", "Imported"],
+    "expected": {
+      "cmd": "chats.chrome-open",
+      "args": { "providerId": "chatgpt", "url": "https://chatgpt.com/c/abc", "name": "Imported" }
+    }
+  },
+  {
+    "args": ["chats", "attachment-upload", "--name", "note.txt", "--data-base64", "aGVsbG8="],
+    "expected": {
+      "cmd": "chats.attachment-upload",
+      "args": { "name": "note.txt", "dataBase64": "aGVsbG8=" }
+    }
+  }
+]

@@ -1,0 +1,21 @@
+@layer views {
+.channel-profile-dialog:not(.message-workspace){position:relative;width:min(410px,calc(var(--aexus-vw, var(--web-vw, 100vw)) - 32px));box-sizing:border-box;padding:22px 20px 16px;border:1px solid var(--surface-border-subtle,var(--border-soft));border-radius:var(--radius-xl,20px);background:var(--surface-glass-strong,var(--bg-elev));backdrop-filter:blur(22px) saturate(165%);-webkit-backdrop-filter:blur(22px) saturate(165%);box-shadow:var(--shadow-modal),var(--surface-specular);color:var(--fg);text-align:center;max-height:calc(var(--aexus-vh, var(--web-vh, 100dvh)) - 40px);overflow:auto}
+.channel-profile-close{position:absolute;right:12px;top:12px;display:grid;place-items:center;width:30px;height:30px;border:0;border-radius:50%;color:var(--fg-dim);background:var(--bg-alt);cursor:pointer}
+.channel-profile-avatar{display:flex;align-items:center;justify-content:center;width:64px;height:64px;margin:2px auto 10px;border-radius:50%;overflow:hidden;background:color-mix(in srgb,var(--bg-alt) 78%,transparent);border:1px solid var(--surface-border-subtle,var(--border-soft));box-shadow:0 4px 14px rgba(15,23,42,.08)}
+.channel-profile-avatar>.channel-avatar,.channel-profile-avatar>.channel-local-image{width:64px;height:64px;border-radius:50%}
+.channel-profile-avatar img{width:100%;height:100%;object-fit:cover}
+.message-workspace.channel-profile-dialog .message-workspace-content{align-items:center;text-align:center;gap:8px}
+.message-workspace.channel-profile-dialog .channel-profile-avatar{margin:2px auto 6px;width:64px;height:64px}
+.message-workspace.channel-profile-dialog .message-workspace-content>h2,.channel-profile-dialog h2{font-size:18px;font-weight:650;letter-spacing:-.3px;line-height:1.35;margin:0;overflow-wrap:anywhere}
+.message-workspace.channel-profile-dialog .channel-profile-platform,.channel-profile-platform{margin:0;color:var(--fg-dim);font-size:11.5px;font-weight:500}
+.channel-profile-locator{margin:0 0 6px;padding:3px 9px;border-radius:999px;background:color-mix(in srgb,var(--bg-alt) 72%,transparent);border:1px solid var(--surface-border-subtle,var(--border-soft));color:var(--fg-dim);font-size:11px;font-family:var(--font-mono,ui-monospace,monospace);overflow-wrap:anywhere;max-width:100%}
+.message-workspace.channel-profile-dialog dl,.channel-profile-dialog dl{width:100%;text-align:left;margin:6px 0 2px;display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.message-workspace.channel-profile-dialog dl>div,.channel-profile-dialog dl>div{display:flex;flex-direction:column;align-items:flex-start;gap:4px;padding:10px 12px;border:1px solid var(--surface-border-subtle,var(--border-soft));border-radius:11px;background:color-mix(in srgb,var(--bg-alt) 68%,transparent);font-size:12px}
+.channel-profile-dialog dt{color:var(--fg-dim);font-size:11px;flex:none}
+.channel-profile-dialog dd{margin:0;text-align:left;font-weight:600;color:var(--fg);overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.channel-profile-dialog:not(.message-workspace) footer{display:flex;justify-content:center;flex-wrap:wrap;gap:8px}
+.channel-profile-dialog:not(.message-workspace) footer button{display:flex;align-items:center;justify-content:center;gap:6px;border:1px solid var(--surface-border-subtle,var(--border-soft));border-radius:10px;padding:7px 11px;background:var(--bg-alt);color:var(--fg);font:inherit;font-size:12px;cursor:pointer}
+.channel-profile-dialog:not(.message-workspace) button:hover{color:var(--accent);background:var(--bg-hover)}
+.channel-profile-dialog [role=alert]{color:var(--red);font-size:12px;margin:4px 0 0}
+@media(max-width:480px){.channel-profile-dialog dl{grid-template-columns:1fr}}
+}

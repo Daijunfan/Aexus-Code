@@ -1,0 +1,106 @@
+@layer views {
+/* Native Coding Agent engine marks render frameless: zero circles, plates, borders, shadows, or wobble animations. */
+.employee-portrait,
+.message-avatar,
+.message-list-avatar,
+.message-author-avatar,
+.message-author-avatar:has(.employee-portrait),
+.message-former-avatar,
+.message-contact-avatar,
+.message-header-avatar,
+.group-avatar-cell,
+.group-avatar.group-portrait-single,
+.group-avatar.group-portrait-grid,
+.bot-channel-chip-portrait,
+.library-folder-card .employee-portrait,
+.profile-portrait,
+.profile-portrait > .message-avatar,
+.dot-native-avatar,
+.board-engine-avatar,
+.board-roster-engine,
+.engine-avatar {
+  background: transparent !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  overflow: visible;
+}
+
+.message-list-avatar,
+.dot-native-avatar,
+.engine-avatar {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  isolation: isolate;
+}
+
+.message-list-avatar > .engine-mark,
+.dot-native-avatar > .engine-mark {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.dot-native-avatar {
+  width: 100%;
+  height: 100%;
+  color: var(--fg);
+}
+
+.message-list-avatar > .message-avatar {
+  width: 100% !important;
+  height: 100% !important;
+  min-width: 0 !important;
+  min-height: 0 !important;
+  max-width: 100% !important;
+  max-height: 100% !important;
+  border-radius: 0 !important;
+}
+
+.profile-portrait {
+  display: grid;
+  place-items: center;
+  cursor: default;
+}
+
+/* User profile avatar keeps circular crop for uploaded photos and default person icon. */
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])) .message-user-avatar:is([data-user-avatar=image],[data-user-avatar=default]) {
+  border-radius: 50%;
+}
+
+.message-sidebar .message-list-heading > .message-profile-open {
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+}
+
+.group-avatar:not(.group-portrait-single):not(.group-portrait-grid):not(.bot-group-avatar):not(.group-monogram) {
+  border-radius: 50%;
+}
+
+/* Official channel artwork retains its native shape when present. */
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])) .channel-avatar { border: 0; box-shadow: none; padding: 0; }
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])) .channel-avatar.channel-avatar:is([data-avatar-kind=brand],[data-avatar-kind=custom]) { border-radius: 0; background: transparent; border: 0; box-shadow: none; overflow: visible; }
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])) .channel-avatar.channel-avatar[data-avatar-kind=placeholder] { border-radius: 50%; }
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])) .channel-avatar[data-avatar-kind=photo] { border-radius: 50%; background: transparent; overflow: hidden; }
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])) .channel-avatar[data-avatar-kind=photo][data-platform=linkedin] { border-radius: 18%; }
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])) .channel-avatar[data-avatar-kind=photo] > .channel-identity-image { object-fit: cover; }
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])) .channel-avatar > .channel-brand-icon { pointer-events: none; object-fit: contain; max-width: none; max-height: none; }
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])) .channel-avatar[data-platform=linkedin] > .channel-brand-icon { border-radius: 18%; }
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])) .channel-avatar[data-platform=zhihu] > .channel-brand-icon { border-radius: 22.4%; }
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])) .channel-avatar > .channel-brand-x { width: 78%; height: 78%; background: var(--fg); mask-size: contain; mask-repeat: no-repeat; mask-position: center; }
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])) .channel-header-avatar:has(>.channel-avatar[data-avatar-kind=brand]) { border-radius: 0; overflow: visible; }
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])) .channel-author-avatar { background: transparent; border: 0; box-shadow: none; border-radius: 50%; }
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])) .channel-author-avatar > .channel-local-image { background: transparent; border-radius: inherit; }
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])) .channel-author-avatar > .channel-local-image img { object-fit: contain; }
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])) [data-platform=linkedin] .channel-author-avatar { border-radius: 18%; }
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])) :is(.channel-author-avatar,.channel-profile-avatar,.channel-profile-picture):is(:has(>.channel-avatar),:has(.employee-portrait)) { background: transparent; border: 0; border-radius: 0; box-shadow: none; overflow: visible; }
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])) .channel-source-avatar:is(:has(>.channel-avatar[data-avatar-kind=brand]),:has(>.bot-channel-chip-portrait)) { border-radius: 0; overflow: visible; }
+
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"]))[data-window-hidden=true] *,
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"]))[data-window-hidden=true] :before,
+:is(.aexus-bot-root, :root:not([data-aexus-embedded="true"]))[data-window-hidden=true] :after {
+  animation-play-state: paused !important;
+}
+}
