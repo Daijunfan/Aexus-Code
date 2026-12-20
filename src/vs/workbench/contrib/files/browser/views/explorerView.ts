@@ -6,6 +6,7 @@
 import * as nls from '../../../../../nls.js';
 import { URI } from '../../../../../base/common/uri.js';
 import { RunOnceScheduler, Sequencer } from '../../../../../base/common/async.js';
+import { ReentrancyBarrier } from '../../../../../base/common/controlFlow.js';
 import * as perf from '../../../../../base/common/performance.js';
 import { toAction, WorkbenchActionExecutedEvent, WorkbenchActionExecutedClassification } from '../../../../../base/common/actions.js';
 import { memoize } from '../../../../../base/common/decorators.js';
@@ -18,6 +19,7 @@ import { IConfigurationService, IConfigurationChangeEvent } from '../../../../..
 import { IKeybindingService } from '../../../../../platform/keybinding/common/keybinding.js';
 import { IInstantiationService, ServicesAccessor } from '../../../../../platform/instantiation/common/instantiation.js';
 import { IQuickInputService } from '../../../../../platform/quickinput/common/quickInput.js';
+import { IAdeProjectsService } from '../../../ade/common/ade.js';
 import { adeBi } from '../../../ade/common/adeLocalization.js';
 import { IProgressService, ProgressLocation } from '../../../../../platform/progress/common/progress.js';
 import { IContextMenuService } from '../../../../../platform/contextview/browser/contextView.js';
@@ -212,6 +214,7 @@ export class ExplorerView extends ViewPane implements IExplorerView {
 	private viewVisibleContextKey: IContextKey<boolean>;
 
 	private readonly setTreeInputSequencer = new Sequencer();
+	private readonly selectingFromTree = new ReentrancyBarrier();
 	private horizontalScrolling: boolean | undefined;
 
 	private dragHandler!: DelayedDragHandler;
@@ -252,6 +255,7 @@ export class ExplorerView extends ViewPane implements IExplorerView {
 		@IAccessibilityService private readonly accessibilityService: IAccessibilityService,
 		@IEnvironmentService private readonly environmentService: IEnvironmentService,
 		@IProjectNavigationService private readonly projectNavigationService: IProjectNavigationService,
+		@IAdeProjectsService private readonly adeProjects: IAdeProjectsService,
 	) {
 		super(options, keybindingService, contextMenuService, configurationService, contextKeyService, viewDescriptorService, instantiationService, openerService, themeService, hoverService);
 
@@ -512,19 +516,33 @@ export class ExplorerView extends ViewPane implements IExplorerView {
 		}
 	}
 
-	private async selectActiveFile(reveal = this._autoReveal): Promise<void> {
-		if (this._autoReveal) {
-			const activeFile = EditorResourceAccessor.getCanonicalUri(this.editorService.activeEditor, { supportSideBySide: SideBySideEditor.PRIMARY });
+	private syncProjectRootHighlight(projectUri: URI | undefined): void {
+		if (!projectUri || this.selectingFromTree.isOccupied) { return; }
+		const { extUri } = this.uriIdentityService;
+		if (!this.tree.getSelection().some(item => !extUri.isEqual(item.root.resource, projectUri))) { return; }
+		const root = this.explorerService.roots.find(item => extUri.isEqual(item.resource, projectUri));
+		if (root && this.tree.hasNode(root)) {
+			this.tree.setSelection([root]);
+		}
+	}
 
-			if (activeFile) {
-				const focus = this.tree.getFocus();
-				const selection = this.tree.getSelection();
-				if (focus.length === 1 && this.uriIdentityService.extUri.isEqual(focus[0].resource, activeFile) && selection.length === 1 && this.uriIdentityService.extUri.isEqual(selection[0].resource, activeFile)) {
-					// No action needed, active file is already focused and selected
-					return;
-				}
-				return this.explorerService.select(activeFile, reveal);
+	private async selectActiveFile(reveal = this._autoReveal): Promise<void> {
+		const active = this.editorService.activeEditor;
+		if (!active) { return; }
+		const activeFile = EditorResourceAccessor.getCanonicalUri(active, { supportSideBySide: SideBySideEditor.PRIMARY });
+		if (!activeFile || !this.contextService.getWorkspaceFolder(activeFile)) {
+			// Opening a session in the already selected project emits no project change.
+			this.syncProjectRootHighlight(this.projectNavigationService.selectedProject?.uri);
+			return;
+		}
+		if (this._autoReveal) {
+			const focus = this.tree.getFocus();
+			const selection = this.tree.getSelection();
+			if (focus.length === 1 && this.uriIdentityService.extUri.isEqual(focus[0].resource, activeFile) && selection.length === 1 && this.uriIdentityService.extUri.isEqual(selection[0].resource, activeFile)) {
+				// No action needed, active file is already focused and selected
+				return;
 			}
+			return this.explorerService.select(activeFile, reveal);
 		}
 	}
 
@@ -558,7 +576,7 @@ export class ExplorerView extends ViewPane implements IExplorerView {
 		const source = this.source = this.instantiationService.createInstance(ExplorerDataSource, this.filter, this.findProvider);
 		const sessions = this.instantiationService.invokeFunction(accessor => accessor.get(IAdeSessionsService));
 		const selected = (item: ExplorerItem) => this.tree.getSelection().includes(item) &&
-			(!this.projectNavigationService.followExplorerSelection || this.uriIdentityService.extUri.isEqual(this.projectNavigationService.selectedProject?.uri, item.resource));
+			this.uriIdentityService.extUri.isEqual(this.projectNavigationService.selectedProject?.uri, item.resource);
 		this.tree = this.instantiationService.createInstance(WorkbenchCompressibleAsyncDataTree<ExplorerItem | ExplorerItem[], ExplorerItem, FuzzyScore>, 'FileExplorer', container, new ExplorerDelegate(), new ExplorerCompressionDelegate(), [this.renderer],
 			source, {
 			compressionEnabled: isCompressionEnabled(),
@@ -644,12 +662,24 @@ export class ExplorerView extends ViewPane implements IExplorerView {
 			source.invalidateSessions();
 			refreshSessions.schedule();
 		}));
-		const follow = (item: ExplorerItem) => {
-			if (this.projectNavigationService.followExplorerSelection) {
-				this.projectNavigationService.selectProject(item.root.resource);
+		const follow = this.selectingFromTree.makeExclusiveOrSkip((item: ExplorerItem) => {
+			const project = item.root.resource;
+			this.projectNavigationService.selectProject(project);
+			this.adeProjects.selectProject(project);
+		});
+		this._register(this.projectNavigationService.onDidChangeSelectedProject(project => this.syncProjectRootHighlight(project?.uri)));
+		this._register(this.tree.onDidChangeFocus(e => {
+			this.onFocusChanged(e.elements);
+			const item = e.elements[0];
+			const event = e.browserEvent;
+			if (item && event && DOM.isKeyboardEvent(event) && !event.shiftKey && !event.metaKey && !event.ctrlKey) {
+				if (item.isRoot || this.tree.getSelection().some(selected => selected.root !== item.root)) {
+					// Forwarding the keyboard event would also open the selected item.
+					this.tree.setSelection([item]);
+				}
+				follow(item);
 			}
-		};
-		this._register(this.tree.onDidChangeFocus(e => this.onFocusChanged(e.elements)));
+		}));
 		this._register(this.tree.onDidChangeSelection(e => {
 			if (e.browserEvent && e.elements[0]) {
 				follow(e.elements[0]);

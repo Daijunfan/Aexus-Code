@@ -286,7 +286,7 @@ KeybindingsRegistry.registerCommandAndKeybindingRule({
 
 		// Focus down first
 		const previousFocus = widget.getFocus() ? widget.getFocus()[0] : undefined;
-		const fakeKeyboardEvent = new KeyboardEvent('keydown');
+		const fakeKeyboardEvent = new KeyboardEvent('keydown', { shiftKey: true });
 		widget.focusNext(typeof arg2 === 'number' ? arg2 : 1, false, fakeKeyboardEvent);
 
 		// Then adjust selection
@@ -316,7 +316,7 @@ KeybindingsRegistry.registerCommandAndKeybindingRule({
 
 		// Focus up first
 		const previousFocus = widget.getFocus() ? widget.getFocus()[0] : undefined;
-		const fakeKeyboardEvent = new KeyboardEvent('keydown');
+		const fakeKeyboardEvent = new KeyboardEvent('keydown', { shiftKey: true });
 		widget.focusPrevious(typeof arg2 === 'number' ? arg2 : 1, false, fakeKeyboardEvent);
 
 		// Then adjust selection

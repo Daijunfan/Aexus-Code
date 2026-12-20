@@ -27,7 +27,7 @@ import { KeyCode } from '../../../../base/common/keyCodes.js';
 import { DisposableStore } from '../../../../base/common/lifecycle.js';
 import { clamp } from '../../../../base/common/numbers.js';
 import { isMacintosh } from '../../../../base/common/platform.js';
-import { basename } from '../../../../base/common/resources.js';
+import { basename, isEqual } from '../../../../base/common/resources.js';
 import Severity from '../../../../base/common/severity.js';
 import { ThemeIcon } from '../../../../base/common/themables.js';
 import { URI } from '../../../../base/common/uri.js';
@@ -62,6 +62,7 @@ import { IViewDescriptorService } from '../../../common/views.js';
 import { IEditorService } from '../../../services/editor/common/editorService.js';
 import { ChatEditorInput } from '../../chat/browser/widgetHosts/editor/chatEditorInput.js';
 import { IChatService, IChatModelReference } from '../../chat/common/chatService/chatService.js';
+import { IProjectNavigationService } from '../../files/browser/projectNavigationService.js';
 import {
 	ADE_ACTIVE_SESSIONS_VIEW_ID,
 	ADE_CLOUD_HOSTS_MANAGE_COMMAND_ID,
@@ -75,6 +76,7 @@ import { IAdeEngine, IAdeEngineSession, IAdeSessionsService, openAgentSessionInE
 
 const LOCAL_HOST_ID = 'local';
 const STORAGE_KEY_MONITORED_HOSTS = 'aexus.ade.activeSessions.monitoredHosts.v2';
+const STORAGE_KEY_TAB = 'aexus.ade.activeSessions.tab';
 const STORAGE_KEY_ORDER = 'aexus.ade.globalSessionOrder.v1';
 // Earlier versions implicitly locked every session into manual order after
 // one drag. Start in chronological order but retain the saved ranks.
@@ -520,6 +522,7 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 	private readonly usageTracker: AdeProjectContextUsageTracker | undefined;
 
 	private readonly adeProjects: IAdeProjectsService | undefined;
+	private readonly projectNavigation: IProjectNavigationService | undefined;
 	private readonly adeSessions: IAdeSessionsService | undefined;
 	private readonly cloudHosts: IAdeCloudHostBackendService | undefined;
 	private readonly chatService: IChatService | undefined;
@@ -591,6 +594,7 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 		super(options, keybindingService, contextMenuService, configurationService, contextKeyService, viewDescriptorService, instantiationService, openerService, themeService, hoverService);
 
 		this.adeProjects = tryGetService(instantiationService, IAdeProjectsService);
+		this.projectNavigation = tryGetService(instantiationService, IProjectNavigationService);
 		this.adeSessions = tryGetService(instantiationService, IAdeSessionsService);
 		this.cloudHosts = tryGetService(instantiationService, IAdeCloudHostBackendService);
 		this.chatService = tryGetService(instantiationService, IChatService);
@@ -1066,7 +1070,7 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 
 		this.updateHostsBarLabel();
 		if (this.projectPane) {
-			this.showProject();
+			this.showList(this.storageService?.get(STORAGE_KEY_TAB, StorageScope.WORKSPACE) !== 'all');
 			return;
 		}
 		this.rebuildAndRender();
@@ -1171,7 +1175,8 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 		}
 		// 1. Resolve target project folder (default selected project, or let user pick from all projects)
 		const projects = this.adeProjects?.projects ?? [];
-		let targetProject: IAdeProject | undefined = this.adeProjects?.selectedProject;
+		const selected = this.projectNavigation?.selectedProject?.uri;
+		let targetProject = projects.find(p => isEqual(p.uri, selected)) ?? this.adeProjects?.selectedProject;
 		if (projects.length > 1) {
 			type ProjPick = IQuickPickItem & { readonly project: IAdeProject };
 			const picks: ProjPick[] = projects.map(p => ({
@@ -1182,6 +1187,7 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 			}));
 			const chosenProj = await this.quickInputService.pick(picks, {
 				anchor: this.listArea, anchorPosition: 'inside',
+				activeItem: picks.find(p => isEqual(p.project.uri, targetProject?.uri)),
 				title: localize('adeNewSessionPickProjectTitle', "New Agent Session — Select Project"),
 				placeHolder: localize('adeNewSessionPickProjectPh', "Choose a project"),
 				matchOnDescription: true,
@@ -2041,11 +2047,13 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 	private setProjectActive(active: boolean): void {
 		if (this.projectArea) { this.projectArea.hidden = !active; }
 		this.projectButton?.setAttribute('aria-pressed', String(active));
-		this.projectPane?.setProjectActive(active);
 		this.projectPane?.setVisible(active && this.isBodyVisible());
 	}
 
 	private showList(project: boolean, filter?: SessionFilter): void {
+		if (this.projectPane) {
+			this.storageService?.store(STORAGE_KEY_TAB, project ? 'project' : 'all', StorageScope.WORKSPACE, StorageTarget.MACHINE);
+		}
 		this.rememberSecretaryDraft();
 		if (filter) {
 			this.activeFilter = filter;
@@ -2170,6 +2178,10 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 	}
 
 	private async openSession(entry: IAdeEngineSession): Promise<void> {
+		if (this.projectNavigation?.focusedProject && !isEqual(this.projectNavigation.focusedProject.uri, entry.projectUri)) {
+			this.projectNavigation.goHome();
+		}
+		this.projectNavigation?.selectProject(entry.projectUri);
 		this.adeProjects?.selectProject(entry.projectUri);
 		const owner = entry.taskId && entry.parentResource;
 		const target = owner ? this.allEntries.find(row => row.key === owner.toString()) ?? { resource: owner, label: entry.projectUri.path.split('/').pop() || entry.label } : entry;

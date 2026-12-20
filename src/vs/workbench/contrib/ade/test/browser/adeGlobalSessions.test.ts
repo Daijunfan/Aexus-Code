@@ -1,3 +1,8 @@
+/*---------------------------------------------------------------------------------------------
+ *  Copyright (c) Microsoft Corporation. All rights reserved.
+ *  Licensed under the MIT License. See License.txt in the project root for license information.
+ *--------------------------------------------------------------------------------------------*/
+
 import assert from 'assert';
 import sinon from 'sinon';
 import { $, append } from '../../../../../base/browser/dom.js';
@@ -7,13 +12,18 @@ import { mock } from '../../../../../base/test/common/mock.js';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
 import { IAdeCloudHostBackendService } from '../../../../../platform/ade/common/adeCloudHosts.js';
 import { CommandsRegistry, ICommandService } from '../../../../../platform/commands/common/commands.js';
+import { IQuickInputService } from '../../../../../platform/quickinput/common/quickInput.js';
 import { IStorageService, StorageScope, StorageTarget } from '../../../../../platform/storage/common/storage.js';
+import { testWorkspace } from '../../../../../platform/workspace/test/common/testWorkspace.js';
 import { IViewContainerModel, IViewDescriptorService, ViewContainer, ViewContainerLocation } from '../../../../common/views.js';
 import { IEditorService } from '../../../../services/editor/common/editorService.js';
 import { IViewsService } from '../../../../services/views/common/viewsService.js';
 import { workbenchInstantiationService } from '../../../../test/browser/workbenchTestServices.js';
+import { TestContextService } from '../../../../test/common/workbenchTestServices.js';
 import { ChatEditorInput } from '../../../chat/browser/widgetHosts/editor/chatEditorInput.js';
 import { IChatService } from '../../../chat/common/chatService/chatService.js';
+import { IProjectNavigationService, ProjectNavigationService } from '../../../files/browser/projectNavigationService.js';
+import { IdeSessionsViewPane } from '../../../workbenchMode/browser/ideSessionsView.js';
 import { AdeActiveSessionsViewPane } from '../../browser/adeActiveSessionsView.js';
 import '../../browser/adeControl.js';
 import { IAdeSessionsService } from '../../browser/adeSessionsService.js';
@@ -23,15 +33,20 @@ suite('ADE global sessions', () => {
 	const store = ensureNoDisposablesAreLeakedInTestSuite();
 
 	test('keeps all projects visible, separates activity and preserves manual order within a filter', async () => {
-		const inst = workbenchInstantiationService(undefined, store);
+		const alpha = URI.file('/qa/Alpha');
+		const beta = URI.file('/qa/Beta');
+		const inst = workbenchInstantiationService({ contextService: () => new TestContextService(testWorkspace(alpha, beta)) }, store);
 		const projects = inst.get(IAdeProjectsService);
-		const alpha = projects.registerProject(URI.file('/qa/Alpha')).uri;
-		const beta = projects.registerProject(URI.file('/qa/Beta')).uri;
+		const storage = inst.get(IStorageService);
+		storage.store('aexus.ide.selectedProject', beta.toString(), StorageScope.WORKSPACE, StorageTarget.MACHINE);
+		const navigation = store.add(inst.createInstance(ProjectNavigationService));
+		inst.stub(IProjectNavigationService, navigation);
 		const entries = [alpha, beta, alpha, beta, alpha].map((projectUri, i) => ({
 			projectUri, resource: URI.parse('aexus-codex:/qa-' + i), engineId: 'aexus-codex', label: 'Test ' + i, updated: i,
 		}));
 		const [running, waiting, inactive, another, last] = entries.map(e => e.resource.toString());
 		inst.stub(IAdeSessionsService, {
+			getEngines: async () => [],
 			onDidChangeEngines: Event.None, onDidChangeSessions: Event.None, getIcon: () => undefined,
 			getEngineName: () => 'Codex', fastLocalScan: async () => entries.slice(1), catalog: async () => entries.slice(1),
 			getLiveStatus: async () => ({
@@ -51,6 +66,10 @@ suite('ADE global sessions', () => {
 			}(),
 		});
 		class TestPane extends AdeActiveSessionsViewPane {
+			protected override createProjectPane() {
+				return this._register(inst.createInstance(IdeSessionsViewPane, { id: this.id, title: 'Sessions' }));
+			}
+
 			renderInto(parent: HTMLElement) {
 				this.renderBody(parent);
 				this.layoutBody(480, 340);
@@ -59,13 +78,16 @@ suite('ADE global sessions', () => {
 		const host = append(document.body, $('.monaco-workbench'));
 		host.style.cssText = 'position:fixed;top:0;left:0;z-index:10000;width:340px;height:480px;';
 		store.add({ dispose: () => host.remove() });
-		async function mount() {
+		function mount() {
 			const pane = store.add(inst.createInstance(TestPane, { id: ADE_ACTIVE_SESSIONS_VIEW_ID, title: 'Sessions' }));
 			pane.renderInto(host);
-			await pane.refreshAll();
 			return pane;
 		}
-		const pane = await mount();
+		const pane = mount();
+		assert.strictEqual(pane.currentTab, 'project');
+		host.querySelector<HTMLElement>('.ade-session-tabs .codicon-layers')!.click();
+		assert.strictEqual(pane.currentTab, 'all');
+		await pane.refreshAll();
 		const open = sinon.spy(inst.get(IEditorService), 'openEditor');
 		store.add({ dispose: () => open.restore() });
 		// Focus reveals the same controls as a mouse hover. The time and
@@ -81,6 +103,17 @@ suite('ADE global sessions', () => {
 		entries[0].updated = 0;
 		await pane.refreshAll();
 		assert.deepStrictEqual(pane.visibleSessions, [last, another, inactive, waiting, running]);
+		// On restore only IDE remembers Beta. The picker must prefer it without changing ADE on cancel.
+		assert.strictEqual(projects.selectedProject?.uri.toString(), alpha.toString());
+		let suggestedProject: URI | undefined;
+		inst.stub(IQuickInputService, 'pick', async (_items: unknown, options: { activeItem?: { project: { uri: URI } } }) => {
+			suggestedProject = options.activeItem?.project.uri;
+			return undefined;
+		});
+		await pane.startNewSessionInteractive();
+		assert.strictEqual(suggestedProject?.toString(), beta.toString());
+		assert.strictEqual(projects.selectedProject?.uri.toString(), alpha.toString());
+		navigation.enterProject(beta);
 		projects.selectProject(beta);
 		assert.strictEqual(pane.visibleSessions.length, 5);
 		for (const [filter, key] of [['running', running], ['idle', waiting], ['idle', inactive]] as const) {
@@ -93,7 +126,8 @@ suite('ADE global sessions', () => {
 				return [rect.x, rect.y, rect.width, rect.height];
 			});
 			assert.strictEqual(card.querySelector('.codicon-go-to-file'), null);
-			assert.strictEqual(card.querySelectorAll('.ade-as-row-btn').length, key === inactive ? 1 : 2);
+			assert.strictEqual(card.querySelectorAll('.ade-as-row-btn').length, 2);
+			assert.ok(card.querySelector(key === inactive ? '.is-delete' : '.is-stop'));
 			const rest = layout();
 			row.classList.add('focused');
 			assert.deepStrictEqual(layout(), rest);
@@ -127,15 +161,21 @@ suite('ADE global sessions', () => {
 		const input = open.firstCall.args[0];
 		assert.ok(input instanceof ChatEditorInput);
 		assert.strictEqual(input.sessionResource?.toString(), inactive);
+		assert.strictEqual(navigation.selectedProject?.uri.toString(), alpha.toString());
 		assert.strictEqual(projects.selectedProject?.uri.toString(), alpha.toString());
 		assert.strictEqual(pane.currentSession, undefined);
 		assert.ok(!host.querySelector<HTMLElement>('.ade-as-list-host')!.hidden);
+		navigation.selectProject(beta);
 		pane.dispose();
 		host.replaceChildren();
+		inst.stub(IProjectNavigationService, store.add(inst.createInstance(ProjectNavigationService)));
 		const filterKey = 'aexus.ade.activeSessions.categories.v1';
-		const storage = inst.get(IStorageService);
 		storage.store(filterKey, ['idle', { name: 'Review', keys: [running, inactive] }, 'running'], StorageScope.PROFILE, StorageTarget.MACHINE);
-		const restored = await mount();
+		const restored = mount();
+		assert.strictEqual(restored.currentTab, 'all');
+		assert.strictEqual(host.querySelector('.ade-project-tab-name')?.textContent, 'Beta');
+		assert.strictEqual(host.querySelector('.ade-project-tab')?.getAttribute('aria-pressed'), 'false');
+		await restored.refreshAll();
 		assert.strictEqual(restored.getGroupMode(), 'manual');
 		const category = host.querySelector<HTMLButtonElement>('[data-tier="category"]')!;
 		category.click();

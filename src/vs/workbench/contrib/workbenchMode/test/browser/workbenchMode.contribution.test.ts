@@ -28,7 +28,7 @@ import { ExtensionIdentifier } from '../../../../../platform/extensions/common/e
 import { getSelectionKeyboardEvent, IListService, ListService, WorkbenchList } from '../../../../../platform/list/browser/listService.js';
 import { IQuickInputService, IQuickPickItem, QuickPickInput } from '../../../../../platform/quickinput/common/quickInput.js';
 import { Registry } from '../../../../../platform/registry/common/platform.js';
-import { IStorageService, StorageScope } from '../../../../../platform/storage/common/storage.js';
+import { IStorageService, StorageScope, StorageTarget } from '../../../../../platform/storage/common/storage.js';
 import { IWorkspaceContextService, toWorkspaceFolder } from '../../../../../platform/workspace/common/workspace.js';
 import { Workspace } from '../../../../../platform/workspace/test/common/testWorkspace.js';
 import { IPaneComposite } from '../../../../common/panecomposite.js';
@@ -43,6 +43,7 @@ import { AexusWorkViewContext } from '../../../../services/workView/common/workV
 import { IWorkbenchModeService, WorkbenchMode, WorkbenchModeContext } from '../../../../services/workbenchMode/common/workbenchMode.js';
 import { workbenchInstantiationService } from '../../../../test/browser/workbenchTestServices.js';
 import { AdeProjectsService } from '../../../ade/browser/adeProjectsService.js';
+import { projectIconKey } from '../../../ade/browser/adeProjectIcon.js';
 import { ADE_INSPECTOR_CONTAINER_ID, buildAdeEmployeeSessionUri, IAdeProjectsService } from '../../../ade/common/ade.js';
 import { IAdeEngine, IAdeEngineSession, IAdeSessionsService } from '../../../ade/browser/adeSessionsService.js';
 import { IAdeCloudHostBackendService } from '../../../../../platform/ade/common/adeCloudHosts.js';
@@ -320,6 +321,7 @@ suite('Plugin sidebar project context', () => {
 		subject.projects.bindCodingAgentProject('anthropic.claude-code');
 		subject.showPlugin('anthropic.claude-code');
 		await subject.selectProject(beta);
+		assert.strictEqual(subject.ade.selectedProject?.uri.toString(), beta.toString());
 		assert.deepStrictEqual({
 			label: subject.label(),
 			focused: subject.projects.focusedProject?.name,
@@ -329,6 +331,9 @@ suite('Plugin sidebar project context', () => {
 			focused: 'Beta',
 			bindings: [['openai.chatgpt', alpha.toString()], ['anthropic.claude-code', beta.toString()]],
 		});
+		subject.projects.goHome();
+		await subject.selectProject(alpha);
+		assert.strictEqual(subject.ade.selectedProject?.uri.toString(), alpha.toString());
 	});
 
 	test('canceling a project choice preserves the current context', async () => {
@@ -1143,8 +1148,13 @@ suite('IDE Pure-Native Cloud Sessions panel', () => {
 		assert.strictEqual(openedContainers.includes(IDE_SESSIONS_CONTAINER_ID), true);
 
 		// Explicit OpenIdeSessionsAction unhides AuxiliaryBar and opens IDE_SESSIONS_CONTAINER_ID
+		const ade = store.add(instantiation.createInstance(AdeProjectsService));
+		instantiation.stub(IAdeProjectsService, ade);
+		projects.enterProject(localFolder);
 		auxHidden = true;
 		await instantiation.invokeFunction(CommandsRegistry.getCommand(IDE_OPEN_SESSIONS_COMMAND_ID)!.handler, cloudFolder);
+		assert.strictEqual(projects.selectedProject?.uri.toString(), cloudFolder.toString());
+		assert.strictEqual(ade.selectedProject?.uri.toString(), cloudFolder.toString());
 		assert.strictEqual(auxHidden, false);
 		assert.strictEqual(activeAuxId, IDE_SESSIONS_CONTAINER_ID);
 
@@ -1552,14 +1562,25 @@ suite('IDE Pure-Native Cloud Sessions panel', () => {
 			[resA1.toString()],
 		);
 
-		// 2. Switch to cloudB, then back to cloudA with a gated probe -> cloudA MUST render in 0ms from SWR before probe finishes, AND list() starts in parallel with probe!
+		// All projects and Secretary hide the project body but keep its tab mounted.
+		const button = host.querySelector<HTMLButtonElement>('.ade-project-tab')!;
+		const icon = 'data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg"/>';
+		instantiation.get(IStorageService).store(projectIconKey(cloudB), icon, StorageScope.PROFILE, StorageTarget.MACHINE);
+		const scans = listCalls;
 		projects.selectProject(cloudB);
-		await pane.refreshSessions(false);
+		assert.strictEqual(button.textContent, 'proj-b');
+		assert.strictEqual(button.title, 'gpu-fast:/srv/proj-b');
+		assert.strictEqual(button.querySelector('img')?.getAttribute('src'), icon);
+		assert.strictEqual(pane.isBodyVisible(), false);
+		assert.strictEqual(listCalls, scans);
+		pane.setVisible(true);
+		await timeout(0);
 		assert.deepStrictEqual(
 			[...host.querySelectorAll<HTMLElement>('.aexus-ide-session-row')].map(el => el.getAttribute('data-ide-session-resource')),
 			[resB1.toString()],
 		);
 
+		// 2. Switch back to cloudA with a gated probe and render from SWR before it finishes.
 		currentASessions = [
 			{ engineId: 'aexus-claude', resource: resA2, projectUri: cloudA, label: 'Revalidated Cloud Session A2', updated: 3000 },
 			{ engineId: 'aexus-claude', resource: resA1, projectUri: cloudA, label: 'Cached Cloud Session A1', updated: 1000 },

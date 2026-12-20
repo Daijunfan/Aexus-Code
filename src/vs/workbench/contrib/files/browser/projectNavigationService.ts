@@ -19,7 +19,6 @@ export const ProjectForwardContext = new RawContextKey<boolean>('aexusIdeProject
 export const IProjectNavigationService = createDecorator<IProjectNavigationService>('projectNavigationService');
 
 export interface IProjectNavigationService {
-	followExplorerSelection: boolean;
 	showsSessions(resource: URI): boolean;
 	setShowSessions(resource: URI, show: boolean): void;
 	readonly onDidChangeContents: Event<URI>;
@@ -43,7 +42,6 @@ export interface IProjectNavigationService {
 
 export class ProjectNavigationService extends Disposable implements IProjectNavigationService {
 	declare readonly _serviceBrand: undefined;
-	followExplorerSelection = true;
 	private readonly contentsEmitter = this._register(new Emitter<URI>());
 	readonly onDidChangeContents = this.contentsEmitter.event;
 

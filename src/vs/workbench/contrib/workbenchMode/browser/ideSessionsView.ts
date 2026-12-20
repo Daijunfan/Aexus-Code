@@ -931,6 +931,7 @@ export class IdeSessionsViewPane extends ViewPane {
 			this.renamingSessionKey = undefined;
 			if (!this.isBodyVisible()) {
 				this.projectRefreshDirty = true;
+				this.renderProjectBanner();
 				return;
 			}
 			this.projectRefreshDirty = false;
@@ -1513,10 +1514,6 @@ export class IdeSessionsViewPane extends ViewPane {
 			this.allSessions = sessions;
 			this.renderSessionList(this.sessionList?.scrollTop);
 		}
-	}
-
-	setProjectActive(active: boolean): void {
-		this.projectNavigation.followExplorerSelection = active;
 	}
 
 	mountProject(container: HTMLElement, header: HTMLElement): void {

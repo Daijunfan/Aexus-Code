@@ -615,7 +615,7 @@ CommandsRegistry.registerCommand('aexus.ade.control', async (accessor, args: str
 				case 'open':
 					// Keep accepting the former 'right' argument from existing scripts.
 					if (second && second !== 'main' && second !== 'right') { throw new Error('Expected main'); }
-					if (navigation.followExplorerSelection) { select(entry.projectUri); }
+					select(entry.projectUri);
 					await openAgentSessionInEditor(factory, editors, entry, sessions);
 					if (editorResource(editors.activeEditor) !== key && !editors.editors.some(editor => editorResource(editor) === key)) {
 						throw new Error(`No editor opened for session ${key}.`);

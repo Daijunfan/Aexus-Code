@@ -14,7 +14,7 @@ import { TestConfigurationService } from '../../../../../platform/configuration/
 import { IWorkspaceContextService, WorkspaceFolder } from '../../../../../platform/workspace/common/workspace.js';
 import { Workspace } from '../../../../../platform/workspace/test/common/testWorkspace.js';
 import { IPathService } from '../../../../services/path/common/pathService.js';
-import { IWorkbenchModeService } from '../../../../services/workbenchMode/common/workbenchMode.js';
+import { IWorkbenchModeService, WorkbenchMode } from '../../../../services/workbenchMode/common/workbenchMode.js';
 import { workbenchInstantiationService } from '../../../../test/browser/workbenchTestServices.js';
 import { AdeProjectsService } from '../../../ade/browser/adeProjectsService.js';
 import { IAdeEditorService, IAdeProjectsService } from '../../../ade/common/ade.js';
@@ -38,6 +38,9 @@ suite('Project terminal targets', () => {
 
 	function setup(customHosts: readonly IAdeCloudHost[] = []) {
 		const services = workbenchInstantiationService(undefined, store);
+		// The production mode is fixed to IDE. Exercise both terminal resolvers here.
+		let mode: WorkbenchMode = 'ide';
+		services.stub(IWorkbenchModeService, { get mode() { return mode; }, setMode: value => { mode = value; }, onDidChangeMode: Event.None });
 		const workspace = new Workspace('terminals', ['Alpha', 'Beta'].map((name, index) => new WorkspaceFolder({ uri: URI.file(`/projects/${name}`), name, index })));
 		services.stub(IWorkspaceContextService, { getWorkspace: () => workspace, onDidChangeWorkspaceFolders: Event.None });
 		const hostsChanged = store.add(new Emitter<void>());
@@ -66,6 +69,9 @@ suite('Project terminal targets', () => {
 		const { terminals, ide, ade, modes } = setup();
 		ide.selectProject(URI.file('/projects/Alpha'));
 		const initial = terminals.getLaunchConfig(terminals.currentProject!);
+		ide.selectProject(URI.file('/projects/Beta/src/file.ts'));
+		assert.strictEqual(terminals.currentProject?.uri.path, '/projects/Beta');
+		ide.selectProject(URI.file('/projects/Alpha'));
 		ade.selectProject(URI.file('/projects/Beta/src/file.ts'));
 		modes.setMode('ade');
 		const selectedAde = terminals.currentProject!;

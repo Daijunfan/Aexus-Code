@@ -1396,6 +1396,7 @@ registerAction2(class SelectPluginProjectAction extends Action2 {
 		} else {
 			projects.selectProject(pick.uri);
 		}
+		adeProjects.selectProject(pick.uri);
 		const owner = getActivePluginOwner(descriptors, panes);
 		if (owner && extensions.extensions.some(extension => ExtensionIdentifier.equals(extension.identifier, owner) && isCodingAgentExtension(extension))) {
 			projects.bindCodingAgentProject(ExtensionIdentifier.toKey(owner));
@@ -1475,7 +1476,11 @@ registerAction2(class OpenIdeSessionsAction extends Action2 {
 		const projects = accessor.get(IProjectNavigationService);
 		const targetUri = URI.isUri(resource) ? resource : undefined;
 		if (targetUri) {
+			if (projects.focusedProject && !projectUrisEqual(projects.focusedProject.uri, targetUri)) {
+				projects.goHome();
+			}
 			projects.selectProject(targetUri);
+			accessor.get(IAdeProjectsService).selectProject(targetUri);
 		}
 		layoutService.setPartHidden(false, Parts.AUXILIARYBAR_PART);
 		await viewsService.openViewContainer(IDE_SESSIONS_CONTAINER_ID, true);

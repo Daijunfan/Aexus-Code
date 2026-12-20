@@ -4,6 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import assert from 'assert';
+import '../../../../browser/actions/listCommands.js';
 import '../../browser/media/explorerviewlet.css';
 import '../../../ade/browser/media/adeSidebarDeck.css';
 import { ElementsDragAndDropData, NativeDragAndDropData } from '../../../../../base/browser/ui/list/listView.js';
@@ -13,7 +14,10 @@ import { Emitter, Event } from '../../../../../base/common/event.js';
 import { ThemeIcon } from '../../../../../base/common/themables.js';
 import { ensureNoDisposablesAreLeakedInTestSuite, toResource } from '../../../../../base/test/common/utils.js';
 import { ExplorerItem } from '../../common/explorerModel.js';
+import { LexicographicOptions, SortOrder } from '../../common/files.js';
 import { IAdeSessionsService } from '../../../ade/browser/adeSessionsService.js';
+import { IAdeProjectsService } from '../../../ade/common/ade.js';
+import { IProjectTerminalService } from '../../../terminal/browser/projectTerminalService.js';
 import { ADE_SESSION_TREE_KEY, AdeSessionSelection, AdeSessionTree } from '../../../ade/browser/adeSessionTree.js';
 import { IStorageService, StorageScope, StorageTarget } from '../../../../../platform/storage/common/storage.js';
 import { IUriIdentityService } from '../../../../../platform/uriIdentity/common/uriIdentity.js';
@@ -26,20 +30,23 @@ import * as dom from '../../../../../base/browser/dom.js';
 import { DisposableStore, toDisposable } from '../../../../../base/common/lifecycle.js';
 import { provideDecorations } from '../../browser/views/explorerDecorationsProvider.js';
 import { TestConfigurationService } from '../../../../../platform/configuration/test/common/testConfigurationService.js';
-import { NullFilesConfigurationService, TestFileService } from '../../../../test/common/workbenchTestServices.js';
-import { TestEnvironmentService, workbenchInstantiationService } from '../../../../test/browser/workbenchTestServices.js';
+import { NullFilesConfigurationService, TestContextService, TestFileService } from '../../../../test/common/workbenchTestServices.js';
+import { TestEditorInput, TestEditorService, TestEnvironmentService, workbenchInstantiationService } from '../../../../test/browser/workbenchTestServices.js';
 import { URI } from '../../../../../base/common/uri.js';
 import { IWorkspace, IWorkspaceContextService, WorkbenchState } from '../../../../../platform/workspace/common/workspace.js';
+import { testWorkspace } from '../../../../../platform/workspace/test/common/testWorkspace.js';
 import { joinPath } from '../../../../../base/common/resources.js';
 import { mock } from '../../../../../base/test/common/mock.js';
 import { FuzzyScore } from '../../../../../base/common/filters.js';
 import { IClipboardService } from '../../../../../platform/clipboard/common/clipboardService.js';
+import { CommandsRegistry } from '../../../../../platform/commands/common/commands.js';
 import { TestClipboardService } from '../../../../../platform/clipboard/test/common/testClipboardService.js';
 import { IContextMenuMenuDelegate, IContextMenuService } from '../../../../../platform/contextview/browser/contextView.js';
-import { WorkbenchCompressibleAsyncDataTree } from '../../../../../platform/list/browser/listService.js';
+import { IListService, WorkbenchCompressibleAsyncDataTree } from '../../../../../platform/list/browser/listService.js';
 import { IOpenerService } from '../../../../../platform/opener/common/opener.js';
 import { IViewDescriptorService, ViewContainerLocation } from '../../../../common/views.js';
 import { IEditorResolverService } from '../../../../services/editor/common/editorResolverService.js';
+import { IEditorService } from '../../../../services/editor/common/editorService.js';
 import { IExplorerService } from '../../browser/files.js';
 import { ResourceLabels } from '../../../../browser/labels.js';
 import { hasKey } from '../../../../../base/common/types.js';
@@ -79,14 +86,16 @@ suite('Files - ExplorerView', () => {
 		assert.deepStrictEqual(getContext([], [s3, s1, s4], true, noNavigationController), [s3, s1, s4]);
 	});
 
-	async function sessionExplorer() {
+	async function sessionExplorer(...projects: URI[]) {
 		const inst = workbenchInstantiationService({
+			contextService: () => new TestContextService(projects.length ? testWorkspace(...projects) : undefined),
 			configurationService: () => new TestConfigurationService({ workbench: { tree: { renderIndentGuides: 'always' } }, explorer: {
 				autoReveal: false, compactFolders: true, enableDragAndDrop: true, expandSingleFolderWorkspaces: true,
 				fileNesting: { enabled: false }, decorations: { colors: true, badges: true },
 			} }),
 		}, ds);
-		const root = new ExplorerItem(inst.get(IWorkspaceContextService).getWorkspace().folders[0].uri, fileService, configService, NullFilesConfigurationService, undefined, true);
+		const roots = inst.get(IWorkspaceContextService).getWorkspace().folders.map(folder => new ExplorerItem(folder.uri, fileService, configService, NullFilesConfigurationService, undefined, true));
+		const [root] = roots;
 		inst.get(IProjectNavigationService).setShowSessions(root.resource, true);
 		const entries = ['parent', 'child', 'leaf', 'second', 'secondChild'].map(label => ({
 			label, resource: URI.parse('aexus-pi:/' + label), projectUri: root.resource, engineId: 'aexus-pi', running: label === 'child',
@@ -104,6 +113,8 @@ suite('Files - ExplorerView', () => {
 		const menu: string[] = [];
 		const engines = ds.add(new Emitter<void>());
 		const changed = ds.add(new Emitter<void>());
+		const editorChanged = ds.add(new Emitter<void>());
+		inst.stub(IEditorService, 'onDidActiveEditorChange', editorChanged.event);
 		let icon: URI | ThemeIcon = URI.file('/icons/light.svg');
 		const setIcon = (value: URI | ThemeIcon) => { icon = value; engines.fire(); };
 		inst.stub(IAdeSessionsService, {
@@ -112,7 +123,8 @@ suite('Files - ExplorerView', () => {
 			openNativeEditor: async (_engine, _project, target) => { opened.push(target!.resource.toString()); return true; },
 		});
 		inst.stub(IExplorerService, {
-			roots: [root], registerView: () => { }, findClosest: () => root, findClosestRoot: () => root,
+			roots, registerView: () => { }, findClosest: () => root, findClosestRoot: () => root,
+			sortOrderConfiguration: { sortOrder: SortOrder.Default, lexicographicOptions: LexicographicOptions.Default, reverse: false },
 			isEditable: () => false, getEditable: () => undefined, getEditableData: () => undefined, isCut: () => false,
 		});
 		inst.stub(IViewDescriptorService, { onDidChangeLocation: Event.None, getViewLocationById: () => ViewContainerLocation.Sidebar });
@@ -136,14 +148,114 @@ suite('Files - ExplorerView', () => {
 		await view.setTreeInput();
 		const first = () => tree.getNode(root).children[0].element as SessionExplorerItem;
 		const row = (name: string) => container.querySelector<HTMLElement>(`.explorer-session[title="${name}"]`)!;
-		const click = async (name: string, detail = 1) => {
+		const click = async (name: string | HTMLElement, detail = 1) => {
 			for (const type of ['mousedown', 'mouseup', 'click', ...(detail === 2 ? ['dblclick'] : [])]) {
-				row(name).dispatchEvent(new MouseEvent(type, { bubbles: true, detail, view: dom.getWindow(container) }));
+				const target = typeof name === 'string' ? row(name) : name;
+				target.dispatchEvent(new MouseEvent(type, { bubbles: true, detail, view: dom.getWindow(container) }));
 			}
 			await timeout(0);
 		};
-		return { inst, view, tree, root, first, row, outline, opened, menu, parent, leaf, second, setIcon, changed, click, catalogs: () => catalogs, snapshot: () => storage.get(ADE_SESSION_TREE_KEY, StorageScope.PROFILE) };
+		return { inst, view, tree, container, roots, root, first, row, outline, opened, menu, parent, leaf, second, setIcon, changed, editorChanged, click, catalogs: () => catalogs, snapshot: () => storage.get(ADE_SESSION_TREE_KEY, StorageScope.PROFILE) };
 	}
+
+	test('Explorer selects the project for sessions and new terminals without a visible Sessions pane', async () => {
+		const { inst, tree, container, roots: [alpha, beta], click } = await sessionExplorer(URI.file('/Alpha'), URI.file('/Beta'));
+		const navigation = inst.get(IProjectNavigationService);
+		const ade = inst.get(IAdeProjectsService);
+		const terminals = inst.get(IProjectTerminalService);
+		const assertSelected = (project: ExplorerItem) => {
+			assert.strictEqual(navigation.selectedProject?.uri.toString(), project.resource.toString());
+			assert.strictEqual(ade.selectedProject?.uri.toString(), project.resource.toString());
+			assert.strictEqual(terminals.currentProject?.uri.toString(), project.resource.toString());
+		};
+		const rootRow = () => container.querySelector<HTMLElement>('.project-root')!;
+		tree.setSelection([beta], new KeyboardEvent('keydown'));
+		assertSelected(beta);
+		await click(rootRow());
+		assertSelected(alpha);
+		assert.ok(tree.isCollapsed(alpha), 'first click only selects');
+		ade.selectProject(beta.resource);
+		await click(rootRow());
+		assertSelected(alpha);
+		assert.ok(!tree.isCollapsed(alpha), 'second click expands');
+		tree.setFocus([beta], new KeyboardEvent('keydown', { key: 'ArrowDown' }));
+		assertSelected(beta);
+		await click('leaf');
+		assertSelected(alpha);
+	});
+
+	test('external project changes replace a stale highlight without opening, focusing or expanding a root', async () => {
+		const { inst, tree, container, roots: [alpha, beta], click } = await sessionExplorer(URI.file('/Alpha'), URI.file('/Beta'));
+		const navigation = inst.get(IProjectNavigationService);
+		navigation.selectProject(beta.resource);
+		assert.deepStrictEqual(tree.getSelection(), []);
+		await click(container.querySelector<HTMLElement>('.project-root')!);
+		assert.deepStrictEqual(tree.getSelection(), [alpha]);
+		tree.getHTMLElement().blur();
+		const focus = dom.getActiveElement();
+		let opens = 0;
+		ds.add(tree.onDidOpen(() => opens++));
+		navigation.selectProject(beta.resource);
+		assert.deepStrictEqual(tree.getSelection().map(item => item.resource), [beta.resource]);
+		assert.strictEqual(dom.getActiveElement(), focus);
+		assert.ok(tree.isCollapsed(alpha) && tree.isCollapsed(beta));
+		assert.strictEqual(opens, 0);
+		tree.setSelection([alpha, beta], new MouseEvent('click', { ctrlKey: true }));
+		assert.deepStrictEqual(tree.getSelection(), [alpha, beta], 'Explorer selection must not overwrite itself');
+	});
+
+	test('opening a session for the already selected project replaces a restored file highlight', async () => {
+		const { inst, view, tree, roots: [beta, alpha], editorChanged } = await sessionExplorer(URI.file('/Beta'), URI.file('/Alpha'));
+		const navigation = inst.get(IProjectNavigationService);
+		const editors = inst.get(IEditorService) as TestEditorService;
+		const file = new ExplorerItem(joinPath(alpha.resource, 'one.txt'), fileService, configService, NullFilesConfigurationService, alpha);
+		alpha.fetchChildren = () => [file];
+		await tree.expand(alpha);
+		navigation.selectProject(beta.resource);
+		view.autoReveal = true;
+		inst.stub(IExplorerService, 'select', async (uri: URI) => {
+			if (uri.toString() === file.resource.toString()) { tree.setSelection([file]); }
+		});
+		editors.activeEditor = ds.add(new TestEditorInput(file.resource, 'file'));
+		editorChanged.fire();
+		assert.deepStrictEqual(tree.getSelection(), [file]);
+
+		const focus = dom.getActiveElement();
+		let opens = 0;
+		ds.add(tree.onDidOpen(() => opens++));
+		navigation.selectProject(beta.resource);
+		assert.deepStrictEqual(tree.getSelection(), [file]);
+		editors.activeEditor = ds.add(new TestEditorInput(URI.parse('aexus-codex:/two-lead'), 'workbench.input.chatSession'));
+		editorChanged.fire();
+		assert.deepStrictEqual(tree.getSelection().map(item => item.resource), [beta.resource]);
+		assert.strictEqual(dom.getActiveElement(), focus);
+		assert.ok(!tree.isCollapsed(alpha) && tree.isCollapsed(beta));
+		assert.strictEqual(opens, 0);
+	});
+
+	test('arrow navigation moves the project highlight without opening items or breaking range selection', async () => {
+		const { inst, tree, container, roots: [alpha, beta], click } = await sessionExplorer(URI.file('/Alpha'), URI.file('/Beta'));
+		inst.stub(IListService, { lastFocusedList: tree });
+		const navigate = async (id: string) => {
+			inst.invokeFunction(CommandsRegistry.getCommand(id)!.handler);
+			await timeout(0);
+		};
+		await click(container.querySelector<HTMLElement>('.project-root')!);
+		let opens = 0;
+		ds.add(tree.onDidOpen(() => opens++));
+		await navigate('list.focusDown');
+		tree.getHTMLElement().blur();
+		assert.deepStrictEqual(tree.getSelection(), [beta]);
+		assert.strictEqual(container.querySelector('.monaco-list-row.selected .project-root .label-name')?.textContent, beta.name);
+		assert.strictEqual(inst.get(IProjectTerminalService).currentProject?.uri.path, beta.resource.path);
+		await tree.expand(alpha);
+		await navigate('list.focusUp');
+		assert.ok(tree.getFocus()[0] instanceof SessionExplorerItem);
+		assert.deepStrictEqual(tree.getSelection(), tree.getFocus());
+		assert.strictEqual(opens, 0);
+		await navigate('list.expandSelectionDown');
+		assert.deepStrictEqual(tree.getSelection().map(item => item.root), [alpha, beta]);
+	});
 
 	test('Show Sessions updates mounted engine icons on theme changes without rescanning', async () => {
 		const { row, setIcon, catalogs } = await sessionExplorer();
