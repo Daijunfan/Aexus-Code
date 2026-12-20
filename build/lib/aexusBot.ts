@@ -25,6 +25,23 @@ export function stageAexusBot(dev = false): void {
 		throw new Error(`Missing Aexus Bot staging script: ${script}`);
 	}
 
+	// The subtree uses npm and is not installed by the root pnpm workspace.
+	const lockfile = join(source, 'package-lock.json');
+	if (!existsSync(lockfile)) {
+		throw new Error(`Missing Aexus Bot lockfile: ${lockfile}. Restore it before running npm ci.`);
+	}
+	if (!existsSync(join(source, 'node_modules', 'esbuild')) || !existsSync(join(source, 'node_modules', 'vite'))) {
+		console.log('[aexus-bot] Installing build dependencies with npm ci...');
+		const windows = process.platform === 'win32';
+		try {
+			execFileSync(windows ? 'npm.cmd' : 'npm', ['ci', '--include=dev', '--no-audit', '--no-fund'], {
+				cwd: source, stdio: 'inherit', windowsHide: true, shell: windows
+			});
+		} catch (error) {
+			throw new Error(`Aexus Bot npm ci failed in ${source}: ${error.message}`, { cause: error });
+		}
+	}
+
 	const electron = join(root, '.build', 'electron', process.platform === 'darwin'
 		? `${product.nameLong}.app/Contents/MacOS/${product.nameShort}`
 		: process.platform === 'win32' ? `${product.nameShort}.exe` : product.applicationName);
