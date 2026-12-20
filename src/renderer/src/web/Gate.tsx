@@ -2,6 +2,8 @@ import { translate as uiText, useI18n } from '../i18n'
 import { useEffect, useLayoutEffect, useState, type ReactNode } from 'react'
 import { initializeWeb, onWebState, loginWeb, logoutWeb, reconnectWebNow } from './transport'
 import { isImeComposing } from '../utils/clientPlatform'
+import { api } from '../api'
+import { flushPlugins } from '../plugins'
 import companyIcon from '../../../../app_icon.png'
 
 export function WebGate({ children, embedded = false }: { children: ReactNode; embedded?: boolean }) {
@@ -14,6 +16,20 @@ export function WebGate({ children, embedded = false }: { children: ReactNode; e
   const [busy, setBusy] = useState(false)
 
   const isQuietConnected = state.connected && !error
+
+  // Embedded clients omit the standalone DOM inspector but still guard navigation.
+  useEffect(() => {
+    if (!embedded) return
+    return api.onUiRequest(async ({ id, op, args }) => {
+      if (op !== 'flush') return
+      try {
+        await flushPlugins(args)
+        api.answerUi({ id, data: { saved: true } })
+      } catch (cause) {
+        api.answerUi({ id, error: (cause as Error).message })
+      }
+    })
+  }, [embedded])
 
   useLayoutEffect(() => {
     if (state.authenticated && !isQuietConnected) {

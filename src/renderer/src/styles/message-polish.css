@@ -96,6 +96,7 @@
  box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 12%,transparent);
 }
 .message-sidebar .message-category-bar{
+ container:category-bar / inline-size;
  margin:0 10px 7px;
  gap:3px;
  min-height:26px;
@@ -273,6 +274,10 @@
  .message-sidebar .message-category-tabs[data-overflow-right="true"]{padding-right:16px;}
  .message-sidebar .message-category-chip[data-builtin=true]>.message-category-select{padding:0 5.5px;gap:2.5px;font-size:10.5px;}
  .message-sidebar .message-category-add{width:24px;height:24px;}
+}
+@container category-bar (max-width:255px){
+ .message-sidebar .message-category-tabs{gap:1px;}
+ .message-sidebar .message-category-chip[data-builtin=true]>.message-category-select{padding-inline:2px;}
 }
 /* 3. Conversation List Rows: High-Density Telegram 2-Line Rows, Water Ripple & Tactile Press */
 .message-sidebar .message-contacts{
@@ -1165,6 +1170,7 @@
  border-color:var(--fg-dim);
 }
 .team-overview-actions>button.is-primary{
+ transition-property:opacity;
  background:var(--accent);
  border-color:var(--accent);
  color:var(--button-ink);

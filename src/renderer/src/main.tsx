@@ -1,3 +1,5 @@
+// Establish layer order before App imports any component's @layer views rules.
+import './styles/tokens.css'
 import React from 'react'
 import { createRoot } from 'react-dom/client'
 import { installDesktopQuitNotice } from './desktopQuit'
@@ -7,7 +9,6 @@ import { AexusBotRoot, type AexusBotHandle, type AexusBotHostConfig } from './ru
 import './web/web.css'
 
 // 4-Layer CSS Architecture: @layer reset, tokens, surfaces, views
-import './styles/tokens.css'
 import './styles/standalone-reset.css'
 import './styles/base.css'
 import './styles/surfaces.css'

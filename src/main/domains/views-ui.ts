@@ -1,4 +1,4 @@
-import { readdirSync, realpathSync, statSync } from 'node:fs'
+import { existsSync, readdirSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, resolve } from 'node:path'
 import { APP_VIEWS, appView } from '../../shared/app-views'
@@ -62,7 +62,10 @@ export const viewsUiDomain: DomainModule = {
       },
     }),
     'system.directories': ({ args: a, s }) => {
-      const directory = realpathSync(a.path ? resolve(s(a.path)) : homedir())
+      const start = a.path ? resolve(s(a.path)) : homedir()
+      // The default workspace is only created with the first employee or group.
+      const missingRoot = !existsSync(start) && start === centralizedWorkspacesRoot(readStoreReadOnly())
+      const directory = realpathSync(missingRoot ? homedir() : start)
       if (!statSync(directory).isDirectory()) throw Error('请选择后端主机上的文件夹')
       return {
         path: directory,

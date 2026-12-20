@@ -55,10 +55,8 @@ export function SettingsAppearanceSection({
     (scopedRoot!.dataset.shellTheme === 'dark' ||
       (!scopedRoot!.dataset.shellTheme &&
         ['default', 'black', 'space', 'midnight', 'sage', 'dark'].includes(scopedRoot!.dataset.theme ?? '')))
-  const darkSurface =
-    host.themeSource === 'host' && host.hostTheme
-      ? host.hostTheme === 'dark'
-      : draft.shellTheme === 'dark' || (draft.shellTheme === 'system' && scopedDark)
+  const shellTheme = host.themeSource === 'host' && host.hostTheme ? host.hostTheme : draft.shellTheme
+  const darkSurface = shellTheme === 'dark' || (shellTheme === 'system' && scopedDark)
   const inAppHex = (draft.inAppLinkColor || DEFAULT_IN_APP_LINK_COLOR).toLowerCase()
   const extHex = (draft.externalLinkColor || DEFAULT_EXTERNAL_LINK_COLOR).toLowerCase()
   const previewInApp = readableLinkColor(inAppHex, darkSurface)
@@ -121,7 +119,7 @@ export function SettingsAppearanceSection({
               },
             ] as const
           ).map((opt) => {
-            const active = draft.shellTheme === opt.id
+            const active = shellTheme === opt.id
             return (
               <button
                 key={opt.id}

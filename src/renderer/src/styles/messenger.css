@@ -49,7 +49,7 @@
 .message-hidden button{border:0;background:none;color:var(--message-accent);font-size:11px;padding:0}
 .message-library{position:absolute;inset:0 0 0 auto;width:min(420px,100%);z-index:35;display:flex;flex-direction:column;min-height:0;background:color-mix(in srgb,var(--bg-elev) 98%,#f3eee7);border-left:1px solid var(--border-soft);box-shadow:-14px 0 38px #44315d0d}
 .message-library>header{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:27px 25px 23px}
-.message-library header span{display:block;font-size:9px;letter-spacing:1.6px;color:var(--fg-faint);font-weight:600}
+.message-library header span:not(.codicon){display:block;font-size:9px;letter-spacing:1.6px;color:var(--fg-faint);font-weight:600}
 .message-library h2{font-size:25px;font-weight:620;letter-spacing:-.7px;margin:9px 0 0}
 .message-library header>button{width:31px;height:31px;display:grid;place-items:center;border:0;border-radius:9px;background:var(--bg-alt);color:var(--fg-dim);flex:none}
 .message-library-search{display:flex;align-items:center;gap:10px;height:43px;min-height:43px;padding:0 12px;margin:0 24px 18px;border:1px solid var(--border-soft);border-radius:11px;background:var(--bg-alt);color:var(--fg-faint)}

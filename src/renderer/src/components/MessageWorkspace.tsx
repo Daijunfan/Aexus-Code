@@ -1,7 +1,7 @@
-import {useEffect,useId,useLayoutEffect,useRef,useState,type CSSProperties,type HTMLAttributes,type ReactNode} from 'react'
+import {useId,useLayoutEffect,useRef,useState,type CSSProperties,type HTMLAttributes,type ReactNode} from 'react'
 import {createPortal} from 'react-dom'
 import {translate as t,useI18n} from '../i18n'
-import {useDialogFocus} from '../office/useDialogFocus'
+import {isEmbeddedKeyInScope,useDialogFocus} from '../office/useDialogFocus'
 import {useSurfaceMotion} from '../chat/surfaceMotion'
 import {hasVisibleFloatingMenu,isSurfaceNodeActive} from '../chat/useMessageSurfaceVisible'
 import {resolveScopedRoot,useHostRootElement,usePortalContainer} from '../runtime/hostContext'
@@ -73,20 +73,25 @@ export function MessageWorkspace({title,label=title,subtitle,icon='comment-discu
   initialFocus,
  )
  const close=()=>{if(!busy&&!closeDisabled)onClose()}
- useEffect(()=>{
+ useLayoutEffect(()=>{
   if(!surfaceActive)return
   const key=(event:KeyboardEvent)=>{
    if(event.key!=='Escape'||event.defaultPrevented||event.isComposing||event.keyCode===229)return
    const scopeRoot=hostRoot??resolveScopedRoot(hostProbeRef.current)
+   if(!isEmbeddedKeyInScope(event,scopeRoot,portalTarget,true))return
    if(!isWorkspaceHostActive(hostProbeRef.current?.parentElement,scopeRoot))return
-   if(surface.current?.querySelector('.picker .ctl.open, .picker > .menu')||hasVisibleFloatingMenu())return
+   if(surface.current?.querySelector('.picker .ctl.open, .picker > .menu')||hasVisibleFloatingMenu(surface.current))return
    const queryInScope=<T extends Element>(sel:string):T[]=>{const out=[...scopeRoot.querySelectorAll<T>(sel)];if(portalTarget&&!scopeRoot.contains(portalTarget))for(const item of portalTarget.querySelectorAll<T>(sel))if(!out.includes(item))out.push(item);return out}
    if(queryInScope('.cmdk-backdrop, .spotlight-backdrop:not([hidden]), .spotlight-dialog[aria-modal="true"], .shortcuts-dialog[aria-modal="true"]').length>0)return
    const top=queryInScope<HTMLElement>('[aria-modal="true"]').filter(el=>isSurfaceNodeActive(el)&&!el.closest('[aria-hidden="true"]')&&getComputedStyle(el).visibility!=='hidden'&&el.getBoundingClientRect().height>0).at(-1)
    if(top?.id!==id)return
    event.preventDefault();event.stopPropagation();if(!busy&&!closeDisabled)onClose()
   }
-  window.addEventListener('keydown',key);return()=>window.removeEventListener('keydown',key)
+  // Handle focused dialog keys before host shortcuts can consume them at window.
+  const dialog=surface.current
+  dialog?.addEventListener('keydown',key)
+  window.addEventListener('keydown',key)
+  return()=>{dialog?.removeEventListener('keydown',key);window.removeEventListener('keydown',key)}
  },[surfaceActive,id,busy,closeDisabled,onClose,hostRoot,portalTarget])
  return <><span ref={hostProbeRef} hidden data-workspace-host-probe="true" aria-hidden="true"/>{surfaceActive?createPortal(<div className="message-workspace-overlay">
   <div className="message-workspace-backdrop" onClick={close}/>

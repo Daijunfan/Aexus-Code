@@ -159,7 +159,7 @@
 .bot-embedded-btn.is-primary {
   background: var(--accent);
   border-color: var(--accent);
-  color: #fff;
+  color: var(--button-ink);
 }
 .bot-embedded-btn.is-primary:hover:not(:disabled) {
   background: color-mix(in srgb, var(--accent) 88%, #000);

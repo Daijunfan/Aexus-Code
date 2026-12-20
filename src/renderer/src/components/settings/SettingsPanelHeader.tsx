@@ -2,6 +2,7 @@ import { useEffect, useRef, type KeyboardEvent, type RefObject } from 'react'
 import { api } from '../../api'
 import { translate as uiText } from '../../i18n'
 import { logoutWeb } from '../../web/transport'
+import { useHostRuntime } from '../../runtime/hostContext'
 import { BackButton } from '../BackButton'
 import { Icon } from '../Icon'
 import type { SettingsSectionId } from '../SettingsGeneralSections'
@@ -147,6 +148,7 @@ export function SettingsPanelHeader({
   onOpenLibraryTab: () => void
   onRetryAutosave: () => void
 }) {
+  const host = useHostRuntime()
   const totalTabs = 3
   const moveTab = (event: KeyboardEvent, index: number) => {
     if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
@@ -282,7 +284,7 @@ export function SettingsPanelHeader({
               </span>
             </span>
           ) : null}
-          {api.mode === 'web' && (
+          {api.mode === 'web' && host.mode !== 'embedded' && (
             <button
               type="button"
               className="settings-reset"

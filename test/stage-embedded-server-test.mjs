@@ -70,8 +70,10 @@ try {
     `], options)
   }
   console.log('PASS portable server, production dependencies, host binaries, symlinks and PTY')
-  execFileSync(process.execPath, [path.join(import.meta.dirname, 'embedded-server-test.mjs'), targetDir, nodeBin],
-    { stdio: 'inherit', timeout: 90000 })
+  for (const suite of ['embedded-server-test.mjs', 'embedded-acceptance-test.mjs']) {
+    execFileSync(process.execPath, [path.join(import.meta.dirname, suite), targetDir, nodeBin],
+      { stdio: 'inherit', timeout: 90000 })
+  }
 } finally {
   fs.rmSync(temp, { recursive: true, force: true })
 }
