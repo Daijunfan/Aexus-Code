@@ -1926,9 +1926,14 @@
   line-height: 1.32;
   letter-spacing: -0.015em;
 }
-.library-view .library-inspect-md-preview h1:first-child,
-.library-view .library-inspect-md-preview h2:first-child {
+.library-view .library-inspect-md-preview > :first-child {
   margin-top: 0;
+}
+.library-view .library-inspect-md-preview a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
 }
 .library-view .library-inspect-md-preview pre {
   padding: 12px 14px;

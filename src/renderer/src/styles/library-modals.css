@@ -628,7 +628,7 @@
 }
 
 .library-view .library-inspect-workspace .file-split {
-  display: grid; grid-template-columns: minmax(0, 1fr); flex: 1; min-width: 0; min-height: 0; overflow: hidden;
+  display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); flex: 1; min-width: 0; min-height: 0; overflow: hidden;
 }
 
 .library-view .library-inspect-workspace .file-list {
@@ -932,7 +932,7 @@
 }
 
 .library-view .library-inspect-topbar {
-  position: relative; background: color-mix(in srgb, var(--bg-elev) 98%, var(--bg)); border-bottom: 1px solid var(--border-soft); backdrop-filter: none; -webkit-backdrop-filter: none; min-height: 48px; gap: 8px;
+  position: relative; inset: auto; flex: none; z-index: 2; border-radius: 0; border: 0; background: color-mix(in srgb, var(--bg-elev) 98%, var(--bg)); border-bottom: 1px solid var(--border-soft); backdrop-filter: none; -webkit-backdrop-filter: none; box-shadow: none; min-height: 48px; gap: 8px;
 }
 
 .library-view[data-tone='dark'] .library-inspect-topbar {
