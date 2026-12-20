@@ -120,7 +120,7 @@ async function verifyDaemon(employee, mode) {
   const cli = mode === 'SIGTERM'
   const child = spawn(nodeBin, cli ? ['bin/agents', 'serve', '--web', '--port', '0'] : ['out/main/daemon.js'], {
     cwd: stage, stdio: ['ignore', 'ignore', 'inherit', 'ipc'], windowsHide: true,
-    env: { ...f.env, SHELL: '/bin/sh', HOME: f.temp, ELECTRON_RUN_AS_NODE: '1', AEXUS_BOT_WEB: '1', AEXUS_BOT_WEB_HOST: '127.0.0.1',
+    env: { ...f.env, NODE_PATH: '', SHELL: '/bin/sh', HOME: f.temp, ELECTRON_RUN_AS_NODE: '1', AEXUS_BOT_WEB: '1', AEXUS_BOT_WEB_HOST: '127.0.0.1',
       AEXUS_BOT_WEB_PORT: '0', AEXUS_BOT_PACKAGE_ROOT: stage, AEXUS_BOT_BUILTIN_PLUGINS: path.join(stage, 'build/plugins') },
   })
   const ended = once(child, 'exit')
@@ -152,6 +152,21 @@ async function verifyDaemon(employee, mode) {
     assert.ok((await rpc('session.status')).some(item => item.id === employee))
     const descendants = []
     if (mode === 'ipc') {
+      const index = await rpc('api.docs', { document: 'index' })
+      const ids = Array.from(index.markdown.matchAll(/^- `(core\/[^`]+)`$/gm), match => match[1])
+      assert.ok(ids.length >= 20)
+      for (const document of ids) {
+        const doc = await rpc('api.docs', { document })
+        const file = path.relative(path.join(doc.catalogRoot, 'core'), doc.path)
+        assert.equal(doc.document, document)
+        assert.equal(doc.markdown, fs.readFileSync(path.join(root, file), 'utf8'), document)
+      }
+      const page = await rpc('workspace.pdf', { employee, path: 'probe.pdf', operation: 'page', page: 1, width: 800 })
+      assert.equal(page.mimeType, 'image/png')
+      assert.deepEqual([page.width, page.height], [800, 500])
+      assert.equal(Buffer.from(page.data, 'base64').readUInt32BE(0), 0x89504e47)
+      assert.match(page.text, /Work PDF/)
+      console.log('PASS', ids.length, 'Core documents and preview worker PDF rendering')
       await verifyBrowser(url)
       fs.writeFileSync(path.join(f.control, employee + '.hold-user'), '')
       await rpc('session.open', { cardId: employee })
@@ -195,7 +210,7 @@ async function verifyDaemon(employee, mode) {
 try {
   const card = await f.create('Embedded fixture')
   const pdf = await PDFDocument.create()
-  pdf.addPage()
+  pdf.addPage([320, 200]).drawText('Work PDF', { x: 30, y: 100, size: 20 })
   assert.ok(card.cwd.startsWith(f.temp + path.sep))
   fs.writeFileSync(path.join(card.cwd, 'probe.pdf'), await pdf.save())
   await f.cli('settings', 'set', '--language', 'en')

@@ -4,7 +4,28 @@ import { execFileSync } from 'node:child_process'
 import { parseArgs } from 'node:util'
 import { pathToFileURL } from 'node:url'
 import spawn from 'cross-spawn'
-import { prepareServerDirectory } from './package-server.mjs'
+import { prepareServerDirectory, resolveServerStagedResources } from './package-server.mjs'
+import { root } from './source-files.mjs'
+
+// Vite already includes these in out/renderer. Core still uses unified/remark,
+// and the MOBI reader needs fflate even though the daemon never imports it directly.
+const rendererOnly = ['@xterm/addon-fit', '@xterm/xterm', 'katex', 'react', 'react-dom', 'react-markdown']
+
+function embeddedResources() {
+  // Read the same coreDocuments tuples checked by test/coverage-test.mjs.
+  const source = fs.readFileSync(path.join(root, 'src/main/api-documents.ts'), 'utf8')
+  const documents = Array.from(source.matchAll(/\[\s*['"]core\/[^'"]+['"]\s*,\s*['"]([^'"]+\.md)['"]/g), m => m[1])
+  if (!documents.includes('API.md')) throw Error('Missing Core document catalog')
+  return [
+    ...resolveServerStagedResources().filter(file => file !== 'docs' && file !== 'licenses' && !file.endsWith('.md')),
+    ...documents,
+    'docs/managers',
+    'THIRD_PARTY_NOTICES.md',
+    'LICENSING.md',
+    ...fs.readdirSync(path.join(root, 'licenses')).filter(name => name.endsWith('.txt')).map(name => 'licenses/' + name),
+    'licenses/engines', // dependency locks verified by the engine installer
+  ]
+}
 
 // npm packages can carry prebuilds for every OS, including extensionless helpers.
 function foreignBinary(file) {
@@ -32,6 +53,11 @@ function foreignBinary(file) {
 }
 
 function prune(stage) {
+  // The preview worker imports legacy/build/pdf.mjs and its sibling worker.
+  // Keep the resource directories used by PDF.js font, image and WASM factories.
+  for (const name of ['@types', 'pdfjs-dist/build', 'pdfjs-dist/web', 'pdfjs-dist/types', 'pdfjs-dist/legacy/web']) {
+    fs.rmSync(path.join(stage, 'node_modules', name), { recursive: true, force: true })
+  }
   const prebuilds = path.join(stage, 'node_modules/node-pty/prebuilds')
   if (fs.existsSync(prebuilds)) {
     for (const platform of fs.readdirSync(prebuilds)) {
@@ -94,7 +120,7 @@ export async function stageEmbeddedServer({ targetDir, skipBuild = false, nodeBi
   fs.mkdirSync(path.dirname(target), { recursive: true })
   const stage = fs.mkdtempSync(target + '.stage-')
   try {
-    prepareServerDirectory({ stage, skipBuild })
+    prepareServerDirectory({ stage, skipBuild, resources: embeddedResources(), rendererOnly })
     prune(stage)
     if (nodeBin) verifyNative(stage, path.resolve(nodeBin))
     fs.rmSync(target, { recursive: true, force: true })

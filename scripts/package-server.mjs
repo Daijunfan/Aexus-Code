@@ -80,15 +80,14 @@ export function copyServerResource(relative, rootDir = root, stageDir) {
   })
 }
 
-export function stageServerResources(rootDir = root, stageDir) {
-  const staged = resolveServerStagedResources(rootDir)
+export function stageServerResources(rootDir = root, stageDir, staged = resolveServerStagedResources(rootDir)) {
   for (const relative of staged) {
     copyServerResource(relative, rootDir, stageDir)
   }
   return staged
 }
 
-export function prepareServerDirectory({ rootDir = root, stage, skipBuild }) {
+export function prepareServerDirectory({ rootDir = root, stage, skipBuild, resources, rendererOnly = [] }) {
   const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8'))
   function run(command, args, cwd = rootDir) {
     const result = spawn.sync(command, args, { cwd, stdio: 'inherit', env: process.env })
@@ -118,9 +117,12 @@ export function prepareServerDirectory({ rootDir = root, stage, skipBuild }) {
     }
   }
   fs.mkdirSync(stage, { recursive: true })
-  stageServerResources(rootDir, stage)
-  // Keep the exact dependency manifest/lock; only scripts and the runtime entry differ.
-  // Dependencies are installed on the target OS/architecture, never copied from the developer's node_modules.
+  stageServerResources(rootDir, stage, resources)
+  // Let npm omit the renderer's private dependency tree, retaining anything shared with Core.
+  for (const name of rendererOnly) {
+    pkg.devDependencies[name] = pkg.dependencies[name]
+    delete pkg.dependencies[name]
+  }
   fs.writeFileSync(
     path.join(stage, 'package.json'),
     JSON.stringify(
