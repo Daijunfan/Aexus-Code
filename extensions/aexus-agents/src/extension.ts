@@ -3,13 +3,14 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import { existsSync, statSync } from 'node:fs';
+import { statSync } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import { listenForCli } from './adeCli';
 import { secretaryPrompt, secretaryTemplateKey, visiblePrompt } from './secretaryPrompt';
 import { registerSecretaryDocs } from './secretaryDocs';
 import { readPlanQuota } from './planQuota';
+import { isLocalCliSession, readAntigravitySummary } from './acp';
 import { AcpLiveSessions, antigravityTurn } from './acpLiveSessions';
 import { OtherLiveSessions } from './otherLiveSessions';
 import { type LiveSession, type SessionProgress } from './sessionActivity';
@@ -54,12 +55,15 @@ import {
 	buildMissingEngineMarkdown,
 	buildMissingRemoteEngineMarkdown,
 	definitions,
+	belongsToProject,
 	ENGINE_ALIASES,
 	EngineDefinition,
 	extractAttachmentsAndRefs,
+	findSessionById,
 	formatMissingEngineMessage,
 	formatMissingRemoteEngineMessage,
 	formatRecordProjectLabel,
+	isEqualOrParent,
 	isProjectSession,
 	parseOptionalUri,
 	parseSlashRequest,
@@ -94,6 +98,7 @@ import {
 	type OpenHistory,
 	isAutonomousModeEnabled,
 	NativeSession,
+	shouldPreserveSessionId,
 } from './runtime';
 import { SessionTurnCoordinator } from './turnCoordinator';
 import { type EngineTurnTokenUsage } from './usageTracker';
@@ -677,7 +682,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		result.description = formatRecordProjectLabel(record);
 		result.metadata = {
 			workingDirectoryPath: record.cwd,
-			...(record.cloudProjectUri ? { aexusProjectUri: record.cloudProjectUri } : {}),
+			...(record.attachedProjectUri || record.cloudProjectUri ? { aexusProjectUri: recordProjectUri(record).toString() } : {}),
 			nativeSessionId: record.id,
 			provisional: record.provisional ?? false,
 			aexusParentSessionResource: parentResource(record)?.toString(),
@@ -1041,12 +1046,19 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		return task;
 	};
 
+	const localPathKey = (cwd: string) => process.platform === 'darwin' || process.platform === 'win32' ? cwd.toLowerCase() : cwd;
 	const list = async (engine: string, token: vscode.CancellationToken, projectCwd?: string): Promise<RecordEntry[]> => {
+		const realProjectCwd = projectCwd ? await fs.realpath(projectCwd).catch(() => undefined) : undefined;
+		const aliasRoot = realProjectCwd && realProjectCwd !== projectCwd ? localPathKey(realProjectCwd) : undefined;
 		const discovered = await runtime(engine).list(token, projectCwd);
 		const discoveredIds = new Set<string>();
 		for (const session of discovered) {
 			discoveredIds.add(session.id);
-			accept(engine, session);
+			if (projectCwd && aliasRoot && isEqualOrParent(localPathKey(session.cwd), aliasRoot, process.platform === 'win32')) {
+				accept(engine, { ...session, cwd: path.join(projectCwd, session.cwd.slice(aliasRoot.length)) });
+			} else {
+				accept(engine, session);
+			}
 		}
 		if (engine === 'antigravity' && discovered.length > 0) {
 			let pruned = false;
@@ -1054,6 +1066,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 				if (
 					rec.engine === 'antigravity'
 					&& !rec.cloudProjectUri
+					&& !shouldPreserveSessionId(rec)
 					&& isProjectSession(rec)
 					&& !rec.provisional
 					&& !rec.parentId
@@ -1093,49 +1106,37 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
 
 	const findLocalAntigravityCliRecord = (id: string): RecordEntry | undefined => {
-		if (!/^[\w-]+$/.test(id)) { return undefined; }
+		if (!isLocalCliSession(id)) { return undefined; }
 		const cliHome = path.join(os.homedir(), '.gemini', 'antigravity-cli');
 		const convDb = path.join(cliHome, 'conversations', id + '.db');
 		const brainDir = path.join(cliHome, 'brain', id);
-		if (!existsSync(convDb) && !existsSync(brainDir)) { return undefined; }
 		let title = '';
 		let cwd = defaultCwd();
 		let updated = 0;
 		let parentId: string | undefined;
 		try {
-			const summaryDb = path.join(cliHome, 'conversation_summaries.db');
-			if (existsSync(summaryDb)) {
-				const sqlite = process.getBuiltinModule?.('node:sqlite') as { DatabaseSync: new (file: string, opts?: { readOnly?: boolean }) => { prepare(sql: string): { get(...args: unknown[]): Record<string, unknown> | undefined }; close(): void } } | undefined;
-				if (sqlite) {
-					const db = new sqlite.DatabaseSync(summaryDb, { readOnly: true });
+			const row = readAntigravitySummary(path.join(cliHome, 'conversation_summaries.db'), id);
+			if (row) {
+				if (typeof row.title === 'string') { title = row.title.trim(); }
+				if (typeof row.parent_conversation_id === 'string' && row.parent_conversation_id) {
+					parentId = row.parent_conversation_id;
+				}
+				if (typeof row.workspace_uris === 'string') {
 					try {
-						const row = db.prepare(
-							'SELECT title, workspace_uris, last_modified_time, last_user_input_time, parent_conversation_id FROM conversation_summaries WHERE conversation_id = ? LIMIT 1'
-						).get(id);
-						if (row) {
-							if (typeof row.title === 'string') { title = row.title.trim(); }
-							if (typeof row.parent_conversation_id === 'string' && row.parent_conversation_id) {
-								parentId = row.parent_conversation_id;
-							}
-							if (typeof row.workspace_uris === 'string') {
-								try {
-									const uris = JSON.parse(row.workspace_uris) as unknown[];
-									const paths = uris
-										.filter((u): u is string => typeof u === 'string' && u.length > 0)
-										.map(u => u.startsWith('file:') ? vscode.Uri.parse(u).fsPath : u)
-										.filter(p => path.isAbsolute(p));
-									const preferred = paths.find(p => ![os.homedir(), '/tmp', '/private/tmp'].includes(p)) ?? paths[0];
-									if (preferred) { cwd = preferred; }
-								} catch { /* keep defaultCwd */ }
-							}
-							for (const raw of [row.last_modified_time, row.last_user_input_time]) {
-								if (typeof raw === 'string' && raw && !raw.startsWith('0001-')) {
-									const parsed = Date.parse(raw.includes('T') ? raw : raw.replace(' ', 'T'));
-									if (Number.isFinite(parsed) && parsed > 0) { updated = Math.max(updated, parsed); }
-								}
-							}
-						}
-					} finally { db.close(); }
+						const uris = JSON.parse(row.workspace_uris) as unknown[];
+						const paths = uris
+							.filter((u): u is string => typeof u === 'string' && u.length > 0)
+							.map(u => u.startsWith('file:') ? vscode.Uri.parse(u).fsPath : u)
+							.filter(p => path.isAbsolute(p));
+						const preferred = paths.find(p => ![os.homedir(), '/tmp', '/private/tmp'].includes(p)) ?? paths[0];
+						if (preferred) { cwd = preferred; }
+					} catch { /* keep defaultCwd */ }
+				}
+				for (const raw of [row.last_modified_time, row.last_user_input_time]) {
+					if (typeof raw === 'string' && raw && !raw.startsWith('0001-')) {
+						const parsed = Date.parse(raw.includes('T') ? raw : raw.replace(' ', 'T'));
+						if (Number.isFinite(parsed) && parsed > 0) { updated = Math.max(updated, parsed); }
+					}
 				}
 			}
 		} catch { /* fallback to file mtime below */ }
@@ -1146,9 +1147,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		}
 		const label = title || `Antigravity · ${id.slice(0, 8)}`;
 		if (parentId) {
-			return { engine: 'antigravity', id, cwd, label, created: updated, updated, parentId, readOnly: true };
+			return { engine: 'antigravity', id, cwd, label, created: updated, updated, parentId, readOnly: true, appDataDir: 'antigravity-cli' };
 		}
-		return accept('antigravity', { id, cwd, label, created: updated, updated, provisional: false });
+		const record = accept('antigravity', { id, cwd, label, created: updated, updated, provisional: false });
+		record.appDataDir = 'antigravity-cli';
+		return record;
 	};
 
 	const getRecord = async (uri: vscode.Uri, token: vscode.CancellationToken, expectedType?: string): Promise<RecordEntry> => {
@@ -1826,7 +1829,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 			const preSendId = record.id;
 			// A failed or cancelled send may have left a partial snapshot behind.
 			engine.consumeLastTurnUsage?.(preSendId);
-			await engine.send(record, record.secretary ? secretaryPrompt(context.extensionPath, barePromptToSend, record.secretaryTemplate) : barePromptToSend, wrappedStream, turnCancellation.token, sendOptions);
+			await engine.send(record, record.secretary === true ? secretaryPrompt(context.extensionPath, barePromptToSend, record.secretaryTemplate) : barePromptToSend, wrappedStream, turnCancellation.token, sendOptions);
 			syncRecordStorageKey(record, preSendId);
 			record.provisional = false;
 			record.unmaterialized = false;
@@ -2282,26 +2285,71 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 				resourceId: native.id,
 				sessionConfig: {},
 			};
+			// Engines can resolve workspace symlinks (e.g. /tmp to /private/tmp on macOS).
+			if (project.scheme === 'file' && native.cwd !== project.fsPath) {
+				const paths = await Promise.all([fs.realpath(native.cwd), fs.realpath(project.fsPath)]).catch(() => undefined);
+				if (paths && paths[0] === paths[1]) {
+					record.cwd = project.fsPath;
+					record.attachedProjectUri = project.toString();
+				}
+			}
 			records.set(key(engine, native.id), record);
 			await save();
 			refresh(engine);
 			return describe(record);
 		}),
 		vscode.commands.registerCommand('aexus.agentEngines.attach', async (engineId: string, nativeId: string, rawProject?: vscode.Uri | string) => {
-			// Reuse project-scoped discovery. An unknown ID must not create a
-			// synthetic session or move another project's native conversation.
 			const query = nativeId.trim();
+			const project = parseOptionalUri(rawProject);
+			const engine = ENGINE_ALIASES[engineId.toLowerCase()] ?? engineId;
+			const attach = async (record: RecordEntry) => {
+				record.preserveSessionId = true;
+				if (project) { record.attachedProjectUri = project.toString(); }
+				record.provisional ??= false;
+				await save();
+				refresh(engine);
+				return describe(record);
+			};
+			if (rawProject && (!project || (project.scheme !== 'file' && !isCloudUri(project)))) {
+				throw new Error(vscode.l10n.t('Invalid project URI.'));
+			}
+			if (project && query) {
+				const cts = new vscode.CancellationTokenSource();
+				try {
+					const remote = isCloudUri(project) ? await resolveRemoteEngineInfo(engine, await resolveCloudHostTarget(project.authority)) : undefined;
+					const target = remote?.target;
+					const cwd = target ? toRemoteNativePath(project.path || '/', target.os, target.remoteHome) : project.fsPath;
+					const command = remote ? remote.command : await ensureEngineCommand(engine);
+					if (command) {
+						const provider = target ? runtimeForCloud(engine, target, command) : runtime(engine);
+						const session = await findSessionById(provider, query, cts.token, cwd);
+						if (session) {
+							const existing = [...records.values()].find(r => r.engine === engine && r.id === query && recordCloudAuthority(r) === target?.authority);
+							if (session.parentId || session.readOnly || existing?.secretary || !isProjectSession({ ...session, engine })
+								|| !await belongsToProject(session.cwd, cwd, cts.token, target)) {
+								throw new Error(vscode.l10n.t('Conversation {0} was not found in this project.', query));
+							}
+							const record = target ? acceptCloud(engine, session, target) : accept(engine, session);
+							record.provisional = false;
+							record.unmaterialized = false;
+							return attach(record);
+						}
+					}
+				} finally { cts.dispose(); }
+			}
+			// Preserve draft resource IDs, unambiguous prefixes and title aliases.
 			const sessions = await vscode.commands.executeCommand<ReturnType<typeof describe>[]>('aexus.agentEngines.sessions', engineId, rawProject);
 			const candidates = (sessions ?? []).filter(entry => !entry.secretary && !entry.parentResource);
 			const exact = candidates.find(entry => entry.nativeId === query || entry.resource.path.slice(1) === query);
-			if (exact) { return exact; }
-			const matches = candidates.filter(entry => query && (entry.nativeId.toLowerCase().startsWith(query.toLowerCase()) || entry.label.trim().toLowerCase() === query.toLowerCase()));
+			const matches = exact ? [exact] : candidates.filter(entry => query && (entry.nativeId.toLowerCase().startsWith(query.toLowerCase()) || entry.label.trim().toLowerCase() === query.toLowerCase()));
 			if (matches.length !== 1) {
 				throw new Error(matches.length
 					? vscode.l10n.t('Several conversations match. Enter the full native session ID.')
 					: vscode.l10n.t('Conversation {0} was not found in this project.', query));
 			}
-			return matches[0];
+			const record = findCachedRecord(matches[0].resource);
+			if (!record) { throw new Error(vscode.l10n.t('This engine conversation is no longer available.')); }
+			return attach(record);
 		}),
 		vscode.commands.registerCommand('aexus.agentEngines.sessions', async (engineId: string, rawProject?: vscode.Uri | string) => {
 			const project = parseOptionalUri(rawProject);
@@ -2355,9 +2403,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 						.filter(record => !record.parentId && recordCloudAuthority(record) === effectiveTarget.authority)
 						.sort((a, b) => b.updated - a.updated);
 					for (const record of matching) {
-						const recCloudNorm = record.cloudProjectUri ? normalizeCloudProjectUriString(vscode.Uri.parse(record.cloudProjectUri)) : undefined;
+						const recCloudNorm = normalizeCloudProjectUriString(recordProjectUri(record));
 						const recCwdNorm = record.cwd ? normalizeRemoteCwdForCompare(record.cwd, effectiveTarget.os) : undefined;
-						if (recCloudNorm === requestedCloud || (recCwdNorm && acceptedNormCwds.has(recCwdNorm))) {
+						if (recCloudNorm === requestedCloud || (!record.attachedProjectUri && recCwdNorm && acceptedNormCwds.has(recCwdNorm))) {
 							result.push(describe(record));
 						}
 					}
@@ -2379,7 +2427,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 							.catch(() => path.resolve(trimmed))
 							.then(resolved => {
 								const noTrailing = resolved.replace(/[\\/]+$/, '') || resolved;
-								return (process.platform === 'darwin' || process.platform === 'win32') ? noTrailing.toLowerCase() : noTrailing;
+								return localPathKey(noTrailing);
 							});
 						realpathCache.set(trimmed, cached);
 					}
@@ -2394,7 +2442,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 						continue;
 					}
 					if (record.cloudProjectUri) { continue; }
-					if (requestedCwd && requestedCwd === await canonical(record.cwd)) {
+					if (requestedCwd && requestedCwd === await canonical(recordProjectUri(record).fsPath)) {
 						result.push({ ...describe(record), projectUri: project });
 					}
 				}
@@ -2408,7 +2456,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 			if (record?.file) { return record.file; }
 			const token = new vscode.CancellationTokenSource();
 			try {
-				return (await runtime('pi').list(token.token)).find(item => item.id === id)?.file;
+				return (await findSessionById(runtime('pi'), id, token.token))?.file;
 			} finally { token.dispose(); }
 		}),
 		vscode.commands.registerCommand('aexus.agentEngines.prepareCodexImages', async (threadId: string) => {
@@ -2597,17 +2645,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 			const token = new vscode.CancellationTokenSource();
 			try {
 				const record = await getRecord(uri, token.token);
-				let nativeUnsupported = false;
-				if (record.engine === 'antigravity' && !record.cloudProjectUri && record.id && /^[\w-]+$/.test(record.id)) {
-					const geminiDir = path.join(os.homedir(), '.gemini');
-					const inIde = existsSync(path.join(geminiDir, 'antigravity', 'conversations', record.id + '.db'))
-						|| existsSync(path.join(geminiDir, 'antigravity', 'brain', record.id));
-					const inCli = !inIde && (
-						existsSync(path.join(geminiDir, 'antigravity-cli', 'conversations', record.id + '.db'))
-						|| existsSync(path.join(geminiDir, 'antigravity-cli', 'brain', record.id))
-					);
-					nativeUnsupported = inCli;
-				}
+				const nativeUnsupported = record.engine === 'antigravity' && !record.cloudProjectUri
+					&& (record.appDataDir === 'antigravity-cli' || (!record.appDataDir && isLocalCliSession(record.id)));
 				return {
 					projectUri: recordProjectUri(record),
 					label: record.label,

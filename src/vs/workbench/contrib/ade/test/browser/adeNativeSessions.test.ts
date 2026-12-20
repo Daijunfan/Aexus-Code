@@ -10,6 +10,8 @@ import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/tes
 import { IWorkspaceContextService, toWorkspaceFolder } from '../../../../../platform/workspace/common/workspace.js';
 import { ADE_REGISTERED_ENGINES } from '../../../../../platform/ade/common/adeModels.js';
 import { ICommandService } from '../../../../../platform/commands/common/commands.js';
+import { INotificationService } from '../../../../../platform/notification/common/notification.js';
+import { IExtensionService } from '../../../../services/extensions/common/extensions.js';
 import { IWorkspaceEditingService } from '../../../../services/workspaces/common/workspaceEditing.js';
 import { workbenchInstantiationService } from '../../../../test/browser/workbenchTestServices.js';
 import { isModeSpecificEditor } from '../../../workbenchMode/browser/workbenchMode.contribution.js';
@@ -141,6 +143,20 @@ suite('Native session tabs', () => {
 	test('Codex uses a stable conversation route and separate blank tabs', () => {
 		assert.strictEqual(codexEditorResource('one').toString(), 'openai-codex://route/local/one');
 		assert.notStrictEqual(codexEditorResource().toString(), codexEditorResource().toString());
+	});
+
+	test('missing optional extensions only prompt for explicit new native panels', async () => {
+		const inst = workbenchInstantiationService(undefined, store);
+		const folder = URI.file('/qa/Alpha');
+		const target = { resource: URI.parse('aexus-codex:/one'), nativeId: 'one' };
+		const calls: string[] = [];
+		inst.stub(IExtensionService, { getExtension: async () => undefined });
+		inst.stub(INotificationService, 'warn', () => calls.push('warn'));
+		inst.stub(ICommandService, {}, 'executeCommand', async (command: string) => { calls.push(command); });
+		assert.strictEqual(await openNativeEditor(inst, 'aexus-codex', folder, target), false);
+		assert.deepStrictEqual(calls, []);
+		assert.strictEqual(await openNativeEditor(inst, 'aexus-codex', folder), true);
+		assert.deepStrictEqual(calls, ['warn', 'workbench.extensions.search']);
 	});
 
 	test('local antigravity-cli sessions fall back to built-in ChatEditorInput instead of native hub webview', async () => {

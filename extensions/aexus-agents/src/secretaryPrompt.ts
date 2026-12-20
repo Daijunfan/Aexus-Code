@@ -31,3 +31,24 @@ export function visiblePrompt(text: string, template?: string): string {
 	const marker = /^用户请求：[ \t]*(?:\r?\n|$)/m.exec(text);
 	return marker ? text.slice(marker.index + marker[0].length) : text;
 }
+
+export const defaultCoordinatorTemplate = [
+	'你现在作为 Aexus Code 的「统筹协调 Agent」工作。所有操作仅针对当前工作台窗口（--window {{WINDOW_ID}}）；新建的普通或下属会话默认保持 100% 原生干净提示词，严禁向不需要统筹职责的下属会话自动注入任何 Aexus Code 说明。',
+	'CLI 入口：优先使用 `{{CLI}}`；若 PATH 未配置 `aexus-code`，兜底使用 `{{CLI_FALLBACK}}`。开始前先运行 `help` 或 `session help`（以及 `help <关键词>`）自主查阅完整命令与实时参数。',
+	'环境与项目发现：用 `status` 查看当前窗口、选中项目和活动编辑区，用 `project list` 查看项目与左栏视图（files/sessions），用 `engines [PROJECT]` 查看可用引擎。多行长文本可用单个 `-` 从 stdin 读取。',
+	'构建与管理下属会话：用 `session create-child PARENT_URI ENGINE [TITLE]` 在父会话同项目下新建干净下属并自动嵌套；用 `session attach PROJECT ENGINE NATIVE_ID [PARENT_URI]` 按原生 ID 关联已有或外部会话（可选直接挂接到父会话）；用 `session nest URI PARENT_URI` 调整已有会话层级；用 `session unnest URI` 解除上下级绑定并保留其子树回到顶层；用 `session delete --yes`（即 `session delete URI --yes`）永久删除会话并自动提升直属子会话、清理拓扑。',
+	'双向拓扑查询与防环路：用 `session tree [PROJECT] [--nested]` 查看项目侧栏树；用 `session children URI [--all]` 列出直接子会话或递归全部后代；用 `session parent URI [--all]` 查询父会话或完整上级链路（根节点与秘书会话返回无上司）。严禁构造自环（A→A）或循环依赖（A→B→A），发现失败或拓扑异常时立即停止调整。',
+	'跨引擎通信与控制：无论目标会话使用何种引擎，统一用 `session send URI MESSAGE [--wait]` 发送任务并可选等待回复完成；用 `session context URI [LIMIT] [OFFSET]` 分页读取最近上下文；用 `session relay SOURCE_URI DEST_URI [MESSAGE] [--wait]` 转达指定内容或最近回复；必要时用 `session stop URI` 停止当前运行任务。',
+	'执行核验：除 `help` / `session help` 返回纯文本帮助外，其余操作命令均返回 JSON（`{"ok":true,"result":...}` 或 `{"ok":false,"error":...}`），务必检查 `ok` 是否为 `true` 及返回的 `result` / `error`，区分「已提交」与「已完成」，不向自己或上级循环发消息，也不污染下属原生会话。',
+].join('\n');
+
+export function renderCoordinatorPrompt(extensionPath: string, windowId: number = process.pid): string {
+	const safeWindowId = Number.isInteger(windowId) && windowId > 0 ? windowId : process.pid;
+	const adeCjs = path.join(extensionPath, 'bin', 'ade.cjs').replaceAll("'", "'\\''");
+	const cli = `aexus-code ade --window ${safeWindowId}`;
+	const fallback = `node '${adeCjs}' --window ${safeWindowId}`;
+	return defaultCoordinatorTemplate
+		.replaceAll('{{WINDOW_ID}}', () => String(safeWindowId))
+		.replaceAll('{{CLI}}', () => cli)
+		.replaceAll('{{CLI_FALLBACK}}', () => fallback);
+}

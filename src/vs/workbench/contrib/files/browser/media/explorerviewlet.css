@@ -146,22 +146,32 @@
 
 .monaco-workbench .explorer-session {
 	display: flex;
+	flex: 1;
 	align-items: center;
-	gap: 8px;
+	gap: 7px;
 	min-width: 0;
 	height: 100%;
-	padding-inline: 6px;
+	padding-inline: 2px;
+	font-size: 12.5px;
+	line-height: 18px;
 }
 
-.monaco-workbench .explorer-session > span:first-child {
-	flex: none;
-	width: 18px;
-	height: 18px;
-	background: center / contain no-repeat;
-}
-
-.monaco-workbench .explorer-session > span:last-child {
+.monaco-workbench .explorer-session-title {
+	flex: 1;
+	min-width: 0;
 	overflow: hidden;
 	white-space: nowrap;
 	text-overflow: ellipsis;
+}
+
+.monaco-workbench .explorer-session-activity {
+	flex: none;
+	width: 6px;
+	height: 6px;
+	border-radius: 50%;
+	background: var(--vscode-charts-green, currentColor);
+}
+
+.monaco-workbench .explorer-session-activity.waiting {
+	background: var(--vscode-charts-yellow, currentColor);
 }

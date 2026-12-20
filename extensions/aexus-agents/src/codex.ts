@@ -28,7 +28,7 @@ import { readCodexModelsCache, sortThinkingLevels } from './capabilities';
 import { codexPlan } from './codexProgress';
 import { mapCodexReasoningEffort, planCodexTurnFallbacks } from './engineAdapterHelpers';
 import { AgentChildIdentity, CodexSandboxMode, resolveCodexSandboxMode, SHARED_PURE_SCOPE_KEY } from './agentEnvIsolation';
-import { createTurnInterimUsageTracker, createTurnWorkReporter, emitThinkingProgress, EngineAttachment, EngineRuntime, EngineRuntimeCapabilities, EngineSendOptions, EngineThinkingLevel, EngineTurnTokenUsage, HistoryEntry, isAutonomousModeEnabled, JsonLineClient, NativeSession, normalizeProviderTokenUsage, prepareAgentChildEnv, prepareRemoteAgentChildEnv, raceWithCancellation, RpcPacket, withTimeout } from './runtime';
+import { createTurnInterimUsageTracker, createTurnWorkReporter, emitThinkingProgress, EngineAttachment, EngineRuntime, EngineRuntimeCapabilities, EngineSendOptions, EngineThinkingLevel, EngineTurnTokenUsage, HistoryEntry, isAutonomousModeEnabled, JsonLineClient, NativeSession, normalizeProviderTokenUsage, prepareAgentChildEnv, prepareRemoteAgentChildEnv, raceWithCancellation, RpcPacket, shouldPreserveSessionId, withTimeout } from './runtime';
 import { createMultiStepTurnUsageAccumulator, withMatchingUsageSteps } from './usageTracker';
 
 interface CodexContent { type: string; text?: string; url?: string; image_url?: string; path?: string }
@@ -759,7 +759,7 @@ export class CodexRuntime implements EngineRuntime {
 		return visibleHistory(out);
 	}
 
-	private async listRemote(token: vscode.CancellationToken, projectCwd?: string): Promise<NativeSession[]> {
+	private async listRemote(token: vscode.CancellationToken, projectCwd?: string, nativeId?: string): Promise<NativeSession[]> {
 		if (!this.remoteTarget || token.isCancellationRequested) {
 			return [];
 		}
@@ -796,10 +796,12 @@ export class CodexRuntime implements EngineRuntime {
 				`                except Exception: continue`,
 				`                if isinstance(d, dict) and d.get("id"): idx[str(d["id"])] = d`,
 				`    except OSError: pass`,
+				`native_id = ${JSON.stringify(nativeId ?? '')}`,
 				`files = []`,
 				`for dirpath, _, filenames in os.walk(sdir):`,
 				`    for fn in filenames:`,
 				`        if fn.startswith("rollout-") and (fn.endswith(".jsonl") or fn.endswith(".jsonl.zst")):`,
+				`            if native_id and not fn.endswith((native_id + ".jsonl", native_id + ".jsonl.zst")): continue`,
 				`            fp = os.path.join(dirpath, fn)`,
 				`            try: files.append((os.path.getmtime(fp), fp))`,
 				`            except OSError: pass`,
@@ -907,7 +909,7 @@ export class CodexRuntime implements EngineRuntime {
 					} catch { /* ignore */ }
 				}
 				// Merge any live threads from already-running app-server slots without spinning up a cold daemon
-				if (this.clientSlots.size > 0) {
+				if (!nativeId && this.clientSlots.size > 0) {
 					try {
 						const client = await withTimeout(this.ensureReady(), 4000);
 						const resp = await withTimeout(client.request<{ data?: Thread[]; threads?: Thread[] }>('thread/list', { limit: 100 }), 4000);
@@ -924,6 +926,10 @@ export class CodexRuntime implements EngineRuntime {
 
 		try {
 			const client = await withTimeout(this.ensureReady(), 8000);
+			if (nativeId) {
+				const { thread } = await client.request<{ thread: Thread }>('thread/read', { threadId: nativeId, includeTurns: false }, { token, timeoutMs: 5000 });
+				return [this.session(thread)];
+			}
 			const rpcSessions: NativeSession[] = [];
 			const seen = new Set<string>();
 			let cursor: string | undefined;
@@ -950,10 +956,11 @@ export class CodexRuntime implements EngineRuntime {
 			}
 		} catch { /* Fall back to scanning remote codexHome sessions over SSH. */ }
 
+		const pattern = 'rollout-*' + (nativeId ?? '') + '.jsonl';
 		const posixScript = [
 			`root=${homeRoot ? posixQuote(homeRoot) : '"${CODEX_HOME:-$HOME/.codex}"'}`,
 			`[ -d "$root/sessions" ] || exit 0`,
-			`find "$root/sessions" -type f -name 'rollout-*.jsonl' 2>/dev/null | head -n 120 | while IFS= read -r f; do`,
+			`find "$root/sessions" -type f -name ${posixQuote(pattern)} 2>/dev/null | head -n 120 | while IFS= read -r f; do`,
 			`  m=$(stat -c "%Y" "$f" 2>/dev/null || stat -f "%m" "$f" 2>/dev/null || echo 0)`,
 			`  printf '__AEX_CDX__\\t%s\\t%s\\n' "$m" "$f"`,
 			`  head -n 30 -- "$f" 2>/dev/null || true`,
@@ -963,7 +970,7 @@ export class CodexRuntime implements EngineRuntime {
 			`$root = ${homeRoot ? psSingleQuote(homeRoot) : 'if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $env:USERPROFILE ".codex" }'}`,
 			`$sdir = Join-Path $root 'sessions'`,
 			`if (Test-Path -LiteralPath $sdir) {`,
-			`  Get-ChildItem -LiteralPath $sdir -Recurse -Filter 'rollout-*.jsonl' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 120 | ForEach-Object {`,
+			`  Get-ChildItem -LiteralPath $sdir -Recurse -Filter ${psSingleQuote(pattern)} -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 120 | ForEach-Object {`,
 			`    $ms = [int64]([DateTimeOffset]$_.LastWriteTimeUtc).ToUnixTimeMilliseconds()`,
 			`    Write-Output ("__AEX_CDX__" + [char]9 + $ms + [char]9 + $_.FullName)`,
 			`    Get-Content -LiteralPath $_.FullName -TotalCount 30 -Encoding UTF8 -ErrorAction SilentlyContinue`,
@@ -1020,9 +1027,9 @@ export class CodexRuntime implements EngineRuntime {
 		return sessions;
 	}
 
-	async list(token: vscode.CancellationToken, projectCwd?: string): Promise<NativeSession[]> {
+	async list(token: vscode.CancellationToken, projectCwd?: string, nativeId?: string): Promise<NativeSession[]> {
 		if (this.remoteTarget) {
-			return this.listRemote(token, projectCwd);
+			return this.listRemote(token, projectCwd, nativeId);
 		}
 		// Resolve CODEX_HOME directly without cold-booting `codex app-server` during fast local scans
 		const codexHome = this.codexHome || process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
@@ -1035,7 +1042,7 @@ export class CodexRuntime implements EngineRuntime {
 		let files: string[];
 		try {
 			files = (await fs.readdir(path.join(codexHome, 'sessions'), { recursive: true, withFileTypes: true }))
-				.filter(entry => entry.isFile() && entry.name.startsWith('rollout-') && entry.name.endsWith('.jsonl')).map(entry => path.join(entry.parentPath, entry.name));
+				.filter(entry => entry.isFile() && entry.name.startsWith('rollout-') && entry.name.endsWith((nativeId ?? '') + '.jsonl')).map(entry => path.join(entry.parentPath, entry.name));
 		} catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') { return []; } throw error; }
 		// Bound stat + read to the 120 most recently modified rollouts
 		const STAT_CONCURRENCY = 24;
@@ -1051,7 +1058,7 @@ export class CodexRuntime implements EngineRuntime {
 			}
 		}));
 		statEntries.sort((a, b) => b.mtimeMs - a.mtimeMs);
-		const topFiles = statEntries.slice(0, 120).map(e => e.file);
+		const topFiles = (nativeId ? statEntries : statEntries.slice(0, 120)).map(e => e.file);
 		const sessions: NativeSession[] = [];
 		for (let offset = 0; offset < topFiles.length && !token.isCancellationRequested; offset += 16) {
 			const batch = await Promise.all(topFiles.slice(offset, offset + 16).map(file => this.readSession(file, index, token)));
@@ -1173,7 +1180,7 @@ export class CodexRuntime implements EngineRuntime {
 		}
 		this.sessionScopeKeys.set(session.id, scopeKey);
 		const reqOpts = { timeoutMs: 25_000, token };
-		if (session.unmaterialized) {
+		if (session.unmaterialized && !shouldPreserveSessionId(session)) {
 			const preservedLabel = (session as { customLabel?: boolean }).customLabel && session.label ? session.label : undefined;
 			const result = await client.request<{ thread: Thread; model?: string }>('thread/start', this.threadStartParams(session.cwd, options), reqOpts);
 			loaded.add(result.thread.id);
@@ -1208,8 +1215,11 @@ export class CodexRuntime implements EngineRuntime {
 		} catch (error) {
 			if (token?.isCancellationRequested || error instanceof vscode.CancellationError) { return; }
 			const errMsg = error instanceof Error ? error.message : String(error);
-			const isMissingThread = /no rollout found|not[ _-]?found|does not exist|invalid[ _-]*thread|unknown[ _-]*thread/i.test(errMsg);
+			const isMissingThread = (error as { code?: number })?.code === -32602 || /-32602|no rollout found|not[ _-]?found|does not exist|invalid[ _-]*thread|unknown[ _-]*thread/i.test(errMsg);
 			if (!isMissingThread) { throw error; }
+			if (shouldPreserveSessionId(session)) {
+				throw new Error(vscode.l10n.t('Cannot resume Codex thread {0}: {1}', session.id, errMsg));
+			}
 			const prevId = session.id;
 			const preservedLabel = (session as { customLabel?: boolean }).customLabel && session.label ? session.label : undefined;
 			const started = await client.request<{ thread: Thread; model?: string }>('thread/start', this.threadStartParams(session.cwd, options), reqOpts);
@@ -1636,6 +1646,9 @@ export class CodexRuntime implements EngineRuntime {
 			if (!turnDispatched && !token.isCancellationRequested && /thread[^\n]*(?:not[ _-]?found|does not exist)|no rollout found|invalid[ _-]*thread|unknown[ _-]*thread/i.test(msg)) {
 				const slotForCleanup = this.clientSlots.get(scopeKey);
 				slotForCleanup?.loaded.delete(session.id);
+				if (shouldPreserveSessionId(session)) {
+					throw new Error(vscode.l10n.t('Cannot resume Codex thread {0}: {1}', session.id, msg));
+				}
 				session.unmaterialized = true;
 				session.provisional = true;
 				await this.prepareSession(session, options, token);

@@ -1,3 +1,8 @@
+/*---------------------------------------------------------------------------------------------
+ *  Copyright (c) Microsoft Corporation. All rights reserved.
+ *  Licensed under the MIT License. See License.txt in the project root for license information.
+ *--------------------------------------------------------------------------------------------*/
+
 import { Event } from '../../../../base/common/event.js';
 import { DisposableStore } from '../../../../base/common/lifecycle.js';
 import { URI } from '../../../../base/common/uri.js';
@@ -42,6 +47,14 @@ function readSnapshot<T extends { revision: number }>(storage: IStorageService, 
 function readPositions(storage: IStorageService): Record<string, Position> {
 	return readSnapshot(storage, ADE_SESSION_TREE_KEY, latestOutline)?.positions
 		?? storage.getObject('aexus.ade.sessionTree.v1', StorageScope.PROFILE, {});
+}
+
+function savePositions(storage: IStorageService, positions: Record<string, Position>): number {
+	const revision = Math.max(Date.now(), (latestOutline.get(storage)?.revision ?? 0) + 1);
+	const snapshot = { revision, positions: { ...positions } };
+	latestOutline.set(storage, snapshot);
+	storage.store(ADE_SESSION_TREE_KEY, snapshot, StorageScope.PROFILE, StorageTarget.MACHINE);
+	return revision;
 }
 
 /** Only the project sidebar owns this selection. A catalog refresh never adds sessions. */
@@ -100,13 +113,18 @@ export class AdeSessionSelection {
 
 	remove(resource: URI, hide = false): void {
 		const keys = this.members([]);
-		if (keys.delete(resource.toString()) || hide) { this.save(keys, hide ? resource : undefined); }
+		if (keys.delete(resource.toString()) || hide || latestSelection.get(this.storage)?.hidden?.includes(resource.toString())) {
+			this.save(keys, resource, hide);
+		}
 	}
 
-	private save(keys: Set<string>, hide?: URI): void {
+	private save(keys: Set<string>, removed?: URI, hide = false): void {
 		const revision = Math.max(Date.now(), (latestSelection.get(this.storage)?.revision ?? 0) + 1);
 		const hidden = new Set(readSnapshot(this.storage, selectionKey, latestSelection)?.hidden);
-		if (hide) { hidden.add(hide.toString()); }
+		if (removed) {
+			if (hide) { hidden.add(removed.toString()); }
+			else { hidden.delete(removed.toString()); }
+		}
 		const snapshot = { revision, members: [...keys], hidden: [...hidden].filter(key => !keys.has(key)) };
 		latestSelection.set(this.storage, snapshot);
 		this.storage.store(selectionKey, snapshot, StorageScope.PROFILE, StorageTarget.MACHINE);
@@ -127,19 +145,55 @@ export class AdeSessionTree {
 	private readonly nodes = new Map<string, SessionNode>();
 	private readonly roots = new Map<string, SessionNode[]>();
 
+	static purgeDeleted(deletedKey: string, storage: IStorageService): void {
+		const positions = { ...readPositions(storage) };
+		const children = Object.keys(positions).filter(key => positions[key].parent === deletedKey);
+		if (!positions[deletedKey] && !children.length) { return; }
+
+		let formerParent = positions[deletedKey]?.parent;
+		const visiting = new Set([deletedKey]);
+		for (let key = formerParent; key; key = positions[key]?.parent) {
+			if (visiting.has(key)) { formerParent = undefined; break; }
+			visiting.add(key);
+		}
+		for (const child of children) {
+			positions[child] = { ...positions[child], parent: formerParent };
+		}
+		if (formerParent && positions[formerParent]?.collapsed) {
+			positions[formerParent] = { ...positions[formerParent], collapsed: false };
+		}
+		delete positions[deletedKey];
+		savePositions(storage, positions);
+	}
+
 	constructor(
 		catalog: readonly IAdeEngineSession[],
 		private readonly storage: IStorageService,
 		private readonly identity: IUriIdentityService,
 	) {
 		this.positions = { ...readPositions(storage) };
+		// Break one edge per corrupt cycle, including paths through hidden sessions.
+		const visited = new Set<string>();
+		for (const key of Object.keys(this.positions)) {
+			if (visited.has(key)) { continue; }
+			const visiting = new Set<string>();
+			let current: string | undefined = key;
+			while (current && !visited.has(current)) {
+				visited.add(current);
+				visiting.add(current);
+				current = this.positions[current]?.parent;
+			}
+			if (current && visiting.has(current)) {
+				this.positions[current] = { ...this.positions[current], parent: undefined };
+			}
+		}
 		for (const session of catalog) {
 			const key = session.resource.toString();
 			this.nodes.set(key, { key, session, children: [], collapsed: !!this.positions[key]?.collapsed });
 		}
 		for (const node of this.nodes.values()) {
 			const parent = this.nodes.get(this.positions[node.key]?.parent ?? '');
-			if (parent && this.canMove(node.key, parent.key)) {
+			if (parent && this.identity.extUri.isEqual(node.session.projectUri, parent.session.projectUri)) {
 				node.parent = parent;
 				parent.children.push(node);
 			} else {
@@ -166,23 +220,26 @@ export class AdeSessionTree {
 		return this.roots.get(this.identity.extUri.getComparisonKey(uri)) ?? [];
 	}
 
-	rows(project?: URI) {
+	rows(scope?: URI | SessionNode) {
 		const rows: { node: SessionNode; depth: number }[] = [];
 		const visit = (node: SessionNode, depth: number) => {
 			rows.push({ node, depth });
 			for (const child of node.children) { visit(child, depth + 1); }
 		};
-		for (const root of project ? this.forProject(project) : [...this.roots.values()].flat()) { visit(root, 0); }
+		if (scope && !URI.isUri(scope)) {
+			for (const child of scope.children) { visit(child, 1); }
+		} else {
+			for (const root of scope ? this.forProject(scope) : [...this.roots.values()].flat()) { visit(root, 0); }
+		}
 		return rows;
 	}
 
 	canMove(source: string, target: string): boolean {
 		const node = this.nodes.get(source);
-		let dest = this.nodes.get(target);
+		const dest = this.nodes.get(target);
 		if (!node || !dest || !this.identity.extUri.isEqual(node.session.projectUri, dest.session.projectUri)) { return false; }
-		while (dest) {
-			if (dest === node) { return false; }
-			dest = dest.parent;
+		for (let key: string | undefined = target; key; key = this.positions[key]?.parent) {
+			if (key === source) { return false; }
 		}
 		return true;
 	}
@@ -207,22 +264,14 @@ export class AdeSessionTree {
 			ancestor.collapsed = false;
 			if (this.positions[ancestor.key]?.collapsed) { this.positions[ancestor.key] = { ...this.positions[ancestor.key], collapsed: false }; }
 		}
-		this.save();
+		savePositions(this.storage, this.positions);
 	}
 
-	setCollapsed(key: string, collapsed: boolean): void {
+	setCollapsed(key: string, collapsed: boolean): number | undefined {
 		const node = this.get(key);
 		if (node.collapsed === collapsed) { return; }
 		node.collapsed = collapsed;
 		this.positions[key] = { ...this.positions[key], collapsed };
-		this.save();
-	}
-
-	private save(): void {
-		const previous = latestOutline.get(this.storage);
-		const revision = Math.max(Date.now(), (previous?.revision ?? 0) + 1);
-		const snapshot = { revision, positions: { ...this.positions } };
-		latestOutline.set(this.storage, snapshot);
-		this.storage.store(ADE_SESSION_TREE_KEY, snapshot, StorageScope.PROFILE, StorageTarget.MACHINE);
+		return savePositions(this.storage, this.positions);
 	}
 }

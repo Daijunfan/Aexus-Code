@@ -54,14 +54,15 @@
 				["session import", "URI [PROJECT]", "添加到项目侧栏"],
 				["session remove", "URI", "从侧栏移除，保留原会话"],
 				["session tree", "[PROJECT] [--nested]", "读取侧栏层级"],
-				["session children", "URI", "列出直接子会话"],
+				["session children", "URI [--all]", "列出直接子会话，加 --all 递归列出全部后代"],
+				["session parent", "URI [--all]", "查询父会话，加 --all 返回完整上级链路（根节点无上司）"],
 				["session create-child", "PARENT_URI ENGINE [TITLE]", "新建下级会话"],
 				["session nest", "URI PARENT_URI", "移动到父会话下"],
 				["session unnest", "URI", "移回项目根层级"],
 				["session move", "URI TARGET_URI before|after", "在侧栏中调整顺序"],
 				["session collapse", "URI", "折叠子树"],
 				["session expand", "URI", "展开子树"],
-				["session attach", "PROJECT ENGINE NATIVE_ID", "按原生 ID 关联已有会话"],
+				["session attach", "PROJECT ENGINE NATIVE_ID [PARENT_URI]", "按原生 ID 关联已有/外部会话，可选直接挂接到父会话"],
 				["session open", "URI [main]", "在主编辑区打开会话"],
 				["session rename", "URI TITLE", "重命名会话"]
 			]
@@ -77,7 +78,7 @@
 				["session context", "URI [LIMIT=10] [OFFSET=0]", "分页读取最近消息"],
 				["session history", "URI [LIMIT] [OFFSET]", "分页读取历史记录"],
 				["session share-id", "SOURCE_URI DEST_URI [MESSAGE] [--wait]", "向目标会话分享来源 ID"],
-				["session send", "URI MESSAGE [--wait]", "向会话发送消息"],
+				["session send", "URI MESSAGE [--wait]", "向任意引擎会话发送消息，--wait 等待回复完成"],
 				["session relay", "SOURCE_URI DEST_URI [MESSAGE] [--wait]", "转达消息，省略正文时转达最近回复"]
 			]
 		},
@@ -233,9 +234,11 @@
 		"Use a single \"-\" argument to read text from stdin. Use {\"$uri\":\"file:///...\"} in command arguments.",
 		"list shows the full catalog. tree shows the project sidebar only.",
 		"import adds a session to its project. remove hides it without deleting the original.",
-		"create, create-child, attach and nest also add their sessions to the sidebar.",
-		"Nesting is visual only. nest moves an existing subtree within its project.",
-		"unnest returns it to the project root. tree includes collapsed descendants.",
+		"create, create-child, attach and nest also add their sessions to the sidebar; attach accepts an optional PARENT_URI to nest under a same-project parent.",
+		"Nesting is visual only. session nest moves an existing subtree within its project and rejects self-loops or cycles.",
+		"session unnest detaches a session from its parent while keeping its subtree intact at the project root; tree includes collapsed descendants.",
+		"session delete URI --yes permanently deletes the session, promotes direct children to its former parent (or project root), and purges topology.",
+		"session children URI [--all] lists direct children or all descendants; session parent URI [--all] returns the parent or full ancestor chain (null/[] for roots).",
 		"Add --nested to omit ungrouped sessions.",
 		"With no relay message the last assistant reply is forwarded. Commands return JSON."
 	]

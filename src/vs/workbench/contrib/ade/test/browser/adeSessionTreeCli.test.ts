@@ -1,17 +1,29 @@
+/*---------------------------------------------------------------------------------------------
+ *  Copyright (c) Microsoft Corporation. All rights reserved.
+ *  Licensed under the MIT License. See License.txt in the project root for license information.
+ *--------------------------------------------------------------------------------------------*/
+
 import assert from 'assert';
 import { VSBuffer } from '../../../../../base/common/buffer.js';
 import { URI } from '../../../../../base/common/uri.js';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
+import { IAgentHostEnablementService } from '../../../../../platform/agentHost/common/agentHostEnablementService.js';
 import { CommandsRegistry, ICommandService } from '../../../../../platform/commands/common/commands.js';
 import { IFileService } from '../../../../../platform/files/common/files.js';
 import { IStorageService, StorageScope, StorageTarget } from '../../../../../platform/storage/common/storage.js';
+import { IUriIdentityService } from '../../../../../platform/uriIdentity/common/uriIdentity.js';
+import { EditorInput } from '../../../../common/editor/editorInput.js';
+import { IEditorService } from '../../../../services/editor/common/editorService.js';
 import { IViewsService } from '../../../../services/views/common/viewsService.js';
 import { workbenchInstantiationService } from '../../../../test/browser/workbenchTestServices.js';
 import { ChatRequestQueueKind, IChatService } from '../../../chat/common/chatService/chatService.js';
+import { IChatSessionsService } from '../../../chat/common/chatSessionsService.js';
+import { ChatEditorInput } from '../../../chat/browser/widgetHosts/editor/chatEditorInput.js';
 import '../../browser/adeControl.js';
+import { codexEditorResource } from '../../browser/adeNativeEditor.js';
 import { getProjectIcon, ProjectIcons } from '../../browser/adeProjectIcon.js';
-import { ADE_SESSION_TREE_KEY, AdeSessionSelection } from '../../browser/adeSessionTree.js';
-import { IAdeSessionsService } from '../../browser/adeSessionsService.js';
+import { ADE_SESSION_TREE_KEY, AdeSessionSelection, AdeSessionTree } from '../../browser/adeSessionTree.js';
+import { AdeSessionsService, IAdeSessionsService } from '../../browser/adeSessionsService.js';
 import { IAdeProjectsService } from '../../common/ade.js';
 
 suite('ADE session tree CLI', () => {
@@ -78,6 +90,7 @@ suite('ADE session tree CLI', () => {
 		await call('refresh', remote.toString());
 		assert.deepStrictEqual(refreshed, ['dev']);
 		await assert.rejects(call('send', 'same', 'no'), /Ambiguous/);
+		await assert.rejects(call('parent', 'same'), /Ambiguous/);
 		await assert.rejects(call('history', target, '-1'), /Expected/);
 		await call('context', target);
 		await call('history', source, '3', '5');
@@ -117,12 +130,13 @@ suite('ADE session tree CLI', () => {
 		const alpha = projects.registerProject(URI.file('/qa/Alpha'), 'Alpha').uri;
 		const beta = projects.registerProject(URI.file('/qa/Beta'), 'Beta').uri;
 		const sessions = ['aexus-codex:/1', 'aexus-claude:/1', 'aexus-pi:/3', 'aexus-codex:/4', 'aexus-pi:/5'].map((id, i) =>
-			Object.freeze({ resource: URI.parse(id), engineId: URI.parse(id).scheme, label: 'Task ' + i, projectUri: i === 4 ? beta : alpha, running: i === 1 }));
+			Object.freeze({ resource: URI.parse(id), nativeId: 'id' + i, engineId: URI.parse(id).scheme, label: 'Task ' + i, projectUri: i === 4 ? beta : alpha, running: i === 1 }));
 		const [root, child, leaf, sibling, foreign] = sessions.map(s => s.resource.toString());
 		let runtimeCalls = 0;
 		const unexpected = (): never => { runtimeCalls++; throw Error('Unexpected runtime call'); };
 		inst.stub(IAdeSessionsService, {
 			catalog: async () => sessions.slice(), create: unexpected, attach: unexpected, rename: unexpected,
+			secretaries: async () => [{ ...sessions[0], resource: URI.parse('aexus-pi:/secretary'), nativeId: 'sec', secretary: true, current: true }],
 			delete: unexpected, stop: unexpected, getHistory: unexpected, secretary: unexpected,
 		});
 		inst.stub(IChatService, { acquireOrLoadSession: unexpected, sendRequest: unexpected, cancelCurrentRequestForSession: unexpected });
@@ -136,16 +150,30 @@ suite('ADE session tree CLI', () => {
 		assert.deepStrictEqual(await tree(), []);
 		assert.strictEqual((await call('list') as Row[]).length, sessions.length);
 		assert.deepStrictEqual((await call('importable', 'Beta') as Row[]).map(r => r.uri), [foreign]);
-		await call('nest', child, root);
+		await call('nest', 'id1', 'id0');
 		await call('nest', leaf, child);
 		await call('nest', sibling, root);
-		await call('move', sibling, child, 'before');
-		await call('collapse', root);
+		await call('move', 'id3', 'id1', 'before');
+		await call('collapse', 'id0');
 		assert.deepStrictEqual((await tree('Alpha')).map(r => [r.uri, r.visualParent, r.depth]), [
 			[root, null, 0], [sibling, root, 1], [child, root, 1], [leaf, child, 2],
 		]);
 		assert.deepStrictEqual((await tree('--nested')).map(r => r.uri), [root, sibling, child, leaf]);
 		assert.deepStrictEqual((await call('children', root) as Row[]).map(r => r.uri), [sibling, child]);
+		assert.deepStrictEqual((await call('children', 'id0', '--all') as Row[]).map(r => [r.uri, r.depth]), [[sibling, 1], [child, 1], [leaf, 2]]);
+		assert.deepStrictEqual((await call('children', child, '--all') as Row[]).map(r => r.depth), [1]);
+		type Parent = Row & { hasParent: boolean; parent: Row | null; ancestors?: Row[] };
+		const direct = await call('parent', leaf) as Parent;
+		assert.strictEqual(direct.hasParent, true);
+		assert.strictEqual(direct.parent?.uri, child);
+		assert.strictEqual(direct.ancestors, undefined);
+		assert.deepStrictEqual((await call('parent', 'id2', '--all') as Parent).ancestors?.map(r => r.uri), [child, root]);
+		for (const id of [root, foreign, 'sec', 'aexus-pi:/secretary']) {
+			const row = await call('parent', id, '--all') as Parent;
+			assert.deepStrictEqual([row.hasParent, row.parent, row.visualParent, row.ancestors], [false, null, null, []]);
+			if (id !== root) { assert.deepStrictEqual(await call('children', id, '--all'), []); }
+		}
+		await assert.rejects(call('children', 'unknown'), /Unknown session/);
 		const snapshot = await tree();
 		assert.strictEqual(snapshot.length, sessions.length - 1);
 		assert.strictEqual(snapshot.find(r => r.uri === root)?.collapsed, true);
@@ -164,10 +192,10 @@ suite('ADE session tree CLI', () => {
 		await call('import', child);
 		assert.deepStrictEqual(await tree(), snapshot);
 
-		await call('expand', root);
+		await call('expand', 'id0');
 		await call('move', sibling, child, 'after');
 		assert.deepStrictEqual((await tree('Alpha')).map(r => r.uri), [root, child, leaf, sibling]);
-		await call('unnest', child);
+		await call('unnest', 'id1');
 		const final = await tree('Alpha');
 		assert.strictEqual(final.find(r => r.uri === root)?.collapsed, false);
 		assert.strictEqual(final.find(r => r.uri === child)?.visualParent, null);
@@ -178,6 +206,147 @@ suite('ADE session tree CLI', () => {
 		assert.strictEqual(remaining.find(r => r.uri === leaf)?.visualParent, null);
 		assert.strictEqual(remaining.find(r => r.uri === sibling)?.visualParent, root);
 		assert.strictEqual(runtimeCalls, 0);
+	});
+
+	test('session open requires an editor for the requested session even when the native handler reports success', async () => {
+		const inst = workbenchInstantiationService(undefined, store);
+		const projectUri = inst.get(IAdeProjectsService).registerProject(URI.file('/qa/Alpha')).uri;
+		const entry = { resource: URI.parse('aexus-codex:/one'), engineId: 'aexus-codex', label: 'One', projectUri };
+		const editors: EditorInput[] = [{ resource: codexEditorResource('other') } as EditorInput];
+		inst.stub(IEditorService, { editors, activeEditor: editors[0] });
+		inst.stub(IAdeSessionsService, { catalog: async () => [entry], openNativeEditor: async () => true });
+		const { handler } = CommandsRegistry.getCommand('aexus.ade.control')!;
+		const open = async (): Promise<unknown> => inst.invokeFunction(handler, ['session', 'open', entry.resource.toString()]);
+		await assert.rejects(open(), /No editor opened for session aexus-codex:\/one/);
+		editors.push({ resource: codexEditorResource('one') } as EditorInput);
+		assert.strictEqual((await open() as { uri: string }).uri, entry.resource.toString());
+
+		editors.length = 0;
+		inst.stub(IAgentHostEnablementService, {});
+		inst.stub(IChatService, { getSession: () => undefined, getSessionTitle: () => undefined });
+		inst.stub(IChatSessionsService, {});
+		inst.stub(IAdeSessionsService, 'openNativeEditor', async () => false);
+		inst.stub(IEditorService, 'openEditor', async (input: ChatEditorInput) => { editors.push(store.add(input)); });
+		await open();
+		assert.ok(editors[0] instanceof ChatEditorInput);
+		assert.strictEqual(editors[0].sessionResource?.toString(), entry.resource.toString());
+	});
+
+	test('concurrent attaches keep both children when the first waits for folder expansion', async () => {
+		const inst = workbenchInstantiationService(undefined, store);
+		const folder = { uri: URI.file('/qa/Alpha'), name: 'Alpha', collapsed: true };
+		const entries = ['root', 'first', 'second'].map(nativeId => ({
+			resource: URI.parse('aexus-pi:/' + nativeId), engineId: 'aexus-pi', nativeId, label: nativeId, projectUri: folder.uri,
+		}));
+		const [root, first, second] = entries.map(e => e.resource.toString());
+		const { handler } = CommandsRegistry.getCommand('aexus.ade.control')!;
+		const call = async (...args: string[]): Promise<unknown> => inst.invokeFunction(handler, ['session', ...args]);
+		const attach = (id: string) => call('attach', folder.name, 'pi', id, root);
+		inst.stub(IAdeSessionsService, {
+			catalog: async () => entries,
+			attach: async (_engine, id) => entries.find(e => e.nativeId === id)!,
+		});
+		inst.stub(IAdeProjectsService, {
+			projects: [folder],
+			setFolderCollapsed: async () => {
+				folder.collapsed = false;
+				await attach('second');
+			},
+		});
+		await attach('first');
+		const children = await call('children', root) as { uri: string }[];
+		assert.deepStrictEqual(children.map(child => child.uri), [second, first]);
+	});
+
+	test('attach validates the parent before mutation and delete promotes only direct children after success', async () => {
+		const inst = workbenchInstantiationService(undefined, store);
+		const projectUri = inst.get(IAdeProjectsService).registerProject(URI.file('/qa/Alpha'), 'Alpha').uri;
+		const entries = ['root', 'child', 'leaf', 'other'].map(nativeId => ({
+			resource: URI.parse('aexus-pi:/' + nativeId), engineId: 'aexus-pi', nativeId, label: nativeId,
+			projectUri: nativeId === 'other' ? URI.file('/qa/Other') : projectUri,
+		}));
+		const [root, child, leaf, other] = entries.map(e => e.resource.toString());
+		const storage = inst.get(IStorageService);
+		const selection = new AdeSessionSelection(storage);
+		let calls = 0;
+		let allowDelete = false;
+		inst.stub(IAdeSessionsService, {
+			catalog: async () => entries,
+			attach: async (_engine, id) => { calls++; return entries.find(e => e.nativeId === id)!; },
+			delete: async () => { if (!allowDelete) { throw Error('busy'); } },
+		});
+		const { handler } = CommandsRegistry.getCommand('aexus.ade.control')!;
+		const call = async (...args: string[]): Promise<unknown> => inst.invokeFunction(handler, ['session', ...args]);
+		const attach = (id: string, parent: string) => call('attach', 'Alpha', 'pi', id, parent);
+		await assert.rejects(attach('child', 'missing'), /Unknown/);
+		await assert.rejects(attach('child', other), /different project/);
+		assert.strictEqual(calls, 0);
+		await assert.rejects(attach('other', root), /different project/);
+		assert.strictEqual(storage.get(ADE_SESSION_TREE_KEY, StorageScope.PROFILE), undefined);
+		assert.deepStrictEqual(selection.filter(entries), []);
+		const row = await attach('child', root) as { uri: string; visualParent: string };
+		assert.deepStrictEqual([row.uri, row.visualParent], [child, root]);
+		await attach('leaf', 'child');
+		await call('collapse', root);
+		const before = storage.get(ADE_SESSION_TREE_KEY, StorageScope.PROFILE);
+		await assert.rejects(attach('root', leaf), /subtree/);
+		await assert.rejects(call('delete', child), /--yes/);
+		await assert.rejects(call('delete', child, '--yes'), /busy/);
+		assert.strictEqual(storage.get(ADE_SESSION_TREE_KEY, StorageScope.PROFILE), before);
+		assert.strictEqual(selection.has(entries[1].resource), true);
+		allowDelete = true;
+		assert.strictEqual(await call('delete', 'child', '--yes'), child);
+		assert.strictEqual(selection.has(entries[1].resource), false);
+		const snapshot = storage.get(ADE_SESSION_TREE_KEY, StorageScope.PROFILE)!;
+		const { positions } = JSON.parse(snapshot);
+		assert.strictEqual(positions[child], undefined);
+		assert.strictEqual(positions[leaf].parent, root);
+		assert.strictEqual(positions[root].collapsed, false);
+		AdeSessionTree.purgeDeleted(child, storage);
+		assert.strictEqual(storage.get(ADE_SESSION_TREE_KEY, StorageScope.PROFILE), snapshot);
+	});
+
+	test('service deletion works without an Explorer and prunes references to an implicit root', async () => {
+		const inst = workbenchInstantiationService(undefined, store);
+		const storage = inst.get(IStorageService);
+		const entries = ['root', 'child', 'leaf'].map(label => ({
+			label, resource: URI.parse('aexus-pi:/' + label), engineId: 'aexus-pi', projectUri: URI.file('/qa/Alpha'),
+		}));
+		const [root, child, leaf] = entries.map(e => e.resource.toString());
+		const selection = new AdeSessionSelection(storage);
+		selection.add(entries);
+		const tree = () => new AdeSessionTree(entries, storage, inst.get(IUriIdentityService));
+		tree().move(child, root, 'inside');
+		tree().move(leaf, child, 'inside');
+		inst.stub(IChatSessionsService, {});
+		let deleted = false;
+		inst.stub(ICommandService, {}, 'executeCommand', async () => deleted);
+		const service = store.add(inst.createInstance(AdeSessionsService));
+		await assert.rejects(service.delete(entries[0]));
+		assert.strictEqual(tree().get(child).parent?.key, root);
+		deleted = true;
+		await service.delete(entries[0]);
+		assert.strictEqual(selection.has(entries[0].resource), false);
+		assert.strictEqual(tree().get(child).parent, undefined);
+		assert.strictEqual(tree().get(leaf).parent?.key, child);
+		await service.delete(entries[1]);
+		assert.ok(!storage.get(ADE_SESSION_TREE_KEY, StorageScope.PROFILE)!.includes(child));
+	});
+
+	test('corrupt cycles cannot hide nodes or produce a self-parent on deletion', () => {
+		const inst = workbenchInstantiationService(undefined, store);
+		const storage = inst.get(IStorageService);
+		const entries = ['a', 'b', 'c'].map(label => ({
+			label, resource: URI.parse('aexus-pi:/' + label), engineId: 'aexus-pi', projectUri: URI.file('/qa/Alpha'),
+		}));
+		const [a, b, c] = entries.map(e => e.resource.toString());
+		storage.store(ADE_SESSION_TREE_KEY, { revision: 1, positions: { [a]: { parent: b }, [b]: { parent: a }, [c]: { parent: c } } }, StorageScope.PROFILE, StorageTarget.MACHINE);
+		const tree = new AdeSessionTree(entries, storage, inst.get(IUriIdentityService));
+		assert.deepStrictEqual(tree.rows().map(r => r.node.key).sort(), [a, b, c]);
+		AdeSessionTree.purgeDeleted(a, storage);
+		const { positions } = JSON.parse(storage.get(ADE_SESSION_TREE_KEY, StorageScope.PROFILE)!);
+		assert.strictEqual(positions[a], undefined);
+		assert.strictEqual(positions[b].parent, undefined);
 	});
 
 	test('migrates manually named and nested sessions once, without adopting every ranked sibling', () => {
@@ -223,7 +392,9 @@ suite('ADE session tree CLI', () => {
 		const call = async (...args: string[]): Promise<unknown> => inst.invokeFunction(handler, ['session', ...args]);
 		const tree = async () => (await call('tree') as { title: string }[]).map(row => row.title);
 		await call('create', 'Alpha', 'pi');
-		await call('attach', 'Alpha', 'pi', 'attached');
+		const attached = await call('attach', 'Alpha', 'pi', 'attached') as { uri: string };
+		assert.strictEqual(attached.uri, entries[1].resource.toString());
+		assert.ok(!Object.hasOwn(attached, 'visualParent'));
 		await call('refresh', 'Alpha');
 		assert.deepStrictEqual(await tree(), ['new', 'attached']);
 		await call('import', entries[3].resource.toString());

@@ -39,7 +39,10 @@ const panelViews = new Map([
 
 export function nativeSessionResource(editor: EditorInput | undefined): URI | undefined {
 	if (!editor) { return undefined; }
-	if ((editor.typeId === 'workbench.input.adeExtensionWebview' || editor.typeId === 'workbench.input.adeRemote') && 'sessionResource' in editor && URI.isUri(editor.sessionResource)) { return editor.sessionResource; }
+	if (editor.typeId === 'workbench.input.adeExtensionWebview' || editor.typeId === 'workbench.input.adeRemote') {
+		const { sessionResource } = editor as EditorInput & { sessionResource?: URI };
+		if (URI.isUri(sessionResource)) { return sessionResource; }
+	}
 	const bound = editor instanceof WebviewInput ? editor.agentSessionResource : bindings.get(editor);
 	if (bound) { return bound; }
 	const uri = editor.resource;
@@ -150,6 +153,7 @@ export async function openNativeEditor(
 		}
 	}
 	const extension = await extensions.getExtension(extensionId);
+	if (!extension && target?.resource) { return false; }
 	if (folder.scheme === Schemas.vscodeRemote && extension?.extensionLocation.scheme !== Schemas.vscodeRemote) {
 		notifications.error(localize('missingRemoteNativeAgent', "Install or enable {0} on the remote host to open this conversation.", extensionId));
 		return true;

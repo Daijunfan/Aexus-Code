@@ -5,7 +5,9 @@
 
 import assert from 'assert';
 import { $, append } from '../../../../../base/browser/dom.js';
+import { DeferredPromise, timeout } from '../../../../../base/common/async.js';
 import { Codicon } from '../../../../../base/common/codicons.js';
+import { CancellationError } from '../../../../../base/common/errors.js';
 import { Emitter, Event } from '../../../../../base/common/event.js';
 import { ThemeIcon } from '../../../../../base/common/themables.js';
 import { URI } from '../../../../../base/common/uri.js';
@@ -58,6 +60,7 @@ import {
 	IDE_AGENT_ENGINE_ICON,
 	IDE_OPEN_SESSIONS_COMMAND_ID,
 	IDE_SESSIONS_CONTAINER_ID,
+	IDE_SESSIONS_SWR_CACHE_STORAGE_KEY,
 	IDE_SESSIONS_VIEW_ID,
 	IdeSessionsViewPane,
 	IIdeNativeSessionItem,
@@ -1041,7 +1044,8 @@ suite('IDE Pure-Native Cloud Sessions panel', () => {
 		assert.strictEqual(host.querySelectorAll('.aexus-ide-session-row').length, 1);
 
 		// Enter uses the workbench list's keyboard selection event and reveals the same editor.
-		host.querySelector<HTMLElement>('.monaco-list')!.focus();
+		// Hidden Electron windows don't receive OS focus. Notify the list directly.
+		host.querySelector<HTMLElement>('.monaco-list')!.dispatchEvent(new FocusEvent('focus'));
 		const list = lists.lastFocusedList;
 		assert.ok(list instanceof WorkbenchList);
 		list.setSelection(list.getFocus(), getSelectionKeyboardEvent('keydown', false));
@@ -1461,10 +1465,15 @@ suite('IDE Pure-Native Cloud Sessions panel', () => {
 		let listCalls = 0;
 		let probeResolved = false;
 		let listStartedBeforeProbeFinished = false;
-		const probeGate: { resolve?: () => void } = {};
-		let holdNextProbe = false;
+		let probeGate: DeferredPromise<void> | undefined;
 		const listAGate: { resolve?: () => void } = {};
 		let holdNextListA = false;
+		const sessionsChanged = store.add(new Emitter<void>());
+		const renamed = store.add(new Emitter<{ resource: URI; label: string }>());
+		const submitted = store.add(new Emitter<{ chatSessionResource: URI }>());
+		instantiation.stub(IChatService, { onDidSubmitRequest: submitted.event });
+		let catalogCalls = 0;
+		let probeError: Error | undefined;
 		let currentASessions: IAdeEngineSession[] = [
 			{ engineId: 'aexus-claude', resource: resA1, projectUri: cloudA, label: 'Cached Cloud Session A1', updated: 1000 },
 		];
@@ -1474,13 +1483,14 @@ suite('IDE Pure-Native Cloud Sessions panel', () => {
 			getIcon: () => undefined,
 			getEngineName: () => 'Claude Code',
 			getEngines: async () => cloudEngines,
+			onDidChangeSessions: sessionsChanged.event,
+			onDidRenameSession: renamed.event,
+			catalog: async () => { catalogCalls++; return [...currentASessions, { ...currentASessions[0], projectUri: cloudB, resource: resB1 }]; },
 			probeEnginesForProject: async () => {
 				probeCalls++;
+				if (probeError) { throw probeError; }
 				probeResolved = false;
-				if (holdNextProbe) {
-					holdNextProbe = false;
-					await new Promise<void>(resolve => { probeGate.resolve = resolve; });
-				}
+				if (probeGate) { await probeGate.p; }
 				probeResolved = true;
 				return { engines: cloudEngines, remoteHost: 'gpu-fast' };
 			},
@@ -1557,8 +1567,7 @@ suite('IDE Pure-Native Cloud Sessions panel', () => {
 		probeCalls = 0;
 		listCalls = 0;
 		listStartedBeforeProbeFinished = false;
-		holdNextProbe = true;
-		probeGate.resolve = undefined;
+		probeGate = new DeferredPromise<void>();
 
 		projects.selectProject(cloudA);
 		// Singleflight: calling refreshSessions(false) concurrently for cloudA coalesces into 1 probe + 1 list!
@@ -1577,7 +1586,8 @@ suite('IDE Pure-Native Cloud Sessions panel', () => {
 		assert.strictEqual(listCalls, 1, 'Singleflight must not duplicate list() calls');
 
 		// Release probe -> background revalidation updates the list to [resA2, resA1]
-		(probeGate.resolve as (() => void) | undefined)?.();
+		await probeGate.complete();
+		probeGate = undefined;
 		await Promise.all([p1, p2]);
 		assert.deepStrictEqual(
 			[...host.querySelectorAll<HTMLElement>('.aexus-ide-session-row')].map(el => el.getAttribute('data-ide-session-resource')),
@@ -1598,6 +1608,70 @@ suite('IDE Pure-Native Cloud Sessions panel', () => {
 			[resB1.toString()],
 			'Stale refresh from previous folder must be dropped by scanGeneration',
 		);
+
+		projects.selectProject(cloudA);
+		pane.setVisible(true);
+		await pane.refreshSessions();
+		const count = () => host.querySelector('[data-ide-engine-filter="all"] .aexus-ide-filter-count')?.textContent;
+		assert.strictEqual(count(), '2');
+		const before = listCalls;
+		const initial = currentASessions;
+		currentASessions = [...initial, { ...initial[0], resource: URI.parse('aexus-claude:/attached'), label: 'Attached' }];
+		sessionsChanged.fire();
+		sessionsChanged.fire();
+		await timeout(100);
+		assert.strictEqual(catalogCalls, 1);
+		assert.strictEqual(listCalls, before);
+		assert.strictEqual(count(), '3');
+		currentASessions = initial.slice(1);
+		sessionsChanged.fire();
+		await timeout(200);
+		assert.strictEqual(count(), '1');
+		for (const error of [new CancellationError(), new Error('Canceled')]) {
+			probeError = error;
+			await pane.refreshSessions();
+			assert.strictEqual(host.querySelector('.aexus-ide-empty-state.is-error'), null);
+			assert.strictEqual(count(), '1');
+		}
+		probeError = undefined;
+		pane.setVisible(false);
+		currentASessions = initial;
+		sessionsChanged.fire();
+		await timeout(200);
+		assert.strictEqual(catalogCalls, 2);
+		pane.setVisible(true);
+		await timeout(0);
+		assert.strictEqual(count(), '2');
+
+		// A restart must render the saved order before the engine probe completes.
+		const storage = instantiation.get(IStorageService);
+		const cached = () => storage.getObject<Record<string, { sessions: { resource: string; label: string; updated: number }[] }>>(IDE_SESSIONS_SWR_CACHE_STORAGE_KEY, StorageScope.WORKSPACE)![cloudA.toString()].sessions;
+		pane.updateSessionTimes(new Map([[resA1.toString(), 4000]]));
+		renamed.fire({ resource: resA1, label: 'Renamed' });
+		assert.deepStrictEqual([cached()[0].label, cached()[0].updated], ['Renamed', 4000]);
+		submitted.fire({ chatSessionResource: resA2 });
+		assert.strictEqual(cached()[0].resource, resA2.toString());
+		const latest = cached()[0].updated + 1;
+		pane.updateSessionTimes(new Map([[resA1.toString(), latest]]));
+		await storage.flush();
+		assert.strictEqual(cached()[0].updated, latest);
+		currentASessions = initial.map(s => ({ ...s, updated: s.resource === resA1 ? latest : latest - 1 }));
+		probeGate = new DeferredPromise<void>();
+		const restored = store.add(instantiation.createInstance(TestSwrPane, { id: IDE_SESSIONS_VIEW_ID, title: 'Agent Sessions' }));
+		const restoredHost = append(document.body, $('.ide-swr-restored'));
+		store.add({ dispose: () => restoredHost.remove() });
+		restored.renderInto(restoredHost);
+		const order = () => [...restoredHost.querySelectorAll<HTMLElement>('.aexus-ide-session-row')].map(el => el.dataset.ideSessionResource);
+		assert.deepStrictEqual(order(), [resA1.toString(), resA2.toString()]);
+		const revalidated = restored.refreshSessions();
+		await probeGate.complete();
+		probeGate = undefined;
+		await revalidated;
+		assert.deepStrictEqual(order(), [resA1.toString(), resA2.toString()]);
+
+		probeError = new Error('Host unavailable');
+		await pane.refreshSessions();
+		assert.ok(host.querySelector('.aexus-ide-empty-state.is-error')?.textContent?.includes('Host unavailable'));
 	});
 
 	test('createAexusAgentFusionIconSvg renders Magician single-emblem fusion with unique defs IDs per instance', () => {

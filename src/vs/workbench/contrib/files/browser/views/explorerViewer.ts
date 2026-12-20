@@ -5,11 +5,13 @@
 
 import { IListAccessibilityProvider } from '../../../../../base/browser/ui/list/listWidget.js';
 import { asCSSUrl } from '../../../../../base/browser/cssValue.js';
-import { IStorageService } from '../../../../../platform/storage/common/storage.js';
+import { IStorageService, StorageScope } from '../../../../../platform/storage/common/storage.js';
 import { IAdeSessionsService } from '../../../ade/browser/adeSessionsService.js';
-import { AdeSessionTree, AdeSessionSelection, SessionNode } from '../../../ade/browser/adeSessionTree.js';
+import { ADE_SESSION_TREE_KEY, AdeSessionTree, AdeSessionSelection, SessionNode } from '../../../ade/browser/adeSessionTree.js';
 import * as DOM from '../../../../../base/browser/dom.js';
+import { Codicon } from '../../../../../base/common/codicons.js';
 import * as glob from '../../../../../base/common/glob.js';
+import { ThemeIcon } from '../../../../../base/common/themables.js';
 import { IListVirtualDelegate, ListDragOverEffectPosition, ListDragOverEffectType } from '../../../../../base/browser/ui/list/list.js';
 import { IProgressService, ProgressLocation, } from '../../../../../platform/progress/common/progress.js';
 import { INotificationService } from '../../../../../platform/notification/common/notification.js';
@@ -116,16 +118,49 @@ export class ExplorerDataSource implements IAsyncDataSource<ExplorerItem | Explo
 	) { }
 
 	private outline?: Promise<AdeSessionTree>;
+	private readonly pendingSessionCollapse = new Map<string, boolean>();
+	private writingCollapse = false;
+	private collapseRevision?: number;
 
 	invalidateSessions(): void { this.outline = undefined; }
 
+	isSessionCollapseEcho(): boolean {
+		if (this.writingCollapse) { return true; }
+		// Profile storage can also deliver earlier writes after the next click.
+		if (this.collapseRevision === undefined) { return false; }
+		const revision = this.storage.getObject<{ revision: number }>(ADE_SESSION_TREE_KEY, StorageScope.PROFILE)?.revision;
+		return revision !== undefined && revision <= this.collapseRevision;
+	}
+
+	desiredSessionCollapsed(node: SessionNode): boolean {
+		return this.pendingSessionCollapse.get(node.key) ?? node.collapsed;
+	}
+
 	async setSessionCollapsed(key: string, collapsed: boolean): Promise<void> {
-		(await this.outline)?.setCollapsed(key, collapsed);
+		this.pendingSessionCollapse.set(key, collapsed);
+		const pending = this.outline;
+		const outline = await pending;
+		if (outline && pending === this.outline) { this.flushSessionCollapse(outline); }
+	}
+
+	private flushSessionCollapse(outline: AdeSessionTree): void {
+		if (!this.pendingSessionCollapse.size) { return; }
+		this.writingCollapse = true;
+		try {
+			for (const { node } of outline.rows()) {
+				const collapsed = this.pendingSessionCollapse.get(node.key);
+				if (collapsed === undefined) { continue; }
+				this.collapseRevision = outline.setCollapsed(node.key, collapsed) ?? this.collapseRevision;
+				if (this.pendingSessionCollapse.get(node.key) === collapsed) { this.pendingSessionCollapse.delete(node.key); }
+			}
+		} finally {
+			this.writingCollapse = false;
+		}
 	}
 
 	private sessionItems(parent: ExplorerItem, nodes: SessionNode[]): ExplorerItem[] {
 		return nodes.map((node, index) => {
-			const icon = this.sessions.getIcon(node.session.engineId);
+			const icon = this.sessions.getIcon?.(node.session.engineId);
 			return new SessionExplorerItem(node, index, URI.isUri(icon) ? icon : undefined, parent, this.fileService, this.configService, this.filesConfigService);
 		});
 	}
@@ -154,9 +189,12 @@ export class ExplorerDataSource implements IAsyncDataSource<ExplorerItem | Explo
 			return this.sessionItems(element, element.node.children);
 		}
 		if (element.isRoot && this.navigation.showsSessions(element.resource)) {
-			this.outline ??= this.sessions.catalog().then(catalog =>
+			const pending = this.outline ??= this.sessions.catalog().then(catalog =>
 				new AdeSessionTree(new AdeSessionSelection(this.storage).forExplorer(catalog, uri => this.navigation.showsSessions(uri)), this.storage, this.identity));
-			return this.outline.then(tree => this.sessionItems(element, tree.forProject(element.resource)));
+			return pending.then(tree => {
+				if (pending === this.outline) { this.flushSessionCollapse(tree); }
+				return this.sessionItems(element, tree.forProject(element.resource));
+			});
 		}
 
 		if (this.findProvider.isShowingFilterResults()) {
@@ -932,11 +970,21 @@ export class FilesRenderer implements ICompressibleTreeRenderer<ExplorerItem, Fu
 			templateData.label.element.style.display = 'none';
 			templateData.contribs.forEach(c => c.setResource(undefined));
 			const row = DOM.append(templateData.container, DOM.$('.explorer-session'));
-			const icon = DOM.append(row, DOM.$('span'));
-			if (stat.icon) { icon.style.backgroundImage = asCSSUrl(stat.icon); }
-			else { icon.className = 'codicon codicon-comment-discussion'; }
-			const label = DOM.append(row, DOM.$('span'));
+			const { session } = stat.node;
 			const sessions = this.instantiationService.invokeFunction(a => a.get(IAdeSessionsService));
+			const icon = DOM.append(row, DOM.$('span', { 'aria-hidden': 'true' }));
+			const updateIcon = () => {
+				const value = sessions.getIcon?.(session.engineId) ?? stat.icon;
+				icon.className = 'ade-project-session-engine';
+				icon.style.backgroundImage = URI.isUri(value) ? asCSSUrl(value) : '';
+				if (!URI.isUri(value)) { icon.classList.add(...ThemeIcon.asClassNameArray(value ?? Codicon.commentDiscussion)); }
+			};
+			updateIcon();
+			templateData.elementDisposables.add(sessions.onDidChangeEngines(updateIcon));
+			const label = DOM.append(row, DOM.$('span.explorer-session-title'));
+			if (session.running || session.waiting) {
+				DOM.append(row, DOM.$('span.explorer-session-activity' + (session.running ? '.running' : '.waiting')));
+			}
 			const update = () => { label.textContent = row.title = sessions.getSessionTitle?.(stat.resource) ?? stat.name; };
 			update();
 			if (sessions.onDidChangeSessionTitle) {
@@ -1619,9 +1667,16 @@ export class FileDragAndDrop implements ITreeDragAndDrop<ExplorerItem> {
 		this.disposables.add(this.configurationService.onDidChangeConfiguration(e => updateDropEnablement(e)));
 	}
 
+	private blocksSessionDrop(data: IDragAndDropData, target: ExplorerItem | undefined): boolean {
+		if (target instanceof SessionExplorerItem) { return true; }
+		const items = data instanceof ElementsDragAndDropData ? FileDragAndDrop.getStatsFromDragAndDropData(data) : [];
+		if (items.some(item => item instanceof SessionExplorerItem)) { return true; }
+		const folder = target ?? this.explorerService.roots.at(-1);
+		return !!folder?.isRoot && this.projectNavigationService.showsSessions(folder.resource) && !(items.length && items.every(item => item.isRoot));
+	}
+
 	onDragOver(data: IDragAndDropData, target: ExplorerItem | undefined, targetIndex: number | undefined, targetSector: ListViewTargetSector | undefined, originalEvent: DragEvent): boolean | ITreeDragOverReaction {
-		if (target instanceof SessionExplorerItem) { return false; }
-		if (!this.dropEnabled) {
+		if (!this.dropEnabled || this.blocksSessionDrop(data, target)) {
 			return false;
 		}
 
@@ -1821,6 +1876,7 @@ export class FileDragAndDrop implements ITreeDragAndDrop<ExplorerItem> {
 
 	onDragStart(data: IDragAndDropData, originalEvent: DragEvent): void {
 		const items = FileDragAndDrop.getStatsFromDragAndDropData(data as ElementsDragAndDropData<ExplorerItem, ExplorerItem[]>, originalEvent);
+		if (items.some(item => item instanceof SessionExplorerItem)) { originalEvent.preventDefault(); return; }
 		if (items.length && originalEvent.dataTransfer) {
 			// Apply some datatransfer types to allow for dragging the element outside of the application
 			this.instantiationService.invokeFunction(accessor => fillEditorsDragData(accessor, items, originalEvent));
@@ -1836,6 +1892,7 @@ export class FileDragAndDrop implements ITreeDragAndDrop<ExplorerItem> {
 
 	async drop(data: IDragAndDropData, target: ExplorerItem | undefined, targetIndex: number | undefined, targetSector: ListViewTargetSector | undefined, originalEvent: DragEvent): Promise<void> {
 		this.compressedDropTargetDisposable.dispose();
+		if (this.blocksSessionDrop(data, target)) { return; }
 		if (target) { target = FileDragAndDrop.getCompressedStatFromDragEvent(target, originalEvent) ?? target; }
 		if (data instanceof ElementsDragAndDropData) {
 			const items = FileDragAndDrop.getStatsFromDragAndDropData(data);

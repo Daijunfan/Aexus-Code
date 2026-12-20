@@ -5,6 +5,7 @@
 
 import * as cp from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -34,7 +35,7 @@ import {
 } from './cloudTransport';
 import { AgentChildIdentity, SHARED_PURE_SCOPE_KEY, stripAdeControlEnv } from './agentEnvIsolation';
 import { resolveAcpThinkingForModel, resolveAntigravityModelId } from './engineAdapterHelpers';
-import { applyHttpConfigurationToEnv, capture, createTurnInterimUsageTracker, createTurnWorkReporter, emitThinkingProgress, EngineRuntime, EngineRuntimeCapabilities, EngineSendOptions, EngineTurnTokenUsage, findExecutable, getConfiguredEngineTurnTimeoutMs, HistoryEntry, type OpenHistory, isAutonomousModeEnabled, JsonLineClient, mergeCliPath, NativeSession, normalizeProviderTokenUsage, prepareAgentChildEnv, prepareRemoteAgentChildEnv, raceWithCancellation, readJsonOutput, RpcPacket, withTimeout, verifyNativeHistoryFile } from './runtime';
+import { applyHttpConfigurationToEnv, capture, createTurnInterimUsageTracker, createTurnWorkReporter, emitThinkingProgress, EngineRuntime, EngineRuntimeCapabilities, EngineSendOptions, EngineTurnTokenUsage, findExecutable, getConfiguredEngineTurnTimeoutMs, HistoryEntry, type OpenHistory, isAutonomousModeEnabled, JsonLineClient, mergeCliPath, NativeSession, normalizeProviderTokenUsage, prepareAgentChildEnv, prepareRemoteAgentChildEnv, raceWithCancellation, readJsonOutput, RpcPacket, shouldPreserveSessionId, withTimeout, verifyNativeHistoryFile } from './runtime';
 
 const execFile = promisify(cp.execFile);
 const zstdDecompressAsync = promisify(zlib.zstdDecompress);
@@ -176,7 +177,7 @@ export abstract class AcpRuntime implements EngineRuntime {
 
 	constructor(
 		protected readonly executable: string,
-		private readonly args: readonly string[],
+		private readonly args: readonly string[] | ((scopeKey: string) => string[]),
 		readonly remoteTarget?: CloudHostTarget,
 	) { }
 
@@ -424,7 +425,7 @@ export abstract class AcpRuntime implements EngineRuntime {
 				: undefined;
 			const client = new JsonLineClient(
 				this.executable,
-				[...this.args],
+				typeof this.args === 'function' ? this.args(scopeKey) : [...this.args],
 				effectiveCwd,
 				childEnv,
 				this.remoteTarget,
@@ -475,7 +476,8 @@ export abstract class AcpRuntime implements EngineRuntime {
 		return this.ensureClientSlot(scopeKey, identity, cwd).then(res => res.client);
 	}
 
-	protected resolveLiveScopeKey(sessionId: string): string {
+	protected resolveLiveScopeKey(session: NativeSession): string {
+		const sessionId = session.id;
 		const existingKey = this.sessionScopeKeys.get(sessionId);
 		if (existingKey) {
 			const slot = this.clientPool.get(existingKey);
@@ -592,16 +594,14 @@ export abstract class AcpRuntime implements EngineRuntime {
 		}
 	}
 
-	async prepareSession(session: NativeSession, options?: EngineSendOptions, token?: vscode.CancellationToken): Promise<void> {
+	async prepareSession(session: NativeSession, _options?: EngineSendOptions, token?: vscode.CancellationToken): Promise<void> {
 		if (token?.isCancellationRequested) {
 			return;
 		}
-		const scopeKey = options
-			? SHARED_PURE_SCOPE_KEY
-			: this.resolveLiveScopeKey(session.id);
+		const scopeKey = this.resolveLiveScopeKey(session);
 		const identity: AgentChildIdentity = { sessionId: session.id };
 		await this.retireStaleSessionSlot(session.id, scopeKey);
-		if (!session.unmaterialized || token?.isCancellationRequested) {
+		if (!session.unmaterialized || shouldPreserveSessionId(session) || token?.isCancellationRequested) {
 			return;
 		}
 		const persistentOwnerId = session.id;
@@ -616,18 +616,8 @@ export abstract class AcpRuntime implements EngineRuntime {
 		this.ingestSessionSetup(created);
 		session.id = created.sessionId;
 		session.unmaterialized = false;
-		const resolvedScopeKey = options ? SHARED_PURE_SCOPE_KEY : scopeKey;
-		if (resolvedScopeKey !== scopeKey && this.clientPool.get(scopeKey) === slot && !this.clientPool.has(resolvedScopeKey)) {
-			this.clientPool.delete(scopeKey);
-			this.clientPool.set(resolvedScopeKey, slot);
-			const savedIdentity = this.scopeIdentities.get(scopeKey);
-			this.scopeIdentities.delete(scopeKey);
-			if (savedIdentity) {
-				this.scopeIdentities.set(resolvedScopeKey, savedIdentity);
-			}
-		}
 		slot.openSessions.add(session.id);
-		this.sessionScopeKeys.set(session.id, resolvedScopeKey);
+		this.sessionScopeKeys.set(session.id, scopeKey);
 		this.knownSessions.set(session.id, session);
 	}
 
@@ -652,7 +642,7 @@ export abstract class AcpRuntime implements EngineRuntime {
 				} finally {
 					slot.loadingSessions.delete(session.id);
 				}
-			} else if (session.provisional) {
+			} else if (session.provisional && !shouldPreserveSessionId(session)) {
 				const created = await client.request<AcpSessionSetupResult>('session/new', { cwd: session.cwd, mcpServers: [] }, { timeoutMs: 25_000, token });
 				this.ingestSessionSetup(created);
 				session.id = created.sessionId;
@@ -669,9 +659,12 @@ export abstract class AcpRuntime implements EngineRuntime {
 			const errText = `${error instanceof Error ? error.message : String(error)} ${errData ? JSON.stringify(errData) : ''}`;
 			const isMissingSession = session.provisional
 				|| errCode === -32602
-				|| /not[ _-]?found|does not exist|unknown[ _-]*session|no such session|invalid[ _-]*session|-32602/i.test(errText);
+				|| /no rollout found|not[ _-]?found|does not exist|unknown[ _-]*session|no such session|invalid[ _-]*session|-32602/i.test(errText);
 			if (!isMissingSession) {
 				throw error;
+			}
+			if (shouldPreserveSessionId(session)) {
+				throw new Error(vscode.l10n.t('Cannot resume ACP session {0}: {1}', session.id, errText.trim()));
 			}
 			const prevId = session.id;
 			const created = await client.request<AcpSessionSetupResult>('session/new', { cwd: session.cwd, mcpServers: [] }, { timeoutMs: 25_000, token });
@@ -692,7 +685,7 @@ export abstract class AcpRuntime implements EngineRuntime {
 
 	protected async loadReplayedHistory(session: NativeSession, token: vscode.CancellationToken): Promise<HistoryEntry[]> {
 		if (token.isCancellationRequested) { return []; }
-		const scopeKey = this.resolveLiveScopeKey(session.id);
+		const scopeKey = this.resolveLiveScopeKey(session);
 		const { slot, client } = await this.ensureClientSlot(scopeKey);
 		if (!this.agentCapabilities?.loadSession) { return []; }
 		const entries: HistoryEntry[] = [];
@@ -921,7 +914,7 @@ export abstract class AcpRuntime implements EngineRuntime {
 		this.runtimeProbePromise = (async () => {
 			if (hasMaterializedSession && session) {
 				try {
-					const scopeKey = this.resolveLiveScopeKey(session.id);
+					const scopeKey = this.resolveLiveScopeKey(session);
 					const { slot, client } = await withTimeout(this.ensureClientSlot(scopeKey), 6000);
 					if (!slot.openSessions.has(session.id) && cwd) {
 						await withTimeout(this.ensureSessionOpen(slot, client, session), 6000).catch(() => { });
@@ -1045,7 +1038,7 @@ export abstract class AcpRuntime implements EngineRuntime {
 		if (token.isCancellationRequested) {
 			return;
 		}
-		const scopeKey = SHARED_PURE_SCOPE_KEY;
+		const scopeKey = this.resolveLiveScopeKey(session);
 		await this.retireStaleSessionSlot(session.id, scopeKey);
 		if (token.isCancellationRequested) {
 			return;
@@ -1612,7 +1605,7 @@ export class DshRuntime extends AcpRuntime {
 		super(executable, ['--profile', 'acp'], remoteTarget);
 	}
 
-	private async scanRemoteSessions(token: vscode.CancellationToken, projectCwd?: string): Promise<DshDiscoveredSession[]> {
+	private async scanRemoteSessions(token: vscode.CancellationToken, projectCwd?: string, nativeId?: string): Promise<DshDiscoveredSession[]> {
 		if (!this.remoteTarget || token.isCancellationRequested) {
 			return [];
 		}
@@ -1639,6 +1632,7 @@ export class DshRuntime extends AcpRuntime {
 			`files = []`,
 			`for fn in os.listdir(pdir):`,
 			`    if not fn.endswith(".json"): continue`,
+			nativeId ? `    if fn[:-5] != ${JSON.stringify(nativeId)}: continue` : '',
 			`    fp = os.path.join(pdir, fn)`,
 			`    try: files.append((os.path.getmtime(fp), fn[:-5], fp))`,
 			`    except OSError: pass`,
@@ -1676,7 +1670,7 @@ export class DshRuntime extends AcpRuntime {
 			`fi`,
 			`pdir="\${DSH_HOME:-$HOME/.dsh}/storages/session_projcache/sessions"`,
 			`[ -d "$pdir" ] || exit 0`,
-			`for f in "$pdir"/*.json; do`,
+			`for f in "$pdir"/${nativeId ? posixQuote(nativeId + '.json') : '*.json'}; do`,
 			`  [ -f "$f" ] || continue`,
 			`  m=$(stat -c "%Y" "$f" 2>/dev/null || stat -f "%m" "$f" 2>/dev/null || echo 0)`,
 			`  printf '%s\\t%s\\n' "$m" "$f"`,
@@ -1692,7 +1686,7 @@ export class DshRuntime extends AcpRuntime {
 			`$homeDir = if ($env:DSH_HOME) { $env:DSH_HOME } else { Join-Path $env:USERPROFILE '.dsh' }`,
 			`$pdir = Join-Path $homeDir 'storages\\session_projcache\\sessions'`,
 			`if (Test-Path -LiteralPath $pdir) {`,
-			`  Get-ChildItem -LiteralPath $pdir -Filter '*.json' -File -ErrorAction SilentlyContinue | Where-Object { $_.Length -le 524288 } | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 120 | ForEach-Object {`,
+			`  Get-ChildItem -LiteralPath $pdir -Filter ${psSingleQuote(nativeId ? nativeId + '.json' : '*.json')} -File -ErrorAction SilentlyContinue | Where-Object { $_.Length -le 524288 } | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 120 | ForEach-Object {`,
 			`    $ms = [int64]([DateTimeOffset]$_.LastWriteTimeUtc).ToUnixTimeMilliseconds()`,
 			`    $b64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes($_.FullName))`,
 			`    Write-Output ($ms.ToString() + [char]9 + [IO.Path]::GetFileNameWithoutExtension($_.Name) + [char]9 + $b64)`,
@@ -1768,9 +1762,9 @@ export class DshRuntime extends AcpRuntime {
 		return discovered.sort((a, b) => b.updated - a.updated);
 	}
 
-	private async scanSessions(token: vscode.CancellationToken, projectCwd?: string): Promise<DshDiscoveredSession[]> {
+	private async scanSessions(token: vscode.CancellationToken, projectCwd?: string, nativeId?: string): Promise<DshDiscoveredSession[]> {
 		if (this.remoteTarget) {
-			return this.scanRemoteSessions(token, projectCwd);
+			return this.scanRemoteSessions(token, projectCwd, nativeId);
 		}
 		const home = dshHome();
 		const projDir = path.join(home, 'storages', 'session_projcache', 'sessions');
@@ -1778,7 +1772,7 @@ export class DshRuntime extends AcpRuntime {
 
 		const projMap = new Map<string, DshProjCacheFile['record']>();
 		try {
-			const projEntries = (await fs.readdir(projDir)).filter(name => name.endsWith('.json'));
+			const projEntries = (await fs.readdir(projDir)).filter(name => nativeId ? name === nativeId + '.json' : name.endsWith('.json'));
 			const batchSize = 32;
 			for (let i = 0; i < projEntries.length; i += batchSize) {
 				if (token.isCancellationRequested) { break; }
@@ -1804,7 +1798,7 @@ export class DshRuntime extends AcpRuntime {
 				let sessionDirs: import('node:fs').Dirent[];
 				try { sessionDirs = await fs.readdir(wsPath, { withFileTypes: true }); } catch { continue; }
 				for (const entry of sessionDirs) {
-					if (!entry.isDirectory()) { continue; }
+					if (!entry.isDirectory() || (nativeId && entry.name !== nativeId)) { continue; }
 					const sessionDir = path.join(wsPath, entry.name);
 					try {
 						const files = await fs.readdir(sessionDir);
@@ -1892,8 +1886,8 @@ export class DshRuntime extends AcpRuntime {
 		return discovered.sort((a, b) => b.updated - a.updated);
 	}
 
-	async list(token: vscode.CancellationToken, projectCwd?: string): Promise<NativeSession[]> {
-		const all = await this.scanSessions(token, projectCwd);
+	async list(token: vscode.CancellationToken, projectCwd?: string, nativeId?: string): Promise<NativeSession[]> {
+		const all = await this.scanSessions(token, projectCwd, nativeId);
 		return all.filter(session => session.origin !== 'subagent' && !session.parentId);
 	}
 
@@ -2048,7 +2042,25 @@ interface AgyListResponse {
 	nextCursor?: string | null;
 }
 
+export function isLocalCliSession(id: string): boolean {
+	if (!/^[\w-]+$/.test(id)) { return false; }
+	const root = path.join(os.homedir(), '.gemini');
+	const exists = (dir: string) => existsSync(path.join(root, dir, 'conversations', id + '.db')) || existsSync(path.join(root, dir, 'brain', id));
+	return exists('antigravity-cli') && !exists('antigravity');
+}
+
+export function readAntigravitySummary(file: string, id: string): AgySummaryRow | undefined {
+	const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
+	const db = new DatabaseSync(file, { readOnly: true });
+	try {
+		try { db.exec?.('PRAGMA busy_timeout = 3000;'); } catch { /* ignore */ }
+		return db.prepare('SELECT * FROM conversation_summaries WHERE conversation_id = ?').get(id) as unknown as AgySummaryRow | undefined;
+	} finally { db.close(); }
+}
+
 interface AgySummaryRow {
+	app_data_dir?: string;
+	killed?: number;
 	conversation_id: string;
 	title: string;
 	preview: string;
@@ -2074,7 +2086,14 @@ export class AntigravityRuntime extends AcpRuntime {
 	private cliModelsPromise: Promise<void> | undefined;
 
 	constructor(executable: string, remoteTarget?: CloudHostTarget) {
-		super(executable, ['acp', '--app_data_dir=antigravity'], remoteTarget);
+		super(executable, key => ['acp', key.startsWith('antigravity-cli:') ? '--app_data_dir=antigravity-cli' : '--app_data_dir=antigravity'], remoteTarget);
+	}
+
+	protected override resolveLiveScopeKey(session: NativeSession): string {
+		if (!session.appDataDir && !this.remoteTarget && isLocalCliSession(session.id)) {
+			session.appDataDir = 'antigravity-cli';
+		}
+		return session.appDataDir === 'antigravity-cli' ? 'antigravity-cli:' + session.id : SHARED_PURE_SCOPE_KEY;
 	}
 
 	private async fetchCliModels(): Promise<void> {
@@ -2159,10 +2178,9 @@ export class AntigravityRuntime extends AcpRuntime {
 		return this.snapshotRuntimeCapabilities();
 	}
 
-	private agyHomes(): string[] {
-		return [
-			path.join(os.homedir(), '.gemini', 'antigravity'),
-		];
+	private agyHomes(includeCli = false): string[] {
+		const dirs = includeCli ? ['antigravity', 'antigravity-cli'] : ['antigravity'];
+		return dirs.map(dir => path.join(os.homedir(), '.gemini', dir));
 	}
 
 	private normalizeLocalPathForCompare(rawPath: string): string {
@@ -2170,7 +2188,7 @@ export class AntigravityRuntime extends AcpRuntime {
 		return (process.platform === 'darwin' || process.platform === 'win32') ? resolved.toLowerCase() : resolved;
 	}
 
-	private resolveWorkspaceCwd(rawWorkspaceUris: string, normalizedProjectCwd?: string): string {
+	private resolveWorkspaceCwd(rawWorkspaceUris: string, normalizedProjectCwd?: string, direct = false): string {
 		const home = os.homedir();
 		const homeNorm = this.normalizeLocalPathForCompare(home);
 		const parsedPaths: string[] = [];
@@ -2189,10 +2207,11 @@ export class AntigravityRuntime extends AcpRuntime {
 			}
 		} catch { /* Keep fallback below. */ }
 		if (parsedPaths.length === 0) {
-			return home;
+			return direct ? '' : home;
 		}
 		if (normalizedProjectCwd) {
-			const matched = parsedPaths.find(p => this.normalizeLocalPathForCompare(p) === normalizedProjectCwd);
+			const matched = parsedPaths.find(p => this.normalizeLocalPathForCompare(p) === normalizedProjectCwd)
+				?? (direct && parsedPaths.find(p => this.normalizeLocalPathForCompare(p).startsWith(normalizedProjectCwd + path.sep)));
 			if (matched) {
 				return matched;
 			}
@@ -2226,16 +2245,15 @@ export class AntigravityRuntime extends AcpRuntime {
 		return (await findExecutable('sqlite3')) ?? 'sqlite3';
 	}
 
-	private async listFromSqlite(projectCwd?: string): Promise<NativeSession[] | undefined> {
+	private async listFromSqlite(projectCwd?: string, nativeId?: string): Promise<NativeSession[] | undefined> {
 		const seen = new Set<string>();
 		const result: NativeSession[] = [];
 		let sawExistingDb = false;
 		let readAnyDb = false;
 		const normalizedProjectCwd = projectCwd?.trim() ? this.normalizeLocalPathForCompare(projectCwd) : undefined;
 		const query = 'SELECT conversation_id, title, preview, last_modified_time, workspace_uris, parent_conversation_id, last_user_input_time FROM conversation_summaries WHERE COALESCE(parent_conversation_id, \'\') = \'\' AND COALESCE(killed, 0) = 0 AND COALESCE(step_count, 1) > 0 AND COALESCE(source, \'\') != \'CORTEX_TRAJECTORY_SOURCE_CLI\' AND (COALESCE(project_id, \'\') != \'default-cli-project\' OR COALESCE(title, \'\') != \'\') ORDER BY last_modified_time DESC;';
-		const sqliteBin = await this.resolveSqliteExecutable();
-		const sqliteEnv = stripAdeControlEnv(process.env);
-		for (const home of this.agyHomes()) {
+		for (const home of this.agyHomes(!!nativeId)) {
+			const appDataDir = path.basename(home) === 'antigravity-cli' ? 'antigravity-cli' : 'antigravity';
 			const dbPath = path.join(home, 'conversation_summaries.db');
 			try {
 				await fs.access(dbPath);
@@ -2244,19 +2262,26 @@ export class AntigravityRuntime extends AcpRuntime {
 			}
 			sawExistingDb = true;
 			try {
-				const { stdout } = await execFile(sqliteBin, ['-cmd', '.timeout 3000', '-json', dbPath, query], { windowsHide: true, env: sqliteEnv, timeout: 10_000, maxBuffer: 16 * 1024 * 1024 });
+				let rows: AgySummaryRow[];
+				if (nativeId) {
+					const row = readAntigravitySummary(dbPath, nativeId);
+					rows = row ? [row] : [];
+				} else {
+					const { stdout } = await execFile(await this.resolveSqliteExecutable(), ['-cmd', '.timeout 3000', '-json', dbPath, query], { windowsHide: true, env: stripAdeControlEnv(process.env), timeout: 10_000, maxBuffer: 16 * 1024 * 1024 });
+					rows = JSON.parse(stdout.trim() || '[]');
+				}
 				readAnyDb = true;
-				if (!stdout.trim()) { continue; }
-				const rows = JSON.parse(stdout) as AgySummaryRow[];
 				for (const row of rows) {
+					if (row.killed || row.parent_conversation_id || (row.app_data_dir && row.app_data_dir !== appDataDir)) { continue; }
 					if (seen.has(row.conversation_id)) { continue; }
 					seen.add(row.conversation_id);
-					const cwd = this.resolveWorkspaceCwd(row.workspace_uris, normalizedProjectCwd);
+					const cwd = this.resolveWorkspaceCwd(row.workspace_uris, normalizedProjectCwd, !!nativeId);
+					if (!cwd) { continue; }
 					const updated = this.parseTimestamp(row.last_modified_time, this.parseTimestamp(row.last_user_input_time, 0));
 					const cleanedTitle = (row.title || row.preview || '').trim();
 					const label = cleanedTitle.split('\n')[0].slice(0, 100)
 						|| vscode.l10n.t('Antigravity Session {0}', row.conversation_id.slice(0, 8));
-					const session: NativeSession = { id: row.conversation_id, cwd, label, created: updated, updated, provisional: false };
+					const session: NativeSession = { id: row.conversation_id, cwd, label, created: updated, updated, provisional: false, ...(nativeId && { appDataDir }) };
 					this.knownSessions.set(session.id, session);
 					result.push(session);
 				}
@@ -2268,7 +2293,7 @@ export class AntigravityRuntime extends AcpRuntime {
 		return result.sort((a, b) => b.updated - a.updated);
 	}
 
-	private async listRemoteFromSqlite(token: vscode.CancellationToken, projectCwd?: string): Promise<NativeSession[] | undefined> {
+	private async listRemoteFromSqlite(token: vscode.CancellationToken, projectCwd?: string, nativeId?: string): Promise<NativeSession[] | undefined> {
 		if (!this.remoteTarget || this.remoteTarget.os === 'windows' || token.isCancellationRequested) {
 			return undefined;
 		}
@@ -2286,7 +2311,9 @@ export class AntigravityRuntime extends AcpRuntime {
 		const pyAgy = [
 			`import json, os, sqlite3, sys, urllib.parse`,
 			`target_cwds = set(json.loads(sys.argv[1]))`,
+			`native_id = ${JSON.stringify(nativeId ?? '')}`,
 			`homes = [os.path.expanduser("~/.gemini/antigravity")]`,
+			`if native_id: homes.append(os.path.expanduser("~/.gemini/antigravity-cli"))`,
 			`home_dir = os.path.expanduser("~")`,
 			`def norm(p):`,
 			`    p = os.path.normpath((p or "").strip())`,
@@ -2304,10 +2331,15 @@ export class AntigravityRuntime extends AcpRuntime {
 			`    try:`,
 			`        con = sqlite3.connect("file:" + db + "?mode=ro", uri=True, timeout=3.0)`,
 			`        cur = con.cursor()`,
-			`        rows = cur.execute("SELECT conversation_id, title, preview, last_modified_time, workspace_uris, parent_conversation_id, last_user_input_time FROM conversation_summaries WHERE COALESCE(parent_conversation_id, '') = '' AND COALESCE(killed, 0) = 0 AND COALESCE(step_count, 1) > 0 AND COALESCE(source, '') != 'CORTEX_TRAJECTORY_SOURCE_CLI' AND (COALESCE(project_id, '') != 'default-cli-project' OR COALESCE(title, '') != '') ORDER BY last_modified_time DESC").fetchall()`,
+			`        cur.row_factory = sqlite3.Row`,
+			`        if native_id: rows = cur.execute("SELECT * FROM conversation_summaries WHERE conversation_id = ?", (native_id,)).fetchall()`,
+			`        else: rows = cur.execute("SELECT conversation_id, title, preview, last_modified_time, workspace_uris, parent_conversation_id, last_user_input_time FROM conversation_summaries WHERE COALESCE(parent_conversation_id, '') = '' AND COALESCE(killed, 0) = 0 AND COALESCE(step_count, 1) > 0 AND COALESCE(source, '') != 'CORTEX_TRAJECTORY_SOURCE_CLI' AND (COALESCE(project_id, '') != 'default-cli-project' OR COALESCE(title, '') != '') ORDER BY last_modified_time DESC").fetchall()`,
 			`        con.close()`,
 			`    except Exception: continue`,
-			`    for cid, title, preview, lmt, wuris, _pcid, luit in rows:`,
+			`    for row in rows:`,
+			`        r = dict(row)`,
+			`        if r.get("parent_conversation_id") or r.get("killed") or (r.get("app_data_dir") and r["app_data_dir"] != os.path.basename(home)): continue`,
+			`        cid, title, preview, lmt, wuris, luit = (r.get(k) for k in ("conversation_id","title","preview","last_modified_time","workspace_uris","last_user_input_time"))`,
 			`        if not cid or cid in seen: continue`,
 			`        paths = []`,
 			`        try:`,
@@ -2318,8 +2350,9 @@ export class AntigravityRuntime extends AcpRuntime {
 			`        cwd = ""`,
 			`        if target_cwds:`,
 			`            for p in paths:`,
-			`                if norm(p) in target_cwds:`,
+			`                if norm(p) in target_cwds or (native_id and any(norm(p).startswith(root.rstrip("/") + "/") for root in target_cwds)):`,
 			`                    cwd = p; break`,
+			`            if not cwd and native_id and paths: cwd = paths[0]`,
 			`            if not cwd: continue`,
 			`        else:`,
 			`            for p in paths:`,
@@ -2328,7 +2361,7 @@ export class AntigravityRuntime extends AcpRuntime {
 			`                    cwd = p; break`,
 			`            if not cwd: cwd = paths[0] if paths else home_dir`,
 			`        seen.add(cid)`,
-			`        out.append({"id": str(cid), "cwd": cwd, "title": str(title or ""), "preview": str(preview or ""), "lmt": str(lmt or ""), "luit": str(luit or "")})`,
+			`        out.append({"appDataDir": os.path.basename(home), "id": str(cid), "cwd": cwd, "title": str(title or ""), "preview": str(preview or ""), "lmt": str(lmt or ""), "luit": str(luit or "")})`,
 			`        if len(out) >= 200: break`,
 			`print(json.dumps(out, ensure_ascii=False))`,
 		].join('\n');
@@ -2343,14 +2376,14 @@ export class AntigravityRuntime extends AcpRuntime {
 		}
 		try {
 			const rows = JSON.parse(res.stdout.toString('utf8').trim() || '[]') as Array<{
-				id?: string; cwd?: string; title?: string; preview?: string; lmt?: string; luit?: string;
+				id?: string; cwd?: string; title?: string; preview?: string; lmt?: string; luit?: string; appDataDir: NativeSession['appDataDir'];
 			}>;
 			return rows.filter(r => r.id && r.cwd).map(row => {
 				const updated = this.parseTimestamp(row.lmt, this.parseTimestamp(row.luit, 0));
 				const cleanedTitle = (row.title || row.preview || '').trim();
 				const label = cleanedTitle.split('\n')[0].slice(0, 100)
 					|| vscode.l10n.t('Antigravity Session {0}', row.id!.slice(0, 8));
-				const session: NativeSession = { id: row.id!, cwd: row.cwd!, label, created: updated, updated, provisional: false };
+				const session: NativeSession = { id: row.id!, cwd: row.cwd!, label, created: updated, updated, provisional: false, ...(nativeId && { appDataDir: row.appDataDir }) };
 				this.knownSessions.set(session.id, session);
 				return session;
 			});
@@ -2359,22 +2392,28 @@ export class AntigravityRuntime extends AcpRuntime {
 		}
 	}
 
-	async list(token: vscode.CancellationToken, projectCwd?: string): Promise<NativeSession[]> {
+	async list(token: vscode.CancellationToken, projectCwd?: string, nativeId?: string): Promise<NativeSession[]> {
 		if (token.isCancellationRequested) { return []; }
-		if (!this.remoteTarget) {
-			const fastLocal = await this.listFromSqlite(projectCwd);
-			if (fastLocal !== undefined) {
-				return fastLocal;
+		const indexed = this.remoteTarget
+			? await this.listRemoteFromSqlite(token, projectCwd, nativeId)
+			: await this.listFromSqlite(projectCwd, nativeId);
+		if (indexed !== undefined) {
+			if (nativeId && !indexed.length && !this.remoteTarget && isLocalCliSession(nativeId)) {
+				return this.listFromAcp(token, nativeId, 'antigravity-cli');
 			}
+			return indexed;
 		}
-		if (this.remoteTarget) {
-			const fastRemote = await this.listRemoteFromSqlite(token, projectCwd);
-			if (fastRemote !== undefined) {
-				return fastRemote;
-			}
-		}
+
+		// Hosts without a readable SQLite index (including Windows SSH) expose paginated ACP lists.
+		const ide = await this.listFromAcp(token, nativeId);
+		if (!nativeId || ide.length || token.isCancellationRequested) { return ide; }
+		return this.listFromAcp(token, nativeId, 'antigravity-cli');
+	}
+
+	private async listFromAcp(token: vscode.CancellationToken, nativeId?: string, appDataDir: NativeSession['appDataDir'] = 'antigravity'): Promise<NativeSession[]> {
+		const scopeKey = appDataDir === 'antigravity-cli' ? 'antigravity-cli:' + nativeId : SHARED_PURE_SCOPE_KEY;
 		try {
-			const client = await withTimeout(this.ensureClient(), 6000);
+			const client = await withTimeout(this.ensureClient(scopeKey), 6000);
 			if (this.agentCapabilities?.sessionCapabilities?.list) {
 				const sessions: NativeSession[] = [];
 				const seenCursors = new Set<string>();
@@ -2383,8 +2422,10 @@ export class AntigravityRuntime extends AcpRuntime {
 					if (token.isCancellationRequested) { break; }
 					const page = await client.request<AcpListResponse>('session/list', cursor ? { cursor } : {});
 					for (const item of page.sessions ?? []) {
+						if (nativeId && (item.sessionId !== nativeId || !item.cwd)) { continue; }
 						const updated = this.parseTimestamp(item.updatedAt, Date.now());
 						const entry: NativeSession = {
+							...(nativeId && { appDataDir }),
 							id: item.sessionId,
 							cwd: item.cwd || (this.remoteTarget?.remoteHome || os.homedir()),
 							label: item.title?.trim() || vscode.l10n.t('Antigravity Session {0}', item.sessionId.slice(0, 8)),
@@ -2393,6 +2434,7 @@ export class AntigravityRuntime extends AcpRuntime {
 							provisional: false,
 						};
 						this.knownSessions.set(entry.id, entry);
+						if (nativeId) { return [entry]; }
 						sessions.push(entry);
 					}
 					const next = page.nextCursor ?? undefined;
@@ -2400,13 +2442,11 @@ export class AntigravityRuntime extends AcpRuntime {
 					seenCursors.add(next);
 					cursor = next;
 				} while (cursor);
-				return sessions;
+				if (!nativeId) { return sessions; }
 			}
-		} catch { /* Fall back to local SQLite summary index without invoking authenticate. */ }
-		if (this.remoteTarget) {
-			return [];
-		}
-		return (await this.listFromSqlite()) ?? [];
+		} catch { /* The host may not support ACP listing. */ }
+		if (scopeKey !== SHARED_PURE_SCOPE_KEY) { await this.resetClient(scopeKey); }
+		return [];
 	}
 
 	async history(session: NativeSession, token: vscode.CancellationToken, open?: OpenHistory): Promise<HistoryEntry[]> {
@@ -2428,7 +2468,8 @@ export class AntigravityRuntime extends AcpRuntime {
 
 	private async localHistory(session: NativeSession, open?: OpenHistory): Promise<HistoryEntry[] | undefined> {
 		if (session.unmaterialized) { return; }
-		for (const home of [...this.agyHomes(), path.join(os.homedir(), '.gemini', 'antigravity-cli')]) {
+		for (const home of this.agyHomes(true)) {
+			if (session.appDataDir && path.basename(home) !== session.appDataDir) { continue; }
 			const logsDir = path.join(home, 'brain', session.id, '.system_generated', 'logs');
 			for (const filename of ['transcript_full.jsonl', 'transcript.jsonl']) {
 				const file = path.join(logsDir, filename);
@@ -2692,8 +2733,8 @@ export class ClineRuntime extends AcpRuntime {
 		return session;
 	}
 
-	private async fetchHistoryItems(token: vscode.CancellationToken): Promise<ClineHistoryItem[]> {
-		const output = await withTimeout(capture(this.executable, ['history', '--json', '--limit', '500'], token, undefined, undefined, this.remoteTarget), 12000);
+	private async fetchHistoryItems(token: vscode.CancellationToken, nativeId?: string): Promise<ClineHistoryItem[]> {
+		const output = await withTimeout(capture(this.executable, ['history', '--json', '--limit', nativeId ? '2147483647' : '500'], token, undefined, undefined, this.remoteTarget), 12000);
 		const parsed = readJsonOutput<ClineHistoryItem[] | { sessions?: ClineHistoryItem[]; items?: ClineHistoryItem[] }>(output);
 		return Array.isArray(parsed) ? parsed : (parsed.sessions ?? parsed.items ?? []);
 	}
@@ -2727,9 +2768,9 @@ export class ClineRuntime extends AcpRuntime {
 		return session;
 	}
 
-	async list(token: vscode.CancellationToken, _projectCwd?: string): Promise<NativeSession[]> {
-		const items = await this.fetchHistoryItems(token);
-		return items.filter(item => !item.isSubagent).map(item => this.toNativeSession(item));
+	async list(token: vscode.CancellationToken, _projectCwd?: string, nativeId?: string): Promise<NativeSession[]> {
+		const items = await this.fetchHistoryItems(token, nativeId);
+		return items.filter(item => !item.isSubagent && (!nativeId || item.sessionId === nativeId)).map(item => this.toNativeSession(item));
 	}
 
 	async children(session: NativeSession, token: vscode.CancellationToken): Promise<NativeSession[]> {
@@ -2790,7 +2831,7 @@ export class ClineRuntime extends AcpRuntime {
 	async rename(session: NativeSession, title: string, token: vscode.CancellationToken): Promise<void> {
 		if (session.unmaterialized) { throw new Error(vscode.l10n.t('This conversation has no native session yet.')); }
 		await capture(this.executable, ['history', 'update', '--session-id', session.id, `--title=${title}`], token, undefined, undefined, this.remoteTarget);
-		const saved = (await this.fetchHistoryItems(token)).find(item => item.sessionId === session.id);
+		const saved = (await this.fetchHistoryItems(token, session.id)).find(item => item.sessionId === session.id);
 		if (!saved || saved.metadata?.title !== title) {
 			throw new Error(vscode.l10n.t('{0} did not save the conversation title.', this.name));
 		}

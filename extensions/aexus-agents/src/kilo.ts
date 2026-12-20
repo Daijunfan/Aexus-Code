@@ -7,6 +7,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import * as http from 'node:http';
 import * as os from 'node:os';
+import * as path from 'node:path';
 import { Readable } from 'node:stream';
 import { pathToFileURL } from 'node:url';
 import * as vscode from 'vscode';
@@ -27,7 +28,7 @@ import {
 import { AgentChildIdentity, SHARED_PURE_SCOPE_KEY } from './agentEnvIsolation';
 import { clampThinkingLevelForModel, resolveSupportedThinkingLevelsForModel, sortThinkingLevels } from './capabilities';
 import { sanitizeSensitiveErrorText } from './engineAdapterHelpers';
-import { capture, createTurnInterimUsageTracker, createTurnWorkReporter, EngineAttachment, EngineRuntime, EngineRuntimeCapabilities, EngineSendOptions, EngineTurnTokenUsage, emitThinkingProgress, getConfiguredEngineTurnTimeoutMs, HistoryEntry, isAutonomousModeEnabled, NativeSession, prepareAgentChildEnv, prepareRemoteAgentChildEnv, raceWithCancellation, readJsonOutput, spawnEngine, stopEngine, stopEngineWithFallback, withTimeout } from './runtime';
+import { capture, createTurnInterimUsageTracker, createTurnWorkReporter, EngineAttachment, EngineRuntime, EngineRuntimeCapabilities, EngineSendOptions, EngineTurnTokenUsage, emitThinkingProgress, getConfiguredEngineTurnTimeoutMs, HistoryEntry, isAutonomousModeEnabled, NativeSession, prepareAgentChildEnv, prepareRemoteAgentChildEnv, raceWithCancellation, readJsonOutput, shouldPreserveSessionId, spawnEngine, stopEngine, stopEngineWithFallback, withTimeout } from './runtime';
 import { createMultiStepTurnUsageAccumulator, normalizeProviderTokenUsage } from './usageTracker';
 
 interface KiloSession { id: string; parentID?: string; directory: string; title: string; time?: { created: number; updated: number }; created?: number; updated?: number; share?: { url?: string } }
@@ -46,6 +47,24 @@ interface KiloModelInfo { id: string; name: string; description?: string }
 interface KiloModeInfo { id: string; name: string; description?: string }
 interface KiloCommandInfo { name: string; description?: string }
 interface KiloModelSelection { providerID: string; modelID: string }
+
+function historyEntries(messages: KiloMessage[]): HistoryEntry[] {
+	return messages.flatMap(({ info, parts }): HistoryEntry[] => {
+		if (info.role !== 'user' && info.role !== 'assistant') { return []; }
+		// OpenCode adds synthetic Read calls and file contents alongside the original file part.
+		const hasFiles = info.role === 'user' && parts.some(part => part.type === 'file');
+		const text = parts.filter(part => part.type === 'text' && !(hasFiles && part.synthetic)).map(part => part.text ?? '').join('\n');
+		const entry: HistoryEntry = { id: info.id, role: info.role, text };
+		if (hasFiles) {
+			for (const part of parts) {
+				if (part.type !== 'file') { continue; }
+				const uri = part.url?.startsWith('data:') && !part.url.startsWith('data:image/') ? part.source?.path : part.url ?? part.source?.path;
+				addHistoryAttachment(entry, uri, part.mime);
+			}
+		}
+		return [entry];
+	});
+}
 
 export function extractKiloMessageErrorText(error: KiloErrorPayload | undefined, fallback: string): string {
 	if (!error) {
@@ -1106,7 +1125,7 @@ abstract class SharedServerRuntime implements EngineRuntime {
 		return session?.id === parent;
 	}
 
-	abstract list(token: vscode.CancellationToken, projectCwd?: string): Promise<NativeSession[]>;
+	abstract list(token: vscode.CancellationToken, projectCwd?: string, nativeId?: string): Promise<NativeSession[]>;
 
 	async create(cwd: string): Promise<NativeSession> {
 		const now = Date.now();
@@ -1142,7 +1161,7 @@ abstract class SharedServerRuntime implements EngineRuntime {
 	async prepareSession(session: NativeSession, options?: EngineSendOptions): Promise<void> {
 		const desc = this.resolveServerDescriptor(session.id, options, session.cwd);
 		this.retireStaleServerSlot(session.id, desc.key);
-		if (!session.unmaterialized) {
+		if (!session.unmaterialized || shouldPreserveSessionId(session)) {
 			return;
 		}
 		const created = this.session(await this.request<KiloSession>('/session', session.cwd, 'POST', {}, undefined, desc.key, desc.identity, desc.autoApprove));
@@ -1180,21 +1199,7 @@ abstract class SharedServerRuntime implements EngineRuntime {
 		}
 		try {
 			const messages = await this.request<KiloMessage[]>(`/session/${encodeURIComponent(session.id)}/message`, session.cwd, 'GET', undefined, signal, serverKey);
-			return messages.flatMap(({ info, parts }): HistoryEntry[] => {
-				if (info.role !== 'user' && info.role !== 'assistant') { return []; }
-				// OpenCode adds synthetic Read calls and file contents alongside the original file part.
-				const hasFiles = info.role === 'user' && parts.some(part => part.type === 'file');
-				const text = parts.filter(part => part.type === 'text' && !(hasFiles && part.synthetic)).map(part => part.text ?? '').join('\n');
-				const entry: HistoryEntry = { id: info.id, role: info.role, text };
-				if (hasFiles) {
-					for (const part of parts) {
-						if (part.type !== 'file') { continue; }
-						const uri = part.url?.startsWith('data:') && !part.url.startsWith('data:image/') ? part.source?.path : part.url ?? part.source?.path;
-						addHistoryAttachment(entry, uri, part.mime);
-					}
-				}
-				return [entry];
-			});
+			return historyEntries(messages);
 		} finally {
 			dispose();
 		}
@@ -1531,6 +1536,9 @@ abstract class SharedServerRuntime implements EngineRuntime {
 				payloadBase.variant = variant;
 			}
 			const recreateMissingKiloSession = async (): Promise<void> => {
+				if (shouldPreserveSessionId(session)) {
+					throw new Error(vscode.l10n.t('Cannot resume session {0}.', session.id));
+				}
 				const prevId = session.id;
 				const created = this.session(await this.request<KiloSession>('/session', session.cwd, 'POST', {}, abort.signal, desc.key, desc.identity, desc.autoApprove));
 				session.id = created.id;
@@ -1707,10 +1715,10 @@ export class KiloRuntime extends SharedServerRuntime {
 	readonly name = 'Kilo Code';
 	protected readonly envPrefix = 'KILO';
 
-	async list(token: vscode.CancellationToken, _projectCwd?: string): Promise<NativeSession[]> {
+	async list(token: vscode.CancellationToken, _projectCwd?: string, nativeId?: string): Promise<NativeSession[]> {
 		const output = await capture(this.executable, ['session', 'list', '--all', '--format', 'json'], token, undefined, undefined, this.remoteTarget);
 		if (!output.trim()) { return []; }
-		return readJsonOutput<KiloSessionListItem[]>(output).map(item => {
+		return readJsonOutput<KiloSessionListItem[]>(output).filter(item => !nativeId || item.id === nativeId).map(item => {
 			const entry: NativeSession = { id: item.id, cwd: item.directory, label: item.title, created: item.created, updated: item.updated };
 			this.knownSessions.set(entry.id, entry);
 			return entry;
@@ -1723,8 +1731,51 @@ export class OpenCodeRuntime extends SharedServerRuntime {
 	readonly name = 'OpenCode';
 	protected readonly envPrefix = 'OPENCODE';
 
-	async list(token: vscode.CancellationToken, projectCwd?: string): Promise<NativeSession[]> {
+	private readLocalMessages(sessionId: string): KiloMessage[] | undefined {
+		let db: import('node:sqlite').DatabaseSync | undefined;
+		try {
+			const sqlite = process.getBuiltinModule?.('node:sqlite');
+			if (!sqlite) { return undefined; }
+			const data = process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share');
+			db = new sqlite.DatabaseSync(path.join(data, 'opencode', 'opencode.db'), { readOnly: true });
+			db.exec('PRAGMA busy_timeout = 3000;');
+			if (!db.prepare('SELECT 1 FROM session WHERE id = ? LIMIT 1').get(sessionId)) { return undefined; }
+			const rows = db.prepare(`
+				SELECT m.id, json_extract(m.data, '$.role') AS role, p.data AS part
+				FROM message m LEFT JOIN part p ON p.message_id = m.id AND json_extract(p.data, '$.type') IN ('text', 'file')
+				WHERE m.session_id = ? ORDER BY m.time_created, m.id, p.id
+			`).iterate(sessionId);
+			const messages: KiloMessage[] = [];
+			for (const row of rows) {
+				let message = messages.at(-1);
+				if (!message || message.info.id !== row.id) {
+					message = { info: { id: String(row.id), role: String(row.role) }, parts: [] };
+					messages.push(message);
+				}
+				if (typeof row.part === 'string') { message.parts.push(JSON.parse(row.part)); }
+			}
+			return messages;
+		} catch {
+			return undefined;
+		} finally {
+			db?.close();
+		}
+	}
+
+	override async history(session: NativeSession, token: vscode.CancellationToken): Promise<HistoryEntry[]> {
+		if (token.isCancellationRequested || session.unmaterialized) { return []; }
+		const serverKey = this.sessionServerKeys.get(session.id) ?? SHARED_PURE_SERVER_KEY;
+		if (!this.remoteTarget && !this.servers.get(serverKey)?.endpoint) {
+			const messages = this.readLocalMessages(session.id);
+			if (messages !== undefined) { return historyEntries(messages); }
+		}
+		return super.history(session, token);
+	}
+
+	async list(token: vscode.CancellationToken, projectCwd?: string, nativeId?: string): Promise<NativeSession[]> {
 		if (token.isCancellationRequested) { return []; }
+		const sql = (limit: number) => 'SELECT id, directory, title, time_created AS created, time_updated AS updated FROM session WHERE time_archived IS NULL AND parent_id IS NULL'
+			+ (nativeId ? ` AND id = '${nativeId.replaceAll("'", "''")}'` : ' ORDER BY time_updated DESC LIMIT ' + limit);
 		if (this.remoteTarget && this.remoteTarget.os !== 'windows') {
 			const targetCwds: string[] = [];
 			if (projectCwd?.trim()) {
@@ -1749,7 +1800,7 @@ export class OpenCodeRuntime extends SharedServerRuntime {
 				`con = sqlite3.connect("file:" + db + "?mode=ro", uri=True, timeout=3.0)`,
 				`try:`,
 				`    cur = con.cursor()`,
-				`    rows = cur.execute("SELECT id, directory, title, time_created, time_updated FROM session WHERE time_archived IS NULL AND parent_id IS NULL ORDER BY time_updated DESC LIMIT 300").fetchall()`,
+				`    rows = cur.execute(${JSON.stringify(sql(300))}).fetchall()`,
 				`    out = []`,
 				`    for sid, directory, title, created, updated in rows:`,
 				`        if not sid or not directory: continue`,
@@ -1783,7 +1834,7 @@ export class OpenCodeRuntime extends SharedServerRuntime {
 			}
 		}
 		const hasLiveSharedServer = Boolean(this.servers.get(SHARED_PURE_SERVER_KEY)?.endpoint);
-		if (hasLiveSharedServer) {
+		if (!nativeId && hasLiveSharedServer) {
 			try {
 				const { signal, dispose } = this.cancellationSignal(token);
 				try {
@@ -1795,8 +1846,8 @@ export class OpenCodeRuntime extends SharedServerRuntime {
 				}
 			} catch { /* fall through to fast SQLite CLI query */ }
 		}
-		const sql = 'SELECT id, directory, title, time_created AS created, time_updated AS updated FROM session WHERE time_archived IS NULL AND parent_id IS NULL ORDER BY time_updated DESC LIMIT 120';
-		const output = await capture(this.executable, ['db', sql, '--format', 'json'], token, undefined, undefined, this.remoteTarget);
+
+		const output = await capture(this.executable, ['db', sql(120), '--format', 'json'], token, undefined, undefined, this.remoteTarget);
 		return readJsonOutput<KiloSessionListItem[]>(output).map(item => {
 			const entry: NativeSession = { id: item.id, cwd: item.directory, label: item.title || vscode.l10n.t('OpenCode Session {0}', item.id.slice(0, 8)), created: item.created, updated: item.updated };
 			this.knownSessions.set(entry.id, entry);

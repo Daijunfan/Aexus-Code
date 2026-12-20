@@ -7,12 +7,14 @@ import './media/ideSessionsView.css';
 import { applySessionCardOrder, reorderSessionCardIds } from '../../ade/common/sessionOrder.js';
 export { applySessionCardOrder, reorderSessionCardIds } from '../../ade/common/sessionOrder.js';
 import { asCSSUrl } from '../../../../base/browser/cssValue.js';
-import { $, addDisposableListener, append, clearNode, EventType } from '../../../../base/browser/dom.js';
+import { $, addDisposableListener, append, clearNode, EventType, isHTMLElement } from '../../../../base/browser/dom.js';
 import { IListRenderer, IListVirtualDelegate } from '../../../../base/browser/ui/list/list.js';
 import { toAction } from '../../../../base/common/actions.js';
 import { Delayer, raceTimeout, RunOnceScheduler } from '../../../../base/common/async.js';
 import { CancellationTokenSource } from '../../../../base/common/cancellation.js';
 import { Codicon } from '../../../../base/common/codicons.js';
+import { isCancellationError } from '../../../../base/common/errors.js';
+import { Event } from '../../../../base/common/event.js';
 import { DisposableStore, MutableDisposable, toDisposable } from '../../../../base/common/lifecycle.js';
 import { isMacintosh, isWindows } from '../../../../base/common/platform.js';
 import { ThemeIcon } from '../../../../base/common/themables.js';
@@ -66,6 +68,7 @@ import { AdeExtensionWebviewEditorInput } from '../../ade/browser/adeSessionEdit
 import { nativeSessionResource } from '../../ade/browser/adeNativeEditor.js';
 import { IAdeEngine, IAdeEngineProbeResult, IAdeSessionsService, openAgentSessionInEditor, sessionDeletionTarget } from '../../ade/browser/adeSessionsService.js';
 import { ChatEditorInput } from '../../chat/browser/widgetHosts/editor/chatEditorInput.js';
+import { IChatService } from '../../chat/common/chatService/chatService.js';
 import { ExtensionState, IExtension, IExtensionsWorkbenchService } from '../../extensions/common/extensions.js';
 import { IProjectNavigationService } from '../../files/browser/projectNavigationService.js';
 
@@ -598,14 +601,15 @@ export const IDE_PANEL_LESS_AGENT_LAUNCH_COMMANDS = new Map<string, string>([
 // Keep its identity tied to the live editor, never to the persisted history.
 export function cloudDraftItem(editor: EditorInput, project: URI): IIdeNativeSessionItem | undefined {
 	const uri = editor.resource;
+	const { draftCreated } = editor as EditorInput & { draftCreated?: number };
 	if (!isCloudProjectUri(project) || editor.typeId !== 'workbench.input.adeRemote' || !uri || nativeSessionResource(editor)
 		|| uri.authority !== 'aexus+' + project.authority || uri.path !== project.path
-		|| !('draftCreated' in editor) || typeof editor.draftCreated !== 'number') { return undefined; }
+		|| typeof draftCreated !== 'number') { return undefined; }
 	const engineName = editor.getName();
 	return {
 		engineId: 'aexus-' + uri.query, engineName, resource: uri, projectUri: project,
 		label: localize('openCloudDraft', "New {0} Session", engineName),
-		remoteHost: project.authority, updated: editor.draftCreated, draft: editor,
+		remoteHost: project.authority, updated: draftCreated, draft: editor,
 	};
 }
 
@@ -772,6 +776,7 @@ export class IdeSessionsViewPane extends ViewPane {
 	private listEmptyEl: HTMLElement | undefined;
 	private listHostEl: HTMLElement | undefined;
 	private sessionList: WorkbenchList<IdeSessionListRow> | undefined;
+	private readonly renderedCards = new Map<HTMLElement, HTMLElement | undefined>();
 	private readonly searchDebouncer = this._register(new Delayer<void>(80));
 	private pinnedSessionResources = new Set<string>();
 
@@ -859,6 +864,9 @@ export class IdeSessionsViewPane extends ViewPane {
 		this.loadEngineOrderFromStorage();
 		this.loadSessionOrderFromStorage();
 		this.loadCustomSessionTitlesFromStorage();
+		if (this.sessionsService?.onDidChangeSessions) {
+			this._register(Event.debounce(this.sessionsService.onDidChangeSessions, () => undefined, 50)(() => this.refreshSessionCatalog()));
+		}
 		if (this.sessionsService?.onDidChangeSessionTitle) {
 			this._register(this.sessionsService.onDidChangeSessionTitle(() => this.renderSessionList()));
 		}
@@ -869,6 +877,18 @@ export class IdeSessionsViewPane extends ViewPane {
 			this._register(this.sessionsService.onDidDeleteSession(resource => this.forgetSession(resource)));
 		}
 		this.loadProjectSwrCacheFromStorage();
+		const chat = tryGet(IChatService);
+		if (chat?.onDidSubmitRequest) {
+			this._register(chat.onDidSubmitRequest(({ chatSessionResource }) => {
+				const key = chatSessionResource.toString();
+				if (!this.allSessions.some(session => session.resource.toString() === key)) { return; }
+				this.updateSessionTimes(new Map([[key, Date.now()]]));
+				this.saveCurrentSessionCache();
+			}));
+		}
+		if (this.storageService) {
+			this._register(this.storageService.onWillSaveState(() => this.saveCurrentSessionCache()));
+		}
 
 		if (this.cloudHostService) {
 			const loadHosts = () => {
@@ -1157,17 +1177,13 @@ export class IdeSessionsViewPane extends ViewPane {
 					this.addedSessionsByProject.set(projectKey, updated);
 				}
 			}
-			let swrUpdated = false;
 			for (const [projectKey, cached] of this.projectSwrCache.entries()) {
 				const updated = applyCustomSessionTitles(cached.sessions, this.customSessionTitles);
 				if (updated.some((item, idx) => item !== cached.sessions[idx])) {
 					this.projectSwrCache.set(projectKey, { ...cached, sessions: updated });
-					swrUpdated = true;
 				}
 			}
-			if (swrUpdated) {
-				this.saveProjectSwrCacheToStorage();
-			}
+			this.saveCurrentSessionCache();
 			for (const editor of this.editorService.editors) {
 				if (editor instanceof ChatEditorInput && this.uriIdentityService.extUri.isEqual(editor.sessionResource, resource)) {
 					editor.setTitleOverride(saved);
@@ -1246,6 +1262,16 @@ export class IdeSessionsViewPane extends ViewPane {
 		}
 	}
 
+	private saveCurrentSessionCache(): void {
+		const project = this.resolveActiveProject();
+		// A project switch can temporarily expose an empty or partially scanned list.
+		if (project && !this.inFlightRefresh && this.lastScannedProjectKey === normalizeIdeProjectKey(project.uri)) {
+			this.updateProjectSwrCache(this.lastScannedProjectKey, project.uri, this.discoveredEngines, this.allSessions);
+		} else {
+			this.saveProjectSwrCacheToStorage();
+		}
+	}
+
 	private saveProjectSwrCacheToStorage(): void {
 		if (!this.storageService) {
 			return;
@@ -1297,7 +1323,7 @@ export class IdeSessionsViewPane extends ViewPane {
 		this.projectSwrCache.delete(projectKey);
 		this.projectSwrCache.set(projectKey, {
 			engines: [...engines],
-			sessions: sessions.slice(0, MAX_SWR_CACHED_SESSIONS_PER_PROJECT),
+			sessions: [...sessions].sort((a, b) => b.updated - a.updated).slice(0, MAX_SWR_CACHED_SESSIONS_PER_PROJECT),
 			updatedAt: Date.now(),
 		});
 		if (isCloudProjectUri(projectUri) && engines.length > 0) {
@@ -1469,7 +1495,8 @@ export class IdeSessionsViewPane extends ViewPane {
 	updateSessionTimes(times: ReadonlyMap<string, number>): void {
 		if (this.renamingSessionKey || this.sessionDragDisposables.value || this.inFlightRefresh) { return; }
 		let changed = false;
-		for (const time of this.listHostEl?.querySelectorAll<HTMLElement>('.aexus-ide-session-time') ?? []) {
+		for (const time of this.renderedCards.values()) {
+			if (!time) { continue; }
 			const label = formatRelativeTime(Number(time.dataset.updated));
 			if (time.textContent !== label) { time.textContent = label; }
 		}
@@ -1728,10 +1755,12 @@ export class IdeSessionsViewPane extends ViewPane {
 				clearNode(t.subRow);
 				append(t.subRow, $('span.aexus-ide-session-engine', {}, session.engineName));
 				const rel = formatRelativeTime(session.updated);
+				let time: HTMLElement | undefined;
 				if (rel) {
 					append(t.subRow, $('span.aexus-ide-session-sep', { 'aria-hidden': 'true' }, '·'));
-					append(t.subRow, $('span.aexus-ide-session-time', { title: new Date(session.updated).toLocaleString(), 'data-updated': String(session.updated) }, rel));
+					time = append(t.subRow, $('span.aexus-ide-session-time', { title: new Date(session.updated).toLocaleString(), 'data-updated': String(session.updated) }, rel));
 				}
+				this.renderedCards.set(t.row, time);
 				if (session.remoteHost) {
 					append(t.subRow, $('span.aexus-ide-session-host-tag', {}, session.remoteHost));
 				}
@@ -1770,6 +1799,7 @@ export class IdeSessionsViewPane extends ViewPane {
 					}));
 				}
 			},
+			disposeElement: (_element, _index, t) => this.renderedCards.delete(t.row),
 			disposeTemplate: t => t.rowDisposables.dispose(),
 		};
 
@@ -1844,7 +1874,7 @@ export class IdeSessionsViewPane extends ViewPane {
 			return;
 		}
 		const target = downEvent.target;
-		if (target instanceof HTMLElement && target.closest('button, input, textarea, select, [contenteditable="true"], .aexus-ide-session-actions')) {
+		if (isHTMLElement(target) && target.closest('button, input, textarea, select, [contenteditable="true"], .aexus-ide-session-actions')) {
 			return;
 		}
 		const sessionCount = this.currentListRows.reduce((acc, r) => acc + (r.kind === 'session' ? 1 : 0), 0);
@@ -1925,9 +1955,8 @@ export class IdeSessionsViewPane extends ViewPane {
 			initialScrollTop = list.scrollTop;
 			maxScrollTop = Math.max(0, list.scrollHeight - list.renderHeight);
 
-			const renderedCards = Array.from(listViewport.querySelectorAll<HTMLElement>('.aexus-ide-session-card[data-ide-session-resource]'));
 			const snapshot: ISessionDragCardSnapshot[] = [];
-			for (const el of renderedCards) {
+			for (const el of this.renderedCards.keys()) {
 				const id = el.dataset.ideSessionResource;
 				const rowEl = el.closest<HTMLElement>('.monaco-list-row');
 				if (!id || !rowEl) {
@@ -2270,6 +2299,31 @@ export class IdeSessionsViewPane extends ViewPane {
 		append(projectBtn, $('span.ade-project-tab-name', {}, project?.name ?? localize('ideProjectTab', "Project")));
 	}
 
+	private async refreshSessionCatalog(): Promise<void> {
+		await this.inFlightRefresh?.promise;
+		if (this._store.isDisposed || this.inFlightRefresh || !this.sessionsService) { return; }
+		if (!this.isBodyVisible()) { this.projectRefreshDirty = true; return; }
+		const project = this.resolveActiveProject();
+		if (!project) { return; }
+		const key = normalizeIdeProjectKey(project.uri);
+		if (key !== this.lastScannedProjectKey || !this.sessionsService.catalog) { return this.refreshSessions(false); }
+
+		// Engine scans publish session changes themselves. Read the catalog without starting another scan.
+		const gen = ++this.scanGeneration;
+		const catalog = await this.sessionsService.catalog().catch(() => undefined);
+		if (!catalog || this._store.isDisposed || gen !== this.scanGeneration) { return; }
+		const engines = new Map(this.discoveredEngines.map(engine => [engine.id, engine]));
+		const sessions = this.allSessions.filter(item => !item.engineId.startsWith('aexus-'));
+		for (const item of catalog) {
+			const engine = engines.get(item.engineId);
+			if (!engine || item.secretary || normalizeIdeProjectKey(item.projectUri) !== key) { continue; }
+			sessions.push({ ...item, engineName: engine.name, remoteHost: engine.remoteHost, updated: item.updated ?? 0 });
+		}
+		this.allSessions = sessions;
+		this.updateProjectSwrCache(key, project.uri, this.discoveredEngines, this.allSessions);
+		this.renderScanResults(gen);
+	}
+
 	async refreshSessions(forceRefresh = false): Promise<void> {
 		const project = this.resolveActiveProject();
 		const projectKey = project ? normalizeIdeProjectKey(project.uri) : undefined;
@@ -2338,24 +2392,6 @@ export class IdeSessionsViewPane extends ViewPane {
 			}));
 		};
 
-		// Replacing virtual rows during a pointer gesture cancels its drop.
-		// Flush the latest results after the drop has committed the user's order.
-		let pendingDrop = false;
-		const renderResults = () => {
-			if (this._store.isDisposed || gen !== this.scanGeneration || pendingDrop) { return; }
-			const drag = this.sessionDragDisposables.value;
-			if (drag) {
-				pendingDrop = true;
-				drag.add(toDisposable(() => queueMicrotask(() => {
-					pendingDrop = false;
-					renderResults();
-				})));
-				return;
-			}
-			this.renderEngineFilters();
-			this.renderSessionList();
-		};
-
 		const run = (async () => {
 			try {
 				const initialRemoteHost = isRemote ? project.uri.authority : undefined;
@@ -2379,6 +2415,7 @@ export class IdeSessionsViewPane extends ViewPane {
 					return;
 				}
 				if (probe.error) {
+					if (probe.error === 'Canceled') { return; }
 					this.lastScannedProjectKey = undefined;
 					this.discoveredEngines = [];
 					this.allSessions = [];
@@ -2398,7 +2435,7 @@ export class IdeSessionsViewPane extends ViewPane {
 					if (this._store.isDisposed || cts.token.isCancellationRequested || gen !== this.scanGeneration) { return; }
 					const remaining = this.allSessions.filter(item => !results.has(item.engineId));
 					this.allSessions = [...remaining, ...Array.from(results.values()).flat()];
-					renderResults();
+					this.renderScanResults(gen);
 				}, 75);
 				try {
 					await Promise.all(probe.engines.map(async engine => {
@@ -2422,8 +2459,10 @@ export class IdeSessionsViewPane extends ViewPane {
 				if (this._store.isDisposed || cts.token.isCancellationRequested || gen !== this.scanGeneration) {
 					return;
 				}
+				const message = err instanceof Error ? err.message : String(err);
+				if (isCancellationError(err) || message === 'Canceled') { return; }
 				this.lastScannedProjectKey = undefined;
-				this.listError = err instanceof Error ? err.message : String(err);
+				this.listError = message;
 				this.allSessions = [];
 			} finally {
 				if (this.inFlightRefresh?.gen === gen) {
@@ -2431,13 +2470,25 @@ export class IdeSessionsViewPane extends ViewPane {
 				}
 				if (!this._store.isDisposed && gen === this.scanGeneration) {
 					this.isLoadingList = false;
-					renderResults();
+					this.renderScanResults(gen);
 				}
 			}
 		})();
 
 		this.inFlightRefresh = { gen, projectKey, forceRefresh, promise: run };
 		return run;
+	}
+
+	private renderScanResults(gen: number): void {
+		if (this._store.isDisposed || gen !== this.scanGeneration) { return; }
+		// Replacing virtual rows during a pointer gesture cancels its drop.
+		const drag = this.sessionDragDisposables.value ?? this.dragSessionDisposables.value;
+		if (drag) {
+			drag.add(toDisposable(() => queueMicrotask(() => this.renderScanResults(gen))));
+			return;
+		}
+		this.renderEngineFilters();
+		this.renderSessionList();
 	}
 
 	private projectSessions(): readonly IIdeNativeSessionItem[] {
@@ -2462,7 +2513,7 @@ export class IdeSessionsViewPane extends ViewPane {
 		});
 	}
 
-	private renderEngineFilters(): void {
+	private renderEngineFilters(focusActive = false): void {
 		if (!this.engineFilterEl) {
 			return;
 		}
@@ -2819,10 +2870,10 @@ export class IdeSessionsViewPane extends ViewPane {
 					return;
 				}
 				this.activeEngineFilter = id;
-				this.renderEngineFilters();
+				this.renderEngineFilters(true);
 				this.renderSessionList();
-				container.querySelector<HTMLButtonElement>('.aexus-ide-filter-chip.active')?.focus({ preventScroll: true });
 			}));
+			if (focusActive && isActive) { chip.focus({ preventScroll: true }); }
 
 			if (isDraggable) {
 				const draggableIndex = draggableChips.length;
@@ -2844,7 +2895,7 @@ export class IdeSessionsViewPane extends ViewPane {
 		}
 		if (this.renamingSessionKey) {
 			const activeEl = this.listHostEl.ownerDocument.activeElement;
-			if (activeEl instanceof HTMLElement && activeEl.classList.contains('aexus-ide-session-title-input') && this.listHostEl.contains(activeEl)) {
+			if (isHTMLElement(activeEl) && activeEl.classList.contains('aexus-ide-session-title-input') && this.listHostEl.contains(activeEl)) {
 				return;
 			}
 		}

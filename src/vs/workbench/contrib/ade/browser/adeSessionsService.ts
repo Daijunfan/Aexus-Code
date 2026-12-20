@@ -16,6 +16,7 @@ import { ADE_REGISTERED_ENGINES } from '../../../../platform/ade/common/adeModel
 import { ICommandService } from '../../../../platform/commands/common/commands.js';
 import { EditorActivation } from '../../../../platform/editor/common/editor.js';
 import { createDecorator, IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
+import { IStorageService } from '../../../../platform/storage/common/storage.js';
 import { isDark } from '../../../../platform/theme/common/theme.js';
 import { IThemeService } from '../../../../platform/theme/common/themeService.js';
 import { IUriIdentityService } from '../../../../platform/uriIdentity/common/uriIdentity.js';
@@ -24,6 +25,7 @@ import { IEditorGroup, IEditorGroupsService } from '../../../services/editor/com
 import { IEditorService } from '../../../services/editor/common/editorService.js';
 import { IExtensionService } from '../../../services/extensions/common/extensions.js';
 import { nativeSessionResource, openNativeEditor } from './adeNativeEditor.js';
+import { AdeSessionSelection, AdeSessionTree } from './adeSessionTree.js';
 import { IChatWidgetService } from '../../chat/browser/chat.js';
 import { ChatEditorInput } from '../../chat/browser/widgetHosts/editor/chatEditorInput.js';
 import { IChatSessionItem, IChatSessionsService } from '../../chat/common/chatSessionsService.js';
@@ -674,6 +676,9 @@ export class AdeSessionsService implements IAdeSessionsService {
 		if (!isStandaloneAgentSessionResource(session.resource) || await this.commands.executeCommand<boolean>('aexus.agentEngines.delete', session.resource) !== true) {
 			throw new Error(localize('adeDeleteFailed', "The engine did not delete this conversation."));
 		}
+		const storage = this.instantiation.invokeFunction(accessor => accessor.get(IStorageService));
+		new AdeSessionSelection(storage).remove(session.resource);
+		AdeSessionTree.purgeDeleted(session.resource.toString(), storage);
 		this.titles.delete(session.resource.toString());
 		this.deleted.fire(session.resource);
 		const matches = this.editors.getEditors(0 /* EditorsOrder.MOST_RECENTLY_ACTIVE */).filter(({ editor }) =>

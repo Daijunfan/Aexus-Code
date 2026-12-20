@@ -102,6 +102,13 @@ export interface NativeSession {
 	provisional?: boolean;
 	unmaterialized?: boolean;
 	readOnly?: boolean;
+	attachedProjectUri?: string;
+	appDataDir?: 'antigravity' | 'antigravity-cli';
+	preserveSessionId?: boolean;
+}
+
+export function shouldPreserveSessionId(session: Pick<NativeSession, 'preserveSessionId' | 'attachedProjectUri' | 'appDataDir'> | Record<string, unknown>): boolean {
+	return session.preserveSessionId === true || Boolean(session.attachedProjectUri) || session.appDataDir === 'antigravity-cli';
 }
 
 /** Reject stale or redirected file hints before touching an engine's native history. */

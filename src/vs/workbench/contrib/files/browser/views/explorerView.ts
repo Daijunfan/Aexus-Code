@@ -7,8 +7,7 @@ import * as nls from '../../../../../nls.js';
 import { URI } from '../../../../../base/common/uri.js';
 import { RunOnceScheduler, Sequencer } from '../../../../../base/common/async.js';
 import * as perf from '../../../../../base/common/performance.js';
-import { toAction } from '../../../../../base/common/actions.js';
-import { WorkbenchActionExecutedEvent, WorkbenchActionExecutedClassification } from '../../../../../base/common/actions.js';
+import { toAction, WorkbenchActionExecutedEvent, WorkbenchActionExecutedClassification } from '../../../../../base/common/actions.js';
 import { memoize } from '../../../../../base/common/decorators.js';
 import { IFilesConfiguration, ExplorerFolderContext, FilesExplorerFocusedContext, ExplorerFocusedContext, ExplorerRootContext, ExplorerResourceReadonlyContext, ExplorerResourceCut, ExplorerResourceMoveableToTrash, ExplorerCompressedFocusContext, ExplorerCompressedFirstFocusContext, ExplorerCompressedLastFocusContext, ExplorerResourceAvailableEditorIdsContext, VIEW_ID, ExplorerResourceWritableContext, ViewHasSomeCollapsibleRootItemContext, FoldersViewVisibleContext, ExplorerResourceParentReadOnlyContext, ExplorerFindProviderActive } from '../../common/files.js';
 import { FileCopiedContext, NEW_FILE_COMMAND_ID, NEW_FOLDER_COMMAND_ID } from '../fileActions.js';
@@ -187,6 +186,8 @@ export class ExplorerView extends ViewPane implements IExplorerView {
 	static readonly TREE_VIEW_STATE_STORAGE_KEY: string = 'workbench.explorer.treeViewState';
 
 	private tree!: WorkbenchCompressibleAsyncDataTree<ExplorerItem | ExplorerItem[], ExplorerItem, FuzzyScore>;
+	private source!: ExplorerDataSource;
+	private syncingSessionCollapse = 0;
 	private filter!: FilesFilter;
 	private findProvider!: ExplorerFindProvider;
 
@@ -554,7 +555,7 @@ export class ExplorerView extends ViewPane implements IExplorerView {
 
 		const getFileNestingSettings = (item?: ExplorerItem) => this.configurationService.getValue<IFilesConfiguration>({ resource: item?.root.resource }).explorer.fileNesting;
 
-		const source = this.instantiationService.createInstance(ExplorerDataSource, this.filter, this.findProvider);
+		const source = this.source = this.instantiationService.createInstance(ExplorerDataSource, this.filter, this.findProvider);
 		const sessions = this.instantiationService.invokeFunction(accessor => accessor.get(IAdeSessionsService));
 		const selected = (item: ExplorerItem) => this.tree.getSelection().includes(item) &&
 			(!this.projectNavigationService.followExplorerSelection || this.uriIdentityService.extUri.isEqual(this.projectNavigationService.selectedProject?.uri, item.resource));
@@ -584,7 +585,7 @@ export class ExplorerView extends ViewPane implements IExplorerView {
 			sorter: this.instantiationService.createInstance(FileSorter),
 			dnd: this.instantiationService.createInstance(FileDragAndDrop, (item) => this.isItemCollapsed(item)),
 			collapseByDefault: (e) => {
-				if (e instanceof SessionExplorerItem) { return e.node.collapsed; }
+				if (e instanceof SessionExplorerItem) { return source.desiredSessionCollapsed(e.node); }
 				if (e instanceof ExplorerItem) {
 					if (e.hasNests && getFileNestingSettings(e).expand) {
 						return false;
@@ -626,15 +627,20 @@ export class ExplorerView extends ViewPane implements IExplorerView {
 			source.invalidateSessions();
 			await this.setProjectExpanded(uri, true, true);
 		}));
+		let sessionClickUntil = 0;
 		const refreshSessions = this._register(new RunOnceScheduler(() => {
+			// Don't replace a session row between the two clicks that open it.
+			const remaining = sessionClickUntil - Date.now();
+			if (remaining > 0) { refreshSessions.schedule(remaining); return; }
 			for (const root of this.explorerService.roots) {
-				if (this.projectNavigationService.showsSessions(root.resource) && this.tree.hasNode(root) && !this.tree.isCollapsed(root)) {
-					void this.tree.updateChildren(root, true, true);
+				if (this.projectNavigationService.showsSessions(root.resource) && this.tree.hasNode(root)) {
+					void this.updateChildren(root, true, true);
 				}
 			}
 		}, 150));
 		const selection = new AdeSessionSelection(this.storageService);
-		this._register(Event.any(sessions.onDidChangeSessions, Event.signal(sessions.onDidRenameSession ?? Event.None), selection.onDidChange, this.storageService.onDidChangeValue(StorageScope.PROFILE, ADE_SESSION_TREE_KEY, this._store))(() => {
+		const outlineChanged = Event.filter(this.storageService.onDidChangeValue(StorageScope.PROFILE, ADE_SESSION_TREE_KEY, this._store), () => !source.isSessionCollapseEcho());
+		this._register(Event.any(sessions.onDidChangeSessions, Event.signal(sessions.onDidRenameSession ?? Event.None), selection.onDidChange, outlineChanged)(() => {
 			source.invalidateSessions();
 			refreshSessions.schedule();
 		}));
@@ -651,6 +657,7 @@ export class ExplorerView extends ViewPane implements IExplorerView {
 		}));
 		this._register(this.tree.onMouseClick(e => {
 			if (e.element) {
+				if (e.element instanceof SessionExplorerItem) { sessionClickUntil = Date.now() + 350; }
 				if (e.element.isRoot && !e.browserEvent.shiftKey && !e.browserEvent.metaKey && !e.browserEvent.ctrlKey) {
 					const selection = this.tree.getSelection();
 					if (selection.length !== 1 || selection[0] !== e.element) {
@@ -704,7 +711,8 @@ export class ExplorerView extends ViewPane implements IExplorerView {
 
 		this._register(this.tree.onDidChangeCollapseState(e => {
 			const element = e.node.element?.element;
-			if (element instanceof SessionExplorerItem) {
+			if (element instanceof SessionExplorerItem && !this.syncingSessionCollapse) {
+				sessionClickUntil = Date.now() + 350;
 				void source.setSessionCollapsed(element.node.key, e.node.collapsed);
 			}
 			if (element) {
@@ -773,7 +781,7 @@ export class ExplorerView extends ViewPane implements IExplorerView {
 	async setProjectExpanded(uri: URI, expand: boolean, refresh = false): Promise<void> {
 		const root = this.explorerService.findClosestRoot(uri);
 		if (!root || !this.tree.hasNode(root)) { return; }
-		if (refresh) { await this.tree.updateChildren(root, true, true); }
+		if (refresh) { await this.updateChildren(root, true, true); }
 		if (expand) { await this.tree.expand(root); }
 		else { this.tree.collapse(root); }
 	}
@@ -930,7 +938,37 @@ export class ExplorerView extends ViewPane implements IExplorerView {
 		}
 
 		const toRefresh = item || this.tree.getInput();
-		return this.tree.updateChildren(toRefresh, recursive, !!item);
+		return toRefresh ? this.updateChildren(toRefresh, recursive, !!item) : Promise.resolve();
+	}
+
+	private async updateChildren(input: ExplorerItem | ExplorerItem[], recursive: boolean, rerender: boolean): Promise<void> {
+		await this.tree.updateChildren(input, recursive, rerender);
+		await this.syncSessionCollapse(input);
+	}
+
+	private async syncSessionCollapse(input: ExplorerItem | ExplorerItem[]): Promise<void> {
+		// Explorer view state can predate the outline, including after a CLI move.
+		const sync = async (parent: ExplorerItem): Promise<void> => {
+			for (const { element } of this.tree.getNode(parent).children) {
+				if (!(element instanceof SessionExplorerItem) || !element.node.children.length || !this.tree.hasNode(element)) { continue; }
+				if (this.source.desiredSessionCollapsed(element.node)) {
+					this.tree.collapse(element);
+				} else {
+					if (this.tree.isCollapsed(element)) { await this.tree.expand(element); }
+					await sync(element);
+				}
+			}
+		};
+		this.syncingSessionCollapse++;
+		try {
+			for (const root of Array.isArray(input) ? input : [input]) {
+				if (root.isRoot && this.projectNavigationService.showsSessions(root.resource) && this.tree.hasNode(root)) {
+					await sync(root);
+				}
+			}
+		} finally {
+			this.syncingSessionCollapse--;
+		}
 	}
 
 	override getOptimalWidth(): number {
@@ -979,6 +1017,7 @@ export class ExplorerView extends ViewPane implements IExplorerView {
 			if (!previousInput && Array.isArray(input) && input.length === 1 && this.configurationService.getValue<IFilesConfiguration>().explorer.expandSingleFolderWorkspaces) {
 				await this.tree.expand(input[0]).catch(() => { });
 			}
+			await this.syncSessionCollapse(input);
 			if (initialInputSetup) {
 				perf.mark('code/didResolveExplorer');
 			}
@@ -1084,16 +1123,26 @@ export class ExplorerView extends ViewPane implements IExplorerView {
 
 		const treeInput = this.tree.getInput();
 		if (Array.isArray(treeInput)) {
-			if (hasExpandedRootChild(this.tree, treeInput)) {
-				treeInput.forEach(folder => {
+			const childrenOnly = hasExpandedRootChild(this.tree, treeInput);
+			for (const folder of treeInput) {
+				if (!this.tree.hasNode(folder)) { continue; }
+				if (this.projectNavigationService.showsSessions(folder.resource)) {
+					this.tree.collapse(folder);
+				} else if (childrenOnly) {
 					folder.children.forEach(child => this.tree.hasNode(child) && this.tree.collapse(child, true));
-				});
-
-				return;
+				} else {
+					this.tree.collapse(folder, true);
+				}
 			}
+			return;
 		}
 
-		this.tree.collapseAll();
+		this.syncingSessionCollapse++;
+		try {
+			this.tree.collapseAll();
+		} finally {
+			this.syncingSessionCollapse--;
+		}
 	}
 
 	previousCompressedStat(): void {

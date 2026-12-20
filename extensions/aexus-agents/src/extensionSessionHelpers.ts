@@ -21,7 +21,9 @@ import {
 	CloudHostTarget,
 	normalizeCloudAuthority,
 	normalizeCloudProjectUriString,
+	normalizeRemoteCwdForCompare,
 	parseCloudProjectUri,
+	resolveRemoteRealpath,
 	toRemoteNativePath,
 } from './cloudTransport';
 import { CodexRuntime } from './codex';
@@ -65,6 +67,39 @@ export function isProjectSession(record: RecordEntry): boolean {
 		&& !/^\/(?:private\/)?tmp\/AexusEngineCheck-[A-Za-z0-9]{6}\/Sandbox$/.test(cwd);
 }
 
+export interface SessionRuntime extends EngineRuntime {
+	/** An exact ID lookup bypasses recency limits and project slug filters. */
+	list(token: vscode.CancellationToken, projectCwd?: string, nativeId?: string): Promise<NativeSession[]>;
+}
+
+export async function findSessionById(engine: SessionRuntime, id: string, token: vscode.CancellationToken, projectCwd?: string): Promise<NativeSession | undefined> {
+	if (!id || /[\\/\0]/.test(id)) { return undefined; }
+	const sessions = await engine.list(token, engine.id === 'antigravity' ? projectCwd : undefined, id);
+	return sessions.find(session => session.id === id);
+}
+
+export function isEqualOrParent(cwd: string, root: string, windows: boolean): boolean {
+	const paths = windows ? path.win32 : path.posix;
+	const relative = paths.relative(root, cwd);
+	return relative !== '..' && !relative.startsWith('..' + paths.sep) && !paths.isAbsolute(relative);
+}
+
+export async function belongsToProject(cwd: string, root: string, token: vscode.CancellationToken, target?: CloudHostTarget): Promise<boolean> {
+	const windows = target ? target.os === 'windows' : process.platform === 'win32';
+	const paths = windows ? path.win32 : path.posix;
+	if (!paths.isAbsolute(cwd) || !paths.isAbsolute(root)) { return false; }
+	const canonical = async (dir: string) => {
+		if (target) {
+			const real = await resolveRemoteRealpath(target, dir, token).catch(() => undefined);
+			return normalizeRemoteCwdForCompare(real || dir, target.os);
+		}
+		const real = await fs.realpath(dir).catch(() => dir);
+		return process.platform === 'darwin' ? real.toLowerCase() : real;
+	};
+	const [child, parent] = await Promise.all([canonical(cwd), canonical(root)]);
+	return isEqualOrParent(child, parent, windows);
+}
+
 export interface EngineDefinition {
 	readonly id: string;
 	readonly executable: string;
@@ -72,7 +107,7 @@ export interface EngineDefinition {
 	readonly type: EngineId;
 	readonly themeIcon?: string;
 	readonly svgIcon?: string;
-	readonly create: (command: string, remoteTarget?: CloudHostTarget) => EngineRuntime;
+	readonly create: (command: string, remoteTarget?: CloudHostTarget) => SessionRuntime;
 }
 
 export const ENGINE_ALIASES: Record<string, string> = {
@@ -273,6 +308,7 @@ export function withSessionDefaults(engineType: EngineId, cfg: SessionConfigStat
 }
 
 export function recordProjectUri(record: RecordEntry): vscode.Uri {
+	if (record.attachedProjectUri) { return vscode.Uri.parse(record.attachedProjectUri); }
 	return record.cloudProjectUri ? vscode.Uri.parse(record.cloudProjectUri) : vscode.Uri.file(record.cwd);
 }
 
@@ -311,11 +347,8 @@ export function parseOptionalUri(raw: vscode.Uri | string | undefined): vscode.U
 }
 
 export function formatRecordProjectLabel(record: RecordEntry): string {
-	if (record.cloudProjectUri) {
-		const parsed = vscode.Uri.parse(record.cloudProjectUri);
-		return `${parsed.authority}:${parsed.path || '/'}`;
-	}
-	return record.cwd;
+	const project = recordProjectUri(record);
+	return record.cloudProjectUri ? `${project.authority}:${project.path || '/'}` : project.fsPath;
 }
 
 export function toEngineType(shortOrFull: string): EngineId {

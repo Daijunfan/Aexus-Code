@@ -3,7 +3,7 @@ import { readdirSync, readFileSync, rmSync } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
-import { defaultSecretaryTemplate, secretaryPrompt, secretaryTemplateKey } from './secretaryPrompt';
+import { defaultSecretaryTemplate, renderCoordinatorPrompt, secretaryPrompt, secretaryTemplateKey } from './secretaryPrompt';
 
 const libraryKey = 'aexus.personalPrompts';
 const categoriesKey = 'aexus.personalPromptCategories';
@@ -138,7 +138,12 @@ export function registerSecretaryDocs(context: vscode.ExtensionContext): void {
 		if (panel) {
 			const items = getLibrary();
 			panel.reveal(panel.viewColumn);
-			void panel.webview.postMessage({ library: items, categories: getCategories(items) });
+			void panel.webview.postMessage({
+				library: items,
+				categories: getCategories(items),
+				coordinatorPrompt: renderCoordinatorPrompt(context.extensionPath),
+				windowId: process.pid,
+			});
 			return;
 		}
 		const help = JSON.parse(readFileSync(context.asAbsolutePath('bin/ade-api.json'), 'utf8'));
@@ -154,6 +159,7 @@ export function registerSecretaryDocs(context: vscode.ExtensionContext): void {
 			saved,
 			defaults: defaultSecretaryTemplate,
 			prompt: render(saved),
+			coordinatorPrompt: renderCoordinatorPrompt(context.extensionPath),
 			windowId: process.pid,
 		}).replaceAll('<', '\\u003c');
 		const view = panel = vscode.window.createWebviewPanel('aexus.secretaryDocs', '图书馆', vscode.ViewColumn.Active, {
@@ -164,7 +170,12 @@ export function registerSecretaryDocs(context: vscode.ExtensionContext): void {
 			if (view.active) {
 				await consumePendingLibraryImports(context);
 				const items = getLibrary();
-				void view.webview.postMessage({ library: items, categories: getCategories(items) });
+				void view.webview.postMessage({
+					library: items,
+					categories: getCategories(items),
+					coordinatorPrompt: renderCoordinatorPrompt(context.extensionPath),
+					windowId: process.pid,
+				});
 			}
 		});
 		view.webview.onDidReceiveMessage(async ({ action, value, id, title, category, parent, name, target }) => {

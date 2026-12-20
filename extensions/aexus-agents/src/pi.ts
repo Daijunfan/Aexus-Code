@@ -1176,7 +1176,7 @@ export class PiRuntime implements EngineRuntime {
 		return history;
 	}
 
-	private async listRemote(token: vscode.CancellationToken, projectCwd?: string): Promise<NativeSession[]> {
+	private async listRemote(token: vscode.CancellationToken, projectCwd?: string, nativeId?: string): Promise<NativeSession[]> {
 		if (!this.remoteTarget || token.isCancellationRequested) {
 			return [];
 		}
@@ -1224,7 +1224,8 @@ export class PiRuntime implements EngineRuntime {
 			`        except OSError: continue`,
 			`        files.append((st.st_mtime, fp, False))`,
 			`files.sort(key=lambda x: x[0], reverse=True)`,
-			`for mtime, fp, in_target_slug in files[:150]:`,
+			`native_id = ${JSON.stringify(nativeId ?? '')}`,
+			`for mtime, fp, in_target_slug in files${nativeId ? '' : '[:150]'}:`,
 			`    sid = None; cwd = None; created_ts = ""; sname = ""; raw_user = ""`,
 			`    try:`,
 			`        fsize = os.path.getsize(fp)`,
@@ -1245,6 +1246,7 @@ export class PiRuntime implements EngineRuntime {
 			`                t = ev.get("type")`,
 			`                if t == "session" and ev.get("id"):`,
 			`                    sid = str(ev["id"])`,
+			`                    if native_id and sid != native_id: break`,
 			`                    if ev.get("cwd"): cwd = str(ev["cwd"])`,
 			`                    if isinstance(ev.get("timestamp"), str): created_ts = ev["timestamp"]`,
 			`                elif t == "session_info" and isinstance(ev.get("name"), str):`,
@@ -1256,6 +1258,7 @@ export class PiRuntime implements EngineRuntime {
 			`                        txt = c if isinstance(c, str) else ("\\n".join(p.get("text", "") for p in c if isinstance(p, dict) and p.get("type") == "text" and isinstance(p.get("text"), str)) if isinstance(c, list) else "")`,
 			`                        if txt.strip(): raw_user = txt.strip()[:2000]`,
 			`                if head_end > 524288 and sid and cwd and raw_user: break`,
+			`            if native_id and sid != native_id: continue`,
 			`            if head_end < fsize:`,
 			`                f.seek(max(head_end, fsize - 131072))`,
 			`                tail_buf = f.read()`,
@@ -1283,7 +1286,7 @@ export class PiRuntime implements EngineRuntime {
 			`fi`,
 			`root="\${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/sessions"`,
 			`[ -d "$root" ] || exit 0`,
-			`${slugShellLoop} | sort -rn | head -n 120 | while IFS=$(printf '\\t') read -r m f; do`,
+			`${slugShellLoop}${nativeId ? '' : ' | sort -rn | head -n 120'} | while IFS=$(printf '\\t') read -r m f; do`,
 			`  [ -f "$f" ] || continue`,
 			`  printf '__AEX_PI_F__\\t%s\\t%s\\n' "$m" "$f"`,
 			`  head -n 60 -- "$f" 2>/dev/null || true`,
@@ -1297,7 +1300,7 @@ export class PiRuntime implements EngineRuntime {
 			`$base = if ($env:PI_CODING_AGENT_DIR) { $env:PI_CODING_AGENT_DIR } else { Join-Path $env:USERPROFILE '.pi\\agent' }`,
 			`$root = Join-Path $base 'sessions'`,
 			`if (Test-Path -LiteralPath $root) {`,
-			`  ${winSlugFilter} | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 120 | ForEach-Object {`,
+			`  ${winSlugFilter}${nativeId ? '' : ' | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 120'} | ForEach-Object {`,
 			`    $ms = [int64]([DateTimeOffset]$_.LastWriteTimeUtc).ToUnixTimeMilliseconds()`,
 			`    Write-Output ("__AEX_PI_F__" + [char]9 + $ms + [char]9 + $_.FullName)`,
 			`    Get-Content -LiteralPath $_.FullName -TotalCount 60 -Encoding UTF8 -ErrorAction SilentlyContinue`,
@@ -1394,9 +1397,9 @@ export class PiRuntime implements EngineRuntime {
 		return sessions;
 	}
 
-	async list(token: vscode.CancellationToken, projectCwd?: string): Promise<NativeSession[]> {
+	async list(token: vscode.CancellationToken, projectCwd?: string, nativeId?: string): Promise<NativeSession[]> {
 		if (this.remoteTarget) {
-			return this.listRemote(token, projectCwd);
+			return this.listRemote(token, projectCwd, nativeId);
 		}
 		const root = this.sessionsDir();
 		let groups: string[];
@@ -1442,7 +1445,7 @@ export class PiRuntime implements EngineRuntime {
 
 		files.sort((a, b) => b.mtimeMs - a.mtimeMs);
 		const sessions: NativeSession[] = [];
-		for (const candidate of files.slice(0, 250)) {
+		for (const candidate of nativeId ? files : files.slice(0, 250)) {
 			if (token.isCancellationRequested) { break; }
 			let id: string | undefined;
 			let cwd: string | undefined;
@@ -1464,6 +1467,7 @@ export class PiRuntime implements EngineRuntime {
 					let entry: PiEntry;
 					try { entry = JSON.parse(line) as PiEntry; } catch { continue; }
 					if (entry.type === 'session' && entry.id && entry.cwd) {
+						if (nativeId && entry.id !== nativeId) { break; }
 						id = entry.id;
 						cwd = entry.cwd;
 						if (entry.timestamp) {
@@ -1479,7 +1483,7 @@ export class PiRuntime implements EngineRuntime {
 						}
 					}
 				}
-				if (scannedBytes < candidate.size && !token.isCancellationRequested) {
+				if (id && scannedBytes < candidate.size && !token.isCancellationRequested) {
 					sessionName = await readPiTitle(candidate.file, candidate.size, sessionName);
 				}
 			} catch {
@@ -1498,6 +1502,7 @@ export class PiRuntime implements EngineRuntime {
 					file: candidate.file,
 					provisional: false,
 				});
+				if (nativeId) { break; }
 			}
 		}
 		return sessions;
@@ -1520,7 +1525,7 @@ export class PiRuntime implements EngineRuntime {
 		const synthetic = this.syntheticHistoryBySession.get(session.id);
 		let diskHistory: HistoryEntry[] = [];
 		if (!session.provisional || session.file) {
-			const file = session.file ?? (await this.list(token)).find(item => item.id === session.id)?.file;
+			const file = session.file ?? (await this.list(token, undefined, session.id)).find(item => item.id === session.id)?.file;
 			if (file) {
 				session.file = file;
 				let content: string | undefined;
@@ -2242,7 +2247,10 @@ export class PiRuntime implements EngineRuntime {
 			return;
 		}
 		if (!session.provisional && !session.file && !this.findLiveSlotForSession(session.id)) {
-			session.file = (await this.list(token)).find(item => item.id === session.id)?.file;
+			session.file = (await this.list(token, undefined, session.id)).find(item => item.id === session.id)?.file;
+			if (!session.file && !token.isCancellationRequested) {
+				throw new Error(vscode.l10n.t('Cannot locate Pi session {0}.', session.id));
+			}
 		}
 		if (token.isCancellationRequested) {
 			return;
@@ -2674,7 +2682,7 @@ export class PiRuntime implements EngineRuntime {
 		if (token.isCancellationRequested) { throw new vscode.CancellationError(); }
 		const name = title.replace(/[\r\n]+/g, ' ').trim();
 		if (!name) { throw new Error(vscode.l10n.t('The session name cannot be empty.')); }
-		const file = (!this.remoteTarget && session.file) || (await this.list(token, session.cwd)).find(item => item.id === session.id)?.file;
+		const file = (!this.remoteTarget && session.file) || (await this.list(token, undefined, session.id)).find(item => item.id === session.id)?.file;
 		if (!file?.endsWith('.jsonl')) { throw new Error(vscode.l10n.t('Cannot locate the Pi conversation file.')); }
 		if (!this.remoteTarget) { await this.verifyLocalTranscript(session, file); }
 		if (token.isCancellationRequested) { throw new vscode.CancellationError(); }
@@ -2688,7 +2696,7 @@ export class PiRuntime implements EngineRuntime {
 		}
 		// A worker may have accepted an in-memory name before its first disk flush.
 		const persisted = this.remoteTarget
-			? (await this.list(token, session.cwd)).find(item => item.id === session.id)?.label
+			? (await this.list(token, undefined, session.id)).find(item => item.id === session.id)?.label
 			: await readPiTitle(file, (await fs.stat(file)).size);
 		if (persisted !== name) { throw new Error(vscode.l10n.t('Pi did not save the new session name.')); }
 	}
@@ -2696,7 +2704,7 @@ export class PiRuntime implements EngineRuntime {
 	async delete(session: NativeSession, token: vscode.CancellationToken): Promise<void> {
 		if (this.remoteTarget) { throw new Error(vscode.l10n.t('Cannot verify remote Pi history for deletion.')); }
 		if (this.findLiveSlotForSession(session.id)?.activeTurn) { throw new Error(vscode.l10n.t('Pi is still running.')); }
-		const file = session.file ?? (await this.list(token, session.cwd)).find(item => item.id === session.id)?.file;
+		const file = session.file ?? (await this.list(token, undefined, session.id)).find(item => item.id === session.id)?.file;
 		if (!file && session.provisional && !this.syntheticHistoryBySession.has(session.id)) { return; }
 		if (!file?.endsWith('.jsonl')) { throw new Error(vscode.l10n.t('Cannot locate the Pi conversation file.')); }
 		await this.verifyLocalTranscript(session, file);

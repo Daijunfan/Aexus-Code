@@ -17,6 +17,7 @@ import { CommandsRegistry, ICommandService } from '../../../../platform/commands
 import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
 import { IStorageService, StorageScope } from '../../../../platform/storage/common/storage.js';
 import { IUriIdentityService } from '../../../../platform/uriIdentity/common/uriIdentity.js';
+import type { EditorInput } from '../../../common/editor/editorInput.js';
 import { IEditorService } from '../../../services/editor/common/editorService.js';
 import { IViewsService } from '../../../services/views/common/viewsService.js';
 import { VIEW_ID } from '../../files/common/files.js';
@@ -29,7 +30,7 @@ import { ChatAgentLocation } from '../../chat/common/constants.js';
 import { ChatRequestQueueKind, IChatService } from '../../chat/common/chatService/chatService.js';
 import { ADE_ACTIVE_SESSIONS_VIEW_ID, ADE_ADD_PROJECT_FOLDER_COMMAND_ID, ADE_REMOVE_PROJECT_COMMAND_ID, ADE_RENAME_PROJECT_COMMAND_ID, IAdeProjectsService, normalizeAdeShortEngineId } from '../common/ade.js';
 import { getProjectIcon, setProjectIcon } from './adeProjectIcon.js';
-import { AdeSessionSelection, AdeSessionTree, type SessionNode } from './adeSessionTree.js';
+import { AdeSessionSelection, AdeSessionTree, type SessionNode, type SessionPlacement } from './adeSessionTree.js';
 import { AdeSessionCategories, type AdeSessionTier, filterName, tierDisplayTitle } from './adeSessionCategories.js';
 import type { AdeActiveSessionsViewPane, AdeSessionFilterTab } from './adeActiveSessionsView.js';
 import { IAdeEngineSession, IAdeSessionsService, openAgentSessionInEditor } from './adeSessionsService.js';
@@ -43,6 +44,10 @@ async function sessionInventory(sessions: IAdeSessionsService, active?: readonly
 	const byUri = new Map((await sessions.catalog()).map(row => [row.resource.toString(), row]));
 	for (const row of active) { byUri.set(row.resource.toString(), row); }
 	return [...byUri.values()];
+}
+
+function editorResource(editor: EditorInput | undefined): string | undefined {
+	return (editor instanceof ChatEditorInput ? editor.sessionResource : nativeSessionResource(editor) ?? editor?.resource)?.toString();
 }
 
 function describe(s: IAdeEngineSession) {
@@ -118,7 +123,7 @@ CommandsRegistry.registerCommand('aexus.ade.control', async (accessor, args: str
 	if (args[0] === 'panel' && args[1] === 'category') { args = ['category', 'show', ...args.slice(2)]; }
 	const wait = args[0] !== 'category' && args.at(-1) === '--wait';
 	if (wait) { args.pop(); }
-	const [group, verb, first, second, third] = args;
+	const [group, verb, first, second, third, fourth] = args;
 	const project = (name: string = '.') => {
 		const matches = name === '.' ? [currentProject] :
 			projects.projects.filter(p => p.name === name || p.uri.toString() === name || (p.uri.scheme === 'file' && p.uri.fsPath === name));
@@ -165,7 +170,7 @@ CommandsRegistry.registerCommand('aexus.ade.control', async (accessor, args: str
 			category: views.getActiveViewWithId<AdeActiveSessionsViewPane>(ADE_ACTIVE_SESSIONS_VIEW_ID)?.currentCategory,
 			mode: 'ide', tab: views.getActiveViewWithId<AdeActiveSessionsViewPane>(ADE_ACTIVE_SESSIONS_VIEW_ID)?.currentTab ?? 'hidden',
 			project: currentProject?.uri.toString(), projects: projects.projects.length,
-			main: editors.activeEditor instanceof ChatEditorInput ? editors.activeEditor.sessionResource?.toString() : (nativeSessionResource(editors.activeEditor) ?? editors.activeEditor?.resource)?.toString(),
+			main: editorResource(editors.activeEditor),
 			right: views.getActiveViewWithId<AdeActiveSessionsViewPane>(ADE_ACTIVE_SESSIONS_VIEW_ID)?.currentSession?.toString(),
 		};
 		case 'mode': {
@@ -482,17 +487,19 @@ CommandsRegistry.registerCommand('aexus.ade.control', async (accessor, args: str
 				const target = first ? project(first).uri : undefined;
 				return all.filter(s => !target || identity.extUri.isEqual(s.projectUri, target)).map(describe);
 			}
-			const find = (id: string) => {
-				const entry = all.find(s => s.resource.toString() === id);
+			const find = (id: string, catalog: readonly IAdeEngineSession[] = all) => {
+				const entry = catalog.find(s => s.resource.toString() === id);
 				if (entry) { return entry; }
-				const matches = all.filter(s => id && s.nativeId === id);
+				const matches = catalog.filter(s => id && s.nativeId === id);
 				if (matches.length > 1) { throw new Error('Ambiguous native ID. Use a full session URI.'); }
 				if (!matches.length) { throw new Error('Unknown session. Use session refresh PROJECT or session list.'); }
 				return matches[0];
 			};
+			const findWithSecretaries = async (id: string) => all.find(s => s.resource.toString() === id)
+				?? find(id, [...all, ...(await sessions.secretaries?.() ?? [])]);
 			const selection = new AdeSessionSelection(storage);
 			const folders = new Set(projects.projects.map(p => identity.extUri.getComparisonKey(p.uri)));
-			const selected = selection.forExplorer(all, uri => navigation.showsSessions(uri)).filter(s => folders.has(identity.extUri.getComparisonKey(s.projectUri)));
+			const selected = () => selection.forExplorer(all, uri => navigation.showsSessions(uri)).filter(s => folders.has(identity.extUri.getComparisonKey(s.projectUri)));
 			const include = async (entry: IAdeEngineSession, parent?: IAdeEngineSession) => {
 				const folder = projects.projects.find(p => identity.extUri.isEqual(p.uri, entry.projectUri)) ?? projects.registerProject(entry.projectUri);
 				selection.add(parent ? [entry, parent] : [entry]);
@@ -500,12 +507,30 @@ CommandsRegistry.registerCommand('aexus.ade.control', async (accessor, args: str
 			};
 			if (verb === 'importable') {
 				const target = first ? project(first).uri : undefined;
-				const visible = new Set(selected);
+				const visible = new Set(selected());
 				return all.filter(s => !visible.has(s) && (!target || identity.extUri.isEqual(s.projectUri, target))).map(describe);
 			}
 			if (verb === 'attach' && sessions.attach) {
 				const { uri } = project(required(first, 'project'));
+				const parent = fourth === undefined ? undefined : find(fourth);
+				if (parent && !identity.extUri.isEqual(parent.projectUri, uri)) {
+					throw new Error('The parent session belongs to a different project.');
+				}
 				const attached = await sessions.attach(required(second, 'engine'), required(third, 'native id'), uri);
+				if (!identity.extUri.isEqual(attached.projectUri, uri)) {
+					throw new Error('The attached session belongs to a different project.');
+				}
+				if (parent) {
+					const key = attached.resource.toString();
+					const target = parent.resource.toString();
+					const preflight = new AdeSessionTree([parent, attached], storage, identity);
+					if (!preflight.canMove(key, target)) { throw new Error('Cannot attach a session inside its own subtree.'); }
+					await include(attached, parent);
+					// Another attach may have completed while the project was expanding.
+					const tree = new AdeSessionTree([...selected(), parent, attached], storage, identity);
+					tree.move(key, target, 'inside');
+					return describePosition(tree.get(key));
+				}
 				await include(attached);
 				return describe(attached);
 			}
@@ -518,44 +543,62 @@ CommandsRegistry.registerCommand('aexus.ade.control', async (accessor, args: str
 				const result = third ? await sessions.rename(created, third) : undefined;
 				const entry = { ...created, label: third?.trim() || created.label, titlePending: result === 'pending' };
 				if (parent) {
-					const tree = new AdeSessionTree([...selected, parent, entry], storage, identity);
+					const tree = new AdeSessionTree([...selected(), parent, entry], storage, identity);
 					tree.move(created.resource.toString(), parent.resource.toString(), 'inside');
 					return describePosition(tree.get(created.resource.toString()));
 				}
 				return describe(entry);
 			}
-			if (['tree', 'children', 'nest', 'unnest', 'move', 'collapse', 'expand'].includes(verb)) {
-				// Include both endpoints only after a successful move. Invalid attempts must
-				// leave the sidebar unchanged and unrelated history must never receive ranks.
-				const moving = verb === 'nest' || verb === 'unnest' || verb === 'move';
-				const source = moving ? find(first) : undefined;
-				const destination = moving && verb !== 'unnest' ? find(required(second, 'target session URI')) : undefined;
-				if (source) { selected.push(source); }
-				if (destination) { selected.push(destination); }
-				const tree = new AdeSessionTree(selected, storage, identity);
+			if (verb === 'tree' || verb === 'children' || verb === 'parent') {
+				const visible = selected();
+				const tree = new AdeSessionTree(visible, storage, identity);
 				if (verb === 'tree') {
 					const target = first && first !== '--nested' ? project(first).uri : undefined;
 					const nestedOnly = first === '--nested' || second === '--nested';
 					return tree.rows(target).filter(({ node }) => !nestedOnly || node.parent || node.children.length)
 						.map(({ node, depth }) => describePosition(node, depth));
 				}
-				const node = tree.get(first);
-				switch (verb) {
-					case 'children': return node.children.map(child => describePosition(child));
-					case 'nest': tree.move(first, required(second, 'parent session URI'), 'inside'); break;
-					case 'unnest': tree.move(first, undefined, 'inside'); break;
-					case 'move':
-						if (third !== 'before' && third !== 'after') { throw new Error('Expected before or after'); }
-						tree.move(first, required(second, 'target session URI'), third);
-						break;
-					case 'expand':
-					case 'collapse': tree.setCollapsed(first, verb === 'collapse'); break;
+				const target = await findWithSecretaries(first);
+				const node = !target.secretary && visible.includes(target) ? tree.get(target.resource.toString()) : undefined;
+				if (verb === 'children') {
+					if (!node) { return []; }
+					return second === '--all' ? tree.rows(node).map(({ node, depth }) => describePosition(node, depth))
+						: node.children.map(child => describePosition(child));
 				}
-				if (source) { await include(source, destination); }
-				return describePosition(node);
+				const result = node?.parent
+					? { ...describePosition(node), hasParent: true, parent: describePosition(node.parent) }
+					: { ...describe(target), visualParent: null, hasParent: false, parent: null };
+				if (second !== '--all') { return result; }
+				const ancestors = [];
+				for (let parent = node?.parent; parent; parent = parent.parent) { ancestors.push(describePosition(parent)); }
+				return { ...result, ancestors };
 			}
 			const entry = find(first);
+			const key = entry.resource.toString();
 			switch (verb) {
+				case 'nest':
+				case 'unnest':
+				case 'move': {
+					const destination = verb === 'unnest' ? undefined : find(required(second, 'target session URI'));
+					let placement: SessionPlacement = 'inside';
+					if (verb === 'move') {
+						if (third !== 'before' && third !== 'after') { throw new Error('Expected before or after'); }
+						placement = third;
+					}
+					const nodes = selected();
+					nodes.push(entry);
+					if (destination) { nodes.push(destination); }
+					const tree = new AdeSessionTree(nodes, storage, identity);
+					tree.move(key, destination?.resource.toString(), placement);
+					await include(entry, destination);
+					return describePosition(tree.get(key));
+				}
+				case 'expand':
+				case 'collapse': {
+					const tree = new AdeSessionTree(selected(), storage, identity);
+					tree.setCollapsed(key, verb === 'collapse');
+					return describePosition(tree.get(key));
+				}
 				case 'import':
 					if (second && !identity.extUri.isEqual(project(second).uri, entry.projectUri)) {
 						throw new Error('This session belongs to a different project.');
@@ -567,13 +610,16 @@ CommandsRegistry.registerCommand('aexus.ade.control', async (accessor, args: str
 					return describe(entry);
 				case 'pin':
 				case 'unpin':
-					(await right()).setPinned(entry.resource.toString(), verb === 'pin');
-					return entry.resource.toString();
+					(await right()).setPinned(key, verb === 'pin');
+					return key;
 				case 'open':
 					// Keep accepting the former 'right' argument from existing scripts.
 					if (second && second !== 'main' && second !== 'right') { throw new Error('Expected main'); }
 					if (navigation.followExplorerSelection) { select(entry.projectUri); }
 					await openAgentSessionInEditor(factory, editors, entry, sessions);
+					if (editorResource(editors.activeEditor) !== key && !editors.editors.some(editor => editorResource(editor) === key)) {
+						throw new Error(`No editor opened for session ${key}.`);
+					}
 					return describe(entry);
 				case 'quota': return commands.executeCommand('aexus.agentEngines.planQuota', entry.resource, second === '--refresh');
 				case 'info': return describe(entry);
@@ -587,7 +633,7 @@ CommandsRegistry.registerCommand('aexus.ade.control', async (accessor, args: str
 				case 'share-id': {
 					const destination = find(second);
 					if (entry === destination) { throw new Error('Choose two different sessions'); }
-					const reference = JSON.stringify({ uri: entry.resource.toString(), nativeId: entry.nativeId, engine: entry.engineId, host: describe(entry).host });
+					const reference = JSON.stringify({ uri: key, nativeId: entry.nativeId, engine: entry.engineId, host: describe(entry).host });
 					return deliver(destination, [third, reference].filter(Boolean).join('\n'));
 				}
 				case 'rename': {
@@ -608,12 +654,13 @@ CommandsRegistry.registerCommand('aexus.ade.control', async (accessor, args: str
 				case 'stop':
 					await chat.cancelCurrentRequestForSession(entry.resource, 'ade-cli');
 					await sessions.stop?.(entry);
-					return entry.resource.toString();
+					return key;
 				case 'delete':
 					if (second !== '--yes') { throw new Error('Deletion requires --yes'); }
 					await sessions.delete(entry);
 					selection.remove(entry.resource);
-					return entry.resource.toString();
+					AdeSessionTree.purgeDeleted(key, storage);
+					return key;
 			}
 		}
 	}

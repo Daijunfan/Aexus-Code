@@ -26,16 +26,31 @@ function invoke(id, argv) {
 async function main() {
 	const idx = args.indexOf('--window');
 	const target = idx >= 0 ? args.splice(idx, 2)[1] : process.env.AEXUS_CODE_WINDOW;
-	if (!args.length || ['-h', '--help', 'help'].includes(args[0])) {
+	const help = ['-h', '--help', 'help'];
+	const groupHelp = args.length <= 3 && help.includes(args[1]) && !help.includes(args[0]);
+	if (!args.length || help.includes(args[0]) || groupHelp) {
+		const filter = args[0] === 'help' && !args[1]?.startsWith('-') ? args[1] : undefined;
+		const topic = (groupHelp ? args[0] : filter ?? '').toLowerCase();
 		const { usage, groups, notes } = require('./ade-api.json');
+		const startsCommand = ([command]) => {
+			const name = command.toLowerCase();
+			return name === topic || name.startsWith(topic + ' ');
+		};
+		const matchesCommand = topic && groups.some(group => group.commands.some(startsCommand))
+			? startsCommand : ([command]) => command.toLowerCase().includes(topic);
 		console.log(usage);
-		for (const { title, commands } of groups) {
+		let matchedGroups = 0;
+		for (const { category, title, commands } of groups) {
+			const matches = [category, title].some(s => s.toLowerCase().includes(topic))
+				? commands : commands.filter(matchesCommand);
+			if (!matches.length) { continue; }
+			matchedGroups++;
 			console.log('\n' + title);
-			for (const [command, params, description] of commands) {
+			for (const [command, params, description] of matches) {
 				console.log('  ' + [command, params].filter(Boolean).join(' ') + '  ·  ' + description);
 			}
 		}
-		console.log('\n' + notes.join('\n'));
+		if (!topic || matchedGroups === groups.length) { console.log('\n' + notes.join('\n')); }
 		return;
 	}
 	const ids = (fs.existsSync(dir) ? fs.readdirSync(dir) : []).filter(n => /^\d+\.sock$/.test(n))

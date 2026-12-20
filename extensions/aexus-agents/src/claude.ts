@@ -30,7 +30,7 @@ import {
 import { isBuiltInAnthropicClaudeModelId, readClaudeSettings } from './capabilities';
 import { isBlockingClaudeTool, isClaudeEffortRejectedError, isOversizedClaudeUserEchoLine, mapClaudeEffortArg as mapClaudeEffortArgHelper, mapClaudeThinkingTokens as mapClaudeThinkingTokensHelper, sanitizeSensitiveErrorText, truncateToolPreview } from './engineAdapterHelpers';
 import { LineByteAccumulator } from './lineByteAccumulator';
-import { capture, createTurnWorkReporter, emitThinkingProgress, EngineAttachment, EngineRuntime, EngineRuntimeCapabilities, EngineSendOptions, EngineThinkingLevel, EngineTurnTokenUsage, HistoryEntry, isAutonomousModeEnabled, NativeSession, prepareAgentChildEnv, prepareRemoteAgentChildEnv, raceWithCancellation, REMOTE_REATTACH_BACKOFFS_MS, spawnEngine, stopEngine, stopEngineWithFallback, waitForBackoffOrResume, verifyNativeHistoryFile } from './runtime';
+import { capture, createTurnWorkReporter, emitThinkingProgress, EngineAttachment, EngineRuntime, EngineRuntimeCapabilities, EngineSendOptions, EngineThinkingLevel, EngineTurnTokenUsage, HistoryEntry, isAutonomousModeEnabled, NativeSession, prepareAgentChildEnv, prepareRemoteAgentChildEnv, raceWithCancellation, REMOTE_REATTACH_BACKOFFS_MS, shouldPreserveSessionId, spawnEngine, stopEngine, stopEngineWithFallback, waitForBackoffOrResume, verifyNativeHistoryFile } from './runtime';
 import { createMultiStepTurnUsageAccumulator, normalizeProviderTokenUsage, withMatchingUsageSteps } from './usageTracker';
 
 const claudeRemoteHistoryCache = new Map<string, { readonly sig: string; readonly file: string; readonly entries: HistoryEntry[] }>();
@@ -490,7 +490,7 @@ export class ClaudeRuntime implements EngineRuntime {
 		return history;
 	}
 
-	private async listRemote(token: vscode.CancellationToken, projectCwd?: string): Promise<NativeSession[]> {
+	private async listRemote(token: vscode.CancellationToken, projectCwd?: string, nativeId?: string): Promise<NativeSession[]> {
 		if (!this.remoteTarget || token.isCancellationRequested) {
 			return [];
 		}
@@ -533,6 +533,7 @@ export class ClaudeRuntime implements EngineRuntime {
 			`            files.append((st.st_mtime, st.st_ctime, st.st_size, fp, True))`,
 			`else:`,
 			`    for fp in glob.glob(os.path.join(cfg, "*", "*.jsonl")):`,
+			nativeId ? `        if os.path.basename(fp) != ${JSON.stringify(nativeId + '.jsonl')}: continue` : '',
 			`        if not os.path.isfile(fp): continue`,
 			`        try: st = os.stat(fp)`,
 			`        except OSError: continue`,
@@ -625,7 +626,7 @@ export class ClaudeRuntime implements EngineRuntime {
 		const canonicalArg = targetCwds[0] ?? '';
 		const slugShellLoop = targetSlugs.length > 0
 			? `for _slug in ${targetSlugs.map(posixQuote).join(' ')}; do for f in "$cfg/$_slug"/*.jsonl; do [ -f "$f" ] || continue; m=$(stat -c "%Y" "$f" 2>/dev/null || stat -f "%m" "$f" 2>/dev/null || echo 0); printf '%s\\t%s\\n' "$m" "$f"; done; done`
-			: `for f in "$cfg"/*/*.jsonl; do [ -f "$f" ] || continue; m=$(stat -c "%Y" "$f" 2>/dev/null || stat -f "%m" "$f" 2>/dev/null || echo 0); printf '%s\\t%s\\n' "$m" "$f"; done`;
+			: `for f in "$cfg"/*/${nativeId ? posixQuote(nativeId + '.jsonl') : '*.jsonl'}; do [ -f "$f" ] || continue; m=$(stat -c "%Y" "$f" 2>/dev/null || stat -f "%m" "$f" 2>/dev/null || echo 0); printf '%s\\t%s\\n' "$m" "$f"; done`;
 
 		const posixScript = [
 			`if command -v python3 >/dev/null 2>&1; then`,
@@ -649,7 +650,7 @@ export class ClaudeRuntime implements EngineRuntime {
 			`$base = if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { Join-Path $env:USERPROFILE '.claude' }`,
 			`$cfg = Join-Path $base 'projects'`,
 			`if (Test-Path -LiteralPath $cfg) {`,
-			`  ${winSlugFilter} | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 150 | ForEach-Object {`,
+			`  ${winSlugFilter}${nativeId ? ` | Where-Object { $_.Name -eq ${psSingleQuote(nativeId + '.jsonl')} }` : ''} | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 150 | ForEach-Object {`,
 			`    $ms = [int64]([DateTimeOffset]$_.LastWriteTimeUtc).ToUnixTimeMilliseconds()`,
 			`    Write-Output ("__AEX_CLAUDE_F__" + [char]9 + $ms + [char]9 + $_.FullName)`,
 			`    Get-Content -LiteralPath $_.FullName -TotalCount 80 -Encoding UTF8 -ErrorAction SilentlyContinue`,
@@ -743,9 +744,9 @@ export class ClaudeRuntime implements EngineRuntime {
 		return sessions;
 	}
 
-	async list(token: vscode.CancellationToken, projectCwd?: string): Promise<NativeSession[]> {
+	async list(token: vscode.CancellationToken, projectCwd?: string, nativeId?: string): Promise<NativeSession[]> {
 		if (this.remoteTarget) {
-			return this.listRemote(token, projectCwd);
+			return this.listRemote(token, projectCwd, nativeId);
 		}
 		const projects = path.join(this.configDir(), 'projects');
 		let directories: string[];
@@ -769,7 +770,7 @@ export class ClaudeRuntime implements EngineRuntime {
 			const folder = path.join(projects, directory);
 			try {
 				for (const name of await fs.readdir(folder)) {
-					if (name.endsWith('.jsonl')) {
+					if (nativeId ? name === nativeId + '.jsonl' : name.endsWith('.jsonl')) {
 						allJsonlFiles.push(path.join(folder, name));
 					}
 				}
@@ -793,7 +794,7 @@ export class ClaudeRuntime implements EngineRuntime {
 		});
 		await Promise.all(statWorkers);
 		candidates.sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs);
-		const topCandidates = candidates.slice(0, 120);
+		const topCandidates = nativeId ? candidates : candidates.slice(0, 120);
 		const parseCandidate = async (candidate: { readonly file: string; readonly stat: { readonly mtimeMs: number; readonly birthtimeMs: number; readonly size: number } }): Promise<NativeSession | null> => {
 			if (token.isCancellationRequested) { return null; }
 			const buildSession = (meta: ClaudeLocalMetaCacheEntry): NativeSession | null => {
@@ -891,7 +892,7 @@ export class ClaudeRuntime implements EngineRuntime {
 
 	async children(session: NativeSession, token: vscode.CancellationToken): Promise<NativeSession[]> {
 		if (this.remoteTarget || session.readOnly || token.isCancellationRequested) { return []; }
-		const file = session.file ?? (await this.list(token)).find(item => item.id === session.id)?.file;
+		const file = session.file ?? (await this.list(token, undefined, session.id)).find(item => item.id === session.id)?.file;
 		if (!file) { return []; }
 		const directory = path.join(path.dirname(file), session.id, 'subagents');
 		let entries: string[];
@@ -1045,7 +1046,7 @@ export class ClaudeRuntime implements EngineRuntime {
 			}
 			return this.parseTranscriptLines(allLines, token);
 		}
-		const file = session.file ?? (await this.list(token)).find(item => item.id === session.id)?.file;
+		const file = session.file ?? (await this.list(token, undefined, session.id)).find(item => item.id === session.id)?.file;
 		if (!file) { throw new Error(vscode.l10n.t('This Claude Code conversation is no longer available.')); }
 		const input = createReadStream(file);
 		const lines = readline.createInterface({ input, crlfDelay: Infinity });
@@ -1873,7 +1874,7 @@ export class ClaudeRuntime implements EngineRuntime {
 			}
 			const hasTranscript = forceResume || forceSessionId
 				? false
-				: await this.hasPersistedTranscript(session.id, session.cwd);
+				: shouldPreserveSessionId(session) || !!session.file || await this.hasPersistedTranscript(session.id, session.cwd);
 			if (hasTranscript && session.provisional) {
 				session.provisional = false;
 			}
@@ -1945,7 +1946,7 @@ export class ClaudeRuntime implements EngineRuntime {
 				const msg = error instanceof Error ? error.message : String(error);
 				const attemptWroteText = Boolean((error as { wroteText?: boolean } | undefined)?.wroteText);
 				const canRetry = retryStep + 1 < 5;
-				if (canRetry && !attemptWroteText && !forceSessionId && /no conversation found with session id|failed to resume session|session .* not found|conversation .* not found/i.test(msg)) {
+				if (canRetry && !attemptWroteText && !forceSessionId && !shouldPreserveSessionId(session) && /no conversation found with session id|failed to resume session|session .* not found|conversation .* not found/i.test(msg)) {
 					forceResume = false;
 					forceSessionId = true;
 					session.provisional = true;
@@ -1977,7 +1978,7 @@ export class ClaudeRuntime implements EngineRuntime {
 					activeModel = undefined;
 					continue;
 				}
-				if (!isRemoteSession && !(await this.hasPersistedTranscript(session.id, session.cwd))) {
+				if (!isRemoteSession && !shouldPreserveSessionId(session) && !(await this.hasPersistedTranscript(session.id, session.cwd))) {
 					session.provisional = true;
 				}
 				throw error;
@@ -2344,7 +2345,7 @@ export class ClaudeRuntime implements EngineRuntime {
 		if (!customTitle) { throw new Error(vscode.l10n.t('The session name cannot be empty.')); }
 		// This is the append-only record used by the Claude Agent SDK's renameSession.
 		const line = JSON.stringify({ type: 'custom-title', customTitle, sessionId: session.id }) + '\n';
-		const file = (!this.remoteTarget && session.file) || (await this.list(token, session.cwd)).find(item => item.id === session.id)?.file;
+		const file = (!this.remoteTarget && session.file) || (await this.list(token, undefined, session.id)).find(item => item.id === session.id)?.file;
 		if (!file || (this.remoteTarget && path.win32.basename(file) !== `${session.id}.jsonl`)) {
 			throw new Error(vscode.l10n.t('Cannot locate the Claude Code conversation file.'));
 		}
@@ -2377,7 +2378,7 @@ export class ClaudeRuntime implements EngineRuntime {
 	async delete(session: NativeSession, token: vscode.CancellationToken): Promise<void> {
 		if (this.runningBySession.get(session.id)?.size) { throw new Error(vscode.l10n.t('Claude Code is still running.')); }
 		if (this.remoteTarget) { throw new Error(vscode.l10n.t('Cannot verify remote Claude Code history for deletion.')); }
-		const file = session.file ?? (await this.list(token, session.cwd)).find(item => item.id === session.id)?.file;
+		const file = session.file ?? (await this.list(token, undefined, session.id)).find(item => item.id === session.id)?.file;
 		if (!file && session.provisional && !await hasLocalClaudeTranscript(session.id, session.cwd, this.configDir())) { return; }
 		if (!file) { throw new Error(vscode.l10n.t('Cannot locate the Claude Code conversation file.')); }
 		await this.verifiedLocalTranscriptLines(session, file);
