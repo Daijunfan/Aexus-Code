@@ -121,7 +121,7 @@ CommandsRegistry.registerCommand('aexus.ade.control', async (accessor, args: str
 	const chat = accessor.get(IChatService);
 	if (args[0] === 'session' && args[1] === 'category') { args = args.slice(1); }
 	if (args[0] === 'panel' && args[1] === 'category') { args = ['category', 'show', ...args.slice(2)]; }
-	const wait = args[0] !== 'category' && args.at(-1) === '--wait';
+	const wait = args[0] !== 'category' && args[0] !== 'page' && args.at(-1) === '--wait';
 	if (wait) { args.pop(); }
 	const [group, verb, first, second, third, fourth] = args;
 	const project = (name: string = '.') => {
@@ -183,7 +183,7 @@ CommandsRegistry.registerCommand('aexus.ade.control', async (accessor, args: str
 		case 'engines': return commands.executeCommand('aexus.agentEngines.list', verb ? project(verb).uri : undefined);
 		case 'page':
 			if (!['list', 'new', 'switch', 'rename', 'move', 'reorder', 'close', 'project'].includes(verb)) { throw new Error('Unknown page command'); }
-			return commands.executeCommand('aexus.pages', verb, verb === 'project' ? project(first).uri.toString() : first, second);
+			return commands.executeCommand('aexus.pages', verb, verb === 'project' ? project(first).uri.toString() : first, second, undefined, args.slice(2));
 		case 'category': {
 			const pane = views.getViewWithId<AdeActiveSessionsViewPane>(ADE_ACTIVE_SESSIONS_VIEW_ID);
 			const categories = pane?.categories ?? new AdeSessionCategories(accessor.get(IStorageService));

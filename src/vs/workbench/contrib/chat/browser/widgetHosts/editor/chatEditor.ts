@@ -284,6 +284,7 @@ export class ChatEditor extends AbstractEditorWithViewState<IChatEditorViewState
 	override clearInput(): void {
 		this._providerReload.clear();
 		this._providerReloadState = undefined;
+		this.hideLoadingInChatWidget();
 		super.clearInput();
 		this.widget.setModel(undefined);
 		// Clear the bound-resource attribute while the rebind is in flight so
@@ -338,28 +339,40 @@ export class ChatEditor extends AbstractEditorWithViewState<IChatEditorViewState
 	}
 
 	override async setInput(input: ChatEditorInput, options: IChatEditorOptions | undefined, context: IEditorOpenContext, token: CancellationToken): Promise<void> {
+		const alreadyShown = input.hasResolvedModel;
+		if (!alreadyShown && (!this.input || !input.matches(this.input))) {
+			// EditorPanes normally clears first. Direct rebinds need the same view-state save and draft flush.
+			if (this.input) {
+				this.clearInput();
+			}
+			this.widget?.inputPart?.clearInputModel();
+			if (this.widget?.isLockedToCodingAgent) {
+				this.widget.unlockFromCodingAgent();
+			}
+		}
+
 		// Capture the input draft before the load window opens so text typed
 		// during loading is preserved when the model binds. See #325323.
 		const inputBeforeLoad = this.widget?.getInput() ?? '';
 
 		// Editors restored with the workbench, and new and imported chats, are not opened by the user.
 		const sessionResource = input.sessionResource;
-		const alreadyShown = input.hasResolvedModel;
 		const open = this._openDiagnostics.value = sessionResource && !isUntitledChatSession(sessionResource) && !options?.target && this.layoutService.isRestored()
 			? this.chatOpenDiagnosticsService.startOpen('editor', sessionResource, token, alreadyShown)
 			: undefined;
 
 		try {
 			// Show loading indicator early for non-local sessions to prevent layout shifts
-			const chatSessionType = input.getSessionType();
-			if (chatSessionType !== localChatSessionType) {
+			const showLoading = !alreadyShown && input.getSessionType() !== localChatSessionType;
+			if (showLoading) {
 				const loadingMessage = nls.localize('chatEditor.loadingSession', "Loading...");
 				this.showLoadingInChatWidget(loadingMessage);
+			} else if (this._loadingContainer) {
+				this.hideLoadingInChatWidget();
 			}
 
 			await super.setInput(input, options, context, token);
 			if (token.isCancellationRequested) {
-				this.hideLoadingInChatWidget();
 				return;
 			}
 			open?.mark('selectionHandled');
@@ -392,7 +405,7 @@ export class ChatEditor extends AbstractEditorWithViewState<IChatEditorViewState
 			}
 
 			// Hide loading state before updating model
-			if (chatSessionType !== localChatSessionType) {
+			if (showLoading) {
 				this.hideLoadingInChatWidget();
 			}
 
@@ -414,10 +427,13 @@ export class ChatEditor extends AbstractEditorWithViewState<IChatEditorViewState
 			// The loading indicator is hidden and the input usable; the editor's own progress ends with this call.
 			open?.complete(this.widget.visible && !this._editorContainer?.ownerDocument.hidden);
 		} catch (error) {
-			this.hideLoadingInChatWidget();
 			open?.fail(error);
 			throw error;
 		} finally {
+			// A cancelled load must not remove its successor's overlay.
+			if (this.input === input && this._loadingContainer) {
+				this.hideLoadingInChatWidget();
+			}
 			open?.end();
 		}
 	}

@@ -37,6 +37,7 @@ import { clearChatEditor } from '../../../../browser/actions/chatClear.js';
 import { ChatEditorInput, ChatEditorInputSerializer, ChatEditorModel } from '../../../../browser/widgetHosts/editor/chatEditorInput.js';
 import { ChatEditor, IChatEditorOptions } from '../../../../browser/widgetHosts/editor/chatEditor.js';
 import { ChatWidget } from '../../../../browser/widget/chatWidget.js';
+import { ChatInputPart } from '../../../../browser/widget/input/chatInputPart.js';
 import { IAgentHostEnablementService } from '../../../../../../../platform/agentHost/common/agentHostEnablementService.js';
 import { IChatModelReference, IChatService, IChatSessionStartOptions } from '../../../../common/chatService/chatService.js';
 import { ChatOpenDiagnosticsService, IChatOpenDiagnosticsService } from '../../../../common/chatOpenDiagnosticsService.js';
@@ -218,6 +219,73 @@ suite('ChatEditorInput', () => {
 				afterFirstResult: { loading: outcome === 'success' ? noLoading : activeLoading, lateDisposed: outcome !== 'success', bound: outcome === 'success' ? ['Restored'] : [] },
 				cancelled: outcome !== 'success', loadingAfterBind: noLoading, bound: [outcome === 'success' ? 'Restored' : 'Replacement'], restoredDraft: outcome === 'navigation' ? undefined : 'Preserved deferred draft',
 			});
+		});
+	}
+
+	for (const clearFirst of [true, false]) {
+		test(`isolates the previous draft during a cold switch and skips loading on warm return (clearFirst=${clearFirst})`, async () => {
+			const inst = disposables.add(workbenchInstantiationService(undefined, disposables));
+			const first = URI.parse('aexus-codex:/first');
+			const second = URI.parse('aexus-opencode:/second');
+			const delayed = new DeferredPromise<IChatModelReference>();
+			let savedDraft: string | undefined;
+			const inputModel = upcastPartial<IInputModel>({ state: constObservable(undefined), setState: state => { savedDraft = state?.inputText; } });
+			const a = upcastPartial<IChatModel>({ sessionResource: first, inputModel, onDidChange: Event.None });
+			const b = upcastPartial<IChatModel>({ sessionResource: second, onDidChange: Event.None });
+			inst.stub(IChatService, { acquireOrLoadSession: async resource => isEqual(resource, first) ? { object: a, dispose() { } } : delayed.p });
+			inst.stub(IChatSessionsService, new MockChatSessionsService());
+			inst.stub(IChatOpenDiagnosticsService, disposables.add(new ChatOpenDiagnosticsService(new NullLogService())));
+			const editor = disposables.add(inst.createInstance(ChatEditor, upcastPartial<IEditorGroup>({ id: 1 })));
+			const left = disposables.add(inst.createInstance(ChatEditorInput, first, {}));
+			const right = disposables.add(inst.createInstance(ChatEditorInput, second, {}));
+			const container = document.createElement('div');
+			let text = '';
+			let bound: IChatModel | undefined;
+			const inputPart: ChatInputPart = Object.assign(Object.create(ChatInputPart.prototype), {
+				_modelSyncDisposables: disposables.add(new DisposableStore()),
+				_inputEditor: { setValue: (value: string) => { text = value; } },
+				_attachmentModel: { clear() { } }, _syncTextDebounced: { cancel() { } },
+				configurationService: { getValue: () => true }, logService: new NullLogService(),
+				getCurrentInputState: () => ({ inputText: text }),
+			});
+			const widget = {
+				inputPart, isLockedToCodingAgent: false,
+				get viewModel() { return bound && { model: bound, sessionResource: bound.sessionResource }; },
+				getViewState: () => ({}), restoreViewState() { },
+				getInput: () => text, setInput: (value: string) => { text = value; },
+				unlockFromCodingAgent() { this.isLockedToCodingAgent = false; },
+				setModel(model: IChatModel | undefined) {
+					inputPart.flushInputStateToModel();
+					bound = model;
+					if (model) {
+						Object.assign(inputPart, { _inputModel: model.inputModel, _inputModelSessionResource: model.sessionResource });
+						text = model === a ? savedDraft ?? '' : '';
+					}
+				},
+			};
+			Object.assign(editor, { _widget: widget, _editorContainer: container });
+			await editor.setInput(left, undefined, {}, CancellationToken.None);
+			widget.isLockedToCodingAgent = true;
+			text = 'draft A';
+			if (clearFirst) { editor.clearInput(); }
+			const opening = editor.setInput(right, undefined, {}, CancellationToken.None);
+			await timeout(0);
+			assert.strictEqual(bound, undefined);
+			assert.strictEqual(savedDraft, 'draft A');
+			assert.strictEqual(text, '');
+			assert.strictEqual(widget.isLockedToCodingAgent, false);
+			assert.strictEqual(container.dataset.boundChatResource, undefined);
+			assert.strictEqual(loadingState(container).busy, 'true');
+			if (clearFirst) { text = 'typed for B'; }
+			await delayed.complete({ object: b, dispose() { } });
+			await opening;
+			assert.strictEqual(container.dataset.boundChatResource, second.toString());
+			assert.strictEqual(text, clearFirst ? 'typed for B' : '');
+			assert.strictEqual(savedDraft, 'draft A');
+			const returning = editor.setInput(left, undefined, {}, CancellationToken.None);
+			assert.strictEqual(loadingState(container).status, null);
+			await returning;
+			assert.strictEqual(text, 'draft A');
 		});
 	}
 

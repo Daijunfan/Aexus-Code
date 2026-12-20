@@ -113,6 +113,9 @@ test('renderCoordinatorPrompt renders window-bound coordinator instructions and 
 		'session context',
 		'session relay',
 		'session stop',
+		'page list',
+		'page new [--background] [NAME]',
+		'page move TARGET_PAGE [URI_OR_REF...] [--from PAGE ...] [--create] [--switch]',
 		'ok',
 	]) {
 		assert.ok(rendered.includes(cmd), `Expected coordinator prompt to include "${cmd}"`);
@@ -132,6 +135,15 @@ test('secretary prompt contract remains compatible', () => {
 	assert.ok(rendered.startsWith(defaultSecretaryTemplate.split('{{CLI}}')[0]));
 	assert.equal(visiblePrompt(rendered), msg);
 	assert.equal(visiblePrompt('plain native prompt'), 'plain native prompt');
+	for (const snippet of [
+		'page list',
+		'page new [--background] [NAME]',
+		'page move TARGET_PAGE [URI_OR_REF...] [--from PAGE ...] [--create] [--switch|--background]',
+		'--from',
+		'--create',
+	]) {
+		assert.ok(rendered.includes(snippet), `Expected secretary prompt to include "${snippet}"`);
+	}
 });
 
 test('ade-api.json documents updated session topology commands and notes', async () => {
@@ -163,11 +175,26 @@ test('ade-api.json documents updated session topology commands and notes', async
 	assert.ok(byCommand.has('session send'));
 	assert.ok(byCommand.has('session context'));
 	assert.ok(byCommand.has('session relay'));
+	assert.deepEqual(byCommand.get('page new'), [
+		'page new',
+		'[--background] [NAME]',
+		'新建页面，加 --background 可后台创建不切换',
+	]);
+	assert.deepEqual(byCommand.get('page move'), [
+		'page move',
+		'TARGET_PAGE [URI_OR_REF...] [--from PAGE ...] [--create] [--switch] [--background]',
+		'把当前或指定会话批量移至目标页，支持 --create 建页、--from 筛选来源页及后台静默保活转移',
+	]);
 
 	const notesText = catalog.notes.join('\n');
 	assert.ok(notesText.includes('session nest'));
 	assert.ok(notesText.includes('session unnest'));
 	assert.ok(notesText.includes('session delete URI --yes'));
+	assert.ok(notesText.includes('page new --background [NAME]'));
+	assert.ok(notesText.includes('page move TARGET_PAGE [URI_OR_REF...] [--from PAGE ...] [--create] [--switch] [--background]'));
+	assert.ok(notesText.includes('--create'));
+	assert.ok(notesText.includes('--from PAGE'));
+	assert.ok(notesText.includes('warm live views'));
 });
 
 test('secretaryDocs.ts wires coordinatorPrompt into initial and refresh payloads', async () => {
@@ -273,6 +300,31 @@ test('secretaryDocs.html role tabs switch views and handle copyText / copiedText
 		ensureEl('coordinatorMeta').textContent,
 		`${initialCoordPrompt.split('\n').length} 行 · ${initialCoordPrompt.length} 字符`,
 	);
+
+	// Verify API docs render updated page new & page move entries and notes in Library UI
+	const cmdRows = articleEl.children.flatMap(sec => sec.children.filter(el => el.className === 'cmd-row'));
+	const findCmdRow = (name: string) => cmdRows.find(row => row.children[0]?.children[0]?.textContent === name);
+	const pageNewRow = findCmdRow('page new');
+	const pageMoveRow = findCmdRow('page move');
+	assert.ok(pageNewRow, 'Expected rendered page new command row');
+	assert.equal(pageNewRow.children[0].children[1]?.textContent, '[--background] [NAME]');
+	assert.ok(pageMoveRow, 'Expected rendered page move command row');
+	assert.equal(
+		pageMoveRow.children[0].children[1]?.textContent,
+		'TARGET_PAGE [URI_OR_REF...] [--from PAGE ...] [--create] [--switch] [--background]',
+	);
+	pageMoveRow.children[2].click();
+	assert.deepEqual(JSON.parse(JSON.stringify(postedMessages.at(-1))), {
+		action: 'copyText',
+		value: 'aexus-code ade --window 7788 page move TARGET_PAGE [URI_OR_REF...] [--from PAGE ...] [--create] [--switch] [--background]',
+	});
+	assert.equal(pageMoveRow.children[2].textContent, '已复制');
+	[...timers.values()][0].fn();
+	timers.clear();
+	assert.equal(pageMoveRow.children[2].textContent, '复制');
+	const renderedNotes = asideEl.children.map(p => p.textContent).join('\n');
+	assert.ok(renderedNotes.includes('page new --background [NAME]'));
+	assert.ok(renderedNotes.includes('page move TARGET_PAGE'));
 
 	// Switch to Coordinator tab
 	ensureEl('roleCoordinatorTab').click();

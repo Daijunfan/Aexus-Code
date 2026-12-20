@@ -26,6 +26,9 @@ function invoke(id, argv) {
 async function main() {
 	const idx = args.indexOf('--window');
 	const target = idx >= 0 ? args.splice(idx, 2)[1] : process.env.AEXUS_CODE_WINDOW;
+	if (args.length === 3 && args[0] === 'page' && args[1] === 'move' && args[2] === '--help') {
+		args.splice(0, 3, 'help', 'page move');
+	}
 	const help = ['-h', '--help', 'help'];
 	const groupHelp = args.length <= 3 && help.includes(args[1]) && !help.includes(args[0]);
 	if (!args.length || help.includes(args[0]) || groupHelp) {

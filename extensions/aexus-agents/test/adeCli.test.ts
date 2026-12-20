@@ -16,7 +16,7 @@ import { defaultSecretaryTemplate, secretaryPrompt, visiblePrompt } from '../src
 
 const cli = fileURLToPath(new URL('../bin/ade.cjs', import.meta.url));
 
-test('ADE CLI binds the requested window and preserves multiline secretary messages', { skip: process.platform === 'win32' }, async t => {
+test('ADE CLI forwards messages and page arguments to the requested window', { skip: process.platform === 'win32' }, async t => {
 	const home = await mkdtemp('/tmp/ade-cli-');
 	t.after(() => rm(home, { recursive: true }));
 	const dir = path.join(home, '.aexus-code', 'run');
@@ -36,17 +36,26 @@ test('ADE CLI binds the requested window and preserves multiline secretary messa
 		server.listen(path.join(dir, process.pid + '.sock'), resolve);
 	});
 	t.after(() => server.close());
+	const run = async (args: string[], input?: string) => {
+		const result = promisify(execFile)(process.execPath, [cli, '--window', String(process.pid), ...args],
+			{ env: { ...process.env, HOME: home }, timeout: 5000, windowsHide: true });
+		result.child.stdin!.end(input);
+		return JSON.parse((await result).stdout);
+	};
 	const text = '第一行 "quoted"\n第二行 $()';
-	const result = await new Promise<string>((resolve, reject) => {
-		const child = execFile(process.execPath, [cli, '--window', String(process.pid), 'secretary', 'ask', 'codex', '-', '--wait'],
-			{ env: { ...process.env, HOME: home }, timeout: 5000 },
-			(error, stdout) => error ? reject(error) : resolve(stdout));
-		child.stdin!.end(text);
-	});
-	assert.deepStrictEqual(JSON.parse(result), { ok: true, result: ['secretary', 'ask', 'codex', text, '--wait'] });
-	for (const args of [['session', 'send', 'URI', 'help', '--wait'], ['session', 'send', 'URI', 'help'], ['session', 'help', 'URI', 'text']]) {
-		const { stdout } = await promisify(execFile)(process.execPath, [cli, '--window', String(process.pid), ...args], { env: { ...process.env, HOME: home }, timeout: 5000 });
-		assert.deepEqual(JSON.parse(stdout).result, args);
+	assert.deepEqual(await run(['secretary', 'ask', 'codex', '-', '--wait'], text), { ok: true, result: ['secretary', 'ask', 'codex', text, '--wait'] });
+	const first = 'aexus-codex:/one';
+	const second = 'aexus-claude:/two';
+	assert.deepEqual((await run(['page', 'move', 'Main', '-', second], first)).result, ['page', 'move', 'Main', first, second]);
+	for (const args of [
+		['session', 'send', 'URI', 'help', '--wait'], ['session', 'send', 'URI', 'help'], ['session', 'help', 'URI', 'text'],
+		['page', 'move', 'help'],
+		['page', 'move', '--create', 'New Page', first, '--from', 'Page 1', second, '--from', 'Page 2', '--switch'],
+		['page', 'move', '--background', '任务 A', second, '--to', 'Main', first, '任务 B'],
+		['page', 'move', 'Main', '--from', 'Page 1', '--from', 'Page 2'],
+		['page', 'new', '--background'], ['page', 'new', '--background', 'New Page'], ['page', 'new', 'New Page', '--background'],
+	]) {
+		assert.deepEqual(await run(args), { ok: true, result: args });
 	}
 });
 
@@ -80,8 +89,29 @@ test('CLI help includes each documented API once with its arguments and descript
 	for (const name of ['secretary new', 'session waiting', 'category move', 'page list']) { assert.ok(names.has(name)); }
 });
 
+const help = (...args: string[]) => execFileSync(process.execPath, [cli, ...args], { env: { ...process.env, AEXUS_CODE_WINDOW: 'invalid' }, encoding: 'utf8', windowsHide: true });
+
+test('ADE page help and page move --help render the local API catalog', () => {
+	const { usage, groups } = createRequire(import.meta.url)('../bin/ade-api.json');
+	const page = [usage];
+	const move = [usage];
+	for (const { title, commands } of groups) {
+		const lines = [];
+		for (const [name, params, description] of commands) {
+			if (!name.startsWith('page ')) { continue; }
+			const line = '  ' + [name, params].filter(Boolean).join(' ') + '  ·  ' + description;
+			lines.push(line);
+			if (name === 'page move') { move.push('', title, line); }
+		}
+		if (lines.length) { page.push('', title, ...lines); }
+	}
+	assert.ok(move.length > 1);
+	assert.equal(help('help', 'page'), page.join('\n') + '\n');
+	assert.equal(help('page', 'help'), page.join('\n') + '\n');
+	assert.equal(help('page', 'move', '--help'), move.join('\n') + '\n');
+});
+
 test('ADE help is local and matches categories, titles and commands', () => {
-	const help = (...args: string[]) => execFileSync(process.execPath, [cli, ...args], { env: { ...process.env, AEXUS_CODE_WINDOW: 'invalid' }, encoding: 'utf8' });
 	const full = help();
 	for (const flag of ['help', '--help', '-h']) { assert.equal(help(flag), full); }
 	const sessions = help('help', 'SeSsIoN');

@@ -98,12 +98,12 @@
 			"title": "主页面",
 			"commands": [
 				["page list", "", "查看页面及其标签"],
-				["page new", "[NAME]", "新建页面"],
+				["page new", "[--background] [NAME]", "新建页面，加 --background 可后台创建不切换"],
 				["page switch", "NAME", "切换页面"],
 				["page rename", "NAME NEW_NAME", "重命名页面"],
 				["page close", "NAME --yes", "关闭页面，保留会话记录"],
 				["page project", "PROJECT", "将当前页的项目会话移至新页"],
-				["page move", "TARGET_PAGE", "把当前标签移动到目标页面"],
+				["page move", "TARGET_PAGE [URI_OR_REF...] [--from PAGE ...] [--create] [--switch] [--background]", "把当前或指定会话批量移至目标页，支持 --create 建页、--from 筛选来源页及后台静默保活转移"],
 				["page reorder", "NAME TARGET_PAGE", "调整主页面顺序"]
 			]
 		},
@@ -240,6 +240,8 @@
 		"session delete URI --yes permanently deletes the session, promotes direct children to its former parent (or project root), and purges topology.",
 		"session children URI [--all] lists direct children or all descendants; session parent URI [--all] returns the parent or full ancestor chain (null/[] for roots).",
 		"Add --nested to omit ungrouped sessions.",
+		"page new --background [NAME] creates a page in the background without switching pages or stealing focus.",
+		"page move TARGET_PAGE [URI_OR_REF...] [--from PAGE ...] [--create] [--switch] [--background] (or --to TARGET_PAGE) batch-moves sessions across pages. Use --create to auto-create missing TARGET_PAGE and --from PAGE (repeatable) to filter or move all tabs from source page(s). Multi-arg/batch moves run in background by default (pass --switch to reveal TARGET_PAGE), deduplicating target tabs and preserving warm live views, drafts, and running turns for near-instant opening.",
 		"With no relay message the last assistant reply is forwarded. Commands return JSON."
 	]
 }

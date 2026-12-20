@@ -1,3 +1,8 @@
+/*---------------------------------------------------------------------------------------------
+ *  Copyright (c) Microsoft Corporation. All rights reserved.
+ *  Licensed under the MIT License. See License.txt in the project root for license information.
+ *--------------------------------------------------------------------------------------------*/
+
 import './media/adePages.css';
 import { $ } from '../../../../base/browser/dom.js';
 import { AnchorAlignment } from '../../../../base/browser/ui/contextview/contextview.js';
@@ -20,12 +25,69 @@ import { GroupModelChangeKind } from '../../../common/editor.js';
 import { EditorInput } from '../../../common/editor/editorInput.js';
 import { GroupDirection, IEditorGroup, IEditorGroupsService } from '../../../services/editor/common/editorGroupsService.js';
 import { IEditorService } from '../../../services/editor/common/editorService.js';
+import { ChatEditorInput } from '../../chat/browser/widgetHosts/editor/chatEditorInput.js';
 import { adeBi } from '../common/adeLocalization.js';
 import { AdePageTab } from './adePageTab.js';
 import { borrowSingletonSessionEditor, IAdeEngineSession, IAdeSessionsService, isSingletonSessionEditor, openAgentSessionInEditor, sessionKey } from './adeSessionsService.js';
 
 const key = 'aexus.mainPages.v1';
 interface Page { name: string; groups: number[]; active: number }
+interface Tab { id: number; editor: EditorInput }
+
+function tabKey(editor: EditorInput) {
+	return sessionKey(editor) ?? editor.resource?.toString();
+}
+
+function describeTab({ editor }: Tab) {
+	return { title: editor.getName(), uri: tabKey(editor) };
+}
+
+function findTab(tabs: Tab[], ref: string): Tab | 'ambiguous' | undefined {
+	const exact = tabs.find(t => sessionKey(t.editor) === ref) ?? tabs.find(t => t.editor.resource?.toString() === ref);
+	if (exact) { return exact; }
+	const named = tabs.filter(t => t.editor.getName() === ref);
+	return named.length > 1 ? 'ambiguous' : named[0];
+}
+
+function parseMove(args: string[]) {
+	const refs: string[] = [];
+	const from = new Set<string>();
+	let to: string | undefined;
+	let create = false, background = false, switched = false;
+	for (let i = 0; i < args.length; i++) {
+		const arg = args[i];
+		switch (arg) {
+			case '--to':
+			case '--from': {
+				const name = args[++i]?.trim();
+				if (!name || name.startsWith('--')) { throw new Error(`Expected a page after ${arg}`); }
+				if (arg === '--from') { from.add(name); }
+				else if (to) { throw new Error('Specify --to only once'); }
+				else { to = name; }
+				break;
+			}
+			case '--create': create = true; break;
+			case '--switch': switched = true; break;
+			case '--background': background = true; break;
+			default:
+				if (arg.startsWith('--')) { throw new Error(`Unknown page move flag: ${arg}`); }
+				refs.push(arg);
+		}
+	}
+	if (switched && background) { throw new Error('Choose either --switch or --background'); }
+	const target = to ?? refs.shift()?.trim();
+	if (!target) { throw new Error('Expected a target page'); }
+	return { target, refs, from, create, switched: switched || args.length === 1 };
+}
+
+function transferTab(source: IEditorGroup, editor: EditorInput, target: IEditorGroup, placeholder?: EditorInput): void {
+	// Append explicitly: inserting each inactive tab next to the active one reverses a batch.
+	if (!source.moveEditor(editor, target, {
+		index: placeholder ? target.getIndexOfEditor(placeholder) : target.count,
+		pinned: true, sticky: source.isSticky(editor), preserveFocus: true, activation: EditorActivation.PRESERVE,
+		inactive: placeholder ? target.activeEditor !== placeholder : target.count > 0,
+	})) { throw new Error(`Could not move ${editor.getName()}`); }
+}
 
 export class AdePages extends Disposable implements IWorkbenchContribution {
 	static readonly ID = 'aexus.mainPages';
@@ -98,6 +160,7 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 			if (!page) { return; }
 			page.groups = page.groups.filter(id => id !== group.id);
 			if (!page.groups.length) { this.pages.splice(this.pages.indexOf(page), 1); }
+			else if (!page.groups.includes(page.active)) { page.active = page.groups[0]; }
 			if (this.pages.length) {
 				this.current = this.owner(part.activeGroup.id) ?? this.pages[0];
 				this.show();
@@ -107,7 +170,7 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 		this._register(part.onDidChangeGroupMaximized(maximized => {
 			if (!maximized && this.pages.length > 1) { this.show(); }
 		}));
-		this._register(CommandsRegistry.registerCommand('aexus.pages', (_accessor, verb: string, name?: string, value?: string, rows?: IAdeEngineSession[]) => this.run(verb, name, value, rows)));
+		this._register(CommandsRegistry.registerCommand('aexus.pages', (_accessor, verb: string, name?: string, value?: string, rows?: IAdeEngineSession[], cliArgs?: string[]) => this.run(verb, name, value, rows, cliArgs)));
 		this.updateGroups();
 		if (this.pages.length > 1) { this.show(); }
 		this.render();
@@ -191,26 +254,63 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 		this.save();
 	}
 
-	private async moveActive(page: Page): Promise<void> {
-		const group = this.part.activeGroup;
-		const editor = group.activeEditor;
-		if (!editor || page === this.current) { return; }
-		const key = sessionKey(editor);
-		const duplicate = key && this.tabs(page).find(tab => sessionKey(tab.editor) === key);
-		if (duplicate) {
-			const target = this.part.getGroup(duplicate.id)!;
-			if (editor instanceof AdePageTab) {
-				await group.closeEditor(editor);
-				await target.openEditor(duplicate.editor);
-			} else {
-				group.moveEditor(editor, target, { index: target.getIndexOfEditor(duplicate.editor), pinned: true });
-				await target.closeEditor(duplicate.editor);
-			}
-			page.active = target.id;
-		} else {
-			group.moveEditor(editor, this.group(page), { pinned: true });
+	private async moveTabs({ target, refs, from, create, switched }: ReturnType<typeof parseMove>) {
+		const sources = [...from].map(name => {
+			const page = this.pages.find(p => p.name === name);
+			if (!page) { throw new Error(`Unknown source page: ${name}`); }
+			return page;
+		});
+		const existing = this.pages.find(p => p.name === target);
+		if (!existing && !create) { throw new Error('Choose a page from page list (or pass --create)'); }
+		const page = existing ?? this.create(target, true);
+		const active = this.part.activeGroup;
+		const requests: (Tab | string)[] = refs.length ? refs : sources.length ? sources.flatMap(p => this.listedTabs(p))
+			: active.activeEditor ? [{ id: active.id, editor: active.activeEditor }] : [];
+		if (!sources.length && refs.length) {
+			sources.push(this.current, ...this.pages.filter(p => p !== this.current && p !== page));
 		}
-		this.select(page);
+
+		const moved: (ReturnType<typeof describeTab> & { fromPage: string; deduplicated?: boolean })[] = [];
+		const skipped: { ref: string; reason: 'not-found' | 'ambiguous' | 'already-on-target' }[] = [];
+		let first: Tab | undefined;
+		for (const request of requests) {
+			const tab = typeof request === 'string'
+				? findTab(sources.flatMap(p => this.listedTabs(p)), request) ?? findTab(this.listedTabs(page), request)
+				: request;
+			if (!tab || tab === 'ambiguous') {
+				skipped.push({ ref: String(request), reason: tab ?? 'not-found' });
+				continue;
+			}
+			const sourcePage = this.owner(tab.id)!;
+			const info = describeTab(tab);
+			if (sourcePage === page) {
+				skipped.push({ ref: typeof request === 'string' ? request : info.uri ?? info.title, reason: 'already-on-target' });
+				first ??= tab;
+				continue;
+			}
+
+			const source = this.part.getGroup(tab.id)!;
+			const duplicate = info.uri ? this.listedTabs(page).find(t => tabKey(t.editor) === info.uri) : undefined;
+			const destination = duplicate ? this.part.getGroup(duplicate.id)! : this.group(page);
+			if (duplicate && (tab.editor instanceof AdePageTab || !(duplicate.editor instanceof AdePageTab))) {
+				const closed = tab.editor instanceof ChatEditorInput
+					? await tab.editor.closeForMove(source)
+					: await source.closeEditor(tab.editor, { preserveFocus: true });
+				if (!closed) { throw new Error(`Could not close duplicate ${info.title}`); }
+				first ??= duplicate;
+			} else {
+				transferTab(source, tab.editor, destination, duplicate?.editor);
+				if (duplicate) { await destination.closeEditor(duplicate.editor, { preserveFocus: true }); }
+				if (!first || first.editor === duplicate?.editor) { first = { id: destination.id, editor: tab.editor }; }
+			}
+			moved.push({ ...info, fromPage: sourcePage.name, ...(duplicate && { deduplicated: true }) });
+		}
+		if (switched) {
+			if (first) { page.active = first.id; }
+			this.select(page);
+			if (first) { await this.part.getGroup(first.id)!.openEditor(first.editor, { pinned: true }); }
+		}
+		return { toPage: page.name, created: !existing, switched, fromPages: [...new Set(moved.map(m => m.fromPage))], moved, skipped, pages: this.listPages() };
 	}
 
 	private async collectProject(project?: string): Promise<void> {
@@ -228,15 +328,17 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 		if (!choices.size) { throw new Error(adeBi('No project sessions on this page.', '当前页面没有项目会话。')); }
 		const choice = project ? choices.get(project) : await this.quick.pick([...choices.values()], { placeHolder: adeBi('Move open sessions for a project to a new page', '选择项目，将已打开的会话移到新页面') });
 		if (!choice) { if (project) { throw new Error('Use an open project URI'); } return; }
-		const page = this.create(choice.label);
+		const page = this.create(choice.label, true);
+		const target = this.group(page);
 		for (const { id, editor } of choice.tabs) {
-			this.part.getGroup(id)?.moveEditor(editor, this.group(page), { pinned: true, preserveFocus: true });
+			const source = this.part.getGroup(id);
+			if (source) { transferTab(source, editor, target); }
 		}
 		this.select(page);
 	}
 
 	private openSessionsOnPage(page: Page) {
-		const open = new Map<string, { id: number; editor: EditorInput }>();
+		const open = new Map<string, Tab>();
 		for (const tab of this.tabs(page)) {
 			const key = sessionKey(tab.editor);
 			if (!key) { continue; }
@@ -248,7 +350,7 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 		return open;
 	}
 
-	private findSingletonOnOtherPages(currentPage: Page, uri: string): { id: number; editor: EditorInput } | undefined {
+	private findSingletonOnOtherPages(currentPage: Page, uri: string): Tab | undefined {
 		for (const page of this.pages) {
 			if (page === currentPage) { continue; }
 			for (const tab of this.tabs(page)) {
@@ -340,11 +442,18 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 		}
 	}
 
-	private async run(verb: string, name?: string, value?: string, rows?: IAdeEngineSession[]) {
+	private async run(verb: string, name?: string, value?: string, rows?: IAdeEngineSession[], cliArgs?: string[]) {
 		const page = this.pages.find(p => p.name === name);
+		const args = cliArgs ?? [name, value].filter(arg => arg !== undefined);
 		switch (verb) {
 			case 'list': break;
-			case 'new': this.create(name); break;
+			case 'new': {
+				const names = args.filter(arg => arg !== '--background');
+				if (names.length > 1 || names[0]?.startsWith('--')) { throw new Error('Expected page new [--background] [NAME]'); }
+				this.create(names[0], args.includes('--background'));
+				break;
+			}
+			case 'move': return this.moveTabs(parseMove(args));
 			case 'project': await this.collectProject(name); break;
 			case 'category': await this.categories.queue(() => this.openCategory(name!, rows!, value === '--background')); break;
 			case 'retry': return this.loadTab();
@@ -353,7 +462,6 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 				switch (verb) {
 					case 'switch': this.select(page); break;
 					case 'rename': this.rename(page, value ?? ''); break;
-					case 'move': await this.moveActive(page); break;
 					case 'close':
 						if (value !== '--yes') { throw new Error('Page close requires --yes'); }
 						await this.close(page);
@@ -367,9 +475,13 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 					default: throw new Error('Unknown page command');
 				}
 		}
+		return this.listPages();
+	}
+
+	private listPages() {
 		return this.pages.map(p => ({
 			name: p.name, active: p === this.current,
-			tabs: this.listedTabs(p).map(({ editor }) => ({ title: editor.getName(), uri: sessionKey(editor) ?? editor.resource?.toString() })),
+			tabs: this.listedTabs(p).map(describeTab),
 		}));
 	}
 
@@ -407,7 +519,7 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 				toAction({ id: 'page.new', label: adeBi('New page', '新建主页面'), run: () => { this.create(); } }),
 				toAction({ id: 'page.collect', label: adeBi('Move project sessions to new page…', '按项目移到新页面…'), run: () => this.collectProject() }),
 				...(others.length && this.part.activeGroup.activeEditor ? [new SubmenuAction('page.move', adeBi('Move active tab to', '将当前标签移到'),
-					others.map(p => toAction({ id: 'page.move.' + p.active, label: p.name, run: () => this.moveActive(p) })))] : []),
+					others.map(p => toAction({ id: 'page.move.' + p.active, label: p.name, run: () => this.run('move', p.name) })))] : []),
 				new Separator(),
 				toAction({ id: 'page.rename', label: adeBi('Rename page…', '重命名页面…'), run: () => this.promptName(page) }),
 				...(others.length ? [

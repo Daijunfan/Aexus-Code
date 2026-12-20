@@ -2252,6 +2252,18 @@ export class ChatInputPart extends Disposable implements IHistoryNavigationWidge
 		}
 	}
 
+	/** After the widget flushes the outgoing draft, isolate edits made while the next chat loads. */
+	clearInputModel(): void {
+		if (!this._inputModelSessionResource) {
+			return;
+		}
+		this._modelSyncDisposables.clear();
+		this._inputModel = undefined;
+		this._chatSessionIsEmpty = false;
+		// Keep the previous URI so setInputModel can detect a conversation change.
+		this._syncFromModel(undefined, this._inputModelSessionResource);
+	}
+
 	public setCurrentLanguageModel(model: ILanguageModelChatMetadataAndIdentifier, isUserAction = false, storeSelection: boolean = isUserAction) {
 		const policyError = getAgentModelPolicyError(this.getAgentModelPreferences(), model.identifier, this.getModels());
 		if (isUserAction && policyError) {

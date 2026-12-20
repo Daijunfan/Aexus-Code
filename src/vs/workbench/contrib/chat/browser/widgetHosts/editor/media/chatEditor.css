@@ -16,6 +16,20 @@
 	justify-content: center;
 	pointer-events: none;
 	color: var(--vscode-editor-foreground);
+	background-color: var(--vscode-editor-background);
+}
+
+/* Keep only the composer available for typing while the next session loads. */
+.chat-editor-relative[aria-busy="true"] > .interactive-session {
+	visibility: hidden;
+
+	> .interactive-input-part {
+		z-index: 101;
+
+		.chat-input-container {
+			visibility: visible;
+		}
+	}
 }
 
 .chat-editor-relative > .chat-loading-overlay > .chat-loading-content {
