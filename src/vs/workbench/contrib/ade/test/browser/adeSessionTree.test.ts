@@ -1,6 +1,11 @@
+/*---------------------------------------------------------------------------------------------
+ *  Copyright (c) Microsoft Corporation. All rights reserved.
+ *  Licensed under the MIT License. See License.txt in the project root for license information.
+ *--------------------------------------------------------------------------------------------*/
+
 import assert from 'assert';
 import { IContextMenuDelegate } from '../../../../../base/browser/contextmenu.js';
-import { $, append } from '../../../../../base/browser/dom.js';
+import { $, append, getWindow } from '../../../../../base/browser/dom.js';
 import { IAction } from '../../../../../base/common/actions.js';
 import { Emitter, Event } from '../../../../../base/common/event.js';
 import { URI } from '../../../../../base/common/uri.js';
@@ -23,12 +28,33 @@ import { IChatSessionsService } from '../../../chat/common/chatSessionsService.j
 import { AdeProjectsService } from '../../browser/adeProjectsService.js';
 import { AdeProjectsView } from '../../browser/adeProjectsView.js';
 import { formatCompactRelativeTime } from '../../browser/adeSessionPick.js';
-import { ADE_SESSION_TREE_KEY, AdeSessionTree } from '../../browser/adeSessionTree.js';
+import { ADE_SESSION_TREE_KEY, AdeSessionSelection, AdeSessionTree } from '../../browser/adeSessionTree.js';
 import { IAdeEngineSession, IAdeSessionsService } from '../../browser/adeSessionsService.js';
 import { ADE_PROJECTS_VIEW_ID, IAdeProjectsService } from '../../common/ade.js';
 
 suite('ADE project session tree', () => {
 	const store = ensureNoDisposablesAreLeakedInTestSuite();
+
+	test('Explorer keeps emptied curated projects empty while untouched projects show non-hidden history', () => {
+		const inst = workbenchInstantiationService(undefined, store);
+		const storage = inst.get(IStorageService);
+		const catalog = ['Alpha', 'Alpha', 'Beta', 'Beta', 'Legacy', 'Legacy'].map((name, i) => ({
+			resource: URI.parse('aexus-pi:/' + i), projectUri: URI.file('/qa/' + name), engineId: 'aexus-pi', label: name, customLabel: i === 4,
+		}));
+		const [chosen, history, hidden, visible, legacy] = catalog;
+		const selection = new AdeSessionSelection(storage);
+		assert.deepStrictEqual(selection.filter(catalog), [legacy]);
+		selection.add([chosen]);
+		selection.remove(hidden.resource, true);
+		selection.remove(chosen.resource, true);
+		selection.remove(legacy.resource, true);
+		const saved = storage.getObject<{ curatedProjects: string[] }>('aexus.ade.sessionSelection.v1', StorageScope.PROFILE);
+		assert.deepStrictEqual(new Set(saved?.curatedProjects), new Set([chosen.projectUri.toString(), legacy.projectUri.toString()]));
+		const restored = new AdeSessionSelection(storage);
+		assert.deepStrictEqual(restored.forExplorer(catalog, () => true), [visible]);
+		restored.add([history]);
+		assert.deepStrictEqual(restored.forExplorer(catalog, () => true), [history, visible]);
+	});
 
 	test('shows compact activity ages without widening the action column', () => {
 		const now = Date.now();
@@ -166,7 +192,7 @@ suite('ADE project session tree', () => {
 		assert.ok(card(two)!.querySelector('.ade-rename-session'));
 		assert.ok(card(two)!.querySelector('.ade-open-session'));
 		assert.strictEqual(row(one).offsetHeight, 36);
-		assert.strictEqual(getComputedStyle(row(one).querySelector('.monaco-tl-twistie')!).visibility, 'hidden');
+		assert.strictEqual(getWindow(host).getComputedStyle(row(one).querySelector('.monaco-tl-twistie')!).visibility, 'hidden');
 		assert.ok(folder().querySelector('.ade-folder-os-icon svg'));
 		card(one)!.querySelector<HTMLElement>('.ade-project-session-engine')!.click();
 		await pane.refresh();

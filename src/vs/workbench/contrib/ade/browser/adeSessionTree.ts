@@ -29,6 +29,7 @@ interface SelectionSnapshot {
 	revision: number;
 	members: string[];
 	hidden?: string[];
+	curatedProjects?: string[];
 }
 
 // Profile storage echoes writes back asynchronously. While adding successive
@@ -68,64 +69,66 @@ export class AdeSessionSelection {
 		return store;
 	};
 
-	private members(catalog: readonly IAdeEngineSession[]): Set<string> {
+	private members(catalog: readonly IAdeEngineSession[], add = false) {
 		const saved = readSnapshot(this.storage, selectionKey, latestSelection);
-		if (saved) { return new Set(saved.members); }
-		// Legacy root reordering assigned ranks to *all* siblings, including untouched history.
-		// Only a real parent/child link or an explicit title identifies a curated conversation.
-		const keys = new Set<string>();
-		for (const [key, position] of Object.entries(readPositions(this.storage))) {
-			if (position.parent) { keys.add(key); keys.add(position.parent); }
+		const keys = new Set(saved?.members);
+		if (!saved) {
+			// Legacy root reordering assigned ranks to *all* siblings, including untouched history.
+			// Only a real parent/child link or an explicit title identifies a curated conversation.
+			for (const [key, position] of Object.entries(readPositions(this.storage))) {
+				if (position.parent) { keys.add(key); keys.add(position.parent); }
+			}
 		}
+		const curated = new Set(saved?.curatedProjects);
 		for (const session of catalog) {
-			if (session.customLabel) { keys.add(session.resource.toString()); }
+			const key = session.resource.toString();
+			if (add || (!saved && session.customLabel)) { keys.add(key); }
+			if (keys.has(key)) { curated.add(session.projectUri.toString()); }
 		}
 		// The view may mount before the extension has supplied its first catalog.
-		if (catalog.length) { this.save(keys); }
-		return keys;
+		if (catalog.length && (!saved || keys.size !== saved.members.length || curated.size !== (saved.curatedProjects?.length ?? 0))) {
+			this.save(keys, curated);
+		}
+		return { keys, curated };
 	}
 
 	filter(catalog: readonly IAdeEngineSession[], selected = true): IAdeEngineSession[] {
-		const keys = this.members(catalog);
+		const { keys } = this.members(catalog);
 		return catalog.filter(s => keys.has(s.resource.toString()) === selected);
 	}
 
 	// Projects without an existing outline show their catalog when the user
 	// explicitly switches that root to sessions. This never imports history.
 	forExplorer(catalog: readonly IAdeEngineSession[], enabled: (project: URI) => boolean): IAdeEngineSession[] {
-		const keys = this.members(catalog);
-		const curated = new Set(catalog.filter(s => keys.has(s.resource.toString())).map(s => s.projectUri.toString()));
-		const hidden = new Set(readSnapshot(this.storage, selectionKey, latestSelection)?.hidden);
+		const { keys, curated } = this.members(catalog);
+		const hidden = new Set(latestSelection.get(this.storage)?.hidden);
 		return catalog.filter(s => keys.has(s.resource.toString()) ||
 			(!curated.has(s.projectUri.toString()) && enabled(s.projectUri) && !hidden.has(s.resource.toString())));
 	}
 
 	has(resource: URI): boolean {
-		return this.members([]).has(resource.toString());
+		return this.members([]).keys.has(resource.toString());
 	}
 
 	add(sessions: readonly IAdeEngineSession[]): void {
-		const keys = this.members(sessions);
-		const previous = keys.size;
-		for (const session of sessions) { keys.add(session.resource.toString()); }
-		if (keys.size !== previous) { this.save(keys); }
+		this.members(sessions, true);
 	}
 
 	remove(resource: URI, hide = false): void {
-		const keys = this.members([]);
+		const { keys, curated } = this.members([]);
 		if (keys.delete(resource.toString()) || hide || latestSelection.get(this.storage)?.hidden?.includes(resource.toString())) {
-			this.save(keys, resource, hide);
+			this.save(keys, curated, resource, hide);
 		}
 	}
 
-	private save(keys: Set<string>, removed?: URI, hide = false): void {
+	private save(keys: Set<string>, curated: Set<string>, removed?: URI, hide = false): void {
 		const revision = Math.max(Date.now(), (latestSelection.get(this.storage)?.revision ?? 0) + 1);
 		const hidden = new Set(readSnapshot(this.storage, selectionKey, latestSelection)?.hidden);
 		if (removed) {
 			if (hide) { hidden.add(removed.toString()); }
 			else { hidden.delete(removed.toString()); }
 		}
-		const snapshot = { revision, members: [...keys], hidden: [...hidden].filter(key => !keys.has(key)) };
+		const snapshot = { revision, members: [...keys], curatedProjects: [...curated], hidden: [...hidden].filter(key => !keys.has(key)) };
 		latestSelection.set(this.storage, snapshot);
 		this.storage.store(selectionKey, snapshot, StorageScope.PROFILE, StorageTarget.MACHINE);
 	}

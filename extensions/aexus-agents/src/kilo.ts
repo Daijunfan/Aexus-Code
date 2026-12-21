@@ -32,7 +32,7 @@ import { capture, createTurnInterimUsageTracker, createTurnWorkReporter, EngineA
 import { createMultiStepTurnUsageAccumulator, normalizeProviderTokenUsage } from './usageTracker';
 
 interface KiloSession { id: string; parentID?: string; directory: string; title: string; time?: { created: number; updated: number }; created?: number; updated?: number; share?: { url?: string } }
-interface KiloSessionListItem { id: string; directory: string; title: string; created: number; updated: number }
+interface KiloSessionListItem { id: string; parentId?: string; directory: string; title: string; created: number; updated: number }
 interface KiloPart { id: string; type: string; text?: string; synthetic?: boolean; mime?: string; url?: string; source?: { path?: string }; sessionID?: string; messageID?: string; tool?: string; cost?: number; tokens?: KiloTokens; state?: { status?: string; title?: string } }
 interface KiloErrorPayload {
 	name?: string;
@@ -1774,8 +1774,8 @@ export class OpenCodeRuntime extends SharedServerRuntime {
 
 	async list(token: vscode.CancellationToken, projectCwd?: string, nativeId?: string): Promise<NativeSession[]> {
 		if (token.isCancellationRequested) { return []; }
-		const sql = (limit: number) => 'SELECT id, directory, title, time_created AS created, time_updated AS updated FROM session WHERE time_archived IS NULL AND parent_id IS NULL'
-			+ (nativeId ? ` AND id = '${nativeId.replaceAll("'", "''")}'` : ' ORDER BY time_updated DESC LIMIT ' + limit);
+		const sql = (limit: number) => 'SELECT id, directory, title, time_created AS created, time_updated AS updated, parent_id AS parentId FROM session WHERE time_archived IS NULL'
+			+ (nativeId ? ` AND id = '${nativeId.replaceAll(`'`, `''`)}'` : ' AND parent_id IS NULL ORDER BY time_updated DESC LIMIT ' + limit);
 		if (this.remoteTarget && this.remoteTarget.os !== 'windows') {
 			const targetCwds: string[] = [];
 			if (projectCwd?.trim()) {
@@ -1802,10 +1802,10 @@ export class OpenCodeRuntime extends SharedServerRuntime {
 				`    cur = con.cursor()`,
 				`    rows = cur.execute(${JSON.stringify(sql(300))}).fetchall()`,
 				`    out = []`,
-				`    for sid, directory, title, created, updated in rows:`,
+				`    for sid, directory, title, created, updated, parent in rows:`,
 				`        if not sid or not directory: continue`,
 				`        if target_cwds and norm(str(directory)) not in target_cwds: continue`,
-				`        out.append({"id": str(sid), "directory": str(directory), "title": str(title or ""), "created": int(created or 0), "updated": int(updated or 0)})`,
+				`        out.append({"id": str(sid), "parentId": parent, "directory": str(directory), "title": str(title or ""), "created": int(created or 0), "updated": int(updated or 0)})`,
 				`    print(json.dumps(out, ensure_ascii=False))`,
 				`finally:`,
 				`    con.close()`,
@@ -1822,6 +1822,7 @@ export class OpenCodeRuntime extends SharedServerRuntime {
 					return items.map(item => {
 						const entry: NativeSession = {
 							id: item.id,
+							parentId: item.parentId || undefined,
 							cwd: item.directory,
 							label: item.title || vscode.l10n.t('OpenCode Session {0}', item.id.slice(0, 8)),
 							created: item.created,
@@ -1849,7 +1850,7 @@ export class OpenCodeRuntime extends SharedServerRuntime {
 
 		const output = await capture(this.executable, ['db', sql(120), '--format', 'json'], token, undefined, undefined, this.remoteTarget);
 		return readJsonOutput<KiloSessionListItem[]>(output).map(item => {
-			const entry: NativeSession = { id: item.id, cwd: item.directory, label: item.title || vscode.l10n.t('OpenCode Session {0}', item.id.slice(0, 8)), created: item.created, updated: item.updated };
+			const entry: NativeSession = { id: item.id, parentId: item.parentId || undefined, cwd: item.directory, label: item.title || vscode.l10n.t('OpenCode Session {0}', item.id.slice(0, 8)), created: item.created, updated: item.updated };
 			this.knownSessions.set(entry.id, entry);
 			return entry;
 		});

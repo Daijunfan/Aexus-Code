@@ -349,11 +349,24 @@ function contextWindowLabel(model?: string): string {
 }
 
 
+export function claudeSubagent(id: string) {
+	const match = /^([\w-]+)\/([\w-]+)$/.exec(id);
+	if (!match) { return undefined; }
+	const [, sessionId, agentId] = match;
+	return {
+		identity: { sessionId, agentId },
+		relative: `${sessionId}/subagents/agent-${agentId}.jsonl`,
+		matches: (event: ClaudeEvent) => event.sessionId === sessionId && event.agentId === agentId,
+	};
+}
+
 export async function hasLocalClaudeTranscript(sessionId: string, cwd?: string, configDir?: string): Promise<boolean> {
 	const safeId = sessionId.trim();
-	if (!safeId || safeId.includes('/') || safeId.includes('\\')) {
+	const child = claudeSubagent(safeId);
+	if (!safeId || (!child && /[\\/\0]/.test(safeId))) {
 		return false;
 	}
+	const relative = child?.relative ?? safeId + '.jsonl';
 	const baseConfigDir = configDir || process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
 	const projectsRoot = path.join(baseConfigDir, 'projects');
 	const checkedDirs = new Set<string>();
@@ -374,7 +387,7 @@ export async function hasLocalClaudeTranscript(sessionId: string, cwd?: string, 
 			}
 			checkedDirs.add(slug);
 			try {
-				const stat = await fs.stat(path.join(projectsRoot, slug, `${safeId}.jsonl`));
+				const stat = await fs.stat(path.join(projectsRoot, slug, relative));
 				if (stat.isFile() && stat.size > 0) {
 					return true;
 				}
@@ -389,7 +402,7 @@ export async function hasLocalClaudeTranscript(sessionId: string, cwd?: string, 
 				continue;
 			}
 			try {
-				const stat = await fs.stat(path.join(projectsRoot, dir, `${safeId}.jsonl`));
+				const stat = await fs.stat(path.join(projectsRoot, dir, relative));
 				if (stat.isFile() && stat.size > 0) {
 					return true;
 				}
@@ -465,13 +478,14 @@ export class ClaudeRuntime implements EngineRuntime {
 		return this.remoteTarget?.os === 'windows' ? '.claude' : '$HOME/.claude';
 	}
 
-	private async parseTranscriptLines(lines: Iterable<string> | AsyncIterable<string>, token: vscode.CancellationToken): Promise<HistoryEntry[]> {
+	private async parseTranscriptLines(lines: Iterable<string> | AsyncIterable<string>, token: vscode.CancellationToken, child?: ReturnType<typeof claudeSubagent>): Promise<HistoryEntry[]> {
 		const history: HistoryEntry[] = [];
 		for await (const line of lines) {
 			if (token.isCancellationRequested) { break; }
 			if (!line.includes('"user"') && !line.includes('"assistant"')) { continue; }
 			let event: ClaudeEvent;
 			try { event = JSON.parse(line) as ClaudeEvent; } catch { continue; }
+			if (child && !child.matches(event)) { continue; }
 			if (event.type !== 'user' && event.type !== 'assistant') { continue; }
 			const text = messageText(event);
 			const content = event.message?.content;
@@ -494,9 +508,10 @@ export class ClaudeRuntime implements EngineRuntime {
 		if (!this.remoteTarget || token.isCancellationRequested) {
 			return [];
 		}
+		const child = nativeId && claudeSubagent(nativeId);
 		const targetCwds: string[] = [];
 		const targetSlugs: string[] = [];
-		if (projectCwd?.trim()) {
+		if (!nativeId && projectCwd?.trim()) {
 			const canonical = projectCwd.trim();
 			targetCwds.push(canonical);
 			const realCwd = await resolveRemoteRealpath(this.remoteTarget, canonical, token).catch(() => undefined);
@@ -626,13 +641,11 @@ export class ClaudeRuntime implements EngineRuntime {
 		const canonicalArg = targetCwds[0] ?? '';
 		const slugShellLoop = targetSlugs.length > 0
 			? `for _slug in ${targetSlugs.map(posixQuote).join(' ')}; do for f in "$cfg/$_slug"/*.jsonl; do [ -f "$f" ] || continue; m=$(stat -c "%Y" "$f" 2>/dev/null || stat -f "%m" "$f" 2>/dev/null || echo 0); printf '%s\\t%s\\n' "$m" "$f"; done; done`
-			: `for f in "$cfg"/*/${nativeId ? posixQuote(nativeId + '.jsonl') : '*.jsonl'}; do [ -f "$f" ] || continue; m=$(stat -c "%Y" "$f" 2>/dev/null || stat -f "%m" "$f" 2>/dev/null || echo 0); printf '%s\\t%s\\n' "$m" "$f"; done`;
+			: `for f in "$cfg"/*/${nativeId ? posixQuote(child ? child.relative : nativeId + '.jsonl') : '*.jsonl'}; do [ -f "$f" ] || continue; m=$(stat -c "%Y" "$f" 2>/dev/null || stat -f "%m" "$f" 2>/dev/null || echo 0); printf '%s\\t%s\\n' "$m" "$f"; done`;
 
 		const posixScript = [
-			`if command -v python3 >/dev/null 2>&1; then`,
-			`  python3 -c ${posixQuote(pyScript)} ${posixQuote(slugsJson)} ${posixQuote(canonicalArg)}`,
-			`  exit $?`,
-			`fi`,
+			// Exact agent files use the shared identity check below, not the root-only Python index.
+			...(child ? [] : [`if command -v python3 >/dev/null 2>&1; then python3 -c ${posixQuote(pyScript)} ${posixQuote(slugsJson)} ${posixQuote(canonicalArg)}; exit $?; fi`]),
 			`cfg="\${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects"`,
 			`[ -d "$cfg" ] || exit 0`,
 			`${slugShellLoop} | sort -rn | head -n 120 | while IFS=$(printf '\\t') read -r m f; do`,
@@ -643,14 +656,16 @@ export class ClaudeRuntime implements EngineRuntime {
 			`done`,
 		].join('\n');
 
-		const winSlugFilter = targetSlugs.length > 0
+		const winSlugFilter = child
+			? `Get-ChildItem -LiteralPath $cfg -Directory | ForEach-Object { Get-Item -LiteralPath (Join-Path $_.FullName ${psSingleQuote(child.relative)}) -ErrorAction SilentlyContinue }`
+			: targetSlugs.length > 0
 			? `@(${targetSlugs.map(psSingleQuote).join(', ')}) | ForEach-Object { $sd = Join-Path $cfg $_; if (Test-Path -LiteralPath $sd) { Get-ChildItem -LiteralPath $sd -Filter '*.jsonl' -File -ErrorAction SilentlyContinue } }`
 			: `Get-ChildItem -LiteralPath $cfg -Directory -ErrorAction SilentlyContinue | ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -Filter '*.jsonl' -File -ErrorAction SilentlyContinue }`;
 		const winScript = [
 			`$base = if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { Join-Path $env:USERPROFILE '.claude' }`,
 			`$cfg = Join-Path $base 'projects'`,
 			`if (Test-Path -LiteralPath $cfg) {`,
-			`  ${winSlugFilter}${nativeId ? ` | Where-Object { $_.Name -eq ${psSingleQuote(nativeId + '.jsonl')} }` : ''} | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 150 | ForEach-Object {`,
+			`  ${winSlugFilter}${nativeId && !child ? ` | Where-Object { $_.Name -eq ${psSingleQuote(nativeId + '.jsonl')} }` : ''} | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 150 | ForEach-Object {`,
 			`    $ms = [int64]([DateTimeOffset]$_.LastWriteTimeUtc).ToUnixTimeMilliseconds()`,
 			`    Write-Output ("__AEX_CLAUDE_F__" + [char]9 + $ms + [char]9 + $_.FullName)`,
 			`    Get-Content -LiteralPath $_.FullName -TotalCount 80 -Encoding UTF8 -ErrorAction SilentlyContinue`,
@@ -678,6 +693,7 @@ export class ClaudeRuntime implements EngineRuntime {
 				seenIds.add(foundId);
 				sessions.push({
 					id: foundId,
+					...(child && { parentId: child.identity.sessionId, readOnly: true }),
 					cwd: effCwd,
 					label: foundCustomTitle || foundAgentName || foundUserLabel || vscode.l10n.t('Claude Session {0}', foundId.slice(0, 8)),
 					created: curMtime,
@@ -730,7 +746,8 @@ export class ClaudeRuntime implements EngineRuntime {
 			}
 			let event: ClaudeEvent;
 			try { event = JSON.parse(rawLine) as ClaudeEvent; } catch { continue; }
-			if (event.sessionId) { foundId ??= event.sessionId; }
+			if (child && !child.matches(event)) { continue; }
+			if (event.sessionId) { foundId ??= child ? nativeId : event.sessionId; }
 			if (event.cwd) { foundCwd ??= event.cwd; }
 			if (event.type === 'custom-title' && typeof event.customTitle === 'string' && event.customTitle.trim()) {
 				foundCustomTitle = event.customTitle.trim();
@@ -745,13 +762,15 @@ export class ClaudeRuntime implements EngineRuntime {
 	}
 
 	async list(token: vscode.CancellationToken, projectCwd?: string, nativeId?: string): Promise<NativeSession[]> {
+		const child = nativeId ? claudeSubagent(nativeId) : undefined;
+		if (nativeId && !child && /[\\/\0]/.test(nativeId)) { return []; }
 		if (this.remoteTarget) {
 			return this.listRemote(token, projectCwd, nativeId);
 		}
 		const projects = path.join(this.configDir(), 'projects');
 		let directories: string[];
 		let canonicalProjectCwd: string | undefined;
-		if (projectCwd?.trim()) {
+		if (!nativeId && projectCwd?.trim()) {
 			canonicalProjectCwd = projectCwd.trim();
 			const realCwd = await fs.realpath(canonicalProjectCwd).catch(() => path.resolve(canonicalProjectCwd!));
 			const slugs = [...new Set([encodeClaudeProjectSlug(canonicalProjectCwd), encodeClaudeProjectSlug(realCwd)].filter(Boolean))];
@@ -768,9 +787,13 @@ export class ClaudeRuntime implements EngineRuntime {
 		const allJsonlFiles: string[] = [];
 		for (const directory of directories) {
 			const folder = path.join(projects, directory);
+			if (nativeId) {
+				allJsonlFiles.push(path.join(folder, child?.relative ?? nativeId + '.jsonl'));
+				continue;
+			}
 			try {
 				for (const name of await fs.readdir(folder)) {
-					if (nativeId ? name === nativeId + '.jsonl' : name.endsWith('.jsonl')) {
+					if (name.endsWith('.jsonl')) {
 						allJsonlFiles.push(path.join(folder, name));
 					}
 				}
@@ -804,6 +827,7 @@ export class ClaudeRuntime implements EngineRuntime {
 				}
 				return {
 					id: meta.id,
+					...(child && { parentId: child.identity.sessionId, readOnly: true }),
 					cwd: effCwd,
 					label: meta.label || vscode.l10n.t('Claude Session {0}', meta.id.slice(0, 8)),
 					created: candidate.stat.birthtimeMs,
@@ -836,7 +860,8 @@ export class ClaudeRuntime implements EngineRuntime {
 					}
 					let event: ClaudeEvent;
 					try { event = JSON.parse(line) as ClaudeEvent; } catch { continue; }
-					if (event.sessionId) { foundId ??= event.sessionId; }
+					if (child && !child.matches(event)) { continue; }
+					if (event.sessionId) { foundId ??= child ? nativeId : event.sessionId; }
 					if (event.cwd) { foundCwd ??= event.cwd; }
 					if (event.type === 'custom-title' && typeof event.customTitle === 'string' && event.customTitle.trim()) {
 						foundCustomTitle = event.customTitle.trim();
@@ -847,7 +872,7 @@ export class ClaudeRuntime implements EngineRuntime {
 					}
 				}
 				const baseId = path.basename(candidate.file, '.jsonl');
-				const effId = foundId ?? ((foundCustomTitle || foundAgentName || foundUserLabel) ? baseId : undefined);
+				const effId = foundId ?? (!child && (foundCustomTitle || foundAgentName || foundUserLabel) ? baseId : undefined);
 				const meta: ClaudeLocalMetaCacheEntry = {
 					mtimeMs: candidate.stat.mtimeMs,
 					size: candidate.stat.size,
@@ -891,7 +916,7 @@ export class ClaudeRuntime implements EngineRuntime {
 	}
 
 	async children(session: NativeSession, token: vscode.CancellationToken): Promise<NativeSession[]> {
-		if (this.remoteTarget || session.readOnly || token.isCancellationRequested) { return []; }
+		if (this.remoteTarget || session.readOnly || claudeSubagent(session.id) || token.isCancellationRequested) { return []; }
 		const file = session.file ?? (await this.list(token, undefined, session.id)).find(item => item.id === session.id)?.file;
 		if (!file) { return []; }
 		const directory = path.join(path.dirname(file), session.id, 'subagents');
@@ -925,7 +950,14 @@ export class ClaudeRuntime implements EngineRuntime {
 
 	async history(session: NativeSession, token: vscode.CancellationToken): Promise<HistoryEntry[]> {
 		if (session.provisional && !session.file) { return []; }
+		const child = claudeSubagent(session.id);
 		if (this.remoteTarget) {
+			if (child) {
+				const file = session.file ?? (await this.list(token, undefined, session.id))[0]?.file;
+				if (!file || !file.replaceAll('\\', '/').endsWith('/' + child.relative)) { return []; }
+				const raw = await readRemoteFileCached(this.remoteTarget, file, { timeoutMs: 20_000, token });
+				return raw ? this.parseTranscriptLines(raw.split(/\r?\n/), token, child) : [];
+			}
 			const safeId = session.id.replace(/[^A-Za-z0-9._-]/g, '');
 			if (this.remoteTarget.os !== 'windows') {
 				const cacheKey = `${this.remoteTarget.authority}|${session.file || safeId}`;
@@ -1051,7 +1083,7 @@ export class ClaudeRuntime implements EngineRuntime {
 		const input = createReadStream(file);
 		const lines = readline.createInterface({ input, crlfDelay: Infinity });
 		try {
-			return await this.parseTranscriptLines(lines, token);
+			return await this.parseTranscriptLines(lines, token, child);
 		} finally { lines.close(); input.destroy(); }
 	}
 
@@ -1224,7 +1256,7 @@ export class ClaudeRuntime implements EngineRuntime {
 				}
 				if (parsed.thinkingLevelsByModel) {
 					for (const [modelId, levels] of Object.entries(parsed.thinkingLevelsByModel)) {
-						if (!(modelId in thinkingLevelsByModel)) {
+						if (!Object.hasOwn(thinkingLevelsByModel, modelId)) {
 							thinkingLevelsByModel[modelId] = [...levels];
 						}
 					}
@@ -2324,16 +2356,17 @@ export class ClaudeRuntime implements EngineRuntime {
 
 	private async verifiedLocalTranscriptLines(session: NativeSession, file: string): Promise<string[]> {
 		const root = path.join(this.configDir(), 'projects');
-		if (path.basename(file) !== `${session.id}.jsonl`) {
+		const child = claudeSubagent(session.id);
+		if (child ? !file.replaceAll('\\', '/').endsWith('/' + child.relative) : path.basename(file) !== `${session.id}.jsonl`) {
 			throw new Error(vscode.l10n.t('Cannot locate the Claude Code conversation file.'));
 		}
-		await verifyNativeHistoryFile(root, file, 2);
+		await verifyNativeHistoryFile(root, file, child ? 4 : 2);
 		const lines = await readClaudeHeadTailLines(file, (await fs.stat(file)).size);
 		const cwd = await fs.realpath(session.cwd).catch(() => path.resolve(session.cwd));
 		const matches = lines.some(line => {
 			let event: ClaudeEvent;
 			try { event = JSON.parse(line); } catch { return false; }
-			return event.sessionId === session.id && (event.cwd === session.cwd || event.cwd === cwd);
+			return (child ? child.matches(event) : event.sessionId === session.id) && (event.cwd === session.cwd || event.cwd === cwd);
 		});
 		if (!matches) { throw new Error(vscode.l10n.t('The Claude Code transcript does not match this conversation.')); }
 		return lines;
@@ -2344,9 +2377,10 @@ export class ClaudeRuntime implements EngineRuntime {
 		const customTitle = title.trim();
 		if (!customTitle) { throw new Error(vscode.l10n.t('The session name cannot be empty.')); }
 		// This is the append-only record used by the Claude Agent SDK's renameSession.
-		const line = JSON.stringify({ type: 'custom-title', customTitle, sessionId: session.id }) + '\n';
+		const child = claudeSubagent(session.id);
+		const line = JSON.stringify({ type: 'custom-title', customTitle, ...(child?.identity ?? { sessionId: session.id }) }) + '\n';
 		const file = (!this.remoteTarget && session.file) || (await this.list(token, undefined, session.id)).find(item => item.id === session.id)?.file;
-		if (!file || (this.remoteTarget && path.win32.basename(file) !== `${session.id}.jsonl`)) {
+		if (!file || (this.remoteTarget && !file.replaceAll('\\', '/').endsWith('/' + (child?.relative ?? session.id + '.jsonl')))) {
 			throw new Error(vscode.l10n.t('Cannot locate the Claude Code conversation file.'));
 		}
 		if (this.remoteTarget) {

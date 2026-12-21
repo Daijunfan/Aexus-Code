@@ -15,7 +15,7 @@ import {
 	EngineId,
 	SessionConfigState,
 } from './capabilities';
-import { ClaudeRuntime } from './claude';
+import { ClaudeRuntime, claudeSubagent } from './claude';
 import {
 	CLOUD_PROJECT_SCHEME,
 	CloudHostTarget,
@@ -42,6 +42,7 @@ import {
 } from './runtime';
 
 export interface RecordEntry extends NativeSession {
+	attachedSidebar?: boolean;
 	secretary?: boolean;
 	secretaryTemplate?: string;
 	archivedSecretary?: boolean;
@@ -61,7 +62,7 @@ export interface RecordEntry extends NativeSession {
 /** Native CLIs can rediscover internal sessions without the extension's secretary flag. */
 export function isProjectSession(record: RecordEntry): boolean {
 	if (record.secretary) { return false; }
-	if (record.cloudProjectUri) { return true; }
+	if (record.attachedProjectUri || record.attachedSidebar || record.cloudProjectUri) { return true; }
 	const cwd = record.cwd.replaceAll('\\', '/').replace(/\/+$/, '');
 	return !/\/User\/(?:profiles\/[^/]+\/)?globalStorage\/aexus\.aexus-agents\/secretary$/.test(cwd)
 		&& !/^\/(?:private\/)?tmp\/AexusEngineCheck-[A-Za-z0-9]{6}\/Sandbox$/.test(cwd);
@@ -73,8 +74,8 @@ export interface SessionRuntime extends EngineRuntime {
 }
 
 export async function findSessionById(engine: SessionRuntime, id: string, token: vscode.CancellationToken, projectCwd?: string): Promise<NativeSession | undefined> {
-	if (!id || /[\\/\0]/.test(id)) { return undefined; }
-	const sessions = await engine.list(token, engine.id === 'antigravity' ? projectCwd : undefined, id);
+	if (!id || id.includes('..') || /[\\\0]/.test(id) || (id.includes('/') && (engine.id !== 'claude' || !claudeSubagent(id)))) { return undefined; }
+	const sessions = await engine.list(token, engine.id === 'antigravity' || engine.id === 'codex' ? projectCwd : undefined, id);
 	return sessions.find(session => session.id === id);
 }
 

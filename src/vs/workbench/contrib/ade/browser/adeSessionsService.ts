@@ -239,6 +239,11 @@ export interface IAdeSessionHistoryResponse {
 	readonly lastError?: string;
 }
 
+interface IAdeAttachOptions {
+	readonly bindProject?: boolean;
+	readonly includeSubagents?: boolean;
+}
+
 export const IAdeSessionsService = createDecorator<IAdeSessionsService>('adeSessionsService');
 
 export interface IAdeSessionsService {
@@ -259,7 +264,7 @@ export interface IAdeSessionsService {
 	getEngines(projectUri?: URI, options?: { readonly forceRefresh?: boolean }): Promise<readonly IAdeEngine[]>;
 	probeEnginesForProject?(projectUri?: URI, options?: { readonly forceRefresh?: boolean }): Promise<IAdeEngineProbeResult>;
 	create(engineId: string, projectUri: URI): Promise<IAdeEngineSession>;
-	attach?(engineId: string, nativeId: string, projectUri?: URI): Promise<IAdeEngineSession>;
+	attach?(engineId: string, nativeId: string, projectUri?: URI, options?: IAdeAttachOptions): Promise<IAdeEngineSession>;
 	list(engineId: string, projectUri?: URI): Promise<readonly IAdeEngineSession[]>;
 	getLiveStatus?(): Promise<IAdeLiveStatusResponse | undefined>;
 	fastLocalScan?(options?: { readonly maxPerEngine?: number; readonly timeoutMs?: number }): Promise<readonly IAdeEngineSession[] | undefined>;
@@ -563,14 +568,14 @@ export class AdeSessionsService implements IAdeSessionsService {
 		return result;
 	}
 
-	async attach(engineId: string, nativeId: string, projectUri?: URI): Promise<IAdeEngineSession> {
+	async attach(engineId: string, nativeId: string, projectUri?: URI, options?: IAdeAttachOptions): Promise<IAdeEngineSession> {
 		const resolvedEngine = this.normalizeEngineId(engineId);
 		if (resolvedEngine.startsWith('aexus-')) {
-			const attached = await this.commands.executeCommand<IAdeEngineSession>('aexus.agentEngines.attach', resolvedEngine, nativeId, projectUri);
-			if (!attached || attached.secretary || attached.parentResource || (projectUri && !this.identity.extUri.isEqual(URI.revive(attached.projectUri), projectUri))) {
+			const attached = await this.commands.executeCommand<IAdeEngineSession>('aexus.agentEngines.attach', resolvedEngine, nativeId, projectUri, ...(options ? [options] : []));
+			if (!attached || attached.secretary || (attached.parentResource && !options?.includeSubagents) || (projectUri && !this.identity.extUri.isEqual(URI.revive(attached.projectUri), projectUri))) {
 				throw new Error(localize('engineSessionNotAttached', "Could not attach conversation {0}.", nativeId));
 			}
-			return { ...attached, resource: URI.revive(attached.resource), projectUri: URI.revive(attached.projectUri) };
+			return { ...attached, resource: URI.revive(attached.resource), parentResource: URI.revive(attached.parentResource), projectUri: URI.revive(attached.projectUri) };
 		}
 		const items = await this.list(resolvedEngine, projectUri);
 		const found = items.find(item => item.resource.path.endsWith(`/${nativeId}`) || item.resource.toString() === nativeId);

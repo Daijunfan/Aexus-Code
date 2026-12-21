@@ -764,7 +764,7 @@ export class CodexRuntime implements EngineRuntime {
 			return [];
 		}
 		const targetCwds: string[] = [];
-		if (projectCwd?.trim()) {
+		if (!nativeId && projectCwd?.trim()) {
 			targetCwds.push(normalizeRemoteCwdForCompare(projectCwd, this.remoteTarget.os));
 			const realCwd = await resolveRemoteRealpath(this.remoteTarget, projectCwd, token).catch(() => undefined);
 			if (realCwd) {
@@ -1039,11 +1039,16 @@ export class CodexRuntime implements EngineRuntime {
 				try { const entry = JSON.parse(line) as SessionIndexEntry; index.set(entry.id, entry); } catch { /* The last append may still be incomplete. */ }
 			}
 		} catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') { throw error; } }
-		let files: string[];
-		try {
-			files = (await fs.readdir(path.join(codexHome, 'sessions'), { recursive: true, withFileTypes: true }))
-				.filter(entry => entry.isFile() && entry.name.startsWith('rollout-') && entry.name.endsWith((nativeId ?? '') + '.jsonl')).map(entry => path.join(entry.parentPath, entry.name));
-		} catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') { return []; } throw error; }
+		const files: string[] = [];
+		for (const folder of nativeId ? ['sessions', 'archived_sessions'] : ['sessions']) {
+			try {
+				for (const entry of await fs.readdir(path.join(codexHome, folder), { recursive: true, withFileTypes: true })) {
+					if (entry.isFile() && entry.name.startsWith('rollout-') && entry.name.endsWith((nativeId ?? '') + '.jsonl')) {
+						files.push(path.join(entry.parentPath, entry.name));
+					}
+				}
+			} catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') { throw error; } }
+		}
 		// Bound stat + read to the 120 most recently modified rollouts
 		const STAT_CONCURRENCY = 24;
 		const statEntries: Array<{ readonly file: string; readonly mtimeMs: number }> = [];
@@ -1061,13 +1066,13 @@ export class CodexRuntime implements EngineRuntime {
 		const topFiles = (nativeId ? statEntries : statEntries.slice(0, 120)).map(e => e.file);
 		const sessions: NativeSession[] = [];
 		for (let offset = 0; offset < topFiles.length && !token.isCancellationRequested; offset += 16) {
-			const batch = await Promise.all(topFiles.slice(offset, offset + 16).map(file => this.readSession(file, index, token)));
+			const batch = await Promise.all(topFiles.slice(offset, offset + 16).map(file => this.readSession(file, index, token, nativeId ? projectCwd || os.homedir() : undefined)));
 			sessions.push(...batch.filter((session): session is NativeSession => !!session));
 		}
 		return sessions;
 	}
 
-	private async readSession(file: string, index: ReadonlyMap<string, SessionIndexEntry>, token: vscode.CancellationToken): Promise<NativeSession | undefined> {
+	private async readSession(file: string, index: ReadonlyMap<string, SessionIndexEntry>, token: vscode.CancellationToken, fallbackCwd?: string): Promise<NativeSession | undefined> {
 		const input = createReadStream(file);
 		const lines = readline.createInterface({ input, crlfDelay: Infinity });
 		let session: NativeSession | undefined;
@@ -1081,13 +1086,14 @@ export class CodexRuntime implements EngineRuntime {
 				let event: RolloutEntry;
 				try { event = JSON.parse(line) as RolloutEntry; } catch { continue; }
 				const metaId = event.payload?.id || event.payload?.session_id;
-				if (!session && event.type === 'session_meta' && metaId && event.payload?.cwd) {
+				const cwd = event.payload?.cwd || fallbackCwd;
+				if (!session && event.type === 'session_meta' && metaId && event.payload && cwd) {
 					const meta = event.payload;
 					const named = index.get(metaId);
 					const stat = await fs.stat(file);
 					// session_index records title edits, not every message in a resumed thread.
 					const updated = Math.max(stat.mtimeMs, Date.parse(named?.updated_at ?? '') || 0);
-					session = { id: metaId, parentId: meta.parent_thread_id ?? meta.source?.subagent?.thread_spawn?.parent_thread_id, readOnly: meta.multi_agent_version === 'v2' && !!meta.parent_thread_id, cwd: meta.cwd!, file, label: named?.thread_name || meta.agent_nickname || meta.source?.subagent?.thread_spawn?.agent_nickname || vscode.l10n.t('Codex Session {0}', metaId.slice(0, 8)), created: meta.timestamp ? Date.parse(meta.timestamp) : stat.birthtimeMs, updated, provisional: false };
+					session = { id: metaId, parentId: meta.parent_thread_id ?? meta.source?.subagent?.thread_spawn?.parent_thread_id, readOnly: meta.multi_agent_version === 'v2' && !!meta.parent_thread_id, cwd, file, label: named?.thread_name || meta.agent_nickname || meta.source?.subagent?.thread_spawn?.agent_nickname || vscode.l10n.t('Codex Session {0}', metaId.slice(0, 8)), created: meta.timestamp ? Date.parse(meta.timestamp) : stat.birthtimeMs, updated, provisional: false };
 					if (named?.thread_name || meta.agent_nickname) { break; }
 				}
 				if (session && event.type === 'event_msg' && event.payload) {

@@ -497,6 +497,7 @@ CommandsRegistry.registerCommand('aexus.ade.control', async (accessor, args: str
 			const selected = () => selection.forExplorer(all, uri => navigation.showsSessions(uri)).filter(s => folders.has(identity.extUri.getComparisonKey(s.projectUri)));
 			const include = async (entry: IAdeEngineSession, parent?: IAdeEngineSession) => {
 				const folder = projects.projects.find(p => identity.extUri.isEqual(p.uri, entry.projectUri)) ?? projects.registerProject(entry.projectUri);
+				if (!navigation.showsSessions(folder.uri)) { navigation.setShowSessions(folder.uri, true); }
 				selection.add(parent ? [entry, parent] : [entry]);
 				if (folder.collapsed) { await projects.setFolderCollapsed?.(folder.uri, false); }
 			};
@@ -511,7 +512,7 @@ CommandsRegistry.registerCommand('aexus.ade.control', async (accessor, args: str
 				if (parent && !identity.extUri.isEqual(parent.projectUri, uri)) {
 					throw new Error('The parent session belongs to a different project.');
 				}
-				const attached = await sessions.attach(required(second, 'engine'), required(third, 'native id'), uri);
+				const attached = await sessions.attach(required(second, 'engine'), required(third, 'native id'), uri, { bindProject: true, includeSubagents: true });
 				if (!identity.extUri.isEqual(attached.projectUri, uri)) {
 					throw new Error('The attached session belongs to a different project.');
 				}
@@ -568,6 +569,25 @@ CommandsRegistry.registerCommand('aexus.ade.control', async (accessor, args: str
 				for (let parent = node?.parent; parent; parent = parent.parent) { ancestors.push(describePosition(parent)); }
 				return { ...result, ancestors };
 			}
+			if (verb === 'remove') {
+				const ids = args.slice(2).filter(id => id !== '--subtree');
+				required(ids[0], 'session URI');
+				const targets = ids.map(id => find(id));
+				// Migrate existing selections before removing their last project member.
+				const visible = selected();
+				const tree = args.includes('--subtree') ? new AdeSessionTree(visible, storage, identity) : undefined;
+				const removed = new Map<string, IAdeEngineSession>();
+				for (const target of targets) {
+					const key = target.resource.toString();
+					if (removed.has(key)) { continue; }
+					removed.set(key, target);
+					if (tree && visible.includes(target)) {
+						for (const { node } of tree.rows(tree.get(key))) { removed.set(node.key, node.session); }
+					}
+				}
+				for (const session of removed.values()) { selection.remove(session.resource, true); }
+				return !tree && targets.length === 1 ? describe(targets[0]) : [...removed.values()].map(describe);
+			}
 			const entry = find(first);
 			const key = entry.resource.toString();
 			switch (verb) {
@@ -599,9 +619,6 @@ CommandsRegistry.registerCommand('aexus.ade.control', async (accessor, args: str
 						throw new Error('This session belongs to a different project.');
 					}
 					await include(entry);
-					return describe(entry);
-				case 'remove':
-					selection.remove(entry.resource, true);
 					return describe(entry);
 				case 'pin':
 				case 'unpin':

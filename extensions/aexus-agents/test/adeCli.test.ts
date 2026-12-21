@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, realpath, rm, symlink, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rename, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { createServer as createHttpServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -105,8 +105,22 @@ test('secretary preview matches the complete instructions before the user input'
 	assert.equal(visiblePrompt(message), message);
 });
 
+test('Build Secretary documents sidebar hierarchy, binding and non-destructive removal', () => {
+	const { groups, notes } = createRequire(import.meta.url)('../bin/ade-api.json');
+	const commands = new Map<string, string>(groups.flatMap((group: { commands: string[][] }) => group.commands));
+	assert.equal(commands.get('session remove'), 'URI... [--subtree]');
+	assert.ok(notes.some((line: string) => line.includes('session attach') && line.includes('subagent')));
+	assert.ok(notes.some((line: string) => line.includes('session remove') && line.includes('without deleting')));
+	for (const command of ['project view PROJECT sessions', 'session tree [PROJECT] [--nested]', 'session children URI [--all]',
+		'session parent URI [--all]', 'session attach PROJECT ENGINE NATIVE_ID [PARENT_URI]', 'session move URI TARGET before|after',
+		'session remove URI... [--subtree]', 'session delete --yes', 'session import', 'session create-child', 'session nest',
+		'session unnest', 'session expand', 'session collapse', 'session rename', '递进关系', '最高管理权限']) {
+		assert.ok(defaultSecretaryTemplate.includes(command), command);
+	}
+	assert.doesNotMatch(defaultSecretaryTemplate, /仅单项目页跟随左栏选择|session tree 只表示用户整理的层级/);
+});
+
 test('CLI help includes each documented API once with its arguments and description', async () => {
-	const { readFile } = await import('node:fs/promises');
 	const catalog = JSON.parse(await readFile(new URL('../bin/ade-api.json', import.meta.url), 'utf8'));
 	const help = execFileSync(process.execPath, [cli, 'help'], { encoding: 'utf8' });
 	const names = new Set<string>();
@@ -175,10 +189,18 @@ test('native attach, persistence and resume', async t => {
 	const commands = new Map();
 	const participants = new Map();
 	const vscode = {
+		FileType: { File: 1, Directory: 2 },
 		Uri: Object.assign(URI, { joinPath: Utils.joinPath }), EventEmitter: class { dispose() {} }, CancellationError: class extends Error {},
 		CancellationTokenSource: class { token = token; dispose() {} },
 		l10n: { t: (text: string, ...args: string[]) => text.replace(/\{(\d+)\}/g, (_, i) => args[i]) },
-		workspace: { onDidChangeConfiguration() {}, getConfiguration: () => ({ get: (key: string, fallback: unknown) => key === 'cliPaths' ? { agy: process.execPath, opencode: process.execPath } : fallback }) },
+		workspace: { fs: {
+			stat: async (uri: URI) => ({ type: (await stat(uri.fsPath).catch(() => { throw Object.assign(new Error(), { code: 'FileNotFound' }); })).isDirectory() ? 2 : 1 }),
+			readFile: (uri: URI) => readFile(uri.fsPath).catch(() => { throw Object.assign(new Error(), { code: 'FileNotFound' }); }),
+			createDirectory: (uri: URI) => mkdir(uri.fsPath, { recursive: true }),
+			writeFile: (uri: URI, bytes: Buffer) => writeFile(uri.fsPath, bytes),
+			rename: (from: URI, to: URI) => rename(from.fsPath, to.fsPath),
+			delete: (uri: URI) => rm(uri.fsPath),
+		}, onDidChangeConfiguration() {}, getConfiguration: () => ({ get: (key: string, fallback: unknown) => key === 'cliPaths' ? { agy: process.execPath, opencode: process.execPath } : fallback }) },
 		commands: { registerCommand: (key: string, fn: Function) => commands.set(key, fn), executeCommand: (key: string, ...args: unknown[]) => commands.get(key)?.(...args) },
 		ChatSessionStatus: {}, chat: {
 			createChatParticipant: (key: string, fn: Function) => { participants.set(key, fn); return {}; }, registerChatSessionContentProvider() {},
@@ -186,6 +208,7 @@ test('native attach, persistence and resume', async t => {
 		},
 	};
 	const src = path.resolve(import.meta.dirname, '../src');
+	await build({ entryPoints: [path.join(src, 'engineProcess.ts')], bundle: true, platform: 'node', outfile: path.join(home, 'engineProcess.js') });
 	const { outputFiles } = await build({
 		stdin: { resolveDir: src, contents: 'export * from "./extension"; export * from "./extensionSessionHelpers";' },
 		external: ['vscode', './adeCli', './secretaryDocs'], bundle: true, write: false, platform: 'node', format: 'cjs',
@@ -200,6 +223,7 @@ test('native attach, persistence and resume', async t => {
 	const cwd = path.join(project.fsPath, 'child');
 	await mkdir(cwd, { recursive: true });
 	const id = '5e420118-01f8-4569-b14f-ec969cb66111';
+	const indexedId = '11111111-1111-4111-8111-111111111111';
 	const session = { id, cwd, provisional: false };
 
 	const createContext = () => {
@@ -369,13 +393,61 @@ test('native attach, persistence and resume', async t => {
 		await attach('antigravity', ide.id, project);
 		assert.equal(savedIde().preserveSessionId, true);
 		assert.equal(savedIde().attachedProjectUri, project.toString());
+		const other = URI.file(path.join(home, 'other'));
+		await assert.rejects(attach('antigravity', ide.id, other), /not found in this project/);
+		assert.equal((await attach('antigravity', ide.id, other, { bindProject: true })).projectUri.toString(), other.toString());
+		assert.equal(savedIde().cwd, project.fsPath);
 		assert.equal(Object.values<any>(state.get('nativeSessions')).find(entry => entry.id === id)?.appDataDir, 'antigravity-cli');
 		assert.equal(isEqualOrParent('C:\\Root\\child', 'c:\\root', true), true);
 		assert.equal(isEqualOrParent('C:\\Root2', 'C:\\Root', true), false);
 	});
 
+	await t.test('explicit sidebar binding survives scans and reloads without changing the native cwd', async t => {
+		const { context, state } = createContext();
+		const nativeCwd = path.join(home, 'User/globalStorage/aexus.aexus-agents/secretary');
+		const native = { id, cwd: nativeCwd, label: 'worker', parentId: 'parent', readOnly: true, updated: 1, created: 1 };
+		const list = t.mock.method(Object.getPrototypeOf(runtime('antigravity')), 'list', async () => [{ ...native }]);
+		await activate(context);
+		const attach = commands.get('aexus.agentEngines.attach');
+		await assert.rejects(attach('antigravity', id, project), /not found in this project/);
+		assert.equal(list.mock.calls[0].arguments[1], project.fsPath);
+		await assert.rejects(attach('antigravity', id, project, { bindProject: true }), /not found in this project/);
+		const attached = await attach('antigravity', id, project, { bindProject: true, includeSubagents: true });
+		assert.equal(list.mock.calls.at(-1)!.arguments[1], undefined);
+		assert.equal('parentResource' in attached, false);
+		await activate(context);
+		const [listed] = await commands.get('aexus.agentEngines.sessions')('antigravity', project);
+		assert.equal(listed.resource.toString(), attached.resource.toString());
+		const [entry] = await commands.get('aexus.agentEngines.catalog')();
+		assert.equal(entry.projectUri.toString(), project.toString());
+		assert.equal('parentId' in entry || 'parentResource' in entry, false);
+		const send = t.mock.method(Object.getPrototypeOf(runtime('antigravity')), 'send', async () => { throw new Error('writable'); });
+		await assert.rejects(participants.get('aexus-antigravity')({ prompt: 'test', references: [] }, { chatSessionContext: { chatSessionItem: attached } }, {}, token), /writable/);
+		const record = send.mock.calls[0].arguments[0] as any;
+		assert.equal(record.readOnly, false);
+		assert.equal(record.parentId, undefined);
+		assert.equal(record.cwd, nativeCwd);
+		assert.equal(record.attachedSidebar && record.preserveSessionId, true);
+		assert.equal(record.attachedProjectUri, project.toString());
+		assert.ok(Object.values<any>(state.get('nativeSessions')).some(r => r.attachedSidebar));
+	});
+
+	await t.test('binding falls back to global cached children but never secretary records', async t => {
+		const { context, state } = createContext();
+		const worker = { ...session, engine: 'antigravity', parentId: 'parent', label: 'Child', readOnly: true, updated: 1, created: 1 };
+		state.set('nativeSessions', { ['antigravity:' + id]: worker, 'antigravity:private': { ...worker, id: 'private', secretary: true } });
+		t.mock.method(Object.getPrototypeOf(runtime('antigravity')), 'list', async () => []);
+		await activate(context);
+		const attach = commands.get('aexus.agentEngines.attach');
+		const options = { bindProject: true, includeSubagents: true };
+		const other = URI.file(path.join(home, 'unrelated'));
+		await assert.rejects(attach('antigravity', 'private', other, options), /not found/);
+		await assert.rejects(attach('antigravity', id, other, { bindProject: true }), /not found/);
+		assert.equal((await attach('antigravity', id, other, options)).projectUri.toString(), other.toString());
+		assert.equal((await commands.get('aexus.agentEngines.sessions')('antigravity', project)).length, 0);
+	});
+
 	await t.test('CLI and IDE use different ACP clients and never replace a missing session', { skip: process.platform === 'win32' }, async () => {
-		await build({ entryPoints: [path.join(src, 'engineProcess.ts')], bundle: true, platform: 'node', outfile: path.join(home, 'engineProcess.js') });
 		const fake = path.join(home, 'agy');
 		await writeFile(fake, `#!/usr/bin/env node
 			require('node:readline').createInterface({input:process.stdin}).on('line', line => {
@@ -394,6 +466,67 @@ test('native attach, persistence and resume', async t => {
 				assert.equal(record.id, id);
 			}
 		} finally { agy.dispose(); }
+	});
+
+	await t.test('Antigravity finds children and disk-only conversations and verifies paged rename results', { skip: process.platform === 'win32' }, async t => {
+		const root = path.join(home, '.gemini', 'antigravity');
+		const cli = path.join(home, '.gemini', 'antigravity-cli');
+		const diskId = '22222222-2222-4222-8222-222222222222';
+		const brainId = '33333333-3333-4333-8333-333333333333';
+		await mkdir(path.join(root, 'conversations'), { recursive: true });
+		await mkdir(path.join(cli, 'conversations'), { recursive: true });
+		const db = new DatabaseSync(path.join(root, 'conversation_summaries.db'));
+		db.exec('CREATE TABLE conversation_summaries (conversation_id TEXT, parent_conversation_id TEXT, title TEXT, workspace_uris TEXT)');
+		db.prepare("INSERT INTO conversation_summaries VALUES (?, ?, 'worker', '[]')").run(indexedId, id);
+		db.close();
+		await writeFile(path.join(root, 'conversations', indexedId + '.db'), '');
+		await writeFile(path.join(cli, 'conversations', diskId + '.pb'), '');
+		const logs = path.join(root, 'brain', brainId, '.system_generated', 'logs');
+		await mkdir(logs, { recursive: true });
+		const transcript = path.join(logs, 'transcript_full.jsonl');
+		await writeFile(transcript, JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '<USER_REQUEST>Task title</USER_REQUEST>' }));
+		await utimes(transcript, 42, 42);
+		const fake = path.join(home, 'agy-rename');
+		await writeFile(fake, `#!/usr/bin/env node
+			require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+				const {id,method,params} = JSON.parse(line);
+				const sessions = JSON.parse(require('fs').readFileSync(process.argv[1] + '.json'));
+				const result = method === 'initialize' ? {} : params.cursor ? { sessions } : { sessions: [], nextCursor: 'second' };
+				console.log(JSON.stringify({id,result}));
+			});
+		`, { mode: 0o700 });
+		await writeFile(fake + '.json', '[]');
+		const agy = runtime('antigravity', fake);
+		t.after(() => agy.dispose());
+		const child = await findSessionById(agy, indexedId, token, cwd);
+		assert.equal(child.parentId, id);
+		assert.equal(child.readOnly, true);
+		assert.equal(child.cwd, cwd);
+		const disk = await findSessionById(agy, diskId, token);
+		assert.equal(disk.appDataDir, 'antigravity-cli');
+		assert.equal(disk.cwd, home);
+		assert.equal(agy.resolveLiveScopeKey({ id: diskId }), 'antigravity-cli:' + diskId);
+		const brain = await findSessionById(agy, brainId, token, cwd);
+		assert.equal(brain.label, 'Task title');
+		assert.equal(brain.updated, 42000);
+		assert.equal(brain.provisional, false);
+		for (const found of [child, disk, brain]) {
+			await agy.rename(found, 'Renamed', token);
+			const annotation = path.join(home, '.gemini', found.appDataDir, 'annotations', found.id + '.pbtxt');
+			assert.equal(await readFile(annotation, 'utf8'), 'title:"Renamed"\n');
+		}
+		await writeFile(fake + '.json', JSON.stringify([{ sessionId: indexedId, title: 'wrong' }]));
+		await assert.rejects(agy.rename(child, 'Retry', token), /did not confirm/);
+		assert.equal(await readFile(path.join(root, 'annotations', indexedId + '.pbtxt'), 'utf8'), 'title:"Renamed"\n');
+		const { context } = createContext();
+		await activate(context);
+		const attach = commands.get('aexus.agentEngines.attach');
+		await assert.rejects(attach('antigravity', indexedId, project), /not found/);
+		for (const nativeId of [indexedId, diskId, brainId]) {
+			const attached = await attach('antigravity', nativeId, project, { bindProject: true, includeSubagents: true });
+			assert.equal(attached.nativeId, nativeId);
+			assert.equal(attached.projectUri.toString(), project.toString());
+		}
 	});
 
 	await t.test('Codex keeps bound thread IDs on resume failure', async () => {
@@ -452,6 +585,47 @@ test('native attach, persistence and resume', async t => {
 		assert.equal(record.provisional, false);
 	});
 
+	await t.test('archived Codex rollouts without cwd are available only by ID', async () => {
+		const dir = path.join(home, '.codex/archived_sessions');
+		await mkdir(dir, { recursive: true });
+		const file = path.join(dir, 'rollout-2026-archived.jsonl');
+		await writeFile(file, JSON.stringify({ type: 'session_meta', payload: { id: 'archived', parent_thread_id: id, multi_agent_version: 'v2' } }));
+		const codex = runtime('codex');
+		assert.equal((await codex.list(token)).some((s: any) => s.id === 'archived'), false);
+		const child = await findSessionById(codex, 'archived', token, cwd);
+		assert.equal(child.file, file);
+		assert.equal(child.cwd, cwd);
+		assert.equal(child.parentId, id);
+		assert.equal(child.readOnly, true);
+		assert.equal((await findSessionById(codex, 'archived', token)).cwd, home);
+	});
+
+	await t.test('Claude verifies child path and identity for lookup, history, rename and delete', async () => {
+		const dir = path.join(home, 'projects', 'fixture', id, 'subagents');
+		await mkdir(dir, { recursive: true });
+		const file = path.join(dir, 'agent-worker.jsonl');
+		const key = id + '/worker';
+		const event = { sessionId: id, agentId: 'worker', cwd, type: 'user', message: { content: 'child message' } };
+		await writeFile(file, JSON.stringify(event));
+		const claude = runtime('claude');
+		for (const bad of ['../worker', '/worker', id + '/', id + '/..', id + '/a/b', id + '\\0', id + '\\\\worker']) {
+			assert.equal(await findSessionById(claude, bad, token), undefined);
+		}
+		const child = await findSessionById(claude, key, token);
+		assert.equal(child.parentId, id);
+		assert.equal(child.file, file);
+		assert.equal((await claude.history(child, token))[0].text, 'child message');
+		await claude.rename(child, 'renamed child', token);
+		assert.equal((await findSessionById(claude, key, token)).label, 'renamed child');
+		assert.deepEqual(JSON.parse((await readFile(file, 'utf8')).trim().split('\n').at(-1)!), { type: 'custom-title', customTitle: 'renamed child', sessionId: id, agentId: 'worker' });
+		await writeFile(file, JSON.stringify({ ...event, agentId: 'different' }));
+		await assert.rejects(claude.rename(child, 'wrong', token), /does not match/);
+		await assert.rejects(claude.delete(child, token), /does not match/);
+		await writeFile(file, JSON.stringify(event));
+		await claude.delete(child, token);
+		assert.equal(await findSessionById(claude, key, token), undefined);
+	});
+
 	await t.test('old native sessions survive recency limits and Pi send recovers a missing file', async () => {
 		for (const [engine, group, name, header] of [
 			['pi', 'sessions/pi', 'custom.jsonl', { type: 'session', id, cwd }],
@@ -485,6 +659,10 @@ test('native attach, persistence and resume', async t => {
 		const dir = path.join(home, 'storages', 'session_projcache', 'sessions');
 		await mkdir(dir, { recursive: true });
 		await writeFile(path.join(dir, id + '.json'), JSON.stringify({ cwd, title: 'old' }));
+		await writeFile(path.join(dir, 'worker.json'), JSON.stringify({ cwd, parentId: id, origin: 'subagent' }));
+		const dsh = runtime('dsh', fake);
+		assert.equal((await dsh.list(token)).some((s: any) => s.id === 'worker'), false);
+		assert.equal((await findSessionById(dsh, 'worker', token)).parentId, id);
 		for (const engine of ['kilo', 'cline', 'dsh']) {
 			assert.equal((await findSessionById(runtime(engine, fake), id, token, project.fsPath))?.cwd, cwd, engine);
 		}
@@ -499,6 +677,7 @@ test('native attach, persistence and resume', async t => {
 		db.exec('CREATE TABLE session (id TEXT, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER, time_archived INTEGER, parent_id TEXT)');
 		const add = db.prepare("INSERT INTO session VALUES (?, ?, 'test', 0, ?, NULL, NULL)");
 		add.run(id, cwd, 0);
+		db.prepare("INSERT INTO session VALUES ('worker', ?, 'test', 0, 0, NULL, ?)").run(cwd, id);
 		for (let i = 1; i <= 301; i++) { add.run(String(i), cwd, i); }
 		db.close();
 		for (const engine of ['antigravity', 'claude', 'codex', 'pi', 'opencode']) {
@@ -506,6 +685,22 @@ test('native attach, persistence and resume', async t => {
 			assert.equal(found?.cwd, cwd, engine);
 			if (engine === 'antigravity') { assert.equal(found.appDataDir, 'antigravity-cli'); }
 		}
+		const worker = await findSessionById(runtime('antigravity', 'unused', target), indexedId, token, project.fsPath);
+		assert.equal(worker.parentId, id);
+		assert.equal(worker.cwd, project.fsPath);
+		const codex = runtime('codex', 'unused', target);
+		assert.equal((await codex.list(token, '/unrelated', id))[0].cwd, cwd);
+		const openCode = runtime('opencode', 'unused', target);
+		assert.equal((await findSessionById(openCode, 'worker', token)).parentId, id);
+		const claude = runtime('claude', 'unused', target);
+		const file = path.join(home, 'projects', 'claude', id, 'subagents', 'agent-remote.jsonl');
+		await mkdir(path.dirname(file), { recursive: true });
+		await writeFile(file, JSON.stringify({ type: 'user', sessionId: id, agentId: 'remote', cwd, message: { content: 'remote child' } }) + '\n');
+		const child = await findSessionById(claude, id + '/remote', token);
+		assert.equal(child.file, file);
+		assert.equal((await claude.history({ ...child, file: undefined }, token))[0].text, 'remote child');
+		await claude.rename(child, 'renamed', token);
+		assert.equal((await findSessionById(claude, child.id, token)).label, 'renamed');
 		assert.equal(await belongsToProject(cwd, project.fsPath, token, target), true);
 		assert.equal(await belongsToProject(cwd, project.fsPath.slice(0, -1), token, target), false);
 	});
