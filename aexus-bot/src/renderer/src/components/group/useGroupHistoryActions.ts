@@ -9,6 +9,8 @@ import { writeGroupCache } from './groupHistoryCache'
 import type { GroupDraft } from './useGroupComposerSend'
 import type { GroupHistoryStreamContext } from './useGroupHistoryFetch'
 
+export type DisplayMessage = ChatMessage & { pendingAttachments?: Pick<GroupDraft, 'images' | 'files'> }
+
 export function useGroupHistoryActions(
   ctx: GroupHistoryStreamContext,
   params: {
@@ -150,13 +152,14 @@ export function useGroupHistoryActions(
   const handleOptimisticSend = useCallback(
     (draft: GroupDraft) => {
       const lastSeq = loadedHistory.current.at(-1)?.sequence ?? 0
-      const optimistic: ChatMessage = {
+      const optimistic: DisplayMessage = {
         id: `optimistic:${draft.clientMessageId}`,
         sequence: lastSeq + 0.5,
         kind: 'message',
         author: { kind: 'operator' },
         authorName: uiText('You'),
         text: draft.text.trim(),
+        pendingAttachments: { images: draft.images, files: draft.files },
         mentions: [],
         deliveries: [],
         fingerprint: draft.clientMessageId,

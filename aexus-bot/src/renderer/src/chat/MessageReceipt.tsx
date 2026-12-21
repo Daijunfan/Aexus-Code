@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { steerableChatDelivery, type ChatDelivery } from '../../../shared/chat-groups'
+import type { BotPublication } from '../../../shared/bot-workers'
 import type { OutboundReceipt } from '../../../shared/types'
 import { Icon } from '../components/Icon'
 import { translate as uiText, useI18n } from '../i18n'
@@ -21,21 +22,28 @@ import { playMessageMotion } from './surfaceMotion'
 
 export type { DeliveryMemberInfo }
 
-type Milestones = { deliveredAt?: number; readAt?: number }
-const receiptState = ({ deliveredAt, readAt }: Milestones) =>
-  readAt !== undefined ? 'read' : deliveredAt !== undefined ? 'delivered' : 'sent'
+type Delivery = { state: string; error?: string }
 
-const stateLabel = {
-  sent: 'Sent',
-  delivered: 'Delivered',
-  read: 'Read',
-  queued: 'Queued',
-  failed: 'Not delivered',
-} as const
+function privateStage(delivery?: Delivery, outbound?: OutboundReceipt, bot?: BotPublication, replied?: boolean) {
+  if (bot) {
+    if (bot.delivery === 'sending') return 'sending'
+    if (bot.delivery === 'uncertain' || bot.delivery === 'rejected' || bot.error) return 'failed'
+    if (bot.delivery === 'accepted') return replied ? 'received' : 'delivered'
+  }
+  const state = delivery?.state
+  if (state === 'failed' || state === 'interrupted' || state === 'queued') return state
+  if (outbound?.readAt !== undefined) return 'received'
+  return outbound?.deliveredAt !== undefined ? 'delivered' : 'sending'
+}
 
 /** These are transport/recipient milestones, independent of task progress or inbound read marks. */
 export function MessageReceipt({
   outbound,
+  delivery,
+  sentAt,
+  queuePosition,
+  bot,
+  replied,
   deliveries,
   members,
   memberName,
@@ -48,6 +56,11 @@ export function MessageReceipt({
   canSteerMessage = true,
   messageTopicId = 'general',
 }: {
+  delivery?: Delivery
+  sentAt?: number
+  queuePosition?: number
+  bot?: BotPublication
+  replied?: boolean
   outbound?: OutboundReceipt
   deliveries?: ChatDelivery[]
   members?: DeliveryMemberInfo[]
@@ -63,7 +76,7 @@ export function MessageReceipt({
   canSteerMessage?: boolean
   messageTopicId?: string
 }) {
-  useI18n()
+  const { language } = useI18n()
   const trigger = useRef<HTMLButtonElement>(null)
   const [point, setPoint] = useState<AnchorPoint | null>(null)
   const [reassignMenu, setReassignMenu] = useState<{ fromId: string; anchor: AnchorPoint } | null>(null)
@@ -107,58 +120,37 @@ export function MessageReceipt({
   const effectiveTotal = effectiveDeliveries.length || total
   const delivered = effectiveDeliveries.filter((item) => item.deliveredAt !== undefined).length
   const read = effectiveDeliveries.filter((item) => item.readAt !== undefined).length
-  const present = !!outbound || total > 0
-  const activeDelivered = actionableActive.filter((item) => item.deliveredAt !== undefined).length
-  const activeRead = actionableActive.filter((item) => item.readAt !== undefined).length
-  const allActiveFailed =
-    actionableActive.length > 0 &&
-    actionableActive.every((item) => item.status === 'failed' || item.status === 'interrupted')
-  const stage = total
-    ? actionableActive.length > 0
-      ? activeRead
-        ? 'read'
-        : activeDelivered
-          ? 'delivered'
-          : allActiveFailed
-            ? 'failed'
-            : actionableActive.some((item) => item.status === 'queued')
-              ? 'queued'
-              : 'sent'
-      : read > 0
-        ? 'read'
-        : delivered > 0
-          ? 'delivered'
-          : 'sent'
-    : receiptState(outbound ?? {})
-  const activeWorkDeliveries = actionableActive.filter((item) => item.mode !== 'awareness')
-  const allActiveWorkSteered =
-    activeWorkDeliveries.length > 0 &&
-    activeWorkDeliveries.every((item) => !needsAttention(item) && item.steeredAt !== undefined && item.readAt !== undefined)
-  const label =
-    total && allActiveWorkSteered && stage === 'read'
-      ? uiText('Steered')
-      : total && read > 0 && read < effectiveTotal
-        ? uiText('Read {0} of {1}', [read, effectiveTotal])
-        : total && read === 0 && delivered > 0 && delivered < effectiveTotal
-          ? uiText('Delivered {0} of {1}', [delivered, effectiveTotal])
-          : uiText(stateLabel[stage])
+  const present = deliveries === undefined || total > 0 || !!bot
+  const allFailed = actionableActive.length > 0 && actionableActive.every(needsAttention)
+  const stage = bot || !total ? privateStage(delivery, outbound, bot, replied)
+    : read ? 'received'
+    : delivered ? 'delivered'
+    : allFailed ? 'failed'
+    : actionableActive.some(item => item.status === 'queued') ? 'queued'
+    : 'sending'
+  const privateFailure = !deliveries && !bot && (stage === 'failed' || stage === 'interrupted')
+  const stateLabel = {
+    sending: 'Sending',
+    delivered: 'Delivered',
+    received: 'Received',
+    queued: 'Queued',
+    failed: 'Not delivered',
+    interrupted: language === 'zh-CN' ? 'Interrupted' : 'Not delivered',
+  }
+  const label = total && stage === 'received' && read < effectiveTotal
+    ? uiText('Received {0}/{1}', [read, effectiveTotal])
+    : total && stage === 'delivered'
+      ? uiText('Delivered {0}/{1}', [delivered, effectiveTotal])
+      : uiText(stateLabel[stage])
   const attention = actionableActive.filter(needsAttention).length
   const attentionLabel = attention
     ? uiText(attention === 1 ? '{0} delivery needs attention' : '{0} deliveries need attention', [attention])
     : ''
-  const triggerIcon =
-    stage === 'failed'
-      ? 'warning'
-      : stage === 'queued'
-        ? 'clock'
-        : stage === 'sent'
-          ? 'check'
-          : allActiveWorkSteered
-            ? 'arrow-up-right'
-            : 'check-all'
-  const signature = present
-    ? `${effectiveTotal}:${delivered}:${read}:${stage}:${allActiveWorkSteered ? 1 : 0}`
-    : ''
+  const triggerIcon = {
+    failed: 'warning', interrupted: 'warning', queued: 'clock',
+    sending: 'send', delivered: 'check', received: 'check-all',
+  }[stage]
+  const signature = present ? [effectiveTotal, delivered, read, stage].join(':') : ''
   const previous = useRef(signature)
   useLayoutEffect(() => {
     if (previous.current === signature) return
@@ -192,12 +184,13 @@ export function MessageReceipt({
   const retry = async (targetIds?: string[]) => {
     if (retrying || !onRetry) return
     const ids = targetIds ?? retryable.map((item) => item.employeeId)
-    if (!ids.length) return
+    if (!ids.length && !privateFailure) return
     setRetrying(true)
     if (ids.length === 1) setRetryingId(ids[0])
     setError('')
     try {
       await onRetry(ids)
+      if (privateFailure) close()
     } catch (cause) {
       setError((cause as Error).message)
     } finally {
@@ -274,8 +267,9 @@ export function MessageReceipt({
 
   const firstAttentionError = actionableActive.find((d) => needsAttention(d) && d.error)?.error
   const triggerTooltip = [
-    uiText('Message delivery details'),
+    queuePosition ? uiText('Queue position {0}', [queuePosition]) : uiText('Message delivery details'),
     attentionLabel,
+    privateFailure && delivery?.error ? uiText(delivery.error) : '',
     firstAttentionError ? uiText(deliveryError(firstAttentionError)) : '',
   ]
     .filter(Boolean)
@@ -496,6 +490,10 @@ export function MessageReceipt({
           anchor={point}
           total={total}
           outbound={outbound}
+          sentAt={sentAt}
+          privateLabel={label}
+          privateError={delivery?.error ?? bot?.error}
+          cloud={!!bot}
           deliveries={deliveries}
           retryable={retryable}
           steerable={steerable}
@@ -513,7 +511,7 @@ export function MessageReceipt({
           reassignCandidates={reassignCandidates}
           onOpenRecipient={onOpenRecipient}
           onPeekRecipient={onPeekRecipient}
-          onRetry={onRetry ? retry : undefined}
+          onRetry={onRetry && (privateFailure || total > 0) ? retry : undefined}
           onReassign={onReassign ? reassign : undefined}
           onSteer={onSteer ? steer : undefined}
           onOpenReassignMenu={(fromId, anchor) => setReassignMenu({ fromId, anchor })}

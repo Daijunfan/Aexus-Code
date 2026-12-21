@@ -1,12 +1,12 @@
 import {claudeUserSettings} from './claude-provider'
 
-export function workCodexConfig(cwd:string,permissionRoot:string,controlSocket?:string):string[] {
+export function workCodexConfig(cwd:string,permissionRoot:string,controlSockets?:string[],useDefaults=true):string[] {
   const access:Record<string,string>={}
   if(cwd!==permissionRoot)access[permissionRoot]='deny'
   access[cwd]='write'
   const table='{'+Object.entries(access).map(([key,value])=>`${JSON.stringify(key)}=${JSON.stringify(value)}`).join(',')+'}'
   // Stop AGENTS.md discovery at this employee's generated guide, before denied ancestors.
-  return ['-c','project_root_markers=[".aexus-bot"]','-c','memories.use_memories=false','-c','memories.generate_memories=false','-c','features.memories=false','-c','default_permissions="aexus-bot-work"','-c','approval_policy="never"','-c','permissions.aexus-bot-work.extends=":workspace"','-c',`permissions.aexus-bot-work.filesystem=${table}`,...(controlSocket?['-c','permissions.aexus-bot-work.network.enabled=true','-c',`permissions.aexus-bot-work.network.unix_sockets={${JSON.stringify(controlSocket)}="allow"}`]:[])]
+  return ['-c','project_root_markers=[".aexus-bot"]','-c','memories.use_memories=false','-c','memories.generate_memories=false','-c','features.memories=false',...(useDefaults?['-c','default_permissions="aexus-bot-work"','-c','approval_policy="never"']:[]),'-c','permissions.aexus-bot-work.extends=":workspace"','-c',`permissions.aexus-bot-work.filesystem=${table}`,...(controlSockets?.length?['-c','permissions.aexus-bot-work.network.enabled=true','-c',`permissions.aexus-bot-work.network.unix_sockets={${controlSockets.map(socket=>JSON.stringify(socket)+'="allow"').join(',')}}`]:[])]
 }
 
 export const CLOUD_TOOLS = ['execute','read_file','write_file','edit_file','list_files'].map(name=>'mcp__tunnel__'+name)

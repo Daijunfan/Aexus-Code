@@ -57,6 +57,7 @@ export async function openNativeAcp(context:EngineStart){
    state.ended=true;cancelApprovals(sessionId);void bridge.close().catch(()=>{})
    if(host.isOpen(sessionId))host.onEnded?.(sessionId,info.error)
   },onPermission:async request=>{
+  if(request.sessionId&&request.sessionId!==state.sessionId)return {outcome:{outcome:'cancelled'}}
   markRead();const tool=request.toolCall,coreTool=/aexus_bot_(documentation|api|discussion)/.test(tool.title??''),readOnly=['read','search','think'].includes(tool.kind??'')
   let allow=false
   if(state.running&&!state.acknowledging){
@@ -70,7 +71,8 @@ export async function openNativeAcp(context:EngineStart){
    ?(request.options.find(o=>o.kind==='allow_once')??request.options.find(o=>o.kind==='allow_always')??request.options.find(o=>String(o.kind??'').startsWith('allow')))
    :(request.options.find(o=>o.kind==='reject_once')??request.options.find(o=>o.kind==='reject_always')??request.options.find(o=>String(o.kind??'').startsWith('reject')))
   return {outcome:selected?{outcome:'selected',optionId:selected.optionId}:{outcome:'cancelled'}}
- },onUpdate:update=>{
+ },onUpdate:(update,id)=>{
+  if(id&&state.sessionId&&id!==state.sessionId)return
   if(update.sessionUpdate==='config_option_update'){settings={...settings,configOptions:update.configOptions};if(engine==='antigravity')host.rememberMeta(sessionId,{models:acpModels(engine,settings)});return}
   if(engine==='antigravity'&&update.sessionUpdate==='available_commands_update'){commands=(update.availableCommands??[]).map((command:any)=>({name:command.name,description:command.description??'',argumentHint:command.input?.hint??''}));host.rememberMeta(sessionId,{commands});return}
   if(engine==='antigravity'&&update.sessionUpdate==='usage_update'){host.rememberMeta(sessionId,{usage:update});return}
@@ -109,7 +111,7 @@ export async function openNativeAcp(context:EngineStart){
     if(engine==='deepseek'&&images.length)throw Error('DeepSeek Harness ACP does not advertise image input')
     receiptTaskId=taskId;receiptRead=false;state.running=true;state.abort=new AbortController();turnId=randomUUID();block=0;tools.clear();textSeen=false;acceptUpdates=true;host.rememberMeta(sessionId,{busy:true});host.emit('session:turn-start',{sessionId})
     state.finished=(async()=>{let error:string|undefined
-     try{const result=await client.call('session/prompt',{sessionId:state.sessionId,prompt:[{type:'text',text},...images.map(image=>({type:'image',data:image.data,mimeType:image.mimeType}))]},0);if(result.stopReason==='cancelled')throw Error('Interrupted');if(result.stopReason==='refusal')throw Error('The native engine declined this request');if(!textSeen&&!tools.size&&!state.acknowledging)throw Error(engine+' returned no assistant response')}
+     try{const result=await client.call('session/prompt',{sessionId:state.sessionId,prompt:[{type:'text',text},...images.map(image=>({type:'image',data:image.data,mimeType:image.mimeType}))]},0,()=>{if(taskId)host.emit('session:receipt',{sessionId,taskId,stage:'delivered'})});if(result.stopReason==='cancelled')throw Error('Interrupted');if(result.stopReason==='refusal')throw Error('The native engine declined this request');if(!textSeen&&!tools.size&&!state.acknowledging)throw Error(engine+' returned no assistant response')}
      catch(cause){error=client.redact((cause as Error).message)}
      finally{acceptUpdates=false;state.running=false;state.abort=undefined;cancelApprovals(sessionId);host.rememberMeta(sessionId,{busy:false});if(!closing&&!swappingClient&&!client.alive()){state.ended=true;void bridge.close().catch(()=>{});if(host.isOpen(sessionId))host.onEnded?.(sessionId,error||engine+' ACP exited unexpectedly')}else if(!closing){if(error&&host.isOpen(sessionId))host.emit('session:error',{sessionId,message:error});if(host.isOpen(sessionId)){host.emit('session:result',{sessionId,success:!error,error});host.emit('session:turn-end',{sessionId});host.dispatchQueued(state,sessionId)}}}
     })()

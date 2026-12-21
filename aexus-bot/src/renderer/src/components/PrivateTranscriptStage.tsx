@@ -1,4 +1,4 @@
-import { Fragment, memo, type MutableRefObject } from 'react'
+import { Fragment, memo, useMemo, type MutableRefObject } from 'react'
 import { PrivateMessageRow } from './MessageIdentity'
 import { UnreadDivider } from '../chat/UnreadDivider'
 import { MessageViewport, type MessageViewportHandle } from '../chat/MessageViewport'
@@ -11,6 +11,7 @@ import { replyAuthor } from '../chat/ReplyPreview'
 import type { Item, Session, Store, StoredSession } from '../../../shared/types'
 import type { MessageQuote } from '../../../shared/message-quotes'
 import { EngineMark } from './EngineMark'
+import { useReplyRead } from '../chat/useReplyRead'
 import { Turn } from '../chat/Chat'
 
 const wording = (english: string, chinese: string) => (interfaceLanguage() === 'en' ? english : chinese)
@@ -18,6 +19,7 @@ const wording = (english: string, chinese: string) => (interfaceLanguage() === '
 export type PrivateTranscriptProps = {
   transcriptRef: MutableRefObject<HTMLDivElement | null>
   viewportRef: MutableRefObject<MessageViewportHandle | null>
+  workReceiptEnabled: boolean
   messageMode: boolean
   readingKey?: string
   readingRestoring: boolean
@@ -42,6 +44,7 @@ export type PrivateTranscriptProps = {
   unreadEntry: { key?: string; id?: string }
   hiddenMessages: Record<string, { hidden?: boolean } | undefined>
   bubbleGroups: Map<string, any>
+  onRetry: (item: Extract<Item, { role: 'user' }>) => Promise<void>
   chooseReply: (item: Item, quote?: MessageQuote) => void
   authorNames: Record<string, string>
   privateIncoming?: { messageId: string; sequence: number }
@@ -49,6 +52,7 @@ export type PrivateTranscriptProps = {
 
 export const PrivateTranscript = memo(function PrivateTranscript({
   transcriptRef,
+  workReceiptEnabled,
   viewportRef,
   messageMode,
   readingKey,
@@ -74,10 +78,22 @@ export const PrivateTranscript = memo(function PrivateTranscript({
   hiddenMessages,
   bubbleGroups,
   chooseReply,
+  onRetry,
   authorNames,
   privateIncoming,
 }: PrivateTranscriptProps) {
   useI18n()
+  const queuePositions = useMemo(() => {
+    if (!messageMode || !active.pendingMessages?.length) return
+    // Direct entries and session queue items have different IDs but share FIFO order.
+    const positions = active.pendingMessages.flatMap((m, i) => m.sourceView === 'messages' ? [i + 1] : [])
+    const queued = displayItems.filter(item => item.role === 'user' && item.delivery?.state === 'queued')
+    if (queued.length !== positions.length) return
+    return new Map(queued.map((item, i) => [item.id, positions[i]]))
+  }, [messageMode, active.pendingMessages, displayItems])
+  // The workbench may remount its transcript while the conversation itself stays mounted.
+  useReplyRead(transcriptRef, employee.id, employee.lastReply,
+    workReceiptEnabled && active.items.some(item => item.id === employee.lastReply?.itemId))
   return (
     <div
       key={messageMode ? readingKey : undefined}
@@ -146,7 +162,9 @@ export const PrivateTranscript = memo(function PrivateTranscript({
                 : wording(`${active.title} is ready — tell them what to do next.`, `${active.title} 已就绪，说说接下来要做什么。`)
               : opening
                 ? wording('Connecting to the workspace…', '正在连接工作环境…')
-                : wording('Check the workspace to begin.', '检查工作目录后，就可以开始对话。')}
+                : employee.workspaceError
+                  ? wording('Check the workspace to begin.', '检查工作目录后，就可以开始对话。')
+                  : uiText(messageMode ? 'Send a message to reconnect.' : 'Offline')}
           </p>
         </div>
       )}
@@ -179,9 +197,11 @@ export const PrivateTranscript = memo(function PrivateTranscript({
             >
               <Turn
                 item={item}
+                queuePosition={queuePositions?.get(item.id)}
                 streaming={active.busy && item.role === 'assistant' && index === displayItems.length - 1}
                 bubbleGroup={messageMode ? bubbleGroups.get(item.id) : undefined}
                 onReply={messageMode ? chooseReply : undefined}
+                onRetry={messageMode ? onRetry : undefined}
                 conversationEmployee={employee.id}
                 requestAuthor={
                   item.role === 'user' && item.author?.kind === 'agent'

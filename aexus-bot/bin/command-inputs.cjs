@@ -84,6 +84,138 @@ const LEGACY_PARSE_ONLY_INPUTS = {
 }
 exports.parseJsonOrText = parseJsonOrText
 exports.parseNumberOrText = parseNumberOrText
+const RICH_PUBLISH_COMMANDS = new Set(['direct.post', 'direct.send', 'chat.post', 'chat.send'])
+exports.RICH_PUBLISH_COMMANDS = RICH_PUBLISH_COMMANDS
+exports.parseRichPublishArgs = (args) => {
+  const out = { _: [] }
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]
+    if (a.startsWith('--')) {
+      const eq = a.indexOf('=')
+      if (eq > 2) {
+        const key = a.slice(2, eq), val = a.slice(eq + 1)
+        if (key === 'image' || key === 'file') {
+          if (!val) throw new Error(`--${key} requires a file path`)
+          if (!Array.isArray(out[key])) out[key] = []
+          out[key].push(val)
+        } else {
+          out[key] = val
+        }
+        continue
+      }
+      const key = a.slice(2)
+      const next = args[i + 1]
+      if (key === 'image' || key === 'file') {
+        if (next === undefined || next.startsWith('--')) throw new Error(`--${key} requires a file path`)
+        if (!Array.isArray(out[key])) out[key] = []
+        out[key].push(next)
+        i++
+      } else if (next === undefined || next.startsWith('--')) {
+        out[key] = true
+      } else {
+        out[key] = next
+        i++
+      }
+    } else {
+      out._.push(a)
+    }
+  }
+  return out
+}
+exports.compileRichPublishArgs = (command, parsed, baseArgs, jsonArgument, generateId) => {
+  if (!RICH_PUBLISH_COMMANDS.has(command) || !parsed) return baseArgs
+  if (parsed.image !== undefined) {
+    if (baseArgs.images !== undefined && !Array.isArray(baseArgs.images)) {
+      throw new Error('--images must be a JSON array')
+    }
+    baseArgs.images = [...(baseArgs.images ?? []), ...parsed.image]
+  }
+  if (parsed.file !== undefined) {
+    if (baseArgs.files !== undefined && !Array.isArray(baseArgs.files)) {
+      throw new Error('--files must be a JSON array')
+    }
+    baseArgs.files = [...(baseArgs.files ?? []), ...parsed.file]
+  }
+  const hasGrid = parsed.grid !== undefined
+  const hasPreset = parsed.preset !== undefined
+  const hasColumns = parsed.columns !== undefined
+  const hasAspect = parsed.aspect !== undefined
+  const hasCaptions = parsed.captions !== undefined
+  const hasBlocks = parsed.blocks !== undefined
+  if (hasGrid || hasPreset || hasColumns || hasAspect || hasCaptions || hasBlocks) {
+    const readStr = (val, flag) => {
+      if (typeof val !== 'string' || !val.trim()) throw new Error(`--${flag} requires a value`)
+      return val.trim()
+    }
+    const gridVal = hasGrid ? readStr(parsed.grid, 'grid') : undefined
+    const presetVal = hasPreset ? readStr(parsed.preset, 'preset') : undefined
+    if (gridVal !== undefined && presetVal !== undefined && gridVal.toLowerCase() !== presetVal.toLowerCase()) {
+      throw new Error('Conflicting --grid and --preset options')
+    }
+    const sugarPreset = gridVal ?? presetVal
+    let sugarColumns
+    if (hasColumns) {
+      if (typeof parsed.columns !== 'string' || !/^-?\d+$/.test(parsed.columns.trim())) {
+        throw new Error('--columns must be an integer between 1 and 6')
+      }
+      sugarColumns = Number(parsed.columns.trim())
+      if (!Number.isInteger(sugarColumns) || sugarColumns < 1 || sugarColumns > 6) {
+        throw new Error('--columns must be an integer between 1 and 6')
+      }
+    }
+    const sugarAspect = hasAspect ? readStr(parsed.aspect, 'aspect') : undefined
+    let sugarCaptions
+    if (hasCaptions) {
+      if (parsed.captions === true) throw new Error('--captions requires a JSON array')
+      sugarCaptions = jsonArgument(parsed.captions)
+      if (!Array.isArray(sugarCaptions)) throw new Error('--captions must be a JSON array')
+    }
+    let sugarBlocks
+    if (hasBlocks) {
+      if (parsed.blocks === true) throw new Error('--blocks requires a JSON array')
+      sugarBlocks = jsonArgument(parsed.blocks)
+      if (!Array.isArray(sugarBlocks)) throw new Error('--blocks must be a JSON array')
+    }
+    let layout
+    if (baseArgs.layout === undefined) {
+      layout = {}
+    } else if (typeof baseArgs.layout === 'string') {
+      layout = baseArgs.layout.trim() ? { preset: baseArgs.layout.trim() } : {}
+    } else if (typeof baseArgs.layout === 'object' && baseArgs.layout !== null && !Array.isArray(baseArgs.layout)) {
+      layout = { ...baseArgs.layout }
+    } else {
+      throw new Error('--layout must be a preset string or JSON object')
+    }
+    const stylePairs = [
+      ['preset', sugarPreset],
+      ['columns', sugarColumns],
+      ['aspect', sugarAspect],
+      ['captions', sugarCaptions],
+    ]
+    if (layout.gallery !== undefined) {
+      if (!layout.gallery || typeof layout.gallery !== 'object' || Array.isArray(layout.gallery)) {
+        throw new Error('layout.gallery must be an object')
+      }
+      const gallery = { ...layout.gallery }
+      for (const [k, v] of stylePairs) {
+        if (v !== undefined && layout[k] === undefined && gallery[k] === undefined) gallery[k] = v
+      }
+      layout.gallery = gallery
+    } else {
+      for (const [k, v] of stylePairs) {
+        if (v !== undefined && layout[k] === undefined) layout[k] = v
+      }
+    }
+    if (sugarBlocks !== undefined && layout.blocks === undefined) {
+      layout.blocks = sugarBlocks
+    }
+    baseArgs.layout = layout
+  }
+  if ((command === 'direct.post' || command === 'chat.post') && baseArgs.clientMessageId === undefined) {
+    baseArgs.clientMessageId = generateId()
+  }
+  return baseArgs
+}
 exports.commandInput = (command, argv, parse, jsonArgument) => {
   const contract = Object.hasOwn(inputs, command)
     ? inputs[command]

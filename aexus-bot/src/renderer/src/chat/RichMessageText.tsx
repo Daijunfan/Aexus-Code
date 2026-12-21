@@ -1,4 +1,4 @@
-import {remarkMessageInline} from '../../../shared/message-inline-format'
+import {hasBuildApiMention,remarkMessageInline} from '../../../shared/message-inline-format'
 import {hubEntityDomain,isHubEntityUri,parseHubEntityUri} from '../../../shared/hub-entity'
 import {translate as t} from '../i18n'
 import {createContext,memo,useContext,useMemo,useRef,useState,type ComponentProps,type ReactNode} from 'react'
@@ -17,6 +17,7 @@ import {BoundedLru} from '../utils/boundedLru'
 import '../styles/rich-message-text.css'
 
 const REMARK_PLUGINS=[remarkGfm,remarkMath,remarkMessageInline]
+const PRIVATE_PLUGINS:NonNullable<Parameters<typeof Markdown>[0]['remarkPlugins']>=[remarkGfm,remarkMath,[remarkMessageInline,{buildApiMentions:true}]]
 const PLAIN_PROSE_UNSAFE=/[*_`~[\]()<>\\$#|!&\n\t+]/
 const PLAIN_PROSE_URL=/(?:https?|mailto|file|aexus|mission|mininotion):|www\./i
 const PLAIN_PROSE_LIST=/^\s*(?:\d+\.|[-])\s/
@@ -425,7 +426,9 @@ function MessagePre({node,children,...props}:ComponentProps<'pre'>&ExtraProps){
 }
 
 function MessageSpoiler({children}:ComponentProps<'span'>){const [revealed,setRevealed]=useState(false);return <span className="message-spoiler" data-revealed={revealed} role={revealed?undefined:'button'} tabIndex={revealed?undefined:0} aria-label={revealed?undefined:t('Reveal hidden text')} onClick={()=>setRevealed(true)} onKeyDown={event=>{if(!revealed&&['Enter',' '].includes(event.key)){event.preventDefault();setRevealed(true)}}}><span aria-hidden={!revealed}>{children}</span></span>}
-function MessageSpan({node,children}:ComponentProps<'span'>&ExtraProps){return node?.properties['data-message-spoiler']==='true'?<MessageSpoiler key={node?.position?.start?.offset??'spoiler'}>{children}</MessageSpoiler>:<span>{children}</span>}
+function MessageSpan({node,children}:ComponentProps<'span'>&ExtraProps){
+  if(node?.properties['data-capability']==='build-api')return <span className="mention-pill is-build-api" data-capability="build-api">{children}</span>
+  return node?.properties['data-message-spoiler']==='true'?<MessageSpoiler key={node?.position?.start?.offset??'spoiler'}>{children}</MessageSpoiler>:<span>{children}</span>}
 
 const STATIC_COMPONENTS={
   a:MessageAnchor,
@@ -440,13 +443,13 @@ const transformUrlEditor=(url:string,key:string)=>key==='href'&&(isHubEntityUri(
 const transformUrlWithInlineImages=(url:string,key:string)=>key==='src'&&isMessageImageUrl(url)?url:key==='href'&&isHubEntityUri(url)?url.trim():defaultUrlTransform(url)
 const transformUrlWithInlineImagesAndEditor=(url:string,key:string)=>key==='src'&&isMessageImageUrl(url)?url:key==='href'&&(isHubEntityUri(url)||isAllowedEditorFileUrl(url))?url.trim():defaultUrlTransform(url)
 
-const StreamingSegmentView=memo(function StreamingSegmentView({raw,offset,frozen,stateKey,images,allowEditorFiles,onOpenLink,renderImage}:{raw:string;offset:number;frozen:boolean;stateKey:string;images:boolean;allowEditorFiles:boolean;onOpenLink?:(url:string)=>void;renderImage?:(url:string,alt:string)=>ReactNode}){
+const StreamingSegmentView=memo(function StreamingSegmentView({raw,offset,frozen,stateKey,images,allowEditorFiles,buildApiMentions,onOpenLink,renderImage}:{raw:string;offset:number;frozen:boolean;stateKey:string;images:boolean;allowEditorFiles:boolean;buildApiMentions:boolean;onOpenLink?:(url:string)=>void;renderImage?:(url:string,alt:string)=>ReactNode}){
   const markdown=useMemo(()=>mathMarkdown(raw),[raw])
   const hasRenderImage=Boolean(renderImage)
   const env=useMemo<RichRenderEnv>(()=>({stateKey,baseOffset:offset,images,markdown,onOpenLink,renderImage}),[stateKey,offset,images,markdown,onOpenLink,renderImage])
   const tree=useMemo(()=>{
     const cacheableLen=markdown.length<=MAX_CACHEABLE_MARKDOWN_LENGTH
-    const cacheKey=(hasRenderImage?'1':'0')+(allowEditorFiles?'1\u0000':'0\u0000')+markdown
+    const cacheKey=(buildApiMentions?'1':'0')+(hasRenderImage?'1':'0')+(allowEditorFiles?'1\u0000':'0\u0000')+markdown
     if(cacheableLen){
       const cached=richMarkdownTreeCache.get(cacheKey)??recentTailTreeCache.get(cacheKey)
       if(cached!==undefined){
@@ -456,7 +459,7 @@ const StreamingSegmentView=memo(function StreamingSegmentView({raw,offset,frozen
     }
     perfStats.segmentParses++
     const built=Markdown({
-      remarkPlugins:REMARK_PLUGINS,
+      remarkPlugins:buildApiMentions?PRIVATE_PLUGINS:REMARK_PLUGINS,
       urlTransform:hasRenderImage?(allowEditorFiles?transformUrlWithInlineImagesAndEditor:transformUrlWithInlineImages):(allowEditorFiles?transformUrlEditor:transformUrlDefault),
       components:STATIC_COMPONENTS,
       children:markdown,
@@ -466,12 +469,12 @@ const StreamingSegmentView=memo(function StreamingSegmentView({raw,offset,frozen
       else recentTailTreeCache.set(cacheKey,built)
     }
     return built
-  },[frozen,hasRenderImage,allowEditorFiles,markdown])
+  },[frozen,hasRenderImage,allowEditorFiles,buildApiMentions,markdown])
   return <RichRenderContext.Provider value={env}>{tree}</RichRenderContext.Provider>
 })
 
 /** Shared display only: callers retain the original text for copy, save and forwarding. */
-export const RichMessageText=memo(function RichMessageText({text,className='',images=true,onOpenLink,quoteText=false,stateKey='body',streaming=false,renderImage}:{text:string;className?:string;images?:boolean;onOpenLink?:(url:string)=>void;quoteText?:boolean;stateKey?:string;streaming?:boolean;renderImage?:(url:string,alt:string)=>ReactNode}){
+export const RichMessageText=memo(function RichMessageText({text,className='',images=true,onOpenLink,quoteText=false,stateKey='body',streaming=false,buildApiMentions=false,renderImage}:{text:string;buildApiMentions?:boolean;className?:string;images?:boolean;onOpenLink?:(url:string)=>void;quoteText?:boolean;stateKey?:string;streaming?:boolean;renderImage?:(url:string,alt:string)=>ReactNode}){
   const host=useHostRuntime()
   const allowEditorFiles=Boolean(host.callbacks.onOpenFileInEditor)
   const splitCursorRef=useRef<StreamSplitCursor|null>(null)
@@ -479,7 +482,7 @@ export const RichMessageText=memo(function RichMessageText({text,className='',im
   const hadStreamingRef=useRef(false)
 
   const trimmed=text.trim()
-  const isPlainProse=!renderImage&&!streaming&&trimmed.length>0&&!PLAIN_PROSE_UNSAFE.test(trimmed)&&!PLAIN_PROSE_URL.test(trimmed)&&!PLAIN_PROSE_LIST.test(trimmed)
+  const isPlainProse=!renderImage&&!streaming&&trimmed.length>0&&!(buildApiMentions&&hasBuildApiMention(trimmed))&&!PLAIN_PROSE_UNSAFE.test(trimmed)&&!PLAIN_PROSE_URL.test(trimmed)&&!PLAIN_PROSE_LIST.test(trimmed)
 
   const streamingSegments=useMemo(()=>{
     if(!streaming)return null
@@ -515,7 +518,7 @@ export const RichMessageText=memo(function RichMessageText({text,className='',im
   const renderedTree=useMemo(()=>{
     if(isPlainProse||useSegmentedView)return null
     const canCache=markdown.length<=MAX_CACHEABLE_MARKDOWN_LENGTH
-    const cacheKey=(hasRenderImage?'1':'0')+(allowEditorFiles?'1\u0000':'0\u0000')+markdown
+    const cacheKey=(buildApiMentions?'1':'0')+(hasRenderImage?'1':'0')+(allowEditorFiles?'1\u0000':'0\u0000')+markdown
     if(canCache){
       const cached=richMarkdownTreeCache.get(cacheKey)??recentTailTreeCache.get(cacheKey)
       if(cached!==undefined){
@@ -525,14 +528,14 @@ export const RichMessageText=memo(function RichMessageText({text,className='',im
     }
     perfStats.fullParses++
     const tree=Markdown({
-      remarkPlugins:REMARK_PLUGINS,
+      remarkPlugins:buildApiMentions?PRIVATE_PLUGINS:REMARK_PLUGINS,
       urlTransform:hasRenderImage?(allowEditorFiles?transformUrlWithInlineImagesAndEditor:transformUrlWithInlineImages):(allowEditorFiles?transformUrlEditor:transformUrlDefault),
       components:STATIC_COMPONENTS,
       children:markdown,
     })
     if(canCache)richMarkdownTreeCache.set(cacheKey,tree)
     return tree
-  },[isPlainProse,useSegmentedView,hasRenderImage,allowEditorFiles,markdown])
+  },[isPlainProse,useSegmentedView,hasRenderImage,allowEditorFiles,buildApiMentions,markdown])
 
   if(isPlainProse){
     return <div className={'rich-message-text markdown '+className} data-quote-text={quoteText||undefined}><p>{trimmed}</p></div>
@@ -550,6 +553,7 @@ export const RichMessageText=memo(function RichMessageText({text,className='',im
             stateKey={stateKey}
             images={images}
             allowEditorFiles={allowEditorFiles}
+            buildApiMentions={buildApiMentions}
             onOpenLink={onOpenLink}
             renderImage={renderImage}
           />

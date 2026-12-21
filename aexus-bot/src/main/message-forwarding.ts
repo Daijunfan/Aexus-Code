@@ -1,3 +1,4 @@
+import {remapMessageLayout,type MessageLayoutBlock} from '../shared/message-layout'
 import {remapMessageImages} from '../shared/message-inline-images'
 import {requireGroupExport} from './group-history'
 import {isAppAdministrator} from './application-authority'
@@ -72,16 +73,24 @@ export async function forwardMessages(args:Record<string,any>,call:(command:stri
   selected.push(found)
  }
  const attachments=args.textOnly?[]:selected.flatMap(message=>[...message.images.map(path=>({path,kind:'image' as const})),...(message.files??[])].map(file=>({...file,from:{...(message.conversation.startsWith('employee:')?{employee:message.conversation.slice(9)}:message.conversation.startsWith('channel:')?{channel:message.conversation.slice(8)}:{group:message.conversation.slice(6)}),path:file.path}})))
- let imageOffset=0
- const text=[args.comment?.trim(),...selected.map(message=>{const body=remapMessageImages(message.text,args.textOnly?null:imageOffset,message.layout);imageOffset+=message.images.length;return `Forwarded from ${message.author} · ${message.conversationTitle}\n${body||(message.files?.length?message.files.map(file=>file.name).join(', '):'Photo')}`})].filter(Boolean).join('\n\n——\n\n')
- const forwardedLayout=!args.textOnly&&selected.length===1&&selected[0].layout?(()=>{
-  const src=selected[0],base=src.layout!
-  if(base.blocks?.length){
-   const header=[args.comment?.trim(),`Forwarded from ${src.author} · ${src.conversationTitle}`].filter(Boolean).join('\n\n')
-   return {...base,blocks:[{kind:'text' as const,text:header},...base.blocks]}
+ let imageOffset=0,fileOffset=0
+ const blocks:MessageLayoutBlock[]=[]
+ const rich=!args.textOnly&&selected.some(message=>message.layout?.blocks?.length)
+ const text=[args.comment?.trim(),...selected.map(message=>{
+  const header='Forwarded from '+message.author+' · '+message.conversationTitle
+  const body=remapMessageImages(message.text,args.textOnly?null:imageOffset,message.layout)
+  if(rich){
+   const layout=remapMessageLayout(message.layout,imageOffset,fileOffset)
+   blocks.push({kind:'text',text:[!blocks.length&&args.comment?.trim(),header].filter(Boolean).join('\n\n')})
+   if(layout?.blocks)blocks.push(...layout.blocks)
+   else if(body)blocks.push({kind:'text',text:body})
   }
-  return base
- })():undefined
+  imageOffset+=message.images.length
+  fileOffset+=message.files?.length??0
+  return header+'\n'+(body||(message.files?.length?message.files.map(file=>file.name).join(', '):'Photo'))
+ })].filter(Boolean).join('\n\n——\n\n')
+ const single=!args.textOnly&&selected.length===1?selected[0].layout:undefined
+ const forwardedLayout=rich?{...single,blocks}:single
  if(kind==='group'&&text.length>64000)throw Error('The forwarded group message exceeds 64000 characters. Select fewer messages.')
  const receipt:Receipt={author:requestContext().principal,fingerprint,status:'preparing',stage:'copying',to:args.to,count:selected.length,downstreamKey:'forward:'+createHash('sha256').update(args.clientMessageId).digest('hex'),createdAt:Date.now()};save(key,receipt)
  let accepted=false

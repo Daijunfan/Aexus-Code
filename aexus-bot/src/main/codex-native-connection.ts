@@ -20,6 +20,7 @@ import { employeeInstructions } from './plugins/documents'
 import { createJsonlRequestMap, protocolLines, safeWriteJsonLine } from './protocol-lines'
 import { remoteAgentBin } from './remote-agent-access'
 import { spawnRemoteAgent } from './remote-agent-process'
+import { buildAccess, buildRunDirectory } from './build-api'
 import { workCodexConfig } from './scope'
 import { readStoreReadOnly } from './store'
 import { closeWorkerProcesses } from './worker-processes'
@@ -156,20 +157,22 @@ export async function connect(binary: string, initial: Args): Promise<NativeConn
           ? await openCodexExecutor({ ...args.remote, cliBin: remoteAgentBin(args.employeeId) })
           : undefined
       initial.signal.throwIfAborted()
-      // Permit only the authenticated application socket while retaining read-only files.
-      const controlFlags =
-        localControl && args.sandbox !== 'danger-full-access'
-          ? [
-              ...(!args.workRoot ? ['-c', 'default_permissions="aexus-bot-readonly"'] : []),
-              '-c',
-              'permissions.aexus-bot-readonly.extends=":read-only"',
-              '-c',
-              'permissions.aexus-bot-readonly.network.enabled=true',
-              '-c',
-              `permissions.aexus-bot-readonly.network.unix_sockets={${JSON.stringify(SOCKET_PATH)}="allow"}`,
-            ]
-          : []
+      // Register both profiles up front so permission changes can reuse the native connection.
+      const sockets = [SOCKET_PATH]
+      // Include the run directory for windows opened after app-server starts.
+      if (localControl && args.buildApiGranted) sockets.push(buildRunDirectory(), ...buildAccess().sockets)
+      const controlFlags = localControl ? ['readonly', 'workspace'].flatMap(name => {
+        const profile = 'permissions.aexus-bot-' + name
+        return [
+          '-c', profile + '.extends=":' + (name === 'readonly' ? 'read-only' : 'workspace') + '"',
+          '-c', profile + '.network.enabled=true',
+          '-c', profile + '.network.unix_sockets={' + sockets.map(socket => JSON.stringify(socket) + '="allow"').join(',') + '}',
+        ]
+      }) : []
       const flags = [
+        // Codex requires a default for named profiles. workCodexConfig supplies its own when active.
+        ...(localControl && (!args.workRoot || args.sandbox === 'danger-full-access')
+          ? ['-c', 'default_permissions=":read-only"'] : []),
         ...controlFlags,
         ...(!args.nativeWorker && args.model ? ['-c', `model=${JSON.stringify(args.model)}`] : []),
         ...(!args.nativeWorker && args.effort
@@ -197,8 +200,8 @@ export async function connect(binary: string, initial: Args): Promise<NativeConn
             [
               ...(args.remote
                 ? nativeExecutionConfig()
-                : args.workRoot && args.sandbox !== 'danger-full-access'
-                  ? workCodexConfig(args.cwd, args.permissionRoot ?? args.workRoot, localControl ? SOCKET_PATH : undefined)
+                : args.workRoot
+                  ? workCodexConfig(args.cwd, args.permissionRoot ?? args.workRoot, localControl ? sockets : undefined, args.sandbox !== 'danger-full-access')
                   : []),
               ...flags,
               ...(!args.nativeWorker ? ['--disable', 'multi_agent'] : []),
@@ -376,7 +379,9 @@ export async function connect(binary: string, initial: Args): Promise<NativeConn
               ? 'aexus-bot-work'
               : localControl && args.sandbox === 'read-only'
                 ? 'aexus-bot-readonly'
-                : undefined
+                : localControl && args.buildApiGranted && args.sandbox === 'workspace-write'
+                  ? 'aexus-bot-workspace'
+                  : undefined
           const policy = permissionProfile
             ? { permissions: permissionProfile }
             : {

@@ -27,13 +27,13 @@ try{
  const keepFile=path.join(a.cwd,'keep-me.txt');fs.writeFileSync(keepFile,'ASSIGNED_WORKSPACE_FILE')
  const aToken=await f.token(a.id),otherToken=await f.token(other.id),secToken=await f.token(secretary.id)
 
- // 1. Private upload (default scope) goes strictly to Mac-local direct/uploads, never cwd/.agents-attachments.
+ // 1. Private upload (default scope) goes to the employee workspace uploads directory, never cwd/.agents-attachments.
  const shotPath=await upload('employee:'+a.id,'shot.png',png)
  const notesPath=await upload('employee:'+a.id,'notes.txt',noteBytes)
- assert.ok(shotPath.startsWith('@direct-upload/'),shotPath)
- assert.ok(notesPath.startsWith('@direct-upload/'),notesPath)
+ assert.equal(shotPath,'uploads/shot.png')
+ assert.equal(notesPath,'uploads/notes.txt')
  assert.equal(fs.existsSync(path.join(a.cwd,'.agents-attachments')),false,'private upload must not touch cwd/.agents-attachments')
- assert.ok(fs.readdirSync(path.join(f.env.AEXUS_BOT_HOME,'direct','uploads',a.id)).length===2)
+ assert.deepEqual(fs.readFileSync(path.join(a.cwd,shotPath)),png)
 
  // Work upload (scope:'work') continues staging into cwd/.agents-attachments for Team workbench.
  const workStage=await upload('employee:'+a.id,'work-spec.txt',Buffer.from('Team spec'),'work')
@@ -66,7 +66,7 @@ try{
  assert.equal(stats.workspaceDecoupled,true)
  assert.equal(stats.messageCount,2)
  assert.equal(stats.fileCount,2)
- assert.ok(stats.mediaBytes>0&&stats.uploadStagingBytes>0&&stats.ledgerBytes>0)
+ assert.ok(stats.mediaBytes>0&&stats.uploadStagingBytes===0&&stats.ledgerBytes>0)
 
  // Explicit conversation.download copies from Mac-local storage into workspace on demand.
  const dl=await rpc('conversation.download',{...notesEntry.download.args,clientRequestId:'agent-explicit-copy-1'},aToken)
@@ -89,18 +89,18 @@ try{
  await page.getByRole('button',{name:'Enter workspace',exact:true}).click()
  await expect(page.locator('.message-view')).toBeVisible()
 
- await rpc('settings.set',{theme:'white',viewAppearance:{messages:{theme:'white'},plan:{theme:'white'}}})
+ await rpc('settings.set',{theme:'white'})
  await page.getByRole('button',{name:'Message Aster',exact:true}).click()
  await expect(page.locator('.message-conversation .transcript')).toContainText('Received both private attachments.')
 
  // Folder icon replaced by agent-conversation + Private files and history button visible.
  await expect(page.locator('.message-thread-actions .codicon-folder-opened')).toHaveCount(0)
- await expect(page.getByRole('button',{name:'Agent conversation',exact:true}).locator('.codicon-agent-conversation svg')).toBeVisible()
+ await expect(page.getByRole('button',{name:'Open Workbench',exact:true}).locator('.codicon-agent-conversation svg')).toBeVisible()
  await expect(page.getByRole('button',{name:'Private files and history',exact:true}).locator('.codicon-file-text svg')).toBeVisible()
  await page.screenshot({animations:'disabled',path:path.join(out,'private-header.png')})
 
  // Clicking Agent conversation embeds workbench directly inside MessageView while sidebar stays visible.
- await page.getByRole('button',{name:'Agent conversation',exact:true}).click()
+ await page.getByRole('button',{name:'Open Workbench',exact:true}).click()
  await expect(page.locator('.message-view .message-sidebar')).toBeVisible()
  await expect(page.locator('.message-stage .conversation-layer.message-agent-conversation .employee-workbench')).toBeVisible()
  await page.screenshot({animations:'disabled',path:path.join(out,'embedded-agent-conversation.png')})
@@ -110,7 +110,7 @@ try{
  // Open Private files and history -> search -> Clear files only -> verify keep-me.txt & text messages survive.
  await page.getByRole('button',{name:'Private files and history',exact:true}).click()
  const library=page.locator('.message-library')
- await expect(library.locator('.private-storage-banner')).toContainText('Mac-local private storage')
+ await expect(library.locator('.private-storage-banner')).toContainText('Local private storage')
  await expect(library.locator('[data-private-file]')).toHaveCount(2)
  await page.screenshot({animations:'disabled',path:path.join(out,'private-files-library.png')})
 
@@ -134,6 +134,7 @@ try{
  assert.equal(afterFilesClear.fileCount,0)
  assert.equal(afterFilesClear.mediaBytes,0)
  assert.equal(afterFilesClear.uploadStagingBytes,0)
+ assert.deepEqual(fs.readFileSync(path.join(a.cwd,notesPath)),noteBytes)
  assert.equal(fs.readFileSync(keepFile,'utf8'),'ASSIGNED_WORKSPACE_FILE')
  assert.deepEqual((await rpc('session.transcript',{employee:a.id})).items,transcriptBefore.items)
 
@@ -143,7 +144,7 @@ try{
  await idle(a.id)
  const transcriptBeforeAllClear=await rpc('session.transcript',{employee:a.id})
  await rpc('settings.set',{language:'zh-CN'})
- await expect(library.locator('.private-storage-banner')).toContainText('Mac 本机私聊存储')
+ await expect(library.locator('.private-storage-banner')).toContainText('本地私密存储')
  await library.getByRole('button',{name:'清空私聊记录…',exact:true}).click()
  const zhDialog=page.getByRole('dialog',{name:'清空私聊记录',exact:true})
  await expect(zhDialog).toContainText('不会受到任何影响')
@@ -156,6 +157,7 @@ try{
  assert.equal(afterAllClear.fileCount,0)
  assert.equal(afterAllClear.mediaBytes,0)
  assert.equal(fs.existsSync(keepFile),true)
+ assert.deepEqual(fs.readFileSync(path.join(a.cwd,notesPath)),noteBytes)
  assert.equal(fs.readFileSync(keepFile,'utf8'),'ASSIGNED_WORKSPACE_FILE')
  assert.deepEqual((await rpc('session.transcript',{employee:a.id})).items,transcriptBeforeAllClear.items)
 
@@ -165,7 +167,7 @@ try{
  assert.equal(secRes.workspaceUntouched,true)
 
  assert.deepEqual(errors,[])
- console.log('PASS private storage decoupling: Mac-local uploads/media, agent inspection APIs, embedded Agent conversation, private file search, and safe file/history clear leaving workspace untouched')
+ console.log('PASS private storage decoupling: workspace uploads and Mac-local snapshots, agent inspection APIs, embedded Agent conversation, private file search, and safe file/history clear leaving workspace untouched')
 }catch(error){
  await page?.screenshot({path:path.join(out,'failure.png')}).catch(()=>{})
  throw error

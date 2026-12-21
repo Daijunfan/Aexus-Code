@@ -1,5 +1,5 @@
 import path from 'node:path'
-import { childEnv, STRIPPED_SECRET_ENV_PATTERNS } from './exec'
+import { isAgentBin, buildEnvKey, childEnv, STRIPPED_SECRET_ENV_PATTERNS } from './exec'
 
 /** Non-secret engine profile directory / mode config keys needed by Graphical Worker subprocesses. */
 const ALLOWED_WORKER_RUNTIME_CONFIG_KEYS = new Set<string>([
@@ -20,7 +20,6 @@ const STRIPPED_WORKER_CONTROLLER_KEYS = new Set<string>([
 ])
 
 const STRIPPED_NON_SDK_KEYS = new Set<string>([
-  'ELECTRON_RUN_AS_NODE',
   'CLAUDE_CODE_ENTRYPOINT',
 ])
 
@@ -29,8 +28,8 @@ const STRIPPED_NON_SDK_KEYS = new Set<string>([
  * strips all Core tokens (`AGENTS_*`, `AEXUS_*`), ADE/Build host variables
  * (`AEXUS_ADE_*`, `ADE_*`), and all provider/cloud/SCM secrets.
  */
-export function nativeWorkerEnv(base?: NodeJS.ProcessEnv, sdk = false): NodeJS.ProcessEnv {
-  const source = base ? ('PATH' in base ? base : { ...childEnv(), ...base }) : childEnv()
+export function nativeWorkerEnv(base?: NodeJS.ProcessEnv, sdk = false, { allowBuildApi = false } = {}): NodeJS.ProcessEnv {
+  const source = base?.PATH !== undefined ? base : { ...childEnv(undefined, undefined, undefined, { allowBuildApi }), ...base }
   const env: NodeJS.ProcessEnv = { ...source }
 
   for (const key of Object.keys(env)) {
@@ -38,7 +37,8 @@ export function nativeWorkerEnv(base?: NodeJS.ProcessEnv, sdk = false): NodeJS.P
       delete env[key]
       continue
     }
-    if (STRIPPED_WORKER_CONTROLLER_KEYS.has(key) || (!sdk && STRIPPED_NON_SDK_KEYS.has(key))) {
+    if (allowBuildApi && (buildEnvKey(key) || key === 'AEXUS_BOT_EMPLOYEE')) continue
+    if (key === 'ELECTRON_RUN_AS_NODE' || STRIPPED_WORKER_CONTROLLER_KEYS.has(key) || (!sdk && STRIPPED_NON_SDK_KEYS.has(key))) {
       delete env[key]
       continue
     }
@@ -56,7 +56,7 @@ export function nativeWorkerEnv(base?: NodeJS.ProcessEnv, sdk = false): NodeJS.P
   if (env.PATH) {
     env.PATH = env.PATH.split(path.delimiter)
       .filter(
-        (part) =>
+        (part) => isAgentBin(part) ? allowBuildApi :
           !/(^|[/\\])\.aexus-bot([/\\]|$)|[/\\]\.aexus-bot[/\\](cli|agent-access)([/\\]|$)/i.test(
             part,
           ),

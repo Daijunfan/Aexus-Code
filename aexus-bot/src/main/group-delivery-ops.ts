@@ -1,5 +1,6 @@
 import {validateApiArguments} from './api-contract'
 import {groupMessagePolicy} from '../shared/group-collaboration'
+import {workspaceForMember} from './conversation-workspaces'
 import {sharedUploadNotice} from '../shared/conversation-workspaces'
 import {SingleFlight} from './single-flight'
 import {nextDelivery,routeRecipients,type DeliveryPatch} from './delivery'
@@ -128,7 +129,7 @@ export function chatTaskPrompt(
   ...(message.checklistId?{interactive:{command:'chat.checklist-get',args:{id:group.id,checklistId:message.checklistId},updateCommand:'chat.checklist-check'}}:{}),
   addressedTo,directlyAddressed:addressedTo.includes(employeeId),acknowledgment,...workReplyMeta,
   ...(reassignMeta?{reassignment:reassignMeta}:{}),...(reply?{replyTo:message.replyTo,reply}:{}),
- })+'\n'+text+(delivery?.reassignNote?`\n[Handoff note]: ${delivery.reassignNote}`:'')
+ })+'\n'+sharedUploadNotice(text,message.attachments,message.attachments?.length?workspaceForMember('group:'+group.id,employeeId).root:undefined)+(delivery?.reassignNote?`\n[Handoff note]: ${delivery.reassignNote}`:'')
 }
 
 const sending=new SingleFlight<ChatMessage>()
@@ -168,7 +169,7 @@ export function routeChatMessage(
    concurrency:3,
    scope:target=>({delegation:delegations.get(target.employeeId)??{requestedBy:message.author,requestId:caller.requestId,credentialHash:caller.credentialHash,groupNotice:{...context,employeeId:target.employeeId}}}),
    validate:(id,delegation)=>{validateDelegation(delegation,id);chatTaskPrompt(context,id,delegation,message.text)},
-   input:()=>({text:sharedUploadNotice(message.text,message.attachments)}),
+   input:()=>({text:message.text}),
    ...(mode==='steer'?{
     steer:async(id,delegation,input)=>{
      const {canSteerGroupMember,steerChatMessage}=await import('./sessions')

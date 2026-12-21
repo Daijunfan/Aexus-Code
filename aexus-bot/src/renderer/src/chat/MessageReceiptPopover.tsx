@@ -3,7 +3,7 @@ import { retryableChatDelivery, steerableChatDelivery, type ChatDelivery } from 
 import type { OutboundReceipt } from '../../../shared/types'
 import { Icon } from '../components/Icon'
 import { MessageMenu } from '../components/MessageMenu'
-import { translate as uiText } from '../i18n'
+import { interfaceLanguage, translate as uiText } from '../i18n'
 import { formatMessageClock, formatMessageDateTime } from '../message-time'
 
 export type DeliveryMemberInfo = {
@@ -53,17 +53,18 @@ export const deliveryError = (error: string) =>
     ? 'The member was running a scheduled task when delivery was attempted. Retry after it finishes.'
     : error
 
-export function ReceiptTimes({ deliveredAt, readAt }: { deliveredAt?: number; readAt?: number }) {
+export function ReceiptTimes({ sentAt, deliveredAt, readAt, cloud }: { sentAt?: number; cloud?: boolean; deliveredAt?: number; readAt?: number }) {
   return (
     <span className="message-receipt-times">
       {(
         [
+          ['Sent', sentAt, ''],
           ['Delivered', deliveredAt, 'Not yet delivered'],
-          ['Read', readAt, 'Not yet read'],
+          ['Received', readAt, 'Not yet received'],
         ] as const
-      ).map(([label, value, pending]) => (
+      ).map(([label, value, pending]) => value === undefined && (!pending || cloud) ? null : (
         <span key={label}>
-          <span>{uiText(label)}</span>
+          <span>{label === 'Sent' && interfaceLanguage() === 'zh-CN' ? '发送' : uiText(label)}</span>
           {value === undefined ? (
             <small>{uiText(pending)}</small>
           ) : (
@@ -159,6 +160,10 @@ export function MessageReceiptPopover({
   anchor,
   total,
   outbound,
+  sentAt,
+  privateLabel,
+  privateError,
+  cloud,
   deliveries,
   retryable,
   steerable,
@@ -186,6 +191,10 @@ export function MessageReceiptPopover({
   anchor: AnchorPoint
   total: number
   outbound?: OutboundReceipt
+  sentAt?: number
+  privateLabel: string
+  privateError?: string
+  cloud: boolean
   deliveries?: ChatDelivery[]
   retryable: ChatDelivery[]
   steerable: ChatDelivery[]
@@ -251,7 +260,9 @@ export function MessageReceiptPopover({
             const rowRetryTitle = delivery.error
               ? `${uiText('Retry failed')} · ${uiText(deliveryError(delivery.error))}`
               : uiText('Retry failed')
-            const hasRead = delivery.readAt !== undefined
+            const state = delivery.readAt !== undefined ? 'received' : isFailed ? 'failed'
+              : delivery.deliveredAt !== undefined ? 'delivered' : delivery.status === 'queued' ? 'queued' : 'sending'
+            const status = { received: 'Received', failed: 'Failed', delivered: 'Delivered', queued: interfaceLanguage() === 'zh-CN' ? 'Queue' : 'Queued', sending: 'Sending' }[state]
             return (
               <li
                 key={delivery.employeeId}
@@ -273,14 +284,14 @@ export function MessageReceiptPopover({
                     <span>{name}</span>
                     {available && <Icon name="arrow-up-right" />}
                   </button>
-                  <span data-receipt-state={handedOff ? 'reassigned' : hasRead ? 'read' : 'unread'}>
-                    <Icon name={handedOff ? 'arrow-swap' : hasRead ? 'check-all' : 'circle-outline'} />
+                  <span data-receipt-state={handedOff ? 'reassigned' : state}>
+                    <Icon name={handedOff ? 'arrow-swap' : state === 'received' ? 'check-all' : deliveryIcon(delivery)} />
                     {handedOff
                       ? uiText('Reassigned to {0}', [memberInfo(delivery.reassignedTo!).title])
-                      : uiText(hasRead ? 'Read' : 'Unread')}
+                      : uiText(status)}
                   </span>
                 </div>
-                <ReceiptTimes deliveredAt={delivery.deliveredAt} readAt={delivery.readAt} />
+                <ReceiptTimes sentAt={sentAt} deliveredAt={delivery.deliveredAt} readAt={delivery.readAt} />
                 <div className="message-receipt-task">
                   <span>{uiText(delivery.mode === 'awareness' ? 'Context only' : 'Task status')}</span>
                   {(delivery.mode !== 'awareness' ||
@@ -383,11 +394,11 @@ export function MessageReceiptPopover({
           })}
         </ul>
       ) : (
-        outbound && (
-          <div className="message-receipt-private">
-            <ReceiptTimes deliveredAt={outbound.deliveredAt} readAt={outbound.readAt} />
-          </div>
-        )
+        <div className="message-receipt-private">
+          <strong>{privateLabel}</strong>
+          <ReceiptTimes sentAt={sentAt} deliveredAt={outbound?.deliveredAt} readAt={outbound?.readAt} cloud={cloud} />
+          {privateError && <p className="message-receipt-error" role="alert">{uiText(privateError)}</p>}
+        </div>
       )}
       {onSteer && steerable.length > 0 && (
         <footer className="message-receipt-recovery">
@@ -407,21 +418,19 @@ export function MessageReceiptPopover({
           </button>
         </footer>
       )}
-      {onRetry && retryable.length > 0 && (
+      {onRetry && (!total || retryable.length > 0) && (
         <footer className="message-receipt-recovery">
-          <p>
-            {uiText(
-              'Retry only recipients who have not received this message. Existing replies and tasks stay intact.',
-            )}
-          </p>
+          {total > 0 && (
+            <p>{uiText('Retry only recipients who have not received this message. Existing replies and tasks stay intact.')}</p>
+          )}
           {error && (
             <p role="alert" className="message-receipt-error">
               {uiText(error)}
             </p>
           )}
-          <button type="button" data-receipt-retry-all="true" disabled={retrying} onClick={() => void onRetry()}>
+          <button type="button" data-receipt-retry-all={total ? true : undefined} disabled={retrying} aria-busy={retrying} onClick={() => void onRetry()}>
             <Icon name={retrying ? 'loading' : 'refresh'} />
-            {uiText(retrying ? 'Retrying…' : 'Retry undelivered')}
+            {uiText(retrying ? 'Retrying…' : total ? 'Retry undelivered' : 'Retry')}
           </button>
         </footer>
       )}

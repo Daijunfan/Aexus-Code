@@ -1,7 +1,9 @@
 import {isAppAdministrator} from './application-authority'
 import {attachmentPaths,attachmentInfo} from '../shared/message-attachments'
 import {DIRECT_ATTACHMENT_PREFIX,DIRECT_UPLOAD_PREFIX} from '../shared/direct-messages'
-import {directFileEndpoint,directUploadEndpoint} from './direct-messages'
+import {buildAttachedWorkspaceNotice} from '../shared/conversation-workspaces'
+import {buildGrantPrompt} from './build-api'
+import {directFileEndpoint,directUploadEndpoint,dispatchDirectInput,readDirectStateReadOnly} from './direct-messages'
 import {employeeSettings,nativeSessionRefs,type MessageReply,type EffortLevel,type ModelInfo,type SlashCommand,type ImageInput,type EmployeeKind,type NativeOrigin,type Session,type StoredSession} from '../shared/types'
 import type {MessageQuote} from '../shared/message-quotes'
 import {ENGINE_DEFINITIONS,isEngine,isNativeAcp,assertEngineWorkspace} from '../shared/engines'
@@ -33,7 +35,7 @@ import {activeModel,mergeCommands,engineCommands} from '../shared/engine-command
 import {type SandboxMode} from './codex'
 import {deepSeekProvider,deepSeekModel,deepSeekEffort,type DeepSeekProvider} from './claude-provider'
 import {prepareWorkspacePlugins} from './plugins/runtime'
-import {patchSession,readStoreReadOnly} from './store'
+import {patchSession,readStoreReadOnly,transactStore} from './store'
 import {catalogReadOnly as chatCatalog} from './chat-group-store'
 import {conversation,forget,restoreTranscript,saveTranscript,resolveMessageReply} from './transcripts'
 import {approvalsFor,cancelApprovals} from './approvals'
@@ -64,6 +66,8 @@ export const sanitizeTaskForProjection = sanitizePublicCurrentTask
 export type Engine = import('../shared/engines').EngineId
 
 export type Live = {
+  buildApiGrantedAtSpawn?:boolean
+  buildApiContextInjected?:boolean
   driver:EngineDriver; driverSendInProgress?:boolean; privateSend?:PrivateSendAttempt
   privateInitialization?:boolean; acknowledging?:boolean; bootstrapInstructions?:string
   pendingInstructions?:PendingInstructions; pendingClonedContext?:PendingClonedContext
@@ -250,7 +254,7 @@ async function startSessionInner(args: StartArgs = {}, owner?: string): Promise<
     const existing = [...live.entries()].find(([, s]) => s.cardId === card!.id)
     if(existing){
       const alive=!existing[1].ended&&existing[1].driver.isAlive?.()!==false
-      if(alive&&existing[1].engine===card.engine&&existing[1].kind===(card.kind??'worker')&&JSON.stringify(existing[1].remote??null)===JSON.stringify(executionEmployee(checkStore,card).remote))return {sessionId:existing[0],cwd:existing[1].remote?.directory??existing[1].cwd,engine:existing[1].engine}
+      if(alive&&(isSessionQueueing(card.id)||!!existing[1].buildApiGrantedAtSpawn===!!card.buildApiGranted)&&existing[1].engine===card.engine&&existing[1].kind===(card.kind??'worker')&&JSON.stringify(existing[1].remote??null)===JSON.stringify(executionEmployee(checkStore,card).remote))return {sessionId:existing[0],cwd:existing[1].remote?.directory??existing[1].cwd,engine:existing[1].engine}
       await closeSession(existing[0])
     }
     assertEmployeeControl(card.id, owner)
@@ -339,6 +343,18 @@ function invokeDriverSend(s:Live,sessionId:string,prompt:string,images:ImageInpu
 const queuedPrivateSends=new Map<string,PrivateSendAttempt>()
 const reopeningPrivateQueueIds=new Map<string,Set<string>>()
 export function privateSendQueued(employeeId:string,queueId:string){return Boolean(reopeningPrivateQueueIds.get(employeeId)?.has(queueId))||[...live.values()].some(state=>state.cardId===employeeId&&(state.pendingMessages?.some(message=>message.id===queueId)||state.privateSend?.queueId===queueId))}
+export function grantBuildApi(employeeId:string){
+  if(requestContext().principal.kind!=='operator')throw Error('Only the operator can grant Build API access')
+  const current=readStoreReadOnly().sessions.find(card=>card.id===employeeId)
+  if(current?.buildApiGranted)return
+  transactStore(store=>{
+    const card=store.sessions.find(card=>card.id===employeeId&&!card.deleting)
+    if(!card)throw Error('Employee no longer exists')
+    card.buildApiGranted=true
+    card.buildApiGrantedAt??=Date.now()
+  })
+  emit('session:changed',{sessionId:findLiveByCardId(employeeId)?.id??employeeId,cardId:employeeId})
+}
 export function isSessionQueueing(employeeId:string){return taskOwners.has(employeeId)||[...live.values()].some(state=>state.cardId===employeeId&&(state.running||state.acknowledging||state.queueDispatching||!!state.pendingMessages?.length))}
 function interruptQueuedPrivateSend(id:string,reason:string){const attempt=queuedPrivateSends.get(id);try{attempt?.interrupted(reason)}catch(error){return error}finally{queuedPrivateSends.delete(id)}}
 
@@ -391,7 +407,7 @@ export function evictEndedSession(id:string,reason?:string){
     set.delete(queueId)
     if(set.size===0)reopeningPrivateQueueIds.delete(s.cardId)
   }
-  emit('session:closed',{sessionId:id,cardId:s.cardId,...(activeTaskId?{taskId:activeTaskId}:{})})
+  emit('session:closed',{sessionId:id,cardId:s.cardId,message:errorMsg,...(activeTaskId?{taskId:activeTaskId}:{})})
   forget(id);live.delete(id);nativeInputs.delete(id);info.delete(id)
   const closePromise=trackCardSessionTeardown(s.cardId,s.driver)
   if(!pending.length)return
@@ -422,6 +438,11 @@ export function evictEndedSession(id:string,reason?:string){
 function dispatchQueued(s:Live,id:string){
   if(!live.has(id)||taskOwners.has(s.cardId)||s.running||s.acknowledging||s.queueDispatching||(s.steeringInFlight??0)>0||!s.pendingMessages?.length)return
   if(s.ended||s.driver.isAlive?.()===false){evictEndedSession(id);return}
+  if(!!s.buildApiGrantedAtSpawn!==!!readStoreReadOnly().sessions.find(card=>card.id===s.cardId)?.buildApiGranted){
+    // Reopen with the new process identity, retaining queued sends and their receipt bindings.
+    evictEndedSession(id)
+    return
+  }
   s.queueDispatching=true
   const next=s.pendingMessages.shift()!,privateSend=queuedPrivateSends.get(next.id);queuedPrivateSends.delete(next.id);rememberMeta(id,{pendingMessages:[...s.pendingMessages]})
   void sendMessage(id,next.text,undefined,next.images,next.delegation,next.chat,next.replyTo,next.replyQuote,next.crossReply,next.files,privateSend,next.sourceView).then(sent=>{if(!sent){privateSend?.interrupted('Private message preparation was interrupted. It was not replayed.');updateChatDelivery(s.cardId,next.chat,{status:'interrupted',error:'Message preparation was interrupted'})}}).catch(error=>{try{privateSend?.failed(error)}catch(saveError){emit('session:error',{sessionId:id,message:String(saveError)})};updateChatDelivery(s.cardId,next.chat,{status:'failed',error:String(error)});if(!next.delegation?.groupNotice&&!next.delegation?.channelNotice)emit('session:error',{sessionId:id,message:String(error)})}).finally(()=>{s.queueDispatching=false;if(!s.running)queueMicrotask(()=>dispatchQueued(s,id))})
@@ -436,7 +457,7 @@ export function enqueueMessage(id:string,text:string,images:string[]=[],delegati
   const s=require_(id);assertNotRemoving(s.cardId);assertEmployeeReady(s.cardId)
   if(!Array.isArray(images)||images.some(p=>typeof p!=='string'))throw new Error('images 必须是工作目录内的图片路径数组')
   filePaths=attachmentPaths(filePaths)
-  if(!text.trim()&&!images.length&&!filePaths.length)throw new Error('Message cannot be empty')
+  if(!chat&&!text.trim()&&!images.length&&!filePaths.length)throw new Error('Message cannot be empty')
   delegation??=delegationFor(s.cardId);validateDelegation(delegation,s.cardId)
   const notice=isGroupNotice(delegation,chat,s.cardId)
   if(!notice&&!privateSend?.directMessageId)authorizeSlash(text,s.cardId,delegation)
@@ -555,11 +576,18 @@ export async function steerMessage(id:string,text:string,sourceView?:MessageSour
   if(s.preparingInput)throw new Error('Recipient is preparing attachments')
   if(s.acknowledging)throw Error('Wait for group acknowledgment, or queue this message instead.')
   if(!s.running||!text.trim())throw new Error('请在任务运行时追加非空指令')
-  const engineText=messageSourcePrompt(sourceView,text)
+  const grants=directMessageId?readDirectStateReadOnly(s.cardId).entries.find(entry=>entry.id===directMessageId)?.capabilityGrants:undefined
+  const inject=s.buildApiGrantedAtSpawn&&(!s.buildApiContextInjected||grants?.includes('build-api'))
+  const engineText=messageSourcePrompt(sourceView,inject?buildGrantPrompt()+'\n\n'+text:text)
   const prepared=employeeContextPrompt(s,engineText,s.currentTask?.messageId,{includeClonedContext:false})
-  await s.driver.steer(prepared.text)
+  const taskId=directMessageId?newSessionId():undefined
+  if(directMessageId&&taskId)dispatchDirectInput(s.cardId,directMessageId,taskId)
+  await s.driver.steer(prepared.text,taskId)
+  if(inject)s.buildApiContextInjected=true
   if(prepared.pending)confirmEmployeeContext(s,prepared.pending)
-  emit('session:user',{sessionId:id,text,author:requestContext().principal,...(sourceView?{sourceView}:{})});broadcast('session:input-context',{sessionId:id,context:nativeInputContext(s,engineText,directMessageId,sourceView??null)});return true
+  emit('session:user',{sessionId:id,taskId,text,...(grants?{capabilityGrants:grants}:{}),author:requestContext().principal,...(sourceView?{sourceView}:{})})
+  if(taskId)emit('session:receipt',{sessionId:id,taskId,stage:'read'})
+  broadcast('session:input-context',{sessionId:id,context:nativeInputContext(s,engineText,directMessageId,sourceView??null)});return true
 }
 export async function backgroundProcesses(id:string,processId?:string,stop=false){
   const s=require_(id);if(stop)assertEmployeeControl(s.cardId)
@@ -617,6 +645,10 @@ export async function sendMessage(sessionId: string, text: string, owner?: strin
   const nativeControl=!chat&&!privateSend?.directMessageId&&(s.engine==='claude'&&text.startsWith('/')||s.engine==='codex'&&/^\/(compact|review)(?:\s|$)/.test(text)||s.engine==='antigravity'&&!!sessionInfo(sessionId)?.commands?.some(command=>command.name===text.match(/^\/([^\s]+)/)?.[1]))
   sourceView=messageSourceView(sourceView)
   const store=readStoreReadOnly() as import('../shared/types').Store, card=executionEmployee(store,store.sessions.find(c=>c.id===s.cardId)!)
+  if(!!s.buildApiGrantedAtSpawn!==!!card.buildApiGranted&&!isSessionQueueing(s.cardId)){
+    const reopened=await startSession({cardId:s.cardId,delegation},owner)
+    return sendMessage(reopened.sessionId,text,owner,imagePaths,delegation,chat,replyTo,replyQuote,crossReply,filePaths,privateSend,sourceView)
+  }
   if(s.kind==='cloud-native-worker'&&JSON.stringify(cloudNativeTarget(card).origin)!==JSON.stringify(s.nativeOrigin))throw new Error('云主机身份已变化；不会在本机或其他云主机执行')
   if(card.engine!==s.engine)throw new Error('引擎配置已变更，请重新打开会话')
   if(JSON.stringify(card.remote??null)!==JSON.stringify(s.remote??null))throw new Error('云主机配置已变更，请重新打开会话')
@@ -624,7 +656,7 @@ export async function sendMessage(sessionId: string, text: string, owner?: strin
   if(cwd!==s.cwd) throw new Error('工作空间已变更，请重新打开员工会话')
   if(!Array.isArray(imagePaths)||imagePaths.some(p=>typeof p!=='string'))throw new Error('images 必须是工作目录内的图片路径数组')
   filePaths=attachmentPaths(filePaths)
-  if (!text.trim()&&!imagePaths.length&&!filePaths.length) throw new Error('Message cannot be empty')
+  if (!chat&&!text.trim()&&!imagePaths.length&&!filePaths.length) throw new Error('Message cannot be empty')
   if (s.running||s.acknowledging) throw new Error('Session is busy; wait for completion or interrupt it first')
   if(!s.privateInitialization&&card.initialization?.nativeBindId)patchSession(card.id,{initialization:{...card.initialization,nativeBindId:undefined}})
   if(!privateSend?.directMessageId&&replyTo!==undefined&&text.startsWith('/'))throw Error('Replies require a regular message, not a slash command')
@@ -634,11 +666,12 @@ export async function sendMessage(sessionId: string, text: string, owner?: strin
   if(!privateSend?.directMessageId&&!chat&&text.startsWith('/')&&await runSessionCommand(commandHost,sessionId,text,owner,delegation,sourceView))return true
   if(privateSend)s.privateSend=privateSend
   try{
-  let images:ImageInput[]=[]
-  const files:import('../shared/message-attachments').MessageAttachment[]=[]
+  const direct=privateSend?.directMessageId?readDirectStateReadOnly(card.id).entries.find(entry=>entry.id===privateSend.directMessageId):undefined
+  const modalities=activeModel(sessionInfo(sessionId)?.models??[],s.model)?.inputModalities
+  const supportsNativeImages=s.engine!=='opencode'&&ENGINE_DEFINITIONS[s.engine].capabilities.images&&(!modalities||modalities.includes('image'))
+  const images:ImageInput[]=[]
+  const attachments=direct?.attachments.slice()??[]
   if(imagePaths.length||filePaths.length){
-    const modalities=activeModel(sessionInfo(sessionId)?.models??[],s.model)?.inputModalities
-    if(imagePaths.length&&modalities&&!modalities.includes('image'))throw new Error('当前模型不支持图片输入')
     const readInputAttachment=async(filePath:string,op:'read-image'|'copy-info')=>{
       if(filePath.startsWith(DIRECT_UPLOAD_PREFIX)||filePath.startsWith(DIRECT_ATTACHMENT_PREFIX)){
         const end=filePath.startsWith(DIRECT_UPLOAD_PREFIX)?directUploadEndpoint(card.id,filePath):directFileEndpoint(card.id,filePath)
@@ -648,7 +681,14 @@ export async function sendMessage(sessionId: string, text: string, owner?: strin
       return card.remote?await remoteFiles(card.id,card.remote,op,{path:filePath}):workspaceFiles(cwd,op,{path:filePath})
     }
     const cancel=new AbortController();s.abort=cancel;s.preparingInput=true;s.running=true;rememberMeta(sessionId,{busy:true})
-    try{for(const image of imagePaths)images.push(await readInputAttachment(image,'read-image') as ImageInput);for(const path of filePaths){const info=await readInputAttachment(path,'copy-info');files.push(attachmentInfo(path,info))}}
+    try{
+      if(!direct){
+        for(const path of imagePaths)attachments.push(attachmentInfo(path,await readInputAttachment(path,'copy-info'),'image'))
+        for(const path of filePaths)attachments.push(attachmentInfo(path,await readInputAttachment(path,'copy-info')))
+      }
+      imagePaths=attachments.filter(file=>file.kind==='image').map(file=>file.path)
+      if(supportsNativeImages)for(const image of imagePaths)images.push(await readInputAttachment(image,'read-image') as ImageInput)
+    }
     finally{s.preparingInput=false;s.running=false;s.abort=undefined;rememberMeta(sessionId,{busy:false})}
     if(cancel.signal.aborted||!live.has(sessionId)){
       if(privateSend?.queueId){
@@ -662,10 +702,10 @@ export async function sendMessage(sessionId: string, text: string, owner?: strin
   if(s.remote)await prepareRemoteAgentAccess(card.id,s.remote)
   validateDelegation(delegation,s.cardId)
   const replyText=reply?'[Reply to a previous message in this conversation]\n'+JSON.stringify(reply)+'\n\n[Current user request]\n'+text:text
-  const workspaceAttachments=files.filter(file=>!file.path.startsWith(DIRECT_UPLOAD_PREFIX)&&!file.path.startsWith(DIRECT_ATTACHMENT_PREFIX))
-  const privateAttachments=files.filter(file=>file.path.startsWith(DIRECT_UPLOAD_PREFIX)||file.path.startsWith(DIRECT_ATTACHMENT_PREFIX))
-  let attachmentText=replyText
-  if(workspaceAttachments.length)attachmentText+='\n\n[Attached files in this employee workspace]\n'+JSON.stringify(workspaceAttachments)+'\nRead these files when relevant; attaching a file does not execute it.'
+  const files=attachments.filter(file=>file.kind==='file')
+  const privateAttachments=attachments.filter(file=>!file.workspacePath&&(file.path.startsWith(DIRECT_UPLOAD_PREFIX)||file.path.startsWith(DIRECT_ATTACHMENT_PREFIX)))
+  const workspaceNotice=buildAttachedWorkspaceNotice({workspaceRoot:cwd,attachments:attachments.filter(file=>!privateAttachments.includes(file)),mode:supportsNativeImages?'native':'workspace-path-only'})
+  let attachmentText=[replyText,workspaceNotice].filter(Boolean).join('\n\n')
   if(privateAttachments.length)attachmentText+='\n\n[Attached files in Mac-local private chat storage]\n'+JSON.stringify(privateAttachments)+'\nInspect with workspace.read / workspace.image, direct.files, or copy to your workspace with conversation.download.'
   const acceptedDelegation=delegation
   const acknowledgmentText=chatTaskPrompt(chat,s.cardId,acceptedDelegation,attachmentText,true)
@@ -684,6 +724,8 @@ export async function sendMessage(sessionId: string, text: string, owner?: strin
         if(notice&&!policy.acknowledged)throw Error('Group acknowledgment is required before work can begin')
       }
       if(notice){finishNotice('completed');return}
+      const grant=card.buildApiGranted===true&&!nativeControl&&!s.privateInitialization&&(!s.buildApiContextInjected||direct?.capabilityGrants?.includes('build-api'))
+      if(grant)attachmentText=buildGrantPrompt()+'\n\n'+attachmentText
       const engineText=nativeControl?text:!chat&&!s.privateInitialization&&!privateTurns.has(sessionId)?messageSourcePrompt(sourceView,attachmentText):chatTaskPrompt(chat,s.cardId,acceptedDelegation,attachmentText)
       s.bootstrapInstructions=bootstrap
       const closePublication=chat?openDiscussionTool(s,chat):undefined
@@ -695,12 +737,13 @@ export async function sendMessage(sessionId: string, text: string, owner?: strin
       privateSend?.dispatching(taskId!)
       try{
         invokeDriverSend(s,sessionId,prepared.text,images,taskId,()=>{
-          if(!notice)emit('session:user',{sessionId,taskId,text,images:imagePaths,...(files.length?{files}:{}),author:acceptedDelegation.requestedBy,...(sourceView?{sourceView}:{}),...(reply?{reply}:{})})
+          if(!notice)emit('session:user',{sessionId,taskId,text,images:imagePaths,...(direct?.capabilityGrants?{capabilityGrants:direct.capabilityGrants}:{}),...(files.length?{files}:{}),author:acceptedDelegation.requestedBy,...(sourceView?{sourceView}:{}),...(reply?{reply}:{})})
         })
       }catch(error){
         s.pendingInstructions=undefined;s.pendingClonedContext=undefined;s.clonedTurnHadOutput=false;s.clonedTurnNativeBefore=undefined;closePublication?.();throw error
       }
-      if(chat){const now=Date.now();updateChatDelivery(s.cardId,chat,{status:'running',sessionId,taskId,deliveredAt:now,readAt:now})}
+      if(grant)s.buildApiContextInjected=true
+      if(chat)updateChatDelivery(s.cardId,chat,{status:'running',sessionId,taskId})
       if(closePublication)void s.driver.whenIdle().then(closePublication,closePublication)
       privateSend?.accepted(taskId!)
     }catch(error){
@@ -736,6 +779,7 @@ export async function sendMessage(sessionId: string, text: string, owner?: strin
   }finally{if(privateSend&&s.privateSend===privateSend)delete s.privateSend}
   }catch(error){
     if(privateSend?.queueId){
+      if(privateSend.directMessageId&&privateSend.phase==='queued')markPreDispatchSendError(error)
       try{privateSend.failed(error)}catch(saveError){emit('session:error',{sessionId,message:String(saveError)})}
     }
     throw error

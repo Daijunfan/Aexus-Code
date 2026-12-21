@@ -67,7 +67,7 @@ export function useMentionPicker(input:RefObject<HTMLTextAreaElement|null>,value
   if(openStateRef.current){close();return}
   openMenu()
  },[close,openMenu])
- return {open:!!range||manual,active:!!range,query:range?.query.toLocaleLowerCase()??'',index,setIndex,close,openMenu,sync,consume,toggle,
+ return {range,open:!!range||manual,active:!!range,query:range?.query.toLocaleLowerCase()??'',index,setIndex,close,openMenu,sync,consume,toggle,
   inputProps:{
    onSelect:(event:{currentTarget:HTMLTextAreaElement})=>sync(event.currentTarget),
    onCompositionStart:()=>{composing.current=true;close()},

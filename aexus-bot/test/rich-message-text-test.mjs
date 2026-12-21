@@ -25,7 +25,7 @@ const source=[
 const quoteSource='Lead **precise phrase** before $E=mc^2$. After the formula, **another precise phrase**.\n\nBracket \\(a+b=c\\), then **a bounded final quote**.'
 const chatsMath=[
  'Inline $E=mc^2$ and **\\(a^2+b^2=c^2\\)**.','',
- '$$\\Delta T \\approx 0.004\\ ^\\circ\\text{C}$$ The explanation stays visible.','',
+ '$$','\\Delta T \\approx 0.004\\ ^\\circ\\text{C}','$$','','The explanation stays visible.','',
  '\\[','\\frac{1}{2}','\\]','',
  'Cost $5 and $10. '+tick+'literal $x$ and \\(y\\)'+tick
 ].join('\n')
@@ -34,14 +34,14 @@ const styles=[...fs.readFileSync(path.join(renderer,'main.tsx'),'utf8').matchAll
 let browser
 try{
  const contents=[
+  styles, // Establish the same layer order as main.tsx before component styles.
   "import React,{useRef,useState} from 'react';import {createRoot} from 'react-dom/client';",
   "import {BlockView} from './chat/Chat';import {RichMessageText,mathMarkdown} from './chat/RichMessageText';",
-  "import {WebAiMarkdown} from './components/chats/WebAiMarkdown';",
   "import {MessageActions} from './chat/MessageActions';import {QuoteSelection} from './chat/QuoteSelection';",
   "import {replyAuthor} from './chat/ReplyPreview';",
   "import {ChannelNewsCard} from './components/ChannelNewsCard';",
   "import {highlightQuote} from './chat/quoteTextRange';import {quoteText,validateQuote} from '../../shared/message-quotes';",
-  "import {setInterfaceLanguage} from './i18n';setInterfaceLanguage('en');",styles,
+  "import {setInterfaceLanguage} from './i18n';setInterfaceLanguage('en');",
   'const source='+JSON.stringify(source)+',quoteSource='+JSON.stringify(quoteSource)+';',
   'const chatsMath='+JSON.stringify(chatsMath)+',incompleteFormula='+JSON.stringify(incompleteFormula)+';',
   'const post={id:"news-fixture",channelId:"channel-fixture",sourceId:"source-fixture",externalId:"item",plugin:"x",sourceName:"Fixture author",title:"Scientific article",body:source,url:"https://example.com/article",publishedAt:Date.now(),media:[],saved:false};window.fixturePost=post;',
@@ -54,8 +54,10 @@ try{
   '<section id="news"><h2>Channel article</h2><ChannelNewsCard post={news} onAuthor={()=>{}} onChanged={value=>window.newsChanges.push(value)}/></section>',
   '<section data-chat-item="quote"><BlockView block={{kind:"text",text:quoteSource}} english/></section>',
   '<section id="json"><BlockView block={{kind:"text",text:JSON.stringify({answer:42,formula:"$x$"})}} english/></section>',
-  '<section id="chats-math"><WebAiMarkdown text={chatsMath}/></section>',
-  '<section id="chats-math-stream"><WebAiMarkdown text={math} streaming/></section>',
+  '<section id="private-mentions"><RichMessageText buildApiMentions text="@Build-API"/><RichMessageText buildApiMentions text="请用 @Build-API 检查"/><RichMessageText buildApiMentions text="**Use** @Build-API"/><RichMessageText buildApiMentions streaming text="Now @Build-API"/></section>',
+  '<section id="ordinary-mentions"><RichMessageText text="@Build-API"/><RichMessageText text="**Use** @Build-API"/><RichMessageText streaming text="Now @Build-API"/><RichMessageText buildApiMentions text="mail@Build-API"/></section>',
+  '<section id="chats-math"><RichMessageText text={chatsMath}/></section>',
+  '<section id="chats-math-stream"><RichMessageText text={math} streaming/></section>',
   '<QuoteSelection container={container} messages={[{id:"quote",source:quoteSource}]} onQuote={(id,quote)=>window.quotes.push({id,quote})}/>',
   '</main>}createRoot(document.getElementById("root")).render(<Fixture/>);'
  ].join('\n')
@@ -66,10 +68,17 @@ try{
  await page.route('https://rich-fixture.test/',route=>route.fulfill({contentType:'text/html',body:'<html data-theme="violet"><body><div id="root"></div></body></html>'}))
  await page.route('https://evil.invalid/**',route=>{external.push(route.request().url());return route.abort()})
  await page.goto('https://rich-fixture.test/')
- await page.evaluate(()=>{window.calls=[];window.quotes=[];window.copies=[];window.newsChanges=[];window.agents={call:async(cmd,args)=>{window.calls.push({cmd,args});return cmd==='channel.save'?{...window.fixturePost,saved:args.saved}:cmd==='channel.image'?{mimeType:'image/png',data:'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a0JkAAAAASUVORK5CYII='}:{}},onEvent:()=>()=>{}};Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async text=>window.copies.push(text)}})})
+ await page.evaluate(()=>{window.calls=[];window.quotes=[];window.copies=[];window.newsChanges=[];window.agents={openExternal:async url=>window.calls.push({cmd:'external.open',args:{url}}),call:async(cmd,args)=>{window.calls.push({cmd,args});return cmd==='channel.save'?{...window.fixturePost,saved:args.saved}:cmd==='channel.image'?{mimeType:'image/png',data:'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a0JkAAAAASUVORK5CYII='}:{}},onEvent:()=>()=>{}};Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async text=>window.copies.push(text)}})})
  await page.addStyleTag({content:fs.readFileSync(path.join(temp,'app.css'),'utf8')+'\nbody{margin:0;overflow:auto}.fixture{padding:20px;max-width:960px;margin:auto;display:grid;gap:18px}.fixture>section{min-width:0;padding:18px;background:white;border:1px solid var(--border);border-radius:14px}.fixture .message-conversation{overflow:visible;display:block}.fixture .turn{width:100%;max-width:100%;margin:0}.fixture .group-message{max-width:100%;margin:0}.fixture .message-actions{position:static;opacity:1;pointer-events:auto}.fixture h2{margin:0 0 12px}'})
  await page.addScriptTag({content:fs.readFileSync(path.join(temp,'app.js'),'utf8')})
  await page.evaluate(()=>document.fonts.ready)
+ const mentions=page.locator('#private-mentions .mention-pill.is-build-api[data-capability="build-api"]')
+ await expect(mentions).toHaveText(Array(4).fill('@Build-API'))
+ await expect(page.locator('#ordinary-mentions .mention-pill')).toHaveCount(0)
+ await expect(mentions.first()).toHaveCSS('color','rgb(37, 99, 235)')
+ await page.evaluate(()=>document.documentElement.dataset.theme='black')
+ await expect(mentions.first()).toHaveCSS('color','rgb(96, 165, 250)')
+ await page.evaluate(()=>document.documentElement.dataset.theme='violet')
  assert.deepEqual(await page.evaluate(()=>window.replyLabels('en')),['Aster','Recorded original name','You','Former teammate','Original sender','Aster','Kira'])
  assert.deepEqual(await page.evaluate(()=>window.replyLabels('zh-CN')),['Aster','Recorded original name','我','原成员','原发送者','Aster','Kira'])
  const privateRow=page.locator('[data-chat-item="private"]'),quoteRow=page.locator('[data-chat-item="quote"]')

@@ -21,10 +21,11 @@ import { ConversationNoticeBadge } from '../ConversationNotice'
 import { GroupChecklistCard, GroupPollCard } from '../GroupCards'
 import { Icon } from '../Icon'
 import { MessageAuthorAvatar, resolveChannelPublisherFallback } from '../MessageIdentity'
+import type { DisplayMessage } from './useGroupHistoryActions'
 import { MessageCheckbox } from '../MessageSelectionBar'
 
 export type GroupMessageRowProps = {
-  message: ChatMessage
+  message: DisplayMessage
   group: ChatGroupView
   propStore?: Store
   conversation: string
@@ -37,6 +38,7 @@ export type GroupMessageRowProps = {
     state?: 'idle' | 'working' | 'responding'
   }) => ReactNode
   renderBotRowNotice?: (message: ChatMessage) => ReactNode
+  botReplied?: boolean
   isBotReplyFlag: boolean
   bubbleGroup?: BubbleGroup
   hidden: boolean
@@ -84,6 +86,7 @@ export const GroupMessageRow = memo(function GroupMessageRow({
   botAuthorName,
   renderBotAuthorAvatar,
   renderBotRowNotice,
+  botReplied,
   isBotReplyFlag,
   bubbleGroup,
   hidden,
@@ -319,19 +322,23 @@ export const GroupMessageRow = memo(function GroupMessageRow({
               <MessageRichBody
                 group={group.id}
                 text={message.text}
-                paths={imagePaths}
+                paths={message.pendingAttachments?.images ?? imagePaths}
+                files={message.deletedAt ? undefined : fileAttachments}
                 layout={message.layout}
                 dimensions={imageDimensions}
                 messageId={message.id}
               />
             )}
+            {message.pendingAttachments?.files?.map(path => (
+              <MessageFile key={path} conversation={conversation} file={{ path }} />
+            ))}
             {!message.deletedAt && !!message.visualCards?.length && (
               <MessageVisualCards cards={message.visualCards} group={group.id} messageId={message.id} />
             )}
             {!message.deletedAt && (message.pollId || message.checklistId || message.questionId) && (
               <MessageImages group={group.id} paths={allImagePaths} messageId={message.id} caption={message.text} />
             )}
-            {!message.deletedAt &&
+            {!message.deletedAt && (message.pollId || message.checklistId || message.questionId) &&
               fileAttachments.map((file) => (
                 <MessageFile messageId={message.id} key={file.path} conversation={conversation} file={file} />
               ))}
@@ -358,6 +365,9 @@ export const GroupMessageRow = memo(function GroupMessageRow({
                 {formatMessageClock(message.createdAt)}
               </time>
               <MessageReceipt
+                sentAt={message.createdAt}
+                bot={botMode && !isBotReplyFlag ? message.bot : undefined}
+                replied={botReplied}
                 deliveries={message.deliveries}
                 members={deliveryMembers}
                 messageTopicId={message.topicId ?? 'general'}

@@ -13,6 +13,8 @@ export function patchSession(
     const at = store.sessions.findIndex((s) => s.id === id)
     if (at < 0) {
       const card = { ...(patch as StoredSession), id }
+      delete card.buildApiGranted
+      delete card.buildApiGrantedAt
       store.sessions.push(card)
       store.lastEmployeeTemplate = {
         engine: card.engine,
@@ -43,6 +45,8 @@ export function patchSession(
         managementRole: previous.managementRole,
         createdBy: previous.createdBy,
         accessMode: previous.accessMode,
+        buildApiGranted: previous.buildApiGranted,
+        buildApiGrantedAt: previous.buildApiGrantedAt,
         deleting: previous.deleting,
       }
       const computedNativeRefs = nativeSessionRefs({

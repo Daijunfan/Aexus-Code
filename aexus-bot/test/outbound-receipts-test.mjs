@@ -6,6 +6,7 @@ import assert from 'node:assert/strict'
 import {execFile} from 'node:child_process'
 import {promisify} from 'node:util'
 import {build} from 'esbuild'
+import {writeNativeProfiles} from './fixtures/native-profiles.mjs'
 import {fixtureCore} from './fixtures/headless-core.mjs'
 const root=path.resolve(import.meta.dirname,'..'),temp=fs.mkdtempSync(path.join(os.tmpdir(),'ac-outbound-receipts-')),run=promisify(execFile),entry=path.join(temp,'daemon.cjs')
 fs.symlinkSync(path.join(root,'node_modules'),path.join(temp,'node_modules'),'dir')
@@ -17,20 +18,21 @@ try{
 
  const codex=path.join(temp,'codex.cjs'),processFixture=path.join(temp,'process.cjs'),claude=path.join(temp,'claude.mjs')
  let codexSource=fs.readFileSync(path.join(root,'test/fixtures/initialization-codex.cjs'),'utf8')
- codexSource=codexSource.replace("note(hidden?'initializing':'user',{thread,turn,text,cwd,model:p.model})", "note(hidden?'initializing':'user',{thread,turn,text,cwd,model:p.model});if(text.includes('REJECT_RECEIPT')){send({id:request.id,error:{code:-32000,message:'Native rejected input'}});return}")
+ codexSource=codexSource.replace("note(hidden?'initializing':'user',hidden?input:{thread,turn,text,cwd,model:p.model})", "note(hidden?'initializing':'user',hidden?input:{thread,turn,text,cwd,model:p.model});if(text.includes('REJECT_RECEIPT')){send({id:request.id,error:{code:-32000,message:'Native rejected input'}});return}")
  codexSource=codexSource.replace("event('turn/started',{threadId:thread,turn:{id:turn}})", "event('turn/started',{threadId:thread,turn:{id:turn}});if(text.includes('WRONG_TURN'))event('item/agentMessage/delta',{threadId:thread,turnId:'unrelated-turn',itemId:'other',delta:'Unrelated native turn'})")
  fs.writeFileSync(codex,codexSource,{mode:0o755})
  let processSource=fs.readFileSync(path.join(root,'test/fixtures/process-adapter.cjs'),'utf8')
  processSource=processSource.replace("if(text.includes('HOLD_FIXTURE'))return", "if(text.includes('HOLD_RECEIPT')){timer=setInterval(()=>{if(fs.existsSync(path.join(process.env.AC_INIT_FIXTURE,process.env.AEXUS_BOT_EMPLOYEE+'.receipt-release')))finish('Received and processed')},20);return};if(text.includes('HOLD_FIXTURE'))return")
  fs.writeFileSync(processFixture,processSource,{mode:0o755})
  fs.writeFileSync(claude,`import fs from 'node:fs';import path from 'node:path';import {randomUUID} from 'node:crypto';
+ export const createSdkMcpServer=cfg=>cfg,tool=(name,description,schema,handler)=>({name,description,schema,handler});
  export function query({prompt,options}){
   let closed=false,interrupted=false;const sessionId=randomUUID(),employee=options.env?.AEXUS_BOT_EMPLOYEE??'catalog';
   const q=(async function*(){yield {type:'system',subtype:'init',session_id:sessionId,model:'fixture-claude',slash_commands:[]};for await(const input of prompt){if(closed)return;interrupted=false;const text=typeof input.message.content==='string'?input.message.content:input.message.content.map(part=>part.text??'').join(''),uuid=input.uuid;fs.writeFileSync(path.join(process.env.AC_INIT_FIXTURE,employee+'.native-input.json'),JSON.stringify({uuid,text}));yield {type:'user',isReplay:true,uuid,session_id:sessionId,parent_tool_use_id:null,message:input.message};
    if(text.includes('FAIL_RECEIPT')){yield {type:'assistant',uuid:randomUUID(),session_id:sessionId,parent_tool_use_id:null,user_message_uuid:uuid,error:'authentication_failed',message:{content:[{type:'text',text:'Synthetic API error'}]}};yield {type:'result',subtype:'error_during_execution',is_error:true,errors:['Synthetic API error'],session_id:sessionId,user_message_uuid:uuid};continue}
    if(text.includes('WRONG_UUID'))yield {type:'assistant',uuid:randomUUID(),session_id:sessionId,parent_tool_use_id:null,user_message_uuid:randomUUID(),message:{content:[{type:'text',text:'Unrelated native input'}]}};
    if(text.includes('HOLD_RECEIPT'))while(!closed&&!interrupted&&!fs.existsSync(path.join(process.env.AC_INIT_FIXTURE,employee+'.receipt-release')))await new Promise(resolve=>setTimeout(resolve,20));if(closed)return;
-   if(!interrupted){yield {type:'stream_event',uuid:randomUUID(),session_id:sessionId,parent_tool_use_id:null,user_message_uuid:uuid,user_message_uuids:[uuid],event:{type:'message_start',message:{id:randomUUID(),role:'assistant',content:[]}}};yield {type:'assistant',uuid:randomUUID(),session_id:sessionId,parent_tool_use_id:null,user_message_uuid:uuid,message:{content:[{type:'text',text:'Received and processed'}]}}}
+   if(!interrupted){yield {type:'stream_event',uuid:randomUUID(),session_id:sessionId,parent_tool_use_id:null,...(text.includes('NO_UUID')?{}:{user_message_uuid:uuid,user_message_uuids:[uuid]}),event:{type:'message_start',message:{id:randomUUID(),role:'assistant',content:[]}}};yield {type:'assistant',uuid:randomUUID(),session_id:sessionId,parent_tool_use_id:null,...(text.includes('NO_UUID')?{}:{user_message_uuid:uuid}),message:{content:[{type:'text',text:'Received and processed'}]}}}
    yield {type:'result',subtype:interrupted?'error_during_execution':'success',is_error:interrupted,errors:interrupted?['Interrupted']:[],session_id:sessionId,user_message_uuid:uuid};
   }})();Object.assign(q,{supportedCommands:async()=>[],supportedModels:async()=>[{value:'fixture-claude',displayName:'Fixture'}],close:()=>{closed=true},interrupt:async()=>{interrupted=true},setModel:async()=>{},setPermissionMode:async()=>{},setMaxThinkingTokens:async()=>{},applyFlagSettings:async()=>{}});return q
  }
@@ -40,10 +42,10 @@ try{
  const rpc=async(cmd,args={})=>{const result=await f.request(null,cmd,args);assert.ok(result.ok,result.error);return result.data}
  const item=async(employee,taskId)=>(await rpc('session.transcript',{employee})).items.find(value=>value.role==='user'&&value.outbound?.taskId===taskId)
  const idle=employee=>f.until(async()=>!(await f.status(employee)).busy,'turn completes')
- await f.cli('group','add','Receipt Studio');const saved=[]
+ writeNativeProfiles(f.env,{engines:['cline','pi']})
+ const saved=[]
  for(const engine of ['codex','cline','pi','claude']){
-  if(['cline','pi'].includes(engine))await rpc('engine.configure',{engine,patch:{apiKey:'fixture-key-not-real'}})
-  const card=await rpc('card.create',{title:engine,group:'Receipt Studio',engine,model:engine==='codex'?'gpt-6-luna':engine==='claude'?'fixture-claude':'deepseek-flash'}),release=path.join(f.control,card.id+'.receipt-release'),hold=path.join(f.control,card.id+'.hold-user'),stream=path.join(f.control,card.id+'.stream.txt')
+  const card=await rpc('card.create',{title:engine,engine,model:engine==='codex'?'gpt-6-luna':engine==='claude'?'fixture-claude':'deepseek-flash'}),release=path.join(f.control,card.id+'.receipt-release'),hold=path.join(f.control,card.id+'.hold-user'),stream=path.join(f.control,card.id+'.stream.txt')
   if(engine==='codex')fs.writeFileSync(hold,'')
   const sent=await rpc('session.send',{employee:card.id,text:engine==='codex'?'WRONG_TURN HOLD_RECEIPT':engine==='claude'?'WRONG_UUID HOLD_RECEIPT':'HOLD_RECEIPT'})
   await f.until(async()=>!!await item(card.id,sent.messageId),'outgoing task is persisted')
@@ -61,6 +63,10 @@ try{
   if(['codex','cline'].includes(engine))assert.equal(failedItem.outbound.deliveredAt,undefined)
   else assert.ok(failedItem.outbound.deliveredAt,'native acceptance may precede a later failure')
   assert.deepEqual((await item(card.id,sent.messageId)).outbound,processed.outbound)
+  if(engine==='claude'){
+   const implicit=await rpc('session.send',{employee:card.id,text:'NO_UUID'});await idle(card.id)
+   assert.ok((await item(card.id,implicit.messageId)).outbound.readAt,'active Claude stream without UUID is real intake')
+  }
   saved.push({employee:card.id,taskId:sent.messageId,receipt:processed.outbound})
   console.log('PASS '+engine+' exact outgoing receipt correlation and error boundary')
  }

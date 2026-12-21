@@ -67,6 +67,7 @@ const BOTTOM_OBSTACLE_SELECTOR = [
   '.group-reply-preview',
   '.composer-reply-bar',
   '.group-mention-menu',
+  '.private-mention-menu',
   '.slash-palette',
   '.native-composer-options',
 ].join(', ');

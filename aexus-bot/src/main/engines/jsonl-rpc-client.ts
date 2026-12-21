@@ -70,7 +70,7 @@ export type JsonlRpcClient={
   alive:()=>boolean
   isClosed:()=>boolean
   redact:(text:string)=>string
-  call:(method:string,params?:Record<string,unknown>,timeout?:number)=>Promise<any>
+  call:(method:string,params?:Record<string,unknown>,timeout?:number,onSubmitted?:()=>void)=>Promise<any>
   notify:(method:string,params?:Record<string,unknown>)=>void
   tryNotify:(method:string,params?:Record<string,unknown>)=>boolean
   sendRaw:(payload:unknown)=>void
@@ -126,7 +126,7 @@ const defaultJsonRpcCodec:JsonlRpcCodec<number>={
   }
 }
 
-export function acpMessageHandler(handlers:{onUpdate?:(update:any)=>void;onPermission?:(request:AcpPermission)=>Promise<any>}){
+export function acpMessageHandler(handlers:{onUpdate?:(update:any,sessionId?:string)=>void;onPermission?:(request:AcpPermission)=>Promise<any>}){
   return (message:any,helpers:JsonlRpcMessageHelpers)=>{
     const safeSend=(payload:unknown)=>{
       if(helpers.trySendRaw){helpers.trySendRaw(payload);return}
@@ -142,7 +142,7 @@ export function acpMessageHandler(handlers:{onUpdate?:(update:any)=>void;onPermi
         error=>{safeSend({jsonrpc:'2.0',id:message.id,error:{code:-32603,message:helpers.redact(formatError(error))}})}
       )
     }else if(message.method==='session/update'){
-      handlers.onUpdate?.(message.params?.update)
+      handlers.onUpdate?.(message.params?.update,message.params?.sessionId)
     }
   }
 }
@@ -432,7 +432,7 @@ export function createJsonlRpcClient<Id extends string|number=number>(options:Js
     alive:()=>!closed&&child.exitCode==null&&child.signalCode==null,
     isClosed,
     redact,
-    call(method:string,params:Record<string,unknown>={},timeout=30000):Promise<any>{
+    call(method:string,params:Record<string,unknown>={},timeout=30000,onSubmitted?:()=>void):Promise<any>{
       return new Promise((resolve,reject)=>{
         const id=codec.nextId(++sequence)
         const timer=timeout>0
@@ -441,6 +441,7 @@ export function createJsonlRpcClient<Id extends string|number=number>(options:Js
         pending.set(id,{resolve,reject,timer})
         try{
           sendRaw(codec.encodeCall(id,method,params))
+          onSubmitted?.()
         }catch(error){
           pending.delete(id)
           if(timer)clearTimeout(timer)

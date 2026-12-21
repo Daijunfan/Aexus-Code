@@ -10,24 +10,12 @@ export function isImageFile(file: File): boolean {
 
 export function pastedFiles(data: DataTransfer | null): File[] {
   if (!data) return []
-  const out: File[] = []
-  const seen = new Set<string>()
-  const push = (file: File | null) => {
-    if (!file) return
-    const key = `${file.name}:${file.size}:${file.type}`
-    if (seen.has(key)) return
-    seen.add(key)
-    out.push(file)
-  }
-  if (data.files?.length) {
-    for (const file of Array.from(data.files)) push(file)
-  }
-  if (data.items?.length) {
-    for (const item of Array.from(data.items)) {
-      if (item.kind === 'file') push(item.getAsFile())
-    }
-  }
-  return out
+  // Both lists describe the same paste. Equal names and sizes can still be distinct files.
+  if (data.files?.length) return Array.from(data.files)
+  return Array.from(data.items ?? []).flatMap(item => {
+    const file = item.kind === 'file' && item.getAsFile()
+    return file ? [file] : []
+  })
 }
 
 const SINGLE_IMAGE_FILENAME_RE = /^(?:file:\/\/)?[^\n\r]{1,260}\.(?:png|jpe?g|webp|gif|bmp|avif|heic|heif|tiff?)$/i
@@ -57,7 +45,7 @@ export async function readNativeClipboardImage(): Promise<File | null> {
     const bytes = new Uint8Array(binary.length)
     for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
     const mimeType = image.mimeType || 'image/png'
-    const name = image.name || 'pasted-image.png'
+    const name = image.name || 'image.png'
     return new File([bytes], name, { type: mimeType })
   } catch {
     return null

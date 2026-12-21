@@ -1,4 +1,4 @@
-import {useEffect,useRef,useState} from 'react'
+import {useEffect,useMemo,useRef,useState} from 'react'
 import {api} from '../api'
 import type {ChatHistory} from '../../../shared/chat-groups'
 import type {GalleryImage,GalleryQuery,GalleryCursor,MessengerGalleryPage} from '../../../shared/messenger'
@@ -10,11 +10,18 @@ const same=(a:GalleryImage,b:GalleryImage)=>a.messageId===b.messageId&&a.path===
 export function useGalleryHistory(images:GalleryImage[],index:number,query?:GalleryQuery){
  const [page,setPage]=useState<MessengerGalleryPage>({images,index,offset:0,total:images.length,through:null}),[ready,setReady]=useState(!query),[loading,setLoading]=useState(!!query),[error,setError]=useState('')
  const current=useRef(page),known=useRef(!query),pending=useRef(false),generation=useRef(0),queued=useRef<{target:GalleryTarget;before:(direction:number)=>void}|null>(null)
+ // History pages carry message-level text. Preserve authored per-tile captions when paging.
+ const labels=useMemo(()=>new Map(images.filter(image=>image.caption).map(image=>[JSON.stringify(galleryCursor(image)),image])),[images])
  const captions=useRef(new Map<string,{text:string;revision:number}>())
  const captionKey=(image:GalleryImage)=>image.group+'/'+image.messageId
  const publish=(next:MessengerGalleryPage)=>{
   const visible=new Set(next.images.map(captionKey));for(const key of captions.current.keys())if(!visible.has(key))captions.current.delete(key)
-  next={...next,images:next.images.map(image=>{const edit=captions.current.get(captionKey(image));return edit&&edit.revision>(image.editRevision??0)?{...image,caption:edit.text,editRevision:edit.revision}:image})}
+  next={...next,images:next.images.map(image=>{
+   const edit=captions.current.get(captionKey(image))
+   if(edit&&edit.revision>(image.editRevision??0))return {...image,caption:edit.text,editRevision:edit.revision}
+   const local=labels.get(JSON.stringify(galleryCursor(image)))
+   return local&&(local.editRevision??0)>=(image.editRevision??0)?{...image,caption:local.caption}:image
+  })}
   current.current=next;setPage(next)
  }
  // Text corrections update the frozen gallery without moving its selected image or rereading bytes.

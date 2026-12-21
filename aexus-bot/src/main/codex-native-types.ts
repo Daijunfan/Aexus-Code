@@ -34,6 +34,7 @@ export type Args = {
   nativeWorker?: boolean
   onProcess?: (child: ChildProcess) => void
   employeeId?: string
+  buildApiGranted?: boolean
   connectionId?: string
   prompt: string
   images?: ImageInput[]

@@ -9,7 +9,7 @@ import {acpMessageHandler,createJsonlRpcClient,type AcpPermission,type JsonlRpcE
 
 export type {AcpPermission}
 
-export async function clineClient(options:{nativeWorker?:boolean;onProcess?:(child:ChildProcess)=>void;onExit?:(info:JsonlRpcExitInfo)=>void;cwd:string;directory:string;workRoot?:string;employeeId?:string;model?:string;remoteLaunch?:RemoteLaunch;mcpBridge?:ClineMcpBridge;env?:NodeJS.ProcessEnv;onUpdate?:(update:any)=>void;onPermission?:(request:AcpPermission)=>Promise<any>}){
+export async function clineClient(options:{nativeWorker?:boolean;onProcess?:(child:ChildProcess)=>void;onExit?:(info:JsonlRpcExitInfo)=>void;cwd:string;directory:string;workRoot?:string;employeeId?:string;model?:string;remoteLaunch?:RemoteLaunch;mcpBridge?:ClineMcpBridge;env?:NodeJS.ProcessEnv;onUpdate?:(update:any,sessionId?:string)=>void;onPermission?:(request:AcpPermission)=>Promise<any>}){
   fs.mkdirSync(options.directory,{recursive:true,mode:0o700})
   const providerEnv={...engineProcessEnvironment('cline',childEnv(options.cwd,options.workRoot)),...options.env}
   const compatibility=await prepareClineCompatibility(options.directory,options.remoteLaunch,options.mcpBridge,options.model,providerEnv.CLINE_API_KEY)

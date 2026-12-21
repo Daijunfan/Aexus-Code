@@ -46,7 +46,12 @@ export function useAttachmentUploads(conversation:string,onReady:(conversation:s
  const add=(files:File[])=>{
   if(conversation.startsWith('worker:')&&count+tasks.current.size+files.length>16)throw Error(uiText('Choose at most 16 attachments'))
   if(files.some(file=>file.size>2*1024*1024*1024))throw Error(uiText('Files must be at most 2 GiB'))
-  for(const file of files)void run({id:crypto.randomUUID(),conversation,composerKey,onReady,file,progress:0,state:'uploading',controller:new AbortController()})
+  for(const original of files){
+   const extension=original.type.match(/^image\/(png|jpeg|gif|webp|avif|bmp)$/)?.[1]
+   const name=extension?'image.'+extension:'attachment-'+(count+tasks.current.size+1)
+   const file=original.name.trim()?original:new File([original],name,{type:original.type})
+   void run({id:crypto.randomUUID(),conversation,composerKey,onReady,file,progress:0,state:'uploading',controller:new AbortController()})
+  }
  }
  const visible=jobs.filter(job=>job.composerKey===composerKey)
  return {add,busy:visible.some(job=>job.state!=='failed'),pending:visible.length>0,jobs:visible,cancel:(job:Upload)=>{job.controller.abort();if(job.state==='failed'){tasks.current.delete(job.id);update()}},retry:(job:Upload)=>void run(job)}

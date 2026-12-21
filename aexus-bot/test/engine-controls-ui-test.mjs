@@ -21,7 +21,7 @@ try{
  const card=await cli('card','create','--title','Luna','--group','Test','--engine','codex');await cli('view','open','conversation','--employee',card.id)
  await expect(page.locator('.composer textarea')).toBeEnabled();await expect(page.locator('[data-control="model"]')).toContainText('GPT-5.6 Luna')
  await page.getByRole('button',{name:'打开斜杠命令',exact:true}).click();await expect(page.getByRole('listbox',{name:'斜杠命令'})).toContainText('/model');await expect(page.getByRole('listbox',{name:'斜杠命令'})).toContainText('/fast')
- await page.locator('.composer textarea').fill('/status');await page.locator('.composer textarea').press('Enter');await expect(page.locator('.transcript')).toContainText('"engine": "codex"');await expect(page.locator('.composer textarea')).toHaveValue('')
+ await page.locator('.composer textarea').fill('/status');await page.locator('.composer textarea').press('Enter');await expect(page.locator('.composer textarea')).toHaveValue('/status ');await page.locator('.composer textarea').press('Enter');await expect(page.locator('.transcript')).toContainText('"engine": "codex"');await expect(page.locator('.composer textarea')).toHaveValue('')
  await page.locator('.composer textarea').fill('/model');await page.locator('.composer textarea').press('Enter');await expect(page.locator('[data-control="model"] .menu')).toBeVisible();await page.locator('[data-control="model"] .menu button').click()
  await page.locator('[data-control="effort"] .ctl').click();await expect(page.locator('[data-control="effort"] .menu button')).toHaveCount(2);await page.locator('[data-control="effort"] .menu').getByRole('button',{name:'low',exact:true}).click()
  await page.getByRole('button',{name:'Fast 模式',exact:true}).click();await expect(page.getByRole('button',{name:'Fast 模式',exact:true})).toHaveAttribute('aria-pressed','true');await expect(page.getByRole('button',{name:'Fast 模式',exact:true})).toContainText('1.5×')
@@ -29,11 +29,11 @@ try{
  await page.screenshot({path:path.join(root,'artifacts/engine-codex-controls.png')})
  await page.locator('.back').click()
  const claude=await cli('card','create','--title','Claude','--group','Test','--engine','claude');await cli('view','open','conversation','--employee',claude.id)
- await expect(page.locator('.composer textarea')).toBeEnabled();await page.locator('.composer textarea').fill('/usage');await expect(page.getByRole('listbox',{name:'斜杠命令'})).toContainText('/usage');await page.locator('.composer textarea').press('Enter')
+ await expect(page.locator('.composer textarea')).toBeEnabled();await page.locator('.composer textarea').fill('/usage');await expect(page.getByRole('listbox',{name:'斜杠命令'})).toContainText('/usage');await page.locator('.composer textarea').press('Enter');await expect(page.locator('.composer textarea')).toHaveValue('/usage ');await page.locator('.composer textarea').press('Enter')
  await expect(page.locator('.composer textarea')).toHaveValue('');await expect.poll(async()=>{const live=await cli('session','list','--live');return live.find(s=>s.cardId===claude.id)?.busy}).toBe(false)
  await expect(page.locator('.transcript .turn-assistant').or(page.locator('.transcript .turn.assistant'))).not.toHaveCount(0)
  await page.screenshot({path:path.join(root,'artifacts/engine-claude-commands.png')})
  assert.equal(errors.length,0,errors.join('; '));assert.ok(await app.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows().every(w=>!w.isVisible())))
- console.log('PASS native model/effort/Fast controls, slash menu + Enter execution, Claude official /usage and hidden windows; no inference')
+ console.log('PASS native model/effort/Fast controls, slash insertion + explicit Enter execution, Claude official /usage and hidden windows; no inference')
 }catch(error){await page.screenshot({path:path.join(root,'artifacts/engine-controls-error.png')});throw error}
 finally{await app.close();fs.rmSync(temp,{recursive:true,force:true})}

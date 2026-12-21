@@ -7,6 +7,7 @@ import type { RequestContext } from '../shared/management'
 import { employeeSettings } from '../shared/types'
 import { atomicWrite } from './atomic-file'
 import { readStoreReadOnly } from './store'
+import { buildAccess, shellArgument } from './build-api'
 import { childEnv } from './exec'
 
 const resolveAppHome = (): string => process.env.AEXUS_BOT_HOME?.trim() || DEFAULT_APP_HOME
@@ -194,9 +195,10 @@ export function agentEnvironment(
       : undefined
   const resolvedBasePath = basePath ?? childEnv(cwd, workRoot).PATH ?? process.env.PATH ?? ''
   const cli = path.join(appHome, 'cli', 'bin')
+  const granted = card?.buildApiGranted === true && settings?.mode !== 'cloud'
   const mergedPath = [
     ...new Set([
-      path.join(credential.folder, 'bin'),
+      ...(granted || plugin ? [path.join(credential.folder, 'bin')] : []),
       cli,
       ...resolvedBasePath.split(path.delimiter).filter(Boolean),
     ]),
@@ -211,6 +213,24 @@ export function agentEnvironment(
     AEXUS_BOT_SOCKET: socketPath,
     AEXUS_BOT_HOME: appHome,
     AEXUS_BOT_EMPLOYEE: employeeId,
+  }
+  const shim = path.join(credential.folder, 'bin', 'aexus-code')
+  if (granted) {
+    const build = buildAccess()
+    Object.assign(env, {
+      AEXUS_CODE_WINDOW: build.window, AEXUS_CODE_APP_ROOT: build.root, AEXUS_CODE_ADE_CLI: build.cli,
+      AEXUS_CODE_NODE_BIN: build.node, AEXUS_WORK_BUILD_API_GRANTED: '1', ELECTRON_RUN_AS_NODE: '1',
+    })
+    const script = [
+      '#!/bin/sh',
+      'if [ "${1:-}" != "ade" ]; then echo "Only aexus-code ade is permitted" >&2; exit 2; fi',
+      'shift',
+      'exec env ELECTRON_RUN_AS_NODE=1 ' + shellArgument(build.node) + ' ' + shellArgument(build.cli) + ' "$@"',
+      '',
+    ].join('\n')
+    if (!fs.existsSync(shim) || fs.readFileSync(shim, 'utf8') !== script) atomicWrite(shim, script, { mode: 0o700 })
+  } else {
+    fs.rmSync(shim, { force: true })
   }
   if (typeof options?.url === 'string' && options.url.trim()) {
     env.AEXUS_BOT_URL = options.url.trim()

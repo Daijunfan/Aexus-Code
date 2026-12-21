@@ -20,7 +20,7 @@ import { reorderSessionCardIds } from '../common/sessionOrder.js';
 import { adeBi } from '../common/adeLocalization.js';
 import { IListRenderer, IListVirtualDelegate } from '../../../../base/browser/ui/list/list.js';
 import { IAction, Separator, toAction } from '../../../../base/common/actions.js';
-import { Delayer, RunOnceScheduler } from '../../../../base/common/async.js';
+import { Delayer, RunOnceScheduler, Sequencer } from '../../../../base/common/async.js';
 import { Codicon } from '../../../../base/common/codicons.js';
 import { Event } from '../../../../base/common/event.js';
 import { KeyCode } from '../../../../base/common/keyCodes.js';
@@ -556,7 +556,7 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 	private activeResource?: URI;
 	private catalog: IAdeEngineSession[] = [];
 	private secretaryLoad = 0;
-	private openingSecretary = false;
+	private readonly openingSecretary = new Sequencer();
 	private readonly secretaryDrafts = new Map<string, string>();
 	private groupMode: AdeSessionGroupMode = 'status';
 	private searchQuery = '';
@@ -2080,9 +2080,12 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 		void this.refreshAll(false);
 	}
 
-	async openSecretary(engine?: string, fresh = false, resume?: string): Promise<IAdeEngineSession | undefined> {
-		if (!this.adeSessions || this.openingSecretary) { return; }
-		this.openingSecretary = true;
+	openSecretary(engine?: string, fresh = false, resume?: string, focus = true): Promise<IAdeEngineSession | undefined> {
+		return this.openingSecretary.queue(() => this.loadSecretary(engine, fresh, resume, focus));
+	}
+
+	private async loadSecretary(engine: string | undefined, fresh: boolean, resume: string | undefined, focus: boolean): Promise<IAdeEngineSession | undefined> {
+		if (!this.adeSessions || this._store.isDisposed) { return; }
 		if (!this.activeResource) {
 			this.setProjectActive(false);
 			this.livePollScheduler.cancel();
@@ -2102,13 +2105,12 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 			if (!id) { throw new Error('Install an agent engine to use Secretary.'); }
 			const session = await this.adeSessions.secretary(id, fresh, resume);
 			if (load !== this.secretaryLoad || this._store.isDisposed) { return; }
-			await this.showSecretary(session);
+			await this.showSecretary(session, focus);
 			return session;
 		} catch (error) {
 			this.notificationService.error(String(error));
 			return undefined;
 		} finally {
-			this.openingSecretary = false;
 			if (!this._store.isDisposed && !this.activeResource && this.currentTab === 'secretary') { this.showSessions(); }
 			this.secretaryButton.removeAttribute('aria-busy');
 		}
@@ -2188,7 +2190,7 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 		await openAgentSessionInEditor(this.instantiationService, this.editorService, target, this.adeSessions);
 	}
 
-	private async showSecretary(entry: IAdeEngineSession): Promise<void> {
+	private async showSecretary(entry: IAdeEngineSession, focus: boolean): Promise<void> {
 		if (!this.chatService) { throw new Error('Chat unavailable'); }
 		this.secretaryLoad++;
 		this.rememberSecretaryDraft();
@@ -2247,7 +2249,7 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 		if (draft && !this.chat.getInput()) { this.chat.setInput(draft); }
 		this.renderSecretaryWelcome();
 		this.layoutChat();
-		this.chat.focusInput();
+		if (focus) { this.chat.focusInput(); }
 	}
 
 	private renderSecretaryWelcome(): void {

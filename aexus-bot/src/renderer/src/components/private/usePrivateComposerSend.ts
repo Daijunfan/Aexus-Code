@@ -7,6 +7,9 @@ import {
   useState,
   type MutableRefObject,
 } from 'react'
+import { activeModel, mergeCommands } from '../../../../shared/engine-commands'
+import { isEngine } from '../../../../shared/engines'
+import { BUILD_API_CAPABILITY, hasBuildApiMention } from '../../../../shared/message-inline-format'
 import { draftContent as privateDraftContent, reuseDraft } from '../../../../shared/message-drafts'
 import type { MessageQuote } from '../../../../shared/message-quotes'
 import { messageReply } from '../../../../shared/messages'
@@ -45,7 +48,7 @@ export type PrivateComposerHandle = {
 export function usePrivateComposerSend({
   employee,
   active,
-  liveActive,
+  canCompose,
   viewKind,
   viewEmployee,
   viewReturnToKind,
@@ -62,7 +65,6 @@ export function usePrivateComposerSend({
   onClearReturnToMessage,
   onAwayFromLatest,
   onScrollToLatest,
-  onSlashMenu,
   act,
   refresh,
   onError,
@@ -70,7 +72,7 @@ export function usePrivateComposerSend({
 }: {
   employee: StoredSession
   active: Session
-  liveActive?: Session
+  canCompose: boolean
   viewKind: ViewState['kind']
   viewEmployee?: string
   viewReturnToKind?: string
@@ -87,7 +89,6 @@ export function usePrivateComposerSend({
   onClearReturnToMessage: () => void
   onAwayFromLatest: (away: boolean) => void
   onScrollToLatest: () => void
-  onSlashMenu: (menu: 'engine' | 'model' | 'perm' | 'effort' | null) => void
   act: (cmd: string, args?: Record<string, unknown>, propagateError?: boolean) => Promise<any>
   refresh: (full?: boolean, detail?: boolean, live?: boolean) => Promise<void>
   onError: (message: string) => void
@@ -118,6 +119,8 @@ export function usePrivateComposerSend({
   const sending = useRef(new Set<string>())
   const composer = useRef<HTMLTextAreaElement>(null)
 
+  // Cloud Bots use GroupComposer, including private Dot/Grok conversations.
+  const buildApiMentions = messageMode && isEngine(employee.engine)
   const inputSource = messageMode ? 'messages' : 'work'
   const cache = draftCachesRef.current[inputSource]
   const { drafts, imageDrafts, fileDrafts, replyDrafts, quoteDrafts, originDrafts } = cache
@@ -356,7 +359,7 @@ export function usePrivateComposerSend({
 
   const prepareMessageSend = useMessageMotion({
     conversation: messageMode ? employee.id : undefined,
-    ready: messageMode && privateMessagesReady && !opening && !!liveActive,
+    ready: messageMode && privateMessagesReady && !opening && canCompose,
     items: motionItems,
     transcript: transcriptRef,
     composer,
@@ -368,7 +371,7 @@ export function usePrivateComposerSend({
     if (
       sending.current.has(requestKey) ||
       uploads.pending ||
-      !liveActive ||
+      !canCompose ||
       (!value.trim() && !images.length && !files.length)
     ) {
       return
@@ -392,7 +395,15 @@ export function usePrivateComposerSend({
     const id = employee.id
     const conversation = privateDraftKey(id)
     const slash = !steering && !messageMode && text.startsWith('/')
-    const attached = slash ? [] : images
+    // Built-in controls leave attachments in the draft. Native skills need the full prompt.
+    const command = slash && (images.length || files.length) ? text.slice(1).split(/\s/, 1)[0] : ''
+    const keepAttachments = !!command && mergeCommands([], active.engine, activeModel(active.models, active.model))
+      .some((c) => c.name === command || c.aliases?.includes(command))
+    // The queue accepts the request before the engine validates command attachments.
+    if (command && !keepAttachments && active.busy) {
+      onError(uiText('Wait for the current task to finish before sending a command with attachments.'))
+      return
+    }
     const snapshot = privateDraftFor(id, {
       text: input,
       images,
@@ -446,11 +457,12 @@ export function usePrivateComposerSend({
             ? { employee: employee.id, mode: steering ? 'steer' : active.busy ? 'enqueue' : 'send' }
             : { id: active.id }),
           text,
+          ...(buildApiMentions && hasBuildApiMention(text) ? { capabilityGrants: [BUILD_API_CAPABILITY] } : {}),
           ...(declaredSourceView ? { sourceView: declaredSourceView } : {}),
           ...(!steering
             ? {
-                images: attached,
-                files: slash ? [] : files,
+                images: keepAttachments ? [] : images,
+                files: keepAttachments ? [] : files,
                 replyTo,
                 replyQuote,
                 replyConversation: replyOrigin.conversation,
@@ -467,7 +479,7 @@ export function usePrivateComposerSend({
       }
       cancelMotion = undefined
       if (messageMode) privateMessagesRefresh()
-      const retained = slash && (images.length || files.length) ? privateDraftFor(id, { text: '', images, files }) : undefined
+      const retained = keepAttachments ? privateDraftFor(id, { text: '', images, files }) : undefined
       const clearing = !persistent
         ? Promise.resolve(true)
         : retained
@@ -499,15 +511,13 @@ export function usePrivateComposerSend({
           setReplyQuote(remaining?.replyQuote)
           setReplyOrigin(originDrafts.current[id])
           onClearReturnToMessage()
-          if (text === '/model') onSlashMenu('model')
-          if (text === '/effort') onSlashMenu('effort')
-          if (['/permissions', '/approvals'].includes(text)) onSlashMenu('perm')
         }
       }
       if (messageMode && !(await clearing)) onError(uiText('Message was sent, but its draft could not be cleared.'))
       await refresh(true, true).catch((cause) => onError((cause as Error).message ?? String(cause)))
     } catch (cause) {
       cancelMotion?.()
+      if (messageMode) privateMessagesRefresh()
       const code = (cause as { code?: string }).code
       const recovery =
         code === 'PRIVATE_SEND_UNCERTAIN'
@@ -569,7 +579,7 @@ export function usePrivateComposerSend({
   const commands = useMemo(() => {
     if (replyTo || !input.startsWith('/') || /\s/.test(input)) return []
     const term = input.slice(1).toLowerCase()
-    return active.commands
+    const matches = active.commands
       .filter((c) => !active.terminalCommands?.includes(c.name))
       .filter(
         (c) =>
@@ -577,6 +587,10 @@ export function usePrivateComposerSend({
           c.aliases?.some((a) => a.includes(term)) ||
           c.description.toLowerCase().includes(term),
       )
+    // A command name or alias takes precedence over another command's description.
+    const exact = matches.findIndex((c) => c.name === term || c.aliases?.includes(term))
+    if (exact > 0) matches.unshift(...matches.splice(exact, 1))
+    return matches
   }, [active, input, replyTo])
 
   useEffect(() => setCmdIndex(0), [input])
@@ -585,10 +599,10 @@ export function usePrivateComposerSend({
   }, [cmdIndex, input])
 
   return {
+    buildApiMentions,
     messengerActions,
     messengerUI,
     input,
-    setInput,
     sendPending,
     stopping,
     images,

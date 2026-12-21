@@ -1,11 +1,12 @@
 import '../styles/message-media-layout.css'
-import { memo, useCallback, useContext, useMemo, type CSSProperties } from 'react'
+import { memo, useCallback, useContext, useMemo, useRef, type CSSProperties } from 'react'
 import type {
   MediaAspectPreset,
   MediaGalleryPreset,
   MediaSizePreset,
   MediaStyleOptions,
 } from '../../../shared/message-layout'
+import { Icon } from '../components/Icon'
 import { translate as uiText } from '../i18n'
 import { MessageGalleryContext, MessageImage } from './MessageImage'
 import { useMessageRowState } from './MessageViewport'
@@ -48,12 +49,14 @@ function autoSingleBounds(ratio?: number): { w: number; h: number } {
 
 function resolveEffectivePreset(count: number, options?: MediaStyleOptions): MediaGalleryPreset {
   if (count <= 1) return options?.preset === 'stack' ? 'stack' : 'single'
+  if (options?.preset === 'mosaic' && count === 2) return 'row'
   if (options?.preset && options.preset !== 'single') return options.preset
   if (options?.columns && options.columns >= 1) return 'grid'
   return 'auto'
 }
 
 function resolveColumns(preset: MediaGalleryPreset, count: number, explicit?: number): number {
+  if (preset === 'mosaic') return count === 3 ? 3 : 4
   if (explicit && explicit >= 1 && explicit <= 6) return Math.min(explicit, Math.max(1, count))
   switch (preset) {
     case 'grid-2x2':
@@ -85,6 +88,7 @@ function resolveMultiContainerWidth(preset: MediaGalleryPreset, count: number, c
       return cols <= 2 ? 440 : cols === 3 ? 516 : 560
     case 'compare':
       return cols <= 2 ? 520 : 600
+    case 'mosaic':
     case 'hero':
       return 520
     case 'masonry':
@@ -153,6 +157,7 @@ export const MessageMediaBlock = memo(function MessageMediaBlock({
     `media:dims:${stateScope}`,
     {},
   )
+  const strip = useRef<HTMLSpanElement>(null)
   const inherited = useContext(MessageGalleryContext)
 
   const handleNaturalDimensions = useCallback((path: string, width: number, height: number) => {
@@ -325,6 +330,7 @@ export const MessageMediaBlock = memo(function MessageMediaBlock({
         data-wide={containerW >= 460 ? 'true' : undefined}
       >
         <Inner
+          ref={preset === 'strip' ? (element) => { strip.current = element } : undefined}
           className={containerClass}
           data-preset={preset}
           data-photo-count={paths.length}
@@ -347,6 +353,17 @@ export const MessageMediaBlock = memo(function MessageMediaBlock({
             )
           })}
         </Inner>
+        {preset === 'strip' && <span className="message-strip-controls">
+          {[-1, 1].map(step => (
+            <button key={step} type="button" aria-label={uiText(step < 0 ? 'Previous image' : 'Next image')}
+              onClick={() => {
+                const el = strip.current
+                if (el) el.scrollBy({left: step * el.clientWidth * .8})
+              }}>
+              <Icon name={step < 0 ? 'chevron-left' : 'chevron-right'} />
+            </button>
+          ))}
+        </span>}
         {blockCaption && <span className="message-media-caption">{blockCaption}</span>}
       </Outer>
     </MessageGalleryContext.Provider>

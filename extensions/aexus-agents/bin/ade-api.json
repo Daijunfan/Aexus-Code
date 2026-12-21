@@ -150,9 +150,12 @@
 				["secretary open", "[ENGINE]", "打开当前秘书"],
 				["secretary new", "[ENGINE]", "按已保存的提示词新建秘书"],
 				["secretary ask", "ENGINE MESSAGE [--wait]", "向指定引擎的秘书发送请求"],
+				["secretary send", "[ENGINE_OR_URI] MESSAGE [--wait]", "向当前秘书、指定引擎或秘书会话发送消息，可等待回复"],
 				["secretary list", "", "列出秘书会话"],
 				["secretary resume", "URI", "继续历史会话"],
 				["secretary rename", "URI TITLE", "重命名秘书会话"],
+				["secretary status", "[ENGINE]", "查询当前或指定引擎的秘书会话及忙闲状态"],
+				["secretary context", "[ENGINE_OR_URI] [LIMIT] [OFFSET]", "分页读取秘书会话信息和消息，不切换会话"],
 				["secretary history", "[ENGINE] [LIMIT] [OFFSET]", "分页读取秘书会话记录"],
 				["secretary stop", "[ENGINE]", "停止秘书当前任务"]
 			]

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Local, newline-delimited JSON. One connection per command, including nested secretary calls.
 const fs = require('node:fs');
+const { createHash } = require('node:crypto');
 const net = require('node:net');
 const path = require('node:path');
 const os = require('node:os');
@@ -23,7 +24,53 @@ function invoke(id, argv) {
 		});
 	});
 }
+// Work keeps its connection open after a newline-delimited reply. Only a missing
+// listener permits an offline lookup, never a denial or a broken response.
+function workIdentity(endpoint, auth) {
+	return new Promise(resolve => {
+		const socket = net.createConnection(endpoint);
+		const finish = value => { socket.destroy(); resolve(value); };
+		let buffer = '';
+		socket.setEncoding('utf8');
+		socket.setTimeout(2000, () => finish(false));
+		socket.once('error', error => finish(['ENOENT', 'ECONNREFUSED'].includes(error.code) ? undefined : false));
+		socket.once('end', () => finish(false));
+		socket.once('connect', () => socket.write(JSON.stringify({ cmd: 'auth.whoami', auth }) + '\n'));
+		socket.on('data', chunk => {
+			buffer += chunk;
+			const end = buffer.indexOf('\n');
+			if (end < 0) { return; }
+			try {
+				const reply = JSON.parse(buffer.slice(0, end));
+				finish(reply.ok === true && reply.data || false);
+			} catch { finish(false); }
+		});
+	});
+}
+async function verifyWorkAccess(env) {
+	const home = env.AEXUS_BOT_HOME || path.join(os.homedir(), '.aexus-bot');
+	const token = env.AEXUS_AGENT_ACCESS_TOKEN?.trim() || (env.AEXUS_BOT_TOKEN_FILE && fs.readFileSync(env.AEXUS_BOT_TOKEN_FILE, 'utf8').trim());
+	if (!token) { return false; }
+	const matches = id => !!id && (!env.AEXUS_BOT_EMPLOYEE || env.AEXUS_BOT_EMPLOYEE === id);
+	const endpoints = env.AEXUS_BOT_SOCKET ? [env.AEXUS_BOT_SOCKET] : ['agents.sock', 'control.sock'].map(name => path.join(home, name));
+	for (const endpoint of endpoints) {
+		const identity = await workIdentity(endpoint, token);
+		if (identity !== undefined) {
+			return identity.principal?.kind === 'agent' && matches(identity.principal.employeeId) && identity.buildApiGranted === true;
+		}
+	}
+	const digest = createHash('sha256').update(token).digest('hex');
+	const tokens = JSON.parse(fs.readFileSync(path.join(home, 'agent-access', 'tokens.json'), 'utf8'));
+	const id = tokens.find(entry => entry.hash === digest)?.employeeId;
+	if (!matches(id)) { return false; }
+	const { sessions } = JSON.parse(fs.readFileSync(path.join(home, 'sessions.json'), 'utf8'));
+	return sessions.some(card => card.id === id && !card.deleting && card.buildApiGranted === true);
+}
 async function main() {
+	const work = ['AEXUS_BOT_EMPLOYEE', 'AEXUS_AGENT_ACCESS_TOKEN', 'AEXUS_BOT_TOKEN_FILE', 'AEXUS_BOT_SOCKET'].some(key => key in process.env);
+	if (work && !await verifyWorkAccess(process.env).catch(() => false)) {
+		throw new Error('Build API access is disabled for this Work agent. Grant access via @Build-API in a Work private chat.');
+	}
 	const idx = args.indexOf('--window');
 	const target = idx >= 0 ? args.splice(idx, 2)[1] : process.env.AEXUS_CODE_WINDOW;
 	if (args.length === 3 && args[0] === 'page' && args[1] === 'move' && args[2] === '--help') {
@@ -56,15 +103,18 @@ async function main() {
 		if (!topic || matchedGroups === groups.length) { console.log('\n' + notes.join('\n')); }
 		return;
 	}
-	const ids = (fs.existsSync(dir) ? fs.readdirSync(dir) : []).filter(n => /^\d+\.sock$/.test(n))
-		.map(n => n.split('.')[0]).filter(id => { try { process.kill(Number(id), 0); return true; } catch { return false; } });
+	const ids = (fs.existsSync(dir) ? fs.readdirSync(dir, { withFileTypes: true }) : [])
+		.filter(file => file.isSocket() && /^\d+\.sock$/.test(file.name)).map(file => file.name.slice(0, -5))
+		.filter(id => { try { process.kill(Number(id), 0); return true; } catch (error) { return error.code === 'EPERM'; } });
 	if (args[0] === 'windows') {
 		const windows = await Promise.all(ids.map(id => invoke(id, ['status']).catch(() => null)));
 		output({ ok: true, windows: windows.filter(Boolean) });
 		return;
 	}
-	if (!target && ids.length > 1) { throw new Error('Multiple windows. Run windows and specify --window ID.'); }
-	const id = target || ids[0];
+	// Work inherits the main PID, while window sockets belong to extension hosts.
+	const discover = idx < 0 && (!target || (work && !ids.includes(target)));
+	if (discover && ids.length > 1) { throw new Error('Multiple windows. Run windows and specify --window ID.'); }
+	const id = discover ? ids[0] : target;
 	if (!ids.includes(id)) { throw new Error('Open Aexus Code first or select a running window with --window ID.'); }
 	output(await invoke(id, args.map(a => a === '-' ? fs.readFileSync(0, 'utf8') : a)));
 }

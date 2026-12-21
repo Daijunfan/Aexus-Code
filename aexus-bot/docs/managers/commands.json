@@ -2803,8 +2803,8 @@
   },
   {
     "name": "direct.send",
-    "args": "--employee ID --text TEXT [--images JSON --files JSON --layout PRESET|JSON --mode send|enqueue|steer --client-message-id KEY --reply-to ID --persistent-mission --composer-selections JSON --skill-ids JSON]",
-    "summary": "Send a private message using employee ID. Supports rich multi-image grids & text+image layout via --layout (shorthand string e.g. \"grid-3x3\"/\"grid-2x2\"/\"row\"/\"masonry\", flat object {preset,columns,placement,captions}, or full {placement,gallery,blocks,groups}). Ordinary Secretary private chats run as normal single-turn conversations; pass --persistent-mission (persistentMission: true) only when explicitly creating a durable supervised Mission. For an external Dot/Grok Worker ID from bot.list, any employee with bot.access may explicitly delegate raw text/images/files; no Aexus context is injected. Native session.send/enqueue alone do not publish private messages.",
+    "args": "--employee ID --text TEXT [--image PATH ... --file PATH ... --images JSON --files JSON --grid PRESET --columns N --aspect RATIO --captions JSON --blocks JSON --layout PRESET|JSON --mode send|enqueue|steer --client-message-id KEY --retry-message-id ID --reply-to ID --persistent-mission --composer-selections JSON --skill-ids JSON --capability-grants JSON]",
+    "summary": "Send a private message using employee ID. Supports rich multi-image grids & structured blocks (callout, kv, checklist, files, divider) via --layout or CLI sugar (--image/--file/--grid/--columns/--aspect/--captions/--blocks). Ordinary Secretary private chats run as normal single-turn conversations; pass --persistent-mission (persistentMission: true) only when explicitly creating a durable supervised Mission. For an external Dot/Grok Worker ID from bot.list, any employee with bot.access may explicitly delegate raw text/images/files; no Aexus context is injected. Native session.send/enqueue alone do not publish private messages.",
     "gui": "Message private composer",
     "inputSchema": {
       "type": "object",
@@ -2834,7 +2834,7 @@
           }
         },
         "layout": {
-          "description": "Optional visual layout for attached images. Accepts either a preset shorthand string (e.g. \"grid-3x3\", \"grid-2x2\", \"row\", \"hero\", \"masonry\", \"strip\", \"auto\"), a flat style object (e.g. { preset: \"grid-3x3\", placement: \"before\", captions: [...] }), or the full structured object ({ placement, gallery, blocks, groups }). Always attach original separate images in `images` rather than stitching a single collage image.",
+          "description": "Optional visual layout for attached images and structured message blocks. Accepts either a preset shorthand string (e.g. \"mosaic\", \"grid-3x3\", \"grid-2x2\", \"row\", \"hero\", \"masonry\", \"strip\", \"auto\"), a flat style object (e.g. { preset: \"mosaic\", placement: \"before\", captions: [...] }), or the full structured object ({ placement, gallery, blocks, groups }). Always attach original separate images in `images` rather than stitching a single collage image.",
           "oneOf": [
             {
               "type": "string",
@@ -2846,6 +2846,7 @@
                 "grid-2x2",
                 "grid-3x3",
                 "hero",
+                "mosaic",
                 "masonry",
                 "strip",
                 "stack",
@@ -2871,7 +2872,7 @@
                 "side-by-side",
                 "vertical"
               ],
-              "description": "Quick gallery preset shorthand, e.g. \"grid-3x3\" (nine-grid), \"grid-2x2\" (four-grid), \"row\", \"hero\", \"masonry\", \"strip\", \"compare\", \"stack\", \"auto\"."
+              "description": "Quick gallery preset shorthand, e.g. \"mosaic\", \"grid-3x3\" (nine-grid), \"grid-2x2\" (four-grid), \"row\", \"hero\", \"masonry\", \"strip\", \"compare\", \"stack\", \"auto\"."
             },
             {
               "type": "object",
@@ -2897,6 +2898,7 @@
                         "grid-2x2",
                         "grid-3x3",
                         "hero",
+                        "mosaic",
                         "masonry",
                         "strip",
                         "stack",
@@ -2922,7 +2924,7 @@
                         "side-by-side",
                         "vertical"
                       ],
-                      "description": "Gallery layout: auto (smart multi-photo album), single, row (1 horizontal row e.g. 3-up), grid, grid-2x2 (4-grid; alias 2x2/4-grid), grid-3x3 (9-grid; alias 3x3/9-grid), grid-2x3/6-grid (3-col 6-grid), hero (lead image + supporting row), masonry (natural aspect ratios), strip (horizontal scroll strip), stack (vertical editorial stack), compare (side-by-side)"
+                      "description": "Gallery layout: auto (smart multi-photo album), single, row (1 horizontal row e.g. 3-up), grid, grid-2x2 (4-grid; alias 2x2/4-grid), grid-3x3 (9-grid; alias 3x3/9-grid), grid-2x3/6-grid (3-col 6-grid), hero (lead image + supporting row), mosaic (adaptive bento lead + companion cells), masonry (natural aspect ratios), strip (horizontal scroll strip; alias carousel), stack (vertical editorial stack), compare (side-by-side)"
                     },
                     "columns": {
                       "type": "integer",
@@ -2963,9 +2965,10 @@
                         "16:9",
                         "3:4",
                         "2:3",
-                        "9:16"
+                        "9:16",
+                        "square"
                       ],
-                      "description": "Cell or image aspect ratio: auto, original, 1:1, 4:3, 3:2, 16:9, 3:4, 2:3, 9:16"
+                      "description": "Cell or image aspect ratio: auto, original, 1:1 (alias square), 4:3, 3:2, 16:9, 3:4, 2:3, 9:16"
                     },
                     "fit": {
                       "enum": [
@@ -3055,6 +3058,7 @@
                               "grid-2x2",
                               "grid-3x3",
                               "hero",
+                              "mosaic",
                               "masonry",
                               "strip",
                               "stack",
@@ -3080,7 +3084,7 @@
                               "side-by-side",
                               "vertical"
                             ],
-                            "description": "Gallery layout: auto (smart multi-photo album), single, row (1 horizontal row e.g. 3-up), grid, grid-2x2 (4-grid; alias 2x2/4-grid), grid-3x3 (9-grid; alias 3x3/9-grid), grid-2x3/6-grid (3-col 6-grid), hero (lead image + supporting row), masonry (natural aspect ratios), strip (horizontal scroll strip), stack (vertical editorial stack), compare (side-by-side)"
+                            "description": "Gallery layout: auto (smart multi-photo album), single, row (1 horizontal row e.g. 3-up), grid, grid-2x2 (4-grid; alias 2x2/4-grid), grid-3x3 (9-grid; alias 3x3/9-grid), grid-2x3/6-grid (3-col 6-grid), hero (lead image + supporting row), mosaic (adaptive bento lead + companion cells), masonry (natural aspect ratios), strip (horizontal scroll strip; alias carousel), stack (vertical editorial stack), compare (side-by-side)"
                           },
                           "columns": {
                             "type": "integer",
@@ -3121,9 +3125,10 @@
                               "16:9",
                               "3:4",
                               "2:3",
-                              "9:16"
+                              "9:16",
+                              "square"
                             ],
-                            "description": "Cell or image aspect ratio: auto, original, 1:1, 4:3, 3:2, 16:9, 3:4, 2:3, 9:16"
+                            "description": "Cell or image aspect ratio: auto, original, 1:1 (alias square), 4:3, 3:2, 16:9, 3:4, 2:3, 9:16"
                           },
                           "fit": {
                             "enum": [
@@ -3185,10 +3190,191 @@
                           "kind",
                           "images"
                         ]
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "kind": {
+                            "const": "callout"
+                          },
+                          "tone": {
+                            "enum": [
+                              "info",
+                              "success",
+                              "warning",
+                              "danger",
+                              "accent"
+                            ]
+                          },
+                          "title": {
+                            "type": "string",
+                            "maxLength": 200
+                          },
+                          "text": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 16000
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "text"
+                        ]
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "kind": {
+                            "const": "kv"
+                          },
+                          "title": {
+                            "type": "string",
+                            "maxLength": 200
+                          },
+                          "columns": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 3
+                          },
+                          "items": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 40,
+                            "items": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "properties": {
+                                "label": {
+                                  "type": "string",
+                                  "minLength": 1,
+                                  "maxLength": 160
+                                },
+                                "value": {
+                                  "type": "string",
+                                  "minLength": 1,
+                                  "maxLength": 2000
+                                },
+                                "tone": {
+                                  "enum": [
+                                    "default",
+                                    "accent",
+                                    "success",
+                                    "warning",
+                                    "danger"
+                                  ]
+                                }
+                              },
+                              "required": [
+                                "label",
+                                "value"
+                              ]
+                            }
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "items"
+                        ]
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "kind": {
+                            "const": "checklist"
+                          },
+                          "title": {
+                            "type": "string",
+                            "maxLength": 200
+                          },
+                          "items": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 100,
+                            "items": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "properties": {
+                                "text": {
+                                  "type": "string",
+                                  "minLength": 1,
+                                  "maxLength": 1000
+                                },
+                                "checked": {
+                                  "type": "boolean"
+                                },
+                                "meta": {
+                                  "type": "string",
+                                  "maxLength": 160
+                                }
+                              },
+                              "required": [
+                                "text"
+                              ]
+                            }
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "items"
+                        ]
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "kind": {
+                            "const": "files"
+                          },
+                          "title": {
+                            "type": "string",
+                            "maxLength": 200
+                          },
+                          "files": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 100,
+                            "items": {
+                              "oneOf": [
+                                {
+                                  "type": "integer",
+                                  "minimum": 1
+                                },
+                                {
+                                  "type": "string",
+                                  "minLength": 1,
+                                  "maxLength": 1000
+                                }
+                              ]
+                            }
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "files"
+                        ]
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "kind": {
+                            "const": "divider"
+                          },
+                          "label": {
+                            "type": "string",
+                            "maxLength": 120
+                          }
+                        },
+                        "required": [
+                          "kind"
+                        ]
                       }
                     ]
                   },
-                  "description": "Ordered sequence of interleaved text and media blocks rendered inside this single message"
+                  "description": "Ordered sequence of interleaved text, media, callout, key-value, checklist, files and divider blocks rendered inside this single message"
                 },
                 "groups": {
                   "type": "object",
@@ -3205,6 +3391,7 @@
                           "grid-2x2",
                           "grid-3x3",
                           "hero",
+                          "mosaic",
                           "masonry",
                           "strip",
                           "stack",
@@ -3230,7 +3417,7 @@
                           "side-by-side",
                           "vertical"
                         ],
-                        "description": "Gallery layout: auto (smart multi-photo album), single, row (1 horizontal row e.g. 3-up), grid, grid-2x2 (4-grid; alias 2x2/4-grid), grid-3x3 (9-grid; alias 3x3/9-grid), grid-2x3/6-grid (3-col 6-grid), hero (lead image + supporting row), masonry (natural aspect ratios), strip (horizontal scroll strip), stack (vertical editorial stack), compare (side-by-side)"
+                        "description": "Gallery layout: auto (smart multi-photo album), single, row (1 horizontal row e.g. 3-up), grid, grid-2x2 (4-grid; alias 2x2/4-grid), grid-3x3 (9-grid; alias 3x3/9-grid), grid-2x3/6-grid (3-col 6-grid), hero (lead image + supporting row), mosaic (adaptive bento lead + companion cells), masonry (natural aspect ratios), strip (horizontal scroll strip; alias carousel), stack (vertical editorial stack), compare (side-by-side)"
                       },
                       "columns": {
                         "type": "integer",
@@ -3271,9 +3458,10 @@
                           "16:9",
                           "3:4",
                           "2:3",
-                          "9:16"
+                          "9:16",
+                          "square"
                         ],
-                        "description": "Cell or image aspect ratio: auto, original, 1:1, 4:3, 3:2, 16:9, 3:4, 2:3, 9:16"
+                        "description": "Cell or image aspect ratio: auto, original, 1:1 (alias square), 4:3, 3:2, 16:9, 3:4, 2:3, 9:16"
                       },
                       "fit": {
                         "enum": [
@@ -3347,6 +3535,7 @@
                     "grid-2x2",
                     "grid-3x3",
                     "hero",
+                    "mosaic",
                     "masonry",
                     "strip",
                     "stack",
@@ -3372,7 +3561,7 @@
                     "side-by-side",
                     "vertical"
                   ],
-                  "description": "Gallery layout: auto (smart multi-photo album), single, row (1 horizontal row e.g. 3-up), grid, grid-2x2 (4-grid; alias 2x2/4-grid), grid-3x3 (9-grid; alias 3x3/9-grid), grid-2x3/6-grid (3-col 6-grid), hero (lead image + supporting row), masonry (natural aspect ratios), strip (horizontal scroll strip), stack (vertical editorial stack), compare (side-by-side)"
+                  "description": "Gallery layout: auto (smart multi-photo album), single, row (1 horizontal row e.g. 3-up), grid, grid-2x2 (4-grid; alias 2x2/4-grid), grid-3x3 (9-grid; alias 3x3/9-grid), grid-2x3/6-grid (3-col 6-grid), hero (lead image + supporting row), mosaic (adaptive bento lead + companion cells), masonry (natural aspect ratios), strip (horizontal scroll strip; alias carousel), stack (vertical editorial stack), compare (side-by-side)"
                 },
                 "columns": {
                   "type": "integer",
@@ -3413,9 +3602,10 @@
                     "16:9",
                     "3:4",
                     "2:3",
-                    "9:16"
+                    "9:16",
+                    "square"
                   ],
-                  "description": "Cell or image aspect ratio: auto, original, 1:1, 4:3, 3:2, 16:9, 3:4, 2:3, 9:16"
+                  "description": "Cell or image aspect ratio: auto, original, 1:1 (alias square), 4:3, 3:2, 16:9, 3:4, 2:3, 9:16"
                 },
                 "fit": {
                   "enum": [
@@ -3478,6 +3668,10 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 160
+        },
+        "retryMessageId": {
+          "type": "string",
+          "minLength": 1
         },
         "replyTo": {
           "type": "string",
@@ -3573,6 +3767,16 @@
           },
           "maxItems": 10,
           "uniqueItems": true
+        },
+        "capabilityGrants": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "build-api"
+            ]
+          },
+          "maxItems": 1,
+          "uniqueItems": true
         }
       },
       "required": [
@@ -3585,8 +3789,8 @@
   },
   {
     "name": "direct.post",
-    "args": "[--text TEXT] [--images JSON --files JSON --layout PRESET|JSON --reply-to ID] --client-message-id KEY",
-    "summary": "Employee: reply to a tagged Message private input, or explicitly requested private delivery. For multiple photos or grids (2x2/3x3/nine-grid/row/album), ALWAYS pass separate original image paths in images[] and set layout (e.g. layout:\"grid-3x3\", layout:\"grid-2x2\", layout:{preset:\"row\",columns:3,placement:\"before\"}, or inline ![caption](attachment:1-9?preset=grid-3x3)); NEVER stitch photos into one collage image. Multiple images without attachment: refs automatically render as an interactive multi-photo grid. Team/CLI/untagged input defaults to native Agent text; do not call this for ordinary Team replies. Publishes only as yourself; never dispatches work or posts to groups.",
+    "args": "[--text TEXT] [--image PATH ... --file PATH ... --images JSON --files JSON --grid PRESET --columns N --aspect RATIO --captions JSON --blocks JSON --layout PRESET|JSON --reply-to ID --client-message-id KEY]",
+    "summary": "Employee: reply to a tagged Message private input, or explicitly requested private delivery. Supports repeatable --image/--file, presets (auto, single, row, grid, grid-2x2, grid-3x3, hero, mosaic, masonry, strip, stack, compare) and structured blocks (text, media, callout, kv, checklist, files, divider). ALWAYS pass separate original image paths in images[] (or --image) rather than stitching photos into one collage image. CLI omits --client-message-id to auto-generate a UUID. Publishes only as yourself; never dispatches work or posts to groups.",
     "gui": "Employee private publication",
     "inputSchema": {
       "type": "object",
@@ -3612,7 +3816,7 @@
           }
         },
         "layout": {
-          "description": "Optional visual layout for attached images. Accepts either a preset shorthand string (e.g. \"grid-3x3\", \"grid-2x2\", \"row\", \"hero\", \"masonry\", \"strip\", \"auto\"), a flat style object (e.g. { preset: \"grid-3x3\", placement: \"before\", captions: [...] }), or the full structured object ({ placement, gallery, blocks, groups }). Always attach original separate images in `images` rather than stitching a single collage image.",
+          "description": "Optional visual layout for attached images and structured message blocks. Accepts either a preset shorthand string (e.g. \"mosaic\", \"grid-3x3\", \"grid-2x2\", \"row\", \"hero\", \"masonry\", \"strip\", \"auto\"), a flat style object (e.g. { preset: \"mosaic\", placement: \"before\", captions: [...] }), or the full structured object ({ placement, gallery, blocks, groups }). Always attach original separate images in `images` rather than stitching a single collage image.",
           "oneOf": [
             {
               "type": "string",
@@ -3624,6 +3828,7 @@
                 "grid-2x2",
                 "grid-3x3",
                 "hero",
+                "mosaic",
                 "masonry",
                 "strip",
                 "stack",
@@ -3649,7 +3854,7 @@
                 "side-by-side",
                 "vertical"
               ],
-              "description": "Quick gallery preset shorthand, e.g. \"grid-3x3\" (nine-grid), \"grid-2x2\" (four-grid), \"row\", \"hero\", \"masonry\", \"strip\", \"compare\", \"stack\", \"auto\"."
+              "description": "Quick gallery preset shorthand, e.g. \"mosaic\", \"grid-3x3\" (nine-grid), \"grid-2x2\" (four-grid), \"row\", \"hero\", \"masonry\", \"strip\", \"compare\", \"stack\", \"auto\"."
             },
             {
               "type": "object",
@@ -3675,6 +3880,7 @@
                         "grid-2x2",
                         "grid-3x3",
                         "hero",
+                        "mosaic",
                         "masonry",
                         "strip",
                         "stack",
@@ -3700,7 +3906,7 @@
                         "side-by-side",
                         "vertical"
                       ],
-                      "description": "Gallery layout: auto (smart multi-photo album), single, row (1 horizontal row e.g. 3-up), grid, grid-2x2 (4-grid; alias 2x2/4-grid), grid-3x3 (9-grid; alias 3x3/9-grid), grid-2x3/6-grid (3-col 6-grid), hero (lead image + supporting row), masonry (natural aspect ratios), strip (horizontal scroll strip), stack (vertical editorial stack), compare (side-by-side)"
+                      "description": "Gallery layout: auto (smart multi-photo album), single, row (1 horizontal row e.g. 3-up), grid, grid-2x2 (4-grid; alias 2x2/4-grid), grid-3x3 (9-grid; alias 3x3/9-grid), grid-2x3/6-grid (3-col 6-grid), hero (lead image + supporting row), mosaic (adaptive bento lead + companion cells), masonry (natural aspect ratios), strip (horizontal scroll strip; alias carousel), stack (vertical editorial stack), compare (side-by-side)"
                     },
                     "columns": {
                       "type": "integer",
@@ -3741,9 +3947,10 @@
                         "16:9",
                         "3:4",
                         "2:3",
-                        "9:16"
+                        "9:16",
+                        "square"
                       ],
-                      "description": "Cell or image aspect ratio: auto, original, 1:1, 4:3, 3:2, 16:9, 3:4, 2:3, 9:16"
+                      "description": "Cell or image aspect ratio: auto, original, 1:1 (alias square), 4:3, 3:2, 16:9, 3:4, 2:3, 9:16"
                     },
                     "fit": {
                       "enum": [
@@ -3833,6 +4040,7 @@
                               "grid-2x2",
                               "grid-3x3",
                               "hero",
+                              "mosaic",
                               "masonry",
                               "strip",
                               "stack",
@@ -3858,7 +4066,7 @@
                               "side-by-side",
                               "vertical"
                             ],
-                            "description": "Gallery layout: auto (smart multi-photo album), single, row (1 horizontal row e.g. 3-up), grid, grid-2x2 (4-grid; alias 2x2/4-grid), grid-3x3 (9-grid; alias 3x3/9-grid), grid-2x3/6-grid (3-col 6-grid), hero (lead image + supporting row), masonry (natural aspect ratios), strip (horizontal scroll strip), stack (vertical editorial stack), compare (side-by-side)"
+                            "description": "Gallery layout: auto (smart multi-photo album), single, row (1 horizontal row e.g. 3-up), grid, grid-2x2 (4-grid; alias 2x2/4-grid), grid-3x3 (9-grid; alias 3x3/9-grid), grid-2x3/6-grid (3-col 6-grid), hero (lead image + supporting row), mosaic (adaptive bento lead + companion cells), masonry (natural aspect ratios), strip (horizontal scroll strip; alias carousel), stack (vertical editorial stack), compare (side-by-side)"
                           },
                           "columns": {
                             "type": "integer",
@@ -3899,9 +4107,10 @@
                               "16:9",
                               "3:4",
                               "2:3",
-                              "9:16"
+                              "9:16",
+                              "square"
                             ],
-                            "description": "Cell or image aspect ratio: auto, original, 1:1, 4:3, 3:2, 16:9, 3:4, 2:3, 9:16"
+                            "description": "Cell or image aspect ratio: auto, original, 1:1 (alias square), 4:3, 3:2, 16:9, 3:4, 2:3, 9:16"
                           },
                           "fit": {
                             "enum": [
@@ -3963,10 +4172,191 @@
                           "kind",
                           "images"
                         ]
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "kind": {
+                            "const": "callout"
+                          },
+                          "tone": {
+                            "enum": [
+                              "info",
+                              "success",
+                              "warning",
+                              "danger",
+                              "accent"
+                            ]
+                          },
+                          "title": {
+                            "type": "string",
+                            "maxLength": 200
+                          },
+                          "text": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 16000
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "text"
+                        ]
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "kind": {
+                            "const": "kv"
+                          },
+                          "title": {
+                            "type": "string",
+                            "maxLength": 200
+                          },
+                          "columns": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 3
+                          },
+                          "items": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 40,
+                            "items": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "properties": {
+                                "label": {
+                                  "type": "string",
+                                  "minLength": 1,
+                                  "maxLength": 160
+                                },
+                                "value": {
+                                  "type": "string",
+                                  "minLength": 1,
+                                  "maxLength": 2000
+                                },
+                                "tone": {
+                                  "enum": [
+                                    "default",
+                                    "accent",
+                                    "success",
+                                    "warning",
+                                    "danger"
+                                  ]
+                                }
+                              },
+                              "required": [
+                                "label",
+                                "value"
+                              ]
+                            }
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "items"
+                        ]
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "kind": {
+                            "const": "checklist"
+                          },
+                          "title": {
+                            "type": "string",
+                            "maxLength": 200
+                          },
+                          "items": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 100,
+                            "items": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "properties": {
+                                "text": {
+                                  "type": "string",
+                                  "minLength": 1,
+                                  "maxLength": 1000
+                                },
+                                "checked": {
+                                  "type": "boolean"
+                                },
+                                "meta": {
+                                  "type": "string",
+                                  "maxLength": 160
+                                }
+                              },
+                              "required": [
+                                "text"
+                              ]
+                            }
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "items"
+                        ]
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "kind": {
+                            "const": "files"
+                          },
+                          "title": {
+                            "type": "string",
+                            "maxLength": 200
+                          },
+                          "files": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 100,
+                            "items": {
+                              "oneOf": [
+                                {
+                                  "type": "integer",
+                                  "minimum": 1
+                                },
+                                {
+                                  "type": "string",
+                                  "minLength": 1,
+                                  "maxLength": 1000
+                                }
+                              ]
+                            }
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "files"
+                        ]
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "kind": {
+                            "const": "divider"
+                          },
+                          "label": {
+                            "type": "string",
+                            "maxLength": 120
+                          }
+                        },
+                        "required": [
+                          "kind"
+                        ]
                       }
                     ]
                   },
-                  "description": "Ordered sequence of interleaved text and media blocks rendered inside this single message"
+                  "description": "Ordered sequence of interleaved text, media, callout, key-value, checklist, files and divider blocks rendered inside this single message"
                 },
                 "groups": {
                   "type": "object",
@@ -3983,6 +4373,7 @@
                           "grid-2x2",
                           "grid-3x3",
                           "hero",
+                          "mosaic",
                           "masonry",
                           "strip",
                           "stack",
@@ -4008,7 +4399,7 @@
                           "side-by-side",
                           "vertical"
                         ],
-                        "description": "Gallery layout: auto (smart multi-photo album), single, row (1 horizontal row e.g. 3-up), grid, grid-2x2 (4-grid; alias 2x2/4-grid), grid-3x3 (9-grid; alias 3x3/9-grid), grid-2x3/6-grid (3-col 6-grid), hero (lead image + supporting row), masonry (natural aspect ratios), strip (horizontal scroll strip), stack (vertical editorial stack), compare (side-by-side)"
+                        "description": "Gallery layout: auto (smart multi-photo album), single, row (1 horizontal row e.g. 3-up), grid, grid-2x2 (4-grid; alias 2x2/4-grid), grid-3x3 (9-grid; alias 3x3/9-grid), grid-2x3/6-grid (3-col 6-grid), hero (lead image + supporting row), mosaic (adaptive bento lead + companion cells), masonry (natural aspect ratios), strip (horizontal scroll strip; alias carousel), stack (vertical editorial stack), compare (side-by-side)"
                       },
                       "columns": {
                         "type": "integer",
@@ -4049,9 +4440,10 @@
                           "16:9",
                           "3:4",
                           "2:3",
-                          "9:16"
+                          "9:16",
+                          "square"
                         ],
-                        "description": "Cell or image aspect ratio: auto, original, 1:1, 4:3, 3:2, 16:9, 3:4, 2:3, 9:16"
+                        "description": "Cell or image aspect ratio: auto, original, 1:1 (alias square), 4:3, 3:2, 16:9, 3:4, 2:3, 9:16"
                       },
                       "fit": {
                         "enum": [
@@ -4125,6 +4517,7 @@
                     "grid-2x2",
                     "grid-3x3",
                     "hero",
+                    "mosaic",
                     "masonry",
                     "strip",
                     "stack",
@@ -4150,7 +4543,7 @@
                     "side-by-side",
                     "vertical"
                   ],
-                  "description": "Gallery layout: auto (smart multi-photo album), single, row (1 horizontal row e.g. 3-up), grid, grid-2x2 (4-grid; alias 2x2/4-grid), grid-3x3 (9-grid; alias 3x3/9-grid), grid-2x3/6-grid (3-col 6-grid), hero (lead image + supporting row), masonry (natural aspect ratios), strip (horizontal scroll strip), stack (vertical editorial stack), compare (side-by-side)"
+                  "description": "Gallery layout: auto (smart multi-photo album), single, row (1 horizontal row e.g. 3-up), grid, grid-2x2 (4-grid; alias 2x2/4-grid), grid-3x3 (9-grid; alias 3x3/9-grid), grid-2x3/6-grid (3-col 6-grid), hero (lead image + supporting row), mosaic (adaptive bento lead + companion cells), masonry (natural aspect ratios), strip (horizontal scroll strip; alias carousel), stack (vertical editorial stack), compare (side-by-side)"
                 },
                 "columns": {
                   "type": "integer",
@@ -4191,9 +4584,10 @@
                     "16:9",
                     "3:4",
                     "2:3",
-                    "9:16"
+                    "9:16",
+                    "square"
                   ],
-                  "description": "Cell or image aspect ratio: auto, original, 1:1, 4:3, 3:2, 16:9, 3:4, 2:3, 9:16"
+                  "description": "Cell or image aspect ratio: auto, original, 1:1 (alias square), 4:3, 3:2, 16:9, 3:4, 2:3, 9:16"
                 },
                 "fit": {
                   "enum": [
@@ -13926,8 +14320,8 @@
   },
   {
     "name": "chat.send",
-    "args": "ID [--text TEXT] [--images JSON] [--files JSON] [--layout PRESET|JSON] [--mentions JSON|all] [--mode enqueue|steer] [--client-message-id ID] [--reply-to ID] [--reply-quote JSON] [--reply-conversation REF] [--reply-text-only] [--composer-selections JSON] [--skill-ids JSON]",
-    "summary": "Deliver to current members; mentions and user replies select work, other recipients receive context. Supports rich multi-image grids & text+image layout via --layout (shorthand e.g. \"grid-3x3\"/\"grid-2x2\"/\"row\"/\"masonry\", flat {preset,columns,placement}, or full {placement,gallery,blocks,groups}), and User/Secretary --mode steer to append text into active steer-capable group turns.",
+    "args": "ID [--text TEXT] [--image PATH ... --file PATH ...] [--images JSON] [--files JSON] [--grid PRESET --columns N --aspect RATIO --captions JSON --blocks JSON] [--layout PRESET|JSON] [--mentions JSON|all] [--mode enqueue|steer] [--client-message-id ID] [--reply-to ID] [--reply-quote JSON] [--reply-conversation REF] [--reply-text-only] [--composer-selections JSON] [--skill-ids JSON]",
+    "summary": "Deliver to current members; mentions and user replies select work, other recipients receive context. Supports rich multi-image grids (mosaic, grid-2x2, grid-3x3, row, hero, masonry, strip) & structured blocks (callout, kv, checklist, files, divider) via --layout or CLI sugar (--image/--file/--grid/--columns/--aspect/--captions/--blocks), and User/Secretary --mode steer to append text into active steer-capable group turns.",
     "gui": "Shared views / group conversations",
     "inputSchema": {
       "type": "object",
@@ -13960,7 +14354,7 @@
           }
         },
         "layout": {
-          "description": "Optional visual layout for attached images. Accepts either a preset shorthand string (e.g. \"grid-3x3\", \"grid-2x2\", \"row\", \"hero\", \"masonry\", \"strip\", \"auto\"), a flat style object (e.g. { preset: \"grid-3x3\", placement: \"before\", captions: [...] }), or the full structured object ({ placement, gallery, blocks, groups }). Always attach original separate images in `images` rather than stitching a single collage image.",
+          "description": "Optional visual layout for attached images and structured message blocks. Accepts either a preset shorthand string (e.g. \"mosaic\", \"grid-3x3\", \"grid-2x2\", \"row\", \"hero\", \"masonry\", \"strip\", \"auto\"), a flat style object (e.g. { preset: \"mosaic\", placement: \"before\", captions: [...] }), or the full structured object ({ placement, gallery, blocks, groups }). Always attach original separate images in `images` rather than stitching a single collage image.",
           "oneOf": [
             {
               "type": "string",
@@ -13972,6 +14366,7 @@
                 "grid-2x2",
                 "grid-3x3",
                 "hero",
+                "mosaic",
                 "masonry",
                 "strip",
                 "stack",
@@ -13997,7 +14392,7 @@
                 "side-by-side",
                 "vertical"
               ],
-              "description": "Quick gallery preset shorthand, e.g. \"grid-3x3\" (nine-grid), \"grid-2x2\" (four-grid), \"row\", \"hero\", \"masonry\", \"strip\", \"compare\", \"stack\", \"auto\"."
+              "description": "Quick gallery preset shorthand, e.g. \"mosaic\", \"grid-3x3\" (nine-grid), \"grid-2x2\" (four-grid), \"row\", \"hero\", \"masonry\", \"strip\", \"compare\", \"stack\", \"auto\"."
             },
             {
               "type": "object",
@@ -14023,6 +14418,7 @@
                         "grid-2x2",
                         "grid-3x3",
                         "hero",
+                        "mosaic",
                         "masonry",
                         "strip",
                         "stack",
@@ -14048,7 +14444,7 @@
                         "side-by-side",
                         "vertical"
                       ],
-                      "description": "Gallery layout: auto (smart multi-photo album), single, row (1 horizontal row e.g. 3-up), grid, grid-2x2 (4-grid; alias 2x2/4-grid), grid-3x3 (9-grid; alias 3x3/9-grid), grid-2x3/6-grid (3-col 6-grid), hero (lead image + supporting row), masonry (natural aspect ratios), strip (horizontal scroll strip), stack (vertical editorial stack), compare (side-by-side)"
+                      "description": "Gallery layout: auto (smart multi-photo album), single, row (1 horizontal row e.g. 3-up), grid, grid-2x2 (4-grid; alias 2x2/4-grid), grid-3x3 (9-grid; alias 3x3/9-grid), grid-2x3/6-grid (3-col 6-grid), hero (lead image + supporting row), mosaic (adaptive bento lead + companion cells), masonry (natural aspect ratios), strip (horizontal scroll strip; alias carousel), stack (vertical editorial stack), compare (side-by-side)"
                     },
                     "columns": {
                       "type": "integer",
@@ -14089,9 +14485,10 @@
                         "16:9",
                         "3:4",
                         "2:3",
-                        "9:16"
+                        "9:16",
+                        "square"
                       ],
-                      "description": "Cell or image aspect ratio: auto, original, 1:1, 4:3, 3:2, 16:9, 3:4, 2:3, 9:16"
+                      "description": "Cell or image aspect ratio: auto, original, 1:1 (alias square), 4:3, 3:2, 16:9, 3:4, 2:3, 9:16"
                     },
                     "fit": {
                       "enum": [
@@ -14181,6 +14578,7 @@
                               "grid-2x2",
                               "grid-3x3",
                               "hero",
+                              "mosaic",
                               "masonry",
                               "strip",
                               "stack",
@@ -14206,7 +14604,7 @@
                               "side-by-side",
                               "vertical"
                             ],
-                            "description": "Gallery layout: auto (smart multi-photo album), single, row (1 horizontal row e.g. 3-up), grid, grid-2x2 (4-grid; alias 2x2/4-grid), grid-3x3 (9-grid; alias 3x3/9-grid), grid-2x3/6-grid (3-col 6-grid), hero (lead image + supporting row), masonry (natural aspect ratios), strip (horizontal scroll strip), stack (vertical editorial stack), compare (side-by-side)"
+                            "description": "Gallery layout: auto (smart multi-photo album), single, row (1 horizontal row e.g. 3-up), grid, grid-2x2 (4-grid; alias 2x2/4-grid), grid-3x3 (9-grid; alias 3x3/9-grid), grid-2x3/6-grid (3-col 6-grid), hero (lead image + supporting row), mosaic (adaptive bento lead + companion cells), masonry (natural aspect ratios), strip (horizontal scroll strip; alias carousel), stack (vertical editorial stack), compare (side-by-side)"
                           },
                           "columns": {
                             "type": "integer",
@@ -14247,9 +14645,10 @@
                               "16:9",
                               "3:4",
                               "2:3",
-                              "9:16"
+                              "9:16",
+                              "square"
                             ],
-                            "description": "Cell or image aspect ratio: auto, original, 1:1, 4:3, 3:2, 16:9, 3:4, 2:3, 9:16"
+                            "description": "Cell or image aspect ratio: auto, original, 1:1 (alias square), 4:3, 3:2, 16:9, 3:4, 2:3, 9:16"
                           },
                           "fit": {
                             "enum": [
@@ -14311,10 +14710,191 @@
                           "kind",
                           "images"
                         ]
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "kind": {
+                            "const": "callout"
+                          },
+                          "tone": {
+                            "enum": [
+                              "info",
+                              "success",
+                              "warning",
+                              "danger",
+                              "accent"
+                            ]
+                          },
+                          "title": {
+                            "type": "string",
+                            "maxLength": 200
+                          },
+                          "text": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 16000
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "text"
+                        ]
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "kind": {
+                            "const": "kv"
+                          },
+                          "title": {
+                            "type": "string",
+                            "maxLength": 200
+                          },
+                          "columns": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 3
+                          },
+                          "items": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 40,
+                            "items": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "properties": {
+                                "label": {
+                                  "type": "string",
+                                  "minLength": 1,
+                                  "maxLength": 160
+                                },
+                                "value": {
+                                  "type": "string",
+                                  "minLength": 1,
+                                  "maxLength": 2000
+                                },
+                                "tone": {
+                                  "enum": [
+                                    "default",
+                                    "accent",
+                                    "success",
+                                    "warning",
+                                    "danger"
+                                  ]
+                                }
+                              },
+                              "required": [
+                                "label",
+                                "value"
+                              ]
+                            }
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "items"
+                        ]
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "kind": {
+                            "const": "checklist"
+                          },
+                          "title": {
+                            "type": "string",
+                            "maxLength": 200
+                          },
+                          "items": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 100,
+                            "items": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "properties": {
+                                "text": {
+                                  "type": "string",
+                                  "minLength": 1,
+                                  "maxLength": 1000
+                                },
+                                "checked": {
+                                  "type": "boolean"
+                                },
+                                "meta": {
+                                  "type": "string",
+                                  "maxLength": 160
+                                }
+                              },
+                              "required": [
+                                "text"
+                              ]
+                            }
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "items"
+                        ]
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "kind": {
+                            "const": "files"
+                          },
+                          "title": {
+                            "type": "string",
+                            "maxLength": 200
+                          },
+                          "files": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 100,
+                            "items": {
+                              "oneOf": [
+                                {
+                                  "type": "integer",
+                                  "minimum": 1
+                                },
+                                {
+                                  "type": "string",
+                                  "minLength": 1,
+                                  "maxLength": 1000
+                                }
+                              ]
+                            }
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "files"
+                        ]
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "kind": {
+                            "const": "divider"
+                          },
+                          "label": {
+                            "type": "string",
+                            "maxLength": 120
+                          }
+                        },
+                        "required": [
+                          "kind"
+                        ]
                       }
                     ]
                   },
-                  "description": "Ordered sequence of interleaved text and media blocks rendered inside this single message"
+                  "description": "Ordered sequence of interleaved text, media, callout, key-value, checklist, files and divider blocks rendered inside this single message"
                 },
                 "groups": {
                   "type": "object",
@@ -14331,6 +14911,7 @@
                           "grid-2x2",
                           "grid-3x3",
                           "hero",
+                          "mosaic",
                           "masonry",
                           "strip",
                           "stack",
@@ -14356,7 +14937,7 @@
                           "side-by-side",
                           "vertical"
                         ],
-                        "description": "Gallery layout: auto (smart multi-photo album), single, row (1 horizontal row e.g. 3-up), grid, grid-2x2 (4-grid; alias 2x2/4-grid), grid-3x3 (9-grid; alias 3x3/9-grid), grid-2x3/6-grid (3-col 6-grid), hero (lead image + supporting row), masonry (natural aspect ratios), strip (horizontal scroll strip), stack (vertical editorial stack), compare (side-by-side)"
+                        "description": "Gallery layout: auto (smart multi-photo album), single, row (1 horizontal row e.g. 3-up), grid, grid-2x2 (4-grid; alias 2x2/4-grid), grid-3x3 (9-grid; alias 3x3/9-grid), grid-2x3/6-grid (3-col 6-grid), hero (lead image + supporting row), mosaic (adaptive bento lead + companion cells), masonry (natural aspect ratios), strip (horizontal scroll strip; alias carousel), stack (vertical editorial stack), compare (side-by-side)"
                       },
                       "columns": {
                         "type": "integer",
@@ -14397,9 +14978,10 @@
                           "16:9",
                           "3:4",
                           "2:3",
-                          "9:16"
+                          "9:16",
+                          "square"
                         ],
-                        "description": "Cell or image aspect ratio: auto, original, 1:1, 4:3, 3:2, 16:9, 3:4, 2:3, 9:16"
+                        "description": "Cell or image aspect ratio: auto, original, 1:1 (alias square), 4:3, 3:2, 16:9, 3:4, 2:3, 9:16"
                       },
                       "fit": {
                         "enum": [
@@ -14473,6 +15055,7 @@
                     "grid-2x2",
                     "grid-3x3",
                     "hero",
+                    "mosaic",
                     "masonry",
                     "strip",
                     "stack",
@@ -14498,7 +15081,7 @@
                     "side-by-side",
                     "vertical"
                   ],
-                  "description": "Gallery layout: auto (smart multi-photo album), single, row (1 horizontal row e.g. 3-up), grid, grid-2x2 (4-grid; alias 2x2/4-grid), grid-3x3 (9-grid; alias 3x3/9-grid), grid-2x3/6-grid (3-col 6-grid), hero (lead image + supporting row), masonry (natural aspect ratios), strip (horizontal scroll strip), stack (vertical editorial stack), compare (side-by-side)"
+                  "description": "Gallery layout: auto (smart multi-photo album), single, row (1 horizontal row e.g. 3-up), grid, grid-2x2 (4-grid; alias 2x2/4-grid), grid-3x3 (9-grid; alias 3x3/9-grid), grid-2x3/6-grid (3-col 6-grid), hero (lead image + supporting row), mosaic (adaptive bento lead + companion cells), masonry (natural aspect ratios), strip (horizontal scroll strip; alias carousel), stack (vertical editorial stack), compare (side-by-side)"
                 },
                 "columns": {
                   "type": "integer",
@@ -14539,9 +15122,10 @@
                     "16:9",
                     "3:4",
                     "2:3",
-                    "9:16"
+                    "9:16",
+                    "square"
                   ],
-                  "description": "Cell or image aspect ratio: auto, original, 1:1, 4:3, 3:2, 16:9, 3:4, 2:3, 9:16"
+                  "description": "Cell or image aspect ratio: auto, original, 1:1 (alias square), 4:3, 3:2, 16:9, 3:4, 2:3, 9:16"
                 },
                 "fit": {
                   "enum": [
@@ -14761,8 +15345,8 @@
   },
   {
     "name": "chat.post",
-    "args": "ID [--text TEXT] [--images JSON] [--files JSON] [--layout PRESET|JSON] [--mentions JSON] [--kind summary|decision|blocker|question|result|message] [--reply-to ID] [--reply-quote JSON] [--reply-conversation REF] [--reply-text-only] [--client-message-id ID]",
-    "summary": "Explicitly publish a group or Bot channel message. For multiple photos or grids (2x2/3x3/nine-grid/row/album), ALWAYS upload and pass separate @workspace/... image paths in images[] and set layout (e.g. layout:\"grid-3x3\", layout:\"grid-2x2\", layout:{preset:\"row\",columns:3,placement:\"before\"}, or inline ![caption](attachment:1-9?preset=grid-3x3)); NEVER stitch photos into one collage image. Ordinary native output stays in the Agent conversation; private replies require direct.post",
+    "args": "ID [--text TEXT] [--image PATH ... --file PATH ...] [--images JSON] [--files JSON] [--grid PRESET --columns N --aspect RATIO --captions JSON --blocks JSON] [--layout PRESET|JSON] [--mentions JSON] [--kind summary|decision|blocker|question|result|message] [--reply-to ID] [--reply-quote JSON] [--reply-conversation REF] [--reply-text-only] [--client-message-id ID]",
+    "summary": "Explicitly publish a group or Bot channel message. Supports repeatable --image/--file, rich presets (mosaic, grid-2x2, grid-3x3, row, hero, masonry, strip) and structured blocks (text, media, callout, kv, checklist, files, divider). ALWAYS pass separate image paths in images[] (or --image) rather than stitching photos into one collage image. CLI omits --client-message-id to auto-generate a UUID. Ordinary native output stays in the Agent conversation; private replies require direct.post",
     "gui": "Shared views / group conversations",
     "inputSchema": {
       "type": "object",
@@ -14796,7 +15380,7 @@
           }
         },
         "layout": {
-          "description": "Optional visual layout for attached images. Accepts either a preset shorthand string (e.g. \"grid-3x3\", \"grid-2x2\", \"row\", \"hero\", \"masonry\", \"strip\", \"auto\"), a flat style object (e.g. { preset: \"grid-3x3\", placement: \"before\", captions: [...] }), or the full structured object ({ placement, gallery, blocks, groups }). Always attach original separate images in `images` rather than stitching a single collage image.",
+          "description": "Optional visual layout for attached images and structured message blocks. Accepts either a preset shorthand string (e.g. \"mosaic\", \"grid-3x3\", \"grid-2x2\", \"row\", \"hero\", \"masonry\", \"strip\", \"auto\"), a flat style object (e.g. { preset: \"mosaic\", placement: \"before\", captions: [...] }), or the full structured object ({ placement, gallery, blocks, groups }). Always attach original separate images in `images` rather than stitching a single collage image.",
           "oneOf": [
             {
               "type": "string",
@@ -14808,6 +15392,7 @@
                 "grid-2x2",
                 "grid-3x3",
                 "hero",
+                "mosaic",
                 "masonry",
                 "strip",
                 "stack",
@@ -14833,7 +15418,7 @@
                 "side-by-side",
                 "vertical"
               ],
-              "description": "Quick gallery preset shorthand, e.g. \"grid-3x3\" (nine-grid), \"grid-2x2\" (four-grid), \"row\", \"hero\", \"masonry\", \"strip\", \"compare\", \"stack\", \"auto\"."
+              "description": "Quick gallery preset shorthand, e.g. \"mosaic\", \"grid-3x3\" (nine-grid), \"grid-2x2\" (four-grid), \"row\", \"hero\", \"masonry\", \"strip\", \"compare\", \"stack\", \"auto\"."
             },
             {
               "type": "object",
@@ -14859,6 +15444,7 @@
                         "grid-2x2",
                         "grid-3x3",
                         "hero",
+                        "mosaic",
                         "masonry",
                         "strip",
                         "stack",
@@ -14884,7 +15470,7 @@
                         "side-by-side",
                         "vertical"
                       ],
-                      "description": "Gallery layout: auto (smart multi-photo album), single, row (1 horizontal row e.g. 3-up), grid, grid-2x2 (4-grid; alias 2x2/4-grid), grid-3x3 (9-grid; alias 3x3/9-grid), grid-2x3/6-grid (3-col 6-grid), hero (lead image + supporting row), masonry (natural aspect ratios), strip (horizontal scroll strip), stack (vertical editorial stack), compare (side-by-side)"
+                      "description": "Gallery layout: auto (smart multi-photo album), single, row (1 horizontal row e.g. 3-up), grid, grid-2x2 (4-grid; alias 2x2/4-grid), grid-3x3 (9-grid; alias 3x3/9-grid), grid-2x3/6-grid (3-col 6-grid), hero (lead image + supporting row), mosaic (adaptive bento lead + companion cells), masonry (natural aspect ratios), strip (horizontal scroll strip; alias carousel), stack (vertical editorial stack), compare (side-by-side)"
                     },
                     "columns": {
                       "type": "integer",
@@ -14925,9 +15511,10 @@
                         "16:9",
                         "3:4",
                         "2:3",
-                        "9:16"
+                        "9:16",
+                        "square"
                       ],
-                      "description": "Cell or image aspect ratio: auto, original, 1:1, 4:3, 3:2, 16:9, 3:4, 2:3, 9:16"
+                      "description": "Cell or image aspect ratio: auto, original, 1:1 (alias square), 4:3, 3:2, 16:9, 3:4, 2:3, 9:16"
                     },
                     "fit": {
                       "enum": [
@@ -15017,6 +15604,7 @@
                               "grid-2x2",
                               "grid-3x3",
                               "hero",
+                              "mosaic",
                               "masonry",
                               "strip",
                               "stack",
@@ -15042,7 +15630,7 @@
                               "side-by-side",
                               "vertical"
                             ],
-                            "description": "Gallery layout: auto (smart multi-photo album), single, row (1 horizontal row e.g. 3-up), grid, grid-2x2 (4-grid; alias 2x2/4-grid), grid-3x3 (9-grid; alias 3x3/9-grid), grid-2x3/6-grid (3-col 6-grid), hero (lead image + supporting row), masonry (natural aspect ratios), strip (horizontal scroll strip), stack (vertical editorial stack), compare (side-by-side)"
+                            "description": "Gallery layout: auto (smart multi-photo album), single, row (1 horizontal row e.g. 3-up), grid, grid-2x2 (4-grid; alias 2x2/4-grid), grid-3x3 (9-grid; alias 3x3/9-grid), grid-2x3/6-grid (3-col 6-grid), hero (lead image + supporting row), mosaic (adaptive bento lead + companion cells), masonry (natural aspect ratios), strip (horizontal scroll strip; alias carousel), stack (vertical editorial stack), compare (side-by-side)"
                           },
                           "columns": {
                             "type": "integer",
@@ -15083,9 +15671,10 @@
                               "16:9",
                               "3:4",
                               "2:3",
-                              "9:16"
+                              "9:16",
+                              "square"
                             ],
-                            "description": "Cell or image aspect ratio: auto, original, 1:1, 4:3, 3:2, 16:9, 3:4, 2:3, 9:16"
+                            "description": "Cell or image aspect ratio: auto, original, 1:1 (alias square), 4:3, 3:2, 16:9, 3:4, 2:3, 9:16"
                           },
                           "fit": {
                             "enum": [
@@ -15147,10 +15736,191 @@
                           "kind",
                           "images"
                         ]
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "kind": {
+                            "const": "callout"
+                          },
+                          "tone": {
+                            "enum": [
+                              "info",
+                              "success",
+                              "warning",
+                              "danger",
+                              "accent"
+                            ]
+                          },
+                          "title": {
+                            "type": "string",
+                            "maxLength": 200
+                          },
+                          "text": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 16000
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "text"
+                        ]
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "kind": {
+                            "const": "kv"
+                          },
+                          "title": {
+                            "type": "string",
+                            "maxLength": 200
+                          },
+                          "columns": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 3
+                          },
+                          "items": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 40,
+                            "items": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "properties": {
+                                "label": {
+                                  "type": "string",
+                                  "minLength": 1,
+                                  "maxLength": 160
+                                },
+                                "value": {
+                                  "type": "string",
+                                  "minLength": 1,
+                                  "maxLength": 2000
+                                },
+                                "tone": {
+                                  "enum": [
+                                    "default",
+                                    "accent",
+                                    "success",
+                                    "warning",
+                                    "danger"
+                                  ]
+                                }
+                              },
+                              "required": [
+                                "label",
+                                "value"
+                              ]
+                            }
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "items"
+                        ]
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "kind": {
+                            "const": "checklist"
+                          },
+                          "title": {
+                            "type": "string",
+                            "maxLength": 200
+                          },
+                          "items": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 100,
+                            "items": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "properties": {
+                                "text": {
+                                  "type": "string",
+                                  "minLength": 1,
+                                  "maxLength": 1000
+                                },
+                                "checked": {
+                                  "type": "boolean"
+                                },
+                                "meta": {
+                                  "type": "string",
+                                  "maxLength": 160
+                                }
+                              },
+                              "required": [
+                                "text"
+                              ]
+                            }
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "items"
+                        ]
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "kind": {
+                            "const": "files"
+                          },
+                          "title": {
+                            "type": "string",
+                            "maxLength": 200
+                          },
+                          "files": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 100,
+                            "items": {
+                              "oneOf": [
+                                {
+                                  "type": "integer",
+                                  "minimum": 1
+                                },
+                                {
+                                  "type": "string",
+                                  "minLength": 1,
+                                  "maxLength": 1000
+                                }
+                              ]
+                            }
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "files"
+                        ]
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "kind": {
+                            "const": "divider"
+                          },
+                          "label": {
+                            "type": "string",
+                            "maxLength": 120
+                          }
+                        },
+                        "required": [
+                          "kind"
+                        ]
                       }
                     ]
                   },
-                  "description": "Ordered sequence of interleaved text and media blocks rendered inside this single message"
+                  "description": "Ordered sequence of interleaved text, media, callout, key-value, checklist, files and divider blocks rendered inside this single message"
                 },
                 "groups": {
                   "type": "object",
@@ -15167,6 +15937,7 @@
                           "grid-2x2",
                           "grid-3x3",
                           "hero",
+                          "mosaic",
                           "masonry",
                           "strip",
                           "stack",
@@ -15192,7 +15963,7 @@
                           "side-by-side",
                           "vertical"
                         ],
-                        "description": "Gallery layout: auto (smart multi-photo album), single, row (1 horizontal row e.g. 3-up), grid, grid-2x2 (4-grid; alias 2x2/4-grid), grid-3x3 (9-grid; alias 3x3/9-grid), grid-2x3/6-grid (3-col 6-grid), hero (lead image + supporting row), masonry (natural aspect ratios), strip (horizontal scroll strip), stack (vertical editorial stack), compare (side-by-side)"
+                        "description": "Gallery layout: auto (smart multi-photo album), single, row (1 horizontal row e.g. 3-up), grid, grid-2x2 (4-grid; alias 2x2/4-grid), grid-3x3 (9-grid; alias 3x3/9-grid), grid-2x3/6-grid (3-col 6-grid), hero (lead image + supporting row), mosaic (adaptive bento lead + companion cells), masonry (natural aspect ratios), strip (horizontal scroll strip; alias carousel), stack (vertical editorial stack), compare (side-by-side)"
                       },
                       "columns": {
                         "type": "integer",
@@ -15233,9 +16004,10 @@
                           "16:9",
                           "3:4",
                           "2:3",
-                          "9:16"
+                          "9:16",
+                          "square"
                         ],
-                        "description": "Cell or image aspect ratio: auto, original, 1:1, 4:3, 3:2, 16:9, 3:4, 2:3, 9:16"
+                        "description": "Cell or image aspect ratio: auto, original, 1:1 (alias square), 4:3, 3:2, 16:9, 3:4, 2:3, 9:16"
                       },
                       "fit": {
                         "enum": [
@@ -15309,6 +16081,7 @@
                     "grid-2x2",
                     "grid-3x3",
                     "hero",
+                    "mosaic",
                     "masonry",
                     "strip",
                     "stack",
@@ -15334,7 +16107,7 @@
                     "side-by-side",
                     "vertical"
                   ],
-                  "description": "Gallery layout: auto (smart multi-photo album), single, row (1 horizontal row e.g. 3-up), grid, grid-2x2 (4-grid; alias 2x2/4-grid), grid-3x3 (9-grid; alias 3x3/9-grid), grid-2x3/6-grid (3-col 6-grid), hero (lead image + supporting row), masonry (natural aspect ratios), strip (horizontal scroll strip), stack (vertical editorial stack), compare (side-by-side)"
+                  "description": "Gallery layout: auto (smart multi-photo album), single, row (1 horizontal row e.g. 3-up), grid, grid-2x2 (4-grid; alias 2x2/4-grid), grid-3x3 (9-grid; alias 3x3/9-grid), grid-2x3/6-grid (3-col 6-grid), hero (lead image + supporting row), mosaic (adaptive bento lead + companion cells), masonry (natural aspect ratios), strip (horizontal scroll strip; alias carousel), stack (vertical editorial stack), compare (side-by-side)"
                 },
                 "columns": {
                   "type": "integer",
@@ -15375,9 +16148,10 @@
                     "16:9",
                     "3:4",
                     "2:3",
-                    "9:16"
+                    "9:16",
+                    "square"
                   ],
-                  "description": "Cell or image aspect ratio: auto, original, 1:1, 4:3, 3:2, 16:9, 3:4, 2:3, 9:16"
+                  "description": "Cell or image aspect ratio: auto, original, 1:1 (alias square), 4:3, 3:2, 16:9, 3:4, 2:3, 9:16"
                 },
                 "fit": {
                   "enum": [

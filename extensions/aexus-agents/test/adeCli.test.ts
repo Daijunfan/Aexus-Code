@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, realpath, rename, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { createServer as createHttpServer } from 'node:http';
 import { createRequire } from 'node:module';
@@ -21,7 +22,9 @@ test('ADE CLI forwards messages and page arguments to the requested window', { s
 	t.after(() => rm(home, { recursive: true }));
 	const dir = path.join(home, '.aexus-code', 'run');
 	await mkdir(dir, { recursive: true, mode: 0o700 });
+	let connections = 0;
 	const server = createServer(connection => {
+		connections++;
 		let request = '';
 		connection.setEncoding('utf8');
 		connection.on('data', part => {
@@ -36,6 +39,83 @@ test('ADE CLI forwards messages and page arguments to the requested window', { s
 		server.listen(path.join(dir, process.pid + '.sock'), resolve);
 	});
 	t.after(() => server.close());
+	const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, ELECTRON_RUN_AS_NODE: '1' };
+	const work = (...args: string[]) => promisify(execFile)(process.execPath, [cli, ...args], { env, timeout: 5000, windowsHide: true });
+	const bot = path.join(home, '.aexus-bot');
+	const tokenFile = path.join(bot, 'token');
+	await mkdir(path.join(bot, 'agent-access'), { recursive: true });
+	await writeFile(tokenFile, 'denied\n');
+	const ids = ['granted', 'denied', 'revoked'];
+	const tokens = ids.map(employeeId => ({ employeeId, hash: createHash('sha256').update(employeeId).digest('hex') }));
+	await writeFile(path.join(bot, 'agent-access', 'tokens.json'), JSON.stringify(tokens));
+	await writeFile(path.join(bot, 'sessions.json'), JSON.stringify({ sessions: ids.map(id => ({ id, buildApiGranted: id !== 'denied' })) }));
+	env.AEXUS_BOT_HOME = bot;
+	const denied = async (verb = 'status') => assert.rejects(work('secretary', verb), (err: Error & { stdout: string; code: number }) => {
+		assert.equal(err.code, 1);
+		assert.match(JSON.parse(err.stdout).error, /disabled.*@Build-API.*private chat/i);
+		return true;
+	});
+	for (const key of ['AEXUS_BOT_EMPLOYEE', 'AEXUS_AGENT_ACCESS_TOKEN', 'AEXUS_BOT_TOKEN_FILE', 'AEXUS_BOT_SOCKET']) {
+		delete env[key];
+	}
+	const control = createServer(client => {
+		let request = '';
+		client.setEncoding('utf8').on('data', part => {
+			request += part;
+			if (!request.endsWith('\n')) { return; }
+			const { cmd, auth } = JSON.parse(request);
+			assert.equal(cmd, 'auth.whoami');
+			const principal = { kind: auth === 'operator' ? 'operator' : 'agent', employeeId: auth };
+			client.write(JSON.stringify({ ok: true, data: { principal, buildApiGranted: auth === 'granted' || auth === 'operator' } }) + '\n');
+		});
+	});
+	const endpoint = path.join(bot, 'control.sock');
+	await new Promise<void>(resolve => control.listen(endpoint, resolve));
+	t.after(() => control.close());
+	for (const online of [true, false]) {
+		if (!online) { await new Promise<void>(resolve => control.close(() => resolve())); }
+		env.AEXUS_WORK_BUILD_API_GRANTED = '1';
+		env.AEXUS_AGENT_ACCESS_TOKEN = 'denied';
+		await denied();
+		delete env.AEXUS_AGENT_ACCESS_TOKEN;
+		env.AEXUS_BOT_TOKEN_FILE = tokenFile;
+		await denied('help');
+		delete env.AEXUS_BOT_TOKEN_FILE;
+		env.AEXUS_BOT_EMPLOYEE = 'denied';
+		await denied();
+		env.AEXUS_AGENT_ACCESS_TOKEN = 'granted';
+		await denied();
+		delete env.AEXUS_BOT_EMPLOYEE;
+		delete env.AEXUS_WORK_BUILD_API_GRANTED;
+		if (online) {
+			env.AEXUS_BOT_SOCKET = endpoint;
+			env.AEXUS_AGENT_ACCESS_TOKEN = 'revoked'; // stale local grant must not override live denial
+			await denied();
+			env.AEXUS_AGENT_ACCESS_TOKEN = 'operator';
+			await denied();
+			delete env.AEXUS_BOT_SOCKET;
+		}
+		assert.equal(connections, online ? 0 : 1);
+		env.AEXUS_AGENT_ACCESS_TOKEN = 'granted';
+		delete env.AEXUS_CODE_WINDOW;
+		assert.deepEqual(JSON.parse((await work('secretary', 'status')).stdout).result, ['secretary', 'status']);
+	}
+	delete env.AEXUS_AGENT_ACCESS_TOKEN;
+	await writeFile(tokenFile, 'granted\n');
+	env.AEXUS_BOT_TOKEN_FILE = tokenFile;
+	delete env.AEXUS_CODE_WINDOW;
+	assert.deepEqual(JSON.parse((await work('secretary', 'status')).stdout).result, ['secretary', 'status']);
+	env.AEXUS_CODE_WINDOW = '99999999';
+	assert.deepEqual(JSON.parse((await work('secretary', 'send', 'help', '--wait')).stdout).result, ['secretary', 'send', 'help', '--wait']);
+	await assert.rejects(work('--window', env.AEXUS_CODE_WINDOW, 'secretary', 'status'));
+	const other = createServer(socket => socket.destroy());
+	await new Promise<void>(resolve => other.listen(path.join(dir, process.ppid + '.sock'), resolve));
+	t.after(() => other.close());
+	await assert.rejects(work('secretary', 'status'), (err: Error & { stdout: string }) => {
+		assert.match(JSON.parse(err.stdout).error, /Multiple windows/);
+		return true;
+	});
+	assert.equal(connections, 4);
 	const run = async (args: string[], input?: string) => {
 		const result = promisify(execFile)(process.execPath, [cli, '--window', String(process.pid), ...args],
 			{ env: { ...process.env, HOME: home }, timeout: 5000, windowsHide: true });
@@ -136,6 +216,14 @@ test('CLI help includes each documented API once with its arguments and descript
 });
 
 const help = (...args: string[]) => execFileSync(process.execPath, [cli, ...args], { env: { ...process.env, AEXUS_CODE_WINDOW: 'invalid' }, encoding: 'utf8', windowsHide: true });
+
+test('secretary help documents every verb, send targets and context pagination', () => {
+	const text = help('secretary', 'help');
+	assert.deepEqual([...text.matchAll(/^  secretary (\w+)/gm)].map(m => m[1]).sort(),
+		['ask', 'context', 'history', 'list', 'new', 'open', 'rename', 'resume', 'send', 'status', 'stop']);
+	assert.ok(text.includes('secretary send [ENGINE_OR_URI] MESSAGE [--wait]'));
+	assert.ok(text.includes('secretary context [ENGINE_OR_URI] [LIMIT] [OFFSET]'));
+});
 
 test('ADE page help and page move --help render the local API catalog', () => {
 	const { usage, groups } = createRequire(import.meta.url)('../bin/ade-api.json');

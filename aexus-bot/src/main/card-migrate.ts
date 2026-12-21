@@ -428,6 +428,10 @@ export async function migrateEmployee(
           if (!plan.cleanFolderName) delete next.folderName
           delete next.pluginId; delete next.threadId; delete next.claudeSessionId; delete next.clineSessionId; delete next.clineConfigRoot
           delete next.piSessionId; delete next.piSessionFile; delete next.piConfigRoot; delete next.nativeConfigRoot; delete next.nativeOwnership; delete next.instructionContext
+          if (plan.targetWorkspaceMode === 'cloud') {
+            delete next.buildApiGranted
+            delete next.buildApiGrantedAt
+          }
           if (!plan.sameLocationKindSwitchOnly) delete next.clonedFrom
           if (!migrationContext) delete next.clonedContext
           draft.sessions[idx] = next

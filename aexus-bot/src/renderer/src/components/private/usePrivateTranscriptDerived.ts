@@ -31,7 +31,7 @@ import { messageGroups } from '../../chat/messagePresentation'
 import type { MessageViewportHandle } from '../../chat/MessageViewport'
 import { useMessageChrome } from '../../chat/useMessageChrome'
 import { useReadingPosition, type ReadingPosition } from '../../chat/useReadingPosition'
-import { useReadAtBottom, useReplyRead, useVisibleReceipt } from '../../chat/useReplyRead'
+import { useReadAtBottom, useVisibleReceipt } from '../../chat/useReplyRead'
 import { translate as uiText } from '../../i18n'
 import { useDialogFocus } from '../../office/useDialogFocus'
 import { resolveScopedPortalContainer, resolveScopedRoot, useHostRuntime } from '../../runtime/hostContext'
@@ -507,18 +507,6 @@ export function usePrivateTranscriptDerived({
     availableModels.find((m) => m.value === active.model)?.displayName ?? active.model ?? uiText('Configured model')
   const work = employeeSettings(propStore ?? ({} as Store), employee).mode === 'work'
 
-  useReplyRead(
-    transcript,
-    employee.id,
-    employee.lastReply,
-    view.kind === 'conversation' &&
-      !messageProfile &&
-      !messengerUI.library &&
-      !editingEmployee &&
-      !view.tools &&
-      !!active.items.some((item) => item.id === employee.lastReply?.itemId),
-    view.kind,
-  )
   useVisibleReceipt(
     transcript,
     messageMode && privateIncoming && privateUnread
@@ -541,8 +529,10 @@ export function usePrivateTranscriptDerived({
     visibleItems,
   )
 
+  // direct.send starts a session by employee ID. Workbench commands require a live session.
+  const canCompose = messageMode ? !employee.workspaceError && !!(employee.remote?.directory || employee.cwd) : !!liveActive
   const privateDrop = useChatFileDrop({
-    enabled: !!liveActive,
+    enabled: canCompose,
     onDropFiles: (droppedFiles) => {
       composerHandleRef.current?.pasteImages(droppedFiles)
     },
@@ -567,6 +557,7 @@ export function usePrivateTranscriptDerived({
     fastAvailable,
     modelLabel,
     work,
+    canCompose,
     privateDrop,
   }
 }

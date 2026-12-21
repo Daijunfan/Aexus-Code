@@ -63,7 +63,7 @@ function route(context:ChannelTaskContext,caller:RequestContext,workScopes=new M
  return routing.run(key,()=>withCaller(caller,()=>routeRecipients({context,recipients:channelDeliveries(context.channelId,context.entryId).filter(target=>target.status==='pending'),concurrency:1,
   scope:target=>{const accepted=workScopes.get(target.employeeId);return {delegation:target.mode==='work'?accepted!.delegation:{requestedBy:caller.principal,requestId:caller.requestId,credentialHash:caller.credentialHash,channelNotice:{...context,employeeId:target.employeeId}}}},
   validate:(id,delegation)=>{validateDelegation(delegation,id);channelAcknowledgmentPolicy(context,id)},
-  input:()=>{requireSavedChannelEntry(context.channelId,context.entryId);const value=entry(context);return {text:value.kind==='news'?'[Channel news reference '+context.entryId+']':sharedUploadNotice(value.message.text,value.message.attachments)}},
+  input:()=>{requireSavedChannelEntry(context.channelId,context.entryId);const value=entry(context);return {text:value.kind==='news'?'[Channel news reference '+context.entryId+']':value.message.text}},
   update:(id,patch,onlyPending)=>recordChannelDelivery(id,context,patch,onlyPending)
  })))
 }
@@ -91,7 +91,7 @@ export function channelTaskPrompt(context:ChannelTaskContext,employeeId:string,d
  if(!delegation)throw Error('Channel delivery authority is missing');validateDelegation(delegation,employeeId)
  const value=entry(context),policy=channelAcknowledgmentPolicy(context,employeeId),row=channel(context.channelId);let reply:unknown
  if(value.kind==='message'&&value.message.replyTo)reply=entry({channelId:context.channelId,entryId:value.message.replyTo})
- const base='[Channel context]\n'+JSON.stringify({conversationType:'channel',conversationId:row.id,channelId:row.id,channelName:row.name,entryId:context.entryId,mode:policy.mode,acknowledgment:policy,...(!reading?{history:historyRoute(row.id,context.entryId)}:{}),source:value.kind==='news'?value.post:{...value.message,text},...(reply?{reply}:{})})
+ const base='[Channel context]\n'+JSON.stringify({conversationType:'channel',conversationId:row.id,channelId:row.id,channelName:row.name,entryId:context.entryId,mode:policy.mode,acknowledgment:policy,...(!reading?{history:historyRoute(row.id,context.entryId)}:{}),source:value.kind==='news'?value.post:{...value.message,text:sharedUploadNotice(text,value.message.attachments)},...(reply?{reply}:{})})
  if(reading)return base
  const batch=value.kind==='message'&&value.message.trigger?value.message.trigger:undefined
  const batchSource=batch?'\n[Counted source batch]\n'+JSON.stringify({batchId:batch.batchId,postCount:batch.postCount,command:'channel.post-trigger-batch',args:{id:row.id,batchId:batch.batchId,offset:0,limit:50}}):''

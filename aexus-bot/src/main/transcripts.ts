@@ -419,9 +419,9 @@ export function resolveMessageReply(id:string,target:unknown,quote?:MessageQuote
 }
 
 /** Note the user's own turn, which the engines echo but the mirror needs at once. */
-export function recordUser(sessionId: string, text: string,images?:string[],reply?:MessageReply,author?:PrincipalRef,files?:MessageAttachment[],taskId?:string,sourceView?:import('../shared/message-source').MessageSourceView) {
+export function recordUser(sessionId: string, text: string,images?:string[],reply?:MessageReply,author?:PrincipalRef,files?:MessageAttachment[],taskId?:string,sourceView?:import('../shared/message-source').MessageSourceView,capabilityGrants?:Array<'build-api'>) {
   const s = conv(sessionId)
-  const item:Extract<Item,{role:'user'}>={role:'user',id:'u'+uid(),createdAt:Date.now(),text,images,...(sourceView?{sourceView}:{}),...(taskId?{outbound:{taskId}}:{}),...(files?.length?{files}:{}),...(author?{author}:{}),...(reply?{reply}:{})}
+  const item:Extract<Item,{role:'user'}>={role:'user',id:'u'+uid(),createdAt:Date.now(),text,images,...(capabilityGrants?{capabilityGrants}:{}),...(sourceView?{sourceView}:{}),...(taskId?{outbound:{taskId}}:{}),...(files?.length?{files}:{}),...(author?{author}:{}),...(reply?{reply}:{})}
   const items=[...s.items,item]
   conversations.set(sessionId, {
     ...s,

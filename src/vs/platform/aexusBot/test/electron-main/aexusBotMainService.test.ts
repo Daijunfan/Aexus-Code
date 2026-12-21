@@ -26,6 +26,7 @@ import { AexusBotMainService } from '../../electron-main/aexusBotMainService.js'
 suite('AexusBotMainService', () => {
 	const disposables = ensureNoDisposablesAreLeakedInTestSuite();
 	let root: string;
+	let appRoot: string;
 	let service: AexusBotMainService;
 	let lifecycle: Emitter<ShutdownEvent>;
 	let server: Server | undefined;
@@ -34,13 +35,14 @@ suite('AexusBotMainService', () => {
 
 	setup(async () => {
 		root = await fs.mkdtemp(join(tmpdir(), 'aexus-bot-service-'));
-		savedEnv = Object.fromEntries(['AEXUS_BOT_HOME', 'AEXUS_BOT_EMBEDDED_DIR', 'AEXUS_ADE_TOKEN', 'ade_control_socket'].map(key => [key, process.env[key]]));
+		appRoot = root;
+		savedEnv = Object.fromEntries(['AEXUS_BOT_HOME', 'AEXUS_BOT_EMBEDDED_DIR', 'AEXUS_ADE_TOKEN', 'ade_control_socket', 'AEXUS_WORK_BUILD_API_GRANTED'].map(key => [key, process.env[key]]));
 		process.env.AEXUS_BOT_HOME = root;
 		process.env.AEXUS_BOT_EMBEDDED_DIR = root;
 		lifecycle = disposables.add(new Emitter<ShutdownEvent>());
 		service = disposables.add(new AexusBotMainService(
 			upcastPartial<IBrowserViewMainService>({ tryGetBrowserView: id => id === 'work' ? view : undefined }),
-			upcastPartial<IEnvironmentMainService>({ appRoot: root, isBuilt: true }),
+			upcastPartial<IEnvironmentMainService>({ get appRoot() { return appRoot; }, isBuilt: true }),
 			upcastPartial<ILifecycleMainService>({ onWillShutdown: lifecycle.event }),
 			new NullLogService()
 		));
@@ -170,18 +172,39 @@ suite('AexusBotMainService', () => {
 		}
 	});
 
-	test('strips Build control credentials from the Work daemon environment', async () => {
+	test('passes Build discovery paths without control credentials or an employee grant', async () => {
 		process.env.AEXUS_ADE_TOKEN = 'test-token';
 		process.env.ade_control_socket = 'test-socket';
+		process.env.AEXUS_WORK_BUILD_API_GRANTED = '1';
 		await daemon(`
-			const keys = Object.keys(process.env).filter(key => /^(AEXUS_ADE_|ADE_)/i.test(key));
-			require('fs').writeFileSync('inherited', JSON.stringify(keys));
+			const env = process.env;
+			const keys = Object.keys(env).filter(key => /^(AEXUS_ADE_|ADE_|AEXUS_WORK_BUILD_API_GRANTED$)/i.test(key));
+			require('fs').writeFileSync('inherited', JSON.stringify([keys, env.AEXUS_CODE_WINDOW,
+				env.AEXUS_CODE_APP_ROOT, env.AEXUS_CODE_ADE_CLI, env.AEXUS_CODE_NODE_BIN]));
 			process.on('message', () => process.exit(0));
 			process.send({ type: 'aexus-bot:ready', port: 32123 });
 		`);
 		assert.strictEqual((await service.ensureStarted()).state, 'ready');
-		assert.deepStrictEqual(JSON.parse(await fs.readFile(join(root, 'inherited'), 'utf8')), []);
+		assert.deepStrictEqual(JSON.parse(await fs.readFile(join(root, 'inherited'), 'utf8')), [
+			[], String(process.pid), root, join(root, 'extensions/aexus-agents/bin/ade.cjs'), process.execPath
+		]);
 	});
+
+	for (const folder of ['app.asar.unpacked', 'app']) {
+		test('resolves the packaged ADE CLI in resources/' + folder, async () => {
+			appRoot = join(root, 'resources', 'app.asar');
+			const bin = join(root, 'resources', folder, 'extensions/aexus-agents/bin');
+			await fs.mkdir(bin, { recursive: true });
+			await fs.writeFile(join(bin, 'ade.cjs'), '');
+			await daemon(`
+				require('fs').writeFileSync('cli', process.env.AEXUS_CODE_ADE_CLI);
+				process.on('message', () => process.exit(0));
+				process.send({ type: 'aexus-bot:ready', port: 32123 });
+			`);
+			assert.strictEqual((await service.ensureStarted()).state, 'ready');
+			assert.strictEqual(await fs.readFile(join(root, 'cli'), 'utf8'), join(bin, 'ade.cjs'));
+		});
+	}
 
 	test('external attach uses loopback only and leaves the external owner running', async () => {
 		const url = await external();

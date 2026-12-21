@@ -17,7 +17,7 @@
 | News | 多平台只读订阅频道与文章阅读 | `channel.*` |
 | Library（位于 Settings 内） | 文件夹书架、Saved Clips、工作区与基础文件预览、超级搜索、SSH 云主机 | `library.*`、`host.*`、`assets.*` |
 
-内部兼容标识 `messages/news`、`library`（Settings 查看入口）、工具名 `aexus_bot_*`、既有目录和原生会话 ID 保持稳定。Work 员工与 Work Secretary 严格限定在 Work（`aexus-bot`）域内运作，不得访问或控制 Build IDE 宿主（如 `~/.aexus-code`、`ade.cjs` 或 `ADE_*`/`AEXUS_ADE_*` 通道）。
+内部兼容标识 `messages/news`、`library`（Settings 查看入口）、工具名 `aexus_bot_*`、既有目录和原生会话 ID 保持稳定。Work 员工与 Work Secretary 默认严格限定在 Work（`aexus-bot`）域内运作，不得访问或控制 Build IDE 宿主（如 `~/.aexus-code`、`ade.cjs` 或 `AEXUS_CODE_*`/`ADE_*`/`AEXUS_ADE_*` 通道）；仅当用户在 Work 私聊中通过 `@Build-API` 明确授权且运行时确认 `[Aexus Build-API Capability Grant]` 后，该员工才可使用 `aexus-code ade` / `ade.cjs` 操作 Build 视图与 Build Secretary。
 
 ## 回复到哪里
 
@@ -27,7 +27,7 @@
 4. 用户本条明确指定其他目的地时按其要求发送；不要因为历史任务曾私聊就把原生对话发到私聊。
 5. 静默阅读阶段只接收上下文，不能发言、写入或产生互相唤醒。阅读回执由 Core 维护。
 
-引用只代表对应原文；附件需要在实际执行工作区读取。原生思考与工具过程保留在原生完整会话，不能把内部 ID、路由提示或工具结果当成面向用户的答复。
+引用只代表对应原文；私聊上传的文件与图片保存在当前员工工作区 `uploads/`（Agent 收到隐藏的 `[User uploaded workspace attachments]` 结构化路径说明），群聊共享文件保存在群工作区（Agent 收到 `[User uploaded shared files]`），均应直接在对应工作区读取，禁止将内部路径标签或提示词注入原样复述给用户。原生思考与工具过程保留在原生完整会话，不能把内部 ID、路由提示或工具结果当成面向用户的答复。
 
 ## 任务与工具
 

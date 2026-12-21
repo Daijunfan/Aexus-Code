@@ -34,7 +34,7 @@ import {exposeClaudeSdk} from './engines/claude-sdk'
 import {ensureHomeMigrated} from './home-migration'
 import {acquireRuntimeLock,acquireRuntimeLockAsync} from './runtime-lock'
 import {publishReply,beginReplyTurn,endReplyTurn,recordDirectReply,acknowledgeDirectReply} from './reply-receipts'
-import {flushAllPendingDirectMessages,setDirectEmitter,setDirectReplyHandlers,setDirectClearHandler,recordDirectReceipt} from './direct-messages'
+import {flushAllPendingDirectMessages,setDirectEmitter,setDirectReplyHandlers,setDirectClearHandler,recordDirectReceipt,failUndeliveredDirectInput} from './direct-messages'
 import {flushAllPendingTranscripts,recordNativeInput,scheduleTranscriptSave,transcriptItemsReadOnly} from './transcripts'
 import {setManagementActivityEmitter,setManagementTask,clearManagementInteraction,pruneManagementActivity,resetManagementActivity} from './management-activity'
 import {startInitializations,stopInitializations} from './initialization'
@@ -370,6 +370,10 @@ export function startRuntime(
         setManagementTask(cardId,state?.currentTask)
         updateChatDelivery(cardId,state?.currentTask?.chat,{status:'running',sessionId:id,...(!state?.driverSendInProgress&&state?.currentTask?.messageId?{taskId:state.currentTask.messageId}:{})})
       }
+      // Core queue acceptance precedes native intake. Settle the exact task before clearing currentTask.
+      if(cardId&&finishingTaskId&&(channel==='session:error'||channel==='session:closed'||channel==='session:end'||channel==='session:result'&&payload.success===false)){
+        failUndeliveredDirectInput(cardId,finishingTaskId,String(payload.error??payload.message??'Employee session connection ended before delivery'))
+      }
       if(cardId&&channel==='session:result'&&payload?.success===false){
         const errText=String(payload.error??'Engine task failed')
         const sessionDead=Boolean(state?.ended||state?.driver.isAlive?.()===false)
@@ -450,12 +454,12 @@ export function startRuntime(
       }
       if (channel === 'session:agent') recordAgent(id,payload.event)
       if (channel === 'session:codex') recordCodex(id, payload.event)
-      if (channel === 'session:user') {const item=recordUser(id,payload.text,payload.images,payload.reply,payload.author,payload.files,payload.taskId,payload.sourceView);payload.itemId=item.id;payload.createdAt=item.createdAt}
+      if (channel === 'session:user') {const item=recordUser(id,payload.text,payload.images,payload.reply,payload.author,payload.files,payload.taskId,payload.sourceView,payload.capabilityGrants);payload.itemId=item.id;payload.createdAt=item.createdAt}
       if (channel === 'session:receipt') {
         recordOutboundReceipt(id,payload.taskId,payload.stage,'coalesced')
         if(cardId)recordDirectReceipt(cardId,payload.taskId,payload.stage)
         const task=state?.currentTask
-        if(cardId&&task&&task.messageId===payload.taskId&&task.chat)updateChatDelivery(cardId,task.chat,{deliveredAt:Date.now()})
+        if(cardId&&task&&task.messageId===payload.taskId&&task.chat)updateChatDelivery(cardId,task.chat,{deliveredAt:Date.now(),...(payload.stage==='read'&&!state?.acknowledging?{readAt:Date.now()}:{})})
       }
       if (channel === 'session:turn-start') markTurnStart(id)
       if (channel === 'session:turn-end' || channel === 'session:interrupted' || channel === 'session:end' || channel === 'session:closed') markTurnEnd(id)

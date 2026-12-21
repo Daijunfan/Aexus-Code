@@ -68,14 +68,17 @@ export const STRIPPED_CLOUD_SCM_SECRET_PATTERNS: readonly RegExp[] = [
   /^NPM_TOKEN$/,
   /^SLACK_/,
   /^NOTION_/,
-  /^AEXUS_ADE_/,
-  /^ADE_/,
+  /^AEXUS_ADE_/i,
+  /^AEXUS_CODE_/i,
+  /^AEXUS_WORK_BUILD_API_GRANTED$/i,
+  /^ELECTRON_RUN_AS_NODE$/i,
+  /^ADE_/i,
 ]
 
 /** Full secret env pattern list including Core tokens and all engine/cloud/SCM secrets. */
 export const STRIPPED_SECRET_ENV_PATTERNS: readonly RegExp[] = [
   /^AGENTS_/,
-  /^AEXUS_/,
+  /^AEXUS_/i,
   /^ANTHROPIC_/,
   /^CLAUDE_/,
   /^OPENAI_/,
@@ -96,7 +99,7 @@ export const STRIPPED_SECRET_ENV_PATTERNS: readonly RegExp[] = [
   /^NPM_TOKEN$/,
   /^SLACK_/,
   /^NOTION_/,
-  /^ADE_/,
+  /^ADE_/i,
 ]
 
 const STRIPPED_CORE_SET = new Set<string>(STRIPPED_CORE_ENV_KEYS)
@@ -157,13 +160,17 @@ export function managerCliRoot(cwd?: string, workRoot?: string): string | undefi
 }
 
 /** Environment for a spawned CLI, with node made available and ambient cloud/SCM secrets stripped. */
+export const isAgentBin = (part: string) => /[/\\]agent-access[/\\][^/\\]+[/\\]bin$/i.test(part)
+export const buildEnvKey = (key: string) => /^(AEXUS_CODE_(WINDOW|APP_ROOT|ADE_CLI|NODE_BIN)|AEXUS_WORK_BUILD_API_GRANTED|ELECTRON_RUN_AS_NODE)$/.test(key)
+
 export function childEnv(
   cwd?: string,
   workRoot?: string,
   extra?: NodeJS.ProcessEnv,
+  { allowBuildApi = false } = {},
 ): NodeJS.ProcessEnv {
   const rawPath = process.env.PATH ?? ''
-  const parts = rawPath.split(delimiter).filter(Boolean)
+  const parts = rawPath.split(delimiter).filter(part => part && (allowBuildApi || !isAgentBin(part)))
   const codex = engineConfiguration('codex')
   const binary = codex.path ?? codex.managedPath
   const helpers = binary ? [join(dirname(binary), '../path')].filter((dir) => existsSync(dir)) : []
@@ -176,7 +183,7 @@ export function childEnv(
   const env: NodeJS.ProcessEnv = {}
   for (const [key, value] of Object.entries(process.env)) {
     if (value === undefined) continue
-    if (STRIPPED_CORE_SET.has(key) || isCloudOrScmSecretEnvKey(key)) continue
+    if (STRIPPED_CORE_SET.has(key) || (isCloudOrScmSecretEnvKey(key) && !(allowBuildApi && buildEnvKey(key)))) continue
     env[key] = value
   }
 
@@ -206,7 +213,9 @@ export function childEnv(
 
   if (extra) {
     for (const [key, value] of Object.entries(extra)) {
-      if (value === undefined) delete result[key]
+      if (/^(AEXUS_CODE_|AEXUS_WORK_BUILD_API_GRANTED$|ELECTRON_RUN_AS_NODE$)/i.test(key) && !(allowBuildApi && buildEnvKey(key))) continue
+      if (key === 'PATH' && value && !allowBuildApi) result.PATH = value.split(delimiter).filter(part => !isAgentBin(part)).join(delimiter)
+      else if (value === undefined) delete result[key]
       else result[key] = value
     }
   }

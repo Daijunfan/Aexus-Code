@@ -6,7 +6,7 @@ import type {DeepSeekProvider} from '../claude-provider'
 export type EngineDriver={
   send(text:string,images:ImageInput[],taskId?:string):void
   /** Must reject if the session is closed, not running a turn, or the turn is already ending/closed rather than silently dropping input. */
-  steer(text:string):Promise<void>
+  steer(text:string,taskId?:string):Promise<void>
   interrupt():Promise<void>
   close():Promise<void>
   whenIdle():Promise<void>

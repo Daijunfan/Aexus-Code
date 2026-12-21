@@ -118,6 +118,7 @@ export async function nativeCodexRequest(
   id: string,
   method: string,
   params: Record<string, unknown> = {},
+  onSubmitted?: () => void,
 ): Promise<any> {
   if (method === 'turn/steer') {
     const gate = startingTurns.get(id)
@@ -152,7 +153,13 @@ export async function nativeCodexRequest(
           : {}),
     }
   }
-  return session.call(method, params)
+  const response = session.call(method, params)
+  onSubmitted?.()
+  const result = await response
+  if (method === 'turn/steer' && result?.turnId && result.turnId !== params.expectedTurnId) {
+    throw Error('Codex acknowledged a different turn')
+  }
+  return result
 }
 
 /** Keep fork naming on the new thread; ordinary scoped requests always target the active thread. */

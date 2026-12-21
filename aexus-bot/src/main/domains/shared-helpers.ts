@@ -363,7 +363,7 @@ export function assertSafeLocalDestination(targetPath: string): void {
   }
 }
 
-export async function attachmentDirectory(conversation: string): Promise<FileLocation> {
+export async function attachmentDirectory(conversation: string, work: boolean): Promise<FileLocation> {
   if (!/^(employee|group|channel):[a-zA-Z0-9_-]+$/.test(conversation)) throw Error('Choose a valid conversation')
   if (!conversation.startsWith('employee:')) {
     conversationFileEndpoint(conversation, '.', true)
@@ -372,17 +372,18 @@ export async function attachmentDirectory(conversation: string): Promise<FileLoc
   const id = conversation.slice('employee:'.length)
   const to: FileLocation = { employee: id, path: '.' }
   const endpoint = fileEndpoint(to, true)
-  const directory = '.agents-attachments/' + randomUUID()
-  const call = (operation: string, args: Record<string, unknown>) =>
-    endpoint.remote ? remoteFiles('attachment-' + id, endpoint.remote, operation, args) : Promise.resolve(workspaceFiles(endpoint.root, operation, args))
-  if (!(await call('copy-info', { path: '.agents-attachments' })).exists) {
+  const parent = work ? '.agents-attachments' : 'uploads'
+  const call = (operation: string, path: string) =>
+    endpoint.remote ? remoteFiles('attachment-' + id, endpoint.remote, operation, { path }) : workspaceFiles(endpoint.root, operation, { path })
+  if (!(await call('copy-info', parent)).directory) {
     try {
-      await call('mkdir', { path: '.agents-attachments' })
+      await call('mkdir', parent)
     } catch (error) {
-      if (!(await call('copy-info', { path: '.agents-attachments' })).directory) throw error
+      if (!(await call('copy-info', parent)).directory) throw error
     }
   }
-  await call('mkdir', { path: directory })
+  const directory = work ? parent + '/' + randomUUID() : parent
+  if (work) await call('mkdir', directory)
   return { ...to, path: directory }
 }
 

@@ -3,7 +3,7 @@
 //   1) enqueueMessage defers dispatchQueued via queueMicrotask so enqueueMessage returns
 //      synchronously while record.phase === 'queued' and entry is in pendingMessages;
 //      synchronous / pre-commit inner sendMessage failures on idle text-only sessions
-//      transition queued receipts & DM ledger to 'interrupted' (NEVER stranded in
+//      permit explicit DM retry after a confirmed rejection (NEVER stranded in
 //      'dispatching' / PRIVATE_SEND_UNCERTAIN).
 //   2) handleDirectSend catch consults the live DM ledger state rather than the stale
 //      frozen prepareDirectInput snapshot, never overwriting 'accepted' or 'interrupted'
@@ -126,107 +126,32 @@ try {
   await rpc('session.open', { cardId: emp.id })
   await waitIdle(emp.id)
 
-  // 1a. Idle session, mode: 'enqueue', text-only local input, s.driver.send throws synchronously
-  {
-    fs.writeFileSync(driverFaultFile, '')
-    const clientMessageId = 'r6-03-idle-driver-sync-fail-1'
-    const res = await f.request(null, 'direct.send', {
-      employee: emp.id,
-      mode: 'enqueue',
-      text: 'IDLE_TEXT_ONLY_DRIVER_THROW',
-      clientMessageId,
-    })
-
-    // Must NEVER fail with PRIVATE_SEND_UNCERTAIN: either returns queued before background transition
-    // or rejects cleanly as PRIVATE_SEND_INTERRUPTED once queued dispatch settles.
-    if (res.ok) {
-      assert.equal(res.data.status, 'queued', 'Clean return must report queued status')
-    } else {
-      assert.notEqual(
-        res.code,
-        'PRIVATE_SEND_UNCERTAIN',
-        `Must never throw PRIVATE_SEND_UNCERTAIN (got ${res.code}: ${res.error})`,
-      )
-      assert.equal(res.code, 'PRIVATE_SEND_INTERRUPTED')
+  // An idle enqueue can reject before or inside driver.send. Both are safe to retry explicitly.
+  for (const [fault, text, expected] of [
+    [driverFaultFile, 'IDLE_TEXT_ONLY_DRIVER_THROW', /Simulated driver.send sync rejection/],
+    [preDriverFaultFile, 'IDLE_TEXT_ONLY_PREDRIVER_THROW', /Simulated pre-driver continueDelivery sync failure/],
+  ]) {
+    fs.writeFileSync(fault, '')
+    const args = { employee: emp.id, mode: 'enqueue', text, clientMessageId: 'r6-' + text }
+    const row = async () => (await directItems(emp.id)).find((item) => item.text === text)
+    const res = await f.request(null, 'direct.send', args)
+    if (res.ok) assert.equal(res.data.status, 'queued')
+    else {
+      assert.notEqual(res.code, 'PRIVATE_SEND_UNCERTAIN')
+      assert.match(res.error, expected)
     }
-
-    await f.until(async () => {
-      const row = (await directItems(emp.id)).find((i) => i.text === 'IDLE_TEXT_ONLY_DRIVER_THROW')
-      return row?.delivery?.state === 'interrupted'
-    }, 'DM ledger settles to interrupted after idle driver.send synchronous failure')
-
-    const allReceipts = Object.values(receiptRecords(emp.id))
-    assert.equal(
-      allReceipts.some((r) => r.phase === 'dispatching'),
-      false,
-      'No private-send-receipts record may remain stranded in phase="dispatching"',
-    )
-
-    const dmRow = (await directItems(emp.id)).find((i) => i.text === 'IDLE_TEXT_ONLY_DRIVER_THROW')
-    assert.ok(dmRow, 'DM entry persisted')
-    assert.equal(
-      dmRow.delivery?.state,
-      'interrupted',
-      "DM ledger must transition cleanly to 'interrupted' (never overwritten with 'failed')",
-    )
-
-    await deny(
-      'direct.send-status',
-      { employee: emp.id, clientMessageId },
-      'PRIVATE_SEND_INTERRUPTED',
-    )
-
-    // Retry with same clientMessageId must also report PRIVATE_SEND_INTERRUPTED and keep 'interrupted'
-    await deny(
-      'direct.send',
-      {
-        employee: emp.id,
-        mode: 'enqueue',
-        text: 'IDLE_TEXT_ONLY_DRIVER_THROW',
-        clientMessageId,
-      },
-      'PRIVATE_SEND_INTERRUPTED',
-    )
-    const dmRowAfterRetry = (await directItems(emp.id)).find((i) => i.id === dmRow.id)
-    assert.equal(dmRowAfterRetry?.delivery?.state, 'interrupted')
-
-    pass("R6-REL-01(1a): Idle mode='enqueue' with sync driver.send throw never strands 'dispatching'/PRIVATE_SEND_UNCERTAIN and settles DM ledger to 'interrupted'")
-  }
-
-  // 1b. Idle session, mode: 'enqueue', text-only local input, continueDelivery throws before invokeDriverSend
-  {
-    fs.writeFileSync(preDriverFaultFile, '')
-    const clientMessageId = 'r6-03-idle-predriver-sync-fail-1'
-    const res = await f.request(null, 'direct.send', {
-      employee: emp.id,
-      mode: 'enqueue',
-      text: 'IDLE_TEXT_ONLY_PREDRIVER_THROW',
-      clientMessageId,
-    })
-
-    if (res.ok) {
-      assert.equal(res.data.status, 'queued')
-    } else {
-      assert.equal(res.code, 'PRIVATE_SEND_INTERRUPTED')
-    }
-
-    await f.until(async () => {
-      const row = (await directItems(emp.id)).find((i) => i.text === 'IDLE_TEXT_ONLY_PREDRIVER_THROW')
-      return row?.delivery?.state === 'interrupted'
-    }, 'DM ledger settles to interrupted after pre-driver continueDelivery failure')
-
-    assert.equal(
-      Object.values(receiptRecords(emp.id)).some((r) => r.phase === 'dispatching'),
-      false,
-      'Pre-driver continueDelivery throw must never strand receipt in phase="dispatching"',
-    )
-    await deny(
-      'direct.send-status',
-      { employee: emp.id, clientMessageId },
-      'PRIVATE_SEND_INTERRUPTED',
-    )
-
-    pass("R6-REL-01(1b): Idle mode='enqueue' pre-driver continueDelivery throw transitions cleanly to 'interrupted'")
+    await f.until(async () => (await row())?.delivery?.state === 'failed', 'idle enqueue failure')
+    const failed = await row()
+    assert.match(failed.delivery.error, expected)
+    assert.equal(failed.outbound?.deliveredAt, undefined)
+    assert.equal(Object.values(receiptRecords(emp.id)).some((r) => r.phase === 'dispatching'), false)
+    assert.equal(await rpc('direct.send-status', { employee: emp.id, clientMessageId: args.clientMessageId }), undefined)
+    const retry = await rpc('direct.send', args)
+    assert.equal(retry.directMessageId, failed.id)
+    await f.until(async () => (await row())?.outbound?.readAt, 'retried after idle enqueue failure')
+    await waitIdle(emp.id)
+    assert.equal((await row()).delivery.state, 'accepted')
+    pass('R6-REL-01: failed idle enqueue permits same-key retry after ' + text)
   }
 
   // 1c. Verify session.enqueue with clientMessageId on idle session also never strands 'dispatching'

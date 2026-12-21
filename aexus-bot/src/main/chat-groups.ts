@@ -10,7 +10,7 @@ import {BOT_WORKER_GUIDANCE} from '../shared/bot-workers'
 import {botGroup,botRequest,readBotFile} from './bot-workers'
 import {requireConversation,moderateConversation,controlChanged} from './conversation-policy'
 import {groupRole,type NoticeReceipt} from '../shared/conversation-controls'
-import {sharedAttachments,conversationFileEndpoint,workspaceForMember,sharedFileIO} from './conversation-workspaces'
+import {sharedAttachmentPaths,sharedAttachments,conversationFileEndpoint,workspaceForMember,sharedFileIO} from './conversation-workspaces'
 import {WORKSPACE_FILE_PREFIX} from '../shared/conversation-workspaces'
 import {removeIndexedConversation} from './message-index-client'
 import {withGroupFileMutation} from './group-file-mutations'
@@ -303,11 +303,15 @@ bindGroupDeliveryHost({activeCardsById,requireGroupReadOnly,project,append})
 async function appendMessage(group:ChatGroup,args:Record<string,any>,targets:string[],kind:ChatMessage['kind'],broadcast=false,workTargets:string[]=[],acknowledgment=false,card?:{pollId?:string;checklistId?:string},mode:'enqueue'|'steer'='enqueue'){
  const principal=requestContext().principal,clientMessageId=messageKey(args.clientMessageId),quote=args.replyQuote===undefined?undefined:quoteShape(args.replyQuote)
  const fingerprintFor=(text:string,attachments:Pick<MessageAttachment,'path'|'bytes'|'kind'>[],layout?:import('../shared/message-layout').MessageLayout,legacyView=false)=>createHash('sha256').update(JSON.stringify([text,broadcast?[]:[...targets].sort(),kind,args.replyTo??null,...(legacyView?[null]:[]),...(quote?[quote]:[]),...(args.replyConversation?[args.replyConversation,!!args.replyTextOnly]:[]),...(attachments.length?[attachments.map(file=>[file.path,file.bytes,file.kind])]:[]),...(layout?[layout]:[]),...(args.topicId&&args.topicId!=='general'?[args.topicId]:[]),...(card?[card]:[]),...(mode==='steer'?['steer']:[])])).digest('hex')
+ if(principal.kind==='agent'&&(args.images?.length||args.files?.length)){
+  const ref='group:'+group.id
+  args={...args,images:sharedAttachmentPaths(ref,args.images),files:sharedAttachmentPaths(ref,args.files)}
+ }
  const previous=messagesReadOnly(group.id).find(message=>message.clientMessageId===clientMessageId&&authorEquals(message.author,principal))
  if(previous){
   const paths=[...attachmentPaths(args.images).map(path=>({path,kind:'image' as const})),...attachmentPaths(args.files).map(path=>({path,kind:'file' as const}))]
   const original=paths.length?(previous.attachments??readJson<Record<string,{message:ChatMessage}>>(join(directory,group.id+'-removed.json'),()=>({}))[previous.id]?.message.attachments??[]):[],snapshot=paths.map((file,index)=>({...file,bytes:original[index]?.bytes??0}))
-  const retryLayout=validateMessageLayout(args.layout,attachmentPaths(args.images).length)
+  const retryLayout=validateMessageLayout(args.layout,attachmentPaths(args.images).length,attachmentPaths(args.files).length)
   const rawRetryText=typeof args.text==='string'?args.text:''
   const text=messageText(synthesizeLayoutText(rawRetryText,retryLayout),paths.length>0,!isAppAdministrator(principal)?GROUP_PUBLISH_POLICY.maxCharacters:64000)
   if(previous.fingerprint!==fingerprintFor(text,snapshot,retryLayout)&&previous.fingerprint!==fingerprintFor(text,snapshot,retryLayout,true))throw Error('Client message ID already used with different content')
@@ -317,7 +321,7 @@ async function appendMessage(group:ChatGroup,args:Record<string,any>,targets:str
  const attachments=await groupAttachments(group.id,args.images,args.files)
  group=requireGroupReadOnly(group.id)
  const imageCount=attachments.filter(file=>file.kind==='image').length
- const layout=validateMessageLayout(args.layout,imageCount)
+ const layout=validateMessageLayout(args.layout,imageCount,attachments.length-imageCount)
  const rawText=typeof args.text==='string'?args.text:''
  const synthesized=synthesizeLayoutText(rawText,layout)
  const text=messageText(synthesized,attachments.length>0,!isAppAdministrator(principal)?GROUP_PUBLISH_POLICY.maxCharacters:64000)

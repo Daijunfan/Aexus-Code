@@ -390,13 +390,7 @@ export function usePrivateSessionLifecycle({
     models: [],
   }
 
-  const isDirectItemVisible = (item: { role?: string; delivery?: { state?: string } }) =>
-    item.role !== 'user' || !item.delivery || !['queued', 'interrupted'].includes(item.delivery.state ?? '')
-
-  const visibleItems = useMemo(
-    () => (messageMode ? privateMessages.items.filter(isDirectItemVisible) : (active.items ?? [])),
-    [messageMode, privateMessages.items, active.items],
-  )
+  const visibleItems = messageMode ? privateMessages.items : active.items
 
   useEffect(() => {
     if (messageMode && active.currentTask?.directMessageId) privateMessages.refresh()
@@ -463,11 +457,6 @@ export function usePrivateSessionLifecycle({
     }
     if (!jumpLoaded) {
       if (messageMode) {
-        const localRawMatch = privateMessages.items.find((item) => item.id === target.id)
-        if (localRawMatch && !isDirectItemVisible(localRawMatch)) {
-          messengerActions.setJump((current) => (current === target ? null : current))
-          return
-        }
         if (!privateMessages.ready || opening) return
         if (privateMessages.nextBefore === null && privateMessages.items.length === 0) {
           messengerActions.setJump((current) => (current === target ? null : current))
@@ -475,7 +464,7 @@ export function usePrivateSessionLifecycle({
         }
         let cancelled = false
         void api
-          .call<{ items?: Array<{ id: string; role?: string; delivery?: { state?: string } }> }>('direct.history', {
+          .call<{ items?: Array<{ id: string }> }>('direct.history', {
             employee: employee.id,
             around: target.id,
             limit: 1,
@@ -483,7 +472,7 @@ export function usePrivateSessionLifecycle({
           .then((res) => {
             if (cancelled) return
             const remoteMatch = res?.items?.find((item) => item.id === target.id)
-            if (!remoteMatch || !isDirectItemVisible(remoteMatch)) {
+            if (!remoteMatch) {
               messengerActions.setJump((current) => (current === target ? null : current))
             }
           })

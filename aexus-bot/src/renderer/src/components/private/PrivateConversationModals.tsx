@@ -354,10 +354,9 @@ export const PrivateRuntimeSettingsSection = memo(function PrivateRuntimeSetting
         <span>
           {opening
             ? wording('Connecting…', '正在连接员工…')
-            : wording(
-                'Conversation opened. Check the workspace to start messaging.',
-                '会话已打开，配置有效工作目录后即可开始。',
-              )}
+            : employee.workspaceError
+              ? uiText('Conversation opened. Check the workspace to start messaging.')
+              : uiText('Offline')}
         </span>
         {!opening && (
           <button
@@ -544,7 +543,7 @@ export const PrivateRuntimeSettingsSection = memo(function PrivateRuntimeSetting
 
   return (
     <>
-      {!liveActive && (
+      {!liveActive && (opening || employee.workspaceError) && (
         <div className="session-opening">
           <span>
             {opening

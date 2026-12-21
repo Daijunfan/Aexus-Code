@@ -1,5 +1,6 @@
 import React,{useState} from 'react'
 import {createRoot} from 'react-dom/client'
+import {botReplyTargets} from '../../src/renderer/src/components/group/GroupTranscriptStage'
 import {Turn} from '../../src/renderer/src/chat/Chat'
 import {MessageReceipt} from '../../src/renderer/src/chat/MessageReceipt'
 import {MessengerContext} from '../../src/renderer/src/components/useMessenger'
@@ -16,11 +17,30 @@ function Fixture(){
   return <div className="app"><div className="message-view has-conversation" style={{display:'block',height:'100vh'}}><MessengerContext.Provider value={controller}><div className="message-stage" style={{height:'100%'}}><div className="message-conversation"><div className="transcript" style={{overflow:'auto'}}>
     <section data-case="legacy"><Turn messageEmployee="native" item={{role:'user',id:'legacy',text:'An older message with no receipt metadata.'}} timestamp={at}/><Turn messageEmployee="native" item={{role:'assistant',id:'answer',blocks:[{kind:'text',text:'A nearby answer does not establish a receipt for an older input.'}]}} timestamp={at+1000}/></section>
     <section data-case="private"><Turn messageEmployee="native" item={{role:'user',id:'current',text:'This input has an explicitly correlated task receipt.',outbound}} timestamp={at+2000}/></section>
-    <article className="group-message from-user" data-case="group"><div className="markdown">A broadcast message keeps its frozen recipients.</div><div className="message-time message-time-with-receipt"><time>22:13</time><MessageReceipt deliveries={deliveries} memberName={id=>names[id]??uiText('Former member')} onOpenRecipient={id=>window.openedRecipients.push(id)} canOpenRecipient={id=>id!=='former'&&id!=='mika'}/></div></article>
+    <article className="group-message from-user" data-case="group"><div className="markdown">A broadcast message keeps its frozen recipients.</div><div className="message-time message-time-with-receipt"><time>22:13</time><MessageReceipt sentAt={at} deliveries={deliveries} memberName={id=>names[id]??uiText('Former member')} onOpenRecipient={id=>window.openedRecipients.push(id)} canOpenRecipient={id=>id!=='former'&&id!=='mika'}/></div></article>
     <article className="group-message from-employee" data-case="awareness"><div className="group-message-heading"><strong>Aster</strong></div><div className="markdown">Aster’s shared reply reaches the other members without echoing back to its author.</div><div className="message-time message-time-with-receipt"><MessageReceipt deliveries={[{employeeId:'rowan',mode:'awareness',status:'completed',deliveredAt:at+1200},{employeeId:'mika',mode:'awareness',status:'completed',deliveredAt:at+1000,readAt:at+2000}]} memberName={id=>names[id]??uiText('Former member')}/></div></article>
     <article className="group-message from-user" data-case="recovery"><div className="markdown">Published content remains; only the unreceived recipient may be retried.</div><MessageReceipt deliveries={recovery} memberName={id=>names[id]} onRetry={async ids=>{window.receiptRetries.push(ids);if(window.failReceiptRetry)throw Error('Connection unavailable. Try again.');await new Promise(resolve=>window.finishReceiptRetry=resolve);setRecovery(previous=>previous.map(item=>ids.includes(item.employeeId)?{employeeId:item.employeeId,mode:item.mode,status:'queued'}:item))}}/></article>
     <article className="group-message from-employee" data-case="self-only"><div className="markdown">An author with no other recipients has no invented receipt.</div><MessageReceipt deliveries={[]}/></article>
     <article className="group-message from-user" data-case="partial"><div className="markdown">A separate delivery-only milestone.</div><div className="message-time message-time-with-receipt"><MessageReceipt deliveries={[initial[1],initial[3]]} memberName={id=>names[id]??uiText('Former member')}/></div></article>
+    <section data-case="private-errors">
+      {['failed','interrupted','queued'].map(state=><Turn key={state} messageEmployee="native"
+        item={{role:'user',id:state,text:'Private '+state,delivery:{state,error:state==='failed'?'Engine disconnected.':undefined},outbound:{taskId:'older',readAt:at}}}
+        onRetry={async item=>{
+          window.privateRetries.push(item.id)
+          if(window.failReceiptRetry)throw Error('Still offline.')
+          await new Promise(resolve=>window.finishReceiptRetry=resolve)
+        }}/>)}
+    </section>
+    <section data-case="cloud">
+      {['sending','uncertain','rejected','accepted','accepted'].map((delivery,i)=><MessageReceipt key={i} bot={{delivery}} replied={i===4} deliveries={[]}/>)}
+      <MessageReceipt bot={{delivery:'accepted',error:'offline'}} replied deliveries={[]}/>
+    </section>
   </div></div></div></MessengerContext.Provider></div></div>
 }
+window.botTargets=streaming=>Array.from(botReplyTargets([
+  {id:'first',bot:{delivery:'accepted',turnId:'a'}},
+  {id:'second',bot:{delivery:'accepted',turnId:'b'}},
+  {id:'late',bot:{turnId:'a'}},
+  {id:'different-turn',bot:{turnId:'c'}},
+],message=>!message.bot?.delivery,streaming))
 app.render(<Fixture/>)

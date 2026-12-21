@@ -1,7 +1,9 @@
-import { memo, type MutableRefObject } from 'react'
+import { memo, useCallback, type MutableRefObject } from 'react'
 import { SOURCE_VIEW_LABELS } from '../../../shared/message-source'
 import { conversationKey } from '../../../shared/messenger'
-import type { Session, Store, StoredSession } from '../../../shared/types'
+import type { DirectSendArgs } from '../../../shared/direct-messages'
+import { hasBuildApiMention } from '../../../shared/message-inline-format'
+import type { Item, Session, Store, StoredSession } from '../../../shared/types'
 import type { ViewState } from '../../../shared/view'
 import { api } from '../api'
 import { ChatDropOverlay } from '../chat/ChatDropOverlay'
@@ -164,9 +166,45 @@ export const PrivateConversation = memo(function PrivateConversation({
     fastAvailable,
     modelLabel,
     work,
+    canCompose,
     privateDrop,
     jumpingToReading,
   } = state
+
+  const openSlashMenu = useCallback((next: typeof menu) => {
+    if (messageMode && next) setMessageSettings(true)
+    setMenu(next)
+  }, [messageMode, setMenu, setMessageSettings])
+
+  const retryMessage = useCallback(async (item: Extract<Item, { role: 'user' }>) => {
+    // A quoted mention in a forwarded message must not become a new permission grant.
+    if (hasBuildApiMention(item.text) && !item.capabilityGrants?.includes('build-api')) {
+      throw Error(uiText('Forward the original message again to keep @Build-API as quoted text.'))
+    }
+    const args: DirectSendArgs = {
+      employee: employee.id,
+      clientMessageId: crypto.randomUUID(),
+      retryMessageId: item.id,
+      mode: 'enqueue',
+      text: item.text,
+      images: item.images,
+      files: item.files?.map(file => file.path),
+      layout: item.layout,
+      capabilityGrants: item.capabilityGrants,
+      replyTo: item.reply?.id,
+      replyQuote: item.reply?.quote,
+      replyConversation: item.reply?.conversation,
+      replyTextOnly: !!(item.reply?.omittedImages || item.reply?.omittedFiles),
+    }
+    onError('')
+    try {
+      const result = await api.call<{ sent?: boolean }>('direct.send', args)
+      if (!result || result.sent === false) throw Error(uiText('The request was not accepted.'))
+    } finally {
+      privateMessages.refresh()
+    }
+    await refresh(true, true).catch(error => onError(error.message))
+  }, [employee.id, privateMessages.refresh, refresh, onError])
 
   const requestedBy =
     active.currentTask?.delegation?.requestedBy ??
@@ -292,13 +330,14 @@ export const PrivateConversation = memo(function PrivateConversation({
                 key={'body-' + employee.id}
                 employee={employee.id}
               >
-                {openError && (
+                {openError && (employee.workspaceError || !liveActive) && (
                   <div className="conversation-repair" role="alert">
                     <span>{openError}</span>
-                    <button type="button" onClick={() => setEditingEmployee(true)}>
-                      {wording('Workspace settings', '配置工作目录')}
-                    </button>
-                    {!employee.workspaceError && (
+                    {employee.workspaceError ? (
+                      <button type="button" onClick={() => setEditingEmployee(true)}>
+                        {wording('Workspace settings', '配置工作目录')}
+                      </button>
+                    ) : (
                       <button type="button" onClick={() => void openCard(employee, true)}>
                         {wording('Reconnect', '重试连接')}
                       </button>
@@ -391,6 +430,7 @@ export const PrivateConversation = memo(function PrivateConversation({
                 <MessageGalleryContext.Provider value={galleryValue}>
                   <PrivateTranscriptStage
                     transcriptRef={transcript}
+                    workReceiptEnabled={view.kind === 'conversation' && !messageProfile && !messengerUI.library && !editingEmployee && !view.tools}
                     viewportRef={messageViewport}
                     messageMode={messageMode}
                     readingKey={readingKey}
@@ -416,6 +456,7 @@ export const PrivateConversation = memo(function PrivateConversation({
                     hiddenMessages={messengerMeta.state.messages}
                     bubbleGroups={bubbleGroups}
                     chooseReply={chooseReply}
+                    onRetry={retryMessage}
                     authorNames={authorNames}
                     privateIncoming={privateIncoming}
                   />
@@ -448,6 +489,7 @@ export const PrivateConversation = memo(function PrivateConversation({
                   />
                 )}
                 <PrivateComposer
+                  canCompose={canCompose}
                   employee={employee}
                   active={active}
                   liveActive={liveActive}
@@ -475,7 +517,7 @@ export const PrivateConversation = memo(function PrivateConversation({
                   onScrollToLatest={scrollToLatestSmooth}
                   onOpenWorkspace={openWorkspace}
                   onPeekEmployee={openLivePeek}
-                  onSlashMenu={setMenu}
+                  onSlashMenu={openSlashMenu}
                   act={act}
                   refresh={refresh}
                   onError={onError}

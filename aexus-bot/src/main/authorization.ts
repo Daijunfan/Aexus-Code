@@ -79,6 +79,7 @@ export function callerIdentity(context = requestContext(), store: Readonly<Store
     accessMode: card?.accessMode ?? 'trusted',
     ...(card
       ? {
+          buildApiGranted: Boolean(card.buildApiGranted),
           employee: {
             id: card.id,
             title: card.title,
@@ -459,6 +460,9 @@ function authorizeAccess(command: string, args: Record<string, any> = {}, target
     }
   }
   if (principal.kind === 'operator') return
+  if (command === 'direct.send' && args.retryMessageId !== undefined) {
+    throw Error('Forbidden: only the operator can retry a private message')
+  }
   if (command.startsWith('ui.')) {
     throw Error('Forbidden: only the user may run UI automation; Secretary cannot operate desktop/web UI controls')
   }

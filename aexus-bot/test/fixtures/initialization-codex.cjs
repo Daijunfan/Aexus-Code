@@ -50,7 +50,9 @@ rl.on('line',line=>{
   if(request.id===undefined)return
   if(!request.method){if(request.id==='board-approval'){note('board-approval',request.result);boardApproval?.();boardApproval=undefined}return}
   switch(request.method){
-    case 'initialize':if(process.env.AC_NATIVE_WORKER_FIXTURE){note('process',{pid:process.pid,controllerEnvironment:Object.keys(process.env).filter(key=>/^(AGENTS_|AEXUS_)/.test(key))});if(fs.existsSync(path.join(control,employee+'.hold-initialize')))return}return result({userAgent:'initialization-fixture'})
+    case 'initialize':
+      if(fs.existsSync(path.join(control,employee+'.fail-connect')))return send({id:request.id,error:{code:-32000,message:'Fixture engine disconnected'}})
+      if(process.env.AC_NATIVE_WORKER_FIXTURE){note('process',{pid:process.pid,controllerEnvironment:Object.keys(process.env).filter(key=>/^(AGENTS_|AEXUS_)/.test(key))});if(fs.existsSync(path.join(control,employee+'.hold-initialize')))return}return result({userAgent:'initialization-fixture'})
     case 'config/read':if(process.env.AC_NATIVE_WORKER_FIXTURE&&fs.existsSync(path.join(control,employee+'.hold-config-read'))){note('holding',{method:'config/read',pid:process.pid});return}return result({config:process.env.AC_WORKER_PARITY?{model:'gpt-6-luna',model_reasoning_effort:'low',sandbox_mode:'read-only',approval_policy:'on-request',api_key:'fixture-secret-must-be-redacted'}:{}})
     case 'skills/list':return result({data:[{skills:[{name:'fixture-skill',description:'Inspect local changes',enabled:true},{name:'disabled',enabled:false}]}]})
     case 'mcpServerStatus/list':return result({data:[{name:'fixture-mcp',status:'connected',tools:{inspect:{description:'Fixture inspection'}}}]})

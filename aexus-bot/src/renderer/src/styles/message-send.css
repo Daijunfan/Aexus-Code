@@ -1,4 +1,27 @@
 @layer views {
+.message-inline-composer { position:relative }
+.private-mention-menu {
+  position:absolute; inset:auto auto calc(100% + 8px) 0; z-index:181;
+  width:min(340px,100%); padding:4px; border-radius:12px;
+  background:var(--bg-elev); border:1px solid var(--border);
+  box-shadow:0 8px 28px rgb(0 0 0 / 16%);
+}
+.private-mention-menu button {
+  display:flex; align-items:center; gap:10px; width:100%; padding:10px 12px;
+  border:0; border-radius:9px; text-align:left; color:var(--aexus-build-api-blue);
+  background:color-mix(in srgb,currentColor 9%,transparent);
+}
+.private-mention-menu button:hover { background:color-mix(in srgb,currentColor 15%,transparent) }
+.private-mention-menu .codicon { font-size:18px }
+.private-mention-menu strong { font-size:14px }
+.private-mention-menu small { display:block; margin-top:2px; font-size:12px; color:var(--fg-dim) }
+.private-mention-overlay {
+  position:absolute; pointer-events:none; user-select:none;
+  overflow:hidden; box-sizing:border-box; color:var(--fg);
+}
+.private-mention-overlay .mention-pill.is-build-api { font:inherit; padding:0; margin:0; display:inline }
+.private-mention-overlay + textarea { -webkit-text-fill-color:transparent; caret-color:var(--fg) }
+
 /* One reading measure for text and illustrated reports, independent of image size. */
 .message-view .message-stage,.message-view .group-conversation{--thread-width:940px;--message-reading-width:880px}
 .message-view .group-message-row>.group-message[data-message-layout=reading]{width:calc(100% - var(--group-portrait-size) - var(--group-portrait-gap));max-width:var(--message-reading-width,880px);min-width:0}

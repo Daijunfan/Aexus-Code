@@ -105,6 +105,7 @@ export async function allCodexModels(
 
 export async function runCodexTurn(args: {
   employeeId?: string
+  buildApiGranted?: boolean
   connectionId?: string
   prompt: string
   images?: ImageInput[]

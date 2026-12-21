@@ -108,7 +108,12 @@ export class AexusBotMainService extends Disposable implements IAexusBotMainServ
 		}
 		await fs.mkdir(this.home, { recursive: true, mode: 0o700 });
 
+		const cli = 'extensions/aexus-agents/bin/ade.cjs';
+		const appDir = appRoot.replace(/\.asar$/i, '');
+		const unpacked = resolve(appDir + '.asar.unpacked', cli);
+		const adeCli = isBuilt && await Promises.exists(unpacked) ? unpacked : resolve(appDir, cli);
 		const env = { ...process.env };
+		delete env.AEXUS_WORK_BUILD_API_GRANTED;
 		for (const name of Object.keys(env)) {
 			if (/^(VSCODE_|NODE_CHANNEL_|AEXUS_ADE_|ADE_)/i.test(name)) {
 				delete env[name];
@@ -124,6 +129,8 @@ export class AexusBotMainService extends Disposable implements IAexusBotMainServ
 				cwd: root, windowsHide: true, detached: false, stdio: ['ignore', logFd, logFd, 'ipc'],
 				env: {
 					...env, ELECTRON_RUN_AS_NODE: '1', AEXUS_BOT_WEB: '1', AEXUS_BOT_WEB_HOST: '127.0.0.1',
+					AEXUS_CODE_WINDOW: String(process.pid), AEXUS_CODE_APP_ROOT: appRoot,
+					AEXUS_CODE_ADE_CLI: adeCli, AEXUS_CODE_NODE_BIN: process.execPath,
 					AEXUS_BOT_WEB_PORT: '0', AEXUS_BOT_PACKAGE_ROOT: root, AEXUS_BOT_HOME: this.home
 				}
 			});

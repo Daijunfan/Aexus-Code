@@ -1,11 +1,14 @@
-import { memo, type MutableRefObject } from 'react'
+import { memo, useId, useLayoutEffect, useRef, useState, type RefObject, type MutableRefObject } from 'react'
 import { ENGINE_DEFINITIONS } from '../../../shared/engines'
+import { BUILD_API_MENTION_TOKEN, hasBuildApiMention } from '../../../shared/message-inline-format'
 import { messageReply } from '../../../shared/messages'
 import { conversationKey } from '../../../shared/messenger'
-import type { Item, Session, StoredSession } from '../../../shared/types'
+import type { Item, Session, SlashCommand, StoredSession } from '../../../shared/types'
 import type { ViewState } from '../../../shared/view'
 import { api } from '../api'
 import { AttachmentTransfers, DraftFiles } from '../chat/MessageAttachments'
+import { useMentionPicker } from '../chat/useMentionPicker'
+import { pastedFiles } from './bots/composer-attachments'
 import { MessageWorking } from '../chat/MessageWorking'
 import { isOutboundImageDragActive } from '../chat/nativeImageDrag'
 import { ReplyPreview, replyAuthor } from '../chat/ReplyPreview'
@@ -28,6 +31,13 @@ import { TaskQueue } from './TaskQueue'
 export { composerDraftCache, type ComposerDraftCache, type PrivateComposerHandle }
 
 const wording = (english: string, chinese: string) => (interfaceLanguage() === 'en' ? english : chinese)
+
+const localPickers = new Map<string, 'model' | 'effort' | 'perm'>([
+  ['/model', 'model'],
+  ['/effort', 'effort'],
+  ['/permissions', 'perm'],
+  ['/approvals', 'perm'],
+])
 
 function compactCwdLabel(raw?: string): string {
   if (!raw) return ''
@@ -76,6 +86,7 @@ export type PrivateComposerProps = {
   employee: StoredSession
   active: Session
   liveActive?: Session
+  canCompose: boolean
   viewKind: ViewState['kind']
   viewEmployee?: string
   viewReturnToKind?: string
@@ -107,12 +118,44 @@ export type PrivateComposerProps = {
   composerHandleRef: MutableRefObject<PrivateComposerHandle | null>
 }
 
+// Match the native textarea's content box and typography without changing its layout or selection.
+function MentionOverlay({ input, text }: { input: RefObject<HTMLTextAreaElement | null>; text: string }) {
+  const layer = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    const el = input.current!, mirror = layer.current!
+    const scroll = () => { mirror.scrollTop = el.scrollTop }
+    const sync = () => {
+      const css = getComputedStyle(el)
+      Object.assign(mirror.style, {
+        left: el.offsetLeft + el.clientLeft + 'px', top: el.offsetTop + el.clientTop + 'px',
+        width: el.clientWidth + 'px', height: el.clientHeight + 'px', padding: css.padding,
+        font: css.font, lineHeight: css.lineHeight, letterSpacing: css.letterSpacing,
+        wordSpacing: css.wordSpacing, tabSize: css.tabSize, wordBreak: css.wordBreak,
+        overflowWrap: css.overflowWrap, whiteSpace: css.whiteSpace,
+      })
+      scroll()
+    }
+    sync()
+    const observer = new ResizeObserver(sync)
+    observer.observe(el)
+    el.addEventListener('scroll', scroll)
+    return () => { observer.disconnect(); el.removeEventListener('scroll', scroll) }
+  }, [input, text])
+  const parts = text.split(/(@Build-API)/i)
+  return <div className="private-mention-overlay" aria-hidden="true" ref={layer}>
+    {parts.map((part, i) => i % 2 && hasBuildApiMention(parts[i - 1].slice(-1) + part + parts[i + 1].slice(0, 1))
+      ? <span key={i} className="mention-pill is-build-api" data-capability="build-api">{part}</span> : part)}
+    {text.endsWith('\n') && '\u200b'}
+  </div>
+}
+
 export const PrivateComposer = memo(function PrivateComposer(props: PrivateComposerProps) {
   useI18n()
   const {
     employee,
     active,
     liveActive,
+    canCompose,
     messageMode,
     displayItems,
     authorNames,
@@ -141,10 +184,10 @@ export const PrivateComposer = memo(function PrivateComposer(props: PrivateCompo
   const effortLabel = compactEffortLabel(resolvedEffort)
 
   const {
+    buildApiMentions,
     messengerActions,
     messengerUI,
     input,
-    setInput,
     sendPending,
     stopping,
     images,
@@ -172,6 +215,39 @@ export const PrivateComposer = memo(function PrivateComposer(props: PrivateCompo
     stop,
   } = usePrivateComposerSend(props)
 
+  const openLocalPicker = (command: string) => {
+    const menu = localPickers.get(command)
+    if (!menu) return false
+    changeInput('')
+    onSlashMenu(menu)
+    return true
+  }
+  const chooseCommand = ({ name }: SlashCommand) => {
+    const command = '/' + name
+    if (openLocalPicker(command)) return
+    const next = command + ' '
+    changeInput(next)
+    requestAnimationFrame(() => {
+      const element = composer.current
+      if (element?.value !== next) return
+      element.focus({ preventScroll: true })
+      element.setSelectionRange(next.length, next.length)
+    })
+  }
+  const submit = () => {
+    if (liveActive && !replyTo && openLocalPicker(input.trim())) return
+    void send()
+  }
+
+  const picker = useMentionPicker(composer, input)
+  const menuId = useId()
+  const [composing, setComposing] = useState(false)
+  const showMention = buildApiMentions && canCompose && !!picker.range &&
+    BUILD_API_MENTION_TOKEN.slice(1).toLowerCase().includes(picker.query) &&
+    hasBuildApiMention(input.slice(Math.max(0, picker.range.start - 1), picker.range.start) + BUILD_API_MENTION_TOKEN)
+  const insertMention = () => changeInput(picker.consume(BUILD_API_MENTION_TOKEN.slice(1)))
+  useLayoutEffect(() => picker.close(), [employee.id, messageMode, picker.close])
+
   return (
     <div
       className="composer"
@@ -179,7 +255,7 @@ export const PrivateComposer = memo(function PrivateComposer(props: PrivateCompo
         if (isOutboundImageDragActive()) return
         if (Array.from(event.dataTransfer.items).some((item) => item.kind === 'file')) {
           event.preventDefault()
-          event.dataTransfer.dropEffect = liveActive ? 'copy' : 'none'
+          event.dataTransfer.dropEffect = canCompose ? 'copy' : 'none'
         }
       }}
       onDrop={(event) => {
@@ -191,7 +267,7 @@ export const PrivateComposer = memo(function PrivateComposer(props: PrivateCompo
         if (droppedFiles.length) {
           event.preventDefault()
           event.stopPropagation()
-          if (liveActive) void pasteImages(droppedFiles)
+          if (canCompose) void pasteImages(droppedFiles)
         }
       }}
     >
@@ -338,15 +414,7 @@ export const PrivateComposer = memo(function PrivateComposer(props: PrivateCompo
           }
         }}
       />
-      <SlashCommandMenu
-        commands={commands}
-        index={cmdIndex}
-        onChoose={(c) => {
-          if (['model', 'effort', 'permissions'].includes(c.name) || !c.argumentHint) void send('/' + c.name)
-          else setInput('/' + c.name + ' ')
-          composer.current?.focus()
-        }}
-      />
+      <SlashCommandMenu commands={commands} index={cmdIndex} onChoose={chooseCommand} />
       <div
         className={`composer-box task-composer${messageMode ? ' message-inline-composer' : ''}${active.busy ? ' is-busy' : ''}`}
       >
@@ -366,7 +434,7 @@ export const PrivateComposer = memo(function PrivateComposer(props: PrivateCompo
           <div className="composer-leading-tools">
             <button
               className="message-attach"
-              disabled={!liveActive}
+              disabled={!canCompose}
               aria-label={uiText('Attach files')}
               title={uiText('Attach files')}
               onClick={() => imageInput.current?.click()}
@@ -376,27 +444,45 @@ export const PrivateComposer = memo(function PrivateComposer(props: PrivateCompo
             <VoiceRecorder
               key={employee.id}
               conversation={conversationKey('employee', employee.id)}
-              disabled={!liveActive}
+              disabled={!canCompose}
               onRecorded={(file) => uploads.add([file])}
             />
           </div>
         )}
+        {showMention && (
+          <div className="private-mention-menu" data-testid="private-mention-menu" role="listbox" id={menuId} aria-label="Build-API">
+            <button type="button" role="option" aria-selected="true" id={menuId + '-option'} tabIndex={-1}
+              onMouseDown={event => event.preventDefault()} onClick={insertMention}>
+              <Icon name="terminal" />
+              <span><strong>Build-API</strong><small>{uiText('Grant full Build & Secretary control')}</small></span>
+            </button>
+          </div>
+        )}
+        {buildApiMentions && !composing && hasBuildApiMention(input) && <MentionOverlay input={composer} text={input} />}
         <textarea
           ref={composer}
-          disabled={!liveActive}
+          aria-controls={showMention ? menuId : undefined}
+          aria-activedescendant={showMention ? menuId + '-option' : undefined}
+          onSelect={picker.inputProps.onSelect}
+          onBlur={picker.close}
+          onCompositionStart={() => { setComposing(true); picker.inputProps.onCompositionStart() }}
+          onCompositionEnd={event => { setComposing(false); picker.inputProps.onCompositionEnd(event) }}
+          disabled={!canCompose}
           value={input}
           rows={1}
           placeholder={
-            liveActive
+            canCompose
               ? uiText('Message {0}…', [active.title])
-              : wording('Connect to the workspace to send a message', '连接工作目录后即可发送消息')
+              : !messageMode && !employee.workspaceError
+                ? uiText('Offline')
+                : wording('Connect to the workspace to send a message', '连接工作目录后即可发送消息')
           }
-          onChange={(event) => changeInput(event.target.value)}
+          onChange={(event) => {
+            changeInput(event.target.value)
+            if (buildApiMentions) picker.sync(event.currentTarget)
+          }}
           onPaste={(event) => {
-            const pasted = Array.from(event.clipboardData.items)
-              .filter((item) => item.kind === 'file')
-              .map((item) => item.getAsFile())
-              .filter((file): file is File => !!file)
+            const pasted = pastedFiles(event.clipboardData)
             if (pasted.length) {
               event.preventDefault()
               void pasteImages(pasted)
@@ -404,30 +490,28 @@ export const PrivateComposer = memo(function PrivateComposer(props: PrivateCompo
           }}
           onKeyDown={(e) => {
             if (e.nativeEvent.isComposing || e.keyCode === 229) return
+            if (showMention && !e.shiftKey && ['Escape', 'ArrowUp', 'ArrowDown', 'Tab', 'Enter'].includes(e.key)) {
+              e.preventDefault()
+              e.stopPropagation()
+              if (e.key === 'Escape') picker.close()
+              if (e.key === 'Tab' || e.key === 'Enter') insertMention()
+              return
+            }
             if (e.key === 'Escape' && commands.length) {
               e.preventDefault()
               e.stopPropagation()
-              setInput('')
+              changeInput('')
               return
             }
             if (commands.length && ['ArrowDown', 'ArrowUp', 'Tab', 'Enter'].includes(e.key) && !e.shiftKey) {
               e.preventDefault()
+              e.stopPropagation()
               if (e.key === 'ArrowDown') setCmdIndex((i) => (i + 1) % commands.length)
               else if (e.key === 'ArrowUp') setCmdIndex((i) => (i + commands.length - 1) % commands.length)
-              else {
-                const c = commands[cmdIndex]
-                if (
-                  e.key === 'Enter' &&
-                  (input === '/' + c.name || c.aliases?.includes(input.slice(1)) || !c.argumentHint)
-                ) {
-                  void send(input === '/' + c.name ? input : '/' + c.name)
-                } else {
-                  setInput('/' + c.name + (c.argumentHint ? ' ' : ''))
-                }
-              }
+              else chooseCommand(commands[cmdIndex])
             } else if (e.key === 'Enter' && !e.shiftKey) {
               e.preventDefault()
-              void send()
+              if (!e.repeat) submit()
             }
           }}
         />
@@ -436,7 +520,7 @@ export const PrivateComposer = memo(function PrivateComposer(props: PrivateCompo
             {!messageMode && (
               <button
                 className="message-attach"
-                disabled={!liveActive}
+                disabled={!canCompose}
                 aria-label={uiText('Attach files')}
                 title={uiText('Attach files')}
                 onClick={() => imageInput.current?.click()}
@@ -445,7 +529,7 @@ export const PrivateComposer = memo(function PrivateComposer(props: PrivateCompo
               </button>
             )}
             {messageMode && (
-              <ComposerTools input={composer} value={input} onChange={changeInput} disabled={!liveActive} />
+              <ComposerTools input={composer} value={input} onChange={changeInput} disabled={!canCompose} />
             )}
           </div>
           {input.length >= 240 && (
@@ -463,7 +547,7 @@ export const PrivateComposer = memo(function PrivateComposer(props: PrivateCompo
             busy={active.busy}
             hasDraft={Boolean(input.trim() || images.length || files.length)}
             disabled={
-              !liveActive ||
+              !canCompose ||
               !!sendPending[privateDraftKey(employee.id)] ||
               uploads.pending ||
               crossReference.loading ||
@@ -490,7 +574,7 @@ export const PrivateComposer = memo(function PrivateComposer(props: PrivateCompo
                   }
                 : undefined
             }
-            onSend={() => void send()}
+            onSend={submit}
             onStop={() => void stop()}
           />
         </div>
@@ -586,7 +670,7 @@ export const PrivateComposer = memo(function PrivateComposer(props: PrivateCompo
             title={replyTo ? uiText('Cancel the reply before running a command.') : undefined}
             disabled={!liveActive || !!replyTo}
             onClick={() => {
-              setInput('/')
+              changeInput('/')
               composer.current?.focus()
             }}
           >

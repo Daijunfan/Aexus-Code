@@ -32,7 +32,7 @@ export async function openCline(context:EngineStart){
   const directory=path.join(APP_HOME,'agent-access',cardId,'cline'),{register,isOpen,rememberMeta,emit,dispatchQueued}=host
   const state=engineState(context,{model:args.model||processProvider('cline').model})
   let receiptTaskId:string|undefined,receiptRead=false
-  const markRead=()=>{if(receiptTaskId&&!receiptRead&&state.running){receiptRead=true;emit('session:receipt',{sessionId,taskId:receiptTaskId,stage:'read'})}}
+  const markRead=()=>{if(receiptTaskId&&!receiptRead&&state.running){receiptRead=true;emit('session:receipt',{sessionId,taskId:receiptTaskId,stage:'delivered'});emit('session:receipt',{sessionId,taskId:receiptTaskId,stage:'read'})}}
   let turnId='',textBlock=0,acceptUpdates=false,textSeen=false,reasoningSeen=false,toolSeen=false,nativeSaved=!!card?.clineSessionId,closing=false
   // ACP session/new is only an in-memory handle. Native history starts with the first turn.
   const rememberNative=()=>{if(!nativeSaved&&state.sessionId){patchSession(cardId,{clineSessionId:state.sessionId});nativeSaved=true}}
@@ -40,6 +40,7 @@ export async function openCline(context:EngineStart){
   const signature=(name:string,input:Record<string,unknown>)=>JSON.stringify([name,Object.entries(input).sort(([a],[b])=>a.localeCompare(b))])
   const approve=approvalHandler(sessionId,()=>emit('session:changed',{sessionId}))
   const permission=async(request:AcpPermission)=>{
+    if(request.sessionId&&request.sessionId!==state.sessionId)return {outcome:{outcome:'cancelled'}}
     markRead()
     if(state.acknowledging||state.privateInitialization||[DISCUSSION_TOOL.name,DOCUMENTATION_TOOL.name,API_TOOL.name].some(name=>(request.toolCall.title??'').split(':')[0]==='tunnel__'+name)){const allowed=!state.acknowledging&&((request.toolCall.title??'').split(':')[0]==='tunnel__'+DOCUMENTATION_TOOL.name||!state.privateInitialization&&((request.toolCall.title??'').split(':')[0]==='tunnel__'+API_TOOL.name||!!state.currentTask?.chat&&(request.toolCall.title??'').split(':')[0]==='tunnel__'+DISCUSSION_TOOL.name)),option=request.options.find(option=>option.kind===(allowed?'allow_once':'reject_once'));return {outcome:option?{outcome:'selected',optionId:option.optionId}:{outcome:'cancelled'}}}
     const tool=request.toolCall,name=(tool.title??'').split(':')[0],remoteTool=context.remote?name.match(/^tunnel__(execute|read_file|write_file|edit_file|list_files)$/)?.[1]:undefined
@@ -68,8 +69,8 @@ export async function openCline(context:EngineStart){
     if(!state.running||!state.abort||state.abort.signal.aborted||!count)throw Error('Tunnel operation has no matching Core approval')
     if(count===1)approved.delete(key);else approved.set(key,count-1)
     if(!tunnel)throw Error('Tunnel is unavailable');return tunnel.call(name,input,AbortSignal.any([state.abort.signal,signal]))
-  }},directory,workRoot:context.workRoot,employeeId:cardId,model:state.model,onPermission:permission,onUpdate:update=>{
-    if(!acceptUpdates||!isOpen(sessionId))return
+  }},directory,workRoot:context.workRoot,employeeId:cardId,model:state.model,onPermission:permission,onUpdate:(update,id)=>{
+    if(id&&id!==state.sessionId||!acceptUpdates||!isOpen(sessionId))return
     if(['agent_message_chunk','agent_thought_chunk','tool_call'].includes(update.sessionUpdate)){rememberNative();if(update.sessionUpdate==='tool_call'||update.content?.text)markRead()}
     const send=(event:unknown)=>emit('session:agent',{sessionId,event})
     if(update.sessionUpdate==='agent_message_chunk'&&update.content?.type==='text'){textSeen=true;send({kind:'text-delta',id:turnId+'/'+textBlock,text:update.content.text})}

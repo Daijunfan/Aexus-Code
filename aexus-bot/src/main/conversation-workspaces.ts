@@ -22,7 +22,7 @@ import {
 } from './conversation-workspaces-channels'
 import { directoryPath } from './directory-aliases'
 import { activeEmployeeIds, employeeIndex } from './employee-index'
-import { workspaceFiles, workspacePath } from './files'
+import { attachmentLocation, workspaceFiles, workspacePath } from './files'
 import { moveGroupFileReferences, withGroupFileMutation } from './group-file-mutations'
 import { requireGroupExport } from './group-history'
 import { imageDimensions } from './image-dimensions'
@@ -493,12 +493,20 @@ export function conversationWorkspaceRequest(
 }
 
 /** Publish stable shared-file references; bytes are fetched only when a recipient chooses. */
+export function sharedAttachmentPaths(conversation: string, paths: unknown): string[] {
+  const files = attachmentPaths(paths)
+  if (!files.length) return []
+  const { root, remote } = layout(allowed(conversation))
+  return files.map(file => {
+    const raw = file.startsWith(WORKSPACE_FILE_PREFIX) ? sharedRelativePath(file) : file
+    return WORKSPACE_FILE_PREFIX + sharedRelativePath(attachmentLocation(root, raw, remote?.os).workspacePath)
+  })
+}
+
 export async function sharedAttachments(conversation: string, images: unknown, files: unknown): Promise<MessageAttachment[]> {
-  const photos = attachmentPaths(images), documents = attachmentPaths(files)
+  const photos = sharedAttachmentPaths(conversation, images), documents = sharedAttachmentPaths(conversation, files)
   if (!photos.length && !documents.length) return []
-  allowed(conversation)
   const read = async (value: string, kind: 'image' | 'file') => {
-    if (!value.startsWith(WORKSPACE_FILE_PREFIX)) throw Error('Choose a file uploaded to this conversation')
     const end = conversationFileEndpoint(conversation, value)
     const img = kind === 'image' ? await sharedFileIO(end, 'read-image', { path: end.path }) : undefined
     const dims = img
@@ -506,7 +514,7 @@ export async function sharedAttachments(conversation: string, images: unknown, f
         ? { width: img.width, height: img.height }
         : typeof img.data === 'string' ? imageDimensions(Buffer.from(img.data, 'base64')) : undefined
       : undefined
-    return attachmentInfo(value, await sharedFileIO(end, 'copy-info', { path: end.path }), kind, img?.mimeType, dims)
+    return attachmentInfo(value, await sharedFileIO(end, 'copy-info', { path: end.path }), kind, img?.mimeType, dims, attachmentLocation(end.root, end.path, end.remote?.os))
   }
   return Promise.all([...photos.map((value) => read(value, 'image')), ...documents.map((value) => read(value, 'file'))])
 }

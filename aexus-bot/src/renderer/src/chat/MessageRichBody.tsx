@@ -9,6 +9,9 @@ import {
   type MediaStyleOptions,
   type MessageLayout,
 } from '../../../shared/message-layout'
+import type { MessageAttachment } from '../../../shared/message-attachments'
+import { Icon } from '../components/Icon'
+import { MessageFile } from './MessageAttachments'
 import { MessageMediaBlock, type ImageDim } from './MessageMediaBlock'
 import { RichMessageText } from './RichMessageText'
 
@@ -18,8 +21,12 @@ export const MessageRichBody = memo(
     paths = [],
     layout,
     dimensions,
+    files = [],
+    buildApiMentions,
     ...source
   }: {
+    files?: MessageAttachment[]
+    buildApiMentions?: boolean
     text: string
     paths?: string[]
     layout?: MessageLayout
@@ -94,7 +101,18 @@ export const MessageRichBody = memo(
       />
     ) : null
 
-    // Mode 1: Explicit interleaved `layout.blocks` (text + media blocks in exact order)
+    const coalescedSegments = useMemo(
+      () => (layout?.blocks?.length ? null : segmentMessageWithInlineGalleries(text, layout)),
+      [text, layout],
+    )
+
+    const conversation = source.group ? 'group:' + source.group : 'employee:' + source.employee
+    const placed = new Set<MessageAttachment>()
+    const renderFile = (file: MessageAttachment) => (
+      <MessageFile key={file.path} file={file} conversation={conversation} messageId={source.messageId} />
+    )
+    const renderFooter = () => files.filter(file => !placed.has(file)).map(renderFile)
+
     if (layout?.blocks?.length) {
       return (
         <div className="message-layout-blocks" data-layout-mode="blocks">
@@ -108,8 +126,51 @@ export const MessageRichBody = memo(
                   text={block.text}
                   quoteText
                   stateKey={`${source.messageId ?? 'body'}:b${index}`}
+                  buildApiMentions={buildApiMentions}
                   renderImage={renderImage}
                 />
+              )
+            }
+            if (block.kind === 'divider') {
+              return <div key={index} className="message-divider" role="separator">{block.label}</div>
+            }
+            if (block.kind !== 'media') {
+              const title = block.title && <strong className="message-block-title">{block.title}</strong>
+              if (block.kind === 'files') {
+                const selected = block.files.flatMap(ref => {
+                  const file = typeof ref === 'number' ? files[ref - 1] :
+                    files.find(f => f.path === ref || f.workspacePath === ref || f.hostWorkspacePath === ref)
+                    ?? files.find(f => f.name === ref.split(/[\\/]/).at(-1) && !placed.has(f))
+                  if (!file || placed.has(file)) return []
+                  placed.add(file)
+                  return [file]
+                })
+                return selected.length ? <div key={index} className="message-block-files">
+                  {title}{selected.map(renderFile)}
+                </div> : null
+              }
+              return (
+                <div key={index} className={'message-structured message-' + block.kind}
+                  data-tone={block.kind === 'callout' ? block.tone ?? 'info' : undefined}>
+                  {title}
+                  {block.kind === 'callout' ? (
+                    <RichMessageText text={block.text} quoteText buildApiMentions={buildApiMentions}
+                      stateKey={source.messageId + ':callout:' + index} />
+                  ) : block.kind === 'kv' ? (
+                    <dl data-columns={block.columns ?? 2}>
+                      {block.items.map((item, i) => <div key={i}>
+                        <dt>{item.label}</dt><dd data-tone={item.tone}>{item.value}</dd>
+                      </div>)}
+                    </dl>
+                  ) : (
+                    <ul>{block.items.map((item, i) => (
+                      <li key={i} role="checkbox" aria-checked={!!item.checked} aria-readonly="true">
+                        <Icon name={item.checked ? 'pass-filled' : 'circle-outline'} />
+                        <span>{item.text}</span>{item.meta && <small>{item.meta}</small>}
+                      </li>
+                    ))}</ul>
+                  )}
+                </div>
               )
             }
             const { kind: _kind, images: indices, ...blockStyle } = block
@@ -134,16 +195,12 @@ export const MessageRichBody = memo(
             )
           })}
           {placement !== 'before' && looseMediaNode}
+          {renderFooter()}
         </div>
       )
     }
 
     // Mode 2: Standard Markdown text (with auto-grouped consecutive inline galleries + enhanced inline `attachment:...` refs) + loose media (`before` or `after`)
-    const coalescedSegments = useMemo(
-      () => (layout?.blocks?.length ? null : segmentMessageWithInlineGalleries(text, layout)),
-      [text, layout],
-    )
-
     const hasText = Boolean(text.trim())
     const textNode = coalescedSegments ? (
       <div className="message-layout-blocks" data-layout-mode="inline-galleries">
@@ -156,6 +213,7 @@ export const MessageRichBody = memo(
                 text={seg.text}
                 quoteText
                 stateKey={`${source.messageId ?? 'body'}:g${index}`}
+                buildApiMentions={buildApiMentions}
                 renderImage={renderImage}
               />
             )
@@ -190,23 +248,23 @@ export const MessageRichBody = memo(
         text={text}
         quoteText
         stateKey={source.messageId}
+        buildApiMentions={buildApiMentions}
         renderImage={renderImage}
       />
     ) : null
 
-    return placement === 'before' ? (
+    return (
       <>
-        {looseMediaNode}
+        {placement === 'before' && looseMediaNode}
         {textNode}
-      </>
-    ) : (
-      <>
-        {textNode}
-        {looseMediaNode}
+        {placement !== 'before' && looseMediaNode}
+        {renderFooter()}
       </>
     )
   },
   (prev, next) =>
+    prev.files === next.files &&
+    prev.buildApiMentions === next.buildApiMentions &&
     prev.text === next.text &&
     prev.layout === next.layout &&
     prev.dimensions === next.dimensions &&

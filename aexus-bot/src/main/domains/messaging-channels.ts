@@ -7,7 +7,6 @@ import { exportChannelPost } from '../channel-export'
 import { channelIngressStatus, syncChannelIngress } from '../channel-ingress'
 import { channelFileEndpoint, channelRequest } from '../channels'
 import type { DomainModule } from '../core/dispatch/types'
-import { directUploadDirectory } from '../direct-messages'
 import { closeMedia, mediaInfo, openMedia, readMedia } from '../media'
 import { forwardMessages, forwardStatus } from '../message-forwarding'
 import { messengerRequest } from '../messenger'
@@ -46,16 +45,11 @@ export const messagingChannelsDomain: DomainModule = {
       validateApiArguments(cmd, a)
       const rawConv = s(a.conversation)
       const conv = rawConv.startsWith('employee:') && botGroup(rawConv.slice(9)) ? 'group:' + rawConv.slice(9) : rawConv
-      if (conv.startsWith('employee:') && a.scope !== 'work') {
-        const to = directUploadDirectory(conv.slice(9))
-        const end = { root: to.root, path: '.', referencePrefix: to.referencePrefix }
-        const upload = await beginUpload({ conversation: conv, path: to.referencePrefix }, end, s(a.name), Number(a.bytes), true)
-        return { ...upload, path: to.referencePrefix + '/' + upload.name }
-      }
-      const to = await attachmentDirectory(conv)
+      const to = await attachmentDirectory(conv, a.scope === 'work')
+      const name = s(a.name ?? '').split(/[\\/]/).pop()!.replace(/[\x00-\x1f\x7f]/g, '').trim()
       const end = fileEndpoint(to, true)
       if (to.conversation) end.referencePrefix = WORKSPACE_FILE_PREFIX.slice(0, -1)
-      const upload = await beginUpload(to, end, s(a.name), Number(a.bytes), !!to.conversation)
+      const upload = await beginUpload(to, end, name && !/^\.+$/.test(name) ? name : 'attachment-' + Date.now() + '.bin', Number(a.bytes), true)
       return { ...upload, path: to.conversation ? WORKSPACE_FILE_PREFIX + upload.name : to.path + '/' + upload.name }
     },
     'messenger.profile': ({ args: a }) => messengerRequest('messenger.profile', a),

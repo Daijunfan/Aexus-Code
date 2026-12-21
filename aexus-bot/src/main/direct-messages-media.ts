@@ -5,7 +5,7 @@ import { APP_HOME } from '../shared/protocol'
 import { DIRECT_ATTACHMENT_PREFIX, DIRECT_UPLOAD_PREFIX, type DirectEntry } from '../shared/direct-messages'
 import { attachmentInfo, attachmentPaths, type MessageAttachment } from '../shared/message-attachments'
 import { imageDimensions } from './image-dimensions'
-import { workspaceFiles, workspacePath } from './files'
+import { attachmentLocation, workspaceFiles, workspacePath } from './files'
 import { remoteFiles, closeRemote } from './tunnel'
 import type { FileEndpoint } from './transfers'
 
@@ -620,7 +620,7 @@ export async function materializeDirectSendAttachments(
   hooks: {
     signal?: AbortSignal
     assertReadable: (employee: string) => void
-    resolveExistingEndpoint: (employee: string, reference: string) => FileEndpoint
+    resolveExistingEndpoint: (employee: string, reference: string) => FileEndpoint & Pick<MessageAttachment, 'workspacePath' | 'hostWorkspacePath'>
     resolveExecutionTarget: (employee: string) => { root: string; remote?: FileEndpoint['remote']; binding: string }
     currentBinding: (employee: string) => string
   },
@@ -665,6 +665,8 @@ export async function materializeDirectSendAttachments(
         const existing = hooks.resolveExistingEndpoint(employee, value)
         await existing.validate?.('copy-info', { path: existing.path })
         const name = existing.name ?? path.basename(existing.path)
+        const { workspacePath: relative, hostWorkspacePath } = existing
+        const location = relative ? { workspacePath: relative, hostWorkspacePath } : {}
         if (existing.remote) {
           const info = await remoteFiles('direct-post-' + id, existing.remote, 'copy-info', { path: existing.path })
           if (!info.exists || !info.regular || info.symlink) throw Error('Only existing regular files can be sent')
@@ -687,7 +689,7 @@ export async function materializeDirectSendAttachments(
             hooks.signal,
           )
           sources[stored.descriptor.path] = stored.source
-          result.push(stored.descriptor)
+          result.push({ ...stored.descriptor, ...location })
         } else {
           const info = workspaceFiles(existing.root, 'copy-info', { path: existing.path })
           if (!info.exists || !info.regular || info.symlink) throw Error('Only existing regular files can be sent')
@@ -707,16 +709,18 @@ export async function materializeDirectSendAttachments(
             meta.dimensions,
           )
           sources[stored.descriptor.path] = stored.source
-          result.push(stored.descriptor)
+          result.push({ ...stored.descriptor, ...location })
         }
         continue
       }
       const execTarget = hooks.resolveExecutionTarget(employee)
       if (stampBinding === undefined) stampBinding = execTarget.binding
+      const location = attachmentLocation(execTarget.root, value, execTarget.remote?.os)
+      const relative = location.workspacePath
       const request = (operation: string) =>
         execTarget.remote
-          ? remoteFiles('direct-post-' + id, execTarget.remote, operation, { path: value })
-          : Promise.resolve(workspaceFiles(execTarget.root, operation, { path: value }))
+          ? remoteFiles('direct-post-' + id, execTarget.remote, operation, { path: relative })
+          : Promise.resolve(workspaceFiles(execTarget.root, operation, { path: relative }))
       const info = await request('copy-info')
       if (!info.exists || !info.regular || info.symlink) throw Error('Only existing regular files can be sent')
       const meta = kind === 'image' ? readImageMeta(await request('read-image')) : {}
@@ -726,9 +730,9 @@ export async function materializeDirectSendAttachments(
             fileUuid,
             'direct-post-' + id,
             execTarget.remote,
-            value,
+            relative,
             info,
-            value,
+            relative,
             kind,
             id,
             meta.mimeType,
@@ -738,18 +742,18 @@ export async function materializeDirectSendAttachments(
         : await storeLocalCopy(
             folder,
             fileUuid,
-            workspacePath(execTarget.root, value),
+            workspacePath(execTarget.root, relative),
             execTarget.root,
-            value,
+            relative,
             info,
-            value,
+            relative,
             kind,
             id,
             meta.mimeType,
             meta.dimensions,
           )
       sources[stored.descriptor.path] = stored.source
-      result.push(stored.descriptor)
+      result.push({ ...stored.descriptor, ...location })
     }
     if (stampBinding !== undefined && hooks.currentBinding(employee) !== stampBinding) {
       throw Error('Employee workspace changed while sending')

@@ -133,8 +133,14 @@ CommandsRegistry.registerCommand('aexus.ade.control', async (accessor, args: str
 		navigation.selectProject(uri);
 		projects.selectProject(uri);
 	};
-	const right = async () => {
-		const pane = await views.openView<AdeActiveSessionsViewPane>(ADE_ACTIVE_SESSIONS_VIEW_ID, true);
+	const sessionContext = async (entry: IAdeEngineSession, limit?: string, offset?: string) => {
+		const page = historyPage(limit, offset);
+		const history = await commands.executeCommand<{ messages: { role: string; text: string }[] }>('aexus.agentEngines.history', entry.resource, page.count, page.offset);
+		if (!history) { throw new Error('Session history unavailable.'); }
+		return group === 'secretary' && verb === 'history' ? history : { ...describe(entry), ...history };
+	};
+	const right = async (focus = true) => {
+		const pane = await views.openView<AdeActiveSessionsViewPane>(ADE_ACTIVE_SESSIONS_VIEW_ID, focus);
 		if (!pane) { throw new Error('Cannot open ADE sessions'); }
 		return pane;
 	};
@@ -310,7 +316,7 @@ CommandsRegistry.registerCommand('aexus.ade.control', async (accessor, args: str
 		}
 		case 'panel': {
 			if (verb === 'hide') { views.closeView(ADE_ACTIVE_SESSIONS_VIEW_ID); return; }
-			const pane = await right();
+			const pane = await right(verb !== 'secretary');
 			if (verb === 'project') {
 				const uri = first ? project(first).uri : undefined;
 				if (uri) { select(uri); }
@@ -318,7 +324,7 @@ CommandsRegistry.registerCommand('aexus.ade.control', async (accessor, args: str
 				return pane.currentTab;
 			}
 			if (verb === 'secretary') {
-				if (!await pane.openSecretary()) { throw new Error('Secretary unavailable'); }
+				if (!await pane.openSecretary(undefined, false, undefined, false)) { throw new Error('Secretary unavailable'); }
 				return pane.currentTab;
 			}
 			if (verb === 'list') { return pane.visibleSessions; }
@@ -393,37 +399,39 @@ CommandsRegistry.registerCommand('aexus.ade.control', async (accessor, args: str
 			return p.uri.toString();
 		}
 		case 'secretary': {
-			if (verb === 'list') { return (await sessions.secretaries()).map(s => ({ ...describe(s), current: s.current })); }
-			if (verb === 'rename') {
-				const entry = (await sessions.secretaries()).find(s => s.resource.toString() === first);
-				if (!entry) { throw Error('Choose a conversation from secretary list'); }
+			const current = accessor.get(IStorageService).get('aexus.ade.secretary.engine', StorageScope.PROFILE);
+			const entries = await sessions.secretaries();
+			if (verb === 'list') { return entries.map(s => ({ ...describe(s), current: s.current })); }
+			const paged = verb === 'context' || verb === 'history';
+			const implicit = (verb === 'send' && second === undefined) || (paged && first !== undefined && /^-?\d+$/.test(first));
+			const target = implicit ? undefined : first;
+			const byUri = verb === 'rename' || verb === 'resume' || ((verb === 'send' || verb === 'context') && target?.includes(':'));
+			const selected = byUri ? entries.find(s => s.resource.toString() === target) : undefined;
+			if (byUri && !selected) { throw Error('Choose a conversation from secretary list'); }
+			if (verb === 'rename' && selected) {
 				const label = required(second, 'title').trim();
-				const result = await sessions.rename(entry, label);
-				return describe({ ...entry, label, titlePending: result === 'pending' });
+				const result = await sessions.rename(selected, label);
+				return describe({ ...selected, label, titlePending: result === 'pending' });
 			}
-			if (verb === 'resume') {
-				const selected = (await sessions.secretaries()).find(s => s.resource.toString() === first);
-				if (!selected) { throw Error('Choose a conversation from secretary list'); }
-				const restored = await (await right()).openSecretary(selected.engineId, false, first);
-				if (!restored) { throw Error('Could not restore secretary'); }
-				return describe(restored);
-			}
-			const engine = first ? 'aexus-' + normalizeAdeEngineId(normalizeAdeShortEngineId(first)) : undefined;
-			if (verb === 'history' || verb === 'stop') {
-				const current = accessor.get(IStorageService).get('aexus.ade.secretary.engine', StorageScope.PROFILE);
-				const session = (await sessions.secretaries()).find(s => s.engineId === (engine ?? current ?? 'aexus-codex') && s.current);
-				if (!session) { throw Error('No current secretary conversation for this engine'); }
-				if (verb === 'history') {
-					const page = historyPage(second, third);
-					return commands.executeCommand('aexus.agentEngines.history', session.resource, page.count, page.offset);
+			const engine = selected?.engineId ?? (target ? 'aexus-' + normalizeAdeEngineId(normalizeAdeShortEngineId(target)) : undefined)
+				?? current ?? entries.find(s => s.current)?.engineId ?? 'aexus-codex';
+			if (paged || verb === 'status' || verb === 'stop') {
+				const session = selected ?? entries.find(s => s.engineId === engine && s.current);
+				if (verb === 'status') {
+					return { ok: true, active: !!session, running: !!session?.running, busy: !!(session?.running || session?.waiting),
+						engineId: engine, resource: session?.resource.toString(), label: session?.label, current: !!session?.current };
 				}
+				if (!session) { throw Error('No current secretary conversation for this engine'); }
+				if (paged) { return implicit ? sessionContext(session, first, second) : sessionContext(session, second, third); }
 				await chat.cancelCurrentRequestForSession(session.resource, 'ade-cli');
 				return sessions.stop?.(session);
 			}
-			if (!['new', 'open', 'ask'].includes(verb)) { break; }
-			const entry = await (await right()).openSecretary(engine, verb === 'new');
+			if (!['new', 'open', 'ask', 'send', 'resume'].includes(verb)) { break; }
+			const message = verb === 'ask' || verb === 'send' ? required(implicit ? first : second, 'message') : undefined;
+			const entry = verb === 'send' && selected ? selected
+				: await (await right(false)).openSecretary(engine, verb === 'new', verb === 'resume' ? first : undefined, false);
 			if (!entry) { throw new Error('Secretary unavailable'); }
-			return verb === 'ask' ? send(chat, entry.resource, required(second, 'message'), wait) : describe(entry);
+			return message ? send(chat, entry.resource, message, wait) : describe(entry);
 		}
 		case 'session': {
 			const storage = accessor.get(IStorageService);
@@ -636,12 +644,7 @@ CommandsRegistry.registerCommand('aexus.ade.control', async (accessor, args: str
 				case 'quota': return commands.executeCommand('aexus.agentEngines.planQuota', entry.resource, second === '--refresh');
 				case 'info': return describe(entry);
 				case 'context':
-				case 'history': {
-					const page = historyPage(second, third);
-					const history = await commands.executeCommand<{ messages: { role: string; text: string }[] }>('aexus.agentEngines.history', entry.resource, page.count, page.offset);
-					if (!history) { throw new Error('Session history unavailable.'); }
-					return { ...describe(entry), ...history };
-				}
+				case 'history': return sessionContext(entry, second, third);
 				case 'share-id': {
 					const destination = find(second);
 					if (entry === destination) { throw new Error('Choose two different sessions'); }

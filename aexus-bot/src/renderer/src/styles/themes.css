@@ -5,6 +5,7 @@
 :is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):is([data-shell-theme="dark"],[data-theme=default],[data-theme=space],[data-theme=black],[data-theme=midnight],[data-theme=sage]),
 .theme-sample,
 .theme-sample:is(.sample-black,.sample-space,.sample-default,.sample-midnight,.sample-sage) {
+  --aexus-build-api-blue:#60a5fa;
   --surface-canvas:#141414;
   --surface-sidebar:#181818;
   --surface-card:#1f1f1f;
@@ -74,6 +75,7 @@
 /* Converge all light & legacy color themes to pure monochrome white. */
 :is(.aexus-bot-root, :root:not([data-aexus-embedded="true"])):is([data-shell-theme="light"],[data-theme=white],[data-theme=light],[data-theme=violet],[data-theme=blue],[data-theme=mint],[data-theme=teal],[data-theme=cyan],[data-theme=rose],[data-theme=coral],[data-theme=amber],[data-theme=indigo],[data-theme=graphite],[data-theme=custom]),
 .theme-sample:is(.sample-white,.sample-light,.sample-violet,.sample-blue,.sample-mint,.sample-teal,.sample-cyan,.sample-rose,.sample-coral,.sample-amber,.sample-indigo,.sample-graphite,.sample-custom) {
+  --aexus-build-api-blue:#2563eb;
   --surface-canvas:#ffffff;
   --surface-sidebar:#f7f7f8;
   --surface-card:#ffffff;

@@ -12,7 +12,7 @@ import {deepseekLaunch} from './deepseek-config'
 import {acpMessageHandler,createJsonlRpcClient,type AcpPermission,type JsonlRpcExitInfo} from './jsonl-rpc-client'
 
 /** Native ACP over stdio. Native config is shared; employee session data is private. */
-export function nativeAcpClient(options:{nativeWorker?:boolean;onProcess?:(child:ChildProcess)=>void;onExit?:(info:JsonlRpcExitInfo)=>void;engine:NativeAcpEngine;cwd:string;directory:string;employeeId?:string;permissionMode?:PermissionMode;onUpdate?:(update:any)=>void;onPermission?:(request:AcpPermission)=>Promise<any>}){
+export function nativeAcpClient(options:{nativeWorker?:boolean;onProcess?:(child:ChildProcess)=>void;onExit?:(info:JsonlRpcExitInfo)=>void;engine:NativeAcpEngine;cwd:string;directory:string;employeeId?:string;permissionMode?:PermissionMode;onUpdate?:(update:any,sessionId?:string)=>void;onPermission?:(request:AcpPermission)=>Promise<any>}){
   const {engine,directory}=options
   fs.mkdirSync(directory,{recursive:true,mode:0o700})
   const native=engine==='deepseek'
@@ -54,9 +54,9 @@ export function nativeAcpClient(options:{nativeWorker?:boolean;onProcess?:(child
   return {
     alive:rpc.alive,
     redact:rpc.redact,
-    async call(method:string,params:Record<string,unknown>={},timeout=30000):Promise<any>{
+    async call(method:string,params:Record<string,unknown>={},timeout=30000,onSubmitted?:()=>void):Promise<any>{
       try{
-        return await rpc.call(method,params,timeout)
+        return await rpc.call(method,params,timeout,onSubmitted)
       }catch(error){
         // Only an explicitly configured native API key can authenticate unattended. Never open OAuth during discovery.
         if(engine!=='antigravity'||!env.GEMINI_API_KEY||!['session/new','session/load','session/resume'].includes(method)||(error as any).code!==-32000||!/authentication required/i.test((error as Error).message))throw error

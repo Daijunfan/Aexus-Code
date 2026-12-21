@@ -112,7 +112,7 @@ async function pumpCodex(
   discussionUrl: (turnSignal?: AbortSignal) => Promise<string>,
   isClosing: () => boolean,
   closeDiscussion: () => Promise<void>,
-  markConnected: () => void,
+  markConnected: (connected?: boolean) => void,
 ) {
   const { isOpen, emit, rememberMeta, isPrivateTurn, dispatchQueued, sessionInfo } = host
   if (s.running) return
@@ -124,6 +124,7 @@ async function pumpCodex(
       const { text, images, taskId } = s.queue.shift()!
       let failure: string | undefined
       let emittedSessionError = false
+      let delivered = false
       const abort = new AbortController()
       s.abort = abort
       rememberMeta(sessionId, { busy: true })
@@ -131,6 +132,7 @@ async function pumpCodex(
       try {
         await runCodexTurn({
           employeeId: s.cardId,
+          buildApiGranted: s.buildApiGrantedAtSpawn,
           prompt: text,
           images,
           connectionId: sessionId,
@@ -177,6 +179,7 @@ async function pumpCodex(
           onEvent: (ev) => {
             if (hasNativeCodexSession(sessionId)) markConnected()
             if (ev.kind === 'input-receipt') {
+              delivered = true
               if (taskId) emit('session:receipt', { sessionId, taskId, stage: ev.stage })
               return
             }
@@ -256,7 +259,12 @@ async function pumpCodex(
       if (!isOpen(sessionId)) return
       s.abort = undefined
       const connectionDied = !isClosing() && !abort.signal.aborted && !hasNativeCodexSession(sessionId)
-      if (connectionDied) {
+      if (connectionDied && !delivered && s.currentTask?.directMessageId) {
+        // Keep the workspace session available. The next explicit send starts a fresh app-server.
+        markConnected(false)
+        failure ??= 'Codex connection ended before delivery'
+        if (!emittedSessionError) emit('session:error', { sessionId, message: failure })
+      } else if (connectionDied) {
         failure ??= 'Codex connection ended unexpectedly'
         unexpectedEndReason = failure
         handledUnexpectedEnd = true
@@ -366,14 +374,16 @@ function createCodexDriver(s: Live, id: string, host: EngineHost): EngineDriver 
         discussionUrl,
         () => closing,
         closeDiscussion,
-        () => {
-          everConnected = true
+        (connected = true) => {
+          everConnected = connected
         },
       )
     },
-    async steer(text) {
+    async steer(text, taskId) {
       if (s.ended || closing || !s.running) throw new Error('当前没有运行中的 Codex 回合')
-      await nativeCodexRequest(id, 'turn/steer', { input: [{ type: 'text', text }] })
+      await nativeCodexRequest(id, 'turn/steer', { input: [{ type: 'text', text }] }, () => {
+        if (taskId) host.emit('session:receipt', { sessionId: id, taskId, stage: 'delivered' })
+      })
     },
     async interrupt() {
       s.queue.length = 0

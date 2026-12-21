@@ -467,7 +467,7 @@ export function useGroupJumpAndActions({
         .filter((message) => !message.deletedAt && !meta.state.messages[messageKey(conversation, message.id)]?.hidden)
         .flatMap((message) =>
           messageGalleryItems(
-            { group: group.id, messageId: message.id },
+            { group: group.id, messageId: message.id, editRevision: message.editRevision },
             (message.attachments ?? []).filter((file) => file.kind === 'image').map((file) => file.path),
             message.text,
             Object.fromEntries(

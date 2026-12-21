@@ -1,4 +1,4 @@
-import type { MutableRefObject, ReactNode } from 'react'
+import { useMemo, type MutableRefObject, type ReactNode } from 'react'
 import type { ChatGroupView, ChatMessage } from '../../../../shared/chat-groups'
 import type { MessageQuote } from '../../../../shared/message-quotes'
 import { messageKey } from '../../../../shared/messenger'
@@ -19,6 +19,25 @@ import type { MessengerActions, MessengerMeta, MessengerUI } from '../useMesseng
 import type { BotConversationAdapter } from './GroupConversationHeader'
 import type { LiveBotStreamState } from './groupHistoryCache'
 import { GroupMessageRow } from './GroupMessageRow'
+
+// Prefer remote turn IDs. Older providers only expose conversation order.
+export function botReplyTargets(history: ChatMessage[], isReply: (m: ChatMessage) => boolean, streaming: boolean) {
+  const turns = new Map<string, string>()
+  const received = new Set<string>()
+  let latest: ChatMessage | undefined
+  for (const message of history) {
+    const turn = message.bot?.turnId
+    if (message.bot?.delivery) {
+      latest = message
+      if (turn) turns.set(turn, message.id)
+    } else if (isReply(message)) {
+      const target = (turn && turns.get(turn)) || (!turn || !latest?.bot?.turnId ? latest?.id : undefined)
+      if (target) received.add(target)
+    }
+  }
+  if (streaming && latest && !latest.bot?.stoppedAt) received.add(latest.id)
+  return received
+}
 
 export function GroupFloatingRail({
   group,
@@ -266,6 +285,9 @@ export function GroupTranscriptStage({
   onHandoff?: (message: ChatMessage) => void
   onQuote: (id: string, quote: MessageQuote) => void
 }) {
+  const streaming = !!liveBotStream?.text || liveBotStream?.liveState === 'streaming'
+  const replied = useMemo(() => botMode ? botReplyTargets(combinedHistory, isBotReply, streaming) : null,
+    [botMode, combinedHistory, isBotReply, streaming])
   return (
     <>
       <ConversationSearch
@@ -414,6 +436,7 @@ export function GroupTranscriptStage({
                   }
                   renderBotAuthorAvatar={renderBotAuthorAvatar}
                   renderBotRowNotice={botAdapter?.renderRowNotice}
+                  botReplied={replied?.has(message.id)}
                   isBotReplyFlag={botMode ? isBotReply(message) : message.author.kind === 'agent'}
                   bubbleGroup={bubbleGroups.get(message.id)}
                   hidden={msgHidden}

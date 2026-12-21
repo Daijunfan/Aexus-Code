@@ -39,6 +39,7 @@ export async function runNativeCodexTurn(binary: string, args: Args): Promise<vo
     args.employeeId &&
     readStoreReadOnly().sessions.find((card) => card.id === args.employeeId)?.accessMode === 'isolated'
   ) {
+    // Isolated employees already run under sandbox-exec. macOS cannot nest a second Seatbelt.
     args = { ...args, workRoot: undefined, sandbox: 'danger-full-access' }
   }
   let readyTurn: (() => void) | undefined

@@ -5,6 +5,7 @@
 
 import assert from 'assert';
 import { VSBuffer } from '../../../../../base/common/buffer.js';
+import { Event } from '../../../../../base/common/event.js';
 import { URI } from '../../../../../base/common/uri.js';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
 import { IAgentHostEnablementService } from '../../../../../platform/agentHost/common/agentHostEnablementService.js';
@@ -13,6 +14,7 @@ import { IFileService } from '../../../../../platform/files/common/files.js';
 import { IStorageService, StorageScope, StorageTarget } from '../../../../../platform/storage/common/storage.js';
 import { IUriIdentityService } from '../../../../../platform/uriIdentity/common/uriIdentity.js';
 import { EditorInput } from '../../../../common/editor/editorInput.js';
+import { IViewDescriptorService, ViewContainerLocation } from '../../../../common/views.js';
 import { IEditorService } from '../../../../services/editor/common/editorService.js';
 import { IViewsService } from '../../../../services/views/common/viewsService.js';
 import { workbenchInstantiationService } from '../../../../test/browser/workbenchTestServices.js';
@@ -21,11 +23,12 @@ import { IChatSessionsService } from '../../../chat/common/chatSessionsService.j
 import { ChatEditorInput } from '../../../chat/browser/widgetHosts/editor/chatEditorInput.js';
 import { IProjectNavigationService } from '../../../files/browser/projectNavigationService.js';
 import '../../browser/adeControl.js';
+import { AdeActiveSessionsViewPane } from '../../browser/adeActiveSessionsView.js';
 import { codexEditorResource } from '../../browser/adeNativeEditor.js';
 import { getProjectIcon, ProjectIcons } from '../../browser/adeProjectIcon.js';
 import { ADE_SESSION_TREE_KEY, AdeSessionSelection, AdeSessionTree } from '../../browser/adeSessionTree.js';
 import { AdeSessionsService, IAdeEngineSession, IAdeSessionsService } from '../../browser/adeSessionsService.js';
-import { IAdeProjectsService } from '../../common/ade.js';
+import { ADE_ACTIVE_SESSIONS_VIEW_ID, IAdeProjectsService } from '../../common/ade.js';
 
 suite('ADE session tree CLI', () => {
 	const store = ensureNoDisposablesAreLeakedInTestSuite();
@@ -59,6 +62,97 @@ suite('ADE session tree CLI', () => {
 		assert.strictEqual(getProjectIcon(storage, remote), undefined);
 		assert.strictEqual(icons.create(remote).dataset.os, 'ubuntu');
 		assert.strictEqual(icons.create(URI.parse('aexus-ssh://dev-windows/C:/qa')).dataset.os, 'windows');
+	});
+
+	test('secretary queries, edits, stop and direct sends leave the active view untouched', async () => {
+		const inst = workbenchInstantiationService(undefined, store);
+		const current = { engineId: 'aexus-claude', resource: URI.parse('aexus-claude:/current'), label: 'Current', projectUri: URI.file('/qa'), current: true, waiting: true };
+		const archived = { ...current, resource: URI.parse('aexus-claude:/old'), current: false };
+		const uri = archived.resource.toString();
+		const events: unknown[] = [];
+		inst.stub(IAdeSessionsService, {
+			secretaries: async () => [archived, current],
+			rename: async (entry: IAdeEngineSession, label: string) => { events.push(['rename', entry, label]); },
+			stop: async (entry: IAdeEngineSession) => { events.push(['stop', entry]); },
+		});
+		inst.stub(IViewsService, {}, 'openView', () => assert.fail('unexpected view activation'));
+		inst.stub(ICommandService, {}, 'executeCommand', async (cmd: string, resource: URI, ...page: number[]) => {
+			assert.strictEqual(cmd, 'aexus.agentEngines.history');
+			events.push([resource.toString(), ...page]);
+			return { messages: [] };
+		});
+		inst.stub(IChatService, {}, 'cancelCurrentRequestForSession', async (resource: URI) => { events.push(['cancel', resource]); });
+		inst.stub(IChatService, 'acquireOrLoadSession', async () => ({ object: { requestInProgress: { get: () => false } }, dispose() { } }));
+		inst.stub(IChatService, 'sendRequest', async (resource: URI, text: string) => {
+			events.push(['send', resource, text]);
+			return { kind: 'sent', data: { responseCreatedPromise: Promise.resolve({ response: { toString: () => 'ok' } }), responseCompletePromise: Promise.resolve() } };
+		});
+		const { handler } = CommandsRegistry.getCommand('aexus.ade.control')!;
+		const call = async (...args: string[]): Promise<unknown> => inst.invokeFunction(handler, ['secretary', ...args]);
+		assert.strictEqual((await call('list') as unknown[]).length, 2);
+		assert.deepStrictEqual(await call('status'), { ok: true, active: true, running: false, busy: true, engineId: current.engineId, resource: current.resource.toString(), label: current.label, current: true });
+		assert.strictEqual((await call('status', 'codex') as { active: boolean }).active, false);
+		assert.strictEqual((await call('context', uri, '2', '3') as { uri: string }).uri, uri);
+		await call('context', '7', '4');
+		await call('history', 'claude');
+		await assert.rejects(call('context', 'claude', '101'), /Expected/);
+		await assert.rejects(call('send', 'aexus-codex:/unknown', 'text'), /secretary list/);
+		assert.deepStrictEqual(await call('send', uri, 'help', '--wait'), { uri, status: 'completed', reply: 'ok' });
+		await call('rename', uri, 'Updated');
+		await call('stop');
+		assert.deepStrictEqual(events, [[uri, 2, 3], [current.resource.toString(), 7, 4], [current.resource.toString(), 10, 0],
+			['send', archived.resource, 'help'], ['rename', archived, 'Updated'], ['cancel', current.resource], ['stop', current]]);
+	});
+
+	test('secretary actions open without focusing the pane or input and distinguish messages from engines', async () => {
+		const inst = workbenchInstantiationService(undefined, store);
+		const entry = { engineId: 'aexus-pi', resource: URI.parse('aexus-pi:/one'), label: 'Test', projectUri: URI.file('/qa'), current: true };
+		const entries = [entry];
+		const opens: unknown[] = [];
+		const messages: string[] = [];
+		inst.stub(IViewDescriptorService, { getViewLocationById: () => ViewContainerLocation.AuxiliaryBar, onDidChangeLocation: Event.None });
+		inst.stub(IChatService, { onDidSubmitRequest: Event.None });
+		inst.stub(IChatService, 'acquireOrLoadSession', async () => ({ object: { requestInProgress: { get: () => false } }, dispose() { } }));
+		inst.stub(IAdeSessionsService, {
+			onDidChangeEngines: Event.None, onDidChangeSessions: Event.None,
+			getEngineName: (id: string) => id,
+			secretaries: async () => entries,
+			secretary: async (...args: unknown[]) => { opens.push(args); return entry; },
+		});
+		const pane = store.add(inst.createInstance(AdeActiveSessionsViewPane, { id: ADE_ACTIVE_SESSIONS_VIEW_ID, title: 'Sessions' }));
+		let focuses = 0;
+		const div = () => document.createElement('div');
+		Object.assign(pane, {
+			secretaryButton: div(), sessionsButton: div(), chatHeader: div(), chatHost: div(), chatArea: div(), listArea: div(),
+			chat: { getInput: () => '', isEmpty: () => false, setModel() { }, setVisible() { }, focusInput() { focuses++; } }
+		});
+		inst.stub(IViewsService, {}, 'openView', async (id: string, focus: boolean) => {
+			assert.strictEqual(id, ADE_ACTIVE_SESSIONS_VIEW_ID);
+			assert.strictEqual(focus, false);
+			return pane;
+		});
+		inst.stub(IChatService, 'sendRequest', async (_uri: URI, text: string) => {
+			messages.push(text);
+			return { kind: 'sent', data: { responseCreatedPromise: Promise.resolve({ response: { toString: () => 'done' } }), responseCompletePromise: Promise.resolve() } };
+		});
+		const { handler } = CommandsRegistry.getCommand('aexus.ade.control')!;
+		const call = async (...args: string[]) => inst.invokeFunction(handler, ['secretary', ...args]);
+		await Promise.all([call('send', 'codex', '--wait'), call('send', 'claude', 'request')]);
+		await call('ask', 'aexus-pi', 'question');
+		await call('resume', entry.resource.toString());
+		entries.length = 0;
+		inst.get(IStorageService).remove('aexus.ade.secretary.engine', StorageScope.PROFILE);
+		await call('open');
+		inst.get(IStorageService).store('aexus.ade.secretary.engine', 'aexus-kilo', StorageScope.PROFILE, StorageTarget.USER);
+		await call('new');
+		assert.deepStrictEqual(messages, ['codex', 'request', 'question']);
+		assert.strictEqual(focuses, 0);
+		assert.deepStrictEqual(opens, [
+			['aexus-pi', false, undefined], ['aexus-claude', false, undefined], ['aexus-pi', false, undefined],
+			['aexus-pi', false, entry.resource.toString()], ['aexus-codex', false, undefined], ['aexus-kilo', true, undefined],
+		]);
+		await pane.openSecretary(entry.engineId);
+		assert.strictEqual(focuses, 1);
 	});
 
 	test('routes bounded history and queued messages by full URI even when local and SSH native IDs collide', async () => {

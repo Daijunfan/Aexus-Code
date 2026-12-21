@@ -27,16 +27,24 @@ const boot=randomUUID(),active=new SingleFlight<PrivateSendReceipt>()
 const failure=(message:string,code:'PRIVATE_SEND_UNCERTAIN'|'PRIVATE_SEND_INTERRUPTED')=>Object.assign(Error(message),{code})
 const path=(employeeId:string)=>join(APP_HOME,'message-receipts',employeeId+'.json')
 const read=(employeeId:string)=>readJson<Record<string,Receipt>>(path(employeeId),()=>({}),value=>!!value&&typeof value==='object'&&!Array.isArray(value))
-const identify=(employeeId:string,clientMessageId:unknown)=>{
+const identify=(employeeId:string,clientMessageId:unknown,principal=requestContext().principal)=>{
  if(typeof clientMessageId!=='string'||!clientMessageId||clientMessageId!==clientMessageId.trim()||clientMessageId.length>160)throw Error('Provide a nonempty clientMessageId of at most 160 characters')
- const principal=requestContext().principal,key=createHash('sha256').update(JSON.stringify([principal.kind,principal.kind==='agent'?principal.employeeId:null,clientMessageId])).digest('hex')
+ const key=createHash('sha256').update(JSON.stringify([principal.kind,principal.kind==='agent'?principal.employeeId:null,clientMessageId])).digest('hex')
  return {employeeId,clientMessageId,principal,key,activeKey:employeeId+'/'+key}
+}
+/** Only a confirmed failure of this exact task can release a previously accepted request for retry. */
+export function rejectUndeliveredSend(employeeId:string,clientMessageId:string,author:PrincipalRef,taskId:string,error:string){
+ const {key}=identify(employeeId,clientMessageId,author),records=read(employeeId),record=records[key]
+ if(record?.messageId!==taskId||record.phase!=='accepted')return
+ records[key]={...record,phase:'rejected',error:error.slice(0,1000)}
+ atomicJson(path(employeeId),records,true)
 }
 function readable(employeeId:string){
  if(!readStoreReadOnly().sessions.some(card=>card.id===employeeId&&!card.deleting))throw Error('Unknown employee conversation')
  authorize('session.send',{id:employeeId},employeeId);assertEmployeeReady(employeeId)
 }
 function confirmation(employeeId:string,record:Receipt,queued:QueueCheck):PrivateSendReceipt{
+ if(record.phase==='rejected')throw Error(record.error??'Private message dispatch failed')
  if(record.phase==='interrupted'||record.phase==='queued'&&(record.boot!==boot||!record.queueId||!queued(employeeId,record.queueId)))throw failure(record.error??'The earlier private message queue was interrupted. It was not replayed; check the conversation before starting a new request.','PRIVATE_SEND_INTERRUPTED')
  if(record.phase!=='accepted'&&record.phase!=='queued')throw failure('The earlier private message dispatch is uncertain. Check the conversation before starting a new request; it was not replayed.','PRIVATE_SEND_UNCERTAIN')
  return {sent:true,status:record.phase,employeeId,clientMessageId:record.clientMessageId,...(record.messageId?{messageId:record.messageId}:{}),...(record.queueId?{queueId:record.queueId,id:record.queueId}:{})}
@@ -72,10 +80,10 @@ export async function withPrivateSendReceipt(employeeId:string,args:Record<strin
   dispatching:messageId=>save({phase:'dispatching',messageId}),
   accepted:messageId=>save({phase:'accepted',messageId}),
   failed:error=>{
-   if(record.phase==='accepted'||record.phase==='interrupted')return
+   if(record.phase==='accepted'||record.phase==='interrupted'||record.phase==='rejected')return
    const preCommit=(error as {nativeDispatchCommitted?:boolean})?.nativeDispatchCommitted===false
    const nextPhase:Receipt['phase']=
-    record.phase==='preparing'
+    record.phase==='preparing'||(literal&&preCommit)
      ? 'rejected'
      : record.phase==='queued'
       ? 'interrupted'

@@ -7,6 +7,7 @@ import { api } from '../api'
 import { translate as uiText } from '../i18n'
 import { useHostRuntime } from '../runtime/hostContext'
 import { retainEqual } from '../snapshot'
+import { flushPlugins } from '../plugins'
 import { appStore } from '../state/appStore'
 
 export type AppAction = (cmd: string, args?: Record<string, unknown>, propagateError?: boolean) => Promise<any>
@@ -160,6 +161,17 @@ export function useAppNavigation(
 
       if (isViewMutation) {
         myToken = ++navIntentTokenRef.current
+        // Optimistic navigation unmounts the composer before the host can check pending uploads.
+        if (prevView.kind === 'messages') {
+          try {
+            await flushPlugins({ nextKind: typeof args?.kind === 'string' ? args.kind : undefined })
+          } catch (error) {
+            if (propagateError) throw error
+            if (myToken === navIntentTokenRef.current) setError((error as Error).message)
+            return
+          }
+          if (myToken !== navIntentTokenRef.current) return
+        }
         pendingNavCallsRef.current++
       }
 

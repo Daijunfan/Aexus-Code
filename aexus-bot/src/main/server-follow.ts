@@ -1,5 +1,6 @@
 // Follow-stream socket multiplexers (`session.follow`, `bot.follow`)
 // and private direct-message send orchestration (`direct.send`) extracted from `server.ts`.
+import { BUILD_API_CAPABILITY, hasBuildApiMention } from '../shared/message-inline-format'
 import { randomUUID } from 'node:crypto'
 import type { Socket } from 'node:net'
 import type { ChannelPost } from '../shared/channels'
@@ -34,6 +35,8 @@ import {
 } from './private-send-receipts'
 import { protocolJson } from './protocol-lines'
 import {
+  findLiveByCardId,
+  grantBuildApi,
   isSessionQueueing,
   listLive,
   privateSendQueued,
@@ -245,11 +248,14 @@ export async function handleDirectSend(
         'layout',
         'mode',
         'clientMessageId',
+        'retryMessageId',
         'replyTo',
         'replyQuote',
         'replyConversation',
         'replyTextOnly',
         'viewId',
+        'composerSelections',
+        'capabilityGrants',
       ].includes(key)
     ) {
       throw Error('Unknown direct.send field: ' + key)
@@ -260,7 +266,12 @@ export async function handleDirectSend(
   if (caller.principal.kind === 'agent' && caller.principal.employeeId === target) {
     throw Error('Use direct.post to reply to the user; direct.send dispatches work to another employee')
   }
-  const mode = a.mode ?? 'enqueue'
+  // Quoted employee content in a forwarded message is not an operator mention.
+  const forwarded = /^forward:[a-f0-9]{64}$/.test(a.clientMessageId)
+  const grant = hasBuildApiMention(forwarded ? undefined : a.text, a.composerSelections, a.capabilityGrants)
+  if (grant && caller.principal.kind !== 'operator') throw Error('Forbidden: only the operator can grant @Build-API in private chat')
+  // A first grant needs a fresh process. Queue behind an active turn instead of steering the old driver.
+  const mode = grant && a.mode === 'steer' && !findLiveByCardId(target)?.session.buildApiGrantedAtSpawn ? 'enqueue' : a.mode ?? 'enqueue'
   if (!['send', 'enqueue', 'steer'].includes(mode)) throw Error('Unknown private delivery mode')
   if (mode === 'steer' && (attachmentPaths(a.images).length || attachmentPaths(a.files).length)) {
     throw Error('Queue attachments instead of steering them')
@@ -285,14 +296,25 @@ export async function handleDirectSend(
   }
   const entry = await prepareDirectInput(target, {
     ...args,
+    capabilityGrants: grant ? [BUILD_API_CAPABILITY] : undefined,
     resolvedReply: reply,
     initialDeliveryState: mode === 'enqueue' && isSessionQueueing(target) ? 'queued' : 'preparing',
   })
+  if (grant) {
+    try { grantBuildApi(target) } catch (error) {
+      directDelivery(target, entry.id, 'failed', String(error))
+      throw error
+    }
+  }
   const readLiveDeliveryState = () =>
     readDirectStateReadOnly(target).entries.find((item) => item.id === entry.id)?.delivery?.state
   let ledgerState = readLiveDeliveryState() ?? entry.delivery?.state
   let trackedQueueId: string | undefined
+  const prepareRetry = () => {
+    if (readLiveDeliveryState() === 'failed') directDelivery(target, entry.id, 'preparing')
+  }
   const work = async (attempt: PrivateSendAttempt) => {
+    prepareRetry()
     const decorated: PrivateSendAttempt = {
       directMessageId: entry.id,
       get queueId() {
@@ -333,7 +355,7 @@ export async function handleDirectSend(
           const liveNow = readLiveDeliveryState() ?? ledgerState
           if (attempt.phase !== 'accepted' && liveNow !== 'accepted') {
             const nextState =
-              attempt.phase === 'interrupted' || attempt.queueId || trackedQueueId ? 'interrupted' : 'failed'
+              attempt.phase !== 'rejected' && (attempt.phase === 'interrupted' || attempt.queueId || trackedQueueId) ? 'interrupted' : 'failed'
             ledgerState = nextState
             directDelivery(target, entry.id, nextState, String((error as Error)?.message ?? error))
           }
@@ -373,6 +395,7 @@ export async function handleDirectSend(
       if (a.images?.length || a.files?.length || entry.attachments?.length) {
         throw Error('Queue attachments instead of steering them')
       }
+      prepareRetry()
       const opened = await startSession({ cardId: target })
       const sent = await steerMessage(opened.sessionId, String(a.text ?? ''), 'messages', entry.id)
       ledgerState = 'accepted'
@@ -401,7 +424,7 @@ export async function handleDirectSend(
   } catch (error) {
     const errMsg = String((error as Error)?.message ?? error)
     const currentState = readLiveDeliveryState() ?? ledgerState
-    if (currentState !== 'accepted' && currentState !== 'interrupted') {
+    if (currentState !== 'accepted' && currentState !== 'interrupted' && currentState !== 'failed') {
       if (isPrivateSendInterruptedError(error)) {
         ledgerState = 'interrupted'
         directDelivery(target, entry.id, 'interrupted', errMsg)

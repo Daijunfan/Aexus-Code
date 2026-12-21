@@ -131,11 +131,11 @@ try {
 
   const dialog = page.getByRole('dialog', { name: 'Message delivery details', exact: true })
 
-  // Case 1: All former members failed/interrupted -> calm "Sent", no warning, no capsule strip, no Retry in popover
+  // Case 1: All former members failed/interrupted -> calm "Sending", no warning, no capsule strip, no Retry in popover
   const c1 = page.locator('[data-case=all-former-failed]')
   const c1Badge = c1.locator('.message-receipt')
-  await expect(c1Badge).toHaveAttribute('data-receipt-state', 'sent')
-  await expect(c1Badge).toHaveText('Sent')
+  await expect(c1Badge).toHaveAttribute('data-receipt-state', 'sending')
+  await expect(c1Badge).toHaveText('Sending')
   await expect(c1Badge).not.toHaveAttribute('data-receipt-attention')
   await expect(c1Badge.locator('.message-receipt-attention')).toHaveCount(0)
   await expect(c1.locator('.receipt-capsule-strip')).toHaveCount(0)
@@ -149,19 +149,19 @@ try {
   await page.keyboard.press('Escape')
   await expect(dialog).toHaveCount(0)
 
-  // Case 2: All former members, 1 read + 2 failed -> calm "Read 1 of 3", no warning, no capsule strip
+  // Case 2: All former members, 1 read + 2 failed -> calm "Received 1/3", no warning, no capsule strip
   const c2 = page.locator('[data-case=all-former-read]')
   const c2Badge = c2.locator('.message-receipt')
-  await expect(c2Badge).toHaveAttribute('data-receipt-state', 'read')
-  await expect(c2Badge).toHaveText('Read 1 of 3')
+  await expect(c2Badge).toHaveAttribute('data-receipt-state', 'received')
+  await expect(c2Badge).toHaveText('Received 1/3')
   await expect(c2Badge).not.toHaveAttribute('data-receipt-attention')
   await expect(c2Badge.locator('.message-receipt-attention')).toHaveCount(0)
   await expect(c2.locator('.receipt-capsule-strip')).toHaveCount(0)
 
-  // Case 3: Active member completed + former members failed -> calm "Read 1 of 3", no warning, only active capsule
+  // Case 3: Active member completed + former members failed -> calm "Received 1/3", no warning, only active capsule
   const c3 = page.locator('[data-case=mixed-active-ok-former-failed]')
   const c3Badge = c3.locator('.message-receipt')
-  await expect(c3Badge).toHaveAttribute('data-receipt-state', 'read')
+  await expect(c3Badge).toHaveAttribute('data-receipt-state', 'received')
   await expect(c3Badge).not.toHaveAttribute('data-receipt-attention')
   await expect(c3Badge.locator('.message-receipt-attention')).toHaveCount(0)
   await expect(c3.locator('.receipt-capsule')).toHaveCount(1)

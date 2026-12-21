@@ -64,7 +64,7 @@ export function buildOptions(args: {
   opts.allowDangerouslySkipPermissions = true
   // The CLI is identity-scoped in Core. Preapproving this entrypoint also keeps
   // an already-open Employee usable after promotion, without approving arbitrary Bash.
-  if(args.employeeId&&!args.remoteLaunch)opts.allowedTools=['Bash(agents *)']
+  if(args.employeeId&&!args.remoteLaunch)opts.allowedTools=['Bash(agents *)',...(employeeCard?.buildApiGranted===true&&!args.nativeRemote?['Bash(aexus-code *)','Bash(node *ade.cjs*)']:[])]
   if(args.remoteLaunch){
     const launch=args.remoteLaunch,cloudSettings=cloudClaudeSettings()
     Object.assign(opts,{cwd:launch.cwd,permissionMode:'acceptEdits',tools:[],mcpServers:{tunnel:launch.server},strictMcpConfig:true,allowedTools:CLOUD_TOOLS,settingSources:[],env:{...cloudSettings.env,...env},settings:{permissions:cloudSettings.permissions},

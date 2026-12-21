@@ -276,9 +276,11 @@ export async function openClaude(context:EngineStart){
             if(!('parent_tool_use_id' in msg&&msg.parent_tool_use_id)){
               const echoed=msg as {user_message_uuid?:string;user_message_uuids?:string[]},ids=echoed.user_message_uuids??(echoed.user_message_uuid?[echoed.user_message_uuid]:[])
               if(msg.type==='user'&&'isReplay' in msg&&msg.isReplay&&msg.uuid){const taskId=inputTasks.get(msg.uuid);if(taskId)emit('session:receipt',{sessionId,taskId,stage:'delivered'})}
-              for(const uuid of ids){const taskId=inputTasks.get(uuid);if(!taskId)continue
+              const intake=msg.type==='stream_event'||msg.type==='assistant'&&!msg.error
+              const implicit=intake&&!ids.length&&inputTasks.size===1&&(!msg.session_id||msg.session_id===state.sessionId)
+              for(const uuid of implicit?inputTasks.keys():ids){const taskId=inputTasks.get(uuid);if(!taskId)continue
                 emit('session:receipt',{sessionId,taskId,stage:'delivered'})
-                if(msg.type==='stream_event'||msg.type==='assistant'&&!msg.error||msg.type==='result'&&!msg.is_error&&msg.subtype==='success'){emit('session:receipt',{sessionId,taskId,stage:'read'});inputTasks.delete(uuid)}
+                if(intake){emit('session:receipt',{sessionId,taskId,stage:'read'});inputTasks.delete(uuid)}
               }
             }
             emit('session:message', { sessionId, message: msg as SDKMessage })

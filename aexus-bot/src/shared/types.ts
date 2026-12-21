@@ -131,6 +131,8 @@ export type StoredSession = {
   managementRole?:ManagementRole
   createdBy?:PrincipalRef
   accessMode?:'trusted'|'isolated'
+  buildApiGranted?:boolean
+  buildApiGrantedAt?:number
   deleting?:boolean
 
   id: string
@@ -222,7 +224,7 @@ export type MessageReply={id:string;role:'user'|'assistant';author?:PrincipalRef
 /** Outgoing evidence belongs to this task; incoming employee reply receipts are separate. */
 export type OutboundReceipt={taskId:string;deliveredAt?:number;readAt?:number}
 export type Item =
-  | { role: 'user'; id: string; directSequence?:number; createdAt?:number; author?:PrincipalRef; sourceView?:import('./message-source').MessageSourceView; context?:import('./message-source').NativeInputContext; outbound?:OutboundReceipt;delivery?:{state:string;error?:string}; text: string; images?:string[];imageNames?:Record<string,string>;imageDimensions?:Record<string,{width:number;height:number}>;files?:MessageAttachment[];layout?:import('./message-layout').MessageLayout;visualCards?:import('./visual-cards').MessageVisualCard[];reply?:MessageReply }
+  | { role: 'user'; id: string; directSequence?:number; createdAt?:number; author?:PrincipalRef; sourceView?:import('./message-source').MessageSourceView; context?:import('./message-source').NativeInputContext; outbound?:OutboundReceipt;delivery?:{state:string;error?:string}; text: string; images?:string[];imageNames?:Record<string,string>;imageDimensions?:Record<string,{width:number;height:number}>;files?:MessageAttachment[];layout?:import('./message-layout').MessageLayout;visualCards?:import('./visual-cards').MessageVisualCard[];reply?:MessageReply;capabilityGrants?:Array<'build-api'> }
   | { role: 'assistant'; id: string; questionId?:string; directSequence?:number; author?:PrincipalRef; createdAt?:number; blocks: Block[];images?:string[];imageNames?:Record<string,string>;imageDimensions?:Record<string,{width:number;height:number}>;files?:MessageAttachment[];layout?:import('./message-layout').MessageLayout;visualCards?:import('./visual-cards').MessageVisualCard[];reply?:MessageReply }
   | { role: 'notice'; id: string; createdAt?:number; text: string; tone: 'info' | 'error' }
 

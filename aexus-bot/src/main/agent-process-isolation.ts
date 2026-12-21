@@ -1,3 +1,4 @@
+import { buildRunDirectory } from './build-api'
 import { applicationRoot } from './resources'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -137,7 +138,11 @@ export function employeeProcessOptions(employeeId: string): { profile?: string; 
     !card.planMode && ['acceptEdits', 'dontAsk', 'bypassPermissions'].includes(card.permissionMode ?? 'default')
   const rawHome = path.resolve(os.homedir())
   const userHome = canonical(rawHome)
+  const build = env.AEXUS_WORK_BUILD_API_GRANTED === '1'
+  const buildRun = canonical(buildRunDirectory())
   const deniedReadPaths = [
+    path.join(rawHome, '.aexus-code'),
+    canonical(path.join(userHome, '.aexus-code')),
     path.resolve(appHome),
     appHomeReal,
     centralRoot,
@@ -182,10 +187,14 @@ export function employeeProcessOptions(employeeId: string): { profile?: string; 
   ]
     .map((s) => `(remote unix-socket (path-literal ${quote(s)}))`)
     .join(' ')
+  const buildReads = build ? [buildRun, canonical(path.dirname(path.dirname(env.AEXUS_CODE_ADE_CLI))), canonical(env.AEXUS_CODE_APP_ROOT)]
+    .map(dir => '(allow file-read* (subpath ' + quote(dir) + '))').join('\n') : ''
   const socketClauses = `${socketLiterals} (remote unix-socket (subpath ${quote(runtimeIpcReal)}))`
+  const buildSocket = build ? '(remote unix-socket (subpath ' + quote(buildRun) + '))' : ''
   const profile = `(version 1)
 (deny default)
 (allow file-read* (require-all ${readDenyClauses}))
+${buildReads}
 (allow file-read* (subpath ${quote(cwdReal)}))
 (allow file-read* (subpath ${quote(runtimeReal)}))
 (allow file-read* (subpath ${quote(path.join(appHomeReal, 'cli'))}))
@@ -198,7 +207,7 @@ ${writable ? `(allow file-write* (subpath ${quote(cwdReal)}))` : ''}
 (deny file-write* (literal ${quote(runtimeTokenReal)}))
 (deny file-write* (literal ${quote(path.join(runtime, 'token'))}))
 (allow process-exec) (allow process-fork) (allow sysctl-read) (allow signal (target same-sandbox))
-(allow network-outbound (remote ip) ${socketClauses})
+(allow network-outbound (remote ip) ${socketClauses} ${buildSocket})
 (deny network-outbound (remote ip "localhost:*"))
 `
   return {

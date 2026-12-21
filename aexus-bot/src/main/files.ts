@@ -32,6 +32,14 @@ export function directoryDestination(root:string,value:string,folder=false){
   return parts.join('/')
 }
 
+// Normalize before handing off to the local or SSH workspace's own symlink checks.
+export function attachmentLocation(root:string,value:string,os?:string) {
+  const paths=os==='windows'?path.win32:os?path.posix:path
+  const rel=paths.isAbsolute(value)?paths.relative(root,value):value
+  if(!rel||paths.isAbsolute(rel)||rel.split(/[\\/]/).includes('..')||rel.includes('\0'))throw Error('Attachment outside workspace')
+  return {workspacePath:rel.split(paths.sep).join('/'),hostWorkspacePath:paths.join(root,rel)}
+}
+
 export function workspacePath(root:string,value='.',write=false) {
   if(typeof value==='string'&&value.includes('\0'))throw new Error('文件路径超出工作目录')
   value=directoryPath(root,value)

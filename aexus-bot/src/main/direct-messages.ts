@@ -1,3 +1,4 @@
+import {rejectUndeliveredSend} from './private-send-receipts'
 import {createHistoryWriter} from './history-writer'
 import {validateMessageImages} from '../shared/message-inline-images'
 import {synthesizeLayoutText,validateMessageLayout} from '../shared/message-layout'
@@ -6,7 +7,6 @@ import path from 'node:path'
 import {randomUUID,createHash} from 'node:crypto'
 import {
  DIRECT_ATTACHMENT_PREFIX,
- DIRECT_UPLOAD_PREFIX,
  type DirectClearResult,
  type DirectEntry,
  type DirectFileItem,
@@ -400,7 +400,7 @@ const body=(entry:Entry):Item=>{
  const media={images:images.map(attachment=>attachment.path),imageNames:images.length?Object.fromEntries(images.map(attachment=>[attachment.path,attachment.name])):undefined,...(dimsEntries.length?{imageDimensions:Object.fromEntries(dimsEntries)}:{}),files:entry.attachments.filter(attachment=>attachment.kind==='file'),...(entry.layout?{layout:entry.layout}:{}),...(entry.visualCards?.length?{visualCards:entry.visualCards}:{})}
  const deliveryState=effectiveDeliveryState(entry)
  return entry.author.kind==='operator'||entry.delivery
- ?{role:'user',id:entry.id,directSequence:entry.sequence,createdAt:entry.createdAt,author:entry.author,text:entry.text,...media,reply:entry.reply,outbound:entry.outbound,delivery:entry.delivery?{state:deliveryState!,error:entry.delivery.error}:undefined}
+ ?{role:'user',id:entry.id,directSequence:entry.sequence,createdAt:entry.createdAt,author:entry.author,text:entry.text,...media,...(entry.capabilityGrants?{capabilityGrants:entry.capabilityGrants}:{}),reply:entry.reply,outbound:entry.outbound,delivery:entry.delivery?{state:deliveryState!,error:entry.delivery.error}:undefined}
  :{role:'assistant',id:entry.id,questionId:entry.questionId,author:entry.author,directSequence:entry.sequence,createdAt:entry.createdAt,blocks:entry.text?[{kind:'text',text:entry.text}]:[],...media,reply:entry.reply}
 }
 
@@ -478,13 +478,6 @@ export function directReply(employee:string,id:string,quote?:MessageQuote):Messa
  return {...reply,conversation:'employee:'+employee,conversationTitle:card(employee).title}
 }
 
-export function directUploadDirectory(employee:string){
- card(employee)
- const id=randomUUID(),root=path.join(uploadsDirectory(employee),id)
- fs.mkdirSync(root,{recursive:true,mode:0o700})
- return {employee,id,root,path:'.',referencePrefix:DIRECT_UPLOAD_PREFIX+id}
-}
-
 export function directUploadEndpoint(employee:string,reference:string):FileEndpoint{
  readable(employee);const target=uploadLocation(employee,reference),context=requestContext()
  return {root:target.root,path:target.name,name:target.name,validate:async()=>{
@@ -511,20 +504,35 @@ function attachments(employee:string,id:string,images:unknown,files:unknown){
 async function append(employee:string,args:Record<string,any>,author:PrincipalRef,incoming:boolean){
  readable(employee);const rawText=args.text??'',images=attachmentPaths(args.images),files=attachmentPaths(args.files),key=args.clientMessageId
  if(typeof rawText!=='string')throw Error('Provide text, images or files')
- const layout=validateMessageLayout(args.layout,images.length)
+ const layout=validateMessageLayout(args.layout,images.length,files.length)
  const text=synthesizeLayoutText(rawText,layout)
  if(text.length>(incoming?100000:64000)||!text.trim()&&!images.length&&!files.length)throw Error('Provide text, images or files')
  if(typeof key!=='string'||!key||key!==key.trim()||key.length>160)throw Error('Provide a stable clientMessageId')
  validateMessageImages(text,images.length,layout)
- const fingerprint=hash([text,images,files,layout??null,args.replyTo??null,args.replyQuote??null,args.replyConversation??null]),find=()=>state(employee,true).entries.find(e=>sameAuthor(e.author,author)&&!!e.delivery===incoming&&e.clientMessageId===key),previous=find()
- if(previous){if(previous.fingerprint!==fingerprint)throw Error('Client message ID already used for different private content');return previous}
+ const fingerprint=hash([text,images,files,layout??null,args.replyTo??null,args.replyQuote??null,args.replyConversation??null,...(args.capabilityGrants?.length?[args.capabilityGrants]:[])]),find=()=>state(employee,true).entries.find(e=>sameAuthor(e.author,author)&&!!e.delivery===incoming&&e.clientMessageId===key),previous=find()
+ if(previous){if(previous.fingerprint!==fingerprint||args.retryMessageId!==undefined&&args.retryMessageId!==previous.id)throw Error('Client message ID already used for different private content');return previous}
+ if(args.retryMessageId!==undefined){
+  if(!incoming||author.kind!=='operator')throw Error('Only the operator can retry a private message')
+  const value=state(employee),index=value.entries.findIndex(entry=>entry.id===args.retryMessageId)
+  const stale=value.entries[index],delivery=stale&&effectiveDeliveryState(stale)
+  if(delivery!=='failed'&&delivery!=='interrupted')throw Error('Only failed or interrupted private inputs can be retried')
+  // The UI sends snapshot references on retry, not the original workspace paths.
+  const paths=(kind:'image'|'file')=>stale.attachments.filter(file=>file.kind===kind).map(file=>file.path)
+  if(stale.fingerprint!==fingerprint&&(stale.text!==text||hash([images,files])!==hash([paths('image'),paths('file')])))throw Error('Retry content does not match the original private message')
+  const entry:Entry={...stale,author,clientMessageId:key,fingerprint,createdAt:Date.now(),sequence:value.entries.at(-1)!.sequence+1,
+   delivery:{state:'preparing',boot},outbound:undefined,nativeTaskId:undefined}
+  value.entries.splice(index,1)
+  value.entries.push(entry)
+  save(employee,value)
+  return entry
+ }
  const result=await pending.run(employee+'/'+hash([author,key,incoming]),async()=>{
   const known=find();if(known){if(known.fingerprint!==fingerprint)throw Error('Client message ID already used for different private content');return known}
   const id='dm_'+randomUUID()
   try{
    const media=await attachments(employee,id,images,files)
    authorize(incoming?'direct.send':'direct.post',{employee},employee);readable(employee)
-   const reply=args.resolvedReply??(args.replyTo?directReply(employee,args.replyTo,args.replyQuote):undefined),value=state(employee),initialDeliveryState=args.initialDeliveryState==='queued'?'queued':'preparing',entry:Entry={id,sequence:(value.entries.at(-1)?.sequence??0)+1,createdAt:Date.now(),author,text,clientMessageId:key,fingerprint,...media,...(layout?{layout}:{}),...(reply?{reply}:{}),...(incoming?{delivery:{state:initialDeliveryState,boot}}:{})}
+   const reply=args.resolvedReply??(args.replyTo?directReply(employee,args.replyTo,args.replyQuote):undefined),value=state(employee),initialDeliveryState=args.initialDeliveryState==='queued'?'queued':'preparing',entry:Entry={id,sequence:(value.entries.at(-1)?.sequence??0)+1,createdAt:Date.now(),author,text,clientMessageId:key,fingerprint,...media,...(incoming&&author.kind==='operator'&&args.capabilityGrants?.length?{capabilityGrants:args.capabilityGrants}:{}),...(layout?{layout}:{}),...(reply?{reply}:{}),...(incoming?{delivery:{state:initialDeliveryState,boot}}:{})}
    value.entries.push(entry);save(employee,value);if(!incoming)published(employee,{messageId:entry.id,sequence:entry.sequence});return entry
   }catch(error){fs.rmSync(path.join(directory,'media',employee,id),{recursive:true,force:true});throw error}
  });if(result.fingerprint!==fingerprint)throw Error('Client message ID already used for different private content');return result
@@ -644,14 +652,22 @@ export function directDelivery(employee:string,id:string,status:NonNullable<Dire
  const value=state(employee),index=value.entries.findIndex(e=>e.id===id&&e.delivery)
  if(index<0)return
  const current=value.entries[index].delivery
+ if(status==='accepted'&&current?.state==='failed')return
  if(status==='queued'&&current&&['accepted','failed','interrupted'].includes(current.state))return
  if(current?.state===status&&current.boot===boot&&(current.error??undefined)===(error??undefined))return
- value.entries[index]={...value.entries[index],delivery:{state:status,boot,...(error?{error}:{})}}
+ value.entries[index]={...value.entries[index],...(status==='preparing'?{outbound:undefined,nativeTaskId:undefined}:{}),delivery:{state:status,boot,...(error?{error}:{})}}
  save(employee,value)
+}
+export function failUndeliveredDirectInput(employee:string,taskId:string,error:string){
+ const entry=state(employee,true).entries.find(item=>item.outbound?.taskId===taskId)
+ if(!entry?.delivery||entry.outbound?.deliveredAt!==undefined||['failed','interrupted'].includes(entry.delivery.state))return
+ directDelivery(employee,entry.id,'failed',error)
+ rejectUndeliveredSend(employee,directSendKey(entry.clientMessageId),entry.author,taskId,error)
 }
 export function recordDirectReceipt(employee:string,taskId:string,stage:'delivered'|'read'){
  const value=state(employee),index=value.entries.findIndex(e=>e.outbound?.taskId===taskId);if(index<0)return
  const entry=value.entries[index]
+ if(stage==='delivered'?entry.outbound?.deliveredAt!==undefined:entry.outbound?.readAt!==undefined)return
  value.entries[index]={...entry,outbound:{...entry.outbound!,deliveredAt:entry.outbound!.deliveredAt??Date.now(),...(stage==='read'?{readAt:entry.outbound!.readAt??Date.now()}:{})}};save(employee,value)
 }
 export function advanceDirectRead(employee:string,reference:DirectReplyReference){
@@ -664,12 +680,14 @@ export function acknowledgeDirect(args:{employee:string;messageId:string}){
  const reference={messageId:entry.id,sequence:entry.sequence};advanceDirectRead(args.employee,reference);acknowledged(args.employee,reference);return {acknowledged:true,...reference}
 }
 
-export function directFileEndpoint(employee:string,reference:string):FileEndpoint{
- readable(employee);const rawSource=state(employee,true).entries.flatMap(e=>Object.entries(e.sources??{})).find(([key])=>key===reference)?.[1]
+export function directFileEndpoint(employee:string,reference:string):FileEndpoint & Pick<MessageAttachment,'workspacePath'|'hostWorkspacePath'>{
+ readable(employee)
+ const entry=state(employee,true).entries.find(e=>e.sources&&Object.hasOwn(e.sources,reference))
+ const rawSource=entry?.sources?.[reference],attachment=entry?.attachments.find(file=>file.path===reference)
  if(!rawSource)throw Error('Only published private attachments are readable')
  const source=resolveDirectAttachmentSource(employee,reference,rawSource)
  const context=requestContext()
- return {...source,validate:async()=>{
+ return {...source,workspacePath:attachment?.workspacePath,hostWorkspacePath:attachment?.hostWorkspacePath,validate:async()=>{
   authorize('session.transcript',{employee},employee,context);if(source.binding&&!sameBinding(binding(employee),source.binding))throw Error('The attachment’s execution host or workspace changed')
   const info=source.remote?await remoteFiles('direct-file-'+employee,source.remote,'copy-info',{path:source.path}):workspaceFiles(source.root,'copy-info',{path:source.path})
   if(!info.regular||info.bytes!==source.bytes||Math.abs(Number(info.modifiedAt)-Number(source.modifiedAt))>2)throw Error('Published attachment is unavailable or changed; ask the sender to publish it again')
@@ -753,10 +771,9 @@ export function directClear(args:Record<string,any>):DirectClearResult{
  validateApiArguments('direct.clear',args)
  const employee=String(args.employee);readable(employee)
  const scope=(args.scope??'all') as 'all'|'files',value=state(employee)
- const mediaBefore=directoryStats(mediaDirectory(employee)),uploadsBefore=directoryStats(uploadsDirectory(employee)),ledger=file(employee),ledgerBefore=fs.lstatSync(ledger,{throwIfNoEntry:false})?.size??0
- const removedFiles=Math.max(mediaBefore.files+uploadsBefore.files,value.entries.reduce((n,entry)=>n+entry.attachments.length,0))
+ const mediaBefore=directoryStats(mediaDirectory(employee)),ledger=file(employee),ledgerBefore=fs.lstatSync(ledger,{throwIfNoEntry:false})?.size??0
+ const removedFiles=Math.max(mediaBefore.files,value.entries.reduce((n,entry)=>n+entry.attachments.length,0))
  fs.rmSync(mediaDirectory(employee),{recursive:true,force:true})
- fs.rmSync(uploadsDirectory(employee),{recursive:true,force:true})
  clearDirectDirectoryStatsCache()
  invalidateDirectSourceAvailability(employee)
  let removedMessages=0
@@ -777,5 +794,5 @@ export function directClear(args:Record<string,any>):DirectClearResult{
   if(removedFiles>0||removedMessages>0)save(employee,value,'sync')
  }
  const ledgerAfter=fs.lstatSync(ledger,{throwIfNoEntry:false})?.size??0
- return {cleared:true,employee,scope,removedMessages,removedFiles,freedBytes:mediaBefore.bytes+uploadsBefore.bytes+Math.max(0,ledgerBefore-ledgerAfter),workspaceUntouched:true}
+ return {cleared:true,employee,scope,removedMessages,removedFiles,freedBytes:mediaBefore.bytes+Math.max(0,ledgerBefore-ledgerAfter),workspaceUntouched:true}
 }

@@ -402,7 +402,12 @@ export const employeesSessionsDomain: DomainModule = {
           }
           return {
             text: includeText ? renderItemsCached(shown) : '',
-            items,
+            // The raw native transcript exposes the shared-file notice. Keep stored and shown text clean.
+            items: items.map(item => {
+              if (item.role !== 'user' || item.context?.origin.kind !== 'group') return item
+              const notice = item.context.prompt.match(/\n\[User uploaded shared files\]\n[^\n]+\n[^\n]+/)
+              return notice ? { ...item, text: item.text + '\n' + notice[0] } : item
+            }),
             shown,
           }
         },
@@ -764,6 +769,7 @@ export const employeesSessionsDomain: DomainModule = {
       return { id: saved.id, ...employeeAppearance(saved) }
     },
     'card.update': ({ args: a }) => {
+      if (a.patch?.buildApiGranted !== undefined || a.patch?.buildApiGrantedAt !== undefined) throw Error('Build API access requires an operator @Build-API mention')
       for (const key of Object.keys(a)) {
         if (!['id', 'patch'].includes(key)) throw Error('Unknown card.update field: ' + key + '; put profile fields inside patch, e.g. {id,patch:{profession:"..."}}')
       }

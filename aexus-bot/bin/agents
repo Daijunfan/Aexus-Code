@@ -244,8 +244,11 @@ async function main() {
     'ui.text':d=>String(d),
     'ui.click':d=>`clicked ${d.clicked??rest[0]}`,
   }
-  const input=require('./command-inputs.cjs').commandInput(command,rest,parse,jsonArgument)
-  if(input!==undefined)return out(await call(command,input),humanFormatters[command])
+  const cmdInputs=require('./command-inputs.cjs')
+  const isRichPublish=cmdInputs.RICH_PUBLISH_COMMANDS.has(command)
+  const richParsed=isRichPublish?cmdInputs.parseRichPublishArgs(rest):undefined
+  const input=cmdInputs.commandInput(command,rest,isRichPublish?()=>richParsed:parse,jsonArgument)
+  if(input!==undefined){if(isRichPublish)cmdInputs.compileRichPublishArgs(command,richParsed,input,jsonArgument,()=>require('node:crypto').randomUUID());return out(await call(command,input),humanFormatters[command])}
   const boolOpt=v=>v===true||String(v)==='true'
   const migrateHost=(p,flagLabel='--host')=>{const rawHost=p['host-id']??p.host;if(p.local!==undefined&&rawHost!==undefined)throw new Error(`Cannot pass both --local and ${flagLabel}`);return p.local?null:rawHost==='null'?null:rawHost}
   switch (command) {
@@ -312,7 +315,7 @@ async function main() {
     }
     case 'chat.edit': {const p=parse(rest);return out(await call('chat.edit',{id:p._[0],messageId:p.message,text:p.file?readInputFile(p.file):p.text,expectedRevision:p['expected-revision']===undefined?undefined:Number(p['expected-revision'])}))}
     case 'chat.mute': {const p=parse(rest);return out(await call('chat.mute',{id:p._[0],member:p.member,muted:!p.off,durationSeconds:p.for===undefined?undefined:Number(p.for)}))}
-    case 'chat.send':case 'chat.post': {const p=parse(rest);if(p.silent!==undefined)throw Error('Silent publication is removed. To remain silent, do not call chat post');const a={id:p._[0],text:p.file?readInputFile(p.file):p.text,images:p.images===undefined?undefined:jsonArgument(p.images),files:p.files===undefined?undefined:jsonArgument(p.files),layout:p.layout===undefined?undefined:layoutArgument(p.layout),clientMessageId:p['client-message-id'],replyTo:p['reply-to'],replyConversation:p['reply-conversation'],replyTextOnly:p['reply-text-only']?true:undefined,replyQuote:p['reply-quote']===undefined?undefined:jsonArgument(p['reply-quote'])};if(sub==='send'){a.mentions=p.mentions===undefined?[]:p.mentions==='all'?'all':jsonArgument(p.mentions);if(p.mode!==undefined)a.mode=p.mode;if(p['composer-selections']!==undefined)a.composerSelections=jsonArgument(p['composer-selections'])}else{a.kind=p.kind;if(p.mentions!==undefined)a.mentions=jsonArgument(p.mentions)}return out(await call('chat.'+sub,a))}
+    case 'chat.send':case 'chat.post': {const p=richParsed;if(p.silent!==undefined)throw Error('Silent publication is removed. To remain silent, do not call chat post');const a={id:p._[0]??p.id,...(p['topic-id']!==undefined?{topicId:p['topic-id']}:{}),text:p.text,images:p.images===undefined?undefined:jsonArgument(p.images),files:p.files===undefined?undefined:jsonArgument(p.files),layout:p.layout===undefined?undefined:layoutArgument(p.layout),clientMessageId:p['client-message-id'],replyTo:p['reply-to'],replyConversation:p['reply-conversation'],replyTextOnly:p['reply-text-only']?true:undefined,replyQuote:p['reply-quote']===undefined?undefined:jsonArgument(p['reply-quote'])};if(sub==='send'){a.mentions=p.mentions===undefined?[]:p.mentions==='all'?'all':jsonArgument(p.mentions);if(p.mode!==undefined)a.mode=p.mode;if(p['composer-selections']!==undefined)a.composerSelections=jsonArgument(p['composer-selections']);if(p['skill-ids']!==undefined)a.skillIds=jsonArgument(p['skill-ids'])}else{a.kind=p.kind;if(p.mentions!==undefined)a.mentions=jsonArgument(p.mentions)}cmdInputs.compileRichPublishArgs(command,p,a,jsonArgument,()=>require('node:crypto').randomUUID());for(const k of Object.keys(a))if(a[k]===undefined)delete a[k];return out(await call('chat.'+sub,a))}
     case 'view.open': {
       const p=parse(rest);return out(await call('view.open',{kind:p._[0],...(p.section?{librarySection:p.section}:{}),...(p['host-id']?{libraryHostId:p['host-id']}:{}),...(p.query?{libraryQuery:p.query}:{}),name:p.name,employee:p.employee,chatId:p.chat,channelId:p.channel,sourceId:p.source,pluginId:p.plugin,settings:p._[0]==='settings'&&(p.setting||p.mode==='library')?p.setting??p.mode:p.mode?{mode:p.mode,pluginId:p.plugin,remote:remoteFlags(p)}:undefined,details:!!p.details}))
     }
