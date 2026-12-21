@@ -1,23 +1,45 @@
-/* Flat monochrome workbench message cards: 10px radius, crisp 1px hairline border, no speech tails or glass blur. */
 @layer views {
-.message-view .message-stage :is(.turn.assistant, .turn.user .bubble, .group-message) {
-  border-radius: 10px !important;
-  border: 1px solid var(--border-soft);
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
-  box-shadow: none !important;
+.message-view .message-stage :is(.turn.assistant, .turn.user > .bubble, .group-message) {
+  --bubble-fill: var(--surface-card);
+  --bubble-edge: var(--border-soft);
+  position: relative;
+  overflow: visible;
+  background: var(--bubble-fill);
+  border: 1px solid var(--bubble-edge);
+  box-shadow: none;
   font-size: 13px;
   line-height: 1.55;
 }
 
-.message-view .message-stage :is(.turn.assistant, .group-message.from-employee) {
-  background: var(--surface-card);
-  border-color: var(--border-soft);
+.message-view .message-stage .is-outgoing :is(.turn.user > .bubble, .group-message.from-user) {
+  --bubble-fill: var(--user-bubble);
+  --bubble-edge: var(--border);
 }
 
-.message-view .message-stage :is(.turn.user .bubble, .group-message.from-user) {
-  background: var(--user-bubble);
-  border-color: var(--border);
+/* Anchor to the bottom-aligned portrait, including live rows without a group index. */
+.message-bubble-tail {
+  display: none;
+}
+.message-stage :is(.private-message-row, .group-message-row) .message-bubble-tail {
+  display: block;
+  position: absolute;
+  left: -9px;
+  bottom: -1px;
+  opacity: var(--bubble-tail-opacity, 1);
+  pointer-events: none;
+}
+.message-stage .is-outgoing .message-bubble-tail {
+  left: auto;
+  right: -9px;
+  transform: scaleX(-1);
+}
+
+.message-view .message-stage :is(.turn.assistant[data-emoji-count], .turn.user[data-emoji-count] > .bubble, .group-message[data-emoji-count]) {
+  background: transparent;
+  border: 0;
+}
+.message-stage :is([data-emoji-count], [data-sticker=true]) .message-bubble-tail {
+  display: none;
 }
 
 .message-view .message-stage :is(.turn .markdown, .group-message .markdown) {

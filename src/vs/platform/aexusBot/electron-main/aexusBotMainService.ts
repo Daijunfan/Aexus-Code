@@ -186,7 +186,21 @@ export class AexusBotMainService extends Disposable implements IAexusBotMainServ
 		throw new Error(failure);
 	}
 
-	async #login(session: Electron.Session, origin: string): Promise<void> {
+	async #ensureLogin(session: Electron.Session, origin: string): Promise<void> {
+		// A new login also rotates the renderer's CSRF token. Keep a valid session intact.
+		const [cookie] = await session.cookies.get({ url: origin, name: COOKIE });
+		if (cookie) {
+			const check = await fetch(`${origin}/api/bootstrap`, {
+				headers: { Cookie: `${COOKIE}=${cookie.value}` }, signal: AbortSignal.timeout(5000), redirect: 'error'
+			});
+			await check.body?.cancel();
+			if (check.ok) {
+				return;
+			}
+			if (check.status !== 401) {
+				throw new Error(`Aexus Bot bootstrap failed (HTTP ${check.status})`);
+			}
+		}
 		const token = (await fs.readFile(join(this.home, 'control.token'), 'utf8')).trim();
 		const response = await fetch(`${origin}/api/login`, {
 			method: 'POST', signal: AbortSignal.timeout(5000), redirect: 'error',
@@ -214,7 +228,7 @@ export class AexusBotMainService extends Disposable implements IAexusBotMainServ
 		const session = view.session.electronSession;
 		const contents = view.getWebContentsView().webContents;
 		try {
-			await this.#login(session, origin);
+			await this.#ensureLogin(session, origin);
 		} catch (error) {
 			return { state: 'error', error: error.message };
 		}
@@ -230,13 +244,15 @@ export class AexusBotMainService extends Disposable implements IAexusBotMainServ
 		let pending: Promise<void> | undefined;
 		const refresh = () => {
 			if (this.status.url === origin) {
-				pending ??= this.#login(session, origin).catch(error => this.logService.warn('[aexusBot] Cookie refresh failed', error)).finally(() => pending = undefined);
+				pending ??= this.#ensureLogin(session, origin).catch(error => this.logService.warn('[aexusBot] Cookie refresh failed', error)).finally(() => pending = undefined);
 			}
+			return pending;
 		};
 		const timer = setInterval(refresh, REFRESH_MS) as unknown as NodeJS.Timeout;
 		timer.unref?.();
 		session.webRequest.onCompleted({ urls: ['http://127.0.0.1/*'] }, details => {
-			if (details.statusCode === 401 && details.url.startsWith(origin + '/api/')) {
+			// RPC and follow may forward an upstream provider's 401.
+			if (details.statusCode === 401 && details.url.split('?', 1)[0] === origin + '/api/bootstrap') {
 				refresh();
 			}
 		});

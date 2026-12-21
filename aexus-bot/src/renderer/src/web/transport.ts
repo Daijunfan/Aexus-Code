@@ -204,8 +204,10 @@ export async function fetchWebAuthorized(input: RequestInfo | URL, init: Request
     credentials: 'same-origin',
     ...init,
   })
-  if (response.status === 401) {
-    dropLocalAuthState()
+  if (response.status === 401 && new URL(response.url, location.href).origin === location.origin) {
+    // Keep the response readable for the caller. Older Core endpoints omit the error code.
+    const reply = await response.clone().json().catch(() => null)
+    if (!reply?.code || reply.code === 'UNAUTHENTICATED') dropLocalAuthState()
   }
   return response
 }
@@ -222,19 +224,35 @@ export async function downloadWebAsset(from: {
   return new Uint8Array(await response.arrayBuffer())
 }
 
-async function request(url: string, options: RequestInit = {}): Promise<any> {
+async function request(url: string, options: RequestInit = {}, canResyncCsrf = true): Promise<any> {
   const response = await fetch(url, { ...options, credentials: 'same-origin' })
   let reply: any
   try {
     reply = await response.json()
   } catch {
-    if (response.status === 401) {
-      dropLocalAuthState()
-    }
+    if (response.status === 401 && url !== '/api/rpc') dropLocalAuthState()
     throw Error(uiText('The Core returned an invalid response'))
   }
   if (!response.ok || reply.ok === false) {
-    if (response.status === 401) {
+    if (
+      canResyncCsrf &&
+      url === '/api/rpc' &&
+      options.method === 'POST' &&
+      response.status === 403 &&
+      reply.code === 'FORBIDDEN' &&
+      /invalid csrf/i.test(reply.error)
+    ) {
+      // Core rejects stale tokens before dispatch. Preserve the original request ID and payload.
+      const data = await request('/api/bootstrap')
+      if (!connection.authenticated) throw Error(uiText('Sign in to the Core service first'))
+      if (!data?.csrf) throw Error(uiText('The Core returned an invalid response'))
+      csrf = data.csrf
+      const refreshed = new Headers(options.headers)
+      refreshed.set('x-agents-csrf', csrf)
+      return request(url, { ...options, headers: refreshed }, false)
+    }
+    // RPC forwards provider HTTP statuses. Only Core session failures invalidate the workspace.
+    if (response.status === 401 && (url !== '/api/rpc' || reply.code === 'UNAUTHENTICATED')) {
       dropLocalAuthState()
     }
     throw Object.assign(Error(reply.error ?? uiText('Request failed')), {

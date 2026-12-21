@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useRef, useState } from 'react'
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { employeeFolderSlug } from '../../../shared/directory-names'
 import { assertEngineWorkspace } from '../../../shared/engines'
 import { DEFAULT_AVATAR } from '../../../shared/office'
@@ -113,7 +113,8 @@ export function EmployeeForm({
   )
   const selectedHost = hosts.find((host) => host.id === (employee ? employee.hostId : fields.hostId))
 
-  useEffect(() => {
+  // The next Escape must see the current edit before it can dismiss the dialog.
+  useLayoutEffect(() => {
     onDirtyChange?.(
       employee
         ? (['title', 'avatar', 'color', 'accessory', 'role'] as const).some(
@@ -309,63 +310,8 @@ export function EmployeeForm({
     </label>
   )
 
-  return (
-    <form
-      ref={formRef}
-      inert={inert}
-      onChangeCapture={() => {
-        creationTouched.current = true
-      }}
-      className={'employee-form' + (!employee ? ' creation-form' : '')}
-      onSubmit={async (e) => {
-        e.preventDefault()
-        if (submitActive.current) return
-        if (!employee && cloudSelected && !fields.hostId) {
-          setError(uiText('Choose a cloud host first'))
-          return
-        }
-        submitActive.current = true
-        setSaving(true)
-        setError('')
-        try {
-          const payload: EmployeeFields = employee
-            ? {
-                title: fields.title,
-                engine: fields.engine,
-                avatar: fields.avatar,
-                accessory: fields.accessory,
-                color: fields.color,
-                role: fields.role,
-              }
-            : {
-                ...fields,
-                managementRole: fields.managementRole ?? 'employee',
-                accessMode: 'trusted',
-                remote: undefined,
-                workspaceMode: cloudSelected ? 'cloud' : 'local',
-                ...(cloudSelected
-                  ? {
-                      hostId: fields.hostId,
-                      ...(fields.remoteDir?.trim() ? { remoteDir: fields.remoteDir.trim() } : {}),
-                    }
-                  : { hostId: undefined, remoteDir: undefined }),
-                directoryMode,
-                folderName:
-                  directoryMode === 'default' && fields.folderName?.trim()
-                    ? fields.folderName.trim()
-                    : undefined,
-                cwd: directoryMode === 'default' ? undefined : fields.cwd?.trim(),
-              }
-          const saved = await onSave(payload)
-          if (!saved) setError(uiText('Save did not complete; check your directory settings.'))
-        } catch (cause) {
-          report(cause)
-        } finally {
-          submitActive.current = false
-          setSaving(false)
-        }
-      }}
-    >
+  const formFields = (
+    <>
       <div className="creation-identity">
         <div className="employee-preview">
           <EngineMark engine={fields.engine} size={44} />
@@ -426,6 +372,67 @@ export function EmployeeForm({
           {error}
         </p>
       )}
+    </>
+  )
+
+  return (
+    <form
+      ref={formRef}
+      inert={inert}
+      onChangeCapture={() => {
+        creationTouched.current = true
+      }}
+      className={'employee-form' + (!employee ? ' creation-form' : '')}
+      onSubmit={async (e) => {
+        e.preventDefault()
+        if (submitActive.current) return
+        if (!employee && cloudSelected && !fields.hostId) {
+          setError(uiText('Choose a cloud host first'))
+          return
+        }
+        submitActive.current = true
+        setSaving(true)
+        setError('')
+        try {
+          const payload: EmployeeFields = employee
+            ? {
+                title: fields.title,
+                engine: fields.engine,
+                avatar: fields.avatar,
+                accessory: fields.accessory,
+                color: fields.color,
+                role: fields.role,
+              }
+            : {
+                ...fields,
+                managementRole: fields.managementRole ?? 'employee',
+                accessMode: 'trusted',
+                remote: undefined,
+                workspaceMode: cloudSelected ? 'cloud' : 'local',
+                ...(cloudSelected
+                  ? {
+                      hostId: fields.hostId,
+                      ...(fields.remoteDir?.trim() ? { remoteDir: fields.remoteDir.trim() } : {}),
+                    }
+                  : { hostId: undefined, remoteDir: undefined }),
+                directoryMode,
+                folderName:
+                  directoryMode === 'default' && fields.folderName?.trim()
+                    ? fields.folderName.trim()
+                    : undefined,
+                cwd: directoryMode === 'default' ? undefined : fields.cwd?.trim(),
+              }
+          const saved = await onSave(payload)
+          if (!saved) setError(uiText('Save did not complete; check your directory settings.'))
+        } catch (cause) {
+          report(cause)
+        } finally {
+          submitActive.current = false
+          setSaving(false)
+        }
+      }}
+    >
+      {employee ? <div className="employee-edit-fields">{formFields}</div> : formFields}
       <div className="form-footer">
         {onCancel && (
           <button type="button" className="btn creation-cancel" onClick={onCancel} disabled={saving}>

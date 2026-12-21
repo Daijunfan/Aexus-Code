@@ -1,7 +1,7 @@
 import {onPluginFlush} from '../plugins'
 import {useBeforeUnloadGuard} from './useBeforeUnloadGuard'
 import {CONVERSATION_ROLE_LABELS} from '../../../shared/conversation-controls'
-import {useEffect,useId,useRef,useState,lazy,Suspense} from 'react'
+import {useEffect,useId,useLayoutEffect,useRef,useState,lazy,Suspense} from 'react'
 import {employeeReady,type Store,type StoredSession} from '../../../shared/types'
 import {resolveEmployeeHost} from '../../../shared/employee-host'
 import type {EmployeeProfileData,ProfileMembership} from '../../../shared/employee-profile'
@@ -12,6 +12,10 @@ import {api} from '../api'
 import {createRefreshQueue,retainEqual} from '../snapshot'
 import {interfaceLanguage,translate as uiText,useI18n} from '../i18n'
 import {EmployeeForm} from '../office/OfficeForms'
+import {activeDialog,isEmbeddedKeyInScope} from '../office/useDialogFocus'
+import {hasVisibleFloatingMenu,isSurfaceNodeActive} from '../chat/useMessageSurfaceVisible'
+import {resolveScopedPortalContainer,resolveScopedRoot} from '../runtime/hostContext'
+import {isImeComposing} from '../utils/clientPlatform'
 import {EmployeePortrait} from './EmployeePortrait'
 import {EngineMark} from './EngineMark'
 import {ConversationWorkspace} from './ConversationWorkspace'
@@ -41,6 +45,10 @@ export function EmployeeProfile({employee,store:_deprecatedStore,onBack,onWorksp
  const hostInfo=resolveEmployeeHost(employee,hostById,data?.workspace.host)
  const discardAction=useRef<(()=>void)|null>(null),surface=useRef<HTMLDivElement>(null),pending=useRef(0),refresh=()=>setReload(n=>n+1)
  const edit=section==='edit',tabId=useId(),returnSection=useRef<ProfileView>('agent')
+ // Edit replaces its trigger inside the same dialog, so the initial dialog focus won't run again.
+ useLayoutEffect(()=>{
+  if(edit)surface.current?.focus({preventScroll:true})
+ },[edit])
  useEffect(()=>{
   let alive=true,timer:ReturnType<typeof setTimeout>|undefined
   const load=createRefreshQueue(async()=>{try{const result=await api.call<EmployeeProfileData>('card.profile',{id:employee.id});if(alive){setData(previous=>retainEqual(previous,result));setError('')}}catch(cause){if(alive){setData(null);setError((cause as Error).message)}}finally{if(alive)setLoading(false)}})
@@ -55,6 +63,28 @@ export function EmployeeProfile({employee,store:_deprecatedStore,onBack,onWorksp
  useEffect(()=>onPluginFlush(async()=>{if(exitState.current.saving)throw Error('Wait for profile changes to finish saving.');if(exitState.current.dirty){discardAction.current=leaveEditor;setDiscard(true);throw Error('Save or discard profile changes before leaving.')}}),[employee.id])
  const guardLeave=(action:()=>void)=>{if(saving)return;if(dirty){discardAction.current=action;setDiscard(true)}else action()}
  const back=()=>guardLeave(edit?leaveEditor:onBack)
+ useLayoutEffect(()=>{
+  const node=surface.current
+  if(workspace||shared||migrating||!node)return
+  const panel=node.closest('.employee-profile-panel')
+  const key=(event:KeyboardEvent)=>{
+   if(event.key!=='Escape'||event.defaultPrevented||isImeComposing(event)||!isSurfaceNodeActive(node))return
+   const scopeRoot=resolveScopedRoot(node),portalRoot=resolveScopedPortalContainer(node)
+   if(!isEmbeddedKeyInScope(event,scopeRoot,portalRoot,true)||hasVisibleFloatingMenu(node))return
+   if((activeDialog(node)??null)!==node.closest('[aria-modal="true"]'))return
+   event.preventDefault()
+   event.stopPropagation()
+   if(panel)guardLeave(onBack)
+   else back()
+  }
+  // Only the sidebar dialog owns BODY keys. The inline workbench handles its own subtree.
+  if(panel){
+   window.addEventListener('keydown',key,true)
+   return()=>window.removeEventListener('keydown',key,true)
+  }
+  node.addEventListener('keydown',key)
+  return()=>node.removeEventListener('keydown',key)
+ },[workspace,shared,migrating,back])
  const configure=()=>guardLeave(()=>void api.call('view.open',{kind:'settings'}).catch(cause=>setError(cause.message)))
  const choose=(next:Section)=>{pending.current++;if(!edit)returnSection.current=section;setSection(next);surface.current?.querySelector('.profile-scroll')?.scrollTo({top:0});setError('')}
  const openConversation=(membership?:ProfileMembership)=>{pending.current++;void api.call('view.open',membership?(membership.kind==='group'?{kind:'messages',chatId:membership.id}:{kind:'news',channelId:membership.id}):{kind:'messages',employee:employee.id}).catch(cause=>setError(cause.message))}
@@ -63,7 +93,7 @@ export function EmployeeProfile({employee,store:_deprecatedStore,onBack,onWorksp
  const cloneEmployee=()=>guardLeave(()=>void api.call('view.open',{kind:'clone',employee:employee.id}).catch(cause=>setError(cause.message)))
  const conversationWorkspaceNote='Employees use their assigned workspace. Group files remain shared; authorized channel access is read-only. Joining does not create another employee folder.'
  const membershipRow=(member:ProfileMembership)=><button type="button" key={member.conversation} className="profile-row" data-profile-membership={member.conversation} onClick={()=>openConversation(member)}><span className={'profile-row-icon '+member.kind}><Icon name={member.kind==='group'?'organization':'radio-tower'}/></span><span className="profile-row-copy"><strong>{member.name}</strong><small>{uiText(member.kind==='group'?'Group':'Channel')} · {member.role==='reader'?uiText('Authorized reader'):uiText(CONVERSATION_ROLE_LABELS[member.role==='administrator'?'admin':member.role])}{member.muted?' · '+uiText('Muted'):''}</small></span><Icon name="chevron-right"/></button>
- const content=<div className="employee-profile-page" ref={surface} data-profile-employee={employee.id} data-profile-view={section} onKeyDown={event=>{if(event.key==='Escape'&&!event.defaultPrevented&&!event.nativeEvent.isComposing&&!shared){event.preventDefault();event.stopPropagation();back()}}}>
+ const content=<div className="employee-profile-page" ref={surface} tabIndex={edit?-1:undefined} data-profile-employee={employee.id} data-profile-view={section}>
   {!workspace&&<header className="employee-profile-header"><BackButton disabled={saving} label={edit?'Back to employee profile':backLabel} onClick={back}/><strong>{uiText(edit?'Edit employee':'Employee details')}</strong><button type="button" className="profile-icon-button" aria-label={uiText('Refresh employee profile')} title={uiText('Refresh employee profile')} disabled={loading||saving} onClick={refresh}><Icon name="refresh"/></button></header>}
   {error&&<div className="profile-error" role="alert"><Icon name="info"/><span>{error}</span><button onClick={refresh}>{uiText('Retry')}</button></div>}
   {discard&&<div className="profile-discard" role="alert"><p>{uiText('Discard unsaved profile changes?')}</p><button onClick={()=>setDiscard(false)}>{uiText('Keep editing')}</button><button onClick={()=>{setDiscard(false);setDirty(false);exitState.current.dirty=false;const action=discardAction.current;discardAction.current=null;action?.()}}>{uiText('Discard changes')}</button></div>}
@@ -90,7 +120,7 @@ export function EmployeeProfile({employee,store:_deprecatedStore,onBack,onWorksp
   {shared&&<ConversationWorkspace conversation={shared.conversation} initialFolder={shared.folder} backLabel="Back to employee profile" onClose={()=>setShared(null)}/>}
   {migrating&&<Suspense fallback={null}><StorageMigrationModal entityKind="employee" entityId={employee.id} entityName={person.title} employee={employee} current={{kind:hostInfo.location,hostId:hostInfo.hostId,hostName:hostInfo.hostName,os:hostInfo.os,directory:data?.workspace.cwd??employee.cwd,executionKind:hostInfo.executionKind}} onClose={()=>setMigrating(false)} onMigrated={()=>refresh()}/></Suspense>}
  </div>
- return workspace?<MessageWorkspace className="message-profile profile-sheet" size="md" navLayout="tabs" title={uiText(edit?'Edit employee':'Employee details')} subtitle={person.title+' · '+uiText(rolePolicy(person.managementRole).label)} icon={<EmployeePortrait employeeId={person.id} engine={person.engine} avatar={person.avatar} color={person.color}/>} label={uiText('Employee information')} closeLabel={uiText(edit?'Back to employee profile':backLabel)} onClose={back} busy={saving} dirty={dirty} scroll={false} actions={<button type="button" className="profile-icon-button" aria-label={uiText('Refresh employee profile')} title={uiText('Refresh employee profile')} disabled={loading||saving||dirty} onClick={refresh}><Icon name="refresh"/></button>} navigation={!edit&&<MessageWorkspaceNav label={uiText('Employee profile sections')} value={section} disabled={saving} items={tabs.map(([id,labelEn,labelZh,icon])=>({id,label:tabText(labelEn,labelZh),icon}))} onChange={id=>choose(id as Section)}/>}>
+ return workspace?<MessageWorkspace className="message-profile profile-sheet" size="md" navLayout="tabs" title={uiText(edit?'Edit employee':'Employee details')} subtitle={person.title+' · '+uiText(rolePolicy(person.managementRole).label)} icon={<EmployeePortrait employeeId={person.id} engine={person.engine} avatar={person.avatar} color={person.color}/>} label={uiText('Employee information')} closeLabel={uiText(edit?'Back to employee profile':backLabel)} onClose={back} onEscape={()=>guardLeave(onBack)} busy={saving} dirty={dirty} scroll={false} actions={<button type="button" className="profile-icon-button" aria-label={uiText('Refresh employee profile')} title={uiText('Refresh employee profile')} disabled={loading||saving||dirty} onClick={refresh}><Icon name="refresh"/></button>} navigation={!edit&&<MessageWorkspaceNav label={uiText('Employee profile sections')} value={section} disabled={saving} items={tabs.map(([id,labelEn,labelZh,icon])=>({id,label:tabText(labelEn,labelZh),icon}))} onChange={id=>choose(id as Section)}/>}>
   {content}
  </MessageWorkspace>:content
 }

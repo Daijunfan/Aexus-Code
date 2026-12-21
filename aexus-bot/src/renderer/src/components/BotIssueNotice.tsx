@@ -5,6 +5,7 @@ import {translate as uiText} from '../i18n'
 import {formatMessageDateTime} from '../message-time'
 import {Icon} from './Icon'
 
+export const requiresBotSignIn=(code?:string)=>code==='BOT_AUTH_REQUIRED'||code==='BOT_SESSION_LOGIN_REQUIRED'
 export const botIssueLabel=(issue:BotIssue)=>uiText(issue.code==='GROK_BOT_TURN_FAILURE_CODE_USAGE_LIMIT'?'Grok usage limit reached':'Bot could not complete this request')
 export function BotIssueNotice({issue,inline=false}:{issue:BotIssue;inline?:boolean}){
  const quota=issue.code==='GROK_BOT_TURN_FAILURE_CODE_USAGE_LIMIT',[error,setError]=useState('')

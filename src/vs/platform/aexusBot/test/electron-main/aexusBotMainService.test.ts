@@ -8,6 +8,7 @@ import { EventEmitter, once } from 'events';
 import { promises as fs } from 'fs';
 import type { Server } from 'http';
 import { tmpdir } from 'os';
+import sinon from 'sinon';
 import { Emitter } from '../../../../base/common/event.js';
 import { DisposableStore } from '../../../../base/common/lifecycle.js';
 import { basename, join } from '../../../../base/common/path.js';
@@ -72,7 +73,7 @@ suite('AexusBotMainService', () => {
 		await fs.writeFile(join(root, 'out', 'main', 'daemon.js'), source);
 	}
 
-	async function external(): Promise<string> {
+	async function external(bootstrapStatus = 401): Promise<string> {
 		const { createServer } = await import('http');
 		await fs.writeFile(join(root, 'control.token'), 'test-token\n');
 		server = createServer(async (req, res) => {
@@ -83,6 +84,10 @@ suite('AexusBotMainService', () => {
 			const body = Buffer.concat(chunks).toString();
 			if (req.url === '/api/health') {
 				res.end('OK');
+				return;
+			}
+			if (req.method === 'GET' && req.url === '/api/bootstrap') {
+				res.writeHead(req.headers.cookie === 'aexus_bot_session=logged-in' ? bootstrapStatus : 401).end();
 				return;
 			}
 			if (req.method === 'POST' && req.headers.origin === 'http://' + req.headers.host && req.url === '/api/login' && body === '{"token":"test-token"}') {
@@ -226,7 +231,7 @@ suite('AexusBotMainService', () => {
 		const cookies: Electron.CookiesSetDetails[] = [];
 		let completed: ((details: { statusCode: number; url: string }) => void) | undefined;
 		const session = Object.assign(new EventEmitter(), {
-			cookies: { set: async (details: Electron.CookiesSetDetails) => { cookies.push(details); contents.emit('cookie'); } },
+			cookies: { get: async () => cookies.slice(-1), set: async (details: Electron.CookiesSetDetails) => { cookies.push(details); contents.emit('cookie'); } },
 			webRequest: { onCompleted(_filter: unknown, callback: typeof completed) { completed = callback; } }
 		});
 		let permissions: unknown;
@@ -257,9 +262,43 @@ suite('AexusBotMainService', () => {
 		assert.strictEqual(contents.listenerCount('did-fail-load'), 0);
 	});
 
+	test('provider 401s and the four-hour check preserve a healthy Work cookie and CSRF token', async () => {
+		const origin = await external(200);
+		const requests: string[] = [];
+		server!.on('request', req => requests.push(req.url!));
+		const contents = Object.assign(new EventEmitter(), { isDestroyed: () => false });
+		const cookies: Electron.CookiesSetDetails[] = [];
+		let completed: ((details: { statusCode: number; url: string }) => void) | undefined;
+		const session = Object.assign(new EventEmitter(), {
+			cookies: { get: sinon.spy(async () => cookies.slice(-1)), set: async (details: Electron.CookiesSetDetails) => { cookies.push(details); } },
+			webRequest: { onCompleted(_filter: unknown, callback: typeof completed) { completed = callback; } }
+		});
+		view = {
+			presentation: BrowserViewPresentation.Unlisted,
+			getWebContentsView: () => ({ webContents: contents }),
+			session: { storageScope: BrowserViewStorageScope.Ephemeral, electronSession: session, permissions: { set() { } } }
+		} as unknown as BrowserView;
+		const intervals = sinon.spy(globalThis, 'setInterval');
+		try {
+			assert.strictEqual((await service.authenticateWorkView('work')).state, 'ready');
+			for (const path of ['/api/rpc', '/api/follow', '/api/rpc?cmd=chat.send']) {
+				completed!({ statusCode: 401, url: origin + path });
+			}
+			assert.strictEqual(session.cookies.get.callCount, 1, 'provider failures must not trigger refresh');
+			const refresh = intervals.getCalls().find(call => call.args[1] === 4 * 60 * 60 * 1000)?.args[0];
+			assert.ok(typeof refresh === 'function');
+			await refresh();
+			assert.deepStrictEqual(requests.filter(url => url !== '/api/health'), ['/api/login', '/api/bootstrap']);
+			assert.strictEqual(cookies.length, 1);
+		} finally {
+			intervals.restore();
+			contents.emit('destroyed');
+		}
+	});
+
 	test('accepts Work, same-origin blob and data downloads, reports outcomes and blocks external URLs', async () => {
 		const origin = await external();
-		const session = Object.assign(new EventEmitter(), { cookies: { async set() { } }, webRequest: { onCompleted() { } } });
+		const session = Object.assign(new EventEmitter(), { cookies: { async get() { return []; }, async set() { } }, webRequest: { onCompleted() { } } });
 		const contents = Object.assign(new EventEmitter(), { isDestroyed: () => false });
 		view = {
 			presentation: BrowserViewPresentation.Unlisted,

@@ -4,6 +4,7 @@ import { plainMessagePreview, type MessengerProfile } from '../../../../shared/m
 import type { Store } from '../../../../shared/types'
 import { MessageActions, MessageDate } from '../../chat/MessageActions'
 import { MessageFile } from '../../chat/MessageAttachments'
+import { MessageBubbleTail } from '../../chat/MessageBubbleTail'
 import { MessageImages } from '../../chat/MessageImage'
 import { emojiCount, messageLayout, type BubbleGroup } from '../../chat/messagePresentation'
 import { MessageReceipt, type DeliveryMemberInfo } from '../../chat/MessageReceipt'
@@ -247,6 +248,7 @@ export const GroupMessageRow = memo(function GroupMessageRow({
             className={`group-message ${isBotReplyFlag ? 'from-employee' : 'from-user'}`}
             data-group-message={message.id}
           >
+            <MessageBubbleTail />
             <MessageCheckbox conversation={conversation} id={message.id} />
             <div className="group-message-heading">
               <strong>

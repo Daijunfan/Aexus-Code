@@ -29,7 +29,7 @@ import { Icon } from '../Icon'
 import { useMessengerActions, useMessengerMeta, useMessengerUI } from '../useMessenger'
 import { GroupComposerFooter, GroupMentionDropdown } from './GroupComposerFooter'
 import { useGroupComposerDraft } from './useGroupComposerDraft'
-import { useGroupComposerSend, type GroupDraft } from './useGroupComposerSend'
+import { mentionError, useGroupComposerSend, type GroupDraft } from './useGroupComposerSend'
 
 export type { GroupDraft }
 
@@ -242,6 +242,8 @@ export const GroupComposer = memo(
         ? !term || 'all'.includes(term) || uiText('All members').toLowerCase().includes(term)
         : member.title.toLowerCase().includes(term),
     )
+    // Keep the unresolved range active so another Send still validates the same draft.
+    const showMentions = !botMode && d.mentionMenu && d.error !== mentionError
     const selectMention = (id: string) => {
       const next = d.picker.consume(id === 'all' ? 'all' : memberName(id))
       const value = mentionTargets(
@@ -483,7 +485,7 @@ export const GroupComposer = memo(
                   <span className="native-composer-divider" aria-hidden="true" />
                 </>
               )}
-              {!botMode && d.mentionMenu && (
+              {showMentions && (
                 <GroupMentionDropdown
                   group={group}
                   choices={choices}
@@ -530,6 +532,7 @@ export const GroupComposer = memo(
                 disabled={d.preparing}
                 readOnly={topicUnavailable}
                 onChange={(event) => {
+                  if (d.error === mentionError) d.setError('')
                   d.changeText(event.currentTarget.value)
                   if (botMode) d.nativePicker.sync(event.currentTarget)
                   else d.picker.sync(event.currentTarget)
@@ -538,7 +541,7 @@ export const GroupComposer = memo(
                 onKeyDown={(event) => {
                   if (event.nativeEvent.isComposing || event.keyCode === 229) return
                   if (d.nativePicker.onKeyDown(event)) return
-                  if (!botMode && d.mentionMenu && ['ArrowDown', 'ArrowUp', 'Enter', 'Tab', 'Escape'].includes(event.key)) {
+                  if (showMentions && ['ArrowDown', 'ArrowUp', 'Enter', 'Tab', 'Escape'].includes(event.key)) {
                     event.preventDefault()
                     event.stopPropagation()
                     if (event.key === 'Escape') d.picker.close()

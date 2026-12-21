@@ -139,7 +139,8 @@
 :is(.message-workspace.is-compact.message-profile,.employee-profile-panel) .profile-content-links{grid-template-columns:repeat(5,minmax(0,1fr));gap:6px}
 :is(.message-workspace.is-compact.message-profile,.employee-profile-panel) .profile-content-links button{min-height:36px;border-radius:10px;background:color-mix(in srgb,var(--bg-alt) 68%,transparent);border-color:var(--surface-border-subtle,var(--border-soft))}
 :is(.message-workspace.is-compact.message-profile,.employee-profile-panel) .profile-empty{min-height:68px;padding:14px}
-.profile-edit .employee-form{padding:0;max-width:720px;margin:0 auto}
+.profile-edit .employee-form{padding:0;max-width:720px;margin:0 auto;display:flex;flex-direction:column;height:100%}
+.profile-edit .employee-edit-fields{flex:1;overflow:auto;overscroll-behavior:contain;padding:3px}
 .profile-edit .creation-identity{align-items:center;gap:16px;margin-bottom:18px}
 .profile-edit .employee-preview,.profile-edit .creation-identity .employee-preview{width:96px;height:96px;min-height:96px;margin:0;display:grid;place-items:center;flex:none;padding:0;background:color-mix(in srgb,var(--accent) 9%,var(--bg-elev));border:1px solid var(--border-soft);border-radius:22px;overflow:hidden}
 .profile-edit .employee-preview>.preview-halo{display:none}
@@ -152,7 +153,7 @@
 .profile-edit .employee-form textarea:focus{outline:none;border-color:var(--accent)}
 .profile-edit .employee-form :is(input,select,.app-select-trigger):disabled{color:var(--fg-dim);opacity:1;background:var(--bg-alt)}
 .profile-edit .employee-form label{font-size:12px;color:var(--fg-dim)}
-.profile-edit .employee-form>label{display:flex;flex-direction:column;gap:6px;margin-bottom:14px}
+.profile-edit .employee-edit-fields>label{display:flex;flex-direction:column;gap:6px;margin-bottom:14px}
 .profile-edit .employee-advanced-settings{margin:16px 0 0;padding:0;border:1px solid var(--border-soft);border-radius:14px;background:var(--bg-elev)}
 .profile-edit .employee-advanced-settings>summary{display:flex;align-items:center;gap:8px;padding:12px 15px;list-style:none;cursor:pointer;font-size:12.5px;font-weight:600;color:var(--fg)}
 .profile-edit .employee-advanced-settings>summary::-webkit-details-marker{display:none}
@@ -165,7 +166,7 @@
 .profile-fixed-role>.codicon{color:var(--accent);font-size:18px}
 .profile-fixed-role>span{display:flex;flex-direction:column;gap:3px;flex:1}.profile-fixed-role small{font-size:10px;color:var(--fg-dim)}.profile-fixed-role strong{font-size:13px}
 .profile-edit .workspace-contract,.profile-edit .employee-engine-fixed,.profile-edit .native-session-bind{border:1px solid var(--border-soft);border-radius:14px;background:var(--bg-elev);padding:17px;margin-block:16px}
-.profile-edit .form-footer,.employee-profile-panel .profile-edit .form-footer{position:sticky;bottom:0;background:var(--bg-alt);padding:14px 0 12px;border-top:1px solid var(--border-soft);z-index:2}
+.profile-edit .form-footer{flex:none;margin-top:0;padding:14px 0 12px;border-top:1px solid var(--border-soft)}
 .profile-edit .save-employee{border-radius:13px;min-height:46px;font-size:13px;font-weight:600;box-shadow:none}
 .profile-edit .avatar-options{grid-template-columns:repeat(auto-fill,minmax(96px,1fr));gap:10px}
 .profile-edit .avatar-options button{border-radius:14px;min-height:130px;background:var(--bg-elev);border:1px solid var(--border-soft)}

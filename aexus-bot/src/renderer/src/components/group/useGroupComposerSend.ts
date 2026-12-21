@@ -11,8 +11,12 @@ import type { useAttachmentUploads } from '../../chat/MessageAttachments'
 import type { useMentionPicker } from '../../chat/useMentionPicker'
 import type { useReplyReference } from '../../chat/useReplyReference'
 import { translate as uiText } from '../../i18n'
+import { botProviderLabel } from '../BotAvatar'
+import { requiresBotSignIn } from '../BotIssueNotice'
 import type { useNativeComposerPicker } from '../bots/NativeComposerPicker'
 import type { MessengerActions, MessengerMeta } from '../useMessenger'
+
+export const mentionError = 'Choose a member from the mention menu before sending.'
 
 export type GroupDraft = {
   text: string
@@ -324,7 +328,7 @@ export function useGroupComposerSend({
       return
     }
     if (!botMode && picker.active) {
-      setError('Choose a member from the mention menu before sending.')
+      setError(mentionError)
       return
     }
     const outgoingSkills = botMode && selectedSkills.length ? [...selectedSkills] : undefined
@@ -397,7 +401,12 @@ export function useGroupComposerSend({
             replyTextOnly: draft.replyTextOnly,
           })
         }
-        setError((cause as Error).message)
+        const failure = cause as Error & { code?: string }
+        setError(
+          group.bot && requiresBotSignIn(failure.code)
+            ? uiText('Sign in to {0} and try sending again.', [botProviderLabel(group.bot.provider)])
+            : failure.message,
+        )
       }
       return
     }

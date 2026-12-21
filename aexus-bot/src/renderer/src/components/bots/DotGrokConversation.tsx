@@ -8,7 +8,7 @@ import { useAvatarCatalog, useEmployeesMap, usePreferencesSlice } from '../../st
 import { useSessionSummaries } from '../../state/sessionStore'
 import { BotAvatar, botProviderLabel } from '../BotAvatar'
 import { ConnectedBotsContext, NativeBotDirectoryContext, NativeBotManageContext } from '../BotDirectory'
-import { BotIssueNotice } from '../BotIssueNotice'
+import { BotIssueNotice, requiresBotSignIn } from '../BotIssueNotice'
 import { BotAccessDialog, BotAppearanceDialog } from '../BotWorkerParts'
 import {
   GroupConversationCore,
@@ -307,7 +307,7 @@ export function DotGrokConversation({
                 {authError ||
                   (authWaiting
                     ? (zh ? '等待浏览器授权完成…' : 'Waiting for browser authorization…')
-                    : b.error ||
+                    : (!requiresBotSignIn(b.issue?.code) && b.error) ||
                       (zh
                         ? '远端会话连接异常，请重新登录后自动同步。'
                         : 'Session unavailable. Sign in to resume syncing.'))}

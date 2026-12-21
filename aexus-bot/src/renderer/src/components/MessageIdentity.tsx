@@ -215,7 +215,8 @@ export const PrivateMessageRow = memo(function PrivateMessageRow({
     !item.questionId &&
     !item.blocks.some((block) => block.kind === 'text' && block.text.trim()) &&
     !item.images?.length &&
-    !item.files?.length
+    !item.files?.length &&
+    !item.visualCards?.length
   ) {
     return children
   }

@@ -537,6 +537,22 @@ async function runHeadlessWebParitySuite() {
       // 2. fetchWebAuthorized HTTP 401 -> authenticated: false + WebGate login overlay,
       //    plus RichMessageText external links -> api.openExternal (NOT external.open)
       // =========================================================================
+      await page.route('**/api/media/expired', (route) =>
+        route.fulfill({ status: 403, json: { code: 'FORBIDDEN', error: 'Preview expired' } }),
+      )
+      await page.route('**/api/download?provider', (route) =>
+        route.fulfill({ status: 401, json: { code: 'BOT_AUTH_REQUIRED' } }),
+      )
+      const resources = await page.evaluate(async () => {
+        const { fetchWebAuthorized, getDebug } = window.__seat12
+        const media = await fetchWebAuthorized('/api/media/expired')
+        const download = await fetchWebAuthorized('/api/download?provider')
+        const bootstrap = await fetchWebAuthorized('/api/bootstrap')
+        return [media.status, (await download.json()).code, bootstrap.status, getDebug().authenticated]
+      })
+      assert.deepEqual(resources, [403, 'BOT_AUTH_REQUIRED', 200, true])
+      pass('Media permission errors and provider download failures preserve the Core session and response body')
+
       state.attachmentStatus = 401
       await page.evaluate(async () => {
         const url = window.__seat12.buildWebDownloadUrl({ path: 'chart.png', shared: true })
@@ -697,6 +713,28 @@ async function runHeadlessWebParitySuite() {
       assert.deepEqual(pageErrors, [])
       pass('R6-UI-03: Disconnected WebGate .web-connection-pill renders as keyboard-focusable <button> and activates reconnectWebNow on Enter and Space')
 
+      let attempts = 0
+      let error = 'Permission denied'
+      await page.route('**/api/rpc', (route) => {
+        attempts++
+        return route.fulfill({ status: 403, json: { ok: false, code: 'FORBIDDEN', error } })
+      })
+      const snapshot = () => page.evaluate(() => window.agents.snapshot('messenger.state', {}))
+      const before = state.bootstrapCount
+      await assert.rejects(snapshot(), /Permission denied/)
+      assert.deepEqual([attempts, state.bootstrapCount - before], [1, 0])
+      error = 'Invalid CSRF token'
+      attempts = 0
+      await assert.rejects(snapshot(), /Invalid CSRF token/)
+      assert.deepEqual([attempts, state.bootstrapCount - before], [2, 1])
+      assert.equal(await page.evaluate(() => window.__seat12.getDebug().authenticated), true)
+      state.authed = false
+      attempts = 0
+      await assert.rejects(snapshot(), /Unauthenticated/)
+      assert.deepEqual([attempts, state.bootstrapCount - before], [1, 2])
+      await expect(page.locator('.web-login-overlay')).toBeVisible()
+      state.authed = true
+      pass('Only CSRF failures retry once, and a bootstrap 401 ends the session before replay')
       await page.close()
     }
 

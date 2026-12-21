@@ -5,6 +5,7 @@ import { messageKey } from '../../../../shared/messenger'
 import type { Store } from '../../../../shared/types'
 import { api } from '../../api'
 import { ConversationSearch } from '../../chat/ConversationSearch'
+import { MessageBubbleTail } from '../../chat/MessageBubbleTail'
 import { MessageGalleryContext } from '../../chat/MessageImage'
 import type { messageGroups } from '../../chat/messagePresentation'
 import type { DeliveryMemberInfo } from '../../chat/MessageReceipt'
@@ -381,8 +382,7 @@ export function GroupTranscriptStage({
                   )
                 ) : (
                   <>
-                    {uiText('Share an update, ask a question, or mention a teammate.')}
-                    <br />
+                    {uiText('Share an update, ask a question, or mention a teammate.')}{' '}
                     {uiText('Everyone stays informed. Reply or @mention to address someone.')}
                   </>
                 )}
@@ -483,6 +483,7 @@ export function GroupTranscriptStage({
                 state: 'responding',
               })}
               <article className="group-message from-employee is-streaming">
+                <MessageBubbleTail />
                 <div className="group-message-heading">
                   <strong>
                     {bot && botAdapter?.resolveAuthorName

@@ -44,7 +44,7 @@
 .bot-access-row small{font-size:10.5px;color:var(--fg-dim)}
 .bot-access-saved{margin:0;font-size:11px;color:#3f9b6a}
 .bot-connection-note{border-color:color-mix(in srgb,#d05a4e 35%,var(--border))}
-.bot-message-avatar{display:inline-flex;align-items:center;justify-content:center}
+.message-author-avatar.bot-message-avatar{display:inline-flex;align-items:center;justify-content:center}
 .bot-message-avatar .bot-avatar{width:100%;height:100%}
 
 .bot-access-row{border:1px solid var(--surface-border-subtle,var(--border));background:color-mix(in srgb,var(--bg-alt) 68%,transparent)}

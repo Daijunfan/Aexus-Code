@@ -22,13 +22,13 @@
 .message-profile-characters>button[aria-pressed=true]{border-color:var(--accent)}
 .message-profile-characters .message-avatar{width:100%;height:100%;border-radius:8px}
 @media(max-width:520px){.message-profile-characters{grid-template-columns:repeat(6,minmax(0,1fr))}}
-.private-message-row{--private-avatar-size:34px;--private-avatar-gap:9px;display:flex;align-items:flex-end;gap:var(--private-avatar-gap);min-width:0;width:100%;margin-bottom:13px}
+.private-message-row{--private-avatar-size:30px;--private-avatar-gap:10px;display:flex;align-items:flex-end;gap:var(--private-avatar-gap);min-width:0;width:100%;margin-bottom:13px}
 .private-message-row.is-outgoing{flex-direction:row-reverse}
+.private-message-row.is-incoming .message-select-toggle{left:calc(-1 * (var(--private-avatar-size) + var(--private-avatar-gap) + 25px))}
 .private-message-row>.message-author-avatar{position:static;width:var(--private-avatar-size);height:var(--private-avatar-size);border-radius:50%;flex:none;background:transparent;box-shadow:none}
-.message-conversation .private-message-row>.turn{flex:0 1 auto;width:fit-content;min-width:0;max-width:calc(100% - var(--private-avatar-size) - var(--private-avatar-gap,9px));margin:0}
-.message-conversation .private-message-row>.turn.assistant{max-width:min(700px,calc(100% - var(--private-avatar-size) - var(--private-avatar-gap,9px)))}
+.message-conversation .private-message-row>.turn{flex:0 1 auto;width:fit-content;min-width:0;max-width:calc(100% - var(--private-avatar-size) - var(--private-avatar-gap));margin:0}
+.message-conversation .private-message-row>.turn.assistant{max-width:min(700px,calc(100% - var(--private-avatar-size) - var(--private-avatar-gap)))}
 .message-conversation .private-message-row>.turn.user>.bubble{max-width:100%;margin:0}
-.message-conversation .private-message-row.is-incoming>.turn.user>.bubble{--bubble-fill:var(--message-paper);--bubble-edge:var(--border);background:var(--bubble-fill)}
 .private-message-row:is([data-bubble-group=first],[data-bubble-group=middle]):not(:has([data-message-layout=reading])){margin-bottom:4px}
 .private-message-row .message-row-heading{font-size:11px;line-height:1.5}
 .message-profile-actions{flex-wrap:wrap}
@@ -40,5 +40,4 @@
 .message-profile-crop input{flex:1;min-width:0;accent-color:var(--accent)}
 .message-profile-crop output{min-width:35px;font-size:11px;font-variant-numeric:tabular-nums}
 .message-profile-crop>small{font-size:10px;color:var(--fg-dim)}
-@media(max-width:600px){.private-message-row{--private-avatar-size:30px;--private-avatar-gap:8px}}
 }

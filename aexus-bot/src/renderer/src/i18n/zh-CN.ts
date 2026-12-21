@@ -4803,6 +4803,7 @@ export const zhCN:Record<string,string> = {
   "Open full chat": "打开完整会话",
   "Copy latest": "复制最新回复",
   "Click again to confirm": "再次点击确认",
+  "Sign in to {0} and try sending again.": "请登录 {0} 后重试发送。",
   "Sign in to Grok / Dot": "登录 Grok / Dot",
   "Sending prompt…": "正在发送指令…",
   "Waiting for reply…": "等待回复中…",

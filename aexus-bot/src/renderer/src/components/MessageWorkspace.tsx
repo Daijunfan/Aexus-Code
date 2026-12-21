@@ -11,7 +11,7 @@ import '../styles/message-workspace.css'
 export type MessageWorkspaceSize='sm'|'md'|'lg'|'xl'
 export type MessageWorkspaceNavLayout='sidebar'|'tabs'
 
-type Props=Omit<HTMLAttributes<HTMLElement>,'title'|'children'>&{title:string;label?:string;subtitle?:string;icon?:string|ReactNode;className?:string;style?:CSSProperties;closeLabel?:string;onClose:()=>void;closeDisabled?:boolean;busy?:boolean;dirty?:boolean;compact?:boolean;size?:MessageWorkspaceSize;navLayout?:MessageWorkspaceNavLayout;navigation?:ReactNode;actions?:ReactNode;footer?:ReactNode;scroll?:boolean;initialFocus?:string;children:ReactNode}
+type Props=Omit<HTMLAttributes<HTMLElement>,'title'|'children'>&{title:string;label?:string;subtitle?:string;icon?:string|ReactNode;className?:string;style?:CSSProperties;closeLabel?:string;onClose:()=>void;onEscape?:()=>void;closeDisabled?:boolean;busy?:boolean;dirty?:boolean;compact?:boolean;size?:MessageWorkspaceSize;navLayout?:MessageWorkspaceNavLayout;navigation?:ReactNode;actions?:ReactNode;footer?:ReactNode;scroll?:boolean;initialFocus?:string;children:ReactNode}
 
 function isWorkspaceHostActive(hostParent:HTMLElement|null|undefined,scopeRoot?:HTMLElement|null):boolean{
  if(typeof document==='undefined')return false
@@ -23,7 +23,7 @@ function isWorkspaceHostActive(hostParent:HTMLElement|null|undefined,scopeRoot?:
 }
 
 /** One predictable surface for Message tools. Feature state and Core policy stay with the caller. */
-export function MessageWorkspace({title,label=title,subtitle,icon='comment-discussion',className='',style,closeLabel,onClose,closeDisabled=false,busy=false,dirty=false,compact=false,size,navLayout='sidebar',navigation,actions,footer,scroll=true,initialFocus,children,...attributes}:Props){
+export function MessageWorkspace({title,label=title,subtitle,icon='comment-discussion',className='',style,closeLabel,onClose,onEscape=onClose,closeDisabled=false,busy=false,dirty=false,compact=false,size,navLayout='sidebar',navigation,actions,footer,scroll=true,initialFocus,children,...attributes}:Props){
  useI18n()
  const portalTarget=usePortalContainer(),hostRoot=useHostRootElement()
  const resolvedSize:MessageWorkspaceSize=size??(compact?'md':'xl')
@@ -97,14 +97,14 @@ export function MessageWorkspace({title,label=title,subtitle,icon='comment-discu
    if(queryInScope('.cmdk-backdrop, .spotlight-backdrop:not([hidden]), .spotlight-dialog[aria-modal="true"], .shortcuts-dialog[aria-modal="true"]').length>0)return
    const top=queryInScope<HTMLElement>('[aria-modal="true"]').filter(el=>isSurfaceNodeActive(el)&&!el.closest('[aria-hidden="true"]')&&getComputedStyle(el).visibility!=='hidden'&&el.getBoundingClientRect().height>0).at(-1)
    if(top?.id!==id)return
-   event.preventDefault();event.stopPropagation();if(!busy&&!closeDisabled)onClose()
+   event.preventDefault();event.stopPropagation();if(!busy&&!closeDisabled)onEscape()
   }
   // Handle focused dialog keys before host shortcuts can consume them at window.
   const dialog=surface.current
   dialog?.addEventListener('keydown',key)
   window.addEventListener('keydown',key)
   return()=>{dialog?.removeEventListener('keydown',key);window.removeEventListener('keydown',key)}
- },[surfaceActive,id,busy,closeDisabled,onClose,hostRoot,portalTarget])
+ },[surfaceActive,id,busy,closeDisabled,onEscape,hostRoot,portalTarget])
  return <><span ref={hostProbeRef} hidden data-workspace-host-probe="true" aria-hidden="true"/>{surfaceActive?createPortal(<div className="message-workspace-overlay">
   <div className="message-workspace-backdrop" onClick={close}/>
   <section {...attributes} ref={surface} id={id} data-size={resolvedSize} data-nav-layout={navLayout} className={'message-workspace '+className+' is-size-'+resolvedSize+(isCompactChrome?' is-compact':'')+(navLayout==='tabs'?' has-tabs-nav':'')} style={style} role="dialog" aria-modal="true" aria-label={label} aria-busy={busy}>

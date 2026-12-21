@@ -1,3 +1,5 @@
+/* This shared chunk can load before tokens.css. Keep resets below themed buttons. */
+@layer reset, tokens, surfaces, views;
 @layer surfaces {
 .desktop-quit-notice{position:fixed;z-index:2147483646;inset:0;display:flex;align-items:flex-end;justify-content:center;padding:28px;background:color-mix(in srgb,var(--bg,#fff) 28%,transparent);color:var(--fg,#253043);font:13px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;cursor:progress}
 .desktop-quit-card{position:relative;box-sizing:border-box;width:min(440px,100%);padding:17px 20px 17px 46px;border:1px solid var(--border,#d4d9e4);border-radius:16px;background:var(--bg-elev,#fff);box-shadow:0 12px 36px #121a3520}
