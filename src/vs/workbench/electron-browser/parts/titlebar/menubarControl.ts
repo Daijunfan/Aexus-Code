@@ -20,7 +20,7 @@ import { IStorageService } from '../../../../platform/storage/common/storage.js'
 import { IMenubarData, IMenubarMenu, IMenubarKeybinding, IMenubarMenuItemSubmenu, IMenubarMenuItemAction, MenubarMenuItem } from '../../../../platform/menubar/common/menubar.js';
 import { IMenubarService } from '../../../../platform/menubar/electron-browser/menubar.js';
 import { INativeHostService } from '../../../../platform/native/common/native.js';
-import { AexusWorkViewContext, workViewGlobalCommands } from '../../../services/workView/common/workView.js';
+import { AexusExploreViewContext, AexusWorkViewContext, workViewGlobalCommands } from '../../../services/workView/common/workView.js';
 import { IHostService } from '../../../services/host/browser/host.js';
 import { IPreferencesService } from '../../../services/preferences/common/preferences.js';
 import { ICommandService } from '../../../../platform/commands/common/commands.js';
@@ -57,7 +57,7 @@ export class NativeMenubarControl extends MenubarControl {
 		})();
 
 		this.registerListeners();
-		const workViewKey = new Set([AexusWorkViewContext.key]);
+		const workViewKey = new Set([AexusWorkViewContext.key, AexusExploreViewContext.key]);
 		this._register(contextKeyService.onDidChangeContext(e => {
 			if (e.affectsSome(workViewKey)) {
 				this.doUpdateMenubar();
@@ -97,6 +97,10 @@ export class NativeMenubarControl extends MenubarControl {
 		}
 	}
 
+	private get embeddedView(): boolean {
+		return !!(AexusWorkViewContext.getValue(this.contextKeyService) || AexusExploreViewContext.getValue(this.contextKeyService));
+	}
+
 	private getMenubarMenus(menubarData: IMenubarData): boolean {
 		if (!menubarData) {
 			return false;
@@ -110,7 +114,7 @@ export class NativeMenubarControl extends MenubarControl {
 				const menuActions = getFlatContextMenuActions(menu.getActions({ shouldForwardArgs: true }));
 				this.populateMenuItems(menuActions, menubarMenu, menubarData.keybindings);
 				if (menubarMenu.items.length === 0) {
-					if (AexusWorkViewContext.getValue(this.contextKeyService)) {
+					if (this.embeddedView) {
 						continue;
 					}
 					return false; // Menus are incomplete
@@ -123,9 +127,9 @@ export class NativeMenubarControl extends MenubarControl {
 	}
 
 	private populateMenuItems(menuActions: readonly IAction[], menuToPopulate: IMenubarMenu, keybindings: { [id: string]: IMenubarKeybinding | undefined }) {
-		const work = AexusWorkViewContext.getValue(this.contextKeyService);
+		const embedded = this.embeddedView;
 		for (const menuItem of menuActions) {
-			if (work && !(menuItem instanceof SubmenuItemAction) && !workViewGlobalCommands.has(menuItem.id)) {
+			if (embedded && !(menuItem instanceof SubmenuItemAction) && !workViewGlobalCommands.has(menuItem.id)) {
 				continue;
 			}
 			if (menuItem instanceof Separator) {
@@ -214,7 +218,7 @@ export class NativeMenubarControl extends MenubarControl {
 		}
 
 		// Electron menu accelerators bypass WebContentsViewHost's key event gate.
-		if (AexusWorkViewContext.getValue(this.contextKeyService) && (!workViewGlobalCommands.has(id) || binding.getUserSettingsLabel() === 'cmd+w')) {
+		if (this.embeddedView && (!workViewGlobalCommands.has(id) || binding.getUserSettingsLabel() === 'cmd+w')) {
 			return undefined;
 		}
 

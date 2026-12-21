@@ -39,7 +39,7 @@ import { IExtensionService, nullExtensionDescription } from '../../../../service
 import { IWorkbenchLayoutService, Parts } from '../../../../services/layout/browser/layoutService.js';
 import { IPaneCompositePartService } from '../../../../services/panecomposite/browser/panecomposite.js';
 import { IViewsService } from '../../../../services/views/common/viewsService.js';
-import { AexusWorkViewContext } from '../../../../services/workView/common/workView.js';
+import { AexusExploreViewContext, AexusWorkViewContext } from '../../../../services/workView/common/workView.js';
 import { IWorkbenchModeService, WorkbenchMode, WorkbenchModeContext } from '../../../../services/workbenchMode/common/workbenchMode.js';
 import { workbenchInstantiationService } from '../../../../test/browser/workbenchTestServices.js';
 import { AdeProjectsService } from '../../../ade/browser/adeProjectsService.js';
@@ -1161,7 +1161,7 @@ suite('IDE Pure-Native Cloud Sessions panel', () => {
 		assert.ok(viewContainer && ThemeIcon.isThemeIcon(viewContainer.icon) && ThemeIcon.isEqual(viewContainer.icon, IDE_AGENT_ENGINE_ICON));
 	});
 
-	test('leading titlebar actions respect the Build mode and disappear in Work', () => {
+	test('leading titlebar actions respect the Build mode and disappear in Work and Explore', () => {
 		const instantiation = workbenchInstantiationService(undefined, store);
 		const titleBarItems = MenuRegistry.getMenuItems(MenuId.TitleBar).filter(isIMenuItem);
 		assert.ok(!titleBarItems.some(entry => entry.command.id === IDE_OPEN_SESSIONS_COMMAND_ID));
@@ -1172,15 +1172,20 @@ suite('IDE Pure-Native Cloud Sessions panel', () => {
 		assert.strictEqual(plugins.group, TitleBarLeadingActionsGroup);
 		const context = store.add(instantiation.createInstance(ContextKeyService));
 		const modeKey = WorkbenchModeContext.bindTo(context);
+		const explore = AexusExploreViewContext.bindTo(context);
 		const work = AexusWorkViewContext.bindTo(context);
 		const visible = () => [docs, plugins].map(item => context.contextMatchesRules(item.when));
 		modeKey.set('ide');
 		assert.deepStrictEqual(visible(), [true, true]);
-		work.set(true);
-		assert.deepStrictEqual(visible(), [false, false]);
-		work.set(false);
-		modeKey.set('ade');
-		assert.deepStrictEqual(visible(), [false, true]);
+		for (const key of [work, explore]) {
+			key.set(true);
+			assert.deepStrictEqual(visible(), [false, false]);
+			modeKey.set('ade');
+			assert.deepStrictEqual(visible(), [false, false]);
+			key.set(false);
+			assert.deepStrictEqual(visible(), [false, true]);
+			modeKey.set('ide');
+		}
 		assert.ok((docs.order ?? 0) < (plugins.order ?? 0));
 		assert.ok(ThemeIcon.isThemeIcon(docs.command.icon) && ThemeIcon.isEqual(docs.command.icon, Codicon.book));
 	});

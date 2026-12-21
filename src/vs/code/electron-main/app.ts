@@ -30,6 +30,8 @@ import { IProxyAuthService, ProxyAuthService } from '../../platform/native/elect
 import { localize } from '../../nls.js';
 import { AEXUS_BOT_CHANNEL_NAME } from '../../platform/aexusBot/common/aexusBot.js';
 import { AexusBotMainService } from '../../platform/aexusBot/electron-main/aexusBotMainService.js';
+import { EXPLORE_CHANNEL_NAME } from '../../platform/explore/common/explore.js';
+import { ExploreMainService } from '../../platform/explore/electron-main/exploreMainService.js';
 import { IBackupMainService } from '../../platform/backup/electron-main/backup.js';
 import { BackupMainService } from '../../platform/backup/electron-main/backupMainService.js';
 import { IConfigurationService } from '../../platform/configuration/common/configuration.js';
@@ -1476,6 +1478,10 @@ export class CodeApplication extends Disposable {
 		// Owned by the lifecycle shutdown joiner, which outlives channel disposal.
 		const aexusBot = accessor.get(IInstantiationService).createInstance(AexusBotMainService);
 		mainProcessElectronServer.registerChannel(AEXUS_BOT_CHANNEL_NAME, ProxyChannel.fromService(aexusBot, disposables));
+
+		const exploreMainService = new ExploreMainService(accessor.get(IBrowserViewMainService), this.logService);
+		mainProcessElectronServer.registerChannel(EXPLORE_CHANNEL_NAME, ProxyChannel.fromService(exploreMainService, disposables));
+		Event.once(this.lifecycleMainService.onWillShutdown)(e => e.join(EXPLORE_CHANNEL_NAME, exploreMainService.shutdown().finally(() => exploreMainService.dispose())));
 
 		// Browser View Group
 		const browserViewGroupChannel = ProxyChannel.fromService(accessor.get(IBrowserViewGroupMainService), disposables);

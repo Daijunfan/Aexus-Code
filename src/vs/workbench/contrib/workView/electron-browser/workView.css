@@ -3,7 +3,7 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-.monaco-workbench > .aexus-work-view {
+.monaco-workbench > :is(.aexus-work-view, .aexus-explore-view) {
 	position: absolute;
 	inset: var(--aexus-titlebar-height, 35px) 0 0;
 	height: auto;
@@ -12,9 +12,10 @@
 	color: var(--vscode-foreground);
 }
 
-.aexus-work-status:not([hidden]) {
+:is(.aexus-work-status, .aexus-explore-status):not([hidden]) {
 	position: absolute;
 	inset: 0;
+	z-index: 1;
 	display: flex;
 	flex-direction: column;
 	align-items: center;
@@ -25,7 +26,7 @@
 	background: var(--vscode-editor-background);
 }
 
-.aexus-work-status button {
+:is(.aexus-work-status, .aexus-explore-status) button {
 	padding: 5px 16px;
 	border: 1px solid var(--vscode-contrastBorder, transparent);
 	border-radius: 5px;
@@ -34,6 +35,6 @@
 	cursor: pointer;
 }
 
-.aexus-work-status button:hover {
+:is(.aexus-work-status, .aexus-explore-status) button:hover {
 	background: var(--vscode-button-hoverBackground);
 }

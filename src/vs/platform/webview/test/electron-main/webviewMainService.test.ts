@@ -83,6 +83,16 @@ suite('WebviewMainService', () => {
 		assert.strictEqual(buildProbe.callCount, 2);
 	});
 
+	test('typing in an embedded Explore page never triggers a Build webview draft', async () => {
+		const probe = sinon.stub().resolves(true);
+		const page = createFrame({ url: 'http://127.0.0.1:54322/?embed=1&theme=dark', executeJavaScript: probe });
+		const explore = createContents(createFrame({ url: page.url, framesInSubtree: [page] }));
+		const { service } = createService(createContents(createFrame({ framesInSubtree: [] })), false, [explore]);
+		explore.emit('before-input-event', {}, { type: 'keyDown' });
+		assert.strictEqual(await service.hasUnsentDraft({ windowId: 1 }), false);
+		assert.strictEqual(probe.callCount, 0);
+	});
+
 	test('only focused Build input activates the recent typing guard', async () => {
 		const work = createContents(createFrame({ url: 'http://127.0.0.1:54321/?embed=1' }));
 		const focused = sinon.stub().returns(false);

@@ -37,7 +37,7 @@ import { IEditorService } from '../../../services/editor/common/editorService.js
 import { IExtensionService } from '../../../services/extensions/common/extensions.js';
 import { createKeybindingCommandQuery } from '../../../services/preferences/browser/keybindingsEditorModel.js';
 import { IPreferencesService } from '../../../services/preferences/common/preferences.js';
-import { AexusWorkViewContext, workViewGlobalCommands } from '../../../services/workView/common/workView.js';
+import { AexusExploreViewContext, AexusWorkViewContext, workViewGlobalCommands } from '../../../services/workView/common/workView.js';
 import { CHAT_OPEN_ACTION_ID } from '../../chat/browser/actions/chatActions.js';
 import { ASK_QUICK_QUESTION_ACTION_ID } from '../../chat/browser/actions/chatQuickInputActions.js';
 import { IChatAgentService } from '../../chat/common/participants/chatAgents.js';
@@ -293,12 +293,12 @@ export class ShowAllCommandsAction extends Action2 {
 	async run(accessor: ServicesAccessor): Promise<void> {
 		const input = accessor.get(IQuickInputService);
 		const context = accessor.get(IContextKeyService);
-		if (!AexusWorkViewContext.getValue(context)) {
+		if (!AexusWorkViewContext.getValue(context) && !AexusExploreViewContext.getValue(context)) {
 			input.quickAccess.show(CommandsQuickAccessProvider.PREFIX);
 			return;
 		}
 
-		// Keep Build commands, command history and file search out of Work.
+		// Keep Build commands, command history and file search out of Work and Explore.
 		const commands = accessor.get(ICommandService);
 		const keys = accessor.get(IKeybindingService);
 		const items = [...workViewGlobalCommands].flatMap(id => {

@@ -121,10 +121,10 @@
 /* Keep the title bar controls on the editor edge as the sidebar moves. */
 .monaco-workbench .part.titlebar > .titlebar-container.has-center:has(.aexus-view-mode-switch) {
 	/* Reserve the switch and four toolbar slots independently of the current view. */
-	--titlebar-reserved: 256px;
+	--titlebar-reserved: 336px;
 
 	&:has(.titlebar-right .window-controls-container) {
-		--titlebar-reserved: 394px;
+		--titlebar-reserved: 474px;
 	}
 
 	> .titlebar-left {
@@ -135,7 +135,7 @@
 
 	> .titlebar-center {
 		container: workspace-center / inline-size;
-		min-width: 116px;
+		min-width: 196px;
 		flex: 1;
 		max-width: none;
 		margin-left: 0;
@@ -154,15 +154,38 @@
 	}
 }
 
-@container workspace-center (width < 320px) {
+@container workspace-center (width < 400px) {
 	.monaco-workbench .part.titlebar > .titlebar-container > .titlebar-center > .window-title {
 		display: none;
 	}
 }
 
-.monaco-workbench.aexus-work-mode-active .part.titlebar :is(.project-navigation-toolbar, .window-title, .menubar, .center-adjacent-toolbar-container, .update-toolbar-container) {
+.monaco-workbench:is(.aexus-work-mode-active, .aexus-explore-mode-active) .part.titlebar :is(.project-navigation-toolbar, .window-title, .menubar, .center-adjacent-toolbar-container, .update-toolbar-container) {
 	visibility: hidden;
 	pointer-events: none;
+}
+
+.monaco-workbench .part.titlebar .aexus-embedded-theme {
+	display: none;
+}
+
+.monaco-workbench:is(.aexus-work-mode-active, .aexus-explore-mode-active) .part.titlebar .aexus-embedded-theme {
+	display: grid;
+	place-items: center;
+	width: 28px;
+	height: 26px;
+	margin-right: 8px;
+	border: none;
+	border-radius: 5px;
+	background: transparent;
+	color: inherit;
+	cursor: pointer;
+	z-index: var(--aexus-z-titlebar-overlay, 2500);
+	-webkit-app-region: no-drag;
+
+	&:hover {
+		background: var(--vscode-toolbar-hoverBackground);
+	}
 }
 
 .monaco-workbench .part.titlebar .aexus-view-mode-switch {
@@ -188,8 +211,9 @@
 	font: inherit;
 	font-size: 12px;
 	line-height: 20px;
-	padding: 0;
-	width: 50px;
+	padding: 0 10px;
+	min-width: 50px;
+	width: auto;
 	cursor: pointer;
 	-webkit-app-region: no-drag;
 

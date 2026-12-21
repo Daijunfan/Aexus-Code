@@ -67,6 +67,7 @@ export class WorkViewHost extends Disposable {
 			mainContainer.classList.remove('aexus-work-mode-active');
 		}));
 		this.host = this._register(instantiation.createInstance(WebContentsViewHost, mainWindow, () => this.layout(), {
+			ignoreNotificationToasts: true,
 			shouldDispatchKeyCommand: event => this.shouldDispatchKeyCommand(event),
 		}));
 		this.container.append(this.host.screenshotElement, this.host.pauseElement, this.status);

@@ -14,6 +14,7 @@ import { StandardMouseEvent } from '../../../../base/browser/mouseEvent.js';
 import { IConfigurationService, IConfigurationChangeEvent } from '../../../../platform/configuration/common/configuration.js';
 import { DisposableStore, IDisposable, MutableDisposable } from '../../../../base/common/lifecycle.js';
 import { IBrowserWorkbenchEnvironmentService } from '../../../services/environment/browser/environmentService.js';
+import { isDark } from '../../../../platform/theme/common/theme.js';
 import { IColorTheme, IThemeService } from '../../../../platform/theme/common/themeService.js';
 import { MODERN_UI_INACTIVE_SHELL_BACKGROUND, MODERN_UI_SHELL_BACKGROUND, TITLE_BAR_ACTIVE_BACKGROUND, TITLE_BAR_ACTIVE_FOREGROUND, TITLE_BAR_INACTIVE_FOREGROUND, TITLE_BAR_INACTIVE_BACKGROUND, TITLE_BAR_BORDER, WORKBENCH_BACKGROUND } from '../../../common/theme.js';
 import { isMacintosh, isWindows, isLinux, isWeb, isNative, platformLocale } from '../../../../base/common/platform.js';
@@ -53,7 +54,7 @@ import { IView } from '../../../../base/browser/ui/grid/grid.js';
 import { createInstantHoverDelegate } from '../../../../base/browser/ui/hover/hoverDelegateFactory.js';
 import { IBaseActionViewItemOptions } from '../../../../base/browser/ui/actionbar/actionViewItems.js';
 import { IHoverDelegate } from '../../../../base/browser/ui/hover/hoverDelegate.js';
-import { CommandsRegistry } from '../../../../platform/commands/common/commands.js';
+import { CommandsRegistry, ICommandService } from '../../../../platform/commands/common/commands.js';
 import { safeIntl } from '../../../../base/common/date.js';
 import { IsCompactTitleBarContext, TitleBarVisibleContext } from '../../../common/contextkeys.js';
 import { ServiceCollection } from '../../../../platform/instantiation/common/serviceCollection.js';
@@ -61,6 +62,7 @@ import { WORKBENCH_MENU_MOTION_CLASS, workbenchMenuCloseAnimation } from '../../
 import { IWorkViewService } from '../../../services/workView/common/workView.js';
 import {
 	AEXUS_TOGGLE_COLOR_THEME_COMMAND_ID,
+	createAexusThemeToggleIconSvg,
 	toggleAexusColorTheme,
 } from './aexusThemeToggle.js';
 
@@ -68,10 +70,11 @@ export function createWorkspaceViewSwitch(parent: HTMLElement, service: IWorkVie
 	const store = new DisposableStore();
 	const tabs = append(parent, $('.aexus-view-mode-switch', { role: 'tablist', 'aria-label': localize('workspaceView', "Workspace View") }));
 	const buttons: HTMLButtonElement[] = [];
-	for (const view of ['build', 'work'] as const) {
+	const views = ['build', 'work', 'explore'] as const;
+	for (const [index, view] of views.entries()) {
 		const button = append(tabs, $<HTMLButtonElement>('button.aexus-view-mode-btn', {
 			type: 'button', role: 'tab', 'data-view-mode': view,
-		}, view === 'build' ? 'Build' : 'Work'));
+		}, view[0].toUpperCase() + view.slice(1)));
 		buttons.push(button);
 		const update = () => {
 			const selected = service.activeView === view;
@@ -84,8 +87,9 @@ export function createWorkspaceViewSwitch(parent: HTMLElement, service: IWorkVie
 		store.add(addDisposableListener(button, EventType.KEY_DOWN, event => {
 			if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
 				EventHelper.stop(event, true);
-				service.setActiveView(view === 'build' ? 'work' : 'build');
-				buttons[view === 'build' ? 1 : 0].focus();
+				const next = (index + (event.key === 'ArrowRight' ? 1 : -1) + views.length) % views.length;
+				service.setActiveView(views[next]);
+				buttons[next].focus();
 			}
 		}));
 	}
@@ -327,6 +331,7 @@ export class BrowserTitlebarPart extends Part implements ITitlebarPart {
 
 	private actionToolBar!: WorkbenchToolBar;
 	private workViewService?: IWorkViewService;
+	private get embeddedView(): boolean { return !!this.workViewService && this.workViewService.activeView !== 'build'; }
 	private readonly actionOverflow = { maxItems: 12, exempted: [GLOBAL_ACTIVITY_ID, ...EDITOR_CORE_NAVIGATION_COMMANDS] };
 	private readonly actionToolBarDisposable = this._register(new DisposableStore());
 	private readonly editorActionsChangeDisposable = this._register(new DisposableStore());
@@ -599,6 +604,15 @@ export class BrowserTitlebarPart extends Part implements ITitlebarPart {
 				this.workViewService = this.instantiationService.invokeFunction(accessor => accessor.get(IWorkViewService));
 				this._register(createWorkspaceViewSwitch(this.centerContent, this.workViewService));
 				this._register(this.workViewService.onDidChangeView(() => this.createActionToolBarMenus({})));
+
+				const label = localize('embeddedTheme', "Toggle Light/Dark Color Theme");
+				const toggle = append(this.rightContent, $('button.aexus-embedded-theme', { type: 'button', title: label, 'aria-label': label }));
+				const renderTheme = () => toggle.replaceChildren(createAexusThemeToggleIconSvg(isDark(this.themeService.getColorTheme().type)));
+				renderTheme();
+				this._register(this.themeService.onDidColorThemeChange(renderTheme));
+				this._register(addDisposableListener(toggle, EventType.CLICK, () => {
+					void this.instantiationService.invokeFunction(accessor => accessor.get(ICommandService).executeCommand(AEXUS_TOGGLE_COLOR_THEME_COMMAND_ID));
+				}));
 			}
 		}
 
@@ -821,7 +835,7 @@ export class BrowserTitlebarPart extends Part implements ITitlebarPart {
 		}
 
 		const updateToolBarActions = () => {
-			if (this.workViewService?.activeView === 'work') {
+			if (this.embeddedView) {
 				this.editorActionsChangeDisposable.clear();
 				this.actionToolBar.setActions([], []);
 				return;
@@ -992,7 +1006,7 @@ export class BrowserTitlebarPart extends Part implements ITitlebarPart {
 	}
 
 	protected onContextMenu(e: MouseEvent, menuId: MenuId): void {
-		if (this.workViewService?.activeView === 'work') {
+		if (this.embeddedView) {
 			return;
 		}
 		const event = new StandardMouseEvent(getWindow(this.element), e);
@@ -1068,7 +1082,7 @@ export class BrowserTitlebarPart extends Part implements ITitlebarPart {
 	private updateTitleBarToolBarOverflow(): void {
 		if (!this.isAuxiliary && this.actionToolBar) {
 			// Keep the last Build edge while the covered editor is being laid out.
-			if (this.workViewService?.activeView !== 'work' || !this.rootContainer.style.getPropertyValue('--editor-start')) {
+			if (!this.embeddedView || !this.rootContainer.style.getPropertyValue('--editor-start')) {
 				const editor = this.layoutService.getContainer(mainWindow, Parts.EDITOR_PART);
 				const edge = editor?.getBoundingClientRect().left ?? 0;
 				const start = this.preventZoom ? edge * getZoomFactor(mainWindow) : edge;
@@ -1077,8 +1091,8 @@ export class BrowserTitlebarPart extends Part implements ITitlebarPart {
 
 			// Reserve the mode switch and native window controls before fitting toolbar actions.
 			const available = this.rootContainer.clientWidth - this.centerContent.offsetLeft - (this.rightContent.offsetWidth - this.actionToolBarElement.offsetWidth);
-			// Keep room for the two leading actions, the settings gear and overflow.
-			const maxItems = Math.max(this.workViewService ? 4 : 1, Math.min(12, Math.floor((available - 128) / 28)));
+			const reserved = this.workViewService ? 224 : 128;
+			const maxItems = Math.max(1, Math.min(12, Math.floor((available - reserved) / 28)));
 			if (maxItems !== this.actionOverflow.maxItems) {
 				this.actionOverflow.maxItems = maxItems;
 				this.createActionToolBarMenus({});
