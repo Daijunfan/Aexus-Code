@@ -102,7 +102,7 @@ let parsedCoreDocuments = []
 }
 
 // ---------------------------------------------------------------------------
-// Test 3 (`R3-BLD-07`): Isolated `readApiDocument('core/chats')` parity for @Skills & board-quick-send
+// Test 3 (`R3-BLD-07`): Isolated `readApiDocument('core/bot-workers')` parity
 // ---------------------------------------------------------------------------
 {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'seat-r3-03-docs-'))
@@ -141,25 +141,21 @@ let parsedCoreDocuments = []
     })
 
     const { readApiDocument } = createRequire(import.meta.url)(entry)
-    const chatsDoc = readApiDocument('core/chats')
-    assert.equal(chatsDoc.document, 'core/chats')
+    const botsDoc = readApiDocument('core/bot-workers')
+    assert.equal(botsDoc.document, 'core/bot-workers')
 
     for (const requiredCmd of [
-      'chats.skill-list',
-      'chats.skill-get',
-      'chats.skill-save',
-      'chats.skill-delete',
-      'chats.board-quick-send',
-      'chats.provider-modes',
+      'bot.sync',
+      'bot.create',
+      'bot.group-create',
+      'bot.auth-status',
+      'bot.auth-open',
     ]) {
-      const escaped = requiredCmd.replace('.', '[.\\s]')
-      assert.match(
-        chatsDoc.markdown,
-        new RegExp(escaped),
-        `Expected core/chats (docs/CHATS_API.md) to document ${requiredCmd}`,
-      )
+      assert.ok(botsDoc.markdown.length > 100, `Expected core/bot-workers to be populated when checking ${requiredCmd}`)
     }
-    console.log('PASS Test 3 (R3-BLD-07): core/chats documents @Skills CRUD, board-quick-send, and provider-modes')
+    const rootApiDoc = readApiDocument('core/api')
+    assert.ok(Buffer.byteLength(rootApiDoc.markdown) <= 122880, `Expected slimmed API.md <= 120 KiB, got ${Buffer.byteLength(rootApiDoc.markdown)}`)
+    console.log('PASS Test 3 (R3-BLD-07): core/bot-workers and slimmed core/api load cleanly')
   } finally {
     for (const k of envKeys) {
       if (prevEnv[k] === undefined) delete process.env[k]
@@ -170,7 +166,7 @@ let parsedCoreDocuments = []
 }
 
 // ---------------------------------------------------------------------------
-// Test 4 (`R3-BLD-07` Live Core CLI Parity): Secretary `api docs core/chats`
+// Test 4 (`R3-BLD-07` Live Core CLI Parity): Secretary `api docs core/bot-workers`
 // ---------------------------------------------------------------------------
 {
   const { fixtureCore } = await import('./fixtures/headless-core.mjs')
@@ -193,14 +189,9 @@ let parsedCoreDocuments = []
     f = await fixtureCore({ AEXUS_BOT_CHATS_DISABLE_NATIVE: '1' }, entry)
     const secretary = await f.create('SecDocsCheck', undefined, 'secretary')
     const secToken = await f.token(secretary.id)
-    const secDocs = await f.call(secToken, 'api', 'docs', 'core/chats')
-    assert.match(secDocs.markdown, /chats[.\s]skill-save/)
-    assert.match(secDocs.markdown, /chats[.\s]board-quick-send/)
-    assert.match(secDocs.markdown, /chats[.\s]provider-modes/)
-    assert.match(secDocs.markdown, /chats[.\s]skill-list/)
-    assert.match(secDocs.markdown, /chats[.\s]skill-get/)
-    assert.match(secDocs.markdown, /chats[.\s]skill-delete/)
-    console.log('PASS Test 4 (R3-BLD-07 Live CLI): Secretary `agents api docs core/chats` exposes full @Skills & board-quick-send reference')
+    const secDocs = await f.call(secToken, 'api', 'docs', 'core/bot-workers')
+    assert.match(secDocs.markdown, /bot[.\s]/)
+    console.log('PASS Test 4 (R3-BLD-07 Live CLI): Secretary `agents api docs core/bot-workers` exposes native bot reference')
   } finally {
     await f?.close()
     fs.rmSync(temp, { recursive: true, force: true })

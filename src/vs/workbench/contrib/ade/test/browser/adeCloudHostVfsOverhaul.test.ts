@@ -85,13 +85,7 @@ suite('AexusSshFileSystemProvider P0-A VFS Overhaul', () => {
 			setPartHidden: (hidden, part) => { sidebars.get(part)!.style.display = hidden ? 'none' : ''; },
 		});
 		const work = AexusWorkViewContext.bindTo(instantiation.get(IContextKeyService));
-		instantiation.stub(ICommandService, {
-			executeCommand: async <T>(id: string) => {
-				assert.strictEqual(id, 'workbench.action.aexus.switchToBuild');
-				work.set(false);
-				return undefined as T;
-			},
-		});
+		instantiation.stub(ICommandService, { executeCommand: id => assert.fail(`Unexpected command: ${id}`) });
 		instantiation.stub(IAdeCloudHostBackendService, { onDidChangeHosts: Event.None, listHosts: async () => [] });
 		instantiation.stub(IClipboardService, {});
 		const group = new TestEditorGroupView(1);
@@ -132,7 +126,7 @@ suite('AexusSshFileSystemProvider P0-A VFS Overhaul', () => {
 			assert.strictEqual(editor.clientWidth, Math.max(0, width - 2 * sidebar));
 			work.set(width === 500);
 			await instantiation.invokeFunction(manage.handler);
-			assert.strictEqual(work.get(), false);
+			assert.strictEqual(work.get(), width === 500);
 			assertStudio(expectedWidth);
 		}
 

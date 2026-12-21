@@ -4,8 +4,10 @@
  *--------------------------------------------------------------------------------------------*/
 
 import assert from 'assert';
-import type { BrowserWindow, WebContents, WebFrameMain } from 'electron';
+import type { BrowserWindow, View, WebContents, WebContentsView, WebFrameMain } from 'electron';
+import { EventEmitter } from 'events';
 import sinon from 'sinon';
+import { Event } from '../../../../base/common/event.js';
 import { Disposable } from '../../../../base/common/lifecycle.js';
 import { upcastPartial } from '../../../../base/test/common/mock.js';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../base/test/common/utils.js';
@@ -20,21 +22,26 @@ suite('WebviewMainService', () => {
 
 	teardown(() => sinon.restore());
 
-	function createService(contents: WebContents | undefined, windowDestroyed = false) {
+	function createService(contents: WebContents | undefined, windowDestroyed = false, children: WebContents[] = []) {
 		const window = contents && upcastPartial<BrowserWindow>({
 			isDestroyed: () => windowDestroyed,
+			once: sinon.stub().returnsThis(),
+			contentView: upcastPartial<View>({ children: children.map(webContents => upcastPartial<WebContentsView>({ webContents })) }),
 			get webContents() {
 				assert.ok(!windowDestroyed, 'Destroyed windows must not be accessed');
 				return contents;
 			},
 		});
+		const codeWindow = window && upcastPartial<ICodeWindow>({ id: 1, win: window });
 		const logService = store.add(new NullLogService());
 		const trace = sinon.spy(logService, 'trace');
 		const warn = sinon.spy(logService, 'warn');
 		const service = store.add(new WebviewMainService(
 			upcastPartial<IInstantiationService>({ createInstance: sinon.stub().returns(Disposable.None) }),
 			upcastPartial<IWindowsMainService>({
-				getWindowById: () => window ? upcastPartial<ICodeWindow>({ win: window }) : undefined,
+				getWindowById: () => codeWindow,
+				getWindows: () => codeWindow ? [codeWindow] : [],
+				onDidOpenWindow: Event.None,
 			}),
 			logService,
 		));
@@ -51,8 +58,43 @@ suite('WebviewMainService', () => {
 	}
 
 	function createContents(mainFrame: WebFrameMain | undefined): WebContents {
-		return upcastPartial<WebContents>({ isDestroyed: () => false, mainFrame });
+		return Object.assign(new EventEmitter(), upcastPartial<WebContents>({ isDestroyed: () => false, mainFrame }));
 	}
+
+	test('only Build webviews contribute textarea drafts, even with Work open', async () => {
+		const textarea = { value: 'unsent' };
+		const probe = async (script: string) => script.includes('textarea') && !!textarea.value;
+		const workProbe = sinon.spy(probe);
+		const buildProbe = sinon.spy(probe);
+		const children = ['http://127.0.0.1:54321/?embed=1', 'http://localhost:54321/?embed=1', 'https://example.com/'].map(url => {
+			const framesInSubtree: WebFrameMain[] = [];
+			const root = createFrame({ url, framesInSubtree, executeJavaScript: workProbe });
+			framesInSubtree.push(root, createFrame({ url: 'vscode-webview://nested/index.html', executeJavaScript: workProbe }));
+			return createContents(root);
+		});
+		const framesInSubtree = [createFrame({ url: 'http://localhost:54321/', executeJavaScript: workProbe })];
+		const { service } = createService(createContents(createFrame({ framesInSubtree })), false, children);
+		assert.strictEqual(await service.hasUnsentDraft({ windowId: 1 }), false);
+		framesInSubtree.push(createFrame({ url: 'vscode-webview://build/index.html', executeJavaScript: buildProbe }));
+		assert.strictEqual(await service.hasUnsentDraft({ windowId: 1 }), true);
+		textarea.value = '';
+		assert.strictEqual(await service.hasUnsentDraft({ windowId: 1 }), false);
+		assert.strictEqual(workProbe.callCount, 0);
+		assert.strictEqual(buildProbe.callCount, 2);
+	});
+
+	test('only focused Build input activates the recent typing guard', async () => {
+		const work = createContents(createFrame({ url: 'http://127.0.0.1:54321/?embed=1' }));
+		const focused = sinon.stub().returns(false);
+		const build = Object.assign(createContents(createFrame({ framesInSubtree: [] })), { isFocused: focused });
+		const { service } = createService(build, false, [work]);
+		work.emit('before-input-event', {}, { type: 'keyDown' });
+		build.emit('before-input-event', {}, { type: 'keyDown' });
+		assert.strictEqual(await service.hasUnsentDraft({ windowId: 1 }), false);
+		focused.returns(true);
+		build.emit('before-input-event', {}, { type: 'keyDown' });
+		assert.strictEqual(await service.hasUnsentDraft({ windowId: 1 }), true);
+	});
 
 	async function findAndStop(service: WebviewMainService): Promise<void> {
 		await service.findInFrame({ windowId: 1 }, 'target', 'text', {});
@@ -74,6 +116,7 @@ suite('WebviewMainService', () => {
 	test('does not access frames of destroyed web contents', async () => {
 		const { service, trace } = createService(upcastPartial<WebContents>({
 			isDestroyed: () => true,
+			on: sinon.stub().returnsThis(),
 			get mainFrame(): WebFrameMain { throw new Error('Destroyed web contents must not be accessed'); },
 		}));
 		await findAndStop(service);

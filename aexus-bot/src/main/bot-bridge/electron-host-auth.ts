@@ -301,7 +301,7 @@ export async function getAuthStatus(
 
   let state: NativeAuthState = 'login_required'
   let authenticated = false
-  let detail = warmViewOnLoginPage ? 'Sign in inside Aexus Bot to continue.' : 'Sign in required'
+  let detail = warmViewOnLoginPage ? 'Sign in to your account to continue.' : 'Sign in required'
 
   if (id === 'gemini') {
     const hasGeminiSignedInCookies =

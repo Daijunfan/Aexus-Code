@@ -577,13 +577,18 @@ export function useHomeNavigationHistory({
                 (typeof document === 'undefined' || portalRoot !== document.body) &&
                 portalRoot.contains(node))),
         )
+      const isRootBodyNode =
+        typeof document !== 'undefined' &&
+        (targetNode === document.body || targetNode === document.documentElement)
+      const isActiveRootOrInScope =
+        !activeNode ||
+        (typeof document !== 'undefined' &&
+          (activeNode === document.body || activeNode === document.documentElement)) ||
+        inEmbeddedScope(activeNode)
       const scopeContainsTarget =
         !embedded ||
         inEmbeddedScope(targetNode) ||
-        ((!targetNode ||
-          (typeof document !== 'undefined' &&
-            (targetNode === document.body || targetNode === document.documentElement))) &&
-          inEmbeddedScope(activeNode))
+        ((!targetNode || isRootBodyNode) && isActiveRootOrInScope)
       if (embedded && !scopeContainsTarget) return
 
       const mod = event.metaKey || event.ctrlKey
@@ -593,9 +598,10 @@ export function useHomeNavigationHistory({
       const hasModal = (exclude?: Element | null) =>
         hasScopedModalDialog(scopeRoot, portalRoot, embedded, exclude)
 
-      if (host.shortcuts.captureCommandPalette && mod && !event.altKey && key === 'k') {
+      if (host.shortcuts.captureCommandPalette && mod && !event.altKey && (key === 'k' || event.code === 'KeyK')) {
         if ((!spotlightOpen || spotlightClosing) && hasModal()) return
         event.preventDefault()
+        event.stopPropagation()
         if (spotlightOpen && !spotlightClosing) closeSpotlight()
         else openSpotlight()
         return
@@ -610,6 +616,7 @@ export function useHomeNavigationHistory({
       ) {
         if (hasModal()) return
         event.preventDefault()
+        event.stopPropagation()
         toggleFocusMode()
         return
       }
@@ -619,6 +626,7 @@ export function useHomeNavigationHistory({
         const settingsPanel = querySettingsPanel()
         if (hasModal(settingsPanel)) return
         event.preventDefault()
+        event.stopPropagation()
         const inSettingsLibrary =
           (settingsPanel || inSettingsRef.current) &&
           (settingsPanel?.dataset.settingsMode === 'library' || settingsModeRef.current === 'library')
@@ -631,6 +639,7 @@ export function useHomeNavigationHistory({
         const settingsPanel = querySettingsPanel()
         if (hasModal(settingsPanel)) return
         event.preventDefault()
+        event.stopPropagation()
         if (settingsPanel || inSettingsRef.current) closeSettingsCleanly()
         else void act('view.open', { kind: 'settings' })
         return
@@ -648,6 +657,7 @@ export function useHomeNavigationHistory({
         if (isEditableKeyboardTarget(event.target)) return
         const delta: -1 | 1 = event.key === '[' ? -1 : 1
         event.preventDefault()
+        event.stopPropagation()
         navigateHistory(delta)
         return
       }
@@ -666,6 +676,7 @@ export function useHomeNavigationHistory({
         if (el?.closest('[data-sort-start], [aria-keyshortcuts*="Alt+Arrow"]')) return
         const delta: -1 | 1 = event.key === 'ArrowLeft' ? -1 : 1
         event.preventDefault()
+        event.stopPropagation()
         navigateHistory(delta)
         return
       }
@@ -679,6 +690,7 @@ export function useHomeNavigationHistory({
       ) {
         if ((!shortcutsOpen || shortcutsClosing) && hasModal()) return
         event.preventDefault()
+        event.stopPropagation()
         if (shortcutsOpen && !shortcutsClosing) closeShortcuts()
         else openShortcuts()
         return
@@ -693,11 +705,12 @@ export function useHomeNavigationHistory({
         if (isEditableKeyboardTarget(event.target)) return
         if (hasModal()) return
         event.preventDefault()
+        event.stopPropagation()
         openShortcuts()
       }
     }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => window.removeEventListener('keydown', onKeyDown, true)
   }, [
     host.mode,
     host.visible,

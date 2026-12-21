@@ -1,6 +1,7 @@
-import type { SavedWorkflow } from '../../../../shared/chat-workflows'
 import { useCallback, useContext, useEffect, useId, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type RefObject } from 'react'
 import type { BotBinding } from '../../../../shared/bot-workers'
+
+export type SavedWorkflow = { id: string; name: string; kind: 'prompt' | 'workflow'; template?: string }
 import type { ChatComposerChoice, ChatComposerTrigger, ChatSkill, ChatSkillRef } from '../../../../shared/bot-skills'
 import { skillAccentHex, skillMatchesQuery } from '../../../../shared/bot-skills'
 import { api } from '../../api'
@@ -107,7 +108,7 @@ export function useNativeComposerPicker({
   onPickSkill,
   allowLocalAt = false,
 }: {
-  target?: { id: string; binding?: string | null; command: 'bot.composer-options' | 'chats.composer-options' }
+  target?: { id: string; binding?: string | null; command: 'bot.composer-options' }
   input: RefObject<HTMLTextAreaElement | null>
   text: string
   selections: ChatComposerChoice[]
@@ -254,7 +255,7 @@ export function useNativeComposerPicker({
 
   function pickWorkflow(item: SavedWorkflow) {
     const start = startOfQuery - query.length - 1
-    const insert = item.kind === 'prompt' ? item.template : ''
+    const insert = item.kind === 'prompt' ? (item.template ?? '') : ''
     update(text.slice(0,start) + insert + text.slice(startOfQuery),selections)
     setDismissed(key)
     setCursor(start+insert.length)
@@ -535,7 +536,7 @@ export function NativeComposerOptions({
         onMouseDown={e=>e.preventDefault()} onClick={()=>picker.pickWorkflow(item)}>
         <span className="native-composer-skill-orb"><Icon name={item.kind==='prompt'?'edit':'layers'}/></span>
         <span className="native-composer-option-copy"><strong>{item.name}</strong>
-          <span className="native-composer-option-desc">{item.template.slice(0,90)}</span></span>
+          <span className="native-composer-option-desc">{(item.template ?? '').slice(0,90)}</span></span>
         <small className="native-composer-item-badge is-local">{item.kind==='prompt'?(isZh?'插入草稿':'Insert'):(isZh?'预览':'Preview')}</small>
       </button>)}
     </div>}

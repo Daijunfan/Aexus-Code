@@ -4,6 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import assert from 'assert';
+import * as sinon from 'sinon';
 import { getZoomFactor, getZoomLevel, setZoomFactor, setZoomLevel } from '../../../../../base/browser/browser.js';
 import { $, append } from '../../../../../base/browser/dom.js';
 import { mainWindow } from '../../../../../base/browser/window.js';
@@ -14,33 +15,38 @@ import { KeyCodeChord } from '../../../../../base/common/keybindings.js';
 import { isMacintosh, OperatingSystem } from '../../../../../base/common/platform.js';
 import { upcastPartial } from '../../../../../base/test/common/mock.js';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
-import { registerAction2 } from '../../../../../platform/actions/common/actions.js';
+import { MenuItemAction, MenuRegistry, registerAction2 } from '../../../../../platform/actions/common/actions.js';
 import { IAexusBotDownloadEvent, IAexusBotStatus, IAexusBotWorkViewSync } from '../../../../../platform/aexusBot/common/aexusBot.js';
 import { PermissionCategory } from '../../../../../platform/browserView/common/browserPermissions.js';
 import { BrowserViewStorageScope, IBrowserViewPermissionRequestEvent, IBrowserViewBounds, IBrowserViewKeyDownEvent, IBrowserViewLoadingEvent, IBrowserViewNavigationEvent } from '../../../../../platform/browserView/common/browserView.js';
-import { CommandsRegistry } from '../../../../../platform/commands/common/commands.js';
+import { CommandsRegistry, ICommandService } from '../../../../../platform/commands/common/commands.js';
+import { IConfigurationService } from '../../../../../platform/configuration/common/configuration.js';
 import { IContextKeyService } from '../../../../../platform/contextkey/common/contextkey.js';
 import { IMainProcessService } from '../../../../../platform/ipc/common/mainProcessService.js';
 import { IKeybindingService } from '../../../../../platform/keybinding/common/keybinding.js';
 import { KeybindingResolver, ResultKind } from '../../../../../platform/keybinding/common/keybindingResolver.js';
 import { KeybindingsRegistry } from '../../../../../platform/keybinding/common/keybindingsRegistry.js';
 import { ResolvedKeybindingItem } from '../../../../../platform/keybinding/common/resolvedKeybindingItem.js';
-import { INotificationService } from '../../../../../platform/notification/common/notification.js';
+import { IMenubarData } from '../../../../../platform/menubar/common/menubar.js';
+import { INotificationService, NoOpNotification, Severity } from '../../../../../platform/notification/common/notification.js';
 import { IOpenerService } from '../../../../../platform/opener/common/opener.js';
-import { IQuickInputService } from '../../../../../platform/quickinput/common/quickInput.js';
+import { IQuickInputService, IQuickPickItem } from '../../../../../platform/quickinput/common/quickInput.js';
 import { IStorageService, StorageScope, StorageTarget } from '../../../../../platform/storage/common/storage.js';
 import { ColorScheme } from '../../../../../platform/theme/common/theme.js';
 import { IThemeService } from '../../../../../platform/theme/common/themeService.js';
 import { TestColorTheme, TestThemeService } from '../../../../../platform/theme/test/common/testThemeService.js';
+import { AEXUS_DEFAULT_DARK_THEME, AEXUS_DEFAULT_LIGHT_THEME } from '../../../../browser/parts/titlebar/aexusThemeToggle.js';
 import { createWorkspaceViewSwitch } from '../../../../browser/parts/titlebar/titlebarPart.js';
 import { ZoomResetAction } from '../../../../electron-browser/actions/windowActions.js';
+import { NativeMenubarControl } from '../../../../electron-browser/parts/titlebar/menubarControl.js';
 import { MacLinuxKeyboardMapper } from '../../../../services/keybinding/common/macLinuxKeyboardMapper.js';
 import { IWorkbenchLayoutService } from '../../../../services/layout/browser/layoutService.js';
 import { ILifecycleService } from '../../../../services/lifecycle/common/lifecycle.js';
-import { AexusWorkViewContext, IWorkViewService } from '../../../../services/workView/common/workView.js';
+import { AexusWorkViewContext, IWorkViewService, workViewGlobalCommands } from '../../../../services/workView/common/workView.js';
 import { workbenchInstantiationService } from '../../../../test/browser/workbenchTestServices.js';
 import { TestLifecycleService } from '../../../../test/common/workbenchTestServices.js';
 import { IBrowserViewModel, IBrowserViewWorkbenchService } from '../../../browserView/common/browserView.js';
+import { ShowAllCommandsAction } from '../../../quickaccess/browser/commandsQuickAccess.js';
 import { WorkViewService } from '../../electron-browser/workView.contribution.js';
 
 suite('Aexus Work view', () => {
@@ -58,10 +64,12 @@ suite('Aexus Work view', () => {
 			onDidLayoutMainContainer: Event.None, onDidChangePartVisibility: Event.None,
 		});
 		const calls: string[] = [];
+		const channels: string[] = [];
 		const states: IAexusBotWorkViewSync[] = [];
 		const bounds: IBrowserViewBounds[] = [];
 		const status = store.add(new Emitter<IAexusBotStatus>());
 		const downloads = store.add(new Emitter<IAexusBotDownloadEvent>());
+		const themeRequests = store.add(new Emitter<'light' | 'dark'>());
 		const permissions = store.add(new Emitter<IBrowserViewPermissionRequestEvent>());
 		const external = store.add(new Emitter<string>());
 		const keys = store.add(new Emitter<IBrowserViewKeyDownEvent>());
@@ -95,15 +103,18 @@ suite('Aexus Work view', () => {
 		instantiation.stub(IMainProcessService, {
 			getChannel: channel => {
 				assert.strictEqual(channel, 'aexusBot');
+				channels.push(channel);
 				return {
-					listen: <T>(event: string) => (event === 'onDidDownload' ? downloads.event : status.event) as Event<T>,
+					listen: <T>(event: string) => {
+						if (event === 'onDidRequestTheme') { return themeRequests.event as Event<T>; }
+						return (event === 'onDidDownload' ? downloads.event : status.event) as Event<T>;
+					},
 					call: async <T>(command: string, args: unknown[]) => {
 						if (command === 'syncWorkView') {
 							states.push(args[1] as IAexusBotWorkViewSync);
 							return undefined as T;
 						}
 						calls.push([command, ...args].filter(Boolean).join(':'));
-						if (command === 'getWorkBlockers') { return (args[0] ? ['work-view-draft'] : ['work-view-active']) as T; }
 						return (locked ? { state: 'lock-conflict' } : ready) as T;
 					},
 				};
@@ -112,19 +123,20 @@ suite('Aexus Work view', () => {
 		const service = store.add(instantiation.createInstance(WorkViewService));
 		instantiation.set(IWorkViewService, service);
 		const run = (command: string) => instantiation.invokeFunction(CommandsRegistry.getCommand('workbench.action.aexus.' + command)!.handler);
-		return { service, instantiation, calls, states, bounds, model, run, root, title, keys, navigation, loading, permissions, external, status, downloads, lock: (value: boolean) => locked = value };
+		return { service, instantiation, channels, calls, states, bounds, model, run, root, title, keys, navigation, loading, permissions, external, status, downloads, themeRequests, lock: (value: boolean) => locked = value };
 	}
 
-	test('cold blockers, profile restore, authenticated first load and keep-alive across commands', async () => {
-		const { service, instantiation, calls, model, states, bounds, run, navigation, loading } = setup();
+	test('Build defers Work IPC until profile restore and reuses the authenticated view across switches', async () => {
+		const { service, instantiation, channels, calls, model, states, bounds, run, navigation, loading } = setup();
 		const storage = instantiation.get(IStorageService);
 		const context = instantiation.get(IContextKeyService);
 		assert.strictEqual(service.activeView, 'build');
-		assert.deepStrictEqual(await service.getWorkBlockers(), ['work-view-active']);
+		assert.deepStrictEqual(channels, []);
+		assert.deepStrictEqual(calls, []);
 		storage.store('aexus.workView.active', 'work', StorageScope.PROFILE, StorageTarget.USER);
 		service.restore();
 		await timeout(0);
-		assert.deepStrictEqual(calls, ['getWorkBlockers', 'ensureStarted', 'about:blank', 'authenticateWorkView:work-1', 'http://127.0.0.1:1234/?embed=1&theme=dark']);
+		assert.deepStrictEqual(calls, ['ensureStarted', 'about:blank', 'authenticateWorkView:work-1', 'http://127.0.0.1:1234/?embed=1&theme=dark']);
 		assert.strictEqual(AexusWorkViewContext.getValue(context), true);
 		assert.deepStrictEqual(bounds.at(-1), { windowId: mainWindow.vscodeWindowId, x: 0, y: 37, width: 540, height: 363, zoomFactor: getZoomFactor(mainWindow), cornerRadius: 0 });
 		assert.strictEqual(model.visible, true);
@@ -137,13 +149,50 @@ suite('Aexus Work view', () => {
 		assert.strictEqual(states.at(-1)?.visible, false);
 		assert.strictEqual(storage.get('aexus.workView.active', StorageScope.PROFILE), 'build');
 		assert.ok(storage.keys(StorageScope.PROFILE, StorageTarget.USER).includes('aexus.workView.active'));
-		assert.deepStrictEqual(await service.getWorkBlockers(), ['work-view-draft']);
+		assert.strictEqual(AexusWorkViewContext.getValue(context), false);
 		(instantiation.get(IThemeService) as TestThemeService).setTheme(new TestColorTheme({}, ColorScheme.LIGHT));
 		run('toggleBuildWork');
 		run('switchToWork');
 		assert.deepStrictEqual(states.at(-1), { theme: 'light', visible: true, zoomFactor: getZoomFactor(mainWindow) });
 		service.dispose();
-		assert.deepStrictEqual(calls.slice(5), ['getWorkBlockers:work-1', 'dispose']);
+		assert.deepStrictEqual(channels, ['aexusBot']);
+		assert.deepStrictEqual(calls.slice(4), ['dispose']);
+	});
+
+	test('active Work stays visible when the host document is hidden', async () => {
+		const { service, model, states, loading } = setup();
+		service.setActiveView('work');
+		await timeout(0);
+		const hidden = sinon.stub(mainWindow.document, 'hidden').get(() => true);
+		try {
+			const count = states.length;
+			mainWindow.document.dispatchEvent(new mainWindow.Event('visibilitychange'));
+			assert.strictEqual(states.length, count);
+			loading.fire({ loading: false });
+			assert.strictEqual(states.at(-1)?.visible, true);
+			service.setActiveView('build');
+			assert.strictEqual(states.at(-1)?.visible, false);
+			service.setActiveView('work');
+			assert.strictEqual(model.visible, true);
+			assert.strictEqual(states.at(-1)?.visible, true);
+		} finally {
+			hidden.restore();
+		}
+	});
+
+	test('Work theme requests update the workbench only when the color scheme changes', async () => {
+		const { service, instantiation, themeRequests, states } = setup();
+		const update = instantiation.spy(IConfigurationService, 'updateValue');
+		service.setActiveView('work');
+		await timeout(0);
+		themeRequests.fire('dark');
+		assert.strictEqual(update.callCount, 0);
+		themeRequests.fire('light');
+		assert.deepStrictEqual(update.args, [['workbench.colorTheme', AEXUS_DEFAULT_LIGHT_THEME]]);
+		(instantiation.get(IThemeService) as TestThemeService).setTheme(new TestColorTheme({}, ColorScheme.LIGHT));
+		assert.strictEqual(states.at(-1)?.theme, 'light');
+		themeRequests.fire('dark');
+		assert.deepStrictEqual(update.secondCall.args, ['workbench.colorTheme', AEXUS_DEFAULT_DARK_THEME]);
 	});
 
 	test('narrow titlebar keeps both tabs and project navigation space, including on lock conflict and retry', async () => {
@@ -193,7 +242,7 @@ suite('Aexus Work view', () => {
 			let anchor: number | undefined;
 			for (const view of ['build', 'work', 'build'] as const) {
 				service.setActiveView(view);
-				actions.style.width = view === 'work' ? '56px' : '112px';
+				actions.style.width = view === 'work' ? '0px' : '112px';
 				const rect = tabs.getBoundingClientRect();
 				anchor ??= rect.left;
 				assert.strictEqual(rect.left, anchor);
@@ -204,6 +253,7 @@ suite('Aexus Work view', () => {
 				}
 				assert.ok(actions.getBoundingClientRect().right <= width);
 				assert.strictEqual(command.offsetWidth > 0, width === 1440);
+				assert.strictEqual(mainWindow.getComputedStyle(command).visibility, view === 'work' ? 'hidden' : 'visible');
 				if (width === 1440) {
 					assert.strictEqual(rect.left, 310);
 				}
@@ -269,12 +319,17 @@ suite('Aexus Work view', () => {
 		assert.ok(overlay.hidden);
 	});
 
-	test('successful downloads stay silent and only failures notify before disposal', async () => {
+	test('download errors are only visible while Work is active', async () => {
 		const { service, instantiation, downloads, model } = setup();
 		const messages: string[] = [];
 		instantiation.stub(INotificationService, {
-			info: message => messages.push('info ' + message),
-			error: message => messages.push('error ' + message),
+			notify: notification => {
+				assert.strictEqual(notification.severity, Severity.Error);
+				messages.push(String(notification.message));
+				return new class extends NoOpNotification {
+					override close() { messages.push('closed'); }
+				}();
+			},
 		});
 		service.setActiveView('work');
 		await timeout(0);
@@ -283,9 +338,12 @@ suite('Aexus Work view', () => {
 		assert.strictEqual(messages.length, 0);
 		assert.strictEqual(model.visible, true);
 		downloads.fire({ filename: 'notes.txt', state: 'failed' });
+		assert.deepStrictEqual(messages, ['Failed to download notes.txt']);
+		service.setActiveView('build');
+		downloads.fire({ filename: 'hidden.txt', state: 'failed' });
 		service.dispose();
 		downloads.fire({ filename: 'ignored.txt', state: 'failed' });
-		assert.deepStrictEqual(messages, ['error Failed to download notes.txt']);
+		assert.deepStrictEqual(messages, ['Failed to download notes.txt', 'closed']);
 	});
 
 	test('recomputes the titlebar inset and zoom without reloading Work', async () => {
@@ -325,7 +383,47 @@ suite('Aexus Work view', () => {
 		assert.strictEqual(calls.filter(c => c.startsWith('http')).length, 1);
 	});
 
-	test('reopening Plugins after zoom uses the visible width even with stale layout dimensions', () => {
+	test('the Work command palette offers only window commands and dispatches the selection', async () => {
+		const { service, instantiation } = setup();
+		service.setActiveView('work');
+		const selected = 'workbench.action.aexus.switchToBuild';
+		store.add(MenuRegistry.addCommand({ id: 'test.buildCommand', title: 'Build Command' }));
+		const commands: string[] = [];
+		instantiation.stub(ICommandService, { executeCommand: async <T>(id: string) => { commands.push(id); return undefined as T; } });
+		instantiation.stub(IQuickInputService, 'pick', async (items: IQuickPickItem[]) => {
+			assert.ok(items.every(item => workViewGlobalCommands.has(item.id!) && item.id !== ShowAllCommandsAction.ID));
+			return items.find(item => item.id === selected);
+		});
+		await instantiation.invokeFunction(accessor => new ShowAllCommandsAction().run(accessor));
+		assert.deepStrictEqual(commands, [selected]);
+	});
+
+	test('native Work menus omit Build actions and empty menus without losing window commands', () => {
+		const { service, instantiation } = setup();
+		const windowCommand = 'workbench.action.aexus.switchToBuild';
+		const pluginCommand = 'workbench.action.aexus.showPlugins';
+		const contextKeyService = instantiation.get(IContextKeyService);
+		const menu = (...ids: string[]) => ({ getActions: () => [['navigation', ids.map(id =>
+			new MenuItemAction({ id, title: id }, undefined, undefined, undefined, undefined, contextKeyService, upcastPartial<ICommandService>({}))
+		)]] });
+		const control = Object.create(NativeMenubarControl.prototype);
+		Object.assign(control, {
+			contextKeyService, keybindingService: instantiation.get(IKeybindingService),
+			topLevelTitles: { File: 'File', View: 'View' },
+			menus: { File: menu(pluginCommand), View: menu(pluginCommand, windowCommand) },
+		});
+		const read = () => {
+			const data: IMenubarData = { menus: {}, keybindings: {} };
+			assert.ok(control.getMenubarMenus(data));
+			return data.menus;
+		};
+		service.setActiveView('work');
+		assert.deepStrictEqual(read(), { View: { items: [{ id: windowCommand, label: windowCommand }] } });
+		service.setActiveView('build');
+		assert.strictEqual(read().File.items[0].id, pluginCommand);
+	});
+
+	test('reopening the command palette after zoom uses the visible width even with stale layout dimensions', () => {
 		const instantiation = workbenchInstantiationService(undefined, store);
 		const root = append(mainWindow.document.body, $('.monaco-workbench.aexus-work-mode-active'));
 		store.add({ dispose: () => root.remove() });
@@ -334,13 +432,14 @@ suite('Aexus Work view', () => {
 			activeContainer: root, mainContainer: root, activeContainerDimension: { width: 1440, height: 900 },
 		});
 		const picker = store.add(instantiation.get(IQuickInputService).createQuickPick());
-		picker.items = [{ label: 'Manage Cloud Hosts' }];
+		picker.items = [{ label: 'Switch to Build' }];
 		for (const width of [1000, 500, 1000]) {
 			root.style.width = width + 'px';
 			picker.show();
 			const bounds = root.querySelector('.quick-input-widget')!.getBoundingClientRect();
-			assert.ok(bounds.left >= 0 && bounds.right <= width, JSON.stringify(bounds));
-			assert.ok(Math.abs(bounds.width - Math.min(600, width * 0.62)) <= 2);
+			const visibleWidth = Math.min(width, mainWindow.innerWidth);
+			assert.ok(bounds.left >= 0 && bounds.right <= visibleWidth, JSON.stringify(bounds));
+			assert.ok(Math.abs(bounds.width - Math.min(600, visibleWidth * 0.62)) <= 2);
 			picker.hide();
 		}
 	});
@@ -389,6 +488,10 @@ suite('Aexus Work view', () => {
 		press();
 		commandId = '';
 		press();
+		commandId = 'workbench.action.aexus.showPlugins';
+		press(true);
+		commandId = 'aexus.agentEngines.secretaryDocs';
+		press(true);
 		assert.strictEqual(dispatched, 0);
 		commandId = 'workbench.action.closeWindow';
 		press(); // plain Cmd/Ctrl+W must never close an empty Build window

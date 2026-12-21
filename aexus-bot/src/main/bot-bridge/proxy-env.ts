@@ -182,13 +182,13 @@ export async function detectSystemProxyAsync(
 ): Promise<SystemProxyInfo> {
   const now = Date.now()
   const ttlMs = Math.max(1_000, options.ttlMs ?? DEFAULT_CACHE_TTL_MS)
-  if (!options.bypassCache && cachedProxy && cachedProxy.expiresAt > now) {
-    return { ...cachedProxy.value }
-  }
   const fromEnv = readEnvProxy(process.env)
   if (fromEnv) {
     cachedProxy = { value: fromEnv, expiresAt: now + ttlMs }
     return { ...fromEnv }
+  }
+  if (!options.bypassCache && cachedProxy && cachedProxy.expiresAt > now) {
+    return { ...cachedProxy.value }
   }
   return await refreshProxyAsync(ttlMs)
 }

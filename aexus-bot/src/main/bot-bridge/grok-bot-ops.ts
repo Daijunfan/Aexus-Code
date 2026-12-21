@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import type { ChatComposerChoice } from '../../shared/bot-skills'
 import type { BotBinding, BotFile } from '../../shared/bot-workers'
+import { readUploadBuffer } from './transfer-helpers'
 import type {
   BotTransportAgentLiveStatus,
   BotTransportControlAction,
@@ -163,7 +164,7 @@ export async function uploadGrokBotAttachment(
   source: BotTransportUploadSource,
 ): Promise<string> {
   const agentId = await ctx.resolveAgentId(binding)
-  const bytes = await source.read(0, source.bytes)
+  const bytes = await readUploadBuffer(source)
   const sha256Hex = createHash('sha256').update(bytes).digest('hex')
 
   const begin = await ctx.rpc<{

@@ -36,6 +36,7 @@ export function buildCommandAndThemeItems(params: {
   onBack?: () => void;
   onForward?: () => void;
   currentTheme: Preferences['theme'];
+  isHostManagedTheme?: boolean;
   modKey: string;
   act: Action;
   onClose: () => void;
@@ -52,6 +53,7 @@ export function buildCommandAndThemeItems(params: {
     onBack,
     onForward,
     currentTheme,
+    isHostManagedTheme,
     modKey,
     act,
     onClose,
@@ -263,10 +265,14 @@ export function buildCommandAndThemeItems(params: {
       badge: isCurrent ? '✓' : undefined,
       badgeTone: isCurrent ? 'accent' : undefined,
       run: () => {
+        const nextShellTheme = isDarkThemeId(preset.id) ? 'dark' : 'light';
+        if (isHostManagedTheme) {
+          window.__aexusHostControl?.setTheme(nextShellTheme);
+        }
         onClose();
         void act('settings.set', {
           theme: preset.id,
-          shellTheme: isDarkThemeId(preset.id) ? 'dark' : 'light',
+          shellTheme: nextShellTheme,
           viewAppearance: Object.fromEntries(PRESENTATION_VIEWS.map((v) => [v, { theme: preset.id }])),
         });
         emitAmbientFeedback({ icon: 'color-mode', tone: 'accent', label: uiText('Theme · {0}', [label]) });

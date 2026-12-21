@@ -26,7 +26,8 @@ const STRIPPED_NON_SDK_KEYS = new Set<string>([
 
 /**
  * Isolated environment for script monitors, terminals, and Graphical Workers:
- * strips all Core tokens (`AGENTS_*`, `AEXUS_*`) and all provider/cloud/SCM secrets.
+ * strips all Core tokens (`AGENTS_*`, `AEXUS_*`), ADE/Build host variables
+ * (`AEXUS_ADE_*`, `ADE_*`), and all provider/cloud/SCM secrets.
  */
 export function nativeWorkerEnv(base?: NodeJS.ProcessEnv, sdk = false): NodeJS.ProcessEnv {
   const source = base ? ('PATH' in base ? base : { ...childEnv(), ...base }) : childEnv()

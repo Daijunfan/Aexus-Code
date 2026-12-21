@@ -2,9 +2,18 @@ import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { APP_HOME } from '../../shared/core-paths'
 import type { BotFile } from '../../shared/bot-workers'
 import { isUsingIsolatedTestHome } from './native-host'
+import {
+  defaultImageName,
+  detectImageMimeFromBytes,
+  inferMimeFromFilename,
+  normalizeMimeType,
+} from './transfer-helpers'
 import type { BotTransportMessage } from './transport'
+
+export { defaultImageName, detectImageMimeFromBytes, inferMimeFromFilename, normalizeMimeType }
 
 export const SESSION_EXPIRY_BUFFER_MS = 60_000
 
@@ -66,9 +75,17 @@ export type DotWsFrame = {
     payload?: {
       room_id?: string
       typing?: boolean
+      is_partial?: boolean
+      streaming?: boolean
+      turn_status?: string
+      stream_state?: string
+      message_id?: string
+      delta?: string
+      text?: string
+      author_name?: string
       source?: { role?: string }
       threads?: Array<{ is_active?: boolean; turn_status?: string; stream_state?: string }>
-      message?: DotRawMessage
+      message?: DotRawMessage & { status?: string }
     }
   }
 }
@@ -96,84 +113,6 @@ export function extractDotMessageText(msg: DotRawMessage | undefined | null): st
       .join('')
   }
   return ''
-}
-
-export function inferMimeFromFilename(name?: string): string | undefined {
-  if (!name) return undefined
-  const ext = name.split('.').at(-1)?.toLowerCase()
-  switch (ext) {
-    case 'png':
-      return 'image/png'
-    case 'jpg':
-    case 'jpeg':
-      return 'image/jpeg'
-    case 'gif':
-      return 'image/gif'
-    case 'webp':
-      return 'image/webp'
-    case 'bmp':
-      return 'image/bmp'
-    case 'avif':
-      return 'image/avif'
-    case 'svg':
-      return 'image/svg+xml'
-    case 'pdf':
-      return 'application/pdf'
-    default:
-      return undefined
-  }
-}
-
-export function detectImageMimeFromBytes(bytes: Buffer): string | undefined {
-  if (!bytes || bytes.length < 4) return undefined
-  if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
-    return 'image/png'
-  }
-  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
-    return 'image/jpeg'
-  }
-  if (bytes.length >= 6 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) {
-    return 'image/gif'
-  }
-  if (
-    bytes.length >= 12 &&
-    bytes[0] === 0x52 &&
-    bytes[1] === 0x49 &&
-    bytes[2] === 0x46 &&
-    bytes[3] === 0x46 &&
-    bytes[8] === 0x57 &&
-    bytes[9] === 0x45 &&
-    bytes[10] === 0x42 &&
-    bytes[11] === 0x50
-  ) {
-    return 'image/webp'
-  }
-  if (bytes.length >= 12 && bytes.subarray(4, 8).toString('ascii') === 'ftyp') {
-    const brand = bytes.subarray(8, 12).toString('ascii')
-    if (brand === 'avif' || brand === 'avis') return 'image/avif'
-  }
-  return undefined
-}
-
-export function normalizeMimeType(raw?: string): string | undefined {
-  if (!raw || typeof raw !== 'string') return undefined
-  const clean = raw.split(';')[0]?.trim().toLowerCase()
-  return clean || undefined
-}
-
-export function defaultImageName(mimeType?: string): string {
-  switch (normalizeMimeType(mimeType)) {
-    case 'image/jpeg':
-      return 'image.jpg'
-    case 'image/webp':
-      return 'image.webp'
-    case 'image/gif':
-      return 'image.gif'
-    case 'image/avif':
-      return 'image.avif'
-    default:
-      return 'image.png'
-  }
 }
 
 export function extractDotMessageFiles(msg: DotRawMessage): BotFile[] {
@@ -269,6 +208,64 @@ export function normalizeDotMessage(msg: DotRawMessage, userId?: string): BotTra
     ...(msg.author_name ? { authorName: msg.author_name } : {}),
     ...(msg.request_id ? { requestId: msg.request_id } : {}),
     files,
+  }
+}
+
+export function getDotSessionStorePath(): string {
+  const home = process.env.AEXUS_BOT_HOME?.trim() || APP_HOME
+  return path.join(home, 'dots-session.json')
+}
+
+export function readPersistedDotSession(): DotSession | null {
+  const filePath = getDotSessionStorePath()
+  try {
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Record<string, any>
+    const accessToken = typeof parsed?.accessToken === 'string' ? parsed.accessToken.trim() : ''
+    if (!accessToken) return null
+    const expiresAtMs =
+      typeof parsed?.expiresAtMs === 'number' && Number.isFinite(parsed.expiresAtMs)
+        ? parsed.expiresAtMs
+        : Date.now() + 30 * 60_000
+    if (expiresAtMs <= Date.now() + SESSION_EXPIRY_BUFFER_MS) return null
+    return {
+      accessToken,
+      ...(typeof parsed?.userId === 'string' && parsed.userId.trim() ? { userId: parsed.userId.trim() } : {}),
+      ...(typeof parsed?.accountId === 'string' && parsed.accountId.trim() ? { accountId: parsed.accountId.trim() } : {}),
+      expiresAtMs,
+    }
+  } catch {
+    return null
+  }
+}
+
+export function savePersistedDotSession(session: DotSession): void {
+  const accessToken = session.accessToken?.trim()
+  if (!accessToken) throw new Error('Cannot save empty Dot session token.')
+  const filePath = getDotSessionStorePath()
+  fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 })
+  const payload = {
+    accessToken,
+    ...(session.userId ? { userId: session.userId } : {}),
+    ...(session.accountId ? { accountId: session.accountId } : {}),
+    expiresAtMs: session.expiresAtMs,
+    updatedAt: new Date().toISOString(),
+  }
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`
+  fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2) + '\n', { mode: 0o600 })
+  fs.chmodSync(tmpPath, 0o600)
+  fs.renameSync(tmpPath, filePath)
+  try {
+    fs.chmodSync(filePath, 0o600)
+  } catch {
+    // Best-effort permission hardening.
+  }
+}
+
+export function clearPersistedDotSession(): void {
+  try {
+    fs.rmSync(getDotSessionStorePath(), { force: true })
+  } catch {
+    // Ignore missing file.
   }
 }
 

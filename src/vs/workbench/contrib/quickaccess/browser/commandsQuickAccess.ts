@@ -15,9 +15,10 @@ import { IEditor } from '../../../../editor/common/editorCommon.js';
 import { AbstractEditorCommandsQuickAccessProvider } from '../../../../editor/contrib/quickAccess/browser/commandsQuickAccess.js';
 import { localize, localize2 } from '../../../../nls.js';
 import { isLocalizedString } from '../../../../platform/action/common/action.js';
-import { Action2, IMenuService, MenuId, MenuItemAction, SubmenuItemAction } from '../../../../platform/actions/common/actions.js';
+import { Action2, IMenuService, MenuId, MenuItemAction, MenuRegistry, SubmenuItemAction } from '../../../../platform/actions/common/actions.js';
 import { ICommandService } from '../../../../platform/commands/common/commands.js';
 import { IConfigurationChangeEvent, IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
+import { IContextKeyService } from '../../../../platform/contextkey/common/contextkey.js';
 import { IDialogService } from '../../../../platform/dialogs/common/dialogs.js';
 import { IInstantiationService, ServicesAccessor } from '../../../../platform/instantiation/common/instantiation.js';
 import { IKeybindingService } from '../../../../platform/keybinding/common/keybinding.js';
@@ -36,6 +37,7 @@ import { IEditorService } from '../../../services/editor/common/editorService.js
 import { IExtensionService } from '../../../services/extensions/common/extensions.js';
 import { createKeybindingCommandQuery } from '../../../services/preferences/browser/keybindingsEditorModel.js';
 import { IPreferencesService } from '../../../services/preferences/common/preferences.js';
+import { AexusWorkViewContext, workViewGlobalCommands } from '../../../services/workView/common/workView.js';
 import { CHAT_OPEN_ACTION_ID } from '../../chat/browser/actions/chatActions.js';
 import { ASK_QUICK_QUESTION_ACTION_ID } from '../../chat/browser/actions/chatQuickInputActions.js';
 import { IChatAgentService } from '../../chat/common/participants/chatAgents.js';
@@ -289,7 +291,26 @@ export class ShowAllCommandsAction extends Action2 {
 	}
 
 	async run(accessor: ServicesAccessor): Promise<void> {
-		accessor.get(IQuickInputService).quickAccess.show(CommandsQuickAccessProvider.PREFIX);
+		const input = accessor.get(IQuickInputService);
+		const context = accessor.get(IContextKeyService);
+		if (!AexusWorkViewContext.getValue(context)) {
+			input.quickAccess.show(CommandsQuickAccessProvider.PREFIX);
+			return;
+		}
+
+		// Keep Build commands, command history and file search out of Work.
+		const commands = accessor.get(ICommandService);
+		const keys = accessor.get(IKeybindingService);
+		const items = [...workViewGlobalCommands].flatMap(id => {
+			const command = MenuRegistry.getCommand(id);
+			return command && id !== ShowAllCommandsAction.ID && (!command.precondition || context.contextMatchesRules(command.precondition))
+				? [{ id, label: MenuItemAction.label(command), keybinding: keys.lookupKeybinding(id) }]
+				: [];
+		});
+		const pick = await input.pick(items, { placeHolder: localize('workWindowCommands', "Choose a window command") });
+		if (pick) {
+			await commands.executeCommand(pick.id);
+		}
 	}
 }
 

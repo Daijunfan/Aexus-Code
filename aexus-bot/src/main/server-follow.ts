@@ -1,9 +1,8 @@
-// Follow-stream socket multiplexers (`session.follow`, `chats.follow`, `bot.follow`)
+// Follow-stream socket multiplexers (`session.follow`, `bot.follow`)
 // and private direct-message send orchestration (`direct.send`) extracted from `server.ts`.
 import { randomUUID } from 'node:crypto'
 import type { Socket } from 'node:net'
 import type { ChannelPost } from '../shared/channels'
-import type { ChatsStreamEvent } from '../shared/chats'
 import type { RequestContext } from '../shared/management'
 import { attachmentPaths } from '../shared/message-attachments'
 import type { Request } from '../shared/protocol'
@@ -16,7 +15,6 @@ import { botRequest } from './bot-workers'
 import { ensureChannelContent, loadChannelMessage, loadChannelPost } from './channel-content'
 import { grantEphemeralChannelEntryAccess } from './channel-content-policy'
 import { liveChannelPost, projectChannelPost } from './channel-store'
-import { getChatsFollowSnapshot } from './chats'
 import {
   directDelivery,
   directReply,
@@ -49,10 +47,6 @@ import { transcriptItemsReadOnly } from './transcripts'
 const following = new Map<Socket, string>()
 const followerContexts = new Map<Socket, RequestContext>()
 const followerActivity = new Map<Socket, () => void>()
-const chatsFollowers = new Map<
-  Socket,
-  { runId?: string; activeRunId?: string; characterId?: string; context: RequestContext }
->()
 const botFollowers = new Map<Socket, { botId: string; context: RequestContext }>()
 
 /** Followers that want every engine event, not just the rendered transcript. */
@@ -76,48 +70,15 @@ export function dropFollowerSocket(sock: Socket): void {
   following.delete(sock)
   followerContexts.delete(sock)
   rawFollowers.delete(sock)
-  chatsFollowers.delete(sock)
   botFollowers.delete(sock)
 }
 
 export function isFollowCommand(cmd: string): boolean {
-  return cmd === 'session.follow' || cmd === 'chats.follow' || cmd === 'bot.follow'
+  return cmd === 'session.follow' || cmd === 'bot.follow'
 }
 
-/** Deliver an event exclusively to CLI `session.follow`, `chats.follow`, and `bot.follow` socket subscribers. */
+/** Deliver an event exclusively to CLI `session.follow` and `bot.follow` socket subscribers. */
 export function publishFollowerEvent(channel: string, payload: unknown): void {
-  if (channel === 'chats:stream' && chatsFollowers.size > 0) {
-    const p = payload as ChatsStreamEvent
-    for (const [sock, sub] of chatsFollowers) {
-      if (!sock.writable) continue
-      try {
-        authorize('chats.follow', {}, undefined, sub.context)
-      } catch {
-        sock.end(protocolJson({ type: 'done', error: 'Access revoked' }) + '\n')
-        chatsFollowers.delete(sock)
-        continue
-      }
-      const matchRunId = sub.runId ?? sub.activeRunId
-      if (matchRunId && p?.runId !== matchRunId) continue
-      if (sub.characterId && p?.characterId && p.characterId !== sub.characterId && p.event !== 'complete') continue
-      if (sub.characterId && !sub.runId && p?.event === 'complete') {
-        sock.end(protocolJson({ type: 'done' }) + '\n')
-        chatsFollowers.delete(sock)
-        continue
-      }
-      sock.write(protocolJson({ type: 'event', channel, payload }) + '\n')
-      const finishedRun = p?.event === 'complete' && (!sub.runId || p.runId === sub.runId)
-      const finishedChar =
-        Boolean(sub.characterId) &&
-        !sub.runId &&
-        p?.characterId === sub.characterId &&
-        (p.event === 'done' || p.event === 'error')
-      if (finishedRun || finishedChar) {
-        sock.end(protocolJson({ type: 'done' }) + '\n')
-        chatsFollowers.delete(sock)
-      }
-    }
-  }
   if (channel === 'bot:stream' && botFollowers.size > 0) {
     const p = payload as { botId?: string; kind?: string }
     for (const [sock, sub] of botFollowers) {
@@ -218,39 +179,6 @@ export async function handleFollowSocketCommand(
       }) + '\n',
     )
     if (!info.busy) sock.end(protocolJson({ type: 'done' }) + '\n')
-    return
-  }
-
-  if (req.cmd === 'chats.follow') {
-    const followArgs = { ...(req.args ?? {}) } as Record<string, any>
-    try {
-      authorize('chats.follow', followArgs, undefined, caller)
-      validateApiArguments('chats.follow', followArgs)
-    } catch (error) {
-      endFollowError(sock, error)
-      return
-    }
-    try {
-      const snapshot = await getChatsFollowSnapshot({
-        runId: typeof followArgs.runId === 'string' ? followArgs.runId : undefined,
-        characterId: typeof followArgs.characterId === 'string' ? followArgs.characterId : undefined,
-      })
-      if (!sock.writable) return
-      sock.write(protocolJson({ ok: true, data: snapshot }) + '\n')
-      if (!snapshot.active) {
-        sock.end(protocolJson({ type: 'done' }) + '\n')
-        return
-      }
-      const explicitRunId = typeof followArgs.runId === 'string' ? followArgs.runId : undefined
-      chatsFollowers.set(sock, {
-        runId: explicitRunId,
-        activeRunId: snapshot.following.runId,
-        characterId: typeof followArgs.characterId === 'string' ? followArgs.characterId : undefined,
-        context: caller,
-      })
-    } catch (error) {
-      endFollowError(sock, error)
-    }
     return
   }
 

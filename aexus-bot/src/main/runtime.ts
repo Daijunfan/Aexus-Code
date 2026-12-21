@@ -1,4 +1,3 @@
-import { startChatsRuntime, stopChatsRuntime } from './chats'
 import {closeConversationDownloads} from './conversation-attachments'
 import {closeWorkspacePdfs} from './workspace-pdf'
 import {startGroupRetention,stopGroupRetention} from './group-history'
@@ -8,7 +7,7 @@ import {startScriptMonitors,stopScriptMonitors} from './script-monitors'
 import {startScheduler,stopScheduler,reconcileSchedules,wakeScheduler,notifyScheduleEvent,notifySessionSchedule} from './scheduler/service'
 import {catalogReadOnly as chatStoredGroupsReadOnly,chatMessageIndex,flushAllPendingChatGroups} from './chat-group-store'
 import {startBotWorkers,stopBotWorkers} from './bot-workers'
-import {stopBotRuntime} from './bot-bridge/bot-runtime'
+import {startBotRuntime,stopBotRuntime} from './bot-bridge/bot-runtime'
 import {ensureChannelContent} from './channel-content'
 import {channelStorageSettings,closeChannelStorageTransport} from './channel-storage-transport'
 import {closeChannelStoragePool} from './channel-storage'
@@ -547,7 +546,7 @@ export function startRuntime(
     serverListening = true
     resolveServerListening?.()
     if (stoppingRuntime) return
-    if(channelStorageSettings())void ensureChannelContent().catch(error=>console.error('[Channel storage]',error.message));startInitializations();startScheduler(broadcast);startQuestions(broadcast);startBotWorkers();void startChatsRuntime(publishEvent).catch(error=>console.error('[Web conversations]',error));startScriptMonitors(notifyScheduleEvent,()=>{reconcileSchedules(false);publishEvent('monitor:changed',{})});startConversationNotices(broadcast);startGroupRetention()
+    if(channelStorageSettings())void ensureChannelContent().catch(error=>console.error('[Channel storage]',error.message));startInitializations();startScheduler(broadcast);startQuestions(broadcast);startBotWorkers();void startBotRuntime().catch(error=>console.error('[Bot runtime]',error));startScriptMonitors(notifyScheduleEvent,()=>{reconcileSchedules(false);publishEvent('monitor:changed',{})});startConversationNotices(broadcast);startGroupRetention()
   })
   return async (saved?:()=>void) => {
     stoppingRuntime = true
@@ -573,7 +572,7 @@ export function startRuntime(
       storeFrameTimer = undefined
     }
     pendingStoreEvent = undefined
-    const producers=[stopBotWorkers(),stopChatsRuntime().finally(stopBotRuntime),stopScriptMonitors(),stopInitializations(),stopScheduler()]
+    const producers=[stopBotWorkers(),stopBotRuntime(),stopScriptMonitors(),stopInitializations(),stopScheduler()]
     await Promise.all([...producers,closeWorkers(),closeAll(),closeTerminals()])
     // A producer already inside a dispatch may have opened a session while the
     // first close was in flight. No producers remain after the drain above.

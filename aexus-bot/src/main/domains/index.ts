@@ -14,9 +14,7 @@ let registered = false
  * Register every modular Core domain once.
  * Adding a new capability domain only requires a new module here + its shared schema.
  */
-import {chatsDomain} from './chats'
 export function registerAllDomains(): void {
-  registerDomain(chatsDomain)
   if (registered) return
   registered = true
   registerDomain(visualGovernanceDomain)

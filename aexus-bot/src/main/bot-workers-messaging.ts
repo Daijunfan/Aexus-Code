@@ -11,12 +11,12 @@ import { getBotRuntime } from './bot-bridge/bot-runtime'
 import {
   isNativeBotTransportReady, prepareRemote, remoteRead, remoteSend, remoteUpload,
 } from './bot-bridge/client'
-import { CHROME_RELAY_AUTH_REQUIRED, isChromeRelayAuthRequiredError } from './bot-bridge/relay-protocol'
 import {
-  activeSendingEntryIds, botGroup, connect, emitBotStream, flights, mutateBotGroup,
+  activeSendingEntryIds, botGroup, classifyBotAuthError, connect, emitBotStream, flights, mutateBotGroup,
   recentlyStoppedBots, rememberOutgoingBotRequest, requireBot, saveBotMessages,
   syncMessages, watches, withBotMessageLock,
 } from './bot-workers-watches'
+import { emitCoreEvent } from './core-events'
 import { advanceGroupRead, messages, messagesReadOnly } from './chat-group-store'
 import { conversationFileEndpoint } from './conversation-workspaces'
 import { workspaceFiles } from './files'
@@ -166,9 +166,26 @@ export async function sendBotMessage(args: Record<string, any>, internalOpts?: {
           if (fastTimer) clearTimeout(fastTimer)
         }
       }
-    } else {
+    } else if (g.bot!.browserUrl && g.bot!.transport === 'chrome_extension') {
       await prepareRemote(g.bot!)
       await connect(id)
+    } else {
+      const authErr = Object.assign(
+        Error(
+          g.bot!.provider === 'grok'
+            ? 'Grok Bot native session is not signed in. Sign in to send messages.'
+            : 'OpenAI Dot native session is unavailable or expired. Sign in via Codex or https://chatgpt.com.',
+        ),
+        { code: 'BOT_AUTH_REQUIRED', status: 401 },
+      )
+      mutateBotGroup(id, (grp) => {
+        grp.bot!.connection = 'error'
+        grp.bot!.error = authErr.message
+        grp.bot!.issue = { code: 'BOT_AUTH_REQUIRED', message: authErr.message, at: Date.now() }
+      })
+      emitCoreEvent({ channel: 'bot:changed', payload: { kind: 'auth', botId: id, provider: g.bot!.provider, state: 'error', at: Date.now() } })
+      emitBotStream({ botId: id, kind: 'error', status: 'BOT_AUTH_REQUIRED', error: authErr.message, timestamp: Date.now() })
+      throw authErr
     }
     const requestId = randomUUID()
     const attachmentSources = [...images.map((p) => ({ p, kind: 'image' as const })), ...files.map((p) => ({ p, kind: 'file' as const }))]
@@ -234,26 +251,31 @@ export async function sendBotMessage(args: Record<string, any>, internalOpts?: {
       return { message: saved, sent: true, status: 'accepted', directMessageId: saved.id, clientMessageId: key }
     } catch (error) {
       activeSendingEntryIds.delete(entry.id)
-      const isAuthErr = isChromeRelayAuthRequiredError(error)
-      if (isAuthErr && error instanceof Error) Object.assign(error, { code: CHROME_RELAY_AUTH_REQUIRED })
+      const authInfo = classifyBotAuthError(error)
+      if (authInfo.isAuth && error instanceof Error && authInfo.code) {
+        Object.assign(error, { code: authInfo.code })
+      }
       if (botGroup(id)) {
         await withBotMessageLock(id, () => {
           if (!botGroup(id)) return
           const current = messages(id), saved = current.find((m) => m.id === entry.id)
           if (saved) {
-            saved.bot = { ...saved.bot!, delivery: 'uncertain', error: (error as Error).message }
+            saved.bot = { ...saved.bot!, delivery: 'uncertain', error: authInfo.message }
             saveBotMessages(id, current, saved)
           }
-          if (isAuthErr) {
+          if (authInfo.isAuth && authInfo.code) {
             mutateBotGroup(id, (grp) => {
               grp.bot!.connection = 'error'
-              grp.bot!.error = (error as Error).message
-              grp.bot!.issue = { code: CHROME_RELAY_AUTH_REQUIRED, message: (error as Error).message, at: Date.now() }
+              grp.bot!.error = authInfo.message
+              grp.bot!.issue = { code: authInfo.code!, message: authInfo.message, at: Date.now() }
             })
           }
         })
+        if (authInfo.isAuth) {
+          emitCoreEvent({ channel: 'bot:changed', payload: { kind: 'auth', botId: id, state: 'error', at: Date.now() } })
+        }
       }
-      emitBotStream({ botId: id, kind: 'error', ...(isAuthErr ? { status: CHROME_RELAY_AUTH_REQUIRED } : {}), error: (error as Error).message, timestamp: Date.now() })
+      emitBotStream({ botId: id, kind: 'error', ...(authInfo.isAuth && authInfo.code ? { status: authInfo.code } : {}), error: authInfo.message, timestamp: Date.now() })
       throw error
     } finally {
       activeSendingEntryIds.delete(entry.id)

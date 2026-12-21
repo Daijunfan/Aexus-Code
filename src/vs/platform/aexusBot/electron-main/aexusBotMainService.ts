@@ -38,6 +38,8 @@ export class AexusBotMainService extends Disposable implements IAexusBotMainServ
 	readonly onDidChangeStatus = this.changes.event;
 	private readonly _onDidDownload = this._register(new Emitter<IAexusBotDownloadEvent>());
 	readonly onDidDownload = this._onDidDownload.event;
+	private readonly _onDidRequestTheme = this._register(new Emitter<'light' | 'dark'>());
+	readonly onDidRequestTheme = this._onDidRequestTheme.event;
 	private status: IAexusBotStatus = { state: 'stopped' };
 	private readonly home = resolve(process.env.AEXUS_BOT_HOME || join(homedir(), '.aexus-bot'));
 	private child?: ChildProcess;
@@ -63,28 +65,20 @@ export class AexusBotMainService extends Disposable implements IAexusBotMainServ
 		return status;
 	}
 
-	async #runtime(signal: AbortSignal, owner?: number): Promise<IAexusBotStatus | undefined> {
-		let candidate: IAexusBotStatus | undefined;
+	async #findServer(owner?: number): Promise<IAexusBotStatus | undefined> {
 		try {
 			const { pid, port } = JSON.parse(await fs.readFile(join(this.home, 'web-runtime.json'), 'utf8'));
-			candidate = endpoint(port);
+			const candidate = endpoint(port);
 			if (!candidate || !Number.isInteger(pid) || pid <= 0 || (owner && pid !== owner)) {
 				return undefined;
 			}
 			process.kill(pid, 0);
+			const health = await fetch(`${candidate.url}/api/health`, { signal: AbortSignal.timeout(500), redirect: 'error' });
+			await health.body?.cancel();
+			return health.status === 200 ? candidate : undefined;
 		} catch {
 			return undefined;
 		}
-		const health = await fetch(`${candidate.url}/api/health`, { signal, redirect: 'error' });
-		await health.body?.cancel();
-		if (health.status !== 200) {
-			throw new Error('Aexus Bot health check failed');
-		}
-		return candidate;
-	}
-
-	#findServer(owner?: number): Promise<IAexusBotStatus | undefined> {
-		return this.#runtime(AbortSignal.timeout(500), owner).catch(() => undefined);
 	}
 
 	ensureStarted(): Promise<IAexusBotStatus> {
@@ -116,7 +110,7 @@ export class AexusBotMainService extends Disposable implements IAexusBotMainServ
 
 		const env = { ...process.env };
 		for (const name of Object.keys(env)) {
-			if (/^(VSCODE_|NODE_CHANNEL_)/i.test(name)) {
+			if (/^(VSCODE_|NODE_CHANNEL_|AEXUS_ADE_|ADE_)/i.test(name)) {
 				delete env[name];
 			}
 		}
@@ -141,9 +135,11 @@ export class AexusBotMainService extends Disposable implements IAexusBotMainServ
 		let ready: IAexusBotStatus | undefined;
 		let failure: string | undefined;
 		child.on('error', error => { failure = error.message; this.logService.error('[aexusBot]', error); });
-		child.on('message', (message: { type: string; port: number }) => {
+		child.on('message', (message: { type: 'aexus-bot:ready'; port: number } | { type: 'aexus-bot:theme'; theme: unknown }) => {
 			if (message?.type === 'aexus-bot:ready') {
 				ready = endpoint(message.port);
+			} else if (message?.type === 'aexus-bot:theme' && (message.theme === 'light' || message.theme === 'dark')) {
+				this._onDidRequestTheme.fire(message.theme);
 			}
 		});
 		child.once('close', code => {
@@ -183,20 +179,13 @@ export class AexusBotMainService extends Disposable implements IAexusBotMainServ
 		throw new Error(failure);
 	}
 
-	async #post(origin: string, action: 'login' | 'rpc', signal: AbortSignal): Promise<Response> {
-		const token = (await fs.readFile(join(this.home, 'control.token'), 'utf8')).trim();
-		const headers: Record<string, string> = { Origin: origin, 'Content-Type': 'application/json' };
-		if (action === 'rpc') {
-			headers.Authorization = `Bearer ${token}`;
-		}
-		return fetch(`${origin}/api/${action}`, {
-			method: 'POST', signal, redirect: 'error', headers,
-			body: JSON.stringify(action === 'login' ? { token } : { cmd: 'session.list', args: { live: true } })
-		});
-	}
-
 	async #login(session: Electron.Session, origin: string): Promise<void> {
-		const response = await this.#post(origin, 'login', AbortSignal.timeout(5000));
+		const token = (await fs.readFile(join(this.home, 'control.token'), 'utf8')).trim();
+		const response = await fetch(`${origin}/api/login`, {
+			method: 'POST', signal: AbortSignal.timeout(5000), redirect: 'error',
+			headers: { Origin: origin, 'Content-Type': 'application/json' },
+			body: JSON.stringify({ token })
+		});
 		await response.body?.cancel();
 		const value = response.headers.get('set-cookie')?.match(/(?:^|,\s*)aexus_bot_session=([^;]+)/)?.[1];
 		if (!response.ok || !value) {
@@ -305,37 +294,6 @@ export class AexusBotMainService extends Disposable implements IAexusBotMainServ
 		view.webContents.setZoomFactor(state.zoomFactor);
 		await view.webContents.executeJavaScript(`window.__aexusHostControl?.setTheme(${JSON.stringify(state.theme)}); window.__aexusHostControl?.setVisible(${!!state.visible})`)
 			.catch(error => this.logService.debug('[aexusBot] Work view navigating', error));
-	}
-
-	async #activeTurns(): Promise<boolean> {
-		const signal = AbortSignal.timeout(500);
-		const origin = this.child ? this.status.url : (await this.#runtime(signal))?.url;
-		if (!origin) {
-			return false;
-		}
-		const response = await this.#post(origin, 'rpc', signal);
-		const result = await response.json() as { ok: boolean; data: { busy: boolean }[] };
-		if (!response.ok || !result.ok) {
-			throw new Error('Aexus Bot session query failed');
-		}
-		return result.data.some(session => session.busy);
-	}
-
-	async getWorkBlockers(browserViewId?: string): Promise<readonly string[]> {
-		const contents = browserViewId ? this.browserViews.tryGetBrowserView(browserViewId)?.getWebContentsView().webContents : undefined;
-		const draft = contents && !contents.isDestroyed() ? contents.executeJavaScript('!!window.__aexusHostControl?.getStatus()?.dirty') : Promise.resolve(false);
-		const [active, dirty] = await Promise.all([this.#activeTurns(), draft].map(probe => raceTimeout(probe, 500).catch(() => undefined)));
-		const blockers: string[] = [];
-		if (active) {
-			blockers.push('work-view-active');
-		}
-		if (dirty) {
-			blockers.push('work-view-draft');
-		}
-		if (active === undefined || dirty === undefined) {
-			blockers.push('work-view-unavailable');
-		}
-		return blockers;
 	}
 
 	async restart(): Promise<IAexusBotStatus> {

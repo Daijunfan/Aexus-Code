@@ -30,10 +30,10 @@ export interface IAexusBotMainService {
 	readonly _serviceBrand: undefined;
 	readonly onDidChangeStatus: Event<IAexusBotStatus>;
 	readonly onDidDownload: Event<IAexusBotDownloadEvent>;
+	readonly onDidRequestTheme: Event<'light' | 'dark'>;
 	ensureStarted(): Promise<IAexusBotStatus>;
 	restart(): Promise<IAexusBotStatus>;
 	authenticateWorkView(browserViewId: string): Promise<IAexusBotStatus>;
 	syncWorkView(browserViewId: string, state: IAexusBotWorkViewSync): Promise<void>;
-	getWorkBlockers(browserViewId?: string): Promise<readonly string[]>;
 	shutdown(): Promise<void>;
 }

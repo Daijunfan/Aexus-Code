@@ -118,7 +118,6 @@ suite('Installed plugin picker', () => {
 			onDidExecuteCommand: Event.None,
 			executeCommand: async <T>(id: string): Promise<T> => {
 				commands.push(id);
-				if (id === 'workbench.action.aexus.switchToBuild') { work.set(false); }
 				return undefined as T;
 			},
 		});
@@ -149,17 +148,15 @@ suite('Installed plugin picker', () => {
 		};
 	}
 
-	test('shows workspace actions first and keeps Work active on Escape', async () => {
+	test('shows workspace actions first and does nothing on Escape', async () => {
 		const subject = setup([extension('test.panel')]);
-		subject.work.set(true);
 		await subject.run();
 		assert.deepStrictEqual(subject.items.map(item => item.label), ['Switch to Light Theme', 'Manage Cloud Hosts', 'Plugins', 'test.panel']);
 		assert.strictEqual(subject.items[2].type, 'separator');
 		assert.deepStrictEqual(subject.commands, []);
-		assert.strictEqual(subject.work.get(), true);
 	});
 
-	test('changes theme inside Work and switches to Build before managing hosts or opening plugins', async () => {
+	test('picker selections never switch the active workspace view', async () => {
 		const theme = setup([], 'toggleTheme');
 		theme.work.set(true);
 		await theme.run();
@@ -169,12 +166,14 @@ suite('Installed plugin picker', () => {
 		const hosts = setup([], 'manageCloudHosts');
 		hosts.work.set(true);
 		await hosts.run();
-		assert.deepStrictEqual(hosts.commands, ['workbench.action.aexus.switchToBuild', 'workbench.action.aexusCloudHosts.manage']);
+		assert.deepStrictEqual(hosts.commands, ['workbench.action.aexusCloudHosts.manage']);
+		assert.strictEqual(hosts.work.get(), true);
 
 		const plugin = setup([extension('test.panel')], 'test.panel');
 		plugin.work.set(true);
 		await plugin.run();
-		assert.deepStrictEqual(plugin.commands, ['workbench.action.aexus.switchToBuild']);
+		assert.deepStrictEqual(plugin.commands, []);
+		assert.strictEqual(plugin.work.get(), true);
 		assert.deepStrictEqual(plugin.opened, ['details:test.panel']);
 	});
 
@@ -1158,16 +1157,32 @@ suite('IDE Pure-Native Cloud Sessions panel', () => {
 		assert.strictEqual(auxHidden, false);
 		assert.strictEqual(activeAuxId, IDE_SESSIONS_CONTAINER_ID);
 
+		const viewContainer = Registry.as<IViewContainersRegistry>(Extensions.ViewContainersRegistry).get(IDE_SESSIONS_CONTAINER_ID);
+		assert.ok(viewContainer && ThemeIcon.isThemeIcon(viewContainer.icon) && ThemeIcon.isEqual(viewContainer.icon, IDE_AGENT_ENGINE_ICON));
+	});
+
+	test('leading titlebar actions respect the Build mode and disappear in Work', () => {
+		const instantiation = workbenchInstantiationService(undefined, store);
 		const titleBarItems = MenuRegistry.getMenuItems(MenuId.TitleBar).filter(isIMenuItem);
 		assert.ok(!titleBarItems.some(entry => entry.command.id === IDE_OPEN_SESSIONS_COMMAND_ID));
 		const docs = titleBarItems.find(entry => entry.command.id === 'aexus.agentEngines.secretaryDocs');
 		const plugins = titleBarItems.find(entry => entry.command.id === 'workbench.action.aexus.showPlugins');
 		assert.ok(docs && plugins);
 		assert.strictEqual(docs.group, TitleBarLeadingActionsGroup);
+		assert.strictEqual(plugins.group, TitleBarLeadingActionsGroup);
+		const context = store.add(instantiation.createInstance(ContextKeyService));
+		const modeKey = WorkbenchModeContext.bindTo(context);
+		const work = AexusWorkViewContext.bindTo(context);
+		const visible = () => [docs, plugins].map(item => context.contextMatchesRules(item.when));
+		modeKey.set('ide');
+		assert.deepStrictEqual(visible(), [true, true]);
+		work.set(true);
+		assert.deepStrictEqual(visible(), [false, false]);
+		work.set(false);
+		modeKey.set('ade');
+		assert.deepStrictEqual(visible(), [false, true]);
 		assert.ok((docs.order ?? 0) < (plugins.order ?? 0));
 		assert.ok(ThemeIcon.isThemeIcon(docs.command.icon) && ThemeIcon.isEqual(docs.command.icon, Codicon.book));
-		const viewContainer = Registry.as<IViewContainersRegistry>(Extensions.ViewContainersRegistry).get(IDE_SESSIONS_CONTAINER_ID);
-		assert.ok(viewContainer && ThemeIcon.isThemeIcon(viewContainer.icon) && ThemeIcon.isEqual(viewContainer.icon, IDE_AGENT_ENGINE_ICON));
 	});
 
 	test('supports both Local & Cloud folders, adding existing/attached sessions, creating new sessions, and launching installed Coding Agent extensions from the right Agent button', async () => {

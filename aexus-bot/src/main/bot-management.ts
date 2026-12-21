@@ -138,8 +138,11 @@ async function previousMutation(provider:BotProvider,requestId:string,parameters
  if(previous.state==='complete')return {result:previous.result}
  let result:unknown
  // Grok assigns the requested UUID; Dot allocates an unrelated identity and must never be matched by name.
- if(provider==='grok'&&(parameters.command==='bot.native-create'||parameters.command==='bot.control'&&parameters.action==='duplicate')){
-  try{result=(await directory(provider,true)).items.find(item=>item.nativeId===requestId)}catch{}
+ if(provider==='grok'&&(parameters.command==='bot.native-create'||parameters.command==='bot.create'||parameters.command==='bot.group-create'||parameters.command==='bot.control'&&parameters.action==='duplicate')){
+  try{
+   const found=(await directory(provider,true)).items.find(item=>item.nativeId===requestId)
+   if(found)result=(parameters.command==='bot.create'||parameters.command==='bot.group-create')?await deps.connect(found):found
+  }catch{}
  }else if(parameters.command==='bot.native-delete'&&previous.target){
   let remaining:SavedCatalog|undefined
   try{remaining=await directory(provider,true)}catch{}
@@ -159,6 +162,48 @@ async function previousMutation(provider:BotProvider,requestId:string,parameters
 export async function manageBotRequest(command:string,args:Record<string,any>,deps:Dependencies):Promise<any>{
  requireAppAdministrator()
  if(command==='bot.catalog')return catalog(deps)
+ if(command==='bot.create'||command==='bot.group-create'){
+  const connections=deps.connections()
+  if(typeof args.name!=='string'||!args.name.trim()||args.name.length>80||typeof args.clientRequestId!=='string'||!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(args.clientRequestId)){
+   throw Error('Provide a name and stable UUID clientRequestId')
+  }
+  const kind=command==='bot.group-create'?'group':'private'
+  let members:string[]=[]
+  if(command==='bot.group-create'){
+   const rawMembers=Array.isArray(args.members)?args.members:[]
+   if(!rawMembers.length||rawMembers.length>50)throw Error('Choose 1–50 Grok bots')
+   const available=await directory('grok').catch(()=>null)
+   members=rawMembers.map((id:string)=>{
+    const local=connections.find(c=>!c.removed&&c.id===id)
+    if(local){
+     if(local.bot?.provider!=='grok'||local.bot.kind!=='private')throw Error('Choose native Grok bots')
+     return local.bot.nativeId||local.bot.remoteId
+    }
+    const remoteMatch=available?.items.find(b=>b.kind==='private'&&(b.nativeId===id||b.messagingId===id))
+    if(remoteMatch)return remoteMatch.nativeId
+    throw Error('Choose native Grok bots')
+   })
+  }
+  const params={command,name:args.name.trim(),description:args.description??'',members:kind==='group'?members:null}
+  const previous=await previousMutation('grok',args.clientRequestId,params,deps)
+  if(previous){
+   const prevGroup=previous.result as ChatGroup
+   const live=connections.find(c=>c.id===prevGroup?.id)
+   if(live?.removed)throw Error('This bot was removed; use bot.restore to reconnect it')
+   if(live)return live
+  }
+  const account=await nativeAccountKeyAsync('grok')
+  const group=await durable('grok',args.clientRequestId,params,async()=>{
+   let existing:NativeBotProfile|undefined
+   try{existing=(await directory('grok',true)).items.find(b=>b.nativeId===args.clientRequestId||b.messagingId===args.clientRequestId)}catch{}
+   if(existing&&(existing.name!==args.name.trim()||existing.kind!==kind)){
+    throw Error('This remote creation identity belongs to another native conversation')
+   }
+   const created=existing??(await createNativeProfile('grok',{name:args.name.trim(),description:args.description??'',kind,members,requestId:args.clientRequestId}))
+   return await deps.connect(created)
+  })
+  return refreshAfterMutation('grok',account,group)
+ }
  const provider=args.provider as BotProvider
  if(command==='bot.native-create'){
   const previous=await previousMutation(provider,args.clientRequestId,{command,...args},deps);if(previous)return previous.result

@@ -14,37 +14,19 @@ export interface AgentChildIdentity {
 	readonly sessionId?: string;
 }
 
-const STRIPPED_ADE_ENV_KEYS: readonly string[] = [
+const strippedKeys = new Set([
 	'ADE_AGENT_TOKEN',
-	'ADE_CONTROL_SOCKET',
-	'ADE_CONTROL_ENDPOINT',
-	'ADE_CONTROL_BRIDGE_FILE',
 	'ADE_REMOTE_CLI_BIN_DIR',
 	'ADE_INVOKED_CMD',
 	'ADE_CLI_CMD',
-	'AEXUS_ADE_TOKEN',
-	'AEXUS_ADE_SESSION_TOKEN',
-	'AEXUS_ADE_SOCKET',
-	'AEXUS_ADE_TCP_PORT',
-	'AEXUS_ADE_CONTROL_FILE',
-	'AEXUS_ADE_CALLER',
-	'AEXUS_ADE_WINDOW_ID',
-	'AEXUS_ADE_WINDOW_KEY',
-	'AEXUS_ADE_AGENTS_DIST_DIR',
-	'AEXUS_ADE_AGENT_AUTH_FILE',
-	'AEXUS_ADE_REMOTE_BRIDGE_SOCKET',
-	'AEXUS_ADE_REMOTE_BRIDGE_PORT',
-	'AEXUS_ADE_REMOTE_BRIDGE_FILE',
-];
-
-
-const STRIPPED_ADE_ENV_UPPER = new Set(STRIPPED_ADE_ENV_KEYS.map(k => k.toUpperCase()));
+	'AGENTS_SOCKET',
+]);
 
 export function stripAdeControlEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
 	const out: NodeJS.ProcessEnv = { ...baseEnv };
 	for (const key of Object.keys(out)) {
 		const upper = key.toUpperCase();
-		if (STRIPPED_ADE_ENV_UPPER.has(upper) || upper.startsWith('AEXUS_ADE_') || upper.startsWith('ADE_CONTROL_') || upper === 'ADE_AGENT_TOKEN') {
+		if (strippedKeys.has(upper) || upper.startsWith('AEXUS_ADE_') || upper.startsWith('ADE_CONTROL_') || upper.startsWith('AEXUS_BOT_')) {
 			delete out[key];
 		}
 	}

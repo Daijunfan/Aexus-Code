@@ -33,7 +33,7 @@ import { IStorageService, StorageScope, StorageTarget } from '../../../../platfo
 import { isDark } from '../../../../platform/theme/common/theme.js';
 import { IThemeService } from '../../../../platform/theme/common/themeService.js';
 import { AEXUS_TOGGLE_COLOR_THEME_COMMAND_ID, createAexusThemeToggleIconSvg } from '../../../browser/parts/titlebar/aexusThemeToggle.js';
-import { AexusWorkViewContext } from '../../../services/workView/common/workView.js';
+import { AexusBuildViewContext } from '../../../services/workView/common/workView.js';
 import { DEFAULT_AUXILIARYBAR_WIDTH } from '../../../browser/parts/auxiliarybar/auxiliaryBarPart.js';
 import { ViewPaneContainer } from '../../../browser/parts/views/viewPaneContainer.js';
 import { adeBi } from '../../ade/common/adeLocalization.js';
@@ -1243,7 +1243,7 @@ registerAction2(class ShowPluginsAction extends Action2 {
 			icon: Codicon.extensions,
 			f1: true,
 			menu: [
-				{ id: MenuId.TitleBar, group: TitleBarLeadingActionsGroup, order: 0 },
+				{ id: MenuId.TitleBar, group: TitleBarLeadingActionsGroup, order: 0, when: AexusBuildViewContext },
 				{ id: MenuId.AuxiliaryBarTitle, group: 'navigation', order: 0, when: showPluginHeader },
 			],
 		});
@@ -1251,7 +1251,6 @@ registerAction2(class ShowPluginsAction extends Action2 {
 
 	async run(accessor: ServicesAccessor): Promise<void> {
 		const commands = accessor.get(ICommandService);
-		const context = accessor.get(IContextKeyService);
 		const themes = accessor.get(IThemeService);
 		const descriptors = accessor.get(IViewDescriptorService);
 		const viewsService = accessor.get(IViewsService);
@@ -1333,9 +1332,6 @@ registerAction2(class ShowPluginsAction extends Action2 {
 			if (pick.actionId === 'toggleTheme') {
 				await commands.executeCommand(AEXUS_TOGGLE_COLOR_THEME_COMMAND_ID);
 				return;
-			}
-			if (AexusWorkViewContext.getValue(context)) {
-				await commands.executeCommand('workbench.action.aexus.switchToBuild');
 			}
 			if (pick.actionId === 'manageCloudHosts') {
 				await commands.executeCommand(ADE_CLOUD_HOSTS_MANAGE_COMMAND_ID);
@@ -1452,7 +1448,7 @@ MenuRegistry.appendMenuItem(MenuId.TitleBar, {
 	},
 	group: TitleBarLeadingActionsGroup,
 	order: -1,
-	when: WorkbenchModeContext.isEqualTo('ide'),
+	when: ContextKeyExpr.and(WorkbenchModeContext.isEqualTo('ide'), AexusBuildViewContext),
 });
 
 registerAction2(class OpenIdeSessionsAction extends Action2 {

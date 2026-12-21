@@ -16,28 +16,12 @@
     "args": [
       "view",
       "select",
-      "chats"
+      "news"
     ],
     "expected": {
       "cmd": "view.select",
       "args": {
-        "id": "chats"
-      }
-    }
-  },
-  {
-    "args": [
-      "view",
-      "select",
-      "chats",
-      "--subpage",
-      "dot-grok"
-    ],
-    "expected": {
-      "cmd": "view.select",
-      "args": {
-        "id": "chats",
-        "chatsSubpage": "dot-grok"
+        "id": "news"
       }
     }
   },
@@ -45,17 +29,14 @@
     "args": [
       "view",
       "open",
-      "chats",
-      "--subpage",
-      "dot-grok",
+      "messages",
       "--chat",
       "cg_1"
     ],
     "expected": {
       "cmd": "view.open",
       "args": {
-        "kind": "chats",
-        "chatsSubpage": "dot-grok",
+        "kind": "messages",
         "chatId": "cg_1",
         "details": false
       }

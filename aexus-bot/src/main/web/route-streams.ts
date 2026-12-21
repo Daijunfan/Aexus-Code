@@ -2,8 +2,8 @@ import fs from 'node:fs'
 import type http from 'node:http'
 import path from 'node:path'
 import { Readable as NodeReadable, pipeline } from 'node:stream'
+import { APP_HOME } from '../../shared/core-paths'
 import { isAppAdministrator } from '../application-authority'
-import { getChatsConfig, getChatsRuntime, resolveChatsAttachment } from '../chats'
 import { isInside, safeLstat } from '../fs/path-guard'
 import { mediaAvailable } from '../media'
 import { mediaResponse } from '../media-response'
@@ -27,31 +27,34 @@ const MIME_BY_EXT: Record<string, string> = {
 const STATIC_CSP =
   "default-src 'self'; script-src 'self'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' https: data: blob:; media-src 'self' blob:; font-src 'self' data:; connect-src 'self'; frame-src 'self'; frame-ancestors 'none'; base-uri 'self'; object-src 'none'"
 
-const UUID_ONLY_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const LEGACY_ATTACHMENT_MIME: Record<string, string> = {
+  '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp',
+  '.gif': 'image/gif', '.svg': 'image/svg+xml', '.pdf': 'application/pdf', '.txt': 'text/plain; charset=utf-8',
+}
 
-function assertSafeAttachmentEntry(attachmentsRoot: string, storedName: string): void {
-  if (!fs.existsSync(attachmentsRoot)) return
-  const realRoot = fs.realpathSync(attachmentsRoot)
-  if (/[\\/]/.test(storedName) || storedName === '.' || storedName === '..') return
-  const directCandidate = path.resolve(realRoot, storedName)
-  if (!isInside(realRoot, directCandidate, { allowEqual: false })) return
-  const directStat = safeLstat(directCandidate)
-  if (directStat) {
-    if (directStat.isSymbolicLink() || !directStat.isFile()) {
-      throw httpFailure('Attachment must be a regular non-symlink file', 403, 'FORBIDDEN')
-    }
-    return
-  }
-  if (UUID_ONLY_RE.test(storedName)) {
-    const prefix = `${storedName.toLowerCase()}-`
-    const match = fs.readdirSync(realRoot).find((entry) => entry.toLowerCase().startsWith(prefix))
-    if (match) {
-      const matchedStat = safeLstat(path.join(realRoot, match))
-      if (matchedStat && (matchedStat.isSymbolicLink() || !matchedStat.isFile())) {
-        throw httpFailure('Attachment must be a regular non-symlink file', 403, 'FORBIDDEN')
-      }
-    }
-  }
+export function serveChatsAttachmentRoute(params: {
+  req: http.IncomingMessage; res: http.ServerResponse; url: URL
+  current: { context: RequestContext; session?: WebSession }; auth: WebAuth; streams: StreamTracker
+}): void {
+  const { req, res, url, current, auth, streams } = params
+  if (!isAppAdministrator(current.context.principal)) throw httpFailure('Only the user or Secretary may read Chats attachments', 403, 'FORBIDDEN')
+  let storedName: string
+  try { storedName = decodeURIComponent(url.pathname.slice('/api/chats-attachments/'.length)) } catch { throw httpFailure('Invalid attachment path', 400) }
+  if (!storedName || storedName.includes('\0') || /[\\/]/.test(storedName) || storedName === '.' || storedName === '..') throw httpFailure('Attachment not found', 404, 'NOT_FOUND')
+  const attachmentsRoot = path.join(process.env.AEXUS_BOT_HOME || APP_HOME, 'chats-web', 'attachments')
+  const fullPath = path.resolve(attachmentsRoot, storedName)
+  if (!isInside(attachmentsRoot, fullPath, { allowEqual: false })) throw httpFailure('Attachment escapes attachments root', 403, 'FORBIDDEN')
+  const leafStat = safeLstat(fullPath)
+  if (!leafStat) throw httpFailure('Attachment not found', 404, 'NOT_FOUND')
+  if (leafStat.isSymbolicLink() || !leafStat.isFile()) throw httpFailure('Attachment must be a regular non-symlink file', 403, 'FORBIDDEN')
+  if (!isInside(attachmentsRoot, fullPath, { allowEqual: false, realpath: true })) throw httpFailure('Attachment escapes attachments root', 403, 'FORBIDDEN')
+  const fd = fs.openSync(fullPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0))
+  const fstat = fs.fstatSync(fd)
+  res.writeHead(200, { 'content-type': LEGACY_ATTACHMENT_MIME[path.extname(fullPath).toLowerCase()] ?? 'application/octet-stream', 'content-length': String(fstat.size), 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'cross-origin-resource-policy': 'same-origin' })
+  if (req.method === 'HEAD') { fs.closeSync(fd); res.end(); return }
+  const source = fs.createReadStream(fullPath, { fd, autoClose: true }), valid = () => !current.session || auth.valid(current.session)
+  streams.track(res, valid, () => { source.destroy(); res.end() })
+  pipeAuthorized(source, res, valid)
 }
 
 export async function serveMediaRoute(params: {
@@ -77,58 +80,6 @@ export async function serveMediaRoute(params: {
   res.writeHead(response.status, Object.fromEntries(response.headers))
   if (!response.body) { res.end(); return }
   const source = NodeReadable.fromWeb(response.body as any)
-  streams.track(res, valid, () => { source.destroy(); res.end() })
-  pipeAuthorized(source, res, valid)
-}
-
-export function serveChatsAttachmentRoute(params: {
-  req: http.IncomingMessage; res: http.ServerResponse; url: URL
-  current: { context: RequestContext; session?: WebSession }; auth: WebAuth; streams: StreamTracker
-}): void {
-  const { req, res, url, current, auth, streams } = params
-  if (!isAppAdministrator(current.context.principal)) {
-    throw httpFailure('Only the user or Secretary may read Chats attachments', 403, 'FORBIDDEN')
-  }
-  let storedName: string
-  try { storedName = decodeURIComponent(url.pathname.slice('/api/chats-attachments/'.length)) }
-  catch { throw httpFailure('Invalid attachment path', 400) }
-  if (!storedName || storedName.includes('\0')) throw httpFailure('Attachment not found', 404, 'NOT_FOUND')
-  let attachmentsRoot: string
-  try { attachmentsRoot = getChatsRuntime().config.attachmentsDir }
-  catch { attachmentsRoot = getChatsConfig().attachmentsDir }
-  assertSafeAttachmentEntry(attachmentsRoot, storedName)
-  let resolved: { fullPath: string; mimeType: string; name: string }
-  try { resolved = resolveChatsAttachment(storedName, { allowAbsolute: false }) }
-  catch { throw httpFailure('Attachment not found', 404, 'NOT_FOUND') }
-  const leafStat = safeLstat(resolved.fullPath)
-  if (!leafStat) throw httpFailure('Attachment not found', 404, 'NOT_FOUND')
-  if (leafStat.isSymbolicLink() || !leafStat.isFile()) {
-    throw httpFailure('Attachment must be a regular non-symlink file', 403, 'FORBIDDEN')
-  }
-  if (!isInside(attachmentsRoot, resolved.fullPath, { allowEqual: false, realpath: true })) {
-    throw httpFailure('Attachment escapes attachments root', 403, 'FORBIDDEN')
-  }
-  let fd: number
-  try { fd = fs.openSync(resolved.fullPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0)) }
-  catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code === 'ELOOP') throw httpFailure('Attachment cannot be a symbolic link', 403, 'FORBIDDEN')
-    throw httpFailure('Attachment not found', 404, 'NOT_FOUND')
-  }
-  let fstat: fs.Stats
-  try {
-    fstat = fs.fstatSync(fd)
-    if (!fstat.isFile()) throw httpFailure('Attachment must be a regular file', 403, 'FORBIDDEN')
-  } catch (err) {
-    try { fs.closeSync(fd) } catch {}
-    throw err
-  }
-  res.writeHead(200, {
-    'content-type': resolved.mimeType, 'content-length': String(fstat.size),
-    'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'cross-origin-resource-policy': 'same-origin',
-  })
-  if (req.method === 'HEAD') { fs.closeSync(fd); res.end(); return }
-  const source = fs.createReadStream(resolved.fullPath, { fd, autoClose: true })
-  const valid = () => !current.session || auth.valid(current.session)
   streams.track(res, valid, () => { source.destroy(); res.end() })
   pipeAuthorized(source, res, valid)
 }

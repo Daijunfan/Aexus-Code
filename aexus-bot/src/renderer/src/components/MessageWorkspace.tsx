@@ -35,15 +35,27 @@ export function MessageWorkspace({title,label=title,subtitle,icon='comment-discu
  const closedBySurfaceRef=useRef(false)
  const initialPresentationRef=useRef<string|undefined>(undefined)
  const capturedInitialRef=useRef(false)
+ const wasHostVisibleRef=useRef(true)
  const [surfaceActive,setSurfaceActive]=useState(true)
  useLayoutEffect(()=>{
   const scopeRoot=hostRoot??resolveScopedRoot(hostProbeRef.current)
-  if(!capturedInitialRef.current){capturedInitialRef.current=true;initialPresentationRef.current=scopeRoot.dataset.presentation}
+  if(!capturedInitialRef.current){
+   capturedInitialRef.current=true
+   initialPresentationRef.current=scopeRoot.dataset.presentation
+   wasHostVisibleRef.current=scopeRoot.dataset.hostVisible!=='false'
+  }
   const check=()=>{
    const hostParent=hostProbeRef.current?.parentElement
+   const hostHidden=scopeRoot.dataset.hostVisible==='false'
+   if(!hostHidden)wasHostVisibleRef.current=true
    const presentation=scopeRoot.dataset.presentation
-   const activeNow=isWorkspaceHostActive(hostParent,scopeRoot)&&!(hostParent&&!hostParent.closest('.message-view')&&initialPresentationRef.current&&presentation&&presentation!==initialPresentationRef.current)
+   const presentationMismatch=Boolean(hostParent&&!hostParent.closest('.message-view')&&initialPresentationRef.current&&presentation&&presentation!==initialPresentationRef.current)
+   const parentActive=hostParent?isSurfaceNodeActive(hostParent):(!presentation||presentation==='messages')
+   const activeNow=!hostHidden&&parentActive&&!presentationMismatch
    setSurfaceActive(activeNow)
+   if(hostHidden&&!wasHostVisibleRef.current&&!presentationMismatch){
+    return
+   }
    if(!activeNow&&!closedBySurfaceRef.current){
     closedBySurfaceRef.current=true
     onCloseRef.current()

@@ -85,8 +85,32 @@ function verifyNative(stage, nodeBin) {
   const run = (code) => execFileSync(nodeBin, ['-e', code], { cwd: stage, env, encoding: 'utf8' })
   const versions = JSON.parse(run('console.log(JSON.stringify(process.versions))'))
   const probe = `
+    const fs = require('node:fs')
+    const path = require('node:path')
+    const { builtinModules } = require('node:module')
+    const builtins = new Set(builtinModules.flatMap((m) => [m, 'node:' + m]))
     for (const name of ['node-pty', '@napi-rs/canvas']) {
-      if (!require.resolve(name).startsWith(process.cwd() + require('node:path').sep)) throw Error('Missing staged ' + name)
+      if (!require.resolve(name).startsWith(process.cwd() + path.sep)) throw Error('Missing staged ' + name)
+    }
+    const daemonCode = fs.readFileSync(path.join(process.cwd(), 'out/main/daemon.js'), 'utf8')
+    const reqs = new Set()
+    for (const match of daemonCode.matchAll(/\\brequire\\(\\s*['"]([^'"]+)['"]\\s*\\)/g)) {
+      const spec = match[1]
+      if (builtins.has(spec) || spec === 'electron') continue
+      if (spec.startsWith('./') || spec.startsWith('../')) {
+        const resolvedLocal = path.resolve(process.cwd(), 'out/main', spec)
+        if (!fs.existsSync(resolvedLocal) && !fs.existsSync(resolvedLocal + '.js') && !fs.existsSync(resolvedLocal + '.cjs')) {
+          throw Error('Missing staged local module from daemon.js: ' + spec)
+        }
+        continue
+      }
+      reqs.add(spec)
+    }
+    for (const spec of reqs) {
+      const resolved = require.resolve(spec)
+      if (!resolved.startsWith(process.cwd() + path.sep)) {
+        throw Error('External daemon.js dependency did not resolve inside staged tree: ' + spec)
+      }
     }
     require('node-pty')
     require('@napi-rs/canvas').createCanvas(1, 1).getContext('2d')

@@ -1,17 +1,20 @@
-import { createHash } from 'node:crypto'
-import fs from 'node:fs'
-import path from 'node:path'
-import { DEFAULT_APP_HOME } from '../../shared/core-paths'
+import { createHash, randomUUID } from 'node:crypto'
 import type { ChatComposerChoice } from '../../shared/bot-skills'
 import type { BotBinding, BotFile } from '../../shared/bot-workers'
+import { type DotSession } from './dot-native-codec'
+import { getNativeWebHost } from './native-host'
 import {
   defaultImageName,
   detectImageMimeFromBytes,
+  downloadBinaryWithCache,
   inferMimeFromFilename,
   normalizeMimeType,
-  type DotSession,
-} from './dot-native-codec'
-import { getNativeWebHost } from './native-host'
+  readCachedBinaryEntry,
+  readUploadBuffer,
+  resolveDotAttachmentCacheDir,
+  writeCachedBinaryEntry,
+  type CachedBinaryEntry,
+} from './transfer-helpers'
 import type {
   BotTransportConfigurePatch,
   BotTransportControlAction,
@@ -85,11 +88,14 @@ export class FailedAttachmentTtlMap extends Map<string, number> {
 
 export interface DotAttachmentsContext {
   getOrigin(): string
+  getApiBase(): string
   isSameOrigin(url: string): boolean
   useNativeHost(): boolean
   getFetchImpl(): typeof fetch
   hasCustomMocks(): boolean
   getSession(forceRefresh?: boolean): Promise<DotSession>
+  invalidateSession(): void
+  resolveRoomId(binding?: BotBinding): Promise<string>
   httpRequest(
     url: string,
     init?: {
@@ -119,80 +125,22 @@ export interface DotAttachmentsContext {
 
 function getAttachmentCacheDir(ctx: DotAttachmentsContext): string | null {
   if (ctx.hasCustomMocks()) return null
-  const home = process.env.AEXUS_BOT_HOME?.trim() || DEFAULT_APP_HOME
-  return path.join(home, 'chats', 'media', '.dot-cache')
-}
-
-function rememberAttachmentMem(
-  ctx: DotAttachmentsContext,
-  cacheKey: string,
-  entry: { bytes: Buffer; mimeType?: string; name?: string },
-): void {
-  ctx.attachmentMemCache.delete(cacheKey)
-  ctx.attachmentMemCache.set(cacheKey, entry)
-  if (ctx.attachmentMemCache.size > 48) {
-    const oldest = ctx.attachmentMemCache.keys().next().value
-    if (oldest) ctx.attachmentMemCache.delete(oldest)
-  }
+  return resolveDotAttachmentCacheDir()
 }
 
 function readCachedAttachment(
   ctx: DotAttachmentsContext,
   cacheKey: string,
-): { bytes: Buffer; mimeType?: string; name?: string } | null {
-  const mem = ctx.attachmentMemCache.get(cacheKey)
-  if (mem) {
-    ctx.attachmentMemCache.delete(cacheKey)
-    ctx.attachmentMemCache.set(cacheKey, mem)
-    return mem
-  }
-  const dir = getAttachmentCacheDir(ctx)
-  if (!dir) return null
-  const binPath = path.join(dir, `${cacheKey}.bin`)
-  const metaPath = path.join(dir, `${cacheKey}.json`)
-  try {
-    if (!fs.existsSync(binPath)) return null
-    const bytes = fs.readFileSync(binPath)
-    if (!bytes.length) return null
-    let meta: { mimeType?: string; name?: string } = {}
-    try {
-      if (fs.existsSync(metaPath)) meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'))
-    } catch {
-      // Ignore corrupt metadata file.
-    }
-    const entry = {
-      bytes,
-      mimeType: detectImageMimeFromBytes(bytes) || meta.mimeType,
-      name: meta.name,
-    }
-    rememberAttachmentMem(ctx, cacheKey, entry)
-    return entry
-  } catch {
-    return null
-  }
+): CachedBinaryEntry | null {
+  return readCachedBinaryEntry(ctx.attachmentMemCache, cacheKey, getAttachmentCacheDir(ctx))
 }
 
 function writeCachedAttachment(
   ctx: DotAttachmentsContext,
   cacheKey: string,
-  entry: { bytes: Buffer; mimeType?: string; name?: string },
+  entry: CachedBinaryEntry,
 ): void {
-  if (!entry.bytes.length) return
-  rememberAttachmentMem(ctx, cacheKey, entry)
-  const dir = getAttachmentCacheDir(ctx)
-  if (!dir) return
-  try {
-    fs.mkdirSync(dir, { recursive: true })
-    const tmpBin = path.join(dir, `${cacheKey}.${process.pid}.tmp`)
-    fs.writeFileSync(tmpBin, entry.bytes)
-    fs.renameSync(tmpBin, path.join(dir, `${cacheKey}.bin`))
-    fs.writeFileSync(
-      path.join(dir, `${cacheKey}.json`),
-      JSON.stringify({ mimeType: entry.mimeType, name: entry.name }),
-    )
-  } catch {
-    // Cache write failure is non-fatal.
-  }
+  writeCachedBinaryEntry(ctx.attachmentMemCache, cacheKey, entry, getAttachmentCacheDir(ctx))
 }
 
 async function downloadBinaryUrl(
@@ -225,21 +173,11 @@ async function downloadBinaryUrl(
     }
   }
 
-  const fetchFn = ctx.getFetchImpl()
-  const response = await fetchFn(downloadUrl, {
-    method: 'GET',
+  return await downloadBinaryWithCache({
+    url: downloadUrl,
     headers: downloadHeaders,
+    fetchImpl: ctx.getFetchImpl(),
   })
-  if (!response.ok) {
-    throw Object.assign(new Error(`Dot attachment download failed (HTTP ${response.status}).`), {
-      status: response.status,
-    })
-  }
-  const bytes = Buffer.from(await response.arrayBuffer())
-  return {
-    bytes,
-    contentType: normalizeMimeType(response.headers.get('content-type') || undefined),
-  }
 }
 
 async function resolveViaFilesEndpoint(
@@ -275,63 +213,75 @@ async function resolveViaFilesEndpoint(
 
 export async function uploadDotAttachment(
   ctx: DotAttachmentsContext,
+  binding: BotBinding,
   source: BotTransportUploadSource,
 ): Promise<string> {
-  if (source.bytes > FILE_LIMIT) {
-    throw new Error('Dot attachments are limited to 20 MiB per file.')
-  }
-  const chunks: Buffer[] = []
-  for (let offset = 0; offset < source.bytes; ) {
-    const bytes = await source.read(offset, Math.min(256 * 1024, source.bytes - offset))
-    if (!bytes.length) throw new Error('The source attachment changed during upload preparation.')
-    chunks.push(bytes)
-    offset += bytes.length
-  }
-  const payload = Buffer.concat(chunks)
+  const payload = await readUploadBuffer(source, {
+    maxBytes: FILE_LIMIT,
+    maxBytesError: 'Dot attachments are limited to 20 MiB per file.',
+  })
+  const roomId = await ctx.resolveRoomId(binding)
+  const boundary = `----AexusBotDotForm${randomUUID().replace(/-/g, '')}`
+  const safeName = (source.name || 'attachment').replace(/["\r\n\\]/g, '_')
+  const mimeType = source.mimeType || inferMimeFromFilename(source.name) || 'application/octet-stream'
+  const headerBuf = Buffer.from(
+    `--${boundary}\r\n` +
+      `Content-Disposition: form-data; name="file"; filename="${safeName}"\r\n` +
+      `Content-Type: ${mimeType}\r\n\r\n`,
+    'utf8',
+  )
+  const footerBuf = Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8')
+  const multipartBody = Buffer.concat([headerBuf, payload, footerBuf])
+  const uploadUrl = `${ctx.getApiBase()}/messaging/rooms/${encodeURIComponent(roomId)}/files`
 
-  const { data: meta } = await ctx.apiJson<{
-    file_id?: string
-    id?: string
-    upload_url?: string
-  }>('/files', {
-    method: 'POST',
-    body: {
-      file_name: source.name,
-      file_size: payload.length,
-      use_case: 'multimodal',
-      ...(source.mimeType ? { mime_type: source.mimeType } : {}),
-    },
-  })
+  const postMultipart = async (forceRefresh: boolean) => {
+    const session = await ctx.getSession(forceRefresh)
+    const headers: Record<string, string> = {
+      authorization: `Bearer ${session.accessToken}`,
+      origin: ctx.getOrigin(),
+      referer: `${ctx.getOrigin()}/`,
+      'oai-language': 'zh-CN',
+      accept: 'application/json',
+      'content-type': `multipart/form-data; boundary=${boundary}`,
+    }
+    if (session.accountId) headers['chatgpt-account-id'] = session.accountId
+    return await ctx.httpRequest(uploadUrl, {
+      method: 'POST',
+      headers,
+      body: multipartBody,
+      timeoutMs: 60_000,
+    })
+  }
+
+  let res = await postMultipart(false)
+  if (res.status === 401) {
+    ctx.invalidateSession()
+    res = await postMultipart(true)
+  }
+  if (!res.ok) {
+    throw Object.assign(
+      new Error(`Dot room file upload failed (HTTP ${res.status}): ${res.bodyText.slice(0, 400)}`),
+      { code: res.status === 401 ? 'BOT_AUTH_REQUIRED' : 'DOT_API_ERROR', status: res.status },
+    )
+  }
+
+  let meta: { file_id?: string; id?: string } | null = null
+  if (res.bodyText.trim()) {
+    try {
+      meta = JSON.parse(res.bodyText) as { file_id?: string; id?: string }
+    } catch {
+      meta = null
+    }
+  }
   const fileId = meta?.file_id || meta?.id
-  if (!fileId || !meta?.upload_url) {
-    throw new Error('Dot file upload registration did not return file_id and upload_url.')
-  }
-  const putSameOrigin = ctx.isSameOrigin(meta.upload_url)
-  const putRes = await ctx.httpRequest(meta.upload_url, {
-    method: 'PUT',
-    credentials: putSameOrigin ? 'include' : 'omit',
-    headers: {
-      'content-type': source.mimeType || 'application/octet-stream',
-      'x-ms-blob-type': 'BlockBlob',
-    },
-    body: payload,
-    timeoutMs: 60_000,
-  })
-  if (!putRes.ok) {
-    throw new Error(`Dot attachment upload PUT failed (HTTP ${putRes.status}).`)
-  }
-  const uploadedRes = await ctx.apiJson(`/files/${encodeURIComponent(fileId)}/uploaded`, {
-    method: 'POST',
-    body: {},
-  })
-  if (!uploadedRes) {
-    throw new Error('Dot attachment upload confirmation failed.')
+  if (!fileId) {
+    throw new Error('Dot room file upload did not return file_id.')
   }
   return JSON.stringify({
     fileId,
     name: source.name,
+    mimeType,
     size: payload.length,
-    mimeType: source.mimeType || 'application/octet-stream',
   })
 }
 

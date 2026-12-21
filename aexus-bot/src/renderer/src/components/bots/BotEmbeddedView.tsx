@@ -87,12 +87,44 @@ export const BotEmbeddedView = memo(function BotEmbeddedView({
   const [domHostHidden, setDomHostHidden] = useState(false)
   const [loading, setLoading] = useState(false)
   const [syncingChrome, setSyncingChrome] = useState(false)
+  const [authWaiting, setAuthWaiting] = useState(false)
   const [liveUrl, setLiveUrl] = useState(url || '')
   const [error, setError] = useState('')
+  const pkceUuidRef = useRef<string | null>(null)
 
   useEffect(() => {
     setLiveUrl(url || '')
+    setAuthWaiting(false)
+    pkceUuidRef.current = null
   }, [url, id])
+
+  useEffect(() => {
+    const off = api.onEvent((event) => {
+      if (event.channel !== 'bot:changed') return
+      const payload = event.payload as
+        | { kind?: string; providerId?: string; uuid?: string; state?: string; error?: string }
+        | undefined
+      if (payload?.kind === 'auth') {
+        if (payload.providerId && payload.providerId !== providerId) return
+        if (payload.uuid && pkceUuidRef.current && payload.uuid !== pkceUuidRef.current) return
+        pkceUuidRef.current = null
+        if (payload.state === 'error') {
+          setAuthWaiting(false)
+          if (payload.error) setError(payload.error)
+        } else {
+          setAuthWaiting(false)
+          setError('')
+          onSyncedRef.current?.()
+        }
+      } else {
+        setAuthWaiting(false)
+        setError('')
+      }
+    })
+    return () => {
+      off?.()
+    }
+  }, [providerId])
 
   useEffect(() => {
     if (!active || !nativeSupported) {
@@ -264,9 +296,22 @@ export const BotEmbeddedView = memo(function BotEmbeddedView({
   const handleOpenAuth = () => {
     setError('')
     void api
-      .call('bot.auth-open', {
+      .call<{ opened?: boolean; mode?: string; url?: string; uuid?: string }>('bot.auth-open', {
         providerId,
         ...(liveUrl || url ? { url: liveUrl || url } : {}),
+      })
+      .then((res) => {
+        if (res?.mode === 'external_pkce' && res.url) {
+          pkceUuidRef.current = res.uuid ?? null
+          setAuthWaiting(true)
+          void api.openExternal(res.url).catch((cause) => {
+            pkceUuidRef.current = null
+            setAuthWaiting(false)
+            setError((cause as Error).message)
+          })
+        } else if (res?.mode === 'external_url' && res.url) {
+          void api.openExternal(res.url).catch((cause) => setError((cause as Error).message))
+        }
       })
       .catch((cause) => setError((cause as Error).message))
   }
@@ -308,6 +353,11 @@ export const BotEmbeddedView = memo(function BotEmbeddedView({
               {isZh ? '加载中…' : 'Loading…'}
             </span>
           )}
+          {authWaiting && (
+            <span className="bot-embedded-status" role="status">
+              {isZh ? '等待浏览器授权完成…' : 'Waiting for browser authorization…'}
+            </span>
+          )}
         </div>
         <div className="bot-embedded-actions">
           {nativeSupported && (
@@ -334,17 +384,15 @@ export const BotEmbeddedView = memo(function BotEmbeddedView({
               <span>{syncingChrome ? (isZh ? '同步中…' : 'Syncing…') : (isZh ? '同步 Chrome' : 'Sync Chrome')}</span>
             </button>
           )}
-          {nativeSupported && (
-            <button
-              type="button"
-              className="bot-embedded-btn"
-              onClick={handleOpenAuth}
-              title={isZh ? '在独立登录窗口中登录或验证账号' : 'Open sign-in window'}
-            >
-              <Icon name="key" />
-              <span>{isZh ? '登录窗口' : 'Sign in'}</span>
-            </button>
-          )}
+          <button
+            type="button"
+            className="bot-embedded-btn"
+            onClick={handleOpenAuth}
+            title={isZh ? '登录或验证当前平台账号' : 'Sign in to platform account'}
+          >
+            <Icon name="key" />
+            <span>{isZh ? (nativeSupported ? '登录窗口' : '登录') : 'Sign in'}</span>
+          </button>
           {(liveUrl || url) && (
             <button
               type="button"
@@ -383,16 +431,26 @@ export const BotEmbeddedView = memo(function BotEmbeddedView({
             <Icon name="globe" />
             <h3>{isZh ? '桌面端内置网页视图' : 'Desktop Embedded Web View'}</h3>
             <p>
-              {isZh
-                ? '当前为浏览器远程访问模式，内置官方网页视图仅在 Aexus Bot 桌面客户端中可用。'
-                : 'Embedded official web view is available in the Aexus Bot desktop app.'}
+              {authWaiting
+                ? (isZh
+                    ? '已在浏览器打开授权页面，完成登录后将自动同步会话。'
+                    : 'Waiting for browser authorization... Session will sync automatically once approved.')
+                : (isZh
+                    ? '当前运行模式使用原生协议与外部浏览器授权登录，请点击下方「登录」完成账号验证。'
+                    : 'Sign in via external browser authorization or open the official web page.')}
             </p>
-            {(liveUrl || url) && (
-              <button type="button" className="bot-embedded-btn is-primary" onClick={() => void api.openExternal(liveUrl || url!)}>
-                <Icon name="link-external" />
-                <span>{isZh ? `打开 ${providerLabel}` : `Open ${providerLabel}`}</span>
+            <div className="bot-embedded-placeholder-actions">
+              <button type="button" className="bot-embedded-btn is-primary" onClick={handleOpenAuth}>
+                <Icon name="key" />
+                <span>{isZh ? `登录 ${providerLabel}` : 'Sign in'}</span>
               </button>
-            )}
+              {(liveUrl || url) && (
+                <button type="button" className="bot-embedded-btn" onClick={() => void api.openExternal(liveUrl || url!)}>
+                  <Icon name="link-external" />
+                  <span>{isZh ? `打开 ${providerLabel}` : `Open ${providerLabel}`}</span>
+                </button>
+              )}
+            </div>
           </div>
         ) : overlayBlocked || domBlocked ? (
           <div className="bot-embedded-placeholder is-paused">

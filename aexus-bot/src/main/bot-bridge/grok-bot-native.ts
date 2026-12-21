@@ -21,7 +21,9 @@ import {
   isTokenExpired,
   MAX_KNOWN_IDS,
   readLocalGrokBotAppToken,
+  readLocalGrokBotSecrets,
   readPersistedGrokBotSession,
+  refreshGrokBotSessionToken,
   registerPkceSessionTokenListener,
   rememberKnownId,
   resolveGrokEntryAuthor,
@@ -50,6 +52,7 @@ import {
 import { runGrokBotWatch } from './grok-bot-watch'
 import { getNativeWebHost } from './native-host'
 import { withProviderSend } from './provider-send'
+import { proxyAwareFetch } from './proxy-fetch'
 import type {
   BotTransport,
   BotTransportAgentLiveStatus,
@@ -71,7 +74,9 @@ export {
   inspectJwtClaims,
   MAX_KNOWN_IDS,
   readLocalGrokBotAppToken,
+  readLocalGrokBotSecrets,
   readPersistedGrokBotSession,
+  refreshGrokBotSessionToken,
   rememberKnownId,
   savePersistedGrokBotSession,
   startGrokBotPkceLogin,
@@ -123,7 +128,7 @@ export class GrokBotNativeTransport implements BotTransport {
       resolveAgentId: (binding: BotBinding) => this.resolveAgentId(binding),
       directory: (fresh?: boolean) => this.directory('grok', fresh ? { fresh: true } : undefined),
       stop: (binding: BotBinding) => this.stop(binding),
-      getFetchImpl: () => this.options.fetchImpl ?? globalThis.fetch,
+      getFetchImpl: () => this.options.fetchImpl ?? proxyAwareFetch,
       invalidateAgentsCache: () => {
         this.agentsCache = null
       },
@@ -210,10 +215,12 @@ export class GrokBotNativeTransport implements BotTransport {
       this.cachedToken = null
     }
 
-    const persistedToken = this.readValidPersistedSessionToken()
-    if (persistedToken) {
-      this.cachedToken = persistedToken
-      return persistedToken
+    if (!forceRefresh) {
+      const persistedToken = this.readValidPersistedSessionToken()
+      if (persistedToken) {
+        this.cachedToken = persistedToken
+        return persistedToken
+      }
     }
 
     if (!this.options.rpcBase && !this.options.fetchImpl) {
@@ -221,6 +228,23 @@ export class GrokBotNativeTransport implements BotTransport {
       if (localAppToken) {
         this.cachedToken = localAppToken
         return localAppToken
+      }
+    }
+
+    if (!this.options.rpcBase || readPersistedGrokBotSession()?.refreshToken) {
+      try {
+        const refreshed = await refreshGrokBotSessionToken({
+          fetchImpl: this.options.fetchImpl,
+          force: forceRefresh,
+        })
+        if (refreshed?.accessToken) {
+          this.cachedToken = refreshed.accessToken
+          return refreshed.accessToken
+        }
+      } catch (err) {
+        if (!this.useNativeHost() && (err as { code?: unknown })?.code === 'BOT_AUTH_REQUIRED') {
+          throw err
+        }
       }
     }
 
@@ -257,7 +281,7 @@ export class GrokBotNativeTransport implements BotTransport {
     }
 
     throw Object.assign(
-      new Error('Grok Bot native session is not signed in. Sign in via Aexus Bot to enable Grok Bot Connect RPC.'),
+      new Error('Grok Bot native session is not signed in. Sign in to Grok Bot to enable Grok Bot Connect RPC.'),
       { code: 'BOT_AUTH_REQUIRED', status: 401 },
     )
   }
@@ -268,7 +292,11 @@ export class GrokBotNativeTransport implements BotTransport {
     if (this.cachedToken && !isTokenExpired(inspectJwtClaims(this.cachedToken))) return true
     if (this.readValidPersistedSessionToken()) return true
     if (!this.options.rpcBase && !this.options.fetchImpl && readLocalGrokBotAppToken(false)) return true
-    if (!this.useNativeHost()) return false
+    const hasRefresh = Boolean(
+      readPersistedGrokBotSession()?.refreshToken ||
+        (!this.options.rpcBase && !this.options.fetchImpl && readLocalGrokBotSecrets(false)?.refreshToken),
+    )
+    if (!this.useNativeHost() && !hasRefresh) return false
     try {
       await this.resolveToken(false)
       return true
@@ -335,7 +363,7 @@ export class GrokBotNativeTransport implements BotTransport {
         return { res, token }
       }
 
-      const fetchFn = this.options.fetchImpl ?? globalThis.fetch
+      const fetchFn = this.options.fetchImpl ?? proxyAwareFetch
       const controller = new AbortController()
       const timer = setTimeout(() => controller.abort(), timeoutMs)
       timer.unref?.()
@@ -466,27 +494,60 @@ export class GrokBotNativeTransport implements BotTransport {
 
   private async listEntries(
     agentId: string,
-    limit = 50,
+    limitOrOpts: number | { limit?: number; paginate?: boolean; known?: Set<string> } = 50,
   ): Promise<Array<GrokBotEntryRaw & { decoded: GrokBotDecodedBody }>> {
-    const data = await this.rpc<{ entries?: GrokBotEntryRaw[] }>('ListGrokBotTranscriptEntries', {
-      agentId,
-      generation: '0',
-      limit: Math.min(50, Math.max(10, limit)),
-      sessionId: '',
-    })
-    const entries = Array.isArray(data?.entries) ? data.entries : []
-    const out: Array<GrokBotEntryRaw & { decoded: GrokBotDecodedBody }> = []
-    for (const entry of entries) {
-      const decoded = decodeGrokBotEntryBody(entry)
-      if (decoded) out.push({ ...entry, decoded })
+    const opts = typeof limitOrOpts === 'number' ? { limit: limitOrOpts, paginate: false } : limitOrOpts
+    const pageLimit = Math.min(50, Math.max(10, opts.limit ?? 50))
+    const maxPages = opts.paginate ? 10 : 1
+    const maxEntries = 500
+    const dedup = new Map<string, GrokBotEntryRaw & { decoded: GrokBotDecodedBody }>()
+    let beforeSeq: string | undefined
+    let prevMinSeq: number | null = null
+
+    for (let pageIdx = 0; pageIdx < maxPages && dedup.size < maxEntries; pageIdx += 1) {
+      const data = await this.rpc<{ entries?: GrokBotEntryRaw[] }>('ListGrokBotTranscriptEntries', {
+        agentId,
+        generation: '0',
+        ...(beforeSeq ? { beforeSeq } : {}),
+        limit: pageLimit,
+        sessionId: '',
+      })
+      const entries = Array.isArray(data?.entries) ? data.entries : []
+      if (!entries.length) break
+
+      let pageMinSeq: number | null = null
+      let allKnownOnPage = Boolean(opts.known && opts.known.size > 0)
+      for (const entry of entries) {
+        const seqNum = Number(entry.seq)
+        if (Number.isFinite(seqNum) && seqNum > 0 && (pageMinSeq === null || seqNum < pageMinSeq)) {
+          pageMinSeq = seqNum
+        }
+        const key = entry.entryId || `seq-${entry.seq ?? ''}`
+        if (opts.known && !opts.known.has(key)) {
+          allKnownOnPage = false
+        }
+        const decoded = decodeGrokBotEntryBody(entry)
+        if (decoded && !dedup.has(key)) {
+          dedup.set(key, { ...entry, decoded })
+        }
+      }
+
+      if (!opts.paginate) break
+      if (entries.length < pageLimit) break
+      if (allKnownOnPage) break
+      if (pageMinSeq === null || pageMinSeq <= 1) break
+      if (prevMinSeq !== null && pageMinSeq >= prevMinSeq) break
+      prevMinSeq = pageMinSeq
+      beforeSeq = String(pageMinSeq)
     }
-    return out
+
+    return [...dedup.values()]
   }
 
-  async history(binding: BotBinding, _known?: Set<string>, _reuseOnly?: boolean): Promise<BotTransportMessage[]> {
+  async history(binding: BotBinding, known?: Set<string>, _reuseOnly?: boolean): Promise<BotTransportMessage[]> {
     const agentId = await this.resolveAgentId(binding)
     const isGroup = binding.kind === 'group' || Boolean(binding.participantIds?.length)
-    const entries = await this.listEntries(agentId, 50)
+    const entries = await this.listEntries(agentId, { limit: 50, paginate: true, known })
     const asc = [...entries].sort((a, b) => Number(a.seq || 0) - Number(b.seq || 0))
 
     const messages: BotTransportMessage[] = []
@@ -714,7 +775,7 @@ export class GrokBotNativeTransport implements BotTransport {
         getRpcBase: () => this.getRpcBase(),
         getExplicitToken: () => this.getExplicitToken(),
         useNativeHost: () => this.useNativeHost(),
-        getFetchImpl: () => this.options.fetchImpl ?? globalThis.fetch,
+        getFetchImpl: () => this.options.fetchImpl ?? proxyAwareFetch,
         resolveToken: (forceRefresh) => this.resolveToken(forceRefresh),
         invalidateCachedToken: () => {
           this.cachedToken = null

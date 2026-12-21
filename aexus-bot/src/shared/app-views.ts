@@ -3,7 +3,6 @@ export const APP_VIEWS = [
   {id:'messages', label:'Bots', icon:'robot', kind:'messages'},
 ] as const
 const LEGACY_APP_VIEWS = [
-  {id:'chats', label:'Chats', icon:'comment-discussion', kind:'chats'},
   {id:'news', label:'Channels', icon:'radio-tower', kind:'news'},
 ] as const
 export type AppViewId = typeof APP_VIEWS[number]['id'] | typeof LEGACY_APP_VIEWS[number]['id']

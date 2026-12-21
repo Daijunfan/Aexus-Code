@@ -86,6 +86,52 @@ export function rememberOutgoingBotRequest(requestId: string, groupId: string): 
 export const botGroup = (id: unknown): ChatGroup | undefined =>
   typeof id === 'string' ? catalogReadOnly().groups.find((g) => g.id === id && g.bot) : undefined
 
+export function classifyBotAuthError(error: unknown): {
+  isAuth: boolean
+  code?: string
+  message: string
+} {
+  const message = error instanceof Error ? error.message : String(error ?? 'Bot error')
+  if (isChromeRelayAuthRequiredError(error)) {
+    return { isAuth: true, code: CHROME_RELAY_AUTH_REQUIRED, message }
+  }
+  const rawCode = typeof (error as { code?: unknown })?.code === 'string' ? (error as { code: string }).code : undefined
+  const status = typeof (error as { status?: unknown })?.status === 'number' ? (error as { status: number }).status : undefined
+  if (rawCode === 'BOT_SESSION_LOGIN_REQUIRED') {
+    return { isAuth: true, code: 'BOT_SESSION_LOGIN_REQUIRED', message }
+  }
+  if (rawCode === 'BOT_AUTH_REQUIRED' || status === 401 || status === 403) {
+    return { isAuth: true, code: 'BOT_AUTH_REQUIRED', message }
+  }
+  return { isAuth: false, code: rawCode, message }
+}
+
+export function markProviderAuthError(provider: 'dots' | 'grok', error: unknown): void {
+  const classified = classifyBotAuthError(error)
+  const code = classified.code || 'BOT_AUTH_REQUIRED'
+  const msg = classified.message || (provider === 'grok' ? 'Grok Bot authentication required.' : 'Dot authentication required.')
+  let changed = false
+  for (const g of catalogReadOnly().groups) {
+    if (g.bot?.provider !== provider) continue
+    if (
+      g.bot.connection === 'error' &&
+      g.bot.error === msg &&
+      g.bot.issue?.code === code
+    ) {
+      continue
+    }
+    watchHost.mutate(g.id, (saved) => {
+      saved.bot!.connection = 'error'
+      saved.bot!.error = msg
+      saved.bot!.issue = { code, message: msg, at: Date.now() }
+    })
+    changed = true
+  }
+  if (changed) {
+    emitCoreEvent({ channel: 'bot:changed', payload: { kind: 'auth', provider, state: 'error', at: Date.now() } })
+  }
+}
+
 export function requireBot(id: unknown): ChatGroup {
   const g = botGroup(id)
   if (!g) throw Error('Unknown external Worker')
@@ -415,7 +461,16 @@ export async function syncMessages(id: string): Promise<void> {
         .map((m) => m.bot!.remoteId),
     )
     const nativeReady = await isNativeBotTransportReady(g.bot!.provider, g.bot!)
-    if (!g.bot!.browserUrl && !nativeReady) return
+    if (!g.bot!.browserUrl && !nativeReady) {
+      throw Object.assign(
+        new Error(
+          g.bot!.provider === 'grok'
+            ? 'Grok Bot native session is not signed in. Sign in to resume syncing.'
+            : 'OpenAI Dot native session is unavailable or expired. Sign in to resume syncing.',
+        ),
+        { code: 'BOT_AUTH_REQUIRED', status: 401 },
+      )
+    }
     for (const m of await remoteMessages(g.bot!, known, false, repairIds.size ? repairIds : undefined)) {
       await onIncomingBotMessage(id, m, bootstrap)
     }
@@ -428,14 +483,21 @@ export async function syncMessages(id: string): Promise<void> {
       })
     }
   } catch (error) {
-    const isAuthRequired = isChromeRelayAuthRequiredError(error)
-    if (isAuthRequired && error instanceof Error) Object.assign(error, { code: CHROME_RELAY_AUTH_REQUIRED })
+    const authInfo = classifyBotAuthError(error)
+    if (authInfo.isAuth && error instanceof Error && authInfo.code) {
+      Object.assign(error, { code: authInfo.code })
+    }
     if (watchHost.botGroup(id)) {
       watchHost.mutate(id, (saved) => {
         saved.bot!.connection = 'error'
-        saved.bot!.error = (error as Error).message
-        if (isAuthRequired) saved.bot!.issue = { code: CHROME_RELAY_AUTH_REQUIRED, message: (error as Error).message, at: Date.now() }
+        saved.bot!.error = authInfo.message
+        if (authInfo.isAuth && authInfo.code) {
+          saved.bot!.issue = { code: authInfo.code, message: authInfo.message, at: Date.now() }
+        }
       })
+      if (authInfo.isAuth) {
+        emitCoreEvent({ channel: 'bot:changed', payload: { kind: 'auth', botId: id, state: 'error', at: Date.now() } })
+      }
     }
     throw error
   } finally {
@@ -492,17 +554,18 @@ export async function connect(id: string): Promise<void> {
         },
         (event) => {
           if (stopped) return
-          if (
-            event.kind === 'error' &&
-            (event.status === CHROME_RELAY_AUTH_REQUIRED || isChromeRelayAuthRequiredError({ code: event.status, message: event.error })) &&
-            watchHost.botGroup(id)
-          ) {
-            const msg = event.error || 'Chrome extension pairing authentication is required.'
+          const authInfo = event.kind === 'error'
+            ? classifyBotAuthError({ code: event.status, message: event.error })
+            : { isAuth: false }
+          if (authInfo.isAuth && watchHost.botGroup(id)) {
+            const msg = event.error || 'Bot authentication is required.'
+            const code = ('code' in authInfo && authInfo.code) || 'BOT_AUTH_REQUIRED'
             watchHost.mutate(id, (saved) => {
               saved.bot!.connection = 'error'
               saved.bot!.error = msg
-              saved.bot!.issue = { code: CHROME_RELAY_AUTH_REQUIRED, message: msg, at: Date.now() }
+              saved.bot!.issue = { code, message: msg, at: Date.now() }
             })
+            emitCoreEvent({ channel: 'bot:changed', payload: { kind: 'auth', botId: id, state: 'error', at: Date.now() } })
           }
           emitBotStream({ ...event, botId: id })
         },
@@ -539,7 +602,19 @@ export async function syncDirectories(): Promise<void> {
   if (stopped || !watchHost.importBot || process.env.AEXUS_BOT_CHATS_FIXTURE === '1' || process.env.AEXUS_BOT_DISABLE_BOT_SYNC === '1') return
   try {
     const ready = await isNativeBotTransportReady('grok')
-    if (!ready || stopped) return
+    if (stopped) return
+    if (!ready) {
+      if (catalogReadOnly().groups.some((g) => g.bot?.provider === 'grok' && g.bot.transport !== 'chrome_extension')) {
+        markProviderAuthError(
+          'grok',
+          Object.assign(new Error('Grok Bot native session is not signed in. Sign in to sync Grok Bot.'), {
+            code: 'BOT_AUTH_REQUIRED',
+            status: 401,
+          }),
+        )
+      }
+      return
+    }
     const remote = await remoteBots('grok', { fresh: true })
     if (stopped || !remote.length) return
     const removed = Object.values(watchHost.removedBots())
@@ -557,6 +632,9 @@ export async function syncDirectories(): Promise<void> {
       const saved = watchHost.importBot(bot)
       if (!before || saved.revision !== prevRev) dirChanged = true
       if (saved.bot?.nativeId) missingRemoteStrikes.delete(saved.bot.nativeId)
+      if (!saved.bot?.initialized || saved.bot?.connection === 'error' || !watches.has(saved.id)) {
+        void syncMessages(saved.id).catch(() => {})
+      }
       if (!watches.has(saved.id)) void connect(saved.id).catch(() => {})
     }
     const localGrok = catalogReadOnly().groups.filter(
@@ -579,7 +657,11 @@ export async function syncDirectories(): Promise<void> {
       }
     }
     if (dirChanged) emitCoreEvent({ channel: 'bot:changed', payload: { provider: 'grok', at: Date.now() } })
-  } catch {}
+  } catch (error) {
+    if (classifyBotAuthError(error).isAuth) {
+      markProviderAuthError('grok', error)
+    }
+  }
 }
 
 export async function syncStatuses(): Promise<void> {

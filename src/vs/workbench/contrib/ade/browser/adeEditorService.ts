@@ -8,8 +8,6 @@ import { Schemas } from '../../../../base/common/network.js';
 import { dirname } from '../../../../base/common/resources.js';
 import { URI } from '../../../../base/common/uri.js';
 import { AEXUS_SSH_SCHEME } from '../../../../platform/ade/common/adeCloudHosts.js';
-import { ICommandService } from '../../../../platform/commands/common/commands.js';
-import { IContextKeyService } from '../../../../platform/contextkey/common/contextkey.js';
 import { IEditorOptions } from '../../../../platform/editor/common/editor.js';
 import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
 import { IUriIdentityService } from '../../../../platform/uriIdentity/common/uriIdentity.js';
@@ -18,7 +16,6 @@ import { IEditorService, SIDE_GROUP } from '../../../services/editor/common/edit
 import { IWorkbenchLayoutService } from '../../../services/layout/browser/layoutService.js';
 import { ILifecycleService, LifecyclePhase } from '../../../services/lifecycle/common/lifecycle.js';
 import { IWorkbenchModeService } from '../../../services/workbenchMode/common/workbenchMode.js';
-import { AexusWorkViewContext } from '../../../services/workView/common/workView.js';
 import {
 	IAdeEditorService,
 	IAdeProjectsService,
@@ -38,8 +35,6 @@ export class AdeEditorService extends Disposable implements IAdeEditorService {
 		@IUriIdentityService private readonly uriIdentity: IUriIdentityService,
 		@ILifecycleService private readonly lifecycle: ILifecycleService,
 		@IWorkbenchLayoutService private readonly layout: IWorkbenchLayoutService,
-		@IContextKeyService private readonly contextKeys: IContextKeyService,
-		@ICommandService private readonly commands: ICommandService,
 	) {
 		super();
 		this._register(this.editors.onDidActiveEditorChange(() => this.handleActiveEditorChanged()));
@@ -102,10 +97,6 @@ export class AdeEditorService extends Disposable implements IAdeEditorService {
 		return this.projects.selectedProject?.uri;
 	}
 	async openCloudHosts(alias?: string, options?: { readonly side?: boolean }) {
-		if (AexusWorkViewContext.getValue(this.contextKeys)) {
-			await this.commands.executeCommand('workbench.action.aexus.switchToBuild');
-		}
-
 		AdeCloudHostsEditorPane.makeRoom(this.layout);
 
 		for (const group of this.groups.groups) {

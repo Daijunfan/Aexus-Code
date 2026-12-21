@@ -154,7 +154,7 @@ async function verifyDaemon(employee, mode) {
     if (mode === 'ipc') {
       const index = await rpc('api.docs', { document: 'index' })
       const ids = Array.from(index.markdown.matchAll(/^- `(core\/[^`]+)`$/gm), match => match[1])
-      assert.ok(ids.length >= 20)
+      assert.ok(ids.length >= 19)
       for (const document of ids) {
         const doc = await rpc('api.docs', { document })
         const file = path.relative(path.join(doc.catalogRoot, 'core'), doc.path)

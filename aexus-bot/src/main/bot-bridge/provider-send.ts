@@ -1,9 +1,8 @@
 import { randomInt } from 'node:crypto'
 import { setTimeout as sleep } from 'node:timers/promises'
-import type { ChatProviderId } from '../../shared/chats'
-import type { BotProvider } from '../../shared/bot-workers'
 
-export type RateLimitedProvider = ChatProviderId | BotProvider | 'grokbot'
+export type BotProvider = 'dots' | 'grok'
+export type RateLimitedProvider = BotProvider | 'grokbot'
 
 /**
  * Hard safety floor for consecutive message submissions to the SAME LLM vendor.

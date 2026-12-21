@@ -1,29 +1,30 @@
-import { createHash, randomUUID } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
 import path from 'node:path'
-import { BOT_BROWSER_HOMES, botBrowserUrl } from '../shared/bot-browser'
+import { botBrowserUrl } from '../shared/bot-browser'
 import type { NativeBotProfile } from '../shared/bot-management'
 import { DEFAULT_DOT_AVATAR, type BotProvider } from '../shared/bot-workers'
 import type { ChatGroup } from '../shared/chat-groups'
 import { APP_HOME } from '../shared/core-paths'
 import { isAppAdministrator, requireAppAdministrator } from './application-authority'
 import { atomicJson, readJson } from './atomic-file'
-import { callerEmployee } from './authorization'
+import { callerEmployee, operatorContext, withCaller } from './authorization'
 import { ensureBotRuntime, ensureFreshBotWebViewAuth, readNativeClipboardImage } from './bot-bridge/bot-runtime'
 import {
-  botPage, isNativeBotTransportReady, readBridgeAuthRequiredMessage, remoteBots,
-  remoteComposerOptions, remoteCreate, remoteStop, syncBotChromeAuth, type RemoteBot,
+  botPage, isNativeBotTransportReady, remoteBots,
+  remoteComposerOptions, remoteStop, syncBotChromeAuth, type RemoteBot,
 } from './bot-bridge/client'
+import { dotNativeTransport } from './bot-bridge/dot-native'
+import { grokBotNativeTransport, startGrokBotPkceLogin, type GrokBotPkceLoginHandle } from './bot-bridge/grok-bot-native'
 import { cachedComposerChoices, saveComposerChoices } from './bot-bridge/composer-cache'
 import { getNativeWebHost, validateNativeUrl } from './bot-bridge/native-host'
-import { CHROME_RELAY_AUTH_REQUIRED, ChromeRelayError, isChromeRelayAuthRequiredError } from './bot-bridge/relay-protocol'
 import type { BotStreamEvent } from './bot-bridge/transport'
 import { manageBotRequest } from './bot-management'
 import {
   botDirectRequest, botDirectTarget, botFileEndpoint, readBotFile, readBotReplyAfter, sendBotMessage,
 } from './bot-workers-messaging'
 import {
-  botGroup, configureBotWatchHost, connect, disconnect, emitBotStream, flights,
-  lastBotActivity, mutateBotGroup, onBotStream, recentlyStoppedBots, requireBot,
+  botGroup, classifyBotAuthError, configureBotWatchHost, connect, disconnect, emitBotStream, flights,
+  lastBotActivity, markProviderAuthError, mutateBotGroup, onBotStream, recentlyStoppedBots, requireBot,
   saveBotMessages, scheduleBackgroundBotSync, setBotStreamEmitter, setWatchesStopped,
   stopWatchLifecycle, syncMessages, watches, withBotMessageLock,
 } from './bot-workers-watches'
@@ -42,11 +43,11 @@ export {
   onBotStream, readBotFile, readBotReplyAfter, requireBot, sendBotMessage, setBotStreamEmitter,
 }
 
-const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
 const resolveAppHome = () => process.env.AEXUS_BOT_HOME || APP_HOME
 const resolveRemovedFile = () => path.join(resolveAppHome(), 'bot-removed.json')
 const removedBots = () => readJson<Record<string, { group: ChatGroup; removedAt: number }>>(resolveRemovedFile(), () => ({}))
 const skipNavigationLabel = (label?: string) => /^(?:skip to (?:main )?content|跳[至到](?:主要)?(?:内容|正文))$/i.test(label?.trim() ?? '')
+let activePkceLoginHandle: GrokBotPkceLoginHandle | null = null
 
 export function followBot(botId: string, onEvent: (event: BotStreamEvent) => void, signal?: AbortSignal): () => void {
   requireBot(botId)
@@ -314,12 +315,9 @@ export function startBotWorkers(): void {
 }
 
 export async function stopBotWorkers(): Promise<void> {
+  activePkceLoginHandle?.cancel()
+  activePkceLoginHandle = null
   stopWatchLifecycle()
-}
-
-function bridgeAuthRequiredError(extBridge: unknown): ChromeRelayError | null {
-  const msg = readBridgeAuthRequiredMessage(extBridge)
-  return msg ? new ChromeRelayError(CHROME_RELAY_AUTH_REQUIRED, msg, 401) : null
 }
 
 export async function botRequest(command: string, args: Record<string, any>): Promise<any> {
@@ -448,49 +446,7 @@ export async function botRequest(command: string, args: Record<string, any>): Pr
     emitChatChange(group.id)
     return group
   }
-  if (command === 'bot.browser-inspect') {
-    const provider = args.provider as BotProvider
-    return botPage(provider, args.url ?? BOT_BROWSER_HOMES[provider], 'inspect', { match: args.match })
-  }
-  if (command === 'bot.browser-reload') {
-    const { extBridge } = await ensureBotRuntime()
-    if (!extBridge.connected) {
-      const authErr = bridgeAuthRequiredError(extBridge)
-      if (authErr) throw authErr
-      throw Error('Connect the Aexus Chrome extension first.')
-    }
-    return extBridge.reloadExtension()
-  }
-  if (command === 'bot.browser-open') {
-    if (args.id !== undefined && args.provider !== undefined) throw Error('Choose a saved conversation or a provider.')
-    const group = args.id === undefined ? undefined : requireBot(args.id)
-    const provider: BotProvider = group?.bot!.provider ?? args.provider
-    if (provider !== 'dots' && provider !== 'grok') throw Error('Choose Dot or Grok.')
-    const url = botBrowserUrl(provider, group?.bot!.browserUrl ?? BOT_BROWSER_HOMES[provider])
-    const { extBridge } = await ensureBotRuntime()
-    if (!extBridge.connected) {
-      const nativeHost = getNativeWebHost()
-      if (nativeHost?.isAvailable()) {
-        const nativeProvider = provider === 'grok' ? 'grokbot' : 'dots'
-        const res = await nativeHost.openAuthWindow(nativeProvider, url)
-        return { opened: Boolean(res.opened), url: res.url || url, transport: 'native_webview' }
-      }
-      const authErr = bridgeAuthRequiredError(extBridge)
-      if (authErr) throw authErr
-      throw Object.assign(Error('Connect the Aexus Chrome extension to open this webpage.'), { code: 'BOT_CHROME_REQUIRED', status: 503 })
-    }
-    try {
-      await extBridge.openBotPage(provider, url)
-    } catch (cause) {
-      if ((cause as Error).message.includes('Unknown RPC method')) {
-        throw Object.assign(Error('Reload Aexus Bot Chats Relay in chrome://extensions, then open the webpage again.'), { code: 'BOT_CHROME_UPGRADE_REQUIRED', status: 503 })
-      }
-      if (isChromeRelayAuthRequiredError(cause) && cause instanceof Error) Object.assign(cause, { code: CHROME_RELAY_AUTH_REQUIRED })
-      throw cause
-    }
-    return { opened: true, url }
-  }
-  if (['bot.catalog', 'bot.profile', 'bot.connect', 'bot.configure', 'bot.members', 'bot.native-create', 'bot.control', 'bot.native-delete'].includes(command)) {
+  if (['bot.catalog', 'bot.profile', 'bot.connect', 'bot.configure', 'bot.members', 'bot.native-create', 'bot.create', 'bot.group-create', 'bot.control', 'bot.native-delete'].includes(command)) {
     return manageBotRequest(command, args, {
       connections: () => listBots(true),
       updated: (profile) => {
@@ -566,14 +522,19 @@ export async function botRequest(command: string, args: Record<string, any>): Pr
         const bots = remote.filter((b) => !removed.some((r) => r.group.bot?.provider === b.provider && (r.group.bot.remoteId === b.id || (b.nativeId && r.group.bot.nativeId === b.nativeId))))
         for (const bot of bots) {
           const saved = importBot(bot)
-          if (provider === 'grok' && !watches.has(saved.id)) void connect(saved.id).catch(() => {})
+          await syncMessages(saved.id).catch(() => {})
+          if (!watches.has(saved.id)) void connect(saved.id).catch(() => {})
         }
         return { provider, connected: true, count: bots.length }
       } catch (error) {
-        const errorCode = isChromeRelayAuthRequiredError(error)
-          ? CHROME_RELAY_AUTH_REQUIRED
-          : typeof (error as { code?: unknown })?.code === 'string' ? (error as { code: string }).code : undefined
-        return { provider, connected: false, error: (error as Error).message, ...(errorCode ? { errorCode } : {}) }
+        const authInfo = classifyBotAuthError(error)
+        if (authInfo.isAuth) markProviderAuthError(provider, error)
+        return {
+          provider,
+          connected: false,
+          error: authInfo.message,
+          ...(authInfo.code ? { errorCode: authInfo.code } : {}),
+        }
       }
     }))
     emitCoreEvent({ channel: 'bot:changed', payload: { at: Date.now() } })
@@ -612,49 +573,6 @@ export async function botRequest(command: string, args: Record<string, any>): Pr
     if (args.avatar !== undefined && g.bot!.provider !== 'dots') throw Error('Grok uses its native appearance')
     if (args.expectedRevision !== undefined && args.expectedRevision !== (g.bot!.appearanceRevision ?? 1)) throw Error('Bot appearance changed; reload before saving')
     return { id: g.id, avatar: g.bot!.provider === 'dots' ? DEFAULT_DOT_AVATAR : undefined, revision: g.bot!.appearanceRevision ?? 1, editable: false, native: true, renderer: g.bot!.provider === 'dots' ? 'openai-codey' : 'grok-native' }
-  }
-  if (command === 'bot.create' || command === 'bot.group-create') {
-    if (typeof args.name !== 'string' || !args.name.trim() || args.name.length > 80 || typeof args.clientRequestId !== 'string' || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(args.clientRequestId)) {
-      throw Error('Provide a name and stable UUID clientRequestId')
-    }
-    let members: string[] | undefined
-    if (command === 'bot.group-create') {
-      const rawMembers = Array.isArray(args.members) ? args.members : []
-      if (!rawMembers.length || rawMembers.length > 50) throw Error('Choose 1–50 Grok bots')
-      const nativeList = await remoteBots('grok').catch(() => [])
-      members = rawMembers.map((id: string) => {
-        const local = botGroup(id)
-        if (local) {
-          if (local.bot!.provider !== 'grok' || local.bot!.kind !== 'private') throw Error('Choose native Grok bots')
-          return local.bot!.nativeId || local.bot!.remoteId
-        }
-        const remoteMatch = nativeList.find((b) => b.kind === 'private' && (b.nativeId === id || b.id === id))
-        if (remoteMatch) return remoteMatch.nativeId || remoteMatch.id
-        throw Error('Choose native Grok bots')
-      })
-    }
-    const file = path.join(resolveAppHome(), 'bot-requests.json')
-    const requests = readJson<Record<string, { fingerprint: string; id?: string }>>(file, () => ({}))
-    const key = args.clientRequestId, fingerprint = hash([command, args.name, args.description ?? '', members ?? null]), previous = requests[key]
-    if (previous && previous.fingerprint !== fingerprint) throw Error('Creation request ID already used with different arguments')
-    if (previous?.id && botGroup(previous.id)) return botGroup(previous.id)
-    if (previous?.id && removedBots()[previous.id]) throw Error('This bot was removed; use bot.restore to reconnect it')
-    requests[key] = { fingerprint }
-    atomicJson(file, requests, true)
-    return flights.run('create:' + key, async () => {
-      const existing = (await remoteBots('grok', { fresh: true })).find((b) => b.id === key || b.nativeId === key)
-      if (existing && (existing.name !== args.name.trim() || existing.kind !== (members ? 'group' : 'private'))) {
-        throw Error('This remote creation identity belongs to another native conversation')
-      }
-      const remote = existing ?? (await remoteCreate(args.name.trim(), args.description ?? '', key, members)), g = importBot(remote)
-      const latest = readJson<typeof requests>(file, () => ({}))
-      latest[key] = { fingerprint, id: g.id }
-      atomicJson(file, latest, true)
-      emitCoreEvent({ channel: 'bot:changed', payload: { provider: 'grok', at: Date.now() } })
-      await syncMessages(g.id)
-      await connect(g.id)
-      return botGroup(g.id)
-    })
   }
   if (command === 'bot.webview-status') {
     const host = getNativeWebHost()
@@ -706,19 +624,55 @@ export async function botRequest(command: string, args: Record<string, any>): Pr
     const host = getNativeWebHost()
     const now = new Date().toISOString()
     const requested = args.providerId as string | undefined
-    const list = requested ? [requested] : ['dots', 'grokbot']
+    const normalizePid = (raw: string) =>
+      raw === 'grok' || raw === 'grokbot' ? 'grokbot' : raw === 'chatgpt' || raw === 'dots' ? 'dots' : raw
+    const list = requested ? [normalizePid(requested)] : ['dots', 'grokbot']
     const providers: Record<string, unknown> = {}
     for (const pid of list) {
-      providers[pid] = host?.isAvailable()
-        ? await host.getAuthStatus(pid)
-        : { providerId: pid, authenticated: false, state: 'unavailable', checkedAt: now, detail: 'In-app browser is unavailable in headless mode.' }
+      if (host?.isAvailable()) {
+        providers[pid] = await host.getAuthStatus(pid)
+        continue
+      }
+      if (pid === 'dots') {
+        const ready = await dotNativeTransport.isReady('dots').catch(() => false)
+        providers[pid] = ready
+          ? { providerId: 'dots', authenticated: true, state: 'ready', checkedAt: now }
+          : {
+              providerId: 'dots',
+              authenticated: false,
+              state: 'login_required',
+              supportsExternalPkce: false,
+              checkedAt: now,
+              detail: 'OpenAI Dot session is unavailable or expired. Sign in via Codex (~/.codex/auth.json) or https://chatgpt.com.',
+            }
+      } else if (pid === 'grokbot') {
+        const ready = await grokBotNativeTransport.isReady('grok').catch(() => false)
+        providers[pid] = ready
+          ? { providerId: 'grokbot', authenticated: true, state: 'ready', checkedAt: now }
+          : {
+              providerId: 'grokbot',
+              authenticated: false,
+              state: 'login_required',
+              supportsExternalPkce: true,
+              checkedAt: now,
+              detail: 'Grok Bot native session is not signed in. Use Sign in (external PKCE) to authenticate.',
+            }
+      } else {
+        providers[pid] = {
+          providerId: pid,
+          authenticated: false,
+          state: 'unavailable',
+          checkedAt: now,
+          detail: 'Unknown provider.',
+        }
+      }
     }
     return { available: Boolean(host?.isAvailable()), providers }
   }
   if (command === 'bot.auth-open') {
+    const rawPid = String(args.providerId || 'dots')
+    const providerId = rawPid === 'grok' || rawPid === 'grokbot' ? 'grokbot' : rawPid === 'chatgpt' || rawPid === 'dots' ? 'dots' : rawPid
     const host = getNativeWebHost()
-    if (!host?.isAvailable()) throw Object.assign(Error('In-app sign-in requires the desktop app.'), { code: 'NATIVE_WEBVIEW_UNAVAILABLE', status: 503 })
-    const providerId = String(args.providerId)
     const allowLoopback = process.env.AEXUS_BOT_TEST_ALLOW_LOOPBACK_WEBVIEW === '1' || process.env.AEXUS_BOT_HIDDEN === '1'
     let safeUrl: string | undefined
     if (args.url) {
@@ -726,7 +680,58 @@ export async function botRequest(command: string, args: Record<string, any>): Pr
       if (!checked.ok || !checked.normalized) throw Object.assign(Error(checked.reason || 'Invalid provider URL.'), { code: 'INVALID_NATIVE_URL', status: 400 })
       safeUrl = checked.normalized
     }
-    return await host.openAuthWindow(providerId, safeUrl)
+    if (host?.isAvailable()) {
+      return await host.openAuthWindow(providerId, safeUrl)
+    }
+    if (providerId === 'grokbot') {
+      activePkceLoginHandle?.cancel()
+      const handle = startGrokBotPkceLogin()
+      activePkceLoginHandle = handle
+      void handle
+        .waitForToken()
+        .then(async () => {
+          if (activePkceLoginHandle !== handle) return
+          activePkceLoginHandle = null
+          grokBotNativeTransport.clearAuthCache()
+          await withCaller(operatorContext(), () => botRequest('bot.sync', {})).catch(() => {})
+          emitCoreEvent({
+            channel: 'bot:changed',
+            payload: { kind: 'auth', providerId: 'grokbot', uuid: handle.uuid, state: 'ready', at: Date.now() },
+          })
+        })
+        .catch((err) => {
+          const isSuperseded = activePkceLoginHandle !== handle
+          if (!isSuperseded) activePkceLoginHandle = null
+          if (isSuperseded || (err as { code?: unknown })?.code === 'BOT_LOGIN_CANCELLED') return
+          emitCoreEvent({
+            channel: 'bot:changed',
+            payload: {
+              kind: 'auth',
+              providerId: 'grokbot',
+              uuid: handle.uuid,
+              state: 'error',
+              error: err instanceof Error ? err.message : String(err),
+              at: Date.now(),
+            },
+          })
+        })
+      return {
+        opened: true,
+        mode: 'external_pkce',
+        providerId: 'grokbot',
+        url: handle.loginUrl,
+        uuid: handle.uuid,
+      }
+    }
+    if (providerId === 'dots') {
+      return {
+        opened: true,
+        mode: 'external_url',
+        providerId: 'dots',
+        url: safeUrl || 'https://chatgpt.com/dots/home',
+      }
+    }
+    throw Object.assign(Error('In-app sign-in requires the desktop app.'), { code: 'NATIVE_WEBVIEW_UNAVAILABLE', status: 503 })
   }
   if (command === 'bot.sync-chrome-auth') {
     const requested = args.providerId as string | undefined

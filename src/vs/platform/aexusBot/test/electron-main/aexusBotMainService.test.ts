@@ -9,7 +9,9 @@ import { promises as fs } from 'fs';
 import type { Server } from 'http';
 import { tmpdir } from 'os';
 import { Emitter } from '../../../../base/common/event.js';
+import { DisposableStore } from '../../../../base/common/lifecycle.js';
 import { basename, join } from '../../../../base/common/path.js';
+import { ProxyChannel } from '../../../../base/parts/ipc/common/ipc.js';
 import { upcastPartial } from '../../../../base/test/common/mock.js';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../base/test/common/utils.js';
 import { BrowserViewPresentation, BrowserViewStorageScope } from '../../../browserView/common/browserView.js';
@@ -18,7 +20,7 @@ import type { IBrowserViewMainService } from '../../../browserView/electron-main
 import type { IEnvironmentMainService } from '../../../environment/electron-main/environmentMainService.js';
 import { ILifecycleMainService, ShutdownEvent, ShutdownReason } from '../../../lifecycle/electron-main/lifecycleMainService.js';
 import { NullLogService } from '../../../log/common/log.js';
-import type { IAexusBotDownloadEvent } from '../../common/aexusBot.js';
+import type { IAexusBotDownloadEvent, IAexusBotMainService } from '../../common/aexusBot.js';
 import { AexusBotMainService } from '../../electron-main/aexusBotMainService.js';
 
 suite('AexusBotMainService', () => {
@@ -28,13 +30,11 @@ suite('AexusBotMainService', () => {
 	let lifecycle: Emitter<ShutdownEvent>;
 	let server: Server | undefined;
 	let view: BrowserView | undefined;
-	let savedHome: string | undefined;
-	let savedRoot: string | undefined;
+	let savedEnv: NodeJS.ProcessEnv;
 
 	setup(async () => {
 		root = await fs.mkdtemp(join(tmpdir(), 'aexus-bot-service-'));
-		savedHome = process.env.AEXUS_BOT_HOME;
-		savedRoot = process.env.AEXUS_BOT_EMBEDDED_DIR;
+		savedEnv = Object.fromEntries(['AEXUS_BOT_HOME', 'AEXUS_BOT_EMBEDDED_DIR', 'AEXUS_ADE_TOKEN', 'ade_control_socket'].map(key => [key, process.env[key]]));
 		process.env.AEXUS_BOT_HOME = root;
 		process.env.AEXUS_BOT_EMBEDDED_DIR = root;
 		lifecycle = disposables.add(new Emitter<ShutdownEvent>());
@@ -54,7 +54,7 @@ suite('AexusBotMainService', () => {
 			server.closeAllConnections();
 			server = undefined;
 		}
-		for (const [key, value] of Object.entries({ AEXUS_BOT_HOME: savedHome, AEXUS_BOT_EMBEDDED_DIR: savedRoot })) {
+		for (const [key, value] of Object.entries(savedEnv)) {
 			if (value === undefined) {
 				delete process.env[key];
 			} else {
@@ -70,7 +70,7 @@ suite('AexusBotMainService', () => {
 		await fs.writeFile(join(root, 'out', 'main', 'daemon.js'), source);
 	}
 
-	async function external(busy: boolean): Promise<string> {
+	async function external(): Promise<string> {
 		const { createServer } = await import('http');
 		await fs.writeFile(join(root, 'control.token'), 'test-token\n');
 		server = createServer(async (req, res) => {
@@ -83,16 +83,10 @@ suite('AexusBotMainService', () => {
 				res.end('OK');
 				return;
 			}
-			if (req.method === 'POST' && req.headers.origin === 'http://' + req.headers.host) {
-				if (req.url === '/api/login' && body === '{"token":"test-token"}') {
-					res.setHeader('Set-Cookie', 'aexus_bot_session=logged-in; HttpOnly; SameSite=Strict; Path=/');
-					res.end('{}');
-					return;
-				}
-				if (req.url === '/api/rpc' && req.headers.authorization === 'Bearer test-token' && body === '{"cmd":"session.list","args":{"live":true}}') {
-					res.end(JSON.stringify({ ok: true, data: [{ busy: false }, { busy }] }));
-					return;
-				}
+			if (req.method === 'POST' && req.headers.origin === 'http://' + req.headers.host && req.url === '/api/login' && body === '{"token":"test-token"}') {
+				res.setHeader('Set-Cookie', 'aexus_bot_session=logged-in; HttpOnly; SameSite=Strict; Path=/');
+				res.end('{}');
+				return;
 			}
 			res.writeHead(403).end();
 		});
@@ -131,6 +125,25 @@ suite('AexusBotMainService', () => {
 		assert.strictEqual(await fs.readFile(join(root, 'stop'), 'utf8'), 'aexus-bot:shutdown');
 	});
 
+	test('forwards only light and dark daemon theme requests through the renderer proxy', async () => {
+		await daemon(`
+			process.on('message', () => process.exit(0));
+			process.send({ type: 'aexus-bot:theme', theme: 'system' });
+			process.send({ type: 'aexus-bot:theme', theme: 'light' });
+			process.send({ type: 'aexus-bot:theme', theme: 'dark' });
+			process.send({ type: 'aexus-bot:ready', port: 32123 });
+		`);
+		const channel = ProxyChannel.fromService(service, disposables.add(new DisposableStore()));
+		const proxy = ProxyChannel.toService<IAexusBotMainService>({
+			listen: (event, arg) => channel.listen(undefined, event, arg),
+			call: (command, arg) => channel.call(undefined, command, arg)
+		});
+		const themes: string[] = [];
+		disposables.add(proxy.onDidRequestTheme(theme => themes.push(theme)));
+		assert.strictEqual((await service.ensureStarted()).state, 'ready');
+		assert.deepStrictEqual(themes, ['light', 'dark']);
+	});
+
 	test('reports a conflicting runtime lock without deleting it and retries after release', async () => {
 		await daemon('process.exit(1)');
 		await fs.writeFile(join(root, 'runtime.lock'), 'standalone');
@@ -157,28 +170,32 @@ suite('AexusBotMainService', () => {
 		}
 	});
 
-	test('cold blockers and external attach use loopback only and leave the external owner running', async () => {
-		assert.deepStrictEqual(await service.getWorkBlockers(), []);
-		const url = await external(true);
-		assert.deepStrictEqual(await service.getWorkBlockers(), ['work-view-active']);
+	test('strips Build control credentials from the Work daemon environment', async () => {
+		process.env.AEXUS_ADE_TOKEN = 'test-token';
+		process.env.ade_control_socket = 'test-socket';
+		await daemon(`
+			const keys = Object.keys(process.env).filter(key => /^(AEXUS_ADE_|ADE_)/i.test(key));
+			require('fs').writeFileSync('inherited', JSON.stringify(keys));
+			process.on('message', () => process.exit(0));
+			process.send({ type: 'aexus-bot:ready', port: 32123 });
+		`);
+		assert.strictEqual((await service.ensureStarted()).state, 'ready');
+		assert.deepStrictEqual(JSON.parse(await fs.readFile(join(root, 'inherited'), 'utf8')), []);
+	});
+
+	test('external attach uses loopback only and leaves the external owner running', async () => {
+		const url = await external();
 		assert.strictEqual((await service.ensureStarted()).url, url);
 		await service.shutdown();
-		assert.deepStrictEqual(await service.getWorkBlockers(), ['work-view-active']);
+		assert.strictEqual((await service.ensureStarted()).url, url);
 	});
 
-	test('distinguishes an idle server from an unavailable session query', async () => {
-		await external(false);
-		assert.deepStrictEqual(await service.getWorkBlockers(), []);
-		await fs.writeFile(join(root, 'control.token'), 'expired');
-		assert.deepStrictEqual(await service.getWorkBlockers(), ['work-view-unavailable']);
-	});
-
-	test('isolates authentication, grants, theme, zoom and draft state', async () => {
-		const url = await external(true);
+	test('isolates authentication, grants, theme and zoom', async () => {
+		const url = await external();
 		const contents = Object.assign(new EventEmitter(), {
 			isDestroyed: () => false,
 			setZoomFactor: (value: number) => zoom = value,
-			executeJavaScript: async (code: string) => { script = code; return code.includes('getStatus()?.dirty'); }
+			executeJavaScript: async (code: string) => { script = code; }
 		});
 		let zoom = 0;
 		let script = '';
@@ -213,13 +230,12 @@ suite('AexusBotMainService', () => {
 		assert.strictEqual(color, '#08090b');
 		assert.strictEqual(zoom, 1.25);
 		assert.ok(script.includes('setTheme("dark")') && script.includes('setVisible(false)'));
-		assert.deepStrictEqual(await service.getWorkBlockers('work'), ['work-view-active', 'work-view-draft']);
 		contents.emit('destroyed');
 		assert.strictEqual(contents.listenerCount('did-fail-load'), 0);
 	});
 
 	test('accepts Work, same-origin blob and data downloads, reports outcomes and blocks external URLs', async () => {
-		const origin = await external(false);
+		const origin = await external();
 		const session = Object.assign(new EventEmitter(), { cookies: { async set() { } }, webRequest: { onCompleted() { } } });
 		const contents = Object.assign(new EventEmitter(), { isDestroyed: () => false });
 		view = {
@@ -262,13 +278,5 @@ suite('AexusBotMainService', () => {
 			assert.ok(blocked, url);
 		}
 		contents.emit('destroyed');
-	});
-
-	test('a hung renderer cannot hide active turns or stall the update check', async () => {
-		await external(true);
-		view = { getWebContentsView: () => ({ webContents: { isDestroyed: () => false, executeJavaScript: () => new Promise(() => { }) } }) } as unknown as BrowserView;
-		const start = Date.now();
-		assert.deepStrictEqual(await service.getWorkBlockers('work'), ['work-view-active', 'work-view-unavailable']);
-		assert.ok(Date.now() - start < 1000);
 	});
 });

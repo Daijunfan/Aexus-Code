@@ -27,7 +27,6 @@ export class WorkViewService extends Disposable implements IWorkViewService {
 	private readonly changed = this._register(new Emitter<WorkspaceView>());
 	readonly onDidChangeView = this.changed.event;
 	private readonly workActive = AexusWorkViewContext.bindTo(this.contextKeys);
-	private readonly bot = ProxyChannel.toService<IAexusBotMainService>(this.mainProcessService.getChannel(AEXUS_BOT_CHANNEL_NAME));
 	private host?: WorkViewHost;
 	private view?: WorkspaceView;
 
@@ -54,17 +53,14 @@ export class WorkViewService extends Disposable implements IWorkViewService {
 		}
 		const work = view === 'work';
 		if (work && !this.host) {
-			this.host = this._register(this.instantiation.createInstance(WorkViewHost, this.bot));
+			const bot = ProxyChannel.toService<IAexusBotMainService>(this.mainProcessService.getChannel(AEXUS_BOT_CHANNEL_NAME));
+			this.host = this._register(this.instantiation.createInstance(WorkViewHost, bot));
 		}
 		this.view = view;
 		this.workActive.set(work);
 		this.storage.store(activeViewKey, view, StorageScope.PROFILE, StorageTarget.USER);
 		this.host?.setVisible(work);
 		this.changed.fire(view);
-	}
-
-	getWorkBlockers(): Promise<readonly string[]> {
-		return this.bot.getWorkBlockers(this.host?.browserViewId);
 	}
 }
 

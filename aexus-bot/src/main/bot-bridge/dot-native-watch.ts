@@ -1,16 +1,21 @@
+import { createHash } from 'node:crypto'
 import WebSocket from 'ws'
 import type { BotBinding } from '../../shared/bot-workers'
 import { normalizeDotMessage, type DotSession, type DotWsFrame } from './dot-native-codec'
 import { getNativeWebHost, type NativeWebSocketHandle } from './native-host'
+import { createProxyWebSocketAgent } from './proxy-fetch'
 import type { BotTransportMessage, BotTransportWatchOptions } from './transport'
-import { createWatchLoopController, setBoundedMapEntry } from './watch-loop'
+import { createWatchLoopController, SeenStateTracker, setBoundedMapEntry } from './watch-loop'
 
 const POLL_RAPID_MS = 600
 const POLL_IDLE_MS = 3_000
 const BACKOFF_BASE_MS = 1_000
 const BACKOFF_MAX_MS = 30_000
 const WS_CONNECT_TIMEOUT_MS = 15_000
+const STREAM_QUIET_MS = 3_000
 const noopWsError = (): void => {}
+const dotRevisionDigest = (value: unknown): string =>
+  createHash('sha256').update(JSON.stringify(value)).digest('hex')
 
 export interface DotNativeWatchContext {
   getOrigin(): string
@@ -27,6 +32,8 @@ export async function runDotNativeWatch(
 ): Promise<() => void> {
   const botId = binding.nativeId || binding.remoteId
   const seenRevisions = new Map<string, string>()
+  const seenTracker = new SeenStateTracker({ initialKnownIds: options.knownIds, maxSeen: 800, maxKnown: 1_000 })
+  const activePartials = new Map<string, BotTransportMessage>()
   if (options.knownIds) {
     for (const id of options.knownIds) {
       setBoundedMapEntry(seenRevisions, id, '__known__', 1_000)
@@ -39,6 +46,7 @@ export async function runDotNativeWatch(
   let wsFailures = 0
   let ensuredViewKey: string | null = null
   let wsThinking = false
+  let activePartialId: string | null = null
 
   const closeSocket = () => {
     if (wsHandle) {
@@ -75,10 +83,29 @@ export async function runDotNativeWatch(
     for (const msg of messages) {
       if (seenRevisions.get(msg.id) === msg.revision) continue
       setBoundedMapEntry(seenRevisions, msg.id, msg.revision, 1_000)
+      seenTracker.remember(msg.id, msg.text, msg.revision)
       fresh.push(msg)
     }
     if (fresh.length) {
       options.onMessages?.(fresh)
+    }
+  }
+
+  const finalizeActivePartials = () => {
+    if (loop.isStopped()) return
+    for (const [id, partial] of [...activePartials.entries()]) {
+      seenTracker.clearQuiet(id)
+      activePartials.delete(id)
+      if (activePartialId === id) activePartialId = null
+      const finalText = seenTracker.seenTextById.get(id) ?? partial.text
+      const finalized: BotTransportMessage = {
+        ...partial,
+        generating: false,
+        text: finalText,
+        revision: dotRevisionDigest([finalText, false, partial.files]),
+      }
+      deliverMessages([finalized])
+      loop.emitStream({ kind: 'done', messageId: id })
     }
   }
 
@@ -104,6 +131,8 @@ export async function runDotNativeWatch(
     shouldContinuePolling: () => !wsHandle && !nodeWs,
     onConnect: () => connect(),
     onCleanup: () => {
+      seenTracker.clearAllQuiet()
+      activePartials.clear()
       closeSocket()
     },
   })
@@ -114,6 +143,66 @@ export async function runDotNativeWatch(
       loop.scheduleFallbackPoll({ forceImmediate: true })
     }
   })
+
+  const emitPartialUpdate = (msg: BotTransportMessage, isPartial: boolean) => {
+    if (msg.role === 'assistant') {
+      const delta = seenTracker.computeDelta(msg.id, msg.text)
+      if (delta) {
+        loop.emitStream({
+          kind: 'delta',
+          text: delta,
+          delta,
+          messageId: msg.id,
+          ...(msg.authorName ? { authorName: msg.authorName } : {}),
+        })
+      }
+    }
+
+    if (msg.role === 'assistant' && isPartial) {
+      wsThinking = true
+      activePartialId = msg.id
+      const partialMsg: BotTransportMessage = {
+        ...msg,
+        generating: true,
+        revision: dotRevisionDigest([msg.text, true, msg.files]),
+      }
+      activePartials.set(msg.id, partialMsg)
+      deliverMessages([partialMsg])
+      seenTracker.scheduleQuiet(msg.id, STREAM_QUIET_MS, () => {
+        if (loop.isStopped()) return
+        const latest = activePartials.get(msg.id)
+        if (!latest) return
+        activePartials.delete(msg.id)
+        if (activePartialId === msg.id) activePartialId = null
+        wsThinking = false
+        const finalText = seenTracker.seenTextById.get(msg.id) ?? latest.text
+        const doneMsg: BotTransportMessage = {
+          ...latest,
+          generating: false,
+          text: finalText,
+          revision: dotRevisionDigest([finalText, false, latest.files]),
+        }
+        deliverMessages([doneMsg])
+        loop.emitStream({ kind: 'done', messageId: msg.id })
+      })
+      return
+    }
+
+    if (msg.role === 'assistant') {
+      wsThinking = false
+      seenTracker.clearQuiet(msg.id)
+      activePartials.delete(msg.id)
+      if (activePartialId === msg.id) activePartialId = null
+    }
+    const finalMsg: BotTransportMessage =
+      msg.role === 'assistant'
+        ? { ...msg, generating: false, revision: dotRevisionDigest([msg.text, false, msg.files]) }
+        : msg
+    deliverMessages([finalMsg])
+    if (msg.role === 'assistant') {
+      loop.emitStream({ kind: 'done', messageId: msg.id })
+    }
+  }
 
   const handleRawFrame = (raw: string, roomId: string, userId?: string) => {
     if (loop.isStopped()) return
@@ -134,9 +223,11 @@ export async function runDotNativeWatch(
           wsThinking = true
           loop.markRapid(60_000)
           loop.emitStream({ kind: 'thinking', status: 'thinking' })
-        } else if (payload.room_id === roomId && payload.typing === false && wsThinking) {
+        } else if (payload.room_id === roomId && payload.typing === false) {
+          const hadThinking = wsThinking || activePartials.size > 0
           wsThinking = false
-          loop.emitStream({ kind: 'done' })
+          finalizeActivePartials()
+          if (hadThinking) loop.emitStream({ kind: 'done' })
         }
         continue
       }
@@ -144,28 +235,66 @@ export async function runDotNativeWatch(
       if (event.type === 'calpico-room-live') {
         const threads = Array.isArray(payload.threads) ? payload.threads : []
         const active = threads.find((t) => t.is_active) || threads[0]
-        if (payload.room_id === roomId && active?.turn_status === 'in_progress') {
+        const turnStatus = active?.turn_status ?? payload.turn_status
+        const streamState = active?.stream_state ?? payload.stream_state
+        if (payload.room_id === roomId && (turnStatus === 'in_progress' || streamState === 'streaming')) {
           wsThinking = true
           loop.markRapid(60_000)
           loop.emitStream({ kind: 'thinking', status: 'thinking' })
         } else if (
           payload.room_id === roomId &&
-          wsThinking &&
-          active?.turn_status &&
-          active.turn_status !== 'in_progress'
+          (wsThinking || activePartials.size > 0) &&
+          turnStatus &&
+          turnStatus !== 'in_progress'
         ) {
           wsThinking = false
+          finalizeActivePartials()
           loop.emitStream({ kind: 'done' })
         }
         continue
       }
 
-      if (event.type === 'calpico-message-add') {
+      if (event.type === 'calpico-message-delta') {
+        if (payload.room_id && payload.room_id !== roomId) continue
+        const targetId = payload.message_id || payload.message?.id || activePartialId
+        if (!targetId) continue
+        const rawDelta = typeof payload.delta === 'string' ? payload.delta : ''
+        const snapshotText =
+          typeof payload.text === 'string'
+            ? payload.text
+            : payload.message
+              ? normalizeDotMessage(payload.message, userId)?.text
+              : undefined
+        const prevText = seenTracker.seenTextById.get(targetId) ?? ''
+        const nextText = snapshotText ?? (rawDelta ? prevText + rawDelta : prevText)
+        if (!nextText) continue
+        const prevPartial = activePartials.get(targetId)
+        const synthetic: BotTransportMessage = prevPartial
+          ? { ...prevPartial, text: nextText }
+          : {
+              id: targetId,
+              revision: dotRevisionDigest([nextText, true, []]),
+              cursor: targetId,
+              role: 'assistant',
+              text: nextText,
+              createdAt: Date.now(),
+              visibleTimestamp: true,
+              authorName: payload.author_name || payload.message?.author_name || 'Dot',
+              files: [],
+            }
+        emitPartialUpdate(synthetic, true)
+        continue
+      }
+
+      if (event.type === 'calpico-message-add' || event.type === 'calpico-message-update') {
         if (payload.room_id !== roomId || !payload.message) continue
         const normalized = normalizeDotMessage(payload.message, userId)
         if (!normalized) continue
-        if (normalized.role === 'assistant') wsThinking = false
-        deliverMessages([normalized])
+        const isPartial =
+          event.type === 'calpico-message-update'
+            ? payload.is_partial !== false && payload.message.status !== 'completed'
+            : Boolean(payload.is_partial || payload.streaming || payload.message.status === 'in_progress')
+        emitPartialUpdate(normalized, isPartial)
       }
     }
   }
@@ -267,10 +396,14 @@ export async function runDotNativeWatch(
         return
       }
 
+      const proxyAgent = await createProxyWebSocketAgent(wsUrl)
+      if (loop.isStopped()) return
+
       await new Promise<void>((resolve, reject) => {
         const sock = new WebSocket(wsUrl, {
           headers: { origin },
           handshakeTimeout: WS_CONNECT_TIMEOUT_MS,
+          ...(proxyAgent ? { agent: proxyAgent } : {}),
         })
         nodeWs = sock
         let settled = false

@@ -55,7 +55,12 @@ export function SettingsAppearanceSection({
     (scopedRoot!.dataset.shellTheme === 'dark' ||
       (!scopedRoot!.dataset.shellTheme &&
         ['default', 'black', 'space', 'midnight', 'sage', 'dark'].includes(scopedRoot!.dataset.theme ?? '')))
-  const shellTheme = host.themeSource === 'host' && host.hostTheme ? host.hostTheme : draft.shellTheme
+  const shellTheme =
+    draft.shellTheme === 'system'
+      ? 'system'
+      : host.themeSource === 'host' && host.hostTheme
+        ? host.hostTheme
+        : draft.shellTheme
   const darkSurface = shellTheme === 'dark' || (shellTheme === 'system' && scopedDark)
   const inAppHex = (draft.inAppLinkColor || DEFAULT_IN_APP_LINK_COLOR).toLowerCase()
   const extHex = (draft.externalLinkColor || DEFAULT_EXTERNAL_LINK_COLOR).toLowerCase()
@@ -127,7 +132,18 @@ export function SettingsAppearanceSection({
                 className={`settings-mono-theme-card${active ? ' is-active' : ''}`}
                 data-shell-theme-option={opt.id}
                 aria-pressed={active}
-                onClick={() => onSelectShellTheme(opt.id)}
+                onClick={() => {
+                  if (host.themeSource === 'host') {
+                    const prefersDark =
+                      typeof window !== 'undefined' &&
+                      typeof window.matchMedia === 'function' &&
+                      window.matchMedia('(prefers-color-scheme: dark)').matches
+                    const resolved =
+                      opt.id === 'dark' ? 'dark' : opt.id === 'light' ? 'light' : prefersDark ? 'dark' : 'light'
+                    window.__aexusHostControl?.setTheme(resolved)
+                  }
+                  onSelectShellTheme(opt.id)
+                }}
               >
                 <span className={`settings-mono-thumb is-${opt.id}`} aria-hidden="true">
                   <span className="mono-thumb-rail" />

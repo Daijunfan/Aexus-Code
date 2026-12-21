@@ -1,6 +1,8 @@
 """Install an already signed macOS bundle, waiting for an idle workbench."""
+from contextlib import closing
 import ctypes
 import fcntl
+from http.client import HTTPConnection, HTTPException
 import json
 import os
 import plistlib
@@ -143,6 +145,47 @@ def classify_active_sessions(active_sessions, host_commands, allow_detached_anti
     return sorted(blocking), surviving
 
 
+def work_blockers():
+    # Work persists composer drafts itself. Only the daemon knows its live turns.
+    home = Path(os.environ.get('AEXUS_BOT_HOME') or Path.home() / '.aexus-bot')
+    try:
+        try:
+            runtime = json.loads((home / 'web-runtime.json').read_text())
+        except FileNotFoundError:
+            return []
+        pid, port = runtime['pid'], runtime['port']
+        if type(pid) is not int or pid <= 0 or type(port) is not int or not 0 < port <= 65535:
+            raise ValueError('Invalid Work runtime')
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return []  # Stale metadata after an unclean exit.
+
+        # Never send the token through a proxy, redirect or runtime-supplied URL.
+        token = (home / 'control.token').read_text().strip()
+        headers = {'Authorization': f'Bearer {token}', 'Content-Type': 'application/json',
+                   'Origin': f'http://127.0.0.1:{port}'}
+
+        def rpc(payload):
+            with closing(HTTPConnection('127.0.0.1', port, timeout=3)) as conn:
+                conn.request('POST', '/api/rpc', json.dumps(payload), headers)
+                response = conn.getresponse()
+                if response.status != 200:
+                    raise ValueError('Work RPC failed')
+                result = json.load(response)
+                if result['ok'] is not True or not isinstance(result['data'], list):
+                    raise ValueError('Invalid Work response')
+                return result['data']
+
+        sessions = rpc({'cmd': 'session.list', 'args': {'live': True}})
+        bots = rpc({'cmd': 'bot.list'})
+        if any(s['busy'] for s in sessions) or any(group['bot'].get('liveState', 'idle') != 'idle' for group in bots):
+            return ['work-view-active']
+        return []
+    except (OSError, HTTPException, ValueError, KeyError, TypeError, AttributeError, OverflowError):
+        return ['work-view-unavailable']  # Retry before quitting a possibly busy daemon.
+
+
 def window_blockers(main_pids, windows):
     reasons = set()
     surviving_count = 0
@@ -167,6 +210,7 @@ def window_blockers(main_pids, windows):
             reasons.update(str(item) for item in blockers)
         else:
             reasons.add('unknown-blocker-state')
+    reasons.update(work_blockers())
     return sorted(reasons), surviving_count
 
 

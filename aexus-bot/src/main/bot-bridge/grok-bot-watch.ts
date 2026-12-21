@@ -12,7 +12,6 @@ import {
   inspectJwtClaims,
   isGrokAssistantEntry,
   MAX_KNOWN_IDS,
-  rememberKnownId,
   resolveGrokEntryAuthor,
   type ConnectDecodedFrame,
   type GrokBotDecodedBody,
@@ -20,7 +19,7 @@ import {
 } from './grok-bot-connect'
 import { getNativeWebHost } from './native-host'
 import type { BotTransportMessage, BotTransportWatchOptions } from './transport'
-import { createWatchLoopController, setBoundedMapEntry } from './watch-loop'
+import { createWatchLoopController, SeenStateTracker } from './watch-loop'
 
 const WATCH_QUIET_MS = 3_000
 const BACKOFF_BASE_MS = 1_000
@@ -52,14 +51,12 @@ export async function runGrokBotWatch(
       (v): v is string => Boolean(v),
     ),
   )
-  const seenTextById = new Map<string, string>()
-  const seenKeyById = new Map<string, string>()
+  const seen = new SeenStateTracker({
+    initialKnownIds: options.knownIds,
+    maxSeen: 800,
+    maxKnown: MAX_KNOWN_IDS,
+  })
   let hasKnownBaseline = options.knownIds !== undefined
-  const knownIdSet = new Set<string>()
-  for (const id of options.knownIds ?? []) {
-    rememberKnownId(knownIdSet, id, MAX_KNOWN_IDS)
-  }
-  const quietTimers = new Map<string, ReturnType<typeof setTimeout>>()
   let cursor = 0
   let primed = false
   let needsGapCatchUp = false
@@ -70,14 +67,11 @@ export async function runGrokBotWatch(
     grokDigest([text, ...files.map((f) => f.remotePath || f.id), ...(metaKey ? [metaKey] : [])])
 
   const rememberSeen = (id: string, text: string, sig: string) => {
-    rememberKnownId(knownIdSet, id, MAX_KNOWN_IDS)
-    setBoundedMapEntry(seenTextById, id, text, 800)
-    setBoundedMapEntry(seenKeyById, id, sig, 800)
+    seen.remember(id, text, sig)
   }
 
   const clearQuietTimers = () => {
-    for (const timer of quietTimers.values()) clearTimeout(timer)
-    quietTimers.clear()
+    seen.clearAllQuiet()
   }
 
   const pollEntriesOnce = async () => {
@@ -123,7 +117,7 @@ export async function runGrokBotWatch(
       loop.resolveReady()
       return
     }
-    const unknownEntries: GrokBotEntryRaw[] = []
+    const reconcileEntries: GrokBotEntryRaw[] = []
     let maxSeq = 0
     for (const e of entries) {
       const entryAgentId = extractGrokAgentId(e) || extractGrokAgentId(e.decoded)
@@ -138,9 +132,9 @@ export async function runGrokBotWatch(
         const sig = entrySignature(text, files)
         if (
           hasKnownBaseline &&
-          (!knownIdSet.has(id) || (seenKeyById.has(id) && seenKeyById.get(id) !== sig))
+          (!seen.knownIdSet.has(id) || seen.seenKeyById.get(id) !== sig)
         ) {
-          unknownEntries.push(e)
+          reconcileEntries.push(e)
         } else {
           rememberSeen(id, text, sig)
         }
@@ -159,9 +153,9 @@ export async function runGrokBotWatch(
         const sig = entrySignature(text, files, metaKey)
         if (
           hasKnownBaseline &&
-          (!knownIdSet.has(id) || (seenKeyById.has(id) && seenKeyById.get(id) !== sig))
+          (!seen.knownIdSet.has(id) || seen.seenKeyById.get(id) !== sig)
         ) {
-          unknownEntries.push(e)
+          reconcileEntries.push(e)
         } else {
           rememberSeen(id, text, sig)
         }
@@ -170,13 +164,18 @@ export async function runGrokBotWatch(
     cursor = maxSeq
     primed = true
     hasKnownBaseline = true
-    if (unknownEntries.length > 0) {
-      processRows(unknownEntries, agentId)
+    if (reconcileEntries.length > 0) {
+      processRows(reconcileEntries, agentId, { emitStreaming: false })
     }
     loop.resolveReady()
   }
 
-  const processRows = (rawEntries: GrokBotEntryRaw[], expectedAgentId: string) => {
+  const processRows = (
+    rawEntries: GrokBotEntryRaw[],
+    expectedAgentId: string,
+    opts: { emitStreaming?: boolean } = {},
+  ) => {
+    const emitStreaming = opts.emitStreaming !== false
     if (loop.isStopped() || !rawEntries.length) return
     allowedSentOwners.add(expectedAgentId)
     const freshMessages: BotTransportMessage[] = []
@@ -207,8 +206,8 @@ export async function runGrokBotWatch(
         if (!text && files.length === 0) continue
         const id = raw.entryId || `seq-${raw.seq ?? 0}`
         const sig = entrySignature(text, files)
-        if (seenKeyById.get(id) === sig) {
-          rememberKnownId(knownIdSet, id, MAX_KNOWN_IDS)
+        if (seen.seenKeyById.get(id) === sig) {
+          seen.remember(id, text, sig)
           continue
         }
         rememberSeen(id, text, sig)
@@ -242,18 +241,17 @@ export async function runGrokBotWatch(
         meta.fromAgent || '',
       ].join('|')
       const sig = entrySignature(text, files, metaKey)
-      if (seenKeyById.get(id) === sig) {
-        rememberKnownId(knownIdSet, id, MAX_KNOWN_IDS)
+      if (seen.seenKeyById.get(id) === sig) {
+        seen.remember(id, text, sig)
         continue
       }
 
-      const previous = seenTextById.get(id)
-      const delta = previous && text.startsWith(previous) ? text.slice(previous.length) : text
+      const delta = seen.computeDelta(id, text)
       rememberSeen(id, text, sig)
 
       const createdAt = Number.isFinite(Number(body.timestampMs)) ? Number(body.timestampMs) : Date.now()
 
-      if (delta) {
+      if (emitStreaming && delta) {
         loop.emitStream({
           kind: 'delta',
           text: delta,
@@ -267,10 +265,10 @@ export async function runGrokBotWatch(
       const msgCursor = String(updated || id)
       const baseMsg: BotTransportMessage = {
         id,
-        generating: true,
+        generating: emitStreaming,
         revision: grokDigest([
           text,
-          true,
+          emitStreaming,
           files.map((f) => f.remotePath).join(','),
           meta.authorAgentId || '',
           meta.authorName || '',
@@ -288,31 +286,28 @@ export async function runGrokBotWatch(
       }
       freshMessages.push(baseMsg)
 
-      const existingTimer = quietTimers.get(id)
-      if (existingTimer) clearTimeout(existingTimer)
-      const quietTimer = setTimeout(() => {
-        quietTimers.delete(id)
-        if (loop.isStopped()) return
-        const finalText = seenTextById.get(id) ?? text
-        options.onMessages?.([
-          {
-            ...baseMsg,
-            generating: false,
-            text: finalText,
-            revision: grokDigest([
-              finalText,
-              false,
-              files.map((f) => f.remotePath).join(','),
-              meta.authorAgentId || '',
-              meta.authorName || '',
-              meta.toAgent || '',
-              meta.fromAgent || '',
-            ]),
-          },
-        ])
-      }, WATCH_QUIET_MS)
-      quietTimer.unref?.()
-      quietTimers.set(id, quietTimer)
+      if (emitStreaming) {
+        seen.scheduleQuiet(id, WATCH_QUIET_MS, () => {
+          if (loop.isStopped()) return
+          const finalText = seen.seenTextById.get(id) ?? text
+          options.onMessages?.([
+            {
+              ...baseMsg,
+              generating: false,
+              text: finalText,
+              revision: grokDigest([
+                finalText,
+                false,
+                files.map((f) => f.remotePath).join(','),
+                meta.authorAgentId || '',
+                meta.authorName || '',
+                meta.toAgent || '',
+                meta.fromAgent || '',
+              ]),
+            },
+          ])
+        })
+      }
     }
 
     if (freshMessages.length) {
@@ -477,10 +472,17 @@ export async function runGrokBotWatch(
               const { done, value } = await reader.read()
               if (done || controller.signal.aborted) break
               if (value) handleChunk(value)
+              if (decodeError) {
+                void reader.cancel().catch(() => {})
+                break
+              }
             }
           } finally {
             controller.signal.removeEventListener('abort', onAbortCancel)
             reader.releaseLock()
+          }
+          if (decodeError && !loop.isStopped() && !cursorTooOld) {
+            throw decodeError
           }
         }
       }
@@ -541,7 +543,7 @@ export async function runGrokBotWatch(
   }
 
   Object.defineProperty(loop.cleanup, 'knownIdCount', {
-    get: () => knownIdSet.size,
+    get: () => seen.knownIdSet.size,
     configurable: true,
   })
 

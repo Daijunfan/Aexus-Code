@@ -10,6 +10,7 @@ import { handleTelegramRippleClick, handleTelegramRipplePointerDown } from '../c
 import { useSelectionMotion } from '../chat/useSelectionMotion';
 import { interfaceLanguage, interfaceLocale, translate as uiText, useI18n } from '../i18n';
 import { useHubContextActions } from '../navigation/hubActivityStore';
+import { useHostRuntime } from '../runtime/hostContext';
 import { useEmployeesMap, usePreferencesSlice } from '../state/appStore';
 import { useSessionSummaries } from '../state/sessionStore';
 import { clientModSymbol, isClientMac } from '../utils/clientPlatform';
@@ -83,8 +84,12 @@ function GlobalCommandPaletteContent({
   const listId = useId();
   const modKey = clientModSymbol();
   const modCap = isClientMac() ? '⌘' : 'Ctrl';
+  const host = useHostRuntime();
   const activeMode = presentationForView(view);
-  const currentTheme = preferences?.viewAppearance?.[activeMode]?.theme ?? preferences?.theme ?? 'white';
+  const currentTheme =
+    host.themeSource === 'host' && host.hostTheme
+      ? (host.hostTheme === 'dark' ? 'black' : 'white')
+      : (preferences?.viewAppearance?.[activeMode]?.theme ?? preferences?.theme ?? 'white');
 
   const detectedUrl = useMemo(() => extractHttpUrl(query), [query]);
   const botChannelIds = useMemo(() => new Set(groups.filter((g) => isBotChannel(g)).map((g) => g.id)), [groups]);
@@ -213,14 +218,15 @@ function GlobalCommandPaletteContent({
 
   const commandAndThemeItems = useMemo<CommandItem[]>(
     () =>
-      buildCommandAndThemeItems({
-        view, focusMode, canBack, canForward, onBack, onForward, currentTheme,
-        modKey, act, onClose, onToggleFocusMode, onOpenShortcuts, onRefreshHosts, isZh,
-      }),
-    [
-      view.shared, focusMode, canBack, canForward, onBack, onForward, activeMode,
-      currentTheme, modKey, act, onClose, onToggleFocusMode, onOpenShortcuts, onRefreshHosts, isZh,
-    ],
+        buildCommandAndThemeItems({
+          view, focusMode, canBack, canForward, onBack, onForward, currentTheme,
+          isHostManagedTheme: host.themeSource === 'host',
+          modKey, act, onClose, onToggleFocusMode, onOpenShortcuts, onRefreshHosts, isZh,
+        }),
+      [
+        view.shared, focusMode, canBack, canForward, onBack, onForward, activeMode,
+        currentTheme, host.themeSource, modKey, act, onClose, onToggleFocusMode, onOpenShortcuts, onRefreshHosts, isZh,
+      ],
   );
 
   const items = useMemo<CommandItem[]>(

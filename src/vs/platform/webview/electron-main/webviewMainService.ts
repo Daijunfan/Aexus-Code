@@ -7,6 +7,7 @@ import electron, { WebContents, WebFrameMain } from 'electron';
 import { CancellationToken } from '../../../base/common/cancellation.js';
 import { Emitter } from '../../../base/common/event.js';
 import { Disposable } from '../../../base/common/lifecycle.js';
+import { matchesScheme, Schemas } from '../../../base/common/network.js';
 import { isMacintosh } from '../../../base/common/platform.js';
 import { hasKey } from '../../../base/common/types.js';
 import * as nls from '../../../nls.js';
@@ -24,7 +25,7 @@ const RECENT_INPUT_GUARD_MS = 15_000;
 const DRAFT_PROBE_TIMEOUT_MS = 600;
 
 /**
- * Pure read-only DOM probe executed inside embedded agent webview / loopback frames
+ * Pure read-only DOM probe executed inside Build webview frames
  * to detect unsent text, image, or file-attachment drafts before an automatic hot update.
  */
 const UNSENT_DRAFT_PROBE_JS = `(() => {
@@ -133,7 +134,7 @@ export class WebviewMainService extends Disposable implements IWebviewManagerSer
 				return;
 			}
 			const onInput = (_event: electron.Event, input: electron.Input) => {
-				if (input.type === 'keyDown') {
+				if (input.type === 'keyDown' && win.webContents.isFocused()) {
 					this._lastInputAt.set(codeWindow.id, Date.now());
 				}
 			};
@@ -383,37 +384,29 @@ export class WebviewMainService extends Disposable implements IWebviewManagerSer
 			return false;
 		}
 		const frames: WebFrameMain[] = [];
-		const collectSubframes = (contents: WebContents | undefined, includeMain: boolean) => {
-			if (!contents || contents.isDestroyed()) {
+		const collectSubframes = (contents: WebContents) => {
+			if (contents.isDestroyed()) {
 				return;
 			}
 			const mainFrame = contents.mainFrame;
-			if (!mainFrame || mainFrame.isDestroyed()) {
+			if (!mainFrame || mainFrame.isDestroyed() || mainFrame.detached) {
 				return;
 			}
-			const subtree = mainFrame.framesInSubtree;
-			if (!subtree) {
+			// A separate WebContentsView owns its entire subtree, including embedded frames.
+			if (contents !== win.webContents && !matchesScheme(mainFrame.url, Schemas.vscodeWebview)) {
 				return;
 			}
-			for (const frame of subtree) {
-				if (!includeMain && frame === mainFrame) {
-					continue;
+			for (const frame of mainFrame.framesInSubtree ?? []) {
+				if (!frame.isDestroyed() && !frame.detached && matchesScheme(frame.url, Schemas.vscodeWebview)) {
+					frames.push(frame);
 				}
-				if (frame.isDestroyed() || frame.detached) {
-					continue;
-				}
-				const url = frame.url || '';
-				if (!url || url === 'about:blank' || url.startsWith('devtools:')) {
-					continue;
-				}
-				frames.push(frame);
 			}
 		};
-		collectSubframes(win.webContents, false);
+		collectSubframes(win.webContents);
 		const contentView = (win as unknown as { contentView?: { children?: readonly { webContents?: WebContents }[] } }).contentView;
 		for (const child of contentView?.children ?? []) {
 			if (child?.webContents && child.webContents !== win.webContents) {
-				collectSubframes(child.webContents, true);
+				collectSubframes(child.webContents);
 			}
 		}
 		if (!frames.length) {

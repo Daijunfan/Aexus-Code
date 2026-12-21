@@ -227,8 +227,12 @@ export function SettingsPanel({
       typeof window !== 'undefined' &&
       typeof window.matchMedia === 'function' &&
       window.matchMedia('(prefers-color-scheme: dark)').matches
-    const theme: Preferences['theme'] =
-      shellTheme === 'dark' ? 'black' : shellTheme === 'light' ? 'white' : prefersDark ? 'black' : 'white'
+    const resolvedShell: 'light' | 'dark' =
+      shellTheme === 'dark' ? 'dark' : shellTheme === 'light' ? 'light' : prefersDark ? 'dark' : 'light'
+    const theme: Preferences['theme'] = resolvedShell === 'dark' ? 'black' : 'white'
+    if (hostRef.current.themeSource === 'host') {
+      window.__aexusHostControl?.setTheme(resolvedShell)
+    }
     auto.update({
       shellTheme,
       theme,
@@ -264,7 +268,10 @@ export function SettingsPanel({
     }
   }
 
-  const resetView = () =>
+  const resetView = () => {
+    if (hostRef.current.themeSource === 'host') {
+      window.__aexusHostControl?.setTheme('light')
+    }
     auto.update({
       shellTheme: 'light',
       theme: 'white',
@@ -273,6 +280,7 @@ export function SettingsPanel({
       viewAppearance: Object.fromEntries(PRESENTATION_VIEWS.map((key) => [key, { theme: 'white' as const }])),
       messageWallpaper: { ...DEFAULT_MESSAGE_WALLPAPER, pattern: 'none', opacity: 0, palette: 'theme' },
     })
+  }
 
   const resetShared = () =>
     auto.update({

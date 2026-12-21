@@ -160,7 +160,16 @@ export function usePaletteKeyboardAndPreview({
       if (host.mode === 'embedded') {
         const scopeEl = host.rootElement ?? resolveScopedRoot(inputRef.current);
         const target = event.target instanceof Node ? event.target : document.activeElement;
-        if (!host.visible || (target && scopeEl && !scopeEl.contains(target) && !host.portalContainer?.contains(target))) {
+        const inPaletteScope = Boolean(
+          !target ||
+            target === document.body ||
+            target === document.documentElement ||
+            scopeEl?.contains(target) ||
+            host.portalContainer?.contains(target),
+        );
+        if (event.key === 'Escape') {
+          if (!inPaletteScope) return;
+        } else if (!host.visible || !inPaletteScope) {
           return;
         }
       }

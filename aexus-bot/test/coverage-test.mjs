@@ -147,7 +147,6 @@ const REQUIRED = [
   ['moving a card between departments', /onMove\(/, 'card.move'],
   ['reordering by dragging', /onReorder\(/, 'card.move'],
   ['adding a department', /onAddGroup/, 'group.add'],
-  ['removing a chat group', /onDeleteGroup/, 'chats.group-delete'],
   ['sending a message', /void send\(\)/, 'session.send'],
   ['stopping a turn', /void stop\(\)/, 'session.interrupt'],
   ['toggling thinking', /toggleThinking/, 'config.thinking'],

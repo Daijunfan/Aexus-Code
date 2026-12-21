@@ -39,13 +39,22 @@ function fileUri(value: string): vscode.Uri {
 	return path.isAbsolute(value) ? vscode.Uri.file(value) : vscode.Uri.parse(value, true);
 }
 
-async function dispatch(args: string[]): Promise<unknown> {
+const workCommand = /workView|aexusBot|^workbench\.action\.aexus\.(?:switchToWork|switchToBuild|toggleBuildWork)$/i;
+
+export async function dispatch(args: string[]): Promise<unknown> {
 	const [group, action, first, second] = args;
 	if (group === 'command') {
-		const ids = await vscode.commands.getCommands(true);
+		const ids = (await vscode.commands.getCommands(true)).filter(id => !workCommand.test(id));
 		if (action === 'list') { return ids.filter(id => id.toLowerCase().includes((first ?? '').toLowerCase())).sort(); }
 		if (action !== 'run' || !ids.includes(first)) { throw Error('Choose a registered command with command list'); }
-		const params = JSON.parse(second ?? '[]', (_, value) => typeof value?.$uri === 'string' ? fileUri(value.$uri) : value);
+		const params = JSON.parse(second ?? '[]', (key, value) => {
+			// runCommands can contain nested command batches.
+			if (first === 'runCommands' && key === 'commands' && Array.isArray(value)
+				&& value.some(item => workCommand.test(typeof item === 'string' ? item : item?.command))) {
+				throw Error('Choose a registered command with command list');
+			}
+			return typeof value?.$uri === 'string' ? fileUri(value.$uri) : value;
+		});
 		if (!Array.isArray(params)) { throw Error('Expected a JSON array'); }
 		return vscode.commands.executeCommand(first, ...params);
 	}

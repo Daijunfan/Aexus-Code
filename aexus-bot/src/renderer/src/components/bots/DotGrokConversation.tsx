@@ -1,4 +1,4 @@
-import { useCallback, useContext, useMemo, useState } from 'react'
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { LivePresenceBar, botPresenceEntry } from '../../chat/LivePresenceBar'
 import type { BotBinding } from '../../../../shared/bot-workers'
 import type { ChatGroupView, ChatMessage } from '../../../../shared/chat-groups'
@@ -49,10 +49,56 @@ export function DotGrokConversation({
   const nativeDirectory = useContext(NativeBotDirectoryContext)
   const connectedBots = useContext(ConnectedBotsContext)
   const [webviewOpen, setWebviewOpen] = useState(false)
+  const [authWaiting, setAuthWaiting] = useState(false)
+  const [authError, setAuthError] = useState('')
+  const pkceUuidRef = useRef<string | null>(null)
   const bot = props.group.bot!
+  const authProviderId = bot.provider === 'grok' ? 'grokbot' : 'dots'
   const officialUrl =
     bot.browserUrl ||
     (bot.provider === 'dots' ? 'https://chatgpt.com/dots/home' : 'https://cursor.com/bot/onboarding')
+
+  useEffect(() => {
+    const off = api.onEvent((event) => {
+      if (event.channel !== 'bot:changed') return
+      const payload = event.payload as
+        | { kind?: string; providerId?: string; uuid?: string; state?: string; error?: string }
+        | undefined
+      if (payload?.kind === 'auth') {
+        if (payload.providerId && payload.providerId !== authProviderId) return
+        if (payload.uuid && pkceUuidRef.current && payload.uuid !== pkceUuidRef.current) return
+        pkceUuidRef.current = null
+        setAuthWaiting(false)
+        setAuthError(payload.state === 'error' ? payload.error || '' : '')
+      }
+    })
+    return () => {
+      off?.()
+    }
+  }, [authProviderId])
+
+  const handleSignIn = useCallback(() => {
+    setAuthError('')
+    void api
+      .call<{ opened?: boolean; mode?: string; url?: string; uuid?: string }>('bot.auth-open', {
+        providerId: authProviderId,
+        url: officialUrl,
+      })
+      .then((res) => {
+        if (res?.mode === 'external_pkce' && res.url) {
+          pkceUuidRef.current = res.uuid ?? null
+          setAuthWaiting(true)
+          void api.openExternal(res.url).catch((cause) => {
+            pkceUuidRef.current = null
+            setAuthWaiting(false)
+            setAuthError((cause as Error).message)
+          })
+        } else if (res?.mode === 'external_url' && res.url) {
+          void api.openExternal(res.url).catch((cause) => setAuthError((cause as Error).message))
+        }
+      })
+      .catch((cause) => setAuthError((cause as Error).message))
+  }, [authProviderId, officialUrl])
 
   const nativeTarget = useMemo(
     () =>
@@ -258,14 +304,23 @@ export function DotGrokConversation({
             <div className="group-context-note bot-connection-note" role="status">
               <Icon name="info" />
               <span>
-                {b.error ||
-                  (zh
-                    ? '远端会话连接异常，可在内置网页端检查登录状态。'
-                    : 'Session unavailable. Open the embedded web view to verify sign-in.')}
+                {authError ||
+                  (authWaiting
+                    ? (zh ? '等待浏览器授权完成…' : 'Waiting for browser authorization…')
+                    : b.error ||
+                      (zh
+                        ? '远端会话连接异常，请重新登录后自动同步。'
+                        : 'Session unavailable. Sign in to resume syncing.'))}
               </span>
-              <button type="button" onClick={() => setWebviewOpen(true)}>
-                {zh ? '打开网页端' : 'Open Web View'}
-              </button>
+              {!nativeWebViewAvailable ? (
+                <button type="button" onClick={handleSignIn}>
+                  {zh ? '登录' : 'Sign in'}
+                </button>
+              ) : (
+                <button type="button" onClick={() => setWebviewOpen(true)}>
+                  {zh ? '打开网页端' : 'Open Web View'}
+                </button>
+              )}
               {onLinkChrome && (
                 <button type="button" onClick={onLinkChrome}>
                   {zh ? '检查链接' : 'Check link'}
@@ -307,8 +362,11 @@ export function DotGrokConversation({
     }),
     [
       active,
+      authError,
+      authWaiting,
       bot,
       groupMembers,
+      handleSignIn,
       manageNative,
       memberCount,
       nativeWebViewAvailable,

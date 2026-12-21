@@ -105,8 +105,26 @@ const dotServer = http.createServer(async (req, res) => {
     return
   }
 
+  if (pathname === `/backend-api/messaging/rooms/${dotState.roomId}/files` && req.method === 'POST') {
+    const ctype = String(req.headers['content-type'] || '')
+    if (!ctype.startsWith('multipart/form-data')) {
+      res.writeHead(400, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ detail: 'Expected multipart/form-data' }))
+      return
+    }
+    const chunks = []
+    for await (const c of req) chunks.push(c)
+    const raw = Buffer.concat(chunks)
+    dotState.lastUploadContentType = ctype
+    dotState.lastUploadBody = raw
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ id: 'CalpicoFile_test_01', file_id: 'CalpicoFile_test_01', status: 'UPLOADED' }))
+    return
+  }
+
   if (pathname === `/backend-api/messaging/rooms/${dotState.roomId}/messages` && req.method === 'POST') {
     const body = await readJsonBody(req)
+    dotState.lastSentBody = body
     if (!body.request_id) {
       dotState.missingRequestIdStatus = 422
       res.writeHead(422, { 'content-type': 'application/json' })
@@ -645,7 +663,26 @@ try {
   assert.equal(sentDot.accepted, true)
   await until(() => dotStreamEvents.some((e) => e.kind === 'thinking'), 'Dot thinking heartbeat')
   await until(() => dotReceivedMsgs.some((m) => m.text.includes('Dot 回复')), 'Dot WS message-add')
-  pass('DotNativeTransport covers /tbo/primary, history, mandatory request_id, WS subscribe, heartbeat, and message-add')
+
+  // Upload & send multipart attachment -> CalpicoFile_... & { type: 'file', file_id }
+  const dotSampleBuf = Buffer.from('dot-attachment-bytes')
+  const dotUploadRef = await dotTransport.upload(dotBinding, {
+    name: 'sample.txt',
+    mimeType: 'text/plain',
+    bytes: dotSampleBuf.length,
+    read: async (offset, length) => dotSampleBuf.subarray(offset, offset + length),
+  })
+  assert.match(dotState.lastUploadContentType || '', /^multipart\/form-data; boundary=/)
+  assert.ok(dotState.lastUploadBody?.includes(Buffer.from('name="file"; filename="sample.txt"')))
+  assert.ok(dotState.lastUploadBody?.includes(Buffer.from('dot-attachment-bytes')))
+  const sentDotAtt = await dotTransport.send(dotBinding, 'See attached', 'req-dot-att-1', [
+    { path: dotUploadRef, name: 'sample.txt' },
+  ])
+  assert.equal(sentDotAtt.accepted, true)
+  assert.deepEqual(dotState.lastSentBody?.content?.attachments, [
+    { type: 'file', file_id: 'CalpicoFile_test_01' },
+  ])
+  pass('DotNativeTransport covers /tbo/primary, history, multipart room file upload, mandatory request_id, WS subscribe, heartbeat, and message-add')
 
   // Forced WS disconnect -> verify reconnect + catchUp() delivers missed message!
   const beforeConns = dotState.wsConnections
@@ -725,17 +762,19 @@ try {
   assert.equal(roomHist[2].authorAgentId, 'grok-agent-102')
   assert.equal(roomHist[2].authorName, 'Grok Reviewer')
 
-  // Group composer @ mentions list member Grok Bots first + djf-mac / djf-GPU!
-  const groupChoices = await grokTransport.composerOptions(grokRoomBinding, '@', '')
+  // Group composer @ mentions list member Grok Bots first + dynamic binding connectors!
+  const grokRoomBindingWithConnectors = { ...grokRoomBinding, connectors: ['work-mac', 'gpu-node'] }
+  const groupChoices = await grokTransport.composerOptions(grokRoomBindingWithConnectors, '@', '')
   assert.ok(groupChoices.some((c) => c.label === 'Grok Researcher'), 'Group @ options include member Grok Researcher')
   assert.ok(groupChoices.some((c) => c.label === 'Grok Reviewer'), 'Group @ options include member Grok Reviewer')
-  assert.ok(groupChoices.some((c) => c.label === 'djf-mac'))
-  assert.ok(groupChoices.some((c) => c.label === 'djf-GPU'))
+  assert.ok(groupChoices.some((c) => c.label === 'work-mac'))
+  assert.ok(groupChoices.some((c) => c.label === 'gpu-node'))
 
-  // Composer options for private bot expose djf-mac and djf-GPU
-  const grokChoices = await grokTransport.composerOptions(grokBinding, '@', '')
-  assert.ok(grokChoices.some((c) => c.label === 'djf-mac'))
-  assert.ok(grokChoices.some((c) => c.label === 'djf-GPU'))
+  // Composer options for private bot expose binding.connectors without hardcoded hostnames
+  const grokChoices = await grokTransport.composerOptions({ ...grokBinding, connectors: ['work-mac', 'gpu-node'] }, '@', '')
+  assert.ok(grokChoices.some((c) => c.label === 'work-mac'))
+  assert.ok(grokChoices.some((c) => c.label === 'gpu-node'))
+  assert.equal((await grokTransport.composerOptions(grokBinding, '@', '')).length, 0)
 
   // Create a native Grok Group via CreateGrokBotRoom + update members + configure bot avatar/title
   const createdRoom = await grokTransport.create('grok', {
@@ -834,7 +873,6 @@ try {
   const cliGrokOpts = await f.cli('bot', 'composer-options', grokGroup.id, '--trigger', '@')
   const optLabels = (cliGrokOpts.options ?? cliGrokOpts.choices ?? cliGrokOpts).map((o) => o.label)
   assert.ok(optLabels.includes('Grok Researcher') && optLabels.includes('Grok Reviewer'), `Expected group members in ${optLabels}`)
-  assert.ok(optLabels.includes('djf-mac') && optLabels.includes('djf-GPU'), `Expected djf-mac & djf-GPU in ${optLabels}`)
   pass('Core CLI bot.sync, bot.catalog, bot.group-create, bot.stop, and group @mentions work end-to-end')
 
   // Connect raw control socket for `bot.follow` to capture live `bot:stream` events while sending!

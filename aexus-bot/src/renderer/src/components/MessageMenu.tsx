@@ -71,12 +71,27 @@ export function MessageMenu({anchor,onClose,label,children,className='',motion='
  useEffect(()=>{
   const scopeRoot=typeof document!=='undefined'?resolveScopedRoot(hostAnchor??portalTarget):null
   const initialPresentation=scopeRoot?.dataset.presentation
-  const checkSurface=()=>{
-   if(scopeRoot?.dataset.hostVisible==='false'){close.current();return}
-   if(initialPresentation!==undefined&&scopeRoot?.dataset.presentation!==initialPresentation){close.current();return}
-   if(hostAnchor&&!isMenuAnchorVisible(hostAnchor))close.current()
+  let wasHostVisible=scopeRoot?.dataset.hostVisible!=='false'
+  const isAnchorVisiblyInDOM=()=>{
+   if(!hostAnchor)return true
+   if(!hostAnchor.isConnected)return false
+   const hiddenAnc=hostAnchor.closest('[hidden], [inert], [data-view-frozen="true"]')
+   if(hiddenAnc)return false
+   const hvAnc=hostAnchor.closest('[data-host-visible="false"]')
+   if(hvAnc&&hvAnc!==scopeRoot)return false
+   for(let cur:HTMLElement|null=hostAnchor;cur;cur=cur.parentElement){
+    if(cur.style.display==='none')return false
+   }
+   return true
   }
-  if(typeof document!=='undefined'&&(scopeRoot?.dataset.hostVisible==='false'||(hostAnchor&&!isMenuAnchorVisible(hostAnchor)))){close.current();return}
+  const checkSurface=()=>{
+   const hostHidden=scopeRoot?.dataset.hostVisible==='false'
+   if(!hostHidden)wasHostVisible=true
+   else if(wasHostVisible){close.current();return}
+   if(initialPresentation!==undefined&&scopeRoot?.dataset.presentation!==initialPresentation){close.current();return}
+   if(hostAnchor&&!isAnchorVisiblyInDOM())close.current()
+  }
+  if(typeof document!=='undefined'&&hostAnchor&&!isAnchorVisiblyInDOM()){close.current();return}
   const onOverlayOpen=()=>close.current()
   const observer=typeof MutationObserver!=='undefined'?new MutationObserver(checkSurface):null
   if(observer&&scopeRoot){

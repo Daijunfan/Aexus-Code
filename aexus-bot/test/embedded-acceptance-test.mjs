@@ -95,8 +95,27 @@ try {
   const welcome = label => by('.team-overview-actions button').filter({ hasText: label })
   const login = await page.request.post(url + '/api/login', { headers: { origin: url }, data: { token } })
   assert.ok(login.ok())
+  // Simulate preload-browserView.ts bubble-phase Meta+K listener registered before React mounts.
+  await page.addInitScript(() => {
+    window.__preloadStoleK = 0
+    window.addEventListener('keydown', (event) => {
+      if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === 'k') {
+        event.preventDefault()
+        event.stopPropagation()
+        window.__preloadStoleK += 1
+      }
+    })
+  })
   await page.goto(url + '/?embed=1&theme=dark')
   await expect(welcome('Add Employee')).toBeVisible()
+  // Verify capture-phase Meta+K opens Command Palette on body focus despite preload bubble thief, and Escape dismisses.
+  const kShortcut = process.platform === 'darwin' ? 'Meta+k' : 'Control+k'
+  await page.evaluate(() => (document.activeElement)?.blur?.())
+  await page.keyboard.press(kShortcut)
+  await expect(by('.spotlight-dialog')).toBeVisible()
+  assert.equal(await page.evaluate(() => window.__preloadStoleK), 0)
+  await page.keyboard.press('Escape')
+  await expect(by('.spotlight-dialog')).toHaveCount(0)
   await noLogout()
   const tabs = by('.message-category-tabs')
   assert.ok(await tabs.evaluate(el => el.scrollWidth <= el.clientWidth))
@@ -226,8 +245,18 @@ try {
     await expect(creation).toBeHidden()
     await expect(by('.message-contact.selected')).toContainText(name)
     await expect(page.getByText('Welcome to ' + name, { exact: true })).toBeVisible()
+    if (kind === 'group') {
+      const composerBox = by('[aria-label="Group message"]').first()
+      await expect(composerBox).toBeVisible()
+      await composerBox.click()
+      await page.keyboard.press(kShortcut)
+      await expect(by('.spotlight-dialog')).toBeVisible()
+      assert.equal(await page.evaluate(() => window.__preloadStoleK), 0)
+      await page.keyboard.press('Escape')
+      await expect(by('.spotlight-dialog')).toHaveCount(0)
+    }
   }
-  console.log('PASS group and channel creation')
+  console.log('PASS group/channel creation and embedded Cmd+K capture from body and Group message composer')
 
   await menu('Cloud Bots')
   await expect(by('.native-provider-error').filter({ hasText: 'Grok' })).toBeVisible()

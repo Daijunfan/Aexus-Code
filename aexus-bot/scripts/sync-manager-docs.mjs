@@ -9,13 +9,15 @@ const managerLinks=text=>text.replace(/(\]\()((?![a-z][\w+.-]*:|#|\/)[^\s)]+)(?=
 const {COMMANDS:commands,CLI_COMMANDS}=await import('../src/shared/api-registry.ts')
 if(commands.length<100||new Set(commands.map(item=>item.name)).size!==commands.length)throw Error('Could not read the full unique CLI registry')
 const code=value=>'<code>'+value.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('|','&#124;')+'</code>'
+const cell=value=>String(value??'').replaceAll('|','&#124;').replace(/\r?\n+/g,' ').trim()
+const conciseSummary=value=>{const first=cell(value).split(/[。]\s*/)[0].trim();return first.length>64?first.slice(0,63)+'…':first}
 const index=[
   '## 全部 CLI 命令索引','',
-  '下面 '+commands.length+' 项来自共享协议 `src/shared/api-registry.ts`。命令名中的句点在终端中写成空格；每项都可附加 `--json`。参数、返回值和限制见上文对应章节。','',
-  '| 命令 | 参数 | 作用 | 对应界面 | 授权策略 |','| --- | --- | --- | --- | --- |',
-  ...commands.map(({name,args,summary,gui,permission})=>`| ${code('agents '+name.replaceAll('.',' '))} | ${code(args||'—')} | ${summary} | ${gui} | ${permission} |`),
+  '下面 '+commands.length+' 项来自共享协议 `src/shared/api-registry.ts`。命令名中的句点在终端中写成空格；每项都可附加 `--json`。完整参数与 schema 可用 `agents api describe <command>` 或 `docs/managers/commands.json` 查询。','',
+  '|命令|参数|作用|界面|策略|','|---|---|---|---|---|',
+  ...commands.map(({name,args,summary,gui,permission})=>`|${code('agents '+name.replaceAll('.',' '))}|${args?'`'+cell(args)+'`':'—'}|${conciseSummary(summary)}|${cell(gui)}|${permission}|`),
   '',
-  '另外还有不通过 socket 的 `agents help` 和 `agents serve`。前者查看终端帮助，后者启动无窗口服务；同一数据目录不要重复启动服务。`agents api call COMMAND --args JSON|@file --json` 将参数原样转发至该规范 Core 命令，不增加嵌套 Core 接口。',''
+  '另外还有不通过 socket 的 `agents help` 和 `agents serve`。前者查看终端帮助，后者启动无窗口服务；同一数据目录不要重复启动服务。`agents api call COMMAND --args JSON|@file --json` 将参数原样转发至规范 Core 命令。',''
 ].join('\n')
 const begin='<!-- BEGIN GENERATED CLI COMMAND INDEX -->',end='<!-- END GENERATED CLI COMMAND INDEX -->'
 const sourceApi=read('API.md'),prefix=sourceApi.includes(begin)?sourceApi.slice(0,sourceApi.indexOf(begin)).trimEnd():sourceApi.trimEnd()

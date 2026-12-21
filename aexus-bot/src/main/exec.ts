@@ -68,6 +68,8 @@ export const STRIPPED_CLOUD_SCM_SECRET_PATTERNS: readonly RegExp[] = [
   /^NPM_TOKEN$/,
   /^SLACK_/,
   /^NOTION_/,
+  /^AEXUS_ADE_/,
+  /^ADE_/,
 ]
 
 /** Full secret env pattern list including Core tokens and all engine/cloud/SCM secrets. */
@@ -94,6 +96,7 @@ export const STRIPPED_SECRET_ENV_PATTERNS: readonly RegExp[] = [
   /^NPM_TOKEN$/,
   /^SLACK_/,
   /^NOTION_/,
+  /^ADE_/,
 ]
 
 const STRIPPED_CORE_SET = new Set<string>(STRIPPED_CORE_ENV_KEYS)

@@ -260,7 +260,10 @@ suite('Workbench - Titlebar Part', () => {
 			configurationService: { getValue: () => ActivityBarPosition.HIDDEN },
 			editorGroupsContainer: { partOptions: {} },
 			editorActionsChangeDisposable: store.add(new DisposableStore()),
-			globalToolbarMenu: { getActions: () => [[TitleBarLeadingActionsGroup, leading], ['other', [{ id: 'other' }]]] },
+			globalToolbarMenu: { getActions: () => {
+				assert.strictEqual(view.activeView, 'build');
+				return [[TitleBarLeadingActionsGroup, leading], ['other', [{ id: 'other' }]]];
+			} },
 			layoutToolbarMenu: { getActions: () => [['navigation', [{ id: 'toggleSidebar' }]]] },
 			actionToolBar: { setActions: (primary: IAction[], secondary: IAction[]) => actions = [...primary, ...secondary].map(a => a.id) },
 		});
@@ -268,13 +271,14 @@ suite('Workbench - Titlebar Part', () => {
 		refresh();
 		updateTitleBarToolBarOverflow.call(part);
 		const build = actions;
+		assert.deepStrictEqual(build.slice(0, leading.length), leading.map(item => item.id));
 		assert.ok(build.includes('toggleSidebar') && build.includes(GLOBAL_ACTIVITY_ID) && build.includes('other'));
 		view.activeView = 'work';
 		edge = 174;
 		refresh();
 		updateTitleBarToolBarOverflow.call(part);
 		assert.strictEqual(root.style.getPropertyValue('--editor-start'), '304px');
-		assert.deepStrictEqual(actions, leading.map(item => item.id));
+		assert.deepStrictEqual(actions, []);
 		view.activeView = 'build';
 		refresh();
 		assert.deepStrictEqual(actions, build);

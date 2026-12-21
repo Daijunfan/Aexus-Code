@@ -59,7 +59,7 @@ export function BotBrowserLinkDialog({group,onClose,onSaved}:{group?:ChatGroup;o
      {provider==='grok'&&<label>{zh?'会话类型':'Conversation type'}<select value={kind} disabled={busy} onChange={event=>setKind(event.target.value as 'private'|'group')}><option value="private">{zh?'单聊':'Direct'}</option><option value="group">{zh?'群聊':'Group'}</option></select></label>}
     </>}
     <p className="bot-form-note">{zh?'在已登录的 Chrome 中打开对应 Dot 或 Grok Bot 的对话，从地址栏复制链接。':'Open the exact Dot or Grok Bot conversation in your signed-in Chrome profile and copy its address.'}</p>
-    <button type="button" className="chats-toolbar-btn" disabled={busy} onClick={()=>void api.call('bot.browser-open',{provider}).catch(cause=>setError((cause as Error).message))}><Icon name="link-external"/>{zh?'在 Chrome 打开平台':'Open platform in Chrome'}</button>
+    <button type="button" className="chats-toolbar-btn" disabled={busy} onClick={()=>void api.call<{mode?:string;url?:string}>('bot.auth-open',{providerId:provider==='grok'?'grokbot':'dots'}).then(res=>{if((res?.mode==='external_pkce'||res?.mode==='external_url')&&res.url)void api.openExternal(res.url).catch(()=>{})}).catch(cause=>setError((cause as Error).message))}><Icon name="link-external"/>{zh?'打开登录页面':'Sign in to platform'}</button>
     <label>{zh?'Chrome 会话链接':'Chrome conversation URL'}<input type="url" value={url} required maxLength={2048} disabled={busy} onChange={event=>setUrl(event.target.value)}/></label>
     {error&&<p className="group-error" role="alert">{error}</p>}
     <footer><button type="button" disabled={busy} onClick={onClose}>{uiText('Cancel')}</button><button type="submit" className="primary" disabled={busy||!url.trim()||!group&&!name.trim()}>{busy?uiText('Saving…'):uiText('Save')}</button></footer>

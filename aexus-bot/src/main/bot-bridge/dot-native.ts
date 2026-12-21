@@ -15,6 +15,7 @@ import {
   type DotAttachmentsContext,
 } from './dot-native-attachments'
 import {
+  clearPersistedDotSession,
   extractDotMessageFiles,
   extractDotMessageText,
   isDotAssistantMessage,
@@ -22,6 +23,8 @@ import {
   isValidDotRoomId,
   normalizeDotMessage,
   readLocalCodexSession,
+  readPersistedDotSession,
+  savePersistedDotSession,
   SESSION_EXPIRY_BUFFER_MS,
   type DotRawMessage,
   type DotSession,
@@ -29,6 +32,7 @@ import {
 import { runDotNativeWatch } from './dot-native-watch'
 import { getNativeWebHost } from './native-host'
 import { beginVendorSendSlot } from './provider-send'
+import { proxyAwareFetch } from './proxy-fetch'
 import type {
   BotTransport,
   BotTransportConfigurePatch,
@@ -85,11 +89,14 @@ export class DotNativeTransport implements BotTransport {
     this.options = options
     this.attachmentsCtx = {
       getOrigin: () => this.getOrigin(),
+      getApiBase: () => this.getApiBase(),
       isSameOrigin: (url: string) => this.isSameOrigin(url),
       useNativeHost: () => this.useNativeHost(),
-      getFetchImpl: () => this.options.fetchImpl ?? globalThis.fetch,
+      getFetchImpl: () => this.options.fetchImpl ?? proxyAwareFetch,
       hasCustomMocks: () => Boolean(this.options.fetchImpl || this.options.origin || this.options.apiBase),
       getSession: (forceRefresh?: boolean) => this.getSession(forceRefresh),
+      invalidateSession: () => this.invalidateSession(),
+      resolveRoomId: (binding?: BotBinding) => this.resolveRoomId(binding),
       httpRequest: (url, init) => this.httpRequest(url, init),
       apiJson: <T = any>(endpointPath: string, opts?: Record<string, any>) =>
         this.apiJson<T>(endpointPath, opts),
@@ -148,7 +155,12 @@ export class DotNativeTransport implements BotTransport {
   async isReady(platform: BotProvider): Promise<boolean> {
     if (platform !== 'dots') return false
     if (this.getExplicitToken()) return true
-    if (!this.options.origin && !this.options.apiBase && !this.options.fetchImpl && readLocalCodexSession()) {
+    if (
+      !this.options.origin &&
+      !this.options.apiBase &&
+      !this.options.fetchImpl &&
+      (readLocalCodexSession() || readPersistedDotSession())
+    ) {
       return true
     }
     if (!this.useNativeHost()) return false
@@ -226,7 +238,7 @@ export class DotNativeTransport implements BotTransport {
       })
     }
 
-    const fetchFn = this.options.fetchImpl ?? globalThis.fetch
+    const fetchFn = this.options.fetchImpl ?? proxyAwareFetch
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), init.timeoutMs ?? 45_000)
     timer.unref?.()
@@ -288,6 +300,18 @@ export class DotNativeTransport implements BotTransport {
         this.sessionCache = localCodex
         return localCodex
       }
+      const persisted = readPersistedDotSession()
+      if (persisted) {
+        this.sessionCache = persisted
+        return persisted
+      }
+    }
+
+    if (!this.useNativeHost() && !this.options.origin && !this.options.apiBase && !this.options.fetchImpl) {
+      throw Object.assign(
+        new Error('OpenAI Dot session is unavailable or expired. Sign in via Codex (~/.codex/auth.json) or https://chatgpt.com.'),
+        { code: 'BOT_AUTH_REQUIRED', status: 401 },
+      )
     }
 
     const res = await this.httpRequest(`${this.getOrigin()}/api/auth/session`, {
@@ -305,7 +329,7 @@ export class DotNativeTransport implements BotTransport {
         return await this.getSession(true, false)
       }
       throw Object.assign(
-        new Error(`ChatGPT session check failed (HTTP ${res.status}). Sign in to ChatGPT in Aexus Bot.`),
+        new Error(`ChatGPT session check failed (HTTP ${res.status}). Sign in to OpenAI Dot to continue.`),
         { code: 'BOT_AUTH_REQUIRED', status: res.status },
       )
     }
@@ -323,7 +347,7 @@ export class DotNativeTransport implements BotTransport {
         return await this.getSession(true, false)
       }
       throw Object.assign(
-        new Error('ChatGPT session has no active access token. Sign in to ChatGPT in Aexus Bot.'),
+        new Error('ChatGPT session has no active access token. Sign in to OpenAI Dot to continue.'),
         { code: 'BOT_AUTH_REQUIRED', status: 401 },
       )
     }
@@ -336,6 +360,13 @@ export class DotNativeTransport implements BotTransport {
       expiresAtMs: Number.isFinite(parsedExp) ? parsedExp : Date.now() + 30 * 60_000,
     }
     this.sessionCache = session
+    if (!this.options.origin && !this.options.apiBase && !this.options.fetchImpl) {
+      try {
+        savePersistedDotSession(session)
+      } catch {
+        // Non-fatal cache write error.
+      }
+    }
     return session
   }
 
@@ -378,6 +409,9 @@ export class DotNativeTransport implements BotTransport {
     if (!res.ok) {
       const detail = res.bodyText.slice(0, 400)
       if (res.status === 401) {
+        if (!this.options.origin && !this.options.apiBase && !this.options.fetchImpl) {
+          clearPersistedDotSession()
+        }
         throw Object.assign(
           new Error(`ChatGPT Dots authentication rejected (401). Sign in again. ${detail}`),
           { code: 'BOT_AUTH_REQUIRED', status: 401 },
@@ -545,8 +579,8 @@ export class DotNativeTransport implements BotTransport {
     return normalized
   }
 
-  async upload(_binding: BotBinding, source: BotTransportUploadSource): Promise<string> {
-    return await uploadDotAttachment(this.attachmentsCtx, source)
+  async upload(binding: BotBinding, source: BotTransportUploadSource): Promise<string> {
+    return await uploadDotAttachment(this.attachmentsCtx, binding, source)
   }
 
   async send(
@@ -580,10 +614,8 @@ export class DotNativeTransport implements BotTransport {
         const parsed = JSON.parse(file.path)
         if (parsed?.fileId) {
           attachments.push({
-            id: parsed.fileId,
-            name: file.name || parsed.name,
-            mime_type: parsed.mimeType,
-            size: parsed.size,
+            type: 'file',
+            file_id: parsed.fileId,
           })
         }
       } catch {

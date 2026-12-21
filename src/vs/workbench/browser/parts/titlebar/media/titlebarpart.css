@@ -160,7 +160,7 @@
 	}
 }
 
-.monaco-workbench.aexus-work-mode-active .part.titlebar .project-navigation-toolbar {
+.monaco-workbench.aexus-work-mode-active .part.titlebar :is(.project-navigation-toolbar, .window-title, .menubar, .center-adjacent-toolbar-container, .update-toolbar-container) {
 	visibility: hidden;
 	pointer-events: none;
 }

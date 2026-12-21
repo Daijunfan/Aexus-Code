@@ -7,16 +7,20 @@ import { gunzipSync } from 'node:zlib'
 import { APP_HOME } from '../../shared/core-paths'
 import type { BotFile } from '../../shared/bot-workers'
 import { getNativeWebHost, isUsingIsolatedTestHome } from './native-host'
-import { bindAbortSignal } from './watch-loop'
+import { proxyAwareFetch } from './proxy-fetch'
+import { bindAbortSignal, rememberKnownId } from './watch-loop'
 
 export const DEFAULT_RPC_BASE = 'https://api2.cursor.sh/aiserver.v1.GrokBotService'
 export const DEFAULT_ONBOARDING_ORIGIN = 'https://cursor.com'
 export const DEFAULT_PKCE_LOGIN_ORIGIN = 'https://www.cursor.com'
 export const CURSOR_API_ORIGIN = 'https://api2.cursor.sh'
+export const DEFAULT_GROKBOT_OAUTH_CLIENT_ID = 'KbZUR41cY7W6zRSdpSUJ7I7mLYBKOCmB'
 export const GROKBOT_PARTITION_PROVIDER = 'grokbot' as const
 export const CONNECT_MAX_FRAME_BYTES = 32 * 1024 * 1024
 export const TOKEN_EXPIRY_BUFFER_MS = 30_000
 export const MAX_KNOWN_IDS = 2_000
+
+export { rememberKnownId }
 
 export const SESSION_REQUIRED_METHODS = new Set([
   'ListGrokBotTranscriptEntries',
@@ -142,8 +146,13 @@ export function clearPersistedGrokBotSession(): void {
 const GROK_APP_SECRETS_PATH = path.join(os.homedir(), 'Library', 'Application Support', 'Grok Bot', 'sand-secrets.json')
 const GROK_APP_KEYCHAIN_SERVICE = 'Grok Bot Safe Storage'
 const GROK_APP_KEYCHAIN_ACCOUNT = 'Grok Bot Key'
-let localGrokAppTokenCache: { token: string; cachedAt: number } | null = null
+export type LocalGrokBotSecrets = {
+  accessToken?: string
+  refreshToken?: string
+}
+let localGrokSecretsCache: { secrets: LocalGrokBotSecrets; cachedAt: number } | null = null
 let localGrokAppDeniedUntil = 0
+let refreshSessionFlight: Promise<GrokBotPersistedSession | null> | null = null
 
 function decryptChromiumSafeStorageV10(blob: string, password: string): string | null {
   if (typeof blob !== 'string' || !blob) return null
@@ -168,13 +177,11 @@ function decryptChromiumSafeStorageV10(blob: string, password: string): string |
   }
 }
 
-export function readLocalGrokBotAppToken(forceRefresh = false): string | null {
+export function readLocalGrokBotSecrets(forceRefresh = false): LocalGrokBotSecrets | null {
   if (process.platform !== 'darwin') return null
   if (isUsingIsolatedTestHome() || process.env.AEXUS_BOT_DISABLE_LOCAL_APP_CREDS === '1') return null
-  if (!forceRefresh && localGrokAppTokenCache && Date.now() - localGrokAppTokenCache.cachedAt < 60_000) {
-    const claims = inspectJwtClaims(localGrokAppTokenCache.token)
-    if (!isTokenExpired(claims)) return localGrokAppTokenCache.token
-    localGrokAppTokenCache = null
+  if (!forceRefresh && localGrokSecretsCache && Date.now() - localGrokSecretsCache.cachedAt < 60_000) {
+    return localGrokSecretsCache.secrets
   }
   if (!forceRefresh && Date.now() < localGrokAppDeniedUntil) return null
   if (!fs.existsSync(GROK_APP_SECRETS_PATH)) return null
@@ -187,33 +194,156 @@ export function readLocalGrokBotAppToken(forceRefresh = false): string | null {
         : (rawJson['cursor-accounts'] as Record<string, any>)
     const activeId = typeof accounts?.active === 'string' ? accounts.active : ''
     const account = activeId ? accounts?.accounts?.[activeId] : null
-    const encryptedToken = typeof account?.['cursor-access-token'] === 'string' ? account['cursor-access-token'] : ''
-    if (!encryptedToken) return null
+    const encAccess = typeof account?.['cursor-access-token'] === 'string' ? account['cursor-access-token'] : ''
+    const encRefresh = typeof account?.['cursor-refresh-token'] === 'string' ? account['cursor-refresh-token'] : ''
+    if (!encAccess && !encRefresh) return null
 
-    if (encryptedToken.startsWith('plaintext:v1:')) {
-      const plain = encryptedToken.slice('plaintext:v1:'.length).trim()
-      if (plain && !isTokenExpired(inspectJwtClaims(plain))) {
-        localGrokAppTokenCache = { token: plain, cachedAt: Date.now() }
-        return plain
+    let keychainPassword: string | null = null
+    const resolveSecret = (blob: string): string | undefined => {
+      if (!blob) return undefined
+      if (blob.startsWith('plaintext:v1:')) {
+        return blob.slice('plaintext:v1:'.length).trim() || undefined
       }
-      return null
+      if (keychainPassword === null) {
+        keychainPassword = execFileSync(
+          '/usr/bin/security',
+          ['find-generic-password', '-s', GROK_APP_KEYCHAIN_SERVICE, '-a', GROK_APP_KEYCHAIN_ACCOUNT, '-w'],
+          { encoding: 'utf8', timeout: 15_000, stdio: ['ignore', 'pipe', 'ignore'] },
+        ).trim()
+      }
+      if (!keychainPassword) return undefined
+      return decryptChromiumSafeStorageV10(blob, keychainPassword) || undefined
     }
 
-    const password = execFileSync(
-      '/usr/bin/security',
-      ['find-generic-password', '-s', GROK_APP_KEYCHAIN_SERVICE, '-a', GROK_APP_KEYCHAIN_ACCOUNT, '-w'],
-      { encoding: 'utf8', timeout: 15_000, stdio: ['ignore', 'pipe', 'ignore'] },
-    ).trim()
-    if (!password) return null
-
-    const token = decryptChromiumSafeStorageV10(encryptedToken, password)
-    if (!token || isTokenExpired(inspectJwtClaims(token))) return null
-    localGrokAppTokenCache = { token, cachedAt: Date.now() }
-    return token
+    const accessToken = resolveSecret(encAccess)
+    const refreshToken = resolveSecret(encRefresh)
+    if (!accessToken && !refreshToken) return null
+    const secrets: LocalGrokBotSecrets = {
+      ...(accessToken ? { accessToken } : {}),
+      ...(refreshToken ? { refreshToken } : {}),
+    }
+    localGrokSecretsCache = { secrets, cachedAt: Date.now() }
+    return secrets
   } catch {
     localGrokAppDeniedUntil = Date.now() + 60_000
     return null
   }
+}
+
+export function readLocalGrokBotAppToken(forceRefresh = false): string | null {
+  const secrets = readLocalGrokBotSecrets(forceRefresh)
+  const token = secrets?.accessToken?.trim()
+  if (!token || isTokenExpired(inspectJwtClaims(token))) return null
+  return token
+}
+
+export async function refreshGrokBotSessionToken(opts: {
+  refreshToken?: string
+  apiOrigin?: string
+  fetchImpl?: typeof fetch
+  force?: boolean
+} = {}): Promise<GrokBotPersistedSession | null> {
+  if (refreshSessionFlight) return await refreshSessionFlight
+
+  const run = (async (): Promise<GrokBotPersistedSession | null> => {
+    const persisted = readPersistedGrokBotSession()
+    const explicitRefresh = opts.refreshToken?.trim()
+    const refreshToken =
+      explicitRefresh ||
+      persisted?.refreshToken ||
+      readLocalGrokBotSecrets(Boolean(opts.force))?.refreshToken
+    if (!refreshToken) return null
+
+    const apiOrigin = (
+      opts.apiOrigin ||
+      process.env.AEXUS_BOT_GROKBOT_API_ORIGIN?.trim() ||
+      CURSOR_API_ORIGIN
+    ).replace(/\/+$/, '')
+    const clientId =
+      process.env.AEXUS_BOT_GROKBOT_CLIENT_ID?.trim() || DEFAULT_GROKBOT_OAUTH_CLIENT_ID
+    const fetchFn = opts.fetchImpl ?? proxyAwareFetch
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 15_000)
+    timer.unref?.()
+    try {
+      const response = await fetchFn(`${apiOrigin}/oauth/token`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json',
+        },
+        body: JSON.stringify({
+          grant_type: 'refresh_token',
+          client_id: clientId,
+          refresh_token: refreshToken,
+        }),
+        signal: controller.signal,
+      })
+      const bodyText = await response.text()
+      if (!response.ok) {
+        if (response.status === 400 || response.status === 401) {
+          if (!explicitRefresh && persisted?.refreshToken === refreshToken) {
+            clearPersistedGrokBotSession()
+          }
+          throw Object.assign(
+            new Error(`Grok Bot OAuth refresh rejected (HTTP ${response.status}). Sign in again. ${bodyText.slice(0, 300)}`),
+            { code: 'BOT_AUTH_REQUIRED', status: response.status },
+          )
+        }
+        throw Object.assign(
+          new Error(`Grok Bot OAuth refresh failed (HTTP ${response.status}): ${bodyText.slice(0, 300)}`),
+          { code: 'GROK_BOT_REFRESH_ERROR', status: response.status },
+        )
+      }
+
+      let parsed: any = null
+      try {
+        parsed = JSON.parse(bodyText)
+      } catch {
+        parsed = null
+      }
+      const accessToken =
+        typeof parsed?.accessToken === 'string'
+          ? parsed.accessToken.trim()
+          : typeof parsed?.access_token === 'string'
+            ? parsed.access_token.trim()
+            : ''
+      if (!accessToken || parsed?.shouldLogout === true) {
+        if (!explicitRefresh && persisted?.refreshToken === refreshToken) {
+          clearPersistedGrokBotSession()
+        }
+        throw Object.assign(
+          new Error(
+            parsed?.shouldLogout === true
+              ? 'Grok Bot OAuth refresh invalidated session (shouldLogout). Sign in again.'
+              : 'Grok Bot OAuth refresh returned no access_token.',
+          ),
+          { code: 'BOT_AUTH_REQUIRED', status: 401 },
+        )
+      }
+      const rotatedRefresh =
+        typeof parsed?.refreshToken === 'string' && parsed.refreshToken.trim()
+          ? parsed.refreshToken.trim()
+          : typeof parsed?.refresh_token === 'string' && parsed.refresh_token.trim()
+            ? parsed.refresh_token.trim()
+            : refreshToken
+      savePersistedGrokBotSession({ accessToken, refreshToken: rotatedRefresh })
+      pkceSessionTokenListener?.(accessToken)
+      return readPersistedGrokBotSession() ?? {
+        accessToken,
+        refreshToken: rotatedRefresh,
+        updatedAt: new Date().toISOString(),
+      }
+    } finally {
+      clearTimeout(timer)
+    }
+  })()
+
+  const flight = run.finally(() => {
+    if (refreshSessionFlight === flight) refreshSessionFlight = null
+  })
+  refreshSessionFlight = flight
+  return await flight
 }
 
 export type GrokBotPkceLoginOptions = {
@@ -250,8 +380,16 @@ export function startGrokBotPkceLogin(
   const verifier = randomBytes(32).toString('base64url')
   const challenge = createHash('sha256').update(verifier).digest('base64url')
   const uuid = randomUUID()
-  const loginOrigin = (options.loginOrigin || DEFAULT_PKCE_LOGIN_ORIGIN).replace(/\/+$/, '')
-  const apiOrigin = (options.apiOrigin || CURSOR_API_ORIGIN).replace(/\/+$/, '')
+  const loginOrigin = (
+    options.loginOrigin ||
+    process.env.AEXUS_BOT_GROKBOT_LOGIN_ORIGIN?.trim() ||
+    DEFAULT_PKCE_LOGIN_ORIGIN
+  ).replace(/\/+$/, '')
+  const apiOrigin = (
+    options.apiOrigin ||
+    process.env.AEXUS_BOT_GROKBOT_API_ORIGIN?.trim() ||
+    CURSOR_API_ORIGIN
+  ).replace(/\/+$/, '')
   const loginUrl =
     `${loginOrigin}/loginDeepControl?challenge=${encodeURIComponent(challenge)}` +
     `&uuid=${encodeURIComponent(uuid)}&mode=login`
@@ -304,7 +442,7 @@ export function startGrokBotPkceLogin(
       return { ok: res.ok, status: res.status, bodyText: res.bodyText }
     }
 
-    const fetchFn = options.fetchImpl ?? globalThis.fetch
+    const fetchFn = options.fetchImpl ?? proxyAwareFetch
     const controller = new AbortController()
     activeAbort = controller
     const timer = setTimeout(() => controller.abort(), 15_000)
@@ -438,27 +576,6 @@ export type ConnectDecodedFrame = {
 
 export const grokDigest = (value: unknown): string =>
   createHash('sha256').update(JSON.stringify(value)).digest('hex')
-
-/**
- * Bounded insertion-ordered LRU helper for `knownIdSet` (`MEDIUM-02`).
- * Re-inserts on touch so active/recent message IDs stay resident while never exceeding `maxEntries`.
- */
-export function rememberKnownId(
-  knownIdSet: Set<string>,
-  id: string,
-  maxEntries = MAX_KNOWN_IDS,
-): void {
-  if (!id) return
-  if (knownIdSet.has(id)) {
-    knownIdSet.delete(id)
-  }
-  knownIdSet.add(id)
-  while (knownIdSet.size > maxEntries) {
-    const oldest = knownIdSet.values().next().value
-    if (oldest === undefined) break
-    knownIdSet.delete(oldest)
-  }
-}
 
 /**
  * Encode a JSON payload into Connect's 5-byte binary streaming envelope:

@@ -59,11 +59,43 @@ test('ADE CLI forwards messages and page arguments to the requested window', { s
 	}
 });
 
+test('Build command list and run exclude Work commands, including nested batches', async () => {
+	const blocked = [
+		'workbench.action.aexus.switchToWork', 'workbench.action.aexus.switchToBuild', 'workbench.action.aexus.toggleBuildWork',
+		'aexus.workView.open', 'extension.AexusBot.sync',
+	];
+	const allowed = ['runCommands', 'workbench.action.quit'];
+	const executed: string[] = [];
+	const commands = {
+		getCommands: async () => [...blocked, ...allowed],
+		executeCommand: (id: string) => executed.push(id),
+	};
+	const { outputFiles } = await build({
+		entryPoints: [path.resolve(import.meta.dirname, '../src/adeCli.ts')],
+		platform: 'node', format: 'cjs', write: false,
+	});
+	const require = createRequire(import.meta.url);
+	const mod = { exports: {} as typeof import('../src/adeCli.ts') };
+	new Function('module', 'require', outputFiles[0].text)(mod, (id: string) => id === 'vscode' ? { commands } : require(id));
+	const { dispatch } = mod.exports;
+	assert.deepEqual(await dispatch(['command', 'list']), allowed);
+	assert.deepEqual(await dispatch(['command', 'list', 'workVIEW']), []);
+	for (const id of blocked) {
+		await assert.rejects(dispatch(['command', 'run', id]), /registered command/);
+	}
+	const nested = { commands: [{ command: 'runCommands', args: { commands: [blocked[0]] } }] };
+	await assert.rejects(dispatch(['command', 'run', 'runCommands', JSON.stringify([nested])]), /registered command/);
+	await dispatch(['command', 'run', 'runCommands', JSON.stringify([{ commands: [allowed[1]] }])]);
+	await dispatch(['command', 'run', 'workbench.action.quit']);
+	assert.deepEqual(executed, allowed);
+});
+
 test('secretary preview matches the complete instructions before the user input', () => {
 	const message = '查看项目\n用户请求：\n保留本行';
 	const root = "/tmp/Window's path";
 	for (const template of [defaultSecretaryTemplate, '协调秘书\n{{CLI}}', '自定义职责', '{{CLI}} list']) {
 		const prefix = secretaryPrompt(root, '', template);
+		assert.match(prefix, /仅限本窗口的 Build.*Work（aexus-bot）.*禁止调用 agents CLI.*~\/\.aexus-bot\//);
 		assert.equal(secretaryPrompt(root, message, template), prefix + message);
 		assert.ok(prefix.endsWith('\n用户请求：\n'));
 		assert.equal(visiblePrompt(prefix.replace(/--window \d+/, '--window 1') + message, template), message);

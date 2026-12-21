@@ -821,6 +821,12 @@ export class BrowserTitlebarPart extends Part implements ITitlebarPart {
 		}
 
 		const updateToolBarActions = () => {
+			if (this.workViewService?.activeView === 'work') {
+				this.editorActionsChangeDisposable.clear();
+				this.actionToolBar.setActions([], []);
+				return;
+			}
+
 			const actions: IToolbarActions = { primary: [], secondary: [] };
 
 			// --- Leading Global Actions (rendered before layout controls; opt-in via TitleBarLeadingActionsGroup).
@@ -833,15 +839,9 @@ export class BrowserTitlebarPart extends Part implements ITitlebarPart {
 					leading,
 					actionGroup => actionGroup === TitleBarLeadingActionsGroup
 				);
-				actions.primary.push(...leading.primary);
-				actions.primary.push(new Separator());
-			}
-
-			// Work shares only the leading workspace actions, including in the overflow menu.
-			if (this.workViewService?.activeView === 'work') {
-				this.editorActionsChangeDisposable.clear();
-				this.actionToolBar.setActions(prepareActions(actions.primary), []);
-				return;
+				if (leading.primary.length) {
+					actions.primary.push(...leading.primary, new Separator());
+				}
 			}
 
 			// --- Editor Actions
@@ -992,6 +992,9 @@ export class BrowserTitlebarPart extends Part implements ITitlebarPart {
 	}
 
 	protected onContextMenu(e: MouseEvent, menuId: MenuId): void {
+		if (this.workViewService?.activeView === 'work') {
+			return;
+		}
 		const event = new StandardMouseEvent(getWindow(this.element), e);
 
 		// Show it

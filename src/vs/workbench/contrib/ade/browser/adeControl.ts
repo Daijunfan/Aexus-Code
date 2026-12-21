@@ -3,8 +3,6 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import { isNative } from '../../../../base/common/platform.js';
-import { IWorkViewService } from '../../../services/workView/common/workView.js';
 import { INotificationService } from '../../../../platform/notification/common/notification.js';
 import { adeBi } from '../common/adeLocalization.js';
 import { CancellationToken } from '../../../../base/common/cancellation.js';
@@ -157,9 +155,6 @@ CommandsRegistry.registerCommand('aexus.ade.control', async (accessor, args: str
 			}
 			if (widgets.some(w => w.viewModel?.model.requestInProgress.get() || (w.viewModel?.model.getPendingRequests().length ?? 0) > 0)) {
 				blockers.push('chat-in-progress');
-			}
-			if (isNative) {
-				blockers.push(...await accessor.get(IWorkViewService).getWorkBlockers());
 			}
 			if (await commands.executeCommand<boolean>('_aexus.hasWebviewDraft').catch(() => false)) {
 				blockers.push('webview-draft');

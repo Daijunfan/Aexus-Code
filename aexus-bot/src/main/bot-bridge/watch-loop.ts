@@ -37,6 +37,77 @@ export function setBoundedMapEntry<K, V>(
   }
 }
 
+export function rememberKnownId(
+  knownIdSet: Set<string>,
+  id: string,
+  maxEntries = 2_000,
+): void {
+  if (!id) return
+  if (knownIdSet.has(id)) knownIdSet.delete(id)
+  knownIdSet.add(id)
+  while (knownIdSet.size > maxEntries) {
+    const oldest = knownIdSet.values().next().value
+    if (oldest === undefined) break
+    knownIdSet.delete(oldest)
+  }
+}
+
+export class SeenStateTracker {
+  readonly seenTextById = new Map<string, string>()
+  readonly seenKeyById = new Map<string, string>()
+  readonly knownIdSet = new Set<string>()
+  readonly quietTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  private readonly maxSeen: number
+  private readonly maxKnown: number
+
+  constructor(opts: { initialKnownIds?: Iterable<string>; maxSeen?: number; maxKnown?: number } = {}) {
+    this.maxSeen = opts.maxSeen ?? 800
+    this.maxKnown = opts.maxKnown ?? 2_000
+    if (opts.initialKnownIds) {
+      for (const id of opts.initialKnownIds) {
+        rememberKnownId(this.knownIdSet, id, this.maxKnown)
+      }
+    }
+  }
+
+  remember(id: string, text: string, sig: string): void {
+    rememberKnownId(this.knownIdSet, id, this.maxKnown)
+    setBoundedMapEntry(this.seenTextById, id, text, this.maxSeen)
+    setBoundedMapEntry(this.seenKeyById, id, sig, this.maxSeen)
+  }
+
+  computeDelta(id: string, nextText: string): string {
+    const previous = this.seenTextById.get(id)
+    if (!previous) return nextText
+    if (nextText.startsWith(previous)) return nextText.slice(previous.length)
+    return nextText !== previous ? nextText : ''
+  }
+
+  scheduleQuiet(id: string, delayMs: number, onQuiet: () => void): void {
+    const existing = this.quietTimers.get(id)
+    if (existing) clearTimeout(existing)
+    const timer = setTimeout(() => {
+      this.quietTimers.delete(id)
+      onQuiet()
+    }, delayMs)
+    timer.unref?.()
+    this.quietTimers.set(id, timer)
+  }
+
+  clearQuiet(id: string): void {
+    const existing = this.quietTimers.get(id)
+    if (existing) {
+      clearTimeout(existing)
+      this.quietTimers.delete(id)
+    }
+  }
+
+  clearAllQuiet(): void {
+    for (const timer of this.quietTimers.values()) clearTimeout(timer)
+    this.quietTimers.clear()
+  }
+}
+
 export type WatchLoopOptions = {
   botId: string
   backoffBaseMs?: number

@@ -67,18 +67,26 @@ export function AppSelect({children,className='',onChange,renderChoice,menuClass
       schedulePlace()
     }
     const scopeRoot=resolveScopedRoot(trigger.current)
-    const isTriggerActive=()=>{
+    let wasHostVisible=scopeRoot.dataset.hostVisible!=='false'
+    const isTriggerDomVisible=()=>{
       const el=trigger.current
       if(!el||!el.isConnected)return false
-      if(scopeRoot.dataset.hostVisible==='false')return false
-      if(el.closest('[hidden], [inert], [data-view-frozen="true"], [data-host-visible="false"]'))return false
+      if(el.closest('[hidden], [inert], [data-view-frozen="true"]'))return false
+      const hvAnc=el.closest('[data-host-visible="false"]')
+      if(hvAnc&&hvAnc!==scopeRoot)return false
       for(let cur:HTMLElement|null=el;cur;cur=cur.parentElement){
         if(cur.style.display==='none')return false
       }
       if(isPresentationMismatch(el))return false
       return true
     }
-    if(!isTriggerActive()){setOpen(false);return}
+    const isTriggerActive=()=>{
+      const hostHidden=scopeRoot.dataset.hostVisible==='false'
+      if(!hostHidden)wasHostVisible=true
+      else if(wasHostVisible)return false
+      return isTriggerDomVisible()
+    }
+    if(!isTriggerDomVisible()){setOpen(false);return}
     const checkSurface=()=>{if(!isTriggerActive())setOpen(false)}
     const observer=typeof MutationObserver!=='undefined'?new MutationObserver(checkSurface):null
     if(observer){

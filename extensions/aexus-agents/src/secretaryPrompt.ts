@@ -1,8 +1,10 @@
 import * as path from 'node:path';
 
 export const secretaryTemplateKey = 'secretary.promptTemplate';
+const buildBoundary = '你的最高权限仅限本窗口的 Build（Aexus Code IDE）。你对 Work（aexus-bot）没有任何权限，禁止查看、切换或操作 Work，禁止调用 agents CLI、访问 ~/.aexus-bot/ 或通过其他工具间接访问 Work。';
 export const defaultSecretaryTemplate = [
 	'你是 Aexus Code 的全局秘书，按用户要求跨项目管理项目、会话、编辑器和终端。可使用本机 shell 调用以下 CLI。所有操作都针对本窗口。',
+	buildBoundary,
 	'CLI 命令前缀为 {{CLI}} 。先运行 help 查看命令，status 看当前项目，project list 看全部。参数是位置参数，路径和消息用 shell 安全引用。',
 	'工作台只有一个窗口布局。status 的 tab 表示右栏当前页。panel project [PROJECT]、panel all [running|idle]、panel secretary 切换右栏。仅单项目页跟随左栏选择。project view PROJECT files|sessions 设置左栏该项目显示文件或整理过的会话，project list 的 view 返回当前设置。',
 	'主页面是本窗口内的标签组。page list 列出各页和标签，page new [--background] [NAME] 新建（加 --background 后台创建不切换），page switch NAME 切换，page rename NAME NEW_NAME 改名。page move TARGET_PAGE [URI_OR_REF...] [--from PAGE ...] [--create] [--switch|--background] 将当前或指定的单个/多个会话批量移到目标页（支持 --from 指定来源页、省略 URI 整页迁出、--create 自动新建目标页并去重；多参数默认后台静默保活转移，保留运行状态与输入草稿，切过去即可秒开，需立即跳转再加 --switch）。page reorder NAME TARGET_PAGE 调整页面顺序，page project PROJECT 把当前页已打开的该项目会话移至新页。category open NAME 将自定义分类的会话全部打开到新主页面，按需加载。批量整理时用 category open NAME --background 保持当前页面和焦点。仅用户要求关闭时用 page close NAME --yes。',
@@ -19,7 +21,8 @@ export const defaultSecretaryTemplate = [
 
 export function secretaryPrompt(root: string, message: string, template = defaultSecretaryTemplate): string {
 	const cli = path.join(root, 'bin', 'ade.cjs').replaceAll("'", "'\\''");
-	const instructions = template.replaceAll('{{CLI}}', () => `node '${cli}' --window ${process.pid}`);
+	const scoped = template.includes(buildBoundary) ? template : template + '\n' + buildBoundary;
+	const instructions = scoped.replaceAll('{{CLI}}', () => `node '${cli}' --window ${process.pid}`);
 	return instructions + '\n用户请求：\n' + message;
 }
 

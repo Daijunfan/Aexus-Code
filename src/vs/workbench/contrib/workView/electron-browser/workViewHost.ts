@@ -10,20 +10,22 @@ import { StandardKeyboardEvent } from '../../../../base/browser/keyboardEvent.js
 import { mainWindow } from '../../../../base/browser/window.js';
 import { toErrorMessage } from '../../../../base/common/errorMessage.js';
 import { KeyCode, KeyMod } from '../../../../base/common/keyCodes.js';
-import { Disposable, toDisposable } from '../../../../base/common/lifecycle.js';
+import { Disposable, MutableDisposable, toDisposable } from '../../../../base/common/lifecycle.js';
 import { URI } from '../../../../base/common/uri.js';
 import { localize } from '../../../../nls.js';
 import { IAexusBotMainService, IAexusBotStatus } from '../../../../platform/aexusBot/common/aexusBot.js';
 import { PermissionCategory } from '../../../../platform/browserView/common/browserPermissions.js';
 import { BrowserViewStorageScope, IBrowserViewKeyDownEvent } from '../../../../platform/browserView/common/browserView.js';
+import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
 import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
 import { IKeybindingService } from '../../../../platform/keybinding/common/keybinding.js';
 import { ResultKind } from '../../../../platform/keybinding/common/keybindingResolver.js';
 import { ILogService } from '../../../../platform/log/common/log.js';
-import { INotificationService } from '../../../../platform/notification/common/notification.js';
+import { INotificationService, Severity } from '../../../../platform/notification/common/notification.js';
 import { IOpenerService } from '../../../../platform/opener/common/opener.js';
 import { isDark } from '../../../../platform/theme/common/theme.js';
 import { IThemeService } from '../../../../platform/theme/common/themeService.js';
+import { AEXUS_DEFAULT_DARK_THEME, AEXUS_DEFAULT_LIGHT_THEME } from '../../../browser/parts/titlebar/aexusThemeToggle.js';
 import { IWorkbenchLayoutService, Parts } from '../../../services/layout/browser/layoutService.js';
 import { ILifecycleService } from '../../../services/lifecycle/common/lifecycle.js';
 import { workViewGlobalCommands } from '../../../services/workView/common/workView.js';
@@ -36,6 +38,7 @@ export class WorkViewHost extends Disposable {
 	private readonly retry = $<HTMLButtonElement>('button', { type: 'button' }, localize('retryWork', "Retry"));
 	private readonly status = $('.aexus-work-status', {}, this.message, this.retry);
 	private readonly host: WebContentsViewHost;
+	private readonly downloadError = this._register(new MutableDisposable());
 	private model?: IBrowserViewModel;
 	private origin?: string;
 	private active = false;
@@ -44,12 +47,13 @@ export class WorkViewHost extends Disposable {
 	private generation = 0;
 
 	constructor(
-		private readonly bot: Pick<IAexusBotMainService, 'ensureStarted' | 'authenticateWorkView' | 'syncWorkView' | 'onDidChangeStatus' | 'onDidDownload'>,
+		private readonly bot: Pick<IAexusBotMainService, 'ensureStarted' | 'authenticateWorkView' | 'syncWorkView' | 'onDidChangeStatus' | 'onDidDownload' | 'onDidRequestTheme'>,
 		@IInstantiationService instantiation: IInstantiationService,
 		@IBrowserViewWorkbenchService private readonly browser: IBrowserViewWorkbenchService,
 		@IWorkbenchLayoutService private readonly layoutService: IWorkbenchLayoutService,
 		@IKeybindingService private readonly keybindings: IKeybindingService,
 		@IThemeService private readonly themes: IThemeService,
+		@IConfigurationService private readonly configuration: IConfigurationService,
 		@IOpenerService private readonly opener: IOpenerService,
 		@ILogService private readonly log: ILogService,
 		@ILifecycleService private readonly lifecycle: ILifecycleService,
@@ -95,7 +99,11 @@ export class WorkViewHost extends Disposable {
 			}
 		}));
 		this._register(themes.onDidColorThemeChange(() => this.sync()));
-		this._register(addDisposableListener(mainWindow.document, 'visibilitychange', () => this.updateVisibility()));
+		this._register(bot.onDidRequestTheme(theme => {
+			if (this.theme !== theme) {
+				void this.configuration.updateValue('workbench.colorTheme', theme === 'dark' ? AEXUS_DEFAULT_DARK_THEME : AEXUS_DEFAULT_LIGHT_THEME);
+			}
+		}));
 		this._register(bot.onDidChangeStatus(status => {
 			if (status.state === 'error' || status.state === 'lock-conflict' || status.state === 'stopped') {
 				this.showFailure(status);
@@ -103,14 +111,13 @@ export class WorkViewHost extends Disposable {
 		}));
 		this._register(bot.onDidDownload(({ filename, state }) => {
 			// A notification toast pauses the embedded view, so keep successful downloads silent.
-			if (state === 'failed' && !this.closing) {
-				notifications.error(localize('workDownloadFailed', "Failed to download {0}", filename));
+			if (state === 'failed' && this.active && !this.closing) {
+				const notification = notifications.notify({ severity: Severity.Error, message: localize('workDownloadFailed', "Failed to download {0}", filename) });
+				this.downloadError.value = toDisposable(() => notification.close());
 			}
 		}));
 		void this.start();
 	}
-
-	get browserViewId(): string | undefined { return this.model?.id; }
 
 	private get closing(): boolean { return this._store.isDisposed || this.lifecycle.willShutdown; }
 
@@ -136,12 +143,13 @@ export class WorkViewHost extends Disposable {
 		if (active) {
 			this.container.focus();
 		} else {
+			this.downloadError.clear();
 			this.layoutService.focusPart(Parts.EDITOR_PART, mainWindow);
 		}
 	}
 
 	private updateVisibility(): void {
-		const visible = this.active && !mainWindow.document.hidden;
+		const visible = this.active;
 		if (visible) {
 			this.layout();
 		}
@@ -170,7 +178,7 @@ export class WorkViewHost extends Disposable {
 		if (this.model && this.origin) {
 			void this.bot.syncWorkView(this.model.id, {
 				theme: this.theme,
-				visible: this.active && !mainWindow.document.hidden && this.model.visible,
+				visible: this.active && this.model.visible,
 				zoomFactor: getZoomFactor(mainWindow),
 			}).catch(error => this.log.error(error));
 		}

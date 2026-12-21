@@ -1,6 +1,6 @@
 import type { BotBinding, BotFile, BotProvider } from '../../shared/bot-workers'
 import type { ChatComposerChoice } from '../../shared/bot-skills'
-import { ensureBotRuntime } from './bot-runtime'
+import { ensureBotRuntime, getBotRuntime } from './bot-runtime'
 import { getNativeWebHost } from './native-host'
 import { CHROME_RELAY_AUTH_REQUIRED, isChromeRelayAuthRequiredError } from './relay-protocol'
 import {
@@ -237,7 +237,11 @@ export async function selectBotTransport(
     return native
   }
 
-  return chromeBotTransport
+  if (getBotRuntime().extBridge.connected) {
+    return chromeBotTransport
+  }
+
+  return native
 }
 
 export async function isNativeBotTransportReady(

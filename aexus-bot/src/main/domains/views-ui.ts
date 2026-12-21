@@ -2,6 +2,7 @@ import { existsSync, readdirSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, resolve } from 'node:path'
 import { APP_VIEWS, appView } from '../../shared/app-views'
+import { isDarkThemeId } from '../../shared/preferences'
 import { isBotChannel } from '../../shared/chat-groups'
 import type { HubSearchQuery } from '../../shared/hub-agent'
 import { APP_HOME } from '../../shared/protocol'
@@ -77,7 +78,29 @@ export const viewsUiDomain: DomainModule = {
       }
     },
     'settings.get': () => getPreferences(),
-    'settings.set': ({ args: a }) => setPreferences(a),
+    'settings.set': ({ args: a }) => {
+      const saved = setPreferences(a)
+      if (
+        process.connected &&
+        typeof process.send === 'function' &&
+        (a.shellTheme !== undefined || a.theme !== undefined)
+      ) {
+        const resolved: 'light' | 'dark' =
+          saved.shellTheme === 'dark'
+            ? 'dark'
+            : saved.shellTheme === 'light'
+              ? 'light'
+              : isDarkThemeId(saved.theme)
+                ? 'dark'
+                : 'light'
+        try {
+          process.send({ type: 'aexus-bot:theme', theme: resolved })
+        } catch {
+          // Ignore closed IPC channel during shutdown.
+        }
+      }
+      return saved
+    },
     'hub.search': ({ cmd, args: a }) => {
       validateApiArguments(cmd, a)
       return runHubSearch(undefined, a as HubSearchQuery)
@@ -103,12 +126,7 @@ export const viewsUiDomain: DomainModule = {
       if (a.librarySection !== undefined && mode.id !== 'library') {
         throw Error('Library sections belong to Library')
       }
-      if (a.chatsSubpage !== undefined && mode.id !== 'chats') throw Error('Subpages belong to Chats')
       const current = getView()
-      if (mode.id === 'chats') {
-        await beforeViewChange('messages')
-        return setView({ kind: 'messages', shared: getView().shared })
-      }
       if (mode.id === 'library') {
         const nextSection = a.librarySection as ViewState['librarySection'] | undefined
         if (
@@ -183,13 +201,8 @@ export const viewsUiDomain: DomainModule = {
       // Older clients opened channel and source links from Messages.
       const kind: ViewState['kind'] = a.kind === 'messages' && (a.channelId !== undefined || a.sourceId !== undefined) ? 'news' : a.kind
       const store = readStoreReadOnly()
-      if (!['chats', 'library', 'employee', 'conversation', 'initialization', 'settings', 'plugin', 'clone', 'messages', 'news'].includes(kind)) {
+      if (!['library', 'employee', 'conversation', 'initialization', 'settings', 'plugin', 'clone', 'messages', 'news'].includes(kind)) {
         throw new Error('Unknown view kind')
-      }
-      if (a.chatsSubpage !== undefined && (kind !== 'chats' || !['web','board','dot-grok'].includes(a.chatsSubpage))) throw Error('Choose a Chats subpage')
-      if (kind === 'chats') {
-        await beforeViewChange('messages')
-        return setView({ kind: 'messages', ...(a.chatId ? { chatId: a.chatId } : {}) })
       }
       const isLibraryTarget = kind === 'library' || (kind === 'settings' && a.settings === 'library')
       if (a.librarySection !== undefined && (!isLibraryTarget || !['overview', 'files', 'search', 'hosts'].includes(a.librarySection))) {
@@ -251,9 +264,7 @@ export const viewsUiDomain: DomainModule = {
           : undefined
       const returnTo = !['library', 'messages', 'news', 'plugin'].includes(resolvedKind)
         ? explicitReturnTo ??
-          (previous.kind === 'chats'
-            ? { kind: 'chats' as const, chatsSubpage: previous.chatsSubpage, chatId: previous.chatId }
-            : previous.kind === 'library'
+          (previous.kind === 'library'
               ? previous.returnTo && previous.returnTo.kind !== 'library'
                 ? previous.returnTo
                 : { kind: 'messages' as const }
@@ -303,7 +314,6 @@ export const viewsUiDomain: DomainModule = {
       await beforeViewChange()
       const view = getView()
       const back = view.returnTo
-      if (back?.kind === 'chats') return setView(back)
       if (back?.kind === 'library') {
         return setView({ kind: 'messages' })
       }
@@ -323,9 +333,10 @@ export const viewsUiDomain: DomainModule = {
             hasChat = true
           } catch {}
         }
+        const backEmployee = back.kind === 'messages' ? back.employee : undefined
         return setView({
           kind: 'messages',
-          employee: readStoreReadOnly().sessions.some((card) => card.id === back.employee && !card.deleting) ? back.employee : undefined,
+          employee: backEmployee && readStoreReadOnly().sessions.some((card) => card.id === backEmployee && !card.deleting) ? backEmployee : undefined,
           ...(hasChat ? { chatId: back.chatId } : {}),
         })
       }

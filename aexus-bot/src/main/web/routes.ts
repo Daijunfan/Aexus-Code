@@ -138,8 +138,8 @@ export function createWebRouteHandler(deps: {
     }
 
     if (url.pathname === '/api/follow') {
-      if (!['session.follow', 'chats.follow', 'bot.follow'].includes(request.cmd)) {
-        throw httpFailure('Only session.follow, chats.follow or bot.follow is allowed here')
+      if (!['session.follow', 'bot.follow'].includes(request.cmd)) {
+        throw httpFailure('Only session.follow or bot.follow is allowed here')
       }
       const appHome = process.env.AEXUS_BOT_HOME || APP_HOME
       const socketPath = process.env.AEXUS_BOT_HOME ? controlEndpoint(appHome) : SOCKET_PATH

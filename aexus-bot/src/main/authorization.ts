@@ -31,7 +31,6 @@ import { employeeAppearance } from '../shared/avatars'
 import { readApiDocument } from './api-documents'
 import { catalogReadOnly as chatCatalog, chatMessageById } from './chat-group-store'
 import { effectiveChatMute, isBotChannel } from '../shared/chat-groups'
-import { EMPLOYEE_CHATS_COMMANDS } from '../shared/chats'
 
 type DelegationValidator = (delegation: Delegation, target: string) => void
 const delegationValidators: Partial<Record<'questionReply', DelegationValidator>> = {}
@@ -251,9 +250,6 @@ export function validateDelegation(delegation: Delegation | undefined, targetId:
   }
 }
 
-/** Visual geometry has its own scope; it never grants task or filesystem control. */
-const employeeChatsCommands = new Set<string>(EMPLOYEE_CHATS_COMMANDS)
-
 const AGENT_ALLOWED_CHANNEL_COMMANDS = new Set([
   'channel.fetch-text',
   'channel.fetch-images',
@@ -291,7 +287,6 @@ export const USER_ONLY_APIS: ReadonlySet<string> = new Set([
   ...OPERATOR_ONLY_APIS,
   ...COMMANDS.filter(
     (command) =>
-      (command.name.startsWith('chats.') && !employeeChatsCommands.has(command.name)) ||
       command.name.startsWith('messenger.') ||
       (command.name.startsWith('channel.') && !AGENT_ALLOWED_CHANNEL_COMMANDS.has(command.name)),
   ).map((command) => command.name),

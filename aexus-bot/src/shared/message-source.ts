@@ -1,7 +1,7 @@
 import type {AppViewId} from './app-views.ts'
 
 /** The sender's presentation at send time. */
-export type MessageSourceView=AppViewId|'library'|'company'|'plan'
+export type MessageSourceView=AppViewId|'chats'|'library'|'company'|'plan'
 /** Exact application-owned input shown only in the native Agent conversation. */
 export type NativeInputContext={origin:{kind:'direct'|'group'|'channel'|'company'|'news'|'unknown';name:string;id?:string;messageId?:string};phase:'work'|'read';prompt:string;executionInstructions?:string}
 // Historical clients can still label their work. These tags do not create a view or grant authority.

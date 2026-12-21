@@ -129,7 +129,7 @@ export async function handleRequest(req: Request, context?: RequestContext & { s
 }
 setRequestDispatcher(handleRequest)
 
-const VALIDATED_PREFIXES = ['worker.', 'question.', 'capture.', 'visual.', 'notion.', 'storage.', 'team.', 'governance.', 'chats.'] as const
+const VALIDATED_PREFIXES = ['worker.', 'question.', 'capture.', 'visual.', 'notion.', 'storage.', 'team.', 'governance.'] as const
 const VALIDATED_EXACT = new Set(['workspace.health', 'channel.archive-media', 'bot.follow'])
 
 async function handleCurrentRequest(req: Request): Promise<any> {
@@ -149,7 +149,7 @@ async function handleCurrentRequest(req: Request): Promise<any> {
   }
   if (req.cmd.startsWith('card.')) target = req.cmd === 'card.migrate-status' ? undefined : employeeId(req.cmd === 'card.rename' ? a.cardId : a.id)
   if (req.cmd.startsWith('config.') || req.cmd.startsWith('commands.') || req.cmd.startsWith('approval.') || ['engine.inspect', 'engine.skill'].includes(req.cmd)) target = employeeId(a.id)
-  if (req.cmd.startsWith('worker.') || req.cmd.startsWith('chats.') || req.cmd.startsWith('bot.')) target = undefined
+  if (req.cmd.startsWith('worker.') || req.cmd.startsWith('bot.')) target = undefined
   if (req.cmd.startsWith('terminal.') && a.id) {
     const terminal = listTerminals().find((t) => t.id === a.id)
     if (terminal?.worker) throw Error('Native Worker terminals require worker.* ownership checks')

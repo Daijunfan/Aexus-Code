@@ -110,6 +110,9 @@ export class NativeMenubarControl extends MenubarControl {
 				const menuActions = getFlatContextMenuActions(menu.getActions({ shouldForwardArgs: true }));
 				this.populateMenuItems(menuActions, menubarMenu, menubarData.keybindings);
 				if (menubarMenu.items.length === 0) {
+					if (AexusWorkViewContext.getValue(this.contextKeyService)) {
+						continue;
+					}
 					return false; // Menus are incomplete
 				}
 				menubarData.menus[topLevelMenuName] = menubarMenu;
@@ -120,7 +123,11 @@ export class NativeMenubarControl extends MenubarControl {
 	}
 
 	private populateMenuItems(menuActions: readonly IAction[], menuToPopulate: IMenubarMenu, keybindings: { [id: string]: IMenubarKeybinding | undefined }) {
+		const work = AexusWorkViewContext.getValue(this.contextKeyService);
 		for (const menuItem of menuActions) {
+			if (work && !(menuItem instanceof SubmenuItemAction) && !workViewGlobalCommands.has(menuItem.id)) {
+				continue;
+			}
 			if (menuItem instanceof Separator) {
 				menuToPopulate.items.push({ id: 'vscode.menubar.separator' });
 			} else if (menuItem instanceof MenuItemAction || menuItem instanceof SubmenuItemAction) {

@@ -11,7 +11,6 @@ const coreDocuments=[
  ['core/api','API.md'],['core/permissions','PERMISSIONS.md'],
  ['core/avatars','docs/AVATARS.md'],
  ['core/library','docs/LIBRARY.md'],
- ['core/chats','docs/CHATS_API.md'],
  ['core/architecture','ARCHITECTURE.md'],
  ['core/conversation-workspaces','docs/CONVERSATION_WORKSPACES.md'],
  ['core/message-media','docs/MESSAGE_MEDIA.md'],
