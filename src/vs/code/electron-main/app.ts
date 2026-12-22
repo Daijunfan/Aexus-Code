@@ -32,6 +32,7 @@ import { AEXUS_BOT_CHANNEL_NAME } from '../../platform/aexusBot/common/aexusBot.
 import { AexusBotMainService } from '../../platform/aexusBot/electron-main/aexusBotMainService.js';
 import { EXPLORE_CHANNEL_NAME } from '../../platform/explore/common/explore.js';
 import { ExploreMainService } from '../../platform/explore/electron-main/exploreMainService.js';
+import { SecretaryQuickWindowMainService } from '../../platform/ade/electron-main/secretaryQuickWindowMainService.js';
 import { IBackupMainService } from '../../platform/backup/electron-main/backup.js';
 import { BackupMainService } from '../../platform/backup/electron-main/backupMainService.js';
 import { IConfigurationService } from '../../platform/configuration/common/configuration.js';
@@ -233,6 +234,7 @@ export class CodeApplication extends Disposable {
 	private auxiliaryWindowsMainService: IAuxiliaryWindowsMainService | undefined;
 	private nativeHostMainService: INativeHostMainService | undefined;
 	private antigravityHubDaemonService: IAntigravityHubDaemonService | undefined;
+	private secretaryQuickWindowMainService: SecretaryQuickWindowMainService | undefined;
 	private disposeCloudHostsOnStartupFailure: (() => void) | undefined;
 
 	constructor(
@@ -1483,6 +1485,12 @@ export class CodeApplication extends Disposable {
 		mainProcessElectronServer.registerChannel(EXPLORE_CHANNEL_NAME, ProxyChannel.fromService(exploreMainService, disposables));
 		Event.once(this.lifecycleMainService.onWillShutdown)(e => e.join(EXPLORE_CHANNEL_NAME, exploreMainService.shutdown().finally(() => exploreMainService.dispose())));
 
+		this.secretaryQuickWindowMainService = this._register(new SecretaryQuickWindowMainService(
+			accessor.get(IWindowsMainService),
+			this.environmentMainService,
+			this.logService,
+		));
+
 		// Browser View Group
 		const browserViewGroupChannel = ProxyChannel.fromService(accessor.get(IBrowserViewGroupMainService), disposables);
 		mainProcessElectronServer.registerChannel(ipcBrowserViewGroupChannelName, browserViewGroupChannel);
@@ -1601,6 +1609,12 @@ export class CodeApplication extends Disposable {
 
 		const context = isLaunchedFromCli(process.env) ? OpenContext.CLI : OpenContext.DESKTOP;
 		const args = this.environmentMainService.args;
+
+		// Handle standalone Secretary quick popup launch (e.g. triggered via global Cmd+J while app was closed)
+		if (args['secretary-popup']) {
+			await this.secretaryQuickWindowMainService?.showPopup();
+			return [];
+		}
 
 		// Handle agents window first based on context
 		if (args['agents']) {

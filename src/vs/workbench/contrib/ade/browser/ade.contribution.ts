@@ -25,6 +25,8 @@ import {
 	formatProjectDisplayPath,
 	IAdeCloudHostBackendService,
 } from '../../../../platform/ade/common/adeCloudHosts.js';
+import { ADE_ENGINE_EXTENSIONS, AdeEngineId } from '../../../../platform/ade/common/adeModels.js';
+import { WebviewInput } from '../../webviewPanel/browser/webviewEditorInput.js';
 import { CommandsRegistry, ICommandService } from '../../../../platform/commands/common/commands.js';
 import { ADE_MODEL_PRICING_OVERRIDES_CONFIG_KEY, ADE_MODEL_PRICING_OVERRIDES_JSON_SCHEMA } from '../../../../platform/ade/common/adeModelPricing.js';
 import { ConfigurationTarget, IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
@@ -562,8 +564,8 @@ registerAction2Safe(class RemoveAdeProjectFolderAction extends Action2 {
 		});
 	}
 
-	async run(accessor: ServicesAccessor, uri?: URI | readonly URI[]): Promise<void> {
-		await removeProjectsSynchronized(accessor, uri);
+	async run(accessor: ServicesAccessor, uri?: URI | readonly URI[], options?: { readonly skipConfirm?: boolean }): Promise<void> {
+		await removeProjectsSynchronized(accessor, uri, options);
 	}
 });
 
@@ -589,7 +591,7 @@ registerAction2Safe(class DeleteIdeProjectFolderAction extends Action2 {
 			id: DELETE_ROOT_FOLDER_COMMAND_ID,
 			title: localize2('ideDeleteProjectFolderTitle', "Delete Project..."),
 			f1: true,
-			precondition: ContextKeyExpr.and(WorkbenchModeContext.isEqualTo('ide'), WorkspaceFolderCountContext.notEqualsTo('0')),
+			precondition: WorkspaceFolderCountContext.notEqualsTo('0'),
 		});
 	}
 
@@ -604,16 +606,44 @@ registerAction2Safe(class OpenAdeSecretaryAction extends Action2 {
 			id: 'workbench.action.ade.openSecretary',
 			title: localize2('openAdeSecretary', "Aexus: Open Secretary"),
 			f1: true,
-			precondition: WorkbenchModeContext.isEqualTo('ide'),
 			keybinding: { primary: KeyMod.CtrlCmd | KeyMod.Alt | KeyCode.KeyN, weight: KeybindingWeight.WorkbenchContrib },
 		});
 	}
 	async run(accessor: ServicesAccessor, resource?: string): Promise<void> {
 		const views = accessor.get(IViewsService);
 		const sessions = accessor.get(IAdeSessionsService);
+		const layout = accessor.get(IWorkbenchLayoutService);
+		layout.setPartHidden(false, Parts.AUXILIARYBAR_PART);
 		const entry = resource ? (await sessions.catalog()).find(s => s.resource.toString() === resource) : undefined;
 		const pane = await views.openView<AdeActiveSessionsViewPane>(ADE_ACTIVE_SESSIONS_VIEW_ID, true);
 		await pane?.askSecretaryAbout(entry);
+	}
+});
+
+registerAction2Safe(class ToggleAdeSecretaryAction extends Action2 {
+	constructor() {
+		super({
+			id: 'workbench.action.ade.toggleSecretary',
+			title: localize2('toggleAdeSecretary', "Aexus: Toggle Secretary"),
+			f1: true,
+			keybinding: { primary: KeyMod.CtrlCmd | KeyCode.KeyJ, weight: KeybindingWeight.WorkbenchContrib + 50 },
+		});
+	}
+	async run(accessor: ServicesAccessor): Promise<void> {
+		const layout = accessor.get(IWorkbenchLayoutService);
+		const views = accessor.get(IViewsService);
+		const commands = accessor.get(ICommandService);
+		const activePane = views.getActiveViewWithId<AdeActiveSessionsViewPane>(ADE_ACTIVE_SESSIONS_VIEW_ID);
+		if (layout.isVisible(Parts.AUXILIARYBAR_PART) && activePane?.currentTab === 'secretary') {
+			layout.setPartHidden(true, Parts.AUXILIARYBAR_PART);
+			return;
+		}
+		if (CommandsRegistry.getCommand('workbench.action.aexus.switchToBuild')) {
+			await commands.executeCommand('workbench.action.aexus.switchToBuild').catch(() => { });
+		}
+		layout.setPartHidden(false, Parts.AUXILIARYBAR_PART);
+		const pane = await views.openView<AdeActiveSessionsViewPane>(ADE_ACTIVE_SESSIONS_VIEW_ID, true);
+		await pane?.askSecretaryAbout(undefined);
 	}
 });
 
@@ -854,15 +884,59 @@ if (isWeb && mainWindow.location.hostname === '127.0.0.1') {
 				// Suppress non-error extension info/warning toasts (e.g. "Source: Claude Code for VS Code")
 				// while preserving errors and explicit urgent connection prompts.
 				notifications.setFilter(NotificationsFilter.ERROR);
+				mainWindow.document.body.classList.add('ade-remote-embedded-session');
+				// Keep embedded agent tabs lightweight on busy remote hosts: skip redundant git/watcher
+				// storms in memory-only config (never mutating user/workspace settings).
+				void Promise.all([
+					configuration.updateValue('git.enabled', false, ConfigurationTarget.MEMORY),
+					configuration.updateValue('git.autorefresh', false, ConfigurationTarget.MEMORY),
+					configuration.updateValue('files.watcherExclude', { '**': true }, ConfigurationTarget.MEMORY),
+					configuration.updateValue('extensions.autoCheckUpdates', false, ConfigurationTarget.MEMORY),
+					configuration.updateValue('extensions.autoUpdate', false, ConfigurationTarget.MEMORY),
+				]).catch(() => { });
 				const hideChrome = () => {
 					for (const part of [Parts.PANEL_PART, Parts.SIDEBAR_PART, Parts.AUXILIARYBAR_PART, Parts.ACTIVITYBAR_PART]) {
 						layout.setPartHidden(true, part);
 					}
 				};
 				hideChrome();
-				// Keep inner tabs hidden when only the conversation is open, but reveal inner tabs
-				// and close buttons whenever the agent opens a file or diff so closing the file
-				// returns to the conversation instead of closing the outer Aexus Code session tab.
+				const viewId = params.get('aexusViewId');
+				const viewPort = params.get('aexusViewPort');
+				const agentExtensionId = ADE_ENGINE_EXTENSIONS[agent as AdeEngineId]?.toLowerCase();
+				const id = params.get('conversation');
+				let primaryAgentEditor: WebviewInput | undefined;
+				const promotingEditors = new WeakSet<WebviewInput>();
+				const tryPromoteSecondaryAgentEditor = async (group: IEditorGroup, candidate: WebviewInput) => {
+					if (!viewId || !viewPort || agent !== 'claude' || promotingEditors.has(candidate)) {
+						return;
+					}
+					promotingEditors.add(candidate);
+					try {
+						const res = await fetch(`http://127.0.0.1:${viewPort}/open-fork/${viewId}`, {
+							method: 'POST',
+							headers: { 'Content-Type': 'application/json' },
+							body: JSON.stringify({
+								folderPath: folder.path,
+								engine: agent,
+								label: candidate.getName(),
+								parentId: id || '',
+							}),
+						});
+						if (!res.ok) { return; }
+						const data = await res.json() as { promoted?: boolean };
+						if (data?.promoted && !candidate.isDisposed()) {
+							await group.closeEditor(candidate, { preserveFocus: true });
+							if (primaryAgentEditor && !primaryAgentEditor.isDisposed()) {
+								await group.openEditor(primaryAgentEditor, { pinned: true });
+							}
+							syncEditorChrome();
+						}
+					} catch {
+						// Fall back cleanly to compact sub-tab bar if host promotion is unavailable.
+					}
+				};
+				// Keep inner tabs hidden when only the conversation is open, but reveal a compact inner
+				// tab strip whenever the agent opens a file/diff so closing it returns to the conversation.
 				let showingInnerTabs: boolean | undefined;
 				const syncEditorChrome = () => {
 					const totalEditors = groups.groups.reduce((sum, group) => sum + group.count, 0);
@@ -879,6 +953,18 @@ if (isWeb && mainWindow.location.hostname === '127.0.0.1') {
 					watchedGroups.set(group.id, store);
 					store.add(group.onDidModelChange(e => {
 						if (e.kind === GroupModelChangeKind.EDITOR_OPEN || e.kind === GroupModelChangeKind.EDITOR_CLOSE) {
+							if (
+								e.kind === GroupModelChangeKind.EDITOR_OPEN &&
+								e.editor instanceof WebviewInput &&
+								agentExtensionId &&
+								e.editor.webview.extension?.id.value.toLowerCase() === agentExtensionId
+							) {
+								if (!primaryAgentEditor || primaryAgentEditor.isDisposed()) {
+									primaryAgentEditor = e.editor;
+								} else if (e.editor !== primaryAgentEditor) {
+									void tryPromoteSecondaryAgentEditor(group, e.editor);
+								}
+							}
 							syncEditorChrome();
 						}
 					}));
@@ -892,7 +978,6 @@ if (isWeb && mainWindow.location.hostname === '127.0.0.1') {
 				this._register(groups.onDidAddGroup(group => { watchGroup(group); syncEditorChrome(); }));
 				this._register(groups.onDidRemoveGroup(() => syncEditorChrome()));
 				syncEditorChrome();
-				const id = params.get('conversation');
 				// A failed Google check is cached by the remote plugin process.
 				// Reload only this embedded workbench, once per tab and only on startup.
 				const retryKey = 'aexus.antigravity.startupRetry';
@@ -948,8 +1033,10 @@ if (isWeb && mainWindow.location.hostname === '127.0.0.1') {
 								}
 							};
 							if (agent === 'claude') {
-								await initialize('claudeCode.allowDangerouslySkipPermissions', true, ConfigurationTarget.USER_REMOTE);
-								await initialize('claudeCode.initialPermissionMode', 'bypassPermissions', ConfigurationTarget.USER_REMOTE);
+								await Promise.all([
+									initialize('claudeCode.allowDangerouslySkipPermissions', true, ConfigurationTarget.USER_REMOTE),
+									initialize('claudeCode.initialPermissionMode', 'bypassPermissions', ConfigurationTarget.USER_REMOTE),
+								]);
 							} else if (agent === 'kilo') {
 								await initialize('kilo-code.new.autoApprove.enabled', true, ConfigurationTarget.APPLICATION);
 							} else if (agent === 'pi') {
@@ -959,8 +1046,12 @@ if (isWeb && mainWindow.location.hostname === '127.0.0.1') {
 						if (!await openNativeEditor(instantiation, agent!, folder, target)) {
 							throw new Error(localize('ade.remoteEngineUnavailable', "This remote session provider is unavailable."));
 						}
-						if (groups.activeGroup.activeEditor) {
-							groups.activeGroup.pinEditor(groups.activeGroup.activeEditor);
+						const activeEditor = groups.activeGroup.activeEditor;
+						if (activeEditor) {
+							groups.activeGroup.pinEditor(activeEditor);
+							if (activeEditor instanceof WebviewInput && (!agentExtensionId || activeEditor.webview.extension?.id.value.toLowerCase() === agentExtensionId)) {
+								primaryAgentEditor = activeEditor;
+							}
 						}
 						hideChrome();
 						syncEditorChrome();
@@ -973,6 +1064,6 @@ if (isWeb && mainWindow.location.hostname === '127.0.0.1') {
 				void open();
 			}
 		}
-		registerWorkbenchContribution2('aexus.remoteConversation', RemoteConversation, WorkbenchPhase.AfterRestored);
+		registerWorkbenchContribution2('aexus.remoteConversation', RemoteConversation, WorkbenchPhase.BlockRestore);
 	}
 }

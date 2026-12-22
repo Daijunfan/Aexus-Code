@@ -1,9 +1,15 @@
 @layer views {
-/* Keep the unframed artwork used by non-messaging views. */
-:is(.employee-portrait, .message-avatar, .message-list-avatar, .message-author-avatar,
-    .group-portrait-single, .group-portrait-grid):not(.message-view *),
+/* Native Coding Agent engine marks render frameless everywhere: zero outer cards, borders, or boxes. */
+.employee-portrait,
+.message-avatar,
+.message-list-avatar,
+.message-author-avatar,
+.message-author-avatar:has(.employee-portrait),
 .message-former-avatar,
+.message-contact-avatar,
+.message-header-avatar,
 .group-avatar-cell,
+.group-avatar.group-portrait-single,
 .bot-channel-chip-portrait,
 .library-folder-card .employee-portrait,
 .profile-portrait,
@@ -41,34 +47,25 @@
   color: var(--fg);
 }
 
-/* Only standalone engine marks get a tile. Native providers and member grids fill their slots. */
-.message-view :is(.message-contact-avatar, .message-header-avatar, .message-author-avatar,
-                  .message-former-avatar, .conversation-empty) > .message-list-avatar,
-.message-view .group-avatar:is(.group-portrait-single, .group-portrait-grid) {
+/* Multi-member group grids retain a subtle tile container; standalone engine marks stay frameless. */
+.message-view .group-avatar.group-portrait-grid {
   background: var(--surface-card);
   border: 1px solid var(--border-soft);
   border-radius: 10px;
   box-shadow: none;
 }
-.message-view .message-list-avatar > .engine-mark {
-  width: 60%;
-  height: 60%;
-}
+.message-view .message-list-avatar > .engine-mark,
 .message-view .group-portrait-grid .engine-mark {
   width: 100%;
   height: 100%;
 }
-.message-view :is(.conversation-empty, .group-empty) > .large {
+.message-view .group-empty > .group-avatar.large {
   border-radius: 15px;
   background: var(--bg-alt);
 }
 .message-view .conversation-empty .engine-mark {
   margin: 0;
   opacity: 1;
-}
-.message-view .message-author-avatar:has(.employee-portrait) {
-  border-radius: 10px;
-  overflow: visible;
 }
 
 .profile-portrait {

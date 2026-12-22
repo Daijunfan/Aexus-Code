@@ -394,7 +394,7 @@ CommandsRegistry.registerCommand('aexus.ade.control', async (accessor, args: str
 				await views.getActiveViewWithId<ExplorerView>(VIEW_ID)?.setProjectExpanded(p.uri, verb === 'expand');
 				await projects.setFolderCollapsed?.(p.uri, verb === 'collapse');
 			}
-			else if (verb === 'remove') { await commands.executeCommand(ADE_REMOVE_PROJECT_COMMAND_ID, p.uri); }
+			else if (verb === 'remove') { await commands.executeCommand(ADE_REMOVE_PROJECT_COMMAND_ID, p.uri, { skipConfirm: true }); }
 			else { break; }
 			return p.uri.toString();
 		}

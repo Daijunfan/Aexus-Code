@@ -258,10 +258,15 @@ export async function syncRemoveProjectsFromIdeWorkspace(
 }
 
 /** Removing a project updates both lists and keeps its files and sessions. */
-export async function removeProjectsSynchronized(accessor: ServicesAccessor, rawTargets?: URI | readonly URI[]): Promise<URI[]> {
+export async function removeProjectsSynchronized(
+	accessor: ServicesAccessor,
+	rawTargets?: URI | readonly URI[],
+	options?: { readonly skipConfirm?: boolean },
+): Promise<URI[]> {
 	const projects = accessor.get(IAdeProjectsService);
 	const uriIdentity = accessor.get(IUriIdentityService);
 	const quickInput = accessor.get(IQuickInputService);
+	const dialogs = tryGetService(accessor, IDialogService);
 	const contextService = tryGetService(accessor, IWorkspaceContextService);
 
 	const targets = await resolveTargetProjectUris(
@@ -275,6 +280,30 @@ export async function removeProjectsSynchronized(accessor: ServicesAccessor, raw
 	);
 	if (targets.length === 0) {
 		return [];
+	}
+
+	if (!options?.skipConfirm && dialogs) {
+		const names = targets.map(targetUri => {
+			const wsFolder = contextService?.getWorkspace().folders.find(folder => uriIdentity.extUri.isEqual(folder.uri, targetUri));
+			return wsFolder?.name ?? projects.getProjectName(targetUri);
+		});
+		const message = targets.length === 1
+			? localize('adeRemoveProjectConfirmSingle', "Remove project '{0}' from workspace?", names[0])
+			: localize('adeRemoveProjectConfirmMulti', "Remove {0} projects from workspace?", targets.length);
+		const detail = targets.length === 1
+			? localize('adeRemoveProjectConfirmDetailSingle', "Removes '{0}' from the Projects list. Files on disk and session histories are kept.", formatProjectDisplayPath(targets[0]))
+			: localize('adeRemoveProjectConfirmDetailMulti', "Removes {0} from the Projects list. Files on disk and session histories are kept.", names.join(', '));
+		const confirm = await dialogs.confirm({
+			type: 'question',
+			message,
+			detail,
+			primaryButton: targets.length === 1
+				? localize('adeRemoveProjectConfirmBtnSingle', "&&Remove Project")
+				: localize('adeRemoveProjectConfirmBtnMulti', "&&Remove Projects"),
+		});
+		if (!confirm.confirmed) {
+			return [];
+		}
 	}
 
 	const actuallyRemoved: URI[] = [];

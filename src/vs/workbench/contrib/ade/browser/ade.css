@@ -497,3 +497,25 @@
 	align-items: center;
 	gap: 6px;
 }
+
+/* Compact inline sub-tab bar inside embedded remote agent views (when a file/diff is opened). */
+body.ade-remote-embedded-session .part.editor > .content .editor-group-container > .title.tabs {
+	height: 28px !important;
+	min-height: 28px !important;
+	padding: 0 8px !important;
+	background: var(--vscode-editor-background) !important;
+	border-bottom: 1px solid var(--vscode-panel-border, rgba(128, 128, 128, 0.16)) !important;
+}
+body.ade-remote-embedded-session .part.editor > .content .editor-group-container > .title.tabs .tabs-and-actions-container,
+body.ade-remote-embedded-session .part.editor > .content .editor-group-container > .title.tabs .tabs-container,
+body.ade-remote-embedded-session .part.editor > .content .editor-group-container > .title.tabs .tabs-container > .tab {
+	height: 28px !important;
+	line-height: 28px !important;
+	min-height: 28px !important;
+}
+body.ade-remote-embedded-session .part.editor > .content .editor-group-container > .title.tabs .tabs-container > .tab {
+	border-radius: 6px 6px 0 0 !important;
+	font-size: 11.5px !important;
+	padding-left: 8px !important;
+	padding-right: 4px !important;
+}

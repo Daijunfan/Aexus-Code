@@ -34,9 +34,10 @@ import { focusWebContentsViewContainer, WebContentsViewHost } from '../../browse
 import { markExplicitBuiltInChatFallback } from '../browser/adeNativeEditor.js';
 import { IAdeSessionsService, isGroupOnCurrentPage } from '../browser/adeSessionsService.js';
 
-const WARM_REMOTE_VIEW_TTL_MS = 15 * 60 * 1000;
-const MAX_WARM_REMOTE_VIEWS = 6;
-const LIVENESS_CHECK_MIN_INTERVAL_MS = 5 * 1000;
+const WARM_REMOTE_VIEW_TTL_MS = 30 * 60 * 1000;
+const MAX_WARM_REMOTE_VIEWS = 12;
+const LIVENESS_CHECK_MIN_INTERVAL_MS = 30 * 1000;
+const MAX_CONSECUTIVE_LIVENESS_FAILURES = 2;
 
 // Mode switches recreate editor inputs. Share the live page and SSH lease
 // between references to the same tab, including its inactive working set.
@@ -47,6 +48,7 @@ class RemoteAgentView extends Disposable {
 	private resolvedModel?: IBrowserViewModel;
 	private connected = false;
 	private lastAliveCheckAt = 0;
+	private consecutiveLivenessFailures = 0;
 	private aliveCheckInFlight?: Promise<boolean>;
 	private modelStore = this._register(new DisposableStore());
 	private activeOwner?: { releaseSharedModel(): void };
@@ -108,9 +110,18 @@ class RemoteAgentView extends Disposable {
 				const ok = alive !== false;
 				if (this.handle === handle) {
 					if (ok) {
+						this.consecutiveLivenessFailures = 0;
 						this.lastAliveCheckAt = Date.now();
 					} else {
-						this.resetConnection();
+						this.consecutiveLivenessFailures++;
+						if (force || this.consecutiveLivenessFailures >= MAX_CONSECUTIVE_LIVENESS_FAILURES) {
+							this.resetConnection();
+							return false;
+						}
+						// Transient probe timeout on a busy remote host: keep the live view attached
+						// and allow the next check sooner instead of cold-rebooting the whole tab.
+						this.lastAliveCheckAt = Date.now() - Math.floor(LIVENESS_CHECK_MIN_INTERVAL_MS / 2);
+						return true;
 					}
 				}
 				return ok;
@@ -130,6 +141,7 @@ class RemoteAgentView extends Disposable {
 		this.connected = false;
 		this.resolvedModel = undefined;
 		this.lastAliveCheckAt = 0;
+		this.consecutiveLivenessFailures = 0;
 		this.aliveCheckInFlight = undefined;
 		this.model = undefined;
 		this.modelStore.clear();

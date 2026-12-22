@@ -18,6 +18,7 @@ export const workViewGlobalCommands: ReadonlySet<string> = new Set([
 	'workbench.action.showCommands', 'aexus.toggleColorTheme',
 	'workbench.action.aexus.switchToBuild', 'workbench.action.aexus.switchToWork', 'workbench.action.aexus.switchToExplore',
 	'workbench.action.aexus.toggleBuildWork', 'workbench.action.aexus.toggleExplore',
+	'workbench.action.ade.toggleSecretary', 'workbench.action.ade.openSecretary',
 	'workbench.action.zoomIn', 'workbench.action.zoomOut', 'workbench.action.zoomReset',
 	'workbench.action.toggleFullScreen', 'workbench.action.quit', 'workbench.action.closeWindow',
 ]);

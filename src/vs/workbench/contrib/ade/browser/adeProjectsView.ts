@@ -765,6 +765,25 @@ export class AdeProjectsView extends ViewPane {
 			return fraction < 0.25 ? 'before' : fraction > 0.75 ? 'after' : 'inside';
 		}, (key, row, position) => this.outline.move(key, row.dataset.sessionKey, position));
 
+		this._register(addDisposableListener(treeContainer, EventType.KEY_DOWN, e => {
+			const isMacDelete = e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && e.key === 'Backspace';
+			const isDeleteKey = !e.metaKey && !e.ctrlKey && !e.altKey && e.key === 'Delete';
+			if (!isMacDelete && !isDeleteKey) {
+				return;
+			}
+			const focused = tree.getFocus()[0] ?? tree.getSelection()[0];
+			if (!focused) {
+				return;
+			}
+			e.preventDefault();
+			e.stopPropagation();
+			if (focused.kind === 'folder') {
+				void this.commandService.executeCommand(ADE_DELETE_PROJECT_COMMAND_ID, focused.folder.uri);
+			} else {
+				void this.deleteSession(focused.session);
+			}
+		}));
+
 		this._register(tree.onDidChangeCollapseState(({ node }) => {
 			if (this.rendering) { return; }
 			const item = node.element;
@@ -1020,9 +1039,12 @@ registerCommandSafe(ADE_ADD_CLOUD_PROJECT_COMMAND_ID, async (accessor: ServicesA
 	return added;
 });
 
-registerCommandSafe(ADE_REMOVE_PROJECT_COMMAND_ID, (accessor: ServicesAccessor, rawTargets?: unknown) => {
+registerCommandSafe(ADE_REMOVE_PROJECT_COMMAND_ID, (accessor: ServicesAccessor, rawTargets?: unknown, rawOptions?: unknown) => {
 	const normalized = URI.isUri(rawTargets) || Array.isArray(rawTargets) ? rawTargets as URI | readonly URI[] : undefined;
-	return removeProjectsSynchronized(accessor, normalized);
+	const options = rawOptions && typeof rawOptions === 'object' && 'skipConfirm' in rawOptions
+		? { skipConfirm: Boolean((rawOptions as { skipConfirm?: unknown }).skipConfirm) }
+		: undefined;
+	return removeProjectsSynchronized(accessor, normalized, options);
 });
 
 registerCommandSafe(ADE_DELETE_PROJECT_COMMAND_ID, (accessor: ServicesAccessor, rawTargets?: unknown) => {
