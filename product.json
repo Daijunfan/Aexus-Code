@@ -7,6 +7,7 @@
 		"workbench.experimental.modernUI": true,
 		"window.menuStyle": "custom",
 		"window.dialogStyle": "custom",
+		"files.simpleDialog.enable": true,
 		"window.commandCenter": false,
 		"workbench.navigationControl.enabled": false,
 		"workbench.layoutControl.type": "toggles",

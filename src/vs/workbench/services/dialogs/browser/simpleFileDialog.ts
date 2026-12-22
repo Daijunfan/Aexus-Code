@@ -172,12 +172,19 @@ export class SimpleFileDialog extends Disposable implements ISimpleFileDialog {
 		disposableStore.add(this.storageService.onDidChangeValue(StorageScope.WORKSPACE, 'remoteFileDialog.showDotFiles', disposableStore)(async _ => {
 			this.getShowDotFiles();
 			this.setButtons();
-			const startingValue = this.filePickBox.value;
-			const folderValue = this.pathFromUri(this.currentFolder, true);
-			this.filePickBox.value = folderValue;
-			await this.tryUpdateItems(folderValue, this.currentFolder, true);
-			this.filePickBox.value = startingValue;
+			await this.refreshCurrentFolder();
 		}));
+	}
+
+	private async refreshCurrentFolder(): Promise<void> {
+		if (!this.filePickBox || !this.currentFolder) {
+			return;
+		}
+		const startingValue = this.filePickBox.value;
+		const folderValue = this.pathFromUri(this.currentFolder, true);
+		this.filePickBox.value = folderValue;
+		await this.tryUpdateItems(folderValue, this.currentFolder, true);
+		this.filePickBox.value = startingValue;
 	}
 
 	private setShowDotFiles(showDotFiles: boolean) {
@@ -393,6 +400,10 @@ export class SimpleFileDialog extends Disposable implements ISimpleFileDialog {
 
 			this.setButtons();
 			this._register(this.filePickBox.onDidTriggerButton(e => {
+				if (e === this.refreshButton) {
+					void this.refreshCurrentFolder();
+					return;
+				}
 				this.setShowDotFiles(!this._showDotFiles);
 			}));
 
@@ -542,12 +553,21 @@ export class SimpleFileDialog extends Disposable implements ISimpleFileDialog {
 		}
 	}
 
+	private readonly refreshButton = {
+		iconClass: ThemeIcon.asClassName(Codicon.refresh),
+		tooltip: nls.localize('remoteFileDialog.refresh', "Refresh"),
+		alwaysVisible: true
+	};
+
 	private setButtons() {
-		this.filePickBox.buttons = [{
-			iconClass: this._showDotFiles ? ThemeIcon.asClassName(Codicon.eye) : ThemeIcon.asClassName(Codicon.eyeClosed),
-			tooltip: this._showDotFiles ? nls.localize('remoteFileDialog.hideDotFiles', "Hide dot files") : nls.localize('remoteFileDialog.showDotFiles', "Show dot files"),
-			alwaysVisible: true
-		}];
+		this.filePickBox.buttons = [
+			this.refreshButton,
+			{
+				iconClass: this._showDotFiles ? ThemeIcon.asClassName(Codicon.eye) : ThemeIcon.asClassName(Codicon.eyeClosed),
+				tooltip: this._showDotFiles ? nls.localize('remoteFileDialog.hideDotFiles', "Hide dot files") : nls.localize('remoteFileDialog.showDotFiles', "Show dot files"),
+				alwaysVisible: true
+			}
+		];
 	}
 
 	private isBadSubpath(value: string) {

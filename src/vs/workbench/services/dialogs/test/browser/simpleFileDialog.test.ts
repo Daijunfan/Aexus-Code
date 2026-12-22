@@ -667,4 +667,70 @@ suite('SimpleFileDialog', () => {
 		assert.strictEqual(dialog.currentFolder.toString(), resources.addTrailingPathSeparator(fastFolder).toString());
 		assert.strictEqual(dialog.filePickBox.value, '/fast/');
 	});
+
+	test('refresh button re-resolves current folder to pick up newly created directories', async () => {
+		const folder = URI.file('/projects');
+		let children = ['existing'];
+		const instantiationService = workbenchInstantiationService(undefined, disposables);
+		instantiationService.stub(IFileService, 'resolve', async (resource: URI) => ({
+			resource,
+			name: resources.basename(resource),
+			isFile: false,
+			isDirectory: true,
+			isSymbolicLink: false,
+			mtime: 0,
+			ctime: 0,
+			etag: '',
+			size: 0,
+			readonly: false,
+			locked: false,
+			children: children.map(name => ({
+				resource: resources.joinPath(resource, name),
+				name,
+				isFile: false,
+				isDirectory: true,
+				isSymbolicLink: false,
+				mtime: 0,
+				ctime: 0,
+				etag: '',
+				size: 0,
+				readonly: false,
+				locked: false,
+				children: []
+			}))
+		}));
+
+		const dialog = disposables.add(instantiationService.createInstance(SimpleFileDialog)) as unknown as {
+			refreshCurrentFolder(): Promise<void>;
+			currentFolder: URI;
+			options: IOpenDialogOptions;
+			filePickBox: {
+				value: string;
+				valueSelection: undefined;
+				items: readonly { label: string }[];
+				itemActivation: ItemActivation | undefined;
+				busy: boolean;
+				inputHasFocus(): boolean;
+			};
+		};
+		dialog.options = { canSelectFiles: false, canSelectFolders: true };
+		dialog.currentFolder = folder;
+		dialog.filePickBox = {
+			value: '/projects/',
+			valueSelection: undefined,
+			items: [],
+			itemActivation: undefined,
+			busy: false,
+			inputHasFocus: () => false
+		};
+
+		await dialog.refreshCurrentFolder();
+		assert.ok(dialog.filePickBox.items.some(i => i.label.includes('existing')));
+		assert.ok(!dialog.filePickBox.items.some(i => i.label.includes('TokenCount')));
+
+		children = ['existing', 'TokenCount', 'Secretary'];
+		await dialog.refreshCurrentFolder();
+		assert.ok(dialog.filePickBox.items.some(i => i.label.includes('TokenCount')));
+		assert.ok(dialog.filePickBox.items.some(i => i.label.includes('Secretary')));
+	});
 });
