@@ -1,4 +1,4 @@
-import { memo, useId, useLayoutEffect, useRef, useState, type RefObject, type MutableRefObject } from 'react'
+import { memo, useId, useLayoutEffect, useRef, type RefObject, type MutableRefObject } from 'react'
 import { ENGINE_DEFINITIONS } from '../../../shared/engines'
 import { BUILD_API_MENTION_TOKEN, hasBuildApiMention } from '../../../shared/message-inline-format'
 import { messageReply } from '../../../shared/messages'
@@ -241,7 +241,6 @@ export const PrivateComposer = memo(function PrivateComposer(props: PrivateCompo
 
   const picker = useMentionPicker(composer, input)
   const menuId = useId()
-  const [composing, setComposing] = useState(false)
   const showMention = buildApiMentions && canCompose && !!picker.range &&
     BUILD_API_MENTION_TOKEN.slice(1).toLowerCase().includes(picker.query) &&
     hasBuildApiMention(input.slice(Math.max(0, picker.range.start - 1), picker.range.start) + BUILD_API_MENTION_TOKEN)
@@ -458,15 +457,23 @@ export const PrivateComposer = memo(function PrivateComposer(props: PrivateCompo
             </button>
           </div>
         )}
-        {buildApiMentions && !composing && hasBuildApiMention(input) && <MentionOverlay input={composer} text={input} />}
+        {buildApiMentions && hasBuildApiMention(input) && <MentionOverlay input={composer} text={input} />}
         <textarea
           ref={composer}
           aria-controls={showMention ? menuId : undefined}
           aria-activedescendant={showMention ? menuId + '-option' : undefined}
           onSelect={picker.inputProps.onSelect}
           onBlur={picker.close}
-          onCompositionStart={() => { setComposing(true); picker.inputProps.onCompositionStart() }}
-          onCompositionEnd={event => { setComposing(false); picker.inputProps.onCompositionEnd(event) }}
+          onCompositionStart={picker.inputProps.onCompositionStart}
+          onCompositionUpdate={(event) => {
+            const next = event.currentTarget.value
+            if (next !== input) changeInput(next)
+          }}
+          onCompositionEnd={(event) => {
+            const next = event.currentTarget.value
+            if (next !== input) changeInput(next)
+            picker.inputProps.onCompositionEnd(event)
+          }}
           disabled={!canCompose}
           value={input}
           rows={1}

@@ -156,6 +156,27 @@ try {
     await call('settings.set',{shellTheme})
     await expect(highlight).toHaveCSS('color',color)
   }
+  await call('settings.set',{shellTheme:'dark'})
+  await composer.fill('@Build-API 看看当前Build视图的')
+  await composer.evaluate(el=>{
+    el.focus()
+    el.setSelectionRange(el.value.length,el.value.length)
+    el.dispatchEvent(new CompositionEvent('compositionstart',{bubbles:true,data:''}))
+    const setter=Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set
+    setter.call(el,'@Build-API 看看当前Build视图的n')
+    el.dispatchEvent(new CompositionEvent('compositionupdate',{bubbles:true,data:'n'}))
+    el.dispatchEvent(new Event('input',{bubbles:true}))
+  })
+  await expect(highlight).toHaveText('@Build-API')
+  await expect(highlight).toHaveCSS('color','rgb(96, 165, 250)')
+  await expect(page.locator('.private-mention-overlay')).toHaveText('@Build-API 看看当前Build视图的n')
+  await composer.evaluate(el=>{
+    const setter=Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set
+    setter.call(el,'@Build-API 看看当前Build视图的你')
+    el.dispatchEvent(new CompositionEvent('compositionend',{bubbles:true,data:'你'}))
+    el.dispatchEvent(new Event('input',{bubbles:true}))
+  })
+  await expect(highlight).toHaveCSS('color','rgb(96, 165, 250)')
   await composer.fill('中英 mixed @Build-API 换行\n'.repeat(24))
   await composer.evaluate(el=>{el.scrollTop=el.scrollHeight})
   await expect.poll(()=>composer.evaluate(el=>{
