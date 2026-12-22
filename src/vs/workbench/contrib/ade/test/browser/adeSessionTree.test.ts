@@ -12,6 +12,7 @@ import { URI } from '../../../../../base/common/uri.js';
 import { mock } from '../../../../../base/test/common/mock.js';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
 import { IAgentHostEnablementService } from '../../../../../platform/agentHost/common/agentHostEnablementService.js';
+import { IAdeCloudHost, IAdeCloudHostBackendService } from '../../../../../platform/ade/common/adeCloudHosts.js';
 import { IContextMenuService } from '../../../../../platform/contextview/browser/contextView.js';
 import { IDialogService } from '../../../../../platform/dialogs/common/dialogs.js';
 import { IQuickInputService, IQuickPickItem } from '../../../../../platform/quickinput/common/quickInput.js';
@@ -271,5 +272,112 @@ suite('ADE project session tree', () => {
 		assert.strictEqual(card(imported), null);
 		assert.ok(!catalog.includes(history));
 		assert.deepStrictEqual(opened, [one, fresh.resource.toString()]);
+	});
+
+	test('matches subdirectory projectUri sessions under parent project and canonicalizes SSH host alias', async () => {
+		const inst = workbenchInstantiationService(undefined, store);
+		const storage = inst.get(IStorageService);
+		const identity = inst.get(IUriIdentityService);
+		const parentFolder = URI.parse('aexus-ssh://bupt208/home/djf/develop/hacking-opensource');
+		const subProject = URI.parse('aexus-ssh://bupt208/home/djf/develop/hacking-opensource/Demons');
+		const aliasedSubProject = URI.parse('aexus-ssh://gpu-server/home/djf/develop/hacking-opensource/Demons');
+		const siblingProject = URI.parse('aexus-ssh://bupt208/home/djf/develop/other-repo');
+
+		const subSession: IAdeEngineSession = {
+			resource: URI.parse('aexus-claude:/b8db04c1-e6e4-47b5-9e42-d65c7d592399'),
+			projectUri: subProject,
+			engineId: 'aexus-claude',
+			label: 'cyber-VNC',
+			nativeId: 'b8db04c1-e6e4-47b5-9e42-d65c7d592399',
+			updated: 100,
+		};
+		const aliasedSession: IAdeEngineSession = {
+			resource: URI.parse('aexus-claude:/aliased-1'),
+			projectUri: aliasedSubProject,
+			engineId: 'aexus-claude',
+			label: 'Aliased Sub',
+			nativeId: 'aliased-1',
+			updated: 90,
+		};
+		const siblingSession: IAdeEngineSession = {
+			resource: URI.parse('aexus-claude:/sibling-1'),
+			projectUri: siblingProject,
+			engineId: 'aexus-claude',
+			label: 'Sibling',
+			nativeId: 'sibling-1',
+			updated: 80,
+		};
+
+		// 1. AdeSessionTree.forProject without explicit projectFolders matches subdirectories
+		const tree = new AdeSessionTree([subSession, siblingSession], storage, identity);
+		assert.deepStrictEqual(tree.forProject(parentFolder).map(n => n.key), [subSession.resource.toString()]);
+
+		// 2. AdeProjectsView canonicalizes host authority before fastScanHost and includes subdirectory candidates in importCandidates
+		const projects = inst.get(IAdeProjectsService);
+		projects.registerProject(URI.parse('aexus-ssh://gpu-server/home/djf/develop/hacking-opensource'), 'hacking-opensource');
+		const scannedHosts: string[] = [];
+		const hostRecord: IAdeCloudHost = {
+			id: 'host-1',
+			name: 'GPU-server',
+			alias: 'bupt208',
+			hostName: '203.0.113.10',
+			port: 22,
+			os: 'linux',
+			recentDirectories: [],
+			source: 'ssh-config',
+			createdAt: 1,
+			updatedAt: 1,
+		};
+		inst.stub(IAdeCloudHostBackendService, {
+			onDidChangeHosts: Event.None,
+			listHosts: async () => [hostRecord],
+			getHost: async (id: string) => id.toLowerCase() === 'gpu-server' || id.toLowerCase() === 'bupt208' ? hostRecord : undefined,
+		});
+		let pickedLabels: string[] = [];
+		inst.stub(IQuickInputService, 'pick', async (items: Promise<{ label: string }[]> | { label: string }[]) => {
+			const resolved = await items;
+			pickedLabels = resolved.map(i => i.label);
+			return undefined;
+		});
+		inst.stub(IAdeSessionsService, {
+			onDidChangeSessions: Event.None,
+			catalog: async () => [subSession, aliasedSession, siblingSession],
+			fastScanHost: async (host: string) => {
+				scannedHosts.push(host);
+				return { ok: true, sessions: [subSession, aliasedSession, siblingSession] };
+			},
+			fastLocalScan: async () => [],
+			getEngineName: () => 'Claude Code',
+			getIcon: () => undefined,
+		});
+		inst.stub(INotebookDocumentService, {});
+		inst.stub(IAgentHostEnablementService, {});
+		inst.stub(IChatService, {});
+		inst.stub(IChatSessionsService, {});
+		const container = new class extends mock<ViewContainer>() { override readonly id = 'ade-test-sub'; }();
+		inst.stub(IViewDescriptorService, {
+			getViewLocationById: () => ViewContainerLocation.Sidebar, onDidChangeLocation: Event.None,
+			getViewDescriptorById: () => null, getViewContainerByViewId: () => container, getDefaultContainerById: () => container,
+			getViewContainerModel: () => new class extends mock<IViewContainerModel>() {
+				override readonly title = 'Projects';
+				override readonly onDidChangeContainerInfo = Event.None;
+			}(),
+		});
+		class TestPane extends AdeProjectsView {
+			renderInto(parent: HTMLElement) {
+				this.renderBody(parent);
+				this.layoutBody(480, 340);
+			}
+		}
+		const host = append(document.body, $('.monaco-workbench'));
+		store.add({ dispose: () => host.remove() });
+		const pane = store.add(inst.createInstance(TestPane, { id: ADE_PROJECTS_VIEW_ID, title: 'Projects' }));
+		pane.renderInto(host);
+		await pane.loadSessions(true);
+		assert.ok(scannedHosts.includes('bupt208'), `Expected canonical host 'bupt208' to be scanned, got: ${JSON.stringify(scannedHosts)}`);
+		assert.ok(!scannedHosts.includes('gpu-server'));
+
+		await pane.importSession(URI.parse('aexus-ssh://gpu-server/home/djf/develop/hacking-opensource'));
+		assert.deepStrictEqual(pickedLabels, ['cyber-VNC', 'Aliased Sub']);
 	});
 });

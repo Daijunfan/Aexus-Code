@@ -535,6 +535,8 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 	private liveActivity = new Map<string, AdeSessionTier>();
 	private liveSessions: readonly IAdeEngineSession[] = [];
 	private readonly openTabFirstSeenAt = new Map<string, number>();
+	private readonly openTabInfoCache = new Map<string, { readonly projectUri: URI; readonly label?: string }>();
+	private readonly openTabInfoInFlight = new Set<string>();
 
 	private pinnedKeys = new Set<string>();
 	private customTitles = new Map<string, string>();
@@ -1241,8 +1243,7 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 				updated: created.updated ?? Date.now(),
 			};
 			if (isCloudProjectUri(targetProject.uri) && targetProject.uri.authority) {
-				const h = this.findCloudHost(targetProject.uri.authority);
-				const hostKey = (h?.alias || targetProject.uri.authority).trim().toLowerCase();
+				const hostKey = this.canonicalHostId(targetProject.uri.authority);
 				const prev = this.discoveredRemoteSessionsByHost.get(hostKey) ?? [];
 				this.discoveredRemoteSessionsByHost.set(hostKey, [optimisticSession, ...prev.filter(s => s.resource.toString() !== created.resource.toString())]);
 			} else {
@@ -1311,15 +1312,56 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 			const hosts = await this.cloudHosts.listHosts();
 			if (!this._store.isDisposed) {
 				this.knownHosts = [...hosts];
+				this.reconcileCanonicalHostKeys();
 			}
 		} catch {
 			// Keep existing knownHosts cache
 		}
 	}
 
+	private reconcileCanonicalHostKeys(): void {
+		const rekeyedSessions = new Map<string, IAdeEngineSession[]>();
+		for (const [hostKey, list] of this.discoveredRemoteSessionsByHost.entries()) {
+			const canonical = this.canonicalHostId(hostKey);
+			const existing = rekeyedSessions.get(canonical);
+			if (!existing) {
+				rekeyedSessions.set(canonical, [...list]);
+			} else {
+				const seen = new Set(existing.map(s => s.resource.toString()));
+				for (const item of list) {
+					if (!seen.has(item.resource.toString())) {
+						existing.push(item);
+						seen.add(item.resource.toString());
+					}
+				}
+			}
+		}
+		this.discoveredRemoteSessionsByHost = rekeyedSessions;
+
+		const rekeyedTimes = new Map<string, number>();
+		for (const [hostKey, ts] of this.lastRemoteScanAtByHost.entries()) {
+			const canonical = this.canonicalHostId(hostKey);
+			rekeyedTimes.set(canonical, Math.max(rekeyedTimes.get(canonical) ?? 0, ts));
+		}
+		this.lastRemoteScanAtByHost = rekeyedTimes;
+	}
+
+	private canonicalHostId(rawAlias: string): string {
+		const trimmed = rawAlias.trim();
+		if (!trimmed) { return ''; }
+		if (trimmed.toLowerCase() === LOCAL_HOST_ID) { return LOCAL_HOST_ID; }
+		const h = this.findCloudHost(trimmed);
+		return (h?.alias || h?.hostName || h?.id || trimmed).trim().toLowerCase();
+	}
+
 	private getEffectiveMonitoredHostIds(): Set<string> {
 		if (this.monitoredHosts && this.monitoredHosts.size > 0) {
-			return new Set(this.monitoredHosts);
+			const normalized = new Set<string>();
+			for (const id of this.monitoredHosts) {
+				const key = this.canonicalHostId(id);
+				if (key) { normalized.add(key); }
+			}
+			return normalized;
 		}
 		const configuredKeys = this.getConfiguredDefaultRemoteKeys();
 		const defaults = new Set<string>([LOCAL_HOST_ID]);
@@ -1340,7 +1382,7 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 					&& p.uri.authority
 					&& (configuredKeys === undefined || configuredKeys.has(normalizeHostMatchKey(p.uri.authority)))
 				) {
-					defaults.add(p.uri.authority.toLowerCase());
+					defaults.add(this.canonicalHostId(p.uri.authority));
 				}
 			}
 		}
@@ -1367,11 +1409,22 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 
 	private findCloudHost(hostId: string): IAdeCloudHost | undefined {
 		const low = hostId.trim().toLowerCase();
-		return this.knownHosts.find(h =>
+		if (!low) { return undefined; }
+		const exact = this.knownHosts.find(h =>
 			h.alias.toLowerCase() === low
 			|| h.id.toLowerCase() === low
+			|| h.name.toLowerCase() === low
 			|| h.hostName.toLowerCase() === low,
 		);
+		if (exact) { return exact; }
+		const norm = normalizeHostMatchKey(hostId);
+		return norm
+			? this.knownHosts.find(h =>
+				normalizeHostMatchKey(h.alias) === norm
+				|| normalizeHostMatchKey(h.name) === norm
+				|| normalizeHostMatchKey(h.hostName) === norm,
+			)
+			: undefined;
 	}
 
 	private async pickMonitoredHosts(): Promise<void> {
@@ -1556,8 +1609,9 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 			if (force) {
 				return true;
 			}
-			const last = this.lastRemoteScanAtByHost.get(alias) ?? 0;
-			return (now - last >= REMOTE_SCAN_MIN_INTERVAL_MS) || !this.discoveredRemoteSessionsByHost.has(alias);
+			const canonicalKey = this.canonicalHostId(alias);
+			const last = this.lastRemoteScanAtByHost.get(canonicalKey) ?? 0;
+			return (now - last >= REMOTE_SCAN_MIN_INTERVAL_MS) || !this.discoveredRemoteSessionsByHost.has(canonicalKey);
 		});
 		if (hostsToScan.length === 0) {
 			return;
@@ -1565,6 +1619,7 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 
 		await Promise.allSettled(hostsToScan.map(async hostAlias => {
 			try {
+				const canonicalKey = this.canonicalHostId(hostAlias);
 				const canonicalAlias = this.findCloudHost(hostAlias)?.alias || hostAlias;
 				const resp = await this.adeSessions!.fastScanHost!(
 					canonicalAlias,
@@ -1574,17 +1629,38 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 					return;
 				}
 				if (resp?.ok) {
-					this.lastRemoteScanAtByHost.set(hostAlias, Date.now());
+					this.lastRemoteScanAtByHost.set(canonicalKey, Date.now());
 				}
 				const revived = resp?.sessions ? [...resp.sessions] : [];
 				if (revived.length > 0 || resp?.ok) {
-					this.discoveredRemoteSessionsByHost.set(hostAlias, revived);
+					this.discoveredRemoteSessionsByHost.set(canonicalKey, revived);
 				}
 				this.rebuildAndRender(!force);
 			} catch {
 				// Keep existing cached sessions for this host; leave lastRemoteScanAtByHost unset so next refresh retries
 			}
 		}));
+	}
+
+	private resolveOpenTabInfo(resUri: URI): void {
+		const key = resUri.toString();
+		if (this.openTabInfoInFlight.has(key) || this._store.isDisposed) {
+			return;
+		}
+		this.openTabInfoInFlight.add(key);
+		void this.commandService.executeCommand<IAdeEngineSession | undefined>('aexus.agentEngines.info', resUri)
+			.then(info => {
+				if (this._store.isDisposed || !info?.projectUri) { return; }
+				const projectUri = URI.revive(info.projectUri);
+				if (projectUri) {
+					this.openTabInfoCache.set(key, { projectUri, label: info.label });
+					this.scheduleRebuild();
+				}
+			})
+			.catch(() => undefined)
+			.finally(() => {
+				this.openTabInfoInFlight.delete(key);
+			});
 	}
 
 	// ── Unified Session Merging & Tier Classification (Not Scoped to Any Project!) ──
@@ -1683,14 +1759,14 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 			});
 		}
 
-		// Include open editor tabs before their first catalog entry arrives.
+		// Include open editor tabs (ChatEditorInput, RemoteAgentInput, AdeExtensionWebviewEditorInput)
+		// before their first catalog entry arrives.
 		const openSessionUris = new Set<string>();
 		for (const editor of this.editorService.editors) {
-			if (!(editor instanceof ChatEditorInput) || !editor.sessionResource) {
-				continue;
-			}
-			const resUri = editor.sessionResource;
-			if (!resUri.scheme.startsWith('aexus-')) {
+			const resUri = editor instanceof ChatEditorInput
+				? editor.sessionResource
+				: nativeSessionResource(editor);
+			if (!resUri || !resUri.scheme.startsWith('aexus-')) {
 				continue;
 			}
 			const key = resUri.toString();
@@ -1700,8 +1776,25 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 			}
 			const engineId = resUri.scheme;
 			const tier = sessionTier(resUri, key);
-			const fallbackProj = URI.file('/');
-			const hostMeta = resolveHostMeta(fallbackProj);
+			let resolvedProjectUri: URI | undefined;
+			if (editor.typeId === 'workbench.input.adeRemote') {
+				const remoteReq = (editor as { readonly request?: URI }).request;
+				if (URI.isUri(remoteReq) && remoteReq.authority.startsWith('aexus+')) {
+					const rawAlias = remoteReq.authority.slice('aexus+'.length);
+					const canonicalAlias = this.findCloudHost(rawAlias)?.alias || rawAlias;
+					resolvedProjectUri = URI.from({ scheme: AEXUS_SSH_SCHEME, authority: canonicalAlias, path: remoteReq.path || '/' });
+				}
+			}
+			const cachedInfo = this.openTabInfoCache.get(key);
+			if (!resolvedProjectUri) {
+				resolvedProjectUri = cachedInfo?.projectUri;
+			}
+			if (!resolvedProjectUri) {
+				this.resolveOpenTabInfo(resUri);
+			}
+			const targetProj = resolvedProjectUri ?? URI.file('/');
+			const hostMeta = resolveHostMeta(targetProj);
+			const resolvedProjectName = this.adeProjects?.getProjectName(targetProj) || extractProjectName(targetProj);
 
 			let firstSeen = this.openTabFirstSeenAt.get(key);
 			if (firstSeen === undefined) {
@@ -1709,18 +1802,27 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 				this.openTabFirstSeenAt.set(key, firstSeen);
 			}
 
+			let editorName: string | undefined;
+			try {
+				editorName = editor.getName();
+			} catch {
+				editorName = editor instanceof ChatEditorInput
+					? (editor.options.restoredTitle || editor.options.title?.preferred || editor.options.title?.override)
+					: undefined;
+			}
+
 			upsert({
 				key,
 				engineId,
 				engineName: this.adeSessions?.getEngineName(engineId) ?? engineId,
 				resource: resUri,
-				projectUri: fallbackProj,
-				projectKey: fallbackProj.toString(),
-				projectName: extractProjectName(fallbackProj),
+				projectUri: targetProj,
+				projectKey: targetProj.toString(),
+				projectName: resolvedProjectName,
 				hostId: hostMeta.hostId,
 				hostLabel: hostMeta.hostLabel,
 				hostOs: hostMeta.hostOs,
-				label: this.adeSessions?.getSessionTitle?.(resUri) || this.customTitles.get(key) || editor.getName() || engineId,
+				label: this.adeSessions?.getSessionTitle?.(resUri) || this.customTitles.get(key) || cachedInfo?.label || editorName || engineId,
 				tier,
 				updated: firstSeen,
 				pinned: this.pinnedKeys.has(key),
@@ -1729,6 +1831,7 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 		for (const seenKey of [...this.openTabFirstSeenAt.keys()]) {
 			if (!openSessionUris.has(seenKey)) {
 				this.openTabFirstSeenAt.delete(seenKey);
+				this.openTabInfoCache.delete(seenKey);
 			}
 		}
 

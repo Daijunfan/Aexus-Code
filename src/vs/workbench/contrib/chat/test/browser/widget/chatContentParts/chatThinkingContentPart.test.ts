@@ -4340,4 +4340,64 @@ suite('ChatThinkingContentPart', () => {
 			assert.strictEqual(disposed, true, 'Factory disposable should be disposed with thinking part');
 		});
 	});
+
+	suite('Persistent reasoning with fixedScrolling & deferred collapsed updates', () => {
+		test('isPersistentReasoning honors fixedScrolling, streams visibly, folds on completion and cancellation, and toggles cleanly', () => {
+			mockConfigurationService.setUserConfiguration(ChatConfiguration.ThinkingStyle, ThinkingDisplayMode.FixedScrolling);
+			const content = createThinkingPart('**Analyzing workspace**\nStep 1');
+			const context = { ...createMockRenderContext(false), suppressProgressShimmer: true };
+			const part = createThinkingContentPart(content, context, mockMarkdownRenderer, false);
+			mainWindow.document.body.appendChild(part.domNode);
+			disposables.add(toDisposable(() => part.domNode.remove()));
+
+			assert.strictEqual(part.isPersistentReasoning, true);
+			assert.strictEqual(part.domNode.classList.contains('chat-thinking-fixed-mode'), true);
+			const streamingWrapper = part.domNode.querySelector('.chat-thinking-collapsible');
+			assert.ok(streamingWrapper, 'fixedScrolling persistent reasoning must materialize early while streaming');
+			assert.strictEqual(streamingWrapper.classList.contains('chat-thinking-streaming'), true);
+			assert.ok(part.domNode.textContent?.includes('Step 1'));
+
+			part.updateThinking(createThinkingPart('**Analyzing workspace**\nStep 1\nStep 2'));
+			assert.ok(part.domNode.textContent?.includes('Step 2'));
+
+			// Cancellation / completion clears streaming state and folds when unfocused
+			(context.element as { isCanceled?: boolean }).isCanceled = true;
+			part.collapseContentWhenUnfocused();
+			part.finalizeTitleIfDefault();
+			part.markAsInactive();
+
+			assert.strictEqual(streamingWrapper.classList.contains('chat-thinking-streaming'), false);
+			assert.strictEqual(part.expanded.get(), false);
+
+			const button = part.domNode.querySelector<HTMLElement>('.chat-used-context-label .monaco-button');
+			assert.ok(button);
+			button.click();
+			assert.strictEqual(part.expanded.get(), true);
+			assert.ok(part.domNode.textContent?.includes('Step 2'));
+			button.click();
+			assert.strictEqual(part.expanded.get(), false);
+		});
+
+		test('updateThinking while initialized collapsed defers DOM render without errors and materializes full text on click', () => {
+			mockConfigurationService.setUserConfiguration(ChatConfiguration.ThinkingStyle, ThinkingDisplayMode.Collapsed);
+			const content = createThinkingPart('Initial collapsed thought');
+			const context = { ...createMockRenderContext(true), suppressProgressShimmer: true };
+			const part = createThinkingContentPart(content, context, mockMarkdownRenderer, true);
+			mainWindow.document.body.appendChild(part.domNode);
+			disposables.add(toDisposable(() => part.domNode.remove()));
+
+			assert.strictEqual(part.expanded.get(), false);
+			assert.strictEqual(part.domNode.querySelector('.chat-thinking-item'), null);
+
+			// Update while still collapsed (textContainer is undefined)
+			part.updateThinking(createThinkingPart('Initial collapsed thought\nUpdated delta while collapsed'));
+			assert.strictEqual(part.domNode.querySelector('.chat-thinking-item'), null);
+
+			const button = part.domNode.querySelector<HTMLElement>('.chat-used-context-label .monaco-button');
+			assert.ok(button);
+			button.click();
+			assert.strictEqual(part.expanded.get(), true);
+			assert.ok(part.domNode.textContent?.includes('Updated delta while collapsed'));
+		});
+	});
 });

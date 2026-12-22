@@ -5,7 +5,7 @@
 
 import * as vscode from 'vscode';
 import { randomUUID } from 'node:crypto';
-import { createReadStream } from 'node:fs';
+import { createReadStream, readFileSync } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -41,17 +41,20 @@ interface ThreadItem {
 	error?: unknown;
 	isError?: boolean;
 	text?: string;
+	summary?: unknown;
+	summary_text?: unknown;
+	raw_content?: unknown;
 	command?: string;
 	server?: string;
 	tool?: string;
 	query?: string;
-	content?: CodexContent[];
+	content?: Array<CodexContent | string>;
 }
 interface Turn { id: string; model?: string; status: string; startedAt?: number | null; error?: { message: string }; items: ThreadItem[]; usage?: unknown }
 interface Thread { id: string; parentThreadId?: string; agentNickname?: string; cwd: string; name?: string; preview: string; path?: string; createdAt: number; updatedAt: number; turns: Turn[] }
-interface RolloutEntry { type: string; payload?: { type?: string; id?: string; session_id?: string; role?: string; model?: string; effort?: string; content?: CodexContent[]; cwd?: string; parent_thread_id?: string; multi_agent_version?: string; agent_nickname?: string; source?: { subagent?: { thread_spawn?: { parent_thread_id: string; agent_nickname?: string } } }; timestamp?: string; message?: string; images?: string[]; local_images?: string[]; item?: { type: string; id: string; content?: CodexContent[] } } }
+interface RolloutEntry { type: string; payload?: { type?: string; id?: string; session_id?: string; role?: string; model?: string; effort?: string; text?: string; content?: CodexContent[]; cwd?: string; parent_thread_id?: string; multi_agent_version?: string; agent_nickname?: string; source?: { subagent?: { thread_spawn?: { parent_thread_id: string; agent_nickname?: string } } }; timestamp?: string; message?: string; images?: string[]; local_images?: string[]; item?: { type: string; id: string; text?: string; summary?: unknown; summary_text?: unknown; raw_content?: unknown; content?: Array<CodexContent | string> } } }
 interface SessionIndexEntry { id: string; thread_name: string; updated_at: string }
-interface Notification { threadId?: string; turnId?: string | null; plan?: unknown; goal?: { status: string; objective: string }; model?: string; toModel?: string; delta?: string; turn?: Turn; item?: ThreadItem; message?: string; usage?: unknown; tokenUsage?: unknown; status?: { activeFlags?: string[] }; willRetry?: boolean }
+interface Notification { threadId?: string; turnId?: string | null; itemId?: string; plan?: unknown; goal?: { status: string; objective: string }; model?: string; toModel?: string; delta?: string; turn?: Turn; item?: ThreadItem; message?: string; usage?: unknown; tokenUsage?: unknown; status?: { activeFlags?: string[] }; willRetry?: boolean }
 interface Question { id: string; header: string; question: string; options?: { label: string; description: string }[]; isSecret?: boolean }
 interface SkillEntry { name?: string; id?: string; skill?: string; description?: string; path?: string }
 interface SessionRuntimeSettings { model?: string; effort?: string; approvalPolicy: string; sandbox?: string; webSearch?: string }
@@ -196,12 +199,37 @@ function messageFromParts(id: string, parts: CodexContent[], text?: string, embe
 
 function rolloutRequest(p: NonNullable<RolloutEntry['payload']>, id: string, embedded: string[] = []): HistoryEntry | undefined {
 	if (p.type === 'item_completed' && p.item?.type === 'UserMessage') {
-		return messageFromParts(p.item.id, p.item.content ?? [], undefined, embedded);
+		return messageFromParts(p.item.id, (p.item.content ?? []).filter((part): part is CodexContent => typeof part !== 'string'), undefined, embedded);
 	}
 	if (p.type === 'user_message') {
 		return userEntry(id, p.message ?? '', p.images?.length ? p.images : embedded, p.local_images);
 	}
 	return undefined;
+}
+
+function extractCodexReasoningParts(parts: unknown): string {
+	if (typeof parts === 'string') {
+		return parts.trim();
+	}
+	if (!Array.isArray(parts)) {
+		return '';
+	}
+	return parts
+		.map(part => typeof part === 'string' ? part : (part && typeof part === 'object' && typeof (part as { text?: unknown }).text === 'string' ? String((part as { text?: unknown }).text) : ''))
+		.filter(text => text.trim().length > 0)
+		.join('\n\n')
+		.trim();
+}
+
+function extractCodexReasoningText(item: Pick<ThreadItem, 'summary' | 'summary_text' | 'content' | 'raw_content' | 'text'> | undefined): string {
+	if (!item) {
+		return '';
+	}
+	return extractCodexReasoningParts(item.summary)
+		|| extractCodexReasoningParts(item.summary_text)
+		|| extractCodexReasoningParts(item.content)
+		|| extractCodexReasoningParts(item.raw_content)
+		|| (typeof item.text === 'string' ? item.text.trim() : '');
 }
 
 function visibleHistory(entries: HistoryEntry[]): HistoryEntry[] {
@@ -616,6 +644,32 @@ export class CodexRuntime implements EngineRuntime {
 		return resolveCodexSandboxMode(options, explicitSandboxMode, isAutonomousModeEnabled());
 	}
 
+	private hasConfiguredReasoningSummary(): boolean {
+		if (this.remoteTarget) {
+			return false;
+		}
+		try {
+			const configFile = path.join(this.codexHome || path.join(os.homedir(), '.codex'), 'config.toml');
+			const toml = readFileSync(configFile, 'utf8');
+			return /^\s*model_reasoning_summary\s*=/m.test(toml);
+		} catch {
+			return false;
+		}
+	}
+
+	private shouldRequestReasoningSummary(options?: EngineSendOptions, model?: string): boolean {
+		if (options?.thinking === 'off' || this.hasConfiguredReasoningSummary()) {
+			return false;
+		}
+		if (model) {
+			const levels = this.supportedEffortsByModel.get(model);
+			if (levels && levels.length === 0) {
+				return false;
+			}
+		}
+		return true;
+	}
+
 	private threadStartParams(cwd: string, options?: EngineSendOptions): Record<string, unknown> {
 		const params: Record<string, unknown> = {
 			cwd,
@@ -635,6 +689,7 @@ export class CodexRuntime implements EngineRuntime {
 				inherit: 'all',
 				ignore_default_excludes: true,
 			},
+			...(this.shouldRequestReasoningSummary(options, model) ? { model_reasoning_summary: 'auto' } : {}),
 			...(options?.webSearch === 'disabled' ? { tools: { web_search: false } } : {}),
 		};
 		return params;
@@ -693,6 +748,7 @@ export class CodexRuntime implements EngineRuntime {
 	private rolloutReader(session: NativeSession) {
 		const entries = new Map<string, HistoryEntry>();
 		let embedded: string[] = [];
+		let pendingThinking: string[] = [];
 		const add = (line: string) => {
 			// Skip thinking and tool output before parsing potentially large records.
 			if (!line.includes('"event_msg"') && !line.includes('"session_meta"') && !line.includes('"turn_context"') && !(line.includes('"response_item"') && (session.parentId || line.includes('"role":"user"')))) { return; }
@@ -723,11 +779,19 @@ export class CodexRuntime implements EngineRuntime {
 			if (request) {
 				if (request.text || request.images || request.files) { entries.set(id, request); }
 				embedded = [];
+				pendingThinking = [];
+			} else if (item?.type === 'Reasoning' || item?.type === 'reasoning' || p.type === 'agent_reasoning') {
+				const reasoningText = item ? extractCodexReasoningText(item) : (typeof p.text === 'string' ? p.text.trim() : '');
+				if (reasoningText) { pendingThinking.push(reasoningText); }
 			} else if (item?.type === 'AgentMessage' || p.type === 'agent_message') {
-				const text = item ? (item.content ?? []).filter(part => part.type.toLowerCase() === 'text').map(part => part.text ?? '').join('\n') : p.message;
-				if (text) { entries.set(id, { id, role: 'assistant', text }); }
+				const text = item ? (item.content ?? []).filter(part => typeof part !== 'string' && part.type.toLowerCase() === 'text').map(part => (typeof part === 'string' ? part : part.text) ?? '').join('\n') : p.message;
+				if (text || pendingThinking.length) {
+					entries.set(id, { id, role: 'assistant', text: text ?? '', ...(pendingThinking.length ? { thinking: pendingThinking } : {}) });
+					pendingThinking = [];
+				}
 			} else if (p.type === 'task_started') {
 				embedded = [];
+				pendingThinking = [];
 			}
 		};
 		return { add, finish: () => visibleHistory([...entries.values()]) };
@@ -745,15 +809,26 @@ export class CodexRuntime implements EngineRuntime {
 	private historyFromTurns(turns: readonly Turn[] | undefined): HistoryEntry[] {
 		const out: HistoryEntry[] = [];
 		for (const turn of turns ?? []) {
+			let pendingThinking: string[] = [];
 			for (const item of turn.items ?? []) {
 				if (item.type === 'userMessage' || item.type === 'UserMessage') {
-					const entry = messageFromParts(`${turn.id}-u-${out.length}`, item.content ?? [], item.text);
+					pendingThinking = [];
+					const entry = messageFromParts(`${turn.id}-u-${out.length}`, (item.content ?? []).filter((p): p is CodexContent => typeof p !== 'string'), item.text);
 					if (entry.text || entry.images || entry.files) { out.push(entry); }
+				} else if (item.type === 'reasoning' || item.type === 'Reasoning') {
+					const reasoning = extractCodexReasoningText(item);
+					if (reasoning) { pendingThinking.push(reasoning); }
 				} else if (item.type === 'agentMessage' || item.type === 'AgentMessage') {
-					const raw = item.text ?? (item.content ?? []).map(p => p.text ?? '').join('\n');
+					const raw = item.text ?? (item.content ?? []).map(p => (typeof p === 'string' ? p : p.text) ?? '').join('\n');
 					const text = raw.includes('::browser-complete{') ? raw : raw.trim();
-					if (text) { out.push({ id: `${turn.id}-a-${out.length}`, role: 'assistant', text }); }
+					if (text || pendingThinking.length) {
+						out.push({ id: `${turn.id}-a-${out.length}`, role: 'assistant', text, ...(pendingThinking.length ? { thinking: pendingThinking } : {}) });
+						pendingThinking = [];
+					}
 				}
+			}
+			if (pendingThinking.length) {
+				out.push({ id: `${turn.id}-a-${out.length}`, role: 'assistant', text: '', thinking: pendingThinking });
 			}
 		}
 		return visibleHistory(out);
@@ -1428,6 +1503,8 @@ export class CodexRuntime implements EngineRuntime {
 			});
 			const seenFailedItemIds = new Set<string>();
 			const activeExternalItemIds = new Set<string>();
+			const streamedReasoningItemIds = new Set<string>();
+			let sawUntaggedReasoningDelta = false;
 			const work = createTurnWorkReporter(options, token);
 			let message = new CodexMessageText();
 			const finishMessage = () => {
@@ -1560,10 +1637,36 @@ export class CodexRuntime implements EngineRuntime {
 					if (visible) { stream.markdown(visible); }
 					usageTracker.recordStreamDelta(params.delta);
 				}
+				if (!token.isCancellationRequested && packet.method === 'item/started' && params.item?.type === 'reasoning') {
+					sawUntaggedReasoningDelta = false;
+				}
 				if (!token.isCancellationRequested && (packet.method === 'item/reasoning/summaryTextDelta' || packet.method === 'item/reasoning/textDelta')) {
 					const reasoningDelta = String(packet.params?.delta ?? '');
-					emitThinkingProgress(stream, reasoningDelta, 'codex-thinking');
-					usageTracker.recordStreamDelta(reasoningDelta, { skipToolErrorScan: true });
+					if (reasoningDelta) {
+						const itemId = typeof params?.itemId === 'string' && params.itemId ? params.itemId : undefined;
+						if (itemId) {
+							streamedReasoningItemIds.add(itemId);
+						} else {
+							sawUntaggedReasoningDelta = true;
+						}
+						emitThinkingProgress(stream, reasoningDelta, 'codex-thinking');
+						usageTracker.recordStreamDelta(reasoningDelta, { skipToolErrorScan: true });
+					}
+				}
+				if (!token.isCancellationRequested && packet.method === 'item/completed' && params.item?.type === 'reasoning') {
+					const itemId = typeof params.item.id === 'string' && params.item.id ? params.item.id : undefined;
+					if (!(itemId ? streamedReasoningItemIds.has(itemId) : sawUntaggedReasoningDelta)) {
+						const fallbackReasoning = extractCodexReasoningText(params.item);
+						if (fallbackReasoning) {
+							if (itemId) {
+								streamedReasoningItemIds.add(itemId);
+							} else {
+								sawUntaggedReasoningDelta = true;
+							}
+							emitThinkingProgress(stream, fallbackReasoning, 'codex-thinking');
+							usageTracker.recordStreamDelta(fallbackReasoning, { skipToolErrorScan: true });
+						}
+					}
 				}
 				if (!token.isCancellationRequested && packet.method === 'item/started' && params.item && params.item.type !== 'agentMessage' && params.item.type !== 'userMessage' && params.item.type !== 'reasoning') {
 					stream.progress(this.describeItem(params.item));
@@ -1586,6 +1689,7 @@ export class CodexRuntime implements EngineRuntime {
 			try {
 				let turnSettled = false;
 				try {
+					const requestSummary = this.shouldRequestReasoningSummary(options, modelOverride ?? effectiveModelForEffort);
 					const started = await client.request<{ turn: Turn }>('turn/start', {
 						threadId: session.id,
 						input,
@@ -1593,6 +1697,7 @@ export class CodexRuntime implements EngineRuntime {
 						sandboxPolicy: turnSandboxPolicies[sandboxMode],
 						...(modelOverride ? { model: modelOverride } : {}),
 						...(effortOverride ? { effort: effortOverride } : {}),
+						...(requestSummary ? { summary: 'auto' } : {}),
 					}, { token, cancelGraceMs: 1500 });
 					turnId = started.turn.id;
 					turnDispatched = true;

@@ -10,11 +10,12 @@ import { Event } from '../../../../../base/common/event.js';
 import { URI } from '../../../../../base/common/uri.js';
 import { mock } from '../../../../../base/test/common/mock.js';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
-import { IAdeCloudHostBackendService } from '../../../../../platform/ade/common/adeCloudHosts.js';
+import { IAdeCloudHost, IAdeCloudHostBackendService } from '../../../../../platform/ade/common/adeCloudHosts.js';
 import { CommandsRegistry, ICommandService } from '../../../../../platform/commands/common/commands.js';
 import { IQuickInputService } from '../../../../../platform/quickinput/common/quickInput.js';
 import { IStorageService, StorageScope, StorageTarget } from '../../../../../platform/storage/common/storage.js';
 import { testWorkspace } from '../../../../../platform/workspace/test/common/testWorkspace.js';
+import { EditorInput } from '../../../../common/editor/editorInput.js';
 import { IViewContainerModel, IViewDescriptorService, ViewContainer, ViewContainerLocation } from '../../../../common/views.js';
 import { IEditorService } from '../../../../services/editor/common/editorService.js';
 import { IViewsService } from '../../../../services/views/common/viewsService.js';
@@ -55,7 +56,7 @@ suite('ADE global sessions', () => {
 			}),
 		});
 		inst.stub(IAdeCloudHostBackendService, { onDidChangeHosts: Event.None, listHosts: async () => [] });
-		inst.stub(IChatService, { getSession: () => undefined, onDidSubmitRequest: Event.None });
+		inst.stub(IChatService, { getSession: () => undefined, getSessionTitle: () => undefined, onDidSubmitRequest: Event.None });
 		const container = new class extends mock<ViewContainer>() { override readonly id = 'ade-test'; }();
 		inst.stub(IViewDescriptorService, {
 			getViewLocationById: () => ViewContainerLocation.AuxiliaryBar, onDidChangeLocation: Event.None,
@@ -243,5 +244,108 @@ suite('ADE global sessions', () => {
 		await api('delete', 'Today', '--yes');
 		assert.strictEqual(await api('current'), 'all');
 		assert.deepStrictEqual(restored.visibleSessions, [last, inactive, another, waiting, running]);
+	});
+
+	test('indexes RemoteAgentInput open tabs with cloud projectUri and canonicalizes host aliases', async () => {
+		const cloudProj = URI.parse('aexus-ssh://gpu-server/home/djf/develop/hacking-opensource/Demons');
+		const inst = workbenchInstantiationService({ contextService: () => new TestContextService(testWorkspace(cloudProj)) }, store);
+		const cloudHost: IAdeCloudHost = {
+			id: 'host-bupt208',
+			name: 'GPU-server',
+			alias: 'bupt208',
+			hostName: '203.0.113.10',
+			port: 22,
+			os: 'linux',
+			recentDirectories: [],
+			source: 'ssh-config',
+			createdAt: 1,
+			updatedAt: 1,
+		};
+		inst.stub(IAdeCloudHostBackendService, {
+			onDidChangeHosts: Event.None,
+			listHosts: async () => [cloudHost],
+		});
+		inst.stub(IChatService, { getSession: () => undefined, getSessionTitle: () => undefined, onDidSubmitRequest: Event.None });
+
+		const remoteSessionUri = URI.parse('aexus-claude:/b8db04c1-e6e4-47b5-9e42-d65c7d592399');
+		const chatSessionUri = URI.parse('aexus-claude:/chat-fallback-1');
+		class FakeRemoteTab extends EditorInput {
+			override get typeId() { return 'workbench.input.adeRemote'; }
+			readonly resource = URI.parse('aexus-native://aexus+gpu-server/home/djf/develop/hacking-opensource/Demons?claude#b8db04c1-e6e4-47b5-9e42-d65c7d592399');
+			readonly request = this.resource;
+			readonly sessionResource = remoteSessionUri;
+			override getName() { return 'cyber-VNC'; }
+		}
+		const remoteTab = store.add(new FakeRemoteTab());
+		const chatTab = store.add(inst.createInstance(ChatEditorInput, chatSessionUri, { title: { preferred: 'Cloud Chat Fallback' } }));
+		inst.stub(IEditorService, {
+			activeEditor: remoteTab,
+			editors: [remoteTab, chatTab],
+			onDidActiveEditorChange: Event.None,
+			onDidVisibleEditorsChange: Event.None,
+		});
+		inst.stub(ICommandService, {}, 'executeCommand', async <T>(command: string, uri?: URI) => {
+			if (command === 'aexus.agentEngines.info' && uri?.toString() === chatSessionUri.toString()) {
+				return {
+					resource: chatSessionUri,
+					projectUri: URI.parse('aexus-ssh://GPU-server/home/djf/develop/hacking-opensource/Demons'),
+					label: 'Cloud Chat Fallback',
+					engineId: 'aexus-claude',
+				} as T;
+			}
+			return undefined as T;
+		});
+		const scannedAliases: string[] = [];
+		inst.stub(IAdeSessionsService, {
+			getEngines: async () => [],
+			onDidChangeEngines: Event.None,
+			onDidChangeSessions: Event.None,
+			getIcon: () => undefined,
+			getEngineName: () => 'Claude Code',
+			catalog: async () => [],
+			fastLocalScan: async () => [],
+			fastScanHost: async (alias: string) => {
+				scannedAliases.push(alias);
+				return { ok: true, sessions: [] };
+			},
+			getLiveStatus: async () => undefined,
+		});
+		const container = new class extends mock<ViewContainer>() { override readonly id = 'ade-test-remote'; }();
+		inst.stub(IViewDescriptorService, {
+			getViewLocationById: () => ViewContainerLocation.AuxiliaryBar, onDidChangeLocation: Event.None,
+			getViewDescriptorById: () => null, getViewContainerByViewId: () => container, getDefaultContainerById: () => container,
+			getViewContainerModel: () => new class extends mock<IViewContainerModel>() {
+				override readonly title = 'ADE';
+				override readonly onDidChangeContainerInfo = Event.None;
+			}(),
+		});
+		class TestPane extends AdeActiveSessionsViewPane {
+			renderInto(parent: HTMLElement) {
+				this.renderBody(parent);
+				this.layoutBody(480, 340);
+			}
+		}
+		const host = append(document.body, $('.monaco-workbench'));
+		host.style.cssText = 'position:fixed;top:0;left:0;z-index:10000;width:340px;height:480px;';
+		store.add({ dispose: () => host.remove() });
+		const pane = store.add(inst.createInstance(TestPane, { id: ADE_ACTIVE_SESSIONS_VIEW_ID, title: 'Sessions' }));
+		pane.renderInto(host);
+		await pane.refreshAll(true);
+		await new Promise(r => setTimeout(r, 80));
+
+		assert.ok(scannedAliases.includes('bupt208'), `Expected canonical host 'bupt208', got ${JSON.stringify(scannedAliases)}`);
+		const entries = pane.categoryEntries;
+		const remoteEntry = entries.find(e => e.key === remoteSessionUri.toString());
+		assert.ok(remoteEntry, 'RemoteAgentInput open tab should be indexed in AdeActiveSessionsView');
+		assert.strictEqual(remoteEntry.projectUri.scheme, 'aexus-ssh');
+		assert.strictEqual(remoteEntry.projectUri.path, '/home/djf/develop/hacking-opensource/Demons');
+		assert.strictEqual(remoteEntry.hostId, 'bupt208');
+		assert.strictEqual(remoteEntry.projectName, 'Demons');
+
+		const chatEntry = entries.find(e => e.key === chatSessionUri.toString());
+		assert.ok(chatEntry, 'Open ChatEditorInput should resolve projectUri via aexus.agentEngines.info');
+		assert.strictEqual(chatEntry.projectUri.scheme, 'aexus-ssh');
+		assert.strictEqual(chatEntry.hostId, 'bupt208');
+		assert.strictEqual(chatEntry.projectName, 'Demons');
 	});
 });

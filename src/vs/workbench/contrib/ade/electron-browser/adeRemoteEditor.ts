@@ -31,7 +31,7 @@ import { IEditorGroup, IEditorGroupsService } from '../../../services/editor/com
 import { IEditorService } from '../../../services/editor/common/editorService.js';
 import { IBrowserViewModel, IBrowserViewWorkbenchService } from '../../browserView/common/browserView.js';
 import { focusWebContentsViewContainer, WebContentsViewHost } from '../../browserView/electron-browser/webContentsViewHost.js';
-import { markRemoteNativeUnsupported } from '../browser/adeNativeEditor.js';
+import { markExplicitBuiltInChatFallback } from '../browser/adeNativeEditor.js';
 import { IAdeSessionsService, isGroupOnCurrentPage } from '../browser/adeSessionsService.js';
 
 const WARM_REMOTE_VIEW_TTL_MS = 15 * 60 * 1000;
@@ -181,18 +181,37 @@ class RemoteAgentView extends Disposable {
 
 	private async connect(): Promise<IBrowserViewModel> {
 		const handle = this.handle;
-		const endpoint = await this.commands.executeCommand<string>('_aexus.acquireRemoteView', this.request.authority.slice('aexus+'.length), handle);
+		const hostAlias = this.request.authority.slice('aexus+'.length);
+		let endpoint: string | undefined;
+		try {
+			endpoint = await this.commands.executeCommand<string>('_aexus.acquireRemoteView', hostAlias, handle);
+		} catch (error) {
+			clearRemoteHostPrewarm(hostAlias);
+			throw error;
+		}
+		if (handle !== this.handle || this._store.isDisposed) {
+			void this.commands.executeCommand('_aexus.releaseRemoteView', handle);
+			throw new Error('Stale remote connection');
+		}
 		this.modelStore.add(toDisposable(() => { void this.commands.executeCommand('_aexus.releaseRemoteView', handle); }));
-		if (!endpoint) { throw new Error(localize('noRemote', "Remote workspace unavailable.")); }
+		if (!endpoint) {
+			clearRemoteHostPrewarm(hostAlias);
+			throw new Error(localize('noRemote', "Remote workspace unavailable."));
+		}
 		const url = new URL(endpoint);
 		url.searchParams.set('folder', this.request.path);
 		url.searchParams.set('aexusSession', this.request.query);
 		if (this.request.fragment) { url.searchParams.set('conversation', this.request.fragment); }
-		if (this._store.isDisposed) { throw new Error('Closed remote session'); }
-		return this.modelStore.add(await this.browser.createExternalBrowserView(url.href, undefined, undefined, {
+		if (this._store.isDisposed || handle !== this.handle) { throw new Error('Closed remote session'); }
+		const created = await this.browser.createExternalBrowserView(url.href, undefined, undefined, {
 			session: { scope: BrowserViewStorageScope.Workspace, affinity: 'aexus-remote-agent' },
 			backgroundThrottling: false,
-		}));
+		});
+		if (handle !== this.handle || this._store.isDisposed) {
+			created.dispose();
+			throw new Error('Stale remote connection');
+		}
+		return this.modelStore.add(created);
 	}
 }
 
@@ -237,17 +256,40 @@ function parkWarmRemoteView(key: string, request: URI, instantiation: IInstantia
 }
 
 const prewarmedRemoteHosts = new Set<string>();
+function clearRemoteHostPrewarm(alias: string): void {
+	const key = alias.trim().toLowerCase();
+	if (key) { prewarmedRemoteHosts.delete(key); }
+}
+
 function scheduleRemoteHostPrewarm(alias: string, commands: ICommandService): void {
-	if (!alias || prewarmedRemoteHosts.has(alias)) { return; }
-	prewarmedRemoteHosts.add(alias);
+	const key = alias.trim().toLowerCase();
+	if (!key || prewarmedRemoteHosts.has(key)) { return; }
+	prewarmedRemoteHosts.add(key);
 	setTimeout(() => {
-		void commands.executeCommand('_aexus.prewarmRemoteHost', alias).catch(() => {
-			prewarmedRemoteHosts.delete(alias);
-		});
+		void (async () => {
+			let canonicalKey = key;
+			try {
+				const ctx = await commands.executeCommand<{ readonly alias?: string } | undefined>('aexus.ade.getCloudHostSshContext', alias).catch(() => undefined);
+				const canonical = ctx?.alias?.trim() || alias.trim();
+				canonicalKey = canonical.toLowerCase();
+				if (canonicalKey && canonicalKey !== key) {
+					if (prewarmedRemoteHosts.has(canonicalKey)) { return; }
+					prewarmedRemoteHosts.add(canonicalKey);
+				}
+				const ok = await commands.executeCommand<boolean | undefined>('_aexus.prewarmRemoteHost', canonical);
+				if (ok === false) {
+					prewarmedRemoteHosts.delete(key);
+					if (canonicalKey) { prewarmedRemoteHosts.delete(canonicalKey); }
+				}
+			} catch {
+				prewarmedRemoteHosts.delete(key);
+				if (canonicalKey) { prewarmedRemoteHosts.delete(canonicalKey); }
+			}
+		})();
 	}, 400);
 }
 
-class RemoteAgentInput extends EditorInput {
+export class RemoteAgentInput extends EditorInput {
 	static readonly ID = 'workbench.input.adeRemote';
 	override readonly typeId = RemoteAgentInput.ID;
 	private readonly viewKey: string;
@@ -325,11 +367,16 @@ class RemoteAgentInput extends EditorInput {
 	}
 }
 
-class RemoteAgentPane extends EditorPane {
+export class RemoteAgentPane extends EditorPane {
 	static readonly ID = 'workbench.editor.adeRemote';
 	private container!: HTMLElement;
 	private loadingOverlay!: HTMLElement;
 	private loadingText!: HTMLElement;
+	private errorOverlay!: HTMLElement;
+	private errorTitle!: HTMLElement;
+	private errorMessage!: HTMLElement;
+	private retryButton!: HTMLButtonElement;
+	private fallbackButton!: HTMLButtonElement;
 	private host!: WebContentsViewHost;
 	private model?: IBrowserViewModel;
 	private currentInput?: RemoteAgentInput;
@@ -341,7 +388,7 @@ class RemoteAgentPane extends EditorPane {
 		@IThemeService theme: IThemeService,
 		@IStorageService storage: IStorageService,
 		@IInstantiationService private readonly instantiation: IInstantiationService,
-		@INotificationService private readonly notifications: INotificationService,
+		@INotificationService _notifications: INotificationService,
 	) { super(RemoteAgentPane.ID, group, telemetry, theme, storage); }
 
 	protected createEditor(parent: HTMLElement): void {
@@ -365,6 +412,108 @@ class RemoteAgentPane extends EditorPane {
 		const spinner = append(this.loadingOverlay, $('span.codicon.codicon-loading.codicon-modifier-spin'));
 		spinner.style.fontSize = '14px';
 		this.loadingText = append(this.loadingOverlay, $('span'));
+
+		this.errorOverlay = append(root, $('.aexus-remote-error-overlay'));
+		Object.assign(this.errorOverlay.style, {
+			position: 'absolute',
+			inset: '0',
+			display: 'none',
+			alignItems: 'center',
+			justifyContent: 'center',
+			padding: '24px',
+			backgroundColor: 'var(--vscode-editor-background)',
+			color: 'var(--vscode-foreground)',
+			zIndex: '3',
+		});
+		const errorCard = append(this.errorOverlay, $('.aexus-remote-error-card'));
+		Object.assign(errorCard.style, {
+			width: '100%',
+			maxWidth: '420px',
+			display: 'flex',
+			flexDirection: 'column',
+			gap: '12px',
+			padding: '20px 24px',
+			borderRadius: '8px',
+			border: '1px solid var(--vscode-widget-border, var(--vscode-panel-border, rgba(128, 128, 128, 0.25)))',
+			backgroundColor: 'var(--vscode-editorWidget-background, var(--vscode-editor-background))',
+			boxSizing: 'border-box',
+		});
+		const errorHeader = append(errorCard, $('.aexus-remote-error-header'));
+		Object.assign(errorHeader.style, {
+			display: 'flex',
+			alignItems: 'center',
+			gap: '8px',
+			fontSize: '13px',
+			fontWeight: '600',
+		});
+		const errorIcon = append(errorHeader, $('span.codicon.codicon-warning'));
+		Object.assign(errorIcon.style, {
+			fontSize: '16px',
+			color: 'var(--vscode-errorForeground)',
+			flexShrink: '0',
+		});
+		this.errorTitle = append(errorHeader, $('span'));
+		this.errorMessage = append(errorCard, $('.aexus-remote-error-message'));
+		Object.assign(this.errorMessage.style, {
+			fontSize: '12px',
+			lineHeight: '1.5',
+			color: 'var(--vscode-descriptionForeground)',
+			wordBreak: 'break-word',
+			userSelect: 'text',
+		});
+		const errorActions = append(errorCard, $('.aexus-remote-error-actions'));
+		Object.assign(errorActions.style, {
+			display: 'flex',
+			flexWrap: 'wrap',
+			gap: '8px',
+			marginTop: '4px',
+		});
+		this.retryButton = append(errorActions, $('button.aexus-remote-retry-btn', {
+			type: 'button',
+		}, localize('retryRemoteSession', "Retry / Reconnect"))) as HTMLButtonElement;
+		Object.assign(this.retryButton.style, {
+			padding: '6px 14px',
+			borderRadius: '4px',
+			border: '1px solid transparent',
+			backgroundColor: 'var(--vscode-button-background)',
+			color: 'var(--vscode-button-foreground)',
+			fontSize: '12px',
+			fontWeight: '500',
+			cursor: 'pointer',
+		});
+		this.retryButton.addEventListener('mouseenter', () => {
+			this.retryButton.style.backgroundColor = 'var(--vscode-button-hoverBackground)';
+		});
+		this.retryButton.addEventListener('mouseleave', () => {
+			this.retryButton.style.backgroundColor = 'var(--vscode-button-background)';
+		});
+		this.retryButton.addEventListener('click', () => {
+			this.reload();
+		});
+
+		this.fallbackButton = append(errorActions, $('button.aexus-remote-fallback-btn', {
+			type: 'button',
+		}, localize('openRemoteInBuiltinChat', "Open in Built-in Chat"))) as HTMLButtonElement;
+		Object.assign(this.fallbackButton.style, {
+			padding: '6px 14px',
+			borderRadius: '4px',
+			border: '1px solid var(--vscode-button-border, transparent)',
+			backgroundColor: 'var(--vscode-button-secondaryBackground)',
+			color: 'var(--vscode-button-secondaryForeground)',
+			fontSize: '12px',
+			fontWeight: '500',
+			cursor: 'pointer',
+		});
+		this.fallbackButton.addEventListener('mouseenter', () => {
+			this.fallbackButton.style.backgroundColor = 'var(--vscode-button-secondaryHoverBackground)';
+		});
+		this.fallbackButton.addEventListener('mouseleave', () => {
+			this.fallbackButton.style.backgroundColor = 'var(--vscode-button-secondaryBackground)';
+		});
+		this.fallbackButton.addEventListener('click', () => {
+			void this.openInBuiltInChat();
+		});
+
 		this._register(onDidChangeZoomLevel(id => {
 			if (id === this.group.windowId) { this.layoutView(); }
 		}));
@@ -405,6 +554,47 @@ class RemoteAgentPane extends EditorPane {
 		}
 	}
 
+	private setErrorState(visible: boolean, hostAlias?: string, message?: string, allowFallback = false): void {
+		if (!this.errorOverlay) { return; }
+		if (visible) {
+			this.errorTitle.textContent = hostAlias
+				? localize('remoteConnectionErrorHost', "Could not connect to {0}", hostAlias)
+				: localize('remoteConnectionError', "Could not connect to remote session");
+			this.errorMessage.textContent = message?.trim() || localize('remoteConnectionErrorFallback', "Check your SSH connection and remote server status, then retry.");
+			this.fallbackButton.style.display = allowFallback ? '' : 'none';
+			this.errorOverlay.style.display = 'flex';
+		} else {
+			this.errorOverlay.style.display = 'none';
+		}
+	}
+
+	private async openInBuiltInChat(): Promise<void> {
+		const input = this.currentInput;
+		if (!input || !input.sessionResource || input.isDisposed()) {
+			return;
+		}
+		const version = ++this.attachVersion;
+		this.setErrorState(false);
+		this.setLoadingState(true, input.getDescription());
+		try {
+			const { ChatEditorInput } = await import('../../chat/browser/widgetHosts/editor/chatEditorInput.js');
+			if (version !== this.attachVersion || this.input !== input || input.isDisposed()) {
+				return;
+			}
+			const index = this.group.getIndexOfEditor(input);
+			const replacement = this.instantiation.createInstance(ChatEditorInput, input.sessionResource, { title: { preferred: input.getName() } });
+			markExplicitBuiltInChatFallback(replacement);
+			await this.group.openEditor(replacement, { pinned: true, index: index >= 0 ? index : undefined });
+			await this.group.closeEditor(input, { preserveFocus: true });
+		} catch (error) {
+			if (version === this.attachVersion && this.input === input && !input.isDisposed()) {
+				this.setErrorState(true, input.getDescription(), error instanceof Error ? error.message : String(error), Boolean(input.sessionResource));
+			}
+		} finally {
+			this.setLoadingState(false);
+		}
+	}
+
 	private cancelPendingLayout(): void {
 		if (this.layoutRafHandle !== undefined) {
 			this.window.cancelAnimationFrame(this.layoutRafHandle);
@@ -416,6 +606,7 @@ class RemoteAgentPane extends EditorPane {
 		this.attachVersion++;
 		this.cancelPendingLayout();
 		this.setLoadingState(false);
+		this.setErrorState(false);
 		this.model = undefined;
 		this.host.setVisible(false, true);
 		this.host.setModel(undefined);
@@ -429,6 +620,7 @@ class RemoteAgentPane extends EditorPane {
 
 	private async attachInput(input: RemoteAgentInput, token: CancellationToken, forceReload = false): Promise<void> {
 		const version = ++this.attachVersion;
+		this.setErrorState(false);
 		const fastModel = !forceReload ? input.getConnectedModel() : undefined;
 		if (fastModel && !token.isCancellationRequested && this.input === input && !input.isDisposed() && this.isVisible()) {
 			// Synchronous fast path: reveal already-live WebContentsView with 0ms delay,
@@ -453,23 +645,11 @@ class RemoteAgentPane extends EditorPane {
 		} catch (error) {
 			if (version !== this.attachVersion || token.isCancellationRequested || this.input !== input || input.isDisposed()) { return; }
 			this.setLoadingState(false);
+			this.model = undefined;
+			this.host.setVisible(false, true);
+			this.host.setModel(undefined);
 			const message = error instanceof Error ? error.message : String(error);
-			if (/not installed|not supported|windows/i.test(message)) {
-				markRemoteNativeUnsupported(input.request.authority.slice('aexus+'.length));
-			}
-			if (input.sessionResource) {
-				// Gracefully fall back to Aexus Code's built-in ChatEditorInput when a remote
-				// host lacks aexus-code-server (e.g. Windows or plain SSH hosts) instead of
-				// leaving a blank broken tab.
-				const { ChatEditorInput } = await import('../../chat/browser/widgetHosts/editor/chatEditorInput.js');
-				if (version !== this.attachVersion || token.isCancellationRequested || input.isDisposed()) { return; }
-				const index = this.group.getIndexOfEditor(input);
-				const replacement = this.instantiation.createInstance(ChatEditorInput, input.sessionResource, { title: { preferred: input.getName() } });
-				await this.group.openEditor(replacement, { pinned: true, index: index >= 0 ? index : undefined });
-				await this.group.closeEditor(input, { preserveFocus: true });
-				return;
-			}
-			this.notifications.error(message);
+			this.setErrorState(true, input.getDescription(), message, Boolean(input.sessionResource));
 			return;
 		}
 		if (version !== this.attachVersion || token.isCancellationRequested || this.input !== input || input.isDisposed() || !this.isVisible()) {
@@ -477,6 +657,7 @@ class RemoteAgentPane extends EditorPane {
 			return;
 		}
 		this.setLoadingState(false);
+		this.setErrorState(false);
 		input.claimOwner(this);
 		this.model = model;
 		this.host.setModel(model);
@@ -499,6 +680,7 @@ class RemoteAgentPane extends EditorPane {
 		this.attachVersion++;
 		this.cancelPendingLayout();
 		this.setLoadingState(false);
+		this.setErrorState(false);
 		const input = this.currentInput;
 		this.currentInput = undefined;
 		if (input?.releaseOwner(this)) {
@@ -522,13 +704,20 @@ class RemoteAgentPane extends EditorPane {
 			this.attachVersion++;
 			this.cancelPendingLayout();
 			this.setLoadingState(false);
+			this.setErrorState(false);
 			if (!this.currentInput || this.currentInput.releaseOwner(this)) {
 				this.host?.setVisible(false, true);
 			}
 		}
 	}
 
-	override focus(): void { this.host.tryFocus(); }
+	override focus(): void {
+		if (this.errorOverlay?.style.display === 'flex') {
+			this.retryButton?.focus();
+			return;
+		}
+		this.host.tryFocus();
+	}
 
 	layout(size: Dimension): void {
 		this.container.style.width = size.width + 'px';
@@ -556,6 +745,7 @@ class RemoteAgentPane extends EditorPane {
 	override dispose(): void {
 		this.cancelPendingLayout();
 		this.setLoadingState(false);
+		this.setErrorState(false);
 		super.dispose();
 	}
 }

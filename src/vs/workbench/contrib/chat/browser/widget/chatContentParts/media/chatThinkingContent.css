@@ -195,6 +195,20 @@
 		pointer-events: none;
 	}
 
+	&.chat-persistent-reasoning.chat-thinking-fixed-mode:has(.chat-thinking-streaming) > .chat-used-context-label::after {
+		content: '';
+		position: absolute;
+		top: 100%;
+		box-sizing: border-box;
+		left: var(--chat-persistent-rail-left);
+		width: var(--chat-persistent-hook-width);
+		height: calc(var(--chat-persistent-nested-gap) + var(--vscode-chat-font-size-body-s) * 0.75 + var(--vscode-strokeThickness) / 2);
+		border-left: var(--vscode-strokeThickness) solid var(--vscode-chat-requestBorder);
+		border-bottom: var(--vscode-strokeThickness) solid var(--vscode-chat-requestBorder);
+		border-bottom-left-radius: var(--vscode-cornerRadius-medium);
+		pointer-events: none;
+	}
+
 	&:is(.chat-tool-chain-collapsible, .chat-thinking-conversation) {
 		> .chat-used-context-label::after {
 			height: calc(var(--chat-persistent-nested-gap) + var(--vscode-chat-font-size-body-m) * 0.75 + var(--vscode-strokeThickness) / 2);
@@ -783,8 +797,8 @@
 .interactive-session .interactive-response .value .chat-thinking-fixed-mode {
 	outline: none;
 
-	/* Hide the header/collapse button while streaming — it reappears when chat-thinking-streaming is removed */
-	&:has(.chat-thinking-streaming) > .chat-used-context-label {
+	/* Hide the header/collapse button while streaming in standard chat — keep visible for persistent reasoning so users can inspect/toggle and icon alignment is preserved */
+	&:not(.chat-persistent-reasoning):has(.chat-thinking-streaming) > .chat-used-context-label {
 		display: none;
 	}
 
@@ -837,6 +851,9 @@
 		max-height: 200px;
 		overflow: hidden;
 		display: block;
+	}
+
+	&:not(.chat-persistent-reasoning).chat-used-context-collapsed .chat-used-context-list.chat-thinking-collapsible.chat-thinking-streaming {
 		margin-left: 0px;
 		padding-left: 0px;
 

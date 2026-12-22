@@ -198,6 +198,7 @@ export interface HistoryEntry {
 	task?: { id: string; name: string; status: string };
 	images?: string[];
 	files?: string[];
+	thinking?: string | readonly string[];
 	id?: string;
 	role: 'user' | 'assistant';
 	text: string;
@@ -240,16 +241,56 @@ export interface EngineRuntime extends vscode.Disposable {
 	delete(session: NativeSession, token: vscode.CancellationToken): Promise<void>;
 }
 
+export interface ThinkingProgressDelta {
+	text: string;
+	id?: string;
+	metadata?: Record<string, unknown>;
+}
+
+export function createThinkingSegmentTracker() {
+	let segment = 0;
+	let sawThinking = false;
+	let interleavedOutput = false;
+	return {
+		markInterleavedOutput(): void {
+			if (sawThinking) {
+				interleavedOutput = true;
+			}
+		},
+		nextId(baseId?: string): string {
+			if (sawThinking && interleavedOutput) {
+				segment += 1;
+			}
+			sawThinking = true;
+			interleavedOutput = false;
+			const base = baseId && baseId.trim() ? baseId.trim() : 'thinking';
+			return `${base}#${segment}`;
+		},
+	};
+}
+
+export function normalizeHistoryThinkingBlocks(thinking: HistoryEntry['thinking']): string[] {
+	if (typeof thinking === 'string') {
+		return thinking.trim() ? [thinking] : [];
+	}
+	if (Array.isArray(thinking)) {
+		return thinking.filter((item): item is string => typeof item === 'string' && item.trim().length > 0);
+	}
+	return [];
+}
+
 export function emitThinkingProgress(stream: vscode.ChatResponseStream, text: string, id = 'thinking'): void {
 	if (!text) {
 		return;
 	}
-	const extended = stream as vscode.ChatResponseStream & { thinkingProgress?: (delta: { text: string; id?: string }) => void };
+	const extended = stream as vscode.ChatResponseStream & { thinkingProgress?: (delta: ThinkingProgressDelta) => void };
 	if (typeof extended.thinkingProgress === 'function') {
 		try {
 			extended.thinkingProgress({ text, id });
 			return;
-		} catch { /* Fall back cleanly if unavailable in host. */ }
+		} catch (error) {
+			console.warn('[aexus-agents] failed to emit thinkingProgress:', error);
+		}
 	}
 }
 

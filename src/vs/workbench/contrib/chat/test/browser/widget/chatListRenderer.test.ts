@@ -16621,4 +16621,61 @@ suite('ChatListRenderer', () => {
 		disposables.dispose();
 	});
 
+	test('isPersistentReasoning honors fixedScrolling across progressMessage, orders post-tool thinking, and folds on completion & cancellation', () => {
+		for (const finishByCancel of [false, true]) {
+			const { model, request, renderer, template, node } = createPersistentProgressRenderer({
+				thinkingStyle: ThinkingDisplayMode.FixedScrolling,
+				chatMode: ChatModeKind.Agent,
+			});
+
+			// 1. Round-1 thinking + tool progressMessage arriving together must NOT pre-collapse active thinking
+			model.acceptResponseProgress(request, { kind: 'thinking', id: 'claude-thinking#0', value: 'First round reasoning' });
+			model.acceptResponseProgress(request, { kind: 'progressMessage', content: new MarkdownString('Running command: ls') });
+			renderer.renderElement(node, 0, template);
+
+			const firstBox = template.value.querySelector<HTMLElement>('.chat-persistent-reasoning');
+			assert.ok(firstBox, 'first thinking box must render');
+			assert.strictEqual(firstBox.classList.contains('chat-thinking-fixed-mode'), true);
+			assert.strictEqual(firstBox.querySelector('.chat-thinking-collapsible')?.classList.contains('chat-thinking-streaming'), true);
+			assert.ok(firstBox.textContent?.includes('First round reasoning'));
+
+			// 2. Round-2 thinking after progressMessage must finalize round-1 and mount AFTER progressMessage
+			model.acceptResponseProgress(request, { kind: 'thinking', id: 'claude-thinking#1', value: 'Second round reasoning' });
+			renderer.renderElement(node, 0, template);
+
+			const boxes = [...template.value.querySelectorAll<HTMLElement>('.chat-persistent-reasoning')];
+			assert.strictEqual(boxes.length, 2);
+			assert.strictEqual(boxes[0].querySelector('.chat-thinking-collapsible')?.classList.contains('chat-thinking-streaming'), false);
+			assert.strictEqual(boxes[1].querySelector('.chat-thinking-collapsible')?.classList.contains('chat-thinking-streaming'), true);
+			assert.ok(boxes[1].textContent?.includes('Second round reasoning'));
+
+			// Verify DOM & renderedParts order places boxes[0], then progressMessage placeholder, then boxes[1], then trailing working footer
+			const progressRenderedPart = template.renderedParts?.[2];
+			assert.ok(progressRenderedPart?.domNode);
+			assert.ok(boxes[0].compareDocumentPosition(progressRenderedPart.domNode) & Node.DOCUMENT_POSITION_FOLLOWING);
+			assert.ok(progressRenderedPart.domNode.compareDocumentPosition(boxes[1]) & Node.DOCUMENT_POSITION_FOLLOWING);
+			const workingFooter = template.value.querySelector<HTMLElement>('.chat-working-progress');
+			assert.ok(workingFooter);
+			assert.ok(boxes[1].compareDocumentPosition(workingFooter) & Node.DOCUMENT_POSITION_FOLLOWING);
+
+			// 3. Completion or cancellation must fold unfocused persistent reasoning and clear .chat-thinking-streaming
+			if (finishByCancel) {
+				request.response?.cancel();
+			} else {
+				model.acceptResponseProgress(request, { kind: 'markdownContent', content: new MarkdownString('Done!') });
+				request.response?.complete();
+			}
+			renderer.renderElement(node, 0, template);
+
+			for (const box of boxes) {
+				assert.strictEqual(box.querySelector('.chat-thinking-collapsible')?.classList.contains('chat-thinking-streaming'), false);
+				const btn = box.querySelector<HTMLElement>(':scope > .chat-used-context-label .monaco-button');
+				assert.strictEqual(btn?.ariaExpanded, 'false', 'completed/canceled thinking must fold cleanly');
+				btn.click();
+				assert.strictEqual(btn.ariaExpanded, 'true', 'clicking folded thinking must expand it');
+			}
+			assert.ok(boxes[1].textContent?.includes('Second round reasoning'));
+		}
+	});
+
 });

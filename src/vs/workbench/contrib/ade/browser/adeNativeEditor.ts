@@ -69,28 +69,50 @@ interface NativeTarget {
 
 const REMOTE_NATIVE_UNSUPPORTED_TTL_MS = 5 * 60 * 1000;
 const remoteNativeUnsupportedUntil = new Map<string, number>();
+const explicitBuiltInChatFallbacks = new WeakSet<EditorInput>();
 
-export function markRemoteNativeUnsupported(alias: string): void {
-	const key = alias.trim().toLowerCase();
+function remoteUnsupportedKey(alias: string, engine?: string): string {
+	const hostKey = alias.trim().toLowerCase();
+	if (!hostKey) { return ''; }
+	const engineKey = engine ? normalizeAdeShortEngineId(engine) : '*';
+	return `${hostKey}#${engineKey || '*'}`;
+}
+
+export function markRemoteNativeUnsupported(alias: string, engine?: string): void {
+	const key = remoteUnsupportedKey(alias, engine);
 	if (key) {
 		remoteNativeUnsupportedUntil.set(key, Date.now() + REMOTE_NATIVE_UNSUPPORTED_TTL_MS);
 	}
 }
 
-export function isRemoteNativeUnsupported(alias: string): boolean {
-	const key = alias.trim().toLowerCase();
-	if (!key) { return false; }
-	const until = remoteNativeUnsupportedUntil.get(key);
-	if (until === undefined) { return false; }
-	if (Date.now() >= until) {
-		remoteNativeUnsupportedUntil.delete(key);
-		return false;
+export function isRemoteNativeUnsupported(alias: string, engine?: string): boolean {
+	const now = Date.now();
+	const checkKey = (key: string): boolean => {
+		if (!key) { return false; }
+		const until = remoteNativeUnsupportedUntil.get(key);
+		if (until === undefined) { return false; }
+		if (now >= until) {
+			remoteNativeUnsupportedUntil.delete(key);
+			return false;
+		}
+		return true;
+	};
+	if (engine && checkKey(remoteUnsupportedKey(alias, engine))) {
+		return true;
 	}
-	return true;
+	return checkKey(remoteUnsupportedKey(alias));
 }
 
 export function clearRemoteNativeUnsupportedForTest(): void {
 	remoteNativeUnsupportedUntil.clear();
+}
+
+export function markExplicitBuiltInChatFallback(editor: EditorInput): void {
+	explicitBuiltInChatFallbacks.add(editor);
+}
+
+export function isExplicitBuiltInChatFallback(editor: EditorInput | undefined): boolean {
+	return Boolean(editor && explicitBuiltInChatFallbacks.has(editor));
 }
 
 export function nativeRemoteRequest(folder: URI, engine: string, id?: string): URI {
@@ -130,17 +152,22 @@ export async function openNativeEditor(
 
 	if (folder.scheme === AEXUS_SSH_SCHEME) {
 		const alias = folder.authority;
-		if (isRemoteNativeUnsupported(alias)) {
+		if (isRemoteNativeUnsupported(alias, engine)) {
 			return false;
 		}
-		const sshCtx = await commands.executeCommand<{ readonly os?: string } | undefined>('aexus.ade.getCloudHostSshContext', alias).catch(() => undefined);
+		const sshCtx = await commands.executeCommand<{ readonly os?: string; readonly alias?: string } | undefined>('aexus.ade.getCloudHostSshContext', alias).catch(() => undefined);
 		if (isCurrent && !isCurrent()) { return true; }
 		if (sshCtx?.os === 'windows') {
 			// Windows SSH hosts do not run the POSIX aexus-code-server; open directly in
 			// Aexus Code's built-in ChatEditorInput which natively supports Windows SSH.
 			return false;
 		}
-		await commands.executeCommand('_aexus.openRemoteTab', nativeRemoteRequest(folder, engine, id), target?.resource, target?.label ?? info?.label);
+		const canonicalAlias = sshCtx?.alias?.trim() || alias;
+		if (canonicalAlias && isRemoteNativeUnsupported(canonicalAlias, engine)) {
+			return false;
+		}
+		const targetFolder = canonicalAlias && canonicalAlias !== folder.authority ? folder.with({ authority: canonicalAlias }) : folder;
+		await commands.executeCommand('_aexus.openRemoteTab', nativeRemoteRequest(targetFolder, engine, id), target?.resource, target?.label ?? info?.label);
 		return true;
 	}
 	if (engine === 'antigravity' && target && id && folder.scheme === Schemas.file) {

@@ -23,6 +23,7 @@ import { URI } from '../../../../base/common/uri.js';
 import { localize } from '../../../../nls.js';
 import {
 	formatProjectDisplayPath,
+	IAdeCloudHost,
 	IAdeCloudHostBackendService,
 	isCloudProjectUri,
 } from '../../../../platform/ade/common/adeCloudHosts.js';
@@ -282,6 +283,8 @@ export class AdeProjectsView extends ViewPane {
 	private readonly sessionSelection: AdeSessionSelection;
 	private readonly icons: ProjectIcons;
 	private readonly editorService: IEditorService | undefined;
+	private readonly cloudHosts: IAdeCloudHostBackendService | undefined;
+	private knownHosts: readonly IAdeCloudHost[] = [];
 	private sessions: IAdeEngineSession[] = [];
 	private readonly sessionService: IAdeSessionsService;
 	private readonly scheduleSessions = this._register(new RunOnceScheduler(() => void this.loadSessions(), 120));
@@ -312,8 +315,14 @@ export class AdeProjectsView extends ViewPane {
 
 		this.icons = this._register(new ProjectIcons(instantiationService, storage));
 		this.editorService = instantiationService.invokeFunction(acc => tryGetService(acc, IEditorService));
+		this.cloudHosts = instantiationService.invokeFunction(acc => tryGetService(acc, IAdeCloudHostBackendService));
+		if (this.cloudHosts && typeof this.cloudHosts.onDidChangeHosts === 'function') {
+			this._register(this.cloudHosts.onDidChangeHosts(() => {
+				void this.refreshKnownHosts().then(() => this.updateOutline());
+			}));
+		}
 		this.sessionSelection = new AdeSessionSelection(storage);
-		this.outline = new AdeSessionTree([], storage, uriIdentityService);
+		this.outline = new AdeSessionTree([], storage, uriIdentityService, adeProjects.projects.map(p => p.uri), uri => this.canonicalizeProjectUri(uri));
 		this._register(Event.any(
 			storage.onDidChangeValue(StorageScope.PROFILE, ADE_SESSION_TREE_KEY, this._store),
 			this.sessionSelection.onDidChange,
@@ -366,12 +375,57 @@ export class AdeProjectsView extends ViewPane {
 		}));
 	}
 
+	private async refreshKnownHosts(): Promise<void> {
+		if (!this.cloudHosts || this._store.isDisposed) {
+			return;
+		}
+		try {
+			const hosts = await this.cloudHosts.listHosts();
+			if (!this._store.isDisposed) {
+				this.knownHosts = [...hosts];
+			}
+		} catch {
+			// Keep existing knownHosts cache
+		}
+	}
+
+	private canonicalizeHostAuthority(authority: string): string {
+		const trimmed = authority.trim();
+		const low = trimmed.toLowerCase();
+		if (!low) { return ''; }
+		const matched = this.knownHosts.find(h =>
+			h.alias.toLowerCase() === low
+			|| h.id.toLowerCase() === low
+			|| h.name.toLowerCase() === low
+			|| h.hostName.toLowerCase() === low,
+		);
+		return matched?.alias || trimmed;
+	}
+
+	private canonicalizeProjectUri(uri: URI): URI {
+		if (!isCloudProjectUri(uri) || !uri.authority) {
+			return uri;
+		}
+		const canonical = this.canonicalizeHostAuthority(uri.authority);
+		return canonical && canonical !== uri.authority ? uri.with({ authority: canonical }) : uri;
+	}
+
+	private isProjectOrSubdirectoryMatch(sessionProjectUri: URI, folderUri: URI): boolean {
+		const normSession = this.canonicalizeProjectUri(sessionProjectUri);
+		const normFolder = this.canonicalizeProjectUri(folderUri);
+		return normSession.scheme === normFolder.scheme && this.uriIdentityService.extUri.isEqualOrParent(normSession, normFolder);
+	}
+
 	async loadSessions(discover = false): Promise<void> {
 		if (!this.tree || this._store.isDisposed) { return; }
+		await this.refreshKnownHosts();
+		if (this._store.isDisposed) { return; }
 		if (discover) {
-			const hosts = new Set(this.adeProjects.projects.filter(p => isCloudProjectUri(p.uri)).map(p => p.uri.authority));
+			const hosts = new Set(this.adeProjects.projects.filter(p => isCloudProjectUri(p.uri)).map(p => this.canonicalizeHostAuthority(p.uri.authority)));
 			for (const host of hosts) {
-				void this.sessionService.fastScanHost?.(host).then(() => this.scheduleSessions.schedule());
+				if (host) {
+					void this.sessionService.fastScanHost?.(host).then(() => this.scheduleSessions.schedule());
+				}
 			}
 			void this.sessionService.fastLocalScan?.().then(() => this.scheduleSessions.schedule());
 		}
@@ -382,7 +436,13 @@ export class AdeProjectsView extends ViewPane {
 	}
 
 	private updateOutline(): void {
-		this.outline = new AdeSessionTree(this.sessionSelection.filter(this.sessions), this.storage, this.uriIdentityService);
+		this.outline = new AdeSessionTree(
+			this.sessionSelection.filter(this.sessions),
+			this.storage,
+			this.uriIdentityService,
+			this.adeProjects.projects.map(p => p.uri),
+			uri => this.canonicalizeProjectUri(uri),
+		);
 		void this.refresh();
 	}
 
@@ -407,14 +467,18 @@ export class AdeProjectsView extends ViewPane {
 	}
 
 	private async importCandidates(uri: URI) {
+		await this.refreshKnownHosts();
+		const canonicalHost = isCloudProjectUri(uri)
+			? (await this.cloudHosts?.getHost(uri.authority).catch(() => undefined))?.alias || this.canonicalizeHostAuthority(uri.authority)
+			: undefined;
 		// Scans also populate the catalog, which includes older sessions outside the scan's result limit.
 		const scanned = isCloudProjectUri(uri)
-			? (await this.sessionService.fastScanHost?.(uri.authority))?.sessions
+			? (await this.sessionService.fastScanHost?.(canonicalHost || uri.authority))?.sessions
 			: await this.sessionService.fastLocalScan?.();
 		const catalog = await this.sessionService.catalog();
 		const all = new Map([...(scanned ?? []), ...catalog].map(session => [session.resource.toString(), session]));
 		const candidates: (IQuickPickItem & { session?: IAdeEngineSession })[] = this.sessionSelection.filter([...all.values()], false)
-			.filter(session => !session.secretary && this.uriIdentityService.extUri.isEqual(session.projectUri, uri))
+			.filter(session => !session.secretary && this.isProjectOrSubdirectoryMatch(session.projectUri, uri))
 			.sort((a, b) => (b.updated ?? 0) - (a.updated ?? 0))
 			.map(session => ({ ...this.sessionPick(session), session }));
 		if (this.sessionService.attach) {
@@ -443,7 +507,7 @@ export class AdeProjectsView extends ViewPane {
 			const id = (await quick.input({ anchor: this.rootContainer, anchorPosition: 'inside', prompt: adeBi('Native session ID', '输入原生会话 ID') }))?.trim();
 			if (!id) { return; }
 			session = await this.sessionService.attach(engine.id, id, uri);
-			if (!this.uriIdentityService.extUri.isEqual(session.projectUri, uri) || session.secretary) {
+			if (!this.isProjectOrSubdirectoryMatch(session.projectUri, uri) || session.secretary) {
 				throw new Error(adeBi('This session does not belong to this project.', '此会话不属于当前项目。'));
 			}
 		}
@@ -470,7 +534,13 @@ export class AdeProjectsView extends ViewPane {
 		const session = await this.sessionService.create(picked.id, uri);
 		this.sessionSelection.add([session]);
 		if (parent) {
-			const tree = new AdeSessionTree(this.sessionSelection.filter([...this.sessions, session]), this.storage, this.uriIdentityService);
+			const tree = new AdeSessionTree(
+				this.sessionSelection.filter([...this.sessions, session]),
+				this.storage,
+				this.uriIdentityService,
+				this.adeProjects.projects.map(p => p.uri),
+				uri => this.canonicalizeProjectUri(uri),
+			);
 			tree.move(session.resource.toString(), parent.resource.toString(), 'inside');
 		}
 		await this.adeProjects.setFolderCollapsed?.(uri, false);
@@ -478,10 +548,10 @@ export class AdeProjectsView extends ViewPane {
 		await this.openSession(session);
 	}
 
-	private async pickSession(session: IAdeEngineSession, pickChild: boolean): Promise<void> {
+	private async pickSession(session: IAdeEngineSession, pickChild: boolean, folderUri?: URI): Promise<void> {
 		const key = session.resource.toString();
 		const currentParent = this.outline.get(key).parent?.key;
-		const candidates = this.outline.rows(session.projectUri)
+		const candidates = this.outline.rows(folderUri ?? session.projectUri)
 			.filter(({ node }) => pickChild
 				? node.parent?.key !== key && this.outline.canMove(node.key, key)
 				: node.key !== currentParent && this.outline.canMove(key, node.key))
@@ -689,7 +759,7 @@ export class AdeProjectsView extends ViewPane {
 		bindSessionDrag(this._store, treeContainer, tree, (key, row, fraction) => {
 			const { folderUri, sessionKey } = row.dataset;
 			if (folderUri) {
-				return this.uriIdentityService.extUri.isEqual(this.outline.get(key).session.projectUri, URI.parse(folderUri)) ? 'inside' : undefined;
+				return this.isProjectOrSubdirectoryMatch(this.outline.get(key).session.projectUri, URI.parse(folderUri)) ? 'inside' : undefined;
 			}
 			if (!sessionKey || !this.outline.canMove(key, sessionKey)) { return undefined; }
 			return fraction < 0.25 ? 'before' : fraction > 0.75 ? 'after' : 'inside';
@@ -830,8 +900,8 @@ export class AdeProjectsView extends ViewPane {
 				...(session.running ? [toAction({ id: 'ade.session.stop', label: adeBi('Stop Session', '停止会话'), run: () => this.sessionService.stop?.(session) })] : []),
 				new Separator(),
 				toAction({ id: 'ade.session.newChild', label: adeBi('New Child Session…', '新建子会话…'), run: () => this.createSession(item.folder.uri, session) }),
-				toAction({ id: 'ade.session.addChild', label: adeBi('Add Existing Session…', '添加已有子会话…'), run: () => this.pickSession(session, true) }),
-				toAction({ id: 'ade.session.nest', label: adeBi('Move Under…', '移到会话下…'), run: () => this.pickSession(session, false) }),
+				toAction({ id: 'ade.session.addChild', label: adeBi('Add Existing Session…', '添加已有子会话…'), run: () => this.pickSession(session, true, item.folder.uri) }),
+				toAction({ id: 'ade.session.nest', label: adeBi('Move Under…', '移到会话下…'), run: () => this.pickSession(session, false, item.folder.uri) }),
 				...(this.outline.get(key).parent ? [toAction({ id: 'ade.session.unnest', label: adeBi('Move to Project Root', '移回项目顶层'), run: () => this.outline.move(key, undefined, 'inside') })] : []),
 				new Separator(),
 				toAction({ id: 'ade.session.remove', label: adeBi('Remove from Project Tree (Can Reimport)', '从项目树移除（可重新导入）'), run: () => this.sessionSelection.remove(session.resource) }),

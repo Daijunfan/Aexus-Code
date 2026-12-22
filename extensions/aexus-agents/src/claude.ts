@@ -490,6 +490,7 @@ export class ClaudeRuntime implements EngineRuntime {
 			const text = messageText(event);
 			const content = event.message?.content;
 			const images: string[] = [];
+			const thinking: string[] = [];
 			if (event.type === 'user' && Array.isArray(content)) {
 				for (const { type, source } of content) {
 					if (type === 'image' && source?.type === 'base64' && source.media_type?.startsWith('image/') && source.data) {
@@ -497,8 +498,15 @@ export class ClaudeRuntime implements EngineRuntime {
 					}
 				}
 			}
-			if (text || images.length) {
-				history.push({ id: event.uuid, role: event.type, text, isSystemInitiated: event.isMeta, ...(images.length ? { images } : {}) });
+			if (event.type === 'assistant' && Array.isArray(content)) {
+				for (const block of content) {
+					if (block.type === 'thinking' && typeof block.thinking === 'string' && block.thinking.trim()) {
+						thinking.push(block.thinking);
+					}
+				}
+			}
+			if (text || images.length || thinking.length) {
+				history.push({ id: event.uuid, role: event.type, text, isSystemInitiated: event.isMeta, ...(images.length ? { images } : {}), ...(thinking.length ? { thinking } : {}) });
 			}
 		}
 		return history;
@@ -992,7 +1000,7 @@ export class ClaudeRuntime implements EngineRuntime {
 					`        msg = ev.get("message")`,
 					`        content = msg.get("content") if isinstance(msg, dict) else None`,
 					`        if isinstance(content, list):`,
-					`            content = [p for p in content if isinstance(p, dict) and (p.get("type") == "text" or (role == "user" and p.get("type") == "image"))]`,
+					`            content = [p for p in content if isinstance(p, dict) and (p.get("type") == "text" or (role == "assistant" and p.get("type") == "thinking") or (role == "user" and p.get("type") == "image"))]`,
 					`        if content and isinstance(content, (str, list)):`,
 					`            entries.append({"uuid": ev.get("uuid"), "type": role, "message": {"content": content}, "isMeta": ev.get("isMeta")})`,
 					`lines = ["__AEX_PATH__:" + target] + [json.dumps(item, ensure_ascii=False) for item in entries[-400:]]`,
@@ -1494,7 +1502,8 @@ export class ClaudeRuntime implements EngineRuntime {
 		let resultError: string | undefined;
 		let resultEventSnapshot: Pick<ClaudeEvent, 'result' | 'errors' | 'error'> | undefined;
 		let wroteText = false;
-		let sawThinkingDelta = false;
+		let sawThinkingDeltaInStep = false;
+		const handledAssistantThinkingKeys = new Set<string>();
 		let sawResult = false;
 		let sessionMissing = false;
 		let interimUsage: UsagePayload | undefined;
@@ -1564,6 +1573,9 @@ export class ClaudeRuntime implements EngineRuntime {
 						if (event.subtype === 'thinking_tokens' && (event.estimated_tokens_delta ?? 0) > 0) { work.progress(); }
 					}
 					if (event.type === 'user') {
+						if (!fromChild) {
+							sawThinkingDeltaInStep = false;
+						}
 						let matchedBlockError = false;
 						if (Array.isArray(event.message?.content)) {
 							for (const block of event.message.content) {
@@ -1606,6 +1618,9 @@ export class ClaudeRuntime implements EngineRuntime {
 					}
 					if (!fromChild && !token.isCancellationRequested && event.type === 'stream_event') {
 						drainActiveClaudeTools();
+						if (event.event?.type === 'message_start') {
+							sawThinkingDeltaInStep = false;
+						}
 						const delta = event.event?.delta;
 						if ((delta?.type === 'text_delta' && delta.text) || (delta?.type === 'thinking_delta' && delta.thinking)
 							|| (delta?.type === 'input_json_delta' && delta.partial_json)) {
@@ -1616,7 +1631,7 @@ export class ClaudeRuntime implements EngineRuntime {
 							stream.markdown(delta.text);
 						}
 						if (delta?.type === 'thinking_delta' && typeof delta.thinking === 'string' && delta.thinking) {
-							sawThinkingDelta = true;
+							sawThinkingDeltaInStep = true;
 							emitThinkingProgress(stream, delta.thinking, 'claude-thinking');
 						}
 						const block = event.event?.content_block;
@@ -1672,10 +1687,19 @@ export class ClaudeRuntime implements EngineRuntime {
 							}
 						}
 						const content = event.message?.content;
+						const rawMsgId = (event.message as { id?: unknown } | undefined)?.id;
+						const msgId = typeof rawMsgId === 'string' && rawMsgId ? rawMsgId : undefined;
 						if (Array.isArray(content)) {
-							for (const block of content) {
-								if (block.type === 'thinking' && typeof block.thinking === 'string' && block.thinking && !sawThinkingDelta) {
-									emitThinkingProgress(stream, block.thinking, 'claude-thinking');
+							for (let idx = 0; idx < content.length; idx++) {
+								const block = content[idx];
+								if (block.type === 'thinking' && typeof block.thinking === 'string' && block.thinking) {
+									const blockKey = msgId ? `${msgId}:${idx}` : undefined;
+									if (!sawThinkingDeltaInStep && (!blockKey || !handledAssistantThinkingKeys.has(blockKey))) {
+										emitThinkingProgress(stream, block.thinking, 'claude-thinking');
+									}
+									if (blockKey) {
+										handledAssistantThinkingKeys.add(blockKey);
+									}
 								}
 								if (block.type === 'tool_use' && block.name) {
 									const key = block.id ?? `${block.name}:${seenToolUses.size}:${truncateToolPreview(JSON.stringify(block.input ?? {}), 120)}`;
@@ -1686,6 +1710,7 @@ export class ClaudeRuntime implements EngineRuntime {
 								}
 							}
 						}
+						sawThinkingDeltaInStep = false;
 						if (!wroteText) { const msg = messageText(event); if (msg) { wroteText = true; stream.markdown(msg); } }
 					}
 					if (event.type === 'control_request' && event.request?.subtype === 'can_use_tool') {

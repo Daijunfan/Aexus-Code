@@ -283,4 +283,55 @@ suite('AdePages', () => {
 		assert.strictEqual(target.activeEditor, first);
 		assert.ok(target.isSticky(first));
 	});
+
+	test('loadTab closes AdePageTab placeholder when native open resolves in another visible split group on the same page', async () => {
+		const store = suiteStore.add(new DisposableStore());
+		const inst = workbenchInstantiationService(undefined, store);
+		const remoteSession = URI.parse('aexus-claude:/split-remote-1');
+		const cloudProj = URI.parse('aexus-ssh://bupt208/home/djf/develop/app');
+		let splitGroup!: IEditorGroup;
+		let resolvedInput!: SessionInput;
+		inst.stub(IAdeSessionsService, {
+			onDidChangeEngines: Event.None,
+			getEngineName: () => 'Claude Code',
+			getIcon: () => undefined,
+			catalog: async () => [],
+			openNativeEditor: async () => {
+				resolvedInput = store.add(new SessionInput('RemoteSplit', remoteSession));
+				await splitGroup.openEditor(resolvedInput, { pinned: true });
+				return true;
+			},
+		});
+		inst.stub(IViewsService, {});
+		inst.stub(IChatService, {});
+		inst.stub(IChatSessionsService, { getChatSessionContribution: () => undefined, getAllChatSessionContributions: () => [] });
+		store.add(registerTestEditor('adePagesSplitTest', [new SyncDescriptor(TestEditorInput), new SyncDescriptor(AdePageTab)]));
+		const part = await createEditorPart(inst, store);
+		inst.stub(IEditorGroupsService, part);
+		store.add(inst.createInstance(AdePages));
+		await part.whenRestored;
+
+		const main = part.activeGroup;
+		const keep = store.add(new TestEditorInput(URI.parse('draft:/keep'), 'keep'));
+		await main.openEditor(keep, { pinned: true });
+		splitGroup = part.addGroup(main, GroupDirection.RIGHT);
+		const other = store.add(new TestEditorInput(URI.parse('draft:/other'), 'other'));
+		await splitGroup.openEditor(other, { pinned: true });
+
+		const placeholder = store.add(inst.createInstance(AdePageTab, {
+			resource: remoteSession,
+			label: 'RemoteSplit',
+			engineId: 'aexus-claude',
+			projectUri: cloudProj,
+			nativeId: 'split-remote-1',
+		}));
+		await main.openEditor(placeholder, { pinned: true });
+		part.activateGroup(main);
+		assert.strictEqual(main.activeEditor, placeholder);
+
+		await inst.invokeFunction(CommandsRegistry.getCommand('aexus.pages')!.handler, 'retry');
+		assert.ok(placeholder.isDisposed(), 'AdePageTab placeholder should be closed even when resolved editor opened in another visible group');
+		assert.ok(!main.editors.includes(placeholder));
+		assert.strictEqual(splitGroup.activeEditor, resolvedInput);
+	});
 });

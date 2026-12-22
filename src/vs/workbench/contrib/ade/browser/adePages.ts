@@ -429,10 +429,36 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 			}
 			// 3. Otherwise open (or attach to the shared live surface for Antigravity/Remote/Chat/Cline/DSH).
 			await openAgentSessionInEditor(this.factory, this.editors, tab.session, this.sessions, () => this.part.activeGroup === group && group.activeEditor === tab);
-			const actual = group.editors.find(e => !(e instanceof AdePageTab) && sessionKey(e) === uri);
-			if (actual) {
-				group.moveEditor(actual, group, { index, pinned: true });
-				await group.closeEditor(tab);
+			const visibleGroups = new Set<IEditorGroup>();
+			for (const id of page.groups) {
+				const pageGroup = this.part.getGroup(id);
+				if (pageGroup) { visibleGroups.add(pageGroup); }
+			}
+			for (const candidateGroup of this.part.groups) {
+				if (!candidateGroup.pageHidden) { visibleGroups.add(candidateGroup); }
+			}
+			let actualGroup: IEditorGroup | undefined;
+			let actual: EditorInput | undefined;
+			for (const candidateGroup of visibleGroups) {
+				const found = candidateGroup.editors.find(e => !(e instanceof AdePageTab) && sessionKey(e) === uri);
+				if (found) {
+					actualGroup = candidateGroup;
+					actual = found;
+					break;
+				}
+			}
+			if (actual && actualGroup) {
+				if (actualGroup === group) {
+					group.moveEditor(actual, group, { index, pinned: true });
+					if (group.getIndexOfEditor(tab) >= 0) {
+						await group.closeEditor(tab);
+					}
+				} else {
+					await actualGroup.openEditor(actual, { pinned: true });
+					if (group.getIndexOfEditor(tab) >= 0) {
+						await group.closeEditor(tab, { preserveFocus: true });
+					}
+				}
 			}
 		} catch (error) {
 			this.notifications.error(error instanceof Error ? error : String(error));

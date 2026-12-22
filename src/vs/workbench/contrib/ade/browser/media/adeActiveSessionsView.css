@@ -1023,3 +1023,22 @@ html.ade-page-hidden .monaco-workbench .ade-as-progress.is-loading .ade-as-progr
 	.monaco-workbench .ade-secretary-welcome h3 { margin: 4px 0 8px; }
 	.monaco-workbench .ade-secretary-welcome button { padding: 7px 10px; }
 }
+
+/* Narrow Secretary sidebar thinking blocks: keep headers crisp, prevent horizontal clipping, and blend cleanly with tool progress. */
+.monaco-workbench .ade-side-chat-host .interactive-session .interactive-response .value .chat-thinking-box {
+	min-width: 0;
+	max-width: 100%;
+}
+.monaco-workbench .ade-side-chat-host .interactive-session .interactive-response .value .chat-thinking-box > .chat-used-context-label,
+.monaco-workbench .ade-side-chat-host .interactive-session .interactive-response .value .chat-thinking-box > .chat-used-context-label .monaco-button {
+	min-width: 0;
+	max-width: 100%;
+}
+.monaco-workbench .ade-side-chat-host .interactive-session .interactive-response .value .chat-thinking-box .chat-thinking-item.markdown-content {
+	min-width: 0;
+	overflow-wrap: anywhere;
+	word-break: break-word;
+}
+.monaco-workbench .ade-side-chat-host .interactive-session .interactive-response .value .chat-thinking-box.chat-thinking-fixed-mode > .monaco-scrollable-element {
+	max-width: 100%;
+}

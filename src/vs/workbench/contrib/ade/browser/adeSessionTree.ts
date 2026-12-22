@@ -147,6 +147,8 @@ export class AdeSessionTree {
 	private readonly positions: Record<string, Position>;
 	private readonly nodes = new Map<string, SessionNode>();
 	private readonly roots = new Map<string, SessionNode[]>();
+	private readonly sortedFolders: readonly URI[];
+	private readonly compareNodes: (a: SessionNode, b: SessionNode) => number;
 
 	static purgeDeleted(deletedKey: string, storage: IStorageService): void {
 		const positions = { ...readPositions(storage) };
@@ -173,7 +175,12 @@ export class AdeSessionTree {
 		catalog: readonly IAdeEngineSession[],
 		private readonly storage: IStorageService,
 		private readonly identity: IUriIdentityService,
+		projectFolders?: readonly URI[],
+		private readonly normalizeUri: (uri: URI) => URI = uri => uri,
 	) {
+		this.sortedFolders = [...(projectFolders ?? [])]
+			.map(uri => this.normalizeUri(uri))
+			.sort((a, b) => b.path.length - a.path.length);
 		this.positions = { ...readPositions(storage) };
 		// Break one edge per corrupt cycle, including paths through hidden sessions.
 		const visited = new Set<string>();
@@ -196,21 +203,50 @@ export class AdeSessionTree {
 		}
 		for (const node of this.nodes.values()) {
 			const parent = this.nodes.get(this.positions[node.key]?.parent ?? '');
-			if (parent && this.identity.extUri.isEqual(node.session.projectUri, parent.session.projectUri)) {
+			if (parent && this.sameProjectScope(node.session.projectUri, parent.session.projectUri)) {
 				node.parent = parent;
 				parent.children.push(node);
 			} else {
 				// A missing/deleted parent must never hide its children.
-				const project = this.identity.extUri.getComparisonKey(node.session.projectUri);
+				const project = this.rootBucketKey(node.session.projectUri);
 				if (!this.roots.has(project)) { this.roots.set(project, []); }
 				this.roots.get(project)!.push(node);
 			}
 		}
 		const rank = (node: SessionNode) => this.positions[node.key]?.order ?? Number.MAX_SAFE_INTEGER;
-		const compare = (a: SessionNode, b: SessionNode) =>
+		this.compareNodes = (a: SessionNode, b: SessionNode) =>
 			rank(a) - rank(b) || (b.session.updated ?? 0) - (a.session.updated ?? 0);
-		for (const siblings of this.roots.values()) { siblings.sort(compare); }
-		for (const node of this.nodes.values()) { node.children.sort(compare); }
+		for (const siblings of this.roots.values()) { siblings.sort(this.compareNodes); }
+		for (const node of this.nodes.values()) { node.children.sort(this.compareNodes); }
+	}
+
+	private isEqualOrParentProject(candidate: URI, parent: URI): boolean {
+		const normCandidate = this.normalizeUri(candidate);
+		const normParent = this.normalizeUri(parent);
+		return normCandidate.scheme === normParent.scheme && this.identity.extUri.isEqualOrParent(normCandidate, normParent);
+	}
+
+	private resolveProjectFolder(uri: URI): URI {
+		const normalized = this.normalizeUri(uri);
+		for (const folder of this.sortedFolders) {
+			if (this.isEqualOrParentProject(normalized, folder)) {
+				return folder;
+			}
+		}
+		return normalized;
+	}
+
+	private rootBucketKey(projectUri: URI): string {
+		return this.identity.extUri.getComparisonKey(this.resolveProjectFolder(projectUri));
+	}
+
+	private sameProjectScope(a: URI, b: URI): boolean {
+		const resolvedA = this.resolveProjectFolder(a);
+		const resolvedB = this.resolveProjectFolder(b);
+		if (this.identity.extUri.isEqual(resolvedA, resolvedB)) {
+			return true;
+		}
+		return !this.sortedFolders.length && (this.isEqualOrParentProject(resolvedA, resolvedB) || this.isEqualOrParentProject(resolvedB, resolvedA));
 	}
 
 	get(key: string): SessionNode {
@@ -220,7 +256,26 @@ export class AdeSessionTree {
 	}
 
 	forProject(uri: URI): SessionNode[] {
-		return this.roots.get(this.identity.extUri.getComparisonKey(uri)) ?? [];
+		if (this.sortedFolders.length) {
+			return this.roots.get(this.rootBucketKey(uri)) ?? [];
+		}
+		const exactKey = this.identity.extUri.getComparisonKey(this.normalizeUri(uri));
+		const matched: SessionNode[] = [];
+		let hasNonExactMatch = false;
+		for (const [bucketKey, nodes] of this.roots.entries()) {
+			for (const node of nodes) {
+				if (this.isEqualOrParentProject(node.session.projectUri, uri)) {
+					matched.push(node);
+					if (bucketKey !== exactKey) {
+						hasNonExactMatch = true;
+					}
+				}
+			}
+		}
+		if (!hasNonExactMatch) {
+			return this.roots.get(exactKey) ?? [];
+		}
+		return matched.sort(this.compareNodes);
 	}
 
 	rows(scope?: URI | SessionNode) {
@@ -240,7 +295,7 @@ export class AdeSessionTree {
 	canMove(source: string, target: string): boolean {
 		const node = this.nodes.get(source);
 		const dest = this.nodes.get(target);
-		if (!node || !dest || !this.identity.extUri.isEqual(node.session.projectUri, dest.session.projectUri)) { return false; }
+		if (!node || !dest || !this.sameProjectScope(node.session.projectUri, dest.session.projectUri)) { return false; }
 		for (let key: string | undefined = target; key; key = this.positions[key]?.parent) {
 			if (key === source) { return false; }
 		}
@@ -254,10 +309,20 @@ export class AdeSessionTree {
 			throw new Error('Choose a session in the same project outside this subtree.');
 		}
 		const parent = placement === 'inside' ? dest : dest?.parent;
-		const previous = node.parent?.children ?? this.forProject(node.session.projectUri);
-		previous.splice(previous.indexOf(node), 1);
+		const rootListFor = (uri: URI): SessionNode[] => {
+			const key = this.rootBucketKey(uri);
+			let list = this.roots.get(key);
+			if (!list) {
+				list = [];
+				this.roots.set(key, list);
+			}
+			return list;
+		};
+		const previous = node.parent?.children ?? rootListFor(node.session.projectUri);
+		const prevIdx = previous.indexOf(node);
+		if (prevIdx >= 0) { previous.splice(prevIdx, 1); }
 		node.parent = parent;
-		const siblings = parent?.children ?? this.forProject(node.session.projectUri);
+		const siblings = parent?.children ?? rootListFor(dest && placement !== 'inside' ? dest.session.projectUri : node.session.projectUri);
 		const index = dest && placement !== 'inside' ? siblings.indexOf(dest) + Number(placement === 'after') : siblings.length;
 		siblings.splice(index, 0, node);
 		siblings.forEach((child, order) => {

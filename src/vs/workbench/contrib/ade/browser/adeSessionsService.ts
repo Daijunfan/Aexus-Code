@@ -3,9 +3,10 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
+import { RunOnceScheduler } from '../../../../base/common/async.js';
 import { CancellationToken } from '../../../../base/common/cancellation.js';
 import { Emitter, Event } from '../../../../base/common/event.js';
-import { IDisposable } from '../../../../base/common/lifecycle.js';
+import { DisposableStore } from '../../../../base/common/lifecycle.js';
 import { Schemas } from '../../../../base/common/network.js';
 import { isEqual, joinPath } from '../../../../base/common/resources.js';
 import { ThemeIcon } from '../../../../base/common/themables.js';
@@ -24,7 +25,7 @@ import { EditorInput } from '../../../common/editor/editorInput.js';
 import { IEditorGroup, IEditorGroupsService } from '../../../services/editor/common/editorGroupsService.js';
 import { IEditorService } from '../../../services/editor/common/editorService.js';
 import { IExtensionService } from '../../../services/extensions/common/extensions.js';
-import { nativeSessionResource, openNativeEditor } from './adeNativeEditor.js';
+import { isExplicitBuiltInChatFallback, nativeSessionResource, openNativeEditor } from './adeNativeEditor.js';
 import { AdeSessionSelection, AdeSessionTree } from './adeSessionTree.js';
 import { IChatWidgetService } from '../../chat/browser/chat.js';
 import { ChatEditorInput } from '../../chat/browser/widgetHosts/editor/chatEditorInput.js';
@@ -55,6 +56,8 @@ export interface IAdeEngineProbeResult {
 export interface IAdeEngineSession extends IAdeSession {
 	readonly nativeId?: string;
 	readonly provisional?: boolean;
+	readonly unmaterialized?: boolean;
+	readonly nativeUnsupported?: boolean;
 	readonly running?: boolean;
 	readonly waiting?: boolean;
 	readonly externalTurn?: boolean;
@@ -167,6 +170,29 @@ export async function borrowSingletonSessionEditor(
 	return true;
 }
 
+function isChatEditorBusy(instantiation: IInstantiationService, input: ChatEditorInput, resource: URI): boolean {
+	if (input.isDirty()) {
+		return true;
+	}
+	const chatWidgets = instantiation.invokeFunction(accessor => {
+		try { return accessor.get(IChatWidgetService); } catch { return undefined; }
+	});
+	const widget = chatWidgets?.getWidgetBySessionResource(resource);
+	return Boolean(
+		widget?.getInput()
+		|| widget?.viewModel?.model.requestInProgress.get()
+		|| widget?.viewModel?.model.getPendingRequests().length
+	);
+}
+
+async function closeEditorSafely(editors: IEditorService, group: IEditorGroup, editor: EditorInput): Promise<void> {
+	if (typeof group.closeEditor === 'function') {
+		await group.closeEditor(editor, { preserveFocus: true });
+	} else if (typeof editors.closeEditor === 'function') {
+		await editors.closeEditor({ editor, groupId: group.id }, { preserveFocus: true });
+	}
+}
+
 export async function openAgentSessionInEditor(
 	instantiation: IInstantiationService,
 	editors: IEditorService,
@@ -181,18 +207,57 @@ export async function openAgentSessionInEditor(
 	const currentPageGroups = allGroups.filter(isGroupOnCurrentPage);
 	const hiddenPageGroups = allGroups.filter(group => !isGroupOnCurrentPage(group));
 
+	const resolveNativeUpgradeTarget = async () => {
+		const needsInfo = (!session.nativeId && !session.unmaterialized) || !session.projectUri || session.provisional;
+		const info = needsInfo
+			? await Promise.resolve(instantiation.invokeFunction(accessor => {
+				try {
+					return accessor.get(ICommandService).executeCommand<Partial<IAdeEngineSession> | undefined>('aexus.agentEngines.info', session.resource);
+				} catch {
+					return undefined;
+				}
+			})).catch(() => undefined)
+			: undefined;
+		const secretary = session.secretary ?? info?.secretary;
+		const nativeUnsupported = session.nativeUnsupported ?? info?.nativeUnsupported;
+		const nativeId = session.nativeId ?? info?.nativeId;
+		const unmaterialized = session.unmaterialized ?? info?.unmaterialized;
+		const projectUri = session.projectUri ?? (info?.projectUri ? URI.revive(info.projectUri) : undefined);
+		const eligible = Boolean(sessions?.openNativeEditor && !secretary && !nativeUnsupported && (nativeId || unmaterialized));
+		return { eligible, info, projectUri };
+	};
+
+	let onHiddenPage: { group: IEditorGroup; editor: EditorInput } | undefined;
 	// Only the page loader should turn an existing placeholder into a native editor.
 	if (!isCurrent && isStandaloneAgentSessionResource(session.resource)) {
 		const key = session.resource.toString();
-		// 1. If already open on the current page, reveal it right here without duplicating.
+		// 1. If already open on the current page, reveal it right here without duplicating —
+		//    unless it is a degraded ChatEditorInput that is eligible for native UI upgrade.
 		const onCurrentPage = findSessionInGroups(currentPageGroups, key);
 		if (onCurrentPage) {
+			if (sessions?.openNativeEditor && onCurrentPage.editor instanceof ChatEditorInput && !session.secretary && !session.nativeUnsupported) {
+				const { eligible, info, projectUri } = await resolveNativeUpgradeTarget();
+				if (eligible && !isChatEditorBusy(instantiation, onCurrentPage.editor, session.resource)) {
+					const upgraded = await sessions.openNativeEditor(
+						session.resource.scheme,
+						projectUri,
+						{ ...info, ...session, ...(projectUri ? { projectUri } : {}), resource: session.resource },
+						isCurrent,
+					);
+					if (upgraded) {
+						if (!isChatEditorBusy(instantiation, onCurrentPage.editor, session.resource)) {
+							await closeEditorSafely(editors, onCurrentPage.group, onCurrentPage.editor);
+						}
+						return;
+					}
+				}
+			}
 			await onCurrentPage.group.openEditor(onCurrentPage.editor, { pinned: true });
 			return;
 		}
 		// 2. If a single-instance third-party panel is open on a hidden page, hand it off to
 		//    the current page while leaving a lightweight AdePageTab in its original slot.
-		const onHiddenPage = findSessionInGroups(hiddenPageGroups, key);
+		onHiddenPage = findSessionInGroups(hiddenPageGroups, key);
 		if (onHiddenPage && isSingletonSessionEditor(onHiddenPage.editor) && groupsService?.activeGroup) {
 			if (await borrowSingletonSessionEditor(instantiation, onHiddenPage.group, onHiddenPage.editor, groupsService.activeGroup, session)) {
 				return;
@@ -200,7 +265,12 @@ export async function openAgentSessionInEditor(
 		}
 	}
 	if (sessions?.openNativeEditor && isStandaloneAgentSessionResource(session.resource)
-		&& await sessions.openNativeEditor(session.resource.scheme, session.projectUri, session, isCurrent)) { return; }
+		&& await sessions.openNativeEditor(session.resource.scheme, session.projectUri, session, isCurrent)) {
+		if (onHiddenPage?.editor instanceof ChatEditorInput && !isChatEditorBusy(instantiation, onHiddenPage.editor, session.resource)) {
+			await closeEditorSafely(editors, onHiddenPage.group, onHiddenPage.editor);
+		}
+		return;
+	}
 	if (isCurrent && !isCurrent()) { return; }
 	const existingChat = currentPageGroups
 		.flatMap(g => g.editors)
@@ -312,15 +382,26 @@ export class AdeSessionsService implements IAdeSessionsService {
 	private readonly titles = new Map<string, string>();
 	private readonly activity = new Emitter<readonly IAdeEngineSession[]>();
 	readonly onDidUpdateActivity = this.activity.event;
-	private readonly visibleEditorsListener: IDisposable;
-	private readonly restored = new WeakSet<ChatEditorInput>();
+	private readonly disposables = new DisposableStore();
+	private readonly restoreInFlight = new WeakSet<ChatEditorInput>();
+	private readonly restoreCompleted = new WeakSet<ChatEditorInput>();
+	private readonly restoreAttempts = new WeakMap<ChatEditorInput, { readonly retryAt: number; readonly gen: number }>();
+	private readonly missingInfoRetries = new WeakMap<ChatEditorInput, number>();
+	private readonly restoreRetryScheduler = this.disposables.add(new RunOnceScheduler(() => {
+		if (!this.disposed) {
+			this.syncTitles();
+		}
+	}, 500));
+	private providerGeneration = 0;
+	private disposed = false;
 
 	openNativeEditor(engine: string, project?: URI, target?: Pick<IAdeEngineSession, 'resource'> & Partial<IAdeEngineSession>, isCurrent?: () => boolean): Promise<boolean> {
 		return openNativeEditor(this.instantiation, engine, project, target, isCurrent);
 	}
 
 	dispose(): void {
-		this.visibleEditorsListener.dispose();
+		this.disposed = true;
+		this.disposables.dispose();
 		this.activity.dispose();
 		this.deleted.dispose();
 		this.renamed.dispose();
@@ -338,7 +419,32 @@ export class AdeSessionsService implements IAdeSessionsService {
 	) {
 		// IDE and ADE restore independent editor groups. A tab may reappear
 		// with its serialized title after a rename in the other mode.
-		this.visibleEditorsListener = editors.onDidVisibleEditorsChange(() => this.syncTitles());
+		this.disposables.add(editors.onDidVisibleEditorsChange(() => this.syncTitles()));
+		this.disposables.add(editors.onDidActiveEditorChange(() => this.syncTitles()));
+		if (sessions.onDidChangeSessionItems) {
+			this.disposables.add(sessions.onDidChangeSessionItems(() => {
+				this.providerGeneration++;
+				this.syncTitles();
+			}));
+		}
+		if (sessions.onDidChangeItemsProviders) {
+			this.disposables.add(sessions.onDidChangeItemsProviders(() => {
+				this.providerGeneration++;
+				this.syncTitles();
+			}));
+		}
+		if (extensions.onDidChangeExtensions) {
+			this.disposables.add(extensions.onDidChangeExtensions(() => {
+				this.providerGeneration++;
+				this.syncTitles();
+			}));
+		}
+		void extensions.whenInstalledExtensionsRegistered().then(() => {
+			if (!this.disposed) {
+				this.providerGeneration++;
+				this.syncTitles();
+			}
+		});
 		this.syncTitles();
 	}
 
@@ -347,28 +453,73 @@ export class AdeSessionsService implements IAdeSessionsService {
 		return this.pendingTitles.get(key)?.label ?? this.titles.get(key);
 	}
 
+	private maybeRestoreNativeEditor(input: ChatEditorInput, resource: URI): void {
+		if (this.disposed || this.restoreInFlight.has(input) || this.restoreCompleted.has(input) || isExplicitBuiltInChatFallback(input)) {
+			return;
+		}
+		const prev = this.restoreAttempts.get(input);
+		const now = Date.now();
+		if (prev && prev.gen === this.providerGeneration && now < prev.retryAt) {
+			if (!this.restoreRetryScheduler.isScheduled()) {
+				this.restoreRetryScheduler.schedule(Math.max(50, prev.retryAt - now));
+			}
+			return;
+		}
+		this.restoreInFlight.add(input);
+		this.restoreAttempts.set(input, { retryAt: now + 5000, gen: this.providerGeneration });
+		void this.restoreNativeEditor(input, resource)
+			.catch(error => console.warn('Cannot restore native editor', error))
+			.finally(() => this.restoreInFlight.delete(input));
+	}
+
 	private async restoreNativeEditor(input: ChatEditorInput, resource: URI): Promise<void> {
-		const groupId = this.editors.activeEditorPane?.group.id;
-		const info = await this.commands.executeCommand<IAdeEngineSession>('aexus.agentEngines.info', resource);
-		if (!info || info.secretary || !info.nativeId || ![Schemas.file, AEXUS_SSH_SCHEME].includes(info.projectUri.scheme) || this.editors.activeEditor !== input) { return; }
-		const widget = this.instantiation.invokeFunction(a => a.get(IChatWidgetService)).getWidgetBySessionResource(resource);
-		const busy = () => input.isDirty() || widget?.getInput() || widget?.viewModel?.model.requestInProgress.get() || widget?.viewModel?.model.getPendingRequests().length;
-		if (busy()) { return; }
-		await this.openNativeEditor(resource.scheme, URI.revive(info.projectUri), { ...info, resource });
-		const transferred = info.projectUri.scheme === AEXUS_SSH_SCHEME
-			? this.editors.activeEditor === input
-			: isEqual(nativeSessionResource(this.editors.activeEditor), resource);
-		if (transferred && groupId !== undefined && !busy()) {
-			await this.editors.closeEditor({ editor: input, groupId });
+		const groupId = this.editors.activeEditorPane?.group.id ?? this.editors.getEditors?.(0)?.find(e => e.editor === input)?.groupId;
+		const info = await this.commands.executeCommand<(IAdeEngineSession & { readonly nativeUnsupported?: boolean }) | undefined>('aexus.agentEngines.info', resource).catch(() => undefined);
+		if (this.disposed) { return; }
+		if (!info) {
+			if (this.editors.activeEditor === input) {
+				const retries = (this.missingInfoRetries.get(input) ?? 0) + 1;
+				this.missingInfoRetries.set(input, retries);
+				const delay = retries <= 5 ? 500 : 5000;
+				this.restoreAttempts.set(input, { retryAt: Date.now() + delay, gen: this.providerGeneration });
+				this.restoreRetryScheduler.schedule(delay);
+			}
+			return;
+		}
+		this.missingInfoRetries.delete(input);
+		if (info.secretary || info.nativeUnsupported) {
+			this.restoreCompleted.add(input);
+			return;
+		}
+		const projectUri = info.projectUri ? URI.revive(info.projectUri) : undefined;
+		if ((!info.nativeId && !info.unmaterialized) || !projectUri || ![Schemas.file, AEXUS_SSH_SCHEME].includes(projectUri.scheme) || this.editors.activeEditor !== input) {
+			return;
+		}
+		if (isChatEditorBusy(this.instantiation, input, resource)) { return; }
+		const opened = await this.openNativeEditor(resource.scheme, projectUri, { ...info, projectUri, resource });
+		if (!opened) {
+			if (projectUri.scheme === AEXUS_SSH_SCHEME) {
+				const sshCtx = await this.commands.executeCommand<{ readonly os?: string } | undefined>('aexus.ade.getCloudHostSshContext', projectUri.authority).catch(() => undefined);
+				if (sshCtx?.os === 'windows') {
+					this.restoreCompleted.add(input);
+				}
+			}
+			return;
+		}
+		const transferred = isEqual(nativeSessionResource(this.editors.activeEditor), resource);
+		if (transferred) {
+			this.restoreCompleted.add(input);
+			this.restoreRetryScheduler.cancel();
+			if (groupId !== undefined && !isChatEditorBusy(this.instantiation, input, resource)) {
+				await this.editors.closeEditor({ editor: input, groupId });
+			}
 		}
 	}
 
 	private syncTitles(): void {
 		const active = this.editors.activeEditor;
-		if (active instanceof ChatEditorInput && active.sessionResource && isStandaloneAgentSessionResource(active.sessionResource)
-			&& active.options.restoredTitle && !this.restored.has(active)) {
-			this.restored.add(active);
-			void this.restoreNativeEditor(active, active.sessionResource).catch(error => console.warn('Cannot restore native editor', error));
+		if (active instanceof ChatEditorInput && active.sessionResource && isStandaloneAgentSessionResource(active.sessionResource)) {
+			this.maybeRestoreNativeEditor(active, active.sessionResource);
 		}
 		for (const editor of this.editors.editors) {
 			if (editor instanceof ChatEditorInput && editor.sessionResource) {
@@ -389,6 +540,9 @@ export class AdeSessionsService implements IAdeSessionsService {
 			const key = URI.revive(session.resource).toString();
 			// A scan started before a save must not overwrite the confirmed title.
 			if (session.customLabel && (revision === this.titleRevision || !this.titles.has(key))) { this.titles.set(key, session.label); }
+		}
+		if (rows?.length) {
+			this.providerGeneration++;
 		}
 		this.syncTitles();
 		return (rows ?? []).map(s => ({ ...s, resource: URI.revive(s.resource), projectUri: URI.revive(s.projectUri) }))
@@ -572,10 +726,30 @@ export class AdeSessionsService implements IAdeSessionsService {
 		const resolvedEngine = this.normalizeEngineId(engineId);
 		if (resolvedEngine.startsWith('aexus-')) {
 			const attached = await this.commands.executeCommand<IAdeEngineSession>('aexus.agentEngines.attach', resolvedEngine, nativeId, projectUri, ...(options ? [options] : []));
-			if (!attached || attached.secretary || (attached.parentResource && !options?.includeSubagents) || (projectUri && !this.identity.extUri.isEqual(URI.revive(attached.projectUri), projectUri))) {
+			if (!attached || attached.secretary || (attached.parentResource && !options?.includeSubagents)) {
 				throw new Error(localize('engineSessionNotAttached', "Could not attach conversation {0}.", nativeId));
 			}
-			return { ...attached, resource: URI.revive(attached.resource), parentResource: URI.revive(attached.parentResource), projectUri: URI.revive(attached.projectUri) };
+			const attachedProjectUri = URI.revive(attached.projectUri);
+			if (projectUri) {
+				let normAttached = attachedProjectUri;
+				let normProject = projectUri;
+				if (
+					normAttached.scheme === AEXUS_SSH_SCHEME
+					&& normProject.scheme === AEXUS_SSH_SCHEME
+					&& normAttached.authority.toLowerCase() !== normProject.authority.toLowerCase()
+				) {
+					const [ctxA, ctxB] = await Promise.all([
+						this.commands.executeCommand<{ readonly alias?: string } | undefined>('aexus.ade.getCloudHostSshContext', normAttached.authority).catch(() => undefined),
+						this.commands.executeCommand<{ readonly alias?: string } | undefined>('aexus.ade.getCloudHostSshContext', normProject.authority).catch(() => undefined),
+					]);
+					if (ctxA?.alias) { normAttached = normAttached.with({ authority: ctxA.alias }); }
+					if (ctxB?.alias) { normProject = normProject.with({ authority: ctxB.alias }); }
+				}
+				if (!this.identity.extUri.isEqualOrParent(normAttached, normProject)) {
+					throw new Error(localize('engineSessionNotAttached', "Could not attach conversation {0}.", nativeId));
+				}
+			}
+			return { ...attached, resource: URI.revive(attached.resource), parentResource: URI.revive(attached.parentResource), projectUri: attachedProjectUri };
 		}
 		const items = await this.list(resolvedEngine, projectUri);
 		const found = items.find(item => item.resource.path.endsWith(`/${nativeId}`) || item.resource.toString() === nativeId);

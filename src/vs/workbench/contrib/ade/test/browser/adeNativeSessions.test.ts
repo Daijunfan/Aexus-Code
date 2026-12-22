@@ -4,23 +4,28 @@
  *--------------------------------------------------------------------------------------------*/
 
 import assert from 'assert';
-import { Event } from '../../../../../base/common/event.js';
+import { Emitter, Event } from '../../../../../base/common/event.js';
 import { URI } from '../../../../../base/common/uri.js';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
+import { IAgentHostEnablementService } from '../../../../../platform/agentHost/common/agentHostEnablementService.js';
 import { IWorkspaceContextService, toWorkspaceFolder } from '../../../../../platform/workspace/common/workspace.js';
 import { ADE_REGISTERED_ENGINES } from '../../../../../platform/ade/common/adeModels.js';
 import { ICommandService } from '../../../../../platform/commands/common/commands.js';
 import { INotificationService } from '../../../../../platform/notification/common/notification.js';
 import { IExtensionService } from '../../../../services/extensions/common/extensions.js';
+import { INotebookDocumentService } from '../../../../services/notebook/common/notebookDocumentService.js';
 import { IWorkspaceEditingService } from '../../../../services/workspaces/common/workspaceEditing.js';
 import { workbenchInstantiationService } from '../../../../test/browser/workbenchTestServices.js';
+import { ChatEditorInput } from '../../../chat/browser/widgetHosts/editor/chatEditorInput.js';
+import { IChatService } from '../../../chat/common/chatService/chatService.js';
+import { IChatSessionItemsDelta, IChatSessionsService } from '../../../chat/common/chatSessionsService.js';
 import { isModeSpecificEditor } from '../../../workbenchMode/browser/workbenchMode.contribution.js';
 import { IProjectNavigationService } from '../../../files/browser/projectNavigationService.js';
-import { clearRemoteNativeUnsupportedForTest, codexEditorResource, markRemoteNativeUnsupported, nativeRemoteRequest, nativeSessionResource, openNativeEditor, openRemoteConversation } from '../../browser/adeNativeEditor.js';
+import { clearRemoteNativeUnsupportedForTest, codexEditorResource, isRemoteNativeUnsupported, markExplicitBuiltInChatFallback, markRemoteNativeUnsupported, nativeRemoteRequest, nativeSessionResource, openNativeEditor, openRemoteConversation } from '../../browser/adeNativeEditor.js';
 import { piSessionMatches } from '../../browser/adePiEditor.js';
 import { switchAgentProject } from '../../browser/adeProjectManagement.js';
 import { AdeExtensionWebviewEditorInput, AdeExtensionWebviewEditorSerializer } from '../../browser/adeSessionEditor.js';
-import { IAdeSessionsService, openAgentSessionInEditor, sessionKey } from '../../browser/adeSessionsService.js';
+import { AdeSessionsService, IAdeSessionsService, openAgentSessionInEditor, sessionKey } from '../../browser/adeSessionsService.js';
 import { AdePageTab } from '../../browser/adePageTab.js';
 import { EditorInput } from '../../../../common/editor/editorInput.js';
 import { IEditorGroup, IEditorGroupsService } from '../../../../services/editor/common/editorGroupsService.js';
@@ -300,5 +305,293 @@ suite('Native session tabs', () => {
 		await openAgentSessionInEditor(inst, editorServiceStub, session, inst.invokeFunction(a => a.get(IAdeSessionsService)));
 		assert.strictEqual(currentPageGroup.editors.length, 1);
 		assert.strictEqual(currentPageGroup.openedOnThisGroup.at(-1), liveCodex);
+	});
+
+	test('remote native unsupported marker supports engine scoping and openNativeEditor canonicalizes SSH host aliases', async () => {
+		clearRemoteNativeUnsupportedForTest();
+		markRemoteNativeUnsupported('bupt208', 'claude');
+		assert.strictEqual(isRemoteNativeUnsupported('bupt208', 'claude'), true);
+		assert.strictEqual(isRemoteNativeUnsupported('bupt208', 'codex'), false);
+		assert.strictEqual(isRemoteNativeUnsupported('bupt208'), false);
+
+		markRemoteNativeUnsupported('legacy-host');
+		assert.strictEqual(isRemoteNativeUnsupported('legacy-host', 'claude'), true);
+		assert.strictEqual(isRemoteNativeUnsupported('legacy-host', 'codex'), true);
+		clearRemoteNativeUnsupportedForTest();
+
+		const inst = workbenchInstantiationService(undefined, store);
+		const openedRequests: URI[] = [];
+		inst.stub(ICommandService, {}, 'executeCommand', async <T>(command: string, arg1?: unknown) => {
+			if (command === 'aexus.ade.getCloudHostSshContext' && arg1 === 'gpu-server') {
+				return { alias: 'bupt208', os: 'linux' } as T;
+			}
+			if (command === '_aexus.openRemoteTab') {
+				openedRequests.push(arg1 as URI);
+			}
+			return undefined as T;
+		});
+
+		const folder = URI.from({ scheme: 'aexus-ssh', authority: 'gpu-server', path: '/home/djf/develop/hacking-opensource/Demons' });
+		const resource = URI.from({ scheme: 'aexus-claude', path: '/b8db04c1-e6e4-47b5-9e42-d65c7d592399' });
+		assert.strictEqual(await openNativeEditor(inst, 'aexus-claude', folder, { resource, nativeId: 'b8db04c1-e6e4-47b5-9e42-d65c7d592399' }), true);
+		assert.strictEqual(openedRequests.length, 1);
+		assert.strictEqual(openedRequests[0].authority, 'aexus+bupt208');
+		assert.strictEqual(openedRequests[0].fragment, 'b8db04c1-e6e4-47b5-9e42-d65c7d592399');
+	});
+
+	test('AdeSessionsService auto-upgrades degraded ChatEditorInput without restoredTitle and fixes AEXUS_SSH_SCHEME transfer check', async () => {
+		clearRemoteNativeUnsupportedForTest();
+		const inst = workbenchInstantiationService(undefined, store);
+		const onVisible = store.add(new Emitter<void>());
+		const onActive = store.add(new Emitter<void>());
+		const onProviders = store.add(new Emitter<{ readonly chatSessionType: string }>());
+		const onExtensions = store.add(new Emitter<{ readonly added: readonly []; readonly removed: readonly [] }>());
+
+		const resource = URI.from({ scheme: 'aexus-claude', path: '/b8db04c1-e6e4-47b5-9e42-d65c7d592399' });
+		const projectUri = URI.from({ scheme: 'aexus-ssh', authority: 'bupt208', path: '/home/djf/develop/hacking-opensource/Demons' });
+
+		inst.stub(INotebookDocumentService, {});
+		inst.stub(IAgentHostEnablementService, {});
+		inst.stub(IChatService, {});
+		inst.stub(IChatSessionsService, {
+			onDidChangeAvailability: Event.None,
+			onDidChangeItemsProviders: onProviders.event,
+			onDidChangeSessionItems: Event.None,
+			getAllChatSessionContributions: () => [],
+			getChatSessionContribution: () => undefined,
+		});
+		inst.stub(IExtensionService, {
+			extensions: [],
+			onDidChangeExtensions: onExtensions.event,
+			whenInstalledExtensionsRegistered: async () => true,
+		});
+
+		const degraded = store.add(inst.createInstance(ChatEditorInput, resource, { title: { preferred: 'cyber-VNC' } }));
+		const explicitFallback = store.add(inst.createInstance(ChatEditorInput, resource, { title: { preferred: 'explicit' } }));
+		markExplicitBuiltInChatFallback(explicitFallback);
+
+		class FakeRemoteAgentInput extends EditorInput {
+			override get typeId() { return 'workbench.input.adeRemote'; }
+			readonly resource = nativeRemoteRequest(projectUri, 'claude', 'b8db04c1-e6e4-47b5-9e42-d65c7d592399');
+			constructor(readonly sessionResource: URI) { super(); }
+			override getName() { return 'cyber-VNC'; }
+		}
+		const nativeRemote = store.add(new FakeRemoteAgentInput(resource));
+
+		let activeEditor: EditorInput | undefined = explicitFallback;
+		const openEditors: EditorInput[] = [explicitFallback];
+		const closedEditors: EditorInput[] = [];
+		let infoReady = false;
+		let openRemoteCount = 0;
+
+		inst.stub(ICommandService, {}, 'executeCommand', async <T>(command: string) => {
+			if (command === 'aexus.agentEngines.info') {
+				if (!infoReady) { throw new Error('This engine conversation is no longer available.'); }
+				return { resource, nativeId: 'b8db04c1-e6e4-47b5-9e42-d65c7d592399', projectUri, label: 'cyber-VNC', engineId: 'aexus-claude' } as T;
+			}
+			if (command === 'aexus.ade.getCloudHostSshContext') {
+				return { alias: 'bupt208', os: 'linux' } as T;
+			}
+			if (command === '_aexus.openRemoteTab') {
+				openRemoteCount++;
+				activeEditor = nativeRemote;
+				if (!openEditors.includes(nativeRemote)) { openEditors.push(nativeRemote); }
+			}
+			return undefined as T;
+		});
+
+		const editorServiceStub = {
+			get activeEditor() { return activeEditor; },
+			get editors() { return openEditors; },
+			activeEditorPane: { group: { id: 1 } },
+			onDidVisibleEditorsChange: onVisible.event,
+			onDidActiveEditorChange: onActive.event,
+			getEditors: () => openEditors.map(editor => ({ editor, groupId: 1 })),
+			closeEditor: async ({ editor }: { editor: EditorInput }) => {
+				closedEditors.push(editor);
+				const idx = openEditors.indexOf(editor);
+				if (idx >= 0) { openEditors.splice(idx, 1); }
+			},
+			openEditor: async () => undefined,
+		} as unknown as IEditorService;
+		inst.stub(IEditorService, editorServiceStub);
+
+		const service = store.add(inst.createInstance(AdeSessionsService));
+		await Promise.resolve();
+
+		// 1. Explicit built-in chat fallback must NOT be auto-upgraded.
+		assert.strictEqual(openRemoteCount, 0);
+		assert.strictEqual(closedEditors.length, 0);
+
+		// 2. Degraded ChatEditorInput without restoredTitle tries even before info is ready;
+		//    when info returns undefined, it is NOT permanently blacklisted.
+		openEditors.push(degraded);
+		activeEditor = degraded;
+		onActive.fire();
+		await new Promise(r => setTimeout(r, 10));
+		assert.strictEqual(openRemoteCount, 0);
+		assert.strictEqual(closedEditors.length, 0);
+
+		// 3. Once provider registers and info becomes available, it upgrades and closes degraded tab.
+		infoReady = true;
+		onProviders.fire({ chatSessionType: 'aexus-claude' });
+		await new Promise(r => setTimeout(r, 20));
+		assert.strictEqual(openRemoteCount, 1);
+		assert.strictEqual(activeEditor, nativeRemote);
+		assert.deepStrictEqual(closedEditors, [degraded]);
+		void service;
+	});
+
+	test('AdeSessionsService retries startup race via catalog() and onDidChangeSessionItems without 5s cooldown stall', async () => {
+		clearRemoteNativeUnsupportedForTest();
+		const inst = workbenchInstantiationService(undefined, store);
+		const onVisible = store.add(new Emitter<void>());
+		const onActive = store.add(new Emitter<void>());
+		const onSessionItems = store.add(new Emitter<IChatSessionItemsDelta>());
+
+		const resource = URI.from({ scheme: 'aexus-claude', path: '/b8db04c1-e6e4-47b5-9e42-d65c7d592399' });
+		const projectUri = URI.from({ scheme: 'aexus-ssh', authority: 'bupt208', path: '/home/djf/develop/hacking-opensource/Demons' });
+
+		inst.stub(INotebookDocumentService, {});
+		inst.stub(IAgentHostEnablementService, {});
+		inst.stub(IChatService, {});
+		inst.stub(IChatSessionsService, {
+			onDidChangeAvailability: Event.None,
+			onDidChangeItemsProviders: Event.None,
+			onDidChangeSessionItems: onSessionItems.event,
+			getAllChatSessionContributions: () => [],
+			getChatSessionContribution: () => undefined,
+		});
+		inst.stub(IExtensionService, {
+			extensions: [],
+			onDidChangeExtensions: Event.None,
+			whenInstalledExtensionsRegistered: async () => true,
+		});
+
+		const degraded = store.add(inst.createInstance(ChatEditorInput, resource, { title: { preferred: 'cyber-VNC' }, restoredTitle: 'cyber-VNC' }));
+		class FakeRemoteAgentInput extends EditorInput {
+			override get typeId() { return 'workbench.input.adeRemote'; }
+			readonly resource = nativeRemoteRequest(projectUri, 'claude', 'b8db04c1-e6e4-47b5-9e42-d65c7d592399');
+			constructor(readonly sessionResource: URI) { super(); }
+			override getName() { return 'cyber-VNC'; }
+		}
+		const nativeRemote = store.add(new FakeRemoteAgentInput(resource));
+
+		let activeEditor: EditorInput | undefined = degraded;
+		const openEditors: EditorInput[] = [degraded];
+		const closedEditors: EditorInput[] = [];
+		let infoReady = false;
+		let openRemoteCount = 0;
+
+		inst.stub(ICommandService, {}, 'executeCommand', async <T>(command: string) => {
+			if (command === 'aexus.agentEngines.info') {
+				if (!infoReady) { throw new Error('This engine conversation is no longer available.'); }
+				return { resource, nativeId: 'b8db04c1-e6e4-47b5-9e42-d65c7d592399', projectUri, label: 'cyber-VNC', engineId: 'aexus-claude' } as T;
+			}
+			if (command === 'aexus.agentEngines.catalog') {
+				return [{ resource, nativeId: 'b8db04c1-e6e4-47b5-9e42-d65c7d592399', projectUri, label: 'cyber-VNC', engineId: 'aexus-claude' }] as T;
+			}
+			if (command === 'aexus.ade.getCloudHostSshContext') {
+				return { alias: 'bupt208', os: 'linux' } as T;
+			}
+			if (command === '_aexus.openRemoteTab') {
+				openRemoteCount++;
+				activeEditor = nativeRemote;
+				if (!openEditors.includes(nativeRemote)) { openEditors.push(nativeRemote); }
+			}
+			return undefined as T;
+		});
+
+		const editorServiceStub = {
+			get activeEditor() { return activeEditor; },
+			get editors() { return openEditors; },
+			activeEditorPane: { group: { id: 1 } },
+			onDidVisibleEditorsChange: onVisible.event,
+			onDidActiveEditorChange: onActive.event,
+			getEditors: () => openEditors.map(editor => ({ editor, groupId: 1 })),
+			closeEditor: async ({ editor }: { editor: EditorInput }) => {
+				closedEditors.push(editor);
+				const idx = openEditors.indexOf(editor);
+				if (idx >= 0) { openEditors.splice(idx, 1); }
+			},
+			openEditor: async () => undefined,
+		} as unknown as IEditorService;
+		inst.stub(IEditorService, editorServiceStub);
+
+		const service = store.add(inst.createInstance(AdeSessionsService));
+		await new Promise(r => setTimeout(r, 15));
+		assert.strictEqual(openRemoteCount, 0);
+
+		// Catalog populates <5s after initial !info restore; must bump providerGeneration and upgrade immediately.
+		infoReady = true;
+		await service.catalog();
+		await new Promise(r => setTimeout(r, 20));
+		assert.strictEqual(openRemoteCount, 1);
+		assert.strictEqual(activeEditor, nativeRemote);
+		assert.deepStrictEqual(closedEditors, [degraded]);
+	});
+
+	test('openAgentSessionInEditor upgrades degraded ChatEditorInput on current page instead of focusing it', async () => {
+		const inst = workbenchInstantiationService(undefined, store);
+		const projectUri = URI.from({ scheme: 'aexus-ssh', authority: 'bupt208', path: '/home/djf/develop/hacking-opensource/Demons' });
+		const resource = URI.from({ scheme: 'aexus-claude', path: '/b8db04c1-e6e4-47b5-9e42-d65c7d592399' });
+		const session = { resource, projectUri, label: 'cyber-VNC', engineId: 'aexus-claude', nativeId: 'b8db04c1-e6e4-47b5-9e42-d65c7d592399' };
+
+		inst.stub(INotebookDocumentService, {});
+		inst.stub(IAgentHostEnablementService, {});
+		inst.stub(IChatService, {});
+		inst.stub(IChatSessionsService, {});
+
+		const degraded = store.add(inst.createInstance(ChatEditorInput, resource, { title: { preferred: 'cyber-VNC' } }));
+		const editors: EditorInput[] = [degraded];
+		let active: EditorInput | undefined = degraded;
+		const openedInGroup: EditorInput[] = [];
+		const closedInGroup: EditorInput[] = [];
+
+		const currentGroup: Partial<IEditorGroup> & { pageHidden: boolean; editors: EditorInput[]; activeEditor: EditorInput | undefined } = {
+			id: 1,
+			pageHidden: false,
+			editors,
+			get activeEditor() { return active; },
+			set activeEditor(v) { active = v; },
+			openEditor: async (e: EditorInput) => {
+				openedInGroup.push(e);
+				if (!editors.includes(e)) { editors.push(e); }
+				active = e;
+				return undefined;
+			},
+			closeEditor: async (e: EditorInput) => {
+				closedInGroup.push(e);
+				const idx = editors.indexOf(e);
+				if (idx >= 0) { editors.splice(idx, 1); }
+				return true;
+			},
+		};
+		inst.stub(IEditorGroupsService, {
+			groups: [currentGroup as unknown as IEditorGroup],
+			activeGroup: currentGroup as unknown as IEditorGroup,
+		});
+
+		let nativeOpened = 0;
+		let allowNative = true;
+		const sessionsStub: Partial<IAdeSessionsService> = {
+			openNativeEditor: async () => {
+				if (!allowNative) { return false; }
+				nativeOpened++;
+				return true;
+			},
+		};
+
+		await openAgentSessionInEditor(inst, { openEditor: async () => undefined } as unknown as IEditorService, session, sessionsStub as IAdeSessionsService);
+		assert.strictEqual(nativeOpened, 1);
+		assert.deepStrictEqual(closedInGroup, [degraded]);
+		assert.strictEqual(openedInGroup.length, 0, 'must not focus degraded ChatEditorInput when native upgrade succeeds');
+
+		// When native is ineligible (openNativeEditor returns false), focus the existing ChatEditorInput.
+		allowNative = false;
+		const fallbackChat = store.add(inst.createInstance(ChatEditorInput, resource, { title: { preferred: 'cyber-VNC' } }));
+		editors.push(fallbackChat);
+		await openAgentSessionInEditor(inst, { openEditor: async () => undefined } as unknown as IEditorService, session, sessionsStub as IAdeSessionsService);
+		assert.deepStrictEqual(openedInGroup, [fallbackChat]);
 	});
 });

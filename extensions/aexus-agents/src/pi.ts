@@ -34,6 +34,7 @@ import { createMultiStepTurnUsageAccumulator, normalizeProviderTokenUsage } from
 interface PiContentPart {
 	type?: string;
 	text?: string;
+	thinking?: string;
 	mimeType?: string;
 	data?: string;
 }
@@ -354,6 +355,16 @@ function piMessageText(content: string | PiContentPart[] | undefined): string {
 		return text;
 	}
 	return '';
+}
+
+function piMessageThinking(content: string | PiContentPart[] | undefined): string[] {
+	if (!Array.isArray(content)) {
+		return [];
+	}
+	return content
+		.filter(part => part.type === 'thinking' || part.type === 'reasoning')
+		.map(part => typeof part.thinking === 'string' ? part.thinking : (typeof part.text === 'string' ? part.text : ''))
+		.filter(value => value.trim().length > 0);
 }
 
 function piImages(content: PiContentPart[]): string[] {
@@ -1169,8 +1180,9 @@ export class PiRuntime implements EngineRuntime {
 			const content = entry.message?.content;
 			const text = piMessageText(content).trim();
 			const images = role === 'user' && Array.isArray(content) ? piImages(content) : [];
-			if (text || images.length) {
-				history.push({ id: entry.id, role, text, ...(images.length ? { images } : {}) });
+			const thinking = role === 'assistant' ? piMessageThinking(content) : [];
+			if (text || images.length || thinking.length) {
+				history.push({ id: entry.id, role, text, ...(images.length ? { images } : {}), ...(thinking.length ? { thinking } : {}) });
 			}
 		}
 		return history;

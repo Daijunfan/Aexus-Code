@@ -2439,7 +2439,7 @@ export class ChatListItemRenderer extends Disposable implements ITreeRenderer<Ch
 		}
 		const lastThinking = this.getLastThinkingPart(templateData.renderedParts);
 		if (lastThinking?.domNode && lastThinking.getIsActive()) {
-			if (lastThinking.isToolChain) {
+			if (lastThinking.isToolChain || lastThinking.isPersistentReasoning) {
 				lastThinking.collapseContentWhenUnfocused();
 			}
 			lastThinking.finalizeTitleIfDefault();
@@ -4712,12 +4712,14 @@ export class ChatListItemRenderer extends Disposable implements ITreeRenderer<Ch
 	 * the overall response is still in progress.
 	 */
 	private isThinkingLookAheadComplete(context: IChatContentPartRenderContext, element?: IChatResponseViewModel): boolean {
-		// If element is already complete, no need for look-ahead
-		if (element?.isComplete) {
+		// If element is already complete or canceled, no need for look-ahead
+		if (element?.isComplete || element?.isCanceled) {
 			return true;
 		}
 
 		// Look at all parts after the current content index
+		let sawProgressMessage = false;
+		const currentPart = context.content[context.contentIndex];
 		for (let i = context.contentIndex + 1; i < context.content.length; i++) {
 			const nextPart = context.content[i];
 			if (context.suppressProgressShimmer && nextPart.kind === 'working') {
@@ -4728,12 +4730,24 @@ export class ChatListItemRenderer extends Disposable implements ITreeRenderer<Ch
 			if (isNestedSubagentContent(nextPart)) {
 				continue;
 			}
-			const currentPart = context.content[context.contentIndex];
 			if (isTimedThinkingPart(currentPart) && currentPart.reasoningDurationMs === undefined && !isReasoningTimingBoundary(nextPart)) {
 				continue;
 			}
+			// Do not pre-collapse an active thinking part solely because a progressMessage
+			// follows it while the response is still streaming; wait until another segment,
+			// markdown output, or non-pinned boundary follows.
+			if (nextPart.kind === 'progressMessage') {
+				sawProgressMessage = true;
+				continue;
+			}
+			if (currentPart?.kind === 'thinking' && nextPart.kind === 'thinking') {
+				if (sawProgressMessage || (currentPart.id && nextPart.id && /#\d+$/.test(currentPart.id) && /#\d+$/.test(nextPart.id) && currentPart.id !== nextPart.id)) {
+					return true;
+				}
+				continue;
+			}
 			if (context.suppressProgressShimmer && !context.isConversation && nextPart.kind !== 'undoStop'
-				&& (context.content[context.contentIndex]?.kind === 'thinking') !== (nextPart.kind === 'thinking')) {
+				&& (currentPart?.kind === 'thinking') !== (nextPart.kind === 'thinking')) {
 				return true;
 			}
 			// If there's any part that would NOT be pinned to the thinking part,
@@ -6273,7 +6287,25 @@ export class ChatListItemRenderer extends Disposable implements ITreeRenderer<Ch
 			return lastPart ?? this.renderNoContent(other => content.kind === other.kind);
 			// non-array, handle case where we are currently thinking vs. starting a new thinking part
 		} else {
-			const lastActiveThinking = this.getLastThinkingPart(templateData.renderedParts, context.contentIndex);
+			let lastActiveThinking = this.getLastThinkingPart(templateData.renderedParts, context.contentIndex);
+			if (lastActiveThinking && !context.isConversation) {
+				const lastActiveIndex = templateData.renderedParts?.lastIndexOf(lastActiveThinking) ?? -1;
+				const hasInterveningProgress = lastActiveIndex >= 0 && context.content.slice(lastActiveIndex + 1, context.contentIndex).some(part =>
+					part.kind === 'progressMessage' || (!this.shouldPinPart(part, element) && part.kind !== 'undoStop' && !isNestedSubagentContent(part))
+				);
+				const lastId = lastActiveThinking.getId();
+				const hasDistinctSegmentId = Boolean(
+					lastId
+					&& content.id
+					&& /#\d+$/.test(lastId)
+					&& /#\d+$/.test(content.id)
+					&& lastId !== content.id
+				);
+				if (hasInterveningProgress || hasDistinctSegmentId) {
+					this.finalizeCurrentThinkingPart(context, templateData);
+					lastActiveThinking = undefined;
+				}
+			}
 			if (lastActiveThinking) {
 				lastActiveThinking.setupThinkingContainer(content);
 				return lastActiveThinking;

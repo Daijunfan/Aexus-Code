@@ -88,6 +88,7 @@ import {
 	withCleanTimeout,
 } from './fastSessionScan';
 import {
+	createThinkingSegmentTracker,
 	EngineRuntime,
 	EngineRuntimeCapabilities,
 	findExecutable,
@@ -97,7 +98,9 @@ import {
 	type OpenHistory,
 	isAutonomousModeEnabled,
 	NativeSession,
+	normalizeHistoryThinkingBlocks,
 	shouldPreserveSessionId,
+	type ThinkingProgressDelta,
 } from './runtime';
 import { SessionTurnCoordinator } from './turnCoordinator';
 import { type EngineTurnTokenUsage } from './usageTracker';
@@ -1478,8 +1481,18 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		if (turn.role === 'assistant') {
 			// Consecutive history entries are complete messages. The renderer
 			// concatenates markdown parts without adding paragraph boundaries.
-			const separator = turns[i - 1]?.role === 'assistant' && !turns[i - 1].task ? '\n\n' : '';
-			return new vscode.ChatResponseTurn2([new vscode.ChatResponseMarkdownPart(separator + turn.text)], {}, participant);
+			const parts: Array<vscode.ChatResponseThinkingProgressPart | vscode.ChatResponseMarkdownPart> = [];
+			const thinkingBlocks = normalizeHistoryThinkingBlocks(turn.thinking);
+			const baseId = turn.id || `history-${i}`;
+			for (let idx = 0; idx < thinkingBlocks.length; idx++) {
+				parts.push(new vscode.ChatResponseThinkingProgressPart(thinkingBlocks[idx], `${baseId}-thinking-${idx}`));
+			}
+			const prev = turns[i - 1];
+			const separator = prev?.role === 'assistant' && !prev.task && Boolean(prev.text) ? '\n\n' : '';
+			if (turn.text || parts.length === 0) {
+				parts.push(new vscode.ChatResponseMarkdownPart(separator + turn.text));
+			}
+			return new vscode.ChatResponseTurn2(parts, {}, participant);
 		}
 		const request = restoreHistoryAttachments({ ...turn, text: visiblePrompt(turn.text, record.secretaryTemplate) });
 		return new vscode.ChatRequestTurn2(request.text, undefined, historyReferences(request, record), participant, [], undefined, turn.id, undefined, undefined, turn.isSystemInitiated);
@@ -1759,6 +1772,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 				}
 			};
 			const proxyTarget: vscode.ChatResponseStream = Object.create(null);
+			const thinkingSegments = createThinkingSegmentTracker();
 			const wrappedStream: vscode.ChatResponseStream = new Proxy(proxyTarget, {
 				get(_dummy, prop) {
 					if (prop === 'markdown') {
@@ -1767,6 +1781,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 							if (chunkText) {
 								streamedMarkdown += chunkText;
 								lease.touchActivity();
+								thinkingSegments.markInterleavedOutput();
 							}
 							stream.markdown(value);
 						};
@@ -1775,13 +1790,33 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 						return (value: string) => {
 							lease.touchActivity();
 							emitThrottledCloudRefresh();
+							thinkingSegments.markInterleavedOutput();
 							stream.progress(value);
 						};
 					}
 					if (prop === 'push') {
 						return (part: vscode.ChatResponsePart) => {
 							lease.touchActivity();
+							if (!(part instanceof vscode.ChatResponseThinkingProgressPart)) {
+								thinkingSegments.markInterleavedOutput();
+							}
 							stream.push(part);
+						};
+					}
+					if (prop === 'thinkingProgress') {
+						const rawThinkingProgress = Reflect.get(stream, 'thinkingProgress', stream) as ((delta: ThinkingProgressDelta) => void) | undefined;
+						return (delta: ThinkingProgressDelta) => {
+							if (!delta?.text) {
+								return;
+							}
+							lease.touchActivity();
+							emitThrottledCloudRefresh();
+							const segmentedId = thinkingSegments.nextId(delta.id);
+							if (typeof rawThinkingProgress === 'function') {
+								rawThinkingProgress.call(stream, { ...delta, id: segmentedId });
+							} else {
+								stream.push(new vscode.ChatResponseThinkingProgressPart(delta.text, segmentedId, delta.metadata));
+							}
 						};
 					}
 					const val = Reflect.get(stream, prop, stream);

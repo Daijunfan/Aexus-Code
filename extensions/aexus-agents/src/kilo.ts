@@ -54,7 +54,10 @@ function historyEntries(messages: KiloMessage[]): HistoryEntry[] {
 		// OpenCode adds synthetic Read calls and file contents alongside the original file part.
 		const hasFiles = info.role === 'user' && parts.some(part => part.type === 'file');
 		const text = parts.filter(part => part.type === 'text' && !(hasFiles && part.synthetic)).map(part => part.text ?? '').join('\n');
-		const entry: HistoryEntry = { id: info.id, role: info.role, text };
+		const thinking = info.role === 'assistant'
+			? parts.filter(part => part.type === 'reasoning' && typeof part.text === 'string' && part.text.trim()).map(part => part.text!)
+			: [];
+		const entry: HistoryEntry = { id: info.id, role: info.role, text, ...(thinking.length ? { thinking } : {}) };
 		if (hasFiles) {
 			for (const part of parts) {
 				if (part.type !== 'file') { continue; }
@@ -1376,7 +1379,10 @@ abstract class SharedServerRuntime implements EngineRuntime {
 		const emitReasoningDelta = (partId: string, delta: string): void => {
 			if (!partId) { return; }
 			reasoningText.set(partId, (reasoningText.get(partId) ?? '') + delta);
-			emitThinkingProgress(stream, delta, `${this.id}-thinking`);
+			if (delta) {
+				work.progress();
+				emitThinkingProgress(stream, delta, `${this.id}-thinking`);
+			}
 		};
 		const emitReasoningSnapshot = (partId: string, text: string): void => {
 			if (!partId) { return; }
@@ -1742,7 +1748,7 @@ export class OpenCodeRuntime extends SharedServerRuntime {
 			if (!db.prepare('SELECT 1 FROM session WHERE id = ? LIMIT 1').get(sessionId)) { return undefined; }
 			const rows = db.prepare(`
 				SELECT m.id, json_extract(m.data, '$.role') AS role, p.data AS part
-				FROM message m LEFT JOIN part p ON p.message_id = m.id AND json_extract(p.data, '$.type') IN ('text', 'file')
+				FROM message m LEFT JOIN part p ON p.message_id = m.id AND json_extract(p.data, '$.type') IN ('text', 'file', 'reasoning')
 				WHERE m.session_id = ? ORDER BY m.time_created, m.id, p.id
 			`).iterate(sessionId);
 			const messages: KiloMessage[] = [];

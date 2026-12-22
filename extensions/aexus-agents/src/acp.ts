@@ -690,6 +690,21 @@ export abstract class AcpRuntime implements EngineRuntime {
 		if (!this.agentCapabilities?.loadSession) { return []; }
 		const entries: HistoryEntry[] = [];
 		let current: HistoryEntry | undefined;
+		let pendingThought = '';
+		const flushPendingThought = (idHint?: string) => {
+			if (!pendingThought.trim()) {
+				pendingThought = '';
+				return;
+			}
+			const existing = current?.role === 'assistant' ? (Array.isArray(current.thinking) ? current.thinking : (current.thinking ? [current.thinking] : [])) : undefined;
+			if (current?.role === 'assistant' && !current.text && existing) {
+				current.thinking = [...existing, pendingThought];
+			} else {
+				current = { id: idHint ?? `replay-${entries.length}`, role: 'assistant', text: '', thinking: [pendingThought] };
+				entries.push(current);
+			}
+			pendingThought = '';
+		};
 		slot.loadingSessions.add(session.id);
 		const listener = client.onPacket(packet => {
 			if (packet.method !== 'session/update') { return; }
@@ -697,12 +712,28 @@ export abstract class AcpRuntime implements EngineRuntime {
 			if (params.sessionId !== session.id) { return; }
 			const update = (params.update ?? params) as AcpSessionUpdate;
 			const kind = update.sessionUpdate ?? update.type;
+			const id = update.messageId ?? update.id;
+			if (kind === 'agent_thought_chunk' || kind === 'thought_chunk') {
+				const chunk = extractAcpText(update);
+				if (chunk) {
+					pendingThought += chunk;
+				}
+				return;
+			}
 			if (kind !== 'user_message_chunk' && kind !== 'agent_message_chunk') { return; }
 			const role = kind === 'user_message_chunk' ? 'user' : 'assistant';
-			const id = update.messageId ?? update.id;
+			if (role === 'user') {
+				flushPendingThought();
+			}
 			if (!current || current.role !== role || (id && id !== current.id)) {
-				current = { id: id ?? `replay-${entries.length}`, role, text: '' };
+				const initialThinking = role === 'assistant' && pendingThought.trim() ? [pendingThought] : undefined;
+				if (role === 'assistant') { pendingThought = ''; }
+				current = { id: id ?? `replay-${entries.length}`, role, text: '', ...(initialThinking ? { thinking: initialThinking } : {}) };
 				entries.push(current);
+			} else if (role === 'assistant' && pendingThought.trim()) {
+				const existing = Array.isArray(current.thinking) ? current.thinking : (current.thinking ? [current.thinking] : []);
+				current.thinking = [...existing, pendingThought];
+				pendingThought = '';
 			}
 			current.text += extractAcpText(update);
 			if (role === 'user' && update.content) {
@@ -717,7 +748,8 @@ export abstract class AcpRuntime implements EngineRuntime {
 			listener.dispose();
 			slot.loadingSessions.delete(session.id);
 		}
-		return entries.filter(entry => entry.text || entry.images || entry.files);
+		flushPendingThought();
+		return entries.filter(entry => entry.text || entry.images || entry.files || (entry.thinking && (typeof entry.thinking === 'string' ? entry.thinking.trim() : entry.thinking.length > 0)));
 	}
 
 	private async handleServerRequest(client: JsonLineClient, packet: RpcPacket, session: NativeSession, token: vscode.CancellationToken): Promise<void> {
@@ -1959,8 +1991,15 @@ export class DshRuntime extends AcpRuntime {
 			} else if (event.type === 'assistant/message') {
 				const content = event.data?.message?.content ?? event.data?.content ?? [];
 				const body = content.filter(part => part.type === 'text' && typeof part.text === 'string').map(part => part.text ?? '').join('\n').trim();
-				if (body) {
-					entries.push({ id: event.data?.message?.id ?? event.data?.id ?? `assistant-${entries.length}`, role: 'assistant', text: body });
+				const thinking = content
+					.filter(part => (part.type === 'thinking' || part.type === 'reasoning'))
+					.map(part => {
+						const p = part as AcpContentBlock & { thinking?: string };
+						return typeof p.thinking === 'string' ? p.thinking : (typeof p.text === 'string' ? p.text : '');
+					})
+					.filter(text => text.trim().length > 0);
+				if (body || thinking.length) {
+					entries.push({ id: event.data?.message?.id ?? event.data?.id ?? `assistant-${entries.length}`, role: 'assistant', text: body, ...(thinking.length ? { thinking } : {}) });
 				}
 			}
 		}
@@ -2869,11 +2908,19 @@ export class ClineRuntime extends AcpRuntime {
 				addAcpAttachments(entry, parts);
 				if (text || entry.images || entry.files) { entries.push(entry); }
 			} else {
+				const parts = Array.isArray(msg.content) ? msg.content : [];
 				const text = typeof msg.content === 'string'
 					? msg.content.trim()
-					: (msg.content ?? []).filter(part => part.type === 'text' && typeof part.text === 'string').map(part => part.text ?? '').join('\n').trim();
-				if (text) {
-					entries.push({ id: `msg-${entries.length}`, role: 'assistant', text });
+					: parts.filter(part => part.type === 'text' && typeof part.text === 'string').map(part => part.text ?? '').join('\n').trim();
+				const thinking = parts
+					.filter(part => part.type === 'thinking' || part.type === 'reasoning')
+					.map(part => {
+						const p = part as AcpContentBlock & { thinking?: string };
+						return typeof p.thinking === 'string' ? p.thinking : (typeof p.text === 'string' ? p.text : '');
+					})
+					.filter(value => value.trim().length > 0);
+				if (text || thinking.length) {
+					entries.push({ id: `msg-${entries.length}`, role: 'assistant', text, ...(thinking.length ? { thinking } : {}) });
 				}
 			}
 		}

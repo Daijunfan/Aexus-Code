@@ -10,7 +10,7 @@ import { ScrollbarVisibility } from '../../../../../../base/common/scrollable.js
 import { IChatExternalEdit, IChatMarkdownContent, IChatTerminalToolInvocationData, IChatThinkingPart, IChatToolInvocation, IChatToolInvocationSerialized } from '../../../common/chatService/chatService.js';
 import { IChatContentPart, IChatContentPartDiffData, IChatContentPartDiffSource, IChatContentPartRenderContext } from './chatContentParts.js';
 import { aggregateChatEditDiffs, ChatEditStatsButton } from './chatEditStatsButton.js';
-import { IChatRendererContent } from '../../../common/model/chatViewModel.js';
+import { IChatRendererContent, isResponseVM } from '../../../common/model/chatViewModel.js';
 import { ChatConfiguration, ChatProgressVerbosity, ThinkingDisplayMode } from '../../../common/constants.js';
 import { ChatTreeItem } from '../../chat.js';
 import { IInstantiationService } from '../../../../../../platform/instantiation/common/instantiation.js';
@@ -390,7 +390,11 @@ export class ChatThinkingContentPart extends ChatThinkingStyleContentPart implem
 	public readonly codeblocksPartId: undefined;
 	readonly isToolChain: boolean;
 	private readonly isVerboseToolChain: boolean;
-	private readonly isPersistentReasoning: boolean;
+	readonly isPersistentReasoning: boolean;
+
+	private static isFinishedElement(element: ChatTreeItem): boolean {
+		return element.isComplete || (isResponseVM(element) && element.isCanceled);
+	}
 	/** Reasoning and tool calls share this collapsed section in the Conversation progress layout. */
 	private readonly isConversation: boolean;
 	/** The latest reasoning or tool call in a conversation section, which its collapsed title names. */
@@ -544,13 +548,18 @@ export class ChatThinkingContentPart extends ChatThinkingStyleContentPart implem
 			showTarget: () => this.renderConversationTitle(),
 		})) : undefined;
 		this.containsReasoning = containsReasoning;
-		this.renderedWhileStreaming = !streamingCompleted && !context.element.isComplete;
+		this.renderedWhileStreaming = !streamingCompleted && !ChatThinkingContentPart.isFinishedElement(context.element);
 		this.id = content.id;
 		this.content = content;
 		this.allThinkingParts.push(content);
+		const effectiveDisplayMode = getEffectiveThinkingDisplayMode(this.configurationService, contextKeyService, context.readOnly);
 		const configuredMode = this.isConversation
 			? ThinkingDisplayMode.Collapsed
-			: context.suppressProgressShimmer ? ThinkingDisplayMode.CollapsedPreview : getEffectiveThinkingDisplayMode(this.configurationService, contextKeyService, context.readOnly);
+			: this.isPersistentReasoning
+				? (effectiveDisplayMode === ThinkingDisplayMode.FixedScrolling ? ThinkingDisplayMode.FixedScrolling : ThinkingDisplayMode.CollapsedPreview)
+				: context.suppressProgressShimmer
+					? ThinkingDisplayMode.CollapsedPreview
+					: effectiveDisplayMode;
 		this.fixedScrollingMode = configuredMode === ThinkingDisplayMode.FixedScrolling;
 
 		this.currentTitle = initialTitle;
@@ -583,7 +592,7 @@ export class ChatThinkingContentPart extends ChatThinkingStyleContentPart implem
 			// Start expanded if still in progress.
 			// streamingCompleted is true when look-ahead finds subsequent non-pinnable
 			// parts, meaning this thinking part won't receive more content.
-			this.setExpanded(!this.streamingCompleted && !this.element.isComplete);
+			this.setExpanded(!this.streamingCompleted && !ChatThinkingContentPart.isFinishedElement(this.element));
 		} else {
 			this.setExpanded(false);
 		}
@@ -624,19 +633,19 @@ export class ChatThinkingContentPart extends ChatThinkingStyleContentPart implem
 		}));
 		node.appendChild(this._externalResourceWidget.domNode);
 
-		if (!this.streamingCompleted && !this.element.isComplete) {
+		if (!this.streamingCompleted && !ChatThinkingContentPart.isFinishedElement(this.element)) {
 			if (!this.fixedScrollingMode) {
 				node.classList.add('chat-thinking-active');
 			}
 		}
 
-		if (!this.fixedScrollingMode && !this.streamingCompleted && !this.element.isComplete && this._collapseButton) {
+		if ((!this.fixedScrollingMode || this.isPersistentReasoning) && !this.streamingCompleted && !ChatThinkingContentPart.isFinishedElement(this.element) && this._collapseButton) {
 			this.setShimmerTitle(initialTitle);
 		}
 
 		if (this.fixedScrollingMode) {
 			node.classList.add('chat-thinking-fixed-mode');
-			if (!this.streamingCompleted && !this.element.isComplete) {
+			if (!this.streamingCompleted && !ChatThinkingContentPart.isFinishedElement(this.element)) {
 				this.currentTitle = this.defaultTitle;
 			}
 		}
@@ -671,7 +680,7 @@ export class ChatThinkingContentPart extends ChatThinkingStyleContentPart implem
 
 			// If expanded but content matches title and there's nothing else to show, revert immediately.
 			// Skip this check while still streaming — more content will arrive.
-			if (!this.isToolChain && isExpanded && !this.shouldAllowExpansion() && (this.streamingCompleted || this.element.isComplete)) {
+			if (!this.isToolChain && isExpanded && !this.shouldAllowExpansion() && (this.streamingCompleted || ChatThinkingContentPart.isFinishedElement(this.element))) {
 				this.setExpanded(false);
 				return;
 			}
@@ -921,7 +930,7 @@ export class ChatThinkingContentPart extends ChatThinkingStyleContentPart implem
 			this.renderMarkdown(this.currentThinkingValue);
 		}
 
-		if (!this.streamingCompleted && !this.element.isComplete && !this.context.suppressProgressShimmer) {
+		if (!this.streamingCompleted && !ChatThinkingContentPart.isFinishedElement(this.element) && !this.context.suppressProgressShimmer) {
 			const spinner = this.createThinkingSpinnerRow(this.getRandomWorkingMessage(WorkingMessageCategory.Thinking));
 			this.workingSpinnerElement = spinner.row;
 			this.workingSpinnerLabel = spinner.label;
@@ -1164,8 +1173,8 @@ export class ChatThinkingContentPart extends ChatThinkingStyleContentPart implem
 	}
 
 	private renderMarkdown(content: string, reuseExisting?: boolean): void {
-		// Guard against rendering after disposal to avoid leaking disposables
-		if (this._store.isDisposed) {
+		// Guard against rendering after disposal or before textContainer exists to avoid detached renders or leaking disposables
+		if (this._store.isDisposed || !this.textContainer) {
 			return;
 		}
 
@@ -1231,7 +1240,7 @@ export class ChatThinkingContentPart extends ChatThinkingStyleContentPart implem
 			if (rendered.element.parentElement !== element) {
 				element.appendChild(rendered.element);
 			}
-			if (index === 1) {
+			if (index === 1 && this.textContainer) {
 				this.renderedThinkingHeaders.set(this.textContainer, { title, element: rendered.element });
 			}
 		}
@@ -1576,6 +1585,10 @@ export class ChatThinkingContentPart extends ChatThinkingStyleContentPart implem
 		}
 	}
 
+	public getId(): string | undefined {
+		return this.id;
+	}
+
 	public resetId(): void {
 		this.id = undefined;
 	}
@@ -1701,19 +1714,34 @@ export class ChatThinkingContentPart extends ChatThinkingStyleContentPart implem
 		this.recordReasoningContent(raw);
 		const next = raw;
 		this.thinkingHeadersByPart.delete(content);
-		const needsInitialRender = this.textContainer ? !this.textContainer.hasChildNodes() : this.isPersistentReasoning || this.isConversation;
-		if (next === this.currentThinkingValue && !needsInitialRender) {
-			this.updateDropdownClickability();
-			return;
+		const hasPendingLazyThinking = this.lazyItems.some(item => item.kind === 'thinking' && item.content.id === content.id);
+		if (this.wrapper && (!this.textContainer || !this.textContainer.parentElement) && next.trim() && !hasPendingLazyThinking) {
+			if (!this.textContainer) {
+				this.textContainer = $('.chat-thinking-item.markdown-content');
+			}
+			this.appendToWrapper(this.textContainer);
+			if (this.childResizeObserver && this.fixedScrollingMode && !this.streamingCompleted) {
+				this._register(this.childResizeObserver.observe(this.textContainer));
+			}
 		}
-		const previousValue = this.currentThinkingValue;
-		const reuseExisting = !!(this._markdownResult.value && this._markdownResult.value.element.parentElement === this.textContainer && next.startsWith(previousValue) && next.length > previousValue.length);
-		this.currentThinkingValue = next;
-		this.renderMarkdown(next, reuseExisting);
+		const canRenderInDom = Boolean(this.wrapper && this.textContainer?.parentElement);
+		if (canRenderInDom && this.textContainer) {
+			const needsInitialRender = !this.textContainer.hasChildNodes();
+			if (next === this.currentThinkingValue && !needsInitialRender) {
+				this.updateDropdownClickability();
+				return;
+			}
+			const previousValue = this.currentThinkingValue;
+			const reuseExisting = !!(this._markdownResult.value && this._markdownResult.value.element.parentElement === this.textContainer && next.startsWith(previousValue) && next.length > previousValue.length);
+			this.currentThinkingValue = next;
+			this.renderMarkdown(next, reuseExisting);
 
-		if (this.fixedScrollingMode && this.scrollableElement) {
-			this.refreshContentHeight();
-			this.updateScrollDimensionsFromCache();
+			if (this.fixedScrollingMode && this.scrollableElement) {
+				this.refreshContentHeight();
+				this.updateScrollDimensionsFromCache();
+			}
+		} else {
+			this.currentThinkingValue = next;
 		}
 
 		const extractedTitle = extractTitleFromThinkingContent(raw);
@@ -1765,6 +1793,9 @@ export class ChatThinkingContentPart extends ChatThinkingStyleContentPart implem
 
 	public markAsInactive(): void {
 		this.isActive = false;
+		if (this.wrapper) {
+			this.wrapper.classList.remove('chat-thinking-streaming');
+		}
 		this.domNode.classList.remove('chat-thinking-active');
 		this.domNode.classList.remove('chat-thinking-fade-top', 'chat-thinking-fade-bottom');
 		this.processPendingRemovals();
@@ -2799,18 +2830,18 @@ export class ChatThinkingContentPart extends ChatThinkingStyleContentPart implem
 	}
 
 	protected override setTitle(title: ChatThinkingTitle, omitPrefix?: boolean): void {
-		if (this.isVerboseToolChain || this.streamingCompleted || this.element.isComplete) {
+		if (this.isVerboseToolChain || this.streamingCompleted || ChatThinkingContentPart.isFinishedElement(this.element)) {
 			return;
 		}
 		if (this.isPersistentReasoning) {
-			if (!this.streamingCompleted && !this.element.isComplete) {
+			if (!this.streamingCompleted && !ChatThinkingContentPart.isFinishedElement(this.element)) {
 				this.setShimmerTitle(this.defaultTitle);
 				this.setAriaLabel(this.defaultTitle);
 			}
 			return;
 		}
 		const titleValue = getThinkingTitleValue(title);
-		if (!titleValue || this.element.isComplete) {
+		if (!titleValue || ChatThinkingContentPart.isFinishedElement(this.element)) {
 			return;
 		}
 		this.interruptConversationTitle();
@@ -2926,7 +2957,7 @@ export class ChatThinkingContentPart extends ChatThinkingStyleContentPart implem
 			&& !other.subAgentInvocationId) {
 			return false;
 		}
-		if (_element.isComplete) {
+		if (ChatThinkingContentPart.isFinishedElement(_element)) {
 			return true;
 		}
 
