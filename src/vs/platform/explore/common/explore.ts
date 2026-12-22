@@ -27,6 +27,7 @@ export interface IExploreMainService {
 	readonly onDidChangeStatus: Event<IExploreStatus>;
 	ensureStarted(): Promise<IExploreStatus>;
 	reconnect(): Promise<IExploreStatus>;
+	authenticateExploreView(browserViewId: string): Promise<IExploreStatus>;
 	syncExploreView(browserViewId: string, state: IExploreViewSync): Promise<void>;
 	shutdown(): Promise<void>;
 }

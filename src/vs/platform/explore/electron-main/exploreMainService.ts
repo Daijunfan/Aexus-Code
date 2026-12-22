@@ -4,11 +4,14 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { spawn } from 'child_process';
+import { promises as fs } from 'fs';
 import { createServer } from 'net';
+import { homedir } from 'os';
 import { promisify } from 'util';
 import { raceTimeout } from '../../../base/common/async.js';
 import { Emitter, Event } from '../../../base/common/event.js';
 import { Disposable } from '../../../base/common/lifecycle.js';
+import { join } from '../../../base/common/path.js';
 import { BrowserViewPresentation, BrowserViewStorageScope } from '../../browserView/common/browserView.js';
 import type { IBrowserViewMainService } from '../../browserView/electron-main/browserViewMainService.js';
 import type { ILogService } from '../../log/common/log.js';
@@ -19,7 +22,10 @@ interface ExploreOptions {
 	readonly remotePort?: number;
 	readonly sshExecutable?: string;
 	readonly healthPath?: string;
+	readonly authConfigPath?: string;
 }
+
+const SESSION_COOKIE = 'sm_session';
 
 const delay = promisify(setTimeout);
 const retryDelays = [1000, 2000, 5000, 10000, 10000];
@@ -46,6 +52,7 @@ export class ExploreMainService extends Disposable implements IExploreMainServic
 	readonly onDidChangeStatus = this.changes.event;
 	private readonly remoteHost: string;
 	private readonly remotePort: number;
+	private readonly authConfigPath: string;
 	private localPort?: number;
 	private status: IExploreStatus = { state: 'stopped' };
 	private controller?: AbortController;
@@ -59,6 +66,7 @@ export class ExploreMainService extends Disposable implements IExploreMainServic
 		super();
 		this.remoteHost = options.remoteHost ?? (process.env.AEXUS_EXPLORE_HOST || 'bupt208');
 		this.remotePort = options.remotePort ?? (Number(process.env.AEXUS_EXPLORE_PORT) || 38800);
+		this.authConfigPath = options.authConfigPath ?? (process.env.AEXUS_EXPLORE_AUTH_FILE || join(homedir(), '.config', 'aexus-code', 'explore-auth.json'));
 	}
 
 	#update(status: IExploreStatus): void {
@@ -171,6 +179,88 @@ export class ExploreMainService extends Disposable implements IExploreMainServic
 				}
 			}
 		}
+	}
+
+	async #readAuthCredentials(): Promise<{ handle: string; password: string } | undefined> {
+		let raw: string;
+		try {
+			raw = await fs.readFile(this.authConfigPath, 'utf8');
+		} catch (error) {
+			if (error?.code !== 'ENOENT') {
+				this.logService.warn('[explore] Unable to read Explore auth config', error);
+			}
+			return undefined;
+		}
+		try {
+			const parsed = JSON.parse(raw) as { handle?: unknown; password?: unknown };
+			const handle = typeof parsed?.handle === 'string' ? parsed.handle.trim() : '';
+			const password = typeof parsed?.password === 'string' ? parsed.password : '';
+			return handle && password ? { handle, password } : undefined;
+		} catch (error) {
+			this.logService.warn('[explore] Invalid Explore auth config', error);
+			return undefined;
+		}
+	}
+
+	async authenticateExploreView(browserViewId: string): Promise<IExploreStatus> {
+		const browser = this.browserViews.tryGetBrowserView(browserViewId);
+		if (!browser || browser.presentation !== BrowserViewPresentation.Unlisted || browser.session.storageScope !== BrowserViewStorageScope.Ephemeral) {
+			return { state: 'error', error: 'Missing or invalid Explore view.' };
+		}
+		const status = await this.ensureStarted();
+		const origin = status.url;
+		if (status.state !== 'ready' || !origin) {
+			return status;
+		}
+		const creds = await this.#readAuthCredentials();
+		if (!creds) {
+			return status;
+		}
+		const contents = browser.getWebContentsView().webContents;
+		try {
+			const response = await fetch(`${origin}/api/v1/auth/login`, {
+				method: 'POST',
+				signal: AbortSignal.timeout(5000),
+				redirect: 'error',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify(creds)
+			});
+			const cookieValue = response.headers.get('set-cookie')?.match(/(?:^|,\s*)sm_session=([^;]+)/)?.[1];
+			let bodyToken: string | undefined;
+			if (response.ok) {
+				const data = await response.json().catch(() => undefined) as { token?: unknown } | undefined;
+				bodyToken = typeof data?.token === 'string' ? data.token.trim() : undefined;
+			} else {
+				await response.body?.cancel();
+			}
+			const token = bodyToken || cookieValue;
+			if (!response.ok || !token) {
+				this.logService.warn('[explore] Auto-login failed', response.status);
+				return status;
+			}
+			if (contents.isDestroyed() || this.status.url !== origin) {
+				return status;
+			}
+			await browser.session.electronSession.cookies.set({
+				url: origin,
+				name: SESSION_COOKIE,
+				value: token,
+				path: '/',
+				httpOnly: true,
+				sameSite: 'lax'
+			});
+			if (!contents.getURL().startsWith(origin + '/')) {
+				await contents.loadURL(origin + (this.options.healthPath ?? '/api/v1/healthz'));
+			}
+			if (!contents.isDestroyed() && this.status.url === origin && contents.getURL().startsWith(origin + '/')) {
+				await contents.executeJavaScript(
+					`localStorage.setItem('aexus.auth.token', ${JSON.stringify(token)}); localStorage.setItem('aexus.auth.has_session', '1'); sessionStorage.removeItem('aexus.explicit_logout');`
+				);
+			}
+		} catch (error) {
+			this.logService.warn('[explore] Auto-login failed', error);
+		}
+		return status;
 	}
 
 	async syncExploreView(browserViewId: string, state: IExploreViewSync): Promise<void> {

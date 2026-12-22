@@ -232,9 +232,22 @@ export class ExploreViewHost extends Disposable {
 
 			// Serialize navigation if the tunnel changes ports during an outstanding load.
 			while (this.targetOrigin && !this.closing && (!this.ready || this.origin !== this.targetOrigin)) {
-				this.origin = this.targetOrigin;
+				const targetOrigin = this.targetOrigin;
+				this.origin = undefined;
 				this.ready = false;
 				this.updateVisibility();
+				const auth = await this.tunnel.authenticateExploreView(model.id);
+				if (this.closing || !this.targetOrigin) {
+					return;
+				}
+				if (auth.state !== 'ready') {
+					this.updateStatus(auth);
+					return;
+				}
+				if (this.targetOrigin !== targetOrigin) {
+					continue;
+				}
+				this.origin = targetOrigin;
 				await model.loadURL(`${this.origin}/?embed=1&theme=${this.theme}`);
 				this.ready = !!this.origin;
 			}

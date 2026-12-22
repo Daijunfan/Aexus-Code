@@ -40,13 +40,28 @@ import { ExploreMainService } from '../../electron-main/exploreMainService.js';
 			require('http').createServer((req, res) => {
 				if (req.url === '/ignore-term') process.on('SIGTERM', () => {});
 				if (req.url === '/api/v1/healthz') return res.end('OK');
+				if (req.url === '/api/v1/auth/login' && req.method === 'POST') {
+					let raw = '';
+					req.on('data', chunk => raw += chunk);
+					req.on('end', () => {
+						const body = JSON.parse(raw || '{}');
+						if (body.handle === 'demo' && body.password === 'secret') {
+							res.setHeader('Set-Cookie', 'sm_session=sms_test_token; Path=/; HttpOnly; SameSite=Lax');
+							res.setHeader('Content-Type', 'application/json');
+							return res.end(JSON.stringify({ token: 'sms_test_token' }));
+						}
+						res.statusCode = 401;
+						res.end('Unauthorized');
+					});
+					return;
+				}
 				res.end(JSON.stringify({ pid: process.pid, args }));
 			}).listen(port, '127.0.0.1');
 		`, { mode: 0o700 });
 		service = store.add(new ExploreMainService(
 			upcastPartial<IBrowserViewMainService>({ tryGetBrowserView: id => id === 'explore' ? view : undefined }),
 			store.add(new NullLogService()),
-			{ sshExecutable, remoteHost: 'test-host', remotePort: 39876 }
+			{ sshExecutable, remoteHost: 'test-host', remotePort: 39876, authConfigPath: join(root, 'explore-auth.json') }
 		));
 	});
 
@@ -158,5 +173,45 @@ import { ExploreMainService } from '../../electron-main/exploreMainService.js';
 		assert.deepStrictEqual(setZoomFactor.args, [[1.25], [1]]);
 		assert.match(executeJavaScript.firstCall.args[0], /setTheme.*"dark".*setVisible.*true/);
 		assert.match(executeJavaScript.lastCall.args[0], /setTheme.*"light".*setVisible.*false/);
+	});
+
+	test('authenticateExploreView skips without config and seeds cookie and localStorage when configured', async () => {
+		const { url } = await service.ensureStarted();
+		let currentUrl = 'about:blank';
+		const setCookie = sinon.stub().resolves();
+		const loadURL = sinon.stub().callsFake(async (nextUrl: string) => { currentUrl = nextUrl; });
+		const executeJavaScript = sinon.stub().resolves();
+		view = {
+			presentation: BrowserViewPresentation.Unlisted,
+			session: {
+				storageScope: BrowserViewStorageScope.Ephemeral,
+				electronSession: { cookies: { set: setCookie } }
+			},
+			getWebContentsView: () => ({
+				webContents: {
+					isDestroyed: () => false,
+					getURL: () => currentUrl,
+					loadURL,
+					executeJavaScript
+				}
+			})
+		} as unknown as BrowserView;
+
+		assert.strictEqual((await service.authenticateExploreView('missing')).state, 'error');
+		assert.strictEqual((await service.authenticateExploreView('explore')).state, 'ready');
+		assert.strictEqual(setCookie.callCount, 0);
+
+		await fs.writeFile(join(root, 'explore-auth.json'), JSON.stringify({ handle: 'demo', password: 'secret' }), { mode: 0o600 });
+		assert.strictEqual((await service.authenticateExploreView('explore')).state, 'ready');
+		assert.deepStrictEqual(setCookie.firstCall.args[0], {
+			url,
+			name: 'sm_session',
+			value: 'sms_test_token',
+			path: '/',
+			httpOnly: true,
+			sameSite: 'lax'
+		});
+		assert.deepStrictEqual(loadURL.args, [[url + '/api/v1/healthz']]);
+		assert.match(executeJavaScript.firstCall.args[0], /aexus\.auth\.token.*sms_test_token.*aexus\.auth\.has_session/);
 	});
 });

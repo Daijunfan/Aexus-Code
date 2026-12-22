@@ -184,7 +184,7 @@ suite('Aexus Work view', () => {
 		service.restore();
 		await timeout(0);
 		assert.deepStrictEqual(channels, [EXPLORE_CHANNEL_NAME]);
-		assert.deepStrictEqual(calls, ['ensureStarted', 'about:blank', 'http://127.0.0.1:1234/?embed=1&theme=dark']);
+		assert.deepStrictEqual(calls, ['ensureStarted', 'about:blank', 'authenticateExploreView:work-1', 'http://127.0.0.1:1234/?embed=1&theme=dark']);
 		const check = (work: boolean, explore: boolean) => {
 			assert.strictEqual(AexusWorkViewContext.getValue(context), work);
 			assert.strictEqual(AexusExploreViewContext.getValue(context), explore);
@@ -297,7 +297,7 @@ suite('Aexus Work view', () => {
 		permissions.fire({ origin: 'https://example.org', category: PermissionCategory.Clipboard });
 		external.fire('https://example.org/test');
 		external.fire('command:workbench.action.quit');
-		assert.deepStrictEqual(calls.slice(3), [origin + ':allow', origin + ':deny', 'https://example.org:deny', 'https://example.org/test']);
+		assert.deepStrictEqual(calls.slice(4), [origin + ':allow', origin + ':deny', 'https://example.org:deny', 'https://example.org/test']);
 		const press = () => keys.fire({ code: 'KeyP', key: 'p', keyCode: 80, metaKey: true, shiftKey: true, ctrlKey: false, altKey: false, repeat: false });
 		press();
 		for (const target of [title, root.querySelector('.aexus-explore-status button')!]) {
