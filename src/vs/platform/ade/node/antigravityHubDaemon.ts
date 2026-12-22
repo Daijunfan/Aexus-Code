@@ -49,6 +49,7 @@ const STRIP_CHILD_ENV_KEYS = [
 	'VSCODE_PID',
 	'VSCODE_CODE_CACHE_PATH',
 	'ANTIGRAVITY_SERVER_URL',
+	'ANTIGRAVITY_VSCODE_HOST',
 	'AGY_REQUIRE_AUTHENTICATED_UI_BOOTSTRAP',
 ] as const;
 
@@ -93,6 +94,122 @@ export function probeLoopbackHttp(port: number, timeoutMs = HEALTH_TIMEOUT_MS): 
 			finish(false);
 		});
 		req.on('error', () => finish(false));
+	});
+}
+
+async function readHubCsrfToken(port: number, timeoutMs: number): Promise<string | undefined> {
+	const daemonJsonPath = path.join(os.homedir(), '.gemini', 'antigravity', 'daemon', `hub_${port}.json`);
+	try {
+		const raw = await fs.readFile(daemonJsonPath, 'utf8');
+		const parsed = JSON.parse(raw) as { csrfToken?: unknown; csrf_token?: unknown };
+		const token = typeof parsed.csrfToken === 'string' ? parsed.csrfToken : typeof parsed.csrf_token === 'string' ? parsed.csrf_token : '';
+		if (token) {
+			return token;
+		}
+	} catch { /* fall back to HTML probe */ }
+
+	return new Promise<string | undefined>(resolve => {
+		let settled = false;
+		const finish = (token: string | undefined) => {
+			if (!settled) {
+				settled = true;
+				resolve(token);
+			}
+		};
+		const req = http.get({ hostname: '127.0.0.1', port, path: '/', agent: false, timeout: timeoutMs }, res => {
+			if (res.statusCode !== 200) {
+				res.resume();
+				finish(undefined);
+				return;
+			}
+			let body = '';
+			res.setEncoding('utf8');
+			res.on('data', chunk => {
+				if (body.length < 16384) {
+					body += chunk;
+				}
+			});
+			res.on('end', () => {
+				const match = /"csrfToken":"([^"]+)"/.exec(body);
+				finish(match?.[1]);
+			});
+			res.on('error', () => finish(undefined));
+		});
+		req.on('timeout', () => { req.destroy(); finish(undefined); });
+		req.on('error', () => finish(undefined));
+	});
+}
+
+/**
+ * Probes a running Antigravity hub's GetAuthStatus RPC.
+ * Returns `true` if authenticated, `false` if explicitly unauthenticated (e.g. stale
+ * detached hub that missed a fresh sign-in in the official Antigravity app), or
+ * `undefined` if inconclusive (timeout/network error).
+ */
+export async function probeHubHasValidAuth(port: number, timeoutMs = 2500): Promise<boolean | undefined> {
+	if (!Number.isInteger(port) || port <= 0 || port > 65535) {
+		return undefined;
+	}
+	const csrf = await readHubCsrfToken(port, timeoutMs);
+	if (!csrf) {
+		return undefined;
+	}
+	const payload = '{}';
+	return new Promise<boolean | undefined>(resolve => {
+		let settled = false;
+		const finish = (result: boolean | undefined) => {
+			if (!settled) {
+				settled = true;
+				resolve(result);
+			}
+		};
+		const req = http.request({
+			hostname: '127.0.0.1',
+			port,
+			path: '/exa.language_server_pb.LanguageServerService/GetAuthStatus',
+			method: 'POST',
+			agent: false,
+			timeout: timeoutMs,
+			headers: {
+				'Content-Type': 'application/json',
+				'Content-Length': Buffer.byteLength(payload),
+				'x-codeium-csrf-token': csrf,
+			},
+		}, res => {
+			if (res.statusCode !== 200) {
+				res.resume();
+				finish(undefined);
+				return;
+			}
+			let body = '';
+			res.setEncoding('utf8');
+			res.on('data', chunk => {
+				if (body.length < 32768) {
+					body += chunk;
+				}
+			});
+			res.on('end', () => {
+				try {
+					const parsed = JSON.parse(body) as { authResult?: Record<string, unknown> };
+					const ar = parsed?.authResult;
+					if (!ar || typeof ar !== 'object') {
+						finish(undefined);
+						return;
+					}
+					const valid = ar['hasValidAuth'] === true
+						|| Boolean(ar['unified'])
+						|| (typeof ar['email'] === 'string' && ar['email'].length > 0)
+						|| (typeof ar['apiKey'] === 'string' && ar['apiKey'].length > 0);
+					finish(valid);
+				} catch {
+					finish(undefined);
+				}
+			});
+			res.on('error', () => finish(undefined));
+		});
+		req.on('timeout', () => { req.destroy(); finish(undefined); });
+		req.on('error', () => finish(undefined));
+		req.end(payload);
 	});
 }
 
@@ -236,18 +353,28 @@ export class AntigravityHubDaemonService implements IAntigravityHubDaemonService
 	}
 
 	private async _ensureRunningInternal(baseEnv?: NodeJS.ProcessEnv): Promise<IAntigravityHubState | undefined> {
-		// 1. Fast-path: cached daemon still alive and responding.
+		// 1. Fast-path: cached daemon still alive, responding, and not stuck unauthenticated.
 		if (this._current && isProcessAlive(this._current.pid) && await probeLoopbackHttp(this._current.port, 800)) {
-			return this._current;
+			const authOk = await probeHubHasValidAuth(this._current.port, 2000);
+			if (authOk !== false) {
+				return this._current;
+			}
+			this._logService.warn(`[AntigravityHubDaemon] Cached hub at ${this._current.serverUrl} (pid ${this._current.pid}) is unauthenticated; restarting to reload credentials.`);
+			await this._terminateStaleHub(this._current.pid);
 		}
 		this._current = undefined;
 
-		// 2. Reattach to an existing detached daemon persisted across restarts.
+		// 2. Reattach to an existing detached daemon persisted across restarts (only if authenticated).
 		const persisted = await this._readHealthyPersistedState();
 		if (persisted) {
-			this._current = persisted;
-			this._logService.info(`[AntigravityHubDaemon] Reattached to persistent hub at ${persisted.serverUrl} (pid ${persisted.pid}).`);
-			return persisted;
+			const authOk = await probeHubHasValidAuth(persisted.port, 2500);
+			if (authOk !== false) {
+				this._current = persisted;
+				this._logService.info(`[AntigravityHubDaemon] Reattached to persistent hub at ${persisted.serverUrl} (pid ${persisted.pid}).`);
+				return persisted;
+			}
+			this._logService.warn(`[AntigravityHubDaemon] Persisted hub at ${persisted.serverUrl} (pid ${persisted.pid}) is unauthenticated; restarting fresh hub to pick up current login.`);
+			await this._terminateStaleHub(persisted.pid);
 		}
 
 		// 3. Spawn a new detached agy --hub daemon so sessions survive future hot updates.
@@ -303,6 +430,15 @@ export class AntigravityHubDaemonService implements IAntigravityHubDaemonService
 		}
 	}
 
+	private async _terminateStaleHub(pid: number): Promise<void> {
+		try {
+			process.kill(pid, 'SIGTERM');
+		} catch { /* ignore */ }
+		try {
+			await fs.unlink(this._getStateFilePath());
+		} catch { /* ignore */ }
+	}
+
 	private async _spawnDetachedHub(binaryPath: string, baseEnv?: NodeJS.ProcessEnv): Promise<IAntigravityHubState> {
 		const stateDir = this._getStateDir();
 		mkdirSync(stateDir, { recursive: true, mode: 0o700 });
@@ -317,7 +453,9 @@ export class AntigravityHubDaemonService implements IAntigravityHubDaemonService
 		}
 		childEnv['HOME'] = os.homedir();
 		childEnv['AGY_ENABLE_HUB'] = '1';
-		childEnv['ANTIGRAVITY_VSCODE_HOST'] = '1';
+		// Do NOT set ANTIGRAVITY_VSCODE_HOST=1 for the detached hub: stdout is redirected to
+		// antigravity-hub.log, so letting agy open the system browser natively avoids swallowing
+		// ANTIGRAVITY_OPEN_URL into the log file if interactive sign-in is ever triggered.
 		childEnv['ANTIGRAVITY_AUTH_SUCCESS_APP'] = 'aexus-code';
 		if (isMacintosh && !childEnv['NODE_USE_SYSTEM_CA']) {
 			childEnv['NODE_USE_SYSTEM_CA'] = '1';
