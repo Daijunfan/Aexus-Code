@@ -993,6 +993,10 @@ if (isWeb && mainWindow.location.hostname === '127.0.0.1') {
 
 				const isAgentSessionEditor = (editor: EditorInput): boolean => {
 					if (editor instanceof WebviewInput) {
+						const vt = (editor.viewType || '').toLowerCase();
+						if (vt.includes('preview') || vt.includes('markdown') || vt.includes('diff')) {
+							return false;
+						}
 						return !agentExtensionId || editor.webview.extension?.id.value.toLowerCase() === agentExtensionId;
 					}
 					if (editor.resource?.scheme === 'openai-codex') {
@@ -1016,15 +1020,16 @@ if (isWeb && mainWindow.location.hostname === '127.0.0.1') {
 					return '';
 				};
 
-				const readInlineModelText = async (uri: URI | undefined): Promise<string | undefined> => {
+				const readInlineModel = async (uri: URI | undefined): Promise<{ readonly content: string; readonly languageId?: string } | undefined> => {
 					if (!uri || uri.scheme === 'vscode-remote' || uri.scheme === 'file') {
 						return undefined;
 					}
 					try {
 						const ref = await textModelService.createModelReference(uri);
 						try {
-							const text = ref.object.textEditorModel.getValue();
-							return text.length <= 2 * 1024 * 1024 ? text : undefined;
+							const model = ref.object.textEditorModel;
+							const content = model.getValue();
+							return content.length <= 4 * 1024 * 1024 ? { content, languageId: model.getLanguageId() } : undefined;
 						} finally {
 							ref.dispose();
 						}
@@ -1051,8 +1056,12 @@ if (isWeb && mainWindow.location.hostname === '127.0.0.1') {
 
 				const restorePrimaryOnly = async (openedGroup: IEditorGroup, candidate: EditorInput) => {
 					if (!candidate.isDisposed()) {
+						if (candidate.isDirty()) {
+							await candidate.revert(openedGroup.id, { soft: true }).catch(() => { });
+						}
 						await openedGroup.closeEditor(candidate, { preserveFocus: true }).catch(() => { });
 					}
+					handledEditors.delete(candidate);
 					if (primaryAgentEditor && !primaryAgentEditor.isDisposed()) {
 						const primaryGroup = groups.groups.find(g => g.editors.includes(primaryAgentEditor!)) ?? groups.activeGroup;
 						if (primaryGroup.activeEditor !== primaryAgentEditor) {
@@ -1061,6 +1070,23 @@ if (isWeb && mainWindow.location.hostname === '127.0.0.1') {
 					}
 					hideChrome();
 					enforceSingleChrome();
+				};
+
+				const readEditorSelection = (group: IEditorGroup, candidate: EditorInput): { startLineNumber: number; startColumn: number; endLineNumber: number; endColumn: number } | undefined => {
+					const control = group.activeEditor === candidate ? group.activeEditorPane?.getControl() : undefined;
+					if (!isCodeEditor(control)) {
+						return undefined;
+					}
+					const sel = control.getSelection();
+					if (!sel) {
+						return undefined;
+					}
+					return {
+						startLineNumber: sel.startLineNumber,
+						startColumn: sel.startColumn,
+						endLineNumber: sel.endLineNumber,
+						endColumn: sel.endColumn,
+					};
 				};
 
 				const handleSecondaryEditor = async (group: IEditorGroup, candidate: EditorInput) => {
@@ -1075,17 +1101,19 @@ if (isWeb && mainWindow.location.hostname === '127.0.0.1') {
 						const modUri = candidate.modified.resource;
 						const originalPath = (origUri?.scheme === 'vscode-remote' || origUri?.scheme === 'file') ? origUri.path : '';
 						const modifiedPath = (modUri?.scheme === 'vscode-remote' || modUri?.scheme === 'file') ? modUri.path : '';
-						const [originalContent, modifiedContent] = await Promise.all([
-							originalPath ? Promise.resolve(undefined) : readInlineModelText(origUri),
-							modifiedPath ? Promise.resolve(undefined) : readInlineModelText(modUri),
+						const [originalInline, modifiedInline] = await Promise.all([
+							originalPath ? Promise.resolve(undefined) : readInlineModel(origUri),
+							modifiedPath ? Promise.resolve(undefined) : readInlineModel(modUri),
 						]);
-						if (originalPath || modifiedPath || originalContent !== undefined || modifiedContent !== undefined) {
+						if (originalPath || modifiedPath || originalInline !== undefined || modifiedInline !== undefined) {
 							const data = await postToHost({
 								kind: 'diff',
 								originalPath,
 								modifiedPath,
-								originalContent,
-								modifiedContent,
+								originalContent: originalInline?.content,
+								originalLanguageId: originalInline?.languageId,
+								modifiedContent: modifiedInline?.content,
+								modifiedLanguageId: modifiedInline?.languageId,
 								label: candidate.getName(),
 							});
 							if (data?.opened) {
@@ -1132,24 +1160,44 @@ if (isWeb && mainWindow.location.hostname === '127.0.0.1') {
 					if (res && (res.scheme === 'vscode-remote' || res.scheme === 'file') && res.path) {
 						// Yield briefly so showTextDocument's target line/selection finishes applying.
 						await new Promise(resolve => mainWindow.setTimeout(resolve, 40));
-						let selection: { startLineNumber: number; startColumn: number; endLineNumber: number; endColumn: number } | undefined;
-						const control = group.activeEditor === candidate ? group.activeEditorPane?.getControl() : undefined;
-						if (isCodeEditor(control)) {
-							const sel = control.getSelection();
-							if (sel) {
-								selection = {
-									startLineNumber: sel.startLineNumber,
-									startColumn: sel.startColumn,
-									endLineNumber: sel.endLineNumber,
-									endColumn: sel.endColumn,
-								};
-							}
-						}
+						const selection = readEditorSelection(group, candidate);
 						const data = await postToHost({
 							kind: 'file',
 							filePath: res.path,
 							selection,
 							label: candidate.getName(),
+						});
+						if (data?.opened) {
+							await restorePrimaryOnly(group, candidate);
+							return;
+						}
+					}
+
+					// 4. Virtual / read-only / untitled / tool-output text documents (e.g. Claude Code
+					//    "Bash tool output (...)", git virtual docs, untitled outputs) -> forward to outer Aexus Code.
+					await new Promise(resolve => mainWindow.setTimeout(resolve, 50));
+					let virtualDoc = await readInlineModel(res);
+					if (!virtualDoc) {
+						const control = group.activeEditor === candidate ? group.activeEditorPane?.getControl() : undefined;
+						if (isCodeEditor(control)) {
+							const model = control.getModel();
+							if (model) {
+								const content = model.getValue();
+								if (content.length <= 4 * 1024 * 1024) {
+									virtualDoc = { content, languageId: model.getLanguageId() };
+								}
+							}
+						}
+					}
+					if (virtualDoc) {
+						const selection = readEditorSelection(group, candidate);
+						const data = await postToHost({
+							kind: 'virtualFile',
+							content: virtualDoc.content,
+							languageId: virtualDoc.languageId,
+							label: candidate.getName(),
+							resourceKey: res?.toString() || candidate.getName(),
+							selection,
 						});
 						if (data?.opened) {
 							await restorePrimaryOnly(group, candidate);

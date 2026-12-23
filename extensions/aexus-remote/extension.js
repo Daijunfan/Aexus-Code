@@ -161,16 +161,34 @@ function startAssets(root, host, handle) {
 					return;
 				}
 
+				if (kind === 'virtualFile') {
+					const content = typeof body.content === 'string' ? body.content : undefined;
+					if (content === undefined) { res.end(JSON.stringify({ opened: false })); return; }
+					await vscode.commands.executeCommand('_aexus.openRemoteVirtualFileInHost', {
+						alias: remote.alias,
+						content,
+						languageId: typeof body.languageId === 'string' ? body.languageId : undefined,
+						label: typeof body.label === 'string' ? body.label : 'Remote Output',
+						resourceKey: typeof body.resourceKey === 'string' ? body.resourceKey : undefined,
+						selection: body.selection,
+					});
+					res.end(JSON.stringify({ opened: true }));
+					return;
+				}
+
 				if (kind === 'diff') {
 					const originalPath = typeof body.originalPath === 'string' ? body.originalPath : '';
 					const modifiedPath = typeof body.modifiedPath === 'string' ? body.modifiedPath : '';
 					const originalUri = originalPath ? vscode.Uri.from({ scheme: 'aexus-ssh', authority: remote.alias, path: originalPath }) : undefined;
 					const modifiedUri = modifiedPath ? vscode.Uri.from({ scheme: 'aexus-ssh', authority: remote.alias, path: modifiedPath }) : undefined;
 					await vscode.commands.executeCommand('_aexus.openRemoteDiffInHost', {
+						alias: remote.alias,
 						originalUri,
 						modifiedUri,
 						originalContent: typeof body.originalContent === 'string' ? body.originalContent : undefined,
+						originalLanguageId: typeof body.originalLanguageId === 'string' ? body.originalLanguageId : undefined,
 						modifiedContent: typeof body.modifiedContent === 'string' ? body.modifiedContent : undefined,
+						modifiedLanguageId: typeof body.modifiedLanguageId === 'string' ? body.modifiedLanguageId : undefined,
 						label: typeof body.label === 'string' ? body.label : undefined,
 					});
 					res.end(JSON.stringify({ opened: true }));

@@ -10,6 +10,9 @@ import { Codicon } from '../../../../base/common/codicons.js';
 import { Disposable, DisposableStore, IReference, ReferenceCollection, toDisposable } from '../../../../base/common/lifecycle.js';
 import { URI } from '../../../../base/common/uri.js';
 import { generateUuid } from '../../../../base/common/uuid.js';
+import { ILanguageService } from '../../../../editor/common/languages/language.js';
+import { IModelService } from '../../../../editor/common/services/model.js';
+import { ITextModelService } from '../../../../editor/common/services/resolverService.js';
 import { localize, localize2 } from '../../../../nls.js';
 import { Action2, MenuId, registerAction2 } from '../../../../platform/actions/common/actions.js';
 import { BrowserViewStorageScope } from '../../../../platform/browserView/common/browserView.js';
@@ -846,20 +849,154 @@ CommandsRegistry.registerCommand('_aexus.openRemoteFileInHost', async (
 	});
 });
 
+const REMOTE_VIRTUAL_SCHEME = 'aexus-remote-virtual';
+const MAX_REMOTE_VIRTUAL_DOCS = 64;
+const remoteVirtualDocs = new Map<string, { readonly content: string; readonly languageId?: string }>();
+let remoteVirtualProviderRegistered = false;
+
+function hashVirtualKey(raw: string): string {
+	let h = 2166136261;
+	for (let i = 0; i < raw.length; i++) {
+		h ^= raw.charCodeAt(i);
+		h = Math.imul(h, 16777619);
+	}
+	return (h >>> 0).toString(36);
+}
+
+function registerRemoteVirtualDoc(
+	accessor: ServicesAccessor,
+	opts: { readonly alias?: string; readonly label?: string; readonly resourceKey?: string; readonly content: string; readonly languageId?: string },
+): URI {
+	const textModelService = accessor.get(ITextModelService);
+	const modelService = accessor.get(IModelService);
+	const languageService = accessor.get(ILanguageService);
+
+	if (!remoteVirtualProviderRegistered) {
+		remoteVirtualProviderRegistered = true;
+		textModelService.registerTextModelContentProvider(REMOTE_VIRTUAL_SCHEME, {
+			provideTextContent: async (resource: URI) => {
+				const entry = remoteVirtualDocs.get(resource.toString());
+				if (!entry) {
+					return null;
+				}
+				const existing = modelService.getModel(resource);
+				const lang = entry.languageId ? languageService.createById(entry.languageId) : null;
+				if (existing) {
+					if (existing.getValue() !== entry.content) {
+						existing.setValue(entry.content);
+					}
+					if (lang) {
+						existing.setLanguage(lang.languageId);
+					}
+					return existing;
+				}
+				return modelService.createModel(entry.content, lang, resource);
+			},
+		});
+	}
+
+	const safeAlias = (opts.alias || 'remote').replace(/[^a-zA-Z0-9._-]/g, '_') || 'remote';
+	const safeLabel = (opts.label || 'Remote Output').replace(/[\\/?#\r\n]+/g, ' ').trim() || 'Remote Output';
+	const query = hashVirtualKey(opts.resourceKey || `${safeAlias}:${safeLabel}:${opts.content.slice(0, 256)}`);
+	const uri = URI.from({ scheme: REMOTE_VIRTUAL_SCHEME, authority: safeAlias, path: '/' + safeLabel, query });
+	const key = uri.toString();
+	if (remoteVirtualDocs.has(key)) {
+		remoteVirtualDocs.delete(key);
+	}
+	remoteVirtualDocs.set(key, { content: opts.content, languageId: opts.languageId });
+	while (remoteVirtualDocs.size > MAX_REMOTE_VIRTUAL_DOCS) {
+		const oldest = remoteVirtualDocs.keys().next().value;
+		if (oldest) {
+			remoteVirtualDocs.delete(oldest);
+		}
+	}
+	const existing = modelService.getModel(uri);
+	if (existing) {
+		if (existing.getValue() !== opts.content) {
+			existing.setValue(opts.content);
+		}
+		if (opts.languageId) {
+			const lang = languageService.createById(opts.languageId);
+			existing.setLanguage(lang.languageId);
+		}
+	}
+	return uri;
+}
+
+CommandsRegistry.registerCommand('_aexus.openRemoteVirtualFileInHost', async (
+	accessor,
+	payload?: {
+		readonly alias?: string;
+		readonly content?: string;
+		readonly languageId?: string;
+		readonly label?: string;
+		readonly resourceKey?: string;
+		readonly selection?: { readonly startLineNumber: number; readonly startColumn: number; readonly endLineNumber?: number; readonly endColumn?: number };
+	},
+) => {
+	if (!payload || typeof payload.content !== 'string') { return; }
+	const resource = registerRemoteVirtualDoc(accessor, {
+		alias: payload.alias,
+		label: payload.label,
+		resourceKey: payload.resourceKey,
+		content: payload.content,
+		languageId: payload.languageId,
+	});
+	const editors = accessor.get(IEditorService);
+	const selection = payload.selection;
+	await editors.openEditor({
+		resource,
+		label: payload.label,
+		options: {
+			pinned: true,
+			revealIfOpened: true,
+			selection: selection && typeof selection.startLineNumber === 'number' ? {
+				startLineNumber: selection.startLineNumber,
+				startColumn: selection.startColumn || 1,
+				endLineNumber: selection.endLineNumber,
+				endColumn: selection.endColumn,
+			} : undefined,
+		},
+	});
+});
+
 CommandsRegistry.registerCommand('_aexus.openRemoteDiffInHost', async (
 	accessor,
 	payload?: {
+		readonly alias?: string;
 		readonly originalUri?: URI;
 		readonly modifiedUri?: URI;
 		readonly originalContent?: string;
+		readonly originalLanguageId?: string;
 		readonly modifiedContent?: string;
+		readonly modifiedLanguageId?: string;
 		readonly label?: string;
 	},
 ) => {
 	if (!payload) { return; }
 	const editors = accessor.get(IEditorService);
-	const originalUri = payload.originalUri ? URI.revive(payload.originalUri) : undefined;
-	const modifiedUri = payload.modifiedUri ? URI.revive(payload.modifiedUri) : undefined;
+	const originalUri = payload.originalUri
+		? URI.revive(payload.originalUri)
+		: (typeof payload.originalContent === 'string'
+			? registerRemoteVirtualDoc(accessor, {
+				alias: payload.alias,
+				label: `${payload.label || 'Diff'} (original)`,
+				resourceKey: `diff-orig:${payload.label || ''}:${payload.originalContent.slice(0, 256)}`,
+				content: payload.originalContent,
+				languageId: payload.originalLanguageId,
+			})
+			: undefined);
+	const modifiedUri = payload.modifiedUri
+		? URI.revive(payload.modifiedUri)
+		: (typeof payload.modifiedContent === 'string'
+			? registerRemoteVirtualDoc(accessor, {
+				alias: payload.alias,
+				label: `${payload.label || 'Diff'} (modified)`,
+				resourceKey: `diff-mod:${payload.label || ''}:${payload.modifiedContent.slice(0, 256)}`,
+				content: payload.modifiedContent,
+				languageId: payload.modifiedLanguageId,
+			})
+			: undefined);
 	if (originalUri && modifiedUri) {
 		await editors.openEditor({
 			original: { resource: originalUri },
@@ -869,17 +1006,8 @@ CommandsRegistry.registerCommand('_aexus.openRemoteDiffInHost', async (
 		});
 		return;
 	}
-	if (modifiedUri && typeof payload.originalContent === 'string') {
-		await editors.openEditor({
-			original: { contents: payload.originalContent, resource: undefined },
-			modified: { resource: modifiedUri },
-			label: payload.label,
-			options: { pinned: true, revealIfOpened: true },
-		});
-		return;
-	}
 	const fallback = modifiedUri ?? originalUri;
 	if (fallback) {
-		await editors.openEditor({ resource: fallback, options: { pinned: true, revealIfOpened: true } });
+		await editors.openEditor({ resource: fallback, label: payload.label, options: { pinned: true, revealIfOpened: true } });
 	}
 });
