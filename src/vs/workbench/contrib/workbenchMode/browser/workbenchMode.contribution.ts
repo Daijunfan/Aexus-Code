@@ -34,7 +34,7 @@ import { isDark } from '../../../../platform/theme/common/theme.js';
 import { IThemeService } from '../../../../platform/theme/common/themeService.js';
 import { AEXUS_TOGGLE_COLOR_THEME_COMMAND_ID, createAexusThemeToggleIconSvg } from '../../../browser/parts/titlebar/aexusThemeToggle.js';
 import { AexusBuildViewContext } from '../../../services/workView/common/workView.js';
-import { DEFAULT_AUXILIARYBAR_WIDTH } from '../../../browser/parts/auxiliarybar/auxiliaryBarPart.js';
+import { MIN_AUXILIARYBAR_WIDTH } from '../../../browser/parts/auxiliarybar/auxiliaryBarPart.js';
 import { ViewPaneContainer } from '../../../browser/parts/views/viewPaneContainer.js';
 import { adeBi } from '../../ade/common/adeLocalization.js';
 import { TitleBarLeadingActionsGroup } from '../../../browser/parts/titlebar/titlebarActions.js';
@@ -106,13 +106,13 @@ export function isModeSpecificEditor(editor: { readonly resource?: URI; readonly
 export function isAdeOwnedEditor(editor: { readonly typeId?: string; readonly resource?: URI }): boolean {
 	return editor.typeId === 'workbench.input.adeCloudHosts';
 }
-export const IDE_AUXILIARY_BAR_CRAMPED_WIDTH = DEFAULT_AUXILIARYBAR_WIDTH;
-export const IDE_AUXILIARY_BAR_TARGET_WIDTH = DEFAULT_AUXILIARYBAR_WIDTH;
+export const IDE_AUXILIARY_BAR_CRAMPED_WIDTH = MIN_AUXILIARYBAR_WIDTH;
+export const IDE_AUXILIARY_BAR_TARGET_WIDTH = MIN_AUXILIARYBAR_WIDTH;
 const IDE_AUXILIARY_BAR_MAX_WINDOW_RATIO = 0.45;
 
 /**
- * Expands a cramped right AuxiliaryBar below the default minimum width (320px, e.g. from legacy
- * saved workspace state) up to 320px (clamped to <= 45% of window width) while preserving wider widths.
+ * Expands an unusable right AuxiliaryBar below the minimum width (170px, e.g. from corrupt
+ * saved workspace state) up to 170px (clamped to <= 45% of window width) while preserving all user-dragged widths >= 170px.
  */
 export function ensureComfortableIdeAuxiliaryBarWidth(layoutService: IWorkbenchLayoutService): boolean {
 	if (typeof layoutService.getSize !== 'function' || typeof layoutService.resizePart !== 'function') {
@@ -1306,13 +1306,19 @@ registerAction2(class ShowPluginsAction extends Action2 {
 		const themeIcon = createAexusThemeToggleIconSvg(dark);
 		themeIcon.setAttribute('stroke', dark ? '#fcd34d' : '#4338ca');
 		const icon = URI.parse('data:image/svg+xml;base64,' + btoa(new XMLSerializer().serializeToString(themeIcon)));
-		type WorkspacePick = IQuickPickItem & ({ actionId: 'toggleTheme' } | { actionId: 'manageCloudHosts' });
+		type WorkspacePick = IQuickPickItem & ({ actionId: 'toggleTheme' } | { actionId: 'manageCloudHosts' } | { actionId: 'manageEngines' });
 		const pick = await quickInputService.pick<WorkspacePick | typeof picks[number]>([
 			{
 				actionId: 'toggleTheme',
 				iconPath: { dark: icon },
 				label: dark ? localize('switchToLight', "Switch to Light Theme") : localize('switchToDark', "Switch to Dark Theme"),
 				description: theme.label,
+			},
+			{
+				actionId: 'manageEngines',
+				iconClass: ThemeIcon.asClassName(Codicon.sparkle),
+				label: localize('manageEngines', "Manage Engines..."),
+				description: localize('manageEnginesDetail', "Add or Remove Coding Agent Engines"),
 			},
 			{
 				actionId: 'manageCloudHosts',
@@ -1331,6 +1337,10 @@ registerAction2(class ShowPluginsAction extends Action2 {
 		if (pick) {
 			if (pick.actionId === 'toggleTheme') {
 				await commands.executeCommand(AEXUS_TOGGLE_COLOR_THEME_COMMAND_ID);
+				return;
+			}
+			if (pick.actionId === 'manageEngines') {
+				await commands.executeCommand('workbench.action.ade.manageEngines');
 				return;
 			}
 			if (pick.actionId === 'manageCloudHosts') {

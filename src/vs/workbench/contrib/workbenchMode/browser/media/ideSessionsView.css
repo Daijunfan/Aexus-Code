@@ -923,6 +923,18 @@
 	}
 }
 
+.monaco-workbench .aexus-ide-filter-chip.aexus-ide-manage-engines-chip {
+	flex: 0 0 auto;
+	min-width: 22px;
+	max-width: 28px;
+	padding-inline: 5px;
+	justify-content: center;
+	color: var(--vscode-descriptionForeground);
+}
+.monaco-workbench .aexus-ide-filter-chip.aexus-ide-manage-engines-chip .codicon {
+	font-size: 12px;
+}
+
 /* The containing field already draws its focus ring. */
 .monaco-workbench .aexus-ide-search-wrap input.aexus-ide-search-input:focus {
 	outline: none;

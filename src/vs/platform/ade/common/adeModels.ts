@@ -18,6 +18,58 @@ export const ADE_REGISTERED_ENGINES = [
 
 export type AdeEngineId = (typeof ADE_REGISTERED_ENGINES)[number];
 
+export const ADE_ENABLED_ENGINES_CONFIG_KEY = 'aexus.ade.enabledEngines';
+
+export const DEFAULT_ENABLED_ADE_ENGINES: readonly AdeEngineId[] = [
+	'codex',
+	'antigravity',
+	'claude',
+];
+
+export const ADE_ENGINE_DISPLAY_NAMES: Readonly<Record<AdeEngineId, string>> = {
+	codex: 'Codex',
+	antigravity: 'Antigravity',
+	claude: 'Claude Code',
+	opencode: 'OpenCode',
+	kilo: 'Kilo Code',
+	cline: 'Cline',
+	dsh: 'DeepSeek Harness',
+	pi: 'Pi',
+};
+
+export function normalizeShortAdeEngineIdOrUndefined(raw: string): AdeEngineId | undefined {
+	const trimmed = raw.trim().toLowerCase().replace(/^aexus-/, '');
+	if (trimmed === 'claude-code' || trimmed === 'claudecode') {
+		return 'claude';
+	}
+	return (ADE_REGISTERED_ENGINES as readonly string[]).includes(trimmed) ? (trimmed as AdeEngineId) : undefined;
+}
+
+export function normalizeEnabledAdeEngines(raw: unknown): readonly AdeEngineId[] {
+	if (!Array.isArray(raw)) {
+		return DEFAULT_ENABLED_ADE_ENGINES;
+	}
+	const seen = new Set<AdeEngineId>();
+	const out: AdeEngineId[] = [];
+	for (const entry of raw) {
+		if (typeof entry !== 'string') { continue; }
+		const id = normalizeShortAdeEngineIdOrUndefined(entry);
+		if (id && !seen.has(id)) {
+			seen.add(id);
+			out.push(id);
+		}
+	}
+	return out.length > 0 ? out : DEFAULT_ENABLED_ADE_ENGINES;
+}
+
+export function isAdeEngineEnabled(engineId: string, enabled: readonly AdeEngineId[]): boolean {
+	const shortId = normalizeShortAdeEngineIdOrUndefined(engineId);
+	if (!shortId) {
+		return true;
+	}
+	return enabled.includes(shortId);
+}
+
 export const ADE_ENGINE_EXTENSIONS: Readonly<Record<AdeEngineId, string>> = {
 	codex: 'openai.chatgpt',
 	antigravity: 'google.google-antigravity',

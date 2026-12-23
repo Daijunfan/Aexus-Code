@@ -2167,6 +2167,7 @@ export abstract class Layout extends Disposable implements IWorkbenchLayoutServi
 	}
 
 	private inMaximizedAuxiliaryBarTransition = false;
+	private rememberedAuxiliaryBarWidth: number | undefined;
 
 	isAuxiliaryBarMaximized(): boolean {
 		return this.stateModel.getRuntimeValue(LayoutStateKeys.AUXILIARYBAR_WAS_LAST_MAXIMIZED);
@@ -2292,6 +2293,15 @@ export abstract class Layout extends Disposable implements IWorkbenchLayoutServi
 			return; // return: leaving maximised auxiliary bar made this part hidden
 		}
 
+		// Remember the exact user-dragged width before collapsing so expanding restores it faithfully.
+		if (hidden && this.isVisible(Parts.AUXILIARYBAR_PART) && !this.isAuxiliaryBarMaximized()) {
+			const currentWidth = this.workbenchGrid.getViewSize(this.auxiliaryBarPartView).width;
+			if (Number.isFinite(currentWidth) && currentWidth >= this.auxiliaryBarPartView.minimumWidth) {
+				this.rememberedAuxiliaryBarWidth = currentWidth;
+				this.stateModel.setInitializationValue(LayoutStateKeys.AUXILIARYBAR_SIZE, currentWidth);
+			}
+		}
+
 		this.stateModel.setRuntimeValue(LayoutStateKeys.AUXILIARYBAR_HIDDEN, hidden);
 
 		// Adjust CSS
@@ -2303,6 +2313,23 @@ export abstract class Layout extends Disposable implements IWorkbenchLayoutServi
 
 		// Propagate to grid
 		this.workbenchGrid.setViewVisible(this.auxiliaryBarPartView, !hidden);
+
+		// Restore the last remembered width when expanding (unless maximized).
+		if (!hidden && !this.isAuxiliaryBarMaximized()) {
+			const savedWidth = this.rememberedAuxiliaryBarWidth
+				?? this.stateModel.getInitializationValue(LayoutStateKeys.AUXILIARYBAR_SIZE);
+			if (typeof savedWidth === 'number' && Number.isFinite(savedWidth) && savedWidth >= this.auxiliaryBarPartView.minimumWidth) {
+				const maxAllowed = Math.max(this.auxiliaryBarPartView.minimumWidth, this.mainContainerDimension.width - 260);
+				const targetWidth = Math.min(savedWidth, maxAllowed);
+				const viewSize = this.workbenchGrid.getViewSize(this.auxiliaryBarPartView);
+				if (Math.abs(viewSize.width - targetWidth) >= 1) {
+					this.workbenchGrid.resizeView(this.auxiliaryBarPartView, {
+						width: targetWidth,
+						height: viewSize.height
+					});
+				}
+			}
+		}
 
 		// If auxiliary bar becomes hidden, also hide the current active pane composite if any
 		if (hidden && this.paneCompositeService.getActivePaneComposite(ViewContainerLocation.AuxiliaryBar)) {

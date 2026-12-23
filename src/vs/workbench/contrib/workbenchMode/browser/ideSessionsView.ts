@@ -28,7 +28,7 @@ import {
 	isCloudProjectUri,
 	resolveAdeOsIconKind,
 } from '../../../../platform/ade/common/adeCloudHosts.js';
-import { ADE_REGISTERED_ENGINES } from '../../../../platform/ade/common/adeModels.js';
+import { ADE_REGISTERED_ENGINES, isAdeEngineEnabled } from '../../../../platform/ade/common/adeModels.js';
 import { CommandsRegistry, ICommandService } from '../../../../platform/commands/common/commands.js';
 import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
 import { IContextKeyService } from '../../../../platform/contextkey/common/contextkey.js';
@@ -864,6 +864,9 @@ export class IdeSessionsViewPane extends ViewPane {
 		this.loadEngineOrderFromStorage();
 		this.loadSessionOrderFromStorage();
 		this.loadCustomSessionTitlesFromStorage();
+		if (this.sessionsService?.onDidChangeEngines) {
+			this._register(Event.debounce(this.sessionsService.onDidChangeEngines, () => undefined, 50)(() => { void this.refreshSessions(false); }));
+		}
 		if (this.sessionsService?.onDidChangeSessions) {
 			this._register(Event.debounce(this.sessionsService.onDidChangeSessions, () => undefined, 50)(() => this.refreshSessionCatalog()));
 		}
@@ -2352,17 +2355,20 @@ export class IdeSessionsViewPane extends ViewPane {
 		const swrHit = !forceRefresh ? this.projectSwrCache.get(projectKey) : undefined;
 		const fallbackHostEngines = isRemote ? this.cachedEnginesByCloudAuthority.get(project.uri.authority.toLowerCase()) : undefined;
 
+		const enabledEngines = this.sessionsService?.getEnabledEngines?.();
+		const filterEngine = (id: string) => !enabledEngines || isAdeEngineEnabled(id, enabledEngines);
 		if (swrHit) {
 			// 0ms instant SWR render: show cached engines + sessions immediately while revalidating silently in the background.
-			this.discoveredEngines = swrHit.engines;
-			this.allSessions = swrHit.sessions;
+			this.discoveredEngines = swrHit.engines.filter(e => filterEngine(e.id));
+			this.allSessions = swrHit.sessions.filter(s => filterEngine(s.engineId));
 			this.listError = undefined;
 			this.isLoadingList = false;
 			this.renderEngineFilters();
 			this.renderSessionList();
 		} else {
 			this.allSessions = [];
-			this.discoveredEngines = (fallbackHostEngines && fallbackHostEngines.length > 0) ? fallbackHostEngines : [];
+			const filteredFallback = fallbackHostEngines?.filter(e => filterEngine(e.id));
+			this.discoveredEngines = (filteredFallback && filteredFallback.length > 0) ? filteredFallback : [];
 			this.isLoadingList = true;
 			this.listError = undefined;
 			this.renderEngineFilters();
@@ -2870,6 +2876,35 @@ export class IdeSessionsViewPane extends ViewPane {
 				this.renderEngineFilters(true);
 				this.renderSessionList();
 			}));
+			if (id !== IDE_ENGINE_FILTER_ALL_ID) {
+				this.filterDisposables.add(addDisposableListener(chip, EventType.CONTEXT_MENU, (e: MouseEvent) => {
+					e.preventDefault();
+					e.stopPropagation();
+					const shortId = normalizeAdeShortEngineId(id);
+					const currentEnabled = this.sessionsService?.getEnabledEngines?.() ?? [];
+					const canRemove = Boolean(this.sessionsService?.setEnabledEngines) && currentEnabled.length > 1;
+					this.contextMenuService.showContextMenu({
+						getAnchor: () => ({ x: e.clientX, y: e.clientY }),
+						getActions: () => [
+							...(canRemove ? [toAction({
+								id: 'aexus.ide.removeEngine',
+								label: adeBi(`Remove ${label}`, `移除 ${label}`),
+								run: async () => {
+									const next = currentEnabled.filter(eng => eng !== shortId);
+									if (next.length > 0) {
+										await this.sessionsService?.setEnabledEngines?.(next);
+									}
+								},
+							})] : []),
+							toAction({
+								id: 'aexus.ide.manageEngines',
+								label: adeBi('Manage Engines…', '添加 / 移除引擎…'),
+								run: () => this.commandService.executeCommand('workbench.action.ade.manageEngines'),
+							}),
+						],
+					});
+				}));
+			}
 			if (focusActive && isActive) { chip.focus({ preventScroll: true }); }
 
 			if (isDraggable) {
@@ -2879,10 +2914,22 @@ export class IdeSessionsViewPane extends ViewPane {
 			}
 		};
 
+		if (this.activeEngineFilter !== IDE_ENGINE_FILTER_ALL_ID && !orderedPills.some(p => p.id === this.activeEngineFilter)) {
+			this.activeEngineFilter = IDE_ENGINE_FILTER_ALL_ID;
+		}
 		const canReorder = orderedPills.length > 1;
 		for (const pill of orderedPills) {
 			addChip(pill.id, pill.label, pill.count, pill.icon, canReorder);
 		}
+		const manageBtn = append(container, $('button.aexus-ide-filter-chip.aexus-ide-manage-engines-chip', {
+			type: 'button',
+			title: adeBi('Add or Remove Engines…', '添加 / 移除引擎…'),
+			'aria-label': adeBi('Add or Remove Engines', '添加或移除引擎'),
+		})) as HTMLButtonElement;
+		append(manageBtn, $('span.codicon.codicon-add', { 'aria-hidden': 'true' }));
+		this.filterDisposables.add(addDisposableListener(manageBtn, EventType.CLICK, () => {
+			void this.commandService.executeCommand('workbench.action.ade.manageEngines');
+		}));
 		container.scrollLeft = prevScrollLeft;
 	}
 

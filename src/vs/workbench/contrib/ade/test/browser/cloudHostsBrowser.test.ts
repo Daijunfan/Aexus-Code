@@ -1948,7 +1948,7 @@ suite('AdeProjectsService cloud host alias migration', () => {
 });
 
 suite('AdeSessionsService cloud engine probing', () => {
-	ensureNoDisposablesAreLeakedInTestSuite();
+	const disposables = ensureNoDisposablesAreLeakedInTestSuite();
 
 	const cloudProject = cloudUri('cloud-host', '/srv/cloud-app');
 
@@ -1984,7 +1984,8 @@ suite('AdeSessionsService cloud engine probing', () => {
 		const themeService = upcastPartial<IThemeService>({
 			getColorTheme: () => upcastPartial<IColorTheme>({ type: ColorScheme.DARK }),
 		});
-		const service = new AdeSessionsService(sessions, commands, extensions, upcastPartial<IUriIdentityService>({}), themeService, upcastPartial<IEditorService>({ editors: [], getEditors: () => [], onDidVisibleEditorsChange: Event.None }), new TestInstantiationService());
+		const instantiation = disposables.add(new TestInstantiationService());
+		const service = disposables.add(new AdeSessionsService(sessions, commands, extensions, upcastPartial<IUriIdentityService>({}), themeService, upcastPartial<IEditorService>({ editors: [], getEditors: () => [], onDidVisibleEditorsChange: Event.None, onDidActiveEditorChange: Event.None }), instantiation, new TestConfigurationService()));
 		return { service, commandCalls };
 	}
 

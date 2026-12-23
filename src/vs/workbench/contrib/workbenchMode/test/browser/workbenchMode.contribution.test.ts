@@ -151,8 +151,8 @@ suite('Installed plugin picker', () => {
 	test('shows workspace actions first and does nothing on Escape', async () => {
 		const subject = setup([extension('test.panel')]);
 		await subject.run();
-		assert.deepStrictEqual(subject.items.map(item => item.label), ['Switch to Light Theme', 'Manage Cloud Hosts', 'Plugins', 'test.panel']);
-		assert.strictEqual(subject.items[2].type, 'separator');
+		assert.deepStrictEqual(subject.items.map(item => item.label), ['Switch to Light Theme', 'Manage Engines...', 'Manage Cloud Hosts', 'Plugins', 'test.panel']);
+		assert.strictEqual(subject.items[3].type, 'separator');
 		assert.deepStrictEqual(subject.commands, []);
 	});
 
@@ -162,6 +162,12 @@ suite('Installed plugin picker', () => {
 		await theme.run();
 		assert.deepStrictEqual(theme.commands, ['aexus.toggleColorTheme']);
 		assert.strictEqual(theme.work.get(), true);
+
+		const engines = setup([], 'manageEngines');
+		engines.work.set(true);
+		await engines.run();
+		assert.deepStrictEqual(engines.commands, ['workbench.action.ade.manageEngines']);
+		assert.strictEqual(engines.work.get(), true);
 
 		const hosts = setup([], 'manageCloudHosts');
 		hosts.work.set(true);

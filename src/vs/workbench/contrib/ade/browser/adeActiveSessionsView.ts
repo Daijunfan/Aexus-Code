@@ -878,7 +878,12 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 			else { shell.style.removeProperty('--ade-secretary-engine'); }
 		};
 		syncBadge();
-		if (this.adeSessions) { this._register(this.adeSessions.onDidChangeEngines(syncBadge)); }
+		if (this.adeSessions) {
+			this._register(this.adeSessions.onDidChangeEngines(() => {
+				syncBadge();
+				void this.refreshAll(false);
+			}));
+		}
 		if (this.storageService) { this._register(this.storageService.onDidChangeValue(StorageScope.PROFILE, 'aexus.ade.secretary.engine', this._store)(syncBadge)); }
 		this._register(addDisposableListener(this.sessionsButton, EventType.CLICK, () => this.showSessions()));
 		this._register(addDisposableListener(this.secretaryButton, EventType.CLICK, () => {
@@ -922,6 +927,16 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 		this.openCategoryBtn.onclick = () => {
 			if (typeof this.activeFilter !== 'string') { void this.openCategory(this.activeFilter); }
 		};
+
+		const manageEnginesBtn = append(hostsActions, $('button.ade-as-bar-btn', {
+			type: 'button',
+			title: adeBi('Manage Engines…', '添加 / 移除引擎…'),
+			'aria-label': adeBi('Manage Engines', '管理引擎'),
+		})) as HTMLButtonElement;
+		append(manageEnginesBtn, $('span.codicon.codicon-extensions'));
+		this._register(addDisposableListener(manageEnginesBtn, EventType.CLICK, () => {
+			void this.commandService.executeCommand('workbench.action.ade.manageEngines');
+		}));
 
 		const refreshBtn = append(hostsActions, $('button.ade-as-bar-btn', {
 			type: 'button',

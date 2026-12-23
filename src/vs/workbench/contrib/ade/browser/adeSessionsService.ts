@@ -13,8 +13,15 @@ import { ThemeIcon } from '../../../../base/common/themables.js';
 import { URI } from '../../../../base/common/uri.js';
 import { localize } from '../../../../nls.js';
 import { AEXUS_SSH_SCHEME } from '../../../../platform/ade/common/adeCloudHosts.js';
-import { ADE_REGISTERED_ENGINES } from '../../../../platform/ade/common/adeModels.js';
+import {
+	ADE_ENABLED_ENGINES_CONFIG_KEY,
+	ADE_REGISTERED_ENGINES,
+	AdeEngineId,
+	isAdeEngineEnabled,
+	normalizeEnabledAdeEngines,
+} from '../../../../platform/ade/common/adeModels.js';
 import { ICommandService } from '../../../../platform/commands/common/commands.js';
+import { ConfigurationTarget, IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
 import { EditorActivation } from '../../../../platform/editor/common/editor.js';
 import { createDecorator, IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
 import { IStorageService } from '../../../../platform/storage/common/storage.js';
@@ -331,8 +338,10 @@ export interface IAdeSessionsService {
 	secretaries(): Promise<readonly (IAdeEngineSession & { current: boolean })[]>;
 	getIcon(engineId: string): URI | ThemeIcon | undefined;
 	getEngineName(engineId: string): string;
-	getEngines(projectUri?: URI, options?: { readonly forceRefresh?: boolean }): Promise<readonly IAdeEngine[]>;
-	probeEnginesForProject?(projectUri?: URI, options?: { readonly forceRefresh?: boolean }): Promise<IAdeEngineProbeResult>;
+	getEnabledEngines?(): readonly AdeEngineId[];
+	setEnabledEngines?(engines: readonly AdeEngineId[]): Promise<void>;
+	getEngines(projectUri?: URI, options?: { readonly forceRefresh?: boolean; readonly includeDisabled?: boolean }): Promise<readonly IAdeEngine[]>;
+	probeEnginesForProject?(projectUri?: URI, options?: { readonly forceRefresh?: boolean; readonly includeDisabled?: boolean }): Promise<IAdeEngineProbeResult>;
 	create(engineId: string, projectUri: URI): Promise<IAdeEngineSession>;
 	attach?(engineId: string, nativeId: string, projectUri?: URI, options?: IAdeAttachOptions): Promise<IAdeEngineSession>;
 	list(engineId: string, projectUri?: URI): Promise<readonly IAdeEngineSession[]>;
@@ -382,6 +391,7 @@ export class AdeSessionsService implements IAdeSessionsService {
 	private readonly titles = new Map<string, string>();
 	private readonly activity = new Emitter<readonly IAdeEngineSession[]>();
 	readonly onDidUpdateActivity = this.activity.event;
+	private readonly enabledEnginesChanged = new Emitter<void>();
 	private readonly disposables = new DisposableStore();
 	private readonly restoreInFlight = new WeakSet<ChatEditorInput>();
 	private readonly restoreCompleted = new WeakSet<ChatEditorInput>();
@@ -403,6 +413,7 @@ export class AdeSessionsService implements IAdeSessionsService {
 		this.disposed = true;
 		this.disposables.dispose();
 		this.activity.dispose();
+		this.enabledEnginesChanged.dispose();
 		this.deleted.dispose();
 		this.renamed.dispose();
 		this.titleChanged.dispose();
@@ -416,11 +427,23 @@ export class AdeSessionsService implements IAdeSessionsService {
 		@IThemeService private readonly themeService: IThemeService,
 		@IEditorService private readonly editors: IEditorService,
 		@IInstantiationService private readonly instantiation: IInstantiationService,
+		@IConfigurationService private readonly configuration: IConfigurationService,
 	) {
+		if (this.configuration?.onDidChangeConfiguration) {
+			this.disposables.add(this.configuration.onDidChangeConfiguration(e => {
+				if (e.affectsConfiguration(ADE_ENABLED_ENGINES_CONFIG_KEY)) {
+					this.enabledEnginesChanged.fire();
+				}
+			}));
+		}
 		// IDE and ADE restore independent editor groups. A tab may reappear
 		// with its serialized title after a rename in the other mode.
-		this.disposables.add(editors.onDidVisibleEditorsChange(() => this.syncTitles()));
-		this.disposables.add(editors.onDidActiveEditorChange(() => this.syncTitles()));
+		if (editors.onDidVisibleEditorsChange) {
+			this.disposables.add(editors.onDidVisibleEditorsChange(() => this.syncTitles()));
+		}
+		if (editors.onDidActiveEditorChange) {
+			this.disposables.add(editors.onDidActiveEditorChange(() => this.syncTitles()));
+		}
 		if (sessions.onDidChangeSessionItems) {
 			this.disposables.add(sessions.onDidChangeSessionItems(() => {
 				this.providerGeneration++;
@@ -529,8 +552,29 @@ export class AdeSessionsService implements IAdeSessionsService {
 		}
 	}
 
+	getEnabledEngines(): readonly AdeEngineId[] {
+		if (!this.configuration) {
+			return ADE_REGISTERED_ENGINES;
+		}
+		return normalizeEnabledAdeEngines(this.configuration.getValue(ADE_ENABLED_ENGINES_CONFIG_KEY));
+	}
+
+	async setEnabledEngines(engines: readonly AdeEngineId[]): Promise<void> {
+		if (!this.configuration) { return; }
+		const normalized = normalizeEnabledAdeEngines(engines);
+		await this.configuration.updateValue(ADE_ENABLED_ENGINES_CONFIG_KEY, [...normalized], ConfigurationTarget.USER);
+		this.enabledEnginesChanged.fire();
+	}
+
+	private isEngineEnabled(engineId: string): boolean {
+		return isAdeEngineEnabled(engineId, this.getEnabledEngines());
+	}
+
 	get onDidChangeSessions(): Event<void> {
-		return Event.map(this.sessions.onDidChangeSessionItems, () => undefined);
+		return Event.any(
+			Event.map(this.sessions.onDidChangeSessionItems, () => undefined),
+			this.enabledEnginesChanged.event,
+		);
 	}
 
 	async catalog(): Promise<IAdeEngineSession[]> {
@@ -545,13 +589,17 @@ export class AdeSessionsService implements IAdeSessionsService {
 			this.providerGeneration++;
 		}
 		this.syncTitles();
-		return (rows ?? []).map(s => ({ ...s, resource: URI.revive(s.resource), projectUri: URI.revive(s.projectUri) }))
+		return (rows ?? [])
+			.filter(s => this.isEngineEnabled(s.engineId))
+			.map(s => ({ ...s, resource: URI.revive(s.resource), projectUri: URI.revive(s.projectUri) }))
 			.sort((a, b) => (b.updated ?? 0) - (a.updated ?? 0));
 	}
 
 	async secretaries(): Promise<readonly (IAdeEngineSession & { current: boolean })[]> {
 		const rows = await this.commands.executeCommand<Array<IAdeEngineSession & { current: boolean }>>('aexus.agentEngines.secretaries');
-		return (rows ?? []).map(s => ({ ...s, resource: URI.revive(s.resource), projectUri: URI.revive(s.projectUri) }));
+		return (rows ?? [])
+			.filter(s => this.isEngineEnabled(s.engineId))
+			.map(s => ({ ...s, resource: URI.revive(s.resource), projectUri: URI.revive(s.projectUri) }));
 	}
 
 	async secretary(engineId: string, fresh = false, resume?: string): Promise<IAdeEngineSession> {
@@ -566,6 +614,7 @@ export class AdeSessionsService implements IAdeSessionsService {
 			Event.map(this.sessions.onDidChangeItemsProviders, () => { }),
 			Event.map(this.extensions.onDidChangeExtensions, () => { }),
 			Event.map(this.themeService.onDidColorThemeChange, () => { }),
+			this.enabledEnginesChanged.event,
 		);
 	}
 
@@ -620,7 +669,7 @@ export class AdeSessionsService implements IAdeSessionsService {
 			?? engineId;
 	}
 
-	async probeEnginesForProject(projectUri?: URI, options?: { readonly forceRefresh?: boolean }): Promise<IAdeEngineProbeResult> {
+	async probeEnginesForProject(projectUri?: URI, options?: { readonly forceRefresh?: boolean; readonly includeDisabled?: boolean }): Promise<IAdeEngineProbeResult> {
 		await this.extensions.whenInstalledExtensionsRegistered();
 		const isCloud = projectUri?.scheme === AEXUS_SSH_SCHEME;
 		const builtin = await this.commands.executeCommand<IBuiltinEngine[]>(
@@ -634,11 +683,15 @@ export class AdeSessionsService implements IAdeSessionsService {
 		const remoteOs = isCloud ? firstCloudMeta?.remoteOs : undefined;
 		const error = isCloud ? firstCloudMeta?.error : undefined;
 
+		const includeDisabled = Boolean(options?.includeDisabled);
 		const allContributions = this.sessions.getAllChatSessionContributions()
 			.filter(contribution => isSupportedContributionType(contribution.type) && !contribution.isReadOnly);
 
 		const engines = allContributions
 			.filter(contribution => {
+				if (!includeDisabled && !this.isEngineEnabled(contribution.type)) {
+					return false;
+				}
 				const builtinEntry = byId.get(contribution.type);
 				if (isCloud) {
 					return Boolean(builtinEntry?.available);
@@ -661,6 +714,9 @@ export class AdeSessionsService implements IAdeSessionsService {
 		const seenAll = new Set<string>();
 		for (const entry of builtin ?? []) {
 			if (!entry?.id || seenAll.has(entry.id) || !isSupportedContributionType(entry.id)) {
+				continue;
+			}
+			if (!includeDisabled && !this.isEngineEnabled(entry.id)) {
 				continue;
 			}
 			seenAll.add(entry.id);
@@ -687,7 +743,7 @@ export class AdeSessionsService implements IAdeSessionsService {
 		return { engines, allEngines, remoteHost, remoteOs, error };
 	}
 
-	async getEngines(projectUri?: URI, options?: { readonly forceRefresh?: boolean }): Promise<readonly IAdeEngine[]> {
+	async getEngines(projectUri?: URI, options?: { readonly forceRefresh?: boolean; readonly includeDisabled?: boolean }): Promise<readonly IAdeEngine[]> {
 		const res = await this.probeEnginesForProject(projectUri, options);
 		return res.engines;
 	}
@@ -782,8 +838,8 @@ export class AdeSessionsService implements IAdeSessionsService {
 		const live = await this.commands.executeCommand<IAdeLiveStatusResponse>('aexus.agentEngines.liveStatus').catch(() => undefined);
 		if (!live) { return undefined; }
 		const revive = (s: IAdeEngineSession) => ({ ...s, resource: URI.revive(s.resource), parentResource: URI.revive(s.parentResource), projectUri: URI.revive(s.projectUri) });
-		const runningSessions = live.runningSessions?.map(revive);
-		const waitingSessions = live.waitingSessions?.map(revive);
+		const runningSessions = live.runningSessions?.filter(s => this.isEngineEnabled(s.engineId)).map(revive);
+		const waitingSessions = live.waitingSessions?.filter(s => this.isEngineEnabled(s.engineId)).map(revive);
 		this.activity.fire([...(runningSessions ?? []), ...(waitingSessions ?? [])]);
 		return { ...live, runningSessions, waitingSessions };
 	}
@@ -793,12 +849,14 @@ export class AdeSessionsService implements IAdeSessionsService {
 		if (!Array.isArray(raw)) {
 			return undefined;
 		}
-		return raw.map(session => ({
-			...session,
-			resource: URI.revive(session.resource),
-			projectUri: URI.revive(session.projectUri),
-			parentResource: session.parentResource ? URI.revive(session.parentResource) : undefined,
-		}));
+		return raw
+			.filter(session => this.isEngineEnabled(session.engineId))
+			.map(session => ({
+				...session,
+				resource: URI.revive(session.resource),
+				projectUri: URI.revive(session.projectUri),
+				parentResource: session.parentResource ? URI.revive(session.parentResource) : undefined,
+			}));
 	}
 
 	async fastScanHost(hostAlias: string, options?: { readonly maxPerEngine?: number; readonly timeoutMs?: number; readonly forceProbe?: boolean }): Promise<IAdeFastScanHostResponse | undefined> {
@@ -812,12 +870,14 @@ export class AdeSessionsService implements IAdeSessionsService {
 		}
 		return {
 			ok: Boolean(resp.ok),
-			sessions: (resp.sessions ?? []).map(session => ({
-				...session,
-				resource: URI.revive(session.resource),
-				projectUri: URI.revive(session.projectUri),
-				parentResource: session.parentResource ? URI.revive(session.parentResource) : undefined,
-			})),
+			sessions: (resp.sessions ?? [])
+				.filter(session => this.isEngineEnabled(session.engineId))
+				.map(session => ({
+					...session,
+					resource: URI.revive(session.resource),
+					projectUri: URI.revive(session.projectUri),
+					parentResource: session.parentResource ? URI.revive(session.parentResource) : undefined,
+				})),
 		};
 	}
 

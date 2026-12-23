@@ -29,7 +29,16 @@ import {
 	formatProjectDisplayPath,
 	IAdeCloudHostBackendService,
 } from '../../../../platform/ade/common/adeCloudHosts.js';
-import { ADE_ENGINE_EXTENSIONS, AdeEngineId } from '../../../../platform/ade/common/adeModels.js';
+import {
+	ADE_ENABLED_ENGINES_CONFIG_KEY,
+	ADE_ENGINE_DISPLAY_NAMES,
+	ADE_ENGINE_EXTENSIONS,
+	ADE_REGISTERED_ENGINES,
+	AdeEngineId,
+	DEFAULT_ENABLED_ADE_ENGINES,
+	normalizeEnabledAdeEngines,
+} from '../../../../platform/ade/common/adeModels.js';
+import { agentPickerIcon } from './adeSessionPick.js';
 import { WebviewInput } from '../../webviewPanel/browser/webviewEditorInput.js';
 import { CommandsRegistry, ICommandService } from '../../../../platform/commands/common/commands.js';
 import { ADE_MODEL_PRICING_OVERRIDES_CONFIG_KEY, ADE_MODEL_PRICING_OVERRIDES_JSON_SCHEMA } from '../../../../platform/ade/common/adeModelPricing.js';
@@ -437,6 +446,16 @@ Registry.as<IConfigurationRegistry>(ConfigurationExtensions.Configuration).regis
 			scope: ConfigurationScope.APPLICATION,
 			description: localize('adeAutoAcceptAntigravityEditsDesc', "Automatically accept Antigravity agent file edits instead of showing pending 'Accept All files' review bars. Clicking a file diff in chat still opens a read-only diff view."),
 		},
+		[ADE_ENABLED_ENGINES_CONFIG_KEY]: {
+			type: 'array',
+			items: {
+				type: 'string',
+				enum: [...ADE_REGISTERED_ENGINES],
+			},
+			default: [...DEFAULT_ENABLED_ADE_ENGINES],
+			scope: ConfigurationScope.APPLICATION,
+			description: localize('adeEnabledEnginesDesc', "Coding Agent engines enabled in Aexus Code sidebars, pickers, and session lists. Use 'Aexus: Manage Engines...' to add or remove engines anytime."),
+		},
 	},
 });
 
@@ -648,6 +667,59 @@ registerAction2Safe(class ToggleAdeSecretaryAction extends Action2 {
 		layout.setPartHidden(false, Parts.AUXILIARYBAR_PART);
 		const pane = await views.openView<AdeActiveSessionsViewPane>(ADE_ACTIVE_SESSIONS_VIEW_ID, true);
 		await pane?.askSecretaryAbout(undefined);
+	}
+});
+
+registerAction2Safe(class ManageAdeEnginesAction extends Action2 {
+	constructor() {
+		super({
+			id: 'workbench.action.ade.manageEngines',
+			title: localize2('manageAdeEnginesTitle', "Aexus: Manage Engines..."),
+			f1: true,
+		});
+	}
+	async run(accessor: ServicesAccessor): Promise<void> {
+		const quickInput = accessor.get(IQuickInputService);
+		const sessions = accessor.get(IAdeSessionsService);
+		const configuration = accessor.get(IConfigurationService);
+		const notifications = accessor.get(INotificationService);
+		const currentEnabled = sessions.getEnabledEngines
+			? sessions.getEnabledEngines()
+			: normalizeEnabledAdeEngines(configuration.getValue(ADE_ENABLED_ENGINES_CONFIG_KEY));
+		const enabledSet = new Set(currentEnabled);
+		const orderedIds: AdeEngineId[] = [
+			...DEFAULT_ENABLED_ADE_ENGINES,
+			...ADE_REGISTERED_ENGINES.filter(id => !DEFAULT_ENABLED_ADE_ENGINES.includes(id)),
+		];
+		const items = orderedIds.map(id => {
+			const icon = sessions.getIcon(`aexus-${id}`);
+			return {
+				id,
+				label: ADE_ENGINE_DISPLAY_NAMES[id] ?? id,
+				description: enabledSet.has(id) ? adeBi('Enabled', '已启用') : adeBi('Hidden', '已移除'),
+				picked: enabledSet.has(id),
+				...agentPickerIcon(icon),
+			};
+		});
+		const picked = await quickInput.pick(items, {
+			canPickMany: true,
+			title: adeBi(localize('adeManageEnginesTitle', "Manage Coding Agent Engines"), '管理 Coding Agent 引擎'),
+			placeHolder: adeBi(localize('adeManageEnginesPh', "Check engines to show, uncheck to remove from sidebars and pickers"), '勾选保留/添加引擎，取消勾选即可移除'),
+			matchOnDescription: true,
+		});
+		if (!picked) {
+			return;
+		}
+		const next = picked.map(item => item.id);
+		if (next.length === 0) {
+			notifications.warn(adeBi(localize('adeManageEnginesAtLeastOne', "Keep at least one engine enabled."), '请至少保留一个引擎。'));
+			return;
+		}
+		if (sessions.setEnabledEngines) {
+			await sessions.setEnabledEngines(next);
+		} else {
+			await configuration.updateValue(ADE_ENABLED_ENGINES_CONFIG_KEY, next, ConfigurationTarget.USER);
+		}
 	}
 });
 

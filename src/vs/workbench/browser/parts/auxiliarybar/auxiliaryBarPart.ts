@@ -44,6 +44,7 @@ interface IAuxiliaryBarPartConfiguration {
 }
 
 export const DEFAULT_AUXILIARYBAR_WIDTH = 320;
+export const MIN_AUXILIARYBAR_WIDTH = 170;
 
 export class AuxiliaryBarPart extends AbstractPaneCompositePart {
 
@@ -52,8 +53,8 @@ export class AuxiliaryBarPart extends AbstractPaneCompositePart {
 	static readonly placeholdeViewContainersKey = 'workbench.auxiliarybar.placeholderPanels';
 	static readonly viewContainersWorkspaceStateKey = 'workbench.auxiliarybar.viewContainersWorkspaceState';
 
-	// Use comfortable dimensions for right sidebar (Agent Sessions / coding agents / tools)
-	override readonly minimumWidth: number = 320;
+	// Allow narrowing right sidebar freely (matching primary sidebar minimum width 170px)
+	override readonly minimumWidth: number = MIN_AUXILIARYBAR_WIDTH;
 	override readonly maximumWidth: number = Number.POSITIVE_INFINITY;
 	override readonly minimumHeight: number = 0;
 	override readonly maximumHeight: number = Number.POSITIVE_INFINITY;
@@ -76,7 +77,7 @@ export class AuxiliaryBarPart extends AbstractPaneCompositePart {
 			return DEFAULT_AUXILIARYBAR_WIDTH;
 		}
 
-		return Math.max(width, DEFAULT_AUXILIARYBAR_WIDTH);
+		return Math.max(width, MIN_AUXILIARYBAR_WIDTH);
 	}
 
 	readonly priority = LayoutPriority.Low;

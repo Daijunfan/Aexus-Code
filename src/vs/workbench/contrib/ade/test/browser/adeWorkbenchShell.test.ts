@@ -7,6 +7,7 @@ import assert from 'assert';
 import { DisposableStore } from '../../../../../base/common/lifecycle.js';
 import { URI } from '../../../../../base/common/uri.js';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
+import { DEFAULT_ENABLED_ADE_ENGINES, isAdeEngineEnabled, normalizeEnabledAdeEngines } from '../../../../../platform/ade/common/adeModels.js';
 import { IClipboardService } from '../../../../../platform/clipboard/common/clipboardService.js';
 import { IInstantiationService } from '../../../../../platform/instantiation/common/instantiation.js';
 import { TestInstantiationService } from '../../../../../platform/instantiation/test/common/instantiationServiceMock.js';
@@ -146,7 +147,7 @@ suite('Workbench shell, working sets and context drop', () => {
 		assert.deepStrictEqual(groupKeys, ['pinned', 'today', 'week', 'older']);
 	});
 
-	test('ensureComfortableIdeAuxiliaryBarWidth expands cramped width to 320px, clamps to 45% on narrow windows, and preserves default and wider widths', () => {
+	test('ensureComfortableIdeAuxiliaryBarWidth expands cramped width below 170px, clamps to 45% on narrow windows, and preserves narrow >=170px and wider widths', () => {
 		const resizes: Array<{ part: Parts; dx: number; dy: number }> = [];
 		const makeLayout = (width: number, windowWidth: number, visible = true) => ({
 			mainContainerDimension: { width: windowWidth, height: 900 },
@@ -155,19 +156,22 @@ suite('Workbench shell, working sets and context drop', () => {
 			resizePart: (part: Parts, dx: number, dy: number) => resizes.push({ part, dx, dy }),
 		}) as unknown as IWorkbenchLayoutService;
 
-		assert.strictEqual(ensureComfortableIdeAuxiliaryBarWidth(makeLayout(240, 1440)), true);
-		assert.deepStrictEqual(resizes.pop(), { part: Parts.AUXILIARYBAR_PART, dx: 80, dy: 0 });
+		assert.strictEqual(ensureComfortableIdeAuxiliaryBarWidth(makeLayout(120, 1440)), true);
+		assert.deepStrictEqual(resizes.pop(), { part: Parts.AUXILIARYBAR_PART, dx: 50, dy: 0 });
 
-		assert.strictEqual(ensureComfortableIdeAuxiliaryBarWidth(makeLayout(240, 600)), true);
-		assert.deepStrictEqual(resizes.pop(), { part: Parts.AUXILIARYBAR_PART, dx: 30, dy: 0 });
+		assert.strictEqual(ensureComfortableIdeAuxiliaryBarWidth(makeLayout(120, 320)), true);
+		assert.deepStrictEqual(resizes.pop(), { part: Parts.AUXILIARYBAR_PART, dx: 24, dy: 0 });
 
-		assert.strictEqual(ensureComfortableIdeAuxiliaryBarWidth(makeLayout(320, 1440)), false);
+		assert.strictEqual(ensureComfortableIdeAuxiliaryBarWidth(makeLayout(170, 1440)), false);
+		assert.strictEqual(resizes.length, 0);
+
+		assert.strictEqual(ensureComfortableIdeAuxiliaryBarWidth(makeLayout(240, 1440)), false);
 		assert.strictEqual(resizes.length, 0);
 
 		assert.strictEqual(ensureComfortableIdeAuxiliaryBarWidth(makeLayout(520, 1440)), false);
 		assert.strictEqual(resizes.length, 0);
 
-		assert.strictEqual(ensureComfortableIdeAuxiliaryBarWidth(makeLayout(240, 1440, false)), false);
+		assert.strictEqual(ensureComfortableIdeAuxiliaryBarWidth(makeLayout(120, 1440, false)), false);
 		assert.strictEqual(resizes.length, 0);
 	});
 
@@ -564,5 +568,20 @@ suite('Workbench shell, working sets and context drop', () => {
 			'week:week-2',
 			'week:week-1',
 		]);
+	});
+
+	test('enabled ADE engines default to codex, antigravity, claude and support add/remove normalization', () => {
+		assert.deepStrictEqual(DEFAULT_ENABLED_ADE_ENGINES, ['codex', 'antigravity', 'claude']);
+		assert.deepStrictEqual(normalizeEnabledAdeEngines(undefined), ['codex', 'antigravity', 'claude']);
+		assert.deepStrictEqual(normalizeEnabledAdeEngines([]), ['codex', 'antigravity', 'claude']);
+		assert.deepStrictEqual(normalizeEnabledAdeEngines(['aexus-claude', 'opencode', 'claude', 'unknown']), ['claude', 'opencode']);
+
+		const enabled = normalizeEnabledAdeEngines(['codex', 'antigravity', 'claude']);
+		assert.strictEqual(isAdeEngineEnabled('aexus-codex', enabled), true);
+		assert.strictEqual(isAdeEngineEnabled('antigravity', enabled), true);
+		assert.strictEqual(isAdeEngineEnabled('aexus-claude', enabled), true);
+		assert.strictEqual(isAdeEngineEnabled('aexus-kilo', enabled), false);
+		assert.strictEqual(isAdeEngineEnabled('aexus-opencode', enabled), false);
+		assert.strictEqual(isAdeEngineEnabled('aexus-opencode', ['codex', 'opencode']), true);
 	});
 });
