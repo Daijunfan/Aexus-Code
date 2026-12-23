@@ -822,3 +822,64 @@ CommandsRegistry.registerCommand('_aexus.openRemoteTab', async (accessor, reques
 	const input = accessor.get(IInstantiationService).createInstance(RemoteAgentInput, request, session, label, undefined);
 	await editors.openEditor(input, { pinned: true });
 });
+
+CommandsRegistry.registerCommand('_aexus.openRemoteFileInHost', async (
+	accessor,
+	rawUri: URI,
+	selection?: { readonly startLineNumber: number; readonly startColumn: number; readonly endLineNumber?: number; readonly endColumn?: number },
+) => {
+	const resource = URI.revive(rawUri);
+	if (!resource) { return; }
+	const editors = accessor.get(IEditorService);
+	await editors.openEditor({
+		resource,
+		options: {
+			pinned: true,
+			revealIfOpened: true,
+			selection: selection && typeof selection.startLineNumber === 'number' ? {
+				startLineNumber: selection.startLineNumber,
+				startColumn: selection.startColumn || 1,
+				endLineNumber: selection.endLineNumber,
+				endColumn: selection.endColumn,
+			} : undefined,
+		},
+	});
+});
+
+CommandsRegistry.registerCommand('_aexus.openRemoteDiffInHost', async (
+	accessor,
+	payload?: {
+		readonly originalUri?: URI;
+		readonly modifiedUri?: URI;
+		readonly originalContent?: string;
+		readonly modifiedContent?: string;
+		readonly label?: string;
+	},
+) => {
+	if (!payload) { return; }
+	const editors = accessor.get(IEditorService);
+	const originalUri = payload.originalUri ? URI.revive(payload.originalUri) : undefined;
+	const modifiedUri = payload.modifiedUri ? URI.revive(payload.modifiedUri) : undefined;
+	if (originalUri && modifiedUri) {
+		await editors.openEditor({
+			original: { resource: originalUri },
+			modified: { resource: modifiedUri },
+			label: payload.label,
+			options: { pinned: true, revealIfOpened: true },
+		});
+		return;
+	}
+	if (modifiedUri && typeof payload.originalContent === 'string') {
+		await editors.openEditor({
+			original: { contents: payload.originalContent, resource: undefined },
+			modified: { resource: modifiedUri },
+			label: payload.label,
+			options: { pinned: true, revealIfOpened: true },
+		});
+		return;
+	}
+	const fallback = modifiedUri ?? originalUri;
+	if (fallback) {
+		await editors.openEditor({ resource: fallback, options: { pinned: true, revealIfOpened: true } });
+	}
+});

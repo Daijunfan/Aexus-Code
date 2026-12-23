@@ -125,65 +125,123 @@ function startAssets(root, host, handle) {
 	const assets = new Map(['index.html', 'service-worker.js', 'fake.html'].map(name =>
 		['/' + name, fs.readFileSync(join(root, 'out/vs/workbench/contrib/webview/browser/pre', name))]));
 	const server = http.createServer(async (req, res) => {
-		const forkMatch = /^\/open-fork\/([a-f0-9-]+)$/.exec(req.url);
-		if (req.method === 'POST' && forkMatch) {
-			if (forkMatch[1] !== handle || req.headers.host !== `127.0.0.1:${server.address().port}`) {
+		const hostOpenMatch = /^\/(open-in-host|open-fork)\/([a-f0-9-]+)$/.exec(req.url);
+		if (hostOpenMatch) {
+			if (hostOpenMatch[2] !== handle || req.headers.host !== `127.0.0.1:${server.address().port}`) {
 				res.writeHead(403).end();
 				return;
 			}
 			try {
 				const remote = await host.ready;
 				const origin = `http://127.0.0.1:${remote.port}`;
-				if (req.headers.origin !== origin) { res.writeHead(403).end(); return; }
+				if (req.headers.origin && req.headers.origin !== origin) { res.writeHead(403).end(); return; }
 				res.setHeader('Access-Control-Allow-Origin', origin);
+				res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+				res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+				if (req.method === 'OPTIONS') {
+					res.writeHead(204).end();
+					return;
+				}
+				if (req.method !== 'POST') {
+					res.writeHead(405).end();
+					return;
+				}
 				res.setHeader('Content-Type', 'application/json');
 				const chunks = [];
 				for await (const chunk of req) { chunks.push(chunk); }
 				const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
-				const folderPath = typeof body.folderPath === 'string' ? body.folderPath : '';
-				const engine = typeof body.engine === 'string' ? body.engine : 'claude';
-				const label = typeof body.label === 'string' ? body.label : '';
-				const parentId = typeof body.parentId === 'string' ? body.parentId : '';
-				if (!folderPath || engine !== 'claude') {
-					res.end(JSON.stringify({ promoted: false }));
+				const kind = hostOpenMatch[1] === 'open-fork' ? 'session' : String(body.kind || '');
+
+				if (kind === 'file') {
+					const filePath = typeof body.filePath === 'string' ? body.filePath : '';
+					if (!filePath) { res.end(JSON.stringify({ opened: false })); return; }
+					const uri = vscode.Uri.from({ scheme: 'aexus-ssh', authority: remote.alias, path: filePath });
+					await vscode.commands.executeCommand('_aexus.openRemoteFileInHost', uri, body.selection);
+					res.end(JSON.stringify({ opened: true }));
 					return;
 				}
-				const slug = folderPath.replace(/[^a-zA-Z0-9]/g, '-');
-				const findScript = `node -e '
+
+				if (kind === 'diff') {
+					const originalPath = typeof body.originalPath === 'string' ? body.originalPath : '';
+					const modifiedPath = typeof body.modifiedPath === 'string' ? body.modifiedPath : '';
+					const originalUri = originalPath ? vscode.Uri.from({ scheme: 'aexus-ssh', authority: remote.alias, path: originalPath }) : undefined;
+					const modifiedUri = modifiedPath ? vscode.Uri.from({ scheme: 'aexus-ssh', authority: remote.alias, path: modifiedPath }) : undefined;
+					await vscode.commands.executeCommand('_aexus.openRemoteDiffInHost', {
+						originalUri,
+						modifiedUri,
+						originalContent: typeof body.originalContent === 'string' ? body.originalContent : undefined,
+						modifiedContent: typeof body.modifiedContent === 'string' ? body.modifiedContent : undefined,
+						label: typeof body.label === 'string' ? body.label : undefined,
+					});
+					res.end(JSON.stringify({ opened: true }));
+					return;
+				}
+
+				if (kind === 'session' || kind === 'fork') {
+					const folderPath = typeof body.folderPath === 'string' ? body.folderPath : '';
+					const engine = typeof body.engine === 'string' ? body.engine : 'claude';
+					const label = typeof body.label === 'string' ? body.label : '';
+					const parentId = typeof body.parentId === 'string' ? body.parentId : '';
+					let targetId = typeof body.sessionId === 'string' ? body.sessionId.trim() : '';
+
+					if (!targetId && engine === 'claude' && folderPath) {
+						const slug = folderPath.replace(/[^a-zA-Z0-9]/g, '-');
+						const findScript = `node -e '
 const fs = require("fs"), path = require("path"), os = require("os");
-const dir = path.join(os.homedir(), ".claude", "projects", process.argv[1]);
-const wantTitle = process.argv[2], parentId = process.argv[3];
-if (!fs.existsSync(dir)) process.exit(0);
+const root = path.join(os.homedir(), ".claude", "projects");
+const slug = process.argv[1], wantTitle = process.argv[2], parentId = process.argv[3];
+if (!fs.existsSync(root)) process.exit(0);
 const now = Date.now();
-const files = fs.readdirSync(dir).filter(f => f.endsWith(".jsonl")).map(f => {
-  const full = path.join(dir, f);
-  const st = fs.statSync(full);
-  return { id: f.slice(0, -6), full, mtime: st.mtimeMs };
-}).filter(x => x.id !== parentId && now - x.mtime < 30000).sort((a, b) => b.mtime - a.mtime);
+const scanDir = dir => {
+  if (!fs.existsSync(dir)) return [];
+  return fs.readdirSync(dir).filter(f => f.endsWith(".jsonl")).map(f => {
+    const full = path.join(dir, f);
+    try { const st = fs.statSync(full); return { id: f.slice(0, -6), full, mtime: st.mtimeMs }; } catch { return null; }
+  }).filter(x => x && x.id !== parentId && now - x.mtime < 30000);
+};
+let files = scanDir(path.join(root, slug));
+if (!files.length) {
+  for (const d of fs.readdirSync(root)) {
+    const p = path.join(root, d);
+    try { if (fs.statSync(p).isDirectory()) files.push(...scanDir(p)); } catch {}
+  }
+}
+files.sort((a, b) => b.mtime - a.mtime);
 for (const f of files) {
   try {
     const text = fs.readFileSync(f.full, "utf8");
     if (wantTitle && text.includes(JSON.stringify(wantTitle))) { console.log(f.id); process.exit(0); }
   } catch {}
 }
-if (files[0] && now - files[0].mtime < 8000) console.log(files[0].id);
+if (files[0] && now - files[0].mtime < 12000) console.log(files[0].id);
 ' ${JSON.stringify(slug)} ${JSON.stringify(label)} ${JSON.stringify(parentId)}`;
-				const forkedId = await new Promise(resolve => {
-					execFile(remote.ssh, ['-S', remote.socket, '--', remote.alias, findScript], { windowsHide: true, timeout: 6000 }, (err, stdout) => {
-						resolve(err ? '' : String(stdout || '').trim().split(/\r?\n/)[0] || '');
-					});
-				});
-				if (!forkedId) {
-					res.end(JSON.stringify({ promoted: false }));
+						const delays = [0, 350, 900];
+						for (const delay of delays) {
+							if (delay > 0) { await new Promise(r => setTimeout(r, delay)); }
+							targetId = await new Promise(resolve => {
+								execFile(remote.ssh, ['-S', remote.socket, '--', remote.alias, findScript], { windowsHide: true, timeout: 6000 }, (err, stdout) => {
+									resolve(err ? '' : String(stdout || '').trim().split(/\r?\n/)[0] || '');
+								});
+							});
+							if (targetId) { break; }
+						}
+					}
+
+					if (!targetId || !folderPath) {
+						res.end(JSON.stringify({ promoted: false }));
+						return;
+					}
+					const reqUri = vscode.Uri.from({ scheme: 'aexus-native', authority: 'aexus+' + remote.alias, path: folderPath, query: engine, fragment: targetId });
+					const sessUri = vscode.Uri.from({ scheme: 'aexus-' + engine, path: '/' + targetId });
+					await vscode.commands.executeCommand('_aexus.openRemoteTab', reqUri, sessUri, label || undefined);
+					res.end(JSON.stringify({ promoted: true, sessionId: targetId }));
 					return;
 				}
-				const reqUri = vscode.Uri.from({ scheme: 'aexus-native', authority: 'aexus+' + remote.alias, path: folderPath, query: engine, fragment: forkedId });
-				const sessUri = vscode.Uri.from({ scheme: 'aexus-' + engine, path: '/' + forkedId });
-				await vscode.commands.executeCommand('_aexus.openRemoteTab', reqUri, sessUri, label || undefined);
-				res.end(JSON.stringify({ promoted: true, sessionId: forkedId }));
+
+				res.end(JSON.stringify({ opened: false, promoted: false }));
 			} catch {
 				res.writeHead(200, { 'Content-Type': 'application/json' });
-				res.end(JSON.stringify({ promoted: false }));
+				res.end(JSON.stringify({ opened: false, promoted: false }));
 			}
 			return;
 		}
