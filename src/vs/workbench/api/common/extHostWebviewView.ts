@@ -170,7 +170,16 @@ interface AntigravityConnection {
 	readonly ready?: Promise<void>;
 	readonly api?: {
 		setFileDiffs?(payload: { fileDiffs: AntigravityFileDiffState[] }): Promise<void>;
+		openConversation?(payload: { cascadeId: string }): Promise<void>;
 	};
+}
+
+interface AntigravityPanelProvider extends vscode.WebviewViewProvider {
+	view?: vscode.WebviewView;
+	sidebarView?: vscode.WebviewView;
+	startupConversationId?: string;
+	renderWebview?(view: vscode.WebviewView): Promise<boolean>;
+	renderer?: { apiImpl: AntigravityExtensionApi };
 }
 
 interface AntigravityExtensionApi {
@@ -287,6 +296,11 @@ export function configureAntigravityMultiTabApi(
 					viewConversations.set(conn.view, undefined);
 				}
 			}
+			// Never let a parked / background view overwrite the active tab's workspaceState
+			// lastConversationId or fire cross-tab conversation changes.
+			if (conn.type === 'main' && !api.views.includes(conn)) {
+				return;
+			}
 			// Preserve per-tab diff zones instead of globally wiping all conversations on URL change.
 			const origDisposeAll = (manager as unknown as { disposeAllDiffZones?: () => Promise<void> }).disposeAllDiffZones;
 			if (origDisposeAll) {
@@ -373,6 +387,9 @@ export class ExtHostWebviewViews implements extHostProtocol.ExtHostWebviewViewsS
 
 	private readonly _parkedAntigravity = new WeakMap<vscode.WebviewView, AntigravityConnection>();
 	private readonly _antigravityViewConversation = new WeakMap<vscode.WebviewView, string | undefined>();
+	private readonly _antigravityPinnedConversation = new WeakMap<vscode.WebviewView, string>();
+	private readonly _antigravityEditorViews = new WeakSet<vscode.WebviewView>();
+	private readonly _patchedAntigravityPanels = new WeakSet<object>();
 	private readonly _patchedAntigravityApis = new WeakSet<object>();
 	private readonly _patchedAntigravityConnections = new WeakSet<object>();
 	private _autoAcceptAntigravityEdits = true;
@@ -449,9 +466,14 @@ export class ExtHostWebviewViews implements extHostProtocol.ExtHostWebviewViewsS
 		this._webviewViews.set(webviewHandle, revivedView);
 
 		// Antigravity chooses its initial route before its navigation RPC is ready.
-		// A fresh editor must never inherit the sidebar's last conversation.
+		// Isolate every editor tab (both drafts and existing conversations) so a tab
+		// can never boot into or inherit another tab's conversation.
+		let pinnedConvId: string | undefined;
+		let isEditorOwnedAntigravity = false;
 		if (viewType === 'antigravity.panel' && extension.identifier.value.toLowerCase() === 'google.google-antigravity') {
 			if (typeof state?.aexusDraft === 'string') {
+				isEditorOwnedAntigravity = true;
+				this._antigravityEditorViews.add(revivedView);
 				const key = `aexus.draft.${state.aexusDraft}`;
 				const binding = new MutableDisposable();
 				const bind = () => binding.value = this._storage.bindViewKey(extension.identifier.value, 'lastConversationId', key);
@@ -461,8 +483,21 @@ export class ExtHostWebviewViews implements extHostProtocol.ExtHostWebviewViewsS
 				});
 				revivedView.onDidDispose(() => binding.dispose());
 				state = undefined;
-			} else if (typeof state?.aexusConversationId === 'string') {
-				this._antigravityViewConversation.set(revivedView, state.aexusConversationId);
+			} else if (typeof state?.aexusConversationId === 'string' && state.aexusConversationId) {
+				isEditorOwnedAntigravity = true;
+				const convId: string = state.aexusConversationId;
+				pinnedConvId = convId;
+				this._antigravityEditorViews.add(revivedView);
+				this._antigravityPinnedConversation.set(revivedView, convId);
+				this._antigravityViewConversation.set(revivedView, convId);
+				const key = `aexus.conv.${convId}`;
+				const binding = new MutableDisposable();
+				const bind = () => binding.value = this._storage.bindViewKey(extension.identifier.value, 'lastConversationId', key);
+				bind();
+				revivedView.onDidChangeVisibility(() => {
+					if (revivedView.visible) { bind(); } else { binding.clear(); }
+				});
+				revivedView.onDidDispose(() => binding.dispose());
 				state = undefined;
 			}
 		}
@@ -470,12 +505,21 @@ export class ExtHostWebviewViews implements extHostProtocol.ExtHostWebviewViewsS
 			// Registering a second main view otherwise disposes the first one's
 			// message channel. Keep only the selected connection in the provider's
 			// main slot. The original view still owns its channel and disposal.
-			const panel = provider as vscode.WebviewViewProvider & {
-				view?: vscode.WebviewView;
-				sidebarView?: vscode.WebviewView;
-				renderer?: { apiImpl: AntigravityExtensionApi };
-			};
+			const panel = provider as AntigravityPanelProvider;
 			const api = panel.renderer?.apiImpl;
+			if (panel.renderWebview && !this._patchedAntigravityPanels.has(panel)) {
+				this._patchedAntigravityPanels.add(panel);
+				const origRenderWebview = panel.renderWebview.bind(panel);
+				panel.renderWebview = async (view: vscode.WebviewView) => {
+					const pinned = this._antigravityPinnedConversation.get(view);
+					if (pinned) {
+						panel.startupConversationId = pinned;
+					} else if (this._antigravityEditorViews.has(view)) {
+						panel.startupConversationId = undefined;
+					}
+					return origRenderWebview(view);
+				};
+			}
 			const configureApi = () => {
 				if (api) {
 					configureAntigravityMultiTabApi(
@@ -488,12 +532,29 @@ export class ExtHostWebviewViews implements extHostProtocol.ExtHostWebviewViewsS
 				}
 			};
 			configureApi();
+			const ensurePinnedConversation = (conn: AntigravityConnection | undefined) => {
+				if (!pinnedConvId || !conn?.api?.openConversation) { return; }
+				const current = this._antigravityViewConversation.get(revivedView);
+				if (current === pinnedConvId) { return; }
+				void (conn.ready ?? Promise.resolve()).then(() => {
+					if (!revivedView.visible || this._antigravityViewConversation.get(revivedView) === pinnedConvId) { return; }
+					return conn.api?.openConversation?.({ cascadeId: pinnedConvId! });
+				}).catch(() => { });
+			};
 			const activate = () => {
 				if (!api || !revivedView.visible) { return; }
 				configureApi();
 				const index = api.views.findIndex(item => item.type === 'main' && item.view.viewType === viewType);
 				if (index >= 0) {
-					if (api.views[index].view === revivedView) { return; }
+					const currentMain = api.views[index];
+					if (currentMain.view === revivedView) {
+						ensurePinnedConversation(currentMain);
+						return;
+					}
+					// Never let a raw sidebar antigravity.panel steal the main slot from a visible editor tab.
+					if (!isEditorOwnedAntigravity && this._antigravityEditorViews.has(currentMain.view) && currentMain.view.visible) {
+						return;
+					}
 					const [previous] = api.views.splice(index, 1);
 					this._parkedAntigravity.set(previous.view, previous);
 				}
@@ -503,10 +564,16 @@ export class ExtHostWebviewViews implements extHostProtocol.ExtHostWebviewViewsS
 					api.views.push(connection);
 					panel.view = panel.sidebarView = revivedView;
 					void api.seedNewView(connection);
+					ensurePinnedConversation(connection);
 				}
 			};
 			activate();
 			revivedView.onDidChangeVisibility(activate);
+			if (pinnedConvId) {
+				panel.startupConversationId = pinnedConvId;
+			} else if (isEditorOwnedAntigravity) {
+				panel.startupConversationId = undefined;
+			}
 			await provider.resolveWebviewView(revivedView, { state }, cancellation);
 			configureApi();
 			return;

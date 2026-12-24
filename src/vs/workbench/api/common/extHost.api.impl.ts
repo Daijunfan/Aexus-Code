@@ -415,11 +415,15 @@ export function createApiFactoryAndRegisterActors(accessor: ServicesAccessor): I
 				}, undefined, undefined, extension);
 			},
 			executeCommand<T>(id: string, ...args: unknown[]): Thenable<T> {
-				// Route the extension's Open Chat action to the owning editor. The
-				// editor itself calls the original command via ICommandService.
+				// Route the extension's Open Chat / focus panel actions to the owning editor tab
+				// instead of popping open the raw Antigravity sidebar panel in the right AuxiliaryBar.
 				if (id === 'antigravity.openConversation' && extension.identifier.value.toLowerCase() === 'google.google-antigravity'
 					&& initData.uiKind === UIKind.Desktop && !initData.remote.isRemote && typeof args[0] === 'string' && args[0]) {
 					return extHostCommands.executeCommand<T>('_aexus.openAntigravityConversation', args[0]);
+				}
+				if (id === 'antigravity.panel.focus' && extension.identifier.value.toLowerCase() === 'google.google-antigravity'
+					&& initData.uiKind === UIKind.Desktop && !initData.remote.isRemote) {
+					return extHostCommands.executeCommand<T>('_aexus.focusAntigravityEditor');
 				}
 				// A native agent sees a single project even when its host has many roots.
 				// Scope its implicit folder switch to that project. Explicit window options

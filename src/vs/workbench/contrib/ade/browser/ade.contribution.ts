@@ -187,6 +187,24 @@ export function registerAction2Safe(ctor: { new(): Action2 }): void {
 
 registerSingleton(IAdeProjectsService, AdeProjectsService, InstantiationType.Delayed);
 CommandsRegistry.registerCommand('_aexus.switchAgentProject', switchAgentProject);
+CommandsRegistry.registerCommand('_aexus.focusAntigravityEditor', async (accessor) => {
+	const groups = accessor.get(IEditorGroupsService);
+	const visibleGroups = groups.groups.filter(isGroupOnCurrentPage);
+	for (const group of [groups.activeGroup, ...visibleGroups]) {
+		const active = group.activeEditor;
+		if (active instanceof AdeExtensionWebviewEditorInput && active.agentId === 'antigravity') {
+			await group.openEditor(active, { pinned: true });
+			return;
+		}
+	}
+	for (const group of visibleGroups) {
+		const match = group.editors.find(e => e instanceof AdeExtensionWebviewEditorInput && e.agentId === 'antigravity');
+		if (match) {
+			await group.openEditor(match, { pinned: true });
+			return;
+		}
+	}
+});
 CommandsRegistry.registerCommand('_aexus.openAntigravityConversation', async (accessor, nativeId: string) => {
 	const editors = accessor.get(IEditorService);
 	const groups = accessor.get(IEditorGroupsService);
@@ -198,15 +216,11 @@ CommandsRegistry.registerCommand('_aexus.openAntigravityConversation', async (ac
 		const resource = URI.from({ scheme: 'aexus-antigravity', path: '/' + nativeId });
 		const match = findSessionInGroups(groups.groups.filter(isGroupOnCurrentPage), resource.toString());
 		if (match) {
-			// The plugin's own history and + button can change the conversation
-			// inside a retained tab. Newly resolved views navigate in showSurface.
+			// Opening the tab triggers visibility -> extHostWebviewView activates and
+			// enforces its pinned conversation route without triggering sidebar focus.
 			const existing = match.editor;
 			if (existing instanceof AdeExtensionWebviewEditorInput) { existing.refreshDraftTitle(); }
-			const retained = existing instanceof AdeExtensionWebviewEditorInput && existing.surface.overlay;
 			await match.group.openEditor(existing, { pinned: true });
-			if (retained && editors.activeEditor === existing && existing.surface.overlay === retained) {
-				await commands.executeCommand('antigravity.openConversation', nativeId);
-			}
 			return;
 		}
 		const info = await commands.executeCommand<IAdeEngineSession>('aexus.agentEngines.info', resource);

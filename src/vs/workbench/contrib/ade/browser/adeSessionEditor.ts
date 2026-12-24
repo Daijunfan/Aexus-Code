@@ -380,9 +380,10 @@ export class AdeExtensionWebviewEditorPane extends EditorPane {
 				if (surface.overlay === overlay) { surface.releaseView(); }
 				return;
 			}
-			// Antigravity registers one main conversation at a time. Resolve the
-			// selected tab first, then navigate through the plugin's own command.
-			if (input.agentId === 'antigravity' && nativeId) {
+			// Multi-tab Antigravity (>=1.14) boots directly into its pinned startupConversationId
+			// inside extHostWebviewView without calling global antigravity.openConversation (which
+			// can race across tabs or focus the sidebar panel). Keep the fallback only for legacy versions.
+			if (input.agentId === 'antigravity' && nativeId && !this.extensionService.extensions.some(supportsAntigravityTabs)) {
 				void this.commands.executeCommand('antigravity.openConversation', nativeId).catch(error => {
 					if (surface.overlay === overlay) { this.notifications.error(error); }
 				});

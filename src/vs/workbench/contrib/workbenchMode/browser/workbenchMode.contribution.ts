@@ -1058,7 +1058,8 @@ export class WorkbenchModeLayoutContribution extends Disposable implements IWork
 				}
 			}
 		});
-		this.lastIdeAuxiliaryContainerId = storageService.get(IDE_AUXILIARY_VIEW_KEY, StorageScope.WORKSPACE);
+		const savedAuxId = storageService.get(IDE_AUXILIARY_VIEW_KEY, StorageScope.WORKSPACE);
+		this.lastIdeAuxiliaryContainerId = savedAuxId === 'workbench.view.extension.antigravity' ? undefined : savedAuxId;
 		if (storageService.isNew?.(StorageScope.WORKSPACE)) {
 			layoutService.setPartHidden(false, Parts.AUXILIARYBAR_PART);
 		}
@@ -1214,8 +1215,8 @@ export class WorkbenchModeLayoutContribution extends Disposable implements IWork
 	private showAuxiliaryView(): void {
 		const active = this.paneCompositeService.getActivePaneComposite(ViewContainerLocation.AuxiliaryBar)?.getId();
 		const ade = this.modeService.mode === 'ade';
-		if (active && isAdeAuxiliaryContainerId(active) === ade) { return; }
-		const id = ade ? ADE_INSPECTOR_CONTAINER_ID : this.lastIdeAuxiliaryContainerId ?? IDE_SESSIONS_CONTAINER_ID;
+		if (active && active !== 'workbench.view.extension.antigravity' && isAdeAuxiliaryContainerId(active) === ade) { return; }
+		const id = ade ? ADE_INSPECTOR_CONTAINER_ID : (this.lastIdeAuxiliaryContainerId && this.lastIdeAuxiliaryContainerId !== 'workbench.view.extension.antigravity' ? this.lastIdeAuxiliaryContainerId : IDE_SESSIONS_CONTAINER_ID);
 		void this.viewsService.openViewContainer(id, false);
 	}
 
