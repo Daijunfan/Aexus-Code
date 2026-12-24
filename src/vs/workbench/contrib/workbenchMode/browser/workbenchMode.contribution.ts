@@ -5,6 +5,7 @@
 
 import './media/workbenchMode.css';
 import { $, addDisposableListener, append, clearNode, EventType } from '../../../../base/browser/dom.js';
+import { mainWindow } from '../../../../base/browser/window.js';
 import { BaseActionViewItem, IBaseActionViewItemOptions } from '../../../../base/browser/ui/actionbar/actionViewItems.js';
 import { getDefaultHoverDelegate } from '../../../../base/browser/ui/hover/hoverDelegateFactory.js';
 import { Sequencer } from '../../../../base/common/async.js';
@@ -12,7 +13,7 @@ import { IAction } from '../../../../base/common/actions.js';
 import { Codicon } from '../../../../base/common/codicons.js';
 import { Emitter, Event } from '../../../../base/common/event.js';
 import { Disposable, DisposableStore, IDisposable, MutableDisposable } from '../../../../base/common/lifecycle.js';
-import { isMacintosh, isWindows } from '../../../../base/common/platform.js';
+import { isMacintosh, isWeb, isWindows } from '../../../../base/common/platform.js';
 import { ThemeIcon } from '../../../../base/common/themables.js';
 import { URI } from '../../../../base/common/uri.js';
 import { localize, localize2 } from '../../../../nls.js';
@@ -995,7 +996,7 @@ export class WorkbenchModeLayoutContribution extends Disposable implements IWork
 				storageService.store(key, true, StorageScope.APPLICATION, StorageTarget.USER);
 			}
 		}
-		if (environmentService.isSessionsWindow) {
+		if (environmentService.isSessionsWindow || (isWeb && new URLSearchParams(mainWindow.location.search).has('aexusSession'))) {
 			return;
 		}
 		this.routePluginViews();

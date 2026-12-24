@@ -992,11 +992,27 @@ if (isWeb && mainWindow.location.hostname === '127.0.0.1') {
 				};
 				enforceSingleChrome();
 				const hideChrome = () => {
-					for (const part of [Parts.PANEL_PART, Parts.SIDEBAR_PART, Parts.AUXILIARYBAR_PART, Parts.ACTIVITYBAR_PART]) {
-						layout.setPartHidden(true, part);
+					for (const part of [Parts.PANEL_PART, Parts.SIDEBAR_PART, Parts.AUXILIARYBAR_PART, Parts.ACTIVITYBAR_PART] as const) {
+						try {
+							if (layout.isVisible(part)) {
+								layout.setPartHidden(true, part);
+							}
+						} catch {
+							// workbenchGrid is not constructed yet during BlockRestore; re-applied in whenRestored/open.
+						}
 					}
 				};
-				hideChrome();
+				void layout.whenRestored.then(() => {
+					hideChrome();
+					enforceSingleChrome();
+				});
+				if (layout.onDidChangePartVisibility) {
+					this._register(layout.onDidChangePartVisibility(e => {
+						if (e.visible && (e.partId === Parts.PANEL_PART || e.partId === Parts.SIDEBAR_PART || e.partId === Parts.AUXILIARYBAR_PART || e.partId === Parts.ACTIVITYBAR_PART)) {
+							hideChrome();
+						}
+					}));
+				}
 				const viewId = params.get('aexusViewId');
 				const viewPort = params.get('aexusViewPort');
 				const agentExtensionId = ADE_ENGINE_EXTENSIONS[agent as AdeEngineId]?.toLowerCase();

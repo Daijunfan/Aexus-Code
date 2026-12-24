@@ -498,6 +498,14 @@
 	gap: 6px;
 }
 
+/* Embedded remote agent views must never display nested sidebars, panels, or activity bars. */
+body.ade-remote-embedded-session .part.sidebar,
+body.ade-remote-embedded-session .part.auxiliarybar,
+body.ade-remote-embedded-session .part.activitybar,
+body.ade-remote-embedded-session .part.panel {
+	display: none !important;
+}
+
 /* Compact inline sub-tab bar inside embedded remote agent views (when a file/diff is opened). */
 body.ade-remote-embedded-session .part.editor > .content .editor-group-container > .title.tabs {
 	height: 28px !important;
