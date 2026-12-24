@@ -902,8 +902,11 @@ html.ade-page-hidden .monaco-workbench .ade-as-progress.is-loading .ade-as-progr
 	.monaco-workbench .ade-session-tabs { margin-inline: 6px; }
 	.monaco-workbench .ade-session-tabs button { gap: 4px; font-size: 11.5px; padding-inline: 4px; }
 }
-@container ade-sessions (max-width: 280px) {
-	.monaco-workbench .ade-session-tabs .ade-tab-label { display: none; }
+@container ade-sessions (max-width: 240px) {
+	.monaco-workbench .ade-session-tabs { margin-inline: 4px; }
+	.monaco-workbench .ade-session-tabs button { --ade-mark-size: 14px; gap: 3px; font-size: 10.5px; padding-inline: 3px; }
+	.monaco-workbench .ade-session-tabs button.ade-project-tab { padding-inline-start: 4px; }
+	.monaco-workbench .ade-session-tabs button > .codicon-layers { font-size: 16px; }
 }
 
 .monaco-workbench .ade-side-chat-header > button.codicon {
