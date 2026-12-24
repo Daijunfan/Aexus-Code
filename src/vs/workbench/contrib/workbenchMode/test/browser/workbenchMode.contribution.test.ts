@@ -1659,7 +1659,8 @@ suite('IDE Pure-Native Cloud Sessions panel', () => {
 		projects.selectProject(cloudA);
 		pane.setVisible(true);
 		await pane.refreshSessions();
-		const count = () => host.querySelector('[data-ide-engine-filter="all"] .aexus-ide-filter-count')?.textContent;
+		const count = () => host.querySelector('[data-ide-engine-filter="all"]')?.getAttribute('data-ide-engine-count');
+		assert.strictEqual(host.querySelector('.aexus-ide-filter-count'), null, 'engine filter chips must not render visible session counts');
 		assert.strictEqual(count(), '2');
 		const before = listCalls;
 		const initial = currentASessions;

@@ -2855,19 +2855,17 @@ export class IdeSessionsViewPane extends ViewPane {
 			const isActive = this.activeEngineFilter === id;
 			const chip = append(container, $(`button.aexus-ide-filter-chip${isActive ? '.active' : ''}${isDraggable ? '.is-draggable' : ''}`, {
 				type: 'button',
-				'title': label + ' (' + count + ')',
-				'aria-label': label + ' (' + count + ')',
+				'title': label,
+				'aria-label': label,
 				'aria-pressed': String(isActive),
 				'data-ide-engine-filter': id,
+				'data-ide-engine-count': String(count),
 			})) as HTMLButtonElement;
 			if (id !== IDE_ENGINE_FILTER_ALL_ID) {
 				const glyph = append(chip, $('span.aexus-ide-engine-glyph', { 'aria-hidden': 'true' }));
 				applyEngineGlyph(glyph, icon);
 			}
 			append(chip, $('span.aexus-ide-filter-label', {}, label));
-			if (count > 0 || id === IDE_ENGINE_FILTER_ALL_ID) {
-				append(chip, $('span.aexus-ide-filter-count', {}, String(count)));
-			}
 			this.filterDisposables.add(addDisposableListener(chip, EventType.CLICK, () => {
 				if (Date.now() - this.lastDragEndAt < 240) {
 					return;

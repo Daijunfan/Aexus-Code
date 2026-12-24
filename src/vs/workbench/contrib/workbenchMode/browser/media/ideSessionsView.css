@@ -345,21 +345,29 @@
 	transition: background-color 120ms ease, border-color 120ms ease, box-shadow 140ms ease;
 }
 
-.monaco-workbench .aexus-ide-session-row:not(:hover, :focus-within) .aexus-ide-session-actions > button:not(.active) {
-	visibility: hidden;
-}
-
-.monaco-workbench .aexus-ide-sessions-vlist-host .monaco-list:focus .monaco-list-row.focused .aexus-ide-session-row:not(.is-renaming) .aexus-ide-session-actions > button,
-.monaco-workbench .aexus-ide-session-row:focus-within .aexus-ide-session-actions > button {
-	visibility: visible;
-	opacity: 1;
-}
-
 .monaco-workbench .aexus-ide-session-actions {
-	display: inline-flex;
+	display: none;
 	align-items: center;
 	gap: 2px;
 	flex-shrink: 0;
+}
+
+.monaco-workbench .aexus-ide-session-actions:has(> button.active),
+.monaco-workbench .aexus-ide-session-row:hover .aexus-ide-session-actions,
+.monaco-workbench .aexus-ide-session-row:focus-within .aexus-ide-session-actions,
+.monaco-workbench .aexus-ide-sessions-vlist-host .monaco-list:focus .monaco-list-row.focused .aexus-ide-session-row:not(.is-renaming) .aexus-ide-session-actions {
+	display: inline-flex;
+}
+
+.monaco-workbench .aexus-ide-session-row:not(:hover, :focus-within) .aexus-ide-session-actions > button:not(.active) {
+	display: none;
+}
+
+.monaco-workbench .aexus-ide-sessions-vlist-host .monaco-list:focus .monaco-list-row.focused .aexus-ide-session-row:not(.is-renaming) .aexus-ide-session-actions > button,
+.monaco-workbench .aexus-ide-session-row:hover .aexus-ide-session-actions > button,
+.monaco-workbench .aexus-ide-session-row:focus-within .aexus-ide-session-actions > button {
+	display: inline-flex;
+	opacity: 1;
 }
 
 .monaco-workbench .aexus-ide-sessions-vlist-host .monaco-list.is-session-reordering {
@@ -588,7 +596,7 @@
 }
 
 .monaco-workbench .aexus-ide-session-row.is-renaming .aexus-ide-session-actions {
-	display: none;
+	display: none !important;
 }
 
 /* AuxiliaryBar compact Back-to-Sessions toolbar button (shown on third-party plugin views) */
@@ -872,15 +880,15 @@
 
 @container ide-sessions (width < 800px) {
 	.monaco-workbench .aexus-ide-engine-filters:has(> :nth-child(4)) {
-		gap: 2px;
+		gap: 4px;
 		padding-inline: 8px;
 	}
-	.monaco-workbench .aexus-ide-engine-filters:has(> :nth-child(4)) .aexus-ide-filter-chip {
+	.monaco-workbench .aexus-ide-engine-filters:has(> :nth-child(4)) .aexus-ide-filter-chip:not(.aexus-ide-manage-engines-chip) {
 		flex: 1 1 auto;
 		justify-content: center;
-		min-width: 20px;
-		max-width: 58px;
-		padding-inline: 2px;
+		min-width: 24px;
+		max-width: 56px;
+		padding-inline: 4px;
 		gap: 3px;
 	}
 	.monaco-workbench .aexus-ide-engine-filters:has(> :nth-child(4)) .aexus-ide-filter-chip:has(.aexus-ide-engine-glyph) .aexus-ide-filter-label {
@@ -890,28 +898,24 @@
 
 @container ide-sessions (width < 340px) {
 	.monaco-workbench .aexus-ide-engine-filters {
-		gap: 2px;
+		gap: 3px;
 		padding-inline: 6px;
 	}
-	.monaco-workbench .aexus-ide-filter-chip {
+	.monaco-workbench .aexus-ide-filter-chip:not(.aexus-ide-manage-engines-chip) {
 		flex: 1 1 auto;
 		justify-content: center;
-		padding-inline: 3px;
-		max-width: 60px;
+		padding-inline: 4px;
+		max-width: 56px;
 	}
-	.monaco-workbench .aexus-ide-filter-chip:has(.aexus-ide-engine-glyph) .aexus-ide-filter-label,
-	.monaco-workbench .aexus-ide-engine-filters:has(> :nth-child(7)) .aexus-ide-filter-chip:has(.aexus-ide-engine-glyph) .aexus-ide-filter-count {
+	.monaco-workbench .aexus-ide-filter-chip:has(.aexus-ide-engine-glyph) .aexus-ide-filter-label {
 		display: none;
 	}
 }
 
 @container ide-sessions (width < 240px) {
-	.monaco-workbench .aexus-ide-filter-count {
-		display: none;
-	}
-	.monaco-workbench .aexus-ide-engine-filters:has(> :nth-child(4)) .aexus-ide-filter-chip {
-		min-width: 17px;
-		padding-inline: 0;
+	.monaco-workbench .aexus-ide-engine-filters:has(> :nth-child(4)) .aexus-ide-filter-chip:not(.aexus-ide-manage-engines-chip) {
+		min-width: 20px;
+		padding-inline: 2px;
 	}
 	.monaco-workbench .aexus-ide-tool-btn.action-half {
 		padding-inline: 2px;
@@ -923,15 +927,16 @@
 	}
 }
 
-.monaco-workbench .aexus-ide-filter-chip.aexus-ide-manage-engines-chip {
-	flex: 0 0 auto;
-	min-width: 22px;
-	max-width: 28px;
-	padding-inline: 5px;
+.monaco-workbench .aexus-ide-engine-filters .aexus-ide-filter-chip.aexus-ide-manage-engines-chip {
+	flex: 0 0 26px;
+	width: 26px;
+	min-width: 26px;
+	max-width: 26px;
+	padding: 0;
 	justify-content: center;
 	color: var(--vscode-descriptionForeground);
 }
-.monaco-workbench .aexus-ide-filter-chip.aexus-ide-manage-engines-chip .codicon {
+.monaco-workbench .aexus-ide-engine-filters .aexus-ide-filter-chip.aexus-ide-manage-engines-chip .codicon {
 	font-size: 12px;
 }
 
