@@ -2871,17 +2871,19 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 						}
 						return cached;
 					};
-					const targetCwd = await canonical(project.fsPath);
+					const targetCwd = localPathKey(await canonical(project.fsPath));
 					for (const candidate of records.values()) {
 						if (candidate.cloudProjectUri) { continue; }
-						if (await canonical(candidate.cwd) === targetCwd) {
+						if (localPathKey(await canonical(candidate.cwd)) === targetCwd) {
 							matching.push(candidate);
 						}
 					}
 				}
 				let deletedCount = 0;
+				const deletedResources: string[] = [];
 				const deleteOneWithTimeout = async (candidate: RecordEntry) => {
 					const perToken = new vscode.CancellationTokenSource();
+					const resStr = resource(candidate).toString();
 					try {
 						const completed = await withCleanTimeout<boolean>(
 							deleteRecord(candidate, perToken.token).then(() => true),
@@ -2894,10 +2896,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 							purgeRecordEntry(candidate);
 						}
 						deletedCount++;
+						deletedResources.push(resStr);
 					} catch (err) {
 						console.warn('ADE deleteProjectSessions: failed session delete, purging stale record', candidate.id, err);
 						if (purgeRecordEntry(candidate)) {
 							deletedCount++;
+							deletedResources.push(resStr);
 						}
 					} finally {
 						perToken.dispose();
@@ -2911,7 +2915,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 				} finally {
 					if (deletedCount > 0) { await triggerImmediateSave(); }
 				}
-				return deletedCount;
+				return { count: deletedCount, deletedResources };
 			} finally { token.dispose(); }
 		}),
 		vscode.commands.registerCommand('aexus.agentEngines.rename', async (uri: vscode.Uri, label: string) => {

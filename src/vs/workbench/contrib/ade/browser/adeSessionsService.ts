@@ -994,8 +994,31 @@ export class AdeSessionsService implements IAdeSessionsService {
 			return 0;
 		}
 		await this.extensions.whenInstalledExtensionsRegistered();
-		const count = await this.commands.executeCommand<number>('aexus.agentEngines.deleteProjectSessions', projectUri);
-		if (count === undefined) { throw new Error(localize('adeDeleteProjectFailed', "The engine did not confirm deletion of the project conversations.")); }
+		const raw = await this.commands.executeCommand<number | { readonly count?: number; readonly deletedResources?: readonly string[] }>('aexus.agentEngines.deleteProjectSessions', projectUri);
+		if (raw === undefined) { throw new Error(localize('adeDeleteProjectFailed', "The engine did not confirm deletion of the project conversations.")); }
+		const count = typeof raw === 'number' ? raw : (typeof raw.count === 'number' ? raw.count : 0);
+		const deletedResources = typeof raw === 'object' && Array.isArray(raw.deletedResources) ? raw.deletedResources : [];
+		if (deletedResources.length > 0) {
+			const storage = this.instantiation.invokeFunction(accessor => accessor.get(IStorageService));
+			const selection = new AdeSessionSelection(storage);
+			const deletedSet = new Set<string>(deletedResources);
+			for (const uriStr of deletedResources) {
+				try {
+					const uri = URI.parse(uriStr);
+					selection.remove(uri);
+					AdeSessionTree.purgeDeleted(uriStr, storage);
+					this.titles.delete(uriStr);
+					this.deleted.fire(uri);
+				} catch {
+					// Ignore malformed URI
+				}
+			}
+			const matches = this.editors.getEditors(0 /* EditorsOrder.MOST_RECENTLY_ACTIVE */).filter(({ editor }) => {
+				const key = sessionKey(editor);
+				return Boolean(key && deletedSet.has(key));
+			});
+			if (matches.length) { await this.editors.closeEditors(matches); }
+		}
 		return count;
 	}
 

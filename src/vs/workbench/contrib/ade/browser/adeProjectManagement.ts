@@ -423,7 +423,6 @@ export async function deleteProjectsWithModePrompt(
 	}
 
 	const removedUris: URI[] = [];
-	const sessionCleanupUris: URI[] = [];
 
 	for (const targetUri of targets) {
 		const wsFolder = contextService?.getWorkspace().folders.find(folder => uriIdentity.extUri.isEqual(folder.uri, targetUri));
@@ -533,7 +532,11 @@ export async function deleteProjectsWithModePrompt(
 		}
 
 		if (shouldDeleteSessions) {
-			sessionCleanupUris.push(targetUri);
+			try {
+				await sessions.deleteProjectSessions?.(targetUri);
+			} catch (error) {
+				notifications.warn(toErrorMessage(error, false));
+			}
 		}
 
 		if (sourceMode === 'ide' && navigation.focusedProject && uriIdentity.extUri.isEqual(navigation.focusedProject.uri, targetUri)) {
@@ -549,13 +552,5 @@ export async function deleteProjectsWithModePrompt(
 
 	if (sourceMode === 'ide' && removedUris.length > 0) {
 		await syncRemoveProjectsFromIdeWorkspace(removedUris, contextService, workspaceEditing, environmentService, uriIdentity, projects, fileService);
-	}
-
-	for (const targetUri of sessionCleanupUris) {
-		try {
-			await sessions.deleteProjectSessions?.(targetUri);
-		} catch (error) {
-			notifications.warn(toErrorMessage(error, false));
-		}
 	}
 }

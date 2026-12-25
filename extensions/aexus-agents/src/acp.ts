@@ -7,6 +7,7 @@ import * as cp from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import * as fs from 'node:fs/promises';
+import * as http from 'node:http';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
@@ -2711,12 +2712,104 @@ export class AntigravityRuntime extends AcpRuntime {
 		}
 	}
 
+	private async deleteViaLiveHub(sessionId: string): Promise<'deleted' | 'not_found' | 'unavailable'> {
+		if (this.remoteTarget) {
+			return 'unavailable';
+		}
+		const daemonDir = path.join(os.homedir(), '.gemini', 'antigravity', 'daemon');
+		let files: string[];
+		try {
+			files = (await fs.readdir(daemonDir)).filter(name => /^hub_\d+\.json$/.test(name));
+		} catch {
+			return 'unavailable';
+		}
+		const stats = await Promise.all(files.map(async name => {
+			const full = path.join(daemonDir, name);
+			try {
+				const st = await fs.stat(full);
+				return { full, mtimeMs: st.mtimeMs };
+			} catch {
+				return undefined;
+			}
+		}));
+		const candidates = stats
+			.filter((item): item is { full: string; mtimeMs: number } => Boolean(item))
+			.sort((a, b) => b.mtimeMs - a.mtimeMs);
+		for (const candidate of candidates) {
+			let parsed: { pid?: unknown; httpPort?: unknown; csrfToken?: unknown; csrf_token?: unknown };
+			try {
+				parsed = JSON.parse(await fs.readFile(candidate.full, 'utf8'));
+			} catch {
+				continue;
+			}
+			const pid = typeof parsed.pid === 'number' ? parsed.pid : 0;
+			const port = typeof parsed.httpPort === 'number' ? parsed.httpPort : 0;
+			const csrf = typeof parsed.csrfToken === 'string' ? parsed.csrfToken : typeof parsed.csrf_token === 'string' ? parsed.csrf_token : '';
+			if (!pid || !port || !csrf) {
+				continue;
+			}
+			try {
+				process.kill(pid, 0);
+			} catch {
+				continue;
+			}
+			const result = await new Promise<'deleted' | 'not_found' | 'unavailable'>(resolve => {
+				const payload = JSON.stringify({ conversationId: sessionId });
+				let settled = false;
+				const finish = (status: 'deleted' | 'not_found' | 'unavailable') => {
+					if (!settled) {
+						settled = true;
+						resolve(status);
+					}
+				};
+				const req = http.request({
+					hostname: '127.0.0.1',
+					port,
+					path: '/product.v1.ConversationService/DeleteConversation',
+					method: 'POST',
+					timeout: 4000,
+					headers: {
+						'Content-Type': 'application/json',
+						'Content-Length': Buffer.byteLength(payload),
+						'Connect-Protocol-Version': '1',
+						'x-antigravity-csrf-token': csrf,
+					},
+				}, res => {
+					let body = '';
+					res.setEncoding('utf8');
+					res.on('data', chunk => { if (body.length < 4096) { body += chunk; } });
+					res.on('end', () => {
+						if (res.statusCode === 200) {
+							finish('deleted');
+						} else if (res.statusCode === 404 || /"code"\s*:\s*"not_found"/i.test(body)) {
+							finish('not_found');
+						} else {
+							finish('unavailable');
+						}
+					});
+				});
+				req.on('timeout', () => { req.destroy(); finish('unavailable'); });
+				req.on('error', () => finish('unavailable'));
+				req.end(payload);
+			});
+			if (result === 'deleted' || result === 'not_found') {
+				return result;
+			}
+		}
+		return 'unavailable';
+	}
+
 	async delete(session: NativeSession, token: vscode.CancellationToken): Promise<void> {
 		if (!session.unmaterialized) {
 			if (!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(session.id)) {
 				throw new Error(vscode.l10n.t('Antigravity requires the full conversation ID for deletion.'));
 			}
 			await this.closeSession(session.id);
+			const hubResult = await this.deleteViaLiveHub(session.id);
+			if (hubResult === 'deleted' || hubResult === 'not_found') {
+				this.knownSessions.delete(session.id);
+				return;
+			}
 			let dataDir = 'antigravity';
 			let preview: string | undefined;
 			let firstNotFound: unknown;
