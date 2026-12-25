@@ -722,14 +722,16 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		}
 	};
 
-	const runtime = (engine: string): EngineRuntime => {
+	const runtime = (engine: string, silent = false): EngineRuntime => {
 		const definition = available.find(entry => entry.id === engine);
 		if (!definition) {
 			throw new Error(vscode.l10n.t('Unknown agent engine: {0}', engine));
 		}
 		if (!definition.command) {
 			const msg = formatMissingEngineMessage(engine, available);
-			promptConfigureCliPaths(msg);
+			if (!silent) {
+				promptConfigureCliPaths(msg);
+			}
 			throw new Error(msg);
 		}
 		let result = runtimes.get(engine);
@@ -1019,8 +1021,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 					if (info?.command) {
 						eng = runtimeForCloud(shortEngine, info.target, info.command);
 					}
-				} else {
-					eng = runtime(shortEngine);
+				} else if (available.find(entry => entry.id === shortEngine)?.command) {
+					eng = runtime(shortEngine, true);
 				}
 				if (eng?.getRuntimeCapabilities) {
 					let settled = false;
