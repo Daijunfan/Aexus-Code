@@ -714,6 +714,10 @@
 		&.show-message {
 			background-color: color-mix(in srgb, var(--vscode-editor-background) 60%, transparent);
 		}
+
+		&.toast-only {
+			background-color: transparent;
+		}
 	}
 
 	.browser-overlay-paused-message {

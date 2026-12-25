@@ -239,7 +239,9 @@ export class WebContentsViewHost extends Disposable {
 			? rawOverlays.filter(overlay => !overlay.isToast)
 			: rawOverlays;
 		const obscured = overlays.length > 0;
-		this._overlayPauseElement.classList.toggle('show-message', overlays.some(overlay => overlay.type === BrowserOverlayType.Notification));
+		const hasOnlyPassiveToasts = obscured && overlays.every(overlay => overlay.isToast);
+		this._overlayPauseElement.classList.toggle('show-message', overlays.some(overlay => overlay.type === BrowserOverlayType.Notification && !overlay.isToast));
+		this._overlayPauseElement.classList.toggle('toast-only', hasOnlyPassiveToasts);
 		if (obscured !== this._overlayObscured) {
 			this._overlayObscured = obscured;
 			this._refresh();

@@ -537,7 +537,6 @@ export class RemoteAgentPane extends EditorPane {
 			getWindow(parent),
 			() => focusWebContentsViewContainer(this.container),
 			{
-				ignoreNotificationToasts: true,
 				pauseHeading: localize('remoteSession.overlayPauseHeading', "Paused while Notification Center is open"),
 				pauseDetail: localize('remoteSession.overlayPauseDetail', "Close the notification center to return to the session."),
 			}

@@ -21,6 +21,7 @@ export enum BrowserOverlayType {
 const OVERLAY_DEFINITIONS: ReadonlyArray<{ className: string; type: BrowserOverlayType }> = [
 	{ className: 'monaco-menu-container', type: BrowserOverlayType.Menu },
 	{ className: 'action-list-submenu-panel', type: BrowserOverlayType.Menu },
+	{ className: 'ade-glass-select-portal', type: BrowserOverlayType.Menu },
 	{ className: 'quick-input-widget', type: BrowserOverlayType.QuickInput },
 	{ className: 'monaco-hover', type: BrowserOverlayType.Hover },
 	{ className: 'editor-widget', type: BrowserOverlayType.Hover },
@@ -30,6 +31,7 @@ const OVERLAY_DEFINITIONS: ReadonlyArray<{ className: string; type: BrowserOverl
 	{ className: 'notifications-center', type: BrowserOverlayType.Notification },
 	{ className: 'notification-toast-container', type: BrowserOverlayType.Notification },
 	{ className: 'aexus-work-view', type: BrowserOverlayType.Unknown },
+	{ className: 'aexus-explore-view', type: BrowserOverlayType.Unknown },
 	{ className: 'spotlight-overlay', type: BrowserOverlayType.Unknown },
 	{ className: 'part-grid-motion', type: BrowserOverlayType.Unknown },
 	// Context view is very generic, so treat the content as unknown
