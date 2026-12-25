@@ -730,6 +730,10 @@ export class WebviewElement extends Disposable implements IWebviewElement, Webvi
 			styles = this._options.transformCssVariables(styles);
 		}
 
+		if (this.element) {
+			this.element.style.colorScheme = (activeTheme === 'vscode-light' || activeTheme === 'vscode-high-contrast-light') ? 'light' : 'dark';
+		}
+
 		const reduceMotion = this._accessibilityService.isMotionReduced();
 		const screenReader = this._accessibilityService.isScreenReaderOptimized();
 

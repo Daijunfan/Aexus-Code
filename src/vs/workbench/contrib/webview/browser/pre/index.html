@@ -5,7 +5,7 @@
 	<meta charset="UTF-8">
 
 	<meta http-equiv="Content-Security-Policy"
-		content="default-src 'none'; script-src 'sha256-1Q4O8Vr6DPMws6zHA5+Wv3nhqTgUWQSbxA5NwC81jKc=' 'self'; frame-src 'self'; style-src 'unsafe-inline';">
+		content="default-src 'none'; script-src 'sha256-W5YBMPxBleqS7g8qH7/JDNXK3qNkk0/fp3XNktsTrHs=' 'self'; frame-src 'self'; style-src 'unsafe-inline';">
 
 	<!-- Disable pinch zooming -->
 	<meta name="viewport"
@@ -499,12 +499,28 @@
 		}
 
 		/**
+		 * @param {string | undefined} activeTheme
+		 * @return {'light' | 'dark' | undefined}
+		 */
+		const getColorScheme = (activeTheme) => {
+			if (!activeTheme) {
+				return undefined;
+			}
+			return (activeTheme === 'vscode-light' || activeTheme === 'vscode-high-contrast-light') ? 'light' : 'dark';
+		};
+
+		/**
 		 * @param {HTMLDocument?} document
 		 * @param {HTMLElement?} body
 		 */
 		const applyStyles = (document, body) => {
 			if (!document) {
 				return;
+			}
+
+			const colorScheme = getColorScheme(initData.activeTheme);
+			if (colorScheme) {
+				document.documentElement.style.colorScheme = colorScheme;
 			}
 
 			if (body) {
@@ -985,6 +1001,11 @@
 				initData.themeId = data.themeId;
 				initData.reduceMotion = data.reduceMotion;
 				initData.screenReader = data.screenReader;
+
+				const colorScheme = getColorScheme(initData.activeTheme);
+				if (colorScheme) {
+					document.documentElement.style.colorScheme = colorScheme;
+				}
 
 				const target = getActiveFrame();
 				if (!target) {
