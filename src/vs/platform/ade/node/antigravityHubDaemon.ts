@@ -29,6 +29,9 @@ export interface IAntigravityHubDaemonService {
 	ensureRunning(baseEnv?: NodeJS.ProcessEnv): Promise<IAntigravityHubState | undefined>;
 	getCurrentState(): IAntigravityHubState | undefined;
 	isActive(): Promise<boolean>;
+	isHubUrl(rawUrl: string): boolean;
+	isHubRequestNeedingRecovery(rawUrl: string, resourceType: string): boolean;
+	recoverAndGetBootstrapRedirect(rawUrl: string, resourceType: string): Promise<string | undefined>;
 	getBootstrapRedirect(rawUrl: string, resourceType: string): string | undefined;
 }
 
@@ -36,6 +39,8 @@ const BOOT_QUERY_PARAM = '_aexusBoot';
 const HUB_URL_RE = /http:\/\/(?:localhost|127\.0\.0\.1):(\d+)\/#t=([A-Za-z0-9_-]+)/;
 const STARTUP_TIMEOUT_MS = 10_000;
 const HEALTH_TIMEOUT_MS = 1_200;
+const WATCHDOG_INTERVAL_MS = 4_000;
+const AUTO_RESTART_MIN_GAP_MS = 5_000;
 
 const STRIP_CHILD_ENV_KEYS = [
 	'ELECTRON_RUN_AS_NODE',
@@ -213,22 +218,49 @@ export async function probeHubHasValidAuth(port: number, timeoutMs = 2500): Prom
 	});
 }
 
-function allocateLoopbackPort(): Promise<number> {
-	return new Promise<number>((resolve, reject) => {
+function isLoopbackPortFree(port: number): Promise<boolean> {
+	if (!Number.isInteger(port) || port <= 0 || port > 65535) {
+		return Promise.resolve(false);
+	}
+	return new Promise<boolean>(resolve => {
 		const server = net.createServer();
 		server.unref();
-		server.on('error', reject);
-		server.listen(0, '127.0.0.1', () => {
-			const addr = server.address();
-			const port = typeof addr === 'object' && addr ? addr.port : 0;
-			server.close(err => {
-				if (err || !port) {
-					reject(err ?? new Error('Failed to allocate loopback port'));
+		server.once('error', () => resolve(false));
+		server.listen(port, '127.0.0.1', () => {
+			server.close(() => resolve(true));
+		});
+	});
+}
+
+function allocateLoopbackPort(preferredPort?: number): Promise<number> {
+	return new Promise<number>((resolve, reject) => {
+		const tryBind = (port: number, allowFallback: boolean) => {
+			const server = net.createServer();
+			server.unref();
+			server.once('error', err => {
+				if (allowFallback) {
+					tryBind(0, false);
 				} else {
-					resolve(port);
+					reject(err);
 				}
 			});
-		});
+			server.listen(port, '127.0.0.1', () => {
+				const addr = server.address();
+				const bound = typeof addr === 'object' && addr ? addr.port : 0;
+				server.close(err => {
+					if (err || !bound) {
+						reject(err ?? new Error('Failed to allocate loopback port'));
+					} else {
+						resolve(bound);
+					}
+				});
+			});
+		};
+		if (preferredPort && Number.isInteger(preferredPort) && preferredPort > 0 && preferredPort <= 65535) {
+			tryBind(preferredPort, true);
+		} else {
+			tryBind(0, false);
+		}
 	});
 }
 
@@ -272,28 +304,39 @@ export async function findAgyBinary(env?: NodeJS.ProcessEnv, homedir = os.homedi
 	return undefined;
 }
 
-export function buildHubBootstrapRedirect(state: IAntigravityHubState | undefined, rawUrl: string, resourceType: string): string | undefined {
+export function buildHubBootstrapRedirect(
+	state: IAntigravityHubState | undefined,
+	rawUrl: string,
+	resourceType: string,
+	retiredPorts?: ReadonlySet<number>,
+): string | undefined {
 	if (!state || !state.bootstrapToken) {
 		return undefined;
 	}
 	if (resourceType !== 'subFrame' && resourceType !== 'mainFrame') {
 		return undefined;
 	}
-	const prefix = state.serverUrl;
-	if (rawUrl !== prefix && !rawUrl.startsWith(prefix + '/') && !rawUrl.startsWith(prefix + '?')) {
+	if (!rawUrl.startsWith('http://127.0.0.1:') && !rawUrl.startsWith('http://localhost:')) {
 		return undefined;
 	}
 	try {
 		const parsed = new URL(rawUrl);
-		if (parsed.origin !== prefix) {
+		const reqPort = Number(parsed.port);
+		const matchesCurrent = parsed.origin === state.serverUrl;
+		const matchesRetired = !matchesCurrent && Boolean(retiredPorts && reqPort > 0 && retiredPorts.has(reqPort));
+		if (!matchesCurrent && !matchesRetired) {
 			return undefined;
 		}
-		if (parsed.searchParams.has(BOOT_QUERY_PARAM)) {
+		const tokenTag = state.bootstrapToken.slice(0, 8);
+		if (matchesCurrent && parsed.searchParams.get(BOOT_QUERY_PARAM) === tokenTag) {
 			return undefined;
 		}
-		parsed.searchParams.set(BOOT_QUERY_PARAM, '1');
-		parsed.hash = `t=${encodeURIComponent(state.bootstrapToken)}`;
-		return parsed.toString();
+		const target = new URL(state.serverUrl);
+		target.pathname = parsed.pathname;
+		target.search = parsed.search;
+		target.searchParams.set(BOOT_QUERY_PARAM, tokenTag);
+		target.hash = `t=${encodeURIComponent(state.bootstrapToken)}`;
+		return target.toString();
 	} catch {
 		return undefined;
 	}
@@ -305,6 +348,11 @@ export class AntigravityHubDaemonService implements IAntigravityHubDaemonService
 
 	private _current: IAntigravityHubState | undefined;
 	private _inFlight: Promise<IAntigravityHubState | undefined> | undefined;
+	private _preferredPort: number | undefined;
+	private readonly _retiredPorts = new Set<number>();
+	private _lastBaseEnv: NodeJS.ProcessEnv | undefined;
+	private _watchdog: ReturnType<typeof setInterval> | undefined;
+	private _lastAutoRestartAt = 0;
 
 	constructor(
 		@ILogService private readonly _logService: ILogService,
@@ -319,8 +367,84 @@ export class AntigravityHubDaemonService implements IAntigravityHubDaemonService
 		return Boolean(this._current && isProcessAlive(this._current.pid));
 	}
 
+	isHubUrl(rawUrl: string): boolean {
+		if (!rawUrl.startsWith('http://127.0.0.1:') && !rawUrl.startsWith('http://localhost:')) {
+			return false;
+		}
+		const port = this._extractLoopbackPort(rawUrl);
+		if (!port) {
+			return false;
+		}
+		return port === this._current?.port || port === this._preferredPort || this._retiredPorts.has(port);
+	}
+
+	isHubRequestNeedingRecovery(rawUrl: string, resourceType: string): boolean {
+		if (resourceType !== 'subFrame' && resourceType !== 'mainFrame') {
+			return false;
+		}
+		if (!this.isHubUrl(rawUrl)) {
+			return false;
+		}
+		if (this._inFlight) {
+			return true;
+		}
+		return !this._current || !isProcessAlive(this._current.pid);
+	}
+
+	async recoverAndGetBootstrapRedirect(rawUrl: string, resourceType: string): Promise<string | undefined> {
+		if (!this.isHubUrl(rawUrl)) {
+			return undefined;
+		}
+		const state = await this.ensureRunning(this._lastBaseEnv);
+		return buildHubBootstrapRedirect(state, rawUrl, resourceType, this._retiredPorts);
+	}
+
 	getBootstrapRedirect(rawUrl: string, resourceType: string): string | undefined {
-		return buildHubBootstrapRedirect(this._current, rawUrl, resourceType);
+		return buildHubBootstrapRedirect(this._current, rawUrl, resourceType, this._retiredPorts);
+	}
+
+	private _extractLoopbackPort(rawUrl: string): number | undefined {
+		const m = /^http:\/\/(?:127\.0\.0\.1|localhost):(\d+)(?:[/?#]|$)/.exec(rawUrl);
+		if (!m) {
+			return undefined;
+		}
+		const port = Number(m[1]);
+		return Number.isInteger(port) && port > 0 && port <= 65535 ? port : undefined;
+	}
+
+	private _ensureWatchdog(): void {
+		if (this._watchdog || isWindows) {
+			return;
+		}
+		this._watchdog = setInterval(() => {
+			if (!this._current || this._inFlight) {
+				return;
+			}
+			if (isProcessAlive(this._current.pid)) {
+				return;
+			}
+			const now = Date.now();
+			if (now - this._lastAutoRestartAt < AUTO_RESTART_MIN_GAP_MS) {
+				return;
+			}
+			this._lastAutoRestartAt = now;
+			this._logService.warn(`[AntigravityHubDaemon] Persistent hub (pid ${this._current.pid}, port ${this._current.port}) exited; auto-restarting to keep sessions alive.`);
+			void this.ensureRunning(this._lastBaseEnv);
+		}, WATCHDOG_INTERVAL_MS);
+		(this._watchdog as unknown as { unref?(): void } | undefined)?.unref?.();
+	}
+
+	private _recordActiveState(state: IAntigravityHubState): void {
+		const prevPort = this._current?.port ?? this._preferredPort;
+		if (prevPort && prevPort !== state.port) {
+			this._retiredPorts.add(prevPort);
+		}
+		this._retiredPorts.delete(state.port);
+		if (!this._preferredPort) {
+			this._preferredPort = state.port;
+		}
+		this._current = state;
+		this._ensureWatchdog();
 	}
 
 	private _getStateDir(): string {
@@ -340,10 +464,13 @@ export class AntigravityHubDaemonService implements IAntigravityHubDaemonService
 		if (isWindows) {
 			return undefined;
 		}
+		if (baseEnv) {
+			this._lastBaseEnv = baseEnv;
+		}
 		if (this._inFlight) {
 			return this._inFlight;
 		}
-		const run = this._ensureRunningInternal(baseEnv).finally(() => {
+		const run = this._ensureRunningInternal(baseEnv ?? this._lastBaseEnv).finally(() => {
 			if (this._inFlight === run) {
 				this._inFlight = undefined;
 			}
@@ -357,10 +484,15 @@ export class AntigravityHubDaemonService implements IAntigravityHubDaemonService
 		if (this._current && isProcessAlive(this._current.pid) && await probeLoopbackHttp(this._current.port, 800)) {
 			const authOk = await probeHubHasValidAuth(this._current.port, 2000);
 			if (authOk !== false) {
+				this._ensureWatchdog();
 				return this._current;
 			}
 			this._logService.warn(`[AntigravityHubDaemon] Cached hub at ${this._current.serverUrl} (pid ${this._current.pid}) is unauthenticated; restarting to reload credentials.`);
 			await this._terminateStaleHub(this._current.pid);
+		}
+		const preferredPort = this._current?.port ?? this._preferredPort;
+		if (preferredPort && !this._preferredPort) {
+			this._preferredPort = preferredPort;
 		}
 		this._current = undefined;
 
@@ -369,7 +501,7 @@ export class AntigravityHubDaemonService implements IAntigravityHubDaemonService
 		if (persisted) {
 			const authOk = await probeHubHasValidAuth(persisted.port, 2500);
 			if (authOk !== false) {
-				this._current = persisted;
+				this._recordActiveState(persisted);
 				this._logService.info(`[AntigravityHubDaemon] Reattached to persistent hub at ${persisted.serverUrl} (pid ${persisted.pid}).`);
 				return persisted;
 			}
@@ -377,15 +509,17 @@ export class AntigravityHubDaemonService implements IAntigravityHubDaemonService
 			await this._terminateStaleHub(persisted.pid);
 		}
 
-		// 3. Spawn a new detached agy --hub daemon so sessions survive future hot updates.
+		// 3. Spawn a new detached agy --hub daemon (reclaiming the previous port whenever free so
+		//    already-running extension hosts and webviews reconnect seamlessly after Antigravity updates).
 		const binaryPath = await findAgyBinary(baseEnv);
 		if (!binaryPath) {
 			return undefined;
 		}
 
 		try {
-			const spawned = await this._spawnDetachedHub(binaryPath, baseEnv);
-			this._current = spawned;
+			const reclaimPort = preferredPort && await isLoopbackPortFree(preferredPort) ? preferredPort : undefined;
+			const spawned = await this._spawnDetachedHub(binaryPath, baseEnv, reclaimPort);
+			this._recordActiveState(spawned);
 			return spawned;
 		} catch (err) {
 			this._logService.warn(`[AntigravityHubDaemon] Failed to start persistent hub, falling back to extension-managed hub: ${err instanceof Error ? err.message : String(err)}`);
@@ -439,11 +573,11 @@ export class AntigravityHubDaemonService implements IAntigravityHubDaemonService
 		} catch { /* ignore */ }
 	}
 
-	private async _spawnDetachedHub(binaryPath: string, baseEnv?: NodeJS.ProcessEnv): Promise<IAntigravityHubState> {
+	private async _spawnDetachedHub(binaryPath: string, baseEnv?: NodeJS.ProcessEnv, preferredPort?: number): Promise<IAntigravityHubState> {
 		const stateDir = this._getStateDir();
 		mkdirSync(stateDir, { recursive: true, mode: 0o700 });
 
-		const port = await allocateLoopbackPort();
+		const port = await allocateLoopbackPort(preferredPort);
 		const logPath = this._getLogFilePath();
 		const logFd = openSync(logPath, fsConstants.O_CREAT | fsConstants.O_WRONLY | fsConstants.O_TRUNC, 0o600);
 

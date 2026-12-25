@@ -436,6 +436,12 @@ export class CodeApplication extends Disposable {
 		};
 
 		session.defaultSession.webRequest.onBeforeRequest((details, callback) => {
+			if (this.antigravityHubDaemonService?.isHubRequestNeedingRecovery(details.url, details.resourceType)) {
+				void this.antigravityHubDaemonService.recoverAndGetBootstrapRedirect(details.url, details.resourceType)
+					.then(redirectURL => callback(redirectURL ? { redirectURL } : {}))
+					.catch(() => callback({}));
+				return;
+			}
 			const agyBootstrapRedirect = this.antigravityHubDaemonService?.getBootstrapRedirect(details.url, details.resourceType);
 			if (agyBootstrapRedirect) {
 				return callback({ redirectURL: agyBootstrapRedirect });
@@ -479,6 +485,12 @@ export class CodeApplication extends Disposable {
 			}
 
 			return callback({ cancel: false });
+		});
+
+		session.defaultSession.webRequest.onErrorOccurred(details => {
+			if (details.error === 'net::ERR_CONNECTION_REFUSED' && this.antigravityHubDaemonService?.isHubUrl(details.url)) {
+				void this.antigravityHubDaemonService.ensureRunning();
+			}
 		});
 
 		// Configure SVG header content type properly
