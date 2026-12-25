@@ -4,8 +4,23 @@
  *--------------------------------------------------------------------------------------------*/
 
 import assert from 'assert';
+import { spawn } from 'child_process';
+import { promises as fs } from 'fs';
+import * as http from 'http';
+import * as os from 'os';
+import * as path from '../../../../base/common/path.js';
+import { isWindows } from '../../../../base/common/platform.js';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../base/test/common/utils.js';
-import { buildHubBootstrapRedirect, IAntigravityHubState } from '../../node/antigravityHubDaemon.js';
+import { NullLogService } from '../../../log/common/log.js';
+import {
+	AntigravityHubDaemonService,
+	buildHubBootstrapRedirect,
+	IAntigravityHubState,
+	isProcessAlive,
+	mintHubBootstrapToken,
+	probeHubHasRunningConversations,
+	probeHubServerConfiguration,
+} from '../../node/antigravityHubDaemon.js';
 
 suite('AntigravityHubDaemon', () => {
 	ensureNoDisposablesAreLeakedInTestSuite();
@@ -46,6 +61,14 @@ suite('AntigravityHubDaemon', () => {
 		assert.strictEqual(buildHubBootstrapRedirect(stateV1, 'http://127.0.0.1:50268/app.js', 'script'), undefined);
 	});
 
+	test('supports fresh single-use override token while keeping stable _aexusBoot hub tag', () => {
+		const redirected = buildHubBootstrapRedirect(stateV1, 'http://127.0.0.1:50268/c/conv-1', 'subFrame', undefined, 'fresh9999token');
+		assert.strictEqual(redirected, 'http://127.0.0.1:50268/c/conv-1?_aexusBoot=aaaa1111#t=fresh9999token');
+
+		// Subsequent load with matching _aexusBoot stays idempotent
+		assert.strictEqual(buildHubBootstrapRedirect(stateV1, redirected!, 'subFrame', undefined, 'another8888token'), undefined);
+	});
+
 	test('re-bootstraps iframe with new token after hub respawns on the same port', () => {
 		const staleBootUrl = 'http://127.0.0.1:50268/c/conv-1?_aexusBoot=aaaa1111';
 		const redirected = buildHubBootstrapRedirect(stateV2SamePort, staleBootUrl, 'subFrame');
@@ -56,5 +79,346 @@ suite('AntigravityHubDaemon', () => {
 		const retired = new Set([50268]);
 		const redirected = buildHubBootstrapRedirect(stateV3NewPort, 'http://127.0.0.1:50268/c/conv-1?_aexusBoot=cccc3333', 'subFrame', retired);
 		assert.strictEqual(redirected, 'http://127.0.0.1:51999/c/conv-1?_aexusBoot=eeee5555#t=eeee5555ffff6666');
+	});
+
+	test('probes server configuration, running conversations, and mints fresh single-use tokens without Origin header', async () => {
+		const csrf = 'test-csrf-token-1234';
+		let sidecarsEnabled = true;
+		let trajectoryStatus = 'CASCADE_RUN_STATUS_IDLE';
+		let failTrajectories = false;
+		let mintCounter = 0;
+		const seenMintOrigins: Array<string | undefined> = [];
+		const seenAllowedOrigins: string[] = [];
+
+		const server = http.createServer((req, res) => {
+			let body = '';
+			req.setEncoding('utf8');
+			req.on('data', chunk => { body += chunk; });
+			req.on('end', () => {
+				if (req.url === '/' && req.method === 'GET') {
+					res.writeHead(200, { 'Content-Type': 'text/html' });
+					res.end('<html>ok</html>');
+					return;
+				}
+				if (req.headers['x-codeium-csrf-token'] !== csrf) {
+					res.writeHead(403);
+					res.end('forbidden');
+					return;
+				}
+				if (req.url === '/exa.language_server_pb.LanguageServerService/GetServerConfiguration') {
+					res.writeHead(200, { 'Content-Type': 'application/json' });
+					res.end(JSON.stringify({ config: { sidecars: sidecarsEnabled ? { enabled: true } : {} } }));
+					return;
+				}
+				if (req.url === '/exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories') {
+					if (failTrajectories) {
+						res.writeHead(500);
+						res.end('error');
+						return;
+					}
+					res.writeHead(200, { 'Content-Type': 'application/json' });
+					res.end(JSON.stringify({
+						trajectorySummaries: {
+							'conv-1': { status: trajectoryStatus },
+						},
+					}));
+					return;
+				}
+				if (req.url === '/auth/mint') {
+					seenMintOrigins.push(typeof req.headers['origin'] === 'string' ? req.headers['origin'] : undefined);
+					const parsed = JSON.parse(body || '{}') as { allowedOrigin?: string };
+					if (parsed.allowedOrigin) {
+						seenAllowedOrigins.push(parsed.allowedOrigin);
+					}
+					mintCounter++;
+					res.writeHead(200, { 'Content-Type': 'application/json' });
+					res.end(JSON.stringify({ bootstrapToken: `minted-token-${mintCounter}` }));
+					return;
+				}
+				res.writeHead(404);
+				res.end();
+			});
+		});
+
+		await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+		const addr = server.address();
+		const port = typeof addr === 'object' && addr ? addr.port : 0;
+		const serverUrl = `http://127.0.0.1:${port}`;
+
+		try {
+			const cfg1 = await probeHubServerConfiguration(port, csrf);
+			assert.deepStrictEqual(cfg1, { sidecarsEnabled: true });
+
+			sidecarsEnabled = false;
+			const cfg2 = await probeHubServerConfiguration(port, csrf);
+			assert.deepStrictEqual(cfg2, { sidecarsEnabled: false });
+
+			assert.strictEqual(await probeHubHasRunningConversations(port, csrf), false);
+
+			trajectoryStatus = 'CASCADE_RUN_STATUS_RUNNING';
+			assert.strictEqual(await probeHubHasRunningConversations(port, csrf), true);
+
+			failTrajectories = true;
+			assert.strictEqual(await probeHubHasRunningConversations(port, csrf), undefined);
+
+			const tok1 = await mintHubBootstrapToken(port, serverUrl, csrf);
+			const tok2 = await mintHubBootstrapToken(port, serverUrl, csrf);
+			assert.strictEqual(tok1, 'minted-token-1');
+			assert.strictEqual(tok2, 'minted-token-2');
+			assert.deepStrictEqual(seenMintOrigins, [undefined, undefined]);
+			assert.deepStrictEqual(seenAllowedOrigins, [serverUrl, serverUrl]);
+		} finally {
+			await new Promise<void>(resolve => server.close(() => resolve()));
+		}
+	});
+
+	test('preserves active legacy agy hub and migrates onto language_server on a fresh port with per-frame /auth/mint', async function () {
+		if (isWindows) {
+			this.skip();
+		}
+		const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aexus-hub-daemon-test-'));
+		const legacyCsrf = 'legacy-csrf-token';
+		let legacyServer: http.Server | undefined;
+		let legacyDummyPid: number | undefined;
+		let spawnedLsPid: number | undefined;
+		let service: AntigravityHubDaemonService | undefined;
+
+		try {
+			// Start a mock legacy agy hub reporting sidecars disabled + an active running conversation.
+			legacyServer = http.createServer((req, res) => {
+				if (req.url === '/' && req.method === 'GET') {
+					res.writeHead(200, { 'Content-Type': 'text/html' });
+					res.end(`<html>"csrfToken":"${legacyCsrf}"</html>`);
+					return;
+				}
+				if (req.url === '/exa.language_server_pb.LanguageServerService/GetAuthStatus') {
+					res.writeHead(200, { 'Content-Type': 'application/json' });
+					res.end(JSON.stringify({ authResult: { hasValidAuth: true } }));
+					return;
+				}
+				if (req.url === '/exa.language_server_pb.LanguageServerService/GetServerConfiguration') {
+					res.writeHead(200, { 'Content-Type': 'application/json' });
+					res.end(JSON.stringify({ config: { sidecars: {} } }));
+					return;
+				}
+				if (req.url === '/exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories') {
+					res.writeHead(200, { 'Content-Type': 'application/json' });
+					res.end(JSON.stringify({
+						trajectorySummaries: {
+							'active-swarm': { status: 'CASCADE_RUN_STATUS_RUNNING' },
+						},
+					}));
+					return;
+				}
+				res.writeHead(404);
+				res.end();
+			});
+			await new Promise<void>(resolve => legacyServer!.listen(0, '127.0.0.1', resolve));
+			const legacyAddr = legacyServer.address();
+			const legacyPort = typeof legacyAddr === 'object' && legacyAddr ? legacyAddr.port : 0;
+
+			// Spawn a harmless dummy process representing the active legacy agy --hub PID.
+			const legacyChild = spawn(process.execPath, ['-e', 'setInterval(() => {}, 10000);'], { stdio: 'ignore' });
+			legacyDummyPid = legacyChild.pid;
+			assert.ok(legacyDummyPid && isProcessAlive(legacyDummyPid));
+
+			await fs.writeFile(path.join(tmpDir, 'antigravity-hub.json'), JSON.stringify({
+				pid: legacyDummyPid,
+				port: legacyPort,
+				serverUrl: `http://127.0.0.1:${legacyPort}`,
+				bootstrapToken: 'legacy1111token',
+				binaryPath: '/usr/local/bin/agy',
+				startedAt: Date.now(),
+				backend: 'agy',
+				sidecarsEnabled: false,
+				csrfToken: legacyCsrf,
+			}), { mode: 0o600 });
+
+			// Create a mock language_server script that verifies --enable_sidecars and env CSRF (not argv).
+			const mockLsPath = path.join(tmpDir, 'mock_language_server');
+			const mockLsScript = `#!${process.execPath}
+const http = require('http');
+const args = process.argv.slice(2);
+if (!args.includes('--enable_sidecars') || args.includes('--allow_all_sidecars') || args.includes('--csrf_token')) {
+	process.exit(42);
+}
+const portIdx = args.indexOf('--http_server_port');
+const port = portIdx >= 0 ? Number(args[portIdx + 1]) : 0;
+const csrf = process.env.ANTIGRAVITY_SERVER_CSRF_TOKEN || '';
+if (!port || !csrf || process.env.AGY_REQUIRE_AUTHENTICATED_UI_BOOTSTRAP !== '1') {
+	process.exit(43);
+}
+let mintSeq = 0;
+const server = http.createServer((req, res) => {
+	let body = '';
+	req.setEncoding('utf8');
+	req.on('data', c => body += c);
+	req.on('end', () => {
+		if (req.url === '/' && req.method === 'GET') {
+			res.writeHead(200, { 'Content-Type': 'text/html' });
+			res.end('<html>ls-ok</html>');
+			return;
+		}
+		if (req.headers['x-codeium-csrf-token'] !== csrf) {
+			res.writeHead(403);
+			res.end('bad-csrf');
+			return;
+		}
+		if (req.url === '/auth/mint') {
+			mintSeq++;
+			res.writeHead(200, { 'Content-Type': 'application/json' });
+			res.end(JSON.stringify({ bootstrapToken: 'lsboot' + String(mintSeq).padStart(6, '0') }));
+			return;
+		}
+		if (req.url === '/exa.language_server_pb.LanguageServerService/GetServerConfiguration') {
+			res.writeHead(200, { 'Content-Type': 'application/json' });
+			res.end(JSON.stringify({ config: { sidecars: { enabled: true } } }));
+			return;
+		}
+		if (req.url === '/exa.language_server_pb.LanguageServerService/GetAuthStatus') {
+			res.writeHead(200, { 'Content-Type': 'application/json' });
+			res.end(JSON.stringify({ authResult: { hasValidAuth: true } }));
+			return;
+		}
+		res.writeHead(404);
+		res.end();
+	});
+});
+server.listen(port, '127.0.0.1');
+process.on('SIGTERM', () => server.close(() => process.exit(0)));
+`;
+			await fs.writeFile(mockLsPath, mockLsScript, { mode: 0o700 });
+
+			service = new AntigravityHubDaemonService(new NullLogService(), tmpDir);
+			const state = await service.ensureRunning({
+				...process.env,
+				AEXUS_ANTIGRAVITY_LS_PATH: mockLsPath,
+			});
+
+			assert.ok(state, 'expected language_server hub to start');
+			spawnedLsPid = state.pid;
+			assert.strictEqual(state.backend, 'language_server');
+			assert.strictEqual(state.sidecarsEnabled, true);
+			assert.notStrictEqual(state.port, legacyPort, 'must allocate a fresh port while legacy hub is active');
+			assert.strictEqual(isProcessAlive(legacyDummyPid), true, 'active legacy agy hub must NOT be killed');
+			assert.strictEqual('csrfToken' in state, false, 'csrfToken must never be exposed on public IAntigravityHubState');
+
+			// Verify persisted file has csrfToken and 0600 permissions.
+			const persistedRaw = JSON.parse(await fs.readFile(path.join(tmpDir, 'antigravity-hub.json'), 'utf8')) as Record<string, unknown>;
+			assert.strictEqual(typeof persistedRaw['csrfToken'], 'string');
+			assert.strictEqual(persistedRaw['backend'], 'language_server');
+			assert.strictEqual(persistedRaw['sidecarsEnabled'], true);
+
+			// Verify per-frame fresh single-use token minting and redirect-loop guard.
+			assert.strictEqual(service.needsBootstrapRedirect(`${state.serverUrl}/c/conv-a`, 'subFrame'), true);
+			assert.strictEqual(service.needsBootstrapRedirect(`${state.serverUrl}/app.js`, 'script'), false);
+			assert.strictEqual(service.needsBootstrapRedirect('http://127.0.0.1:65432/?token=sidecar', 'subFrame'), false);
+
+			const redir1 = await service.mintBootstrapRedirect(`${state.serverUrl}/c/conv-a`, 'subFrame');
+			const redir2 = await service.mintBootstrapRedirect(`${state.serverUrl}/c/conv-b`, 'subFrame');
+			assert.ok(redir1 && redir2);
+			const u1 = new URL(redir1);
+			const u2 = new URL(redir2);
+			assert.strictEqual(u1.searchParams.get('_aexusBoot'), state.bootstrapToken.slice(0, 8));
+			assert.strictEqual(u2.searchParams.get('_aexusBoot'), state.bootstrapToken.slice(0, 8));
+			assert.notStrictEqual(u1.hash, u2.hash, 'each frame must receive a distinct single-use #t= token');
+
+			// Already-bootstrapped URL must NOT trigger redirect again.
+			assert.strictEqual(service.needsBootstrapRedirect(redir1, 'subFrame'), false);
+			assert.strictEqual(await service.mintBootstrapRedirect(redir1, 'subFrame'), undefined);
+
+			// Legacy retired port frame reloads redirect cleanly to the new sidecar-enabled hub port.
+			const migrated = await service.mintBootstrapRedirect(`http://127.0.0.1:${legacyPort}/c/conv-a?_aexusBoot=legacy11`, 'subFrame');
+			assert.ok(migrated && migrated.startsWith(`${state.serverUrl}/c/conv-a`));
+		} finally {
+			service?.dispose();
+			if (spawnedLsPid) {
+				try { process.kill(spawnedLsPid, 'SIGTERM'); } catch { /* ignore */ }
+			}
+			if (legacyDummyPid) {
+				try { process.kill(legacyDummyPid, 'SIGTERM'); } catch { /* ignore */ }
+			}
+			if (legacyServer) {
+				await new Promise<void>(resolve => legacyServer!.close(() => resolve()));
+			}
+			await fs.rm(tmpDir, { recursive: true, force: true });
+		}
+	});
+
+	test('reuses running language_server hub even when sidecars.enabled is false (no restart churn)', async function () {
+		if (isWindows) {
+			this.skip();
+		}
+		const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aexus-hub-ls-reuse-test-'));
+		const csrf = 'ls-reuse-csrf';
+		let server: http.Server | undefined;
+		let dummyPid: number | undefined;
+		let service: AntigravityHubDaemonService | undefined;
+
+		try {
+			server = http.createServer((req, res) => {
+				if (req.url === '/' && req.method === 'GET') {
+					res.writeHead(200, { 'Content-Type': 'text/html' });
+					res.end('<html>ok</html>');
+					return;
+				}
+				if (req.url === '/exa.language_server_pb.LanguageServerService/GetAuthStatus') {
+					res.writeHead(200, { 'Content-Type': 'application/json' });
+					res.end(JSON.stringify({ authResult: { hasValidAuth: true } }));
+					return;
+				}
+				if (req.url === '/exa.language_server_pb.LanguageServerService/GetServerConfiguration') {
+					res.writeHead(200, { 'Content-Type': 'application/json' });
+					res.end(JSON.stringify({ config: { sidecars: {} } }));
+					return;
+				}
+				res.writeHead(404);
+				res.end();
+			});
+			await new Promise<void>(resolve => server!.listen(0, '127.0.0.1', resolve));
+			const addr = server.address();
+			const port = typeof addr === 'object' && addr ? addr.port : 0;
+
+			const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 10000);'], { stdio: 'ignore' });
+			dummyPid = child.pid;
+			assert.ok(dummyPid && isProcessAlive(dummyPid));
+
+			// Create a dummy executable that would fail if ever spawned.
+			const fakeLsPath = path.join(tmpDir, 'should_not_spawn');
+			await fs.writeFile(fakeLsPath, '#!/bin/sh\nexit 99\n', { mode: 0o700 });
+
+			await fs.writeFile(path.join(tmpDir, 'antigravity-hub.json'), JSON.stringify({
+				pid: dummyPid,
+				port,
+				serverUrl: `http://127.0.0.1:${port}`,
+				bootstrapToken: 'lsreuse11token',
+				binaryPath: fakeLsPath,
+				startedAt: Date.now(),
+				backend: 'language_server',
+				sidecarsEnabled: false,
+				csrfToken: csrf,
+			}), { mode: 0o600 });
+
+			service = new AntigravityHubDaemonService(new NullLogService(), tmpDir);
+			const env = { ...process.env, AEXUS_ANTIGRAVITY_LS_PATH: fakeLsPath };
+
+			// First call reattaches via Step 2 (persisted); second call reuses via Step 1 (cached).
+			const first = await service.ensureRunning(env);
+			const second = await service.ensureRunning(env);
+			assert.strictEqual(first?.pid, dummyPid);
+			assert.strictEqual(first?.port, port);
+			assert.strictEqual(second?.pid, dummyPid);
+			assert.strictEqual(second?.port, port);
+			assert.strictEqual(isProcessAlive(dummyPid), true);
+		} finally {
+			service?.dispose();
+			if (dummyPid) {
+				try { process.kill(dummyPid, 'SIGTERM'); } catch { /* ignore */ }
+			}
+			if (server) {
+				await new Promise<void>(resolve => server!.close(() => resolve()));
+			}
+			await fs.rm(tmpDir, { recursive: true, force: true });
+		}
 	});
 });

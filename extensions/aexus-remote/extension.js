@@ -257,9 +257,12 @@ if (files[0] && now - files[0].mtime < 12000) console.log(files[0].id);
 				}
 
 				res.end(JSON.stringify({ opened: false, promoted: false }));
-			} catch {
-				res.writeHead(200, { 'Content-Type': 'application/json' });
-				res.end(JSON.stringify({ opened: false, promoted: false }));
+			} catch (err) {
+				console.error('[aexus-remote] open-in-host failed:', err);
+				if (!res.headersSent) {
+					res.writeHead(200, { 'Content-Type': 'application/json' });
+				}
+				res.end(JSON.stringify({ opened: false, promoted: false, error: err instanceof Error ? err.message : String(err) }));
 			}
 			return;
 		}
@@ -347,7 +350,7 @@ run="$HOME/.aexus-code-server/run/inline-${version}"
 mkdir -p "$run"
 chmod 700 "$run"
 read -r new_token
-stamp=$(stat -c '%Y-%s' "$root/out/server-main.js" 2>/dev/null || stat -f '%m-%z' "$root/out/server-main.js" 2>/dev/null || echo 0)
+stamp=$(for f in "$root/out/server-main.js" "$root/out/vs/code/browser/workbench/workbench.js" "$root/out/vs/code/browser/workbench/workbench.css"; do stat -c '%Y-%s' "$f" 2>/dev/null || stat -f '%m-%z' "$f" 2>/dev/null || echo 0; done | tr '\n' ':')
 sock="$run/server.sock"
 reused=0
 if test "${forceRestart ? 1 : 0}" -eq 0 && test -f "$run/server.pid" && test -f "$run/key" && test -S "$sock" && test "$(cat "$run/server.stamp" 2>/dev/null)" = "$stamp"; then

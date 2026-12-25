@@ -7,6 +7,7 @@ import './workView.css';
 import { getZoomFactor, onDidChangeZoomLevel } from '../../../../base/browser/browser.js';
 import { $, addDisposableListener, DisposableResizeObserver, EventType, getDomNodePagePosition } from '../../../../base/browser/dom.js';
 import { StandardKeyboardEvent } from '../../../../base/browser/keyboardEvent.js';
+import { hideOverlaysIn } from '../../../../base/browser/overlayLayoutElement.js';
 import { mainWindow } from '../../../../base/browser/window.js';
 import { toErrorMessage } from '../../../../base/common/errorMessage.js';
 import { KeyCode, KeyMod } from '../../../../base/common/keyCodes.js';
@@ -38,6 +39,7 @@ export class WorkViewHost extends Disposable {
 	private readonly retry = $<HTMLButtonElement>('button', { type: 'button' }, localize('retryWork', "Retry"));
 	private readonly status = $('.aexus-work-status', {}, this.message, this.retry);
 	private readonly host: WebContentsViewHost;
+	private readonly coveredViews = this._register(new MutableDisposable());
 	private readonly downloadError = this._register(new MutableDisposable());
 	private model?: IBrowserViewModel;
 	private origin?: string;
@@ -61,6 +63,7 @@ export class WorkViewHost extends Disposable {
 	) {
 		super();
 		const { mainContainer } = layoutService;
+		this.container.style.display = 'none';
 		mainContainer.appendChild(this.container);
 		this._register(toDisposable(() => {
 			this.container.remove();
@@ -137,6 +140,10 @@ export class WorkViewHost extends Disposable {
 	}
 
 	setVisible(active: boolean): void {
+		// Hide native Build surfaces before our own overlay anchor becomes visible.
+		if (active && !this.active) {
+			this.coveredViews.value = hideOverlaysIn(this.layoutService.mainContainer);
+		}
 		this.active = active;
 		this.layoutService.mainContainer.classList.toggle('aexus-work-mode-active', active);
 		this.container.style.display = active ? '' : 'none';
@@ -144,6 +151,7 @@ export class WorkViewHost extends Disposable {
 		if (active) {
 			this.container.focus();
 		} else {
+			this.coveredViews.clear();
 			this.downloadError.clear();
 			this.layoutService.focusPart(Parts.EDITOR_PART, mainWindow);
 		}

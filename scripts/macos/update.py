@@ -18,10 +18,13 @@ STATE = Path.home() / '.local/state/aexus-code/update'
 REGISTER = '/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister'
 
 # Match third-party coding agent backends spawned inside Aexus Code's workspace extension host.
-# Detached daemons (e.g. persistent agy --hub under PID 1), remote SSH sessions, and external
-# desktop/terminal agents are NOT descendants of Aexus Code and survive app restart uninterrupted.
+# Detached daemons (e.g. persistent language_server --standalone / agy --hub under PID 1),
+# remote SSH sessions, and external desktop/terminal agents are NOT descendants of Aexus Code
+# and survive app restart uninterrupted.
 IN_APP_ENGINE_PATTERNS = {
-    'antigravity': re.compile(r'(?:^|[ /\t])agy(?:\s|$).*--hub\b'),
+    'antigravity': re.compile(
+        r'(?:^|[ /\t])(?:agy(?:\s|$).*--hub\b|language_server(?:_[A-Za-z0-9_-]+)?(?:\s|$).*(?:--standalone\b|--subclient_type(?:=|\s+)hub\b))'
+    ),
     'codex': re.compile(r'(?:^|[ /\t])codex(?:\s|$)'),
     'claude': re.compile(r'(?:^|[ /\t])claude(?:\s|$)'),
     'kilo': re.compile(r'(?:^|[ /\t])(?:kilo|kilocode)(?:\s|$)'),
@@ -95,10 +98,12 @@ def workspace_ext_host_commands(main_pids, window_pids):
         for pid, pgid, args in children.get(parent, ()):
             if pid in seen or pid in excluded:
                 continue
-            # Persistent AntigravityHubDaemon is spawned directly by Electron main with
-            # detached: true (setsid => pgid == pid) and stdio: 'ignore'. Its ppid remains
-            # main's PID until main exits, at which point macOS reparents it to PID 1 and it
-            # continues serving all Antigravity turns uninterrupted across the app restart.
+            # Persistent AntigravityHubDaemon (language_server --standalone / --subclient_type hub
+            # or legacy agy --hub) is spawned directly by Electron main with detached: true
+            # (setsid => pgid == pid) and stdio: 'ignore'. Its ppid remains main's PID until main
+            # exits, at which point macOS reparents it to PID 1 and it (along with its detached
+            # sidecar subtree) continues serving all Antigravity turns uninterrupted across the
+            # app restart.
             if parent in main_pids and pgid == pid and pgid != parent and IN_APP_ENGINE_PATTERNS['antigravity'].search(args):
                 continue
             seen.add(pid)

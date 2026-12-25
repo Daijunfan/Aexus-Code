@@ -224,6 +224,8 @@ export function configureAntigravityMultiTabApi(
 	isAutoAcceptEnabled: () => boolean,
 	patchedApis: WeakSet<object>,
 	patchedConnections: WeakSet<object>,
+	pinnedConversations?: WeakMap<vscode.WebviewView, string>,
+	pinnedSettled?: WeakSet<vscode.WebviewView>,
 ): void {
 	const manager = api.agentEditManager;
 	if (!manager) {
@@ -288,12 +290,20 @@ export function configureAntigravityMultiTabApi(
 		const origHandleDidChangeUrl = api.handleDidChangeUrl.bind(api);
 		api.handleDidChangeUrl = async (conn: AntigravityConnection, url: { path?: string }) => {
 			wrapConnection(conn);
+			const isActiveVisibleMain = conn.type === 'main' && api.views.includes(conn) && conn.view.visible;
 			if (conn.type === 'main' && typeof url?.path === 'string') {
 				const match = url.path.match(/^\/c\/([^/]+)$/);
 				if (match) {
 					viewConversations.set(conn.view, match[1]);
+					if (isActiveVisibleMain && pinnedConversations?.has(conn.view)) {
+						pinnedConversations.set(conn.view, match[1]);
+						pinnedSettled?.add(conn.view);
+					}
 				} else if (url.path === '/') {
 					viewConversations.set(conn.view, undefined);
+					if (isActiveVisibleMain && pinnedSettled?.has(conn.view)) {
+						pinnedConversations?.delete(conn.view);
+					}
 				}
 			}
 			// Never let a parked / background view overwrite the active tab's workspaceState
@@ -388,6 +398,7 @@ export class ExtHostWebviewViews implements extHostProtocol.ExtHostWebviewViewsS
 	private readonly _parkedAntigravity = new WeakMap<vscode.WebviewView, AntigravityConnection>();
 	private readonly _antigravityViewConversation = new WeakMap<vscode.WebviewView, string | undefined>();
 	private readonly _antigravityPinnedConversation = new WeakMap<vscode.WebviewView, string>();
+	private readonly _antigravityPinnedSettled = new WeakSet<vscode.WebviewView>();
 	private readonly _antigravityEditorViews = new WeakSet<vscode.WebviewView>();
 	private readonly _patchedAntigravityPanels = new WeakSet<object>();
 	private readonly _patchedAntigravityApis = new WeakSet<object>();
@@ -528,17 +539,24 @@ export class ExtHostWebviewViews implements extHostProtocol.ExtHostWebviewViewsS
 						() => this._autoAcceptAntigravityEdits,
 						this._patchedAntigravityApis,
 						this._patchedAntigravityConnections,
+						this._antigravityPinnedConversation,
+						this._antigravityPinnedSettled,
 					);
 				}
 			};
 			configureApi();
 			const ensurePinnedConversation = (conn: AntigravityConnection | undefined) => {
-				if (!pinnedConvId || !conn?.api?.openConversation) { return; }
+				const targetPinned = this._antigravityPinnedConversation.get(revivedView);
+				if (!targetPinned || !conn?.api?.openConversation) { return; }
 				const current = this._antigravityViewConversation.get(revivedView);
-				if (current === pinnedConvId) { return; }
+				if (current === targetPinned) {
+					this._antigravityPinnedSettled.add(revivedView);
+					return;
+				}
 				void (conn.ready ?? Promise.resolve()).then(() => {
-					if (!revivedView.visible || this._antigravityViewConversation.get(revivedView) === pinnedConvId) { return; }
-					return conn.api?.openConversation?.({ cascadeId: pinnedConvId! });
+					const latestPinned = this._antigravityPinnedConversation.get(revivedView);
+					if (!latestPinned || !revivedView.visible || this._antigravityViewConversation.get(revivedView) === latestPinned) { return; }
+					return conn.api?.openConversation?.({ cascadeId: latestPinned });
 				}).catch(() => { });
 			};
 			const activate = () => {

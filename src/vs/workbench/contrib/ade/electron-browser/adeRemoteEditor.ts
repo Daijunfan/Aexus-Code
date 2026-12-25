@@ -865,26 +865,48 @@ function hashVirtualKey(raw: string): string {
 function registerRemoteVirtualDoc(
 	accessor: ServicesAccessor,
 	opts: { readonly alias?: string; readonly label?: string; readonly resourceKey?: string; readonly content: string; readonly languageId?: string },
-): URI {
+): { readonly uri: URI; readonly label: string } {
 	const textModelService = accessor.get(ITextModelService);
 	const modelService = accessor.get(IModelService);
 	const languageService = accessor.get(ILanguageService);
+
+	const normalizeLanguageId = (raw?: string): string => {
+		const trimmed = (raw || '').trim();
+		return trimmed && languageService.isRegisteredLanguageId(trimmed) ? trimmed : 'plaintext';
+	};
+
+	const lookupVirtualDoc = (resource: URI): { readonly content: string; readonly languageId?: string } | undefined => {
+		const direct = remoteVirtualDocs.get(resource.toString()) ?? remoteVirtualDocs.get(resource.with({ fragment: '' }).toString());
+		if (direct) {
+			return direct;
+		}
+		if (resource.query) {
+			const suffix = '?' + resource.query;
+			for (const [key, entry] of remoteVirtualDocs) {
+				if (key.endsWith(suffix)) {
+					return entry;
+				}
+			}
+		}
+		return undefined;
+	};
 
 	if (!remoteVirtualProviderRegistered) {
 		remoteVirtualProviderRegistered = true;
 		textModelService.registerTextModelContentProvider(REMOTE_VIRTUAL_SCHEME, {
 			provideTextContent: async (resource: URI) => {
-				const entry = remoteVirtualDocs.get(resource.toString());
+				const entry = lookupVirtualDoc(resource);
 				if (!entry) {
 					return null;
 				}
 				const existing = modelService.getModel(resource);
-				const lang = entry.languageId ? languageService.createById(entry.languageId) : null;
+				const resolvedLangId = normalizeLanguageId(entry.languageId);
+				const lang = languageService.createById(resolvedLangId);
 				if (existing) {
 					if (existing.getValue() !== entry.content) {
 						existing.setValue(entry.content);
 					}
-					if (lang) {
+					if (existing.getLanguageId() !== lang.languageId) {
 						existing.setLanguage(lang.languageId);
 					}
 					return existing;
@@ -895,14 +917,16 @@ function registerRemoteVirtualDoc(
 	}
 
 	const safeAlias = (opts.alias || 'remote').replace(/[^a-zA-Z0-9._-]/g, '_') || 'remote';
-	const safeLabel = (opts.label || 'Remote Output').replace(/[\\/?#\r\n]+/g, ' ').trim() || 'Remote Output';
+	const cleanLabel = (opts.label || '').replace(/[\r\n]+/g, ' ').trim() || 'Remote Output';
+	const safeLabel = cleanLabel.replace(/[\\/?#]+/g, ' ').trim() || 'Remote Output';
+	const resolvedLanguageId = normalizeLanguageId(opts.languageId);
 	const query = hashVirtualKey(opts.resourceKey || `${safeAlias}:${safeLabel}:${opts.content.slice(0, 256)}`);
 	const uri = URI.from({ scheme: REMOTE_VIRTUAL_SCHEME, authority: safeAlias, path: '/' + safeLabel, query });
 	const key = uri.toString();
 	if (remoteVirtualDocs.has(key)) {
 		remoteVirtualDocs.delete(key);
 	}
-	remoteVirtualDocs.set(key, { content: opts.content, languageId: opts.languageId });
+	remoteVirtualDocs.set(key, { content: opts.content, languageId: resolvedLanguageId });
 	while (remoteVirtualDocs.size > MAX_REMOTE_VIRTUAL_DOCS) {
 		const oldest = remoteVirtualDocs.keys().next().value;
 		if (oldest) {
@@ -914,12 +938,12 @@ function registerRemoteVirtualDoc(
 		if (existing.getValue() !== opts.content) {
 			existing.setValue(opts.content);
 		}
-		if (opts.languageId) {
-			const lang = languageService.createById(opts.languageId);
+		const lang = languageService.createById(resolvedLanguageId);
+		if (existing.getLanguageId() !== lang.languageId) {
 			existing.setLanguage(lang.languageId);
 		}
 	}
-	return uri;
+	return { uri, label: cleanLabel };
 }
 
 CommandsRegistry.registerCommand('_aexus.openRemoteVirtualFileInHost', async (
@@ -934,7 +958,7 @@ CommandsRegistry.registerCommand('_aexus.openRemoteVirtualFileInHost', async (
 	},
 ) => {
 	if (!payload || typeof payload.content !== 'string') { return; }
-	const resource = registerRemoteVirtualDoc(accessor, {
+	const { uri: resource, label } = registerRemoteVirtualDoc(accessor, {
 		alias: payload.alias,
 		label: payload.label,
 		resourceKey: payload.resourceKey,
@@ -945,7 +969,7 @@ CommandsRegistry.registerCommand('_aexus.openRemoteVirtualFileInHost', async (
 	const selection = payload.selection;
 	await editors.openEditor({
 		resource,
-		label: payload.label,
+		label,
 		options: {
 			pinned: true,
 			revealIfOpened: true,
@@ -974,39 +998,40 @@ CommandsRegistry.registerCommand('_aexus.openRemoteDiffInHost', async (
 ) => {
 	if (!payload) { return; }
 	const editors = accessor.get(IEditorService);
+	const cleanLabel = (payload.label || '').replace(/[\r\n]+/g, ' ').trim() || undefined;
 	const originalUri = payload.originalUri
 		? URI.revive(payload.originalUri)
 		: (typeof payload.originalContent === 'string'
 			? registerRemoteVirtualDoc(accessor, {
 				alias: payload.alias,
-				label: `${payload.label || 'Diff'} (original)`,
-				resourceKey: `diff-orig:${payload.label || ''}:${payload.originalContent.slice(0, 256)}`,
+				label: `${cleanLabel || 'Diff'} (original)`,
+				resourceKey: `diff-orig:${cleanLabel || ''}:${payload.originalContent.slice(0, 256)}`,
 				content: payload.originalContent,
 				languageId: payload.originalLanguageId,
-			})
+			}).uri
 			: undefined);
 	const modifiedUri = payload.modifiedUri
 		? URI.revive(payload.modifiedUri)
 		: (typeof payload.modifiedContent === 'string'
 			? registerRemoteVirtualDoc(accessor, {
 				alias: payload.alias,
-				label: `${payload.label || 'Diff'} (modified)`,
-				resourceKey: `diff-mod:${payload.label || ''}:${payload.modifiedContent.slice(0, 256)}`,
+				label: `${cleanLabel || 'Diff'} (modified)`,
+				resourceKey: `diff-mod:${cleanLabel || ''}:${payload.modifiedContent.slice(0, 256)}`,
 				content: payload.modifiedContent,
 				languageId: payload.modifiedLanguageId,
-			})
+			}).uri
 			: undefined);
 	if (originalUri && modifiedUri) {
 		await editors.openEditor({
 			original: { resource: originalUri },
 			modified: { resource: modifiedUri },
-			label: payload.label,
+			label: cleanLabel,
 			options: { pinned: true, revealIfOpened: true },
 		});
 		return;
 	}
 	const fallback = modifiedUri ?? originalUri;
 	if (fallback) {
-		await editors.openEditor({ resource: fallback, label: payload.label, options: { pinned: true, revealIfOpened: true } });
+		await editors.openEditor({ resource: fallback, label: cleanLabel, options: { pinned: true, revealIfOpened: true } });
 	}
 });

@@ -436,15 +436,11 @@ export class CodeApplication extends Disposable {
 		};
 
 		session.defaultSession.webRequest.onBeforeRequest((details, callback) => {
-			if (this.antigravityHubDaemonService?.isHubRequestNeedingRecovery(details.url, details.resourceType)) {
-				void this.antigravityHubDaemonService.recoverAndGetBootstrapRedirect(details.url, details.resourceType)
+			if (this.antigravityHubDaemonService?.needsBootstrapRedirect(details.url, details.resourceType)) {
+				void this.antigravityHubDaemonService.mintBootstrapRedirect(details.url, details.resourceType)
 					.then(redirectURL => callback(redirectURL ? { redirectURL } : {}))
 					.catch(() => callback({}));
 				return;
-			}
-			const agyBootstrapRedirect = this.antigravityHubDaemonService?.getBootstrapRedirect(details.url, details.resourceType);
-			if (agyBootstrapRedirect) {
-				return callback({ redirectURL: agyBootstrapRedirect });
 			}
 
 			const uri = URI.parse(details.url);
@@ -1607,7 +1603,10 @@ export class CodeApplication extends Disposable {
 		const extensionHostStarterChannel = ProxyChannel.fromService(accessor.get(IExtensionHostStarter), disposables);
 		mainProcessElectronServer.registerChannel(ipcExtensionHostStarterChannelName, extensionHostStarterChannel);
 
-		const antigravityHubChannel = ProxyChannel.fromService(accessor.get(IAntigravityHubDaemonService), disposables);
+		const antigravityHubDaemon = accessor.get(IAntigravityHubDaemonService);
+		const antigravityHubChannel = ProxyChannel.fromService({
+			isActive: () => antigravityHubDaemon.isActive(),
+		}, disposables);
 		mainProcessElectronServer.registerChannel('antigravityHub', antigravityHubChannel);
 
 		// Utility Process Worker
