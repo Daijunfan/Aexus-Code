@@ -172,6 +172,7 @@ export interface IAdeProjectsService {
 	removeProject(uri: URI): void;
 	removeWorkspaceFolderAsync?(uri: URI): Promise<void>;
 	moveProjectFolder(sourceUri: URI, targetUri: URI | undefined, after: boolean): void;
+	syncProjectOrder?(orderedUris: readonly URI[]): void;
 	setFolderCollapsed?(folderUri: URI, collapsed: boolean): Promise<void>;
 	runWithSuppressedWorkspaceSync?<T>(fn: () => Promise<T>): Promise<T>;
 	ensureCatalogPersisted?(): void;

@@ -254,6 +254,25 @@ export class AdeProjectsService extends Disposable implements IAdeProjectsServic
 		this.view.folders = rest.map((f, i) => ({ ...f, sort_order: i }));
 		this.persist('order');
 	}
+	syncProjectOrder(orderedUris: readonly URI[]) {
+		if (!orderedUris.length || this.folders.length <= 1) {
+			return;
+		}
+		const remaining = [...this.folders];
+		const ordered: typeof remaining = [];
+		for (const uri of orderedUris) {
+			const idx = remaining.findIndex(f => isEqual(folderUri(f.folder_uri), uri));
+			if (idx >= 0) {
+				ordered.push(remaining.splice(idx, 1)[0]);
+			}
+		}
+		const next = [...ordered, ...remaining];
+		if (next.every((f, i) => f === this.folders[i])) {
+			return;
+		}
+		this.view.folders = next.map((f, i) => ({ ...f, sort_order: i }));
+		this.persist('order');
+	}
 	async setFolderCollapsed(uri: URI, collapsed: boolean) {
 		this.view.folders = this.folders.map((f) => (isEqual(folderUri(f.folder_uri), uri) ? { ...f, collapsed } : f));
 		this.persist('order');

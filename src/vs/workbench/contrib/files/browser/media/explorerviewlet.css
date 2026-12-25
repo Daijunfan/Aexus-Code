@@ -26,6 +26,23 @@
 	margin-left: 7px;
 }
 
+.explorer-folders-view .explorer-project-pin {
+	flex: 0 0 auto;
+	margin-left: 4px;
+	margin-right: 4px;
+	font-size: 12px;
+	line-height: 22px;
+	color: var(--vscode-descriptionForeground);
+	opacity: 0.78;
+	cursor: pointer;
+	transition: opacity 0.12s ease, color 0.12s ease;
+}
+
+.explorer-folders-view .explorer-project-pin:hover {
+	opacity: 1;
+	color: var(--vscode-foreground);
+}
+
 .explorer-folders-view .explorer-item,
 .explorer-folders-view .editor-group {
 	height: 22px;

@@ -42,7 +42,7 @@ import { IWorkspaceFolder } from '../../../../platform/workspace/common/workspac
 import { AdeProjectFocusedContext, IAdeProjectsService } from '../../ade/common/ade.js';
 import { IWorkbenchLayoutService, Parts } from '../../../services/layout/browser/layoutService.js';
 import { IWorkbenchModeService, WorkbenchModeContext } from '../../../services/workbenchMode/common/workbenchMode.js';
-import { IProjectNavigationService, ProjectFocusedContext, ProjectForwardContext } from './projectNavigationService.js';
+import { IProjectNavigationService, ProjectFocusedContext, ProjectForwardContext, ProjectPinnedContext } from './projectNavigationService.js';
 
 // Contribute Global Actions
 
@@ -74,6 +74,96 @@ registerAction2(class EnterProjectAction extends Action2 {
 		const commands = accessor.get(ICommandService);
 		const project = URI.isUri(resource) ? resource : (await commands.executeCommand<IWorkspaceFolder>(PICK_WORKSPACE_FOLDER_COMMAND_ID))?.uri;
 		if (project) { navigation.enterProject(project); }
+	}
+});
+
+function resolveRootProjectActionTargets(
+	navigation: IProjectNavigationService,
+	resource?: URI | readonly URI[],
+	contextSelection?: readonly URI[],
+): URI[] {
+	const knownKeys = new Set(navigation.orderedProjects.map(folder => folder.uri.toString()));
+	const fromContext = Array.isArray(contextSelection)
+		? contextSelection.filter((item): item is URI => URI.isUri(item) && knownKeys.has(item.toString()))
+		: [];
+	if (fromContext.length > 0) {
+		return fromContext;
+	}
+	if (Array.isArray(resource)) {
+		return resource.filter((item): item is URI => URI.isUri(item) && knownKeys.has(item.toString()));
+	}
+	if (URI.isUri(resource)) {
+		return [resource];
+	}
+	return [];
+}
+
+registerAction2(class PinProjectAction extends Action2 {
+	constructor() {
+		super({
+			id: 'workbench.action.projects.pin',
+			title: nls.localize2('pinProject', "Pin Project"),
+			icon: Codicon.pin,
+			f1: true,
+			menu: { id: MenuId.ExplorerContext, group: '2_workspace', order: 1, when: ContextKeyExpr.and(ExplorerRootContext, ExplorerFolderContext, ProjectPinnedContext.toNegated()) },
+		});
+	}
+	async run(accessor: ServicesAccessor, resource?: URI | readonly URI[], contextSelection?: readonly URI[]): Promise<void> {
+		const navigation = accessor.get(IProjectNavigationService);
+		const commands = accessor.get(ICommandService);
+		const targets = resolveRootProjectActionTargets(navigation, resource, contextSelection);
+		if (targets.length > 0) {
+			navigation.pinProjects(targets);
+			return;
+		}
+		const picked = await commands.executeCommand<IWorkspaceFolder>(PICK_WORKSPACE_FOLDER_COMMAND_ID);
+		if (picked) { navigation.pinProjects([picked.uri]); }
+	}
+});
+
+registerAction2(class UnpinProjectAction extends Action2 {
+	constructor() {
+		super({
+			id: 'workbench.action.projects.unpin',
+			title: nls.localize2('unpinProject', "Unpin Project"),
+			icon: Codicon.pinned,
+			f1: true,
+			menu: { id: MenuId.ExplorerContext, group: '2_workspace', order: 1, when: ContextKeyExpr.and(ExplorerRootContext, ExplorerFolderContext, ProjectPinnedContext) },
+		});
+	}
+	async run(accessor: ServicesAccessor, resource?: URI | readonly URI[], contextSelection?: readonly URI[]): Promise<void> {
+		const navigation = accessor.get(IProjectNavigationService);
+		const commands = accessor.get(ICommandService);
+		const targets = resolveRootProjectActionTargets(navigation, resource, contextSelection);
+		if (targets.length > 0) {
+			navigation.unpinProjects(targets);
+			return;
+		}
+		const picked = await commands.executeCommand<IWorkspaceFolder>(PICK_WORKSPACE_FOLDER_COMMAND_ID);
+		if (picked) { navigation.unpinProjects([picked.uri]); }
+	}
+});
+
+registerAction2(class MoveProjectToTopAction extends Action2 {
+	constructor() {
+		super({
+			id: 'workbench.action.projects.moveToTop',
+			title: nls.localize2('moveProjectToTop', "Move Project to Top"),
+			icon: Codicon.arrowUp,
+			f1: true,
+			menu: { id: MenuId.ExplorerContext, group: '2_workspace', order: 2, when: ContextKeyExpr.and(ExplorerRootContext, ExplorerFolderContext) },
+		});
+	}
+	async run(accessor: ServicesAccessor, resource?: URI | readonly URI[], contextSelection?: readonly URI[]): Promise<void> {
+		const navigation = accessor.get(IProjectNavigationService);
+		const commands = accessor.get(ICommandService);
+		const targets = resolveRootProjectActionTargets(navigation, resource, contextSelection);
+		if (targets.length > 0) {
+			navigation.moveProjectsToTop(targets);
+			return;
+		}
+		const picked = await commands.executeCommand<IWorkspaceFolder>(PICK_WORKSPACE_FOLDER_COMMAND_ID);
+		if (picked) { navigation.moveProjectsToTop([picked.uri]); }
 	}
 });
 

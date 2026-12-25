@@ -122,9 +122,45 @@ CommandsRegistry.registerCommand('aexus.ade.control', async (accessor, args: str
 	const wait = args[0] !== 'category' && args[0] !== 'page' && args.at(-1) === '--wait';
 	if (wait) { args.pop(); }
 	const [group, verb, first, second, third, fourth] = args;
+	const orderedProjectEntries = () => {
+		const byKey = new Map<string, { readonly name: string; readonly uri: URI }>();
+		const ordered: { readonly name: string; readonly uri: URI }[] = [];
+		const pushUnique = (name: string, uri: URI) => {
+			const key = uri.toString();
+			if (!byKey.has(key)) {
+				const item = { name, uri };
+				byKey.set(key, item);
+				ordered.push(item);
+			}
+		};
+		for (const folder of navigation.orderedProjects) {
+			pushUnique(folder.name, folder.uri);
+		}
+		for (const p of projects.projects) {
+			pushUnique(p.name, p.uri);
+		}
+		return ordered;
+	};
+	const describeProjects = () => orderedProjectEntries().map((p, idx) => ({
+		position: idx + 1,
+		index: idx,
+		name: p.name,
+		uri: p.uri.toString(),
+		host: p.uri.scheme === 'file' ? 'local' : p.uri.authority,
+		pinned: navigation.isPinned?.(p.uri) ?? false,
+		focused: p.uri.toString() === navigation.focusedProject?.uri.toString(),
+		selected: p.uri.toString() === currentProject?.uri.toString(),
+		view: navigation.showsSessions(p.uri) ? 'sessions' : 'files',
+	}));
+	const syncOrderToCatalog = () => {
+		if (navigation.orderedProjects.length > 0) {
+			projects.syncProjectOrder?.(navigation.orderedProjects.map(folder => folder.uri));
+		}
+	};
 	const project = (name: string = '.') => {
+		const allProjects = orderedProjectEntries();
 		const matches = name === '.' ? [currentProject] :
-			projects.projects.filter(p => p.name === name || p.uri.toString() === name || (p.uri.scheme === 'file' && p.uri.fsPath === name));
+			allProjects.filter(p => p.name === name || p.uri.toString() === name || (p.uri.scheme === 'file' && p.uri.fsPath === name));
 		if (matches.length !== 1 || !matches[0]) { throw new Error('Choose a unique project from project list'); }
 		return matches[0];
 	};
@@ -167,13 +203,37 @@ CommandsRegistry.registerCommand('aexus.ade.control', async (accessor, args: str
 			}
 			return blockers;
 		}
-		case 'status': return {
-			category: views.getActiveViewWithId<AdeActiveSessionsViewPane>(ADE_ACTIVE_SESSIONS_VIEW_ID)?.currentCategory,
-			mode: 'ide', tab: views.getActiveViewWithId<AdeActiveSessionsViewPane>(ADE_ACTIVE_SESSIONS_VIEW_ID)?.currentTab ?? 'hidden',
-			project: currentProject?.uri.toString(), projects: projects.projects.length,
-			main: editorResource(editors.activeEditor),
-			right: views.getActiveViewWithId<AdeActiveSessionsViewPane>(ADE_ACTIVE_SESSIONS_VIEW_ID)?.currentSession?.toString(),
-		};
+		case 'status': {
+			const pane = views.getActiveViewWithId<AdeActiveSessionsViewPane>(ADE_ACTIVE_SESSIONS_VIEW_ID);
+			const projectList = describeProjects();
+			const selectedInfo = projectList.find(p => p.selected) ?? null;
+			const focusedInfo = projectList.find(p => p.focused) ?? null;
+			return {
+				category: pane?.currentCategory,
+				mode: 'ide',
+				tab: pane?.currentTab ?? 'hidden',
+				rightSidebarTab: pane?.currentTab ?? 'hidden',
+				project: currentProject?.uri.toString(),
+				projects: projectList.length,
+				main: editorResource(editors.activeEditor),
+				right: pane?.currentSession?.toString(),
+				selectedProject: selectedInfo ? {
+					name: selectedInfo.name,
+					uri: selectedInfo.uri,
+					host: selectedInfo.host,
+					pinned: selectedInfo.pinned,
+					view: selectedInfo.view,
+					position: selectedInfo.position,
+				} : null,
+				focusedProject: focusedInfo ? { name: focusedInfo.name, uri: focusedInfo.uri } : null,
+				pinnedProjects: projectList.filter(p => p.pinned).map(p => ({ name: p.name, uri: p.uri, position: p.position })),
+				layout: {
+					leftSidebar: 'Projects list (single source of truth; project list matches exact visual top-to-bottom order)',
+					centerArea: 'Editor pages & tabs (page list/new/switch/move/reorder)',
+					rightSidebar: 'Sessions panel with tabs: project | all | secretary (status.tab)',
+				},
+			};
+		}
 		case 'mode': {
 			if (verb !== 'ide' && verb !== 'ade') { throw new Error('Expected ide or ade'); }
 			const pane = await right();
@@ -353,12 +413,67 @@ CommandsRegistry.registerCommand('aexus.ade.control', async (accessor, args: str
 		case 'project': {
 			if (verb === 'home') { navigation.goHome(); projects.focusProject?.(); return; }
 			if (verb === 'list') {
-				return projects.projects.map(p => ({
-					name: p.name, uri: p.uri.toString(),
-					focused: p.uri.toString() === navigation.focusedProject?.uri.toString(),
-					selected: p.uri.toString() === currentProject?.uri.toString(),
-					view: navigation.showsSessions(p.uri) ? 'sessions' : 'files',
-				}));
+				return describeProjects();
+			}
+			if (verb === 'pin' || verb === 'unpin') {
+				const rawTargets = args.slice(2);
+				if (!rawTargets.length) { throw new Error('Missing project'); }
+				const uris = rawTargets.map(item => project(item).uri);
+				if (verb === 'pin') {
+					navigation.pinProjects(uris);
+				} else {
+					navigation.unpinProjects(uris);
+				}
+				syncOrderToCatalog();
+				return {
+					action: verb,
+					targets: uris.map(u => u.toString()),
+					projects: describeProjects(),
+				};
+			}
+			if (verb === 'reorder') {
+				const rawTargets = args.slice(2);
+				if (!rawTargets.length) { throw new Error('Supply one or more projects in desired top-to-bottom order.'); }
+				const uris = rawTargets.map(item => project(item).uri);
+				const hadUnpinnedBeforePinned = uris.some((uri, idx) =>
+					!navigation.isPinned(uri) && uris.slice(idx + 1).some(later => navigation.isPinned(later)));
+				navigation.reorderProjects(uris);
+				syncOrderToCatalog();
+				const next = describeProjects();
+				return {
+					projects: next,
+					...(hadUnpinnedBeforePinned
+						? { note: 'Pinned projects stay above unpinned projects in the left sidebar. Use project pin/unpin to change pin state.' }
+						: {}),
+				};
+			}
+			if (verb === 'top' || verb === 'bottom') {
+				const rawArgs = args.slice(2);
+				const shouldPin = verb === 'top' && rawArgs.includes('--pin');
+				const targetArg = rawArgs.find(arg => arg !== '--pin');
+				const p = project(required(targetArg, 'project'));
+				if (shouldPin && !navigation.isPinned(p.uri)) {
+					navigation.pinProjects([p.uri]);
+				}
+				if (verb === 'top') {
+					navigation.moveProjectsToTop([p.uri]);
+				} else {
+					navigation.moveProjectsToBottom([p.uri]);
+				}
+				syncOrderToCatalog();
+				const next = describeProjects();
+				const entry = next.find(item => item.uri === p.uri.toString());
+				const pinnedCount = next.filter(item => item.pinned).length;
+				const note = verb === 'top' && !entry?.pinned && pinnedCount > 0
+					? `Moved to the top of unpinned projects (position ${entry?.position ?? pinnedCount + 1}). ${pinnedCount} pinned project(s) stay above unpinned projects; use 'project pin' or 'project top PROJECT --pin' to place at position 1.`
+					: undefined;
+				return {
+					moved: p.uri.toString(),
+					pinned: !!entry?.pinned,
+					position: entry?.position,
+					...(note ? { note } : {}),
+					projects: next,
+				};
 			}
 			required(first, 'project');
 			if (verb === 'add') {
@@ -386,9 +501,54 @@ CommandsRegistry.registerCommand('aexus.ade.control', async (accessor, args: str
 			else if (verb === 'select') { select(p.uri); }
 			else if (verb === 'rename') { await commands.executeCommand(ADE_RENAME_PROJECT_COMMAND_ID, p.uri, required(second, 'name')); }
 			else if (verb === 'move') {
-				const before = project(required(second, 'before project')).uri;
-				navigation.moveProjects([p.uri], before, false);
-				projects.moveProjectFolder(p.uri, before, false);
+				const targetSpec = required(second, 'target project, top, bottom, or 1-based position');
+				let note: string | undefined;
+				if (targetSpec === 'top' || targetSpec === 'bottom') {
+					if (targetSpec === 'top') {
+						navigation.moveProjectsToTop([p.uri]);
+					} else {
+						navigation.moveProjectsToBottom([p.uri]);
+					}
+					syncOrderToCatalog();
+					const next = describeProjects();
+					const entry = next.find(item => item.uri === p.uri.toString());
+					const pinnedCount = next.filter(item => item.pinned).length;
+					if (targetSpec === 'top' && !entry?.pinned && pinnedCount > 0) {
+						note = `Moved to the top of unpinned projects (position ${entry?.position ?? pinnedCount + 1}). Pinned projects stay above unpinned projects; use 'project pin' to place at position 1.`;
+					}
+					return { moved: p.uri.toString(), pinned: !!entry?.pinned, position: entry?.position, ...(note ? { note } : {}), projects: next };
+				}
+				if (/^\d+$/.test(targetSpec) && third === undefined) {
+					const desiredPos = Number(targetSpec);
+					if (!Number.isSafeInteger(desiredPos) || desiredPos < 1) {
+						throw new Error('Expected a 1-based position >= 1');
+					}
+					const current = orderedProjectEntries().filter(item => item.uri.toString() !== p.uri.toString());
+					const insertAt = Math.min(desiredPos - 1, current.length);
+					const target = current[insertAt];
+					navigation.moveProjects([p.uri], target?.uri, false);
+					syncOrderToCatalog();
+					const next = describeProjects();
+					const entry = next.find(item => item.uri === p.uri.toString());
+					if (entry && entry.position !== Math.min(desiredPos, next.length)) {
+						note = `Placed at position ${entry.position} because pinned projects stay above unpinned projects. Use project pin/unpin to move across the pinned boundary.`;
+					}
+					return { moved: p.uri.toString(), pinned: !!entry?.pinned, position: entry?.position, ...(note ? { note } : {}), projects: next };
+				}
+				if (third !== undefined && third !== 'before' && third !== 'after') {
+					throw new Error('Expected before or after');
+				}
+				const targetProject = project(targetSpec);
+				const after = third === 'after';
+				const crossBoundary = navigation.isPinned(p.uri) !== navigation.isPinned(targetProject.uri);
+				navigation.moveProjects([p.uri], targetProject.uri, after);
+				syncOrderToCatalog();
+				const next = describeProjects();
+				const entry = next.find(item => item.uri === p.uri.toString());
+				if (crossBoundary) {
+					note = `Pinned projects stay above unpinned projects. '${p.name}' (${entry?.pinned ? 'pinned' : 'unpinned'}) was placed at position ${entry?.position}; use project pin/unpin to move across the pinned boundary.`;
+				}
+				return { moved: p.uri.toString(), pinned: !!entry?.pinned, position: entry?.position, ...(note ? { note } : {}), projects: next };
 			}
 			else if (verb === 'expand' || verb === 'collapse') {
 				await views.getActiveViewWithId<ExplorerView>(VIEW_ID)?.setProjectExpanded(p.uri, verb === 'expand');

@@ -16,18 +16,23 @@
 			"category": "项目",
 			"title": "项目管理",
 			"commands": [
-				["project list", "", "列出项目和左栏展示方式"],
+				["project list", "", "按左栏真实显示顺序（含 1-based position、pinned 置顶状态、host、view）列出全部项目"],
 				["project add", "PATH", "添加项目目录"],
 				["project select", "PROJECT", "选中项目"],
 				["project rename", "PROJECT NAME", "重命名项目"],
 				["project remove", "PROJECT", "从工作区移除项目"],
-				["project view", "PROJECT files|sessions", "切换文件树和会话树"],
-				["project focus", "PROJECT", "聚焦项目"],
-				["project home", "", "返回项目总览"],
+				["project view", "PROJECT files|sessions", "切换该项目在左栏展开文件树或会话树"],
+				["project focus", "PROJECT", "聚焦单个项目"],
+				["project home", "", "返回全部项目总览"],
 				["project icon", "PROJECT [ABSOLUTE_IMAGE_PATH|--reset]", "设置或重置项目图标"],
 				["project collapse", "PROJECT", "折叠项目"],
 				["project expand", "PROJECT", "展开项目"],
-				["project move", "PROJECT BEFORE_PROJECT", "移到指定项目前"]
+				["project pin", "PROJECT...", "置顶一个或多个项目，固定在左栏顶部置顶区"],
+				["project unpin", "PROJECT...", "取消置顶一个或多个项目，移回普通项目区"],
+				["project top", "PROJECT [--pin]", "移到所在分组顶部；加 --pin 同时置顶到左栏第 1 位"],
+				["project bottom", "PROJECT", "移到所在分组底部"],
+				["project move", "PROJECT TARGET [before|after] | top | bottom | POSITION", "调整项目在左栏的上下位置，支持目标前后、top/bottom 或 1-based 序号"],
+				["project reorder", "PROJECT...", "按给定顺序一次性重排左栏项目（未列出的项目保持原相对顺序跟在后面）"]
 			]
 		},
 		{
@@ -227,6 +232,9 @@
 		}
 	],
 	"notes": [
+		"UI layout (single source of truth, zero dual-order ambiguity): Left sidebar = Projects list (project list returns the EXACT visual top-to-bottom order with 1-based position and pinned state); Center area = Editor Pages & Tabs (page *); Right sidebar = Sessions panel with 3 tabs: project | all | secretary (status.tab / status.rightSidebarTab).",
+		"Project pinning & ordering: Pinned projects (pinned: true) ALWAYS stay above unpinned projects in the left sidebar. Use project pin/unpin to toggle pinning, project top PROJECT --pin to pin and place at #1, project move PROJECT TARGET [before|after] (or top|bottom|1-based POSITION) for exact positioning, and project reorder P1 P2 ... to set order in one call. All project ordering commands return the updated left-sidebar project list.",
+		"Do NOT confuse the 4 separate structures: (1) Left sidebar project order & pinning (project list/pin/unpin/top/bottom/move/reorder), (2) Left sidebar per-project session nesting tree (project view PROJECT sessions + session tree/nest/unnest/move), (3) Center editor pages & tabs (page list/new/switch/move/reorder), (4) Right sidebar session categories & manual session order (category * + panel list/move).",
 		"Category commands also accept the prefix \"session category\". Use names from category list.",
 		"All stays first. Running and Idle can move. Only custom categories can be edited.",
 		"category order with no names reads the order. To replace it, supply every name once, All first.",

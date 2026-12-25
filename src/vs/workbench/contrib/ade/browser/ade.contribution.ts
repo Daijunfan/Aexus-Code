@@ -70,6 +70,7 @@ import { IStatusbarEntry, IStatusbarEntryAccessor, IStatusbarService, StatusbarA
 import { IViewsService } from '../../../services/views/common/viewsService.js';
 import { WorkbenchModeContext, WorkbenchModeViewContainers } from '../../../services/workbenchMode/common/workbenchMode.js';
 import { DELETE_ROOT_FOLDER_COMMAND_ID } from '../../files/browser/fileConstants.js';
+import { IProjectNavigationService } from '../../files/browser/projectNavigationService.js';
 import {
 	ADE_ACTIVE_SESSIONS_VIEW_ID,
 	ADE_ADD_CLOUD_PROJECT_COMMAND_ID,
@@ -251,6 +252,7 @@ class AdeEditorContribution extends Disposable implements IWorkbenchContribution
 		@IEditorService editors: IEditorService,
 		@ICommandService commands: ICommandService,
 		@INotificationService notifications: INotificationService,
+		@IProjectNavigationService navigation: IProjectNavigationService,
 	) {
 		super();
 		setAdeDisplayLanguageOverride(configurationService.getValue<string>(ADE_DISPLAY_LANGUAGE_CONFIG_KEY));
@@ -302,6 +304,13 @@ class AdeEditorContribution extends Disposable implements IWorkbenchContribution
 		// Only catalog mutations change workspace membership. Focus, selection,
 		// sorting and changes originating from the IDE stay local to their view.
 		this._register(projects.onDidChange(kind => { if (!kind) { sync.schedule(); } }));
+		const syncOrderFromNavigation = () => {
+			if (navigation.orderedProjects.length > 0) {
+				projects.syncProjectOrder?.(navigation.orderedProjects.map(folder => folder.uri));
+			}
+		};
+		this._register(navigation.onDidChangeProjectOrder(syncOrderFromNavigation));
+		syncOrderFromNavigation();
 		sync.schedule(0);
 	}
 }

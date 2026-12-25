@@ -16,6 +16,7 @@ import { IStorageService, StorageScope, StorageTarget } from '../../../../platfo
 
 export const ProjectFocusedContext = new RawContextKey<boolean>('aexusIdeProjectFocused', false);
 export const ProjectForwardContext = new RawContextKey<boolean>('aexusIdeProjectCanGoForward', false);
+export const ProjectPinnedContext = new RawContextKey<boolean>('aexusIdeProjectPinned', false);
 export const IProjectNavigationService = createDecorator<IProjectNavigationService>('projectNavigationService');
 
 export interface IProjectNavigationService {
@@ -32,8 +33,16 @@ export interface IProjectNavigationService {
 	selectProject(resource: URI): void;
 	readonly onDidChangeProject: Event<IWorkspaceFolder | undefined>;
 	readonly orderedProjects: readonly IWorkspaceFolder[];
+	readonly pinnedProjects: readonly IWorkspaceFolder[];
 	readonly onDidChangeProjectOrder: Event<void>;
+	isPinned(resource: URI): boolean;
+	pinProjects(resources: readonly URI[]): void;
+	unpinProjects(resources: readonly URI[]): void;
+	togglePinProject(resource: URI): boolean;
 	moveProjects(resources: readonly URI[], target: URI | undefined, after: boolean): void;
+	moveProjectsToTop(resources: readonly URI[]): void;
+	moveProjectsToBottom(resources: readonly URI[]): void;
+	reorderProjects(resources: readonly URI[]): void;
 	enterProject(resource: URI): void;
 	goHome(): void;
 	readonly canGoForward: boolean;
@@ -73,6 +82,7 @@ export class ProjectNavigationService extends Disposable implements IProjectNavi
 	private readonly orderEmitter = this._register(new Emitter<void>());
 	readonly onDidChangeProjectOrder = this.orderEmitter.event;
 	private ordered: IWorkspaceFolder[];
+	private pinnedKeys: Set<string>;
 
 	constructor(
 		@IWorkspaceContextService private readonly contextService: IWorkspaceContextService,
@@ -86,12 +96,16 @@ export class ProjectNavigationService extends Disposable implements IProjectNavi
 		const selected = storageService.get('aexus.ide.selectedProject', StorageScope.WORKSPACE);
 		this.selectedResource = selected ? URI.parse(selected) : undefined;
 		this.codingAgentProjects = new Map(storageService.getObject<[string, string][]>('aexus.ide.codingAgentProjects', StorageScope.WORKSPACE, []).map(([id, resource]) => [id, URI.parse(resource)]));
+		const rawPinned = storageService.getObject<string[]>('aexus.ide.pinnedProjects', StorageScope.WORKSPACE, []);
+		this.pinnedKeys = new Set(Array.isArray(rawPinned) ? rawPinned.filter((key): key is string => typeof key === 'string' && key.length > 0) : []);
 		this.ordered = this.sortProjects(storageService.getObject<string[]>('aexus.ide.projectOrder', StorageScope.WORKSPACE, []));
+		this.prunePinnedKeys();
 		if (!this.selectedProject && this.ordered.length === 1) { this.setSelectedProject(this.ordered[0]); }
 		this._register(contextService.onDidChangeWorkspaceFolders(() => {
 			this.ordered = this.sortProjects(this.ordered.map(folder => this.projectKey(folder.uri)));
-			this.saveOrder();
 			const activeKeys = new Set(this.ordered.map(folder => this.projectKey(folder.uri)));
+			this.prunePinnedKeys(activeKeys);
+			this.saveOrder();
 			let prunedBindings = false;
 			for (const [id, uri] of [...this.codingAgentProjects]) {
 				if (!activeKeys.has(this.projectKey(uri))) {
@@ -115,17 +129,136 @@ export class ProjectNavigationService extends Disposable implements IProjectNavi
 
 	get orderedProjects(): readonly IWorkspaceFolder[] { return this.ordered; }
 
-	private projectKey(resource: URI): string { return this.uriIdentityService.extUri.getComparisonKey(resource); }
+	get pinnedProjects(): readonly IWorkspaceFolder[] {
+		return this.ordered.filter(folder => this.pinnedKeys.has(this.projectKey(folder.uri)));
+	}
+
+	isPinned(resource: URI): boolean {
+		return this.pinnedKeys.has(this.projectKey(resource));
+	}
+
+	private projectKey(resource: URI): string { return this.uriIdentityService.extUri.getComparisonKey(removeTrailingPathSeparator(resource)); }
+
+	private prunePinnedKeys(activeKeys?: Set<string>): void {
+		const valid = activeKeys ?? new Set(this.contextService.getWorkspace().folders.map(folder => this.projectKey(folder.uri)));
+		let changed = false;
+		for (const key of [...this.pinnedKeys]) {
+			if (!valid.has(key)) {
+				this.pinnedKeys.delete(key);
+				changed = true;
+			}
+		}
+		if (changed) {
+			this.savePinned();
+		}
+	}
 
 	private sortProjects(order: string[]): IWorkspaceFolder[] {
 		const positions = new Map(order.map((key, index) => [key, index]));
-		return [...this.contextService.getWorkspace().folders].sort((a, b) => (positions.get(this.projectKey(a.uri)) ?? positions.size + a.index) - (positions.get(this.projectKey(b.uri)) ?? positions.size + b.index));
+		const folders = [...this.contextService.getWorkspace().folders];
+		const compareWithinGroup = (a: IWorkspaceFolder, b: IWorkspaceFolder) =>
+			(positions.get(this.projectKey(a.uri)) ?? positions.size + a.index)
+			- (positions.get(this.projectKey(b.uri)) ?? positions.size + b.index);
+		const pinned = folders.filter(folder => this.pinnedKeys.has(this.projectKey(folder.uri))).sort(compareWithinGroup);
+		const unpinned = folders.filter(folder => !this.pinnedKeys.has(this.projectKey(folder.uri))).sort(compareWithinGroup);
+		return [...pinned, ...unpinned];
+	}
+
+	private partitionOrdered(list: readonly IWorkspaceFolder[]): IWorkspaceFolder[] {
+		const pinned = list.filter(folder => this.pinnedKeys.has(this.projectKey(folder.uri)));
+		const unpinned = list.filter(folder => !this.pinnedKeys.has(this.projectKey(folder.uri)));
+		return [...pinned, ...unpinned];
+	}
+
+	private applyOrdered(next: IWorkspaceFolder[], forceFire = false): void {
+		const partitioned = this.partitionOrdered(next);
+		const orderChanged = partitioned.length !== this.ordered.length
+			|| partitioned.some((folder, idx) => folder !== this.ordered[idx]);
+		if (!orderChanged && !forceFire) {
+			return;
+		}
+		this.ordered = partitioned;
+		this.saveOrder();
+		this.orderEmitter.fire();
+	}
+
+	pinProjects(resources: readonly URI[]): void {
+		const targets = this.resolveOrderedTargets(resources);
+		if (!targets.length) {
+			return;
+		}
+		let pinChanged = false;
+		const newlyPinned: IWorkspaceFolder[] = [];
+		for (const folder of targets) {
+			const key = this.projectKey(folder.uri);
+			if (!this.pinnedKeys.has(key)) {
+				this.pinnedKeys.add(key);
+				newlyPinned.push(folder);
+				pinChanged = true;
+			}
+		}
+		if (!pinChanged) {
+			return;
+		}
+		const newlyKeys = new Set(newlyPinned.map(folder => this.projectKey(folder.uri)));
+		const existingPinned = this.ordered.filter(folder => !newlyKeys.has(this.projectKey(folder.uri)) && this.pinnedKeys.has(this.projectKey(folder.uri)));
+		const remainingUnpinned = this.ordered.filter(folder => !this.pinnedKeys.has(this.projectKey(folder.uri)));
+		this.savePinned();
+		this.applyOrdered([...newlyPinned, ...existingPinned, ...remainingUnpinned], true);
+	}
+
+	unpinProjects(resources: readonly URI[]): void {
+		const targets = this.resolveOrderedTargets(resources);
+		if (!targets.length) {
+			return;
+		}
+		let pinChanged = false;
+		const unpinnedNow: IWorkspaceFolder[] = [];
+		for (const folder of targets) {
+			const key = this.projectKey(folder.uri);
+			if (this.pinnedKeys.delete(key)) {
+				unpinnedNow.push(folder);
+				pinChanged = true;
+			}
+		}
+		if (!pinChanged) {
+			return;
+		}
+		const unpinnedKeys = new Set(unpinnedNow.map(folder => this.projectKey(folder.uri)));
+		const stillPinned = this.ordered.filter(folder => this.pinnedKeys.has(this.projectKey(folder.uri)));
+		const existingUnpinned = this.ordered.filter(folder => !this.pinnedKeys.has(this.projectKey(folder.uri)) && !unpinnedKeys.has(this.projectKey(folder.uri)));
+		this.savePinned();
+		this.applyOrdered([...stillPinned, ...unpinnedNow, ...existingUnpinned], true);
+	}
+
+	togglePinProject(resource: URI): boolean {
+		if (this.isPinned(resource)) {
+			this.unpinProjects([resource]);
+			return false;
+		}
+		this.pinProjects([resource]);
+		return this.isPinned(resource);
+	}
+
+	private resolveOrderedTargets(resources: readonly URI[]): IWorkspaceFolder[] {
+		const byKey = new Map(this.ordered.map(folder => [this.projectKey(folder.uri), folder]));
+		const seen = new Set<string>();
+		const result: IWorkspaceFolder[] = [];
+		for (const resource of resources) {
+			const key = this.projectKey(resource);
+			const folder = byKey.get(key);
+			if (folder && !seen.has(key)) {
+				seen.add(key);
+				result.push(folder);
+			}
+		}
+		return result;
 	}
 
 	moveProjects(resources: readonly URI[], target: URI | undefined, after: boolean): void {
 		const keys = new Set(resources.map(resource => this.projectKey(resource)));
 		const moving = this.ordered.filter(folder => keys.has(this.projectKey(folder.uri)));
-		if (!moving.length || target && keys.has(this.projectKey(target))) {
+		if (!moving.length || (target && keys.has(this.projectKey(target)))) {
 			return;
 		}
 		const remaining = this.ordered.filter(folder => !keys.has(this.projectKey(folder.uri)));
@@ -137,16 +270,45 @@ export class ProjectNavigationService extends Disposable implements IProjectNavi
 			index++;
 		}
 		remaining.splice(index, 0, ...moving);
-		if (remaining.every((folder, index) => folder === this.ordered[index])) {
+		this.applyOrdered(remaining);
+	}
+
+	moveProjectsToTop(resources: readonly URI[]): void {
+		const moving = this.resolveOrderedTargets(resources);
+		if (!moving.length) {
 			return;
 		}
-		this.ordered = remaining;
-		this.saveOrder();
-		this.orderEmitter.fire();
+		const keys = new Set(moving.map(folder => this.projectKey(folder.uri)));
+		const remaining = this.ordered.filter(folder => !keys.has(this.projectKey(folder.uri)));
+		this.applyOrdered([...moving, ...remaining]);
+	}
+
+	moveProjectsToBottom(resources: readonly URI[]): void {
+		const moving = this.resolveOrderedTargets(resources);
+		if (!moving.length) {
+			return;
+		}
+		const keys = new Set(moving.map(folder => this.projectKey(folder.uri)));
+		const remaining = this.ordered.filter(folder => !keys.has(this.projectKey(folder.uri)));
+		this.applyOrdered([...remaining, ...moving]);
+	}
+
+	reorderProjects(resources: readonly URI[]): void {
+		const explicit = this.resolveOrderedTargets(resources);
+		if (!explicit.length) {
+			return;
+		}
+		const explicitKeys = new Set(explicit.map(folder => this.projectKey(folder.uri)));
+		const tail = this.ordered.filter(folder => !explicitKeys.has(this.projectKey(folder.uri)));
+		this.applyOrdered([...explicit, ...tail]);
 	}
 
 	private saveOrder(): void {
 		this.storageService.store('aexus.ide.projectOrder', JSON.stringify(this.ordered.map(folder => this.projectKey(folder.uri))), StorageScope.WORKSPACE, StorageTarget.MACHINE);
+	}
+
+	private savePinned(): void {
+		this.storageService.store('aexus.ide.pinnedProjects', JSON.stringify([...this.pinnedKeys]), StorageScope.WORKSPACE, StorageTarget.MACHINE);
 	}
 
 	get focusedProject(): IWorkspaceFolder | undefined {

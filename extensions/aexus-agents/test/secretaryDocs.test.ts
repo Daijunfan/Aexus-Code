@@ -175,6 +175,12 @@ test('ade-api.json documents updated session topology commands and notes', async
 	assert.ok(byCommand.has('session send'));
 	assert.ok(byCommand.has('session context'));
 	assert.ok(byCommand.has('session relay'));
+	assert.ok(byCommand.has('project pin'));
+	assert.ok(byCommand.has('project unpin'));
+	assert.ok(byCommand.has('project top'));
+	assert.ok(byCommand.has('project bottom'));
+	assert.ok(byCommand.has('project move'));
+	assert.ok(byCommand.has('project reorder'));
 	assert.deepEqual(byCommand.get('page new'), [
 		'page new',
 		'[--background] [NAME]',

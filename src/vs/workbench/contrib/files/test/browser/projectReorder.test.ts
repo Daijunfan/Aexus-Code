@@ -75,6 +75,40 @@ suite('IDE project ordering', () => {
 			focus: 'Alpha', order: ['Gamma', 'Alpha', 'Delta'], restored: ['Gamma', 'Alpha', 'Delta'],
 		});
 	});
+
+	test('pins and unpins projects, persists pinned state, and keeps pinned projects above unpinned ones', () => {
+		const { model, navigation, restore } = setup();
+		const [alpha, beta, gamma, delta] = model.roots.map(r => r.resource);
+
+		navigation.pinProjects([gamma]);
+		assert.deepStrictEqual(navigation.orderedProjects.map(f => f.name), ['Gamma', 'Alpha', 'Beta', 'Delta']);
+		assert.deepStrictEqual(navigation.pinnedProjects.map(f => f.name), ['Gamma']);
+		assert.strictEqual(navigation.isPinned(gamma), true);
+		assert.strictEqual(navigation.isPinned(alpha), false);
+
+		// Moving an unpinned project to top places it right below pinned projects.
+		navigation.moveProjectsToTop([delta]);
+		assert.deepStrictEqual(navigation.orderedProjects.map(f => f.name), ['Gamma', 'Delta', 'Alpha', 'Beta']);
+
+		// Pinning another project places it in the pinned section at the top.
+		navigation.pinProjects([beta]);
+		assert.deepStrictEqual(navigation.orderedProjects.map(f => f.name), ['Beta', 'Gamma', 'Delta', 'Alpha']);
+		assert.deepStrictEqual(navigation.pinnedProjects.map(f => f.name), ['Beta', 'Gamma']);
+
+		// Persists pinned state and order across restart.
+		const restored = restore();
+		assert.deepStrictEqual(restored.orderedProjects.map(f => f.name), ['Beta', 'Gamma', 'Delta', 'Alpha']);
+		assert.deepStrictEqual(restored.pinnedProjects.map(f => f.name), ['Beta', 'Gamma']);
+
+		// Reorder respects pinned-above-unpinned invariant while preserving relative order inside each group.
+		navigation.reorderProjects([alpha, gamma, delta, beta]);
+		assert.deepStrictEqual(navigation.orderedProjects.map(f => f.name), ['Gamma', 'Beta', 'Alpha', 'Delta']);
+
+		// Unpin moves project below remaining pinned projects.
+		navigation.unpinProjects([gamma]);
+		assert.deepStrictEqual(navigation.orderedProjects.map(f => f.name), ['Beta', 'Gamma', 'Alpha', 'Delta']);
+		assert.deepStrictEqual(navigation.pinnedProjects.map(f => f.name), ['Beta']);
+	});
 });
 
 suite('Explorer sibling ordering', () => {

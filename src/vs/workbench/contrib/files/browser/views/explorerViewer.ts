@@ -916,7 +916,8 @@ export class FilesRenderer implements ICompressibleTreeRenderer<ExplorerItem, Fu
 		@IExplorerService private readonly explorerService: IExplorerService,
 		@ILabelService private readonly labelService: ILabelService,
 		@IWorkspaceContextService private readonly contextService: IWorkspaceContextService,
-		@IInstantiationService private readonly instantiationService: IInstantiationService
+		@IInstantiationService private readonly instantiationService: IInstantiationService,
+		@IProjectNavigationService private readonly projectNavigationService: IProjectNavigationService,
 	) {
 		this.config = this.configurationService.getValue<IFilesConfiguration>();
 
@@ -1093,6 +1094,24 @@ export class FilesRenderer implements ICompressibleTreeRenderer<ExplorerItem, Fu
 			templateData.container.prepend(icon);
 			templateData.elementDisposables.add(toDisposable(() => icon.remove()));
 			extraClasses.push('project-root');
+			if (this.projectNavigationService.isPinned(stat.resource)) {
+				extraClasses.push('pinned-root');
+				const pin = DOM.append(templateData.container, DOM.$('span.explorer-project-pin.codicon.codicon-pinned', {
+					title: localize('unpinProjectTooltip', "Pinned project (click to unpin)"),
+					role: 'button',
+					'aria-label': localize('unpinProjectAria', "Unpin project {0}", stat.name),
+				}));
+				templateData.elementDisposables.add(DOM.addDisposableListener(pin, DOM.EventType.MOUSE_DOWN, e => {
+					e.preventDefault();
+					e.stopPropagation();
+				}));
+				templateData.elementDisposables.add(DOM.addDisposableListener(pin, DOM.EventType.CLICK, e => {
+					e.preventDefault();
+					e.stopPropagation();
+					this.projectNavigationService.unpinProjects([stat.resource]);
+				}));
+				templateData.elementDisposables.add(toDisposable(() => pin.remove()));
+			}
 		}
 		templateData.contribs.forEach(c => c.setResource(stat.resource));
 		templateData.label.setResource({ resource: stat.resource, name: label }, {

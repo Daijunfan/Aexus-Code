@@ -63,7 +63,7 @@ import { AbstractTreePart } from '../../../../../base/browser/ui/tree/abstractTr
 import { IHoverService } from '../../../../../platform/hover/browser/hover.js';
 import { IAccessibilityService } from '../../../../../platform/accessibility/common/accessibility.js';
 import { IEnvironmentService } from '../../../../../platform/environment/common/environment.js';
-import { IProjectNavigationService } from '../projectNavigationService.js';
+import { IProjectNavigationService, ProjectPinnedContext } from '../projectNavigationService.js';
 
 
 function hasExpandedRootChild(tree: WorkbenchCompressibleAsyncDataTree<ExplorerItem | ExplorerItem[], ExplorerItem, FuzzyScore>, treeInput: ExplorerItem[]): boolean {
@@ -200,6 +200,7 @@ export class ExplorerView extends ViewPane implements IExplorerView {
 	private availableEditorIdsContext: IContextKey<string>;
 
 	private rootContext: IContextKey<boolean>;
+	private projectPinnedContext: IContextKey<boolean>;
 	private resourceMoveableToTrash: IContextKey<boolean>;
 
 	private renderer!: FilesRenderer;
@@ -268,6 +269,7 @@ export class ExplorerView extends ViewPane implements IExplorerView {
 		this.readonlyContext = ExplorerResourceReadonlyContext.bindTo(contextKeyService);
 		this.availableEditorIdsContext = ExplorerResourceAvailableEditorIdsContext.bindTo(contextKeyService);
 		this.rootContext = ExplorerRootContext.bindTo(contextKeyService);
+		this.projectPinnedContext = ProjectPinnedContext.bindTo(contextKeyService);
 		this.resourceMoveableToTrash = ExplorerResourceMoveableToTrash.bindTo(contextKeyService);
 		this.compressedFocusContext = ExplorerCompressedFocusContext.bindTo(contextKeyService);
 		this.compressedFocusFirstContext = ExplorerCompressedFirstFocusContext.bindTo(contextKeyService);
@@ -288,6 +290,8 @@ export class ExplorerView extends ViewPane implements IExplorerView {
 		this._register(projectNavigationService.onDidChangeProjectOrder(() => {
 			if (this.tree && Array.isArray(this.tree.getInput())) {
 				this.tree.resort(undefined, false);
+				this.tree.rerender();
+				this.setContextKeys(this.tree.getFocus().at(0));
 			}
 		}));
 	}
@@ -799,6 +803,7 @@ export class ExplorerView extends ViewPane implements IExplorerView {
 		this.readonlyContext.set(!!stat && !!stat.isReadonly);
 		this.parentReadonlyContext.set(Boolean(stat?.parent?.isReadonly));
 		this.rootContext.set(!!stat && stat.isRoot);
+		this.projectPinnedContext.set(!!stat && stat.isRoot && this.projectNavigationService.isPinned(stat.resource));
 
 		if (resource) {
 			const overrides = resource ? this.editorResolverService.getEditors(resource).map(editor => editor.id) : [];

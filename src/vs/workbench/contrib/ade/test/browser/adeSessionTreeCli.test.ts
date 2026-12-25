@@ -13,6 +13,8 @@ import { CommandsRegistry, ICommandService } from '../../../../../platform/comma
 import { IFileService } from '../../../../../platform/files/common/files.js';
 import { IStorageService, StorageScope, StorageTarget } from '../../../../../platform/storage/common/storage.js';
 import { IUriIdentityService } from '../../../../../platform/uriIdentity/common/uriIdentity.js';
+import { IWorkspaceContextService, toWorkspaceFolder } from '../../../../../platform/workspace/common/workspace.js';
+import { Workspace } from '../../../../../platform/workspace/test/common/testWorkspace.js';
 import { EditorInput } from '../../../../common/editor/editorInput.js';
 import { IViewDescriptorService, ViewContainerLocation } from '../../../../common/views.js';
 import { IEditorService } from '../../../../services/editor/common/editorService.js';
@@ -21,11 +23,12 @@ import { workbenchInstantiationService } from '../../../../test/browser/workbenc
 import { ChatRequestQueueKind, IChatService } from '../../../chat/common/chatService/chatService.js';
 import { IChatSessionsService } from '../../../chat/common/chatSessionsService.js';
 import { ChatEditorInput } from '../../../chat/browser/widgetHosts/editor/chatEditorInput.js';
-import { IProjectNavigationService } from '../../../files/browser/projectNavigationService.js';
+import { IProjectNavigationService, ProjectNavigationService } from '../../../files/browser/projectNavigationService.js';
 import '../../browser/adeControl.js';
 import { AdeActiveSessionsViewPane } from '../../browser/adeActiveSessionsView.js';
 import { codexEditorResource } from '../../browser/adeNativeEditor.js';
 import { getProjectIcon, ProjectIcons } from '../../browser/adeProjectIcon.js';
+import { AdeProjectsService } from '../../browser/adeProjectsService.js';
 import { ADE_SESSION_TREE_KEY, AdeSessionSelection, AdeSessionTree } from '../../browser/adeSessionTree.js';
 import { AdeSessionsService, IAdeEngineSession, IAdeSessionsService } from '../../browser/adeSessionsService.js';
 import { ADE_ACTIVE_SESSIONS_VIEW_ID, IAdeProjectsService } from '../../common/ade.js';
@@ -586,5 +589,82 @@ suite('ADE session tree CLI', () => {
 		assert.deepStrictEqual(calls, [['pi', projectUri]]);
 		assert.strictEqual(row.uri, child.resource.toString());
 		assert.strictEqual(row.visualParent, parent.resource.toString());
+	});
+
+	test('project CLI lists true left-sidebar order, supports pin/unpin/top/bottom/move/reorder, and disambiguates status', async () => {
+		const inst = workbenchInstantiationService(undefined, store);
+		const folders = ['Alpha', 'Beta', 'Gamma', 'Delta'].map(name => toWorkspaceFolder(URI.file('/work/' + name)));
+		inst.stub(IWorkspaceContextService, {
+			getWorkspace: () => new Workspace('proj-cli', folders),
+			onDidChangeWorkspaceFolders: Event.None,
+		});
+		const navigation = store.add(inst.createInstance(ProjectNavigationService));
+		inst.stub(IProjectNavigationService, navigation);
+		const projects = store.add(inst.createInstance(AdeProjectsService));
+		inst.stub(IAdeProjectsService, projects);
+		inst.stub(IAdeSessionsService, { catalog: async () => [] });
+		inst.stub(IChatService, { sendRequest: () => { throw Error('Unexpected message'); } });
+		inst.stub(IViewsService, { getActiveViewWithId: () => null });
+
+		const { handler } = CommandsRegistry.getCommand('aexus.ade.control')!;
+		const run = async (...args: string[]): Promise<any> => inst.invokeFunction(handler, args);
+
+		// Simulate user dragging Delta above Alpha in the left sidebar directly: project list MUST reflect it immediately.
+		navigation.moveProjects([folders[3].uri], folders[0].uri, false);
+		const initialList = await run('project', 'list');
+		assert.deepStrictEqual(initialList.map((p: any) => [p.position, p.name, p.pinned]), [
+			[1, 'Delta', false],
+			[2, 'Alpha', false],
+			[3, 'Beta', false],
+			[4, 'Gamma', false],
+		]);
+
+		// Pin Gamma -> moves to position 1 as pinned.
+		const afterPin = await run('project', 'pin', 'Gamma');
+		assert.deepStrictEqual(afterPin.projects.map((p: any) => [p.position, p.name, p.pinned]), [
+			[1, 'Gamma', true],
+			[2, 'Delta', false],
+			[3, 'Alpha', false],
+			[4, 'Beta', false],
+		]);
+
+		// Move unpinned Beta to top -> lands at #2 (below pinned Gamma) with a clear explanatory note.
+		const afterTopUnpinned = await run('project', 'top', 'Beta');
+		assert.strictEqual(afterTopUnpinned.position, 2);
+		assert.ok(typeof afterTopUnpinned.note === 'string' && afterTopUnpinned.note.includes('pinned'));
+		assert.deepStrictEqual(afterTopUnpinned.projects.map((p: any) => p.name), ['Gamma', 'Beta', 'Delta', 'Alpha']);
+
+		// Move Alpha to top with --pin -> pins and lands at #1!
+		const afterTopPin = await run('project', 'top', 'Alpha', '--pin');
+		assert.strictEqual(afterTopPin.position, 1);
+		assert.strictEqual(afterTopPin.pinned, true);
+		assert.deepStrictEqual(afterTopPin.projects.map((p: any) => [p.name, p.pinned]), [
+			['Alpha', true],
+			['Gamma', true],
+			['Beta', false],
+			['Delta', false],
+		]);
+
+		// Move Beta after Delta.
+		const afterMoveAfter = await run('project', 'move', 'Beta', 'Delta', 'after');
+		assert.deepStrictEqual(afterMoveAfter.projects.map((p: any) => p.name), ['Alpha', 'Gamma', 'Delta', 'Beta']);
+
+		// Reorder in one shot.
+		const afterReorder = await run('project', 'reorder', 'Gamma', 'Alpha', 'Beta', 'Delta');
+		assert.deepStrictEqual(afterReorder.projects.map((p: any) => p.name), ['Gamma', 'Alpha', 'Beta', 'Delta']);
+
+		// Status includes disambiguated layout + pinnedProjects.
+		const st = await run('status');
+		assert.deepStrictEqual(st.pinnedProjects.map((p: any) => p.name), ['Gamma', 'Alpha']);
+		assert.ok(st.layout?.leftSidebar && st.layout?.centerArea && st.layout?.rightSidebar);
+
+		// Unpin Alpha.
+		const afterUnpin = await run('project', 'unpin', 'Alpha');
+		assert.deepStrictEqual(afterUnpin.projects.map((p: any) => [p.name, p.pinned]), [
+			['Gamma', true],
+			['Alpha', false],
+			['Beta', false],
+			['Delta', false],
+		]);
 	});
 });
