@@ -518,6 +518,149 @@ async function ensureNodeOnPath(childEnv: NodeJS.ProcessEnv, stateDir: string, h
 	}
 }
 
+export function extractLoopbackOrigin(rawUrl: string): string | undefined {
+	if (!rawUrl.startsWith('http://localhost:') && !rawUrl.startsWith('http://127.0.0.1:')) {
+		return undefined;
+	}
+	try {
+		const parsed = new URL(rawUrl);
+		if (parsed.protocol !== 'http:' || (parsed.hostname !== 'localhost' && parsed.hostname !== '127.0.0.1') || !parsed.port) {
+			return undefined;
+		}
+		return parsed.origin;
+	} catch {
+		return undefined;
+	}
+}
+
+export function matchesWebRequestUrlPattern(pattern: string, url: string): boolean {
+	if (pattern === '<all_urls>') {
+		return true;
+	}
+	const schemeEnd = pattern.indexOf('://');
+	if (schemeEnd <= 0) {
+		return false;
+	}
+	const patternScheme = pattern.slice(0, schemeEnd);
+	const rest = pattern.slice(schemeEnd + 3);
+	const pathStart = rest.indexOf('/');
+	if (pathStart < 0) {
+		return false;
+	}
+	const patternHost = rest.slice(0, pathStart);
+	const patternPath = rest.slice(pathStart);
+	try {
+		const parsed = new URL(url);
+		if (patternScheme !== '*' && parsed.protocol !== `${patternScheme}:`) {
+			return false;
+		}
+		const targetHost = parsed.port ? `${parsed.hostname}:${parsed.port}` : parsed.hostname;
+		if (patternHost !== '*') {
+			if (patternHost.startsWith('*.')) {
+				const suffix = patternHost.slice(2);
+				if (parsed.hostname !== suffix && !parsed.hostname.endsWith(`.${suffix}`)) {
+					return false;
+				}
+			} else if (targetHost !== patternHost && parsed.hostname !== patternHost) {
+				return false;
+			}
+		}
+		if (patternPath === '/*') {
+			return true;
+		}
+		const escaped = patternPath.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+		return new RegExp(`^${escaped}$`).test(`${parsed.pathname}${parsed.search}`);
+	} catch {
+		return false;
+	}
+}
+
+const MAX_SIDECAR_ORIGINS_PER_WEBCONTENTS = 32;
+
+/**
+ * Tracks per-WebContents loopback sidecar gateway auth tokens observed from
+ * hub-parented `subFrame` navigations (`?token=<tok>`), so Electron main can
+ * inject `X-Sidecar-Token` on same-origin subresource/API requests inside
+ * cross-site nested iframes where Chromium blocks `SameSite=Lax` cookies.
+ */
+export class AntigravitySidecarTokenStore {
+	private readonly _tokens = new Map<number, Map<string, string>>();
+	private _hubGenerationKey: string | undefined;
+
+	recordFromSubFrameRequest(
+		webContentsId: number,
+		rawUrl: string,
+		parentUrl: string | undefined,
+		hubService: Pick<IAntigravityHubDaemonService, 'isHubUrl' | 'getCurrentState'>,
+	): boolean {
+		if (!parentUrl || !hubService.isHubUrl(parentUrl) || hubService.isHubUrl(rawUrl)) {
+			return false;
+		}
+		const origin = extractLoopbackOrigin(rawUrl);
+		if (!origin) {
+			return false;
+		}
+		let token: string | null = null;
+		try {
+			token = new URL(rawUrl).searchParams.get('token');
+		} catch {
+			return false;
+		}
+		if (!token) {
+			return false;
+		}
+		this._syncHubGeneration(hubService);
+		let perWc = this._tokens.get(webContentsId);
+		const isNewWebContents = !perWc;
+		if (!perWc) {
+			perWc = new Map<string, string>();
+			this._tokens.set(webContentsId, perWc);
+		} else if (!perWc.has(origin) && perWc.size >= MAX_SIDECAR_ORIGINS_PER_WEBCONTENTS) {
+			const oldest = perWc.keys().next().value;
+			if (oldest !== undefined) {
+				perWc.delete(oldest);
+			}
+		}
+		perWc.set(origin, token);
+		return isNewWebContents;
+	}
+
+	getToken(
+		webContentsId: number,
+		rawUrl: string,
+		hubService: Pick<IAntigravityHubDaemonService, 'isHubUrl' | 'getCurrentState'>,
+	): { origin: string; token: string } | undefined {
+		this._syncHubGeneration(hubService);
+		const perWc = this._tokens.get(webContentsId);
+		if (!perWc || perWc.size === 0) {
+			return undefined;
+		}
+		const origin = extractLoopbackOrigin(rawUrl);
+		if (!origin) {
+			return undefined;
+		}
+		const token = perWc.get(origin);
+		return token ? { origin, token } : undefined;
+	}
+
+	deleteWebContents(webContentsId: number): void {
+		this._tokens.delete(webContentsId);
+	}
+
+	clear(): void {
+		this._tokens.clear();
+	}
+
+	private _syncHubGeneration(hubService: Pick<IAntigravityHubDaemonService, 'getCurrentState'>): void {
+		const state = hubService.getCurrentState();
+		const key = state ? `${state.pid}:${state.port}` : undefined;
+		if (key !== this._hubGenerationKey) {
+			this._tokens.clear();
+			this._hubGenerationKey = key;
+		}
+	}
+}
+
 export function buildHubBootstrapRedirect(
 	state: IAntigravityHubState | undefined,
 	rawUrl: string,

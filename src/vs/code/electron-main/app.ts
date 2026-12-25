@@ -3,7 +3,7 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import { app, BrowserWindow, desktopCapturer, globalShortcut, powerMonitor, protocol, screen as electronScreen, session, Session, systemPreferences, WebFrameMain } from 'electron';
+import { app, BrowserWindow, desktopCapturer, globalShortcut, powerMonitor, protocol, screen as electronScreen, session, Session, systemPreferences, webContents, WebFrameMain } from 'electron';
 import { addUNCHostToAllowlist, disableUNCAccessRestrictions } from '../../base/node/unc.js';
 import { validatedIpcMain } from '../../base/parts/ipc/electron-main/ipcMain.js';
 import { hostname, release } from 'os';
@@ -157,7 +157,7 @@ import { McpGatewayChannel } from '../../platform/mcp/node/mcpGatewayChannel.js'
 import { ADE_CLOUD_HOST_BACKEND_CHANNEL_NAME } from '../../platform/ade/common/adeCloudHosts.js';
 import { AdeCloudHostBackendChannel } from '../../platform/ade/common/adeCloudHostsIpc.js';
 import { AdeCloudHostNodeService } from '../../platform/ade/node/adeCloudHostService.js';
-import { AntigravityHubDaemonService, IAntigravityHubDaemonService } from '../../platform/ade/node/antigravityHubDaemon.js';
+import { AntigravityHubDaemonService, AntigravitySidecarTokenStore, extractLoopbackOrigin, IAntigravityHubDaemonService, matchesWebRequestUrlPattern } from '../../platform/ade/node/antigravityHubDaemon.js';
 import { IWebContentExtractorService } from '../../platform/webContentExtractor/common/webContentExtractor.js';
 import { NativeWebContentExtractorService } from '../../platform/webContentExtractor/electron-main/webContentExtractorService.js';
 import { AgentNetworkFilterService, IAgentNetworkFilterService } from '../../platform/networkFilter/common/networkFilterService.js';
@@ -435,12 +435,80 @@ export class CodeApplication extends Disposable {
 			return false;
 		};
 
+		const sidecarTokens = new AntigravitySidecarTokenStore();
+		const watchedSidecarWebContents = new Set<number>();
+
+		const isAuthorizedSidecarFrame = (
+			requestFrame: WebFrameMain | null | undefined,
+			sidecarOrigin: string,
+			resourceType: string,
+		): boolean => {
+			if (!requestFrame || requestFrame.isDestroyed() || !this.antigravityHubDaemonService) {
+				return false;
+			}
+			if (resourceType === 'subFrame') {
+				const parent = requestFrame.parent;
+				if (!parent || parent.isDestroyed()) {
+					return false;
+				}
+				if (this.antigravityHubDaemonService.isHubUrl(parent.url)) {
+					return true;
+				}
+				if (extractLoopbackOrigin(parent.url) !== sidecarOrigin) {
+					return false;
+				}
+			} else if (extractLoopbackOrigin(requestFrame.url) !== sidecarOrigin) {
+				return false;
+			}
+			for (let ancestor: WebFrameMain | null | undefined = requestFrame.parent; ancestor; ancestor = ancestor.parent) {
+				if (ancestor.isDestroyed()) {
+					return false;
+				}
+				if (this.antigravityHubDaemonService.isHubUrl(ancestor.url)) {
+					return true;
+				}
+			}
+			return false;
+		};
+
 		session.defaultSession.webRequest.onBeforeRequest((details, callback) => {
 			if (this.antigravityHubDaemonService?.needsBootstrapRedirect(details.url, details.resourceType)) {
 				void this.antigravityHubDaemonService.mintBootstrapRedirect(details.url, details.resourceType)
 					.then(redirectURL => callback(redirectURL ? { redirectURL } : {}))
 					.catch(() => callback({}));
 				return;
+			}
+
+			// Capture loopback sidecar gateway auth tokens for hub-parented iframes so
+			// cross-site subresource/API requests can authenticate via X-Sidecar-Token
+			// even when Chromium blocks SameSite=Lax cookies inside nested iframes.
+			if (
+				details.resourceType === 'subFrame' &&
+				typeof details.webContentsId === 'number' &&
+				this.antigravityHubDaemonService &&
+				details.frame &&
+				!details.frame.isDestroyed()
+			) {
+				const parent = details.frame.parent;
+				if (parent && !parent.isDestroyed()) {
+					const recorded = sidecarTokens.recordFromSubFrameRequest(
+						details.webContentsId,
+						details.url,
+						parent.url,
+						this.antigravityHubDaemonService,
+					);
+					if (recorded && !watchedSidecarWebContents.has(details.webContentsId)) {
+						const wcId = details.webContentsId;
+						const wc = webContents.fromId(wcId);
+						if (wc && !wc.isDestroyed()) {
+							watchedSidecarWebContents.add(wcId);
+							wc.once('destroyed', () => {
+								watchedSidecarWebContents.delete(wcId);
+								sidecarTokens.deleteWebContents(wcId);
+							});
+						}
+					}
+				}
 			}
 
 			const uri = URI.parse(details.url);
@@ -488,6 +556,55 @@ export class CodeApplication extends Disposable {
 				void this.antigravityHubDaemonService.ensureRunning();
 			}
 		});
+
+		// Electron's webRequest.onBeforeSendHeaders only retains a single listener per session.
+		// Compose loopback sidecar X-Sidecar-Token injection with any window-level listener
+		// (e.g. CodeWindow marketplace headers in windowImpl.ts) so neither overwrites the other.
+		type BeforeSendHeadersListener = (details: Electron.OnBeforeSendHeadersListenerDetails, callback: (beforeSendResponse: Electron.BeforeSendResponse) => void) => void;
+		let delegatedBeforeSendHeaders: { urls?: string[]; listener: BeforeSendHeadersListener } | undefined;
+		const defaultWebRequest = session.defaultSession.webRequest;
+		const nativeOnBeforeSendHeaders = defaultWebRequest.onBeforeSendHeaders.bind(defaultWebRequest);
+
+		nativeOnBeforeSendHeaders((details, callback) => {
+			if (
+				typeof details.webContentsId === 'number' &&
+				this.antigravityHubDaemonService &&
+				(details.url.startsWith('http://localhost:') || details.url.startsWith('http://127.0.0.1:'))
+			) {
+				const match = sidecarTokens.getToken(details.webContentsId, details.url, this.antigravityHubDaemonService);
+				if (match && isAuthorizedSidecarFrame(details.frame, match.origin, details.resourceType)) {
+					const hasSidecarHeader = Object.keys(details.requestHeaders).some(k => k.toLowerCase() === 'x-sidecar-token');
+					if (!hasSidecarHeader) {
+						return callback({
+							cancel: false,
+							requestHeaders: { ...details.requestHeaders, 'X-Sidecar-Token': match.token },
+						});
+					}
+				}
+			}
+
+			if (delegatedBeforeSendHeaders) {
+				const { urls, listener } = delegatedBeforeSendHeaders;
+				if (!urls || urls.some(pattern => matchesWebRequestUrlPattern(pattern, details.url))) {
+					listener(details, callback);
+					return;
+				}
+			}
+
+			callback({ cancel: false });
+		});
+
+		defaultWebRequest.onBeforeSendHeaders = ((filterOrListener: Electron.WebRequestFilter | BeforeSendHeadersListener | null, maybeListener?: BeforeSendHeadersListener | null) => {
+			if (typeof filterOrListener === 'function') {
+				delegatedBeforeSendHeaders = { listener: filterOrListener };
+			} else if (filterOrListener === null) {
+				delegatedBeforeSendHeaders = undefined;
+			} else if (typeof maybeListener === 'function') {
+				delegatedBeforeSendHeaders = { urls: filterOrListener.urls, listener: maybeListener };
+			} else {
+				delegatedBeforeSendHeaders = undefined;
+			}
+		}) as Electron.WebRequest['onBeforeSendHeaders'];
 
 		// Configure SVG header content type properly
 		// https://github.com/microsoft/vscode/issues/97564

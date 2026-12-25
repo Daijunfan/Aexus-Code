@@ -14,9 +14,12 @@ import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../base/test/c
 import { NullLogService } from '../../../log/common/log.js';
 import {
 	AntigravityHubDaemonService,
+	AntigravitySidecarTokenStore,
 	buildHubBootstrapRedirect,
+	extractLoopbackOrigin,
 	IAntigravityHubState,
 	isProcessAlive,
+	matchesWebRequestUrlPattern,
 	mintHubBootstrapToken,
 	probeHubHasRunningConversations,
 	probeHubServerConfiguration,
@@ -420,5 +423,59 @@ process.on('SIGTERM', () => server.close(() => process.exit(0)));
 			}
 			await fs.rm(tmpDir, { recursive: true, force: true });
 		}
+	});
+
+	test('AntigravitySidecarTokenStore scopes tokens by webContentsId, origin, hub parent, and hub generation', () => {
+		const store = new AntigravitySidecarTokenStore();
+		let currentHub: IAntigravityHubState = {
+			pid: 46783,
+			port: 62916,
+			serverUrl: 'http://127.0.0.1:62916',
+			bootstrapToken: 'hub1token',
+			binaryPath: '/Applications/Antigravity.app/Contents/Resources/bin/language_server',
+			startedAt: 1000,
+			backend: 'language_server',
+			sidecarsEnabled: true,
+		};
+		const hubStub = {
+			isHubUrl: (u: string) => u.startsWith(`${currentHub.serverUrl}/`) || u === currentHub.serverUrl,
+			getCurrentState: () => currentHub,
+		};
+
+		// Non-hub parent or hub URL itself must never be recorded
+		assert.strictEqual(store.recordFromSubFrameRequest(1, 'http://localhost:62961/?token=abc', 'https://example.com/', hubStub), false);
+		assert.strictEqual(store.recordFromSubFrameRequest(1, 'http://127.0.0.1:62916/?token=abc', 'http://127.0.0.1:62916/', hubStub), false);
+		assert.strictEqual(store.recordFromSubFrameRequest(1, 'https://evil.example/?token=abc', 'http://127.0.0.1:62916/', hubStub), false);
+
+		// Valid hub-parented loopback sidecar subFrame records token
+		assert.strictEqual(store.recordFromSubFrameRequest(1, 'http://localhost:62961/?token=tok-swarm&conversationId=c1', 'http://127.0.0.1:62916/?extensionView=true', hubStub), true);
+		// Second record for same webContents returns false (not a new webContents)
+		assert.strictEqual(store.recordFromSubFrameRequest(1, 'http://localhost:62961/?token=tok-swarm-2&conversationId=c2', 'http://127.0.0.1:62916/?extensionView=true', hubStub), false);
+
+		// Matching origin + webContentsId resolves latest token
+		assert.deepStrictEqual(store.getToken(1, 'http://localhost:62961/api/swarm?conversationId=c2', hubStub), {
+			origin: 'http://localhost:62961',
+			token: 'tok-swarm-2',
+		});
+		// Different origin or different webContentsId must NOT receive the token
+		assert.strictEqual(store.getToken(1, 'http://localhost:62999/api/swarm', hubStub), undefined);
+		assert.strictEqual(store.getToken(1, 'http://127.0.0.1:62961/api/swarm', hubStub), undefined);
+		assert.strictEqual(store.getToken(2, 'http://localhost:62961/api/swarm', hubStub), undefined);
+
+		// Hub restart clears stale sidecar tokens automatically
+		currentHub = { ...currentHub, pid: 99999, port: 63000, serverUrl: 'http://127.0.0.1:63000' };
+		assert.strictEqual(store.getToken(1, 'http://localhost:62961/api/swarm', hubStub), undefined);
+
+		// Cleanup on webContents destroy
+		assert.strictEqual(store.recordFromSubFrameRequest(1, 'http://127.0.0.1:63005/?token=tok-new', 'http://127.0.0.1:63000/', hubStub), true);
+		store.deleteWebContents(1);
+		assert.strictEqual(store.getToken(1, 'http://127.0.0.1:63005/app.js', hubStub), undefined);
+
+		// Helper checks
+		assert.strictEqual(extractLoopbackOrigin('http://localhost:62961/app.js'), 'http://localhost:62961');
+		assert.strictEqual(extractLoopbackOrigin('http://localhost/app.js'), undefined);
+		assert.strictEqual(matchesWebRequestUrlPattern('https://*.vsassets.io/*', 'https://cdn.vsassets.io/v/1.js'), true);
+		assert.strictEqual(matchesWebRequestUrlPattern('https://*.vsassets.io/*', 'http://localhost:62961/app.js'), false);
+		assert.strictEqual(matchesWebRequestUrlPattern('https://marketplace.visualstudio.com/*', 'https://marketplace.visualstudio.com/_apis/public/gallery'), true);
 	});
 });
