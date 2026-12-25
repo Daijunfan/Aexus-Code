@@ -1,5 +1,6 @@
 import { Emitter } from '../../../../base/common/event.js';
 import { Disposable } from '../../../../base/common/lifecycle.js';
+import { isMacintosh, isWindows } from '../../../../base/common/platform.js';
 import { basename, isEqual, isEqualOrParent, removeTrailingPathSeparator } from '../../../../base/common/resources.js';
 import { URI } from '../../../../base/common/uri.js';
 import { AEXUS_SSH_SCHEME } from '../../../../platform/ade/common/adeCloudHosts.js';
@@ -231,12 +232,13 @@ export class AdeProjectsService extends Disposable implements IAdeProjectsServic
 	}
 	private excludeFolder(uri: URI) {
 		const target = folderUri(uri.toString());
-		this.view.folders = this.folders.filter((f) => !isEqual(folderUri(f.folder_uri), target));
-		if (this.focusUri && isEqual(folderUri(this.focusUri), target)) {
+		const ignoreCase = target.scheme === 'file' && (isMacintosh || isWindows);
+		this.view.folders = this.folders.filter((f) => !isEqual(folderUri(f.folder_uri), target, ignoreCase));
+		if (this.focusUri && isEqual(folderUri(this.focusUri), target, ignoreCase)) {
 			this.focusUri = undefined;
 			this.focusContext.reset();
 		}
-		if (this.view.selectedFolder && isEqual(folderUri(this.view.selectedFolder), target)) {
+		if (this.view.selectedFolder && isEqual(folderUri(this.view.selectedFolder), target, ignoreCase)) {
 			this.view.selectedFolder = undefined;
 		}
 	}

@@ -605,7 +605,6 @@ registerAction2Safe(class RemoveAdeProjectFolderAction extends Action2 {
 			id: ADE_REMOVE_PROJECT_COMMAND_ID,
 			title: localize2('adeRemoveProjectFolderTitle', "Remove Project"),
 			f1: true,
-			precondition: WorkbenchModeContext.isEqualTo('ade'),
 			menu: { id: MenuId.ViewTitle, when: ContextKeyExpr.equals('view', ADE_PROJECTS_VIEW_ID), group: '2_workspace', order: 1 },
 		});
 	}

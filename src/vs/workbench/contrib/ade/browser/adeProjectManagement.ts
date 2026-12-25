@@ -268,6 +268,9 @@ export async function removeProjectsSynchronized(
 	const quickInput = accessor.get(IQuickInputService);
 	const dialogs = tryGetService(accessor, IDialogService);
 	const contextService = tryGetService(accessor, IWorkspaceContextService);
+	const workspaceEditing = tryGetService(accessor, IWorkspaceEditingService);
+	const environmentService = tryGetService(accessor, IWorkbenchEnvironmentService);
+	const fileService = tryGetService(accessor, IFileService);
 
 	const targets = await resolveTargetProjectUris(
 		rawTargets,
@@ -314,6 +317,10 @@ export async function removeProjectsSynchronized(
 			projects.removeProject(targetUri);
 		}
 		actuallyRemoved.push(targetUri);
+	}
+
+	if (actuallyRemoved.length > 0) {
+		await syncRemoveProjectsFromIdeWorkspace(actuallyRemoved, contextService, workspaceEditing, environmentService, uriIdentity, projects, fileService);
 	}
 
 	return actuallyRemoved;
@@ -416,6 +423,7 @@ export async function deleteProjectsWithModePrompt(
 	}
 
 	const removedUris: URI[] = [];
+	const sessionCleanupUris: URI[] = [];
 
 	for (const targetUri of targets) {
 		const wsFolder = contextService?.getWorkspace().folders.find(folder => uriIdentity.extUri.isEqual(folder.uri, targetUri));
@@ -525,11 +533,7 @@ export async function deleteProjectsWithModePrompt(
 		}
 
 		if (shouldDeleteSessions) {
-			try {
-				await sessions.deleteProjectSessions?.(targetUri);
-			} catch (error) {
-				notifications.warn(toErrorMessage(error, false));
-			}
+			sessionCleanupUris.push(targetUri);
 		}
 
 		if (sourceMode === 'ide' && navigation.focusedProject && uriIdentity.extUri.isEqual(navigation.focusedProject.uri, targetUri)) {
@@ -545,5 +549,13 @@ export async function deleteProjectsWithModePrompt(
 
 	if (sourceMode === 'ide' && removedUris.length > 0) {
 		await syncRemoveProjectsFromIdeWorkspace(removedUris, contextService, workspaceEditing, environmentService, uriIdentity, projects, fileService);
+	}
+
+	for (const targetUri of sessionCleanupUris) {
+		try {
+			await sessions.deleteProjectSessions?.(targetUri);
+		} catch (error) {
+			notifications.warn(toErrorMessage(error, false));
+		}
 	}
 }

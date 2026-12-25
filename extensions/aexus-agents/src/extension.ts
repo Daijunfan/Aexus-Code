@@ -1058,6 +1058,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
 	const localPathKey = (cwd: string) => process.platform === 'darwin' || process.platform === 'win32' ? cwd.toLowerCase() : cwd;
 	const list = async (engine: string, token: vscode.CancellationToken, projectCwd?: string): Promise<RecordEntry[]> => {
+		const definition = available.find(entry => entry.id === engine);
+		if (!definition?.command) {
+			refresh(engine);
+			return projectSessions(engine).sort((a, b) => b.updated - a.updated);
+		}
 		const realProjectCwd = projectCwd ? await fs.realpath(projectCwd).catch(() => undefined) : undefined;
 		const aliasRoot = realProjectCwd && realProjectCwd !== projectCwd ? localPathKey(realProjectCwd) : undefined;
 		const discovered = await runtime(engine).list(token, projectCwd);
@@ -2077,6 +2082,21 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		await applyOptionUpdates(sessionType, sessionUri, [{ optionId: 'model', value: normalized }]);
 	}));
 
+	const purgeRecordEntry = (record: RecordEntry, mapKey?: string): boolean => {
+		const resolvedKey = mapKey ?? [...records].find(([, value]) => value === record)?.[0];
+		const id = identity(record);
+		opened.get(id)?.cancellation.cancel();
+		opened.delete(id);
+		lastTurnReplies.delete(id);
+		lastTurnErrors.delete(id);
+		lastNotifiedOptionsSig.delete(resource(record).toString());
+		if (resolvedKey !== undefined) {
+			records.delete(resolvedKey);
+		}
+		controllers.get(record.engine)?.items.delete(resource(record));
+		return resolvedKey !== undefined;
+	};
+
 	const deleteRecord = async (record: RecordEntry, token: vscode.CancellationToken): Promise<void> => {
 		const entry = [...records].find(([, value]) => value === record);
 		if (!entry) { throw new Error(vscode.l10n.t('This engine conversation is no longer available.')); }
@@ -2085,19 +2105,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		}
 		deleting.add(record);
 		try {
-			if (!(record.unmaterialized && record.provisional && !record.file)) {
+			const hasLocalCli = Boolean(available.find(item => item.id === record.engine)?.command);
+			if (!(record.unmaterialized && record.provisional && !record.file) && (record.cloudProjectUri || hasLocalCli)) {
 				const resolved = await runtimeForRecord(record);
 				await resolved.engine.delete(record, token);
 			}
 			// A parent link can point at a separate native conversation. Only forget this exact record.
-			const id = identity(record);
-			opened.get(id)?.cancellation.cancel();
-			opened.delete(id);
-			lastTurnReplies.delete(id);
-			lastTurnErrors.delete(id);
-			lastNotifiedOptionsSig.delete(resource(record).toString());
-			records.delete(entry[0]);
-			controllers.get(record.engine)?.items.delete(resource(record));
+			purgeRecordEntry(record, entry[0]);
 		} finally {
 			deleting.delete(record);
 		}
@@ -2852,14 +2866,33 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 					}
 				}
 				let deletedCount = 0;
-				try {
-					for (const candidate of matching) {
-						try {
-							await deleteRecord(candidate, token.token);
-							deletedCount++;
-						} catch (err) {
-							console.warn('ADE deleteProjectSessions: skipping failed session delete', candidate.id, err);
+				const deleteOneWithTimeout = async (candidate: RecordEntry) => {
+					const perToken = new vscode.CancellationTokenSource();
+					try {
+						const completed = await withCleanTimeout<boolean>(
+							deleteRecord(candidate, perToken.token).then(() => true),
+							5000,
+							false,
+						);
+						if (!completed) {
+							perToken.cancel();
+							console.warn('ADE deleteProjectSessions: timed out deleting session, purging record', candidate.id);
+							purgeRecordEntry(candidate);
 						}
+						deletedCount++;
+					} catch (err) {
+						console.warn('ADE deleteProjectSessions: failed session delete, purging stale record', candidate.id, err);
+						if (purgeRecordEntry(candidate)) {
+							deletedCount++;
+						}
+					} finally {
+						perToken.dispose();
+					}
+				};
+				try {
+					const concurrency = 6;
+					for (let i = 0; i < matching.length; i += concurrency) {
+						await Promise.all(matching.slice(i, i + concurrency).map(deleteOneWithTimeout));
 					}
 				} finally {
 					if (deletedCount > 0) { await triggerImmediateSave(); }
