@@ -44,12 +44,16 @@ export class WebContentsViewHost extends Disposable {
 	private _editorVisible = false;
 	private _overlayObscured = false;
 	private _hiddenAsAnchor = false;
+	private _hasOnlyPassiveToasts = false;
+	private _activeToastSignature: string | undefined;
+	private _dismissedToastSignature: string | undefined;
 
 	private readonly _placeholderScreenshot = $('.browser-placeholder-screenshot');
 	private readonly _overlayPauseElement = $('.browser-overlay-paused');
 	private readonly _overlayManager: BrowserOverlayManager;
 	private readonly _modelStore = this._register(new DisposableStore());
 	private readonly _screenshotHandle = this._register(new MutableDisposable());
+	private readonly _toastHoverListeners = this._register(new DisposableStore());
 	private _focusTimeout: ReturnType<typeof setTimeout> | undefined;
 	private _screenshotSequence = 0;
 
@@ -90,6 +94,16 @@ export class WebContentsViewHost extends Disposable {
 		}));
 		this._register(addDisposableListener(container, EventType.FOCUS, () => this.tryFocus()));
 		this._register(addDisposableListener(container, EventType.BLUR, () => this._cancelFocusTimeout()));
+		const dismissPassiveToastPause = () => {
+			if (!this._hasOnlyPassiveToasts || !this._activeToastSignature) {
+				return;
+			}
+			this._dismissedToastSignature = this._activeToastSignature;
+			this._refreshOverlayObscured();
+			this.tryFocus();
+		};
+		this._register(addDisposableListener(container, EventType.WHEEL, dismissPassiveToastPause, { passive: true }));
+		this._register(addDisposableListener(container, EventType.POINTER_DOWN, dismissPassiveToastPause));
 		this._register(registerExternalFocusChecker(() => ({
 			hasFocus: this._model?.focused ?? false,
 			window: this._model?.focused ? this.targetWindow : undefined,
@@ -230,6 +244,32 @@ export class WebContentsViewHost extends Disposable {
 		}
 	}
 
+	private _computeToastSignature(): string {
+		// eslint-disable-next-line no-restricted-syntax
+		const nodes = this.targetWindow.document.getElementsByClassName('notification-toast-container');
+		const parts: string[] = [];
+		for (const node of nodes) {
+			parts.push((node.textContent ?? '').trim().slice(0, 200));
+		}
+		return `${nodes.length}:${parts.join('|')}`;
+	}
+
+	private _attachToastHoverListeners(): void {
+		this._toastHoverListeners.clear();
+		// eslint-disable-next-line no-restricted-syntax
+		const nodes = this.targetWindow.document.getElementsByClassName('notification-toast-container');
+		for (const node of nodes) {
+			if (node instanceof this.targetWindow.HTMLElement) {
+				this._toastHoverListeners.add(addDisposableListener(node, EventType.MOUSE_ENTER, () => {
+					if (this._dismissedToastSignature !== undefined) {
+						this._dismissedToastSignature = undefined;
+						this._refreshOverlayObscured();
+					}
+				}));
+			}
+		}
+	}
+
 	private _refreshOverlayObscured(): void {
 		if (!this._container) {
 			return;
@@ -238,10 +278,25 @@ export class WebContentsViewHost extends Disposable {
 		const overlays = this._options?.ignoreNotificationToasts
 			? rawOverlays.filter(overlay => !overlay.isToast)
 			: rawOverlays;
-		const obscured = overlays.length > 0;
-		const hasOnlyPassiveToasts = obscured && overlays.every(overlay => overlay.isToast);
-		this._overlayPauseElement.classList.toggle('show-message', overlays.some(overlay => overlay.type === BrowserOverlayType.Notification && !overlay.isToast));
-		this._overlayPauseElement.classList.toggle('toast-only', hasOnlyPassiveToasts);
+		const hasAnyToast = overlays.some(overlay => overlay.isToast);
+		const hasOnlyPassiveToasts = overlays.length > 0 && overlays.every(overlay => overlay.isToast);
+		if (!hasAnyToast) {
+			this._activeToastSignature = undefined;
+			this._dismissedToastSignature = undefined;
+			this._toastHoverListeners.clear();
+		} else {
+			const sig = this._computeToastSignature();
+			if (sig !== this._activeToastSignature) {
+				this._activeToastSignature = sig;
+				this._dismissedToastSignature = undefined;
+			}
+			this._attachToastHoverListeners();
+		}
+		this._hasOnlyPassiveToasts = hasOnlyPassiveToasts;
+		const passiveToastBypassed = hasOnlyPassiveToasts && this._dismissedToastSignature !== undefined && this._dismissedToastSignature === this._activeToastSignature;
+		const obscured = overlays.length > 0 && !passiveToastBypassed;
+		this._overlayPauseElement.classList.toggle('show-message', obscured && overlays.some(overlay => overlay.type === BrowserOverlayType.Notification && !overlay.isToast));
+		this._overlayPauseElement.classList.toggle('toast-only', obscured && hasOnlyPassiveToasts);
 		if (obscured !== this._overlayObscured) {
 			this._overlayObscured = obscured;
 			this._refresh();
@@ -266,7 +321,9 @@ export class WebContentsViewHost extends Disposable {
 			}
 		}
 		if (this._model === model && sequence === this._screenshotSequence && !model.error && !this._store.isDisposed) {
-			const handle = setTimeout(() => void this._captureScreenshot(), 1000);
+			// Avoid 1Hz Retina GPU readbacks + JPEG/Base64 re-encoding while actively scrolling/typing;
+			// fresh screenshots are already captured immediately before hiding.
+			const handle = setTimeout(() => void this._captureScreenshot(), 15000);
 			this._screenshotHandle.value = toDisposable(() => clearTimeout(handle));
 		}
 	}

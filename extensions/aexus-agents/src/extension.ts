@@ -2109,8 +2109,20 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		try {
 			const hasLocalCli = Boolean(available.find(item => item.id === record.engine)?.command);
 			if (!(record.unmaterialized && record.provisional && !record.file) && (record.cloudProjectUri || hasLocalCli)) {
-				const resolved = await runtimeForRecord(record);
-				await resolved.engine.delete(record, token);
+				let engineRuntime: EngineRuntime;
+				if (record.cloudProjectUri && ['claude', 'pi', 'dsh', 'antigravity'].includes(record.engine)) {
+					// File-based remote deleters only need the SSH target, not a full CLI binary probe.
+					const target = await ensureRecordCloudReady(record);
+					if (!target) {
+						throw new Error(vscode.l10n.t('Invalid Cloud Project URI for this conversation.'));
+					}
+					const cachedPool = cloudRuntimes.get(`${target.authority}::${record.engine}`);
+					engineRuntime = cachedPool?.runtime ?? runtimeForCloud(record.engine, target, record.engine);
+				} else {
+					const resolved = await runtimeForRecord(record);
+					engineRuntime = resolved.engine;
+				}
+				await engineRuntime.delete(record, token);
 			}
 			// A parent link can point at a separate native conversation. Only forget this exact record.
 			purgeRecordEntry(record, entry[0]);
@@ -2825,7 +2837,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 					throw new Error(vscode.l10n.t('Cannot identify a unique engine conversation for this resource.'));
 				}
 				await deleteRecord(record, token.token);
-				await triggerImmediateSave();
+				void triggerImmediateSave();
 				return true;
 			} finally { token.dispose(); }
 		}),

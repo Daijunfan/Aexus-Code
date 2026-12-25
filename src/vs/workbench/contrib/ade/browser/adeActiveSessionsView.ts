@@ -567,6 +567,7 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 	private reordering = false;
 
 	private allEntries: IAdeGlobalSessionEntry[] = [];
+	private readonly pendingDeleteKeys = new Set<string>();
 	private isLoading = false;
 	private lastLocalScanAt = 0;
 	private lastRemoteScanAtByHost = new Map<string, number>();
@@ -1850,7 +1851,7 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 			}
 		}
 
-		const entries = [...byKey.values()];
+		const entries = [...byKey.values()].filter(entry => !this.pendingDeleteKeys.has(entry.key));
 		const rank = this.groupMode === 'manual' ? new Map(this.manualOrder.map((key, index) => [key, index])) : undefined;
 		entries.sort((a, b) => {
 			if (a.pinned !== b.pinned) {
@@ -2460,7 +2461,6 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 		this.storageService?.store(STORAGE_KEY_ORDER, this.manualOrder, StorageScope.PROFILE, StorageTarget.MACHINE);
 		this.persistSwrCache();
 		if (this.activeResource?.toString() === key) { this.showSessions(); }
-		else if (this.isBodyVisible()) { void this.refreshAll(false); }
 		this.rebuildAndRender();
 	}
 
@@ -2475,13 +2475,19 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 		if (this._store.isDisposed || !confirm.confirmed) {
 			return;
 		}
+		this.pendingDeleteKeys.add(entry.key);
+		this.rebuildAndRender();
 		try {
 			await this.adeSessions?.delete({ engineId: entry.engineId, resource: entry.resource });
 		} catch (err) {
+			this.pendingDeleteKeys.delete(entry.key);
 			if (!this._store.isDisposed) {
+				this.rebuildAndRender();
 				this.notificationService.error(localize('adeDeleteSessionFailed', "Failed to delete session: {0}", err instanceof Error ? err.message : String(err)));
 			}
+			return;
 		}
+		this.pendingDeleteKeys.delete(entry.key);
 	}
 
 	private showRowContextMenu(entry: IAdeGlobalSessionEntry, anchor: HTMLElement | IAnchor | IMouseEvent): void {

@@ -136,4 +136,54 @@ suite('WebContentsViewHost', () => {
 		assert.strictEqual(visible, true);
 		assert.strictEqual(host.pauseElement.classList.contains('visible'), false);
 	});
+
+	test('pauses for passive notification toast but immediately resumes on wheel/pointer interaction and yields again on toast hover', async () => {
+		let visible = false;
+		const model = upcastPartial<IBrowserViewModel>({
+			url: 'https://example.test',
+			error: undefined,
+			screenshot: undefined,
+			focused: false,
+			get visible() { return visible; },
+			onDidChangeVisibility: Event.None,
+			onDidKeyCommand: Event.None,
+			onDidNavigate: Event.None,
+			onDidChangeLoadingState: Event.None,
+			onWillDispose: Event.None,
+			setVisible: async (value: boolean) => { visible = value; },
+			captureScreenshot: () => new Promise<VSBuffer>(() => { }),
+		});
+		const instantiationService = store.add(new TestInstantiationService());
+		instantiationService.stub(ILogService, new NullLogService());
+		instantiationService.stub(IKeybindingService, new MockKeybindingService());
+
+		const container = mainWindow.document.createElement('div');
+		Object.assign(container.style, { position: 'fixed', left: '0px', top: '0px', width: '400px', height: '400px' });
+		const toast = mainWindow.document.createElement('div');
+		toast.className = 'notification-toast-container';
+		toast.textContent = 'Sample passive notification';
+		Object.assign(toast.style, { position: 'fixed', left: '200px', top: '200px', width: '200px', height: '100px', zIndex: '2000' });
+		mainWindow.document.body.append(container, toast);
+		store.add({ dispose: () => { container.remove(); toast.remove(); } });
+
+		const host = store.add(instantiationService.createInstance(WebContentsViewHost, mainWindow, () => { }, undefined));
+		host.onContainerCreated(container);
+		host.setModel(model);
+		host.setVisible(true);
+
+		// Initially paused so passive toast is unclipped
+		assert.strictEqual(visible, false);
+		assert.strictEqual(host.pauseElement.classList.contains('toast-only'), true);
+
+		// Scrolling on the view immediately resumes live WebContentsView
+		container.dispatchEvent(new mainWindow.WheelEvent('wheel', { deltaY: 120, bubbles: true }));
+		assert.strictEqual(visible, true);
+		assert.strictEqual(host.pauseElement.classList.contains('visible'), false);
+
+		// Hovering back onto the toast yields WebContentsView so the toast is unclipped again
+		toast.dispatchEvent(new mainWindow.MouseEvent('mouseenter'));
+		await new Promise(resolve => mainWindow.requestAnimationFrame(resolve));
+		assert.strictEqual(visible, false);
+		assert.strictEqual(host.pauseElement.classList.contains('toast-only'), true);
+	});
 });

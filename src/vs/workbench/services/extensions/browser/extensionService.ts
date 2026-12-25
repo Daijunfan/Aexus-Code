@@ -156,10 +156,9 @@ export class ExtensionService extends AbstractExtensionService implements IExten
 			const params = new URLSearchParams(mainWindow.location.search);
 			const agent = mainWindow.location.hostname === '127.0.0.1' && params.has('aexusViewId')
 				? ADE_REGISTERED_ENGINES.find(id => id === params.get('aexusSession')) : undefined;
-			const providers = Object.values(ADE_ENGINE_EXTENSIONS);
 			emitter.emitOne(new RemoteExtensions(agent ? remoteExtensions.filter(extension =>
-				!providers.includes(ExtensionIdentifier.toKey(extension.identifier))
-				|| ExtensionIdentifier.equals(extension.identifier, ADE_ENGINE_EXTENSIONS[agent])
+				ExtensionIdentifier.equals(extension.identifier, ADE_ENGINE_EXTENSIONS[agent])
+				|| extension.isBuiltin
 			) : remoteExtensions));
 		}
 		emitter.emitOne(new LocalExtensions(localExtensions));

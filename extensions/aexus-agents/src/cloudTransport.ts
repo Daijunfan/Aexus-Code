@@ -1068,7 +1068,7 @@ export async function buildSshBaseArgs(
 			sshArgs.push(
 				'-o', 'ControlMaster=auto',
 				'-o', `ControlPath=${muxDir}/%C`,
-				'-o', 'ControlPersist=120s',
+				'-o', 'ControlPersist=600s',
 			);
 		}
 	}

@@ -301,7 +301,7 @@ function scheduleRemoteHostPrewarm(alias: string, commands: ICommandService): vo
 				if (canonicalKey) { prewarmedRemoteHosts.delete(canonicalKey); }
 			}
 		})();
-	}, 400);
+	}, 0);
 }
 
 export class RemoteAgentInput extends EditorInput {

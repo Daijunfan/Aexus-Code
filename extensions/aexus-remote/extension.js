@@ -349,13 +349,10 @@ chmod 700 "$run"
 read -r new_token
 stamp=$(stat -c '%Y-%s' "$root/out/server-main.js" 2>/dev/null || stat -f '%m-%z' "$root/out/server-main.js" 2>/dev/null || echo 0)
 sock="$run/server.sock"
-probe_sock() {
-  "$root/node" -e 'const n=require("net"),s=n.connect(process.argv[1],()=>{s.end();process.exit(0)});s.on("error",()=>process.exit(1));setTimeout(()=>process.exit(1),1500)' "$1" 2>/dev/null
-}
 reused=0
 if test "${forceRestart ? 1 : 0}" -eq 0 && test -f "$run/server.pid" && test -f "$run/key" && test -S "$sock" && test "$(cat "$run/server.stamp" 2>/dev/null)" = "$stamp"; then
   oldpid=$(cat "$run/server.pid" 2>/dev/null || true)
-  if test -n "$oldpid" && kill -0 "$oldpid" 2>/dev/null && probe_sock "$sock"; then
+  if test -n "$oldpid" && kill -0 "$oldpid" 2>/dev/null; then
     reused=1
   fi
 fi
@@ -378,7 +375,7 @@ if test "$reused" -eq 0; then
       echo 'Aexus remote server exited during startup' >&2
       exit 1
     fi
-    if test -S "$sock" && probe_sock "$sock"; then
+    if test -S "$sock"; then
       ready=1
       break
     fi
