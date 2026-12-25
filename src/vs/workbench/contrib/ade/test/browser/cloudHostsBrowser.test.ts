@@ -29,7 +29,7 @@ import {
 import { CommandsRegistry, ICommandService } from '../../../../../platform/commands/common/commands.js';
 import { IConfigurationService } from '../../../../../platform/configuration/common/configuration.js';
 import { TestConfigurationService } from '../../../../../platform/configuration/test/common/testConfigurationService.js';
-import { IFileDialogService, IOpenDialogOptions } from '../../../../../platform/dialogs/common/dialogs.js';
+import { IDialogService, IFileDialogService, IOpenDialogOptions } from '../../../../../platform/dialogs/common/dialogs.js';
 import {
 	FileChangeType,
 	FilePermission,
@@ -88,9 +88,9 @@ import {
 	parseProxyJumpChain,
 } from '../../browser/adeCloudHostsEditorPane.js';
 import '../../browser/adeCloudHostFileSystemProvider.js';
-import { reconcileIdeWorkspaceWithCatalog } from '../../browser/adeProjectManagement.js';
+import { deleteProjectsWithModePrompt, reconcileIdeWorkspaceWithCatalog } from '../../browser/adeProjectManagement.js';
 import { AdeProjectsService } from '../../browser/adeProjectsService.js';
-import { AdeSessionsService } from '../../browser/adeSessionsService.js';
+import { AdeSessionsService, IAdeSessionsService } from '../../browser/adeSessionsService.js';
 import { IAdeProject, IAdeProjectsService } from '../../common/ade.js';
 
 class FakeCloudHostBackend {
@@ -602,6 +602,46 @@ suite('reconcileIdeWorkspaceWithCatalog cloud roots & host.* control actions', (
 				existsChecks: [localProject.toString()],
 			},
 		});
+	});
+
+	test('deletes missing local and aexus-ssh projects cleanly even when stat cache or session deletion fails', async () => {
+		const missingLocalUri = URI.file('/Users/me/Aexus-Harness');
+		const missingCloudUri = cloudUri('bupt208', '/home/djf/develop/CS/Shannon');
+		const keepCloudUri = cloudUri('bupt208', '/home/djf/develop/CS/keep');
+		const harness = createHarness(
+			[missingLocalUri, missingCloudUri, keepCloudUri],
+			[missingLocalUri, missingCloudUri, keepCloudUri],
+			uri => uri.toString() === missingCloudUri.toString(),
+		);
+		// Simulate stale stat cache for missingCloudUri: exists() returns true, del() throws ENOENT.
+		harness.instantiation.stub(IFileService, new class extends mock<IFileService>() {
+			override hasCapability(): boolean { return false; }
+			override async exists(resource: URI): Promise<boolean> {
+				return resource.toString() === missingCloudUri.toString();
+			}
+			override async del(): Promise<void> {
+				throw new Error('[ENOENT] File or directory not found on bupt208: /home/djf/develop/CS/Shannon');
+			}
+		}());
+		harness.instantiation.stub(IDialogService, new class extends mock<IDialogService>() {
+			override async prompt<T>(): Promise<{ result: T }> {
+				return { result: 'filesAndSessions' as unknown as T };
+			}
+		}());
+		harness.instantiation.stub(IAdeSessionsService, upcastPartial<IAdeSessionsService>({
+			deleteProjectSessions: async () => {
+				throw new Error('simulated remote session delete failure');
+			},
+		}));
+
+		await harness.instantiation.invokeFunction(accessor => deleteProjectsWithModePrompt(
+			accessor,
+			'ide',
+			[missingLocalUri, URI.parse('aexus-ssh://BUPT208/home/djf/develop/CS/Shannon/')],
+		));
+
+		assert.deepStrictEqual(harness.projects.projects.map(p => p.name), ['keep']);
+		assert.deepStrictEqual(harness.snapshot().folderNames, ['keep']);
 	});
 
 	test('resolves SSH context via aexus.ade.getCloudHostSshContext and registers aexus-ssh:// workspace folders', async () => {

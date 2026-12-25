@@ -15,7 +15,7 @@ import { localize } from '../../../../nls.js';
 import { AEXUS_SSH_SCHEME, formatProjectDisplayPath } from '../../../../platform/ade/common/adeCloudHosts.js';
 import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
 import { IDialogService } from '../../../../platform/dialogs/common/dialogs.js';
-import { FileSystemProviderCapabilities, IFileService } from '../../../../platform/files/common/files.js';
+import { FileOperationResult, FileSystemProviderCapabilities, IFileService, toFileOperationResult } from '../../../../platform/files/common/files.js';
 import { ServiceIdentifier, ServicesAccessor } from '../../../../platform/instantiation/common/instantiation.js';
 import { INotificationService } from '../../../../platform/notification/common/notification.js';
 import { IQuickInputService } from '../../../../platform/quickinput/common/quickInput.js';
@@ -340,10 +340,21 @@ async function deleteProjectFolderOnDisk(
 		}
 	};
 
+	const isAlreadyGone = (err: unknown): boolean => {
+		if (err instanceof Error && toFileOperationResult(err) === FileOperationResult.FILE_NOT_FOUND) {
+			return true;
+		}
+		const msg = err instanceof Error ? err.message : String(err ?? '');
+		return /\bENOENT\b|FileNotFound|No such file or directory/i.test(msg);
+	};
+
 	try {
 		await performDelete(useTrash);
 		return true;
 	} catch (error) {
+		if (isAlreadyGone(error)) {
+			return true;
+		}
 		if (useTrash) {
 			const fallback = await dialogs.confirm({
 				type: 'warning',
@@ -358,6 +369,9 @@ async function deleteProjectFolderOnDisk(
 				await performDelete(false);
 				return true;
 			} catch (permanentError) {
+				if (isAlreadyGone(permanentError)) {
+					return true;
+				}
 				notifications.error(toErrorMessage(permanentError, false));
 				return false;
 			}

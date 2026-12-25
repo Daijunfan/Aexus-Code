@@ -632,8 +632,24 @@ registerAction2Safe(class DeleteIdeProjectFolderAction extends Action2 {
 		});
 	}
 
-	async run(accessor: ServicesAccessor, uri?: URI | readonly URI[], options?: { permanent?: boolean }): Promise<void> {
-		await deleteProjectsWithModePrompt(accessor, 'ide', uri, options);
+	async run(accessor: ServicesAccessor, uri?: URI | readonly URI[], optionsOrSelection?: { permanent?: boolean } | readonly URI[]): Promise<void> {
+		let targets: URI | readonly URI[] | undefined = uri;
+		let options: { permanent?: boolean } | undefined;
+		if (Array.isArray(optionsOrSelection)) {
+			const contextUris = optionsOrSelection.filter((item): item is URI => URI.isUri(item));
+			if (contextUris.length > 0) {
+				const contextService = accessor.get(IWorkspaceContextService);
+				const uriIdentity = accessor.get(IUriIdentityService);
+				const workspaceFolders = contextService.getWorkspace().folders;
+				const rootUris = contextUris.filter(candidate => workspaceFolders.some(folder => uriIdentity.extUri.isEqual(folder.uri, candidate)));
+				if (rootUris.length > 0) {
+					targets = rootUris;
+				}
+			}
+		} else if (optionsOrSelection && typeof optionsOrSelection === 'object') {
+			options = optionsOrSelection as { permanent?: boolean };
+		}
+		await deleteProjectsWithModePrompt(accessor, 'ide', targets, options);
 	}
 });
 

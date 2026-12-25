@@ -2033,19 +2033,65 @@ export class DshRuntime extends AcpRuntime {
 
 	async delete(session: NativeSession, token: vscode.CancellationToken): Promise<void> {
 		if (session.unmaterialized) { return; }
-		if (this.remoteTarget) { throw new Error(vscode.l10n.t('Cannot verify remote DeepSeek Harness history for deletion.')); }
 		if (!/^[A-Za-z0-9_][A-Za-z0-9._-]*$/.test(session.id)) { throw new Error(vscode.l10n.t('Invalid DeepSeek Harness session ID.')); }
+		if (this.remoteTarget) {
+			const file = session.file;
+			if (!file) {
+				await this.closeSession(session.id);
+				this.knownSessions.delete(session.id);
+				return;
+			}
+			const normFile = file.replaceAll('\\', '/');
+			if (!normFile.includes(`/sessions/${session.id}/`) || !/\.jsonl(?:\.zstd)?$/.test(normFile)) {
+				throw new Error(vscode.l10n.t('Cannot locate the DeepSeek Harness conversation file.'));
+			}
+			await this.closeSession(session.id);
+			const posix = [
+				`f=${posixQuote(file)}`,
+				`[ ! -e "$f" ] && [ ! -L "$f" ] && exit 0`,
+				`[ -f "$f" ] && [ ! -L "$f" ] && [ ! -L "\${f%/*}" ] || exit 2`,
+				`rm -f -- "$f"`,
+			].join('\n');
+			const windows = [
+				`$ErrorActionPreference = 'Stop'`,
+				`$p = ${psSingleQuote(file)}`,
+				`if (!(Test-Path -LiteralPath $p)) { exit 0 }`,
+				`$f = Get-Item -LiteralPath $p`,
+				`if (($f.Attributes -bor $f.Directory.Attributes) -band [IO.FileAttributes]::ReparsePoint) { exit 2 }`,
+				`Remove-Item -LiteralPath $f.FullName -Force`,
+			].join('; ');
+			const result = await execRemoteShell(this.remoteTarget, posix, windows, { token });
+			if (result.code !== 0) {
+				throw new Error(result.stderr || vscode.l10n.t('Failed to delete the remote DeepSeek Harness session.'));
+			}
+			this.knownSessions.delete(session.id);
+			return;
+		}
 		const home = dshHome();
 		const file = session.file ?? await this.findLogFile(session.id);
-		if (!file || path.basename(path.dirname(file)) !== session.id) {
+		if (!file) {
+			await this.closeSession(session.id);
+			this.knownSessions.delete(session.id);
+			return;
+		}
+		if (path.basename(path.dirname(file)) !== session.id) {
 			throw new Error(vscode.l10n.t('Cannot locate the DeepSeek Harness conversation file.'));
 		}
-		await verifyNativeHistoryFile(path.join(home, 'sessions'), file, 3);
-		const logs = (await fs.readdir(path.dirname(file))).filter(name => /\.jsonl(?:\.zstd)?$/.test(name));
-		const prefix = await decodeDshLogBufferAsync(await readFilePrefix(file, 160 * 1024), 1);
-		const header: DshEvent = JSON.parse(prefix.split('\n', 1)[0]);
-		if (logs.length !== 1 || logs[0] !== path.basename(file) || header.type !== 'session' || header.id !== session.id || header.cwd !== session.cwd) {
-			throw new Error(vscode.l10n.t('Cannot identify a unique matching DeepSeek Harness transcript.'));
+		let fileMissing = false;
+		try {
+			await verifyNativeHistoryFile(path.join(home, 'sessions'), file, 3);
+			const logs = (await fs.readdir(path.dirname(file))).filter(name => /\.jsonl(?:\.zstd)?$/.test(name));
+			const prefix = await decodeDshLogBufferAsync(await readFilePrefix(file, 160 * 1024), 1);
+			const header: DshEvent = JSON.parse(prefix.split('\n', 1)[0]);
+			if (logs.length !== 1 || logs[0] !== path.basename(file) || header.type !== 'session' || header.id !== session.id || header.cwd !== session.cwd) {
+				throw new Error(vscode.l10n.t('Cannot identify a unique matching DeepSeek Harness transcript.'));
+			}
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+				fileMissing = true;
+			} else {
+				throw error;
+			}
 		}
 		const cache = path.join(home, 'storages', 'session_projcache', 'sessions', `${session.id}.json`);
 		let cacheExists = false;
@@ -2054,7 +2100,7 @@ export class DshRuntime extends AcpRuntime {
 			cacheExists = true;
 			const proj = JSON.parse(await fs.readFile(cache, 'utf8')) as DshProjCacheFile;
 			const start = proj.record?.rows?.turnBoundary?.val?.openTurnStartSeq;
-			if (start !== undefined && start !== null) {
+			if (!fileMissing && start !== undefined && start !== null) {
 				throw new Error(vscode.l10n.t('DeepSeek Harness is still running.'));
 			}
 		} catch (error) {
@@ -2062,8 +2108,8 @@ export class DshRuntime extends AcpRuntime {
 		}
 		if (token.isCancellationRequested) { throw new vscode.CancellationError(); }
 		await this.closeSession(session.id);
-		if (cacheExists) { await fs.unlink(cache); }
-		await fs.unlink(file);
+		if (cacheExists) { await fs.unlink(cache).catch((e: NodeJS.ErrnoException) => { if (e?.code !== 'ENOENT') { throw e; } }); }
+		if (!fileMissing) { await fs.unlink(file).catch((e: NodeJS.ErrnoException) => { if (e?.code !== 'ENOENT') { throw e; } }); }
 		this.knownSessions.delete(session.id);
 	}
 }
@@ -2674,21 +2720,29 @@ export class AntigravityRuntime extends AcpRuntime {
 			let dataDir = 'antigravity';
 			let preview: string | undefined;
 			let firstNotFound: unknown;
+			let allNotFound = true;
 			for (const source of ['antigravity', 'antigravity-cli'] as const) {
 				try {
 					preview = await capture(this.executable, ['--app_data_dir=' + source, 'conversations', 'clean', '--dry-run', session.id], token, undefined, undefined, this.remoteTarget);
 					dataDir = source;
+					allNotFound = false;
 					break;
 				} catch (error) {
 					const msg = error instanceof Error ? error.message : String(error);
-					if (source === 'antigravity' && /not found/i.test(msg)) {
-						firstNotFound = error;
+					if (/not found/i.test(msg)) {
+						firstNotFound ??= error;
 						continue;
 					}
+					allNotFound = false;
 					throw firstNotFound ?? error;
 				}
 			}
 			if (preview === undefined) {
+				if (allNotFound) {
+					// Conversation was already removed externally; allow record cleanup to proceed.
+					this.knownSessions.delete(session.id);
+					return;
+				}
 				throw firstNotFound ?? new Error(vscode.l10n.t('Antigravity could not isolate this conversation for deletion.'));
 			}
 			if (/Skipp(?:ed|ing)\s+\d+\s+active conversation\(s\)/i.test(preview) || /currently open in another process/i.test(preview)) {

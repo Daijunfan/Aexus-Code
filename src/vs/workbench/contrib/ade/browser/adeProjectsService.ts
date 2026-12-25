@@ -230,13 +230,13 @@ export class AdeProjectsService extends Disposable implements IAdeProjectsServic
 		this.persist(undefined, true);
 	}
 	private excludeFolder(uri: URI) {
-		const key = folderUri(uri.toString()).toString();
-		this.view.folders = this.folders.filter((f) => f.folder_uri !== key);
-		if (this.focusUri === key) {
+		const target = folderUri(uri.toString());
+		this.view.folders = this.folders.filter((f) => !isEqual(folderUri(f.folder_uri), target));
+		if (this.focusUri && isEqual(folderUri(this.focusUri), target)) {
 			this.focusUri = undefined;
 			this.focusContext.reset();
 		}
-		if (this.view.selectedFolder === key) {
+		if (this.view.selectedFolder && isEqual(folderUri(this.view.selectedFolder), target)) {
 			this.view.selectedFolder = undefined;
 		}
 	}

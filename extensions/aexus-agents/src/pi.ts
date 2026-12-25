@@ -2714,18 +2714,61 @@ export class PiRuntime implements EngineRuntime {
 	}
 
 	async delete(session: NativeSession, token: vscode.CancellationToken): Promise<void> {
-		if (this.remoteTarget) { throw new Error(vscode.l10n.t('Cannot verify remote Pi history for deletion.')); }
 		if (this.findLiveSlotForSession(session.id)?.activeTurn) { throw new Error(vscode.l10n.t('Pi is still running.')); }
+		const clearLocalState = () => {
+			this.toolModes.delete(session.id);
+			this.lastTurnUsageBySession.delete(session.id);
+			this.lastRawSessionUsageBySession.delete(session.id);
+			this.syntheticHistoryBySession.delete(session.id);
+		};
 		const file = session.file ?? (await this.list(token, undefined, session.id)).find(item => item.id === session.id)?.file;
-		if (!file && session.provisional && !this.syntheticHistoryBySession.has(session.id)) { return; }
-		if (!file?.endsWith('.jsonl')) { throw new Error(vscode.l10n.t('Cannot locate the Pi conversation file.')); }
-		await this.verifyLocalTranscript(session, file);
-		await this.killSession(session);
-		await fs.unlink(file);
-		this.toolModes.delete(session.id);
-		this.lastTurnUsageBySession.delete(session.id);
-		this.lastRawSessionUsageBySession.delete(session.id);
-		this.syntheticHistoryBySession.delete(session.id);
+		if (!file) {
+			if (session.provisional || !this.syntheticHistoryBySession.has(session.id)) {
+				await this.killSession(session);
+				clearLocalState();
+				return;
+			}
+			throw new Error(vscode.l10n.t('Cannot locate the Pi conversation file.'));
+		}
+		if (!file.endsWith('.jsonl')) { throw new Error(vscode.l10n.t('Cannot locate the Pi conversation file.')); }
+		if (this.remoteTarget) {
+			const normFile = file.replaceAll('\\', '/');
+			if (!normFile.includes('/sessions/')) {
+				throw new Error(vscode.l10n.t('Cannot locate the Pi conversation file.'));
+			}
+			await this.killSession(session);
+			const posix = [
+				`f=${posixQuote(file)}`,
+				`[ ! -e "$f" ] && [ ! -L "$f" ] && exit 0`,
+				`[ -f "$f" ] && [ ! -L "$f" ] && [ ! -L "\${f%/*}" ] || exit 2`,
+				`rm -f -- "$f"`,
+			].join('\n');
+			const windows = [
+				`$ErrorActionPreference = 'Stop'`,
+				`$p = ${psSingleQuote(file)}`,
+				`if (!(Test-Path -LiteralPath $p)) { exit 0 }`,
+				`$f = Get-Item -LiteralPath $p`,
+				`if (($f.Attributes -bor $f.Directory.Attributes) -band [IO.FileAttributes]::ReparsePoint) { exit 2 }`,
+				`Remove-Item -LiteralPath $f.FullName -Force`,
+			].join('; ');
+			const result = await execRemoteShell(this.remoteTarget, posix, windows, { token });
+			if (result.code !== 0) {
+				throw new Error(result.stderr || vscode.l10n.t('Failed to delete the remote Pi session.'));
+			}
+			clearLocalState();
+			return;
+		}
+		try {
+			await this.verifyLocalTranscript(session, file);
+			await this.killSession(session);
+			await fs.unlink(file);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+				throw error;
+			}
+			await this.killSession(session);
+		}
+		clearLocalState();
 	}
 
 	dispose(): void {
