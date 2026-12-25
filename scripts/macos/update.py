@@ -76,23 +76,30 @@ def snapshot(windows):
 
 def workspace_ext_host_commands(main_pids, window_pids):
     """Return command lines of descendant processes of main_pids, excluding the workspace-independent
-    aexus-agents extension host subtrees (whose own active turns are reported via external=False)."""
-    rows = subprocess.check_output(['/bin/ps', '-axo', 'pid=,ppid=,args='], text=True)
+    aexus-agents extension host subtrees (whose own active turns are reported via external=False)
+    and the detached persistent Antigravity Hub daemon (pgid == pid, direct child of main before exit)."""
+    rows = subprocess.check_output(['/bin/ps', '-axo', 'pid=,ppid=,pgid=,args='], text=True)
     children = {}
     for row in rows.splitlines():
-        parts = row.strip().split(None, 2)
-        if len(parts) < 3:
+        parts = row.strip().split(None, 3)
+        if len(parts) < 4:
             continue
-        pid, ppid, args = parts
-        children.setdefault(ppid, []).append((pid, args))
+        pid, ppid, pgid, args = parts
+        children.setdefault(ppid, []).append((pid, pgid, args))
     excluded = set(window_pids)
     queue = list(main_pids)
     seen = set(main_pids)
     commands = []
     while queue:
         parent = queue.pop(0)
-        for pid, args in children.get(parent, ()):
+        for pid, pgid, args in children.get(parent, ()):
             if pid in seen or pid in excluded:
+                continue
+            # Persistent AntigravityHubDaemon is spawned directly by Electron main with
+            # detached: true (setsid => pgid == pid) and stdio: 'ignore'. Its ppid remains
+            # main's PID until main exits, at which point macOS reparents it to PID 1 and it
+            # continues serving all Antigravity turns uninterrupted across the app restart.
+            if parent in main_pids and pgid == pid and pgid != parent and IN_APP_ENGINE_PATTERNS['antigravity'].search(args):
                 continue
             seen.add(pid)
             commands.append(args)
