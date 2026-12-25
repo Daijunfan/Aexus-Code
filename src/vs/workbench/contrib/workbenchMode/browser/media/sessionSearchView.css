@@ -1,0 +1,237 @@
+/*---------------------------------------------------------------------------------------------
+ *  Copyright (c) Microsoft Corporation. All rights reserved.
+ *  Licensed under the MIT License. See License.txt in the project root for license information.
+ *--------------------------------------------------------------------------------------------*/
+
+.monaco-workbench .aexus-ss-shell {
+	display: flex;
+	flex-direction: column;
+	height: 100%;
+	min-width: 0;
+	overflow: hidden;
+	color: var(--vscode-foreground);
+	background: var(--vscode-sideBar-background);
+}
+
+.monaco-workbench .aexus-ss-header {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	padding: 8px 10px 6px;
+	flex: none;
+	border-bottom: 1px solid color-mix(in srgb, var(--vscode-foreground) 8%, transparent);
+}
+
+.monaco-workbench .aexus-ss-input-wrap {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	height: 28px;
+	padding: 0 8px;
+	border-radius: 7px;
+	border: 1px solid color-mix(in srgb, var(--vscode-foreground) 14%, transparent);
+	background: var(--vscode-input-background);
+	transition: border-color 120ms ease;
+}
+
+.monaco-workbench .aexus-ss-input-wrap:focus-within {
+	border-color: var(--vscode-focusBorder, #38bdf8);
+}
+
+.monaco-workbench .aexus-ss-input-icon {
+	font-size: 13px;
+	color: var(--vscode-descriptionForeground);
+	flex: none;
+}
+
+.monaco-workbench .aexus-ss-input {
+	flex: 1 1 auto;
+	min-width: 0;
+	height: 100%;
+	border: none;
+	background: transparent;
+	color: var(--vscode-input-foreground, var(--vscode-foreground));
+	font-size: 12px;
+	outline: none;
+}
+
+.monaco-workbench .aexus-ss-input::placeholder {
+	color: var(--vscode-input-placeholderForeground, var(--vscode-descriptionForeground));
+}
+
+.monaco-workbench .aexus-ss-clear {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 18px;
+	height: 18px;
+	padding: 0;
+	border: none;
+	border-radius: 4px;
+	background: transparent;
+	color: var(--vscode-descriptionForeground);
+	cursor: pointer;
+	flex: none;
+}
+
+.monaco-workbench .aexus-ss-clear:hover {
+	background: var(--vscode-toolbar-hoverBackground);
+	color: var(--vscode-foreground);
+}
+
+.monaco-workbench .aexus-ss-clear[hidden] {
+	display: none;
+}
+
+.monaco-workbench .aexus-ss-controls {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 6px;
+	min-width: 0;
+}
+
+.monaco-workbench .aexus-ss-scopes {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	min-width: 0;
+	flex: 1 1 auto;
+}
+
+.monaco-workbench .aexus-ss-scope-btn {
+	height: 22px;
+	padding: 0 8px;
+	border-radius: 5px;
+	border: 1px solid color-mix(in srgb, var(--vscode-foreground) 12%, transparent);
+	background: transparent;
+	color: var(--vscode-descriptionForeground);
+	font-size: 11px;
+	font-weight: 500;
+	cursor: pointer;
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	max-width: 140px;
+}
+
+.monaco-workbench .aexus-ss-scope-btn:hover {
+	color: var(--vscode-foreground);
+	background: color-mix(in srgb, var(--vscode-foreground) 6%, transparent);
+}
+
+.monaco-workbench .aexus-ss-scope-btn.active {
+	color: var(--vscode-foreground);
+	border-color: rgba(56, 189, 248, 0.52);
+	background: rgba(56, 189, 248, 0.14);
+}
+
+.monaco-workbench .aexus-ss-meta-count {
+	font-size: 10.5px;
+	color: var(--vscode-descriptionForeground);
+	white-space: nowrap;
+	flex: none;
+}
+
+.monaco-workbench .aexus-ss-list {
+	flex: 1 1 auto;
+	overflow-y: auto;
+	overflow-x: hidden;
+	padding: 4px 6px 10px;
+}
+
+.monaco-workbench .aexus-ss-row {
+	display: flex;
+	align-items: flex-start;
+	gap: 8px;
+	width: 100%;
+	padding: 7px 8px;
+	margin: 1px 0;
+	box-sizing: border-box;
+	border: 1px solid transparent;
+	border-radius: 7px;
+	background: transparent;
+	color: inherit;
+	text-align: left;
+	cursor: pointer;
+}
+
+.monaco-workbench .aexus-ss-row:hover,
+.monaco-workbench .aexus-ss-row.is-selected {
+	background: color-mix(in srgb, var(--vscode-foreground) 7%, transparent);
+}
+
+.monaco-workbench .aexus-ss-row:focus-visible {
+	outline: none;
+	border-color: var(--vscode-focusBorder, #38bdf8);
+}
+
+.monaco-workbench .aexus-ss-glyph {
+	width: 16px;
+	height: 16px;
+	margin-top: 1px;
+	flex: none;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+}
+
+.monaco-workbench .aexus-ss-glyph > img,
+.monaco-workbench .aexus-ss-glyph > svg {
+	width: 15px;
+	height: 15px;
+	display: block;
+}
+
+.monaco-workbench .aexus-ss-body {
+	flex: 1 1 auto;
+	min-width: 0;
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+}
+
+.monaco-workbench .aexus-ss-title {
+	font-size: 12px;
+	font-weight: 550;
+	line-height: 16px;
+	color: var(--vscode-foreground);
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.monaco-workbench .aexus-ss-sub {
+	font-size: 11px;
+	line-height: 14px;
+	color: var(--vscode-descriptionForeground);
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.monaco-workbench .aexus-ss-snippet {
+	margin-top: 2px;
+	font-size: 11px;
+	line-height: 15px;
+	color: color-mix(in srgb, var(--vscode-foreground) 72%, transparent);
+	display: -webkit-box;
+	-webkit-line-clamp: 2;
+	-webkit-box-orient: vertical;
+	overflow: hidden;
+	word-break: break-word;
+}
+
+.monaco-workbench .aexus-ss-hit {
+	background: rgba(56, 189, 248, 0.24);
+	color: var(--vscode-foreground);
+	border-radius: 2px;
+	padding: 0 1px;
+}
+
+.monaco-workbench .aexus-ss-empty {
+	padding: 28px 14px;
+	text-align: center;
+	font-size: 12px;
+	color: var(--vscode-descriptionForeground);
+}

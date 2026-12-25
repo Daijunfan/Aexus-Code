@@ -65,6 +65,11 @@ import {
 	IDE_SESSIONS_CONTAINER_ID,
 	IdeSessionsViewPane,
 } from './ideSessionsView.js';
+import {
+	SESSION_SEARCH_CONTAINER_ID,
+	SESSION_SEARCH_VIEW_ID,
+	SessionSearchViewPane,
+} from './sessionSearchView.js';
 
 const primaryViews = new Set(['workbench.explorer.fileView', 'workbench.explorer.emptyView', 'workbench.explorer.openEditorsView']);
 const showPluginsCommand = 'workbench.action.aexus.showPlugins';
@@ -142,25 +147,25 @@ export function ensureComfortableIdeAuxiliaryBarWidth(layoutService: IWorkbenchL
 const CORE_AUXILIARY_CONTAINER_ORDER: readonly string[] = [
 	IDE_SESSIONS_CONTAINER_ID,
 	ADE_INSPECTOR_CONTAINER_ID,
-	'workbench.view.search',
+	SESSION_SEARCH_CONTAINER_ID,
 	'workbench.view.scm',
 	'workbench.view.debug',
 ];
 
 export function isPluginAuxiliaryContainerId(containerId: string | undefined, descriptors?: IViewDescriptorService): boolean {
-	if (!containerId || containerId === IDE_SESSIONS_CONTAINER_ID || isCoreAuxiliaryContainerId(containerId, descriptors)) {
+	if (!containerId || containerId === IDE_SESSIONS_CONTAINER_ID || containerId === 'workbench.view.search' || isCoreAuxiliaryContainerId(containerId, descriptors)) {
 		return false;
 	}
 	return true;
 }
 
 export function isCoreAuxiliaryContainerId(containerId: string | undefined, descriptors?: IViewDescriptorService): boolean {
-	if (!containerId) {
+	if (!containerId || containerId === 'workbench.view.search') {
 		return false;
 	}
 	if (
 		containerId === ADE_INSPECTOR_CONTAINER_ID
-		|| containerId === 'workbench.view.search'
+		|| containerId === SESSION_SEARCH_CONTAINER_ID
 		|| containerId === 'workbench.view.scm'
 		|| containerId === 'workbench.view.debug'
 	) {
@@ -489,7 +494,7 @@ class CoreAuxiliaryBarSwitcherViewItem extends BaseActionViewItem {
 					? IDE_AGENT_ENGINE_ICON
 					: c.id === ADE_INSPECTOR_CONTAINER_ID
 						? Codicon.commentDiscussion
-						: c.id === 'workbench.view.search'
+						: c.id === SESSION_SEARCH_CONTAINER_ID
 							? Codicon.search
 							: c.id === 'workbench.view.scm'
 								? Codicon.sourceControl
@@ -500,8 +505,8 @@ class CoreAuxiliaryBarSwitcherViewItem extends BaseActionViewItem {
 				? localize('coreAuxSessions', "Sessions")
 				: c.id === ADE_INSPECTOR_CONTAINER_ID
 					? localize('coreAuxAgentSessions', "Agent Sessions")
-					: c.id === 'workbench.view.search'
-						? localize('coreAuxSearch', "Search")
+					: c.id === SESSION_SEARCH_CONTAINER_ID
+						? localize('coreAuxSearchSessions', "Search Sessions")
 						: c.id === 'workbench.view.scm'
 							? localize('coreAuxScm', "Source Control")
 							: c.id === 'workbench.view.debug'
@@ -671,15 +676,15 @@ class AuxiliaryTopNavBar extends Disposable {
 			const rawIcon = model?.icon ?? c.icon;
 			const icon = ThemeIcon.isThemeIcon(rawIcon)
 				? rawIcon
-				: c.id === 'workbench.view.search'
+				: c.id === SESSION_SEARCH_CONTAINER_ID
 					? Codicon.search
 					: c.id === 'workbench.view.scm'
 						? Codicon.sourceControl
 						: c.id === 'workbench.view.debug'
 							? Codicon.debugAlt
 							: Codicon.symbolClass;
-			const label = c.id === 'workbench.view.search'
-				? localize('coreAuxSearch', "Search")
+			const label = c.id === SESSION_SEARCH_CONTAINER_ID
+				? localize('coreAuxSearchSessions', "Search Sessions")
 				: c.id === 'workbench.view.scm'
 					? localize('coreAuxScm', "Source Control")
 					: c.id === 'workbench.view.debug'
@@ -921,7 +926,7 @@ export class PluginSidebarProjectContribution extends Disposable implements IWor
 		const homeId = this.modes.mode === 'ade' ? ADE_INSPECTOR_CONTAINER_ID : IDE_SESSIONS_CONTAINER_ID;
 		this.auxiliaryIsPluginView?.set(isPluginAuxiliaryContainerId(activeId, this.descriptors));
 		if (this.topNavBar) {
-			this.panes.setAuxiliaryBarTitleHidden?.(activeId === homeId);
+			this.panes.setAuxiliaryBarTitleHidden?.(activeId === homeId || activeId === SESSION_SEARCH_CONTAINER_ID);
 		}
 		const { project } = resolvePluginProjectState(this.projects, this.adeProjects, this.modes, this.descriptors, this.panes, this.adeEditors);
 		this.projectCommand.title = project?.name ?? localize('noPluginProject', "No Project");
@@ -1436,6 +1441,23 @@ Registry.as<IViewsRegistry>(Extensions.ViewsRegistry).registerViews([{
 	canToggleVisibility: false,
 	canMoveView: false,
 }], ideSessionsContainer);
+
+const sessionSearchContainer = Registry.as<IViewContainersRegistry>(Extensions.ViewContainersRegistry).registerViewContainer({
+	id: SESSION_SEARCH_CONTAINER_ID,
+	title: localize2('aexusSessionSearchContainerTitle', "Search Sessions"),
+	icon: Codicon.search,
+	ctorDescriptor: new SyncDescriptor(ViewPaneContainer, [SESSION_SEARCH_CONTAINER_ID, { mergeViewWithContainerWhenSingleView: true }]),
+	hideIfEmpty: false,
+	order: 3,
+}, ViewContainerLocation.AuxiliaryBar);
+
+Registry.as<IViewsRegistry>(Extensions.ViewsRegistry).registerViews([{
+	id: SESSION_SEARCH_VIEW_ID,
+	name: localize2('aexusSessionSearchViewTitle', "Search Sessions"),
+	ctorDescriptor: new SyncDescriptor(SessionSearchViewPane),
+	canToggleVisibility: false,
+	canMoveView: false,
+}], sessionSearchContainer);
 
 for (const sessions of [false, true]) {
 	registerAction2(class extends Action2 {

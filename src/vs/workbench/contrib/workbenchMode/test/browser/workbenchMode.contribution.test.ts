@@ -54,6 +54,7 @@ import { IChatSessionsService } from '../../../chat/common/chatSessionsService.j
 import { ExtensionState, IExtension, IExtensionsWorkbenchService } from '../../../extensions/common/extensions.js';
 import { IProjectNavigationService, ProjectNavigationService } from '../../../files/browser/projectNavigationService.js';
 import { createAexusAgentFusionIconSvg } from '../../../../browser/adeLlmIcon.js';
+import { SESSION_SEARCH_CONTAINER_ID } from '../../browser/sessionSearchView.js';
 import { TitleBarLeadingActionsGroup } from '../../../../browser/parts/titlebar/titlebarActions.js';
 import {
 	cloudDraftItem,
@@ -421,7 +422,7 @@ suite('Plugin sidebar project context', () => {
 		instantiation.stub(IAdeProjectsService, ade);
 		instantiation.stub(IWorkbenchModeService, { mode: 'ide', onDidChangeMode: Event.None });
 
-		let activeId: string = 'workbench.view.search';
+		let activeId: string = SESSION_SEARCH_CONTAINER_ID;
 		const opened: string[] = [];
 		let hiddenCount = 0;
 		const paneChanges = store.add(new Emitter<{ readonly composite: IPaneComposite; readonly viewContainerLocation: ViewContainerLocation }>());
@@ -437,6 +438,7 @@ suite('Plugin sidebar project context', () => {
 		}();
 		const containers: ViewContainer[] = [
 			makeContainer(IDE_SESSIONS_CONTAINER_ID, 'Sessions', IDE_AGENT_ENGINE_ICON),
+			makeContainer(SESSION_SEARCH_CONTAINER_ID, 'Search Sessions', Codicon.search),
 			makeContainer('workbench.view.search', 'Search', Codicon.search),
 			makeContainer('workbench.view.scm', 'Source Control', Codicon.sourceControl),
 			makeContainer('workbench.view.debug', 'Run and Debug', Codicon.debugAlt),
@@ -485,13 +487,13 @@ suite('Plugin sidebar project context', () => {
 		const switcherBtns = Array.from(element.querySelectorAll<HTMLButtonElement>('.aexus-core-aux-btn'));
 		assert.deepStrictEqual(
 			switcherBtns.map(btn => btn.getAttribute('data-core-aux-id')),
-			[IDE_SESSIONS_CONTAINER_ID, 'workbench.view.search', 'workbench.view.scm', 'workbench.view.debug'],
+			[IDE_SESSIONS_CONTAINER_ID, SESSION_SEARCH_CONTAINER_ID, 'workbench.view.scm', 'workbench.view.debug'],
 		);
 		assert.strictEqual(element.querySelector('.aexus-plugin-project-badge'), null);
 		assert.strictEqual(element.querySelector('.aexus-plugin-switcher'), null);
 
-		// Clicking active Search returns to Sessions instead of hiding the sidebar
-		element.querySelector<HTMLButtonElement>('[data-core-aux-id="workbench.view.search"]')!.click();
+		// Clicking active Session Search returns to Sessions instead of hiding the sidebar
+		element.querySelector<HTMLButtonElement>(`[data-core-aux-id="${SESSION_SEARCH_CONTAINER_ID}"]`)!.click();
 		assert.strictEqual(activeId, IDE_SESSIONS_CONTAINER_ID);
 		assert.strictEqual(hiddenCount, 0);
 
@@ -500,9 +502,9 @@ suite('Plugin sidebar project context', () => {
 		assert.strictEqual(activeId, IDE_SESSIONS_CONTAINER_ID);
 		assert.strictEqual(hiddenCount, 0);
 
-		// Switching to Search then clicking Sessions returns immediately
-		element.querySelector<HTMLButtonElement>('[data-core-aux-id="workbench.view.search"]')!.click();
-		assert.strictEqual(activeId, 'workbench.view.search');
+		// Switching to Session Search then clicking Sessions returns immediately
+		element.querySelector<HTMLButtonElement>(`[data-core-aux-id="${SESSION_SEARCH_CONTAINER_ID}"]`)!.click();
+		assert.strictEqual(activeId, SESSION_SEARCH_CONTAINER_ID);
 		element.querySelector<HTMLButtonElement>(`[data-core-aux-id="${IDE_SESSIONS_CONTAINER_ID}"]`)!.click();
 		assert.strictEqual(activeId, IDE_SESSIONS_CONTAINER_ID);
 
@@ -517,9 +519,9 @@ suite('Plugin sidebar project context', () => {
 		assert.ok(element.querySelector('.aexus-ide-sessions-trigger'), 'back-to-sessions button should show on plugin views');
 		assert.strictEqual(element.querySelector('.aexus-core-aux-switcher'), null, 'core switcher hides on plugin views to prevent 320px overflow');
 
-		// Switching back to Search hides plugin controls and restores core switcher
+		// Switching back to Session Search hides plugin controls and restores core switcher
 		const toSearch = Event.toPromise(toolbar.onDidChangeMenuItems);
-		activeId = 'workbench.view.search';
+		activeId = SESSION_SEARCH_CONTAINER_ID;
 		firePaneChange();
 		await toSearch;
 		assert.strictEqual(AuxiliaryIsPluginViewContext.getValue(contextKeys), false);
@@ -562,6 +564,7 @@ suite('Plugin sidebar project context', () => {
 		}();
 		const containers: ViewContainer[] = [
 			makeContainer(IDE_SESSIONS_CONTAINER_ID, 'Sessions', IDE_AGENT_ENGINE_ICON),
+			makeContainer(SESSION_SEARCH_CONTAINER_ID, 'Search Sessions', Codicon.search),
 			makeContainer('workbench.view.search', 'Search', Codicon.search),
 			makeContainer('workbench.view.scm', 'Source Control', Codicon.sourceControl),
 			makeContainer('workbench.view.debug', 'Run and Debug', Codicon.debugAlt),
@@ -611,22 +614,28 @@ suite('Plugin sidebar project context', () => {
 		assert.ok(mountedHeader.querySelector('.aexus-aux-nav-home.active'), 'Sessions tab should be active');
 		assert.strictEqual(mountedHeader.querySelector('.aexus-aux-nav-home-label')?.textContent, 'Sessions');
 
-		// Click Search icon -> switches to Search, reveals Row 2, flips left tab to "← Sessions"
-		mountedHeader.querySelector<HTMLButtonElement>('[data-core-aux-id="workbench.view.search"]')!.click();
-		assert.strictEqual(activeId, 'workbench.view.search');
-		assert.strictEqual(titleHidden, false, 'Row 2 title bar should show for Search');
+		// Click Search Sessions icon -> switches to Session Search, keeps Row 2 hidden, flips left tab to "← Sessions"
+		assert.strictEqual(mountedHeader.querySelector('[data-core-aux-id="workbench.view.search"]'), null, 'code file search must not appear in right sidebar top nav');
+		mountedHeader.querySelector<HTMLButtonElement>(`[data-core-aux-id="${SESSION_SEARCH_CONTAINER_ID}"]`)!.click();
+		assert.strictEqual(activeId, SESSION_SEARCH_CONTAINER_ID);
+		assert.strictEqual(titleHidden, true, 'Row 2 title bar stays hidden for compact Session Search');
 		assert.ok(mountedHeader.querySelector('.aexus-aux-nav-home.is-back .codicon-arrow-left'), 'left tab should show Back arrow + Sessions');
-		assert.ok(mountedHeader.querySelector('[data-core-aux-id="workbench.view.search"].active'));
+		assert.ok(mountedHeader.querySelector(`[data-core-aux-id="${SESSION_SEARCH_CONTAINER_ID}"].active`));
+
+		// Click Source Control -> reveals Row 2
+		mountedHeader.querySelector<HTMLButtonElement>('[data-core-aux-id="workbench.view.scm"]')!.click();
+		assert.strictEqual(activeId, 'workbench.view.scm');
+		assert.strictEqual(titleHidden, false, 'Row 2 title bar should show for Source Control');
 
 		// Click "← Sessions" -> immediately returns to Sessions and hides Row 2 again
 		mountedHeader.querySelector<HTMLButtonElement>('.aexus-aux-nav-home')!.click();
 		assert.strictEqual(activeId, IDE_SESSIONS_CONTAINER_ID);
 		assert.strictEqual(titleHidden, true);
 
-		// Click Search then click Search again -> toggles back to Sessions
-		mountedHeader.querySelector<HTMLButtonElement>('[data-core-aux-id="workbench.view.search"]')!.click();
-		assert.strictEqual(activeId, 'workbench.view.search');
-		mountedHeader.querySelector<HTMLButtonElement>('[data-core-aux-id="workbench.view.search"]')!.click();
+		// Click Session Search then click again -> toggles back to Sessions
+		mountedHeader.querySelector<HTMLButtonElement>(`[data-core-aux-id="${SESSION_SEARCH_CONTAINER_ID}"]`)!.click();
+		assert.strictEqual(activeId, SESSION_SEARCH_CONTAINER_ID);
+		mountedHeader.querySelector<HTMLButtonElement>(`[data-core-aux-id="${SESSION_SEARCH_CONTAINER_ID}"]`)!.click();
 		assert.strictEqual(activeId, IDE_SESSIONS_CONTAINER_ID);
 
 		// Maximize button toggles layoutService maximize state

@@ -328,7 +328,7 @@ async function deleteProjectFolderOnDisk(
 	dialogs: IDialogService,
 	notifications: INotificationService,
 ): Promise<boolean> {
-	if (!(await fileService.exists(targetUri))) {
+	if (!(await fileService.exists(targetUri).catch(() => false))) {
 		return true;
 	}
 
@@ -511,7 +511,11 @@ export async function deleteProjectsWithModePrompt(
 		}
 
 		if (shouldDeleteSessions) {
-			await sessions.deleteProjectSessions?.(targetUri);
+			try {
+				await sessions.deleteProjectSessions?.(targetUri);
+			} catch (error) {
+				notifications.warn(toErrorMessage(error, false));
+			}
 		}
 
 		if (sourceMode === 'ide' && navigation.focusedProject && uriIdentity.extUri.isEqual(navigation.focusedProject.uri, targetUri)) {
@@ -526,6 +530,6 @@ export async function deleteProjectsWithModePrompt(
 	}
 
 	if (sourceMode === 'ide' && removedUris.length > 0) {
-		await syncRemoveProjectsFromIdeWorkspace(removedUris, contextService, workspaceEditing, environmentService, uriIdentity);
+		await syncRemoveProjectsFromIdeWorkspace(removedUris, contextService, workspaceEditing, environmentService, uriIdentity, projects, fileService);
 	}
 }

@@ -2854,8 +2854,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 				let deletedCount = 0;
 				try {
 					for (const candidate of matching) {
-						await deleteRecord(candidate, token.token);
-						deletedCount++;
+						try {
+							await deleteRecord(candidate, token.token);
+							deletedCount++;
+						} catch (err) {
+							console.warn('ADE deleteProjectSessions: skipping failed session delete', candidate.id, err);
+						}
 					}
 				} finally {
 					if (deletedCount > 0) { await triggerImmediateSave(); }
@@ -2873,6 +2877,126 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 				vscode.window.setStatusBarMessage?.(vscode.l10n.t('Draft name saved. It will sync after the first reply.'), 6000);
 			}
 			return result;
+		}),
+		vscode.commands.registerCommand('aexus.agentEngines.searchSessions', async (
+			rawQuery: string,
+			opts?: { readonly projectUri?: string; readonly enabledEngines?: readonly string[]; readonly maxResults?: number; readonly includeContent?: boolean },
+		) => {
+			const query = typeof rawQuery === 'string' ? rawQuery.trim() : '';
+			const maxResults = Math.max(10, Math.min(120, Math.floor(typeof opts?.maxResults === 'number' ? opts.maxResults : 60)));
+			const enabledSet = Array.isArray(opts?.enabledEngines) && opts.enabledEngines.length > 0
+				? new Set(opts.enabledEngines.map(e => String(e).trim().toLowerCase().replace(/^aexus-/, '')))
+				: undefined;
+			const filterProject = typeof opts?.projectUri === 'string' && opts.projectUri.trim() ? opts.projectUri.trim().replace(/\/+$/, '').toLowerCase() : undefined;
+
+			const candidates = [...records.values()]
+				.filter(rec => {
+					if (!catalogVisible(rec)) { return false; }
+					if (enabledSet && !enabledSet.has(rec.engine.toLowerCase())) { return false; }
+					if (filterProject) {
+						const proj = recordProjectUri(rec).toString().replace(/\/+$/, '').toLowerCase();
+						if (proj !== filterProject) { return false; }
+					}
+					return true;
+				})
+				.sort((a, b) => (b.updated ?? 0) - (a.updated ?? 0));
+
+			if (!query) {
+				return {
+					results: candidates.slice(0, maxResults).map(rec => ({
+						session: describe(rec),
+						matchSource: 'recent' as const,
+					})),
+					truncated: candidates.length > maxResults,
+				};
+			}
+
+			const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
+			const matchesAllTerms = (haystack: string): boolean => {
+				const low = haystack.toLowerCase();
+				return terms.every(t => low.includes(t));
+			};
+			const extractSnippet = (rawText: string): string | undefined => {
+				const low = rawText.toLowerCase();
+				let hitIdx = -1;
+				for (const t of terms) {
+					const idx = low.indexOf(t);
+					if (idx < 0) { return undefined; }
+					if (hitIdx < 0 || idx < hitIdx) { hitIdx = idx; }
+				}
+				if (hitIdx < 0) { return undefined; }
+				const start = Math.max(0, hitIdx - 60);
+				const end = Math.min(rawText.length, hitIdx + 140);
+				let slice = rawText.slice(start, end)
+					.replace(/\\n|\\r|\\t/g, ' ')
+					.replace(/\\"/g, '"')
+					.replace(/[{}\[\]"]/g, ' ')
+					.replace(/\s+/g, ' ')
+					.trim();
+				if (slice.length > 160) {
+					slice = slice.slice(0, 157) + '…';
+				}
+				return (start > 0 ? '…' : '') + slice + (end < rawText.length ? '…' : '');
+			};
+
+			const results: Array<{ readonly session: ReturnType<typeof describe>; readonly matchSource: 'title' | 'project' | 'content'; readonly snippet?: string }> = [];
+			const matchedKeys = new Set<string>();
+			const contentQueue: typeof candidates = [];
+
+			for (const rec of candidates) {
+				const label = rec.label || '';
+				const projUri = recordProjectUri(rec);
+				const projName = path.basename(projUri.path || '') || projUri.authority || '';
+				const host = projUri.scheme === 'aexus-ssh' ? projUri.authority : 'Mac';
+				const metaHaystack = `${label} ${projName} ${host} ${rec.engine} ${rec.id}`;
+				if (matchesAllTerms(label)) {
+					results.push({ session: describe(rec), matchSource: 'title' });
+					matchedKeys.add(identity(rec));
+				} else if (matchesAllTerms(metaHaystack)) {
+					results.push({ session: describe(rec), matchSource: 'project' });
+					matchedKeys.add(identity(rec));
+				} else if (opts?.includeContent !== false && projUri.scheme === 'file') {
+					contentQueue.push(rec);
+				}
+				if (results.length >= maxResults) {
+					break;
+				}
+			}
+
+			if (opts?.includeContent !== false && results.length < maxResults && contentQueue.length > 0) {
+				const deadline = Date.now() + 2400;
+				const maxScanFiles = Math.min(contentQueue.length, 220);
+				const maxFileBytes = 3 * 1024 * 1024;
+				const homeDir = os.homedir();
+				for (let i = 0; i < maxScanFiles && results.length < maxResults && Date.now() < deadline; i++) {
+					const rec = contentQueue[i];
+					if (matchedKeys.has(identity(rec))) { continue; }
+					const candidateFiles: string[] = [];
+					if (rec.file && !rec.file.endsWith('.pb')) {
+						candidateFiles.push(rec.file);
+					}
+					if (rec.engine === 'antigravity' && rec.id) {
+						candidateFiles.push(path.join(homeDir, '.gemini', 'antigravity', 'brain', rec.id, '.system_generated', 'logs', 'transcript.jsonl'));
+					}
+					for (const filePath of candidateFiles) {
+						try {
+							const st = await fs.stat(filePath);
+							if (!st.isFile() || st.size === 0 || st.size > maxFileBytes) { continue; }
+							const raw = await fs.readFile(filePath, 'utf8');
+							const snippet = extractSnippet(raw);
+							if (snippet) {
+								results.push({ session: describe(rec), matchSource: 'content', snippet });
+								matchedKeys.add(identity(rec));
+								break;
+							}
+						} catch {
+							// File unreadable or missing; skip cleanly
+						}
+					}
+				}
+			}
+
+			return { results, truncated: results.length >= maxResults };
 		}),
 	);
 	void listenForCli(context).catch(error => console.error('ADE CLI', error));

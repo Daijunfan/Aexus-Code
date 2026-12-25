@@ -15,10 +15,12 @@ import { localize } from '../../../../nls.js';
 import { AEXUS_SSH_SCHEME } from '../../../../platform/ade/common/adeCloudHosts.js';
 import {
 	ADE_ENABLED_ENGINES_CONFIG_KEY,
+	ADE_ENGINE_EXTENSIONS,
 	ADE_REGISTERED_ENGINES,
 	AdeEngineId,
 	isAdeEngineEnabled,
 	normalizeEnabledAdeEngines,
+	normalizeShortAdeEngineIdOrUndefined,
 } from '../../../../platform/ade/common/adeModels.js';
 import { ICommandService } from '../../../../platform/commands/common/commands.js';
 import { ConfigurationTarget, IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
@@ -323,6 +325,17 @@ interface IAdeAttachOptions {
 
 export const IAdeSessionsService = createDecorator<IAdeSessionsService>('adeSessionsService');
 
+export interface IAdeSessionSearchMatch {
+	readonly session: IAdeEngineSession;
+	readonly matchSource: 'recent' | 'title' | 'project' | 'content';
+	readonly snippet?: string;
+}
+
+export interface IAdeSessionSearchResponse {
+	readonly results: readonly IAdeSessionSearchMatch[];
+	readonly truncated: boolean;
+}
+
 export interface IAdeSessionsService {
 	readonly _serviceBrand: undefined;
 	openNativeEditor?(engine: string, project?: URI, target?: Pick<IAdeEngineSession, 'resource'> & Partial<IAdeEngineSession>, isCurrent?: () => boolean): Promise<boolean>;
@@ -348,6 +361,7 @@ export interface IAdeSessionsService {
 	getLiveStatus?(): Promise<IAdeLiveStatusResponse | undefined>;
 	fastLocalScan?(options?: { readonly maxPerEngine?: number; readonly timeoutMs?: number }): Promise<readonly IAdeEngineSession[] | undefined>;
 	fastScanHost?(hostAlias: string, options?: { readonly maxPerEngine?: number; readonly timeoutMs?: number; readonly forceProbe?: boolean }): Promise<IAdeFastScanHostResponse | undefined>;
+	searchSessions?(query: string, options?: { readonly projectUri?: URI; readonly maxResults?: number; readonly includeContent?: boolean }): Promise<IAdeSessionSearchResponse | undefined>;
 	getHistory?(resource: URI): Promise<IAdeSessionHistoryResponse | undefined>;
 	rename(session: IAdeSession, label: string): Promise<void | 'pending'>;
 	delete(session: IAdeSession): Promise<void>;
@@ -687,6 +701,16 @@ export class AdeSessionsService implements IAdeSessionsService {
 		const allContributions = this.sessions.getAllChatSessionContributions()
 			.filter(contribution => isSupportedContributionType(contribution.type) && !contribution.isReadOnly);
 
+		const installedExtIds = isCloud
+			? undefined
+			: new Set(this.extensions.extensions.map(ext => ext.identifier.value.toLowerCase()));
+		const hasNativeExtension = (engineType: string): boolean => {
+			if (!installedExtIds) { return false; }
+			const shortId = normalizeShortAdeEngineIdOrUndefined(engineType);
+			const extId = shortId ? ADE_ENGINE_EXTENSIONS[shortId]?.toLowerCase() : undefined;
+			return Boolean(extId && installedExtIds.has(extId));
+		};
+
 		const engines = allContributions
 			.filter(contribution => {
 				if (!includeDisabled && !this.isEngineEnabled(contribution.type)) {
@@ -697,7 +721,7 @@ export class AdeSessionsService implements IAdeSessionsService {
 					return Boolean(builtinEntry?.available);
 				}
 				return (!contribution.hideFromSessionTypePicker || byId.has(contribution.type))
-					&& (!byId.has(contribution.type) || Boolean(builtinEntry?.available));
+					&& (!byId.has(contribution.type) || Boolean(builtinEntry?.available) || hasNativeExtension(contribution.type));
 			})
 			.map(contribution => ({
 				id: contribution.type,
@@ -728,7 +752,7 @@ export class AdeSessionsService implements IAdeSessionsService {
 					? localize('adeCloudEngineDesc', "Native on {0}{1}", remoteHost, remoteOs ? ` (${remoteOs})` : '')
 					: (contribution?.description ?? entry.name),
 				icon: this.getIcon(entry.id),
-				available: Boolean(entry.available && !error),
+				available: Boolean((entry.available || (!isCloud && hasNativeExtension(entry.id))) && !error),
 				...(remoteHost ? { remoteHost } : {}),
 				...(remoteOs ? { remoteOs } : {}),
 			});
@@ -877,6 +901,40 @@ export class AdeSessionsService implements IAdeSessionsService {
 					resource: URI.revive(session.resource),
 					projectUri: URI.revive(session.projectUri),
 					parentResource: session.parentResource ? URI.revive(session.parentResource) : undefined,
+				})),
+		};
+	}
+
+	async searchSessions(
+		query: string,
+		options?: { readonly projectUri?: URI; readonly maxResults?: number; readonly includeContent?: boolean },
+	): Promise<IAdeSessionSearchResponse | undefined> {
+		const enabledEngines = this.getEnabledEngines();
+		const resp = await this.commands.executeCommand<{ readonly results?: IAdeSessionSearchMatch[]; readonly truncated?: boolean }>(
+			'aexus.agentEngines.searchSessions',
+			query,
+			{
+				projectUri: options?.projectUri?.toString(),
+				enabledEngines,
+				maxResults: options?.maxResults,
+				includeContent: options?.includeContent,
+			},
+		).catch(() => undefined);
+		if (!resp || !Array.isArray(resp.results)) {
+			return undefined;
+		}
+		return {
+			truncated: Boolean(resp.truncated),
+			results: resp.results
+				.filter(item => item?.session && this.isEngineEnabled(item.session.engineId))
+				.map(item => ({
+					...item,
+					session: {
+						...item.session,
+						resource: URI.revive(item.session.resource),
+						projectUri: URI.revive(item.session.projectUri),
+						parentResource: item.session.parentResource ? URI.revive(item.session.parentResource) : undefined,
+					},
 				})),
 		};
 	}
