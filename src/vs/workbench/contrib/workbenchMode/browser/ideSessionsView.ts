@@ -7,7 +7,7 @@ import './media/ideSessionsView.css';
 import { applySessionCardOrder, reorderSessionCardIds } from '../../ade/common/sessionOrder.js';
 export { applySessionCardOrder, reorderSessionCardIds } from '../../ade/common/sessionOrder.js';
 import { asCSSUrl } from '../../../../base/browser/cssValue.js';
-import { $, addDisposableListener, append, clearNode, EventType, isHTMLElement } from '../../../../base/browser/dom.js';
+import { $, addDisposableListener, append, clearNode, EventType, getWindow, isHTMLElement } from '../../../../base/browser/dom.js';
 import { IListRenderer, IListVirtualDelegate } from '../../../../base/browser/ui/list/list.js';
 import { toAction } from '../../../../base/common/actions.js';
 import { Delayer, raceTimeout, RunOnceScheduler } from '../../../../base/common/async.js';
@@ -1718,6 +1718,7 @@ export class IdeSessionsViewPane extends ViewPane {
 					})) as HTMLInputElement;
 					input.value = session.label;
 					let finalized = false;
+					let readyForBlur = false;
 					const stopBubble = (e: { stopPropagation(): void }) => e.stopPropagation();
 					t.rowDisposables.add(addDisposableListener(input, 'pointerdown', stopBubble));
 					t.rowDisposables.add(addDisposableListener(input, EventType.MOUSE_DOWN, stopBubble));
@@ -1743,16 +1744,20 @@ export class IdeSessionsViewPane extends ViewPane {
 						}
 					}));
 					// Scrolling can blur a recycled row during layout. Finish after the list releases it.
-					t.rowDisposables.add(addDisposableListener(input, EventType.BLUR, () => queueMicrotask(() => {
-						if (finalized) { return; }
-						finalized = true;
-						if (input.value.trim() === session.label) { this.cancelInlineSessionRename(); }
-						else { void this.commitInlineSessionRename(session, input.value); }
-					})));
-					queueMicrotask(() => {
-						if (input.isConnected && this.renamingSessionKey === sessionKey) {
+					t.rowDisposables.add(addDisposableListener(input, EventType.BLUR, () => {
+						if (!readyForBlur || finalized) { return; }
+						queueMicrotask(() => {
+							if (finalized) { return; }
+							finalized = true;
+							if (input.value.trim() === session.label) { this.cancelInlineSessionRename(); }
+							else { void this.commitInlineSessionRename(session, input.value); }
+						});
+					}));
+					getWindow(input).requestAnimationFrame(() => {
+						if (!finalized && input.isConnected && this.renamingSessionKey === sessionKey) {
 							input.focus({ preventScroll: true });
 							input.select();
+							readyForBlur = true;
 						}
 					});
 				} else {

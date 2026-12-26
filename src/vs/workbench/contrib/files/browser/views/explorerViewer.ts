@@ -982,16 +982,31 @@ export class FilesRenderer implements ICompressibleTreeRenderer<ExplorerItem, Fu
 			};
 			updateIcon();
 			templateData.elementDisposables.add(sessions.onDidChangeEngines(updateIcon));
-			const label = DOM.append(row, DOM.$('span.explorer-session-title'));
-			if (session.running || session.waiting) {
-				DOM.append(row, DOM.$('span.explorer-session-activity' + (session.running ? '.running' : '.waiting')));
-			}
-			const update = () => { label.textContent = row.title = sessions.getSessionTitle?.(stat.resource) ?? stat.name; };
-			update();
-			if (sessions.onDidChangeSessionTitle) {
-				templateData.elementDisposables.add(sessions.onDidChangeSessionTitle(uri => {
-					if (uri.toString() === stat.node.key) { update(); }
-				}));
+			const editable = this.explorerService.getEditable();
+			const editableData = editable && (editable.stat === stat || (editable.stat instanceof SessionExplorerItem && editable.stat.node.key === stat.node.key))
+				? editable.data
+				: undefined;
+			if (editableData) {
+				row.classList.add('explorer-item', 'explorer-item-edited');
+				const value = sessions.getSessionTitle?.(stat.resource) ?? stat.name;
+				const inlineEdit = this.instantiationService.createInstance(InlineEditInputBox, row, editableData, {
+					value,
+					ariaLabel: localize('sessionInputAriaLabel', "Type session name. Press Enter to confirm or Escape to cancel."),
+					selection: { start: 0, end: value.length },
+				});
+				templateData.elementDisposables.add(inlineEdit);
+			} else {
+				const label = DOM.append(row, DOM.$('span.explorer-session-title'));
+				if (session.running || session.waiting) {
+					DOM.append(row, DOM.$('span.explorer-session-activity' + (session.running ? '.running' : '.waiting')));
+				}
+				const update = () => { label.textContent = row.title = sessions.getSessionTitle?.(stat.resource) ?? stat.name; };
+				update();
+				if (sessions.onDidChangeSessionTitle) {
+					templateData.elementDisposables.add(sessions.onDidChangeSessionTitle(uri => {
+						if (uri.toString() === stat.node.key) { update(); }
+					}));
+				}
 			}
 			templateData.elementDisposables.add(toDisposable(() => row.remove()));
 			return;

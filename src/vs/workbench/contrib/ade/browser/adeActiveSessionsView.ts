@@ -375,6 +375,7 @@ class SessionRowRenderer implements IListRenderer<IAdeGlobalSessionEntry, ISessi
 				'aria-label': localize('adeRenameSessionAria', "Rename session"),
 			})) as HTMLInputElement;
 			let finished = false;
+			let readyForBlur = false;
 			const commit = () => {
 				if (finished) { return; }
 				finished = true;
@@ -401,14 +402,20 @@ class SessionRowRenderer implements IListRenderer<IAdeGlobalSessionEntry, ISessi
 				}
 			}));
 			// Scrolling can blur a recycled row during layout. Finish after the list releases it.
-			t.rowDisposables.add(addDisposableListener(input, EventType.BLUR, () => queueMicrotask(() => {
-				if (input.value.trim() === entry.label) { cancel(); }
-				else { commit(); }
-			})));
-			queueMicrotask(() => {
-				if (!input.isConnected) { return; }
+			t.rowDisposables.add(addDisposableListener(input, EventType.BLUR, () => {
+				if (!readyForBlur || finished) { return; }
+				queueMicrotask(() => {
+					if (finished) { return; }
+					if (input.value.trim() === entry.label) { cancel(); }
+					else { commit(); }
+				});
+			}));
+			const win = getWindow(input);
+			win.requestAnimationFrame(() => {
+				if (finished || !input.isConnected) { return; }
 				input.focus({ preventScroll: true });
 				input.select();
+				readyForBlur = true;
 			});
 		} else {
 			t.titleEl.style.display = '';
@@ -577,6 +584,7 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 	private searchQuery = '';
 	private searchInputEl: HTMLInputElement | undefined;
 	private renamingKey: string | undefined;
+	private renamingCategory: ISessionCategory | undefined;
 	private suppressOpenUntil = 0;
 	private pendingRebuildAfterRename = false;
 	private reordering = false;
@@ -1952,6 +1960,78 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 			}
 		};
 		for (const filter of this.categories.order) {
+			if (typeof filter !== 'string' && filter === this.renamingCategory) {
+				const host = append(strip, $('.ade-as-filter-tab.is-renaming', { 'data-tier': 'category' }));
+				const input = append(host, $('input.ade-as-category-rename-input', {
+					type: 'text',
+					value: filter.name,
+					'aria-label': adeBi('Rename category', '重命名分类'),
+				})) as HTMLInputElement;
+				let finished = false;
+				let readyForBlur = false;
+				const cancel = () => {
+					if (finished) { return; }
+					finished = true;
+					this.renamingCategory = undefined;
+					this.renderFilters();
+				};
+				const commit = () => {
+					if (finished) { return; }
+					const trimmed = input.value.trim();
+					if (!trimmed || trimmed === filter.name) {
+						cancel();
+						return;
+					}
+					const invalid = this.categories.validate(trimmed, filter);
+					if (invalid) {
+						input.classList.add('is-invalid');
+						input.title = invalid;
+						input.focus({ preventScroll: true });
+						return;
+					}
+					finished = true;
+					this.renamingCategory = undefined;
+					this.categories.edit(trimmed, filter);
+				};
+				input.oninput = () => {
+					const invalid = this.categories.validate(input.value, filter);
+					input.classList.toggle('is-invalid', Boolean(invalid));
+					input.title = invalid ?? '';
+				};
+				input.onmousedown = e => e.stopPropagation();
+				input.onclick = e => e.stopPropagation();
+				input.onkeydown = e => {
+					e.stopPropagation();
+					if (e.isComposing || e.keyCode === 229) { return; }
+					if (e.key === 'Enter') {
+						EventHelper.stop(e, true);
+						commit();
+					} else if (e.key === 'Escape') {
+						EventHelper.stop(e, true);
+						cancel();
+					}
+				};
+				input.onblur = () => {
+					if (!readyForBlur || finished) { return; }
+					queueMicrotask(() => {
+						if (finished) { return; }
+						const trimmed = input.value.trim();
+						if (!trimmed || trimmed === filter.name || this.categories.validate(trimmed, filter)) {
+							cancel();
+						} else {
+							commit();
+						}
+					});
+				};
+				win.requestAnimationFrame(() => {
+					if (finished || !input.isConnected) { return; }
+					host.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+					input.focus({ preventScroll: true });
+					input.select();
+					readyForBlur = true;
+				});
+				continue;
+			}
 			const btn = append(filter === 'all' ? this.filterTabs : strip, $('button.ade-as-filter-tab', {
 				type: 'button', 'data-tier': typeof filter === 'string' ? filter : 'category',
 			}, $('span', {}, tierDisplayTitle(filter)))) as HTMLButtonElement;
@@ -1976,7 +2056,7 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 							new Separator(),
 							toAction({ id: 'ade.category.projects', label: adeBi('Add Projects…', '添加项目…'), run: () => this.addProjects(filter) }),
 							toAction({ id: 'ade.category.sessions', label: adeBi('Manage Sessions…', '管理会话…'), run: () => this.manageCategory(filter) }),
-							toAction({ id: 'ade.category.rename', label: adeBi('Rename Category…', '重命名分类…'), run: () => this.editCategory(filter) }),
+							toAction({ id: 'ade.category.rename', label: adeBi('Rename Category…', '重命名分类…'), run: () => { this.renamingCategory = filter; this.renderFilters(); } }),
 							new Separator(),
 							toAction({ id: 'ade.category.delete', label: adeBi('Delete Category…', '删除分类…'), run: () => this.deleteCategory(filter) }),
 						],
@@ -2555,6 +2635,15 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 				run: () => {
 					this.renamingKey = entry.key;
 					this.applyFilterAndRenderList();
+					const list = this.list;
+					if (list) {
+						for (let i = 0; i < list.length; i++) {
+							if (list.element(i).key === entry.key) {
+								list.reveal(i);
+								break;
+							}
+						}
+					}
 				},
 			}));
 		}

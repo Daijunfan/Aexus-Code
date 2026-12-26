@@ -4,9 +4,9 @@
  *--------------------------------------------------------------------------------------------*/
 
 import './media/adePages.css';
-import { $ } from '../../../../base/browser/dom.js';
+import { $, addDisposableListener, append, EventHelper, EventType, getWindow } from '../../../../base/browser/dom.js';
 import { AnchorAlignment } from '../../../../base/browser/ui/contextview/contextview.js';
-import { Separator, SubmenuAction, toAction } from '../../../../base/common/actions.js';
+import { IAction, Separator, SubmenuAction, toAction } from '../../../../base/common/actions.js';
 import { RunOnceScheduler, Sequencer } from '../../../../base/common/async.js';
 import { Disposable, DisposableStore } from '../../../../base/common/lifecycle.js';
 import { basename } from '../../../../base/common/resources.js';
@@ -103,6 +103,7 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 	private readonly categories = new Sequencer();
 	private readonly deduplicate = this._register(new RunOnceScheduler(() => this.removeDuplicates(), 0));
 	private readonly opening = new Set<EditorInput>();
+	private renamePopover: DisposableStore | undefined;
 
 	constructor(
 		@IEditorGroupsService groups: IEditorGroupsService,
@@ -254,7 +255,7 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 		this.save();
 	}
 
-	private async moveTabs({ target, refs, from, create, switched }: ReturnType<typeof parseMove>) {
+	private async moveTabs({ target, refs, from, create, switched }: ReturnType<typeof parseMove>, explicitTabs?: Tab[]) {
 		const sources = [...from].map(name => {
 			const page = this.pages.find(p => p.name === name);
 			if (!page) { throw new Error(`Unknown source page: ${name}`); }
@@ -264,8 +265,10 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 		if (!existing && !create) { throw new Error('Choose a page from page list (or pass --create)'); }
 		const page = existing ?? this.create(target, true);
 		const active = this.part.activeGroup;
-		const requests: (Tab | string)[] = refs.length ? refs : sources.length ? sources.flatMap(p => this.listedTabs(p))
-			: active.activeEditor ? [{ id: active.id, editor: active.activeEditor }] : [];
+		const requests: (Tab | string)[] = explicitTabs?.length ? explicitTabs
+			: refs.length ? refs
+				: sources.length ? sources.flatMap(p => this.listedTabs(p))
+					: active.activeEditor ? [{ id: active.id, editor: active.activeEditor }] : [];
 		if (!sources.length && refs.length) {
 			sources.push(this.current, ...this.pages.filter(p => p !== this.current && p !== page));
 		}
@@ -521,15 +524,203 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 		}));
 	}
 
-	private async promptName(page: Page) {
-		const value = await this.quick.input({ value: page.name, prompt: adeBi('Page name', '页面名称'),
-			validateInput: async text => !text.trim() || this.pages.some(p => p !== page && p.name === text.trim()) ? adeBi('Choose a unique page name.', '请使用不重复的页面名称。') : undefined });
-		if (value) { this.rename(page, value); }
+	override dispose(): void {
+		this.closeRenamePopover();
+		super.dispose();
+	}
+
+	private closeRenamePopover(): void {
+		if (this.renamePopover) {
+			this.renamePopover.dispose();
+			this.renamePopover = undefined;
+		}
+	}
+
+	private promptName(page: Page): void {
+		this.closeRenamePopover();
+		const win = getWindow(this.button);
+		const doc = win.document;
+		if (!doc.body) { return; }
+
+		const store = new DisposableStore();
+		this.renamePopover = store;
+
+		const popover = append(doc.body, $('.ade-page-rename-popover', { role: 'dialog', 'aria-label': adeBi('Rename page', '重命名页面') }));
+		const rect = this.button.getBoundingClientRect();
+		const top = Math.max(8, Math.round((rect.height ? rect.bottom : 36) + 4));
+		const right = Math.max(8, Math.round(win.innerWidth - (rect.width ? rect.right : win.innerWidth - 12)));
+		popover.style.top = `${top}px`;
+		popover.style.right = `${right}px`;
+
+		append(popover, $('label.ade-page-rename-label', {}, adeBi('Rename page', '重命名页面')));
+		const input = append(popover, $('input.ade-page-rename-input', {
+			type: 'text',
+			value: page.name,
+			'aria-label': adeBi('Page name', '页面名称'),
+		})) as HTMLInputElement;
+		const errorEl = append(popover, $('.ade-page-rename-error'));
+		errorEl.hidden = true;
+
+		let closed = false;
+		let readyForBlur = false;
+		const close = (restoreFocus: boolean) => {
+			if (closed) { return; }
+			closed = true;
+			this.closeRenamePopover();
+			if (restoreFocus) {
+				this.part.activeGroup.focus();
+			}
+		};
+		const validate = (raw: string): string | undefined => {
+			const trimmed = raw.trim();
+			if (!trimmed) {
+				return adeBi('Page name cannot be empty.', '页面名称不能为空。');
+			}
+			if (this.pages.some(p => p !== page && p.name === trimmed)) {
+				return adeBi('Choose a unique page name.', '请使用不重复的页面名称。');
+			}
+			return undefined;
+		};
+		const updateValidation = (): string | undefined => {
+			const err = validate(input.value);
+			errorEl.textContent = err ?? '';
+			errorEl.hidden = !err;
+			input.classList.toggle('is-invalid', Boolean(err));
+			return err;
+		};
+		const commit = () => {
+			const err = updateValidation();
+			if (err) {
+				input.focus();
+				return;
+			}
+			const trimmed = input.value.trim();
+			if (trimmed !== page.name && this.pages.includes(page)) {
+				this.rename(page, trimmed);
+			}
+			close(true);
+		};
+
+		store.add(addDisposableListener(input, EventType.INPUT, () => { updateValidation(); }));
+		store.add(addDisposableListener(input, EventType.KEY_DOWN, e => {
+			e.stopPropagation();
+			if (e.isComposing || e.keyCode === 229) { return; }
+			if (e.key === 'Enter') {
+				EventHelper.stop(e, true);
+				commit();
+			} else if (e.key === 'Escape') {
+				EventHelper.stop(e, true);
+				close(true);
+			}
+		}));
+		store.add(addDisposableListener(input, EventType.BLUR, () => {
+			if (!readyForBlur || closed) { return; }
+			win.setTimeout(() => {
+				if (!closed && doc.activeElement !== input && !popover.contains(doc.activeElement)) {
+					close(false);
+				}
+			}, 0);
+		}));
+		store.add(addDisposableListener(doc, EventType.MOUSE_DOWN, e => {
+			const target = e.target;
+			const isDomNode = Boolean(target && typeof (target as Node).nodeType === 'number');
+			if (!closed && (!isDomNode || !popover.contains(target as Node))) {
+				close(false);
+			}
+		}, true));
+		store.add({
+			dispose: () => {
+				popover.remove();
+			},
+		});
+
+		win.requestAnimationFrame(() => {
+			if (closed || !input.isConnected) { return; }
+			input.focus({ preventScroll: true });
+			input.select();
+			readyForBlur = true;
+		});
+	}
+
+	private moveTargetActions(
+		idPrefix: string,
+		others: readonly Page[],
+		onSelectPage: (target: Page) => Promise<unknown> | void,
+		onNewPage: () => Promise<unknown> | void,
+	): IAction[] {
+		return Separator.join(
+			others.map(p => toAction({
+				id: `${idPrefix}.${p.active}`,
+				label: `${p.name}  ·  ${this.listedTabs(p).length}`,
+				run: () => onSelectPage(p),
+			})),
+			[toAction({
+				id: `${idPrefix}.new`,
+				label: adeBi('New page', '新建主页面'),
+				run: () => onNewPage(),
+			})],
+		);
+	}
+
+	private async moveActiveTabToNewPage(): Promise<void> {
+		const target = this.create(undefined, true);
+		await this.moveTabs({ target: target.name, refs: [], from: new Set(), create: false, switched: true });
+	}
+
+	private async moveAllTabsToNewPage(sourcePage: Page): Promise<void> {
+		const target = this.create(undefined, true);
+		await this.moveTabs({ target: target.name, refs: [], from: new Set([sourcePage.name]), create: false, switched: true });
+	}
+
+	private async pickTabsAndMove(sourcePage: Page, targetPage: Page | undefined): Promise<void> {
+		const currentTabs = this.listedTabs(sourcePage);
+		if (!currentTabs.length) { return; }
+		const activeEditor = this.part.activeGroup.activeEditor;
+		const items = currentTabs.map(tab => {
+			let description: string | undefined;
+			if (tab.editor instanceof AdePageTab) {
+				description = this.sessions.getEngineName(tab.editor.session.engineId);
+			} else {
+				const key = sessionKey(tab.editor);
+				if (key) {
+					const scheme = key.split(':')[0];
+					description = this.sessions.getEngineName(scheme);
+				} else {
+					const desc = tab.editor.getDescription();
+					if (desc && !desc.startsWith('file://')) {
+						description = desc;
+					}
+				}
+			}
+			return {
+				label: tab.editor.getName(),
+				description,
+				picked: tab.editor === activeEditor,
+				tab,
+			};
+		});
+		const picked = await this.quick.pick(items, {
+			anchor: this.button,
+			anchorPosition: 'below',
+			canPickMany: true,
+			matchOnDescription: true,
+			placeHolder: targetPage
+				? adeBi(`Move tabs from "${sourcePage.name}" to "${targetPage.name}"`, `选择“${sourcePage.name}”中的标签移到“${targetPage.name}”`)
+				: adeBi(`Move tabs from "${sourcePage.name}" to a new page`, `选择“${sourcePage.name}”中的标签移到新页面`),
+		});
+		if (!picked?.length) { return; }
+		const destination = targetPage ?? this.create(undefined, true);
+		await this.moveTabs(
+			{ target: destination.name, refs: [], from: new Set(), create: false, switched: true },
+			picked.map(item => item.tab),
+		);
 	}
 
 	private menu(anchor: HTMLElement): void {
+		this.closeRenamePopover();
 		const page = this.current;
 		const others = this.pages.filter(p => p !== page);
+		const currentTabs = this.listedTabs(page);
 		const index = this.pages.indexOf(page);
 		const group = this.part.activeGroup;
 		const store = new DisposableStore();
@@ -553,9 +744,33 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 				])),
 				new Separator(),
 				toAction({ id: 'page.new', label: adeBi('New page', '新建主页面'), run: () => { this.create(); } }),
-				toAction({ id: 'page.collect', label: adeBi('Move project sessions to new page…', '按项目移到新页面…'), run: () => this.collectProject() }),
-				...(others.length && this.part.activeGroup.activeEditor ? [new SubmenuAction('page.move', adeBi('Move active tab to', '将当前标签移到'),
-					others.map(p => toAction({ id: 'page.move.' + p.active, label: p.name, run: () => this.run('move', p.name) })))] : []),
+				...(group.activeEditor ? [new SubmenuAction(
+					'page.moveActive',
+					adeBi('Move active tab to', '将当前标签移到'),
+					this.moveTargetActions(
+						'page.moveActive',
+						others,
+						p => this.moveTabs({ target: p.name, refs: [], from: new Set(), create: false, switched: true }),
+						() => this.moveActiveTabToNewPage(),
+					),
+				)] : []),
+				...(currentTabs.length > 1 ? [
+					new SubmenuAction(
+						'page.moveAll',
+						adeBi('Move all tabs to', '将当前页所有标签移到'),
+						this.moveTargetActions(
+							'page.moveAll',
+							others,
+							p => this.moveTabs({ target: p.name, refs: [], from: new Set([page.name]), create: false, switched: true }),
+							() => this.moveAllTabsToNewPage(page),
+						),
+					),
+					new SubmenuAction(
+						'page.moveSelected',
+						adeBi('Move selected tabs to', '选择当前页标签移到'),
+						this.moveTargetActions('page.moveSelected', others, p => this.pickTabsAndMove(page, p), () => this.pickTabsAndMove(page, undefined)),
+					),
+				] : []),
 				new Separator(),
 				toAction({ id: 'page.rename', label: adeBi('Rename page…', '重命名页面…'), run: () => this.promptName(page) }),
 				...(others.length ? [

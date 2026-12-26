@@ -231,6 +231,34 @@
 	text-overflow: ellipsis;
 }
 
+.monaco-workbench .ade-as-filter-tab.is-renaming {
+	display: inline-flex;
+	align-items: center;
+	padding: 0 3px;
+	flex: 0 0 auto;
+	min-width: 86px;
+	max-width: 150px;
+}
+
+.monaco-workbench .ade-as-category-rename-input {
+	width: 100%;
+	min-width: 72px;
+	height: 20px;
+	padding: 0 5px;
+	border-radius: 3px;
+	border: 1px solid var(--vscode-focusBorder);
+	background: var(--vscode-input-background);
+	color: var(--vscode-input-foreground);
+	font-family: inherit;
+	font-size: 11.5px;
+	outline: none;
+	box-sizing: border-box;
+}
+
+.monaco-workbench .ade-as-category-rename-input.is-invalid {
+	border-color: var(--vscode-inputValidation-errorBorder, var(--vscode-errorForeground));
+}
+
 .monaco-workbench .ade-as-filter-strip:has(.is-dragging) {
 	scroll-snap-type: none;
 }

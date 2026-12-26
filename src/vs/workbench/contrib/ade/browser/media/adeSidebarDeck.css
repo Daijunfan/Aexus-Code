@@ -190,6 +190,23 @@
 	white-space: nowrap;
 }
 
+.monaco-workbench .ade-projects-tree .ade-tree-rename-input {
+	flex: 1 1 auto;
+	min-width: 0;
+	height: 20px;
+	padding: 0 5px;
+	border-radius: 3px;
+	border: 1px solid var(--vscode-focusBorder);
+	background: var(--vscode-input-background);
+	color: var(--vscode-input-foreground);
+	font-family: inherit;
+	font-size: 12px;
+	font-weight: 400;
+	line-height: 18px;
+	outline: none;
+	box-sizing: border-box;
+}
+
 .monaco-workbench .ade-projects-tree .ade-row-actions {
 	display: inline-flex;
 	gap: 2px;

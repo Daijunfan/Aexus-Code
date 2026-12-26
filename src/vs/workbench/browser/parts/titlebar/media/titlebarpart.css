@@ -136,15 +136,42 @@
 	> .titlebar-center {
 		container: workspace-center / inline-size;
 		min-width: 196px;
-		flex: 1;
-		max-width: none;
-		margin-left: 0;
+		flex: 1 1 0;
+		max-width: var(--editor-width, none);
+		margin: 0;
 		justify-content: flex-start;
+		overflow: hidden;
+
+		> .window-title {
+			flex: 1 1 0;
+			min-width: 0;
+			display: flex;
+			justify-content: center;
+			margin: 0 8px;
+
+			&:empty {
+				display: none;
+			}
+
+			> .command-center,
+			> .command-center > .monaco-toolbar,
+			> .command-center > .monaco-toolbar > .monaco-action-bar {
+				max-width: 100%;
+				min-width: 0;
+			}
+
+			> .command-center .action-item.command-center-center {
+				width: min(38vw, 480px, max(120px, calc(100cqi - 260px)));
+				max-width: 100%;
+				min-width: 0;
+			}
+		}
 	}
 
 	> .titlebar-right {
 		width: auto;
 		flex: none;
+		margin-left: auto;
 	}
 }
 
@@ -155,6 +182,7 @@
 }
 
 @container workspace-center (width < 400px) {
+	.monaco-workbench .part.titlebar > .titlebar-container.has-center:has(.aexus-view-mode-switch) > .titlebar-center > .window-title,
 	.monaco-workbench .part.titlebar > .titlebar-container > .titlebar-center > .window-title {
 		display: none;
 	}

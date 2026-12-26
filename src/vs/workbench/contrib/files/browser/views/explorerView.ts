@@ -18,7 +18,7 @@ import { isUntitledWorkspace, IWorkspace, IWorkspaceContextService, WorkbenchSta
 import { IConfigurationService, IConfigurationChangeEvent } from '../../../../../platform/configuration/common/configuration.js';
 import { IKeybindingService } from '../../../../../platform/keybinding/common/keybinding.js';
 import { IInstantiationService, ServicesAccessor } from '../../../../../platform/instantiation/common/instantiation.js';
-import { IQuickInputService } from '../../../../../platform/quickinput/common/quickInput.js';
+import Severity from '../../../../../base/common/severity.js';
 import { IAdeProjectsService } from '../../../ade/common/ade.js';
 import { adeBi } from '../../../ade/common/adeLocalization.js';
 import { IProgressService, ProgressLocation } from '../../../../../platform/progress/common/progress.js';
@@ -493,6 +493,34 @@ export class ExplorerView extends ViewPane implements IExplorerView {
 	}
 
 	async setEditable(stat: ExplorerItem, isEditing: boolean): Promise<void> {
+		if (stat instanceof SessionExplorerItem) {
+			if (isEditing) {
+				this.horizontalScrolling = this.tree.options.horizontalScrolling;
+				if (this.horizontalScrolling) {
+					this.tree.updateOptions({ horizontalScrolling: false });
+				}
+				if (stat.parent && this.tree.hasNode(stat.parent)) {
+					await this.tree.expand(stat.parent);
+				}
+				this.treeContainer.classList.add('highlight');
+				if (this.tree.hasNode(stat)) {
+					this.tree.rerender(stat);
+					this.tree.reveal(stat);
+				}
+			} else {
+				if (this.horizontalScrolling !== undefined) {
+					this.tree.updateOptions({ horizontalScrolling: this.horizontalScrolling });
+				}
+				this.horizontalScrolling = undefined;
+				this.treeContainer.classList.remove('highlight');
+				if (this.tree.hasNode(stat)) {
+					this.tree.rerender(stat);
+				}
+				this.tree.domFocus();
+			}
+			return;
+		}
+
 		if (isEditing) {
 			this.horizontalScrolling = this.tree.options.horizontalScrolling;
 
@@ -651,6 +679,10 @@ export class ExplorerView extends ViewPane implements IExplorerView {
 		}));
 		let sessionClickUntil = 0;
 		const refreshSessions = this._register(new RunOnceScheduler(() => {
+			if (this.explorerService.getEditable()?.stat instanceof SessionExplorerItem) {
+				refreshSessions.schedule(250);
+				return;
+			}
 			// Don't replace a session row between the two clicks that open it.
 			const remaining = sessionClickUntil - Date.now();
 			if (remaining > 0) { refreshSessions.schedule(remaining); return; }
@@ -735,6 +767,20 @@ export class ExplorerView extends ViewPane implements IExplorerView {
 		}));
 
 		this._register(this.tree.onContextMenu(e => this.onContextMenu(e)));
+
+		this._register(DOM.addDisposableListener(this.treeContainer, DOM.EventType.KEY_DOWN, e => {
+			if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey || e.key !== 'F2') {
+				return;
+			}
+			if (DOM.isEditableElement(e.target as HTMLElement) || this.explorerService.isEditable(undefined)) {
+				return;
+			}
+			const focused = this.tree.getFocus()[0];
+			if (focused instanceof SessionExplorerItem) {
+				DOM.EventHelper.stop(e, true);
+				this.startRenameSession(focused);
+			}
+		}));
 
 		this._register(this.tree.onDidScroll(async e => {
 			const editable = this.explorerService.getEditable();
@@ -821,6 +867,23 @@ export class ExplorerView extends ViewPane implements IExplorerView {
 		else { this.tree.collapse(root); }
 	}
 
+	private startRenameSession(stat: SessionExplorerItem): void {
+		const sessions = this.instantiationService.invokeFunction(a => a.get(IAdeSessionsService));
+		const currentTitle = sessions.getSessionTitle?.(stat.resource) ?? stat.name;
+		void this.explorerService.setEditable(stat, {
+			validationMessage: value => !value.trim()
+				? { content: adeBi('Session name cannot be empty.', '会话名称不能为空。'), severity: Severity.Error }
+				: null,
+			onFinish: async (value, success) => {
+				await this.explorerService.setEditable(stat, null);
+				const trimmed = value.trim();
+				if (success && trimmed && trimmed !== currentTitle) {
+					await sessions.rename(stat.node.session, trimmed);
+				}
+			},
+		});
+	}
+
 	private async onContextMenu(e: ITreeContextMenuEvent<ExplorerItem>): Promise<void> {
 		if (DOM.isEditableElement(e.browserEvent.target as HTMLElement)) {
 			return;
@@ -835,13 +898,7 @@ export class ExplorerView extends ViewPane implements IExplorerView {
 					toAction({ id: 'session.open', label: nls.localize('openSession', "Open Session"), run: () => this.commandService.executeCommand('aexus.ade.control', ['session', 'open', uri]) }),
 					toAction({
 						id: 'session.rename', label: adeBi('Rename…', '重命名…'),
-						run: async () => {
-							const sessions = this.instantiationService.invokeFunction(a => a.get(IAdeSessionsService));
-							const quick = this.instantiationService.invokeFunction(a => a.get(IQuickInputService));
-							const value = sessions.getSessionTitle?.(stat.resource) ?? stat.name;
-							const name = (await quick.input({ anchor: this.tree.getHTMLElement(), anchorPosition: 'inside', value, prompt: adeBi('Session name', '会话名称') }))?.trim();
-							if (name && name !== value) { await sessions.rename(stat.node.session, name); }
-						},
+						run: () => this.startRenameSession(stat),
 					}),
 					sessionCategoryMenu(this.instantiationService, uri),
 					toAction({ id: 'session.ask', label: nls.localize('askSecretary', "Ask Secretary About This Session…"), run: () => this.commandService.executeCommand('workbench.action.ade.openSecretary', uri) }),

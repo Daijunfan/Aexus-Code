@@ -6,7 +6,7 @@
 import './media/adeSidebarDeck.css';
 import { asCSSUrl } from '../../../../base/browser/cssValue.js';
 import { DataTransfers, IDragAndDropData } from '../../../../base/browser/dnd.js';
-import { $, addDisposableListener, append, EventHelper, EventType, isHTMLElement } from '../../../../base/browser/dom.js';
+import { $, addDisposableListener, append, EventHelper, EventType, getWindow, isEditableElement, isHTMLElement } from '../../../../base/browser/dom.js';
 import { IAnchor } from '../../../../base/browser/ui/contextview/contextview.js';
 import { ListDragOverEffectPosition, ListDragOverEffectType } from '../../../../base/browser/ui/list/list.js';
 import { ElementsDragAndDropData, ListViewTargetSector, NativeDragAndDropData } from '../../../../base/browser/ui/list/listView.js';
@@ -207,6 +207,10 @@ export class AdeProjectsDragAndDrop implements ITreeDragAndDrop<AdeTreeItem> {
 	dispose(): void { }
 }
 
+function adeTreeItemRenameKey(item: AdeTreeItem): string {
+	return item.kind === 'folder' ? `folder:${item.folder.uri.toString()}` : `session:${item.session.resource.toString()}`;
+}
+
 class ProjectTreeRenderer implements ITreeRenderer<AdeTreeItem, FuzzyScore, HTMLElement> {
 	readonly templateId = 'ade-project-item';
 
@@ -217,6 +221,9 @@ class ProjectTreeRenderer implements ITreeRenderer<AdeTreeItem, FuzzyScore, HTML
 		private readonly rename: (session: IAdeEngineSession) => void,
 		private readonly open: (session: IAdeEngineSession) => void,
 		private readonly more: (item: AdeTreeItem, anchor: HTMLElement) => void,
+		private readonly getRenamingKey: () => string | undefined,
+		private readonly onCommitRename: (item: AdeTreeItem, nextName: string) => void,
+		private readonly onCancelRename: () => void,
 	) { }
 
 	renderTemplate(container: HTMLElement) {
@@ -227,9 +234,12 @@ class ProjectTreeRenderer implements ITreeRenderer<AdeTreeItem, FuzzyScore, HTML
 		const { folder } = item;
 		const session = item.kind === 'session' ? item.session : undefined;
 		const label = session?.label ?? folder.name;
+		const itemRenameKey = adeTreeItemRenameKey(item);
+		const isRenaming = this.getRenamingKey() === itemRenameKey;
 		row.replaceChildren();
 		row.className = 'ade-tree-row ' + (session ? 'ade-project-session' : 'ade-folder-row');
 		row.classList.toggle('is-current', !!session && this.isActive(session));
+		row.classList.toggle('is-renaming', isRenaming);
 		if (session) {
 			delete row.dataset.folderUri;
 			row.dataset.sessionKey = session.resource.toString();
@@ -251,6 +261,57 @@ class ProjectTreeRenderer implements ITreeRenderer<AdeTreeItem, FuzzyScore, HTML
 			append(row, this.icons.create(folder.uri));
 			row.title = label + '\n' + formatProjectDisplayPath(folder.uri);
 		}
+
+		if (isRenaming) {
+			const input = append(row, $('input.ade-tree-rename-input', {
+				type: 'text',
+				value: label,
+				'aria-label': session ? adeBi('Rename session', '重命名会话') : adeBi('Rename project', '重命名项目'),
+			})) as HTMLInputElement;
+			let finished = false;
+			let readyForBlur = false;
+			const commit = () => {
+				if (finished) { return; }
+				finished = true;
+				this.onCommitRename(item, input.value);
+			};
+			const cancel = () => {
+				if (finished) { return; }
+				finished = true;
+				this.onCancelRename();
+			};
+			input.onmousedown = e => e.stopPropagation();
+			input.onclick = e => e.stopPropagation();
+			input.ondblclick = e => e.stopPropagation();
+			input.onkeydown = e => {
+				e.stopPropagation();
+				if (e.isComposing || e.keyCode === 229) { return; }
+				if (e.key === 'Enter') {
+					EventHelper.stop(e, true);
+					commit();
+				} else if (e.key === 'Escape') {
+					EventHelper.stop(e, true);
+					cancel();
+				}
+			};
+			input.onblur = () => {
+				if (!readyForBlur || finished) { return; }
+				queueMicrotask(() => {
+					if (finished) { return; }
+					if (input.value.trim() === label) { cancel(); }
+					else { commit(); }
+				});
+			};
+			const win = getWindow(row);
+			win.requestAnimationFrame(() => {
+				if (finished || !input.isConnected || this.getRenamingKey() !== itemRenameKey) { return; }
+				input.focus({ preventScroll: true });
+				input.select();
+				readyForBlur = true;
+			});
+			return;
+		}
+
 		append(row, $(session ? 'span.ade-project-session-name' : 'span.ade-tree-label-host', {}, label));
 
 		const actions = append(row, $('.ade-row-actions'));
@@ -293,6 +354,8 @@ export class AdeProjectsView extends ViewPane {
 	private readonly deferredRefresh = this._register(new RunOnceScheduler(() => void this.refresh(), 50));
 
 	private rendering = false;
+	private renamingKey: string | undefined;
+	private pendingRefreshAfterRename = false;
 	private sessionDepth = 1;
 	private lastBodyHeight = 0;
 	private lastBodyWidth = 0;
@@ -337,6 +400,21 @@ export class AdeProjectsView extends ViewPane {
 			}));
 		}
 		this._register(this.sessionService.onDidChangeSessions(() => this.scheduleSessions.schedule()));
+		if (this.sessionService.onDidChangeSessionTitle) {
+			this._register(this.sessionService.onDidChangeSessionTitle(resource => {
+				const key = resource.toString();
+				const updated = this.sessionService.getSessionTitle?.(resource);
+				if (!updated) { return; }
+				let changed = false;
+				for (let i = 0; i < this.sessions.length; i++) {
+					if (this.sessions[i].resource.toString() === key && this.sessions[i].label !== updated) {
+						this.sessions[i] = { ...this.sessions[i], label: updated };
+						changed = true;
+					}
+				}
+				if (changed) { this.updateOutline(); }
+			}));
+		}
 		if (this.sessionService.onDidUpdateActivity) {
 			this._register(this.sessionService.onDidUpdateActivity(active => {
 				if (!this.isBodyVisible() || !active.length) { return; }
@@ -585,15 +663,57 @@ export class AdeProjectsView extends ViewPane {
 		if (pick) { this.outline.move(pickChild ? pick.key : key, pickChild ? key : pick.key, 'inside'); }
 	}
 
-	private async renameSession(session: IAdeEngineSession): Promise<void> {
-		const quick = this.instantiationService.invokeFunction(acc => acc.get(IQuickInputService));
-		const name = (await quick.input({ anchor: this.rootContainer, anchorPosition: 'inside', value: session.label, prompt: adeBi('Session name', '会话名称') }))?.trim();
-		if (!name) { return; }
+	private startInlineRename(key: string): void {
+		this.renamingKey = key;
+		void this.refresh(true);
+	}
+
+	private renameSession(session: IAdeEngineSession): void {
+		this.startInlineRename(`session:${session.resource.toString()}`);
+	}
+
+	private renameFolder(folder: IAdeProject): void {
+		this.startInlineRename(`folder:${folder.uri.toString()}`);
+	}
+
+	private cancelInlineRename(): void {
+		if (!this.renamingKey) { return; }
+		this.renamingKey = undefined;
+		const shouldRefresh = this.pendingRefreshAfterRename;
+		this.pendingRefreshAfterRename = false;
+		void this.refresh(true);
+		if (shouldRefresh) {
+			this.scheduleSessions.schedule();
+		}
+		this.tree?.domFocus();
+	}
+
+	private async commitInlineRename(item: AdeTreeItem, rawName: string): Promise<void> {
+		this.renamingKey = undefined;
+		this.pendingRefreshAfterRename = false;
+		const name = rawName.trim();
+		const currentLabel = item.kind === 'folder' ? item.folder.name : item.session.label;
+		if (!name || name === currentLabel) {
+			void this.refresh(true);
+			this.tree?.domFocus();
+			return;
+		}
 		try {
-			await this.sessionService.rename(session, name);
-			await this.loadSessions();
+			if (item.kind === 'folder') {
+				if (this.adeProjects.registerWorkspaceFolderAsync) {
+					await this.adeProjects.registerWorkspaceFolderAsync(item.folder.uri, name);
+				} else {
+					this.adeProjects.registerProject(item.folder.uri, name);
+				}
+			} else {
+				await this.sessionService.rename(item.session, name);
+				await this.loadSessions();
+			}
 		} catch (error) {
 			this.instantiationService.invokeFunction(acc => acc.get(INotificationService)).error(error instanceof Error ? error : String(error));
+		} finally {
+			void this.refresh(true);
+			this.tree?.domFocus();
 		}
 	}
 
@@ -719,12 +839,15 @@ export class AdeProjectsView extends ViewPane {
 				const editor = this.editorService?.activeEditor;
 				return (editor instanceof ChatEditorInput ? editor.sessionResource : nativeSessionResource(editor))?.toString() === session.resource.toString();
 			},
-			session => { void this.renameSession(session); },
+			session => { this.renameSession(session); },
 			session => { void this.openSession(session); },
 			(item, button) => {
 				const rect = button.getBoundingClientRect();
 				this.showRowActions(item, { x: rect.left, y: rect.bottom });
 			},
+			() => this.renamingKey,
+			(item, nextName) => { void this.commitInlineRename(item, nextName); },
+			() => { this.cancelInlineRename(); },
 		);
 		const tree = this.tree = this._register(this.instantiationService.createInstance(
 			WorkbenchObjectTree<AdeTreeItem, FuzzyScore>,
@@ -776,6 +899,23 @@ export class AdeProjectsView extends ViewPane {
 		}, (key, row, position) => this.outline.move(key, row.dataset.sessionKey, position));
 
 		this._register(addDisposableListener(treeContainer, EventType.KEY_DOWN, e => {
+			if (isEditableElement(e.target as HTMLElement) || this.renamingKey) {
+				return;
+			}
+			const isRenameKey = !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && e.key === 'F2';
+			if (isRenameKey) {
+				const focused = tree.getFocus()[0] ?? tree.getSelection()[0];
+				if (focused) {
+					e.preventDefault();
+					e.stopPropagation();
+					if (focused.kind === 'folder') {
+						this.renameFolder(focused.folder);
+					} else {
+						this.renameSession(focused.session);
+					}
+				}
+				return;
+			}
 			const isMacDelete = e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && e.key === 'Backspace';
 			const isDeleteKey = !e.metaKey && !e.ctrlKey && !e.altKey && e.key === 'Delete';
 			if (!isMacDelete && !isDeleteKey) {
@@ -907,7 +1047,7 @@ export class AdeProjectsView extends ViewPane {
 				toAction({
 					id: 'ade.folder.rename',
 					label: adeBi('Rename Project…', '重命名项目…'),
-					run: () => this.commandService.executeCommand(ADE_RENAME_PROJECT_COMMAND_ID, item.folder.uri),
+					run: () => this.renameFolder(item.folder),
 				}),
 				...projectIconActions(this.instantiationService, item.folder.uri),
 				new Separator(),
@@ -950,11 +1090,15 @@ export class AdeProjectsView extends ViewPane {
 		});
 	}
 
-	async refresh(): Promise<void> {
+	async refresh(force = false): Promise<void> {
 		if (!this.tree || !this.treeContainer || !this.emptyStateEl) { return; }
+		if (this.renamingKey && !force) {
+			this.pendingRefreshAfterRename = true;
+			return;
+		}
 		// Replacing the pressed row between pointerdown and pointerup cancels
 		// its click. Defer only the repaint, never the tree's input events.
-		if (this.treeContainer.matches(':active')) {
+		if (!force && this.treeContainer.matches(':active')) {
 			this.deferredRefresh.schedule();
 			return;
 		}

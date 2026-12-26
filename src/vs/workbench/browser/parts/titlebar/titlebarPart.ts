@@ -599,6 +599,8 @@ export class BrowserTitlebarPart extends Part implements ITitlebarPart {
 
 			const editor = this.instantiationService.invokeFunction(accessor => accessor.get(IEditorGroupsService).mainPart);
 			this._register(editor.onDidLayout(() => this.titleBarToolBarOverflowScheduler.schedule()));
+			this._register(this.layoutService.onDidLayoutMainContainer(() => this.titleBarToolBarOverflowScheduler.schedule()));
+			this._register(this.layoutService.onDidChangePartVisibility(() => this.titleBarToolBarOverflowScheduler.schedule()));
 
 			if (isNative && !this.environmentService.isSessionsWindow) {
 				this.workViewService = this.instantiationService.invokeFunction(accessor => accessor.get(IWorkViewService));
@@ -1081,12 +1083,23 @@ export class BrowserTitlebarPart extends Part implements ITitlebarPart {
 	 */
 	private updateTitleBarToolBarOverflow(): void {
 		if (!this.isAuxiliary && this.actionToolBar) {
-			// Keep the last Build edge while the covered editor is being laid out.
-			if (!this.embeddedView || !this.rootContainer.style.getPropertyValue('--editor-start')) {
+			// Keep the last Build edges while the covered editor is being laid out.
+			const hasCachedStart = Boolean(this.rootContainer.style.getPropertyValue('--editor-start'));
+			const hasCachedWidth = Boolean(this.rootContainer.style.getPropertyValue('--editor-width'));
+			if (!this.embeddedView || !hasCachedStart || !hasCachedWidth) {
 				const editor = this.layoutService.getContainer(mainWindow, Parts.EDITOR_PART);
-				const edge = editor?.getBoundingClientRect().left ?? 0;
-				const start = this.preventZoom ? edge * getZoomFactor(mainWindow) : edge;
-				this.rootContainer.style.setProperty('--editor-start', `${start}px`);
+				const editorRect = editor?.getBoundingClientRect();
+				const rootRect = this.rootContainer.getBoundingClientRect();
+				const scale = this.preventZoom ? getZoomFactor(mainWindow) : 1;
+				if (!this.embeddedView || !hasCachedStart) {
+					const edge = editorRect ? Math.max(0, editorRect.left - rootRect.left) : 0;
+					this.rootContainer.style.setProperty('--editor-start', `${edge * scale}px`);
+				}
+				if (this.layoutService.isVisible(Parts.EDITOR_PART) && editorRect && editorRect.width > 0) {
+					this.rootContainer.style.setProperty('--editor-width', `${Math.floor(editorRect.width * scale)}px`);
+				} else if (!this.embeddedView) {
+					this.rootContainer.style.removeProperty('--editor-width');
+				}
 			}
 
 			// Reserve the mode switch and native window controls before fitting toolbar actions.
