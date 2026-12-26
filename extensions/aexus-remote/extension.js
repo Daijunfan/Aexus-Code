@@ -350,7 +350,7 @@ run="$HOME/.aexus-code-server/run/inline-${version}"
 mkdir -p "$run"
 chmod 700 "$run"
 read -r new_token
-stamp=$(for f in "$root/out/server-main.js" "$root/out/vs/code/browser/workbench/workbench.js" "$root/out/vs/code/browser/workbench/workbench.css"; do stat -c '%Y-%s' "$f" 2>/dev/null || stat -f '%m-%z' "$f" 2>/dev/null || echo 0; done | tr '\n' ':')
+stamp=$(for f in "$root/out/server-main.js" "$root/out/vs/code/browser/workbench/workbench.js" "$root/out/vs/code/browser/workbench/workbench.css" "$root/product.json"; do stat -c '%Y-%s' "$f" 2>/dev/null || stat -f '%m-%z' "$f" 2>/dev/null || echo 0; done | tr '\n' ':')
 sock="$run/server.sock"
 reused=0
 if test "${forceRestart ? 1 : 0}" -eq 0 && test -f "$run/server.pid" && test -f "$run/key" && test -S "$sock" && test "$(cat "$run/server.stamp" 2>/dev/null)" = "$stamp"; then

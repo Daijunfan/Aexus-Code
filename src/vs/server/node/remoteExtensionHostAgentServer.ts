@@ -353,6 +353,7 @@ class RemoteExtensionHostAgentServer extends Disposable implements IServerAPI {
 				if (rendererCommit && myCommit) {
 					// Running in the built version where commits are defined
 					if (rendererCommit !== myCommit) {
+						this._logService.error(`${logPrefix} Client refused: version mismatch (client=${rendererCommit}, server=${myCommit})`);
 						return rejectWebSocketConnection(`Client refused: version mismatch`);
 					}
 				}
