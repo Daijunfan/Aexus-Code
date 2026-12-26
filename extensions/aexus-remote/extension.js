@@ -451,6 +451,7 @@ if test "$reused" -eq 0; then
   printf %s "$new_token" > "$run/key"
   chmod 600 "$run/key"
   printf %s "$stamp" > "$run/server.stamp"
+  export NODE_USE_ENV_PROXY="\${NODE_USE_ENV_PROXY:-1}"
   nohup "$root/node" "$root/out/server-main.js" --socket-path="$sock" --connection-token-file="$run/key" --disable-telemetry --disable-experiments --extensions-dir="$HOME/.aexus-code-server/extensions" --server-data-dir="$HOME/.aexus-code-server" </dev/null >>"$run/server.log" 2>&1 &
   pid=$!
   printf %s "$pid" > "$run/server.pid"
@@ -581,6 +582,7 @@ test -x "$root/node" || { echo 'Aexus remote server is not installed' >&2; exit 
 mkdir ${dir}
 read -r token
 printf %s "$token" > ${dir}/key
+export NODE_USE_ENV_PROXY="\${NODE_USE_ENV_PROXY:-1}"
 "$root/node" "$root/out/server-main.js" --socket-path=${dir}/server.sock --connection-token-file=${dir}/key --disable-telemetry --disable-experiments --extensions-dir="$HOME/.aexus-code-server/extensions" --server-data-dir="$HOME/.aexus-code-server" </dev/null &
 pid=$!
 trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; unlink ${dir}/key; if test -S ${dir}/server.sock; then unlink ${dir}/server.sock; fi; rmdir ${dir}' EXIT

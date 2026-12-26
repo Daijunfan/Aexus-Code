@@ -2482,15 +2482,9 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 		back.onclick = () => this.showSessions();
 		this.storageService?.store('aexus.ade.secretary.engine', entry.engineId, StorageScope.PROFILE, StorageTarget.USER);
 		const engineName = this.adeSessions?.getEngineName(entry.engineId) ?? entry.engineId;
-		const engineIcon = this.adeSessions?.getIcon?.(entry.engineId);
 		const switchLabel = adeBi('Switch secretary engine', '切换秘书引擎');
 		const choose = append(this.chatHeader, $('button.ade-secretary-engine', { type: 'button', title: switchLabel + ' · ' + engineName, 'aria-label': switchLabel }));
-		if (URI.isUri(engineIcon)) {
-			const iconEl = append(choose, $('span.ade-secretary-engine-icon', { 'aria-hidden': 'true' }));
-			iconEl.style.backgroundImage = asCSSUrl(engineIcon);
-		} else {
-			append(choose, $('span.ade-secretary-mark', { 'aria-hidden': 'true' }));
-		}
+		append(choose, $('span.ade-secretary-mark', { 'aria-hidden': 'true' }));
 		append(choose, $('span.ade-side-title', {}, engineName));
 		append(choose, $('span.codicon.codicon-chevron-down'));
 		choose.onclick = async () => {

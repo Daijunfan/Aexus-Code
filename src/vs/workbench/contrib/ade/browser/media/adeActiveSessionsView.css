@@ -800,15 +800,15 @@ html.ade-page-hidden .monaco-workbench .ade-as-progress.is-loading .ade-as-progr
 	.monaco-workbench .ade-as-list-host.is-reordering .monaco-list-row { transition: none; }
 }
 
-/* Secretary mark for tabs & welcome hero; active engine icon renders cleanly at native size in header & avatars. */
+/* The engine badge sits at the lower-right of the transparent Secretary mark. */
 .monaco-workbench .ade-session-shell .ade-secretary-mark,
 .monaco-workbench .ade-side-conversation.is-secretary .interactive-response .header .avatar-container:not(.hidden) {
 	position: relative;
 	display: inline-flex;
 	flex: none;
-	width: var(--ade-mark-size, 18px);
-	height: var(--ade-mark-size, 18px);
-	margin-right: 4px;
+	width: var(--ade-mark-size, 24px);
+	height: var(--ade-mark-size, 24px);
+	margin-right: 3px;
 	background: transparent;
 	border: none;
 	box-shadow: none;
@@ -817,33 +817,30 @@ html.ade-page-hidden .monaco-workbench .ade-as-progress.is-loading .ade-as-progr
 }
 
 .monaco-workbench .ade-session-shell .ade-secretary-mark::before,
-.monaco-workbench .ade-session-shell:not(.has-engine-badge) .ade-side-conversation.is-secretary .interactive-response .header .avatar-container:not(.hidden)::before {
+.monaco-workbench .ade-side-conversation.is-secretary .interactive-response .header .avatar-container:not(.hidden)::before {
 	content: '';
 	position: absolute;
 	inset: 0;
 	background: var(--vscode-foreground);
 	mask: url('./adeSecretary.svg') center / contain no-repeat;
-	-webkit-mask: url('./adeSecretary.svg') center / contain no-repeat;
 }
 
-.monaco-workbench .ade-session-shell.has-engine-badge .ade-side-conversation.is-secretary .interactive-response .header .avatar-container:not(.hidden) {
-	width: 16px;
-	height: 16px;
-}
-
+/* Knock out the overlap in the parent mark so the badge stays transparent on every surface. */
+.monaco-workbench .ade-session-shell.has-engine-badge .ade-secretary-mark::before,
 .monaco-workbench .ade-session-shell.has-engine-badge .ade-side-conversation.is-secretary .interactive-response .header .avatar-container:not(.hidden)::before {
+	mask-image: url('./adeSecretary.svg'), radial-gradient(circle at 91% 91%, transparent 19%, black 21%);
+	mask-composite: intersect;
+}
+
+.monaco-workbench .ade-session-shell.has-engine-badge .ade-secretary-mark::after,
+.monaco-workbench .ade-session-shell.has-engine-badge .ade-side-conversation.is-secretary .interactive-response .header .avatar-container:not(.hidden)::after {
 	content: '';
 	position: absolute;
-	inset: 0;
+	right: -3px;
+	bottom: -3px;
+	width: max(9px, 38%);
+	aspect-ratio: 1;
 	background: var(--ade-secretary-engine) center / contain no-repeat;
-}
-
-.monaco-workbench .ade-side-chat-header .ade-secretary-engine-icon {
-	display: inline-flex;
-	flex: none;
-	width: 16px;
-	height: 16px;
-	background: center / contain no-repeat;
 }
 
 .monaco-workbench .ade-side-conversation.is-secretary .interactive-response .header .avatar-container > .avatar,

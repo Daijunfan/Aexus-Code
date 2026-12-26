@@ -1222,6 +1222,7 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 		const clearDropMarks = () => {
 			for (const row of rows) {
 				row.li.classList.remove('ade-page-drop-before', 'ade-page-drop-after', 'ade-page-dragging');
+				row.li.style.transform = '';
 			}
 			menuRoot.classList.remove('is-dragging-page');
 		};
@@ -1276,8 +1277,12 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 				if (isHTMLElement(e.target) && e.target.closest('.monaco-submenu')) { return; }
 				const startY = e.clientY;
 				let dragging = false;
-				let targetIndex = -1;
-				let dropPos: 'before' | 'after' = 'before';
+				let fromIndex = -1;
+				let targetSlot = -1;
+				let rowHeight = 0;
+				let minDy = 0;
+				let maxDy = 0;
+				let baseRects: DOMRect[] = [];
 				const dragStore = new DisposableStore();
 				store.add(dragStore);
 
@@ -1307,40 +1312,62 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 							},
 						});
 					}
-					if (commit && wasDragging && targetIndex >= 0) {
-						const from = rows.findIndex(r => r.page === page);
-						const rawSlot = dropPos === 'after' ? targetIndex + 1 : targetIndex;
-						const to = Math.max(0, Math.min(rawSlot > from ? rawSlot - 1 : rawSlot, rows.length - 1));
-						if (from >= 0 && to !== from) {
+					clearDropMarks();
+					if (commit && wasDragging && fromIndex >= 0 && targetSlot >= 0 && targetSlot !== fromIndex) {
+						const currentFrom = rows.findIndex(r => r.page === page);
+						const to = Math.max(0, Math.min(targetSlot, rows.length - 1));
+						if (currentFrom >= 0 && to !== currentFrom) {
 							this.movePageToIndex(page, to);
-							reorderDomRow(from, to);
+							reorderDomRow(currentFrom, to);
 						}
 					}
-					clearDropMarks();
 					dragStore.dispose();
 				};
 
 				dragStore.add(addDisposableListener(win, EventType.POINTER_MOVE, ev => {
 					if (!dragging) {
 						if (Math.abs(ev.clientY - startY) < 5) { return; }
+						fromIndex = rows.findIndex(r => r.page === page);
+						if (fromIndex < 0) { return; }
+						baseRects = rows.map(r => r.li.getBoundingClientRect());
+						rowHeight = baseRects[fromIndex].height || 26;
+						minDy = baseRects[0].top - baseRects[fromIndex].top;
+						maxDy = baseRects[rows.length - 1].bottom - baseRects[fromIndex].bottom;
+						targetSlot = fromIndex;
 						dragging = true;
 						menuRoot.classList.add('is-dragging-page');
 						li.classList.add('ade-page-dragging');
 					}
 					ev.preventDefault();
-					targetIndex = rows.length - 1;
-					dropPos = 'after';
-					for (let i = 0; i < rows.length; i++) {
-						const rect = rows[i].li.getBoundingClientRect();
-						if (ev.clientY < rect.top + rect.height / 2) {
-							targetIndex = i;
-							dropPos = 'before';
-							break;
+					const clampedDy = Math.max(minDy, Math.min(maxDy, ev.clientY - startY));
+					li.style.transform = `translateY(${clampedDy}px) scale(1.015)`;
+
+					const dragCenterY = baseRects[fromIndex].top + rowHeight / 2 + clampedDy;
+					let nextSlot = fromIndex;
+					if (clampedDy < 0) {
+						for (let i = fromIndex - 1; i >= 0; i--) {
+							if (dragCenterY < baseRects[i].top + baseRects[i].height / 2) {
+								nextSlot = i;
+							}
+						}
+					} else if (clampedDy > 0) {
+						for (let i = fromIndex + 1; i < rows.length; i++) {
+							if (dragCenterY > baseRects[i].top + baseRects[i].height / 2) {
+								nextSlot = i;
+							}
 						}
 					}
+					targetSlot = nextSlot;
+
 					for (let i = 0; i < rows.length; i++) {
-						rows[i].li.classList.toggle('ade-page-drop-before', i === targetIndex && dropPos === 'before');
-						rows[i].li.classList.toggle('ade-page-drop-after', i === targetIndex && dropPos === 'after');
+						if (i === fromIndex) { continue; }
+						if (targetSlot < fromIndex && i >= targetSlot && i < fromIndex) {
+							rows[i].li.style.transform = `translateY(${rowHeight}px)`;
+						} else if (targetSlot > fromIndex && i > fromIndex && i <= targetSlot) {
+							rows[i].li.style.transform = `translateY(${-rowHeight}px)`;
+						} else {
+							rows[i].li.style.transform = '';
+						}
 					}
 				}));
 				dragStore.add(addDisposableListener(win, EventType.POINTER_UP, () => stopDrag(true)));

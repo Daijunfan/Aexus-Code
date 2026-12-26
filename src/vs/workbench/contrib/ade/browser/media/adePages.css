@@ -119,8 +119,14 @@
 	touch-action: none;
 }
 
+.ade-pages-menu.is-dragging-page .ade-page-menu-row {
+	transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+	will-change: transform;
+}
+
 .ade-pages-menu .ade-page-menu-row > .action-menu-item {
 	cursor: grab;
+	position: relative;
 }
 
 .ade-pages-menu.is-dragging-page,
@@ -129,13 +135,13 @@
 	user-select: none;
 }
 
-.ade-pages-menu .ade-page-drag-grip {
+.ade-pages-menu .ade-page-menu-row .ade-page-drag-grip {
 	display: inline-flex;
 	align-items: center;
 	justify-content: center;
 	width: 14px;
-	margin-left: -4px;
-	margin-right: 2px;
+	margin-left: 4px;
+	margin-right: 4px;
 	font-size: 12px;
 	opacity: 0.38;
 	flex: none;
@@ -143,14 +149,30 @@
 	transition: opacity 100ms ease;
 }
 
+.ade-pages-menu .ade-page-menu-row > .action-menu-item > .menu-item-check {
+	left: 20px;
+	width: 18px;
+}
+
+.ade-pages-menu .ade-page-menu-row > .action-menu-item > .action-label {
+	padding-left: 22px;
+}
+
 .ade-pages-menu .ade-page-menu-row:hover .ade-page-drag-grip,
 .ade-pages-menu .ade-page-menu-row.focused .ade-page-drag-grip,
 .ade-pages-menu .ade-page-menu-row.ade-page-dragging .ade-page-drag-grip {
-	opacity: 0.9;
+	opacity: 0.92;
 }
 
 .ade-pages-menu .ade-page-menu-row.ade-page-dragging {
-	opacity: 0.45;
+	position: relative;
+	z-index: 20;
+	transition: none;
+	opacity: 0.96;
+	border-radius: 5px;
+	background: var(--vscode-menu-selectionBackground, var(--vscode-list-activeSelectionBackground));
+	box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35), inset 0 0 0 1px var(--vscode-focusBorder);
+	pointer-events: none;
 }
 
 .ade-pages-menu .ade-page-menu-row.ade-page-drop-before::before,
