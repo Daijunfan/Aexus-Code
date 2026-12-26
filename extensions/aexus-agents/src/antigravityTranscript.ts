@@ -37,16 +37,29 @@ function argument(value: unknown): unknown {
 	try { return JSON.parse(value); } catch { return value; }
 }
 
+const MAX_TRANSCRIPT_ENTRIES = 200;
+const MAX_TASK_NAMES = 256;
+const TRANSCRIPT_CHUNK_BYTES = 512 * 1024;
+
 export class AntigravityTranscript {
 	readonly entries: HistoryEntry[] = [];
 	lastModel?: string;
 	progress: SessionProgress = {};
 	private offset = 0;
+	private totalEntriesSeen = 0;
 	private newWorkBlock = true;
 	private readonly names = new Map<string, string>();
 
 	private readonly owner?: string;
 	constructor(owner?: string) { this.owner = owner; }
+
+	private pushEntry(entry: HistoryEntry): void {
+		this.totalEntriesSeen++;
+		this.entries.push(entry);
+		if (this.entries.length > MAX_TRANSCRIPT_ENTRIES) {
+			this.entries.splice(0, this.entries.length - MAX_TRANSCRIPT_ENTRIES);
+		}
+	}
 
 	// Native tool results follow the planner's ordered calls. Keep the display
 	// summary only, never the shell command, its arguments or the result body.
@@ -57,7 +70,14 @@ export class AntigravityTranscript {
 				if (call.name !== 'run_command') { continue; }
 				const name = argument(call.args?.toolSummary);
 				if (typeof name === 'string' && name.trim()) {
-					this.names.set(`${this.owner}/task-${step.step_index + index + 1}`, name.trim());
+					const taskKey = `${this.owner}/task-${step.step_index + index + 1}`;
+					if (this.names.has(taskKey)) { this.names.delete(taskKey); }
+					this.names.set(taskKey, name.trim());
+					while (this.names.size > MAX_TASK_NAMES) {
+						const oldest = this.names.keys().next().value;
+						if (oldest === undefined) { break; }
+						this.names.delete(oldest);
+					}
 				}
 			}
 			return;
@@ -75,7 +95,7 @@ export class AntigravityTranscript {
 		}
 		if (!task || !status || !task.startsWith(this.owner + '/')) { return; }
 		const name = this.names.get(task) || task.slice(task.indexOf('/') + 1);
-		this.entries.push({ id: `event-${this.entries.length}`, role: 'assistant', text: '', task: { id: task, name, status } });
+		this.pushEntry({ id: `event-${this.totalEntriesSeen}`, role: 'assistant', text: '', task: { id: task, name, status } });
 	}
 
 	append(raw: string): void {
@@ -84,7 +104,7 @@ export class AntigravityTranscript {
 			let step: AgyTranscriptStep;
 			try { step = JSON.parse(line); } catch { continue; }
 			if (this.owner) { this.taskEvent(step); }
-			const id = `step-${step.step_index ?? this.entries.length}`;
+			const id = `step-${step.step_index ?? this.totalEntriesSeen}`;
 			const at = Date.parse(step.created_at ?? '');
 			const startedAt = Number.isFinite(at) ? at : undefined;
 			if (step.type === 'USER_INPUT' && step.source === 'USER_EXPLICIT') {
@@ -97,10 +117,10 @@ export class AntigravityTranscript {
 				for (const media of step.media ?? []) {
 					addHistoryAttachment(entry, media.uri, media.mime_type);
 				}
-				if (text || entry.images || entry.files) { this.entries.push(entry); }
+				if (text || entry.images || entry.files) { this.pushEntry(entry); }
 			} else if (step.type === 'PLANNER_RESPONSE') {
 				if (step.model?.trim()) { this.lastModel = step.model.trim(); }
-				if (step.content?.trim()) { this.entries.push({ id, role: 'assistant', text: step.content.trim() }); }
+				if (step.content?.trim()) { this.pushEntry({ id, role: 'assistant', text: step.content.trim() }); }
 				if (step.source !== 'MODEL') { continue; }
 				// Focus text may change many times within one continuous tool chain.
 				// A fresh chain starts after the last visible assistant paragraph.
@@ -134,24 +154,66 @@ export class AntigravityTranscript {
 			const reset = size < this.offset;
 			if (reset) {
 				this.entries.length = 0;
+				this.totalEntriesSeen = 0;
 				this.names.clear();
 				this.progress = {};
 				this.newWorkBlock = true;
 				this.lastModel = undefined;
 				this.offset = 0;
 			}
-			const bytes = Buffer.allocUnsafe(size - this.offset);
-			const { bytesRead } = await handle.read(bytes, 0, bytes.length, this.offset);
-			const data = bytes.subarray(0, bytesRead);
-			let end = data.length;
-			if (data.at(-1) !== 10) {
-				const boundary = data.lastIndexOf(10) + 1;
-				try { JSON.parse(data.subarray(boundary).toString()); } catch { end = boundary; }
+			const previousTotal = this.totalEntriesSeen;
+			const buf = Buffer.allocUnsafe(Math.min(TRANSCRIPT_CHUNK_BYTES, Math.max(1, size - this.offset)));
+			while (this.offset < size) {
+				const toRead = Math.min(buf.length, size - this.offset);
+				const { bytesRead } = await handle.read(buf, 0, toRead, this.offset);
+				if (bytesRead <= 0) { break; }
+				const data = buf.subarray(0, bytesRead);
+				const atEof = this.offset + bytesRead >= size;
+				let end = data.length;
+				if (data.at(-1) !== 10) {
+					const boundary = data.lastIndexOf(10) + 1;
+					if (boundary > 0) {
+						if (!atEof) {
+							end = boundary;
+						} else {
+							try { JSON.parse(data.subarray(boundary).toString('utf8')); } catch { end = boundary; }
+						}
+					} else if (!atEof) {
+						// Single JSONL line exceeds chunk size: read until next newline/EOF in one bounded slice.
+						const lineEnd = await this.findLineEnd(handle, this.offset + bytesRead, size);
+						const lineLen = lineEnd - this.offset;
+						if (lineLen > 0 && lineLen <= 8 * 1024 * 1024) {
+							const lineBuf = Buffer.allocUnsafe(lineLen);
+							const res = await handle.read(lineBuf, 0, lineLen, this.offset);
+							this.append(lineBuf.toString('utf8', 0, res.bytesRead));
+							this.offset += res.bytesRead;
+							continue;
+						}
+						this.offset = lineEnd;
+						continue;
+					} else {
+						try { JSON.parse(data.toString('utf8')); } catch { break; }
+					}
+				}
+				if (end <= 0) { break; }
+				this.append(data.toString('utf8', 0, end));
+				this.offset += end;
 			}
-			const previous = this.entries.length;
-			this.append(data.toString('utf8', 0, end));
-			this.offset += end;
-			return reset || this.entries.length !== previous ? this.entries : undefined;
+			return reset || this.totalEntriesSeen !== previousTotal ? this.entries : undefined;
 		} finally { await handle.close(); }
+	}
+
+	private async findLineEnd(handle: fs.FileHandle, fromOffset: number, fileSize: number): Promise<number> {
+		const probe = Buffer.allocUnsafe(64 * 1024);
+		let pos = fromOffset;
+		while (pos < fileSize) {
+			const toRead = Math.min(probe.length, fileSize - pos);
+			const { bytesRead } = await handle.read(probe, 0, toRead, pos);
+			if (bytesRead <= 0) { return fileSize; }
+			const nl = probe.subarray(0, bytesRead).indexOf(10);
+			if (nl >= 0) { return pos + nl + 1; }
+			pos += bytesRead;
+		}
+		return fileSize;
 	}
 }

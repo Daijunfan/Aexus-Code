@@ -26,6 +26,7 @@ import {
 	terminateRemotePersistentSessionsByPrefix,
 } from './cloudTransport';
 import { AgentChildIdentity, SHARED_PURE_SCOPE_KEY } from './agentEnvIsolation';
+import { IdleSlotReaper, setBoundedMapEntry } from './lruCache';
 import { clampThinkingLevelForModel, resolveSupportedThinkingLevelsForModel, sortThinkingLevels } from './capabilities';
 import { sanitizeSensitiveErrorText } from './engineAdapterHelpers';
 import { capture, createTurnInterimUsageTracker, createTurnWorkReporter, EngineAttachment, EngineRuntime, EngineRuntimeCapabilities, EngineSendOptions, EngineTurnTokenUsage, emitThinkingProgress, getConfiguredEngineTurnTimeoutMs, HistoryEntry, isAutonomousModeEnabled, NativeSession, prepareAgentChildEnv, prepareRemoteAgentChildEnv, raceWithCancellation, readJsonOutput, shouldPreserveSessionId, spawnEngine, stopEngine, stopEngineWithFallback, withTimeout } from './runtime';
@@ -455,6 +456,10 @@ function isSharedPureServerKey(key: string): boolean {
 	return key === SHARED_PURE_SCOPE_KEY || key.startsWith(`${SHARED_PURE_SCOPE_KEY}:`);
 }
 
+const SHARED_SERVER_IDLE_LOCAL_TTL_MS = 3 * 60_000;
+const SHARED_SERVER_IDLE_REMOTE_TTL_MS = 2 * 60_000;
+const SHARED_SERVER_HIBERNATE_TTL_MS = 30_000;
+
 interface SharedServerSlot {
 	child?: ReturnType<typeof spawnEngine>;
 	tunnel?: RemotePortForwardHandle;
@@ -464,6 +469,7 @@ interface SharedServerSlot {
 	readonly identity: AgentChildIdentity;
 	readonly autoApprove: boolean;
 	readonly cwd?: string;
+	activeTurns: number;
 }
 
 abstract class SharedServerRuntime implements EngineRuntime {
@@ -472,6 +478,7 @@ abstract class SharedServerRuntime implements EngineRuntime {
 	protected abstract readonly envPrefix: string;
 
 	protected readonly servers = new Map<string, SharedServerSlot>();
+	private readonly slotReaper = new IdleSlotReaper<string>();
 	protected readonly sessionServerKeys = new Map<string, string>();
 	private readonly changed = new vscode.EventEmitter<readonly NativeSession[]>();
 	readonly onDidChangeSessions = this.changed.event;
@@ -528,29 +535,49 @@ abstract class SharedServerRuntime implements EngineRuntime {
 		void terminateRemotePersistentSession(this.remoteTarget, pid, { killTree: true }).catch(() => undefined);
 	}
 
+	private disposeServerSlot(key: string): void {
+		this.slotReaper.cancel(key);
+		const slot = this.servers.get(key);
+		if (!slot) {
+			return;
+		}
+		this.servers.delete(key);
+		slot.tunnel?.dispose();
+		slot.tunnel = undefined;
+		if (slot.child) {
+			stopEngine(slot.child);
+		}
+		this.disposeSlotRemote(slot);
+	}
+
+	private touchServerIdle(key: string, ttlMs?: number): void {
+		const effectiveTtl = ttlMs ?? (this.remoteTarget ? SHARED_SERVER_IDLE_REMOTE_TTL_MS : SHARED_SERVER_IDLE_LOCAL_TTL_MS);
+		this.slotReaper.touch(
+			key,
+			effectiveTtl,
+			() => {
+				const slot = this.servers.get(key);
+				return Boolean(slot && slot.activeTurns === 0);
+			},
+			() => this.disposeServerSlot(key),
+		);
+	}
+
 	private retireStaleServerSlot(sessionId: string, nextServerKey: string): void {
 		const prevKey = this.sessionServerKeys.get(sessionId);
 		if (!prevKey || prevKey === nextServerKey || isSharedPureServerKey(prevKey)) {
 			return;
 		}
-		const prevSlot = this.servers.get(prevKey);
-		if (prevSlot) {
-			prevSlot.tunnel?.dispose();
-			prevSlot.tunnel = undefined;
-			if (prevSlot.child) {
-				stopEngine(prevSlot.child);
-			}
-			this.disposeSlotRemote(prevSlot);
-			this.servers.delete(prevKey);
-		}
+		this.disposeServerSlot(prevKey);
 	}
 
 	private ensureServerSlot(key: string, identity: AgentChildIdentity, autoApprove: boolean, cwd?: string): SharedServerSlot {
 		let slot = this.servers.get(key);
 		if (!slot) {
-			slot = { password: randomBytes(24).toString('hex'), identity, autoApprove, cwd };
+			slot = { password: randomBytes(24).toString('hex'), identity, autoApprove, cwd, activeTurns: 0 };
 			this.servers.set(key, slot);
 		}
+		this.touchServerIdle(key);
 		return slot;
 	}
 
@@ -600,11 +627,10 @@ abstract class SharedServerRuntime implements EngineRuntime {
 			// Fast path: run `<kilo|opencode> models` (~100ms, ANSI-stripped) before cold-spawning `<kilo|opencode> serve`!
 			const fastModels = await this.probeCliModelsFast(cwd);
 			const liveNow = Boolean(this.servers.get(serverKey)?.endpoint);
-			if (fastModels && fastModels.length > 0 && !liveNow) {
-				const value: EngineRuntimeCapabilities = {
-					defaultModel: fastModels[0]?.id,
-					models: fastModels.map(m => ({ ...m })),
-				};
+			if (!liveNow) {
+				const value: EngineRuntimeCapabilities = fastModels && fastModels.length > 0
+					? { defaultModel: fastModels[0]?.id, models: fastModels.map(m => ({ ...m })) }
+					: {};
 				this.capabilityCache.set(cacheKey, { expiresAt: Date.now() + 15_000, full: false, value });
 				return {
 					defaultModel: value.defaultModel,
@@ -1132,33 +1158,16 @@ abstract class SharedServerRuntime implements EngineRuntime {
 
 	async create(cwd: string): Promise<NativeSession> {
 		const now = Date.now();
-		if (this.remoteTarget) {
-			return {
-				id: randomUUID(),
-				cwd,
-				label: vscode.l10n.t('New {0} Session', this.name),
-				created: now,
-				updated: now,
-				provisional: true,
-				unmaterialized: true,
-			};
-		}
-		try {
-			return await withTimeout(
-				(async () => ({ ...this.session(await this.request<KiloSession>('/session', cwd, 'POST', {})), provisional: true }))(),
-				6000,
-			);
-		} catch {
-			return {
-				id: randomUUID(),
-				cwd,
-				label: vscode.l10n.t('New {0} Session', this.name),
-				created: now,
-				updated: now,
-				provisional: true,
-				unmaterialized: true,
-			};
-		}
+		const resolvedCwd = !this.remoteTarget ? await fs.realpath(cwd).catch(() => cwd) : cwd;
+		return {
+			id: randomUUID(),
+			cwd: resolvedCwd,
+			label: vscode.l10n.t('New {0} Session', this.name),
+			created: now,
+			updated: now,
+			provisional: true,
+			unmaterialized: true,
+		};
 	}
 
 	async prepareSession(session: NativeSession, options?: EngineSendOptions): Promise<void> {
@@ -1192,10 +1201,78 @@ abstract class SharedServerRuntime implements EngineRuntime {
 		}
 	}
 
+	protected readLocalMessages(sessionId: string): KiloMessage[] | undefined {
+		let db: import('node:sqlite').DatabaseSync | undefined;
+		try {
+			const sqlite = process.getBuiltinModule?.('node:sqlite');
+			if (!sqlite) { return undefined; }
+			const data = process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share');
+			db = new sqlite.DatabaseSync(path.join(data, this.id, `${this.id}.db`), { readOnly: true });
+			db.exec('PRAGMA busy_timeout = 3000;');
+			if (!db.prepare('SELECT 1 FROM session WHERE id = ? LIMIT 1').get(sessionId)) { return undefined; }
+			const rows = db.prepare(`
+				SELECT m.id, json_extract(m.data, '$.role') AS role, p.data AS part
+				FROM message m LEFT JOIN part p ON p.message_id = m.id AND json_extract(p.data, '$.type') IN ('text', 'file', 'reasoning')
+				WHERE m.session_id = ? ORDER BY m.time_created, m.id, p.id
+			`).iterate(sessionId);
+			const messages: KiloMessage[] = [];
+			for (const row of rows) {
+				let message = messages.at(-1);
+				if (!message || message.info.id !== row.id) {
+					message = { info: { id: String(row.id), role: String(row.role) }, parts: [] };
+					messages.push(message);
+				}
+				if (typeof row.part === 'string') { message.parts.push(JSON.parse(row.part)); }
+			}
+			return messages;
+		} catch {
+			return undefined;
+		} finally {
+			db?.close();
+		}
+	}
+
+	protected readLocalSqliteSessions(nativeId?: string, limit = 120): NativeSession[] | undefined {
+		let db: import('node:sqlite').DatabaseSync | undefined;
+		try {
+			const sqlite = process.getBuiltinModule?.('node:sqlite');
+			if (!sqlite) { return undefined; }
+			const data = process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share');
+			db = new sqlite.DatabaseSync(path.join(data, this.id, `${this.id}.db`), { readOnly: true });
+			db.exec('PRAGMA busy_timeout = 3000;');
+			const rows = (nativeId
+				? db.prepare(`SELECT id, directory, title, time_created AS created, time_updated AS updated, parent_id AS parentId FROM session WHERE time_archived IS NULL AND id = ?`).all(nativeId)
+				: db.prepare(`SELECT id, directory, title, time_created AS created, time_updated AS updated, parent_id AS parentId FROM session WHERE time_archived IS NULL AND parent_id IS NULL ORDER BY time_updated DESC LIMIT ?`).all(limit)
+			) as unknown as Array<{ id: string; directory: string; title?: string; created?: number; updated?: number; parentId?: string | null }>;
+			return rows.filter(r => r.id && r.directory).map(item => {
+				const entry: NativeSession = {
+					id: String(item.id),
+					parentId: item.parentId ? String(item.parentId) : undefined,
+					cwd: String(item.directory),
+					label: item.title || vscode.l10n.t('{0} Session {1}', this.name, String(item.id).slice(0, 8)),
+					created: Number(item.created) || 0,
+					updated: Number(item.updated) || 0,
+				};
+				setBoundedMapEntry(this.knownSessions, entry.id, entry, 512);
+				return entry;
+			});
+		} catch {
+			return undefined;
+		} finally {
+			db?.close();
+		}
+	}
+
 	async history(session: NativeSession, token: vscode.CancellationToken): Promise<HistoryEntry[]> {
 		if (token.isCancellationRequested || session.unmaterialized) { return []; }
-		const { signal, dispose } = this.cancellationSignal(token);
 		const serverKey = this.sessionServerKeys.get(session.id) ?? SHARED_PURE_SERVER_KEY;
+		if (!this.remoteTarget && !this.servers.get(serverKey)?.endpoint) {
+			const localMessages = this.readLocalMessages(session.id);
+			if (localMessages !== undefined) {
+				return historyEntries(localMessages);
+			}
+		}
+		const { signal, dispose } = this.cancellationSignal(token);
 		if (!isSharedPureServerKey(serverKey) && !this.servers.has(serverKey)) {
 			dispose();
 			return [];
@@ -1300,7 +1377,21 @@ abstract class SharedServerRuntime implements EngineRuntime {
 		this.knownSessions.set(session.id, session);
 		const desc = this.resolveServerDescriptor(session.id, options, session.cwd);
 		this.retireStaleServerSlot(session.id, desc.key);
-		this.sessionServerKeys.set(session.id, desc.key);
+		setBoundedMapEntry(this.sessionServerKeys, session.id, desc.key, 256);
+		const activeSlot = this.ensureServerSlot(desc.key, desc.identity, desc.autoApprove, desc.cwd);
+		activeSlot.activeTurns++;
+		this.slotReaper.cancel(desc.key);
+		let activeTurnReleased = false;
+		const releaseActiveTurn = () => {
+			if (activeTurnReleased) {
+				return;
+			}
+			activeTurnReleased = true;
+			activeSlot.activeTurns = Math.max(0, activeSlot.activeTurns - 1);
+			if (activeSlot.activeTurns === 0 && this.servers.get(desc.key) === activeSlot) {
+				this.touchServerIdle(desc.key);
+			}
+		};
 		const abort = new AbortController();
 		const earlyCancel = token.onCancellationRequested(() => abort.abort());
 		const onCoordinatorAbort = () => {
@@ -1323,6 +1414,7 @@ abstract class SharedServerRuntime implements EngineRuntime {
 			} catch (error) {
 				if (token.isCancellationRequested || error instanceof vscode.CancellationError) {
 					options?.abortSignal?.removeEventListener('abort', onCoordinatorAbort);
+					releaseActiveTurn();
 					return;
 				}
 				const failedSlot = this.servers.get(desc.key);
@@ -1345,6 +1437,7 @@ abstract class SharedServerRuntime implements EngineRuntime {
 			}
 			if (token.isCancellationRequested) {
 				options?.abortSignal?.removeEventListener('abort', onCoordinatorAbort);
+				releaseActiveTurn();
 				return;
 			}
 			const url = new URL('/event', ep.url);
@@ -1357,6 +1450,7 @@ abstract class SharedServerRuntime implements EngineRuntime {
 			});
 		} catch (error) {
 			options?.abortSignal?.removeEventListener('abort', onCoordinatorAbort);
+			releaseActiveTurn();
 			if (token.isCancellationRequested || abort.signal.aborted) {
 				return;
 			}
@@ -1366,6 +1460,7 @@ abstract class SharedServerRuntime implements EngineRuntime {
 		}
 		if (!response.ok || !response.body) {
 			options?.abortSignal?.removeEventListener('abort', onCoordinatorAbort);
+			releaseActiveTurn();
 			try { response.close(); } catch { /* ignore */ }
 			throw new Error(vscode.l10n.t('{0} could not open its response stream.', this.name));
 		}
@@ -1652,6 +1747,7 @@ abstract class SharedServerRuntime implements EngineRuntime {
 				if (cancelTimer !== undefined) {
 					clearTimeout(cancelTimer);
 				}
+				releaseActiveTurn();
 			});
 		}
 	}
@@ -1701,18 +1797,33 @@ abstract class SharedServerRuntime implements EngineRuntime {
 		this.knownSessions.delete(session.id);
 	}
 
-	dispose(): void {
-		this.changed.dispose();
-		for (const slot of this.servers.values()) {
-			slot.tunnel?.dispose();
-			slot.tunnel = undefined;
-			if (slot.child) { stopEngine(slot.child); }
-			if (this.remoteTarget && slot.remotePersistentId) {
-				void terminateRemotePersistentSession(this.remoteTarget, slot.remotePersistentId, { killTree: true }).catch(() => undefined);
+	hibernateSession(nativeId: string): void {
+		const serverKey = this.sessionServerKeys.get(nativeId) ?? SHARED_PURE_SERVER_KEY;
+		const slot = this.servers.get(serverKey);
+		if (slot && slot.activeTurns > 0) {
+			return;
+		}
+		this.lastTurnUsageBySession.delete(nativeId);
+		this.knownSessions.delete(nativeId);
+		this.sessionServerKeys.delete(nativeId);
+		if (slot && slot.activeTurns === 0) {
+			const stillReferenced = [...this.sessionServerKeys.values()].includes(serverKey);
+			if (!stillReferenced) {
+				this.touchServerIdle(serverKey, SHARED_SERVER_HIBERNATE_TTL_MS);
 			}
+		}
+	}
+
+	dispose(): void {
+		this.slotReaper.clear();
+		this.changed.dispose();
+		for (const key of [...this.servers.keys()]) {
+			this.disposeServerSlot(key);
 		}
 		this.servers.clear();
 		this.sessionServerKeys.clear();
+		this.knownSessions.clear();
+		this.lastTurnUsageBySession.clear();
 	}
 }
 
@@ -1722,11 +1833,17 @@ export class KiloRuntime extends SharedServerRuntime {
 	protected readonly envPrefix = 'KILO';
 
 	async list(token: vscode.CancellationToken, _projectCwd?: string, nativeId?: string): Promise<NativeSession[]> {
+		if (!this.remoteTarget) {
+			const localSessions = this.readLocalSqliteSessions(nativeId, 120);
+			if (localSessions !== undefined && (!nativeId || localSessions.length > 0)) {
+				return localSessions;
+			}
+		}
 		const output = await capture(this.executable, ['session', 'list', '--all', '--format', 'json'], token, undefined, undefined, this.remoteTarget);
 		if (!output.trim()) { return []; }
 		return readJsonOutput<KiloSessionListItem[]>(output).filter(item => !nativeId || item.id === nativeId).map(item => {
 			const entry: NativeSession = { id: item.id, cwd: item.directory, label: item.title, created: item.created, updated: item.updated };
-			this.knownSessions.set(entry.id, entry);
+			setBoundedMapEntry(this.knownSessions, entry.id, entry, 512);
 			return entry;
 		});
 	}
@@ -1737,49 +1854,14 @@ export class OpenCodeRuntime extends SharedServerRuntime {
 	readonly name = 'OpenCode';
 	protected readonly envPrefix = 'OPENCODE';
 
-	private readLocalMessages(sessionId: string): KiloMessage[] | undefined {
-		let db: import('node:sqlite').DatabaseSync | undefined;
-		try {
-			const sqlite = process.getBuiltinModule?.('node:sqlite');
-			if (!sqlite) { return undefined; }
-			const data = process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share');
-			db = new sqlite.DatabaseSync(path.join(data, 'opencode', 'opencode.db'), { readOnly: true });
-			db.exec('PRAGMA busy_timeout = 3000;');
-			if (!db.prepare('SELECT 1 FROM session WHERE id = ? LIMIT 1').get(sessionId)) { return undefined; }
-			const rows = db.prepare(`
-				SELECT m.id, json_extract(m.data, '$.role') AS role, p.data AS part
-				FROM message m LEFT JOIN part p ON p.message_id = m.id AND json_extract(p.data, '$.type') IN ('text', 'file', 'reasoning')
-				WHERE m.session_id = ? ORDER BY m.time_created, m.id, p.id
-			`).iterate(sessionId);
-			const messages: KiloMessage[] = [];
-			for (const row of rows) {
-				let message = messages.at(-1);
-				if (!message || message.info.id !== row.id) {
-					message = { info: { id: String(row.id), role: String(row.role) }, parts: [] };
-					messages.push(message);
-				}
-				if (typeof row.part === 'string') { message.parts.push(JSON.parse(row.part)); }
-			}
-			return messages;
-		} catch {
-			return undefined;
-		} finally {
-			db?.close();
-		}
-	}
-
-	override async history(session: NativeSession, token: vscode.CancellationToken): Promise<HistoryEntry[]> {
-		if (token.isCancellationRequested || session.unmaterialized) { return []; }
-		const serverKey = this.sessionServerKeys.get(session.id) ?? SHARED_PURE_SERVER_KEY;
-		if (!this.remoteTarget && !this.servers.get(serverKey)?.endpoint) {
-			const messages = this.readLocalMessages(session.id);
-			if (messages !== undefined) { return historyEntries(messages); }
-		}
-		return super.history(session, token);
-	}
-
 	async list(token: vscode.CancellationToken, projectCwd?: string, nativeId?: string): Promise<NativeSession[]> {
 		if (token.isCancellationRequested) { return []; }
+		if (!this.remoteTarget && !this.servers.get(SHARED_PURE_SERVER_KEY)?.endpoint) {
+			const localSessions = this.readLocalSqliteSessions(nativeId, 120);
+			if (localSessions !== undefined && (!nativeId || localSessions.length > 0)) {
+				return localSessions;
+			}
+		}
 		const sql = (limit: number) => 'SELECT id, directory, title, time_created AS created, time_updated AS updated, parent_id AS parentId FROM session WHERE time_archived IS NULL'
 			+ (nativeId ? ` AND id = '${nativeId.replaceAll(`'`, `''`)}'` : ' AND parent_id IS NULL ORDER BY time_updated DESC LIMIT ' + limit);
 		if (this.remoteTarget && this.remoteTarget.os !== 'windows') {

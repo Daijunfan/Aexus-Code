@@ -347,6 +347,9 @@ export interface IAdeSessionsService {
 	getSessionTitle?(resource: URI): string | undefined;
 	applyExternalTitleUpdate?(resource: URI, label: string, custom?: boolean): void;
 	syncTitles?(): void;
+	isSessionRunning?(resource: URI): boolean;
+	getSessionMeta?(resource: URI): IAdeEngineSession | undefined;
+	setPassiveStreaming?(resource: URI, streaming: boolean): void;
 	readonly onDidChangeSessionTitle?: Event<URI>;
 	readonly onDidRenameSession?: Event<{ resource: URI; label: string }>;
 	catalog(): Promise<IAdeEngineSession[]>;
@@ -407,6 +410,11 @@ export class AdeSessionsService implements IAdeSessionsService {
 	private titleRevision = 0;
 	private readonly titles = new Map<string, string>();
 	private readonly titleIsCustom = new Set<string>();
+	private readonly sessionMetaCache = new Map<string, IAdeEngineSession>();
+	private readonly runningResources = new Set<string>();
+	private readonly passiveStreamingResources = new Map<string, number>();
+	private static readonly MAX_SESSION_META_CACHE = 512;
+	private static readonly PASSIVE_STREAMING_STALE_MS = 10 * 60 * 1000;
 	private readonly activity = new Emitter<readonly IAdeEngineSession[]>();
 	readonly onDidUpdateActivity = this.activity.event;
 	private readonly enabledEnginesChanged = new Emitter<void>();
@@ -497,6 +505,56 @@ export class AdeSessionsService implements IAdeSessionsService {
 		return this.pendingTitles.get(key)?.label ?? this.titles.get(key);
 	}
 
+	getSessionMeta(resource: URI): IAdeEngineSession | undefined {
+		return this.sessionMetaCache.get(resource.toString());
+	}
+
+	setPassiveStreaming(resource: URI, streaming: boolean): void {
+		const key = resource.toString();
+		if (streaming) {
+			this.passiveStreamingResources.set(key, Date.now());
+		} else {
+			this.passiveStreamingResources.delete(key);
+		}
+	}
+
+	isSessionRunning(resource: URI): boolean {
+		const key = resource.toString();
+		if (this.runningResources.has(key)) {
+			return true;
+		}
+		const passiveTs = this.passiveStreamingResources.get(key);
+		if (passiveTs !== undefined) {
+			if (Date.now() - passiveTs < AdeSessionsService.PASSIVE_STREAMING_STALE_MS) {
+				return true;
+			}
+			this.passiveStreamingResources.delete(key);
+		}
+		return false;
+	}
+
+	private cacheSessionMeta(session: IAdeEngineSession): void {
+		const resource = URI.revive(session.resource);
+		const key = resource.toString();
+		const entry: IAdeEngineSession = {
+			engineId: session.engineId,
+			resource,
+			projectUri: URI.revive(session.projectUri),
+			label: session.label,
+			...(session.nativeId ? { nativeId: session.nativeId } : {}),
+			...(session.provisional ? { provisional: true } : {}),
+			...(session.customLabel ? { customLabel: true } : {}),
+			...(session.updated ? { updated: session.updated } : {}),
+		};
+		this.sessionMetaCache.delete(key);
+		this.sessionMetaCache.set(key, entry);
+		while (this.sessionMetaCache.size > AdeSessionsService.MAX_SESSION_META_CACHE) {
+			const oldest = this.sessionMetaCache.keys().next().value;
+			if (oldest === undefined) { break; }
+			this.sessionMetaCache.delete(oldest);
+		}
+	}
+
 	applyExternalTitleUpdate(resource: URI, label: string, custom = false): void {
 		const trimmed = label.trim();
 		if (!trimmed) { return; }
@@ -521,6 +579,7 @@ export class AdeSessionsService implements IAdeSessionsService {
 		if (!sessions?.length) { return; }
 		const changed: URI[] = [];
 		for (const session of sessions) {
+			this.cacheSessionMeta(session);
 			const trimmed = session.label?.trim();
 			if (!trimmed) { continue; }
 			const resource = URI.revive(session.resource);
@@ -944,6 +1003,10 @@ export class AdeSessionsService implements IAdeSessionsService {
 		const runningSessions = live.runningSessions?.filter(s => this.isEngineEnabled(s.engineId)).map(revive);
 		const waitingSessions = live.waitingSessions?.filter(s => this.isEngineEnabled(s.engineId)).map(revive);
 		const allLive = [...(runningSessions ?? []), ...(waitingSessions ?? [])];
+		this.runningResources.clear();
+		for (const res of live.runningResources ?? []) { this.runningResources.add(res); }
+		for (const res of live.waitingResources ?? []) { this.runningResources.add(res); }
+		for (const s of allLive) { this.runningResources.add(s.resource.toString()); }
 		this.ingestSessionTitles(allLive, revision);
 		this.activity.fire(allLive);
 		return { ...live, runningSessions, waitingSessions };
@@ -1076,6 +1139,9 @@ export class AdeSessionsService implements IAdeSessionsService {
 		this.titles.delete(deletedKey);
 		this.titleIsCustom.delete(deletedKey);
 		this.pendingTitles.delete(deletedKey);
+		this.sessionMetaCache.delete(deletedKey);
+		this.runningResources.delete(deletedKey);
+		this.passiveStreamingResources.delete(deletedKey);
 		this.deleted.fire(session.resource);
 		const matches = this.editors.getEditors(0 /* EditorsOrder.MOST_RECENTLY_ACTIVE */).filter(({ editor }) =>
 			sessionKey(editor) === session.resource.toString());

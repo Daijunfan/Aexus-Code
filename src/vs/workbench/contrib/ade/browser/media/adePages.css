@@ -30,6 +30,28 @@
 	padding-right: 5px;
 }
 
+.ade-page-tab-loading {
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	justify-content: center;
+	height: 100%;
+	gap: 8px;
+	color: var(--vscode-descriptionForeground);
+	font-size: 12.5px;
+}
+
+.ade-page-tab-resuming {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+}
+
+.ade-page-tab-resuming[hidden],
+.ade-page-retry[hidden] {
+	display: none;
+}
+
 .ade-page-retry {
 	display: block;
 	margin: 12px auto;

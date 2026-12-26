@@ -776,6 +776,14 @@ export class BrowserView extends Disposable {
 			this._view.setVisible(visible);
 		}
 
+		if (!this._view.webContents.isDestroyed()) {
+			this._view.webContents.setBackgroundThrottling(!visible);
+		}
+
+		if (!visible) {
+			this._lastScreenshot = undefined;
+		}
+
 		this._wantsVisibility = visible;
 		this._onDidChangeVisibility.fire({ visible });
 	}

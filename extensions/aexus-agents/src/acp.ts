@@ -36,6 +36,7 @@ import {
 	terminateRemotePersistentSessionsByPrefix,
 } from './cloudTransport';
 import { AgentChildIdentity, SHARED_PURE_SCOPE_KEY, stripAdeControlEnv } from './agentEnvIsolation';
+import { IdleSlotReaper, setBoundedMapEntry } from './lruCache';
 import { resolveAcpThinkingForModel, resolveAntigravityModelId } from './engineAdapterHelpers';
 import { applyHttpConfigurationToEnv, capture, createTurnInterimUsageTracker, createTurnWorkReporter, emitThinkingProgress, EngineRuntime, EngineRuntimeCapabilities, EngineSendOptions, EngineTurnTokenUsage, findExecutable, getConfiguredEngineTurnTimeoutMs, HistoryEntry, type OpenHistory, isAutonomousModeEnabled, JsonLineClient, mergeCliPath, NativeSession, normalizeProviderTokenUsage, prepareAgentChildEnv, prepareRemoteAgentChildEnv, raceWithCancellation, readJsonOutput, RpcPacket, shouldPreserveSessionId, withTimeout, verifyNativeHistoryFile } from './runtime';
 
@@ -132,12 +133,17 @@ function extractAcpText(update: AcpSessionUpdate): string {
 	return '';
 }
 
+const ACP_IDLE_LOCAL_TTL_MS = 3 * 60_000;
+const ACP_IDLE_REMOTE_TTL_MS = 2 * 60_000;
+const ACP_HIBERNATE_IDLE_TTL_MS = 45_000;
+
 interface AcpClientSlot {
 	client?: JsonLineClient;
 	ready?: Promise<JsonLineClient>;
 	readonly openSessions: Set<string>;
 	readonly loadingSessions: Set<string>;
 	readonly handledRequestIds: Set<string | number>;
+	activeTurns: number;
 }
 
 export abstract class AcpRuntime implements EngineRuntime {
@@ -145,6 +151,7 @@ export abstract class AcpRuntime implements EngineRuntime {
 	abstract readonly name: string;
 
 	protected readonly clientPool = new Map<string, AcpClientSlot>();
+	private readonly slotReaper = new IdleSlotReaper<string>();
 	protected readonly sessionScopeKeys = new Map<string, string>();
 	protected agentCapabilities: AcpCapabilities | undefined;
 	protected readonly knownSessions = new Map<string, NativeSession>();
@@ -374,6 +381,28 @@ export abstract class AcpRuntime implements EngineRuntime {
 		return undefined;
 	}
 
+	protected touchSlotIdle(scopeKey: string, ttlMs?: number): void {
+		const effectiveTtl = ttlMs ?? (this.remoteTarget ? ACP_IDLE_REMOTE_TTL_MS : ACP_IDLE_LOCAL_TTL_MS);
+		this.slotReaper.touch(
+			scopeKey,
+			effectiveTtl,
+			() => {
+				const current = this.clientPool.get(scopeKey);
+				return Boolean(current && current.activeTurns === 0 && current.loadingSessions.size === 0);
+			},
+			() => {
+				const current = this.clientPool.get(scopeKey);
+				if (!current || current.activeTurns > 0 || current.loadingSessions.size > 0) { return; }
+				this.clientPool.delete(scopeKey);
+				current.client?.dispose();
+				current.client = undefined;
+				current.ready = undefined;
+				current.openSessions.clear();
+				current.loadingSessions.clear();
+			},
+		);
+	}
+
 	protected ensureClientSlot(scopeKey = SHARED_PURE_SCOPE_KEY, identity?: AgentChildIdentity, cwd?: string, persistentOwnerId?: string): Promise<{ readonly slot: AcpClientSlot; readonly client: JsonLineClient }> {
 		if (scopeKey !== SHARED_PURE_SCOPE_KEY && identity) {
 			this.scopeIdentities.set(scopeKey, { identity, cwd, persistentOwnerId });
@@ -386,13 +415,16 @@ export abstract class AcpRuntime implements EngineRuntime {
 		let slot = this.clientPool.get(scopeKey);
 		if (slot?.ready && (!slot.client || !slot.client.isClosed)) {
 			const existingSlot = slot;
+			this.touchSlotIdle(scopeKey);
 			return slot.ready.then(client => ({ slot: existingSlot, client }));
 		}
+		this.slotReaper.cancel(scopeKey);
 		slot?.client?.dispose();
 		slot = {
 			openSessions: new Set<string>(),
 			loadingSessions: new Set<string>(),
 			handledRequestIds: new Set<string | number>(),
+			activeTurns: 0,
 		};
 		this.clientPool.set(scopeKey, slot);
 		const currentSlot = slot;
@@ -471,7 +503,10 @@ export abstract class AcpRuntime implements EngineRuntime {
 				this.clientPool.delete(scopeKey);
 			}
 		});
-		return currentSlot.ready.then(client => ({ slot: currentSlot, client }));
+		return currentSlot.ready.then(client => {
+			this.touchSlotIdle(scopeKey);
+			return { slot: currentSlot, client };
+		});
 	}
 
 	protected ensureClient(scopeKey = SHARED_PURE_SCOPE_KEY, identity?: AgentChildIdentity, cwd?: string): Promise<JsonLineClient> {
@@ -603,7 +638,7 @@ export abstract class AcpRuntime implements EngineRuntime {
 		const scopeKey = this.resolveLiveScopeKey(session);
 		const identity: AgentChildIdentity = { sessionId: session.id };
 		await this.retireStaleSessionSlot(session.id, scopeKey);
-		if (!session.unmaterialized || shouldPreserveSessionId(session) || token?.isCancellationRequested) {
+		if (!session.unmaterialized || session.preserveSessionId === true || token?.isCancellationRequested) {
 			return;
 		}
 		const persistentOwnerId = session.id;
@@ -1417,6 +1452,8 @@ export abstract class AcpRuntime implements EngineRuntime {
 			const effectiveTimeoutMs = options?.timeoutMs ?? getConfiguredEngineTurnTimeoutMs();
 			const onAbort = () => sendCancelNotification();
 			options?.abortSignal?.addEventListener('abort', onAbort, { once: true });
+			slot.activeTurns++;
+			this.slotReaper.cancel(scopeKey);
 			try {
 				const promptStartedAt = Date.now();
 				promptDispatched = true;
@@ -1454,6 +1491,10 @@ export abstract class AcpRuntime implements EngineRuntime {
 				throw err;
 			} finally {
 				options?.abortSignal?.removeEventListener('abort', onAbort);
+				slot.activeTurns = Math.max(0, slot.activeTurns - 1);
+				if (slot.activeTurns === 0 && this.clientPool.get(scopeKey) === slot) {
+					this.touchSlotIdle(scopeKey);
+				}
 			}
 		} finally {
 			listener.dispose();
@@ -1464,7 +1505,27 @@ export abstract class AcpRuntime implements EngineRuntime {
 	abstract history(session: NativeSession, token: vscode.CancellationToken): Promise<HistoryEntry[]>;
 	abstract delete(session: NativeSession, token: vscode.CancellationToken): Promise<void>;
 
+	hibernateSession(nativeId: string): void {
+		const scopeKey = this.sessionScopeKeys.get(nativeId);
+		const slot = scopeKey ? this.clientPool.get(scopeKey) : undefined;
+		if (slot && (slot.activeTurns > 0 || slot.loadingSessions.has(nativeId))) {
+			return;
+		}
+		if (slot) {
+			slot.openSessions.delete(nativeId);
+			if (slot.activeTurns === 0 && slot.openSessions.size === 0 && slot.loadingSessions.size === 0 && scopeKey) {
+				this.touchSlotIdle(scopeKey, ACP_HIBERNATE_IDLE_TTL_MS);
+			}
+		}
+		this.sessionScopeKeys.delete(nativeId);
+		this.knownSessions.delete(nativeId);
+		this.probedSessionTimestamps.delete(nativeId);
+		this.lastTurnUsageBySession.delete(nativeId);
+		this.lastRawSessionUsageBySession.delete(nativeId);
+	}
+
 	dispose(): void {
+		this.slotReaper.clear();
 		this.changed.dispose();
 		for (const slot of this.clientPool.values()) {
 			slot.client?.dispose();
@@ -1474,8 +1535,10 @@ export abstract class AcpRuntime implements EngineRuntime {
 			slot.loadingSessions.clear();
 		}
 		this.clientPool.clear();
+		this.knownSessions.clear();
 		this.sessionScopeKeys.clear();
 		this.scopeIdentities.clear();
+		this.probedSessionTimestamps.clear();
 		this.lastTurnUsageBySession.clear();
 		this.lastRawSessionUsageBySession.clear();
 	}
@@ -2264,9 +2327,11 @@ export class AntigravityRuntime extends AcpRuntime {
 
 	override async getRuntimeCapabilities(cwd: string, session?: NativeSession): Promise<EngineRuntimeCapabilities> {
 		await this.fetchCliModels();
-		// The CLI table lists variants, but only ACP session/new reports the active defaults.
-		if (this.cachedModels.length === 0 || (!this.cachedDefaultModel && (!session || session.unmaterialized))) {
-			await this.probeRuntimeCapabilities(cwd, session);
+		// Avoid cold-booting `agy acp` during passive capability refresh when CLI models are already known.
+		if (this.cachedModels.length === 0 || (!this.cachedDefaultModel && (Boolean(this.client) || Boolean(session?.unmaterialized)))) {
+			if (Boolean(session) || Boolean(this.client) || this.cachedModels.length === 0) {
+				await this.probeRuntimeCapabilities(cwd, session);
+			}
 		}
 		return this.snapshotRuntimeCapabilities();
 	}
@@ -2390,8 +2455,19 @@ export class AntigravityRuntime extends AcpRuntime {
 					}
 					rows = row ? [row] : [];
 				} else if (indexed) {
-					const { stdout } = await execFile(await this.resolveSqliteExecutable(), ['-cmd', '.timeout 3000', '-json', dbPath, query], { windowsHide: true, env: stripAdeControlEnv(process.env), timeout: 10_000, maxBuffer: 16 * 1024 * 1024 });
-					rows = JSON.parse(stdout.trim() || '[]');
+					const sqlite = process.getBuiltinModule?.('node:sqlite');
+					if (sqlite) {
+						const db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
+						try {
+							try { db.exec?.('PRAGMA busy_timeout = 3000;'); } catch { /* ignore */ }
+							rows = db.prepare(query).all() as unknown as AgySummaryRow[];
+						} finally {
+							db.close();
+						}
+					} else {
+						const { stdout } = await execFile(await this.resolveSqliteExecutable(), ['-cmd', '.timeout 3000', '-json', dbPath, query], { windowsHide: true, env: stripAdeControlEnv(process.env), timeout: 10_000, maxBuffer: 16 * 1024 * 1024 });
+						rows = JSON.parse(stdout.trim() || '[]');
+					}
 				} else { continue; }
 				readAnyDb ||= indexed;
 				const annotationFiles = new Set(await fs.readdir(path.join(home, 'annotations')).catch(() => []));
@@ -2416,7 +2492,7 @@ export class AntigravityRuntime extends AcpRuntime {
 						...(nativeId && { appDataDir }),
 						...(row.parent_conversation_id && { parentId: row.parent_conversation_id, readOnly: true }),
 					};
-					this.knownSessions.set(session.id, session);
+					setBoundedMapEntry(this.knownSessions, session.id, session, 512);
 					if (nativeId) { return [session]; }
 					result.push(session);
 				}

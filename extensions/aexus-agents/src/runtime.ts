@@ -108,8 +108,14 @@ export interface NativeSession {
 	preserveSessionId?: boolean;
 }
 
-export function shouldPreserveSessionId(session: Pick<NativeSession, 'preserveSessionId' | 'attachedProjectUri' | 'appDataDir'> | Record<string, unknown>): boolean {
-	return session.preserveSessionId === true || Boolean(session.attachedProjectUri) || session.appDataDir === 'antigravity-cli';
+export function shouldPreserveSessionId(session: Pick<NativeSession, 'preserveSessionId' | 'attachedProjectUri' | 'appDataDir' | 'unmaterialized'> | Record<string, unknown>): boolean {
+	if (session.preserveSessionId === true) {
+		return true;
+	}
+	if (session.unmaterialized === true) {
+		return false;
+	}
+	return Boolean(session.attachedProjectUri) || session.appDataDir === 'antigravity-cli';
 }
 
 /** Reject stale or redirected file hints before touching an engine's native history. */
@@ -227,6 +233,7 @@ export interface EngineRuntime extends vscode.Disposable {
 	children?(session: NativeSession, token: vscode.CancellationToken): Promise<NativeSession[]>;
 	create(cwd: string): Promise<NativeSession>;
 	prepareSession?(session: NativeSession, options?: EngineSendOptions, token?: vscode.CancellationToken): Promise<void>;
+	hibernateSession?(nativeId: string): void;
 	history(session: NativeSession, token: vscode.CancellationToken, open?: OpenHistory): Promise<HistoryEntry[]>;
 	send(session: NativeSession, text: string, stream: vscode.ChatResponseStream, token: vscode.CancellationToken, options?: EngineSendOptions): Promise<void>;
 	reattachIfRunning?(session: NativeSession, stream: vscode.ChatResponseStream, token: vscode.CancellationToken, options?: EngineSendOptions): Promise<'reattached' | 'not_running'>;
@@ -832,7 +839,32 @@ export async function capture(executable: string, args: readonly string[], token
 	if (remoteTarget) {
 		return captureRemoteEngine(remoteTarget, executable, args, token, cwd, env);
 	}
-	const child = spawnEngine(executable, args, cwd, env);
+	let child: cp.ChildProcessWithoutNullStreams;
+	if (process.platform === 'win32') {
+		child = spawnEngine(executable, args, cwd, env);
+	} else {
+		const mergedEnv = stripAdeControlEnv(env ?? process.env);
+		let existingPath: string | undefined;
+		for (const key of Object.keys(mergedEnv)) {
+			if (key.toLowerCase() === 'path') {
+				if (existingPath === undefined && typeof mergedEnv[key] === 'string') {
+					existingPath = mergedEnv[key];
+				}
+				delete mergedEnv[key];
+			}
+		}
+		mergedEnv.PATH = mergeCliPath(existingPath, undefined);
+		applyHttpConfigurationToEnv(mergedEnv, env);
+		child = cp.spawn(executable, [...args], {
+			cwd: cwd ?? os.homedir(),
+			env: mergedEnv,
+			windowsHide: true,
+			detached: true,
+			stdio: ['pipe', 'pipe', 'pipe'],
+		}) as cp.ChildProcessWithoutNullStreams;
+		child.stdin.on('error', () => { /* handled by child close/error */ });
+		registerSpawnedEngineChildForTracking(child);
+	}
 	const MAX_CAPTURE_BYTES = 16 * 1024 * 1024;
 	const chunks: Buffer[] = [];
 	let outputBytes = 0;
@@ -856,7 +888,24 @@ export async function capture(executable: string, args: readonly string[], token
 		outputBytes += buf.byteLength;
 	});
 	child.stderr.on('data', data => error = (error + String(data)).slice(-8000));
-	const cancellation = token.onCancellationRequested(() => stopEngineWithFallback(child, 'SIGTERM', 1500));
+	const stopCapturedChild = () => {
+		if (process.platform !== 'win32' && child.pid && child.exitCode === null && child.signalCode === null) {
+			try { process.kill(-child.pid, 'SIGTERM'); } catch {
+				try { child.kill('SIGTERM'); } catch { /* ignore */ }
+			}
+			const timer = setTimeout(() => {
+				if (child.pid && child.exitCode === null && child.signalCode === null) {
+					try { process.kill(-child.pid, 'SIGKILL'); } catch {
+						try { child.kill('SIGKILL'); } catch { /* ignore */ }
+					}
+				}
+			}, 1500);
+			timer.unref?.();
+			return;
+		}
+		stopEngineWithFallback(child, 'SIGTERM', 1500);
+	};
+	const cancellation = token.onCancellationRequested(stopCapturedChild);
 	child.stdin.end();
 	try {
 		await new Promise<void>((resolve, reject) => {

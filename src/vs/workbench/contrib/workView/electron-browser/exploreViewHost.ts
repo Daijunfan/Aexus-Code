@@ -10,8 +10,9 @@ import { StandardKeyboardEvent } from '../../../../base/browser/keyboardEvent.js
 import { hideOverlaysIn } from '../../../../base/browser/overlayLayoutElement.js';
 import { mainWindow } from '../../../../base/browser/window.js';
 import { toErrorMessage } from '../../../../base/common/errorMessage.js';
+import { RunOnceScheduler } from '../../../../base/common/async.js';
 import { KeyCode, KeyMod } from '../../../../base/common/keyCodes.js';
-import { Disposable, MutableDisposable, toDisposable } from '../../../../base/common/lifecycle.js';
+import { Disposable, DisposableStore, MutableDisposable, toDisposable } from '../../../../base/common/lifecycle.js';
 import { URI } from '../../../../base/common/uri.js';
 import { localize } from '../../../../nls.js';
 import { PermissionCategory } from '../../../../platform/browserView/common/browserPermissions.js';
@@ -30,6 +31,8 @@ import { workViewGlobalCommands } from '../../../services/workView/common/workVi
 import { IBrowserViewModel, IBrowserViewWorkbenchService } from '../../browserView/common/browserView.js';
 import { WebContentsViewHost } from '../../browserView/electron-browser/webContentsViewHost.js';
 
+const EXPLORE_IDLE_HIBERNATE_MS = 5 * 60 * 1000;
+
 export class ExploreViewHost extends Disposable {
 	private readonly container = $('.aexus-explore-view.browser-root', { tabindex: -1 });
 	private readonly message = $('span', { role: 'status' });
@@ -37,6 +40,8 @@ export class ExploreViewHost extends Disposable {
 	private readonly status = $('.aexus-explore-status', {}, this.message, this.retry);
 	private readonly host: WebContentsViewHost;
 	private readonly coveredViews = this._register(new MutableDisposable());
+	private readonly modelDisposables = this._register(new DisposableStore());
+	private readonly hibernateTimer = this._register(new RunOnceScheduler(() => this.hibernate(), EXPLORE_IDLE_HIBERNATE_MS));
 	private model?: IBrowserViewModel;
 	private origin?: string;
 	private active = false;
@@ -126,12 +131,37 @@ export class ExploreViewHost extends Disposable {
 		this.active = active;
 		this.layoutService.mainContainer.classList.toggle('aexus-explore-mode-active', active);
 		this.container.style.display = active ? '' : 'none';
+		if (active) {
+			this.hibernateTimer.cancel();
+			if (!this.model && !this.loading) {
+				void this.connect(false);
+			}
+		} else {
+			this.hibernateTimer.schedule();
+		}
 		this.updateVisibility();
 		if (active) {
 			this.container.focus();
 		} else {
 			this.coveredViews.clear();
 		}
+	}
+
+	private hibernate(): void {
+		if (this.active || this.closing) {
+			return;
+		}
+		this.hibernateTimer.cancel();
+		this.statusVersion++;
+		this.origin = undefined;
+		this.targetOrigin = undefined;
+		this.ready = false;
+		this.host.setModel(undefined);
+		this.modelDisposables.clear();
+		this.model = undefined;
+		this.status.hidden = false;
+		this.retry.disabled = false;
+		void this.tunnel.shutdown().catch(() => undefined);
 	}
 
 	private updateVisibility(): void {
@@ -265,15 +295,16 @@ export class ExploreViewHost extends Disposable {
 	}
 
 	private attach(model: IBrowserViewModel): void {
-		this.model = this._register(model);
+		this.modelDisposables.clear();
+		this.model = this.modelDisposables.add(model);
 		this.host.setModel(model);
-		this._register(model.onDidRequestOpenExternal(url => {
+		this.modelDisposables.add(model.onDidRequestOpenExternal(url => {
 			const uri = URI.parse(url);
 			if (uri.scheme === 'https' || uri.scheme === 'http') {
 				void this.opener.open(uri, { openExternal: true });
 			}
 		}));
-		this._register(model.onDidRequestPermission(({ origin, category, device }) => {
+		this.modelDisposables.add(model.onDidRequestPermission(({ origin, category, device }) => {
 			if (device) {
 				void model.selectDevice(device.requestId, null);
 				return;
@@ -281,9 +312,9 @@ export class ExploreViewHost extends Disposable {
 			const allow = origin === this.origin && category === PermissionCategory.Clipboard;
 			void model.setPermissions(origin, [{ category, state: allow ? 'allow' : 'deny' }]);
 		}));
-		this._register(model.onDidChangeVisibility(() => this.sync()));
-		this._register(model.onDidNavigate(() => this.sync()));
-		this._register(model.onDidChangeLoadingState(({ loading, error }) => {
+		this.modelDisposables.add(model.onDidChangeVisibility(() => this.sync()));
+		this.modelDisposables.add(model.onDidNavigate(() => this.sync()));
+		this.modelDisposables.add(model.onDidChangeLoadingState(({ loading, error }) => {
 			if (error) {
 				this.origin = undefined;
 				this.ready = false;

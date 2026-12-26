@@ -11,8 +11,37 @@ const { createHash, randomBytes } = require('node:crypto');
 const { createServer } = require('node:net');
 const { createInterface } = require('node:readline');
 const { join } = require('node:path');
+const http = require('node:http');
+const fs = require('node:fs');
 
-const IDLE_HOST_TTL_MS = 60 * 60 * 1000;
+const IDLE_HOST_TTL_MS = 3 * 60 * 1000;
+const cachedWebviewAssets = new Map();
+
+function isLocalSpawnPressureError(error) {
+	if (!error) { return false; }
+	const code = typeof error === 'object' ? error.code : undefined;
+	if (code === 'EAGAIN' || code === 'ENOMEM' || code === 'EMFILE' || code === 'ENFILE') { return true; }
+	const msg = error instanceof Error ? error.message : String(error);
+	return /\b(?:EAGAIN|ENOMEM|EMFILE|ENFILE)\b|cannot allocate memory|resource temporarily unavailable/i.test(msg);
+}
+
+function getWebviewAssets(root) {
+	let assets = cachedWebviewAssets.get(root);
+	if (!assets) {
+		assets = new Map(['index.html', 'service-worker.js', 'fake.html'].map(name =>
+			['/' + name, fs.readFileSync(join(root, 'out/vs/workbench/contrib/webview/browser/pre', name))]));
+		cachedWebviewAssets.set(root, assets);
+	}
+	return assets;
+}
+
+function cancelPortForward(remote, localPort, remotePort) {
+	if (!remote?.socket || !localPort || !remotePort) { return; }
+	try {
+		execFile(remote.ssh, ['-S', remote.socket, '-O', 'cancel', '-L', `127.0.0.1:${localPort}:127.0.0.1:${remotePort}`, '--', remote.alias],
+			{ windowsHide: true, timeout: 3000 }, () => {});
+	} catch { /* ignore */ }
+}
 
 async function freePort(preferred) {
 	const tryBind = port => new Promise((resolve, reject) => {
@@ -61,8 +90,6 @@ function shutdownRemote(remote) {
 	}, 1500).unref?.();
 }
 
-const http = require('node:http');
-const fs = require('node:fs');
 // Use the existing SSH connection. Only loopback HTTP services requested
 // by this workbench's asExternalUri resolver are forwarded.
 function probeHttpTunnel(port, timeoutMs = 5000) {
@@ -120,10 +147,9 @@ async function forwardUnixSocket(ssh, ctlSocket, alias, preferredPort, remoteSoc
 	}
 }
 
-function startAssets(root, host, handle) {
+function startAssets(root, host, handle, leasePorts) {
 	const scopes = new Set();
-	const assets = new Map(['index.html', 'service-worker.js', 'fake.html'].map(name =>
-		['/' + name, fs.readFileSync(join(root, 'out/vs/workbench/contrib/webview/browser/pre', name))]));
+	const assets = getWebviewAssets(root);
 	const server = http.createServer(async (req, res) => {
 		const hostOpenMatch = /^\/(open-in-host|open-fork)\/([a-f0-9-]+)$/.exec(req.url);
 		if (hostOpenMatch) {
@@ -278,10 +304,21 @@ if (files[0] && now - files[0].mtime < 12000) console.log(files[0].id);
 				const origin = `http://127.0.0.1:${remote.port}`;
 				if (req.headers.origin !== origin) { res.writeHead(403).end(); return; }
 				res.setHeader('Access-Control-Allow-Origin', origin);
-				if (!host.ports.has(port)) { host.ports.set(port, forward(remote, port)); }
-				res.end(String(await host.ports.get(port)));
+				let entry = host.ports.get(port);
+				if (!entry) {
+					entry = { promise: forward(remote, port), refs: new Set() };
+					host.ports.set(port, entry);
+				}
+				entry.refs.add(handle);
+				leasePorts.add(port);
+				res.end(String(await entry.promise));
 			} catch {
-				host.ports.delete(port);
+				const entry = host.ports.get(port);
+				if (entry) {
+					entry.refs.delete(handle);
+					if (entry.refs.size === 0) { host.ports.delete(port); }
+				}
+				leasePorts.delete(port);
 				res.writeHead(502).end();
 			}
 			return;
@@ -404,7 +441,7 @@ cat >/dev/null`;
 			} catch { /* ignore */ }
 			try { fs.unlinkSync(socket); } catch { /* ignore */ }
 		};
-		const fail = (overrideReason) => {
+		const fail = (overrideReason, errorCode) => {
 			if (settled) { return; }
 			settled = true;
 			clearTimeout(timeout);
@@ -413,13 +450,15 @@ cat >/dev/null`;
 			const reason = detail
 				? `Cannot start the Aexus remote extension host on ${alias}: ${detail}`
 				: `Cannot start the Aexus remote extension host on ${alias}. Check SSH and the remote server installation.`;
-			reject(vscode.RemoteAuthorityResolverError.NotAvailable(reason));
+			const err = vscode.RemoteAuthorityResolverError.NotAvailable(reason);
+			if (errorCode) { err.code = errorCode; }
+			reject(err);
 		};
 		const timeout = setTimeout(() => fail(), 30000);
 		child.stderr.on('data', chunk => {
 			if (stderrText.length < 2048) { stderrText += String(chunk); }
 		});
-		child.once('error', () => fail());
+		child.once('error', err => fail(err?.message || String(err), err?.code));
 		child.once('exit', () => {
 			try { fs.unlinkSync(socket); } catch { /* ignore */ }
 			fail();
@@ -473,7 +512,7 @@ async function connect(alias, inline, preResolvedTarget) {
 			} catch (error) {
 				lastError = error;
 				const msg = error instanceof Error ? error.message : String(error);
-				if (attempt === 0 && !/not installed|permission denied|publickey|windows|unknown ssh/i.test(msg)) {
+				if (attempt === 0 && !isLocalSpawnPressureError(error) && !/not installed|permission denied|publickey|windows|unknown ssh/i.test(msg)) {
 					continue;
 				}
 				throw error;
@@ -544,9 +583,23 @@ exports.activate = function (context) {
 	const release = handle => {
 		const lease = leases.get(handle);
 		if (!lease) { return; }
-		const { host, assets } = lease;
+		const { host, assets, ports } = lease;
 		assets.then(server => server.close(), () => {});
 		leases.delete(handle);
+		if (ports && ports.size > 0) {
+			for (const remotePort of ports) {
+				const entry = host.ports.get(remotePort);
+				if (!entry) { continue; }
+				entry.refs.delete(handle);
+				if (entry.refs.size === 0) {
+					host.ports.delete(remotePort);
+					Promise.all([host.ready, entry.promise]).then(([remote, localPort]) => {
+						if (!host.dead) { cancelPortForward(remote, localPort, remotePort); }
+					}, () => {});
+				}
+			}
+			ports.clear();
+		}
 		if (host.dead) {
 			host.users = Math.max(0, host.users - 1);
 			disposeHost(host);
@@ -641,8 +694,9 @@ exports.activate = function (context) {
 			}
 		}
 		host.users++;
-		const assets = startAssets(vscode.env.appRoot, host, handle);
-		leases.set(handle, { host, assets });
+		const leasePorts = new Set();
+		const assets = startAssets(vscode.env.appRoot, host, handle, leasePorts);
+		leases.set(handle, { host, assets, ports: leasePorts });
 		try {
 			const [remote, local] = await Promise.all([host.ready, assets]);
 			host.readyResolved = true;

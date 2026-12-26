@@ -206,11 +206,11 @@ export class WebContentsViewHost extends Disposable {
 		if (restartScreenshot) {
 			this._screenshotSequence++;
 		}
-		if (this._model?.error) {
+		if (this._model?.error || !this._editorVisible) {
 			this._screenshotHandle.clear();
 			this._setBackgroundImage(undefined);
 		}
-		const placeholderActive = !!this._model?.url && !this._model.error;
+		const placeholderActive = this._editorVisible && !!this._model?.url && !this._model.error;
 		this._placeholderScreenshot.style.display = placeholderActive ? '' : 'none';
 		const pauseActive = !!this._model?.url && this._editorVisible && this._overlayObscured;
 		this._overlayPauseElement.classList.toggle('visible', pauseActive);
@@ -231,7 +231,12 @@ export class WebContentsViewHost extends Disposable {
 				this.tryFocus();
 			}
 		} else {
-			void this._captureScreenshot();
+			if (this._editorVisible && this._overlayObscured) {
+				void this._captureScreenshot();
+			} else {
+				this._screenshotHandle.clear();
+				this._setBackgroundImage(undefined);
+			}
 			if (hideImmediately) {
 				void this._model.setVisible(false);
 				return;

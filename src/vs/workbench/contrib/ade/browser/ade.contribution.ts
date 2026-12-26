@@ -126,6 +126,12 @@ import { IEditorGroup, IEditorGroupsService } from '../../../services/editor/com
 import { IEditorService } from '../../../services/editor/common/editorService.js';
 import { AdeSessionsService, borrowSingletonSessionEditor, findSessionInGroups, IAdeEngineSession, IAdeSessionsService, isGroupOnCurrentPage, isSingletonSessionEditor, openAgentSessionInEditor, sessionKey } from './adeSessionsService.js';
 import { AdeNativeSessionBinder } from './adeNativeSessionBinder.js';
+import {
+	ADE_MEMORY_MAX_CHAT_MODELS_CONFIG_KEY,
+	ADE_MEMORY_MAX_REMOTE_VIEWS_CONFIG_KEY,
+	ADE_MEMORY_MAX_WEBVIEWS_CONFIG_KEY,
+	AdeSessionHibernationService,
+} from './adeSessionHibernation.js';
 import { registerAdeInspectorMultiDiffContributions } from './adeProjectMultiDiffSourceResolver.js';
 import { registerAdeTelemetryHudContribution } from './adeTelemetryHudContribution.js';
 
@@ -404,6 +410,7 @@ export class AdeAutonomousModeStatusContribution extends Disposable implements I
 registerWorkbenchContribution2(AdeCloudHostWorkbenchContribution.ID, AdeCloudHostWorkbenchContribution, WorkbenchPhase.BlockRestore);
 registerWorkbenchContribution2(AdeEditorContribution.ID, AdeEditorContribution, WorkbenchPhase.AfterRestored);
 registerWorkbenchContribution2(AdeNativeSessionBinder.ID, AdeNativeSessionBinder, WorkbenchPhase.AfterRestored);
+registerWorkbenchContribution2(AdeSessionHibernationService.ID, AdeSessionHibernationService, WorkbenchPhase.AfterRestored);
 registerWorkbenchContribution2(AdeAutonomousModeStatusContribution.ID, AdeAutonomousModeStatusContribution, WorkbenchPhase.AfterRestored);
 
 // Wire ADE Multi-Diff & Telemetry HUD contributions
@@ -517,6 +524,30 @@ Registry.as<IConfigurationRegistry>(ConfigurationExtensions.Configuration).regis
 			default: [...DEFAULT_ENABLED_ADE_ENGINES],
 			scope: ConfigurationScope.APPLICATION,
 			description: localize('adeEnabledEnginesDesc', "Coding Agent engines enabled in Aexus Code sidebars, pickers, and session lists. Use 'Aexus: Manage Engines...' to add or remove engines anytime."),
+		},
+		[ADE_MEMORY_MAX_REMOTE_VIEWS_CONFIG_KEY]: {
+			type: 'number',
+			default: 2,
+			minimum: 0,
+			maximum: 16,
+			scope: ConfigurationScope.APPLICATION,
+			description: localize('adeMemoryMaxRemoteViewsDesc', "Maximum number of inactive background remote session views kept resident in memory before automatic LRU hibernation."),
+		},
+		[ADE_MEMORY_MAX_WEBVIEWS_CONFIG_KEY]: {
+			type: 'number',
+			default: 4,
+			minimum: 0,
+			maximum: 32,
+			scope: ConfigurationScope.APPLICATION,
+			description: localize('adeMemoryMaxWebviewsDesc', "Maximum number of inactive background native agent webview tabs kept resident in memory before automatic LRU hibernation."),
+		},
+		[ADE_MEMORY_MAX_CHAT_MODELS_CONFIG_KEY]: {
+			type: 'number',
+			default: 6,
+			minimum: 0,
+			maximum: 32,
+			scope: ConfigurationScope.APPLICATION,
+			description: localize('adeMemoryMaxChatModelsDesc', "Maximum number of inactive background chat session models kept resident in memory before automatic LRU hibernation."),
 		},
 	},
 });

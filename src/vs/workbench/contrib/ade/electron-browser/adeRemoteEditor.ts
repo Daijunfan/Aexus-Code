@@ -35,10 +35,11 @@ import { IEditorService } from '../../../services/editor/common/editorService.js
 import { IBrowserViewModel, IBrowserViewWorkbenchService } from '../../browserView/common/browserView.js';
 import { focusWebContentsViewContainer, WebContentsViewHost } from '../../browserView/electron-browser/webContentsViewHost.js';
 import { markExplicitBuiltInChatFallback } from '../browser/adeNativeEditor.js';
+import { registerWarmRemoteViewEvictor } from '../browser/adeSessionHibernation.js';
 import { IAdeSessionsService, isGroupOnCurrentPage } from '../browser/adeSessionsService.js';
 
-const WARM_REMOTE_VIEW_TTL_MS = 30 * 60 * 1000;
-const MAX_WARM_REMOTE_VIEWS = 12;
+const WARM_REMOTE_VIEW_TTL_MS = 2 * 60 * 1000;
+const MAX_WARM_REMOTE_VIEWS = 2;
 const LIVENESS_CHECK_MIN_INTERVAL_MS = 30 * 1000;
 const MAX_CONSECUTIVE_LIVENESS_FAILURES = 2;
 
@@ -94,6 +95,18 @@ class RemoteAgentView extends Disposable {
 			return undefined;
 		}
 		return this.resolvedModel;
+	}
+
+	get hasLiveModel(): boolean {
+		return Boolean(this.model || this.resolvedModel);
+	}
+
+	hibernate(): boolean {
+		if (this.activeOwner || (!this.model && !this.resolvedModel)) {
+			return false;
+		}
+		this.resetConnection();
+		return true;
 	}
 
 	async verifyAlive(force = false): Promise<boolean> {
@@ -257,6 +270,16 @@ function evictWarmRemoteView(key: string): void {
 	entry.ref.dispose();
 }
 
+export function evictAllWarmRemoteViews(): number {
+	const keys = [...warmRemoteViews.keys()];
+	for (const key of keys) {
+		evictWarmRemoteView(key);
+	}
+	return keys.length;
+}
+
+registerWarmRemoteViewEvictor(evictAllWarmRemoteViews);
+
 function parkWarmRemoteView(key: string, request: URI, instantiation: IInstantiationService): void {
 	evictWarmRemoteView(key);
 	const ref = remoteViews.acquire(key, request, instantiation);
@@ -274,34 +297,6 @@ const prewarmedRemoteHosts = new Set<string>();
 function clearRemoteHostPrewarm(alias: string): void {
 	const key = alias.trim().toLowerCase();
 	if (key) { prewarmedRemoteHosts.delete(key); }
-}
-
-function scheduleRemoteHostPrewarm(alias: string, commands: ICommandService): void {
-	const key = alias.trim().toLowerCase();
-	if (!key || prewarmedRemoteHosts.has(key)) { return; }
-	prewarmedRemoteHosts.add(key);
-	setTimeout(() => {
-		void (async () => {
-			let canonicalKey = key;
-			try {
-				const ctx = await commands.executeCommand<{ readonly alias?: string } | undefined>('aexus.ade.getCloudHostSshContext', alias).catch(() => undefined);
-				const canonical = ctx?.alias?.trim() || alias.trim();
-				canonicalKey = canonical.toLowerCase();
-				if (canonicalKey && canonicalKey !== key) {
-					if (prewarmedRemoteHosts.has(canonicalKey)) { return; }
-					prewarmedRemoteHosts.add(canonicalKey);
-				}
-				const ok = await commands.executeCommand<boolean | undefined>('_aexus.prewarmRemoteHost', canonical);
-				if (ok === false) {
-					prewarmedRemoteHosts.delete(key);
-					if (canonicalKey) { prewarmedRemoteHosts.delete(canonicalKey); }
-				}
-			} catch {
-				prewarmedRemoteHosts.delete(key);
-				if (canonicalKey) { prewarmedRemoteHosts.delete(canonicalKey); }
-			}
-		})();
-	}, 0);
 }
 
 export class RemoteAgentInput extends EditorInput {
@@ -364,6 +359,15 @@ export class RemoteAgentInput extends EditorInput {
 
 	getConnectedModel(): IBrowserViewModel | undefined {
 		return this.view.object.getConnectedModel();
+	}
+
+	get hasLiveView(): boolean {
+		return this.view.object.hasLiveModel;
+	}
+
+	hibernate(): boolean {
+		evictWarmRemoteView(this.viewKey);
+		return this.view.object.hibernate();
 	}
 
 	verifyAlive(force = false): Promise<boolean> {
@@ -778,8 +782,6 @@ class RemoteAgentSerializer implements IEditorSerializer {
 		const data = JSON.parse(value);
 		const request = URI.revive(data.request);
 		if (request?.scheme !== 'aexus-native' || !request.authority.startsWith('aexus+')) { return; }
-		const alias = request.authority.slice('aexus+'.length);
-		instantiation.invokeFunction(accessor => scheduleRemoteHostPrewarm(alias, accessor.get(ICommandService)));
 		return instantiation.createInstance(RemoteAgentInput, request, URI.revive(data.session), data.label, data.draftId);
 	}
 }

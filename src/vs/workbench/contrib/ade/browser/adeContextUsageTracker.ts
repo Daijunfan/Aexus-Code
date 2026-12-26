@@ -401,6 +401,7 @@ export class AdeProjectContextUsageTracker extends Disposable {
 		readonly nativeSessionId?: string | null;
 		readonly liveChatState?: 'idle' | 'working' | 'pending';
 		readonly overrides?: AdeModelPricingOverrides;
+		readonly allowColdHistoryProbe?: boolean;
 	}): IAdeAgentContextUsage {
 		const {
 			projectId,
@@ -412,6 +413,7 @@ export class AdeProjectContextUsageTracker extends Disposable {
 			nativeSessionId,
 			liveChatState,
 			overrides,
+			allowColdHistoryProbe,
 		} = params;
 
 		const sessionUri = this.resolveSessionUri(sessionResource);
@@ -468,8 +470,8 @@ export class AdeProjectContextUsageTracker extends Disposable {
 					}
 				}
 			}
-		} else if (usedTokens === 0 && sessionStarted && sessionUri && this.commandService && isStandaloneAgentSessionResource(sessionUri)) {
-			// Tier 3: Cold-start lazy estimation from persisted session history
+		} else if (allowColdHistoryProbe && usedTokens === 0 && sessionStarted && sessionUri && this.commandService && isStandaloneAgentSessionResource(sessionUri)) {
+			// Tier 3: Cold-start lazy estimation from persisted session history (opt-in only; never eagerly probe cold sidebar rows)
 			const probeKey = `${key}::${currentSessionKey}`;
 			if (!this.coldStartProbedKeys.has(probeKey)) {
 				this.coldStartProbedKeys.add(probeKey);

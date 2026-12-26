@@ -36,6 +36,7 @@ import {
 	clearCloudTransportCaches,
 	CloudHostSshContext,
 	CloudHostTarget,
+	evictRemoteTranscriptForSession,
 	isCloudUri,
 	isLegacyCloudBridgeCwd,
 	normalizeCloudAuthority,
@@ -103,6 +104,8 @@ import {
 	shouldPreserveSessionId,
 	type ThinkingProgressDelta,
 } from './runtime';
+import { evictClaudeRemoteHistoryCache } from './claude';
+import { IdleSlotReaper } from './lruCache';
 import { SessionTurnCoordinator } from './turnCoordinator';
 import { type EngineTurnTokenUsage } from './usageTracker';
 
@@ -125,7 +128,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 	const FAST_INITIAL_REMOTE_TARGET = Symbol('fastInitialRemoteTarget');
 	type MaybeFastRemoteTarget = CloudHostTarget & { readonly [FAST_INITIAL_REMOTE_TARGET]?: boolean };
 	const REMOTE_CAPS_CONFIG_WARM_TTL_MS = 15_000;
+	const CLOUD_RUNTIME_IDLE_TTL_MS = 5 * 60_000;
 	const MAX_BOUNDED_CACHE_ENTRIES = 256;
+	const MAX_LAST_TURN_REPLIES = 32;
+	const MAX_LAST_TURN_REPLY_CHARS = 65_536;
 	const setBoundedMap = <K, V>(map: Map<K, V>, k: K, v: V, max = MAX_BOUNDED_CACHE_ENTRIES): void => {
 		if (map.has(k)) {
 			map.delete(k);
@@ -179,6 +185,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 	const runtimes = new Map<string, EngineRuntime>();
 	const runtimeSessionSubs = new Map<string, vscode.Disposable>();
 	const cloudRuntimes = new Map<string, { runtime: EngineRuntime; sub?: vscode.Disposable; command: string; os: CloudHostTarget['os']; alias: string; authority: string }>();
+	const cloudRuntimeReaper = new IdleSlotReaper<string>();
 	const runtimeCapsCache = new Map<string, EngineRuntimeCapabilities>();
 	const runtimeCapsPending = new Map<string, Promise<{ caps: EngineRuntimeCapabilities; changed: boolean }>>();
 	const runtimeCapsRefreshedAt = new Map<string, number>();
@@ -233,6 +240,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 				rt.dispose();
 			}
 			runtimes.clear();
+			cloudRuntimeReaper.clear();
 			for (const entry of cloudRuntimes.values()) {
 				entry.sub?.dispose();
 				entry.runtime.dispose();
@@ -244,6 +252,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		const norm = authority ? normalizeCloudAuthority(authority) : undefined;
 		for (const [poolKey, entry] of [...cloudRuntimes.entries()]) {
 			if (!norm || entry.authority === norm) {
+				cloudRuntimeReaper.cancel(poolKey);
 				entry.sub?.dispose();
 				entry.runtime.dispose();
 				cloudRuntimes.delete(poolKey);
@@ -440,11 +449,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		provisional: Boolean(record.provisional),
 	});
 
-	const SAVE_DEBOUNCE_MS = 80;
+	const SAVE_DEBOUNCE_MS = 1000;
 	let saveTimer: ReturnType<typeof setTimeout> | undefined;
 	let saveWaiters: Array<() => void> = [];
 	let stateWriteRunning = false;
 	let stateWriteDirty = false;
+	let lastSavedStateJson: string | undefined;
 	let inFlightStateWrite: Promise<void> = Promise.resolve();
 	let capsSaveTimer: ReturnType<typeof setTimeout> | undefined;
 	let inFlightCapsWrite: Promise<void> = Promise.resolve();
@@ -459,7 +469,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 				serialized[k] = rec;
 			}
 		}
+		const snapshotJson = JSON.stringify(serialized);
+		if (snapshotJson === lastSavedStateJson) {
+			return;
+		}
 		await context.globalState.update('nativeSessions', serialized);
+		lastSavedStateJson = snapshotJson;
 	};
 
 	const pumpStateWrite = (): Promise<void> => {
@@ -908,6 +923,37 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		}
 	};
 
+	const hasActiveTurnForCloudPool = (authority: string, shortEngine: string): boolean => {
+		for (const rec of ownedTurns) {
+			if (rec.engine === shortEngine && recordCloudAuthority(rec) === authority) {
+				return true;
+			}
+		}
+		for (const rec of records.values()) {
+			if (rec.engine === shortEngine && recordCloudAuthority(rec) === authority && isRecordTurnActive(rec)) {
+				return true;
+			}
+		}
+		return false;
+	};
+
+	const touchCloudRuntimeIdle = (poolKey: string, authority: string, shortEngine: string): void => {
+		cloudRuntimeReaper.touch(
+			poolKey,
+			CLOUD_RUNTIME_IDLE_TTL_MS,
+			() => !hasActiveTurnForCloudPool(authority, shortEngine),
+			() => {
+				const current = cloudRuntimes.get(poolKey);
+				if (!current) {
+					return;
+				}
+				current.sub?.dispose();
+				current.runtime.dispose();
+				cloudRuntimes.delete(poolKey);
+			},
+		);
+	};
+
 	const runtimeForCloud = (shortEngine: string, target: CloudHostTarget, command: string): EngineRuntime => {
 		const definition = available.find(entry => entry.id === shortEngine);
 		if (!definition) {
@@ -916,9 +962,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		const poolKey = `${target.authority}::${shortEngine}`;
 		const existing = cloudRuntimes.get(poolKey);
 		if (existing && existing.command === command && existing.os === target.os && existing.alias === target.alias) {
+			touchCloudRuntimeIdle(poolKey, target.authority, shortEngine);
 			return existing.runtime;
 		}
 		if (existing) {
+			cloudRuntimeReaper.cancel(poolKey);
 			existing.sub?.dispose();
 			existing.runtime.dispose();
 			cloudRuntimes.delete(poolKey);
@@ -940,6 +988,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 			alias: target.alias,
 			authority: target.authority,
 		});
+		touchCloudRuntimeIdle(poolKey, target.authority, shortEngine);
 		return created;
 	};
 
@@ -1840,6 +1889,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 			};
 
 			let rawOutput = '';
+			let streamedMarkdown = '';
 			const sendOptions = toSendOptions(engineType, cfg, {
 				attachments,
 				onSteerReady: steer => ready?.(async (message, refs) => {
@@ -1847,7 +1897,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 					// Secretary instructions already belong to the running turn.
 					await steer(next.text, next.attachments);
 				}),
-				onRawOutput: delta => { rawOutput += delta; },
+				onRawOutput: delta => {
+					if (streamedMarkdown.length === 0 && rawOutput.length < MAX_LAST_TURN_REPLY_CHARS) {
+						rawOutput += delta.slice(0, MAX_LAST_TURN_REPLY_CHARS - rawOutput.length);
+					}
+				},
 				abortSignal: lease.abortSignal,
 				timeoutMs: getConfiguredEngineTurnTimeoutMs(),
 				onInterimUsage: interimUsage => reportTurnUsage(interimUsage),
@@ -1874,7 +1928,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 			}
 
 
-			let streamedMarkdown = '';
 			let lastCloudRefreshSent = 0;
 			const emitThrottledCloudRefresh = () => {
 				if (!record.cloudProjectUri) {
@@ -1894,6 +1947,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 						return (value: string | vscode.MarkdownString) => {
 							const chunkText = typeof value === 'string' ? value : value.value;
 							if (chunkText) {
+								if (rawOutput.length > 0) {
+									rawOutput = '';
+								}
 								streamedMarkdown += chunkText;
 								lease.touchActivity();
 								thinkingSegments.markInterleavedOutput();
@@ -1951,8 +2007,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
 			const completedUsage = resolveCompletedTurnUsage(engine, record.id, barePromptToSend, rawOutput || streamedMarkdown, turnStartedAt);
 			reportTurnUsage(completedUsage);
-			if (streamedMarkdown.trim()) {
-				setBoundedMap(lastTurnReplies, identity(record), streamedMarkdown.trim());
+			const trimmedReply = streamedMarkdown.trim();
+			if (trimmedReply) {
+				const boundedReply = trimmedReply.length > MAX_LAST_TURN_REPLY_CHARS
+					? trimmedReply.slice(-MAX_LAST_TURN_REPLY_CHARS)
+					: trimmedReply;
+				setBoundedMap(lastTurnReplies, identity(record), boundedReply, MAX_LAST_TURN_REPLIES);
 			}
 			record.updated = Date.now();
 			if (record.pendingTitle) {
@@ -2000,6 +2060,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 			link?.dispose();
 			turnCancellation.dispose();
 			turnCoordinator.release(lease);
+			const finishedCloudAuth = recordCloudAuthority(record);
+			if (finishedCloudAuth) {
+				const poolKey = `${finishedCloudAuth}::${record.engine}`;
+				if (cloudRuntimes.has(poolKey)) {
+					touchCloudRuntimeIdle(poolKey, finishedCloudAuth, record.engine);
+				}
+			}
 			if (records.has(key(record.engine, record.id)) || [...records.values()].includes(record)) {
 				updateItem(record);
 			}
@@ -2160,10 +2227,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		refresh(definition.id);
 	}
 
-	const cachedAgyCaps = runtimeCapsCache.get('antigravity:*');
-	if (available.some(entry => entry.id === 'antigravity' && entry.command) && (!cachedAgyCaps?.models?.length || !cachedAgyCaps.thinkingLevelsByModel)) {
-		scheduleRuntimeCapsRefresh('antigravity', defaultCwd(), undefined, 'aexus-antigravity', undefined, true);
-	}
+	// Antigravity runtime capabilities refresh lazily on first session open or input-state query
+	// so extension host activation never cold-boots an `agy acp` child process.
 
 	context.subscriptions.push(vscode.commands.registerCommand('aexus.agents.selectCustomModel', async (firstArg?: unknown, secondArg?: unknown) => {
 		const sessionUri = firstArg instanceof vscode.Uri
@@ -2265,23 +2330,28 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 				'aexus-cline': ['cline', 'aexus-cline'],
 				'aexus-pi': ['pi', 'aexus-pi'],
 			};
-			await Promise.all(definitions.map(async def => {
-				try {
-					let caps = getCachedRuntimeCaps(def.id, cwd, remoteTarget?.authority);
-					// A persisted wildcard is a startup hint. Probe this project on first use.
-					if (!caps.models?.length || !runtimeCapsCache.has(capsKeyFor(def.id, cwd, remoteTarget?.authority))) {
-						const fetched = await fetchRuntimeCaps(def.id, cwd, undefined, remoteTarget);
-						caps = fetched.caps;
-					}
-					const items = (await discoverEngineModels(def.type, cwd, caps.models, caps.defaultModel, [], remoteTarget))
-						.filter(m => m.id !== 'default')
-						.map(m => ({ id: m.id, label: m.name !== m.id ? `${m.name} (${m.id})` : m.id }));
-					if (items.length > 0) {
-						for (const aliasKey of aliasKeysByType[def.type]) {
-							out[aliasKey] = items;
+			let nextDefIndex = 0;
+			const workerCount = Math.min(2, definitions.length);
+			await Promise.all(Array.from({ length: workerCount }, async () => {
+				while (nextDefIndex < definitions.length) {
+					const def = definitions[nextDefIndex++];
+					try {
+						let caps = getCachedRuntimeCaps(def.id, cwd, remoteTarget?.authority);
+						// A persisted wildcard is a startup hint. Probe this project on first use.
+						if (!caps.models?.length || !runtimeCapsCache.has(capsKeyFor(def.id, cwd, remoteTarget?.authority))) {
+							const fetched = await fetchRuntimeCaps(def.id, cwd, undefined, remoteTarget);
+							caps = fetched.caps;
 						}
-					}
-				} catch { /* Non-fatal single-engine model discovery failure */ }
+						const items = (await discoverEngineModels(def.type, cwd, caps.models, caps.defaultModel, [], remoteTarget))
+							.filter(m => m.id !== 'default')
+							.map(m => ({ id: m.id, label: m.name !== m.id ? `${m.name} (${m.id})` : m.id }));
+						if (items.length > 0) {
+							for (const aliasKey of aliasKeysByType[def.type]) {
+								out[aliasKey] = items;
+							}
+						}
+					} catch { /* Non-fatal single-engine model discovery failure */ }
+				}
 			}));
 			return out;
 		}),
@@ -2422,10 +2492,15 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 				sessionConfig: {},
 			};
 			// Engines can resolve workspace symlinks (e.g. /tmp to /private/tmp on macOS).
-			if (project.scheme === 'file' && native.cwd !== project.fsPath) {
-				const paths = await Promise.all([fs.realpath(native.cwd), fs.realpath(project.fsPath)]).catch(() => undefined);
-				if (paths && paths[0] === paths[1]) {
-					record.cwd = project.fsPath;
+			if (project.scheme === 'file') {
+				const realProject = await fs.realpath(project.fsPath).catch(() => undefined);
+				if (realProject && native.cwd !== project.fsPath) {
+					const realNative = await fs.realpath(native.cwd).catch(() => undefined);
+					if (realNative === realProject) {
+						record.cwd = project.fsPath;
+						record.attachedProjectUri = project.toString();
+					}
+				} else if (realProject && realProject !== project.fsPath) {
 					record.attachedProjectUri = project.toString();
 				}
 			}
@@ -2627,7 +2702,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 			if (!record) { return; }
 			const id = identity(record);
 			// Visible chat surfaces share the index already sampled by the ADE list.
-			if (!record.secretary && !isRecordTurnActive(record) && !record.cloudProjectUri && Date.now() - lastLiveProbe >= 1000) {
+			if (!record.secretary && !isRecordTurnActive(record) && !record.cloudProjectUri && Date.now() - lastLiveProbe >= 1500) {
 				await refreshLiveSessions();
 			}
 			const entry = opened.get(id);
@@ -2656,6 +2731,52 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 			return { ...state, activity: activityFor(record), startedAt: state.startedAt ?? lease?.startedAt };
 		}),
 		vscode.commands.registerCommand('_aexus.antigravityTurn', antigravityTurn),
+		vscode.commands.registerCommand('_aexus.hibernateSession', (rawArg?: { readonly resource?: string | vscode.Uri } | vscode.Uri | string): boolean => {
+			const rawResource = rawArg instanceof vscode.Uri || typeof rawArg === 'string'
+				? rawArg
+				: (rawArg && typeof rawArg === 'object' ? rawArg.resource : undefined);
+			const uri = parseOptionalUri(rawResource);
+			if (!uri) {
+				return false;
+			}
+			const record = findCachedRecord(uri);
+			if (!record) {
+				return false;
+			}
+			const id = identity(record);
+			if (turnCoordinator.isBusy(id) || ownedTurns.has(record) || record.preparingOrSending || titleWrites.has(record) || deleting.has(record)) {
+				return false;
+			}
+			const openedEntry = opened.get(id);
+			if (openedEntry) {
+				openedEntry.cancellation.cancel();
+				openedEntry.cancellation.dispose();
+				openedEntry.changed.dispose();
+				opened.delete(id);
+			}
+			lastTurnReplies.delete(id);
+			lastTurnErrors.delete(id);
+			lastNotifiedOptionsSig.delete(resource(record).toString());
+			const cloudAuth = recordCloudAuthority(record);
+			if (cloudAuth) {
+				evictRemoteTranscriptForSession(cloudAuth, record.id);
+				if (record.file && !record.file.includes(record.id)) {
+					evictRemoteTranscriptForSession(cloudAuth, record.file);
+				}
+				if (record.engine === 'claude') {
+					evictClaudeRemoteHistoryCache(cloudAuth, record.id);
+				}
+				const poolKey = `${cloudAuth}::${record.engine}`;
+				const cloudPool = cloudRuntimes.get(poolKey);
+				cloudPool?.runtime.hibernateSession?.(record.id);
+				if (cloudPool) {
+					touchCloudRuntimeIdle(poolKey, cloudAuth, record.engine);
+				}
+			} else {
+				runtimes.get(record.engine)?.hibernateSession?.(record.id);
+			}
+			return true;
+		}),
 		vscode.commands.registerCommand('aexus.agentEngines.liveStatus', async () => {
 			await refreshLiveSessions();
 			const runningSessions: ReturnType<typeof describeActivity>[] = [];
@@ -2804,20 +2925,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 				};
 			} finally { token.dispose(); }
 		}),
-		vscode.commands.registerCommand('aexus.agentEngines.prefetch', async (uri: vscode.Uri) => {
-			const record = findCachedRecord(uri);
-			if (!record || !record.cloudProjectUri || record.provisional) {
-				return;
-			}
-			const token = new vscode.CancellationTokenSource();
-			try {
-				const resolved = await tryRuntimeForRecord(record).catch(() => undefined);
-				if (resolved) {
-					await resolved.engine.history(record, token.token).catch(() => undefined);
-				}
-			} finally {
-				token.dispose();
-			}
+		vscode.commands.registerCommand('aexus.agentEngines.prefetch', async () => {
+			// Intentionally a no-op: transcripts load lazily on open so hovering or listing
+			// inactive remote sessions never triggers eager SSH forks or memory spikes.
+			return undefined;
 		}),
 		vscode.commands.registerCommand('aexus.agentEngines.history', async (uri: vscode.Uri, limit?: number, offset = 0) => {
 			if (!sessionEngine(uri)) { return undefined; }

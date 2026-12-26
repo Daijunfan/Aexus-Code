@@ -10,6 +10,7 @@ import * as net from 'node:net';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import * as zlib from 'node:zlib';
+import { ByteBoundedLruCache, estimateUtf8Bytes, isForkPressureError, sharedSshProcessGate } from './lruCache.ts';
 
 export interface UriLike {
 	readonly scheme: string;
@@ -135,9 +136,12 @@ const ENGINE_PROBE_OK_TTL_MS = 60_000;
 const ENGINE_PROBE_SWR_TTL_MS = 10 * 60_000;
 const ENGINE_PROBE_ERR_TTL_MS = 4_000;
 const REMOTE_FILE_CACHE_TTL_MS = 12_000;
+const REMOTE_FILE_CACHE_MAX_ENTRIES = 128;
+const REMOTE_FILE_CACHE_MAX_BYTES = 4 * 1024 * 1024;
 const REMOTE_REALPATH_CACHE_TTL_MS = 5 * 60_000;
-const REMOTE_TRANSCRIPT_CACHE_MAX_ENTRIES = 64;
-const REMOTE_TRANSCRIPT_CACHE_MAX_BYTES = 32 * 1024 * 1024;
+const REMOTE_TRANSCRIPT_CACHE_MAX_ENTRIES = 12;
+const REMOTE_TRANSCRIPT_CACHE_MAX_BYTES = 8 * 1024 * 1024;
+const REMOTE_TRANSCRIPT_CACHE_TTL_MS = 2 * 60_000;
 const REMOTE_GZIP_THRESHOLD_BYTES = 4096;
 
 interface CacheItem<T> {
@@ -157,12 +161,21 @@ interface RemoteTranscriptCacheEntry {
 const hostTargetCache = new Map<string, CacheItem<CloudHostTarget>>();
 const remoteProbeCache = new Map<string, CacheItem<RemoteEngineProbeResult>>();
 const remoteProbePending = new Map<string, Promise<RemoteEngineProbeResult>>();
-const remoteFileCache = new Map<string, CacheItem<string | undefined>>();
+const remoteFileCache = new ByteBoundedLruCache<string, { readonly value: string | undefined }>({
+	maxEntries: REMOTE_FILE_CACHE_MAX_ENTRIES,
+	maxBytes: REMOTE_FILE_CACHE_MAX_BYTES,
+	ttlMs: REMOTE_FILE_CACHE_TTL_MS,
+	sizeOf: entry => 64 + estimateUtf8Bytes(entry.value),
+});
 const remoteRealpathCache = new Map<string, CacheItem<string | undefined>>();
 const remoteRealpathPending = new Map<string, Promise<string | undefined>>();
-const remoteTranscriptCache = new Map<string, RemoteTranscriptCacheEntry>();
+const remoteTranscriptCache = new ByteBoundedLruCache<string, RemoteTranscriptCacheEntry>({
+	maxEntries: REMOTE_TRANSCRIPT_CACHE_MAX_ENTRIES,
+	maxBytes: REMOTE_TRANSCRIPT_CACHE_MAX_BYTES,
+	ttlMs: REMOTE_TRANSCRIPT_CACHE_TTL_MS,
+	sizeOf: entry => entry.bytes,
+});
 const remoteTranscriptPending = new Map<string, Promise<string | undefined>>();
-let remoteTranscriptCacheBytes = 0;
 let cacheEpoch = 0;
 
 export function normalizeCloudAuthority(authority: string): string {
@@ -392,18 +405,14 @@ export function clearCloudTransportCaches(authority?: string): void {
 		remoteRealpathPending.clear();
 		remoteTranscriptCache.clear();
 		remoteTranscriptPending.clear();
-		remoteTranscriptCacheBytes = 0;
+		sharedSshProcessGate.reset();
 		return;
 	}
 	const norm = normalizeCloudAuthority(authority);
 	hostTargetCache.delete(norm);
 	remoteProbeCache.delete(norm);
 	remoteProbePending.delete(norm);
-	for (const cacheKey of [...remoteFileCache.keys()]) {
-		if (cacheKey.startsWith(`${norm}|`)) {
-			remoteFileCache.delete(cacheKey);
-		}
-	}
+	remoteFileCache.deleteMatching(cacheKey => cacheKey.startsWith(`${norm}|`));
 	for (const cacheKey of [...remoteRealpathCache.keys()]) {
 		if (cacheKey.startsWith(`${norm}|`)) {
 			remoteRealpathCache.delete(cacheKey);
@@ -414,17 +423,21 @@ export function clearCloudTransportCaches(authority?: string): void {
 			remoteRealpathPending.delete(cacheKey);
 		}
 	}
-	for (const [cacheKey, entry] of [...remoteTranscriptCache.entries()]) {
-		if (cacheKey.startsWith(`${norm}|`)) {
-			remoteTranscriptCache.delete(cacheKey);
-			remoteTranscriptCacheBytes = Math.max(0, remoteTranscriptCacheBytes - entry.bytes);
-		}
-	}
+	remoteTranscriptCache.deleteMatching(cacheKey => cacheKey.startsWith(`${norm}|`));
 	for (const cacheKey of [...remoteTranscriptPending.keys()]) {
 		if (cacheKey.startsWith(`${norm}|`)) {
 			remoteTranscriptPending.delete(cacheKey);
 		}
 	}
+}
+
+export function evictRemoteTranscriptForSession(authority: string | undefined, sessionId: string): void {
+	const id = sessionId.trim();
+	if (!id) {
+		return;
+	}
+	const prefix = authority ? `${normalizeCloudAuthority(authority)}|` : undefined;
+	remoteTranscriptCache.deleteMatching(cacheKey => (!prefix || cacheKey.startsWith(prefix)) && cacheKey.includes(id));
 }
 
 export async function resolveCloudHostTarget(authority: string, forceRefresh = false): Promise<CloudHostTarget> {
@@ -1068,7 +1081,7 @@ export async function buildSshBaseArgs(
 			sshArgs.push(
 				'-o', 'ControlMaster=auto',
 				'-o', `ControlPath=${muxDir}/%C`,
-				'-o', 'ControlPersist=600s',
+				'-o', 'ControlPersist=120s',
 			);
 		}
 	}
@@ -1130,7 +1143,7 @@ export function spawnRemoteEngine(
 		sshArgs.push(
 			'-o', 'ControlMaster=auto',
 			'-o', `ControlPath=${cachedSecureMuxDir}/%C`,
-			'-o', 'ControlPersist=600s',
+			'-o', 'ControlPersist=120s',
 		);
 	} else {
 		void ensureSecureMuxDir();
@@ -1356,17 +1369,28 @@ export async function runSshCommand(
 	const sshExe = target.sshExecutable || resolveDefaultSshExecutable();
 	const sshArgs = await buildSshBaseArgs(target, [], { useMux: options?.useMux });
 	sshArgs.push('--', target.alias, remoteCommand);
+	const hostGateKey = normalizeCloudAuthority(target.authority || target.alias);
+	const releaseGate = await sharedSshProcessGate.acquire(hostGateKey, options?.token);
 
-	return new Promise((resolve, reject) => {
+	return new Promise<{ readonly code: number; readonly stdout: Buffer; readonly stderr: string }>((resolve, reject) => {
 		if (options?.token?.isCancellationRequested) {
+			releaseGate();
 			reject(makeCancellationError());
 			return;
 		}
-		const child = cp.spawn(sshExe, sshArgs, {
-			windowsHide: true,
-			stdio: ['pipe', 'pipe', 'pipe'],
-			env: buildLocalSshEnv(),
-		});
+		let child: cp.ChildProcessWithoutNullStreams;
+		try {
+			child = cp.spawn(sshExe, sshArgs, {
+				windowsHide: true,
+				stdio: ['pipe', 'pipe', 'pipe'],
+				env: buildLocalSshEnv(),
+			});
+		} catch (spawnErr) {
+			sharedSshProcessGate.recordForkFailure(spawnErr);
+			releaseGate();
+			reject(spawnErr);
+			return;
+		}
 		child.stdin.on('error', () => { /* Ignore EPIPE if SSH exits early. */ });
 
 		const outChunks: Buffer[] = [];
@@ -1378,6 +1402,7 @@ export async function runSshCommand(
 		const cleanup = () => {
 			clearTimeout(timer);
 			cancelDisp?.dispose();
+			releaseGate();
 		};
 
 		const timer = setTimeout(() => {
@@ -1388,6 +1413,7 @@ export async function runSshCommand(
 				reject(new Error(`SSH command timed out after ${timeoutMs}ms (${target.alias})`));
 			}
 		}, timeoutMs);
+		timer.unref?.();
 
 		const cancelDisp = options?.token?.onCancellationRequested(() => {
 			if (!settled) {
@@ -1412,6 +1438,7 @@ export async function runSshCommand(
 		child.once('error', err => {
 			if (!settled) {
 				settled = true;
+				sharedSshProcessGate.recordForkFailure(err);
 				cleanup();
 				reject(err);
 			}
@@ -1420,11 +1447,17 @@ export async function runSshCommand(
 		child.once('close', code => {
 			if (!settled) {
 				settled = true;
+				const trimmedStderr = stderr.trim();
+				if (code !== 0 && isForkPressureError(trimmedStderr)) {
+					sharedSshProcessGate.recordForkFailure(trimmedStderr);
+				} else {
+					sharedSshProcessGate.recordSuccess();
+				}
 				cleanup();
 				resolve({
 					code: code ?? 1,
 					stdout: Buffer.concat(outChunks),
-					stderr: stderr.trim(),
+					stderr: trimmedStderr,
 				});
 			}
 		});
@@ -1744,35 +1777,12 @@ export async function resolveRemoteRealpath(
 }
 
 function putRemoteTranscriptCache(cacheKey: string, mtime: string, size: number, content: string): void {
-	const existing = remoteTranscriptCache.get(cacheKey);
-	if (existing) {
-		remoteTranscriptCacheBytes = Math.max(0, remoteTranscriptCacheBytes - existing.bytes);
-		remoteTranscriptCache.delete(cacheKey);
-	}
-	const bytes = Buffer.byteLength(content, 'utf8');
-	if (bytes > REMOTE_TRANSCRIPT_CACHE_MAX_BYTES) {
-		return;
-	}
-	while (
-		remoteTranscriptCache.size >= REMOTE_TRANSCRIPT_CACHE_MAX_ENTRIES
-		|| (remoteTranscriptCacheBytes + bytes > REMOTE_TRANSCRIPT_CACHE_MAX_BYTES && remoteTranscriptCache.size > 0)
-	) {
-		const oldestKey = remoteTranscriptCache.keys().next().value;
-		if (oldestKey === undefined) {
-			break;
-		}
-		const oldest = remoteTranscriptCache.get(oldestKey);
-		remoteTranscriptCache.delete(oldestKey);
-		if (oldest) {
-			remoteTranscriptCacheBytes = Math.max(0, remoteTranscriptCacheBytes - oldest.bytes);
-		}
-	}
+	const bytes = estimateUtf8Bytes(content);
 	remoteTranscriptCache.set(cacheKey, { mtime, size, content, bytes, cachedAt: Date.now() });
-	remoteTranscriptCacheBytes += bytes;
 }
 
 export function getRemoteTranscriptCacheStats(): { readonly entries: number; readonly bytes: number } {
-	return { entries: remoteTranscriptCache.size, bytes: remoteTranscriptCacheBytes };
+	return { entries: remoteTranscriptCache.size, bytes: remoteTranscriptCache.totalBytes };
 }
 
 /**
@@ -1791,9 +1801,6 @@ export async function readRemoteFileCached(
 	const cacheKey = `${target.authority}|${remotePath}`;
 	const existing = remoteTranscriptCache.get(cacheKey);
 	if (existing && options?.skipStatRevalidateMs && (Date.now() - existing.cachedAt) < options.skipStatRevalidateMs) {
-		// Refresh LRU position on fast hit
-		remoteTranscriptCache.delete(cacheKey);
-		remoteTranscriptCache.set(cacheKey, existing);
 		return existing.content;
 	}
 	const pending = remoteTranscriptPending.get(cacheKey);
@@ -1919,10 +1926,9 @@ export async function readRemoteTextFile(
 	options?: { readonly bypassCache?: boolean; readonly timeoutMs?: number; readonly token?: CancellationTokenLike },
 ): Promise<string | undefined> {
 	const cacheKey = `${target.authority}|${remotePath}`;
-	const now = Date.now();
 	if (!options?.bypassCache) {
 		const cached = remoteFileCache.get(cacheKey);
-		if (cached && cached.expiresAt > now) {
+		if (cached !== undefined) {
 			return cached.value;
 		}
 	}
@@ -1934,10 +1940,7 @@ export async function readRemoteTextFile(
 			token: options?.token,
 		});
 		const val = res.code === 0 ? res.stdout.toString('utf8') : undefined;
-		if (remoteFileCache.size > 500) {
-			remoteFileCache.clear();
-		}
-		remoteFileCache.set(cacheKey, { value: val, expiresAt: Date.now() + REMOTE_FILE_CACHE_TTL_MS });
+		remoteFileCache.set(cacheKey, { value: val });
 		return val;
 	} catch {
 		return undefined;
@@ -1955,10 +1958,9 @@ export async function readRemoteTextFilesBatch(
 ): Promise<Map<string, string | undefined>> {
 	const result = new Map<string, string | undefined>();
 	const uncached: string[] = [];
-	const now = Date.now();
 	for (const p of remotePaths) {
 		const cached = remoteFileCache.get(`${target.authority}|${p}`);
-		if (cached && cached.expiresAt > now) {
+		if (cached !== undefined) {
 			result.set(p, cached.value);
 		} else if (!uncached.includes(p)) {
 			uncached.push(p);
@@ -1997,12 +1999,8 @@ export async function readRemoteTextFilesBatch(
 		}
 	} catch { /* Keep undefined entries on failure. */ }
 
-	const expiresAt = Date.now() + REMOTE_FILE_CACHE_TTL_MS;
-	if (remoteFileCache.size > 500) {
-		remoteFileCache.clear();
-	}
 	for (const p of uncached) {
-		remoteFileCache.set(`${target.authority}|${p}`, { value: result.get(p), expiresAt });
+		remoteFileCache.set(`${target.authority}|${p}`, { value: result.get(p) });
 	}
 	return result;
 }

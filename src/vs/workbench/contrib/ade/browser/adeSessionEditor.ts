@@ -50,6 +50,10 @@ class NativeSessionSurface extends Disposable {
 	state?: string;
 	private owner?: object;
 
+	get hasOwner(): boolean {
+		return Boolean(this.owner);
+	}
+
 	claimOwner(pane: object): void {
 		this.owner = pane;
 	}
@@ -172,6 +176,18 @@ export class AdeExtensionWebviewEditorInput extends EditorInput {
 			this.conversation = { ...this.conversation, label: row.label };
 			this._onDidChangeLabel.fire();
 		}
+	}
+
+	get hasLiveOverlay(): boolean {
+		return Boolean(this.surface.overlay);
+	}
+
+	hibernate(): boolean {
+		if (!this.surface.overlay || this.surface.hasOwner) {
+			return false;
+		}
+		this.surface.releaseView();
+		return true;
 	}
 
 	retainForModeSwitch() {

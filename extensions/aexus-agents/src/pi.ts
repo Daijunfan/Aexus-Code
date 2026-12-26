@@ -28,6 +28,7 @@ import {
 import { readPiModelsJson, readPiSettings, sortThinkingLevels } from './capabilities';
 import { resolvePiThinkingLevelForModel } from './engineAdapterHelpers';
 import { LineByteAccumulator } from './lineByteAccumulator';
+import { ByteBoundedLruCache, estimateUtf8Bytes, IdleSlotReaper, setBoundedMapEntry } from './lruCache';
 import { SHARED_PURE_SCOPE_KEY, createTurnInterimUsageTracker, createTurnWorkReporter, EngineAttachment, EngineRuntime, EngineRuntimeCapabilities, EngineSendOptions, EngineTurnTokenUsage, emitThinkingProgress, getConfiguredEngineTurnTimeoutMs, HistoryEntry, isAutonomousModeEnabled, NativeSession, prepareAgentChildEnv, prepareRemoteAgentChildEnv, raceWithCancellation, REMOTE_REATTACH_BACKOFFS_MS, spawnEngine, stopEngine, stopEngineWithFallback, waitForBackoffOrResume, withTimeout, verifyNativeHistoryFile } from './runtime';
 import { createMultiStepTurnUsageAccumulator, normalizeProviderTokenUsage } from './usageTracker';
 
@@ -439,11 +440,31 @@ interface PiDaemonSlot {
 	disposed: boolean;
 }
 
+const PI_IDLE_SLOT_TTL_MS = 90_000;
+const PI_MAX_IDLE_SLOTS = 2;
+
+function estimatePiHistoryBytes(entries: readonly HistoryEntry[]): number {
+	let total = 64;
+	for (const entry of entries) {
+		total += 64 + estimateUtf8Bytes(entry.text);
+		if (typeof entry.thinking === 'string') {
+			total += estimateUtf8Bytes(entry.thinking);
+		} else if (Array.isArray(entry.thinking)) {
+			for (const t of entry.thinking) { total += estimateUtf8Bytes(t); }
+		}
+		if (entry.images) {
+			for (const img of entry.images) { total += estimateUtf8Bytes(img); }
+		}
+	}
+	return total;
+}
+
 export class PiRuntime implements EngineRuntime {
 	readonly id = 'pi';
 	readonly name = 'Pi';
 	private readonly running = new Map<string, Set<ReturnType<typeof spawnEngine>>>();
 	private readonly daemonSlots = new Map<string, PiDaemonSlot>();
+	private readonly slotReaper = new IdleSlotReaper<string>();
 	private readonly sessionSlotKeys = new Map<string, string>();
 	private readonly activePersistentIdsBySession = new Map<string, Set<string>>();
 	private readonly toolModes = new Map<string, PiToolMode['id']>();
@@ -453,21 +474,65 @@ export class PiRuntime implements EngineRuntime {
 	private defaultModel: string | undefined;
 	private readonly lastTurnUsageBySession = new Map<string, EngineTurnTokenUsage>();
 	private readonly lastRawSessionUsageBySession = new Map<string, EngineTurnTokenUsage>();
-	private readonly syntheticHistoryBySession = new Map<string, HistoryEntry[]>();
+	private readonly syntheticHistoryBySession = new ByteBoundedLruCache<string, HistoryEntry[]>({
+		maxEntries: 8,
+		maxBytes: 4 * 1024 * 1024,
+		sizeOf: estimatePiHistoryBytes,
+	});
+
+	private isSlotBusy(slot: PiDaemonSlot): boolean {
+		return Boolean(slot.backendTurnActive || (slot.activeTurn && !slot.activeTurn.settled) || slot.pendingRequests.size > 0);
+	}
+
+	private evictOverflowIdleSlots(preserveKey?: string): void {
+		const idleKeys: string[] = [];
+		for (const [key, slot] of this.daemonSlots.entries()) {
+			if (key !== preserveKey && !this.isSlotBusy(slot)) {
+				idleKeys.push(key);
+			}
+		}
+		while (idleKeys.length > PI_MAX_IDLE_SLOTS) {
+			const victim = idleKeys.shift();
+			if (victim) {
+				this.destroyDaemonSlot(victim, 'SIGTERM', false);
+			}
+		}
+	}
+
+	private touchSlotIdle(slotKey: string): void {
+		const slot = this.daemonSlots.get(slotKey);
+		if (!slot || slot.dead || slot.disposed) {
+			return;
+		}
+		// Refresh LRU position in daemonSlots
+		this.daemonSlots.delete(slotKey);
+		this.daemonSlots.set(slotKey, slot);
+		this.slotReaper.touch(
+			slotKey,
+			PI_IDLE_SLOT_TTL_MS,
+			() => {
+				const current = this.daemonSlots.get(slotKey);
+				return Boolean(current && !this.isSlotBusy(current));
+			},
+			() => this.destroyDaemonSlot(slotKey, 'SIGTERM', false),
+		);
+		this.evictOverflowIdleSlots(slotKey);
+	}
 
 	private appendSyntheticHistory(sessionId: string, entry: HistoryEntry): void {
 		if (!entry.text.trim() && !entry.images?.length) {
 			return;
 		}
-		let list = this.syntheticHistoryBySession.get(sessionId);
-		if (!list) {
-			list = [];
-			this.syntheticHistoryBySession.set(sessionId, list);
+		const filteredImages = entry.images?.filter(img => !img.startsWith('data:image/') || img.length <= 16_384);
+		const sanitized: HistoryEntry = entry.images
+			? (filteredImages?.length ? { ...entry, images: filteredImages } : { ...entry, images: undefined })
+			: { ...entry };
+		const prev = this.syntheticHistoryBySession.get(sessionId) ?? [];
+		const next = [...prev, sanitized];
+		if (next.length > 200) {
+			next.splice(0, next.length - 200);
 		}
-		list.push({ ...entry });
-		if (list.length > 256) {
-			list.splice(0, list.length - 256);
-		}
+		this.syntheticHistoryBySession.set(sessionId, next);
 	}
 
 	getActiveDaemonPid(sessionId: string): number | undefined {
@@ -507,6 +572,9 @@ export class PiRuntime implements EngineRuntime {
 			try { waiter(); } catch { /* ignore */ }
 		}
 		slot.settledWaiters.clear();
+		if (!slot.dead && !slot.disposed && this.daemonSlots.get(slot.slotKey) === slot) {
+			this.touchSlotIdle(slot.slotKey);
+		}
 	}
 
 	private waitForSlotSettled(slot: PiDaemonSlot, maxWaitMs = 2000): Promise<boolean> {
@@ -532,6 +600,7 @@ export class PiRuntime implements EngineRuntime {
 	}
 
 	private destroyDaemonSlot(slotKey: string, signal: NodeJS.Signals = 'SIGTERM', killTree = true): void {
+		this.slotReaper.cancel(slotKey);
 		const slot = this.daemonSlots.get(slotKey);
 		if (!slot) {
 			return;
@@ -983,7 +1052,8 @@ export class PiRuntime implements EngineRuntime {
 			};
 			this.bindDaemonSlotStreams(slot, child);
 			this.daemonSlots.set(slotKey, slot);
-			this.sessionSlotKeys.set(session.id, slotKey);
+			setBoundedMapEntry(this.sessionSlotKeys, session.id, slotKey, 256);
+			this.touchSlotIdle(slotKey);
 			return { slot, newlySpawned: true };
 		})().finally(() => {
 			if (this.daemonInflight.get(slotKey)?.promise === task) {
@@ -2771,8 +2841,24 @@ export class PiRuntime implements EngineRuntime {
 		clearLocalState();
 	}
 
+	hibernateSession(nativeId: string): void {
+		if (this.hasActiveTurnForSession(nativeId)) {
+			return;
+		}
+		this.syntheticHistoryBySession.delete(nativeId);
+		this.lastTurnUsageBySession.delete(nativeId);
+		this.lastRawSessionUsageBySession.delete(nativeId);
+		this.toolModes.delete(nativeId);
+		for (const [slotKey, slot] of [...this.daemonSlots.entries()]) {
+			if (slot.sessionId === nativeId && !this.isSlotBusy(slot)) {
+				this.destroyDaemonSlot(slotKey, 'SIGTERM', false);
+			}
+		}
+	}
+
 	dispose(): void {
 		this.isRuntimeDisposed = true;
+		this.slotReaper.clear();
 		this.daemonInflight.clear();
 		for (const slotKey of [...this.daemonSlots.keys()]) {
 			this.destroyDaemonSlot(slotKey, 'SIGTERM', true);

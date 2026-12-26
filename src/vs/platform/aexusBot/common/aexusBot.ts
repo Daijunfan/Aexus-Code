@@ -35,5 +35,6 @@ export interface IAexusBotMainService {
 	restart(): Promise<IAexusBotStatus>;
 	authenticateWorkView(browserViewId: string): Promise<IAexusBotStatus>;
 	syncWorkView(browserViewId: string, state: IAexusBotWorkViewSync): Promise<void>;
+	hibernateIfIdle(): Promise<boolean>;
 	shutdown(): Promise<void>;
 }

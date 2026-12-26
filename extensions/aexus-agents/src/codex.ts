@@ -28,6 +28,7 @@ import { readCodexModelsCache, sortThinkingLevels } from './capabilities';
 import { codexPlan } from './codexProgress';
 import { mapCodexReasoningEffort, planCodexTurnFallbacks } from './engineAdapterHelpers';
 import { AgentChildIdentity, CodexSandboxMode, resolveCodexSandboxMode, SHARED_PURE_SCOPE_KEY } from './agentEnvIsolation';
+import { IdleSlotReaper, setBoundedMapEntry } from './lruCache';
 import { createTurnInterimUsageTracker, createTurnWorkReporter, emitThinkingProgress, EngineAttachment, EngineRuntime, EngineRuntimeCapabilities, EngineSendOptions, EngineThinkingLevel, EngineTurnTokenUsage, HistoryEntry, isAutonomousModeEnabled, JsonLineClient, NativeSession, normalizeProviderTokenUsage, prepareAgentChildEnv, prepareRemoteAgentChildEnv, raceWithCancellation, RpcPacket, shouldPreserveSessionId, withTimeout } from './runtime';
 import { createMultiStepTurnUsageAccumulator, withMatchingUsageSteps } from './usageTracker';
 
@@ -316,18 +317,24 @@ function mapReasoningEffort(
 	return mapCodexReasoningEffort(thinking, model, thinkingLevelsByModel);
 }
 
+const CODEX_IDLE_LOCAL_TTL_MS = 3 * 60_000;
+const CODEX_IDLE_REMOTE_TTL_MS = 2 * 60_000;
+const CODEX_HIBERNATE_IDLE_TTL_MS = 45_000;
+
 interface CodexClientSlot {
 	client?: JsonLineClient;
 	ready: Promise<JsonLineClient>;
 	readonly loaded: Set<string>;
 	readonly handledRequestIds: Set<string | number>;
 	sessionListener?: vscode.Disposable;
+	activeTurns: number;
 }
 
 export class CodexRuntime implements EngineRuntime {
 	readonly id = 'codex';
 	readonly name = 'Codex';
 	private readonly clientSlots = new Map<string, CodexClientSlot>();
+	private readonly slotReaper = new IdleSlotReaper<string>();
 	private readonly sessionScopeKeys = new Map<string, string>();
 	private readonly scopeIdentities = new Map<string, { readonly identity: AgentChildIdentity; readonly cwd?: string; readonly persistentOwnerId?: string }>();
 	private codexHome!: string;
@@ -463,7 +470,21 @@ export class CodexRuntime implements EngineRuntime {
 		return models;
 	}
 
+	private touchSlotIdle(scopeKey: string, ttlMs?: number): void {
+		const effectiveTtl = ttlMs ?? (this.remoteTarget ? CODEX_IDLE_REMOTE_TTL_MS : CODEX_IDLE_LOCAL_TTL_MS);
+		this.slotReaper.touch(
+			scopeKey,
+			effectiveTtl,
+			() => {
+				const current = this.clientSlots.get(scopeKey);
+				return Boolean(current && current.activeTurns === 0);
+			},
+			() => this.disposeSlot(scopeKey),
+		);
+	}
+
 	private disposeSlot(scopeKey: string): void {
+		this.slotReaper.cancel(scopeKey);
 		const slot = this.clientSlots.get(scopeKey);
 		if (!slot) {
 			return;
@@ -475,6 +496,7 @@ export class CodexRuntime implements EngineRuntime {
 	}
 
 	private async disposeSlotAsync(scopeKey: string): Promise<void> {
+		this.slotReaper.cancel(scopeKey);
 		const slot = this.clientSlots.get(scopeKey);
 		if (!slot) {
 			return;
@@ -501,6 +523,7 @@ export class CodexRuntime implements EngineRuntime {
 		if (existing && (!existing.client || !existing.client.isClosed)) {
 			const client = await existing.ready;
 			if (!client.isClosed) {
+				this.touchSlotIdle(scopeKey);
 				return { client, loaded: existing.loaded, handledRequestIds: existing.handledRequestIds };
 			}
 		}
@@ -512,6 +535,7 @@ export class CodexRuntime implements EngineRuntime {
 			loaded,
 			handledRequestIds,
 			ready: Promise.resolve(undefined as unknown as JsonLineClient),
+			activeTurns: 0,
 		};
 		slot.ready = (async () => {
 			const childEnv = this.remoteTarget
@@ -569,6 +593,7 @@ export class CodexRuntime implements EngineRuntime {
 			}
 		});
 		const client = await slot.ready;
+		this.touchSlotIdle(scopeKey);
 		return { client, loaded, handledRequestIds };
 	}
 
@@ -580,7 +605,7 @@ export class CodexRuntime implements EngineRuntime {
 
 	private recordThreadModel(threadId: string, model?: string): void {
 		if (model) {
-			this.threadModels.set(threadId, model);
+			setBoundedMapEntry(this.threadModels, threadId, model, 256);
 		}
 		if (this.defaultModel && this.supportedModels.size > 0 && model && !this.supportedModels.has(model)) {
 			this.threadModelOverrides.set(threadId, this.defaultModel);
@@ -1262,7 +1287,7 @@ export class CodexRuntime implements EngineRuntime {
 		}
 		this.sessionScopeKeys.set(session.id, scopeKey);
 		const reqOpts = { timeoutMs: 25_000, token };
-		if (session.unmaterialized && !shouldPreserveSessionId(session)) {
+		if (session.unmaterialized && session.preserveSessionId !== true) {
 			const preservedLabel = (session as { customLabel?: boolean }).customLabel && session.label ? session.label : undefined;
 			const result = await client.request<{ thread: Thread; model?: string }>('thread/start', await this.threadStartParams(session.cwd, options), reqOpts);
 			loaded.add(result.thread.id);
@@ -1687,6 +1712,11 @@ export class CodexRuntime implements EngineRuntime {
 			};
 			const onAbort = () => sendInterrupt();
 			options?.abortSignal?.addEventListener('abort', onAbort, { once: true });
+			const activeSlot = this.clientSlots.get(scopeKey);
+			if (activeSlot) {
+				activeSlot.activeTurns++;
+				this.slotReaper.cancel(scopeKey);
+			}
 			try {
 				let turnSettled = false;
 				try {
@@ -1748,6 +1778,12 @@ export class CodexRuntime implements EngineRuntime {
 				options?.abortSignal?.removeEventListener('abort', onAbort);
 				listener.dispose();
 				finishMessage();
+				if (activeSlot) {
+					activeSlot.activeTurns = Math.max(0, activeSlot.activeTurns - 1);
+					if (activeSlot.activeTurns === 0 && this.clientSlots.get(scopeKey) === activeSlot) {
+						this.touchSlotIdle(scopeKey);
+					}
+				}
 			}
 		};
 
@@ -2078,12 +2114,37 @@ export class CodexRuntime implements EngineRuntime {
 		this.threadModels.delete(session.id);
 	}
 
+	hibernateSession(nativeId: string): void {
+		const scopeKey = this.sessionScopeKeys.get(nativeId);
+		const slot = scopeKey ? this.clientSlots.get(scopeKey) : undefined;
+		if (slot && slot.activeTurns > 0) {
+			return;
+		}
+		if (slot) {
+			slot.loaded.delete(nativeId);
+			if (slot.activeTurns === 0 && slot.loaded.size === 0 && scopeKey) {
+				this.touchSlotIdle(scopeKey, CODEX_HIBERNATE_IDLE_TTL_MS);
+			}
+		}
+		this.sessionScopeKeys.delete(nativeId);
+		this.knownSessions.delete(nativeId);
+		this.threadModels.delete(nativeId);
+		this.threadModelOverrides.delete(nativeId);
+		this.sessionSettings.delete(nativeId);
+		this.lastTurnUsageBySession.delete(nativeId);
+		this.lastRawThreadUsageBySession.delete(nativeId);
+	}
+
 	dispose(): void {
+		this.slotReaper.clear();
 		for (const key of [...this.clientSlots.keys()]) {
 			this.disposeSlot(key);
 		}
+		this.knownSessions.clear();
 		this.sessionScopeKeys.clear();
 		this.scopeIdentities.clear();
+		this.sessionSettings.clear();
+		this.threadModelOverrides.clear();
 		this.lastTurnUsageBySession.clear();
 		this.lastRawThreadUsageBySession.clear();
 		this.threadModels.clear();

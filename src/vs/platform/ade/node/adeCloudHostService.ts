@@ -543,7 +543,14 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 	private initPromise: Promise<void> | undefined;
 	private writeQueue: Promise<void> = Promise.resolve();
 
+	private static readonly MAX_CONCURRENT_SSH_GLOBAL = 6;
+	private static readonly SSH_CIRCUIT_BACKOFF_STEPS_MS = [5_000, 15_000, 30_000, 60_000] as const;
+
 	private readonly hostSshPools = new Map<string, IHostSshPool>();
+	private activeGlobalSsh = 0;
+	private readonly globalSshWaiters: Array<{ readonly resolve: () => void; readonly reject: (err: Error) => void }> = [];
+	private sshCircuitOpenUntil = 0;
+	private sshCircuitBackoffIndex = 0;
 	private readonly statBatchBuckets = new Map<string, IStatBatchBucket>();
 	private readonly readDirBatchBuckets = new Map<string, IReadDirBatchBucket>();
 	private readonly inFlightStatByKey = new Map<string, Promise<IAdeRemoteFileStat>>();
@@ -562,7 +569,7 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 		this.hasExplicitSshExecutable = Boolean(options.sshExecutable);
 		this.sshExecutable = options.sshExecutable ?? 'ssh';
 		this.logService = options.logService;
-		this.maxConcurrentSshPerHost = Math.max(1, Math.min(16, Math.floor(options.maxConcurrentSshPerHost ?? 4)));
+		this.maxConcurrentSshPerHost = Math.max(1, Math.min(16, Math.floor(options.maxConcurrentSshPerHost ?? 3)));
 		this.fsMicroBatchWindowMs = Math.max(0, Math.min(100, Math.floor(options.fsMicroBatchWindowMs ?? 12)));
 		this.fsMicroBatchMaxSize = Math.max(1, Math.min(64, Math.floor(options.fsMicroBatchMaxSize ?? 32)));
 
@@ -606,6 +613,10 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 				waiter.reject(new Error('AdeCloudHostNodeService disposed'));
 			}
 		}
+		const pendingGlobal = this.globalSshWaiters.splice(0, this.globalSshWaiters.length);
+		for (const waiter of pendingGlobal) {
+			waiter.reject(new Error('AdeCloudHostNodeService disposed'));
+		}
 		const forwardsToCancel = [...this.activePortForwards.values()];
 		this.activePortForwards.clear();
 		for (const cancelOp of [...this.activeSshOps]) {
@@ -633,6 +644,67 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 			totalExecuted: pool?.totalExecuted ?? 0,
 			maxConcurrent: this.maxConcurrentSshPerHost,
 		};
+	}
+
+	private acquireGlobalSshSlot(): Promise<() => void> {
+		if (this.isServiceDisposed) {
+			return Promise.reject(new Error('AdeCloudHostNodeService disposed'));
+		}
+		const makeRelease = (): (() => void) => {
+			let released = false;
+			return () => {
+				if (released) {
+					return;
+				}
+				released = true;
+				const next = this.globalSshWaiters.shift();
+				if (next) {
+					if (this.isServiceDisposed) {
+						this.activeGlobalSsh = Math.max(0, this.activeGlobalSsh - 1);
+						next.reject(new Error('AdeCloudHostNodeService disposed'));
+					} else {
+						next.resolve();
+					}
+				} else {
+					this.activeGlobalSsh = Math.max(0, this.activeGlobalSsh - 1);
+				}
+			};
+		};
+		if (this.activeGlobalSsh < AdeCloudHostNodeService.MAX_CONCURRENT_SSH_GLOBAL) {
+			this.activeGlobalSsh += 1;
+			return Promise.resolve(makeRelease());
+		}
+		return new Promise<() => void>((resolve, reject) => {
+			this.globalSshWaiters.push({
+				resolve: () => resolve(makeRelease()),
+				reject,
+			});
+		});
+	}
+
+	private isForkResourceError(err: unknown): boolean {
+		if (!err || typeof err !== 'object') {
+			return false;
+		}
+		const code = (err as NodeJS.ErrnoException).code;
+		if (code === 'EAGAIN' || code === 'ENOMEM') {
+			return true;
+		}
+		const msg = err instanceof Error ? err.message : String(err);
+		return /\b(?:EAGAIN|ENOMEM)\b|cannot allocate memory|resource temporarily unavailable/i.test(msg);
+	}
+
+	private tripSshCircuitBreaker(err: unknown): void {
+		const steps = AdeCloudHostNodeService.SSH_CIRCUIT_BACKOFF_STEPS_MS;
+		const delay = steps[Math.min(this.sshCircuitBackoffIndex, steps.length - 1)];
+		this.sshCircuitBackoffIndex = Math.min(this.sshCircuitBackoffIndex + 1, steps.length - 1);
+		this.sshCircuitOpenUntil = Date.now() + delay;
+		this.logService?.warn(`[AdeCloudHostNodeService] SSH spawn resource limit (${err instanceof Error ? err.message : String(err)}); pausing SSH spawns for ${delay}ms`);
+	}
+
+	private resetSshCircuitBreaker(): void {
+		this.sshCircuitBackoffIndex = 0;
+		this.sshCircuitOpenUntil = 0;
 	}
 
 	private acquireHostSshSlot(target: string): Promise<() => void> {
@@ -1474,9 +1546,16 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 		remoteCommand: string,
 		options: { stdin?: Buffer; timeoutMs?: number; host?: IAdeCloudHost; maxOutputBytes?: number } = {},
 	): Promise<{ code: number; stdout: Buffer; stderr: string }> {
-		const release = await this.acquireHostSshSlot(target);
+		const remainingCircuitMs = this.sshCircuitOpenUntil - Date.now();
+		if (remainingCircuitMs > 0) {
+			throw new Error(`SSH temporarily paused due to host process/memory pressure (EAGAIN/ENOMEM circuit breaker open for ${Math.ceil(remainingCircuitMs / 1000)}s)`);
+		}
+		const releaseGlobal = await this.acquireGlobalSshSlot();
+		let releaseHost: (() => void) | undefined;
 		try {
+			releaseHost = await this.acquireHostSshSlot(target);
 			const res = await this.spawnSshRaw(target, remoteCommand, options);
+			this.resetSshCircuitBreaker();
 			// Transparently recover once from stale OpenSSH ControlMaster mux sockets after sleep/network drop.
 			if (
 				process.platform !== 'win32'
@@ -1487,8 +1566,14 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 				return await this.spawnSshRaw(target, remoteCommand, options);
 			}
 			return res;
+		} catch (err) {
+			if (this.isForkResourceError(err)) {
+				this.tripSshCircuitBreaker(err);
+			}
+			throw err;
 		} finally {
-			release();
+			releaseHost?.();
+			releaseGlobal();
 		}
 	}
 
@@ -1582,7 +1667,7 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 			sshArgs.push(
 				'-o', 'ControlMaster=auto',
 				'-o', `ControlPath=${muxDir}/%C`,
-				'-o', 'ControlPersist=1800s',
+				'-o', 'ControlPersist=120s',
 			);
 		}
 		if (options.host?.strictHostKeyChecking === 'yes' || options.host?.strictHostKeyChecking === 'accept-new' || options.host?.strictHostKeyChecking === 'no') {

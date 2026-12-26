@@ -84,7 +84,8 @@ const STORAGE_KEY_PINNED = 'aexus.ade.activeSessions.pinned.v1';
 const STORAGE_KEY_CUSTOM_TITLES = 'aexus.ade.activeSessions.customTitles.v1';
 const STORAGE_KEY_SWR_CACHE = 'aexus.ade.activeSessions.swrCache.v3';
 
-const LIVE_POLL_INTERVAL_MS = 1_000;
+const LIVE_POLL_ACTIVE_MS = 2_500;
+const LIVE_POLL_IDLE_MS = 10_000;
 const LOCAL_SCAN_MIN_INTERVAL_MS = 20_000;
 const REMOTE_SCAN_MIN_INTERVAL_MS = 60_000;
 const MAX_CACHED_SESSIONS = 240;
@@ -648,15 +649,15 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 		}, 50));
 
 		this.livePollScheduler = this._register(new RunOnceScheduler(() => {
-			if (this._store.isDisposed || !this.isBodyVisible() || this.currentTab === 'secretary') {
+			if (!this.shouldPollLiveStatus()) {
 				return;
 			}
 			void this.pollLiveStatusOnly().finally(() => {
-				if (!this._store.isDisposed && this.isBodyVisible() && this.currentTab !== 'secretary') {
-					this.livePollScheduler.schedule(this.currentTab === 'all' && this.liveActivity.size ? LIVE_POLL_INTERVAL_MS : 3000);
+				if (this.shouldPollLiveStatus()) {
+					this.scheduleNextLivePoll();
 				}
 			});
-		}, LIVE_POLL_INTERVAL_MS));
+		}, LIVE_POLL_ACTIVE_MS));
 
 		this._register(this.configurationService.onDidChangeConfiguration(e => {
 			if (e.affectsConfiguration(DEFAULT_MONITORED_HOSTS_CONFIG_KEY) && !this.monitoredHosts) {
@@ -672,6 +673,11 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 			this._register(this.adeProjects.onDidChange(kind => { if (kind !== 'selection') { this.scheduleRebuild(); } }));
 		}
 		if (this.adeSessions) {
+			this._register(this.adeSessions.onDidChangeSessions(() => {
+				if (this.shouldPollLiveStatus()) {
+					this.livePollScheduler.schedule(250);
+				}
+			}));
 			if (this.adeSessions.onDidDeleteSession) {
 				this._register(this.adeSessions.onDidDeleteSession(resource => this.forgetSession(resource)));
 			}
@@ -734,11 +740,11 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 			this.chat?.setVisible(visible && !!this.activeResource);
 			this.projectPane?.setVisible(visible && this.currentTab === 'project');
 			if (visible && this.currentTab === 'project') {
-				this.livePollScheduler.schedule(0);
+				this.scheduleNextLivePoll(0);
 			} else if (visible && this.currentTab === 'all') {
 				this.lastLiveStatusSig = '';
 				void this.refreshAll(false);
-				this.livePollScheduler.schedule(LIVE_POLL_INTERVAL_MS);
+				this.scheduleNextLivePoll();
 			} else {
 				this.livePollScheduler.cancel();
 			}
@@ -1127,6 +1133,17 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 		}));
 
 		this.updateHostsBarLabel();
+		const win = getWindow(container);
+		const onWindowActivity = () => {
+			if (this.shouldPollLiveStatus()) {
+				this.livePollScheduler.schedule(200);
+			} else {
+				this.livePollScheduler.cancel();
+			}
+		};
+		this._register(addDisposableListener(win, EventType.FOCUS, onWindowActivity));
+		this._register(addDisposableListener(win, EventType.BLUR, onWindowActivity));
+		this._register(addDisposableListener(win.document, 'visibilitychange', onWindowActivity));
 		if (this.projectPane) {
 			this.showList(this.storageService?.get(STORAGE_KEY_TAB, StorageScope.WORKSPACE) !== 'all');
 			return;
@@ -1134,8 +1151,31 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 		this.rebuildAndRender();
 		if (this.isBodyVisible()) {
 			void this.refreshAll(false);
-			this.livePollScheduler.schedule(LIVE_POLL_INTERVAL_MS);
+			this.scheduleNextLivePoll();
 		}
+	}
+
+	private shouldPollLiveStatus(): boolean {
+		if (this._store.isDisposed || !this.isBodyVisible() || this.currentTab === 'secretary') {
+			return false;
+		}
+		if (this.listArea) {
+			const win = getWindow(this.listArea);
+			if (win.document.hidden || (typeof win.document.hasFocus === 'function' && !win.document.hasFocus())) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	private scheduleNextLivePoll(delayMs?: number): void {
+		if (!this.shouldPollLiveStatus()) {
+			this.livePollScheduler.cancel();
+			return;
+		}
+		const hasActive = this.currentTab === 'all' && this.liveActivity.size > 0;
+		const interval = delayMs ?? (hasActive ? LIVE_POLL_ACTIVE_MS : LIVE_POLL_IDLE_MS);
+		this.livePollScheduler.schedule(interval);
 	}
 
 	protected override layoutBody(height: number, width: number): void {
@@ -2305,8 +2345,8 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 		this.secretaryButton.setAttribute('aria-pressed', 'false');
 		this.sessionsButton.setAttribute('aria-pressed', String(!project));
 		this.setProjectActive(project);
-		if (project) { this.livePollScheduler.schedule(0); return; }
-		this.livePollScheduler.schedule(LIVE_POLL_INTERVAL_MS);
+		if (project) { this.scheduleNextLivePoll(0); return; }
+		this.scheduleNextLivePoll();
 		this.rebuildAndRender();
 		this.list?.layout(this.listBodyEl?.clientHeight, this.listArea.clientWidth);
 		this.revealFilter();

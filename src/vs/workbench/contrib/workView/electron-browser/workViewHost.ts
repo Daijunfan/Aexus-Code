@@ -9,9 +9,10 @@ import { $, addDisposableListener, DisposableResizeObserver, EventType, getDomNo
 import { StandardKeyboardEvent } from '../../../../base/browser/keyboardEvent.js';
 import { hideOverlaysIn } from '../../../../base/browser/overlayLayoutElement.js';
 import { mainWindow } from '../../../../base/browser/window.js';
+import { RunOnceScheduler } from '../../../../base/common/async.js';
 import { toErrorMessage } from '../../../../base/common/errorMessage.js';
 import { KeyCode, KeyMod } from '../../../../base/common/keyCodes.js';
-import { Disposable, MutableDisposable, toDisposable } from '../../../../base/common/lifecycle.js';
+import { Disposable, DisposableStore, MutableDisposable, toDisposable } from '../../../../base/common/lifecycle.js';
 import { URI } from '../../../../base/common/uri.js';
 import { localize } from '../../../../nls.js';
 import { IAexusBotMainService, IAexusBotStatus } from '../../../../platform/aexusBot/common/aexusBot.js';
@@ -33,6 +34,8 @@ import { workViewGlobalCommands } from '../../../services/workView/common/workVi
 import { IBrowserViewModel, IBrowserViewWorkbenchService } from '../../browserView/common/browserView.js';
 import { WebContentsViewHost } from '../../browserView/electron-browser/webContentsViewHost.js';
 
+const WORK_IDLE_HIBERNATE_MS = 10 * 60 * 1000;
+
 export class WorkViewHost extends Disposable {
 	private readonly container = $('.aexus-work-view.browser-root', { tabindex: -1 });
 	private readonly message = $('span', { role: 'status' });
@@ -41,6 +44,8 @@ export class WorkViewHost extends Disposable {
 	private readonly host: WebContentsViewHost;
 	private readonly coveredViews = this._register(new MutableDisposable());
 	private readonly downloadError = this._register(new MutableDisposable());
+	private readonly modelDisposables = this._register(new DisposableStore());
+	private readonly hibernateTimer = this._register(new RunOnceScheduler(() => { void this.hibernate(); }, WORK_IDLE_HIBERNATE_MS));
 	private model?: IBrowserViewModel;
 	private origin?: string;
 	private active = false;
@@ -49,7 +54,7 @@ export class WorkViewHost extends Disposable {
 	private generation = 0;
 
 	constructor(
-		private readonly bot: Pick<IAexusBotMainService, 'ensureStarted' | 'authenticateWorkView' | 'syncWorkView' | 'onDidChangeStatus' | 'onDidDownload' | 'onDidRequestTheme'>,
+		private readonly bot: Pick<IAexusBotMainService, 'ensureStarted' | 'authenticateWorkView' | 'syncWorkView' | 'onDidChangeStatus' | 'onDidDownload' | 'onDidRequestTheme'> & { readonly hibernateIfIdle?: () => Promise<boolean> },
 		@IInstantiationService instantiation: IInstantiationService,
 		@IBrowserViewWorkbenchService private readonly browser: IBrowserViewWorkbenchService,
 		@IWorkbenchLayoutService private readonly layoutService: IWorkbenchLayoutService,
@@ -147,6 +152,14 @@ export class WorkViewHost extends Disposable {
 		this.active = active;
 		this.layoutService.mainContainer.classList.toggle('aexus-work-mode-active', active);
 		this.container.style.display = active ? '' : 'none';
+		if (active) {
+			this.hibernateTimer.cancel();
+			if (!this.model && !this.starting) {
+				void this.start();
+			}
+		} else {
+			this.hibernateTimer.schedule();
+		}
 		this.updateVisibility();
 		if (active) {
 			this.container.focus();
@@ -155,6 +168,22 @@ export class WorkViewHost extends Disposable {
 			this.downloadError.clear();
 			this.layoutService.focusPart(Parts.EDITOR_PART, mainWindow);
 		}
+	}
+
+	private async hibernate(): Promise<void> {
+		if (this.active || this.closing) {
+			return;
+		}
+		this.hibernateTimer.cancel();
+		this.generation++;
+		this.ready = false;
+		this.origin = undefined;
+		this.host.setModel(undefined);
+		this.modelDisposables.clear();
+		this.model = undefined;
+		this.status.hidden = false;
+		this.retry.hidden = true;
+		await this.bot.hibernateIfIdle?.().catch(() => false);
 	}
 
 	private updateVisibility(): void {
@@ -246,15 +275,16 @@ export class WorkViewHost extends Disposable {
 	}
 
 	private attach(model: IBrowserViewModel): void {
-		this.model = this._register(model);
+		this.modelDisposables.clear();
+		this.model = this.modelDisposables.add(model);
 		this.host.setModel(model);
-		this._register(model.onDidRequestOpenExternal(url => {
+		this.modelDisposables.add(model.onDidRequestOpenExternal(url => {
 			const uri = URI.parse(url);
 			if (uri.scheme === 'https' || uri.scheme === 'http') {
 				void this.opener.open(uri, { openExternal: true });
 			}
 		}));
-		this._register(model.onDidRequestPermission(({ origin, category, device }) => {
+		this.modelDisposables.add(model.onDidRequestPermission(({ origin, category, device }) => {
 			if (device) {
 				void model.selectDevice(device.requestId, null);
 				return;
@@ -262,9 +292,9 @@ export class WorkViewHost extends Disposable {
 			const allow = origin === this.origin && (category === PermissionCategory.Clipboard || category === PermissionCategory.Microphone);
 			void model.setPermissions(origin, [{ category, state: allow ? 'allow' : 'deny' }]);
 		}));
-		this._register(model.onDidChangeVisibility(() => this.sync()));
-		this._register(model.onDidNavigate(() => this.sync()));
-		this._register(model.onDidChangeLoadingState(({ loading, error }) => {
+		this.modelDisposables.add(model.onDidChangeVisibility(() => this.sync()));
+		this.modelDisposables.add(model.onDidNavigate(() => this.sync()));
+		this.modelDisposables.add(model.onDidChangeLoadingState(({ loading, error }) => {
 			if (error) {
 				this.showFailure({ state: 'error', error: error.errorDescription });
 			} else if (!loading) {

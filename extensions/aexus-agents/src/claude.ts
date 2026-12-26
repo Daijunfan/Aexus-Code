@@ -30,10 +30,48 @@ import {
 import { isBuiltInAnthropicClaudeModelId, readClaudeSettings } from './capabilities';
 import { isBlockingClaudeTool, isClaudeEffortRejectedError, isOversizedClaudeUserEchoLine, mapClaudeEffortArg as mapClaudeEffortArgHelper, mapClaudeThinkingTokens as mapClaudeThinkingTokensHelper, sanitizeSensitiveErrorText, truncateToolPreview } from './engineAdapterHelpers';
 import { LineByteAccumulator } from './lineByteAccumulator';
+import { ByteBoundedLruCache, estimateUtf8Bytes, setBoundedMapEntry } from './lruCache';
 import { capture, createTurnWorkReporter, emitThinkingProgress, EngineAttachment, EngineRuntime, EngineRuntimeCapabilities, EngineSendOptions, EngineThinkingLevel, EngineTurnTokenUsage, HistoryEntry, isAutonomousModeEnabled, NativeSession, prepareAgentChildEnv, prepareRemoteAgentChildEnv, raceWithCancellation, REMOTE_REATTACH_BACKOFFS_MS, shouldPreserveSessionId, spawnEngine, stopEngine, stopEngineWithFallback, waitForBackoffOrResume, verifyNativeHistoryFile } from './runtime';
 import { createMultiStepTurnUsageAccumulator, normalizeProviderTokenUsage, withMatchingUsageSteps } from './usageTracker';
 
-const claudeRemoteHistoryCache = new Map<string, { readonly sig: string; readonly file: string; readonly entries: HistoryEntry[] }>();
+function estimateClaudeHistoryBytes(entries: readonly HistoryEntry[]): number {
+	let total = 64;
+	for (const entry of entries) {
+		total += 64 + estimateUtf8Bytes(entry.text);
+		if (typeof entry.thinking === 'string') {
+			total += estimateUtf8Bytes(entry.thinking);
+		} else if (Array.isArray(entry.thinking)) {
+			for (const t of entry.thinking) { total += estimateUtf8Bytes(t); }
+		}
+		if (entry.images) {
+			for (const img of entry.images) { total += estimateUtf8Bytes(img); }
+		}
+	}
+	return total;
+}
+
+function stripLargeBase64ImagesForCache(entries: readonly HistoryEntry[]): HistoryEntry[] {
+	return entries.map(entry => {
+		if (!entry.images?.length) {
+			return { ...entry };
+		}
+		const kept = entry.images.filter(img => !img.startsWith('data:image/') || img.length <= 16_384);
+		return kept.length ? { ...entry, images: kept } : { ...entry, images: undefined };
+	});
+}
+
+const claudeRemoteHistoryCache = new ByteBoundedLruCache<string, { readonly sig: string; readonly file: string; readonly entries: HistoryEntry[] }>({
+	maxEntries: 8,
+	maxBytes: 8 * 1024 * 1024,
+	sizeOf: item => 128 + estimateUtf8Bytes(item.file) + estimateClaudeHistoryBytes(item.entries),
+});
+
+export function evictClaudeRemoteHistoryCache(authority: string | undefined, sessionId: string): void {
+	const id = sessionId.trim();
+	if (!id) { return; }
+	const prefix = authority ? `${authority.trim().toLowerCase()}|` : undefined;
+	claudeRemoteHistoryCache.deleteMatching(cacheKey => (!prefix || cacheKey.startsWith(prefix)) && cacheKey.endsWith(`|${id}`));
+}
 
 interface ContentPart { type: string; text?: string; source?: { type: 'base64'; media_type: string; data: string } }
 interface ContentBlock extends ContentPart { thinking?: string; id?: string; name?: string; input?: unknown; tool_use_id?: string; is_error?: boolean; content?: unknown }
@@ -891,15 +929,7 @@ export class ClaudeRuntime implements EngineRuntime {
 					label: foundCustomTitle || foundAgentName || foundUserLabel,
 					customLabel: Boolean(foundCustomTitle),
 				};
-				if (claudeLocalMetaCache.has(candidate.file)) {
-					claudeLocalMetaCache.delete(candidate.file);
-				}
-				claudeLocalMetaCache.set(candidate.file, meta);
-				while (claudeLocalMetaCache.size > 1500) {
-					const oldest = claudeLocalMetaCache.keys().next().value;
-					if (oldest === undefined) { break; }
-					claudeLocalMetaCache.delete(oldest);
-				}
+				setBoundedMapEntry(claudeLocalMetaCache, candidate.file, meta, 512);
 				return buildSession(meta);
 			} catch {
 				return null;
@@ -1054,13 +1084,11 @@ export class ClaudeRuntime implements EngineRuntime {
 						}
 						const out = await this.parseTranscriptLines(lines, token);
 						if (nextSig && !token.isCancellationRequested) {
-							if (claudeRemoteHistoryCache.size >= 64) {
-								const oldest = claudeRemoteHistoryCache.keys().next().value;
-								if (oldest !== undefined) {
-									claudeRemoteHistoryCache.delete(oldest);
-								}
-							}
-							claudeRemoteHistoryCache.set(cacheKey, { sig: nextSig, file: session.file ?? '', entries: out });
+							claudeRemoteHistoryCache.set(cacheKey, {
+								sig: nextSig,
+								file: session.file ?? '',
+								entries: stripLargeBase64ImagesForCache(out),
+							});
 						}
 						return out;
 					}
@@ -2495,6 +2523,16 @@ export class ClaudeRuntime implements EngineRuntime {
 			}
 		}
 		clearLocalState(file);
+	}
+
+	hibernateSession(nativeId: string): void {
+		if (this.runningBySession.get(nativeId)?.size) {
+			return;
+		}
+		this.initBySession.delete(nativeId);
+		this.usageBySession.delete(nativeId);
+		this.lastTurnUsageBySession.delete(nativeId);
+		evictClaudeRemoteHistoryCache(this.remoteTarget?.authority, nativeId);
 	}
 
 	dispose(): void {

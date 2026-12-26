@@ -324,6 +324,40 @@ export class AexusBotMainService extends Disposable implements IAexusBotMainServ
 		return this.ensureStarted();
 	}
 
+	async hibernateIfIdle(): Promise<boolean> {
+		if (this.views.size > 0 || !this.child || this.starting || this.stopping) {
+			return false;
+		}
+		const origin = this.status.url;
+		if (origin) {
+			try {
+				const res = await fetch(`${origin}/api/health`, { signal: AbortSignal.timeout(1000), redirect: 'error' });
+				if (res.ok) {
+					const body = await res.json().catch(() => undefined) as Record<string, unknown> | undefined;
+					if (body && typeof body === 'object') {
+						const busy = body.busy === true
+							|| (typeof body.activeRuns === 'number' && body.activeRuns > 0)
+							|| (typeof body.activeTurns === 'number' && body.activeTurns > 0)
+							|| (typeof body.running === 'number' && body.running > 0)
+							|| (typeof body.activeSchedules === 'number' && body.activeSchedules > 0);
+						if (busy) {
+							return false;
+						}
+					}
+				} else {
+					await res.body?.cancel();
+				}
+			} catch {
+				// Proceed with idle teardown if health probe fails while 0 views are attached.
+			}
+		}
+		if (this.views.size > 0 || !this.child || this.starting || this.stopping) {
+			return false;
+		}
+		await this.shutdown();
+		return true;
+	}
+
 	async #stopChild(): Promise<void> {
 		const child = this.child;
 		if (!child) {

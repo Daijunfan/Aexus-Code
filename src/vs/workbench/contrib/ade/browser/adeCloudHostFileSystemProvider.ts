@@ -168,9 +168,10 @@ export class AexusSshFileSystemProvider extends Disposable implements
 	private static readonly STREAM_CHUNK_SIZE = 64 * 1024;
 	private static readonly DEFAULT_CACHE_FRESH_TTL_MS = 2_000;
 	private static readonly DEFAULT_CACHE_STALE_TTL_MS = 10_000;
-	private static readonly DEFAULT_ACTIVE_WATCH_POLL_MS = 2_500;
-	private static readonly DEFAULT_IDLE_WATCH_POLL_MS = 15_000;
+	private static readonly DEFAULT_ACTIVE_WATCH_POLL_MS = 5_000;
+	private static readonly DEFAULT_IDLE_WATCH_POLL_MS = 30_000;
 	private static readonly DEFAULT_IDLE_THRESHOLD_MS = 30_000;
+	private static readonly WATCH_BACKOFF_STEPS_MS = [5_000, 15_000, 30_000, 60_000] as const;
 	private static readonly MAX_CACHE_ENTRIES = 2_000;
 
 	readonly capabilities =
@@ -204,6 +205,8 @@ export class AexusSshFileSystemProvider extends Disposable implements
 	private readonly initializedWatchKeys = new Set<string>();
 	private watchPollTimer: ReturnType<typeof setTimeout> | undefined;
 	private watchPollInFlight = false;
+	private watchBackoffUntil = 0;
+	private watchBackoffIndex = 0;
 	private lastActivityAt: number;
 	private windowFocused = true;
 
@@ -232,6 +235,7 @@ export class AexusSshFileSystemProvider extends Disposable implements
 				};
 				const onBlur = () => {
 					this.windowFocused = false;
+					this.clearWatchPollTimer();
 				};
 				mainWindow.addEventListener('focus', onFocus);
 				mainWindow.addEventListener('blur', onBlur);
@@ -280,9 +284,17 @@ export class AexusSshFileSystemProvider extends Disposable implements
 		if (this.watchPollTimer !== undefined || this.watches.size === 0 || !this.backend.remoteBatchProbe) {
 			return;
 		}
-		const delay = this.getWatchPollIntervalMs();
+		if (!this.isFocusedFn()) {
+			return;
+		}
+		const now = this.nowFn();
+		const backoffDelay = Math.max(0, this.watchBackoffUntil - now);
+		const delay = Math.max(this.getWatchPollIntervalMs(), backoffDelay);
 		this.watchPollTimer = setTimeout(() => {
 			this.watchPollTimer = undefined;
+			if (!this.isFocusedFn()) {
+				return;
+			}
 			void this.pollWatchedResourcesNow().finally(() => {
 				if (this.watches.size > 0) {
 					this.scheduleWatchPoll();
@@ -292,7 +304,7 @@ export class AexusSshFileSystemProvider extends Disposable implements
 	}
 
 	private rescheduleWatchPollIfNeeded(): void {
-		if (this.watches.size === 0 || !this.backend.remoteBatchProbe || this.watchPollTimer === undefined) {
+		if (this.watches.size === 0 || !this.backend.remoteBatchProbe) {
 			return;
 		}
 		this.clearWatchPollTimer();
@@ -340,6 +352,9 @@ export class AexusSshFileSystemProvider extends Disposable implements
 		if (this.watchPollInFlight || this.watches.size === 0 || !this.backend.remoteBatchProbe) {
 			return;
 		}
+		if (this.nowFn() < this.watchBackoffUntil) {
+			return;
+		}
 		this.watchPollInFlight = true;
 		try {
 			const byHost = new Map<string, { readonly authority: string; readonly entriesByPath: Map<string, IWatchEntry> }>();
@@ -356,6 +371,7 @@ export class AexusSshFileSystemProvider extends Disposable implements
 			}
 
 			const allChanges: IFileChange[] = [];
+			let resourceLimitHit = false;
 			await Promise.all([...byHost.values()].map(async group => {
 				const filePaths = [...group.entriesByPath.keys()];
 				if (filePaths.length === 0) {
@@ -363,6 +379,8 @@ export class AexusSshFileSystemProvider extends Disposable implements
 				}
 				try {
 					const probe = await this.backend.remoteBatchProbe!(group.authority, { filePaths });
+					this.watchBackoffIndex = 0;
+					this.watchBackoffUntil = 0;
 					if (this._store.isDisposed) {
 						return;
 					}
@@ -388,10 +406,21 @@ export class AexusSshFileSystemProvider extends Disposable implements
 							allChanges.push({ type: changeType, resource: entry.resource });
 						}
 					}
-				} catch {
+				} catch (err) {
+					const msg = err instanceof Error ? err.message : String(err);
+					if (/\b(?:EAGAIN|ENOMEM)\b|circuit breaker|cannot allocate memory|resource temporarily unavailable/i.test(msg)) {
+						resourceLimitHit = true;
+					}
 					// Transient SSH probe failure: keep existing baseline and retry on next heartbeat
 				}
 			}));
+
+			if (resourceLimitHit) {
+				const steps = AexusSshFileSystemProvider.WATCH_BACKOFF_STEPS_MS;
+				const delay = steps[Math.min(this.watchBackoffIndex, steps.length - 1)];
+				this.watchBackoffIndex = Math.min(this.watchBackoffIndex + 1, steps.length - 1);
+				this.watchBackoffUntil = this.nowFn() + delay;
+			}
 
 			if (!this._store.isDisposed && allChanges.length > 0) {
 				this._onDidChangeFile.fire(allChanges);

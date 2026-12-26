@@ -7,6 +7,7 @@ import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import type { CloudHostTarget } from './cloudTransport.ts';
+import { ByteBoundedLruCache, estimateUtf8Bytes } from './lruCache.ts';
 
 export type RemoteTextFilesBatchReader = (
 	target: CloudHostTarget,
@@ -228,7 +229,8 @@ export interface DiscoveredCustomizationFile {
 }
 
 const CACHE_TTL_MS = 5000;
-const MAX_CACHE_ENTRIES = 400;
+const MAX_CACHE_ENTRIES = 128;
+const MAX_TEXT_CACHE_BYTES = 2 * 1024 * 1024;
 
 interface CacheEntry<T> {
 	readonly value: T;
@@ -240,14 +242,18 @@ interface DirEntryInfo {
 	readonly kind: 'file' | 'directory';
 }
 
-const textFileCache = new Map<string, CacheEntry<string | undefined>>();
+const textFileCache = new ByteBoundedLruCache<string, { readonly value: string | undefined }>({
+	maxEntries: MAX_CACHE_ENTRIES,
+	maxBytes: MAX_TEXT_CACHE_BYTES,
+	ttlMs: CACHE_TTL_MS,
+	sizeOf: entry => 64 + estimateUtf8Bytes(entry.value),
+});
 const directoryCache = new Map<string, CacheEntry<readonly DirEntryInfo[]>>();
 
 async function readTextFileCached(filePath: string): Promise<string | undefined> {
 	const absolute = path.resolve(filePath);
-	const now = Date.now();
 	const cached = textFileCache.get(absolute);
-	if (cached && cached.expiresAt > now) {
+	if (cached !== undefined) {
 		return cached.value;
 	}
 	let value: string | undefined;
@@ -256,10 +262,7 @@ async function readTextFileCached(filePath: string): Promise<string | undefined>
 	} catch {
 		value = undefined;
 	}
-	if (textFileCache.size > MAX_CACHE_ENTRIES) {
-		textFileCache.clear();
-	}
-	textFileCache.set(absolute, { value, expiresAt: now + CACHE_TTL_MS });
+	textFileCache.set(absolute, { value });
 	return value;
 }
 

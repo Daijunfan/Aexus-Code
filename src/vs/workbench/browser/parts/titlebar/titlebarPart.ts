@@ -1095,7 +1095,7 @@ export class BrowserTitlebarPart extends Part implements ITitlebarPart {
 					const edge = editorRect ? Math.max(0, editorRect.left - rootRect.left) : 0;
 					this.rootContainer.style.setProperty('--editor-start', `${edge * scale}px`);
 				}
-				if (this.layoutService.isVisible(Parts.EDITOR_PART) && editorRect && editorRect.width > 0) {
+				if (this.layoutService.isVisible(Parts.EDITOR_PART, mainWindow) && editorRect && editorRect.width > 0) {
 					this.rootContainer.style.setProperty('--editor-width', `${Math.floor(editorRect.width * scale)}px`);
 				} else if (!this.embeddedView) {
 					this.rootContainer.style.removeProperty('--editor-width');

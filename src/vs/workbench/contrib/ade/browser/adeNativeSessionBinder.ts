@@ -19,6 +19,63 @@ const CODEX_BIND_REQUEST_METHODS = new Set(['thread/start', 'thread/startAeon', 
 const CODEX_IMMEDIATE_BIND_METHODS = new Set(['turn/start', 'turn/steer', 'thread/resume', 'thread/read']);
 const PENDING_REQUEST_TTL_MS = 60_000;
 const MAX_PENDING_REQUESTS = 64;
+const PASSIVE_STREAMING_STALE_MS = 10 * 60 * 1000;
+
+const CODEX_STREAM_START_METHODS = new Set(['turn/start', 'turn/steer']);
+const CODEX_STREAM_END_NOTIFICATIONS = new Set(['turn/completed', 'turn/failed', 'turn/aborted', 'turn/interrupted']);
+const CLAUDE_ACTIVE_STATES = new Set(['running', 'working', 'streaming', 'pending_permission', 'busy', 'thinking', 'tool_use']);
+const CLAUDE_IDLE_STATES = new Set(['idle', 'completed', 'done', 'stopped', 'ready', 'error', 'cancelled', 'aborted']);
+
+const passiveStreamingInputs = new WeakMap<WebviewInput, number>();
+const passiveStreamingResources = new Map<string, number>();
+
+function setInputStreaming(input: WebviewInput, resource: URI | undefined, streaming: boolean): void {
+	const now = Date.now();
+	if (streaming) {
+		passiveStreamingInputs.set(input, now);
+		if (resource) {
+			passiveStreamingResources.set(resource.toString(), now);
+		}
+	} else {
+		passiveStreamingInputs.delete(input);
+		if (resource) {
+			passiveStreamingResources.delete(resource.toString());
+		}
+	}
+}
+
+export function isNativeWebviewStreaming(input: unknown): boolean {
+	if (!(input instanceof WebviewInput)) {
+		return false;
+	}
+	const ts = passiveStreamingInputs.get(input);
+	if (ts !== undefined) {
+		if (Date.now() - ts < PASSIVE_STREAMING_STALE_MS) {
+			return true;
+		}
+		passiveStreamingInputs.delete(input);
+	}
+	if (input.agentSessionResource) {
+		return isNativeSessionResourceStreaming(input.agentSessionResource);
+	}
+	return false;
+}
+
+export function isNativeSessionResourceStreaming(resource: URI | string | undefined): boolean {
+	if (!resource) {
+		return false;
+	}
+	const key = typeof resource === 'string' ? resource : resource.toString();
+	const ts = passiveStreamingResources.get(key);
+	if (ts === undefined) {
+		return false;
+	}
+	if (Date.now() - ts < PASSIVE_STREAMING_STALE_MS) {
+		return true;
+	}
+	passiveStreamingResources.delete(key);
+	return false;
+}
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SAFE_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{3,127}$/;
@@ -121,10 +178,18 @@ export class AdeNativeSessionBinder extends Disposable implements IWorkbenchCont
 		}
 	}
 
+	private setStreaming(input: WebviewInput, resource: URI | undefined, streaming: boolean): void {
+		setInputStreaming(input, resource, streaming);
+		if (resource) {
+			this.sessions.setPassiveStreaming?.(resource, streaming);
+		}
+	}
+
 	private attach(input: WebviewInput): void {
 		const store = new DisposableStore();
 		this.tracked.set(input, store);
 		store.add(input.onWillDispose(() => {
+			this.setStreaming(input, input.agentSessionResource, false);
 			if (this.tracked.get(input) === store) {
 				this.tracked.delete(input);
 			}
@@ -175,6 +240,12 @@ export class AdeNativeSessionBinder extends Disposable implements IWorkbenchCont
 			if (CODEX_IMMEDIATE_BIND_METHODS.has(method) && isUuid(params?.threadId)) {
 				this.bindInput(input, URI.from({ scheme: 'aexus-codex', path: '/' + params.threadId.trim() }));
 			}
+			if (CODEX_STREAM_START_METHODS.has(method)) {
+				const targetRes = isUuid(params?.threadId)
+					? URI.from({ scheme: 'aexus-codex', path: '/' + params.threadId.trim() })
+					: input.agentSessionResource;
+				this.setStreaming(input, targetRes, true);
+			}
 			if (method === 'thread/name/set' && isUuid(params?.threadId)) {
 				const rawName = typeof params.name === 'string' ? params.name : (typeof params.threadName === 'string' ? params.threadName : undefined);
 				const trimmed = rawName?.trim();
@@ -215,10 +286,34 @@ export class AdeNativeSessionBinder extends Disposable implements IWorkbenchCont
 			if (msg.type === 'mcp-notification') {
 				// Never bind on broadcast `thread/started` (shared across all Codex tabs).
 				const method = typeof msg.method === 'string' ? msg.method : undefined;
+				const params = asRecord(msg.params);
+				if (method === 'turn/started') {
+					const tid = params?.threadId;
+					const threadRes = isUuid(tid) ? URI.from({ scheme: 'aexus-codex', path: '/' + tid.trim() }) : undefined;
+					if (threadRes) {
+						passiveStreamingResources.set(threadRes.toString(), Date.now());
+						this.sessions.setPassiveStreaming?.(threadRes, true);
+						if (input.agentSessionResource && isEqual(input.agentSessionResource, threadRes)) {
+							passiveStreamingInputs.set(input, Date.now());
+						}
+					}
+					return;
+				}
+				if (method && CODEX_STREAM_END_NOTIFICATIONS.has(method)) {
+					const tid = params?.threadId;
+					const threadRes = isUuid(tid) ? URI.from({ scheme: 'aexus-codex', path: '/' + tid.trim() }) : undefined;
+					if (threadRes) {
+						passiveStreamingResources.delete(threadRes.toString());
+						this.sessions.setPassiveStreaming?.(threadRes, false);
+						if (input.agentSessionResource && isEqual(input.agentSessionResource, threadRes)) {
+							passiveStreamingInputs.delete(input);
+						}
+					}
+					return;
+				}
 				if (method !== 'thread/name/updated') {
 					return;
 				}
-				const params = asRecord(msg.params);
 				if (!isUuid(params?.threadId)) {
 					return;
 				}
@@ -257,15 +352,31 @@ export class AdeNativeSessionBinder extends Disposable implements IWorkbenchCont
 			const reqType = typeof req.type === 'string' ? req.type : undefined;
 			if (reqType === 'update_session_state') {
 				if (req.panelNoLongerHosts === true || req.isFarewell === true) {
+					this.setStreaming(input, input.agentSessionResource, false);
 					return;
 				}
 				const rawId = req.sessionId ?? req.sessionID;
-				if (!isSafeSessionId(rawId)) {
+				const targetResource = isSafeSessionId(rawId) ? URI.from({ scheme: 'aexus-claude', path: '/' + rawId.trim() }) : input.agentSessionResource;
+				const rawState = typeof req.state === 'string'
+					? req.state
+					: typeof req.status === 'string'
+						? req.status
+						: typeof req.sessionState === 'string'
+							? req.sessionState
+							: typeof req.runState === 'string'
+								? req.runState
+								: undefined;
+				const normState = rawState?.trim().toLowerCase();
+				if (req.isStreaming === true || req.isRunning === true || req.busy === true || (normState && CLAUDE_ACTIVE_STATES.has(normState))) {
+					this.setStreaming(input, targetResource, true);
+				} else if (req.isStreaming === false || req.isRunning === false || req.busy === false || (normState && CLAUDE_IDLE_STATES.has(normState))) {
+					this.setStreaming(input, targetResource, false);
+				}
+				if (!isSafeSessionId(rawId) || !targetResource) {
 					return;
 				}
 				const idConfirmed = req.idConfirmed === true;
 				const idFromList = req.idFromList === true;
-				const targetResource = URI.from({ scheme: 'aexus-claude', path: '/' + rawId.trim() });
 				// Allow initial bind, or rebind when confirmed/selected from list (or if previous bind was unconfirmed).
 				if (!input.agentSessionResource || idConfirmed || idFromList || !confirmed) {
 					if (idConfirmed) {

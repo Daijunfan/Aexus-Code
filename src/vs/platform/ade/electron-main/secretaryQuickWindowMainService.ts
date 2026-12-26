@@ -11,6 +11,7 @@ import * as path from '../../../base/common/path.js';
 import { randomBytes } from 'crypto';
 import { ChildProcess, spawn } from 'child_process';
 import { app, BrowserWindow, globalShortcut, nativeTheme, screen } from 'electron';
+import { RunOnceScheduler } from '../../../base/common/async.js';
 import { CancellationToken } from '../../../base/common/cancellation.js';
 import { Disposable } from '../../../base/common/lifecycle.js';
 import { ILogService } from '../../log/common/log.js';
@@ -84,8 +85,11 @@ async function resolveExecutable(candidates: readonly string[]): Promise<string 
 	return undefined;
 }
 
+const HIDDEN_POPUP_DESTROY_DELAY_MS = 3 * 60 * 1000;
+
 export class SecretaryQuickWindowMainService extends Disposable {
 	private popupWindow: BrowserWindow | undefined;
+	private readonly hiddenDestroyTimer = this._register(new RunOnceScheduler(() => this.destroyHiddenPopupWindow(), HIDDEN_POPUP_DESTROY_DELAY_MS));
 	private httpServer: http.Server | undefined;
 	private httpPort = 0;
 	private readonly authToken = randomBytes(24).toString('hex');
@@ -222,6 +226,7 @@ export class SecretaryQuickWindowMainService extends Disposable {
 	}
 
 	async showPopup(): Promise<void> {
+		this.hiddenDestroyTimer.cancel();
 		await this.ensureHttpServer();
 		if (!this.popupWindow || this.popupWindow.isDestroyed()) {
 			this.popupWindow = this.createPopupWindow();
@@ -233,6 +238,19 @@ export class SecretaryQuickWindowMainService extends Disposable {
 			app.focus({ steal: true });
 		}
 		this.broadcastEvent('focus', {});
+	}
+
+	private destroyHiddenPopupWindow(): void {
+		if (!this.popupWindow || this.popupWindow.isDestroyed() || this.popupWindow.isVisible()) {
+			return;
+		}
+		if (this.activeChild) {
+			this.hiddenDestroyTimer.schedule();
+			return;
+		}
+		const win = this.popupWindow;
+		this.popupWindow = undefined;
+		win.destroy();
 	}
 
 	private positionOnActiveDisplay(win: BrowserWindow): void {
@@ -283,7 +301,14 @@ export class SecretaryQuickWindowMainService extends Disposable {
 				win.hide();
 			}
 		});
+		win.on('show', () => {
+			this.hiddenDestroyTimer.cancel();
+		});
+		win.on('hide', () => {
+			this.hiddenDestroyTimer.schedule();
+		});
 		win.on('closed', () => {
+			this.hiddenDestroyTimer.cancel();
 			if (this.popupWindow === win) {
 				this.popupWindow = undefined;
 			}

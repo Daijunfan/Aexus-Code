@@ -11,7 +11,7 @@ import { RunOnceScheduler, Sequencer } from '../../../../base/common/async.js';
 import { Disposable, DisposableStore } from '../../../../base/common/lifecycle.js';
 import { basename } from '../../../../base/common/resources.js';
 import { IMenuService, MenuId } from '../../../../platform/actions/common/actions.js';
-import { CommandsRegistry } from '../../../../platform/commands/common/commands.js';
+import { CommandsRegistry, ICommandService } from '../../../../platform/commands/common/commands.js';
 import { ContextMenuService } from '../../../../platform/contextview/browser/contextMenuService.js';
 import { MenuActionWithSubmenu } from '../../../../base/browser/ui/menu/menu.js';
 import { EditorActivation } from '../../../../platform/editor/common/editor.js';
@@ -419,6 +419,7 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 		const tab = group.activeEditor;
 		if (!(tab instanceof AdePageTab) || this.opening.has(tab)) { return; }
 		const index = group.getIndexOfEditor(tab);
+		const sticky = group.isSticky(tab);
 		this.opening.add(tab);
 		try {
 			const uri = sessionKey(tab);
@@ -462,12 +463,14 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 			}
 			if (actual && actualGroup) {
 				if (actualGroup === group) {
-					group.moveEditor(actual, group, { index, pinned: true });
+					group.moveEditor(actual, group, { index, pinned: true, sticky });
+					if (sticky) { group.stickEditor(actual); }
 					if (group.getIndexOfEditor(tab) >= 0) {
 						await group.closeEditor(tab);
 					}
 				} else {
-					await actualGroup.openEditor(actual, { pinned: true });
+					await actualGroup.openEditor(actual, { pinned: true, sticky });
+					if (sticky) { actualGroup.stickEditor(actual); }
 					if (group.getIndexOfEditor(tab) >= 0) {
 						await group.closeEditor(tab, { preserveFocus: true });
 					}
@@ -772,6 +775,11 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 					),
 				] : []),
 				new Separator(),
+				toAction({
+					id: 'page.hibernate',
+					label: adeBi('Hibernate inactive tabs', '休眠后台标签'),
+					run: () => this.factory.invokeFunction(accessor => accessor.get(ICommandService).executeCommand('workbench.action.ade.hibernateInactiveTabs')),
+				}),
 				toAction({ id: 'page.rename', label: adeBi('Rename page…', '重命名页面…'), run: () => this.promptName(page) }),
 				...(others.length ? [
 					toAction({ id: 'page.left', label: adeBi('Move page left', '页面前移'), enabled: index > 0, run: () => this.reorder(page, this.pages[index - 1]) }),

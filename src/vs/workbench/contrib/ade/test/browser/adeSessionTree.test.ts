@@ -116,7 +116,6 @@ suite('ADE project session tree', () => {
 			}
 			return options[0];
 		});
-		inst.stub(IQuickInputService, 'input', async () => '  Renamed  ');
 		let failDelete = true;
 		inst.stub(IAdeSessionsService, {
 			onDidChangeSessions: Event.None, catalog: async () => [...catalog],
@@ -246,6 +245,10 @@ suite('ADE project session tree', () => {
 		assert.deepStrictEqual(opened, [one, fresh.resource.toString()]);
 
 		card(one)!.querySelector<HTMLButtonElement>('.ade-rename-session')!.click();
+		const renameInput = card(one)!.querySelector<HTMLInputElement>('.ade-tree-rename-input');
+		assert.ok(renameInput);
+		renameInput.value = '  Renamed  ';
+		renameInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
 		await Promise.resolve();
 		await pane.loadSessions();
 		assert.strictEqual(card(one)!.querySelector('.ade-project-session-name')!.textContent, 'Renamed');
