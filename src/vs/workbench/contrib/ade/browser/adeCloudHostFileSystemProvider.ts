@@ -1069,6 +1069,10 @@ async function browseRemoteFolderOnCloudHostWithBack(
 		iconClass: ThemeIcon.asClassName(Codicon.refresh),
 		tooltip: localize('adeCloudRefreshFoldersTooltip', "Refresh Remote Folders"),
 	};
+	const switchHostHeaderBtn: IQuickInputButton = {
+		iconClass: ThemeIcon.asClassName(Codicon.arrowSwap),
+		tooltip: localize('adeCloudSwitchHostHeaderTooltip', "Switch Host"),
+	};
 
 	const initialDir = resolveInitialCloudHostDirectory(host);
 	const hadExplicitInitialDir = Boolean(
@@ -1106,12 +1110,55 @@ async function browseRemoteFolderOnCloudHostWithBack(
 			resolve(outcome);
 		};
 
-		const updateHeaderButtons = () => {
+		let currentParentHeaderBtn: IQuickInputButton | undefined;
+		let currentHomeHeaderBtn: IQuickInputButton | undefined;
+		let currentToggleDotBtn: IQuickInputButton | undefined;
+
+		const resolveNormalizedHomeDir = (): string | undefined => {
+			if (!discoveredHome?.trim()) {
+				return undefined;
+			}
+			const norm = normalizeRemoteProjectPath(discoveredHome, hostOs);
+			if (hostOs === 'windows' && norm === '/') {
+				return undefined;
+			}
+			return norm;
+		};
+
+		const shortSepPath = (p: string): string => p.length <= 28 ? p : `…/${posix.basename(p) || p.slice(-20)}`;
+
+		const updateHeaderButtons = (parsed?: ReturnType<typeof parseLiveRemotePathInput>) => {
+			const state = parsed ?? parseLiveRemotePathInput(qp.value, hostOs, discoveredHome);
 			const btns: IQuickInputButton[] = [];
-			if (allowSwitchHost) {
+			if (state.parentDir !== undefined || allowSwitchHost) {
 				btns.push(quickInput.backButton);
 			}
-			btns.push(toggleDotBtn(), newFolderHeaderBtn, refreshHeaderBtn);
+			if (state.parentDir !== undefined) {
+				currentParentHeaderBtn = {
+					iconClass: ThemeIcon.asClassName(Codicon.arrowUp),
+					tooltip: state.parentDir === '/' && hostOs === 'windows'
+						? localize('adeCloudParentDrivesHeaderTooltip', "Parent Folder · All Drives (/)")
+						: localize('adeCloudParentHeaderTooltip', "Parent Folder · Up to {0}", shortSepPath(state.parentDir)),
+				};
+				btns.push(currentParentHeaderBtn);
+			} else {
+				currentParentHeaderBtn = undefined;
+			}
+			const homeDir = resolveNormalizedHomeDir();
+			if (homeDir && state.browseDir !== homeDir) {
+				currentHomeHeaderBtn = {
+					iconClass: ThemeIcon.asClassName(Codicon.home),
+					tooltip: localize('adeCloudHomeHeaderTooltip', "Go to Home Folder ({0})", shortSepPath(homeDir)),
+				};
+				btns.push(currentHomeHeaderBtn);
+			} else {
+				currentHomeHeaderBtn = undefined;
+			}
+			currentToggleDotBtn = toggleDotBtn();
+			btns.push(currentToggleDotBtn, newFolderHeaderBtn, refreshHeaderBtn);
+			if (allowSwitchHost) {
+				btns.push(switchHostHeaderBtn);
+			}
 			qp.buttons = btns;
 		};
 
@@ -1200,13 +1247,17 @@ async function browseRemoteFolderOnCloudHostWithBack(
 			finish(buildCloudProjectUri(host.alias, norm, hostOs));
 		};
 
-		const shortSepPath = (p: string): string => p.length <= 28 ? p : `…/${posix.basename(p) || p.slice(-20)}`;
-
 		const renderItemsForState = (rawInput: string) => {
 			const parsed = parseLiveRemotePathInput(rawInput, hostOs, discoveredHome);
+			updateHeaderButtons(parsed);
 			const dirEntries = dirCache.get(parsed.browseDir) ?? [];
 			const browseError = dirErrors.get(parsed.browseDir);
 			const sepDirLabel = shortSepPath(parsed.browseDir);
+			const parentRowDesc = parsed.parentDir !== undefined
+				? (parsed.parentDir === '/' && hostOs === 'windows'
+					? localize('adeCloudParentDrivesDesc', "Parent Folder · All Drives (/)")
+					: localize('adeCloudParentFolderDesc', "Parent Folder · Up to {0}", shortSepPath(parsed.parentDir)))
+				: '';
 
 			const includeDots = showDotFolders || parsed.filterPrefix.startsWith('.');
 			const isDirLoaded = dirCache.has(parsed.browseDir);
@@ -1287,7 +1338,7 @@ async function browseRemoteFolderOnCloudHostWithBack(
 						items.push({
 							label: localize('adeCloudOpenTypedFolderItem', "Open This Folder: {0}", parsed.targetPath),
 							description: localize('adeCloudAddAsProjectDesc', "Add {0}:{1} as Project Workspace", host.alias, parsed.targetPath),
-							iconClass: ThemeIcon.asClassName(Codicon.check),
+							iconClass: ThemeIcon.asClassName(Codicon.folderOpened),
 							action: 'select-path',
 							targetPath: parsed.targetPath,
 						});
@@ -1319,7 +1370,7 @@ async function browseRemoteFolderOnCloudHostWithBack(
 					if (parsed.parentDir !== undefined) {
 						items.push({
 							label: '..',
-							description: localize('adeCloudParentFolderDesc', "Up to {0}", shortSepPath(parsed.parentDir)),
+							description: parentRowDesc,
 							iconClass: ThemeIcon.asClassName(Codicon.arrowUp),
 							action: 'parent',
 							targetPath: parsed.parentDir,
@@ -1334,7 +1385,7 @@ async function browseRemoteFolderOnCloudHostWithBack(
 					items.push({
 						label: localize('adeCloudUseCurrentFolder', "Open This Folder: {0}", parsed.browseDir),
 						description: localize('adeCloudAddAsProjectDesc', "Add {0}:{1} as Project Workspace", host.alias, parsed.browseDir),
-						iconClass: ThemeIcon.asClassName(Codicon.check),
+						iconClass: ThemeIcon.asClassName(Codicon.folderOpened),
 						action: 'select-current',
 						targetPath: parsed.browseDir,
 					});
@@ -1342,7 +1393,7 @@ async function browseRemoteFolderOnCloudHostWithBack(
 					items.push({
 						label: localize('adeCloudUseTypedPathOffline', "Open This Folder: {0}", parsed.browseDir),
 						description: localize('adeCloudOfflineFolderHint', "Live listing unavailable ({0}) — add path directly or edit above", browseError.slice(0, 64)),
-						iconClass: ThemeIcon.asClassName(Codicon.check),
+						iconClass: ThemeIcon.asClassName(Codicon.folderOpened),
 						action: 'select-path',
 						targetPath: parsed.browseDir,
 					});
@@ -1358,7 +1409,7 @@ async function browseRemoteFolderOnCloudHostWithBack(
 				if (parsed.parentDir !== undefined) {
 					items.push({
 						label: '..',
-						description: localize('adeCloudParentFolderDesc', "Up to {0}", shortSepPath(parsed.parentDir)),
+						description: parentRowDesc,
 						iconClass: ThemeIcon.asClassName(Codicon.arrowUp),
 						action: 'parent',
 						targetPath: parsed.parentDir,
@@ -1413,9 +1464,12 @@ async function browseRemoteFolderOnCloudHostWithBack(
 				});
 			}
 
+			const breadcrumb = hostOs === 'windows' && parsed.isWindowsDriveRoot
+				? `${host.alias}:/`
+				: `${host.alias}:${sepDirLabel}`;
 			qp.prompt = browseError
-				? localize('adeCloudLivePathErrorPrompt', "Cannot list {0} ({1}) — Backspace for parent folder", sepDirLabel, browseError.slice(0, 56))
-				: localize('adeCloudLivePathHintPrompt', "Type path or Backspace for parent folders · Enter opens folder · Click 'Open' to add");
+				? localize('adeCloudLivePathErrorPrompt', "{0} — cannot list ({1}) · ↑ or Backspace for parent", breadcrumb, browseError.slice(0, 56))
+				: localize('adeCloudLivePathHintPrompt', "{0} · ↑ / .. / Backspace: parent · Enter: open folder · 'Open': add", breadcrumb);
 			qp.items = items;
 		};
 
@@ -1559,6 +1613,29 @@ async function browseRemoteFolderOnCloudHostWithBack(
 				return;
 			}
 			if (btn === quickInput.backButton) {
+				const parsed = parseLiveRemotePathInput(qp.value, hostOs, discoveredHome);
+				if (parsed.parentDir !== undefined) {
+					navigateToDirectory(parsed.parentDir);
+				} else if (allowSwitchHost) {
+					finish('switch-host');
+				}
+				return;
+			}
+			if (btn === currentParentHeaderBtn) {
+				const parsed = parseLiveRemotePathInput(qp.value, hostOs, discoveredHome);
+				if (parsed.parentDir !== undefined) {
+					navigateToDirectory(parsed.parentDir);
+				}
+				return;
+			}
+			if (btn === currentHomeHeaderBtn) {
+				const homeDir = resolveNormalizedHomeDir();
+				if (homeDir) {
+					navigateToDirectory(homeDir);
+				}
+				return;
+			}
+			if (btn === switchHostHeaderBtn) {
 				finish('switch-host');
 				return;
 			}
@@ -1584,10 +1661,11 @@ async function browseRemoteFolderOnCloudHostWithBack(
 				void ensureDirLoadedAndRender(qp.value, true, false);
 				return;
 			}
-			// Toggle dot folders button
-			showDotFolders = !showDotFolders;
-			updateHeaderButtons();
-			renderItemsForState(qp.value);
+			if (btn === currentToggleDotBtn) {
+				showDotFolders = !showDotFolders;
+				updateHeaderButtons();
+				renderItemsForState(qp.value);
+			}
 		}));
 
 		store.add(qp.onDidTriggerItemButton(ev => {
@@ -1723,6 +1801,48 @@ async function browseRemoteFolderOnCloudHostWithBack(
 	});
 }
 
+function getCloudHostPickerIcon(os: AdeCloudHostOs): ThemeIcon {
+	switch (os) {
+		case 'windows':
+			return Codicon.vm;
+		case 'macos':
+			return Codicon.deviceDesktop;
+		default:
+			return Codicon.serverEnvironment;
+	}
+}
+
+function formatCloudHostOsLabel(os: AdeCloudHostOs): string {
+	switch (os) {
+		case 'windows':
+			return 'Windows';
+		case 'macos':
+			return 'macOS';
+		default:
+			return 'Linux';
+	}
+}
+
+function formatCloudHostPickerMeta(host: IAdeCloudHost): { readonly description: string; readonly detail?: string } {
+	const statusText = !host.lastTestStatus
+		? localize('adeCloudHostPickerUntested', "Untested")
+		: host.lastTestStatus.ok
+			? localize('adeCloudHostPickerOnlineMs', "● {0}ms", host.lastTestStatus.latencyMs)
+			: localize('adeCloudHostPickerOffline', "● Offline");
+	const description = `${formatCloudHostTargetLabel(host)} · ${formatCloudHostOsLabel(host.os)} · ${statusText}`;
+	const detailParts: string[] = [];
+	if (host.recentDirectories[0]) {
+		detailParts.push(`$(history) ${host.recentDirectories[0]}`);
+	}
+	if (host.proxyJump) {
+		detailParts.push(`$(debug-disconnect) via ${host.proxyJump}`);
+	}
+	return {
+		description,
+		detail: detailParts.length > 0 ? detailParts.join(' · ') : undefined,
+	};
+}
+
 export async function pickCloudHostProjectFolder(
 	accessor: ServicesAccessor,
 	preselectedHostIdOrAlias?: string,
@@ -1743,86 +1863,131 @@ export async function pickCloudHostProjectFolder(
 		}
 	}
 
+	const moveUpBtn: IQuickInputButton = {
+		iconClass: ThemeIcon.asClassName(Codicon.arrowUp),
+		tooltip: localize('adeMoveCloudHostUpBtnTooltip', "Move Host Up"),
+	};
+	const moveDownBtn: IQuickInputButton = {
+		iconClass: ThemeIcon.asClassName(Codicon.arrowDown),
+		tooltip: localize('adeMoveCloudHostDownBtnTooltip', "Move Host Down"),
+	};
 	const editBtn: IQuickInputButton = {
 		iconClass: ThemeIcon.asClassName(Codicon.edit),
 		tooltip: localize('adeEditCloudHostBtnTooltip', "Edit Cloud Host"),
 	};
 
 	while (true) {
-		const hosts = await backend.listHosts();
+		const currentHosts = [...await backend.listHosts()];
 		type HostPickItem = IQuickPickItem & {
 			readonly kind: 'host' | 'add-host' | 'import-vscode' | 'open-manager';
 			readonly host?: IAdeCloudHost;
 		};
 
-		const items: (HostPickItem | IQuickPickSeparator)[] = [
-			{
-				label: localize('adeAddNewCloudHostItem', "Add New Cloud Host..."),
-				description: localize('adeAddNewCloudHostItemDesc', "Save a new SSH Cloud Host (IP, User, Port, SSH Key, ProxyJump)"),
-				iconClass: ThemeIcon.asClassName(Codicon.add),
-				alwaysShow: true,
-				kind: 'add-host',
-			},
-			{
-				label: localize('adeOpenCloudHostManagerItem', "Manage Saved Cloud Hosts..."),
-				description: localize('adeOpenCloudHostManagerItemDesc', "Open Cloud Host Studio to edit, test, delete, or open terminals"),
-				iconClass: ThemeIcon.asClassName(Codicon.serverProcess),
-				alwaysShow: true,
-				kind: 'open-manager',
-			},
-			{
-				label: localize('adeImportVsCodeHostsItem', "Sync / Import Cloud Hosts from VS Code & ~/.ssh/config"),
-				description: localize('adeImportVsCodeHostsItemDesc', "Migrate SSH hosts, platforms & recent remote project folders from VS Code"),
-				iconClass: ThemeIcon.asClassName(Codicon.sync),
-				kind: 'import-vscode',
-			},
-		];
+		const buildItems = (list: readonly IAdeCloudHost[]): (HostPickItem | IQuickPickSeparator)[] => {
+			const built: (HostPickItem | IQuickPickSeparator)[] = [
+				{
+					label: localize('adeAddNewCloudHostItem', "Add New Cloud Host..."),
+					description: localize('adeAddNewCloudHostItemDesc', "Save a new SSH Cloud Host (IP, User, Port, SSH Key, ProxyJump)"),
+					iconClass: ThemeIcon.asClassName(Codicon.add),
+					alwaysShow: true,
+					kind: 'add-host',
+				},
+				{
+					label: localize('adeOpenCloudHostManagerItem', "Manage Saved Cloud Hosts..."),
+					description: localize('adeOpenCloudHostManagerItemDesc', "Open Cloud Host Studio to edit, test, delete, or open terminals"),
+					iconClass: ThemeIcon.asClassName(Codicon.serverProcess),
+					alwaysShow: true,
+					kind: 'open-manager',
+				},
+				{
+					label: localize('adeImportVsCodeHostsItem', "Sync / Import Cloud Hosts from VS Code & ~/.ssh/config"),
+					description: localize('adeImportVsCodeHostsItemDesc', "Migrate SSH hosts, platforms & recent remote project folders from VS Code"),
+					iconClass: ThemeIcon.asClassName(Codicon.sync),
+					kind: 'import-vscode',
+				},
+			];
 
-		if (hosts.length > 0) {
-			items.push({
-				type: 'separator',
-				label: localize('adeSavedCloudHostsSep', "Saved & Migrated Cloud Hosts ({0})", hosts.length),
-			});
-			for (const h of hosts) {
-				const jumpTag = h.proxyJump ? ` · via ${h.proxyJump}` : '';
-				const recentHint = h.recentDirectories[0] ? ` · ${h.recentDirectories[0]}` : '';
-				items.push({
-					label: h.name,
-					description: `${formatCloudHostTargetLabel(h)} [${h.os}]${jumpTag}${recentHint}`,
-					iconClass: ThemeIcon.asClassName(Codicon.remote),
-					buttons: [editBtn],
-					kind: 'host',
-					host: h,
+			if (list.length > 0) {
+				built.push({
+					type: 'separator',
+					label: localize('adeSavedCloudHostsSep', "Saved & Migrated Cloud Hosts ({0})", list.length),
 				});
+				for (let idx = 0; idx < list.length; idx++) {
+					const h = list[idx];
+					const meta = formatCloudHostPickerMeta(h);
+					const buttons: IQuickInputButton[] = [];
+					if (list.length > 1) {
+						if (idx > 0) {
+							buttons.push(moveUpBtn);
+						}
+						if (idx < list.length - 1) {
+							buttons.push(moveDownBtn);
+						}
+					}
+					buttons.push(editBtn);
+					built.push({
+						label: h.name,
+						description: meta.description,
+						detail: meta.detail,
+						iconClass: ThemeIcon.asClassName(getCloudHostPickerIcon(h.os)),
+						buttons,
+						kind: 'host',
+						host: h,
+					});
+				}
 			}
-		}
+			return built;
+		};
 
 		const picked = await new Promise<{ item?: HostPickItem; editHost?: IAdeCloudHost }>(resolve => {
-			const qp = quickInput.createQuickPick<HostPickItem>({ useSeparators: true });
+			const qpStore = new DisposableStore();
+			const qp = qpStore.add(quickInput.createQuickPick<HostPickItem>({ useSeparators: true }));
 			qp.title = localize('adePickCloudHostTitle', "Select Cloud Host");
 			qp.placeholder = localize('adePickCloudHostPlaceholder', "Choose a Cloud Host to browse & add its project folder");
+			qp.prompt = currentHosts.length > 1
+				? localize('adePickCloudHostReorderPrompt', "Click ↑/↓ to reorder hosts · Enter to browse folders")
+				: undefined;
 			qp.matchOnDescription = true;
-			qp.items = items;
+			qp.matchOnDetail = true;
+			qp.sortByLabel = false;
+			qp.items = buildItems(currentHosts);
 			let settled = false;
-			qp.onDidTriggerItemButton(ev => {
-				if (ev.item.host) {
-					settled = true;
-					qp.hide();
-					resolve({ editHost: ev.item.host });
+			qpStore.add(qp.onDidTriggerItemButton(ev => {
+				if (!ev.item.host) {
+					return;
 				}
-			});
-			qp.onDidAccept(() => {
+				if (ev.button === moveUpBtn || ev.button === moveDownBtn) {
+					const idx = currentHosts.findIndex(h => h.id === ev.item.host!.id);
+					const targetIdx = ev.button === moveUpBtn ? idx - 1 : idx + 1;
+					if (idx >= 0 && targetIdx >= 0 && targetIdx < currentHosts.length) {
+						const [moved] = currentHosts.splice(idx, 1);
+						currentHosts.splice(targetIdx, 0, moved);
+						const nextItems = buildItems(currentHosts);
+						qp.items = nextItems;
+						const activeItem = nextItems.find((entry): entry is HostPickItem => entry.type !== 'separator' && entry.host?.id === moved.id);
+						if (activeItem) {
+							qp.activeItems = [activeItem];
+						}
+						void backend.reorderHosts?.(currentHosts.map(h => h.id)).catch(() => { /* ignore reorder persist error */ });
+					}
+					return;
+				}
+				settled = true;
+				qp.hide();
+				resolve({ editHost: ev.item.host });
+			}));
+			qpStore.add(qp.onDidAccept(() => {
 				settled = true;
 				const sel = qp.selectedItems[0];
 				qp.hide();
 				resolve({ item: sel });
-			});
-			qp.onDidHide(() => {
-				qp.dispose();
+			}));
+			qpStore.add(qp.onDidHide(() => {
+				qpStore.dispose();
 				if (!settled) {
 					resolve({});
 				}
-			});
+			}));
 			qp.show();
 		});
 
@@ -1883,6 +2048,14 @@ export async function pickProjectFoldersWithCloudOption(
 	const notifications = tryGetOptional<INotificationService>(accessor, INotificationService);
 	const backend = tryGetOptional<IAdeCloudHostBackendService>(accessor, IAdeCloudHostBackendService);
 
+	const moveUpBtn: IQuickInputButton = {
+		iconClass: ThemeIcon.asClassName(Codicon.arrowUp),
+		tooltip: localize('adeMoveCloudHostUpBtnTooltip', "Move Host Up"),
+	};
+	const moveDownBtn: IQuickInputButton = {
+		iconClass: ThemeIcon.asClassName(Codicon.arrowDown),
+		tooltip: localize('adeMoveCloudHostDownBtnTooltip', "Move Host Down"),
+	};
 	const editBtn: IQuickInputButton = {
 		iconClass: ThemeIcon.asClassName(Codicon.edit),
 		tooltip: localize('adeEditCloudHostBtnTooltip', "Edit Cloud Host"),
@@ -1898,79 +2071,115 @@ export async function pickProjectFoldersWithCloudOption(
 	};
 
 	while (true) {
-		const hosts = backend ? await backend.listHosts().catch(() => []) : [];
+		const currentHosts = [...(backend ? await backend.listHosts().catch(() => []) : [])];
 
-		const items: (HostStepItem | IQuickPickSeparator)[] = [
-			{
-				type: 'separator',
-				label: localize('adeHostStepLocalSep', "Local Host"),
-			},
-			{
-				label: localize('adeHostStepLocalItem', "Local (This Computer)"),
-				description: localize('adeHostStepLocalItemDesc', "Select folder(s) on this computer as project workspace(s)"),
-				iconClass: ThemeIcon.asClassName(Codicon.deviceDesktop),
-				alwaysShow: true,
-				kind: 'local',
-			},
-			{
-				type: 'separator',
-				label: hosts.length > 0
-					? localize('adeHostStepCloudListSepCount', "Cloud Hosts (SSH) · {0}", hosts.length)
-					: localize('adeHostStepCloudListSepEmpty', "Cloud Hosts (SSH)"),
-			},
-		];
+		const buildItems = (list: readonly IAdeCloudHost[]): (HostStepItem | IQuickPickSeparator)[] => {
+			const built: (HostStepItem | IQuickPickSeparator)[] = [
+				{
+					type: 'separator',
+					label: localize('adeHostStepLocalSep', "Local Host"),
+				},
+				{
+					label: localize('adeHostStepLocalItem', "Local (This Computer)"),
+					description: localize('adeHostStepLocalItemDesc', "Select folder(s) on this computer as project workspace(s)"),
+					iconClass: ThemeIcon.asClassName(Codicon.deviceDesktop),
+					alwaysShow: true,
+					kind: 'local',
+				},
+				{
+					type: 'separator',
+					label: list.length > 0
+						? localize('adeHostStepCloudListSepCount', "Cloud Hosts (SSH) · {0}", list.length)
+						: localize('adeHostStepCloudListSepEmpty', "Cloud Hosts (SSH)"),
+				},
+			];
 
-		for (const h of hosts) {
-			const jumpTag = h.proxyJump ? ` · via ${h.proxyJump}` : '';
-			const recentHint = h.recentDirectories[0] ? ` · ${h.recentDirectories[0]}` : '';
-			items.push({
-				label: h.name,
-				description: `${formatCloudHostTargetLabel(h)} [${h.os}]${jumpTag}${recentHint}`,
-				iconClass: ThemeIcon.asClassName(Codicon.remote),
-				buttons: [editBtn, studioBtn],
-				kind: 'cloud-host',
-				host: h,
-			});
-		}
+			for (let idx = 0; idx < list.length; idx++) {
+				const h = list[idx];
+				const meta = formatCloudHostPickerMeta(h);
+				const buttons: IQuickInputButton[] = [];
+				if (list.length > 1) {
+					if (idx > 0) {
+						buttons.push(moveUpBtn);
+					}
+					if (idx < list.length - 1) {
+						buttons.push(moveDownBtn);
+					}
+				}
+				buttons.push(editBtn, studioBtn);
+				built.push({
+					label: h.name,
+					description: meta.description,
+					detail: meta.detail,
+					iconClass: ThemeIcon.asClassName(getCloudHostPickerIcon(h.os)),
+					buttons,
+					kind: 'cloud-host',
+					host: h,
+				});
+			}
 
-		items.push(
-			{
-				type: 'separator',
-				label: localize('adeHostStepManageSep', "Cloud Host Management"),
-			},
-			{
-				label: localize('adeAddNewCloudHostItem', "Add New Cloud Host..."),
-				description: localize('adeHostStepAddNewDesc', "Save a new SSH Cloud Host (IP, User, Port, SSH Key, ProxyJump), then pick a folder"),
-				iconClass: ThemeIcon.asClassName(Codicon.add),
-				alwaysShow: true,
-				kind: 'add-host',
-			},
-			{
-				label: localize('adeOpenCloudHostManagerItem', "Manage Saved Cloud Hosts..."),
-				description: localize('adeHostStepManageDesc', "Open Cloud Host Studio to edit, modify, test, or delete Cloud Hosts"),
-				iconClass: ThemeIcon.asClassName(Codicon.serverProcess),
-				alwaysShow: true,
-				kind: 'open-manager',
-			},
-			{
-				label: localize('adeImportVsCodeHostsItem', "Sync / Import Cloud Hosts from VS Code & ~/.ssh/config"),
-				description: localize('adeImportVsCodeHostsItemDesc', "Migrate SSH hosts, platforms & recent remote project folders from VS Code"),
-				iconClass: ThemeIcon.asClassName(Codicon.sync),
-				kind: 'import-vscode',
-			},
-		);
+			built.push(
+				{
+					type: 'separator',
+					label: localize('adeHostStepManageSep', "Cloud Host Management"),
+				},
+				{
+					label: localize('adeAddNewCloudHostItem', "Add New Cloud Host..."),
+					description: localize('adeHostStepAddNewDesc', "Save a new SSH Cloud Host (IP, User, Port, SSH Key, ProxyJump), then pick a folder"),
+					iconClass: ThemeIcon.asClassName(Codicon.add),
+					alwaysShow: true,
+					kind: 'add-host',
+				},
+				{
+					label: localize('adeOpenCloudHostManagerItem', "Manage Saved Cloud Hosts..."),
+					description: localize('adeHostStepManageDesc', "Open Cloud Host Studio to edit, modify, test, or delete Cloud Hosts"),
+					iconClass: ThemeIcon.asClassName(Codicon.serverProcess),
+					alwaysShow: true,
+					kind: 'open-manager',
+				},
+				{
+					label: localize('adeImportVsCodeHostsItem', "Sync / Import Cloud Hosts from VS Code & ~/.ssh/config"),
+					description: localize('adeImportVsCodeHostsItemDesc', "Migrate SSH hosts, platforms & recent remote project folders from VS Code"),
+					iconClass: ThemeIcon.asClassName(Codicon.sync),
+					kind: 'import-vscode',
+				},
+			);
+			return built;
+		};
 
 		const picked = await new Promise<{ item?: HostStepItem; editHost?: IAdeCloudHost; studioHost?: IAdeCloudHost }>(resolve => {
-			const qp = quickInput.createQuickPick<HostStepItem>({ useSeparators: true });
+			const qpStore = new DisposableStore();
+			const qp = qpStore.add(quickInput.createQuickPick<HostStepItem>({ useSeparators: true }));
 			qp.title = options.title
 				? localize('adeSelectHostWithPrefixTitle', "{0} (1/2) — Select Host", options.title)
 				: localize('adeSelectHostStep1Title', "Add Project (1/2) — Select Host");
 			qp.placeholder = localize('adeSelectHostStep1Placeholder', "Choose Local (This Computer) or select a Cloud Host to pick a folder on it");
+			qp.prompt = currentHosts.length > 1
+				? localize('adeSelectHostStep1ReorderPrompt', "Click ↑/↓ to reorder hosts · Enter to browse folders")
+				: undefined;
 			qp.matchOnDescription = true;
-			qp.items = items;
+			qp.matchOnDetail = true;
+			qp.sortByLabel = false;
+			qp.items = buildItems(currentHosts);
 			let settled = false;
-			qp.onDidTriggerItemButton(ev => {
+			qpStore.add(qp.onDidTriggerItemButton(ev => {
 				if (!ev.item.host) {
+					return;
+				}
+				if (ev.button === moveUpBtn || ev.button === moveDownBtn) {
+					const idx = currentHosts.findIndex(h => h.id === ev.item.host!.id);
+					const targetIdx = ev.button === moveUpBtn ? idx - 1 : idx + 1;
+					if (idx >= 0 && targetIdx >= 0 && targetIdx < currentHosts.length) {
+						const [moved] = currentHosts.splice(idx, 1);
+						currentHosts.splice(targetIdx, 0, moved);
+						const nextItems = buildItems(currentHosts);
+						qp.items = nextItems;
+						const activeItem = nextItems.find((entry): entry is HostStepItem => entry.type !== 'separator' && entry.host?.id === moved.id);
+						if (activeItem) {
+							qp.activeItems = [activeItem];
+						}
+						void backend?.reorderHosts?.(currentHosts.map(h => h.id)).catch(() => { /* ignore reorder persist error */ });
+					}
 					return;
 				}
 				settled = true;
@@ -1980,19 +2189,19 @@ export async function pickProjectFoldersWithCloudOption(
 				} else {
 					resolve({ editHost: ev.item.host });
 				}
-			});
-			qp.onDidAccept(() => {
+			}));
+			qpStore.add(qp.onDidAccept(() => {
 				settled = true;
 				const sel = qp.selectedItems[0];
 				qp.hide();
 				resolve({ item: sel });
-			});
-			qp.onDidHide(() => {
-				qp.dispose();
+			}));
+			qpStore.add(qp.onDidHide(() => {
+				qpStore.dispose();
 				if (!settled) {
 					resolve({});
 				}
-			});
+			}));
 			qp.show();
 		});
 

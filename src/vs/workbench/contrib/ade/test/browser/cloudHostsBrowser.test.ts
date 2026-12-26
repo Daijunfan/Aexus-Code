@@ -414,29 +414,44 @@ suite('ProjectTerminalService cloud host launches', () => {
 		const linux = terminals.getLaunchConfig(linuxTarget);
 		const windows = terminals.getLaunchConfig(windowsTarget);
 
+		const parseSshArgs = (args: readonly string[]) => {
+			const sepIdx = args.indexOf('--');
+			assert.ok(sepIdx >= 3, `Expected '--' separator in SSH args: ${JSON.stringify(args)}`);
+			return {
+				configArgs: args.slice(0, 2),
+				transportFlags: args.slice(sepIdx - 1, sepIdx + 1),
+				target: args[sepIdx + 1],
+				command: args[sepIdx + 2],
+			};
+		};
+		const linuxParsed = parseSshArgs(launchArgs(linux));
+		const windowsParsed = parseSshArgs(launchArgs(windows));
+		const resolvedLinuxParsed = parseSshArgs(launchArgs(resolvedLinux));
+		const resolvedWindowsParsed = parseSshArgs(launchArgs(resolvedWindows));
+
 		assert.deepStrictEqual({
 			linux: {
 				name: linux.name,
-				configArgs: launchArgs(linux).slice(0, 2),
-				transportFlags: launchArgs(linux).slice(2, 4),
-				target: launchArgs(linux)[4],
-				command: launchArgs(linux)[5],
+				configArgs: linuxParsed.configArgs,
+				transportFlags: linuxParsed.transportFlags,
+				target: linuxParsed.target,
+				command: linuxParsed.command,
 				remotePty: linux.isRemotePty,
 				localCwd: URI.isUri(linux.cwd) && linux.cwd.scheme === Schemas.file,
 			},
 			windows: {
 				name: windows.name,
-				configArgs: launchArgs(windows).slice(0, 2),
-				transportFlags: launchArgs(windows).slice(2, 4),
-				target: launchArgs(windows)[4],
-				command: launchArgs(windows)[5],
+				configArgs: windowsParsed.configArgs,
+				transportFlags: windowsParsed.transportFlags,
+				target: windowsParsed.target,
+				command: windowsParsed.command,
 				remotePty: windows.isRemotePty,
 				localCwd: URI.isUri(windows.cwd) && windows.cwd.scheme === Schemas.file,
 			},
 			resolved: {
 				explicitNames: [resolvedLinux.name?.startsWith('API Shell · '), resolvedWindows.name?.startsWith('Windows Shell · ')],
-				configArgs: [launchArgs(resolvedLinux).slice(0, 2), launchArgs(resolvedWindows).slice(0, 2)],
-				targets: [launchArgs(resolvedLinux)[4], launchArgs(resolvedWindows)[4]],
+				configArgs: [resolvedLinuxParsed.configArgs, resolvedWindowsParsed.configArgs],
+				targets: [resolvedLinuxParsed.target, resolvedWindowsParsed.target],
 			},
 		}, {
 			linux: {
@@ -477,13 +492,22 @@ suite('ProjectTerminalService cloud host launches', () => {
 		const winLaunch = await terminals.resolveLaunchConfigForUri(persistedWinUri, 'djf');
 		const syncKaliLaunch = terminals.getLaunchConfig({ uri: persistedKaliUri, name: 'Kali 团队', host: 'kali-linux1' });
 
+		const extractTargetAndCmd = (args: readonly string[]) => {
+			const sepIdx = args.indexOf('--');
+			assert.ok(sepIdx >= 3, `Expected '--' separator in SSH args: ${JSON.stringify(args)}`);
+			return { target: args[sepIdx + 1], cmd: args[sepIdx + 2] };
+		};
+		const kaliParsed = extractTargetAndCmd(launchArgs(kaliLaunch));
+		const syncKaliParsed = extractTargetAndCmd(launchArgs(syncKaliLaunch));
+		const winParsed = extractTargetAndCmd(launchArgs(winLaunch));
+
 		assert.deepStrictEqual({
-			kaliTarget: launchArgs(kaliLaunch)[4],
+			kaliTarget: kaliParsed.target,
 			kaliHostLabel: kaliLaunch.hostLabel,
 			kaliName: kaliLaunch.name,
-			kaliCmd: launchArgs(kaliLaunch)[5],
-			syncKaliTarget: launchArgs(syncKaliLaunch)[4],
-			winTarget: launchArgs(winLaunch)[4],
+			kaliCmd: kaliParsed.cmd,
+			syncKaliTarget: syncKaliParsed.target,
+			winTarget: winParsed.target,
 			winHostLabel: winLaunch.hostLabel,
 			winOs: winLaunch.hostOs,
 		}, {
@@ -568,8 +592,11 @@ suite('reconcileIdeWorkspaceWithCatalog cloud roots & host.* control actions', (
 	}
 
 	test('keeps file and aexus-ssh roots side by side without probing local disk for cloud roots', async () => {
-		const sideBySide = createHarness([localProject, cloudProject], [localProject, cloudProject], () => false);
+		const sideBySide = createHarness([localProject, cloudProject], [localProject, cloudProject], uri => uri.scheme === Schemas.file);
 		await sideBySide.run();
+
+		const prunedDeletedLocal = createHarness([localProject, cloudProject], [localProject, cloudProject], () => false);
+		await prunedDeletedLocal.run();
 
 		const addedBoth = createHarness([localProject, cloudProject], [], uri => uri.scheme === Schemas.file);
 		await addedBoth.run();
@@ -579,6 +606,7 @@ suite('reconcileIdeWorkspaceWithCatalog cloud roots & host.* control actions', (
 
 		assert.deepStrictEqual({
 			sideBySide: sideBySide.snapshot(),
+			prunedDeletedLocal: prunedDeletedLocal.snapshot(),
 			addedBoth: addedBoth.snapshot(),
 			missingLocal: missingLocal.snapshot(),
 		}, {
@@ -586,7 +614,13 @@ suite('reconcileIdeWorkspaceWithCatalog cloud roots & host.* control actions', (
 				folderNames: ['local-app', 'cloud-app'],
 				added: [],
 				removed: [],
-				existsChecks: [],
+				existsChecks: [localProject.toString()],
+			},
+			prunedDeletedLocal: {
+				folderNames: ['cloud-app'],
+				added: [],
+				removed: ['local-app'],
+				existsChecks: [localProject.toString()],
 			},
 			addedBoth: {
 				folderNames: ['local-app', 'cloud-app'],
@@ -733,13 +767,15 @@ class TestCloudHostQuickPick extends mock<IQuickPick<IQuickPickItem, { useSepara
 	private readonly acceptEmitter = this.disposables.add(new Emitter<IQuickPickDidAcceptEvent>());
 	private readonly valueChangeEmitter = this.disposables.add(new Emitter<string>());
 	private readonly customEmitter = this.disposables.add(new Emitter<void>());
+	private readonly buttonTriggerEmitter = this.disposables.add(new Emitter<IQuickInputButton>());
+	private readonly itemButtonTriggerEmitter = this.disposables.add(new Emitter<IQuickPickItemButtonEvent<IQuickPickItem>>());
 
 	override readonly onDidHide: Event<IQuickInputHideEvent> = (listener, thisArgs, disposables) => this.disposables.add(this.hideEmitter.event(listener, thisArgs, disposables));
 	override readonly onDidAccept: Event<IQuickPickDidAcceptEvent> = (listener, thisArgs, disposables) => this.disposables.add(this.acceptEmitter.event(listener, thisArgs, disposables));
 	override readonly onDidChangeValue: Event<string> = this.valueChangeEmitter.event;
 	override readonly onDidCustom: Event<void> = this.customEmitter.event;
-	override readonly onDidTriggerButton: Event<IQuickInputButton> = Event.None;
-	override readonly onDidTriggerItemButton: Event<IQuickPickItemButtonEvent<IQuickPickItem>> = Event.None;
+	override readonly onDidTriggerButton: Event<IQuickInputButton> = this.buttonTriggerEmitter.event;
+	override readonly onDidTriggerItemButton: Event<IQuickPickItemButtonEvent<IQuickPickItem>> = this.itemButtonTriggerEmitter.event;
 	override items: readonly (IQuickPickItem | IQuickPickSeparator)[] = [];
 	override selectedItems: readonly IQuickPickItem[] = [];
 	override activeItems: readonly IQuickPickItem[] = [];
@@ -789,6 +825,10 @@ class TestCloudHostQuickPick extends mock<IQuickPick<IQuickPickItem, { useSepara
 		this.disposables.dispose();
 	}
 
+	isShown(): boolean {
+		return this.shown;
+	}
+
 	labels(): string[] {
 		return this.items.map(item => item.label ?? '');
 	}
@@ -799,6 +839,20 @@ class TestCloudHostQuickPick extends mock<IQuickPick<IQuickPickItem, { useSepara
 
 	fireCustomButton(): void {
 		this.customEmitter.fire();
+	}
+
+	fireHeaderButton(predicate: (btn: IQuickInputButton) => boolean): void {
+		const btn = this.buttons.find(predicate);
+		assert.ok(btn, `Missing header button. Available: ${JSON.stringify(this.buttons.map(b => b.tooltip ?? b.iconClass))}`);
+		this.buttonTriggerEmitter.fire(btn);
+	}
+
+	fireItemButton(label: string, predicate: (btn: IQuickInputButton) => boolean): void {
+		const item = this.items.find((entry): entry is IQuickPickItem => entry.type !== 'separator' && entry.label === label);
+		assert.ok(item, `Missing quick pick item: ${label}`);
+		const btn = item.buttons?.find(predicate);
+		assert.ok(btn, `Missing item button on ${label}. Available: ${JSON.stringify(item.buttons?.map(b => b.tooltip ?? b.iconClass))}`);
+		this.itemButtonTriggerEmitter.fire({ item, button: btn });
 	}
 
 	acceptItemByLabel(label: string): void {
@@ -872,6 +926,7 @@ suite('pickProjectFoldersWithCloudOption', () => {
 		readonly remoteReads: Array<{ authority: string; path: string }>;
 		readonly statCalls: Array<{ authority: string; path: string }>;
 		readonly recordedDirectories: Array<{ id: string; path: string }>;
+		readonly reorderCalls: string[][];
 		readonly dialogOptions: IOpenDialogOptions[];
 		readonly pick: () => Promise<URI[] | undefined>;
 	}
@@ -880,15 +935,23 @@ suite('pickProjectFoldersWithCloudOption', () => {
 		const instantiation = workbenchInstantiationService(undefined, store);
 		const quickPicks = stubQuickInput(instantiation);
 
+		let hostList: IAdeCloudHost[] = [
+			makeCloudHost('cloud-linux', 'linux', '/srv/projects', 'ubuntu'),
+			makeCloudHost('cloud-win', 'windows', 'C:\\Users\\djf', 'djf'),
+		];
 		const remoteReads: Array<{ authority: string; path: string }> = [];
 		const statCalls: Array<{ authority: string; path: string }> = [];
 		const recordedDirectories: Array<{ id: string; path: string }> = [];
+		const reorderCalls: string[][] = [];
 		instantiation.stub(IAdeCloudHostBackendService, upcastPartial<IAdeCloudHostBackendService>({
 			onDidChangeHosts: Event.None,
-			listHosts: async () => [
-				makeCloudHost('cloud-linux', 'linux', '/srv/projects', 'ubuntu'),
-				makeCloudHost('cloud-win', 'windows', 'C:\\Users\\djf', 'djf'),
-			],
+			listHosts: async () => [...hostList],
+			reorderHosts: async (orderedIds: readonly string[]) => {
+				reorderCalls.push([...orderedIds]);
+				const byId = new Map(hostList.map(h => [h.id, h] as const));
+				hostList = orderedIds.map(id => byId.get(id)).filter((h): h is IAdeCloudHost => Boolean(h));
+				return [...hostList];
+			},
 			remoteReadDir: async (authority: string, path: string) => {
 				remoteReads.push({ authority, path });
 				return remoteReadDir(authority, path);
@@ -919,6 +982,7 @@ suite('pickProjectFoldersWithCloudOption', () => {
 			remoteReads,
 			statCalls,
 			recordedDirectories,
+			reorderCalls,
 			dialogOptions,
 			pick: () => instantiation.invokeFunction(accessor => pickProjectFoldersWithCloudOption(accessor)),
 		};
@@ -1285,6 +1349,99 @@ suite('pickProjectFoldersWithCloudOption', () => {
 		});
 	});
 
+	test('reorders cloud hosts inline in Step 1 without closing the QuickPick and persists via reorderHosts', async () => {
+		const harness = createHarness(async () => []);
+
+		const pickPromise = harness.pick();
+		const step1 = await waitForQuickPick(harness.quickPicks, 1);
+
+		const hostItems = () => step1.items.filter((item): item is IQuickPickItem => item.type !== 'separator' && (item.label === 'cloud-linux' || item.label === 'cloud-win'));
+		assert.deepStrictEqual(hostItems().map(item => item.label), ['cloud-linux', 'cloud-win']);
+		// First item has Move Down (not Move Up); last item has Move Up (not Move Down)
+		assert.strictEqual(hostItems()[0].buttons?.some(b => b.iconClass?.includes('arrow-up')), false);
+		assert.strictEqual(hostItems()[0].buttons?.some(b => b.iconClass?.includes('arrow-down')), true);
+		assert.strictEqual(hostItems()[1].buttons?.some(b => b.iconClass?.includes('arrow-up')), true);
+		assert.strictEqual(hostItems()[1].buttons?.some(b => b.iconClass?.includes('arrow-down')), false);
+
+		// Click Move Down on cloud-linux -> swaps in-place without closing QuickPick
+		step1.fireItemButton('cloud-linux', b => Boolean(b.iconClass?.includes('arrow-down')));
+		assert.strictEqual(step1.isShown(), true, 'Step 1 QuickPick must remain open on inline reorder');
+		assert.strictEqual(harness.quickPicks.length, 1);
+		assert.deepStrictEqual(hostItems().map(item => item.label), ['cloud-win', 'cloud-linux']);
+		assert.strictEqual(step1.activeItems[0]?.label, 'cloud-linux');
+		assert.deepStrictEqual(harness.reorderCalls, [['cloud-win', 'cloud-linux']]);
+
+		step1.hide();
+		assert.strictEqual(await pickPromise, undefined);
+	});
+
+	test('navigates up via smart backButton, Parent/Home header buttons, and Windows /C:/ -> / root', async () => {
+		const harness = createHarness(async (_authority, path) => {
+			switch (path) {
+				case '/srv/projects':
+					return directories('repo-one');
+				case '/srv':
+					return directories('projects', 'other');
+				case '/':
+					return directories('srv', 'home', 'C:', 'D:');
+				case '/home/ubuntu':
+					return directories('workspace');
+				case '/C:/Users/djf':
+					return directories('Desktop');
+				case '/C:/Users':
+					return directories('djf');
+				case '/C:':
+					return directories('Users');
+				default:
+					return [];
+			}
+		});
+
+		const pickPromise = harness.pick();
+		const step1 = await waitForQuickPick(harness.quickPicks, 1);
+		step1.acceptItemByLabel('cloud-linux');
+
+		const step2 = await waitForQuickPick(harness.quickPicks, 2);
+		await waitForLabels(step2, ['repo-one/']);
+
+		// Smart backButton navigates UP when nested instead of exiting to Step 1
+		step2.fireHeaderButton(b => b.tooltip === 'Back');
+		await waitForLabels(step2, ['projects/', 'other/']);
+		assert.strictEqual(step2.value, '/srv/');
+		assert.strictEqual(harness.quickPicks.length, 2);
+
+		// Parent header button navigates UP to /
+		step2.fireHeaderButton(b => Boolean(b.iconClass?.includes('arrow-up')));
+		await waitForLabels(step2, ['srv/', 'home/']);
+		assert.strictEqual(step2.value, '/');
+		assert.strictEqual(step2.buttons.some(b => b.iconClass?.includes('arrow-up')), false, 'Parent button hidden at filesystem root');
+
+		// Home header button jumps to /home/ubuntu/
+		step2.fireHeaderButton(b => Boolean(b.iconClass?.includes('home')));
+		await waitForLabels(step2, ['workspace/']);
+		assert.strictEqual(step2.value, '/home/ubuntu/');
+
+		// Navigate back to / then backButton exits to Step 1 (switch-host)
+		step2.typeValue('/');
+		assert.strictEqual(step2.buttons.some(b => b.iconClass?.includes('arrow-up')), false);
+		step2.fireHeaderButton(b => b.tooltip === 'Back');
+
+		// Step 1 reopens; pick cloud-win and verify /C:/ -> / via Parent header button
+		const step1Again = await waitForQuickPick(harness.quickPicks, 3);
+		step1Again.acceptItemByLabel('cloud-win');
+		const winStep2 = await waitForQuickPick(harness.quickPicks, 4);
+		await waitForLabels(winStep2, ['Desktop/']);
+		winStep2.typeValue('/C:/');
+		await waitForLabels(winStep2, ['Users/']);
+		assert.strictEqual(winStep2.buttons.some(b => b.iconClass?.includes('arrow-up')), true, 'Parent button shown at Windows drive root /C:/');
+		winStep2.fireHeaderButton(b => Boolean(b.iconClass?.includes('arrow-up')));
+		await waitForLabels(winStep2, ['C:/', 'D:/']);
+		assert.strictEqual(winStep2.value, '/');
+
+		winStep2.hide();
+		assert.strictEqual(await pickPromise, undefined);
+	});
+
 	test('keeps initial user directory intact on SSH transport failure and offers revealing hidden dot folders when only hidden folders exist', async () => {
 		const failHarness = createHarness(async () => {
 			throw new Error('SSH command failed on cloud-linux (/srv/projects): Connection closed');
@@ -1501,6 +1658,7 @@ suite('Cloud Host Studio view-model helpers', () => {
 			ids({ text: 'delta-alias' }),
 			ids({ os: 'linux' }),
 			ids({ status: 'ok' }),
+			ids({ sort: 'custom' }),
 			ids({ sort: 'name' }),
 			ids({ sort: 'latency' }),
 			ids({ sort: 'checked' }),
@@ -1512,6 +1670,7 @@ suite('Cloud Host Studio view-model helpers', () => {
 			['delta'],
 			['gamma', 'alpha'],
 			['beta', 'alpha'],
+			['alpha', 'beta', 'gamma', 'delta'],
 			['gamma', 'beta', 'delta', 'alpha'],
 			['beta', 'alpha', 'gamma', 'delta'],
 			['beta', 'gamma', 'alpha', 'delta'],
@@ -1661,6 +1820,7 @@ suite('AdeCloudHostsEditorPane Console Grid & Drawer', () => {
 		];
 
 		const upsertCalls: IAdeCloudHostUpsertInput[] = [];
+		const reorderCalls: string[][] = [];
 		const registeredProjects: URI[] = [];
 		const selectedProjects: URI[] = [];
 		const recordedDirectories: Array<{ id: string; path: string }> = [];
@@ -1686,6 +1846,13 @@ suite('AdeCloudHostsEditorPane Console Grid & Drawer', () => {
 			onDidChangeHosts: Event.None,
 			listHosts: async () => [...hosts],
 			getHost: async (idOrAlias: string) => hosts.find(host => host.id === idOrAlias || host.alias === idOrAlias),
+			reorderHosts: async (orderedIds: readonly string[]) => {
+				reorderCalls.push([...orderedIds]);
+				const byId = new Map(hosts.map(h => [h.id, h] as const));
+				const reordered = orderedIds.map(id => byId.get(id)).filter((h): h is IAdeCloudHost => Boolean(h));
+				hosts.splice(0, hosts.length, ...reordered);
+				return [...hosts];
+			},
 			upsertHost: async (input: IAdeCloudHostUpsertInput) => {
 				upsertCalls.push(input);
 				const alias = input.alias ?? input.name;
@@ -1742,6 +1909,7 @@ suite('AdeCloudHostsEditorPane Console Grid & Drawer', () => {
 			container,
 			hosts,
 			upsertCalls,
+			reorderCalls,
 			registeredProjects,
 			selectedProjects,
 			recordedDirectories,
@@ -1807,7 +1975,7 @@ suite('AdeCloudHostsEditorPane Console Grid & Drawer', () => {
 		sort.click();
 		assert.deepStrictEqual(
 			queryAll<HTMLElement>(container, '[data-ade-select-portal="true"] [data-ade-select-option]').map(option => option.dataset.adeSelectOption),
-			['name', 'latency', 'checked'],
+			['custom', 'name', 'latency', 'checked'],
 		);
 		sort.click();
 		assert.strictEqual(queryAll(container, '[data-ade-select-portal="true"]').length, 0);
@@ -1955,6 +2123,35 @@ suite('AdeCloudHostsEditorPane Console Grid & Drawer', () => {
 		const savedCard = card(container, 'GPU-Server-');
 		assert.strictEqual(query<HTMLElement>(savedCard, '.ade-ch-card-name').textContent, 'GPU Server!');
 		assert.strictEqual(query<HTMLElement>(savedCard, 'code.ade-ch-target-badge').textContent, 'root@203.0.113.10:2222');
+	});
+
+	test('defaults to custom host order, renders drag handles, and persists Alt+ArrowUp/Down reorder', async () => {
+		const harness = await createPaneHarness();
+		const { container } = harness;
+
+		const visibleIds = () => queryAll<HTMLElement>(container, 'article.ade-ch-card').map(el => el.dataset.hostId);
+		assert.deepStrictEqual(visibleIds(), ['h1', 'h2', 'h3', 'h4', 'h5']);
+		assert.strictEqual(queryAll(container, 'article.ade-ch-card .ade-ch-drag-handle').length, 5);
+
+		const h3Card = card(container, 'h3');
+		h3Card.focus();
+		h3Card.dispatchEvent(new mainWindow.KeyboardEvent('keydown', { key: 'ArrowUp', keyCode: 38, altKey: true, bubbles: true, cancelable: true }));
+		await waitFor(() => harness.reorderCalls.length === 1, 'Alt+ArrowUp reorder');
+		assert.deepStrictEqual(visibleIds(), ['h1', 'h3', 'h2', 'h4', 'h5']);
+		assert.deepStrictEqual(harness.reorderCalls[0], ['h1', 'h3', 'h2', 'h4', 'h5']);
+
+		// Switch to Name sort, then Alt+ArrowDown captures sorted order and switches back to Custom order.
+		const sort = query<HTMLButtonElement>(container, 'button.ade-ch-sort.ade-glass-select-trigger');
+		sort.click();
+		click(container, '[data-ade-select-portal="true"] [data-ade-select-option="name"]');
+		assert.deepStrictEqual(visibleIds(), ['h1', 'h2', 'h4', 'h5', 'h3']);
+
+		const h1Card = card(container, 'h1');
+		h1Card.focus();
+		h1Card.dispatchEvent(new mainWindow.KeyboardEvent('keydown', { key: 'ArrowDown', keyCode: 40, altKey: true, bubbles: true, cancelable: true }));
+		await waitFor(() => harness.reorderCalls.length === 2, 'Alt+ArrowDown reorder from Name sort');
+		assert.deepStrictEqual(visibleIds(), ['h2', 'h1', 'h4', 'h5', 'h3']);
+		assert.deepStrictEqual(harness.reorderCalls[1], ['h2', 'h1', 'h4', 'h5', 'h3']);
 	});
 });
 

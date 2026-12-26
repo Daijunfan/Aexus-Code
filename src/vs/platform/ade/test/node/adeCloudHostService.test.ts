@@ -832,6 +832,43 @@ suite('AdeCloudHosts', () => {
 				if (prevAppData === undefined) { delete process.env.APPDATA; } else { process.env.APPDATA = prevAppData; }
 			}
 		});
+
+		test('reorderHosts persists custom order across reloads, matches case-insensitively, and preserves omitted hosts', async () => {
+			const homedir = path.join(tmpDir, 'home');
+			const userDataPath = path.join(tmpDir, 'aexus-reorder');
+			const opts = {
+				homedir,
+				userDataPath,
+				vsCodeUserDataDir: path.join(tmpDir, 'vscode'),
+				sshConfigPath: path.join(homedir, '.ssh', 'config'),
+				syncUserSshDir: false,
+				autoImportOnFirstLoad: false,
+			};
+			const svc = disposables.add(new AdeCloudHostNodeService(opts));
+			await svc.upsertHost({ name: 'Alpha Box', alias: 'alpha', hostName: '10.0.0.1', os: 'linux' });
+			await svc.upsertHost({ name: 'Beta Box', alias: 'BetaHost', hostName: '10.0.0.2', os: 'linux' });
+			await svc.upsertHost({ name: 'Gamma Box', alias: 'gamma', hostName: '10.0.0.3', os: 'macos' });
+			await svc.upsertHost({ name: 'Delta Box', alias: 'delta', hostName: '10.0.0.4', os: 'windows' });
+
+			let changeCount = 0;
+			disposables.add(svc.onDidChangeHosts(() => { changeCount++; }));
+
+			// Partial reorder with case-insensitive alias + display name + duplicate + unknown ref:
+			// listed hosts come first in requested order, omitted hosts follow in original relative order.
+			const reordered = await svc.reorderHosts(['GAMMA', 'betahost', 'GAMMA', 'missing-host']);
+			assert.deepStrictEqual(reordered.map(h => h.alias), ['gamma', 'BetaHost', 'alpha', 'delta']);
+			assert.strictEqual(changeCount, 1);
+
+			// No-op reorder does not fire duplicate change events.
+			const noop = await svc.reorderHosts(['gamma', 'BetaHost', 'alpha', 'delta']);
+			assert.deepStrictEqual(noop.map(h => h.alias), ['gamma', 'BetaHost', 'alpha', 'delta']);
+			assert.strictEqual(changeCount, 1);
+
+			// Re-instantiate service from the same userDataPath to verify cloud-hosts.json persisted the custom order.
+			const reloaded = disposables.add(new AdeCloudHostNodeService(opts));
+			const reloadedHosts = await reloaded.listHosts();
+			assert.deepStrictEqual(reloadedHosts.map(h => h.alias), ['gamma', 'BetaHost', 'alpha', 'delta']);
+		});
 	});
 
 	(isWindows ? suite.skip : suite)('remote transport', () => {

@@ -1158,6 +1158,42 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 		return true;
 	}
 
+	async reorderHosts(orderedIdsOrAliases: readonly string[]): Promise<readonly IAdeCloudHost[]> {
+		await this.ensureInitialized();
+		if (this.hosts.length <= 1 || !orderedIdsOrAliases.length) {
+			return [...this.hosts];
+		}
+		const remaining = [...this.hosts];
+		const next: IAdeCloudHost[] = [];
+		const takeMatch = (raw: string): IAdeCloudHost | undefined => {
+			const trimmed = raw.trim();
+			if (!trimmed) { return undefined; }
+			const lower = trimmed.toLowerCase();
+			let idx = remaining.findIndex(h => h.id === trimmed);
+			if (idx < 0) { idx = remaining.findIndex(h => h.alias === trimmed); }
+			if (idx < 0) { idx = remaining.findIndex(h => h.alias.toLowerCase() === lower || h.name.toLowerCase() === lower); }
+			if (idx < 0) { return undefined; }
+			return remaining.splice(idx, 1)[0];
+		};
+		for (const ref of orderedIdsOrAliases) {
+			const matched = takeMatch(ref);
+			if (matched) {
+				next.push(matched);
+			}
+		}
+		for (const rest of remaining) {
+			next.push(rest);
+		}
+		const changed = next.some((h, i) => h.id !== this.hosts[i]?.id);
+		if (!changed) {
+			return [...this.hosts];
+		}
+		this.hosts = next;
+		await this.enqueuePersist(false);
+		this._onDidChangeHosts.fire();
+		return [...this.hosts];
+	}
+
 	async recordRecentDirectory(idOrAlias: string, remotePath: string): Promise<IAdeCloudHost | undefined> {
 		await this.ensureInitialized();
 		const idx = this.hosts.findIndex(h => h.id === idOrAlias || h.alias === idOrAlias || h.alias.toLowerCase() === idOrAlias.toLowerCase());

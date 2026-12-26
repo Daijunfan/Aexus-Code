@@ -641,6 +641,7 @@ export interface IAdeCloudHostBackendService {
 	getHost(idOrAlias: string): Promise<IAdeCloudHost | undefined>;
 	upsertHost(input: IAdeCloudHostUpsertInput): Promise<IAdeCloudHost>;
 	deleteHost(idOrAlias: string): Promise<boolean>;
+	reorderHosts?(orderedIdsOrAliases: readonly string[]): Promise<readonly IAdeCloudHost[]>;
 	recordRecentDirectory(idOrAlias: string, remotePath: string): Promise<IAdeCloudHost | undefined>;
 	importFromVsCodeAndSshConfig(): Promise<IAdeCloudHostImportResult>;
 	testConnection(idOrAlias: string): Promise<IAdeCloudHostConnectionCheck>;

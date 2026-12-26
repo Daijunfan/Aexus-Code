@@ -4,10 +4,10 @@
  *--------------------------------------------------------------------------------------------*/
 
 import './media/adeCloudHosts.css';
-import { $, addDisposableListener, append, clearNode, Dimension, EventType, getActiveElement, isHTMLElement } from '../../../../base/browser/dom.js';
+import { $, addDisposableListener, append, clearNode, Dimension, EventType, getActiveElement, getWindow, isHTMLElement } from '../../../../base/browser/dom.js';
 import { StandardKeyboardEvent } from '../../../../base/browser/keyboardEvent.js';
 import { mainWindow } from '../../../../base/browser/window.js';
-import { toAction } from '../../../../base/common/actions.js';
+import { Separator, toAction } from '../../../../base/common/actions.js';
 import { disposableTimeout } from '../../../../base/common/async.js';
 import { CancellationToken } from '../../../../base/common/cancellation.js';
 import { Codicon } from '../../../../base/common/codicons.js';
@@ -178,7 +178,7 @@ export type AdeCloudHostStatus = 'ok' | 'err' | 'untested';
 export type AdeCloudHostLatencyTier = 'good' | 'warn' | 'bad' | 'none';
 export type AdeCloudHostOsFilter = 'all' | AdeCloudHostOs;
 export type AdeCloudHostStatusFilter = 'all' | AdeCloudHostStatus;
-export type AdeCloudHostSort = 'name' | 'latency' | 'checked';
+export type AdeCloudHostSort = 'custom' | 'name' | 'latency' | 'checked';
 export type AdeCloudHostView = 'grid' | 'list';
 
 export const ADE_CLOUD_HOST_STALE_CHECK_MS = 24 * 60 * 60 * 1000;
@@ -379,6 +379,8 @@ export function filterAndSortCloudHosts(hosts: readonly IAdeCloudHost[], query: 
 	});
 	const byName = (a: IAdeCloudHost, b: IAdeCloudHost) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base', numeric: true });
 	switch (query.sort) {
+		case 'custom':
+			return [...filtered];
 		case 'latency':
 			// Connected hosts by ascending latency, then failing, then untested.
 			return filtered.sort((a, b) => {
@@ -507,6 +509,7 @@ export class AdeCloudHostsEditorPane extends EditorPane {
 	private drawerAttemptedSave = false;
 
 	private readonly renderGridDisposables = this._register(new DisposableStore());
+	private readonly activeDragDisposables = this._register(new MutableDisposable());
 	private readonly drawerDisposables = this._register(new DisposableStore());
 	private readonly bannerDisposables = this._register(new DisposableStore());
 	private readonly bannerTimer = this._register(new MutableDisposable());
@@ -517,7 +520,7 @@ export class AdeCloudHostsEditorPane extends EditorPane {
 	private isSavingDrawer = false;
 	private readonly cards = new Map<string, ICardRefs>();
 	private selectedHostId: string | undefined;
-	private query: { text: string; os: AdeCloudHostOsFilter; status: AdeCloudHostStatusFilter; sort: AdeCloudHostSort } = { text: '', os: 'all', status: 'all', sort: 'name' };
+	private query: { text: string; os: AdeCloudHostOsFilter; status: AdeCloudHostStatusFilter; sort: AdeCloudHostSort } = { text: '', os: 'all', status: 'all', sort: 'custom' };
 	private view: AdeCloudHostView = 'grid';
 	private readonly testingIds = new Set<string>();
 	private readonly flashStates = new Map<string, 'ok' | 'err'>();
@@ -567,7 +570,7 @@ export class AdeCloudHostsEditorPane extends EditorPane {
 		const storedView = chStorage.get(VIEW_STORAGE_KEY, StorageScope.PROFILE);
 		this.view = storedView === 'list' ? 'list' : 'grid';
 		const storedSort = chStorage.get(SORT_STORAGE_KEY, StorageScope.PROFILE);
-		this.query.sort = storedSort === 'latency' || storedSort === 'checked' ? storedSort : 'name';
+		this.query.sort = storedSort === 'name' || storedSort === 'latency' || storedSort === 'checked' || storedSort === 'custom' ? storedSort : 'custom';
 		this._register(this.backend.onDidChangeHosts(() => {
 			void this.reloadHosts();
 		}));
@@ -694,7 +697,7 @@ export class AdeCloudHostsEditorPane extends EditorPane {
 		const latency = make('latency', Codicon.pulse, localize('adeChKpiLatencyShort', "avg"), {
 			title: localize('adeChKpiLatencyTooltip', "Average and p95 SSH handshake latency (click to sort by latency)"),
 			onClick: () => {
-				const nextSort: AdeCloudHostSort = this.query.sort === 'latency' ? 'name' : 'latency';
+				const nextSort: AdeCloudHostSort = this.query.sort === 'latency' ? 'custom' : 'latency';
 				this.query.sort = nextSort;
 				this.sortSelect.value = nextSort;
 				this.chStorage.store(SORT_STORAGE_KEY, this.query.sort, StorageScope.PROFILE, StorageTarget.USER);
@@ -776,6 +779,7 @@ export class AdeCloudHostsEditorPane extends EditorPane {
 		append(toolbar, $('.ade-ch-toolbar-spacer'));
 
 		const sortOptions: ReadonlyArray<{ value: AdeCloudHostSort; label: string }> = [
+			{ value: 'custom', label: localize('adeChSortCustom', "Sort: Custom order") },
 			{ value: 'name', label: localize('adeChSortName', "Sort: Name") },
 			{ value: 'latency', label: localize('adeChSortLatency', "Sort: Latency") },
 			{ value: 'checked', label: localize('adeChSortChecked', "Sort: Last checked") },
@@ -1011,6 +1015,7 @@ export class AdeCloudHostsEditorPane extends EditorPane {
 					: localize('adeChHeaderCountMany', "{0} hosts", total));
 		}
 		this.rootEl.classList.toggle('is-empty', this.hosts.length === 0);
+		this.rootEl.classList.toggle('is-filtered', !this.isUnfiltered());
 		if (this.hosts.length === 0) {
 			this.clearAllCards();
 			this.renderFirstRunEmptyState();
@@ -1120,8 +1125,22 @@ export class AdeCloudHostsEditorPane extends EditorPane {
 		card.setAttribute('aria-label', localize('adeChCardAria', "{0}, {1}, {2}", host.name, formatCloudHostTargetBadge(host), this.describeStatus(host)));
 		card.classList.toggle('is-stale', isCloudHostCheckStale(host));
 
-		// Head: OS badge · titles · latency · menu
+		// Head: Drag handle · OS badge · titles · latency · menu
 		const head = append(card, $('header.ade-ch-card-head'));
+		const dragHandle = append(head, $('span.codicon.codicon-gripper.ade-ch-drag-handle', {
+			title: localize('adeChDragReorderTip', "Drag to reorder host (Alt+Up / Alt+Down)"),
+			'aria-hidden': 'true',
+		}));
+		store.add(addDisposableListener(dragHandle, EventType.CLICK, (e: MouseEvent) => {
+			e.stopPropagation();
+		}));
+		store.add(addDisposableListener(dragHandle, EventType.MOUSE_DOWN, (e: MouseEvent) => {
+			if (e.button !== 0) {
+				return;
+			}
+			e.stopPropagation();
+			this.beginCardDrag(refs.host.id, card, e);
+		}));
 		const osKind = resolveAdeOsIconKind({
 			os: host.os,
 			distribution: host.lastTestStatus?.remoteUname,
@@ -1493,6 +1512,18 @@ export class AdeCloudHostsEditorPane extends EditorPane {
 		const index = cards.indexOf(card);
 		const host = this.cards.get(card.dataset.hostId!)?.host;
 		const columns = this.gridColumnCount();
+		if (evt.altKey && !evt.ctrlKey && !evt.metaKey && (evt.keyCode === KeyCode.UpArrow || evt.keyCode === KeyCode.DownArrow)) {
+			evt.preventDefault();
+			if (host && this.isUnfiltered()) {
+				const dir = evt.keyCode === KeyCode.UpArrow ? 'up' : 'down';
+				void this.reorderHost(host.id, dir).then(() => {
+					if (!this._store.isDisposed) {
+						this.cards.get(host.id)?.el.focus();
+					}
+				});
+			}
+			return;
+		}
 		switch (evt.keyCode) {
 			case KeyCode.RightArrow: evt.preventDefault(); this.focusCardAt(index + 1); return;
 			case KeyCode.LeftArrow: evt.preventDefault(); this.focusCardAt(index - 1); return;
@@ -1517,17 +1548,238 @@ export class AdeCloudHostsEditorPane extends EditorPane {
 		}
 	}
 
+	private isUnfiltered(): boolean {
+		return !this.query.text.trim() && this.query.os === 'all' && this.query.status === 'all';
+	}
+
+	private getCurrentFullOrderIds(): string[] {
+		if (this.query.sort === 'custom') {
+			return this.hosts.map(h => h.id);
+		}
+		return filterAndSortCloudHosts(this.hosts, {
+			text: '',
+			os: 'all',
+			status: 'all',
+			sort: this.query.sort,
+		}).map(h => h.id);
+	}
+
+	private async reorderHost(
+		hostId: string,
+		placement: 'up' | 'down' | 'top' | 'bottom' | { readonly beforeId?: string; readonly afterId?: string },
+	): Promise<void> {
+		if (this.hosts.length <= 1) {
+			return;
+		}
+		const baseIds = this.getCurrentFullOrderIds();
+		const currentIdx = baseIds.indexOf(hostId);
+		if (currentIdx < 0) {
+			return;
+		}
+		const nextIds = [...baseIds];
+		if (placement === 'up') {
+			if (currentIdx === 0) {
+				return;
+			}
+			[nextIds[currentIdx - 1], nextIds[currentIdx]] = [nextIds[currentIdx], nextIds[currentIdx - 1]];
+		} else if (placement === 'down') {
+			if (currentIdx === nextIds.length - 1) {
+				return;
+			}
+			[nextIds[currentIdx + 1], nextIds[currentIdx]] = [nextIds[currentIdx], nextIds[currentIdx + 1]];
+		} else if (placement === 'top') {
+			if (currentIdx === 0) {
+				return;
+			}
+			nextIds.splice(currentIdx, 1);
+			nextIds.unshift(hostId);
+		} else if (placement === 'bottom') {
+			if (currentIdx === nextIds.length - 1) {
+				return;
+			}
+			nextIds.splice(currentIdx, 1);
+			nextIds.push(hostId);
+		} else {
+			const anchorId = placement.beforeId ?? placement.afterId;
+			if (!anchorId || anchorId === hostId) {
+				return;
+			}
+			nextIds.splice(currentIdx, 1);
+			const anchorIdx = nextIds.indexOf(anchorId);
+			if (anchorIdx < 0) {
+				return;
+			}
+			const insertAt = placement.afterId ? anchorIdx + 1 : anchorIdx;
+			nextIds.splice(insertAt, 0, hostId);
+		}
+
+		const unchanged = nextIds.every((id, i) => id === baseIds[i]);
+		if (unchanged && this.query.sort === 'custom') {
+			return;
+		}
+
+		const byId = new Map(this.hosts.map(h => [h.id, h] as const));
+		const optimistic: IAdeCloudHost[] = [];
+		for (const id of nextIds) {
+			const found = byId.get(id);
+			if (found) {
+				optimistic.push(found);
+			}
+		}
+		this.hosts = optimistic;
+		if (this.query.sort !== 'custom') {
+			this.query.sort = 'custom';
+			this.sortSelect.value = 'custom';
+			this.chStorage.store(SORT_STORAGE_KEY, 'custom', StorageScope.PROFILE, StorageTarget.USER);
+		}
+		this.renderGrid();
+
+		try {
+			const persisted = await this.backend.reorderHosts?.(nextIds);
+			if (persisted && !this._store.isDisposed) {
+				this.hosts = persisted;
+				this.renderGrid();
+			}
+		} catch (err) {
+			if (!this._store.isDisposed) {
+				this.setBanner('err', err instanceof Error ? err.message : String(err));
+			}
+		}
+	}
+
+	private beginCardDrag(hostId: string, card: HTMLElement, startEvent: MouseEvent): void {
+		if (!this.isUnfiltered() || this.hosts.length <= 1) {
+			return;
+		}
+		const win = getWindow(card);
+		const startX = startEvent.clientX;
+		const startY = startEvent.clientY;
+		let dragging = false;
+		let dropTargetEl: HTMLElement | undefined;
+		let dropTargetId: string | undefined;
+		let dropPos: 'before' | 'after' = 'before';
+		const dragStore = new DisposableStore();
+		this.activeDragDisposables.value = dragStore;
+
+		const clearDropVisuals = () => {
+			if (dropTargetEl) {
+				dropTargetEl.classList.remove('is-drop-before', 'is-drop-after');
+				dropTargetEl = undefined;
+			}
+			dropTargetId = undefined;
+		};
+
+		dragStore.add({
+			dispose: () => {
+				clearDropVisuals();
+				card.classList.remove('is-dragging');
+				this.rootEl?.classList.remove('is-reordering');
+			},
+		});
+
+		const finishDrag = (commit: boolean) => {
+			const finalTargetId = dropTargetId;
+			const finalPos = dropPos;
+			const wasDragging = dragging;
+			this.activeDragDisposables.clear();
+			if (wasDragging) {
+				const suppressClick = (ev: MouseEvent) => {
+					ev.preventDefault();
+					ev.stopPropagation();
+				};
+				win.addEventListener('click', suppressClick, true);
+				win.setTimeout(() => win.removeEventListener('click', suppressClick, true), 0);
+				if (commit && finalTargetId && finalTargetId !== hostId) {
+					void this.reorderHost(hostId, finalPos === 'before' ? { beforeId: finalTargetId } : { afterId: finalTargetId });
+				}
+			}
+		};
+
+		dragStore.add(addDisposableListener(win, EventType.MOUSE_MOVE, (ev: MouseEvent) => {
+			if (!dragging) {
+				if (Math.hypot(ev.clientX - startX, ev.clientY - startY) < 5) {
+					return;
+				}
+				dragging = true;
+				card.classList.add('is-dragging');
+				this.rootEl.classList.add('is-reordering');
+			}
+			ev.preventDefault();
+			const candidates = this.visibleCardEls().filter(el => el !== card && el.dataset.hostId);
+			let bestEl: HTMLElement | undefined;
+			let bestDist = Number.POSITIVE_INFINITY;
+			for (const el of candidates) {
+				const rect = el.getBoundingClientRect();
+				if (ev.clientX >= rect.left && ev.clientX <= rect.right && ev.clientY >= rect.top && ev.clientY <= rect.bottom) {
+					bestEl = el;
+					bestDist = 0;
+					break;
+				}
+				const cx = rect.left + rect.width / 2;
+				const cy = rect.top + rect.height / 2;
+				const dist = Math.hypot(ev.clientX - cx, ev.clientY - cy);
+				if (dist < bestDist) {
+					bestDist = dist;
+					bestEl = el;
+				}
+			}
+			if (!bestEl || !bestEl.dataset.hostId) {
+				clearDropVisuals();
+				return;
+			}
+			const rect = bestEl.getBoundingClientRect();
+			const nextPos: 'before' | 'after' = this.view === 'list'
+				? (ev.clientY < rect.top + rect.height / 2 ? 'before' : 'after')
+				: (ev.clientY >= rect.top && ev.clientY <= rect.bottom
+					? (ev.clientX < rect.left + rect.width / 2 ? 'before' : 'after')
+					: (ev.clientY < rect.top + rect.height / 2 ? 'before' : 'after'));
+			if (dropTargetEl !== bestEl) {
+				clearDropVisuals();
+				dropTargetEl = bestEl;
+			}
+			dropTargetId = bestEl.dataset.hostId;
+			dropPos = nextPos;
+			bestEl.classList.toggle('is-drop-before', nextPos === 'before');
+			bestEl.classList.toggle('is-drop-after', nextPos === 'after');
+		}));
+		dragStore.add(addDisposableListener(win, EventType.MOUSE_UP, () => finishDrag(true)));
+		dragStore.add(addDisposableListener(win, EventType.KEY_DOWN, (ev: KeyboardEvent) => {
+			if (ev.key === 'Escape') {
+				ev.preventDefault();
+				ev.stopPropagation();
+				finishDrag(false);
+			}
+		}));
+	}
+
 	private showCardMenu(host: IAdeCloudHost, anchor: HTMLElement): void {
+		const orderIds = this.getCurrentFullOrderIds();
+		const idx = orderIds.indexOf(host.id);
+		const canMoveUp = idx > 0;
+		const canMoveDown = idx >= 0 && idx < orderIds.length - 1;
+		const actions = [
+			toAction({ id: 'ade.cloudHosts.edit', label: localize('adeChMenuEdit', "Edit Host..."), run: () => this.openDrawer(host) }),
+			toAction({ id: 'ade.cloudHosts.duplicate', label: localize('adeChMenuDuplicate', "Duplicate"), run: () => this.duplicateHost(host) }),
+			toAction({ id: 'ade.cloudHosts.copySsh', label: localize('adeChMenuCopySsh', "Copy ssh Command"), run: () => this.copyToClipboard(hostToSshCommand(host)) }),
+			toAction({ id: 'ade.cloudHosts.cloneRepo', label: localize('adeChMenuCloneRepo', "Clone Git Repo & Mount..."), enabled: Boolean(this.backend.remoteGitClone), run: () => this.cloneRepoOnHost(host) }),
+			toAction({ id: 'ade.cloudHosts.test', label: localize('adeChMenuTest', "Test Connection"), enabled: !this.testingIds.has(host.id), run: () => this.testHost(host) }),
+		];
+		if (this.hosts.length > 1) {
+			actions.push(
+				new Separator(),
+				toAction({ id: 'ade.cloudHosts.moveUp', label: localize('adeChMenuMoveUp', "Move Up"), enabled: canMoveUp, run: () => this.reorderHost(host.id, 'up') }),
+				toAction({ id: 'ade.cloudHosts.moveDown', label: localize('adeChMenuMoveDown', "Move Down"), enabled: canMoveDown, run: () => this.reorderHost(host.id, 'down') }),
+				toAction({ id: 'ade.cloudHosts.moveTop', label: localize('adeChMenuMoveTop', "Move to Top"), enabled: canMoveUp, run: () => this.reorderHost(host.id, 'top') }),
+				toAction({ id: 'ade.cloudHosts.moveBottom', label: localize('adeChMenuMoveBottom', "Move to Bottom"), enabled: canMoveDown, run: () => this.reorderHost(host.id, 'bottom') }),
+			);
+		}
+		actions.push(
+			new Separator(),
+			toAction({ id: 'ade.cloudHosts.delete', label: localize('adeChMenuDelete', "Delete Host..."), run: () => this.deleteHost(host) }),
+		);
 		this.contextMenuService.showContextMenu({
 			getAnchor: () => anchor,
-			getActions: () => [
-				toAction({ id: 'ade.cloudHosts.edit', label: localize('adeChMenuEdit', "Edit Host..."), run: () => this.openDrawer(host) }),
-				toAction({ id: 'ade.cloudHosts.duplicate', label: localize('adeChMenuDuplicate', "Duplicate"), run: () => this.duplicateHost(host) }),
-				toAction({ id: 'ade.cloudHosts.copySsh', label: localize('adeChMenuCopySsh', "Copy ssh Command"), run: () => this.copyToClipboard(hostToSshCommand(host)) }),
-				toAction({ id: 'ade.cloudHosts.cloneRepo', label: localize('adeChMenuCloneRepo', "Clone Git Repo & Mount..."), enabled: Boolean(this.backend.remoteGitClone), run: () => this.cloneRepoOnHost(host) }),
-				toAction({ id: 'ade.cloudHosts.test', label: localize('adeChMenuTest', "Test Connection"), enabled: !this.testingIds.has(host.id), run: () => this.testHost(host) }),
-				toAction({ id: 'ade.cloudHosts.delete', label: localize('adeChMenuDelete', "Delete Host..."), run: () => this.deleteHost(host) }),
-			],
+			getActions: () => actions,
 		});
 	}
 

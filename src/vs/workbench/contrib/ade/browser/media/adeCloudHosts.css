@@ -2184,3 +2184,70 @@ html.ade-page-hidden .monaco-workbench .ade-ch-console *::after {
 	background: transparent;
 	border-color: var(--vscode-contrastBorder);
 }
+
+/* ---------- Card drag-to-reorder handle & drop indicators ---------- */
+
+.monaco-workbench .ade-ch-console .ade-ch-drag-handle {
+	flex-shrink: 0;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 18px;
+	height: 24px;
+	margin-left: -4px;
+	margin-right: -4px;
+	border-radius: 5px;
+	font-size: 13px;
+	color: var(--vscode-descriptionForeground);
+	opacity: 0.36;
+	cursor: grab;
+	user-select: none;
+	transition: opacity 120ms ease, color 120ms ease, background 120ms ease;
+}
+
+.monaco-workbench .ade-ch-console .ade-ch-card:hover .ade-ch-drag-handle,
+.monaco-workbench .ade-ch-console .ade-ch-card:focus-within .ade-ch-drag-handle {
+	opacity: 0.82;
+}
+
+.monaco-workbench .ade-ch-console .ade-ch-drag-handle:hover {
+	opacity: 1;
+	color: var(--vscode-foreground);
+	background: color-mix(in srgb, var(--vscode-foreground) 7%, transparent);
+}
+
+.monaco-workbench .ade-ch-console .ade-ch-drag-handle:active,
+.monaco-workbench .ade-ch-console.is-reordering,
+.monaco-workbench .ade-ch-console.is-reordering .ade-ch-drag-handle {
+	cursor: grabbing;
+	user-select: none;
+}
+
+.monaco-workbench .ade-ch-console.is-filtered .ade-ch-drag-handle {
+	opacity: 0.16;
+	cursor: not-allowed;
+	pointer-events: none;
+}
+
+.monaco-workbench .ade-ch-console .ade-ch-card.is-dragging {
+	opacity: 0.46;
+	transform: scale(0.985);
+	border-style: dashed;
+	border-color: var(--ch-cloud);
+}
+
+.monaco-workbench .ade-ch-console .ade-ch-card.is-drop-before {
+	box-shadow: -3px 0 0 0 var(--ch-cloud), 0 0 0 1px color-mix(in srgb, var(--ch-cloud) 45%, transparent);
+}
+
+.monaco-workbench .ade-ch-console .ade-ch-card.is-drop-after {
+	box-shadow: 3px 0 0 0 var(--ch-cloud), 0 0 0 1px color-mix(in srgb, var(--ch-cloud) 45%, transparent);
+}
+
+.monaco-workbench .ade-ch-console[data-view="list"] .ade-ch-card.is-drop-before {
+	box-shadow: inset 0 2px 0 0 var(--ch-cloud);
+}
+
+.monaco-workbench .ade-ch-console[data-view="list"] .ade-ch-card.is-drop-after {
+	box-shadow: inset 0 -2px 0 0 var(--ch-cloud);
+}

@@ -44,6 +44,11 @@ export class AdeCloudHostBackendChannel implements IServerChannel<string> {
 				return await this.service.upsertHost(args[0] as IAdeCloudHostUpsertInput) as unknown as T;
 			case 'deleteHost':
 				return await this.service.deleteHost(args[0] as string) as unknown as T;
+			case 'reorderHosts':
+				if (!this.service.reorderHosts) {
+					return await this.service.listHosts() as unknown as T;
+				}
+				return await this.service.reorderHosts(Array.isArray(args[0]) ? args[0] as readonly string[] : []) as unknown as T;
 			case 'recordRecentDirectory':
 				return await this.service.recordRecentDirectory(args[0] as string, args[1] as string) as unknown as T;
 			case 'importFromVsCodeAndSshConfig':
@@ -186,6 +191,10 @@ export class AdeCloudHostBackendChannelClient implements IAdeCloudHostBackendSer
 
 	deleteHost(idOrAlias: string): Promise<boolean> {
 		return this.channel.call('deleteHost', [idOrAlias]);
+	}
+
+	reorderHosts(orderedIdsOrAliases: readonly string[]): Promise<readonly IAdeCloudHost[]> {
+		return this.channel.call('reorderHosts', [orderedIdsOrAliases]);
 	}
 
 	recordRecentDirectory(idOrAlias: string, remotePath: string): Promise<IAdeCloudHost | undefined> {

@@ -245,7 +245,38 @@ CommandsRegistry.registerCommand('aexus.ade.control', async (accessor, args: str
 			if (verb === 'ade') { pane.showSessions(); } else { pane.showProject(); }
 			return 'ide';
 		}
-		case 'hosts': return (await accessor.get(IAdeCloudHostBackendService).listHosts()).map(h => ({ alias: h.alias, name: h.name, os: h.os }));
+		case 'hosts': {
+			const backend = accessor.get(IAdeCloudHostBackendService);
+			const formatHosts = (list: readonly { readonly alias: string; readonly name: string; readonly os: string }[]) =>
+				list.map((h, idx) => ({ alias: h.alias, name: h.name, os: h.os, position: idx + 1 }));
+			if (!verb || verb === 'list') {
+				return formatHosts(await backend.listHosts());
+			}
+			const current = await backend.listHosts();
+			const resolveHost = (raw: string) => {
+				const trimmed = raw.trim();
+				const lower = trimmed.toLowerCase();
+				const match = current.find(h => h.id === trimmed || h.alias === trimmed)
+					?? current.find(h => h.alias.toLowerCase() === lower || h.name.toLowerCase() === lower);
+				if (!match) { throw new Error(`Unknown host: ${raw}`); }
+				return match;
+			};
+			if (verb === 'reorder') {
+				const refs = args.slice(2);
+				required(refs[0], 'host alias');
+				const resolved = refs.map(r => resolveHost(r).id);
+				const updated = backend.reorderHosts ? await backend.reorderHosts(resolved) : current;
+				return formatHosts(updated);
+			}
+			if (verb === 'top' || verb === 'bottom') {
+				const target = resolveHost(required(first, 'host alias'));
+				const rest = current.filter(h => h.id !== target.id).map(h => h.id);
+				const nextOrder = verb === 'top' ? [target.id, ...rest] : [...rest, target.id];
+				const updated = backend.reorderHosts ? await backend.reorderHosts(nextOrder) : current;
+				return formatHosts(updated);
+			}
+			throw new Error('Unknown hosts command');
+		}
 		case 'engines': return commands.executeCommand('aexus.agentEngines.list', verb ? project(verb).uri : undefined);
 		case 'page':
 			if (!['list', 'new', 'switch', 'rename', 'move', 'copy', 'reorder', 'order', 'close', 'project'].includes(verb)) { throw new Error('Unknown page command'); }
