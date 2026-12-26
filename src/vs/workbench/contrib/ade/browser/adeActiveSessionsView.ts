@@ -2482,7 +2482,7 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 		back.onclick = () => this.showSessions();
 		this.storageService?.store('aexus.ade.secretary.engine', entry.engineId, StorageScope.PROFILE, StorageTarget.USER);
 		const engineName = this.adeSessions?.getEngineName(entry.engineId) ?? entry.engineId;
-		const engineIcon = this.adeSessions?.getIcon(entry.engineId);
+		const engineIcon = this.adeSessions?.getIcon?.(entry.engineId);
 		const switchLabel = adeBi('Switch secretary engine', '切换秘书引擎');
 		const choose = append(this.chatHeader, $('button.ade-secretary-engine', { type: 'button', title: switchLabel + ' · ' + engineName, 'aria-label': switchLabel }));
 		if (URI.isUri(engineIcon)) {

@@ -4,14 +4,17 @@
  *--------------------------------------------------------------------------------------------*/
 
 import './media/adePages.css';
-import { $, addDisposableListener, append, EventHelper, EventType, getWindow } from '../../../../base/browser/dom.js';
+import { $, addDisposableListener, append, EventHelper, EventType, getWindow, isHTMLElement } from '../../../../base/browser/dom.js';
 import { AnchorAlignment } from '../../../../base/browser/ui/contextview/contextview.js';
 import { IAction, Separator, SubmenuAction, toAction } from '../../../../base/common/actions.js';
 import { RunOnceScheduler, Sequencer } from '../../../../base/common/async.js';
-import { Disposable, DisposableStore } from '../../../../base/common/lifecycle.js';
+import { Disposable, DisposableStore, MutableDisposable } from '../../../../base/common/lifecycle.js';
+import { Schemas } from '../../../../base/common/network.js';
 import { basename } from '../../../../base/common/resources.js';
-import { IMenuService, MenuId } from '../../../../platform/actions/common/actions.js';
+import { URI } from '../../../../base/common/uri.js';
+import { IMenuService, MenuId, MenuRegistry } from '../../../../platform/actions/common/actions.js';
 import { CommandsRegistry, ICommandService } from '../../../../platform/commands/common/commands.js';
+import { ContextKeyExpr } from '../../../../platform/contextkey/common/contextkey.js';
 import { ContextMenuService } from '../../../../platform/contextview/browser/contextMenuService.js';
 import { MenuActionWithSubmenu } from '../../../../base/browser/ui/menu/menu.js';
 import { EditorActivation } from '../../../../platform/editor/common/editor.js';
@@ -20,8 +23,9 @@ import { INotificationService } from '../../../../platform/notification/common/n
 import { IQuickInputService } from '../../../../platform/quickinput/common/quickInput.js';
 import { IStorageService, StorageScope, StorageTarget } from '../../../../platform/storage/common/storage.js';
 import { MainEditorPart } from '../../../browser/parts/editor/editorPart.js';
+import { registerEditorTabContextMenuHook } from '../../../browser/parts/editor/editorTabsControl.js';
 import { IWorkbenchContribution } from '../../../common/contributions.js';
-import { GroupModelChangeKind } from '../../../common/editor.js';
+import { GroupModelChangeKind, isEditorCommandsContext } from '../../../common/editor.js';
 import { EditorInput } from '../../../common/editor/editorInput.js';
 import { GroupDirection, IEditorGroup, IEditorGroupsService } from '../../../services/editor/common/editorGroupsService.js';
 import { IEditorService } from '../../../services/editor/common/editorService.js';
@@ -31,8 +35,22 @@ import { AdePageTab } from './adePageTab.js';
 import { borrowSingletonSessionEditor, IAdeEngineSession, IAdeSessionsService, isSingletonSessionEditor, openAgentSessionInEditor, sessionKey } from './adeSessionsService.js';
 
 const key = 'aexus.mainPages.v1';
+const EditorTabMoveToPageMenuId = MenuId.for('aexus.editorTab.moveToPage');
+const EditorTabCopyToPageMenuId = MenuId.for('aexus.editorTab.copyToPage');
+const RENAME_SESSION_TAB_CMD = 'aexus.editorTab.renameSession';
 interface Page { name: string; groups: number[]; active: number }
 interface Tab { id: number; editor: EditorInput }
+
+function findElementByClass(root: Element | undefined, cls: string): HTMLElement | undefined {
+	if (!root) { return undefined; }
+	for (let i = 0; i < root.children.length; i++) {
+		const child = root.children[i];
+		if (child.classList.contains(cls)) { return child as HTMLElement; }
+		const nested = findElementByClass(child, cls);
+		if (nested) { return nested; }
+	}
+	return undefined;
+}
 
 function tabKey(editor: EditorInput) {
 	return sessionKey(editor) ?? editor.resource?.toString();
@@ -98,12 +116,15 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 	private pages: Page[] = [];
 	private current!: Page;
 	private creating = false;
+	private closingPage = false;
 	private readonly renderSoon = this._register(new RunOnceScheduler(() => this.render(), 0));
 	private readonly loadSoon = this._register(new RunOnceScheduler(() => this.loadTab(), 30));
 	private readonly categories = new Sequencer();
 	private readonly deduplicate = this._register(new RunOnceScheduler(() => this.removeDuplicates(), 0));
 	private readonly opening = new Set<EditorInput>();
 	private renamePopover: DisposableStore | undefined;
+	private readonly tabContextSubmenus = this._register(new MutableDisposable<DisposableStore>());
+	private lastContextTabNode: HTMLElement | undefined;
 
 	constructor(
 		@IEditorGroupsService groups: IEditorGroupsService,
@@ -147,6 +168,7 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 			if (!this.creating) { this.current.groups.push(group.id); this.save(); }
 		}));
 		this._register(part.onDidChangeActiveGroup(group => {
+			if (this.closingPage) { return; }
 			const page = this.owner(group.id);
 			if (!page) { return; }
 			const changed = this.current !== page;
@@ -160,9 +182,13 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 			const page = this.owner(group.id);
 			if (!page) { return; }
 			page.groups = page.groups.filter(id => id !== group.id);
-			if (!page.groups.length) { this.pages.splice(this.pages.indexOf(page), 1); }
-			else if (!page.groups.includes(page.active)) { page.active = page.groups[0]; }
-			if (this.pages.length) {
+			if (!page.groups.length) {
+				const idx = this.pages.indexOf(page);
+				if (idx >= 0) { this.pages.splice(idx, 1); }
+			} else if (!page.groups.includes(page.active)) {
+				page.active = page.groups[0];
+			}
+			if (!this.closingPage && this.pages.length) {
 				this.current = this.owner(part.activeGroup.id) ?? this.pages[0];
 				this.show();
 				this.save();
@@ -172,6 +198,7 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 			if (!maximized && this.pages.length > 1) { this.show(); }
 		}));
 		this._register(CommandsRegistry.registerCommand('aexus.pages', (_accessor, verb: string, name?: string, value?: string, rows?: IAdeEngineSession[], cliArgs?: string[]) => this.run(verb, name, value, rows, cliArgs)));
+		this.registerTabContextMenus();
 		this.updateGroups();
 		if (this.pages.length > 1) { this.show(); }
 		this.render();
@@ -220,8 +247,9 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 	}
 
 	private create(title = adeBi('Page', '页面'), background = false): Page {
-		let name = title.trim() || adeBi('Page', '页面');
-		for (let n = 2; this.pages.some(p => p.name === name); n++) { name = title.trim() + ' ' + n; }
+		const base = title.trim() || adeBi('Page', '页面');
+		let name = base;
+		for (let n = 2; this.pages.some(p => p.name === name); n++) { name = base + ' ' + n; }
 		this.creating = true;
 		let group: IEditorGroup;
 		try { group = this.part.addGroup(this.part.activeGroup, GroupDirection.RIGHT); }
@@ -241,17 +269,64 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 
 	private async close(page: Page): Promise<void> {
 		if (this.pages.length === 1 || !this.pages.includes(page)) { return; }
-		for (const id of [...page.groups]) {
-			const group = this.part.getGroup(id);
-			if (!group || !await group.closeAllEditors()) { return; }
-			if (this.part.getGroup(id)?.isEmpty) { this.part.removeGroup(id); }
+		const wasCurrent = page === this.current;
+		const prevCurrent = this.current;
+		const oldIndex = this.pages.indexOf(page);
+		this.closingPage = true;
+		try {
+			for (const id of [...page.groups]) {
+				const group = this.part.getGroup(id);
+				if (!group || !await group.closeAllEditors()) { return; }
+				if (this.part.getGroup(id)?.isEmpty) { this.part.removeGroup(id); }
+			}
+		} finally {
+			this.closingPage = false;
+			if (this.pages.length) {
+				const closed = !this.pages.includes(page);
+				const next = closed
+					? (wasCurrent ? this.pages[Math.min(oldIndex, this.pages.length - 1)] : (this.pages.includes(prevCurrent) ? prevCurrent : this.pages[0]))
+					: (this.pages.includes(prevCurrent) ? prevCurrent : this.pages[0]);
+				this.current = next;
+				if (closed || this.owner(this.part.activeGroup.id) !== next) {
+					this.select(next);
+				}
+				this.show();
+				this.save();
+			}
 		}
 	}
 
+	private movePageToIndex(page: Page, targetIndex: number): void {
+		const from = this.pages.indexOf(page);
+		const to = Math.max(0, Math.min(targetIndex, this.pages.length - 1));
+		if (from < 0 || to < 0 || from === to) { return; }
+		this.pages.splice(from, 1);
+		this.pages.splice(to, 0, page);
+		this.save();
+	}
+
 	private reorder(source: Page, target: Page): void {
-		const index = this.pages.indexOf(target);
-		this.pages.splice(this.pages.indexOf(source), 1);
-		this.pages.splice(index, 0, source);
+		const from = this.pages.indexOf(source);
+		const to = this.pages.indexOf(target);
+		if (from < 0 || to < 0 || from === to) { return; }
+		this.movePageToIndex(source, to);
+	}
+
+	private orderPages(names: string[]): void {
+		if (!names.length) { return; }
+		const seen = new Set<string>();
+		const ordered: Page[] = [];
+		for (const raw of names) {
+			const page = this.pages.find(p => p.name === raw);
+			if (!page) { throw new Error(`Unknown page: ${raw}`); }
+			if (seen.has(page.name)) { throw new Error(`Duplicate page name: ${raw}`); }
+			seen.add(page.name);
+			ordered.push(page);
+		}
+		for (const page of this.pages) {
+			if (!seen.has(page.name)) { ordered.push(page); }
+		}
+		this.pages = ordered;
 		this.save();
 	}
 
@@ -314,6 +389,214 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 			if (first) { await this.part.getGroup(first.id)!.openEditor(first.editor, { pinned: true }); }
 		}
 		return { toPage: page.name, created: !existing, switched, fromPages: [...new Set(moved.map(m => m.fromPage))], moved, skipped, pages: this.listPages() };
+	}
+
+	private async resolveSessionForEditor(editor: EditorInput): Promise<IAdeEngineSession | undefined> {
+		const key = sessionKey(editor);
+		if (!key) { return undefined; }
+		const resource = URI.parse(key);
+		if (editor instanceof AdePageTab) {
+			return { ...editor.session, label: this.sessions.getSessionTitle?.(resource) || editor.session.label };
+		}
+		const meta = this.sessions.getSessionMeta?.(resource);
+		if (meta) {
+			return { ...meta, label: this.sessions.getSessionTitle?.(resource) || meta.label || editor.getName() };
+		}
+		const info = await Promise.resolve(this.factory.invokeFunction(accessor => {
+			try {
+				return accessor.get(ICommandService).executeCommand<Partial<IAdeEngineSession> | undefined>('aexus.agentEngines.info', resource);
+			} catch {
+				return undefined;
+			}
+		})).catch(() => undefined);
+		return {
+			...info,
+			resource,
+			label: this.sessions.getSessionTitle?.(resource) || info?.label || editor.getName(),
+			engineId: info?.engineId || resource.scheme,
+			projectUri: info?.projectUri ? URI.revive(info.projectUri) : URI.from({ scheme: Schemas.file, path: '/' }),
+		};
+	}
+
+	private async copyTabs({ target, refs, from, create, switched }: ReturnType<typeof parseMove>, explicitTabs?: Tab[]) {
+		const sources = [...from].map(name => {
+			const page = this.pages.find(p => p.name === name);
+			if (!page) { throw new Error(`Unknown source page: ${name}`); }
+			return page;
+		});
+		const existing = this.pages.find(p => p.name === target);
+		if (!existing && !create) { throw new Error('Choose a page from page list (or pass --create)'); }
+		const page = existing ?? this.create(target, true);
+		const active = this.part.activeGroup;
+		const requests: (Tab | string)[] = explicitTabs?.length ? explicitTabs
+			: refs.length ? refs
+				: sources.length ? sources.flatMap(p => this.listedTabs(p))
+					: active.activeEditor ? [{ id: active.id, editor: active.activeEditor }] : [];
+		if (!sources.length && refs.length) {
+			sources.push(this.current, ...this.pages.filter(p => p !== this.current && p !== page));
+		}
+
+		const copied: (ReturnType<typeof describeTab> & { fromPage: string })[] = [];
+		const skipped: { ref: string; reason: 'not-found' | 'ambiguous' | 'already-on-target' | 'not-session' }[] = [];
+		let first: Tab | undefined;
+		for (const request of requests) {
+			const tab = typeof request === 'string'
+				? findTab(sources.flatMap(p => this.listedTabs(p)), request) ?? findTab(this.listedTabs(page), request)
+				: request;
+			if (!tab || tab === 'ambiguous') {
+				skipped.push({ ref: String(request), reason: tab ?? 'not-found' });
+				continue;
+			}
+			const sourcePage = this.owner(tab.id)!;
+			const info = describeTab(tab);
+			const uri = sessionKey(tab.editor);
+			if (!uri) {
+				skipped.push({ ref: typeof request === 'string' ? request : info.uri ?? info.title, reason: 'not-session' });
+				continue;
+			}
+			const onTarget = this.openSessionsOnPage(page).get(uri);
+			if (onTarget || sourcePage === page) {
+				skipped.push({ ref: typeof request === 'string' ? request : info.uri ?? info.title, reason: 'already-on-target' });
+				first ??= onTarget ?? tab;
+				continue;
+			}
+			const session = await this.resolveSessionForEditor(tab.editor);
+			if (!session) {
+				skipped.push({ ref: typeof request === 'string' ? request : info.uri ?? info.title, reason: 'not-session' });
+				continue;
+			}
+			const destination = this.group(page);
+			const copyTab = this.factory.createInstance(AdePageTab, session);
+			await destination.openEditor(copyTab, {
+				index: destination.count,
+				pinned: true,
+				inactive: destination.count > 0,
+				preserveFocus: true,
+				activation: EditorActivation.PRESERVE,
+			});
+			first ??= { id: destination.id, editor: copyTab };
+			copied.push({ ...info, fromPage: sourcePage.name });
+		}
+		if (switched) {
+			if (first) { page.active = first.id; }
+			this.select(page);
+			if (first) { await this.part.getGroup(first.id)!.openEditor(first.editor, { pinned: true }); }
+		}
+		return { toPage: page.name, created: !existing, switched, fromPages: [...new Set(copied.map(c => c.fromPage))], copied, skipped, pages: this.listPages() };
+	}
+
+	private resolveContextTab(arg1?: unknown, arg2?: unknown): Tab | undefined {
+		const ctx = [arg1, arg2].find(isEditorCommandsContext);
+		if (ctx) {
+			const group = this.part.getGroup(ctx.groupId);
+			const editor = ctx.editorIndex !== undefined ? group?.getEditorByIndex(ctx.editorIndex) : (group?.activeEditor ?? undefined);
+			if (group && editor) { return { id: group.id, editor }; }
+		}
+		const group = this.part.activeGroup;
+		return group.activeEditor ? { id: group.id, editor: group.activeEditor } : undefined;
+	}
+
+	private registerTabContextMenus(): void {
+		this._register(CommandsRegistry.registerCommand(RENAME_SESSION_TAB_CMD, (_accessor, arg1?: unknown, arg2?: unknown) => {
+			const tab = this.resolveContextTab(arg1, arg2);
+			if (!tab) { return; }
+			const key = sessionKey(tab.editor);
+			if (!key) { return; }
+			const anchor = this.lastContextTabNode?.isConnected ? this.lastContextTabNode : this.button;
+			this.promptSessionRename(tab.editor, URI.parse(key), anchor);
+		}));
+
+		this._register(MenuRegistry.appendMenuItem(MenuId.EditorTitleContext, {
+			command: {
+				id: RENAME_SESSION_TAB_CMD,
+				title: adeBi('Rename Session', '重命名会话'),
+			},
+			group: '1_ade_session',
+			order: 1,
+			when: ContextKeyExpr.has('adeSessionTab'),
+		}));
+		this._register(MenuRegistry.appendMenuItem(MenuId.EditorTitleContext, {
+			submenu: EditorTabMoveToPageMenuId,
+			title: adeBi('Move to Page', '移动到页面'),
+			group: '1_ade_session',
+			order: 2,
+			when: ContextKeyExpr.has('adeTabOnPage'),
+		}));
+		this._register(MenuRegistry.appendMenuItem(MenuId.EditorTitleContext, {
+			submenu: EditorTabCopyToPageMenuId,
+			title: adeBi('Copy to Page', '复制到页面'),
+			group: '1_ade_session',
+			order: 3,
+			when: ContextKeyExpr.has('adeSessionTab'),
+		}));
+
+		this._register(registerEditorTabContextMenuHook((editor, group, tabNode, contextKeyService) => {
+			const page = this.owner(group.id);
+			const key = sessionKey(editor);
+			contextKeyService.createKey('adeSessionTab', Boolean(key)).set(Boolean(key));
+			contextKeyService.createKey('adeTabOnPage', Boolean(page)).set(Boolean(page));
+			this.lastContextTabNode = tabNode;
+
+			const subStore = new DisposableStore();
+			this.tabContextSubmenus.value = subStore;
+			const others = this.pages.filter(p => p !== page);
+
+			const addTarget = (menuId: MenuId, cmdId: string, title: string, groupName: string, order: number, run: (tab: Tab) => Promise<unknown> | void) => {
+				subStore.add(CommandsRegistry.registerCommand(cmdId, (_accessor, arg1?: unknown, arg2?: unknown) => {
+					const clicked = this.resolveContextTab(arg1, arg2);
+					if (clicked) { return run(clicked); }
+					return undefined;
+				}));
+				subStore.add(MenuRegistry.appendMenuItem(menuId, {
+					command: { id: cmdId, title },
+					group: groupName,
+					order,
+				}));
+			};
+
+			others.forEach((p, idx) => {
+				const label = `${p.name}  ·  ${this.listedTabs(p).length}`;
+				addTarget(
+					EditorTabMoveToPageMenuId,
+					`aexus.editorTab.moveToPage.${p.active}`,
+					label,
+					'1_pages',
+					idx,
+					tab => this.moveTabs({ target: p.name, refs: [], from: new Set(), create: false, switched: false }, [tab]),
+				);
+				addTarget(
+					EditorTabCopyToPageMenuId,
+					`aexus.editorTab.copyToPage.${p.active}`,
+					label,
+					'1_pages',
+					idx,
+					tab => this.copyTabs({ target: p.name, refs: [], from: new Set(), create: false, switched: false }, [tab]),
+				);
+			});
+
+			addTarget(
+				EditorTabMoveToPageMenuId,
+				'aexus.editorTab.moveToPage.new',
+				adeBi('New page', '新建主页面'),
+				'2_new',
+				1,
+				tab => {
+					const dest = this.create(undefined, true);
+					return this.moveTabs({ target: dest.name, refs: [], from: new Set(), create: false, switched: false }, [tab]);
+				},
+			);
+			addTarget(
+				EditorTabCopyToPageMenuId,
+				'aexus.editorTab.copyToPage.new',
+				adeBi('New page', '新建主页面'),
+				'2_new',
+				1,
+				tab => {
+					const dest = this.create(undefined, true);
+					return this.copyTabs({ target: dest.name, refs: [], from: new Set(), create: false, switched: false }, [tab]);
+				},
+			);
+		}));
 	}
 
 	private async collectProject(project?: string): Promise<void> {
@@ -486,9 +769,12 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 
 	private async run(verb: string, name?: string, value?: string, rows?: IAdeEngineSession[], cliArgs?: string[]) {
 		const page = this.pages.find(p => p.name === name);
-		const args = cliArgs ?? [name, value].filter(arg => arg !== undefined);
+		const args = cliArgs ?? [name, value].filter((arg): arg is string => arg !== undefined);
 		switch (verb) {
 			case 'list': break;
+			case 'order':
+				this.orderPages(args);
+				break;
 			case 'new': {
 				const names = args.filter(arg => arg !== '--background');
 				if (names.length > 1 || names[0]?.startsWith('--')) { throw new Error('Expected page new [--background] [NAME]'); }
@@ -496,9 +782,46 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 				break;
 			}
 			case 'move': return this.moveTabs(parseMove(args));
+			case 'copy': return this.copyTabs(parseMove(args));
 			case 'project': await this.collectProject(name); break;
 			case 'category': await this.categories.queue(() => this.openCategory(name!, rows!, value === '--background')); break;
 			case 'retry': return this.loadTab();
+			case 'reorder': {
+				if (args.length >= 3 && args[2] !== 'before' && args[2] !== 'after') {
+					this.orderPages(args);
+					break;
+				}
+				if (!page) { throw new Error('Choose a page from page list'); }
+				const destination = args[1] ?? value;
+				if (!destination) { throw new Error('Choose a target page, position, or top/bottom/up/down'); }
+				const from = this.pages.indexOf(page);
+				if (destination === 'top') {
+					this.movePageToIndex(page, 0);
+				} else if (destination === 'bottom') {
+					this.movePageToIndex(page, this.pages.length - 1);
+				} else if (destination === 'up') {
+					this.movePageToIndex(page, Math.max(0, from - 1));
+				} else if (destination === 'down') {
+					this.movePageToIndex(page, Math.min(this.pages.length - 1, from + 1));
+				} else if (/^\d+$/.test(destination)) {
+					const pos = Number(destination);
+					if (pos < 1) { throw new Error('Page position must be >= 1'); }
+					this.movePageToIndex(page, Math.min(pos - 1, this.pages.length - 1));
+				} else {
+					const target = this.pages.find(p => p.name === destination);
+					if (!target) { throw new Error('Choose a target page, position, or top/bottom/up/down'); }
+					const placement = args[2];
+					if (placement === 'before' || placement === 'after') {
+						if (target !== page) {
+							const rest = this.pages.filter(p => p !== page);
+							this.movePageToIndex(page, rest.indexOf(target) + (placement === 'after' ? 1 : 0));
+						}
+					} else {
+						this.reorder(page, target);
+					}
+				}
+				break;
+			}
 			default:
 				if (!page) { throw new Error('Choose a page from page list'); }
 				switch (verb) {
@@ -508,12 +831,6 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 						if (value !== '--yes') { throw new Error('Page close requires --yes'); }
 						await this.close(page);
 						break;
-					case 'reorder': {
-						const target = this.pages.find(p => p.name === value);
-						if (!target) { throw new Error('Choose a target page'); }
-						this.reorder(page, target);
-						break;
-					}
 					default: throw new Error('Unknown page command');
 				}
 		}
@@ -521,10 +838,14 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 	}
 
 	private listPages() {
-		return this.pages.map(p => ({
-			name: p.name, active: p === this.current,
-			tabs: this.listedTabs(p).map(describeTab),
-		}));
+		return this.pages.map((p, index) => {
+			const tabs = this.listedTabs(p).map(describeTab);
+			return {
+				name: p.name, active: p === this.current,
+				position: index + 1, index, tabCount: tabs.length,
+				tabs,
+			};
+		});
 	}
 
 	override dispose(): void {
@@ -539,27 +860,40 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 		}
 	}
 
-	private promptName(page: Page): void {
+	private promptInlineRename(options: {
+		anchor: HTMLElement;
+		title: string;
+		ariaLabel: string;
+		initialValue: string;
+		align: 'left' | 'right';
+		validate: (raw: string) => string | undefined;
+		onCommit: (trimmed: string) => Promise<void> | void;
+	}): void {
 		this.closeRenamePopover();
-		const win = getWindow(this.button);
+		const win = getWindow(options.anchor);
 		const doc = win.document;
 		if (!doc.body) { return; }
 
 		const store = new DisposableStore();
 		this.renamePopover = store;
 
-		const popover = append(doc.body, $('.ade-page-rename-popover', { role: 'dialog', 'aria-label': adeBi('Rename page', '重命名页面') }));
-		const rect = this.button.getBoundingClientRect();
+		const popover = append(doc.body, $('.ade-page-rename-popover', { role: 'dialog', 'aria-label': options.title }));
+		const rect = options.anchor.getBoundingClientRect();
 		const top = Math.max(8, Math.round((rect.height ? rect.bottom : 36) + 4));
-		const right = Math.max(8, Math.round(win.innerWidth - (rect.width ? rect.right : win.innerWidth - 12)));
 		popover.style.top = `${top}px`;
-		popover.style.right = `${right}px`;
+		if (options.align === 'left') {
+			const left = Math.max(8, Math.min(Math.round(rect.width ? rect.left : 12), Math.max(8, win.innerWidth - 232)));
+			popover.style.left = `${left}px`;
+		} else {
+			const right = Math.max(8, Math.round(win.innerWidth - (rect.width ? rect.right : win.innerWidth - 12)));
+			popover.style.right = `${right}px`;
+		}
 
-		append(popover, $('label.ade-page-rename-label', {}, adeBi('Rename page', '重命名页面')));
+		append(popover, $('label.ade-page-rename-label', {}, options.title));
 		const input = append(popover, $('input.ade-page-rename-input', {
 			type: 'text',
-			value: page.name,
-			'aria-label': adeBi('Page name', '页面名称'),
+			value: options.initialValue,
+			'aria-label': options.ariaLabel,
 		})) as HTMLInputElement;
 		const errorEl = append(popover, $('.ade-page-rename-error'));
 		errorEl.hidden = true;
@@ -574,18 +908,8 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 				this.part.activeGroup.focus();
 			}
 		};
-		const validate = (raw: string): string | undefined => {
-			const trimmed = raw.trim();
-			if (!trimmed) {
-				return adeBi('Page name cannot be empty.', '页面名称不能为空。');
-			}
-			if (this.pages.some(p => p !== page && p.name === trimmed)) {
-				return adeBi('Choose a unique page name.', '请使用不重复的页面名称。');
-			}
-			return undefined;
-		};
 		const updateValidation = (): string | undefined => {
-			const err = validate(input.value);
+			const err = options.validate(input.value);
 			errorEl.textContent = err ?? '';
 			errorEl.hidden = !err;
 			input.classList.toggle('is-invalid', Boolean(err));
@@ -598,10 +922,10 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 				return;
 			}
 			const trimmed = input.value.trim();
-			if (trimmed !== page.name && this.pages.includes(page)) {
-				this.rename(page, trimmed);
-			}
 			close(true);
+			void Promise.resolve(options.onCommit(trimmed)).catch(error => {
+				this.notifications.error(error instanceof Error ? error : String(error));
+			});
 		};
 
 		store.add(addDisposableListener(input, EventType.INPUT, () => { updateValidation(); }));
@@ -642,6 +966,44 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 			input.focus({ preventScroll: true });
 			input.select();
 			readyForBlur = true;
+		});
+	}
+
+	private promptName(page: Page): void {
+		this.promptInlineRename({
+			anchor: this.button,
+			title: adeBi('Rename page', '重命名页面'),
+			ariaLabel: adeBi('Page name', '页面名称'),
+			initialValue: page.name,
+			align: 'right',
+			validate: raw => {
+				const trimmed = raw.trim();
+				if (!trimmed) { return adeBi('Page name cannot be empty.', '页面名称不能为空。'); }
+				if (this.pages.some(p => p !== page && p.name === trimmed)) { return adeBi('Choose a unique page name.', '请使用不重复的页面名称。'); }
+				return undefined;
+			},
+			onCommit: trimmed => {
+				if (trimmed !== page.name && this.pages.includes(page)) {
+					this.rename(page, trimmed);
+				}
+			},
+		});
+	}
+
+	private promptSessionRename(editor: EditorInput, resource: URI, anchor: HTMLElement): void {
+		const initialValue = this.sessions.getSessionTitle?.(resource) || editor.getName();
+		this.promptInlineRename({
+			anchor,
+			title: adeBi('Rename session', '重命名会话'),
+			ariaLabel: adeBi('Session name', '会话名称'),
+			initialValue,
+			align: 'left',
+			validate: raw => raw.trim() ? undefined : adeBi('Session name cannot be empty.', '会话名称不能为空。'),
+			onCommit: async trimmed => {
+				if (trimmed !== initialValue) {
+					await this.sessions.rename({ engineId: resource.scheme, resource }, trimmed);
+				}
+			},
 		});
 	}
 
@@ -719,93 +1081,264 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 		);
 	}
 
+	private attachPageMenuReorder(
+		anchor: HTMLElement,
+		store: DisposableStore,
+		snapshot: readonly Page[],
+		submenuReorderActions: ReadonlyMap<Page, { up: IAction; down: IAction; top: IAction; bottom: IAction }>,
+		footerReorderActions?: { page: Page; up: IAction; down: IAction; top: IAction },
+	): void {
+		if (snapshot.length <= 1) { return; }
+		const win = getWindow(anchor);
+		const doc = win.document;
+		const menuRoot = findElementByClass(doc.body, 'ade-pages-menu');
+		const list = findElementByClass(menuRoot, 'actions-container');
+		if (!menuRoot || !list) { return; }
+
+		const itemNodes = Array.from(list.children).filter(el => el.tagName === 'LI').slice(0, snapshot.length) as HTMLElement[];
+		if (itemNodes.length !== snapshot.length) { return; }
+
+		const rows = snapshot.map((page, i) => ({ page, li: itemNodes[i] }));
+		const clearDropMarks = () => {
+			for (const row of rows) {
+				row.li.classList.remove('ade-page-drop-before', 'ade-page-drop-after', 'ade-page-dragging');
+			}
+			menuRoot.classList.remove('is-dragging-page');
+		};
+		const syncReorderActionStates = () => {
+			for (let idx = 0; idx < rows.length; idx++) {
+				const rowPage = rows[idx].page;
+				const sub = submenuReorderActions.get(rowPage);
+				if (sub) {
+					sub.up.enabled = idx > 0;
+					sub.top.enabled = idx > 0;
+					sub.down.enabled = idx < rows.length - 1;
+					sub.bottom.enabled = idx < rows.length - 1;
+				}
+				if (footerReorderActions && footerReorderActions.page === rowPage) {
+					footerReorderActions.up.enabled = idx > 0;
+					footerReorderActions.top.enabled = idx > 0;
+					footerReorderActions.down.enabled = idx < rows.length - 1;
+				}
+			}
+		};
+		const reorderDomRow = (from: number, to: number) => {
+			const [moved] = rows.splice(from, 1);
+			rows.splice(to, 0, moved);
+			const nextSibling = to + 1 < rows.length ? rows[to + 1].li : (rows[to - 1]?.li.nextSibling ?? null);
+			list.insertBefore(moved.li, nextSibling);
+			syncReorderActionStates();
+		};
+
+		for (const row of rows) {
+			const { page, li } = row;
+			li.classList.add('ade-page-menu-row');
+			const menuItem = findElementByClass(li, 'action-menu-item');
+			if (menuItem && !findElementByClass(menuItem, 'ade-page-drag-grip')) {
+				menuItem.prepend($('span.codicon.codicon-gripper.ade-page-drag-grip', { 'aria-hidden': 'true' }));
+			}
+
+			store.add(addDisposableListener(li, EventType.KEY_DOWN, e => {
+				if (isHTMLElement(e.target) && e.target.closest('.monaco-submenu')) { return; }
+				if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) { return; }
+				if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') { return; }
+				const from = rows.findIndex(r => r.page === page);
+				const to = from + (e.key === 'ArrowUp' ? -1 : 1);
+				if (from < 0 || to < 0 || to >= rows.length) { return; }
+				EventHelper.stop(e, true);
+				this.movePageToIndex(page, to);
+				reorderDomRow(from, to);
+				findElementByClass(li, 'action-menu-item')?.focus();
+			}));
+
+			store.add(addDisposableListener(li, EventType.POINTER_DOWN, e => {
+				if (e.button !== 0 || !e.isPrimary) { return; }
+				if (isHTMLElement(e.target) && e.target.closest('.monaco-submenu')) { return; }
+				const startY = e.clientY;
+				let dragging = false;
+				let targetIndex = -1;
+				let dropPos: 'before' | 'after' = 'before';
+				const dragStore = new DisposableStore();
+				store.add(dragStore);
+
+				const stopDrag = (commit: boolean) => {
+					const wasDragging = dragging;
+					dragging = false;
+					if (wasDragging) {
+						// BaseMenuActionViewItem executes items on MOUSE_UP (fired immediately after pointerup)
+						// and CLICK; suppress both in capture phase so dropping never activates a row or closes the menu.
+						const suppressMouseUp = addDisposableListener(win, EventType.MOUSE_UP, ev => {
+							EventHelper.stop(ev, true);
+							suppressMouseUp.dispose();
+						}, true);
+						const suppressClick = addDisposableListener(win, EventType.CLICK, ev => {
+							EventHelper.stop(ev, true);
+							suppressClick.dispose();
+						}, true);
+						const timer = win.setTimeout(() => {
+							suppressMouseUp.dispose();
+							suppressClick.dispose();
+						}, 0);
+						store.add({
+							dispose: () => {
+								win.clearTimeout(timer);
+								suppressMouseUp.dispose();
+								suppressClick.dispose();
+							},
+						});
+					}
+					if (commit && wasDragging && targetIndex >= 0) {
+						const from = rows.findIndex(r => r.page === page);
+						const rawSlot = dropPos === 'after' ? targetIndex + 1 : targetIndex;
+						const to = Math.max(0, Math.min(rawSlot > from ? rawSlot - 1 : rawSlot, rows.length - 1));
+						if (from >= 0 && to !== from) {
+							this.movePageToIndex(page, to);
+							reorderDomRow(from, to);
+						}
+					}
+					clearDropMarks();
+					dragStore.dispose();
+				};
+
+				dragStore.add(addDisposableListener(win, EventType.POINTER_MOVE, ev => {
+					if (!dragging) {
+						if (Math.abs(ev.clientY - startY) < 5) { return; }
+						dragging = true;
+						menuRoot.classList.add('is-dragging-page');
+						li.classList.add('ade-page-dragging');
+					}
+					ev.preventDefault();
+					targetIndex = rows.length - 1;
+					dropPos = 'after';
+					for (let i = 0; i < rows.length; i++) {
+						const rect = rows[i].li.getBoundingClientRect();
+						if (ev.clientY < rect.top + rect.height / 2) {
+							targetIndex = i;
+							dropPos = 'before';
+							break;
+						}
+					}
+					for (let i = 0; i < rows.length; i++) {
+						rows[i].li.classList.toggle('ade-page-drop-before', i === targetIndex && dropPos === 'before');
+						rows[i].li.classList.toggle('ade-page-drop-after', i === targetIndex && dropPos === 'after');
+					}
+				}));
+				dragStore.add(addDisposableListener(win, EventType.POINTER_UP, () => stopDrag(true)));
+				dragStore.add(addDisposableListener(win, 'pointercancel', () => stopDrag(false)));
+				dragStore.add(addDisposableListener(win, EventType.KEY_DOWN, ev => {
+					if (ev.key === 'Escape' && dragging) {
+						EventHelper.stop(ev, true);
+						stopDrag(false);
+					}
+				}, true));
+			}));
+		}
+		store.add({ dispose: clearDropMarks });
+	}
+
 	private menu(anchor: HTMLElement): void {
 		this.closeRenamePopover();
 		const page = this.current;
-		const others = this.pages.filter(p => p !== page);
+		const snapshot = [...this.pages];
+		const others = snapshot.filter(p => p !== page);
 		const currentTabs = this.listedTabs(page);
-		const index = this.pages.indexOf(page);
+		const index = snapshot.indexOf(page);
 		const group = this.part.activeGroup;
 		const store = new DisposableStore();
 		const context = { groupId: group.id };
 		const editor = group.createEditorActions(store, MenuId.EditorTitle, { useEditorTitleMenu: true }).actions;
 		const layout = group.createEditorActions(store, MenuId.EditorTitleLayout).actions;
 		const empty = group.isEmpty ? this.menuService.getMenuActions(MenuId.EmptyEditorGroupContext, group.scopedContextKeyService, { arg: context }).map(([, actions]) => actions) : [];
+		const submenuReorderActions = new Map<Page, { up: IAction; down: IAction; top: IAction; bottom: IAction }>();
+		let footerReorderActions: { page: Page; up: IAction; down: IAction; top: IAction } | undefined;
 		this.menus.showContextMenu({
 			getAnchor: () => anchor,
 			getMenuClassName: () => 'ade-pages-menu',
 			anchorAlignment: AnchorAlignment.RIGHT,
 			getActionsContext: () => context,
 			onHide: () => store.dispose(),
-			getActions: () => Separator.join([
-				...this.pages.map(p => new MenuActionWithSubmenu(toAction({
-					id: 'page.switch.' + p.active, label: p.name + '  ·  ' + this.listedTabs(p).length,
-					checked: page === p, run: () => this.select(p),
-				}), [
-					toAction({ id: 'page.rename', label: adeBi('Rename page…', '重命名页面…'), run: () => this.promptName(p) }),
-					toAction({ id: 'page.delete', label: adeBi('Delete page only · Keep sessions', '仅删除页面，保留会话'), enabled: this.pages.length > 1, run: () => this.close(p) }),
-				])),
-				new Separator(),
-				toAction({ id: 'page.new', label: adeBi('New page', '新建主页面'), run: () => { this.create(); } }),
-				...(group.activeEditor ? [new SubmenuAction(
-					'page.moveActive',
-					adeBi('Move active tab to', '将当前标签移到'),
-					this.moveTargetActions(
+			getActions: () => {
+				const pageItems = snapshot.map((p, pIdx) => {
+					const reorderItems: IAction[] = [];
+					if (snapshot.length > 1) {
+						const up = toAction({ id: 'page.sub.up', label: adeBi('Move up', '上移'), enabled: pIdx > 0, run: () => this.movePageToIndex(p, Math.max(0, this.pages.indexOf(p) - 1)) });
+						const down = toAction({ id: 'page.sub.down', label: adeBi('Move down', '下移'), enabled: pIdx < snapshot.length - 1, run: () => this.movePageToIndex(p, Math.min(this.pages.length - 1, this.pages.indexOf(p) + 1)) });
+						const top = toAction({ id: 'page.sub.top', label: adeBi('Move to top', '移到顶部'), enabled: pIdx > 0, run: () => this.movePageToIndex(p, 0) });
+						const bottom = toAction({ id: 'page.sub.bottom', label: adeBi('Move to bottom', '移到底部'), enabled: pIdx < snapshot.length - 1, run: () => this.movePageToIndex(p, this.pages.length - 1) });
+						submenuReorderActions.set(p, { up, down, top, bottom });
+						reorderItems.push(up, down, top, bottom, new Separator());
+					}
+					return new MenuActionWithSubmenu(toAction({
+						id: 'page.switch.' + p.active, label: p.name + '  ·  ' + this.listedTabs(p).length,
+						checked: page === p, run: () => this.select(p),
+					}), [
+						...reorderItems,
+						toAction({ id: 'page.rename', label: adeBi('Rename page…', '重命名页面…'), run: () => this.promptName(p) }),
+						toAction({ id: 'page.delete', label: adeBi('Close page · Keep sessions', '关闭页面（保留会话）'), enabled: snapshot.length > 1, run: () => this.close(p) }),
+					]);
+				});
+				const footerPageActions: IAction[] = [];
+				if (others.length) {
+					const up = toAction({ id: 'page.up', label: adeBi('Move page up', '页面上移'), enabled: index > 0, run: () => this.movePageToIndex(page, Math.max(0, this.pages.indexOf(page) - 1)) });
+					const down = toAction({ id: 'page.down', label: adeBi('Move page down', '页面下移'), enabled: index < snapshot.length - 1, run: () => this.movePageToIndex(page, Math.min(this.pages.length - 1, this.pages.indexOf(page) + 1)) });
+					const top = toAction({ id: 'page.top', label: adeBi('Move page to top', '页面移到顶部'), enabled: index > 0, run: () => this.movePageToIndex(page, 0) });
+					footerReorderActions = { page, up, down, top };
+					footerPageActions.push(
+						up, down, top,
+						toAction({ id: 'page.close', label: adeBi('Close page · Keep sessions', '关闭页面（保留会话）'), run: () => this.close(page) }),
+					);
+				}
+				return Separator.join([
+					...pageItems,
+					new Separator(),
+					toAction({ id: 'page.new', label: adeBi('New page', '新建主页面'), run: () => { this.create(); } }),
+					...(group.activeEditor ? [new SubmenuAction(
 						'page.moveActive',
-						others,
-						p => this.moveTabs({ target: p.name, refs: [], from: new Set(), create: false, switched: true }),
-						() => this.moveActiveTabToNewPage(),
-					),
-				)] : []),
-				...(currentTabs.length > 1 ? [
-					new SubmenuAction(
-						'page.moveAll',
-						adeBi('Move all tabs to', '将当前页所有标签移到'),
+						adeBi('Move active tab to', '将当前标签移到'),
 						this.moveTargetActions(
-							'page.moveAll',
+							'page.moveActive',
 							others,
-							p => this.moveTabs({ target: p.name, refs: [], from: new Set([page.name]), create: false, switched: true }),
-							() => this.moveAllTabsToNewPage(page),
+							p => this.moveTabs({ target: p.name, refs: [], from: new Set(), create: false, switched: true }),
+							() => this.moveActiveTabToNewPage(),
 						),
-					),
-					new SubmenuAction(
-						'page.moveSelected',
-						adeBi('Move selected tabs to', '选择当前页标签移到'),
-						this.moveTargetActions('page.moveSelected', others, p => this.pickTabsAndMove(page, p), () => this.pickTabsAndMove(page, undefined)),
-					),
-				] : []),
-				new Separator(),
-				toAction({
-					id: 'page.hibernate',
-					label: adeBi('Hibernate inactive tabs', '休眠后台标签'),
-					run: () => this.factory.invokeFunction(accessor => accessor.get(ICommandService).executeCommand('workbench.action.ade.hibernateInactiveTabs')),
-				}),
-				toAction({ id: 'page.rename', label: adeBi('Rename page…', '重命名页面…'), run: () => this.promptName(page) }),
-				...(others.length ? [
-					toAction({ id: 'page.left', label: adeBi('Move page left', '页面前移'), enabled: index > 0, run: () => this.reorder(page, this.pages[index - 1]) }),
-					toAction({ id: 'page.right', label: adeBi('Move page right', '页面后移'), enabled: index < this.pages.length - 1, run: () => this.reorder(page, this.pages[index + 1]) }),
-					toAction({ id: 'page.close', label: adeBi('Close page', '关闭页面'), run: () => this.close(page) }),
-				] : []),
-			], editor.primary, layout.primary, editor.secondary, layout.secondary, ...empty),
+					)] : []),
+					...(currentTabs.length > 1 ? [
+						new SubmenuAction(
+							'page.moveAll',
+							adeBi('Move all tabs to', '将当前页所有标签移到'),
+							this.moveTargetActions(
+								'page.moveAll',
+								others,
+								p => this.moveTabs({ target: p.name, refs: [], from: new Set([page.name]), create: false, switched: true }),
+								() => this.moveAllTabsToNewPage(page),
+							),
+						),
+						new SubmenuAction(
+							'page.moveSelected',
+							adeBi('Move selected tabs to', '选择当前页标签移到'),
+							this.moveTargetActions('page.moveSelected', others, p => this.pickTabsAndMove(page, p), () => this.pickTabsAndMove(page, undefined)),
+						),
+					] : []),
+					new Separator(),
+					toAction({
+						id: 'page.hibernate',
+						label: adeBi('Hibernate inactive tabs', '休眠后台标签'),
+						run: () => this.factory.invokeFunction(accessor => accessor.get(ICommandService).executeCommand('workbench.action.ade.hibernateInactiveTabs')),
+					}),
+					toAction({ id: 'page.rename', label: adeBi('Rename page…', '重命名页面…'), run: () => this.promptName(page) }),
+					...footerPageActions,
+				], editor.primary, layout.primary, editor.secondary, layout.secondary, ...empty);
+			},
 		});
+		this.attachPageMenuReorder(anchor, store, snapshot, submenuReorderActions, footerReorderActions);
 	}
 
 	private render(): void {
 		const group = this.part.activeGroup;
 		const children = Array.from(group.element.children);
-		const findByClass = (root: Element | undefined, cls: string): Element | undefined => {
-			if (!root) { return undefined; }
-			for (let i = 0; i < root.children.length; i++) {
-				const child = root.children[i];
-				if (child.classList.contains(cls)) { return child; }
-				const nested = findByClass(child, cls);
-				if (nested) { return nested; }
-			}
-			return undefined;
-		};
 		const toolbar = group.isEmpty
 			? children.find(el => el.classList.contains('editor-group-container-toolbar'))
-			: findByClass(children.find(el => el.classList.contains('title')), 'editor-toolbars');
+			: findElementByClass(children.find(el => el.classList.contains('title')), 'editor-toolbars');
 		if (!toolbar) { return; }
 		if (this.button.parentElement !== toolbar) { toolbar.prepend(this.button); }
 		const label = adeBi('Pages and editor actions', '主页面和编辑器操作') + ' · ' + this.current.name;

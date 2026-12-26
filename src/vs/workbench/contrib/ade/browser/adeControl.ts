@@ -229,7 +229,7 @@ CommandsRegistry.registerCommand('aexus.ade.control', async (accessor, args: str
 				pinnedProjects: projectList.filter(p => p.pinned).map(p => ({ name: p.name, uri: p.uri, position: p.position })),
 				layout: {
 					leftSidebar: 'Projects list (single source of truth; project list matches exact visual top-to-bottom order)',
-					centerArea: 'Editor pages & tabs (page list/new/switch/move/reorder)',
+					centerArea: 'Editor pages & tabs (page list/new/switch/move/copy/reorder/order)',
 					rightSidebar: 'Sessions panel with tabs: project | all | secretary (status.tab)',
 				},
 			};
@@ -243,7 +243,7 @@ CommandsRegistry.registerCommand('aexus.ade.control', async (accessor, args: str
 		case 'hosts': return (await accessor.get(IAdeCloudHostBackendService).listHosts()).map(h => ({ alias: h.alias, name: h.name, os: h.os }));
 		case 'engines': return commands.executeCommand('aexus.agentEngines.list', verb ? project(verb).uri : undefined);
 		case 'page':
-			if (!['list', 'new', 'switch', 'rename', 'move', 'reorder', 'close', 'project'].includes(verb)) { throw new Error('Unknown page command'); }
+			if (!['list', 'new', 'switch', 'rename', 'move', 'copy', 'reorder', 'order', 'close', 'project'].includes(verb)) { throw new Error('Unknown page command'); }
 			return commands.executeCommand('aexus.pages', verb, verb === 'project' ? project(first).uri.toString() : first, second, undefined, args.slice(2));
 		case 'category': {
 			const pane = views.getViewWithId<AdeActiveSessionsViewPane>(ADE_ACTIVE_SESSIONS_VIEW_ID);

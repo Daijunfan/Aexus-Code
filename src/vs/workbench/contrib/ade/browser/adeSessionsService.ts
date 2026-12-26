@@ -111,9 +111,11 @@ export function isGroupOnCurrentPage(group: IEditorGroup): boolean {
 export function isSingletonSessionEditor(editor: EditorInput): boolean {
 	if (editor instanceof ChatEditorInput) { return false; }
 	const typeId = editor.typeId;
+	if (typeId === 'workbench.input.adeRemote') {
+		return Boolean((editor as { readonly hasLiveView?: boolean }).hasLiveView);
+	}
 	return typeId !== 'workbench.input.adePageTab'
-		&& typeId !== 'workbench.input.adeExtensionWebview'
-		&& typeId !== 'workbench.input.adeRemote';
+		&& typeId !== 'workbench.input.adeExtensionWebview';
 }
 
 export function findSessionInGroups(groups: readonly IEditorGroup[], key: string): { group: IEditorGroup; editor: EditorInput } | undefined {
@@ -141,6 +143,7 @@ export async function borrowSingletonSessionEditor(
 	const sourceIndex = sourceGroup.getIndexOfEditor(existing);
 	if (sourceIndex < 0) { return false; }
 	const wasActive = sourceGroup.activeEditor === existing;
+	const sticky = sourceGroup.isSticky(existing);
 
 	let fullSession: IAdeEngineSession;
 	if (session.projectUri && session.engineId) {
@@ -165,14 +168,19 @@ export async function borrowSingletonSessionEditor(
 	await sourceGroup.openEditor(placeholder, {
 		index: currentSourceIndex,
 		pinned: true,
+		sticky,
 		inactive: true,
 		preserveFocus: true,
 		activation: EditorActivation.PRESERVE,
 	});
-	sourceGroup.moveEditor(existing, targetGroup, { index: targetIndex, pinned: true });
+	sourceGroup.moveEditor(existing, targetGroup, { index: targetIndex, pinned: true, sticky });
+	if (sticky) {
+		targetGroup.stickEditor(existing);
+	}
 	if (wasActive && sourceGroup.getIndexOfEditor(placeholder) >= 0) {
 		await sourceGroup.openEditor(placeholder, {
 			pinned: true,
+			sticky,
 			preserveFocus: true,
 			activation: EditorActivation.PRESERVE,
 		});
@@ -276,8 +284,30 @@ export async function openAgentSessionInEditor(
 	}
 	if (sessions?.openNativeEditor && isStandaloneAgentSessionResource(session.resource)
 		&& await sessions.openNativeEditor(session.resource.scheme, session.projectUri, session, isCurrent)) {
+		// Preserve copied tab on hidden page as a lightweight placeholder instead of deleting it.
 		if (onHiddenPage?.editor instanceof ChatEditorInput && !isChatEditorBusy(instantiation, onHiddenPage.editor, session.resource)) {
-			await closeEditorSafely(editors, onHiddenPage.group, onHiddenPage.editor);
+			const hiddenIndex = onHiddenPage.group.getIndexOfEditor(onHiddenPage.editor);
+			if (hiddenIndex >= 0) {
+				const wasActive = onHiddenPage.group.activeEditor === onHiddenPage.editor;
+				const sticky = onHiddenPage.group.isSticky(onHiddenPage.editor);
+				const { AdePageTab } = await import('./adePageTab.js');
+				const placeholder = instantiation.createInstance(AdePageTab, {
+					...session,
+					resource: session.resource,
+					label: session.label || onHiddenPage.editor.getName(),
+					engineId: session.engineId || session.resource.scheme,
+					projectUri: session.projectUri ?? URI.from({ scheme: Schemas.file, path: '/' }),
+				});
+				await onHiddenPage.group.openEditor(placeholder, {
+					index: hiddenIndex,
+					pinned: true,
+					sticky,
+					inactive: !wasActive,
+					preserveFocus: true,
+					activation: EditorActivation.PRESERVE,
+				});
+				await closeEditorSafely(editors, onHiddenPage.group, onHiddenPage.editor);
+			}
 		}
 		return;
 	}

@@ -51,6 +51,15 @@ import { applyDragImage } from '../../../../base/browser/ui/dnd/dnd.js';
 import { EditorAddTabControl } from './editorAddTabControl.js';
 import { EditorTransferTarget, getGroupTransferVeto, IEditorTransferVeto, transferToNewWindow } from './editorTransferVeto.js';
 
+export type EditorTabContextMenuHook = (editor: EditorInput, group: IEditorGroup, tabNode: HTMLElement, contextKeyService: IContextKeyService) => void;
+
+const editorTabContextMenuHooks = new Set<EditorTabContextMenuHook>();
+
+export function registerEditorTabContextMenuHook(hook: EditorTabContextMenuHook): IDisposable {
+	editorTabContextMenuHooks.add(hook);
+	return { dispose: () => { editorTabContextMenuHooks.delete(hook); } };
+}
+
 export class EditorCommandsContextActionRunner extends ActionRunner {
 
 	constructor(
@@ -581,6 +590,10 @@ export abstract class EditorTabsControl extends Themable implements IEditorTabsC
 		let anchor: HTMLElement | StandardMouseEvent = node;
 		if (isMouseEvent(e)) {
 			anchor = new StandardMouseEvent(getWindow(node), e);
+		}
+
+		for (const hook of editorTabContextMenuHooks) {
+			hook(editor, this.groupView, node, this.contextMenuContextKeyService);
 		}
 
 		// Show it

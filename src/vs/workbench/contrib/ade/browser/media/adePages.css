@@ -112,3 +112,63 @@
 .ade-page-rename-error[hidden] {
 	display: none;
 }
+
+.ade-pages-menu .ade-page-menu-row {
+	position: relative;
+	touch-action: none;
+}
+
+.ade-pages-menu .ade-page-menu-row > .action-menu-item {
+	cursor: grab;
+}
+
+.ade-pages-menu.is-dragging-page,
+.ade-pages-menu.is-dragging-page .ade-page-menu-row > .action-menu-item {
+	cursor: grabbing;
+	user-select: none;
+}
+
+.ade-pages-menu .ade-page-drag-grip {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 14px;
+	margin-left: -4px;
+	margin-right: 2px;
+	font-size: 12px;
+	opacity: 0.38;
+	flex: none;
+	pointer-events: none;
+	transition: opacity 100ms ease;
+}
+
+.ade-pages-menu .ade-page-menu-row:hover .ade-page-drag-grip,
+.ade-pages-menu .ade-page-menu-row.focused .ade-page-drag-grip,
+.ade-pages-menu .ade-page-menu-row.ade-page-dragging .ade-page-drag-grip {
+	opacity: 0.9;
+}
+
+.ade-pages-menu .ade-page-menu-row.ade-page-dragging {
+	opacity: 0.45;
+}
+
+.ade-pages-menu .ade-page-menu-row.ade-page-drop-before::before,
+.ade-pages-menu .ade-page-menu-row.ade-page-drop-after::after {
+	content: '';
+	position: absolute;
+	left: 6px;
+	right: 6px;
+	height: 2px;
+	border-radius: 1px;
+	background: var(--vscode-focusBorder);
+	pointer-events: none;
+	z-index: 4;
+}
+
+.ade-pages-menu .ade-page-menu-row.ade-page-drop-before::before {
+	top: -1px;
+}
+
+.ade-pages-menu .ade-page-menu-row.ade-page-drop-after::after {
+	bottom: -1px;
+}

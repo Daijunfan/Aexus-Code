@@ -31,7 +31,7 @@ import '../../browser/adeControl.js';
 import { AdePageTab } from '../../browser/adePageTab.js';
 import { AdePages } from '../../browser/adePages.js';
 import { AdeExtensionWebviewEditorInput } from '../../browser/adeSessionEditor.js';
-import { IAdeEngineSession, IAdeSessionsService } from '../../browser/adeSessionsService.js';
+import { borrowSingletonSessionEditor, IAdeEngineSession, IAdeSessionsService, isSingletonSessionEditor } from '../../browser/adeSessionsService.js';
 import { IAdeProjectsService } from '../../common/ade.js';
 
 class SessionInput extends TestEditorInput {
@@ -103,7 +103,10 @@ suite('AdePages', () => {
 		assert.deepStrictEqual(result, {
 			toPage: 'Two', created: true, switched: false, fromPages: [home],
 			moved: [{ title: 'Alpha', uri: 'aexus-pi:/Alpha', fromPage: home }], skipped: [],
-			pages: [{ name: home, active: true, tabs: [] }, { name: 'Two', active: false, tabs: [{ title: 'Alpha', uri: 'aexus-pi:/Alpha' }] }],
+			pages: [
+				{ name: home, active: true, position: 1, index: 0, tabCount: 0, tabs: [] },
+				{ name: 'Two', active: false, position: 2, index: 1, tabCount: 1, tabs: [{ title: 'Alpha', uri: 'aexus-pi:/Alpha' }] },
+			],
 		});
 		assert.strictEqual(part.activeGroup, main);
 		assert.strictEqual(main.count, 0);
@@ -333,5 +336,118 @@ suite('AdePages', () => {
 		assert.ok(placeholder.isDisposed(), 'AdePageTab placeholder should be closed even when resolved editor opened in another visible group');
 		assert.ok(!main.editors.includes(placeholder));
 		assert.strictEqual(splitGroup.activeEditor, resolvedInput);
+	});
+
+	test('supports page order, upgraded page reorder keywords/positions/before-after, safe close focus, and whitespace create', async () => {
+		const { run, home, part } = await setupPages();
+		await run('new', 'Alpha', '--background');
+		await run('new', 'Beta', '--background');
+		await run('new', 'Gamma', '--background');
+
+		// Whitespace title falls back to localized default base ("Page" / "Page 2") instead of " 2".
+		await run('new', '   ', '--background');
+		const afterBlank1 = await run('new', '   ', '--background');
+		const blankNames = afterBlank1.slice(-2).map(p => p.name);
+		assert.ok(blankNames.every(n => !n.startsWith(' ') && n.trim().length > 0), `Expected non-blank page names, got ${JSON.stringify(blankNames)}`);
+		assert.ok(blankNames[1].endsWith(' 2'));
+
+		// Close the two extra blank pages cleanly without disturbing active home page.
+		await run('close', blankNames[1], '--yes');
+		await run('close', blankNames[0], '--yes');
+		assert.strictEqual((await run('list')).find(p => p.active)?.name, home);
+
+		// Enriched listPages includes 1-based position, 0-based index, and tabCount.
+		const initial = await run('list');
+		assert.deepStrictEqual(initial.map(p => [p.name, p.position, p.index, p.tabCount]), [
+			[home, 1, 0, 0], ['Alpha', 2, 1, 0], ['Beta', 3, 2, 0], ['Gamma', 4, 3, 0],
+		]);
+
+		// `page order` with no args reads order; partial list brings listed pages to top, preserving rest.
+		assert.deepStrictEqual((await run('order')).map(p => p.name), [home, 'Alpha', 'Beta', 'Gamma']);
+		assert.deepStrictEqual((await run('order', 'Gamma', 'Alpha')).map(p => p.name), ['Gamma', 'Alpha', home, 'Beta']);
+		await assert.rejects(run('order', 'Missing'), /Unknown page: Missing/);
+		await assert.rejects(run('order', 'Alpha', 'Alpha'), /Duplicate page name: Alpha/);
+
+		// `page reorder` keywords: top, bottom, up, down, 1-based position, before/after, and multi-name delegation.
+		assert.deepStrictEqual((await run('reorder', 'Beta', 'top')).map(p => p.name), ['Beta', 'Gamma', 'Alpha', home]);
+		assert.deepStrictEqual((await run('reorder', 'Beta', 'down')).map(p => p.name), ['Gamma', 'Beta', 'Alpha', home]);
+		assert.deepStrictEqual((await run('reorder', 'Beta', 'up')).map(p => p.name), ['Beta', 'Gamma', 'Alpha', home]);
+		assert.deepStrictEqual((await run('reorder', 'Beta', 'bottom')).map(p => p.name), ['Gamma', 'Alpha', home, 'Beta']);
+		assert.deepStrictEqual((await run('reorder', 'Beta', '2')).map(p => p.name), ['Gamma', 'Beta', 'Alpha', home]);
+		await assert.rejects(run('reorder', 'Beta', '0'), /Page position must be >= 1/);
+		assert.deepStrictEqual((await run('reorder', 'Gamma', 'Alpha', 'after')).map(p => p.name), ['Beta', 'Alpha', 'Gamma', home]);
+		assert.deepStrictEqual((await run('reorder', home, 'Beta', 'before')).map(p => p.name), [home, 'Beta', 'Alpha', 'Gamma']);
+		assert.deepStrictEqual((await run('reorder', 'Alpha', 'Gamma', 'Beta')).map(p => p.name), ['Alpha', 'Gamma', 'Beta', home]);
+		// Legacy 2-arg `reorder SOURCE TARGET` remains compatible.
+		assert.deepStrictEqual((await run('reorder', 'Beta', 'Alpha')).map(p => p.name), ['Beta', 'Alpha', 'Gamma', home]);
+
+		// Closing a background page keeps the current active page intact.
+		await run('switch', 'Alpha');
+		const activeGroupBeforeClose = part.activeGroup;
+		await run('close', 'Beta', '--yes');
+		assert.strictEqual((await run('list')).find(p => p.active)?.name, 'Alpha');
+		assert.strictEqual(part.activeGroup, activeGroupBeforeClose);
+
+		// Closing the current page moves focus to the adjacent neighbor (Gamma), not jumping to home/end arbitrarily.
+		// Current order: ['Alpha', 'Gamma', home] (Alpha is at index 0 -> neighbor at min(0, 1) = Gamma).
+		await run('close', 'Alpha', '--yes');
+		assert.strictEqual((await run('list')).find(p => p.active)?.name, 'Gamma');
+	});
+
+	test('copyTabs preserves source tab, deduplicates same target page, supports page copy CLI, and borrows singletons safely with sticky state', async () => {
+		const { inst, main, home, addPage, put, run } = await setupPages();
+		const target = await addPage('PageB');
+		const sessionUri = URI.parse('aexus-claude:/shared-session');
+		const panel = new class extends mock<IOverlayWebview>() { override dispose() { } }();
+		const live = await put(main, inst.createInstance(WebviewInput, { name: 'Claude Live', viewType: 'panel', providedId: undefined, iconPath: undefined }, panel), true);
+		live.agentSessionResource = sessionUri;
+		const plain = await put(main, new TestEditorInput(URI.parse('file:///tmp/plain.ts'), 'plain'));
+
+		// `page copy` copies session tab as lightweight AdePageTab without removing source tab.
+		const copy = (...args: string[]) => run<Awaited<ReturnType<AdePages['copyTabs']>>>('copy', ...args);
+		const firstCopy = await copy('PageB', sessionUri.toString());
+		assert.strictEqual(firstCopy.copied.length, 1);
+		assert.strictEqual(firstCopy.copied[0].uri, sessionUri.toString());
+		assert.strictEqual(firstCopy.skipped.length, 0);
+		assert.ok(main.editors.includes(live), 'Source page must keep its original tab');
+		assert.strictEqual(target.editors.length, 1);
+		assert.ok(target.editors[0] instanceof AdePageTab);
+		suiteStore.add(target.editors[0]);
+
+		// Same-page duplicate guard: copying the same session again to PageB is a clean no-op.
+		const secondCopy = await copy('PageB', sessionUri.toString());
+		assert.strictEqual(secondCopy.copied.length, 0);
+		assert.deepStrictEqual(secondCopy.skipped, [{ ref: sessionUri.toString(), reason: 'already-on-target' }]);
+		assert.strictEqual(target.editors.length, 1);
+
+		// Non-session tabs are skipped with 'not-session'.
+		const nonSessionCopy = await copy('PageB', plain.resource.toString());
+		assert.strictEqual(nonSessionCopy.copied.length, 0);
+		assert.deepStrictEqual(nonSessionCopy.skipped, [{ ref: plain.resource.toString(), reason: 'not-session' }]);
+
+		// Borrowing singleton from Page A (main) to Page B (target) preserves Page A's slot as an AdePageTab AND preserves sticky state.
+		assert.strictEqual(isSingletonSessionEditor(live), true);
+		const borrowed = await borrowSingletonSessionEditor(inst, main, live, target, {
+			resource: sessionUri,
+			label: 'Claude Live',
+			engineId: 'aexus-claude',
+			projectUri,
+		}, 0);
+		assert.strictEqual(borrowed, true);
+		assert.ok(target.editors.includes(live), 'Target page should receive the live singleton');
+		assert.strictEqual(target.isSticky(live), true, 'Sticky state should be preserved on target page');
+		const mainPlaceholder = main.editors.find(e => e instanceof AdePageTab);
+		assert.ok(mainPlaceholder, 'Source page must retain an AdePageTab placeholder in place');
+		suiteStore.add(mainPlaceholder!);
+		assert.strictEqual(main.isSticky(mainPlaceholder!), true, 'Source placeholder should preserve sticky state');
+
+		// Live adeRemote editors are borrowable singletons; dormant ones are not.
+		const remoteLive = suiteStore.add(new SessionInput('RemoteLive'));
+		Object.defineProperty(remoteLive, 'hasLiveView', { value: true });
+		const remoteDormant = suiteStore.add(new SessionInput('RemoteDormant'));
+		Object.defineProperty(remoteDormant, 'hasLiveView', { value: false });
+		assert.strictEqual(isSingletonSessionEditor(remoteLive), true);
+		assert.strictEqual(isSingletonSessionEditor(remoteDormant), false);
+		assert.strictEqual((await run('list')).some(p => p.name === home), true);
 	});
 });

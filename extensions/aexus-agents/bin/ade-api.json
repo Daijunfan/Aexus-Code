@@ -102,14 +102,16 @@
 			"category": "页面与分类",
 			"title": "主页面",
 			"commands": [
-				["page list", "", "查看页面及其标签"],
+				["page list", "", "查看页面、顺序位置（1-based position）及其标签"],
 				["page new", "[--background] [NAME]", "新建页面，加 --background 可后台创建不切换"],
 				["page switch", "NAME", "切换页面"],
 				["page rename", "NAME NEW_NAME", "重命名页面"],
 				["page close", "NAME --yes", "关闭页面，保留会话记录"],
 				["page project", "PROJECT", "将当前页的项目会话移至新页"],
 				["page move", "TARGET_PAGE [URI_OR_REF...] [--from PAGE ...] [--create] [--switch] [--background]", "把当前或指定会话批量移至目标页，支持 --create 建页、--from 筛选来源页及后台静默保活转移"],
-				["page reorder", "NAME TARGET_PAGE", "调整主页面顺序"]
+				["page copy", "TARGET_PAGE [URI_OR_REF...] [--from PAGE ...] [--create] [--switch] [--background]", "把当前或指定会话复制到目标页（原页保留，双页共享显示）"],
+				["page reorder", "NAME TARGET [before|after] | NAME top|bottom|up|down|POSITION | P1 P2 ...", "调整单个或多个主页面顺序（支持 top/bottom/up/down、1-based 位置、目标页 before/after 或多页排序）"],
+				["page order", "[NAME...]", "查看或按给定顺序整体重排主页面（未列出的页面保持相对顺序接在后面）"]
 			]
 		},
 		{
@@ -234,7 +236,7 @@
 	"notes": [
 		"UI layout (single source of truth, zero dual-order ambiguity): Left sidebar = Projects list (project list returns the EXACT visual top-to-bottom order with 1-based position and pinned state); Center area = Editor Pages & Tabs (page *); Right sidebar = Sessions panel with 3 tabs: project | all | secretary (status.tab / status.rightSidebarTab).",
 		"Project pinning & ordering: Pinned projects (pinned: true) ALWAYS stay above unpinned projects in the left sidebar. Use project pin/unpin to toggle pinning, project top PROJECT --pin to pin and place at #1, project move PROJECT TARGET [before|after] (or top|bottom|1-based POSITION) for exact positioning, and project reorder P1 P2 ... to set order in one call. All project ordering commands return the updated left-sidebar project list.",
-		"Do NOT confuse the 4 separate structures: (1) Left sidebar project order & pinning (project list/pin/unpin/top/bottom/move/reorder), (2) Left sidebar per-project session nesting tree (project view PROJECT sessions + session tree/nest/unnest/move), (3) Center editor pages & tabs (page list/new/switch/move/reorder), (4) Right sidebar session categories & manual session order (category * + panel list/move).",
+		"Do NOT confuse the 4 separate structures: (1) Left sidebar project order & pinning (project list/pin/unpin/top/bottom/move/reorder), (2) Left sidebar per-project session nesting tree (project view PROJECT sessions + session tree/nest/unnest/move), (3) Center editor pages & tabs (page list/new/switch/move/copy/reorder/order), (4) Right sidebar session categories & manual session order (category * + panel list/move).",
 		"Category commands also accept the prefix \"session category\". Use names from category list.",
 		"All stays first. Running and Idle can move. Only custom categories can be edited.",
 		"category order with no names reads the order. To replace it, supply every name once, All first.",
