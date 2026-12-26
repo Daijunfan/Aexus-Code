@@ -524,6 +524,37 @@
 	opacity: 0;
 }
 
+/* Session tab quick-pin button & locked-tab accent (fixed width avoids hover reflow) */
+.monaco-workbench .part.editor > .content .editor-group-container > .title .tabs-container > .tab.has-quick-pin:not(.sticky) > .tab-actions,
+.monaco-workbench .part.editor > .content .editor-group-container > .title .tabs-container > .tab.has-quick-pin:not(.sticky) > .tab-actions > .monaco-action-bar {
+	width: 44px;
+}
+
+.monaco-workbench .part.editor > .content .editor-group-container > .title .tabs-container > .tab.has-quick-pin > .tab-actions .actions-container {
+	gap: 2px;
+}
+
+.monaco-workbench .part.editor > .content .editor-group-container.active > .title .tabs-container > .tab.has-quick-pin > .tab-actions .action-label.codicon-pin,
+.monaco-workbench .part.editor > .content .editor-group-container > .title .tabs-container > .tab.has-quick-pin > .tab-actions .action-label.codicon-pin {
+	opacity: 0;
+}
+
+.monaco-workbench .part.editor > .content .editor-group-container.active > .title .tabs-container > .tab.has-quick-pin:hover > .tab-actions .action-label.codicon-pin,
+.monaco-workbench .part.editor > .content .editor-group-container > .title .tabs-container > .tab.has-quick-pin:hover > .tab-actions .action-label.codicon-pin,
+.monaco-workbench .part.editor > .content .editor-group-container.active > .title .tabs-container > .tab.has-quick-pin > .tab-actions .action-label.codicon-pin:focus {
+	opacity: 0.65;
+}
+
+.monaco-workbench .part.editor > .content .editor-group-container.active > .title .tabs-container > .tab.has-quick-pin:hover > .tab-actions .action-label.codicon-pin:hover,
+.monaco-workbench .part.editor > .content .editor-group-container > .title .tabs-container > .tab.has-quick-pin:hover > .tab-actions .action-label.codicon-pin:hover {
+	opacity: 1;
+}
+
+.monaco-workbench .part.editor > .content .editor-group-container.active > .title .tabs-container > .tab.sticky > .tab-actions .action-label.codicon-pinned,
+.monaco-workbench .part.editor > .content .editor-group-container > .title .tabs-container > .tab.sticky > .tab-actions .action-label.codicon-pinned {
+	color: var(--vscode-textLink-foreground);
+}
+
 /* Tab Actions: Off */
 
 .monaco-workbench .part.editor > .content .editor-group-container > .title .tabs-container > .tab.close-action-off {

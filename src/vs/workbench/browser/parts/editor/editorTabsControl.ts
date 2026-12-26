@@ -52,12 +52,28 @@ import { EditorAddTabControl } from './editorAddTabControl.js';
 import { EditorTransferTarget, getGroupTransferVeto, IEditorTransferVeto, transferToNewWindow } from './editorTransferVeto.js';
 
 export type EditorTabContextMenuHook = (editor: EditorInput, group: IEditorGroup, tabNode: HTMLElement, contextKeyService: IContextKeyService) => void;
+export type EditorTabQuickPinPredicate = (editor: EditorInput) => boolean;
 
 const editorTabContextMenuHooks = new Set<EditorTabContextMenuHook>();
+const editorTabQuickPinPredicates = new Set<EditorTabQuickPinPredicate>();
 
 export function registerEditorTabContextMenuHook(hook: EditorTabContextMenuHook): IDisposable {
 	editorTabContextMenuHooks.add(hook);
 	return { dispose: () => { editorTabContextMenuHooks.delete(hook); } };
+}
+
+export function registerEditorTabQuickPinPredicate(predicate: EditorTabQuickPinPredicate): IDisposable {
+	editorTabQuickPinPredicates.add(predicate);
+	return { dispose: () => { editorTabQuickPinPredicates.delete(predicate); } };
+}
+
+export function hasEditorTabQuickPin(editor: EditorInput): boolean {
+	for (const predicate of editorTabQuickPinPredicates) {
+		if (predicate(editor)) {
+			return true;
+		}
+	}
+	return false;
 }
 
 export class EditorCommandsContextActionRunner extends ActionRunner {

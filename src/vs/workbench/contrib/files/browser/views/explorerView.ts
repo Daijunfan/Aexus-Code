@@ -31,6 +31,7 @@ import { IEditorService, SIDE_GROUP, ACTIVE_GROUP } from '../../../../services/e
 import { IViewPaneOptions, ViewPane } from '../../../../browser/parts/views/viewPane.js';
 import { ILabelService } from '../../../../../platform/label/common/label.js';
 import { ProjectIcons } from '../../../ade/browser/adeProjectIcon.js';
+import { AdeProjectTagFilterActiveContext, createProjectTagFilterBanner, ExplorerProjectStarredContext, ExplorerProjectTagsSubmenuId, IAdeProjectTagsService, IProjectTagFilterBannerHandle, promptCreateProjectTag, showProjectTagFilterMenu } from '../../../ade/browser/adeProjectTags.js';
 import { IAdeSessionsService, openAgentSessionInEditor } from '../../../ade/browser/adeSessionsService.js';
 import { sessionCategoryMenu } from '../../../ade/browser/adeSessionCategories.js';
 import { ADE_SESSION_TREE_KEY, AdeSessionSelection } from '../../../ade/browser/adeSessionTree.js';
@@ -38,7 +39,7 @@ import { SessionExplorerItem, ExplorerDelegate, ExplorerDataSource, FilesRendere
 import { IThemeService } from '../../../../../platform/theme/common/themeService.js';
 import { IWorkbenchThemeService } from '../../../../services/themes/common/workbenchThemeService.js';
 import { ITreeContextMenuEvent, TreeVisibility } from '../../../../../base/browser/ui/tree/tree.js';
-import { MenuId, Action2, registerAction2 } from '../../../../../platform/actions/common/actions.js';
+import { MenuId, MenuRegistry, Action2, registerAction2 } from '../../../../../platform/actions/common/actions.js';
 import { ITelemetryService } from '../../../../../platform/telemetry/common/telemetry.js';
 import { ExplorerItem, NewExplorerItem } from '../../common/explorerModel.js';
 import { ResourceLabels, createFileIconThemableTreeContainerScope } from '../../../../browser/labels.js';
@@ -47,7 +48,7 @@ import { IAsyncDataTreeViewState } from '../../../../../base/browser/ui/tree/asy
 import { FuzzyScore } from '../../../../../base/common/filters.js';
 import { IClipboardService } from '../../../../../platform/clipboard/common/clipboardService.js';
 import { IFileService, FileSystemProviderCapabilities } from '../../../../../platform/files/common/files.js';
-import { toDisposable } from '../../../../../base/common/lifecycle.js';
+import { DisposableStore, MutableDisposable, toDisposable } from '../../../../../base/common/lifecycle.js';
 import { Event } from '../../../../../base/common/event.js';
 import { IViewDescriptorService } from '../../../../common/views.js';
 import { IViewsService } from '../../../../services/views/common/viewsService.js';
@@ -56,7 +57,7 @@ import { IUriIdentityService } from '../../../../../platform/uriIdentity/common/
 import { EditorResourceAccessor, SideBySideEditor } from '../../../../common/editor.js';
 import { IExplorerService, IExplorerView } from '../files.js';
 import { Codicon } from '../../../../../base/common/codicons.js';
-import { ICommandService } from '../../../../../platform/commands/common/commands.js';
+import { CommandsRegistry, ICommandService } from '../../../../../platform/commands/common/commands.js';
 import { IEditorResolverService } from '../../../../services/editor/common/editorResolverService.js';
 import { EditorOpenSource } from '../../../../../platform/editor/common/editor.js';
 import { AbstractTreePart } from '../../../../../base/browser/ui/tree/abstractTree.js';
@@ -201,7 +202,11 @@ export class ExplorerView extends ViewPane implements IExplorerView {
 
 	private rootContext: IContextKey<boolean>;
 	private projectPinnedContext: IContextKey<boolean>;
+	private projectStarredContext: IContextKey<boolean>;
 	private resourceMoveableToTrash: IContextKey<boolean>;
+	private readonly tagSubmenuDisposables = this._register(new MutableDisposable<DisposableStore>());
+	private tagFilterBanner: IProjectTagFilterBannerHandle | undefined;
+	private readonly projectTags: IAdeProjectTagsService | undefined;
 
 	private renderer!: FilesRenderer;
 
@@ -260,6 +265,10 @@ export class ExplorerView extends ViewPane implements IExplorerView {
 	) {
 		super(options, keybindingService, contextMenuService, configurationService, contextKeyService, viewDescriptorService, instantiationService, openerService, themeService, hoverService);
 
+		this.projectTags = instantiationService.invokeFunction(acc => {
+			try { return acc.get(IAdeProjectTagsService); } catch { return undefined; }
+		});
+
 		this.delegate = options.delegate;
 		this.resourceContext = instantiationService.createInstance(ResourceContextKey);
 		this._register(this.resourceContext);
@@ -270,6 +279,7 @@ export class ExplorerView extends ViewPane implements IExplorerView {
 		this.availableEditorIdsContext = ExplorerResourceAvailableEditorIdsContext.bindTo(contextKeyService);
 		this.rootContext = ExplorerRootContext.bindTo(contextKeyService);
 		this.projectPinnedContext = ProjectPinnedContext.bindTo(contextKeyService);
+		this.projectStarredContext = ExplorerProjectStarredContext.bindTo(contextKeyService);
 		this.resourceMoveableToTrash = ExplorerResourceMoveableToTrash.bindTo(contextKeyService);
 		this.compressedFocusContext = ExplorerCompressedFocusContext.bindTo(contextKeyService);
 		this.compressedFocusFirstContext = ExplorerCompressedFirstFocusContext.bindTo(contextKeyService);
@@ -394,13 +404,25 @@ export class ExplorerView extends ViewPane implements IExplorerView {
 	protected override layoutBody(height: number, width: number): void {
 		super.layoutBody(height, width);
 		this.bodyDimension = new DOM.Dimension(width, height);
-		this.tree.layout(height, width);
+		const bannerHeight = this.tagFilterBanner && !this.tagFilterBanner.banner.hidden ? (this.tagFilterBanner.banner.offsetHeight || 24) : 0;
+		this.tree.layout(Math.max(0, height - bannerHeight), width);
 	}
 
 	protected override renderBody(container: HTMLElement): void {
 		super.renderBody(container);
 
 		this.container = container;
+		if (this.projectTags) {
+			this.tagFilterBanner = this._register(createProjectTagFilterBanner(container, this.projectTags));
+			this._register(this.projectTags.onDidChangeFilter(() => {
+				void this.setTreeInput();
+			}));
+			this._register(this.projectTags.onDidChangeTags(() => {
+				if (this.projectTags?.activeFilterTagId) {
+					void this.setTreeInput();
+				}
+			}));
+		}
 		this.treeContainer = DOM.append(container, DOM.$('.explorer-folders-view'));
 
 		this.createTree(this.treeContainer);
@@ -850,6 +872,7 @@ export class ExplorerView extends ViewPane implements IExplorerView {
 		this.parentReadonlyContext.set(Boolean(stat?.parent?.isReadonly));
 		this.rootContext.set(!!stat && stat.isRoot);
 		this.projectPinnedContext.set(!!stat && stat.isRoot && this.projectNavigationService.isPinned(stat.resource));
+		this.projectStarredContext.set(!!stat && stat.isRoot && Boolean(this.projectTags?.isStarred(stat.resource)));
 
 		if (resource) {
 			const overrides = resource ? this.editorResolverService.getEditors(resource).map(editor => editor.id) : [];
@@ -934,6 +957,12 @@ export class ExplorerView extends ViewPane implements IExplorerView {
 		this.setContextKeys(stat);
 
 		const selection = this.tree.getSelection();
+		if (stat && stat.isRoot && this.projectTags) {
+			const selectedRoots = selection && selection.indexOf(stat) >= 0
+				? selection.filter((item): item is ExplorerItem => item instanceof ExplorerItem && item.isRoot).map(item => item.resource)
+				: [stat.resource];
+			this.refreshProjectTagSubmenu(selectedRoots.length ? selectedRoots : [stat.resource], DOM.isHTMLElement(anchor) ? anchor : this.element);
+		}
 
 		const roots = this.explorerService.roots; // If the click is outside of the elements pass the root resource if there is only one root. If there are multiple roots pass empty object.
 		let arg: URI | {};
@@ -1086,7 +1115,19 @@ export class ExplorerView extends ViewPane implements IExplorerView {
 		}
 		const project = this.projectNavigationService.focusedProject;
 		const focusedRoot = project && this.explorerService.roots.find(root => this.uriIdentityService.extUri.isEqual(root.resource, project.uri));
-		const input = focusedRoot || this.explorerService.roots;
+		const activeTag = !focusedRoot ? this.projectTags?.activeFilterTagId : undefined;
+		const filteredRoots = activeTag && this.projectTags
+			? this.explorerService.roots.filter(root => this.projectTags!.hasTag(root.resource, activeTag))
+			: this.explorerService.roots;
+		const input = focusedRoot || filteredRoots;
+		this.tagFilterBanner?.update(filteredRoots.length, this.explorerService.roots.length, Boolean(focusedRoot));
+		if (this.treeContainer) {
+			this.treeContainer.hidden = Boolean(activeTag && this.explorerService.roots.length > 0 && filteredRoots.length === 0);
+		}
+		if (this.bodyDimension) {
+			const bannerHeight = this.tagFilterBanner && !this.tagFilterBanner.banner.hidden ? (this.tagFilterBanner.banner.offsetHeight || 24) : 0;
+			this.tree.layout(Math.max(0, this.bodyDimension.height - bannerHeight), this.bodyDimension.width);
+		}
 		const stateKey = focusedRoot ? `${ExplorerView.TREE_VIEW_STATE_STORAGE_KEY}.${focusedRoot.resource.toString()}` : ExplorerView.TREE_VIEW_STATE_STORAGE_KEY;
 		const changedScope = stateKey !== this.treeStateStorageKey;
 		if (changedScope) {
@@ -1122,6 +1163,64 @@ export class ExplorerView extends ViewPane implements IExplorerView {
 		}, _progress => promise);
 
 		await promise;
+	}
+
+	private refreshProjectTagSubmenu(targets: readonly URI[], anchor: HTMLElement): void {
+		const tagsService = this.projectTags;
+		if (!tagsService) { return; }
+		const subStore = new DisposableStore();
+		this.tagSubmenuDisposables.value = subStore;
+		const allTags = tagsService.getAllTags();
+		const builtins = allTags.filter(t => t.builtin);
+		const customs = allTags.filter(t => !t.builtin);
+		const hasAnyTag = targets.some(uri => tagsService.getTagIdsForProject(uri).length > 0);
+
+		const registerTagToggle = (tagId: string, label: string, groupName: string, order: number) => {
+			const cmdId = `workbench.action.projects.toggleTag.${tagId}`;
+			const isChecked = targets.length > 0 && targets.every(uri => tagsService.hasTag(uri, tagId));
+			subStore.add(CommandsRegistry.registerCommand(cmdId, () => {
+				tagsService.toggleTag(targets, tagId);
+			}));
+			subStore.add(MenuRegistry.appendMenuItem(ExplorerProjectTagsSubmenuId, {
+				command: {
+					id: cmdId,
+					title: label,
+					toggled: isChecked ? ContextKeyExpr.true() : ContextKeyExpr.false(),
+				},
+				group: groupName,
+				order,
+			}));
+		};
+
+		builtins.forEach((tag, idx) => registerTagToggle(tag.id, tag.label, '1_builtin', idx));
+		customs.forEach((tag, idx) => registerTagToggle(tag.id, tag.label, '2_custom', idx));
+
+		const createCmdId = 'workbench.action.projects.tag.createInline';
+		subStore.add(CommandsRegistry.registerCommand(createCmdId, () => {
+			promptCreateProjectTag(anchor, tagsService, targets);
+		}));
+		subStore.add(MenuRegistry.appendMenuItem(ExplorerProjectTagsSubmenuId, {
+			command: { id: createCmdId, title: adeBi('New Tag…', '新建标签…') },
+			group: '3_manage',
+			order: 1,
+		}));
+
+		if (hasAnyTag) {
+			const clearCmdId = 'workbench.action.projects.tag.clearTargets';
+			subStore.add(CommandsRegistry.registerCommand(clearCmdId, () => {
+				tagsService.clearTags(targets);
+			}));
+			subStore.add(MenuRegistry.appendMenuItem(ExplorerProjectTagsSubmenuId, {
+				command: { id: clearCmdId, title: adeBi('Clear Tags', '清除标签') },
+				group: '3_manage',
+				order: 2,
+			}));
+		}
+	}
+
+	openTagFilterMenu(): void {
+		if (!this.projectTags) { return; }
+		showProjectTagFilterMenu(this.element, this.contextMenuService, this.projectTags, this.explorerService.roots.map(r => r.resource));
 	}
 
 	public async selectResource(resource: URI | undefined, reveal = this._autoReveal, retry = 0): Promise<void> {
@@ -1369,6 +1468,32 @@ registerAction2(class extends Action2 {
 	run(accessor: ServicesAccessor): void {
 		const commandService = accessor.get(ICommandService);
 		commandService.executeCommand(NEW_FOLDER_COMMAND_ID);
+	}
+});
+
+registerAction2(class extends Action2 {
+	constructor() {
+		super({
+			id: 'workbench.files.action.filterProjectsByTag',
+			title: nls.localize2('filterProjectsByTag', "Filter Projects by Tag"),
+			f1: false,
+			icon: Codicon.tag,
+			toggled: AdeProjectTagFilterActiveContext,
+			menu: {
+				id: MenuId.ViewTitle,
+				group: 'navigation',
+				when: ContextKeyExpr.equals('view', VIEW_ID),
+				order: 25,
+			},
+		});
+	}
+
+	run(accessor: ServicesAccessor): void {
+		const viewsService = accessor.get(IViewsService);
+		const view = viewsService.getViewWithId(VIEW_ID);
+		if (view !== null) {
+			(view as ExplorerView).openTagFilterMenu();
+		}
 	}
 });
 

@@ -18,6 +18,7 @@ import {
 	IAdeProjectsService,
 	IAdeWorkspaceFolder
 } from '../common/ade.js';
+import { migrateProjectTagsCloudHostAliasInStorage } from './adeProjectTags.js';
 
 export type AdeProjectSelectionSource = 'sidebar' | 'editor' | 'cloudHost';
 export interface IAdeProjectsSelectionRouting {
@@ -225,6 +226,7 @@ export class AdeProjectsService extends Disposable implements IAdeProjectsServic
 		if (count) {
 			this.persist();
 		}
+		migrateProjectTagsCloudHostAliasInStorage(this.storage, from, to);
 		return count;
 	}
 	unregisterProject(uri: URI) {

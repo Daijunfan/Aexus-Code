@@ -143,7 +143,7 @@ export async function borrowSingletonSessionEditor(
 	const sourceIndex = sourceGroup.getIndexOfEditor(existing);
 	if (sourceIndex < 0) { return false; }
 	const wasActive = sourceGroup.activeEditor === existing;
-	const sticky = sourceGroup.isSticky(existing);
+	const sticky = Boolean(sourceGroup.isSticky?.(existing));
 
 	let fullSession: IAdeEngineSession;
 	if (session.projectUri && session.engineId) {
@@ -175,7 +175,7 @@ export async function borrowSingletonSessionEditor(
 	});
 	sourceGroup.moveEditor(existing, targetGroup, { index: targetIndex, pinned: true, sticky });
 	if (sticky) {
-		targetGroup.stickEditor(existing);
+		targetGroup.stickEditor?.(existing);
 	}
 	if (wasActive && sourceGroup.getIndexOfEditor(placeholder) >= 0) {
 		await sourceGroup.openEditor(placeholder, {

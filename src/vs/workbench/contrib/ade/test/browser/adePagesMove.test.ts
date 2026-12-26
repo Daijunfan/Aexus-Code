@@ -11,6 +11,7 @@ import { URI } from '../../../../../base/common/uri.js';
 import { mock } from '../../../../../base/test/common/mock.js';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
 import { CommandsRegistry, ICommandService } from '../../../../../platform/commands/common/commands.js';
+import { IConfirmation, IDialogService } from '../../../../../platform/dialogs/common/dialogs.js';
 import { EditorActivation } from '../../../../../platform/editor/common/editor.js';
 import { SyncDescriptor } from '../../../../../platform/instantiation/common/descriptors.js';
 import { IStorageService, StorageScope } from '../../../../../platform/storage/common/storage.js';
@@ -56,7 +57,7 @@ suite('AdePages', () => {
 		store.add(registerTestEditor('adePagesTest', [new SyncDescriptor(TestEditorInput), new SyncDescriptor(AdePageTab)]));
 		const part = await createEditorPart(inst, store);
 		inst.stub(IEditorGroupsService, part);
-		store.add(inst.createInstance(AdePages));
+		const adePages = store.add(inst.createInstance(AdePages));
 		await part.whenRestored;
 		const run = <T = ReturnType<AdePages['listPages']>>(verb: string, ...args: string[]) =>
 			inst.invokeFunction(CommandsRegistry.getCommand('aexus.pages')!.handler, verb, args[0], args[1], undefined, args) as unknown as Promise<T>;
@@ -73,7 +74,7 @@ suite('AdePages', () => {
 			return editor;
 		};
 		const placeholder = (title: string) => inst.createInstance(AdePageTab, { resource: URI.parse('aexus-pi:/' + title), label: title, engineId: 'aexus-pi', projectUri });
-		return { inst, part, run, move, main, home, addPage, put, catalog, placeholder };
+		return { inst, part, adePages, run, move, main, home, addPage, put, catalog, placeholder };
 	}
 
 	test('creates named or unnamed background pages and validates arguments before creating groups', async () => {
@@ -102,10 +103,10 @@ suite('AdePages', () => {
 		const result = await move('Two', '--create');
 		assert.deepStrictEqual(result, {
 			toPage: 'Two', created: true, switched: false, fromPages: [home],
-			moved: [{ title: 'Alpha', uri: 'aexus-pi:/Alpha', fromPage: home }], skipped: [],
+			moved: [{ title: 'Alpha', uri: 'aexus-pi:/Alpha', pinned: false, fromPage: home }], skipped: [],
 			pages: [
 				{ name: home, active: true, position: 1, index: 0, tabCount: 0, tabs: [] },
-				{ name: 'Two', active: false, position: 2, index: 1, tabCount: 1, tabs: [{ title: 'Alpha', uri: 'aexus-pi:/Alpha' }] },
+				{ name: 'Two', active: false, position: 2, index: 1, tabCount: 1, tabs: [{ title: 'Alpha', uri: 'aexus-pi:/Alpha', pinned: false }] },
 			],
 		});
 		assert.strictEqual(part.activeGroup, main);
@@ -412,7 +413,10 @@ suite('AdePages', () => {
 		assert.ok(main.editors.includes(live), 'Source page must keep its original tab');
 		assert.strictEqual(target.editors.length, 1);
 		assert.ok(target.editors[0] instanceof AdePageTab);
+		assert.strictEqual(target.isSticky(target.editors[0]), true, 'copyTabs must preserve sticky/pinned state on copied tab');
 		suiteStore.add(target.editors[0]);
+		const listedAfterCopy = await run('list');
+		assert.strictEqual(listedAfterCopy.find(p => p.name === 'PageB')?.tabs[0]?.pinned, true);
 
 		// Same-page duplicate guard: copying the same session again to PageB is a clean no-op.
 		const secondCopy = await copy('PageB', sessionUri.toString());
@@ -449,5 +453,43 @@ suite('AdePages', () => {
 		assert.strictEqual(isSingletonSessionEditor(remoteLive), true);
 		assert.strictEqual(isSingletonSessionEditor(remoteDormant), false);
 		assert.strictEqual((await run('list')).some(p => p.name === home), true);
+	});
+
+	test('confirmClose prompts before closing a page and closes pinned tabs only after confirmation', async () => {
+		const { inst, adePages, addPage, put, run } = await setupPages();
+		const targetGroup = await addPage('Protected');
+		const pinnedSession = await put(targetGroup, new SessionInput('PinnedTab'), true);
+		const normalSession = await put(targetGroup, new SessionInput('NormalTab'), false);
+		assert.strictEqual(targetGroup.isSticky(pinnedSession), true);
+
+		const seen: IConfirmation[] = [];
+		let allowConfirm = false;
+		const confirmStub = sinon.stub(inst.get(IDialogService), 'confirm').callsFake(async (confirmation: IConfirmation) => {
+			seen.push(confirmation);
+			return { confirmed: allowConfirm };
+		});
+		suiteStore.add({ dispose: () => confirmStub.restore() });
+
+		const pagesInternal = adePages as unknown as {
+			pages: { name: string }[];
+			confirmClose(page: { name: string }): Promise<void>;
+		};
+		const protectedPage = pagesInternal.pages.find(p => p.name === 'Protected')!;
+
+		// Cancel leaves the page and its pinned tab completely intact.
+		await pagesInternal.confirmClose(protectedPage);
+		assert.strictEqual(seen.length, 1);
+		assert.ok(seen[0].message.includes('Protected'));
+		const detail = typeof seen[0].detail === 'string' ? seen[0].detail : seen[0].detail?.value ?? '';
+		assert.ok(detail.includes('2') && detail.includes('1'));
+		assert.ok((await run('list')).some(p => p.name === 'Protected'));
+		assert.ok(!pinnedSession.isDisposed() && !normalSession.isDisposed());
+
+		// Confirm cleanly closes both normal and sticky/pinned tabs and removes the page.
+		allowConfirm = true;
+		await pagesInternal.confirmClose(protectedPage);
+		assert.strictEqual(seen.length, 2);
+		assert.ok(!(await run('list')).some(p => p.name === 'Protected'));
+		assert.ok(pinnedSession.isDisposed() && normalSession.isDisposed());
 	});
 });

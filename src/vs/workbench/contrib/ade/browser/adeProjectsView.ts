@@ -13,10 +13,12 @@ import { ElementsDragAndDropData, ListViewTargetSector, NativeDragAndDropData } 
 import { VSBuffer } from '../../../../base/common/buffer.js';
 import { RenderIndentGuides } from '../../../../base/browser/ui/tree/abstractTree.js';
 import { IObjectTreeElement, ITreeContextMenuEvent, ITreeDragAndDrop, ITreeDragOverReaction, ITreeNode, ITreeRenderer, TreeDragOverBubble } from '../../../../base/browser/ui/tree/tree.js';
-import { IAction, Separator, toAction } from '../../../../base/common/actions.js';
+import { IAction, Separator, SubmenuAction, toAction } from '../../../../base/common/actions.js';
 import { IntervalTimer, RunOnceScheduler } from '../../../../base/common/async.js';
+import { Codicon } from '../../../../base/common/codicons.js';
 import { Event } from '../../../../base/common/event.js';
 import { FuzzyScore } from '../../../../base/common/filters.js';
+import { IDisposable } from '../../../../base/common/lifecycle.js';
 import { Schemas } from '../../../../base/common/network.js';
 import { isMacintosh, isWindows } from '../../../../base/common/platform.js';
 import { basename, joinPath, removeTrailingPathSeparator } from '../../../../base/common/resources.js';
@@ -29,9 +31,10 @@ import {
 	IAdeCloudHostBackendService,
 	isCloudProjectUri,
 } from '../../../../platform/ade/common/adeCloudHosts.js';
+import { Action2, MenuId, registerAction2 } from '../../../../platform/actions/common/actions.js';
 import { CommandsRegistry, ICommandService } from '../../../../platform/commands/common/commands.js';
 import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
-import { IContextKeyService } from '../../../../platform/contextkey/common/contextkey.js';
+import { ContextKeyExpr, IContextKeyService } from '../../../../platform/contextkey/common/contextkey.js';
 import { IContextMenuService } from '../../../../platform/contextview/browser/contextView.js';
 import { IDialogService } from '../../../../platform/dialogs/common/dialogs.js';
 import { CodeDataTransfers, containsDragType, extractEditorsDropData, getPathForFile } from '../../../../platform/dnd/browser/dnd.js';
@@ -49,12 +52,14 @@ import { IUriIdentityService } from '../../../../platform/uriIdentity/common/uri
 import { IViewPaneOptions, ViewPane } from '../../../browser/parts/views/viewPane.js';
 import { IViewDescriptorService } from '../../../common/views.js';
 import { IEditorService } from '../../../services/editor/common/editorService.js';
+import { IViewsService } from '../../../services/views/common/viewsService.js';
 import {
 	ADE_ADD_CLOUD_PROJECT_COMMAND_ID,
 	ADE_ADD_PROJECT_FOLDER_COMMAND_ID,
 	ADE_CLOUD_HOSTS_MANAGE_COMMAND_ID,
 	ADE_DELETE_PROJECT_COMMAND_ID,
 	ADE_IMPORT_VSCODE_CLOUD_HOSTS_COMMAND_ID,
+	ADE_PROJECTS_VIEW_ID,
 	ADE_REMOVE_PROJECT_COMMAND_ID,
 	ADE_RENAME_PROJECT_COMMAND_ID,
 	IAdeEditorService,
@@ -65,6 +70,7 @@ import { adeBi, onDidChangeAdeLocale } from '../common/adeLocalization.js';
 import { pickCloudHostProjectFolder, pickProjectFoldersWithCloudOption } from './adeCloudHostFileSystemProvider.js';
 import { deleteProjectsWithModePrompt, removeProjectsSynchronized } from './adeProjectManagement.js';
 import { PROJECT_ROW_HEIGHT, ProjectIcons, projectIconActions } from './adeProjectIcon.js';
+import { AdeProjectTagFilterActiveContext, buildProjectTagSubmenuActions, createProjectTagFilterBanner, IAdeProjectTagsService, IProjectTagFilterBannerHandle, renderProjectTagsStrip, showProjectTagFilterMenu } from './adeProjectTags.js';
 import { asAdeProjectsSelectionRouting } from './adeProjectsService.js';
 import { agentPickerIcon, formatCompactRelativeTime, sessionPickTime } from './adeSessionPick.js';
 import { nativeSessionResource } from './adeNativeEditor.js';
@@ -91,10 +97,11 @@ export class AdeProjectsDragAndDrop implements ITreeDragAndDrop<AdeTreeItem> {
 		private readonly projects: IAdeProjectsService,
 		private readonly uriIdentity: IUriIdentityService,
 		private readonly onExternalFileDrop?: (targetDir: URI, diskUris: readonly URI[], virtualFiles: readonly File[]) => Promise<void>,
+		private readonly projectTags?: IAdeProjectTagsService,
 	) { }
 
 	private canReorderFolders(): boolean {
-		return !this.projects.focusedProject;
+		return !this.projects.focusedProject && !this.projectTags?.activeFilterTagId;
 	}
 
 	getDragURI(item: AdeTreeItem): string | null {
@@ -224,13 +231,18 @@ class ProjectTreeRenderer implements ITreeRenderer<AdeTreeItem, FuzzyScore, HTML
 		private readonly getRenamingKey: () => string | undefined,
 		private readonly onCommitRename: (item: AdeTreeItem, nextName: string) => void,
 		private readonly onCancelRename: () => void,
+		private readonly projectTags?: IAdeProjectTagsService,
 	) { }
+
+	private readonly tagStripDisposables = new WeakMap<HTMLElement, IDisposable>();
 
 	renderTemplate(container: HTMLElement) {
 		return append(container, $('.ade-tree-row'));
 	}
 
 	renderElement({ element: item }: ITreeNode<AdeTreeItem, FuzzyScore>, _index: number, row: HTMLElement): void {
+		this.tagStripDisposables.get(row)?.dispose();
+		this.tagStripDisposables.delete(row);
 		const { folder } = item;
 		const session = item.kind === 'session' ? item.session : undefined;
 		const label = session?.label ?? folder.name;
@@ -313,6 +325,9 @@ class ProjectTreeRenderer implements ITreeRenderer<AdeTreeItem, FuzzyScore, HTML
 		}
 
 		append(row, $(session ? 'span.ade-project-session-name' : 'span.ade-tree-label-host', {}, label));
+		if (!session && this.projectTags) {
+			this.tagStripDisposables.set(row, renderProjectTagsStrip(row, folder.uri, this.projectTags));
+		}
 
 		const actions = append(row, $('.ade-row-actions'));
 		const action = (selector: string, title: string, run: (anchor: HTMLElement) => void) => {
@@ -333,7 +348,10 @@ class ProjectTreeRenderer implements ITreeRenderer<AdeTreeItem, FuzzyScore, HTML
 		}
 	}
 
-	disposeTemplate(): void { }
+	disposeTemplate(row: HTMLElement): void {
+		this.tagStripDisposables.get(row)?.dispose();
+		this.tagStripDisposables.delete(row);
+	}
 }
 
 export class AdeProjectsView extends ViewPane {
@@ -350,6 +368,8 @@ export class AdeProjectsView extends ViewPane {
 	private knownHosts: readonly IAdeCloudHost[] = [];
 	private sessions: IAdeEngineSession[] = [];
 	private readonly sessionService: IAdeSessionsService;
+	private readonly projectTags: IAdeProjectTagsService | undefined;
+	private tagFilterBanner: IProjectTagFilterBannerHandle | undefined;
 	private readonly scheduleSessions = this._register(new RunOnceScheduler(() => void this.loadSessions(), 120));
 	private readonly deferredRefresh = this._register(new RunOnceScheduler(() => void this.refresh(), 50));
 
@@ -393,6 +413,15 @@ export class AdeProjectsView extends ViewPane {
 			this.sessionSelection.onDidChange,
 		)(() => this.updateOutline()));
 		this.sessionService = instantiationService.invokeFunction(acc => acc.get(IAdeSessionsService));
+		this.projectTags = instantiationService.invokeFunction(acc => tryGetService(acc, IAdeProjectTagsService));
+		if (this.projectTags) {
+			this._register(this.projectTags.onDidChangeFilter(() => { void this.refresh(); }));
+			this._register(this.projectTags.onDidChangeTags(() => {
+				if (this.projectTags?.activeFilterTagId) {
+					void this.refresh();
+				}
+			}));
+		}
 		if (this.sessionService.onDidDeleteSession) {
 			this._register(this.sessionService.onDidDeleteSession(resource => {
 				this.sessionSelection.remove(resource);
@@ -738,7 +767,16 @@ export class AdeProjectsView extends ViewPane {
 
 	private getVisibleFolders(): readonly IAdeProject[] {
 		const focused = this.adeProjects.focusedProject;
-		return focused ? [focused] : this.adeProjects.projects;
+		if (focused) { return [focused]; }
+		const activeTag = this.projectTags?.activeFilterTagId;
+		return activeTag && this.projectTags
+			? this.adeProjects.projects.filter(p => this.projectTags!.hasTag(p.uri, activeTag))
+			: this.adeProjects.projects;
+	}
+
+	openTagFilterMenu(): void {
+		if (!this.projectTags || !this.rootContainer) { return; }
+		showProjectTagFilterMenu(this.rootContainer, this.contextMenuService, this.projectTags, this.adeProjects.projects.map(p => p.uri));
 	}
 
 	getRenderedFolderUris(): readonly string[] {
@@ -768,6 +806,10 @@ export class AdeProjectsView extends ViewPane {
 		this._register(addDisposableListener(emptyAddBtn, EventType.CLICK, () => {
 			void this.commandService.executeCommand(ADE_ADD_PROJECT_FOLDER_COMMAND_ID);
 		}));
+
+		if (this.projectTags) {
+			this.tagFilterBanner = this._register(createProjectTagFilterBanner(this.rootContainer, this.projectTags));
+		}
 
 		const treeContainer = this.treeContainer = append(this.rootContainer, $('.ade-projects-tree.explorer-folders-view'));
 		const importDroppedFilesToFolder = async (targetDir: URI, diskUris: readonly URI[], virtualFiles: readonly File[]): Promise<void> => {
@@ -830,7 +872,7 @@ export class AdeProjectsView extends ViewPane {
 				notificationService.error(localize('adeDropImportFailed', "Failed to copy dropped file(s): {0}", err instanceof Error ? err.message : String(err)));
 			}
 		};
-		const dnd = this._register(new AdeProjectsDragAndDrop(this.adeProjects, this.uriIdentityService, importDroppedFilesToFolder));
+		const dnd = this._register(new AdeProjectsDragAndDrop(this.adeProjects, this.uriIdentityService, importDroppedFilesToFolder, this.projectTags));
 
 		const renderer = new ProjectTreeRenderer(
 			this.icons,
@@ -848,6 +890,7 @@ export class AdeProjectsView extends ViewPane {
 			() => this.renamingKey,
 			(item, nextName) => { void this.commitInlineRename(item, nextName); },
 			() => { this.cancelInlineRename(); },
+			this.projectTags,
 		);
 		const tree = this.tree = this._register(this.instantiationService.createInstance(
 			WorkbenchObjectTree<AdeTreeItem, FuzzyScore>,
@@ -1049,6 +1092,18 @@ export class AdeProjectsView extends ViewPane {
 					label: adeBi('Rename Project…', '重命名项目…'),
 					run: () => this.renameFolder(item.folder),
 				}),
+				...(this.projectTags ? [
+					toAction({
+						id: 'ade.folder.star',
+						label: this.projectTags.isStarred(item.folder.uri) ? adeBi('Unstar Project', '取消标星') : adeBi('Star Project', '标星项目'),
+						run: () => { this.projectTags?.toggleTag([item.folder.uri], 'star'); },
+					}),
+					new SubmenuAction(
+						'ade.folder.tags',
+						adeBi('Tags', '标签'),
+						buildProjectTagSubmenuActions([item.folder.uri], this.projectTags, this.rootContainer),
+					),
+				] : []),
 				...projectIconActions(this.instantiationService, item.folder.uri),
 				new Separator(),
 				toAction({
@@ -1104,7 +1159,10 @@ export class AdeProjectsView extends ViewPane {
 		}
 		this.deferredRefresh.cancel();
 		const folders = this.getVisibleFolders();
-		this.emptyStateEl.hidden = folders.length > 0;
+		const totalCount = this.adeProjects.projects.length;
+		const isFilteredEmpty = Boolean(!this.adeProjects.focusedProject && this.projectTags?.activeFilterTagId && totalCount > 0 && folders.length === 0);
+		this.tagFilterBanner?.update(folders.length, totalCount, Boolean(this.adeProjects.focusedProject));
+		this.emptyStateEl.hidden = folders.length > 0 || isFilteredEmpty;
 		this.treeContainer.hidden = !folders.length;
 		// Count folded descendants too so toggling a branch never shifts the rest of the outline.
 		this.sessionDepth = 1;
@@ -1140,7 +1198,8 @@ export class AdeProjectsView extends ViewPane {
 		}
 		// Reserve room for the disclosure arrow, engine, a short title and both hover actions.
 		this.tree.updateOptions({ indent: Math.max(2, Math.min(12, (this.lastBodyWidth - 146) / this.sessionDepth)) });
-		this.tree.layout(this.lastBodyHeight, this.lastBodyWidth);
+		const bannerHeight = this.tagFilterBanner && !this.tagFilterBanner.banner.hidden ? (this.tagFilterBanner.banner.offsetHeight || 24) : 0;
+		this.tree.layout(Math.max(0, this.lastBodyHeight - bannerHeight), this.lastBodyWidth);
 	}
 
 	protected override layoutBody(height: number, width: number): void {
@@ -1259,4 +1318,28 @@ registerCommandSafe(ADE_IMPORT_VSCODE_CLOUD_HOSTS_COMMAND_ID, async (accessor: S
 		res.updatedCount,
 	));
 	return res;
+});
+
+registerAction2(class AdeProjectsFilterByTagAction extends Action2 {
+	constructor() {
+		super({
+			id: 'workbench.action.ade.filterProjectsByTag',
+			title: adeBi('Filter Projects by Tag', '按标签筛选项目'),
+			icon: Codicon.tag,
+			f1: false,
+			toggled: AdeProjectTagFilterActiveContext,
+			menu: {
+				id: MenuId.ViewTitle,
+				group: 'navigation',
+				when: ContextKeyExpr.equals('view', ADE_PROJECTS_VIEW_ID),
+				order: 25,
+			},
+		});
+	}
+
+	run(accessor: ServicesAccessor): void {
+		const viewsService = accessor.get(IViewsService);
+		const view = viewsService.getViewWithId<AdeProjectsView>(ADE_PROJECTS_VIEW_ID);
+		view?.openTagFilterMenu();
+	}
 });

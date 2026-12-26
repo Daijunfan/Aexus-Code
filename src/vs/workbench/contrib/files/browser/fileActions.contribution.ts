@@ -40,6 +40,8 @@ import { Categories } from '../../../../platform/action/common/actionCommonCateg
 import { URI } from '../../../../base/common/uri.js';
 import { IWorkspaceFolder } from '../../../../platform/workspace/common/workspace.js';
 import { AdeProjectFocusedContext, IAdeProjectsService } from '../../ade/common/ade.js';
+import { adeBi } from '../../ade/common/adeLocalization.js';
+import { ExplorerProjectStarredContext, ExplorerProjectTagsSubmenuId, IAdeProjectTagsService } from '../../ade/browser/adeProjectTags.js';
 import { IWorkbenchLayoutService, Parts } from '../../../services/layout/browser/layoutService.js';
 import { IWorkbenchModeService, WorkbenchModeContext } from '../../../services/workbenchMode/common/workbenchMode.js';
 import { IProjectNavigationService, ProjectFocusedContext, ProjectForwardContext, ProjectPinnedContext } from './projectNavigationService.js';
@@ -165,6 +167,54 @@ registerAction2(class MoveProjectToTopAction extends Action2 {
 		const picked = await commands.executeCommand<IWorkspaceFolder>(PICK_WORKSPACE_FOLDER_COMMAND_ID);
 		if (picked) { navigation.moveProjectsToTop([picked.uri]); }
 	}
+});
+
+registerAction2(class StarProjectAction extends Action2 {
+	constructor() {
+		super({
+			id: 'workbench.action.projects.star',
+			title: adeBi('Star Project', '标星项目'),
+			icon: Codicon.starFull,
+			f1: false,
+			menu: { id: MenuId.ExplorerContext, group: '2_workspace', order: 4.5, when: ContextKeyExpr.and(ExplorerRootContext, ExplorerFolderContext, ExplorerProjectStarredContext.toNegated()) },
+		});
+	}
+	run(accessor: ServicesAccessor, resource?: URI | readonly URI[], contextSelection?: readonly URI[]): void {
+		const navigation = accessor.get(IProjectNavigationService);
+		const tags = accessor.get(IAdeProjectTagsService);
+		const targets = resolveRootProjectActionTargets(navigation, resource, contextSelection);
+		if (targets.length > 0) {
+			tags.addTags(targets, ['star']);
+		}
+	}
+});
+
+registerAction2(class UnstarProjectAction extends Action2 {
+	constructor() {
+		super({
+			id: 'workbench.action.projects.unstar',
+			title: adeBi('Unstar Project', '取消标星'),
+			icon: Codicon.starEmpty,
+			f1: false,
+			menu: { id: MenuId.ExplorerContext, group: '2_workspace', order: 4.5, when: ContextKeyExpr.and(ExplorerRootContext, ExplorerFolderContext, ExplorerProjectStarredContext) },
+		});
+	}
+	run(accessor: ServicesAccessor, resource?: URI | readonly URI[], contextSelection?: readonly URI[]): void {
+		const navigation = accessor.get(IProjectNavigationService);
+		const tags = accessor.get(IAdeProjectTagsService);
+		const targets = resolveRootProjectActionTargets(navigation, resource, contextSelection);
+		if (targets.length > 0) {
+			tags.removeTags(targets, ['star']);
+		}
+	}
+});
+
+MenuRegistry.appendMenuItem(MenuId.ExplorerContext, {
+	submenu: ExplorerProjectTagsSubmenuId,
+	title: adeBi('Tags', '标签'),
+	group: '2_workspace',
+	order: 4.6,
+	when: ContextKeyExpr.and(ExplorerRootContext, ExplorerFolderContext),
 });
 
 const focusedInMode = ContextKeyExpr.or(

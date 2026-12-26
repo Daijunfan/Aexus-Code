@@ -14,12 +14,13 @@ import { EventType as TouchEventType, GestureEvent, Gesture } from '../../../../
 import { KeyCode } from '../../../../base/common/keyCodes.js';
 import { ResourceLabels, IResourceLabel, DEFAULT_LABELS_CONTAINER } from '../../labels.js';
 import { ActionBar } from '../../../../base/browser/ui/actionbar/actionbar.js';
+import { IAction } from '../../../../base/common/actions.js';
 import { IContextMenuService } from '../../../../platform/contextview/browser/contextView.js';
 import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
 import { IKeybindingService } from '../../../../platform/keybinding/common/keybinding.js';
 import { IContextKeyService } from '../../../../platform/contextkey/common/contextkey.js';
 import { IMenuService, MenuId } from '../../../../platform/actions/common/actions.js';
-import { EditorCommandsContextActionRunner, EditorTabsControl } from './editorTabsControl.js';
+import { EditorCommandsContextActionRunner, EditorTabsControl, hasEditorTabQuickPin } from './editorTabsControl.js';
 import { clearConnectedTabClipping, IConnectedTabBounds, updateConnectedTabClipping } from './connectedTabClipping.js';
 import { IQuickInputService } from '../../../../platform/quickinput/common/quickInput.js';
 import { IDisposable, dispose, DisposableStore, combinedDisposable, MutableDisposable, toDisposable } from '../../../../base/common/lifecycle.js';
@@ -37,7 +38,7 @@ import { addDisposableListener, EventType, EventHelper, Dimension, scheduleAtNex
 import { localize } from '../../../../nls.js';
 import { CONNECTED_EDITOR_TABS_SELECTOR, IEditorGroupMenuIds, IEditorGroupsView, EditorServiceImpl, IEditorGroupView, IInternalEditorOpenOptions, IEditorPartsView, prepareMoveCopyEditors } from './editor.js';
 import { PART_GRID_TOP_STRIP_CLASS } from './partGridClass.js';
-import { CloseEditorTabAction, CloseOtherEditorTabsInGroupAction, UnpinEditorAction } from './editorActions.js';
+import { CloseEditorTabAction, CloseOtherEditorTabsInGroupAction, PinEditorAction, UnpinEditorAction } from './editorActions.js';
 import { assertReturnsAllDefined, assertReturnsDefined } from '../../../../base/common/types.js';
 import { IEditorService } from '../../../services/editor/common/editorService.js';
 import { basenameOrAuthority } from '../../../../base/common/resources.js';
@@ -123,6 +124,7 @@ export class MultiEditorTabsControl extends EditorTabsControl {
 	private connectedTabBounds: IConnectedTabBounds | undefined;
 
 	private readonly closeEditorAction = this._register(this.instantiationService.createInstance(CloseEditorTabAction, CloseEditorTabAction.ID, CloseEditorTabAction.LABEL));
+	private readonly pinEditorAction = this._register(this.instantiationService.createInstance(PinEditorAction, PinEditorAction.ID, PinEditorAction.LABEL));
 	private readonly unpinEditorAction = this._register(this.instantiationService.createInstance(UnpinEditorAction, UnpinEditorAction.ID, UnpinEditorAction.LABEL));
 	private readonly closeOtherEditorTabsInGroupAction = this._register(this.instantiationService.createInstance(CloseOtherEditorTabsInGroupAction, CloseOtherEditorTabsInGroupAction.ID, CloseOtherEditorTabsInGroupAction.LABEL));
 
@@ -1761,24 +1763,39 @@ export class MultiEditorTabsControl extends EditorTabsControl {
 		const wantsCloseOthersAction = hasCloseAction && this.isAltPressed && tabIndex === this.hoveredTabIndex;
 		this.closeOtherEditorTabsInGroupAction.enabled = this.groupView.count > 1;
 
-		let tabAction;
+		const wantsQuickPin = !isTabSticky && hasCloseAction && !wantsCloseOthersAction && hasEditorTabQuickPin(editor);
+		const desiredActions: IAction[] = [];
 		if (hasAction) {
-			tabAction = hasUnpinAction ? this.unpinEditorAction : wantsCloseOthersAction ? this.closeOtherEditorTabsInGroupAction : this.closeEditorAction;
+			if (hasUnpinAction) {
+				desiredActions.push(this.unpinEditorAction);
+			} else if (wantsCloseOthersAction) {
+				desiredActions.push(this.closeOtherEditorTabsInGroupAction);
+			} else {
+				if (wantsQuickPin) {
+					desiredActions.push(this.pinEditorAction);
+				}
+				desiredActions.push(this.closeEditorAction);
+			}
 		} else {
 			// Even if the action is not visible, add it as it contains the dirty indicator
-			tabAction = isTabSticky ? this.unpinEditorAction : this.closeEditorAction;
+			desiredActions.push(isTabSticky ? this.unpinEditorAction : this.closeEditorAction);
 		}
 
-		if (!tabActionBar.hasAction(tabAction)) {
+		const actionsMatch = tabActionBar.viewItems.length === desiredActions.length
+			&& desiredActions.every((action, idx) => tabActionBar.viewItems[idx]?.action === action);
+		if (!actionsMatch) {
 			if (!tabActionBar.isEmpty()) {
 				tabActionBar.clear();
 			}
 
-			// Close Others has no real keybinding to look up; hint at the gesture that triggers it instead.
-			const keybinding = tabAction === this.closeOtherEditorTabsInGroupAction ? (isMacintosh ? localize('altClickMac', "⌥+Click") : localize('altClick', "Alt+Click")) : this.getKeybindingLabel(tabAction);
-			tabActionBar.push(tabAction, { icon: true, label: false, keybinding });
+			for (const tabAction of desiredActions) {
+				// Close Others has no real keybinding to look up; hint at the gesture that triggers it instead.
+				const keybinding = tabAction === this.closeOtherEditorTabsInGroupAction ? (isMacintosh ? localize('altClickMac', "⌥+Click") : localize('altClick', "Alt+Click")) : this.getKeybindingLabel(tabAction);
+				tabActionBar.push(tabAction, { icon: true, label: false, keybinding });
+			}
 		}
 
+		tabContainer.classList.toggle('has-quick-pin', wantsQuickPin);
 		tabContainer.classList.toggle(`pinned-action-off`, isTabSticky && !hasUnpinAction);
 		tabContainer.classList.toggle(`close-action-off`, !hasUnpinAction && !hasCloseAction);
 		tabContainer.classList.toggle('cannot-close', !isCloseable);
@@ -1798,7 +1815,8 @@ export class MultiEditorTabsControl extends EditorTabsControl {
 		// Action
 		this.redrawTabAction(editor, tabIndex, tabContainer, tabActionBar);
 
-		const tabSizing = isTabSticky && options.pinnedTabSizing === 'shrink' ? 'shrink' /* treat sticky shrink tabs as tabSizing: 'shrink' */ : options.tabSizing;
+		const effectivePinnedTabSizing = hasEditorTabQuickPin(editor) ? 'normal' : options.pinnedTabSizing;
+		const tabSizing = isTabSticky && effectivePinnedTabSizing === 'shrink' ? 'shrink' /* treat sticky shrink tabs as tabSizing: 'shrink' */ : options.tabSizing;
 		for (const option of ['fit', 'shrink', 'fixed']) {
 			tabContainer.classList.toggle(`sizing-${option}`, tabSizing === option);
 		}
@@ -1807,13 +1825,13 @@ export class MultiEditorTabsControl extends EditorTabsControl {
 
 		tabContainer.classList.toggle('sticky', isTabSticky);
 		for (const option of ['normal', 'compact', 'shrink']) {
-			tabContainer.classList.toggle(`sticky-${option}`, isTabSticky && options.pinnedTabSizing === option);
+			tabContainer.classList.toggle(`sticky-${option}`, isTabSticky && effectivePinnedTabSizing === option);
 		}
 
 		// If not wrapping tabs, sticky compact/shrink tabs need a position to remain at their location
 		// when scrolling to stay in view (requirement for position: sticky)
-		if (!options.wrapTabs && isTabSticky && options.pinnedTabSizing !== 'normal') {
-			tabContainer.style.left = `${tabIndex * this.getStickyTabWidth(options.pinnedTabSizing)}px`;
+		if (!options.wrapTabs && isTabSticky && effectivePinnedTabSizing !== 'normal') {
+			tabContainer.style.left = `${tabIndex * this.getStickyTabWidth(effectivePinnedTabSizing)}px`;
 		} else {
 			tabContainer.style.left = 'auto';
 		}
@@ -1838,7 +1856,8 @@ export class MultiEditorTabsControl extends EditorTabsControl {
 		let fileDecorationBadges = Boolean(options.decorations?.badges);
 		const fileDecorationColors = Boolean(options.decorations?.colors);
 		let description: string;
-		if (options.pinnedTabSizing === 'compact' && this.tabsModel.isSticky(tabIndex)) {
+		const effectivePinnedTabSizing = hasEditorTabQuickPin(editor) ? 'normal' : options.pinnedTabSizing;
+		if (effectivePinnedTabSizing === 'compact' && this.tabsModel.isSticky(tabIndex)) {
 			const isShowingIcons = options.showIcons && options.hasIcons;
 			name = isShowingIcons ? '' : tabLabel.name?.charAt(0).toUpperCase();
 			description = '';

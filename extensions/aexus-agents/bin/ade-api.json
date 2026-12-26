@@ -16,7 +16,7 @@
 			"category": "项目",
 			"title": "项目管理",
 			"commands": [
-				["project list", "", "按左栏真实显示顺序（含 1-based position、pinned 置顶状态、host、view）列出全部项目"],
+				["project list", "", "按左栏真实显示顺序（含 1-based position、pinned 置顶状态、tags 标签列表、host、view）列出全部项目"],
 				["project add", "PATH", "添加项目目录"],
 				["project select", "PROJECT", "选中项目"],
 				["project rename", "PROJECT NAME", "重命名项目"],
@@ -32,7 +32,14 @@
 				["project top", "PROJECT [--pin]", "移到所在分组顶部；加 --pin 同时置顶到左栏第 1 位"],
 				["project bottom", "PROJECT", "移到所在分组底部"],
 				["project move", "PROJECT TARGET [before|after] | top | bottom | POSITION", "调整项目在左栏的上下位置，支持目标前后、top/bottom 或 1-based 序号"],
-				["project reorder", "PROJECT...", "按给定顺序一次性重排左栏项目（未列出的项目保持原相对顺序跟在后面）"]
+				["project reorder", "PROJECT...", "按给定顺序一次性重排左栏项目（未列出的项目保持原相对顺序跟在后面）"],
+				["project tag list", "", "列出全部内置与自定义项目标签及项目数量"],
+				["project tag add", "PROJECT TAG...", "为项目添加一个或多个标签（如 star/urgent/active/core/research/work/personal/archive 或自定义标签）"],
+				["project tag remove", "PROJECT TAG...", "从项目移除指定标签"],
+				["project tag clear", "PROJECT", "清除项目上的全部标签"],
+				["project tag create", "NAME [--color COLOR] [--icon ICON]", "创建自定义项目标签（支持 amber|rose|emerald|sky|violet|indigo|teal|slate）"],
+				["project tag delete", "TAG", "删除自定义项目标签（内置标签不可删除）"],
+				["project tag filter", "[TAG|--clear]", "查看、设置或清除左栏项目标签筛选"]
 			]
 		},
 		{

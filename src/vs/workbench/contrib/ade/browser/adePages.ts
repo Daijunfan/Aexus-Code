@@ -16,6 +16,7 @@ import { IMenuService, MenuId, MenuRegistry } from '../../../../platform/actions
 import { CommandsRegistry, ICommandService } from '../../../../platform/commands/common/commands.js';
 import { ContextKeyExpr } from '../../../../platform/contextkey/common/contextkey.js';
 import { ContextMenuService } from '../../../../platform/contextview/browser/contextMenuService.js';
+import { IDialogService } from '../../../../platform/dialogs/common/dialogs.js';
 import { MenuActionWithSubmenu } from '../../../../base/browser/ui/menu/menu.js';
 import { EditorActivation } from '../../../../platform/editor/common/editor.js';
 import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
@@ -23,7 +24,7 @@ import { INotificationService } from '../../../../platform/notification/common/n
 import { IQuickInputService } from '../../../../platform/quickinput/common/quickInput.js';
 import { IStorageService, StorageScope, StorageTarget } from '../../../../platform/storage/common/storage.js';
 import { MainEditorPart } from '../../../browser/parts/editor/editorPart.js';
-import { registerEditorTabContextMenuHook } from '../../../browser/parts/editor/editorTabsControl.js';
+import { registerEditorTabContextMenuHook, registerEditorTabQuickPinPredicate } from '../../../browser/parts/editor/editorTabsControl.js';
 import { IWorkbenchContribution } from '../../../common/contributions.js';
 import { GroupModelChangeKind, isEditorCommandsContext } from '../../../common/editor.js';
 import { EditorInput } from '../../../common/editor/editorInput.js';
@@ -38,6 +39,8 @@ const key = 'aexus.mainPages.v1';
 const EditorTabMoveToPageMenuId = MenuId.for('aexus.editorTab.moveToPage');
 const EditorTabCopyToPageMenuId = MenuId.for('aexus.editorTab.copyToPage');
 const RENAME_SESSION_TAB_CMD = 'aexus.editorTab.renameSession';
+const PIN_SESSION_TAB_CMD = 'aexus.editorTab.pin';
+const UNPIN_SESSION_TAB_CMD = 'aexus.editorTab.unpin';
 interface Page { name: string; groups: number[]; active: number }
 interface Tab { id: number; editor: EditorInput }
 
@@ -56,8 +59,8 @@ function tabKey(editor: EditorInput) {
 	return sessionKey(editor) ?? editor.resource?.toString();
 }
 
-function describeTab({ editor }: Tab) {
-	return { title: editor.getName(), uri: tabKey(editor) };
+function describeTab({ editor }: Tab, group?: IEditorGroup) {
+	return { title: editor.getName(), uri: tabKey(editor), pinned: Boolean(group?.isSticky?.(editor)) };
 }
 
 function findTab(tabs: Tab[], ref: string): Tab | 'ambiguous' | undefined {
@@ -102,7 +105,7 @@ function transferTab(source: IEditorGroup, editor: EditorInput, target: IEditorG
 	// Append explicitly: inserting each inactive tab next to the active one reverses a batch.
 	if (!source.moveEditor(editor, target, {
 		index: placeholder ? target.getIndexOfEditor(placeholder) : target.count,
-		pinned: true, sticky: source.isSticky(editor), preserveFocus: true, activation: EditorActivation.PRESERVE,
+		pinned: true, sticky: Boolean(source.isSticky?.(editor)), preserveFocus: true, activation: EditorActivation.PRESERVE,
 		inactive: placeholder ? target.activeEditor !== placeholder : target.count > 0,
 	})) { throw new Error(`Could not move ${editor.getName()}`); }
 }
@@ -135,8 +138,10 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 		@IQuickInputService private readonly quick: IQuickInputService,
 		@IMenuService private readonly menuService: IMenuService,
 		@INotificationService private readonly notifications: INotificationService,
+		@IDialogService private readonly dialogs: IDialogService,
 	) {
 		super();
+		this._register(registerEditorTabQuickPinPredicate(editor => Boolean(sessionKey(editor))));
 		// Native OS menus do not deliver secondary clicks on their items.
 		this.menus = this._register(factory.createInstance(ContextMenuService));
 		this.part = groups.mainPart as MainEditorPart;
@@ -267,6 +272,37 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 		this.save();
 	}
 
+	private async confirmClose(page: Page): Promise<void> {
+		if (this.pages.length <= 1 || !this.pages.includes(page)) { return; }
+		const tabs = this.listedTabs(page);
+		const pinnedCount = tabs.filter(t => this.part.getGroup(t.id)?.isSticky?.(t.editor)).length;
+		const detailParts: string[] = [];
+		if (tabs.length > 0) {
+			detailParts.push(adeBi(
+				pinnedCount > 0
+					? `This page has ${tabs.length} open tab(s) (${pinnedCount} pinned).`
+					: `This page has ${tabs.length} open tab(s).`,
+				pinnedCount > 0
+					? `该页面当前有 ${tabs.length} 个已打开的标签（含 ${pinnedCount} 个固定标签）。`
+					: `该页面当前有 ${tabs.length} 个已打开的标签。`,
+			));
+		}
+		detailParts.push(adeBi(
+			'Closing the page removes it from the page list, while all session histories remain safely preserved.',
+			'关闭页面仅会将其从页面列表中移除，所有会话历史都会完整保留，可随时重新打开。',
+		));
+		const { confirmed } = await this.dialogs.confirm({
+			type: 'warning',
+			message: adeBi(`Close page "${page.name}"?`, `确定要关闭页面“${page.name}”吗？`),
+			detail: detailParts.join(' '),
+			primaryButton: adeBi('&&Close Page', '确认关闭(&&C)'),
+			cancelButton: adeBi('Cancel', '取消'),
+		});
+		if (confirmed) {
+			await this.close(page);
+		}
+	}
+
 	private async close(page: Page): Promise<void> {
 		if (this.pages.length === 1 || !this.pages.includes(page)) { return; }
 		const wasCurrent = page === this.current;
@@ -276,7 +312,7 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 		try {
 			for (const id of [...page.groups]) {
 				const group = this.part.getGroup(id);
-				if (!group || !await group.closeAllEditors()) { return; }
+				if (!group || !await group.closeAllEditors({ excludeSticky: false })) { return; }
 				if (this.part.getGroup(id)?.isEmpty) { this.part.removeGroup(id); }
 			}
 		} finally {
@@ -360,7 +396,7 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 				continue;
 			}
 			const sourcePage = this.owner(tab.id)!;
-			const info = describeTab(tab);
+			const info = describeTab(tab, this.part.getGroup(tab.id));
 			if (sourcePage === page) {
 				skipped.push({ ref: typeof request === 'string' ? request : info.uri ?? info.title, reason: 'already-on-target' });
 				first ??= tab;
@@ -448,7 +484,7 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 				continue;
 			}
 			const sourcePage = this.owner(tab.id)!;
-			const info = describeTab(tab);
+			const info = describeTab(tab, this.part.getGroup(tab.id));
 			const uri = sessionKey(tab.editor);
 			if (!uri) {
 				skipped.push({ ref: typeof request === 'string' ? request : info.uri ?? info.title, reason: 'not-session' });
@@ -465,15 +501,20 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 				skipped.push({ ref: typeof request === 'string' ? request : info.uri ?? info.title, reason: 'not-session' });
 				continue;
 			}
+			const sticky = Boolean(this.part.getGroup(tab.id)?.isSticky?.(tab.editor));
 			const destination = this.group(page);
 			const copyTab = this.factory.createInstance(AdePageTab, session);
 			await destination.openEditor(copyTab, {
 				index: destination.count,
 				pinned: true,
+				sticky,
 				inactive: destination.count > 0,
 				preserveFocus: true,
 				activation: EditorActivation.PRESERVE,
 			});
+			if (sticky) {
+				destination.stickEditor?.(copyTab);
+			}
 			first ??= { id: destination.id, editor: copyTab };
 			copied.push({ ...info, fromPage: sourcePage.name });
 		}
@@ -505,6 +546,16 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 			const anchor = this.lastContextTabNode?.isConnected ? this.lastContextTabNode : this.button;
 			this.promptSessionRename(tab.editor, URI.parse(key), anchor);
 		}));
+		this._register(CommandsRegistry.registerCommand(PIN_SESSION_TAB_CMD, (_accessor, arg1?: unknown, arg2?: unknown) => {
+			const tab = this.resolveContextTab(arg1, arg2);
+			if (!tab) { return; }
+			this.part.getGroup(tab.id)?.stickEditor?.(tab.editor);
+		}));
+		this._register(CommandsRegistry.registerCommand(UNPIN_SESSION_TAB_CMD, (_accessor, arg1?: unknown, arg2?: unknown) => {
+			const tab = this.resolveContextTab(arg1, arg2);
+			if (!tab) { return; }
+			this.part.getGroup(tab.id)?.unstickEditor?.(tab.editor);
+		}));
 
 		this._register(MenuRegistry.appendMenuItem(MenuId.EditorTitleContext, {
 			command: {
@@ -514,6 +565,24 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 			group: '1_ade_session',
 			order: 1,
 			when: ContextKeyExpr.has('adeSessionTab'),
+		}));
+		this._register(MenuRegistry.appendMenuItem(MenuId.EditorTitleContext, {
+			command: {
+				id: PIN_SESSION_TAB_CMD,
+				title: adeBi('Pin Tab', '固定标签'),
+			},
+			group: '1_ade_session',
+			order: 1.5,
+			when: ContextKeyExpr.and(ContextKeyExpr.has('adeSessionTab'), ContextKeyExpr.not('adeSessionTabSticky')),
+		}));
+		this._register(MenuRegistry.appendMenuItem(MenuId.EditorTitleContext, {
+			command: {
+				id: UNPIN_SESSION_TAB_CMD,
+				title: adeBi('Unpin Tab', '取消固定'),
+			},
+			group: '1_ade_session',
+			order: 1.5,
+			when: ContextKeyExpr.has('adeSessionTabSticky'),
 		}));
 		this._register(MenuRegistry.appendMenuItem(MenuId.EditorTitleContext, {
 			submenu: EditorTabMoveToPageMenuId,
@@ -533,7 +602,9 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 		this._register(registerEditorTabContextMenuHook((editor, group, tabNode, contextKeyService) => {
 			const page = this.owner(group.id);
 			const key = sessionKey(editor);
+			const isSticky = Boolean(key && group.isSticky?.(editor));
 			contextKeyService.createKey('adeSessionTab', Boolean(key)).set(Boolean(key));
+			contextKeyService.createKey('adeSessionTabSticky', isSticky).set(isSticky);
 			contextKeyService.createKey('adeTabOnPage', Boolean(page)).set(Boolean(page));
 			this.lastContextTabNode = tabNode;
 
@@ -702,7 +773,7 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 		const tab = group.activeEditor;
 		if (!(tab instanceof AdePageTab) || this.opening.has(tab)) { return; }
 		const index = group.getIndexOfEditor(tab);
-		const sticky = group.isSticky(tab);
+		const sticky = Boolean(group.isSticky?.(tab));
 		this.opening.add(tab);
 		try {
 			const uri = sessionKey(tab);
@@ -720,6 +791,11 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 			if (otherSingleton) {
 				const sourceGroup = this.part.getGroup(otherSingleton.id);
 				if (sourceGroup && await borrowSingletonSessionEditor(this.factory, sourceGroup, otherSingleton.editor, group, tab.session, index)) {
+					if (sticky) {
+						group.stickEditor?.(otherSingleton.editor);
+					} else {
+						group.unstickEditor?.(otherSingleton.editor);
+					}
 					await group.closeEditor(tab, { preserveFocus: true });
 					return;
 				}
@@ -747,13 +823,13 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 			if (actual && actualGroup) {
 				if (actualGroup === group) {
 					group.moveEditor(actual, group, { index, pinned: true, sticky });
-					if (sticky) { group.stickEditor(actual); }
+					if (sticky) { group.stickEditor?.(actual); }
 					if (group.getIndexOfEditor(tab) >= 0) {
 						await group.closeEditor(tab);
 					}
 				} else {
 					await actualGroup.openEditor(actual, { pinned: true, sticky });
-					if (sticky) { actualGroup.stickEditor(actual); }
+					if (sticky) { actualGroup.stickEditor?.(actual); }
 					if (group.getIndexOfEditor(tab) >= 0) {
 						await group.closeEditor(tab, { preserveFocus: true });
 					}
@@ -839,7 +915,7 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 
 	private listPages() {
 		return this.pages.map((p, index) => {
-			const tabs = this.listedTabs(p).map(describeTab);
+			const tabs = this.listedTabs(p).map(tab => describeTab(tab, this.part.getGroup(tab.id)));
 			return {
 				name: p.name, active: p === this.current,
 				position: index + 1, index, tabCount: tabs.length,
@@ -1274,7 +1350,7 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 					}), [
 						...reorderItems,
 						toAction({ id: 'page.rename', label: adeBi('Rename page…', '重命名页面…'), run: () => this.promptName(p) }),
-						toAction({ id: 'page.delete', label: adeBi('Close page · Keep sessions', '关闭页面（保留会话）'), enabled: snapshot.length > 1, run: () => this.close(p) }),
+						toAction({ id: 'page.delete', label: adeBi('Close page · Keep sessions', '关闭页面（保留会话）'), enabled: snapshot.length > 1, run: () => this.confirmClose(p) }),
 					]);
 				});
 				const footerPageActions: IAction[] = [];
@@ -1285,7 +1361,7 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 					footerReorderActions = { page, up, down, top };
 					footerPageActions.push(
 						up, down, top,
-						toAction({ id: 'page.close', label: adeBi('Close page · Keep sessions', '关闭页面（保留会话）'), run: () => this.close(page) }),
+						toAction({ id: 'page.close', label: adeBi('Close page · Keep sessions', '关闭页面（保留会话）'), run: () => this.confirmClose(page) }),
 					);
 				}
 				return Separator.join([

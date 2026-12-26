@@ -9,6 +9,7 @@ import { AEXUS_COMPLETION_CHIME_CONFIG_KEY } from './adeOmniJump.js';
 import './adeControl.js';
 import { AdePages } from './adePages.js';
 import { AdePageTab, AdePageTabPane, AdePageTabSerializer } from './adePageTab.js';
+import { AdeProjectTagsService, IAdeProjectTagsService } from './adeProjectTags.js';
 import { RunOnceScheduler } from '../../../../base/common/async.js';
 import { Codicon } from '../../../../base/common/codicons.js';
 import { KeyCode, KeyMod } from '../../../../base/common/keyCodes.js';
@@ -195,6 +196,7 @@ export function registerAction2Safe(ctor: { new(): Action2 }): void {
 }
 
 registerSingleton(IAdeProjectsService, AdeProjectsService, InstantiationType.Delayed);
+registerSingleton(IAdeProjectTagsService, AdeProjectTagsService, InstantiationType.Delayed);
 CommandsRegistry.registerCommand('_aexus.switchAgentProject', switchAgentProject);
 CommandsRegistry.registerCommand('_aexus.notifySessionTitleChanged', (accessor, payload?: { readonly resource?: string; readonly label?: string; readonly custom?: boolean }) => {
 	if (!payload || typeof payload.resource !== 'string' || typeof payload.label !== 'string') {

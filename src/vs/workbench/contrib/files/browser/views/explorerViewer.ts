@@ -42,6 +42,7 @@ import { IDialogService, getFileNamesMessage } from '../../../../../platform/dia
 import { URI } from '../../../../../base/common/uri.js';
 import { IEditorService } from '../../../../services/editor/common/editorService.js';
 import { PROJECT_ROW_HEIGHT, ProjectIcons } from '../../../ade/browser/adeProjectIcon.js';
+import { IAdeProjectTagsService, renderProjectTagsStrip } from '../../../ade/browser/adeProjectTags.js';
 import { IProjectNavigationService } from '../projectNavigationService.js';
 import { findValidPasteFileTarget } from '../fileActions.js';
 import { FuzzyScore, createMatches } from '../../../../../base/common/filters.js';
@@ -903,6 +904,7 @@ export class FilesRenderer implements ICompressibleTreeRenderer<ExplorerItem, Fu
 	private config: IFilesConfiguration;
 	private configListener: IDisposable;
 	private compressedNavigationControllers = new Map<ExplorerItem, CompressedNavigationController[]>();
+	private readonly projectTags: IAdeProjectTagsService | undefined;
 
 	private _onDidChangeActiveDescendant = new EventMultiplexer<void>();
 	readonly onDidChangeActiveDescendant = this._onDidChangeActiveDescendant.event;
@@ -919,6 +921,9 @@ export class FilesRenderer implements ICompressibleTreeRenderer<ExplorerItem, Fu
 		@IInstantiationService private readonly instantiationService: IInstantiationService,
 		@IProjectNavigationService private readonly projectNavigationService: IProjectNavigationService,
 	) {
+		this.projectTags = this.instantiationService.invokeFunction(acc => {
+			try { return acc.get(IAdeProjectTagsService); } catch { return undefined; }
+		});
 		this.config = this.configurationService.getValue<IFilesConfiguration>();
 
 		this.configListener = this.configurationService.onDidChangeConfiguration(e => {
@@ -1109,6 +1114,9 @@ export class FilesRenderer implements ICompressibleTreeRenderer<ExplorerItem, Fu
 			templateData.container.prepend(icon);
 			templateData.elementDisposables.add(toDisposable(() => icon.remove()));
 			extraClasses.push('project-root');
+			if (this.projectTags) {
+				templateData.elementDisposables.add(renderProjectTagsStrip(templateData.container, stat.resource, this.projectTags));
+			}
 			if (this.projectNavigationService.isPinned(stat.resource)) {
 				extraClasses.push('pinned-root');
 				const pin = DOM.append(templateData.container, DOM.$('span.explorer-project-pin.codicon.codicon-pinned', {
@@ -1679,6 +1687,7 @@ export class FileDragAndDrop implements ITreeDragAndDrop<ExplorerItem> {
 
 	private readonly disposables = new DisposableStore();
 	private dropEnabled = false;
+	private readonly projectTags: IAdeProjectTagsService | undefined;
 
 	constructor(
 		private isCollapsed: (item: ExplorerItem) => boolean,
@@ -1692,6 +1701,9 @@ export class FileDragAndDrop implements ITreeDragAndDrop<ExplorerItem> {
 		@IProjectNavigationService private readonly projectNavigationService: IProjectNavigationService,
 		@IUriIdentityService private readonly uriIdentityService: IUriIdentityService
 	) {
+		this.projectTags = this.instantiationService.invokeFunction(acc => {
+			try { return acc.get(IAdeProjectTagsService); } catch { return undefined; }
+		});
 		const updateDropEnablement = (e: IConfigurationChangeEvent | undefined) => {
 			if (!e || e.affectsConfiguration('explorer.enableDragAndDrop')) {
 				this.dropEnabled = this.configurationService.getValue('explorer.enableDragAndDrop');
@@ -1769,6 +1781,7 @@ export class FileDragAndDrop implements ITreeDragAndDrop<ExplorerItem> {
 		if (data instanceof ElementsDragAndDropData) {
 			const items = FileDragAndDrop.getStatsFromDragAndDropData(data);
 			if (items.length > 0 && items.every(item => item.isRoot)) {
+				if (this.projectTags?.activeFilterTagId) { return false; }
 				if ((target && !target.isRoot) || (target && items.includes(target))) { return false; }
 				const after = !target || targetSector === ListViewTargetSector.BOTTOM || targetSector === ListViewTargetSector.CENTER_BOTTOM;
 				return { accept: true, bubble: TreeDragOverBubble.Down, autoExpand: false, effect: {

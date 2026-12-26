@@ -28,6 +28,7 @@ import { ChatAgentLocation } from '../../chat/common/constants.js';
 import { ChatRequestQueueKind, IChatService } from '../../chat/common/chatService/chatService.js';
 import { ADE_ACTIVE_SESSIONS_VIEW_ID, ADE_ADD_PROJECT_FOLDER_COMMAND_ID, ADE_REMOVE_PROJECT_COMMAND_ID, ADE_RENAME_PROJECT_COMMAND_ID, IAdeProjectsService, normalizeAdeShortEngineId } from '../common/ade.js';
 import { getProjectIcon, setProjectIcon } from './adeProjectIcon.js';
+import { AdeProjectTagColor, IAdeProjectTagsService, isValidProjectTagColor } from './adeProjectTags.js';
 import { AdeSessionSelection, AdeSessionTree, type SessionNode, type SessionPlacement } from './adeSessionTree.js';
 import { AdeSessionCategories, type AdeSessionTier, filterName, tierDisplayTitle } from './adeSessionCategories.js';
 import type { AdeActiveSessionsViewPane, AdeSessionFilterTab } from './adeActiveSessionsView.js';
@@ -141,6 +142,9 @@ CommandsRegistry.registerCommand('aexus.ade.control', async (accessor, args: str
 		}
 		return ordered;
 	};
+	const projectTags = (() => {
+		try { return accessor.get(IAdeProjectTagsService); } catch { return undefined; }
+	})();
 	const describeProjects = () => orderedProjectEntries().map((p, idx) => ({
 		position: idx + 1,
 		index: idx,
@@ -151,6 +155,7 @@ CommandsRegistry.registerCommand('aexus.ade.control', async (accessor, args: str
 		focused: p.uri.toString() === navigation.focusedProject?.uri.toString(),
 		selected: p.uri.toString() === currentProject?.uri.toString(),
 		view: navigation.showsSessions(p.uri) ? 'sessions' : 'files',
+		tags: projectTags ? [...projectTags.getTagIdsForProject(p.uri)] : [],
 	}));
 	const syncOrderToCatalog = () => {
 		if (navigation.orderedProjects.length > 0) {
@@ -414,6 +419,88 @@ CommandsRegistry.registerCommand('aexus.ade.control', async (accessor, args: str
 			if (verb === 'home') { navigation.goHome(); projects.focusProject?.(); return; }
 			if (verb === 'list') {
 				return describeProjects();
+			}
+			if (verb === 'tag') {
+				if (!projectTags) { throw new Error('Project tags service unavailable'); }
+				const subVerb = first;
+				const subArgs = args.slice(3);
+				const listTagSummary = () => {
+					const allProjects = orderedProjectEntries();
+					return projectTags.getAllTags().map(tag => ({
+						...tag,
+						activeFilter: projectTags.activeFilterTagId === tag.id,
+						count: allProjects.filter(p => projectTags.hasTag(p.uri, tag.id)).length,
+					}));
+				};
+				switch (subVerb) {
+					case undefined:
+					case 'list':
+						return listTagSummary();
+					case 'add': {
+						const p = project(required(subArgs[0], 'project'));
+						const tagNames = subArgs.slice(1);
+						if (!tagNames.length) { throw new Error('Expected one or more tag names'); }
+						projectTags.addTags([p.uri], tagNames);
+						return { uri: p.uri.toString(), tags: [...projectTags.getTagIdsForProject(p.uri)] };
+					}
+					case 'remove': {
+						const p = project(required(subArgs[0], 'project'));
+						const tagNames = subArgs.slice(1);
+						if (!tagNames.length) { throw new Error('Expected one or more tag names'); }
+						projectTags.removeTags([p.uri], tagNames);
+						return { uri: p.uri.toString(), tags: [...projectTags.getTagIdsForProject(p.uri)] };
+					}
+					case 'clear': {
+						const p = project(required(subArgs[0], 'project'));
+						projectTags.clearTags([p.uri]);
+						return { uri: p.uri.toString(), tags: [] };
+					}
+					case 'create': {
+						let color: AdeProjectTagColor = 'sky';
+						let icon = 'tag';
+						const nameParts: string[] = [];
+						for (let i = 0; i < subArgs.length; i++) {
+							const arg = subArgs[i];
+							if (arg === '--color') {
+								const nextColor = subArgs[++i];
+								if (!nextColor || !isValidProjectTagColor(nextColor)) { throw new Error('Expected a valid tag color (amber|rose|emerald|sky|violet|indigo|teal|slate)'); }
+								color = nextColor;
+							} else if (arg === '--icon') {
+								const nextIcon = subArgs[++i]?.trim();
+								if (!nextIcon) { throw new Error('Expected a codicon name after --icon'); }
+								icon = nextIcon;
+							} else if (arg.startsWith('--')) {
+								throw new Error(`Unknown project tag flag: ${arg}`);
+							} else {
+								nameParts.push(arg);
+							}
+						}
+						const tagName = nameParts.join(' ').trim();
+						if (!tagName) { throw new Error('Expected a tag name'); }
+						return projectTags.createCustomTag(tagName, color, icon);
+					}
+					case 'delete': {
+						const tagRef = required(subArgs[0], 'tag');
+						const deleted = projectTags.deleteCustomTag(tagRef);
+						return { deleted, tags: listTagSummary() };
+					}
+					case 'filter': {
+						const raw = subArgs[0];
+						if (raw === '--clear') {
+							projectTags.setActiveFilterTag(undefined);
+						} else if (raw !== undefined) {
+							projectTags.setActiveFilterTag(raw);
+						}
+						const activeFilter = projectTags.activeFilterTagId ?? null;
+						const allProjects = describeProjects();
+						return {
+							activeFilter,
+							projects: activeFilter ? allProjects.filter(p => p.tags.includes(activeFilter)) : allProjects,
+						};
+					}
+					default:
+						throw new Error('Unknown project tag command (use list|add|remove|clear|create|delete|filter)');
+				}
 			}
 			if (verb === 'pin' || verb === 'unpin') {
 				const rawTargets = args.slice(2);
