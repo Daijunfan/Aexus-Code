@@ -14,6 +14,7 @@ import { KeybindingWeight } from '../../../../../platform/keybinding/common/keyb
 import { ILogService } from '../../../../../platform/log/common/log.js';
 import { INotificationService } from '../../../../../platform/notification/common/notification.js';
 import { ChatContextKeys } from '../../common/actions/chatContextKeys.js';
+import { IChatRequestVariableEntry, isPromptFileVariableEntry, isPromptTextVariableEntry, isWorkspaceVariableEntry } from '../../common/attachments/chatVariableEntries.js';
 import { ChatRequestQueueKind, IChatService } from '../../common/chatService/chatService.js';
 import { IChatSideChatService } from '../../common/chatSideChatService.js';
 import { ChatConfiguration } from '../../common/constants.js';
@@ -296,6 +297,7 @@ export class ChatEditPendingRequestAction extends Action2 {
 
 	override run(accessor: ServicesAccessor, ...args: unknown[]): void {
 		const widgetService = accessor.get(IChatWidgetService);
+		const chatService = accessor.get(IChatService);
 		const [context] = args;
 
 		if (!isRequestVM(context) || !context.pendingKind) {
@@ -303,7 +305,34 @@ export class ChatEditPendingRequestAction extends Action2 {
 		}
 
 		const widget = widgetService.getWidgetBySessionResource(context.sessionResource);
-		widget?.startEditing(context.id);
+		if (!widget) {
+			return;
+		}
+
+		const attachments: IChatRequestVariableEntry[] = [];
+		const seenIds = new Set<string>();
+		const collectAttachment = (entry: IChatRequestVariableEntry) => {
+			const dedupKey = entry.range ? `${entry.id}:${entry.range.start}-${entry.range.endExclusive}` : entry.id;
+			if (seenIds.has(dedupKey) || isWorkspaceVariableEntry(entry)) {
+				return;
+			}
+			if ((isPromptFileVariableEntry(entry) || isPromptTextVariableEntry(entry)) && entry.automaticallyAdded) {
+				return;
+			}
+			seenIds.add(dedupKey);
+			attachments.push(entry);
+		};
+		const pendingEntry = widget.viewModel?.model.getPendingRequests().find(p => p.request.id === context.id);
+		pendingEntry?.request.attachedContext?.forEach(collectAttachment);
+		context.variables.forEach(collectAttachment);
+
+		// Pop the queued message cleanly back into the main bottom composer instead of spawning a duplicate inline composer.
+		chatService.removePendingRequest(context.sessionResource, context.id);
+		widget.setInput(context.messageText);
+		if (attachments.length > 0) {
+			widget.attachmentModel.addContext(...attachments);
+		}
+		widget.focusInput();
 	}
 }
 

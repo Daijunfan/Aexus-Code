@@ -392,6 +392,9 @@ export class ChatThinkingContentPart extends ChatThinkingStyleContentPart implem
 	private readonly isVerboseToolChain: boolean;
 	readonly isPersistentReasoning: boolean;
 
+	private static readonly userStreamingPreferenceByElement = new WeakMap<ChatTreeItem, boolean>();
+	private static readonly userExpandedByPartIdByElement = new WeakMap<ChatTreeItem, Map<string, boolean>>();
+
 	private static isFinishedElement(element: ChatTreeItem): boolean {
 		return element.isComplete || (isResponseVM(element) && element.isCanceled);
 	}
@@ -444,6 +447,7 @@ export class ChatThinkingContentPart extends ChatThinkingStyleContentPart implem
 	private singleItemInfo: { element: HTMLElement; thinkingWrapper: HTMLElement; originalParent: HTMLElement; originalNextSibling: Node | null; restoreToOriginalParent: boolean; toolInvocation?: IChatToolInvocation | IChatToolInvocationSerialized } | undefined;
 	private lazyItems: ILazyItem[] = [];
 	private hasExpandedOnce: boolean = false;
+	private userToggledState: boolean | undefined;
 	private workingSpinnerElement: HTMLElement | undefined;
 	private workingSpinnerLabel: HTMLElement | undefined;
 	private availableMessagesByCategory = new Map<WorkingMessageCategory, string[]>();
@@ -584,15 +588,26 @@ export class ChatThinkingContentPart extends ChatThinkingStyleContentPart implem
 			alert(localize('chat.thinking.started', 'Thinking'));
 		}
 
+		const isStreamingNow = !this.streamingCompleted && !ChatThinkingContentPart.isFinishedElement(this.element);
+		const savedPartState = this.id ? ChatThinkingContentPart.userExpandedByPartIdByElement.get(this.element)?.get(this.id) : undefined;
+		const savedStreamingPref = isStreamingNow ? ChatThinkingContentPart.userStreamingPreferenceByElement.get(this.element) : undefined;
+		if (savedPartState !== undefined) {
+			this.userToggledState = savedPartState;
+		} else if (savedStreamingPref !== undefined) {
+			this.userToggledState = savedStreamingPref;
+		}
+
 		if (this.isVerboseToolChain) {
 			this.setExpanded(true);
 		} else if (configuredMode === ThinkingDisplayMode.Collapsed) {
-			this.setExpanded(false);
+			this.setExpanded(savedPartState ?? false);
 		} else if (configuredMode === ThinkingDisplayMode.CollapsedPreview) {
-			// Start expanded if still in progress.
-			// streamingCompleted is true when look-ahead finds subsequent non-pinnable
-			// parts, meaning this thinking part won't receive more content.
-			this.setExpanded(!this.streamingCompleted && !ChatThinkingContentPart.isFinishedElement(this.element));
+			// Start expanded if still in progress unless the user explicitly collapsed streaming thinking.
+			this.setExpanded(savedPartState ?? (isStreamingNow ? (savedStreamingPref ?? true) : false));
+		} else if (this.isPersistentReasoning) {
+			// Persistent reasoning uses true binary collapse: expanded (200px scrollable box) while streaming,
+			// hidden when collapsed, and persisted across streaming updates & segments (#1/#2/#3).
+			this.setExpanded(savedPartState ?? (isStreamingNow ? (savedStreamingPref ?? true) : false));
 		} else {
 			this.setExpanded(false);
 		}
@@ -883,6 +898,34 @@ export class ChatThinkingContentPart extends ChatThinkingStyleContentPart implem
 		return 'thinking';
 	}
 
+	private isStreamingScrollViewportVisible(): boolean {
+		if (this.streamingCompleted) {
+			return false;
+		}
+		return this.isPersistentReasoning ? this.isExpanded() : this.domNode.classList.contains('chat-used-context-collapsed');
+	}
+
+	protected override toggleExpanded(): void {
+		const previousExpanded = this.isExpanded();
+		super.toggleExpanded();
+		const expanded = this.isExpanded();
+		if (expanded === previousExpanded) {
+			return;
+		}
+		this.userToggledState = expanded;
+		if (!this.streamingCompleted) {
+			ChatThinkingContentPart.userStreamingPreferenceByElement.set(this.element, expanded);
+		}
+		if (this.id) {
+			let partMap = ChatThinkingContentPart.userExpandedByPartIdByElement.get(this.element);
+			if (!partMap) {
+				partMap = new Map<string, boolean>();
+				ChatThinkingContentPart.userExpandedByPartIdByElement.set(this.element, partMap);
+			}
+			partMap.set(this.id, expanded);
+		}
+	}
+
 	protected override expansionDidChange(expanded: boolean): void {
 		if (this.isToolChain && !this.isVerboseToolChain && expanded && this.streamingCompleted) {
 			this.domNode.classList.remove('chat-tool-chain-preview');
@@ -890,11 +933,24 @@ export class ChatThinkingContentPart extends ChatThinkingStyleContentPart implem
 		if (this.isConversation) {
 			this.syncConversationTitleWithExpansion(expanded);
 		}
-		if (this.fixedScrollingMode && this.streamingCompleted) {
-			if (expanded) {
-				this.syncDimensionsAndScheduleScroll();
-			} else {
-				this.updateCompletedScrollAnimationState(false);
+		if (this.fixedScrollingMode) {
+			if (this.streamingCompleted) {
+				if (expanded) {
+					this.syncDimensionsAndScheduleScroll();
+				} else {
+					this.updateCompletedScrollAnimationState(false);
+				}
+				this._onDidChangeHeight.fire();
+			} else if (this.isPersistentReasoning && this.scrollableElement) {
+				const scrollableDomNode = this.scrollableElement.getDomNode();
+				scrollableDomNode.inert = !expanded;
+				if (expanded) {
+					scrollableDomNode.style.maxHeight = '';
+					this.syncDimensionsAndScheduleScroll();
+				} else {
+					this.domNode.classList.remove('chat-thinking-fade-top', 'chat-thinking-fade-bottom');
+				}
+				this._onDidChangeHeight.fire();
 			}
 		}
 	}
@@ -955,7 +1011,7 @@ export class ChatThinkingContentPart extends ChatThinkingStyleContentPart implem
 				}
 				pendingMutationRefresh = scheduleAtNextAnimationFrame(getWindow(this.wrapper), () => {
 					pendingMutationRefresh = undefined;
-					if (this.streamingCompleted || !this.domNode.classList.contains('chat-used-context-collapsed')) {
+					if (!this.isStreamingScrollViewportVisible()) {
 						return;
 					}
 					this.refreshContentHeight();
@@ -973,7 +1029,7 @@ export class ChatThinkingContentPart extends ChatThinkingStyleContentPart implem
 			// Observe child elements for resizes (e.g. terminal output growing)
 			// so we can update scroll dimensions when the wrapper box is pinned at max-height.
 			this.childResizeObserver = this._register(new DisposableResizeObserver('ChatThinkingContentPart.child', () => {
-				if (this.streamingCompleted || !this.domNode.classList.contains('chat-used-context-collapsed')) {
+				if (!this.isStreamingScrollViewportVisible()) {
 					return;
 				}
 
@@ -992,7 +1048,7 @@ export class ChatThinkingContentPart extends ChatThinkingStyleContentPart implem
 					this.lastKnownContentHeight = this.wrapper.scrollHeight;
 					if (this.streamingCompleted && this.isExpanded()) {
 						this.updateScrollDimensionsForCompletion();
-					} else if (!this.streamingCompleted && this.domNode.classList.contains('chat-used-context-collapsed')) {
+					} else if (this.isStreamingScrollViewportVisible()) {
 						this.updateScrollDimensionsFromCache();
 					}
 				}
@@ -1045,8 +1101,8 @@ export class ChatThinkingContentPart extends ChatThinkingStyleContentPart implem
 		const currentViewportHeight = viewportHeight ?? Math.min(currentContentHeight, THINKING_SCROLL_MAX_HEIGHT);
 		const maxScrollTop = currentContentHeight - currentViewportHeight;
 
-		this.domNode.classList.toggle('chat-thinking-fade-top', currentScrollTop > 5);
-		this.domNode.classList.toggle('chat-thinking-fade-bottom', maxScrollTop > 0 && currentScrollTop < maxScrollTop - 5);
+		this.domNode.classList.toggle('chat-thinking-fade-top', currentScrollTop > 12);
+		this.domNode.classList.toggle('chat-thinking-fade-bottom', maxScrollTop > 12 && currentScrollTop < maxScrollTop - 12);
 	}
 
 	// Fallback for non-ResizeObserver updates (onDidChangeHeight, initial setup).
@@ -1086,8 +1142,7 @@ export class ChatThinkingContentPart extends ChatThinkingStyleContentPart implem
 			return;
 		}
 
-		const isCollapsed = this.domNode.classList.contains('chat-used-context-collapsed');
-		if (!isCollapsed) {
+		if (!this.isStreamingScrollViewportVisible()) {
 			return;
 		}
 
@@ -1519,18 +1574,7 @@ export class ChatThinkingContentPart extends ChatThinkingStyleContentPart implem
 		if (this.isVerboseToolChain) {
 			return;
 		}
-		let allowExpansion = this.shouldAllowExpansion();
-
-		// don't allow feedback on fixed scrolling before reaching max height.
-		if (allowExpansion && this.fixedScrollingMode && !this.streamingCompleted && !this.element.isComplete && this.wrapper) {
-			// Use only the cached height — never read scrollHeight here to avoid forced reflows.
-			// If the cache is empty, conservatively disallow expansion; the ResizeObserver
-			// will populate lastKnownContentHeight and trigger another call once layout settles.
-			const contentHeight = knownContentHeight ?? this.lastKnownContentHeight;
-			if (!contentHeight || contentHeight <= THINKING_SCROLL_MAX_HEIGHT) {
-				allowExpansion = false;
-			}
-		}
+		const allowExpansion = this.shouldAllowExpansion();
 
 		if (!allowExpansion && this.isExpanded() && (this.streamingCompleted || this.element.isComplete)) {
 			this.setExpanded(false);
@@ -1836,6 +1880,11 @@ export class ChatThinkingContentPart extends ChatThinkingStyleContentPart implem
 
 		if (this._collapseButton) {
 			this._collapseButton.icon = this.getThinkingIcon(false, this.isExpanded());
+		}
+
+		// Auto-collapse persistent streaming thinking on completion unless the user explicitly expanded it.
+		if (newlyCompleted && this.isPersistentReasoning && this.fixedScrollingMode && this.userToggledState !== true) {
+			this.setExpanded(false);
 		}
 
 		// Update scroll dimensions now that streaming is complete

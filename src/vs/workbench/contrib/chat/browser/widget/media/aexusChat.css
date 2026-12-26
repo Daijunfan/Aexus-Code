@@ -293,7 +293,7 @@
 .interactive-session .interactive-response .value .chat-thinking-box {
 	.chat-used-context-list.chat-thinking-collapsible {
 		color: var(--vscode-descriptionForeground);
-		border-left: 2px solid color-mix(in srgb, var(--vscode-focusBorder, var(--vscode-descriptionForeground)) 38%, transparent);
+		border-left: 1px solid color-mix(in srgb, var(--vscode-focusBorder, var(--vscode-descriptionForeground)) 38%, transparent);
 		padding-left: 10px;
 		margin-left: 6px;
 	}
@@ -301,16 +301,20 @@
 	.chat-used-context-list.chat-thinking-collapsible.chat-thinking-streaming {
 		max-height: 220px;
 		overflow-y: auto;
-		mask-image: linear-gradient(to bottom, transparent 0px, black 18px);
-		-webkit-mask-image: linear-gradient(to bottom, transparent 0px, black 18px);
 	}
 }
 
-/* In persistent-progress chains, the shared gutter rail already connects steps; avoid doubling the left rail. */
-.interactive-session .interactive-response.chat-persistent-progress .value .chat-thinking-box.chat-thinking-conversation .chat-used-context-list.chat-thinking-collapsible {
+/* In persistent-progress chains, avoid doubling the left rail on reasoning/tool chains. */
+.interactive-session .interactive-response.chat-persistent-progress .value .chat-thinking-box:is(.chat-thinking-conversation, .chat-persistent-reasoning, .chat-tool-chain) .chat-used-context-list.chat-thinking-collapsible {
 	border-left: none;
 	padding-left: 0;
 	margin-left: 0;
+}
+
+.interactive-session .interactive-response.chat-persistent-progress .value .chat-thinking-box.chat-persistent-reasoning .chat-used-context-list.chat-thinking-collapsible {
+	border-left: 1px solid var(--vscode-chat-requestBorder);
+	padding-left: 10px;
+	margin-left: 7px;
 }
 
 /* #endregion */

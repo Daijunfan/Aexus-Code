@@ -31,7 +31,7 @@ import { buildCustomAgentHandoffsInfo, getHandoffId, IChatMode, IChatModeService
 import { reportChatModeChange } from '../../common/chatModeTelemetry.js';
 import { chatVariableLeader } from '../../common/requestParser/chatParserTypes.js';
 import { ChatStopCancellationNoopClassification, ChatStopCancellationNoopEvent, ChatStopCancellationNoopEventName, IChatService } from '../../common/chatService/chatService.js';
-import { ChatAgentLocation, ChatConfiguration, ChatModeKind } from '../../common/constants.js';
+import { ChatAgentLocation, ChatModeKind } from '../../common/constants.js';
 import { ILanguageModelChatMetadata } from '../../common/languageModels.js';
 import { ILanguageModelToolsService } from '../../common/tools/languageModelToolsService.js';
 import { getAgentHostProviderForTelemetry, IChatSessionsService } from '../../common/chatSessionsService.js';
@@ -71,7 +71,7 @@ abstract class SubmitAction extends Action2 {
 			return await this.handleDelegation(accessor, widget, pendingDelegationTarget);
 		}
 
-		if (widget?.viewModel?.editing) {
+		if (widget?.viewModel?.editing && widget.viewModel.editing.pendingKind === undefined) {
 			const configurationService = accessor.get(IConfigurationService);
 			const dialogService = accessor.get(IDialogService);
 			const chatService = accessor.get(IChatService);
@@ -81,87 +81,85 @@ abstract class SubmitAction extends Action2 {
 			}
 
 			const session = chatModel.editingSession;
-			if (!session) {
-				return;
-			}
-
 			const requestId = widget.viewModel?.editing.id;
 
-			if (requestId) {
+			if (session && requestId) {
 				const chatRequests = chatModel.getRequests();
 				const itemIndex = chatRequests.findIndex(request => request.id === requestId);
-				const editsToUndo = chatRequests.length - itemIndex;
+				if (itemIndex >= 0) {
+					const editsToUndo = chatRequests.length - itemIndex;
 
-				const requestsToRemove = chatRequests.slice(itemIndex);
-				const requestIdsToRemove = new Set(requestsToRemove.map(request => request.id));
-				const entriesModifiedInRequestsToRemove = session.entries.get().filter((entry) => requestIdsToRemove.has(entry.lastModifyingRequestId)) ?? [];
-				const shouldPrompt = entriesModifiedInRequestsToRemove.length > 0 && configurationService.getValue('chat.editing.confirmEditRequestRemoval') === true;
+					const requestsToRemove = chatRequests.slice(itemIndex);
+					const requestIdsToRemove = new Set(requestsToRemove.map(request => request.id));
+					const entriesModifiedInRequestsToRemove = session.entries.get().filter((entry) => requestIdsToRemove.has(entry.lastModifyingRequestId)) ?? [];
+					const shouldPrompt = entriesModifiedInRequestsToRemove.length > 0 && configurationService.getValue('chat.editing.confirmEditRequestRemoval') === true;
 
-				let message: string;
-				if (editsToUndo === 1) {
-					if (entriesModifiedInRequestsToRemove.length === 1) {
-						message = localize('chat.removeLast.confirmation.message2', "This will remove your last request and undo the edits made to {0}. Do you want to proceed?", basename(entriesModifiedInRequestsToRemove[0].modifiedURI));
+					let message: string;
+					if (editsToUndo === 1) {
+						if (entriesModifiedInRequestsToRemove.length === 1) {
+							message = localize('chat.removeLast.confirmation.message2', "This will remove your last request and undo the edits made to {0}. Do you want to proceed?", basename(entriesModifiedInRequestsToRemove[0].modifiedURI));
+						} else {
+							message = localize('chat.removeLast.confirmation.multipleEdits.message', "This will remove your last request and undo edits made to {0} files in your working set. Do you want to proceed?", entriesModifiedInRequestsToRemove.length);
+						}
 					} else {
-						message = localize('chat.removeLast.confirmation.multipleEdits.message', "This will remove your last request and undo edits made to {0} files in your working set. Do you want to proceed?", entriesModifiedInRequestsToRemove.length);
+						if (entriesModifiedInRequestsToRemove.length === 1) {
+							message = localize('chat.remove.confirmation.message2', "This will remove all subsequent requests and undo edits made to {0}. Do you want to proceed?", basename(entriesModifiedInRequestsToRemove[0].modifiedURI));
+						} else {
+							message = localize('chat.remove.confirmation.multipleEdits.message', "This will remove all subsequent requests and undo edits made to {0} files in your working set. Do you want to proceed?", entriesModifiedInRequestsToRemove.length);
+						}
 					}
-				} else {
-					if (entriesModifiedInRequestsToRemove.length === 1) {
-						message = localize('chat.remove.confirmation.message2', "This will remove all subsequent requests and undo edits made to {0}. Do you want to proceed?", basename(entriesModifiedInRequestsToRemove[0].modifiedURI));
-					} else {
-						message = localize('chat.remove.confirmation.multipleEdits.message', "This will remove all subsequent requests and undo edits made to {0} files in your working set. Do you want to proceed?", entriesModifiedInRequestsToRemove.length);
+
+					const confirmation = shouldPrompt
+						? await dialogService.confirm({
+							title: editsToUndo === 1
+								? localize('chat.removeLast.confirmation.title', "Do you want to undo your last edit?")
+								: localize('chat.remove.confirmation.title', "Do you want to undo {0} edits?", editsToUndo),
+							message: message,
+							primaryButton: localize('chat.remove.confirmation.primaryButton', "Yes"),
+							checkbox: { label: localize('chat.remove.confirmation.checkbox', "Don't ask again"), checked: false },
+							type: 'info'
+						})
+						: { confirmed: true };
+
+					type EditUndoEvent = {
+						editRequestType: string;
+						outcome: 'cancelled' | 'applied';
+						editsUndoCount: number;
+					};
+
+					type EditUndoEventClassification = {
+						owner: 'justschen';
+						comment: 'Event used to gain insights into when there are pending changes to undo, and whether edited requests are applied or cancelled.';
+						editRequestType: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'Current entry point for editing a request.' };
+						outcome: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'Whether the edit was cancelled or applied.' };
+						editsUndoCount: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'Number of edits that would be undone.'; 'isMeasurement': true };
+					};
+
+					if (!confirmation.confirmed) {
+						telemetryService.publicLog2<EditUndoEvent, EditUndoEventClassification>('chat.undoEditsConfirmation', {
+							editRequestType: configurationService.getValue<string>('chat.editRequests'),
+							outcome: 'cancelled',
+							editsUndoCount: editsToUndo
+						});
+						return;
+					} else if (editsToUndo > 0) {
+						telemetryService.publicLog2<EditUndoEvent, EditUndoEventClassification>('chat.undoEditsConfirmation', {
+							editRequestType: configurationService.getValue<string>('chat.editRequests'),
+							outcome: 'applied',
+							editsUndoCount: editsToUndo
+						});
 					}
+
+					if (confirmation.checkboxChecked) {
+						await configurationService.updateValue('chat.editing.confirmEditRequestRemoval', false);
+					}
+
+					// Restore the snapshot to what it was before the request(s) that we deleted
+					const snapshotRequestId = chatRequests[itemIndex].id;
+					await session.restoreSnapshot(snapshotRequestId, undefined);
 				}
-
-				const confirmation = shouldPrompt
-					? await dialogService.confirm({
-						title: editsToUndo === 1
-							? localize('chat.removeLast.confirmation.title', "Do you want to undo your last edit?")
-							: localize('chat.remove.confirmation.title', "Do you want to undo {0} edits?", editsToUndo),
-						message: message,
-						primaryButton: localize('chat.remove.confirmation.primaryButton', "Yes"),
-						checkbox: { label: localize('chat.remove.confirmation.checkbox', "Don't ask again"), checked: false },
-						type: 'info'
-					})
-					: { confirmed: true };
-
-				type EditUndoEvent = {
-					editRequestType: string;
-					outcome: 'cancelled' | 'applied';
-					editsUndoCount: number;
-				};
-
-				type EditUndoEventClassification = {
-					owner: 'justschen';
-					comment: 'Event used to gain insights into when there are pending changes to undo, and whether edited requests are applied or cancelled.';
-					editRequestType: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'Current entry point for editing a request.' };
-					outcome: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'Whether the edit was cancelled or applied.' };
-					editsUndoCount: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'Number of edits that would be undone.'; 'isMeasurement': true };
-				};
-
-				if (!confirmation.confirmed) {
-					telemetryService.publicLog2<EditUndoEvent, EditUndoEventClassification>('chat.undoEditsConfirmation', {
-						editRequestType: configurationService.getValue<string>('chat.editRequests'),
-						outcome: 'cancelled',
-						editsUndoCount: editsToUndo
-					});
-					return;
-				} else if (editsToUndo > 0) {
-					telemetryService.publicLog2<EditUndoEvent, EditUndoEventClassification>('chat.undoEditsConfirmation', {
-						editRequestType: configurationService.getValue<string>('chat.editRequests'),
-						outcome: 'applied',
-						editsUndoCount: editsToUndo
-					});
-				}
-
-				if (confirmation.checkboxChecked) {
-					await configurationService.updateValue('chat.editing.confirmEditRequestRemoval', false);
-				}
-
-				// Restore the snapshot to what it was before the request(s) that we deleted
-				const snapshotRequestId = chatRequests[itemIndex].id;
-				await session.restoreSnapshot(snapshotRequestId, undefined);
 			}
-		} else if (widget?.viewModel?.model.checkpoint) {
+		} else if (!widget?.viewModel?.editing && widget?.viewModel?.model.checkpoint) {
 			widget.viewModel.model.setCheckpoint(undefined);
 		}
 		widget?.acceptInput(context?.inputValue, context?.acceptInputOptions);
@@ -965,7 +963,7 @@ export class CancelEdit extends Action2 {
 					id: MenuId.ChatMessageTitle,
 					group: 'navigation',
 					order: 1,
-					when: ContextKeyExpr.and(ChatContextKeys.isRequest, ChatContextKeys.currentlyEditing, ContextKeyExpr.equals(`config.${ChatConfiguration.EditRequests}`, 'input'))
+					when: ContextKeyExpr.and(ChatContextKeys.isRequest, ChatContextKeys.currentlyEditing)
 				}
 			],
 			keybinding: {

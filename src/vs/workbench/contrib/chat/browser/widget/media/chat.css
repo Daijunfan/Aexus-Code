@@ -3885,7 +3885,7 @@ have to be updated for changes to the rules above, or to support more deeply nes
 	will-change: auto;
 }
 
-.interactive-item-container.chat-persistent-progress .codicon-modifier-spin:not(.chat-working-progress-icon-stable):not(.chat-working-progress-icon-insiders):not(.chat-subagent-pill-widget *):not(.chat-terminal-progress-row *):not(.chat-terminal-thinking-collapsible *) {
+.interactive-item-container.chat-persistent-progress .codicon-modifier-spin:not(.chat-working-progress-icon-stable):not(.chat-working-progress-icon-insiders):not(.chat-working-progress-compact-icon *):not(.chat-subagent-pill-widget *):not(.chat-terminal-progress-row *):not(.chat-terminal-thinking-collapsible *) {
 	animation: none;
 }
 
@@ -4684,18 +4684,18 @@ have to be updated for changes to the rules above, or to support more deeply nes
 
 	.request-hover {
 		position: absolute;
+		display: inline-flex;
+		align-items: center;
 		overflow: hidden;
 		z-index: 100;
 		background-color: var(--vscode-interactive-result-editor-background-color, var(--vscode-editor-background));
 		border: var(--vscode-strokeThickness) solid var(--vscode-chat-requestBorder);
-		top: -13px;
-		right: 20px;
+		top: 2px;
+		right: 8px;
 		border-radius: var(--vscode-cornerRadius-large);
-		height: 26px;
-	}
-
-	.request-hover.expanded:not(.checkpoints-enabled) {
-		width: 50px;
+		height: 22px;
+		width: auto;
+		padding: 0 2px;
 	}
 
 	.request-hover.checkpoints-enabled {
@@ -4707,19 +4707,21 @@ have to be updated for changes to the rules above, or to support more deeply nes
 	}
 
 	.request-hover:not(.expanded) .actions-container {
-		height: 22px;
+		height: 20px;
+		align-items: center;
 	}
 
 	.request-hover.expanded .actions-container {
 		padding: 0 var(--vscode-spacing-size40);
+		align-items: center;
 	}
 
 	.request-hover:not(.expanded) .actions-container {
 		.action-label {
 			box-sizing: border-box;
-			width: 22px;
-			height: 22px;
-			margin: 4px 2px 0;
+			width: 20px;
+			height: 20px;
+			margin: 0 1px;
 			padding: 0;
 			align-items: center;
 			justify-content: center;
@@ -5161,7 +5163,8 @@ have to be updated for changes to the rules above, or to support more deeply nes
 	opacity: 0.7;
 
 	.request-hover {
-		top: -17px !important;
+		top: 2px;
+		right: 8px;
 	}
 }
 

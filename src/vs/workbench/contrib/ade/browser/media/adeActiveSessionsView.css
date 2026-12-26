@@ -209,13 +209,13 @@
 
 .monaco-workbench .ade-as-filter-strip {
 	display: flex;
+	align-items: stretch;
+	gap: 4px;
 	flex: 1;
 	min-width: 0;
 	height: 28px;
 	overflow-x: auto;
 	overflow-y: hidden;
-	container-type: inline-size;
-	scroll-snap-type: x mandatory;
 	scrollbar-width: none;
 }
 
@@ -259,21 +259,6 @@
 	border-color: var(--vscode-inputValidation-errorBorder, var(--vscode-errorForeground));
 }
 
-.monaco-workbench .ade-as-filter-strip:has(.is-dragging) {
-	scroll-snap-type: none;
-}
-
-/* Keep project names distinguishable when several share a prefix. */
-.monaco-workbench .ade-as-filter-strip:has([data-tier="category"]) {
-	--ade-filter-width: 100px;
-}
-
-.monaco-workbench .ade-as-filter-strip .ade-as-filter-tab {
-	/* Fit an integral number of tabs, including at fractional zoom. */
-	flex-basis: calc(100% / max(1, round(down, 100cqi / var(--ade-filter-width, 66px), 1)));
-	scroll-snap-align: start;
-}
-
 .monaco-workbench .ade-as-filter-strip.is-reordering .ade-as-filter-tab:not(.is-dragging) {
 	transition: transform 200ms cubic-bezier(.22, 1, .36, 1);
 }
@@ -293,14 +278,16 @@
 }
 
 .monaco-workbench .ade-as-filter-tab {
-	flex: 1 0 68px;
+	flex: 0 0 auto;
+	width: auto;
+	max-width: 120px;
 	position: relative;
 	display: inline-flex;
 	min-width: 0;
 	align-items: center;
 	justify-content: center;
-	gap: 5px;
-	padding: 5px 2px;
+	gap: 4px;
+	padding: 5px 8px;
 	border: 0;
 	background: transparent;
 	color: var(--vscode-descriptionForeground);
@@ -309,10 +296,6 @@
 	line-height: 1.3;
 	cursor: pointer;
 	white-space: nowrap;
-}
-
-.monaco-workbench .ade-as-filter-tab[data-tier="all"] {
-	flex: 0 0 58px;
 }
 
 .monaco-workbench .ade-as-filter-tab::before {
@@ -337,7 +320,7 @@
 .monaco-workbench .ade-as-filter-tab.is-active::after {
 	content: '';
 	position: absolute;
-	inset: auto 4px 0;
+	inset: auto 6px 0;
 	height: 2px;
 	border-radius: 2px;
 	background: var(--vscode-panelTitle-activeBorder, var(--vscode-focusBorder));
@@ -817,15 +800,15 @@ html.ade-page-hidden .monaco-workbench .ade-as-progress.is-loading .ade-as-progr
 	.monaco-workbench .ade-as-list-host.is-reordering .monaco-list-row { transition: none; }
 }
 
-/* The engine badge sits at the lower-right of the transparent Secretary mark. */
+/* Secretary mark for tabs & welcome hero; active engine icon renders cleanly at native size in header & avatars. */
 .monaco-workbench .ade-session-shell .ade-secretary-mark,
 .monaco-workbench .ade-side-conversation.is-secretary .interactive-response .header .avatar-container:not(.hidden) {
 	position: relative;
 	display: inline-flex;
 	flex: none;
-	width: var(--ade-mark-size, 24px);
-	height: var(--ade-mark-size, 24px);
-	margin-right: 3px;
+	width: var(--ade-mark-size, 18px);
+	height: var(--ade-mark-size, 18px);
+	margin-right: 4px;
 	background: transparent;
 	border: none;
 	box-shadow: none;
@@ -834,30 +817,33 @@ html.ade-page-hidden .monaco-workbench .ade-as-progress.is-loading .ade-as-progr
 }
 
 .monaco-workbench .ade-session-shell .ade-secretary-mark::before,
-.monaco-workbench .ade-side-conversation.is-secretary .interactive-response .header .avatar-container:not(.hidden)::before {
+.monaco-workbench .ade-session-shell:not(.has-engine-badge) .ade-side-conversation.is-secretary .interactive-response .header .avatar-container:not(.hidden)::before {
 	content: '';
 	position: absolute;
 	inset: 0;
 	background: var(--vscode-foreground);
 	mask: url('./adeSecretary.svg') center / contain no-repeat;
+	-webkit-mask: url('./adeSecretary.svg') center / contain no-repeat;
 }
 
-/* Knock out the overlap in the parent mark so the badge stays transparent on every surface. */
-.monaco-workbench .ade-session-shell.has-engine-badge .ade-secretary-mark::before,
+.monaco-workbench .ade-session-shell.has-engine-badge .ade-side-conversation.is-secretary .interactive-response .header .avatar-container:not(.hidden) {
+	width: 16px;
+	height: 16px;
+}
+
 .monaco-workbench .ade-session-shell.has-engine-badge .ade-side-conversation.is-secretary .interactive-response .header .avatar-container:not(.hidden)::before {
-	mask-image: url('./adeSecretary.svg'), radial-gradient(circle at 91% 91%, transparent 19%, black 21%);
-	mask-composite: intersect;
-}
-
-.monaco-workbench .ade-session-shell.has-engine-badge .ade-secretary-mark::after,
-.monaco-workbench .ade-session-shell.has-engine-badge .ade-side-conversation.is-secretary .interactive-response .header .avatar-container:not(.hidden)::after {
 	content: '';
 	position: absolute;
-	right: -3px;
-	bottom: -3px;
-	width: max(9px, 38%);
-	aspect-ratio: 1;
+	inset: 0;
 	background: var(--ade-secretary-engine) center / contain no-repeat;
+}
+
+.monaco-workbench .ade-side-chat-header .ade-secretary-engine-icon {
+	display: inline-flex;
+	flex: none;
+	width: 16px;
+	height: 16px;
+	background: center / contain no-repeat;
 }
 
 .monaco-workbench .ade-side-conversation.is-secretary .interactive-response .header .avatar-container > .avatar,
@@ -912,10 +898,9 @@ html.ade-page-hidden .monaco-workbench .ade-as-progress.is-loading .ade-as-progr
 	flex: none;
 }
 .monaco-workbench .ade-session-tabs .aexus-ide-os-icon > svg { width: 100%; height: 100%; }
-/* Compensate for the layers glyph's side bearings and keep the badge inside the same box. */
+/* Compensate for the layers glyph's side bearings. */
 .monaco-workbench .ade-session-tabs button > .codicon-layers { font-size: 20px; }
-.monaco-workbench .ade-session-tabs .ade-secretary-mark::before { inset: 0 2px 2px 0; }
-.monaco-workbench .ade-session-shell .ade-session-tabs .ade-secretary-mark::after { right: 0; bottom: 0; width: 7px; }
+.monaco-workbench .ade-session-tabs .ade-secretary-mark::before { inset: 0; }
 .monaco-workbench .ade-session-tabs button[aria-pressed=true] {
 	font-weight: 600;
 	color: var(--vscode-foreground);
@@ -957,19 +942,13 @@ html.ade-page-hidden .monaco-workbench .ade-as-progress.is-loading .ade-as-progr
 }
 
 .monaco-workbench .ade-secretary-welcome {
-	--ade-mark-size: 48px;
+	--ade-mark-size: 40px;
 	display: flex;
 	flex-direction: column;
 	flex: none;
 	align-items: center;
 	gap: 6px;
 	width: min(252px, calc(100% - 32px));
-}
-
-.monaco-workbench .ade-session-shell .ade-secretary-welcome .ade-secretary-mark::after {
-	right: -4px;
-	bottom: -4px;
-	width: 36%;
 }
 
 .monaco-workbench .ade-secretary-welcome h3 {
@@ -1072,4 +1051,13 @@ html.ade-page-hidden .monaco-workbench .ade-as-progress.is-loading .ade-as-progr
 }
 .monaco-workbench .ade-side-chat-host .interactive-session .interactive-response .value .chat-thinking-box.chat-thinking-fixed-mode > .monaco-scrollable-element {
 	max-width: 100%;
+}
+.monaco-workbench .ade-side-chat-host .interactive-session .interactive-response .chat-working-progress .progress-step,
+.monaco-workbench .ade-side-chat-host .interactive-session .interactive-response .chat-working-progress .progress-step > p {
+	display: -webkit-box;
+	-webkit-line-clamp: 2;
+	-webkit-box-orient: vertical;
+	overflow: hidden;
+	overflow-wrap: anywhere;
+	word-break: break-word;
 }

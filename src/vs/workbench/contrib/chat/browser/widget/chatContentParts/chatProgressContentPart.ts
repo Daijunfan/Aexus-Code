@@ -422,6 +422,8 @@ export class ChatWorkingProgressContentPart extends ChatProgressContentPart impl
 	private showingUnresponsiveToolMessage = false;
 	private responseComplete = false;
 	private readonly contextElement: ChatTreeItem;
+	private readonly isPersistentWorking: boolean;
+	private readonly useCompactCodicon: boolean;
 	private readonly workingLogo: ChatWorkingProgressLogo | undefined;
 	private readonly delayedProgressMessageScheduler: RunOnceScheduler | undefined;
 	private readonly imageGenerationMessageScheduler: RunOnceScheduler | undefined;
@@ -451,26 +453,53 @@ export class ChatWorkingProgressContentPart extends ChatProgressContentPart impl
 				? new MarkdownString().appendText(imageGenerationMessages[0])
 				: explicitContent ?? new MarkdownString().appendText(pickWorkingLabel(context.element, workingConfigurationService, workingProgress.progressStep))
 		};
+		const isPersistentWorking = !!context.suppressProgressShimmer;
+		const isCommandProgressText = (content: IMarkdownString | undefined): boolean => {
+			const text = content ? renderAsPlaintext(content).trim() : '';
+			return /^Running (?:a )?command\b/i.test(text);
+		};
+		const useCompactCodicon = isPersistentWorking && (
+			context.element.sessionResource.scheme.startsWith('aexus-')
+			|| isCommandProgressText(explicitContent)
+		);
+		const resolveCompactIcon = (content: IMarkdownString | undefined, active: boolean): ThemeIcon => {
+			if (isCommandProgressText(content)) {
+				return Codicon.terminal;
+			}
+			return active ? ThemeIcon.modify(Codicon.loading, 'spin') : Codicon.check;
+		};
 		super(progressMessage, chatContentMarkdownRenderer, context,
-			context.suppressProgressShimmer ? isActive : undefined,
-			context.suppressProgressShimmer ? true : undefined,
-			context.suppressProgressShimmer ? getChatWorkingProgressIcon(productService.quality) : undefined,
+			isPersistentWorking ? isActive : undefined,
+			isPersistentWorking ? true : undefined,
+			isPersistentWorking
+				? (useCompactCodicon ? resolveCompactIcon(progressMessage.content, isActive) : getChatWorkingProgressIcon(productService.quality))
+				: undefined,
 			undefined,
-			context.suppressProgressShimmer ? isActive : true,
-			context.suppressProgressShimmer ? true : undefined,
+			isPersistentWorking ? isActive : true,
+			isPersistentWorking ? true : undefined,
 			instantiationService, chatMarkdownAnchorService, workingConfigurationService);
-		if (context.suppressProgressShimmer) {
+		this.isPersistentWorking = isPersistentWorking;
+		this.useCompactCodicon = useCompactCodicon;
+		if (isPersistentWorking) {
 			this.domNode.classList.add('chat-working-progress');
 			this.domNode.classList.toggle('chat-working-progress-active', isActive);
 			if (!this.progressIconElement) {
 				throw new Error('Working progress requires an icon container');
 			}
-			this.progressIconElement.classList.add('chat-progress-icon', isInsiders ? 'chat-working-progress-icon-insiders' : 'chat-working-progress-icon-stable');
-			this.progressIconElement.setAttribute('aria-hidden', 'true');
-			this.workingLogo = this._register(instantiationService.createInstance(ChatWorkingProgressLogo, isInsiders ? 'insider' : 'stable'));
-			this.workingLogo.domNode.classList.add('chat-working-logo-compact');
-			this.workingLogo.setActive(isActive);
-			this.progressIconElement.appendChild(this.workingLogo.domNode);
+			if (useCompactCodicon) {
+				this.domNode.classList.add('chat-working-progress-compact-icon');
+				const labelText = renderAsPlaintext(progressMessage.content).trim();
+				if (labelText) {
+					this.domNode.title = labelText;
+				}
+			} else {
+				this.progressIconElement.classList.add('chat-progress-icon', isInsiders ? 'chat-working-progress-icon-insiders' : 'chat-working-progress-icon-stable');
+				this.progressIconElement.setAttribute('aria-hidden', 'true');
+				this.workingLogo = this._register(instantiationService.createInstance(ChatWorkingProgressLogo, isInsiders ? 'insider' : 'stable'));
+				this.workingLogo.domNode.classList.add('chat-working-logo-compact');
+				this.workingLogo.setActive(isActive);
+				this.progressIconElement.appendChild(this.workingLogo.domNode);
+			}
 		}
 		this.explicitContent = explicitContent;
 		this.isActive = isActive;
@@ -482,7 +511,7 @@ export class ChatWorkingProgressContentPart extends ChatProgressContentPart impl
 			this.backgroundActivity.set(workingProgress.backgroundActivity, tx);
 			this.backgroundActivityLabel.set(this.workingLabel, tx);
 		});
-		if (this.workingLogo && context.backgroundActivityPillSections) {
+		if (this.isPersistentWorking && context.backgroundActivityPillSections) {
 			const response = context.element;
 			const backgroundShells = this._register(instantiationService.createInstance(SessionBackgroundShellsControl, constObservable({
 				backgroundShells: context.backgroundActivityPillSections.backgroundShells,
@@ -581,7 +610,7 @@ export class ChatWorkingProgressContentPart extends ChatProgressContentPart impl
 		}
 
 		this._register(languageModelToolsService.onDidPrepareToolCallBecomeUnresponsive(e => {
-			if (!this.imageGeneration && isEqual(context.element.sessionResource, e.sessionResource) && (!this.workingLogo || !this.explicitContent || this.showingUnresponsiveToolMessage)) {
+			if (!this.imageGeneration && isEqual(context.element.sessionResource, e.sessionResource) && (!this.isPersistentWorking || !this.explicitContent || this.showingUnresponsiveToolMessage)) {
 				this.updateWorkingContent(new MarkdownString(localize('toolCallUnresponsive', "Waiting for tool '{0}' to respond...", e.toolData.displayName)), true, false, this.progressStep, false);
 				this.showingUnresponsiveToolMessage = true;
 			}
@@ -606,7 +635,7 @@ export class ChatWorkingProgressContentPart extends ChatProgressContentPart impl
 			|| (!previousShowDelayedProgressMessage && showDelayedProgressMessage);
 		this.explicitContent = content;
 		this.isActive = isActive;
-		this.imageGeneration = !!this.workingLogo && imageGeneration;
+		this.imageGeneration = this.isPersistentWorking && imageGeneration;
 		if (this.imageGeneration !== previousImageGeneration) {
 			this.imageGenerationMessageIndex = 0;
 		}
@@ -618,16 +647,17 @@ export class ChatWorkingProgressContentPart extends ChatProgressContentPart impl
 		this.updateDelayedProgressMessageScheduler(shouldResetDelayedProgress);
 		this.updateImageGenerationMessageScheduler();
 		const resolvedContent = this.resolveWorkingContent();
-		if (this.workingLogo && content?.value === previousExplicitContent?.value && resolvedContent.value === this.currentContent.value && isActive === previousIsActive && !backgroundActivityChanged) {
+		if (this.isPersistentWorking && content?.value === previousExplicitContent?.value && resolvedContent.value === this.currentContent.value && isActive === previousIsActive && !backgroundActivityChanged) {
 			return false;
 		}
-		const shouldAnnounce = announce && !!this.workingLogo
+		const shouldAnnounce = announce && this.isPersistentWorking
 			&& ((!!content && content.value !== previousExplicitContent?.value) || (this.imageGeneration && !previousImageGeneration))
 			&& this.workingConfigurationService.getValue(AccessibilityWorkbenchSettingId.VerboseChatProgressUpdates);
-		if (this.workingLogo) {
+		if (this.isPersistentWorking) {
 			this.updateActiveState();
 		}
 		this.updateMessage(resolvedContent);
+		this.updateCompactCodicon(resolvedContent);
 		transaction(tx => {
 			if (backgroundActivityChanged) {
 				this.backgroundActivity.set(backgroundActivity, tx);
@@ -645,13 +675,33 @@ export class ChatWorkingProgressContentPart extends ChatProgressContentPart impl
 		return true;
 	}
 
+	private updateCompactCodicon(content: IMarkdownString): void {
+		if (!this.useCompactCodicon || !this.progressIconElement) {
+			return;
+		}
+		const text = renderAsPlaintext(content).trim();
+		if (text) {
+			this.domNode.title = text;
+		} else {
+			this.domNode.removeAttribute('title');
+		}
+		const active = this.isActive && !this.responseComplete;
+		const nextIcon = /^Running (?:a )?command\b/i.test(text)
+			? Codicon.terminal
+			: (active ? ThemeIcon.modify(Codicon.loading, 'spin') : Codicon.check);
+		this.progressIconElement.className = ThemeIcon.asClassName(nextIcon);
+	}
+
 	private updateActiveState(): void {
-		if (!this.workingLogo) {
+		if (!this.isPersistentWorking) {
 			return;
 		}
 		const active = this.isActive && !this.responseComplete;
 		this.domNode.classList.toggle('chat-working-progress-active', active);
-		this.workingLogo.setActive(active);
+		this.workingLogo?.setActive(active);
+		if (this.useCompactCodicon) {
+			this.updateCompactCodicon(this.currentContent);
+		}
 		this.setShimmerActive(active);
 	}
 

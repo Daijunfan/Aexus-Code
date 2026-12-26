@@ -185,7 +185,7 @@
 }
 
 .interactive-session .interactive-response.chat-persistent-progress .value .chat-thinking-box:is(.chat-persistent-reasoning, .chat-thinking-conversation, .chat-tool-chain-collapsible:not(.chat-tool-chain-preview)) {
-	&:not(.chat-used-context-collapsed) > .chat-used-context-label::after {
+	&:not(.chat-used-context-collapsed):not(.chat-persistent-reasoning) > .chat-used-context-label::after {
 		box-sizing: border-box;
 		left: var(--chat-persistent-rail-left);
 		width: var(--chat-persistent-hook-width);
@@ -195,18 +195,14 @@
 		pointer-events: none;
 	}
 
-	&.chat-persistent-reasoning.chat-thinking-fixed-mode:has(.chat-thinking-streaming) > .chat-used-context-label::after {
-		content: '';
-		position: absolute;
-		top: 100%;
-		box-sizing: border-box;
-		left: var(--chat-persistent-rail-left);
-		width: var(--chat-persistent-hook-width);
-		height: calc(var(--chat-persistent-nested-gap) + var(--vscode-chat-font-size-body-s) * 0.75 + var(--vscode-strokeThickness) / 2);
-		border-left: var(--vscode-strokeThickness) solid var(--vscode-chat-requestBorder);
-		border-bottom: var(--vscode-strokeThickness) solid var(--vscode-chat-requestBorder);
-		border-bottom-left-radius: var(--vscode-cornerRadius-medium);
-		pointer-events: none;
+	&.chat-persistent-reasoning > .chat-used-context-label::after {
+		display: none;
+	}
+
+	&.chat-persistent-reasoning .chat-used-context-list.chat-thinking-collapsible {
+		margin-left: 7px;
+		padding-left: 10px;
+		border-left: 1px solid var(--vscode-chat-requestBorder);
 	}
 
 	&:is(.chat-tool-chain-collapsible, .chat-thinking-conversation) {
@@ -499,11 +495,13 @@
 		cursor: pointer;
 	}
 
-	> .chat-used-context-label > .chat-collapsible-hover-chevron {
+	> .chat-used-context-label .chat-collapsible-hover-chevron {
 		vertical-align: middle;
+		opacity: 0.65;
 	}
 
-	> .chat-used-context-label:hover > .chat-collapsible-hover-chevron {
+	> .chat-used-context-label:hover .chat-collapsible-hover-chevron,
+	> .chat-used-context-label .chat-collapsible-hover-chevron.expanded {
 		opacity: 1;
 	}
 
@@ -808,18 +806,18 @@
 
 	/* Directional fade indicators via mask-image on the scrollable viewport */
 	&.chat-thinking-fade-top > .monaco-scrollable-element {
-		mask-image: linear-gradient(to bottom, transparent 0px, black 20px);
-		-webkit-mask-image: linear-gradient(to bottom, transparent 0px, black 20px);
+		mask-image: linear-gradient(to bottom, transparent 0px, black 10px);
+		-webkit-mask-image: linear-gradient(to bottom, transparent 0px, black 10px);
 	}
 
 	&.chat-thinking-fade-bottom > .monaco-scrollable-element {
-		mask-image: linear-gradient(to top, transparent 0px, black 20px);
-		-webkit-mask-image: linear-gradient(to top, transparent 0px, black 20px);
+		mask-image: linear-gradient(to top, transparent 0px, black 10px);
+		-webkit-mask-image: linear-gradient(to top, transparent 0px, black 10px);
 	}
 
 	&.chat-thinking-fade-top.chat-thinking-fade-bottom > .monaco-scrollable-element {
-		mask-image: linear-gradient(to bottom, transparent 0px, black 20px, black calc(100% - 20px), transparent 100%);
-		-webkit-mask-image: linear-gradient(to bottom, transparent 0px, black 20px, black calc(100% - 20px), transparent 100%);
+		mask-image: linear-gradient(to bottom, transparent 0px, black 10px, black calc(100% - 10px), transparent 100%);
+		-webkit-mask-image: linear-gradient(to bottom, transparent 0px, black 10px, black calc(100% - 10px), transparent 100%);
 	}
 
 	> .monaco-scrollable-element:has(.chat-used-context-list.chat-thinking-collapsible:not(.chat-thinking-streaming)) {
@@ -847,7 +845,23 @@
 		}
 	}
 
-	&.chat-used-context-collapsed .chat-used-context-list.chat-thinking-collapsible.chat-thinking-streaming {
+	/* Persistent reasoning supports true binary collapse while streaming: hidden when collapsed, 200px scrollable box when expanded. */
+	&.chat-persistent-reasoning.chat-used-context-collapsed > .monaco-scrollable-element {
+		display: none !important;
+	}
+
+	&.chat-persistent-reasoning:not(.chat-used-context-collapsed) .chat-used-context-list.chat-thinking-collapsible.chat-thinking-streaming {
+		max-height: 200px;
+		overflow: hidden;
+		display: block;
+	}
+
+	&.chat-persistent-reasoning:not(.chat-used-context-collapsed) > .monaco-scrollable-element:has(.chat-thinking-streaming) {
+		max-height: 200px;
+		overflow: hidden;
+	}
+
+	&:not(.chat-persistent-reasoning).chat-used-context-collapsed .chat-used-context-list.chat-thinking-collapsible.chat-thinking-streaming {
 		max-height: 200px;
 		overflow: hidden;
 		display: block;
@@ -896,13 +910,13 @@
 		}
 	}
 
-	&:not(.chat-used-context-collapsed) .chat-used-context-list.chat-thinking-collapsible.chat-thinking-streaming {
+	&:not(.chat-persistent-reasoning):not(.chat-used-context-collapsed) .chat-used-context-list.chat-thinking-collapsible.chat-thinking-streaming {
 		max-height: none;
 		overflow: visible;
 		display: block;
 	}
 
-	&:not(.chat-used-context-collapsed) > .monaco-scrollable-element:has(.chat-thinking-streaming) {
+	&:not(.chat-persistent-reasoning):not(.chat-used-context-collapsed) > .monaco-scrollable-element:has(.chat-thinking-streaming) {
 		overflow: visible;
 		height: auto;
 	}

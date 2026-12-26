@@ -2402,7 +2402,8 @@ export class ChatWidget extends Disposable implements IChatWidget {
 	 */
 	private _applyRendererEditable(editable: boolean): void {
 		const readOnly = this._readOnly || this.isTranscriptProgressActive;
-		this.listWidget?.updateRendererOptions({ editable: editable && !readOnly, readOnly });
+		const supportsSentEditing = !this._lockedAgent || !!this._attachmentCapabilities.supportsCheckpoints;
+		this.listWidget?.updateRendererOptions({ editable: editable && supportsSentEditing && !readOnly, readOnly });
 	}
 
 	/**
