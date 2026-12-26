@@ -1182,9 +1182,12 @@ rl.on('line', (line) => {
 		} finally { ctx.disposeAll(); }
 	});
 
-	test('native engine commands delete one ID, surface failures and stop before a cascade', async () => {
+	test('native engine commands delete one ID, surface failures and stop before a cascade', async t => {
 		const bundle = await loadWave7Bundle();
 		const home = createTempDir('aexus-delete-commands-');
+		const savedHome = process.env.HOME;
+		process.env.HOME = home;
+		t.after(() => { if (savedHome === undefined) { delete process.env.HOME; } else { process.env.HOME = savedHome; } });
 		const subagentId = crypto.randomUUID();
 		const activeId = crypto.randomUUID();
 		const cliId = crypto.randomUUID();

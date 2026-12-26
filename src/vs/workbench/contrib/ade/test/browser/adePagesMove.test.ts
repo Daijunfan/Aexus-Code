@@ -289,8 +289,8 @@ suite('AdePages', () => {
 		const inst = workbenchInstantiationService(undefined, store);
 		const remoteSession = URI.parse('aexus-claude:/split-remote-1');
 		const cloudProj = URI.parse('aexus-ssh://bupt208/home/djf/develop/app');
-		let splitGroup!: IEditorGroup;
-		let resolvedInput!: SessionInput;
+		let splitGroup: IEditorGroup | undefined = undefined;
+		let resolvedInput: SessionInput | undefined = undefined;
 		inst.stub(IAdeSessionsService, {
 			onDidChangeEngines: Event.None,
 			getEngineName: () => 'Claude Code',
@@ -298,7 +298,7 @@ suite('AdePages', () => {
 			catalog: async () => [],
 			openNativeEditor: async () => {
 				resolvedInput = store.add(new SessionInput('RemoteSplit', remoteSession));
-				await splitGroup.openEditor(resolvedInput, { pinned: true });
+				await splitGroup!.openEditor(resolvedInput, { pinned: true });
 				return true;
 			},
 		});

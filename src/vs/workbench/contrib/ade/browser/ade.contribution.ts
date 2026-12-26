@@ -5,7 +5,7 @@
 
 import './ade.css';
 import './adeColors.js';
-import './adeOmniJump.js';
+import { AEXUS_COMPLETION_CHIME_CONFIG_KEY } from './adeOmniJump.js';
 import './adeControl.js';
 import { AdePages } from './adePages.js';
 import { AdePageTab, AdePageTabPane, AdePageTabSerializer } from './adePageTab.js';
@@ -111,7 +111,6 @@ import { AdeContextDropService, IAdeContextDropService } from './adeContextDropS
 import {
 	AdeEditorService,
 } from './adeEditorService.js';
-import { AEXUS_COMPLETION_CHIME_CONFIG_KEY } from './adeOmniJump.js';
 import { AdeActiveSessionsViewPane, registerAdeActiveSessionsActions } from './adeActiveSessionsView.js';
 import { deleteProjectsWithModePrompt, reconcileIdeWorkspaceWithCatalog, removeProjectsSynchronized, switchAgentProject } from './adeProjectManagement.js';
 import { AdeProjectsService } from './adeProjectsService.js';
@@ -1194,7 +1193,7 @@ if (isWeb && mainWindow.location.hostname === '127.0.0.1') {
 					if (!candidate.isDisposed()) {
 						try {
 							const resolved = await candidate.resolve();
-							if (resolved && 'textEditorModel' in resolved && isResolvedTextEditorModel(resolved as ITextEditorModel)) {
+							if (resolved && Object.prototype.hasOwnProperty.call(resolved, 'textEditorModel') && isResolvedTextEditorModel(resolved as ITextEditorModel)) {
 								const fromResolved = extractModelDoc((resolved as ITextEditorModel).textEditorModel);
 								if (fromResolved) {
 									return fromResolved;
@@ -1453,7 +1452,7 @@ if (isWeb && mainWindow.location.hostname === '127.0.0.1') {
 						listener.dispose();
 						if (signedIn) { return; }
 						const prefs = storage.getExtensionState('google.google-antigravity', true)?.['antigravity-storage'];
-						if (!prefs || typeof prefs !== 'object' || !('agy.onboarding.lastLoginUsername' in prefs)) { return; }
+						if (!prefs || typeof prefs !== 'object' || !Object.prototype.hasOwnProperty.call(prefs, 'agy.onboarding.lastLoginUsername')) { return; }
 						const reload = () => host.reload().catch(error => notifications.error(error));
 						if (!mainWindow.sessionStorage.getItem(retryKey)) {
 							mainWindow.sessionStorage.setItem(retryKey, '1');

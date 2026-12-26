@@ -22,12 +22,14 @@ async function setup(t: TestContext) {
 		process.env[key] = path.join(root, dir);
 		t.after(() => { if (previous === undefined) { delete process.env[key]; } else { process.env[key] = previous; } });
 	}
+	const cleanups: Array<() => void> = [];
 	t.after(async () => {
+		for (const cleanup of cleanups.splice(0)) { cleanup(); }
 		live.dispose();
-		await rm(root, { force: true, recursive: true });
+		await rm(root, { force: true, recursive: true, maxRetries: 10, retryDelay: 50 });
 	});
 	const states = async () => Object.fromEntries((await live.active()).map(s => [s.id, s.activity]));
-	return { root, states, live };
+	return { root, states, live, cleanups };
 }
 
 function event(type: string, message: object, age = 0) {
@@ -146,11 +148,11 @@ test('Pi preserves a quiet open turn, expires stale files and removes terminal t
 
 for (const engine of ['kilo', 'opencode']) {
 	test(engine + ' uses the newest unfinished message per session and only treats assistant parts as work', async t => {
-		const { root, states, live } = await setup(t);
+		const { root, states, live, cleanups } = await setup(t);
 		const dir = path.join(root, 'data', engine);
 		await mkdir(dir, { recursive: true });
 		const db = new DatabaseSync(path.join(dir, engine + '.db'));
-		t.after(() => db.close());
+		cleanups.push(() => db.close());
 		db.exec(`
 			CREATE TABLE session (id TEXT, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER, parent_id TEXT, time_archived INTEGER);
 			CREATE TABLE message (id TEXT, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);

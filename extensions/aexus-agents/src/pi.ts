@@ -1012,7 +1012,7 @@ export class PiRuntime implements EngineRuntime {
 			).catch(() => undefined);
 			const listingCatalog = modelCatalogEntries(listing);
 			for (const [id, levels] of Object.entries(listingCatalog.thinkingLevelsByModel)) {
-				if (!(id in this.thinkingLevelsByModel)) {
+				if (!Object.prototype.hasOwnProperty.call(this.thinkingLevelsByModel, id)) {
 					this.thinkingLevelsByModel[id] = [...levels];
 				}
 			}
@@ -1665,7 +1665,7 @@ export class PiRuntime implements EngineRuntime {
 				return;
 			}
 			for (const [modelId, levels] of Object.entries(incoming)) {
-				if (!(modelId in thinkingLevelsByModel)) {
+				if (!Object.prototype.hasOwnProperty.call(thinkingLevelsByModel, modelId)) {
 					thinkingLevelsByModel[modelId] = [...levels];
 				}
 			}
@@ -1770,7 +1770,7 @@ export class PiRuntime implements EngineRuntime {
 			if (rpcCatalog) {
 				for (const [modelId, levels] of Object.entries(rpcCatalog.thinkingLevelsByModel)) {
 					mergedThinking[modelId] = [...levels];
-					if (!(modelId in this.thinkingLevelsByModel)) {
+					if (!Object.prototype.hasOwnProperty.call(this.thinkingLevelsByModel, modelId)) {
 						this.thinkingLevelsByModel[modelId] = [...levels];
 					}
 				}

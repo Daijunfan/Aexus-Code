@@ -5,7 +5,7 @@
 
 import * as vscode from 'vscode';
 import { randomUUID } from 'node:crypto';
-import { createReadStream, readFileSync } from 'node:fs';
+import { createReadStream } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -644,21 +644,21 @@ export class CodexRuntime implements EngineRuntime {
 		return resolveCodexSandboxMode(options, explicitSandboxMode, isAutonomousModeEnabled());
 	}
 
-	private hasConfiguredReasoningSummary(): boolean {
+	private async hasConfiguredReasoningSummary(): Promise<boolean> {
 		if (this.remoteTarget) {
 			return false;
 		}
 		try {
 			const configFile = path.join(this.codexHome || path.join(os.homedir(), '.codex'), 'config.toml');
-			const toml = readFileSync(configFile, 'utf8');
+			const toml = await fs.readFile(configFile, 'utf8');
 			return /^\s*model_reasoning_summary\s*=/m.test(toml);
 		} catch {
 			return false;
 		}
 	}
 
-	private shouldRequestReasoningSummary(options?: EngineSendOptions, model?: string): boolean {
-		if (options?.thinking === 'off' || this.hasConfiguredReasoningSummary()) {
+	private async shouldRequestReasoningSummary(options?: EngineSendOptions, model?: string): Promise<boolean> {
+		if (options?.thinking === 'off' || await this.hasConfiguredReasoningSummary()) {
 			return false;
 		}
 		if (model) {
@@ -670,7 +670,7 @@ export class CodexRuntime implements EngineRuntime {
 		return true;
 	}
 
-	private threadStartParams(cwd: string, options?: EngineSendOptions): Record<string, unknown> {
+	private async threadStartParams(cwd: string, options?: EngineSendOptions): Promise<Record<string, unknown>> {
 		const params: Record<string, unknown> = {
 			cwd,
 			ephemeral: false,
@@ -689,7 +689,7 @@ export class CodexRuntime implements EngineRuntime {
 				inherit: 'all',
 				ignore_default_excludes: true,
 			},
-			...(this.shouldRequestReasoningSummary(options, model) ? { model_reasoning_summary: 'auto' } : {}),
+			...(await this.shouldRequestReasoningSummary(options, model) ? { model_reasoning_summary: 'auto' } : {}),
 			...(options?.webSearch === 'disabled' ? { tools: { web_search: false } } : {}),
 		};
 		return params;
@@ -1221,7 +1221,7 @@ export class CodexRuntime implements EngineRuntime {
 		try {
 			return await withTimeout((async () => {
 				const { client, loaded } = await this.ensureSlot(SHARED_PURE_SCOPE_KEY, { sessionId: 'codex-pure' });
-				const result = await client.request<{ thread: Thread; model?: string }>('thread/start', this.threadStartParams(cwd, options));
+				const result = await client.request<{ thread: Thread; model?: string }>('thread/start', await this.threadStartParams(cwd, options));
 				loaded.add(result.thread.id);
 				this.sessionScopeKeys.set(result.thread.id, SHARED_PURE_SCOPE_KEY);
 				this.recordThreadModel(result.thread.id, result.model);
@@ -1264,7 +1264,7 @@ export class CodexRuntime implements EngineRuntime {
 		const reqOpts = { timeoutMs: 25_000, token };
 		if (session.unmaterialized && !shouldPreserveSessionId(session)) {
 			const preservedLabel = (session as { customLabel?: boolean }).customLabel && session.label ? session.label : undefined;
-			const result = await client.request<{ thread: Thread; model?: string }>('thread/start', this.threadStartParams(session.cwd, options), reqOpts);
+			const result = await client.request<{ thread: Thread; model?: string }>('thread/start', await this.threadStartParams(session.cwd, options), reqOpts);
 			loaded.add(result.thread.id);
 			this.sessionScopeKeys.set(result.thread.id, scopeKey);
 			this.recordThreadModel(result.thread.id, result.model);
@@ -1304,7 +1304,7 @@ export class CodexRuntime implements EngineRuntime {
 			}
 			const prevId = session.id;
 			const preservedLabel = (session as { customLabel?: boolean }).customLabel && session.label ? session.label : undefined;
-			const started = await client.request<{ thread: Thread; model?: string }>('thread/start', this.threadStartParams(session.cwd, options), reqOpts);
+			const started = await client.request<{ thread: Thread; model?: string }>('thread/start', await this.threadStartParams(session.cwd, options), reqOpts);
 			loaded.delete(prevId);
 			loaded.add(started.thread.id);
 			this.sessionScopeKeys.delete(prevId);
@@ -1690,7 +1690,7 @@ export class CodexRuntime implements EngineRuntime {
 			try {
 				let turnSettled = false;
 				try {
-					const requestSummary = this.shouldRequestReasoningSummary(options, modelOverride ?? effectiveModelForEffort);
+					const requestSummary = await this.shouldRequestReasoningSummary(options, modelOverride ?? effectiveModelForEffort);
 					const started = await client.request<{ turn: Turn }>('turn/start', {
 						threadId: session.id,
 						input,

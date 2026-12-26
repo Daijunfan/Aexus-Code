@@ -6,7 +6,7 @@
 import { spawn } from 'child_process';
 import * as crypto from 'crypto';
 import type { Database } from '@vscode/sqlite3';
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, promises as fs } from 'fs';
+import { promises as fs } from 'fs';
 import * as net from 'net';
 import * as os from 'os';
 import { VSBuffer } from '../../../base/common/buffer.js';
@@ -493,8 +493,7 @@ function encodePowerShellScript(script: string): string {
 	return Buffer.from(withUtf8, 'utf16le').toString('base64');
 }
 
-/* eslint-disable local/code-no-sync-fs -- one-time ssh.exe path resolution on Windows service construction */
-function resolveDefaultSshExecutable(): string {
+async function resolveDefaultSshExecutable(): Promise<string> {
 	if (!isWindows) {
 		return 'ssh';
 	}
@@ -510,14 +509,12 @@ function resolveDefaultSshExecutable(): string {
 	];
 	for (const candidate of candidates) {
 		try {
-			if (existsSync(candidate)) {
-				return candidate;
-			}
+			await fs.access(candidate);
+			return candidate;
 		} catch { /* ignore */ }
 	}
 	return 'ssh';
 }
-/* eslint-enable local/code-no-sync-fs */
 
 export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHostBackendService {
 	declare readonly _serviceBrand: undefined;
@@ -531,15 +528,16 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 	private readonly defaultSshConfigPath: string;
 	private readonly syncUserSshDir: boolean;
 	private readonly autoImportOnFirstLoad: boolean;
-	private readonly sshExecutable: string;
+	private sshExecutable: string;
+	private readonly hasExplicitSshExecutable: boolean;
 	private readonly logService?: ILogService;
 	private readonly maxConcurrentSshPerHost: number;
 	private readonly fsMicroBatchWindowMs: number;
 	private readonly fsMicroBatchMaxSize: number;
 
 	private readonly storageFilePath: string;
-	private readonly managedSshConfPath: string;
-	private readonly effectiveSshConfPath: string;
+	private managedSshConfPath: string;
+	private effectiveSshConfPath: string;
 
 	private hosts: IAdeCloudHost[] = [];
 	private initPromise: Promise<void> | undefined;
@@ -561,14 +559,15 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 		this.defaultSshConfigPath = options.sshConfigPath ?? path.join(this.homedir, '.ssh', 'config');
 		this.syncUserSshDir = options.syncUserSshDir ?? false;
 		this.autoImportOnFirstLoad = options.autoImportOnFirstLoad ?? true;
-		this.sshExecutable = options.sshExecutable ?? resolveDefaultSshExecutable();
+		this.hasExplicitSshExecutable = Boolean(options.sshExecutable);
+		this.sshExecutable = options.sshExecutable ?? 'ssh';
 		this.logService = options.logService;
 		this.maxConcurrentSshPerHost = Math.max(1, Math.min(16, Math.floor(options.maxConcurrentSshPerHost ?? 4)));
 		this.fsMicroBatchWindowMs = Math.max(0, Math.min(100, Math.floor(options.fsMicroBatchWindowMs ?? 12)));
 		this.fsMicroBatchMaxSize = Math.max(1, Math.min(64, Math.floor(options.fsMicroBatchMaxSize ?? 32)));
 
 		this.storageFilePath = path.join(this.userDataPath, 'cloud-hosts.json');
-		const sshConfigDir = this.resolveSafeSshConfigDir();
+		const sshConfigDir = this.resolveInitialSshConfigDir();
 		this.managedSshConfPath = path.join(sshConfigDir, 'aexus-managed-hosts.conf');
 		this.effectiveSshConfPath = path.join(sshConfigDir, 'effective_ssh_config');
 	}
@@ -713,7 +712,7 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 		}
 	}
 
-	private resolveSafeSshConfigDir(): string {
+	private resolveInitialSshConfigDir(): string {
 		const candidate = path.join(this.userDataPath, 'ssh');
 		// OpenSSH ProxyJump internally invokes `ssh -F <config> -W ...` via shell without quoting whitespace.
 		// Keep a space-free directory so ProxyJump hosts never fail with "Can't open user config file .../Application".
@@ -724,27 +723,35 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 		if (!/\s/.test(homeCandidate)) {
 			return homeCandidate;
 		}
+		return candidate;
+	}
+
+	private async resolveSafeSshConfigDir(): Promise<string> {
+		const initial = this.resolveInitialSshConfigDir();
+		if (!/\s/.test(initial)) {
+			return initial;
+		}
 		if (process.platform !== 'win32') {
 			const myUid = typeof process.getuid === 'function' ? process.getuid() : undefined;
 			const uidTag = myUid !== undefined ? String(myUid) : 'u';
 			const tmpCandidate = path.join('/tmp', `aexus-ssh-${uidTag}`);
 			try {
-				mkdirSync(tmpCandidate, { recursive: true, mode: 0o700 });
-				const st = lstatSync(tmpCandidate);
+				await fs.mkdir(tmpCandidate, { recursive: true, mode: 0o700 });
+				const st = await fs.lstat(tmpCandidate);
 				if (st.isDirectory() && !st.isSymbolicLink() && (myUid === undefined || st.uid === myUid)) {
-					try { chmodSync(tmpCandidate, 0o700); } catch { /* ignore */ }
+					try { await fs.chmod(tmpCandidate, 0o700); } catch { /* ignore */ }
 					return tmpCandidate;
 				}
 			} catch {
-				// Fall through to private mkdtempSync
+				// Fall through to private mkdtemp
 			}
 			try {
-				return mkdtempSync(path.join('/tmp', `aexus-ssh-${uidTag}-`));
+				return await fs.mkdtemp(path.join('/tmp', `aexus-ssh-${uidTag}-`));
 			} catch {
-				return candidate;
+				return initial;
 			}
 		}
-		return candidate;
+		return initial;
 	}
 
 	private ensureInitialized(): Promise<void> {
@@ -758,6 +765,12 @@ export class AdeCloudHostNodeService extends Disposable implements IAdeCloudHost
 	}
 
 	private async doInitialize(): Promise<void> {
+		if (!this.hasExplicitSshExecutable && isWindows) {
+			this.sshExecutable = await resolveDefaultSshExecutable();
+		}
+		const sshConfigDir = await this.resolveSafeSshConfigDir();
+		this.managedSshConfPath = path.join(sshConfigDir, 'aexus-managed-hosts.conf');
+		this.effectiveSshConfPath = path.join(sshConfigDir, 'effective_ssh_config');
 		let loadedExisting = false;
 		try {
 			const raw = await fs.readFile(this.storageFilePath, 'utf8');

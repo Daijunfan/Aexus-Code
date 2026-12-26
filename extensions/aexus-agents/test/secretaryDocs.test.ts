@@ -92,7 +92,8 @@ test('renderCoordinatorPrompt renders window-bound coordinator instructions and 
 	assert.ok(rendered.includes('统筹协调 Agent'));
 	assert.ok(rendered.includes('100% 原生干净'));
 	assert.ok(rendered.includes('aexus-code ade --window 4242'));
-	assert.ok(rendered.includes(`node '/tmp/Aexus'\\''s Root/bin/ade.cjs' --window 4242`));
+	const expectedCliPath = path.join(root, 'bin', 'ade.cjs').replaceAll("'", "'\\''");
+	assert.ok(rendered.includes(`node '${expectedCliPath}' --window 4242`));
 	assert.ok(rendered.includes('help'));
 	assert.ok(rendered.includes('session help'));
 	for (const cmd of [

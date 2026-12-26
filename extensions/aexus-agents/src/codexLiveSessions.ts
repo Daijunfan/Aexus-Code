@@ -3,7 +3,6 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import { existsSync } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -94,7 +93,7 @@ function recentThreads(home: string, since: number): IndexedThread[] {
 		// describes parentage, not a running turn.
 		const columns = db.prepare('PRAGMA table_info(threads)').all().map(c => c.name);
 		const hasTitle = columns.includes('title');
-		const edges = db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'thread_spawn_edges'").get();
+		const edges = db.prepare(`SELECT 1 FROM sqlite_schema WHERE name = 'thread_spawn_edges'`).get();
 		const rows = db.prepare(`
 			SELECT id, cwd, rollout_path, name ${hasTitle ? ', title' : ''}, created_at, updated_at, source
 				${columns.includes('updated_at_ms') ? ', updated_at_ms' : ''}
@@ -235,14 +234,15 @@ async function readTurnState(file: string, size: number, mtimeMs: number, previo
 
 // Goals outlive turns and can change without a rollout write. Look up only
 // active threads by primary key, including on older single-database installs.
-function addActiveGoals(home: string, sessions: LiveSession[]): void {
+async function addActiveGoals(home: string, sessions: LiveSession[]): Promise<void> {
 	if (!sessions.length) { return; }
 	try {
 		const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
 		const goals = path.join(home, 'goals_1.sqlite');
-		const db = new DatabaseSync(existsSync(goals) ? goals : path.join(home, 'state_5.sqlite'), { readOnly: true });
+		const hasGoalsDb = await fs.access(goals).then(() => true, () => false);
+		const db = new DatabaseSync(hasGoalsDb ? goals : path.join(home, 'state_5.sqlite'), { readOnly: true });
 		try {
-			const query = db.prepare("SELECT objective FROM thread_goals WHERE thread_id = ? AND status = 'active'");
+			const query = db.prepare(`SELECT objective FROM thread_goals WHERE thread_id = ? AND status = 'active'`);
 			for (const session of sessions) {
 				const goal = query.get(session.id)?.objective;
 				if (typeof goal === 'string' && goal.trim()) { session.progress = { ...session.progress, goal: goal.trim() }; }
@@ -317,7 +317,7 @@ export class CodexLiveSessions {
 				if (state) { sessions.push({ ...batch[i], engine: 'codex', ...state }); }
 			});
 		}
-		addActiveGoals(home, sessions);
+		await addActiveGoals(home, sessions);
 		return sessions;
 	}
 }

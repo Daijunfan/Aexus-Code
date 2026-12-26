@@ -4,6 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { VSBuffer } from '../../../../base/common/buffer.js';
+import { mainWindow } from '../../../../base/browser/window.js';
 import { CancellationToken } from '../../../../base/common/cancellation.js';
 import { Codicon } from '../../../../base/common/codicons.js';
 import { Emitter, Event } from '../../../../base/common/event.js';
@@ -222,8 +223,8 @@ export class AexusSshFileSystemProvider extends Disposable implements
 		if (options?.isFocused) {
 			this.isFocusedFn = options.isFocused;
 		} else {
-			this.windowFocused = typeof document !== 'undefined' && typeof document.hasFocus === 'function' ? document.hasFocus() : true;
-			if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+			this.windowFocused = typeof mainWindow.document !== 'undefined' && typeof mainWindow.document.hasFocus === 'function' ? mainWindow.document.hasFocus() : true;
+			if (typeof mainWindow.addEventListener === 'function') {
 				const onFocus = () => {
 					this.windowFocused = true;
 					this.touchActivity();
@@ -232,15 +233,15 @@ export class AexusSshFileSystemProvider extends Disposable implements
 				const onBlur = () => {
 					this.windowFocused = false;
 				};
-				window.addEventListener('focus', onFocus);
-				window.addEventListener('blur', onBlur);
+				mainWindow.addEventListener('focus', onFocus);
+				mainWindow.addEventListener('blur', onBlur);
 				this._register(toDisposable(() => {
-					window.removeEventListener('focus', onFocus);
-					window.removeEventListener('blur', onBlur);
+					mainWindow.removeEventListener('focus', onFocus);
+					mainWindow.removeEventListener('blur', onBlur);
 				}));
 			}
 			this.isFocusedFn = () => {
-				if (typeof document !== 'undefined' && document.hidden) {
+				if (typeof mainWindow.document !== 'undefined' && mainWindow.document.hidden) {
 					return false;
 				}
 				return this.windowFocused;

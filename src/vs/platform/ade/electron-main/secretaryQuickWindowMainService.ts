@@ -3,11 +3,11 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import * as http from 'http';
+import type * as http from 'http';
 import * as net from 'net';
 import * as fs from 'fs';
 import * as os from 'os';
-import * as path from 'path';
+import * as path from '../../../base/common/path.js';
 import { randomBytes } from 'crypto';
 import { ChildProcess, spawn } from 'child_process';
 import { app, BrowserWindow, globalShortcut, nativeTheme, screen } from 'electron';
@@ -63,12 +63,12 @@ function buildAugmentedPath(): string {
 	return merged.join(path.delimiter);
 }
 
-function resolveExecutable(candidates: readonly string[]): string | undefined {
+async function resolveExecutable(candidates: readonly string[]): Promise<string | undefined> {
 	const pathDirs = buildAugmentedPath().split(path.delimiter);
 	for (const name of candidates) {
 		if (path.isAbsolute(name)) {
 			try {
-				fs.accessSync(name, fs.constants.X_OK);
+				await fs.promises.access(name, fs.constants.X_OK);
 				return name;
 			} catch { /* continue */ }
 			continue;
@@ -76,7 +76,7 @@ function resolveExecutable(candidates: readonly string[]): string | undefined {
 		for (const dir of pathDirs) {
 			const full = path.join(dir, name);
 			try {
-				fs.accessSync(full, fs.constants.X_OK);
+				await fs.promises.access(full, fs.constants.X_OK);
 				return full;
 			} catch { /* continue */ }
 		}
@@ -102,45 +102,50 @@ export class SecretaryQuickWindowMainService extends Disposable {
 		private readonly logService: ILogService,
 	) {
 		super();
-		this.state = this.loadState();
-		this.startSocketServer();
+		this.state = { engine: 'claude', sessionIds: {}, messages: [] };
+		void this.loadState();
+		void this.startSocketServer();
 		this.tryRegisterGlobalShortcut();
 		const onThemeChange = () => this.broadcastEvent('theme', { dark: nativeTheme.shouldUseDarkColors });
 		nativeTheme.on('updated', onThemeChange);
 		this._register({ dispose: () => nativeTheme.off('updated', onThemeChange) });
 	}
 
-	private loadState(): IPopupPersistedState {
+	private async loadState(): Promise<void> {
 		try {
-			const raw = fs.readFileSync(HISTORY_PATH, 'utf8');
+			const raw = await fs.promises.readFile(HISTORY_PATH, 'utf8');
 			const parsed = JSON.parse(raw) as Partial<IPopupPersistedState>;
 			const engine: SecretaryEngineId = parsed.engine === 'codex' || parsed.engine === 'antigravity' ? parsed.engine : 'claude';
-			return {
-				engine,
-				sessionIds: parsed.sessionIds && typeof parsed.sessionIds === 'object' ? parsed.sessionIds : {},
-				messages: Array.isArray(parsed.messages) ? parsed.messages.slice(-40) : [],
-			};
+			if (this.state.messages.length === 0) {
+				this.state = {
+					engine,
+					sessionIds: parsed.sessionIds && typeof parsed.sessionIds === 'object' ? parsed.sessionIds : {},
+					messages: Array.isArray(parsed.messages) ? parsed.messages.slice(-40) : [],
+				};
+			}
 		} catch {
-			return { engine: 'claude', sessionIds: {}, messages: [] };
+			// Ignore missing or unreadable history file on initial load.
 		}
 	}
 
 	private saveState(): void {
-		try {
-			fs.mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
-			const trimmed: IPopupPersistedState = {
-				engine: this.state.engine,
-				sessionIds: this.state.sessionIds,
-				messages: this.state.messages.slice(-40),
-			};
-			fs.writeFileSync(HISTORY_PATH, JSON.stringify(trimmed, null, 2), { mode: 0o600 });
-		} catch { /* ignore */ }
+		const trimmed: IPopupPersistedState = {
+			engine: this.state.engine,
+			sessionIds: this.state.sessionIds,
+			messages: this.state.messages.slice(-40),
+		};
+		void (async () => {
+			try {
+				await fs.promises.mkdir(STATE_DIR, { recursive: true, mode: 0o700 });
+				await fs.promises.writeFile(HISTORY_PATH, JSON.stringify(trimmed, null, 2), { mode: 0o600 });
+			} catch { /* ignore */ }
+		})();
 	}
 
-	private startSocketServer(): void {
+	private async startSocketServer(): Promise<void> {
 		try {
-			fs.mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
-			try { fs.unlinkSync(SOCKET_PATH); } catch { /* ignore */ }
+			await fs.promises.mkdir(STATE_DIR, { recursive: true, mode: 0o700 });
+			try { await fs.promises.unlink(SOCKET_PATH); } catch { /* ignore */ }
 			const server = net.createServer(conn => {
 				let buf = '';
 				conn.on('data', chunk => {
@@ -162,7 +167,7 @@ export class SecretaryQuickWindowMainService extends Disposable {
 				this.logService.warn('[SecretaryQuickWindow] Unix socket error:', err);
 			});
 			server.listen(SOCKET_PATH, () => {
-				try { fs.chmodSync(SOCKET_PATH, 0o600); } catch { /* ignore */ }
+				void fs.promises.chmod(SOCKET_PATH, 0o600).catch(() => { /* ignore */ });
 			});
 			this.socketServer = server;
 		} catch (err) {
@@ -291,6 +296,7 @@ export class SecretaryQuickWindowMainService extends Disposable {
 		if (this.httpServer && this.httpPort > 0) {
 			return;
 		}
+		const http = await import('http');
 		const server = http.createServer((req, res) => {
 			void this.handleHttpRequest(req, res);
 		});
@@ -354,7 +360,7 @@ export class SecretaryQuickWindowMainService extends Disposable {
 				engine: this.state.engine,
 				messages: this.state.messages,
 				streaming: Boolean(this.activeChild),
-				availableEngines: this.detectAvailableEngines(),
+				availableEngines: await this.detectAvailableEngines(),
 			}));
 			return;
 		}
@@ -411,18 +417,18 @@ export class SecretaryQuickWindowMainService extends Disposable {
 				res.writeHead(400, { 'Content-Type': 'application/json' }).end('{"error":"Empty prompt"}');
 				return;
 			}
-			this.startStreamingReply(prompt);
+			void this.startStreamingReply(prompt);
 			res.writeHead(200, { 'Content-Type': 'application/json' }).end('{"ok":true}');
 			return;
 		}
 		res.writeHead(404).end('Not Found');
 	}
 
-	private detectAvailableEngines(): SecretaryEngineId[] {
+	private async detectAvailableEngines(): Promise<SecretaryEngineId[]> {
 		const out: SecretaryEngineId[] = [];
-		if (resolveExecutable(['claude'])) { out.push('claude'); }
-		if (resolveExecutable(['codex'])) { out.push('codex'); }
-		if (resolveExecutable(['agy', '/Applications/Gemini.app/Contents/Helpers/agy'])) { out.push('antigravity'); }
+		if (await resolveExecutable(['claude'])) { out.push('claude'); }
+		if (await resolveExecutable(['codex'])) { out.push('codex'); }
+		if (await resolveExecutable(['agy', '/Applications/Gemini.app/Contents/Helpers/agy'])) { out.push('antigravity'); }
 		if (out.length === 0) { out.push('claude'); }
 		if (!out.includes(this.state.engine)) {
 			this.state.engine = out[0];
@@ -463,7 +469,7 @@ export class SecretaryQuickWindowMainService extends Disposable {
 		}
 	}
 
-	private startStreamingReply(prompt: string): void {
+	private async startStreamingReply(prompt: string): Promise<void> {
 		this.cancelActiveStream();
 		const engine = this.state.engine;
 		const userMsg: IPopupMessage = {
@@ -485,16 +491,16 @@ export class SecretaryQuickWindowMainService extends Disposable {
 		this.saveState();
 		this.broadcastEvent('messages', { user: userMsg, assistant: assistantMsg });
 
-		try { fs.mkdirSync(SECRETARY_CWD, { recursive: true }); } catch { /* ignore */ }
+		try { await fs.promises.mkdir(SECRETARY_CWD, { recursive: true }); } catch { /* ignore */ }
 		const env: NodeJS.ProcessEnv = { ...process.env, PATH: buildAugmentedPath() };
-		delete env['CLAUDECODE'];
+		delete env.CLAUDECODE;
 
 		let bin: string | undefined;
 		let args: string[] = [];
 		const resumeId = this.state.sessionIds[engine];
 
 		if (engine === 'claude') {
-			bin = resolveExecutable(['claude']);
+			bin = await resolveExecutable(['claude']);
 			args = [
 				'-p', prompt,
 				'--output-format', 'stream-json',
@@ -506,12 +512,12 @@ export class SecretaryQuickWindowMainService extends Disposable {
 				args.push('--resume', resumeId);
 			}
 		} else if (engine === 'codex') {
-			bin = resolveExecutable(['codex']);
+			bin = await resolveExecutable(['codex']);
 			args = resumeId
 				? ['exec', 'resume', resumeId, prompt, '--json', '--skip-git-repo-check']
 				: ['exec', prompt, '--json', '--skip-git-repo-check'];
 		} else {
-			bin = resolveExecutable(['agy', '/Applications/Gemini.app/Contents/Helpers/agy']);
+			bin = await resolveExecutable(['agy', '/Applications/Gemini.app/Contents/Helpers/agy']);
 			args = ['chat', prompt];
 		}
 
@@ -934,7 +940,7 @@ void init();
 		this.httpServer = undefined;
 		this.socketServer?.close();
 		this.socketServer = undefined;
-		try { fs.unlinkSync(SOCKET_PATH); } catch { /* ignore */ }
+		void fs.promises.unlink(SOCKET_PATH).catch(() => { /* ignore */ });
 		super.dispose();
 	}
 }

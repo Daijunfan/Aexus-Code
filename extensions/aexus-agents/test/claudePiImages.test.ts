@@ -13,7 +13,12 @@ import { build } from 'esbuild';
 
 test('Claude and Pi send native image blocks and restore image-only and mixed turns', async t => {
 	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'ade-image-test-'));
-	t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+	const disposables: Array<() => void> = [];
+	t.after(async () => {
+		for (const dispose of disposables.splice(0)) { dispose(); }
+		if (process.platform === 'win32') { await new Promise(resolve => setTimeout(resolve, 150)); }
+		fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+	});
 	for (const key of ['HOME', 'USERPROFILE', 'CLAUDE_CONFIG_DIR', 'PI_CODING_AGENT_DIR']) {
 		const old = process.env[key];
 		process.env[key] = cwd;
@@ -36,6 +41,9 @@ test('Claude and Pi send native image blocks and restore image-only and mixed tu
 	});
 	const { ClaudeRuntime, PiRuntime, encodeClaudeProjectSlug } = await import(pathToFileURL(outfile).href);
 	fs.writeFileSync(path.join(cwd, 'engineProcess.js'), `
+		process.on('message', msg => { if (msg && msg.type === 'terminate') { process.exit(0); } });
+		process.on('disconnect', () => process.exit(0));
+		process.channel?.unref();
 		const send = event => console.log(JSON.stringify(event));
 		require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
 			const packet = JSON.parse(line);
@@ -60,7 +68,7 @@ test('Claude and Pi send native image blocks and restore image-only and mixed tu
 	});
 	for (const Runtime of [ClaudeRuntime, PiRuntime]) {
 		const engine = new Runtime('fixture');
-		t.after(() => engine.dispose());
+		disposables.push(() => engine.dispose());
 		const claude = Runtime === ClaudeRuntime;
 		const file = path.join(cwd, engine.id + '.jsonl');
 		const session = { ...await engine.create(cwd), file };
@@ -81,7 +89,7 @@ test('Claude and Pi send native image blocks and restore image-only and mixed tu
 		}
 		fs.writeFileSync(file, turns.map(turn => JSON.stringify(turn)).join('\n'));
 		const reopened = new Runtime('fixture');
-		t.after(() => reopened.dispose());
+		disposables.push(() => reopened.dispose());
 		const history = await reopened.history(session, token);
 		assert.deepEqual(history.map(({ text, images }) => [text, images]), [['', images], ['看两张图\n\nAttached files:\n/docs/readme.md', images]]);
 		if (claude) {

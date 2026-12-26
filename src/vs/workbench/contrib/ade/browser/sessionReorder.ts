@@ -3,7 +3,7 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import { addDisposableListener, EventHelper, EventType, getWindow } from '../../../../base/browser/dom.js';
+import { addDisposableListener, EventHelper, EventType, getWindow, isHTMLElement } from '../../../../base/browser/dom.js';
 import { DisposableStore, MutableDisposable, toDisposable } from '../../../../base/common/lifecycle.js';
 
 // The virtual list recycles rows, so keep the gesture in list coordinates.
@@ -16,7 +16,20 @@ export function bindSessionReorder(
 	const doc = host.ownerDocument;
 	const win = getWindow(host);
 	const gesture = store.add(new MutableDisposable<DisposableStore>());
-	const visible = () => host.querySelectorAll<HTMLElement>('.monaco-list-row');
+	const visible = () => {
+		const out: HTMLElement[] = [];
+		const walk = (root: Element) => {
+			for (let i = 0; i < root.children.length; i++) {
+				const child = root.children[i];
+				if (isHTMLElement(child) && child.classList.contains('monaco-list-row')) {
+					out.push(child);
+				}
+				walk(child);
+			}
+		};
+		walk(host);
+		return out;
+	};
 	let dragged = false;
 
 	store.add(addDisposableListener(host, EventType.CLICK, e => {

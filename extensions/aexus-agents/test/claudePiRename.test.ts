@@ -16,7 +16,12 @@ const token = { isCancellationRequested: false, onCancellationRequested: () => (
 
 test('Claude and Pi rename existing native sessions without replacing history', async t => {
 	const cwd = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ade-rename-')));
-	t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+	const disposables: Array<() => void> = [];
+	t.after(async () => {
+		for (const dispose of disposables.splice(0)) { dispose(); }
+		if (process.platform === 'win32') { await new Promise(resolve => setTimeout(resolve, 150)); }
+		fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+	});
 	for (const key of ['HOME', 'USERPROFILE', 'CLAUDE_CONFIG_DIR', 'PI_CODING_AGENT_DIR', 'CODEX_HOME', 'XDG_DATA_HOME', 'LOCALAPPDATA']) {
 		const old = process.env[key];
 		process.env[key] = cwd;
@@ -83,7 +88,7 @@ test('Claude and Pi rename existing native sessions without replacing history', 
 			.map(e => JSON.stringify(e)).join('\n') + (claude ? '' : '\n');
 		fs.writeFileSync(file, initial);
 		const runtime = new Runtime(pi);
-		t.after(() => runtime.dispose());
+		disposables.push(() => runtime.dispose());
 		const session = { id, cwd, file, label: 'old' };
 		assert.equal((await runtime.list(token, cwd))[0].label, 'old');
 		await assert.rejects(runtime.rename({ ...session, id: randomUUID() }, title, token));
@@ -107,7 +112,7 @@ test('Claude and Pi rename existing native sessions without replacing history', 
 		assert.equal((await runtime.list(token, cwd))[0].label, title);
 		if (process.platform !== 'win32') {
 			const remote = new Runtime(pi, target);
-			t.after(() => remote.dispose());
+			disposables.push(() => remote.dispose());
 			await remote.rename(session, remoteTitle, token);
 			assert.equal((await remote.list(token, cwd))[0].label, remoteTitle);
 			assert.equal((await runtime.list(token, cwd))[0].label, remoteTitle);

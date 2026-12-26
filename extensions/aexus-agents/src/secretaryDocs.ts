@@ -1,5 +1,10 @@
+/*---------------------------------------------------------------------------------------------
+ *  Copyright (c) Microsoft Corporation. All rights reserved.
+ *  Licensed under the MIT License. See License.txt in the project root for license information.
+ *--------------------------------------------------------------------------------------------*/
+
 import { randomUUID } from 'node:crypto';
-import { readdirSync, readFileSync, rmSync } from 'node:fs';
+import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
@@ -96,16 +101,16 @@ async function consumePendingLibraryImports(context: vscode.ExtensionContext): P
 	const dir = path.join(os.homedir(), '.aexus-code');
 	let files: string[];
 	try {
-		files = readdirSync(dir).filter(name => /^library-import-.+\.json$/i.test(name)).sort();
+		files = (await fs.readdir(dir)).filter(name => /^library-import-.+\.json$/i.test(name)).sort();
 	} catch {
 		return;
 	}
 	for (const name of files) {
 		const fullPath = path.join(dir, name);
 		try {
-			const payload = JSON.parse(readFileSync(fullPath, 'utf8')) as ImportPayload;
+			const payload = JSON.parse(await fs.readFile(fullPath, 'utf8')) as ImportPayload;
 			await mergePersonalLibrary(context, payload);
-			rmSync(fullPath, { force: true });
+			await fs.rm(fullPath, { force: true });
 		} catch (error) {
 			console.warn('Aexus Library import failed for', name, error);
 		}
@@ -146,8 +151,11 @@ export function registerSecretaryDocs(context: vscode.ExtensionContext): void {
 			});
 			return;
 		}
-		const help = JSON.parse(readFileSync(context.asAbsolutePath('bin/ade-api.json'), 'utf8'));
-		const html = readFileSync(context.asAbsolutePath('resources/secretaryDocs.html'), 'utf8');
+		const [helpRaw, html] = await Promise.all([
+			fs.readFile(context.asAbsolutePath('bin/ade-api.json'), 'utf8'),
+			fs.readFile(context.asAbsolutePath('resources/secretaryDocs.html'), 'utf8'),
+		]);
+		const help = JSON.parse(helpRaw);
 		const render = (value: string) => secretaryPrompt(context.extensionPath, '', value);
 		const saved = context.globalState.get<string>(secretaryTemplateKey, defaultSecretaryTemplate);
 		const initialLibrary = getLibrary();

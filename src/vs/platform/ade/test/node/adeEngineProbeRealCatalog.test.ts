@@ -482,7 +482,7 @@ suite('Track B1: AdeEngineProbeService Real 8-Engine Model & Effort Probing, Sin
 		assert.deepStrictEqual(claude.effortsByModel['claude-sonnet-4-6'], ['low', 'medium', 'high', 'max']);
 		assert.deepStrictEqual(claude.effortsByModel['claude-sonnet-4-5'], ['low', 'medium', 'high']);
 		assert.deepStrictEqual(claude.effortsByModel['claude-haiku-4-5'], ['low', 'medium', 'high']);
-		assert.deepStrictEqual(claude.effortsByModel['haiku'], ['low', 'medium', 'high']);
+		assert.deepStrictEqual(claude.effortsByModel.haiku, ['low', 'medium', 'high']);
 		assert.deepStrictEqual(claude.effortsByModel['claude-3-5-sonnet-20241022'], []);
 
 		const dsh = parseDshCatalogFromSources({

@@ -569,7 +569,20 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 
 	private render(): void {
 		const group = this.part.activeGroup;
-		const toolbar = group.element.querySelector(group.isEmpty ? ':scope > .editor-group-container-toolbar' : ':scope > .title .editor-toolbars');
+		const children = Array.from(group.element.children);
+		const findByClass = (root: Element | undefined, cls: string): Element | undefined => {
+			if (!root) { return undefined; }
+			for (let i = 0; i < root.children.length; i++) {
+				const child = root.children[i];
+				if (child.classList.contains(cls)) { return child; }
+				const nested = findByClass(child, cls);
+				if (nested) { return nested; }
+			}
+			return undefined;
+		};
+		const toolbar = group.isEmpty
+			? children.find(el => el.classList.contains('editor-group-container-toolbar'))
+			: findByClass(children.find(el => el.classList.contains('title')), 'editor-toolbars');
 		if (!toolbar) { return; }
 		if (this.button.parentElement !== toolbar) { toolbar.prepend(this.button); }
 		const label = adeBi('Pages and editor actions', '主页面和编辑器操作') + ' · ' + this.current.name;

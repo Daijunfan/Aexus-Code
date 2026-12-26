@@ -8,7 +8,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { after, describe, test } from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
 	buildOptionGroupsForSession,
 	clampThinkingLevelForModel,
@@ -49,6 +49,11 @@ function writeFileRel(root: string, rel: string, content: string): string {
 function createExecutableNodeScript(dir: string, name: string, body: string): string {
 	const scriptPath = path.join(dir, `${name}.cjs`);
 	fs.writeFileSync(scriptPath, body, 'utf8');
+	if (process.platform === 'win32') {
+		const wrapperPath = path.join(dir, `${name}.cmd`);
+		fs.writeFileSync(wrapperPath, `@echo off\r\n"${process.execPath}" "${scriptPath}" %*\r\n`, 'utf8');
+		return wrapperPath;
+	}
 	const wrapperPath = path.join(dir, name);
 	fs.writeFileSync(wrapperPath, `#!/bin/sh\nexec "${process.execPath}" "${scriptPath}" "$@"\n`, { mode: 0o755 });
 	return wrapperPath;
@@ -650,7 +655,7 @@ export const chat = {
 					},
 				}],
 			});
-			return await import(outPath) as RuntimeTestBundle;
+			return await import(pathToFileURL(outPath).href) as RuntimeTestBundle;
 		})();
 	}
 	return cachedBundle;

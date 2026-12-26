@@ -6,7 +6,7 @@
 import './media/adeSidebarDeck.css';
 import { asCSSUrl } from '../../../../base/browser/cssValue.js';
 import { DataTransfers, IDragAndDropData } from '../../../../base/browser/dnd.js';
-import { $, addDisposableListener, append, EventHelper, EventType } from '../../../../base/browser/dom.js';
+import { $, addDisposableListener, append, EventHelper, EventType, isHTMLElement } from '../../../../base/browser/dom.js';
 import { IAnchor } from '../../../../base/browser/ui/contextview/contextview.js';
 import { ListDragOverEffectPosition, ListDragOverEffectType } from '../../../../base/browser/ui/list/list.js';
 import { ElementsDragAndDropData, ListViewTargetSector, NativeDragAndDropData } from '../../../../base/browser/ui/list/listView.js';
@@ -361,9 +361,17 @@ export class AdeProjectsView extends ViewPane {
 			if (!visible) { ageTimer.cancel(); return; }
 			void this.loadSessions(true);
 			ageTimer.cancelAndSet(() => {
-				for (const time of this.treeContainer?.querySelectorAll<HTMLElement>('.ade-session-age') ?? []) {
-					time.textContent = formatCompactRelativeTime(Number(time.dataset.updated));
-				}
+				const updateAges = (root: Element | undefined) => {
+					if (!root) { return; }
+					for (let i = 0; i < root.children.length; i++) {
+						const child = root.children[i];
+						if (isHTMLElement(child) && child.classList.contains('ade-session-age')) {
+							child.textContent = formatCompactRelativeTime(Number(child.dataset.updated));
+						}
+						updateAges(child);
+					}
+				};
+				updateAges(this.treeContainer);
 			}, 60000);
 		}));
 
@@ -1054,7 +1062,7 @@ registerCommandSafe(ADE_ADD_CLOUD_PROJECT_COMMAND_ID, async (accessor: ServicesA
 
 registerCommandSafe(ADE_REMOVE_PROJECT_COMMAND_ID, (accessor: ServicesAccessor, rawTargets?: unknown, rawOptions?: unknown) => {
 	const normalized = URI.isUri(rawTargets) || Array.isArray(rawTargets) ? rawTargets as URI | readonly URI[] : undefined;
-	const options = rawOptions && typeof rawOptions === 'object' && 'skipConfirm' in rawOptions
+	const options = rawOptions && typeof rawOptions === 'object' && Object.prototype.hasOwnProperty.call(rawOptions, 'skipConfirm')
 		? { skipConfirm: Boolean((rawOptions as { skipConfirm?: unknown }).skipConfirm) }
 		: undefined;
 	return removeProjectsSynchronized(accessor, normalized, options);

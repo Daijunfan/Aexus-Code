@@ -429,11 +429,46 @@ function splitFrontmatter(text: string): MarkdownParts {
 		if (!match) {
 			continue;
 		}
+		const key = match[1];
 		const rawValue = match[2];
 		if (!rawValue) {
 			continue;
 		}
-		frontmatter[match[1]] = parseFrontmatterValue(rawValue);
+		const scalarMatch = /^([>|])([+-])?$/.exec(rawValue.trim());
+		if (scalarMatch) {
+			const style = scalarMatch[1];
+			const blockLines: string[] = [];
+			let j = i + 1;
+			while (j < endIndex) {
+				const nextLine = lines[j];
+				if (/^[ \t]+/.test(nextLine)) {
+					blockLines.push(nextLine);
+					j++;
+				} else if (nextLine.trim() === '') {
+					blockLines.push('');
+					j++;
+				} else {
+					break;
+				}
+			}
+			while (blockLines.length > 0 && blockLines[blockLines.length - 1] === '') {
+				blockLines.pop();
+			}
+			const nonEmptyIndents = blockLines
+				.filter(line => line.trim().length > 0)
+				.map(line => /^[ \t]*/.exec(line)?.[0].length ?? 0);
+			const minIndent = nonEmptyIndents.length > 0 ? Math.min(...nonEmptyIndents) : 0;
+			const stripped = blockLines.map(line => line.slice(minIndent).trimEnd());
+			const value = style === '>'
+				? stripped.join(' ').replace(/\s+/g, ' ').trim()
+				: stripped.join('\n').trim();
+			if (value) {
+				frontmatter[key] = value;
+			}
+			i = j - 1;
+			continue;
+		}
+		frontmatter[key] = parseFrontmatterValue(rawValue);
 	}
 	return { body: lines.slice(endIndex + 1).join('\n').replace(/^\n+/, ''), frontmatter };
 }
@@ -457,6 +492,7 @@ export interface ModelConfigRead {
 	defaultModel?: string;
 	replaceBuiltInOptions?: boolean;
 	models: DiscoveredOptionItem[];
+	pickerModels?: DiscoveredOptionItem[];
 	thinkingLevelsByModel?: Record<string, string[]>;
 }
 
@@ -527,6 +563,8 @@ async function readAllModelConfigsFromCandidates(
 ): Promise<ModelConfigRead> {
 	const models: DiscoveredOptionItem[] = [];
 	const byId = new Map<string, DiscoveredOptionItem>();
+	const pickerModels: DiscoveredOptionItem[] = [];
+	const pickerById = new Map<string, DiscoveredOptionItem>();
 	const thinkingLevelsByModel: Record<string, string[]> = {};
 	let defaultModel: string | undefined;
 	let replaceBuiltInOptions = false;
@@ -548,6 +586,21 @@ async function readAllModelConfigsFromCandidates(
 			replaceBuiltInOptions = true;
 		}
 		mergeThinkingLevelsMap(thinkingLevelsByModel, read.thinkingLevelsByModel, false);
+		for (const item of read.pickerModels ?? []) {
+			const existing = pickerById.get(item.id);
+			if (!existing) {
+				const copy = { ...item };
+				pickerById.set(item.id, copy);
+				pickerModels.push(copy);
+			} else {
+				if (existing.name === existing.id && item.name && item.name !== item.id) {
+					existing.name = item.name;
+				}
+				if (!existing.description && item.description) {
+					existing.description = item.description;
+				}
+			}
+		}
 		for (const item of read.models) {
 			const existing = byId.get(item.id);
 			if (!existing) {
@@ -568,6 +621,7 @@ async function readAllModelConfigsFromCandidates(
 		defaultModel,
 		...(replaceBuiltInOptions ? { replaceBuiltInOptions: true } : {}),
 		models,
+		...(pickerModels.length > 0 ? { pickerModels } : {}),
 		...(Object.keys(thinkingLevelsByModel).length > 0 ? { thinkingLevelsByModel } : {}),
 	};
 }
@@ -735,16 +789,26 @@ export function readClaudeSettings(text: string): ModelConfigRead {
 	const picker = parsed.modelPicker;
 	const pickerRecord = asRecord(picker);
 	const replaceBuiltInOptions = pickerRecord?.replaceBuiltInOptions === true;
+	const explicitPickerIds = new Set<string>();
+	const recordExplicitPickerId = (idRaw: unknown): void => {
+		const id = stringValue(idRaw);
+		if (id) {
+			explicitPickerIds.add(id);
+		}
+	};
 
 	// 1. Top-level `model` always takes index 0 (default primary entry, e.g. `deepseek-flash[1m]`),
 	//    and is enriched in-place if `modelPicker.options` also provides a label/description for it.
 	const model = parsed.model;
 	if (typeof model === 'string') {
 		addModel(model, model);
+		recordExplicitPickerId(model);
 	} else {
 		const modelRecord = asRecord(model);
 		if (modelRecord) {
-			addModel(modelRecord.id ?? modelRecord.model ?? modelRecord.value, modelRecord.name ?? modelRecord.label, modelRecord.description, modelRecord);
+			const id = modelRecord.id ?? modelRecord.model ?? modelRecord.value;
+			addModel(id, modelRecord.name ?? modelRecord.label, modelRecord.description, modelRecord);
+			recordExplicitPickerId(id);
 		}
 	}
 
@@ -755,13 +819,16 @@ export function readClaudeSettings(text: string): ModelConfigRead {
 	for (const option of pickerOptions) {
 		if (typeof option === 'string') {
 			addModel(option, option);
+			recordExplicitPickerId(option);
 			continue;
 		}
 		const optionRecord = asRecord(option);
 		if (!optionRecord) {
 			continue;
 		}
-		addModel(optionRecord.model ?? optionRecord.value ?? optionRecord.id, optionRecord.label ?? optionRecord.name, optionRecord.description, optionRecord);
+		const id = optionRecord.model ?? optionRecord.value ?? optionRecord.id;
+		addModel(id, optionRecord.label ?? optionRecord.name, optionRecord.description, optionRecord);
+		recordExplicitPickerId(id);
 	}
 
 	// 3. `modelSettings` keys/entries (merged even when `replaceBuiltInOptions === true`)
@@ -781,15 +848,21 @@ export function readClaudeSettings(text: string): ModelConfigRead {
 	const envRecord = asRecord(parsed.env);
 	if (envRecord) {
 		addModel(envRecord.ANTHROPIC_MODEL);
+		recordExplicitPickerId(envRecord.ANTHROPIC_MODEL);
 		addModel(envRecord.ANTHROPIC_DEFAULT_OPUS_MODEL, envRecord.ANTHROPIC_DEFAULT_OPUS_MODEL_NAME);
+		recordExplicitPickerId(envRecord.ANTHROPIC_DEFAULT_OPUS_MODEL);
 		addModel(envRecord.ANTHROPIC_DEFAULT_SONNET_MODEL, envRecord.ANTHROPIC_DEFAULT_SONNET_MODEL_NAME);
+		recordExplicitPickerId(envRecord.ANTHROPIC_DEFAULT_SONNET_MODEL);
 		addModel(envRecord.ANTHROPIC_DEFAULT_HAIKU_MODEL, envRecord.ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME);
+		recordExplicitPickerId(envRecord.ANTHROPIC_DEFAULT_HAIKU_MODEL);
 		addModel(envRecord.ANTHROPIC_DEFAULT_FABLE_MODEL, envRecord.ANTHROPIC_DEFAULT_FABLE_MODEL_NAME);
+		recordExplicitPickerId(envRecord.ANTHROPIC_DEFAULT_FABLE_MODEL);
 		addModel(
 			envRecord.ANTHROPIC_CUSTOM_MODEL_OPTION,
 			envRecord.ANTHROPIC_CUSTOM_MODEL_OPTION_NAME,
 			envRecord.ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION,
 		);
+		recordExplicitPickerId(envRecord.ANTHROPIC_CUSTOM_MODEL_OPTION);
 	}
 
 	const modelRecord = asRecord(model);
@@ -797,10 +870,14 @@ export function readClaudeSettings(text: string): ModelConfigRead {
 		?? stringValue(modelRecord?.id ?? modelRecord?.model ?? modelRecord?.value)
 		?? stringValue(envRecord?.ANTHROPIC_MODEL)
 		?? models[0]?.id;
+	const pickerModels = replaceBuiltInOptions && pickerOptions.length > 0
+		? models.filter(item => explicitPickerIds.has(item.id))
+		: undefined;
 	return {
 		defaultModel: resolvedDefault,
 		replaceBuiltInOptions,
 		models,
+		...(pickerModels && pickerModels.length > 0 ? { pickerModels } : {}),
 		...(Object.keys(thinkingLevelsByModel).length > 0 ? { thinkingLevelsByModel } : {}),
 	};
 }
@@ -1159,7 +1236,7 @@ function readClineProvidersFile(text: string): ModelConfigRead {
 	const seen = new Set<string>();
 	let defaultModel: string | undefined;
 	const orderedEntries = lastUsed && providers[lastUsed]
-		? [[lastUsed, providers[lastUsed]] as const, ...Object.entries(providers).filter(([k]) => k !== lastUsed)]
+		? [[lastUsed, providers[lastUsed]] as const]
 		: Object.entries(providers);
 	for (const [providerId, providerEntry] of orderedEntries) {
 		const settings = asRecord(asRecord(providerEntry)?.settings);
@@ -1378,20 +1455,36 @@ export async function discoverEngineModelCatalog(
 				readText,
 			);
 			const replaceBuiltIns = Boolean(projectSettings.replaceBuiltInOptions || homeSettings.replaceBuiltInOptions);
+			const explicitPickerModels = [
+				...(projectSettings.pickerModels ?? []),
+				...(homeSettings.pickerModels ?? []),
+			];
+			const hasExplicitPicker = replaceBuiltIns && explicitPickerModels.length > 0;
 			suppressUnconfiguredClaudeBuiltIns = replaceBuiltIns && (projectSettings.models.length > 0 || homeSettings.models.length > 0);
-			const configuredIds = new Set<string>([
-				...projectSettings.models.map(m => m.id),
-				...homeSettings.models.map(m => m.id),
-			]);
-			const filteredRuntimeModels = suppressUnconfiguredClaudeBuiltIns
-				? runtimeModels.filter(m => configuredIds.has(m.id) || !isBuiltInAnthropicClaudeModelId(m.id))
-				: runtimeModels;
-			const safeRuntimeDefault = suppressUnconfiguredClaudeBuiltIns && runtimeDefaultModel && !configuredIds.has(runtimeDefaultModel) && isBuiltInAnthropicClaudeModelId(runtimeDefaultModel)
+			const configuredIds = new Set<string>(
+				hasExplicitPicker
+					? explicitPickerModels.map(m => m.id)
+					: [...projectSettings.models.map(m => m.id), ...homeSettings.models.map(m => m.id)],
+			);
+			const filteredRuntimeModels = hasExplicitPicker
+				? runtimeModels.filter(m => configuredIds.has(m.id))
+				: suppressUnconfiguredClaudeBuiltIns
+					? runtimeModels.filter(m => configuredIds.has(m.id) || !isBuiltInAnthropicClaudeModelId(m.id))
+					: runtimeModels;
+			const safeRuntimeDefault = suppressUnconfiguredClaudeBuiltIns && runtimeDefaultModel && !configuredIds.has(runtimeDefaultModel) && (hasExplicitPicker || isBuiltInAnthropicClaudeModelId(runtimeDefaultModel))
 				? undefined
 				: runtimeDefaultModel;
-			resolvedDefault = projectSettings.defaultModel ?? homeSettings.defaultModel ?? safeRuntimeDefault;
-			appendRead(projectSettings);
-			appendRead(homeSettings);
+			resolvedDefault = (hasExplicitPicker && projectSettings.defaultModel && !configuredIds.has(projectSettings.defaultModel) ? explicitPickerModels[0]?.id : projectSettings.defaultModel)
+				?? (hasExplicitPicker && homeSettings.defaultModel && !configuredIds.has(homeSettings.defaultModel) ? explicitPickerModels[0]?.id : homeSettings.defaultModel)
+				?? safeRuntimeDefault;
+			if (hasExplicitPicker) {
+				mergeThinkingLevelsMap(thinkingLevelsByModel, projectSettings.thinkingLevelsByModel, false);
+				mergeThinkingLevelsMap(thinkingLevelsByModel, homeSettings.thinkingLevelsByModel, false);
+				appendOptionItems(items, seen, explicitPickerModels);
+			} else {
+				appendRead(projectSettings);
+				appendRead(homeSettings);
+			}
 			appendOptionItems(items, seen, runtimeModelItems(filteredRuntimeModels));
 			if (!replaceBuiltIns || items.length === 0) {
 				appendOptionItems(items, seen, CLAUDE_ALIAS_MODELS);
@@ -1475,10 +1568,15 @@ export async function discoverEngineModelCatalog(
 			);
 			resolvedDefault = config.defaultModel ?? runtimeDefaultModel;
 			appendOptionItems(items, seen, runtimeModelItems(runtimeModels));
-			appendRead(modelsFiles);
-			appendRead(config);
-			if (runtimeModels.length === 0 && modelsFiles.models.length === 0) {
-				appendOptionItems(items, seen, PI_FALLBACK_MODELS);
+			if (runtimeModels.length > 0) {
+				mergeThinkingLevelsMap(thinkingLevelsByModel, modelsFiles.thinkingLevelsByModel, false);
+				mergeThinkingLevelsMap(thinkingLevelsByModel, config.thinkingLevelsByModel, false);
+			} else {
+				appendRead(modelsFiles);
+				appendRead(config);
+				if (modelsFiles.models.length === 0) {
+					appendOptionItems(items, seen, PI_FALLBACK_MODELS);
+				}
 			}
 			break;
 		}
@@ -2392,7 +2490,7 @@ function defaultTemplateDescription(kind: SlashCommandKind): string {
 	}
 }
 
-async function scanSkillTemplates(cwd: string, home: string): Promise<ScannedTemplateFile[]> {
+async function scanSkillTemplates(cwd: string, home: string, effectiveEngineId?: EngineId): Promise<ScannedTemplateFile[]> {
 	const results: ScannedTemplateFile[] = [];
 	const seen = new Set<string>();
 	const roots: ReadonlyArray<{ dir: string; source: TemplateSource }> = [
@@ -2404,7 +2502,9 @@ async function scanSkillTemplates(cwd: string, home: string): Promise<ScannedTem
 		{ dir: path.join(home, '.config', 'opencode', 'skills'), source: 'user' },
 		{ dir: path.join(home, '.config', 'kilo', 'skills'), source: 'user' },
 		{ dir: path.join(home, '.pi', 'agent', 'skills'), source: 'user' },
-		{ dir: path.join(home, '.gemini', 'antigravity', 'builtin', 'skills'), source: 'builtin' },
+		...(!effectiveEngineId || effectiveEngineId === 'aexus-antigravity'
+			? [{ dir: path.join(home, '.gemini', 'antigravity', 'builtin', 'skills'), source: 'builtin' as const }]
+			: []),
 	];
 	for (const root of roots) {
 		for (const entry of await readDirectoryCached(root.dir)) {
@@ -2501,7 +2601,7 @@ export async function discoverSlashCommands(
 	}
 
 	if (!remoteTarget) {
-		for (const template of [...await scanSkillTemplates(cwd, home), ...await scanTemplateFiles(cwd, home)]) {
+		for (const template of [...await scanSkillTemplates(cwd, home, effectiveEngineId), ...await scanTemplateFiles(cwd, home)]) {
 			push({
 				name: template.name,
 				description: template.description ?? defaultTemplateDescription(template.kind),
@@ -2527,8 +2627,8 @@ export async function discoverSlashCommands(
 	return results;
 }
 
-async function collectSkillFiles(cwd: string, home: string): Promise<DiscoveredCustomizationFile[]> {
-	return (await scanSkillTemplates(cwd, home)).map(template => ({
+async function collectSkillFiles(cwd: string, home: string, effectiveEngineId?: EngineId): Promise<DiscoveredCustomizationFile[]> {
+	return (await scanSkillTemplates(cwd, home, effectiveEngineId)).map(template => ({
 		uriPath: template.filePath,
 		isBuiltin: template.source === 'builtin',
 		type: 'skill',
@@ -2711,7 +2811,7 @@ export async function discoverCustomizationFiles(
 	};
 
 	if (!remoteTarget) {
-		for (const entry of await collectSkillFiles(cwd, home)) {
+		for (const entry of await collectSkillFiles(cwd, home, effectiveEngineId)) {
 			add(entry);
 		}
 		for (const entry of await collectPromptFiles(cwd, home)) {

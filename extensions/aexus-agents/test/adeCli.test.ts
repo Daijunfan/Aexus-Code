@@ -372,7 +372,7 @@ test('native attach, persistence and resume', async t => {
 		assert.equal(listed.projectUri.fsPath, alias.fsPath);
 		assert.equal(projects.get(id), listed.projectUri.fsPath);
 		assert.equal(projects.get('nested'), path.join(alias.fsPath, 'Child'));
-		assert.equal(projects.get('sibling'), physical + '-other');
+		assert.equal(projects.get('sibling'), URI.file(physical + '-other').fsPath);
 	});
 
 	await t.test('cold OpenCode history reads ordered SQLite messages and empty sessions without spawning', async t => {

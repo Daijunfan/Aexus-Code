@@ -132,13 +132,13 @@ async function main(): Promise<void> {
 	const reapTreeOnDisconnect = env.AEXUS_REAP_TREE_ON_DISCONNECT !== '0';
 	let child: cp.ChildProcess | undefined;
 	let terminatedBeforeSpawn = false;
-	let pendingTerminate: ((signal: NodeJS.Signals, killTree: boolean) => void) | undefined;
+	const pendingTerminateRef: { fn?: (signal: NodeJS.Signals, killTree: boolean) => void } = {};
 	let preKillTreeRequested = false;
 	let prePreserveTreeRequested = false;
 
 	const dispatchEarlyOrLive = (signal: NodeJS.Signals, killTree: boolean): void => {
-		if (pendingTerminate) {
-			pendingTerminate(signal, killTree);
+		if (pendingTerminateRef.fn) {
+			pendingTerminateRef.fn(signal, killTree);
 		} else {
 			terminatedBeforeSpawn = true;
 			process.exit(0);
@@ -164,7 +164,7 @@ async function main(): Promise<void> {
 		dispatchEarlyOrLive('SIGTERM', preKillTreeRequested);
 	});
 	process.on('disconnect', () => {
-		if (!pendingTerminate) {
+		if (!pendingTerminateRef.fn) {
 			if (!prePreserveTreeRequested) {
 				terminatedBeforeSpawn = true;
 				process.exit(0);
@@ -173,7 +173,7 @@ async function main(): Promise<void> {
 		}
 		if (!prePreserveTreeRequested && reapTreeOnDisconnect && child && child.exitCode === null && child.signalCode === null) {
 			preKillTreeRequested = true;
-			pendingTerminate('SIGTERM', true);
+			pendingTerminateRef.fn('SIGTERM', true);
 		}
 	});
 	process.on('message', (msg: unknown) => {
@@ -246,7 +246,6 @@ async function main(): Promise<void> {
 		} catch { /* parent IPC may have closed */ }
 	}
 
-	let killTreeRequested = false;
 	let terminating = false;
 	let terminatingTree = false;
 
@@ -336,13 +335,13 @@ async function main(): Promise<void> {
 		killTimer.unref?.();
 	};
 
-	pendingTerminate = terminate;
+	pendingTerminateRef.fn = terminate;
 	child.on('error', error => {
 		console.error(error.message);
 		process.exit(1);
 	});
 	child.on('exit', (code, signal) => {
-		if ((killTreeRequested || preKillTreeRequested) && child?.pid && isPosix) {
+		if (preKillTreeRequested && child?.pid && isPosix) {
 			// Sweep remaining grandchildren ONLY on explicit whole-tree session destruction or host crash reap.
 			killPosixProcessGroup(child.pid, 'SIGKILL');
 		}

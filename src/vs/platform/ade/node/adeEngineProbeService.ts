@@ -1370,16 +1370,31 @@ export class AdeEngineProbeService {
 		this.customLocalProber = options?.customLocalProber;
 	}
 
-	private ensureSwrLoaded(): void {
+	private swrLoadPromise: Promise<void> | undefined;
+	private readonly invalidatedBeforeSwrLoad = new Set<string>();
+	private invalidatedAllBeforeSwrLoad = false;
+
+	private ensureSwrLoaded(): Promise<void> {
 		if (this.swrLoaded) {
-			return;
+			return Promise.resolve();
 		}
-		this.swrLoaded = true;
-		if (!this.swrCachePath) {
+		if (!this.swrLoadPromise) {
+			this.swrLoadPromise = this.loadSwrFromDisk().finally(() => {
+				this.swrLoaded = true;
+			});
+		}
+		return this.swrLoadPromise;
+	}
+
+	private async loadSwrFromDisk(): Promise<void> {
+		if (!this.swrCachePath || this.invalidatedAllBeforeSwrLoad) {
 			return;
 		}
 		try {
-			const raw = fs.readFileSync(this.swrCachePath, 'utf8');
+			const raw = await fs.promises.readFile(this.swrCachePath, 'utf8');
+			if (this.invalidatedAllBeforeSwrLoad) {
+				return;
+			}
 			const parsed = asRecord(JSON.parse(raw));
 			if (!parsed || (parsed.version !== 1 && parsed.version !== SWR_CACHE_CURRENT_VERSION)) {
 				return;
@@ -1394,7 +1409,7 @@ export class AdeEngineProbeService {
 					const validEngines = rec.engines.filter(
 						(e): e is AdeEngineId => typeof e === 'string' && (ADE_REGISTERED_ENGINES as readonly string[]).includes(e),
 					);
-					if (validEngines.length > 0) {
+					if (validEngines.length > 0 && !this.invalidatedBeforeSwrLoad.has(k.toLowerCase())) {
 						this.swrEngines.set(k, {
 							engines: validEngines,
 							claudeNeedsSubdirCopy: rec.claudeNeedsSubdirCopy === true,
@@ -1420,7 +1435,8 @@ export class AdeEngineProbeService {
 					const effortsByModel = sanitizeEffortsByModelRecord(resRec.effortsByModel);
 					const defaultEffort = nonEmptyString(resRec.defaultEffort);
 					// Invalidate legacy v1 SWR entries that lack per-model `effortsByModel` so they immediately revalidate.
-					if (models.length > 0 && efforts.length > 0 && defaultEffort && effortsByModel && Object.keys(effortsByModel).length > 0) {
+					const modelHost = k.split('::')[0].toLowerCase();
+					if (models.length > 0 && efforts.length > 0 && defaultEffort && effortsByModel && Object.keys(effortsByModel).length > 0 && !this.invalidatedBeforeSwrLoad.has(modelHost)) {
 						this.swrModels.set(k, {
 							result: {
 								engine: engineStr as AdeEngineId,
@@ -1436,6 +1452,8 @@ export class AdeEngineProbeService {
 			}
 		} catch {
 			// Ignore missing or corrupt SWR cache file
+		} finally {
+			this.invalidatedBeforeSwrLoad.clear();
 		}
 	}
 
@@ -1472,8 +1490,8 @@ export class AdeEngineProbeService {
 	invalidateCache(host?: string): void {
 		this.cacheGeneration++;
 		this.cachedProxyLookup = undefined;
-		this.ensureSwrLoaded();
 		if (!host) {
+			this.invalidatedAllBeforeSwrLoad = true;
 			this.cache.clear();
 			this.modelCache.clear();
 			this.swrEngines.clear();
@@ -1481,6 +1499,9 @@ export class AdeEngineProbeService {
 			return;
 		}
 		const normHost = host.trim().toLowerCase();
+		if (!this.swrLoaded) {
+			this.invalidatedBeforeSwrLoad.add(normHost);
+		}
 		const keysToClear = new Set<string>([normHost]);
 		// Also invalidate any mapped canonical IP / alias entry if present
 		for (const k of [...this.cache.keys()]) {
@@ -1610,7 +1631,7 @@ export class AdeEngineProbeService {
 			return hit.engines;
 		}
 
-		this.ensureSwrLoaded();
+		await this.ensureSwrLoaded();
 		const swrHit = this.swrEngines.get(cacheKey);
 		if (swrHit && swrHit.engines.length > 0) {
 			this.cache.set(cacheKey, {
@@ -1701,7 +1722,7 @@ export class AdeEngineProbeService {
 			return cached.result;
 		}
 
-		this.ensureSwrLoaded();
+		await this.ensureSwrLoaded();
 		const swrHit = this.swrModels.get(fullKey);
 		if (swrHit && swrHit.result.models.length > 0) {
 			this.modelCache.set(fullKey, {

@@ -87,7 +87,6 @@ import {
 	isDraftFormEqual,
 	parseProxyJumpChain,
 } from '../../browser/adeCloudHostsEditorPane.js';
-import '../../browser/adeCloudHostFileSystemProvider.js';
 import { deleteProjectsWithModePrompt, reconcileIdeWorkspaceWithCatalog } from '../../browser/adeProjectManagement.js';
 import { AdeProjectsService } from '../../browser/adeProjectsService.js';
 import { AdeSessionsService, IAdeSessionsService } from '../../browser/adeSessionsService.js';

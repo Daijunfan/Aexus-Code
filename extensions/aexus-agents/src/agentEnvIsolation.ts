@@ -3,7 +3,7 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import * as fsSync from 'node:fs';
+import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 
 export const SHARED_PURE_SCOPE_KEY = '__shared_ide_pure__';
@@ -48,19 +48,19 @@ export function isPathWithinOrEqual(candidatePath: string, rootDir: string): boo
 }
 
 /**
- * Symlink-safe local containment check: resolves `realpathSync` for both `rootDir` and the
+ * Symlink-safe local containment check: resolves `realpath` for both `rootDir` and the
  * deepest existing ancestor of `candidatePath` (rejecting any symlink leaf or intermediate link
  * that escapes `rootDir`).
  */
-export function isRealPathWithinOrEqual(candidatePath: string, rootDir: string): boolean {
+export async function isRealPathWithinOrEqual(candidatePath: string, rootDir: string): Promise<boolean> {
 	if (!candidatePath || candidatePath.includes('\0')) {
 		return false;
 	}
 	try {
-		const realRoot = fsSync.realpathSync(path.resolve(rootDir));
+		const realRoot = await fs.realpath(path.resolve(rootDir));
 		const absCand = path.resolve(candidatePath);
 		try {
-			const st = fsSync.lstatSync(absCand);
+			const st = await fs.lstat(absCand);
 			if (st.isSymbolicLink()) {
 				return false;
 			}
@@ -70,7 +70,7 @@ export function isRealPathWithinOrEqual(candidatePath: string, rootDir: string):
 		const trailing: string[] = [];
 		while (true) {
 			try {
-				const resolved = fsSync.realpathSync(probe);
+				const resolved = await fs.realpath(probe);
 				const reconstructed = trailing.length > 0 ? path.join(resolved, ...trailing.reverse()) : resolved;
 				return isPathWithinOrEqual(reconstructed, realRoot);
 			} catch (err) {

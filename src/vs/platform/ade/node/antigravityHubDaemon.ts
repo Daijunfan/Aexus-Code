@@ -5,8 +5,7 @@
 
 import { spawn } from 'child_process';
 import * as crypto from 'crypto';
-import { closeSync, constants as fsConstants, existsSync, mkdirSync, openSync, promises as fs } from 'fs';
-import * as http from 'http';
+import { constants as fsConstants, promises as fs } from 'fs';
 import * as net from 'net';
 import * as os from 'os';
 import * as path from '../../../base/common/path.js';
@@ -87,10 +86,11 @@ export function isProcessAlive(pid: number): boolean {
 	}
 }
 
-export function probeLoopbackHttp(port: number, timeoutMs = HEALTH_TIMEOUT_MS): Promise<boolean> {
+export async function probeLoopbackHttp(port: number, timeoutMs = HEALTH_TIMEOUT_MS): Promise<boolean> {
 	if (!Number.isInteger(port) || port <= 0 || port > 65535) {
-		return Promise.resolve(false);
+		return false;
 	}
+	const http = await import('http');
 	return new Promise<boolean>(resolve => {
 		let settled = false;
 		const finish = (ok: boolean) => {
@@ -130,6 +130,7 @@ async function readHubCsrfToken(port: number, timeoutMs: number): Promise<string
 		}
 	} catch { /* fall back to HTML probe */ }
 
+	const http = await import('http');
 	return new Promise<string | undefined>(resolve => {
 		let settled = false;
 		const finish = (token: string | undefined) => {
@@ -179,6 +180,7 @@ async function postHubRpc(
 		return undefined;
 	}
 	const payload = JSON.stringify(payloadObj);
+	const http = await import('http');
 	return new Promise<IHubRpcResponse | undefined>(resolve => {
 		let settled = false;
 		const finish = (result: IHubRpcResponse | undefined) => {
@@ -257,10 +259,10 @@ export async function probeHubHasValidAuth(port: number, timeoutMs = 2500, csrfT
 		if (!ar || typeof ar !== 'object') {
 			return undefined;
 		}
-		return ar['hasValidAuth'] === true
-			|| Boolean(ar['unified'])
-			|| (typeof ar['email'] === 'string' && ar['email'].length > 0)
-			|| (typeof ar['apiKey'] === 'string' && ar['apiKey'].length > 0);
+		return ar.hasValidAuth === true
+			|| Boolean(ar.unified)
+			|| (typeof ar.email === 'string' && ar.email.length > 0)
+			|| (typeof ar.apiKey === 'string' && ar.apiKey.length > 0);
 	} catch {
 		return undefined;
 	}
@@ -418,7 +420,7 @@ async function isExecutableFile(filePath: string): Promise<boolean> {
 
 export async function findAntigravityLanguageServerBinary(env?: NodeJS.ProcessEnv, homedir = os.homedir()): Promise<string | undefined> {
 	const candidates: string[] = [];
-	const envOverride = env?.['AEXUS_ANTIGRAVITY_LS_PATH']?.trim() || process.env['AEXUS_ANTIGRAVITY_LS_PATH']?.trim();
+	const envOverride = env?.AEXUS_ANTIGRAVITY_LS_PATH?.trim() || process.env['AEXUS_ANTIGRAVITY_LS_PATH']?.trim();
 	if (envOverride) {
 		candidates.push(envOverride);
 	}
@@ -483,7 +485,7 @@ async function readAntigravityIdeVersion(lsBinaryPath: string): Promise<string> 
 }
 
 async function ensureNodeOnPath(childEnv: NodeJS.ProcessEnv, stateDir: string, homedir = os.homedir()): Promise<void> {
-	const rawPath = childEnv['PATH'] ?? '';
+	const rawPath = childEnv.PATH ?? '';
 	const dirs = rawPath.split(path.delimiter).map(d => d.trim()).filter(Boolean);
 	for (const dir of dirs) {
 		if (await isExecutableFile(path.join(dir, 'node'))) {
@@ -500,7 +502,7 @@ async function ensureNodeOnPath(childEnv: NodeJS.ProcessEnv, stateDir: string, h
 	];
 	for (const dir of fallbackDirs) {
 		if (await isExecutableFile(path.join(dir, 'node'))) {
-			childEnv['PATH'] = rawPath ? `${dir}${path.delimiter}${rawPath}` : dir;
+			childEnv.PATH = rawPath ? `${dir}${path.delimiter}${rawPath}` : dir;
 			return;
 		}
 	}
@@ -510,11 +512,11 @@ async function ensureNodeOnPath(childEnv: NodeJS.ProcessEnv, stateDir: string, h
 		const tmpWrapperPath = `${wrapperPath}.${process.pid}.tmp`;
 		const escapedExec = process.execPath.replace(/'/g, `'\\''`);
 		const script = `#!/bin/sh\nexport ELECTRON_RUN_AS_NODE=1\nexec '${escapedExec}' "$@"\n`;
-		mkdirSync(binDir, { recursive: true, mode: 0o700 });
+		await fs.mkdir(binDir, { recursive: true, mode: 0o700 });
 		await fs.writeFile(tmpWrapperPath, script, { mode: 0o700 });
 		await fs.chmod(tmpWrapperPath, 0o700);
 		await fs.rename(tmpWrapperPath, wrapperPath);
-		childEnv['PATH'] = rawPath ? `${binDir}${path.delimiter}${rawPath}` : binDir;
+		childEnv.PATH = rawPath ? `${binDir}${path.delimiter}${rawPath}` : binDir;
 	}
 }
 
@@ -1059,9 +1061,6 @@ export class AntigravityHubDaemonService implements IAntigravityHubDaemonService
 
 	private async _readHealthyPersistedState(): Promise<IPersistedAntigravityHubState | undefined> {
 		const statePath = this._getStateFilePath();
-		if (!existsSync(statePath)) {
-			return undefined;
-		}
 		try {
 			const raw = await fs.readFile(statePath, 'utf8');
 			const parsed = JSON.parse(raw) as Partial<IPersistedAntigravityHubState>;
@@ -1122,24 +1121,24 @@ export class AntigravityHubDaemonService implements IAntigravityHubDaemonService
 		preferredPort?: number,
 	): Promise<{ state: IAntigravityHubState; csrfToken: string }> {
 		const stateDir = this._getStateDir();
-		mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+		await fs.mkdir(stateDir, { recursive: true, mode: 0o700 });
 
 		const port = await allocateLoopbackPort(preferredPort);
 		const csrfToken = crypto.randomUUID();
 		const ideVersion = await readAntigravityIdeVersion(binaryPath);
 		const logPath = this._getLogFilePath();
-		const logFd = openSync(logPath, fsConstants.O_CREAT | fsConstants.O_WRONLY | fsConstants.O_TRUNC, 0o600);
+		const logHandle = await fs.open(logPath, fsConstants.O_CREAT | fsConstants.O_WRONLY | fsConstants.O_TRUNC, 0o600);
 
 		const childEnv: NodeJS.ProcessEnv = { ...(baseEnv ?? process.env) };
 		for (const key of STRIP_CHILD_ENV_KEYS) {
 			delete childEnv[key];
 		}
-		childEnv['HOME'] = os.homedir();
-		childEnv['ANTIGRAVITY_SERVER_CSRF_TOKEN'] = csrfToken;
-		childEnv['AGY_REQUIRE_AUTHENTICATED_UI_BOOTSTRAP'] = '1';
-		childEnv['ANTIGRAVITY_AUTH_SUCCESS_APP'] = 'aexus-code';
-		if (isMacintosh && !childEnv['NODE_USE_SYSTEM_CA']) {
-			childEnv['NODE_USE_SYSTEM_CA'] = '1';
+		childEnv.HOME = os.homedir();
+		childEnv.ANTIGRAVITY_SERVER_CSRF_TOKEN = csrfToken;
+		childEnv.AGY_REQUIRE_AUTHENTICATED_UI_BOOTSTRAP = '1';
+		childEnv.ANTIGRAVITY_AUTH_SUCCESS_APP = 'aexus-code';
+		if (isMacintosh && !childEnv.NODE_USE_SYSTEM_CA) {
+			childEnv.NODE_USE_SYSTEM_CA = '1';
 		}
 		await ensureNodeOnPath(childEnv, stateDir);
 
@@ -1165,10 +1164,10 @@ export class AntigravityHubDaemonService implements IAntigravityHubDaemonService
 				cwd: os.homedir(),
 				env: childEnv,
 				detached: true,
-				stdio: ['ignore', logFd, logFd],
+				stdio: ['ignore', logHandle.fd, logHandle.fd],
 			});
 		} finally {
-			closeSync(logFd);
+			await logHandle.close();
 		}
 
 		child.on('exit', code => {
@@ -1246,24 +1245,24 @@ export class AntigravityHubDaemonService implements IAntigravityHubDaemonService
 		preferredPort?: number,
 	): Promise<{ state: IAntigravityHubState; csrfToken?: string }> {
 		const stateDir = this._getStateDir();
-		mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+		await fs.mkdir(stateDir, { recursive: true, mode: 0o700 });
 
 		const port = await allocateLoopbackPort(preferredPort);
 		const logPath = this._getLogFilePath();
-		const logFd = openSync(logPath, fsConstants.O_CREAT | fsConstants.O_WRONLY | fsConstants.O_TRUNC, 0o600);
+		const logHandle = await fs.open(logPath, fsConstants.O_CREAT | fsConstants.O_WRONLY | fsConstants.O_TRUNC, 0o600);
 
 		const childEnv: NodeJS.ProcessEnv = { ...(baseEnv ?? process.env) };
 		for (const key of STRIP_CHILD_ENV_KEYS) {
 			delete childEnv[key];
 		}
-		childEnv['HOME'] = os.homedir();
-		childEnv['AGY_ENABLE_HUB'] = '1';
+		childEnv.HOME = os.homedir();
+		childEnv.AGY_ENABLE_HUB = '1';
 		// Do NOT set ANTIGRAVITY_VSCODE_HOST=1 for the detached hub: stdout is redirected to
 		// antigravity-hub.log, so letting agy open the system browser natively avoids swallowing
 		// ANTIGRAVITY_OPEN_URL into the log file if interactive sign-in is ever triggered.
-		childEnv['ANTIGRAVITY_AUTH_SUCCESS_APP'] = 'aexus-code';
-		if (isMacintosh && !childEnv['NODE_USE_SYSTEM_CA']) {
-			childEnv['NODE_USE_SYSTEM_CA'] = '1';
+		childEnv.ANTIGRAVITY_AUTH_SUCCESS_APP = 'aexus-code';
+		if (isMacintosh && !childEnv.NODE_USE_SYSTEM_CA) {
+			childEnv.NODE_USE_SYSTEM_CA = '1';
 		}
 
 		let childExited = false;
@@ -1274,10 +1273,10 @@ export class AntigravityHubDaemonService implements IAntigravityHubDaemonService
 				cwd: os.homedir(),
 				env: childEnv,
 				detached: true,
-				stdio: ['ignore', logFd, logFd],
+				stdio: ['ignore', logHandle.fd, logHandle.fd],
 			});
 		} finally {
-			closeSync(logFd);
+			await logHandle.close();
 		}
 
 		child.on('exit', code => {

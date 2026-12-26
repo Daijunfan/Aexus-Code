@@ -1633,8 +1633,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 			updateItem(record);
 			notifySessionTitleChanged(record, true);
 		}
-		let task!: Promise<true | 'pending'>;
-		task = (async (): Promise<true | 'pending'> => {
+		const taskRef: { current?: Promise<true | 'pending'> } = {};
+		const task = (async (): Promise<true | 'pending'> => {
 			try {
 				if (previous) { await previous.catch(() => undefined); }
 				if (deleting.has(record) || findCachedRecord(resource(record)) !== record) {
@@ -1652,7 +1652,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 						await resolved.engine.rename(record, title, cancel.token);
 					} finally { cancel.dispose(); }
 				}
-				if (titleWrites.get(record) === task) {
+				if (titleWrites.get(record) === taskRef.current) {
 					record.pendingTitle = defer ? title : undefined;
 					record.label = title;
 					record.customLabel = true;
@@ -1664,7 +1664,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 				}
 				return defer ? 'pending' : true;
 			} catch (error) {
-				if (optimistic && titleWrites.get(record) === task && record.label === title && record.labelUpdatedAt === optimisticAt) {
+				if (optimistic && titleWrites.get(record) === taskRef.current && record.label === title && record.labelUpdatedAt === optimisticAt) {
 					record.label = prevLabel;
 					record.customLabel = prevCustomLabel;
 					record.initialTitle = prevInitialTitle;
@@ -1676,6 +1676,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 				throw error;
 			}
 		})();
+		taskRef.current = task;
 		titleWrites.set(record, task);
 		return task.finally(() => { if (titleWrites.get(record) === task) { titleWrites.delete(record); } });
 	};

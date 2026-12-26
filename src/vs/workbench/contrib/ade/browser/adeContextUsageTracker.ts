@@ -265,7 +265,7 @@ function extractMarkdownStringValue(val: unknown): string {
 	if (typeof val === 'string') {
 		return val;
 	}
-	if (val && typeof val === 'object' && 'value' in val && typeof (val as { readonly value?: unknown }).value === 'string') {
+	if (val && typeof val === 'object' && Object.prototype.hasOwnProperty.call(val, 'value') && typeof (val as { readonly value?: unknown }).value === 'string') {
 		return (val as { readonly value: string }).value;
 	}
 	return '';

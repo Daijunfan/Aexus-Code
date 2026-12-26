@@ -4,6 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import assert from 'assert';
+import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../base/test/common/utils.js';
 import {
 	estimateTokenCostUsd,
 	formatFinOpsCostOrUnrecognized,
@@ -14,6 +15,8 @@ import {
 } from '../../common/adeModelPricing.js';
 
 suite('ADE official API token pricing', () => {
+
+	ensureNoDisposablesAreLeakedInTestSuite();
 	const peak = Date.parse('2026-12-11T01:00:00Z');
 
 	test('Provider paths, tuples, context tags and snapshots resolve to the official text rates', () => {

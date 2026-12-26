@@ -6,7 +6,7 @@
 import assert from 'assert';
 import { spawn } from 'child_process';
 import { promises as fs } from 'fs';
-import * as http from 'http';
+import type * as http from 'http';
 import * as os from 'os';
 import * as path from '../../../../base/common/path.js';
 import { isWindows } from '../../../../base/common/platform.js';
@@ -93,6 +93,7 @@ suite('AntigravityHubDaemon', () => {
 		const seenMintOrigins: Array<string | undefined> = [];
 		const seenAllowedOrigins: string[] = [];
 
+		const http = await import('http');
 		const server = http.createServer((req, res) => {
 			let body = '';
 			req.setEncoding('utf8');
@@ -128,7 +129,7 @@ suite('AntigravityHubDaemon', () => {
 					return;
 				}
 				if (req.url === '/auth/mint') {
-					seenMintOrigins.push(typeof req.headers['origin'] === 'string' ? req.headers['origin'] : undefined);
+					seenMintOrigins.push(typeof req.headers.origin === 'string' ? req.headers.origin : undefined);
 					const parsed = JSON.parse(body || '{}') as { allowedOrigin?: string };
 					if (parsed.allowedOrigin) {
 						seenAllowedOrigins.push(parsed.allowedOrigin);
@@ -187,6 +188,7 @@ suite('AntigravityHubDaemon', () => {
 		let service: AntigravityHubDaemonService | undefined;
 
 		try {
+			const http = await import('http');
 			// Start a mock legacy agy hub reporting sidecars disabled + an active running conversation.
 			legacyServer = http.createServer((req, res) => {
 				if (req.url === '/' && req.method === 'GET') {
@@ -304,13 +306,13 @@ process.on('SIGTERM', () => server.close(() => process.exit(0)));
 			assert.strictEqual(state.sidecarsEnabled, true);
 			assert.notStrictEqual(state.port, legacyPort, 'must allocate a fresh port while legacy hub is active');
 			assert.strictEqual(isProcessAlive(legacyDummyPid), true, 'active legacy agy hub must NOT be killed');
-			assert.strictEqual('csrfToken' in state, false, 'csrfToken must never be exposed on public IAntigravityHubState');
+			assert.strictEqual(Object.prototype.hasOwnProperty.call(state, 'csrfToken'), false, 'csrfToken must never be exposed on public IAntigravityHubState');
 
 			// Verify persisted file has csrfToken and 0600 permissions.
 			const persistedRaw = JSON.parse(await fs.readFile(path.join(tmpDir, 'antigravity-hub.json'), 'utf8')) as Record<string, unknown>;
-			assert.strictEqual(typeof persistedRaw['csrfToken'], 'string');
-			assert.strictEqual(persistedRaw['backend'], 'language_server');
-			assert.strictEqual(persistedRaw['sidecarsEnabled'], true);
+			assert.strictEqual(typeof persistedRaw.csrfToken, 'string');
+			assert.strictEqual(persistedRaw.backend, 'language_server');
+			assert.strictEqual(persistedRaw.sidecarsEnabled, true);
 
 			// Verify per-frame fresh single-use token minting and redirect-loop guard.
 			assert.strictEqual(service.needsBootstrapRedirect(`${state.serverUrl}/c/conv-a`, 'subFrame'), true);
@@ -359,6 +361,7 @@ process.on('SIGTERM', () => server.close(() => process.exit(0)));
 		let service: AntigravityHubDaemonService | undefined;
 
 		try {
+			const http = await import('http');
 			server = http.createServer((req, res) => {
 				if (req.url === '/' && req.method === 'GET') {
 					res.writeHead(200, { 'Content-Type': 'text/html' });

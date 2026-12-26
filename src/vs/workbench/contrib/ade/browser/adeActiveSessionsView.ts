@@ -6,14 +6,14 @@
 import type { IdeSessionsViewPane } from '../../workbenchMode/browser/ideSessionsView.js';
 import './media/adeActiveSessionsView.css';
 import { CancellationToken } from '../../../../base/common/cancellation.js';
-import { MutableDisposable } from '../../../../base/common/lifecycle.js';
+import { DisposableStore, MutableDisposable } from '../../../../base/common/lifecycle.js';
 import { ChatAgentLocation } from '../../chat/common/constants.js';
 import { renderSessionTrashIcon } from './adeUiGlyphs.js';
 import { AdeSessionCategories, AdeSessionFilterTab, AdeSessionTier, filterName, ISessionCategory, SESSION_CATEGORIES_KEY, sessionCategoryMenu, SessionFilter, tierDisplayTitle } from './adeSessionCategories.js';
 import { bindSessionReorder } from './sessionReorder.js';
 import { createSidebarChat } from './sidebarChat.js';
 import { asCSSUrl } from '../../../../base/browser/cssValue.js';
-import { $, addDisposableListener, append, clearNode, EventHelper, EventType, getWindow } from '../../../../base/browser/dom.js';
+import { $, addDisposableListener, append, clearNode, EventHelper, EventType, getWindow, isHTMLElement } from '../../../../base/browser/dom.js';
 import { IMouseEvent } from '../../../../base/browser/mouseEvent.js';
 import { IAnchor } from '../../../../base/browser/ui/contextview/contextview.js';
 import { reorderSessionCardIds } from '../common/sessionOrder.js';
@@ -24,7 +24,6 @@ import { Delayer, RunOnceScheduler, Sequencer } from '../../../../base/common/as
 import { Codicon } from '../../../../base/common/codicons.js';
 import { Event } from '../../../../base/common/event.js';
 import { KeyCode } from '../../../../base/common/keyCodes.js';
-import { DisposableStore } from '../../../../base/common/lifecycle.js';
 import { clamp } from '../../../../base/common/numbers.js';
 import { isMacintosh } from '../../../../base/common/platform.js';
 import { basename, isEqual } from '../../../../base/common/resources.js';
@@ -146,11 +145,25 @@ function extractProjectName(uri: URI, fallback?: string): string {
 
 const TIER_ORDER: readonly AdeSessionFilterTab[] = ['all', 'running', 'idle'];
 
+function findDescendantByClass(root: Element, className: string): HTMLElement | undefined {
+	for (let i = 0; i < root.children.length; i++) {
+		const child = root.children[i];
+		if (isHTMLElement(child) && child.classList.contains(className)) {
+			return child;
+		}
+		const nested = findDescendantByClass(child, className);
+		if (nested) {
+			return nested;
+		}
+	}
+	return undefined;
+}
+
 // All sits outside the scrollable strip. Measure the slots once, before
 // animating siblings, so their movement can't change the drop target.
 function bindFilterReorder(button: HTMLButtonElement, strip: HTMLElement, commit: (index: number) => void): void {
 	const win = getWindow(strip);
-	const tabs = () => Array.from(strip.querySelectorAll('button'));
+	const tabs = () => Array.from(strip.children).filter((el): el is HTMLButtonElement => el.tagName === 'BUTTON');
 	const reorder = (to: number) => {
 		button.remove();
 		strip.insertBefore(button, strip.children[to] ?? null);
@@ -562,6 +575,7 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 	private readonly secretaryDrafts = new Map<string, string>();
 	private groupMode: AdeSessionGroupMode = 'status';
 	private searchQuery = '';
+	private searchInputEl: HTMLInputElement | undefined;
 	private renamingKey: string | undefined;
 	private suppressOpenUntil = 0;
 	private pendingRebuildAfterRename = false;
@@ -971,6 +985,7 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 			placeholder: localize('adeFilterSessionsPh', "Filter sessions..."),
 			'aria-label': localize('adeFilterSessionsAria', "Filter sessions"),
 		})) as HTMLInputElement;
+		this.searchInputEl = searchInput;
 
 		const clearBtn = append(searchBox, $('button.ade-as-search-clear', {
 			type: 'button',
@@ -2196,8 +2211,8 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 		if (filter) {
 			this.activeFilter = filter;
 			if (this.list) { this.list.scrollTop = 0; }
-			const input = this.listArea.querySelector<HTMLInputElement>('input.ade-as-search-input');
-			if (input) { input.value = ''; input.dispatchEvent(new window.Event('input')); }
+			const input = this.searchInputEl;
+			if (input) { input.value = ''; input.dispatchEvent(new (getWindow(this.listArea).Event)('input')); }
 		}
 		this.secretaryLoad++;
 		this.chatLoad++;
@@ -2273,9 +2288,9 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 	}
 
 	private get secretaryPickerAnchor(): HTMLElement {
-		const area = this.chatHost.querySelector<HTMLElement>('.chat-welcome-view-container');
+		const area = findDescendantByClass(this.chatHost, 'chat-welcome-view-container');
 		if (area?.clientHeight) { return area; }
-		return this.chatHost.querySelector<HTMLElement>('.interactive-list') ?? this.chatHost;
+		return findDescendantByClass(this.chatHost, 'interactive-list') ?? this.chatHost;
 	}
 
 	private async pickSecretaryHistory(): Promise<void> {
@@ -2393,8 +2408,8 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 	private renderSecretaryWelcome(): void {
 		const widget = this.chat;
 		if (!widget || !this.model.value || !widget.isEmpty()) { return; }
-		const host = this.chatHost.querySelector<HTMLElement>('.chat-welcome-view-container');
-		if (!host || host.querySelector('.ade-secretary-welcome')) { return; }
+		const host = findDescendantByClass(this.chatHost, 'chat-welcome-view-container');
+		if (!host || findDescendantByClass(host, 'ade-secretary-welcome')) { return; }
 		const welcome = append(host, $('.ade-secretary-welcome'));
 		append(welcome, $('span.ade-secretary-mark', { 'aria-hidden': 'true' }));
 		append(welcome, $('h3', {}, adeBi('Aexus Secretary', 'Aexus 秘书')));
@@ -2510,9 +2525,9 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 	}
 
 	private showRowContextMenu(entry: IAdeGlobalSessionEntry, anchor: HTMLElement | IAnchor | IMouseEvent): void {
-		const resolvedAnchor: HTMLElement | IAnchor = ('posx' in anchor && 'posy' in anchor)
-			? { x: anchor.posx, y: anchor.posy }
-			: anchor;
+		const resolvedAnchor: HTMLElement | IAnchor = (Object.prototype.hasOwnProperty.call(anchor, 'posx') && Object.prototype.hasOwnProperty.call(anchor, 'posy'))
+			? { x: (anchor as IMouseEvent).posx, y: (anchor as IMouseEvent).posy }
+			: anchor as HTMLElement | IAnchor;
 		const actions: IAction[] = [
 			toAction({
 				id: 'ade.as.open',

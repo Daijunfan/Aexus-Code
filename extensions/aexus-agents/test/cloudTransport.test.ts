@@ -1259,7 +1259,7 @@ describe('project slug encoding & resolveRemoteRealpath', () => {
 		assert.equal(encodePiProjectSlug('/home/djf/develop/.cloudhosts-agent-qa'), '--home-djf-develop-.cloudhosts-agent-qa--');
 	});
 
-	test('resolveRemoteRealpath resolves symlinks over SSH and caches result', async () => {
+	test('resolveRemoteRealpath resolves symlinks over SSH and caches result', { skip: process.platform === 'win32' ? 'Mock SSH uses POSIX sh.' : false }, async () => {
 		const realDir = path.join(testRoot, 'real-cloud-proj');
 		const linkDir = path.join(testRoot, 'link-cloud-proj');
 		fs.mkdirSync(realDir, { recursive: true });
@@ -1272,7 +1272,7 @@ describe('project slug encoding & resolveRemoteRealpath', () => {
 	});
 });
 
-describe('readRemoteFileCached & resolveRemoteRealpath singleflight', () => {
+describe('readRemoteFileCached & resolveRemoteRealpath singleflight', { skip: process.platform === 'win32' ? 'Mock SSH uses POSIX sh.' : false }, () => {
 	test('gzip-compresses large remote transcripts (>=4KB), returns cached content on unchanged mtime/size, and re-downloads on file update', async () => {
 		clearCloudTransportCaches();
 		const dir = fs.mkdtempSync(path.join(testRoot, 'cached-transcript-'));

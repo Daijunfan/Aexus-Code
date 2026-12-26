@@ -14,7 +14,10 @@ import { pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
 
 const cwd = await mkdtemp(path.join(tmpdir(), 'ade-turn-work-'));
-after(() => rm(cwd, { recursive: true, force: true }));
+after(async () => {
+	if (process.platform === 'win32') { await new Promise(resolve => setTimeout(resolve, 150)); }
+	await rm(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+});
 for (const key of ['HOME', 'USERPROFILE', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'PI_CODING_AGENT_DIR']) {
 	const previous = process.env[key];
 	process.env[key] = cwd;
@@ -210,6 +213,9 @@ for (const Engine of [KiloRuntime, OpenCodeRuntime]) {
 }
 
 await writeFile(path.join(cwd, 'engineProcess.js'), `
+	process.on('message', msg => { if (msg && msg.type === 'terminate') { process.exit(0); } });
+	process.on('disconnect', () => process.exit(0));
+	process.channel?.unref();
 	const send = obj => console.log(JSON.stringify(obj));
 	require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
 		const packet = JSON.parse(line);

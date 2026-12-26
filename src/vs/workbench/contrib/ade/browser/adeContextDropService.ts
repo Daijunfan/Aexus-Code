@@ -3,7 +3,7 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import { getActiveElement } from '../../../../base/browser/dom.js';
+import { getActiveElement, isHTMLElement } from '../../../../base/browser/dom.js';
 import { Disposable } from '../../../../base/common/lifecycle.js';
 import { URI } from '../../../../base/common/uri.js';
 import { localize } from '../../../../nls.js';
@@ -76,7 +76,7 @@ function isWidgetVisible(widget: IChatWidget | undefined): widget is IChatWidget
 
 function isTerminalFocused(): boolean {
 	const active = getActiveElement();
-	if (!active || !(active instanceof HTMLElement)) {
+	if (!active || !isHTMLElement(active)) {
 		return false;
 	}
 	return Boolean(active.closest('.terminal-wrapper, .xterm, .xterm-helper-textarea'));
