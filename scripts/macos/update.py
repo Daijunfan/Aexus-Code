@@ -45,8 +45,24 @@ def verify(app):
 def processes():
     # Only consider the installed bundle. Source and acceptance windows can coexist.
     rows = subprocess.check_output(['/bin/ps', '-axo', 'pid=,ppid=,comm='], text=True)
-    entries = [row.split(None, 2) for row in rows.splitlines() if row.strip()]
-    main = {pid for pid, _, cmd in entries if cmd == str(TARGET / 'Contents/MacOS/Aexus Code')}
+    entries = [parts for row in rows.splitlines() if len(parts := row.split(None, 2)) == 3]
+    parents = {pid: parent for pid, parent, _ in entries}
+    bundle_exec = str(TARGET / 'Contents/MacOS/Aexus Code')
+    bundle_pids = {pid for pid, _, cmd in entries if cmd == bundle_exec}
+
+    def has_bundle_ancestor(pid):
+        cur = parents.get(pid)
+        seen = {pid}
+        while cur and cur not in seen:
+            if cur in bundle_pids:
+                return True
+            seen.add(cur)
+            cur = parents.get(cur)
+        return False
+
+    # Exclude child/descendant ELECTRON_RUN_AS_NODE processes (e.g. embedded aexus-bot daemon
+    # or CLI helpers spawned via process.execPath) so only root Electron main instances count.
+    main = {pid for pid in bundle_pids if not has_bundle_ancestor(pid)}
     windows = {pid for pid, parent, _ in entries if parent in main
                and (Path.home() / '.aexus-code/run' / (pid + '.sock')).is_socket()}
     return main, sorted(windows)
