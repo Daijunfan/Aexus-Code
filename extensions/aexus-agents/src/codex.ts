@@ -878,10 +878,10 @@ export class CodexRuntime implements EngineRuntime {
 		const byId = new Map<string, NativeSession>();
 		const homeRoot = this.codexHome || (this.remoteTarget.remoteHome ? joinRemotePath(this.remoteTarget.os, this.remoteTarget.remoteHome, '.codex') : undefined);
 
-		// Fast read-only remote scan first on POSIX (handles .jsonl AND .jsonl.zst + session_index.jsonl without booting app-server!)
+		// Fast read-only remote scan first on POSIX (handles .jsonl AND .jsonl.zst + session_index.jsonl + state_5.sqlite without booting app-server!)
 		if (this.remoteTarget.os !== 'windows') {
 			const pyCodex = [
-				`import json, os, subprocess, sys`,
+				`import json, os, sqlite3, subprocess, sys, urllib.parse`,
 				`root = sys.argv[1] or os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex")`,
 				`target_cwds = set(json.loads(sys.argv[2]))`,
 				`sdir = os.path.join(root, "sessions")`,
@@ -896,6 +896,44 @@ export class CodexRuntime implements EngineRuntime {
 				`                except Exception: continue`,
 				`                if isinstance(d, dict) and d.get("id"): idx[str(d["id"])] = d`,
 				`    except OSError: pass`,
+				`def clean_first_msg(raw):`,
+				`    s = (raw or "").strip()`,
+				`    if not s or (s.startswith("<") and ">" in s[:40]): return ""`,
+				`    return s.splitlines()[0].strip()[:100]`,
+				`db_titles = {}`,
+				`db_path = os.path.join(root, "state_5.sqlite")`,
+				`if os.path.isfile(db_path):`,
+				`    try:`,
+				`        uri = "file:" + urllib.parse.quote(db_path.replace("\\\\", "/")) + "?mode=ro"`,
+				`        con = sqlite3.connect(uri, uri=True, timeout=2.5)`,
+				`        try:`,
+				`            cur = con.cursor()`,
+				`            cols = {r[1] for r in cur.execute("PRAGMA table_info(threads)").fetchall()}`,
+				`            if "id" in cols:`,
+				`                sel = [`,
+				`                    "id",`,
+				`                    "name" if "name" in cols else "''",`,
+				`                    "title" if "title" in cols else "''",`,
+				`                    "agent_nickname" if "agent_nickname" in cols else "''",`,
+				`                    "first_user_message" if "first_user_message" in cols else "''",`,
+				`                    "updated_at_ms" if "updated_at_ms" in cols else "0",`,
+				`                    "updated_at" if "updated_at" in cols else "0",`,
+				`                ]`,
+				`                where_sql = " WHERE COALESCE(archived, 0) <> 1" if "archived" in cols else ""`,
+				`                for tid, rname, rtitle, rnick, rfirst, rums, ru in cur.execute("SELECT " + ", ".join(sel) + " FROM threads" + where_sql).fetchall():`,
+				`                    sid_s = str(tid or "").strip()`,
+				`                    if not sid_s: continue`,
+				`                    n_s = str(rname or "").strip()`,
+				`                    t_s = str(rtitle or "").strip()`,
+				`                    nk_s = str(rnick or "").strip()`,
+				`                    f_s = clean_first_msg(str(rfirst or ""))`,
+				`                    best = (n_s if n_s and n_s != sid_s else "") or t_s or nk_s or f_s`,
+				`                    u_ms = int(rums) if rums and int(rums) > 0 else (int(float(ru) * 1000) if ru and float(ru) > 0 and float(ru) < 1e12 else (int(float(ru)) if ru else 0))`,
+				`                    if best or u_ms:`,
+				`                        db_titles[sid_s] = {"title": best, "custom": bool(n_s and n_s != sid_s), "updatedMs": u_ms}`,
+				`        finally:`,
+				`            con.close()`,
+				`    except Exception: pass`,
 				`native_id = ${JSON.stringify(nativeId ?? '')}`,
 				`files = []`,
 				`for dirpath, _, filenames in os.walk(sdir):`,
@@ -909,7 +947,7 @@ export class CodexRuntime implements EngineRuntime {
 				`def norm_cwd(p):`,
 				`    p = os.path.normpath((p or "").strip())`,
 				`    return p[:-1] if len(p) > 1 and p.endswith("/") else p`,
-				`def read_head_lines(fp, limit=40):`,
+				`def read_head_lines(fp, limit=80):`,
 				`    lines = []`,
 				`    if fp.endswith(".zst"):`,
 				`        proc = None`,
@@ -937,7 +975,7 @@ export class CodexRuntime implements EngineRuntime {
 				`    return lines`,
 				`for mtime, fp in files[:200]:`,
 				`    meta = None; label = ""`,
-				`    for line in read_head_lines(fp, 45):`,
+				`    for line in read_head_lines(fp, 80):`,
 				`        try: ev = json.loads(line)`,
 				`        except Exception: continue`,
 				`        if not isinstance(ev, dict): continue`,
@@ -956,7 +994,9 @@ export class CodexRuntime implements EngineRuntime {
 				`                parent_id = pl.get("parent_thread_id") or ts.get("parent_thread_id")`,
 				`                nick = pl.get("agent_nickname") or ts.get("agent_nickname") or ""`,
 				`                named = idx.get(str(sid)) or {}`,
-				`                meta = {"id": str(sid), "cwd": str(cwd), "parentId": parent_id, "readOnly": bool(pl.get("multi_agent_version") == "v2" and parent_id), "nick": nick, "threadName": named.get("thread_name") or "", "updatedAt": named.get("updated_at") or "", "ts": pl.get("timestamp") or "", "mtime": int(mtime * 1000), "file": fp}`,
+				`                db_info = db_titles.get(str(sid)) or {}`,
+				`                resolved_title = (named.get("thread_name") or "").strip() or (db_info.get("title") or "").strip()`,
+				`                meta = {"id": str(sid), "cwd": str(cwd), "parentId": parent_id, "readOnly": bool(pl.get("multi_agent_version") == "v2" and parent_id), "nick": nick, "threadName": resolved_title, "customLabel": bool((named.get("thread_name") or "").strip() or db_info.get("custom")), "updatedAt": named.get("updated_at") or "", "dbUpdatedMs": db_info.get("updatedMs") or 0, "ts": pl.get("timestamp") or "", "mtime": int(mtime * 1000), "file": fp}`,
 				`                if meta["threadName"] or nick: break`,
 				`        elif meta and ev.get("type") == "event_msg":`,
 				`            pt = pl.get("type")`,
@@ -969,10 +1009,11 @@ export class CodexRuntime implements EngineRuntime {
 				`            elif pt == "user_message" and isinstance(pl.get("message"), str) and pl["message"].strip():`,
 				`                label = pl["message"].strip().splitlines()[0][:100]; break`,
 				`        elif meta and not label and ev.get("type") == "response_item" and pl.get("role") == "user":`,
-				`            parts = [c.get("text", "") for c in (pl.get("content") or []) if isinstance(c, dict) and c.get("type") in ("input_text", "text")]`,
-				`            t = "\\n".join(parts).strip()`,
-				`            if t and not t.startswith("#") and not t.startswith("<environment_context>"):`,
-				`                label = t.splitlines()[0][:100]`,
+				`            for c in (pl.get("content") or []):`,
+				`                if isinstance(c, dict) and c.get("type") in ("input_text", "text"):`,
+				`                    t = str(c.get("text") or "").strip()`,
+				`                    if t and not t.startswith("#") and not t.startswith("<"):`,
+				`                        label = t.splitlines()[0][:100]; break`,
 				`    if isinstance(meta, dict):`,
 				`        meta["userLabel"] = label`,
 				`        print("__AEX_CDX_J__\\t" + json.dumps(meta, ensure_ascii=False))`,
@@ -988,11 +1029,12 @@ export class CodexRuntime implements EngineRuntime {
 					if (!line.startsWith('__AEX_CDX_J__\t')) { continue; }
 					try {
 						const row = JSON.parse(line.slice('__AEX_CDX_J__\t'.length)) as {
-							id: string; cwd: string; parentId?: string; readOnly?: boolean; nick?: string; threadName?: string; userLabel?: string; updatedAt?: string; ts?: string; mtime?: number; file?: string;
+							id: string; cwd: string; parentId?: string; readOnly?: boolean; nick?: string; threadName?: string; customLabel?: boolean; userLabel?: string; updatedAt?: string; dbUpdatedMs?: number; ts?: string; mtime?: number; file?: string;
 						};
 						if (!row.id || !row.cwd) { continue; }
 						const created = row.ts && Number.isFinite(Date.parse(row.ts)) ? Date.parse(row.ts) : (row.mtime || Date.now());
-						const updated = row.updatedAt && Number.isFinite(Date.parse(row.updatedAt)) ? Math.max(Date.parse(row.updatedAt), row.mtime || 0) : (row.mtime || created);
+						const parsedUpdatedAt = row.updatedAt && Number.isFinite(Date.parse(row.updatedAt)) ? Date.parse(row.updatedAt) : 0;
+						const updated = Math.max(parsedUpdatedAt, row.dbUpdatedMs || 0, row.mtime || 0) || created;
 						const session: NativeSession = {
 							id: row.id,
 							parentId: row.parentId || undefined,
@@ -1000,6 +1042,7 @@ export class CodexRuntime implements EngineRuntime {
 							cwd: row.cwd,
 							file: row.file,
 							label: row.threadName?.trim() || row.nick?.trim() || row.userLabel?.trim() || vscode.l10n.t('Codex Session {0}', row.id.slice(0, 8)),
+							...(row.customLabel ? { customLabel: true } : {}),
 							created,
 							updated,
 							provisional: false,
@@ -1127,6 +1170,62 @@ export class CodexRuntime implements EngineRuntime {
 		return sessions;
 	}
 
+	private readLocalSqliteTitles(codexHome: string): Map<string, { readonly title?: string; readonly custom?: boolean; readonly updatedMs?: number }> {
+		const out = new Map<string, { readonly title?: string; readonly custom?: boolean; readonly updatedMs?: number }>();
+		let db: import('node:sqlite').DatabaseSync | undefined;
+		try {
+			const sqlite = process.getBuiltinModule?.('node:sqlite');
+			if (!sqlite) { return out; }
+			db = new sqlite.DatabaseSync(path.join(codexHome, 'state_5.sqlite'), { readOnly: true });
+			db.exec('PRAGMA busy_timeout = 2500;');
+			const columns = new Set(
+				(db.prepare('PRAGMA table_info(threads)').all() as Array<{ name?: unknown }>)
+					.map(col => typeof col.name === 'string' ? col.name : '')
+					.filter(Boolean),
+			);
+			if (!columns.has('id')) { return out; }
+			const selectCols = [
+				'id',
+				columns.has('name') ? 'name' : `'' AS name`,
+				columns.has('title') ? 'title' : `'' AS title`,
+				columns.has('agent_nickname') ? 'agent_nickname' : `'' AS agent_nickname`,
+				columns.has('first_user_message') ? 'first_user_message' : `'' AS first_user_message`,
+				columns.has('updated_at_ms') ? 'updated_at_ms' : '0 AS updated_at_ms',
+				columns.has('updated_at') ? 'updated_at' : '0 AS updated_at',
+			];
+			const whereSql = columns.has('archived') ? ' WHERE COALESCE(archived, 0) <> 1' : '';
+			const rows = db.prepare(`SELECT ${selectCols.join(', ')} FROM threads${whereSql}`).all() as Array<{
+				id?: unknown; name?: unknown; title?: unknown; agent_nickname?: unknown; first_user_message?: unknown; updated_at_ms?: unknown; updated_at?: unknown;
+			}>;
+			for (const row of rows) {
+				const id = typeof row.id === 'string' ? row.id.trim() : '';
+				if (!id) { continue; }
+				const rawName = typeof row.name === 'string' ? row.name.trim() : '';
+				const validName = rawName && rawName !== id ? rawName : '';
+				const rawTitle = typeof row.title === 'string' ? row.title.trim() : '';
+				const rawNick = typeof row.agent_nickname === 'string' ? row.agent_nickname.trim() : '';
+				const rawFirst = typeof row.first_user_message === 'string' ? row.first_user_message.trim() : '';
+				const firstLine = rawFirst && !(rawFirst.startsWith('<') && rawFirst.slice(0, 40).includes('>'))
+					? rawFirst.split(/\r?\n/)[0].trim().slice(0, 100)
+					: '';
+				const resolved = validName || rawTitle || rawNick || firstLine || undefined;
+				const rawMs = Number(row.updated_at_ms);
+				const rawSec = Number(row.updated_at);
+				const updatedMs = Number.isFinite(rawMs) && rawMs > 0
+					? rawMs
+					: (Number.isFinite(rawSec) && rawSec > 0 ? (rawSec < 1e12 ? rawSec * 1000 : rawSec) : undefined);
+				if (resolved || updatedMs) {
+					out.set(id, { title: resolved, custom: Boolean(validName), updatedMs });
+				}
+			}
+		} catch {
+			// state_5.sqlite may not exist in older Codex installs or minimal test homes.
+		} finally {
+			db?.close();
+		}
+		return out;
+	}
+
 	async list(token: vscode.CancellationToken, projectCwd?: string, nativeId?: string): Promise<NativeSession[]> {
 		if (this.remoteTarget) {
 			return this.listRemote(token, projectCwd, nativeId);
@@ -1139,6 +1238,7 @@ export class CodexRuntime implements EngineRuntime {
 				try { const entry = JSON.parse(line) as SessionIndexEntry; index.set(entry.id, entry); } catch { /* The last append may still be incomplete. */ }
 			}
 		} catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') { throw error; } }
+		const sqliteTitles = this.readLocalSqliteTitles(codexHome);
 		const files: string[] = [];
 		for (const folder of nativeId ? ['sessions', 'archived_sessions'] : ['sessions']) {
 			try {
@@ -1166,13 +1266,19 @@ export class CodexRuntime implements EngineRuntime {
 		const topFiles = (nativeId ? statEntries : statEntries.slice(0, 120)).map(e => e.file);
 		const sessions: NativeSession[] = [];
 		for (let offset = 0; offset < topFiles.length && !token.isCancellationRequested; offset += 16) {
-			const batch = await Promise.all(topFiles.slice(offset, offset + 16).map(file => this.readSession(file, index, token, nativeId ? projectCwd || os.homedir() : undefined)));
+			const batch = await Promise.all(topFiles.slice(offset, offset + 16).map(file => this.readSession(file, index, sqliteTitles, token, nativeId ? projectCwd || os.homedir() : undefined)));
 			sessions.push(...batch.filter((session): session is NativeSession => !!session));
 		}
 		return sessions;
 	}
 
-	private async readSession(file: string, index: ReadonlyMap<string, SessionIndexEntry>, token: vscode.CancellationToken, fallbackCwd?: string): Promise<NativeSession | undefined> {
+	private async readSession(
+		file: string,
+		index: ReadonlyMap<string, SessionIndexEntry>,
+		sqliteTitles: ReadonlyMap<string, { readonly title?: string; readonly custom?: boolean; readonly updatedMs?: number }>,
+		token: vscode.CancellationToken,
+		fallbackCwd?: string,
+	): Promise<NativeSession | undefined> {
 		const input = createReadStream(file);
 		const lines = readline.createInterface({ input, crlfDelay: Infinity });
 		let session: NativeSession | undefined;
@@ -1180,7 +1286,7 @@ export class CodexRuntime implements EngineRuntime {
 			for await (const line of lines) {
 				if (token.isCancellationRequested) { break; }
 				// Fast pre-parse skip over tool_call, reasoning, and token_count rollout lines.
-				if (!line.includes('"event_msg"') && !line.includes('"session_meta"')) {
+				if (!line.includes('"event_msg"') && !line.includes('"session_meta"') && !line.includes('"response_item"')) {
 					continue;
 				}
 				let event: RolloutEntry;
@@ -1190,17 +1296,30 @@ export class CodexRuntime implements EngineRuntime {
 				if (!session && event.type === 'session_meta' && metaId && event.payload && cwd) {
 					const meta = event.payload;
 					const named = index.get(metaId);
+					const dbInfo = sqliteTitles.get(metaId);
 					const stat = await fs.stat(file);
-					// session_index records title edits, not every message in a resumed thread.
-					const updated = Math.max(stat.mtimeMs, Date.parse(named?.updated_at ?? '') || 0);
+					// session_index and state_5.sqlite record title edits, not every message in a resumed thread.
+					const updated = Math.max(stat.mtimeMs, Date.parse(named?.updated_at ?? '') || 0, dbInfo?.updatedMs ?? 0);
 					const namedTitle = named?.thread_name?.trim() || undefined;
-					session = { id: metaId, parentId: meta.parent_thread_id ?? meta.source?.subagent?.thread_spawn?.parent_thread_id, readOnly: meta.multi_agent_version === 'v2' && !!meta.parent_thread_id, cwd, file, label: namedTitle || meta.agent_nickname || meta.source?.subagent?.thread_spawn?.agent_nickname || vscode.l10n.t('Codex Session {0}', metaId.slice(0, 8)), ...(namedTitle ? { customLabel: true } : {}), created: meta.timestamp ? Date.parse(meta.timestamp) : stat.birthtimeMs, updated, provisional: false };
-					if (namedTitle || meta.agent_nickname) { break; }
+					const resolvedTitle = namedTitle || dbInfo?.title?.trim() || undefined;
+					const isCustom = Boolean(namedTitle || dbInfo?.custom);
+					session = { id: metaId, parentId: meta.parent_thread_id ?? meta.source?.subagent?.thread_spawn?.parent_thread_id, readOnly: meta.multi_agent_version === 'v2' && !!meta.parent_thread_id, cwd, file, label: resolvedTitle || meta.agent_nickname || meta.source?.subagent?.thread_spawn?.agent_nickname || vscode.l10n.t('Codex Session {0}', metaId.slice(0, 8)), ...(isCustom ? { customLabel: true } : {}), created: meta.timestamp ? Date.parse(meta.timestamp) : stat.birthtimeMs, updated, provisional: false };
+					if (resolvedTitle || meta.agent_nickname) { break; }
 				}
 				if (session && event.type === 'event_msg' && event.payload) {
 					const first = rolloutRequest(event.payload, '');
 					if (first) {
 						session.label = first.text.trim().split('\n')[0].slice(0, 100) || session.label;
+						break;
+					}
+				}
+				if (session && event.type === 'response_item' && event.payload?.role === 'user' && Array.isArray(event.payload.content)) {
+					const text = event.payload.content
+						.filter(part => part && (part.type === 'input_text' || part.type === 'text') && typeof part.text === 'string')
+						.map(part => part.text!.trim())
+						.find(val => val.length > 0 && !val.startsWith('#') && !val.startsWith('<'));
+					if (text) {
+						session.label = text.split('\n')[0].slice(0, 100) || session.label;
 						break;
 					}
 				}

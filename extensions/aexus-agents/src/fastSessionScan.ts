@@ -243,7 +243,7 @@ function parseProcessLine(line: string, out: LiveProcessMatch[]): void {
 	});
 }
 
-function buildRemoteFastScanPythonScript(maxPerEngine: number): string {
+export function buildRemoteFastScanPythonScript(maxPerEngine: number): string {
 	return `
 import os, sys, json, sqlite3, urllib.parse
 try:
@@ -254,10 +254,21 @@ MAX_N = ${maxPerEngine}
 HOME = os.path.expanduser('~')
 XDG_DATA = os.environ.get('XDG_DATA_HOME') or os.path.join(HOME, '.local', 'share')
 LOCAL_APP = os.environ.get('LOCALAPPDATA') or ''
+ENGINE_DISPLAY = {
+    'claude': 'Claude',
+    'codex': 'Codex',
+    'pi': 'Pi',
+    'opencode': 'OpenCode',
+    'kilo': 'Kilo',
+    'antigravity': 'Antigravity',
+    'dsh': 'DSH',
+    'cline': 'Cline',
+}
 
 def emit(eng, sid, cwd, label, created, updated, fpath=''):
     if not sid or not cwd: return
-    lbl = (label or '').replace('\\r', ' ').replace('\\n', ' ').strip()[:100] or f'{eng} Session {sid[:8]}'
+    display_eng = ENGINE_DISPLAY.get(eng, eng.capitalize())
+    lbl = (label or '').replace('\\r', ' ').replace('\\n', ' ').strip()[:100] or f'{display_eng} Session {sid[:8]}'
     print('__S__:' + json.dumps({'engine': eng, 'id': sid, 'cwd': cwd, 'label': lbl, 'created': int(created), 'updated': int(updated), 'file': fpath}, ensure_ascii=False))
 
 def head_tail_lines(path, head_b=48*1024, tail_b=24*1024):
@@ -330,7 +341,7 @@ for mt, ct, fp in cl_files[:MAX_N]:
     sid = sid or os.path.splitext(os.path.basename(fp))[0]
     emit('claude', sid, cwd, custom or agent or ulabel, ct * 1000, mt * 1000, fp)
 
-# 2. Codex (respects session_index.jsonl custom titles and skips parent_thread_id subagents)
+# 2. Codex (reads state_5.sqlite FIRST + session_index.jsonl custom titles, skips subagents, falls back to rollout JSONL)
 cx_home = os.environ.get('CODEX_HOME') or os.path.join(HOME, '.codex')
 cx_titles = {}
 cx_idx = os.path.join(cx_home, 'session_index.jsonl')
@@ -347,40 +358,147 @@ if os.path.isfile(cx_idx):
                         cx_titles[tid] = ttl.strip()[:120]
                 except Exception: pass
     except Exception: pass
-cx_files = []
-cx_root = os.path.join(cx_home, 'sessions')
-if os.path.isdir(cx_root):
-    for root, _, files in os.walk(cx_root):
-        for name in files:
-            if name.endswith('.jsonl'):
-                fp = os.path.join(root, name)
-                try:
-                    st = os.stat(fp)
-                    cx_files.append((st.st_mtime, st.st_ctime, fp))
-                except Exception: pass
-cx_files.sort(key=lambda x: x[0], reverse=True)
-for mt, ct, fp in cx_files[:MAX_N]:
-    sid = cwd = ulabel = None
-    is_subagent = False
-    for ln in head_tail_lines(fp, 24*1024, 0)[:40]:
-        if not ln: continue
-        try: ev = json.loads(ln)
-        except Exception: continue
-        tp = ev.get('type')
-        pl = ev.get('payload') or {}
-        if tp == 'session_meta' and isinstance(pl, dict):
-            sid = sid or pl.get('id')
-            cwd = cwd or pl.get('cwd')
-            src = pl.get('source')
-            if pl.get('parent_thread_id') or (isinstance(src, dict) and (src.get('subagent') or src.get('parent_thread_id'))):
-                is_subagent = True
-                break
-        elif not ulabel and tp == 'event_msg' and isinstance(pl, dict) and pl.get('type') == 'user_message':
-            t = clean_text(pl.get('message'))
-            if t: ulabel = t
-        if sid and cwd and ulabel: break
-    if not is_subagent:
-        emit('codex', sid, cwd, (cx_titles.get(sid) if sid else None) or ulabel, ct * 1000, mt * 1000, fp)
+
+def _norm_ts_ms(val, fallback):
+    try:
+        n = float(val)
+        if n <= 0: return fallback
+        return int(n * 1000) if n < 1e12 else int(n)
+    except Exception:
+        return fallback
+
+def _extract_codex_text_parts(parts):
+    if not isinstance(parts, list): return ''
+    for part in parts:
+        if isinstance(part, dict) and str(part.get('type') or '').lower() in ('text', 'input_text'):
+            t = clean_text(part.get('text'))
+            if t and not t.startswith('#'):
+                return t.splitlines()[0][:100]
+    return ''
+
+cx_seen_ids = set()
+cx_seen_files = set()
+cx_emitted = 0
+cx_db = os.path.join(cx_home, 'state_5.sqlite')
+if os.path.isfile(cx_db):
+    try:
+        uri = 'file:' + urllib.parse.quote(cx_db.replace('\\\\', '/')) + '?mode=ro'
+        con = sqlite3.connect(uri, uri=True, timeout=2.5)
+        try:
+            cur = con.cursor()
+            cols = {row[1] for row in cur.execute('PRAGMA table_info(threads)').fetchall()}
+            if 'id' in cols and 'cwd' in cols:
+                has_edges = bool(cur.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'thread_spawn_edges'").fetchone())
+                select_cols = [
+                    'threads.id',
+                    'threads.cwd',
+                    'threads.rollout_path' if 'rollout_path' in cols else "''",
+                    'threads.name' if 'name' in cols else "''",
+                    'threads.title' if 'title' in cols else "''",
+                    'threads.agent_nickname' if 'agent_nickname' in cols else "''",
+                    'threads.first_user_message' if 'first_user_message' in cols else "''",
+                    'threads.created_at' if 'created_at' in cols else '0',
+                    'threads.updated_at' if 'updated_at' in cols else '0',
+                    'threads.updated_at_ms' if 'updated_at_ms' in cols else '0',
+                    'threads.source' if 'source' in cols else "''",
+                    'threads.attached_thread_parent_id' if 'attached_thread_parent_id' in cols else "''",
+                    'thread_spawn_edges.parent_thread_id' if has_edges else "''",
+                ]
+                join_sql = ' LEFT JOIN thread_spawn_edges ON thread_spawn_edges.child_thread_id = threads.id' if has_edges else ''
+                where_sql = ' WHERE COALESCE(threads.archived, 0) <> 1' if 'archived' in cols else ''
+                order_sql = ' ORDER BY threads.updated_at DESC' if 'updated_at' in cols else ''
+                sql = f"SELECT {', '.join(select_cols)} FROM threads{join_sql}{where_sql}{order_sql} LIMIT ?"
+                for row in cur.execute(sql, (MAX_N * 3,)).fetchall():
+                    if cx_emitted >= MAX_N: break
+                    sid = str(row[0] or '').strip()
+                    cwd = str(row[1] or '').strip()
+                    if not sid or not cwd or sid in cx_seen_ids: continue
+                    rpath = str(row[2] or '').strip()
+                    rname = str(row[3] or '').strip()
+                    rtitle = str(row[4] or '').strip()
+                    rnick = str(row[5] or '').strip()
+                    rfirst = str(row[6] or '').strip()
+                    rcreated = row[7]
+                    rupdated = row[8]
+                    rupdated_ms = row[9]
+                    rsource = str(row[10] or '')
+                    rattached_parent = str(row[11] or '').strip()
+                    redge_parent = str(row[12] or '').strip()
+                    if redge_parent or rattached_parent or 'subagent' in rsource.lower():
+                        continue
+                    best_name = rname if (rname and rname != sid) else ''
+                    best_first = clean_text(rfirst).splitlines()[0][:100] if clean_text(rfirst) else ''
+                    label = cx_titles.get(sid) or best_name or rtitle or rnick or best_first
+                    created_ms = _norm_ts_ms(rcreated, 0)
+                    updated_ms = _norm_ts_ms(rupdated_ms, 0) or _norm_ts_ms(rupdated, created_ms)
+                    if rpath and os.path.isfile(rpath):
+                        try:
+                            st = os.stat(rpath)
+                            if not created_ms: created_ms = int(st.st_ctime * 1000)
+                            updated_ms = max(updated_ms, int(st.st_mtime * 1000))
+                        except Exception: pass
+                    cx_seen_ids.add(sid)
+                    if rpath: cx_seen_files.add(os.path.normpath(rpath))
+                    cx_emitted += 1
+                    emit('codex', sid, cwd, label, created_ms or updated_ms, updated_ms or created_ms, rpath)
+        finally:
+            con.close()
+    except Exception:
+        pass
+
+if cx_emitted < MAX_N:
+    cx_files = []
+    cx_root = os.path.join(cx_home, 'sessions')
+    if os.path.isdir(cx_root):
+        for root, _, files in os.walk(cx_root):
+            for name in files:
+                if name.endswith('.jsonl'):
+                    fp = os.path.join(root, name)
+                    if os.path.normpath(fp) in cx_seen_files: continue
+                    try:
+                        st = os.stat(fp)
+                        cx_files.append((st.st_mtime, st.st_ctime, fp))
+                    except Exception: pass
+    cx_files.sort(key=lambda x: x[0], reverse=True)
+    for mt, ct, fp in cx_files[:MAX_N]:
+        if cx_emitted >= MAX_N: break
+        sid = cwd = ulabel = nick = None
+        is_subagent = False
+        for ln in head_tail_lines(fp, 128*1024, 0)[:80]:
+            if not ln: continue
+            try: ev = json.loads(ln)
+            except Exception: continue
+            tp = ev.get('type')
+            pl = ev.get('payload') or {}
+            if not isinstance(pl, dict): continue
+            if tp == 'session_meta':
+                sid = sid or pl.get('id') or pl.get('session_id')
+                cwd = cwd or pl.get('cwd')
+                src = pl.get('source')
+                sub = src.get('subagent') if isinstance(src, dict) else None
+                ts = sub.get('thread_spawn') if isinstance(sub, dict) else None
+                nick = nick or pl.get('agent_nickname') or (ts.get('agent_nickname') if isinstance(ts, dict) else None)
+                if pl.get('parent_thread_id') or (isinstance(src, dict) and (src.get('subagent') or src.get('parent_thread_id'))):
+                    is_subagent = True
+                    break
+            elif not ulabel and tp == 'event_msg':
+                pt = pl.get('type')
+                if pt == 'user_message':
+                    t = clean_text(pl.get('message'))
+                    if t: ulabel = t.splitlines()[0][:100]
+                elif pt == 'item_completed':
+                    item = pl.get('item')
+                    if isinstance(item, dict) and item.get('type') == 'UserMessage':
+                        t = _extract_codex_text_parts(item.get('content'))
+                        if t: ulabel = t
+            elif not ulabel and tp == 'response_item' and pl.get('role') == 'user':
+                t = _extract_codex_text_parts(pl.get('content'))
+                if t: ulabel = t
+            if sid and cwd and (cx_titles.get(sid) or ulabel): break
+        if not is_subagent and sid and cwd and sid not in cx_seen_ids:
+            cx_seen_ids.add(sid)
+            cx_emitted += 1
+            emit('codex', sid, cwd, cx_titles.get(sid) or nick or ulabel, ct * 1000, mt * 1000, fp)
 
 # 3. Pi
 pi_files = []
@@ -632,11 +750,23 @@ export async function scanRemoteHostSessionsFast(
 					continue;
 				}
 				const now = Date.now();
+				const engineLower = raw.engine.toLowerCase();
+				const fallbackEngineNames: Readonly<Record<string, string>> = {
+					claude: 'Claude',
+					codex: 'Codex',
+					pi: 'Pi',
+					opencode: 'OpenCode',
+					kilo: 'Kilo',
+					antigravity: 'Antigravity',
+					dsh: 'DSH',
+					cline: 'Cline',
+				};
+				const displayEngine = fallbackEngineNames[engineLower] ?? raw.engine;
 				items.push({
-					engine: raw.engine.toLowerCase(),
+					engine: engineLower,
 					id: raw.id,
 					cwd: raw.cwd,
-					label: raw.label || `${raw.engine} Session ${raw.id.slice(0, 8)}`,
+					label: raw.label || `${displayEngine} Session ${raw.id.slice(0, 8)}`,
 					created: raw.created || raw.updated || now,
 					updated: raw.updated || raw.created || now,
 					file: raw.file || undefined,

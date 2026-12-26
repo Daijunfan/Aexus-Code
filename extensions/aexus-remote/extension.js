@@ -16,6 +16,30 @@ const fs = require('node:fs');
 
 const IDLE_HOST_TTL_MS = 3 * 60 * 1000;
 const cachedWebviewAssets = new Map();
+const SAFE_SESSION_ID_RE = /^[A-Za-z0-9._:/-]{1,128}$/;
+
+function normalizeSessionMetaPayload(body) {
+	if (!body || typeof body !== 'object') { return undefined; }
+	const engine = typeof body.engine === 'string' ? body.engine.trim() : '';
+	const folderPath = typeof body.folderPath === 'string' ? body.folderPath.trim() : '';
+	const rawSessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : '';
+	if (rawSessionId && (!SAFE_SESSION_ID_RE.test(rawSessionId) || rawSessionId.includes('..'))) {
+		return undefined;
+	}
+	const rawLabel = typeof body.label === 'string' ? body.label.replace(/[\r\n]+/g, ' ').trim().slice(0, 200) : '';
+	const sessionId = rawSessionId || undefined;
+	const label = rawLabel || undefined;
+	if (!sessionId && !label) {
+		return undefined;
+	}
+	return {
+		engine: engine || undefined,
+		folderPath: folderPath || undefined,
+		sessionId,
+		label,
+		custom: Boolean(body.custom),
+	};
+}
 
 function isLocalSpawnPressureError(error) {
 	if (!error) { return false; }
@@ -218,6 +242,25 @@ function startAssets(root, host, handle, leasePorts) {
 						label: typeof body.label === 'string' ? body.label : undefined,
 					});
 					res.end(JSON.stringify({ opened: true }));
+					return;
+				}
+
+				if (kind === 'sessionMeta') {
+					const meta = normalizeSessionMetaPayload(body);
+					if (!meta) {
+						res.end(JSON.stringify({ updated: false }));
+						return;
+					}
+					await vscode.commands.executeCommand('_aexus.updateRemoteTabSession', {
+						handle,
+						alias: remote.alias,
+						folderPath: meta.folderPath,
+						engine: meta.engine,
+						sessionId: meta.sessionId,
+						label: meta.label,
+						custom: meta.custom,
+					});
+					res.end(JSON.stringify({ updated: true }));
 					return;
 				}
 
@@ -721,3 +764,5 @@ exports.activate = function (context) {
 		}
 	}));
 };
+
+exports._normalizeSessionMetaPayload = normalizeSessionMetaPayload;

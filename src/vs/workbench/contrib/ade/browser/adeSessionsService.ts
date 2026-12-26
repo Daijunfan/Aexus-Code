@@ -42,6 +42,37 @@ import { ChatEditorInput } from '../../chat/browser/widgetHosts/editor/chatEdito
 import { IChatSessionItem, IChatSessionsService } from '../../chat/common/chatSessionsService.js';
 import { IAdeSession, isStandaloneAgentSessionResource, normalizeAdeShortEngineId } from '../common/ade.js';
 
+const GENERIC_SESSION_TITLES = new Set([
+	'codex',
+	'claude',
+	'claude code',
+	'antigravity',
+	'opencode',
+	'kilo',
+	'kilo code',
+	'pi',
+	'cline',
+	'dsh',
+	'new session',
+	'new chat',
+	'untitled',
+	'aexus code',
+	'visual studio code',
+	'code - oss',
+	'welcome',
+	'remote session',
+]);
+
+const FALLBACK_SESSION_TITLE_RE = /^[a-z0-9_-]+\s+session\s+[0-9a-f]{6,}$/i;
+
+export function isGenericSessionTitle(title: string | undefined): boolean {
+	const trimmed = title?.trim();
+	if (!trimmed) {
+		return true;
+	}
+	return GENERIC_SESSION_TITLES.has(trimmed.toLowerCase()) || FALLBACK_SESSION_TITLE_RE.test(trimmed);
+}
+
 export interface IAdeEngine {
 	readonly id: string;
 	readonly name: string;
@@ -376,6 +407,8 @@ export interface IAdeSessionsService {
 	readonly onDidDeleteSession?: Event<URI>;
 	getSessionTitle?(resource: URI): string | undefined;
 	applyExternalTitleUpdate?(resource: URI, label: string, custom?: boolean): void;
+	notifySessionBound?(resource: URI): void;
+	refreshSessionTitle?(resource: URI): Promise<string | undefined>;
 	syncTitles?(): void;
 	isSessionRunning?(resource: URI): boolean;
 	getSessionMeta?(resource: URI): IAdeEngineSession | undefined;
@@ -453,6 +486,7 @@ export class AdeSessionsService implements IAdeSessionsService {
 	private readonly restoreCompleted = new WeakSet<ChatEditorInput>();
 	private readonly restoreAttempts = new WeakMap<ChatEditorInput, { readonly retryAt: number; readonly gen: number }>();
 	private readonly missingInfoRetries = new WeakMap<ChatEditorInput, number>();
+	private readonly refreshTitleInFlight = new Map<string, Promise<string | undefined>>();
 	private readonly restoreRetryScheduler = this.disposables.add(new RunOnceScheduler(() => {
 		if (!this.disposed) {
 			this.syncTitles();
@@ -592,6 +626,7 @@ export class AdeSessionsService implements IAdeSessionsService {
 		if (this.pendingTitles.has(key)) { return; }
 		const prev = this.titles.get(key);
 		if (!custom && this.titleIsCustom.has(key) && prev) { return; }
+		if (!custom && isGenericSessionTitle(trimmed) && prev && !isGenericSessionTitle(prev)) { return; }
 		if (prev === trimmed && (!custom || this.titleIsCustom.has(key))) {
 			this.syncTitles();
 			return;
@@ -603,6 +638,46 @@ export class AdeSessionsService implements IAdeSessionsService {
 		}
 		this.syncTitles();
 		this.titleChanged.fire(resource);
+	}
+
+	notifySessionBound(resource: URI): void {
+		if (!this.disposed) {
+			this.titleChanged.fire(resource);
+		}
+	}
+
+	refreshSessionTitle(resource: URI): Promise<string | undefined> {
+		if (this.disposed) {
+			return Promise.resolve(undefined);
+		}
+		const key = resource.toString();
+		const existing = this.refreshTitleInFlight.get(key);
+		if (existing) {
+			return existing;
+		}
+		const request = this.commands.executeCommand<IAdeEngineSession | undefined>('aexus.agentEngines.info', resource)
+			.then(info => {
+				if (this.disposed || !info) {
+					return this.getSessionTitle(resource);
+				}
+				this.cacheSessionMeta(info);
+				const trimmed = info.label?.trim();
+				if (trimmed) {
+					const prev = this.titles.get(key);
+					if (info.customLabel || !isGenericSessionTitle(trimmed) || !prev) {
+						this.applyExternalTitleUpdate(resource, trimmed, Boolean(info.customLabel));
+					}
+				}
+				return this.getSessionTitle(resource);
+			})
+			.catch(() => this.getSessionTitle(resource))
+			.finally(() => {
+				if (this.refreshTitleInFlight.get(key) === request) {
+					this.refreshTitleInFlight.delete(key);
+				}
+			});
+		this.refreshTitleInFlight.set(key, request);
+		return request;
 	}
 
 	private ingestSessionTitles(sessions: readonly IAdeEngineSession[] | undefined, revision: number): void {
@@ -625,9 +700,10 @@ export class AdeSessionsService implements IAdeSessionsService {
 					changed.push(resource);
 				}
 			} else if (!this.titleIsCustom.has(key)) {
-				// Avoid clobbering a real title with a generic fallback placeholder.
-				const isFallback = /^Codex Session [0-9a-f]{6,}$/i.test(trimmed);
-				if ((!prev || (!isFallback && prev !== trimmed))) {
+				// Avoid clobbering a real title with a generic engine name or fallback placeholder.
+				const isGeneric = isGenericSessionTitle(trimmed);
+				const prevIsGeneric = isGenericSessionTitle(prev);
+				if ((!prev || (!isGeneric && prev !== trimmed) || (prevIsGeneric && !isGeneric))) {
 					this.titles.set(key, trimmed);
 					if (prev !== trimmed) {
 						changed.push(resource);
@@ -719,6 +795,8 @@ export class AdeSessionsService implements IAdeSessionsService {
 				const resource = nativeSessionResource(editor);
 				const title = resource ? this.getSessionTitle(resource) : undefined;
 				if (title) { editor.setTitleOverride(title); }
+			} else if (editor.typeId === 'workbench.input.adeRemote') {
+				(editor as EditorInput & { notifySessionTitleChanged?(): void }).notifySessionTitleChanged?.();
 			}
 		}
 	}
@@ -729,6 +807,8 @@ export class AdeSessionsService implements IAdeSessionsService {
 				if (title) { editor.setTitleOverride(title); }
 			} else if (editor instanceof WebviewInput && nativeSessionResource(editor)?.toString() === key) {
 				editor.setTitleOverride(title);
+			} else if (editor.typeId === 'workbench.input.adeRemote' && nativeSessionResource(editor)?.toString() === key) {
+				(editor as EditorInput & { notifySessionTitleChanged?(): void }).notifySessionTitleChanged?.();
 			}
 		}
 	}

@@ -13,7 +13,7 @@ import { AdeProjectTagsService, IAdeProjectTagsService } from './adeProjectTags.
 import { RunOnceScheduler } from '../../../../base/common/async.js';
 import { Codicon } from '../../../../base/common/codicons.js';
 import { KeyCode, KeyMod } from '../../../../base/common/keyCodes.js';
-import { Disposable, DisposableStore } from '../../../../base/common/lifecycle.js';
+import { Disposable, DisposableStore, MutableDisposable } from '../../../../base/common/lifecycle.js';
 import { basename, removeTrailingPathSeparator } from '../../../../base/common/resources.js';
 import { mainWindow } from '../../../../base/browser/window.js';
 import { isWeb } from '../../../../base/common/platform.js';
@@ -125,7 +125,7 @@ import {
 } from './adeSessionEditor.js';
 import { IEditorGroup, IEditorGroupsService } from '../../../services/editor/common/editorGroupsService.js';
 import { IEditorService } from '../../../services/editor/common/editorService.js';
-import { AdeSessionsService, borrowSingletonSessionEditor, findSessionInGroups, IAdeEngineSession, IAdeSessionsService, isGroupOnCurrentPage, isSingletonSessionEditor, openAgentSessionInEditor, sessionKey } from './adeSessionsService.js';
+import { AdeSessionsService, borrowSingletonSessionEditor, findSessionInGroups, IAdeEngineSession, IAdeSessionsService, isGenericSessionTitle, isGroupOnCurrentPage, isSingletonSessionEditor, openAgentSessionInEditor, sessionKey } from './adeSessionsService.js';
 import { AdeNativeSessionBinder } from './adeNativeSessionBinder.js';
 import {
 	ADE_MEMORY_MAX_CHAT_MODELS_CONFIG_KEY,
@@ -1064,6 +1064,7 @@ if (isWeb && mainWindow.location.hostname === '127.0.0.1') {
 				@IEditorGroupsService groups: IEditorGroupsService,
 				@ITextModelService textModelService: ITextModelService,
 				@IModelService modelService: IModelService,
+				@IAdeSessionsService sessions: IAdeSessionsService,
 			) {
 				super();
 				const folder = context.getWorkspace().folders[0]?.uri;
@@ -1086,6 +1087,9 @@ if (isWeb && mainWindow.location.hostname === '127.0.0.1') {
 				let lastShowTabs: 'none' | 'multiple' | undefined;
 				const inFlightEditors = new WeakSet<EditorInput>();
 				const failedAttempts = new WeakMap<EditorInput, number>();
+				const primaryWatchStore = this._register(new MutableDisposable<DisposableStore>());
+				let lastSentSessionMetaKey = '';
+				let pendingCustomTitle = false;
 
 				const hasSecondaryEditor = (): boolean => {
 					for (const g of groups.groups) {
@@ -1098,12 +1102,110 @@ if (isWeb && mainWindow.location.hostname === '127.0.0.1') {
 					return false;
 				};
 
+				const extractRemoteSessionId = (editor: EditorInput): string => {
+					if (editor instanceof WebviewInput && editor.agentSessionResource?.path && editor.agentSessionResource.path.length > 1) {
+						return editor.agentSessionResource.path.replace(/^\/+/, '');
+					}
+					const bound = nativeSessionResource(editor);
+					if (bound?.path && bound.path.length > 1) {
+						return bound.path.replace(/^\/+/, '');
+					}
+					const res = editor.resource;
+					if (res?.scheme === 'openai-codex' && res.authority === 'route' && res.path.startsWith('/local/')) {
+						return res.path.slice('/local/'.length);
+					}
+					return '';
+				};
+
+				const postToHost = async (payload: Record<string, unknown>): Promise<Record<string, unknown> | undefined> => {
+					if (!viewId || !viewPort) { return undefined; }
+					try {
+						// Use text/plain to avoid a CORS preflight round-trip on loopback.
+						const res = await fetch(`http://127.0.0.1:${viewPort}/open-in-host/${viewId}`, {
+							method: 'POST',
+							headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
+							body: JSON.stringify(payload),
+						});
+						if (!res.ok) { return undefined; }
+						return await res.json() as Record<string, unknown>;
+					} catch {
+						return undefined;
+					}
+				};
+
+				const sessionMetaScheduler = this._register(new RunOnceScheduler(() => {
+					if (!primaryAgentEditor || primaryAgentEditor.isDisposed()) {
+						return;
+					}
+					const sessionId = extractRemoteSessionId(primaryAgentEditor) || id || '';
+					const boundRes = nativeSessionResource(primaryAgentEditor)
+						?? (sessionId ? URI.from({ scheme: 'aexus-' + agent, path: '/' + sessionId }) : undefined);
+					const svcTitle = boundRes ? sessions.getSessionTitle?.(boundRes)?.trim() : undefined;
+					const editorTitle = primaryAgentEditor.getName().trim();
+					const label = (svcTitle && !isGenericSessionTitle(svcTitle))
+						? svcTitle
+						: (editorTitle && !isGenericSessionTitle(editorTitle))
+							? editorTitle
+							: '';
+					const custom = pendingCustomTitle;
+					pendingCustomTitle = false;
+					if (!sessionId && !label) {
+						return;
+					}
+					const metaKey = `${sessionId}\0${label}\0${custom ? '1' : '0'}`;
+					if (metaKey === lastSentSessionMetaKey) {
+						return;
+					}
+					lastSentSessionMetaKey = metaKey;
+					void postToHost({
+						kind: 'sessionMeta',
+						engine: agent,
+						folderPath: folder.path,
+						...(sessionId ? { sessionId } : {}),
+						...(label ? { label } : {}),
+						...(custom ? { custom: true } : {}),
+					});
+				}, 150));
+
+				const scheduleSessionMeta = (custom = false) => {
+					if (custom) {
+						pendingCustomTitle = true;
+					}
+					sessionMetaScheduler.schedule();
+				};
+
 				const assignPrimaryEditor = (group: IEditorGroup, editor: EditorInput) => {
+					const changedPrimary = primaryAgentEditor !== editor;
 					primaryAgentEditor = editor;
 					try {
 						group.pinEditor(editor);
 					} catch {
 						// Ignore if editor is not yet attached to group.
+					}
+					if (changedPrimary || !primaryWatchStore.value) {
+						const watch = new DisposableStore();
+						primaryWatchStore.value = watch;
+						watch.add(editor.onDidChangeLabel(() => scheduleSessionMeta(false)));
+						if (sessions.onDidRenameSession) {
+							watch.add(sessions.onDidRenameSession(e => {
+								const curId = extractRemoteSessionId(editor);
+								if (!curId || e.resource.path.replace(/^\/+/, '') === curId) {
+									scheduleSessionMeta(true);
+								}
+							}));
+						}
+						if (sessions.onDidChangeSessionTitle) {
+							watch.add(sessions.onDidChangeSessionTitle(res => {
+								const curId = extractRemoteSessionId(editor);
+								if (!curId || res.path.replace(/^\/+/, '') === curId) {
+									scheduleSessionMeta(false);
+								}
+							}));
+						}
+						if (sessions.onDidChangeSessions) {
+							watch.add(sessions.onDidChangeSessions(() => scheduleSessionMeta(false)));
+						}
+						scheduleSessionMeta(false);
 					}
 				};
 
@@ -1172,18 +1274,6 @@ if (isWeb && mainWindow.location.hostname === '127.0.0.1') {
 						return true;
 					}
 					return Boolean(nativeSessionResource(editor));
-				};
-
-				const extractRemoteSessionId = (editor: EditorInput): string => {
-					const bound = nativeSessionResource(editor);
-					if (bound?.path && bound.path.length > 1) {
-						return bound.path.replace(/^\/+/, '');
-					}
-					const res = editor.resource;
-					if (res?.scheme === 'openai-codex' && res.authority === 'route' && res.path.startsWith('/local/')) {
-						return res.path.slice('/local/'.length);
-					}
-					return '';
 				};
 
 				const extractModelDoc = (model: ITextModel | null | undefined): { readonly content: string; readonly languageId?: string } | undefined => {
@@ -1262,22 +1352,6 @@ if (isWeb && mainWindow.location.hostname === '127.0.0.1') {
 						}
 					}
 					return undefined;
-				};
-
-				const postToHost = async (payload: Record<string, unknown>): Promise<Record<string, unknown> | undefined> => {
-					if (!viewId || !viewPort) { return undefined; }
-					try {
-						// Use text/plain to avoid a CORS preflight round-trip on loopback.
-						const res = await fetch(`http://127.0.0.1:${viewPort}/open-in-host/${viewId}`, {
-							method: 'POST',
-							headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
-							body: JSON.stringify(payload),
-						});
-						if (!res.ok) { return undefined; }
-						return await res.json() as Record<string, unknown>;
-					} catch {
-						return undefined;
-					}
 				};
 
 				const restorePrimaryOnly = async (openedGroup: IEditorGroup, candidate: EditorInput) => {

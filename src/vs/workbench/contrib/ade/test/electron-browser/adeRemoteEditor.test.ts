@@ -1,0 +1,147 @@
+/*---------------------------------------------------------------------------------------------
+ *  Copyright (c) Microsoft Corporation. All rights reserved.
+ *  Licensed under the MIT License. See License.txt in the project root for license information.
+ *--------------------------------------------------------------------------------------------*/
+
+import assert from 'assert';
+import { Emitter, Event } from '../../../../../base/common/event.js';
+import { URI } from '../../../../../base/common/uri.js';
+import { mock } from '../../../../../base/test/common/mock.js';
+import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
+import { IBrowserViewTitleChangeEvent } from '../../../../../platform/browserView/common/browserView.js';
+import { CommandsRegistry, ICommandService } from '../../../../../platform/commands/common/commands.js';
+import { workbenchInstantiationService } from '../../../../test/browser/workbenchTestServices.js';
+import { IBrowserViewModel, IBrowserViewWorkbenchService } from '../../../browserView/common/browserView.js';
+import { IAdeSessionsService } from '../../browser/adeSessionsService.js';
+import {
+	evictAllWarmRemoteViews,
+	parseRemoteBrowserTabTitle,
+	RemoteAgentInput,
+	RemoteAgentSerializer,
+} from '../../electron-browser/adeRemoteEditor.js';
+
+suite('RemoteAgentInput session binding, title sync & serialization', () => {
+	const store = ensureNoDisposablesAreLeakedInTestSuite();
+
+	teardown(() => {
+		evictAllWarmRemoteViews();
+	});
+
+	test('parseRemoteBrowserTabTitle strips workbench chrome and ignores generic/folder titles', () => {
+		assert.strictEqual(
+			parseRemoteBrowserTabTitle('构建高级生命实验室 — AtomLife [SSH: bupt208] — Aexus Code', '/home/djf/develop/CS/AtomLife'),
+			'构建高级生命实验室',
+		);
+		assert.strictEqual(
+			parseRemoteBrowserTabTitle('● 启动GPU工厂圆桌规划 — Lithos — Visual Studio Code', '/home/djf/develop/CS/Lithos'),
+			'启动GPU工厂圆桌规划',
+		);
+		assert.strictEqual(parseRemoteBrowserTabTitle('Codex — AtomLife — Aexus Code', '/home/djf/develop/CS/AtomLife'), undefined);
+		assert.strictEqual(parseRemoteBrowserTabTitle('AtomLife — Aexus Code', '/home/djf/develop/CS/AtomLife'), undefined);
+		assert.strictEqual(parseRemoteBrowserTabTitle('codex Session 01a2b17c — Aexus Code', '/home/djf/develop/CS/Lithos'), undefined);
+		assert.strictEqual(parseRemoteBrowserTabTitle('Aexus Code'), undefined);
+	});
+
+	test('binds provisional remote draft via _aexus.updateRemoteTabSession, syncs onDidChangeTitle fallback, matches bound session, and serializes canonical request', async () => {
+		const inst = workbenchInstantiationService(undefined, store);
+		const onDidChangeSessionTitle = store.add(new Emitter<URI>());
+		const onDidRenameSession = store.add(new Emitter<{ resource: URI; label: string }>());
+		const titles = new Map<string, string>();
+		const externalUpdates: Array<{ resource: string; label: string; custom?: boolean }> = [];
+
+		inst.stub(IAdeSessionsService, {
+			onDidChangeEngines: Event.None,
+			onDidChangeSessions: Event.None,
+			onDidChangeSessionTitle: onDidChangeSessionTitle.event,
+			onDidRenameSession: onDidRenameSession.event,
+			getEngineName: () => 'Codex',
+			getIcon: () => undefined,
+			getSessionTitle: (res: URI) => titles.get(res.toString()),
+			applyExternalTitleUpdate: (res: URI, label: string, custom?: boolean) => {
+				titles.set(res.toString(), label);
+				externalUpdates.push({ resource: res.toString(), label, custom });
+				onDidChangeSessionTitle.fire(res);
+			},
+		});
+
+		const titleEmitter = store.add(new Emitter<IBrowserViewTitleChangeEvent>());
+		const disposeEmitter = store.add(new Emitter<void>());
+		const fakeModel = new class extends mock<IBrowserViewModel>() {
+			override title = 'Codex — AtomLife — Aexus Code';
+			override error = undefined;
+			override onDidChangeTitle = titleEmitter.event;
+			override onWillDispose = disposeEmitter.event;
+			override dispose(): void { disposeEmitter.fire(); }
+		}();
+
+		inst.stub(IBrowserViewWorkbenchService, {
+			createExternalBrowserView: async () => fakeModel,
+		});
+		inst.stub(ICommandService, {
+			executeCommand: async <T>(cmd: string) => {
+				if (cmd === '_aexus.acquireRemoteView') {
+					return 'http://127.0.0.1:41234/?aexusViewId=test' as T;
+				}
+				return undefined as T;
+			},
+		});
+
+		const draftRequest = URI.parse('aexus-native://aexus+bupt208/home/djf/develop/CS/AtomLife?codex');
+		const input = store.add(inst.createInstance(RemoteAgentInput, draftRequest, undefined, undefined, 'draft-atomlife'));
+		assert.strictEqual(input.getName(), 'Codex');
+		assert.strictEqual(input.sessionResource, undefined);
+
+		let labelEvents = 0;
+		store.add(input.onDidChangeLabel(() => labelEvents++));
+
+		// Connect model to verify zero-SSH IBrowserViewModel.onDidChangeTitle fallback works even before bind.
+		await input.getModel();
+		titleEmitter.fire({ title: '临时标题 — AtomLife — Aexus Code' });
+		assert.strictEqual(input.getName(), '临时标题');
+		assert.ok(labelEvents >= 1);
+
+		// Bridge command binds the exact tab by handle without tearing down the live model.
+		const realId = '01a2b165-bd45-7d50-bc16-e901eb86594d';
+		const cmd = CommandsRegistry.getCommand('_aexus.updateRemoteTabSession');
+		assert.ok(cmd, '_aexus.updateRemoteTabSession command must be registered');
+		const updated = inst.invokeFunction(accessor => cmd.handler(accessor, {
+			handle: input.currentHandle,
+			alias: 'bupt208',
+			folderPath: '/home/djf/develop/CS/AtomLife',
+			engine: 'codex',
+			sessionId: realId,
+			label: '构建高级生命实验室',
+			custom: false,
+		}));
+		assert.strictEqual(updated, true);
+		assert.strictEqual((input.sessionResource as URI | undefined)?.toString(), `aexus-codex:/${realId}`);
+		assert.strictEqual(input.effectiveRequest.fragment, realId);
+		assert.strictEqual(input.getName(), '构建高级生命实验室');
+		assert.strictEqual(input.getConnectedModel(), fakeModel, 'Binding must keep live WebContentsView intact');
+		assert.deepStrictEqual(externalUpdates, [{ resource: `aexus-codex:/${realId}`, label: '构建高级生命实验室', custom: false }]);
+
+		// Matching against a canonical RemoteAgentInput for the same session succeeds (prevents duplicate tab).
+		const canonicalInput = store.add(inst.createInstance(
+			RemoteAgentInput,
+			draftRequest.with({ fragment: realId }),
+			URI.parse(`aexus-codex:/${realId}`),
+			'构建高级生命实验室',
+			undefined,
+		));
+		assert.strictEqual(input.matches(canonicalInput), true);
+
+		// Serializer persists canonical bound request + sessionResource + resolved label without draftId.
+		const serializer = new RemoteAgentSerializer();
+		const serializedRaw = serializer.serialize(input);
+		const serialized = JSON.parse(serializedRaw);
+		assert.strictEqual(URI.revive(serialized.request)?.fragment, realId);
+		assert.strictEqual(URI.revive(serialized.session)?.toString(), `aexus-codex:/${realId}`);
+		assert.strictEqual(serialized.label, '构建高级生命实验室');
+		assert.strictEqual(serialized.draftId, undefined);
+
+		const revived = store.add(serializer.deserialize(inst, serializedRaw) as RemoteAgentInput);
+		assert.strictEqual(revived.effectiveRequest.fragment, realId);
+		assert.strictEqual(revived.sessionResource?.toString(), `aexus-codex:/${realId}`);
+		assert.strictEqual(revived.getName(), '构建高级生命实验室');
+	});
+});

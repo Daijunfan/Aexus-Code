@@ -10,7 +10,7 @@ import { IWorkbenchContribution } from '../../../common/contributions.js';
 import { IEditorGroupsService } from '../../../services/editor/common/editorGroupsService.js';
 import { IEditorService } from '../../../services/editor/common/editorService.js';
 import { WebviewInput } from '../../webviewPanel/browser/webviewEditorInput.js';
-import { IAdeSessionsService } from './adeSessionsService.js';
+import { IAdeSessionsService, isGenericSessionTitle } from './adeSessionsService.js';
 
 export const CODEX_EDITOR_VIEW_TYPE = 'chatgpt.conversationEditor';
 export const CLAUDE_PANEL_VIEW_TYPE = 'mainThreadWebview-claudeVSCodePanel';
@@ -108,6 +108,29 @@ export function extractClaudeSessionIdFromState(rawState: string | undefined): s
 	}
 }
 
+export function extractCodexThreadIdFromState(rawState: string | undefined): string | undefined {
+	if (!rawState) {
+		return undefined;
+	}
+	try {
+		const parsed = asRecord(JSON.parse(rawState));
+		if (!parsed) {
+			return undefined;
+		}
+		const thread = asRecord(parsed.thread);
+		const candidate = parsed.threadId
+			?? parsed.threadID
+			?? parsed.conversationId
+			?? parsed.conversationID
+			?? parsed.activeThreadId
+			?? parsed.currentThreadId
+			?? thread?.id;
+		return isUuid(candidate) ? candidate.trim() : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 /**
  * Passive, read-only observer for third-party native agent webview tabs (Codex & Claude).
  *
@@ -170,10 +193,14 @@ export class AdeNativeSessionBinder extends Disposable implements IWorkbenchCont
 			input.agentSessionResource = resource;
 		}
 		const title = this.sessions.getSessionTitle?.(resource);
-		if (title) {
+		if (title && !isGenericSessionTitle(title)) {
 			input.setTitleOverride(title);
+		} else if (!alreadyBound) {
+			input.setTitleOverride(undefined);
+			void this.sessions.refreshSessionTitle?.(resource);
 		}
 		if (!alreadyBound) {
+			this.sessions.notifySessionBound?.(resource);
 			this.sessions.syncTitles?.();
 		}
 	}
@@ -205,6 +232,15 @@ export class AdeNativeSessionBinder extends Disposable implements IWorkbenchCont
 
 	private attachCodex(input: WebviewInput, store: DisposableStore): void {
 		const pendingRequests = new Map<string, number>();
+
+		const bindFromState = (rawState: string | undefined) => {
+			const stateId = extractCodexThreadIdFromState(rawState);
+			if (stateId && !input.agentSessionResource) {
+				this.bindInput(input, URI.from({ scheme: 'aexus-codex', path: '/' + stateId }));
+			}
+		};
+		bindFromState(input.webview.state);
+		store.add(input.webview.onDidUpdateState(state => bindFromState(state)));
 
 		const prunePending = (now: number) => {
 			for (const [key, ts] of pendingRequests) {
@@ -279,7 +315,21 @@ export class AdeNativeSessionBinder extends Disposable implements IWorkbenchCont
 				const thread = asRecord(result?.thread);
 				const threadId = thread?.id ?? result?.threadId;
 				if (isUuid(threadId)) {
-					this.bindInput(input, URI.from({ scheme: 'aexus-codex', path: '/' + threadId.trim() }));
+					const resource = URI.from({ scheme: 'aexus-codex', path: '/' + threadId.trim() });
+					const rawTitle = typeof thread?.name === 'string'
+						? thread.name
+						: typeof thread?.title === 'string'
+							? thread.title
+							: typeof result?.title === 'string'
+								? result.title
+								: typeof result?.name === 'string'
+									? result.name
+									: undefined;
+					const trimmedTitle = rawTitle?.trim();
+					if (trimmedTitle && !isGenericSessionTitle(trimmedTitle)) {
+						this.sessions.applyExternalTitleUpdate?.(resource, trimmedTitle, false);
+					}
+					this.bindInput(input, resource);
 				}
 				return;
 			}

@@ -17,7 +17,7 @@ import { IEditorOpenContext, IEditorSerializer, Verbosity } from '../../../commo
 import { EditorInput } from '../../../common/editor/editorInput.js';
 import { IEditorGroup } from '../../../services/editor/common/editorGroupsService.js';
 import { adeBi } from '../common/adeLocalization.js';
-import { IAdeEngineSession, IAdeSessionsService } from './adeSessionsService.js';
+import { IAdeEngineSession, IAdeSessionsService, isGenericSessionTitle } from './adeSessionsService.js';
 
 // Category and hibernated tabs are lightweight references until selected. The original extension
 // owns the actual conversation, including drafts and the in-flight turn.
@@ -47,7 +47,16 @@ export class AdePageTab extends EditorInput {
 		}
 	}
 
-	override getName() { return this.sessions.getSessionTitle?.(this.session.resource) || this.session.label; }
+	override getName() {
+		const svcTitle = this.sessions.getSessionTitle?.(this.session.resource)?.trim();
+		if (svcTitle && !isGenericSessionTitle(svcTitle)) {
+			return svcTitle;
+		}
+		if (this.session.label && !isGenericSessionTitle(this.session.label)) {
+			return this.session.label;
+		}
+		return svcTitle || this.session.label;
+	}
 	override getTitle(verbosity?: Verbosity): string {
 		const name = this.getName();
 		if (verbosity === Verbosity.LONG || verbosity === Verbosity.MEDIUM) {
@@ -64,7 +73,8 @@ export class AdePageTab extends EditorInput {
 export class AdePageTabSerializer implements IEditorSerializer {
 	canSerialize(input: EditorInput) { return input instanceof AdePageTab; }
 	serialize(input: AdePageTab) {
-		const { resource, projectUri, label, engineId, nativeId, provisional, hibernated } = input.session;
+		const { resource, projectUri, engineId, nativeId, provisional, hibernated } = input.session;
+		const label = input.getName() || input.session.label;
 		return JSON.stringify({ resource, projectUri, label, engineId, nativeId, provisional, hibernated });
 	}
 	deserialize(factory: IInstantiationService, text: string) {

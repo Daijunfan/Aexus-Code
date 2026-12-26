@@ -7,7 +7,7 @@ import { getZoomFactor, onDidChangeZoomLevel } from '../../../../base/browser/br
 import { $, append, Dimension, getWindow } from '../../../../base/browser/dom.js';
 import { CancellationToken } from '../../../../base/common/cancellation.js';
 import { Codicon } from '../../../../base/common/codicons.js';
-import { Disposable, DisposableStore, IReference, ReferenceCollection, toDisposable } from '../../../../base/common/lifecycle.js';
+import { Disposable, DisposableStore, IReference, MutableDisposable, ReferenceCollection, toDisposable } from '../../../../base/common/lifecycle.js';
 import { URI } from '../../../../base/common/uri.js';
 import { generateUuid } from '../../../../base/common/uuid.js';
 import { ILanguageService } from '../../../../editor/common/languages/language.js';
@@ -36,12 +36,60 @@ import { IBrowserViewModel, IBrowserViewWorkbenchService } from '../../browserVi
 import { focusWebContentsViewContainer, WebContentsViewHost } from '../../browserView/electron-browser/webContentsViewHost.js';
 import { markExplicitBuiltInChatFallback } from '../browser/adeNativeEditor.js';
 import { registerWarmRemoteViewEvictor } from '../browser/adeSessionHibernation.js';
-import { IAdeSessionsService, isGroupOnCurrentPage } from '../browser/adeSessionsService.js';
+import { IAdeSessionsService, isGenericSessionTitle, isGroupOnCurrentPage } from '../browser/adeSessionsService.js';
 
 const WARM_REMOTE_VIEW_TTL_MS = 2 * 60 * 1000;
 const MAX_WARM_REMOTE_VIEWS = 2;
 const LIVENESS_CHECK_MIN_INTERVAL_MS = 30 * 1000;
 const MAX_CONSECUTIVE_LIVENESS_FAILURES = 2;
+const SAFE_REMOTE_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{3,127}$/;
+const MAX_REMOTE_TITLE_LENGTH = 200;
+
+export interface IRemoteTabSessionMetaPayload {
+	readonly handle?: string;
+	readonly alias?: string;
+	readonly folderPath?: string;
+	readonly engine?: string;
+	readonly sessionId?: string;
+	readonly label?: string;
+	readonly custom?: boolean;
+}
+
+/**
+ * Extracts a clean session title from an embedded remote workbench's `page-title-updated`
+ * string (e.g. `"● 构建高级生命实验室 — AtomLife [SSH: bupt208] — Aexus Code"` -> `"构建高级生命实验室"`).
+ * Returns `undefined` for generic engine names, folder basenames, or empty/workbench-only titles.
+ */
+export function parseRemoteBrowserTabTitle(rawTitle: string | undefined, folderPath?: string): string | undefined {
+	if (!rawTitle) {
+		return undefined;
+	}
+	let cleaned = rawTitle.replace(/[\r\n]+/g, ' ').trim();
+	if (!cleaned) {
+		return undefined;
+	}
+	cleaned = cleaned.replace(/^[●•*]\s+/, '').trim();
+	const parts = cleaned.split(/\s+[—–-]\s+/).map(p => p.trim()).filter(Boolean);
+	let candidate = cleaned;
+	if (parts.length >= 2) {
+		const tail = parts[parts.length - 1].toLowerCase();
+		if (tail === 'aexus code' || tail === 'visual studio code' || tail === 'code - oss' || tail.startsWith('aexus code ')) {
+			candidate = parts[0];
+		}
+	}
+	candidate = candidate.replace(/\s+\[SSH:[^\]]+\]\s*$/i, '').trim();
+	if (!candidate || candidate.length > MAX_REMOTE_TITLE_LENGTH) {
+		return undefined;
+	}
+	const folderBase = folderPath ? folderPath.replace(/\/+$/, '').split('/').filter(Boolean).pop() : undefined;
+	if (folderBase && candidate.toLowerCase() === folderBase.toLowerCase()) {
+		return undefined;
+	}
+	if (isGenericSessionTitle(candidate)) {
+		return undefined;
+	}
+	return candidate;
+}
 
 // Mode switches recreate editor inputs. Share the live page and SSH lease
 // between references to the same tab, including its inactive working set.
@@ -57,21 +105,49 @@ class RemoteAgentView extends Disposable {
 	private modelStore = this._register(new DisposableStore());
 	private activeOwner?: { releaseSharedModel(): void };
 	private onDidInvalidateCallbacks = new Set<() => void>();
+	private onDidChangeTitleCallbacks = new Set<(title: string) => void>();
+	private effectiveRequest: URI;
 
 	constructor(
 		private readonly request: URI,
 		@IBrowserViewWorkbenchService private readonly browser: IBrowserViewWorkbenchService,
 		@ICommandService private readonly commands: ICommandService,
-	) { super(); }
+	) {
+		super();
+		this.effectiveRequest = request;
+	}
+
+	get currentHandle(): string {
+		return this.handle;
+	}
+
+	get currentTitle(): string | undefined {
+		return this.resolvedModel?.title;
+	}
+
+	setEffectiveRequest(nextRequest: URI): void {
+		this.effectiveRequest = nextRequest;
+	}
 
 	onDidInvalidate(callback: () => void) {
 		this.onDidInvalidateCallbacks.add(callback);
 		return toDisposable(() => this.onDidInvalidateCallbacks.delete(callback));
 	}
 
+	onDidChangeTitle(callback: (title: string) => void) {
+		this.onDidChangeTitleCallbacks.add(callback);
+		return toDisposable(() => this.onDidChangeTitleCallbacks.delete(callback));
+	}
+
 	private fireDidInvalidate(): void {
 		for (const cb of [...this.onDidInvalidateCallbacks]) {
 			cb();
+		}
+	}
+
+	private fireDidChangeTitle(title: string): void {
+		for (const cb of [...this.onDidChangeTitleCallbacks]) {
+			cb(title);
 		}
 	}
 
@@ -203,6 +279,12 @@ class RemoteAgentView extends Disposable {
 					this.fireDidInvalidate();
 				}
 			}));
+			if (model.onDidChangeTitle) {
+				this.modelStore.add(model.onDidChangeTitle(e => this.fireDidChangeTitle(e.title)));
+			}
+			if (model.title) {
+				this.fireDidChangeTitle(model.title);
+			}
 			return model;
 		}).catch(error => { this.resetConnection(); throw error; });
 	}
@@ -227,9 +309,10 @@ class RemoteAgentView extends Disposable {
 			throw new Error(localize('noRemote', "Remote workspace unavailable."));
 		}
 		const url = new URL(endpoint);
-		url.searchParams.set('folder', this.request.path);
-		url.searchParams.set('aexusSession', this.request.query);
-		if (this.request.fragment) { url.searchParams.set('conversation', this.request.fragment); }
+		const req = this.effectiveRequest;
+		url.searchParams.set('folder', req.path);
+		url.searchParams.set('aexusSession', req.query);
+		if (req.fragment) { url.searchParams.set('conversation', req.fragment); }
 		if (this._store.isDisposed || handle !== this.handle) { throw new Error('Closed remote session'); }
 		const created = await this.browser.createExternalBrowserView(url.href, undefined, undefined, {
 			session: { scope: BrowserViewStorageScope.Workspace, affinity: 'aexus-remote-agent' },
@@ -299,55 +382,171 @@ function clearRemoteHostPrewarm(alias: string): void {
 	if (key) { prewarmedRemoteHosts.delete(key); }
 }
 
+const liveRemoteInputs = new Set<RemoteAgentInput>();
+
 export class RemoteAgentInput extends EditorInput {
 	static readonly ID = 'workbench.input.adeRemote';
 	override readonly typeId = RemoteAgentInput.ID;
 	private readonly viewKey: string;
 	private readonly view;
+	private readonly sessionListeners = this._register(new MutableDisposable<DisposableStore>());
+	private _boundRequest: URI;
+	private _sessionResource: URI | undefined;
+	private _label: string | undefined;
+	private _liveTitle: string | undefined;
 	get draftCreated(): number { return this.view.object.created; }
+	get currentHandle(): string { return this.view.object.currentHandle; }
+	get effectiveRequest(): URI { return this._boundRequest; }
+	get sessionResource(): URI | undefined { return this._sessionResource; }
+	get label(): string | undefined { return this._label; }
 	readonly resource: URI;
 
 	constructor(
 		readonly request: URI,
-		readonly sessionResource: URI | undefined,
-		readonly label: string | undefined,
+		sessionResource: URI | undefined,
+		label: string | undefined,
 		draftId: string | undefined,
 		@IAdeSessionsService private readonly sessions: IAdeSessionsService,
 		@IInstantiationService private readonly instantiation: IInstantiationService,
 	) {
 		super();
+		this._boundRequest = request;
+		this._sessionResource = sessionResource ?? (request.fragment ? URI.from({ scheme: 'aexus-' + request.query, path: '/' + request.fragment }) : undefined);
+		this._label = label;
 		this.resource = request.fragment ? request : request.with({ fragment: draftId || generateUuid() });
 		this.viewKey = (request.fragment ? 'session:' : 'draft:') + this.resource.toString();
 		this.view = this._register(this.retainForModeSwitch());
+		liveRemoteInputs.add(this);
 		// Claim any parked warm reference now that this live editor owns a reference.
 		evictWarmRemoteView(this.viewKey);
-		if (sessions.onDidRenameSession && sessionResource) {
-			this._register(sessions.onDidRenameSession(e => {
-				if (e.resource.toString() === sessionResource.toString()) { this._onDidChangeLabel.fire(); }
+		this.attachSessionListeners();
+		this._register(this.view.object.onDidChangeTitle(title => this.handleBrowserTitleChange(title)));
+		if (this.view.object.currentTitle) {
+			this.handleBrowserTitleChange(this.view.object.currentTitle);
+		}
+		if (this._sessionResource && isGenericSessionTitle(this.getName())) {
+			void this.sessions.refreshSessionTitle?.(this._sessionResource);
+		}
+	}
+
+	private attachSessionListeners(): void {
+		const res = this._sessionResource;
+		if (!res) {
+			this.sessionListeners.clear();
+			return;
+		}
+		const targetKey = res.toString();
+		const store = new DisposableStore();
+		this.sessionListeners.value = store;
+		if (this.sessions.onDidRenameSession) {
+			store.add(this.sessions.onDidRenameSession(e => {
+				if (e.resource.toString() === targetKey) {
+					this._onDidChangeLabel.fire();
+				}
 			}));
 		}
-		if (sessions.onDidChangeSessionTitle && sessionResource) {
-			this._register(sessions.onDidChangeSessionTitle(resource => {
-				if (resource.toString() === sessionResource.toString()) { this._onDidChangeLabel.fire(); }
+		if (this.sessions.onDidChangeSessionTitle) {
+			store.add(this.sessions.onDidChangeSessionTitle(resource => {
+				if (resource.toString() === targetKey) {
+					this._onDidChangeLabel.fire();
+				}
 			}));
 		}
 	}
 
+	private handleBrowserTitleChange(rawTitle: string): void {
+		const parsed = parseRemoteBrowserTabTitle(rawTitle, this.request.path);
+		if (!parsed) {
+			return;
+		}
+		const svcTitle = this._sessionResource ? this.sessions.getSessionTitle?.(this._sessionResource) : undefined;
+		if (svcTitle && !isGenericSessionTitle(svcTitle)) {
+			return;
+		}
+		if (this._liveTitle !== parsed) {
+			this._liveTitle = parsed;
+			this._onDidChangeLabel.fire();
+		}
+		if (this._sessionResource) {
+			this.sessions.applyExternalTitleUpdate?.(this._sessionResource, parsed, false);
+		}
+	}
+
+	applyRemoteSessionMeta(meta: { readonly sessionId?: string; readonly label?: string; readonly custom?: boolean }): void {
+		if (this.isDisposed()) {
+			return;
+		}
+		let changed = false;
+		const rawId = typeof meta.sessionId === 'string' ? meta.sessionId.trim() : '';
+		if (rawId && SAFE_REMOTE_SESSION_ID_RE.test(rawId)) {
+			const nextRequest = this.request.with({ fragment: rawId });
+			const nextSessionRes = URI.from({ scheme: 'aexus-' + this.request.query, path: '/' + rawId });
+			if (this._boundRequest.fragment !== rawId || this._sessionResource?.toString() !== nextSessionRes.toString()) {
+				this._boundRequest = nextRequest;
+				this._sessionResource = nextSessionRes;
+				this.view.object.setEffectiveRequest(nextRequest);
+				this.attachSessionListeners();
+				changed = true;
+			}
+		}
+		const rawLabel = typeof meta.label === 'string' ? meta.label.replace(/[\r\n]+/g, ' ').trim().slice(0, MAX_REMOTE_TITLE_LENGTH) : '';
+		if (rawLabel && (meta.custom || !isGenericSessionTitle(rawLabel))) {
+			if (this._liveTitle !== rawLabel) {
+				this._liveTitle = rawLabel;
+				changed = true;
+			}
+			if (this._sessionResource) {
+				this.sessions.applyExternalTitleUpdate?.(this._sessionResource, rawLabel, Boolean(meta.custom));
+			}
+		} else if (this._sessionResource) {
+			const cached = this.sessions.getSessionTitle?.(this._sessionResource);
+			if (!cached || isGenericSessionTitle(cached)) {
+				void this.sessions.refreshSessionTitle?.(this._sessionResource);
+			}
+		}
+		if (changed) {
+			this._onDidChangeLabel.fire();
+		}
+	}
+
+	notifySessionTitleChanged(): void {
+		if (!this.isDisposed()) {
+			this._onDidChangeLabel.fire();
+		}
+	}
+
 	override dispose(): void {
+		liveRemoteInputs.delete(this);
 		if (this.view.object.getConnectedModel()) {
 			// Park a short-lived warm reference before releasing this tab's reference so
 			// closing and reopening a remote session reattaches instantly without cold boot.
-			parkWarmRemoteView(this.viewKey, this.request, this.instantiation);
+			parkWarmRemoteView(this.viewKey, this._boundRequest, this.instantiation);
 		}
 		super.dispose();
 	}
 
 	override matches(other: EditorInput): boolean {
-		return other instanceof RemoteAgentInput && this.viewKey === other.viewKey;
+		if (!(other instanceof RemoteAgentInput)) {
+			return false;
+		}
+		if (this.viewKey === other.viewKey) {
+			return true;
+		}
+		return Boolean(this._sessionResource && other._sessionResource && this._sessionResource.toString() === other._sessionResource.toString());
 	}
 
 	override getName(): string {
-		return (this.sessionResource && this.sessions.getSessionTitle?.(this.sessionResource)) || this.label || this.sessions.getEngineName('aexus-' + this.request.query);
+		const svcTitle = this._sessionResource ? this.sessions.getSessionTitle?.(this._sessionResource)?.trim() : undefined;
+		if (svcTitle && !isGenericSessionTitle(svcTitle)) {
+			return svcTitle;
+		}
+		if (this._liveTitle && !isGenericSessionTitle(this._liveTitle)) {
+			return this._liveTitle;
+		}
+		if (this._label && !isGenericSessionTitle(this._label)) {
+			return this._label;
+		}
+		return svcTitle || this.sessions.getEngineName('aexus-' + this.request.query);
 	}
 
 	override getDescription(): string { return this.request.authority.slice('aexus+'.length); }
@@ -773,10 +972,18 @@ export class RemoteAgentPane extends EditorPane {
 	}
 }
 
-class RemoteAgentSerializer implements IEditorSerializer {
+export class RemoteAgentSerializer implements IEditorSerializer {
 	canSerialize(input: EditorInput): boolean { return input instanceof RemoteAgentInput; }
 	serialize(input: RemoteAgentInput): string {
-		return JSON.stringify({ request: input.request, session: input.sessionResource, label: input.label, draftId: input.request.fragment ? undefined : input.resource.fragment });
+		const effectiveRequest = input.effectiveRequest;
+		const currentName = input.getName();
+		const serializedLabel = !isGenericSessionTitle(currentName) ? currentName : input.label;
+		return JSON.stringify({
+			request: effectiveRequest,
+			session: input.sessionResource,
+			label: serializedLabel,
+			draftId: effectiveRequest.fragment ? undefined : input.resource.fragment,
+		});
 	}
 	deserialize(instantiation: IInstantiationService, value: string): EditorInput | undefined {
 		const data = JSON.parse(value);
@@ -819,7 +1026,7 @@ CommandsRegistry.registerCommand('_aexus.openRemoteTab', async (accessor, reques
 	const editors = accessor.get(IEditorService);
 	const groups = accessor.get(IEditorGroupsService);
 	const matchesRemote = (e: EditorInput): e is RemoteAgentInput => e instanceof RemoteAgentInput
-		&& (session ? e.sessionResource?.toString() === session.toString() : !!request.fragment && e.request.toString() === request.toString());
+		&& (session ? e.sessionResource?.toString() === session.toString() : !!request.fragment && (e.effectiveRequest.toString() === request.toString() || e.request.toString() === request.toString()));
 	for (const group of groups.groups) {
 		if (!isGroupOnCurrentPage(group)) { continue; }
 		const previous = group.editors.find(matchesRemote);
@@ -830,6 +1037,25 @@ CommandsRegistry.registerCommand('_aexus.openRemoteTab', async (accessor, reques
 	}
 	const input = accessor.get(IInstantiationService).createInstance(RemoteAgentInput, request, session, label, undefined);
 	await editors.openEditor(input, { pinned: true });
+});
+
+CommandsRegistry.registerCommand('_aexus.updateRemoteTabSession', (_accessor, payload?: IRemoteTabSessionMetaPayload) => {
+	if (!payload || typeof payload.handle !== 'string' || !payload.handle.trim()) {
+		return false;
+	}
+	const handle = payload.handle.trim();
+	const aliasLower = typeof payload.alias === 'string' ? payload.alias.trim().toLowerCase() : '';
+	for (const input of liveRemoteInputs) {
+		if (input.isDisposed() || input.currentHandle !== handle) {
+			continue;
+		}
+		if (aliasLower && input.getDescription().toLowerCase() !== aliasLower) {
+			continue;
+		}
+		input.applyRemoteSessionMeta(payload);
+		return true;
+	}
+	return false;
 });
 
 CommandsRegistry.registerCommand('_aexus.openRemoteFileInHost', async (
