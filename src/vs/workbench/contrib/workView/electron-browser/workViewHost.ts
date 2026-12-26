@@ -125,7 +125,6 @@ export class WorkViewHost extends Disposable {
 				this.downloadError.value = toDisposable(() => notification.close());
 			}
 		}));
-		void this.start();
 	}
 
 	private get closing(): boolean { return this._store.isDisposed || this.lifecycle.willShutdown; }

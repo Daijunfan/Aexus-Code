@@ -159,7 +159,60 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		return res;
 	});
 
-	const rawStoredRecords = context.globalState.get<Record<string, RecordEntry>>('nativeSessions', {});
+	const sessionsStorageDir = context.globalStorageUri?.fsPath?.trim() || undefined;
+	const sessionsStorageFile = sessionsStorageDir ? path.join(sessionsStorageDir, 'native-sessions-v1.json') : undefined;
+	let storageTmpSeq = 0;
+	const writeSessionsFileAtomic = async (filePath: string, snapshotJson: string): Promise<void> => {
+		const dir = path.dirname(filePath);
+		await fs.mkdir(dir, { recursive: true });
+		const tmpPath = `${filePath}.tmp.${process.pid}.${++storageTmpSeq}`;
+		try {
+			await fs.writeFile(tmpPath, snapshotJson, { encoding: 'utf8', mode: 0o600 });
+			await fs.rename(tmpPath, filePath);
+		} catch (error) {
+			await fs.unlink(tmpPath).catch(() => undefined);
+			throw error;
+		}
+	};
+	const clearLegacyNativeSessionsGlobalState = async (): Promise<boolean> => {
+		try {
+			await context.globalState.update('nativeSessions', undefined);
+			return true;
+		} catch {
+			return false;
+		}
+	};
+
+	let rawStoredRecords: Record<string, RecordEntry> = {};
+	let loadedFromFile = false;
+	let needsLegacyMigration = false;
+	const legacyStored = context.globalState.get<Record<string, RecordEntry> | undefined>('nativeSessions');
+	let hasLegacyGlobalState = legacyStored !== undefined;
+	if (sessionsStorageFile) {
+		try {
+			const rawText = await fs.readFile(sessionsStorageFile, 'utf8');
+			const parsed = JSON.parse(rawText) as unknown;
+			if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+				rawStoredRecords = parsed as Record<string, RecordEntry>;
+				loadedFromFile = true;
+			}
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+				console.warn('[aexus-agents] failed to read native-sessions-v1.json:', error);
+			}
+		}
+	}
+	if (!loadedFromFile) {
+		if (legacyStored && typeof legacyStored === 'object' && !Array.isArray(legacyStored)) {
+			rawStoredRecords = legacyStored;
+			if (sessionsStorageFile && Object.keys(legacyStored).length > 0) {
+				needsLegacyMigration = true;
+			}
+		}
+	} else if (hasLegacyGlobalState) {
+		hasLegacyGlobalState = false;
+		void clearLegacyNativeSessionsGlobalState();
+	}
 	const records = new Map<string, RecordEntry>();
 	const secretaryCwd = context.globalStorageUri && path.join(context.globalStorageUri.fsPath, 'secretary');
 	const restoreSecretary = (record: RecordEntry) => {
@@ -473,7 +526,18 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		if (snapshotJson === lastSavedStateJson) {
 			return;
 		}
-		await context.globalState.update('nativeSessions', serialized);
+		if (sessionsStorageFile) {
+			await writeSessionsFileAtomic(sessionsStorageFile, snapshotJson);
+			if (hasLegacyGlobalState) {
+				hasLegacyGlobalState = false;
+				const cleared = await clearLegacyNativeSessionsGlobalState();
+				if (!cleared) {
+					hasLegacyGlobalState = true;
+				}
+			}
+		} else {
+			await context.globalState.update('nativeSessions', serialized);
+		}
 		lastSavedStateJson = snapshotJson;
 	};
 
@@ -586,6 +650,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		}
 		await Promise.allSettled([inFlightStateWrite, inFlightCapsWrite]);
 	};
+	if (needsLegacyMigration) {
+		await pumpStateWrite();
+	}
 	flushPendingExtensionSaves = flushAllPendingSaves;
 	context.subscriptions.push({
 		dispose: () => {

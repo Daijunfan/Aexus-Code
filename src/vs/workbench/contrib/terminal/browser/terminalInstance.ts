@@ -21,6 +21,7 @@ import { Disposable, DisposableMap, DisposableStore, IDisposable, ImmortalRefere
 import { Schemas } from '../../../../base/common/network.js';
 import * as path from '../../../../base/common/path.js';
 import { OS, OperatingSystem, isMacintosh, isWindows } from '../../../../base/common/platform.js';
+import { resolveTerminalOsIconKind } from './terminalOsIcon.js';
 import { ScrollbarVisibility } from '../../../../base/common/scrollable.js';
 import { URI } from '../../../../base/common/uri.js';
 import { TabFocus } from '../../../../editor/browser/config/tabFocus.js';
@@ -2044,8 +2045,11 @@ export class TerminalInstance extends Disposable implements ITerminalInstance {
 		if (this.isTitleSetByProcess) {
 			this._setTitle(title, TitleEventSource.Sequence);
 		} else if (this._sequence !== title) {
+			const previousOsIcon = resolveTerminalOsIconKind(this);
 			this._sequence = title;
-			this._onIconChanged.fire({ instance: this, userInitiated: false });
+			if (resolveTerminalOsIconKind(this) !== previousOsIcon) {
+				this._onIconChanged.fire({ instance: this, userInitiated: false });
+			}
 		}
 		// Agent CLIs run as `node`, so the OSC title is our only cross-platform signal.
 		for (const [shellType, pattern] of agentCliTitlePatterns) {

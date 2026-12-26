@@ -283,7 +283,9 @@ export class ExtHostWorkspace implements ExtHostWorkspaceShape, IExtHostWorkspac
 	// --- workspace ---
 
 	$acceptCodingAgentProject(project: UriComponents | undefined, extensionId?: string): void {
-		const resource = URI.revive(project);
+		const rawResource = URI.revive(project);
+		// Local-FS coding agent extensions cannot operate on non-file URIs (e.g. aexus-ssh://).
+		const resource = rawResource && rawResource.scheme === Schemas.file ? rawResource : undefined;
 		const key = extensionId?.toLowerCase();
 		const previous = key ? this._codingAgentProjects.get(key) : this._codingAgentProject;
 		if (previous?.toString() === resource?.toString()) {
@@ -305,7 +307,7 @@ export class ExtHostWorkspace implements ExtHostWorkspaceShape, IExtHostWorkspac
 		}
 		const key = extension.identifier.value.toLowerCase();
 		const project = this._codingAgentProjects.has(key) ? this._codingAgentProjects.get(key) : this._codingAgentProject;
-		if (!project) { return undefined; }
+		if (!project || project.scheme !== Schemas.file) { return undefined; }
 		const source = this.getWorkspaceFolder(project);
 		if (!source) {
 			return undefined;

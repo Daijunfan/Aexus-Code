@@ -142,17 +142,15 @@ export async function reconcileIdeWorkspaceWithCatalog(options: IReconcileIdeWor
 				continue;
 			}
 			const alreadyInWorkspace = currentFolders.some(folder => uriIdentity.extUri.isEqual(folder.uri, project.uri));
-			if (!alreadyInWorkspace) {
-				if (project.uri.scheme === Schemas.file) {
-					if (fileService) {
-						const exists = await fileService.exists(project.uri).catch(() => false);
-						if (!exists) {
-							continue;
-						}
+			if (project.uri.scheme === Schemas.file) {
+				if (fileService) {
+					const exists = await fileService.exists(project.uri).catch(() => false);
+					if (!exists) {
+						continue;
 					}
-				} else if (project.uri.scheme !== AEXUS_SSH_SCHEME && project.uri.scheme !== Schemas.vscodeRemote) {
-					continue;
 				}
+			} else if (!alreadyInWorkspace && project.uri.scheme !== AEXUS_SSH_SCHEME && project.uri.scheme !== Schemas.vscodeRemote) {
+				continue;
 			}
 			const entry = { uri: project.uri, name: project.name };
 			desiredUris.set(key, entry);

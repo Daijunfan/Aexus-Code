@@ -6,6 +6,7 @@
 import assert from 'assert';
 import { decodeBase64 } from '../../../../../base/common/buffer.js';
 import { Emitter, Event } from '../../../../../base/common/event.js';
+import { isWindows } from '../../../../../base/common/platform.js';
 import { URI } from '../../../../../base/common/uri.js';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
 import { IAdeCloudHost, IAdeCloudHostBackendService, resolveAdeOsIconKind } from '../../../../../platform/ade/common/adeCloudHosts.js';
@@ -175,9 +176,19 @@ suite('Project terminal targets', () => {
 
 		assert.strictEqual(fromRawIp.hostLabel, 'kali-Linux1');
 		assert.strictEqual(resolveAdeOsIconKind({ os: fromRawIp.hostOs, distribution: fromRawIp.hostDistribution }), 'kali');
+		const expectedMuxArgs = isWindows ? [] : [
+			'-o', 'ControlPath=/tmp/aexus-tty-%r@%h:%p',
+			'-o', 'ControlMaster=auto',
+			'-o', 'ControlPersist=300s',
+			'-o', 'ServerAliveInterval=15',
+			'-o', 'ServerAliveCountMax=3',
+			'-o', 'ClearAllForwardings=yes',
+		];
+		assert.strictEqual(fromRawIp.ignoreShellIntegration, true);
 		assert.deepStrictEqual(fromRawIp.args, [
 			'-F',
 			'/tmp/aexus-effective-ssh.conf',
+			...expectedMuxArgs,
 			'-t',
 			'--',
 			'kali-Linux1',
@@ -185,9 +196,11 @@ suite('Project terminal targets', () => {
 		]);
 
 		assert.strictEqual(fromHostId.hostLabel, 'kali-Linux1');
+		assert.strictEqual(fromHostId.ignoreShellIntegration, true);
 		assert.deepStrictEqual(fromHostId.args, [
 			'-F',
 			'/tmp/aexus-effective-ssh.conf',
+			...expectedMuxArgs,
 			'-t',
 			'--',
 			'kali-Linux1',

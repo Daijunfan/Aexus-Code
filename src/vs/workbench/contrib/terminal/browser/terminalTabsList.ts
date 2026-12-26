@@ -28,7 +28,7 @@ import Severity from '../../../../base/common/severity.js';
 import { Disposable, DisposableStore, dispose, IDisposable, toDisposable } from '../../../../base/common/lifecycle.js';
 import { IListDragAndDrop, IListDragOverReaction, IListRenderer, ListDragOverEffectPosition, ListDragOverEffectType } from '../../../../base/browser/ui/list/list.js';
 import { DataTransfers, IDragAndDropData } from '../../../../base/browser/dnd.js';
-import { disposableTimeout } from '../../../../base/common/async.js';
+import { disposableTimeout, RunOnceScheduler } from '../../../../base/common/async.js';
 import { ElementsDragAndDropData, ListViewTargetSector, NativeDragAndDropData } from '../../../../base/browser/ui/list/listView.js';
 import { URI } from '../../../../base/common/uri.js';
 import { getColorClass, getIconId, getUriClasses } from './terminalIcon.js';
@@ -76,6 +76,9 @@ export class TerminalTabList extends WorkbenchList<ITerminalInstance> {
 	private _hasActionBar: boolean = true;
 	get hasActionBar(): boolean { return this._hasActionBar; }
 
+	private readonly _refreshScheduler: RunOnceScheduler;
+	private _pendingCancelEditing = false;
+
 	constructor(
 		container: HTMLElement,
 		@IContextKeyService contextKeyService: IContextKeyService,
@@ -120,10 +123,16 @@ export class TerminalTabList extends WorkbenchList<ITerminalInstance> {
 			instantiationService,
 		);
 
+		this._refreshScheduler = this.disposables.add(new RunOnceScheduler(() => {
+			const cancelEditing = this._pendingCancelEditing;
+			this._pendingCancelEditing = false;
+			this._doRefresh(cancelEditing);
+		}, 50));
+
 		const instanceDisposables: IDisposable[] = [
-			this._terminalGroupService.onDidChangeInstances(() => this.refresh()),
-			this._terminalGroupService.onDidChangeGroups(() => this.refresh()),
-			this._terminalGroupService.onDidShow(() => this.refresh()),
+			this._terminalGroupService.onDidChangeInstances(() => this.refresh(true, true)),
+			this._terminalGroupService.onDidChangeGroups(() => this.refresh(true, true)),
+			this._terminalGroupService.onDidShow(() => this.refresh(true, true)),
 			this._terminalGroupService.onDidChangeInstanceCapability(() => this.refresh()),
 			this._terminalService.onAnyInstanceTitleChange(() => this.refresh()),
 			this._terminalService.onAnyInstanceIconChange(() => this.refresh()),
@@ -137,9 +146,9 @@ export class TerminalTabList extends WorkbenchList<ITerminalInstance> {
 					this.setSelection([i]);
 					this.reveal(i);
 				}
-				this.refresh();
+				this.refresh(true, true);
 			}),
-			this._storageService.onDidChangeValue(StorageScope.APPLICATION, TerminalStorageKeys.TabsShowDetailed, this.disposables)(() => this.refresh()),
+			this._storageService.onDidChangeValue(StorageScope.APPLICATION, TerminalStorageKeys.TabsShowDetailed, this.disposables)(() => this.refresh(true, true)),
 		];
 
 		// Dispose of instance listeners on shutdown to avoid extra work and so tabs don't disappear
@@ -221,14 +230,25 @@ export class TerminalTabList extends WorkbenchList<ITerminalInstance> {
 			this._decorationsProvider = this.disposables.add(instantiationService.createInstance(TabDecorationsProvider));
 			this.disposables.add(decorationsService.registerDecorationsProvider(this._decorationsProvider));
 		}
-		this.refresh();
+		this.refresh(true, true);
 	}
 
 	private _getFocusMode(): 'singleClick' | 'doubleClick' {
 		return this._configurationService.getValue<'singleClick' | 'doubleClick'>(TerminalSettingId.TabsFocusMode);
 	}
 
-	refresh(cancelEditing: boolean = true): void {
+	refresh(cancelEditing: boolean = true, immediate: boolean = false): void {
+		if (immediate) {
+			this._refreshScheduler.cancel();
+			this._pendingCancelEditing = false;
+			this._doRefresh(cancelEditing);
+			return;
+		}
+		this._pendingCancelEditing = this._pendingCancelEditing || cancelEditing;
+		this._refreshScheduler.schedule();
+	}
+
+	private _doRefresh(cancelEditing: boolean): void {
 		if (cancelEditing && this._terminalEditingService.isEditable(undefined)) {
 			this.domFocus();
 		}

@@ -794,4 +794,50 @@ test('native attach, persistence and resume', async t => {
 		assert.equal(await belongsToProject(cwd, project.fsPath, token, target), true);
 		assert.equal(await belongsToProject(cwd, project.fsPath.slice(0, -1), token, target), false);
 	});
+
+	await t.test('persists nativeSessions atomically to globalStorageUri and migrates legacy globalState once', async t => {
+		const storageDir = await mkdtemp(path.join(home, 'ext-storage-'));
+		t.after(() => rm(storageDir, { recursive: true, force: true }));
+		const storageFile = path.join(storageDir, 'native-sessions-v1.json');
+		const legacyEntry = { id: 'legacy-1', engine: 'opencode', cwd: project.fsPath, label: 'Migrated Session', created: 1, updated: 2, provisional: false };
+		const globalUpdates: Array<[string, unknown]> = [];
+		const state = new Map<string, unknown>([
+			['runtimeCapsCache', { antigravity: { models: [{}], thinkingLevelsByModel: { model: ['high'] } } }],
+			['nativeSessions', { 'opencode:legacy-1': legacyEntry }],
+		]);
+		const context = {
+			extensionUri: URI.file(src),
+			globalStorageUri: URI.file(storageDir),
+			subscriptions: [] as { dispose(): void }[],
+			globalState: {
+				get: (key: string, fallback?: unknown) => state.has(key) ? state.get(key) : fallback,
+				update: async (key: string, data: unknown) => {
+					globalUpdates.push([key, data]);
+					if (data === undefined) { state.delete(key); }
+					else { state.set(key, JSON.parse(JSON.stringify(data))); }
+				},
+			},
+		};
+
+		// First activation migrates legacy globalState -> native-sessions-v1.json and clears legacy key.
+		await activate(context);
+		assert.equal(state.has('nativeSessions'), false, 'Legacy globalState nativeSessions should be cleared after migration');
+		assert.deepEqual(globalUpdates.filter(([k]) => k === 'nativeSessions'), [['nativeSessions', undefined]]);
+		const migratedOnDisk = JSON.parse(await readFile(storageFile, 'utf8')) as Record<string, { label: string }>;
+		assert.equal(migratedOnDisk['opencode:legacy-1']?.label, 'Migrated Session');
+
+		// Creating a new session persists ONLY to native-sessions-v1.json (zero globalState nativeSessions writes!).
+		globalUpdates.length = 0;
+		const created = await commands.get('aexus.agentEngines.create')('aexus-opencode', project);
+		assert.equal(globalUpdates.filter(([k]) => k === 'nativeSessions').length, 0);
+		const updatedOnDisk = JSON.parse(await readFile(storageFile, 'utf8')) as Record<string, { id: string }>;
+		assert.ok(updatedOnDisk['opencode:legacy-1']);
+		assert.ok(updatedOnDisk['opencode:' + created.nativeId]);
+
+		// Re-activating with empty globalState restores both sessions directly from native-sessions-v1.json.
+		await activate(context);
+		const catalog = await commands.get('aexus.agentEngines.catalog')() as Array<{ nativeId: string }>;
+		assert.ok(catalog.some(item => item.nativeId === 'legacy-1'));
+		assert.ok(catalog.some(item => item.nativeId === created.nativeId));
+	});
 });

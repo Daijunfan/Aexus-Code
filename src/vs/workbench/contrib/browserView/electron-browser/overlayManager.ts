@@ -4,7 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { Disposable } from '../../../../base/common/lifecycle.js';
-import { Event, MicrotaskEmitter } from '../../../../base/common/event.js';
+import { Emitter, Event } from '../../../../base/common/event.js';
 import { createDecorator } from '../../../../platform/instantiation/common/instantiation.js';
 import { getDomNodePagePosition, IDomNodePagePosition } from '../../../../base/browser/dom.js';
 import { CodeWindow } from '../../../../base/browser/window.js';
@@ -80,7 +80,20 @@ export interface IBrowserOverlayManager {
 export class BrowserOverlayManager extends Disposable implements IBrowserOverlayManager {
 	declare readonly _serviceBrand: undefined;
 
-	private readonly _onDidChangeOverlayState = this._register(new MicrotaskEmitter<void>({
+	private static readonly _sharedByWindow = new WeakMap<CodeWindow, BrowserOverlayManager>();
+
+	static forWindow(targetWindow: CodeWindow): BrowserOverlayManager {
+		let shared = BrowserOverlayManager._sharedByWindow.get(targetWindow);
+		if (!shared || shared._store.isDisposed) {
+			shared = new BrowserOverlayManager(targetWindow);
+			BrowserOverlayManager._sharedByWindow.set(targetWindow, shared);
+		}
+		return shared;
+	}
+
+	private _pendingEmitRaf: number | undefined;
+
+	private readonly _onDidChangeOverlayState = this._register(new Emitter<void>({
 		onWillAddFirstListener: () => {
 			// Start observing the document for structural changes
 			this._observerIsConnected = true;
@@ -93,14 +106,31 @@ export class BrowserOverlayManager extends Disposable implements IBrowserOverlay
 		onDidRemoveLastListener: () => {
 			// Stop observing when no listeners are present
 			this._observerIsConnected = false;
+			this._cancelPendingEmit();
 			this._structuralObserver.disconnect();
 			this.stopTrackingElements();
 		},
-
-		// Must be passed to prevent duplicate emits
-		merge: () => { }
 	}));
 	readonly onDidChangeOverlayState = this._onDidChangeOverlayState.event;
+
+	private _cancelPendingEmit(): void {
+		if (this._pendingEmitRaf !== undefined) {
+			this.targetWindow.cancelAnimationFrame(this._pendingEmitRaf);
+			this._pendingEmitRaf = undefined;
+		}
+	}
+
+	private _scheduleEmit(): void {
+		if (this._pendingEmitRaf !== undefined || !this._observerIsConnected || this._store.isDisposed) {
+			return;
+		}
+		this._pendingEmitRaf = this.targetWindow.requestAnimationFrame(() => {
+			this._pendingEmitRaf = undefined;
+			if (this._observerIsConnected && !this._store.isDisposed) {
+				this._onDidChangeOverlayState.fire();
+			}
+		});
+	}
 
 	private readonly _overlayCollections = new Map<string, { type: BrowserOverlayType; collection: HTMLCollectionOf<Element> }>();
 	private _overlayRectangles = new WeakMap<HTMLElement, IDomNodePagePosition>();
@@ -208,7 +238,7 @@ export class BrowserOverlayManager extends Disposable implements IBrowserOverlay
 				const observer = new this.targetWindow.MutationObserver(() => {
 					// Clear element cache when shadow root structure changes
 					this._shadowRootOverlayCache.delete(shadowRoot);
-					this._onDidChangeOverlayState.fire();
+					this._scheduleEmit();
 				});
 
 				observer.observe(shadowRoot, {
@@ -232,7 +262,7 @@ export class BrowserOverlayManager extends Disposable implements IBrowserOverlay
 					}
 
 					this._overlayRectangles.delete(overlay.element);
-					this._onDidChangeOverlayState.fire();
+					this._scheduleEmit();
 				});
 
 				// Store the observer in the WeakMap
@@ -251,7 +281,7 @@ export class BrowserOverlayManager extends Disposable implements IBrowserOverlay
 		}
 
 		if (shouldEmit) {
-			this._onDidChangeOverlayState.fire();
+			this._scheduleEmit();
 		}
 	}
 
@@ -350,8 +380,12 @@ export class BrowserOverlayManager extends Disposable implements IBrowserOverlay
 
 	override dispose(): void {
 		this._observerIsConnected = false;
+		this._cancelPendingEmit();
 		this._structuralObserver.disconnect();
 		this.stopTrackingElements();
+		if (BrowserOverlayManager._sharedByWindow.get(this.targetWindow) === this) {
+			BrowserOverlayManager._sharedByWindow.delete(this.targetWindow);
+		}
 
 		super.dispose();
 	}

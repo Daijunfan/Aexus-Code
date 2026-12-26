@@ -151,6 +151,7 @@ class SplitPane extends Disposable implements IGridView {
 	private _pendingLayout = false;
 	private readonly _instanceDisposables = this._register(new DisposableStore());
 	private readonly _capabilityDisposables = this._register(new DisposableStore());
+	private readonly _headerDisposables = this._register(new DisposableStore());
 
 	constructor(
 		public instance: ITerminalInstance,
@@ -346,10 +347,7 @@ class SplitPane extends Disposable implements IGridView {
 		this._setReconnectBannerVisible(false);
 
 		instance.attachToElement(this._bodyElement);
-		this._refreshHeader();
-		this._instanceDisposables.add(instance.onTitleChanged(() => this._refreshHeader()));
-		this._instanceDisposables.add(instance.onIconChanged(() => this._refreshHeader()));
-		this._instanceDisposables.add(onDidChangeTerminalOsMetadata(() => this._refreshHeader()));
+		this._syncHeaderListeners();
 
 		// Bind OSC 133 command detection & CWD detection capabilities (guarded for minimal test mocks)
 		const bindCapabilities = () => {
@@ -383,22 +381,6 @@ class SplitPane extends Disposable implements IGridView {
 		bindCapabilities();
 		if (instance.capabilities?.onDidChangeCapabilities) {
 			this._instanceDisposables.add(instance.capabilities.onDidChangeCapabilities(() => bindCapabilities()));
-		}
-
-		// Listening port detection from line output
-		if (instance.onLineData) {
-			this._instanceDisposables.add(instance.onLineData(line => {
-				const match = LISTENING_PORT_REGEX.exec(line);
-				if (match) {
-					const port = Number.parseInt(match[1], 10);
-					if (Number.isFinite(port) && port >= 80 && port <= 65535 && port !== this._detectedPort) {
-						this._detectedPort = port;
-						this._portPillBtn.textContent = `:${port}`;
-						this._portPillBtn.title = localize('terminalGridOpenPortTooltip', "Open localhost:{0}", port);
-						this._portPillBtn.hidden = false;
-					}
-				}
-			}));
 		}
 
 		// SSH exit-255 inline reconnect banner
@@ -487,7 +469,40 @@ class SplitPane extends Disposable implements IGridView {
 		}
 	}
 
+	private _syncHeaderListeners(): void {
+		this._headerDisposables.clear();
+		if (!this._showHeader || !this.instance) {
+			return;
+		}
+		this._refreshHeader();
+		this._headerDisposables.add(this.instance.onTitleChanged(() => this._refreshHeader()));
+		this._headerDisposables.add(this.instance.onIconChanged(() => this._refreshHeader()));
+		this._headerDisposables.add(onDidChangeTerminalOsMetadata(() => this._refreshHeader()));
+		if (this.instance.onLineData && this._detectedPort === undefined) {
+			const lineListener = this.instance.onLineData(line => {
+				if (this._detectedPort !== undefined) {
+					return;
+				}
+				const match = LISTENING_PORT_REGEX.exec(line);
+				if (match) {
+					const port = Number.parseInt(match[1], 10);
+					if (Number.isFinite(port) && port >= 80 && port <= 65535) {
+						this._detectedPort = port;
+						this._portPillBtn.textContent = `:${port}`;
+						this._portPillBtn.title = localize('terminalGridOpenPortTooltip', "Open localhost:{0}", port);
+						this._portPillBtn.hidden = false;
+						lineListener.dispose();
+					}
+				}
+			});
+			this._headerDisposables.add(lineListener);
+		}
+	}
+
 	private _refreshHeader(): void {
+		if (!this._showHeader) {
+			return;
+		}
 		if (shouldShowTerminalOsIcon(this.instance)) {
 			const osKind = resolveTerminalOsIconKind(this.instance);
 			renderTerminalOsIcon(
@@ -520,6 +535,7 @@ class SplitPane extends Disposable implements IGridView {
 		this._showHeader = show;
 		this._headerElement.draggable = show;
 		this.element.classList.toggle('has-grid-header', show);
+		this._syncHeaderListeners();
 		if (this._lastWidth > 0 && this._lastHeight > 0) {
 			this.layout(this._lastWidth, this._lastHeight);
 		}

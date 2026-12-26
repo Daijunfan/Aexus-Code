@@ -51,6 +51,7 @@ export class WebContentsViewHost extends Disposable {
 	private readonly _placeholderScreenshot = $('.browser-placeholder-screenshot');
 	private readonly _overlayPauseElement = $('.browser-overlay-paused');
 	private readonly _overlayManager: BrowserOverlayManager;
+	private readonly _overlayListener = this._register(new MutableDisposable());
 	private readonly _modelStore = this._register(new DisposableStore());
 	private readonly _screenshotHandle = this._register(new MutableDisposable());
 	private readonly _toastHoverListeners = this._register(new DisposableStore());
@@ -69,7 +70,7 @@ export class WebContentsViewHost extends Disposable {
 	) {
 		super();
 
-		this._overlayManager = this._register(new BrowserOverlayManager(targetWindow));
+		this._overlayManager = BrowserOverlayManager.forWindow(targetWindow);
 		const message = $('.browser-overlay-paused-message');
 		const heading = $('.browser-overlay-paused-heading');
 		const detail = $('.browser-overlay-paused-detail');
@@ -79,7 +80,6 @@ export class WebContentsViewHost extends Disposable {
 		message.appendChild(detail);
 		this._overlayPauseElement.appendChild(message);
 
-		this._register(this._overlayManager.onDidChangeOverlayState(() => this._refreshOverlayObscured()));
 		this._refresh();
 	}
 
@@ -108,7 +108,25 @@ export class WebContentsViewHost extends Disposable {
 			hasFocus: this._model?.focused ?? false,
 			window: this._model?.focused ? this.targetWindow : undefined,
 		})));
-		this._refreshOverlayObscured();
+		this._syncOverlayListener();
+	}
+
+	private _syncOverlayListener(): void {
+		const shouldWatch = this._editorVisible && !!this._model && !!this._container;
+		if (shouldWatch) {
+			if (!this._overlayListener.value) {
+				this._overlayListener.value = this._overlayManager.onDidChangeOverlayState(() => this._refreshOverlayObscured());
+			}
+			this._refreshOverlayObscured();
+		} else if (this._overlayListener.value || this._overlayObscured) {
+			this._overlayListener.clear();
+			this._overlayObscured = false;
+			this._hasOnlyPassiveToasts = false;
+			this._activeToastSignature = undefined;
+			this._dismissedToastSignature = undefined;
+			this._toastHoverListeners.clear();
+			this._overlayPauseElement.classList.remove('visible', 'show-message', 'toast-only');
+		}
 	}
 
 	/**
@@ -119,12 +137,14 @@ export class WebContentsViewHost extends Disposable {
 	setVisible(visible: boolean, immediate = false): void {
 		if (this._editorVisible !== visible) {
 			this._editorVisible = visible;
+			this._syncOverlayListener();
 			this._refresh(false, immediate);
 		} else if (!visible && immediate) {
 			// A hide requested earlier in this frame still waits for that frame, so hide now.
 			this._refresh(false, true);
 		} else if (visible && this._model && !this._model.visible) {
 			// Ensure a model that was hidden externally (e.g. shared view handoff or reload) is shown again.
+			this._syncOverlayListener();
 			this._refresh(false, false);
 		}
 	}
@@ -171,6 +191,7 @@ export class WebContentsViewHost extends Disposable {
 		this._modelStore.add(model.onDidNavigate(() => this._refresh(true)));
 		this._modelStore.add(model.onDidChangeLoadingState(() => this._refresh(true)));
 		this._modelStore.add(model.onWillDispose(() => this._detachModel(true)));
+		this._syncOverlayListener();
 		this._refresh();
 		void this._captureScreenshot();
 	}
@@ -186,6 +207,7 @@ export class WebContentsViewHost extends Disposable {
 		this._screenshotHandle.clear();
 		this._cancelFocusTimeout();
 		this._setBackgroundImage(undefined);
+		this._syncOverlayListener();
 		this._refresh();
 	}
 
@@ -276,7 +298,7 @@ export class WebContentsViewHost extends Disposable {
 	}
 
 	private _refreshOverlayObscured(): void {
-		if (!this._container) {
+		if (!this._container || !this._editorVisible || !this._model) {
 			return;
 		}
 		const rawOverlays = this._overlayManager.getOverlappingOverlays(this._container);

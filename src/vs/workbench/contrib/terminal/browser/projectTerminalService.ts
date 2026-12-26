@@ -7,6 +7,7 @@ import { encodeBase64, VSBuffer } from '../../../../base/common/buffer.js';
 import { Codicon } from '../../../../base/common/codicons.js';
 import { Disposable } from '../../../../base/common/lifecycle.js';
 import { Schemas } from '../../../../base/common/network.js';
+import { isWindows } from '../../../../base/common/platform.js';
 import { basename, joinPath } from '../../../../base/common/resources.js';
 import { URI } from '../../../../base/common/uri.js';
 import { localize } from '../../../../nls.js';
@@ -72,7 +73,7 @@ export class ProjectTerminalService extends Disposable implements IProjectTermin
 	private readonly _cloudHosts: IAdeCloudHostBackendService | undefined;
 	private readonly _adeEditors: IAdeEditorService | undefined;
 
-	private static readonly CLOUD_HOST_CACHE_TTL_MS = 5000;
+	private static readonly _cloudHostCacheTtlMs = 5000;
 
 	constructor(
 		@IWorkbenchModeService private readonly _modes: IWorkbenchModeService,
@@ -226,7 +227,7 @@ export class ProjectTerminalService extends Disposable implements IProjectTermin
 				this._populateHostMetaCache(hosts);
 				this._cloudHostsCache = {
 					hosts,
-					expiresAt: Date.now() + ProjectTerminalService.CLOUD_HOST_CACHE_TTL_MS,
+					expiresAt: Date.now() + ProjectTerminalService._cloudHostCacheTtlMs,
 				};
 				return hosts;
 			} catch {
@@ -410,6 +411,16 @@ export class ProjectTerminalService extends Disposable implements IProjectTermin
 		// OpenSSH Host matching is case-sensitive whereas persisted aexus-ssh:// URI authorities are lowercased
 		// or may hold a raw IP / host ID. Normalize to the canonical Cloud Host alias in effectiveSshConfigPath.
 		const sshTarget = hostMeta?.alias || uri.authority;
+		// Use a dedicated ControlPath for interactive shells so terminal keystrokes and spawns
+		// never contend with background FS/agent SSH mux sessions (aexus-cm-*).
+		const ttyMuxArgs = isWindows ? [] : [
+			'-o', 'ControlPath=/tmp/aexus-tty-%r@%h:%p',
+			'-o', 'ControlMaster=auto',
+			'-o', 'ControlPersist=300s',
+			'-o', 'ServerAliveInterval=15',
+			'-o', 'ServerAliveCountMax=3',
+			'-o', 'ClearAllForwardings=yes',
+		];
 		return {
 			name,
 			hostLabel: hostMeta?.alias || hostLabel,
@@ -417,9 +428,10 @@ export class ProjectTerminalService extends Disposable implements IProjectTermin
 			hostDistribution,
 			icon: Codicon.remote,
 			executable: configuredSshExe || 'ssh',
-			args: [...(configFile ? ['-F', configFile] : []), '-t', '--', sshTarget, remoteCommand],
+			args: [...(configFile ? ['-F', configFile] : []), ...ttyMuxArgs, '-t', '--', sshTarget, remoteCommand],
 			cwd: this._paths.userHome({ preferLocal: true }),
 			ignoreConfigurationCwd: true,
+			ignoreShellIntegration: true,
 			isRemotePty: true,
 			waitOnExit: true,
 		};
