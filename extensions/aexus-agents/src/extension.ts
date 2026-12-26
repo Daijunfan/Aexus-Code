@@ -14,7 +14,7 @@ import { isLocalCliSession } from './acp';
 import { AcpLiveSessions, antigravityTurn, readAntigravityAnnotationTitle } from './acpLiveSessions';
 import { OtherLiveSessions } from './otherLiveSessions';
 import { type LiveSession, type SessionProgress } from './sessionActivity';
-import { restoreCodexClipboardImages } from './codexImages';
+import { createCodexImagePreparer } from './codexImages';
 import { CodexLiveSessions, readCodexSessionIndex } from './codexLiveSessions';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
@@ -2745,11 +2745,15 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 				return (await findSessionById(runtime('pi'), id, token.token))?.file;
 			} finally { token.dispose(); }
 		}),
-		vscode.commands.registerCommand('aexus.agentEngines.prepareCodexImages', async (threadId: string) => {
-			const record = findLocalRecord('codex', threadId);
-			if (!record?.file || record.cloudProjectUri || !record.file.endsWith('.jsonl')) { return 0; }
-			return restoreCodexClipboardImages(record.file);
-		}),
+		(() => {
+			const prepareCodexImages = createCodexImagePreparer();
+			context.subscriptions.push({ dispose: () => prepareCodexImages.clear() });
+			return vscode.commands.registerCommand('aexus.agentEngines.prepareCodexImages', async (threadId: string) => {
+				const record = findLocalRecord('codex', threadId);
+				if (!record?.file || record.cloudProjectUri || !record.file.endsWith('.jsonl')) { return 0; }
+				return prepareCodexImages(record.file);
+			});
+		})(),
 		vscode.commands.registerCommand('aexus.agentEngines.codexQueue', async (uri: vscode.Uri, message?: string) => {
 			// A custom editor carries a native ID. The catalogue can instead
 			// have a stable local alias or a cloud-qualified resource.

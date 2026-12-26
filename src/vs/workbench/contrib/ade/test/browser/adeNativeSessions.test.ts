@@ -594,4 +594,52 @@ suite('Native session tabs', () => {
 		await openAgentSessionInEditor(inst, { openEditor: async () => undefined } as unknown as IEditorService, session, sessionsStub as IAdeSessionsService);
 		assert.deepStrictEqual(openedInGroup, [fallbackChat]);
 	});
+
+	test('openNativeEditor opens Codex immediately past 150ms timeout even when prepareCodexImages stalls on large rollouts', async () => {
+		const inst = workbenchInstantiationService(undefined, store);
+		const folder = URI.file('/qa/large-codex');
+		const id = '01a2b165-bd45-7d50-bc16-e901eb86594d';
+		const resource = URI.from({ scheme: 'aexus-codex', path: '/' + id });
+
+		let resolvePrepare!: () => void;
+		let prepareCalls = 0;
+		inst.stub(ICommandService, {
+			executeCommand: <T>(cmd: string) => {
+				if (cmd === 'aexus.agentEngines.prepareCodexImages') {
+					prepareCalls++;
+					return new Promise<void>(resolve => { resolvePrepare = resolve; }) as Promise<T>;
+				}
+				return Promise.resolve(undefined as T);
+			},
+		});
+		inst.stub(IExtensionService, {
+			getExtension: (async () => ({ identifier: { value: 'openai.chatgpt', _lower: 'openai.chatgpt' }, extensionLocation: URI.file('/ext/codex') })) as unknown as IExtensionService['getExtension'],
+			activateById: async () => undefined,
+		});
+		inst.stub(IProjectNavigationService, { bindCodingAgentProject: () => { } });
+		inst.stub(IEditorGroupsService, { groups: [], activeGroup: undefined });
+		inst.stub(INotificationService, { warn: () => { }, error: () => { }, status: () => ({ close: () => { } }) });
+
+		const openedResources: string[] = [];
+		inst.stub(IEditorService, {
+			openEditor: (async (input: { resource?: URI }) => {
+				if (input.resource) {
+					openedResources.push(input.resource.toString());
+				}
+				return undefined;
+			}) as unknown as IEditorService['openEditor'],
+		});
+
+		const startedAt = Date.now();
+		const opened = await openNativeEditor(inst, 'aexus-codex', folder, { resource, nativeId: id });
+		const elapsedMs = Date.now() - startedAt;
+
+		assert.strictEqual(opened, true);
+		assert.strictEqual(prepareCalls, 1);
+		assert.deepStrictEqual(openedResources, [codexEditorResource(id).toString()]);
+		assert.ok(elapsedMs < 1000, `Expected openNativeEditor to bypass stalled prepareCodexImages quickly, took ${elapsedMs}ms`);
+
+		// Cleanly resolve background prepare promise after editor already opened.
+		resolvePrepare();
+	});
 });

@@ -11,17 +11,41 @@ import { createInterface } from 'node:readline';
 
 type Part = { type: string; text?: string; path?: string; image_url?: string };
 
+export const LARGE_CODEX_ROLLOUT_THRESHOLD_BYTES = 32 * 1024 * 1024;
+export const LARGE_CODEX_ROLLOUT_TAIL_BYTES = 16 * 1024 * 1024;
+
+export interface RestoreCodexClipboardImagesOptions {
+	readonly maxFullReadBytes?: number;
+	readonly tailBytes?: number;
+}
+
+export interface CodexImagePreparer {
+	(file: string): Promise<number>;
+	clear(): void;
+}
+
 // A localImage in thread/read can point at an expired clipboard PNG. Codex
 // stores the original name immediately before its bytes in the user input.
 // Require the same local path in the matching completed message as well.
-export async function restoreCodexClipboardImages(file: string, tempDir = os.tmpdir()): Promise<number> {
+export async function restoreCodexClipboardImages(
+	file: string,
+	tempDir = os.tmpdir(),
+	options?: RestoreCodexClipboardImagesOptions,
+): Promise<number> {
+	const stat = await fs.stat(file).catch(() => undefined);
+	if (!stat || !stat.isFile()) { return 0; }
+	const maxFullReadBytes = options?.maxFullReadBytes ?? LARGE_CODEX_ROLLOUT_THRESHOLD_BYTES;
+	const tailBytes = options?.tailBytes ?? LARGE_CODEX_ROLLOUT_TAIL_BYTES;
+	const start = stat.size > maxFullReadBytes ? Math.max(0, stat.size - tailBytes) : 0;
 	const root = await fs.realpath(tempDir);
-	const input = createReadStream(file);
+	const input = start > 0 ? createReadStream(file, { start }) : createReadStream(file);
 	const lines = createInterface({ input, crlfDelay: Infinity });
 	const captured = new Map<string, string>();
 	let restored = 0;
+	let skipFirstPartialLine = start > 0;
 	try {
 		for await (const line of lines) {
+			if (skipFirstPartialLine) { skipFirstPartialLine = false; continue; }
 			const head = line.slice(0, 240);
 			if (head.includes('"type":"task_started"')) { captured.clear(); continue; }
 			const user = head.includes('"response_item"') && head.includes('"role":"user"');
@@ -66,4 +90,47 @@ export async function restoreCodexClipboardImages(file: string, tempDir = os.tmp
 		input.destroy();
 	}
 	return restored;
+}
+
+export function createCodexImagePreparer(
+	restore: (file: string) => Promise<number> = file => restoreCodexClipboardImages(file),
+	maxEntries = 64,
+): CodexImagePreparer {
+	const completed = new Map<string, { readonly mtimeMs: number; readonly size: number }>();
+	const inFlight = new Map<string, Promise<number>>();
+	const limit = Math.max(1, maxEntries);
+
+	const prepare = (async (file: string): Promise<number> => {
+		const stat = await fs.stat(file).catch(() => undefined);
+		if (!stat || !stat.isFile()) { return 0; }
+		const prev = completed.get(file);
+		if (prev && prev.mtimeMs === stat.mtimeMs && prev.size === stat.size) {
+			completed.delete(file);
+			completed.set(file, prev);
+			return 0;
+		}
+		const flightKey = `${file}\0${stat.mtimeMs}\0${stat.size}`;
+		const running = inFlight.get(flightKey);
+		if (running) { return running; }
+		const promise = restore(file).then(count => {
+			completed.delete(file);
+			completed.set(file, { mtimeMs: stat.mtimeMs, size: stat.size });
+			while (completed.size > limit) {
+				const oldest = completed.keys().next().value;
+				if (oldest === undefined) { break; }
+				completed.delete(oldest);
+			}
+			return count;
+		}).finally(() => {
+			inFlight.delete(flightKey);
+		});
+		inFlight.set(flightKey, promise);
+		return promise;
+	}) as CodexImagePreparer;
+
+	prepare.clear = () => {
+		completed.clear();
+		inFlight.clear();
+	};
+	return prepare;
 }

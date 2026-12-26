@@ -68,9 +68,10 @@ interface NativeTarget {
 }
 
 const REMOTE_NATIVE_UNSUPPORTED_TTL_MS = 5 * 60 * 1000;
+const CODEX_PREPARE_IMAGES_TIMEOUT_MS = 150;
 const remoteNativeUnsupportedUntil = new Map<string, number>();
 const explicitBuiltInChatFallbacks = new WeakSet<EditorInput>();
-const inFlightNativeOpens = new Map<string, Promise<boolean>>();
+const inFlightNativeOpens = new Map<string, { readonly promise: Promise<boolean>; readonly cancellable: boolean }>();
 
 function remoteUnsupportedKey(alias: string, engine?: string): string {
 	const hostKey = alias.trim().toLowerCase();
@@ -136,16 +137,20 @@ export async function openNativeEditor(
 	const coalesceKey = target?.resource.toString();
 	if (coalesceKey) {
 		const existing = inFlightNativeOpens.get(coalesceKey);
-		if (existing) {
-			return existing;
+		if (existing && (!existing.cancellable || Boolean(isCurrent))) {
+			return existing.promise;
 		}
-		const opening = doOpenNativeEditor(instantiation, engineId, project, target, isCurrent).finally(() => {
-			if (inFlightNativeOpens.get(coalesceKey) === opening) {
+		const entry: { promise: Promise<boolean>; readonly cancellable: boolean } = {
+			promise: undefined!,
+			cancellable: Boolean(isCurrent),
+		};
+		entry.promise = doOpenNativeEditor(instantiation, engineId, project, target, isCurrent).finally(() => {
+			if (inFlightNativeOpens.get(coalesceKey) === entry) {
 				inFlightNativeOpens.delete(coalesceKey);
 			}
 		});
-		inFlightNativeOpens.set(coalesceKey, opening);
-		return opening;
+		inFlightNativeOpens.set(coalesceKey, entry);
+		return entry.promise;
 	}
 	return doOpenNativeEditor(instantiation, engineId, project, target, isCurrent);
 }
@@ -256,8 +261,19 @@ async function doOpenNativeEditor(
 		// Use the same custom editor route as the built-in "New Codex Panel"
 		// action and the extension's local conversation links.
 		if (id && folder?.scheme !== Schemas.vscodeRemote) {
-			await commands.executeCommand('aexus.agentEngines.prepareCodexImages', id)
+			const prepare = Promise.resolve(commands.executeCommand('aexus.agentEngines.prepareCodexImages', id))
 				.catch(error => console.warn('Unable to recover Codex clipboard images', error));
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			try {
+				await Promise.race([
+					prepare,
+					new Promise<void>(resolve => { timer = setTimeout(resolve, CODEX_PREPARE_IMAGES_TIMEOUT_MS); }),
+				]);
+			} finally {
+				if (timer !== undefined) {
+					clearTimeout(timer);
+				}
+			}
 		}
 		if (isCurrent && !isCurrent()) { return true; }
 		const pane = await editors.openEditor({ resource: codexEditorResource(id), options: { ...reveal, override: 'chatgpt.conversationEditor' } });
