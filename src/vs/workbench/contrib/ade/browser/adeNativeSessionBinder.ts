@@ -3,7 +3,8 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import { Disposable, DisposableStore } from '../../../../base/common/lifecycle.js';
+import { RunOnceScheduler } from '../../../../base/common/async.js';
+import { Disposable, DisposableStore, IDisposable } from '../../../../base/common/lifecycle.js';
 import { isEqual } from '../../../../base/common/resources.js';
 import { URI } from '../../../../base/common/uri.js';
 import { IWorkbenchContribution } from '../../../common/contributions.js';
@@ -20,6 +21,7 @@ const CODEX_IMMEDIATE_BIND_METHODS = new Set(['turn/start', 'turn/steer', 'threa
 const PENDING_REQUEST_TTL_MS = 60_000;
 const MAX_PENDING_REQUESTS = 64;
 const PASSIVE_STREAMING_STALE_MS = 10 * 60 * 1000;
+const TITLE_RETRY_DELAY_MS = 5_000;
 
 const CODEX_STREAM_START_METHODS = new Set(['turn/start', 'turn/steer']);
 const CODEX_STREAM_END_NOTIFICATIONS = new Set(['turn/completed', 'turn/failed', 'turn/aborted', 'turn/interrupted']);
@@ -142,6 +144,7 @@ export class AdeNativeSessionBinder extends Disposable implements IWorkbenchCont
 	static readonly ID = 'workbench.contrib.adeNativeSessionBinder';
 
 	private readonly tracked = new Map<WebviewInput, DisposableStore>();
+	private readonly pendingTitleRetries = new Map<WebviewInput, IDisposable>();
 
 	constructor(
 		@IEditorService private readonly editors: IEditorService,
@@ -157,6 +160,10 @@ export class AdeNativeSessionBinder extends Disposable implements IWorkbenchCont
 	}
 
 	override dispose(): void {
+		for (const retry of this.pendingTitleRetries.values()) {
+			retry.dispose();
+		}
+		this.pendingTitleRetries.clear();
 		for (const store of this.tracked.values()) {
 			store.dispose();
 		}
@@ -178,10 +185,41 @@ export class AdeNativeSessionBinder extends Disposable implements IWorkbenchCont
 		}
 		for (const [input, store] of [...this.tracked.entries()]) {
 			if (!activeInputs.has(input) || input.isDisposed()) {
+				this.clearTitleRetry(input);
 				store.dispose();
 				this.tracked.delete(input);
 			}
 		}
+	}
+
+	private clearTitleRetry(input: WebviewInput): void {
+		const retry = this.pendingTitleRetries.get(input);
+		if (retry) {
+			this.pendingTitleRetries.delete(input);
+			retry.dispose();
+		}
+	}
+
+	private scheduleTitleRetry(input: WebviewInput, resource: URI): void {
+		this.clearTitleRetry(input);
+		const scheduler = new RunOnceScheduler(() => {
+			if (this.pendingTitleRetries.get(input) === scheduler) {
+				this.pendingTitleRetries.delete(input);
+			}
+			scheduler.dispose();
+			if (this._store.isDisposed || input.isDisposed()) {
+				return;
+			}
+			if (!input.agentSessionResource || !isEqual(input.agentSessionResource, resource)) {
+				return;
+			}
+			const current = this.sessions.getSessionTitle?.(resource);
+			if (!current || isGenericSessionTitle(current)) {
+				void this.sessions.refreshSessionTitle?.(resource);
+			}
+		}, TITLE_RETRY_DELAY_MS);
+		this.pendingTitleRetries.set(input, scheduler);
+		scheduler.schedule();
 	}
 
 	private bindInput(input: WebviewInput, resource: URI): void {
@@ -194,10 +232,14 @@ export class AdeNativeSessionBinder extends Disposable implements IWorkbenchCont
 		}
 		const title = this.sessions.getSessionTitle?.(resource);
 		if (title && !isGenericSessionTitle(title)) {
+			this.clearTitleRetry(input);
 			input.setTitleOverride(title);
 		} else if (!alreadyBound) {
-			input.setTitleOverride(undefined);
+			const fallbackName = this.sessions.getEngineName?.(resource.scheme)
+				|| (resource.scheme === 'aexus-codex' ? 'Codex' : undefined);
+			input.setTitleOverride(fallbackName);
 			void this.sessions.refreshSessionTitle?.(resource);
+			this.scheduleTitleRetry(input, resource);
 		}
 		if (!alreadyBound) {
 			this.sessions.notifySessionBound?.(resource);
@@ -216,6 +258,7 @@ export class AdeNativeSessionBinder extends Disposable implements IWorkbenchCont
 		const store = new DisposableStore();
 		this.tracked.set(input, store);
 		store.add(input.onWillDispose(() => {
+			this.clearTitleRetry(input);
 			this.setStreaming(input, input.agentSessionResource, false);
 			if (this.tracked.get(input) === store) {
 				this.tracked.delete(input);
@@ -335,8 +378,9 @@ export class AdeNativeSessionBinder extends Disposable implements IWorkbenchCont
 			}
 			if (msg.type === 'mcp-notification') {
 				// Never bind on broadcast `thread/started` (shared across all Codex tabs).
-				const method = typeof msg.method === 'string' ? msg.method : undefined;
-				const params = asRecord(msg.params);
+				const notif = asRecord(msg.message) ?? asRecord(msg.payload) ?? msg;
+				const method = typeof notif.method === 'string' ? notif.method : (typeof msg.method === 'string' ? msg.method : undefined);
+				const params = asRecord(notif.params) ?? asRecord(msg.params);
 				if (method === 'turn/started') {
 					const tid = params?.threadId;
 					const threadRes = isUuid(tid) ? URI.from({ scheme: 'aexus-codex', path: '/' + tid.trim() }) : undefined;

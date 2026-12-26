@@ -37,6 +37,7 @@ suite('RemoteAgentInput session binding, title sync & serialization', () => {
 			'启动GPU工厂圆桌规划',
 		);
 		assert.strictEqual(parseRemoteBrowserTabTitle('Codex — AtomLife — Aexus Code', '/home/djf/develop/CS/AtomLife'), undefined);
+		assert.strictEqual(parseRemoteBrowserTabTitle('new — Atlas — Aexus Code', '/home/djf/develop/CS/Atlas'), undefined);
 		assert.strictEqual(parseRemoteBrowserTabTitle('AtomLife — Aexus Code', '/home/djf/develop/CS/AtomLife'), undefined);
 		assert.strictEqual(parseRemoteBrowserTabTitle('codex Session 01a2b17c — Aexus Code', '/home/djf/develop/CS/Lithos'), undefined);
 		assert.strictEqual(parseRemoteBrowserTabTitle('Aexus Code'), undefined);
@@ -248,5 +249,46 @@ suite('RemoteAgentInput session binding, title sync & serialization', () => {
 		// Repeated calls after rename -> still 0 additional events.
 		input.notifySessionTitleChanged();
 		assert.strictEqual(fires, 1);
+	});
+
+	test('unbound RemoteAgentInput draft auto-binds from sessions.onDidChangeSessions without extra SSH calls', () => {
+		const inst = workbenchInstantiationService(undefined, store);
+		const onDidChangeSessions = store.add(new Emitter<void>());
+		const realId = '01a2b200-1111-2222-3333-444455556666';
+		let cachedSessions = [] as Array<{
+			readonly engineId: string;
+			readonly resource: URI;
+			readonly projectUri: URI;
+			readonly label: string;
+			readonly nativeId: string;
+			readonly updated: number;
+		}>;
+
+		inst.stub(IAdeSessionsService, {
+			onDidChangeEngines: Event.None,
+			onDidChangeSessions: onDidChangeSessions.event,
+			getEngineName: () => 'Codex',
+			getIcon: () => undefined,
+			getCachedSessions: () => cachedSessions,
+		});
+
+		const draftReq = URI.parse('aexus-native://aexus+bupt208/home/djf/develop/CS/Atlas?codex');
+		const input = store.add(inst.createInstance(RemoteAgentInput, draftReq, undefined, undefined, 'draft-atlas'));
+		assert.strictEqual(input.getName(), 'Codex');
+		assert.strictEqual(input.sessionResource, undefined);
+
+		cachedSessions = [{
+			engineId: 'aexus-codex',
+			resource: URI.parse(`aexus-codex:/${realId}`),
+			projectUri: URI.parse('aexus-ssh://bupt208/home/djf/develop/CS/Atlas'),
+			label: '规划 Atlas 圆桌团队与项目启动',
+			nativeId: realId,
+			updated: Date.now(),
+		}];
+		onDidChangeSessions.fire();
+
+		assert.strictEqual((input.sessionResource as URI | undefined)?.toString(), `aexus-codex:/${realId}`);
+		assert.strictEqual(input.effectiveRequest.fragment, realId);
+		assert.strictEqual(input.getName(), '规划 Atlas 圆桌团队与项目启动');
 	});
 });

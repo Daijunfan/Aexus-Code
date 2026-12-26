@@ -55,6 +55,8 @@ const GENERIC_SESSION_TITLES = new Set([
 	'dsh',
 	'new session',
 	'new chat',
+	'new',
+	'chat',
 	'untitled',
 	'aexus code',
 	'visual studio code',
@@ -412,6 +414,7 @@ export interface IAdeSessionsService {
 	syncTitles?(): void;
 	isSessionRunning?(resource: URI): boolean;
 	getSessionMeta?(resource: URI): IAdeEngineSession | undefined;
+	getCachedSessions?(): readonly IAdeEngineSession[];
 	setPassiveStreaming?(resource: URI, streaming: boolean): void;
 	readonly onDidChangeSessionTitle?: Event<URI>;
 	readonly onDidRenameSession?: Event<{ resource: URI; label: string }>;
@@ -572,6 +575,10 @@ export class AdeSessionsService implements IAdeSessionsService {
 
 	getSessionMeta(resource: URI): IAdeEngineSession | undefined {
 		return this.sessionMetaCache.get(resource.toString());
+	}
+
+	getCachedSessions(): readonly IAdeEngineSession[] {
+		return [...this.sessionMetaCache.values()];
 	}
 
 	setPassiveStreaming(resource: URI, streaming: boolean): void {

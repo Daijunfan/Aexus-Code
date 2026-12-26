@@ -243,6 +243,9 @@ export class CustomEditorInput extends LazilyResolvedWebviewEditorInput {
 		if (customTitle) {
 			return customTitle;
 		}
+		if (this.resource.scheme === 'openai-codex') {
+			return 'Codex';
+		}
 
 		this._editorName ??= this.customEditorLabelService.getName(this.resource) ?? basename(this.labelService.getUriLabel(this.resource));
 		return this._editorName;

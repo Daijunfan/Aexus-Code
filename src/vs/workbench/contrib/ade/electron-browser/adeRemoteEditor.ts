@@ -36,7 +36,7 @@ import { IBrowserViewModel, IBrowserViewWorkbenchService } from '../../browserVi
 import { focusWebContentsViewContainer, WebContentsViewHost } from '../../browserView/electron-browser/webContentsViewHost.js';
 import { markExplicitBuiltInChatFallback } from '../browser/adeNativeEditor.js';
 import { registerWarmRemoteViewEvictor } from '../browser/adeSessionHibernation.js';
-import { IAdeSessionsService, isGenericSessionTitle, isGroupOnCurrentPage } from '../browser/adeSessionsService.js';
+import { IAdeEngineSession, IAdeSessionsService, isGenericSessionTitle, isGroupOnCurrentPage } from '../browser/adeSessionsService.js';
 
 const WARM_REMOTE_VIEW_TTL_MS = 2 * 60 * 1000;
 const MAX_WARM_REMOTE_VIEWS = 2;
@@ -450,6 +450,8 @@ export class RemoteAgentInput extends EditorInput {
 	private readonly viewKey: string;
 	private readonly view;
 	private readonly sessionListeners = this._register(new MutableDisposable<DisposableStore>());
+	private readonly draftAutoBindListeners = this._register(new MutableDisposable<DisposableStore>());
+	private readonly createdAt = Date.now();
 	private _boundRequest: URI;
 	private _sessionResource: URI | undefined;
 	private _label: string | undefined;
@@ -488,6 +490,84 @@ export class RemoteAgentInput extends EditorInput {
 		this._lastEmittedName = this.getName();
 		if (this._sessionResource && isGenericSessionTitle(this.getName())) {
 			void this.sessions.refreshSessionTitle?.(this._sessionResource);
+		} else if (!this._sessionResource) {
+			this.attachDraftAutoBindListeners();
+		}
+	}
+
+	private attachDraftAutoBindListeners(): void {
+		if (this._sessionResource || this.isDisposed()) {
+			this.draftAutoBindListeners.clear();
+			return;
+		}
+		const store = new DisposableStore();
+		this.draftAutoBindListeners.value = store;
+		if (this.sessions.onDidChangeSessions) {
+			store.add(this.sessions.onDidChangeSessions(() => {
+				const cached = this.sessions.getCachedSessions?.();
+				if (cached?.length) {
+					this.tryAutoBindFromSessions(cached);
+				}
+			}));
+		}
+		if (this.sessions.onDidUpdateActivity) {
+			store.add(this.sessions.onDidUpdateActivity(rows => {
+				if (rows.length) {
+					this.tryAutoBindFromSessions(rows);
+				}
+			}));
+		}
+	}
+
+	private tryAutoBindFromSessions(candidates: readonly IAdeEngineSession[]): void {
+		if (this._sessionResource || this.isDisposed()) {
+			this.draftAutoBindListeners.clear();
+			return;
+		}
+		const aliasLower = this.getDescription().trim().toLowerCase();
+		const normFolder = this.request.path.replace(/\/+$/, '');
+		const engine = this.request.query.trim().toLowerCase();
+		const fullEngineId = 'aexus-' + engine;
+		let matchingUnboundDrafts = 0;
+		const ownedKeys = new Set<string>();
+		const ownedNativeIds = new Set<string>();
+		for (const other of liveRemoteInputs) {
+			if (other.isDisposed()) { continue; }
+			if (other._sessionResource) {
+				ownedKeys.add(other._sessionResource.toString());
+				const frag = other._boundRequest.fragment?.trim();
+				if (frag) { ownedNativeIds.add(frag); }
+			} else if (
+				other.getDescription().trim().toLowerCase() === aliasLower
+				&& other.request.path.replace(/\/+$/, '') === normFolder
+				&& other.request.query.trim().toLowerCase() === engine
+			) {
+				matchingUnboundDrafts++;
+			}
+		}
+		if (matchingUnboundDrafts !== 1) {
+			return;
+		}
+		const cutoff = this.createdAt - 60_000;
+		let best: IAdeEngineSession | undefined;
+		for (const row of candidates) {
+			if (row.provisional || !row.nativeId?.trim()) { continue; }
+			if (row.engineId.toLowerCase() !== fullEngineId) { continue; }
+			if (row.projectUri.scheme !== 'aexus-ssh') { continue; }
+			if (row.projectUri.authority.trim().toLowerCase() !== aliasLower) { continue; }
+			if (row.projectUri.path.replace(/\/+$/, '') !== normFolder) { continue; }
+			if ((row.updated ?? 0) < cutoff) { continue; }
+			if (ownedKeys.has(row.resource.toString()) || ownedNativeIds.has(row.nativeId.trim())) { continue; }
+			if (!best || (row.updated ?? 0) > (best.updated ?? 0)) {
+				best = row;
+			}
+		}
+		if (best?.nativeId) {
+			this.applyRemoteSessionMeta({
+				sessionId: best.nativeId,
+				label: best.label,
+				custom: best.customLabel,
+			});
 		}
 	}
 
@@ -559,6 +639,7 @@ export class RemoteAgentInput extends EditorInput {
 				this._boundRequest = nextRequest;
 				this._sessionResource = nextSessionRes;
 				this.view.object.setEffectiveRequest(nextRequest);
+				this.draftAutoBindListeners.clear();
 				this.attachSessionListeners();
 				changed = true;
 			}

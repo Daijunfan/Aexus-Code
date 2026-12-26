@@ -321,10 +321,10 @@ suite('AdeNativeSessionBinder & Webview titleOverride', () => {
 		assert.strictEqual((input1 as WebviewInput).agentSessionResource?.toString(), `aexus-codex:/${threadA}`);
 		assert.strictEqual(input1.getName(), '构建高级生命实验室');
 
-		// Switching same tab to threadB (not yet in titles cache) clears stale override and calls refreshSessionTitle.
+		// Switching same tab to threadB (not yet in titles cache) falls back cleanly to 'Codex' (never raw 'new') and calls refreshSessionTitle.
 		tab1.onMessage.fire({ message: { type: 'mcp-request', request: { id: 8, method: 'thread/resume', params: { threadId: threadB } } }, transfer: [] });
 		assert.strictEqual((input1 as WebviewInput).agentSessionResource?.toString(), `aexus-codex:/${threadB}`);
-		assert.strictEqual(input1.getName(), 'new');
+		assert.strictEqual(input1.getName(), 'Codex');
 		assert.deepStrictEqual(refreshed, [`aexus-codex:/${threadState}`, `aexus-codex:/${threadB}`]);
 	});
 
@@ -334,6 +334,8 @@ suite('AdeNativeSessionBinder & Webview titleOverride', () => {
 		assert.strictEqual(isGenericSessionTitle('codex Session 01a2b17c'), true);
 		assert.strictEqual(isGenericSessionTitle('Codex Session 01a2b17c'), true);
 		assert.strictEqual(isGenericSessionTitle('New Session'), true);
+		assert.strictEqual(isGenericSessionTitle('new'), true);
+		assert.strictEqual(isGenericSessionTitle('chat'), true);
 		assert.strictEqual(isGenericSessionTitle('构建高级生命实验室'), false);
 
 		const inst = workbenchInstantiationService(undefined, store);
